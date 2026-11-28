@@ -70,13 +70,13 @@ pub const ROWS: [(u16, u32); 26] = [
     (518, local(L_PDFORK, 0)),
     (519, local(L_PDKILL, 0)),
     (520, local(L_PDGETPID, 0)),
-    // wave12 GFN temporary: statfs by path (pkg checks the cache's free space) with FK's
-    // temporary struct statfs, until FS's vfs-server answers it
+    // wave12 FN temporary: replaced by FS's vfs-server rows (statfs by path with FK's
+    // temporary struct statfs; pkg checks the cache's free space)
     (555, local(L_STATFS, 0)),
     // rfork: posix_spawn's rfork_thread(RFSPAWN) (pkg's scripts), RFPROC forks
     (251, local(L_RFORK, F_RET2)),
-    // wave12 GFN temporary: record locks with FreeBSD's struct flock (pkg's SQLite) until
-    // FS's file service does them; other commands go to FK's handler
+    // wave12 FN temporary: replaced by FS's vfs-server rows (record locks with FreeBSD's
+    // struct flock for pkg's SQLite; other commands go to FK's handler)
     (92, local(L_FCNTL, 0)),
     (209, local(L_POLL, 0)),  // poll (was FK's LINUX_AS(7)): FreeBSD's event bits
     (545, local(L_PPOLL, 0)), // ppoll: FK's handler with FreeBSD's event bits around it
@@ -211,6 +211,7 @@ pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
     if id == L_POLL {
         return with_poll_bits(a[0], a[1], || Ret::of(linux_call(7, [a[0], a[1], a[2], 0, 0, 0])));
     }
+    // wave12 FN temporary: replaced by FS's vfs-server rows (drop with row 92)
     if id == L_FCNTL {
         let Some(lc) = x::lock_cmd(a[1]) else { return super::fbsd_calls::local_call(super::fbsd_calls::L_FCNTL, f, a) };
         let Ok(b) = crate::compat::linux::vfs::copy_in(a[2], 32) else { return Ret::of(EFAULT) };
@@ -232,6 +233,7 @@ pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
         }
         return Ret::of(r);
     }
+    // wave12 FN temporary: replaced by FS's vfs-server rows (drop with row 555)
     if id == L_STATFS {
         // statfs(path, buf): Linux's statfs into the caller's buffer, then FreeBSD's layout
         let r = linux_call(137, [a[0], a[1], 0, 0, 0, 0]);

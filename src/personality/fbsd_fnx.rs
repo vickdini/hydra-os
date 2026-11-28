@@ -605,7 +605,8 @@ pub fn sock_flags(t: u64) -> Option<u64> {
 }
 
 // ----------------------------------------------------------------------
-// fcntl record locks (temporary here: struct flock is the file service's layout, FS)
+// fcntl record locks. wave12 FN temporary: replaced by FS's vfs-server rows (struct flock is
+// the file service's layout)
 // ----------------------------------------------------------------------
 
 /// FreeBSD `F_GETLK`/`F_SETLK`/`F_SETLKW` (11, 12, 13) as Linux's (5, 6, 7).
