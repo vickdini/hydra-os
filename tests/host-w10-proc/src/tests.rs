@@ -581,7 +581,7 @@ fn the_rules_are_the_kernels() {
     assert_eq!(rules::set_res([1, 2, 3], [rules::KEEP, 1, rules::KEEP], false), Ok([1, 1, 3]));
     assert_eq!(rules::set_limit(7, (10, 20), (10, 30), true, 25), Err(-1));
 }
-
+
 // ----------------------------------------------------------------------
 // Approvals are bound to what was checked (review F1, F3)
 // ----------------------------------------------------------------------
@@ -615,4 +615,25 @@ fn a_full_table_of_approvals_is_eagain_not_an_eviction() {
     k.0.borrow_mut().full = true;
     assert_eq!(call(&k, &Memory::default(), 272, &[NEWUTS]), Out::Ret(EAGAIN));
     assert_eq!(call(&k, &Memory::default(), 103, &[10]), Out::Ret(EAGAIN));
+}
+
+// wave12 GFS (review): FreeBSD's kern.hostname/kern.domainname writes take sethostname's
+// rule: CAP_SYS_ADMIN, not euid 0 alone
+#[test]
+fn freebsd_hostname_write_needs_cap_sys_admin() {
+    let m = Memory::with(0x7000, b"bsdhost");
+    let k = root();
+    assert_eq!(policy::set_uts_name(&k, &m, 0x7000, 7, false), 0);
+    assert_eq!(policy::set_uts_name(&k, &m, 0x7000, 7, true), 0);
+    assert_eq!(policy::set_uts_name(&k, &m, 0x7000, 65, false), EINVAL);
+    let u = user(1000);
+    assert_eq!(policy::set_uts_name(&u, &m, 0x7000, 7, false), EPERM);
+    // euid 0 without the capability (dropped) is refused too
+    {
+        let mut mm = u.0.borrow_mut();
+        let t = mm.threads.get_mut(&100).unwrap();
+        t.uid = [0, 0, 0];
+        t.eff = 0;
+    }
+    assert_eq!(policy::set_uts_name(&u, &m, 0x7000, 7, false), EPERM);
 }

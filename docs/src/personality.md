@@ -1,10 +1,11 @@
 # Personalities: programs of other systems
 
 Source: `src/personality/` (`mod.rs`, `abi.rs`, `freebsd.rs`, `fbsd_calls.rs`, `fbsd_xlat.rs`,
-`fbsd_thr.rs`, `umtx.rs`, `fbsd_tmp.rs`, `fbsd_sysctl.rs`). The hook was built in microkernel
+`fbsd_thr.rs`, `umtx.rs`, `fbsd_svc.rs`, `fbsd_svc_xlat.rs`). The hook was built in microkernel
 wave 5 (Group 14) from the design in [docs/personality-design.md](../personality-design.md),
 section 2 (the "as built" notes are in its section 2.10); the FreeBSD kernel side in wave 12
-(Group FK, design section 4; "as built" in section 4.7).
+(Group FK, design section 4; "as built" in section 4.7); the FreeBSD layouts in the file,
+process and terminal services in wave 12 stage 2 (Group FS, "as built" in section 4.8).
 
 A **personality** is a property of a process, chosen when it `exec`s a program: which
 system the program was built for. Everything that differs between systems hangs off it: the
@@ -90,9 +91,10 @@ only mechanism; layouts of objects a service owns are the services' work):
 | contexts and threads: `getcontext`/`setcontext`/`swapcontext`, `thr_new`/`thr_exit`/`thr_self`/`thr_set_name`/`thr_suspend`/`thr_wake` | kernel-local | `fbsd_thr.rs`, `umtx.rs` |
 | `_umtx_op` (`WAIT`, `WAIT_UINT(_PRIVATE)`, `WAKE(_PRIVATE)`, `NWAKE_PRIVATE`, `MUTEX_TRYLOCK/LOCK/UNLOCK/WAIT/WAKE/WAKE2`, `CV_WAIT/SIGNAL/BROADCAST`, `RW_RDLOCK/WRLOCK/UNLOCK`, `SEM2_WAIT/WAKE`, `ROBUST_LISTS` accepted, `GET/SET_MIN_TIMEOUT`) | kernel-local | `umtx.rs` |
 | `sysarch` (`AMD64_GET/SET_FSBASE`, `GET/SET_GSBASE`, `GET/SET_TLSBASE`), `issetugid`, `__getcwd`, `utrace` (no-op) | kernel-local | `fbsd_calls.rs` |
-| **temporary** (until stage 2): `fstat`, `fstatat`, `getdirentries`, `fstatfs` layouts; `__sysctl`/`__sysctlbyname` for `kern.ostype/osrelease/osrevision/version/hostname/osreldate/usrstack/arandom/argmax/ngroups`, `kern.smp.cpus/maxid`, `kern.sched.cpusetsize(min)`, `kern.proc.osrel`, `hw.machine/machine_arch/ncpu/physmem/pagesize/pagesizes`, `vm.overcommit`, and the name-to-OID node `{0, 3}` | kernel-local, marked `// wave12 FK temporary: moves to <service> in stage 2` | `fbsd_tmp.rs`, `fbsd_sysctl.rs` |
+| the services' calls (stage 2, Group FS): `fstat` (as `newfstatat(fd, NULL, sb, AT_EMPTY_PATH)`), `fstatat`, `statfs`, `fstatfs` (their Linux twins, `pers` 2), `getfsstat`, `pathconf`/`lpathconf`, `fpathconf`, `__realpathat`, `getdirentries` (Hydra-private numbers `LX_FBSD_*`, vfs-server), `__sysctl`, `__sysctlbyname`, `procctl` (private numbers, lx-proc; `net.*` names to lx-net's numbers 0x6760/0x6761), `pipe2` (lx-ipc: bidirectional for FreeBSD), `posix_openpt` (`/dev/ptmx`, unlocked), `ioctl` (the generic `'f'` commands here, the rest to the object's owner: tty-server decodes the terminal ones) | the Linux twin or a private number; the service writes FreeBSD's layout | `fbsd_svc.rs` (`ROWS`) |
+| kernel-local in stage 2: the `fcntl` lock commands with FreeBSD's `struct flock` (the lock table is the kernel's), `F_DUP3FD`, `wait6` (on `waitid`), `getlogin`/`setlogin`, `rtprio`/`rtprio_thread` (the normal class), `exterrctl` (`ENOSYS` quietly) | kernel-local | `fbsd_svc.rs`, pure parts `fbsd_svc_xlat.rs` |
 | "S" stubs: Capsicum (`cap_enter`, `cap_rights_limit`, ... `ENOSYS`, quietly: `capsicum_helpers` carry on), jails (`jail_get` `ENOENT`, the rest `EPERM`), kld/mod (`*find` `ENOENT`, `*next` 0, `kldload` `EPERM`), mount/unmount/nmount/reboot/swapon/swapoff `EPERM`, `chflags` family `EOPNOTSUPP`, MAC and audit getters `ENOSYS` quietly, `cpuset_setaffinity` accepted, `sigfastblock` `ENOSYS` (never asked for: `AT_BSDFLAGS` has no `SIGFASTBLK`) | fixed answers | `freebsd::STUBS` |
-| every other live call (sockets, `ioctl`, `kqueue`, paths' `stat`, `procctl`, ...) | `ENOSYS`, one kernel log line per call: `[persona] FreeBSD <prog>: <call> (<n>) not implemented yet: ENOSYS` | |
+| every other live call (sockets, `kqueue` until Group FN's stage 2, `rfork`, `cpuset`, `timer_create`, ...) | `ENOSYS`, one kernel log line per call: `[persona] FreeBSD <prog>: <call> (<n>) not implemented yet: ENOSYS` | |
 | a number that is no FreeBSD call | `ENOSYS` and `SIGSYS` (FreeBSD's `nosys`) | |
 
 **Translated structures go through the caller's stack:** a call whose Linux form takes a
@@ -172,8 +174,12 @@ the shared page (trampoline and thread start), and FreeBSD's entry registers:
   root): milestones 1–3 and libthr in the FreeBSD root: `rawsys` (static, raw calls),
   `/rescue/echo hi` (static, libc), `/bin/echo hi` (dynamic, rtld), `fbsdthr` (threads,
   mutexes, condition variables, semaphores, TLS, `SA_SIGINFO` with the FreeBSD `ucontext`,
-  `sigaltstack`, `pthread_cancel`), plus `/bin/sh -c 'echo $((1+2))'` as information. Without
-  a FreeBSD root it prints `SKIP` and passes.
+  `sigaltstack`, `pthread_cancel`); since stage 2 (Group FS) also milestone 4 (`/bin/sh -c 'ls -l /;
+  cat /etc/motd'`, the `ls -l` line of `/COPYRIGHT` checked against its stat; `/etc/motd`
+  made from `motd.template` as FreeBSD's `rc.d/motd` does), milestone 5 (`fbsdinfo`), `ps aux`,
+  `top -b -d 1`, `df -h`, `id`, `uname -a`, `date +%s`, and `vi` in a pseudo-terminal (insert
+  a line, `:wq`, the file has it). DIR also holds `fbinfo`. Without a FreeBSD root it prints
+  `SKIP` and passes.
 - `tests/linux/persona_test.c` (`persona.elf`, suite test `persona`): FreeBSD on (the default,
   or the stub table) and `persona=off`; refusals of Mach-O and other systems in both.
 - `tests/freebsd/fbhook.c` (static FreeBSD program, no C library): entry registers, carry
@@ -186,4 +192,8 @@ the shared page (trampoline and thread start), and FreeBSD's entry registers:
   `tests/host/tests/exec.rs` (the FreeBSD exec layout, interpreter agreement),
   `tests/host-w12-fk` (the call table's data, flag and constant translations, `mmap` plans,
   wait status, signal sets, `stack_t`, `siginfo_t`, the `mcontext_t` layout, `_umtx_op`
-  decoding and word rules, `dev_t`, the temporary `stat`/`dirent`/`statfs`/`sysctl` pieces).
+  decoding and word rules, `dev_t`);
+  `tests/host-w12-fs` (the services' layouts in `hydra-rt/src/fbsd.rs`: `stat`, `statfs`,
+  `dirent`, `termios`, `kinfo_proc`, `pathconf`; lx-proc's sysctl tree; tty-server's ioctl
+  plans; `fbsd_svc_xlat.rs`: `net.*` routing, `struct flock`, `wait6`), `tests/host-t30`
+  (`fileh`'s private-number shapes and claims, `LX_FH_KSTAT`).

@@ -426,7 +426,9 @@ pub fn load_linux_exec(
     let addr_of = |off: usize| strings_base + off as u64;
     // The arguments' strings, then the environment's (contiguous: pushed in that order)
     let arg_end = envp_offs.first().copied().unwrap_or(execfn_off);
-    mm.args = (strings_base, addr_of(arg_end), addr_of(execfn_off));
+    // wave12 GFS: from the first argument (FreeBSD's block starts with AT_PAGESIZES and
+    // `ps_strings`: `ps` read them as the command); the same address for Linux
+    mm.args = (addr_of(argv_offs.first().copied().unwrap_or(arg_end)), addr_of(arg_end), addr_of(execfn_off));
 
     // FreeBSD's vector (`sys/sys/elf_common.h` numbers; its words that point into the
     // argument block are known once the block's size is)

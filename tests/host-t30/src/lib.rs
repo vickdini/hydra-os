@@ -956,6 +956,26 @@ pub mod compat {
             /// *stub* vfs-server's chroot moves the caller's CLONE_FS peers (wave 7, Group
             /// 7-3): no peers on the host.
             pub fn chroot_peers(_pid: u64, _root: u64, _root_mnt: usize) {}
+            /// *stub* wave12 GFS: a Linux `struct stat` (only `st_ino`, `st_mode` set).
+            pub struct LinuxStat(pub [u8; 144]);
+            /// *stub* wave12 GFS: the kernel's stat of a descriptor: a vnode's inode as
+            /// `st_ino`, a pipe end as a FIFO; no descriptor: `EBADF`.
+            pub fn fstat_desc(desc: Option<crate::fs::FileDescriptor>) -> Option<Result<LinuxStat, i64>> {
+                let mut b = [0u8; 144];
+                match desc {
+                    Some(crate::fs::FileDescriptor::Vnode(f)) => {
+                        b[8..16].copy_from_slice(&f.lock().ino.to_le_bytes());
+                        b[24..28].copy_from_slice(&0o100644u32.to_le_bytes());
+                    }
+                    Some(_) => b[24..28].copy_from_slice(&0o010600u32.to_le_bytes()),
+                    None => return Some(Err(-9)),
+                }
+                Some(Ok(LinuxStat(b)))
+            }
+            /// *stub* wave12 GFS: the bytes of a [`LinuxStat`].
+            pub fn stat_bytes(st: &LinuxStat) -> &[u8] {
+                &st.0
+            }
             /// *stub* wave10 GV2: a device opened by its number (no devices on the host).
             pub fn open_device(_rdev: u64, _block: bool, _flags: u32, _shown: &str) -> Result<usize, i64> {
                 Err(-6)

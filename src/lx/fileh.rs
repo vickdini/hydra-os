@@ -122,6 +122,13 @@ pub const fn shape(nr: u64) -> Option<Shape> {
         // inotify_rm_watch; fanotify_mark
         253 | 294 | 300 | 254 | 255 => Shape::Notify,
         301 => Shape::NotifyAt3,
+        // wave12 GFS begin: FreeBSD calls without a Linux twin (private numbers, `pers` 2):
+        // getfsstat, pathconf/lpathconf (paths only); fpathconf, __realpathat (a descriptor
+        // argument first); getdirentries (on a handle)
+        crate::ipc::protocol::LX_FBSD_GETFSSTAT | crate::ipc::protocol::LX_FBSD_PATHCONF => Shape::Path,
+        crate::ipc::protocol::LX_FBSD_FPATHCONF | crate::ipc::protocol::LX_FBSD_REALPATHAT => Shape::At0,
+        crate::ipc::protocol::LX_FBSD_GETDIRENTRIES => Shape::Handle,
+        // wave12 GFS end
         _ => return None,
     })
 }
@@ -141,8 +148,23 @@ pub fn claimable(nr: u64) -> bool {
 
 /// Whether vfs-server claimed call `nr`.
 pub fn claimed(nr: u64) -> bool {
+    // wave12 GFS: or one of the FreeBSD private numbers ([`fbsd_bit`])
+    if let Some(bit) = fbsd_bit(nr) {
+        return CLAIMED_FBSD.load(Ordering::Acquire) & bit != 0;
+    }
     nr < 512 && CLAIMED[nr as usize / 64].load(Ordering::Acquire) & (1 << (nr % 64)) != 0
 }
+
+// wave12 GFS begin
+/// The claimed FreeBSD private numbers of the file service (`LX_FBSD_FS_BASE + i`: bit `i`).
+static CLAIMED_FBSD: AtomicU64 = AtomicU64::new(0);
+
+/// The bit of FreeBSD private number `nr` in [`CLAIMED_FBSD`] (`None`: not one with a shape).
+pub fn fbsd_bit(nr: u64) -> Option<u64> {
+    let i = nr.wrapping_sub(crate::ipc::protocol::LX_FBSD_FS_BASE);
+    (i < 32 && shape(nr).is_some()).then(|| 1u64 << i)
+}
+// wave12 GFS end
 
 /// The routing entry of file-service call `nr` (0: the kernel answers it). wave9 G9-C: the
 /// file service is always forwarded (`lx.vfs=kernel` is gone; `lx=kernel` moves the other
@@ -170,6 +192,13 @@ fn apply_locked() {
             super::TABLE[nr as usize].store(entry_for(nr), Ordering::Release);
         }
     }
+    // wave12 GFS: the FreeBSD private numbers with a shape (their entries are in `PRIV`)
+    for i in 0..32u64 {
+        let nr = crate::ipc::protocol::LX_FBSD_FS_BASE + i;
+        if shape(nr).is_some() {
+            super::PRIV[(nr - super::PRIV_BASE) as usize].store(entry_for(nr), Ordering::Release);
+        }
+    }
 }
 
 /// [`LX_FH_CLAIM`]: `(nr, on)`.
@@ -177,6 +206,18 @@ fn claim(nr: u64, on: bool) -> i64 {
     if shape(nr).is_none() {
         return EINVAL;
     }
+    // wave12 GFS begin: a FreeBSD private number
+    if let Some(bit) = fbsd_bit(nr) {
+        let _g = APPLY.lock();
+        if on {
+            CLAIMED_FBSD.fetch_or(bit, Ordering::AcqRel);
+        } else {
+            CLAIMED_FBSD.fetch_and(!bit, Ordering::AcqRel);
+        }
+        apply_locked();
+        return 0;
+    }
+    // wave12 GFS end
     let bit = 1u64 << (nr % 64);
     let _g = APPLY.lock();
     if on {
@@ -1545,6 +1586,9 @@ pub fn ctl(h: SvcId, op: u64, a: u64, b: u64, c: u64) -> i64 {
         // wave8 GF end
         crate::ipc::protocol::LX_FH_TMEM => tmem(a, b, c), // wave9 GM
         crate::ipc::protocol::LX_FH_NS0FUSE => ns0fuse(a, b, &own), // wave10 GV2
+        // wave12 GFS: the kernel's stat of any descriptor of the caller (FreeBSD's fstat)
+        crate::ipc::protocol::LX_FH_KSTAT if own(a) => kstat(a, b, c),
+        crate::ipc::protocol::LX_FH_KSTAT => ESRCH,
         LX_FH_INSTALL | LX_FH_CHDIR | LX_FH_CHROOT => {
             if !own(a) {
                 return ESRCH;
@@ -1596,6 +1640,23 @@ pub fn ctl(h: SvcId, op: u64, a: u64, b: u64, c: u64) -> i64 {
         _ => EINVAL,
     }
 }
+
+// wave12 GFS begin
+/// [`crate::ipc::protocol::LX_FH_KSTAT`]: the Linux `struct stat` of descriptor `fd` of request
+/// `req`'s caller to `buf` (the service's memory).
+fn kstat(req: u64, fd: u64, buf: u64) -> i64 {
+    let fds = match client_fds(req) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    let desc = if (fd as i64) < 0 { None } else { fds.lock().get(fd as usize).cloned() };
+    match crate::compat::linux::vfs::fstat_desc(desc) {
+        Some(Ok(st)) => crate::compat::linux::vfs::copy_out(buf, crate::compat::linux::vfs::stat_bytes(&st)).map_or_else(|e| e, |()| 0),
+        Some(Err(e)) => e,
+        None => EBADF,
+    }
+}
+// wave12 GFS end
 
 /// `[prof] vfs:` line of `linux prof show`.
 pub fn summary() -> String {

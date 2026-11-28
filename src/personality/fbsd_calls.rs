@@ -3,7 +3,9 @@
 //! The handlers behind the table's `R_KERNEL` entries ([`super::freebsd::LOCAL`],
 //! [`super::freebsd::STUBS`]): flag and constant translations onto the Linux calls (the pure
 //! parts are in [`super::fbsd_xlat`]), the mechanism of design 2.8 (signals, contexts,
-//! threads, `_umtx_op`, `sysarch`), and the temporary pieces of [`super::fbsd_tmp`].
+//! threads, `_umtx_op`, `sysarch`). (wave12 GFS: FK's temporary stat/statfs/dirent/sysctl
+//! pieces went to vfs-server and lx-proc; the handlers that send FreeBSD calls to the
+//! services are in [`super::fbsd_svc`], ids 150-199.)
 //!
 //! **Translated structures go through the caller's stack:** a call whose Linux form takes a
 //! different structure (a 64-bit signal mask, Linux's `stack_t`, a `struct rlimit` with
@@ -13,7 +15,6 @@
 //! Calls whose Linux result is smaller than FreeBSD's structure (`fstat`, `fstatfs`,
 //! `getdirentries`) let Linux write into the caller's own buffer and convert in place.
 
-use super::fbsd_tmp as tmp;
 use super::fbsd_xlat as x;
 use super::{linux_call, Ret};
 use crate::arch::syscall::SyscallFrame;
@@ -143,18 +144,8 @@ pub const L_SYSARCH: u16 = 55;
 pub const L_ISSETUGID: u16 = 56;
 /// Handler id ([`local_call`]).
 pub const L_GETCWD: u16 = 57;
-/// Handler id ([`local_call`]).
-pub const L_SYSCTL: u16 = 60;
-/// Handler id ([`local_call`]).
-pub const L_SYSCTLBYNAME: u16 = 61;
-/// Handler id ([`local_call`]).
-pub const L_FSTAT: u16 = 62;
-/// Handler id ([`local_call`]).
-pub const L_FSTATAT: u16 = 63;
-/// Handler id ([`local_call`]).
-pub const L_GETDIRENTRIES: u16 = 64;
-/// Handler id ([`local_call`]).
-pub const L_FSTATFS: u16 = 65;
+// (60-65 were FK's temporary sysctl/stat/dirent/statfs handlers: wave12 GFS moved them
+// into lx-proc and vfs-server, see `super::fbsd_svc`)
 /// Handler id ([`local_call`]).
 pub const L_FCNTL: u16 = 66;
 /// Handler id ([`local_call`]).
@@ -398,7 +389,7 @@ pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
             e => e,
         }),
         // --- descriptors ---
-        L_FCNTL => ok(fcntl(a[0], a[1], a[2])),
+        L_FCNTL => ok(super::fbsd_svc::fcntl(f, a)), // wave12 GFS: + the lock commands
         L_PIPE2 => Ret::of(lx(293, [a[0], pipe_flags(a[1]), 0, 0, 0, 0])),
         L_KMQ_OPEN => ok(mq_name(a[0]).map(|p| lx(240, [p, x::open_flags(a[1]) & !x::lo::LARGEFILE, a[2], a[3], 0, 0]))),
         L_KMQ_UNLINK => ok(mq_name(a[0]).map(|p| lx(241, [p, 0, 0, 0, 0, 0]))),
@@ -444,13 +435,8 @@ pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
         L_THR_WAKE => Ret::of(super::umtx::thr_wake(a[0])),
         L_UMTX_OP => Ret::of(super::umtx::op(a[0], a[1], a[2], a[3], a[4])),
         L_SYSARCH => ok(sysarch(a[0], a[1])),
-        // --- temporary (stage 2 moves them into the services) ---
-        L_SYSCTL => ok(super::fbsd_sysctl::sysctl(f, a)),
-        L_SYSCTLBYNAME => ok(super::fbsd_sysctl::sysctlbyname(f, a)),
-        L_FSTAT => ok(fstat(a[1], lx(5, [a[0], a[1], 0, 0, 0, 0]))),
-        L_FSTATAT => ok(fstat(a[2], lx(262, [fd(a[0]), a[1], a[2], x::at_flags(a[3]), 0, 0]))),
-        L_FSTATFS => ok(fstatfs(a[0], a[1])),
-        L_GETDIRENTRIES => ok(getdirentries(a[0], a[1], a[2], a[3])),
+        // wave12 GFS: the calls that go to the services (vfs-server, lx-proc) and the small ones
+        150..=199 => super::fbsd_svc::local_call(id, f, a),
         // --- fixed answers ---
         L_ZERO => Ret::of(0),
         L_EPERM => Ret::of(EPERM),
@@ -635,7 +621,7 @@ fn cpuset_getaffinity(a: [u64; 6]) -> Result<i64, i64> {
 // ----------------------------------------------------------------------
 
 /// `fcntl`'s descriptor commands (the lock commands are stage 2's: `ENOSYS`, logged).
-fn fcntl(fd: u64, cmd: u64, arg: u64) -> Result<i64, i64> {
+pub(super) fn fcntl(fd: u64, cmd: u64, arg: u64) -> Result<i64, i64> {
     match x::fcntl_cmd(cmd) {
         x::Fcntl::Linux { cmd: lc, setfl, getfl } => {
             let la = if setfl { x::open_flags(arg) & !x::lo::LARGEFILE } else { arg };
@@ -814,60 +800,4 @@ fn sysarch(op: u64, parms: u64) -> Result<i64, i64> {
         137 => Ok(0), // AMD64_DISABLE_TLSBASE
         _ => Err(EINVAL),
     }
-}
-
-// ----------------------------------------------------------------------
-// Temporary: stat, statfs, dirent (stage 2: vfs-server)
-// ----------------------------------------------------------------------
-
-/// `fstat`/`fstatat`: Linux wrote its `struct stat` (144 bytes) into the caller's buffer
-/// `sb` (224 bytes); it becomes FreeBSD's there.
-// wave12 FK temporary: moves to vfs-server in stage 2
-fn fstat(sb: u64, r: i64) -> Result<i64, i64> {
-    if r != 0 {
-        return Ok(r);
-    }
-    let l = get(sb, tmp::LINUX_STAT)?;
-    put(sb, &tmp::stat_from_linux(&l))?;
-    Ok(0)
-}
-
-/// `fstatfs(fd, buf)`: Linux's `struct statfs` (120 bytes) in the caller's buffer (2,344),
-/// converted there.
-// wave12 FK temporary: moves to vfs-server in stage 2
-fn fstatfs(fd: u64, buf: u64) -> Result<i64, i64> {
-    let r = lx(138, [fd, buf, 0, 0, 0, 0]);
-    if r != 0 {
-        return Ok(r);
-    }
-    let l = get(buf, tmp::LINUX_STATFS)?;
-    let mut out = alloc::vec![0u8; tmp::FBSD_STATFS];
-    tmp::statfs_from_linux(&l, &mut out);
-    put(buf, &out)?;
-    Ok(0)
-}
-
-/// `getdirentries(fd, buf, nbytes, basep)`: Linux's `getdents64` into the caller's buffer
-/// (asking for 3/4 of it, so FreeBSD's longer records always fit), converted there; `*basep`
-/// = the directory position before the read.
-// wave12 FK temporary: moves to vfs-server in stage 2
-fn getdirentries(fd: u64, buf: u64, nbytes: u64, basep: u64) -> Result<i64, i64> {
-    let nbytes = nbytes.min(1 << 20) as usize;
-    let ask = tmp::linux_dirent_budget(nbytes);
-    if ask < 32 {
-        return Err(EINVAL);
-    }
-    let pos = lx(8, [fd, 0, 1, 0, 0, 0]).max(0) as u64; // lseek(fd, 0, SEEK_CUR)
-    let r = lx(217, [fd, buf, ask as u64, 0, 0, 0]);
-    if r < 0 {
-        return Ok(r);
-    }
-    let l = get(buf, r as usize)?;
-    let mut out = alloc::vec::Vec::with_capacity(nbytes);
-    tmp::dirents_from_linux(&l, &mut out, nbytes);
-    put(buf, &out)?;
-    if basep != 0 {
-        put(basep, &pos.to_le_bytes())?;
-    }
-    Ok(out.len() as i64)
 }

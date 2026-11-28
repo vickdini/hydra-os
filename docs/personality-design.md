@@ -832,7 +832,59 @@ The kernel side of the FreeBSD front end is in `src/personality/` (module page:
   the Ubuntu root, which cannot see the pool root; hydra-shell's `freebsd` command takes the
   pool's `/freebsd` if one exists.
 - **What `rtld`, `echo` and `sh -c` still log** (stage 2): `rtprio_thread` and `exterrctl`
-  (FreeBSD 15's libc start; both harmless as `ENOSYS`).
+  (FreeBSD 15's libc start; both harmless as `ENOSYS`). (Stage 2: both answer quietly now.)
+
+### 4.8 As built in wave 12 stage 2 (Group FS): files, processes, terminals in the services
+
+Milestones 4 and 5 pass (suite test `fbsdrun`), with `ps aux`, `top -b -d 1`, `df -h`, `id`,
+`uname -a`, `date` and `vi` in a pseudo-terminal; `kyua test -k /usr/tests/lib/libc/Kyuafile`
+passes 1,470 of 1,757 test cases (79 skipped: 1,470 of 1,678 applicable, 88 %; 397 s on 2 CPUs).
+FK's temporary in-kernel layouts are gone (`fbsd_tmp.rs`, `fbsd_sysctl.rs` and their callers:
+about 500 lines).
+
+- **How a FreeBSD call reaches a service** (agreed with Group FN in the shared notes): a call with
+  a Linux twin of the same argument shape goes as the twin with `LxCall::pers` = 2 and the
+  FreeBSD layout in the caller's memory (`fstat` as `newfstatat(fd, NULL, sb, AT_EMPTY_PATH)`,
+  `fstatat`, `statfs`, `fstatfs`, `pipe2`, `ioctl`); a call **without** a twin gets a
+  Hydra-private number in the `PRIV` range (`lx::PRIV_BASE`), FreeBSD's arguments unchanged:
+  0x6740 `__sysctl`, 0x6741 `__sysctlbyname`, 0x6746 `procctl` (lx-proc); 0x6742 `getfsstat`,
+  0x6743 `pathconf`/`lpathconf`, 0x6744 `fpathconf`, 0x6745 `__realpathat`, 0x6747
+  `getdirentries` (vfs-server; `fileh` knows their shapes and vfs-server claims them like the
+  Linux numbers). Group FS has 0x6740–0x675F, Group FN 0x6760–0x677F (`net.*` names: the
+  kernel's `__sysctl` handler peeks the name and sends them to 0x6760/0x6761). The Linux path
+  does not change: no Linux number changed its route.
+- **vfs-server** converts its Linux answer at the end (`calls/fbsd.rs`: `out_stat`,
+  `out_statfs`), so every path (handles, FUSE, the console's numbers, tmpfs) gives the same
+  FreeBSD layout. `fstat` of a descriptor that is not one of its handles (a pipe, a terminal,
+  a socket, a device) asks the kernel for its Linux stat (`SYS_LX_OBJ` op 84 `LX_FH_KSTAT`).
+  `getdirentries` writes the records and `*basep` before it moves the handle's position (FK
+  review item 5). The services a walk redirects to (lx-proc's `/proc`, tty-server's
+  `/dev/pts`) convert their `stat` answers too.
+- **lx-proc** has the sysctl tree (`fbsd_tree.rs`, about 150 names: 4.4's first set and what
+  `ps`, `top`, `df`, `sysctl -a`, `getconf` ask for), by MIB and by name, the meta nodes
+  `{0,1}` name, `{0,2}`/`{0,7}` next, `{0,3}` name to OID, `{0,4}` format, `{0,5}` description,
+  and `kern.proc` with FreeBSD's 1,088-byte `kinfo_proc` from the `/proc` info primitives (every
+  process of the system: Linux ones too). The answer convention is FreeBSD's (FK review item
+  4: a buffer without `oldlenp` is `ENOMEM`). `procctl`: the reaper, trace, death-signal and
+  no-new-privileges commands on the process primitives; the ASLR/stack-gap/W^X ones answer
+  "not forced".
+- **tty-server** decodes FreeBSD's terminal commands (`fbsd_tty.rs`) onto its Linux line
+  discipline: `TIOCGETA`/`TIOCSETA*` through `hydra_rt::fbsd::termios_*` (layout, flags,
+  speeds, 20 control characters with `_POSIX_VDISABLE` 0xff), `TIOCGWINSZ`/`TIOCSWINSZ`,
+  process groups, `TIOCSCTTY`, flush/drain/stop/start, `TIOCGPTN`, `TIOCPTMASTER`, `FIODGNAME`
+  (FreeBSD's `ptsname`). `posix_openpt` opens `/dev/ptmx` with the slave unlocked (FreeBSD has
+  no lock).
+- **lx-ipc**: a FreeBSD pipe is two pipes, one each way; each end reads one and writes the
+  other, and its readiness word is the union of both.
+- **Kernel-local** (the kernel owns the object): the `fcntl` lock commands (the lock table is
+  the kernel's; FreeBSD's `struct flock` is translated), `F_DUP3FD`, `wait6` on `waitid`,
+  `getlogin`/`setlogin` per session, `rtprio`/`rtprio_thread` (normal class), `exterrctl`.
+- **Not yet** (what `ls`, `ps`, `top`, `vi` and `kyua` still miss): the controlling terminal in
+  `kinfo_proc` (`ps`'s TT column is `-`), `ki_pctcpu`, `rfork` (`posix_spawn`, 19 kyua cases),
+  `timer_create`, `cpuset_getid`/`cpuset`, `fexecve`, `revoke`, the SysV message queues' FreeBSD
+  `msqid_ds`, `chflags` (EOPNOTSUPP), `THR_SUSPENDED`, the 8 MiB stack limit (FreeBSD's is
+  512 MiB: `regex/exhaust_test` overflows it), and the sockets (Group FN). After an lx-ipc
+  restart a FreeBSD pipe comes back as two read-only ends.
 
 ## 5. macOS against the BSD core
 

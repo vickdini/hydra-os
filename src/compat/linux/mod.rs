@@ -1793,6 +1793,11 @@ static REPORTED_ENOSYS: Mutex<[u64; 8]> = Mutex::new([0; 8]);
 /// * `num` - Unimplemented system call number.
 /// * `args` - First three system call arguments for diagnostic logging.
 fn report_unimplemented(num: u64, args: [u64; 3]) {
+    // wave12 GFS: a FreeBSD private number its service did not take (a descriptor that is not
+    // one of the service's, the service not up): ENOSYS quietly, FreeBSD's C library falls back
+    if (0x6740..0x6780).contains(&num) {
+        return;
+    }
     if num >= 512 {
         crate::kprintln!("[linux] unimplemented syscall {} ({:#x}, {:#x}, {:#x})", num, args[0], args[1], args[2]);
         return;

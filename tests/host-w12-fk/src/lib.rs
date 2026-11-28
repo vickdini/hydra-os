@@ -1,5 +1,5 @@
 //! Group FK's host build (wave 12): the FreeBSD personality's pure files, compiled from
-//! their own sources (`src/personality/abi.rs`, `fbsd_xlat.rs`, `fbsd_tmp.rs`). Tests in
+//! their own sources (`src/personality/abi.rs`, `fbsd_xlat.rs`). Tests in
 //! `tests.rs`.
 #![allow(dead_code)]
 
@@ -11,8 +11,6 @@ pub mod personality {
     pub mod abi;
     #[path = "../../../../src/personality/fbsd_xlat.rs"]
     pub mod fbsd_xlat;
-    #[path = "../../../../src/personality/fbsd_tmp.rs"]
-    pub mod fbsd_tmp;
 }
 
 #[cfg(test)]

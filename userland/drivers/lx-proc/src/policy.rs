@@ -577,6 +577,12 @@ fn set_uts<K: Kernel, M: Mem>(k: &K, m: &M, name: u64, len: u64, domain: bool) -
     k.op(LXP_UTS_SET, &mut io).min(0)
 }
 
+/// wave12 GFS: FreeBSD's `kern.hostname`/`kern.domainname` writes (lx-proc's sysctl) under
+/// the same rule as `sethostname`/`setdomainname` ([`set_uts`]).
+pub fn set_uts_name<K: Kernel, M: Mem>(k: &K, m: &M, name: u64, len: u64, domain: bool) -> i64 {
+    set_uts(k, m, name, len, domain)
+}
+
 /// `unshare(flags)`: the rules; the kernel then makes the namespaces.
 fn unshare<K: Kernel>(k: &K, flags: u64) -> Out {
     const ALLOWED: u64 = CLONE_NEW_ALL | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_VM | CLONE_THREAD | CLONE_SYSVSEM;

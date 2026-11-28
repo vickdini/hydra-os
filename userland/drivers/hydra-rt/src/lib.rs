@@ -25,6 +25,8 @@ pub mod port;
 pub mod svccall;
 pub mod sys;
 pub mod svcrt;
+// wave12 GFS: FreeBSD layouts the services share (stat, statfs, dirent, termios, kinfo_proc)
+pub mod fbsd;
 
 /// Message codes shared with the kernel (one source: the kernel's `ipc/protocol.rs`).
 #[path = "../../../../src/ipc/protocol.rs"]

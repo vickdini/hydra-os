@@ -713,6 +713,10 @@ pub fn obj_ctl(op: u64, a: u64, b: u64, c: u64) -> i64 {
     if op == crate::ipc::protocol::LX_FH_LANDLOCK || op == crate::ipc::protocol::LX_FH_ABAC {
         return super::fileh::ctl(h, op, a, b, c);
     }
+    // wave12 GFS: the kernel's stat of a caller's descriptor for the file service (84)
+    if op == crate::ipc::protocol::LX_FH_KSTAT {
+        return super::fileh::ctl(h, op, a, b, c);
+    }
     // wave9 GM begin: the in-memory tmpfs files (78)
     if op == crate::ipc::protocol::LX_FH_TMEM {
         return super::fileh::ctl(h, op, a, b, c);

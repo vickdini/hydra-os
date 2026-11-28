@@ -13,7 +13,7 @@
 //! | the "D" calls (same operation, errno only) | `LINUX_AS`: the Linux call, same arguments; the result in FreeBSD's convention |
 //! | flag and constant translations the kernel owns: `open`/`openat` and the `AT_*` calls, `mmap`/`mprotect`/`madvise`/`minherit`/`msync`, clocks, `RLIMIT_*`, `wait4`, signal sets, `fcntl`'s descriptor commands, `pipe2`, `getpriority`, `posix_fallocate`/`posix_fadvise`, scheduling policies | kernel-local, in [`super::fbsd_calls`] |
 //! | mechanism: signals (`sigaction`, `sigreturn`, `sigprocmask`...), `getcontext`/`setcontext`/`swapcontext`, `thr_*`, `_umtx_op` ([`super::umtx`]), `sysarch`, `issetugid`, `__getcwd`, `utrace` | kernel-local |
-//! | **temporary**: `fstat`, `fstatat`, `getdirentries`, `fstatfs` and a few `sysctl` names ([`super::fbsd_tmp`]) | kernel-local until stage 2 moves them into vfs-server and lx-proc |
+//! | wave12 GFS: the services' calls: `fstat`/`fstatat`/`statfs`/`fstatfs`/`getdirentries`/`getfsstat`/`pathconf`/`__realpathat` (vfs-server), `__sysctl`/`__sysctlbyname`/`procctl` (lx-proc; `net.*` to lx-net), the `fcntl` lock commands, `wait6`, `getlogin`/`setlogin`, `rtprio_thread` ([`super::fbsd_svc::ROWS`]) | the Linux twin or a private number with `pers` = 2; the service writes FreeBSD's layout |
 //! | the "S" stubs: Capsicum (`ENOSYS`, quietly: `capsicum_helpers` carry on), jails, kld, mount, MAC, audit | fixed answers, see [`entries`] |
 //! | every other FreeBSD call (sockets, `ioctl`, `kqueue`, `stat` by path, ...) | `ENOSYS` with one log line per call naming it (`[persona] FreeBSD <prog>: <call> (n) not implemented yet`) |
 //! | a number FreeBSD does not have | `ENOSYS` and `SIGSYS` (FreeBSD's `nosys`) |
@@ -92,7 +92,7 @@ pub use super::fbsd_xlat::DIRECT;
 
 
 /// The kernel-local calls: FreeBSD number, handler ([`super::fbsd_calls`]).
-pub const LOCAL: [(u16, u16); 89] = [
+pub const LOCAL: [(u16, u16); 83] = [
     (5, c::L_OPEN),
     (7, c::L_WAIT4),
     (17, c::L_BREAK),
@@ -111,7 +111,6 @@ pub const LOCAL: [(u16, u16); 89] = [
     (183, c::L_SETEUID),
     (194, c::L_GETRLIMIT),
     (195, c::L_SETRLIMIT),
-    (202, c::L_SYSCTL),
     (232, c::L_CLOCK_GETTIME),
     (233, c::L_CLOCK_SETTIME),
     (234, c::L_CLOCK_GETRES),
@@ -165,13 +164,8 @@ pub const LOCAL: [(u16, u16); 89] = [
     (545, c::L_PPOLL),
     (546, c::L_FUTIMENS),
     (547, c::L_UTIMENSAT),
-    (551, c::L_FSTAT),
-    (552, c::L_FSTATAT),
-    (554, c::L_GETDIRENTRIES),
-    (556, c::L_FSTATFS),
     (559, c::L_MKNODAT),
     (568, c::L_FUNLINKAT),
-    (570, c::L_SYSCTLBYNAME),
     (573, c::L_ENOSYS_QUIET), // sigfastblock: never asked for (AT_BSDFLAGS has no SIGFASTBLK)
     (581, c::L_SCHED_GETCPU),
     (585, c::L_TIMERFD_CREATE),
@@ -258,6 +252,13 @@ const fn entries() -> [u32; TABLE_LEN] {
         e[STUBS[i].0 as usize] = local(STUBS[i].1, 0);
         i += 1;
     }
+    // wave12 GFS begin: the calls the file, process and terminal services answer
+    let mut i = 0;
+    while i < super::fbsd_svc::ROWS.len() {
+        e[super::fbsd_svc::ROWS[i].0 as usize] = super::fbsd_svc::ROWS[i].1;
+        i += 1;
+    }
+    // wave12 GFS end
     e
 }
 

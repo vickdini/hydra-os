@@ -42,6 +42,9 @@ mod policy;
 mod trace;
 // wave10 G7b-2: `/proc` (moved here from linux-server)
 mod procfs;
+// wave12 GFS: FreeBSD's sysctl tree and procctl
+mod fbsd;
+pub mod fbsd_tree;
 
 /// The protocol's names (the kernel's `ipc/protocol.rs`).
 pub mod proto {
@@ -119,6 +122,10 @@ impl Mem for CallerMem<'_> {
 /// Serves one forwarded call.
 fn serve(c: &LxCall, page: *mut u8) -> Answer {
     let cx = Cx::from_call(c, page);
+    // wave12 GFS: FreeBSD's __sysctl, __sysctlbyname, procctl (private numbers)
+    if let Some(r) = fbsd::serve(&cx) {
+        return (r, 0);
+    }
     // wave10 G7b-2 begin: `/proc` path calls the file service redirected here, and the
     // kernel's remakes of open `/proc` files
     if c.redirs != 0 && procfs::is_path_call(c.nr) {

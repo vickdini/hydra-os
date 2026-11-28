@@ -336,6 +336,17 @@ pub const MOVED_PROC: &[(u64, u32, SvcId)] = &[
     (103, 0, crate::ipc::protocol::LXS_PROC),
 ];
 
+// wave12 GFS begin
+/// FreeBSD calls without a Linux twin answered by lx-proc (Hydra-private numbers, the
+/// caller's `pers` = 2): `__sysctl`, `__sysctlbyname`, `procctl`. (The `net.*` names go to
+/// lx-net's numbers instead: `personality::fbsd_svc`.)
+pub const MOVED_FBSD_FS: &[(u64, u32, SvcId)] = &[
+    (crate::ipc::protocol::LX_FBSD_SYSCTL, T_FSCTX, crate::ipc::protocol::LXS_PROC),
+    (crate::ipc::protocol::LX_FBSD_SYSCTLBYNAME, T_FSCTX, crate::ipc::protocol::LXS_PROC),
+    (crate::ipc::protocol::LX_FBSD_PROCCTL, T_FSCTX, crate::ipc::protocol::LXS_PROC),
+];
+// wave12 GFS end
+
 // wave10 G8-1 begin
 /// The tracing calls lx-proc decides (wave 10, Group 8-1): `ptrace` (only its attach family
 /// and options that suspend seccomp: [`forward`] sends every other request to the kernel at
@@ -578,6 +589,12 @@ pub fn set_forwarding() {
         // (wave7 G7-1: + vfs-server's)
         PRIV[(nr - PRIV_BASE) as usize].store(ent(bits, s), Ordering::Release);
     }
+    // wave12 GFS begin: FreeBSD calls without a Linux twin that lx-proc answers (the file
+    // service's private numbers get their entries from `fileh` once claimed)
+    for &(nr, bits, s) in MOVED_FBSD_FS {
+        PRIV[(nr - PRIV_BASE) as usize].store(ent(bits, s), Ordering::Release);
+    }
+    // wave12 GFS end
     // Socket routing (Group 12)
     let mut families = 0u64;
     for &(f, s) in MOVED_FAMILIES {
