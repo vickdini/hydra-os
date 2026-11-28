@@ -162,8 +162,8 @@ void _start(long *ap)
     struct fsigaction ign = { (void *)1, 0, { 0, 0, 0, 0 } };
     r = sys(SYS_sigaction, FBSD_SIGSYS, (long)&ign, 0, 0, 0);
     check(!r.carry && r.val == 0, 10, "sigaction(SIGSYS 12, SIG_IGN)");
-    r = sys(555, 1, 2, 3, 4, 5);
-    check(r.carry && r.val == FBSD_ENOSYS, 11, "unknown call 555: carry set, FreeBSD ENOSYS 78 (Linux's is 38)");
+    r = sys(999, 1, 2, 3, 4, 5); /* (wave12 GFS: 555 is statfs, served by vfs-server) */
+    check(r.carry && r.val == FBSD_ENOSYS, 11, "unknown call 999: carry set, FreeBSD ENOSYS 78 (Linux's is 38)");
 
     long tid = 0;
     r = sys(SYS_thr_self, (long)&tid, 0, 0, 0, 0);
