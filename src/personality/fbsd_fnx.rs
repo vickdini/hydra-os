@@ -605,6 +605,46 @@ pub fn sock_flags(t: u64) -> Option<u64> {
 }
 
 // ----------------------------------------------------------------------
+// poll's event bits
+// ----------------------------------------------------------------------
+
+/// FreeBSD `poll` events asked for, as Linux's: `POLLRDNORM` (what FreeBSD's resolver asks
+/// for) is also `POLLIN` (Hydra's readiness words carry `POLLIN`), `POLLWRBAND` 0x100 is
+/// 0x200, `POLLRDHUP` 0x4000 is 0x2000; `POLLINIGNEOF` 0x2000 is dropped.
+pub fn poll_in(e: u16) -> u16 {
+    let mut l = e & 0x00ff; // IN PRI OUT(=WRNORM) ERR HUP NVAL RDNORM RDBAND
+    if e & 0x40 != 0 {
+        l |= 0x1;
+    }
+    if e & 0x100 != 0 {
+        l |= 0x200;
+    }
+    if e & 0x4000 != 0 {
+        l |= 0x2000;
+    }
+    l
+}
+
+/// Linux `revents` back in FreeBSD's bits, for the events `asked` (FreeBSD's): `POLLIN`
+/// answers an asked `POLLRDNORM` too.
+pub fn poll_out(r: u16, asked: u16) -> u16 {
+    let mut f = r & 0x00ff;
+    if r & 0x1 != 0 && asked & 0x40 != 0 {
+        f |= 0x40;
+    }
+    if r & 0x1 != 0 && asked & 0x1 == 0 {
+        f &= !0x1;
+    }
+    if r & 0x200 != 0 {
+        f |= 0x100;
+    }
+    if r & 0x2000 != 0 {
+        f |= 0x4000;
+    }
+    f
+}
+
+// ----------------------------------------------------------------------
 // The generic ioctl
 // ----------------------------------------------------------------------
 

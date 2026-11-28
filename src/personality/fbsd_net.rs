@@ -47,9 +47,15 @@ pub const L_SOCKETPAIR: u16 = 124;
 pub const L_ACCEPT4: u16 = 125;
 /// Handler id: `ioctl`.
 pub const L_IOCTL: u16 = 126;
+/// Handler id: `poll`.
+pub const L_POLL: u16 = 127;
+/// Handler id: `ppoll`.
+pub const L_PPOLL: u16 = 128;
 
 /// This group's rows of the FreeBSD table: FreeBSD number, entry.
-pub const ROWS: [(u16, u32); 18] = [
+pub const ROWS: [(u16, u32); 20] = [
+    (209, local(L_POLL, 0)),  // poll (was FK's LINUX_AS(7)): FreeBSD's event bits
+    (545, local(L_PPOLL, 0)), // ppoll: FK's handler with FreeBSD's event bits around it
     (362, local(L_KQUEUE, 0)),
     (583, local(L_KQUEUEX, 0)),
     (560, local(L_KEVENT, 0)),
@@ -75,8 +81,40 @@ fn scratch(f: &SyscallFrame, len: usize) -> u64 {
     (f.rsp.wrapping_sub(512 + len as u64)) & !0xF
 }
 
+/// Runs `call` with the `pollfd` array at `fds` (`n` entries) holding Linux's event bits,
+/// then puts FreeBSD's back (events as given, `revents` translated).
+fn with_poll_bits(fds: u64, n: u64, call: impl FnOnce() -> Ret) -> Ret {
+    if n == 0 || n > 65536 || fds == 0 {
+        return call();
+    }
+    let Ok(mut b) = crate::compat::linux::vfs::copy_in(fds, n as usize * 8) else { return Ret::of(EFAULT) };
+    let asked: alloc::vec::Vec<u16> = b.chunks_exact(8).map(|c| u16::from_le_bytes([c[4], c[5]])).collect();
+    for (c, &e) in b.chunks_exact_mut(8).zip(&asked) {
+        c[4..6].copy_from_slice(&x::poll_in(e).to_le_bytes());
+    }
+    if crate::compat::linux::vfs::copy_out(fds, &b).is_err() {
+        return Ret::of(EFAULT);
+    }
+    let r = call();
+    if let Ok(mut b) = crate::compat::linux::vfs::copy_in(fds, n as usize * 8) {
+        for (c, &e) in b.chunks_exact_mut(8).zip(&asked) {
+            let rev = u16::from_le_bytes([c[6], c[7]]);
+            c[4..6].copy_from_slice(&e.to_le_bytes());
+            c[6..8].copy_from_slice(&x::poll_out(rev, e).to_le_bytes());
+        }
+        let _ = crate::compat::linux::vfs::copy_out(fds, &b);
+    }
+    r
+}
+
 /// One of this group's kernel-local calls.
 pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
+    if id == L_POLL {
+        return with_poll_bits(a[0], a[1], || Ret::of(linux_call(7, [a[0], a[1], a[2], 0, 0, 0])));
+    }
+    if id == L_PPOLL {
+        return with_poll_bits(a[0], a[1], || super::fbsd_calls::local_call(super::fbsd_calls::L_PPOLL, f, a));
+    }
     Ret::of(match id {
         L_KQUEUE => super::fbsd_kq::kqueue(0),
         L_KQUEUEX => super::fbsd_kq::kqueue(a[0]),

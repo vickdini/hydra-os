@@ -271,6 +271,48 @@ pub fn cmsgs_out(l: &[u8]) -> Vec<u8> {
     out
 }
 
+/// FreeBSD control messages (`socklen_t cmsg_len; int level; int type;` data at 16) in
+/// Linux's form (`size_t cmsg_len`): `SOL_SOCKET` 0xffff is 1; `SCM_RIGHTS` 1 stays;
+/// `SCM_CREDS` (3, the kernel fills in the sender) is dropped: the receiver's side attaches
+/// credentials itself. `None`: a malformed buffer.
+pub fn cmsgs_in(f: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(f.len());
+    let mut off = 0;
+    while off + 16 <= f.len() {
+        let len = u32::from_le_bytes(f[off..off + 4].try_into().unwrap()) as usize;
+        if len < 16 || off + len > f.len() {
+            return None;
+        }
+        let level = u32::from_le_bytes(f[off + 4..off + 8].try_into().unwrap());
+        let ty = u32::from_le_bytes(f[off + 8..off + 12].try_into().unwrap());
+        let l = if level == 0xffff { 1 } else { level };
+        if !(l == 1 && ty == 3) {
+            out.extend_from_slice(&(len as u64).to_le_bytes());
+            out.extend_from_slice(&l.to_le_bytes());
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&f[off + 16..off + len]);
+            while out.len() % 8 != 0 {
+                out.push(0);
+            }
+        }
+        off += (len + 7) & !7;
+    }
+    Some(out)
+}
+
+/// FreeBSD's `struct xucred` (`LOCAL_PEERCRED`, 88 bytes) for `uid`, its groups, `pid`.
+pub fn xucred(uid: u32, groups: &[u32], pid: u32) -> Vec<u8> {
+    let mut b = alloc::vec![0u8; 88];
+    b[4..8].copy_from_slice(&uid.to_le_bytes());
+    let n = groups.len().min(16);
+    b[8..10].copy_from_slice(&(n as i16).to_le_bytes());
+    for (i, g) in groups.iter().take(n).enumerate() {
+        b[12 + i * 4..16 + i * 4].copy_from_slice(&g.to_le_bytes());
+    }
+    b[80..84].copy_from_slice(&pid.to_le_bytes());
+    b
+}
+
 /// Linux errno (positive) to FreeBSD's (`docs/personality-errno.md`; the kernel's
 /// `abi::FREEBSD_ERRNO`): what `SO_ERROR` hands back.
 pub fn errno_out(e: u32) -> u32 {

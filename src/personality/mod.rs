@@ -424,6 +424,13 @@ pub fn syscall(frame: &mut SyscallFrame, fpu: *mut FpuState, t: &'static Table) 
         }
     };
     crate::task::CURRENT_SYSCALL.store(u64::MAX, Ordering::Relaxed);
+    // wave12 GFN begin: `linux trace on [filter]` shows FreeBSD calls too (personality number,
+    // arguments, internal result)
+    if crate::compat::linux::TRACE_SYSCALLS.load(Ordering::Relaxed) && crate::compat::linux::trace_matches_current() {
+        let (tid, _) = crate::compat::linux::proc::current_ids();
+        crate::kprintln!("[ftrace] {} {}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}) = {}", tid, fbsd_xlat::name(nr).unwrap_or("?"), args[0], args[1], args[2], args[3], args[4], ret.r);
+    }
+    // wave12 GFN end
     if linux_nr != u64::MAX && crate::compat::linux::changes_identity(linux_nr) {
         crate::compat::linux::ident_changed();
     }

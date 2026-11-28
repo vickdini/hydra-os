@@ -592,7 +592,7 @@ fn deliver(cx: &Cx, iov: &Iov, kind: RecvKind, flags: u64, passcred: bool, g: Go
         }
         RecvKind::Msg { msg, mmsg } => {
             let r = (|| -> Result<i64, i64> {
-                let mut hdr = cx.copy_in(msg, 56)?;
+                let mut hdr = msghdr_in(cx, msg)?;
                 let (control, cap) = (Cx::u64_at(&hdr, 32), Cx::u64_at(&hdr, 40) as usize);
                 let cred = if passcred { g.cred } else { None };
                 let (used, mut mflags) = build_control(cx, control, cap, g.fds, cred, flags & MSG_CMSG_CLOEXEC != 0, after)?;
@@ -604,7 +604,7 @@ fn deliver(cx: &Cx, iov: &Iov, kind: RecvKind, flags: u64, passcred: bool, g: Go
                 hdr[8..12].copy_from_slice(&0u32.to_le_bytes());
                 hdr[40..48].copy_from_slice(&(used as u64).to_le_bytes());
                 hdr[48..52].copy_from_slice(&mflags.to_le_bytes());
-                cx.copy_out(msg, &hdr)?;
+                msghdr_out(cx, msg, &hdr)?;
                 if mmsg {
                     cx.copy_out(msg + 56, &(n as u32).to_le_bytes())?;
                     return Ok(1);
@@ -674,6 +674,9 @@ fn build_control(cx: &Cx, ptr: u64, cap: usize, fds: Vec<u64>, cred: Option<Ucre
             flags |= MSG_CTRUNC;
         }
     }
+    if is_fbsd(cx) {
+        out = crate::fbsd::cmsgs_out(&out); // (the same lengths)
+    }
     let used = out.len().min(cap);
     if used > 0 {
         cx.copy_out(ptr, &out[..used])?;
@@ -695,6 +698,7 @@ fn parse_control(cx: &Cx, ptr: u64, len: u64) -> Result<(Vec<u64>, Vec<(u32, u32
         return Err(EINVAL);
     }
     let buf = cx.copy_in(ptr, len as usize)?;
+    let buf = if is_fbsd(cx) { crate::fbsd::cmsgs_in(&buf).ok_or(EINVAL)? } else { buf };
     let mut fds: Vec<u64> = Vec::new();
     let mut off = 0;
     while off + 16 <= buf.len() {
@@ -1142,7 +1146,7 @@ fn read_addr(cx: &Cx, ptr: u64, len: u64) -> Result<Addr, i64> {
     if !(2..=110).contains(&len) {
         return Err(EINVAL);
     }
-    let b = cx.copy_in(ptr, len as usize)?;
+    let b = fbsd_sa(cx, cx.copy_in(ptr, len as usize)?);
     if u16::from_le_bytes([b[0], b[1]]) != AF_UNIX {
         return Err(EINVAL);
     }
@@ -1168,7 +1172,7 @@ fn path_of(cx: &Cx) -> Option<Vec<u8>> {
     if !(3..=110).contains(&len) {
         return None;
     }
-    let b = cx.copy_in(cx.args[1], len as usize).ok()?;
+    let b = fbsd_sa(cx, cx.copy_in(cx.args[1], len as usize).ok()?);
     if u16::from_le_bytes([b[0], b[1]]) != AF_UNIX || b[2] == 0 {
         return None;
     }
@@ -1252,9 +1256,67 @@ fn put_sockaddr(cx: &Cx, addr: u64, len_ptr: u64, sa: &[u8]) -> Result<(), i64> 
         return Ok(());
     }
     let cap = u32::from_le_bytes(cx.copy_in(len_ptr, 4)?[..4].try_into().unwrap()) as usize;
+    let fsa;
+    let sa = if is_fbsd(cx) {
+        fsa = crate::fbsd::sa_out(sa);
+        &fsa[..]
+    } else {
+        sa
+    };
     cx.copy_out_any(addr, &sa[..sa.len().min(cap)])?;
     cx.copy_out(len_ptr, &(sa.len() as u32).to_le_bytes())
 }
+
+// wave12 GFN begin: FreeBSD callers (LxCall::pers 2): sockaddr_un with sun_len, the 48-byte
+// msghdr, cmsghdr with socklen_t, SOL_SOCKET 0xffff, LOCAL_PEERCRED (lx-net's fbsd.rs layouts)
+/// Whether call `cx` comes from a FreeBSD program.
+fn is_fbsd(cx: &Cx) -> bool {
+    cx.c.pers == crate::fbsd::PERS_FREEBSD
+}
+
+/// A caller's `sockaddr` in Linux's form.
+fn fbsd_sa(cx: &Cx, b: Vec<u8>) -> Vec<u8> {
+    if is_fbsd(cx) {
+        crate::fbsd::sa_in(&b)
+    } else {
+        b
+    }
+}
+
+/// A caller's `struct msghdr` in Linux's form (56 bytes).
+fn msghdr_in(cx: &Cx, msg: u64) -> Result<Vec<u8>, i64> {
+    if is_fbsd(cx) {
+        cx.copy_in(msg, 48).map(|h| crate::fbsd::msghdr_in(&h))
+    } else {
+        cx.copy_in(msg, 56)
+    }
+}
+
+/// Writes a Linux-form `struct msghdr` back in the caller's form.
+fn msghdr_out(cx: &Cx, msg: u64, hdr: &[u8]) -> Result<(), i64> {
+    if is_fbsd(cx) {
+        cx.copy_out(msg, &crate::fbsd::msghdr_out(hdr))
+    } else {
+        cx.copy_out(msg, hdr)
+    }
+}
+
+/// FreeBSD `SOL_LOCAL` options keep a mark of their own after [`fbsd_pre`].
+const FBSD_LOCAL_OPT: u64 = 0x1_0000;
+
+/// A FreeBSD caller's scalar arguments as Linux's: `MSG_*` flags, `SOL_SOCKET` options;
+/// `SOL_LOCAL` (level 0) options are marked for [`sockopt_get`].
+pub fn fbsd_pre(c: &mut LxCall) {
+    if c.pers != crate::fbsd::PERS_FREEBSD {
+        return;
+    }
+    if matches!(c.nr, 54 | 55) && c.args[1] as u32 == 0 {
+        c.args[2] = FBSD_LOCAL_OPT | c.args[2] as u32 as u64;
+        return;
+    }
+    crate::fbsd::pre_args(c.pers, c.nr, &mut c.args);
+}
+// wave12 GFN end
 
 fn bind(cx: &Cx, sid: u64) -> i64 {
     match read_addr(cx, cx.args[1], cx.args[2]) {
@@ -1426,6 +1488,23 @@ fn accept(cx: &Cx, sid: u64, flags: u64) -> (i64, u64) {
 
 fn sockopt_get(cx: &Cx, sid: u64) -> i64 {
     let (level, opt, val, len_ptr) = (cx.args[1], cx.args[2], cx.args[3], cx.args[4]);
+    // wave12 GFN: FreeBSD's LOCAL_PEERCRED (SOL_LOCAL 0, 1): the peer's struct xucred
+    if is_fbsd(cx) && level as u32 == 0 && opt == FBSD_LOCAL_OPT | 1 {
+        let cred = match &U.lock().socks[&sid].state {
+            State::Connected { peer_cred, .. } => Some(*peer_cred),
+            State::Listening { cred, .. } => Some(*cred),
+            State::Unconnected => None,
+        };
+        let Some(c) = cred else { return ENOTCONN };
+        let x = crate::fbsd::xucred(c.uid, &[c.gid], c.pid);
+        let r: Result<i64, i64> = (|| {
+            let cap = u32::from_le_bytes(cx.copy_in(len_ptr, 4)?[..4].try_into().unwrap()) as usize;
+            cx.copy_out_any(val, &x[..x.len().min(cap)])?;
+            cx.copy_out(len_ptr, &(x.len().min(cap) as u32).to_le_bytes())?;
+            Ok(0)
+        })();
+        return r.unwrap_or_else(|e| e);
+    }
     if level as u32 != SOL_SOCKET {
         return ENOPROTOOPT;
     }
@@ -1585,7 +1664,7 @@ pub fn call(cx: &Cx) -> (i64, u64) {
 }
 
 fn sendmsg(cx: &Cx, sid: u64, msg: u64, flags: u64, mmsg: Option<u64>) -> (i64, u64) {
-    let hdr = match cx.copy_in(msg, 56) {
+    let hdr = match msghdr_in(cx, msg) {
         Ok(h) => h,
         Err(e) => return (e, 0),
     };
@@ -1604,7 +1683,7 @@ fn sendmsg(cx: &Cx, sid: u64, msg: u64, flags: u64, mmsg: Option<u64>) -> (i64, 
 }
 
 fn recvmsg(cx: &Cx, sid: u64, msg: u64, flags: u64, mmsg: bool) -> (i64, u64) {
-    let hdr = match cx.copy_in(msg, 56) {
+    let hdr = match msghdr_in(cx, msg) {
         Ok(h) => h,
         Err(e) => return (e, 0),
     };

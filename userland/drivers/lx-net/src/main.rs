@@ -38,6 +38,7 @@ mod obj;
 #[allow(dead_code)]
 mod timeout;
 
+#[allow(dead_code)] // (cmsgs_in, xucred: lx-ipc's Unix sockets)
 mod fbsd; // wave12 GFN: FreeBSD socket layouts (LxCall::pers 2)
 mod fbsdsvc; // wave12 GFN
 mod inet;
