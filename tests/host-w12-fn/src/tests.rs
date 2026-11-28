@@ -487,3 +487,35 @@ fn guard_with_alignment() {
     assert_eq!(mmap_plan(0, map::GUARD | map::FIXED | map::ALIGNED_SUPER << map::ALIGNMENT_SHIFT, u64::MAX).unwrap().align, 0);
     assert!(mmap_plan(0, map::GUARD | 5 << map::ALIGNMENT_SHIFT, u64::MAX).is_err());
 }
+
+#[test]
+fn poll_bits() {
+    assert_eq!(poll_in(0x40), 0x41);
+    assert_eq!(poll_in(0x4000 | 0x100 | 0x2000), 0x2000 | 0x200);
+    assert_eq!(poll_out(0x1, 0x40), 0x40);
+    assert_eq!(poll_out(0x1, 0x41), 0x41);
+    assert_eq!(poll_out(0x2000 | 0x200 | 0x10, 0x4001), 0x4000 | 0x100 | 0x10);
+}
+
+#[test]
+fn flock_layouts() {
+    assert_eq!((lock_cmd(11), lock_cmd(12), lock_cmd(13), lock_cmd(5)), (Some(5), Some(6), Some(7), None));
+    let mut f = [0u8; 32];
+    f[0..8].copy_from_slice(&100i64.to_le_bytes());
+    f[8..16].copy_from_slice(&5i64.to_le_bytes());
+    f[16..20].copy_from_slice(&77i32.to_le_bytes());
+    f[20..22].copy_from_slice(&3i16.to_le_bytes()); // F_WRLCK
+    f[22..24].copy_from_slice(&1i16.to_le_bytes()); // SEEK_CUR
+    let l = flock_in(&f).unwrap();
+    assert_eq!(i16::from_le_bytes([l[0], l[1]]), 1); // Linux F_WRLCK
+    assert_eq!(i16::from_le_bytes([l[2], l[3]]), 1);
+    assert_eq!(i64::from_le_bytes(l[8..16].try_into().unwrap()), 100);
+    assert_eq!(i64::from_le_bytes(l[16..24].try_into().unwrap()), 5);
+    let back = flock_out(&l);
+    assert_eq!(&back[..24], &f[..24]);
+    let mut un = l;
+    un[0..2].copy_from_slice(&2i16.to_le_bytes());
+    assert_eq!(i16::from_le_bytes([flock_out(&un)[20], flock_out(&un)[21]]), 2);
+    f[20] = 9;
+    assert!(flock_in(&f).is_none());
+}

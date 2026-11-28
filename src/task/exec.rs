@@ -445,7 +445,10 @@ pub fn load_linux_exec(
             (at::PHENT, 56),
             (at::PHNUM, hdr.e_phnum as u64),
             (at::PAGESZ, PAGE_SIZE),
-            (at::BASE, interp_base),
+            // wave12 GFN: an object run without an interpreter (rtld itself, `ld-elf.so.1
+            // prog`) gets its own load address, as FreeBSD's imgact_elf gives it: rtld
+            // relocates itself from AT_BASE
+            (at::BASE, if interp_base == 0 { main.bias } else { interp_base }),
             (at::FLAGS, 0),
             (at::ENTRY, main.entry),
             (at::UID, creds.uid as u64),

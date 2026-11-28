@@ -21,7 +21,7 @@
 //! `fbsd_calls::local_call`).
 
 use super::fbsd_fnx::{self as x, Ioctl};
-use super::{linux_as, linux_call, local, Ret};
+use super::{linux_as, linux_call, local, Ret, F_RET2};
 use crate::arch::syscall::SyscallFrame;
 
 const EINVAL: i64 = -22;
@@ -51,9 +51,23 @@ pub const L_IOCTL: u16 = 126;
 pub const L_POLL: u16 = 127;
 /// Handler id: `ppoll`.
 pub const L_PPOLL: u16 = 128;
+/// Handler id: `fcntl` (record locks; everything else is FK's handler).
+pub const L_FCNTL: u16 = 129;
+/// Handler id: `statfs` (temporary, FS's file service takes it).
+pub const L_STATFS: u16 = 130;
+/// Handler id: `rfork`.
+pub const L_RFORK: u16 = 131;
 
 /// This group's rows of the FreeBSD table: FreeBSD number, entry.
-pub const ROWS: [(u16, u32); 20] = [
+pub const ROWS: [(u16, u32); 23] = [
+    // wave12 GFN temporary: statfs by path (pkg checks the cache's free space) with FK's
+    // temporary struct statfs, until FS's vfs-server answers it
+    (555, local(L_STATFS, 0)),
+    // rfork: posix_spawn's rfork_thread(RFSPAWN) (pkg's scripts), RFPROC forks
+    (251, local(L_RFORK, F_RET2)),
+    // wave12 GFN temporary: record locks with FreeBSD's struct flock (pkg's SQLite) until
+    // FS's file service does them; other commands go to FK's handler
+    (92, local(L_FCNTL, 0)),
     (209, local(L_POLL, 0)),  // poll (was FK's LINUX_AS(7)): FreeBSD's event bits
     (545, local(L_PPOLL, 0)), // ppoll: FK's handler with FreeBSD's event bits around it
     (362, local(L_KQUEUE, 0)),
@@ -107,10 +121,82 @@ fn with_poll_bits(fds: u64, n: u64, call: impl FnOnce() -> Ret) -> Ret {
     r
 }
 
+/// FreeBSD `rfork(flags)`. `RFSPAWN` (what `posix_spawn`'s `rfork_thread` asks for) and
+/// `RFPROC | RFMEM | RFPPWAIT` are a `vfork`; `RFPROC` with neither `RFMEM` nor `RFTHREAD`
+/// a `fork` (`RFFDG`, `RFNOWAIT` and the name/environment groups need nothing more here).
+/// The child returns 0 with `rdx` nonzero (FreeBSD's "child" flag, which `rfork_thread`
+/// tests), the parent the child's pid with `rdx` 0.
+fn rfork(f: &mut SyscallFrame, flags: u64) -> Ret {
+    const RFFDG: u64 = 1 << 2;
+    const RFPROC: u64 = 1 << 4;
+    const RFMEM: u64 = 1 << 5;
+    const RFNOWAIT: u64 = 1 << 6;
+    const RFCFDG: u64 = 1 << 12;
+    const RFTHREAD: u64 = 1 << 13;
+    const RFTSIGZMB: u64 = 1 << 19;
+    const RFPPWAIT: u64 = 1 << 31;
+    const CLONE_VM: u64 = 0x100;
+    const CLONE_VFORK: u64 = 0x4000;
+    const SIGCHLD: u64 = 17;
+    let flags = flags as u32 as u64;
+    let clone_flags = if flags == RFPPWAIT || flags & (RFPROC | RFMEM | RFPPWAIT) == RFPROC | RFMEM | RFPPWAIT {
+        CLONE_VM | CLONE_VFORK | SIGCHLD
+    } else if flags & RFPROC != 0 && flags & (RFMEM | RFTHREAD | RFCFDG | RFTSIGZMB) == 0 && flags & !(RFPROC | RFFDG | RFNOWAIT | RFPPWAIT | 0xf | (3 << 10)) == 0 {
+        SIGCHLD | if flags & RFPPWAIT != 0 { CLONE_VFORK } else { 0 }
+    } else {
+        super::note_missing(251, Some(flags));
+        return Ret::of(-38);
+    };
+    // clone(flags, stack, parent_tid (unused: no CLONE_PARENT_SETTID) = 1 so the child sees
+    // rdx = 1, ...) with the caller's registers, carry clear. The stack: libc's rfork_thread
+    // passes its new stack in rsi and moves the child onto it from rsi after the call
+    // (FreeBSD keeps rsi): the child starts on it at once, and rsi stays as it was
+    let vfork = clone_flags & CLONE_VM != 0;
+    let stack = if vfork && f.rsi != 0 && f.rsi < crate::memory::vm::USER_SPACE_END && f.rsi & 0xf == 0 { f.rsi } else { 0 };
+    let mut g = SyscallFrame { r9: 0, r8: 0, r10: 0, rdx: 1, rsi: stack, rdi: clone_flags, rax: 56, r15: f.r15, r14: f.r14, r13: f.r13, r12: f.r12, rbp: f.rbp, rbx: f.rbx, rip: f.rip, rflags: f.rflags & !1, rsp: f.rsp };
+    let r = crate::compat::linux::dispatch_linux_syscall(&mut g);
+    Ret { r, r2: Some(0) }
+}
+
 /// One of this group's kernel-local calls.
 pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
     if id == L_POLL {
         return with_poll_bits(a[0], a[1], || Ret::of(linux_call(7, [a[0], a[1], a[2], 0, 0, 0])));
+    }
+    if id == L_FCNTL {
+        let Some(lc) = x::lock_cmd(a[1]) else { return super::fbsd_calls::local_call(super::fbsd_calls::L_FCNTL, f, a) };
+        let Ok(b) = crate::compat::linux::vfs::copy_in(a[2], 32) else { return Ret::of(EFAULT) };
+        let Some(l) = x::flock_in(&b) else { return Ret::of(EINVAL) };
+        let s = scratch(f, 32);
+        if crate::compat::linux::vfs::copy_out(s, &l).is_err() {
+            return Ret::of(EFAULT);
+        }
+        let r = linux_call(72, [a[0], lc, s, 0, 0, 0]);
+        if r == 0 && lc == 5 {
+            match crate::compat::linux::vfs::copy_in(s, 32) {
+                Ok(lb) => {
+                    if crate::compat::linux::vfs::copy_out(a[2], &x::flock_out(&lb)).is_err() {
+                        return Ret::of(EFAULT);
+                    }
+                }
+                Err(_) => return Ret::of(EFAULT),
+            }
+        }
+        return Ret::of(r);
+    }
+    if id == L_STATFS {
+        // statfs(path, buf): Linux's statfs into the caller's buffer, then FreeBSD's layout
+        let r = linux_call(137, [a[0], a[1], 0, 0, 0, 0]);
+        if r != 0 {
+            return Ret::of(r);
+        }
+        let Ok(l) = crate::compat::linux::vfs::copy_in(a[1], super::fbsd_tmp::LINUX_STATFS) else { return Ret::of(EFAULT) };
+        let mut out = alloc::vec![0u8; super::fbsd_tmp::FBSD_STATFS];
+        super::fbsd_tmp::statfs_from_linux(&l, &mut out);
+        return Ret::of(if crate::compat::linux::vfs::copy_out(a[1], &out).is_ok() { 0 } else { EFAULT });
+    }
+    if id == L_RFORK {
+        return rfork(f, a[0]);
     }
     if id == L_PPOLL {
         return with_poll_bits(a[0], a[1], || super::fbsd_calls::local_call(super::fbsd_calls::L_PPOLL, f, a));

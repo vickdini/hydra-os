@@ -605,6 +605,55 @@ pub fn sock_flags(t: u64) -> Option<u64> {
 }
 
 // ----------------------------------------------------------------------
+// fcntl record locks (temporary here: struct flock is the file service's layout, FS)
+// ----------------------------------------------------------------------
+
+/// FreeBSD `F_GETLK`/`F_SETLK`/`F_SETLKW` (11, 12, 13) as Linux's (5, 6, 7).
+pub fn lock_cmd(cmd: u64) -> Option<u64> {
+    match cmd {
+        11 => Some(5),
+        12 => Some(6),
+        13 => Some(7),
+        _ => None,
+    }
+}
+
+/// FreeBSD `struct flock` (`l_start, l_len, l_pid, l_type, l_whence, l_sysid`; `F_RDLCK` 1,
+/// `F_UNLCK` 2, `F_WRLCK` 3) as Linux's (`l_type, l_whence, l_start, l_len, l_pid`; 0, 2,
+/// 1). `None`: an unknown lock type.
+pub fn flock_in(f: &[u8]) -> Option<[u8; 32]> {
+    let ty = match i16::from_le_bytes([f[20], f[21]]) {
+        1 => 0i16,
+        2 => 2,
+        3 => 1,
+        _ => return None,
+    };
+    let mut l = [0u8; 32];
+    l[0..2].copy_from_slice(&ty.to_le_bytes());
+    l[2..4].copy_from_slice(&f[22..24]); // l_whence
+    l[8..16].copy_from_slice(&f[0..8]); // l_start
+    l[16..24].copy_from_slice(&f[8..16]); // l_len
+    l[24..28].copy_from_slice(&f[16..20]); // l_pid
+    Some(l)
+}
+
+/// Linux `struct flock` (an `F_GETLK` answer) as FreeBSD's.
+pub fn flock_out(l: &[u8]) -> [u8; 32] {
+    let ty = match i16::from_le_bytes([l[0], l[1]]) {
+        0 => 1i16,
+        1 => 3,
+        _ => 2,
+    };
+    let mut f = [0u8; 32];
+    f[0..8].copy_from_slice(&l[8..16]);
+    f[8..16].copy_from_slice(&l[16..24]);
+    f[16..20].copy_from_slice(&l[24..28]);
+    f[20..22].copy_from_slice(&ty.to_le_bytes());
+    f[22..24].copy_from_slice(&l[2..4]);
+    f
+}
+
+// ----------------------------------------------------------------------
 // poll's event bits
 // ----------------------------------------------------------------------
 
