@@ -162,14 +162,14 @@ fn indirect_and_unknown_calls() {
     let mut f = frame(198, [0, 0, 0, 0, 0, 0]);
     call(&freebsd::TABLE, &mut f);
     assert_eq!((f.rax, f.rflags & 1), (78, 1), "ENOSYS");
-    // A live FreeBSD call not implemented yet (statfs 555): ENOSYS, a log line, no signal
+    // A live FreeBSD call not implemented yet (rfork 251; wave12 GFS: statfs 555 is vfs-server's now): ENOSYS, a log line, no signal
     fake::POSTED.with_borrow_mut(|v| v.clear());
     let _ = fake::klog_take();
-    let mut f = frame(555, [0; 6]);
+    let mut f = frame(251, [0; 6]);
     call(&freebsd::TABLE, &mut f);
     assert_eq!((f.rax, f.rflags & 1), (78, 1));
     assert_eq!(fake::POSTED.with_borrow(|v| v.len()), 0);
-    assert!(fake::klog_take().contains("statfs (555) not implemented yet"));
+    assert!(fake::klog_take().contains("rfork (251) not implemented yet"));
     // A number FreeBSD does not have: ENOSYS and SIGSYS
     let mut f = frame(999, [0; 6]);
     call(&freebsd::TABLE, &mut f);
