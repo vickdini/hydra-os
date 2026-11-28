@@ -670,6 +670,18 @@ pub mod ipc {
 pub mod personality {
     #[path = "../../../../src/personality/abi.rs"]
     pub mod abi;
+    /// *stub* (wave12 GFN) The kqueue hooks of `fd.rs` and `proc.rs`: no kqueues here.
+    pub mod fbsd_kq {
+        pub fn fork_kqueue<T>(_d: &T) -> Option<Option<T>> {
+        None
+    }
+    pub fn is_kqueue<T>(_d: &T) -> bool {
+            false
+        }
+        pub fn count_signal(_pid: u64, _sig: u32) {}
+        pub fn on_exit(_pid: u64, _status: i32) {}
+    pub fn on_close(_fd: usize, _id: usize) {}
+    }
     /// *stub* A frame builder of another personality.
     pub type FrameFn = fn(&mut crate::compat::linux::proc_real::UserRegs, &crate::arch::idt::FpuState, u32, &crate::compat::linux::proc_real::SigAction, u64, u16) -> bool;
     /// *stub* Host tasks are Linux tasks: Linux's frame.

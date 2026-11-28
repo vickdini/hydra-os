@@ -443,6 +443,9 @@ pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
         L_ENOENT => Ret::of(ENOENT),
         L_EOPNOTSUPP => Ret::of(EOPNOTSUPP),
         L_ENOSYS_QUIET => Ret::of(ENOSYS),
+        // wave12 GFN begin: kqueue, sockets, ioctl
+        super::fbsd_net::FIRST..=super::fbsd_net::LAST => super::fbsd_net::local_call(id, f, a),
+        // wave12 GFN end
         _ => Ret::of(ENOSYS),
     }
 }

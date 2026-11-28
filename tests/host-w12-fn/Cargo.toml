@@ -1,0 +1,13 @@
+[package]
+name = "hydra_hosttests_w12_fn"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group FN host unit tests (wave 12): kqueue's pure core and the FreeBSD socket constants (src/personality/fbsd_fnx.rs), lx-net's FreeBSD layouts and routing messages (userland/drivers/lx-net/src/fbsd.rs)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false

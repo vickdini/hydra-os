@@ -41,6 +41,9 @@ mod timeout;
 
 mod arena; // wave9 GX3
 mod eventfd;
+#[path = "../../lx-net/src/fbsd.rs"]
+#[allow(dead_code)]
+mod fbsd; // wave12 GFN: FreeBSD socket layouts (one source with lx-net)
 mod ipcsvc;
 mod kstore; // wave9 GX3
 mod mqueue;
@@ -139,6 +142,10 @@ pub fn on_closed(slot: u32, kind: u32) {
 /// Serves one forwarded call.
 fn serve(c: &LxCall, page: *mut u8) -> Answer {
     svcrt::notes::drain_to(c.note_seq);
+    // wave12 GFN: a FreeBSD caller's scalar socket arguments as Linux's
+    let mut c = *c;
+    unix::fbsd_pre(&mut c);
+    let c = &c;
     let cx = Cx::from_call(c, page);
     // wave10 G8-2: direct calls (the info call of /proc/sysvipc/*)
     if c.nr == LX_DCALL_NR {

@@ -70,7 +70,7 @@ pub const LX_FBSD_SYSCTL_NET: u64 = 0x6760;
 pub const LX_FBSD_SYSCTLBYNAME_NET: u64 = 0x6761;
 
 /// The table rows (FreeBSD number, entry), applied after Group FK's `LOCAL`/`STUBS`.
-pub const ROWS: [(u16, u32); 22] = [
+pub const ROWS: [(u16, u32); 21] = [
     (551, local(L_FS_FSTAT, 0)),
     (552, local(L_FS_FSTATAT, 0)),
     (555, linux_as(137)), // statfs
@@ -90,7 +90,6 @@ pub const ROWS: [(u16, u32); 22] = [
     (466, local(L_FS_RTPRIO, 0)),
     (166, local(L_FS_RTPRIO, 0)), // rtprio
     (592, local(L_ENOSYS_QUIET, 0)), // exterrctl: libc's start carries on without it
-    (54, local(L_FS_IOCTL, 0)), // ioctl: Group FN's row replaces this one at the merge
     (504, local(L_FS_POSIX_OPENPT, 0)),
     (542, local(L_FS_PIPE2, 0)),
 ];

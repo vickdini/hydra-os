@@ -1,0 +1,611 @@
+//! # FreeBSD personality: `kqueue`, `kqueuex`, `kevent` (wave 12, Group FN)
+//!
+//! Design 3.4: kqueue is a second encoding of the readiness engine epoll uses, not a new
+//! engine. A kqueue descriptor holds a [`Kqueue`]: the knotes ([`KqCore`], the pure rules in
+//! [`super::fbsd_fnx`]) and a wait queue for changes. `kevent` applies the change list, then
+//! collects events exactly as `epoll_wait` does: the watched descriptors' readiness
+//! (`FdTable::readiness`, the server objects' readiness words) and their wait queues
+//! (`FdTable::add_wait_queues_for`) in one [`WaitSet`], plus the kqueue's own sources:
+//!
+//! | Filter | Source |
+//! |---|---|
+//! | `EVFILT_READ`/`WRITE` | the descriptor's readiness; `data` = bytes readable (`FIONREAD` on a server object, the pipe's count, `size - offset` for a file), writable room; `EV_EOF` on hang-up; `EV_CLEAR` by the readiness word's edge count |
+//! | `EVFILT_TIMER` | a deadline in the wait (`NOTE_SECONDS/MSECONDS/USECONDS/NSECONDS`, `NOTE_ABSTIME`) |
+//! | `EVFILT_SIGNAL` | a per-process count of signals posted ([`count_signal`], called where the kernel posts signals; ignored ones count too) |
+//! | `EVFILT_USER` | `NOTE_TRIGGER` and the `NOTE_FF*` flags |
+//! | `EVFILT_PROC` | `NOTE_EXIT` with the wait status, from the process table and [`on_exit`]; looked at again every [`POLL_NS`] |
+//! | `EVFILT_VNODE` | the file's size, mtime, link count and ctime, looked at again every [`POLL_NS`] (`NOTE_WRITE`, `EXTEND`, `ATTRIB`, `LINK`, `DELETE`) |
+//!
+//! A kqueue is not inherited across `fork` (`FdTable::fork_copy` drops it in the child, see
+//! [`is_kqueue`]). Linux's epoll is untouched: none of this runs for a Linux process.
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use spin::Mutex;
+
+use super::fbsd_fnx::{error_event, ev, filt, fd_filter, Kevent, KqCore, Probe, Target, KEVENT_SIZE};
+use crate::compat::linux::chardev::CharDevice;
+use crate::compat::linux::vfs::{copy_in, copy_out};
+use crate::fs::FileDescriptor;
+use crate::task::wait::{QueueRef, WaitQueue, WaitSet};
+
+const EBADF: i64 = -9;
+const EFAULT: i64 = -14;
+const EINVAL: i64 = -22;
+const EMFILE: i64 = -24;
+/// A signal ends a waiting `kevent` with `EINTR`, never a restart (FreeBSD's kqueue_scan
+/// turns ERESTART into EINTR: the change list must not be applied twice).
+const EINTR: i64 = -4;
+
+/// How often knotes without a wakeup of their own (files, vnodes, processes) are looked at
+/// again while `kevent` waits: 100 ms (`tail -f` follows a growing file at that pace).
+pub const POLL_NS: u64 = 100_000_000;
+
+/// Most changes or events one `kevent` call takes (FreeBSD has no limit; it works in
+/// chunks of 8). Larger lists are cut, as a short read would be.
+const MAX_BATCH: usize = 4096;
+
+/// One kqueue.
+pub struct Kqueue {
+    /// The knotes.
+    core: Mutex<KqCore>,
+    /// Woken by every change of the knote set and by `NOTE_TRIGGER` (a thread waiting in
+    /// `kevent` must start watching what another thread added).
+    changed: Arc<WaitQueue>,
+    /// The process that made it (its signals feed `EVFILT_SIGNAL`).
+    tgid: u64,
+    /// Whether it counts signals of `tgid` ([`SIG_PIDS`]).
+    counts_signals: core::sync::atomic::AtomicBool,
+    /// Whether it ever had an `EVFILT_PROC` knote (counted in [`PROC_WATCH`]).
+    watches_procs: core::sync::atomic::AtomicBool,
+    /// `KQUEUE_CPONFORK`: `fork`'s child gets a copy (FreeBSD 15's `kqueuex` flag).
+    cponfork: bool,
+    /// Some descriptor knote watches a regular file (no wait queue announces its growth:
+    /// `kevent` looks again every [`POLL_NS`]), as of the last collect.
+    file_knotes: core::sync::atomic::AtomicBool,
+}
+
+/// The live kqueues by object address (what `FileDescriptor::object_id` gives for their
+/// descriptors): a descriptor's `Arc<dyn CharDevice>` is turned back into its kqueue here.
+static KQS: Mutex<BTreeMap<usize, Weak<Kqueue>>> = Mutex::new(BTreeMap::new());
+/// How many kqueues are alive (0: `fork` of a Linux process does not look at all).
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for Kqueue {
+    fn drop(&mut self) {
+        let me = self as *const Kqueue as *const u8 as usize;
+        x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().remove(&me));
+        LIVE.fetch_sub(1, Ordering::Relaxed);
+        if self.counts_signals.load(Ordering::Relaxed) {
+            sig_unwatch(self.tgid);
+        }
+        if self.watches_procs.load(Ordering::Relaxed) {
+            PROC_WATCH.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl CharDevice for Kqueue {
+    fn read(&self, _buf: &mut [u8]) -> i64 {
+        EINVAL
+    }
+    fn poll_events(&self) -> u32 {
+        // Readable when a knote that needs no descriptor is ready (timers, user events);
+        // descriptor knotes cannot be looked at here (the table is locked by the caller)
+        if self.core.lock().ready_without_probe(crate::arch::pit::now_ns()) {
+            0x0001
+        } else {
+            0
+        }
+    }
+    fn add_wait_queues(&self, waits: &mut WaitSet) {
+        waits.add(QueueRef::Shared(self.changed.clone()));
+    }
+    fn rdev(&self) -> u64 {
+        0
+    }
+    fn path(&self) -> String {
+        String::from("anon_inode:[kqueue]")
+    }
+    fn set_nonblock(&self, _on: bool) {}
+    fn nonblock(&self) -> bool {
+        false
+    }
+}
+
+/// Whether descriptor `d` is a kqueue (`fork` leaves those out of the child).
+pub fn is_kqueue(d: &FileDescriptor) -> bool {
+    LIVE.load(Ordering::Relaxed) != 0
+        && matches!(d, FileDescriptor::Device(_)) && x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().contains_key(&d.object_id()))
+}
+
+/// Descriptor `fd` (open file `id`) of the calling process was closed: its knotes go from
+/// the process's kqueues, as FreeBSD's `knote_fdclose` does (a later open or accept that
+/// lands on the same number and object address must not inherit them). One relaxed load
+/// when no kqueue lives. Runs under the descriptor table's lock (leaf locks only).
+pub fn on_close(fd: usize, id: usize) {
+    if LIVE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let (_, tgid) = crate::compat::linux::proc::current_ids();
+    // (the kqueues are taken out of the registry's lock first: dropping the last reference to
+    // one takes that lock again)
+    let kqs: Vec<Arc<Kqueue>> = x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().values().filter_map(|w| w.upgrade()).collect());
+    for kq in &kqs {
+        if kq.tgid != tgid && kq.tgid != 0 {
+            continue;
+        }
+        // (no wakeup from under the table's lock: a waiter sees the new generation when it
+        // next wakes, and the closed file's own queue no longer concerns it)
+        kq.core.lock().drop_fd(fd as u64, id);
+    }
+}
+
+/// The kqueue at descriptor `fd` of the caller.
+fn kqueue_at(fd: u64) -> Result<Arc<Kqueue>, i64> {
+    let id = crate::task::with_current_fds_mut(|fds| fds.get(fd as i32 as usize).filter(|d| matches!(d, FileDescriptor::Device(_))).map(|d| d.object_id()));
+    let id = id.ok_or(EBADF)?;
+    x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().get(&id).and_then(|w| w.upgrade())).ok_or(EBADF)
+}
+
+/// A new kqueue object holding `core`, registered.
+fn make(core: KqCore, tgid: u64, cponfork: bool) -> Arc<Kqueue> {
+    let kq = Arc::new(Kqueue { core: Mutex::new(core), changed: WaitQueue::new_shared(), tgid, counts_signals: core::sync::atomic::AtomicBool::new(false), watches_procs: core::sync::atomic::AtomicBool::new(false), cponfork, file_knotes: core::sync::atomic::AtomicBool::new(false) });
+    let id = Arc::as_ptr(&kq) as *const u8 as usize;
+    x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().insert(id, Arc::downgrade(&kq)));
+    LIVE.fetch_add(1, Ordering::Relaxed);
+    kq
+}
+
+/// What `fork`'s child gets for descriptor `d`: `None` when it is no kqueue (it is copied
+/// as usual), `Some(None)` for a kqueue (not inherited), `Some(Some(copy))` for a
+/// `KQUEUE_CPONFORK` kqueue (a copy of its knotes; signals are not counted for the copy).
+pub fn fork_kqueue(d: &FileDescriptor) -> Option<Option<FileDescriptor>> {
+    if LIVE.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let FileDescriptor::Device(_) = d else { return None };
+    let kq = x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().get(&d.object_id()).and_then(|w| w.upgrade()))?;
+    if !kq.cponfork {
+        return Some(None);
+    }
+    let core = kq.core.lock().clone();
+    let dev: Arc<dyn CharDevice> = make(core, 0, true);
+    Some(Some(FileDescriptor::Device(dev)))
+}
+
+/// FreeBSD `kqueue()` (`kqueuex(flags)`: `KQUEUE_CLOEXEC` 1, `KQUEUE_CPONFORK` 2).
+pub fn kqueue(flags: u64) -> i64 {
+    if flags & !3 != 0 {
+        return EINVAL;
+    }
+    let (_, tgid) = crate::compat::linux::proc::current_ids();
+    let kq = make(KqCore::new(), tgid, flags & 2 != 0);
+    let dev: Arc<dyn CharDevice> = kq;
+    crate::task::with_current_fds_mut(|fds| match fds.alloc_fd(FileDescriptor::Device(dev)) {
+        Ok(fd) => {
+            fds.set_cloexec(fd, flags & 1 != 0);
+            fd as i64
+        }
+        Err(_) => EMFILE,
+    })
+}
+
+// ----------------------------------------------------------------------
+// Signals and exits (EVFILT_SIGNAL, EVFILT_PROC)
+// ----------------------------------------------------------------------
+
+/// How many kqueues count signals (0: [`count_signal`] is one relaxed load).
+static SIG_WATCH: AtomicUsize = AtomicUsize::new(0);
+/// Per watched process: signals posted, by internal number, and how many kqueues watch.
+static SIG_PIDS: Mutex<BTreeMap<u64, ([u64; 65], usize)>> = Mutex::new(BTreeMap::new());
+
+/// Called wherever the kernel posts signal `sig` (internal number) to process `pid`, also
+/// one it ignores: the `EVFILT_SIGNAL` counts. Never blocks for long (a leaf lock; it may
+/// run under the process table's and the scheduler's locks).
+#[inline]
+pub fn count_signal(pid: u64, sig: u32) {
+    if SIG_WATCH.load(Ordering::Relaxed) == 0 || sig == 0 || sig > 64 {
+        return;
+    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        if let Some(e) = SIG_PIDS.lock().get_mut(&pid) {
+            e.0[sig as usize] += 1;
+        }
+    });
+}
+
+fn sig_watch(pid: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut m = SIG_PIDS.lock();
+        m.entry(pid).or_insert(([0; 65], 0)).1 += 1;
+    });
+    SIG_WATCH.fetch_add(1, Ordering::Relaxed);
+}
+
+fn sig_unwatch(pid: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut m = SIG_PIDS.lock();
+        if let Some(e) = m.get_mut(&pid) {
+            e.1 -= 1;
+            if e.1 == 0 {
+                m.remove(&pid);
+            }
+        }
+    });
+    SIG_WATCH.fetch_sub(1, Ordering::Relaxed);
+}
+
+fn sig_count(pid: u64, sig: u32) -> u64 {
+    x86_64::instructions::interrupts::without_interrupts(|| SIG_PIDS.lock().get(&pid).map_or(0, |e| e.0[sig.min(64) as usize]))
+}
+
+/// How many kqueues have had `EVFILT_PROC` knotes (0: [`on_exit`] is one relaxed load).
+static PROC_WATCH: AtomicUsize = AtomicUsize::new(0);
+/// Recent exits of processes while someone watched: `(pid, wait status)`, newest last.
+static EXITS: Mutex<Vec<(u64, i32)>> = Mutex::new(Vec::new());
+const EXITS_MAX: usize = 256;
+
+/// Called when process `pid` exits with wait status `status` (internal signal numbers):
+/// `EVFILT_PROC` reports it even after the parent reaped the child. A leaf lock; runs
+/// under the process table's and the scheduler's locks.
+#[inline]
+pub fn on_exit(pid: u64, status: i32) {
+    if PROC_WATCH.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut e = EXITS.lock();
+        if e.len() >= EXITS_MAX {
+            e.remove(0);
+        }
+        e.push((pid, status));
+    });
+}
+
+/// A wait status with the internal signal number turned into FreeBSD's.
+fn fbsd_status(st: i32) -> i64 {
+    let sig = st & 0x7f;
+    if sig == 0 || sig == 0x7f {
+        return st as i64;
+    }
+    ((st & !0x7f) | super::abi::internal_sig_to_freebsd(sig as u32) as i32) as i64
+}
+
+/// `EVFILT_PROC`: whether `pid` exists (a zombie counts) and its exit status if it ended.
+fn proc_state(pid: u64) -> (bool, Option<i32>) {
+    let found = crate::compat::linux::proc::PROCS.lock().get(&pid).map(|p| (p.zombie, p.exit_status));
+    match found {
+        Some((true, st)) => (true, Some(st.unwrap_or(0))),
+        Some((false, _)) => (true, None),
+        None => {
+            let st = x86_64::instructions::interrupts::without_interrupts(|| EXITS.lock().iter().rev().find(|e| e.0 == pid).map(|e| e.1));
+            (false, st)
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Process descriptors (pdfork): the Linux layer's pidfds, with their pids remembered here
+// ----------------------------------------------------------------------
+
+/// The pid of each process descriptor `pdfork` made, by the descriptor's object id.
+static PDS: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
+const PDS_MAX: usize = 4096;
+
+/// Remembers that the descriptor with object id `id` is process `pid`'s.
+pub fn procdesc_note(id: usize, pid: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut m = PDS.lock();
+        if m.len() >= PDS_MAX {
+            let k = *m.keys().next().unwrap();
+            m.remove(&k);
+        }
+        m.insert(id, pid);
+    });
+    if !PROC_SEEN.swap(true, Ordering::Relaxed) {
+        // (exits are recorded from now on: a process descriptor may be waited on by kevent
+        // after its process was reaped)
+        PROC_WATCH.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether process descriptors made [`on_exit`] record exits.
+static PROC_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The pid behind the process descriptor with object id `id`.
+pub fn procdesc_pid(id: usize) -> Option<u64> {
+    x86_64::instructions::interrupts::without_interrupts(|| PDS.lock().get(&id).copied())
+}
+
+// ----------------------------------------------------------------------
+// kevent
+// ----------------------------------------------------------------------
+
+/// What one descriptor knote saw, gathered with the table locked.
+struct Seen {
+    desc: FileDescriptor,
+    bits: u32,
+}
+
+/// The readiness of descriptor knote `k`, `fd` its descriptor (gathered beforehand), with
+/// `scratch` 8 bytes of the caller's stack for `FIONREAD`.
+fn probe_fd(k: &super::fbsd_fnx::Knote, seen: Option<&Seen>, scratch: u64) -> Probe {
+    let Some(s) = seen else { return Probe { gone: true, ..Default::default() } };
+    if s.desc.object_id() != k.file {
+        return Probe { gone: true, ..Default::default() };
+    }
+    const POLLIN: u32 = 0x1;
+    const POLLOUT: u32 = 0x4;
+    const POLLERR: u32 = 0x8;
+    const POLLHUP: u32 = 0x10;
+    const POLLRDHUP: u32 = 0x2000;
+    match k.filter {
+        filt::VNODE => match &s.desc {
+            FileDescriptor::Vnode(f) => {
+                let ino = f.lock().ino;
+                match crate::fs::ZfsClient::getattr(ino) {
+                    Ok(a) => Probe { vnode: [a.size, tns(a.mtime), a.nlink as u64, tns(a.ctime)], ..Default::default() },
+                    Err(_) => Probe { vnode: [0, 0, 0, 0], ..Default::default() },
+                }
+            }
+            _ => Probe::default(),
+        },
+        filt::READ => match &s.desc {
+            FileDescriptor::Vnode(f) => {
+                let (ino, off) = {
+                    let f = f.lock();
+                    (f.ino, f.offset)
+                };
+                let size = crate::fs::ZfsClient::getattr(ino).map_or(0, |a| a.size);
+                let data = size.saturating_sub(off) as i64;
+                Probe { active: data > 0 || k.sfflags & super::fbsd_fnx::note::FILE_POLL != 0, data, edge: size, ..Default::default() }
+            }
+            FileDescriptor::PipeRead(p) => {
+                let (n, w) = {
+                    let p = p.lock();
+                    (p.available_read(), p.writers_count())
+                };
+                Probe { active: n > 0, data: n as i64, eof: w == 0, edge: n as u64, ..Default::default() }
+            }
+            d => {
+                let active = s.bits & POLLIN != 0;
+                let eof = s.bits & (POLLHUP | POLLRDHUP) != 0;
+                let edges = if let FileDescriptor::Device(dev) = d { dev.edges() } else { None };
+                let mut data = if active { 1 } else { 0 };
+                if active && matches!(d, FileDescriptor::Device(dev) if dev.as_server().is_some()) && k.ident <= i32::MAX as u64 {
+                    // The bytes waiting, from the object's owner
+                    if super::linux_call(16, [k.ident, 0x541B, scratch, 0, 0, 0]) == 0 {
+                        if let Ok(b) = copy_in(scratch, 4) {
+                            data = i32::from_le_bytes(b[..4].try_into().unwrap()).max(0) as i64;
+                        }
+                    }
+                }
+                let ready = active || eof;
+                Probe { active: ready, data, eof, edge: edges.unwrap_or(data as u64 ^ ((s.bits as u64) << 32)), ..Default::default() }
+            }
+        },
+        filt::WRITE | filt::EMPTY => match &s.desc {
+            FileDescriptor::PipeWrite(p) => {
+                let (n, r) = {
+                    let p = p.lock();
+                    (p.available_write(), p.readers_count())
+                };
+                Probe { active: n > 0, data: n as i64, eof: r == 0, edge: n as u64, ..Default::default() }
+            }
+            FileDescriptor::Vnode(_) => Probe { active: true, data: 0, edge: 0, ..Default::default() },
+            d => {
+                let active = s.bits & POLLOUT != 0;
+                let eof = s.bits & (POLLHUP | POLLERR) != 0;
+                let edges = if let FileDescriptor::Device(dev) = d { dev.edges() } else { None };
+                let data = if k.filter == filt::EMPTY { 0 } else if active { 65536 } else { 0 };
+                Probe { active: active || eof, data, eof, edge: edges.unwrap_or(active as u64 | ((s.bits as u64) << 32)), ..Default::default() }
+            }
+        },
+        _ => Probe::default(),
+    }
+}
+
+/// A file time as nanoseconds.
+fn tns(t: (i64, u32)) -> u64 {
+    (t.0 as u64).wrapping_mul(1_000_000_000).wrapping_add(t.1 as u64)
+}
+
+/// FreeBSD `kevent(kq, changelist, nchanges, eventlist, nevents, timeout)`; `scratch` is
+/// room on the caller's stack (16 bytes) for the calls the probes make.
+pub fn kevent(kqfd: u64, changes: u64, nchanges: u64, events: u64, nevents: u64, timeout: u64, scratch: u64) -> i64 {
+    let nchanges = nchanges as i32;
+    let nevents = nevents as i32;
+    if nchanges < 0 || nevents < 0 {
+        return EINVAL;
+    }
+    let kq = match kqueue_at(kqfd) {
+        Ok(k) => k,
+        Err(e) => return e,
+    };
+    let (nchanges, nevents) = ((nchanges as usize).min(MAX_BATCH), (nevents as usize).min(MAX_BATCH));
+    let deadline = if timeout != 0 {
+        let b = match copy_in(timeout, 16) {
+            Ok(b) => b,
+            Err(_) => return EFAULT,
+        };
+        let (s, ns) = (i64::from_le_bytes(b[0..8].try_into().unwrap()), i64::from_le_bytes(b[8..16].try_into().unwrap()));
+        if s < 0 || !(0..1_000_000_000).contains(&ns) {
+            return EINVAL;
+        }
+        Some(crate::arch::pit::now_ns().saturating_add((s as u64).saturating_mul(1_000_000_000)).saturating_add(ns as u64))
+    } else {
+        None
+    };
+
+    // 1. The change list. Errors (and EV_RECEIPT) go to the event list while it has room.
+    let mut out: Vec<Kevent> = Vec::new();
+    if nchanges > 0 {
+        let raw = match copy_in(changes, nchanges * KEVENT_SIZE) {
+            Ok(b) => b,
+            Err(_) => return EFAULT,
+        };
+        let (_, tgid) = crate::compat::linux::proc::current_ids();
+        let (secs, nanos) = crate::arch::rtc::now();
+        for chunk in raw.chunks_exact(KEVENT_SIZE) {
+            let c = Kevent::decode(chunk);
+            let now = crate::arch::pit::now_ns();
+            let mut t = Target { now, rt_offset: (secs * 1_000_000_000 + nanos as u64).saturating_sub(now), ..Default::default() };
+            if fd_filter(c.filter) {
+                t.file = crate::task::with_current_fds_mut(|fds| fds.get(c.ident as i32 as usize).map(|d| d.object_id()).filter(|_| c.ident <= i32::MAX as u64));
+            }
+            let mut sig = 0u32;
+            if c.filter == filt::SIGNAL {
+                sig = super::abi::freebsd_sig_to_internal(c.ident).unwrap_or(0);
+                if sig != 0 && !kq.counts_signals.swap(true, Ordering::Relaxed) {
+                    sig_watch(kq.tgid);
+                }
+                t.sig_count = sig_count(tgid, sig);
+            }
+            if c.filter == filt::PROC && c.flags & ev::ADD != 0 {
+                // (before the lookup: an exit right after it is recorded)
+                if !kq.watches_procs.swap(true, Ordering::Relaxed) {
+                    PROC_WATCH.fetch_add(1, Ordering::Relaxed);
+                }
+                t.proc_exists = proc_state(c.ident).0;
+            }
+            let r = if c.filter == filt::SIGNAL && sig == 0 {
+                Err(EINVAL)
+            } else {
+                // (EVFILT_SIGNAL knotes keep the internal number as their count's index)
+                kq.core.lock().apply(&c, &t)
+            };
+            match r {
+                Ok(()) => {
+                    if c.flags & ev::RECEIPT != 0 && out.len() < nevents {
+                        out.push(error_event(&c, 0));
+                    }
+                }
+                Err(e) => {
+                    if out.len() < nevents {
+                        out.push(error_event(&c, super::abi::bsd_errno(&super::abi::FREEBSD_ERRNO, (-e) as u64) as i64));
+                    } else {
+                        return e;
+                    }
+                }
+            }
+        }
+        kq.changed.wake_all();
+    }
+    if !out.is_empty() || nevents == 0 {
+        return write_events(events, &out);
+    }
+
+    // 2. Wait for events, as epoll_wait does
+    let mut generation = u64::MAX;
+    let mut waits = WaitSet::new();
+    loop {
+        let now_gen = kq.core.lock().generation;
+        if now_gen != generation {
+            generation = now_gen;
+            waits = wait_set(&kq);
+        }
+        waits.register();
+        let ready = collect(&kq, nevents, scratch);
+        if !ready.is_empty() {
+            return write_events(events, &ready);
+        }
+        let now = crate::arch::pit::now_ns();
+        if deadline.is_some_and(|d| now >= d) {
+            return 0;
+        }
+        if crate::compat::linux::proc::signal_pending() {
+            return EINTR;
+        }
+        let (next, poll) = {
+            let c = kq.core.lock();
+            (c.next_deadline(), c.needs_poll() || kq.file_knotes.load(Ordering::Relaxed))
+        };
+        let mut until = deadline;
+        for t in [next, poll.then(|| now + POLL_NS)].into_iter().flatten() {
+            until = Some(until.map_or(t, |u| u.min(t)));
+        }
+        waits.wait_ns(until);
+    }
+}
+
+/// The kqueue's change queue and the wait queues of every descriptor it watches.
+fn wait_set(kq: &Arc<Kqueue>) -> WaitSet {
+    let fds_watched: Vec<u64> = kq.core.lock().notes.values().filter(|k| fd_filter(k.filter)).map(|k| k.ident).collect();
+    let mut waits = WaitSet::new();
+    waits.add(QueueRef::Shared(kq.changed.clone()));
+    crate::task::with_current_fds_mut(|fds| {
+        for fd in fds_watched {
+            if let Some(d) = fds.get(fd as usize) {
+                fds.add_wait_queues_for(d, &mut waits);
+            }
+        }
+    });
+    waits
+}
+
+/// The pending events of `kq` (at most `max`).
+fn collect(kq: &Arc<Kqueue>, max: usize, scratch: u64) -> Vec<Kevent> {
+    // The descriptors and their readiness, with the table locked once
+    let fds_watched: Vec<u64> = kq.core.lock().notes.values().filter(|k| fd_filter(k.filter)).map(|k| k.ident).collect();
+    let mut seen: BTreeMap<u64, Seen> = BTreeMap::new();
+    if !fds_watched.is_empty() {
+        crate::task::with_current_fds_mut(|fds| {
+            for fd in fds_watched {
+                if let Some(d) = fds.get(fd as usize) {
+                    seen.insert(fd, Seen { desc: d.clone(), bits: fds.readiness(d) });
+                }
+            }
+        });
+    }
+    let files = seen.values().any(|s| matches!(s.desc, FileDescriptor::Vnode(_) | FileDescriptor::File { .. }));
+    kq.file_knotes.store(files, Ordering::Relaxed);
+    let (_, tgid) = crate::compat::linux::proc::current_ids();
+    let now = crate::arch::pit::now_ns();
+    // The probes may call other services (FIONREAD, a file's attributes): the knotes are
+    // copied out, probed without the lock, then the core decides with the answers
+    let keys: Vec<super::fbsd_fnx::Knote> = kq.core.lock().notes.values().filter(|k| k.enabled).cloned().collect();
+    let mut answers: BTreeMap<(u64, i16), Probe> = BTreeMap::new();
+    for k in &keys {
+        let p = match k.filter {
+            filt::SIGNAL => {
+                let sig = super::abi::freebsd_sig_to_internal(k.ident).unwrap_or(0);
+                Probe { data: sig_count(tgid, sig) as i64, ..Default::default() }
+            }
+            filt::PROCDESC => match seen.get(&k.ident).filter(|s| s.desc.object_id() == k.file).and_then(|s| procdesc_pid(s.desc.object_id())) {
+                None => Probe { gone: true, ..Default::default() },
+                Some(pid) => match proc_state(pid) {
+                    (_, Some(st)) => Probe { active: true, data: fbsd_status(st), ..Default::default() },
+                    _ => Probe::default(),
+                },
+            },
+            filt::PROC => match proc_state(k.ident) {
+                (_, Some(st)) => Probe { active: true, data: fbsd_status(st), ..Default::default() },
+                (true, None) => Probe::default(),
+                (false, None) => Probe { gone: true, ..Default::default() },
+            },
+            filt::TIMER | filt::USER => continue,
+            _ => probe_fd(k, seen.get(&k.ident), scratch),
+        };
+        answers.insert((k.ident, k.filter), p);
+    }
+    let r = kq.core.lock().collect(max, now, |k| answers.get(&(k.ident, k.filter)).copied().unwrap_or_default());
+    r
+}
+
+fn write_events(events: u64, list: &[Kevent]) -> i64 {
+    if list.is_empty() {
+        return 0;
+    }
+    let mut b = Vec::with_capacity(list.len() * KEVENT_SIZE);
+    for e in list {
+        b.extend_from_slice(&e.encode());
+    }
+    match copy_out(events, &b) {
+        Ok(_) => list.len() as i64,
+        Err(_) => EFAULT,
+    }
+}

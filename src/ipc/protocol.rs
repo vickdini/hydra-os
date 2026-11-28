@@ -3320,3 +3320,13 @@ pub const LX_FBSD_GETDIRENTRIES: u64 = 0x6747;
 /// of the service's handles.
 pub const LX_FH_KSTAT: u64 = 84;
 // wave12 GFS end
+// wave12 GFN begin: FreeBSD-only calls answered by lx-net (Hydra-private numbers 0x6760-0x677F, FS has 0x6740-0x675F)
+/// FreeBSD `__sysctl(name, namelen, old, oldlenp, new, newlen)` for a name under `CTL_NET`
+/// (`name[0] == 4`), with the FreeBSD arguments unchanged and `pers` = 2: lx-net answers
+/// `net.route.0.*` (`NET_RT_IFLIST`, `NET_RT_IFLISTL`, `NET_RT_DUMP`) and a few `net.inet.*`.
+/// The kernel's FreeBSD `__sysctl` sends `CTL_NET` names here.
+pub const LX_FBSD_SYSCTL_NET: u64 = 0x6760;
+/// FreeBSD `__sysctlbyname(name, namelen, old, oldlenp, new, newlen)` for a name starting
+/// `net.` (as [`LX_FBSD_SYSCTL_NET`]).
+pub const LX_FBSD_SYSCTLBYNAME_NET: u64 = 0x6761;
+// wave12 GFN end

@@ -38,6 +38,9 @@ mod obj;
 #[allow(dead_code)]
 mod timeout;
 
+#[allow(dead_code)] // (cmsgs_in, xucred: lx-ipc's Unix sockets)
+mod fbsd; // wave12 GFN: FreeBSD socket layouts (LxCall::pers 2)
+mod fbsdsvc; // wave12 GFN
 mod inet;
 mod linkstats; // wave11 GD
 #[allow(dead_code)] // (ping_rtt: linux-server's test call)
@@ -228,7 +231,10 @@ pub fn on_closed(slot: u32, kind: u32) {
 /// Serves one forwarded call.
 fn serve(c: &LxCall, page: *mut u8) -> Answer {
     svcrt::notes::drain_to(c.note_seq);
-    let cx = Cx::from_call(c, page);
+    // wave12 GFN: a FreeBSD caller's scalar arguments (MSG_*, option numbers) as Linux's
+    let mut c = *c;
+    fbsdsvc::pre(&mut c);
+    let cx = Cx::from_call(&c, page);
     let r = netsvc::dispatch(&cx).unwrap_or((ENOSYS, 0));
     obj::flush();
     r

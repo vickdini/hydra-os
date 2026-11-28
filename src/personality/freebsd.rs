@@ -259,6 +259,13 @@ const fn entries() -> [u32; TABLE_LEN] {
         i += 1;
     }
     // wave12 GFS end
+    // wave12 GFN begin: kqueue, sockets, ioctl (rows in fbsd_net.rs, handlers 120..=149)
+    let mut i = 0;
+    while i < super::fbsd_net::ROWS.len() {
+        e[super::fbsd_net::ROWS[i].0 as usize] = super::fbsd_net::ROWS[i].1;
+        i += 1;
+    }
+    // wave12 GFN end
     e
 }
 

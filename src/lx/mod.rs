@@ -595,6 +595,11 @@ pub fn set_forwarding() {
         PRIV[(nr - PRIV_BASE) as usize].store(ent(bits, s), Ordering::Release);
     }
     // wave12 GFS end
+    // wave12 GFN begin: FreeBSD's net.* sysctl names go to lx-net
+    for nr in [crate::ipc::protocol::LX_FBSD_SYSCTL_NET, crate::ipc::protocol::LX_FBSD_SYSCTLBYNAME_NET] {
+        PRIV[(nr - PRIV_BASE) as usize].store(ent(0, crate::ipc::protocol::LXS_NET), Ordering::Release);
+    }
+    // wave12 GFN end
     // Socket routing (Group 12)
     let mut families = 0u64;
     for &(f, s) in MOVED_FAMILIES {

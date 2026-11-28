@@ -1143,6 +1143,9 @@ impl FdTable {
         };
         self.cloexec[fd] = false;
         self.srv.note(fd, None);
+        if by_owner {
+            crate::personality::fbsd_kq::on_close(fd, desc.object_id()); // wave12 GFN: knotes go
+        }
         match desc {
             FileDescriptor::PipeRead(pipe) => {
                 pipe.lock().drop_reader();
@@ -1215,7 +1218,20 @@ impl FdTable {
                 _ => {}
             }
         }
-        self.clone()
+        // wave12 GFN begin: a FreeBSD kqueue is not inherited by fork's child (a
+        // KQUEUE_CPONFORK one is copied)
+        let mut child = self.clone();
+        for fd in 0..child.fds.len() {
+            match child.fds[fd].as_ref().and_then(crate::personality::fbsd_kq::fork_kqueue) {
+                Some(None) => {
+                    let _ = child.close_as(fd, false);
+                }
+                Some(Some(copy)) => child.fds[fd] = Some(copy),
+                None => {}
+            }
+        }
+        child
+        // wave12 GFN end
     }
 
     /// Closes every open descriptor in the table (invoked during process termination).
