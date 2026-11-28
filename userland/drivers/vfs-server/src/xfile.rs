@@ -257,6 +257,12 @@ fn sock(cx: &Cx, a: &DcallArgs) -> Result<i64, i64> {
             // wave9 G6b-1: the events of the change for inotify/fanotify
             crate::notify::changed(&r, &who);
             names_changed(p.dir, None);
+            // wave12 GFN: ZFS hands out the number of a removed object again: whatever the
+            // cache still holds for it (attributes of the old file) is not this new socket
+            // node's, or connect's check below sees a regular file (ECONNREFUSED)
+            if let Ok(made) = &r {
+                cache::CACHE.forget_object(made.value);
+            }
             r.map(|r| r.value as i64)
         }
         LX_VFS_SOCK_CHECK => {
