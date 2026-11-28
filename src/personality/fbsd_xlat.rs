@@ -289,14 +289,25 @@ pub fn mmap_plan(prot: u64, flags: u64, fd: u64) -> Result<MmapPlan, ()> {
     let fd_none = fd as i32 == -1;
     let align_n = (flags & map::ALIGNMENT_MASK) >> map::ALIGNMENT_SHIFT;
     if flags & map::GUARD != 0 {
-        if prot != 0 || !fd_none || flags & !(map::GUARD | map::FIXED | map::EXCL) != 0 {
+        // wave12 GFN: FreeBSD's kern_mmap takes MAP_ALIGNED(n)/MAP_32BIT with MAP_GUARD too
+        // (rtld reserves a large library's space with MAP_GUARD | MAP_ALIGNED_SUPER)
+        if prot != 0 || !fd_none || flags & !(map::GUARD | map::FIXED | map::EXCL | map::ALIGNMENT_MASK | map::MAP_32BIT) != 0 {
             return Err(());
         }
         let mut l = lmap::PRIVATE | lmap::ANON | lmap::NORESERVE;
         if flags & map::FIXED != 0 {
             l |= if flags & map::EXCL != 0 { lmap::FIXED_NOREPLACE } else { lmap::FIXED };
         }
-        return Ok(MmapPlan { flags: l, prot: 0, align: 0 });
+        if flags & map::MAP_32BIT != 0 {
+            l |= lmap::MAP_32BIT;
+        }
+        let align = match align_n {
+            0 => 0,
+            map::ALIGNED_SUPER => 21,
+            n if (12..64).contains(&n) => n as u8,
+            _ => return Err(()),
+        };
+        return Ok(MmapPlan { flags: l, prot: 0, align: if flags & map::FIXED != 0 { 0 } else { align } });
     }
     if flags & map::EXCL != 0 && flags & map::FIXED == 0 {
         return Err(());

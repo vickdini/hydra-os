@@ -31,6 +31,9 @@ pub fn dispatch(cx: &Cx) -> Option<(i64, u64)> {
             Err(e) => (e, 0),
         },
         42..=52 | 54 | 55 | 288 | 299 | 307 | 0 | 1 | 16 | 19 | 20 | 276 | LX_KCALL_REOPEN | LX_KCALL_FCNTL | LX_KCALL_PSEEK | LX_KCALL_PREAD if owns_kind(kind) => crate::socket::by_kind(cx),
+        // wave12 GFN: FreeBSD's net.* sysctl names (getifaddrs, netstat -rn)
+        LX_FBSD_SYSCTL_NET => (crate::fbsdsvc::sysctl(cx, false), 0),
+        LX_FBSD_SYSCTLBYNAME_NET => (crate::fbsdsvc::sysctl(cx, true), 0),
         _ => return None,
     })
 }

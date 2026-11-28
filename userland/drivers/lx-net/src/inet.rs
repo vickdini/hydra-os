@@ -409,6 +409,7 @@ fn read_sockaddr(cx: &Cx, ptr: u64, len: u64, v6: bool) -> Result<Option<([u8; 4
         return Err(EINVAL);
     }
     let raw = cx.copy_in(ptr, (len as usize).min(28))?;
+    let raw = if crate::fbsdsvc::is_fbsd(cx) { crate::fbsd::sa_in(&raw) } else { raw }; // wave12 GFN
     let family = u16::from_le_bytes([raw[0], raw[1]]) as u32;
     if family == 0 {
         return Ok(None);
@@ -484,6 +485,7 @@ fn write_sockaddr(cx: &Cx, ptr: u64, len_ptr: u64, ip: [u8; 4], port: u16, v6: b
     }
     let cap = u32::from_le_bytes(cx.copy_in(len_ptr, 4)?.try_into().unwrap()) as usize;
     let sa = sockaddr_bytes(ip, port, v6);
+    let sa = if crate::fbsdsvc::is_fbsd(cx) { crate::fbsd::sa_out(&sa) } else { sa }; // wave12 GFN
     cx.copy_out_any(ptr, &sa[..cap.min(sa.len())])?;
     cx.copy_out(len_ptr, &(sa.len() as u32).to_le_bytes())
 }
@@ -1150,16 +1152,17 @@ fn send(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, segs: &[(u64, u64)], flags:
             Err(e) => e,
         });
     }
-    let (stream, tcp, timeout, dead) = {
+    let (stream, tcp, timeout, dead, nosigpipe) = {
         let s = sock.lock();
-        (s.stream, s.tcp, s.opts.snd_timeout(), s.dead())
+        // (wave12 GFN: FreeBSD's SO_NOSIGPIPE)
+        (s.stream, s.tcp, s.opts.snd_timeout(), s.dead(), s.opts.flag(crate::fbsd::FBSD_SOL_SOCKET as u32, crate::fbsd::FBSD_SO_NOSIGPIPE as u32))
     };
     let nonblock = cx.nonblock() || flags & MSG_DONTWAIT != 0;
     if stream {
         let Some(id) = tcp else { return Out::Done(ENOTCONN) };
         let fail = |e: i64| {
             if e == EPIPE || e == stack::ECONNRESET {
-                if flags & MSG_NOSIGNAL == 0 {
+                if flags & MSG_NOSIGNAL == 0 && !nosigpipe {
                     let _ = sys::lx_obj(LX_OBJ_SIGTHREAD, cx.id, 13, 0); // SIGPIPE
                 }
                 EPIPE
@@ -1322,7 +1325,8 @@ fn recv(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, cap: usize, flags: u64, pro
 
 /// `sendmsg(msg, flags)`.
 fn sendmsg(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, msg: u64, flags: u64, prog: &mut Prog) -> Out {
-    let hdr = match cx.copy_in(msg, 56) {
+    // wave12 GFN: FreeBSD's msghdr is 48 bytes
+    let hdr = match if crate::fbsdsvc::is_fbsd(cx) { cx.copy_in(msg, 48).map(|h| crate::fbsd::msghdr_in(&h)) } else { cx.copy_in(msg, 56) } {
         Ok(h) => h,
         Err(e) => return Out::Done(e),
     };
@@ -1345,7 +1349,8 @@ fn sendmsg(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, msg: u64, flags: u64, pr
 
 /// `recvmsg(msg, flags)`.
 fn recvmsg(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, msg: u64, flags: u64, prog: &mut Prog) -> Out {
-    let mut hdr = match cx.copy_in(msg, 56) {
+    let fbsd = crate::fbsdsvc::is_fbsd(cx); // wave12 GFN: FreeBSD's msghdr, sockaddr, cmsghdr
+    let mut hdr = match if fbsd { cx.copy_in(msg, 48).map(|h| crate::fbsd::msghdr_in(&h)) } else { cx.copy_in(msg, 56) } {
         Ok(h) => h,
         Err(e) => return Out::Done(e),
     };
@@ -1378,6 +1383,7 @@ fn recvmsg(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, msg: u64, flags: u64, pr
     let mut nlen = 0u32;
     if let (Some((ip, port)), true) = (src, name != 0) {
         let sa = sockaddr_bytes(ip, port, v6);
+        let sa = if fbsd { crate::fbsd::sa_out(&sa) } else { sa };
         let _ = cx.copy_out_any(name, &sa[..namelen.min(sa.len())]);
         nlen = sa.len() as u32;
     }
@@ -1423,10 +1429,16 @@ fn recvmsg(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, msg: u64, flags: u64, pr
         c[16..20].copy_from_slice(&64i32.to_le_bytes());
         cmsgs.extend_from_slice(&c);
     }
+    if fbsd {
+        cmsgs = crate::fbsd::cmsgs_out(&cmsgs);
+    }
     let used = if !cmsgs.is_empty() && cx.copy_out(control, &cmsgs).is_ok() { cmsgs.len() as u64 } else { 0 };
     hdr[40..48].copy_from_slice(&used.to_le_bytes());
     let mflags: i32 = if trunc { MSG_TRUNC as i32 } else { 0 };
     hdr[48..52].copy_from_slice(&mflags.to_le_bytes());
+    if fbsd {
+        hdr = crate::fbsd::msghdr_out(&hdr);
+    }
     // The header back in one write (msg_namelen, msg_controllen, msg_flags)
     if let Err(e) = cx.copy_out(msg, &hdr) {
         return Out::Done(e);
@@ -1476,6 +1488,14 @@ fn setsockopt(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
         Err(e) => return e,
     };
     let mut s = sock.lock();
+    // wave12 GFN: FreeBSD's SO_NOSIGPIPE (no Linux twin): kept as an option of its own
+    if a[1] == crate::fbsd::FBSD_SOL_SOCKET && a[2] == crate::fbsd::FBSD_SO_NOSIGPIPE {
+        if val.len() < 4 {
+            return EINVAL;
+        }
+        s.opts.put(a[1] as u32, a[2] as u32, &val[..4]);
+        return 0;
+    }
     let (stream, v6) = (s.stream, s.v6);
     if v6 && a[1] == 41 && a[2] == 26 && (s.bind_id.is_some() || s.tcp.is_some() || s.listener.is_some() || s.udp_used) {
         return EINVAL;
@@ -1508,6 +1528,9 @@ fn getsockopt(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
         if s.raw && a[2] == 1 && ((!s.v6 && a[1] == 255) || (s.v6 && a[1] == 58)) {
             let n = if s.v6 { 32 } else { 4 };
             s.opts.value(a[1] as u32, 1).map_or(alloc::vec![0; n], |v| v.to_vec())
+        } else if a[1] == crate::fbsd::FBSD_SOL_SOCKET && a[2] == crate::fbsd::FBSD_SO_NOSIGPIPE {
+            // wave12 GFN
+            s.opts.value(a[1] as u32, a[2] as u32).map_or(alloc::vec![0; 4], |v| v.to_vec())
         } else {
             let state = if s.dead() { s.tcp.map(|_| stack::CLOSED) } else { s.tcp.map(stack::tcp_state) };
             let error = if a[1] == 1 && a[2] == 4 {
@@ -1532,6 +1555,13 @@ fn getsockopt(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
                 },
             };
             match s.opts.get(a[1] as u32, a[2] as u32, &info) {
+                // wave12 GFN: SO_ERROR's errno and SO_DOMAIN's family in FreeBSD's numbers
+                Ok(mut v) if crate::fbsdsvc::is_fbsd(cx) && a[1] == 1 && (a[2] == 4 || a[2] == 39) && v.len() >= 4 => {
+                    let x = u32::from_le_bytes(v[..4].try_into().unwrap());
+                    let y = if a[2] == 4 { crate::fbsd::errno_out(x) } else { crate::fbsd::family_out(x as u16) as u32 };
+                    v[..4].copy_from_slice(&y.to_le_bytes());
+                    v
+                }
                 Ok(v) => v,
                 Err(e) => return e,
             }

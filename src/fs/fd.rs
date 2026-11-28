@@ -1215,7 +1215,15 @@ impl FdTable {
                 _ => {}
             }
         }
-        self.clone()
+        // wave12 GFN begin: a FreeBSD kqueue is not inherited by fork's child
+        let mut child = self.clone();
+        for fd in 0..child.fds.len() {
+            if child.fds[fd].as_ref().is_some_and(crate::personality::fbsd_kq::is_kqueue) {
+                let _ = child.close_as(fd, false);
+            }
+        }
+        child
+        // wave12 GFN end
     }
 
     /// Closes every open descriptor in the table (invoked during process termination).

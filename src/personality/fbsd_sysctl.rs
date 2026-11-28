@@ -29,6 +29,15 @@ pub fn sysctl(f: &SyscallFrame, a: [u64; 6]) -> Result<i64, i64> {
     }
     let b = copy_in(name, namelen as usize * 4).map_err(|_| EFAULT)?;
     let oid: alloc::vec::Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    // wave12 GFN temporary begin: CTL_NET names are lx-net's (FS's fbsd_svc.rs does this
+    // once this file goes)
+    if oid[0] == 4 {
+        return match linux_call(crate::ipc::protocol::LX_FBSD_SYSCTL_NET, a) {
+            r if r < 0 => Err(r),
+            r => Ok(r),
+        };
+    }
+    // wave12 GFN temporary end
     if oid[0] == 0 {
         // Meta nodes: {0, 3} name to OID (the name is the "new" value)
         if oid[1] == 3 && namelen == 2 && new != 0 {
@@ -51,6 +60,15 @@ pub fn sysctlbyname(f: &SyscallFrame, a: [u64; 6]) -> Result<i64, i64> {
         return Err(EINVAL);
     }
     let n = copy_in(name, namelen as usize).map_err(|_| EFAULT)?;
+    // wave12 GFN temporary begin: net.* names are lx-net's (FS's fbsd_svc.rs does this once
+    // this file goes)
+    if n.starts_with(b"net.") {
+        return match linux_call(crate::ipc::protocol::LX_FBSD_SYSCTLBYNAME_NET, a) {
+            r if r < 0 => Err(r),
+            r => Ok(r),
+        };
+    }
+    // wave12 GFN temporary end
     let (_, node) = tmp::sysctl_name(&n).ok_or(ENOENT)?;
     node_value(f, node, old, oldlenp, new, newlen)
 }

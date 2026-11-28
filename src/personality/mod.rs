@@ -41,6 +41,11 @@
 
 pub mod abi;
 pub mod fbsd_calls;
+// wave12 GFN begin: kqueue, sockets, ioctl
+pub mod fbsd_fnx;
+pub mod fbsd_kq;
+pub mod fbsd_net;
+// wave12 GFN end
 pub mod fbsd_sysctl;
 pub mod fbsd_thr;
 pub mod fbsd_tmp;

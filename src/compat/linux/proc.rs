@@ -515,6 +515,7 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     // wave7 G7-3 end
     super::locks::process_exited(pid);
     super::limits::on_exit(pid);
+    crate::personality::fbsd_kq::on_exit(pid, status); // wave12 GFN: EVFILT_PROC NOTE_EXIT
     if super::admin::acct_on() {
         let (start, status) = procs.get(&pid).map_or((0, 0), |p| (p.start_time, p.exit_status.unwrap_or(0)));
         let (ticks, faults) = super::perf::own_ticks(pid);
@@ -578,6 +579,7 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
                     sig => (2, pid, sig),
                 });
                 parent.pending |= bit(SIGCHLD);
+                crate::personality::fbsd_kq::count_signal(ppid, SIGCHLD); // wave12 GFN: EVFILT_SIGNAL
                 // This runs under the scheduler lock (task exit): wake the parent later
                 crate::task::wait::wake_process_deferred(ppid);
             }
@@ -951,6 +953,7 @@ pub fn post_process(pid: u64, sig: u32) -> bool {
             }
             _ => return false,
         }
+        crate::personality::fbsd_kq::count_signal(pid, sig); // wave12 GFN: EVFILT_SIGNAL
         if let Some(ppid) = resumed_ppid {
             notify_parent_stop(&mut procs, ppid, Some((6, pid, SIGCONT as i32))); // CLD_CONTINUED
         }
@@ -1054,6 +1057,7 @@ pub fn post_thread(pid: u64, tid: u64, sig: u32) -> bool {
             }
             None => return false,
         }
+        crate::personality::fbsd_kq::count_signal(pid, sig); // wave12 GFN: EVFILT_SIGNAL
     }
     wake_process(pid);
     true
