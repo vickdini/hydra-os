@@ -232,6 +232,39 @@ fn proc_state(pid: u64) -> (bool, Option<i32>) {
 }
 
 // ----------------------------------------------------------------------
+// Process descriptors (pdfork): the Linux layer's pidfds, with their pids remembered here
+// ----------------------------------------------------------------------
+
+/// The pid of each process descriptor `pdfork` made, by the descriptor's object id.
+static PDS: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
+const PDS_MAX: usize = 4096;
+
+/// Remembers that the descriptor with object id `id` is process `pid`'s.
+pub fn procdesc_note(id: usize, pid: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut m = PDS.lock();
+        if m.len() >= PDS_MAX {
+            let k = *m.keys().next().unwrap();
+            m.remove(&k);
+        }
+        m.insert(id, pid);
+    });
+    if !PROC_SEEN.swap(true, Ordering::Relaxed) {
+        // (exits are recorded from now on: a process descriptor may be waited on by kevent
+        // after its process was reaped)
+        PROC_WATCH.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether process descriptors made [`on_exit`] record exits.
+static PROC_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The pid behind the process descriptor with object id `id`.
+pub fn procdesc_pid(id: usize) -> Option<u64> {
+    x86_64::instructions::interrupts::without_interrupts(|| PDS.lock().get(&id).copied())
+}
+
+// ----------------------------------------------------------------------
 // kevent
 // ----------------------------------------------------------------------
 
@@ -483,6 +516,13 @@ fn collect(kq: &Arc<Kqueue>, max: usize, scratch: u64) -> Vec<Kevent> {
                 let sig = super::abi::freebsd_sig_to_internal(k.ident).unwrap_or(0);
                 Probe { data: sig_count(tgid, sig) as i64, ..Default::default() }
             }
+            filt::PROCDESC => match seen.get(&k.ident).filter(|s| s.desc.object_id() == k.file).and_then(|s| procdesc_pid(s.desc.object_id())) {
+                None => Probe { gone: true, ..Default::default() },
+                Some(pid) => match proc_state(pid) {
+                    (_, Some(st)) => Probe { active: true, data: fbsd_status(st), ..Default::default() },
+                    _ => Probe::default(),
+                },
+            },
             filt::PROC => match proc_state(k.ident) {
                 (_, Some(st)) => Probe { active: true, data: fbsd_status(st), ..Default::default() },
                 (true, None) => Probe::default(),

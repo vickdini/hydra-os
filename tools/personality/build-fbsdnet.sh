@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds Group FN's FreeBSD test programs (wave 12) into this tree's esp/bin:
-#   fbsdnet.c -> esp/bin/fbsdnet.elf, fbsdkq.c -> esp/bin/fbsdkq.elf
+#   fbsdnet.c -> esp/bin/fbsdnetp.elf, fbsdkq.c -> esp/bin/fbsdkq.elf
 # with clang-15's FreeBSD target in Group 11's build root (/opt/g11root), against the
 # extracted base.txz (read-only). Own mount points (src-fn, out-fn), so a build of another
 # tree at the same time does not clash.
@@ -26,5 +26,6 @@ chroot "$R" /usr/bin/env -i PATH=/usr/bin:/bin bash -euc "
   for p in fbsdnet fbsdkq; do \$CC -o \$p /g11/src-fn/\$p.c; done
 "
 umount "$R/g11/src-fn"
-for p in fbsdnet fbsdkq; do cp "$OUT/$p" "$TREE/esp/bin/$p.elf"; done
-ls -la "$TREE"/esp/bin/fbsd{net,kq}.elf 2>/dev/null
+cp "$OUT/fbsdnet" "$TREE/esp/bin/fbsdnetp.elf"  # (fbsdnet.elf is the Linux runner, tests/linux/fbsdnet_test.c)
+cp "$OUT/fbsdkq" "$TREE/esp/bin/fbsdkq.elf"
+ls -la "$TREE"/esp/bin/fbsd{netp,kq}.elf 2>/dev/null

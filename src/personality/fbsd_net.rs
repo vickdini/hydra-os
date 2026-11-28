@@ -57,9 +57,19 @@ pub const L_FCNTL: u16 = 129;
 pub const L_STATFS: u16 = 130;
 /// Handler id: `rfork`.
 pub const L_RFORK: u16 = 131;
+/// Handler id: `pdfork`.
+pub const L_PDFORK: u16 = 132;
+/// Handler id: `pdkill`.
+pub const L_PDKILL: u16 = 133;
+/// Handler id: `pdgetpid`.
+pub const L_PDGETPID: u16 = 134;
 
 /// This group's rows of the FreeBSD table: FreeBSD number, entry.
-pub const ROWS: [(u16, u32); 23] = [
+pub const ROWS: [(u16, u32); 26] = [
+    // process descriptors (libcasper's zygote, daemon): the Linux layer's pidfds
+    (518, local(L_PDFORK, 0)),
+    (519, local(L_PDKILL, 0)),
+    (520, local(L_PDGETPID, 0)),
     // wave12 GFN temporary: statfs by path (pkg checks the cache's free space) with FK's
     // temporary struct statfs, until FS's vfs-server answers it
     (555, local(L_STATFS, 0)),
@@ -158,6 +168,44 @@ fn rfork(f: &mut SyscallFrame, flags: u64) -> Ret {
     Ret { r, r2: Some(0) }
 }
 
+/// FreeBSD `pdfork(fdp, flags)`: a `fork` whose child the parent holds as a process
+/// descriptor (`*fdp`): the Linux layer's pidfd (`clone(SIGCHLD | CLONE_PIDFD)`), close-on-exec
+/// only with `PD_CLOEXEC`. `PD_DAEMON` needs nothing (closing it does not kill the child here
+/// in any case).
+fn pdfork(f: &mut SyscallFrame, fdp: u64, flags: u64) -> Ret {
+    const PD_CLOEXEC: u64 = 2;
+    const CLONE_PIDFD: u64 = 0x1000;
+    const SIGCHLD: u64 = 17;
+    if flags & !3 != 0 {
+        return Ret::of(EINVAL);
+    }
+    let s = scratch(f, 16);
+    if crate::compat::linux::vfs::copy_out(s, &[0xffu8; 4]).is_err() {
+        return Ret::of(EFAULT);
+    }
+    let mut g = SyscallFrame { r9: 0, r8: 0, r10: 0, rdx: s, rsi: 0, rdi: SIGCHLD | CLONE_PIDFD, rax: 56, r15: f.r15, r14: f.r14, r13: f.r13, r12: f.r12, rbp: f.rbp, rbx: f.rbx, rip: f.rip, rflags: f.rflags & !1, rsp: f.rsp };
+    let pid = crate::compat::linux::dispatch_linux_syscall(&mut g);
+    if pid <= 0 {
+        return Ret::of(pid);
+    }
+    let fd = match crate::compat::linux::vfs::copy_in(s, 4) {
+        Ok(b) => i32::from_le_bytes(b[..4].try_into().unwrap()),
+        Err(_) => -1,
+    };
+    if fd >= 0 {
+        if flags & PD_CLOEXEC == 0 {
+            linux_call(72, [fd as u64, 2, 0, 0, 0, 0]); // F_SETFD 0
+        }
+        if let Some(id) = crate::task::with_current_fds_mut(|fds| fds.get(fd as usize).map(|d| d.object_id())) {
+            super::fbsd_kq::procdesc_note(id, pid as u64);
+        }
+        if crate::compat::linux::vfs::copy_out(fdp, &fd.to_le_bytes()).is_err() {
+            return Ret::of(EFAULT);
+        }
+    }
+    Ret::of(pid)
+}
+
 /// One of this group's kernel-local calls.
 pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
     if id == L_POLL {
@@ -197,6 +245,19 @@ pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
     }
     if id == L_RFORK {
         return rfork(f, a[0]);
+    }
+    if id == L_PDFORK {
+        return pdfork(f, a[0], a[1]);
+    }
+    if id == L_PDKILL {
+        let Some(sig) = super::abi::freebsd_sig_to_internal(a[1]) else { return Ret::of(EINVAL) };
+        return Ret::of(linux_call(424, [a[0], sig as u64, 0, 0, 0, 0]));
+    }
+    if id == L_PDGETPID {
+        let id = crate::task::with_current_fds_mut(|fds| fds.get(a[0] as i32 as usize).map(|d| d.object_id()));
+        let Some(id) = id else { return Ret::of(-9) };
+        let Some(pid) = super::fbsd_kq::procdesc_pid(id) else { return Ret::of(EINVAL) };
+        return Ret::of(if crate::compat::linux::vfs::copy_out(a[1], &(pid as i32).to_le_bytes()).is_ok() { 0 } else { EFAULT });
     }
     if id == L_PPOLL {
         return with_poll_bits(a[0], a[1], || super::fbsd_calls::local_call(super::fbsd_calls::L_PPOLL, f, a));

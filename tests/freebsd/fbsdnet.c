@@ -174,6 +174,8 @@ static void t_udp(void)
     close(b);
 }
 
+static int want_dns;
+
 static void t_gai(void)
 {
     struct addrinfo h = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM, .ai_flags = AI_ADDRCONFIG }, *res = NULL;
@@ -186,7 +188,9 @@ static void t_gai(void)
     CHECK("getaddrinfo numeric", r == 0 && r2 && r2->ai_addr->sa_len == sizeof(struct sockaddr_in), "r %d", r);
     if (r2)
         freeaddrinfo(r2);
-    /* DNS (information: needs the internet through QEMU's resolver) */
+    /* DNS (information, with argument "dns": needs the internet through QEMU's resolver) */
+    if (!want_dns)
+        return;
     int fams[3] = { AF_UNSPEC, AF_INET, AF_INET6 };
     for (int k = 0; k < 6; k++) {
         struct addrinfo h3 = { .ai_family = fams[k % 3], .ai_socktype = SOCK_STREAM, .ai_flags = k >= 3 ? AI_ADDRCONFIG : 0 }, *r3 = NULL;
@@ -254,8 +258,9 @@ static void t_unix(void)
           "n %zd fd %d controllen %u level %d type %d", n, fd, rm.msg_controllen, rcm ? rcm->cmsg_level : -1, rcm ? rcm->cmsg_type : -1);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    want_dns = argc > 1 && !strcmp(argv[1], "dns");
     setvbuf(stdout, NULL, _IONBF, 0);
     signal(SIGPIPE, SIG_DFL);
     t_ifaddrs();

@@ -156,7 +156,7 @@ impl Kevent {
 
 /// Whether filter `f` watches a descriptor (its `ident` is one).
 pub fn fd_filter(f: i16) -> bool {
-    matches!(f, filt::READ | filt::WRITE | filt::VNODE | filt::EMPTY)
+    matches!(f, filt::READ | filt::WRITE | filt::VNODE | filt::EMPTY | filt::PROCDESC)
 }
 
 /// The period (or delay) in nanoseconds of an `EVFILT_TIMER` with `data` in the unit
@@ -305,7 +305,7 @@ impl KqCore {
     pub fn apply(&mut self, c: &Kevent, t: &Target) -> Result<(), i64> {
         let key = (c.ident, c.filter);
         match c.filter {
-            filt::READ | filt::WRITE | filt::VNODE | filt::PROC | filt::SIGNAL | filt::TIMER | filt::USER | filt::EMPTY => {}
+            filt::READ | filt::WRITE | filt::VNODE | filt::PROC | filt::PROCDESC | filt::SIGNAL | filt::TIMER | filt::USER | filt::EMPTY => {}
             _ => return Err(err::EINVAL),
         }
         if fd_filter(c.filter) && c.flags & ev::DELETE == 0 && t.file.is_none() {
@@ -407,7 +407,7 @@ impl KqCore {
     /// Whether some knote can only be found ready by looking again later (files, vnodes and
     /// processes have no wakeup of their own here).
     pub fn needs_poll(&self) -> bool {
-        self.notes.values().any(|k| k.enabled && matches!(k.filter, filt::VNODE | filt::PROC | filt::EMPTY))
+        self.notes.values().any(|k| k.enabled && matches!(k.filter, filt::VNODE | filt::PROC | filt::PROCDESC | filt::EMPTY))
     }
 
     /// The pending events, at most `max`, given `probe` for every knote that needs one
@@ -461,7 +461,7 @@ impl KqCore {
                         false
                     }
                 }
-                filt::PROC => {
+                filt::PROC | filt::PROCDESC => {
                     let p = probe(k);
                     if p.gone && !p.active {
                         remove.push(*key);
