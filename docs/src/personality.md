@@ -133,6 +133,21 @@ clear), its mask (FreeBSD's 128-bit set), alternate stack and FXSAVE area into F
 `mc_rip`/`mc_cs`/`mc_rflags`/`mc_rsp`/`mc_ss`, `mc_len` 800, the FXSAVE area at 224,
 `mc_fsbase` and `mc_tlsbase`) is the signal frame's too.
 
+### kqueue, sockets, process descriptors (wave 12, Group FN)
+
+| Calls | Where |
+|---|---|
+| `kqueue`, `kqueuex`, `kevent` | `fbsd_kq.rs` (descriptors, probes, waiting), `fbsd_fnx.rs` (the knote rules, `struct kevent`) |
+| `socket`, `socketpair`, `accept4` (family and flag constants), `ioctl` (the `'f'` group in the kernel, the rest to the object's owner), `poll`/`ppoll` (event bits), `rfork`, `pdfork`/`pdkill`/`pdgetpid`; temporarily `fcntl` record locks and `statfs` | `fbsd_net.rs` (rows `fbsd_net::ROWS`, handler ids 120-149) |
+| `connect`, `bind`, `accept`, `listen`, `shutdown`, `getsockname`, `getpeername`, `setsockopt`, `getsockopt`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg` | `LINUX_AS`: the layouts are lx-net's (`fbsd.rs`, `fbsdsvc.rs`) and lx-ipc's (`unix.rs`), chosen by `LxCall::pers` |
+| `sysctl` `net.*` | lx-net, private calls `LX_FBSD_SYSCTL_NET` 0x6760 / `LX_FBSD_SYSCTLBYNAME_NET` 0x6761 |
+
+A kqueue is a character-device descriptor (`Kqueue`), dropped from the child by
+`FdTable::fork_copy` (FreeBSD does not inherit kqueues). `kevent` gathers the watched
+descriptors' readiness and wait queues as `epoll_wait` does, plus timers, the signal counts
+(`count_signal`), process exits (`on_exit`) and a 100 ms look at files, vnodes and processes.
+`linux trace on [filter]` also logs FreeBSD calls (`[ftrace] tid name(args) = result`).
+
 ## Results, restarts
 
 The kernel's calls answer in the internal (Linux) convention: `-errno`. For a BSD
@@ -182,6 +197,16 @@ the shared page (trampoline and thread start), and FreeBSD's entry registers:
   exec of a Linux program. Group 11's `tests/freebsd/rawsys.c` and `fbsdthr.c` pass too.
 - Build: `tools/personality/build-freebsd-tests.sh`, then `tools/personality/build-fbhook.sh`
   (clang 15 in Group 11's build root; writes `esp/bin/{fbhook,fbrawsys,fbinfo,persona,fbsdrun,fbsdthr}.elf`).
+- `tests/linux/fbsdnet_test.c` (`fbsdnet.elf`, suite test `fbsdnet`, as root): milestone 7
+  (`fbsdkq`: every filter and flag, kqueue not inherited; FreeBSD `tail -f` following
+  appends), FreeBSD sockets (`tests/freebsd/fbsdnet.c`: `getifaddrs`, TCP/UDP over the
+  loopback with `sin_len`, `accept4` flags, `FIONREAD`/`FIONBIO`, errno values, `SO_ERROR`,
+  `SO_NOSIGPIPE`, Unix sockets with `sun_len`, `SCM_RIGHTS`) and milestone 8's local part
+  (`fetch` of 1 MiB from a server it runs on 127.0.0.1). Build the FreeBSD programs with
+  `tools/personality/build-fbsdnet.sh` (writes `esp/bin/fbsdnetp.elf`, `fbsdkq.elf`).
+- Host tests: `tests/host-w12-fn` (kevent codec, the knote rules, timers, user events,
+  signals, processes, vnodes, socket constants, the ioctl split, poll bits, `struct flock`,
+  lx-net's `sockaddr`/`msghdr`/`cmsghdr`/option/`MSG_*` translations and routing messages).
 - Host tests: `tests/host/tests/personality.rs` (marking, errno and signal maps),
   `tests/host/tests/exec.rs` (the FreeBSD exec layout, interpreter agreement),
   `tests/host-w12-fk` (the call table's data, flag and constant translations, `mmap` plans,

@@ -834,7 +834,46 @@ The kernel side of the FreeBSD front end is in `src/personality/` (module page:
 - **What `rtld`, `echo` and `sh -c` still log** (stage 2): `rtprio_thread` and `exterrctl`
   (FreeBSD 15's libc start; both harmless as `ENOSYS`).
 
-## 5. macOS against the BSD core
+### 4.9 As built in wave 12 stage 2, Group FN (kqueue, sockets, `fetch`, `pkg`)
+
+Milestones 7, 8 and 9 pass (7 and the local part of 8 in the suite test `fbsdnet`; HTTPS
+`fetch` and `pkg install nano` in manual VM runs: they need the internet). Where it differs
+from 3.4, 3.5 and 4.3:
+
+- **kqueue is a second encoding of the readiness engine, not a new engine, but not inside
+  `EpollInstance` either:** a kqueue descriptor is a `FileDescriptor::Device` holding a
+  `Kqueue` (`src/personality/fbsd_kq.rs`); `kevent` reads the same descriptor readiness and
+  wait queues `epoll_wait` reads (`FdTable::readiness`, `add_wait_queues_for`, the server
+  objects' readiness words and edge counts) into one `WaitSet`. The knote rules (`EV_*`,
+  timers, user events, `EV_CLEAR` by edge counts) are pure code in `fbsd_fnx.rs`. Linux's
+  epoll code did not change at all (`epoll.rs` is untouched).
+- **What is polled instead of announced:** `EVFILT_VNODE` (size, mtime, link count, ctime),
+  `EVFILT_READ` on a regular file (`size - offset`) and `EVFILT_PROC`/`EVFILT_PROCDESC` are
+  looked at again every 100 ms while `kevent` waits (no inotify hook); `tail -f` follows a
+  file at that pace. `NOTE_RENAME` is not reported.
+- **`data` of `EVFILT_READ`** on a server object comes from a `FIONREAD` call to its owner
+  (the readiness words' size field is 0 for sockets and pipes).
+- **`EVFILT_SIGNAL`** counts at the kernel's two signal-posting points and at a child's
+  exit (`fbsd_kq::count_signal`, one relaxed load when no kqueue counts signals).
+- **Process descriptors** (`pdfork`, `pdkill`, `pdgetpid`, `EVFILT_PROCDESC`) are the Linux
+  layer's pidfds: libcasper (`tail`, many base tools) needs them. Closing one does not kill
+  the child.
+- **Sockets (decision 39):** the kernel translates only what it routes on (`socket`'s
+  family and type flags, `accept4`'s flags, the `'f'` ioctls); lx-net
+  (`lx-net/src/fbsd.rs`, `fbsdsvc.rs`) and lx-ipc's Unix sockets read and write FreeBSD's
+  `sockaddr` (with `sa_len`), `msghdr` (48 bytes), `cmsghdr`, `SOL_SOCKET`/`IP_*`/`TCP_*`/
+  `IPV6_*`/`MSG_*` numbers and `SO_ERROR`'s errno by `LxCall::pers`. `SO_NOSIGPIPE` is an
+  option of lx-net's own. `SCM_CREDS` is dropped (not translated to the receiver).
+- **`getifaddrs`**: `sysctl` `net.route.0.*` (`NET_RT_IFLIST`, `NET_RT_IFLISTL`,
+  `NET_RT_DUMP`) answered by lx-net through the private call `0x6760` (by name: `0x6761`,
+  no names yet). FreeBSD 15's `ifconfig` and `netstat -rn` use netlink (not served), so they
+  show nothing.
+- **`poll`/`ppoll`** translate the event bits (`POLLRDNORM` also asks for `POLLIN`):
+  FreeBSD's resolver polls for `POLLRDNORM`, which no readiness word carries.
+- **What `pkg` needed beyond sockets and kqueue:** `rfork(RFSPAWN)` (`posix_spawn`, as a
+  `vfork`), record locks with FreeBSD's `struct flock` and `statfs` by path (both temporary
+  in FN's rows until FS's file service answers them), `AT_BASE` = the load address for an
+  object run without an interpreter (rtld run directly).
 
 ### 5.1 The BSD calls
 
