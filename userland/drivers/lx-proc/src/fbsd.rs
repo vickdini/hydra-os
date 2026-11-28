@@ -282,7 +282,7 @@ fn dynamic(cx: &Cx, node: &Node, out: &Out) -> Result<Vec<u8>, i64> {
             }
         }
         "vm.loadavg" => {
-            let l = s().and_then(|_| sysinfo(LX_INFO_SYS_CPU))?.load;
+            let l = sysinfo(LX_INFO_SYS_CPU)?.load;
             let mut b: Vec<u8> = l.iter().flat_map(|v| (*v as u32).to_le_bytes()).collect();
             b.extend_from_slice(&[0; 4]);
             b.extend_from_slice(&(t::FSCALE as u64).to_le_bytes());

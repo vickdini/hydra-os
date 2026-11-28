@@ -245,9 +245,3 @@ fn realpathat(cx: &Cx) -> Result<i64, i64> {
     cx.copy_out(buf, &text)?;
     Ok(0)
 }
-
-/// Whether `walk` and `Backend` are used (the walker type of `ctxt::call`).
-#[allow(dead_code)]
-fn _uses(w: &dyn Backend) -> &dyn Backend {
-    w
-}
