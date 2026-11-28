@@ -672,7 +672,10 @@ pub mod personality {
     pub mod abi;
     /// *stub* (wave12 GFN) The kqueue hooks of `fd.rs` and `proc.rs`: no kqueues here.
     pub mod fbsd_kq {
-        pub fn is_kqueue<T>(_d: &T) -> bool {
+        pub fn fork_kqueue<T>(_d: &T) -> Option<Option<T>> {
+        None
+    }
+    pub fn is_kqueue<T>(_d: &T) -> bool {
             false
         }
         pub fn count_signal(_pid: u64, _sig: u32) {}

@@ -1215,11 +1215,16 @@ impl FdTable {
                 _ => {}
             }
         }
-        // wave12 GFN begin: a FreeBSD kqueue is not inherited by fork's child
+        // wave12 GFN begin: a FreeBSD kqueue is not inherited by fork's child (a
+        // KQUEUE_CPONFORK one is copied)
         let mut child = self.clone();
         for fd in 0..child.fds.len() {
-            if child.fds[fd].as_ref().is_some_and(crate::personality::fbsd_kq::is_kqueue) {
-                let _ = child.close_as(fd, false);
+            match child.fds[fd].as_ref().and_then(crate::personality::fbsd_kq::fork_kqueue) {
+                Some(None) => {
+                    let _ = child.close_as(fd, false);
+                }
+                Some(Some(copy)) => child.fds[fd] = Some(copy),
+                None => {}
             }
         }
         child

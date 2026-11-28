@@ -271,7 +271,7 @@ pub struct Knote {
 const KEEP: u16 = ev::ONESHOT | ev::CLEAR | ev::DISPATCH | ev::RECEIPT;
 
 /// The knotes of one kqueue, and `kevent`'s rules for them.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct KqCore {
     /// The knotes by `(ident, filter)`.
     pub notes: BTreeMap<(u64, i16), Knote>,

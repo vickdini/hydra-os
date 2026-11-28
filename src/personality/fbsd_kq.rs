@@ -59,6 +59,8 @@ pub struct Kqueue {
     counts_signals: core::sync::atomic::AtomicBool,
     /// Whether it ever had an `EVFILT_PROC` knote (counted in [`PROC_WATCH`]).
     watches_procs: core::sync::atomic::AtomicBool,
+    /// `KQUEUE_CPONFORK`: `fork`'s child gets a copy (FreeBSD 15's `kqueuex` flag).
+    cponfork: bool,
 }
 
 /// The live kqueues by object address (what `FileDescriptor::object_id` gives for their
@@ -122,16 +124,39 @@ fn kqueue_at(fd: u64) -> Result<Arc<Kqueue>, i64> {
     x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().get(&id).and_then(|w| w.upgrade())).ok_or(EBADF)
 }
 
-/// FreeBSD `kqueue()` (`kqueuex(flags)`: `KQUEUEX_CLOEXEC` 1).
-pub fn kqueue(flags: u64) -> i64 {
-    if flags & !1 != 0 {
-        return EINVAL;
-    }
-    let (_, tgid) = crate::compat::linux::proc::current_ids();
-    let kq = Arc::new(Kqueue { core: Mutex::new(KqCore::new()), changed: WaitQueue::new_shared(), tgid, counts_signals: core::sync::atomic::AtomicBool::new(false), watches_procs: core::sync::atomic::AtomicBool::new(false) });
+/// A new kqueue object holding `core`, registered.
+fn make(core: KqCore, tgid: u64, cponfork: bool) -> Arc<Kqueue> {
+    let kq = Arc::new(Kqueue { core: Mutex::new(core), changed: WaitQueue::new_shared(), tgid, counts_signals: core::sync::atomic::AtomicBool::new(false), watches_procs: core::sync::atomic::AtomicBool::new(false), cponfork });
     let id = Arc::as_ptr(&kq) as *const u8 as usize;
     x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().insert(id, Arc::downgrade(&kq)));
     LIVE.fetch_add(1, Ordering::Relaxed);
+    kq
+}
+
+/// What `fork`'s child gets for descriptor `d`: `None` when it is no kqueue (it is copied
+/// as usual), `Some(None)` for a kqueue (not inherited), `Some(Some(copy))` for a
+/// `KQUEUE_CPONFORK` kqueue (a copy of its knotes; signals are not counted for the copy).
+pub fn fork_kqueue(d: &FileDescriptor) -> Option<Option<FileDescriptor>> {
+    if LIVE.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let FileDescriptor::Device(_) = d else { return None };
+    let kq = x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().get(&d.object_id()).and_then(|w| w.upgrade()))?;
+    if !kq.cponfork {
+        return Some(None);
+    }
+    let core = kq.core.lock().clone();
+    let dev: Arc<dyn CharDevice> = make(core, 0, true);
+    Some(Some(FileDescriptor::Device(dev)))
+}
+
+/// FreeBSD `kqueue()` (`kqueuex(flags)`: `KQUEUE_CLOEXEC` 1, `KQUEUE_CPONFORK` 2).
+pub fn kqueue(flags: u64) -> i64 {
+    if flags & !3 != 0 {
+        return EINVAL;
+    }
+    let (_, tgid) = crate::compat::linux::proc::current_ids();
+    let kq = make(KqCore::new(), tgid, flags & 2 != 0);
     let dev: Arc<dyn CharDevice> = kq;
     crate::task::with_current_fds_mut(|fds| match fds.alloc_fd(FileDescriptor::Device(dev)) {
         Ok(fd) => {
