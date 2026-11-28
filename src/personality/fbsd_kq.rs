@@ -64,11 +64,14 @@ pub struct Kqueue {
 /// The live kqueues by object address (what `FileDescriptor::object_id` gives for their
 /// descriptors): a descriptor's `Arc<dyn CharDevice>` is turned back into its kqueue here.
 static KQS: Mutex<BTreeMap<usize, Weak<Kqueue>>> = Mutex::new(BTreeMap::new());
+/// How many kqueues are alive (0: `fork` of a Linux process does not look at all).
+static LIVE: AtomicUsize = AtomicUsize::new(0);
 
 impl Drop for Kqueue {
     fn drop(&mut self) {
         let me = self as *const Kqueue as *const u8 as usize;
         x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().remove(&me));
+        LIVE.fetch_sub(1, Ordering::Relaxed);
         if self.counts_signals.load(Ordering::Relaxed) {
             sig_unwatch(self.tgid);
         }
@@ -108,7 +111,8 @@ impl CharDevice for Kqueue {
 
 /// Whether descriptor `d` is a kqueue (`fork` leaves those out of the child).
 pub fn is_kqueue(d: &FileDescriptor) -> bool {
-    matches!(d, FileDescriptor::Device(_)) && x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().contains_key(&d.object_id()))
+    LIVE.load(Ordering::Relaxed) != 0
+        && matches!(d, FileDescriptor::Device(_)) && x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().contains_key(&d.object_id()))
 }
 
 /// The kqueue at descriptor `fd` of the caller.
@@ -127,6 +131,7 @@ pub fn kqueue(flags: u64) -> i64 {
     let kq = Arc::new(Kqueue { core: Mutex::new(KqCore::new()), changed: WaitQueue::new_shared(), tgid, counts_signals: core::sync::atomic::AtomicBool::new(false), watches_procs: core::sync::atomic::AtomicBool::new(false) });
     let id = Arc::as_ptr(&kq) as *const u8 as usize;
     x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().insert(id, Arc::downgrade(&kq)));
+    LIVE.fetch_add(1, Ordering::Relaxed);
     let dev: Arc<dyn CharDevice> = kq;
     crate::task::with_current_fds_mut(|fds| match fds.alloc_fd(FileDescriptor::Device(dev)) {
         Ok(fd) => {

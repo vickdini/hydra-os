@@ -391,6 +391,10 @@ pub mod wait {
         pub fn wait(&self, _deadline: Option<u64>) {
             panic!("{}", WOULD_BLOCK);
         }
+        /// wave12 GFN: kevent's wait.
+        pub fn wait_ns(&self, deadline: Option<u64>) {
+            wait_ns(deadline)
+        }
     }
 
     pub fn wait_ns(deadline: Option<u64>) {
@@ -493,6 +497,10 @@ pub struct Process {
     pub abac: u32,
     /// (session id, process group id).
     pub session: (u64, u64),
+    /// wave12 GFN: exited, not reaped (EVFILT_PROC).
+    pub zombie: bool,
+    /// wave12 GFN: the wait status once it exited.
+    pub exit_status: Option<i32>,
 }
 
 /// Process table (shared by all test threads, like the kernel's). Key by tgid.
@@ -645,6 +653,11 @@ pub mod linux_stubs {
 
     /// *stub* System call tracing switch.
     pub static TRACE_SYSCALLS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    /// *stub* (wave12 GFN) The trace filter: nothing is traced here.
+    pub fn trace_matches_current() -> bool {
+        false
+    }
 
     pub fn ident_changed() {
         IDENT_CHANGES.set(IDENT_CHANGES.get() + 1);
