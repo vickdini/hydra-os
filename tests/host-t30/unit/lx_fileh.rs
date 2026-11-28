@@ -1036,3 +1036,51 @@ fn only_unclaimed_file_numbers_are_claimable() {
     assert!(claimable(257) || claimed(257));
     assert_eq!(claimable(257), !claimed(257));
 }
+
+// wave12 GFS: the FreeBSD private numbers with a shape (getfsstat, pathconf, fpathconf,
+// __realpathat, getdirentries) are claimed and routed through `PRIV`
+#[test]
+fn freebsd_private_numbers_are_file_calls() {
+    let _sim = world();
+    use crate::ipc::protocol::{LX_FBSD_FPATHCONF, LX_FBSD_GETDIRENTRIES, LX_FBSD_GETFSSTAT, LX_FBSD_PATHCONF, LX_FBSD_PROCCTL, LX_FBSD_REALPATHAT, LX_FBSD_SYSCTL};
+    assert_eq!(shape(LX_FBSD_GETFSSTAT), Some(Shape::Path));
+    assert_eq!(shape(LX_FBSD_PATHCONF), Some(Shape::Path));
+    assert_eq!(shape(LX_FBSD_FPATHCONF), Some(Shape::At0));
+    assert_eq!(shape(LX_FBSD_REALPATHAT), Some(Shape::At0));
+    assert_eq!(shape(LX_FBSD_GETDIRENTRIES), Some(Shape::Handle));
+    assert_eq!(shape(LX_FBSD_SYSCTL), None, "lx-proc's, not a file call");
+    assert_eq!(fbsd_bit(LX_FBSD_GETFSSTAT), Some(1 << 2));
+    assert_eq!(fbsd_bit(LX_FBSD_PROCCTL), None);
+    assert_eq!(fbsd_bit(4), None, "a Linux number");
+    assert_eq!(claim(LX_FBSD_GETDIRENTRIES, true), 0);
+    assert!(claimed(LX_FBSD_GETDIRENTRIES));
+    assert_ne!(super::super::entry(LX_FBSD_GETDIRENTRIES) & T_VFS, 0, "routed to the file service");
+    assert_eq!(claim(LX_FBSD_GETDIRENTRIES, false), 0);
+    assert!(!claimed(LX_FBSD_GETDIRENTRIES));
+    assert_eq!(super::super::entry(LX_FBSD_GETDIRENTRIES), 0, "back to the kernel (ENOSYS)");
+    assert_eq!(claim(LX_FBSD_SYSCTL, true), EINVAL);
+}
+
+// wave12 GFS: `LX_FH_KSTAT`: the kernel's stat of any descriptor of the caller, for the
+// file service answering FreeBSD's fstat
+#[test]
+fn the_service_gets_the_kernels_stat_of_a_callers_descriptor() {
+    let sim = world();
+    claim_nr(262);
+    let out = StdArc::new(StdAtomicU64::new(0));
+    let o2 = out.clone();
+    start(&sim, LXS_VFS, 400, 1, true, handler(move |s| {
+        let mut b = [0u8; 144];
+        let r = obj::obj_ctl(crate::ipc::protocol::LX_FH_KSTAT, s.call.id, s.call.args[0], b.as_mut_ptr() as u64);
+        o2.store(if r == 0 { u64::from_le_bytes(b[8..16].try_into().unwrap()) } else { r as u64 }, Ordering::Release);
+        // (a descriptor the caller does not have)
+        assert_eq!(obj::obj_ctl(crate::ipc::protocol::LX_FH_KSTAT, s.call.id, 77, b.as_mut_ptr() as u64), EBADF);
+        (0, 0)
+    }));
+    crate::world::bkl_enter();
+    crate::task::with_current_fds_mut(|t| t.set_fd(5, Some(vnode(4321, false, "/f"))));
+    assert_eq!(forward(&frame(262, [5, 0, o(), 0x1000, 0, 0])), Some(0));
+    assert_eq!(out.load(Ordering::Acquire), 4321);
+    // Only the service's own requests
+    assert_eq!(ctl(svc::host_of(LXS_VFS), crate::ipc::protocol::LX_FH_KSTAT, 1 << LX_REQ_SVC_SHIFT, 3, 0), ESRCH);
+}

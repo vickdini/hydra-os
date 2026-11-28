@@ -1,0 +1,13 @@
+[package]
+name = "hydra_hosttests_w12_fs"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group FS host unit tests (wave 12 stage 2): the FreeBSD layouts the services own (hydra-rt fbsd.rs: stat, statfs, dirent, termios, kinfo_proc, pathconf), lx-proc sysctl tree, tty-server ioctl plans, the kernel kernel-local translations (fbsd_svc_xlat.rs)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false

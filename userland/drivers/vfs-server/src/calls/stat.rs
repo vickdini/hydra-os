@@ -61,6 +61,10 @@ pub fn access(cx: &Cx) -> Result<i64, i64> {
     ctxt::check(c, 0)?;
     let a = cx.args;
     let (path_ptr, mode, flags) = super::rules::access_args(cx.nr, &a);
+    // wave12 GFS: a mode beyond R/W/X is EINVAL (as Linux's faccessat; FreeBSD's too)
+    if mode & !7 != 0 {
+        return Err(EINVAL);
+    }
     let path = ctxt::path(cx, path_ptr, false)?;
     let k = ctxt::call(c)?; // wave9 GP2
     let who = &k.who;

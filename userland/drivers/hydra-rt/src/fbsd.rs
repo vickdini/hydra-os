@@ -168,6 +168,35 @@ pub fn push_dirent(out: &mut Vec<u8>, cap: usize, ino: u64, off: u64, dtype: u8,
 }
 
 // ----------------------------------------------------------------------
+// pathconf
+// ----------------------------------------------------------------------
+
+/// FreeBSD's `_PC_*` value `name` for an object of mode `mode` (`Err(-22)`: no such
+/// variable).
+pub fn pathconf_value(name: u64, mode: u32) -> Result<i64, i64> {
+    let _ = mode; // (the same values for every kind of object here)
+    Ok(match name {
+        1 => 32767,                     // _PC_LINK_MAX
+        2 | 3 => 255,                   // _PC_MAX_CANON, _PC_MAX_INPUT
+        4 => 255,                       // _PC_NAME_MAX
+        5 => 1024,                      // _PC_PATH_MAX
+        6 => 512,                       // _PC_PIPE_BUF (FreeBSD's PIPE_BUF)
+        7 | 8 => 1,                     // _PC_CHOWN_RESTRICTED, _PC_NO_TRUNC
+        9 => 0xff,                      // _PC_VDISABLE
+        10 => 4096,                     // _PC_ALLOC_SIZE_MIN
+        12 => 64,                       // _PC_FILESIZEBITS
+        14 | 16 | 17 => 4096,           // _PC_REC_INCR/MIN_XFER_SIZE, _PC_REC_XFER_ALIGN
+        15 => 1 << 20,                  // _PC_REC_MAX_XFER_SIZE
+        18 => 1024,                     // _PC_SYMLINK_MAX
+        53..=55 => -1,                  // _PC_ASYNC_IO, _PC_PRIO_IO, _PC_SYNC_IO: no limit
+        59 | 64 => 0,                   // _PC_ACL_EXTENDED, _PC_ACL_NFS4: no ACLs to show
+        60 => 0,                        // _PC_ACL_PATH_MAX
+        61..=63 => 0,                   // _PC_CAP_PRESENT, _PC_INF_PRESENT, _PC_MAC_PRESENT
+        _ => return Err(-22),
+    })
+}
+
+// ----------------------------------------------------------------------
 // struct termios
 // ----------------------------------------------------------------------
 

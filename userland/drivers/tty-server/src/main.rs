@@ -298,7 +298,7 @@ impl ldisc::Mem for BufMem<'_> {
 
 /// A FreeBSD terminal `ioctl(req, arg)` through `run` (the Linux `ioctl` of the terminal
 /// it was made on: a pty end's or the console's).
-fn fbsd_ioctl(cx: &Cx, req: u64, arg: u64, run: &mut dyn FnMut(u64, u64, &dyn ldisc::Mem) -> i64) -> i64 {
+fn fbsd_ioctl(cx: &Cx, req: u64, arg: u64, slot: Option<u32>, run: &mut dyn FnMut(u64, u64, &dyn ldisc::Mem) -> i64) -> i64 {
     use fbsd_tty::{Plan, LOCAL_ADDR};
     const ENOTTY: i64 = -25;
     let real = CxMem(cx);
@@ -351,6 +351,22 @@ fn fbsd_ioctl(cx: &Cx, req: u64, arg: u64, run: &mut dyn FnMut(u64, u64, &dyn ld
             0 => 0,
             s => run(0x4004_5436, s, &m),
         },
+        Plan::DgName => {
+            // (a pty end: `pts/N`; the console has no FreeBSD device name here)
+            let Some(index) = slot.and_then(|s| TTYS.lock().index_of(s)) else { return ENOTTY };
+            let a = match cx.copy_in(arg, 16) {
+                Ok(a) => a,
+                Err(e) => return e,
+            };
+            let len = i32::from_le_bytes([a[0], a[1], a[2], a[3]]);
+            let buf = u64::from_le_bytes(a[8..16].try_into().unwrap());
+            let mut name = alloc::format!("pts/{}", index).into_bytes();
+            name.push(0);
+            if len < 0 || (len as usize) < name.len() {
+                return EINVAL;
+            }
+            cx.copy_out(buf, &name).err().unwrap_or(0)
+        }
         Plan::NotTty => ENOTTY,
     }
 }
@@ -608,7 +624,7 @@ fn obj_ioctl(cx: &Cx) -> Answer {
     // wave12 GFS: a FreeBSD program's command (`TIOCGPTPEER` has no FreeBSD twin)
     if cx.c.pers == LX_PERS_FREEBSD {
         let who = caller(cx, matches!(fbsd_tty::plan(req), fbsd_tty::Plan::Value(ldisc::TIOCSCTTY, _) | fbsd_tty::Plan::Same(ldisc::TIOCSPGRP)));
-        let r = fbsd_ioctl(cx, req, arg, &mut |r, a, m| with(|t, g| t.ioctl(slot, r, a, &who, m, g)).unwrap_or(EINVAL));
+        let r = fbsd_ioctl(cx, req, arg, Some(slot), &mut |r, a, m| with(|t, g| t.ioctl(slot, r, a, &who, m, g)).unwrap_or(EINVAL));
         return (r, 0);
     }
     let who = caller(cx, matches!(req, ldisc::TIOCSCTTY | ldisc::TIOCSPGRP));
@@ -686,7 +702,7 @@ fn kcall(cx: &Cx) -> Answer {
             Err(e) => (e, 0),
         },
         // wave12 GFS: a FreeBSD program's command on the console
-        LX_TTY_K_IOCTL if cx.c.pers == LX_PERS_FREEBSD => (fbsd_ioctl(cx, a[1], a[2], &mut |r, arg, m| with(|t, g| t.cons_ioctl(r, arg, &who, m, g))), 0),
+        LX_TTY_K_IOCTL if cx.c.pers == LX_PERS_FREEBSD => (fbsd_ioctl(cx, a[1], a[2], None, &mut |r, arg, m| with(|t, g| t.cons_ioctl(r, arg, &who, m, g))), 0),
         LX_TTY_K_IOCTL => {
             let mem = CxMem(cx);
             (with(|t, g| t.cons_ioctl(a[1], a[2], &who, &mem, g)), 0)

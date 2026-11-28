@@ -44,6 +44,7 @@ pub mod fbsd_calls;
 pub mod fbsd_thr;
 // wave12 GFS: the calls that go to the services (FK's fbsd_sysctl.rs/fbsd_tmp.rs moved there)
 pub mod fbsd_svc;
+pub mod fbsd_svc_xlat;
 pub mod fbsd_xlat;
 pub mod freebsd;
 pub mod umtx;

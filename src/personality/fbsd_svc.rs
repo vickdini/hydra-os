@@ -23,6 +23,7 @@
 //! `rtprio_thread` (normal class only), `exterrctl` (not here, quietly).
 
 use super::fbsd_calls::L_ENOSYS_QUIET;
+use super::fbsd_svc_xlat::*;
 use super::fbsd_xlat as x;
 use super::{linux_as, linux_call, local, Ret};
 use crate::arch::syscall::SyscallFrame;
@@ -57,6 +58,10 @@ pub const L_FS_SETLOGIN: u16 = 158;
 pub const L_FS_RTPRIO: u16 = 159;
 /// Handler id: `ioctl` (until Group FN's `L_IOCTL` is merged: the same split, see [`ioctl`]).
 pub const L_FS_IOCTL: u16 = 160;
+/// Handler id: `posix_openpt`.
+pub const L_FS_POSIX_OPENPT: u16 = 161;
+/// Handler id: `pipe2` (FreeBSD's flag check; the pipe itself is lx-ipc's, bidirectional).
+pub const L_FS_PIPE2: u16 = 162;
 
 /// lx-net's private numbers for the `net.*` names (Group FN's range 0x6760..; agreed in the
 /// shared notes): `__sysctl` and `__sysctlbyname` with the same arguments.
@@ -65,7 +70,7 @@ pub const LX_FBSD_SYSCTL_NET: u64 = 0x6760;
 pub const LX_FBSD_SYSCTLBYNAME_NET: u64 = 0x6761;
 
 /// The table rows (FreeBSD number, entry), applied after Group FK's `LOCAL`/`STUBS`.
-pub const ROWS: [(u16, u32); 20] = [
+pub const ROWS: [(u16, u32); 22] = [
     (551, local(L_FS_FSTAT, 0)),
     (552, local(L_FS_FSTATAT, 0)),
     (555, linux_as(137)), // statfs
@@ -86,6 +91,8 @@ pub const ROWS: [(u16, u32); 20] = [
     (166, local(L_FS_RTPRIO, 0)), // rtprio
     (592, local(L_ENOSYS_QUIET, 0)), // exterrctl: libc's start carries on without it
     (54, local(L_FS_IOCTL, 0)), // ioctl: Group FN's row replaces this one at the merge
+    (504, local(L_FS_POSIX_OPENPT, 0)),
+    (542, local(L_FS_PIPE2, 0)),
 ];
 
 fn ok(r: Result<i64, i64>) -> Ret {
@@ -122,6 +129,8 @@ pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
         L_FS_SETLOGIN => ok(setlogin(a[0])),
         L_FS_RTPRIO => ok(rtprio(a[0], a[2])),
         L_FS_IOCTL => Ret::of(ioctl(a)),
+        L_FS_POSIX_OPENPT => ok(posix_openpt(f, a[0])),
+        L_FS_PIPE2 => Ret::of(pipe2(a[0], a[1])),
         _ => Ret::of(-38),
     }
 }
@@ -132,28 +141,6 @@ const AT_EMPTY_PATH: u64 = 0x1000;
 // ----------------------------------------------------------------------
 // sysctl: lx-proc, or lx-net for `net.*`
 // ----------------------------------------------------------------------
-
-/// `CTL_NET`.
-const CTL_NET: u32 = 4;
-
-/// Whether the `__sysctl` OID `oid` (its first words) or the name `name` of a meta node is
-/// under `net.` ([`is_net_name`]).
-pub fn is_net_oid(oid: &[u32], name: Option<&[u8]>) -> bool {
-    match oid {
-        // {0, 3}: name to OID (the name is the new value)
-        [0, 3, ..] => name.is_some_and(is_net_name),
-        // {0, op, oid...}: the other meta nodes name an OID after their two words
-        [0, _, n, ..] => *n == CTL_NET,
-        [n, ..] => *n == CTL_NET,
-        [] => false,
-    }
-}
-
-/// Whether sysctl name `name` is under `net.` (or is `net` itself).
-pub fn is_net_name(name: &[u8]) -> bool {
-    let name = name.split(|&c| c == 0).next().unwrap_or(&[]);
-    name == b"net" || name.starts_with(b"net.")
-}
 
 /// `__sysctl(name, namelen, old, oldlenp, new, newlen)`: lx-proc (`net.*`: lx-net).
 fn sysctl(a: [u64; 6]) -> Result<i64, i64> {
@@ -202,6 +189,41 @@ fn ioctl(a: [u64; 6]) -> i64 {
 }
 
 // ----------------------------------------------------------------------
+// posix_openpt, pipe2
+// ----------------------------------------------------------------------
+
+/// FreeBSD `posix_openpt(flags)`: `open("/dev/ptmx")` (tty-server's master; FreeBSD's
+/// `ptsname` asks its name with `FIODGNAME`, `grantpt` checks it with `TIOCPTMASTER`). The
+/// path goes through the caller's stack, as the other translated structures.
+fn posix_openpt(f: &SyscallFrame, flags: u64) -> Result<i64, i64> {
+    // O_RDWR 2, O_NOCTTY 0x8000, O_CLOEXEC 0x100000: anything else is EINVAL
+    if flags & !(2 | 0x8000 | 0x10_0000) != 0 || flags & 3 != 2 {
+        return Err(EINVAL);
+    }
+    let s = scratch(f, 16);
+    put(s, b"/dev/ptmx\0")?;
+    let lflags = 2 | 0o400 | if flags & 0x10_0000 != 0 { 0o2000000 } else { 0 };
+    let fd = linux_call(257, [x::at_fd(-100i64 as u64), s, lflags, 0, 0, 0]);
+    if fd >= 0 {
+        // FreeBSD's slaves have no lock (its unlockpt only checks the master): unlocked now,
+        // as Linux's unlockpt would (TIOCSPTLCK with 0)
+        put(s, &[0u8; 4])?;
+        linux_call(16, [fd as u64, 0x4004_5431, s, 0, 0, 0]);
+    }
+    Ok(fd)
+}
+
+/// FreeBSD `pipe2(fds, flags)`: `O_CLOEXEC` 0x100000, `O_NONBLOCK` 4 (`O_CLOFORK` 0x8000000
+/// accepted); any other flag is `EINVAL`, as on FreeBSD.
+fn pipe2(fds: u64, flags: u64) -> i64 {
+    if flags & !(0x10_0000 | 4 | 0x800_0000) != 0 {
+        return EINVAL;
+    }
+    let l = (if flags & 0x10_0000 != 0 { 0o2000000 } else { 0 }) | (if flags & 4 != 0 { 0o4000 } else { 0 });
+    linux_call(293, [fds, l, 0, 0, 0, 0])
+}
+
+// ----------------------------------------------------------------------
 // fcntl: the lock commands (the kernel's lock table)
 // ----------------------------------------------------------------------
 
@@ -209,6 +231,14 @@ fn ioctl(a: [u64; 6]) -> i64 {
 /// ([`flock_to_linux`]), every other command as Group FK translates it.
 pub fn fcntl(f: &SyscallFrame, a: [u64; 6]) -> Result<i64, i64> {
     let [fd, cmd, arg, ..] = a;
+    // F_DUP3FD (24) with FD_CLOEXEC in bits 16..: dup3 (FreeBSD's libc makes dup3 with it)
+    if cmd & 0xffff == 24 {
+        if fd == arg {
+            return Err(EINVAL);
+        }
+        let cloexec = (cmd >> 16) & 1 != 0;
+        return Ok(linux_call(292, [fd, arg, if cloexec { 0o2000000 } else { 0 }, 0, 0, 0]));
+    }
     let Some(lcmd) = lock_cmd(cmd) else { return super::fbsd_calls::fcntl(fd, cmd, arg) };
     let fb: [u8; 32] = get(arg, 32)?.try_into().unwrap();
     let lf = flock_to_linux(&fb).ok_or(EINVAL)?;
@@ -222,89 +252,9 @@ pub fn fcntl(f: &SyscallFrame, a: [u64; 6]) -> Result<i64, i64> {
     Ok(r)
 }
 
-/// The Linux command of FreeBSD lock command `cmd`: `F_GETLK` 11 -> 5, `F_SETLK` 12 -> 6,
-/// `F_SETLKW` 13 -> 7, `F_SETLK_REMOTE` 14 -> 6.
-pub fn lock_cmd(cmd: u64) -> Option<u64> {
-    Some(match cmd {
-        11 => 5,
-        12 | 14 => 6,
-        13 => 7,
-        _ => return None,
-    })
-}
-
-/// FreeBSD's lock type (`F_RDLCK` 1, `F_UNLCK` 2, `F_WRLCK` 3) as Linux's (0, 2, 1).
-pub fn lock_type_to_linux(t: i16) -> Option<i16> {
-    Some(match t {
-        1 => 0,
-        2 => 2,
-        3 => 1,
-        _ => return None,
-    })
-}
-
-/// Linux's lock type as FreeBSD's.
-pub fn lock_type_to_fbsd(t: i16) -> i16 {
-    match t {
-        0 => 1,
-        1 => 3,
-        _ => 2,
-    }
-}
-
-/// A FreeBSD `struct flock` (`l_start` 0, `l_len` 8, `l_pid` 16, `l_type` 20, `l_whence` 22,
-/// `l_sysid` 24) as Linux's (`l_type` 0, `l_whence` 2, `l_start` 8, `l_len` 16, `l_pid` 24).
-pub fn flock_to_linux(f: &[u8; 32]) -> Option<[u8; 32]> {
-    let t = lock_type_to_linux(i16::from_le_bytes([f[20], f[21]]))?;
-    let mut l = [0u8; 32];
-    l[0..2].copy_from_slice(&t.to_le_bytes());
-    l[2..4].copy_from_slice(&f[22..24]);
-    l[8..16].copy_from_slice(&f[0..8]);
-    l[16..24].copy_from_slice(&f[8..16]);
-    l[24..28].copy_from_slice(&f[16..20]);
-    Some(l)
-}
-
-/// A Linux `struct flock` (`F_GETLK`'s answer) as FreeBSD's; `l_sysid` from `orig`.
-pub fn flock_from_linux(l: &[u8; 32], orig: &[u8; 32]) -> [u8; 32] {
-    let mut f = *orig;
-    f[0..8].copy_from_slice(&l[8..16]);
-    f[8..16].copy_from_slice(&l[16..24]);
-    f[16..20].copy_from_slice(&l[24..28]);
-    f[20..22].copy_from_slice(&lock_type_to_fbsd(i16::from_le_bytes([l[0], l[1]])).to_le_bytes());
-    f[22..24].copy_from_slice(&l[2..4]);
-    f
-}
-
 // ----------------------------------------------------------------------
 // wait6
 // ----------------------------------------------------------------------
-
-/// FreeBSD's `idtype_t` (`P_PID` 0, `P_PGID` 2, `P_ALL` 7) as Linux `waitid`'s `which`
-/// (`P_ALL` 0, `P_PID` 1, `P_PGID` 2); others are not supported.
-pub fn idtype_to_linux(t: u64) -> Option<u64> {
-    Some(match t {
-        0 => 1,
-        2 => 2,
-        7 => 0,
-        _ => return None,
-    })
-}
-
-/// The FreeBSD wait status of a `waitid` answer (`si_code`, `si_status`, the latter in the
-/// internal numbering for signals): exited `code << 8`, killed the signal (+ 0x80 dumped),
-/// stopped or trapped `sig << 8 | 0x7f`, continued `0x13`.
-pub fn status_of(code: i32, st: i32) -> u32 {
-    let sig = |s: i32| super::abi::internal_sig_to_freebsd(s as u32);
-    match code {
-        1 => ((st as u32) & 0xff) << 8,
-        2 => sig(st),
-        3 => sig(st) | 0x80,
-        4 | 5 => (sig(st) << 8) | 0x7f,
-        6 => 0x13,
-        _ => 0,
-    }
-}
 
 /// `wait6(idtype, id, status, options, wrusage, infop)`: Linux `waitid` (the child's usage
 /// into `wru_self`, `wru_children` zeroed), the pid, the status and `siginfo_t` back in

@@ -140,6 +140,7 @@ pub const NODES: &[Node] = &[
     h("kern.devname", &[1, 0x100d], "A"),
     n("kern.stackprot", &[1, 0x100e], T_INT, "I", I(7)),
     n("kern.timecounter.hardware", &[1, 0x100f, 1], T_STRING, "A", S("TSC")),
+    n("kern.timecounter.choice", &[1, 0x100f, 2], T_STRING, "A", S("TSC(1000) dummy(-1000000)")),
     n("kern.osrelease_major", &[1, 0x1010], T_INT, "I", I(15)),
     // vm (CTL_VM 2)
     n("vm.vmtotal", &[2, 1], T_OPAQUE, "S,vmtotal", Dyn),
@@ -207,6 +208,7 @@ pub const NODES: &[Node] = &[
     // security (an OID FreeBSD numbers at boot)
     n("security.jail.jailed", &[0x1100, 1, 1], T_INT, "I", I(0)),
     n("security.bsd.see_other_uids", &[0x1100, 2, 1], T_INT, "I", I(1)),
+    n("security.bsd.map_at_zero", &[0x1100, 2, 2], T_INT, "I", I(0)),
 ];
 
 /// The `kern.proc` operations (the word after `{1, 14}`).
@@ -246,6 +248,26 @@ pub mod kp {
     /// The release date the program was built for.
     pub const OSREL: u32 = 40;
 }
+
+/// The names of `kern.proc`'s operations (`kern.proc.pid.12`).
+pub const KP_NAMES: &[(&str, u32)] = &[
+    ("all", kp::ALL),
+    ("pid", kp::PID),
+    ("pgrp", kp::PGRP),
+    ("session", kp::SESSION),
+    ("tty", kp::TTY),
+    ("uid", kp::UID),
+    ("ruid", kp::RUID),
+    ("args", kp::ARGS),
+    ("proc", kp::PROC),
+    ("sv_name", kp::SV_NAME),
+    ("rgid", kp::RGID),
+    ("gid", kp::GID),
+    ("pathname", kp::PATHNAME),
+    ("groups", kp::GROUPS),
+    ("env", kp::ENV),
+    ("osrel", kp::OSREL),
+];
 
 /// The leaf named `name` (no NUL).
 pub fn by_name(name: &[u8]) -> Option<&'static Node> {
@@ -289,8 +311,13 @@ pub fn name_to_oid(name: &[u8]) -> Option<Vec<u32>> {
         let nb = n.name.as_bytes();
         if name.len() > nb.len() && name.starts_with(nb) && name[nb.len()] == b'.' {
             let mut o = n.oid.to_vec();
-            for part in name[nb.len() + 1..].split(|&c| c == b'.') {
-                o.push(parse_num(part)?);
+            for (i, part) in name[nb.len() + 1..].split(|&c| c == b'.').enumerate() {
+                // (kern.proc's operations by name first: `kern.proc.pid.12`)
+                let named = if i == 0 && n.name == "kern.proc" { KP_NAMES.iter().find(|k| k.0.as_bytes() == part).map(|k| k.1) } else { None };
+                o.push(match named {
+                    Some(v) => v,
+                    None => parse_num(part)?,
+                });
             }
             return Some(o);
         }
@@ -318,9 +345,12 @@ fn parse_num(s: &[u8]) -> Option<u32> {
 pub fn oid_to_name(oid: &[u32]) -> Option<String> {
     if let Some((n, rest)) = by_oid(oid) {
         let mut s = String::from(n.name);
-        for w in rest {
+        for (i, w) in rest.iter().enumerate() {
             s.push('.');
-            s.push_str(&alloc::format!("{}", *w as i32));
+            match KP_NAMES.iter().find(|k| k.1 == *w) {
+                Some(k) if i == 0 && n.name == "kern.proc" => s.push_str(k.0),
+                _ => s.push_str(&alloc::format!("{}", *w as i32)),
+            }
         }
         return Some(s);
     }

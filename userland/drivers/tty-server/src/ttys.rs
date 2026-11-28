@@ -370,6 +370,12 @@ impl Ttys {
         self.live.iter().filter(|(_, id)| self.pairs.get(id).is_some_and(|p| p.inst == inst)).map(|(i, _)| *i).collect()
     }
 
+    /// wave12 GFS: the index (`/dev/pts/N`) of the pseudo-terminal end at `slot`.
+    pub fn index_of(&self, slot: u32) -> Option<u32> {
+        let s = self.slots.get(&slot)?;
+        self.pairs.get(&s.pair).map(|p| p.index)
+    }
+
     /// wave11 GF (review 4): whether slave `index` belongs to a sandbox's own devpts.
     pub fn inst_of(&self, index: u32) -> Option<bool> {
         self.pairs.get(&self.live_pair(index)?).map(|p| p.inst)

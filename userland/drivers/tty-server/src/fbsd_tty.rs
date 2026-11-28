@@ -28,6 +28,9 @@ pub enum Plan {
     PtMaster,
     /// `TIOCSIG`: `TIOCSIG` with the signal number translated.
     Sig,
+    /// `FIODGNAME`: the terminal's name (`pts/N`) into the caller's `struct fiodgname_arg`
+    /// (`int len; void *buf`), FreeBSD's `fdevname(3)` and `ptsname(3)`.
+    DgName,
     /// Not a terminal command here: `ENOTTY`.
     NotTty,
 }
@@ -90,6 +93,8 @@ pub const TIOCSIG: u64 = 0x2004_745f;
 pub const TIOCPKT: u64 = 0x8004_7470;
 /// FreeBSD `FIONREAD` (when the kernel did not translate it already).
 pub const FIONREAD: u64 = 0x4004_667f;
+/// FreeBSD `FIODGNAME`.
+pub const FIODGNAME: u64 = 0x8010_6678;
 /// FreeBSD `TIOCMGET`.
 pub const TIOCMGET: u64 = 0x4004_746a;
 
@@ -126,6 +131,7 @@ pub fn plan(req: u64) -> Plan {
         TIOCPKT => Plan::Same(0x5420),
         FIONREAD => Plan::Same(0x541B),
         TIOCMGET => Plan::Same(0x5415),
+        FIODGNAME => Plan::DgName,
         _ => Plan::NotTty,
     }
 }
