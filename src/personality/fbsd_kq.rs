@@ -36,7 +36,9 @@ const EBADF: i64 = -9;
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
 const EMFILE: i64 = -24;
-const EINTR_RESTART: i64 = crate::compat::linux::proc::ERESTARTSYS;
+/// A signal ends a waiting `kevent` with `EINTR`, never a restart (FreeBSD's kqueue_scan
+/// turns ERESTART into EINTR: the change list must not be applied twice).
+const EINTR: i64 = -4;
 
 /// How often knotes without a wakeup of their own (files, vnodes, processes) are looked at
 /// again while `kevent` waits: 100 ms (`tail -f` follows a growing file at that pace).
@@ -118,6 +120,28 @@ impl CharDevice for Kqueue {
 pub fn is_kqueue(d: &FileDescriptor) -> bool {
     LIVE.load(Ordering::Relaxed) != 0
         && matches!(d, FileDescriptor::Device(_)) && x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().contains_key(&d.object_id()))
+}
+
+/// Descriptor `fd` (open file `id`) of the calling process was closed: its knotes go from
+/// the process's kqueues, as FreeBSD's `knote_fdclose` does (a later open or accept that
+/// lands on the same number and object address must not inherit them). One relaxed load
+/// when no kqueue lives. Runs under the descriptor table's lock (leaf locks only).
+pub fn on_close(fd: usize, id: usize) {
+    if LIVE.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let (_, tgid) = crate::compat::linux::proc::current_ids();
+    // (the kqueues are taken out of the registry's lock first: dropping the last reference to
+    // one takes that lock again)
+    let kqs: Vec<Arc<Kqueue>> = x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().values().filter_map(|w| w.upgrade()).collect());
+    for kq in &kqs {
+        if kq.tgid != tgid && kq.tgid != 0 {
+            continue;
+        }
+        // (no wakeup from under the table's lock: a waiter sees the new generation when it
+        // next wakes, and the closed file's own queue no longer concerns it)
+        kq.core.lock().drop_fd(fd as u64, id);
+    }
 }
 
 /// The kqueue at descriptor `fd` of the caller.
@@ -494,7 +518,7 @@ pub fn kevent(kqfd: u64, changes: u64, nchanges: u64, events: u64, nevents: u64,
             return 0;
         }
         if crate::compat::linux::proc::signal_pending() {
-            return EINTR_RESTART;
+            return EINTR;
         }
         let (next, poll) = {
             let c = kq.core.lock();

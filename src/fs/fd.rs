@@ -1143,6 +1143,9 @@ impl FdTable {
         };
         self.cloexec[fd] = false;
         self.srv.note(fd, None);
+        if by_owner {
+            crate::personality::fbsd_kq::on_close(fd, desc.object_id()); // wave12 GFN: knotes go
+        }
         match desc {
             FileDescriptor::PipeRead(pipe) => {
                 pipe.lock().drop_reader();

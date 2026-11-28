@@ -162,7 +162,10 @@ fn rfork(f: &mut SyscallFrame, flags: u64) -> Ret {
     // passes its new stack in rsi and moves the child onto it from rsi after the call
     // (FreeBSD keeps rsi): the child starts on it at once, and rsi stays as it was
     let vfork = clone_flags & CLONE_VM != 0;
-    let stack = if vfork && f.rsi != 0 && f.rsi < crate::memory::vm::USER_SPACE_END && f.rsi & 0xf == 0 { f.rsi } else { 0 };
+    // (only libc's rfork_thread: it keeps the function in rbx = rdx and its argument in
+    // r12 = rcx = r10 across the call; a plain rfork returns on the caller's own stack)
+    let thread_path = f.rbx == f.rdx && f.r12 == f.r10 && f.rdx != 0;
+    let stack = if vfork && thread_path && f.rsi != 0 && f.rsi < crate::memory::vm::USER_SPACE_END && f.rsi & 0xf == 0 { f.rsi } else { 0 };
     let mut g = SyscallFrame { r9: 0, r8: 0, r10: 0, rdx: 1, rsi: stack, rdi: clone_flags, rax: 56, r15: f.r15, r14: f.r14, r13: f.r13, r12: f.r12, rbp: f.rbp, rbx: f.rbx, rip: f.rip, rflags: f.rflags & !1, rsp: f.rsp };
     let r = crate::compat::linux::dispatch_linux_syscall(&mut g);
     Ret { r, r2: Some(0) }

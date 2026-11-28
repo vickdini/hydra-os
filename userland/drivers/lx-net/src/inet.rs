@@ -485,9 +485,12 @@ fn write_sockaddr(cx: &Cx, ptr: u64, len_ptr: u64, ip: [u8; 4], port: u16, v6: b
     }
     let cap = u32::from_le_bytes(cx.copy_in(len_ptr, 4)?.try_into().unwrap()) as usize;
     let sa = sockaddr_bytes(ip, port, v6);
-    let sa = if crate::fbsdsvc::is_fbsd(cx) { crate::fbsd::sa_out(&sa) } else { sa }; // wave12 GFN
+    let fbsd = crate::fbsdsvc::is_fbsd(cx);
+    let sa = if fbsd { crate::fbsd::sa_out(&sa) } else { sa }; // wave12 GFN
     cx.copy_out_any(ptr, &sa[..cap.min(sa.len())])?;
-    cx.copy_out(len_ptr, &(sa.len() as u32).to_le_bytes())
+    // (FreeBSD answers the length it copied, Linux the full one)
+    let n = if fbsd { cap.min(sa.len()) } else { sa.len() };
+    cx.copy_out(len_ptr, &(n as u32).to_le_bytes())
 }
 
 /// `(base, length)` pairs of a `struct iovec` array.
@@ -1489,7 +1492,7 @@ fn setsockopt(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
     };
     let mut s = sock.lock();
     // wave12 GFN: FreeBSD's SO_NOSIGPIPE (no Linux twin): kept as an option of its own
-    if a[1] == crate::fbsd::FBSD_SOL_SOCKET && a[2] == crate::fbsd::FBSD_SO_NOSIGPIPE {
+    if crate::fbsdsvc::is_fbsd(cx) && a[1] == crate::fbsd::FBSD_SOL_SOCKET && a[2] == crate::fbsd::FBSD_SO_NOSIGPIPE {
         if val.len() < 4 {
             return EINVAL;
         }
@@ -1528,7 +1531,7 @@ fn getsockopt(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
         if s.raw && a[2] == 1 && ((!s.v6 && a[1] == 255) || (s.v6 && a[1] == 58)) {
             let n = if s.v6 { 32 } else { 4 };
             s.opts.value(a[1] as u32, 1).map_or(alloc::vec![0; n], |v| v.to_vec())
-        } else if a[1] == crate::fbsd::FBSD_SOL_SOCKET && a[2] == crate::fbsd::FBSD_SO_NOSIGPIPE {
+        } else if crate::fbsdsvc::is_fbsd(cx) && a[1] == crate::fbsd::FBSD_SOL_SOCKET && a[2] == crate::fbsd::FBSD_SO_NOSIGPIPE {
             // wave12 GFN
             s.opts.value(a[1] as u32, a[2] as u32).map_or(alloc::vec![0; 4], |v| v.to_vec())
         } else {

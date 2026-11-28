@@ -316,6 +316,9 @@ struct Sock {
     local: Option<Addr>,
     passcred: bool,
     shut_rd: bool,
+    /// wave12 GFN: FreeBSD's `SO_NOSIGPIPE` (sends act as with `MSG_NOSIGNAL`; not kept
+    /// across an lx-ipc restart).
+    nosigpipe: bool,
     /// Its slot (none while it waits in a listener's queue).
     slot: Option<u32>,
     ino: u64,
@@ -372,7 +375,7 @@ fn drop_tokens(t: &[u64]) {
 impl Unix {
     fn new_sock(&mut self, ty: u32) -> u64 {
         let sid = kstore::id();
-        self.socks.insert(sid, Sock { ty, state: State::Unconnected, local: None, passcred: false, shut_rd: false, slot: None, ino: 0x5000_0000 + sid, waits: VecDeque::new(), listener: 0, seq: 0 });
+        self.socks.insert(sid, Sock { ty, state: State::Unconnected, local: None, passcred: false, shut_rd: false, nosigpipe: false, slot: None, ino: 0x5000_0000 + sid, waits: VecDeque::new(), listener: 0, seq: 0 });
         self.persist_sock(sid);
         sid
     }
@@ -928,10 +931,12 @@ fn recv(cx: &Cx, sid: u64, iov: Iov, kind: RecvKind, flags: u64) -> (i64, u64) {
 /// A send on socket `sid`: the bytes of `iov` with the descriptors of `control`.
 fn send(cx: &Cx, sid: u64, iov: Iov, control: (u64, u64), flags: u64, mmsg: Option<u64>) -> (i64, u64) {
     let total = iov.total();
-    let ty = match U.lock().socks.get(&sid) {
-        Some(s) => s.ty,
+    let (ty, nosigpipe) = match U.lock().socks.get(&sid) {
+        Some(s) => (s.ty, s.nosigpipe),
         None => return (EBADF, 0),
     };
+    // wave12 GFN: SO_NOSIGPIPE: no SIGPIPE for this send (nor for it waiting later)
+    let flags = if nosigpipe { flags | MSG_NOSIGNAL } else { flags };
     if ty != SOCK_STREAM && total > BUFFER_LIMIT {
         return (EMSGSIZE, 0);
     }
@@ -1264,7 +1269,9 @@ fn put_sockaddr(cx: &Cx, addr: u64, len_ptr: u64, sa: &[u8]) -> Result<(), i64> 
         sa
     };
     cx.copy_out_any(addr, &sa[..sa.len().min(cap)])?;
-    cx.copy_out(len_ptr, &(sa.len() as u32).to_le_bytes())
+    // (wave12 GFN: FreeBSD answers the length it copied, Linux the full one)
+    let n = if is_fbsd(cx) { sa.len().min(cap) } else { sa.len() };
+    cx.copy_out(len_ptr, &(n as u32).to_le_bytes())
 }
 
 // wave12 GFN begin: FreeBSD callers (LxCall::pers 2): sockaddr_un with sun_len, the 48-byte
@@ -1505,6 +1512,17 @@ fn sockopt_get(cx: &Cx, sid: u64) -> i64 {
         })();
         return r.unwrap_or_else(|e| e);
     }
+    // wave12 GFN: FreeBSD's SO_NOSIGPIPE
+    if is_fbsd(cx) && level == crate::fbsd::FBSD_SOL_SOCKET && opt == crate::fbsd::FBSD_SO_NOSIGPIPE {
+        let on = U.lock().socks[&sid].nosigpipe as u32;
+        let r: Result<i64, i64> = (|| {
+            let cap = u32::from_le_bytes(cx.copy_in(len_ptr, 4)?[..4].try_into().unwrap()) as usize;
+            cx.copy_out_any(val, &on.to_le_bytes()[..4.min(cap)])?;
+            cx.copy_out(len_ptr, &(4.min(cap) as u32).to_le_bytes())?;
+            Ok(0)
+        })();
+        return r.unwrap_or_else(|e| e);
+    }
     if level as u32 != SOL_SOCKET {
         return ENOPROTOOPT;
     }
@@ -1557,6 +1575,19 @@ fn sockopt_get(cx: &Cx, sid: u64) -> i64 {
 
 fn sockopt_set(cx: &Cx, sid: u64) -> i64 {
     let (level, opt, val, len) = (cx.args[1], cx.args[2], cx.args[3], cx.args[4]);
+    // wave12 GFN: FreeBSD's SO_NOSIGPIPE (SOL_SOCKET 0xffff, 0x800; pre_args keeps them)
+    if is_fbsd(cx) && level == crate::fbsd::FBSD_SOL_SOCKET && opt == crate::fbsd::FBSD_SO_NOSIGPIPE {
+        if len < 4 {
+            return EINVAL;
+        }
+        return match cx.copy_in(val, 4) {
+            Ok(v) => {
+                U.lock().socks.get_mut(&sid).unwrap().nosigpipe = u32::from_le_bytes(v[..4].try_into().unwrap()) != 0;
+                0
+            }
+            Err(e) => e,
+        };
+    }
     if level as u32 != SOL_SOCKET {
         return ENOPROTOOPT;
     }
@@ -2181,7 +2212,7 @@ pub fn restore(socks: &[(u64, &[u8])], pairs: &[(u64, &[u8])], objs: &[(u32, u64
                 }
             };
             max_seq = max_seq.max(r.seq);
-            u.socks.insert(sid, Sock { ty: r.ty, state, local: r.local.take(), passcred: r.passcred, shut_rd: r.shut_rd, slot: None, ino: r.ino, waits: VecDeque::new(), listener: r.listener, seq: r.seq });
+            u.socks.insert(sid, Sock { ty: r.ty, state, local: r.local.take(), passcred: r.passcred, shut_rd: r.shut_rd, nosigpipe: false, slot: None, ino: r.ino, waits: VecDeque::new(), listener: r.listener, seq: r.seq });
         }
         u.seq = max_seq + 1;
         for &(slot, sid) in objs {
