@@ -544,3 +544,17 @@ fn wait6_ids_and_status() {
     assert_eq!(x::status_of(5, 19), (17 << 8) | 0x7f, "stopped by SIGSTOP (FreeBSD 17)");
     assert_eq!(x::status_of(6, 18), 0x13, "continued");
 }
+
+// --- review: the FreeBSD private numbers only for FreeBSD callers ----------------------
+
+#[test]
+fn private_numbers_only_for_freebsd_callers() {
+    for nr in [0x6740u64, 0x6741, 0x6746, 0x6747, 0x6760, 0x677F] {
+        assert!(!fbsd::private_call_allowed(nr, 0), "a Linux caller: ENOSYS ({:#x})", nr);
+        assert!(!fbsd::private_call_allowed(nr, 3), "a macOS caller");
+        assert!(fbsd::private_call_allowed(nr, fbsd::PERS_FREEBSD));
+    }
+    for nr in [4u64, 262, 0x6714, 0x673F, 0x6780] {
+        assert!(fbsd::private_call_allowed(nr, 0), "other numbers as before ({:#x})", nr);
+    }
+}

@@ -16,8 +16,8 @@
 //! **FreeBSD pipes are bidirectional** (wave 12, Group FS): a `pipe`/`pipe2` from a FreeBSD
 //! program (`LxCall::pers` 2) is two pipes, one each way, and each end is the read end of
 //! one and the write end of the other ([`Pipes::duplex`]); its readiness word is the union
-//! of both sides ([`Pipes::fix_dup`]). Linux pipes are unchanged. (After an lx-ipc restart
-//! the two pipes come back apart: each end stays a read end; noted as not done.)
+//! of both sides ([`Pipes::fix_dup`]). Linux pipes are unchanged. Each pipe's kept record
+//! names its peer, so a restart pairs the ends again.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -94,6 +94,9 @@ struct Pipe {
     ino: u64,
     /// A FIFO (`mkfifo` node `ino`): found again by its node until no end is left.
     fifo: bool,
+    /// wave12 GFS: the other pipe of a FreeBSD bidirectional pair (0: none); in the kept
+    /// record, so a restart pairs the ends again.
+    peer: u64,
 }
 
 /// An `open` of a FIFO waiting for the other side (its end's slot is counted already, as
@@ -121,9 +124,11 @@ struct Pipes {
     /// wave12 GFS: the ends of FreeBSD's bidirectional pipes: slot -> (the pipe it reads,
     /// the pipe it writes). Such an end is in `ends` as the read end of the first.
     duplex: BTreeMap<u32, (u64, u64)>,
+    /// wave12 GFS: during a restart, the FreeBSD ends that write a pipe not restored yet.
+    pending_w: BTreeMap<u64, Vec<u32>>,
 }
 
-static PIPES: YLock<Pipes> = YLock::new(Pipes { pipes: BTreeMap::new(), ends: BTreeMap::new(), rw: alloc::collections::BTreeSet::new(), fifos: BTreeMap::new(), owait: Vec::new(), duplex: BTreeMap::new() });
+static PIPES: YLock<Pipes> = YLock::new(Pipes { pipes: BTreeMap::new(), ends: BTreeMap::new(), rw: alloc::collections::BTreeSet::new(), fifos: BTreeMap::new(), owait: Vec::new(), duplex: BTreeMap::new(), pending_w: BTreeMap::new() });
 
 // wave12 GFS begin
 impl Pipes {
@@ -155,7 +160,7 @@ const SEG_MIN: usize = 4096;
 
 impl Pipe {
     fn new(id: u64, ino: u64, fifo: bool) -> Self {
-        Pipe { id, buf: Chain::new(), pend: Vec::new(), cap: DEFAULT_CAP, rslots: Vec::new(), wslots: Vec::new(), rwait: VecDeque::new(), wwait: VecDeque::new(), ino, fifo }
+        Pipe { id, buf: Chain::new(), pend: Vec::new(), cap: DEFAULT_CAP, rslots: Vec::new(), wslots: Vec::new(), rwait: VecDeque::new(), wwait: VecDeque::new(), ino, fifo, peer: 0 }
     }
 
     /// Bytes waiting.
@@ -207,6 +212,10 @@ impl Pipe {
         if kstore::kept(self.id) {
             let mut w = kstore::W::new(kstore::K_PIPE);
             w.u32(self.cap as u32).u64(self.ino).u8(self.fifo as u8).raw(&self.buf.image());
+            // wave12 GFS: the pair's other pipe (after the image: older records end there)
+            if self.peer != 0 {
+                w.u64(self.peer);
+            }
             if !kstore::put_logged(self.id, &w.0) {
                 // (the old record still names the space freed: it stays taken)
                 kstore::flush(&mut self.pend);
@@ -415,10 +424,12 @@ fn create_duplex(cx: &Cx, flags: u64) -> (i64, u64) {
         let mut ps = PIPES.lock();
         let ino = 0x6000_0000 + a;
         let mut pa = Pipe::new(a, ino, false);
+        pa.peer = b;
         pa.rslots.push(e0);
         pa.wslots.push(e1);
         pa.persist();
         let mut pb = Pipe::new(b, 0x6000_0000 + b, false);
+        pb.peer = a;
         pb.rslots.push(e1);
         pb.wslots.push(e0);
         pb.persist();
@@ -539,7 +550,8 @@ fn write(cx: &Cx, slot: u32) -> (i64, u64) {
             (None, Some(&(id, w))) if w || ps.rw.contains(&slot) => id,
             _ => return (EBADF, 0),
         };
-        let p = ps.pipes.get_mut(&id).unwrap();
+        // (a FreeBSD end whose other pipe did not come back after a restart: no reader)
+        let Some(p) = ps.pipes.get_mut(&id) else { return (EPIPE, 0) };
         if p.rslots.is_empty() {
             drop(ps);
             if !kbuf(cx) {
@@ -646,6 +658,7 @@ fn tee(cx: &Cx, slot: u32) -> i64 {
         d.settle(&mut done);
         d.persist();
         d.publish(true, false);
+        ps.fix_dup(dst, true); // wave12 GFS
         n as i64
     };
     finish(done);
@@ -678,6 +691,7 @@ fn fcntl(cx: &Cx, slot: u32) -> i64 {
             p.settle(&mut done);
             p.persist();
             p.publish(false, true);
+            ps.fix_dup(id, true); // wave12 GFS
             drop(ps);
             finish(done);
             size as i64
@@ -714,7 +728,9 @@ fn reopen(cx: &Cx, slot: u32) -> (i64, u64) {
             p.rslots.push(new);
         }
         p.publish(false, false);
-        (p.ino, kstore::key(id))
+        let r = (p.ino, kstore::key(id));
+        ps.fix_dup(id, false); // wave12 GFS
+        r
     };
     let (ino, key) = ino;
     let name = alloc::format!("pipe:[{}]", ino);
@@ -1005,10 +1021,13 @@ pub fn restore(id: u64, rec: &[u8], ends: &[(u32, u32)]) -> (bool, Vec<u32>) {
             return None;
         }
         let chain = Chain::restore(arena::get(), img)?;
-        Some((cap, ino, fifo, chain))
+        // wave12 GFS: a FreeBSD pair's other pipe (records before wave 12 end here)
+        let peer = r.u64().unwrap_or(0);
+        Some((cap, ino, fifo, chain, peer))
     })();
-    let Some((cap, ino, fifo, chain)) = parsed else { return (false, all) };
+    let Some((cap, ino, fifo, chain, peer)) = parsed else { return (false, all) };
     let mut p = Pipe::new(id, ino, fifo);
+    p.peer = peer;
     p.buf = chain;
     p.cap = cap.max(p.buf.bytes.next_power_of_two().min(1 << 28));
     let mut dead = Vec::new();
@@ -1016,6 +1035,18 @@ pub fn restore(id: u64, rec: &[u8], ends: &[(u32, u32)]) -> (bool, Vec<u32>) {
     for &(slot, kind) in ends {
         if !crate::obj::reserve(slot, kind) {
             dead.push(slot);
+            continue;
+        }
+        // wave12 GFS: a FreeBSD end reads this pipe and writes the peer (which may come
+        // back before or after this one: `pending_w` keeps its writers meanwhile)
+        if peer != 0 && kind == LX_OBJ_KIND_PIPE_RW {
+            p.rslots.push(slot);
+            ps.ends.insert(slot, (id, false));
+            ps.duplex.insert(slot, (id, peer));
+            match ps.pipes.get_mut(&peer) {
+                Some(q) => q.wslots.push(slot),
+                None => ps.pending_w.entry(peer).or_default().push(slot),
+            }
             continue;
         }
         if kind != LX_OBJ_KIND_PIPE_W {
@@ -1033,11 +1064,19 @@ pub fn restore(id: u64, rec: &[u8], ends: &[(u32, u32)]) -> (bool, Vec<u32>) {
         p.dispose();
         return (false, dead);
     }
+    // wave12 GFS: the peer's ends that came back first write this pipe
+    if let Some(w) = ps.pending_w.remove(&id) {
+        p.wslots.extend(w);
+    }
     if fifo {
         ps.fifos.insert(ino, id);
     }
     p.publish(true, true);
     ps.pipes.insert(id, p);
+    ps.fix_dup(id, true);
+    if peer != 0 {
+        ps.fix_dup(peer, true);
+    }
     (true, dead)
 }
 

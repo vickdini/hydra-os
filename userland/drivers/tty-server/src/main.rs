@@ -301,6 +301,10 @@ impl ldisc::Mem for BufMem<'_> {
 fn fbsd_ioctl(cx: &Cx, req: u64, arg: u64, slot: Option<u32>, run: &mut dyn FnMut(u64, u64, &dyn ldisc::Mem) -> i64) -> i64 {
     use fbsd_tty::{Plan, LOCAL_ADDR};
     const ENOTTY: i64 = -25;
+    // (the caller cannot name the local buffer's stand-in address: it is not user memory)
+    if arg == LOCAL_ADDR {
+        return EFAULT;
+    }
     let real = CxMem(cx);
     let m = BufMem { real: &real, buf: core::cell::RefCell::new(Vec::new()) };
     match fbsd_tty::plan(req) {

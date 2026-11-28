@@ -40,6 +40,10 @@ const STATHZ: u64 = 128;
 
 /// Serves a FreeBSD call (`None`: not one of this file's numbers).
 pub fn serve(cx: &Cx) -> Option<i64> {
+    // (review: a Linux task reaching these numbers gets ENOSYS, not the FreeBSD code)
+    if matches!(cx.nr, LX_FBSD_SYSCTL | LX_FBSD_SYSCTLBYNAME | LX_FBSD_PROCCTL) && !fl::private_call_allowed(cx.nr, cx.c.pers) {
+        return Some(-38);
+    }
     let r = match cx.nr {
         LX_FBSD_SYSCTL => sysctl(cx),
         LX_FBSD_SYSCTLBYNAME => sysctlbyname(cx),
@@ -183,24 +187,21 @@ fn value(cx: &Cx, node: &Node, rest: &[u32], out: &Out, new: u64, newlen: u64) -
     out.bytes(&v)
 }
 
-/// A write to `node`: the host and domain names (root only); everything else `EPERM`.
+/// A write to `node`: the host and domain names, under `sethostname`'s rule
+/// (`policy::set_uts_name`: `CAP_SYS_ADMIN`, 64 bytes at most); everything else `EPERM`.
 fn write(cx: &Cx, node: &Node, new: u64, newlen: u64) -> Result<(), i64> {
-    let which = match node.name {
-        "kern.hostname" => 0,
-        "kern.domainname" => 1,
+    let domain = match node.name {
+        "kern.hostname" => false,
+        "kern.domainname" => true,
         _ => return Err(EPERM),
     };
-    if cx.c.euid != 0 || newlen > 64 {
-        return Err(EPERM);
-    }
-    let n = cx.copy_in(new, newlen as usize)?;
+    // (FreeBSD's sethostname passes the name with or without its NUL)
+    let n = cx.copy_in(new, (newlen as usize).min(65))?;
     let len = n.iter().position(|&c| c == 0).unwrap_or(n.len());
-    let mut io = LxProcIo::EMPTY;
-    io.a[0] = which;
-    io.a[1] = len as u64;
-    io.b[..len].copy_from_slice(&n[..len]);
-    sys::lx_obj(LX_OBJ_PROCID, cx.id, LXP_UTS_SET, &mut io as *mut LxProcIo as u64)?;
-    Ok(())
+    match crate::policy::set_uts_name(&crate::Sys { req: cx.id }, &crate::CallerMem(cx), new, len as u64, domain) {
+        0 => Ok(()),
+        e => Err(e),
+    }
 }
 
 /// The kernel's system facts.

@@ -19,6 +19,19 @@
 
 use alloc::vec::Vec;
 
+/// The Hydra-private numbers of the FreeBSD calls the services answer (Groups FS and FN:
+/// `LX_FBSD_*`, 0x6740..0x6780).
+pub const PRIVATE_NRS: core::ops::Range<u64> = 0x6740..0x6780;
+/// `LxCall::pers` of a FreeBSD caller (`LX_PERS_FREEBSD`).
+pub const PERS_FREEBSD: u32 = 2;
+
+/// Whether a service may serve call `nr` for a caller of personality `pers`: the FreeBSD
+/// private numbers only for FreeBSD callers (a Linux program that makes one gets `ENOSYS`);
+/// every other number as before.
+pub fn private_call_allowed(nr: u64, pers: u32) -> bool {
+    !PRIVATE_NRS.contains(&nr) || pers == PERS_FREEBSD
+}
+
 fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }

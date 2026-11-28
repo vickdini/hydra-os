@@ -175,6 +175,8 @@ pub fn serve(cx: &Cx) -> Option<Answer> {
         81 => cwd::fchdir(cx),
         83 | 258 => change::mkdir(cx),
         // wave12 GFS: FreeBSD's calls without a Linux twin
+        // (review: a Linux task reaching these numbers gets ENOSYS, not the FreeBSD code)
+        n if n >= crate::proto::LX_FBSD_FS_BASE && n < crate::proto::LX_FBSD_FS_BASE + 32 && !hydra_rt::fbsd::private_call_allowed(n, cx.c.pers) => Err(-38),
         n if n >= crate::proto::LX_FBSD_FS_BASE && n < crate::proto::LX_FBSD_FS_BASE + 32 => match fbsd::serve(cx) {
             Some(r) => r,
             None => return None,
