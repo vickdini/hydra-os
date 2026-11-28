@@ -835,6 +835,12 @@ fn pseudo_stat(abs: &str) -> super::types::LinuxStat {
 ///
 /// # Returns
 /// `0` on success, or a negative Linux error code on failure.
+/// wave12 GFS: the bytes of `st` (Linux's 144-byte `struct stat`).
+pub fn stat_bytes(st: &super::types::LinuxStat) -> &[u8] {
+    // SAFETY: a plain repr(C) structure of integers
+    unsafe { core::slice::from_raw_parts(st as *const _ as *const u8, core::mem::size_of::<super::types::LinuxStat>()) }
+}
+
 fn write_stat(ptr: u64, st: &super::types::LinuxStat) -> i64 {
     let bytes = unsafe {
         core::slice::from_raw_parts(st as *const _ as *const u8, core::mem::size_of::<super::types::LinuxStat>())
@@ -1001,6 +1007,13 @@ fn fstat_fd(fd: i32) -> Option<Result<super::types::LinuxStat, i64>> {
         return Some(Err(EBADF));
     }
     let desc = crate::task::with_current_fds_mut(|fds| fds.get(fd as usize).cloned());
+    fstat_desc(desc)
+}
+
+/// wave12 GFS: the stat of descriptor `desc` (`None`: no such descriptor), as [`fstat_fd`]
+/// answers it; also for another process's descriptor (`lx::fileh`'s `LX_FH_KSTAT`, FreeBSD's
+/// `fstat` through vfs-server).
+pub fn fstat_desc(desc: Option<FileDescriptor>) -> Option<Result<super::types::LinuxStat, i64>> {
     match desc {
         Some(FileDescriptor::Vnode(f)) => {
             let ino = f.lock().ino;

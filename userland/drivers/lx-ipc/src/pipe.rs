@@ -12,6 +12,12 @@
 //! takes the waiting writers' bytes from their memory. A signal answers `ERESTARTSYS`
 //! (restarted under `SA_RESTART`, as on Linux) or, for a writer that wrote part, the count.
 //! A write to a pipe with no read end posts `SIGPIPE` and fails with `EPIPE`.
+//!
+//! **FreeBSD pipes are bidirectional** (wave 12, Group FS): a `pipe`/`pipe2` from a FreeBSD
+//! program (`LxCall::pers` 2) is two pipes, one each way, and each end is the read end of
+//! one and the write end of the other ([`Pipes::duplex`]); its readiness word is the union
+//! of both sides ([`Pipes::fix_dup`]). Linux pipes are unchanged. (After an lx-ipc restart
+//! the two pipes come back apart: each end stays a read end; noted as not done.)
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -112,9 +118,32 @@ struct Pipes {
     fifos: BTreeMap<u64, u64>,
     /// FIFO opens waiting for the other side.
     owait: Vec<OWait>,
+    /// wave12 GFS: the ends of FreeBSD's bidirectional pipes: slot -> (the pipe it reads,
+    /// the pipe it writes). Such an end is in `ends` as the read end of the first.
+    duplex: BTreeMap<u32, (u64, u64)>,
 }
 
-static PIPES: YLock<Pipes> = YLock::new(Pipes { pipes: BTreeMap::new(), ends: BTreeMap::new(), rw: alloc::collections::BTreeSet::new(), fifos: BTreeMap::new(), owait: Vec::new() });
+static PIPES: YLock<Pipes> = YLock::new(Pipes { pipes: BTreeMap::new(), ends: BTreeMap::new(), rw: alloc::collections::BTreeSet::new(), fifos: BTreeMap::new(), owait: Vec::new(), duplex: BTreeMap::new() });
+
+// wave12 GFS begin
+impl Pipes {
+    /// The readiness words of the bidirectional ends of pipe `id` (after its `publish`): the
+    /// read side's bits from the pipe the end reads, the write side's from the one it writes.
+    fn fix_dup(&self, id: u64, event: bool) {
+        if self.duplex.is_empty() {
+            return;
+        }
+        let Some(p) = self.pipes.get(&id) else { return };
+        for &s in p.rslots.iter().chain(p.wslots.iter()) {
+            if let Some(&(rd, wr)) = self.duplex.get(&s) {
+                let rev = self.pipes.get(&rd).map_or(POLLHUP, |r| r.read_bits());
+                let wev = self.pipes.get(&wr).map_or(POLLERR, |w| w.write_bits());
+                crate::obj::set_ready_ev(s, rev | wev, 0, event);
+            }
+        }
+    }
+}
+// wave12 GFS end
 
 /// Answers to give once the lock is let go: `(request id, result)`.
 type Done = Vec<(u64, i64)>;
@@ -197,21 +226,32 @@ impl Pipe {
 
     /// Sets the ends' readiness words (`arrived`: bytes came in; `left`: room was made).
     fn publish(&self, arrived: bool, left: bool) {
-        let readable = self.len() > 0;
-        let mut rev = if readable { POLLIN | POLLRDNORM } else { 0 };
-        if self.wslots.is_empty() {
-            rev |= POLLHUP;
-        }
+        let rev = self.read_bits();
         for &s in &self.rslots {
             crate::obj::set_ready_ev(s, rev, 0, arrived);
         }
+        let wev = self.write_bits();
+        for &s in &self.wslots {
+            crate::obj::set_ready_ev(s, wev, 0, left);
+        }
+    }
+
+    /// The read ends' readiness bits.
+    fn read_bits(&self) -> u32 {
+        let mut rev = if self.len() > 0 { POLLIN | POLLRDNORM } else { 0 };
+        if self.wslots.is_empty() {
+            rev |= POLLHUP;
+        }
+        rev
+    }
+
+    /// The write ends' readiness bits.
+    fn write_bits(&self) -> u32 {
         let mut wev = if self.room() >= PIPE_BUF.min(self.cap) { POLLOUT | POLLWRNORM } else { 0 };
         if self.rslots.is_empty() {
             wev |= POLLERR;
         }
-        for &s in &self.wslots {
-            crate::obj::set_ready_ev(s, wev, 0, left);
-        }
+        wev
     }
 
     /// Hands buffered bytes to waiting readers (each takes what is there, up to its size).
@@ -295,6 +335,10 @@ pub fn create(cx: &Cx) -> (i64, u64) {
     if flags & !(O_NONBLOCK | O_CLOEXEC | O_DIRECT) != 0 {
         return (EINVAL, 0);
     }
+    // wave12 GFS: a FreeBSD program's pipe is bidirectional
+    if cx.c.pers == LX_PERS_FREEBSD {
+        return create_duplex(cx, flags);
+    }
     let r = match crate::obj::alloc(LX_OBJ_KIND_PIPE_R) {
         Ok(s) => s,
         Err(e) => return (e, 0),
@@ -350,6 +394,70 @@ pub fn create(cx: &Cx) -> (i64, u64) {
     }
 }
 
+// wave12 GFS begin
+/// FreeBSD's `pipe2(fds, flags)`: two pipes, one each way; `fds[0]` reads the first and
+/// writes the second, `fds[1]` the other way round.
+fn create_duplex(cx: &Cx, flags: u64) -> (i64, u64) {
+    let k = LX_OBJ_KIND_PIPE_RW;
+    let e0 = match crate::obj::alloc(k) {
+        Ok(s) => s,
+        Err(e) => return (e, 0),
+    };
+    let e1 = match crate::obj::alloc(k) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::obj::free(e0);
+            return (e, 0);
+        }
+    };
+    let (a, b) = (kstore::id(), kstore::id());
+    let ino = {
+        let mut ps = PIPES.lock();
+        let ino = 0x6000_0000 + a;
+        let mut pa = Pipe::new(a, ino, false);
+        pa.rslots.push(e0);
+        pa.wslots.push(e1);
+        pa.persist();
+        let mut pb = Pipe::new(b, 0x6000_0000 + b, false);
+        pb.rslots.push(e1);
+        pb.wslots.push(e0);
+        pb.persist();
+        ps.pipes.insert(a, pa);
+        ps.pipes.insert(b, pb);
+        ps.ends.insert(e0, (a, false));
+        ps.ends.insert(e1, (b, false));
+        ps.duplex.insert(e0, (a, b));
+        ps.duplex.insert(e1, (b, a));
+        ps.fix_dup(a, false);
+        ino
+    };
+    let name = alloc::format!("pipe:[{}]", ino);
+    let f = (flags & (O_NONBLOCK | O_CLOEXEC)) as u32;
+    let fr = match crate::obj::install_keyed(cx, e0, k, f, 0o10600, cx.c.euid, cx.c.egid, name.as_bytes(), ino, kstore::key(a)) {
+        Ok(fd) => fd,
+        Err(e) => {
+            forget(e0);
+            forget(e1);
+            return (e, 0);
+        }
+    };
+    let fw = match crate::obj::install_keyed(cx, e1, k, f, 0o10600, cx.c.euid, cx.c.egid, name.as_bytes(), ino, kstore::key(b)) {
+        Ok(fd) => fd,
+        Err(e) => {
+            forget(e1);
+            return (e, 0);
+        }
+    };
+    let mut sv = [0u8; 8];
+    sv[0..4].copy_from_slice(&(fr as i32).to_le_bytes());
+    sv[4..8].copy_from_slice(&(fw as i32).to_le_bytes());
+    match cx.copy_out(cx.args[0], &sv) {
+        Ok(()) => (0, 0),
+        Err(e) => (if e == 0 { EFAULT } else { e }, 0),
+    }
+}
+// wave12 GFS end
+
 /// An end that never got a descriptor: as if closed.
 fn forget(slot: u32) {
     closed(slot);
@@ -396,6 +504,7 @@ fn read(cx: &Cx, slot: u32) -> (i64, u64) {
                     p.persist();
                     kstore::partial(cx.page(), cx.id, n as i64);
                     p.publish(false, true);
+                    ps.fix_dup(id, true); // wave12 GFS
                     (n as i64, 0)
                 }
                 Err(e) => (e, 0),
@@ -424,8 +533,10 @@ fn write(cx: &Cx, slot: u32) -> (i64, u64) {
     kstore::resend_safe(cx.page(), cx.id, true);
     let r = {
         let mut ps = PIPES.lock();
-        let id = match ps.ends.get(&slot) {
-            Some(&(id, w)) if w || ps.rw.contains(&slot) => id,
+        // (wave12 GFS: a FreeBSD end writes its other pipe)
+        let id = match (ps.duplex.get(&slot), ps.ends.get(&slot)) {
+            (Some(&(_, wr)), _) => wr,
+            (None, Some(&(id, w))) if w || ps.rw.contains(&slot) => id,
             _ => return (EBADF, 0),
         };
         let p = ps.pipes.get_mut(&id).unwrap();
@@ -460,7 +571,7 @@ fn write(cx: &Cx, slot: u32) -> (i64, u64) {
                 Err(e) => return (e, 0),
             }
         }
-        if wrote == total {
+        let res = if wrote == total {
             (total as i64, 0)
         } else if cx.nonblock() || kbuf(cx) {
             (if wrote > 0 { wrote as i64 } else { EAGAIN }, 0)
@@ -471,7 +582,12 @@ fn write(cx: &Cx, slot: u32) -> (i64, u64) {
             }
             p.wwait.push_back(WWait { id: cx.id, tgid: cx.c.tgid, tid: cx.c.tid, iov, total, done: wrote });
             (0, LX_REPLY_PENDING)
+        };
+        // wave12 GFS: a FreeBSD end's word shows both of its pipes
+        if wrote > 0 {
+            ps.fix_dup(id, true);
         }
+        res
     };
     finish(done);
     r
@@ -617,6 +733,10 @@ pub fn closed(slot: u32) {
     let mut pipe_signals: Vec<(u64, u64)> = Vec::new();
     {
         let mut ps = PIPES.lock();
+        // wave12 GFS: a FreeBSD end is also the write end of its other pipe
+        if let Some((_, wr)) = ps.duplex.remove(&slot) {
+            drop_writer(&mut ps, wr, slot, &mut done);
+        }
         let Some((id, write)) = ps.ends.remove(&slot) else { return };
         // (an O_RDWR FIFO end is a reader and a writer)
         let both = ps.rw.remove(&slot);
@@ -656,12 +776,33 @@ pub fn closed(slot: u32) {
             }
         } else {
             p.publish(false, false);
+            ps.fix_dup(id, false); // wave12 GFS
         }
     }
     for (tgid, tid) in pipe_signals {
         sigpipe(tgid, tid);
     }
     finish(done);
+}
+
+/// wave12 GFS: slot `slot` is no longer a write end of pipe `id` (a FreeBSD end closed):
+/// end of file for its waiting readers when it was the last one.
+fn drop_writer(ps: &mut Pipes, id: u64, slot: u32, done: &mut Done) {
+    let Some(p) = ps.pipes.get_mut(&id) else { return };
+    p.wslots.retain(|&s| s != slot);
+    if p.wslots.is_empty() {
+        for r in p.rwait.drain(..) {
+            done.push((r.id, 0));
+        }
+    }
+    if p.rslots.is_empty() && p.wslots.is_empty() {
+        if let Some(mut p) = ps.pipes.remove(&id) {
+            p.dispose();
+        }
+    } else {
+        p.publish(false, false);
+        ps.fix_dup(id, false);
+    }
 }
 
 /// A signal arrived for the caller of pending call `id`: `true` if it was one of ours.

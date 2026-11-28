@@ -36,6 +36,8 @@ mod dir;
 mod open;
 pub mod rules;
 mod stat;
+// wave12 GFS: FreeBSD's file calls (`pers` 2): the layouts and the calls without a Linux twin
+pub mod fbsd;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -65,6 +67,13 @@ pub const CLAIMED: &[u64] = &[
     85, 133, 259, 86, 265, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 132, 235, 261, 452, 138,
     // wave10 GV2: chdir, fchdir
     80, 81,
+    // wave12 GFS: FreeBSD's getfsstat, pathconf/lpathconf, fpathconf, __realpathat,
+    // getdirentries (Hydra-private numbers; only FreeBSD programs make them)
+    crate::proto::LX_FBSD_GETFSSTAT,
+    crate::proto::LX_FBSD_PATHCONF,
+    crate::proto::LX_FBSD_FPATHCONF,
+    crate::proto::LX_FBSD_REALPATHAT,
+    crate::proto::LX_FBSD_GETDIRENTRIES,
 ];
 
 /// Calls served here but claimed only on request (`calls=...`): getdents64, getdents.
@@ -92,6 +101,12 @@ pub fn pseudo_redirect(r: &crate::walk::Redirect) -> i64 {
         }
         _ => KERNEL,
     }
+}
+
+/// wave12 GFS: whether error `e` is a [`pseudo_redirect`] (a walk that ended where another
+/// service serves the names).
+pub fn is_redirect(e: i64) -> bool {
+    pseudo_of(e).is_some()
 }
 
 /// The redirect a [`pseudo_redirect`] error names: `(service, object, tail)`.
@@ -159,6 +174,11 @@ pub fn serve(cx: &Cx) -> Option<Answer> {
         80 => cwd::chdir(cx),
         81 => cwd::fchdir(cx),
         83 | 258 => change::mkdir(cx),
+        // wave12 GFS: FreeBSD's calls without a Linux twin
+        n if n >= crate::proto::LX_FBSD_FS_BASE && n < crate::proto::LX_FBSD_FS_BASE + 32 => match fbsd::serve(cx) {
+            Some(r) => r,
+            None => return None,
+        },
         88 | 266 => change::symlink(cx),
         87 | 84 | 263 => change::unlink(cx),
         82 | 264 | 316 => change::rename(cx),

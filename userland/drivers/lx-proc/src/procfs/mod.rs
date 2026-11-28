@@ -182,7 +182,7 @@ fn stat(cx: &Cx, obj: u64, tail: &[u8], target: Target) -> Option<i64> {
             return Some(match link_ino(cx.id, who, k) {
                 Ok(ino) => {
                     let st = Stat { dev: NSFS_DEV, ino, mode: S_IFREG | 0o444, size: 0, uid: 0, gid: 0, nlink: 1 };
-                    let r = if x { cx.copy_out(out, &st.statx()) } else { cx.copy_out(out, &st.stat()) };
+                    let r = if x { cx.copy_out(out, &st.statx()) } else { out_stat(cx, out, &st.stat()) };
                     r.err().unwrap_or(0)
                 }
                 Err(e) => e,
@@ -221,7 +221,7 @@ fn stat(cx: &Cx, obj: u64, tail: &[u8], target: Target) -> Option<i64> {
         },
     };
     let st = Stat { dev: LX_PSEUDO_DEV_PROC, ino: path::ino_of(obj, tail), mode, size, uid, gid, nlink };
-    let r = if x { cx.copy_out(out, &st.statx()) } else { cx.copy_out(out, &st.stat()) };
+    let r = if x { cx.copy_out(out, &st.statx()) } else { out_stat(cx, out, &st.stat()) };
     Some(r.err().unwrap_or(0))
 }
 
@@ -575,6 +575,16 @@ fn list(id: u64, d: Dir) -> Result<Vec<u8>, i64> {
     Ok(text::dir_text(&entries))
 }
 // wave11 GP end
+
+/// wave12 GFS: Linux `struct stat` bytes `l` to the caller's `out` (FreeBSD's layout for a
+/// FreeBSD caller, `pers` 2).
+fn out_stat(cx: &Cx, out: u64, l: &[u8]) -> Result<(), i64> {
+    if cx.c.pers == LX_PERS_FREEBSD {
+        cx.copy_out(out, &hydra_rt::fbsd::stat_from_linux(l))
+    } else {
+        cx.copy_out(out, l)
+    }
+}
 
 /// The process facts for `who`/`tid` as the caller of request `id` names them.
 fn task(id: u64, who: Who, tid: u64) -> Result<LxTaskInfo, i64> {

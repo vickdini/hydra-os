@@ -36,6 +36,8 @@ mod lock;
 mod devpts;
 #[allow(dead_code)]
 mod ttys;
+// wave12 GFS: FreeBSD's terminal ioctls
+mod fbsd_tty;
 
 /// The kernel's protocol (the name the shared files use).
 use hydra_rt::protocol as proto;
@@ -266,6 +268,94 @@ impl ldisc::Mem for CxMem<'_> {
     }
 }
 
+// wave12 GFS begin: FreeBSD's terminal ioctls (`pers` 2)
+/// The caller's memory, with [`fbsd_tty::LOCAL_ADDR`] standing for a local buffer: the line
+/// discipline's Linux `struct termios` stays here to be translated.
+struct BufMem<'a> {
+    real: &'a dyn ldisc::Mem,
+    buf: core::cell::RefCell<Vec<u8>>,
+}
+
+impl ldisc::Mem for BufMem<'_> {
+    fn get(&self, ptr: u64, len: usize) -> Result<Vec<u8>, i64> {
+        if ptr == fbsd_tty::LOCAL_ADDR {
+            let b = self.buf.borrow();
+            let mut v = alloc::vec![0u8; len];
+            let n = b.len().min(len);
+            v[..n].copy_from_slice(&b[..n]);
+            return Ok(v);
+        }
+        self.real.get(ptr, len)
+    }
+    fn put(&self, ptr: u64, data: &[u8]) -> Result<(), i64> {
+        if ptr == fbsd_tty::LOCAL_ADDR {
+            *self.buf.borrow_mut() = data.to_vec();
+            return Ok(());
+        }
+        self.real.put(ptr, data)
+    }
+}
+
+/// A FreeBSD terminal `ioctl(req, arg)` through `run` (the Linux `ioctl` of the terminal
+/// it was made on: a pty end's or the console's).
+fn fbsd_ioctl(cx: &Cx, req: u64, arg: u64, run: &mut dyn FnMut(u64, u64, &dyn ldisc::Mem) -> i64) -> i64 {
+    use fbsd_tty::{Plan, LOCAL_ADDR};
+    const ENOTTY: i64 = -25;
+    let real = CxMem(cx);
+    let m = BufMem { real: &real, buf: core::cell::RefCell::new(Vec::new()) };
+    match fbsd_tty::plan(req) {
+        Plan::Same(r) => run(r, arg, &m),
+        Plan::Value(r, a) => run(r, a, &m),
+        Plan::GetA => {
+            let r = run(ldisc::TCGETS, LOCAL_ADDR, &m);
+            if r != 0 {
+                return r;
+            }
+            let l = m.buf.borrow().clone();
+            if l.len() < 36 {
+                return EFAULT;
+            }
+            cx.copy_out(arg, &hydra_rt::fbsd::termios_from_linux(&l)).err().unwrap_or(0)
+        }
+        Plan::SetA(set) => {
+            let f = match cx.copy_in(arg, hydra_rt::fbsd::TERMIOS_SIZE) {
+                Ok(f) => f,
+                Err(e) => return e,
+            };
+            let r = run(ldisc::TCGETS, LOCAL_ADDR, &m);
+            if r != 0 {
+                return r;
+            }
+            let old = m.buf.borrow().clone();
+            if old.len() < 36 {
+                return EFAULT;
+            }
+            *m.buf.borrow_mut() = hydra_rt::fbsd::termios_to_linux(&f, &old).to_vec();
+            run(set, LOCAL_ADDR, &m)
+        }
+        Plan::Flush => {
+            let bits = match cx.copy_in(arg, 4) {
+                Ok(b) => i32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                Err(e) => return e,
+            };
+            run(ldisc::TCFLSH, fbsd_tty::flush_queue(bits), &m)
+        }
+        Plan::PtMaster => {
+            if run(ttys::TIOCGPTN, LOCAL_ADDR, &m) == 0 {
+                0
+            } else {
+                EINVAL
+            }
+        }
+        Plan::Sig => match fbsd_tty::sig_to_linux(arg) {
+            0 => 0,
+            s => run(0x4004_5436, s, &m),
+        },
+        Plan::NotTty => ENOTTY,
+    }
+}
+// wave12 GFS end
+
 // ----------------------------------------------------------------------
 // Calls
 // ----------------------------------------------------------------------
@@ -338,7 +428,7 @@ fn pts_call(cx: &Cx) -> Answer {
                         _ => (a[4], true),
                     };
                     let rdev = (5 << 8) | 2;
-                    let r = if x { cx.copy_out(out, &devpts::statx_bytes(2, 0o020000, 0, 0, rdev, 1)) } else { cx.copy_out(out, &devpts::stat_bytes(2, 0o020000, 0, 0, rdev, 1)) };
+                    let r = if x { cx.copy_out(out, &devpts::statx_bytes(2, 0o020000, 0, 0, rdev, 1)) } else { out_stat(cx, out, &devpts::stat_bytes(2, 0o020000, 0, 0, rdev, 1)) };
                     (r.err().unwrap_or(0), 0)
                 }
                 2 | 257 => {
@@ -356,7 +446,7 @@ fn pts_call(cx: &Cx) -> Answer {
                 }
                 21 | 269 | 439 => (if cx.c.euid == 0 { 0 } else { EACCES }, 0),
                 89 | 267 => (-22, 0),
-                137 => (cx.copy_out(a[1], &devpts::statfs_bytes()).err().unwrap_or(0), 0),
+                137 => (out_statfs(cx, a[1], &devpts::statfs_bytes()).err().unwrap_or(0), 0),
                 _ => (EPERM, 0),
             };
         }
@@ -381,7 +471,7 @@ fn pts_call(cx: &Cx) -> Answer {
                 262 => (a[2], false),
                 _ => (a[4], true),
             };
-            let r = if x { cx.copy_out(out, &devpts::statx_bytes(ino, mode, uid, gid, rdev, nlink)) } else { cx.copy_out(out, &devpts::stat_bytes(ino, mode, uid, gid, rdev, nlink as u64)) };
+            let r = if x { cx.copy_out(out, &devpts::statx_bytes(ino, mode, uid, gid, rdev, nlink)) } else { out_stat(cx, out, &devpts::stat_bytes(ino, mode, uid, gid, rdev, nlink as u64)) };
             r.err().unwrap_or(0)
         }
         21 | 269 | 439 => {
@@ -395,7 +485,7 @@ fn pts_call(cx: &Cx) -> Answer {
             if want & 7 == 0 || devpts::may(mode, uid, gid, id, want & 7, &|g| cx.in_group(g)) { 0 } else { EACCES }
         }
         89 | 267 => -22, // EINVAL: no links here
-        137 => cx.copy_out(a[1], &devpts::statfs_bytes()).err().unwrap_or(0),
+        137 => out_statfs(cx, a[1], &devpts::statfs_bytes()).err().unwrap_or(0),
         2 | 257 => {
             let flags = if cx.nr == 2 { a[1] } else { a[2] };
             match node {
@@ -515,6 +605,12 @@ fn obj_write(cx: &Cx) -> Answer {
 fn obj_ioctl(cx: &Cx) -> Answer {
     let slot = cx.c.obj as u32;
     let (req, arg) = (cx.args[1], cx.args[2]);
+    // wave12 GFS: a FreeBSD program's command (`TIOCGPTPEER` has no FreeBSD twin)
+    if cx.c.pers == LX_PERS_FREEBSD {
+        let who = caller(cx, matches!(fbsd_tty::plan(req), fbsd_tty::Plan::Value(ldisc::TIOCSCTTY, _) | fbsd_tty::Plan::Same(ldisc::TIOCSPGRP)));
+        let r = fbsd_ioctl(cx, req, arg, &mut |r, a, m| with(|t, g| t.ioctl(slot, r, a, &who, m, g)).unwrap_or(EINVAL));
+        return (r, 0);
+    }
     let who = caller(cx, matches!(req, ldisc::TIOCSCTTY | ldisc::TIOCSPGRP));
     let mem = CxMem(cx);
     match with(|t, g| t.ioctl(slot, req, arg, &who, &mem, g)) {
@@ -589,6 +685,8 @@ fn kcall(cx: &Cx) -> Answer {
             Ok(d) => (with(|t, g| t.cons_write(&d, g)), 0),
             Err(e) => (e, 0),
         },
+        // wave12 GFS: a FreeBSD program's command on the console
+        LX_TTY_K_IOCTL if cx.c.pers == LX_PERS_FREEBSD => (fbsd_ioctl(cx, a[1], a[2], &mut |r, arg, m| with(|t, g| t.cons_ioctl(r, arg, &who, m, g))), 0),
         LX_TTY_K_IOCTL => {
             let mem = CxMem(cx);
             (with(|t, g| t.cons_ioctl(a[1], a[2], &who, &mem, g)), 0)
@@ -626,6 +724,25 @@ fn kcall(cx: &Cx) -> Answer {
             None => (ttys::ESRCH, 0),
         },
         _ => (EINVAL, 0),
+    }
+}
+
+/// wave12 GFS: Linux `struct stat` bytes `l` to the caller's `out` (FreeBSD's layout for a
+/// FreeBSD caller, `pers` 2).
+fn out_stat(cx: &Cx, out: u64, l: &[u8]) -> Result<(), i64> {
+    if cx.c.pers == LX_PERS_FREEBSD {
+        cx.copy_out(out, &hydra_rt::fbsd::stat_from_linux(l))
+    } else {
+        cx.copy_out(out, l)
+    }
+}
+
+/// wave12 GFS: Linux `struct statfs` bytes to the caller (FreeBSD's for a FreeBSD caller).
+fn out_statfs(cx: &Cx, out: u64, l: &[u8]) -> Result<(), i64> {
+    if cx.c.pers == LX_PERS_FREEBSD {
+        cx.copy_out(out, &hydra_rt::fbsd::statfs_from_linux(l, b"devfs", b"/dev/pts", 0))
+    } else {
+        cx.copy_out(out, l)
     }
 }
 

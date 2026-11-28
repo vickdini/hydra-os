@@ -3,7 +3,7 @@
 
 use hydra_rt::svcrt::Cx;
 
-use super::ctxt::{self, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW};
+use super::ctxt::{self, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, KERNEL};
 use super::enc;
 use crate::walk::Backend;
 use crate::fstree; // wave10 GV2
@@ -20,13 +20,19 @@ pub fn stat(cx: &Cx) -> Result<i64, i64> {
     ctxt::check(c, 0)?;
     let a = cx.args;
     let (path_ptr, flags, out, x) = super::rules::stat_args(cx.nr, &a);
-    let path = cx.user_cstr(path_ptr)?;
+    // wave12 GFS: FreeBSD's fstat comes as newfstatat(fd, NULL, sb, AT_EMPTY_PATH)
+    let fbsd = super::fbsd::is_fbsd(cx);
+    let path = if fbsd && path_ptr == 0 && flags & AT_EMPTY_PATH != 0 { alloc::vec::Vec::new() } else { cx.user_cstr(path_ptr)? };
     let mut attr = if path.is_empty() {
         if flags & AT_EMPTY_PATH == 0 {
             return Err(ctxt::ENOENT);
         }
         // The descriptor itself (a handle; anything else is the kernel's)
-        let n = ctxt::handle(c)?;
+        // (wave12 GFS: for a FreeBSD caller, the kernel's stat of it in FreeBSD's layout)
+        let n = match ctxt::handle(c) {
+            Err(KERNEL) if fbsd && cx.nr == 262 => return super::fbsd::kstat(cx, a[0], out),
+            r => r?,
+        };
         ctxt::BE.getattr(n)?
     } else {
         super::rules::check_path(&path, false)?;
@@ -42,7 +48,7 @@ pub fn stat(cx: &Cx) -> Result<i64, i64> {
         let mut b = enc::stat(&attr);
         crate::fuse::fix_stat(&attr, &mut b, false); // wave9 G6b-2
         enc::fix_console_stat(&attr, &mut b, false); // wave10 GV2
-        cx.copy_out(out, &b)?;
+        super::fbsd::out_stat(cx, out, &b)?; // wave12 GFS: FreeBSD's layout for a FreeBSD caller
     }
     Ok(0)
 }
@@ -135,7 +141,7 @@ fn statfs_tree(cx: &Cx, tree: u32, out: u64) -> Option<Result<i64, i64>> {
     if magic == 0 {
         return None;
     }
-    Some(cx.copy_out(out, &enc::statfs_named(magic)).map(|_| 0))
+    Some(super::fbsd::out_statfs(cx, out, &enc::statfs_named(magic), b"/").map(|_| 0)) // wave12 GFS
 }
 
 // wave10 GV1 begin
@@ -155,22 +161,26 @@ pub fn fstatfs(cx: &Cx) -> Result<i64, i64> {
 /// `size=` and use, the kernel's), else the pool's. (The kernel's `f_flags` are 0 for every
 /// mount: a mount with flags answers as the others.)
 fn statfs_of(cx: &Cx, n: crate::ctx::Node, out: u64) -> Result<i64, i64> {
-    let c = &cx.c;
+    let b = statfs_bytes(&cx.c, n)?;
+    super::fbsd::out_statfs(cx, out, &b, b"/")?; // wave12 GFS: FreeBSD's layout for a FreeBSD caller
+    Ok(0)
+}
+
+/// The Linux `struct statfs` of the file system `n` is in (wave12 GFS: apart from
+/// [`statfs_of`], for FreeBSD's `getfsstat`).
+pub fn statfs_bytes(c: &crate::proto::LxCall, n: crate::ctx::Node) -> Result<alloc::vec::Vec<u8>, i64> {
     // (a FUSE file system: the daemon's figures; wave10 GV2: asked here, the call waits for
     // the daemon and runs again, `fuse::be_statfs`)
     if crate::fuse::wire::split(n.ino).is_some() {
         let r = crate::fuse::be_statfs(n, crate::fuse::caller_ids(c))?;
-        cx.copy_out(out, &crate::fuse::statfs_bytes(n.ino, &r))?;
-        return Ok(0);
+        return Ok(crate::fuse::statfs_bytes(n.ino, &r).to_vec());
     }
     if n.mnt != 0 && ctxt::walker(c)?.view.is_tmpfs(n.mnt) {
         let usage = crate::tmem::mount_id(c.mnt_ns, n.mnt).and_then(crate::tmem::usage);
-        cx.copy_out(out, &enc::statfs_tmpfs(usage))?;
-        return Ok(0);
+        return Ok(enc::statfs_tmpfs(usage).to_vec());
     }
     let (total, free, objs) = crate::zfs::statfs()?;
-    cx.copy_out(out, &enc::statfs(total, free, objs, POOL_FSID))?;
-    Ok(0)
+    Ok(enc::statfs(total, free, objs, POOL_FSID).to_vec())
 }
 // wave10 GV1 end
 

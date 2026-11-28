@@ -3286,3 +3286,37 @@ pub const LX_INFO_EFIVAR_SET: u64 = 83;
 /// most `count` bytes); answers the length `| next index << 32` (`-EINVAL`: no room for one).
 pub const LX_TTY_K_LIST: u64 = 8;
 // wave11 GF end
+
+// wave12 GFS begin: FreeBSD calls in the services (wave 12 stage 2, Group FS; decision 39)
+/// [`LxCall::pers`] of a FreeBSD caller: the caller's memory holds FreeBSD's layouts for the
+/// call (`LxCall::nr` is the Linux twin, or one of the private `LX_FBSD_*` numbers below).
+pub const LX_PERS_FREEBSD: u32 = 2;
+/// Private call numbers of FreeBSD calls without a Linux twin (routed like
+/// [`LX_VFS_WALK_NR`]; Group FS has 0x6740..=0x675F, Group FN 0x6760..=0x677F). The FreeBSD
+/// arguments come unchanged, `pers` = [`LX_PERS_FREEBSD`].
+pub const LX_FBSD_FS_BASE: u64 = 0x6740;
+/// `__sysctl(name, namelen, old, oldlenp, new, newlen)` (lx-proc).
+pub const LX_FBSD_SYSCTL: u64 = 0x6740;
+/// `__sysctlbyname(name, namelen, old, oldlenp, new, newlen)` (lx-proc).
+pub const LX_FBSD_SYSCTLBYNAME: u64 = 0x6741;
+/// `getfsstat(buf, bufsize, mode)` (vfs-server; paths only: the caller's root and mounts).
+pub const LX_FBSD_GETFSSTAT: u64 = 0x6742;
+/// `pathconf(path, name)` and `lpathconf` (`args[2]` = 1: do not follow a last link)
+/// (vfs-server, a path call).
+pub const LX_FBSD_PATHCONF: u64 = 0x6743;
+/// `fpathconf(fd, name)` (vfs-server; `args[0]` a directory-descriptor argument, so every
+/// descriptor kind reaches it).
+pub const LX_FBSD_FPATHCONF: u64 = 0x6744;
+/// `__realpathat(fd, path, buf, size, flags)` (vfs-server, an `*at` call).
+pub const LX_FBSD_REALPATHAT: u64 = 0x6745;
+/// `procctl(idtype, id, cmd, data)` (lx-proc).
+pub const LX_FBSD_PROCCTL: u64 = 0x6746;
+/// `getdirentries(fd, buf, nbytes, basep)` (vfs-server, a call on a handle).
+pub const LX_FBSD_GETDIRENTRIES: u64 = 0x6747;
+/// `SYS_LX_OBJ` op (the file service's host): `LX_FH_KSTAT(req, fd, buf)`: the kernel's Linux
+/// `struct stat` (144 bytes) of descriptor `fd` of request `req`'s caller, whatever kind it
+/// is (a pipe, a terminal, a socket, a device, a memfd: what the kernel's own `fstat`
+/// answers), to `buf` in the service. For FreeBSD's `fstat` on a descriptor that is not one
+/// of the service's handles.
+pub const LX_FH_KSTAT: u64 = 84;
+// wave12 GFS end
