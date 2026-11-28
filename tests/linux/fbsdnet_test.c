@@ -216,10 +216,22 @@ int main(int argc, char **argv)
     n = drain(fd, out, n, sizeof out, "appended later", 15000);
     append(ROOT "/tmp/tailf.txt", "and once more\n");
     drain(fd, out, n, sizeof out, "and once more", 15000);
+    int tail_ok = strstr(out, "first line") && strstr(out, "appended later") && strstr(out, "and once more");
+    if (!tail_ok) {
+        /* What the FreeBSD processes are doing (their state and wait channel) */
+        char cmd[256];
+        snprintf(cmd, sizeof cmd, "for p in /proc/[0-9]*; do e=$(readlink $p/exe 2>/dev/null); case \"$e\" in *tail*|*casper*) echo \"info $p $e $(cut -d' ' -f3 $p/stat) wchan=$(cat $p/wchan 2>/dev/null)\";; esac; done");
+        system(cmd);
+    }
     kill(t, SIGKILL);
     waitpid(t, &st, 0);
     close(fd);
-    check("M7 tail -f follows appends", strstr(out, "first line") && strstr(out, "appended later") && strstr(out, "and once more"), st, out);
+    check("M7 tail -f follows appends", tail_ok, st, out);
+    if (!tail_ok) {
+        char *t1[] = { "/usr/bin/tail", "-n", "2", "/tmp/tailf.txt", NULL };
+        int s1 = run(t1, out, sizeof out, 30);
+        printf("info tail -n 2 (no -f): status %#x output: %s\n", s1, out);
+    }
 
     /* FreeBSD sockets */
     char *nt[] = { "/tmp/fbsdnet", NULL };

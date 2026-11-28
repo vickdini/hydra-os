@@ -61,6 +61,9 @@ pub struct Kqueue {
     watches_procs: core::sync::atomic::AtomicBool,
     /// `KQUEUE_CPONFORK`: `fork`'s child gets a copy (FreeBSD 15's `kqueuex` flag).
     cponfork: bool,
+    /// Some descriptor knote watches a regular file (no wait queue announces its growth:
+    /// `kevent` looks again every [`POLL_NS`]), as of the last collect.
+    file_knotes: core::sync::atomic::AtomicBool,
 }
 
 /// The live kqueues by object address (what `FileDescriptor::object_id` gives for their
@@ -126,7 +129,7 @@ fn kqueue_at(fd: u64) -> Result<Arc<Kqueue>, i64> {
 
 /// A new kqueue object holding `core`, registered.
 fn make(core: KqCore, tgid: u64, cponfork: bool) -> Arc<Kqueue> {
-    let kq = Arc::new(Kqueue { core: Mutex::new(core), changed: WaitQueue::new_shared(), tgid, counts_signals: core::sync::atomic::AtomicBool::new(false), watches_procs: core::sync::atomic::AtomicBool::new(false), cponfork });
+    let kq = Arc::new(Kqueue { core: Mutex::new(core), changed: WaitQueue::new_shared(), tgid, counts_signals: core::sync::atomic::AtomicBool::new(false), watches_procs: core::sync::atomic::AtomicBool::new(false), cponfork, file_knotes: core::sync::atomic::AtomicBool::new(false) });
     let id = Arc::as_ptr(&kq) as *const u8 as usize;
     x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().insert(id, Arc::downgrade(&kq)));
     LIVE.fetch_add(1, Ordering::Relaxed);
@@ -495,7 +498,7 @@ pub fn kevent(kqfd: u64, changes: u64, nchanges: u64, events: u64, nevents: u64,
         }
         let (next, poll) = {
             let c = kq.core.lock();
-            (c.next_deadline(), c.needs_poll())
+            (c.next_deadline(), c.needs_poll() || kq.file_knotes.load(Ordering::Relaxed))
         };
         let mut until = deadline;
         for t in [next, poll.then(|| now + POLL_NS)].into_iter().flatten() {
@@ -534,6 +537,8 @@ fn collect(kq: &Arc<Kqueue>, max: usize, scratch: u64) -> Vec<Kevent> {
             }
         });
     }
+    let files = seen.values().any(|s| matches!(s.desc, FileDescriptor::Vnode(_) | FileDescriptor::File { .. }));
+    kq.file_knotes.store(files, Ordering::Relaxed);
     let (_, tgid) = crate::compat::linux::proc::current_ids();
     let now = crate::arch::pit::now_ns();
     // The probes may call other services (FIONREAD, a file's attributes): the knotes are
