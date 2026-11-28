@@ -13,12 +13,19 @@
  *   thr /tmp/fbsdthr           (libthr: threads, mutexes, condition variables, semaphores,
  *                               TLS, SA_SIGINFO + ucontext, sigaltstack, pthread_cancel)
  *                                                                          -> FBSDTHR-DONE 0
- *   M4 (information only, not a failure): /bin/sh -c 'echo $((1+2))'      -> "3"
+ *   M4 /bin/sh -c 'ls -l /; cat /etc/motd' (wave 12 stage 2, Group FS): sizes, owners and
+ *      times of `ls -l` checked against the files' stat; /etc/motd as FreeBSD's rc makes it
+ *   M5 /tmp/fbsdinfo (sysctl, stat, getdirentries, bidirectional pipes) and fbsdthr above
+ *   tools: ps aux, top -b -d 1, df -h, id, uname -a, date +%s, and vi in a pseudo-terminal
+ *      (insert a line, :wq, the file has it)
+ * DIR also holds fbinfo (FreeBSD's fbsdinfo, the suite's fbinfo.elf).
  * Prints "ok NAME" / "FAIL NAME ..."; last line "FBSDRUN-DONE fails=N" (or "... skipped").
  * Build: gcc -O1 -w -o fbsdrun.elf fbsdrun_test.c
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <sys/ioctl.h>
+#include <termios.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -79,6 +86,105 @@ static int run(char *const argv[], char *out, size_t cap, int timeout)
     close(p[0]);
     waitpid(c, &st, 0);
     return st;
+}
+
+/* Runs argv inside ROOT on a new pseudo-terminal (24x80, TERM=xterm), types `keys` once
+ * `ready` shows up in the output, and waits for the end; the output in out. */
+static int run_pty(char *const argv[], const char *ready, const char *keys, char *out, size_t cap, int timeout)
+{
+    int m = posix_openpt(O_RDWR | O_NOCTTY);
+    if (m < 0 || grantpt(m) < 0 || unlockpt(m) < 0)
+        return -1;
+    char *sname = ptsname(m);
+    struct winsize ws = { 24, 80, 0, 0 };
+    ioctl(m, TIOCSWINSZ, &ws);
+    pid_t c = fork();
+    if (c == 0) {
+        setsid();
+        int s = open(sname, O_RDWR);
+        if (s < 0)
+            _exit(125);
+        ioctl(s, TIOCSCTTY, 0);
+        dup2(s, 0);
+        dup2(s, 1);
+        dup2(s, 2);
+        if (s > 2)
+            close(s);
+        close(m);
+        if (chroot(ROOT) < 0 || chdir("/") < 0)
+            _exit(126);
+        char *envp[] = { "PATH=/sbin:/bin:/usr/sbin:/usr/bin", "HOME=/root", "TERM=xterm", NULL };
+        execve(argv[0], argv, envp);
+        _exit(127);
+    }
+    fcntl(m, F_SETFL, O_NONBLOCK);
+    size_t n = 0;
+    int typed = 0, st = -1;
+    out[0] = 0;
+    time_t end = time(NULL) + timeout;
+    for (;;) {
+        ssize_t r = read(m, out + n, cap - 1 - n);
+        if (r > 0) {
+            n += r;
+            if (n >= cap - 1)
+                n = cap / 2; /* keep reading: the end matters */
+            out[n] = 0;
+        }
+        if (!typed && strstr(out, ready)) {
+            usleep(300000);
+            write(m, keys, strlen(keys));
+            typed = 1;
+        }
+        if (waitpid(c, &st, WNOHANG) == c)
+            break;
+        if (time(NULL) > end) {
+            kill(c, SIGKILL);
+            waitpid(c, &st, 0);
+            break;
+        }
+        if (r <= 0)
+            usleep(20000);
+    }
+    out[n] = 0;
+    close(m);
+    return st;
+}
+
+/* Squeezes runs of blanks in `in` into `out` (cap bytes). */
+static void squeeze(const char *in, char *out, size_t cap)
+{
+    size_t k = 0;
+    for (const char *p = in; *p && k < cap - 1; p++)
+        if (!(*p == ' ' && k > 0 && out[k - 1] == ' '))
+            out[k++] = *p;
+    out[k] = 0;
+}
+
+/* Checks the `ls -l` line of file `path` (shown as `name`) in `out` against its stat: owner
+ * root, group wheel, the size, the time as FreeBSD's ls prints it (UTC). */
+static int ls_line_ok(const char *out, const char *path, const char *name)
+{
+    struct stat sb;
+    if (lstat(path, &sb) < 0)
+        return 0;
+    char tbuf[32];
+    struct tm tm;
+    gmtime_r(&sb.st_mtime, &tm);
+    time_t now = time(NULL);
+    if (sb.st_mtime > now - 180 * 86400 && sb.st_mtime < now + 180 * 86400)
+        strftime(tbuf, sizeof tbuf, "%b %e %H:%M", &tm);
+    else
+        strftime(tbuf, sizeof tbuf, "%b %e %Y", &tm);
+    char want[160], wq[160];
+    snprintf(want, sizeof want, " root wheel %lld %s %s\n", (long long)sb.st_size, tbuf, name);
+    squeeze(want, wq, sizeof wq);
+    static char sq[65536];
+    squeeze(out, sq, sizeof sq);
+    if (!strstr(sq, wq)) {
+        printf("  (looked for \"%s\")\n", wq);
+        return 0;
+    }
+    return 1;
 }
 
 static const char *desc(int st, char *b)
@@ -154,10 +260,69 @@ int main(int argc, char **argv)
     if (st == 0 && strstr(out, "FBSDTHR-DONE 0"))
         printf("%s", out);
 
-    char *m4[] = { "/bin/sh", "-c", "echo $((1+2))", NULL };
+    /* wave12 GFS: milestones 4 and 5, the tools */
+    /* /etc/motd as FreeBSD's rc.d/motd makes it at boot: /var/run/motd from the template */
+    if (access(ROOT "/etc/motd", R_OK) != 0) {
+        mkdir(ROOT "/var/run", 0755);
+        copy(ROOT "/etc/motd.template", ROOT "/var/run/motd");
+        chmod(ROOT "/var/run/motd", 0644);
+        unlink(ROOT "/etc/motd");
+        symlink("../var/run/motd", ROOT "/etc/motd");
+    }
+    char *m4[] = { "/bin/sh", "-c", "ls -l /; cat /etc/motd", NULL };
     st = run(m4, out, sizeof out, 30);
-    char b[64];
-    printf("info M4 /bin/sh -c 'echo $((1+2))': %s, output: %s%s", desc(st, b), out, strchr(out, '\n') ? "" : "\n");
+    static char motd[8192];
+    int mf = open(ROOT "/etc/motd", O_RDONLY);
+    ssize_t ml = mf >= 0 ? read(mf, motd, sizeof motd - 1) : -1;
+    if (mf >= 0)
+        close(mf);
+    motd[ml > 0 ? ml : 0] = 0;
+    int m4ok = st == 0 && ls_line_ok(out, ROOT "/COPYRIGHT", "COPYRIGHT") && strstr(out, "drwxr-xr-x") && ml > 0 && strstr(out, motd) && !strstr(out, "not implemented");
+    check("M4 /bin/sh -c 'ls -l /; cat /etc/motd' (sizes, owners, times)", m4ok, st, out);
+
+    snprintf(path, sizeof path, "%s/fbinfo", dir);
+    copy(path, ROOT "/tmp/fbsdinfo");
+    char *m5[] = { "/tmp/fbsdinfo", NULL };
+    st = run(m5, out, sizeof out, 60);
+    check("M5 fbsdinfo (sysctl, stat, getdirentries, bidirectional pipe)", st == 0 && strstr(out, "FBSDINFO-DONE 0"), st, out);
+
+    char *ps[] = { "/bin/ps", "aux", NULL };
+    st = run(ps, out, sizeof out, 30);
+    char me[32];
+    snprintf(me, sizeof me, " %d ", (int)getpid());
+    check("ps aux", st == 0 && strstr(out, "USER") && strstr(out, "COMMAND") && strstr(out, me) && strstr(out, "/bin/ps aux"), st, out);
+
+    char *top[] = { "/usr/bin/top", "-b", "-d", "1", NULL };
+    st = run(top, out, sizeof out, 30);
+    check("top -b -d 1", st == 0 && strstr(out, "load averages") && strstr(out, "processes:") && strstr(out, "Mem:") && strstr(out, "COMMAND"), st, out);
+
+    char *df[] = { "/bin/df", "-h", NULL };
+    st = run(df, out, sizeof out, 30);
+    check("df -h", st == 0 && strstr(out, "Mounted on") && strstr(out, "%    /"), st, out);
+
+    char *id[] = { "/usr/bin/id", NULL };
+    st = run(id, out, sizeof out, 30);
+    check("id", st == 0 && strstr(out, "uid=0(root) gid=0(wheel)"), st, out);
+
+    char *un[] = { "/usr/bin/uname", "-a", NULL };
+    st = run(un, out, sizeof out, 30);
+    check("uname -a", st == 0 && strncmp(out, "FreeBSD ", 8) == 0 && strstr(out, "15.1-RELEASE") && strstr(out, "amd64"), st, out);
+
+    char *dt[] = { "/bin/date", "+%s", NULL };
+    st = run(dt, out, sizeof out, 30);
+    long long t = atoll(out), tn = (long long)time(NULL);
+    check("date +%s (the time within 10 s)", st == 0 && t > tn - 10 && t <= tn + 10, st, out);
+
+    unlink(ROOT "/tmp/vitest.txt");
+    char *vi[] = { "/usr/bin/vi", "/tmp/vitest.txt", NULL };
+    st = run_pty(vi, "vitest.txt", "ihello from vi\033:wq\r", out, sizeof out, 40);
+    int vf = open(ROOT "/tmp/vitest.txt", O_RDONLY);
+    char vb[64];
+    ssize_t vn = vf >= 0 ? read(vf, vb, sizeof vb - 1) : 0;
+    vb[vn > 0 ? vn : 0] = 0;
+    if (vf >= 0)
+        close(vf);
+    check("vi in a pseudo-terminal (insert, :wq)", st == 0 && strcmp(vb, "hello from vi\n") == 0, st, out);
 
     printf("FBSDRUN-DONE fails=%d\n", fails);
     return fails != 0;
