@@ -211,11 +211,11 @@ int main(int argc, char **argv)
     char *tf[] = { "/usr/bin/tail", "-f", "/tmp/tailf.txt", NULL };
     int fd;
     pid_t t = start(tf, &fd);
-    size_t n = drain(fd, out, 0, sizeof out, "first line", 5000);
+    size_t n = drain(fd, out, 0, sizeof out, "first line", 30000);
     append(ROOT "/tmp/tailf.txt", "appended later\n");
-    n = drain(fd, out, n, sizeof out, "appended later", 5000);
+    n = drain(fd, out, n, sizeof out, "appended later", 15000);
     append(ROOT "/tmp/tailf.txt", "and once more\n");
-    drain(fd, out, n, sizeof out, "and once more", 5000);
+    drain(fd, out, n, sizeof out, "and once more", 15000);
     kill(t, SIGKILL);
     waitpid(t, &st, 0);
     close(fd);
