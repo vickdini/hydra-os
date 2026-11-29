@@ -156,7 +156,22 @@ int main(int argc, char **argv) {
             fstat(fd, &st);
             checks++;
             if (st.st_nlink != 0) fail("open-unlinked round %d: nlink %lu", r, (unsigned long)st.st_nlink);
+            /* (through the path walk too: the file service caches what it sees) */
+            char fdp[64];
+            snprintf(fdp, sizeof fdp, "/proc/self/fd/%d", fd);
+            stat(fdp, &st);
+            fstatat(fd, "", &st, AT_EMPTY_PATH);
             close(fd);
+            /* its number is free now: the next objects may get it */
+            if (mkdir("od", 0700 | (r % 8)) == 0) {
+                check("od", S_IFDIR, 0700 | (r % 8), 2, "mkdir-after-close", r);
+                rmdir("od");
+            }
+            if ((fd = open("of", O_CREAT | O_WRONLY, 0604)) >= 0) {
+                close(fd);
+                check("of", S_IFREG, 0604, 1, "create-after-close", r);
+                unlink("of");
+            }
         }
     }
     if (chdir("/") == 0) rmdir(dir);
