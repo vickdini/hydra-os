@@ -386,6 +386,11 @@ pub mod arch {
         pub fn read_key() -> Option<uefi::proto::console::text::Key> {
             crate::fake::with(|s| s.keys.pop_front())
         }
+        // wave12 CK: the console's Scroll Lock moved; the lights follow
+        pub static LED_UPDATES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        pub fn update_leds() {
+            LED_UPDATES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
     }
     /// *stub* Power: ends the test with a panic it can catch.
     pub mod power {

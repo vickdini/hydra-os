@@ -24,7 +24,11 @@
 //!   blocks, data in that endpoint's window), with `args[3]` naming the USB disk (0, 1,
 //!   ...); `MSG_BLOCK_LIST` describes the disks present (see the protocol).
 //!
-//! Limits: keyboard LEDs are not driven; keys do not auto-repeat in the Hydra console
+//! Keyboard lights (wave 12, CK): the kernel's state comes with each `MSG_INPUT_READ`
+//! (`args[0]`, [`INPUT_READ_LEDS`]); every boot keyboard whose lights show something else
+//! gets the 1-byte output report in a HID `SET_REPORT` ([`Xhci::set_leds`]).
+//!
+//! Limits: keys do not auto-repeat in the Hydra console
 //! (desktops repeat keys themselves); USB Attached SCSI (UAS) is not used (UAS disks also
 //! offer Bulk-Only Transport, which is); LUN 0 only.
 
@@ -40,7 +44,7 @@ mod storage;
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
 
-use hydra_rt::protocol::{ENDPOINT_INPUT_DEV, ENDPOINT_USB_DISK, MSG_BLOCK_REPLY, MSG_INPUT_READ, MSG_INPUT_REPLY};
+use hydra_rt::protocol::{ENDPOINT_INPUT_DEV, ENDPOINT_USB_DISK, INPUT_READ_LEDS, MSG_BLOCK_REPLY, MSG_INPUT_READ, MSG_INPUT_REPLY};
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
 
 hydra_rt::entry!(main);
@@ -129,6 +133,8 @@ const REPORT_BUF: usize = 512;
 const MAX_DEVICES: usize = 32;
 
 const PAGE: usize = 4096;
+/// wave12 CK: how long a keyboard has to take its lights (SET_REPORT, in an input request).
+const SET_REPORT_MS: u64 = 150;
 
 /// A time limit in milliseconds, measured with the 100 Hz uptime clock.
 struct Deadline(u64);
@@ -251,6 +257,14 @@ struct HidIf {
     layout: Option<hid::Layout>,
     prev_keys: [u8; 8],
     failed: bool,
+    /// wave12 CK: the interface number (a keyboard's `SET_REPORT` names it).
+    iface: u8,
+    /// wave12 CK: the lights last sent to this keyboard (`None`: nothing yet, so a keyboard
+    /// plugged in, or a restarted driver, gets the current state).
+    leds_sent: Option<u8>,
+    /// wave12 CK: media keys (the consumer page) in this interface's reports, and those down.
+    consumer: Option<hid::Consumer>,
+    prev_consumer: Vec<u16>,
 }
 
 /// A device in a slot.
@@ -620,6 +634,13 @@ impl Xhci {
     /// A control transfer on device `di`'s default endpoint; returns the bytes moved. The
     /// data is in the device's control buffer.
     fn control(&mut self, di: usize, req_type: u8, req: u8, value: u16, index: u16, len: u16) -> Result<usize, &'static str> {
+        self.control_ms(di, req_type, req, value, index, len, 2000)
+    }
+
+    /// [`Xhci::control`] with a deadline of `ms` milliseconds (wave12 CK: the keyboard
+    /// lights' SET_REPORT runs inside an input request and must not stall input for long).
+    #[allow(clippy::too_many_arguments)]
+    fn control_ms(&mut self, di: usize, req_type: u8, req: u8, value: u16, index: u16, len: u16, ms: u64) -> Result<usize, &'static str> {
         let setup = req_type as u64 | (req as u64) << 8 | (value as u64) << 16 | (index as u64) << 32 | (len as u64) << 48;
         let input = req_type & 0x80 != 0;
         let (slot, buf) = (self.devices[di].slot, self.devices[di].mem.phys + DEV_CTL_BUF as u64);
@@ -636,7 +657,7 @@ impl Xhci {
         let trb = ep0.push(0, 0, TRB_STATUS << 10 | TRB_IOC | (status_in as u32) << 16);
         self.xfer_done = None;
         self.ring_doorbell(slot, 1);
-        let d = Deadline::after_ms(2000);
+        let d = Deadline::after_ms(ms);
         let mut residual = 0;
         loop {
             self.drain_events();
@@ -962,6 +983,10 @@ impl Xhci {
                 layout: None,
                 prev_keys: [0; 8],
                 failed: false,
+                iface: f.number,
+                leds_sent: None,
+                consumer: None,
+                prev_consumer: Vec::new(),
             });
         }
         let ctrl = self.in_ctx(di, 0);
@@ -984,12 +1009,16 @@ impl Xhci {
                 let len = (f.report_desc_len as usize).clamp(1, PAGE);
                 match self.control(di, 0x81, 6, 0x2200, iface, len as u16) {
                     Ok(n) => {
-                        let layout = hid::parse(self.devices[di].mem.bytes(DEV_CTL_BUF, n));
-                        if layout.is_none() {
+                        let desc = self.devices[di].mem.bytes(DEV_CTL_BUF, n);
+                        let layout = hid::parse(desc);
+                        // wave12 CK: media keys (a keyboard's second interface, or a report ID)
+                        let consumer = hid::parse_consumer(desc);
+                        if layout.is_none() && consumer.is_none() {
                             println!("[usb-driver] {}: interface {}: not a pointer; ignored", self.loc(di), iface);
                             self.devices[di].hids[i].failed = true;
                         }
                         self.devices[di].hids[i].layout = layout;
+                        self.devices[di].hids[i].consumer = consumer;
                     }
                     Err(e) => {
                         println!("[usb-driver] {}: interface {}: no report descriptor: {}", self.loc(di), iface, e);
@@ -1007,6 +1036,7 @@ impl Xhci {
                     (HidKind::BootMouse, _) => "mouse",
                     (_, Some(l)) if l.absolute => "absolute pointer (tablet)",
                     (_, Some(_)) => "mouse (report protocol)",
+                    _ if h.consumer.is_some() => "media keys (consumer page)",
                     _ => "unsupported",
                 }
             );
@@ -1102,6 +1132,10 @@ impl Xhci {
             HidKind::Pointer => {
                 if let Some(rec) = h.layout.as_ref().and_then(|l| l.decode(report)) {
                     self.out.push(rec);
+                } else if let Some(cur) = h.consumer.as_ref().and_then(|c| c.pressed(report)) {
+                    // wave12 CK: media keys as the E0 codes of PS/2 laptop keyboards
+                    let prev = core::mem::replace(&mut self.devices[di].hids[hi].prev_consumer, cur.clone());
+                    hid::consumer_changes(&prev, &cur, |code| self.out.push([1, code, 0, 0, 0, 0, 0, 0]));
                 }
             }
             HidKind::HubStatus => {
@@ -1117,12 +1151,38 @@ impl Xhci {
         self.ring_doorbell(slot, dci);
     }
 
+    // wave12 CK begin
+    /// Sends the lights `leds` (Num 1, Caps 2, Scroll 4) to every boot keyboard whose last
+    /// report differs: HID `SET_REPORT` (class request 0x21/0x09, an output report, ID 0)
+    /// with the 1-byte boot report. A keyboard that refuses is not asked again until the
+    /// state changes.
+    fn set_leds(&mut self, leds: u8) {
+        for di in 0..self.devices.len() {
+            for hi in 0..self.devices[di].hids.len() {
+                let h = &self.devices[di].hids[hi];
+                if h.kind != HidKind::Keyboard || h.leds_sent == Some(leds) {
+                    continue;
+                }
+                let iface = h.iface as u16;
+                let report = hid::led_report(leds);
+                self.devices[di].mem.bytes_mut(DEV_CTL_BUF, 1)[0] = report;
+                let r = self.control_ms(di, hid::SET_REPORT_TYPE, hid::SET_REPORT, hid::SET_REPORT_OUTPUT, iface, 1, SET_REPORT_MS);
+                match r {
+                    Ok(_) => println!("[usb-driver] {}: interface {}: keyboard lights {:#04x} (SET_REPORT)", self.loc(di), iface, report),
+                    Err(e) => println!("[usb-driver] {}: interface {}: keyboard lights {:#04x}: {}", self.loc(di), iface, report, e),
+                }
+                self.devices[di].hids[hi].leds_sent = Some(leds);
+            }
+        }
+    }
+    // wave12 CK end
+
     /// Resets the endpoints whose transfers failed and queues their reports again.
     fn recover_failed(&mut self) {
         for di in 0..self.devices.len() {
             for hi in 0..self.devices[di].hids.len() {
                 let h = &self.devices[di].hids[hi];
-                if !h.failed || (h.kind == HidKind::Pointer && h.layout.is_none()) {
+                if !h.failed || (h.kind == HidKind::Pointer && h.layout.is_none() && h.consumer.is_none()) {
                     continue;
                 }
                 let dci = h.dci;
@@ -1357,6 +1417,10 @@ fn main(args: &[&str]) {
         let label = msg.label as u32;
         if label == MSG_INPUT_READ {
             hc.housekeeping();
+            // wave12 CK: the keyboard lights the kernel keeps
+            if msg.args[0] & INPUT_READ_LEDS != 0 {
+                hc.set_leds(msg.args[0] as u8 & 7);
+            }
             if let Some(irq) = hc.irq {
                 let _ = sys::irq_ack(irq);
             }

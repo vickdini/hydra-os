@@ -106,6 +106,8 @@ pub fn set_routing(on: bool) {
             wake();
         }
     });
+    // wave12 CK: the lights show the new screen owner's locks (as a VT switch on Linux)
+    crate::arch::keyboard::update_leds();
 }
 
 /// True while input goes to the session.
@@ -173,7 +175,7 @@ pub fn pending() -> bool {
 
 
 /// `SYS_LX_OBJ` operations [`LX_OBJ_INPUT_RING`] and [`LX_OBJ_INPUT_CTL`] of host `h`.
-pub fn obj_op(h: crate::ipc::protocol::SvcId, op: u64, a: u64, _b: u64, _c: u64) -> i64 {
+pub fn obj_op(h: crate::ipc::protocol::SvcId, op: u64, a: u64, b: u64, _c: u64) -> i64 {
     if crate::lx::svc::host_of(LXS_INPUT) != h {
         return EPERM;
     }
@@ -188,6 +190,12 @@ pub fn obj_op(h: crate::ipc::protocol::SvcId, op: u64, a: u64, _b: u64, _c: u64)
         }
         // `a` = 0: whether input is forwarded to the service (always since wave 10 10-C)
         LX_OBJ_INPUT_CTL if a == 0 => 1,
+        // wave12 CK: the keyboard lights (an EV_LED write; EVIOCGLED)
+        LX_OBJ_INPUT_CTL if a == crate::ipc::protocol::INPUT_CTL_SET_LEDS => {
+            crate::arch::keyboard::set_leds(b as u8);
+            0
+        }
+        LX_OBJ_INPUT_CTL if a == crate::ipc::protocol::INPUT_CTL_GET_LEDS => crate::arch::keyboard::leds() as i64,
         LX_OBJ_INPUT_CTL => EINVAL,
         _ => EINVAL,
     }

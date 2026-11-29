@@ -331,11 +331,30 @@ fn special_console_keys() {
     assert!(keyboard::TASK_DUMP_REQUESTED.load(Relaxed), "F12 asks for a task dump");
     let trace = &hydra_hosttests_t32::compat::linux::TRACE_SYSCALLS;
     let was = trace.load(Relaxed);
+    // wave12 CK: Ctrl+Scroll Lock toggles tracing (its release is no key either)
+    keyboard::handle_scancode(0x1D);
     keyboard::handle_scancode(0x46);
     keyboard::handle_scancode(0xC6);
-    assert_eq!(trace.load(Relaxed), !was, "Scroll Lock toggles tracing (release ignored)");
+    assert_eq!(trace.load(Relaxed), !was, "Ctrl+Scroll Lock toggles tracing (release ignored)");
     keyboard::handle_scancode(0x46);
+    keyboard::handle_scancode(0xC6);
+    keyboard::handle_scancode(0x9D);
     assert_eq!(trace.load(Relaxed), was);
+    let _ = stubs::take_calls();
+    // Plain Scroll Lock is a lock key: on the console it toggles the scrollback freeze, once
+    // per press (a PS/2 keyboard repeats the make code), and the light follows
+    let lock = &hydra_hosttests_t32::console::SCROLL_LOCK;
+    let before = lock.load(Relaxed);
+    for c in [0x46, 0x46, 0x46, 0xC6] {
+        keyboard::handle_scancode(c);
+    }
+    assert_eq!(lock.load(Relaxed), !before, "one toggle per press");
+    assert_eq!(trace.load(Relaxed), was, "tracing untouched");
+    assert_eq!(keyboard::shown_leds() & 4, if before { 0 } else { 4 }, "the Scroll Lock light shows the console's lock");
+    keyboard::handle_scancode(0x46);
+    keyboard::handle_scancode(0xC6);
+    assert_eq!(lock.load(Relaxed), before);
+    let _ = stubs::take_calls();
     // Ctrl+Alt+F2 with a hidden session: back to it
     stubs::answer("drm::session_hidden", 1);
     for c in [0x1D, 0x38, 0x3C] {
@@ -578,3 +597,86 @@ fn mouse_irq_with_vmmouse_reads_absolute_reports() {
     assert!(!vmmouse::active());
 }
 
+
+// wave12 CK: the keyboard lights on the PS/2 keyboard: 0xED, its ACK (taken in the
+// interrupt, never a key), the LED byte, its ACK; a missing controller costs nothing
+#[test]
+fn keyboard_lights_on_ps2() {
+    let _g = serial();
+    stubs::answer("evdev::routing", 1); // a desktop session shows: its lights
+    let s = ps2(0, false, true);
+    keyboard::set_leds(0); // (a known start)
+    for _ in 0..4 {
+        keyboard::on_keyboard_irq();
+    }
+    s.borrow_mut().log.clear();
+    keyboard::set_leds(2); // Caps Lock
+    assert_eq!(s.borrow().log, vec!["kbd 0xed"]);
+    keyboard::on_keyboard_irq(); // the ACK of 0xED: the LED byte goes next
+    assert_eq!(s.borrow().log, vec!["kbd 0xed", "kbd 0x4"]);
+    keyboard::on_keyboard_irq(); // its ACK: done
+    assert!(keyboard::read_key().is_none(), "the ACKs are no keys");
+    assert_eq!(keyboard::leds(), 2);
+    assert_eq!(keyboard::shown_leds(), 2);
+    // Scroll Lock written by the session is ignored; Num Lock is taken
+    s.borrow_mut().log.clear();
+    keyboard::set_leds(1 | 4);
+    keyboard::on_keyboard_irq();
+    keyboard::on_keyboard_irq();
+    assert_eq!(s.borrow().log, vec!["kbd 0xed", "kbd 0x2"], "Num Lock: PS/2 bit 0x02");
+    assert_eq!(keyboard::leds(), 1);
+    // The Scroll Lock key toggles the session's Scroll Lock and its light (PS/2 bit 0x01)
+    s.borrow_mut().log.clear();
+    keyboard::handle_scancode(0x46);
+    keyboard::handle_scancode(0xC6);
+    keyboard::on_keyboard_irq();
+    keyboard::on_keyboard_irq();
+    assert_eq!(keyboard::leds(), 1 | 4);
+    assert_eq!(s.borrow().log, vec!["kbd 0xed", "kbd 0x3"]);
+    let _ = stubs::take_calls();
+    keyboard::handle_scancode(0x46);
+    keyboard::handle_scancode(0xC6);
+    keyboard::on_keyboard_irq();
+    keyboard::on_keyboard_irq();
+    assert_eq!(keyboard::leds(), 1);
+    // No controller (the status port reads all ones): nothing written, nothing hangs
+    hw::clear_ports();
+    keyboard::set_leds(0);
+    assert!(hw::port_writes().is_empty());
+    keyboard::set_leds(2);
+    assert!(hw::port_writes().is_empty());
+    stubs::answer("evdev::routing", 0);
+    let _ = stubs::take_calls();
+}
+
+// wave12 CK (review): E0 46 is Ctrl+Break: neither the Scroll Lock key nor the tracing hot
+// key; Ctrl+Scroll Lock toggles tracing once per press, not on every repeat
+#[test]
+fn ctrl_break_and_scroll_lock_repeats() {
+    let _g = serial();
+    use std::sync::atomic::Ordering::Relaxed;
+    release_modifiers();
+    let trace = &hydra_hosttests_t32::compat::linux::TRACE_SYSCALLS;
+    let lock = &hydra_hosttests_t32::console::SCROLL_LOCK;
+    let (t0, l0) = (trace.load(Relaxed), lock.load(Relaxed));
+    keyboard::handle_scancode(0x1D);
+    for c in [0xE0, 0x46, 0xE0, 0xC6] {
+        keyboard::handle_scancode(c);
+    }
+    assert_eq!((trace.load(Relaxed), lock.load(Relaxed)), (t0, l0), "Ctrl+Break changes nothing");
+    // Ctrl+Scroll Lock held: the make code repeats; one toggle
+    for c in [0x46, 0x46, 0x46, 0x46] {
+        keyboard::handle_scancode(c);
+    }
+    keyboard::handle_scancode(0xC6);
+    keyboard::handle_scancode(0x9D);
+    assert_eq!(trace.load(Relaxed), !t0, "one toggle per press");
+    assert_eq!(lock.load(Relaxed), l0);
+    // back
+    keyboard::handle_scancode(0x1D);
+    keyboard::handle_scancode(0x46);
+    keyboard::handle_scancode(0xC6);
+    keyboard::handle_scancode(0x9D);
+    assert_eq!(trace.load(Relaxed), t0);
+    let _ = stubs::take_calls();
+}

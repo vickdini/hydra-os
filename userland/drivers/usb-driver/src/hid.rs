@@ -93,6 +93,18 @@ const SET1: [u16; 0x66] = [
 /// Shift, Alt, GUI, then the right ones.
 const MODIFIERS: [u16; 8] = [0x1D, 0x2A, 0x38, 0x15B, 0x11D, 0x36, 0x138, 0x15C];
 
+/// The set-1 code of keyboard-page usage `k` (0: none): [`SET1`], and (wave12 CK) the
+/// keyboard page's own volume keys (0x7F mute, 0x80 up, 0x81 down; QEMU's `usb-kbd` sends
+/// them so) as the E0 codes of PS/2 laptops.
+pub fn set1_of(k: u8) -> u16 {
+    match k {
+        0x7F => 0x120,
+        0x80 => 0x130,
+        0x81 => 0x12E,
+        _ => SET1.get(k as usize).copied().unwrap_or(0),
+    }
+}
+
 /// Emits the scancode bytes of one key press or release.
 fn emit_key(code: u16, release: bool, emit: &mut impl FnMut(u8)) {
     if code == 0 {
@@ -114,8 +126,8 @@ pub fn keyboard_changes(prev: &[u8; 8], cur: &[u8; 8], mut emit: impl FnMut(u8))
         }
     }
     for &k in &prev[2..8] {
-        if k >= 4 && (k as usize) < SET1.len() && !cur[2..8].contains(&k) {
-            emit_key(SET1[k as usize], true, &mut emit);
+        if k >= 4 && set1_of(k) != 0 && !cur[2..8].contains(&k) {
+            emit_key(set1_of(k), true, &mut emit);
         }
     }
     for (bit, &code) in MODIFIERS.iter().enumerate() {
@@ -125,11 +137,30 @@ pub fn keyboard_changes(prev: &[u8; 8], cur: &[u8; 8], mut emit: impl FnMut(u8))
         }
     }
     for &k in &cur[2..8] {
-        if k >= 4 && (k as usize) < SET1.len() && !prev[2..8].contains(&k) {
-            emit_key(SET1[k as usize], false, &mut emit);
+        if k >= 4 && set1_of(k) != 0 && !prev[2..8].contains(&k) {
+            emit_key(set1_of(k), false, &mut emit);
         }
     }
 }
+
+// wave12 CK begin
+/// `SET_REPORT`'s request type: host to device, class, interface.
+pub const SET_REPORT_TYPE: u8 = 0x21;
+/// The HID class request `SET_REPORT`.
+pub const SET_REPORT: u8 = 0x09;
+/// `SET_REPORT`'s value: report type 2 (output) in the high byte, report ID 0.
+pub const SET_REPORT_OUTPUT: u16 = 0x0200;
+
+/// The boot keyboard's output report for lights `leds` (Linux `EV_LED` order: Num Lock 1,
+/// Caps Lock 2, Scroll Lock 4; Compose and Kana, bits 3 and 4, stay off).
+pub fn led_report(leds: u8) -> u8 {
+    leds & 7
+}
+// wave12 CK end
+
+// wave12 CK: the most fields one Main item may declare (a descriptor's Report Count is
+// taken up to this; real devices use at most a few dozen)
+pub const MAX_REPORT_COUNT: u32 = 64;
 
 /// A value in a report: bit offset (after the report ID), size, logical range.
 #[derive(Clone, Copy)]
@@ -143,7 +174,7 @@ pub struct Field {
 impl Field {
     /// The field's value in `data` (sign-extended when the range is signed).
     fn get(&self, data: &[u8]) -> Option<i32> {
-        if self.size == 0 || self.size > 32 || (self.off + self.size).div_ceil(8) as usize > data.len() {
+        if self.size == 0 || self.size > 32 || self.off.saturating_add(self.size).div_ceil(8) as usize > data.len() {
             return None;
         }
         let mut v: u64 = 0;
@@ -278,7 +309,7 @@ pub fn parse(desc: &[u8]) -> Option<Layout> {
                     if !constant && variable {
                         fields.push((id, usage, Field { off: offsets[pos].1, size: g.size, min: g.min, max: g.max }, relative));
                     }
-                    offsets[pos].1 += g.size;
+                    offsets[pos].1 = offsets[pos].1.saturating_add(g.size);
                 }
                 usages.clear();
                 umin = None;
@@ -298,7 +329,7 @@ pub fn parse(desc: &[u8]) -> Option<Layout> {
                 g.id = raw as u8;
                 uses_ids = true;
             }
-            (1, 9) => g.count = raw,
+            (1, 9) => g.count = raw.min(MAX_REPORT_COUNT), // wave12 CK: a hostile count stays small
             (1, 10) => stack.push(g),
             (1, 11) => g = stack.pop().unwrap_or(g),
             // Local items
@@ -324,3 +355,195 @@ pub fn parse(desc: &[u8]) -> Option<Layout> {
         absolute: !rel,
     })
 }
+
+// wave12 CK begin: media keys (the HID consumer page)
+/// The set-1 code (`0xE0` prefixed) of a consumer-page usage, as PS/2 laptop keyboards send
+/// them, so USB and PS/2 media keys reach input-server alike (0: not mapped). Brightness has
+/// no standard set-1 code: `E0 6F`/`E0 70` are Hydra's (input-server maps them).
+pub fn consumer_set1(usage: u16) -> u8 {
+    match usage {
+        0xE9 => 0x30, // volume up
+        0xEA => 0x2E, // volume down
+        0xE2 => 0x20, // mute
+        0xCD => 0x22, // play/pause
+        0xB7 => 0x24, // stop
+        0xB5 => 0x19, // next track
+        0xB6 => 0x10, // previous track
+        0x6F => 0x70, // brightness up
+        0x70 => 0x6F, // brightness down
+        _ => 0,
+    }
+}
+
+/// One consumer-page input field.
+#[derive(Clone, Copy, Debug)]
+enum CField {
+    /// An array: `count` slots of `size` bits, each a usage index added to `umin` (0: none).
+    Array { off: u32, size: u32, count: u32, umin: u32, lmin: i32 },
+    /// One bit (or value) per usage: non-zero while the key is down.
+    Var { off: u32, size: u32, usage: u32 },
+}
+
+/// Where the consumer page's keys are in a device's reports.
+#[derive(Clone, Debug)]
+pub struct Consumer {
+    /// The report ID of each field (`None`: the device uses no IDs).
+    fields: Vec<(Option<u8>, CField)>,
+}
+
+/// Most consumer keys down at once that are followed.
+pub const CONSUMER_HELD: usize = 8;
+
+impl Consumer {
+    /// The consumer usages down in `report` (`None`: not a report with consumer fields).
+    pub fn pressed(&self, report: &[u8]) -> Option<Vec<u16>> {
+        let mut out = Vec::new();
+        let mut any = false;
+        for (id, f) in &self.fields {
+            let data = match id {
+                Some(id) if report.first() == Some(id) => &report[1..],
+                Some(_) => continue,
+                None => report,
+            };
+            any = true;
+            match *f {
+                CField::Array { off, size, count, umin, lmin } => {
+                    for i in 0..count {
+                        let fld = Field { off: off.saturating_add(i.saturating_mul(size)), size, min: 0, max: 0 };
+                        // (a value below the logical minimum, or usage 0: an empty slot)
+                        let v = fld.get(data).unwrap_or(0) as i64;
+                        if v >= lmin as i64 {
+                            let u = umin as i64 + v - lmin as i64;
+                            if u > 0 && u <= 0xFFFF {
+                                out.push(u as u16);
+                            }
+                        }
+                    }
+                }
+                CField::Var { off, size, usage } => {
+                    let fld = Field { off, size, min: 0, max: 0 };
+                    if fld.get(data).unwrap_or(0) != 0 {
+                        out.push(usage as u16);
+                    }
+                }
+            }
+        }
+        out.truncate(CONSUMER_HELD);
+        any.then_some(out)
+    }
+}
+
+/// Emits the set-1 bytes of the consumer keys that changed between `prev` and `cur`:
+/// releases first, then presses (unmapped usages: nothing).
+pub fn consumer_changes(prev: &[u16], cur: &[u16], mut emit: impl FnMut(u8)) {
+    for &u in prev {
+        let c = consumer_set1(u);
+        if c != 0 && !cur.contains(&u) {
+            emit(0xE0);
+            emit(c | 0x80);
+        }
+    }
+    for &u in cur {
+        let c = consumer_set1(u);
+        if c != 0 && !prev.contains(&u) {
+            emit(0xE0);
+            emit(c);
+        }
+    }
+}
+
+/// Reads a report descriptor for input fields on the consumer page (0x0C): arrays of usage
+/// indices (the usual media-key layout) and one-bit fields. `None` if there are none.
+pub fn parse_consumer(desc: &[u8]) -> Option<Consumer> {
+    let mut g = Globals::default();
+    let mut stack: Vec<Globals> = Vec::new();
+    let mut usages: Vec<u32> = Vec::new();
+    let (mut umin, mut umax) = (None::<u32>, None::<u32>);
+    let mut uses_ids = false;
+    let mut offsets: Vec<(u8, u32)> = Vec::new();
+    let mut fields: Vec<(u8, CField)> = Vec::new();
+    let mut at = 0;
+    while at < desc.len() {
+        let prefix = desc[at];
+        if prefix == 0xFE {
+            let len = *desc.get(at + 1)? as usize;
+            at += 3 + len;
+            continue;
+        }
+        let size = [0, 1, 2, 4][(prefix & 3) as usize];
+        if at + 1 + size > desc.len() {
+            break;
+        }
+        let raw = desc[at + 1..at + 1 + size].iter().rev().fold(0u32, |v, &b| v << 8 | b as u32);
+        let signed = match size {
+            1 => raw as u8 as i8 as i32,
+            2 => raw as u16 as i16 as i32,
+            _ => raw as i32,
+        };
+        let (ty, tag) = ((prefix >> 2) & 3, prefix >> 4);
+        at += 1 + size;
+        match (ty, tag) {
+            (0, 8) => {
+                let constant = raw & 1 != 0;
+                let variable = raw & 2 != 0;
+                let id = g.id;
+                let pos = match offsets.iter().position(|o| o.0 == id) {
+                    Some(p) => p,
+                    None => {
+                        offsets.push((id, 0));
+                        offsets.len() - 1
+                    }
+                };
+                let start = offsets[pos].1;
+                let page_of = |u: u32| if u >> 16 == 0 { g.page } else { u >> 16 };
+                if !constant && !variable {
+                    let lo = umin.or(usages.first().copied()).unwrap_or(0);
+                    if page_of(lo) == 0x0C && g.size > 0 && g.size <= 16 {
+                        fields.push((id, CField::Array { off: start, size: g.size, count: g.count, umin: lo & 0xFFFF, lmin: g.min }));
+                    }
+                } else if !constant {
+                    for i in 0..g.count {
+                        let usage = if let Some(lo) = umin {
+                            let u = lo + i;
+                            if umax.map_or(false, |hi| u > hi) { 0 } else { u }
+                        } else {
+                            usages.get(i as usize).or(usages.last()).copied().unwrap_or(0)
+                        };
+                        if page_of(usage) == 0x0C && usage & 0xFFFF != 0 {
+                            fields.push((id, CField::Var { off: start.saturating_add(i.saturating_mul(g.size)), size: g.size, usage: usage & 0xFFFF }));
+                        }
+                    }
+                }
+                offsets[pos].1 = offsets[pos].1.saturating_add(g.size.saturating_mul(g.count));
+                usages.clear();
+                umin = None;
+                umax = None;
+            }
+            (0, _) => {
+                usages.clear();
+                umin = None;
+                umax = None;
+            }
+            (1, 0) => g.page = raw,
+            (1, 1) => g.min = signed,
+            (1, 2) => g.max = if g.min >= 0 && size < 4 { raw as i32 } else { signed },
+            (1, 7) => g.size = raw,
+            (1, 8) => {
+                g.id = raw as u8;
+                uses_ids = true;
+            }
+            (1, 9) => g.count = raw.min(MAX_REPORT_COUNT), // wave12 CK: a hostile count stays small
+            (1, 10) => stack.push(g),
+            (1, 11) => g = stack.pop().unwrap_or(g),
+            (2, 0) => usages.push(raw),
+            (2, 1) => umin = Some(raw),
+            (2, 2) => umax = Some(raw),
+            _ => {}
+        }
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    Some(Consumer { fields: fields.into_iter().map(|(id, f)| (uses_ids.then_some(id), f)).collect() })
+}
+// wave12 CK end

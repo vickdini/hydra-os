@@ -363,22 +363,38 @@ impl Cache {
         let mut g = self.inner.lock();
         let g = &mut *g;
         self.changed();
-        let nodes: Vec<Node> = g.attrs.m.keys().chain(g.links.m.keys()).filter(|n| n.ino == ino).copied().collect();
-        for n in nodes {
-            g.attrs.m.remove(&n);
-            g.links.m.remove(&n);
-            g.acls.m.remove(&n);
-        }
-        g.acls.m.retain(|n, _| n.ino != ino);
+        // wave12 CK: the maps are keyed by object alone (`key`): direct removes, no scan of
+        // the attribute map (it holds tens of thousands of entries)
+        Self::forget_own(g, ino, self.cap());
         // Names that lead to it (it may be gone or replaced)
         g.names.retain(|_, e| !e.target.is_some_and(|t| t.ino == ino));
-        // Names in it (in whichever mount): their directory generation moves on
-        let dirs: alloc::collections::BTreeSet<Node> = g.names.keys().filter(|k| k.0.ino == ino).map(|k| k.0).collect();
-        let cap = self.cap();
-        for d in dirs {
-            Self::bump_dir(g, d, cap);
+    }
+
+    // wave12 CK begin
+    /// Forgets what the cache holds under object number `ino` because a new object was just
+    /// made with it: ZFS gives the number of a freed object out again, and what was cached
+    /// of the old one (its attributes, link target, ACL, the names in it) is not the new
+    /// one's. O(log n): the names that led to the old object went when its names were
+    /// removed (every removal forgets its directory's names). Fills in flight are dropped.
+    pub fn forget_new(&self, ino: u64) {
+        let mut g = self.inner.lock();
+        self.changed();
+        Self::forget_own(&mut g, ino, self.cap());
+    }
+
+    /// Removes object `ino`'s attributes, link target and ACL, and makes the names cached
+    /// in it (if it was a directory) stale.
+    fn forget_own(g: &mut Inner, ino: u64, cap: usize) {
+        let k = Node::new(0, ino);
+        g.attrs.m.remove(&k);
+        g.links.m.remove(&k);
+        g.acls.m.remove(&k);
+        // (names are keyed (directory, hash): a range of the map, no scan)
+        if g.names.range((k, 0)..=(k, u64::MAX)).next().is_some() {
+            Self::bump_dir(g, k, cap);
         }
     }
+    // wave12 CK end
 
     /// Forgets every name (negative entries too), keeping attributes and links.
     pub fn forget_names(&self) {
@@ -424,6 +440,22 @@ pub fn forget_attr(n: Node) {
 pub fn forget_link(n: Node) {
     CACHE.forget_link(n)
 }
+
+// wave12 CK begin
+/// Whether zfs-server request `op` makes a new object (its answer's value is the new
+/// object's number): a regular file (`open(O_CREAT)`, `O_TMPFILE`), a directory, a device
+/// node, FIFO or socket (`mknod`, a Unix socket's bind), a symbolic link.
+pub fn makes_object(op: u32) -> bool {
+    use crate::fs::fsproto::{FS_CREATE, FS_MKDIR, FS_MKNOD, FS_SYMLINK};
+    matches!(op, FS_CREATE | FS_MKDIR | FS_MKNOD | FS_SYMLINK)
+}
+
+/// [`Cache::forget_new`] on [`CACHE`]: object `ino` was just made (its number may be a
+/// freed object's).
+pub fn made(ino: u64) {
+    CACHE.forget_new(ino)
+}
+// wave12 CK end
 
 /// [`Cache::forget_all`] on [`CACHE`].
 pub fn forget_all() {

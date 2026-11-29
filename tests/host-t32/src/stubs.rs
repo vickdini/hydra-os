@@ -610,6 +610,13 @@ pub mod console {
     pub fn clear_scrollback() {
         rec!("console::clear_scrollback");
     }
+
+    // wave12 CK: the console's Scroll Lock (the keyboard's Scroll Lock key toggles it)
+    pub static SCROLL_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    pub fn toggle_scroll_lock() -> bool {
+        rec!("console::toggle_scroll_lock");
+        !SCROLL_LOCK.fetch_xor(true, core::sync::atomic::Ordering::Relaxed)
+    }
     /// The takeover's screen lines (wave11 GH): to the serial record.
     pub fn print_raw(s: &str) {
         serial_write(s);
