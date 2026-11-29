@@ -369,3 +369,17 @@ mod reap {
         assert!(descendants(&t, 20).is_empty());
     }
 }
+
+#[test]
+fn ev_clear_read_on_a_growing_file_fires_on_each_append() {
+    // tail -f: EVFILT_READ|EV_CLEAR on a file; data = size - offset, edge = size
+    let mut k = KqCore::new();
+    k.apply(&kev(3, filt::READ, ev::ADD | ev::CLEAR, 0, 0), &tgt_fd(5)).unwrap();
+    let f = |size: u64, off: u64| Probe { active: size > off, data: (size - off) as i64, edge: size, ..Default::default() };
+    assert_eq!(k.collect(8, 0, |_| f(26, 0))[0].data, 26);
+    assert!(k.collect(8, 0, |_| f(26, 26)).is_empty(), "read to the end");
+    // a shorter append than the first read: still an event
+    assert_eq!(k.collect(8, 0, |_| f(40, 26))[0].data, 14);
+    assert!(k.collect(8, 0, |_| f(40, 40)).is_empty());
+    assert_eq!(k.collect(8, 0, |_| f(45, 40))[0].data, 5);
+}
