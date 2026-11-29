@@ -715,3 +715,15 @@ fn unlock_for_freebsd() {
     t.unlock(i);
     assert!(t.open_slave(i, S, true, 0, &who(1, 1, 1), &no_group, &mut io).is_ok());
 }
+
+#[test]
+fn fingerprint_moves_only_with_kept_state() {
+    let mut io = FakeIo::default();
+    let mut t = pair(&mut io);
+    let a = t.pair_fingerprint();
+    assert_eq!(wr(&mut t, M, 1, b"x", &mut io), Ans::Now(1));
+    assert_eq!(t.pair_fingerprint(), a, "bytes in flight are not kept");
+    let mem = FakeMem::with(0x100, &0u32.to_le_bytes());
+    t.ioctl(S, ldisc::TIOCSCTTY, 0, &who(70, 71, 70), &mem, &mut io).unwrap();
+    assert_ne!(t.pair_fingerprint(), a, "a new session is");
+}

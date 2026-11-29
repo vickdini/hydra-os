@@ -195,6 +195,12 @@ fn kept_init() {
 
 /// Writes the records of the pairs that changed since the last call (after each call).
 fn save_kept() {
+    // (only when something kept changed: most calls are reads and writes)
+    static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let fp = TTYS.lock().pair_fingerprint();
+    if LAST.swap(fp, Ordering::AcqRel) == fp {
+        return;
+    }
     let recs = TTYS.lock().pair_records();
     let mut saved = SAVED.lock();
     let mut kept = KEPT.lock();

@@ -1050,6 +1050,37 @@ impl Ttys {
     /// session, foreground group) and its open ends (the master's slot, each slave's slot
     /// and hang-up count). Bytes waiting in either direction and waiting calls are not kept
     /// (a Transparent restart sends the waiting calls again).
+    /// A cheap fingerprint of everything [`Ttys::pair_records`] writes (FNV-1a over the
+    /// kept fields of every pair): the records are made again only when it changes.
+    pub fn pair_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        };
+        for p in self.pairs.values() {
+            let t = &p.tty.termios;
+            let (r, c) = p.tty.winsize.unwrap_or((u16::MAX, u16::MAX));
+            mix(p.index as u64 | (p.uid as u64) << 32);
+            mix(p.gid as u64 | (p.mode as u64) << 32);
+            mix(p.locked as u64 | (p.inst as u64) << 1 | (p.slave_opened as u64) << 2 | (r as u64) << 8 | (c as u64) << 24);
+            mix(p.hangups);
+            mix(p.tty.session);
+            mix(p.tty.fg_pgrp);
+            mix(t.iflag as u64 | (t.oflag as u64) << 32);
+            mix(t.cflag as u64 | (t.lflag as u64) << 32);
+            mix(t.line as u64 | u64::from_le_bytes(t.cc[0..8].try_into().unwrap()) << 8);
+            mix(u64::from_le_bytes(t.cc[8..16].try_into().unwrap()));
+            mix(t.cc[16] as u64 | (t.cc[17] as u64) << 8 | (t.cc[18] as u64) << 16);
+            mix(p.master.map_or(u64::MAX, |m| m as u64));
+            for s in &p.slaves {
+                mix(*s as u64 | self.slots.get(s).map_or(0, |x| x.gen) << 32);
+            }
+        }
+        mix(self.pairs.len() as u64);
+        h
+    }
+
     pub fn pair_records(&self) -> BTreeMap<u32, Vec<u8>> {
         let mut out = BTreeMap::new();
         for p in self.pairs.values() {
