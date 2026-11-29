@@ -110,6 +110,8 @@ pub mod usb_input;
 pub mod pci;
 /// PCID (tagged TLB entries) and the one helper that loads CR3.
 pub mod pcid;
+// wave12 CT: floating-point exceptions of programs (si_code)
+pub mod fpe;
 // wave11 GG begin
 /// The page attribute table: write-combining memory for the framebuffer.
 pub mod pat;

@@ -41,6 +41,10 @@
 
 pub mod abi;
 pub mod fbsd_calls;
+// wave12 CT begin: calls added after the kyua numbers (12-C)
+pub mod fbsd_ct;
+pub mod fbsd_ct_xlat;
+// wave12 CT end
 // wave12 GFN begin: kqueue, sockets, ioctl
 pub mod fbsd_fnx;
 pub mod fbsd_kq;

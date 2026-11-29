@@ -24,9 +24,9 @@
 //! trampoline (`sigcode`) first, which calls the handler and then `sigreturn(&sf_uc)`; the
 //! trampoline lives on one page mapped into every FreeBSD process at [`SIGCODE_ADDR`] (the
 //! "shared page"), next to `thr_new`'s thread start ([`super::abi::FREEBSD_THR_START`]). Not
-//! yet: the XSAVE extension (AVX upper halves are not saved across a handler), fault details
-//! in `siginfo` (`si_code` is `SI_USER`), delivery of a signal that became deliverable by
-//! `sigreturn`'s mask before the next system call or trap.
+//! yet: the XSAVE extension (AVX upper halves are not saved across a handler), delivery of a
+//! signal that became deliverable by `sigreturn`'s mask before the next system call or trap.
+//! (wave12 CT: `siginfo` carries the signal's origin: sender, code, value, fault address.)
 
 use super::fbsd_calls as c;
 use super::fbsd_xlat::{mask_from_freebsd, mask_to_freebsd, Mcontext, MC_LEN, UC_LEN, UC_MCONTEXT};
@@ -266,6 +266,13 @@ const fn entries() -> [u32; TABLE_LEN] {
         i += 1;
     }
     // wave12 GFN end
+    // wave12 CT begin: calls added after the kyua numbers (rows in fbsd_ct.rs, handlers 100..=119)
+    let mut i = 0;
+    while i < super::fbsd_ct::ROWS.len() {
+        e[super::fbsd_ct::ROWS[i].0 as usize] = super::fbsd_ct::ROWS[i].1;
+        i += 1;
+    }
+    // wave12 CT end
     e
 }
 
@@ -331,8 +338,6 @@ const SIGFRAME: usize = 976;
 const UC: usize = 16;
 /// Offset of `sf_si` in the frame.
 const SI: usize = 896;
-/// FreeBSD `si_code` for `kill`: `SI_USER`.
-const SI_USER: i32 = 0x10001;
 
 /// The `mcontext_t` state of user registers `r` (code segment `cs`).
 pub fn mcontext_of(r: &UserRegs, cs: u64, onstack: bool) -> Mcontext {
@@ -406,18 +411,26 @@ pub fn build_frame(regs: &mut UserRegs, fpu: &FpuState, sig: u32, act: &SigActio
     fx.copy_from_slice(&fpu.0[..512]);
     mcontext_of(regs, cs as u64, on_alt).pack(Some(&fx), &mut f[UC + UC_MCONTEXT..UC + UC_MCONTEXT + MC_LEN]);
     f[UC + super::fbsd_xlat::UC_STACK..UC + super::fbsd_xlat::UC_STACK + 24].copy_from_slice(&stack);
-    // siginfo: si_signo, si_errno, si_code, si_pid, si_uid
-    f[SI..SI + 4].copy_from_slice(&(fsig as i32).to_le_bytes());
-    f[SI + 8..SI + 12].copy_from_slice(&SI_USER.to_le_bytes());
+    // wave12 CT: siginfo from the signal's recorded origin (the sender, a timer's or a
+    // queue's value, a fault's address), translated (was: SI_USER only)
+    let (linfo, (err, trapno, cr2)) = crate::compat::linux::proc::take_siginfo(sig);
+    let si = super::fbsd_xlat::siginfo_to_fbsd(&linfo);
+    f[SI..SI + super::fbsd_xlat::FBSD_SIGINFO].copy_from_slice(&si);
+    let code = i32::from_le_bytes(si[8..12].try_into().unwrap());
+    let addr = u64::from_le_bytes(si[24..32].try_into().unwrap());
+    // mc_trapno (128, u32), mc_addr (136), mc_err (152): the fault's (trapno 0 otherwise)
+    let mc = UC + UC_MCONTEXT;
+    super::fbsd_xlat::mcontext_fault(&mut f[mc..mc + MC_LEN], trapno, if trapno == 14 { cr2 } else { addr }, err);
     if crate::compat::linux::vfs::copy_out(sfp, &f).is_err() {
         return false;
     }
     regs.rsp = sfp;
     regs.rip = SIGCODE_ADDR;
     regs.rdi = fsig as u64;
-    regs.rsi = if act.flags & LINUX_SA_SIGINFO != 0 { sfp + SI as u64 } else { SI_USER as u64 };
+    // (FreeBSD's sendsig: rsi = &sf_si or the code, rcx = the fault address)
+    regs.rsi = if act.flags & LINUX_SA_SIGINFO != 0 { sfp + SI as u64 } else { code as u32 as u64 };
     regs.rdx = sfp + UC as u64;
-    regs.rcx = 0;
+    regs.rcx = addr;
     regs.rflags &= !(0x100 | 0x400); // TF, DF
     true
 }

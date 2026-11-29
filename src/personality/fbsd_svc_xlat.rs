@@ -69,14 +69,20 @@ pub fn flock_to_linux(f: &[u8; 32]) -> Option<[u8; 32]> {
     Some(l)
 }
 
-/// A Linux `struct flock` (`F_GETLK`'s answer) as FreeBSD's; `l_sysid` from `orig`.
+/// A Linux `struct flock` (`F_GETLK`'s answer) as FreeBSD's; `l_sysid` from `orig`, or 0
+/// (a local lock) when the answer reports a lock (wave12 CT: kyua's flock tests 4 and 10
+/// read `l_sysid` of a found lock; the caller's value was garbage).
 pub fn flock_from_linux(l: &[u8; 32], orig: &[u8; 32]) -> [u8; 32] {
     let mut f = *orig;
     f[0..8].copy_from_slice(&l[8..16]);
     f[8..16].copy_from_slice(&l[16..24]);
     f[16..20].copy_from_slice(&l[24..28]);
-    f[20..22].copy_from_slice(&lock_type_to_fbsd(i16::from_le_bytes([l[0], l[1]])).to_le_bytes());
+    let ty = i16::from_le_bytes([l[0], l[1]]);
+    f[20..22].copy_from_slice(&lock_type_to_fbsd(ty).to_le_bytes());
     f[22..24].copy_from_slice(&l[2..4]);
+    if ty != 2 {
+        f[24..28].copy_from_slice(&0i32.to_le_bytes()); // wave12 CT
+    }
     f
 }
 

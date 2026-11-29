@@ -78,6 +78,12 @@ pub const TIOCSWINSZ: u64 = 0x5414;
 pub const FIONREAD: u64 = 0x541B;
 pub const TIOCNOTTY: u64 = 0x5422;
 pub const TIOCGSID: u64 = 0x5429;
+// wave12 CT begin: the line discipline number (FreeBSD's `stty` asks first and gave up)
+/// `TIOCGETD`: the line discipline (always `N_TTY` 0 here).
+pub const TIOCGETD: u64 = 0x5424;
+/// `TIOCSETD`: only `N_TTY` is accepted.
+pub const TIOCSETD: u64 = 0x5423;
+// wave12 CT end
 // termios2 variants carry the same 36 bytes plus input/output speeds (used by glibc)
 pub const TCGETS2: u64 = 0x802c_542a;
 pub const TCSETS2: u64 = 0x402c_542b;
@@ -481,6 +487,13 @@ pub fn ioctl(t: &mut Tty, request: u64, arg: u64, mem: &dyn Mem, default_size: (
         TIOCGSID => ok(mem.put(arg, &(t.session as i32).to_le_bytes())),
         TIOCSCTTY | TIOCNOTTY => 0,
         FIONREAD => ok(mem.put(arg, &(t.readable_bytes() as i32).to_le_bytes())),
+        // wave12 CT: one line discipline, N_TTY (FreeBSD's TTYDISC is 0 too)
+        TIOCGETD => ok(mem.put(arg, &0i32.to_le_bytes())),
+        TIOCSETD => match mem.get(arg, 4) {
+            Ok(b) if b[..4] == [0, 0, 0, 0] => 0,
+            Ok(_) => EINVAL,
+            Err(e) => e,
+        },
         _ => EINVAL,
     }
 }

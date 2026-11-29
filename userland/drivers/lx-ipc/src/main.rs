@@ -41,6 +41,7 @@ mod timeout;
 
 mod arena; // wave9 GX3
 mod eventfd;
+mod fbsdipc; // wave12 CT: FreeBSD System V control layouts
 #[path = "../../lx-net/src/fbsd.rs"]
 #[allow(dead_code)]
 mod fbsd; // wave12 GFN: FreeBSD socket layouts (one source with lx-net)

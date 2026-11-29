@@ -1356,6 +1356,29 @@ fn dispatch_exception(ctx: &mut ExceptionContext) {
                 }
             }
         }
+        // wave12 CT begin: an x87 (#MF) or SIMD (#XM) floating-point exception a program
+        // unmasked: SIGFPE, with the code of the exception it raised (these went to the
+        // "unhandled" branch below, which halted the machine). The x87 unit's pending
+        // exception is cleared in the saved state (as `fnclex`): otherwise the next x87
+        // instruction (the handler's own, or the program's after a handler that returns)
+        // faults again. `error_code` (always 0 for these vectors) carries the code to the
+        // signal's origin (`proc::fault_sender`), which keeps the context's `err` 0.
+        16 | 19 if (ctx.cs & 3) == 3 && crate::task::current_personality().is_posix() => {
+            let fpu = CURRENT_TRAP_FPU.load(Ordering::Acquire);
+            let (raised, masked) = if fpu.is_null() {
+                (0, 0)
+            } else {
+                let fx = unsafe { &mut (&mut (*fpu).0)[..32] };
+                let f = crate::arch::fpe::flags(ctx.vector, fx);
+                if ctx.vector == 16 {
+                    crate::arch::fpe::clear_x87_pending(fx);
+                }
+                f
+            };
+            ctx.error_code = crate::arch::fpe::si_code(raised, masked) as u32 as u64;
+            kill_or_signal(ctx, 8);
+        }
+        // wave12 CT end
         20..=31 | 48..=255 => {
             // Spurious or unhandled interrupt / trap - return cleanly
         }

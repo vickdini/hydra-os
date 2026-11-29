@@ -94,3 +94,37 @@ fn console_read_sent_again_only_when_tty_server_died() {
     assert!(!read_again(0, true, 0), "end of file: never again");
     assert!(!read_again(-11, true, 0), "EAGAIN is the caller's");
 }
+
+// wave12 CT: who has the console as controlling terminal (`/dev/tty` or ENXIO)
+#[test]
+fn console_ctty_rules() {
+    use hydra_hosttests_w8_t::lx::console::{console_is_ctty, ctty_note, ctty_request, CTTY_MAX};
+    // nothing attached (the desktop, the boot's services): as before, /dev/tty is the console
+    assert!(console_is_ctty(0, 0, &[]));
+    assert!(console_is_ctty(0, 77, &[]));
+    // hydra-shell gave the console to session 40: its processes have it
+    assert!(console_is_ctty(40, 40, &[]));
+    // a test kyua started after setsid (session 55): none (ENXIO)
+    assert!(!console_is_ctty(40, 55, &[]));
+    assert!(!console_is_ctty(40, 0, &[]));
+    // ... unless it took the console with TIOCSCTTY
+    let mut l = Vec::new();
+    ctty_note(&mut l, 55, true);
+    assert!(console_is_ctty(40, 55, &l));
+    ctty_note(&mut l, 55, false);
+    assert!(!console_is_ctty(40, 55, &l), "TIOCNOTTY gives it up");
+    // requests: Linux and FreeBSD numbers
+    assert_eq!(ctty_request(0x540E), Some(true));
+    assert_eq!(ctty_request(0x2000_7461), Some(true));
+    assert_eq!(ctty_request(0x5422), Some(false));
+    assert_eq!(ctty_request(0x2000_7471), Some(false));
+    assert_eq!(ctty_request(0x5401), None);
+    // bounded: the oldest goes
+    for s in 1..=(CTTY_MAX as u64 + 3) {
+        ctty_note(&mut l, s, true);
+    }
+    assert_eq!(l.len(), CTTY_MAX);
+    assert!(!l.contains(&1) && l.contains(&(CTTY_MAX as u64 + 3)));
+    ctty_note(&mut l, 0, true);
+    assert!(!l.contains(&0), "session 0 is never recorded");
+}

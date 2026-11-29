@@ -96,8 +96,9 @@ int main(void)
     sa.sa_sigaction = handler;
     sa.sa_flags = SA_SIGINFO;
     sigaction(SIGUSR2, &sa, NULL);
+    // raise() is thr_kill(self): FreeBSD's si_code is SI_LWP (12-C: frames carry the real code)
     raise(SIGUSR2);
-    CHECK("SIGUSR2 (31) handler with siginfo/ucontext", got_sig == SIGUSR2 && SIGUSR2 == 31 && got_code == SI_USER && got_rip != 0,
+    CHECK("SIGUSR2 (31) handler with siginfo/ucontext", got_sig == SIGUSR2 && SIGUSR2 == 31 && (got_code == SI_LWP || got_code == SI_USER) && got_rip != 0,
           "sig %d code %d rip %#lx", (int)got_sig, (int)got_code, got_rip);
 
     stack_t ss = { .ss_sp = malloc(65536), .ss_size = 65536, .ss_flags = 0 };

@@ -437,6 +437,8 @@ pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
         L_SYSARCH => ok(sysarch(a[0], a[1])),
         // wave12 GFS: the calls that go to the services (vfs-server, lx-proc) and the small ones
         150..=199 => super::fbsd_svc::local_call(id, f, a),
+        // wave12 CT: calls added after the kyua numbers (12-C)
+        100..=119 => super::fbsd_ct::local_call(id, f, a),
         // --- fixed answers ---
         L_ZERO => Ret::of(0),
         L_EPERM => Ret::of(EPERM),
@@ -758,8 +760,15 @@ fn sigaltstack(f: &SyscallFrame, ss: u64, oss: u64) -> Result<i64, i64> {
 
 /// `sigqueue(pid, signo, value)`: a Linux `siginfo_t` with `SI_QUEUE` and the value.
 fn sigqueue(f: &SyscallFrame, pid: u64, sig: u64, value: u64) -> Result<i64, i64> {
+    // wave12 CT: `__SIGQUEUE_TID` (0x80000000): `pid` is a thread of the caller's process
+    // (libthr's `pthread_sigqueue`): Linux `rt_tgsigqueueinfo`
+    let to_thread = sig & 0x8000_0000 != 0;
+    let sig = sig & 0x7fff_ffff;
     let s = sig_in(sig)?;
     if s == 0 {
+        if to_thread {
+            return Ok(lx(234, [lx(39, [0; 6]) as u64, pid, 0, 0, 0, 0]));
+        }
         return Ok(lx(62, [pid, 0, 0, 0, 0, 0]));
     }
     let (_, me) = crate::compat::linux::proc::current_ids();
@@ -771,6 +780,9 @@ fn sigqueue(f: &SyscallFrame, pid: u64, sig: u64, value: u64) -> Result<i64, i64
     b[24..32].copy_from_slice(&value.to_le_bytes());
     let p = scratch(f, 128);
     put(p, &b)?;
+    if to_thread {
+        return Ok(lx(297, [lx(39, [0; 6]) as u64, pid, s, p, 0, 0])); // wave12 CT
+    }
     Ok(lx(129, [pid, s, p, 0, 0, 0]))
 }
 

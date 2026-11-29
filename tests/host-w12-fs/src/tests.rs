@@ -521,7 +521,13 @@ fn flock_layout_round_trip() {
     assert_eq!(u64_at(&l, 16), 50);
     assert_eq!(u32_at(&l, 24), 1234);
     let back = x::flock_from_linux(&l, &f);
-    assert_eq!(back, f, "round trip (l_sysid kept)");
+    // wave12 CT: a found lock is a local one (l_sysid 0)
+    let mut want = f;
+    want[24..28].copy_from_slice(&0i32.to_le_bytes());
+    assert_eq!(back, want, "round trip (l_sysid 0 for a found lock)");
+    let mut unl = l;
+    unl[0..2].copy_from_slice(&2i16.to_le_bytes()); // F_UNLCK: no lock, the rest as passed
+    assert_eq!(&x::flock_from_linux(&unl, &f)[24..28], &7i32.to_le_bytes(), "l_sysid kept without a lock");
     assert_eq!(x::lock_type_to_linux(1), Some(0));
     assert_eq!(x::lock_type_to_linux(2), Some(2));
     assert_eq!(x::lock_type_to_linux(9), None);

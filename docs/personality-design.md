@@ -927,6 +927,95 @@ from 3.4, 3.5 and 4.3:
   in FN's rows until FS's file service answers them), `AT_BASE` = the load address for an
   object run without an interpreter (rtld run directly).
 
+### 4.10 As measured in 12-C (Group CT): kyua numbers per area, kill tests
+
+`scratch/kyua_area.sh NAME AREA...` (WSL, as root) boots one overlay VM, installs FreeBSD's
+`tests.txz` into `/freebsd`, runs `kyua test` on each area (a directory under `/usr/tests`,
+or `bin-rest` for `bin` without `sh`) and copies the per-test lines, the counts and
+`kyua report --verbose` of the failures to `scratch/kyua/NAME/` (helpers `kyua_in.sh`,
+`kyua_srv.py`). "Applicable" = passed + failed + broken (skipped tests left out).
+
+| Area | Before (stage 2, 72d1712) | After (12-C, w12-ct) | Run time after | Top failure causes left |
+|---|---|---|---|---|
+| lib/libc | 1,529 / 1,671 | 1,578 / 1,671 | 931 s | jails (`fortify_unistd`, `cpuset` jail cases: 15), SysV/`cpuset_getid`/`brk` missing (12), `O_SEARCH`/`O_EXEC` and `F_GETFL` on `/dev/null` (9) |
+| lib/libthr | 66 / 68 | 67 / 68 | 84 s | `sigmask_test:before_threads` |
+| sys/kqueue | 1 / 3, then **hung** (killed at 1,500 s) | 16 / 25 (one run); the final run hung in `proc1_test` again | 313 s | `NOTE_FORK`/`NOTE_EXEC`/`NOTE_CHILD` not reported (2; `proc1` times out), `NOTE_LINK` on ZFS directories (4), `kqueue_peek_signal`, `cponfork_notes`, libkqueue |
+| sys/fifo | 3 / 9 | 3 / 9 | 32 s | fifo `kevent`: `EVFILT_WRITE` data 65,536 not 16,384 and EOF states (4), `fchmod` on a fifo, `FIONREAD` on the write end |
+| sys/file | 0 / 15, then **hung** | 5 / 46 | 10 s | `O_PATH` details (`path_test`, 19), `kinfo_getfile` (`kern.proc.filedesc`, 9 `closefrom` cases), `fspacectl` (6) |
+| bin/sh | 222 / 225, then **hung** | 506 / 510 | 48 s | `/dev/stdin` missing in the FreeBSD root (no `/proc` there), `ktrace`, `mkstemp` EISDIR now and then (vfs-server attribute cache, Group CK) |
+| bin (without sh) | 210 / 251 | 210 / 251 | 172 s | `mount -t tmpfs` refused inside the Ubuntu root (22 `mv` cases), sparse files (`SEEK_HOLE`, 5 `cp`), `lchmod`/`chflags` (5), `pkill`/`pgrep` (5), `procctl(PROC_REAP_KILL)` (`timeout`, 2) |
+| lib/libutil | 14 / 15 | 14 / 15 | 1 s | `forkpty` fork failure errno |
+| lib/msun | **machine halted** (no result) | 446 / 446 | 9 s | - (it halted Hydra: `fenv_test` unmasks an exception; see below) |
+| usr.bin/grep | 58 / 58 | 58 / 58 | 9 s | - |
+| usr.bin/sed | 18 / 18 | 18 / 18 | 10 s | - |
+| usr.bin/tar | 30 / 72 | 71 / 72 | 26 s | `--mtime` option |
+| usr.bin/xargs | 22 / 22 | 22 / 22 | 2 s | - |
+| usr.bin/find | 3 / 3 (2 skipped) | 3 / 3 (2 skipped) | 1 s | - |
+
+**What the "hung" runs were:** a FreeBSD test run after `setsid` (kyua does that for every
+test) could still open `/dev/tty`, which was the console; `sh -i` (bin/sh's `int-cmd1`) then
+did job control on the console, took its foreground group and stopped itself, and
+everything else in the console session (kyua's own runner, the next areas) stopped on its
+next output. While hydra-shell has given the console to a session, `/dev/tty` is now
+`ENXIO` for a process that left that session with `setsid` and did not take the console back
+with `TIOCSCTTY` (`src/lx/console.rs`, `console_is_ctty`), as on Linux and FreeBSD; with
+nothing attached (the desktop's and the boot's services) it is the console as before; kyua's own per-test timeouts work again
+(`proc1_test` "timed out" after 300 s instead of a hang). `sys/file`'s hang was `flock_test`
+case 4 failing on `l_sysid` and leaving its paused child holding the test's output pipe.
+
+**Fixed in 12-C** (each with a host test in `tests/host-w12-ct`, or the crate of the file):
+
+- System V control calls `msgctl`/`shmctl`/`__semctl` (510-512; were `ENOSYS`): Linux's
+  calls with `pers` 2; lx-ipc converts `msqid_ds`/`shmid_ds`/`semid_ds`/`ipc_perm` and
+  `__semctl`'s command numbers and `union semun *` (`lx-ipc/src/fbsdipc.rs`): 20 libc cases.
+- `ktimer_create`/`_delete`/`_settime`/`_gettime`/`_getoverrun` (235-239): `struct sigevent`
+  and the clock id translated (`src/personality/fbsd_ct.rs`, `fbsd_ct_xlat.rs`): 9 cases.
+- **Signal frames carry the signal's origin** (`si_code`, sender, `si_value`, fault
+  address; was `SI_USER` only): `compat::linux::proc::take_siginfo` + FreeBSD's
+  `build_frame`; `rsi`/`rcx` for handlers without `SA_SIGINFO` as FreeBSD's `sendsig`.
+- `sendfile` (393; was `ENOSYS`): headers, the file from a private offset, trailers,
+  `*sbytes`; FreeBSD's errors for a non-socket, a datagram or an unconnected socket; and
+  `net.inet.ip.portrange.*` by name in lx-net: 20 cases.
+- `sigqueue` with `__SIGQUEUE_TID` (libthr's `pthread_sigqueue`): `rt_tgsigqueueinfo`.
+- `fcntl(F_GETLK)` answers `l_sysid` 0 for a found lock (`flock_test`).
+- tty-server answers `TIOCGETD`/`TIOCSETD` (every FreeBSD `stty` failed: "TIOCGETD:
+  Invalid argument").
+- lx-proc `vfs.conflist` (`getvfsbyname`): bsdtar asked for every file and failed
+  ("getvfsbyname failed"): `usr.bin/tar` 30 -> 71 of 72.
+- `nmount`/`unmount` (378, 22; were `EPERM`): `tmpfs` onto Linux `mount`; it still fails
+  inside the Ubuntu root, where Hydra refuses `mount(2)` (Linux's `mount` too).
+- `/dev/tty` without a controlling terminal: `ENXIO` (above; `TIOCSCTTY`/`TIOCNOTTY` on the
+  console are noted per session).
+- **An x87 (`#MF`) or SIMD (`#XM`) floating-point exception of a program halted the whole
+  machine** (both vectors went to the kernel's "unhandled exception" branch): any program
+  that unmasks one (`feenableexcept()`, then 1.0/0.0) stopped Hydra, Linux programs too;
+  `lib/msun`'s `fenv_test` did. Now `SIGFPE` with the `FPE_*` code from the status word or
+  `MXCSR` in Linux's order (`fpu__exception_code`; an x87 stack fault is `FPE_FLTSUB`)
+  (`src/arch/idt.rs`, `src/arch/fpe.rs`); FreeBSD's integer `FPE_*` codes, which are
+  swapped against Linux's, are translated in the frame. For `#MF` the x87 unit's pending
+  exception is cleared in the saved state (as `fnclex`), so a handler that uses the x87 or
+  returns does not fault again (Linux re-faults forever there; the faulting instruction's
+  destination is left as the hardware left it). A returning handler after `#XM` meets the
+  same instruction again, as on Linux. FreeBSD frames also carry `mc_trapno`, `mc_addr`,
+  `mc_err`, and `int3`'s `si_code` is FreeBSD's `TRAP_BRKPT`.
+
+**Kill tests** (`scratch/kt_run.sh NAME svc|fetch`; logs `scratch/kt1.log`, `kt3.log`):
+vfs_server, lx_proc, tty_server, lx_ipc and lx_net killed twice each, 6 s apart, while a
+FreeBSD `sh` loop (`ls -l`, a pipe, a counter), `top -b -s 1`, `tail -f` of a file a FreeBSD
+loop grows, `kqloop` (`tests/freebsd/kqloop.c`: a kqueue timer and pipe) and a FreeBSD `sh`
+loop with `stty` in a pseudo-terminal ran: every program kept going through every kill with
+no error (counters moved within 4 s of each kill); after the tty_server restarts the
+pseudo-terminal's slave is no longer a terminal (`stty`: "stdin isn't a terminal"; the
+loop itself goes on). FreeBSD `fetch` of a 300 MB file at 1 MiB/s from the host: lx_net
+killed twice during the download: `fetch` finished, full size, exit 0 (stage 2's EIO did not
+show); net_server killed: the download fails at once with "Connection reset by peer" (the TCP
+connection lives in net-server), a new `fetch` afterwards works.
+
+**fsx** (`tools/regression/fsx` built for FreeBSD; `scratch/fsx_run.sh`): 150 s each in
+`/tmp` of the FreeBSD root (ZFS), with mapped reads and writes (626,186 operations) and
+without (1,696,091): no failure. A tmpfs run was not possible (no `mount` inside the Ubuntu
+root).
+
 ### 5.1 The BSD calls
 
 [personality-macos-syscalls.md](personality-macos-syscalls.md) lists XNU's **455 live BSD
