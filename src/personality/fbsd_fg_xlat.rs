@@ -276,3 +276,48 @@ pub fn shown_name(path: Option<&[u8]>, name: Option<&[u8]>) -> Vec<u8> {
     v.truncate(249);
     v
 }
+
+/// `__specialfd` types (`sys/specialfd.h`).
+pub const SPECIALFD_EVENTFD: u64 = 1;
+/// `__specialfd`: an inotify descriptor (FreeBSD 15).
+pub const SPECIALFD_INOTIFY: u64 = 2;
+/// FreeBSD `EFD_SEMAPHORE`.
+pub const EFD_SEMAPHORE: u32 = 0x1;
+/// FreeBSD `EFD_NONBLOCK` (= `O_NONBLOCK`).
+pub const EFD_NONBLOCK: u32 = 0x4;
+/// FreeBSD `EFD_CLOEXEC` (= `O_CLOEXEC`).
+pub const EFD_CLOEXEC: u32 = 0x10_0000;
+
+/// What a `__specialfd(type, req, len)` call becomes: the Linux call and its arguments
+/// (`eventfd2(initval, flags)` or `inotify_init1(flags)`), from the request's bytes.
+/// FreeBSD's `struct specialfd_eventfd { u_int initval; int flags; }` and
+/// `struct specialfd_inotify { int flags; }`; `EINVAL` for a short request, an unknown type
+/// or unknown flags (FreeBSD's checks).
+pub fn specialfd(ty: u64, req: &[u8]) -> Result<(u64, [u64; 2]), i64> {
+    let word = |o: usize| -> Option<u32> { req.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) };
+    // Linux numbers: eventfd2 290, inotify_init1 294; EFD_/IN_ CLOEXEC 0x80000, NONBLOCK 0x800
+    let lflags = |f: u32| -> u64 { (if f & EFD_CLOEXEC != 0 { 0x80000 } else { 0 }) | (if f & EFD_NONBLOCK != 0 { 0x800 } else { 0 }) };
+    match ty {
+        SPECIALFD_EVENTFD => {
+            if req.len() != 8 {
+                return Err(EINVAL);
+            }
+            let (init, f) = (word(0).ok_or(EINVAL)?, word(4).ok_or(EINVAL)?);
+            if f & !(EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC) != 0 {
+                return Err(EINVAL);
+            }
+            Ok((290, [init as u64, lflags(f) | (f & EFD_SEMAPHORE) as u64]))
+        }
+        SPECIALFD_INOTIFY => {
+            if req.len() != 4 {
+                return Err(EINVAL);
+            }
+            let f = word(0).ok_or(EINVAL)?;
+            if f & !(EFD_NONBLOCK | EFD_CLOEXEC) != 0 {
+                return Err(EINVAL);
+            }
+            Ok((294, [lflags(f), 0]))
+        }
+        _ => Err(EINVAL),
+    }
+}

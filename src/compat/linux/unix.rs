@@ -27,10 +27,17 @@ pub fn server_call(dev: &Arc<dyn super::chardev::CharDevice>, num: u64, a: [u64;
     if a[2] < 2 || a[2] > 110 {
         return EINVAL;
     }
-    let b = match super::vfs::copy_in(a[1], a[2] as usize) {
+    let mut b = match super::vfs::copy_in(a[1], a[2] as usize) {
         Ok(b) => b,
         Err(e) => return e,
     };
+    // wave13 GFG: a FreeBSD caller's sockaddr_un starts with sun_len and a one-byte family
+    // (lx-ipc reads it the same way); the path's node is found here as for Linux (a path
+    // through a bind mount, e.g. the session's /run/user/UID bound into /freebsd, is the
+    // kernel's to walk), so FreeBSD programs reach KWin's and D-Bus's sockets
+    if crate::personality::lx_pers() == 2 {
+        fbsd_sockaddr(&mut b);
+    }
     if u16::from_le_bytes([b[0], b[1]]) as u32 != AF_UNIX || b.len() < 3 || b[2] == 0 {
         // (another family, autobind, an abstract name: the server decides)
         return crate::lx::call_obj(num, a, dev);
@@ -52,4 +59,13 @@ pub fn server_call(dev: &Arc<dyn super::chardev::CharDevice>, num: u64, a: [u64;
         super::vfs::unlink_socket_node(path);
     }
     r
+}
+
+/// wave13 GFG: FreeBSD's `sockaddr_un` (`sun_len`, `sun_family` bytes) in Linux's layout
+/// (`sa_family_t` 16 bits): the family byte moves to a 16-bit word; the path stays.
+pub fn fbsd_sockaddr(b: &mut [u8]) {
+    if b.len() >= 2 {
+        b[0] = b[1];
+        b[1] = 0;
+    }
 }

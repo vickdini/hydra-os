@@ -151,3 +151,18 @@ fn shown_names() {
     assert_eq!(gx::shown_name(Some(b"/x"), Some(b"memfd:y")), b"/x".to_vec());
     assert_eq!(gx::shown_name(None, Some(&[b'a'; 400])).len(), 249);
 }
+
+#[test]
+fn specialfd_requests() {
+    let ev = |init: u32, f: u32| [init.to_le_bytes(), f.to_le_bytes()].concat();
+    // eventfd(3, EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE) -> eventfd2(3, 0x80000|0x800|1)
+    assert_eq!(gx::specialfd(gx::SPECIALFD_EVENTFD, &ev(3, gx::EFD_CLOEXEC | gx::EFD_NONBLOCK | gx::EFD_SEMAPHORE)), Ok((290, [3, 0x80801])));
+    assert_eq!(gx::specialfd(gx::SPECIALFD_EVENTFD, &ev(0, 0)), Ok((290, [0, 0])));
+    assert_eq!(gx::specialfd(gx::SPECIALFD_EVENTFD, &ev(0, 0x8)), Err(EINVAL));
+    assert_eq!(gx::specialfd(gx::SPECIALFD_EVENTFD, &ev(0, 0)[..4]), Err(EINVAL));
+    // inotify_init1(IN_NONBLOCK) -> Linux inotify_init1(0x800)
+    assert_eq!(gx::specialfd(gx::SPECIALFD_INOTIFY, &gx::EFD_NONBLOCK.to_le_bytes()), Ok((294, [0x800, 0])));
+    assert_eq!(gx::specialfd(gx::SPECIALFD_INOTIFY, &gx::EFD_CLOEXEC.to_le_bytes()), Ok((294, [0x80000, 0])));
+    assert_eq!(gx::specialfd(gx::SPECIALFD_INOTIFY, &gx::EFD_SEMAPHORE.to_le_bytes()), Err(EINVAL));
+    assert_eq!(gx::specialfd(9, &ev(0, 0)), Err(EINVAL));
+}

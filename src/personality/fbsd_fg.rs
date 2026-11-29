@@ -11,6 +11,7 @@
 //! | `shm_open2(path, flags, mode, shmflags, name)` | a kernel memory file ([`MemFd`], the object Linux's `memfd_create` makes): `SHM_ANON` makes a new one; a path opens or makes a named one in [`NAMES`] |
 //! | `shm_unlink(path)` | removes the name |
 //! | `shm_rename(from, to, flags)` | renames, `SHM_RENAME_NOREPLACE`, `SHM_RENAME_EXCHANGE` |
+//! | `__specialfd(type, req, len)` | FreeBSD's `eventfd()` and `inotify_init1()`: Linux `eventfd2` (290) / `inotify_init1` (294) with the flags translated (glib's main loop, Mesa and libwayland's epoll-shim use eventfds) |
 //!
 //! **Why the kernel owns these objects** (decision 39 puts a layout in the service that
 //! owns the object): memory files are kernel objects on Hydra (Linux's `memfd_create` is
@@ -41,8 +42,12 @@ pub const L_FG_SHM_UNLINK: u16 = 241;
 /// Handler id: `shm_rename`.
 pub const L_FG_SHM_RENAME: u16 = 242;
 
+/// Handler id: `__specialfd`.
+pub const L_FG_SPECIALFD: u16 = 243;
+
 /// The rows (FreeBSD number, entry).
-pub const ROWS: [(u16, u32); 3] = [
+pub const ROWS: [(u16, u32); 4] = [
+    (577, local(L_FG_SPECIALFD, 0)),
     (571, local(L_FG_SHM_OPEN2, 0)),
     (483, local(L_FG_SHM_UNLINK, 0)),
     (572, local(L_FG_SHM_RENAME, 0)),
@@ -59,6 +64,7 @@ pub fn local_call(id: u16, _f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
             L_FG_SHM_OPEN2 => shm_open2(a),
             L_FG_SHM_UNLINK => shm_unlink(a[0]),
             L_FG_SHM_RENAME => shm_rename(a[0], a[1], a[2]),
+            L_FG_SPECIALFD => specialfd(a[0], a[1], a[2]),
             _ => Err(-38),
         }
         .unwrap_or_else(|e| e),
@@ -133,4 +139,13 @@ fn shm_rename(from: u64, to: u64, flags: u64) -> Result<i64, i64> {
     let who = who();
     NAMES.lock().rename(&from, &to, flags, who)?;
     Ok(0)
+}
+
+fn specialfd(ty: u64, req: u64, len: u64) -> Result<i64, i64> {
+    if len > 64 {
+        return Err(-22);
+    }
+    let b = crate::compat::linux::vfs::copy_in(req, len as usize).map_err(|_| -14i64)?;
+    let (nr, a) = gx::specialfd(ty, &b)?;
+    Ok(super::linux_call(nr, [a[0], a[1], 0, 0, 0, 0]))
 }

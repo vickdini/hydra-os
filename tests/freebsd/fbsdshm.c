@@ -78,9 +78,35 @@ static int recv_fd(int s)
     return fd;
 }
 
-int main(void)
+/* fbsdshm PATH: connect to a Linux program's socket at PATH (fbsdrun binds it into the
+ * FreeBSD root), with the SUN_LEN-style length FreeBSD programs pass (no NUL) */
+static int peer(const char *path)
+{
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    strncpy(sa.sun_path, path, sizeof sa.sun_path - 1);
+    sa.sun_len = SUN_LEN(&sa);
+    int r = connect(s, (struct sockaddr *)&sa, SUN_LEN(&sa));
+    check("connect through the bind (SUN_LEN, no NUL)", r == 0, "r %ld errno %ld", r, errno);
+    struct xucred xc;
+    socklen_t xl = sizeof xc;
+    memset(&xc, 0xff, sizeof xc);
+    r = getsockopt(s, SOL_LOCAL, LOCAL_PEERCRED, &xc, &xl);
+    check("LOCAL_PEERCRED of the Linux server", r == 0 && xc.cr_uid == geteuid(), "r %ld uid %ld", r, (long)xc.cr_uid);
+    char b[4] = { 0 };
+    r = write(s, "hello", 5) == 5 && read(s, b, 2) == 2 ? 0 : -1;
+    check("the Linux server saw our SO_PEERCRED", r == 0 && strcmp(b, "ok") == 0, "r %ld b0 %ld", r, b[0]);
+    printf("FBSDSHM-DONE fails=%d\n", fails);
+    return fails != 0;
+}
+
+int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1)
+        return peer(argv[1]);
     const size_t SZ = 65536;
 
     /* memfd_create: sealing allowed, ftruncate, mmap, fstat */
