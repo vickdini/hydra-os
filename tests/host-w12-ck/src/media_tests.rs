@@ -113,3 +113,23 @@ fn boot_keyboard_volume_usages() {
     crate::hid::keyboard_changes(&[0, 0, 0x80, 0, 0, 0, 0, 0], &[0; 8], |b| v.push(b));
     assert_eq!(v, vec![0xE0, 0x30, 0xE0, 0xB0]);
 }
+
+#[test]
+fn hostile_report_counts_and_sizes_stay_bounded() {
+    // Report Count 0xFFFFFFFF, Report Size 0xFFFFFFFF on the consumer page, variable and
+    // array items, then a normal one-bit field: parsing ends quickly with bounded lists and
+    // no overflow
+    let desc: &[u8] = &[
+        0x05, 0x0C, 0x15, 0x00, 0x25, 0x01, //
+        0x77, 0xFF, 0xFF, 0xFF, 0xFF, 0x97, 0xFF, 0xFF, 0xFF, 0xFF, 0x09, 0xE9, 0x81, 0x02, // variable
+        0x19, 0x00, 0x29, 0xFF, 0x81, 0x00, // array (size too large: skipped)
+        0x75, 0x01, 0x95, 0x01, 0x09, 0xEA, 0x81, 0x02,
+    ];
+    let c = parse_consumer(desc).expect("fields");
+    // At most MAX_REPORT_COUNT fields per item; decoding a short report finds nothing
+    assert_eq!(c.pressed(&[0xFF; 8]).map(|v| v.len() <= crate::hid::CONSUMER_HELD), Some(true));
+    // The pointer parser takes the same bounds
+    let ptr: &[u8] = &[0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x75, 0x08, 0x97, 0xFF, 0xFF, 0xFF, 0xFF, 0x81, 0x06];
+    let _ = crate::hid::parse(ptr);
+    assert_eq!(crate::hid::MAX_REPORT_COUNT, 64);
+}

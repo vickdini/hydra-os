@@ -648,3 +648,35 @@ fn keyboard_lights_on_ps2() {
     stubs::answer("evdev::routing", 0);
     let _ = stubs::take_calls();
 }
+
+// wave12 CK (review): E0 46 is Ctrl+Break: neither the Scroll Lock key nor the tracing hot
+// key; Ctrl+Scroll Lock toggles tracing once per press, not on every repeat
+#[test]
+fn ctrl_break_and_scroll_lock_repeats() {
+    let _g = serial();
+    use std::sync::atomic::Ordering::Relaxed;
+    release_modifiers();
+    let trace = &hydra_hosttests_t32::compat::linux::TRACE_SYSCALLS;
+    let lock = &hydra_hosttests_t32::console::SCROLL_LOCK;
+    let (t0, l0) = (trace.load(Relaxed), lock.load(Relaxed));
+    keyboard::handle_scancode(0x1D);
+    for c in [0xE0, 0x46, 0xE0, 0xC6] {
+        keyboard::handle_scancode(c);
+    }
+    assert_eq!((trace.load(Relaxed), lock.load(Relaxed)), (t0, l0), "Ctrl+Break changes nothing");
+    // Ctrl+Scroll Lock held: the make code repeats; one toggle
+    for c in [0x46, 0x46, 0x46, 0x46] {
+        keyboard::handle_scancode(c);
+    }
+    keyboard::handle_scancode(0xC6);
+    keyboard::handle_scancode(0x9D);
+    assert_eq!(trace.load(Relaxed), !t0, "one toggle per press");
+    assert_eq!(lock.load(Relaxed), l0);
+    // back
+    keyboard::handle_scancode(0x1D);
+    keyboard::handle_scancode(0x46);
+    keyboard::handle_scancode(0xC6);
+    keyboard::handle_scancode(0x9D);
+    assert_eq!(trace.load(Relaxed), t0);
+    let _ = stubs::take_calls();
+}

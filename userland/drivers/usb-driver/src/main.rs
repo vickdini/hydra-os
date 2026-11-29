@@ -133,6 +133,8 @@ const REPORT_BUF: usize = 512;
 const MAX_DEVICES: usize = 32;
 
 const PAGE: usize = 4096;
+/// wave12 CK: how long a keyboard has to take its lights (SET_REPORT, in an input request).
+const SET_REPORT_MS: u64 = 150;
 
 /// A time limit in milliseconds, measured with the 100 Hz uptime clock.
 struct Deadline(u64);
@@ -632,6 +634,13 @@ impl Xhci {
     /// A control transfer on device `di`'s default endpoint; returns the bytes moved. The
     /// data is in the device's control buffer.
     fn control(&mut self, di: usize, req_type: u8, req: u8, value: u16, index: u16, len: u16) -> Result<usize, &'static str> {
+        self.control_ms(di, req_type, req, value, index, len, 2000)
+    }
+
+    /// [`Xhci::control`] with a deadline of `ms` milliseconds (wave12 CK: the keyboard
+    /// lights' SET_REPORT runs inside an input request and must not stall input for long).
+    #[allow(clippy::too_many_arguments)]
+    fn control_ms(&mut self, di: usize, req_type: u8, req: u8, value: u16, index: u16, len: u16, ms: u64) -> Result<usize, &'static str> {
         let setup = req_type as u64 | (req as u64) << 8 | (value as u64) << 16 | (index as u64) << 32 | (len as u64) << 48;
         let input = req_type & 0x80 != 0;
         let (slot, buf) = (self.devices[di].slot, self.devices[di].mem.phys + DEV_CTL_BUF as u64);
@@ -648,7 +657,7 @@ impl Xhci {
         let trb = ep0.push(0, 0, TRB_STATUS << 10 | TRB_IOC | (status_in as u32) << 16);
         self.xfer_done = None;
         self.ring_doorbell(slot, 1);
-        let d = Deadline::after_ms(2000);
+        let d = Deadline::after_ms(ms);
         let mut residual = 0;
         loop {
             self.drain_events();
@@ -1157,7 +1166,7 @@ impl Xhci {
                 let iface = h.iface as u16;
                 let report = hid::led_report(leds);
                 self.devices[di].mem.bytes_mut(DEV_CTL_BUF, 1)[0] = report;
-                let r = self.control(di, hid::SET_REPORT_TYPE, hid::SET_REPORT, hid::SET_REPORT_OUTPUT, iface, 1);
+                let r = self.control_ms(di, hid::SET_REPORT_TYPE, hid::SET_REPORT, hid::SET_REPORT_OUTPUT, iface, 1, SET_REPORT_MS);
                 match r {
                     Ok(_) => println!("[usb-driver] {}: interface {}: keyboard lights {:#04x} (SET_REPORT)", self.loc(di), iface, report),
                     Err(e) => println!("[usb-driver] {}: interface {}: keyboard lights {:#04x}: {}", self.loc(di), iface, report, e),

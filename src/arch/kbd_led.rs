@@ -83,14 +83,58 @@ pub const SCROLL_MAKE: u8 = 0x46;
 /// See [`SCROLL_MAKE`].
 pub const SCROLL_BREAK: u8 = 0xC6;
 
-/// Scroll Lock byte `scancode` with the key `held` before: whether it toggles the lock now
-/// (once per press: a PS/2 keyboard repeats the make code while the key is held), and
-/// whether the key is held after it.
-pub fn scroll_key(scancode: u8, held: bool) -> (bool, bool) {
-    match scancode {
-        SCROLL_MAKE => (!held, true),
-        SCROLL_BREAK => (false, false),
-        _ => (false, held),
+/// The Scroll Lock key's state: held as the lock key, or held as Ctrl+Scroll Lock (the
+/// syscall-tracing hot key). One state for every keyboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrollKey {
+    /// Held as the lock key.
+    pub held: bool,
+    /// Held as the tracing hot key (its repeats and release are no keys).
+    pub trace: bool,
+}
+
+/// What a byte means for the Scroll Lock key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollAction {
+    /// Not the Scroll Lock key (another key, or `E0 46`, Ctrl+Break).
+    Other,
+    /// Ctrl+Scroll Lock pressed: toggle syscall tracing; the byte is no key.
+    Trace,
+    /// A repeat or the release of the tracing hot key: no key.
+    Swallow,
+    /// The lock key (passed on as a key).
+    Lock {
+        /// Its press toggles the lock now (once per press: a PS/2 keyboard repeats the make
+        /// code while the key is held).
+        toggle: bool,
+    },
+}
+
+impl ScrollKey {
+    /// Byte `b` (after an `0xE0` prefix: `after_e0`), with Ctrl held (`ctrl`).
+    pub fn step(&mut self, b: u8, after_e0: bool, ctrl: bool) -> ScrollAction {
+        if after_e0 || (b != SCROLL_MAKE && b != SCROLL_BREAK) {
+            return ScrollAction::Other;
+        }
+        if b == SCROLL_BREAK {
+            if core::mem::take(&mut self.trace) {
+                return ScrollAction::Swallow;
+            }
+            self.held = false;
+            return ScrollAction::Lock { toggle: false };
+        }
+        if self.trace {
+            return ScrollAction::Swallow;
+        }
+        if self.held {
+            return ScrollAction::Lock { toggle: false };
+        }
+        if ctrl {
+            self.trace = true;
+            return ScrollAction::Trace;
+        }
+        self.held = true;
+        ScrollAction::Lock { toggle: true }
     }
 }
 

@@ -158,6 +158,10 @@ pub fn led_report(leds: u8) -> u8 {
 }
 // wave12 CK end
 
+// wave12 CK: the most fields one Main item may declare (a descriptor's Report Count is
+// taken up to this; real devices use at most a few dozen)
+pub const MAX_REPORT_COUNT: u32 = 64;
+
 /// A value in a report: bit offset (after the report ID), size, logical range.
 #[derive(Clone, Copy)]
 pub struct Field {
@@ -170,7 +174,7 @@ pub struct Field {
 impl Field {
     /// The field's value in `data` (sign-extended when the range is signed).
     fn get(&self, data: &[u8]) -> Option<i32> {
-        if self.size == 0 || self.size > 32 || (self.off + self.size).div_ceil(8) as usize > data.len() {
+        if self.size == 0 || self.size > 32 || self.off.saturating_add(self.size).div_ceil(8) as usize > data.len() {
             return None;
         }
         let mut v: u64 = 0;
@@ -305,7 +309,7 @@ pub fn parse(desc: &[u8]) -> Option<Layout> {
                     if !constant && variable {
                         fields.push((id, usage, Field { off: offsets[pos].1, size: g.size, min: g.min, max: g.max }, relative));
                     }
-                    offsets[pos].1 += g.size;
+                    offsets[pos].1 = offsets[pos].1.saturating_add(g.size);
                 }
                 usages.clear();
                 umin = None;
@@ -325,7 +329,7 @@ pub fn parse(desc: &[u8]) -> Option<Layout> {
                 g.id = raw as u8;
                 uses_ids = true;
             }
-            (1, 9) => g.count = raw,
+            (1, 9) => g.count = raw.min(MAX_REPORT_COUNT), // wave12 CK: a hostile count stays small
             (1, 10) => stack.push(g),
             (1, 11) => g = stack.pop().unwrap_or(g),
             // Local items
@@ -405,7 +409,7 @@ impl Consumer {
             match *f {
                 CField::Array { off, size, count, umin, lmin } => {
                     for i in 0..count {
-                        let fld = Field { off: off + i * size, size, min: 0, max: 0 };
+                        let fld = Field { off: off.saturating_add(i.saturating_mul(size)), size, min: 0, max: 0 };
                         // (a value below the logical minimum, or usage 0: an empty slot)
                         let v = fld.get(data).unwrap_or(0) as i64;
                         if v >= lmin as i64 {
@@ -506,11 +510,11 @@ pub fn parse_consumer(desc: &[u8]) -> Option<Consumer> {
                             usages.get(i as usize).or(usages.last()).copied().unwrap_or(0)
                         };
                         if page_of(usage) == 0x0C && usage & 0xFFFF != 0 {
-                            fields.push((id, CField::Var { off: start + i * g.size, size: g.size, usage: usage & 0xFFFF }));
+                            fields.push((id, CField::Var { off: start.saturating_add(i.saturating_mul(g.size)), size: g.size, usage: usage & 0xFFFF }));
                         }
                     }
                 }
-                offsets[pos].1 += g.size * g.count;
+                offsets[pos].1 = offsets[pos].1.saturating_add(g.size.saturating_mul(g.count));
                 usages.clear();
                 umin = None;
                 umax = None;
@@ -528,7 +532,7 @@ pub fn parse_consumer(desc: &[u8]) -> Option<Consumer> {
                 g.id = raw as u8;
                 uses_ids = true;
             }
-            (1, 9) => g.count = raw,
+            (1, 9) => g.count = raw.min(MAX_REPORT_COUNT), // wave12 CK: a hostile count stays small
             (1, 10) => stack.push(g),
             (1, 11) => g = stack.pop().unwrap_or(g),
             (2, 0) => usages.push(raw),

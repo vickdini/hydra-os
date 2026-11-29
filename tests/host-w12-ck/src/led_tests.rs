@@ -205,19 +205,45 @@ fn the_screen_owner_decides_what_shows() {
 #[test]
 fn scroll_lock_toggles_once_per_press() {
     // press, typematic repeats, release, press again
-    let mut held = false;
+    let mut k = ScrollKey::default();
     let mut toggles = 0;
     for b in [SCROLL_MAKE, SCROLL_MAKE, SCROLL_MAKE, SCROLL_BREAK, SCROLL_MAKE, SCROLL_BREAK] {
-        let (t, h) = scroll_key(b, held);
-        held = h;
-        toggles += t as u32;
+        match k.step(b, false, false) {
+            ScrollAction::Lock { toggle } => toggles += toggle as u32,
+            other => panic!("{other:?}"),
+        }
     }
     assert_eq!(toggles, 2);
-    assert!(!held);
+    assert!(!k.held);
     // Other bytes change nothing
-    assert_eq!(scroll_key(0x1E, true), (false, true));
-    assert_eq!(scroll_key(0x3A, false), (false, false));
+    assert_eq!(k.step(0x1E, false, false), ScrollAction::Other);
+    assert_eq!(k.step(0x3A, false, true), ScrollAction::Other);
     // The Scroll Lock light is USB bit 0x04 and PS/2 bit 0x01
     assert_eq!(usb_report(LED_SCROLL), 0x04);
     assert_eq!(ps2_byte(LED_SCROLL), 0x01);
+}
+
+#[test]
+fn ctrl_scroll_lock_traces_once_per_press() {
+    let mut k = ScrollKey::default();
+    assert_eq!(k.step(SCROLL_MAKE, false, true), ScrollAction::Trace);
+    // typematic repeats of the hot key, even with Ctrl let go meanwhile: no key, no toggle
+    assert_eq!(k.step(SCROLL_MAKE, false, true), ScrollAction::Swallow);
+    assert_eq!(k.step(SCROLL_MAKE, false, false), ScrollAction::Swallow);
+    assert_eq!(k.step(SCROLL_BREAK, false, false), ScrollAction::Swallow);
+    // then plain Scroll Lock is the lock key again
+    assert_eq!(k.step(SCROLL_MAKE, false, false), ScrollAction::Lock { toggle: true });
+    // Ctrl pressed while the lock key is held: its repeats stay the lock key's
+    assert_eq!(k.step(SCROLL_MAKE, false, true), ScrollAction::Lock { toggle: false });
+    assert_eq!(k.step(SCROLL_BREAK, false, true), ScrollAction::Lock { toggle: false });
+}
+
+#[test]
+fn ctrl_break_is_not_scroll_lock() {
+    // Ctrl+Break sends E0 46 / E0 C6: neither the lock nor tracing
+    let mut k = ScrollKey::default();
+    assert_eq!(k.step(SCROLL_MAKE, true, true), ScrollAction::Other);
+    assert_eq!(k.step(SCROLL_MAKE, true, false), ScrollAction::Other);
+    assert_eq!(k.step(SCROLL_BREAK, true, false), ScrollAction::Other);
+    assert_eq!(k, ScrollKey::default());
 }

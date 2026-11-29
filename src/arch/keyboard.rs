@@ -302,8 +302,11 @@ pub fn on_keyboard_irq() {
 static SESSION_LEDS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 /// The lights last handed to the USB input task (0xFF: none yet).
 static USB_SHOWN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xFF);
-/// Scroll Lock is held (a PS/2 keyboard repeats the make code: one toggle per press).
-static SCROLL_HELD: AtomicBool = AtomicBool::new(false);
+/// The Scroll Lock key: held as the lock key or as the tracing hot key (a PS/2 keyboard
+/// repeats the make code: one action per press). Taken with interrupts off.
+static SCROLL_KEY: Mutex<super::kbd_led::ScrollKey> = Mutex::new(super::kbd_led::ScrollKey { held: false, trace: false });
+/// The last byte was an `0xE0` prefix (`E0 46` is Ctrl+Break, not Scroll Lock).
+static AFTER_E0: AtomicBool = AtomicBool::new(false);
 /// The PS/2 keyboard's LED exchange (taken with interrupts off: the keyboard interrupt
 /// takes it too).
 static PS2_LED: Mutex<super::kbd_led::Ps2Led> = Mutex::new(super::kbd_led::Ps2Led::new());
@@ -346,17 +349,19 @@ pub fn shown_leds() -> u8 {
 /// (answered in its interrupt), USB keyboards the boot report at the USB input task's next
 /// request (woken now). Safe in interrupt handlers (the log task prints the change).
 pub fn update_leds() {
-    let leds = shown_leds();
-    x86_64::instructions::interrupts::without_interrupts(|| {
+    // (the state is read and published under the lock: of two updates racing (an EV_LED
+    // write, the Scroll Lock key, a screen switch), the later one's reading is applied last)
+    let changed = x86_64::instructions::interrupts::without_interrupts(|| {
         let mut p = PS2_LED.lock();
+        let leds = shown_leds();
         if let Some(b) = p.request(leds, crate::arch::pit::ticks()) {
             if !ps2_write(b) {
                 p.give_up();
             }
         }
+        USB_SHOWN.swap(leds, Ordering::AcqRel) != leds
     });
-    let old = USB_SHOWN.swap(leds, Ordering::AcqRel);
-    if old != leds {
+    if changed {
         super::usb_input::leds_changed();
     }
     LED_LOG.wake_all();
@@ -416,15 +421,9 @@ pub fn set_leds(leds: u8) {
     update_leds();
 }
 
-/// The Scroll Lock key (make code `0x46`, break `0xC6`): one toggle per press of the screen
-/// owner's Scroll Lock (the session's light state, or the console's scrollback freeze).
-/// With interrupts off.
-fn scroll_lock_key(scancode: u8) {
-    let (toggle, held) = super::kbd_led::scroll_key(scancode, SCROLL_HELD.load(Ordering::Relaxed));
-    SCROLL_HELD.store(held, Ordering::Relaxed);
-    if !toggle {
-        return;
-    }
+/// Toggles the screen owner's Scroll Lock (the session's light state, or the console's
+/// scrollback freeze) and puts the lights up. With interrupts off.
+fn scroll_lock_toggle() {
     if crate::ipc::input::routing() {
         SESSION_LEDS.fetch_xor(super::kbd_led::LED_SCROLL, Ordering::AcqRel);
     } else {
@@ -433,9 +432,6 @@ fn scroll_lock_key(scancode: u8) {
     update_leds();
 }
 // wave12 CK end
-
-/// wave12 CK: the Scroll Lock press that toggled tracing (its release is not a key).
-static TRACE_KEY_HELD: AtomicBool = AtomicBool::new(false);
 
 /// Enter key presses since boot (wave8 GB).
 pub static ENTER_PRESSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -449,6 +445,8 @@ pub static ENTER_PRESSES: core::sync::atomic::AtomicU64 = core::sync::atomic::At
 ///
 /// * `scancode` - Set-1 scancode byte (0xE0 prefixes included).
 pub fn handle_scancode(scancode: u8) {
+    // wave12 CK: whether this byte follows an 0xE0 prefix
+    let after_e0 = AFTER_E0.swap(scancode == 0xE0, Ordering::Relaxed);
     // wave8 GB: Enter presses, whoever gets the key (the live stick's last shutdown step
     // waits for one: crate::arch::power)
     if scancode == 0x1C {
@@ -463,17 +461,20 @@ pub fn handle_scancode(scancode: u8) {
     // the keyboard; it was plain Scroll Lock before wave 12); plain Scroll Lock is a lock key
     // like Caps and Num Lock: it toggles the screen owner's Scroll Lock and its light, and
     // the session gets the key too
-    if scancode == 0x46 && CONSOLE_CTRL.load(core::sync::atomic::Ordering::Relaxed) {
-        let t = &crate::compat::linux::TRACE_SYSCALLS;
-        t.store(!t.load(core::sync::atomic::Ordering::Relaxed), core::sync::atomic::Ordering::Relaxed);
-        TRACE_KEY_HELD.store(true, core::sync::atomic::Ordering::Relaxed);
-        return;
-    }
-    if scancode == 0xC6 && TRACE_KEY_HELD.swap(false, core::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    if scancode == 0x46 || scancode == 0xC6 {
-        scroll_lock_key(scancode);
+    // (once per press, never after an E0 prefix: E0 46 is Ctrl+Break)
+    {
+        use super::kbd_led::ScrollAction;
+        let action = SCROLL_KEY.lock().step(scancode, after_e0, CONSOLE_CTRL.load(Ordering::Relaxed));
+        match action {
+            ScrollAction::Trace => {
+                let t = &crate::compat::linux::TRACE_SYSCALLS;
+                t.store(!t.load(Ordering::Relaxed), Ordering::Relaxed);
+                return;
+            }
+            ScrollAction::Swallow => return,
+            ScrollAction::Lock { toggle: true } => scroll_lock_toggle(),
+            ScrollAction::Lock { toggle: false } | ScrollAction::Other => {}
+        }
     }
     if crate::ipc::input::routing() {
         // A DRM session shows: the keyboard is an evdev device. Ctrl+Alt+F1 switches to
