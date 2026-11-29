@@ -74,7 +74,7 @@ fn e0_prefixed_keys() {
     for (m, k) in [(0x1C, 96), (0x1D, 97), (0x35, 98), (0x38, 100), (0x47, 102), (0x49, 104), (0x4B, 105), (0x4D, 106), (0x4F, 107), (0x50, 108), (0x51, 109), (0x52, 110), (0x53, 111), (0x5B, 125), (0x5C, 126), (0x5D, 127)] {
         assert_eq!(e0_keycode(m), k);
     }
-    assert_eq!(e0_keycode(0x10), 0);
+    assert_eq!(e0_keycode(0x11), 0); // (wave12 CK: 0x10 is Previous Song now)
     // Scancode 0 has no key
     assert!(feed(&mut t, &[sc(0x00)])[0].is_empty());
 }

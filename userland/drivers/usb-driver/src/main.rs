@@ -260,6 +260,9 @@ struct HidIf {
     /// wave12 CK: the lights last sent to this keyboard (`None`: nothing yet, so a keyboard
     /// plugged in, or a restarted driver, gets the current state).
     leds_sent: Option<u8>,
+    /// wave12 CK: media keys (the consumer page) in this interface's reports, and those down.
+    consumer: Option<hid::Consumer>,
+    prev_consumer: Vec<u16>,
 }
 
 /// A device in a slot.
@@ -973,6 +976,8 @@ impl Xhci {
                 failed: false,
                 iface: f.number,
                 leds_sent: None,
+                consumer: None,
+                prev_consumer: Vec::new(),
             });
         }
         let ctrl = self.in_ctx(di, 0);
@@ -995,12 +1000,16 @@ impl Xhci {
                 let len = (f.report_desc_len as usize).clamp(1, PAGE);
                 match self.control(di, 0x81, 6, 0x2200, iface, len as u16) {
                     Ok(n) => {
-                        let layout = hid::parse(self.devices[di].mem.bytes(DEV_CTL_BUF, n));
-                        if layout.is_none() {
+                        let desc = self.devices[di].mem.bytes(DEV_CTL_BUF, n);
+                        let layout = hid::parse(desc);
+                        // wave12 CK: media keys (a keyboard's second interface, or a report ID)
+                        let consumer = hid::parse_consumer(desc);
+                        if layout.is_none() && consumer.is_none() {
                             println!("[usb-driver] {}: interface {}: not a pointer; ignored", self.loc(di), iface);
                             self.devices[di].hids[i].failed = true;
                         }
                         self.devices[di].hids[i].layout = layout;
+                        self.devices[di].hids[i].consumer = consumer;
                     }
                     Err(e) => {
                         println!("[usb-driver] {}: interface {}: no report descriptor: {}", self.loc(di), iface, e);
@@ -1018,6 +1027,7 @@ impl Xhci {
                     (HidKind::BootMouse, _) => "mouse",
                     (_, Some(l)) if l.absolute => "absolute pointer (tablet)",
                     (_, Some(_)) => "mouse (report protocol)",
+                    _ if h.consumer.is_some() => "media keys (consumer page)",
                     _ => "unsupported",
                 }
             );
@@ -1113,6 +1123,10 @@ impl Xhci {
             HidKind::Pointer => {
                 if let Some(rec) = h.layout.as_ref().and_then(|l| l.decode(report)) {
                     self.out.push(rec);
+                } else if let Some(cur) = h.consumer.as_ref().and_then(|c| c.pressed(report)) {
+                    // wave12 CK: media keys as the E0 codes of PS/2 laptop keyboards
+                    let prev = core::mem::replace(&mut self.devices[di].hids[hi].prev_consumer, cur.clone());
+                    hid::consumer_changes(&prev, &cur, |code| self.out.push([1, code, 0, 0, 0, 0, 0, 0]));
                 }
             }
             HidKind::HubStatus => {
@@ -1159,7 +1173,7 @@ impl Xhci {
         for di in 0..self.devices.len() {
             for hi in 0..self.devices[di].hids.len() {
                 let h = &self.devices[di].hids[hi];
-                if !h.failed || (h.kind == HidKind::Pointer && h.layout.is_none()) {
+                if !h.failed || (h.kind == HidKind::Pointer && h.layout.is_none() && h.consumer.is_none()) {
                     continue;
                 }
                 let dci = h.dci;

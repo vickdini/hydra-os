@@ -60,3 +60,5 @@ pub mod ctx;
 mod cache_tests;
 #[cfg(test)]
 mod led_tests;
+#[cfg(test)]
+mod media_tests;

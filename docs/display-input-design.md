@@ -25,7 +25,7 @@ rewritten; the code map (section 1) and the measurements (section 2) are unchang
 - **What moves:** about 6,000 lines: `drm` (1,621), `evdev` (689), `snd` (2,137), `tty`
   (848) and `pty` (735). **What stays in the kernel:** the text console and its scrollback,
   the boot splash, the panic screen, the emergency prompt, the PS/2 and USB input interrupt
-  paths, the **hot keys** (Ctrl+Alt+F1/F2, F12, Scroll Lock), and who owns the screen and the
+  paths, the **hot keys** (Ctrl+Alt+F1/F2, F12, Ctrl+Scroll Lock), and who owns the screen and the
   keyboard. So the console still works when every service is stuck.
 - **Measured today** (KDE in a 2-CPU VM, section 2):
   - a busy desktop (Firefox, sound, pointer moving) makes about **730 device calls a second**
@@ -85,7 +85,7 @@ Lines are `wc -l` at 329aaf7 (comments included).
 |---|---|---|
 | The text console, scrollback, shadow framebuffer | `console.rs` (1,288), `video/console.rs` (868), `video/framebuffer.rs` (283), `video/font.rs` (239), `video/gop.rs` (153) | Boot messages, the emergency prompt and the panic screen must work with no user space at all. `release_display` lends the screen and keeps drawing into a shadow copy; `reclaim_display` and `panic_reclaim` take it back |
 | The boot splash | `video/splash.rs` (391) | Drawn from the timer interrupt until the desktop's first picture (`compositor_took`) |
-| PS/2 keyboard and mouse interrupts, QEMU's absolute pointer | `arch/keyboard.rs` (494), `arch/mouse.rs` (448), `arch/vmmouse.rs` (141) | Port I/O and IRQ 1/12. The keyboard handler also decides the **hot keys**: F12 (task dump), Scroll Lock (syscall trace), Ctrl+Alt+F1 (to the console) and Ctrl+Alt+F2 (back to the desktop). These must work when user space is stuck |
+| PS/2 keyboard and mouse interrupts, QEMU's absolute pointer | `arch/keyboard.rs` (494), `arch/mouse.rs` (448), `arch/vmmouse.rs` (141) | Port I/O and IRQ 1/12. The keyboard handler also decides the **hot keys**: F12 (task dump), Ctrl+Scroll Lock (syscall trace; wave 12: plain Scroll Lock is a lock key with its light), Ctrl+Alt+F1 (to the console) and Ctrl+Alt+F2 (back to the desktop). These must work when user space is stuck |
 | USB input | `arch/usb_input.rs` (85) | A kernel task that fetches HID records from the ring-3 `usb-driver` (queued IPC, at each controller interrupt) and feeds them to the same code as PS/2 |
 
 ### 1.2 What they need from the kernel, in short

@@ -99,6 +99,17 @@ pub fn e0_keycode(make: u8) -> u32 {
         0x5B => 125, // Left Meta
         0x5C => 126, // Right Meta
         0x5D => 127, // Menu
+        // wave12 CK: media keys (PS/2 laptops send these; usb-driver turns the USB
+        // consumer page into the same codes; E0 6F/70 are Hydra's for brightness)
+        0x20 => 113, // Mute
+        0x2E => 114, // Volume Down
+        0x30 => 115, // Volume Up
+        0x19 => 163, // Next Song
+        0x22 => 164, // Play/Pause
+        0x10 => 165, // Previous Song
+        0x24 => 166, // Stop CD
+        0x6F => 224, // Brightness Down
+        0x70 => 225, // Brightness Up
         _ => 0,
     }
 }
@@ -402,7 +413,7 @@ pub fn capabilities(dev: usize, ty: u16) -> Vec<u8> {
         (2, EV_KEY) | (1, EV_KEY) => [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE].iter().for_each(|&k| set_bit(&mut m, k as usize)),
         (2, EV_REL) => [REL_WHEEL, REL_WHEEL_HI_RES].iter().for_each(|&c| set_bit(&mut m, c as usize)),
         (2, EV_ABS) => [ABS_X, ABS_Y].iter().for_each(|&c| set_bit(&mut m, c as usize)),
-        (0, EV_KEY) => (1..=88).chain(96..=111).chain(125..=127).for_each(|k| set_bit(&mut m, k)),
+        (0, EV_KEY) => (1..=88).chain(96..=111).chain(113..=115).chain(125..=127).chain(163..=166).chain(224..=225).for_each(|k| set_bit(&mut m, k)), // (wave12 CK: media keys)
         (1, EV_REL) => [REL_X, REL_Y, REL_WHEEL, REL_WHEEL_HI_RES].iter().for_each(|&c| set_bit(&mut m, c as usize)),
         (0, EV_MSC) => set_bit(&mut m, MSC_SCAN as usize),
         (0, EV_LED) => (0..3).for_each(|l| set_bit(&mut m, l)),

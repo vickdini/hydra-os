@@ -105,6 +105,8 @@ impl Xhci {
             failed: false,
             iface: 0,
             leds_sent: None,
+            consumer: None,
+            prev_consumer: alloc::vec::Vec::new(),
         });
         self.in_ctx(di, 0).w32(4, 1 | 1 << dci);
         self.write_slot_ctx(di, self.max_dci(di));

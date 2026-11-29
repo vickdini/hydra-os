@@ -110,7 +110,8 @@ pub fn capabilities(dev: usize, ty: u16) -> Vec<u8> {
         (2, EV_REL) => [REL_WHEEL, REL_WHEEL_HI_RES].iter().for_each(|&c| set_bit(&mut m, c as usize)),
         (2, EV_ABS) => [ABS_X, ABS_Y].iter().for_each(|&c| set_bit(&mut m, c as usize)),
         (0, EV_KEY) => {
-            (1..=88).chain(96..=111).chain(125..=127).for_each(|k| set_bit(&mut m, k));
+            // (wave12 CK: media keys too, as input-server)
+            (1..=88).chain(96..=111).chain(113..=115).chain(125..=127).chain(163..=166).chain(224..=225).for_each(|k| set_bit(&mut m, k));
         }
         (1, EV_KEY) => [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE].iter().for_each(|&k| set_bit(&mut m, k as usize)),
         (1, EV_REL) => {
