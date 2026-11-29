@@ -65,6 +65,11 @@ pub const F_SEAL_SEAL: u32 = 1;
 /// `F_SEAL_SHRINK`.
 pub const F_SEAL_SHRINK: u32 = 2;
 
+/// At most this many named objects (`ENFILE` past it).
+pub const MAX_NAMES: usize = 4096;
+/// A new named object is refused (`ENOSPC`) while the named objects hold this many bytes.
+pub const MAX_NAMED_BYTES: usize = 1 << 30;
+
 /// `MAXPATHLEN`.
 pub const MAXPATHLEN: usize = 1024;
 
@@ -73,6 +78,7 @@ const ENOENT: i64 = -2;
 const EACCES: i64 = -13;
 const EEXIST: i64 = -17;
 const EINVAL: i64 = -22;
+const ENFILE: i64 = -23;
 const ENAMETOOLONG: i64 = -36;
 
 /// A checked `shm_open2` request.
@@ -96,6 +102,8 @@ pub struct OpenReq {
 
 /// Checks `shm_open2`'s flags (`path_ptr` only for `SHM_ANON`).
 pub fn check_open(path_ptr: u64, flags: u64, shmflags: u64) -> Result<OpenReq, i64> {
+    // (both are C ints: the register's upper half is not the caller's)
+    let (flags, shmflags) = (flags as u32 as u64, shmflags as u32 as u64);
     if flags & !(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC) != 0 {
         return Err(EINVAL);
     }
@@ -185,6 +193,16 @@ impl<T: Clone> Names<T> {
         self.map.len()
     }
 
+    /// Whether `path` names an object.
+    pub fn contains(&self, path: &[u8]) -> bool {
+        self.map.contains_key(path)
+    }
+
+    /// The named objects.
+    pub fn objects(&self) -> impl Iterator<Item = &T> {
+        self.map.values().map(|e| &e.obj)
+    }
+
     /// Opens (or makes, with `make`) the object called `path` for request `r`: the object
     /// and whether it was made now. `mode` and `umask` give a new object's bits.
     pub fn open(&mut self, path: &[u8], r: &OpenReq, mode: u32, umask: u32, who: Who, make: impl FnOnce() -> T) -> Result<(T, bool), i64> {
@@ -200,6 +218,9 @@ impl<T: Clone> Names<T> {
         }
         if !r.create {
             return Err(ENOENT);
+        }
+        if self.map.len() >= MAX_NAMES {
+            return Err(ENFILE);
         }
         let obj = make();
         let e = Entry { obj: obj.clone(), uid: who.euid, gid: who.egid, mode: mode & 0o777 & !umask };
@@ -219,6 +240,7 @@ impl<T: Clone> Names<T> {
 
     /// `shm_rename(from, to, flags)`.
     pub fn rename(&mut self, from: &[u8], to: &[u8], flags: u64, who: Who) -> Result<(), i64> {
+        let flags = flags as u32 as u64;
         if flags & !(SHM_RENAME_NOREPLACE | SHM_RENAME_EXCHANGE) != 0 || flags == SHM_RENAME_NOREPLACE | SHM_RENAME_EXCHANGE {
             return Err(EINVAL);
         }
@@ -245,6 +267,10 @@ impl<T: Clone> Names<T> {
                 self.map.insert(from.to_vec(), b);
                 return Ok(());
             }
+        }
+        // (FreeBSD: exchanging with a name that does not exist is ENOENT)
+        if flags & SHM_RENAME_EXCHANGE != 0 {
+            return Err(ENOENT);
         }
         let a = self.map.remove(from).unwrap();
         self.map.insert(to.to_vec(), a);
@@ -297,7 +323,7 @@ pub fn specialfd(ty: u64, req: &[u8]) -> Result<(u64, [u64; 2]), i64> {
     let word = |o: usize| -> Option<u32> { req.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) };
     // Linux numbers: eventfd2 290, inotify_init1 294; EFD_/IN_ CLOEXEC 0x80000, NONBLOCK 0x800
     let lflags = |f: u32| -> u64 { (if f & EFD_CLOEXEC != 0 { 0x80000 } else { 0 }) | (if f & EFD_NONBLOCK != 0 { 0x800 } else { 0 }) };
-    match ty {
+    match ty as u32 as u64 {
         SPECIALFD_EVENTFD => {
             if req.len() != 8 {
                 return Err(EINVAL);

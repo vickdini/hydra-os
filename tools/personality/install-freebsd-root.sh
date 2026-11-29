@@ -15,8 +15,9 @@
 # - Idempotent: a second run with the same tarball only checks it and refreshes the wrapper.
 #   A different tarball replaces the old root (unpacked beside it first, then swapped).
 # - Also installs /usr/local/bin/freebsd: `freebsd PROGRAM [ARGS]` runs a FreeBSD program in
-#   that root (as root; other users go through sudo, without a password: sudoers.d/hydra-freebsd),
-#   with the desktop session's sockets and variables (wave 13, Group FG).
+#   that root (root: chroot; other users: bubblewrap as themselves, with the desktop session's
+#   sockets, home and variables; wave 13, Group FG). It also clears every set-uid/set-gid bit in
+#   the root (on every run) and removes the first wave 13 try's sudoers rule.
 # - The last line is FREEBSD-ROOT-OK on success, FREEBSD-ROOT-FAILED: <why> otherwise.
 set -u
 SRC=${1:-/var/tmp/freebsd-root-15.1.tar.xz}
@@ -99,51 +100,47 @@ fi
 [ -e "$TARGET/dev/fd" ] || ln -s /proc/self/fd "$TARGET/dev/fd"
 
 mkdir -p /usr/local/bin
-# wave13 GFG: the wrapper also reaches the desktop session: the session's runtime directory
-# (/run/user/UID: wayland-0, the D-Bus session bus, PipeWire) and /tmp/.X11-unix are bound
-# into the FreeBSD root, in a private mount namespace per program (lx-ipc finds a Unix socket by its node, which a bind mount shows
-# unchanged, so KWin's socket is the same socket), and the session's variables are passed
-# to the program (sudo drops the environment). The sudoers rule below lets the desktop menu
-# start FreeBSD programs without a password; the root part trusts only sudo's SUDO_UID and
-# SUDO_GID (never a value from the caller) and binds only /run/user/SUDO_UID.
+# wave13 GFG: no set-user-id or set-group-id programs in the FreeBSD root. The root is
+# unpacked as root with the modes kept (su, login, passwd, ... are set-uid root, and FreeBSD's
+# root account has no password): a program run there as a user must not be able to become
+# root. Done on every run, so rerunning the installer cleans an installed root too (and
+# what `pkg install` added since).
+find "$TARGET" -xdev -type f -perm /6000 -exec chmod ug-s {} + 2>/dev/null
+echo "set-id bits left in $TARGET: $(find "$TARGET" -xdev -type f -perm /6000 2>/dev/null | wc -l)"
+# The mount points the wrapper binds onto, made here by root (never by the wrapper): a
+# directory a user made or replaced (or a symbolic link) is put right
+for d in "$TARGET/run" "$TARGET/home"; do
+    [ -L "$d" ] && rm -f "$d"
+    [ -d "$d" ] || mkdir "$d"
+    chown root:0 "$d"; chmod 755 "$d"
+done
+X="$TARGET/tmp/.X11-unix"
+if [ -L "$X" ] || { [ -e "$X" ] && [ "$(stat -c %u "$X")" != 0 ]; }; then rm -rf "$X"; fi
+[ -d "$X" ] || mkdir "$X"
+chown root:0 "$X"; chmod 1777 "$X"
+# The wave 13 (first try) password-less sudo rule is gone: nothing runs as root any more
+rm -f /etc/sudoers.d/hydra-freebsd /etc/sudoers.d/hydra-freebsd.new
+# wave13 GFG: the wrapper. Root (hydra-shell, the tests) gets a plain chroot. Any other user
+# never gets root: bubblewrap (as Flatpak uses it on Hydra) makes a user and mount namespace
+# as the caller, binds the FreeBSD root as / (nosuid; bubblewrap also sets no_new_privs, so
+# no set-id program could raise privileges either), and binds the caller's own session
+# directory /run/user/UID (Wayland's wayland-0, the D-Bus session bus, PipeWire),
+# /tmp/.X11-unix and the caller's home into it. lx-ipc finds a Unix socket by its node, which
+# a bind shows unchanged, so a FreeBSD client reaches KWin's own socket.
 cat > /usr/local/bin/freebsd <<'EOF'
 #!/bin/sh
 # Runs a FreeBSD program in the FreeBSD root (@TARGET@): freebsd PROGRAM [ARGS]
 # (installed by Hydra's install-freebsd-root.sh). A name without a slash is looked up in the
 # root's /bin, /usr/bin, /sbin, /usr/sbin, /usr/local/bin and /usr/local/sbin; no program
 # starts the root's /bin/sh.
-# chroot needs root: other users go through sudo (a sudoers rule allows this script without
-# a password), and the program then runs as the caller again (chroot --userspec with the
-# caller's user and group ids from sudo), never as root.
-# The desktop session: /run/user/UID and /tmp/.X11-unix are bind-mounted into the root (in a
-# mount namespace of the program's own: nothing stays mounted), and WAYLAND_DISPLAY, DISPLAY, DBUS_SESSION_BUS_ADDRESS, XDG_* and the
-# locale reach the program, so FreeBSD Wayland/X11 programs show on the desktop.
-PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# As root: chroot. As any other user: bubblewrap, as that user, with the desktop session
+# (/run/user/UID, /tmp/.X11-unix, the home directory, and the session's variables:
+# WAYLAND_DISPLAY, DISPLAY, DBUS_SESSION_BUS_ADDRESS, XDG_*, QT_*, the locale), so FreeBSD
+# Wayland/X11 programs show on the desktop. Nothing here runs with more rights than the
+# caller has.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 R=@TARGET@
-KEEP="WAYLAND_DISPLAY DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_RUNTIME_DIR QT_QPA_PLATFORM QT_SCALE_FACTOR QT_DEBUG_PLUGINS QT_LOGGING_RULES LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE EGL_PLATFORM EGL_LOG_LEVEL LIBGL_DEBUG WAYLAND_DEBUG LANG LC_ALL TERM COLORTERM"
-if [ "$(id -u)" != 0 ]; then
-    for v in $KEEP; do
-        eval "x=\${$v-}"
-        [ -n "$x" ] && set -- "--env=$v=$x" "$@"
-    done
-    exec sudo /usr/local/bin/freebsd "$@"
-fi
-# --- as root from here ---
-U=0; G=0
-case "${SUDO_UID-}" in ''|0|*[!0-9]*) ;; *) U=$SUDO_UID; G=${SUDO_GID:-$SUDO_UID} ;; esac
-case "$G" in *[!0-9]*) G=$U ;; esac
-ENVS=""
-n=0
-for a in "$@"; do
-    case "$a" in
-    --env=*=*)
-        kv=${a#--env=}; k=${kv%%=*}
-        case " $KEEP " in *" $k "*) n=$((n + 1)); eval "E_$n=\$kv"; ENVS="$ENVS $n" ;; esac
-        shift ;;
-    *) break ;;
-    esac
-done
 [ $# -gt 0 ] || set -- /bin/sh
 case "$1" in
 */*) ;;
@@ -151,70 +148,39 @@ case "$1" in
        if [ -x "$R$d/$1" ]; then p="$d/$1"; shift; set -- "$p" "$@"; break; fi
    done ;;
 esac
-# The session's runtime directory: the caller's /run/user/UID (root: XDG_RUNTIME_DIR if it
-# is a /run/user/N directory)
-RUN=""
-if [ "$U" != 0 ]; then
-    RUN=/run/user/$U
-elif [ -n "${XDG_RUNTIME_DIR-}" ]; then
-    case "$XDG_RUNTIME_DIR" in /run/user/[0-9]*) case "${XDG_RUNTIME_DIR#/run/user/}" in *[!0-9]*) ;; *) RUN=$XDG_RUNTIME_DIR ;; esac ;; esac
+U=$(id -u)
+if [ "$U" = 0 ]; then exec chroot "$R" "$@"; fi
+if [ ! -x /usr/bin/bwrap ]; then
+    echo "freebsd: needs bubblewrap (/usr/bin/bwrap) to run as a user" >&2
+    exit 126
 fi
-BR=""; BX=""
-if [ -n "$RUN" ] && [ -d "$RUN" ] && [ ! -L "$RUN" ]; then
-    o=$(stat -c %u "$RUN")
-    if [ "$U" = 0 ] || [ "$o" = "$U" ]; then
-        [ -d "$R/run/user" ] || { mkdir -p "$R/run/user"; chmod 755 "$R/run" "$R/run/user"; }
-        [ -d "$R$RUN" ] || { mkdir "$R$RUN"; chown "$o" "$R$RUN"; chmod 700 "$R$RUN"; }
-        BR=$RUN
-    else
-        RUN=""
-    fi
-else
-    RUN=""
+G=$(id -g)
+KEEP="WAYLAND_DISPLAY DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP QT_QPA_PLATFORM QT_SCALE_FACTOR QT_DEBUG_PLUGINS QT_LOGGING_RULES LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE EGL_PLATFORM EGL_LOG_LEVEL LIBGL_DEBUG WAYLAND_DEBUG LANG LC_ALL TERM COLORTERM"
+# The program's environment (in front of the program, as env(1) arguments)
+for v in $KEEP; do
+    eval "x=\${$v-}"
+    [ -n "$x" ] && set -- "$v=$x" "$@"
+done
+N=$(id -un 2>/dev/null || echo "$U")
+H=${HOME:-/tmp}
+B=""
+RUN=/run/user/$U
+if [ -d "$RUN" ] && [ ! -L "$RUN" ] && [ "$(stat -c %u "$RUN")" = "$U" ]; then
+    set -- "XDG_RUNTIME_DIR=$RUN" "$@"
+    B="--tmpfs /run --bind $RUN $RUN"
 fi
-if [ -d /tmp/.X11-unix ] && [ ! -L /tmp/.X11-unix ]; then
-    [ -d "$R/tmp/.X11-unix" ] || { mkdir "$R/tmp/.X11-unix"; chmod 1777 "$R/tmp/.X11-unix"; }
-    BX=1
-fi
-SPEC=0
-if [ "$U" != 0 ] || [ -n "$ENVS" ]; then
-    # The program's environment: the kept session variables, a home inside the FreeBSD root
-    H=$(getent passwd "$U" | cut -d: -f6)
-    N=$(getent passwd "$U" | cut -d: -f1)
-    [ -n "$H" ] || H=/tmp
-    case "$H" in /*) ;; *) H=/tmp ;; esac
-    if [ "$U" != 0 ] && [ ! -d "$R$H" ]; then
-        mkdir -p "$R$H" && chown "$U:$G" "$R$H" && chmod 700 "$R$H"
-    fi
-    for i in $ENVS; do eval "set -- \"\$E_$i\" \"\$@\""; done
-    set -- /usr/bin/env -i "HOME=$H" "USER=${N:-$U}" "LOGNAME=${N:-$U}" "PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin" ${RUN:+"XDG_RUNTIME_DIR=$RUN"} "$@"
-    [ "$U" = 0 ] || SPEC="$U:$G"
-fi
-# The binds live in a mount namespace of this program's own (the system's mount table is
-# fixed: Hydra refuses binds in the initial namespace), so nothing stays mounted afterwards
-if [ -n "$BR$BX" ] && command -v unshare >/dev/null 2>&1; then
-    exec unshare --mount --propagation private -- /bin/sh -c '
-        R=$1; B=$2; X=$3; S=$4; shift 4
-        if [ -n "$B" ]; then mount --bind "$B" "$R$B" || echo "freebsd: cannot bind $B" >&2; fi
-        if [ -n "$X" ]; then mount --bind /tmp/.X11-unix "$R/tmp/.X11-unix" || echo "freebsd: cannot bind /tmp/.X11-unix" >&2; fi
-        [ "$S" = 0 ] && exec chroot "$R" "$@"
-        exec chroot --userspec="$S" "$R" "$@"' freebsd "$R" "$BR" "$BX" "$SPEC" "$@"
-fi
-[ "$SPEC" = 0 ] && exec chroot "$R" "$@"
-exec chroot --userspec="$SPEC" "$R" "$@"
+[ -d /tmp/.X11-unix ] && [ ! -L "$R/tmp/.X11-unix" ] && B="$B --bind /tmp/.X11-unix /tmp/.X11-unix"
+# The home directory: the caller's own, at its own path (under a fresh /home); else /tmp
+case "$H" in
+/home/*) if [ -d "$H" ] && [ ! -L "$R/home" ] && [ "$(stat -c %u "$H")" = "$U" ]; then B="$B --tmpfs /home --bind $H $H"; else H=/tmp; fi ;;
+*) H=/tmp ;;
+esac
+case "$B$H" in *[!A-Za-z0-9/._\ -]*) echo "freebsd: unexpected characters in a path" >&2; exit 126 ;; esac
+# shellcheck disable=SC2086
+exec /usr/bin/bwrap --unshare-user --uid "$U" --gid "$G" --dev-bind "$R" / $B --chdir / --die-with-parent \
+    -- /usr/bin/env -i "HOME=$H" "USER=$N" "LOGNAME=$N" "PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin" "$@"
 EOF
 sed -i "s#@TARGET@#$TARGET#g" /usr/local/bin/freebsd
 chmod 755 /usr/local/bin/freebsd
-# The desktop menu has no terminal for sudo's password: the wrapper itself may run as root
-# without one (it only ever runs the program as the caller)
-if [ -d /etc/sudoers.d ]; then
-    echo "ALL ALL=(root) NOPASSWD: /usr/local/bin/freebsd" > /etc/sudoers.d/hydra-freebsd.new
-    chmod 440 /etc/sudoers.d/hydra-freebsd.new
-    if command -v visudo >/dev/null 2>&1 && ! visudo -cf /etc/sudoers.d/hydra-freebsd.new >/dev/null 2>&1; then
-        rm -f /etc/sudoers.d/hydra-freebsd.new; echo "sudoers rule refused by visudo (not installed)"
-    else
-        mv /etc/sudoers.d/hydra-freebsd.new /etc/sudoers.d/hydra-freebsd
-    fi
-fi
 echo "FreeBSD root: $TARGET; wrapper /usr/local/bin/freebsd"
 echo FREEBSD-ROOT-OK

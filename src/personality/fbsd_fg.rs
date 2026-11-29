@@ -98,6 +98,10 @@ fn shm_open2(a: [u64; 6]) -> Result<i64, i64> {
         let umask = crate::task::with_current_fds_mut(|fds| fds.umask);
         let who = who();
         let mut names = NAMES.lock();
+        // (a cap on what names keep alive: new names wait until the others shrink or go)
+        if r.create && !names.contains(&path) && names.objects().map(|m| m.lock().size()).sum::<usize>() >= gx::MAX_NAMED_BYTES {
+            return Err(-28); // ENOSPC
+        }
         names.open(&path, &r, mode, umask, who, || {
             let shown = gx::shown_name(Some(&path), None);
             let m = MemFd::new(core::str::from_utf8(&shown).unwrap_or("shm"));

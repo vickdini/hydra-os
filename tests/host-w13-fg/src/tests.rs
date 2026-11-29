@@ -117,9 +117,14 @@ fn named_table_unlink_and_rename() {
     assert_eq!(t.rename(b"/a", b"/b", gx::SHM_RENAME_EXCHANGE, ME), Ok(()));
     assert_eq!(t.open(b"/a", &plain, 0, 0, ME, || 9), Ok((2, false)));
     assert_eq!(t.open(b"/b", &plain, 0, 0, ME, || 9), Ok((1, false)));
-    // exchange with a missing target is a rename
-    assert_eq!(t.rename(b"/a", b"/c", gx::SHM_RENAME_EXCHANGE, ME), Ok(()));
+    // exchange with a missing target is ENOENT (nothing moves); a plain rename moves
+    assert_eq!(t.rename(b"/a", b"/c", gx::SHM_RENAME_EXCHANGE, ME), Err(ENOENT));
+    assert_eq!(t.open(b"/a", &plain, 0, 0, ME, || 9), Ok((2, false)));
+    assert_eq!(t.rename(b"/a", b"/c", 0, ME), Ok(()));
     assert_eq!(t.open(b"/a", &plain, 0, 0, ME, || 9), Err(ENOENT));
+    // the flags are a C int: upper register bits are ignored
+    assert_eq!(t.rename(b"/c", b"/d", 0xffff_ffff_0000_0000, ME), Ok(()));
+    assert_eq!(t.rename(b"/d", b"/c", 0, ME), Ok(()));
     // a plain rename replaces the target (whose object is dropped)
     assert_eq!(t.rename(b"/b", b"/c", 0, ME), Ok(()));
     assert_eq!(t.open(b"/c", &plain, 0, 0, ME, || 9), Ok((1, false)));
@@ -190,4 +195,28 @@ fn drm_ioctl_commands_from_freebsd() {
     assert_eq!(command(0, 0x4010_640D), 0x4010_640D);
     assert_eq!(command(PERS_FREEBSD, 0x8010_640D), 0x4010_640D);
     assert_eq!(command(PERS_FREEBSD, 0x0000_6400), 0);
+}
+
+#[test]
+fn int_arguments_truncated() {
+    // garbage in the upper half of flags/shmflags (C ints) does not change the answer
+    let r = gx::check_open(gx::SHM_ANON, 0xdead_beef_0000_0000 | gx::O_RDWR, 0x1234_5678_0000_0000 | gx::SHM_ALLOW_SEALING).unwrap();
+    assert!(r.write && r.anon);
+    assert_eq!(r.seals, 0);
+    assert_eq!(gx::specialfd(0xffff_ffff_0000_0000 | gx::SPECIALFD_INOTIFY, &0u32.to_le_bytes()), Ok((294, [0, 0])));
+}
+
+#[test]
+fn named_table_is_capped() {
+    let mut t: gx::Names<u32> = gx::Names::new();
+    let create = req(0x1000, gx::O_RDWR | gx::O_CREAT, 0);
+    for i in 0..gx::MAX_NAMES {
+        let name = format!("/n{}", i);
+        assert_eq!(t.open(name.as_bytes(), &create, 0o600, 0, ME, || i as u32).map(|x| x.1), Ok(true));
+    }
+    assert_eq!(t.open(b"/one-more", &create, 0o600, 0, ME, || 0), Err(-23)); // ENFILE
+    // an existing name still opens
+    assert_eq!(t.open(b"/n7", &create, 0o600, 0, ME, || 0), Ok((7, false)));
+    assert!(t.contains(b"/n7") && !t.contains(b"/one-more"));
+    assert_eq!(t.objects().count(), gx::MAX_NAMES);
 }

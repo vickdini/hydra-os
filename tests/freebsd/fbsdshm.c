@@ -226,6 +226,15 @@ int main(int argc, char **argv)
     } else {
         check("named mmap", 0, "q1 %lx", (long)q1, 0);
     }
+    int ro = shm_open("/fg-test", O_RDONLY, 0);
+    void *w = ro >= 0 ? mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, ro, 0) : NULL;
+    check("O_RDONLY object: shared writable mmap refused (EACCES)", ro >= 0 && w == MAP_FAILED && errno == EACCES, "ro %ld errno %ld", ro, errno);
+    r = ro >= 0 ? ftruncate(ro, 4096) : 0;
+    check("O_RDONLY object: ftruncate refused", r == -1, "r %ld errno %ld", r, errno);
+    if (ro >= 0)
+        close(ro);
+    r = shm_rename("/fg-test", "/fg-none", SHM_RENAME_EXCHANGE);
+    check("shm_rename EXCHANGE with a missing target ENOENT", r == -1 && errno == ENOENT, "r %ld errno %ld", r, errno);
     pid_t c = fork();
     if (c == 0) {
         if (setgid(65534) || setuid(65534))
