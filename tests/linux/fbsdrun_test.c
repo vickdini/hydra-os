@@ -35,6 +35,7 @@
 #include <sys/stat.h>
 #include <sched.h>
 #include <sys/mount.h>
+#include <sys/sysmacros.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -376,6 +377,20 @@ int main(int argc, char **argv)
             waitpid(srv, &sst, 0);
         check("fbsdshm: a Linux socket through a bind mount (FreeBSD sockaddr_un, peer credentials both ways)", st == 0 && strstr(out, "FBSDSHM-DONE fails=0") && WIFEXITED(sst) && WEXITSTATUS(sst) == 0, st, out);
         unlink("/tmp/fgsock/s");
+
+        /* Hydra's DRM device with FreeBSD's ioctl encoding (display-server translates for
+         * FreeBSD callers): the node as the freebsd root install makes it */
+        mkdir(ROOT "/dev/dri", 0755);
+        struct stat ds;
+        if (stat("/dev/dri/card0", &ds) == 0 && stat(ROOT "/dev/dri/card0", &ds) != 0)
+            mknod(ROOT "/dev/dri/card0", S_IFCHR | 0660, makedev(226, 0));
+        if (stat(ROOT "/dev/dri/card0", &ds) == 0) {
+            char *dr[] = { "/tmp/fbsdshm", "drm", NULL };
+            st = run(dr, out, sizeof out, 60);
+            check("fbsdshm drm (card0 with FreeBSD ioctl numbers: VERSION, GET_CAP, dumb buffer)", st == 0 && strstr(out, "FBSDSHM-DONE fails=0"), st, out);
+        } else {
+            printf("SKIP fbsdshm drm: no /dev/dri/card0\n");
+        }
     } else {
         check("fbsdshm: no DIR/fbsdshm.elf (add fbsdshm to the suite's EXTRA_TESTS)", 0, -1, "");
     }

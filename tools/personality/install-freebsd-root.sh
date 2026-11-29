@@ -85,6 +85,14 @@ mkdir -p "$TARGET/dev/pts"
 for d in null zero full random urandom tty console ptmx; do
     [ -e "/dev/$d" ] && { rm -f "$TARGET/dev/$d"; cp -a "/dev/$d" "$TARGET/dev/$d"; }
 done
+# wave13 GFG: the DRM device (FreeBSD's Mesa and libdrm open /dev/dri/card0; display-server
+# answers FreeBSD's ioctl encoding)
+if [ -d /dev/dri ]; then
+    mkdir -p "$TARGET/dev/dri"
+    for d in /dev/dri/card* /dev/dri/renderD*; do
+        [ -c "$d" ] && { rm -f "$TARGET$d"; cp -a "$d" "$TARGET$d"; }
+    done
+fi
 [ -e "$TARGET/dev/stdin" ] || ln -s /proc/self/fd/0 "$TARGET/dev/stdin"
 [ -e "$TARGET/dev/stdout" ] || ln -s /proc/self/fd/1 "$TARGET/dev/stdout"
 [ -e "$TARGET/dev/stderr" ] || ln -s /proc/self/fd/2 "$TARGET/dev/stderr"
@@ -113,7 +121,7 @@ cat > /usr/local/bin/freebsd <<'EOF'
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 R=@TARGET@
-KEEP="WAYLAND_DISPLAY DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_RUNTIME_DIR QT_QPA_PLATFORM QT_SCALE_FACTOR QT_DEBUG_PLUGINS QT_LOGGING_RULES LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE EGL_PLATFORM WAYLAND_DEBUG LANG LC_ALL TERM COLORTERM"
+KEEP="WAYLAND_DISPLAY DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_RUNTIME_DIR QT_QPA_PLATFORM QT_SCALE_FACTOR QT_DEBUG_PLUGINS QT_LOGGING_RULES LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE EGL_PLATFORM EGL_LOG_LEVEL LIBGL_DEBUG WAYLAND_DEBUG LANG LC_ALL TERM COLORTERM"
 if [ "$(id -u)" != 0 ]; then
     for v in $KEEP; do
         eval "x=\${$v-}"

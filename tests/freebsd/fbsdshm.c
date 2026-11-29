@@ -16,6 +16,8 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/ucred.h>
+#include <sys/ioctl.h>
+#include <stdint.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <errno.h>
@@ -102,9 +104,66 @@ static int peer(const char *path)
     return fails != 0;
 }
 
+/* fbsdshm drm: Hydra's DRM device with FreeBSD's ioctl encoding (sys/ioccom.h: IOC_IN and
+ * IOC_OUT the other way round from Linux), as FreeBSD's libdrm sends it: VERSION, GET_CAP,
+ * a dumb buffer made, mapped, written and destroyed. The structures are drm.h's. */
+struct drm_version_ { int major, minor, patch; size_t name_len; char *name; size_t date_len; char *date; size_t desc_len; char *desc; };
+struct drm_get_cap_ { uint64_t cap, value; };
+struct drm_create_dumb_ { uint32_t height, width, bpp, flags, handle, pitch; uint64_t size; };
+struct drm_map_dumb_ { uint32_t handle, pad; uint64_t offset; };
+struct drm_destroy_dumb_ { uint32_t handle; };
+static int drm(void)
+{
+    int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    check("open /dev/dri/card0", fd >= 0, "fd %ld", fd, 0);
+    if (fd < 0)
+        goto out;
+    char name[32] = { 0 }, date[32] = { 0 }, desc[64] = { 0 };
+    struct drm_version_ v = { 0 };
+    v.name_len = sizeof name - 1; v.name = name;
+    v.date_len = sizeof date - 1; v.date = date;
+    v.desc_len = sizeof desc - 1; v.desc = desc;
+    int r = ioctl(fd, _IOWR('d', 0x00, struct drm_version_), &v);
+    check("DRM_IOCTL_VERSION (_IOWR)", r == 0 && name[0], "r %ld errno %ld", r, errno);
+    printf("drm driver %s %d.%d.%d (%s)\n", name, v.major, v.minor, v.patch, date);
+    struct drm_get_cap_ cap = { 1 /* DRM_CAP_DUMB_BUFFER */, 0 };
+    r = ioctl(fd, _IOWR('d', 0x0c, struct drm_get_cap_), &cap);
+    check("DRM_IOCTL_GET_CAP dumb buffers", r == 0 && cap.value == 1, "r %ld value %ld", r, (long)cap.value);
+    struct drm_create_dumb_ cd = { 64, 64, 32, 0, 0, 0, 0 };
+    r = ioctl(fd, _IOWR('d', 0xB2, struct drm_create_dumb_), &cd);
+    check("MODE_CREATE_DUMB 64x64x32", r == 0 && cd.handle && cd.pitch >= 256 && cd.size >= 16384, "r %ld handle %ld", r, cd.handle);
+    struct drm_map_dumb_ md = { cd.handle, 0, 0 };
+    r = ioctl(fd, _IOWR('d', 0xB3, struct drm_map_dumb_), &md);
+    check("MODE_MAP_DUMB", r == 0, "r %ld errno %ld", r, errno);
+    if (r == 0) {
+        unsigned *px = mmap(NULL, cd.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, md.offset);
+        check("mmap of the dumb buffer", px != MAP_FAILED, "p %lx errno %ld", (long)px, errno);
+        if (px != MAP_FAILED) {
+            for (unsigned i = 0; i < cd.size / 4; i++)
+                px[i] = 0xff336699;
+            check("dumb buffer written and read back", px[cd.size / 4 - 1] == 0xff336699, "%lx", px[0], 0);
+            munmap(px, cd.size);
+        }
+    }
+    struct drm_destroy_dumb_ dd = { cd.handle };
+    r = ioctl(fd, _IOWR('d', 0xB4, struct drm_destroy_dumb_), &dd);
+    check("MODE_DESTROY_DUMB", r == 0, "r %ld errno %ld", r, errno);
+    r = ioctl(fd, _IOWR('d', 0xB4, struct drm_destroy_dumb_), &dd);
+    check("destroyed handle ENOENT", r == -1 && errno == ENOENT, "r %ld errno %ld", r, errno);
+    /* _IO('d', 0x1f) DROP_MASTER (no argument): IOC_VOID decoded; any answer but ENOTTY */
+    r = ioctl(fd, _IO('d', 0x1f));
+    check("_IO (IOC_VOID) command decoded", !(r == -1 && errno == ENOTTY), "r %ld errno %ld", r, errno);
+    close(fd);
+out:
+    printf("FBSDSHM-DONE fails=%d\n", fails);
+    return fails != 0;
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && strcmp(argv[1], "drm") == 0)
+        return drm();
     if (argc > 1)
         return peer(argv[1]);
     const size_t SZ = 65536;
