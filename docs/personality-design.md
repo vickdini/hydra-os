@@ -1016,6 +1016,94 @@ connection lives in net-server), a new `fetch` afterwards works.
 without (1,696,091): no failure. A tmpfs run was not possible (no `mount` inside the Ubuntu
 root).
 
+### 4.11 Wave 13, Group FC: FreeBSD carry-overs, kyua on usr.bin
+
+Rerun of the 4.10 table on FC's final ISO (w13-fc 4ede00a; same scripts, `scratch/kyua_area.sh`,
+copied from `tools/personality/kyua/`). "Applicable" = passed + failed + broken.
+
+| Area | 12-C (4.10) | 13 FC | Run time | What changed / what is left |
+|---|---|---|---|---|
+| lib/libc | 1,578 / 1,671 | 1,580 / 1,671 | 954 s | left as in 4.10: jails (15), `cpuset_getid` (8), `O_SEARCH` details (5), `brk`, `fopen2` access modes |
+| lib/libthr | 67 / 68 | 67 / 68 | 87 s | `sigmask_test:before_threads` (not taken) |
+| sys/kqueue | 16 / 25, `proc1_test` hung | 23 / 25 | 20 s | `NOTE_FORK`/`NOTE_EXEC`/`NOTE_TRACK`, vnode notices, CPONFORK copy, `EV_CLEAR` reads; left: `kqueue_peek_signal` (a signal posted to itself is not seen by the nested kqueue's next zero-timeout poll every time), libkqueue's signal cases (`EV_CLEAR` on signal knotes, fixed after this run, not rerun) |
+| sys/fifo | 3 / 9 | 6 / 9 | 29 s | FIFO `EVFILT_WRITE` data and EOF states, `FIONREAD`; left: `fifo_io`/`fifo_misc` (`fchmod` on a FIFO, a reader reconnect edge) |
+| sys/file | 5 / 46 | 18 / 46 | 12 s | `kinfo_getfile` (9 `closefrom` cases), `F_GETFL`/`F_SETFL` on `/dev/null`, `FIOASYNC`, `O_EXEC`; left: `O_PATH` details (19), `fspacectl` (6), `flock` (2) |
+| bin/sh | 506 / 510 | 508 / 510 | 51 s | left: `/dev/stdin` in the FreeBSD root, `ktrace` |
+| bin (without sh) | 210 / 251 | 212 / 251 | 171 s | `timeout` (reaper kill) fixed; left: `mount` refused (22 `mv`), sparse `cp` (5), `chmod -h` (`lchmod`, 4), `pgrep`/`pkill` (start times at 10 ms, `-j` jails) |
+| lib/libutil | 14 / 15 | 15 / 15 | 0 s | `forkpty` (FreeBSD ptys) |
+| lib/msun | 446 / 446 | 446 / 446 | 8 s | - |
+| usr.bin/grep, sed, xargs, find | all | all | 24 s | - |
+| usr.bin/tar | 71 / 72 | 71 / 72 | 24 s | `--mtime` |
+| **usr.bin (all 80 tools, new)** | - | **1,002 / 1,050** (11 skipped) | 2,075 s | below |
+
+**usr.bin, failures by tool** (ub1, on the ISO before the last `EV_CLEAR` fix): `tftp` 13 (no
+tftpd in the root), `du` 7 (ZFS directory sizes and `-A` apparent sizes), `compress` 5 and
+`cmp`, `tee`, `sdiff` (`/dev/stdin` and `/dev/fd` missing in the FreeBSD root), `lockf` 3
+(`flock` semantics), `stat` 2 and `xinstall` (`mount -t tmpfs` refused, devname), `vmstat` 2,
+`limits` 2 (`RLIMIT_CPU`), `procstat` (kernel stacks), `truncate` (`fspacectl`), `tar`
+(`--mtime`), `cpio`, `indent`, `diff`, `touch`, `apply`: one each. Every other tool passes all
+its cases (65 of 80 tools).
+
+**What FC built:**
+
+- **kqueue process events:** `fork`/`execve` of a watched process post `NOTE_FORK`/`NOTE_EXEC`
+  (kernel hooks `fbsd_kq::on_fork`/`on_exec`, one relaxed load while nobody watches); `NOTE_TRACK`
+  adds a knote on each child that reports `NOTE_CHILD` (parent pid in `data`) and follows the
+  child's own children; process knotes carry `EV_CLEAR`; exits, forks and execs wake the waiter
+  (no 100 ms poll any more). `proc1_test`'s hang was simply that `NOTE_FORK`/`NOTE_EXEC` never
+  came and the test waits without a timeout.
+- **kqueue vnode notices:** `EVFILT_VNODE` and `EVFILT_READ` on regular files are woken by
+  vfs-server's inotify: the kernel makes one inotify instance per kqueue (taken out of the
+  descriptor table at once, so the program never sees it) and watches each inode directly
+  (new kernel call `LX_KCALL_KQWATCH` 0x6794: by inode, no path walk). The events are read into a
+  kernel buffer and become `NOTE_*` flags: `NOTE_RENAME` (was never reported), a directory's
+  `NOTE_LINK` only when a subdirectory comes or goes (ZFS's directory link count moves with every
+  entry). New knotes take their node's state at `EV_ADD`. The 100 ms poll stays only where no
+  notice can come (no vfs-server, a node outside the pool, the watch limit).
+- **kevent details:** a signal that delivery would only discard (a child's `SIGCHLD` without a
+  handler) no longer ends a wait with `EINTR`; a kqueue inside another kqueue is readable when a
+  signal or process event waits; `EV_CLEAR` on `EVFILT_READ` fires on arrivals, not on reads;
+  a `kevent` poll (zero timeout) first makes one empty call to each service whose objects it
+  watches, so a close the kernel posted is seen (the FIFO EOF tests poll right after a close).
+- **FIFOs of FreeBSD programs** (lx-ipc): FreeBSD's 16 KiB buffer, writable from 512 bytes of
+  room, `EVFILT_WRITE` data = the room (FreeBSD's `FIONSPACE`, answered by lx-ipc), `FIONREAD`
+  0 on the write end, a read end sees the hang-up only after a writer came since it opened (also
+  Linux's rule).
+- **`ps`/`top`:** `ki_pctcpu` is FreeBSD's decayed share (20 s time constant, lifetime average
+  on first sight); `ki_tdev`/`ki_tpgid` come from tty-server (new direct call
+  `LX_TTY_OP_CTTY`): `ps` shows `console`, `0`, `1` in TT and the foreground group.
+- **`struct kinfo_file`** (`src/personality/fbsd_kinfo.rs`, shared with lx-proc by `#[path]`):
+  `fcntl(F_KINFO)` in the kernel and `kern.proc.filedesc` in lx-proc (text, cwd, root, then
+  every descriptor): `kinfo_getfile`, `procstat -f`, `closefrom`'s tests.
+- **`procctl` reaper:** `PROC_REAP_STATUS`/`GETPIDS`/`KILL` in the kernel (the process tree;
+  pure part `fbsd_reap.rs`); orphans are adopted by the nearest living reaper (Linux's
+  `PR_SET_CHILD_SUBREAPER` was stored but not used: it works now for Linux too). FreeBSD
+  `timeout(1)` kills its command's whole tree.
+- **Small ones:** `F_SETFL` keeps `O_NONBLOCK`/`O_ASYNC` on by-path files (`/dev/null`; Linux
+  too); `FIOASYNC` is `EINVAL` on FreeBSD devices; `O_EXEC` opens show `O_EXEC` in `F_GETFL`.
+- **FreeBSD ptys:** pairs a FreeBSD program makes are never locked (FreeBSD has no pty lock:
+  `openpty` failed with `EIO`) and opening a slave never makes it the controlling terminal
+  (`script(1)` opens it as a session leader, then `login_tty` in the child did `TIOCSCTTY` and
+  failed). `script`, `openpty`, `forkpty` work.
+- **tty-server restarts:** tty-server is Transparent now: each pseudo-terminal's record (owner,
+  mode, lock, termios, window size, session, foreground group, master and slave slots) is kept
+  (`hydra-rt` kept state, one 512-byte record per pty, written when it changes); a new instance
+  takes the ends that are still open back and the slave stays a terminal. Bytes in flight are
+  lost; waiting reads are sent again by the restart. A second crash within 30 s drops to
+  FailObjects (the ladder), as for every service.
+
+**Kill tests** (`scratch/kt_fc_run.sh NAME GAP`): a FreeBSD `sh` loop inside FreeBSD
+`script(1)` and a Linux `bash` loop inside Linux `script(1)`, each running `stty size` and `tty`
+every 0.5 s, plus FreeBSD `top -b`:
+
+- tty_server killed twice **40 s apart**: after each kill both loops still see their terminal
+  (`/dev/pts/2`, `/dev/pts/1`, `stty` 24 80) and keep counting; tty-server logs "took back 4
+  pseudo-terminal ends".
+- tty_server killed twice **6 s apart**: the first restart keeps both terminals as above; the
+  second (within 30 s) is FailObjects by the ladder: the loops go on but their slaves are no
+  longer terminals ("not a tty").
+- lx_proc killed twice 6 s apart while `top -b` ran: `top` kept printing, no error.
+
 ### 5.1 The BSD calls
 
 [personality-macos-syscalls.md](personality-macos-syscalls.md) lists XNU's **455 live BSD
