@@ -50,21 +50,26 @@ tarball only checks it). It also installs the wrapper `/usr/local/bin/freebsd`.
 | hydra-shell | `freebsd [program [args]]` (alias `fbsd`): runs it in the FreeBSD root like `linux chroot`; the root is the pool's `/freebsd` if it has one, else `/ubuntu/freebsd`; a bare name is looked up in `/bin`, `/usr/bin`, `/sbin`, `/usr/sbin`, `/rescue`; no program: `/bin/sh` |
 | Linux (Ubuntu) | `freebsd program [args]` (the wrapper: `chroot /freebsd ...`, through `sudo` for other users than root) |
 
-Wave 13 (Group FG): the wrapper reaches the **desktop session**. As root (other users go
-through `sudo`, which a rule in `/etc/sudoers.d/hydra-freebsd` allows without a password, so
-the KDE menu can start FreeBSD programs) it enters a mount namespace of the program's own
-(`unshare --mount`: Hydra refuses binds in the initial namespace, and nothing stays mounted
-afterwards), binds the caller's `/run/user/UID` (Wayland's `wayland-0`, the D-Bus session
-bus, PipeWire) and `/tmp/.X11-unix` onto the same paths inside `/freebsd`, and runs the
-program as the caller (`chroot --userspec` with sudo's `SUDO_UID`/`SUDO_GID`, never ids the
-caller passes) with a clean environment: `HOME` (a directory of the same name made inside
-`/freebsd`), `PATH`, `XDG_RUNTIME_DIR` and the session variables the caller had
-(`WAYLAND_DISPLAY`, `DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`, `XDG_*`, `QT_*`, the locale, a few
-Mesa/EGL debugging ones). A bind shows the same socket node, and lx-ipc finds a Unix socket
-by its node, so a FreeBSD client's `connect` reaches KWin's own socket; `SO_PEERCRED` (Linux
-side) and `LOCAL_PEERCRED` (FreeBSD side) answer with the real ids both ways. The kernel's
-`bind`/`connect` path (`compat/linux/unix.rs`, which walks paths through bind mounts) reads a
-FreeBSD caller's `sockaddr_un` (`sun_len`, one-byte family) too.
+Wave 13 (Group FG): the wrapper reaches the **desktop session** without ever running
+anything as root for a user. Root (hydra-shell, the tests) gets a plain `chroot`. Any other
+user runs **bubblewrap as themselves** (as Flatpak does on Hydra): a user and mount namespace
+of the program's own, the FreeBSD root bound as `/` (bubblewrap mounts it `nosuid` and sets
+`no_new_privs`, so no set-id program can raise privileges), a fresh `/run` with the caller's
+own `/run/user/UID` bound in (Wayland's `wayland-0`, the D-Bus session bus, PipeWire),
+`/tmp/.X11-unix`, and the caller's home at its own path under a fresh `/home`. The program
+gets a clean environment: `HOME`, `PATH`, `XDG_RUNTIME_DIR` and the session variables the
+caller had (`WAYLAND_DISPLAY`, `DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`, `XDG_*`, `QT_*`, the
+locale, a few Mesa/EGL debugging ones). A bind shows the same socket node, and lx-ipc finds a
+Unix socket by its node, so a FreeBSD client's `connect` reaches KWin's own socket;
+`SO_PEERCRED` (Linux side) and `LOCAL_PEERCRED` (FreeBSD side) answer with the real ids both
+ways. The kernel's `bind`/`connect` path (`compat/linux/unix.rs`, which walks paths through
+bind mounts) reads a FreeBSD caller's `sockaddr_un` (`sun_len`, one-byte family) too.
+
+The installer clears every set-uid/set-gid bit in the FreeBSD root on every run (base.txz
+unpacked with its modes has `su`, `login`, `passwd`, ... set-uid root, and FreeBSD's `root`
+has no password), makes the bind targets (`/run`, `/home`, `/tmp/.X11-unix`, root-owned) itself
+and puts right a symbolic link or a user-owned directory there, and removes the password-less
+sudoers rule of wave 13's first try.
 
 
 ## How a system call finds its table
