@@ -937,20 +937,20 @@ or `bin-rest` for `bin` without `sh`) and copies the per-test lines, the counts 
 
 | Area | Before (stage 2, 72d1712) | After (12-C, w12-ct) | Run time after | Top failure causes left |
 |---|---|---|---|---|
-| lib/libc | 1,529 / 1,671 | @LIBC@ | @LIBCT@ | jails (`fortify_unistd`, `cpuset` jail cases: 15), SysV/`cpuset_getid`/`brk` missing (12), `O_SEARCH`/`O_EXEC` and `F_GETFL` on `/dev/null` (9) |
-| lib/libthr | 66 / 68 | @THR@ | 84 s | `sigmask_test:before_threads` |
-| sys/kqueue | 1 / 3, then **hung** (killed at 1,500 s) | @KQ@ | 313 s | `NOTE_FORK`/`NOTE_EXEC`/`NOTE_CHILD` not reported (2; `proc1` times out), `NOTE_LINK` on ZFS directories (4), `kqueue_peek_signal`, `cponfork_notes`, libkqueue |
+| lib/libc | 1,529 / 1,671 | 1,578 / 1,671 | 931 s | jails (`fortify_unistd`, `cpuset` jail cases: 15), SysV/`cpuset_getid`/`brk` missing (12), `O_SEARCH`/`O_EXEC` and `F_GETFL` on `/dev/null` (9) |
+| lib/libthr | 66 / 68 | 67 / 68 | 84 s | `sigmask_test:before_threads` |
+| sys/kqueue | 1 / 3, then **hung** (killed at 1,500 s) | 16 / 25 (one run); the final run hung in `proc1_test` again | 313 s | `NOTE_FORK`/`NOTE_EXEC`/`NOTE_CHILD` not reported (2; `proc1` times out), `NOTE_LINK` on ZFS directories (4), `kqueue_peek_signal`, `cponfork_notes`, libkqueue |
 | sys/fifo | 3 / 9 | 3 / 9 | 32 s | fifo `kevent`: `EVFILT_WRITE` data 65,536 not 16,384 and EOF states (4), `fchmod` on a fifo, `FIONREAD` on the write end |
-| sys/file | 0 / 15, then **hung** | @FILE@ | 10 s | `O_PATH` details (`path_test`, 19), `kinfo_getfile` (`kern.proc.filedesc`, 9 `closefrom` cases), `fspacectl` (6) |
-| bin/sh | 222 / 225, then **hung** | @SH@ | 118 s | `/dev/stdin` missing in the FreeBSD root (no `/proc` there), `ktrace`, `mkstemp` EISDIR now and then (vfs-server attribute cache, Group CK) |
-| bin (without sh) | 210 / 251 | @BIN@ | 172 s | `mount -t tmpfs` refused inside the Ubuntu root (22 `mv` cases), sparse files (`SEEK_HOLE`, 5 `cp`), `lchmod`/`chflags` (5), `pkill`/`pgrep` (5), `procctl(PROC_REAP_KILL)` (`timeout`, 2) |
-| lib/libutil | 14 / 15 | @UTIL@ | 1 s | `forkpty` fork failure errno |
-| lib/msun | @MSUNB@ | @MSUN@ | @MSUNT@ | @MSUNC@ |
-| usr.bin/grep | @GREPB@ | 58 / 58 | 9 s | - |
-| usr.bin/sed | @SEDB@ | 18 / 18 | 10 s | - |
-| usr.bin/tar | @TARB@ | 71 / 72 | 26 s | `--mtime` option |
-| usr.bin/xargs | @XARGSB@ | 22 / 22 | 2 s | - |
-| usr.bin/find | @FINDB@ | 3 / 3 (2 skipped) | 1 s | - |
+| sys/file | 0 / 15, then **hung** | 5 / 46 | 10 s | `O_PATH` details (`path_test`, 19), `kinfo_getfile` (`kern.proc.filedesc`, 9 `closefrom` cases), `fspacectl` (6) |
+| bin/sh | 222 / 225, then **hung** | 506 / 510 | 48 s | `/dev/stdin` missing in the FreeBSD root (no `/proc` there), `ktrace`, `mkstemp` EISDIR now and then (vfs-server attribute cache, Group CK) |
+| bin (without sh) | 210 / 251 | 210 / 251 | 172 s | `mount -t tmpfs` refused inside the Ubuntu root (22 `mv` cases), sparse files (`SEEK_HOLE`, 5 `cp`), `lchmod`/`chflags` (5), `pkill`/`pgrep` (5), `procctl(PROC_REAP_KILL)` (`timeout`, 2) |
+| lib/libutil | 14 / 15 | 14 / 15 | 1 s | `forkpty` fork failure errno |
+| lib/msun | **machine halted** (no result) | 446 / 446 | 9 s | - (it halted Hydra: `fenv_test` unmasks an exception; see below) |
+| usr.bin/grep | 58 / 58 | 58 / 58 | 9 s | - |
+| usr.bin/sed | 18 / 18 | 18 / 18 | 10 s | - |
+| usr.bin/tar | 30 / 72 | 71 / 72 | 26 s | `--mtime` option |
+| usr.bin/xargs | 22 / 22 | 22 / 22 | 2 s | - |
+| usr.bin/find | 3 / 3 (2 skipped) | 3 / 3 (2 skipped) | 1 s | - |
 
 **What the "hung" runs were:** a FreeBSD test run after `setsid` (kyua does that for every
 test) could still open `/dev/tty`, which was the console; `sh -i` (bin/sh's `int-cmd1`) then
@@ -983,6 +983,12 @@ case 4 failing on `l_sysid` and leaving its paused child holding the test's outp
 - `nmount`/`unmount` (378, 22; were `EPERM`): `tmpfs` onto Linux `mount`; it still fails
   inside the Ubuntu root, where Hydra refuses `mount(2)` (Linux's `mount` too).
 - `/dev/tty` without a controlling terminal: `ENXIO` (above).
+- **An x87 (`#MF`) or SIMD (`#XM`) floating-point exception of a program halted the whole
+  machine** (both vectors went to the kernel's "unhandled exception" branch): any program
+  that unmasks one (`feenableexcept()`, then 1.0/0.0) stopped Hydra, Linux programs too;
+  `lib/msun`'s `fenv_test` did. Now `SIGFPE` with the `FPE_*` code from the status word or
+  `MXCSR` (`src/arch/idt.rs`, `src/arch/fpe.rs`); FreeBSD's integer `FPE_*` codes, which are
+  swapped against Linux's, are translated in the frame.
 
 **Kill tests** (`scratch/kt_run.sh NAME svc|fetch`; logs `scratch/kt1.log`, `kt3.log`):
 vfs_server, lx_proc, tty_server, lx_ipc and lx_net killed twice each, 6 s apart, while a
