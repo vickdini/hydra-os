@@ -609,7 +609,8 @@ pub mod console {
     }
     pub fn clear_scrollback() {
         rec!("console::clear_scrollback");
-    }
+    }
+
     // wave12 CK: the console's Scroll Lock (the keyboard's Scroll Lock key toggles it)
     pub static SCROLL_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     pub fn toggle_scroll_lock() -> bool {
