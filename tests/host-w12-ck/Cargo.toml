@@ -1,0 +1,16 @@
+[package]
+name = "hydra_hosttests_w12_ck"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group CK's host unit tests (wave 12): the keyboard lights (src/arch/kbd_led.rs, input-server's EV_LED writes and EVIOCGLED, usb-driver's SET_REPORT bytes) and vfs-server's attribute cache for reused object numbers"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+spin = "0.9"

@@ -545,3 +545,18 @@ fn the_viewport_on_the_framebuffer() {
     c::redraw_from_scrollback();
     assert!(fb.chunks(4).any(|p| p[..3] == [255, 85, 85]));
 }
+
+// wave12 CK: the console's Scroll Lock (its scrollback freeze) drives the keyboard's light
+#[test]
+fn scroll_lock_changes_tell_the_keyboard_lights() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let _g = setup();
+    let updates = &k::arch::keyboard::LED_UPDATES;
+    let n = updates.load(Relaxed);
+    c::set_scroll_lock(true);
+    assert_eq!(updates.load(Relaxed), n + 1);
+    assert!(!c::toggle_scroll_lock());
+    assert_eq!(updates.load(Relaxed), n + 2);
+    c::set_scroll_lock(false);
+    assert_eq!(updates.load(Relaxed), n + 3);
+}

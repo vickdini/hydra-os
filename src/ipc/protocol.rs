@@ -518,6 +518,19 @@ pub const ENDPOINT_INPUT_DEV: u32 = 0x25;
 /// Reply ([`MSG_INPUT_REPLY`]): `args[0]` status, `args[1]` record count, `args[2]` devices.
 pub const MSG_INPUT_READ: u32 = 0x7001;
 
+// wave12 GCK begin
+/// `MSG_INPUT_READ` `args[0]`: this bit set means bits 0..2 are the keyboard lights' state
+/// (Num Lock 1, Caps Lock 2, Scroll Lock 4, the boot keyboard's output report): the driver
+/// sends a HID `SET_REPORT` to every keyboard whose lights show something else (a keyboard
+/// plugged in later gets it at the next request). 0 (older kernels): lights untouched.
+pub const INPUT_READ_LEDS: u64 = 0x100;
+/// [`LX_OBJ_INPUT_CTL`] `a` = 1: set the keyboard lights to `b` (the
+/// [`INPUT_READ_LEDS`] bit order; an `EV_LED` write on the keyboard's event device).
+pub const INPUT_CTL_SET_LEDS: u64 = 1;
+/// [`LX_OBJ_INPUT_CTL`] `a` = 2: the keyboard lights' state (`EVIOCGLED`).
+pub const INPUT_CTL_GET_LEDS: u64 = 2;
+// wave12 GCK end
+
 /// Protocol label for the USB input driver's reply.
 pub const MSG_INPUT_REPLY: u32 = 0x700F;
 

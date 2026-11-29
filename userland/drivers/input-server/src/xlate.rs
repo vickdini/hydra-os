@@ -114,12 +114,15 @@ pub struct Translator {
     /// The absolute pointer's buttons and last position.
     pub abs_buttons: u8,
     pub abs_pos: (u16, u16),
+    /// wave12 CK: the keyboard lights (Num 1, Caps 2, Scroll 4), as the kernel keeps them
+    /// (`EVIOCGLED`; not in the kept state: a new instance reads the kernel's).
+    pub leds: u8,
 }
 
 impl Translator {
     /// Nothing held, the pointer in the middle.
     pub const fn new() -> Self {
-        Self { e0: false, keys: [0; 96], buttons: 0, abs_buttons: 0, abs_pos: (0x8000, 0x8000) }
+        Self { e0: false, keys: [0; 96], buttons: 0, abs_buttons: 0, abs_pos: (0x8000, 0x8000), leds: 0 }
     }
 
     /// Queues a release for every held key and button and forgets them.
@@ -464,6 +467,8 @@ pub fn ioctl(dev: usize, cmd: u64, st: &Translator) -> Answer {
         0x09 => Out { data: alloc::vec![0; 8], cap: size, len: true },  // EVIOCGPROP: none
         0x0a => Val(EINVAL),                                             // EVIOCGMTSLOTS
         0x18 => Out { data: st.held(dev).to_vec(), cap: size, len: true }, // EVIOCGKEY
+        // wave12 CK: EVIOCGLED: the keyboard's lights
+        0x19 if dev == 0 => Out { data: alloc::vec![st.leds & 7, 0, 0, 0, 0, 0, 0, 0], cap: size, len: true },
         0x19..=0x1b => Out { data: alloc::vec![0; 8], cap: size, len: true }, // LED / sound / switch
         0x20..=0x3f => Out { data: capabilities(dev, nr - 0x20), cap: size, len: true },
         0x40 | 0x41 if dev == 2 => {
@@ -484,6 +489,27 @@ pub fn ioctl(dev: usize, cmd: u64, st: &Translator) -> Answer {
         _ => Val(EINVAL),
     }
 }
+
+// wave12 CK begin
+/// The keyboard lights after a `write` of `buf` (whole `struct input_event`s; a partial
+/// one at the end is ignored) to the keyboard's event device, starting from `leds`:
+/// every `EV_LED` event with code 0..2 (Num, Caps, Scroll) sets or clears its light, the
+/// rest are ignored (as Linux's input core does with events a device does not take).
+pub fn led_write(buf: &[u8], leds: u8) -> u8 {
+    let mut l = leds & 7;
+    for e in buf.chunks_exact(24) {
+        if u16::from_le_bytes([e[16], e[17]]) != EV_LED {
+            continue;
+        }
+        let code = u16::from_le_bytes([e[18], e[19]]);
+        let value = i32::from_le_bytes([e[20], e[21], e[22], e[23]]);
+        if code <= 2 {
+            l = if value != 0 { l | 1 << code } else { l & !(1 << code) };
+        }
+    }
+    l
+}
+// wave12 CK end
 
 /// `EVIOCGRAB` on the file in slot `slot` of a device grabbed by `current`: `on` grabs
 /// (`EBUSY` when another file holds it), off lets go (`EINVAL` when this file does not

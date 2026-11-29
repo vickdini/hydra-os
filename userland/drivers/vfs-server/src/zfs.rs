@@ -162,6 +162,11 @@ pub fn request(op: u32, params: impl Fn(&mut Writer)) -> Result<Reply, i64> {
                         crate::cache::forget_all();
                     }
                 }
+                // wave12 CK: a new object may have a freed object's number: what the cache
+                // held under it goes (every maker of objects comes through here)
+                if crate::cache::makes_object(op) {
+                    crate::cache::made(m.args[1]);
+                }
                 return Ok(Reply { value: m.args[1], data, events });
             }
             Ok(_) => return Err(EIO),

@@ -128,6 +128,22 @@ pub mod host {
 }
 
 pub mod arch {
+    // wave12 CK begin
+    /// *stub* The keyboard lights `ipc/input.rs` sets and reads (`LX_OBJ_INPUT_CTL`).
+    pub mod keyboard {
+        pub static LEDS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+        pub fn set_leds(leds: u8) {
+            LEDS.store(leds & 7, core::sync::atomic::Ordering::Relaxed);
+        }
+        pub fn leds() -> u8 {
+            LEDS.load(core::sync::atomic::Ordering::Relaxed)
+        }
+        pub static LED_UPDATES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        pub fn update_leds() {
+            LED_UPDATES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    // wave12 CK end
     pub mod smp {
         pub const MAX_CPUS: usize = 16;
         pub use crate::world::{bkl_enter, bkl_exit, bkl_held};

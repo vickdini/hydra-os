@@ -141,7 +141,13 @@ fn object_ops_check_their_caller() {
     // Another service's host may not ask
     assert_eq!(obj_op(input_host.wrapping_add(1), LX_OBJ_INPUT_RING, 0, 0, 0), EPERM);
     assert_eq!(obj_op(input_host, LX_OBJ_INPUT_CTL, 0, 0, 0), forwarded() as i64);
-    assert_eq!(obj_op(input_host, LX_OBJ_INPUT_CTL, 1, 0, 0), EINVAL);
+    // wave12 CK: 1 sets the keyboard lights (masked to the three), 2 reads them, 3 is reserved
+    assert_eq!(obj_op(input_host, LX_OBJ_INPUT_CTL, INPUT_CTL_SET_LEDS, 0xFA, 0), 0);
+    assert_eq!(obj_op(input_host, LX_OBJ_INPUT_CTL, INPUT_CTL_GET_LEDS, 0, 0), 2);
+    assert_eq!(obj_op(input_host, LX_OBJ_INPUT_CTL, INPUT_CTL_SET_LEDS, 0, 0), 0);
+    assert_eq!(obj_op(input_host, LX_OBJ_INPUT_CTL, INPUT_CTL_GET_LEDS, 0, 0), 0);
+    assert_eq!(obj_op(input_host, LX_OBJ_INPUT_CTL, 3, 0, 0), EINVAL);
+    assert_eq!(obj_op(input_host.wrapping_add(1), LX_OBJ_INPUT_CTL, INPUT_CTL_SET_LEDS, 2, 0), EPERM);
     assert_eq!(obj_op(input_host, 999, 0, 0, 0), EINVAL);
     // Without a calling service there is nobody to give the handle to
     if crate::task::current_service().is_none() {

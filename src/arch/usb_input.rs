@@ -21,11 +21,20 @@ const POLL_TICKS: u64 = 50;
 /// Starts the input task if the USB driver runs. Called after the supervisor started the
 /// drivers.
 pub fn start() {
+    crate::arch::keyboard::start_led_log(); // wave12 CK (whether or not USB runs)
     if service::is_online(ENDPOINT_INPUT_DEV) {
         service::notify_on_irq(ENDPOINT_INPUT_DEV, &USB_WQ);
         crate::task::spawn("usb-input", input_task, crate::task::TaskPriority::Normal);
     }
 }
+
+// wave12 CK begin
+/// The keyboard lights changed: the input task asks the driver at once (the request
+/// carries the new state, `INPUT_READ_LEDS`).
+pub fn leds_changed() {
+    USB_WQ.wake_all();
+}
+// wave12 CK end
 
 /// Hands one 8-byte record from the driver to the input code (with interrupts off, as in
 /// the PS/2 interrupt handlers whose state it shares).
@@ -55,7 +64,9 @@ fn input_task() {
             // running while the driver works (a hand-off here stalled every CPU's kernel
             // entries for each poll)
             let _window = service::hold_window_queued(ENDPOINT_INPUT_DEV);
-            match service::call_queued(ENDPOINT_INPUT_DEV, Message::with_args(MSG_INPUT_READ, [0; 4]), service::CALL_TIMEOUT_TICKS) {
+            // wave12 CK: the keyboard lights' state rides on every request
+            let leds = crate::ipc::protocol::INPUT_READ_LEDS | crate::arch::keyboard::shown_leds() as u64;
+            match service::call_queued(ENDPOINT_INPUT_DEV, Message::with_args(MSG_INPUT_READ, [leds, 0, 0, 0]), service::CALL_TIMEOUT_TICKS) {
                 Ok(r) if r.label == MSG_INPUT_REPLY && (r.args[0] as i64) >= 0 => {
                     if let Some(w) = service::window(ENDPOINT_INPUT_DEV) {
                         let n = (r.args[1] as usize).min(w.len() / 8);

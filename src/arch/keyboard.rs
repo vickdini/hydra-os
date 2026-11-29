@@ -272,7 +272,7 @@ pub static TASK_DUMP_REQUESTED: core::sync::atomic::AtomicBool = core::sync::ato
 /// Handles hardware keyboard interrupts triggered on IRQ 1 (IDT Vector 33).
 ///
 /// Reads the scancode from 8042 data port `0x60`, intercepts global hotkeys (such as F12
-/// for scheduler task dumps, Scroll Lock for syscall tracing, and Ctrl+Alt+F1/F2 for VT
+/// for scheduler task dumps, Ctrl+Scroll Lock for syscall tracing (plain Scroll Lock is a lock key with its light), and Ctrl+Alt+F1/F2 for VT
 /// session switching), forwards scancodes to Linux evdev or Wayland if active, or decodes
 /// the scancode and queues the resulting `Key` into the thread-safe ring buffer.
 ///
@@ -282,8 +282,160 @@ pub static TASK_DUMP_REQUESTED: core::sync::atomic::AtomicBool = core::sync::ato
 pub fn on_keyboard_irq() {
     let mut data_port: Port<u8> = Port::new(0x60);
     let scancode = unsafe { data_port.read() };
+    // wave12 CK: the keyboard's answers to the LED command are not keys
+    let (taken, next) = PS2_LED.lock().on_byte(scancode, crate::arch::pit::ticks());
+    if let Some(b) = next {
+        if !ps2_write(b) {
+            PS2_LED.lock().give_up();
+        }
+    }
+    if taken {
+        return;
+    }
     handle_scancode(scancode);
 }
+
+// wave12 CK begin: the keyboard lights
+/// The desktop session's lights (`kbd_led` bit order: Num 1, Caps 2, Scroll 4): Num and
+/// Caps from its `EV_LED` writes (KWin's), Scroll Lock toggled here by its key. The one
+/// place they are kept, so a restarted input-server or usb-driver puts them back.
+static SESSION_LEDS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// The lights last handed to the USB input task (0xFF: none yet).
+static USB_SHOWN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xFF);
+/// Scroll Lock is held (a PS/2 keyboard repeats the make code: one toggle per press).
+static SCROLL_HELD: AtomicBool = AtomicBool::new(false);
+/// The PS/2 keyboard's LED exchange (taken with interrupts off: the keyboard interrupt
+/// takes it too).
+static PS2_LED: Mutex<super::kbd_led::Ps2Led> = Mutex::new(super::kbd_led::Ps2Led::new());
+
+/// Writes `b` to the PS/2 keyboard (port `0x60`) once the controller's input buffer is
+/// empty; `false` when there is no controller (the status port reads `0xFF`) or it stays
+/// busy (about a millisecond).
+fn ps2_write(b: u8) -> bool {
+    let mut status: Port<u8> = Port::new(0x64);
+    let mut data: Port<u8> = Port::new(0x60);
+    for _ in 0..2000 {
+        // SAFETY: the 8042's status and data ports; reading the status has no side effect
+        let s = unsafe { status.read() };
+        if s == 0xFF {
+            return false;
+        }
+        if s & 0x02 == 0 {
+            // SAFETY: the input buffer is empty: the byte goes to the keyboard
+            unsafe { data.write(b) };
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// The desktop session's lights (`EVIOCGLED`, `LX_OBJ_INPUT_CTL` get).
+pub fn leds() -> u8 {
+    SESSION_LEDS.load(Ordering::Acquire)
+}
+
+/// The lights the keyboards should show: the screen owner's, as Linux's virtual terminals
+/// (the session's while it shows; the text console's otherwise: its Scroll Lock, the
+/// scrollback freeze of `console::SCROLL_LOCK`; the console keeps no Caps or Num Lock).
+pub fn shown_leds() -> u8 {
+    super::kbd_led::shown(crate::ipc::input::routing(), leds(), crate::console::SCROLL_LOCK.load(Ordering::Relaxed))
+}
+
+/// Puts the lights to [`shown_leds`]: the PS/2 keyboard gets `0xED` and the LED byte
+/// (answered in its interrupt), USB keyboards the boot report at the USB input task's next
+/// request (woken now). Safe in interrupt handlers (the log task prints the change).
+pub fn update_leds() {
+    let leds = shown_leds();
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut p = PS2_LED.lock();
+        if let Some(b) = p.request(leds, crate::arch::pit::ticks()) {
+            if !ps2_write(b) {
+                p.give_up();
+            }
+        }
+    });
+    let old = USB_SHOWN.swap(leds, Ordering::AcqRel);
+    if old != leds {
+        super::usb_input::leds_changed();
+    }
+    LED_LOG.wake_all();
+}
+
+/// Wakes the lights' log task.
+static LED_LOG: crate::task::wait::WaitQueue = crate::task::wait::WaitQueue::new();
+
+/// Starts the task that logs the lights (`[kbd] LEDs ...`) whenever they change: the
+/// changes also come from the keyboard interrupt, which must not print.
+pub fn start_led_log() {
+    crate::task::spawn("kbd-leds", led_log_task, crate::task::TaskPriority::Normal);
+}
+
+/// Logs the lights shown and the session's, with the PS/2 exchange's counts, when they change.
+fn led_log_task() {
+    use super::kbd_led::{ps2_byte, usb_report};
+    let mut last = (0xFFu8, 0xFFu8);
+    loop {
+        LED_LOG.register();
+        let (shown, session) = (shown_leds(), leds());
+        if (shown, session) != last {
+            LED_LOG.unregister();
+            last = (shown, session);
+            let (stage, acked, failed) = x86_64::instructions::interrupts::without_interrupts(|| {
+                let p = PS2_LED.lock();
+                (p.stage, p.acked, p.failed)
+            });
+            crate::kprintln!(
+                "[kbd] LEDs {:#x} shown (num {} caps {} scroll {}, {}), session {:#x}: PS/2 0xED {:#04x} ({:?}, acked {}, failed {}), USB report {:#04x}",
+                shown,
+                shown & 1,
+                (shown >> 1) & 1,
+                (shown >> 2) & 1,
+                if crate::ipc::input::routing() { "session" } else { "console" },
+                session,
+                ps2_byte(shown),
+                stage,
+                acked,
+                failed,
+                usb_report(shown)
+            );
+            continue;
+        }
+        crate::task::wait::wait(Some(crate::arch::pit::ticks() + 100));
+    }
+}
+
+/// The session's Num and Caps Lock lights become those of `leds` (an `EV_LED` write,
+/// through input-server); its Scroll Lock stays Hydra's (toggled by the key).
+pub fn set_leds(leds: u8) {
+    // (a loop: the Scroll Lock key may toggle its bit in an interrupt meanwhile)
+    let mut cur = SESSION_LEDS.load(Ordering::Acquire);
+    while let Err(now) = SESSION_LEDS.compare_exchange_weak(cur, super::kbd_led::merge_write(cur, leds), Ordering::AcqRel, Ordering::Acquire) {
+        cur = now;
+    }
+    update_leds();
+}
+
+/// The Scroll Lock key (make code `0x46`, break `0xC6`): one toggle per press of the screen
+/// owner's Scroll Lock (the session's light state, or the console's scrollback freeze).
+/// With interrupts off.
+fn scroll_lock_key(scancode: u8) {
+    let (toggle, held) = super::kbd_led::scroll_key(scancode, SCROLL_HELD.load(Ordering::Relaxed));
+    SCROLL_HELD.store(held, Ordering::Relaxed);
+    if !toggle {
+        return;
+    }
+    if crate::ipc::input::routing() {
+        SESSION_LEDS.fetch_xor(super::kbd_led::LED_SCROLL, Ordering::AcqRel);
+    } else {
+        crate::console::toggle_scroll_lock();
+    }
+    update_leds();
+}
+// wave12 CK end
+
+/// wave12 CK: the Scroll Lock press that toggled tracing (its release is not a key).
+static TRACE_KEY_HELD: AtomicBool = AtomicBool::new(false);
 
 /// Enter key presses since boot (wave8 GB).
 pub static ENTER_PRESSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -307,14 +459,21 @@ pub fn handle_scancode(scancode: u8) {
         TASK_DUMP_REQUESTED.store(true, core::sync::atomic::Ordering::Relaxed);
         return;
     }
-    if scancode == 0x46 {
-        // Scroll Lock: toggle Linux syscall tracing (works while a session owns the keyboard)
+    // wave12 CK: Ctrl+Scroll Lock toggles Linux syscall tracing (works while a session owns
+    // the keyboard; it was plain Scroll Lock before wave 12); plain Scroll Lock is a lock key
+    // like Caps and Num Lock: it toggles the screen owner's Scroll Lock and its light, and
+    // the session gets the key too
+    if scancode == 0x46 && CONSOLE_CTRL.load(core::sync::atomic::Ordering::Relaxed) {
         let t = &crate::compat::linux::TRACE_SYSCALLS;
         t.store(!t.load(core::sync::atomic::Ordering::Relaxed), core::sync::atomic::Ordering::Relaxed);
+        TRACE_KEY_HELD.store(true, core::sync::atomic::Ordering::Relaxed);
         return;
     }
-    if scancode == 0xC6 {
+    if scancode == 0xC6 && TRACE_KEY_HELD.swap(false, core::sync::atomic::Ordering::Relaxed) {
         return;
+    }
+    if scancode == 0x46 || scancode == 0xC6 {
+        scroll_lock_key(scancode);
     }
     if crate::ipc::input::routing() {
         // A DRM session shows: the keyboard is an evdev device. Ctrl+Alt+F1 switches to

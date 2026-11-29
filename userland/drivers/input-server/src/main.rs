@@ -150,6 +150,7 @@ fn main(args: &[&str]) {
     objs::init(svc.area, ENDPOINT_INPUT_SERVER);
     kept_init();
     let adopted = adopt_files();
+    leds_from_kernel(); // wave12 CK
     if let Err(e) = svc.online() {
         println!("[input-server] cannot go online: {}", e);
         sys::exit_group(1);
@@ -340,14 +341,7 @@ fn serve(c: &LxCall, page: *mut u8) -> Answer {
     let r = match c.nr {
         LX_KCALL_DEVOPEN => (open(&cx, c.dev, c.args[1]), 0),
         0 if c.obj != LX_OBJ_NONE => read(&cx),
-        1 if c.obj != LX_OBJ_NONE => {
-            // Writes inject events (LED state and the like): accepted and ignored
-            match STATE.lock().files.get(&(c.obj as u32)) {
-                None => (EBADF, 0),
-                Some(f) if f.revoked => (ENODEV, 0),
-                Some(_) => ((cx.args[2].min(1 << 30) / 24 * 24) as i64, 0),
-            }
-        }
+        1 if c.obj != LX_OBJ_NONE => (write(&cx), 0),
         16 if c.obj != LX_OBJ_NONE => (ioctl(&cx), 0),
         _ => (ENOSYS, 0),
     };
@@ -418,12 +412,61 @@ fn read(cx: &Cx) -> Answer {
     }
 }
 
+// wave12 CK begin
+/// Serializes changes of the keyboard lights (the state and the kernel call in one order).
+static LEDS: spin::Mutex<()> = spin::Mutex::new(());
+/// Largest part of a write looked at for `EV_LED` events (bytes: 170 events).
+const WRITE_SCAN: usize = 24 * 170;
+
+/// `write` of an event device: events injected. On the keyboard, `EV_LED` events (KWin's
+/// and libinput's lights) go to the kernel, which drives the PS/2 and USB keyboards' lights
+/// (Num and Caps Lock; Scroll Lock is the kernel's own, toggled by its key); everything else
+/// is accepted and ignored. Whole events are taken.
+fn write(cx: &Cx) -> i64 {
+    let len = (cx.args[2].min(1 << 30) / 24 * 24) as usize;
+    let dev = match STATE.lock().files.get(&(cx.c.obj as u32)) {
+        None => return EBADF,
+        Some(f) if f.revoked => return ENODEV,
+        Some(f) => f.dev,
+    };
+    if dev == 0 && len > 0 {
+        let buf = match cx.copy_in(cx.args[1], len.min(WRITE_SCAN)) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
+        let _l = LEDS.lock();
+        // (from the kernel's: Scroll Lock is toggled there by its key)
+        leds_from_kernel();
+        let old = STATE.lock().tr.leds;
+        let new = xlate::led_write(&buf, old);
+        if new != old {
+            STATE.lock().tr.leds = new;
+            if let Err(e) = sys::lx_obj(LX_OBJ_INPUT_CTL, INPUT_CTL_SET_LEDS, new as u64, 0) {
+                println!("[input-server] cannot set the keyboard lights: {}", e);
+            }
+        }
+    }
+    len as i64
+}
+
+/// The keyboard lights as the kernel keeps them (a new instance starts from them).
+fn leds_from_kernel() {
+    if let Ok(l) = sys::lx_obj(LX_OBJ_INPUT_CTL, INPUT_CTL_GET_LEDS, 0, 0) {
+        STATE.lock().tr.leds = l as u8 & 7;
+    }
+}
+// wave12 CK end
+
 /// `ioctl` of an event device.
 fn ioctl(cx: &Cx) -> i64 {
     let slot = cx.c.obj as u32;
     let (cmd, arg) = (cx.args[1], cx.args[2]);
     // (the state queries see what is already in the ring)
     pump();
+    // wave12 CK: EVIOCGLED answers the kernel's lights (Scroll Lock is toggled there)
+    if (cmd >> 8) & 0xFF == 0x45 && cmd & 0xFF == 0x19 {
+        leds_from_kernel();
+    }
     let answer = {
         let st = STATE.lock();
         let Some(f) = st.files.get(&slot) else { return EBADF };

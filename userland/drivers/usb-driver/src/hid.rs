@@ -131,6 +131,21 @@ pub fn keyboard_changes(prev: &[u8; 8], cur: &[u8; 8], mut emit: impl FnMut(u8))
     }
 }
 
+// wave12 CK begin
+/// `SET_REPORT`'s request type: host to device, class, interface.
+pub const SET_REPORT_TYPE: u8 = 0x21;
+/// The HID class request `SET_REPORT`.
+pub const SET_REPORT: u8 = 0x09;
+/// `SET_REPORT`'s value: report type 2 (output) in the high byte, report ID 0.
+pub const SET_REPORT_OUTPUT: u16 = 0x0200;
+
+/// The boot keyboard's output report for lights `leds` (Linux `EV_LED` order: Num Lock 1,
+/// Caps Lock 2, Scroll Lock 4; Compose and Kana, bits 3 and 4, stay off).
+pub fn led_report(leds: u8) -> u8 {
+    leds & 7
+}
+// wave12 CK end
+
 /// A value in a report: bit offset (after the report ID), size, logical range.
 #[derive(Clone, Copy)]
 pub struct Field {

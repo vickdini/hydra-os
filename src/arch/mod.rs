@@ -98,6 +98,8 @@ pub mod idt;
 pub mod iommu;
 /// 8042 PS/2 keyboard controller and Scancode Set 1 decoder.
 pub mod keyboard;
+/// Keyboard lights: the USB report and PS/2 command bytes (wave 12, Group CK).
+pub mod kbd_led;
 /// 8042 PS/2 auxiliary pointing device (mouse) 3-byte packet driver.
 pub mod mouse;
 /// VMware's absolute pointer behind QEMU's PS/2 mouse (the guest pointer follows the host's).

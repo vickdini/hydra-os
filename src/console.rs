@@ -1068,6 +1068,7 @@ pub fn toggle_scroll_lock() -> bool {
     let current = SCROLL_LOCK.load(Ordering::Relaxed);
     let new_val = !current;
     SCROLL_LOCK.store(new_val, Ordering::Relaxed);
+    crate::arch::keyboard::update_leds(); // wave12 CK: the Scroll Lock light follows
     new_val
 }
 
@@ -1078,6 +1079,7 @@ pub fn toggle_scroll_lock() -> bool {
 /// * `active` - `true` to enable Scroll Lock, `false` to disable it.
 pub fn set_scroll_lock(active: bool) {
     SCROLL_LOCK.store(active, Ordering::Relaxed);
+    crate::arch::keyboard::update_leds(); // wave12 CK: the Scroll Lock light follows
 }
 
 /// Returns the maximum scroll offset available in the scrollback buffer.
