@@ -343,3 +343,29 @@ fn pctcpu_decays_toward_the_rate() {
     // the same instant asked twice: unchanged
     assert_eq!(pctcpu_next(Some(prev), prev.0, 0, prev.1), prev.2);
 }
+
+// ---------------------------------------------------------------- procctl reaper tree
+
+mod reap {
+    use crate::personality::fbsd_reap::*;
+
+    fn n(pid: u64, ppid: u64, reaper: bool) -> Node {
+        Node { pid, ppid, reaper, zombie: false, stopped: false }
+    }
+
+    #[test]
+    fn reaper_lists_and_subtrees() {
+        // 1 init; 10 reaper; 11 child of 10 with 12 under it; 13 a nested reaper with 14
+        let t = [n(1, 1, false), n(10, 1, true), n(11, 10, false), n(12, 11, false), n(13, 10, true), n(14, 13, false), n(20, 1, false)];
+        assert_eq!(reaper_of(&t, 10, true), Some(10));
+        assert_eq!(reaper_of(&t, 12, true), Some(10));
+        assert_eq!(reaper_of(&t, 14, true), Some(13));
+        assert_eq!(reaper_of(&t, 13, false), Some(10));
+        assert_eq!(reaper_of(&t, 20, true), None, "init is no reaper here");
+        let l: Vec<(u64, u64)> = reap_list(&t, 10).iter().map(|(x, s)| (x.pid, *s)).collect();
+        assert_eq!(l, vec![(11, 11), (12, 11), (13, 13)], "14 belongs to the nested reaper");
+        let d: Vec<u64> = descendants(&t, 10).iter().map(|(x, _)| x.pid).collect();
+        assert_eq!(d, vec![11, 12, 13, 14], "kill reaches every descendant");
+        assert!(descendants(&t, 20).is_empty());
+    }
+}

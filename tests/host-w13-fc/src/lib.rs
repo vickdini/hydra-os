@@ -10,6 +10,8 @@ pub mod personality {
     pub mod fbsd_fnx;
     #[path = "../../../../src/personality/fbsd_kinfo.rs"]
     pub mod fbsd_kinfo;
+    #[path = "../../../../src/personality/fbsd_reap.rs"]
+    pub mod fbsd_reap;
 }
 
 /// hydra-rt's FreeBSD layouts (the services' shared file).
