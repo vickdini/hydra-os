@@ -137,14 +137,14 @@ fn takeover_needs_the_framebuffer() {
 #[test]
 fn usb_input_task() {
     let _g = serial();
-    // No USB input driver online: nothing started
+    // No USB input driver online: only the lights' log task starts (wave12 CK)
     usb_input::start();
-    assert!(stubs::take_calls().is_empty());
+    assert_eq!(stubs::take_calls(), vec!["task::spawn kbd-leds".to_string()]);
     stubs::answer("svc::online", 1);
     usb_input::start();
     let ep = hydra_hosttests_t32::ipc::protocol::ENDPOINT_INPUT_DEV;
-    assert_eq!(stubs::take_calls(), vec![format!("svc::notify_on_irq {ep}"), "task::spawn usb-input".to_string()]);
-    let task = stubs::task::SPAWNED.with_borrow(|s| s[0]);
+    assert_eq!(stubs::take_calls(), vec!["task::spawn kbd-leds".to_string(), format!("svc::notify_on_irq {ep}"), "task::spawn usb-input".to_string()]);
+    let task = stubs::task::SPAWNED.with_borrow(|s| *s.last().unwrap());
     // The window: a key (scancode 0x1E), a relative motion, an absolute position, junk
     let mut w = vec![0u8; 64];
     w[0..8].copy_from_slice(&[1, 0x1E, 0, 0, 0, 0, 0, 0]);

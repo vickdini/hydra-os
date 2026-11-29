@@ -89,7 +89,8 @@ fn a_bare_root_gets_the_device_tree() {
     assert!(ue.contains("PRODUCT=11/1/1/ab41\n") && ue.contains("EV=120013\n") && ue.contains("MSC=10\n") && ue.contains("LED=7\n"), "{ue}");
     assert!(ue.contains("MODALIAS=input:b0011v0001p0001eAB41-e0,1,4,11,14,k1,2,"), "{ue}");
     assert_eq!(text(&format!("{kbd}/capabilities/rel")), "0\n");
-    assert_eq!(text(&format!("{kbd}/capabilities/key")), "e000ffff01ffffff fffffffffffffffe
+    // wave12 CK: the media keys (113-115, 163-166, 224-225) are keyboard keys too
+    assert_eq!(text(&format!("{kbd}/capabilities/key")), "300000000 7800000000 e00effff01ffffff fffffffffffffffe
 ");
     assert!(text("/run/udev/data/c13:64").contains("E:ID_INPUT_KEYBOARD=1\n"));
     assert!(text("/run/udev/data/c13:65").contains("E:ID_INPUT_MOUSE=1\n"));
