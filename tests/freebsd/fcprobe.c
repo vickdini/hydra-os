@@ -298,6 +298,31 @@ static void t_pty(void)
 	ioctl(m, TIOCSWINSZ, &ws);
 	ioctl(s, TIOCGWINSZ, &back);
 	CHECK("pty-winsz", back.ws_row == 30 && back.ws_col == 100, "rows %d cols %d", back.ws_row, back.ws_col);
+	/* login_tty in a child (script(1), forkpty): setsid, TIOCSCTTY, the slave as 0/1/2 */
+	int pp[2];
+	pipe(pp);
+	pid_t c = fork();
+	if (c == 0) {
+		close(m);
+		int out = dup(pp[1]);
+		pid_t sid = setsid();
+		int e1 = errno;
+		pid_t gs = getsid(0);
+		int r1 = tcsetsid(s, sid);
+		int e2 = errno;
+		char msg[160];
+		snprintf(msg, sizeof msg, "setsid %d (errno %d) getsid %d tcsetsid %d (errno %d) pid %d", (int)sid, e1, (int)gs, r1, e2, (int)getpid());
+		int r = login_tty(s);
+		snprintf(msg + strlen(msg), sizeof msg - strlen(msg), " login_tty %d isatty0 %d", r, isatty(0));
+		write(out, msg, strlen(msg) + 1);
+		_exit(0);
+	}
+	close(pp[1]);
+	char buf[200] = "";
+	read(pp[0], buf, sizeof buf - 1);
+	waitpid(c, NULL, 0);
+	CHECK("pty-login-tty", strstr(buf, "login_tty 0 isatty0 1") != NULL, "%s", buf);
+	close(pp[0]);
 	close(m);
 	close(s);
 }

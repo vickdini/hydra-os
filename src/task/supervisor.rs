@@ -956,7 +956,10 @@ pub fn supervisor_init() {
         // the console prints straight away meanwhile (decision 12, design 3.6)
         sup.services.push(ServiceDescriptor::new("tty_server", crate::ipc::protocol::ENDPOINT_TTY_SERVER, TTY_SERVER_ELF, tty_server_args, no_grants).linux_service(
             crate::ipc::protocol::LXS_TTY,
-            crate::lx::restart::RestartClass::FailObjects,
+            // wave13 GFC: Transparent: a restart takes the pseudo-terminals back from its kept
+            // records (settings, window size, session, foreground group, ends); a second
+            // crash within 30 s drops to FailObjects (the ladder)
+            crate::lx::restart::RestartClass::Transparent,
             "tty",
         ));
         service::set_signal_hook(crate::ipc::protocol::ENDPOINT_TTY_SERVER, crate::lx::on_signal_for::<{ crate::ipc::protocol::ENDPOINT_TTY_SERVER }>);

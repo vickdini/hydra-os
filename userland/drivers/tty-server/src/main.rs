@@ -90,6 +90,12 @@ fn main(args: &[&str]) {
     svcrt::notes::init(svc.window().as_mut_ptr(), on_note);
     svcrt::objs::init(svc.area, ENDPOINT_TTY_SERVER);
     AREA.store(svc.area as u64, Ordering::Release);
+    // wave13 FC: a restart takes the pseudo-terminals back (their settings and ends)
+    kept_init();
+    let adopted = adopt_pairs();
+    if adopted > 0 {
+        println!("[tty-server] took back {} pseudo-terminal ends", adopted);
+    }
     // The console's attach state before the first call (a restarted instance finds a program
     // on the console)
     if let Some((st, _)) = cons_poll(u64::MAX) {
@@ -154,10 +160,104 @@ fn set_ready(slot: u32, bits: u32, arrived: bool) {
 
 /// Rings the doorbell if watched words changed.
 fn flush() {
+    save_kept(); // wave13 FC
     if DIRTY.swap(false, Ordering::AcqRel) {
         sys::svc_signal(ENDPOINT_TTY_SERVER, LX_SIGNAL_OBJS);
     }
 }
+
+// wave13 FC begin
+// ----------------------------------------------------------------------
+// Restart state: the pseudo-terminals across a restart (Transparent class)
+// ----------------------------------------------------------------------
+
+/// The kept-state area: record N is pseudo-terminal N's ([`ttys::Ttys::pair_records`]).
+static KEPT: spin::Mutex<Option<hydra_rt::kept::Kept>> = spin::Mutex::new(None);
+/// What the records hold now (only changed records are written).
+static SAVED: spin::Mutex<alloc::collections::BTreeMap<u32, Vec<u8>>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
+const KEPT_LAYOUT: u32 = 1;
+
+/// Maps and checks the kept state, before going online.
+fn kept_init() {
+    let size = hydra_rt::kept::Kept::size_for(ttys::KEPT_PAIRS as usize, ttys::PAIR_REC);
+    match sys::lx_svc_kept(size) {
+        Ok(p) => {
+            // SAFETY: the kernel mapped `size` bytes at `p` for this process alone
+            let (k, a) = unsafe { hydra_rt::kept::Kept::open(p, size, KEPT_LAYOUT, ttys::PAIR_REC) };
+            if !a.fresh && a.records > 0 {
+                println!("[tty-server] kept state: {} pseudo-terminals ({} bad records)", a.records, a.bad_records);
+            }
+            *KEPT.lock() = Some(k);
+        }
+        Err(e) => println!("[tty-server] no kept state: {}", e),
+    }
+}
+
+/// Writes the records of the pairs that changed since the last call (after each call).
+fn save_kept() {
+    let recs = TTYS.lock().pair_records();
+    let mut saved = SAVED.lock();
+    let mut kept = KEPT.lock();
+    let Some(k) = kept.as_mut() else { return };
+    for (i, r) in &recs {
+        if saved.get(i) != Some(r) {
+            k.put(*i as usize, r);
+            saved.insert(*i, r.clone());
+        }
+    }
+    let gone: Vec<u32> = saved.keys().filter(|i| !recs.contains_key(i)).copied().collect();
+    for i in gone {
+        k.clear(i as usize);
+        saved.remove(&i);
+    }
+}
+
+/// A Transparent restart: the old instance's pseudo-terminal ends are taken back from the
+/// kept records (the ends still open in the kernel); every other old object is dead.
+/// Returns how many ends came back.
+fn adopt_pairs() -> usize {
+    let mut found: Vec<LxSvcObj> = Vec::new();
+    let mut buf = [LxSvcObj::default(); 64];
+    let mut start = 0u32;
+    while let Ok(n) = sys::lx_svc_list(&mut buf, start) {
+        if n == 0 {
+            break;
+        }
+        found.extend_from_slice(&buf[..n]);
+        start = buf[n - 1].slot + 1;
+    }
+    let recs: Vec<Vec<u8>> = KEPT.lock().as_ref().map_or(Vec::new(), |k| (0..ttys::KEPT_PAIRS as usize).filter_map(|i| k.get(i).map(|b| b.to_vec())).collect());
+    if found.is_empty() {
+        if let Some(k) = KEPT.lock().as_mut() {
+            for i in 0..ttys::KEPT_PAIRS as usize {
+                k.clear(i);
+            }
+        }
+        return 0;
+    }
+    let ptys: alloc::collections::BTreeSet<u32> = found.iter().filter(|o| o.kind == LX_OBJ_KIND_PTY_M || o.kind == LX_OBJ_KIND_PTY_S).map(|o| o.slot).collect();
+    let refs: Vec<&[u8]> = recs.iter().map(|r| r.as_slice()).collect();
+    let taken = TTYS.lock().restore_pairs(&refs, &|s| ptys.contains(&s));
+    for o in &found {
+        if !taken.contains(&o.slot) {
+            let _ = sys::lx_svc_dead(o.slot);
+        }
+    }
+    if sys::lx_svc_adopt().is_err() {
+        // (not a Transparent restart: the kernel made them stale)
+        *TTYS.lock() = Ttys::new();
+        return 0;
+    }
+    let mut n = 0;
+    for &s in &taken {
+        if svcrt::objs::reserve(s) {
+            n += 1;
+        }
+    }
+    with(|t, g| t.publish_all(g));
+    n
+}
+// wave13 FC end
 
 // ----------------------------------------------------------------------
 // The glue: what the state asks of the kernel
@@ -811,7 +911,16 @@ fn open(cx: &Cx, rdev: u64, flags: u64, who: &Caller) -> i64 {
         Err(e) => return e,
     };
     match (major, minor) {
-        (5, 2) => match with(|t, g| t.open_master(slot, cx.c.euid, g).map(|i| t.set_inst(i, inst))) {
+        (5, 2) => match with(|t, g| {
+            t.open_master(slot, cx.c.euid, g).map(|i| {
+                t.set_inst(i, inst);
+                // wave13 FC: FreeBSD's pairs are never locked (openpty: posix_openpt,
+                // grantpt, unlockpt, open the slave)
+                if cx.c.pers == LX_PERS_FREEBSD {
+                    t.unlock(i);
+                }
+            })
+        }) {
             Ok(_) => install(cx, slot, LX_OBJ_KIND_PTY_M, flags, (0o020666, 0, 0), b"/dev/ptmx", 2, rdev),
             Err(e) => {
                 svcrt::objs::free(slot);
@@ -837,7 +946,10 @@ fn open(cx: &Cx, rdev: u64, flags: u64, who: &Caller) -> i64 {
                 1 => 2,
                 _ => 6,
             };
-            match with(|t, g| t.open_slave(index, slot, flags & O_NOCTTY != 0, want, who, &|gid| cx.in_group(gid), g)) {
+            // (wave13 FC: FreeBSD never makes a terminal controlling on open: only TIOCSCTTY
+            // does, as login_tty after setsid; script(1) opens the slave as a session leader)
+            let noctty = flags & O_NOCTTY != 0 || cx.c.pers == LX_PERS_FREEBSD;
+            match with(|t, g| t.open_slave(index, slot, noctty, want, who, &|gid| cx.in_group(gid), g)) {
                 Ok(node) => install_slave(cx, slot, index, node, flags),
                 Err(e) => {
                     svcrt::objs::free(slot);

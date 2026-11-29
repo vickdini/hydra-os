@@ -296,3 +296,38 @@ fn procctl(a: [u64; 6]) -> i64 {
         }
     }
 }
+
+// ----------------------------------------------------------------------
+// O_EXEC / O_SEARCH descriptors
+// ----------------------------------------------------------------------
+
+/// The open-file flag bit that marks a FreeBSD `O_EXEC`/`O_SEARCH` open (Linux has `O_PATH`
+/// for both, and `F_GETFL` must give FreeBSD's `O_EXEC` back). Bit 31: no Linux open flag.
+pub const EXEC_MARK: u32 = 0x8000_0000;
+/// FreeBSD `O_EXEC` (= `O_SEARCH`).
+pub const FBSD_O_EXEC: u64 = 0x0004_0000;
+
+/// After a FreeBSD `open`/`openat` with flags `fflags` gave descriptor `r`: an `O_EXEC`
+/// open (no read or write access) marks its open file. Returns `r`.
+pub fn after_open(r: i64, fflags: u64) -> i64 {
+    if r >= 0 && fflags & FBSD_O_EXEC != 0 && fflags & 3 == 0 {
+        crate::task::with_current_fds_mut(|fds| {
+            if let Some(FileDescriptor::Vnode(f)) = fds.get(r as usize) {
+                f.lock().flags |= EXEC_MARK;
+            }
+        });
+    }
+    r
+}
+
+/// FreeBSD `F_GETFL` of descriptor `fd` given the translated flags `f`: an `O_EXEC` open shows
+/// `O_EXEC`, not `O_PATH`.
+pub fn getfl_exec(fd: u64, f: i64) -> i64 {
+    const FBSD_O_PATH: i64 = 0x0040_0000;
+    let marked = crate::task::with_current_fds_mut(|fds| matches!(fds.get(fd as i32 as usize), Some(FileDescriptor::Vnode(v)) if v.lock().flags & EXEC_MARK != 0));
+    if marked {
+        (f & !FBSD_O_PATH) | FBSD_O_EXEC as i64
+    } else {
+        f
+    }
+}
