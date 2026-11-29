@@ -1146,8 +1146,15 @@ pub(crate) fn dispatch_checked(frame: &mut SyscallFrame) -> i64 {
             }
             let length = arg1 as usize;
             let res = crate::task::with_current_fds_mut(|fds| {
-                if let Some(crate::fs::FileDescriptor::MemFd { memfd, .. }) = fds.get(fd) {
-                    memfd.lock().truncate(length).map(|()| 0)
+                if let Some(crate::fs::FileDescriptor::MemFd { memfd, flags }) = fds.get(fd) {
+                    // wave13 GFG: not open for writing EINVAL, the seals EPERM (as Linux and
+                    // FreeBSD; a Wayland client's buffer is sealed against shrinking)
+                    if flags & 3 == 0 {
+                        return Err(-EINVAL);
+                    }
+                    let mut m = memfd.lock();
+                    memfd::resize_sealed(m.seals, m.size(), length)?;
+                    m.truncate(length).map(|()| 0)
                 } else if let Some(crate::fs::FileDescriptor::File { .. }) = fds.get(fd) {
                     Ok(0)
                 } else {

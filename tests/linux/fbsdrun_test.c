@@ -18,7 +18,8 @@
  *   M5 /tmp/fbsdinfo (sysctl, stat, getdirentries, bidirectional pipes) and fbsdthr above
  *   tools: ps aux, top -b -d 1, df -h, id, uname -a, date +%s, and vi in a pseudo-terminal
  *      (insert a line, :wq, the file has it)
- * DIR also holds fbinfo (FreeBSD's fbsdinfo, the suite's fbinfo.elf).
+ * DIR also holds fbinfo (FreeBSD's fbsdinfo, the suite's fbinfo.elf) and (wave 13, Group FG)
+ * fbsdshm.elf (tests/freebsd/fbsdshm.c: memfd/shm_open2/seals/SCM_RIGHTS/LOCAL_PEERCRED).
  * Prints "ok NAME" / "FAIL NAME ..."; last line "FBSDRUN-DONE fails=N" (or "... skipped").
  * Build: gcc -O1 -w -o fbsdrun.elf fbsdrun_test.c
  */
@@ -323,6 +324,17 @@ int main(int argc, char **argv)
     if (vf >= 0)
         close(vf);
     check("vi in a pseudo-terminal (insert, :wq)", st == 0 && strcmp(vb, "hello from vi\n") == 0, st, out);
+
+    /* wave13 GFG: shared memory as Wayland clients use it (memfd, shm_open2, seals, named
+     * objects, SCM_RIGHTS, LOCAL_PEERCRED): DIR/fbsdshm.elf (the suite copies it there) */
+    snprintf(path, sizeof path, "%s/fbsdshm.elf", dir);
+    if (copy(path, ROOT "/tmp/fbsdshm") == 0) {
+        char *sh[] = { "/tmp/fbsdshm", NULL };
+        st = run(sh, out, sizeof out, 60);
+        check("fbsdshm (memfd, shm_open2, seals, SCM_RIGHTS, LOCAL_PEERCRED)", st == 0 && strstr(out, "FBSDSHM-DONE fails=0"), st, out);
+    } else {
+        check("fbsdshm: no DIR/fbsdshm.elf (add fbsdshm to the suite's EXTRA_TESTS)", 0, -1, "");
+    }
 
     printf("FBSDRUN-DONE fails=%d\n", fails);
     return fails != 0;

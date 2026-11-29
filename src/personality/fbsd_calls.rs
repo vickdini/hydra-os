@@ -439,6 +439,8 @@ pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
         150..=199 => super::fbsd_svc::local_call(id, f, a),
         // wave12 CT: calls added after the kyua numbers (12-C)
         100..=119 => super::fbsd_ct::local_call(id, f, a),
+        // wave13 GFG: shared memory for graphical programs
+        240..=269 => super::fbsd_fg::local_call(id, f, a),
         // --- fixed answers ---
         L_ZERO => Ret::of(0),
         L_EPERM => Ret::of(EPERM),

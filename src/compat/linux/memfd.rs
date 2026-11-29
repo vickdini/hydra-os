@@ -43,6 +43,20 @@ pub const MFD_CLOEXEC: u32 = 0x0001;
 /// `memfd_create` flag: allow file sealing operations (`F_ADD_SEALS`) on this descriptor.
 pub const MFD_ALLOW_SEALING: u32 = 0x0002;
 
+/// `F_SEAL_SHRINK`: the size may not go down.
+pub const F_SEAL_SHRINK: u32 = 0x0002;
+/// `F_SEAL_GROW`: the size may not go up.
+pub const F_SEAL_GROW: u32 = 0x0004;
+
+/// wave13 GFG: whether seals `seals` let `ftruncate` change the size from `old` to `new`
+/// (`EPERM` against `F_SEAL_SHRINK` / `F_SEAL_GROW`, as Linux's `shmem_setattr`).
+pub fn resize_sealed(seals: u32, old: usize, new: usize) -> Result<(), i64> {
+    if (new < old && seals & F_SEAL_SHRINK != 0) || (new > old && seals & F_SEAL_GROW != 0) {
+        return Err(-1);
+    }
+    Ok(())
+}
+
 /// In-kernel representation of an anonymous shared memory file descriptor (`memfd_create`).
 ///
 /// # Concurrency & Thread Safety
