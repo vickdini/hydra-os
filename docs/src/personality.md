@@ -50,6 +50,23 @@ tarball only checks it). It also installs the wrapper `/usr/local/bin/freebsd`.
 | hydra-shell | `freebsd [program [args]]` (alias `fbsd`): runs it in the FreeBSD root like `linux chroot`; the root is the pool's `/freebsd` if it has one, else `/ubuntu/freebsd`; a bare name is looked up in `/bin`, `/usr/bin`, `/sbin`, `/usr/sbin`, `/rescue`; no program: `/bin/sh` |
 | Linux (Ubuntu) | `freebsd program [args]` (the wrapper: `chroot /freebsd ...`, through `sudo` for other users than root) |
 
+Wave 13 (Group FG): the wrapper reaches the **desktop session**. As root (other users go
+through `sudo`, which a rule in `/etc/sudoers.d/hydra-freebsd` allows without a password, so
+the KDE menu can start FreeBSD programs) it enters a mount namespace of the program's own
+(`unshare --mount`: Hydra refuses binds in the initial namespace, and nothing stays mounted
+afterwards), binds the caller's `/run/user/UID` (Wayland's `wayland-0`, the D-Bus session
+bus, PipeWire) and `/tmp/.X11-unix` onto the same paths inside `/freebsd`, and runs the
+program as the caller (`chroot --userspec` with sudo's `SUDO_UID`/`SUDO_GID`, never ids the
+caller passes) with a clean environment: `HOME` (a directory of the same name made inside
+`/freebsd`), `PATH`, `XDG_RUNTIME_DIR` and the session variables the caller had
+(`WAYLAND_DISPLAY`, `DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`, `XDG_*`, `QT_*`, the locale, a few
+Mesa/EGL debugging ones). A bind shows the same socket node, and lx-ipc finds a Unix socket
+by its node, so a FreeBSD client's `connect` reaches KWin's own socket; `SO_PEERCRED` (Linux
+side) and `LOCAL_PEERCRED` (FreeBSD side) answer with the real ids both ways. The kernel's
+`bind`/`connect` path (`compat/linux/unix.rs`, which walks paths through bind mounts) reads a
+FreeBSD caller's `sockaddr_un` (`sun_len`, one-byte family) too.
+
+
 ## How a system call finds its table
 
 ```text
@@ -149,6 +166,18 @@ A kqueue is a character-device descriptor (`Kqueue`), dropped from the child by
 descriptors' readiness and wait queues as `epoll_wait` does, plus timers, the signal counts
 (`count_signal`), process exits (`on_exit`) and a 100 ms look at files, vnodes and processes.
 `linux trace on [filter]` also logs FreeBSD calls (`[ftrace] tid name(args) = result`).
+
+### Shared memory, eventfd, the DRM device (wave 13, Group FG)
+
+| Calls | Where |
+|---|---|
+| `shm_open2` (`SHM_ANON`, named), `shm_unlink`, `shm_rename`; FreeBSD's `memfd_create` is the C library over `shm_open2` | `fbsd_fg.rs` (rows `fbsd_fg::ROWS`, handler ids 240-269), rules in `fbsd_fg_xlat.rs`: a kernel memory file (`FileDescriptor::MemFd`, as Linux's `memfd_create`); named objects in a kernel name table (owner, group, mode; `O_CREAT`/`O_EXCL`/`O_TRUNC`; `EACCES`); without `SHM_ALLOW_SEALING` the object starts with `F_SEAL_SEAL` |
+| `__specialfd` (`eventfd()`, `inotify_init1()`) | `fbsd_fg.rs`: Linux `eventfd2` / `inotify_init1` with the flags translated (glib's main loop, Mesa and libwayland's epoll-shim need eventfds) |
+| `ioctl` on `/dev/dri/card0` | display-server (`fbsd.rs`): FreeBSD's command encoding (`IOC_IN`/`IOC_OUT` swapped, 13-bit length) turned into Linux's for `pers == 2`; the DRM structures are the same |
+
+`ftruncate` of a memory file now honours `F_SEAL_SHRINK`/`F_SEAL_GROW` (`EPERM`) and refuses a
+read-only descriptor (`EINVAL`), for Linux callers too.
+
 
 ## Results, restarts
 
