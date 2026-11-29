@@ -93,6 +93,18 @@ const SET1: [u16; 0x66] = [
 /// Shift, Alt, GUI, then the right ones.
 const MODIFIERS: [u16; 8] = [0x1D, 0x2A, 0x38, 0x15B, 0x11D, 0x36, 0x138, 0x15C];
 
+/// The set-1 code of keyboard-page usage `k` (0: none): [`SET1`], and (wave12 CK) the
+/// keyboard page's own volume keys (0x7F mute, 0x80 up, 0x81 down; QEMU's `usb-kbd` sends
+/// them so) as the E0 codes of PS/2 laptops.
+pub fn set1_of(k: u8) -> u16 {
+    match k {
+        0x7F => 0x120,
+        0x80 => 0x130,
+        0x81 => 0x12E,
+        _ => SET1.get(k as usize).copied().unwrap_or(0),
+    }
+}
+
 /// Emits the scancode bytes of one key press or release.
 fn emit_key(code: u16, release: bool, emit: &mut impl FnMut(u8)) {
     if code == 0 {
@@ -114,8 +126,8 @@ pub fn keyboard_changes(prev: &[u8; 8], cur: &[u8; 8], mut emit: impl FnMut(u8))
         }
     }
     for &k in &prev[2..8] {
-        if k >= 4 && (k as usize) < SET1.len() && !cur[2..8].contains(&k) {
-            emit_key(SET1[k as usize], true, &mut emit);
+        if k >= 4 && set1_of(k) != 0 && !cur[2..8].contains(&k) {
+            emit_key(set1_of(k), true, &mut emit);
         }
     }
     for (bit, &code) in MODIFIERS.iter().enumerate() {
@@ -125,8 +137,8 @@ pub fn keyboard_changes(prev: &[u8; 8], cur: &[u8; 8], mut emit: impl FnMut(u8))
         }
     }
     for &k in &cur[2..8] {
-        if k >= 4 && (k as usize) < SET1.len() && !prev[2..8].contains(&k) {
-            emit_key(SET1[k as usize], false, &mut emit);
+        if k >= 4 && set1_of(k) != 0 && !prev[2..8].contains(&k) {
+            emit_key(set1_of(k), false, &mut emit);
         }
     }
 }

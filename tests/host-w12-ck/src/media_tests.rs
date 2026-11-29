@@ -99,3 +99,17 @@ fn input_server_turns_the_e0_codes_into_media_key_codes() {
         assert!(caps[key as usize / 8] & (1 << (key % 8)) != 0, "capability {key}");
     }
 }
+
+#[test]
+fn boot_keyboard_volume_usages() {
+    // The keyboard page's mute / volume up / volume down (QEMU's usb-kbd, some keyboards)
+    assert_eq!(crate::hid::set1_of(0x7F), 0x120);
+    assert_eq!(crate::hid::set1_of(0x80), 0x130);
+    assert_eq!(crate::hid::set1_of(0x81), 0x12E);
+    assert_eq!(crate::hid::set1_of(0x04), 0x1E, "a");
+    assert_eq!(crate::hid::set1_of(0x66), 0, "power: not mapped");
+    let mut v = Vec::new();
+    crate::hid::keyboard_changes(&[0; 8], &[0, 0, 0x80, 0, 0, 0, 0, 0], |b| v.push(b));
+    crate::hid::keyboard_changes(&[0, 0, 0x80, 0, 0, 0, 0, 0], &[0; 8], |b| v.push(b));
+    assert_eq!(v, vec![0xE0, 0x30, 0xE0, 0xB0]);
+}
