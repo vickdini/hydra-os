@@ -383,3 +383,14 @@ fn ev_clear_read_on_a_growing_file_fires_on_each_append() {
     assert!(k.collect(8, 0, |_| f(40, 40)).is_empty());
     assert_eq!(k.collect(8, 0, |_| f(45, 40))[0].data, 5);
 }
+
+#[test]
+fn ev_clear_read_with_an_edge_count_that_moves_on_reads() {
+    // a server object whose readiness edge count grows on every change of its word
+    let mut k = KqCore::new();
+    k.apply(&kev(3, filt::READ, ev::ADD | ev::CLEAR, 0, 0), &tgt_fd(5)).unwrap();
+    let p = |n: i64, edge: u64| Probe { active: n > 0, data: n, edge, ..Default::default() };
+    assert_eq!(k.collect(8, 0, |_| p(2, 5)).len(), 1);
+    assert!(k.collect(8, 0, |_| p(1, 6)).is_empty(), "a read");
+    assert_eq!(k.collect(8, 0, |_| p(2, 7)).len(), 1, "an arrival");
+}

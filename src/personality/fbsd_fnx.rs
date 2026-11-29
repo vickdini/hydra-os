@@ -740,7 +740,7 @@ impl KqCore {
                         // wave13 FC: with EV_CLEAR only new data (or EOF) fires again: a
                         // read that leaves bytes behind is no new event (FreeBSD activates
                         // the knote on arrivals, not on reads)
-                        if fresh && k.flags & ev::CLEAR != 0 && k.filter == filt::READ && k.last_edge != u64::MAX && !p.eof && p.edge < k.last_edge {
+                        if fresh && k.flags & ev::CLEAR != 0 && k.filter == filt::READ && k.last_edge != u64::MAX && !p.eof && (p.edge < k.last_edge || p.data < k.last_data) {
                             k.last_edge = p.edge;
                             k.last_data = p.data;
                             fresh = false;
@@ -756,6 +756,11 @@ impl KqCore {
                             }
                             true
                         } else {
+                            // (the data seen now: a later arrival is told by more data than
+                            // this, a read by less)
+                            if k.flags & ev::CLEAR != 0 && k.last_edge != u64::MAX {
+                                k.last_data = p.data;
+                            }
                             false
                         }
                     }
