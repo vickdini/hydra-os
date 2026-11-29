@@ -501,6 +501,9 @@ pub struct Process {
     pub zombie: bool,
     /// wave12 GFN: the wait status once it exited.
     pub exit_status: Option<i32>,
+    /// wave13 FC: the process id and job-control stop (procctl's reaper tree).
+    pub pid: u64,
+    pub stopped: bool,
 }
 
 /// Process table (shared by all test threads, like the kernel's). Key by tgid.
@@ -789,6 +792,10 @@ pub mod linux_stubs {
         pub fn signal_pending() -> bool {
             crate::fake::SIGNAL_PENDING.get()
         }
+        /// wave13 FC: as `signal_pending` (the fake has no dispositions).
+        pub fn deliverable_pending() -> bool {
+            crate::fake::SIGNAL_PENDING.get()
+        }
         pub fn post_thread(pid: u64, _tid: u64, sig: u32) -> bool {
             crate::fake::POSTED.with_borrow_mut(|v| v.push((pid, sig, 0, 0, 0, 0)));
             process_exists(pid)
@@ -904,6 +911,10 @@ pub mod linux_stubs {
     pub mod vfs {
         use super::*;
         const EFAULT: i64 = -14;
+        /// *stub* wave13 FC: a descriptor's link text (F_KINFO); none on the host.
+        pub(crate) fn desc_link(_pid: u64, _fd: usize, _desc: crate::fs::FileDescriptor) -> alloc::string::String {
+            alloc::string::String::new()
+        }
 
         pub(crate) struct Creds {
             pub uid: u32,

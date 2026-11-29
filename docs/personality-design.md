@@ -1104,6 +1104,13 @@ every 0.5 s, plus FreeBSD `top -b`:
   longer terminals ("not a tty").
 - lx_proc killed twice 6 s apart while `top -b` ran: `top` kept printing, no error.
 
+**Linux budget** (`scratch/fc_lxb.sh`, lxbench, base eadc0c6 vs FC, alternating, twice each):
+`epoll_pipe` 1,252/1,347 ns base vs 1,531/1,210 ns FC (host noise; the second pair 1,347 vs
+1,210), `poll_pipe` 924/971 vs 982/864, `pipe_rw` 7,695/7,770 vs 8,840/7,466, `pty_rw` 8,834/7,641
+vs 9,481/7,590 (a first version that rewrote the pty records on every call cost 1.2 µs per
+`pty_rw`; now a fingerprint of the kept state is compared first). Nothing outside the noise;
+`kevent`'s extra calls run for FreeBSD callers only.
+
 ### 5.1 The BSD calls
 
 [personality-macos-syscalls.md](personality-macos-syscalls.md) lists XNU's **455 live BSD
