@@ -834,6 +834,13 @@ pub mod linux_stubs {
         pub fn alt_stack() -> (u64, u64, bool) {
             ALT.get()
         }
+        /// wave12 CT: as the kernel's: the signal's origin as Linux's `siginfo_t` (here a
+        /// `kill`: code 0, no sender), and no fault details.
+        pub fn take_siginfo(sig: u32) -> ([u8; 128], (u64, u64, u64)) {
+            let mut b = [0u8; 128];
+            b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+            (b, (0, 0, 0))
+        }
         pub fn set_current_mask(mask: u64) {
             MASK.set(mask);
         }
