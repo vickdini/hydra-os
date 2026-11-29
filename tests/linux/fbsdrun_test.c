@@ -18,7 +18,8 @@
  *   M5 /tmp/fbsdinfo (sysctl, stat, getdirentries, bidirectional pipes) and fbsdthr above
  *   tools: ps aux, top -b -d 1, df -h, id, uname -a, date +%s, and vi in a pseudo-terminal
  *      (insert a line, :wq, the file has it)
- * DIR also holds fbinfo (FreeBSD's fbsdinfo, the suite's fbinfo.elf).
+ * DIR also holds fbinfo (FreeBSD's fbsdinfo, the suite's fbinfo.elf) and (wave 13, Group FG)
+ * fbsdshm.elf (tests/freebsd/fbsdshm.c: memfd/shm_open2/seals/SCM_RIGHTS/LOCAL_PEERCRED).
  * Prints "ok NAME" / "FAIL NAME ..."; last line "FBSDRUN-DONE fails=N" (or "... skipped").
  * Build: gcc -O1 -w -o fbsdrun.elf fbsdrun_test.c
  */
@@ -32,12 +33,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sched.h>
+#include <sys/mount.h>
+#include <sys/sysmacros.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #define ROOT "/freebsd"
 static int fails;
+/* wave13 GFG: when set, run() binds this directory onto ROOT/tmp/fgbind first, in a mount
+ * namespace of the child's own (as the freebsd launcher binds /run/user/UID) */
+static const char *bind_dir;
 
 /* Runs argv[0] inside ROOT with a timeout; its stdout+stderr in out (NUL-terminated).
  * Returns the wait status, or -1. */
@@ -52,6 +61,10 @@ static int run(char *const argv[], char *out, size_t cap, int timeout)
         dup2(p[1], 2);
         close(p[0]);
         close(p[1]);
+        if (bind_dir && (unshare(CLONE_NEWNS) < 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0 || mount(bind_dir, ROOT "/tmp/fgbind", NULL, MS_BIND, NULL) < 0)) {
+            perror("bind");
+            _exit(125);
+        }
         if (chroot(ROOT) < 0 || chdir("/") < 0) {
             perror("chroot");
             _exit(126);
@@ -323,6 +336,64 @@ int main(int argc, char **argv)
     if (vf >= 0)
         close(vf);
     check("vi in a pseudo-terminal (insert, :wq)", st == 0 && strcmp(vb, "hello from vi\n") == 0, st, out);
+
+    /* wave13 GFG: shared memory as Wayland clients use it (memfd, shm_open2, seals, named
+     * objects, SCM_RIGHTS, LOCAL_PEERCRED): DIR/fbsdshm.elf (the suite copies it there) */
+    snprintf(path, sizeof path, "%s/fbsdshm.elf", dir);
+    if (copy(path, ROOT "/tmp/fbsdshm") == 0) {
+        char *sh[] = { "/tmp/fbsdshm", NULL };
+        st = run(sh, out, sizeof out, 60);
+        check("fbsdshm (memfd, shm_open2, seals, SCM_RIGHTS, LOCAL_PEERCRED)", st == 0 && strstr(out, "FBSDSHM-DONE fails=0"), st, out);
+        /* A Linux program's socket outside the FreeBSD root, reached through a bind mount
+         * (as KWin's wayland-0 through /run/user/UID): the FreeBSD side connects with its
+         * own sockaddr_un layout and checks LOCAL_PEERCRED; this side checks SO_PEERCRED */
+        mkdir("/tmp/fgsock", 0755);
+        mkdir(ROOT "/tmp/fgbind", 0755);
+        unlink("/tmp/fgsock/s");
+        int l = socket(AF_UNIX, SOCK_STREAM, 0);
+        struct sockaddr_un sa = { 0 };
+        sa.sun_family = AF_UNIX;
+        strcpy(sa.sun_path, "/tmp/fgsock/s");
+        int ok = l >= 0 && bind(l, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(l, 1) == 0;
+        pid_t srv = ok ? fork() : -1;
+        if (srv == 0) {
+            alarm(60);
+            int a = accept(l, NULL, NULL);
+            struct ucred uc;
+            socklen_t ul = sizeof uc;
+            char buf[16] = { 0 };
+            if (a < 0 || getsockopt(a, SOL_SOCKET, SO_PEERCRED, &uc, &ul) < 0 || read(a, buf, 5) != 5 || strcmp(buf, "hello") != 0)
+                _exit(2);
+            write(a, uc.uid == geteuid() && uc.pid > 0 ? "ok" : "no", 2);
+            _exit(uc.uid == geteuid() && uc.pid > 0 ? 0 : 3);
+        }
+        close(l);
+        char *sb[] = { "/tmp/fbsdshm", "/tmp/fgbind/s", NULL };
+        bind_dir = "/tmp/fgsock";
+        st = ok ? run(sb, out, sizeof out, 60) : -1;
+        bind_dir = NULL;
+        int sst = -1;
+        if (srv > 0)
+            waitpid(srv, &sst, 0);
+        check("fbsdshm: a Linux socket through a bind mount (FreeBSD sockaddr_un, peer credentials both ways)", st == 0 && strstr(out, "FBSDSHM-DONE fails=0") && WIFEXITED(sst) && WEXITSTATUS(sst) == 0, st, out);
+        unlink("/tmp/fgsock/s");
+
+        /* Hydra's DRM device with FreeBSD's ioctl encoding (display-server translates for
+         * FreeBSD callers): the node as the freebsd root install makes it */
+        mkdir(ROOT "/dev/dri", 0755);
+        struct stat ds;
+        if (stat("/dev/dri/card0", &ds) == 0 && stat(ROOT "/dev/dri/card0", &ds) != 0)
+            mknod(ROOT "/dev/dri/card0", S_IFCHR | 0660, makedev(226, 0));
+        if (stat(ROOT "/dev/dri/card0", &ds) == 0) {
+            char *dr[] = { "/tmp/fbsdshm", "drm", NULL };
+            st = run(dr, out, sizeof out, 60);
+            check("fbsdshm drm (card0 with FreeBSD ioctl numbers: VERSION, GET_CAP, dumb buffer)", st == 0 && strstr(out, "FBSDSHM-DONE fails=0"), st, out);
+        } else {
+            printf("SKIP fbsdshm drm: no /dev/dri/card0\n");
+        }
+    } else {
+        check("fbsdshm: no DIR/fbsdshm.elf (add fbsdshm to the suite's EXTRA_TESTS)", 0, -1, "");
+    }
 
     printf("FBSDRUN-DONE fails=%d\n", fails);
     return fails != 0;

@@ -110,3 +110,15 @@ fn mapping_and_frames_for() {
         drop(m);
     });
 }
+
+// wave13 GFG: ftruncate against the seals (Linux shmem_setattr's rule)
+#[test]
+fn resize_against_seals() {
+    use hydra_hosttests_t28::compat::linux::memfd::{resize_sealed, F_SEAL_GROW, F_SEAL_SHRINK};
+    assert_eq!(resize_sealed(0, 4096, 0), Ok(()));
+    assert_eq!(resize_sealed(F_SEAL_SHRINK, 4096, 0), Err(-1));
+    assert_eq!(resize_sealed(F_SEAL_SHRINK, 4096, 8192), Ok(()));
+    assert_eq!(resize_sealed(F_SEAL_GROW, 4096, 8192), Err(-1));
+    assert_eq!(resize_sealed(F_SEAL_GROW, 4096, 0), Ok(()));
+    assert_eq!(resize_sealed(F_SEAL_SHRINK | F_SEAL_GROW, 4096, 4096), Ok(()));
+}

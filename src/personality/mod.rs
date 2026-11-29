@@ -50,6 +50,10 @@ pub mod fbsd_fnx;
 pub mod fbsd_kq;
 pub mod fbsd_net;
 // wave12 GFN end
+// wave13 GFG begin: shared memory for graphical programs (handlers 240..=269)
+pub mod fbsd_fg;
+pub mod fbsd_fg_xlat;
+// wave13 GFG end
 pub mod fbsd_thr;
 // wave12 GFS: the calls that go to the services (FK's fbsd_sysctl.rs/fbsd_tmp.rs moved there)
 pub mod fbsd_svc;

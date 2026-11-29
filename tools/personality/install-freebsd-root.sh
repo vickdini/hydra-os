@@ -15,7 +15,9 @@
 # - Idempotent: a second run with the same tarball only checks it and refreshes the wrapper.
 #   A different tarball replaces the old root (unpacked beside it first, then swapped).
 # - Also installs /usr/local/bin/freebsd: `freebsd PROGRAM [ARGS]` runs a FreeBSD program in
-#   that root (as root; other users go through sudo).
+#   that root (root: chroot; other users: bubblewrap as themselves, with the desktop session's
+#   sockets, home and variables; wave 13, Group FG). It also clears every set-uid/set-gid bit in
+#   the root (on every run) and removes the first wave 13 try's sudoers rule.
 # - The last line is FREEBSD-ROOT-OK on success, FREEBSD-ROOT-FAILED: <why> otherwise.
 set -u
 SRC=${1:-/var/tmp/freebsd-root-15.1.tar.xz}
@@ -63,6 +65,8 @@ else
     echo "unpacking into $NEW"
     xz -dc "$TAR" | tar --numeric-owner -xpf - -C "$NEW" || fail "unpacking failed"
     [ -x "$NEW/libexec/ld-elf.so.1" ] && [ -x "$NEW/bin/sh" ] || fail "the tarball has no FreeBSD root"
+    # wave13 GFG: no set-id programs, before the root is visible as $TARGET (see below)
+    find "$NEW" -xdev -type f -perm /6000 -exec chmod ug-s {} + 2>/dev/null
     echo "$WANT" > "$NEW/.hydra-installed"
     if [ -e "$TARGET" ]; then
         rm -rf "$TARGET.old"
@@ -74,7 +78,13 @@ fi
 # What FreeBSD programs expect to find (devfs, a writable /tmp; the kernel fills /dev when a
 # program starts there through hydra-shell)
 mkdir -p "$TARGET/dev" "$TARGET/tmp" "$TARGET/var/tmp" "$TARGET/proc"
-chmod 1777 "$TARGET/tmp" "$TARGET/var/tmp"
+# wave13 GFG: while this runs, nobody else may create anything in the root's world-writable
+# directories (no symbolic link swapped in under a path root then changes); 1777 again at the end
+for d in "$TARGET/tmp" "$TARGET/var/tmp"; do
+    [ -L "$d" ] && fail "$d is a symbolic link"
+    chown -h root:0 "$d"; chmod 0700 "$d"
+done
+trap 'chmod 1777 "$TARGET/tmp" "$TARGET/var/tmp" 2>/dev/null' EXIT
 for f in resolv.conf hosts; do
     [ -f "/etc/$f" ] && { rm -f "$TARGET/etc/$f"; cp -L "/etc/$f" "$TARGET/etc/$f"; }
 done
@@ -84,30 +94,124 @@ mkdir -p "$TARGET/dev/pts"
 for d in null zero full random urandom tty console ptmx; do
     [ -e "/dev/$d" ] && { rm -f "$TARGET/dev/$d"; cp -a "/dev/$d" "$TARGET/dev/$d"; }
 done
-[ -e "$TARGET/dev/stdin" ] || ln -s /proc/self/fd/0 "$TARGET/dev/stdin"
-[ -e "$TARGET/dev/stdout" ] || ln -s /proc/self/fd/1 "$TARGET/dev/stdout"
-[ -e "$TARGET/dev/stderr" ] || ln -s /proc/self/fd/2 "$TARGET/dev/stderr"
-[ -e "$TARGET/dev/fd" ] || ln -s /proc/self/fd "$TARGET/dev/fd"
+# wave13 GFG: the DRM device (FreeBSD's Mesa and libdrm open /dev/dri/card0; display-server
+# answers FreeBSD's ioctl encoding)
+if [ -d /dev/dri ]; then
+    mkdir -p "$TARGET/dev/dri"
+    for d in /dev/dri/card* /dev/dri/renderD*; do
+        [ -c "$d" ] && { rm -f "$TARGET$d"; cp -a "$d" "$TARGET$d"; }
+    done
+fi
+[ -e "$TARGET/dev/stdin" ] || [ -L "$TARGET/dev/stdin" ] || ln -s /proc/self/fd/0 "$TARGET/dev/stdin"
+[ -e "$TARGET/dev/stdout" ] || [ -L "$TARGET/dev/stdout" ] || ln -s /proc/self/fd/1 "$TARGET/dev/stdout"
+[ -e "$TARGET/dev/stderr" ] || [ -L "$TARGET/dev/stderr" ] || ln -s /proc/self/fd/2 "$TARGET/dev/stderr"
+[ -e "$TARGET/dev/fd" ] || [ -L "$TARGET/dev/fd" ] || ln -s /proc/self/fd "$TARGET/dev/fd"
 
 mkdir -p /usr/local/bin
-cat > /usr/local/bin/freebsd <<EOF
+# wave13 GFG: no set-user-id or set-group-id programs in the FreeBSD root. The root is
+# unpacked as root with the modes kept (su, login, passwd, ... are set-uid root, and FreeBSD's
+# root account has no password): a program run there as a user must not be able to become
+# root. Done on every run, so rerunning the installer cleans an installed root too (and
+# what `pkg install` added since).
+find "$TARGET" -xdev -type f -perm /6000 -exec chmod ug-s {} + 2>/dev/null
+echo "set-id bits left in $TARGET: $(find "$TARGET" -xdev -type f -perm /6000 2>/dev/null | wc -l)"
+# (pkg run later as root: the wrapper's root path clears set-id bits after every pkg run;
+# a nosuid bind of the root itself is not possible: Hydra refuses binds in the initial
+# mount namespace)
+# The mount points the wrapper binds onto, made here by root (never by the wrapper): a
+# directory a user made or replaced (or a symbolic link) is put right
+for d in "$TARGET/run" "$TARGET/home"; do
+    [ -L "$d" ] && rm -f "$d"
+    [ -d "$d" ] || mkdir "$d"
+    chown -h root:0 "$d"; chmod 755 "$d"
+done
+# (/tmp is 0700 now: nothing can be swapped in between these steps)
+X="$TARGET/tmp/.X11-unix"
+if [ -L "$X" ] || { [ -e "$X" ] && [ "$(stat -c %u:%a "$X")" != 0:1777 ]; }; then rm -rf "$X"; fi
+[ -d "$X" ] || mkdir -m 1777 "$X"
+chmod 1777 "$TARGET/tmp" "$TARGET/var/tmp"
+# The wave 13 (first try) password-less sudo rule is gone: nothing runs as root any more
+rm -f /etc/sudoers.d/hydra-freebsd /etc/sudoers.d/hydra-freebsd.new
+# wave13 GFG: the wrapper. Root (hydra-shell, the tests) gets a plain chroot. Any other user
+# never gets root: bubblewrap (as Flatpak uses it on Hydra) makes a user and mount namespace
+# as the caller, binds the FreeBSD root as / (nosuid; bubblewrap also sets no_new_privs, so
+# no set-id program could raise privileges either), and binds the caller's own session
+# directory /run/user/UID (Wayland's wayland-0, the D-Bus session bus, PipeWire),
+# /tmp/.X11-unix and the caller's home into it. lx-ipc finds a Unix socket by its node, which
+# a bind shows unchanged, so a FreeBSD client reaches KWin's own socket.
+cat > /usr/local/bin/freebsd <<'EOF'
 #!/bin/sh
-# Runs a FreeBSD program in the FreeBSD root ($TARGET): freebsd PROGRAM [ARGS]
+# Runs a FreeBSD program in the FreeBSD root (@TARGET@): freebsd PROGRAM [ARGS]
 # (installed by Hydra's install-freebsd-root.sh). A name without a slash is looked up in the
-# root's /bin, /usr/bin, /sbin and /usr/sbin; no program starts the root's /bin/sh.
-# chroot needs root: other users go through sudo, and the program then runs as the caller
-# again (chroot --userspec with the caller's user and group ids), never as root.
-R=$TARGET
-[ \$# -gt 0 ] || set -- /bin/sh
-case "\$1" in
+# root's /bin, /usr/bin, /sbin, /usr/sbin, /usr/local/bin and /usr/local/sbin; no program
+# starts the root's /bin/sh.
+# As root: chroot. As any other user: bubblewrap, as that user, with the desktop session
+# (/run/user/UID, /tmp/.X11-unix, the home directory, and the session's variables:
+# WAYLAND_DISPLAY, DISPLAY, DBUS_SESSION_BUS_ADDRESS, XDG_*, QT_*, the locale), so FreeBSD
+# Wayland/X11 programs show on the desktop. Nothing here runs with more rights than the
+# caller has.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+R=@TARGET@
+[ $# -gt 0 ] || set -- /bin/sh
+case "$1" in
 */*) ;;
-*) for d in /bin /usr/bin /sbin /usr/sbin /rescue; do
-       if [ -x "\$R\$d/\$1" ]; then p="\$d/\$1"; shift; set -- "\$p" "\$@"; break; fi
+*) for d in /bin /usr/bin /sbin /usr/sbin /usr/local/bin /usr/local/sbin /rescue; do
+       if [ -x "$R$d/$1" ]; then p="$d/$1"; shift; set -- "$p" "$@"; break; fi
    done ;;
 esac
-if [ "\$(id -u)" = 0 ]; then exec chroot "\$R" "\$@"; fi
-exec sudo chroot --userspec="\$(id -u):\$(id -g)" "\$R" "\$@"
+U=$(id -u)
+if [ "$U" = 0 ]; then
+    case "${1##*/}" in
+    pkg|pkg-static)
+        # (packages may bring set-id programs: cleared after every pkg run; /tmp and
+        # /var/tmp, where users write, are not walked)
+        chroot "$R" "$@"; rc=$?
+        find "$R" -xdev \( -path "$R/tmp" -o -path "$R/var/tmp" \) -prune -o -type f -perm /6000 -exec chmod ug-s {} + 2>/dev/null
+        exit $rc ;;
+    esac
+    exec chroot "$R" "$@"
+fi
+if [ ! -x /usr/bin/bwrap ]; then
+    echo "freebsd: needs bubblewrap (/usr/bin/bwrap) to run as a user" >&2
+    exit 126
+fi
+G=$(id -g)
+KEEP="WAYLAND_DISPLAY DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP QT_QPA_PLATFORM QT_SCALE_FACTOR QT_DEBUG_PLUGINS QT_LOGGING_RULES LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE EGL_PLATFORM EGL_LOG_LEVEL LIBGL_DEBUG WAYLAND_DEBUG LANG LC_ALL TERM COLORTERM"
+# The program's environment (in front of the program, as env(1) arguments)
+for v in $KEEP; do
+    eval "x=\${$v-}"
+    [ -n "$x" ] && set -- "$v=$x" "$@"
+done
+N=$(id -un 2>/dev/null || echo "$U")
+H=${HOME:-/tmp}
+RUN=/run/user/$U
+BRUN=""
+if [ -d "$RUN" ] && [ ! -L "$RUN" ] && [ "$(stat -c %u "$RUN")" = "$U" ]; then
+    set -- "XDG_RUNTIME_DIR=$RUN" "$@"
+    BRUN=1
+fi
+# /tmp/.X11-unix only as the system makes it: root's, sticky, world-writable
+BX=""
+[ -d /tmp/.X11-unix ] && [ ! -L /tmp/.X11-unix ] && [ "$(stat -c %u:%a /tmp/.X11-unix)" = 0:1777 ] && [ ! -L "$R/tmp/.X11-unix" ] && BX=1
+# The home directory: the caller's own, at its own path (under a fresh /home); else /tmp
+# (also for a path with a space: bubblewrap cannot find such a mount in Hydra's mount table)
+BH=""
+case "$H" in
+*" "*) H=/tmp ;;
+/home/*) if [ -d "$H" ] && [ ! -L "$H" ] && [ ! -L "$R/home" ] && [ "$(stat -c %u "$H")" = "$U" ]; then BH=1; else H=/tmp; fi ;;
+*) H=/tmp ;;
+esac
+case "$H" in *[!A-Za-z0-9/._\ -]*) echo "freebsd: unexpected characters in the home directory's path" >&2; exit 126 ;; esac
+# bubblewrap's arguments, as a list (built back to front in front of the program)
+set -- /usr/bin/env -i "HOME=$H" "USER=$N" "LOGNAME=$N" "PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin" "$@"
+set -- --chdir / --die-with-parent -- "$@"
+[ -n "$BH" ] && set -- --tmpfs /home --bind "$H" "$H" "$@"
+[ -n "$BX" ] && set -- --bind /tmp/.X11-unix /tmp/.X11-unix "$@"
+[ -n "$BRUN" ] && set -- --tmpfs /run --bind "$RUN" "$RUN" "$@"
+exec /usr/bin/bwrap --unshare-user --uid "$U" --gid "$G" --dev-bind "$R" / "$@"
 EOF
+sed -i "s#@TARGET@#$TARGET#g" /usr/local/bin/freebsd
 chmod 755 /usr/local/bin/freebsd
 echo "FreeBSD root: $TARGET; wrapper /usr/local/bin/freebsd"
 echo FREEBSD-ROOT-OK

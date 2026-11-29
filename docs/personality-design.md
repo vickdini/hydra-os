@@ -1016,6 +1016,69 @@ connection lives in net-server), a new `fetch` afterwards works.
 without (1,696,091): no failure. A tmpfs run was not possible (no `mount` inside the Ubuntu
 root).
 
+### 4.11 As built in wave 13 stage 1 (Group FG): FreeBSD graphical programs
+
+**Milestone 10 reached.** A FreeBSD Qt 6.11 program (`tests/freebsd/fgqt.cpp`, built by
+`tools/personality/build-fbsdfg.sh` against qt6-base's headers) started with the `freebsd`
+wrapper as the desktop user shows on the KDE desktop, takes pointer and keyboard input,
+maximizes and restores (Qt sees the resizes), and closes cleanly on Escape (exit 0).
+
+| Piece | How |
+|---|---|
+| `wl_shm` buffers | FreeBSD's `memfd_create` is `shm_open2(SHM_ANON)`: a kernel memory file (`fbsd_fg.rs`), the same object as Linux's `memfd_create`; `ftruncate`, `mmap`, `fstat`, seals, `SCM_RIGHTS` need nothing new. Named objects: a kernel name table (decision 39 puts layouts in the owning service; memory files are kernel objects on Hydra, so the kernel owns these) |
+| eventfds | `__specialfd(SPECIALFD_EVENTFD/INOTIFY)` -> Linux `eventfd2`/`inotify_init1` (glib's main loop needs it; Qt uses glib's event dispatcher) |
+| The session's sockets | the `freebsd` wrapper runs users' programs with bubblewrap as the caller (user and mount namespace, root bound `nosuid`, `no_new_privs`) and binds `/run/user/UID`, `/tmp/.X11-unix` and the home into it; nothing runs as root. Chosen over a vfs-server path rule: no special case in the file service, the same socket node (lx-ipc finds sockets by node), and nothing visible outside the program. (A first try did the binds as root through a password-less sudo rule; the pre-merge review showed a symlink plant and the root's set-uid programs could give root, so it went.) The kernel's `bind`/`connect` path learned FreeBSD's `sockaddr_un` (it handles paths through binds) |
+| Peer credentials | `LOCAL_PEERCRED` (FreeBSD client) and `SO_PEERCRED` (KWin) answer the real ids both ways (fbsdrun checks it against a Linux server through a bind) |
+| Menu entry | a `.desktop` file with `Exec=freebsd /usr/local/bin/PROG` (no password needed: nothing runs as root) |
+| Set-id programs | the installer clears every set-uid/set-gid bit in the FreeBSD root (33 in base) on every run; checked in a VM: `su` says "not running setuid", a root-owned 4755 copy of `id` run by the user prints the user's id, a symbolic link planted at `/freebsd/tmp/.X11-unix` changes nothing |
+
+**Rendering paths.** KWin on Hydra composites with QPainter and offers only `wl_shm` (its
+registry has no `zwp_linux_dmabuf_v1` and no `wl_drm`), so every client, Linux or FreeBSD,
+hands KWin CPU buffers. FreeBSD's Mesa (26.2, `mesa-dri`) finds no DRM device from KWin
+("failed to get driver name for fd -1"), skips zink, and uses **llvmpipe over `wl_shm`**: that
+is the default and the only path that reaches the screen today. The GPU-style path (decision
+44 part 2) is prepared on the device side only: display-server decodes FreeBSD's `ioctl`
+encoding for `pers == 2` (`IOC_IN`/`IOC_OUT` swapped, 13-bit length; `fbsd.rs`), and the
+FreeBSD root has `/dev/dri/card0`; `fbsdshm drm` (in the suite through fbsdrun) checks
+`VERSION`, `GET_CAP`, and a dumb buffer made, mapped, written and destroyed with FreeBSD's
+numbers. Not done: a render node, FreeBSD libdrm's device discovery (`devname_r` via
+`kern.devname`, `hw.dri.N.busid`, `/dev/pci` `PCIOCGETCONF`), GBM, and above all KWin with
+`linux-dmabuf` (KWin's OpenGL compositing on Hydra's simpledrm-like device): without that
+the path cannot be compared with `wl_shm` on screen, and with CPU drawing on both sides it
+would only move the same copy.
+
+**Packages** (overlay, quarterly repository, 2026-11-29): `pkg install -y qt6-base qt6-wayland
+dejavu fontconfig mesa-dri` installs 130 packages in all (a dry run of qt6-base alone lists 113: gtk3, cups,
+python312, perl5, vulkan-loader, libinput...; qt6-wayland adds qt6-declarative and qt6-svg;
+mesa-dri brings llvm19), 3.1 GB installed under `/usr/local` (llvm19 1.8 GB), 470 MB of
+downloads. `mkfontscale` got SIGBUS during the dejavu install script (a read in a mapped font
+file; the fonts work, fontconfig finds them): not looked into.
+
+**Numbers** (KVM, 2 CPUs, 1280x800; fgqt moving an 80-pixel square every 16 ms, its own
+5-second counters):
+
+| fgqt | Frames | Paint time | CPU (process) |
+|---|---|---|---|
+| raster (`QWidget`, Qt's raster engine, `wl_shm`) | 62 fps | 0.3 ms | about 75 ms per s |
+| gl (`QOpenGLWindow`, EGL, llvmpipe, `wl_shm`) | 60 fps | 0.45 ms | about 85 ms per s |
+
+Linux budget: the Linux paths changed only by a personality check (`unix.rs`, display-server
+`ioctl`) and `ftruncate`'s seal check. `kderep` login-to-settled time: base ISO 33.1 s and
+33.1 s; this branch 31.6 s, 31.6 s (and one 62.6 s outlier on a loaded host); display-server's
+60-second counters during login (ioctls, flips, copy average 1.1-2.5 ms) are in the same
+range on both. No crash in 5 logins.
+
+**Kill tests** (fgqt open on the desktop): `vfs_server` twice within 11 s and `lx_ipc` once:
+fgqt kept drawing and taking input. `lx_ipc` twice within 30 s and `display_server`: the
+desktop session ends and SDDM comes back (the services' crash policy; Linux programs end the
+same way), fgqt ends with it (SIGHUP).
+
+**Tests:** `fbsdrun` runs `fbsdshm` three ways (memfd/`shm_open2`/seals/named objects/
+`SCM_RIGHTS`/`LOCAL_PEERCRED`; a Linux socket through a bind mount; `drm`), copied from the
+suite's `fbsdshm.elf` (`run_suite.py` EXTRA_TESTS gains "fbsdshm"; the typed loop line is
+unchanged). Host tests: `tests/host-w13-fg` (shm rules, `__specialfd`, the ioctl encoding),
+`host-t28` memfd (seals against `ftruncate`).
+
 ### 5.1 The BSD calls
 
 [personality-macos-syscalls.md](personality-macos-syscalls.md) lists XNU's **455 live BSD

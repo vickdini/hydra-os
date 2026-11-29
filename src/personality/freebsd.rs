@@ -273,6 +273,13 @@ const fn entries() -> [u32; TABLE_LEN] {
         i += 1;
     }
     // wave12 CT end
+    // wave13 GFG begin: shared memory for graphical programs (rows in fbsd_fg.rs, handlers 240..=269)
+    let mut i = 0;
+    while i < super::fbsd_fg::ROWS.len() {
+        e[super::fbsd_fg::ROWS[i].0 as usize] = super::fbsd_fg::ROWS[i].1;
+        i += 1;
+    }
+    // wave13 GFG end
     e
 }
 
