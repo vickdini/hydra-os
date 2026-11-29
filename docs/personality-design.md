@@ -956,8 +956,10 @@ or `bin-rest` for `bin` without `sh`) and copies the per-test lines, the counts 
 test) could still open `/dev/tty`, which was the console; `sh -i` (bin/sh's `int-cmd1`) then
 did job control on the console, took its foreground group and stopped itself, and
 everything else in the console session (kyua's own runner, the next areas) stopped on its
-next output. `/dev/tty` is now `ENXIO` for a session the console is not attached to
-(`src/lx/console.rs`), as on Linux and FreeBSD; kyua's own per-test timeouts work again
+next output. While hydra-shell has given the console to a session, `/dev/tty` is now
+`ENXIO` for a process that left that session with `setsid` and did not take the console back
+with `TIOCSCTTY` (`src/lx/console.rs`, `console_is_ctty`), as on Linux and FreeBSD; with
+nothing attached (the desktop's and the boot's services) it is the console as before; kyua's own per-test timeouts work again
 (`proc1_test` "timed out" after 300 s instead of a hang). `sys/file`'s hang was `flock_test`
 case 4 failing on `l_sysid` and leaving its paused child holding the test's output pipe.
 
@@ -982,13 +984,20 @@ case 4 failing on `l_sysid` and leaving its paused child holding the test's outp
   ("getvfsbyname failed"): `usr.bin/tar` 30 -> 71 of 72.
 - `nmount`/`unmount` (378, 22; were `EPERM`): `tmpfs` onto Linux `mount`; it still fails
   inside the Ubuntu root, where Hydra refuses `mount(2)` (Linux's `mount` too).
-- `/dev/tty` without a controlling terminal: `ENXIO` (above).
+- `/dev/tty` without a controlling terminal: `ENXIO` (above; `TIOCSCTTY`/`TIOCNOTTY` on the
+  console are noted per session).
 - **An x87 (`#MF`) or SIMD (`#XM`) floating-point exception of a program halted the whole
   machine** (both vectors went to the kernel's "unhandled exception" branch): any program
   that unmasks one (`feenableexcept()`, then 1.0/0.0) stopped Hydra, Linux programs too;
   `lib/msun`'s `fenv_test` did. Now `SIGFPE` with the `FPE_*` code from the status word or
-  `MXCSR` (`src/arch/idt.rs`, `src/arch/fpe.rs`); FreeBSD's integer `FPE_*` codes, which are
-  swapped against Linux's, are translated in the frame.
+  `MXCSR` in Linux's order (`fpu__exception_code`; an x87 stack fault is `FPE_FLTSUB`)
+  (`src/arch/idt.rs`, `src/arch/fpe.rs`); FreeBSD's integer `FPE_*` codes, which are
+  swapped against Linux's, are translated in the frame. For `#MF` the x87 unit's pending
+  exception is cleared in the saved state (as `fnclex`), so a handler that uses the x87 or
+  returns does not fault again (Linux re-faults forever there; the faulting instruction's
+  destination is left as the hardware left it). A returning handler after `#XM` meets the
+  same instruction again, as on Linux. FreeBSD frames also carry `mc_trapno`, `mc_addr`,
+  `mc_err`, and `int3`'s `si_code` is FreeBSD's `TRAP_BRKPT`.
 
 **Kill tests** (`scratch/kt_run.sh NAME svc|fetch`; logs `scratch/kt1.log`, `kt3.log`):
 vfs_server, lx_proc, tty_server, lx_ipc and lx_net killed twice each, 6 s apart, while a

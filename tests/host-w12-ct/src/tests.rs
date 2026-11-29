@@ -284,7 +284,31 @@ mod fpe {
         assert_eq!(si_code(0x08, 0x00), FPE_FLTOVF);
         assert_eq!(si_code(0x10, 0x00), FPE_FLTUND);
         assert_eq!(si_code(0x20, 0x00), FPE_FLTRES);
-        assert_eq!(si_code(0x02, 0x00), FPE_FLTINV, "denormal");
+        // Linux's order (fpu__exception_code): denormal counts with underflow, before precision
+        assert_eq!(si_code(0x02, 0x00), FPE_FLTUND, "denormal");
+        assert_eq!(si_code(0x22, 0x00), FPE_FLTUND, "denormal before precision");
+        assert_eq!(si_code(0x30, 0x00), FPE_FLTUND, "underflow before precision");
+        assert_eq!(si_code(0x0c, 0x00), FPE_FLTDIV, "divide before overflow");
+        assert_eq!(si_code(0x18, 0x00), FPE_FLTOVF, "overflow before underflow");
+        // the x87 stack fault (SF with IE)
+        assert_eq!(si_code(0x41, 0x00), FPE_FLTSUB);
+        assert_eq!(si_code(0x41, 0x01), 0, "masked invalid: no code even with SF");
+        assert_eq!(si_code(0x40, 0x00), 0, "SF alone is no exception");
+    }
+
+    #[test]
+    fn x87_pending_exception_is_cleared() {
+        let mut fx = [0u8; 32];
+        // FSW: TOP 3 (bits 11-13), C1 (bit 9), ES, ZE, SF, B
+        let fsw: u16 = 0x8000 | (3 << 11) | 0x0200 | 0x80 | 0x40 | 0x04;
+        fx[2..4].copy_from_slice(&fsw.to_le_bytes());
+        fx[0..2].copy_from_slice(&0x037bu16.to_le_bytes());
+        assert_eq!(flags(16, &fx), (0x44, 0x3b));
+        clear_x87_pending(&mut fx);
+        assert_eq!(u16::from_le_bytes([fx[2], fx[3]]), (3 << 11) | 0x0200, "flags, ES and B cleared; TOP and C1 kept");
+        assert_eq!(u16::from_le_bytes([fx[0], fx[1]]), 0x037b, "the control word is untouched");
+        let mut short = [0u8; 2];
+        clear_x87_pending(&mut short);
     }
 
     #[test]
@@ -324,5 +348,30 @@ mod fbsd_siginfo_fpe {
         let f = siginfo_to_fbsd(&linux(8, 3, 0x5555_0000));
         assert_eq!(u64::from_le_bytes(f[24..32].try_into().unwrap()), 0x5555_0000, "si_addr");
         assert_eq!(code(&siginfo_to_fbsd(&linux(11, 1, 0x1000))), 1, "SIGSEGV codes untouched");
+    }
+}
+
+mod fbsd_frame_details {
+    use crate::personality::fbsd_xlat::{mcontext_fault, siginfo_to_fbsd, MC_LEN};
+
+    #[test]
+    fn trap_number_address_error() {
+        let mut mc = [0u8; MC_LEN];
+        mcontext_fault(&mut mc, 14, 0xdead_b000, 6);
+        assert_eq!(u32::from_le_bytes(mc[128..132].try_into().unwrap()), 14, "mc_trapno");
+        assert_eq!(u64::from_le_bytes(mc[136..144].try_into().unwrap()), 0xdead_b000, "mc_addr");
+        assert_eq!(u64::from_le_bytes(mc[152..160].try_into().unwrap()), 6, "mc_err");
+        assert_eq!(&mc[144..148], &[0; 4], "mc_flags untouched");
+    }
+
+    #[test]
+    fn int3_is_trap_brkpt() {
+        let mut l = [0u8; 128];
+        l[0..4].copy_from_slice(&5i32.to_le_bytes());
+        l[8..12].copy_from_slice(&0x80i32.to_le_bytes());
+        let f = siginfo_to_fbsd(&l);
+        assert_eq!(i32::from_le_bytes(f[8..12].try_into().unwrap()), 1, "TRAP_BRKPT");
+        l[8..12].copy_from_slice(&2i32.to_le_bytes()); // TRAP_TRACE is 2 in both
+        assert_eq!(i32::from_le_bytes(siginfo_to_fbsd(&l)[8..12].try_into().unwrap()), 2);
     }
 }

@@ -413,11 +413,14 @@ pub fn build_frame(regs: &mut UserRegs, fpu: &FpuState, sig: u32, act: &SigActio
     f[UC + super::fbsd_xlat::UC_STACK..UC + super::fbsd_xlat::UC_STACK + 24].copy_from_slice(&stack);
     // wave12 CT: siginfo from the signal's recorded origin (the sender, a timer's or a
     // queue's value, a fault's address), translated (was: SI_USER only)
-    let (linfo, _fault) = crate::compat::linux::proc::take_siginfo(sig);
+    let (linfo, (err, trapno, cr2)) = crate::compat::linux::proc::take_siginfo(sig);
     let si = super::fbsd_xlat::siginfo_to_fbsd(&linfo);
     f[SI..SI + super::fbsd_xlat::FBSD_SIGINFO].copy_from_slice(&si);
     let code = i32::from_le_bytes(si[8..12].try_into().unwrap());
     let addr = u64::from_le_bytes(si[24..32].try_into().unwrap());
+    // mc_trapno (128, u32), mc_addr (136), mc_err (152): the fault's (trapno 0 otherwise)
+    let mc = UC + UC_MCONTEXT;
+    super::fbsd_xlat::mcontext_fault(&mut f[mc..mc + MC_LEN], trapno, if trapno == 14 { cr2 } else { addr }, err);
     if crate::compat::linux::vfs::copy_out(sfp, &f).is_err() {
         return false;
     }

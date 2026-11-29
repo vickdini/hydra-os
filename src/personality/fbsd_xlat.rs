@@ -635,6 +635,8 @@ pub fn siginfo_to_fbsd(l: &[u8]) -> [u8; FBSD_SIGINFO] {
     // wave12 CT: SIGFPE's integer codes are swapped (Linux FPE_INTDIV 1 / FPE_INTOVF 2,
     // FreeBSD FPE_INTOVF 1 / FPE_INTDIV 2); the FPE_FLT* codes 3-7 are the same
     let code = if signo == 8 && (code == 1 || code == 2) { 3 - code } else { code };
+    // ... and a breakpoint (Linux SI_KERNEL 0x80 for int3) is FreeBSD's TRAP_BRKPT (1)
+    let code = if signo == 5 && code == 0x80 { 1 } else { code };
     b[8..12].copy_from_slice(&si_code_to_fbsd(code).to_le_bytes());
     let fault = code > 0 && code < 0x80 && matches!(signo, 4 | 5 | 7 | 8 | 11);
     if fault {
@@ -705,6 +707,15 @@ pub struct Mcontext {
     pub fsbase: u64,
     /// `mc_flags`.
     pub flags: u32,
+}
+
+/// wave12 CT: the fault details of an `mcontext_t` (`out`, [`MC_LEN`] bytes, already
+/// packed): `mc_trapno` (128, an `int`), `mc_addr` (136), `mc_err` (152), as FreeBSD's
+/// `sendsig` copies them from the trap frame.
+pub fn mcontext_fault(out: &mut [u8], trapno: u64, addr: u64, err: u64) {
+    out[128..132].copy_from_slice(&(trapno as u32).to_le_bytes());
+    out[136..144].copy_from_slice(&addr.to_le_bytes());
+    out[152..160].copy_from_slice(&err.to_le_bytes());
 }
 
 /// Index of `mc_rax` in [`Mcontext::gprs`].

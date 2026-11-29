@@ -1991,7 +1991,9 @@ fn fault_sender(ctx: &ExceptionContext, sig: u32) -> SigSender {
         _ => (0x80, 0),
     };
     let cr2 = if ctx.vector == 14 { x86_64::registers::control::Cr2::read_raw() } else { 0 };
-    SigSender { code, call_addr: addr, trapno: ctx.vector, err: ctx.error_code, cr2, ..SigSender::default() }
+    // wave12 CT: #MF/#XM have no error code (idt put the FPE_* code there)
+    let err = if sig == SIGFPE && matches!(ctx.vector, 16 | 19) { 0 } else { ctx.error_code };
+    SigSender { code, call_addr: addr, trapno: ctx.vector, err, cr2, ..SigSender::default() }
 }
 
 /// `siginfo` for `sig` from `s`, as a handler (or a tracer's `PTRACE_GETSIGINFO`) sees it.

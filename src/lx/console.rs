@@ -140,6 +140,44 @@ pub fn read_again(r: i64, died: bool, tries: u32) -> bool {
 }
 // wave11 GR end
 
+// wave12 CT begin: the console as a controlling terminal
+/// Sessions besides the attached one whose controlling terminal is the console (they did
+/// `TIOCSCTTY` on it), at most this many (the oldest goes).
+pub const CTTY_MAX: usize = 16;
+
+/// Whether `/dev/tty` of a caller in session `sid` is the console (else `ENXIO`: it has no
+/// controlling terminal). With nothing attached (`attached` 0: the desktop's and the boot's
+/// services) it is, as before; while hydra-shell has given the console to session
+/// `attached`, only that session and the ones in `extra` (a `TIOCSCTTY` on the console) have
+/// it: a process that left the session with `setsid` (kyua runs every test so) has none.
+pub fn console_is_ctty(attached: u64, sid: u64, extra: &[u64]) -> bool {
+    attached == 0 || (sid != 0 && (sid == attached || extra.contains(&sid)))
+}
+
+/// A console request that changes who has it as controlling terminal: `Some(true)`
+/// `TIOCSCTTY` (Linux 0x540E, FreeBSD 0x20007461), `Some(false)` `TIOCNOTTY` (0x5422,
+/// 0x20007471).
+pub fn ctty_request(req: u64) -> Option<bool> {
+    match req & 0xffff_ffff {
+        0x540E | 0x2000_7461 => Some(true),
+        0x5422 | 0x2000_7471 => Some(false),
+        _ => None,
+    }
+}
+
+/// Records `sid` (`take`: `TIOCSCTTY`) or forgets it (`TIOCNOTTY`) in `list` (at most
+/// [`CTTY_MAX`], the oldest goes first).
+pub fn ctty_note(list: &mut alloc::vec::Vec<u64>, sid: u64, take: bool) {
+    list.retain(|s| *s != sid);
+    if take && sid != 0 {
+        if list.len() >= CTTY_MAX {
+            list.remove(0);
+        }
+        list.push(sid);
+    }
+}
+// wave12 CT end
+
 #[cfg(target_os = "uefi")]
 pub use kernel::*;
 
@@ -186,8 +224,10 @@ mod kernel {
         pgrp: u64,
         /// Whether a console `read` would return now, as tty-server told it for `gen`.
         ready: bool,
+        /// wave12 CT: other sessions that made the console their controlling terminal.
+        ctty: alloc::vec::Vec<u64>,
     }
-    static STATE: Mutex<Cons> = Mutex::new(Cons { gen: 0, sid: 0, pgrp: 0, ready: false });
+    static STATE: Mutex<Cons> = Mutex::new(Cons { gen: 0, sid: 0, pgrp: 0, ready: false, ctty: alloc::vec::Vec::new() });
 
     /// Runs `f` on the console state (interrupts off: the keyboard's queue is taken inside).
     fn with_state<R>(f: impl FnOnce(&mut Cons) -> R) -> R {
@@ -244,10 +284,10 @@ mod kernel {
         attach(0, 0);
     }
 
-    /// wave12 CT: whether session `sid` is the one the console is attached to (its
-    /// controlling terminal is the console).
+    /// wave12 CT: whether the console is the controlling terminal of session `sid`
+    /// ([`super::console_is_ctty`]).
     fn console_session(sid: u64) -> bool {
-        sid != 0 && with_state(|s| s.sid == sid)
+        with_state(|s| super::console_is_ctty(s.sid, sid, &s.ctty))
     }
 
     /// Whether a Linux session holds the console.
@@ -363,6 +403,11 @@ mod kernel {
         if let Some(r) = crate::compat::linux::tty::vt_ioctl(request, arg) {
             return r;
         }
+        // wave12 CT: TIOCSCTTY/TIOCNOTTY on the console: who has it as controlling terminal
+        if let Some(take) = super::ctty_request(request) {
+            let sid = ids().2;
+            with_state(|s| super::ctty_note(&mut s.ctty, sid, take));
+        }
         if !online() {
             return crate::compat::linux::tty::ioctl_kernel(request, arg);
         }
@@ -383,10 +428,11 @@ mod kernel {
         }
         let fd = kcall([LX_TTY_K_OPEN, rdev, flags as u64, 0, 0, 0], rdev);
         if fd == LX_TTY_NOTMINE {
-            // wave12 CT begin: `/dev/tty` is the console only for the session the console is
-            // attached to; a process without a controlling terminal (after `setsid`: kyua's
-            // tests, daemons) gets ENXIO, as on Linux and FreeBSD (FreeBSD's `sh -i` took the
-            // console's foreground group and stopped itself: bin/sh's kyua run hung)
+            // wave12 CT begin: `/dev/tty` is the console only for a session whose controlling
+            // terminal it is (`console_is_ctty`); a process that left the attached session
+            // with `setsid` (kyua's tests) gets ENXIO, as on Linux and FreeBSD (FreeBSD's
+            // `sh -i` took the console's foreground group and stopped itself: bin/sh's kyua
+            // run hung)
             if rdev == super::TTY_RDEV && !console_session(ids().2) {
                 return Some(Err(ENXIO));
             }

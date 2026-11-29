@@ -116,17 +116,26 @@ fn sendfile(f: &SyscallFrame, a: [u64; 6]) -> Result<i64, i64> {
     } else {
         ((0, 0), (0, 0))
     };
+    // fd: a valid descriptor before anything is sent (F_GETFD: EBADF otherwise)
+    let r = linux_call(72, [fd, 1, 0, 0, 0, 0]);
+    if r < 0 {
+        return Err(r);
+    }
     let mut total: u64 = 0;
     let mut err = 0i64;
+    let mut short = false;
     if hdr.1 > 0 {
+        let want = iov_total(hdr.0, hdr.1)?;
         let r = linux_call(20, [sock, hdr.0, hdr.1 as u64, 0, 0, 0]);
         if r < 0 {
             err = r;
         } else {
             total += r as u64;
+            // a short write (a non-blocking socket, a signal): stop there, as FreeBSD
+            short = (r as u64) < want;
         }
     }
-    if err == 0 {
+    if err == 0 && !short {
         // the file part from a private offset (sc + 8)
         copy_out(sc + 8, &(offset as u64).to_le_bytes()).map_err(|_| EFAULT)?;
         let mut left = nbytes;
@@ -149,7 +158,7 @@ fn sendfile(f: &SyscallFrame, a: [u64; 6]) -> Result<i64, i64> {
             }
         }
     }
-    if err == 0 && trl.1 > 0 {
+    if err == 0 && !short && trl.1 > 0 {
         let r = linux_call(20, [sock, trl.0, trl.1 as u64, 0, 0, 0]);
         if r < 0 {
             err = r;
@@ -201,4 +210,14 @@ fn nmount(f: &SyscallFrame, a: [u64; 6]) -> Result<i64, i64> {
     copy_out(sc, &blob).map_err(|_| EFAULT)?;
     let p = |i: usize| sc + offs[i] as u64;
     Ok(linux_call(165, [p(0), p(1), p(2), plan.flags, if plan.data.is_empty() { 0 } else { p(3) }, 0]))
+}
+
+/// The bytes `cnt` `iovec`s at `iov` describe (`EFAULT` for a bad array, `EINVAL` for more
+/// than `IOV_MAX` 1024).
+fn iov_total(iov: u64, cnt: i32) -> Result<u64, i64> {
+    if !(0..=1024).contains(&cnt) {
+        return Err(EINVAL);
+    }
+    let v = copy_in(iov, cnt as usize * 16).map_err(|_| EFAULT)?;
+    Ok(v.chunks_exact(16).map(|c| u64::from_le_bytes(c[8..16].try_into().unwrap())).fold(0u64, |a, l| a.saturating_add(l)))
 }
