@@ -29,6 +29,8 @@
 
 extern crate alloc;
 
+// wave13 GFG: FreeBSD callers (the ioctl command encoding)
+mod fbsd;
 mod kms;
 mod native;
 
@@ -532,7 +534,8 @@ fn drm_call(cx: &Cx, slot: u32, nr: u64) -> Answer {
                 let mut g = KMS.lock();
                 let Some(k) = g.as_mut() else { return (ENODEV, 0) };
                 let before = k.pending.len();
-                let r = k.ioctl(&env, slot, cx.args[1], cx.args[2]);
+                // wave13 GFG: a FreeBSD caller's command word in Linux's encoding
+                let r = k.ioctl(&env, slot, fbsd::command(cx.c.pers, cx.args[1]), cx.args[2]);
                 // (wave11 GD: or a flip's copy to make)
                 (r, k.pending.len() > before || k.copy_pending(), core::mem::take(&mut k.woke))
             };

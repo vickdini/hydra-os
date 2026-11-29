@@ -166,3 +166,28 @@ fn specialfd_requests() {
     assert_eq!(gx::specialfd(gx::SPECIALFD_INOTIFY, &gx::EFD_SEMAPHORE.to_le_bytes()), Err(EINVAL));
     assert_eq!(gx::specialfd(9, &ev(0, 0)), Err(EINVAL));
 }
+
+#[test]
+fn drm_ioctl_commands_from_freebsd() {
+    use crate::display_fbsd::{command, to_linux, PERS_FREEBSD};
+    // DRM_IOCTL_VERSION = _IOWR('d', 0x00, struct drm_version) (64 bytes): both ways equal
+    assert_eq!(to_linux(0xC040_6400), Some(0xC040_6400));
+    // DRM_IOCTL_MODE_CREATE_DUMB = _IOWR('d', 0xB2, 32 bytes)
+    assert_eq!(to_linux(0xC020_64B2), Some(0xC020_64B2));
+    // _IOW('d', 0x0d, 16 bytes) DRM_IOCTL_SET_CLIENT_CAP: FreeBSD IOC_IN 0x8.. -> Linux 0x4..
+    assert_eq!(to_linux(0x8010_640D), Some(0x4010_640D));
+    // _IOR('d', 0x01, 8) GET_UNIQUE-like: FreeBSD IOC_OUT 0x4.. -> Linux 0x8..
+    assert_eq!(to_linux(0x4008_6401), Some(0x8008_6401));
+    // DRM_IOCTL_DROP_MASTER = _IO('d', 0x1f): IOC_VOID -> 0
+    assert_eq!(to_linux(0x2000_641F), Some(0x0000_641F));
+    // _IOWINT (IOC_VOID with a length), no direction, high bits: not decodable
+    assert_eq!(to_linux(0x2004_6400), None);
+    assert_eq!(to_linux(0x0000_6400), None);
+    assert_eq!(to_linux(0x1_C040_6400), None);
+    // the largest FreeBSD length (8191) keeps its 13 bits
+    assert_eq!(to_linux(0xDFFF_6412), Some(0xDFFF_6412 & 0x1FFF_FFFF | 0xC000_0000));
+    // Linux callers are untouched; an undecodable FreeBSD one becomes 0 (ENOTTY)
+    assert_eq!(command(0, 0x4010_640D), 0x4010_640D);
+    assert_eq!(command(PERS_FREEBSD, 0x8010_640D), 0x4010_640D);
+    assert_eq!(command(PERS_FREEBSD, 0x0000_6400), 0);
+}

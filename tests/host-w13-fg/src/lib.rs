@@ -10,5 +10,9 @@ pub mod personality {
     pub mod fbsd_fg_xlat;
 }
 
+/// display-server's FreeBSD ioctl encoding.
+#[path = "../../../userland/drivers/display-server/src/fbsd.rs"]
+pub mod display_fbsd;
+
 #[cfg(test)]
 mod tests;
