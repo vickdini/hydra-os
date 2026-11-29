@@ -661,7 +661,8 @@ pub mod pct {
 
 /// The controlling terminal of a process's session, from tty-server
 /// ([`LX_TTY_OP_CTTY`] dcall: the session -> the terminal's device number and foreground
-/// group), cached per session for one `kern.proc` answer's time.
+/// group), asked once per process listed (no cache: a `kern.proc` answer of N processes makes
+/// N direct calls).
 pub mod ctty {
     use super::*;
 

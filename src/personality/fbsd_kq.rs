@@ -70,6 +70,9 @@ pub struct Kqueue {
     /// wave13 FC: the inotify instance that brings vfs-server's change notices for the
     /// watched vnodes and files.
     watch: Mutex<VnWatch>,
+    /// wave13 FC: some knote watches a by-path file (`FileDescriptor::File`), which no notice
+    /// covers: `kevent` keeps looking again every [`POLL_NS`] whatever the watches cover.
+    path_knotes: core::sync::atomic::AtomicBool,
 }
 
 // wave13 FC begin
@@ -80,13 +83,16 @@ pub struct Kqueue {
 /// readiness wakes a waiting `kevent`; the events are read into a kernel buffer
 /// (`lx::call_obj_kbuf`) and turned into `NOTE_*` flags ([`inotify_batch`]). Where this cannot
 /// work (vfs-server not running, a node outside the pool such as a tmpfs file, the watch
-/// limit) the knote is looked at again every [`POLL_NS`] as before.
+/// limit) the knote is looked at again every [`POLL_NS`] as before. The watches count
+/// against the user's inotify watch limit (vfs-server's `MAX_USER_WATCHES`), shared with the
+/// user's own inotify instances, and the instance against its instance limit.
 #[derive(Default)]
 struct VnWatch {
     /// The instance (a server object), once made.
     obj: Option<FileDescriptor>,
-    /// Making it failed: poll.
-    failed: bool,
+    /// Making it failed (vfs-server not running, the user's instance limit): poll, and try
+    /// again from this time on (ns since boot; 0: not failed).
+    failed: u64,
     /// Watch descriptor by inode, and back.
     wds: BTreeMap<u64, i32>,
     by_wd: BTreeMap<i32, u64>,
@@ -198,7 +204,7 @@ fn kqueue_at(fd: u64) -> Result<Arc<Kqueue>, i64> {
 
 /// A new kqueue object holding `core`, registered.
 fn make(core: KqCore, tgid: u64, cponfork: bool) -> Arc<Kqueue> {
-    let kq = Arc::new(Kqueue { core: Mutex::new(core), changed: WaitQueue::new_shared(), tgid, counts_signals: core::sync::atomic::AtomicBool::new(false), watches_procs: core::sync::atomic::AtomicBool::new(false), cponfork, file_knotes: core::sync::atomic::AtomicBool::new(false), watch: Mutex::new(VnWatch::default()) });
+    let kq = Arc::new(Kqueue { core: Mutex::new(core), changed: WaitQueue::new_shared(), tgid, counts_signals: core::sync::atomic::AtomicBool::new(false), watches_procs: core::sync::atomic::AtomicBool::new(false), cponfork, file_knotes: core::sync::atomic::AtomicBool::new(false), watch: Mutex::new(VnWatch::default()), path_knotes: core::sync::atomic::AtomicBool::new(false) });
     let id = Arc::as_ptr(&kq) as *const u8 as usize;
     x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().insert(id, Arc::downgrade(&kq)));
     LIVE.fetch_add(1, Ordering::Relaxed);
@@ -644,9 +650,12 @@ pub fn kevent(kqfd: u64, changes: u64, nchanges: u64, events: u64, nevents: u64,
     }
 
     // 2. Wait for events, as epoll_wait does
-    // (wave13 FC: a kqueue copied on fork makes its notice watches on its first wait)
+    // (wave13 FC: a kqueue copied on fork makes its notice watches on its first wait; watches
+    // whose knotes went (a close, EV_ONESHOT) are given back)
     if kq.watch.lock().obj.is_none() && kq.core.lock().watches_vnodes() {
         refresh_vnodes(&kq);
+    } else {
+        trim_watches(&kq);
     }
     // (wave13 FC: a poll sees the services' current readiness)
     if deadline.is_some_and(|d| d <= crate::arch::pit::now_ns()) {
@@ -678,7 +687,7 @@ pub fn kevent(kqfd: u64, changes: u64, nchanges: u64, events: u64, nevents: u64,
             let c = kq.core.lock();
             // (wave13 FC: vnodes and files only while their notices cannot come)
             let files = c.watches_vnodes() || kq.file_knotes.load(Ordering::Relaxed);
-            (c.next_deadline(), c.needs_poll() || (files && !watch_covers(&kq)))
+            (c.next_deadline(), c.needs_poll() || kq.path_knotes.load(Ordering::Relaxed) || (files && !watch_covers(&kq)))
         };
         let mut until = deadline;
         for t in [next, poll.then(|| now + POLL_NS)].into_iter().flatten() {
@@ -716,7 +725,7 @@ fn wait_set(kq: &Arc<Kqueue>) -> WaitSet {
 /// Whether every watched vnode and file has a notice watch (no polling needed).
 fn watch_covers(kq: &Kqueue) -> bool {
     let w = kq.watch.lock();
-    w.obj.is_some() && !w.failed && w.unwatched == 0
+    w.obj.is_some() && w.failed == 0 && w.unwatched == 0
 }
 
 /// The inode of each vnode or file-read knote of `kq` whose descriptor still holds the
@@ -765,7 +774,8 @@ fn refresh_vnodes(kq: &Arc<Kqueue>) {
         let w = kq.watch.lock();
         (w.obj.clone(), w.failed)
     };
-    if failed {
+    // (a failure is tried again after 5 s: vfs-server may have been restarting)
+    if failed != 0 && crate::arch::pit::now_ns() < failed.saturating_add(5_000_000_000) {
         return;
     }
     let obj = match obj {
@@ -773,11 +783,14 @@ fn refresh_vnodes(kq: &Arc<Kqueue>) {
         None if want.is_empty() => return,
         None => match make_watch_obj() {
             Some(o) => {
-                kq.watch.lock().obj = Some(o.clone());
+                let mut w = kq.watch.lock();
+                w.obj = Some(o.clone());
+                w.failed = 0;
+                drop(w);
                 o
             }
             None => {
-                kq.watch.lock().failed = true;
+                kq.watch.lock().failed = crate::arch::pit::now_ns().max(1);
                 return;
             }
         },
@@ -807,6 +820,25 @@ fn refresh_vnodes(kq: &Arc<Kqueue>) {
         }
     }
     kq.watch.lock().unwatched = unwatched;
+}
+
+/// Removes the notice watches no knote needs any more (cheap: no attributes are read).
+fn trim_watches(kq: &Arc<Kqueue>) {
+    if kq.watch.lock().wds.is_empty() {
+        return;
+    }
+    let want: alloc::collections::BTreeSet<u64> = vnode_targets(kq).into_values().collect();
+    let gone: Vec<(u64, i32)> = kq.watch.lock().wds.iter().filter(|(i, _)| !want.contains(i)).map(|(i, w)| (*i, *w)).collect();
+    if gone.is_empty() {
+        return;
+    }
+    let Some(FileDescriptor::Device(dev)) = kq.watch.lock().obj.clone() else { return };
+    for (ino, wd) in gone {
+        let _ = crate::lx::call_obj(255, [0, wd as u64, 0, 0, 0, 0], &dev);
+        let mut w = kq.watch.lock();
+        w.wds.remove(&ino);
+        w.by_wd.remove(&wd);
+    }
 }
 
 /// A new inotify instance of vfs-server for a kqueue, taken out of the caller's descriptor
@@ -868,6 +900,7 @@ fn collect(kq: &Arc<Kqueue>, max: usize, scratch: u64) -> Vec<Kevent> {
     }
     let files = seen.values().any(|s| matches!(s.desc, FileDescriptor::Vnode(_) | FileDescriptor::File { .. }));
     kq.file_knotes.store(files, Ordering::Relaxed);
+    kq.path_knotes.store(seen.values().any(|s| matches!(s.desc, FileDescriptor::File { .. })), Ordering::Relaxed);
     // wave13 FC: the process events since the knotes last looked, and the vnode notices
     {
         let since = kq.core.lock().notes.values().filter(|k| k.filter == filt::PROC).map(|k| k.pseq).min();

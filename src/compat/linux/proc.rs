@@ -559,10 +559,15 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     // Orphans are adopted by "init" (pid 1); zombies of init are reaped at once.
     // wave13 GFC begin: ... unless a living ancestor is a reaper (Linux
     // PR_SET_CHILD_SUBREAPER, FreeBSD PROC_REAP_ACQUIRE): the nearest one adopts them, gets
-    // SIGCHLD for a zombie among them and reaps them itself
+    // SIGCHLD for a zombie among them and reaps them itself. The walk stops at the init of
+    // the dying process's PID namespace, which adopts them otherwise (as on Linux).
+    let ns_init = procs.get(&pid).and_then(|p| p.ns.pid_inits.last().copied()).filter(|&i| i != pid && procs.get(&i).is_some_and(|p| !p.zombie));
     let reaper = {
-        let (mut at, mut found) = (ppid, 1u64);
+        let (mut at, mut found) = (ppid, ns_init.unwrap_or(1));
         for _ in 0..256 {
+            if Some(at) == ns_init {
+                break;
+            }
             match procs.get(&at) {
                 Some(p) if at > 1 => {
                     if !p.zombie && crate::lx::proc::proc_attrs(at).subreaper {
@@ -579,11 +584,15 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
         }
         found
     };
+    // (a reaper that ignores SIGCHLD or set SA_NOCLDWAIT gets no zombies: reaped at once,
+    // as the normal exit path does)
+    let reaper_autoreaps = reaper == 1
+        || procs.get(&reaper).is_none_or(|r| r.actions[SIGCHLD as usize].handler == SIG_IGN || r.actions[SIGCHLD as usize].flags & SA_NOCLDWAIT != 0);
     // wave13 GFC end
     let orphans: Vec<u64> = procs.values().filter(|c| c.ppid == pid).map(|c| c.pid).collect();
     for c in orphans {
         let reap = procs.get(&c).map_or(false, |c| c.zombie);
-        if reap && reaper == 1 {
+        if reap && reaper_autoreaps {
             procs.remove(&c);
         } else if let Some(child) = procs.get_mut(&c) {
             child.ppid = reaper;

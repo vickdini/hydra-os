@@ -1161,3 +1161,46 @@ fn wait_reports_ptrace_stops() {
     assert_eq!(sys_wait4(-1, mptr(&mut st), 1, 0), 3431);
     assert_eq!(st, 5);
 }
+
+// wave13 FC: orphans and reapers (PR_SET_CHILD_SUBREAPER, FreeBSD PROC_REAP_ACQUIRE)
+#[test]
+fn orphans_go_to_the_nearest_living_subreaper() {
+    let _g = setup();
+    spawn(3080, 0); // the reaper
+    crate::lx::proc::proc_attrs_set(3080, |p| p.subreaper = true);
+    spawn(3081, 3080); // middle
+    spawn(3082, 3081); // live grandchild
+    spawn(3083, 3081); // zombie grandchild
+    with_proc(3083, |p| p.zombie = true);
+    thread_exited(3081, 3081, 0, 0, (0, 0));
+    assert_eq!(with_proc(3082, |p| p.ppid), 3080, "adopted by the reaper, not init");
+    assert!(process_exists(3083), "the reaper waits for the zombie");
+    assert_eq!(with_proc(3083, |p| p.ppid), 3080);
+    assert_ne!(with_proc(3080, |p| p.pending) & bit(SIGCHLD), 0);
+    // a reaper that ignores SIGCHLD gets no zombies
+    run(3080);
+    set(SIGCHLD, action(1, 0, 0));
+    spawn(3084, 3082);
+    spawn(3085, 3082);
+    with_proc(3085, |p| p.zombie = true);
+    thread_exited(3082, 3082, 0, 0, (0, 0));
+    assert_eq!(with_proc(3084, |p| p.ppid), 3080);
+    assert!(!process_exists(3085), "reaped at once");
+    crate::lx::proc::proc_attrs_set(3080, |p| p.subreaper = false);
+}
+
+#[test]
+fn orphans_stay_in_their_pid_namespace() {
+    let _g = setup();
+    spawn(3090, 0);
+    run(3090);
+    assert_eq!(linux::ns::sys_unshare(linux::ns::CLONE_NEWPID), 0);
+    spawn(3091, 3090); // the namespace's init
+    spawn(3092, 3091);
+    spawn(3093, 3092);
+    // a reaper outside the namespace is not reached
+    crate::lx::proc::proc_attrs_set(3090, |p| p.subreaper = true);
+    thread_exited(3092, 3092, 0, 0, (0, 0));
+    assert_eq!(with_proc(3093, |p| p.ppid), 3091, "the namespace's init adopts it");
+    crate::lx::proc::proc_attrs_set(3090, |p| p.subreaper = false);
+}

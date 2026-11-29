@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libutil.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,6 +94,12 @@ static void t_kinfo(void)
 	int r = fcntl(fd, F_KINFO, &kf);
 	CHECK("kinfo-file", r == 0 && kf.kf_type == KF_TYPE_VNODE && kf.kf_offset == 3 && strstr(kf.kf_path, "fcprobe.f") != NULL,
 	    "r %d errno %d type %d off %jd path '%s'", r, errno, kf.kf_type, (intmax_t)kf.kf_offset, kf.kf_path);
+	struct stat sb;
+	fstat(fd, &sb);
+	CHECK("kinfo-file-attrs", kf.kf_un.kf_file.kf_file_fileid == sb.st_ino && kf.kf_un.kf_file.kf_file_size == (uint64_t)sb.st_size &&
+	    kf.kf_un.kf_file.kf_file_mode == (sb.st_mode & 0xffff) && kf.kf_un.kf_file.kf_file_type == KF_VTYPE_VREG,
+	    "fileid %ju/%ju size %ju/%jd mode %o/%o vtype %d", (uintmax_t)kf.kf_un.kf_file.kf_file_fileid, (uintmax_t)sb.st_ino,
+	    (uintmax_t)kf.kf_un.kf_file.kf_file_size, (intmax_t)sb.st_size, kf.kf_un.kf_file.kf_file_mode, sb.st_mode, kf.kf_un.kf_file.kf_file_type);
 	int kq = kqueue();
 	memset(&kf, 0, sizeof kf);
 	kf.kf_structsize = sizeof kf;
@@ -242,6 +249,24 @@ static void t_fifo(void)
 	CHECK("fifo-read-eof", n == 1 && out.data == 4 && (out.flags & EV_EOF), "n %d data %jd flags %#x", n, (intmax_t)out.data, out.flags);
 	close(r);
 	close(kq);
+	/* a reader that opens while a writer is attached sees the hang-up when it leaves */
+	int r1 = open("/tmp/fcprobe.fifo", O_RDONLY | O_NONBLOCK);
+	w = open("/tmp/fcprobe.fifo", O_WRONLY | O_NONBLOCK);
+	int r2 = open("/tmp/fcprobe.fifo", O_RDONLY | O_NONBLOCK);
+	close(r1);
+	close(w);
+	struct pollfd pf = { .fd = r2, .events = POLLIN };
+	usleep(100000);
+	n = poll(&pf, 1, 1000);
+	CHECK("fifo-hup-writer-first", n == 1 && (pf.revents & POLLHUP), "poll %d revents %#x", n, pf.revents);
+	/* a reader opened after the last writer left sees no hang-up */
+	int r3 = open("/tmp/fcprobe.fifo", O_RDONLY | O_NONBLOCK);
+	pf.fd = r3;
+	pf.revents = 0;
+	n = poll(&pf, 1, 0);
+	CHECK("fifo-nohup-late-reader", n == 0, "poll %d revents %#x", n, pf.revents);
+	close(r2);
+	close(r3);
 	unlink("/tmp/fcprobe.fifo");
 }
 

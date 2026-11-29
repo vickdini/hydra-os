@@ -1048,8 +1048,10 @@ impl Ttys {
     /// The restart record of every pair kept (by slave number): its node (owner, group,
     /// mode), lock, view, hang-up count, the terminal's settings (termios, window size,
     /// session, foreground group) and its open ends (the master's slot, each slave's slot
-    /// and hang-up count). Bytes waiting in either direction and waiting calls are not kept
-    /// (a Transparent restart sends the waiting calls again).
+    /// and hang-up count). Not kept: bytes waiting in either direction (output queued for
+    /// the master, typed input not read yet), the line being edited, and the waiting calls
+    /// (a Transparent restart sends those again); pairs numbered [`KEPT_PAIRS`] (256) and up
+    /// fail on a restart as before.
     /// A cheap fingerprint of everything [`Ttys::pair_records`] writes (FNV-1a over the
     /// kept fields of every pair): the records are made again only when it changes.
     pub fn pair_fingerprint(&self) -> u64 {

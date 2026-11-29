@@ -143,14 +143,16 @@ impl KinfoFile {
             ty::PROCDESC => w32(&mut b, U + 272, self.pid),
             ty::VNODE | ty::FIFO | ty::SHM => {
                 w32(&mut b, U, self.vtype);
-                w64(&mut b, U + 216, self.nlink);
-                w64(&mut b, U + 224, self.fsid);
-                w64(&mut b, U + 232, self.rdev);
-                w64(&mut b, U + 240, self.fileid);
-                w64(&mut b, U + 248, self.size);
-                w32(&mut b, U + 256, self.fsid as u32 as i32);
-                w32(&mut b, U + 260, self.rdev as u32 as i32);
-                b[U + 264..U + 266].copy_from_slice(&self.mode.to_le_bytes());
+                // (offsets from FreeBSD 15.1's sys/user.h, offsetof by clang: kf_file_nlink
+                // 280, fsid 288, rdev 296, fileid 304, size 312, *_freebsd11 320/324, mode 328)
+                w64(&mut b, U + 248, self.nlink);
+                w64(&mut b, U + 256, self.fsid);
+                w64(&mut b, U + 264, self.rdev);
+                w64(&mut b, U + 272, self.fileid);
+                w64(&mut b, U + 280, self.size);
+                w32(&mut b, U + 288, self.fsid as u32 as i32);
+                w32(&mut b, U + 292, self.rdev as u32 as i32);
+                b[U + 296..U + 298].copy_from_slice(&self.mode.to_le_bytes());
             }
             _ => {}
         }

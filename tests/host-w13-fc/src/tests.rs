@@ -270,10 +270,16 @@ mod kinfo {
         assert_eq!(i32_at(16), fl::READ | fl::WRITE | fl::APPEND | fl::NONBLOCK);
         assert_eq!(u64_at(24), 42);
         assert_eq!(i32_at(32), vt::VREG);
-        assert_eq!(u64_at(32 + 240), 99); // kf_file_fileid
-        assert_eq!(u64_at(32 + 248), 1000); // kf_file_size
-        assert_eq!(u16::from_le_bytes([b[32 + 264], b[32 + 265]]), 0o100644 as u16);
-        assert_eq!(u16::from_le_bytes([b[336], b[337]]), KF_ATTR_VALID);
+        // (absolute offsets from FreeBSD 15.1's sys/user.h, offsetof printed by clang-15 for
+        // x86_64-unknown-freebsd15.1: kf_file_type 32, nlink 280, fsid 288, rdev 296,
+        // fileid 304, size 312, mode 328, kf_status 336, kf_path 368, sizeof 1392)
+        assert_eq!(u64_at(280), 1); // kf_file_nlink
+        assert_eq!(u64_at(288), 5); // kf_file_fsid
+        assert_eq!(u64_at(304), 99); // kf_file_fileid
+        assert_eq!(u64_at(312), 1000); // kf_file_size
+        assert_eq!(u16::from_le_bytes([b[328], b[329]]), 0o100644 as u16); // kf_file_mode
+        assert_eq!(i32_at(320), 5); // kf_file_fsid_freebsd11
+        assert_eq!(u16::from_le_bytes([b[336], b[337]]), KF_ATTR_VALID); // kf_status
         assert_eq!(&b[PATH_OFF..PATH_OFF + 7], b"/tmp/x\0");
         let p = k.bytes(true);
         assert_eq!(p.len(), (PATH_OFF + 7).div_ceil(8) * 8);
@@ -401,4 +407,24 @@ fn signal_knotes_report_ev_clear() {
     k.apply(&kev(30, filt::SIGNAL, ev::ADD, 0, 0), &Target { sig_count: 0, ..Default::default() }).unwrap();
     let e = k.collect(8, 0, |_| Probe { data: 1, ..Default::default() });
     assert_eq!(e[0].flags & ev::CLEAR, ev::CLEAR);
+}
+
+#[test]
+fn fifo_hangup_rules() {
+    use crate::fifo_rules::*;
+    // a writer opened first, then the reader: when the writer closes, the reader sees HUP
+    let wgen = 1;
+    let r = rgen_at_open(wgen, 1);
+    assert!(!sees_hup(1, wgen, Some(r)), "writer still there");
+    assert!(sees_hup(0, wgen, Some(r)), "the writer it saw left");
+    // the reader opened first, a writer came and went
+    let r = rgen_at_open(0, 0);
+    assert!(sees_hup(0, 1, Some(r)));
+    // a new reader after the last writer left: no EOF
+    let r = rgen_at_open(1, 0);
+    assert!(!sees_hup(0, 1, Some(r)));
+    // ... until a writer comes and goes again
+    assert!(sees_hup(0, 2, Some(r)));
+    // unknown end (after a restart): HUP as before
+    assert!(sees_hup(0, 0, None));
 }

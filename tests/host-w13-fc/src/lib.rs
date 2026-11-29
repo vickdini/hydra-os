@@ -18,5 +18,9 @@ pub mod personality {
 #[path = "../../../userland/drivers/hydra-rt/src/fbsd.rs"]
 pub mod rt_fbsd;
 
+/// lx-ipc's FIFO hang-up rule.
+#[path = "../../../userland/drivers/lx-ipc/src/fifo_rules.rs"]
+pub mod fifo_rules;
+
 #[cfg(test)]
 mod tests;

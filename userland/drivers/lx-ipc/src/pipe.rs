@@ -100,9 +100,11 @@ struct Pipe {
     /// wave13 FC: a FIFO a FreeBSD program made: FreeBSD's 16 KiB buffer, and writable
     /// from `PIPE_BUF` (512) bytes of room on (FreeBSD's `EVFILT_WRITE` and `poll`).
     fbsd: bool,
-    /// wave13 FC: FIFO writers opened so far, and per read end the count when it opened: a
-    /// read end sees the hang-up only after a writer came (and went) since it opened, as
-    /// Linux's `w_counter` and FreeBSD's fifo EOF state (a new reader sees no EOF).
+    /// wave13 FC: FIFO writers opened so far, and per read end its mark ([`crate::fifo_rules`]):
+    /// a read end sees the hang-up only if a writer was attached to it at some point, as
+    /// Linux's `w_counter` and FreeBSD's fifo EOF state (a new reader sees no EOF). Not in the
+    /// kept record (nor `fbsd`): after an lx-ipc restart every FIFO read end with no writer
+    /// sees the hang-up, and a FreeBSD FIFO has Linux's write threshold, as before wave 13.
     wgen: u64,
     rgen: BTreeMap<u32, u64>,
 }
@@ -265,7 +267,7 @@ impl Pipe {
     /// wave13 FC: read end `s`'s bits (`rev`: [`Pipe::read_bits`]): a FIFO end sees the
     /// hang-up only once a writer opened after it did.
     fn read_bits_of(&self, s: u32, rev: u32) -> u32 {
-        if self.fifo && rev & POLLHUP != 0 && self.rgen.get(&s).is_some_and(|&g| g == self.wgen) {
+        if self.fifo && rev & POLLHUP != 0 && !crate::fifo_rules::sees_hup(self.wslots.len() as u64, self.wgen, self.rgen.get(&s).copied()) {
             rev & !POLLHUP
         } else {
             rev
@@ -1013,8 +1015,10 @@ fn fifo_open_node(cx: &Cx, ino: u64, flags: u64) -> (i64, u64) {
         }
         if kind != LX_OBJ_KIND_PIPE_W {
             p.rslots.push(slot);
-            let g = p.wgen;
-            p.rgen.insert(slot, g); // wave13 FC
+            // wave13 FC: the writers attached now (not this end) count as seen
+            let others = p.wslots.iter().filter(|&&w| w != slot).count() as u64;
+            let g = crate::fifo_rules::rgen_at_open(p.wgen, others);
+            p.rgen.insert(slot, g);
         }
         p.publish(false, false);
         ps.ends.insert(slot, (id, kind == LX_OBJ_KIND_PIPE_W));

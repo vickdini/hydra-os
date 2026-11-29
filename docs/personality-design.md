@@ -1068,15 +1068,24 @@ its cases (65 of 80 tools).
 - **FIFOs of FreeBSD programs** (lx-ipc): FreeBSD's 16 KiB buffer, writable from 512 bytes of
   room, `EVFILT_WRITE` data = the room (FreeBSD's `FIONSPACE`, answered by lx-ipc), `FIONREAD`
   0 on the write end, a read end sees the hang-up only after a writer came since it opened (also
-  Linux's rule).
+  Linux's rule). Precisely (review): a read end keeps `wgen - writers attached` when it opens
+  (FreeBSD's `f_seqcount`), so one that opens while a writer is attached sees the hang-up when
+  that writer leaves (`lx-ipc/src/fifo_rules.rs`; `tests/linux/fifohup.c`). These marks and the
+  FreeBSD sizes are not in lx-ipc's kept record: after an lx-ipc restart a FIFO behaves as
+  before wave 13 (hang-up shown to every reader without a writer, Linux's 4 KiB threshold).
 - **`ps`/`top`:** `ki_pctcpu` is FreeBSD's decayed share (20 s time constant, lifetime average
   on first sight); `ki_tdev`/`ki_tpgid` come from tty-server (new direct call
   `LX_TTY_OP_CTTY`): `ps` shows `console`, `0`, `1` in TT and the foreground group.
 - **`struct kinfo_file`** (`src/personality/fbsd_kinfo.rs`, shared with lx-proc by `#[path]`):
   `fcntl(F_KINFO)` in the kernel and `kern.proc.filedesc` in lx-proc (text, cwd, root, then
-  every descriptor): `kinfo_getfile`, `procstat -f`, `closefrom`'s tests.
+  every descriptor): `kinfo_getfile`, `procstat -f`, `closefrom`'s tests. The `kf_file`
+  offsets are the ones clang prints for FreeBSD 15.1's `sys/user.h` (`kf_file_fileid` 304,
+  `kf_file_size` 312, `kf_file_mode` 328; review fix: the first version wrote them 32 bytes too
+  low); fcprobe compares them with `fstat`.
 - **`procctl` reaper:** `PROC_REAP_STATUS`/`GETPIDS`/`KILL` in the kernel (the process tree;
-  pure part `fbsd_reap.rs`); orphans are adopted by the nearest living reaper (Linux's
+  pure part `fbsd_reap.rs`); orphans are adopted by the nearest living reaper within the
+  dying process's PID namespace (else that namespace's init; a reaper that ignores `SIGCHLD`
+  gets no zombies) (Linux's
   `PR_SET_CHILD_SUBREAPER` was stored but not used: it works now for Linux too). FreeBSD
   `timeout(1)` kills its command's whole tree.
 - **Small ones:** `F_SETFL` keeps `O_NONBLOCK`/`O_ASYNC` on by-path files (`/dev/null`; Linux
@@ -1088,8 +1097,10 @@ its cases (65 of 80 tools).
 - **tty-server restarts:** tty-server is Transparent now: each pseudo-terminal's record (owner,
   mode, lock, termios, window size, session, foreground group, master and slave slots) is kept
   (`hydra-rt` kept state, one 512-byte record per pty, written when it changes); a new instance
-  takes the ends that are still open back and the slave stays a terminal. Bytes in flight are
-  lost; waiting reads are sent again by the restart. A second crash within 30 s drops to
+  takes the ends that are still open back and the slave stays a terminal. Lost on a restart:
+  bytes queued in either direction (output not yet read by the master, typed input not yet
+  read), the line being edited; waiting reads are sent again by the restart; pairs numbered
+  256 and up are not kept (they fail as before). A second crash within 30 s drops to
   FailObjects (the ladder), as for every service.
 
 **Kill tests** (`scratch/kt_fc_run.sh NAME GAP`): a FreeBSD `sh` loop inside FreeBSD
