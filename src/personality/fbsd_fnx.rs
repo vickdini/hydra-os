@@ -470,8 +470,8 @@ impl KqCore {
         let k = self.notes.get_mut(&key).unwrap();
         if c.flags & ev::ADD != 0 {
             k.flags = (k.flags & !KEEP) | (c.flags & KEEP);
-            if c.filter == filt::PROC {
-                // (wave13 FC: FreeBSD's filt_procattach sets EV_CLEAR on every process knote)
+            if c.filter == filt::PROC || c.filter == filt::SIGNAL {
+                // (wave13 FC: FreeBSD's filt_procattach and filt_sigattach set EV_CLEAR)
                 k.flags |= ev::CLEAR;
             }
             if c.flags & ev::KEEPUDATA == 0 || !exists {

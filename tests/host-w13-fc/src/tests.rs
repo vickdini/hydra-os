@@ -394,3 +394,11 @@ fn ev_clear_read_with_an_edge_count_that_moves_on_reads() {
     assert!(k.collect(8, 0, |_| p(1, 6)).is_empty(), "a read");
     assert_eq!(k.collect(8, 0, |_| p(2, 7)).len(), 1, "an arrival");
 }
+
+#[test]
+fn signal_knotes_report_ev_clear() {
+    let mut k = KqCore::new();
+    k.apply(&kev(30, filt::SIGNAL, ev::ADD, 0, 0), &Target { sig_count: 0, ..Default::default() }).unwrap();
+    let e = k.collect(8, 0, |_| Probe { data: 1, ..Default::default() });
+    assert_eq!(e[0].flags & ev::CLEAR, ev::CLEAR);
+}
