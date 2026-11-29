@@ -351,6 +351,34 @@ About 19–24 agent-days.
 
 After that, the diagnostics stick ([diagnostics-live-plan.md](diagnostics-live-plan.md)), the Wi-Fi driver and copy-to-RAM, then macOS.
 
+**12-C as done (2026-11-29, 703791b, deployed; NUC stick w12c built):**
+- **CK:** keyboard lights over USB `SET_REPORT` and PS/2 `0xED`; Scroll Lock is a lock key, and syscall tracing moved to Ctrl+Scroll Lock; media keys (HID consumer page → E0 codes → `KEY_VOLUMEUP` etc.); vfs-server forgets a reused object number at every create (`fsreuse` fails on the base, passes after).
+- **CT:** the kyua table in [personality-design.md](personality-design.md) 4.10 (libc 1,578/1,671, `sh` 506/510, msun 446/446, tar 71/72, grep/sed/xargs/find all pass); two kernel bugs that also hit Linux programs (an unmasked floating-point exception halted the machine; `/dev/tty` gave the console to a process without a controlling terminal); FreeBSD siginfo, SysV control layouts, `ktimer_*`, `sendfile`; kill tests with FreeBSD programs; fsx on ZFS.
+- **Open:** kqueue's `proc1_test` can outlive kyua's timeout; a tty-server restart loses a pty's terminal state; a net-server restart resets TCP connections (by design for now); the remaining kyua failures by size in 4.10.
+
+### Wave 13: FreeBSD graphical programs, FreeBSD's Wine, Capsicum and jails, the kernel walk (approved 2026-11-29, decisions 43–46)
+
+**The goal:**
+- a Qt 6 Wayland program from FreeBSD's `pkg` on the KDE desktop (milestone 10);
+- `wine cmd /c ver` and Notepad through FreeBSD's own Wine package (milestone 11), the first Windows programs without Linux in the path;
+- Capsicum capability mode and descriptor rights, and jails, really enforced;
+- the kernel's path walk deleted, because vfs-server and lx-proc decide everything it still decides;
+- KDE System Monitor's Applications view.
+
+**Stages** (2 groups at once, a Sonnet review before each merge, a deploy after each stage with your OK):
+
+| Stage | Group | Work | Agent-days |
+|---|---|---|---:|
+| 1 | **FG** (FreeBSD graphical) | `shm_open2(SHM_ANON)` and `memfd` for FreeBSD callers; the KDE session's Wayland and D-Bus sockets reachable from `/freebsd` (path translation of `XDG_RUNTIME_DIR`); Mesa's software renderer over `wl_shm` first, then the GPU-style path (decision 44): FreeBSD's Mesa through Hydra's DRM device (display-server's render node, GBM buffers, `linux-dmabuf` to KWin; still drawn by the CPU until Hydra has a GPU driver), compared with `wl_shm`; fontconfig and fonts; `pkg install -y qt6-examples` (or `kf6-kcalc`) shows a window, takes keyboard and pointer, resizes and closes. Milestone 10 as a suite test where it needs no internet | 6–8 |
+| 1 | **FC** (FreeBSD carry-overs) | kqueue: the `proc1_test` hang, `NOTE_FORK`/`EXEC`/`CHILD`, `NOTE_LINK`, vnode wake-ups instead of the 100 ms re-poll; `ps`/`top` %CPU and TT; `kern.proc.filedesc` (`kinfo_getfile`); `PROC_REAP_KILL`; `F_GETFL`/`O_PATH`/`O_SEARCH`; the fifo cases; tty-server restarts keep a pty's terminal state; `kyua` on all of `usr.bin` | 4–5 |
+| 2 | **FW** (FreeBSD Wine) | `pkg install -y wine`; what Wine needs from the FreeBSD front end (`sysarch` LDT and `%fs`/`%gs`, low addresses, signal context details, `kqueue` and `_umtx_op` use); `wine cmd /c ver`, Notepad on the KDE desktop through FG's path; 32-bit Windows programs only through Wine's WoW64 (decision 45) | 6–8 |
+| 2 | **FX** (Capsicum and jails) | Capability mode as a process flag (no global namespaces: `AT_FDCWD` paths, `kill` of others, new sockets by address) and a rights mask per descriptor in the kernel's descriptor table, checked on each call (mechanism in the kernel, the rights rules in the services); `cap_rights_limit`, `cap_ioctls_limit`, `cap_fcntls_limit`; jails onto Hydra's namespaces and ABAC: `jail -c`, `jexec`, `jls`, `security.jail.jailed`, and **VNET jails** with their own network stack (decision 46): a second net-server stack instance per network namespace, `epair`-style virtual links and routing between them, which Linux network namespaces get too. `kyua` on `sys/capsicum` | 9–12 |
+| 3 | **KW** (the kernel walk goes) | lx-proc follows `/proc` magic links itself; vfs-server decides bubblewrap's mounts and Landlock; then the kernel's walk and path calls are deleted, with the line count before and after | 5–7 |
+| 3 | **SA** (System Monitor, Linux desktop items) | The Applications view (cgroup v2 application scopes under `/sys/fs/cgroup`, as KDE's launcher creates them without systemd); CPU and network figures checked against the NUC run 16 notes | 3–4 |
+| | **13-C** | kyua numbers again, the Linux budget (`lxbench`, KDE idle CPU), kill tests with FreeBSD GUI and Wine programs, the NUC stick; then your NUC run | 1–2 |
+
+About 35–47 agent-days (decisions 44 and 46 added the GPU-style path and VNET).
+
 ### Waves 5–9: the rest of the Linux layer (one-server plan, superseded after wave 5)
 
 Each wave does one or two steps of section 7.2 of the design. Two habits carry through every step:
@@ -535,6 +563,10 @@ Also 2026-11-19: a seventh, bug-fixing group joins wave 6, and wave 6 starts rig
 40. **Wave 12 order** (2026-11-27): stage 1 is FK (the FreeBSD kernel side) and V (the wave 11 carry-overs: Firefox video, go_high option A, SysV `shmget`). Stage 2 is FS (the file, process and terminal services) and FN (kqueue, network, `pkg`). Then 12-C. Two groups at once.
 41. **Wave 12 stops at the command line plus `pkg install`** (2026-11-27). A graphical FreeBSD program, FreeBSD's Wine and real Capsicum and jails go to wave 13.
 42. **`/freebsd` goes into the pool and onto the live stick** (2026-11-27): about +700 MB on the stick.
+43. **Wave 13 order** (2026-11-29): stage 1 FG (FreeBSD graphical) + FC (FreeBSD carry-overs); stage 2 FW (FreeBSD's Wine) + FX (Capsicum and jails); stage 3 KW (the kernel walk goes) + SA (System Monitor's Applications view); then 13-C and the NUC stick. Two groups at once.
+44. **FreeBSD graphics: software rendering first, and the GPU-style path too** (2026-11-29): Mesa's llvmpipe over `wl_shm`, plus FreeBSD's Mesa through Hydra's DRM device with GBM and `linux-dmabuf` (CPU-drawn until a GPU driver exists).
+45. **FreeBSD's Wine: 64-bit Windows programs, 32-bit ones only through Wine's WoW64** (2026-11-29). No 32-bit FreeBSD user space.
+46. **Capsicum and jails really enforced, including VNET jails** (2026-11-29): capability mode and descriptor rights; jails on namespaces and ABAC, each VNET jail with its own network stack instance.
 
 ### Still open, and when they are needed
 
