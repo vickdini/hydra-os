@@ -48,7 +48,7 @@ tarball only checks it). It also installs the wrapper `/usr/local/bin/freebsd`.
 | From | How |
 |---|---|
 | hydra-shell | `freebsd [program [args]]` (alias `fbsd`): runs it in the FreeBSD root like `linux chroot`; the root is the pool's `/freebsd` if it has one, else `/ubuntu/freebsd`; a bare name is looked up in `/bin`, `/usr/bin`, `/sbin`, `/usr/sbin`, `/rescue`; no program: `/bin/sh` |
-| Linux (Ubuntu) | `freebsd program [args]` (the wrapper: `chroot /freebsd ...`, through `sudo` for other users than root) |
+| Linux (Ubuntu) | `freebsd program [args]` (the wrapper: `chroot /freebsd ...` for root; bubblewrap as the caller for other users, see below) |
 
 Wave 13 (Group FG): the wrapper reaches the **desktop session** without ever running
 anything as root for a user. Root (hydra-shell, the tests) gets a plain `chroot`. Any other

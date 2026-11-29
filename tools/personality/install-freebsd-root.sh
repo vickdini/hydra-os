@@ -65,6 +65,8 @@ else
     echo "unpacking into $NEW"
     xz -dc "$TAR" | tar --numeric-owner -xpf - -C "$NEW" || fail "unpacking failed"
     [ -x "$NEW/libexec/ld-elf.so.1" ] && [ -x "$NEW/bin/sh" ] || fail "the tarball has no FreeBSD root"
+    # wave13 GFG: no set-id programs, before the root is visible as $TARGET (see below)
+    find "$NEW" -xdev -type f -perm /6000 -exec chmod ug-s {} + 2>/dev/null
     echo "$WANT" > "$NEW/.hydra-installed"
     if [ -e "$TARGET" ]; then
         rm -rf "$TARGET.old"
@@ -76,7 +78,13 @@ fi
 # What FreeBSD programs expect to find (devfs, a writable /tmp; the kernel fills /dev when a
 # program starts there through hydra-shell)
 mkdir -p "$TARGET/dev" "$TARGET/tmp" "$TARGET/var/tmp" "$TARGET/proc"
-chmod 1777 "$TARGET/tmp" "$TARGET/var/tmp"
+# wave13 GFG: while this runs, nobody else may create anything in the root's world-writable
+# directories (no symbolic link swapped in under a path root then changes); 1777 again at the end
+for d in "$TARGET/tmp" "$TARGET/var/tmp"; do
+    [ -L "$d" ] && fail "$d is a symbolic link"
+    chown -h root:0 "$d"; chmod 0700 "$d"
+done
+trap 'chmod 1777 "$TARGET/tmp" "$TARGET/var/tmp" 2>/dev/null' EXIT
 for f in resolv.conf hosts; do
     [ -f "/etc/$f" ] && { rm -f "$TARGET/etc/$f"; cp -L "/etc/$f" "$TARGET/etc/$f"; }
 done
@@ -94,10 +102,10 @@ if [ -d /dev/dri ]; then
         [ -c "$d" ] && { rm -f "$TARGET$d"; cp -a "$d" "$TARGET$d"; }
     done
 fi
-[ -e "$TARGET/dev/stdin" ] || ln -s /proc/self/fd/0 "$TARGET/dev/stdin"
-[ -e "$TARGET/dev/stdout" ] || ln -s /proc/self/fd/1 "$TARGET/dev/stdout"
-[ -e "$TARGET/dev/stderr" ] || ln -s /proc/self/fd/2 "$TARGET/dev/stderr"
-[ -e "$TARGET/dev/fd" ] || ln -s /proc/self/fd "$TARGET/dev/fd"
+[ -e "$TARGET/dev/stdin" ] || [ -L "$TARGET/dev/stdin" ] || ln -s /proc/self/fd/0 "$TARGET/dev/stdin"
+[ -e "$TARGET/dev/stdout" ] || [ -L "$TARGET/dev/stdout" ] || ln -s /proc/self/fd/1 "$TARGET/dev/stdout"
+[ -e "$TARGET/dev/stderr" ] || [ -L "$TARGET/dev/stderr" ] || ln -s /proc/self/fd/2 "$TARGET/dev/stderr"
+[ -e "$TARGET/dev/fd" ] || [ -L "$TARGET/dev/fd" ] || ln -s /proc/self/fd "$TARGET/dev/fd"
 
 mkdir -p /usr/local/bin
 # wave13 GFG: no set-user-id or set-group-id programs in the FreeBSD root. The root is
@@ -107,17 +115,21 @@ mkdir -p /usr/local/bin
 # what `pkg install` added since).
 find "$TARGET" -xdev -type f -perm /6000 -exec chmod ug-s {} + 2>/dev/null
 echo "set-id bits left in $TARGET: $(find "$TARGET" -xdev -type f -perm /6000 2>/dev/null | wc -l)"
+# (pkg run later as root: the wrapper's root path clears set-id bits after every pkg run;
+# a nosuid bind of the root itself is not possible: Hydra refuses binds in the initial
+# mount namespace)
 # The mount points the wrapper binds onto, made here by root (never by the wrapper): a
 # directory a user made or replaced (or a symbolic link) is put right
 for d in "$TARGET/run" "$TARGET/home"; do
     [ -L "$d" ] && rm -f "$d"
     [ -d "$d" ] || mkdir "$d"
-    chown root:0 "$d"; chmod 755 "$d"
+    chown -h root:0 "$d"; chmod 755 "$d"
 done
+# (/tmp is 0700 now: nothing can be swapped in between these steps)
 X="$TARGET/tmp/.X11-unix"
-if [ -L "$X" ] || { [ -e "$X" ] && [ "$(stat -c %u "$X")" != 0 ]; }; then rm -rf "$X"; fi
-[ -d "$X" ] || mkdir "$X"
-chown root:0 "$X"; chmod 1777 "$X"
+if [ -L "$X" ] || { [ -e "$X" ] && [ "$(stat -c %u:%a "$X")" != 0:1777 ]; }; then rm -rf "$X"; fi
+[ -d "$X" ] || mkdir -m 1777 "$X"
+chmod 1777 "$TARGET/tmp" "$TARGET/var/tmp"
 # The wave 13 (first try) password-less sudo rule is gone: nothing runs as root any more
 rm -f /etc/sudoers.d/hydra-freebsd /etc/sudoers.d/hydra-freebsd.new
 # wave13 GFG: the wrapper. Root (hydra-shell, the tests) gets a plain chroot. Any other user
@@ -149,7 +161,17 @@ case "$1" in
    done ;;
 esac
 U=$(id -u)
-if [ "$U" = 0 ]; then exec chroot "$R" "$@"; fi
+if [ "$U" = 0 ]; then
+    case "${1##*/}" in
+    pkg|pkg-static)
+        # (packages may bring set-id programs: cleared after every pkg run; /tmp and
+        # /var/tmp, where users write, are not walked)
+        chroot "$R" "$@"; rc=$?
+        find "$R" -xdev \( -path "$R/tmp" -o -path "$R/var/tmp" \) -prune -o -type f -perm /6000 -exec chmod ug-s {} + 2>/dev/null
+        exit $rc ;;
+    esac
+    exec chroot "$R" "$@"
+fi
 if [ ! -x /usr/bin/bwrap ]; then
     echo "freebsd: needs bubblewrap (/usr/bin/bwrap) to run as a user" >&2
     exit 126
@@ -163,22 +185,31 @@ for v in $KEEP; do
 done
 N=$(id -un 2>/dev/null || echo "$U")
 H=${HOME:-/tmp}
-B=""
 RUN=/run/user/$U
+BRUN=""
 if [ -d "$RUN" ] && [ ! -L "$RUN" ] && [ "$(stat -c %u "$RUN")" = "$U" ]; then
     set -- "XDG_RUNTIME_DIR=$RUN" "$@"
-    B="--tmpfs /run --bind $RUN $RUN"
+    BRUN=1
 fi
-[ -d /tmp/.X11-unix ] && [ ! -L "$R/tmp/.X11-unix" ] && B="$B --bind /tmp/.X11-unix /tmp/.X11-unix"
+# /tmp/.X11-unix only as the system makes it: root's, sticky, world-writable
+BX=""
+[ -d /tmp/.X11-unix ] && [ ! -L /tmp/.X11-unix ] && [ "$(stat -c %u:%a /tmp/.X11-unix)" = 0:1777 ] && [ ! -L "$R/tmp/.X11-unix" ] && BX=1
 # The home directory: the caller's own, at its own path (under a fresh /home); else /tmp
+# (also for a path with a space: bubblewrap cannot find such a mount in Hydra's mount table)
+BH=""
 case "$H" in
-/home/*) if [ -d "$H" ] && [ ! -L "$R/home" ] && [ "$(stat -c %u "$H")" = "$U" ]; then B="$B --tmpfs /home --bind $H $H"; else H=/tmp; fi ;;
+*" "*) H=/tmp ;;
+/home/*) if [ -d "$H" ] && [ ! -L "$H" ] && [ ! -L "$R/home" ] && [ "$(stat -c %u "$H")" = "$U" ]; then BH=1; else H=/tmp; fi ;;
 *) H=/tmp ;;
 esac
-case "$B$H" in *[!A-Za-z0-9/._\ -]*) echo "freebsd: unexpected characters in a path" >&2; exit 126 ;; esac
-# shellcheck disable=SC2086
-exec /usr/bin/bwrap --unshare-user --uid "$U" --gid "$G" --dev-bind "$R" / $B --chdir / --die-with-parent \
-    -- /usr/bin/env -i "HOME=$H" "USER=$N" "LOGNAME=$N" "PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin" "$@"
+case "$H" in *[!A-Za-z0-9/._\ -]*) echo "freebsd: unexpected characters in the home directory's path" >&2; exit 126 ;; esac
+# bubblewrap's arguments, as a list (built back to front in front of the program)
+set -- /usr/bin/env -i "HOME=$H" "USER=$N" "LOGNAME=$N" "PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin" "$@"
+set -- --chdir / --die-with-parent -- "$@"
+[ -n "$BH" ] && set -- --tmpfs /home --bind "$H" "$H" "$@"
+[ -n "$BX" ] && set -- --bind /tmp/.X11-unix /tmp/.X11-unix "$@"
+[ -n "$BRUN" ] && set -- --tmpfs /run --bind "$RUN" "$RUN" "$@"
+exec /usr/bin/bwrap --unshare-user --uid "$U" --gid "$G" --dev-bind "$R" / "$@"
 EOF
 sed -i "s#@TARGET@#$TARGET#g" /usr/local/bin/freebsd
 chmod 755 /usr/local/bin/freebsd
