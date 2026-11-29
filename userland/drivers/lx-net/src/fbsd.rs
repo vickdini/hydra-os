@@ -554,6 +554,25 @@ pub fn node(mib: &[u32], ifs: &[IfInfo], gw: [u8; 4]) -> Result<Vec<u8>, i64> {
     Err(ENOENT)
 }
 
+// wave12 CT begin: named net.* nodes (kyua's sendfile/connect/listen tests read the port range)
+/// The answer of a `net.*` node asked for by name (`sysctlbyname`; `name` without its NUL),
+/// `None`: no such name. The port range is net-server's ephemeral one (49152-65535; FreeBSD's
+/// own default starts at 10000); the low range is FreeBSD's (600-1023, reserved ports).
+pub fn named(name: &[u8]) -> Option<Vec<u8>> {
+    let name = name.strip_suffix(b"\0").unwrap_or(name);
+    let v: i32 = match name {
+        b"net.inet.ip.portrange.first" | b"net.inet.ip.portrange.hifirst" => 49152,
+        b"net.inet.ip.portrange.last" | b"net.inet.ip.portrange.hilast" => 65535,
+        b"net.inet.ip.portrange.lowfirst" => 1023,
+        b"net.inet.ip.portrange.lowlast" => 600,
+        b"net.inet.ip.forwarding" => 0,
+        b"net.inet.tcp.sendspace" | b"net.inet.tcp.recvspace" => 65536,
+        _ => return None,
+    };
+    Some(v.to_le_bytes().to_vec())
+}
+// wave12 CT end
+
 /// The `sysctl` answer `value` for a buffer of `cap` bytes: what is copied, and the
 /// result (`ENOMEM` when it is cut).
 pub fn sysctl_cut(value: &[u8], cap: usize) -> (&[u8], i64) {

@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w12_ct"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group CT's host unit tests (wave 12, 12-C): FreeBSD layout fixes found by the kyua numbers (lx-ipc's System V control structures, ...)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

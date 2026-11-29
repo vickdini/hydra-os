@@ -75,6 +75,42 @@ const fn h(name: &'static str, oid: &'static [u32], fmt: &'static str) -> Node {
     Node { name, oid, kind: T_NODE, fmt, v: V::Dyn, args: true }
 }
 
+// wave12 CT begin: vfs.conflist
+/// The file system types `vfs.conflist` lists: the FreeBSD names vfs-server's `statfs`
+/// answers give (`hydra_rt::fbsd::fstypename`), FreeBSD's type numbers, `VFCF_*` flags
+/// (`VFCF_SYNTHETIC` 0x80000 for the pseudo file systems, `VFCF_JAIL` 0x400000 unused).
+pub const VFS_TYPES: &[(&str, i32, i32)] = &[
+    ("zfs", 222, 0),
+    ("tmpfs", 135, 0),
+    ("procfs", 2, 0x80000),
+    ("sysfs", 236, 0x80000),
+    ("devfs", 113, 0x80000),
+    ("fusefs", 237, 0),
+    ("ext2fs", 6, 0),
+    ("cgroup2", 238, 0x80000),
+    ("efivarfs", 239, 0x80000),
+    ("nullfs", 41, 0),
+];
+
+/// `sizeof(struct xvfsconf)`: `vfc_vfsops` 0, `vfc_name[16]` 8, `vfc_typenum` 24,
+/// `vfc_refcount` 28, `vfc_flags` 32, `vfc_next` 40.
+pub const XVFSCONF: usize = 48;
+
+/// `vfs.conflist`: one `struct xvfsconf` per type of [`VFS_TYPES`] (no kernel pointers).
+pub fn xvfsconf_list() -> Vec<u8> {
+    let mut v = Vec::with_capacity(VFS_TYPES.len() * XVFSCONF);
+    for (name, num, flags) in VFS_TYPES {
+        let mut b = [0u8; XVFSCONF];
+        let nb = name.as_bytes();
+        b[8..8 + nb.len().min(15)].copy_from_slice(&nb[..nb.len().min(15)]);
+        b[24..28].copy_from_slice(&num.to_le_bytes());
+        b[32..36].copy_from_slice(&flags.to_le_bytes());
+        v.extend_from_slice(&b);
+    }
+    v
+}
+// wave12 CT end
+
 /// FreeBSD's release (`kern.osrelease`).
 pub const OSRELEASE: &str = "15.1-RELEASE";
 /// `kern.osreldate`.
@@ -177,6 +213,8 @@ pub const NODES: &[Node] = &[
     // vfs (CTL_VFS 3)
     n("vfs.bufspace", &[3, 0x1000], T_LONG, "L", L(0)),
     n("vfs.numvnodes", &[3, 0x1001], T_LONG, "L", L(1024)),
+    // wave12 CT: getvfsbyname(3) reads it (bsdtar asks for every file's file system)
+    n("vfs.conflist", &[3, 0x1002], T_OPAQUE, "S,xvfsconf", Dyn),
     // hw (CTL_HW 6)
     n("hw.machine", &[6, 1], T_STRING, "A", S("amd64")),
     n("hw.model", &[6, 2], T_STRING, "A", S("Hydra virtual CPU")),

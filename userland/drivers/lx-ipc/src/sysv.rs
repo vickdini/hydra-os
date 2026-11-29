@@ -258,6 +258,32 @@ fn put(b: &mut [u8], off: usize, v: u64) {
     b[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
 
+// wave12 CT begin: a FreeBSD caller's (`pers` 2) control structures are converted at the edge
+use crate::fbsdipc::{self, Ds};
+
+fn fbsd(cx: &Cx) -> bool {
+    cx.c.pers == hydra_rt::protocol::LX_PERS_FREEBSD
+}
+
+/// Copies Linux structure `b` out, in FreeBSD's layout for a FreeBSD caller.
+fn ds_out(cx: &Cx, k: Ds, buf: u64, b: &[u8]) -> Result<(), i64> {
+    if fbsd(cx) {
+        cx.copy_out(buf, &fbsdipc::to_fbsd(k, b))
+    } else {
+        cx.copy_out(buf, b)
+    }
+}
+
+/// Copies in a structure of `n` Linux bytes (FreeBSD's for a FreeBSD caller, converted).
+fn ds_in(cx: &Cx, k: Ds, buf: u64, n: usize) -> Result<Vec<u8>, i64> {
+    if fbsd(cx) {
+        cx.copy_in(buf, fbsdipc::fbsd_size(k)).map(|f| fbsdipc::from_fbsd(k, &f))
+    } else {
+        cx.copy_in(buf, n)
+    }
+}
+// wave12 CT end
+
 /// A new object ID: a sequence number in the high bits, the slot in the low 15, as Linux.
 fn new_id<T>(map: &BTreeMap<i32, T>, seq: &mut u16, limit: usize) -> Option<(i32, u16)> {
     if map.len() >= limit {
@@ -485,6 +511,21 @@ fn semop(cx: &Cx, timed: bool) -> (i64, u64) {
 
 fn semctl(cx: &Cx) -> i64 {
     let (id, num, cmd, arg) = (cx.args[0] as i32, cx.args[1], cx.args[2] & !IPC_64, cx.args[3]);
+    // wave12 CT: FreeBSD's `__semctl` numbers its commands apart and passes `union semun *`
+    let (cmd, arg) = if fbsd(cx) {
+        let Some(c) = fbsdipc::sem_cmd(cx.args[2]) else { return EINVAL };
+        let a = if fbsdipc::sem_has_arg(cx.args[2]) && arg != 0 {
+            match cx.copy_in(arg, 8) {
+                Ok(b) => u64::from_le_bytes(b[..8].try_into().unwrap()),
+                Err(e) => return e,
+            }
+        } else {
+            arg
+        };
+        (c, a)
+    } else {
+        (cmd, arg)
+    };
     let (pid, ns) = (cx.c.tgid, cx.c.ipc_ns);
     let mut guard = IPC.lock();
     let ipc = &mut *guard;
@@ -528,7 +569,7 @@ fn semctl(cx: &Cx) -> i64 {
             put(&mut b, 64, set.ctime as u64);
             put(&mut b, 80, nsems as u64);
             drop(guard);
-            if cx.copy_out(arg, &b).is_err() {
+            if ds_out(cx, Ds::Sem, arg, &b).is_err() {
                 return EFAULT;
             }
             return if cmd == IPC_STAT { 0 } else { id as i64 };
@@ -537,7 +578,7 @@ fn semctl(cx: &Cx) -> i64 {
             if !owner(&set.perm, cx) {
                 return EPERM;
             }
-            let raw = match cx.copy_in(arg, 48) {
+            let raw = match ds_in(cx, Ds::Sem, arg, 48) {
                 Ok(r) => r,
                 Err(e) => return e,
             };
@@ -893,7 +934,7 @@ fn msgctl(cx: &Cx) -> i64 {
             b[96..100].copy_from_slice(&q.lspid.to_le_bytes());
             b[100..104].copy_from_slice(&q.lrpid.to_le_bytes());
             drop(guard);
-            if cx.copy_out(buf, &b).is_err() {
+            if ds_out(cx, Ds::Msg, buf, &b).is_err() {
                 return EFAULT;
             }
             if cmd == IPC_STAT {
@@ -906,7 +947,7 @@ fn msgctl(cx: &Cx) -> i64 {
             if !owner(&q.perm, cx) {
                 return EPERM;
             }
-            let raw = match cx.copy_in(buf, 120) {
+            let raw = match ds_in(cx, Ds::Msg, buf, 120) {
                 Ok(r) => r,
                 Err(e) => return e,
             };
@@ -1111,7 +1152,7 @@ fn shmctl(cx: &Cx) -> i64 {
             kernel_stats(&mut k);
             let b = sysvtext::shmid_ds(&shm_view(id, s, &k[0]), s.perm.seq);
             drop(guard);
-            if cx.copy_out(buf, &b).is_err() {
+            if ds_out(cx, Ds::Shm, buf, &b).is_err() {
                 return EFAULT;
             }
             if cmd == IPC_STAT {
@@ -1124,7 +1165,7 @@ fn shmctl(cx: &Cx) -> i64 {
             if !owner(&s.perm, cx) {
                 return EPERM;
             }
-            let raw = match cx.copy_in(buf, 48) {
+            let raw = match ds_in(cx, Ds::Shm, buf, 48) {
                 Ok(r) => r,
                 Err(e) => return e,
             };

@@ -290,6 +290,7 @@ fn dynamic(cx: &Cx, node: &Node, out: &Out) -> Result<Vec<u8>, i64> {
             b
         }
         "vm.vmtotal" => alloc::vec![0u8; 88],
+        "vfs.conflist" => t::xvfsconf_list(), // wave12 CT
         "vm.kmem_size" | "hw.physmem" | "hw.realmem" => long(mem()?.mem_total.saturating_mul(1024)),
         "hw.usermem" => {
             let m = mem()?;

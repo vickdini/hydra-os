@@ -57,12 +57,21 @@ fn interfaces(isolated: bool) -> (Vec<IfInfo>, [u8; 4]) {
 pub fn sysctl(cx: &Cx, by_name: bool) -> i64 {
     let [name, namelen, old, oldlenp, new, _newlen] = cx.args;
     let isolated = cx.c.obj_flags & hydra_rt::protocol::LX_OBJ_FLAGS_NETNS != 0;
+    // wave12 CT: a few named nodes (crate::fbsd::named)
+    let mut named: Option<Vec<u8>> = None;
     let mib: Vec<u32> = if by_name {
-        // No named net.* nodes yet (by MIB only: getifaddrs, netstat)
         if namelen == 0 || namelen > 256 {
             return EINVAL;
         }
-        return ENOENT;
+        let n = match cx.copy_in(name, namelen as usize) {
+            Ok(b) => b,
+            Err(_) => return EFAULT,
+        };
+        match crate::fbsd::named(&n) {
+            Some(v) => named = Some(v),
+            None => return ENOENT,
+        }
+        Vec::new()
     } else {
         if !(2..=24).contains(&namelen) {
             return EINVAL;
@@ -72,10 +81,14 @@ pub fn sysctl(cx: &Cx, by_name: bool) -> i64 {
             Err(_) => return EFAULT,
         }
     };
-    let (ifs, gw) = interfaces(isolated);
-    let value = match crate::fbsd::node(&mib, &ifs, gw) {
-        Ok(v) => v,
-        Err(e) => return e,
+    let value = if let Some(v) = named {
+        v
+    } else {
+        let (ifs, gw) = interfaces(isolated);
+        match crate::fbsd::node(&mib, &ifs, gw) {
+            Ok(v) => v,
+            Err(e) => return e,
+        }
     };
     if new != 0 {
         return EPERM;

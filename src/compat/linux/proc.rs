@@ -1986,6 +1986,8 @@ fn fault_sender(ctx: &ExceptionContext, sig: u32) -> SigSender {
         // Invalid opcode: ILL_ILLOPN at the instruction; divide error: FPE_INTDIV
         (SIGILL, _) => (2, ctx.rip),
         (SIGFPE, 0) => (1, ctx.rip),
+        // wave12 CT: x87/SIMD floating-point exceptions: the FPE_* code idt put in error_code
+        (SIGFPE, 16 | 19) => (ctx.error_code as i32, ctx.rip),
         _ => (0x80, 0),
     };
     let cr2 = if ctx.vector == 14 { x86_64::registers::control::Cr2::read_raw() } else { 0 };
@@ -2388,6 +2390,28 @@ fn build_frame(regs: &mut UserRegs, fpu: &FpuState, sig: u32, act: &SigAction, o
     regs.rflags &= !0x400; // clear DF
     true
 }
+
+// wave12 CT begin: the other personalities' frame builders get the signal's origin too
+/// Takes the origin recorded for signal `sig` of the calling thread (as [`build_frame`]
+/// does) as Linux's `siginfo_t` (128 bytes: `si_signo`, `si_errno`, `si_code`, then
+/// `si_pid`/`si_uid`/`si_value`, or `si_addr` for a fault), and the fault's
+/// `(err, trapno, cr2)`: for `crate::personality`'s frame builders, which translate it.
+pub fn take_siginfo(sig: u32) -> ([u8; 128], (u64, u64, u64)) {
+    let (tid, pid) = current_ids();
+    let sender = PROCS.lock().get_mut(&pid).map(|p| take_sender(p, tid, sig)).unwrap_or_default();
+    let mut b = [0u8; 128];
+    b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+    b[4..8].copy_from_slice(&sender.errno.to_le_bytes());
+    b[8..12].copy_from_slice(&sender.code.to_le_bytes());
+    b[16..20].copy_from_slice(&sender.pid.to_le_bytes());
+    b[20..24].copy_from_slice(&sender.uid.to_le_bytes());
+    b[24..32].copy_from_slice(&sender.value.to_le_bytes());
+    if is_fault_signal(sig) && sender.pid == 0 {
+        b[16..24].copy_from_slice(&sender.call_addr.to_le_bytes()); // si_addr
+    }
+    (b, (sender.err, sender.trapno, sender.cr2))
+}
+// wave12 CT end
 
 /// The calling thread's alternate signal stack: base, size, and whether it is enabled (for
 /// the other personalities' frame builders, `crate::personality`).

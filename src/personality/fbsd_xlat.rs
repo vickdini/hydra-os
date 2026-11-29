@@ -632,6 +632,9 @@ pub fn siginfo_to_fbsd(l: &[u8]) -> [u8; FBSD_SIGINFO] {
     let mut b = [0u8; FBSD_SIGINFO];
     b[0..4].copy_from_slice(&(abi::internal_sig_to_freebsd(signo) as i32).to_le_bytes());
     b[4..8].copy_from_slice(&i32_at(4).to_le_bytes());
+    // wave12 CT: SIGFPE's integer codes are swapped (Linux FPE_INTDIV 1 / FPE_INTOVF 2,
+    // FreeBSD FPE_INTOVF 1 / FPE_INTDIV 2); the FPE_FLT* codes 3-7 are the same
+    let code = if signo == 8 && (code == 1 || code == 2) { 3 - code } else { code };
     b[8..12].copy_from_slice(&si_code_to_fbsd(code).to_le_bytes());
     let fault = code > 0 && code < 0x80 && matches!(signo, 4 | 5 | 7 | 8 | 11);
     if fault {
@@ -993,7 +996,7 @@ pub fn dev_from_fbsd(d: u64) -> u64 {
 // ----------------------------------------------------------------------
 
 /// The "D" calls: FreeBSD number, the Linux call with the same arguments and meaning.
-pub const DIRECT: [(u16, u16); 106] = [
+pub const DIRECT: [(u16, u16); 109] = [
     (1, 231),   // _exit: the whole process
     (2, 57),    // fork
     (3, 0),     // read
@@ -1090,6 +1093,11 @@ pub const DIRECT: [(u16, u16); 106] = [
     (500, 267), // readlinkat
     (501, 264), // renameat
     (502, 266), // symlinkat
+    // wave12 CT begin: System V control calls; lx-ipc converts FreeBSD's structures by `pers`
+    (510, 66),  // __semctl (lx-ipc: FreeBSD commands, `union semun *`)
+    (511, 71),  // msgctl
+    (512, 31),  // shmctl
+    // wave12 CT end
     (550, 75),  // fdatasync
     (563, 318), // getrandom
     (569, 326), // copy_file_range

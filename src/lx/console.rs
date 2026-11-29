@@ -171,6 +171,7 @@ mod kernel {
 
     const EPERM: i64 = -1;
     const EIO: i64 = -5;
+    const ENXIO: i64 = -6; // wave12 CT
     const EFAULT: i64 = -14;
     const EINVAL: i64 = -22;
     const ENOSYS: i64 = -38;
@@ -241,6 +242,12 @@ mod kernel {
     /// Gives the console back to hydra-shell.
     pub fn detach() {
         attach(0, 0);
+    }
+
+    /// wave12 CT: whether session `sid` is the one the console is attached to (its
+    /// controlling terminal is the console).
+    fn console_session(sid: u64) -> bool {
+        sid != 0 && with_state(|s| s.sid == sid)
     }
 
     /// Whether a Linux session holds the console.
@@ -376,6 +383,14 @@ mod kernel {
         }
         let fd = kcall([LX_TTY_K_OPEN, rdev, flags as u64, 0, 0, 0], rdev);
         if fd == LX_TTY_NOTMINE {
+            // wave12 CT begin: `/dev/tty` is the console only for the session the console is
+            // attached to; a process without a controlling terminal (after `setsid`: kyua's
+            // tests, daemons) gets ENXIO, as on Linux and FreeBSD (FreeBSD's `sh -i` took the
+            // console's foreground group and stopped itself: bin/sh's kyua run hung)
+            if rdev == super::TTY_RDEV && !console_session(ids().2) {
+                return Some(Err(ENXIO));
+            }
+            // wave12 CT end
             return None;
         }
         if fd < 0 {

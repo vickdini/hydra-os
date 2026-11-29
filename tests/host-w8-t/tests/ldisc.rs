@@ -189,6 +189,21 @@ fn ioctl_window_size_and_groups() {
     assert_eq!(canonical_request(TCSETSW2), TCSETSW);
 }
 
+// wave12 CT: FreeBSD's stty asks for the line discipline first
+#[test]
+fn ioctl_line_discipline() {
+    let mut t = Tty::new();
+    let mem = FakeMem::default();
+    let mut fx = Effects::default();
+    mem.put(0x10, &7i32.to_le_bytes()).unwrap();
+    assert_eq!(ioctl(&mut t, TIOCGETD, 0x10, &mem, (25, 100), &mut fx), 0);
+    assert_eq!(mem.at(0x10), 0i32.to_le_bytes(), "N_TTY");
+    mem.put(0x20, &0i32.to_le_bytes()).unwrap();
+    assert_eq!(ioctl(&mut t, TIOCSETD, 0x20, &mem, (25, 100), &mut fx), 0);
+    mem.put(0x24, &2i32.to_le_bytes()).unwrap();
+    assert_eq!(ioctl(&mut t, TIOCSETD, 0x24, &mem, (25, 100), &mut fx), EINVAL, "only N_TTY");
+}
+
 #[test]
 fn disabled_control_characters_are_plain_bytes() {
     let mut t = Tty::new();
