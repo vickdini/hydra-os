@@ -47,7 +47,7 @@ use crate::ctx::Ctx;
 use crate::lock::YLock;
 use crate::walk::Backend;
 use crate::proto::{
-    notify_hash, LxFhDesc, LxSvcObj, LX_FHP_ABS, LX_FH_INSTALL, LX_FH_NONOTIFY, LX_FH_PATH_MAX, LX_KCALL_FANPERM, LX_NOTES_OFF, LX_NOTES_SVCWORD, LX_NOTE_FSDATA, LX_NOTE_FSEVENT, LX_NOTIFY_ALL,
+    notify_hash, LxFhDesc, LxSvcObj, LX_FHP_ABS, LX_FH_INSTALL, LX_FH_NONOTIFY, LX_FH_PATH_MAX, LX_KCALL_FANPERM, LX_KCALL_KQWATCH, LX_NOTES_OFF, LX_NOTES_SVCWORD, LX_NOTE_FSDATA, LX_NOTE_FSEVENT, LX_NOTIFY_ALL,
     LX_NOTIFY_FAN, LX_NOTIFY_INO, LX_NOTIFY_PERM, LX_OBJ_KIND_FANOTIFY, LX_OBJ_KIND_INOTIFY, LX_OBJ_NONE, LX_REPLY_PENDING, LX_VFS_NOTIFY_MAP_LEN, LX_VFS_NOTIFY_MAP_OFF,
 };
 
@@ -457,6 +457,8 @@ pub fn serve(cx: &Cx) -> Option<Answer> {
         255 => rm_watch(cx),
         301 => fan_mark(cx),
         LX_KCALL_FANPERM => return Some(perm_call(cx)),
+        // wave13 FC: a FreeBSD kqueue's vnode watch, from the kernel
+        LX_KCALL_KQWATCH if cx.c.obj != LX_OBJ_NONE => kq_watch(cx),
         0 | 1 | 16 | 19 | 20 if cx.c.obj != LX_OBJ_NONE && owns(cx.c.obj as u32) => return Some(obj_io(cx)),
         _ => return None,
     };
@@ -599,6 +601,37 @@ fn add_watch(cx: &Cx) -> Result<i64, i64> {
         Ok(wd as i64)
     })
 }
+
+// wave13 FC begin
+/// The kernel's watch for a FreeBSD kqueue ([`LX_KCALL_KQWATCH`]): `args[1]` = the pool
+/// object, `args[2]` = the mask, `args[3]` != 0 for a directory. The kernel sends it only
+/// for a node the calling process has open (its `EVFILT_VNODE` or file `EVFILT_READ`
+/// knote), so there is no walk and no access check, as for `inotify_add_watch` on a path
+/// it could open. The instance is the kernel's (never in a descriptor table); its watches
+/// count against the caller's limit like any other.
+fn kq_watch(cx: &Cx) -> Result<i64, i64> {
+    let slot = cx.c.obj as u32;
+    let (ino, mask, is_dir) = (cx.args[1], cx.args[2] as u32, cx.args[3] != 0);
+    if ino == 0 || !in_mask_ok(mask) {
+        return Err(EINVAL);
+    }
+    with(|st| {
+        let uid = st.inos.get(&slot).ok_or(EINVAL)?.uid;
+        let known = st.inos.get(&slot).is_some_and(|i| i.by_ino.contains_key(&ino));
+        if !known && st.inos.values().filter(|i| i.uid == uid).map(|i| i.watches.len()).sum::<usize>() >= MAX_USER_WATCHES {
+            return Err(ENOSPC);
+        }
+        let g = st.inos.get_mut(&slot).ok_or(EINVAL)?;
+        let (wd, new) = g.add_watch(ino, is_dir, mask)?;
+        let m = g.watches.get(&wd).map_or(0, |w| w.mask);
+        st.keep((slot, 1, wd as u32 as u64), KRec::InWatch { slot, wd, ino, mask: m });
+        if new {
+            publish(st);
+        }
+        Ok(wd as i64)
+    })
+}
+// wave13 FC end
 
 /// `inotify_rm_watch(fd, wd)`.
 fn rm_watch(cx: &Cx) -> Result<i64, i64> {

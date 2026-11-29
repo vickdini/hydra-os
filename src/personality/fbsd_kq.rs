@@ -13,8 +13,8 @@
 //! | `EVFILT_TIMER` | a deadline in the wait (`NOTE_SECONDS/MSECONDS/USECONDS/NSECONDS`, `NOTE_ABSTIME`) |
 //! | `EVFILT_SIGNAL` | a per-process count of signals posted ([`count_signal`], called where the kernel posts signals; ignored ones count too) |
 //! | `EVFILT_USER` | `NOTE_TRIGGER` and the `NOTE_FF*` flags |
-//! | `EVFILT_PROC` | `NOTE_EXIT` with the wait status, from the process table and [`on_exit`]; looked at again every [`POLL_NS`] |
-//! | `EVFILT_VNODE` | the file's size, mtime, link count and ctime, looked at again every [`POLL_NS`] (`NOTE_WRITE`, `EXTEND`, `ATTRIB`, `LINK`, `DELETE`) |
+//! | `EVFILT_PROC` | `NOTE_EXIT` with the wait status, from the process table and [`on_exit`]; `NOTE_FORK`/`NOTE_EXEC` from [`on_fork`]/[`on_exec`], `NOTE_TRACK` adds a knote per child (`NOTE_CHILD`); woken by exits, forks and execs (wave13 FC) |
+//! | `EVFILT_VNODE` | the file's size, mtime, link count and ctime (`NOTE_WRITE`, `EXTEND`, `ATTRIB`, `LINK`, `DELETE`), plus vfs-server's inotify notices (`NOTE_RENAME`, a directory's `NOTE_LINK`), which also wake the waiter (wave13 FC, [`VnWatch`]); looked at again every [`POLL_NS`] only where no notice can come |
 //!
 //! A kqueue is not inherited across `fork` (`FdTable::fork_copy` drops it in the child, see
 //! [`is_kqueue`]). Linux's epoll is untouched: none of this runs for a Linux process.
@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use spin::Mutex;
 
-use super::fbsd_fnx::{error_event, ev, filt, fd_filter, Kevent, KqCore, Probe, Target, KEVENT_SIZE};
+use super::fbsd_fnx::{error_event, ev, filt, fd_filter, inotify_batch, parse_inotify, Kevent, KqCore, Probe, ProcEv, Target, KEVENT_SIZE};
 use crate::compat::linux::chardev::CharDevice;
 use crate::compat::linux::vfs::{copy_in, copy_out};
 use crate::fs::FileDescriptor;
@@ -64,9 +64,42 @@ pub struct Kqueue {
     /// `KQUEUE_CPONFORK`: `fork`'s child gets a copy (FreeBSD 15's `kqueuex` flag).
     cponfork: bool,
     /// Some descriptor knote watches a regular file (no wait queue announces its growth:
-    /// `kevent` looks again every [`POLL_NS`]), as of the last collect.
+    /// `kevent` looks again every [`POLL_NS`] unless [`VnWatch`] covers it), as of the last
+    /// collect.
     file_knotes: core::sync::atomic::AtomicBool,
+    /// wave13 FC: the inotify instance that brings vfs-server's change notices for the
+    /// watched vnodes and files.
+    watch: Mutex<VnWatch>,
 }
+
+// wave13 FC begin
+/// The change notices of one kqueue's vnodes (`EVFILT_VNODE`, and `EVFILT_READ` on a
+/// regular file): an inotify instance of vfs-server the kernel made for the kqueue and keeps
+/// outside every descriptor table, with one watch per watched inode
+/// ([`LX_KCALL_KQWATCH`](crate::ipc::protocol::LX_KCALL_KQWATCH): by inode, no path). Its
+/// readiness wakes a waiting `kevent`; the events are read into a kernel buffer
+/// (`lx::call_obj_kbuf`) and turned into `NOTE_*` flags ([`inotify_batch`]). Where this cannot
+/// work (vfs-server not running, a node outside the pool such as a tmpfs file, the watch
+/// limit) the knote is looked at again every [`POLL_NS`] as before.
+#[derive(Default)]
+struct VnWatch {
+    /// The instance (a server object), once made.
+    obj: Option<FileDescriptor>,
+    /// Making it failed: poll.
+    failed: bool,
+    /// Watch descriptor by inode, and back.
+    wds: BTreeMap<u64, i32>,
+    by_wd: BTreeMap<i32, u64>,
+    /// Inodes a watch could not be added for, or whose watch went (polled).
+    unwatched: usize,
+}
+
+/// The inotify mask asked for every watched node (`IN_MODIFY`, `IN_ATTRIB`, `IN_MOVED_*`,
+/// `IN_CREATE`, `IN_DELETE`, `IN_DELETE_SELF`, `IN_MOVE_SELF`).
+const KQ_IN_MASK: u64 = 0x2 | 0x4 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800;
+/// `IN_IGNORED`: the watch went (its node was removed, or vfs-server took it back).
+const IN_IGNORED: u32 = 0x8000;
+// wave13 FC end
 
 /// The live kqueues by object address (what `FileDescriptor::object_id` gives for their
 /// descriptors): a descriptor's `Arc<dyn CharDevice>` is turned back into its kqueue here.
@@ -93,9 +126,21 @@ impl CharDevice for Kqueue {
         EINVAL
     }
     fn poll_events(&self) -> u32 {
-        // Readable when a knote that needs no descriptor is ready (timers, user events);
-        // descriptor knotes cannot be looked at here (the table is locked by the caller)
-        if self.core.lock().ready_without_probe(crate::arch::pit::now_ns()) {
+        // Readable when a knote that needs no descriptor is ready (timers, user events, and
+        // wave13 FC: signals counted, process events waiting); descriptor knotes cannot be
+        // looked at here (the table is locked by the caller)
+        let c = self.core.lock();
+        let now = crate::arch::pit::now_ns();
+        let ready = c.ready_without_probe(now)
+            || c.notes.values().any(|k| {
+                k.enabled
+                    && match k.filter {
+                        filt::SIGNAL => sig_count(self.tgid, super::abi::freebsd_sig_to_internal(k.ident).unwrap_or(0)) > k.base,
+                        filt::PROC => k.child_of != 0 || k.pflags != 0,
+                        _ => false,
+                    }
+            });
+        if ready {
             0x0001
         } else {
             0
@@ -153,7 +198,7 @@ fn kqueue_at(fd: u64) -> Result<Arc<Kqueue>, i64> {
 
 /// A new kqueue object holding `core`, registered.
 fn make(core: KqCore, tgid: u64, cponfork: bool) -> Arc<Kqueue> {
-    let kq = Arc::new(Kqueue { core: Mutex::new(core), changed: WaitQueue::new_shared(), tgid, counts_signals: core::sync::atomic::AtomicBool::new(false), watches_procs: core::sync::atomic::AtomicBool::new(false), cponfork, file_knotes: core::sync::atomic::AtomicBool::new(false) });
+    let kq = Arc::new(Kqueue { core: Mutex::new(core), changed: WaitQueue::new_shared(), tgid, counts_signals: core::sync::atomic::AtomicBool::new(false), watches_procs: core::sync::atomic::AtomicBool::new(false), cponfork, file_knotes: core::sync::atomic::AtomicBool::new(false), watch: Mutex::new(VnWatch::default()) });
     let id = Arc::as_ptr(&kq) as *const u8 as usize;
     x86_64::instructions::interrupts::without_interrupts(|| KQS.lock().insert(id, Arc::downgrade(&kq)));
     LIVE.fetch_add(1, Ordering::Relaxed);
@@ -172,6 +217,8 @@ pub fn fork_kqueue(d: &FileDescriptor) -> Option<Option<FileDescriptor>> {
     if !kq.cponfork {
         return Some(None);
     }
+    // (wave13 FC: the copy keeps the vnode knotes' last states, so a change after the fork
+    // is reported in the child too; it makes its own notice watches on its first wait)
     let core = kq.core.lock().clone();
     let dev: Arc<dyn CharDevice> = make(core, 0, true);
     Some(Some(FileDescriptor::Device(dev)))
@@ -266,6 +313,54 @@ pub fn on_exit(pid: u64, status: i32) {
     });
 }
 
+// wave13 FC begin
+/// Process events (`fork`, `execve`) while some kqueue watched processes: newest last.
+static PROC_EVS: Mutex<alloc::collections::VecDeque<ProcEv>> = Mutex::new(alloc::collections::VecDeque::new());
+const PROC_EVS_MAX: usize = 1024;
+/// The number of the newest process event.
+static PROC_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Woken by every process event (exits wake `pidfd::EXIT_WQ`, which kevent waits on too).
+static PROC_WQ: WaitQueue = WaitQueue::new();
+
+fn proc_event(pid: u64, kind: u32, child: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut e = PROC_EVS.lock();
+        if e.len() >= PROC_EVS_MAX {
+            e.pop_front();
+        }
+        let seq = PROC_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        e.push_back(ProcEv { seq, pid, kind, child });
+    });
+    PROC_WQ.wake_all();
+}
+
+/// Called when process `parent` made process `child` (`fork`, `vfork`, `rfork`, `clone`
+/// without `CLONE_THREAD`): `EVFILT_PROC` `NOTE_FORK` (and `NOTE_TRACK`'s child knotes).
+/// One relaxed load while no kqueue watches processes. May run under the scheduler's lock
+/// (leaf locks and a deferred wake only).
+#[inline]
+pub fn on_fork(parent: u64, child: u64) {
+    if PROC_WATCH.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    proc_event(parent, super::fbsd_fnx::note::FORK, child);
+}
+
+/// Called when process `pid` replaced its program (`execve`): `EVFILT_PROC` `NOTE_EXEC`.
+#[inline]
+pub fn on_exec(pid: u64) {
+    if PROC_WATCH.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    proc_event(pid, super::fbsd_fnx::note::EXEC, 0);
+}
+
+/// The process events after number `since`.
+fn proc_events_since(since: u64) -> Vec<ProcEv> {
+    x86_64::instructions::interrupts::without_interrupts(|| PROC_EVS.lock().iter().filter(|e| e.seq > since).copied().collect())
+}
+// wave13 FC end
+
 /// A wait status with the internal signal number turned into FreeBSD's.
 fn fbsd_status(st: i32) -> i64 {
     let sig = st & 0x7f;
@@ -338,6 +433,8 @@ fn probe_fd(k: &super::fbsd_fnx::Knote, seen: Option<&Seen>, scratch: u64) -> Pr
     if s.desc.object_id() != k.file {
         return Probe { gone: true, ..Default::default() };
     }
+    const S_IFMT: u32 = 0o170000;
+    const S_IFDIR: u32 = 0o040000;
     const POLLIN: u32 = 0x1;
     const POLLOUT: u32 = 0x4;
     const POLLERR: u32 = 0x8;
@@ -348,7 +445,7 @@ fn probe_fd(k: &super::fbsd_fnx::Knote, seen: Option<&Seen>, scratch: u64) -> Pr
             FileDescriptor::Vnode(f) => {
                 let ino = f.lock().ino;
                 match crate::fs::ZfsClient::getattr(ino) {
-                    Ok(a) => Probe { vnode: [a.size, tns(a.mtime), a.nlink as u64, tns(a.ctime)], ..Default::default() },
+                    Ok(a) => Probe { vnode: [a.size, tns(a.mtime), a.nlink as u64, tns(a.ctime)], is_dir: a.mode & S_IFMT == S_IFDIR, ..Default::default() },
                     Err(_) => Probe { vnode: [0, 0, 0, 0], ..Default::default() },
                 }
             }
@@ -453,7 +550,7 @@ pub fn kevent(kqfd: u64, changes: u64, nchanges: u64, events: u64, nevents: u64,
         for chunk in raw.chunks_exact(KEVENT_SIZE) {
             let c = Kevent::decode(chunk);
             let now = crate::arch::pit::now_ns();
-            let mut t = Target { now, rt_offset: (secs * 1_000_000_000 + nanos as u64).saturating_sub(now), ..Default::default() };
+            let mut t = Target { now, rt_offset: (secs * 1_000_000_000 + nanos as u64).saturating_sub(now), proc_seq: PROC_SEQ.load(Ordering::Relaxed), ..Default::default() };
             if fd_filter(c.filter) {
                 t.file = crate::task::with_current_fds_mut(|fds| fds.get(c.ident as i32 as usize).map(|d| d.object_id()).filter(|_| c.ident <= i32::MAX as u64));
             }
@@ -494,12 +591,18 @@ pub fn kevent(kqfd: u64, changes: u64, nchanges: u64, events: u64, nevents: u64,
             }
         }
         kq.changed.wake_all();
+        // wave13 FC: new vnode knotes take their node's state now and get their notices
+        refresh_vnodes(&kq);
     }
     if !out.is_empty() || nevents == 0 {
         return write_events(events, &out);
     }
 
     // 2. Wait for events, as epoll_wait does
+    // (wave13 FC: a kqueue copied on fork makes its notice watches on its first wait)
+    if kq.watch.lock().obj.is_none() && kq.core.lock().watches_vnodes() {
+        refresh_vnodes(&kq);
+    }
     let mut generation = u64::MAX;
     let mut waits = WaitSet::new();
     loop {
@@ -517,12 +620,16 @@ pub fn kevent(kqfd: u64, changes: u64, nchanges: u64, events: u64, nevents: u64,
         if deadline.is_some_and(|d| now >= d) {
             return 0;
         }
-        if crate::compat::linux::proc::signal_pending() {
+        // (wave13 FC: a signal delivery would only discard, such as a child's SIGCHLD
+        // without a handler, does not end the wait: FreeBSD never makes it pending)
+        if crate::compat::linux::proc::signal_pending() && crate::compat::linux::proc::deliverable_pending() {
             return EINTR;
         }
         let (next, poll) = {
             let c = kq.core.lock();
-            (c.next_deadline(), c.needs_poll() || kq.file_knotes.load(Ordering::Relaxed))
+            // (wave13 FC: vnodes and files only while their notices cannot come)
+            let files = c.watches_vnodes() || kq.file_knotes.load(Ordering::Relaxed);
+            (c.next_deadline(), c.needs_poll() || (files && !watch_covers(&kq)))
         };
         let mut until = deadline;
         for t in [next, poll.then(|| now + POLL_NS)].into_iter().flatten() {
@@ -537,15 +644,164 @@ fn wait_set(kq: &Arc<Kqueue>) -> WaitSet {
     let fds_watched: Vec<u64> = kq.core.lock().notes.values().filter(|k| fd_filter(k.filter)).map(|k| k.ident).collect();
     let mut waits = WaitSet::new();
     waits.add(QueueRef::Shared(kq.changed.clone()));
+    // wave13 FC: process events and the vnode notices wake the waiter
+    if kq.core.lock().watches_procs() {
+        waits.add(QueueRef::Static(&PROC_WQ));
+        waits.add(QueueRef::Static(&crate::compat::linux::pidfd::EXIT_WQ));
+    }
+    let obj = kq.watch.lock().obj.clone();
     crate::task::with_current_fds_mut(|fds| {
         for fd in fds_watched {
             if let Some(d) = fds.get(fd as usize) {
                 fds.add_wait_queues_for(d, &mut waits);
             }
         }
+        if let Some(o) = &obj {
+            fds.add_wait_queues_for(o, &mut waits);
+        }
     });
     waits
 }
+
+// wave13 FC begin
+/// Whether every watched vnode and file has a notice watch (no polling needed).
+fn watch_covers(kq: &Kqueue) -> bool {
+    let w = kq.watch.lock();
+    w.obj.is_some() && !w.failed && w.unwatched == 0
+}
+
+/// The inode of each vnode or file-read knote of `kq` whose descriptor still holds the
+/// file it was added for, by `(ident, filter)`.
+fn vnode_targets(kq: &Kqueue) -> BTreeMap<(u64, i16), u64> {
+    let ks: Vec<(u64, i16, usize)> = kq.core.lock().notes.values().filter(|k| matches!(k.filter, filt::VNODE | filt::READ)).map(|k| (k.ident, k.filter, k.file)).collect();
+    let mut out = BTreeMap::new();
+    if ks.is_empty() {
+        return out;
+    }
+    crate::task::with_current_fds_mut(|fds| {
+        for (fd, f, file) in ks {
+            if let Some(d @ FileDescriptor::Vnode(v)) = fds.get(fd as usize) {
+                if d.object_id() == file {
+                    out.insert((fd, f), v.lock().ino);
+                }
+            }
+        }
+    });
+    out
+}
+
+/// After a change list: primes the new `EVFILT_VNODE` knotes with their node's state (a
+/// change between `EV_ADD` and the next `kevent` is reported), then adds and removes
+/// notice watches so exactly the watched inodes have one.
+fn refresh_vnodes(kq: &Arc<Kqueue>) {
+    let targets = vnode_targets(kq);
+    if targets.is_empty() && kq.watch.lock().wds.is_empty() {
+        return;
+    }
+    const S_IFMT: u32 = 0o170000;
+    const S_IFDIR: u32 = 0o040000;
+    // 1. The state of every watched inode (directories need watches of their own kind)
+    let mut state: BTreeMap<u64, ([u64; 4], bool)> = BTreeMap::new();
+    for ino in targets.values() {
+        if !state.contains_key(ino) {
+            if let Ok(a) = crate::fs::ZfsClient::getattr(*ino) {
+                state.insert(*ino, ([a.size, tns(a.mtime), a.nlink as u64, tns(a.ctime)], a.mode & S_IFMT == S_IFDIR));
+            }
+        }
+    }
+    kq.core.lock().prime_vnodes(|k| targets.get(&(k.ident, k.filter)).and_then(|i| state.get(i)).copied());
+    // 2. The watches
+    let want: BTreeMap<u64, bool> = targets.values().filter_map(|i| state.get(i).map(|s| (*i, s.1))).collect();
+    let (obj, failed) = {
+        let w = kq.watch.lock();
+        (w.obj.clone(), w.failed)
+    };
+    if failed {
+        return;
+    }
+    let obj = match obj {
+        Some(o) => o,
+        None if want.is_empty() => return,
+        None => match make_watch_obj() {
+            Some(o) => {
+                kq.watch.lock().obj = Some(o.clone());
+                o
+            }
+            None => {
+                kq.watch.lock().failed = true;
+                return;
+            }
+        },
+    };
+    let FileDescriptor::Device(dev) = &obj else { return };
+    let have: Vec<(u64, i32)> = kq.watch.lock().wds.iter().map(|(i, w)| (*i, *w)).collect();
+    for (ino, wd) in have {
+        if !want.contains_key(&ino) {
+            let _ = crate::lx::call_obj(255, [0, wd as u64, 0, 0, 0, 0], dev);
+            let mut w = kq.watch.lock();
+            w.wds.remove(&ino);
+            w.by_wd.remove(&wd);
+        }
+    }
+    let mut unwatched = targets.len().saturating_sub(want.len()).min(1);
+    for (ino, is_dir) in want {
+        if kq.watch.lock().wds.contains_key(&ino) {
+            continue;
+        }
+        let wd = crate::lx::call_obj(crate::ipc::protocol::LX_KCALL_KQWATCH, [0, ino, KQ_IN_MASK, is_dir as u64, 0, 0], dev);
+        if wd >= 0 {
+            let mut w = kq.watch.lock();
+            w.wds.insert(ino, wd as i32);
+            w.by_wd.insert(wd as i32, ino);
+        } else {
+            unwatched += 1;
+        }
+    }
+    kq.watch.lock().unwatched = unwatched;
+}
+
+/// A new inotify instance of vfs-server for a kqueue, taken out of the caller's descriptor
+/// table at once (the program never sees it). `None`: vfs-server could not make one.
+fn make_watch_obj() -> Option<FileDescriptor> {
+    const IN_NONBLOCK: u64 = 0o4000;
+    const IN_CLOEXEC: u64 = 0o2000000;
+    let fd = crate::lx::call_plain(294, [IN_NONBLOCK | IN_CLOEXEC, 0, 0, 0, 0, 0]);
+    if fd < 0 {
+        return None;
+    }
+    let d = crate::task::with_current_fds_mut(|fds| fds.set_fd(fd as usize, None))?;
+    match &d {
+        FileDescriptor::Device(dev) if dev.as_server().is_some() => Some(d),
+        _ => None,
+    }
+}
+
+/// Reads the queued notices of `kq` (non-blocking, into a kernel buffer): the event masks by
+/// watched inode. A lost watch (`IN_IGNORED`) is forgotten (its knote is polled from then).
+fn drain_notices(kq: &Kqueue) -> BTreeMap<u64, Vec<u32>> {
+    let mut out: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+    let Some(FileDescriptor::Device(dev)) = kq.watch.lock().obj.clone() else { return out };
+    let mut buf = alloc::vec![0u8; 2048];
+    for _ in 0..16 {
+        let n = crate::lx::call_obj_kbuf(&dev, false, &[], &mut buf);
+        if n <= 0 {
+            break;
+        }
+        for (wd, mask, _cookie) in parse_inotify(&buf[..(n as usize).min(buf.len())]) {
+            let ino = kq.watch.lock().by_wd.get(&wd).copied();
+            let Some(ino) = ino else { continue };
+            if mask & IN_IGNORED != 0 {
+                let mut w = kq.watch.lock();
+                w.by_wd.remove(&wd);
+                w.wds.remove(&ino);
+                w.unwatched += 1;
+            }
+            out.entry(ino).or_default().push(mask);
+        }
+    }
+    out
+}
+// wave13 FC end
 
 /// The pending events of `kq` (at most `max`).
 fn collect(kq: &Arc<Kqueue>, max: usize, scratch: u64) -> Vec<Kevent> {
@@ -563,6 +819,26 @@ fn collect(kq: &Arc<Kqueue>, max: usize, scratch: u64) -> Vec<Kevent> {
     }
     let files = seen.values().any(|s| matches!(s.desc, FileDescriptor::Vnode(_) | FileDescriptor::File { .. }));
     kq.file_knotes.store(files, Ordering::Relaxed);
+    // wave13 FC: the process events since the knotes last looked, and the vnode notices
+    {
+        let since = kq.core.lock().notes.values().filter(|k| k.filter == filt::PROC).map(|k| k.pseq).min();
+        if let Some(since) = since {
+            let evs = proc_events_since(since);
+            if !evs.is_empty() {
+                kq.core.lock().proc_events(&evs);
+            }
+        }
+    }
+    if kq.watch.lock().obj.is_some() {
+        let notices = drain_notices(kq);
+        if !notices.is_empty() {
+            let inos: BTreeMap<u64, u64> = seen.iter().filter_map(|(fd, s)| if let FileDescriptor::Vnode(v) = &s.desc { Some((*fd, v.lock().ino)) } else { None }).collect();
+            kq.core.lock().note_vnodes(|k| match inos.get(&k.ident).and_then(|i| notices.get(i)) {
+                Some(m) => inotify_batch(m, k.is_dir),
+                None => 0,
+            });
+        }
+    }
     let (_, tgid) = crate::compat::linux::proc::current_ids();
     let now = crate::arch::pit::now_ns();
     // The probes may call other services (FIONREAD, a file's attributes): the knotes are

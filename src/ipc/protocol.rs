@@ -3343,3 +3343,12 @@ pub const LX_FBSD_SYSCTL_NET: u64 = 0x6760;
 /// `net.` (as [`LX_FBSD_SYSCTL_NET`]).
 pub const LX_FBSD_SYSCTLBYNAME_NET: u64 = 0x6761;
 // wave12 GFN end
+
+// wave13 GFC begin: kqueue's vnode notices through vfs-server's inotify (Group FC)
+/// Kernel call (wave 13, Group FC), to vfs-server, on one of its inotify instances (the
+/// call's object; one the kernel made for a FreeBSD kqueue and keeps outside every
+/// descriptor table): add a watch on pool object `args[1]` (an inode the caller already
+/// has open, so no path walk and no permission check) with mask `args[2]`; `args[3]` != 0:
+/// it is a directory. Answers the watch descriptor (as `inotify_add_watch`) or an errno.
+pub const LX_KCALL_KQWATCH: u64 = 0x6794;
+// wave13 GFC end

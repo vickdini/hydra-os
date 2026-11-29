@@ -216,7 +216,7 @@ fn vnode_changes_and_knote() {
     assert_eq!(vnode_changes([10, 1, 1, 1], [10, 1, 1, 1]), 0);
     let mut k = KqCore::new();
     k.apply(&kev(3, filt::VNODE, ev::ADD | ev::CLEAR, note::WRITE | note::DELETE, 0), &tgt_fd(9)).unwrap();
-    assert!(k.needs_poll());
+    assert!(k.watches_vnodes() && !k.needs_poll()); // wave13 FC: polled only without notices (the kernel decides)
     let s = |v: [u64; 4]| Probe { vnode: v, ..Default::default() };
     assert!(k.collect(8, 0, |_| s([10, 1, 1, 1])).is_empty()); // primes
     let e = k.collect(8, 0, |_| s([20, 2, 1, 2]));

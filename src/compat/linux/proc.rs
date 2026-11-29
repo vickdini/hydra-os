@@ -404,6 +404,11 @@ pub fn register_process(pid: u64, ppid: u64, tid: u64, inherit_from: Option<u64>
             fs_peer: 0,
         }),
     );
+    // wave13 GFC begin: EVFILT_PROC NOTE_FORK (one relaxed load while no kqueue watches)
+    if let Some(parent) = inherit_from {
+        crate::personality::fbsd_kq::on_fork(parent, pid);
+    }
+    // wave13 GFC end
 }
 
 /// Records that process `pid` shares process `peer`'s root and working directory.
@@ -831,6 +836,7 @@ pub fn reset_handlers(pid: u64) {
 /// # Arguments
 /// * `pid` - Process ID undergoing execution reset.
 pub fn exec_reset(pid: u64) {
+    crate::personality::fbsd_kq::on_exec(pid); // wave13 GFC: EVFILT_PROC NOTE_EXEC
     super::misc::forget_process(pid);
     super::ptimer::forget_process(pid);
     super::sysv::forget_process(pid, false);
@@ -2103,6 +2109,40 @@ pub fn signal_pending() -> bool {
         None => false,
     }
 }
+
+// wave13 GFC begin
+/// Whether the calling thread has a pending, unblocked signal that delivery would act on (a
+/// handler, a stop, termination, a tracer). Pending signals delivery would only discard
+/// (`SIG_IGN`, or a default action of ignoring, as a child's `SIGCHLD` without a handler) are
+/// dropped here, as delivery would drop them. FreeBSD's `kevent` asks this before it ends a
+/// wait with `EINTR` (FreeBSD never makes an ignored signal pending).
+pub fn deliverable_pending() -> bool {
+    let (tid, pid) = current_ids();
+    if super::ptrace::is_traced(tid) {
+        return signal_pending();
+    }
+    let Some(mut procs) = PROCS.try_lock() else { return true };
+    let Some(p) = procs.get_mut(&pid) else { return false };
+    let (t_pending, t_mask) = p.threads.get(&tid).map_or((0, 0), |t| (t.pending, t.mask));
+    let live = (p.pending | t_pending) & !(t_mask & !UNBLOCKABLE);
+    let mut discard = 0u64;
+    for sig in 1..32u32 {
+        if live & bit(sig) != 0 {
+            let h = p.actions[sig as usize].handler;
+            if h == SIG_IGN || (h == SIG_DFL && default_ignored(sig)) {
+                discard |= bit(sig);
+            }
+        }
+    }
+    if discard != 0 {
+        p.pending &= !discard;
+        if let Some(t) = p.threads.get_mut(&tid) {
+            t.pending &= !discard;
+        }
+    }
+    live & !discard != 0
+}
+// wave13 GFC end
 
 // ----------------------------------------------------------------------
 // Delivery
