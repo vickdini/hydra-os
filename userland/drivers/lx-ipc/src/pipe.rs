@@ -97,6 +97,14 @@ struct Pipe {
     /// wave12 GFS: the other pipe of a FreeBSD bidirectional pair (0: none); in the kept
     /// record, so a restart pairs the ends again.
     peer: u64,
+    /// wave13 FC: a FIFO a FreeBSD program made: FreeBSD's 16 KiB buffer, and writable
+    /// from `PIPE_BUF` (512) bytes of room on (FreeBSD's `EVFILT_WRITE` and `poll`).
+    fbsd: bool,
+    /// wave13 FC: FIFO writers opened so far, and per read end the count when it opened: a
+    /// read end sees the hang-up only after a writer came (and went) since it opened, as
+    /// Linux's `w_counter` and FreeBSD's fifo EOF state (a new reader sees no EOF).
+    wgen: u64,
+    rgen: BTreeMap<u32, u64>,
 }
 
 /// An `open` of a FIFO waiting for the other side (its end's slot is counted already, as
@@ -160,7 +168,7 @@ const SEG_MIN: usize = 4096;
 
 impl Pipe {
     fn new(id: u64, ino: u64, fifo: bool) -> Self {
-        Pipe { id, buf: Chain::new(), pend: Vec::new(), cap: DEFAULT_CAP, rslots: Vec::new(), wslots: Vec::new(), rwait: VecDeque::new(), wwait: VecDeque::new(), ino, fifo, peer: 0 }
+        Pipe { id, buf: Chain::new(), pend: Vec::new(), cap: DEFAULT_CAP, rslots: Vec::new(), wslots: Vec::new(), rwait: VecDeque::new(), wwait: VecDeque::new(), ino, fifo, peer: 0, fbsd: false, wgen: 0, rgen: BTreeMap::new() }
     }
 
     /// Bytes waiting.
@@ -237,7 +245,7 @@ impl Pipe {
     fn publish(&self, arrived: bool, left: bool) {
         let rev = self.read_bits();
         for &s in &self.rslots {
-            crate::obj::set_ready_ev(s, rev, 0, arrived);
+            crate::obj::set_ready_ev(s, self.read_bits_of(s, rev), 0, arrived);
         }
         let wev = self.write_bits();
         for &s in &self.wslots {
@@ -254,9 +262,28 @@ impl Pipe {
         rev
     }
 
+    /// wave13 FC: read end `s`'s bits (`rev`: [`Pipe::read_bits`]): a FIFO end sees the
+    /// hang-up only once a writer opened after it did.
+    fn read_bits_of(&self, s: u32, rev: u32) -> u32 {
+        if self.fifo && rev & POLLHUP != 0 && self.rgen.get(&s).is_some_and(|&g| g == self.wgen) {
+            rev & !POLLHUP
+        } else {
+            rev
+        }
+    }
+
+    /// wave13 FC: the room from which the pipe counts as writable (FreeBSD's FIFOs: 512).
+    fn pipe_buf(&self) -> usize {
+        if self.fbsd {
+            512
+        } else {
+            PIPE_BUF
+        }
+    }
+
     /// The write ends' readiness bits.
     fn write_bits(&self) -> u32 {
-        let mut wev = if self.room() >= PIPE_BUF.min(self.cap) { POLLOUT | POLLWRNORM } else { 0 };
+        let mut wev = if self.room() >= self.pipe_buf().min(self.cap) { POLLOUT | POLLWRNORM } else { 0 };
         if self.rslots.is_empty() {
             wev |= POLLERR;
         }
@@ -606,12 +633,35 @@ fn write(cx: &Cx, slot: u32) -> (i64, u64) {
 }
 
 fn ioctl(cx: &Cx, slot: u32) -> i64 {
+    // wave13 FC begin: FreeBSD's FIONSPACE (_IOR('f', 118, int)): the room of the pipe an
+    // end writes (kqueue's EVFILT_WRITE data)
+    if cx.args[1] & 0xffff_ffff == 0x4004_6676 && cx.c.pers == LX_PERS_FREEBSD {
+        let n = {
+            let ps = PIPES.lock();
+            let w = match ps.duplex.get(&slot) {
+                Some(&(_, w)) => Some(w),
+                None => ps.ends.get(&slot).filter(|e| e.1 || ps.rw.contains(&slot)).map(|e| e.0),
+            };
+            match w {
+                Some(id) => ps.pipes.get(&id).map_or(0, |p| p.room()),
+                None if ps.ends.contains_key(&slot) => 0,
+                None => return EBADF,
+            }
+        };
+        return match cx.copy_out(cx.args[2], &(n as i32).to_le_bytes()) {
+            Ok(()) => 0,
+            Err(e) => e,
+        };
+    }
+    // wave13 FC end
     match cx.args[1] {
         0x541B => {
             // FIONREAD
             let n = {
                 let ps = PIPES.lock();
                 match ps.ends.get(&slot) {
+                    // (wave13 FC: FreeBSD's write end of a FIFO has nothing to read)
+                    Some(&(_, true)) if cx.c.pers == LX_PERS_FREEBSD => 0,
                     Some(&(id, _)) => ps.pipes[&id].len(),
                     None => return EBADF,
                 }
@@ -771,6 +821,7 @@ pub fn closed(slot: u32) {
         }
         if !write {
             p.rslots.retain(|&s| s != slot);
+            p.rgen.remove(&slot); // wave13 FC
             if p.rslots.is_empty() {
                 for w in p.wwait.drain(..) {
                     if w.done > 0 {
@@ -927,6 +978,11 @@ fn fifo_open_node(cx: &Cx, ino: u64, flags: u64) -> (i64, u64) {
             None => {
                 let id = kstore::id();
                 let mut p = Pipe::new(id, ino, true);
+                // wave13 FC: a FreeBSD program's FIFO has FreeBSD's buffer size
+                if cx.c.pers == LX_PERS_FREEBSD {
+                    p.cap = 16384;
+                    p.fbsd = true;
+                }
                 p.persist();
                 ps.pipes.insert(id, p);
                 ps.fifos.insert(ino, id);
@@ -951,11 +1007,14 @@ fn fifo_open_node(cx: &Cx, ino: u64, flags: u64) -> (i64, u64) {
             return (ENXIO, 0);
         }
         let p = ps.pipes.get_mut(&id).unwrap();
-        if kind != LX_OBJ_KIND_PIPE_W {
-            p.rslots.push(slot);
-        }
         if kind != LX_OBJ_KIND_PIPE_R {
             p.wslots.push(slot);
+            p.wgen += 1; // wave13 FC
+        }
+        if kind != LX_OBJ_KIND_PIPE_W {
+            p.rslots.push(slot);
+            let g = p.wgen;
+            p.rgen.insert(slot, g); // wave13 FC
         }
         p.publish(false, false);
         ps.ends.insert(slot, (id, kind == LX_OBJ_KIND_PIPE_W));

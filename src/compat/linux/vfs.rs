@@ -2990,9 +2990,10 @@ fn fcntl(fd: i32, cmd: u64, arg: u64) -> Option<i64> {
         F_GETFL => {
             let fl = crate::task::with_current_fds_mut(|fds| match fds.get(fd) {
                 Some(FileDescriptor::MemFd { flags, .. }) => Some(*flags as i64),
-                Some(FileDescriptor::File { readable, writable, append, .. }) => {
+                Some(FileDescriptor::File { readable, writable, append, cursor, .. }) => {
                     let mode = if *readable && *writable { 2 } else if *writable { 1 } else { 0 };
-                    Some(mode | if *append { 0o2000 } else { 0 })
+                    // (wave13 GFC: with the O_NONBLOCK/O_ASYNC F_SETFL kept)
+                    Some(mode | if *append { 0o2000 } else { 0 } | cursor.status() as i64)
                 }
                 _ => None,
             });
@@ -3011,8 +3012,10 @@ fn fcntl(fd: i32, cmd: u64, arg: u64) -> Option<i64> {
                     *flags = (*flags & !(O_APPEND | O_NONBLOCK)) | (arg as u32 & (O_APPEND | O_NONBLOCK));
                     Some(0)
                 }
-                Some(FileDescriptor::File { append, .. }) => {
+                Some(FileDescriptor::File { append, cursor, .. }) => {
                     *append = arg as u32 & O_APPEND != 0;
+                    // wave13 GFC: O_NONBLOCK and O_ASYNC (0o20000) stay for F_GETFL
+                    cursor.set_status(arg as u32 & (O_NONBLOCK | 0o20000));
                     Some(0)
                 }
                 _ => None,

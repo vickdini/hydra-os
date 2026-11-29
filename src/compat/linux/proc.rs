@@ -556,15 +556,46 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
             crate::task::wait::wake_process_deferred(m);
         }
     }
-    // Orphans are adopted by "init" (pid 1); zombies of init are reaped at once
+    // Orphans are adopted by "init" (pid 1); zombies of init are reaped at once.
+    // wave13 GFC begin: ... unless a living ancestor is a reaper (Linux
+    // PR_SET_CHILD_SUBREAPER, FreeBSD PROC_REAP_ACQUIRE): the nearest one adopts them, gets
+    // SIGCHLD for a zombie among them and reaps them itself
+    let reaper = {
+        let (mut at, mut found) = (ppid, 1u64);
+        for _ in 0..256 {
+            match procs.get(&at) {
+                Some(p) if at > 1 => {
+                    if !p.zombie && crate::lx::proc::proc_attrs(at).subreaper {
+                        found = at;
+                        break;
+                    }
+                    if p.ppid == at {
+                        break;
+                    }
+                    at = p.ppid;
+                }
+                _ => break,
+            }
+        }
+        found
+    };
+    // wave13 GFC end
     let orphans: Vec<u64> = procs.values().filter(|c| c.ppid == pid).map(|c| c.pid).collect();
     for c in orphans {
         let reap = procs.get(&c).map_or(false, |c| c.zombie);
-        if reap {
+        if reap && reaper == 1 {
             procs.remove(&c);
         } else if let Some(child) = procs.get_mut(&c) {
-            child.ppid = 1;
+            child.ppid = reaper;
             super::ident_changed();
+            // wave13 GFC: a zombie handed to a reaper is its to wait for
+            if reap {
+                if let Some(r) = procs.get_mut(&reaper) {
+                    r.pending |= bit(SIGCHLD);
+                }
+                crate::personality::fbsd_kq::count_signal(reaper, SIGCHLD);
+                crate::task::wait::wake_process_deferred(reaper);
+            }
         }
     }
     // SA_NOCLDWAIT: the parent gets SIGCHLD but no zombie (Linux's autoreap)

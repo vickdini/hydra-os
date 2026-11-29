@@ -391,11 +391,40 @@ fn serve(c: &LxCall, page: *mut u8) -> Answer {
         0 | 19 if c.obj != LX_OBJ_NONE => obj_read(&cx),
         1 | 20 if c.obj != LX_OBJ_NONE => obj_write(&cx),
         16 if c.obj != LX_OBJ_NONE => obj_ioctl(&cx),
+        LX_DCALL_NR => (dcall(&cx), 0), // wave13 FC
         _ => (ENOSYS, 0),
     };
     flush();
     r
 }
+
+// wave13 FC begin
+/// A direct call from another service: [`LX_TTY_OP_CTTY`] (lx-proc asks for a session's
+/// controlling terminal).
+fn dcall(cx: &Cx) -> i64 {
+    let a = hydra_rt::svccall::DcallArgs::of(&cx.c);
+    match a.op {
+        LX_DCALL_OP_NULL => 0,
+        LX_TTY_OP_CTTY => {
+            let Ok(b) = cx.copy_in(a.input, 8.min(a.input_len)) else { return EINVAL };
+            if b.len() < 8 || a.output_cap < 16 {
+                return EINVAL;
+            }
+            let sid = u64::from_le_bytes(b[0..8].try_into().unwrap());
+            let Some((index, fg)) = TTYS.lock().ctty_of(sid) else { return -2 };
+            let rdev = match index {
+                Some(i) => pts_rdev(i as u64),
+                None => (5 << 8) | 1,
+            };
+            let mut out = [0u8; 16];
+            out[0..8].copy_from_slice(&rdev.to_le_bytes());
+            out[8..16].copy_from_slice(&fg.to_le_bytes());
+            cx.copy_out_any(a.output, &out).map_or_else(|e| e, |()| 16)
+        }
+        _ => ENOSYS,
+    }
+}
+// wave13 FC end
 
 // wave10 GV2 begin: /dev/pts path calls
 /// A path call under `/dev/pts` (vfs-server's redirect; `redir_tail` is where `pts` starts):

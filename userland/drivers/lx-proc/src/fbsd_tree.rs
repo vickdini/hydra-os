@@ -279,6 +279,8 @@ pub mod kp {
     pub const PATHNAME: u32 = 12;
     /// Flag: one entry per thread.
     pub const INC_THREAD: u32 = 16;
+    /// wave13 FC: the open descriptors (`struct kinfo_file` each, packed).
+    pub const FILEDESC: u32 = 33;
     /// The groups.
     pub const GROUPS: u32 = 34;
     /// The environment.
@@ -303,6 +305,7 @@ pub const KP_NAMES: &[(&str, u32)] = &[
     ("gid", kp::GID),
     ("pathname", kp::PATHNAME),
     ("groups", kp::GROUPS),
+    ("filedesc", kp::FILEDESC), // wave13 FC
     ("env", kp::ENV),
     ("osrel", kp::OSREL),
 ];

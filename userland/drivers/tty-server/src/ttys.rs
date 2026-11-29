@@ -398,6 +398,22 @@ impl Ttys {
         self.pairs.iter().find(|(_, p)| p.tty.session == sid).map(|(&id, _)| id)
     }
 
+    // wave13 FC begin
+    /// Session `sid`'s controlling terminal: `(Some(slave number), foreground group)` for a
+    /// pseudo-terminal, `(None, group)` for the console (lx-proc's `ki_tdev`/`ki_tpgid`).
+    pub fn ctty_of(&self, sid: u64) -> Option<(Option<u32>, u64)> {
+        if sid == 0 {
+            return None;
+        }
+        if self.console.tty.session == sid {
+            return Some((None, self.console.tty.fg_pgrp));
+        }
+        let id = self.controlling(sid)?;
+        let p = self.pairs.get(&id)?;
+        Some((Some(p.index), p.tty.fg_pgrp))
+    }
+    // wave13 FC end
+
     /// Whether session `sid` has a controlling terminal (one of the pairs, or the console).
     fn has_controlling(&self, sid: u64) -> bool {
         sid != 0 && (self.console.tty.session == sid || self.controlling(sid).is_some())

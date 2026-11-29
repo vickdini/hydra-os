@@ -3351,4 +3351,9 @@ pub const LX_FBSD_SYSCTLBYNAME_NET: u64 = 0x6761;
 /// has open, so no path walk and no permission check) with mask `args[2]`; `args[3]` != 0:
 /// it is a directory. Answers the watch descriptor (as `inotify_add_watch`) or an errno.
 pub const LX_KCALL_KQWATCH: u64 = 0x6794;
+/// Direct call (wave 13, Group FC), lx-proc to tty-server: the controlling terminal of session
+/// `input[0..8]` (u64). Output: the terminal's device number (Linux encoding, u64; the console
+/// is 5:1) and its foreground process group (u64); answers 16, or `ENOENT` (no terminal).
+/// FreeBSD's `ki_tdev`/`ki_tpgid` (`ps`'s TT column).
+pub const LX_TTY_OP_CTTY: u64 = 48;
 // wave13 GFC end

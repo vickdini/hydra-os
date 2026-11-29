@@ -8,7 +8,13 @@ extern crate alloc;
 pub mod personality {
     #[path = "../../../../src/personality/fbsd_fnx.rs"]
     pub mod fbsd_fnx;
+    #[path = "../../../../src/personality/fbsd_kinfo.rs"]
+    pub mod fbsd_kinfo;
 }
+
+/// hydra-rt's FreeBSD layouts (the services' shared file).
+#[path = "../../../userland/drivers/hydra-rt/src/fbsd.rs"]
+pub mod rt_fbsd;
 
 #[cfg(test)]
 mod tests;

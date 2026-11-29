@@ -6,3 +6,4 @@ description = "Hydra lx-proc: the Linux process service (setuid family, setgroup
 
 [dependencies]
 hydra-rt = { workspace = true }
+spin = { workspace = true }

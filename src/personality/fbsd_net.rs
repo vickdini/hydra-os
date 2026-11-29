@@ -246,6 +246,9 @@ pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
             _ => EINVAL,
         },
         L_IOCTL => match x::ioctl_route(a[1]) {
+            // wave13 GFC: FreeBSD's devices and regular files have no FIOASYNC (EINVAL;
+            // sockets, pipes, fifos and terminals have it)
+            Ioctl::Linux(0x5452) if super::fbsd_fc::no_fioasync(a[0]) => EINVAL,
             Ioctl::Linux(cmd) => linux_call(16, [a[0], cmd, a[2], 0, 0, 0]),
             // fcntl(F_SETFD, FD_CLOEXEC or 0)
             Ioctl::Cloexec(on) => linux_call(72, [a[0], 2, on as u64, 0, 0, 0]),

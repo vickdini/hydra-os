@@ -250,3 +250,96 @@ fn ev_clear_read_fires_on_arrivals_not_reads() {
     eof.edge = 99;
     assert_eq!(k.collect(8, 0, |_| eof).len(), 1);
 }
+
+// ---------------------------------------------------------------- kinfo_file
+
+mod kinfo {
+    use crate::personality::fbsd_kinfo::*;
+
+    #[test]
+    fn layout_full_and_packed() {
+        let mut k = from_link(7, b"/tmp/x", 0o2 | 0o2000 | 0o4000, 42);
+        k.set_attr(0o100644, 1000, 1, 99, 0, 5);
+        let b = k.bytes(false);
+        assert_eq!(b.len(), KINFO_FILE_SIZE);
+        let i32_at = |o: usize| i32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        assert_eq!(i32_at(0), 1392);
+        assert_eq!(i32_at(4), ty::VNODE);
+        assert_eq!(i32_at(8), 7);
+        assert_eq!(i32_at(16), fl::READ | fl::WRITE | fl::APPEND | fl::NONBLOCK);
+        assert_eq!(u64_at(24), 42);
+        assert_eq!(i32_at(32), vt::VREG);
+        assert_eq!(u64_at(32 + 240), 99); // kf_file_fileid
+        assert_eq!(u64_at(32 + 248), 1000); // kf_file_size
+        assert_eq!(u16::from_le_bytes([b[32 + 264], b[32 + 265]]), 0o100644 as u16);
+        assert_eq!(u16::from_le_bytes([b[336], b[337]]), KF_ATTR_VALID);
+        assert_eq!(&b[PATH_OFF..PATH_OFF + 7], b"/tmp/x\0");
+        let p = k.bytes(true);
+        assert_eq!(p.len(), (PATH_OFF + 7).div_ceil(8) * 8);
+        assert_eq!(i32::from_le_bytes(p[0..4].try_into().unwrap()) as usize, p.len());
+    }
+
+    #[test]
+    fn kinds_from_link_text() {
+        assert_eq!(from_link(3, b"pipe:[1234]", 0, 0).kftype, ty::PIPE);
+        assert_eq!(from_link(3, b"socket:[1]", 2, 0).kftype, ty::SOCKET);
+        assert_eq!(from_link(3, b"anon_inode:[kqueue]", 2, 0).kftype, ty::KQUEUE);
+        assert_eq!(from_link(3, b"anon_inode:[eventfd]", 2, 0).kftype, ty::EVENTFD);
+        assert_eq!(from_link(3, b"anon_inode:inotify", 0, 0).kftype, ty::INOTIFY);
+        assert_eq!(from_link(3, b"anon_inode:[pidfd]", 0, 0).kftype, ty::PROCDESC);
+        let s = from_link(3, b"/memfd:shm (deleted)", 2, 0);
+        assert_eq!((s.kftype, s.path.as_slice()), (ty::SHM, &b"memfd:shm"[..]));
+        let t = from_link(0, b"/dev/pts/3", 2, 0);
+        assert_eq!((t.kftype, t.path.as_slice()), (ty::PTS, &b"/dev/pts/3"[..]));
+        let mut f = from_link(4, b"/tmp/fifo", 0, 0);
+        f.set_attr(0o010644, 0, 1, 5, 0, 0);
+        assert_eq!((f.kftype, f.vtype), (ty::FIFO, vt::VFIFO));
+        assert_eq!(from_link(4, b"anon_inode:[weird]", 0, 0).kftype, ty::UNKNOWN);
+    }
+
+    #[test]
+    fn open_flags() {
+        assert_eq!(flags_from_linux(0), fl::READ);
+        assert_eq!(flags_from_linux(1), fl::WRITE);
+        assert_eq!(flags_from_linux(0o10000000), 0, "O_PATH: neither");
+        assert_eq!(flags_from_linux(0o4010002), fl::READ | fl::WRITE | fl::FSYNC);
+    }
+
+    #[test]
+    fn special_records() {
+        let c = special(fdt::CWD, b"/root");
+        assert_eq!((c.kftype, c.vtype, c.fd), (ty::VNODE, vt::VDIR, -1));
+        assert_eq!(special(fdt::TEXT, b"/bin/sh").vtype, vt::VREG);
+    }
+}
+
+// ---------------------------------------------------------------- ki_pctcpu
+
+#[test]
+fn pctcpu_decays_toward_the_rate() {
+    use crate::rt_fbsd::{pctcpu_next, FSCALE};
+    const S: u64 = 1_000_000_000;
+    // first look: the lifetime average (half a CPU over 10 s)
+    let p0 = pctcpu_next(None, 5 * S, 0, 10 * S);
+    assert_eq!(p0, FSCALE / 2);
+    // busy for a long time: toward one CPU
+    let mut prev = (5 * S, 10 * S, p0);
+    for i in 1..=200u64 {
+        let run = 5 * S + i * S;
+        let now = 10 * S + i * S;
+        let v = pctcpu_next(Some(prev), run, 0, now);
+        assert!(v >= prev.2, "rises while busy");
+        prev = (run, now, v);
+    }
+    assert!(prev.2 > FSCALE * 99 / 100);
+    // then idle: decays, about e^-1 after 20 s (the first-order rule gives (20/21)^20 = 0.38)
+    let busy = prev.2;
+    for _ in 0..20 {
+        let v = pctcpu_next(Some(prev), prev.0, 0, prev.1 + S);
+        prev = (prev.0, prev.1 + S, v);
+    }
+    assert!(prev.2 < busy * 45 / 100 && prev.2 > busy * 30 / 100, "{}", prev.2);
+    // the same instant asked twice: unchanged
+    assert_eq!(pctcpu_next(Some(prev), prev.0, 0, prev.1), prev.2);
+}

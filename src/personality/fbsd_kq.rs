@@ -480,6 +480,13 @@ fn probe_fd(k: &super::fbsd_fnx::Knote, seen: Option<&Seen>, scratch: u64) -> Pr
                             data = i32::from_le_bytes(b[..4].try_into().unwrap()).max(0) as i64;
                         }
                     }
+                    // (wave13 FC: the owner took its notices with that call: a hang-up it
+                    // saw meanwhile shows now)
+                    if let FileDescriptor::Device(dev) = d {
+                        if dev.poll_events() & (POLLHUP | POLLRDHUP) != 0 {
+                            return Probe { active: true, data, eof: true, edge: edges.unwrap_or(data as u64 ^ (((s.bits | POLLHUP) as u64) << 32)), ..Default::default() };
+                        }
+                    }
                 }
                 let ready = active || eof;
                 Probe { active: ready, data, eof, edge: edges.unwrap_or(data as u64 ^ ((s.bits as u64) << 32)), ..Default::default() }
@@ -498,13 +505,51 @@ fn probe_fd(k: &super::fbsd_fnx::Knote, seen: Option<&Seen>, scratch: u64) -> Pr
                 let active = s.bits & POLLOUT != 0;
                 let eof = s.bits & (POLLHUP | POLLERR) != 0;
                 let edges = if let FileDescriptor::Device(dev) = d { dev.edges() } else { None };
-                let data = if k.filter == filt::EMPTY { 0 } else if active { 65536 } else { 0 };
-                Probe { active: active || eof, data, eof, edge: edges.unwrap_or(active as u64 | ((s.bits as u64) << 32)), ..Default::default() }
+                let mut data = if k.filter == filt::EMPTY { 0 } else if active { 65536 } else { 0 };
+                // wave13 FC: a pipe's or FIFO's room, from lx-ipc (FreeBSD's FIONSPACE)
+                if active && k.filter == filt::WRITE && k.ident <= i32::MAX as u64 && is_pipe_obj(d) && super::linux_call(16, [k.ident, 0x4004_6676, scratch, 0, 0, 0]) == 0 {
+                    if let Ok(b) = copy_in(scratch, 4) {
+                        data = i32::from_le_bytes(b[..4].try_into().unwrap()).max(0) as i64;
+                    }
+                }
+                Probe { active: active || eof, data, eof, edge: edges.unwrap_or(data as u64 ^ ((s.bits as u64) << 32)), ..Default::default() }
             }
         },
         _ => Probe::default(),
     }
 }
+
+// wave13 FC begin
+/// Whether `d` is one of lx-ipc's pipe or FIFO ends.
+fn is_pipe_obj(d: &FileDescriptor) -> bool {
+    use crate::ipc::protocol::{LX_OBJ_KIND_PIPE_R, LX_OBJ_KIND_PIPE_RW, LX_OBJ_KIND_PIPE_W};
+    matches!(d, FileDescriptor::Device(dev) if dev.as_server().is_some_and(|o| matches!(o.kind(), LX_OBJ_KIND_PIPE_R | LX_OBJ_KIND_PIPE_W | LX_OBJ_KIND_PIPE_RW)))
+}
+
+/// Before a `kevent` that does not wait: one empty call to each service whose objects
+/// the kqueue watches, so the service has taken the notices the kernel posted before (a
+/// close of the other end) and its readiness words are current (a call carries the
+/// notice ring's position). Only for FreeBSD's polls with a zero timeout.
+fn sync_services(kq: &Kqueue) {
+    let fds_watched: Vec<u64> = kq.core.lock().notes.values().filter(|k| fd_filter(k.filter)).map(|k| k.ident).collect();
+    if fds_watched.is_empty() {
+        return;
+    }
+    let mut devs: BTreeMap<u32, Arc<dyn CharDevice>> = BTreeMap::new();
+    crate::task::with_current_fds_mut(|fds| {
+        for fd in fds_watched {
+            if let Some(FileDescriptor::Device(d)) = fds.get(fd as usize) {
+                if let Some(o) = d.as_server() {
+                    devs.entry(o.svc() as u32).or_insert_with(|| d.clone());
+                }
+            }
+        }
+    });
+    for d in devs.values() {
+        let _ = crate::lx::call_obj(crate::ipc::protocol::LX_NULL_NR, [0; 6], d);
+    }
+}
+// wave13 FC end
 
 /// A file time as nanoseconds.
 fn tns(t: (i64, u32)) -> u64 {
@@ -602,6 +647,10 @@ pub fn kevent(kqfd: u64, changes: u64, nchanges: u64, events: u64, nevents: u64,
     // (wave13 FC: a kqueue copied on fork makes its notice watches on its first wait)
     if kq.watch.lock().obj.is_none() && kq.core.lock().watches_vnodes() {
         refresh_vnodes(&kq);
+    }
+    // (wave13 FC: a poll sees the services' current readiness)
+    if deadline.is_some_and(|d| d <= crate::arch::pit::now_ns()) {
+        sync_services(&kq);
     }
     let mut generation = u64::MAX;
     let mut waits = WaitSet::new();
