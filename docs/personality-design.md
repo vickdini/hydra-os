@@ -1185,6 +1185,156 @@ vs 9,481/7,590 (a first version that rewrote the pty records on every call cost 
 `pty_rw`; now a fingerprint of the kept state is compared first). Nothing outside the noise;
 `kevent`'s extra calls run for FreeBSD callers only.
 
+### 4.13 As built in wave 13 stage 2 (Group FW): Windows programs through FreeBSD's Wine
+
+**Milestone 11 reached** (VM, KVM, 2 CPUs): `wine cmd /c ver` prints "Microsoft Windows
+10.0.19045"; `freebsd wine notepad` started from KRunner shows Notepad on the KDE desktop
+(through FG's launcher: bubblewrap as the user, the session's sockets), takes typing, saves
+`/home/hydra/fwnote.txt` (checked from the console), closes. 32-bit Windows programs run through
+Wine's WoW64 mode (decision 45): `tests/windows/fwhello.c` built with mingw-w64 for i686 and
+x86_64 passes threads, TLS slots, an access violation resumed by a vectored handler, `int3`,
+files and the performance counter in both builds.
+
+**The package.** `pkg install -y wine-devel` (11.18, quarterly 2026-11-30): a WoW64 build
+(`lib/wine/i386-windows`, `x86_64-windows`, `x86_64-unix`, no `i386-unix`), so no 32-bit
+FreeBSD libraries. `wine` (11.0, the stable port) has no FreeBSD WoW64 code at all (Wine's
+`signal_x86_64.c` gained the FreeBSD LDT path after 11.0); it would run 64-bit programs only.
+`wine-devel` pulls 136 packages (gcc14 runtime, llvm19 for Mesa, ffmpeg, gstreamer, SDL2,
+Vulkan loader...): 814 MiB of downloads, `/usr/local` 5.2 GiB (llvm19 1.8 GiB, Wine 1.2 GiB,
+docs 382 MiB). On the 16 GiB test pool that left 1.9 GiB free; a FreeBSD Wine prefix is 1.1 GiB
+(the Linux Wine's 344 MiB), and a pool that fills up stops committing ("pool is out of space"):
+**deploying wine-devel into the pool needs a decision on space.**
+
+**What the front end had to learn** (`src/personality/fbsd_fw.rs`, `fbsd_fw_xlat.rs`):
+
+| Need | Found by | Done |
+|---|---|---|
+| FreeBSD's selector layout | Wine 11.18 hardcodes FreeBSD's 32-bit code selector `GSEL(GUCODE32_SEL, SEL_UPL)` = 0x33 and reloads `%ss` = 0x3b after its dispatcher; Hydra's 0x33 is Linux's 64-bit code | FreeBSD tasks run with 64-bit code 0x43, data 0x3b, 32-bit code 0x33: per-CPU GDT entry 6 (64-bit code for Linux, 32-bit for FreeBSD), STAR's user base (0x23 or 0x33) and `CR4.FSGSBASE` follow the running task (`arch::segments::set_layout`, at every switch to a user task and at `execve`); entries 7 (data) and 8 (64-bit code) are always present; the TSS moved to entries 16-17; `sanitize_frame`, `return_to_user` and the signal paths use the running layout's selectors |
+| `wrfsbase` | Wine's dispatcher on FreeBSD uses it on every Windows system call when CPUID says FSGSBASE (FreeBSD enables it); on Hydra it was `#UD` | `CR4.FSGSBASE` on while a FreeBSD task runs; a FreeBSD thread's FS/GS bases are kept apart from its selectors (a switch loads the selector, then writes the saved base): Wine's 64-bit code runs with the 32-bit `fs` selector still loaded |
+| The LDT | each WoW64 thread gets an LDT data segment for its 32-bit TEB (`sysarch(I386_SET_LDT)`) | `I386_SET_LDT`/`I386_GET_LDT` with FreeBSD's packed `struct i386_ldt_args`, `LDT_AUTO_ALLOC`, NULL frees; Hydra keeps 32-bit data segments only. Also `I386_GET/SET_FSBASE/GSBASE`, `AMD64_GET_TLSBASE` |
+| Signal contexts | 32-bit code is interrupted and resumed through `ucontext_t` | `mc_cs`/`mc_ss`/`mc_ds`..`mc_gs` (`_MC_HASSEGS`), `mc_fsbase`/`mc_gsbase` (live) and `mc_tlsbase` filled; handlers start with FreeBSD's `sendsig` state (data selectors 0x3b, null `fs`/`gs`, the TLS base as FS base when `AMD64_SET_TLSBASE` or `thr_new` set one, as FreeBSD's `pcb_tlsbase`); `sigreturn`/`setcontext` check and restore them (FreeBSD's rules: unknown `mc_flags` bits, a bad `cs`/`ss`, bases outside user space are `EINVAL`) |
+| Trap numbers | `fwhello64` hung in its access violation: Wine read `mc_trapno` 14 (x86's page fault) as FreeBSD's `T_ALIGNFLT` | `mc_trapno` in FreeBSD's numbering (`T_PAGEFLT` 12, `T_PROTFLT` 9, `T_PRIVINFLT` 1...) |
+| 2-4 GiB | WoW64 threads failed (`map_free_area ... 0x80000000-0x100000001`): Wine maps a 64 KiB copy of the LDT top-down in `[2 GiB, 4 GiB)`, and Hydra kept GiB slots 2-3 for itself | GiB slot 2 belongs to programs when the kernel runs in the higher half from the start and the firmware's map has only RAM there (firmware-reserved RAM inside the RAM window allowed; any device memory, a hole, or the framebuffer keeps it): `boot_services::slot2_for_programs`. QEMU's pc machine: slot 2 free; q35 (ECAM at 0xB000_0000): kept; the NUC boots the late path: kept, so **WoW64 does not work on the NUC yet** |
+| A heap leak | a signal storm ran the kernel heap out (690 MiB) | FreeBSD `sigreturn`/`setcontext` leaked their 880-byte copy (`return_to_user` never returns, nothing after it was dropped) |
+
+FreeBSD's Wine needed nothing new from `_umtx_op`, `kqueue` (wineserver), `SCM_RIGHTS`,
+`shm_open2` or `procctl`: those calls ran as built in waves 12-13. Calls still answered
+`ENOSYS` (logged, harmless for Wine): `cpuset_getid`/`cpuset_setid`, `extattr_*`,
+`inotify_add_watch_at`.
+
+**Next to the Linux Wine** (`/opt/wine`, 11.0, also a WoW64 build): the launcher sets
+`WINEPREFIX=$HOME/.wine-freebsd` unless the caller set one (root's: `/root/.wine-freebsd` in the
+FreeBSD root); the wineservers are apart (`/freebsd/tmp/.wine-1000` and `/tmp/.wine-1000`).
+`install-freebsd-root.sh` replaces the `/usr/local/bin/wine` link with a dispatcher: a prefix
+ending in `/.wine-freebsd` goes to `freebsd wine`, everything else to the Linux Wine it pointed to
+(`env WINEPREFIX=~/.wine-freebsd wine --version` = wine-11.18, `wine --version` = wine-11.0).
+Menu entries FreeBSD's Wine writes (`Exec=env "WINEPREFIX=/home/hydra/.wine-freebsd" wine ...`,
+only inside the desktop session: winemenubuilder needs `XDG_CURRENT_DESKTOP`) therefore start
+FreeBSD's Wine: `tests/windows/fwlink.c` installed itself with a Start Menu shortcut, and the
+entry started from KDE showed its message box and wrote its file in the FreeBSD prefix. A
+program installed in one Wine is absent in the other; both ran `fwhello64` at the same time.
+`wine-freebsd.desktop` adds **Wine (FreeBSD)** to "Open with" (`InitialPreference=0`;
+`wine.desktop` stays the default). Both Wines write their menu entries into the same
+`~/.local/share/applications/wine`: the same program name in both is overwritten by the last one.
+
+**Speed against the Linux Wine** (same VM, same programs, user hydra, alternating):
+
+| | FreeBSD's Wine | Linux Wine |
+|---|---|---|
+| `wine cmd /c ver`, cold (wineserver stopped), 3 runs | 12.6, 9.1, 8.8 s | 8.5, 5.9, 5.7 s |
+| `wine cmd /c ver`, warm (persistent wineserver), 3 runs | 1.68, 1.71, 1.58 s | 0.74, 0.69, 0.64 s |
+| `fwhello64`, warm | 0.80 s | 0.30 s |
+| `fwgdi` (GDI to the window, frames per second over 10 s), round 1, 64/32-bit | 305 / 372 | 531 / 679 |
+| `fwgdi`, round 2 (the screen locked by then), 64/32-bit | 679 / 1,144 | 839 / 1,564 |
+
+The launcher itself costs about 0.15 s per start (bubblewrap: `freebsd /usr/bin/true` 213-270
+ms against 94-123 ms for `sudo -u hydra /usr/bin/true`). FreeBSD's Wine is about 2.3 times slower
+to start and draws GDI at 57-81 % of the Linux Wine's frame rate: every X11 request and wineserver
+call goes through the FreeBSD front end's translations (sockets, `kevent`, `_umtx_op`) on top of
+the services. Not looked into further.
+
+**Review fixes** (pre-merge review, 2026-11-30): the paranoid entry above (NMI, #MC, #DB, #DF
+at CPL0 check the GS base against the CPU's own block, found through GDT entry 15's limit, and
+put the interrupted one back on exit; a boot check and a counter in NMI dumps); CR4.FSGSBASE
+masked from the value application processors copy; the TLS base only from `AMD64_SET_TLSBASE`
+and `thr_new`; the launcher's prefix never in the shared `/tmp`; the dispatcher's path quoted;
+`mimeapps.list` handled by section. Tests: `fbsdwine badctx` (forged contexts: Linux's and the
+kernel's code selectors, an LDT selector, a deleted LDT stack segment, non-canonical and
+kernel-half bases, unknown flags: `EINVAL`; NT/IOPL and unloadable data selectors cleared),
+`fsgsprobe` with fbsdrun (30 rounds of a FreeBSD `wrfsbase` followed by a Linux program: every
+Linux `rdfsbase`/`wrfsbase`/`wrgsbase` traps, also in a Linux program a FreeBSD one execs; Hydra
+does not pin tasks, so both CPUs are reached by repetition), `fbsdwine gsloop` under 150 NMIs
+from the QEMU monitor (two FreeBSD loops with a kernel-half GS base over system calls, faults
+and ticks: the kernel survived), `tools/personality/test-install-freebsd-root.sh` (20 checks of
+the installer's Wine parts in a private mount namespace).
+
+**IST stacks for NMI, #DB and #MC** (lead's follow-up, existing before this wave): an NMI or #MC
+between `syscall` and its stack switch pushed its frame, at CPL0, at the RSP the program chose,
+a kernel address too. Now each of the three has its own 20 KiB IST stack per CPU (IST 2, 3, 4;
+#DF stays on IST 1), set in the boot processor's TSS and in each application processor's before
+its IDT is loaded, so a #DB or #MC inside an NMI (or the other way round) never writes over the
+frame below it. The way chosen for nesting:
+
+- **From user mode** the entry moves the frame from the IST stack to the task's kernel stack
+  (gs:[16], where any other trap from user mode lands) at once, as Linux's `sync_regs` does. The
+  handler then runs exactly as before: signal delivery, ptrace stops, task switches for #DB, the
+  NMI's early return, all on the task's stack, and a later NMI or #DB cannot reach that frame.
+- **From kernel mode** the handler stays on the IST stack. An NMI there only records where the
+  CPU was and asks for a task dump (done later, from the timer tick, not in the NMI); its path
+  touches no user memory and cannot take a page fault or a #DB, so no `iretq` unblocks NMIs
+  while it is on its stack; it returns in place. A #DB in the kernel is a user watchpoint hit by
+  the kernel's copy of user memory: `uaccess_fixup` clears DR6 and returns (or `take_dr6` does);
+  it never switches tasks, and the kernel sets no breakpoints of its own (DR7 holds only the
+  current task's user watchpoints; TF is masked at `syscall`). A #MC in the kernel is fatal.
+- **#MC then NMI** (NMIs are not blocked by #MC): different stacks. **NMI then #MC**: likewise.
+  **#DB inside an NMI** cannot happen (see above); if it did, it would be on its own stack.
+
+The boot check runs `int 2` on the IST path and checks that the handler's frame was inside the
+CPU's NMI stack (`[idt] paranoid entry check (NMI on its IST stack ...): ok`). Under 200 NMIs from
+the QEMU monitor, on 2 CPUs at once: FreeBSD `fbsdwine gsloop` (kernel-half GS base), FreeBSD
+`fbsdwine rsploop` and Linux `fsgsprobe rsploop` (RSP at 0xffff800000100000 just before
+`syscall`: 15 million and 390 million calls) and Linux `fsgsprobe dbloop` (a ptrace DR0/DR7
+read/write watchpoint: #DB from user mode, SIGTRAP, and from the kernel's copy in `write`): all
+finished, 298 NMI dumps, no fault in the kernel. QEMU's `nmi` goes to CPU 0 only: a second run sent them to both CPUs (QMP `human-monitor-command` with `cpu-index` 0 and 1, 100 each, the same four loops): all finished, CPU 1's dumps show where it was. Each application processor runs the boot check too (`[idt] CPU 1: NMI on its IST stack, paranoid entry check: ok`). A 4-CPU KDE session was not possible here: the test-VM gatekeeper (`/usr/local/bin/qemu-system-x86_64` in the QEMU root) caps test VMs at 2 CPUs; the KDE session on 2 CPUs took two NMI task dumps with the desktop running.
+
+**Where the LDT copy lands** (QEMU pc, 4 GiB, slot 2 free): the WoW64 process running
+`fwhello32` had exactly one mapping in 2-4 GiB, `bfff0000-c0000000 rw-p` (64 KiB at the top of
+slot 2: Wine's top-down `ldt_copy`).
+
+**What the NUC needs for WoW64:** GiB slot 2 free. The NUC boots the late higher-half path (its
+firmware loads the image in 2-4 GiB and stops when kernel code runs high during boot
+services), which keeps slot 2 the kernel's. It needs either the early path (the image moved high
+before `ExitBootServices`, which that firmware does not tolerate today), or the late path made
+to free slot 2: the image and the frames handed out before the direct map would have to be
+outside `[2 GiB, 3 GiB)` (load the image above 3 GiB or move it before anything refers to it at
+its identity address), and the firmware map must show only RAM there (it usually does on 8 GiB
+machines: the PCI hole starts above 3 GiB). Until then FreeBSD's Wine runs 64-bit programs only
+on the NUC, and the boot log says so (`[vm] GiB slot 2 (2-3 GiB) stays the kernel's: 32-bit
+Windows programs ... cannot run here`); fbsdrun's last line says which case a machine is.
+
+**Linux budget** (lxbench, base a2c1327 against this branch, alternating, four pairs, medians in
+ns): the switch path gained a compare per switch (`set_layout`) and a branch in
+`segments::load`; `sched_yield` 4,519/4,618/5,008/4,613 base against 4,853/5,742/4,857/4,614,
+`yield_switch_1cpu` 5,400/5,795/5,609/5,756 against 5,806/7,101/5,894/5,443, `pipe_rtt`
+63.2/66.6/71.6/62.7 µs against 67.6/67.0/62.5/65.1 µs, `lx_null` 3,049/2,860/2,882/2,816 against
+2,913/3,996/2,945/2,910 (the second pair ran with four VMs on the host: everything was slower
+in it, `poll_pipe` and `fault_anon_page` too). At most a few per cent on switch-heavy loops,
+inside the host's noise; well under the 3 µs per call. `kderep` login-to-settled: base 30.1 and
+31.6 s, this branch 33.7, 30.2 and 32.4 s, no crash in any.
+
+**Kill tests** (FreeBSD Notepad open under KDE): `vfs_server` twice 13 s apart (the second is
+FailObjects by the ladder) and `lx_proc` twice 13 s apart: Notepad kept drawing and took typing
+after each. `lx_ipc` once: Notepad kept going; twice within 30 s: the session ended (ksmserver
+SIGSEGV, PipeWire abort) and SDDM came back, as for Linux programs (FG saw the same).
+
+**Tests:** `tests/freebsd/fbsdwine.c` (in the suite through `fbsdrun`: FreeBSD's selectors, the
+packed `i386_ldt_args`, `LDT_AUTO_ALLOC`, `I386_GET_LDT`, refused code and system descriptors,
+32-bit code through an LDT `%fs`, `SIGILL` in 32-bit code with `mc_cs`/`mc_fs`/`mc_fsbase` and a
+`sigreturn` back into it, `wrfsbase` across a context switch, `MAP_FIXED|MAP_EXCL` low and
+`MAP_32BIT`); `tests/windows/` (fwhello, fwgdi, fwlink; `tools/personality/build-fwwin.sh`);
+host tests `tests/host-w13-fw` (LDT rules, contexts, handler state, trap numbers), host-t32
+(the layout switch, bases, slot 2), host-w12-fk (the `mcontext_t` round trip).
+
 ### 5.1 The BSD calls
 
 [personality-macos-syscalls.md](personality-macos-syscalls.md) lists XNU's **455 live BSD

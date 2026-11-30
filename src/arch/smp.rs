@@ -969,7 +969,8 @@ pub fn start_aps() {
     let cr0 = x86_64::registers::control::Cr0::read_raw();
     let cr4 = x86_64::registers::control::Cr4::read_raw();
     BSP_CR0.store(cr0, Ordering::Relaxed);
-    BSP_CR4.store(cr4, Ordering::Relaxed);
+    // (wave13 GFW: never CR4.FSGSBASE: it follows the task each CPU runs, arch::segments::set_layout)
+    BSP_CR4.store(cr4 & !(1 << 16), Ordering::Relaxed);
     let cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
     unsafe {
         // The code, and a copy of the top-level page table below 4 GiB for the switch
@@ -1042,6 +1043,8 @@ extern "C" fn ap_main(cpu: u64) -> ! {
     crate::arch::pat::init_ap(); // wave11 GG: the boot processor's memory types
     crate::arch::gdt::load_for_ap(cpu);
     crate::arch::idt::load_on_this_cpu();
+    // wave13 GFW: its NMI IST stack and the paranoid entry, checked once (as on the boot processor)
+    crate::kprintln!("[idt] CPU {}: NMI on its IST stack, paranoid entry check: {}", cpu, if crate::arch::idt::paranoid_selftest() { "ok" } else { "FAILED" });
     // From here on it serves TLB flush requests (from its wait loops, then interrupts)
     LIVE[cpu].store(true, Ordering::Release);
     crate::arch::syscall::init();

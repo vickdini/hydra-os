@@ -1139,8 +1139,10 @@ impl Scheduler {
         regs.rip = image.entry;
         regs.rsp = image.rsp;
         regs.rdi = image.rdi;
-        regs.cs = crate::arch::gdt::USER_CS as u64;  // 64-bit user code (0x33, RPL 3)
-        regs.ss = crate::arch::gdt::USER_DS as u64;  // User data (0x2b, RPL 3)
+        // 64-bit user code and user data (0x33/0x2b; wave13 GFW: FreeBSD's 0x43/0x3b)
+        let (ucs, uss) = crate::arch::gdt::user_cs_ss(image.pers == super::tcb::TaskPersonality::FreeBsd);
+        regs.cs = ucs as u64;
+        regs.ss = uss as u64;
         regs.rflags = 0x202;
         regs.cr3 = mm.lock().cr3();
 
@@ -1152,7 +1154,12 @@ impl Scheduler {
             mode: PrivilegeMode::User,
             personality: image.pers,
             fs_base: 0,
-            segs: Default::default(),
+            // wave13 GFW: FreeBSD's data selectors in ds and es (its exec_setregs)
+            segs: if image.pers == super::tcb::TaskPersonality::FreeBsd {
+                crate::arch::segments::UserSegs { ds: crate::arch::gdt::FBSD_UDATA, es: crate::arch::gdt::FBSD_UDATA, ..Default::default() }
+            } else {
+                Default::default()
+            },
             ldt: None,
             debugregs: [0; 8],
             brk: 0,
@@ -1293,8 +1300,10 @@ impl Scheduler {
         regs.r13 = frame.r13;
         regs.r14 = frame.r14;
         regs.r15 = frame.r15;
-        regs.cs = crate::arch::gdt::USER_CS as u64;  // 64-bit user code (0x33, RPL 3)
-        regs.ss = crate::arch::gdt::USER_DS as u64;  // User data (0x2b, RPL 3)
+        // 64-bit user code and user data (0x33/0x2b; wave13 GFW: FreeBSD's 0x43/0x3b)
+        let (ucs, uss) = crate::arch::gdt::user_cs_ss(parent_pers == super::tcb::TaskPersonality::FreeBsd);
+        regs.cs = ucs as u64;
+        regs.ss = uss as u64;
         regs.cr3 = parent_cr3;
 
         // The parent's live FS base is in the MSR, not yet saved in its task
@@ -1311,6 +1320,7 @@ impl Scheduler {
         crate::arch::segments::save(&mut child_segs);
         if flags & CLONE_SETTLS != 0 {
             child_segs.fs = 0;
+            child_segs.tls_base = newtls; // wave13 GFW (FreeBSD's thr_new tls_base)
         }
         let child_ldt = self.tasks[curr_idx].ldt.as_ref().and_then(|h| {
             if flags & CLONE_VM != 0 {
@@ -1805,6 +1815,8 @@ impl Scheduler {
         // 4c. Its segment state: FS base, and for a user task its selectors, GS base,
         // TLS descriptors and LDT
         if next_task.mode == PrivilegeMode::User {
+            // wave13 GFW: FreeBSD's selector layout for a FreeBSD task (GDT entry 6, STAR, FSGSBASE)
+            crate::arch::segments::set_layout(next_task.personality == super::tcb::TaskPersonality::FreeBsd);
             crate::arch::segments::load(&next_task.segs, next_task.fs_base, next_task.ldt.as_ref());
         } else {
             unsafe {
@@ -2902,6 +2914,9 @@ impl Scheduler {
                 ));
             }
         }
+        // wave13 GFW: paranoid entries that found a user GS base (a swapgs window)
+        crate::console::serial_write(&alloc::format!("[cpu] paranoid entries that set the GS base: {}
+", crate::arch::percpu::paranoid_fixups()));
         crate::lx::dump();
         for (e, t) in crate::ipc::service::window_holders() {
             crate::console::serial_write(&alloc::format!("[window] endpoint {:#x} held by task {}\n", e, t));

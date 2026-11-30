@@ -32,14 +32,19 @@ fn gdt_layout_follows_linux() {
     assert_eq!(t[4], F::USER_CODE32.bits());
     assert_eq!(t[5], F::USER_DATA.bits());
     assert_eq!(t[6], F::USER_CODE64.bits());
-    // The TSS: a 16-byte system descriptor at 0x40, type 9 (available 64-bit TSS), present
-    assert_eq!((t[8] >> 40) & 0xF, 9);
-    assert_eq!((t[8] >> 47) & 1, 1);
+    // wave13 GFW: FreeBSD's user data (0x3b) and 64-bit code (0x43) next to them
+    assert_eq!(t[7], F::USER_DATA.bits());
+    assert_eq!(t[8], F::USER_CODE64.bits());
+    // The TSS: a 16-byte system descriptor at 0x80 (wave13 GFW: was 0x40), type 9
+    // (available 64-bit TSS), present
+    assert_eq!(gdt::TSS_SEL, 0x80);
+    assert_eq!((t[16] >> 40) & 0xF, 9);
+    assert_eq!((t[16] >> 47) & 1, 1);
     // SYSRET's order: user 32-bit code, data, 64-bit code from STAR's base 0x23
     assert_eq!((gdt::USER32_CS + 8, gdt::USER32_CS + 16), (gdt::USER_DS, gdt::USER_CS));
     // The CPU loaded it: lgdt of the table, then the selectors, then TR
     let tables = x86_64::hw::TABLES.with_borrow(|t| t.clone());
-    assert_eq!(tables[0], ("lgdt", g as u64, 16 * 8 - 1));
+    assert_eq!(tables[0], ("lgdt", g as u64, 18 * 8 - 1));
     assert_eq!(tables[1], ("ltr", gdt::TSS_SEL as u64, 0));
     assert_eq!(host::read_seg("cs"), gdt::KERNEL_CS);
     assert_eq!(host::read_seg("ss"), gdt::KERNEL_DS);
@@ -50,6 +55,67 @@ fn gdt_layout_follows_linux() {
     let w = host::MSR_WRITES.with_borrow(|w| w.clone());
     assert!(w.iter().any(|&(m, v)| m == 0xC000_0101 && v != 0), "GS base set: {w:x?}");
     assert!(w.contains(&(0xC000_0102, 0)));
+}
+
+// wave13 GFW: FreeBSD's selector layout, switched per CPU
+#[test]
+fn freebsd_layout_switches_entry6_star_and_back() {
+    on_cpu(7);
+    let g = unsafe { &(*gdt::CPU_GDT[7].load(std::sync::atomic::Ordering::Acquire)).0 };
+    use x86_64::structures::gdt::DescriptorFlags as F;
+    assert!(!segments::layout_fbsd());
+    host::MSR_WRITES.with_borrow_mut(|l| l.clear());
+    segments::set_layout(true);
+    assert!(segments::layout_fbsd());
+    assert_eq!(g[6], F::USER_CODE32.bits(), "0x33 is 32-bit code for FreeBSD");
+    let w = host::MSR_WRITES.with_borrow(|w| w.clone());
+    assert!(w.contains(&(0xC000_0081, (0x33u64 << 48) | (0x08 << 32))), "STAR's user base 0x33: sysretq to 0x43/0x3b: {w:x?}");
+    assert_eq!((gdt::FBSD_UCODE32 + 8, gdt::FBSD_UCODE32 + 16), (gdt::FBSD_UDATA, gdt::FBSD_UCODE));
+    // Again: nothing written
+    host::MSR_WRITES.with_borrow_mut(|l| l.clear());
+    segments::set_layout(true);
+    assert!(host::MSR_WRITES.with_borrow(|w| w.is_empty()));
+    // The code segments a frame may resume in this layout
+    assert!(segments::frame_ok(true, gdt::FBSD_UCODE, 0x7fff_0000_0000));
+    assert!(segments::frame_ok(true, gdt::FBSD_UCODE32, 0xFFFF_F000));
+    assert!(!segments::frame_ok(true, gdt::FBSD_UCODE32, 0x1_0000_0000));
+    assert!(!segments::frame_ok(true, gdt::USER32_CS, 0x1000), "Linux's 32-bit code is not FreeBSD's");
+    let (mut c, mut s, mut r) = (gdt::USER32_CS as u64, gdt::FBSD_UDATA as u64, 0x1000);
+    segments::sanitize_frame(&mut c, &mut s, &mut r);
+    assert_eq!((c as u16, s as u16, r), (gdt::FBSD_UCODE, gdt::FBSD_UDATA, 0xFFFF_8000_0000_0000));
+    let (mut c, mut s, mut r) = (gdt::FBSD_UCODE32 as u64, gdt::FBSD_UDATA as u64, 0x40_1000);
+    segments::sanitize_frame(&mut c, &mut s, &mut r);
+    assert_eq!((c as u16, s as u16, r), (gdt::FBSD_UCODE32, gdt::FBSD_UDATA, 0x40_1000), "32-bit FreeBSD code resumes");
+    // Back to Linux's
+    segments::set_layout(false);
+    assert_eq!(g[6], F::USER_CODE64.bits());
+    assert!(host::MSR_WRITES.with_borrow(|w| w.contains(&(0xC000_0081, (0x23u64 << 48) | (0x08 << 32)))));
+    assert_eq!(gdt::user_cs_ss(true), (0x43, 0x3b));
+    assert_eq!(gdt::user_cs_ss(false), (0x33, 0x2b));
+}
+
+#[test]
+fn freebsd_threads_keep_their_bases_whatever_their_selectors() {
+    on_cpu(8);
+    segments::set_layout(true);
+    // Wine's 64-bit code after wrfsbase, with fs still naming a TLS (here: GDT TLS) entry
+    let mut b = UserSegs { fs: 13 << 3 | 3, gs: 0, gs_base: 0x5555_0000, tls_base: 0x7777_0000, ..Default::default() };
+    b.tls[1] = tls_desc(0x8000, 0xFFFFF).descriptor();
+    host::MSR_WRITES.with_borrow_mut(|l| l.clear());
+    segments::load(&b, 0x6666_0000, None);
+    assert_eq!(host::read_seg("fs"), 13 << 3 | 3, "the selector is loaded");
+    let w = host::MSR_WRITES.with_borrow(|w| w.clone());
+    assert_eq!(w.iter().rev().find(|&&(m, _)| m == 0xC000_0100), Some(&(0xC000_0100, 0x6666_0000)), "then the FS base the thread had: {w:x?}");
+    // set_fs_base leaves the TLS base alone (only AMD64_SET_TLSBASE and thr_new set it, as
+    // FreeBSD's pcb_tlsbase)
+    let mut s = UserSegs { tls_base: 0x7777_0000, ..Default::default() };
+    segments::set_fs_base(&mut s, 0x1234_0000);
+    assert_eq!((s.fs, s.tls_base), (0, 0x7777_0000));
+    // In Linux's layout a selector's own base stays (no MSR write for fs)
+    segments::set_layout(false);
+    host::MSR_WRITES.with_borrow_mut(|l| l.clear());
+    segments::load(&b, 0x6666_0000, None);
+    assert!(!host::MSR_WRITES.with_borrow(|w| w.iter().any(|&(m, _)| m == 0xC000_0100)));
 }
 
 #[test]
@@ -64,7 +130,7 @@ fn ap_tss_has_its_own_stacks() {
     assert_eq!(gdt::privilege_stack(), 0x1234_5000);
     // The TSS descriptor in this CPU's GDT points at this TSS
     let g = unsafe { &(*gdt::CPU_GDT[3].load(std::sync::atomic::Ordering::Acquire)).0 };
-    let base = ((g[8] >> 16) & 0xFF_FFFF) | ((g[8] >> 56) << 24) | (g[9] << 32);
+    let base = ((g[16] >> 16) & 0xFF_FFFF) | ((g[16] >> 56) << 24) | (g[17] << 32); // wave13 GFW: entries 16-17
     assert_eq!(base, tss as u64);
 }
 

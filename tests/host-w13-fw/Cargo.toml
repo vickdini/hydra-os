@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w13_fw"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group FW's host unit tests (wave 13): what FreeBSD's Wine needs from the FreeBSD front end (src/personality/fbsd_fw_xlat.rs: sysarch LDT rules, contexts' segment state, signal handlers' segment state)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

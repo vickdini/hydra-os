@@ -122,6 +122,41 @@ fn kernel_low_ranges() {
     assert!(r.contains(&(0x7000_0000, 0x7020_1000)) && r.contains(&(0x7100_0000, 0x7101_0000)), "{r:x?}");
 }
 
+// wave13 GFW: GiB slot 2 for programs (FreeBSD's Wine keeps its LDT copy in 2-4 GiB)
+#[test]
+fn slot2_for_programs() {
+    // QEMU pc, 4 GiB (3 GiB below the PCI hole), OVMF: RAM with 512 KiB reserved near the top
+    let pc = [
+        (T::CONVENTIONAL, 0x1780_000, 0x906bf),
+        (T::LOADER_DATA, 0x91e3_f000, 0x2a11e),
+        (T::BOOT_SERVICES_DATA, 0xbbf5_d000, 0x43b90),
+        (T::RESERVED, 0xbfae_d000, 0x80),
+        (T::CONVENTIONAL, 0xbfb6_d000, 0x493),
+        (T::MMIO, 0xFEC0_0000, 1),
+    ];
+    assert!(boot_services::slot2_for_programs(pc.iter().copied(), true, Some(0xC000_0000)));
+    let r = boot_services::kernel_low_ranges_fw(pc.iter().copied(), true, None, 0xFFFF_FFFF_C000_8000, Some(0xC000_0000), None, true);
+    assert!(r.contains(&(3 << 30, 4 << 30)) && !r.contains(&(2 << 30, 4 << 30)), "{r:x?}");
+    assert!(r.iter().all(|&(s, e)| e <= 2 << 30 || s >= 3 << 30), "nothing in slot 2: {r:x?}");
+    // Not on the late path, and not with the framebuffer in the slot
+    assert!(!boot_services::slot2_for_programs(pc.iter().copied(), false, None));
+    assert!(!boot_services::slot2_for_programs(pc.iter().copied(), true, Some(0xA000_0000)));
+    // q35, 4 GiB: RAM ends at 2 GiB, ECAM at 0xB000_0000 (reserved or MMIO), the rest undescribed
+    let q35 = [(T::CONVENTIONAL, 0x10_0000, 0x7FF00), (T::RESERVED, 0xB000_0000, 0x10000)];
+    assert!(!boot_services::slot2_for_programs(q35.iter().copied(), true, None), "reserved past the RAM: maybe ECAM");
+    let q35m = [(T::CONVENTIONAL, 0x10_0000, 0x7FF00), (T::MMIO, 0xB000_0000, 0x10000)];
+    assert!(!boot_services::slot2_for_programs(q35m.iter().copied(), true, None));
+    // A hole in the slot (undescribed: devices may be there)
+    let holed = [(T::CONVENTIONAL, 0x8000_0000, 0x20000), (T::CONVENTIONAL, 0xA100_0000, 0x1F000)];
+    assert!(!boot_services::slot2_for_programs(holed.iter().copied(), true, None));
+    // ACPI NVS and runtime data inside the RAM window are fine
+    let nuc = [(T::CONVENTIONAL, 0x8000_0000, 0x30000), (T::RUNTIME_SERVICES_DATA, 0xB000_0000, 0x100), (T::ACPI_NON_VOLATILE, 0xB010_0000, 0x100), (T::CONVENTIONAL, 0xB020_0000, 0xFE00)];
+    assert!(boot_services::slot2_for_programs(nuc.iter().copied(), true, None));
+    // Without slot 2 freed: as before
+    let r = boot_services::kernel_low_ranges_fw(pc.iter().copied(), true, None, 0xFFFF_FFFF_C000_8000, None, None, false);
+    assert!(r.contains(&(2 << 30, 4 << 30)) && r.contains(&(0xbfae_d000, 0xbfb6_d000)), "{r:x?}");
+}
+
 #[test]
 fn takeover_needs_the_framebuffer() {
     let _g = serial();

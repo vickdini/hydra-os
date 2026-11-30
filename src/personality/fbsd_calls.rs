@@ -22,7 +22,6 @@ use crate::compat::linux::vfs::{copy_in, copy_out};
 
 const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
-const ESRCH: i64 = -3;
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
 const ENOMEM: i64 = -12;
@@ -802,22 +801,24 @@ fn sysarch(op: u64, parms: u64) -> Result<i64, i64> {
     const ARCH_GET_FS: u64 = 0x1003;
     const ARCH_GET_GS: u64 = 0x1004;
     match op {
-        128 | 135 => {
-            // AMD64_GET_FSBASE, AMD64_GET_TLSBASE (ESRCH before one was set)
-            let v = crate::task::with_current_task_mut(|t| t.fs_base).unwrap_or(0);
-            if op == 135 && v == 0 {
-                return Err(ESRCH);
-            }
-            Ok(lx(158, [ARCH_GET_FS, parms, 0, 0, 0, 0]))
-        }
+        // wave13 GFW: AMD64_GET_FSBASE is the live FS base; AMD64_GET_TLSBASE (in fbsd_fw)
+        // the TLS base, which differs while Wine's 32-bit code runs
+        128 => Ok(lx(158, [ARCH_GET_FS, parms, 0, 0, 0, 0])),
         129 | 136 => {
             // AMD64_SET_FSBASE, AMD64_SET_TLSBASE: the value at parms
             let v = u64_at(&get(parms, 8)?, 0);
-            Ok(lx(158, [ARCH_SET_FS, v, 0, 0, 0, 0]))
+            let r = lx(158, [ARCH_SET_FS, v, 0, 0, 0, 0]);
+            // wave13 GFW: AMD64_SET_TLSBASE also sets the TLS base (FreeBSD's pcb_tlsbase),
+            // which signal handlers get as their FS base; AMD64_SET_FSBASE does not
+            if op == 136 && r >= 0 {
+                crate::task::with_current_task_mut(|t| t.segs.tls_base = v);
+            }
+            Ok(r)
         }
         130 => Ok(lx(158, [ARCH_GET_GS, parms, 0, 0, 0, 0])),
         131 => Ok(lx(158, [ARCH_SET_GS, u64_at(&get(parms, 8)?, 0), 0, 0, 0, 0])),
         137 => Ok(0), // AMD64_DISABLE_TLSBASE
-        _ => Err(EINVAL),
+        // wave13 GFW: the LDT, the 32-bit base calls, AMD64_GET_TLSBASE (FreeBSD's Wine)
+        _ => super::fbsd_fw::sysarch(op, parms),
     }
 }

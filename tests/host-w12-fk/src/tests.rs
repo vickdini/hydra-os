@@ -284,6 +284,7 @@ fn mcontext_layout_and_round_trip() {
         ss: 0x2b,
         fsbase: 0x8000_1000,
         flags: 0,
+        ..Default::default() // wave13 GFW: selectors, gsbase, tlsbase
     };
     let mut fx = [0u8; 512];
     for (i, b) in fx.iter_mut().enumerate() {

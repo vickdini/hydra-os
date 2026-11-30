@@ -34,6 +34,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <sys/mount.h>
 #include <sys/sysmacros.h>
 #include <sys/socket.h>
@@ -44,6 +45,8 @@
 
 #define ROOT "/freebsd"
 static int fails;
+/* wave13 GFW: what fbsdwine said about GiB slot 2 (shown on the last line, in the suite's log) */
+static const char *slot2 = "GiB slot 2 not checked";
 /* wave13 GFG: when set, run() binds this directory onto ROOT/tmp/fgbind first, in a mount
  * namespace of the child's own (as the freebsd launcher binds /run/user/UID) */
 static const char *bind_dir;
@@ -224,6 +227,33 @@ static void check(const char *name, int ok, int st, const char *out)
     }
 }
 
+/* wave13 GFW: whether rdfsbase, wrfsbase and wrgsbase all raise SIGILL in this process */
+static sigjmp_buf fsgs_jb;
+static void fsgs_ill(int s) { siglongjmp(fsgs_jb, 1); }
+static int fsgs_one(int which)
+{
+    unsigned long v = 0;
+    if (sigsetjmp(fsgs_jb, 1))
+        return 1;
+    if (which == 0)
+        __asm__ volatile("rdfsbase %0" : "=r"(v));
+    else if (which == 1)
+        __asm__ volatile("rdfsbase %0\n\twrfsbase %0" : "=&r"(v));
+    else
+        __asm__ volatile("rdgsbase %0\n\twrgsbase %0" : "=&r"(v));
+    return 0;
+}
+static int fsgs_traps(void)
+{
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = fsgs_ill;
+    sigaction(SIGILL, &sa, &old);
+    int r = fsgs_one(0) && fsgs_one(1) && fsgs_one(2);
+    sigaction(SIGILL, &old, NULL);
+    return r;
+}
+
 static int copy(const char *from, const char *to)
 {
     int in = open(from, O_RDONLY), out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0755);
@@ -395,6 +425,63 @@ int main(int argc, char **argv)
         check("fbsdshm: no DIR/fbsdshm.elf (add fbsdshm to the suite's EXTRA_TESTS)", 0, -1, "");
     }
 
-    printf("FBSDRUN-DONE fails=%d\n", fails);
+    /* wave13 GFW: what FreeBSD's Wine needs, without Wine: FreeBSD's selectors, the LDT
+     * (sysarch I386_SET_LDT/GET_LDT), 32-bit code through an LDT selector, a signal in
+     * 32-bit code resumed by sigreturn, wrfsbase, low MAP_FIXED/MAP_32BIT:
+     * DIR/fbsdwine.elf (tests/freebsd/fbsdwine.c; the suite copies it there) */
+    snprintf(path, sizeof path, "%s/fbsdwine.elf", dir);
+    if (copy(path, ROOT "/tmp/fbsdwine") == 0) {
+        char *fw[] = { "/tmp/fbsdwine", NULL };
+        st = run(fw, out, sizeof out, 60);
+        check("fbsdwine (FreeBSD selectors, LDT, 32-bit code, signal context in 32-bit code, wrfsbase, low mmap)", st == 0 && strstr(out, "FBSDWINE-DONE fails=0"), st, out);
+        slot2 = strstr(out, "SLOT2 free") ? "GiB slot 2 free: WoW64 can run" : strstr(out, "SLOT2 the kernel") ? "GiB slot 2 is the kernel's: no WoW64 here" : "GiB slot 2 not reported";
+        /* wave13 GFW review item 11: forged contexts to sigreturn are refused or sanitized */
+        char *bc[] = { "/tmp/fbsdwine", "badctx", NULL };
+        st = run(bc, out, sizeof out, 60);
+        check("fbsdwine badctx (forged sigreturn contexts: refused or sanitized)", st == 0 && strstr(out, "BADCTX-DONE fails=0"), st, out);
+        /* wave13 GFW review item 9: CR4.FSGSBASE is the FreeBSD task's only: after a FreeBSD
+         * program used wrfsbase on a CPU, a Linux program there gets SIGILL for it (this
+         * process, pinned to the same CPU), and so does a Linux program a FreeBSD one execs */
+        snprintf(path, sizeof path, "%s/fsgsprobe.elf", dir);
+        int probe = copy(path, ROOT "/tmp/fsgsprobe") == 0;
+        unsigned a, b, c, d;
+        __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
+        if (!(b & 1)) {
+            printf("SKIP fsgsbase: the CPU has no FSGSBASE\n");
+        } else {
+            /* (Hydra does not pin tasks: the FreeBSD program and this one run where the
+             * scheduler puts them, so it is done 30 times and the CPUs seen are counted;
+             * every Linux probe must trap, on whichever CPU FreeBSD's ran before) */
+            int runs = 0, trapped_all = 1, seen = 0, exec_ok = 1;
+            for (int i = 0; i < 30; i++) {
+                char *wf[] = { "/tmp/fbsdwine", "wrfs", NULL };
+                st = run(wf, out, sizeof out, 30);
+                if (st == 0 && strstr(out, "WRFS done"))
+                    runs++;
+                int cpu = sched_getcpu();
+                if (cpu >= 0 && cpu < 32)
+                    seen |= 1 << cpu;
+                if (!fsgs_traps())
+                    trapped_all = 0;
+                if (probe && i % 5 == 0) {
+                    char *we[] = { "/tmp/fbsdwine", "wrfs", "/tmp/fsgsprobe", NULL };
+                    st = run(we, out, sizeof out, 30);
+                    if (!(st == 0 && strstr(out, "WRFS done") && strstr(out, "FSGSPROBE ok")))
+                        exec_ok = 0;
+                }
+            }
+            char what[200];
+            snprintf(what, sizeof what, "FSGSBASE off for Linux after FreeBSD's wrfsbase (30 rounds: FreeBSD's ran %d, every Linux probe trapped %d, CPUs seen %#x)", runs, trapped_all, seen);
+            check(what, runs == 30 && trapped_all, 0, out);
+            if (probe)
+                check("FSGSBASE off in a Linux program a FreeBSD one execs (6 rounds)", exec_ok, st, out);
+            if (!probe)
+                check("fsgsbase: no DIR/fsgsprobe.elf (add fsgsprobe to the suite's EXTRA_TESTS)", 0, -1, "");
+        }
+    } else {
+        check("fbsdwine: no DIR/fbsdwine.elf (add fbsdwine to the suite's EXTRA_TESTS)", 0, -1, "");
+    }
+
+    printf("FBSDRUN-DONE fails=%d (%s)\n", fails, slot2);
     return fails != 0;
 }

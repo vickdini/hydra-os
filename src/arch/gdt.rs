@@ -46,6 +46,37 @@ static mut DOUBLE_FAULT_STACK: [u8; STACK_SIZE] = [0; STACK_SIZE];
 /// Default 20 KiB Ring 0 privilege stack (`RSP0`) configured before per-task stacks take over.
 static mut PRIVILEGE_STACK: [u8; STACK_SIZE] = [0; STACK_SIZE];
 
+// wave13 GFW begin: IST stacks for NMI, #DB and #MC. Without them an NMI (or #MC) arriving
+// between `syscall` and its stack switch pushed its frame, at CPL0, at the RSP the program
+// chose (any address, a kernel one too). Each vector has its own stack per CPU, so a #DB or
+// #MC inside an NMI (or the other way round) never writes over the frame below it.
+/// Zero-based IST index of NMI (hardware IST 2).
+pub const NMI_IST_INDEX: u16 = 1;
+/// Zero-based IST index of #DB (hardware IST 3).
+pub const DEBUG_IST_INDEX: u16 = 2;
+/// Zero-based IST index of #MC (hardware IST 4).
+pub const MCE_IST_INDEX: u16 = 3;
+/// The boot processor's NMI, #DB and #MC stacks.
+static mut BSP_IST_STACKS: [[u8; STACK_SIZE]; 3] = [[0; STACK_SIZE]; 3];
+/// Each CPU's NMI stack range `[low, top)` (0, 0: none yet), for the boot check.
+pub static NMI_STACK_RANGE: [[core::sync::atomic::AtomicU64; 2]; crate::arch::smp::MAX_CPUS] =
+    [const { [core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)] }; crate::arch::smp::MAX_CPUS];
+
+/// Gives `tss` (CPU `cpu`'s) the NMI, #DB and #MC stacks starting at `stacks` (three
+/// `STACK_SIZE` stacks in a row).
+fn set_ist_stacks(cpu: usize, tss: &mut TaskStateSegment, stacks: *mut u8) {
+    for (i, idx) in [NMI_IST_INDEX, DEBUG_IST_INDEX, MCE_IST_INDEX].iter().enumerate() {
+        let low = stacks as u64 + (i * STACK_SIZE) as u64;
+        // 16-byte aligned top (the CPU aligns the frame itself too)
+        tss.interrupt_stack_table[*idx as usize] = VirtAddr::new((low + STACK_SIZE as u64) & !15);
+        if *idx == NMI_IST_INDEX {
+            NMI_STACK_RANGE[cpu][0].store(low, core::sync::atomic::Ordering::Relaxed);
+            NMI_STACK_RANGE[cpu][1].store(low + STACK_SIZE as u64, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+// wave13 GFW end
+
 // The table follows Linux's x86-64 layout, which programs rely on: Wine runs 32-bit Windows
 // code by far-jumping to selector 0x23, reads the 64-bit data selector from SS, and
 // `set_thread_area` hands out entries 12-14. SYSRET needs user 32-bit code, user data and
@@ -61,14 +92,53 @@ pub const USER32_CS: u16 = 0x23;
 pub const USER_DS: u16 = 0x2b;
 /// Ring 3 64-bit user code selector (Linux `__USER_CS`).
 pub const USER_CS: u16 = 0x33;
-/// Task State Segment selector (16-byte descriptor, entries 8-9).
-pub const TSS_SEL: u16 = 0x40;
+// wave13 GFW begin: FreeBSD's user selectors. FreeBSD programs run with FreeBSD's table:
+// 32-bit user code 0x33 (GUCODE32_SEL), user data 0x3b (GUDATA_SEL), 64-bit user code 0x43
+// (GUCODE_SEL), and STAR's user base 0x33. FreeBSD's Wine relies on it: its WoW64 mode
+// far-jumps to 0x33 for 32-bit Windows code and loads %ss = 0x3b. Entry 6 is the only one the
+// two layouts share: each CPU's entry 6 is 64-bit code while a Linux (or native) task runs and
+// 32-bit code while a FreeBSD task runs (`arch::segments::set_layout`, at every switch and
+// exec). Entries 7 and 8 are always there (a Linux task could load them; they are plain user
+// data and 64-bit user code). The TSS moved from entries 8-9 to 16-17 to make room.
+/// FreeBSD 32-bit (compatibility mode) user code selector (`GSEL(GUCODE32_SEL, SEL_UPL)`).
+pub const FBSD_UCODE32: u16 = 0x33;
+/// FreeBSD user data and stack selector (`GSEL(GUDATA_SEL, SEL_UPL)`).
+pub const FBSD_UDATA: u16 = 0x3b;
+/// FreeBSD 64-bit user code selector (`GSEL(GUCODE_SEL, SEL_UPL)`).
+pub const FBSD_UCODE: u16 = 0x43;
+/// Task State Segment selector (16-byte descriptor, entries 16-17).
+pub const TSS_SEL: u16 = 0x80;
+// wave13 GFW end
 /// First of the per-thread `set_thread_area` entries (Linux `GDT_ENTRY_TLS_MIN`).
 pub const TLS_ENTRY_MIN: usize = 12;
 /// Number of per-thread `set_thread_area` entries (Linux `GDT_ENTRY_TLS_ENTRIES`).
 pub const TLS_ENTRIES: usize = 3;
-/// Entries in each CPU's table.
-const GDT_LEN: usize = 16;
+/// wave13 GFW: the GDT entry whose limit is the CPU's index (selector 0x78).
+pub const CPU_INDEX_ENTRY: usize = 15;
+/// Entries in each CPU's table (wave13 GFW: 18, the TSS at 16-17).
+const GDT_LEN: usize = 18;
+
+/// wave13 GFW: the user code and stack selectors a program of this kind returns to user mode
+/// with (`fbsd`: a FreeBSD program).
+#[inline]
+pub const fn user_cs_ss(fbsd: bool) -> (u16, u16) {
+    if fbsd {
+        (FBSD_UCODE, FBSD_UDATA)
+    } else {
+        (USER_CS, USER_DS)
+    }
+}
+
+/// wave13 GFW: the descriptor of entry 6 (`0x33`) in each layout: Linux's 64-bit user code,
+/// FreeBSD's 32-bit user code.
+#[inline]
+pub fn entry6(fbsd: bool) -> u64 {
+    if fbsd {
+        DescriptorFlags::USER_CODE32.bits()
+    } else {
+        DescriptorFlags::USER_CODE64.bits()
+    }
+}
 
 /// One CPU's Global Descriptor Table. Each CPU has its own, so the per-thread entries
 /// (TLS) can be rewritten at a context switch.
@@ -84,6 +154,9 @@ impl Gdt {
         t[(USER32_CS >> 3) as usize] = DescriptorFlags::USER_CODE32.bits();
         t[(USER_DS >> 3) as usize] = DescriptorFlags::USER_DATA.bits();
         t[(USER_CS >> 3) as usize] = DescriptorFlags::USER_CODE64.bits();
+        // wave13 GFW: FreeBSD's user data and 64-bit user code
+        t[(FBSD_UDATA >> 3) as usize] = DescriptorFlags::USER_DATA.bits();
+        t[(FBSD_UCODE >> 3) as usize] = DescriptorFlags::USER_CODE64.bits();
         match Descriptor::tss_segment(tss) {
             Descriptor::SystemSegment(low, high) => {
                 t[(TSS_SEL >> 3) as usize] = low;
@@ -116,7 +189,7 @@ pub struct Selectors {
     pub user_code_selector: SegmentSelector,
     /// Ring 3 32-bit user code segment selector (`0x23`, RPL 3).
     pub user32_code_selector: SegmentSelector,
-    /// 16-byte 64-bit Task State Segment descriptor selector (`0x40`).
+    /// 16-byte 64-bit Task State Segment descriptor selector (`0x80`).
     pub tss_selector: SegmentSelector,
 }
 
@@ -143,6 +216,10 @@ static mut BSP_GDT: Gdt = Gdt([0; GDT_LEN]);
 /// Fills `gdt` for CPU `cpu` with the TSS `tss`, records it in [`CPU_GDT`] and loads it.
 fn install(cpu: usize, gdt: &'static mut Gdt, tss: &'static TaskStateSegment) {
     *gdt = Gdt::new(tss);
+    // wave13 GFW: entry 15 (0x78) holds the CPU's index in its limit, read with `lsl` by
+    // the paranoid entries (arch::idt) without trusting GS; DPL 0 data, never loadable by
+    // programs
+    gdt.0[CPU_INDEX_ENTRY] = (cpu as u64 & 0xffff) | 0x93 << 40;
     CPU_GDT[cpu].store(gdt as *mut Gdt, core::sync::atomic::Ordering::Release);
     unsafe { gdt.load() };
     reload_segments(&SELECTORS);
@@ -157,6 +234,8 @@ pub fn init() {
         let stack_start = VirtAddr::from_ptr(&raw const DOUBLE_FAULT_STACK);
         let stack_end = stack_start + STACK_SIZE as u64;
         TSS.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = stack_end;
+        // wave13 GFW: NMI, #DB, #MC
+        set_ist_stacks(0, &mut *core::ptr::addr_of_mut!(TSS), core::ptr::addr_of_mut!(BSP_IST_STACKS) as *mut u8);
 
         let priv_stack_start = VirtAddr::from_ptr(&raw const PRIVILEGE_STACK);
         let priv_stack_end = priv_stack_start + STACK_SIZE as u64;
@@ -232,6 +311,9 @@ pub fn load_for_ap(cpu: usize) {
     let ps: &'static mut [u8] = alloc::vec![0u8; STACK_SIZE].leak();
     tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = VirtAddr::from_ptr(df.as_ptr()) + STACK_SIZE as u64;
     tss.privilege_stack_table[0] = VirtAddr::from_ptr(ps.as_ptr()) + STACK_SIZE as u64;
+    // wave13 GFW: NMI, #DB, #MC stacks of its own (before its IDT, which names them, is loaded)
+    let ist: &'static mut [u8] = alloc::vec![0u8; 3 * STACK_SIZE].leak();
+    set_ist_stacks(cpu, tss, ist.as_mut_ptr());
     AP_TSS[cpu].store(tss as *mut TaskStateSegment, core::sync::atomic::Ordering::Release);
     let gdt: &'static mut Gdt = alloc::boxed::Box::leak(alloc::boxed::Box::new(Gdt([0; GDT_LEN])));
     install(cpu, gdt, unsafe { &*(tss as *const TaskStateSegment) });

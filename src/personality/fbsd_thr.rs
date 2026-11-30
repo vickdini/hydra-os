@@ -50,7 +50,7 @@ pub fn getcontext(f: &SyscallFrame, ucp: u64) -> Result<i64, i64> {
         rflags: f.rflags & !1,
         rsp: f.rsp,
     };
-    let mut mc = super::freebsd::mcontext_of(&regs, crate::arch::gdt::USER_CS as u64, on_alt);
+    let mut mc = super::freebsd::mcontext_of(&regs, crate::arch::gdt::FBSD_UCODE as u64, on_alt); // wave13 GFW
     mc.gprs[MC_RAX] = 0;
     mc.gprs[MC_RDX] = 0;
     let fpu = crate::arch::syscall::SYSCALL_FPU.load(core::sync::atomic::Ordering::Acquire);
@@ -72,7 +72,7 @@ pub fn setcontext(ucp: u64) -> i64 {
     let fpu = crate::arch::syscall::SYSCALL_FPU.load(core::sync::atomic::Ordering::Acquire);
     // SAFETY: the FPU state saved at this system call's entry (kept when the context has none)
     let cur = if fpu.is_null() { None } else { Some(unsafe { &*fpu }) };
-    super::freebsd::set_context(ucp, cur)
+    super::freebsd::set_context(ucp, cur, false)
 }
 
 /// `sizeof(struct thr_param)`.

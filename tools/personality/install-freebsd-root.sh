@@ -170,6 +170,11 @@ if [ "$U" = 0 ]; then
         find "$R" -xdev \( -path "$R/tmp" -o -path "$R/var/tmp" \) -prune -o -type f -perm /6000 -exec chmod ug-s {} + 2>/dev/null
         exit $rc ;;
     esac
+    # wave13 GFW: FreeBSD's Wine keeps a prefix of its own (never the Linux Wine's ~/.wine);
+    # set for Wine's own programs only
+    case "${1##*/}" in
+    wine*) [ -n "${WINEPREFIX-}" ] || { WINEPREFIX=${HOME:-/root}/.wine-freebsd; export WINEPREFIX; } ;;
+    esac
     exec chroot "$R" "$@"
 fi
 if [ ! -x /usr/bin/bwrap ]; then
@@ -178,6 +183,8 @@ if [ ! -x /usr/bin/bwrap ]; then
 fi
 G=$(id -g)
 KEEP="WAYLAND_DISPLAY DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP QT_QPA_PLATFORM QT_SCALE_FACTOR QT_DEBUG_PLUGINS QT_LOGGING_RULES LIBGL_ALWAYS_SOFTWARE GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE EGL_PLATFORM EGL_LOG_LEVEL LIBGL_DEBUG WAYLAND_DEBUG LANG LC_ALL TERM COLORTERM"
+# wave13 GFW: Wine's own variables (WINEPREFIX is handled below)
+KEEP="$KEEP WINEDEBUG WINEDLLOVERRIDES WINEARCH WINEESYNC WINEFSYNC WINE_LARGE_ADDRESS_AWARE"
 # The program's environment (in front of the program, as env(1) arguments)
 for v in $KEEP; do
     eval "x=\${$v-}"
@@ -203,6 +210,18 @@ case "$H" in
 *) H=/tmp ;;
 esac
 case "$H" in *[!A-Za-z0-9/._\ -]*) echo "freebsd: unexpected characters in the home directory's path" >&2; exit 126 ;; esac
+# wave13 GFW: FreeBSD's Wine keeps a prefix of its own, $HOME/.wine-freebsd, so it never
+# shares the Linux Wine's ~/.wine (the home is the same one); a WINEPREFIX the caller set is
+# kept. Without the caller's own home (H=/tmp: the FreeBSD root's shared /tmp) the prefix is
+# in the caller's session directory, or not set at all (Wine then refuses or uses ~/.wine of
+# the /tmp home, which it checks belongs to the caller)
+if [ -n "${WINEPREFIX-}" ]; then
+    set -- "WINEPREFIX=$WINEPREFIX" "$@"
+elif [ -n "$BH" ]; then
+    set -- "WINEPREFIX=${H%/}/.wine-freebsd" "$@"
+elif [ -n "$BRUN" ]; then
+    set -- "WINEPREFIX=$RUN/wine-freebsd" "$@"
+fi
 # bubblewrap's arguments, as a list (built back to front in front of the program)
 set -- /usr/bin/env -i "HOME=$H" "USER=$N" "LOGNAME=$N" "PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin" "$@"
 set -- --chdir / --die-with-parent -- "$@"
@@ -213,5 +232,81 @@ exec /usr/bin/bwrap --unshare-user --uid "$U" --gid "$G" --dev-bind "$R" / "$@"
 EOF
 sed -i "s#@TARGET@#$TARGET#g" /usr/local/bin/freebsd
 chmod 755 /usr/local/bin/freebsd
+# wave13 GFW begin: FreeBSD's Wine next to the Linux Wine. The Linux Wine stays the default
+# for .exe files; "Wine (FreeBSD)" is a second "Open with" entry. Menu entries and file
+# associations FreeBSD's Wine writes into the (shared) home say
+# `env "WINEPREFIX=$HOME/.wine-freebsd" wine ...`: a `wine` on the Ubuntu side sends a
+# FreeBSD prefix to FreeBSD's Wine (through the launcher) and everything else to the Linux Wine
+# unchanged, so neither Wine ever opens the other's prefix.
+# The Linux Wine the dispatcher hands everything else to: what /usr/local/bin/wine pointed to
+# (Hydra's Wine is /opt/wine/bin/wine with a link there), the one recorded by an earlier run,
+# or /usr/bin/wine
+# (the path is written single-quoted: any character but a NUL is kept as it is)
+shquote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+LW=""
+if [ -e /usr/local/bin/wine ] && grep -q "wave13 GFW" /usr/local/bin/wine 2>/dev/null; then
+    LW=$(sed -n "s/^LINUX_WINE='\(.*\)'\$/\1/p" /usr/local/bin/wine | head -1 | sed "s/'\\\\''/'/g")
+elif [ -L /usr/local/bin/wine ]; then
+    LW=$(readlink -f /usr/local/bin/wine)
+elif [ ! -e /usr/local/bin/wine ] && [ -x /usr/bin/wine ]; then
+    LW=/usr/bin/wine
+fi
+case "$LW" in /*) ;; *) LW="" ;; esac
+if [ -n "$LW" ] && [ -x "$LW" ]; then
+    rm -f /usr/local/bin/wine.new
+    {
+    cat <<'WINE_EOF'
+#!/bin/sh
+# wave13 GFW (installed by Hydra's install-freebsd-root.sh): `wine` on the Ubuntu side. A
+# prefix of FreeBSD's Wine (WINEPREFIX ending in /.wine-freebsd: the menu entries FreeBSD's
+# Wine writes name it) goes to FreeBSD's Wine through the freebsd launcher; everything else
+# goes to the Linux Wine (LINUX_WINE) as before.
+WINE_EOF
+    printf 'LINUX_WINE=%s\n' "$(shquote "$LW")"
+    cat <<'WINE_EOF'
+case "${WINEPREFIX%/}" in
+*/.wine-freebsd) exec /usr/local/bin/freebsd wine "$@" ;;
+esac
+exec "$LINUX_WINE" "$@"
+WINE_EOF
+    } > /usr/local/bin/wine.new
+    chmod 755 /usr/local/bin/wine.new
+    mv -f /usr/local/bin/wine.new /usr/local/bin/wine
+    echo "wine dispatcher: /usr/local/bin/wine (Linux Wine '$LW')"
+else
+    echo "wine dispatcher: not installed (no Linux Wine found next to /usr/local/bin/wine)"
+fi
+if [ -d /usr/share/applications ]; then
+    cat > /usr/share/applications/wine-freebsd.desktop <<'DESKTOP_EOF'
+[Desktop Entry]
+Type=Application
+Name=Wine (FreeBSD)
+Comment=Run a Windows program with FreeBSD's Wine (prefix ~/.wine-freebsd)
+Exec=freebsd wine start /unix %f
+MimeType=application/x-ms-dos-executable;application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-msi;application/x-ms-shortcut;
+NoDisplay=true
+Terminal=false
+StartupNotify=true
+Icon=wine
+InitialPreference=0
+DESKTOP_EOF
+    command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/share/applications 2>/dev/null
+    # The Linux Wine stays the default for these files: mimeinfo.cache lists the entries by
+    # name and wine-freebsd.desktop sorts before wine.desktop, so xdg-open would pick it.
+    # A system default (only where none is set yet) keeps Hydra's wine.desktop first.
+    if [ -f /usr/share/applications/wine.desktop ]; then
+        M=/etc/xdg/mimeapps.list
+        mkdir -p /etc/xdg
+        for t in application/x-ms-dos-executable application/x-msdownload application/vnd.microsoft.portable-executable application/x-msi application/x-ms-shortcut; do
+            # (set already in the [Default Applications] section: left as it is)
+            [ -f "$M" ] && awk -v t="$t=" '/^\[/ { s = ($0 == "[Default Applications]") } s && index($0, t) == 1 { f = 1 } END { exit !f }' "$M" && continue
+            # (a last line without its newline gets one first)
+            [ -s "$M" ] && [ -n "$(tail -c 1 "$M")" ] && printf '\n' >> "$M"
+            grep -q '^\[Default Applications\]' "$M" 2>/dev/null || printf '[Default Applications]\n' >> "$M"
+            sed -i "/^\[Default Applications\]\$/a $t=wine.desktop" "$M"
+        done
+    fi
+fi
+# wave13 GFW end
 echo "FreeBSD root: $TARGET; wrapper /usr/local/bin/freebsd"
 echo FREEBSD-ROOT-OK

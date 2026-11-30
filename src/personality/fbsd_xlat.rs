@@ -680,8 +680,12 @@ pub const FPOWNED_NONE: u64 = 0x20000;
 pub const FPOWNED_FPU: u64 = 0x20001;
 /// `mc_ownedfp`: `_MC_FPOWNED_PCB`.
 pub const FPOWNED_PCB: u64 = 0x20002;
+/// `mc_flags`: `_MC_HASSEGS` (`mc_ds`/`mc_es`/`mc_fs`/`mc_gs` valid; wave13 GFW).
+pub const MC_HASSEGS: u32 = 0x1;
 /// `mc_flags`: `_MC_HASBASES` (`mc_fsbase`/`mc_gsbase` valid).
 pub const MC_HASBASES: u32 = 0x2;
+/// `mc_flags`: every bit FreeBSD knows (`_MC_FLAG_MASK`: with `_MC_HASFPXSTATE` 0x4).
+pub const MC_FLAG_MASK: u32 = 0xF;
 /// `mc_flags`: `_MC_HASTLSBASE` (`mc_tlsbase` valid).
 pub const MC_HASTLSBASE: u32 = 0x8;
 
@@ -703,10 +707,26 @@ pub struct Mcontext {
     pub rsp: u64,
     /// `mc_ss`.
     pub ss: u64,
-    /// `mc_fsbase` (with `_MC_HASBASES`) and `mc_tlsbase` (with `_MC_HASTLSBASE`).
+    /// `mc_fsbase` (with `_MC_HASBASES`): the FS base the code had (wave13 GFW: the live
+    /// one; before, the TLS base, which [`Mcontext::tlsbase`] holds now).
     pub fsbase: u64,
     /// `mc_flags`.
     pub flags: u32,
+    // wave13 GFW begin: the segment state FreeBSD keeps in a context (its Wine reads and
+    // writes `mc_cs`, `mc_fs` and the bases of 32-bit code's contexts)
+    /// `mc_gsbase` (with `_MC_HASBASES`).
+    pub gsbase: u64,
+    /// `mc_tlsbase` (with `_MC_HASTLSBASE`; 0: written as `mc_fsbase`).
+    pub tlsbase: u64,
+    /// `mc_ds`, `mc_es`, `mc_fs`, `mc_gs` (with `_MC_HASSEGS`).
+    pub ds: u16,
+    /// See [`Mcontext::ds`].
+    pub es: u16,
+    /// See [`Mcontext::ds`].
+    pub fs: u16,
+    /// See [`Mcontext::ds`].
+    pub gs: u16,
+    // wave13 GFW end
 }
 
 /// wave12 CT: the fault details of an `mcontext_t` (`out`, [`MC_LEN`] bytes, already
@@ -733,7 +753,12 @@ impl Mcontext {
         for (i, v) in self.gprs.iter().enumerate() {
             put(out, 8 + i * 8, *v);
         }
-        out[144..148].copy_from_slice(&(self.flags | MC_HASBASES | MC_HASTLSBASE).to_le_bytes());
+        out[144..148].copy_from_slice(&(self.flags | MC_HASSEGS | MC_HASBASES | MC_HASTLSBASE).to_le_bytes());
+        // wave13 GFW: the selectors (mc_fs 132, mc_gs 134, mc_es 148, mc_ds 150)
+        out[132..134].copy_from_slice(&self.fs.to_le_bytes());
+        out[134..136].copy_from_slice(&self.gs.to_le_bytes());
+        out[148..150].copy_from_slice(&self.es.to_le_bytes());
+        out[150..152].copy_from_slice(&self.ds.to_le_bytes());
         put(out, 160, self.rip);
         put(out, 168, self.cs);
         put(out, 176, self.rflags);
@@ -749,7 +774,8 @@ impl Mcontext {
             None => put(out, 216, FPOWNED_NONE),
         }
         put(out, 736, self.fsbase);
-        put(out, 768, self.fsbase);
+        put(out, 744, self.gsbase); // wave13 GFW
+        put(out, 768, if self.tlsbase != 0 { self.tlsbase } else { self.fsbase });
     }
 
     /// Reads an `mcontext_t` (`b`, at least [`MC_LEN`] bytes): the state and the FXSAVE area
@@ -772,7 +798,12 @@ impl Mcontext {
         m.rflags = get(176);
         m.rsp = get(184);
         m.ss = get(192);
-        m.fsbase = if m.flags & MC_HASTLSBASE != 0 { get(768) } else { get(736) };
+        // wave13 GFW: mc_fsbase and mc_tlsbase apart, mc_gsbase, the selectors
+        m.fsbase = get(736);
+        m.gsbase = get(744);
+        m.tlsbase = if m.flags & MC_HASTLSBASE != 0 { get(768) } else { 0 };
+        let h = |off: usize| u16::from_le_bytes([b[off], b[off + 1]]);
+        (m.fs, m.gs, m.es, m.ds) = (h(132), h(134), h(148), h(150));
         let own = get(216);
         let fpu = if own == FPOWNED_FPU || own == FPOWNED_PCB {
             let mut f = [0u8; 512];
