@@ -1280,10 +1280,16 @@ names a handle made in a known namespace; loopback, timers and links visit every
 VNET jails over an epair; the host to a jail over another epair): 8 MB jail to jail 98-141 MB/s,
 host to jail 95-146 MB/s; `tests/linux/fxnetns_test.c` 16/16 (`unshare -n`: own loopback, a
 veth pair to the first namespace made by netlink): 8 MB over veth 109 MB/s. `fxcap` 60/60,
-`fxjail` 23/23 (all run by `fbsdrun` in the suite). kyua `sys/capsicum`: 2 of 6 pass (the
-googletest `functional` suite skipped by `require.kmods` before the module list was fixed; the
-two `bindat_connectat` failures are lx-ipc's `EADDRNOTAVAIL` where FreeBSD says `EAFNOSUPPORT`
-for an IPv4 address on a Unix socket).
+`fxjail` 23/23 (all run by `fbsdrun` in the suite). FreeBSD's own **capsicum-test**
+(googletest, what kyua's `sys/capsicum` `functional` cases run): **67 of 107 pass** (run directly,
+`scratch/fx_captest.sh`; it ends with an abort in `RenameAt` after the 107 ran); before wave 13
+every case was skipped (no Capsicum). The 40 failures: calls Hydra lacks for FreeBSD (`futimes`,
+`extattr_*_fd`, `fexecve`, `chflags`, SCTP, `profil`), process descriptors' finer points
+(`pdfork`'s time checks, `poll` on a descriptor, `SIGCHLD` rules), `CAP_EVENT` on
+`poll`/`select` (`POLLNVAL`, not checked), `openat` with `O_RESOLVE_BENEATH` outside capability
+mode, ioctl sub-rights. kyua's own `sys/capsicum` area: 2/6 (`ioctls_test`, `bindat_connectat_2`;
+`bindat_connectat_1`/`_3` want `EAFNOSUPPORT` from lx-ipc for an IPv4 address on a Unix socket,
+the two `functional` cases are the capsicum-test runs above, failing as a whole).
 
 **Kill tests:** `lx_net` killed twice 10 s apart while jail B connects to jail A five times a
 second: 369 connections ok, 5 failed (one second); `net_server` twice 10 s apart: 362 ok, 10
