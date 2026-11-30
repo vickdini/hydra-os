@@ -1043,6 +1043,8 @@ extern "C" fn ap_main(cpu: u64) -> ! {
     crate::arch::pat::init_ap(); // wave11 GG: the boot processor's memory types
     crate::arch::gdt::load_for_ap(cpu);
     crate::arch::idt::load_on_this_cpu();
+    // wave13 GFW: its NMI IST stack and the paranoid entry, checked once (as on the boot processor)
+    crate::kprintln!("[idt] CPU {}: NMI on its IST stack, paranoid entry check: {}", cpu, if crate::arch::idt::paranoid_selftest() { "ok" } else { "FAILED" });
     // From here on it serves TLB flush requests (from its wait loops, then interrupts)
     LIVE[cpu].store(true, Ordering::Release);
     crate::arch::syscall::init();

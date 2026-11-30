@@ -1295,7 +1295,7 @@ the QEMU monitor, on 2 CPUs at once: FreeBSD `fbsdwine gsloop` (kernel-half GS b
 `fbsdwine rsploop` and Linux `fsgsprobe rsploop` (RSP at 0xffff800000100000 just before
 `syscall`: 15 million and 390 million calls) and Linux `fsgsprobe dbloop` (a ptrace DR0/DR7
 read/write watchpoint: #DB from user mode, SIGTRAP, and from the kernel's copy in `write`): all
-finished, 298 NMI dumps, no fault in the kernel.
+finished, 298 NMI dumps, no fault in the kernel. QEMU's `nmi` goes to CPU 0 only: a second run sent them to both CPUs (QMP `human-monitor-command` with `cpu-index` 0 and 1, 100 each, the same four loops): all finished, CPU 1's dumps show where it was. Each application processor runs the boot check too (`[idt] CPU 1: NMI on its IST stack, paranoid entry check: ok`). A 4-CPU KDE session was not possible here: the test-VM gatekeeper (`/usr/local/bin/qemu-system-x86_64` in the QEMU root) caps test VMs at 2 CPUs; the KDE session on 2 CPUs took two NMI task dumps with the desktop running.
 
 **Where the LDT copy lands** (QEMU pc, 4 GiB, slot 2 free): the WoW64 process running
 `fwhello32` had exactly one mapping in 2-4 GiB, `bfff0000-c0000000 rw-p` (64 KiB at the top of
