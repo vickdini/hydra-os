@@ -1215,8 +1215,15 @@ vs 9,481/7,590 (a first version that rewrote the pty records on every call cost 
   `kern.features.security_capabilities`/`security_capability_mode` are 1; `kld_isloaded`
   (kyua's `require.kmods`) finds `mqueuefs` and the SysV modules (`kldnext`/`kldstat`/
   `kldfirstmod`/`modfnext`/`modstat`/`modfind`).
-- **Not checked yet:** `CAP_EVENT` on the descriptors given to `poll`/`select`/`kevent`, the
-  address inside `sendmsg`, a symbolic link swapped between the gate's walk and the call.
+- **Not checked yet:** `CAP_EVENT` on the descriptors given to `poll`/`select`/`kevent`, a
+  symbolic link swapped between the gate's walk and the call.
+- **After the pre-merge review:** capability mode is a flag of the descriptor table (no
+  process-table lock in the gate; a table without limits costs one look); `execve` of a
+  non-FreeBSD program is refused in capability mode; `sendmsg` with an address is `ECAPMODE`
+  (or needs `CAP_CONNECT`); the beneath walk fails closed (only `ENOENT`/`ENOTDIR` let the call
+  go on); reopening `/dev/fd/N` or `/proc/self/fd/N` keeps N's limits and may not ask for more;
+  the last close of a process descriptor on any path (`close`, `dup2`, `close_range`, exit)
+  kills the process, only when it is still the pidfd of the closer's child.
 - **Base programs:** `cat`, `wc`, `ping` (capsicum_helpers, casper) run unchanged.
 
 **Jails** (`src/personality/fbsd_jail.rs`, pure `fbsd_jail_rules.rs`): a kernel table of jails
@@ -1241,9 +1248,17 @@ namespace code owns). A jail is:
   `jid`, `name`, `lastjid`; value lengths written back), `jail_remove` (`SIGKILL` to the jail's
   processes; jails below it go too); a jail without `persist` goes when its last process does.
   `security.jail.jailed` and `security.jail.vnet` answer per caller (LXP_NS_GET `a[13]`).
+- **After the pre-merge review:** the bound also drops `CAP_DAC_READ_SEARCH`
+  (`open_by_handle_at` names any inode) and `CAP_SYS_CHROOT` (a chroot inside the jail is the
+  classic escape; Hydra has no `fd_jdir`); every process lookup (`ptrace`, `process_vm_*`,
+  `pidfd_getfd`, `kill` (`ESRCH`), priorities, scheduling, limits, lx-proc's pid lookups,
+  kqueue's `EVFILT_PROC`) treats a process outside the caller's jail as absent; the bound
+  applies to every thread of the attaching process; a jail's path is an absolute directory
+  checked at `jail_set`; jails inside jails where `children.max` > 0.
 - **Not yet:** jail descriptors (`jail_attach_jd`, `JAIL_*_DESC`), `ip4.addr` limits of a jail
-  without `vnet` (kept and reported), `securelevel`, `enforce_statfs`; another thread of an
-  attaching process keeps its capabilities until it calls `execve`.
+  without `vnet` (kept and reported), `securelevel`, `enforce_statfs`; a directory descriptor
+  opened outside before `jail_attach` still reaches outside (FreeBSD's `fd_jdir`): `jexec`
+  opens none.
 
 **VNET** (decision 46): **one net-server with a TCP/IP stack per network namespace**
 (`net-server/src/netns.rs`), not one net-server per namespace: one connection to the network
@@ -1269,8 +1284,18 @@ names a handle made in a known namespace; loopback, timers and links visit every
   `SIOCSIFNAME`, `SIOCSIFVNET`/`SIOCSIFRVNET` (the kernel puts the jail's namespace where
   FreeBSD has the jail id). FreeBSD's `getifaddrs` (`net.route` sysctl) lists the caller's
   namespace's interfaces. `AF_NETLINK` (38) maps to lx-net's netlink for FreeBSD callers.
-- **Not yet:** a namespace's stack and links are not freed when it dies; `ip netns`'s named
-  namespaces (`IFLA_NET_NS_FD`); IPv6 on links; the kernel's own interface ioctls
+- **After the pre-merge review:** the kernel tells lx-net (`LX_NOTE_NETNS`) when a network
+  namespace has no process and no jail left, and net-server drops its stack (its links go back
+  to the first namespace); at most `NETS_MAX_STACKS` (256) stacks, 32 link ends per namespace;
+  the background and readiness rounds visit only stacks with work. With 255 parked stacks
+  (each with one socket), a UDP round trip in the first namespace went from 164 to 339 µs: the
+  same rise as 300 sockets in one namespace before the change (151 to 463 µs), lx-net's and
+  net-server's per-socket costs, not the stacks. lx-net's journal compacts itself, refuses a
+  change when full, resumes a broken replay; it lives in lx-net's memory: an lx-net restart
+  followed by a net-server restart loses the virtual links.
+- **Not yet:** `ip netns`'s named
+  namespaces (`IFLA_NET_NS_FD`); IPv6 on links; DHCP and DNS lookups are the first namespace's;
+  the kernel's own interface ioctls
   (`SIOCGIFCONF` and friends, `src/compat/linux/rtnetlink.rs`) and `/proc/net/dev|route` still
   show only the first namespace's card or, in another namespace, only `lo`; net-server keeps no
   state across its restarts (links and every namespace's sockets are lost, as the first
