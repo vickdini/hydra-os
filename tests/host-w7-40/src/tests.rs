@@ -157,7 +157,7 @@ fn split_who_and_check_len() {
 #[test]
 fn info_structs_have_stable_layouts() {
     assert_eq!(core::mem::size_of::<LxMapEntry>(), 32);
-    assert_eq!(core::mem::size_of::<LxTaskInfo>(), 18 * 8 + 6 * 4 + 8 + 8 + LX_INFO_NS * 8 + 16);
+    assert_eq!(core::mem::size_of::<LxTaskInfo>(), 18 * 8 + 6 * 4 + 8 + 8 + LX_INFO_NS * 8 + 16 + 8); // (wave13 GFX: + jail, pad)
     assert_eq!(core::mem::size_of::<LxSysInfo>(), 8 * (2 + 3 * LX_INFO_CPUS + 3 + 11));
 }
 

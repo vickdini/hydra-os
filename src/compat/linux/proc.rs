@@ -1314,6 +1314,10 @@ impl Caller {
     /// with `CAP_KILL`; and, with `SIGCONT`, any process of its session. Signal 0 is
     /// checked too.
     fn may_signal(&self, target: u64, sig: u32) -> bool {
+        // wave13 GFX: a jailed process signals only the processes it sees
+        if !crate::personality::fbsd_jail::sees(self.tgid, target) {
+            return false;
+        }
         if target == self.tgid || self.cap_kill {
             return true;
         }

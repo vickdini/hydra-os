@@ -685,6 +685,12 @@ pub mod personality {
         pub fn on_exec(_pid: u64) {}
     pub fn on_close(_fd: usize, _id: usize) {}
     }
+    /// *stub* wave13 GFX: jails (none on the host).
+    pub mod fbsd_jail {
+        pub fn sees(_caller: u64, _pid: u64) -> bool {
+            true
+        }
+    }
     /// *stub* A frame builder of another personality.
     pub type FrameFn = fn(&mut crate::compat::linux::proc_real::UserRegs, &crate::arch::idt::FpuState, u32, &crate::compat::linux::proc_real::SigAction, u64, u16) -> bool;
     /// *stub* Host tasks are Linux tasks: Linux's frame.

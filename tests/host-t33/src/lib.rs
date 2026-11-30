@@ -363,6 +363,11 @@ pub mod lx {
         pub fn take_approval(_tid: u64, _nr: u64) -> bool {
             false
         }
+        /// *stub* wave13 GFX: fresh namespace ids.
+        pub fn ns_new_id() -> u64 {
+            static N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(4026532200);
+            N.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+        }
         /// *stub* wave13 FC: no subreapers on the host.
         pub struct ProcAttrs {
             pub subreaper: bool,

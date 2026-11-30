@@ -130,7 +130,7 @@ fn run(client: u64, tgid: u64, sub: u64, x: &mut LxProcIo) -> i64 {
         LXP_ATTR_SET => attr_set(thread(a[0]), a, &x.b),
         LXP_NS_GET => {
             let Some(f) = crate::compat::linux::ns::ns_facts(process(a[0]), tgid) else { return ESRCH };
-            x.a[..13].copy_from_slice(&f);
+            x.a[..14].copy_from_slice(&f); // (wave13 GFX: a[13] the jail)
             0
         }
         LXP_NS_FD => {
@@ -257,8 +257,8 @@ fn attr_set(tid: u64, a: [u64; 16], b: &[u8; 256]) -> i64 {
         LXP_ATTR_NNP => on_task(&mut |t| t.seccomp.no_new_privs = true),
         LXP_ATTR_CAPS => {
             let r = on_task(&mut |t| {
-                t.caps.effective = a[2];
-                t.caps.permitted = a[3];
+                t.caps.effective = a[2] & t.caps.bound; // wave13 GFX: a jail's bound
+                t.caps.permitted = a[3] & t.caps.bound;
             });
             crate::compat::linux::ident_changed();
             r

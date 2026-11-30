@@ -100,7 +100,7 @@ mod glue {
             return out_bytes(x.buf, x.cap, b"/init.scope");
         }
         if per_process(what) {
-            if pid > u32::MAX as u64 || is_service(pid) != Some(false) || !visible(pid, c.init, x.pid) {
+            if pid > u32::MAX as u64 || is_service(pid) != Some(false) || !visible(pid, c.init, x.pid) || !crate::personality::fbsd_jail::sees(c.tgid, pid) {
                 return ESRCH;
             }
             // (`exe` and `root` stay readable by everyone, as the kernel's copy had them:
@@ -209,6 +209,8 @@ mod glue {
             }
             LX_PX_PIDS => {
                 // (the processes of the caller's PID namespace, zombies too, by its IDs)
+                // wave13 GFX: a jailed caller lists its jail's processes (and those below)
+                let jails = crate::personality::fbsd_jail::view_of(c.tgid);
                 let mut list: Vec<u64> = {
                     let procs = lx::proc::PROCS.lock();
                     procs
@@ -217,6 +219,7 @@ mod glue {
                             None => true,
                             Some(i) => p.pid == i || p.ns.pid_inits.contains(&i),
                         })
+                        .filter(|p| jails.as_ref().map_or(true, |v| v.contains(&p.ns.jail)))
                         .map(|p| to_caller(p.pid, c.init))
                         .collect()
                 };
@@ -251,7 +254,7 @@ mod glue {
                     LX_PX_T_BOOTID => lx::fs::uuid_text(true),
                     LX_PX_T_UUID => lx::fs::uuid_text(false),
                     LX_PX_T_MOUNTINFO | LX_PX_T_MOUNTS => {
-                        if pid > u32::MAX as u64 || is_service(pid) != Some(false) || !visible(pid, c.init, x.pid) {
+                        if pid > u32::MAX as u64 || is_service(pid) != Some(false) || !visible(pid, c.init, x.pid) || !crate::personality::fbsd_jail::sees(c.tgid, pid) {
                             return ESRCH;
                         }
                         if x.arg == LX_PX_T_MOUNTINFO {

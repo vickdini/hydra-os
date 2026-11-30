@@ -287,6 +287,13 @@ pub fn uts_set_of(pid: u64, domain: bool, value: alloc::string::String) {
 }
 // wave10 G7b-1 end
 
+// wave13 GFX begin: a FreeBSD jail's UTS namespace takes the jail's names
+/// Sets UTS namespace `id`'s host and domain names.
+pub fn uts_set(id: u64, host: alloc::string::String, domain: alloc::string::String) {
+    UTS.lock().insert(id, (host, domain));
+}
+// wave13 GFX end
+
 /// A new UTS namespace `to` starts with the names of `from`.
 pub fn uts_copy(from: u64, to: u64) {
     let mut t = UTS.lock();

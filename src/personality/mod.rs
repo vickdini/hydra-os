@@ -44,6 +44,8 @@ pub mod fbsd_calls;
 // wave13 GFX begin: Capsicum and jails (handlers 270..=299)
 pub mod fbsd_cap;
 pub mod fbsd_cap_rules;
+pub mod fbsd_jail;
+pub mod fbsd_jail_rules;
 // wave13 GFX end
 // wave12 CT begin: calls added after the kyua numbers (12-C)
 pub mod fbsd_ct;

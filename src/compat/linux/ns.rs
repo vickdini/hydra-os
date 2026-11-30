@@ -760,7 +760,7 @@ pub fn ns_fd_target(fds: &crate::fs::FdTable, fd: u64, nstype: u64) -> Result<(u
 /// cgroup), its user namespace's owner (0: the initial one), bit 0 "its user namespace lies
 /// within the caller's" | bit 1 "it is the caller's", its PID namespace against the
 /// caller's (0 the same, 1 below, 2 neither), its live threads, `setgroups` denied.
-pub fn ns_facts(target: u64, caller: u64) -> Option<[u64; 13]> {
+pub fn ns_facts(target: u64, caller: u64) -> Option<[u64; 14]> {
     let theirs = ns_of(target)?;
     let mine = ns_of(caller).unwrap_or_default();
     let ids = mech::NsIds::of(&theirs);
@@ -792,6 +792,7 @@ pub fn ns_facts(target: u64, caller: u64) -> Option<[u64; 13]> {
         pid_rel,
         super::proc::thread_ids_of(target).len() as u64,
         deny as u64,
+        theirs.jail as u64, // wave13 GFX: its FreeBSD jail (0: none)
     ])
 }
 // wave10 G7b-1 end

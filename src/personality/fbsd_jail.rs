@@ -1,0 +1,339 @@
+//! # FreeBSD jails (wave 13, Group FX): the kernel glue
+//!
+//! `jail_set`, `jail_get`, `jail_attach`, `jail_remove` for FreeBSD programs (`jail(8)`,
+//! `jexec`, `jls`, `ps -J`), on Hydra's namespaces (decision 46; design
+//! `docs/personality-design.md` 4.13). The table and the parameter rules are pure
+//! ([`super::fbsd_jail_rules`]); this file reads the callers' `iovec`s and moves processes.
+//!
+//! **Why in the kernel:** attaching changes the caller's namespaces, root and capability
+//! bound, which the kernel's namespace code owns (under the process table's lock); the
+//! parameters' types (`security.jail.param.*`) and `security.jail.jailed` are answered by
+//! lx-proc's `sysctl` tree (the jailed flag from `LXP_NS_GET`'s `a[13]`).
+//!
+//! A jail is:
+//! - **its own root**: `jail_attach` runs `chroot(path)` and `chdir("/")` as the caller (the
+//!   path as the caller's root sees it);
+//! - **its own process view**: a jailed process sees only the processes of its jail and the
+//!   jails below it ([`sees`], used by `lx::info`/`lx::procx` and the signal check), so `ps`
+//!   inside shows only the jail; process ids are not renumbered (as on FreeBSD);
+//! - **its own host and domain names** (a UTS namespace) and **SysV IPC** (an IPC namespace);
+//! - with `vnet`, **its own network stack** (a network namespace: net-server's stack instance);
+//! - **limits on its root**: the capability bound of [`super::fbsd_jail_rules::jailed_bound`]
+//!   (no mount, no module or raw I/O, no clock, no raw sockets without `allow.raw_sockets`, no
+//!   interface changes without `vnet`, no `sysctl` writes or `sethostname`, which need
+//!   `CAP_SYS_ADMIN`), kept across `execve` and id changes ([`crate::task::tcb::Caps::bound`]).
+//!
+//! Not yet: jail descriptors (`jail_attach_jd`, `JAIL_*_DESC`), `ip4.addr` limits of a jail
+//! without `vnet` (kept and reported only), `securelevel`, `enforce_statfs` (kept), another
+//! thread of an attaching process keeps its capabilities until it calls `execve`.
+
+use super::fbsd_jail_rules::{self as r, Param, Table};
+use super::Ret;
+use crate::arch::syscall::SyscallFrame;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+const EINVAL: i64 = -22;
+const EFAULT: i64 = -14;
+const EPERM: i64 = -1;
+const ENOENT: i64 = -2;
+
+/// Set once a jail exists: until then [`sees`] costs one relaxed load.
+pub static USED: AtomicBool = AtomicBool::new(false);
+
+/// The jails.
+static TABLE: spin::Mutex<Table> = spin::Mutex::new(Table { jails: alloc::collections::BTreeMap::new(), last: 0 });
+
+/// Handler id: `jail_set`.
+pub const L_JAIL_SET: u16 = 280;
+/// Handler id: `jail_get`.
+pub const L_JAIL_GET: u16 = 281;
+/// Handler id: `jail_attach`.
+pub const L_JAIL_ATTACH: u16 = 282;
+/// Handler id: `jail_remove`.
+pub const L_JAIL_REMOVE: u16 = 283;
+/// Handler id: `modfind` (kyua's `require.kmods`: the modules Hydra has built in).
+pub const L_MODFIND: u16 = 284;
+
+/// This group's jail rows of the FreeBSD table (they replace FK's stubs).
+pub const ROWS: [(u16, u32); 5] = [
+    (507, super::local(L_JAIL_SET, 0)),
+    (506, super::local(L_JAIL_GET, 0)),
+    (436, super::local(L_JAIL_ATTACH, 0)),
+    (508, super::local(L_JAIL_REMOVE, 0)),
+    (303, super::local(L_MODFIND, 0)),
+];
+
+/// The modules `modfind` finds (built into Hydra's services): FreeBSD names.
+const MODULES: &[&str] = &["mqueuefs", "sysvmsg", "sysvsem", "sysvshm", "tmpfs", "zfs", "nullfs", "fusefs", "if_epair", "if_bridge"];
+
+fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> R {
+    x86_64::instructions::interrupts::without_interrupts(|| f(&mut TABLE.lock()))
+}
+
+/// The jail of process `pid` (0: none).
+pub fn jail_of(pid: u64) -> u32 {
+    crate::compat::linux::proc::PROCS.lock().get(&pid).map_or(0, |p| p.ns.jail)
+}
+
+/// Live processes of jail `jid`.
+fn members(jid: u32) -> usize {
+    crate::compat::linux::proc::PROCS.lock().values().filter(|p| !p.zombie && p.ns.jail == jid).count()
+}
+
+/// Whether a process of jail `caller_jail` sees a process of jail `target_jail`.
+pub fn jail_sees(caller_jail: u32, target_jail: u32) -> bool {
+    caller_jail == 0 || with_table(|t| t.within(target_jail, caller_jail))
+}
+
+/// Whether process `caller` (a process id) sees process `pid` (the jail rule of `ps`,
+/// `/proc`, `kill`). One relaxed load while no jail exists.
+pub fn sees(caller: u64, pid: u64) -> bool {
+    if !USED.load(Ordering::Relaxed) || caller == pid {
+        return true;
+    }
+    let (cj, tj) = {
+        let procs = crate::compat::linux::proc::PROCS.lock();
+        (procs.get(&caller).map_or(0, |p| p.ns.jail), procs.get(&pid).map_or(0, |p| p.ns.jail))
+    };
+    jail_sees(cj, tj)
+}
+
+/// The jails whose processes process `caller` sees (`None`: every process; it is not
+/// jailed), for listings made with the process table locked.
+pub fn view_of(caller: u64) -> Option<Vec<u32>> {
+    if !USED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let me = jail_of(caller);
+    if me == 0 {
+        return None;
+    }
+    Some(with_table(|t| t.jails.keys().copied().filter(|&k| t.within(k, me)).collect()))
+}
+
+/// The caller may manage jails: root with `CAP_SYS_ADMIN` outside a user namespace.
+fn may_admin() -> bool {
+    crate::task::with_current_task_mut(|t| t.caps.has(1 << 21)).unwrap_or(false)
+}
+
+/// The `iovec` pairs of a `jail_set`/`jail_get`: each parameter and where its value lives
+/// (`(base, len)` of the value's iovec).
+fn read_iov(iov: u64, niov: u64) -> Result<(Vec<Param>, Vec<(u64, u64)>), i64> {
+    if niov % 2 != 0 || niov > 1024 {
+        return Err(EINVAL);
+    }
+    if niov == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let raw = crate::compat::linux::vfs::copy_in(iov, niov as usize * 16).map_err(|_| EFAULT)?;
+    let w = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+    let mut params = Vec::with_capacity(niov as usize / 2);
+    let mut where_ = Vec::with_capacity(niov as usize / 2);
+    for k in 0..niov as usize / 2 {
+        let (nb, nl, vb, vl) = (w(k * 4), w(k * 4 + 1), w(k * 4 + 2), w(k * 4 + 3));
+        if nb == 0 || nl == 0 || nl > 1024 || vl > 65536 {
+            return Err(EINVAL);
+        }
+        let name = crate::compat::linux::vfs::copy_in(nb, nl as usize).map_err(|_| EFAULT)?;
+        let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        let name = String::from_utf8_lossy(&name[..end]).into_owned();
+        // (errmsg's and jail_get's value buffers are written, not read)
+        let value = if vb != 0 && vl > 0 && name != "errmsg" { crate::compat::linux::vfs::copy_in(vb, vl as usize).map_err(|_| EFAULT)? } else { Vec::new() };
+        params.push(Param { name, value });
+        where_.push((vb, vl));
+    }
+    Ok((params, where_))
+}
+
+/// Writes `msg` into the `errmsg` parameter's buffer, if the caller passed one.
+fn put_errmsg(params: &[Param], where_: &[(u64, u64)], msg: &str) {
+    if let Some(i) = params.iter().position(|p| p.name == "errmsg") {
+        let (b, l) = where_[i];
+        if b != 0 && l > 0 {
+            let mut v = msg.as_bytes().to_vec();
+            v.truncate(l as usize - 1);
+            v.push(0);
+            let _ = crate::compat::linux::vfs::copy_out(b, &v);
+        }
+    }
+}
+
+/// Room on the caller's stack below its red zone, for strings handed to Linux calls.
+fn scratch(f: &SyscallFrame, len: usize) -> u64 {
+    (f.rsp.wrapping_sub(512 + len as u64)) & !0xF
+}
+
+/// One of the jail calls.
+pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
+    Ret::of(match id {
+        L_JAIL_SET => jail_set(f, a[0], a[1], a[2] as u32),
+        L_JAIL_GET => jail_get(a[0], a[1], a[2] as u32),
+        L_JAIL_ATTACH => {
+            if !may_admin() {
+                EPERM
+            } else {
+                attach(f, a[0] as i32 as i64)
+            }
+        }
+        L_JAIL_REMOVE => remove(a[0] as i32 as i64),
+        L_MODFIND => match crate::compat::linux::vfs::user_cstr(a[0]) {
+            Ok(n) => match MODULES.iter().position(|m| m.as_bytes() == n.as_slice()) {
+                Some(i) => 1 + i as i64,
+                None => ENOENT,
+            },
+            Err(e) => e,
+        },
+        _ => -38,
+    })
+}
+
+/// `jail_set(iov, niov, flags)`.
+fn jail_set(f: &mut SyscallFrame, iov: u64, niov: u64, flags: u32) -> i64 {
+    let (params, where_) = match read_iov(iov, niov) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if !may_admin() {
+        put_errmsg(&params, &where_, "not permitted");
+        return EPERM;
+    }
+    let (_, pid) = crate::compat::linux::proc::current_ids();
+    let me = jail_of(pid);
+    let (host, dom) = crate::compat::linux::extra::uts_names();
+    let done = with_table(|t| {
+        t.prune(members);
+        t.set(me, (&host, &dom), &params, flags, crate::lx::proc::ns_new_id)
+    });
+    let done = match done {
+        Ok(d) => d,
+        Err((e, msg)) => {
+            put_errmsg(&params, &where_, &msg);
+            return e;
+        }
+    };
+    USED.store(true, Ordering::Relaxed);
+    if done.names_changed {
+        if let Some((uts, h, d)) = with_table(|t| t.jails.get(&done.jid).map(|j| (j.uts, j.host.clone(), j.domain.clone()))) {
+            crate::compat::linux::extra::uts_set(uts, h, d);
+        }
+    }
+    if done.attach {
+        let r = attach(f, done.jid as i64);
+        if r < 0 {
+            return r;
+        }
+    }
+    done.jid as i64
+}
+
+/// `jail_get(iov, niov, flags)`: the values go into the caller's buffers; each value
+/// iovec's length becomes the value's (strings with their NUL).
+fn jail_get(iov: u64, niov: u64, flags: u32) -> i64 {
+    let (params, where_) = match read_iov(iov, niov) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let (_, pid) = crate::compat::linux::proc::current_ids();
+    let me = jail_of(pid);
+    let got = with_table(|t| {
+        t.prune(members);
+        t.get(me, &params, flags)
+    });
+    let (jid, values) = match got {
+        Ok(v) => v,
+        Err((e, msg)) => {
+            put_errmsg(&params, &where_, &msg);
+            return e;
+        }
+    };
+    for (i, v) in values.iter().enumerate() {
+        let Some(v) = v else { continue };
+        let (b, l) = where_[i];
+        let n = v.len().min(l as usize);
+        if b != 0 && n > 0 {
+            let mut out = v[..n].to_vec();
+            // (a string cut short keeps its NUL)
+            if n < v.len() && v.last() == Some(&0) {
+                out[n - 1] = 0;
+            }
+            if crate::compat::linux::vfs::copy_out(b, &out).is_err() {
+                return EFAULT;
+            }
+        }
+        // the value iovec's length: the value's own
+        let len_at = iov + (i as u64 * 2 + 1) * 16 + 8;
+        if crate::compat::linux::vfs::copy_out(len_at, &(if b == 0 { v.len() } else { n } as u64).to_le_bytes()).is_err() {
+            return EFAULT;
+        }
+    }
+    jid as i64
+}
+
+/// `jail_attach(jid)`: the caller enters the jail's root, namespaces and limits.
+fn attach(f: &mut SyscallFrame, jid: i64) -> i64 {
+    if jid <= 0 || jid > u32::MAX as i64 {
+        return EINVAL;
+    }
+    let (_, pid) = crate::compat::linux::proc::current_ids();
+    let me = jail_of(pid);
+    let j = with_table(|t| {
+        t.prune(members);
+        t.jails.get(&(jid as u32)).filter(|j| !j.dying && t.visible(me, j)).cloned()
+    });
+    let Some(j) = j else { return EINVAL };
+    // The root first: a refused chroot leaves the caller where it was
+    let mut p = j.path.as_bytes().to_vec();
+    p.push(0);
+    let s = scratch(f, p.len() + 2);
+    if crate::compat::linux::vfs::copy_out(s, &p).is_err() {
+        return EFAULT;
+    }
+    let r = super::linux_call(161, [s, 0, 0, 0, 0, 0]);
+    if r < 0 {
+        return r;
+    }
+    let _ = crate::compat::linux::vfs::copy_out(s, b"/\0");
+    let _ = super::linux_call(80, [s, 0, 0, 0, 0, 0]);
+    if let Some(proc_) = crate::compat::linux::proc::PROCS.lock().get_mut(&pid) {
+        proc_.ns.jail = j.jid;
+        proc_.ns.uts = j.uts;
+        proc_.ns.ipc = j.ipc;
+        if j.vnet {
+            proc_.ns.net = j.net;
+        }
+    }
+    let bound = r::jailed_bound(&j);
+    crate::task::with_current_task_mut(|t| t.caps.limit_bound(bound));
+    crate::compat::linux::ident_changed();
+    USED.store(true, Ordering::Relaxed);
+    0
+}
+
+/// `jail_remove(jid)`: the jail (and those below it) die; their processes get `SIGKILL`.
+fn remove(jid: i64) -> i64 {
+    if !may_admin() {
+        return EPERM;
+    }
+    if jid <= 0 || jid > u32::MAX as i64 {
+        return EINVAL;
+    }
+    let (_, pid) = crate::compat::linux::proc::current_ids();
+    let me = jail_of(pid);
+    let gone = match with_table(|t| t.remove(me, jid as u32)) {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
+    let victims: Vec<u64> = crate::compat::linux::proc::PROCS.lock().values().filter(|p| !p.zombie && gone.contains(&p.ns.jail) && p.pid != pid).map(|p| p.pid).collect();
+    for v in victims {
+        crate::compat::linux::proc::post_process(v, 9);
+    }
+    with_table(|t| t.prune(members));
+    0
+}
+
+/// Whether the jail `jid` has its own network stack, and its namespace (lx-net, jls).
+pub fn vnet_of(jid: u32) -> Option<u64> {
+    with_table(|t| t.jails.get(&jid).filter(|j| j.vnet).map(|j| j.net))
+}

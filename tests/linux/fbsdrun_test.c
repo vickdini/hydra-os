@@ -413,6 +413,15 @@ int main(int argc, char **argv)
         st = run(ct, out, sizeof out, 30);
         check("cat on a pipe (enters capability mode)", st == 0 && strstr(out, "capsicum") != NULL, st, out);
     }
+    /* Jails (tests/freebsd/fxjail.c: jail -c, jexec, jls, ps inside, the jail's rules) */
+    snprintf(path, sizeof path, "%s/fxjail.elf", dir);
+    if (copy(path, ROOT "/tmp/fxjail") == 0) {
+        char *fj[] = { "/tmp/fxjail", NULL };
+        st = run(fj, out, sizeof out, 120);
+        check("fxjail (jail -c, jexec, jls, ps inside, rules, jail -r)", st == 0 && strstr(out, "FXJAIL-DONE fails=0"), st, out);
+    } else {
+        check("fxjail: no DIR/fxjail.elf (add fxjail to the suite's EXTRA_TESTS)", 0, -1, "");
+    }
     /* wave13 GFX end */
 
     printf("FBSDRUN-DONE fails=%d\n", fails);

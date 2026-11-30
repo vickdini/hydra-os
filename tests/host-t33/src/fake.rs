@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 thread_local! {
+    /// wave13 GFX: `extra::uts_set` calls (namespace id, host name).
+    pub static UTS_SET: RefCell<Vec<(u64, alloc::string::String)>> = const { RefCell::new(Vec::new()) };
     /// Effective capability bits of the "current task". `None` = no task.
     pub static CAPS: Cell<Option<u64>> = const { Cell::new(Some(0)) };
     /// What `signal_pending()` reports.
@@ -123,6 +125,10 @@ impl Caps {
     pub const SETGID: u64 = 1 << 6;
     pub fn has(&self, mask: u64) -> bool {
         self.effective & mask == mask
+    }
+    /// wave13 GFX: *stub* a jail's bound narrows the effective set.
+    pub fn limit_bound(&mut self, mask: u64) {
+        self.effective &= mask;
     }
 }
 
@@ -513,6 +519,9 @@ pub struct Process {
 pub struct FakeNs {
     pub cap_mode: bool,
     pub jail: u32,
+    pub uts: u64,
+    pub ipc: u64,
+    pub net: u64,
 }
 
 /// Process table (shared by all test threads, like the kernel's). Key by tgid.
@@ -1295,6 +1304,13 @@ pub mod linux_stubs {
     /// *stub*
     pub mod extra {
         use super::*;
+        /// wave13 GFX: *stub* the UTS names (one pair on the host) and what was set.
+        pub fn uts_names() -> (alloc::string::String, alloc::string::String) {
+            (alloc::string::String::from("hydra"), alloc::string::String::from("localdomain"))
+        }
+        pub fn uts_set(id: u64, host: alloc::string::String, _domain: alloc::string::String) {
+            crate::fake::UTS_SET.with_borrow_mut(|v| v.push((id, host)));
+        }
         pub fn may_access(_tgid: u64) -> Result<(), i64> {
             match MAY_ACCESS.get() {
                 0 => Ok(()),

@@ -2108,6 +2108,12 @@ pub struct LxTaskInfo {
     pub ns_inits: [u64; LX_INFO_NS],
     /// The executable's file name, at most 15 bytes, NUL-padded (`comm`).
     pub comm: [u8; 16],
+    // wave13 GFX begin
+    /// The FreeBSD jail the process is in (0: none; `ki_jid`).
+    pub jail: u32,
+    /// (padding)
+    pub _pad_jail: u32,
+    // wave13 GFX end
 }
 
 /// What [`LX_INFO_SYS`] tells about the system.
@@ -2694,7 +2700,7 @@ pub const LXP_ATTR_SET: u64 = 9;
 /// (0: the initial one), `a[9]` bit 0: that user namespace lies within the
 /// caller's, bit 1: it is the caller's; `a[10]` its PID namespace against the caller's: 0
 /// the same, 1 below it, 2 neither; `a[11]` live threads; `a[12]` 1: `setgroups` is denied
-/// in its user namespace.
+/// in its user namespace; (wave13 GFX) `a[13]` its FreeBSD jail (0: none).
 pub const LXP_NS_GET: u64 = 10;
 /// `a[0]` a descriptor of the caller (a pidfd or a `/proc/<pid>/ns/*` file), `a[1]` setns's
 /// `nstype` → `a[0]` the process it names, `a[1]` the `CLONE_NEW*` kinds to join.

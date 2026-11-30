@@ -19,7 +19,7 @@ mount --bind -o ro "$TREE/tests/freebsd" "$R/g11/src-fx"
 mkdir -p "$OUT"
 mountpoint -q "$R/g11/out-fx" || mount --bind "$OUT" "$R/g11/out-fx"
 T="--target=x86_64-unknown-freebsd$V"
-PROGS=$(cd "$TREE/tests/freebsd" && ls fx*.c | sed 's/\.c$//')
+PROGS=$(cd "$TREE/tests/freebsd" && ls fx*.c | sed 's/\.c$//' | tr '\n' ' ')
 chroot "$R" /usr/bin/env -i PATH=/usr/bin:/bin bash -euc "
   cd /g11/out-fx
   CC='nice -n 19 clang-15 $T --sysroot=/g11/sysroot -fuse-ld=lld -O1 -Wall -Wno-unused'

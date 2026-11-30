@@ -213,6 +213,15 @@ fn sysinfo(what: u64) -> Result<LxSysInfo, i64> {
     Ok(s)
 }
 
+// wave13 GFX begin
+/// The caller's jail (0: none) and whether it has a network namespace of its own.
+fn jail_facts(cx: &Cx) -> Result<(u64, bool), i64> {
+    let mut io = LxProcIo::EMPTY;
+    sys::lx_obj(LX_OBJ_PROCID, cx.id, LXP_NS_GET, &mut io as *mut LxProcIo as u64)?;
+    Ok((io.a[13], io.a[13] != 0 && io.a[3] != 0))
+}
+// wave13 GFX end
+
 /// The caller's UTS names: (host, domain).
 fn uts(cx: &Cx) -> Result<(Vec<u8>, Vec<u8>), i64> {
     let mut io = LxProcIo::EMPTY;
@@ -246,6 +255,9 @@ fn dynamic(cx: &Cx, node: &Node, out: &Out) -> Result<Vec<u8>, i64> {
     let pages = |kib: u64| (kib / 4) as i64;
     Ok(match node.name {
         "kern.hostname" => cstr(&uts(cx)?.0),
+        // wave13 GFX: the caller's jail (LXP_NS_GET's a[13]) and whether it has its own stack
+        "security.jail.jailed" => int((jail_facts(cx)?.0 != 0) as i64),
+        "security.jail.vnet" => int(jail_facts(cx)?.1 as i64),
         "kern.domainname" => cstr(&uts(cx)?.1),
         "kern.hostuuid" => cstr(b"00000000-0000-0000-0000-000000000000"),
         "kern.clockrate" => [HZ as i32, (1_000_000 / HZ) as i32, 0, STATHZ as i32, STATHZ as i32].iter().flat_map(|v| v.to_le_bytes()).collect(),
@@ -433,6 +445,7 @@ pub fn kinfo(i: &LxTaskInfo, boot: u64) -> KinfoProc {
         comm: comm.to_vec(),
         tdev: fl::NODEV,
         numthreads: i.threads as u32,
+        jid: i.jail, // wave13 GFX
         tid: i.tid as u32,
         lastcpu: 0,
         pri: [3, 120, 120, 120],

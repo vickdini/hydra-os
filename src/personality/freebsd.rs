@@ -287,10 +287,16 @@ const fn entries() -> [u32; TABLE_LEN] {
         i += 1;
     }
     // wave13 GFC end
-    // wave13 GFX begin: Capsicum (rows in fbsd_cap.rs, handlers 270..=279; replace the stubs)
+    // wave13 GFX begin: Capsicum and jails (rows in fbsd_cap.rs, handlers 270..=279, and
+    // fbsd_jail.rs, 280..=299; they replace the stubs)
     let mut i = 0;
     while i < super::fbsd_cap::ROWS.len() {
         e[super::fbsd_cap::ROWS[i].0 as usize] = super::fbsd_cap::ROWS[i].1;
+        i += 1;
+    }
+    let mut i = 0;
+    while i < super::fbsd_jail::ROWS.len() {
+        e[super::fbsd_jail::ROWS[i].0 as usize] = super::fbsd_jail::ROWS[i].1;
         i += 1;
     }
     // wave13 GFX end

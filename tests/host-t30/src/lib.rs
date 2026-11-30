@@ -26,6 +26,24 @@ pub mod personality {
     pub fn lx_pers() -> u32 {
         0
     }
+    /// *stub* wave13 GFX: Capsicum's descriptor passing (no rights on the host).
+    pub mod fbsd_cap {
+        pub fn on_take(_token: u64, _e: Option<()>) {}
+        pub fn on_give(_token: u64, _fds: &mut crate::fs::FdTable, _fd: usize) {}
+        pub fn on_drop(_token: u64) {}
+    }
+    /// *stub* wave13 GFX: jails (none on the host).
+    pub mod fbsd_jail {
+        pub fn sees(_caller: u64, _pid: u64) -> bool {
+            true
+        }
+        pub fn view_of(_caller: u64) -> Option<alloc::vec::Vec<u32>> {
+            None
+        }
+        pub fn jail_of(_pid: u64) -> u32 {
+            0
+        }
+    }
 }
 
 /// *stub* Kernel log: recorded in `fake::Rec::log`.
@@ -712,6 +730,10 @@ pub mod fs {
         }
         pub fn get(&self, fd: usize) -> Option<&FileDescriptor> {
             self.fds.get(fd)?.as_ref()
+        }
+        /// *stub* wave13 GFX: no Capsicum rights on the host.
+        pub fn cap_get(&self, _fd: usize) -> Option<&()> {
+            None
         }
         pub fn set_fd(&mut self, fd: usize, d: Option<FileDescriptor>) -> Option<FileDescriptor> {
             if fd >= self.fds.len() {

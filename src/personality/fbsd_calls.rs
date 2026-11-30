@@ -442,7 +442,8 @@ pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
         100..=119 => super::fbsd_ct::local_call(id, f, a),
         // wave13 GFG: shared memory for graphical programs
         240..=269 => super::fbsd_fg::local_call(id, f, a),
-        270..=299 => super::fbsd_cap::local_call(id, f, a), // wave13 GFX
+        270..=279 => super::fbsd_cap::local_call(id, f, a), // wave13 GFX: Capsicum
+        280..=299 => super::fbsd_jail::local_call(id, f, a), // wave13 GFX: jails
         // wave13 GFC: Group FC's calls
         210..=239 => super::fbsd_fc::local_call(id, f, a),
         // --- fixed answers ---

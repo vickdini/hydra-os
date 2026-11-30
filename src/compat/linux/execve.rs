@@ -565,7 +565,7 @@ fn commit(frame: &mut SyscallFrame, fpu: *mut FpuState, r: Ready) -> i64 {
             // set. Root already holds everything.
             if let Some((fp, fe)) = file_caps {
                 if euid != 0 {
-                    t.caps.permitted |= fp & crate::task::tcb::Caps::FULL;
+                    t.caps.permitted |= fp & crate::task::tcb::Caps::FULL & t.caps.bound; // wave13 GFX: the bound
                     if fe {
                         t.caps.effective = t.caps.permitted;
                     }

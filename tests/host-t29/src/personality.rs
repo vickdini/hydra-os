@@ -5,6 +5,13 @@ pub mod abi;
 
 use crate::task::TaskPersonality;
 
+/// *stub* wave13 GFX: jails (no jail on the host: every process sees every other).
+pub mod fbsd_jail {
+    pub fn sees(_caller: u64, _pid: u64) -> bool {
+        true
+    }
+}
+
 /// *stub* A frame builder of another personality.
 pub type FrameFn = fn(
     &mut crate::compat::linux::proc::UserRegs,
