@@ -1276,8 +1276,27 @@ names a handle made in a known namespace; loopback, timers and links visit every
   state across its restarts (links and every namespace's sockets are lost, as the first
   namespace's are).
 
-**Measured:** see the group's report (VM runs of `tests/freebsd/fxvnet.c`,
-`tests/linux/fxnetns_test.c`).
+**Measured** (VM, KVM, 2 CPUs): `tests/freebsd/fxvnet.c` 16/16 (ping and `fetch` between two
+VNET jails over an epair; the host to a jail over another epair): 8 MB jail to jail 98-141 MB/s,
+host to jail 95-146 MB/s; `tests/linux/fxnetns_test.c` 16/16 (`unshare -n`: own loopback, a
+veth pair to the first namespace made by netlink): 8 MB over veth 109 MB/s. `fxcap` 60/60,
+`fxjail` 23/23 (all run by `fbsdrun` in the suite). kyua `sys/capsicum`: 2 of 6 pass (the
+googletest `functional` suite skipped by `require.kmods` before the module list was fixed; the
+two `bindat_connectat` failures are lx-ipc's `EADDRNOTAVAIL` where FreeBSD says `EAFNOSUPPORT`
+for an IPv4 address on a Unix socket).
+
+**Kill tests:** `lx_net` killed twice 10 s apart while jail B connects to jail A five times a
+second: 369 connections ok, 5 failed (one second); `net_server` twice 10 s apart: 362 ok, 10
+failed (lx-net sends its journal of link, address and route changes to the new instance, in
+order: the same indexes and names; listening sockets in the jails are made again by the
+programs); `lx_proc` twice 10 s apart with a jail running: `jls`, `hostname`, `ps` inside and
+`security.jail.jailed` unchanged (the jail table is the kernel's).
+
+**Linux budget** (lxbench and netbench on the base ISO a2c1327 and FX's, alternating, twice
+each): `getpid` 161/163 vs 181/188 ns, `write` (/dev/null) 1,153/922 vs 1,594/902 ns, `fstat`
+855/3,656 vs 1,291/939 ns (host noise: the pairs cross), TCP over loopback 46-130 vs 127-147
+MB/s, 1-byte round trips 176-300 vs 158-249 µs. Linux calls never pass the Capsicum gate; the
+socket calls gain one namespace word.
 
 ### 5.1 The BSD calls
 

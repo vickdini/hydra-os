@@ -7,8 +7,9 @@
 //!   `gid_map` and `setgroups` work as on Linux for an unprivileged writer: one line
 //!   mapping the creator's own ID, written once (`gid_map` only after `setgroups` is
 //!   `deny`). `getuid` and friends report IDs as the namespace sees them (unmapped: 65534).
-//! - **Network namespaces**: a process in a new one has no network: IPv4 addresses are
-//!   unreachable (`connect`, `sendto`, `bind` fail with `ENETUNREACH`).
+//! - **Network namespaces** (wave13 GFX): each has a TCP/IP stack of its own in net-server
+//!   (its loopback, sockets, ports, the `veth`/`epair` links it is given): a new one reaches
+//!   nothing else until a link joins it to another (`docs/personality-design.md` 4.13).
 //! - **PID namespaces**: the first process in a new one (its init) sees itself, and is
 //!   seen by the processes in the namespace, as PID 1 (`getpid`, `gettid` of its main
 //!   thread, `kill`/`tgkill`/`wait4` targets), its parent as 0, and its namespace dies
