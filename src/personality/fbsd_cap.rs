@@ -488,6 +488,7 @@ pub fn on_give(token: u64, fds: &mut crate::fs::FdTable, fd: usize) {
 
 /// A kept descriptor went without being installed.
 pub fn on_drop(token: u64) {
+    super::fbsd_jail::dir_forget(token); // (lead review: directories in flight)
     if ACTIVE.load(Ordering::Relaxed) {
         x86_64::instructions::interrupts::without_interrupts(|| IN_FLIGHT.lock().remove(&token));
     }

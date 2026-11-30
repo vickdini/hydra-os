@@ -1255,10 +1255,17 @@ namespace code owns). A jail is:
   kqueue's `EVFILT_PROC`) treats a process outside the caller's jail as absent; the bound
   applies to every thread of the attaching process; a jail's path is an absolute directory
   checked at `jail_set`; jails inside jails where `children.max` > 0.
+- **Open directories (lead review):** `jail_attach` and `jail_set(JAIL_ATTACH)` fail with
+  `EPERM` while the caller holds an open directory descriptor (`O_PATH` too; FreeBSD's
+  `kern.chroot_allow_open_directories` default; the cwd and root are not descriptors), so none
+  opened outside comes in; `jexec` and `jail -c` hold none. After the attach a directory can
+  still be sent in over a Unix socket: `LX_OBJ_GIVE` does not install a directory sent from
+  outside the receiver's jail (or one below it) in a jailed process (the entry stays -1,
+  lx-ipc drops it, the message arrives without it; no `MSG_CTRUNC`). Chosen over stopping
+  `..` at the jail root in every lookup through such a descriptor: one check per received
+  directory instead of one in the path walk; files and sockets pass as before.
 - **Not yet:** jail descriptors (`jail_attach_jd`, `JAIL_*_DESC`), `ip4.addr` limits of a jail
-  without `vnet` (kept and reported), `securelevel`, `enforce_statfs`; a directory descriptor
-  opened outside before `jail_attach` still reaches outside (FreeBSD's `fd_jdir`): `jexec`
-  opens none.
+  without `vnet` (kept and reported), `securelevel`, `enforce_statfs`.
 
 **VNET** (decision 46): **one net-server with a TCP/IP stack per network namespace**
 (`net-server/src/netns.rs`), not one net-server per namespace: one connection to the network

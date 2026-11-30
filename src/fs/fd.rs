@@ -292,6 +292,11 @@ fn write_path_at(path: &str, offset: Option<usize>, data: &[u8]) -> Result<(usiz
 }
 
 impl FileDescriptor {
+    /// wave13 GFX: whether it is an open directory (`O_PATH` ones too).
+    pub fn is_directory(&self) -> bool {
+        matches!(self, FileDescriptor::Vnode(f) if f.lock().is_dir)
+    }
+
     /// Identifies the open file behind this descriptor (never 0): equal for descriptors that
     /// share it (`dup`), different once the number names another file. epoll keys its
     /// watches by it, as Linux keys them by `struct file`.
@@ -1324,6 +1329,12 @@ impl FdTable {
     /// Whether some descriptor has limited rights.
     pub fn caps_used(&self) -> bool {
         self.caps.as_ref().is_some_and(|m| !m.is_empty())
+    }
+
+    /// Whether some descriptor is an open directory (FreeBSD's jail_attach and chroot refuse
+    /// then: such a descriptor would reach outside the new root; the cwd is not one).
+    pub fn holds_dir(&self) -> bool {
+        self.fds.iter().flatten().any(|d| d.is_directory())
     }
 
     /// Sets descriptor `fd`'s rights (all rights: the entry goes).

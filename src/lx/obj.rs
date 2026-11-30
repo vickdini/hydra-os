@@ -1117,6 +1117,9 @@ fn take(x: &Host, id: u64, buf: u64, n: u64) -> i64 {
         }
     }
     let mut out = raw;
+    // wave13 GFX: the sender's jail, for directories (a jailed receiver gets them only from
+    // inside its jail)
+    let from = if descs.iter().any(|d| d.is_directory()) { super::client_of(id).map_or(0, crate::personality::fbsd_jail::jail_of_task) } else { 0 };
     {
         let mut kept = x.objs.kept.lock();
         if kept.len() + descs.len() > MAX_KEPT {
@@ -1128,6 +1131,9 @@ fn take(x: &Host, id: u64, buf: u64, n: u64) -> i64 {
             out[i * 24 + 8..i * 24 + 16].copy_from_slice(&token.to_le_bytes());
             out[i * 24 + 16..i * 24 + 24].copy_from_slice(&describe(&d, x.id).to_le_bytes());
             crate::personality::fbsd_cap::on_take(token, caps[i].take()); // wave13 GFX
+            if d.is_directory() {
+                crate::personality::fbsd_jail::dir_taken(token, from); // wave13 GFX
+            }
             kept.insert(token, d);
         }
     }
@@ -1150,10 +1156,16 @@ fn give(x: &Host, id: u64, buf: u64, nf: u64) -> i64 {
         Err(e) => return e,
     };
     let mut err = 0;
+    let to = super::client_of(id).map_or(0, crate::personality::fbsd_jail::jail_of_task); // wave13 GFX
     for e in raw.chunks_exact_mut(16) {
         let token = u64::from_le_bytes(e[0..8].try_into().unwrap());
         e[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
         if err != 0 {
+            continue;
+        }
+        // wave13 GFX: a directory from outside the receiver's jail is not installed (left at
+        // -1: lx-ipc drops it as one not received)
+        if crate::personality::fbsd_jail::dir_refused(token, to) {
             continue;
         }
         let Some(d) = x.objs.kept.lock().remove(&token) else {

@@ -42,6 +42,45 @@ const ENOENT: i64 = -2;
 /// Set once a jail exists: until then [`sees`] costs one relaxed load.
 pub static USED: AtomicBool = AtomicBool::new(false);
 
+/// Directory descriptors in flight over `SCM_RIGHTS` (lx-ipc's kept tokens) and the jail of
+/// the process that sent each (lead review: a jailed process receives a directory only from
+/// inside its jail; one from outside would reach above the jail's root).
+static DIR_FROM: spin::Mutex<alloc::collections::BTreeMap<u64, u32>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
+
+/// The jail of the process task `tid` belongs to (0: none).
+pub fn jail_of_task(tid: u64) -> u32 {
+    crate::compat::linux::proc::tgid_of(tid).map_or(0, jail_of)
+}
+
+/// `LX_OBJ_TAKE` kept directory descriptor `token`, sent from jail `from`.
+pub fn dir_taken(token: u64, from: u32) {
+    x86_64::instructions::interrupts::without_interrupts(|| DIR_FROM.lock().insert(token, from));
+}
+
+/// Whether kept descriptor `token` must not be installed in a process of jail `to`: a
+/// directory sent from outside that jail (neither it nor one below it). Forgets the token
+/// when it may be installed.
+pub fn dir_refused(token: u64, to: u32) -> bool {
+    let from = x86_64::instructions::interrupts::without_interrupts(|| DIR_FROM.lock().get(&token).copied());
+    let Some(from) = from else { return false };
+    let refused = to != 0 && from != to && !with_table(|t| t.jails.get(&from).is_some_and(|j| t.visible(to, j)));
+    if !refused {
+        dir_forget(token);
+    }
+    refused
+}
+
+/// Kept descriptor `token` went (installed or dropped).
+pub fn dir_forget(token: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| DIR_FROM.lock().remove(&token));
+}
+
+/// FreeBSD's `kern.chroot_allow_open_directories` (default 1): no jail_attach while the
+/// caller holds an open directory descriptor (the cwd and root are not descriptors).
+fn holds_open_dir() -> bool {
+    crate::task::with_current_fds_mut(|fds| fds.holds_dir())
+}
+
 /// The jails.
 static TABLE: spin::Mutex<Table> = spin::Mutex::new(Table { jails: alloc::collections::BTreeMap::new(), last: 0 });
 
@@ -326,6 +365,12 @@ fn jail_set(f: &mut SyscallFrame, iov: u64, niov: u64, flags: u32) -> i64 {
         put_errmsg(&params, &where_, "not permitted");
         return EPERM;
     }
+    // (lead review) JAIL_ATTACH with an open directory descriptor: refused before anything is
+    // made
+    if flags & r::JAIL_ATTACH != 0 && holds_open_dir() {
+        put_errmsg(&params, &where_, "an open directory descriptor would reach outside the jail");
+        return EPERM;
+    }
     // (review) a jail's path is an absolute directory that exists
     if let Some(p) = params.iter().find(|p| p.name == "path") {
         let end = p.value.iter().position(|&c| c == 0).unwrap_or(p.value.len());
@@ -412,6 +457,9 @@ fn attach(f: &mut SyscallFrame, jid: i64) -> i64 {
     prune();
     let j = with_table(|t| t.jails.get(&(jid as u32)).filter(|j| !j.dying && t.visible(me, j)).cloned());
     let Some(j) = j else { return EINVAL };
+    if holds_open_dir() {
+        return EPERM; // (lead review: an open directory would reach outside the jail)
+    }
     // The root first: a refused chroot leaves the caller where it was
     let mut p = j.path.as_bytes().to_vec();
     p.push(0);

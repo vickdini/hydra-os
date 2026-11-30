@@ -43,6 +43,13 @@ pub mod personality {
         pub fn jail_of(_pid: u64) -> u32 {
             0
         }
+        pub fn jail_of_task(_tid: u64) -> u32 {
+            0
+        }
+        pub fn dir_taken(_token: u64, _from: u32) {}
+        pub fn dir_refused(_token: u64, _to: u32) -> bool {
+            false
+        }
     }
 }
 
@@ -639,6 +646,12 @@ pub mod fs {
         PipeWrite(Arc<spin::Mutex<Pipe>>),
         Vnode(Arc<spin::Mutex<Vnode>>),
         File { path: String, readable: bool, writable: bool },
+    }
+    impl FileDescriptor {
+        /// *stub* wave13 GFX: no directories on the host.
+        pub fn is_directory(&self) -> bool {
+            false
+        }
     }
 
     /// *mirror* of the kernel's server-object bits (`fs/fd.rs`).

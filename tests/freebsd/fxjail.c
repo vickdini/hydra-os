@@ -16,6 +16,8 @@
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/event.h>
+#include <sys/socket.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <jail.h>
 #include <signal.h>
@@ -143,6 +145,100 @@ int main(int argc, char **argv)
     }
     jailparam_free(jp, 2);
     check("jail_get with lastjid walks 2 jails", seen == 2, "");
+
+    /* (lead review) open directories: jail_attach and jail_set(JAIL_ATTACH) refuse a caller
+     * holding one (kern.chroot_allow_open_directories); a directory sent in from outside
+     * after the attach is not received (a file is) */
+    int jid2 = jail_getid("fxt2");
+    {
+        int dfd = open("/", O_RDONLY | O_DIRECTORY);
+        pid_t c = fork();
+        if (c == 0) {
+            int r1 = jail_attach(jid2);
+            _exit(r1 < 0 && errno == EPERM ? 0 : 1);
+        }
+        int st = -1;
+        waitpid(c, &st, 0);
+        check("jail_attach holding an open directory: EPERM", dfd >= 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0, "");
+        c = fork();
+        if (c == 0) {
+            struct iovec iov[2];
+            char jn[] = "jid";
+            iov[0].iov_base = jn;
+            iov[0].iov_len = sizeof jn;
+            iov[1].iov_base = &jid2;
+            iov[1].iov_len = sizeof jid2;
+            int r1 = jail_set(iov, 2, JAIL_UPDATE | JAIL_ATTACH);
+            _exit(r1 < 0 && errno == EPERM ? 0 : 1);
+        }
+        st = -1;
+        waitpid(c, &st, 0);
+        check("jail_set(JAIL_ATTACH) holding an open directory: EPERM", WIFEXITED(st) && WEXITSTATUS(st) == 0, "");
+        close(dfd);
+    }
+    {
+        int sv[2];
+        socketpair(AF_UNIX, SOCK_DGRAM, 0, sv);
+        pid_t c = fork();
+        if (c == 0) {
+            close(sv[0]);
+            if (jail_attach(jid2) < 0)
+                _exit(10);
+            int got[2] = { -1, -1 };
+            for (int k = 0; k < 2; k++) {
+                char b;
+                char cb[CMSG_SPACE(sizeof(int))];
+                struct iovec io = { &b, 1 };
+                struct msghdr m;
+                memset(&m, 0, sizeof m);
+                m.msg_iov = &io;
+                m.msg_iovlen = 1;
+                m.msg_control = cb;
+                m.msg_controllen = sizeof cb;
+                if (recvmsg(sv[1], &m, 0) != 1)
+                    _exit(11);
+                for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h))
+                    if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS)
+                        memcpy(&got[k], CMSG_DATA(h), sizeof(int));
+            }
+            if (got[0] >= 0) {
+                /* it arrived: it must not reach the host's /usr */
+                int u = openat(got[0], "usr", O_RDONLY | O_DIRECTORY);
+                _exit(u >= 0 ? 12 : 13);
+            }
+            _exit(got[1] >= 0 ? 0 : 14);
+        }
+        close(sv[1]);
+        int dfd = open("/", O_RDONLY | O_DIRECTORY);
+        int ffd = open("/bin/sh", O_RDONLY);
+        int fds2[2] = { dfd, ffd };
+        for (int k = 0; k < 2; k++) {
+            char b = 'x';
+            char cb[CMSG_SPACE(sizeof(int))];
+            struct iovec io = { &b, 1 };
+            struct msghdr m;
+            memset(&m, 0, sizeof m);
+            memset(cb, 0, sizeof cb);
+            m.msg_iov = &io;
+            m.msg_iovlen = 1;
+            m.msg_control = cb;
+            m.msg_controllen = sizeof cb;
+            struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+            h->cmsg_level = SOL_SOCKET;
+            h->cmsg_type = SCM_RIGHTS;
+            h->cmsg_len = CMSG_LEN(sizeof(int));
+            memcpy(CMSG_DATA(h), &fds2[k], sizeof(int));
+            sendmsg(sv[0], &m, 0);
+        }
+        close(dfd);
+        close(ffd);
+        int st = -1;
+        waitpid(c, &st, 0);
+        close(sv[0]);
+        char d[32];
+        snprintf(d, sizeof d, "child exit %d", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        check("a directory sent in from outside is not received in the jail (a file is)", WIFEXITED(st) && WEXITSTATUS(st) == 0, d);
+    }
 
     /* jail -r: the sleeper is killed, the jail goes */
     r = sh("jail -r fxt1");
