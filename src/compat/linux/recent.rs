@@ -81,6 +81,16 @@ impl Scratch {
     }
 }
 
+// wave13 GFX begin: Capsicum's strict-relative lookups (FreeBSD `O_RESOLVE_BENEATH` rules)
+/// Whether `path` below directory descriptor `dirfd` stays below it, symbolic links
+/// included (`follow`: a final link is followed): `Err(EXDEV)` when it escapes; other errors
+/// are the walk's (a missing component, ...).
+pub fn beneath_ok(frame: &SyscallFrame, dirfd: u64, path: &str, follow: bool) -> Result<(), i64> {
+    let scratch = Scratch { buf: super::xfer::Bounce::new(8192)? };
+    walk(frame, &scratch, dirfd, path, if follow { 0 } else { O_NOFOLLOW }, RESOLVE_BENEATH).map(|_| ())
+}
+// wave13 GFX end
+
 /// `openat2(2)`.
 fn openat2(frame: &SyscallFrame, dirfd: u64, path_ptr: u64, how: u64, size: u64) -> i64 {
     if size < 24 {
@@ -183,7 +193,8 @@ fn walk(frame: &SyscallFrame, s: &Scratch, dirfd: u64, path: &str, flags: u64, r
     } else {
         None
     };
-    let dir_abs = if dirfd == AT_FDCWD {
+    // (wave13 GFX: only NO_MAGICLINKS looks at it; Capsicum's lookups need no /proc)
+    let dir_abs = if dirfd == AT_FDCWD || resolve & RESOLVE_NO_MAGICLINKS == 0 {
         String::from(".")
     } else {
         let link = alloc::format!("/proc/self/fd/{}", dirfd as i32);

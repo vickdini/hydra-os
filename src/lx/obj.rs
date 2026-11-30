@@ -500,7 +500,8 @@ pub(super) fn offline(x: &Host) {
     drop(pins);
     // Descriptors in flight in the service's sockets (Group 13)
     let kept = core::mem::take(&mut *x.objs.kept.lock());
-    for (_, d) in kept {
+    for (token, d) in kept {
+        crate::personality::fbsd_cap::on_drop(token); // wave13 GFX: its rights in flight too
         release_kept(d);
     }
     // (wave10 G10-C: the bpf device programs are not dropped with lx-sec's objects: the
@@ -899,7 +900,13 @@ pub fn obj_ctl(op: u64, a: u64, b: u64, c: u64) -> i64 {
             };
             let gone: alloc::vec::Vec<FileDescriptor> = {
                 let mut kept = x.objs.kept.lock();
-                raw.chunks_exact(8).filter_map(|t| kept.remove(&u64::from_le_bytes(t.try_into().unwrap()))).collect()
+                raw.chunks_exact(8)
+                    .filter_map(|t| {
+                        let token = u64::from_le_bytes(t.try_into().unwrap());
+                        crate::personality::fbsd_cap::on_drop(token); // wave13 GFX
+                        kept.remove(&token)
+                    })
+                    .collect()
             };
             for d in gone {
                 release_kept(d);
@@ -1095,17 +1102,24 @@ fn take(x: &Host, id: u64, buf: u64, n: u64) -> i64 {
         Err(e) => return e,
     };
     let mut descs = alloc::vec::Vec::with_capacity(n as usize);
+    let mut caps = alloc::vec::Vec::with_capacity(n as usize); // wave13 GFX: Capsicum rights
     {
         let t = fds.lock();
         for e in raw.chunks_exact(24) {
             let fd = u64::from_le_bytes(e[0..8].try_into().unwrap()) as i64;
             match (fd >= 0).then(|| t.get(fd as usize)).flatten() {
-                Some(d) => descs.push(d.clone()),
+                Some(d) => {
+                    descs.push(d.clone());
+                    caps.push(t.cap_get(fd as usize).cloned()); // wave13 GFX
+                }
                 None => return EBADF,
             }
         }
     }
     let mut out = raw;
+    // wave13 GFX: the sender's jail, for directories (a jailed receiver gets them only from
+    // inside its jail)
+    let from = if descs.iter().any(|d| d.is_directory()) { super::client_of(id).map_or(0, crate::personality::fbsd_jail::jail_of_task) } else { 0 };
     {
         let mut kept = x.objs.kept.lock();
         if kept.len() + descs.len() > MAX_KEPT {
@@ -1116,6 +1130,10 @@ fn take(x: &Host, id: u64, buf: u64, n: u64) -> i64 {
             let token = NEXT_PIN.fetch_add(1, Ordering::Relaxed);
             out[i * 24 + 8..i * 24 + 16].copy_from_slice(&token.to_le_bytes());
             out[i * 24 + 16..i * 24 + 24].copy_from_slice(&describe(&d, x.id).to_le_bytes());
+            crate::personality::fbsd_cap::on_take(token, caps[i].take()); // wave13 GFX
+            if d.is_directory() {
+                crate::personality::fbsd_jail::dir_taken(token, from); // wave13 GFX
+            }
             kept.insert(token, d);
         }
     }
@@ -1138,10 +1156,16 @@ fn give(x: &Host, id: u64, buf: u64, nf: u64) -> i64 {
         Err(e) => return e,
     };
     let mut err = 0;
+    let to = super::client_of(id).map_or(0, crate::personality::fbsd_jail::jail_of_task); // wave13 GFX
     for e in raw.chunks_exact_mut(16) {
         let token = u64::from_le_bytes(e[0..8].try_into().unwrap());
         e[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
         if err != 0 {
+            continue;
+        }
+        // wave13 GFX: a directory from outside the receiver's jail is not installed (left at
+        // -1: lx-ipc drops it as one not received)
+        if crate::personality::fbsd_jail::dir_refused(token, to) {
             continue;
         }
         let Some(d) = x.objs.kept.lock().remove(&token) else {
@@ -1152,6 +1176,7 @@ fn give(x: &Host, id: u64, buf: u64, nf: u64) -> i64 {
         match t.alloc_fd(d.clone()) {
             Ok(fd) => {
                 t.set_cloexec(fd, cloexec);
+                crate::personality::fbsd_cap::on_give(token, &mut t, fd); // wave13 GFX
                 drop(t);
                 // (the kept reference moved into the table)
                 drop(d);

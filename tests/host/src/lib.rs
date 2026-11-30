@@ -451,9 +451,13 @@ pub mod compat {
                 pub pid_inits: alloc::vec::Vec<u64>,
                 /// The mount namespace (wave 7, Group 7-3: exits tell vfs-server).
                 pub mnt: u64,
+                /// wave13 GFX: the network namespace (exits tell lx-net).
+                pub net: u64,
             }
             /// *stub* vfs-server's namespace notes (wave 7, Group 7-3): nothing on the host.
             pub fn note_mntns(_new: u64, _from: u64) {}
+            /// *stub* wave13 GFX: lx-net's namespace notes: nothing on the host.
+            pub fn note_netns_gone(_ns: u64) {}
             impl Ns {
                 pub fn for_child(&self, _child: u64) -> Ns {
                     self.clone()
@@ -684,6 +688,15 @@ pub mod personality {
         pub fn on_fork(_parent: u64, _child: u64) {}
         pub fn on_exec(_pid: u64) {}
     pub fn on_close(_fd: usize, _id: usize) {}
+    }
+    /// *stub* wave13 GFX: jails (none on the host).
+    pub mod fbsd_jail {
+        pub fn sees(_caller: u64, _pid: u64) -> bool {
+            true
+        }
+        pub fn holds_net(_ns: u64) -> bool {
+            false
+        }
     }
     /// *stub* A frame builder of another personality.
     pub type FrameFn = fn(&mut crate::compat::linux::proc_real::UserRegs, &crate::arch::idt::FpuState, u32, &crate::compat::linux::proc_real::SigAction, u64, u16) -> bool;

@@ -100,7 +100,99 @@ fn bits(w: u64) -> u64 {
 pub fn gone() {
     GEN.fetch_add(1, Ordering::AcqRel);
     TAIL.store(0, Ordering::Release);
+    // wave13 GFX: the next net-server gets the virtual links back (from the start)
+    JOURNAL.lock().pos = 0;
+    REPLAY.store(true, Ordering::Release);
 }
+
+// wave13 GFX begin: the virtual network configuration (links, addresses, routes) lives in
+// net-server, which keeps no state across a restart; every change made through here is kept in
+// a journal and sent again, in order, to the next instance (the same order makes the same
+// interface indexes and names). Sockets do not come back: programs make new ones.
+#[path = "netjournal.rs"]
+pub mod netjournal;
+use netjournal::{Entry, Journal};
+
+static JOURNAL: spin::Mutex<Journal> = spin::Mutex::new(Journal { entries: Vec::new(), pos: 0 });
+static REPLAY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Held through a replay: the other threads wait for it instead of going ahead.
+static REPLAYING: spin::Mutex<()> = spin::Mutex::new(());
+
+/// Sends one journal entry (its names put in the data area).
+fn send_entry(e: &Entry) -> Result<[u64; 4], i64> {
+    let mut args = e.args;
+    match &e.data {
+        Some((d, at)) => {
+            let reg = Region::take();
+            reg.bytes()[..d.len()].copy_from_slice(d);
+            args[*at] = reg.off();
+            request(e.label, args)
+        }
+        None => request(e.label, args),
+    }
+}
+
+/// Sends change `label` and keeps it when net-server took it (refused with `ENOBUFS` when the
+/// journal is full: a change it could not give back after a restart is not made).
+fn change(label: u32, args: [u64; 4], data: Option<(&[u8], usize)>) -> Result<[u64; 4], i64> {
+    replay_if_due();
+    if !JOURNAL.lock().has_room() {
+        hydra_rt::println!("[lx-net] the virtual network journal is full: change refused");
+        return Err(-105);
+    }
+    let e = Entry { label, args, data: data.map(|(d, at)| (d.to_vec(), at)) };
+    let r = send_entry(&e);
+    if let Ok(w) = r {
+        let mut e = e;
+        if label == MSG_NETS_LINK_ADD {
+            // the pair's index (a replay makes the same one) and names
+            e.args[3] = w[1];
+            let (na, nb) = (name_of(e.args[0] as u32, w[1] as u32), name_of((e.args[1] >> 32) as u32, w[2] as u32));
+            let mut names = alloc::vec![0u8; 32];
+            names[..na.len().min(15)].copy_from_slice(&na.as_bytes()[..na.len().min(15)]);
+            names[16..16 + nb.len().min(15)].copy_from_slice(&nb.as_bytes()[..nb.len().min(15)]);
+            e.data = Some((names, 2));
+        }
+        JOURNAL.lock().push(e);
+    }
+    r
+}
+
+/// The name of link `index` in namespace `ns` (empty if not found).
+fn name_of(ns: u32, index: u32) -> alloc::string::String {
+    iflist(ns).into_iter().find(|i| i.index == index).map(|i| i.name).unwrap_or_default()
+}
+
+/// Network namespace `ns` is gone (the kernel's `LX_NOTE_NETNS`): net-server drops its stack.
+pub fn ns_gone(ns: u32) {
+    let e = Entry { label: MSG_NETS_NS_GONE, args: [ns as u64, 0, 0, 0], data: None };
+    let _ = send_entry(&e);
+    JOURNAL.lock().push(e);
+}
+
+/// After a net-server restart, once the new one answers: the journal again, from where a
+/// broken-off replay stopped; other threads wait for it.
+fn replay_if_due() {
+    if !REPLAY.load(Ordering::Acquire) || status(NETS_ST_MAGIC) != NETS_MAGIC {
+        return;
+    }
+    let _g = REPLAYING.lock();
+    if !REPLAY.load(Ordering::Acquire) {
+        return; // (another thread did it meanwhile)
+    }
+    let mut j = JOURNAL.lock();
+    let done = j.replay(|e| match send_entry(e) {
+        Err(ENETDOWN) => Err(true),
+        _ => Ok(()),
+    });
+    if done {
+        REPLAY.store(false, Ordering::Release);
+        if !j.entries.is_empty() {
+            hydra_rt::println!("[lx-net] net-server restarted: {} virtual network changes sent again", j.entries.len());
+        }
+    }
+}
+// wave13 GFX end
 
 /// The handles whose readiness changed since the last call, from net-server's event ring;
 /// `None` when the ring overflowed (everything may have changed).
@@ -248,6 +340,149 @@ pub fn reset_keep(keep: &[u32]) -> i64 {
     request(MSG_NETS_CLIENT_RESET, [tag(), r.off(), keep.len() as u64, 0]).map_or_else(|e| e, |r| r[0] as i64)
 }
 
+// wave13 GFX begin: VNET (net-server stacks per network namespace)
+/// One interface of a namespace (`MSG_NETS_IFLIST`).
+#[derive(Clone, Debug, Default)]
+pub struct IfRec {
+    pub index: u32,
+    pub flags: u32,
+    pub mtu: u32,
+    pub peer: u32,
+    pub name: alloc::string::String,
+    pub mac: [u8; 6],
+    pub kind: u32,
+    pub addrs: Vec<([u8; 4], u8)>,
+    pub rx: (u64, u64),
+    pub tx: (u64, u64),
+    pub peer_ns: u32,
+}
+
+/// Network namespace `ns`'s interfaces (the loopback first).
+pub fn iflist(ns: u32) -> Vec<IfRec> {
+    if base().is_none() {
+        return Vec::new();
+    }
+    replay_if_due();
+    let reg = Region::take();
+    let cap = (REGION / NETS_IF_RECORD) as u64;
+    let Ok(r) = request(MSG_NETS_IFLIST, [ns as u64, reg.off(), cap, 0]) else { return Vec::new() };
+    let w = reg.bytes();
+    let u32at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let u64at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    (0..(r[0] as usize).min(cap as usize))
+        .map(|i| {
+            let b = &w[i * NETS_IF_RECORD..(i + 1) * NETS_IF_RECORD];
+            let end = b[16..32].iter().position(|&c| c == 0).unwrap_or(16);
+            let n = (u32at(b, 40) as usize).min(4);
+            IfRec {
+                index: u32at(b, 0),
+                flags: u32at(b, 4),
+                mtu: u32at(b, 8),
+                peer: u32at(b, 12),
+                name: alloc::string::String::from_utf8_lossy(&b[16..16 + end]).into_owned(),
+                mac: b[32..38].try_into().unwrap(),
+                kind: u32at(b, 44),
+                addrs: (0..n).map(|k| (ip_of(u32at(b, 48 + k * 8) as u64), u32at(b, 52 + k * 8) as u8)).collect(),
+                rx: (u64at(b, 80), u64at(b, 88)),
+                tx: (u64at(b, 96), u64at(b, 104)),
+                peer_ns: u32at(b, 112),
+            }
+        })
+        .collect()
+}
+
+/// Network namespace `ns`'s routes: (dst, prefix, gateway, link index, flags).
+pub fn routes(ns: u32) -> Vec<([u8; 4], u8, [u8; 4], u32, u8)> {
+    if base().is_none() {
+        return Vec::new();
+    }
+    let reg = Region::take();
+    let cap = (REGION / NETS_ROUTE_RECORD) as u64;
+    let Ok(r) = request(MSG_NETS_ROUTES, [ns as u64, reg.off(), cap, 0]) else { return Vec::new() };
+    let w = reg.bytes();
+    (0..(r[0] as usize).min(cap as usize))
+        .map(|i| {
+            let b = &w[i * NETS_ROUTE_RECORD..(i + 1) * NETS_ROUTE_RECORD];
+            let u = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+            (ip_of(u(0) as u64), b[12], ip_of(u(4) as u64), u(8), b[13])
+        })
+        .collect()
+}
+
+/// A pair of links: `(ns, name)` and `(peer_ns, peer_name)` (empty names: chosen) ->
+/// both indexes.
+pub fn link_add(kind: u32, ns: u32, name: &str, peer_ns: u32, peer_name: &str) -> Result<(u32, u32), i64> {
+    if base().is_none() {
+        return Err(ENETDOWN);
+    }
+    let reg = Region::take();
+    let b = reg.bytes();
+    b[..32].fill(0);
+    b[..name.len().min(15)].copy_from_slice(&name.as_bytes()[..name.len().min(15)]);
+    b[16..16 + peer_name.len().min(15)].copy_from_slice(&peer_name.as_bytes()[..peer_name.len().min(15)]);
+    let names = reg.bytes()[..32].to_vec();
+    drop(reg);
+    change(MSG_NETS_LINK_ADD, [ns as u64, kind as u64 | (peer_ns as u64) << 32, 0, 0], Some((&names, 2))).map(|r| (r[1] as u32, r[2] as u32))
+}
+
+/// Link `index` of namespace `ns`: op 1 up/down, 2 move to namespace `v`, 4 MTU.
+pub fn link_set(ns: u32, index: u32, op: u64, v: u64) -> Result<(), i64> {
+    change(MSG_NETS_LINK_SET, [ns as u64, index as u64, op, v], None).map(|_| ())
+}
+
+/// Renames link `index` of namespace `ns`.
+pub fn link_rename(ns: u32, index: u32, name: &str) -> Result<(), i64> {
+    if base().is_none() {
+        return Err(ENETDOWN);
+    }
+    let reg = Region::take();
+    let b = reg.bytes();
+    b[..16].fill(0);
+    b[..name.len().min(15)].copy_from_slice(&name.as_bytes()[..name.len().min(15)]);
+    let n = reg.bytes()[..16].to_vec();
+    drop(reg);
+    change(MSG_NETS_LINK_SET, [ns as u64, index as u64, 3, 0], Some((&n, 3))).map(|_| ())
+}
+
+/// Deletes link `index` (and its peer).
+pub fn link_del(ns: u32, index: u32) -> Result<(), i64> {
+    change(MSG_NETS_LINK_DEL, [ns as u64, index as u64, 0, 0], None).map(|_| ())
+}
+
+/// Adds or deletes an address on link `index`.
+pub fn address(ns: u32, index: u32, ip: [u8; 4], prefix: u8, add: bool) -> Result<(), i64> {
+    change(MSG_NETS_ADDR, [ns as u64, index as u64, addr(ip) | (prefix as u64) << 32, add as u64], None).map(|_| ())
+}
+
+/// Adds or deletes a route (`link` 0: the one reaching the gateway).
+pub fn route(ns: u32, dst: [u8; 4], prefix: u8, gw: [u8; 4], link: u32, add: bool) -> Result<(), i64> {
+    change(MSG_NETS_ROUTE, [ns as u64, addr(dst) | (prefix as u64) << 32, addr(gw), add as u64 | (link as u64) << 32], None).map(|_| ())
+}
+
+/// Whether `ip` is one of namespace `ns`'s own addresses.
+pub fn is_local_in(ns: u32, ip: [u8; 4]) -> bool {
+    if ns == 0 {
+        return is_local(ip) || (ip[0] != 127 && iflist(0).iter().any(|i| i.addrs.iter().any(|a| a.0 == ip)));
+    }
+    ip[0] == 127 || ip == V6_LOOPBACK || iflist(ns).iter().any(|i| i.addrs.iter().any(|a| a.0 == ip))
+}
+
+/// TCP connections of namespace `ns`.
+pub fn tcp_list_in(ns: u32) -> Vec<(u32, ([u8; 4], u16), ([u8; 4], u16), u64, usize, usize)> {
+    list_in(ns, 0).into_iter().map(|r| (r[0] as u32, (ip_of(r[1] >> 16), r[1] as u16), (ip_of(r[2] >> 16), r[2] as u16), r[3], r[4] as usize, r[5] as usize)).collect()
+}
+
+/// Listeners of namespace `ns`.
+pub fn listener_list_in(ns: u32) -> Vec<(u32, [u8; 4], u16, usize, usize)> {
+    list_in(ns, 1).into_iter().map(|r| (r[0] as u32, ip_of(r[1] >> 16), r[1] as u16, r[2] as usize, r[3] as usize)).collect()
+}
+
+/// UDP sockets of namespace `ns`.
+pub fn udp_list_in(ns: u32) -> Vec<(u32, u16, usize)> {
+    list_in(ns, 2).into_iter().map(|r| (r[0] as u32, r[1] as u16, r[2] as usize)).collect()
+}
+// wave13 GFX end
+
 /// An address as the protocol carries it.
 fn addr(ip: [u8; 4]) -> u64 {
     u32::from_le_bytes(ip) as u64
@@ -319,12 +554,17 @@ pub fn is_local(ip: [u8; 4]) -> bool {
 
 /// Table `kind` of `MSG_NETS_LIST`, as records of words.
 fn list(kind: u64) -> Vec<[u64; 8]> {
+    list_in(0, kind)
+}
+
+/// wave13 GFX: table `kind` of network namespace `ns`'s stack.
+fn list_in(ns: u32, kind: u64) -> Vec<[u64; 8]> {
     if base().is_none() {
         return Vec::new();
     }
     let reg = Region::take();
     let cap = (REGION / NETS_LIST_RECORD) as u64;
-    let Ok(r) = request(MSG_NETS_LIST, [kind, reg.off(), cap, 0]) else { return Vec::new() };
+    let Ok(r) = request(MSG_NETS_LIST, [kind, reg.off(), cap, ns as u64]) else { return Vec::new() };
     let w = reg.bytes();
     (0..(r[0] as usize).min(cap as usize))
         .map(|i| core::array::from_fn(|j| u64::from_le_bytes(w[i * NETS_LIST_RECORD + j * 8..i * NETS_LIST_RECORD + j * 8 + 8].try_into().unwrap())))
@@ -351,7 +591,13 @@ pub fn udp_list() -> Vec<(u32, u16, usize)> {
 // ----------------------------------------------------------------------
 
 pub fn tcp_connect(ip: [u8; 4], port: u16, local_port: Option<u16>) -> Result<u32, i64> {
-    request(MSG_NETS_TCP_CONNECT, [addr(ip), port as u64, local_port.unwrap_or(0) as u64, tag()]).map(|r| r[0] as u32)
+    tcp_connect_in(0, ip, port, local_port)
+}
+
+/// wave13 GFX: [`tcp_connect`] in network namespace `ns` (net-server's stack of it).
+pub fn tcp_connect_in(ns: u32, ip: [u8; 4], port: u16, local_port: Option<u16>) -> Result<u32, i64> {
+    replay_if_due(); // wave13 GFX
+    request(MSG_NETS_TCP_CONNECT, [addr(ip), port as u64, local_port.unwrap_or(0) as u64, tag() | (ns as u64) << 32]).map(|r| r[0] as u32)
 }
 
 /// The state of connection `h` (`NETS_TCP_*`; [`CLOSED`] if unknown).
@@ -423,8 +669,14 @@ pub fn tcp_info(h: u32) -> Option<(u16, [u8; 4], u16, [u8; 4])> {
 }
 
 pub fn tcp_bind(ip: [u8; 4], port: u16, reuse_addr: bool, reuse_port: bool, v4: bool, v6: bool) -> Result<(u32, u16), i64> {
+    tcp_bind_in(0, ip, port, reuse_addr, reuse_port, v4, v6)
+}
+
+/// wave13 GFX: [`tcp_bind`] in network namespace `ns`.
+pub fn tcp_bind_in(ns: u32, ip: [u8; 4], port: u16, reuse_addr: bool, reuse_port: bool, v4: bool, v6: bool) -> Result<(u32, u16), i64> {
+    replay_if_due(); // wave13 GFX
     let flags = reuse_addr as u64 | (reuse_port as u64) << 1 | (v4 as u64) << 2 | (v6 as u64) << 3;
-    request(MSG_NETS_TCP_BIND, [addr(ip), port as u64, flags, tag()]).map(|r| (r[0] as u32, r[1] as u16))
+    request(MSG_NETS_TCP_BIND, [addr(ip), port as u64, flags, tag() | (ns as u64) << 32]).map(|r| (r[0] as u32, r[1] as u16))
 }
 
 pub fn tcp_unbind(h: u32) {
@@ -461,7 +713,13 @@ pub fn tcp_unlisten(h: u32) {
 // ----------------------------------------------------------------------
 
 pub fn udp_open(port: u16) -> Result<u32, i64> {
-    request(MSG_NETS_UDP_OPEN, [port as u64, 0, 0, tag()]).map(|r| r[0] as u32)
+    udp_open_in(0, port)
+}
+
+/// wave13 GFX: [`udp_open`] in network namespace `ns`.
+pub fn udp_open_in(ns: u32, port: u16) -> Result<u32, i64> {
+    replay_if_due(); // wave13 GFX
+    request(MSG_NETS_UDP_OPEN, [port as u64, 0, 0, tag() | (ns as u64) << 32]).map(|r| r[0] as u32)
 }
 
 pub fn udp_rebind(h: u32, port: u16) -> Result<(), i64> {
@@ -509,7 +767,13 @@ pub fn udp_close(h: u32) {
 
 /// A raw or ping ICMP socket (0: none, without net-server: dead from the start).
 pub fn icmp_open(raw: bool, v6: bool) -> u32 {
-    request(MSG_NETS_ICMP_OPEN, [raw as u64, v6 as u64, 0, tag()]).map_or(0, |r| r[0] as u32)
+    icmp_open_in(0, raw, v6)
+}
+
+/// wave13 GFX: [`icmp_open`] in network namespace `ns`.
+pub fn icmp_open_in(ns: u32, raw: bool, v6: bool) -> u32 {
+    replay_if_due(); // wave13 GFX
+    request(MSG_NETS_ICMP_OPEN, [raw as u64, v6 as u64, 0, tag() | (ns as u64) << 32]).map_or(0, |r| r[0] as u32)
 }
 
 pub fn icmp_ident(h: u32) -> u16 {

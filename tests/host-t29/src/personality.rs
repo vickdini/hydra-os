@@ -5,6 +5,26 @@ pub mod abi;
 
 use crate::task::TaskPersonality;
 
+/// *stub* wave13 GFX: jails (no jail on the host: every process sees every other).
+pub mod fbsd_jail {
+    pub fn sees(_caller: u64, _pid: u64) -> bool {
+        true
+    }
+    pub fn sees_id(_id: u64) -> bool {
+        true
+    }
+    pub fn sees_in<T>(_procs: &T, _caller: u64, _pid: u64) -> bool {
+        true
+    }
+    pub fn holds_net(_ns: u64) -> bool {
+        false
+    }
+}
+
+/// wave13 GFX: Capsicum's pure rules (execve refuses non-FreeBSD programs in capability mode).
+#[path = "../../../src/personality/fbsd_cap_rules.rs"]
+pub mod fbsd_cap_rules;
+
 /// *stub* A frame builder of another personality.
 pub type FrameFn = fn(
     &mut crate::compat::linux::proc::UserRegs,

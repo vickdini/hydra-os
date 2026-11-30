@@ -817,6 +817,7 @@ pub fn socket_domain(d: u64) -> Option<u64> {
     match d {
         0 | 1 | 2 => Some(d),
         28 => Some(10),
+        38 => Some(16), // wave13 GFX: AF_NETLINK (ifconfig, route: lx-net's routing netlink)
         _ => None,
     }
 }

@@ -1,5 +1,9 @@
 //! # Routing netlink sockets (`AF_NETLINK`, `NETLINK_ROUTE`)
 //!
+//! wave13 GFX: these views know only "first namespace or not" (`net_isolated`): the
+//! interface ioctls (`SIOCGIFCONF` and friends) and `/proc/net/{dev,route,...}` show the card,
+//! or in another namespace only `lo`; per-namespace links are in lx-net's netlink (`rtnl.rs`).
+//!
 //! What programs use to list network interfaces, addresses and routes: glibc's
 //! `getifaddrs`, Chromium's address tracker, `ip`. A socket answers dump requests for
 //! links (`RTM_GETLINK`), addresses (`RTM_GETADDR`) and routes (`RTM_GETROUTE`) with the

@@ -1243,9 +1243,16 @@ fn call(frame: &SyscallFrame, s: SvcId, byfd: Option<HeldObj>) -> i64 {
     };
     // Group 9: the server object at args[0], held until the call is answered (a close on
     // another thread cannot overtake the call); Group 12: a T_BYFD call's, found already
-    if bits & (T_FAMILY | T_BYFD) != 0 && crate::compat::linux::ns::net_isolated() {
-        c.obj_flags |= LX_OBJ_FLAGS_NETNS;
+    // wave13 GFX begin: the caller's network namespace for the network service (its stack
+    // in net-server; the flag stays for services that only ask "isolated?")
+    if bits & (T_FAMILY | T_BYFD) != 0 || s == LXS_NET {
+        let net = crate::compat::linux::ns::net_id();
+        c.net_ns = net as u32;
+        if net != 0 && bits & (T_FAMILY | T_BYFD) != 0 {
+            c.obj_flags |= LX_OBJ_FLAGS_NETNS;
+        }
     }
+    // wave13 GFX end
     let _held = if let Some((dev, slot, flags, _)) = byfd {
         c.obj = slot;
         c.obj_flags |= flags;
@@ -1927,9 +1934,9 @@ struct Ident {
     /// The process's IPC namespace (`ns::ipc_ns`: unshare, setns and execve bump the
     /// identity epoch too).
     ipc_ns: u64,
-    /// The process is in a network namespace of its own (`ns::net_isolated`; unshare and
+    /// The process's network namespace (wave13 GFX: the id, 0 the first; unshare and
     /// setns bump the identity epoch).
-    net: bool,
+    net: u64,
 }
 
 /// Per CPU, used only by that CPU with interrupts off.
@@ -1937,7 +1944,7 @@ struct IdentCache([UnsafeCell<Ident>; crate::arch::smp::MAX_CPUS]);
 // SAFETY: each CPU touches only its own entry, with interrupts off
 unsafe impl Sync for IdentCache {}
 static IDENT: IdentCache = IdentCache(
-    [const { UnsafeCell::new(Ident { epoch: 0, tid: 0, tgid: 0, ids: [0; 6], caps: 0, ngroups: 0, groups: [0; LX_GROUPS], ipc_ns: 0, net: false }) }; crate::arch::smp::MAX_CPUS],
+    [const { UnsafeCell::new(Ident { epoch: 0, tid: 0, tgid: 0, ids: [0; 6], caps: 0, ngroups: 0, groups: [0; LX_GROUPS], ipc_ns: 0, net: 0 }) }; crate::arch::smp::MAX_CPUS],
 );
 
 // wave6 G20 begin
@@ -1973,7 +1980,7 @@ fn ident() -> Option<Ident> {
     if !ok || crate::compat::linux::ptrace::is_traced(tid) {
         return None;
     }
-    let mut n = Ident { epoch, tid, tgid, ids, caps, ngroups: 0, groups: [0; LX_GROUPS], ipc_ns: 0, net: false };
+    let mut n = Ident { epoch, tid, tgid, ids, caps, ngroups: 0, groups: [0; LX_GROUPS], ipc_ns: 0, net: 0 };
     // (never waiting for the process table: see `fast_entry`)
     let procs = crate::compat::linux::proc::PROCS.try_lock()?;
     if let Some(p) = procs.get(&tgid) {
@@ -1981,7 +1988,7 @@ fn ident() -> Option<Ident> {
         n.groups[..k].copy_from_slice(&p.groups[..k]);
         n.ngroups = k as u64;
         n.ipc_ns = p.ns.ipc;
-        n.net = p.ns.net != 0;
+        n.net = p.ns.net; // wave13 GFX: the id (its stack in net-server)
     }
     drop(procs);
     *e = n;
@@ -2117,8 +2124,11 @@ pub fn fast_entry(frame: &SyscallFrame) -> Option<Fast> {
         c.obj_flags = flags;
         held[0] = Some(dev);
     }
-    if bits & (T_FAMILY | T_BYFD) != 0 && id.net {
-        c.obj_flags |= LX_OBJ_FLAGS_NETNS;
+    if bits & (T_FAMILY | T_BYFD) != 0 {
+        c.net_ns = id.net as u32; // wave13 GFX
+        if id.net != 0 {
+            c.obj_flags |= LX_OBJ_FLAGS_NETNS;
+        }
     }
     if bits & T_IPC != 0 {
         c.ipc_ns = id.ipc_ns;
@@ -3095,8 +3105,9 @@ pub fn proc_net_text(file: &str) -> Option<alloc::string::String> {
     if !family_moved(2) || !svc::online(LXS_NET) {
         return None;
     }
-    let isolated = crate::compat::linux::ns::net_isolated() as u64;
-    window_text(LXS_NET, crate::ipc::Message::with_args(MSG_LX_PROC_NET, [code, isolated, 0, 0]), |_| {})
+    // wave13 GFX: the reader's network namespace (its stack's sockets)
+    let ns = crate::compat::linux::ns::net_id();
+    window_text(LXS_NET, crate::ipc::Message::with_args(MSG_LX_PROC_NET, [code, ns, 0, 0]), |_| {})
 }
 
 /// `/proc/keys` for the calling Linux thread, from the key service when the key calls are

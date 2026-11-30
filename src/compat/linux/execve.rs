@@ -280,6 +280,12 @@ fn load(lv: Level, abs_path: String, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], via_s
     // The personality the program runs with: FreeBSD and Mach-O programs, and ELF files
     // of other systems, are refused until a front end exists (crate::personality)
     let pers = crate::personality::choose(data, &abs_path)?;
+    // wave13 GFX (review): a process in Capsicum capability mode runs only FreeBSD programs
+    // (fexecve of a Linux program would leave the Capsicum gate behind)
+    if pers != crate::task::TaskPersonality::FreeBsd && crate::task::with_current_fds_mut(|f| f.cap_mode()) {
+        crate::kprintln!("[exec] {}: capability mode: only FreeBSD programs, ECAPMODE", abs_path);
+        return Err(crate::personality::fbsd_cap_rules::ECAPMODE);
+    }
     // A seccomp filter judges Linux system call numbers: it cannot follow a program
     // into another personality
     if pers != crate::task::TaskPersonality::Linux && crate::task::with_current_task_mut(|t| t.seccomp.mode != 0).unwrap_or(false) {
@@ -581,7 +587,7 @@ fn commit(frame: &mut SyscallFrame, fpu: *mut FpuState, r: Ready) -> i64 {
             // set. Root already holds everything.
             if let Some((fp, fe)) = file_caps {
                 if euid != 0 {
-                    t.caps.permitted |= fp & crate::task::tcb::Caps::FULL;
+                    t.caps.permitted |= fp & crate::task::tcb::Caps::FULL & t.caps.bound; // wave13 GFX: the bound
                     if fe {
                         t.caps.effective = t.caps.permitted;
                     }

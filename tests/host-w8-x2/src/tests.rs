@@ -145,7 +145,7 @@ fn another_layout_starts_fresh() {
 }
 
 fn inet(peer: Option<([u8; 4], u16)>) -> InetRec {
-    InetRec { flags: K_STREAM | K_V6, handles: [0, 0, 3, 41, 0], bound_port: 40000, bound_ip: [127, 0, 0, 1], peer, uid: 1000, inode: 0x8123 }
+    InetRec { flags: K_STREAM | K_V6, handles: [0, 0, 3, 41, 0], bound_port: 40000, bound_ip: [127, 0, 0, 1], peer, uid: 1000, inode: 0x8123, ns: 4026532201 }
 }
 
 #[test]

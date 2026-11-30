@@ -557,6 +557,9 @@ pub struct Caps {
     /// The sets hold capabilities in a user namespace of the process's own: they pass
     /// namespace-scoped checks only, never [`Caps::has`].
     pub in_userns: bool,
+    /// wave13 GFX: the bounding set: no change of ids, `execve` or new user namespace gives
+    /// a capability outside it (a FreeBSD jail's limits on its root; [`Caps::FULL`] else).
+    pub bound: u64,
 }
 
 impl Caps {
@@ -572,7 +575,7 @@ impl Caps {
     /// The sets a process starts with: all for root, none otherwise.
     pub const fn for_euid(euid: u32) -> Self {
         let all = if euid == 0 { Self::FULL } else { 0 };
-        Self { effective: all, permitted: all, keep: false, in_userns: false }
+        Self { effective: all, permitted: all, keep: false, in_userns: false, bound: Self::FULL }
     }
 
     /// True if capability `cap` (a `Caps::*` bit) is effective.
@@ -590,8 +593,8 @@ impl Caps {
 
     /// Enters a new user namespace: every capability, valid inside it only.
     pub fn enter_userns(&mut self) {
-        self.effective = Self::FULL;
-        self.permitted = Self::FULL;
+        self.effective = Self::FULL & self.bound;
+        self.permitted = Self::FULL & self.bound;
         self.in_userns = true;
     }
 
@@ -614,6 +617,15 @@ impl Caps {
         } else if old.1 != 0 && new.1 == 0 {
             self.effective = self.permitted;
         }
+        self.effective &= self.bound; // wave13 GFX
+        self.permitted &= self.bound;
+    }
+
+    /// wave13 GFX: narrows the bounding set to `mask` and drops what falls outside it now.
+    pub fn limit_bound(&mut self, mask: u64) {
+        self.bound &= mask;
+        self.effective &= self.bound;
+        self.permitted &= self.bound;
     }
 
     /// The sets after `execve` (no file capabilities): full for root, none otherwise.
@@ -623,7 +635,7 @@ impl Caps {
     /// * `uid` - Real user ID after execve.
     /// * `euid` - Effective user ID after execve.
     pub fn on_exec(&mut self, uid: u32, euid: u32) {
-        self.permitted = if uid == 0 || euid == 0 { Self::FULL } else { 0 };
+        self.permitted = if uid == 0 || euid == 0 { Self::FULL & self.bound } else { 0 };
         self.effective = if euid == 0 { self.permitted } else { 0 };
         self.keep = false;
     }

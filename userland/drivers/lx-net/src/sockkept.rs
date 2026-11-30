@@ -228,6 +228,9 @@ pub const K_SHUT_RD: u16 = 2;
 pub const K_UDP_USED: u16 = 4;
 pub const K_V6: u16 = 8;
 pub const K_RAW: u16 = 16;
+/// wave13 GFX: the record carries its network namespace (records of an older lx-net do not:
+/// their sockets are in namespace 0).
+pub const K_NS: u16 = 0x4000;
 /// (Set by [`InetRec::encode`] when there is a peer.)
 const K_PEER: u16 = 32;
 
@@ -246,17 +249,19 @@ pub struct InetRec {
     pub uid: u32,
     /// The number `/proc` shows (`socket:[inode]`).
     pub inode: u64,
+    /// wave13 GFX: its network namespace (net-server's stack; 0 the first).
+    pub ns: u32,
 }
 
 impl InetRec {
     /// Bytes of an encoded record before its options (the tests check `encode` against it).
     #[allow(dead_code)]
-    pub const LEN: usize = 1 + 2 + 20 + 2 + 4 + 4 + 2 + 4 + 8;
+    pub const LEN: usize = 1 + 2 + 20 + 2 + 4 + 4 + 2 + 4 + 8 + 4;
 
     /// Appends the record (kind byte first) to `out`.
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.push(KIND_INET);
-        let f = (self.flags & !K_PEER) | if self.peer.is_some() { K_PEER } else { 0 };
+        let f = (self.flags & !K_PEER) | if self.peer.is_some() { K_PEER } else { 0 } | K_NS;
         out.extend_from_slice(&f.to_le_bytes());
         for h in self.handles {
             out.extend_from_slice(&h.to_le_bytes());
@@ -268,6 +273,7 @@ impl InetRec {
         out.extend_from_slice(&pport.to_le_bytes());
         out.extend_from_slice(&self.uid.to_le_bytes());
         out.extend_from_slice(&self.inode.to_le_bytes());
+        out.extend_from_slice(&self.ns.to_le_bytes()); // wave13 GFX
     }
 
     /// The record at the start of `d` and what follows it (the options), `None` if `d` is
@@ -288,7 +294,8 @@ impl InetRec {
         let pport = r.u16()?;
         let uid = r.u32()?;
         let inode = r.u64()?;
-        let rec = Self { flags: f & !K_PEER, handles, bound_port, bound_ip, peer: (f & K_PEER != 0).then_some((pip, pport)), uid, inode };
+        let ns = if f & K_NS != 0 { r.u32()? } else { 0 }; // wave13 GFX (older records: none)
+        let rec = Self { flags: f & !(K_PEER | K_NS), handles, bound_port, bound_ip, peer: (f & K_PEER != 0).then_some((pip, pport)), uid, inode, ns };
         Some((rec, r.rest()))
     }
 }

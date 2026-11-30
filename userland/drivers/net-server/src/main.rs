@@ -34,6 +34,9 @@ mod marks;
 mod net;
 mod nic;
 mod stack;
+// wave13 GFX: one stack per network namespace, virtual links
+mod netns;
+mod vnet;
 
 use alloc::vec::Vec;
 use spin::Mutex;
@@ -122,10 +125,12 @@ static OWNERS: Mutex<alloc::collections::BTreeMap<u32, (u8, u8)>> = Mutex::new(a
 
 fn own(h: u32, tag: u64, kind: u8) {
     OWNERS.lock().insert(h, (tag as u8, kind));
+    netns::note(h); // wave13 GFX: made in the current namespace
 }
 
 fn disown(h: u32) {
     OWNERS.lock().remove(&h);
+    netns::forget(h);
 }
 
 fn tag_of(h: u32) -> u64 {
@@ -137,6 +142,7 @@ fn tag_of(h: u32) -> u64 {
 fn client_reset(tag: u64, keep: &[u32]) -> i64 {
     let handles: Vec<(u32, u8)> = OWNERS.lock().iter().filter(|(h, o)| o.0 as u64 == tag && !keep.contains(h)).map(|(h, o)| (*h, o.1)).collect();
     for &(h, kind) in &handles {
+        netns::enter(netns::ns_of(h)); // wave13 GFX
         match kind {
             H_TCP => stack::tcp_close(h),
             H_BIND => stack::tcp_unbind(h),
@@ -146,6 +152,7 @@ fn client_reset(tag: u64, keep: &[u32]) -> i64 {
         }
         disown(h);
     }
+    netns::enter(0);
     handles.len() as i64
 }
 
@@ -261,6 +268,23 @@ fn dhcp_start() {
 fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
     let a = m.args;
     let h = a[0] as u32;
+    // wave13 GFX begin: the request's network namespace
+    let label = m.label as u32;
+    let creates = matches!(label, MSG_NETS_TCP_CONNECT | MSG_NETS_TCP_BIND | MSG_NETS_UDP_OPEN | MSG_NETS_ICMP_OPEN);
+    if creates && !netns::admit((a[3] >> 32) as u32) {
+        return Some(result(-105)); // ENOBUFS (review: NETS_MAX_STACKS)
+    }
+    netns::enter(match label {
+        MSG_NETS_TCP_CONNECT | MSG_NETS_TCP_BIND | MSG_NETS_UDP_OPEN | MSG_NETS_ICMP_OPEN => (a[3] >> 32) as u32,
+        MSG_NETS_LIST => a[3] as u32,
+        MSG_NETS_DHCP | MSG_NETS_RESOLVE | MSG_NETS_CLIENT_RESET => 0,
+        MSG_NETS_IFLIST..=MSG_NETS_NS_GONE => 0,
+        _ => netns::ns_of(h),
+    });
+    if (MSG_NETS_IFLIST..=MSG_NETS_NS_GONE).contains(&label) {
+        return Some(vnet_request(st, label, a));
+    }
+    // wave13 GFX end
     let r = match m.label as u32 {
         MSG_NETS_TCP_CONNECT => match stack::tcp_connect(ip_of(a[0]), a[1] as u16, (a[2] != 0).then_some(a[2] as u16)) {
             Ok(c) => {
@@ -448,6 +472,179 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
     Some(r)
 }
 
+// wave13 GFX begin: VNET requests (links, addresses, routes of the namespaces)
+/// Linux `IFF_*` bits of an interface record.
+const IFF_UP: u32 = 0x1;
+const IFF_BROADCAST: u32 = 0x2;
+const IFF_LOOPBACK: u32 = 0x8;
+const IFF_RUNNING: u32 = 0x40;
+const IFF_MULTICAST: u32 = 0x1000;
+
+/// One [`NETS_IF_RECORD`].
+#[allow(clippy::too_many_arguments)]
+fn if_record(index: u32, flags: u32, mtu: u32, peer: u32, name: &str, mac: [u8; 6], kind: u32, addrs: &[([u8; 4], u8)], rx: (u64, u64), tx: (u64, u64), peer_ns: u32) -> [u8; NETS_IF_RECORD] {
+    let mut b = [0u8; NETS_IF_RECORD];
+    b[0..4].copy_from_slice(&index.to_le_bytes());
+    b[4..8].copy_from_slice(&flags.to_le_bytes());
+    b[8..12].copy_from_slice(&mtu.to_le_bytes());
+    b[12..16].copy_from_slice(&peer.to_le_bytes());
+    let n = name.len().min(15);
+    b[16..16 + n].copy_from_slice(&name.as_bytes()[..n]);
+    b[32..38].copy_from_slice(&mac);
+    b[40..44].copy_from_slice(&(addrs.len().min(4) as u32).to_le_bytes());
+    b[44..48].copy_from_slice(&kind.to_le_bytes());
+    for (i, (ip, p)) in addrs.iter().take(4).enumerate() {
+        b[48 + i * 8..52 + i * 8].copy_from_slice(&(addr(*ip) as u32).to_le_bytes());
+        b[52 + i * 8..56 + i * 8].copy_from_slice(&(*p as u32).to_le_bytes());
+    }
+    b[80..88].copy_from_slice(&rx.0.to_le_bytes());
+    b[88..96].copy_from_slice(&rx.1.to_le_bytes());
+    b[96..104].copy_from_slice(&tx.0.to_le_bytes());
+    b[104..112].copy_from_slice(&tx.1.to_le_bytes());
+    b[112..116].copy_from_slice(&peer_ns.to_le_bytes());
+    b
+}
+
+/// The prefix length of a netmask.
+fn prefix_of(mask: [u8; 4]) -> u8 {
+    u32::from_be_bytes(mask).count_ones() as u8
+}
+
+/// A 16-byte name in the data area.
+fn name_at(st: &State, off: u64) -> Option<alloc::string::String> {
+    let d = st.data(off, 16)?;
+    let end = d.iter().position(|&c| c == 0).unwrap_or(16);
+    Some(alloc::string::String::from_utf8_lossy(&d[..end]).into_owned())
+}
+
+/// `MSG_NETS_IFLIST` .. `MSG_NETS_NS_GONE`.
+fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
+    let ns = a[0] as u32;
+    let r = match label {
+        MSG_NETS_IFLIST => {
+            let mut recs: Vec<[u8; NETS_IF_RECORD]> = Vec::new();
+            let (lo_bytes, lo_packets) = if ns == 0 { stack::lo_counters() } else { (0, 0) };
+            recs.push(if_record(1, IFF_UP | IFF_LOOPBACK | IFF_RUNNING, 65536, 0, "lo", [0; 6], NETS_LINK_LO, &[([127, 0, 0, 1], 8)], (lo_bytes, lo_packets), (lo_bytes, lo_packets), ns));
+            if ns == 0 && nic::is_present() {
+                let (ip, mask) = {
+                    let i = GLOBAL_INTERFACE.lock();
+                    (i.ip(), i.subnet_mask())
+                };
+                use core::sync::atomic::Ordering::Relaxed;
+                let addrs: Vec<([u8; 4], u8)> = if ip != [0; 4] { alloc::vec![(ip, prefix_of(mask))] } else { Vec::new() };
+                let up = if st.link { IFF_RUNNING } else { 0 };
+                recs.push(if_record(2, IFF_UP | IFF_BROADCAST | IFF_MULTICAST | up, 1500, 0, "eth0", nic::mac_address(), NETS_LINK_ETH, &addrs, (nic::BYTES_RX.load(Relaxed), nic::PACKETS_RX.load(Relaxed)), (nic::BYTES_TX.load(Relaxed), nic::PACKETS_TX.load(Relaxed)), 0));
+            }
+            let net = netns::NET.lock();
+            for l in net.in_ns(ns) {
+                let peer_up = net.links.get(&l.peer).is_some_and(|p| p.up);
+                let flags = if l.up { IFF_UP } else { 0 } | if l.up && peer_up { IFF_RUNNING } else { 0 } | IFF_BROADCAST | IFF_MULTICAST;
+                let peer_ns = net.links.get(&l.peer).map_or(0, |p| p.ns);
+                recs.push(if_record(l.index, flags, l.mtu, l.peer, &l.name, l.mac, l.kind, &l.addrs, l.rx, l.tx, peer_ns));
+            }
+            drop(net);
+            let n = recs.len().min(a[2] as usize);
+            match st.data(a[1], (n * NETS_IF_RECORD) as u64) {
+                Some(d) => {
+                    for (i, r) in recs.iter().take(n).enumerate() {
+                        d[i * NETS_IF_RECORD..(i + 1) * NETS_IF_RECORD].copy_from_slice(r);
+                    }
+                    recs.len() as i64
+                }
+                None => EINVAL,
+            }
+        }
+        MSG_NETS_ROUTES => {
+            let mut recs: Vec<([u8; 4], [u8; 4], u32, u8, u8)> = Vec::new();
+            if ns == 0 {
+                let (ip, mask, gw) = {
+                    let i = GLOBAL_INTERFACE.lock();
+                    (i.ip(), i.subnet_mask(), i.gateway())
+                };
+                if ip != [0; 4] {
+                    if gw != [0; 4] {
+                        recs.push(([0; 4], gw, 2, 0, 2));
+                    }
+                    let net = (u32::from_be_bytes(ip) & u32::from_be_bytes(mask)).to_be_bytes();
+                    recs.push((net, [0; 4], 2, prefix_of(mask), 3));
+                }
+            }
+            let net = netns::NET.lock();
+            for l in net.in_ns(ns) {
+                for (ip, p) in &l.addrs {
+                    let dst = (vnet::ip_u32(*ip) & vnet::mask(*p)).to_be_bytes();
+                    recs.push((dst, [0; 4], l.index, *p, 1));
+                }
+            }
+            if let Some(rs) = net.routes.get(&ns) {
+                for r in rs {
+                    recs.push((r.dst, r.gw, r.link, r.prefix, 0));
+                }
+            }
+            drop(net);
+            let n = recs.len().min(a[2] as usize);
+            match st.data(a[1], (n * NETS_ROUTE_RECORD) as u64) {
+                Some(d) => {
+                    d.fill(0);
+                    for (i, (dst, gw, link, p, fl)) in recs.iter().take(n).enumerate() {
+                        let o = i * NETS_ROUTE_RECORD;
+                        d[o..o + 4].copy_from_slice(&(addr(*dst) as u32).to_le_bytes());
+                        d[o + 4..o + 8].copy_from_slice(&(addr(*gw) as u32).to_le_bytes());
+                        d[o + 8..o + 12].copy_from_slice(&link.to_le_bytes());
+                        d[o + 12] = *p;
+                        d[o + 13] = *fl;
+                    }
+                    recs.len() as i64
+                }
+                None => EINVAL,
+            }
+        }
+        MSG_NETS_LINK_ADD => {
+            let kind = a[1] as u32;
+            let peer_ns = (a[1] >> 32) as u32;
+            let (na, nb) = match (name_at(st, a[2]), name_at(st, a[2] + 16)) {
+                (Some(x), Some(y)) => (x, y),
+                _ => return result(EINVAL),
+            };
+            let r = netns::NET.lock().add_pair_at(kind, ns, &na, peer_ns, &nb, a[3] as u32);
+            IFACE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return match r {
+                Ok((ia, ib)) => reply([0, ia as u64, ib as u64, 0]),
+                Err(e) => result(e),
+            };
+        }
+        MSG_NETS_LINK_SET => {
+            let idx = a[1] as u32;
+            let name = if a[2] == 3 { name_at(st, a[3]) } else { None };
+            let mut net = netns::NET.lock();
+            match a[2] {
+                1 => net.set_up(ns, idx, a[3] != 0).map_or_else(|e| e, |()| 0),
+                2 => net.move_to(ns, idx, a[3] as u32).map_or_else(|e| e, |()| 0),
+                3 => match name {
+                    Some(n) => net.rename(ns, idx, &n).map_or_else(|e| e, |()| 0),
+                    None => EINVAL,
+                },
+                4 => net.set_mtu(ns, idx, a[3] as u32).map_or_else(|e| e, |()| 0),
+                _ => EINVAL,
+            }
+        }
+        MSG_NETS_LINK_DEL => netns::NET.lock().delete(ns, a[1] as u32).map_or_else(|e| e, |()| 0),
+        MSG_NETS_ADDR => netns::NET.lock().address(ns, a[1] as u32, ip_of(a[2]), (a[2] >> 32) as u8, a[3] != 0).map_or_else(|e| e, |()| 0),
+        MSG_NETS_ROUTE => netns::NET.lock().route(ns, ip_of(a[1]), (a[1] >> 32) as u8, ip_of(a[2]), (a[3] >> 32) as u32, a[3] & 1 != 0).map_or_else(|e| e, |()| 0),
+        MSG_NETS_NS_GONE => {
+            // (the stack and links go once its connections are done: the last process may
+            // have closed a socket with data still queued, as Linux keeps the namespace
+            // while its sockets live)
+            netns::doom(ns);
+            0
+        }
+        _ => ENOSYS,
+    };
+    IFACE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    result(r)
+}
+// wave13 GFX end
+
 /// `MSG_NETS_LIST`: writes up to `cap` records of table `kind` at `off`; returns how many.
 fn list(st: &State, kind: u64, off: u64, cap: u64) -> i64 {
     let mut recs: Vec<[u64; 6]> = Vec::new();
@@ -491,12 +688,27 @@ fn list(st: &State, kind: u64, off: u64, cap: u64) -> i64 {
 /// Publishes readiness changes, the interface and counters; rings the doorbell if any
 /// socket changed.
 fn publish(st: &mut State) {
-    let words = stack::readiness();
+    // wave13 GFX: the sockets of every namespace entered since the last round (one readiness
+    // table); the idle namespaces' words stand
+    let mut words = Vec::new();
+    let visited = netns::take_touched();
+    for &ns in &visited {
+        netns::enter(ns);
+        words.extend(stack::readiness());
+    }
+    netns::enter(0);
+    netns::take_touched(); // (the visits above are not changes)
+    let idle = netns::idle_handles(&visited);
     // wave10 GN: the live slots marked with the round's number (no 4 KiB array made and
     // cleared per run)
     st.live.next_round();
     let before = st.event_head;
     let mut slots = Vec::with_capacity(words.len());
+    for h in idle {
+        let slot = stack::slot_of(h);
+        st.live.mark(slot);
+        slots.push(slot);
+    }
     for (id, w) in words {
         let slot = stack::slot_of(id);
         st.live.mark(slot);
@@ -554,6 +766,7 @@ fn publish(st: &mut State) {
 /// Work besides requests: received frames (after an interrupt or on `poll_nic`), loopback,
 /// timers, DHCP and DNS progress.
 fn background(st: &mut State, poll_nic: bool) {
+    netns::enter(0); // wave13 GFX: the card, DHCP and DNS are namespace 0's
     let now = sys::uptime_ticks();
     if poll_nic && nic::is_present() {
         // Until the driver has nothing more (each round is one request to it)
@@ -564,17 +777,22 @@ fn background(st: &mut State, poll_nic: bool) {
             nic::flush();
         }
     }
+    // wave13 GFX: loopback, virtual links and closed connections in every namespace
     for _ in 0..16 {
-        if !stack::poll_loopback() {
+        let mut more = false;
+        netns::each_busy(|_| more |= stack::poll_loopback());
+        more |= netns::deliver();
+        if !more {
             break;
         }
     }
     // wave10 GN: closed connections nobody holds go now, not at the next timer round (every
     // lookup scans the connections)
-    stack::forget_closed();
+    netns::each_busy(|_| stack::forget_closed());
     if now >= st.next_timer {
         st.next_timer = now + TIMER_TICKS;
-        stack::run_timers();
+        netns::each_busy(|_| stack::run_timers());
+        netns::reap(); // wave13 GFX: gone namespaces whose connections are done
         if let Some(msg) = DHCP.lock().timer(now) {
             dhcp_send(&msg);
         }
@@ -643,7 +861,7 @@ fn background(st: &mut State, poll_nic: bool) {
 
 /// How long the loop may wait for a request or notification (ticks; 0: forever).
 fn wait_ticks(st: &State) -> u64 {
-    if stack::loopback_pending() {
+    if stack::loopback_pending() || netns::others_busy() {
         return 1;
     }
     if stack::timers_armed() || DHCP.lock().busy() || !st.lookups.is_empty() {

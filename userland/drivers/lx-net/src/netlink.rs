@@ -19,7 +19,6 @@ use hydra_rt::protocol::*;
 
 use crate::client::Cx;
 use crate::lock::YLock;
-use crate::netc;
 use crate::socket::{Out, Prog};
 
 const EAGAIN: i64 = -11;
@@ -287,147 +286,12 @@ pub fn unpin(token: u64) {
 // The interfaces, as the kernel's rtnetlink.rs describes them
 // ----------------------------------------------------------------------
 
-fn attr(out: &mut Vec<u8>, ty: u16, data: &[u8]) {
-    out.extend_from_slice(&((4 + data.len()) as u16).to_le_bytes());
-    out.extend_from_slice(&ty.to_le_bytes());
-    out.extend_from_slice(data);
-    while out.len() % 4 != 0 {
-        out.push(0);
-    }
-}
-
-fn message(out: &mut Vec<u8>, ty: u16, flags: u16, seq: u32, port: u32, body: &[u8]) {
-    out.extend_from_slice(&((16 + body.len()) as u32).to_le_bytes());
-    out.extend_from_slice(&ty.to_le_bytes());
-    out.extend_from_slice(&flags.to_le_bytes());
-    out.extend_from_slice(&seq.to_le_bytes());
-    out.extend_from_slice(&port.to_le_bytes());
-    out.extend_from_slice(body);
-    while out.len() % 4 != 0 {
-        out.push(0);
-    }
-}
-
-/// The Ethernet interface's `(mac, ip, netmask, gateway)`, if it has an address and the
-/// caller can see it.
-fn ethernet(isolated: bool) -> Option<([u8; 6], [u8; 4], [u8; 4], [u8; 4])> {
-    let i = netc::iface();
-    if isolated || !i.present {
-        return None;
-    }
-    (i.ip != [0; 4]).then_some((i.mac, i.ip, i.mask, i.gateway))
-}
-
-fn links(isolated: bool) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    // wave11 GD: with their traffic counters (System Monitor's network rates): 296 bytes
-    // more per link (IFLA_STATS 100, IFLA_STATS64 196 with headers); the whole dump (lo and
-    // eth0, about 0.8 KiB) is one datagram, far below the 4 KiB+ that glibc's getifaddrs
-    // and libnl start their receive buffers at
-    let traffic = netc::traffic();
-    let link = |kind: u16, index: i32, flags: u32, name: &[u8], mac: &[u8], broadcast: &[u8], mtu: u32| {
-        let mut b = Vec::new();
-        b.extend_from_slice(&[0, 0]);
-        b.extend_from_slice(&kind.to_le_bytes());
-        b.extend_from_slice(&index.to_le_bytes());
-        b.extend_from_slice(&flags.to_le_bytes());
-        b.extend_from_slice(&0u32.to_le_bytes());
-        attr(&mut b, 3, name);
-        attr(&mut b, 4, &mtu.to_le_bytes());
-        attr(&mut b, 1, mac);
-        attr(&mut b, 2, broadcast);
-        attr(&mut b, 16, &[6]);
-        // (a process in a network namespace of its own sees no traffic, as /proc/net/dev)
-        let t = if isolated {
-            crate::linkstats::Traffic::default()
-        } else {
-            let (rx_packets, rx_bytes, tx_packets, tx_bytes) = traffic[(index as usize - 1).min(1)];
-            crate::linkstats::Traffic { rx_packets, rx_bytes, tx_packets, tx_bytes }
-        };
-        attr(&mut b, crate::linkstats::IFLA_STATS, &crate::linkstats::stats32(t));
-        attr(&mut b, crate::linkstats::IFLA_STATS64, &crate::linkstats::stats64(t));
-        b
-    };
-    out.push(link(772, 1, 0x1 | 0x8 | 0x40 | 0x10000, b"lo\0", &[0; 6], &[0; 6], 65536));
-    if let Some((mac, ..)) = ethernet(isolated) {
-        out.push(link(1, 2, 0x1 | 0x2 | 0x40 | 0x1000 | 0x10000, b"eth0\0", &mac, &[0xff; 6], 1500));
-    }
-    out
-}
-
-fn addresses(family: u8, isolated: bool) -> Vec<Vec<u8>> {
-    let mut out = if family == 10 { Vec::new() } else { addresses4(isolated) };
-    if family == 0 || family == 10 {
-        let addr6 = |index: u32, ip: [u8; 16], prefix: u8, scope: u8| {
-            let mut b = alloc::vec![10u8, prefix, 0x80, scope];
-            b.extend_from_slice(&index.to_le_bytes());
-            attr(&mut b, 1, &ip);
-            attr(&mut b, 8, &0x80u32.to_le_bytes());
-            b
-        };
-        let mut lo = [0u8; 16];
-        lo[15] = 1;
-        out.push(addr6(1, lo, 128, 254));
-        if let Some(ll) = netc::link_local6() {
-            if ethernet(isolated).is_some() {
-                out.push(addr6(2, ll, 64, 253));
-            }
-        }
-    }
-    out
-}
-
-fn addresses4(isolated: bool) -> Vec<Vec<u8>> {
-    let addr = |index: u32, ip: [u8; 4], prefix: u8, scope: u8, label: &[u8], broadcast: Option<[u8; 4]>| {
-        let mut b = alloc::vec![AF_INET, prefix, 0x80, scope];
-        b.extend_from_slice(&index.to_le_bytes());
-        attr(&mut b, 1, &ip);
-        attr(&mut b, 2, &ip);
-        if let Some(bc) = broadcast {
-            attr(&mut b, 4, &bc);
-        }
-        attr(&mut b, 3, label);
-        attr(&mut b, 8, &0x80u32.to_le_bytes());
-        b
-    };
-    let mut out = alloc::vec![addr(1, [127, 0, 0, 1], 8, 254, b"lo\0", None)];
-    if let Some((_, ip, mask, _)) = ethernet(isolated) {
-        let prefix = u32::from_be_bytes(mask).count_ones() as u8;
-        let bc = (u32::from_be_bytes(ip) | !u32::from_be_bytes(mask)).to_be_bytes();
-        out.push(addr(2, ip, prefix, 0, b"eth0\0", Some(bc)));
-    }
-    out
-}
-
-fn routes(isolated: bool) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    if let Some((_, ip, mask, gateway)) = ethernet(isolated) {
-        let route = |dst_len: u8, protocol: u8, scope: u8| {
-            let mut b = alloc::vec![AF_INET, dst_len, 0, 0, 254, protocol, scope, 1];
-            b.extend_from_slice(&0u32.to_le_bytes());
-            attr(&mut b, 15, &254u32.to_le_bytes());
-            b
-        };
-        let prefix = u32::from_be_bytes(mask).count_ones() as u8;
-        if gateway != [0; 4] {
-            let mut b = route(0, 16, 0);
-            attr(&mut b, 5, &gateway);
-            attr(&mut b, 4, &2u32.to_le_bytes());
-            out.push(b);
-        }
-        let mut b = route(prefix, 2, 253);
-        attr(&mut b, 1, &(u32::from_be_bytes(ip) & u32::from_be_bytes(mask)).to_be_bytes());
-        attr(&mut b, 7, &ip);
-        attr(&mut b, 4, &2u32.to_le_bytes());
-        out.push(b);
-    }
-    out
-}
-
+// wave13 GFX: the message builders and the dumps moved to `rtnl.rs` (per network
+// namespace, with changes)
 impl Nl {
     /// Answers the requests in one sent datagram (a routing socket), queueing a reply
     /// datagram for each.
-    fn handle(&self, data: &[u8], isolated: bool) {
+    fn handle(&self, cx: &Cx, data: &[u8], ns: u32) {
         if !self.route {
             return;
         }
@@ -438,39 +302,12 @@ impl Nl {
             if len < 16 || off + len > data.len() {
                 break;
             }
-            let ty = u16::from_le_bytes([data[off + 4], data[off + 5]]);
-            let flags = u16::from_le_bytes([data[off + 6], data[off + 7]]);
-            let seq = u32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap());
-            let dump = flags & NLM_F_DUMP == NLM_F_DUMP;
+            // wave13 GFX: answered from (and changing) the caller's namespace's stack
             let mut reply = Vec::new();
-            let parts = match ty {
-                RTM_GETLINK if dump => Some((RTM_NEWLINK, links(isolated))),
-                RTM_GETADDR if dump => Some((RTM_NEWADDR, addresses(data.get(off + 16).copied().unwrap_or(0), isolated))),
-                RTM_GETROUTE if dump => Some((RTM_NEWROUTE, routes(isolated))),
-                _ => None,
-            };
-            match parts {
-                Some((kind, bodies)) => {
-                    for b in bodies {
-                        message(&mut reply, kind, NLM_F_MULTI, seq, port, &b);
-                    }
-                    message(&mut reply, NLMSG_DONE, NLM_F_MULTI, seq, port, &0i32.to_le_bytes());
-                }
-                None => {
-                    // lo is always up with 127.0.0.1 (bubblewrap's new namespace setup
-                    // succeeds); any other change is refused
-                    let index = data.get(off + 20..off + 24).map(|b| i32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
-                    let error = match ty {
-                        RTM_NEWLINK | RTM_NEWADDR if index == 1 => 0,
-                        RTM_NEWLINK | RTM_NEWADDR | 17 | 21 | 25 => -1,
-                        _ => EOPNOTSUPP as i32,
-                    };
-                    let mut b = error.to_le_bytes().to_vec();
-                    b.extend_from_slice(&data[off..off + 16]);
-                    message(&mut reply, NLMSG_ERROR, 0, seq, port, &b);
-                }
+            crate::rtnl::answer(cx, ns, port, &data[off..off + len], &mut reply);
+            if !reply.is_empty() {
+                self.replies.lock().push_back((0, reply));
             }
-            self.replies.lock().push_back((0, reply));
             off += (len + 3) & !3;
         }
     }
@@ -528,7 +365,7 @@ fn iovecs(cx: &Cx, msg: &[u8]) -> Result<Vec<(u64, usize)>, i64> {
 pub fn call(cx: &Cx, _prog: &mut Prog) -> Out {
     let Some(s) = sock_of(cx.c.obj as u32) else { return Out::Done(-9) };
     let a = cx.args;
-    let isolated = cx.c.obj_flags & LX_OBJ_FLAGS_NETNS != 0;
+    let ns = cx.c.net_ns; // wave13 GFX: the caller's network namespace
     let nb = |flags: u64| cx.nonblock() || flags & MSG_DONTWAIT != 0;
     let r = match cx.nr {
         49 => {
@@ -565,7 +402,7 @@ pub fn call(cx: &Cx, _prog: &mut Prog) -> Out {
         }
         44 | 1 => match cx.copy_in_any(a[1], (a[2] as usize).min(65536)) {
             Ok(d) => {
-                s.handle(&d, isolated);
+                s.handle(cx, &d, ns);
                 a[2] as i64
             }
             Err(e) => e,
@@ -585,7 +422,7 @@ pub fn call(cx: &Cx, _prog: &mut Prog) -> Out {
                     Err(e) => return Out::Done(e),
                 }
             }
-            s.handle(&data, isolated);
+            s.handle(cx, &data, ns);
             data.len() as i64
         }
         45 | 0 => {

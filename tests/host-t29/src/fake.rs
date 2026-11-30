@@ -178,12 +178,20 @@ pub fn reset() {
 // ------------------------------------------------------------------- tasks
 
 /// The kernel's capability sets (mirror of `task::tcb::Caps`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Caps {
     pub effective: u64,
     pub permitted: u64,
     pub keep: bool,
     pub in_userns: bool,
+    /// wave13 GFX: the bounding set (a jail's limits).
+    pub bound: u64,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Caps { effective: 0, permitted: 0, keep: false, in_userns: false, bound: Self::FULL }
+    }
 }
 
 impl Caps {
@@ -193,13 +201,13 @@ impl Caps {
     pub const SYS_BOOT: u64 = 1 << 22;
     pub const fn for_euid(euid: u32) -> Self {
         let all = if euid == 0 { Self::FULL } else { 0 };
-        Self { effective: all, permitted: all, keep: false, in_userns: false }
+        Self { effective: all, permitted: all, keep: false, in_userns: false, bound: Self::FULL }
     }
     pub fn has(&self, cap: u64) -> bool {
         !self.in_userns && self.effective & cap != 0
     }
     pub fn on_exec(&mut self, uid: u32, euid: u32) {
-        self.permitted = if uid == 0 || euid == 0 { Self::FULL } else { 0 };
+        self.permitted = if uid == 0 || euid == 0 { Self::FULL & self.bound } else { 0 };
         self.effective = if euid == 0 { self.permitted } else { 0 };
         self.keep = false;
     }
@@ -559,6 +567,10 @@ impl Default for FdTable {
 }
 
 impl FdTable {
+    /// *stub* wave13 GFX: Capsicum's capability mode (never on the host).
+    pub fn cap_mode(&self) -> bool {
+        false
+    }
     /// A copy for a new process (`fork`, `unshare(CLONE_FILES)`, `execve`).
     pub fn fork_copy(&self) -> FdTable {
         self.clone()

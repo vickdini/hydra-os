@@ -2108,6 +2108,12 @@ pub struct LxTaskInfo {
     pub ns_inits: [u64; LX_INFO_NS],
     /// The executable's file name, at most 15 bytes, NUL-padded (`comm`).
     pub comm: [u8; 16],
+    // wave13 GFX begin
+    /// The FreeBSD jail the process is in (0: none; `ki_jid`).
+    pub jail: u32,
+    /// Its network namespace (0: the first one; the id net-server's stacks go by).
+    pub net_ns: u32,
+    // wave13 GFX end
 }
 
 /// What [`LX_INFO_SYS`] tells about the system.
@@ -2694,7 +2700,7 @@ pub const LXP_ATTR_SET: u64 = 9;
 /// (0: the initial one), `a[9]` bit 0: that user namespace lies within the
 /// caller's, bit 1: it is the caller's; `a[10]` its PID namespace against the caller's: 0
 /// the same, 1 below it, 2 neither; `a[11]` live threads; `a[12]` 1: `setgroups` is denied
-/// in its user namespace.
+/// in its user namespace; (wave13 GFX) `a[13]` its FreeBSD jail (0: none).
 pub const LXP_NS_GET: u64 = 10;
 /// `a[0]` a descriptor of the caller (a pidfd or a `/proc/<pid>/ns/*` file), `a[1]` setns's
 /// `nstype` → `a[0]` the process it names, `a[1]` the `CLONE_NEW*` kinds to join.
@@ -3357,3 +3363,52 @@ pub const LX_KCALL_KQWATCH: u64 = 0x6794;
 /// FreeBSD's `ki_tdev`/`ki_tpgid` (`ps`'s TT column).
 pub const LX_TTY_OP_CTTY: u64 = 48;
 // wave13 GFC end
+
+// wave13 GFX begin: VNET: net-server's stacks per network namespace and their virtual links
+// (decision 46; net-server `netns.rs`, `vnet.rs`). The creating requests (`TCP_CONNECT`,
+// `TCP_BIND`, `UDP_OPEN`, `ICMP_OPEN`) carry the namespace in `a[3] >> 32` (the client tag
+// stays in the low byte); `MSG_NETS_LIST` in `a[3]`; every other request is answered in the
+// namespace its handle was made in. Namespace ids are the kernel's (`Ns::net`; 0 the first).
+/// Interfaces of namespace `[ns, offset, capacity]` -> count; [`NETS_IF_RECORD`] bytes each:
+/// `index u32, flags u32 (IFF_*), mtu u32, peer index u32, name[16], mac[8], naddr u32,
+/// kind u32 (NETS_LINK_*), 4 x (addr u32 as in the other words, prefix u32), rx bytes u64,
+/// rx packets u64, tx bytes u64, tx packets u64, peer namespace u32, pad u32`.
+pub const MSG_NETS_IFLIST: u32 = 0x9040;
+/// Bytes per [`MSG_NETS_IFLIST`] record.
+pub const NETS_IF_RECORD: usize = 128;
+/// Routes of namespace `[ns, offset, capacity]` -> count; [`NETS_ROUTE_RECORD`] bytes each:
+/// `dst u32, gw u32, link index u32, prefix u8, flags u8 (1 the subnet of an address, 2 via
+/// the card), pad`.
+pub const MSG_NETS_ROUTES: u32 = 0x9041;
+/// Bytes per [`MSG_NETS_ROUTES`] record.
+pub const NETS_ROUTE_RECORD: usize = 16;
+/// A pair of links `[ns, kind | peer ns << 32, offset of two 16-byte names (empty: chosen),
+/// index (0: the next; else this one and the next, for a replay)]` -> `[0, index of the end
+/// in ns, index of the peer]`.
+pub const MSG_NETS_LINK_ADD: u32 = 0x9042;
+/// Changes a link `[ns, index, op, value]`: op 1 up (value 1) or down, 2 move to namespace
+/// `value`, 3 rename (16-byte name at data offset `value`), 4 MTU.
+pub const MSG_NETS_LINK_SET: u32 = 0x9043;
+/// Deletes a link and its peer `[ns, index]`.
+pub const MSG_NETS_LINK_DEL: u32 = 0x9044;
+/// An address `[ns, index, addr | prefix << 32, 1 add / 0 delete]`.
+pub const MSG_NETS_ADDR: u32 = 0x9045;
+/// A route `[ns, dst | prefix << 32, gateway, 1 add / 0 delete | link index << 32]`.
+pub const MSG_NETS_ROUTE: u32 = 0x9046;
+/// Namespace `[ns]` is gone: its stack goes, its links go back to the first one.
+pub const MSG_NETS_NS_GONE: u32 = 0x9047;
+/// Note to lx-net: network namespace `a` has no process left and no jail holds it (lx-net
+/// sends [`MSG_NETS_NS_GONE`]).
+pub const LX_NOTE_NETNS: u64 = 14;
+/// Most network stacks net-server keeps (namespace 0 included): a new namespace beyond them
+/// gets `ENOBUFS` on its first socket.
+pub const NETS_MAX_STACKS: usize = 256;
+/// Link kinds: the loopback, the card, an `epair` end, a `veth` end.
+pub const NETS_LINK_LO: u32 = 0;
+/// See [`NETS_LINK_LO`].
+pub const NETS_LINK_ETH: u32 = 1;
+/// See [`NETS_LINK_LO`].
+pub const NETS_LINK_EPAIR: u32 = 2;
+/// See [`NETS_LINK_LO`].
+pub const NETS_LINK_VETH: u32 = 3;
+// wave13 GFX end

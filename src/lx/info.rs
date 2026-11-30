@@ -288,7 +288,10 @@ pub mod glue {
     /// `SYS_LX_OBJ` operations 56..=61 for host `h` (only the host of linux-server's
     /// services may ask).
     pub fn ctl(h: crate::ipc::protocol::SvcId, op: u64, a: u64, b: u64, c: u64) -> i64 {
-        if h != crate::lx::svc::host_of(LXS_LINUX) && h != crate::lx::svc::host_of(LXS_PROC) {
+        // (wave13 GFX: lx-net asks LX_INFO_TASK for a process's network namespace: `ip link
+        // ... netns PID`)
+        let net = h == crate::lx::svc::host_of(crate::ipc::protocol::LXS_NET) && op == LX_INFO_TASK;
+        if h != crate::lx::svc::host_of(LXS_LINUX) && h != crate::lx::svc::host_of(LXS_PROC) && !net {
             return EPERM;
         }
         match op {
@@ -390,7 +393,7 @@ pub mod glue {
             return e;
         }
         // wave11 GP: a process outside the caller's PID namespace is not there
-        if !visible(pid, init, p) {
+        if !visible(pid, init, p) || !crate::personality::fbsd_jail::sees(ctgid, pid) {
             return ESRCH;
         }
         match fill_task(pid, tid, init, who & LX_INFO_TASK_NOMEM == 0).map(|i| if t != 0 { thread_view(i, tid) } else { i }) {
@@ -452,6 +455,8 @@ pub mod glue {
         // (wave10 G7b-1: the thread's PR_SET_NAME name when it has one)
         let comm = crate::lx::proc::comm_of(tid).unwrap_or_else(|| comm_of(&exe));
         let mut i = LxTaskInfo { pid: to_caller(pid, init), tid: to_caller(tid, init), ids, comm, ..Default::default() };
+        i.jail = crate::personality::fbsd_jail::jail_of(pid); // wave13 GFX
+        i.net_ns = crate::compat::linux::proc::PROCS.lock().get(&pid).map_or(0, |p| p.ns.net as u32);
         // wave9 G7a: the tree through the process-identity primitive
         let crate::lx::proc::Tree { ppid, pgid, sid, threads, start, zombie, pid_inits: inits } =
             crate::lx::proc::task_tree(pid).unwrap_or(crate::lx::proc::Tree { ppid: 0, pgid: pid, sid: pid, threads: 1, start: 0, zombie: false, pid_inits: Vec::new() });
@@ -541,7 +546,7 @@ pub mod glue {
             Err(e) => return e,
         };
         let pid = resolve_pid(who, ctgid, init);
-        if !visible(pid, init, who) {
+        if !visible(pid, init, who) || !crate::personality::fbsd_jail::sees(ctgid, pid) {
             return ESRCH; // wave11 GP
         }
         let Some((fallback, service)) = crate::task::SCHEDULER.lock().with_process(pid, |t| (t.cmdline.clone(), t.service.is_some())) else { return ESRCH };
@@ -561,7 +566,7 @@ pub mod glue {
             Err(e) => return e,
         };
         let pid = resolve_pid(who, ctgid, init);
-        if !visible(pid, init, who) {
+        if !visible(pid, init, who) || !crate::personality::fbsd_jail::sees(ctgid, pid) {
             return ESRCH; // wave11 GP
         }
         // (wave10 G8-1: + the target's permitted capabilities)
@@ -589,7 +594,7 @@ pub mod glue {
         };
         let Ok(cap) = check_len(len) else { return EINVAL };
         let pid = resolve_pid(who, ctgid, init);
-        if !visible(pid, init, who) {
+        if !visible(pid, init, who) || !crate::personality::fbsd_jail::sees(ctgid, pid) {
             return ESRCH; // wave11 GP
         }
         // (wave10 G8-1: + the target's permitted capabilities)

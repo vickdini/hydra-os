@@ -7,8 +7,9 @@
 //!   `gid_map` and `setgroups` work as on Linux for an unprivileged writer: one line
 //!   mapping the creator's own ID, written once (`gid_map` only after `setgroups` is
 //!   `deny`). `getuid` and friends report IDs as the namespace sees them (unmapped: 65534).
-//! - **Network namespaces**: a process in a new one has no network: IPv4 addresses are
-//!   unreachable (`connect`, `sendto`, `bind` fail with `ENETUNREACH`).
+//! - **Network namespaces** (wave13 GFX): each has a TCP/IP stack of its own in net-server
+//!   (its loopback, sockets, ports, the `veth`/`epair` links it is given): a new one reaches
+//!   nothing else until a link joins it to another (`docs/personality-design.md` 4.13).
 //! - **PID namespaces**: the first process in a new one (its init) sees itself, and is
 //!   seen by the processes in the namespace, as PID 1 (`getpid`, `gettid` of its main
 //!   thread, `kill`/`tgkill`/`wait4` targets), its parent as 0, and its namespace dies
@@ -155,6 +156,11 @@ pub struct Ns {
     pub uts: u64,
     /// Cgroup namespace.
     pub cgroup: u64,
+    // wave13 GFX begin: not a namespace, but inherited the same way (every child, kept by
+    // execve, never left): the FreeBSD jail the process is in
+    /// The jail (`crate::personality::fbsd_jail`; 0: none, the host).
+    pub jail: u32,
+    // wave13 GFX end
 }
 
 impl Ns {
@@ -398,11 +404,15 @@ pub fn sys_unshare(flags: u64) -> i64 {
     };
     let mine = current_ns();
     let old_mnt = mine.mnt;
+    let old_net = mine.net; // wave13 GFX
     let mut plan = plan_new(&mine, ns_flags, true);
     if let Some(u) = user.clone() {
         plan.insert(0, NsChange::User(Some(u)));
     }
     let new_mnt = mech::ns_set(pid, &plan).map_or(0, |ids| ids.mnt);
+    if ns_flags & CLONE_NEWNET != 0 {
+        net_maybe_gone(old_net); // wave13 GFX
+    }
     // wave7 G7-3: vfs-server copies the table; the old namespace may be empty now (both
     // posted with the process table held: ordered with every other namespace note)
     if ns_flags & CLONE_NEWNS != 0 {
@@ -508,6 +518,33 @@ pub fn ipc_ns() -> u64 {
 /// network).
 pub fn net_isolated() -> bool {
     current_ns().net != 0
+}
+
+/// wave13 GFX: the calling process's network namespace (0: the first one): the stack
+/// net-server answers its sockets from.
+pub fn net_id() -> u64 {
+    current_ns().net
+}
+
+/// wave13 GFX (review): network namespace `ns` lost a process (exit, `unshare`, `setns`) or
+/// its jail: with no live process in it and no jail holding it, lx-net is told (it has
+/// net-server drop the namespace's stack and give its links back to the first namespace).
+pub fn net_maybe_gone(ns: u64) {
+    if ns == 0 {
+        return;
+    }
+    let empty = !super::proc::PROCS.lock().values().any(|p| !p.zombie && p.ns.net == ns);
+    if empty && !crate::personality::fbsd_jail::holds_net(ns) {
+        note_netns_gone(ns);
+    }
+}
+
+/// Tells lx-net that network namespace `ns` is gone.
+pub fn note_netns_gone(ns: u64) {
+    let h = crate::lx::svc::host_of(crate::ipc::protocol::LXS_NET);
+    if h != 0 {
+        crate::lx::note_to(h, crate::ipc::protocol::LX_NOTE_NETNS, ns, 0, 0);
+    }
 }
 
 /// Whether `rest` (a path after `/proc/`) is one of the namespace files of a process:
@@ -753,7 +790,7 @@ pub fn ns_fd_target(fds: &crate::fs::FdTable, fd: u64, nstype: u64) -> Result<(u
 /// cgroup), its user namespace's owner (0: the initial one), bit 0 "its user namespace lies
 /// within the caller's" | bit 1 "it is the caller's", its PID namespace against the
 /// caller's (0 the same, 1 below, 2 neither), its live threads, `setgroups` denied.
-pub fn ns_facts(target: u64, caller: u64) -> Option<[u64; 13]> {
+pub fn ns_facts(target: u64, caller: u64) -> Option<[u64; 14]> {
     let theirs = ns_of(target)?;
     let mine = ns_of(caller).unwrap_or_default();
     let ids = mech::NsIds::of(&theirs);
@@ -785,6 +822,7 @@ pub fn ns_facts(target: u64, caller: u64) -> Option<[u64; 13]> {
         pid_rel,
         super::proc::thread_ids_of(target).len() as u64,
         deny as u64,
+        theirs.jail as u64, // wave13 GFX: its FreeBSD jail (0: none)
     ])
 }
 // wave10 G7b-1 end

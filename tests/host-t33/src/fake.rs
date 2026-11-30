@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 thread_local! {
+    /// wave13 GFX: `extra::uts_set` calls (namespace id, host name).
+    pub static NETNS_GONE: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    pub static UTS_SET: RefCell<Vec<(u64, alloc::string::String)>> = const { RefCell::new(Vec::new()) };
     /// Effective capability bits of the "current task". `None` = no task.
     pub static CAPS: Cell<Option<u64>> = const { Cell::new(Some(0)) };
     /// What `signal_pending()` reports.
@@ -123,6 +126,10 @@ impl Caps {
     pub const SETGID: u64 = 1 << 6;
     pub fn has(&self, mask: u64) -> bool {
         self.effective & mask == mask
+    }
+    /// wave13 GFX: *stub* a jail's bound narrows the effective set.
+    pub fn limit_bound(&mut self, mask: u64) {
+        self.effective &= mask;
     }
 }
 
@@ -504,6 +511,18 @@ pub struct Process {
     /// wave13 FC: the process id and job-control stop (procctl's reaper tree).
     pub pid: u64,
     pub stopped: bool,
+    /// wave13 GFX: the namespace word the Capsicum and jail code read.
+    pub ns: FakeNs,
+}
+
+/// wave13 GFX: *stub* the parts of `compat::linux::ns::Ns` Capsicum and jails read.
+#[derive(Default, Clone)]
+pub struct FakeNs {
+    pub cap_mode: bool,
+    pub jail: u32,
+    pub uts: u64,
+    pub ipc: u64,
+    pub net: u64,
 }
 
 /// Process table (shared by all test threads, like the kernel's). Key by tgid.
@@ -577,6 +596,13 @@ impl<T> PerCpuPtr<T> {
 /// `crate::compat::linux`.
 pub mod linux_stubs {
     use super::*;
+
+    /// wave13 GFX: *stub* `compat::linux::recent` (openat2's walk): every lookup stays below.
+    pub mod recent {
+        pub fn beneath_ok(_f: &crate::arch::syscall::SyscallFrame, _dirfd: u64, path: &str, _follow: bool) -> Result<(), i64> {
+            if path.contains("escape") { Err(-18) } else { Ok(()) }
+        }
+    }
 
     thread_local! {
         /// Linux calls run through `dispatch_linux_syscall`: (nr, args).
@@ -800,6 +826,10 @@ pub mod linux_stubs {
             crate::fake::POSTED.with_borrow_mut(|v| v.push((pid, sig, 0, 0, 0, 0)));
             process_exists(pid)
         }
+        /// *stub* wave13 GFX: one thread per process on the host.
+        pub fn thread_ids_of(pid: u64) -> Vec<u64> {
+            alloc::vec![pid]
+        }
         pub fn post_process(pid: u64, sig: u32) -> bool {
             SIGNALS.with_borrow_mut(|v| v.push((pid, sig, false)));
             true
@@ -896,6 +926,10 @@ pub mod linux_stubs {
 
     /// *stub* Namespaces.
     pub mod ns {
+        /// *stub* wave13 GFX: namespaces gone (recorded).
+        pub fn net_maybe_gone(ns: u64) {
+            crate::fake::NETNS_GONE.with_borrow_mut(|v| v.push(ns));
+        }
         pub fn pid_from_caller(id: u64) -> u64 {
             id
         }
@@ -1279,6 +1313,13 @@ pub mod linux_stubs {
     /// *stub*
     pub mod extra {
         use super::*;
+        /// wave13 GFX: *stub* the UTS names (one pair on the host) and what was set.
+        pub fn uts_names() -> (alloc::string::String, alloc::string::String) {
+            (alloc::string::String::from("hydra"), alloc::string::String::from("localdomain"))
+        }
+        pub fn uts_set(id: u64, host: alloc::string::String, _domain: alloc::string::String) {
+            crate::fake::UTS_SET.with_borrow_mut(|v| v.push((id, host)));
+        }
         pub fn may_access(_tgid: u64) -> Result<(), i64> {
             match MAY_ACCESS.get() {
                 0 => Ok(()),

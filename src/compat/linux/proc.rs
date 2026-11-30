@@ -518,6 +518,11 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
         super::ns::note_mntns(mnt, crate::ipc::protocol::LX_MNTNS_GONE);
     }
     // wave7 G7-3 end
+    // wave13 GFX: the last live process of a network namespace no jail holds: its stack goes
+    let net = procs.get(&pid).map_or(0, |p| p.ns.net);
+    if net != 0 && !procs.values().any(|p| !p.zombie && p.ns.net == net) && !crate::personality::fbsd_jail::holds_net(net) {
+        super::ns::note_netns_gone(net);
+    }
     super::locks::process_exited(pid);
     super::limits::on_exit(pid);
     crate::personality::fbsd_kq::on_exit(pid, status); // wave12 GFN: EVFILT_PROC NOTE_EXIT
@@ -1238,7 +1243,8 @@ pub fn sys_kill(pid: i64, sig: u64) -> i64 {
         if is_system_service(t) {
             return EPERM;
         }
-        if !process_exists(t) {
+        // (wave13 GFX review: a process outside the caller's jail is not there: ESRCH)
+        if !process_exists(t) || !crate::personality::fbsd_jail::sees(me, t) {
             return ESRCH;
         }
         if !caller.may_signal(t, sig) {
@@ -1314,6 +1320,10 @@ impl Caller {
     /// with `CAP_KILL`; and, with `SIGCONT`, any process of its session. Signal 0 is
     /// checked too.
     fn may_signal(&self, target: u64, sig: u32) -> bool {
+        // wave13 GFX: a jailed process signals only the processes it sees
+        if !crate::personality::fbsd_jail::sees(self.tgid, target) {
+            return false;
+        }
         if target == self.tgid || self.cap_kill {
             return true;
         }

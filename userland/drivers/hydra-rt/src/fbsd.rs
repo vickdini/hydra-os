@@ -488,6 +488,8 @@ pub struct KinfoProc {
     pub tdev: u64,
     /// Threads.
     pub numthreads: u32,
+    /// wave13 GFX: the jail (`ki_jid`, 0: none).
+    pub jid: u32,
     /// The (first) thread's id.
     pub tid: u32,
     /// Last CPU it ran on.
@@ -554,6 +556,7 @@ impl KinfoProc {
         p32(&mut b, 568, u32::MAX); // ki_oncpu: NOCPU
         p32(&mut b, 572, self.lastcpu);
         p32(&mut b, 596, self.numthreads.max(1));
+        p32(&mut b, 592, self.jid); // wave13 GFX: ki_jid
         p32(&mut b, 600, self.tid);
         put(&mut b, 604, &self.pri);
         // ki_rusage: ru_utime, ru_stime (timeval), ru_maxrss
