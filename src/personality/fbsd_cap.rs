@@ -363,6 +363,53 @@ pub fn after(nr: u64, p: Passed, ret: i64) {
 }
 
 // ----------------------------------------------------------------------
+// Process descriptors: the last close kills the process (FreeBSD's procdesc), unless it was
+// made with PD_DAEMON
+// ----------------------------------------------------------------------
+
+/// Processes made by `pdfork(PD_DAEMON)`.
+static PD_DAEMONS: spin::Mutex<alloc::collections::BTreeSet<u64>> = spin::Mutex::new(alloc::collections::BTreeSet::new());
+
+/// Before FreeBSD call `nr` (`close`, `pdfork`): the process a closing descriptor's last
+/// reference stands for (`Some(pid)`: kill it once the close worked).
+pub fn procdesc_before(nr: u64, a: &[u64; 6]) -> Option<u64> {
+    if nr != 6 {
+        return None;
+    }
+    let fd = a[0] as i32;
+    if fd < 0 {
+        return None;
+    }
+    let (id, last) = crate::task::with_current_fds_mut(|fds| match fds.get(fd as usize) {
+        Some(crate::fs::FileDescriptor::Device(d)) => Some((alloc::sync::Arc::as_ptr(d) as *const u8 as usize, alloc::sync::Arc::strong_count(d) == 1)),
+        _ => None,
+    })?;
+    if !last {
+        return None;
+    }
+    let pid = super::fbsd_kq::procdesc_pid(id)?;
+    let daemon = x86_64::instructions::interrupts::without_interrupts(|| PD_DAEMONS.lock().contains(&pid));
+    (!daemon).then_some(pid)
+}
+
+/// After FreeBSD call `nr` returned `ret`: a `pdfork(PD_DAEMON)` child is noted; a process
+/// whose last descriptor closed gets `SIGKILL`.
+pub fn procdesc_after(nr: u64, a: &[u64; 6], kill: Option<u64>, ret: i64) {
+    const PD_DAEMON: u64 = 1;
+    if nr == 518 && ret > 0 && a[1] & PD_DAEMON != 0 {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut s = PD_DAEMONS.lock();
+            if s.len() < 4096 {
+                s.insert(ret as u64);
+            }
+        });
+    }
+    if let (Some(pid), 0) = (kill, ret) {
+        crate::compat::linux::proc::post_process(pid, 9);
+    }
+}
+
+// ----------------------------------------------------------------------
 // SCM_RIGHTS: a descriptor passed over a Unix socket keeps its rights
 // ----------------------------------------------------------------------
 

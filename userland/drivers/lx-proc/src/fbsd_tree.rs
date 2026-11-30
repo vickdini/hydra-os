@@ -314,6 +314,7 @@ pub const NODES: &[Node] = &[
     n("security.jail.mount_allowed", &[0x1100, 1, 10], T_INT, "I", I(0)),
     n("security.jail.vnet", &[0x1100, 1, 11], T_INT, "I", Dyn),
     // (feature_present(3): Capsicum, VNET jails, IPv4; kyua's require.config checks them)
+    n("kern.trap_enotcap", &[1, 0x1012], 0xa, "CU", Dyn), // (a SYSCTL_BOOL, CTLTYPE_U8: capsicum-test reads it: no SIGTRAP on ENOTCAPABLE)
     n("kern.features.security_capabilities", &[1, 0x1011, 1], T_INT, "I", I(1)),
     n("kern.features.security_capability_mode", &[1, 0x1011, 2], T_INT, "I", I(1)),
     n("kern.features.vimage", &[1, 0x1011, 3], T_INT, "I", I(1)),

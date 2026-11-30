@@ -258,6 +258,7 @@ fn dynamic(cx: &Cx, node: &Node, out: &Out) -> Result<Vec<u8>, i64> {
         // wave13 GFX: the caller's jail (LXP_NS_GET's a[13]) and whether it has its own stack
         "security.jail.jailed" => int((jail_facts(cx)?.0 != 0) as i64),
         "security.jail.vnet" => int(jail_facts(cx)?.1 as i64),
+        "kern.trap_enotcap" => alloc::vec![0u8],
         "kern.domainname" => cstr(&uts(cx)?.1),
         "kern.hostuuid" => cstr(b"00000000-0000-0000-0000-000000000000"),
         "kern.clockrate" => [HZ as i32, (1_000_000 / HZ) as i32, 0, STATHZ as i32, STATHZ as i32].iter().flat_map(|v| v.to_le_bytes()).collect(),
