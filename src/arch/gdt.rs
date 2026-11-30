@@ -46,6 +46,37 @@ static mut DOUBLE_FAULT_STACK: [u8; STACK_SIZE] = [0; STACK_SIZE];
 /// Default 20 KiB Ring 0 privilege stack (`RSP0`) configured before per-task stacks take over.
 static mut PRIVILEGE_STACK: [u8; STACK_SIZE] = [0; STACK_SIZE];
 
+// wave13 GFW begin: IST stacks for NMI, #DB and #MC. Without them an NMI (or #MC) arriving
+// between `syscall` and its stack switch pushed its frame, at CPL0, at the RSP the program
+// chose (any address, a kernel one too). Each vector has its own stack per CPU, so a #DB or
+// #MC inside an NMI (or the other way round) never writes over the frame below it.
+/// Zero-based IST index of NMI (hardware IST 2).
+pub const NMI_IST_INDEX: u16 = 1;
+/// Zero-based IST index of #DB (hardware IST 3).
+pub const DEBUG_IST_INDEX: u16 = 2;
+/// Zero-based IST index of #MC (hardware IST 4).
+pub const MCE_IST_INDEX: u16 = 3;
+/// The boot processor's NMI, #DB and #MC stacks.
+static mut BSP_IST_STACKS: [[u8; STACK_SIZE]; 3] = [[0; STACK_SIZE]; 3];
+/// Each CPU's NMI stack range `[low, top)` (0, 0: none yet), for the boot check.
+pub static NMI_STACK_RANGE: [[core::sync::atomic::AtomicU64; 2]; crate::arch::smp::MAX_CPUS] =
+    [const { [core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)] }; crate::arch::smp::MAX_CPUS];
+
+/// Gives `tss` (CPU `cpu`'s) the NMI, #DB and #MC stacks starting at `stacks` (three
+/// `STACK_SIZE` stacks in a row).
+fn set_ist_stacks(cpu: usize, tss: &mut TaskStateSegment, stacks: *mut u8) {
+    for (i, idx) in [NMI_IST_INDEX, DEBUG_IST_INDEX, MCE_IST_INDEX].iter().enumerate() {
+        let low = stacks as u64 + (i * STACK_SIZE) as u64;
+        // 16-byte aligned top (the CPU aligns the frame itself too)
+        tss.interrupt_stack_table[*idx as usize] = VirtAddr::new((low + STACK_SIZE as u64) & !15);
+        if *idx == NMI_IST_INDEX {
+            NMI_STACK_RANGE[cpu][0].store(low, core::sync::atomic::Ordering::Relaxed);
+            NMI_STACK_RANGE[cpu][1].store(low + STACK_SIZE as u64, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+// wave13 GFW end
+
 // The table follows Linux's x86-64 layout, which programs rely on: Wine runs 32-bit Windows
 // code by far-jumping to selector 0x23, reads the 64-bit data selector from SS, and
 // `set_thread_area` hands out entries 12-14. SYSRET needs user 32-bit code, user data and
@@ -203,6 +234,8 @@ pub fn init() {
         let stack_start = VirtAddr::from_ptr(&raw const DOUBLE_FAULT_STACK);
         let stack_end = stack_start + STACK_SIZE as u64;
         TSS.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = stack_end;
+        // wave13 GFW: NMI, #DB, #MC
+        set_ist_stacks(0, &mut *core::ptr::addr_of_mut!(TSS), core::ptr::addr_of_mut!(BSP_IST_STACKS) as *mut u8);
 
         let priv_stack_start = VirtAddr::from_ptr(&raw const PRIVILEGE_STACK);
         let priv_stack_end = priv_stack_start + STACK_SIZE as u64;
@@ -278,6 +311,9 @@ pub fn load_for_ap(cpu: usize) {
     let ps: &'static mut [u8] = alloc::vec![0u8; STACK_SIZE].leak();
     tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = VirtAddr::from_ptr(df.as_ptr()) + STACK_SIZE as u64;
     tss.privilege_stack_table[0] = VirtAddr::from_ptr(ps.as_ptr()) + STACK_SIZE as u64;
+    // wave13 GFW: NMI, #DB, #MC stacks of its own (before its IDT, which names them, is loaded)
+    let ist: &'static mut [u8] = alloc::vec![0u8; 3 * STACK_SIZE].leak();
+    set_ist_stacks(cpu, tss, ist.as_mut_ptr());
     AP_TSS[cpu].store(tss as *mut TaskStateSegment, core::sync::atomic::Ordering::Release);
     let gdt: &'static mut Gdt = alloc::boxed::Box::leak(alloc::boxed::Box::new(Gdt([0; GDT_LEN])));
     install(cpu, gdt, unsafe { &*(tss as *const TaskStateSegment) });

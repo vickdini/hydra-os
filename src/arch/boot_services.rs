@@ -365,7 +365,7 @@ pub fn take_hardware_ownership() -> Result<HardwareTakeoverStats, &'static str> 
     crate::arch::idt::reload_with_kernel_cs(selectors.kernel_code_selector.0);
     // wave13 GFW: the NMI/#MC/#DB/#DF entry's GS check, once (a kernel-half GS base at CPL0)
     crate::kprintln!(
-        "[idt] paranoid entry check (NMI with a foreign GS base at CPL0: replaced, then put back): {}",
+        "[idt] paranoid entry check (NMI on its IST stack with a foreign GS base at CPL0: replaced, then put back): {}",
         if crate::arch::idt::paranoid_selftest() { "ok" } else { "FAILED" }
     );
 

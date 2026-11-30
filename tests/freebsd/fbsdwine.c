@@ -212,6 +212,32 @@ static int mode_gsloop(int argc, char **argv)
     return 0;
 }
 
+/* `rsploop SECONDS`: getpid by `syscall` with RSP at a kernel-half address just before it
+ * (an NMI or #MC in the entry's first instructions must not use that stack). */
+static int mode_rsploop(int argc, char **argv)
+{
+    int secs = argc > 2 ? atoi(argv[2]) : 20;
+    long n = 0;
+    time_t end = time(NULL) + secs;
+    while (time(NULL) < end) {
+        for (int i = 0; i < 5000; i++) {
+            long r;
+            /* RSP kept in r12; getpid = 20 */
+            __asm__ volatile("mov %%rsp, %%r12\n\t"
+                             "movabs $0xffff800000100000, %%rsp\n\t"
+                             "mov $20, %%eax\n\t"
+                             "syscall\n\t"
+                             "mov %%r12, %%rsp"
+                             : "=a"(r)
+                             :
+                             : "r12", "rcx", "r11", "rdx", "memory");
+            n++;
+        }
+    }
+    printf("RSPLOOP-DONE %ld\n", n);
+    return 0;
+}
+
 static volatile int flags_pass;
 
 /* `badctx`: forged contexts given to sigreturn: refused (EINVAL) or sanitized, never a fault
@@ -286,6 +312,8 @@ int main(int argc, char **argv)
         return mode_wrfs(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "gsloop"))
         return mode_gsloop(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "rsploop"))
+        return mode_rsploop(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "badctx"))
         return mode_badctx();
 

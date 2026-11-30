@@ -1268,6 +1268,35 @@ from the QEMU monitor (two FreeBSD loops with a kernel-half GS base over system 
 and ticks: the kernel survived), `tools/personality/test-install-freebsd-root.sh` (20 checks of
 the installer's Wine parts in a private mount namespace).
 
+**IST stacks for NMI, #DB and #MC** (lead's follow-up, existing before this wave): an NMI or #MC
+between `syscall` and its stack switch pushed its frame, at CPL0, at the RSP the program chose,
+a kernel address too. Now each of the three has its own 20 KiB IST stack per CPU (IST 2, 3, 4;
+#DF stays on IST 1), set in the boot processor's TSS and in each application processor's before
+its IDT is loaded, so a #DB or #MC inside an NMI (or the other way round) never writes over the
+frame below it. The way chosen for nesting:
+
+- **From user mode** the entry moves the frame from the IST stack to the task's kernel stack
+  (gs:[16], where any other trap from user mode lands) at once, as Linux's `sync_regs` does. The
+  handler then runs exactly as before: signal delivery, ptrace stops, task switches for #DB, the
+  NMI's early return, all on the task's stack, and a later NMI or #DB cannot reach that frame.
+- **From kernel mode** the handler stays on the IST stack. An NMI there only records where the
+  CPU was and asks for a task dump (done later, from the timer tick, not in the NMI); its path
+  touches no user memory and cannot take a page fault or a #DB, so no `iretq` unblocks NMIs
+  while it is on its stack; it returns in place. A #DB in the kernel is a user watchpoint hit by
+  the kernel's copy of user memory: `uaccess_fixup` clears DR6 and returns (or `take_dr6` does);
+  it never switches tasks, and the kernel sets no breakpoints of its own (DR7 holds only the
+  current task's user watchpoints; TF is masked at `syscall`). A #MC in the kernel is fatal.
+- **#MC then NMI** (NMIs are not blocked by #MC): different stacks. **NMI then #MC**: likewise.
+  **#DB inside an NMI** cannot happen (see above); if it did, it would be on its own stack.
+
+The boot check runs `int 2` on the IST path and checks that the handler's frame was inside the
+CPU's NMI stack (`[idt] paranoid entry check (NMI on its IST stack ...): ok`). Under 200 NMIs from
+the QEMU monitor, on 2 CPUs at once: FreeBSD `fbsdwine gsloop` (kernel-half GS base), FreeBSD
+`fbsdwine rsploop` and Linux `fsgsprobe rsploop` (RSP at 0xffff800000100000 just before
+`syscall`: 15 million and 390 million calls) and Linux `fsgsprobe dbloop` (a ptrace DR0/DR7
+read/write watchpoint: #DB from user mode, SIGTRAP, and from the kernel's copy in `write`): all
+finished, 298 NMI dumps, no fault in the kernel.
+
 **Where the LDT copy lands** (QEMU pc, 4 GiB, slot 2 free): the WoW64 process running
 `fwhello32` had exactly one mapping in 2-4 GiB, `bfff0000-c0000000 rw-p` (64 KiB at the top of
 slot 2: Wine's top-down `ldt_copy`).

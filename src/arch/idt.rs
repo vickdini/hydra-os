@@ -436,6 +436,12 @@ pub fn load_on_this_cpu() {
 pub fn enable_double_fault_ist() {
     let mut idt = IDT.lock();
     idt.entries[8].set_ist(1);
+    // wave13 GFW: NMI, #DB and #MC on stacks of their own (arch::gdt), never on the RSP an
+    // interrupted `syscall` entry still has; one from user mode moves to the task's kernel
+    // stack at once (common_trap_handler)
+    idt.entries[2].set_ist(crate::arch::gdt::NMI_IST_INDEX as u8 + 1);
+    idt.entries[1].set_ist(crate::arch::gdt::DEBUG_IST_INDEX as u8 + 1);
+    idt.entries[18].set_ist(crate::arch::gdt::MCE_IST_INDEX as u8 + 1);
     idt.load();
 }
 
@@ -554,6 +560,10 @@ fn kernel_fault_stack(ctx: &ExceptionContext) {
 pub static NMI_AT: [[core::sync::atomic::AtomicU64; 2]; crate::arch::smp::MAX_CPUS] =
     [const { [core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)] }; crate::arch::smp::MAX_CPUS];
 
+/// wave13 GFW: where the last NMI's register frame was on each CPU (the boot check looks
+/// whether a kernel-mode NMI ran on the CPU's NMI stack).
+pub static NMI_CTX_AT: [core::sync::atomic::AtomicU64; crate::arch::smp::MAX_CPUS] = [const { core::sync::atomic::AtomicU64::new(0) }; crate::arch::smp::MAX_CPUS];
+
 /// Central Rust exception dispatcher called by assembly trampolines.
 ///
 /// # Arguments
@@ -611,6 +621,7 @@ pub fn exception_handler(ctx: &mut ExceptionContext, fpu: *mut FpuState) {
         let cpu = crate::arch::percpu::cpu().min(crate::arch::smp::MAX_CPUS - 1);
         NMI_AT[cpu][0].store(ctx.rip, Ordering::Relaxed);
         NMI_AT[cpu][1].store(ctx.cs, Ordering::Relaxed);
+        NMI_CTX_AT[cpu].store(ctx as *const ExceptionContext as u64, Ordering::Relaxed); // wave13 GFW
         crate::arch::keyboard::TASK_DUMP_REQUESTED.store(true, Ordering::Relaxed);
         return;
     }
@@ -1607,6 +1618,41 @@ global_asm!(
         test qword ptr [rsp + 24], 3
         jz 20f
         swapgs
+        // wave13 GFW: NMI, #DB and #MC come in on their IST stacks; from user mode the
+        // frame moves to the task's kernel stack (where any other trap from user mode lands,
+        // gs:[16] = RSP0) at once, as Linux does: the handler may deliver signals, block or
+        // switch tasks there, and a later NMI or #DB never writes over it
+        cmp qword ptr [rsp], 2
+        je 40f
+        cmp qword ptr [rsp], 1
+        je 40f
+        cmp qword ptr [rsp], 18
+        jne 1f
+    40:
+        push rax
+        push rcx
+        mov rax, gs:[16]
+        mov rcx, [rsp + 16]
+        mov [rax - 56], rcx
+        mov rcx, [rsp + 24]
+        mov [rax - 48], rcx
+        mov rcx, [rsp + 32]
+        mov [rax - 40], rcx
+        mov rcx, [rsp + 40]
+        mov [rax - 32], rcx
+        mov rcx, [rsp + 48]
+        mov [rax - 24], rcx
+        mov rcx, [rsp + 56]
+        mov [rax - 16], rcx
+        mov rcx, [rsp + 64]
+        mov [rax - 8], rcx
+        mov rcx, [rsp + 8]
+        mov [rax - 64], rcx
+        mov rcx, [rsp]
+        mov [rax - 72], rcx
+        lea rsp, [rax - 72]
+        pop rcx
+        pop rax
         jmp 1f
     20:
         // wave13 GFW: from kernel mode, an NMI, #MC, #DB or #DF may have come in one of
@@ -1889,7 +1935,12 @@ pub fn paranoid_selftest() -> bool {
     });
     // (the NMI handler asked for a task dump: not wanted here)
     crate::arch::keyboard::TASK_DUMP_REQUESTED.store(false, Ordering::Relaxed);
-    seen == bogus && crate::arch::percpu::paranoid_fixups() == before + 1
+    // ...and it ran on this CPU's NMI stack (IST), not on the interrupted one
+    let cpu = crate::arch::percpu::cpu();
+    let at = NMI_CTX_AT[cpu].load(Ordering::Relaxed);
+    let lo = crate::arch::gdt::NMI_STACK_RANGE[cpu][0].load(Ordering::Relaxed);
+    let hi = crate::arch::gdt::NMI_STACK_RANGE[cpu][1].load(Ordering::Relaxed);
+    seen == bogus && crate::arch::percpu::paranoid_fixups() == before + 1 && at >= lo && at < hi
 }
 #[cfg(not(target_os = "uefi"))]
 pub fn paranoid_selftest() -> bool {
