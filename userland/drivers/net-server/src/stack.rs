@@ -375,6 +375,12 @@ pub fn swap(s: &mut Saved) {
     core::mem::swap(&mut *GLOBAL_INTERFACE.lock(), &mut s.iface);
 }
 
+/// Whether the current stack holds no sockets, connections or loopback packets.
+pub fn is_empty() -> bool {
+    let s = STACK.lock();
+    s.tcp.is_empty() && s.listeners.is_empty() && s.binds.is_empty() && s.udp.is_empty() && s.icmp.is_empty() && LOOPBACK.lock().is_empty()
+}
+
 /// The current stack's handle generation (a new namespace's stack starts after it).
 pub fn generation() -> u32 {
     STACK.lock().next_gen

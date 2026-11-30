@@ -1286,7 +1286,10 @@ names a handle made in a known namespace; loopback, timers and links visit every
   namespace's interfaces. `AF_NETLINK` (38) maps to lx-net's netlink for FreeBSD callers.
 - **After the pre-merge review:** the kernel tells lx-net (`LX_NOTE_NETNS`) when a network
   namespace has no process and no jail left, and net-server drops its stack (its links go back
-  to the first namespace); at most `NETS_MAX_STACKS` (256) stacks, 32 link ends per namespace;
+  to the first namespace) once its connections are done: a socket closed by the last process
+  with data still queued sends it first, as Linux keeps the namespace while its sockets live
+  (dropping at once cut such transfers off: fxnetns' veth transfer hung in about 1 run in 4);
+  at most `NETS_MAX_STACKS` (256) stacks, 32 link ends per namespace;
   the background and readiness rounds visit only stacks with work. With 255 parked stacks
   (each with one socket), a UDP round trip in the first namespace went from 164 to 339 µs: the
   same rise as 300 sockets in one namespace before the change (151 to 463 µs), lx-net's and

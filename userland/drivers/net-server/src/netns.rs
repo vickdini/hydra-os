@@ -15,7 +15,8 @@
 //! virtual links) visits every namespace; the card's frames are namespace 0's.
 //!
 //! Virtual links and routes: [`crate::vnet`]. A namespace's stack goes when the kernel says
-//! the namespace is gone (`LX_NOTE_NETNS` to lx-net, which sends `MSG_NETS_NS_GONE`); at
+//! the namespace is gone (`LX_NOTE_NETNS` to lx-net, which sends `MSG_NETS_NS_GONE`) and
+//! its connections are done ([`doom`], [`reap`]); at
 //! most `NETS_MAX_STACKS` stacks exist (a new namespace beyond them gets `ENOBUFS`), and each
 //! namespace may hold `vnet::MAX_LINKS_PER_NS` link ends. The background round visits only
 //! the namespaces with work (loopback, timers); the readiness round only those entered since.
@@ -64,8 +65,43 @@ pub fn admit(ns: u32) -> bool {
     parked.contains_key(&ns) || parked.len() + 1 < hydra_rt::protocol::NETS_MAX_STACKS
 }
 
-/// Namespace `ns` is gone (`MSG_NETS_NS_GONE`): its stack and its handles go.
-pub fn drop_ns(ns: u32) {
+/// Namespaces the kernel said are gone whose stacks still hold connections.
+static DOOMED: Mutex<alloc::collections::BTreeSet<u32>> = Mutex::new(alloc::collections::BTreeSet::new());
+
+/// Namespace `ns` is gone (`MSG_NETS_NS_GONE`): its stack and links go now if it holds
+/// nothing, else at the [`reap`] after its last connection is done (a socket closed with data
+/// queued still sends it, as on Linux).
+pub fn doom(ns: u32) {
+    if ns == 0 {
+        return;
+    }
+    DOOMED.lock().insert(ns);
+    reap();
+}
+
+/// Drops the gone namespaces whose stacks are empty (closed connections forgotten first).
+pub fn reap() {
+    let doomed: Vec<u32> = DOOMED.lock().iter().copied().collect();
+    for ns in doomed {
+        let empty = if PARKED.lock().contains_key(&ns) || cur() == ns {
+            enter(ns);
+            stack::forget_closed();
+            let e = stack::is_empty();
+            enter(0);
+            e
+        } else {
+            true
+        };
+        if empty {
+            DOOMED.lock().remove(&ns);
+            NET.lock().ns_gone(ns);
+            drop_ns(ns);
+        }
+    }
+}
+
+/// Namespace `ns`'s stack and its handles go.
+fn drop_ns(ns: u32) {
     if ns == 0 {
         return;
     }

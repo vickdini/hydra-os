@@ -632,8 +632,10 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
         MSG_NETS_ADDR => netns::NET.lock().address(ns, a[1] as u32, ip_of(a[2]), (a[2] >> 32) as u8, a[3] != 0).map_or_else(|e| e, |()| 0),
         MSG_NETS_ROUTE => netns::NET.lock().route(ns, ip_of(a[1]), (a[1] >> 32) as u8, ip_of(a[2]), (a[3] >> 32) as u32, a[3] & 1 != 0).map_or_else(|e| e, |()| 0),
         MSG_NETS_NS_GONE => {
-            netns::NET.lock().ns_gone(ns);
-            netns::drop_ns(ns);
+            // (the stack and links go once its connections are done: the last process may
+            // have closed a socket with data still queued, as Linux keeps the namespace
+            // while its sockets live)
+            netns::doom(ns);
             0
         }
         _ => ENOSYS,
@@ -790,6 +792,7 @@ fn background(st: &mut State, poll_nic: bool) {
     if now >= st.next_timer {
         st.next_timer = now + TIMER_TICKS;
         netns::each_busy(|_| stack::run_timers());
+        netns::reap(); // wave13 GFX: gone namespaces whose connections are done
         if let Some(msg) = DHCP.lock().timer(now) {
             dhcp_send(&msg);
         }
