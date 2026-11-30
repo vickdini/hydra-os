@@ -106,10 +106,11 @@ fn freebsd_threads_keep_their_bases_whatever_their_selectors() {
     assert_eq!(host::read_seg("fs"), 13 << 3 | 3, "the selector is loaded");
     let w = host::MSR_WRITES.with_borrow(|w| w.clone());
     assert_eq!(w.iter().rev().find(|&&(m, _)| m == 0xC000_0100), Some(&(0xC000_0100, 0x6666_0000)), "then the FS base the thread had: {w:x?}");
-    // set_fs_base records the TLS base FreeBSD's signal handlers get
-    let mut s = UserSegs::default();
+    // set_fs_base leaves the TLS base alone (only AMD64_SET_TLSBASE and thr_new set it, as
+    // FreeBSD's pcb_tlsbase)
+    let mut s = UserSegs { tls_base: 0x7777_0000, ..Default::default() };
     segments::set_fs_base(&mut s, 0x1234_0000);
-    assert_eq!((s.fs, s.tls_base), (0, 0x1234_0000));
+    assert_eq!((s.fs, s.tls_base), (0, 0x7777_0000));
     // In Linux's layout a selector's own base stays (no MSR write for fs)
     segments::set_layout(false);
     host::MSR_WRITES.with_borrow_mut(|l| l.clear());

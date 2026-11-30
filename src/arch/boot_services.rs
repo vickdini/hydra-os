@@ -319,7 +319,16 @@ pub fn take_hardware_ownership() -> Result<HardwareTakeoverStats, &'static str> 
                 line += &alloc::format!(" {:?}@{:#x}+{:#x}", d.ty, d.phys_start, d.page_count * 4096);
             }
             let last = memory_map.entries().filter(|d| d.phys_start < (3 << 30) && is_ram_type(d.ty)).map(|d| d.phys_start + d.page_count * 4096).max().unwrap_or(0);
-            crate::kprintln!("[vm] GiB slot 2 stays the kernel's (path {:?}, heap {:?}, fb {:?}; RAM below 3 GiB ends at {:#x}); not RAM there:{}", path, heap, fb, last, line);
+            crate::kprintln!(
+                "[vm] GiB slot 2 (2-3 GiB) stays the kernel's: 32-bit Windows programs (FreeBSD Wine's WoW64) cannot run here; it needs the early higher-half path and only RAM in the slot (path {:?}, heap {:?}, framebuffer {:?}; RAM below 3 GiB ends at {:#x}; not RAM there:{})",
+                path,
+                heap,
+                fb,
+                last,
+                if line.is_empty() { alloc::string::String::from(" none") } else { line }
+            );
+        } else {
+            crate::kprintln!("[vm] GiB slot 2 (2-3 GiB) is left to programs (FreeBSD Wine's WoW64 keeps its LDT copy there)");
         }
         let mut ranges = kernel_low_ranges_fw(memory_map.entries().map(|d| (d.ty, d.phys_start, d.page_count)), high, heap, sp, fb, image, slot2);
         // wave12 GV: frames handed out before the direct map below 2 GiB (late path without
@@ -354,6 +363,11 @@ pub fn take_hardware_ownership() -> Result<HardwareTakeoverStats, &'static str> 
     // 5. Update IDT with kernel CS (0x08) and enable IST 1 for Double Fault
     crate::arch::idt::enable_double_fault_ist();
     crate::arch::idt::reload_with_kernel_cs(selectors.kernel_code_selector.0);
+    // wave13 GFW: the NMI/#MC/#DB/#DF entry's GS check, once (a kernel-half GS base at CPL0)
+    crate::kprintln!(
+        "[idt] paranoid entry check (NMI with a foreign GS base at CPL0: replaced, then put back): {}",
+        if crate::arch::idt::paranoid_selftest() { "ok" } else { "FAILED" }
+    );
 
     mark(9, "IDT loaded; Hydra's page tables next"); // wave11 GH
     // 6. Switch CR3 to Hydra's autonomous PML4 table

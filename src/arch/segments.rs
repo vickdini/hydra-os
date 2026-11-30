@@ -658,7 +658,6 @@ pub fn set_fs_base(s: &mut UserSegs, base: u64) {
         wrmsr(FS_BASE, base);
     }
     s.fs = 0;
-    s.tls_base = base; // wave13 GFW (FreeBSD's AMD64_SET_FSBASE/TLSBASE)
 }
 
 /// Sets the current thread's GS base (`arch_prctl(ARCH_SET_GS)`): `gs` becomes null.

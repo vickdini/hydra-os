@@ -28,6 +28,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <ucontext.h>
@@ -148,10 +149,145 @@ static uint64_t tls_base(void)
     return v;
 }
 
-int main(void)
+/* ---- review modes (wave13 FW review items 9-11) ---- */
+
+static int have_fsgsbase(void)
+{
+    unsigned a, b, c, dx;
+    return __get_cpuid_count(7, 0, &a, &b, &c, &dx) && (b & 1);
+}
+
+/* `wrfs [LINUXPROG]`: wrfsbase (the base it has), then exit, or exec a Linux program (the
+ * review's FreeBSD -> Linux exec case: the Linux program must not have FSGSBASE). */
+static int mode_wrfs(int argc, char **argv)
+{
+    if (have_fsgsbase()) {
+        uint64_t f;
+        __asm__ volatile("rdfsbase %0\n\twrfsbase %0" : "=r"(f));
+        printf("WRFS done fsbase %#llx\n", (unsigned long long)f);
+    } else {
+        printf("WRFS no FSGSBASE\n");
+    }
+    if (argc > 2) {
+        char *av[] = { argv[2], NULL }, *ev[] = { NULL };
+        execve(argv[2], av, ev);
+        printf("WRFS exec %s: %s\n", argv[2], strerror(errno));
+        return 1;
+    }
+    return 0;
+}
+
+/* `gsloop SECONDS`: the GS base at a kernel-half address (wrgsbase) while system calls, page
+ * faults and timer ticks happen, for the NMI test (the harness sends NMIs meanwhile); the GS
+ * base goes back to what it was at the end. Prints "GSLOOP-DONE n" when it survived. */
+static int mode_gsloop(int argc, char **argv)
+{
+    int secs = argc > 2 ? atoi(argv[2]) : 20;
+    if (!have_fsgsbase()) {
+        printf("GSLOOP-DONE 0 (no FSGSBASE)\n");
+        return 0;
+    }
+    char *pages = mmap(NULL, 64 << 20, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    uint64_t old, evil = 0xffff800000001000ull;
+    long n = 0;
+    time_t end = time(NULL) + secs;
+    size_t at = 0;
+    while (time(NULL) < end) {
+        __asm__ volatile("rdgsbase %0\n\twrgsbase %1" : "=&r"(old) : "r"(evil));
+        for (int i = 0; i < 2000; i++) {
+            long r;
+            /* getpid (20) by hand: no C library while GS is odd (it does not use GS, but keep it bare) */
+            __asm__ volatile("syscall" : "=a"(r) : "a"(20) : "rcx", "r11", "rdx", "memory");
+            pages[at] = 1; /* a new page now and then: a page fault */
+            at = (at + 4096 * 3) % (64 << 20);
+            for (volatile int k = 0; k < 2000; k++)
+                ; /* time for timer ticks and NMIs in user mode too */
+            n++;
+        }
+        __asm__ volatile("wrgsbase %0" : : "r"(old));
+        if ((n & 0xffff) == 0)
+            madvise(pages, 64 << 20, MADV_FREE);
+    }
+    printf("GSLOOP-DONE %ld\n", n);
+    return 0;
+}
+
+static volatile int flags_pass;
+
+/* `badctx`: forged contexts given to sigreturn: refused (EINVAL) or sanitized, never a fault
+ * in the kernel. Prints "BADCTX-DONE fails=N". */
+static int mode_badctx(void)
+{
+    char d[160];
+    ucontext_t uc;
+    struct { const char *what; int field; uint64_t v; } cases[] = {
+        { "mc_cs 0x23 (Linux's 32-bit code)", 0, 0x23 },
+        { "mc_cs 0x08 (kernel code)", 0, 0x08 },
+        { "mc_cs 0x87 (an LDT selector)", 0, 0x87 },
+        { "mc_cs 0x1_0043 (junk above 16 bits)", 0, 0x10043 },
+        { "mc_ss 0x10 (kernel data)", 1, 0x10 },
+        { "mc_fsbase non-canonical", 2, 0x8000000000000000ull },
+        { "mc_gsbase in the kernel half", 3, 0xffff800000001000ull },
+        { "mc_flags unknown bit", 4, 0x100 },
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        getcontext(&uc);
+        switch (cases[i].field) {
+        case 0: uc.uc_mcontext.mc_cs = cases[i].v; break;
+        case 1: uc.uc_mcontext.mc_ss = cases[i].v; break;
+        case 2: uc.uc_mcontext.mc_fsbase = cases[i].v; uc.uc_mcontext.mc_flags |= 2; break;
+        case 3: uc.uc_mcontext.mc_gsbase = cases[i].v; uc.uc_mcontext.mc_flags |= 2; break;
+        case 4: uc.uc_mcontext.mc_flags |= cases[i].v; break;
+        }
+        errno = 0;
+        int r = sigreturn(&uc);
+        snprintf(d, sizeof d, "rc %d errno %d", r, errno);
+        check(cases[i].what, r == -1 && errno == EINVAL, d);
+    }
+    /* mc_ss naming an LDT entry deleted before the sigreturn */
+    uint64_t desc = data32(0, 0xfffff);
+    int idx = set_ldt(LDT_AUTO_ALLOC, &desc, 1);
+    getcontext(&uc);
+    uc.uc_mcontext.mc_ss = (uint64_t)(idx << 3 | 7);
+    set_ldt(idx, NULL, 1);
+    errno = 0;
+    int r = sigreturn(&uc);
+    snprintf(d, sizeof d, "entry %d rc %d errno %d", idx, r, errno);
+    check("mc_ss naming a deleted LDT entry", idx >= 16 && r == -1 && errno == EINVAL, d);
+    /* data selectors that cannot be loaded become null (mc_fs = kernel data) */
+    flags_pass = 0;
+    getcontext(&uc);
+    if (flags_pass == 0) {
+        flags_pass = 1;
+        uc.uc_mcontext.mc_fs = 0x10;
+        uc.uc_mcontext.mc_ds = 0x10;
+        uc.uc_mcontext.mc_flags |= 1;
+        uc.uc_mcontext.mc_rflags |= 0x4000 | 0x3000; /* NT, IOPL 3 */
+        sigreturn(&uc);
+        check("sanitized context taken", 0, "sigreturn returned");
+    } else {
+        uint64_t fl;
+        uint16_t fs, ds;
+        __asm__ volatile("pushfq; pop %0" : "=r"(fl));
+        __asm__ volatile("mov %%fs, %0" : "=r"(fs));
+        __asm__ volatile("mov %%ds, %0" : "=r"(ds));
+        snprintf(d, sizeof d, "rflags %#llx fs %#x ds %#x", (unsigned long long)fl, fs, ds);
+        check("NT and IOPL cleared, unloadable selectors null", (fl & 0x7000) == 0 && fs == 0 && ds == 0, d);
+    }
+    printf("BADCTX-DONE fails=%d\n", fails);
+    return fails != 0;
+}
+
+int main(int argc, char **argv)
 {
     char d[160];
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "wrfs"))
+        return mode_wrfs(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "gsloop"))
+        return mode_gsloop(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "badctx"))
+        return mode_badctx();
 
     snprintf(d, sizeof d, "cs %#x ss %#x ds %#x", rd_cs(), rd_ss(), rd_ds());
     check("FreeBSD's selectors (cs 0x43, ss 0x3b, ds 0x3b)", rd_cs() == 0x43 && rd_ss() == 0x3b && rd_ds() == 0x3b, d);
@@ -163,6 +299,11 @@ int main(void)
     check("mmap MAP_FIXED|MAP_EXCL at 0x20000000", fx == (void *)0x20000000, d);
     void *fx2 = mmap((void *)0x20000000, 0x1000, PROT_READ, MAP_ANON | MAP_PRIVATE | MAP_FIXED | MAP_EXCL, -1, 0);
     check("MAP_EXCL over a mapping fails", fx2 == MAP_FAILED, "");
+    /* GiB slot 2 (2-3 GiB): Wine's WoW64 keeps its LDT copy in 2-4 GiB; reported, not a failure */
+    void *s2 = mmap((void *)0xbfff0000, 0x10000, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED | MAP_EXCL, -1, 0);
+    printf("SLOT2 %s\n", s2 == (void *)0xbfff0000 ? "free (WoW64 can run)" : "the kernel's (no WoW64 on this machine)");
+    if (s2 != MAP_FAILED)
+        munmap(s2, 0x10000);
     low = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANON | MAP_PRIVATE | MAP_32BIT, -1, 0);
     snprintf(d, sizeof d, "%p", (void *)low);
     check("MAP_32BIT below 2 GiB", low != MAP_FAILED && (uintptr_t)low < 0x80000000u, d);

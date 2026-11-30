@@ -2914,6 +2914,9 @@ impl Scheduler {
                 ));
             }
         }
+        // wave13 GFW: paranoid entries that found a user GS base (a swapgs window)
+        crate::console::serial_write(&alloc::format!("[cpu] paranoid entries that set the GS base: {}
+", crate::arch::percpu::paranoid_fixups()));
         crate::lx::dump();
         for (e, t) in crate::ipc::service::window_holders() {
             crate::console::serial_write(&alloc::format!("[window] endpoint {:#x} held by task {}\n", e, t));

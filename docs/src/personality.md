@@ -193,8 +193,9 @@ FreeBSD programs (`fbsd_fw.rs`, rules in `fbsd_fw_xlat.rs`):
 |---|---|
 | FreeBSD's selectors | FreeBSD programs run with FreeBSD's GDT layout: 64-bit code 0x43, data 0x3b, 32-bit code 0x33 (`arch::gdt::FBSD_*`). Wine's WoW64 mode far-jumps to 0x33 for 32-bit Windows code and loads `%ss` = 0x3b; Linux's layout has 64-bit code at 0x33. GDT entry 6 is the one both layouts use: each CPU's entry 6, STAR's user base and `CR4.FSGSBASE` follow the running task (`arch::segments::set_layout`, at every switch to a user task and at `execve`); entries 7 and 8 are always there; the TSS moved to entries 16-17 |
 | `wrfsbase` | FreeBSD allows it and its Wine uses it on every Windows system call when the CPU has it: `CR4.FSGSBASE` is on while a FreeBSD program runs, and a FreeBSD thread's FS and GS bases are kept whatever its selectors are (a context switch restores the selector, then the base) |
+| Paranoid entries | with `CR4.FSGSBASE` a FreeBSD program can put any address in its GS base; an NMI, #MC, #DB or #DF arriving at CPL0 in a swapgs window (after `syscall`, before `sysretq`/`iretq`) compares the GS base with the CPU's own block (found from GDT entry 15's limit with `lsl`, not through GS), replaces it and puts it back on exit (bit 63 of the error-code word marks it); `percpu::cpu()` is clamped; checked at boot (`[idt] paranoid entry check ... ok`), counted in NMI dumps |
 | `sysarch(I386_SET_LDT/GET_LDT)` | each WoW64 thread gets an LDT data segment for its 32-bit thread block (the LDT is the Linux layer's, `compat::linux::ldt::write_raw`); FreeBSD's `struct i386_ldt_args` (packed: the pointer at 4), `LDT_AUTO_ALLOC` from entry 16, NULL `descs` frees; Hydra's LDT rule stays: 32-bit data segments only (code `EACCES`, 16-bit `EINVAL`). Also `I386_GET/SET_FSBASE/GSBASE` and `AMD64_GET_TLSBASE` (the TLS base apart from the live FS base) |
-| Signal contexts | a handler starts with FreeBSD's `sendsig` state: `ds`/`es` 0x3b, null `fs`/`gs`, the TLS base as FS base (32-bit code runs with `fs` naming its thread block); the `mcontext_t` carries `mc_cs`/`mc_ss`, `mc_ds`..`mc_gs` (`_MC_HASSEGS`), `mc_fsbase`/`mc_gsbase` (live) and `mc_tlsbase`; `sigreturn` and `setcontext` check and restore them (`sigreturn` can resume 32-bit code); `mc_trapno` uses FreeBSD's trap numbers (`T_PAGEFLT` 12: Wine tells an access violation by it) |
+| Signal contexts | a handler starts with FreeBSD's `sendsig` state: `ds`/`es` 0x3b, null `fs`/`gs`, the TLS base as FS base when one was set with `AMD64_SET_TLSBASE` or `thr_new` (FreeBSD's `pcb_tlsbase`; else the FS base stays), since 32-bit code runs with `fs` naming its thread block; the `mcontext_t` carries `mc_cs`/`mc_ss`, `mc_ds`..`mc_gs` (`_MC_HASSEGS`), `mc_fsbase`/`mc_gsbase` (live) and `mc_tlsbase`; `sigreturn` and `setcontext` check and restore them (`sigreturn` can resume 32-bit code); `mc_trapno` uses FreeBSD's trap numbers (`T_PAGEFLT` 12: Wine tells an access violation by it) |
 | 2-4 GiB | Wine keeps a 64 KiB copy of the LDT top-down in `[2 GiB, 4 GiB)`: GiB slot 2 belongs to programs when the firmware's map has only RAM there and the kernel runs in the higher half from the start (`boot_services::slot2_for_programs`; QEMU's pc machine yes, q35 no; the NUC's late path no) |
 
 Next to the Linux Wine (`/opt/wine`, the default): the `freebsd` launcher gives FreeBSD's Wine
@@ -202,7 +203,13 @@ the prefix `~/.wine-freebsd` unless the caller set `WINEPREFIX`; `install-freebs
 makes `/usr/local/bin/wine` a dispatcher (a prefix ending in `/.wine-freebsd` goes to
 `freebsd wine`, everything else to the Linux Wine it replaced the link to), so the menu entries
 FreeBSD's Wine writes (`Exec=env "WINEPREFIX=~/.wine-freebsd" wine ...`) start FreeBSD's Wine,
-and installs `wine-freebsd.desktop`, a second "Open with" entry, **Wine (FreeBSD)**. The two
+and installs `wine-freebsd.desktop`, a second "Open with" entry, **Wine (FreeBSD)** (it can open
+files under `$HOME` only: the launcher binds the home and nothing else of the Ubuntu side into
+the FreeBSD root), and `/etc/xdg/mimeapps.list` defaults for the `.exe` types to `wine.desktop`
+where none is set (the Linux Wine stays the default). The prefix is `~/.wine-freebsd` only when
+the launcher binds the caller's own home; otherwise `/run/user/UID/wine-freebsd`, or none
+(never the FreeBSD root's shared `/tmp`); root gets `/root/.wine-freebsd` for Wine's programs
+only. The two
 Wines' servers are apart (`/freebsd/tmp/.wine-UID` and `/tmp/.wine-UID`).
 
 

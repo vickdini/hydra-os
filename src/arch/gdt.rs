@@ -82,6 +82,8 @@ pub const TSS_SEL: u16 = 0x80;
 pub const TLS_ENTRY_MIN: usize = 12;
 /// Number of per-thread `set_thread_area` entries (Linux `GDT_ENTRY_TLS_ENTRIES`).
 pub const TLS_ENTRIES: usize = 3;
+/// wave13 GFW: the GDT entry whose limit is the CPU's index (selector 0x78).
+pub const CPU_INDEX_ENTRY: usize = 15;
 /// Entries in each CPU's table (wave13 GFW: 18, the TSS at 16-17).
 const GDT_LEN: usize = 18;
 
@@ -183,6 +185,10 @@ static mut BSP_GDT: Gdt = Gdt([0; GDT_LEN]);
 /// Fills `gdt` for CPU `cpu` with the TSS `tss`, records it in [`CPU_GDT`] and loads it.
 fn install(cpu: usize, gdt: &'static mut Gdt, tss: &'static TaskStateSegment) {
     *gdt = Gdt::new(tss);
+    // wave13 GFW: entry 15 (0x78) holds the CPU's index in its limit, read with `lsl` by
+    // the paranoid entries (arch::idt) without trusting GS; DPL 0 data, never loadable by
+    // programs
+    gdt.0[CPU_INDEX_ENTRY] = (cpu as u64 & 0xffff) | 0x93 << 40;
     CPU_GDT[cpu].store(gdt as *mut Gdt, core::sync::atomic::Ordering::Release);
     unsafe { gdt.load() };
     reload_segments(&SELECTORS);

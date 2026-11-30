@@ -969,7 +969,8 @@ pub fn start_aps() {
     let cr0 = x86_64::registers::control::Cr0::read_raw();
     let cr4 = x86_64::registers::control::Cr4::read_raw();
     BSP_CR0.store(cr0, Ordering::Relaxed);
-    BSP_CR4.store(cr4, Ordering::Relaxed);
+    // (wave13 GFW: never CR4.FSGSBASE: it follows the task each CPU runs, arch::segments::set_layout)
+    BSP_CR4.store(cr4 & !(1 << 16), Ordering::Relaxed);
     let cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
     unsafe {
         // The code, and a copy of the top-level page table below 4 GiB for the switch

@@ -807,7 +807,13 @@ fn sysarch(op: u64, parms: u64) -> Result<i64, i64> {
         129 | 136 => {
             // AMD64_SET_FSBASE, AMD64_SET_TLSBASE: the value at parms
             let v = u64_at(&get(parms, 8)?, 0);
-            Ok(lx(158, [ARCH_SET_FS, v, 0, 0, 0, 0]))
+            let r = lx(158, [ARCH_SET_FS, v, 0, 0, 0, 0]);
+            // wave13 GFW: AMD64_SET_TLSBASE also sets the TLS base (FreeBSD's pcb_tlsbase),
+            // which signal handlers get as their FS base; AMD64_SET_FSBASE does not
+            if op == 136 && r >= 0 {
+                crate::task::with_current_task_mut(|t| t.segs.tls_base = v);
+            }
+            Ok(r)
         }
         130 => Ok(lx(158, [ARCH_GET_GS, parms, 0, 0, 0, 0])),
         131 => Ok(lx(158, [ARCH_SET_GS, u64_at(&get(parms, 8)?, 0), 0, 0, 0, 0])),

@@ -55,6 +55,24 @@ const _: () = assert!(core::mem::offset_of!(PerCpu, exit_frame) == EXIT_FRAME);
 pub const LEAVING: usize = EXIT_FRAME + 40;
 const _: () = assert!(core::mem::offset_of!(PerCpu, leaving) == LEAVING);
 
+// wave13 GFW begin: for the paranoid entries of NMI, #MC, #DB and #DF (arch::idt), which
+// cannot trust the GS base: each CPU's block address by index, and the GS base such an
+// entry found and replaced (put back on its exit)
+/// Each CPU's [`PerCpu`] address (0: not started).
+#[no_mangle]
+static mut hydra_percpu_addr: [u64; MAX_CPUS] = [0; MAX_CPUS];
+/// The interrupted GS base a paranoid entry replaced, per CPU.
+#[no_mangle]
+static mut hydra_paranoid_gs: [u64; MAX_CPUS] = [0; MAX_CPUS];
+/// How many paranoid entries found a GS base that was not the kernel's (counted by the entry).
+#[no_mangle]
+static hydra_paranoid_count: AtomicU64 = AtomicU64::new(0);
+/// See [`hydra_paranoid_count`].
+pub fn paranoid_fixups() -> u64 {
+    hydra_paranoid_count.load(Ordering::Relaxed)
+}
+// wave13 GFW end
+
 static mut PERCPU: [PerCpu; MAX_CPUS] = [const {
     PerCpu { self_ptr: 0, cpu: 0, kernel_rsp: 0, user_rsp: 0, exit_scratch: 0, exit_stack: [0; EXIT_STACK_WORDS], exit_frame: [0; 5], leaving: 0 }
 }; MAX_CPUS];
@@ -70,6 +88,7 @@ pub fn init_this_cpu(cpu: usize) {
         let p = core::ptr::addr_of_mut!(PERCPU[cpu]);
         (*p).self_ptr = p as u64;
         (*p).cpu = cpu as u64;
+        (*core::ptr::addr_of_mut!(hydra_percpu_addr))[cpu] = p as u64; // wave13 GFW
         super::syscall::wrmsr(IA32_GS_BASE, p as u64);
         super::syscall::wrmsr(IA32_KERNEL_GS_BASE, 0);
     }
@@ -81,7 +100,8 @@ pub fn init_this_cpu(cpu: usize) {
 pub fn cpu() -> usize {
     let v: u64;
     unsafe { core::arch::asm!("mov {}, qword ptr gs:[8]", out(reg) v, options(nostack, readonly, preserves_flags)) };
-    v as usize
+    // wave13 GFW: never an index past the per-CPU arrays, whatever GS holds
+    (v as usize).min(MAX_CPUS - 1)
 }
 
 /// Host build (unit tests): the CPU the test thread plays; `gs` is the host's own.

@@ -1212,7 +1212,7 @@ docs 382 MiB). On the 16 GiB test pool that left 1.9 GiB free; a FreeBSD Wine pr
 | FreeBSD's selector layout | Wine 11.18 hardcodes FreeBSD's 32-bit code selector `GSEL(GUCODE32_SEL, SEL_UPL)` = 0x33 and reloads `%ss` = 0x3b after its dispatcher; Hydra's 0x33 is Linux's 64-bit code | FreeBSD tasks run with 64-bit code 0x43, data 0x3b, 32-bit code 0x33: per-CPU GDT entry 6 (64-bit code for Linux, 32-bit for FreeBSD), STAR's user base (0x23 or 0x33) and `CR4.FSGSBASE` follow the running task (`arch::segments::set_layout`, at every switch to a user task and at `execve`); entries 7 (data) and 8 (64-bit code) are always present; the TSS moved to entries 16-17; `sanitize_frame`, `return_to_user` and the signal paths use the running layout's selectors |
 | `wrfsbase` | Wine's dispatcher on FreeBSD uses it on every Windows system call when CPUID says FSGSBASE (FreeBSD enables it); on Hydra it was `#UD` | `CR4.FSGSBASE` on while a FreeBSD task runs; a FreeBSD thread's FS/GS bases are kept apart from its selectors (a switch loads the selector, then writes the saved base): Wine's 64-bit code runs with the 32-bit `fs` selector still loaded |
 | The LDT | each WoW64 thread gets an LDT data segment for its 32-bit TEB (`sysarch(I386_SET_LDT)`) | `I386_SET_LDT`/`I386_GET_LDT` with FreeBSD's packed `struct i386_ldt_args`, `LDT_AUTO_ALLOC`, NULL frees; Hydra keeps 32-bit data segments only. Also `I386_GET/SET_FSBASE/GSBASE`, `AMD64_GET_TLSBASE` |
-| Signal contexts | 32-bit code is interrupted and resumed through `ucontext_t` | `mc_cs`/`mc_ss`/`mc_ds`..`mc_gs` (`_MC_HASSEGS`), `mc_fsbase`/`mc_gsbase` (live) and `mc_tlsbase` filled; handlers start with FreeBSD's `sendsig` state (data selectors 0x3b, null `fs`/`gs`, the TLS base as FS base); `sigreturn`/`setcontext` check and restore them (FreeBSD's rules: unknown `mc_flags` bits, a bad `cs`/`ss`, bases outside user space are `EINVAL`) |
+| Signal contexts | 32-bit code is interrupted and resumed through `ucontext_t` | `mc_cs`/`mc_ss`/`mc_ds`..`mc_gs` (`_MC_HASSEGS`), `mc_fsbase`/`mc_gsbase` (live) and `mc_tlsbase` filled; handlers start with FreeBSD's `sendsig` state (data selectors 0x3b, null `fs`/`gs`, the TLS base as FS base when `AMD64_SET_TLSBASE` or `thr_new` set one, as FreeBSD's `pcb_tlsbase`); `sigreturn`/`setcontext` check and restore them (FreeBSD's rules: unknown `mc_flags` bits, a bad `cs`/`ss`, bases outside user space are `EINVAL`) |
 | Trap numbers | `fwhello64` hung in its access violation: Wine read `mc_trapno` 14 (x86's page fault) as FreeBSD's `T_ALIGNFLT` | `mc_trapno` in FreeBSD's numbering (`T_PAGEFLT` 12, `T_PROTFLT` 9, `T_PRIVINFLT` 1...) |
 | 2-4 GiB | WoW64 threads failed (`map_free_area ... 0x80000000-0x100000001`): Wine maps a 64 KiB copy of the LDT top-down in `[2 GiB, 4 GiB)`, and Hydra kept GiB slots 2-3 for itself | GiB slot 2 belongs to programs when the kernel runs in the higher half from the start and the firmware's map has only RAM there (firmware-reserved RAM inside the RAM window allowed; any device memory, a hole, or the framebuffer keeps it): `boot_services::slot2_for_programs`. QEMU's pc machine: slot 2 free; q35 (ECAM at 0xB000_0000): kept; the NUC boots the late path: kept, so **WoW64 does not work on the NUC yet** |
 | A heap leak | a signal storm ran the kernel heap out (690 MiB) | FreeBSD `sigreturn`/`setcontext` leaked their 880-byte copy (`return_to_user` never returns, nothing after it was dropped) |
@@ -1252,6 +1252,36 @@ ms against 94-123 ms for `sudo -u hydra /usr/bin/true`). FreeBSD's Wine is about
 to start and draws GDI at 57-81 % of the Linux Wine's frame rate: every X11 request and wineserver
 call goes through the FreeBSD front end's translations (sockets, `kevent`, `_umtx_op`) on top of
 the services. Not looked into further.
+
+**Review fixes** (pre-merge review, 2026-11-30): the paranoid entry above (NMI, #MC, #DB, #DF
+at CPL0 check the GS base against the CPU's own block, found through GDT entry 15's limit, and
+put the interrupted one back on exit; a boot check and a counter in NMI dumps); CR4.FSGSBASE
+masked from the value application processors copy; the TLS base only from `AMD64_SET_TLSBASE`
+and `thr_new`; the launcher's prefix never in the shared `/tmp`; the dispatcher's path quoted;
+`mimeapps.list` handled by section. Tests: `fbsdwine badctx` (forged contexts: Linux's and the
+kernel's code selectors, an LDT selector, a deleted LDT stack segment, non-canonical and
+kernel-half bases, unknown flags: `EINVAL`; NT/IOPL and unloadable data selectors cleared),
+`fsgsprobe` with fbsdrun (30 rounds of a FreeBSD `wrfsbase` followed by a Linux program: every
+Linux `rdfsbase`/`wrfsbase`/`wrgsbase` traps, also in a Linux program a FreeBSD one execs; Hydra
+does not pin tasks, so both CPUs are reached by repetition), `fbsdwine gsloop` under 150 NMIs
+from the QEMU monitor (two FreeBSD loops with a kernel-half GS base over system calls, faults
+and ticks: the kernel survived), `tools/personality/test-install-freebsd-root.sh` (20 checks of
+the installer's Wine parts in a private mount namespace).
+
+**Where the LDT copy lands** (QEMU pc, 4 GiB, slot 2 free): the WoW64 process running
+`fwhello32` had exactly one mapping in 2-4 GiB, `bfff0000-c0000000 rw-p` (64 KiB at the top of
+slot 2: Wine's top-down `ldt_copy`).
+
+**What the NUC needs for WoW64:** GiB slot 2 free. The NUC boots the late higher-half path (its
+firmware loads the image in 2-4 GiB and stops when kernel code runs high during boot
+services), which keeps slot 2 the kernel's. It needs either the early path (the image moved high
+before `ExitBootServices`, which that firmware does not tolerate today), or the late path made
+to free slot 2: the image and the frames handed out before the direct map would have to be
+outside `[2 GiB, 3 GiB)` (load the image above 3 GiB or move it before anything refers to it at
+its identity address), and the firmware map must show only RAM there (it usually does on 8 GiB
+machines: the PCI hole starts above 3 GiB). Until then FreeBSD's Wine runs 64-bit programs only
+on the NUC, and the boot log says so (`[vm] GiB slot 2 (2-3 GiB) stays the kernel's: 32-bit
+Windows programs ... cannot run here`); fbsdrun's last line says which case a machine is.
 
 **Linux budget** (lxbench, base a2c1327 against this branch, alternating, four pairs, medians in
 ns): the switch path gained a compare per switch (`set_layout`) and a branch in

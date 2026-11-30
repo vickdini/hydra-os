@@ -1605,8 +1605,61 @@ global_asm!(
         // From user mode: the kernel's GS base (per-CPU data). [rsp+24] is the CS pushed
         // by the CPU (below it: rip, error code, vector)
         test qword ptr [rsp + 24], 3
-        jz 1f
+        jz 20f
         swapgs
+        jmp 1f
+    20:
+        // wave13 GFW: from kernel mode, an NMI, #MC, #DB or #DF may have come in one of
+        // the windows where the GS base is still (or again) the user's: after `syscall`
+        // before its swapgs, after the exit's swapgs before sysretq/iretq, inside
+        // load_gs. With CR4.FSGSBASE (FreeBSD tasks) the user's GS base may be any
+        // address. As Linux's paranoid entry: the GS base is compared with this CPU's own
+        // block (found from GDT entry 15's limit, not through GS) and set when it differs;
+        // bit 63 of the error-code word records it for the exit
+        cmp qword ptr [rsp], 2
+        je 21f
+        cmp qword ptr [rsp], 18
+        je 21f
+        cmp qword ptr [rsp], 1
+        je 21f
+        cmp qword ptr [rsp], 8
+        jne 1f
+    21:
+        push rax
+        push rcx
+        push rdx
+        push rbx
+        mov eax, 0x78
+        lsl ebx, eax
+        jnz 23f
+        cmp ebx, {maxcpu}
+        jae 23f
+        lea rax, [rip + hydra_percpu_addr]
+        mov rax, [rax + rbx * 8]
+        test rax, rax
+        jz 23f
+        push rax
+        mov ecx, 0xC0000101
+        rdmsr
+        shl rdx, 32
+        or rax, rdx
+        pop rdx
+        cmp rax, rdx
+        je 23f
+        // the interrupted GS base, kept for the exit; then this CPU's block
+        lea rcx, [rip + hydra_paranoid_gs]
+        mov [rcx + rbx * 8], rax
+        mov rax, rdx
+        shr rdx, 32
+        mov ecx, 0xC0000101
+        wrmsr
+        bts qword ptr [rsp + 40], 63
+        lock inc qword ptr [rip + hydra_paranoid_count]
+    23:
+        pop rbx
+        pop rdx
+        pop rcx
+        pop rax
     1:
         // Save General-Purpose Registers (matches ExceptionContext layout)
         push rax
@@ -1705,6 +1758,29 @@ global_asm!(
         pop rcx
         pop rax
 
+        // wave13 GFW: a paranoid entry that set the GS base puts the interrupted one back
+        // and irets in place (it came from kernel code in a swapgs window)
+        bt qword ptr [rsp + 8], 63
+        jnc 30f
+        push rax
+        push rcx
+        push rdx
+        push rbx
+        mov eax, 0x78
+        lsl ebx, eax
+        lea rax, [rip + hydra_paranoid_gs]
+        mov rax, [rax + rbx * 8]
+        mov rdx, rax
+        shr rdx, 32
+        mov ecx, 0xC0000101
+        wrmsr
+        pop rbx
+        pop rdx
+        pop rcx
+        pop rax
+        add rsp, 16
+        iretq
+    30:
         // An NMI returning to kernel mode irets in place: it may have come in the middle
         // of another epilogue's use of this CPU's frame block, and never switches tasks
         cmp qword ptr [rsp], 2
@@ -1770,4 +1846,53 @@ global_asm!(
     scratch = const crate::arch::percpu::EXIT_SCRATCH,
     frame = const crate::arch::percpu::EXIT_FRAME,
     leaving = const crate::arch::percpu::LEAVING,
+    maxcpu = const crate::arch::smp::MAX_CPUS,
 );
+
+// wave13 GFW begin: a boot check of the paranoid entry
+/// Checks the paranoid entry of the NMI vector once, on the calling CPU: with a GS base that
+/// is not the kernel's (a kernel-half address, as a FreeBSD program can set with `wrgsbase`),
+/// a software `int 2` must find and replace it on entry (the NMI handler runs with the CPU's
+/// own block) and put it back on exit. Interrupts off; GDT entry 15 must be loaded. Returns
+/// whether it held.
+#[cfg(target_os = "uefi")]
+pub fn paranoid_selftest() -> bool {
+    let before = crate::arch::percpu::paranoid_fixups();
+    let bogus: u64 = 0xffff_8000_dead_0000;
+    let mut seen: u64 = 0;
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        let saved = crate::arch::syscall::rdmsr(0xC000_0101);
+        core::arch::asm!(
+            "mov ecx, 0xC0000101",
+            "mov eax, {blo:e}",
+            "mov edx, {bhi:e}",
+            "wrmsr",
+            "int 2",
+            "mov ecx, 0xC0000101",
+            "rdmsr",
+            "shl rdx, 32",
+            "or rax, rdx",
+            "mov {seen}, rax",
+            "mov ecx, 0xC0000101",
+            "mov eax, {slo:e}",
+            "mov edx, {shi:e}",
+            "wrmsr",
+            blo = in(reg) bogus as u32,
+            bhi = in(reg) (bogus >> 32) as u32,
+            slo = in(reg) saved as u32,
+            shi = in(reg) (saved >> 32) as u32,
+            seen = out(reg) seen,
+            out("eax") _,
+            out("ecx") _,
+            out("edx") _,
+        );
+    });
+    // (the NMI handler asked for a task dump: not wanted here)
+    crate::arch::keyboard::TASK_DUMP_REQUESTED.store(false, Ordering::Relaxed);
+    seen == bogus && crate::arch::percpu::paranoid_fixups() == before + 1
+}
+#[cfg(not(target_os = "uefi"))]
+pub fn paranoid_selftest() -> bool {
+    true
+}
+// wave13 GFW end

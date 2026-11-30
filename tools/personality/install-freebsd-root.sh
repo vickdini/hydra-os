@@ -170,8 +170,11 @@ if [ "$U" = 0 ]; then
         find "$R" -xdev \( -path "$R/tmp" -o -path "$R/var/tmp" \) -prune -o -type f -perm /6000 -exec chmod ug-s {} + 2>/dev/null
         exit $rc ;;
     esac
-    # wave13 GFW: FreeBSD's Wine keeps a prefix of its own (never the Linux Wine's ~/.wine)
-    [ -n "${WINEPREFIX-}" ] || { WINEPREFIX=${HOME:-/root}/.wine-freebsd; export WINEPREFIX; }
+    # wave13 GFW: FreeBSD's Wine keeps a prefix of its own (never the Linux Wine's ~/.wine);
+    # set for Wine's own programs only
+    case "${1##*/}" in
+    wine*) [ -n "${WINEPREFIX-}" ] || { WINEPREFIX=${HOME:-/root}/.wine-freebsd; export WINEPREFIX; } ;;
+    esac
     exec chroot "$R" "$@"
 fi
 if [ ! -x /usr/bin/bwrap ]; then
@@ -208,11 +211,16 @@ case "$H" in
 esac
 case "$H" in *[!A-Za-z0-9/._\ -]*) echo "freebsd: unexpected characters in the home directory's path" >&2; exit 126 ;; esac
 # wave13 GFW: FreeBSD's Wine keeps a prefix of its own, $HOME/.wine-freebsd, so it never
-# shares the Linux Wine's ~/.wine (the home is the same one); a WINEPREFIX the caller set is kept
+# shares the Linux Wine's ~/.wine (the home is the same one); a WINEPREFIX the caller set is
+# kept. Without the caller's own home (H=/tmp: the FreeBSD root's shared /tmp) the prefix is
+# in the caller's session directory, or not set at all (Wine then refuses or uses ~/.wine of
+# the /tmp home, which it checks belongs to the caller)
 if [ -n "${WINEPREFIX-}" ]; then
     set -- "WINEPREFIX=$WINEPREFIX" "$@"
-else
+elif [ -n "$BH" ]; then
     set -- "WINEPREFIX=${H%/}/.wine-freebsd" "$@"
+elif [ -n "$BRUN" ]; then
+    set -- "WINEPREFIX=$RUN/wine-freebsd" "$@"
 fi
 # bubblewrap's arguments, as a list (built back to front in front of the program)
 set -- /usr/bin/env -i "HOME=$H" "USER=$N" "LOGNAME=$N" "PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin" "$@"
@@ -233,9 +241,11 @@ chmod 755 /usr/local/bin/freebsd
 # The Linux Wine the dispatcher hands everything else to: what /usr/local/bin/wine pointed to
 # (Hydra's Wine is /opt/wine/bin/wine with a link there), the one recorded by an earlier run,
 # or /usr/bin/wine
+# (the path is written single-quoted: any character but a NUL is kept as it is)
+shquote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 LW=""
 if [ -e /usr/local/bin/wine ] && grep -q "wave13 GFW" /usr/local/bin/wine 2>/dev/null; then
-    LW=$(sed -n 's/^LINUX_WINE=//p' /usr/local/bin/wine | head -1)
+    LW=$(sed -n "s/^LINUX_WINE='\(.*\)'\$/\1/p" /usr/local/bin/wine | head -1 | sed "s/'\\\\''/'/g")
 elif [ -L /usr/local/bin/wine ]; then
     LW=$(readlink -f /usr/local/bin/wine)
 elif [ ! -e /usr/local/bin/wine ] && [ -x /usr/bin/wine ]; then
@@ -244,22 +254,25 @@ fi
 case "$LW" in /*) ;; *) LW="" ;; esac
 if [ -n "$LW" ] && [ -x "$LW" ]; then
     rm -f /usr/local/bin/wine.new
-    cat > /usr/local/bin/wine.new <<'WINE_EOF'
+    {
+    cat <<'WINE_EOF'
 #!/bin/sh
 # wave13 GFW (installed by Hydra's install-freebsd-root.sh): `wine` on the Ubuntu side. A
 # prefix of FreeBSD's Wine (WINEPREFIX ending in /.wine-freebsd: the menu entries FreeBSD's
 # Wine writes name it) goes to FreeBSD's Wine through the freebsd launcher; everything else
 # goes to the Linux Wine (LINUX_WINE) as before.
-LINUX_WINE=@LINUX_WINE@
+WINE_EOF
+    printf 'LINUX_WINE=%s\n' "$(shquote "$LW")"
+    cat <<'WINE_EOF'
 case "${WINEPREFIX%/}" in
 */.wine-freebsd) exec /usr/local/bin/freebsd wine "$@" ;;
 esac
 exec "$LINUX_WINE" "$@"
 WINE_EOF
-    sed -i "s#@LINUX_WINE@#$LW#" /usr/local/bin/wine.new
+    } > /usr/local/bin/wine.new
     chmod 755 /usr/local/bin/wine.new
     mv -f /usr/local/bin/wine.new /usr/local/bin/wine
-    echo "wine dispatcher: /usr/local/bin/wine (Linux Wine $LW)"
+    echo "wine dispatcher: /usr/local/bin/wine (Linux Wine '$LW')"
 else
     echo "wine dispatcher: not installed (no Linux Wine found next to /usr/local/bin/wine)"
 fi
@@ -285,9 +298,12 @@ DESKTOP_EOF
         M=/etc/xdg/mimeapps.list
         mkdir -p /etc/xdg
         for t in application/x-ms-dos-executable application/x-msdownload application/vnd.microsoft.portable-executable application/x-msi application/x-ms-shortcut; do
-            grep -q "^$t=" "$M" 2>/dev/null && continue
+            # (set already in the [Default Applications] section: left as it is)
+            [ -f "$M" ] && awk -v t="$t=" '/^\[/ { s = ($0 == "[Default Applications]") } s && index($0, t) == 1 { f = 1 } END { exit !f }' "$M" && continue
+            # (a last line without its newline gets one first)
+            [ -s "$M" ] && [ -n "$(tail -c 1 "$M")" ] && printf '\n' >> "$M"
             grep -q '^\[Default Applications\]' "$M" 2>/dev/null || printf '[Default Applications]\n' >> "$M"
-            sed -i "/^\[Default Applications\]/a $t=wine.desktop" "$M"
+            sed -i "/^\[Default Applications\]\$/a $t=wine.desktop" "$M"
         done
     fi
 fi

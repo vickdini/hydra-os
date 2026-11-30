@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 static volatile int av_seen, bp_seen;
 static DWORD tls_slot;
@@ -50,6 +51,9 @@ int main(int argc, char **argv)
     int bits = (int)sizeof(void *) * 8;
     const char *fail = NULL;
     setvbuf(stdout, NULL, _IONBF, 0);
+    /* `sleep N` first: stay alive N seconds (to look at the process's mappings meanwhile) */
+    if (argc > 2 && !strcmp(argv[1], "sleep"))
+        Sleep((DWORD)atoi(argv[2]) * 1000);
     OSVERSIONINFOA vi = { sizeof(vi) };
     GetVersionExA(&vi);
     printf("FWHELLO %d version %lu.%lu.%lu\n", bits, vi.dwMajorVersion, vi.dwMinorVersion, vi.dwBuildNumber);
