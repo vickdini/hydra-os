@@ -112,6 +112,24 @@ pub mod arch {
         pub const USER_CS: u16 = 0x2b;
         pub const USER32_CS: u16 = 0x23;
         pub const USER_DS: u16 = 0x1b;
+        // wave13 GFW: FreeBSD's layout (mirror of src/arch/gdt.rs)
+        pub const FBSD_UCODE: u16 = 0x43;
+        pub const FBSD_UDATA: u16 = 0x3b;
+        pub const fn user_cs_ss(fbsd: bool) -> (u16, u16) {
+            if fbsd { (FBSD_UCODE, FBSD_UDATA) } else { (USER_CS, USER_DS) }
+        }
+    }
+    /// *stub* wave13 GFW: the per-CPU segment state (no segments on the host).
+    pub mod segments {
+        pub fn layout_fbsd() -> bool {
+            false
+        }
+        pub fn current_selectors() -> (u16, u16, u16, u16) {
+            (0, 0, 0, 0)
+        }
+        pub fn current_bases() -> (u64, u64) {
+            (0, 0)
+        }
     }
     /// *mirror* of the kernel's exception frame and FXSAVE area (the signal code builds
     /// and reads them; nothing traps on the host).
