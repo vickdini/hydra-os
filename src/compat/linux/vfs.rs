@@ -1195,9 +1195,9 @@ pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize
         return Err(ENOENT);
     }
     if is_pseudo(&abs) {
-        // Only root moves processes between control groups (cgroup.procs is root's, 0644)
-        if wants_write && matches!(super::fs::match_pseudo_path(&abs), Some(super::fs::PseudoFile::CgroupProcs(_))) && creds().euid != 0 {
-            return Err(EACCES);
+        // wave13 GSA: a control group's files: root's, or the user's the group was delegated to
+        if let Some(super::fs::PseudoFile::Cgroup(group, kind)) = super::fs::match_pseudo_path(&abs) {
+            super::cgroup::open_check(&group, kind, wants_write)?;
         }
         let abs_shown = abs.clone();
         return install(
@@ -2498,6 +2498,13 @@ fn setattr_at(dirfd: i64, path_ptr: u64, follow: bool, empty_ok: bool, set: SetA
             let abs = join_path(&base_path, &path);
             if let Some(r) = super::pty::setattr_path(&abs, creds().euid, set.mode, set.uid, set.gid) {
                 return if r < 0 { Err(r) } else { Ok(0) };
+            }
+            // wave13 GSA: root's chown of a control group's file delegates the group
+            if let Some(super::fs::PseudoFile::Cgroup(group, _)) = super::fs::match_pseudo_path(&abs) {
+                if set.uid.is_none() && set.gid.is_none() {
+                    return Ok(0);
+                }
+                return super::cgroup::chown(&group, set.uid.unwrap_or(u32::MAX), set.gid.unwrap_or(u32::MAX)).map(|_| 0);
             }
             if is_pseudo(&abs) {
                 return Ok(0);

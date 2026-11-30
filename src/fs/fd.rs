@@ -234,7 +234,8 @@ pub const EFBIG_MSG: &str = "File too large";
 
 /// Errors of file I/O that keep their errno through the string-typed descriptor calls (a
 /// FUSE daemon's answers): `(errno, message)`.
-const IO_ERRORS: [(i64, &str); 13] = [
+const IO_ERRORS: [(i64, &str); 14] = [
+    (-3, "No such process"), // wave13 GSA (cgroup.procs)
     (-1, "Operation not permitted"),
     (-9, EBADF_MSG),
     (-2, "No such file or directory"),
@@ -279,6 +280,10 @@ fn write_path_at(path: &str, offset: Option<usize>, data: &[u8]) -> Result<(usiz
     if let Some(pseudo) = crate::compat::linux::fs::match_pseudo_path(path) {
         if matches!(pseudo, crate::compat::linux::fs::PseudoFile::DevFull) && !data.is_empty() {
             return Err(ENOSPC_MSG);
+        }
+        // wave13 GSA: a control group's file says why a write failed
+        if let crate::compat::linux::fs::PseudoFile::Cgroup(group, kind) = &pseudo {
+            return crate::compat::linux::cgroup::write(group, *kind, data).map(|n| (n, offset.unwrap_or(0))).map_err(io_error);
         }
         return Ok((pseudo.write(data), offset.unwrap_or(0)));
     }

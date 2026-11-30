@@ -563,6 +563,22 @@ int main(int argc, char **argv)
     }
     /* wave13 GFX end */
 
+    /* wave13 GSA begin: cgroup v2 delegation and the systemd user-manager stand-in
+     * (tests/linux/cgdeleg.c, a Linux program: the suite's loop line is full) */
+    snprintf(path, sizeof path, "%s/cgdeleg.elf", dir);
+    if (access(path, X_OK) == 0 || chmod(path, 0755) == 0) {
+        char cmd[600];
+        snprintf(cmd, sizeof cmd, "timeout 150 %s 2>&1", path);
+        FILE *p = popen(cmd, "r");
+        size_t n = p ? fread(out, 1, sizeof out - 1, p) : 0;
+        out[n] = 0;
+        st = p ? pclose(p) : -1;
+        check("cgdeleg (cgroup delegation rules; hydra-systemd-user's scopes over busctl)", st == 0 && strstr(out, "CGDELEG-DONE fails=0"), st, out);
+    } else {
+        check("cgdeleg: no DIR/cgdeleg.elf (add cgdeleg to the suite's EXTRA_TESTS)", 0, -1, "");
+    }
+    /* wave13 GSA end */
+
     printf("FBSDRUN-DONE fails=%d (%s)\n", fails, slot2);
     return fails != 0;
 }

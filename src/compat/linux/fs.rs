@@ -76,9 +76,11 @@ pub enum PseudoFile {
     ProcKeys,
     /// Virtual directory under `/proc` (e.g. `/proc/self/task`, `/proc/self/fd`, `/proc/<pid>/task`).
     ProcDir(alloc::string::String),
-    /// `/sys/fs/cgroup<group>/cgroup.procs`: the processes in a control group (`group` is
-    /// empty for the root). Writing a process ID moves the process there.
-    CgroupProcs(alloc::string::String),
+    // wave13 GSA begin: every interface file of a group, served by `super::cgroup`
+    /// `/sys/fs/cgroup<group>/cgroup.<file>`: an interface file of a control group (`group` is
+    /// empty for the root), e.g. `cgroup.procs` (writing a process ID moves the process there).
+    Cgroup(alloc::string::String, super::cgroup::Kind),
+    // wave13 GSA end
     /// `/proc/<pid>/uid_map`, `gid_map`, `setgroups` and `ns/<kind>` (the path after
     /// `/proc/`): read and written through [`super::ns`].
     ProcNs(alloc::string::String),
@@ -224,10 +226,8 @@ pub fn match_pseudo_path(path: &str) -> Option<PseudoFile> {
         }
         p if p.starts_with("/proc/") && super::ns::is_ns_file(&p[6..]) => Some(PseudoFile::ProcNs(alloc::string::String::from(&p[6..]))),
         p if p.starts_with("/proc/") && is_proc_pid_file(&p[6..]) => Some(PseudoFile::ProcPidFile(alloc::string::String::from(&p[6..]))),
-        p => {
-            let group = p.strip_prefix(CGROUP_ROOT)?.strip_suffix("/cgroup.procs")?;
-            (group.is_empty() || group.starts_with('/')).then(|| PseudoFile::CgroupProcs(alloc::string::String::from(group)))
-        }
+        // wave13 GSA: a control group's interface files
+        p => super::cgroup::file_of(p).map(|(group, kind)| PseudoFile::Cgroup(group, kind)),
     }
 }
 
@@ -693,13 +693,7 @@ impl PseudoFile {
             PseudoFile::MaxUserNs => read_slice(super::ns::max_user_namespaces_text().as_bytes(), cursor, buf),
             PseudoFile::ProcNs(rest) if rest.contains("/ns/") => 0,
             PseudoFile::ProcNs(rest) => read_slice(super::ns::read_file(rest).as_bytes(), cursor, buf),
-            PseudoFile::CgroupProcs(group) => {
-                let mut text = alloc::string::String::new();
-                for p in super::proc::PROCS.lock().values().filter(|p| !p.zombie && p.cgroup.as_deref().unwrap_or("") == group.as_str()) {
-                    text.push_str(&alloc::format!("{}\n", p.pid));
-                }
-                read_slice(text.as_bytes(), cursor, buf)
-            }
+            PseudoFile::Cgroup(group, kind) => read_slice(super::cgroup::text(group, *kind).as_bytes(), cursor, buf), // wave13 GSA
             PseudoFile::ProcStatic(content) => read_slice(content, cursor, buf),
             PseudoFile::ProcSnd(rest) => read_slice(super::snd::proc_text(rest).unwrap_or_default().as_bytes(), cursor, buf),
             PseudoFile::ProcUuid(boot) => read_slice(uuid_text(*boot).as_bytes(), cursor, buf),
@@ -726,21 +720,9 @@ impl PseudoFile {
     pub fn write(&self, buf: &[u8]) -> usize {
         match self {
             PseudoFile::DevNull | PseudoFile::DevZero | PseudoFile::DevUrandom => buf.len(),
-            PseudoFile::CgroupProcs(group) => {
-                // A process ID ("0": the writer) moves that whole process into the group
-                let text = core::str::from_utf8(buf).unwrap_or("");
-                let Ok(mut pid) = text.trim().parse::<u64>() else { return 0 };
-                if pid == 0 {
-                    pid = super::proc::current_ids().1;
-                }
-                match super::proc::PROCS.lock().get_mut(&pid) {
-                    Some(p) => {
-                        p.cgroup = if group.is_empty() { None } else { Some(alloc::sync::Arc::from(group.as_str())) };
-                        buf.len()
-                    }
-                    None => 0,
-                }
-            }
+            // wave13 GSA: a process ID ("0": the writer) moves that whole process into the
+            // group, under the delegation rules (`super::cgroup::write` gives the errors)
+            PseudoFile::Cgroup(group, kind) => super::cgroup::write(group, *kind, buf).unwrap_or(0),
             PseudoFile::ProcNs(rest) => super::ns::write_file(rest, buf).max(0) as usize,
             PseudoFile::MaxUserNs => super::ns::set_max_user_namespaces(buf).max(0) as usize,
             PseudoFile::ProcOom(rest) => match pid_and_file(rest) {
@@ -768,10 +750,7 @@ impl PseudoFile {
                 statbuf.st_mode = S_IFCHR | 0o666;
                 statbuf.st_size = 0;
             }
-            PseudoFile::CgroupProcs(_) => {
-                statbuf.st_mode = S_IFREG | 0o644;
-                statbuf.st_size = 0;
-            }
+            PseudoFile::Cgroup(group, kind) => super::cgroup::stat(group, *kind, statbuf), // wave13 GSA
             PseudoFile::ProcOom(rest) => {
                 statbuf.st_mode = S_IFREG | if rest.ends_with("_adj") { 0o644 } else { 0o444 };
                 statbuf.st_size = 0;

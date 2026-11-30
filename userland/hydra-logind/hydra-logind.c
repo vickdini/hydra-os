@@ -28,6 +28,7 @@
  */
 #define _GNU_SOURCE
 #include <dbus/dbus.h>
+#include <ctype.h> /* wave13 GSA */
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -120,6 +121,9 @@ static unsigned next_id = 1;
 
 #define STATE_DIR "/run/systemd"
 static void save_state(void);
+/* wave13 GSA: the control-group tree (below) */
+#define CG "/sys/fs/cgroup"
+static void cg_prune(const char *dir, int keep_top, int depth);
 
 static unsigned long long now_usec(void) {
     struct timespec ts;
@@ -595,6 +599,8 @@ static void remove_session(int s) {
                 logmsg("ended %d process(es) left by %s", n, se->user);
         }
     }
+    /* wave13 GSA: the session's scope goes once empty (later sessions' ends retry) */
+    cg_prune(CG "/user.slice", 1, 0);
     save_state();
     const char *id = se->id;
     const char *path = se->path;
@@ -743,10 +749,185 @@ static void save_state(void) {
     write_state(STATE_DIR "/seats/seat0", b);
 }
 
+/* wave13 GSA begin: the control-group tree, as systemd makes it. The groups are pool
+ * directories under /sys/fs/cgroup; their cgroup.* files are the kernel's (a chown of them
+ * by root gives the group to a user: delegation). */
+
+/* Makes directory `path` and its parents below /sys/fs/cgroup (mode 0755, root's). */
+static void cg_mkdirs(const char *path) {
+    char p[256];
+    snprintf(p, sizeof p, "%s", path);
+    for (char *c = p + strlen(CG) + 1; *c; c++)
+        if (*c == '/') {
+            *c = 0;
+            mkdir(p, 0755);
+            *c = '/';
+        }
+    mkdir(p, 0755);
+}
+
+/* Gives group directory `dir` and its files to `uid`:`gid` (systemd's Delegate=yes). */
+static void cg_delegate(const char *dir, unsigned uid, unsigned gid) {
+    static const char *const files[] = {"cgroup.procs", "cgroup.subtree_control", "cgroup.threads"};
+    char f[300];
+    if (chown(dir, uid, gid) < 0)
+        logmsg("chown %s: %s", dir, strerror(errno));
+    for (unsigned i = 0; i < sizeof files / sizeof *files; i++) {
+        snprintf(f, sizeof f, "%s/%s", dir, files[i]);
+        if (chown(f, uid, gid) < 0)
+            logmsg("chown %s: %s", f, strerror(errno));
+    }
+}
+
+/* The user's slice and its manager's delegated subtree (user@UID.service, with app.slice),
+ * made at the user's first session as systemd starts user@UID.service. */
+static void cg_user_tree(unsigned uid, unsigned gid) {
+    char svc[160], app[200];
+    snprintf(svc, sizeof svc, CG "/user.slice/user-%u.slice/user@%u.service", uid, uid);
+    cg_mkdirs(svc);
+    cg_delegate(svc, uid, gid);
+    snprintf(app, sizeof app, "%s/app.slice", svc);
+    mkdir(app, 0755);
+    if (chown(app, uid, gid) < 0)
+        logmsg("chown %s: %s", app, strerror(errno));
+}
+
+/* Whether group directory `dir` has a live process in it or below it (cgroup.events). */
+static int cg_populated(const char *dir) {
+    char f[300], line[64];
+    snprintf(f, sizeof f, "%s/cgroup.events", dir);
+    FILE *e = fopen(f, "re");
+    if (!e)
+        return 1;
+    int pop = 1;
+    while (fgets(line, sizeof line, e))
+        if (!strncmp(line, "populated ", 10))
+            pop = atoi(line + 10) != 0;
+    fclose(e);
+    return pop;
+}
+
+/* Removes the empty groups at and below `dir` (depth first); `keep_top`: not `dir` itself. */
+static void cg_prune(const char *dir, int keep_top, int depth) {
+    DIR *d = depth > 16 ? NULL : opendir(dir);
+    if (!d)
+        return;
+    struct dirent *e;
+    char sub[512];
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.' || e->d_type != DT_DIR)
+            continue;
+        snprintf(sub, sizeof sub, "%s/%s", dir, e->d_name);
+        cg_prune(sub, 0, depth + 1);
+    }
+    closedir(d);
+    if (!keep_top && !cg_populated(dir))
+        rmdir(dir);
+}
+
+/* Whether `g` is a relative group path of plain names (no empty, "." or ".." parts). */
+static int cg_name_ok(const char *g) {
+    if (!*g || strlen(g) > 200)
+        return 0;
+    for (const char *c = g; *c; c++)
+        if (!(isalnum((unsigned char)*c) || strchr("_.@:-\\/", *c)))
+            return 0;
+    const char *c = g;
+    for (;;) {
+        const char *end = strchr(c, '/');
+        size_t n = end ? (size_t)(end - c) : strlen(c);
+        if (n == 0 || (n == 1 && c[0] == '.') || (n == 2 && c[0] == '.' && c[1] == '.'))
+            return 0;
+        if (!end)
+            return 1;
+        c = end + 1;
+    }
+}
+
+/* Real and effective uid of process `pid`. */
+static int pid_uids(pid_t pid, unsigned *ruid, unsigned *euid) {
+    char path[64], line[256];
+    snprintf(path, sizeof path, "/proc/%d/status", pid);
+    FILE *f = fopen(path, "re");
+    if (!f)
+        return -1;
+    int ok = -1;
+    while (fgets(line, sizeof line, f))
+        if (!strncmp(line, "Uid:", 4) && sscanf(line + 4, "%u %u", ruid, euid) == 2)
+            ok = 0;
+    fclose(f);
+    return ok;
+}
+
+/* Whether process `pid` is in user `uid`'s slice. */
+static int pid_in_slice(pid_t pid, unsigned uid) {
+    char path[64], line[512], want[64];
+    snprintf(path, sizeof path, "/proc/%d/cgroup", pid);
+    snprintf(want, sizeof want, "0::/user.slice/user-%u.slice/", uid);
+    FILE *f = fopen(path, "re");
+    if (!f)
+        return 0;
+    int in = 0;
+    while (fgets(line, sizeof line, f))
+        in |= !strncmp(line, want, strlen(want));
+    fclose(f);
+    return in;
+}
+
+static DBusMessage *error(DBusMessage *m, const char *name, const char *text);
+
+/* HydraAttachToUserGroup(s group, au pids): hydra-systemd-user (the user's manager on the
+ * session bus) asks this, as systemd's user manager asks PID 1, to move processes of the
+ * caller's that sit in a group it does not own (its session's scope) into `group` below the
+ * caller's user@UID.service. Each must be the caller's (real or effective uid) and in its
+ * user-UID.slice; the group must be a directory the caller owns. */
+static DBusMessage *attach_to_user_group(DBusMessage *m) {
+    pid_t cpid;
+    unsigned uid;
+    const char *group = NULL;
+    dbus_uint32_t *pids = NULL;
+    int npids = 0;
+    if (!dbus_message_get_args(m, NULL, DBUS_TYPE_STRING, &group, DBUS_TYPE_ARRAY, DBUS_TYPE_UINT32, &pids, &npids, DBUS_TYPE_INVALID))
+        return error(m, DBUS_ERROR_INVALID_ARGS, "expected (s group, au pids)");
+    if (sender_creds(m, &cpid, &uid) < 0)
+        return error(m, DBUS_ERROR_ACCESS_DENIED, "who is calling?");
+    if (!cg_name_ok(group))
+        return error(m, DBUS_ERROR_INVALID_ARGS, "bad group name");
+    char dir[400], file[440];
+    snprintf(dir, sizeof dir, CG "/user.slice/user-%u.slice/user@%u.service/%s", uid, uid, group);
+    struct stat st;
+    if (stat(dir, &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != uid)
+        return error(m, DBUS_ERROR_ACCESS_DENIED, "not a group of the caller's");
+    snprintf(file, sizeof file, "%s/cgroup.procs", dir);
+    for (int i = 0; i < npids; i++) {
+        unsigned ru, eu;
+        pid_t p = (pid_t)pids[i];
+        if (p <= 1 || pid_uids(p, &ru, &eu) < 0 || (ru != uid && eu != uid) || !pid_in_slice(p, uid))
+            return error(m, DBUS_ERROR_ACCESS_DENIED, "not the caller's process");
+        int fd = open(file, O_WRONLY | O_CLOEXEC);
+        char text[16];
+        int len = snprintf(text, sizeof text, "%d\n", (int)p);
+        int ok = fd >= 0 && write(fd, text, len) == len;
+        int e = errno;
+        if (fd >= 0)
+            close(fd);
+        if (!ok)
+            return error(m, DBUS_ERROR_FAILED, strerror(e));
+    }
+    if (verbose)
+        logmsg("moved %d process(es) of uid %u into %s", npids, uid, group);
+    return dbus_message_new_method_return(m);
+}
+/* wave13 GSA end */
+
 /* Moves process `pid` into session `s`'s scope; its children are born there. */
 static void place_in_scope(int s, pid_t pid) {
     char path[160];
     char text[16];
+    /* wave13 GSA: the user's tree and the scope's directory (root's, as systemd's) */
+    cg_user_tree(sessions[s].uid, sessions[s].gid);
+    snprintf(path, sizeof path, CG "/user.slice/user-%u.slice/session-%s.scope", sessions[s].uid, sessions[s].id);
+    cg_mkdirs(path);
     snprintf(path, sizeof path, "/sys/fs/cgroup/user.slice/user-%u.slice/session-%s.scope/cgroup.procs", sessions[s].uid, sessions[s].id);
     int len = snprintf(text, sizeof text, "%d\n", (int)pid);
     int fd = open(path, O_WRONLY | O_CLOEXEC);
@@ -804,6 +985,12 @@ static void start_user_bus(const struct session *se, unsigned uid, unsigned gid,
         snprintf(group, sizeof group, "/sys/fs/cgroup/user.slice/user-%u.slice/user@%u.service/app.slice/dbus.service/cgroup.procs",
                  uid, uid);
         int len = snprintf(self, sizeof self, "%d\n", (int)getpid());
+        /* wave13 GSA: its directory, the user's (the user's manager makes it under systemd) */
+        cg_user_tree(uid, gid);
+        char gdir[160];
+        snprintf(gdir, sizeof gdir, CG "/user.slice/user-%u.slice/user@%u.service/app.slice/dbus.service", uid, uid);
+        mkdir(gdir, 0755);
+        if (chown(gdir, uid, gid) < 0) {}
         int g = open(group, O_WRONLY | O_CLOEXEC);
         if (g >= 0) {
             if (write(g, self, len) != len)
@@ -1707,6 +1894,8 @@ static DBusMessage *handle_manager(DBusMessage *m, const char *member) {
         return power(m, "halt", RB_HALT_SYSTEM);
     if (!strcmp(member, "CreateSession"))
         return create_session(m);
+    if (!strcmp(member, "HydraAttachToUserGroup")) /* wave13 GSA */
+        return attach_to_user_group(m);
     if (!strcmp(member, "CreateSessionWithPIDFD"))
         return error(m, DBUS_ERROR_UNKNOWN_METHOD, member); /* pam_systemd falls back to CreateSession */
     if (!strcmp(member, "ReleaseSession")) {
@@ -2183,6 +2372,8 @@ int main(int argc, char **argv) {
         if (s >= 0)
             make_runtime_dir(&sessions[s], sessions[s].uid, sessions[s].gid, runtime, sizeof runtime);
     }
+    /* wave13 GSA: groups an earlier boot left (the pool keeps directories) go */
+    cg_prune(CG, 1, 0);
     logmsg("seat0 ready on %s", BUS_NAME);
 
     /* wave8 GB begin: what restarting needs must not depend on the disk staying there (the

@@ -730,6 +730,11 @@ MaximumUid=60000
     if let Some(sockact) = boot_binary(s, "/bin/hydra-socket-activate.elf") {
         t.file_bytes(s, "/usr/libexec/hydra-socket-activate", &sockact, 0o755)?;
     }
+    // wave13 GSA: the user's manager on the session bus (KDE's application scopes;
+    // hydra-session writes its D-Bus activation file)
+    if let Some(sysuser) = boot_binary(s, "/bin/hydra-systemd-user.elf") {
+        t.file_bytes(s, "/usr/libexec/hydra-systemd-user", &sysuser, 0o755)?;
+    }
 
     t.file_bytes(
         s,

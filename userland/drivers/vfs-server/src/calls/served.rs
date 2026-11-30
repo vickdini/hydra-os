@@ -31,8 +31,20 @@ pub enum Tree {
 /// tree's top: the walk asks only then; review 3: and the names a walk that starts inside
 /// `/dev/pts` or a control group directory meets: a slave's number, `ptmx`, `cgroup.procs`).
 pub fn may_serve(name: &[u8]) -> bool {
-    matches!(name, b"devices" | b"firmware" | b"fs" | b"pts" | b"ptmx" | b"cgroup.procs") || is_number(name)
+    matches!(name, b"devices" | b"firmware" | b"fs" | b"pts" | b"ptmx") || is_cgroup_file(name) || is_number(name)
 }
+
+// wave13 SA begin: every interface file of a control group is the kernel's
+/// The interface files of a control group directory (the kernel's cgroup files,
+/// `src/compat/linux/cgroup_rules.rs` `FILES`).
+pub const CGROUP_FILES: [&[u8]; 6] =
+    [b"cgroup.procs", b"cgroup.threads", b"cgroup.events", b"cgroup.controllers", b"cgroup.subtree_control", b"cgroup.type"];
+
+/// Whether `name` is a control group's interface file.
+pub fn is_cgroup_file(name: &[u8]) -> bool {
+    CGROUP_FILES.contains(&name)
+}
+// wave13 SA end
 
 /// Whether `name` is a decimal number (a pseudo-terminal slave's name).
 fn is_number(name: &[u8]) -> bool {
@@ -57,7 +69,7 @@ pub fn tree_of(name: &[u8]) -> Tree {
 pub fn check(be: &dyn Backend, cx: &Ctx, dir: Node, name: &[u8], rest: &[&[u8]], open: bool) -> Option<(SvcId, u64)> {
     // review 3: walks that start inside /dev/pts or a control group directory (a descriptor
     // or the working directory there)
-    if name == b"cgroup.procs" {
+    if is_cgroup_file(name) {
         return in_cgroup(be, cx, dir).then_some((0, 0));
     }
     if name == b"ptmx" || is_number(name) {
@@ -100,7 +112,7 @@ pub fn served(tree: Tree, name: &[u8], rest: &[&[u8]], open: bool) -> Option<(Sv
     match (tree, name, rest) {
         (Tree::Sys, b"devices", [b"system", b"cpu", b"online" | b"possible" | b"present"]) => Some((LXS_LINUX, LX_VFS_PSEUDO_SYS)),
         (Tree::Sys, b"firmware", [b"efi", b"efivars", n]) if open && !n.is_empty() => Some((LXS_LINUX, LX_VFS_PSEUDO_SYS)),
-        (Tree::Sys, b"fs", [b"cgroup", .., last]) if *last == b"cgroup.procs" => Some((0, 0)),
+        (Tree::Sys, b"fs", [b"cgroup", .., last]) if is_cgroup_file(last) => Some((0, 0)), // wave13 SA: all of them
         // (wave11 GF: an open of the directory itself is the pool's `/dev/pts`: a handle that
         // `*at` calls start from and that the kernel lists through tty-server)
         (Tree::Dev, b"pts", []) if open => None,
