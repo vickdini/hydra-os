@@ -355,6 +355,8 @@ const SI: usize = 896;
 
 /// The `mcontext_t` state of user registers `r` (code segment `cs`).
 pub fn mcontext_of(r: &UserRegs, cs: u64, onstack: bool) -> Mcontext {
+    // wave13 GFW: the selectors and live bases the thread has, and its TLS base
+    let (ds, es, fs, gs, fsbase, gsbase, tlsbase) = super::fbsd_fw::context_now();
     Mcontext {
         onstack: onstack as u64,
         gprs: [r.rdi, r.rsi, r.rdx, r.rcx, r.r8, r.r9, r.rax, r.rbx, r.rbp, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15],
@@ -362,9 +364,15 @@ pub fn mcontext_of(r: &UserRegs, cs: u64, onstack: bool) -> Mcontext {
         cs,
         rflags: r.rflags,
         rsp: r.rsp,
-        ss: crate::arch::gdt::USER_DS as u64,
-        fsbase: crate::task::with_current_task_mut(|t| t.fs_base).unwrap_or(0),
+        ss: crate::arch::gdt::FBSD_UDATA as u64, // wave13 GFW: FreeBSD's layout
+        fsbase,
         flags: 0,
+        gsbase,
+        tlsbase,
+        ds,
+        es,
+        fs,
+        gs,
     }
 }
 
@@ -434,10 +442,15 @@ pub fn build_frame(regs: &mut UserRegs, fpu: &FpuState, sig: u32, act: &SigActio
     let addr = u64::from_le_bytes(si[24..32].try_into().unwrap());
     // mc_trapno (128, u32), mc_addr (136), mc_err (152): the fault's (trapno 0 otherwise)
     let mc = UC + UC_MCONTEXT;
-    super::fbsd_xlat::mcontext_fault(&mut f[mc..mc + MC_LEN], trapno, if trapno == 14 { cr2 } else { addr }, err);
+    // (wave13 GFW: mc_trapno in FreeBSD's numbering, T_PAGEFLT 12 and so on: Wine tells an
+    // access violation by it)
+    let fbsd_trap = super::fbsd_fw_xlat::trapno_to_fbsd(trapno, sig == 8);
+    super::fbsd_xlat::mcontext_fault(&mut f[mc..mc + MC_LEN], fbsd_trap, if trapno == 14 { cr2 } else { addr }, err);
     if crate::compat::linux::vfs::copy_out(sfp, &f).is_err() {
         return false;
     }
+    // wave13 GFW: FreeBSD's data selectors, null fs/gs and the TLS base for the handler
+    super::fbsd_fw::handler_segments();
     regs.rsp = sfp;
     regs.rip = SIGCODE_ADDR;
     regs.rdi = fsig as u64;
@@ -452,7 +465,7 @@ pub fn build_frame(regs: &mut UserRegs, fpu: &FpuState, sig: u32, act: &SigActio
 /// Returns to user context `ucp` (a FreeBSD `ucontext_t`): its signal mask and registers,
 /// and its FPU state when it holds one (else `cur_fpu` stays, or a fresh state). No return
 /// when it works: the full register set goes back with `iretq`.
-pub fn set_context(ucp: u64, cur_fpu: Option<&FpuState>) -> i64 {
+pub fn set_context(ucp: u64, cur_fpu: Option<&FpuState>, sigret: bool) -> i64 {
     let uc = match crate::compat::linux::vfs::copy_in(ucp, UC_LEN) {
         Ok(b) => b,
         Err(_) => return EFAULT,
@@ -462,6 +475,12 @@ pub fn set_context(ucp: u64, cur_fpu: Option<&FpuState>) -> i64 {
     if regs.rip >= crate::memory::vm::USER_SPACE_END || regs.rsp >= crate::memory::vm::USER_SPACE_END {
         return EINVAL;
     }
+    // wave13 GFW: the code segment (64-bit or Wine's 32-bit code), selectors and bases,
+    // checked as FreeBSD does; made the thread's here (nothing fails after this)
+    let cs = match super::fbsd_fw::context_segments(&m, sigret) {
+        Ok(cs) => cs,
+        Err(e) => return e,
+    };
     let mut fpu = FpuState::new();
     match (fx, cur_fpu) {
         (Some(fx), _) => {
@@ -472,12 +491,15 @@ pub fn set_context(ucp: u64, cur_fpu: Option<&FpuState>) -> i64 {
         (None, None) => {}
     }
     crate::compat::linux::proc::set_current_mask(mask_from_freebsd(&uc[0..16]));
+    // wave13 GFW: freed here: return_to_user never returns, so nothing after it is dropped
+    // (each sigreturn leaked these 880 bytes; Wine's signal storms ran the heap out)
+    drop(uc);
     crate::task::CURRENT_SYSCALL.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
     // SAFETY: a user context checked above; the kernel lock is released on the way out
-    unsafe { crate::compat::linux::proc::return_to_user(&regs, &fpu, crate::arch::gdt::USER_CS) }
+    unsafe { crate::compat::linux::proc::return_to_user(&regs, &fpu, cs) }
 }
 
 /// FreeBSD `sigreturn(ucp)`: back to the context a signal frame saved.
 pub fn sigreturn(_frame: &mut SyscallFrame, ucp: u64) -> i64 {
-    set_context(ucp, None)
+    set_context(ucp, None, true)
 }

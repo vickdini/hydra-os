@@ -55,6 +55,10 @@ pub mod fbsd_fg;
 pub mod fbsd_fg_xlat;
 // wave13 GFG end
 pub mod fbsd_thr;
+// wave13 GFW begin: what FreeBSD's Wine needs (LDT, selector layout, contexts)
+pub mod fbsd_fw;
+pub mod fbsd_fw_xlat;
+// wave13 GFW end
 // wave13 GFC begin: Group FC's calls, kinfo_file
 pub mod fbsd_fc;
 pub mod fbsd_kinfo;

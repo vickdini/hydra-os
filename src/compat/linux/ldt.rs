@@ -207,6 +207,49 @@ fn write_ldt(ptr: u64, bytecount: u64, oldmode: bool) -> i64 {
     0
 }
 
+// wave13 GFW begin: raw LDT access for FreeBSD's sysarch(I386_GET_LDT/I386_SET_LDT)
+// (crate::personality::fbsd_fw; its descriptors are checked there)
+
+/// The current process's LDT descriptors (empty: it has none).
+pub fn raw_entries() -> alloc::vec::Vec<u64> {
+    current_ldt().map(|l| l.entries().to_vec()).unwrap_or_default()
+}
+
+/// Writes descriptors `descs` into the current process's LDT (a new version of the table),
+/// at `start`, or with `start` `None` at the first entry `pick` chooses from the current
+/// table (`None` from it: `Err(ENOSPC)`); `Ok(first entry written)`. With `free` the range
+/// is cleared instead and nothing happens without a table (`descs` gives the count only).
+pub fn write_raw(start: Option<usize>, descs: &[u64], free: bool, pick: impl Fn(&[u64]) -> Option<usize>) -> Result<usize, i64> {
+    const ENOSPC: i64 = 28;
+    if free && current_ldt().is_none() {
+        return Ok(start.unwrap_or(0));
+    }
+    let Some(holder) = ldt_holder() else { return Err(-EINVAL) };
+    let _w = LDT_WRITE.lock();
+    let old = x86_64::instructions::interrupts::without_interrupts(|| holder.lock().clone());
+    let old_entries = old.as_ref().map_or(&[][..], |l| l.entries());
+    let first = match start {
+        Some(s) => s,
+        None => pick(old_entries).ok_or(-ENOSPC)?,
+    };
+    let end = first + descs.len();
+    if end > LDT_ENTRIES {
+        return Err(-EINVAL);
+    }
+    let len = if free { old_entries.len() } else { old_entries.len().max(end) };
+    let mut entries = vec![0u64; len];
+    entries[..old_entries.len()].copy_from_slice(old_entries);
+    for (i, d) in descs.iter().enumerate() {
+        if first + i < len {
+            entries[first + i] = if free { 0 } else { *d };
+        }
+    }
+    drop(old);
+    segments::publish_ldt(&holder, Arc::new(Ldt::new(entries.into_boxed_slice())), first);
+    Ok(first)
+}
+// wave13 GFW end
+
 /// `int $0x80` from a 64-bit program: Linux (with `IA32_EMULATION`) runs it through the
 /// 32-bit system call table, with the number in `eax` and arguments in `ebx`... Hydra
 /// serves the two calls Wine makes this way, `set_thread_area` (243) and

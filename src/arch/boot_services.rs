@@ -84,18 +84,102 @@ pub fn kernel_low_ranges(
     fb: Option<u64>,
     image: Option<(u64, u64)>,
 ) -> alloc::vec::Vec<(u64, u64)> {
+    kernel_low_ranges_fw(entries, high, heap, sp, fb, image, false)
+}
+
+// wave13 GFW begin: GiB slot 2 for programs
+/// The memory types that are RAM (never device memory): what the firmware's map may say
+/// about an address in GiB slot 2 for the slot to be given to programs.
+fn is_ram_type(ty: uefi::boot::MemoryType) -> bool {
     use uefi::boot::MemoryType as T;
+    matches!(
+        ty,
+        T::CONVENTIONAL
+            | T::LOADER_CODE
+            | T::LOADER_DATA
+            | T::BOOT_SERVICES_CODE
+            | T::BOOT_SERVICES_DATA
+            | T::RUNTIME_SERVICES_CODE
+            | T::RUNTIME_SERVICES_DATA
+            | T::ACPI_RECLAIM
+            | T::ACPI_NON_VOLATILE
+    )
+}
+
+/// Whether GiB slot 2 (`[2 GiB, 3 GiB)`) can belong to programs: on the early higher-half
+/// path (the image, its stack, the heap and every frame the kernel reaches by its physical
+/// address are in the direct map), when the firmware's map covers the whole slot with RAM
+/// (no device memory, nothing undescribed: PCI windows, ECAM, the APICs are not RAM) and
+/// the framebuffer is not in it. The kernel reaches RAM only through the direct map and
+/// firmware memory only with its own tables loaded, so nothing it does needs the slot's
+/// identity mapping. FreeBSD's Wine needs it: its WoW64 mode keeps a copy of the LDT in
+/// `[2 GiB, 4 GiB)` (top-down), and slot 3 stays the kernel's (PCI hole, APICs).
+pub fn slot2_for_programs(entries: impl Iterator<Item = (uefi::boot::MemoryType, u64, u64)>, early_high: bool, fb: Option<u64>) -> bool {
+    const LO: u64 = 2 << 30;
+    const HI: u64 = 3 << 30;
+    if !early_high || fb.is_some_and(|f| (LO..HI).contains(&f)) {
+        return false;
+    }
+    let mut ram: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    // Firmware-reserved RAM (OVMF keeps 512 KiB at the top of the RAM below 3 GiB): taken
+    // only with RAM after it in the slot, i.e. inside the RAM window, never in a PCI hole
+    // (ECAM is sometimes reported as reserved)
+    let mut reserved: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    let mut ram_end = 0;
+    for (ty, start, pages) in entries {
+        let end = start.saturating_add(pages.saturating_mul(4096));
+        if end <= LO || start >= HI {
+            continue;
+        }
+        if is_ram_type(ty) {
+            ram_end = ram_end.max(end);
+        } else if ty == uefi::boot::MemoryType::RESERVED {
+            reserved.push((start, end));
+        } else {
+            return false;
+        }
+        ram.push((start.max(LO), end.min(HI)));
+    }
+    if reserved.iter().any(|&(_, e)| e >= ram_end) {
+        return false;
+    }
+    ram.sort_unstable();
+    let mut at = LO;
+    for (s, e) in ram {
+        if s > at {
+            return false; // a hole: undescribed addresses may be devices
+        }
+        at = at.max(e);
+    }
+    at >= HI
+}
+
+/// [`kernel_low_ranges`], with GiB slot 2 left to programs when `slot2_free`
+/// ([`slot2_for_programs`]): `[3 GiB, 4 GiB)` is always kept instead of `[2 GiB, 4 GiB)`,
+/// and in the higher half firmware RAM below 3 GiB does not count.
+pub fn kernel_low_ranges_fw(
+    entries: impl Iterator<Item = (uefi::boot::MemoryType, u64, u64)>,
+    high: bool,
+    heap: Option<(u64, u64)>,
+    sp: u64,
+    fb: Option<u64>,
+    image: Option<(u64, u64)>,
+    slot2_free: bool,
+) -> alloc::vec::Vec<(u64, u64)> {
+    use uefi::boot::MemoryType as T;
+    let kept_from: u64 = if slot2_free { 3 << 30 } else { 2 << 30 };
     let mut ranges: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
     for (ty, start, pages) in entries {
         let device = matches!(ty, T::MMIO | T::MMIO_PORT_SPACE);
-        if ty != T::CONVENTIONAL && !(high && !device && start < (2 << 30)) {
+        if ty != T::CONVENTIONAL && !(high && !device && start < kept_from) {
             ranges.push((start, start + pages * 4096));
         }
     }
     if let Some(h) = heap {
         ranges.push(h);
     }
-    ranges.push((2 << 30, 4 << 30));
+    ranges.push((kept_from, 4 << 30));
+// wave13 GFW end
     ranges.push((sp & !0xFFFF, (sp | 0xFFFF) + 1));
     if let Some(fb) = fb {
         ranges.push((fb, fb + 1));
@@ -226,7 +310,18 @@ pub fn take_hardware_ownership() -> Result<HardwareTakeoverStats, &'static str> 
         let sp: u64;
         unsafe { core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
         let fb = crate::video::get_video_info().map(|info| info.base_ptr as u64);
-        let mut ranges = kernel_low_ranges(memory_map.entries().map(|d| (d.ty, d.phys_start, d.page_count)), high, heap, sp, fb, image);
+        // wave13 GFW: GiB slot 2 to programs where nothing but RAM is there (early path)
+        let slot2 = slot2_for_programs(memory_map.entries().map(|d| (d.ty, d.phys_start, d.page_count)), path == crate::arch::relocate::HighPath::Early && heap.is_none(), fb);
+        if !slot2 {
+            // What keeps it (the map's entries there; non-RAM ones or a hole decide)
+            let mut line = alloc::string::String::new();
+            for d in memory_map.entries().filter(|d| d.phys_start < (3 << 30) && d.phys_start + d.page_count * 4096 > (2 << 30) && !is_ram_type(d.ty)).take(12) {
+                line += &alloc::format!(" {:?}@{:#x}+{:#x}", d.ty, d.phys_start, d.page_count * 4096);
+            }
+            let last = memory_map.entries().filter(|d| d.phys_start < (3 << 30) && is_ram_type(d.ty)).map(|d| d.phys_start + d.page_count * 4096).max().unwrap_or(0);
+            crate::kprintln!("[vm] GiB slot 2 stays the kernel's (path {:?}, heap {:?}, fb {:?}; RAM below 3 GiB ends at {:#x}); not RAM there:{}", path, heap, fb, last, line);
+        }
+        let mut ranges = kernel_low_ranges_fw(memory_map.entries().map(|d| (d.ty, d.phys_start, d.page_count)), high, heap, sp, fb, image, slot2);
         // wave12 GV: frames handed out before the direct map below 2 GiB (late path without
         // room above 2 GiB): reached at identity addresses, so GiB slot 1 stays the kernel's
         if path == crate::arch::relocate::HighPath::Late && crate::memory::frame_allocator::early_frames_in_slot1() {

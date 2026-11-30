@@ -61,14 +61,51 @@ pub const USER32_CS: u16 = 0x23;
 pub const USER_DS: u16 = 0x2b;
 /// Ring 3 64-bit user code selector (Linux `__USER_CS`).
 pub const USER_CS: u16 = 0x33;
-/// Task State Segment selector (16-byte descriptor, entries 8-9).
-pub const TSS_SEL: u16 = 0x40;
+// wave13 GFW begin: FreeBSD's user selectors. FreeBSD programs run with FreeBSD's table:
+// 32-bit user code 0x33 (GUCODE32_SEL), user data 0x3b (GUDATA_SEL), 64-bit user code 0x43
+// (GUCODE_SEL), and STAR's user base 0x33. FreeBSD's Wine relies on it: its WoW64 mode
+// far-jumps to 0x33 for 32-bit Windows code and loads %ss = 0x3b. Entry 6 is the only one the
+// two layouts share: each CPU's entry 6 is 64-bit code while a Linux (or native) task runs and
+// 32-bit code while a FreeBSD task runs (`arch::segments::set_layout`, at every switch and
+// exec). Entries 7 and 8 are always there (a Linux task could load them; they are plain user
+// data and 64-bit user code). The TSS moved from entries 8-9 to 16-17 to make room.
+/// FreeBSD 32-bit (compatibility mode) user code selector (`GSEL(GUCODE32_SEL, SEL_UPL)`).
+pub const FBSD_UCODE32: u16 = 0x33;
+/// FreeBSD user data and stack selector (`GSEL(GUDATA_SEL, SEL_UPL)`).
+pub const FBSD_UDATA: u16 = 0x3b;
+/// FreeBSD 64-bit user code selector (`GSEL(GUCODE_SEL, SEL_UPL)`).
+pub const FBSD_UCODE: u16 = 0x43;
+/// Task State Segment selector (16-byte descriptor, entries 16-17).
+pub const TSS_SEL: u16 = 0x80;
+// wave13 GFW end
 /// First of the per-thread `set_thread_area` entries (Linux `GDT_ENTRY_TLS_MIN`).
 pub const TLS_ENTRY_MIN: usize = 12;
 /// Number of per-thread `set_thread_area` entries (Linux `GDT_ENTRY_TLS_ENTRIES`).
 pub const TLS_ENTRIES: usize = 3;
-/// Entries in each CPU's table.
-const GDT_LEN: usize = 16;
+/// Entries in each CPU's table (wave13 GFW: 18, the TSS at 16-17).
+const GDT_LEN: usize = 18;
+
+/// wave13 GFW: the user code and stack selectors a program of this kind returns to user mode
+/// with (`fbsd`: a FreeBSD program).
+#[inline]
+pub const fn user_cs_ss(fbsd: bool) -> (u16, u16) {
+    if fbsd {
+        (FBSD_UCODE, FBSD_UDATA)
+    } else {
+        (USER_CS, USER_DS)
+    }
+}
+
+/// wave13 GFW: the descriptor of entry 6 (`0x33`) in each layout: Linux's 64-bit user code,
+/// FreeBSD's 32-bit user code.
+#[inline]
+pub fn entry6(fbsd: bool) -> u64 {
+    if fbsd {
+        DescriptorFlags::USER_CODE32.bits()
+    } else {
+        DescriptorFlags::USER_CODE64.bits()
+    }
+}
 
 /// One CPU's Global Descriptor Table. Each CPU has its own, so the per-thread entries
 /// (TLS) can be rewritten at a context switch.
@@ -84,6 +121,9 @@ impl Gdt {
         t[(USER32_CS >> 3) as usize] = DescriptorFlags::USER_CODE32.bits();
         t[(USER_DS >> 3) as usize] = DescriptorFlags::USER_DATA.bits();
         t[(USER_CS >> 3) as usize] = DescriptorFlags::USER_CODE64.bits();
+        // wave13 GFW: FreeBSD's user data and 64-bit user code
+        t[(FBSD_UDATA >> 3) as usize] = DescriptorFlags::USER_DATA.bits();
+        t[(FBSD_UCODE >> 3) as usize] = DescriptorFlags::USER_CODE64.bits();
         match Descriptor::tss_segment(tss) {
             Descriptor::SystemSegment(low, high) => {
                 t[(TSS_SEL >> 3) as usize] = low;
@@ -116,7 +156,7 @@ pub struct Selectors {
     pub user_code_selector: SegmentSelector,
     /// Ring 3 32-bit user code segment selector (`0x23`, RPL 3).
     pub user32_code_selector: SegmentSelector,
-    /// 16-byte 64-bit Task State Segment descriptor selector (`0x40`).
+    /// 16-byte 64-bit Task State Segment descriptor selector (`0x80`).
     pub tss_selector: SegmentSelector,
 }
 

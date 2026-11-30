@@ -544,7 +544,23 @@ fn commit(frame: &mut SyscallFrame, fpu: *mut FpuState, r: Ready) -> i64 {
             t.fs_base = 0;
             t.segs = Default::default();
             // In the CPU too: null selectors and bases, no TLS descriptors, no LDT
-            x86_64::instructions::interrupts::without_interrupts(crate::arch::segments::reset_current);
+            // wave13 GFW begin: the new program's selector layout first (FreeBSD's for a
+            // FreeBSD program: sysretq returns to 0x43/0x3b), and FreeBSD's data selectors in
+            // ds and es (its exec_setregs; FreeBSD's Wine takes its 64-bit data selector from them)
+            let fbsd = image.pers == crate::task::TaskPersonality::FreeBsd;
+            if fbsd {
+                t.segs.ds = crate::arch::gdt::FBSD_UDATA;
+                t.segs.es = crate::arch::gdt::FBSD_UDATA;
+            }
+            let segs = t.segs;
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                crate::arch::segments::set_layout(fbsd);
+                crate::arch::segments::reset_current();
+                if fbsd {
+                    crate::arch::segments::load(&segs, 0, None);
+                }
+            });
+            // wave13 GFW end
             old_ldt = t.ldt.take();
             // A set-ID program runs with the file's owner (group) as its effective and
             // saved id; capabilities follow the new effective user

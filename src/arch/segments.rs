@@ -69,6 +69,11 @@ pub struct UserSegs {
     pub gs: u16,
     /// The `set_thread_area` descriptors (GDT entries 12-14).
     pub tls: [u64; TLS_ENTRIES],
+    /// wave13 GFW: a FreeBSD thread's TLS base (FreeBSD's `pcb_tlsbase`: set by
+    /// `sysarch(AMD64_SET_FSBASE/TLSBASE)` and `thr_new`); its signal handlers run with it as
+    /// the FS base whatever the interrupted code had (Wine's 32-bit code runs with `fs`
+    /// naming the 32-bit thread block). 0: none.
+    pub tls_base: u64,
 }
 
 /// One version of a process's LDT: raw 8-byte descriptors, never changed once published.
@@ -368,8 +373,8 @@ pub fn loadable(sel: u16) -> bool {
 
 /// Whether `iretq` can load `sel` into `ss`: Hydra's user data segment, or a present
 /// writable DPL-3 data segment.
-fn stack_ok(sel: u16) -> bool {
-    if sel == super::gdt::USER_DS {
+pub fn stack_ok(sel: u16) -> bool {
+    if sel == super::gdt::USER_DS || sel == super::gdt::FBSD_UDATA {
         return true;
     }
     if sel & 3 != 3 {
@@ -385,15 +390,105 @@ fn stack_ok(sel: u16) -> bool {
 /// address, so the thread takes a page fault (SIGSEGV) in user mode instead of the kernel
 /// faulting on `iretq`.
 pub fn sanitize_frame(cs: &mut u64, ss: &mut u64, rip: &mut u64) {
-    // 32-bit code: iretq checks RIP against the 4 GiB segment limit
-    let cs_ok = *cs as u16 == super::gdt::USER_CS || (*cs as u16 == super::gdt::USER32_CS && *rip <= u32::MAX as u64);
-    if cs_ok && stack_ok(*ss as u16) {
+    // wave13 GFW: the code segments of the layout this CPU has loaded (FreeBSD's for a
+    // FreeBSD task)
+    let fbsd = layout_fbsd();
+    if frame_ok(fbsd, *cs as u16, *rip) && stack_ok(*ss as u16) {
         return;
     }
-    *cs = super::gdt::USER_CS as u64;
-    *ss = super::gdt::USER_DS as u64;
+    let (c, s) = super::gdt::user_cs_ss(fbsd);
+    *cs = c as u64;
+    *ss = s as u64;
     *rip = 0xFFFF_8000_0000_0000;
 }
+
+/// wave13 GFW: whether code segment `cs` at `rip` may be resumed in a layout (`fbsd`:
+/// FreeBSD's): its 64-bit user code, or its 32-bit user code below 4 GiB (`iretq` checks RIP
+/// against the 32-bit segment's limit).
+pub fn frame_ok(fbsd: bool, cs: u16, rip: u64) -> bool {
+    let (code64, code32) = if fbsd { (super::gdt::FBSD_UCODE, super::gdt::FBSD_UCODE32) } else { (super::gdt::USER_CS, super::gdt::USER32_CS) };
+    cs == code64 || (cs == code32 && rip <= u32::MAX as u64)
+}
+
+// ---- wave13 GFW begin: the FreeBSD layout ----
+
+/// Whether each CPU has the FreeBSD layout loaded (entry 6 = 32-bit code, STAR's user base
+/// 0x33, `CR4.FSGSBASE` on).
+static CPU_FBSD: [core::sync::atomic::AtomicBool; MAX_CPUS] = [const { core::sync::atomic::AtomicBool::new(false) }; MAX_CPUS];
+
+/// Whether this CPU has the FreeBSD layout loaded (the task running here, or about to, is a
+/// FreeBSD program).
+#[inline]
+pub fn layout_fbsd() -> bool {
+    CPU_FBSD[super::percpu::cpu()].load(Ordering::Relaxed)
+}
+
+/// Whether the CPU has `rdfsbase`/`wrfsbase` (`CPUID.7.0:EBX` bit 0).
+fn have_fsgsbase() -> bool {
+    #[cfg(target_os = "uefi")]
+    {
+        static HAVE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(2);
+        let h = HAVE.load(Ordering::Relaxed);
+        if h != 2 {
+            return h == 1;
+        }
+        let max = core::arch::x86_64::__cpuid(0).eax;
+        let yes = max >= 7 && core::arch::x86_64::__cpuid_count(7, 0).ebx & 1 != 0;
+        HAVE.store(yes as u8, Ordering::Relaxed);
+        yes
+    }
+    #[cfg(not(target_os = "uefi"))]
+    {
+        false
+    }
+}
+
+/// Loads the layout of a task of this kind on this CPU, if it is not loaded already: entry 6
+/// of the CPU's GDT (64-bit user code for Linux and native tasks, 32-bit user code for
+/// FreeBSD ones), STAR's user base (`sysretq` returns to 0x33/0x2b or 0x43/0x3b), and
+/// `CR4.FSGSBASE` (FreeBSD programs may use `wrfsbase`, as FreeBSD allows: its Wine does on
+/// every Windows system call). Interrupts off. Called at every switch to a user task and when
+/// `execve` changes the personality.
+pub fn set_layout(fbsd: bool) {
+    let cpu = super::percpu::cpu();
+    if CPU_FBSD[cpu].load(Ordering::Relaxed) == fbsd {
+        return;
+    }
+    let g = CPU_GDT[cpu].load(Ordering::Relaxed);
+    if g.is_null() {
+        return;
+    }
+    unsafe {
+        (*g).0[(super::gdt::FBSD_UCODE32 >> 3) as usize] = super::gdt::entry6(fbsd);
+        let base = if fbsd { super::gdt::FBSD_UCODE32 } else { super::gdt::USER32_CS };
+        wrmsr(super::syscall::IA32_STAR, (base as u64) << 48 | (super::gdt::KERNEL_CS as u64) << 32);
+        if have_fsgsbase() {
+            set_cr4_fsgsbase(fbsd);
+        }
+    }
+    CPU_FBSD[cpu].store(fbsd, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "uefi")]
+unsafe fn set_cr4_fsgsbase(on: bool) {
+    use x86_64::registers::control::Cr4;
+    const CR4_FSGSBASE: u64 = 1 << 16;
+    let c = Cr4::read_raw();
+    let n = if on { c | CR4_FSGSBASE } else { c & !CR4_FSGSBASE };
+    if n != c {
+        Cr4::write_raw(n);
+    }
+}
+#[cfg(not(target_os = "uefi"))]
+unsafe fn set_cr4_fsgsbase(_on: bool) {}
+
+/// The data selectors the CPU holds now (`ds`, `es`, `fs`, `gs`): the current thread's,
+/// while the kernel runs on its behalf.
+pub fn current_selectors() -> (u16, u16, u16, u16) {
+    (read_ds(), read_es(), read_fs(), read_gs())
+}
+
+// ---- wave13 GFW end ----
 
 // ---- Context switch ----
 
@@ -487,6 +582,17 @@ pub fn load(s: &UserSegs, fs_base: u64, ldt: Option<&SharedLdt>) {
             }
             wrmsr(KERNEL_GS_BASE, s.gs_base);
         }
+        // wave13 GFW: a FreeBSD thread's bases are its own whatever its selectors are (as
+        // with FSGSBASE on Linux): `wrfsbase` may have changed the FS base while `fs` names an
+        // LDT entry (Wine's 64-bit code with the 32-bit `fs` still loaded)
+        if layout_fbsd() {
+            if fs != 0 {
+                wrmsr(FS_BASE, fs_base);
+            }
+            if gs != 0 {
+                wrmsr(KERNEL_GS_BASE, s.gs_base);
+            }
+        }
     }
 }
 
@@ -552,6 +658,7 @@ pub fn set_fs_base(s: &mut UserSegs, base: u64) {
         wrmsr(FS_BASE, base);
     }
     s.fs = 0;
+    s.tls_base = base; // wave13 GFW (FreeBSD's AMD64_SET_FSBASE/TLSBASE)
 }
 
 /// Sets the current thread's GS base (`arch_prctl(ARCH_SET_GS)`): `gs` becomes null.

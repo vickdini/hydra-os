@@ -395,6 +395,19 @@ int main(int argc, char **argv)
         check("fbsdshm: no DIR/fbsdshm.elf (add fbsdshm to the suite's EXTRA_TESTS)", 0, -1, "");
     }
 
+    /* wave13 GFW: what FreeBSD's Wine needs, without Wine: FreeBSD's selectors, the LDT
+     * (sysarch I386_SET_LDT/GET_LDT), 32-bit code through an LDT selector, a signal in
+     * 32-bit code resumed by sigreturn, wrfsbase, low MAP_FIXED/MAP_32BIT:
+     * DIR/fbsdwine.elf (tests/freebsd/fbsdwine.c; the suite copies it there) */
+    snprintf(path, sizeof path, "%s/fbsdwine.elf", dir);
+    if (copy(path, ROOT "/tmp/fbsdwine") == 0) {
+        char *fw[] = { "/tmp/fbsdwine", NULL };
+        st = run(fw, out, sizeof out, 60);
+        check("fbsdwine (FreeBSD selectors, LDT, 32-bit code, signal context in 32-bit code, wrfsbase, low mmap)", st == 0 && strstr(out, "FBSDWINE-DONE fails=0"), st, out);
+    } else {
+        check("fbsdwine: no DIR/fbsdwine.elf (add fbsdwine to the suite's EXTRA_TESTS)", 0, -1, "");
+    }
+
     printf("FBSDRUN-DONE fails=%d\n", fails);
     return fails != 0;
 }

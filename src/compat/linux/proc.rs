@@ -2645,7 +2645,8 @@ pub fn deliver_on_syscall_return(frame: &mut SyscallFrame, fpu: *mut FpuState, o
                 rflags: frame.rflags,
             };
             let fpu_ref = unsafe { &*fpu };
-            if !build_frame(&mut regs, fpu_ref, sig, &act, old_mask, crate::arch::gdt::USER_CS) {
+            // (wave13 GFW: a system call comes from 64-bit code: the layout's 64-bit user code)
+            if !build_frame(&mut regs, fpu_ref, sig, &act, old_mask, crate::arch::gdt::user_cs_ss(crate::arch::segments::layout_fbsd()).0) {
                 die(SIGSEGV);
             }
             frame.rip = regs.rip;
@@ -2722,9 +2723,11 @@ pub fn deliver_on_trap_return(ctx: &mut ExceptionContext, fpu: *mut FpuState) {
             if !build_frame(&mut regs, fpu_ref, sig, &act, old_mask, ctx.cs as u16) {
                 die(SIGSEGV);
             }
-            // The handler runs as 64-bit code, whatever was interrupted
-            ctx.cs = crate::arch::gdt::USER_CS as u64;
-            ctx.ss = crate::arch::gdt::USER_DS as u64;
+            // The handler runs as 64-bit code, whatever was interrupted (wave13 GFW: in the
+            // layout of this CPU's task: FreeBSD's 0x43/0x3b for a FreeBSD program)
+            let (ucs, uss) = crate::arch::gdt::user_cs_ss(crate::arch::segments::layout_fbsd());
+            ctx.cs = ucs as u64;
+            ctx.ss = uss as u64;
             ctx.rip = regs.rip;
             ctx.rsp = regs.rsp;
             ctx.rdi = regs.rdi;
@@ -2803,6 +2806,15 @@ pub fn force_fault_signal(ctx: &mut ExceptionContext, fpu: *mut FpuState, sig: u
             "[linux]   r8 {:#x} r9 {:#x} r10 {:#x} r11 {:#x} r12 {:#x} r13 {:#x} r14 {:#x} r15 {:#x}",
             ctx.r8, ctx.r9, ctx.r10, ctx.r11, ctx.r12, ctx.r13, ctx.r14, ctx.r15
         );
+        // wave13 GFW: the segment state (32-bit code, Wine's FS/GS bases)
+        {
+            let (ds, es, fs, gs) = crate::arch::segments::current_selectors();
+            let (fsb, gsb) = crate::arch::segments::current_bases();
+            crate::kprintln!(
+                "[linux]   cs {:#x} ss {:#x} ds {:#x} es {:#x} fs {:#x} gs {:#x} fsbase {:#x} gsbase {:#x}",
+                ctx.cs, ctx.ss, ds, es, fs, gs, fsb, gsb
+            );
+        }
         let base = ctx.rsp.wrapping_sub(0x20) & !7;
         if crate::memory::vm::prefault_current(base, 0xe0, false) {
             for row in 0..7u64 {
@@ -2945,6 +2957,9 @@ pub unsafe fn return_to_user(regs: &UserRegs, fpu: &FpuState, cs: u16) -> ! {
     crate::arch::smp::flush_kick();
     crate::arch::smp::bkl_exit();
     let xsave = crate::arch::idt::use_xsave() as u64;
+    // wave13 GFW: the stack segment of the layout this CPU has loaded (FreeBSD's 0x3b for a
+    // FreeBSD task: its Wine compares %ss with the data selector it saw at start)
+    let ss = crate::arch::gdt::user_cs_ss(crate::arch::segments::layout_fbsd()).1 as u64;
     core::arch::asm!(
         // The FPU state first: XRSTOR takes its component mask in EDX:EAX, so the register
         // set's pointer arrives in RCX and moves to RAX after
@@ -2958,7 +2973,7 @@ pub unsafe fn return_to_user(regs: &UserRegs, fpu: &FpuState, cs: u16) -> ! {
         "fxrstor64 [rsi]",
         "3:",
         "mov rax, rcx",
-        "push 0x2b",          // SS (gdt::USER_DS)
+        "push r9",            // SS (gdt::USER_DS, or FBSD_UDATA: wave13 GFW)
         "push qword ptr [rax + 15*8]", // RSP
         "push qword ptr [rax + 17*8]", // RFLAGS
         "push rdi",           // CS (gdt::USER_CS or USER32_CS)
@@ -2983,6 +2998,7 @@ pub unsafe fn return_to_user(regs: &UserRegs, fpu: &FpuState, cs: u16) -> ! {
         // The pointer must sit in the register loaded last (RAX): any other could be
         // overwritten by the loads before it is done with
         in("r8") xsave,
+        in("r9") ss,
         in("rdi") cs as u64,
         in("rsi") fpu as *const FpuState,
         in("rcx") &regs as *const UserRegs,
