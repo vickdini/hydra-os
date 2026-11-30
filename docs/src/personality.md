@@ -250,7 +250,13 @@ the shared page (trampoline and thread start), and FreeBSD's entry registers:
   made from `motd.template` as FreeBSD's `rc.d/motd` does), milestone 5 (`fbsdinfo`), `ps aux`,
   `top -b -d 1`, `df -h`, `id`, `uname -a`, `date +%s`, and `vi` in a pseudo-terminal (insert
   a line, `:wq`, the file has it). DIR also holds `fbinfo`. Without a FreeBSD root it prints
-  `SKIP` and passes.
+  `SKIP` and passes. Wave 13: `fbsdshm` (Group FG) and `fbsdwine` (Group FW, `tests/freebsd/fbsdwine.c`,
+  built by `tools/personality/build-fbsdwine.sh`: FreeBSD's selectors, the LDT, 32-bit code through an
+  LDT `%fs`, a signal in 32-bit code and `sigreturn` back, `wrfsbase` across a switch, low `mmap`).
+- `tests/windows/` (Group FW): `fwhello` (threads, TLS, exceptions, files), `fwgdi` (GDI frame
+  rate), `fwlink` (an "installer": a copy in Program Files, a registry value, a Start Menu
+  shortcut), each built 32- and 64-bit by `tools/personality/build-fwwin.sh` (mingw-w64 in
+  the QEMU root) for both Wines.
 - `tests/linux/persona_test.c` (`persona.elf`, suite test `persona`): FreeBSD on (the default,
   or the stub table) and `persona=off`; refusals of Mach-O and other systems in both.
 - `tests/freebsd/fbhook.c` (static FreeBSD program, no C library): entry registers, carry
