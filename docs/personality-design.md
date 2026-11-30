@@ -1253,6 +1253,16 @@ to start and draws GDI at 57-81 % of the Linux Wine's frame rate: every X11 requ
 call goes through the FreeBSD front end's translations (sockets, `kevent`, `_umtx_op`) on top of
 the services. Not looked into further.
 
+**Linux budget** (lxbench, base a2c1327 against this branch, alternating, four pairs, medians in
+ns): the switch path gained a compare per switch (`set_layout`) and a branch in
+`segments::load`; `sched_yield` 4,519/4,618/5,008/4,613 base against 4,853/5,742/4,857/4,614,
+`yield_switch_1cpu` 5,400/5,795/5,609/5,756 against 5,806/7,101/5,894/5,443, `pipe_rtt`
+63.2/66.6/71.6/62.7 µs against 67.6/67.0/62.5/65.1 µs, `lx_null` 3,049/2,860/2,882/2,816 against
+2,913/3,996/2,945/2,910 (the second pair ran with four VMs on the host: everything was slower
+in it, `poll_pipe` and `fault_anon_page` too). At most a few per cent on switch-heavy loops,
+inside the host's noise; well under the 3 µs per call. `kderep` login-to-settled: base 30.1 and
+31.6 s, this branch 33.7, 30.2 and 32.4 s, no crash in any.
+
 **Kill tests** (FreeBSD Notepad open under KDE): `vfs_server` twice 13 s apart (the second is
 FailObjects by the ladder) and `lx_proc` twice 13 s apart: Notepad kept drawing and took typing
 after each. `lx_ipc` once: Notepad kept going; twice within 30 s: the session ended (ksmserver
