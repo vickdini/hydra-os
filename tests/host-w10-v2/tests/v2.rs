@@ -319,7 +319,13 @@ fn the_served_names_by_themselves() {
     assert_eq!(served::served(Tree::Sys, b"firmware", &[b"efi", b"efivars", b"X"], false), None);
     assert_eq!(served::served(Tree::Sys, b"firmware", &[b"efi", b"efivars"], true), None);
     assert_eq!(served::served(Tree::Sys, b"fs", &[b"cgroup", b"a", b"b", b"cgroup.procs"], false), Some((0, 0)));
-    assert_eq!(served::served(Tree::Sys, b"fs", &[b"cgroup", b"cgroup.threads"], false), None);
+    // wave13 SA: every interface file of a group is the kernel's (cgroup.threads too)
+    assert_eq!(served::served(Tree::Sys, b"fs", &[b"cgroup", b"cgroup.threads"], false), Some((0, 0)));
+    for f in served::CGROUP_FILES {
+        assert!(served::may_serve(f));
+        assert_eq!(served::served(Tree::Sys, b"fs", &[b"cgroup", b"a", f], false), Some((0, 0)));
+    }
+    assert_eq!(served::served(Tree::Sys, b"fs", &[b"cgroup", b"memory.current"], false), None);
     assert_eq!(served::served(Tree::Sys, b"fs", &[b"cgroup.procs"], false), None);
     assert_eq!(served::served(Tree::Dev, b"pts", &[], false), Some((LXS_TTY, LX_VFS_PSEUDO_DEVPTS)));
 }

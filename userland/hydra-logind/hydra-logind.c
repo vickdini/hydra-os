@@ -124,6 +124,7 @@ static void save_state(void);
 /* wave13 GSA: the control-group tree (below) */
 #define CG "/sys/fs/cgroup"
 static void cg_prune(const char *dir, int keep_top, int depth);
+static int cg_kill_tree(const char *dir, const char *skip, int depth);
 
 static unsigned long long now_usec(void) {
     struct timespec ts;
@@ -598,6 +599,12 @@ static void remove_session(int s) {
             if (n)
                 logmsg("ended %d process(es) left by %s", n, se->user);
         }
+        /* wave13 GSA: and the applications the desktop started in scopes of their own in
+         * the user's manager (its session bus stays, as before) */
+        snprintf(file, sizeof file, CG "/user.slice/user-%u.slice/user@%u.service", se->uid, se->uid);
+        int m = cg_kill_tree(file, "dbus.service", 0);
+        if (m)
+            logmsg("ended %d application process(es) of %s", m, se->user);
     }
     /* wave13 GSA: the session's scope goes once empty (later sessions' ends retry) */
     cg_prune(CG "/user.slice", 1, 0);
@@ -823,6 +830,33 @@ static void cg_prune(const char *dir, int keep_top, int depth) {
     closedir(d);
     if (!keep_top && !cg_populated(dir))
         rmdir(dir);
+}
+
+/* Sends SIGTERM to every process in group `dir` and below it, except in groups named
+ * `skip`. The number signalled. */
+static int cg_kill_tree(const char *dir, const char *skip, int depth) {
+    char f[512];
+    int n = 0, pid;
+    snprintf(f, sizeof f, "%s/cgroup.procs", dir);
+    FILE *p = fopen(f, "re");
+    if (p) {
+        while (fscanf(p, "%d", &pid) == 1)
+            if (pid > 1 && kill(pid, SIGTERM) == 0)
+                n++;
+        fclose(p);
+    }
+    DIR *d = depth > 16 ? NULL : opendir(dir);
+    if (!d)
+        return n;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.' || e->d_type != DT_DIR || !strcmp(e->d_name, skip))
+            continue;
+        snprintf(f, sizeof f, "%s/%s", dir, e->d_name);
+        n += cg_kill_tree(f, skip, depth + 1);
+    }
+    closedir(d);
+    return n;
 }
 
 /* Whether `g` is a relative group path of plain names (no empty, "." or ".." parts). */
