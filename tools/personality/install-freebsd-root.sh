@@ -278,6 +278,18 @@ Icon=wine
 InitialPreference=0
 DESKTOP_EOF
     command -v update-desktop-database >/dev/null && update-desktop-database -q /usr/share/applications 2>/dev/null
+    # The Linux Wine stays the default for these files: mimeinfo.cache lists the entries by
+    # name and wine-freebsd.desktop sorts before wine.desktop, so xdg-open would pick it.
+    # A system default (only where none is set yet) keeps Hydra's wine.desktop first.
+    if [ -f /usr/share/applications/wine.desktop ]; then
+        M=/etc/xdg/mimeapps.list
+        mkdir -p /etc/xdg
+        for t in application/x-ms-dos-executable application/x-msdownload application/vnd.microsoft.portable-executable application/x-msi application/x-ms-shortcut; do
+            grep -q "^$t=" "$M" 2>/dev/null && continue
+            grep -q '^\[Default Applications\]' "$M" 2>/dev/null || printf '[Default Applications]\n' >> "$M"
+            sed -i "/^\[Default Applications\]/a $t=wine.desktop" "$M"
+        done
+    fi
 fi
 # wave13 GFW end
 echo "FreeBSD root: $TARGET; wrapper /usr/local/bin/freebsd"
