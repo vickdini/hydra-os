@@ -113,3 +113,14 @@ sockets live in the ring-3 `linux-server`, which is net-server's client directly
   `args[3]` (0: up to the data area's end, the kernel's old behaviour) and return the whole
   length and the bytes copied, so a client's part of the window is never overrun.
 
+## One stack per network namespace (wave 13, Group FX; decision 46)
+
+net-server keeps a TCP/IP stack per network namespace (`netns.rs`): namespace 0 has the card,
+DHCP and DNS; every other namespace gets a stack of its own (sockets, port space, loopback,
+addresses, routes) the first time a request names it. Creating requests (`TCP_CONNECT`,
+`TCP_BIND`, `UDP_OPEN`, `ICMP_OPEN`) carry the namespace in `args[3] >> 32` beside the client
+tag, `MSG_NETS_LIST` in `args[3]`; every other request is answered in its handle's namespace.
+Virtual links (`vnet.rs`: `epair`/`veth` pairs, addresses, routes) join namespaces;
+`MSG_NETS_IFLIST`, `ROUTES`, `LINK_ADD`/`SET`/`DEL`, `ADDR`, `ROUTE`, `NS_GONE` read and change
+them. Why one server and not one per namespace, and what is not done yet:
+`docs/personality-design.md` 4.13.

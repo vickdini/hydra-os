@@ -224,6 +224,13 @@ pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
         let Some(pid) = super::fbsd_kq::procdesc_pid(id) else { return Ret::of(EINVAL) };
         return Ret::of(if crate::compat::linux::vfs::copy_out(a[1], &(pid as i32).to_le_bytes()).is_ok() { 0 } else { EFAULT });
     }
+    // wave13 GFX: moving an interface into (or back from) a VNET jail: the jail's network
+    // namespace goes to lx-net where FreeBSD has the jail id
+    if id == L_IOCTL {
+        if let Some(r) = super::fbsd_jail::if_vnet(f, a) {
+            return Ret::of(r);
+        }
+    }
     if id == L_PPOLL {
         return with_poll_bits(a[0], a[1], || super::fbsd_calls::local_call(super::fbsd_calls::L_PPOLL, f, a));
     }

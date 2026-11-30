@@ -12,7 +12,13 @@ pub mod personality {
     pub mod fbsd_jail_rules;
 }
 
+/// net-server's virtual links and routes (VNET).
+#[path = "../../../userland/drivers/net-server/src/vnet.rs"]
+pub mod vnet;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vnet_tests;
 #[cfg(test)]
 mod jail_tests;

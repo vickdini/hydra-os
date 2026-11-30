@@ -55,18 +55,58 @@ pub const L_JAIL_ATTACH: u16 = 282;
 pub const L_JAIL_REMOVE: u16 = 283;
 /// Handler id: `modfind` (kyua's `require.kmods`: the modules Hydra has built in).
 pub const L_MODFIND: u16 = 284;
+/// Handler id: `kldnext`.
+pub const L_KLDNEXT: u16 = 285;
+/// Handler id: `kldstat`.
+pub const L_KLDSTAT: u16 = 286;
+/// Handler id: `kldfirstmod`.
+pub const L_KLDFIRSTMOD: u16 = 287;
+/// Handler id: `modfnext`.
+pub const L_MODFNEXT: u16 = 288;
+/// Handler id: `modstat`.
+pub const L_MODSTAT: u16 = 289;
+/// Handler id: `modnext`.
+pub const L_MODNEXT: u16 = 290;
 
-/// This group's jail rows of the FreeBSD table (they replace FK's stubs).
-pub const ROWS: [(u16, u32); 5] = [
+/// This group's jail rows of the FreeBSD table (they replace FK's stubs), and the module
+/// list kyua's `require.kmods` reads through libutil's `kld_isloaded`.
+pub const ROWS: [(u16, u32); 11] = [
     (507, super::local(L_JAIL_SET, 0)),
     (506, super::local(L_JAIL_GET, 0)),
     (436, super::local(L_JAIL_ATTACH, 0)),
     (508, super::local(L_JAIL_REMOVE, 0)),
     (303, super::local(L_MODFIND, 0)),
+    (307, super::local(L_KLDNEXT, 0)),
+    (308, super::local(L_KLDSTAT, 0)),
+    (309, super::local(L_KLDFIRSTMOD, 0)),
+    (302, super::local(L_MODFNEXT, 0)),
+    (301, super::local(L_MODSTAT, 0)),
+    (300, super::local(L_MODNEXT, 0)),
 ];
 
-/// The modules `modfind` finds (built into Hydra's services): FreeBSD names.
-const MODULES: &[&str] = &["mqueuefs", "sysvmsg", "sysvsem", "sysvshm", "tmpfs", "zfs", "nullfs", "fusefs", "if_epair", "if_bridge"];
+/// The modules the one "file" (`kernel`, id 1) holds, ids 1..: FreeBSD names of what
+/// Hydra's services have built in and that work (POSIX message queues, SysV IPC).
+const MODULES: &[&str] = &["mqueuefs", "sysvmsg", "sysvsem", "sysvshm"];
+
+/// `kldstat`/`modstat` answers: the structure with its version word, the name at offset
+/// 4, and the id at `id_at`.
+fn stat_out(ptr: u64, max: usize, name: &str, id_at: usize, id: i32) -> i64 {
+    let Ok(v) = crate::compat::linux::vfs::copy_in(ptr, 4) else { return EFAULT };
+    let version = i32::from_le_bytes(v[..4].try_into().unwrap()) as usize;
+    if version < id_at + 4 || version > max {
+        return EINVAL;
+    }
+    let mut b = alloc::vec![0u8; version];
+    b[..4].copy_from_slice(&(version as i32).to_le_bytes());
+    b[4..4 + name.len()].copy_from_slice(name.as_bytes());
+    b[id_at - 4..id_at].copy_from_slice(&1i32.to_le_bytes()); // refs
+    b[id_at..id_at + 4].copy_from_slice(&id.to_le_bytes());
+    if crate::compat::linux::vfs::copy_out(ptr, &b).is_err() {
+        EFAULT
+    } else {
+        0
+    }
+}
 
 fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> R {
     x86_64::instructions::interrupts::without_interrupts(|| f(&mut TABLE.lock()))
@@ -178,6 +218,25 @@ pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
             }
         }
         L_JAIL_REMOVE => remove(a[0] as i32 as i64),
+        // (one file, `kernel`; `struct kld_file_stat`: id at 1032, up to 2080 bytes;
+        // `struct module_stat`: name[MAXPATHLEN], refs, id at 1032, 1048 bytes)
+        L_KLDNEXT => if a[0] == 0 { 1 } else if a[0] == 1 { 0 } else { ENOENT },
+        L_KLDSTAT => if a[0] == 1 { stat_out(a[1], 2080, "kernel", 1032, 1) } else { ENOENT },
+        L_KLDFIRSTMOD => if a[0] == 1 { 1 } else { ENOENT },
+        L_MODFNEXT | L_MODNEXT => match a[0] as usize {
+            0 if id == L_MODNEXT => 1,
+            m if m >= 1 && m < MODULES.len() => m as i64 + 1,
+            m if m >= 1 && m <= MODULES.len() => 0,
+            _ => ENOENT,
+        },
+        L_MODSTAT => match (a[0] as usize).checked_sub(1).and_then(|i| MODULES.get(i)) {
+            // (version 3: name[MAXPATHLEN], id at 1032, 1048 bytes; version 2: name[32], 56)
+            Some(n) => {
+                let v2 = crate::compat::linux::vfs::copy_in(a[1], 4).is_ok_and(|v| i32::from_le_bytes(v[..4].try_into().unwrap()) == 56);
+                if v2 { stat_out(a[1], 56, n, 40, a[0] as i32) } else { stat_out(a[1], 1048, n, 1032, a[0] as i32) }
+            }
+            None => ENOENT,
+        },
         L_MODFIND => match crate::compat::linux::vfs::user_cstr(a[0]) {
             Ok(n) => match MODULES.iter().position(|m| m.as_bytes() == n.as_slice()) {
                 Some(i) => 1 + i as i64,
@@ -331,6 +390,29 @@ fn remove(jid: i64) -> i64 {
     }
     with_table(|t| t.prune(members));
     0
+}
+
+/// `ioctl(s, SIOCSIFVNET / SIOCSIFRVNET, ifreq)`: `ifr_jid` (offset 16) becomes the jail's
+/// network namespace before lx-net moves the interface (`None`: another ioctl).
+pub fn if_vnet(f: &SyscallFrame, a: [u64; 6]) -> Option<i64> {
+    const SIOCSIFVNET: u32 = 0xc020_695a;
+    const SIOCSIFRVNET: u32 = 0xc020_695b;
+    let cmd = a[1] as u32;
+    if cmd != SIOCSIFVNET && cmd != SIOCSIFRVNET {
+        return None;
+    }
+    let Ok(mut b) = crate::compat::linux::vfs::copy_in(a[2], 32) else { return Some(EFAULT) };
+    let jid = i32::from_le_bytes(b[16..20].try_into().unwrap());
+    let (_, pid) = crate::compat::linux::proc::current_ids();
+    let me = jail_of(pid);
+    let visible = jid > 0 && with_table(|t| t.jails.get(&(jid as u32)).is_some_and(|j| t.visible(me, j)));
+    let Some(ns) = vnet_of(jid as u32).filter(|_| visible) else { return Some(-6) }; // ENXIO
+    b[16..20].copy_from_slice(&(ns as u32).to_le_bytes());
+    let s = scratch(f, 32);
+    if crate::compat::linux::vfs::copy_out(s, &b).is_err() {
+        return Some(EFAULT);
+    }
+    Some(super::linux_call(16, [a[0], cmd as u64, s, 0, 0, 0]))
 }
 
 /// Whether the jail `jid` has its own network stack, and its namespace (lx-net, jls).

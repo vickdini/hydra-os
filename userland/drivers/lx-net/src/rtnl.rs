@@ -1,0 +1,456 @@
+//! # Routing netlink per network namespace (wave 13, Group FX; decision 46)
+//!
+//! The `NETLINK_ROUTE` requests of a routing socket, answered from the stack of the caller's
+//! network namespace in net-server (`MSG_NETS_IFLIST`, `MSG_NETS_ROUTES`) and changing it
+//! (`MSG_NETS_LINK_*`, `MSG_NETS_ADDR`, `MSG_NETS_ROUTE`): what iproute2's `ip link`,
+//! `ip addr`, `ip route` send, and FreeBSD 15's `ifconfig` and `route` (FreeBSD's netlink
+//! keeps Linux's message numbers and the attributes used here).
+//!
+//! - **Dumps**: `RTM_GETLINK` (also one link by index or `IFLA_IFNAME`), `RTM_GETADDR`,
+//!   `RTM_GETROUTE` of the namespace: its loopback, the card in the first namespace, its
+//!   `veth`/`epair` ends.
+//! - **Changes** (need `CAP_NET_ADMIN`): `RTM_NEWLINK` with `IFLA_LINKINFO` kind `veth`
+//!   (`ip link add A type veth peer name B [netns PID]`) or kind `epair` makes a pair;
+//!   `RTM_NEWLINK` on an existing link sets it up or down (`IFF_UP` in `ifi_change`),
+//!   renames it (`IFLA_IFNAME`), sets its MTU or moves it to another namespace
+//!   (`IFLA_NET_NS_PID`: the namespace of that process); `RTM_DELLINK`;
+//!   `RTM_NEWADDR`/`RTM_DELADDR` (IPv4); `RTM_NEWROUTE`/`RTM_DELROUTE` (IPv4, via a gateway
+//!   or a link). The loopback is always up with 127.0.0.1 (changes to it succeed and change
+//!   nothing).
+//! - Not yet: `IFLA_NET_NS_FD` (`ip netns`'s named namespaces), IPv6 addresses and routes,
+//!   change notifications to multicast groups.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use hydra_rt::protocol::*;
+use hydra_rt::sys;
+
+use crate::client::Cx;
+use crate::netc::{self, IfRec};
+
+const EPERM: i32 = -1;
+const ENODEV: i32 = -19;
+const EINVAL: i32 = -22;
+const EOPNOTSUPP: i32 = -95;
+const EAFNOSUPPORT: i32 = -97;
+
+const NLMSG_ERROR: u16 = 2;
+const NLMSG_DONE: u16 = 3;
+const NLM_F_MULTI: u16 = 2;
+const NLM_F_ACK: u16 = 4;
+const NLM_F_DUMP: u16 = 0x300;
+const NLM_F_CREATE: u16 = 0x400;
+
+const RTM_NEWLINK: u16 = 16;
+const RTM_DELLINK: u16 = 17;
+const RTM_GETLINK: u16 = 18;
+const RTM_SETLINK: u16 = 19;
+const RTM_NEWADDR: u16 = 20;
+const RTM_DELADDR: u16 = 21;
+const RTM_GETADDR: u16 = 22;
+const RTM_NEWROUTE: u16 = 24;
+const RTM_DELROUTE: u16 = 25;
+const RTM_GETROUTE: u16 = 26;
+
+const IFLA_ADDRESS: u16 = 1;
+const IFLA_BROADCAST: u16 = 2;
+const IFLA_IFNAME: u16 = 3;
+const IFLA_MTU: u16 = 4;
+const IFLA_LINK: u16 = 5;
+const IFLA_OPERSTATE: u16 = 16;
+const IFLA_LINKINFO: u16 = 18;
+const IFLA_NET_NS_PID: u16 = 19;
+const IFLA_INFO_KIND: u16 = 1;
+const IFLA_INFO_DATA: u16 = 2;
+const VETH_INFO_PEER: u16 = 1;
+
+const IFA_ADDRESS: u16 = 1;
+const IFA_LOCAL: u16 = 2;
+const IFA_LABEL: u16 = 3;
+const IFA_BROADCAST: u16 = 4;
+const IFA_FLAGS: u16 = 8;
+
+const RTA_DST: u16 = 1;
+const RTA_OIF: u16 = 4;
+const RTA_GATEWAY: u16 = 5;
+const RTA_PREFSRC: u16 = 7;
+const RTA_TABLE: u16 = 15;
+
+const IFF_UP: u32 = 0x1;
+const IFF_RUNNING: u32 = 0x40;
+const IFF_LOWER_UP: u32 = 0x10000;
+
+const CAP_NET_ADMIN: u32 = 12;
+const AF_INET: u8 = 2;
+const AF_INET6: u8 = 10;
+
+/// Appends attribute `ty` with `data`.
+pub fn attr(out: &mut Vec<u8>, ty: u16, data: &[u8]) {
+    out.extend_from_slice(&((4 + data.len()) as u16).to_le_bytes());
+    out.extend_from_slice(&ty.to_le_bytes());
+    out.extend_from_slice(data);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+}
+
+/// Appends a netlink message.
+pub fn message(out: &mut Vec<u8>, ty: u16, flags: u16, seq: u32, port: u32, body: &[u8]) {
+    out.extend_from_slice(&((16 + body.len()) as u32).to_le_bytes());
+    out.extend_from_slice(&ty.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&port.to_le_bytes());
+    out.extend_from_slice(body);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+}
+
+/// The attributes in `d`: `(type without the nested/byte-order bits, payload)`.
+pub fn attrs(mut d: &[u8]) -> Vec<(u16, &[u8])> {
+    let mut v = Vec::new();
+    while d.len() >= 4 {
+        let len = u16::from_le_bytes([d[0], d[1]]) as usize;
+        let ty = u16::from_le_bytes([d[2], d[3]]) & 0x3FFF;
+        if len < 4 || len > d.len() {
+            break;
+        }
+        v.push((ty, &d[4..len]));
+        let step = (len + 3) & !3;
+        if step >= d.len() {
+            break;
+        }
+        d = &d[step..];
+    }
+    v
+}
+
+fn find<'a>(a: &[(u16, &'a [u8])], ty: u16) -> Option<&'a [u8]> {
+    a.iter().find(|x| x.0 == ty).map(|x| x.1)
+}
+
+fn cstr(b: &[u8]) -> String {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
+fn u32_of(b: &[u8]) -> Option<u32> {
+    b.get(..4).map(|x| u32::from_le_bytes(x.try_into().unwrap()))
+}
+
+fn ip4(b: &[u8]) -> Option<[u8; 4]> {
+    b.get(..4).map(|x| x.try_into().unwrap())
+}
+
+/// The `RTM_NEWLINK` body of interface `i`.
+pub fn link_body(i: &IfRec) -> Vec<u8> {
+    let lo = i.kind == NETS_LINK_LO;
+    let mut b = Vec::new();
+    b.extend_from_slice(&[0, 0]);
+    b.extend_from_slice(&(if lo { 772u16 } else { 1 }).to_le_bytes());
+    b.extend_from_slice(&(i.index as i32).to_le_bytes());
+    let flags = i.flags | if i.flags & IFF_RUNNING != 0 { IFF_LOWER_UP } else { 0 };
+    b.extend_from_slice(&flags.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    let mut name = i.name.as_bytes().to_vec();
+    name.push(0);
+    attr(&mut b, IFLA_IFNAME, &name);
+    attr(&mut b, IFLA_MTU, &i.mtu.to_le_bytes());
+    attr(&mut b, IFLA_ADDRESS, &i.mac);
+    attr(&mut b, IFLA_BROADCAST, if lo { &[0; 6] } else { &[0xff; 6] });
+    attr(&mut b, IFLA_OPERSTATE, &[if i.flags & IFF_RUNNING != 0 { 6 } else { 2 }]); // up / down
+    if i.peer != 0 {
+        attr(&mut b, IFLA_LINK, &i.peer.to_le_bytes());
+    }
+    if i.kind == NETS_LINK_VETH || i.kind == NETS_LINK_EPAIR {
+        let mut info = Vec::new();
+        attr(&mut info, IFLA_INFO_KIND, if i.kind == NETS_LINK_VETH { b"veth\0" } else { b"epair\0" });
+        attr(&mut b, IFLA_LINKINFO, &info);
+    }
+    let t = crate::linkstats::Traffic { rx_packets: i.rx.1, rx_bytes: i.rx.0, tx_packets: i.tx.1, tx_bytes: i.tx.0 };
+    attr(&mut b, crate::linkstats::IFLA_STATS, &crate::linkstats::stats32(t));
+    attr(&mut b, crate::linkstats::IFLA_STATS64, &crate::linkstats::stats64(t));
+    b
+}
+
+/// The `RTM_NEWADDR` bodies of namespace `ns` (`family` 0, `AF_INET` or `AF_INET6`).
+pub fn addr_bodies(ns: u32, family: u8) -> Vec<Vec<u8>> {
+    let ifs = netc::iflist(ns);
+    let mut out = Vec::new();
+    if family != AF_INET6 {
+        for i in &ifs {
+            let lo = i.kind == NETS_LINK_LO;
+            for (ip, prefix) in &i.addrs {
+                let mut b = alloc::vec![AF_INET, *prefix, 0x80, if lo { 254 } else { 0 }];
+                b.extend_from_slice(&i.index.to_le_bytes());
+                attr(&mut b, IFA_ADDRESS, ip);
+                attr(&mut b, IFA_LOCAL, ip);
+                if !lo {
+                    let m = if *prefix == 0 { 0 } else { u32::MAX << (32 - *prefix as u32) };
+                    attr(&mut b, IFA_BROADCAST, &(u32::from_be_bytes(*ip) | !m).to_be_bytes());
+                }
+                let mut name = i.name.as_bytes().to_vec();
+                name.push(0);
+                attr(&mut b, IFA_LABEL, &name);
+                attr(&mut b, IFA_FLAGS, &0x80u32.to_le_bytes());
+                out.push(b);
+            }
+        }
+    }
+    if family == 0 || family == AF_INET6 {
+        let addr6 = |index: u32, ip: [u8; 16], prefix: u8, scope: u8| {
+            let mut b = alloc::vec![AF_INET6, prefix, 0x80, scope];
+            b.extend_from_slice(&index.to_le_bytes());
+            attr(&mut b, IFA_ADDRESS, &ip);
+            attr(&mut b, IFA_FLAGS, &0x80u32.to_le_bytes());
+            b
+        };
+        let mut lo = [0u8; 16];
+        lo[15] = 1;
+        out.push(addr6(1, lo, 128, 254));
+        if ns == 0 {
+            if let Some(ll) = netc::link_local6() {
+                if ifs.iter().any(|i| i.kind == NETS_LINK_ETH && !i.addrs.is_empty()) {
+                    out.push(addr6(2, ll, 64, 253));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The `RTM_NEWROUTE` bodies of namespace `ns`.
+pub fn route_bodies(ns: u32) -> Vec<Vec<u8>> {
+    let ifs = netc::iflist(ns);
+    let mut out = Vec::new();
+    for (dst, prefix, gw, link, flags) in netc::routes(ns) {
+        // protocol: 2 kernel (an address's subnet), 16 DHCP (the card's default), 4 static
+        let (protocol, scope) = match flags {
+            1 | 3 => (2u8, 253u8),
+            2 => (16, 0),
+            _ => (4, 0),
+        };
+        let mut b = alloc::vec![AF_INET, prefix, 0, 0, 254, protocol, scope, 1];
+        b.extend_from_slice(&0u32.to_le_bytes());
+        attr(&mut b, RTA_TABLE, &254u32.to_le_bytes());
+        if prefix != 0 {
+            attr(&mut b, RTA_DST, &dst);
+        }
+        if gw != [0; 4] {
+            attr(&mut b, RTA_GATEWAY, &gw);
+        }
+        if flags & 1 != 0 {
+            if let Some(src) = ifs.iter().find(|i| i.index == link).and_then(|i| i.addrs.iter().find(|a| a.1 == prefix).or(i.addrs.first())) {
+                attr(&mut b, RTA_PREFSRC, &src.0);
+            }
+        }
+        attr(&mut b, RTA_OIF, &link.to_le_bytes());
+        out.push(b);
+    }
+    out
+}
+
+/// The network namespace process `pid` is in (`None`: no such process the caller sees).
+fn ns_of_pid(cx: &Cx, pid: u32) -> Option<u32> {
+    let mut i = LxTaskInfo::default();
+    sys::lx_obj(LX_INFO_TASK, cx.id, pid as u64, &mut i as *mut LxTaskInfo as u64).ok()?;
+    Some(i.net_ns)
+}
+
+/// The link of namespace `ns` named by index `index` or by `IFLA_IFNAME` in `a`.
+fn which(ns: u32, index: i32, a: &[(u16, &[u8])]) -> Option<IfRec> {
+    let ifs = netc::iflist(ns);
+    if index > 0 {
+        return ifs.into_iter().find(|i| i.index == index as u32);
+    }
+    let name = cstr(find(a, IFLA_IFNAME)?);
+    ifs.into_iter().find(|i| i.name == name)
+}
+
+/// The answer to one request of a routing socket in namespace `ns`, appended to `reply`.
+/// `msg` is the whole message (header included).
+pub fn answer(cx: &Cx, ns: u32, port: u32, msg: &[u8], reply: &mut Vec<u8>) {
+    let ty = u16::from_le_bytes([msg[4], msg[5]]);
+    let flags = u16::from_le_bytes([msg[6], msg[7]]);
+    let seq = u32::from_le_bytes(msg[8..12].try_into().unwrap());
+    let dump = flags & NLM_F_DUMP == NLM_F_DUMP;
+    let body = &msg[16..];
+    let done = |reply: &mut Vec<u8>, bodies: Vec<Vec<u8>>, kind: u16| {
+        for b in bodies {
+            message(reply, kind, NLM_F_MULTI, seq, port, &b);
+        }
+        message(reply, NLMSG_DONE, NLM_F_MULTI, seq, port, &0i32.to_le_bytes());
+    };
+    match ty {
+        RTM_GETLINK if dump => return done(reply, netc::iflist(ns).iter().map(link_body).collect(), RTM_NEWLINK),
+        RTM_GETADDR if dump => return done(reply, addr_bodies(ns, body.first().copied().unwrap_or(0)), RTM_NEWADDR),
+        RTM_GETROUTE if dump => return done(reply, route_bodies(ns), RTM_NEWROUTE),
+        RTM_GETLINK => {
+            let index = body.get(4..8).map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap()));
+            let a = attrs(body.get(16..).unwrap_or(&[]));
+            match which(ns, index, &a) {
+                Some(i) => {
+                    message(reply, RTM_NEWLINK, 0, seq, port, &link_body(&i));
+                    return;
+                }
+                None => return error(reply, seq, port, msg, ENODEV),
+            }
+        }
+        _ => {}
+    }
+    let e = match ty {
+        RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR | RTM_NEWROUTE | RTM_DELROUTE => {
+            if !cx.has_cap(CAP_NET_ADMIN) {
+                EPERM
+            } else {
+                change(cx, ns, ty, flags, body)
+            }
+        }
+        _ => EOPNOTSUPP,
+    };
+    // (an error always answers; success only when asked for: NLM_F_ACK)
+    if e != 0 || flags & NLM_F_ACK != 0 {
+        error(reply, seq, port, msg, e);
+    }
+}
+
+/// An `NLMSG_ERROR` answer (`e` 0: the acknowledgement).
+fn error(reply: &mut Vec<u8>, seq: u32, port: u32, msg: &[u8], e: i32) {
+    let mut b = e.to_le_bytes().to_vec();
+    b.extend_from_slice(&msg[..16]);
+    message(reply, NLMSG_ERROR, 0, seq, port, &b);
+}
+
+fn errno(r: Result<(), i64>) -> i32 {
+    r.map_or_else(|e| e as i32, |()| 0)
+}
+
+/// A change request; 0 or a negative errno.
+fn change(cx: &Cx, ns: u32, ty: u16, flags: u16, body: &[u8]) -> i32 {
+    match ty {
+        RTM_NEWLINK | RTM_SETLINK => {
+            if body.len() < 16 {
+                return EINVAL;
+            }
+            let index = i32::from_le_bytes(body[4..8].try_into().unwrap());
+            let ifi_flags = u32::from_le_bytes(body[8..12].try_into().unwrap());
+            let change = u32::from_le_bytes(body[12..16].try_into().unwrap());
+            let a = attrs(&body[16..]);
+            let kind = find(&a, IFLA_LINKINFO).and_then(|li| find(&attrs(li), IFLA_INFO_KIND).map(cstr));
+            let target_ns = match find(&a, IFLA_NET_NS_PID).and_then(u32_of) {
+                Some(pid) => match ns_of_pid(cx, pid) {
+                    Some(n) => Some(n),
+                    None => return -3, // ESRCH
+                },
+                None => None,
+            };
+            let existing = which(ns, index, &a);
+            if existing.is_none() && flags & NLM_F_CREATE != 0 {
+                // A new pair: veth (the peer's name and namespace in VETH_INFO_PEER) or epair
+                let k = match kind.as_deref() {
+                    Some("veth") => NETS_LINK_VETH,
+                    Some("epair") => NETS_LINK_EPAIR,
+                    Some(_) => return EOPNOTSUPP,
+                    None => return ENODEV,
+                };
+                let name = find(&a, IFLA_IFNAME).map(cstr).unwrap_or_default();
+                let mut peer_name = String::new();
+                let mut peer_ns = ns;
+                if let Some(data) = find(&a, IFLA_LINKINFO).and_then(|li| find(&attrs(li), IFLA_INFO_DATA)) {
+                    if let Some(p) = find(&attrs(data), VETH_INFO_PEER) {
+                        // (an ifinfomsg, then the peer's attributes)
+                        let pa = attrs(p.get(16..).unwrap_or(&[]));
+                        peer_name = find(&pa, IFLA_IFNAME).map(cstr).unwrap_or_default();
+                        if let Some(pid) = find(&pa, IFLA_NET_NS_PID).and_then(u32_of) {
+                            match ns_of_pid(cx, pid) {
+                                Some(n) => peer_ns = n,
+                                None => return -3,
+                            }
+                        }
+                    }
+                }
+                let first_ns = target_ns.unwrap_or(ns);
+                return match netc::link_add(k, first_ns, &name, peer_ns, &peer_name) {
+                    Ok((ia, _)) => {
+                        if change & IFF_UP != 0 && ifi_flags & IFF_UP != 0 {
+                            let _ = netc::link_set(first_ns, ia, 1, 1);
+                        }
+                        0
+                    }
+                    Err(e) => e as i32,
+                };
+            }
+            let Some(i) = existing else { return ENODEV };
+            if i.kind == NETS_LINK_LO || i.kind == NETS_LINK_ETH {
+                // (the loopback and the card stay as they are; bubblewrap sets lo up)
+                return 0;
+            }
+            if let Some(name) = find(&a, IFLA_IFNAME).map(cstr) {
+                if index > 0 && name != i.name {
+                    if let Err(e) = netc::link_rename(ns, i.index, &name) {
+                        return e as i32;
+                    }
+                }
+            }
+            if let Some(mtu) = find(&a, IFLA_MTU).and_then(u32_of) {
+                if let Err(e) = netc::link_set(ns, i.index, 4, mtu as u64) {
+                    return e as i32;
+                }
+            }
+            if change & IFF_UP != 0 || (change == 0 && ty == RTM_NEWLINK && ifi_flags & IFF_UP != 0) {
+                if let Err(e) = netc::link_set(ns, i.index, 1, (ifi_flags & IFF_UP != 0) as u64) {
+                    return e as i32;
+                }
+            }
+            if let Some(to) = target_ns {
+                return errno(netc::link_set(ns, i.index, 2, to as u64));
+            }
+            0
+        }
+        RTM_DELLINK => {
+            let index = body.get(4..8).map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap()));
+            let a = attrs(body.get(16..).unwrap_or(&[]));
+            match which(ns, index, &a) {
+                Some(i) if i.kind == NETS_LINK_VETH || i.kind == NETS_LINK_EPAIR => errno(netc::link_del(ns, i.index)),
+                Some(_) => EOPNOTSUPP,
+                None => ENODEV,
+            }
+        }
+        RTM_NEWADDR | RTM_DELADDR => {
+            if body.len() < 8 {
+                return EINVAL;
+            }
+            if body[0] == AF_INET6 {
+                return EOPNOTSUPP;
+            }
+            if body[0] != AF_INET {
+                return EAFNOSUPPORT;
+            }
+            let prefix = body[1];
+            let index = u32::from_le_bytes(body[4..8].try_into().unwrap());
+            let a = attrs(&body[8..]);
+            let Some(ip) = find(&a, IFA_LOCAL).or_else(|| find(&a, IFA_ADDRESS)).and_then(ip4) else { return EINVAL };
+            if index == 1 {
+                return 0; // the loopback's 127.0.0.1
+            }
+            errno(netc::address(ns, index, ip, prefix, ty == RTM_NEWADDR))
+        }
+        RTM_NEWROUTE | RTM_DELROUTE => {
+            if body.len() < 12 {
+                return EINVAL;
+            }
+            if body[0] != AF_INET {
+                return EOPNOTSUPP;
+            }
+            let prefix = body[1];
+            let a = attrs(&body[12..]);
+            let dst = find(&a, RTA_DST).and_then(ip4).unwrap_or([0; 4]);
+            let gw = find(&a, RTA_GATEWAY).and_then(ip4).unwrap_or([0; 4]);
+            let oif = find(&a, RTA_OIF).and_then(u32_of).unwrap_or(0);
+            errno(netc::route(ns, dst, prefix, gw, oif, ty == RTM_NEWROUTE))
+        }
+        _ => EOPNOTSUPP,
+    }
+}

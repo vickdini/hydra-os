@@ -57,9 +57,15 @@ pub const L_CAP_FCNTLS_LIMIT: u16 = 276;
 pub const L_CAP_FCNTLS_GET: u16 = 277;
 /// Handler id: `pdwait`.
 pub const L_PDWAIT: u16 = 278;
+/// Handler id: `bindat`.
+pub const L_BINDAT: u16 = 291;
+/// Handler id: `connectat`.
+pub const L_CONNECTAT: u16 = 292;
 
 /// This group's Capsicum rows of the FreeBSD table (they replace FK's `ENOSYS` stubs).
-pub const ROWS: [(u16, u32); 9] = [
+pub const ROWS: [(u16, u32); 11] = [
+    (538, super::local(L_BINDAT, 0)),
+    (539, super::local(L_CONNECTAT, 0)),
     (516, super::local(L_CAP_ENTER, 0)),
     (517, super::local(L_CAP_GETMODE, 0)),
     (515, super::local(L_CAP_RIGHTS_GET, 0)),
@@ -213,8 +219,27 @@ pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
             Ok(e) => put(a[1], &e.fcntls.to_le_bytes()),
         },
         L_PDWAIT => pdwait(f, a),
+        L_BINDAT | L_CONNECTAT => at_socket(id == L_BINDAT, a),
         _ => -38,
     })
+}
+
+/// `bindat(fd, s, addr, len)` / `connectat(...)`: Unix sockets only (`EAFNOSUPPORT` else);
+/// from `AT_FDCWD` they are `bind`/`connect` (the gate refuses `AT_FDCWD` in capability
+/// mode). A path relative to another directory descriptor is not supported yet
+/// (`EOPNOTSUPP`).
+fn at_socket(bind: bool, a: [u64; 6]) -> i64 {
+    let fam = match crate::compat::linux::vfs::copy_in(a[2], 2) {
+        Ok(b) => b[1],
+        Err(_) => return EFAULT,
+    };
+    if fam != 1 {
+        return -97; // EAFNOSUPPORT
+    }
+    if a[0] as i32 != r::AT_FDCWD {
+        return -95; // EOPNOTSUPP
+    }
+    super::linux_call(if bind { 49 } else { 42 }, [a[1], a[2], a[3], 0, 0, 0])
 }
 
 /// `pdwait(fd, status, options, wrusage, info)` (FreeBSD 15): `wait4` on the descriptor's

@@ -331,6 +331,63 @@ pub fn is_up() -> bool {
     nic::is_present() && local_ip() != [0, 0, 0, 0]
 }
 
+// wave13 GFX begin: one stack per network namespace (`netns.rs` swaps them in)
+/// Whether a packet to `ip` can leave the current namespace: ours, over a virtual link, or
+/// (the first namespace) through the card.
+fn reachable(ip: [u8; 4]) -> bool {
+    is_local(ip) || crate::netns::has_link_route(ip) || (crate::netns::cur() == 0 && is_up())
+}
+
+/// A namespace's stack while another one is the current one.
+pub struct Saved {
+    stack: Stack,
+    loopback: VecDeque<([u8; 4], [u8; 4], IpProtocol, Vec<u8>)>,
+    iface: crate::iface::Interface,
+}
+
+impl Saved {
+    /// A new namespace's stack: no sockets, only its loopback (`seed`: the generation to
+    /// start handles from).
+    pub fn fresh(seed: u32) -> Saved {
+        Saved {
+            stack: Stack { tcp: BTreeMap::new(), listeners: BTreeMap::new(), binds: BTreeMap::new(), icmp: BTreeMap::new(), udp: BTreeMap::new(), next_gen: seed, next_port: EPHEMERAL_FIRST },
+            loopback: VecDeque::new(),
+            iface: crate::iface::Interface::new(),
+        }
+    }
+
+    /// The handles it holds.
+    pub fn handles(&self) -> Vec<u32> {
+        let s = &self.stack;
+        s.tcp.keys().chain(s.listeners.keys()).chain(s.binds.keys()).chain(s.udp.keys()).chain(s.icmp.keys()).copied().collect()
+    }
+
+    /// Whether it has work for the main loop (loopback packets, armed timers).
+    pub fn busy(&self) -> bool {
+        !self.loopback.is_empty() || self.stack.tcp.values().any(|c| c.timer_armed())
+    }
+}
+
+/// Exchanges the current stack with `s`.
+pub fn swap(s: &mut Saved) {
+    core::mem::swap(&mut *STACK.lock(), &mut s.stack);
+    core::mem::swap(&mut *LOOPBACK.lock(), &mut s.loopback);
+    core::mem::swap(&mut *GLOBAL_INTERFACE.lock(), &mut s.iface);
+}
+
+/// The current stack's handle generation (a new namespace's stack starts after it).
+pub fn generation() -> u32 {
+    STACK.lock().next_gen
+}
+
+/// Takes a packet that came over a virtual link into the current namespace.
+pub fn link_input(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8]) {
+    if is_local(dst) {
+        handle_ip(src, dst, proto, payload);
+    }
+}
+// wave13 GFX end
+
 /// Encapsulates and sends an IPv4 packet via [`GLOBAL_INTERFACE`] (or loops it back),
 /// ignoring link errors.
 ///
@@ -346,6 +403,10 @@ fn send_ip(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8]) {
         if q.len() < 4096 {
             q.push_back((src, dst, proto, payload.to_vec()));
         }
+        return;
+    }
+    // wave13 GFX: a virtual link first; other namespaces have no card
+    if crate::netns::link_send(src, dst, proto, payload) || crate::netns::cur() != 0 {
         return;
     }
     let mut iface = GLOBAL_INTERFACE.lock();
@@ -393,8 +454,9 @@ pub fn is_v6(ip: [u8; 4]) -> bool {
 pub fn is_local(ip: [u8; 4]) -> bool {
     ip[0] == 127
         || ip == V6_LOOPBACK
-        || (ip == V6_LINKLOCAL && nic::is_present())
+        || (ip == V6_LINKLOCAL && nic::is_present() && crate::netns::cur() == 0)
         || (ip != [0, 0, 0, 0] && ip == GLOBAL_INTERFACE.lock().ip())
+        || crate::netns::is_link_addr(ip) // wave13 GFX
 }
 
 /// The source address for packets to `dst`: the loopback address for `127.0.0.0/8`, `::1`
@@ -405,7 +467,8 @@ fn source_for(dst: [u8; 4]) -> [u8; 4] {
     } else if dst[0] == 127 {
         [127, 0, 0, 1]
     } else {
-        local_ip()
+        // wave13 GFX: the address of the virtual link it leaves by
+        crate::netns::link_source(dst).unwrap_or_else(local_ip)
     }
 }
 
@@ -446,6 +509,7 @@ impl Stack {
         for id in self.tcp.keys().chain(self.listeners.keys()).chain(self.binds.keys()).chain(self.udp.keys()).chain(self.icmp.keys()) {
             used[slot_of(*id)] = true;
         }
+        crate::netns::mark_other_slots(&mut used); // wave13 GFX: one readiness table for all
         let slot = (1..NETS_SLOTS).find(|&i| !used[i]).unwrap_or(1);
         self.next_gen = (self.next_gen + 1) & 0xF_FFFF;
         if self.next_gen == 0 {
@@ -1088,7 +1152,7 @@ fn send_reset(src: [u8; 4], dst: [u8; 4], seg: &TcpPacket) {
 /// # Errors
 /// Returns `Err(ENETUNREACH)` if the network interface is down or unconfigured.
 pub fn tcp_connect(ip: [u8; 4], port: u16, local_port: Option<u16>) -> Result<u32, i64> {
-    if !is_local(ip) && !is_up() {
+    if !reachable(ip) {
         return Err(ENETUNREACH);
     }
     let src = source_for(ip);
@@ -1482,7 +1546,7 @@ pub fn icmp_send(id: u32, dst: [u8; 4], msg: &[u8]) -> Result<usize, i64> {
     if v6 != is_v6(dst) {
         return Err(ENETUNREACH);
     }
-    if !is_local(dst) && !is_up() {
+    if !reachable(dst) {
         return Err(ENETUNREACH);
     }
     if msg.len() < if raw { 4 } else { 8 } {
@@ -1557,7 +1621,7 @@ pub fn udp_port(id: u32) -> u16 {
 /// # Errors
 /// Returns `Err(ENETUNREACH)` if the network interface is down, or `Err(-90)` (`EMSGSIZE`) if serialization fails.
 pub fn udp_send(id: u32, ip: [u8; 4], port: u16, data: &[u8]) -> Result<usize, i64> {
-    if !is_local(ip) && !is_up() {
+    if !reachable(ip) {
         return Err(ENETUNREACH);
     }
     let lport = udp_port(id);

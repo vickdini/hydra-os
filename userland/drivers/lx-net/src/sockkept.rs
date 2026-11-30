@@ -246,12 +246,14 @@ pub struct InetRec {
     pub uid: u32,
     /// The number `/proc` shows (`socket:[inode]`).
     pub inode: u64,
+    /// wave13 GFX: its network namespace (net-server's stack; 0 the first).
+    pub ns: u32,
 }
 
 impl InetRec {
     /// Bytes of an encoded record before its options (the tests check `encode` against it).
     #[allow(dead_code)]
-    pub const LEN: usize = 1 + 2 + 20 + 2 + 4 + 4 + 2 + 4 + 8;
+    pub const LEN: usize = 1 + 2 + 20 + 2 + 4 + 4 + 2 + 4 + 8 + 4;
 
     /// Appends the record (kind byte first) to `out`.
     pub fn encode(&self, out: &mut Vec<u8>) {
@@ -268,6 +270,7 @@ impl InetRec {
         out.extend_from_slice(&pport.to_le_bytes());
         out.extend_from_slice(&self.uid.to_le_bytes());
         out.extend_from_slice(&self.inode.to_le_bytes());
+        out.extend_from_slice(&self.ns.to_le_bytes()); // wave13 GFX
     }
 
     /// The record at the start of `d` and what follows it (the options), `None` if `d` is
@@ -288,7 +291,8 @@ impl InetRec {
         let pport = r.u16()?;
         let uid = r.u32()?;
         let inode = r.u64()?;
-        let rec = Self { flags: f & !K_PEER, handles, bound_port, bound_ip, peer: (f & K_PEER != 0).then_some((pip, pport)), uid, inode };
+        let ns = r.u32()?; // wave13 GFX
+        let rec = Self { flags: f & !K_PEER, handles, bound_port, bound_ip, peer: (f & K_PEER != 0).then_some((pip, pport)), uid, inode, ns };
         Some((rec, r.rest()))
     }
 }

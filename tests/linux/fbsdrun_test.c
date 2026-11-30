@@ -422,6 +422,29 @@ int main(int argc, char **argv)
     } else {
         check("fxjail: no DIR/fxjail.elf (add fxjail to the suite's EXTRA_TESTS)", 0, -1, "");
     }
+    /* VNET jails (tests/freebsd/fxvnet.c: two jails over an epair, ping, fetch, the host) */
+    snprintf(path, sizeof path, "%s/fxvnet.elf", dir);
+    if (copy(path, ROOT "/tmp/fxvnet") == 0) {
+        char *fv[] = { "/tmp/fxvnet", "2", NULL };
+        st = run(fv, out, sizeof out, 180);
+        check("fxvnet (VNET jails, epair, ping, fetch, host to jail)", st == 0 && strstr(out, "FXVNET-DONE fails=0"), st, out);
+    } else {
+        check("fxvnet: no DIR/fxvnet.elf (add fxvnet to the suite's EXTRA_TESTS)", 0, -1, "");
+    }
+    /* Linux network namespaces with stacks of their own (tests/linux/fxnetns_test.c, run
+     * here as a Linux program: the suite's loop line is full) */
+    snprintf(path, sizeof path, "%s/fxnetns.elf", dir);
+    if (access(path, X_OK) == 0 || chmod(path, 0755) == 0) {
+        char cmd[600];
+        snprintf(cmd, sizeof cmd, "timeout 120 %s 2>&1", path);
+        FILE *p = popen(cmd, "r");
+        size_t n = p ? fread(out, 1, sizeof out - 1, p) : 0;
+        out[n] = 0;
+        st = p ? pclose(p) : -1;
+        check("fxnetns (unshare -n: own loopback, veth pair to the host by netlink)", st == 0 && strstr(out, "FXNETNS-DONE fails=0"), st, out);
+    } else {
+        check("fxnetns: no DIR/fxnetns.elf (add fxnetns to the suite's EXTRA_TESTS)", 0, -1, "");
+    }
     /* wave13 GFX end */
 
     printf("FBSDRUN-DONE fails=%d\n", fails);

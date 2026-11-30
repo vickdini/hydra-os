@@ -1185,6 +1185,100 @@ vs 9,481/7,590 (a first version that rewrote the pty records on every call cost 
 `pty_rw`; now a fingerprint of the kept state is compared first). Nothing outside the noise;
 `kevent`'s extra calls run for FreeBSD callers only.
 
+### 4.13 Wave 13, Group FX: Capsicum, jails and VNET (decision 46)
+
+**Capsicum** (`src/personality/fbsd_cap.rs`, pure rules `fbsd_cap_rules.rs`):
+
+- **Rights per descriptor** live in the kernel's descriptor table (`FdTable::cap_get`): a
+  descriptor without an entry has every right, so a table that never limited one carries
+  nothing (`Option<Box<map>>`, `None`). `dup`, `dup2`, `F_DUPFD`, `fork` and `SCM_RIGHTS`
+  (lx/obj.rs take/give carry them by token) copy them; a slot that gets a new descriptor loses
+  them. `accept` and a strict-relative `openat` give the new descriptor the rights of the one
+  it came from, as FreeBSD's `filecaps`.
+- **The gate** runs in `personality::syscall()` before a FreeBSD call, only once some process
+  used Capsicum (`fbsd_cap::ACTIVE`; one relaxed load per FreeBSD call until then): capability
+  mode allows only FreeBSD 15.1's `SYF_CAPENABLED` calls (from `init_sysent.c`) plus their
+  extra rules (`kill` of itself only, `sendto` without an address, `shm_open2(SHM_ANON)`,
+  `sysctl` reads only, `bindat`/`connectat` and the `*at` calls never from `AT_FDCWD`); each
+  descriptor a call takes must hold the rights FreeBSD's kernel asks for (a table per call:
+  `need()`, including `fcntl`'s and `ioctl`'s lists and `mmap`'s `CAP_MMAP_*` by protection);
+  a lookup below a directory descriptor is strict-relative in capability mode or when the
+  directory is limited: no absolute path, no `..` above it, no symbolic link out of it (the
+  lexical check, then openat2's `RESOLVE_BENEATH` walk). Refusals are `ENOTCAPABLE` (93) and
+  `ECAPMODE` (94), internal `-(512 + n)`.
+- **Capability mode** is a process flag (`Ns::cap_mode`), inherited by every child and kept by
+  `execve` (which capability mode refuses anyway; `fexecve` of a Linux program would run it
+  unconfined: Linux calls never pass the gate).
+- **Calls:** `cap_enter`, `cap_getmode`, `__cap_rights_get`, `cap_rights_limit`,
+  `cap_ioctls_limit`/`get`, `cap_fcntls_limit`/`get`, `pdwait` (new), `bindat`/`connectat`
+  (Unix sockets from `AT_FDCWD`; relative to another directory: `EOPNOTSUPP`).
+  `kern.features.security_capabilities`/`security_capability_mode` are 1; `kld_isloaded`
+  (kyua's `require.kmods`) finds `mqueuefs` and the SysV modules (`kldnext`/`kldstat`/
+  `kldfirstmod`/`modfnext`/`modstat`/`modfind`).
+- **Not checked yet:** `CAP_EVENT` on the descriptors given to `poll`/`select`/`kevent`, the
+  address inside `sendmsg`, a symbolic link swapped between the gate's walk and the call.
+- **Base programs:** `cat`, `wc`, `ping` (capsicum_helpers, casper) run unchanged.
+
+**Jails** (`src/personality/fbsd_jail.rs`, pure `fbsd_jail_rules.rs`): a kernel table of jails
+(attaching changes the caller's namespaces, root and capability bound, which the kernel's
+namespace code owns). A jail is:
+
+- **its own root:** `jail_attach` runs `chroot(path)` and `chdir("/")` as the caller (the path
+  as the caller's root sees it);
+- **its own process view:** a jailed process sees only the processes of its jail and of the
+  jails below it (`lx::info`, `lx::procx` `PIDS`, the signal check); ids are not renumbered,
+  as on FreeBSD; `ki_jid` is set;
+- **its own host and domain names** (a UTS namespace, `host.hostname`) and **SysV IPC** (an
+  IPC namespace);
+- with `vnet`, **its own network stack** (a network namespace, below);
+- **limits on its root:** a capability bound (`Caps::bound`, kept across `execve`, id
+  changes, `capset` and new user namespaces) without `CAP_SYS_ADMIN` (mount, namespaces,
+  `sethostname`, `sysctl` writes), `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_TIME`,
+  `CAP_SYS_BOOT`, `CAP_MKNOD`, `CAP_NET_RAW` (unless `allow.raw_sockets`), `CAP_NET_ADMIN`
+  (unless `vnet`: its root configures its own stack), `CAP_IPC_LOCK` (unless `allow.mlock`).
+- `jail_set` (create, update, attach; FreeBSD 15.1's parameters with their types in
+  `security.jail.param.*` for libjail; unknown ones `ENOENT` with `errmsg`), `jail_get` (by
+  `jid`, `name`, `lastjid`; value lengths written back), `jail_remove` (`SIGKILL` to the jail's
+  processes; jails below it go too); a jail without `persist` goes when its last process does.
+  `security.jail.jailed` and `security.jail.vnet` answer per caller (LXP_NS_GET `a[13]`).
+- **Not yet:** jail descriptors (`jail_attach_jd`, `JAIL_*_DESC`), `ip4.addr` limits of a jail
+  without `vnet` (kept and reported), `securelevel`, `enforce_statfs`; another thread of an
+  attaching process keeps its capabilities until it calls `execve`.
+
+**VNET** (decision 46): **one net-server with a TCP/IP stack per network namespace**
+(`net-server/src/netns.rs`), not one net-server per namespace: one connection to the network
+card, one readiness table and event ring that lx-net and the kernel already map (a handle's slot
+stays unique across namespaces), virtual links that are queue moves inside one process, one
+restart path. The current namespace's stack is in `stack.rs`'s statics; `netns::enter` swaps
+another one in. Creating requests carry the namespace (`args[3] >> 32`), every other request
+names a handle made in a known namespace; loopback, timers and links visit every namespace.
+
+- **Links** (`net-server/src/vnet.rs`, pure): pairs (FreeBSD `epair`, Linux `veth`), each end in
+  a namespace with addresses, up/down, MTU; a packet leaves by the link whose subnet holds its
+  destination (or an added route's gateway) and arrives in the peer end's namespace (IP-level:
+  no ARP). No forwarding or NAT between namespaces (the stretch goal is not done).
+- **lx-net:** each socket keeps the namespace of its `socket()` caller (an accepted one its
+  listener's; kept across lx-net restarts in its record); the kernel fills `LxCall::net_ns` for
+  socket calls (the old `LX_OBJ_FLAGS_NETNS` flag stays set for a non-first namespace).
+  `/proc/net/tcp|udp` show the reader's namespace. **Routing netlink** (`lx-net/src/rtnl.rs`)
+  dumps and changes the caller's namespace: `RTM_NEWLINK` kind `veth` (peer by
+  `IFLA_NET_NS_PID`) or `epair`, up/down, rename, MTU, move; `RTM_DELLINK`;
+  `RTM_NEW/DELADDR`, `RTM_NEW/DELROUTE` (IPv4). FreeBSD's interface ioctls
+  (`lx-net/src/fbsdif.rs`): `SIOCIFCREATE2` (`epair`), `SIOCIFDESTROY`, `SIOCG/SIFFLAGS`,
+  `SIOCAIFADDR`, `SIOCDIFADDR`, `SIOCGIFADDR`/`NETMASK`/`INDEX`/`MTU`, `SIOCSIFMTU`,
+  `SIOCSIFNAME`, `SIOCSIFVNET`/`SIOCSIFRVNET` (the kernel puts the jail's namespace where
+  FreeBSD has the jail id). FreeBSD's `getifaddrs` (`net.route` sysctl) lists the caller's
+  namespace's interfaces. `AF_NETLINK` (38) maps to lx-net's netlink for FreeBSD callers.
+- **Not yet:** a namespace's stack and links are not freed when it dies; `ip netns`'s named
+  namespaces (`IFLA_NET_NS_FD`); IPv6 on links; the kernel's own interface ioctls
+  (`SIOCGIFCONF` and friends, `src/compat/linux/rtnetlink.rs`) and `/proc/net/dev|route` still
+  show only the first namespace's card or, in another namespace, only `lo`; net-server keeps no
+  state across its restarts (links and every namespace's sockets are lost, as the first
+  namespace's are).
+
+**Measured:** see the group's report (VM runs of `tests/freebsd/fxvnet.c`,
+`tests/linux/fxnetns_test.c`).
+
 ### 5.1 The BSD calls
 
 [personality-macos-syscalls.md](personality-macos-syscalls.md) lists XNU's **455 live BSD

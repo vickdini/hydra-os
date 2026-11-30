@@ -39,6 +39,13 @@ const UNKNOWN_OPT: u64 = 0x7fff_0000;
 pub const FBSD_SOL_SOCKET: u64 = 0xffff;
 /// FreeBSD `SO_NOSIGPIPE`.
 pub const FBSD_SO_NOSIGPIPE: u64 = 0x800;
+/// wave13 GFX: FreeBSD `SO_TS_CLOCK` (ping sets it): kept like `SO_NOSIGPIPE`, not acted on.
+pub const FBSD_SO_TS_CLOCK: u64 = 0x1017;
+
+/// Whether `SOL_SOCKET` option `n` is one lx-net keeps under FreeBSD's own numbers.
+pub fn kept_option(n: u64) -> bool {
+    n == FBSD_SO_NOSIGPIPE || n == FBSD_SO_TS_CLOCK
+}
 
 /// FreeBSD `(level, optname)` as Linux's. `SO_NOSIGPIPE` keeps FreeBSD's numbers (lx-net
 /// keeps it as an option of its own); unknown names become one no level knows.
@@ -47,8 +54,8 @@ pub fn sockopt_in(level: u64, name: u64) -> (u64, u64) {
     let n = name as u32 as u64;
     let map: &[(u64, u64)] = match l {
         FBSD_SOL_SOCKET => {
-            if n == FBSD_SO_NOSIGPIPE {
-                return (FBSD_SOL_SOCKET, FBSD_SO_NOSIGPIPE);
+            if kept_option(n) {
+                return (FBSD_SOL_SOCKET, n);
             }
             &[
                 (0x1, 1),     // SO_DEBUG

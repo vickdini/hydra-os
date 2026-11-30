@@ -648,6 +648,8 @@ pub fn capmode_rule(nr: u64, a: &[u64; 6], own_pid: u64) -> Result<(), i64> {
         // __sysctl / __sysctlbyname: reads only
         202 if a[4] != 0 => Err(ECAPMODE),
         570 if a[4] != 0 => Err(ECAPMODE),
+        // bindat / connectat: only below a directory descriptor
+        538 | 539 if a[0] as i32 == AT_FDCWD => Err(ECAPMODE),
         // cpuset_setaffinity / setdomain: only the calling thread or process (-1 = self)
         488 | 562 if !(a[1] == 1 || a[1] == 2) || a[2] as i64 != -1 => Err(ECAPMODE),
         _ => Ok(()),

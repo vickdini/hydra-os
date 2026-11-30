@@ -517,6 +517,12 @@ pub fn net_isolated() -> bool {
     current_ns().net != 0
 }
 
+/// wave13 GFX: the calling process's network namespace (0: the first one): the stack
+/// net-server answers its sockets from.
+pub fn net_id() -> u64 {
+    current_ns().net
+}
+
 /// Whether `rest` (a path after `/proc/`) is one of the namespace files of a process:
 /// `<pid>/uid_map`, `gid_map`, `setgroups`, or `ns/<kind>`.
 pub fn is_ns_file(rest: &str) -> bool {

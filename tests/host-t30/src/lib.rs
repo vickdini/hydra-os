@@ -1042,6 +1042,10 @@ pub mod compat {
             pub fn net_isolated() -> bool {
                 crate::fake::NET_ISOLATED.load(core::sync::atomic::Ordering::Acquire)
             }
+            /// wave13 GFX: the namespace id (a fixed one when "isolated").
+            pub fn net_id() -> u64 {
+                if net_isolated() { 4026532300 } else { 0 }
+            }
             pub fn ipc_ns() -> u64 {
                 crate::fake::IPC_NS.load(core::sync::atomic::Ordering::Acquire)
             }

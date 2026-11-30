@@ -101,6 +101,9 @@ pub struct Sock {
     /// The fingerprint of the image last written (`fingerprint`): the image is rebuilt and
     /// compared only when it moved.
     fp: Option<Fp>,
+    /// wave13 GFX: its network namespace (net-server's stack for it), the creator's at
+    /// `socket()` (an accepted connection: its listener's).
+    ns: u32,
 }
 
 /// The fields of a socket that its kept record holds, cheap to compare (the options by
@@ -127,6 +130,7 @@ impl Sock {
             peer: self.peer,
             uid: self.uid,
             inode: self.inode,
+            ns: self.ns, // wave13 GFX
         };
         let mut b = Vec::with_capacity(crate::sockkept::REC);
         r.encode(&mut b);
@@ -143,6 +147,7 @@ impl Sock {
         let h = |v: u32| (v != 0).then_some(v);
         let [icmp, listener, bind_id, tcp, udp] = r.handles.map(h);
         Some(Sock {
+            ns: r.ns, // wave13 GFX
             gen: stack::gen(),
             stream: r.flags & K_STREAM != 0,
             tcp,
@@ -269,7 +274,7 @@ impl Sock {
         if let Some(id) = self.udp {
             return Ok(id);
         }
-        let id = stack::udp_open(self.bound_port)?;
+        let id = stack::udp_open_in(self.ns, self.bound_port)?;
         self.udp = Some(id);
         track(id, slot);
         Ok(id)
@@ -399,8 +404,11 @@ pub fn closed(slot: u32) {
 // Helpers on the caller's memory
 // ----------------------------------------------------------------------
 
-fn isolated(cx: &Cx) -> bool {
-    cx.c.obj_flags & LX_OBJ_FLAGS_NETNS != 0
+/// wave13 GFX: the caller's network namespace (the kernel fills it for socket calls; 0
+/// the first). Each namespace has a stack of its own in net-server (decision 46), so a
+/// namespace is no longer only "no network" (the `LX_OBJ_FLAGS_NETNS` flag of waves 10-12).
+pub fn ns_of(cx: &Cx) -> u32 {
+    cx.c.net_ns
 }
 
 /// Parses a `struct sockaddr_in`/`sockaddr_in6` at `(ptr, len)`; `Ok(None)` for `AF_UNSPEC`.
@@ -413,9 +421,6 @@ fn read_sockaddr(cx: &Cx, ptr: u64, len: u64, v6: bool) -> Result<Option<([u8; 4
     let family = u16::from_le_bytes([raw[0], raw[1]]) as u32;
     if family == 0 {
         return Ok(None);
-    }
-    if isolated(cx) {
-        return Err(ENETUNREACH);
     }
     if v6 {
         if raw.len() < 24 {
@@ -627,13 +632,14 @@ pub fn socket(cx: &Cx) -> i64 {
         uid: cx.c.euid,
         udp_used: false,
         v6: domain == AF_INET6,
-        icmp: icmp.map(|raw| stack::icmp_open(raw, domain == AF_INET6)),
+        icmp: icmp.map(|raw| stack::icmp_open_in(ns_of(cx), raw, domain == AF_INET6)),
         raw: icmp == Some(true),
         rx_stamp: None,
         inode,
         rec: crate::sockkept::alloc(), // wave8 GX2
         img: Vec::new(),
         fp: None,
+        ns: ns_of(cx), // wave13 GFX
     };
     if let Some(h) = sock.icmp {
         track(h, slot);
@@ -894,8 +900,8 @@ fn connect(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, addr: u64, len: u64, pro
             _ => return Out::Done(EISCONN),
         },
         None => {
-            let bound = sock.lock().bound_port;
-            match stack::tcp_connect(ip, port, if bound != 0 { Some(bound) } else { None }) {
+            let (bound, ns) = { let s = sock.lock(); (s.bound_port, s.ns) };
+            match stack::tcp_connect_in(ns, ip, port, if bound != 0 { Some(bound) } else { None }) {
                 Ok(id) => {
                     sock.lock().tcp = Some(id);
                     track(id, slot);
@@ -942,7 +948,7 @@ fn bind(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32) -> i64 {
                 return stack::ENETDOWN;
             }
             if let Some(id) = s.icmp {
-                if ip != [0; 4] && !stack::is_local(ip) {
+                if ip != [0; 4] && !stack::is_local_in(s.ns, ip) {
                     return EADDRNOTAVAIL;
                 }
                 if !s.raw && port != 0 {
@@ -959,7 +965,7 @@ fn bind(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32) -> i64 {
             if s.stream && landlock(cx, port, BIND_TCP).is_err() {
                 return EACCES;
             }
-            if ip != [0; 4] && !stack::is_local(ip) {
+            if ip != [0; 4] && !stack::is_local_in(s.ns, ip) {
                 return EADDRNOTAVAIL;
             }
             if port != 0 && port < 1024 && !cx.has_cap(CAP_NET_BIND_SERVICE) {
@@ -972,7 +978,7 @@ fn bind(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32) -> i64 {
                 let ra = s.opts.flag(1, 2);
                 let rp = s.opts.flag(1, 15);
                 let (v4, v6) = families(&s, ip);
-                match stack::tcp_bind(ip, port, ra, rp, v4, v6) {
+                match stack::tcp_bind_in(s.ns, ip, port, ra, rp, v4, v6) {
                     Ok((id, p)) => {
                         s.bind_id = Some(id);
                         track(id, slot);
@@ -1032,7 +1038,7 @@ fn listen(sock: &Arc<YLock<Sock>>, slot: u32, backlog: u64) -> i64 {
         Some(b) => b,
         None => {
             let (v4, v6) = families(&s, [0; 4]);
-            match stack::tcp_bind([0; 4], 0, false, false, v4, v6) {
+            match stack::tcp_bind_in(s.ns, [0; 4], 0, false, false, v4, v6) {
                 Ok((id, port)) => {
                     s.bind_id = Some(id);
                     track(id, slot);
@@ -1060,10 +1066,10 @@ fn accept(cx: &Cx, sock: &Arc<YLock<Sock>>, prog: &mut Prog) -> Out {
     if flags & !((SOCK_NONBLOCK | SOCK_CLOEXEC) as u64) != 0 {
         return Out::Done(EINVAL);
     }
-    let (lid, timeout, opts, v6, dead) = {
+    let (lid, timeout, opts, v6, dead, listener_ns) = {
         let s = sock.lock();
         match s.listener {
-            Some(l) => (l, s.opts.rcv_timeout(), s.opts.clone(), s.v6, s.dead()),
+            Some(l) => (l, s.opts.rcv_timeout(), s.opts.clone(), s.v6, s.dead(), s.ns),
             None => return Out::Done(EINVAL),
         }
     };
@@ -1107,6 +1113,7 @@ fn accept(cx: &Cx, sock: &Arc<YLock<Sock>>, prog: &mut Prog) -> Out {
         rec: crate::sockkept::alloc(), // wave8 GX2
         img: Vec::new(),
         fp: None,
+        ns: listener_ns, // wave13 GFX
     };
     track(cid, slot);
     let bits = conn.poll_events();
@@ -1492,7 +1499,7 @@ fn setsockopt(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
     };
     let mut s = sock.lock();
     // wave12 GFN: FreeBSD's SO_NOSIGPIPE (no Linux twin): kept as an option of its own
-    if crate::fbsdsvc::is_fbsd(cx) && a[1] == crate::fbsd::FBSD_SOL_SOCKET && a[2] == crate::fbsd::FBSD_SO_NOSIGPIPE {
+    if crate::fbsdsvc::is_fbsd(cx) && a[1] == crate::fbsd::FBSD_SOL_SOCKET && crate::fbsd::kept_option(a[2]) {
         if val.len() < 4 {
             return EINVAL;
         }
@@ -1531,7 +1538,7 @@ fn getsockopt(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
         if s.raw && a[2] == 1 && ((!s.v6 && a[1] == 255) || (s.v6 && a[1] == 58)) {
             let n = if s.v6 { 32 } else { 4 };
             s.opts.value(a[1] as u32, 1).map_or(alloc::vec![0; n], |v| v.to_vec())
-        } else if crate::fbsdsvc::is_fbsd(cx) && a[1] == crate::fbsd::FBSD_SOL_SOCKET && a[2] == crate::fbsd::FBSD_SO_NOSIGPIPE {
+        } else if crate::fbsdsvc::is_fbsd(cx) && a[1] == crate::fbsd::FBSD_SOL_SOCKET && crate::fbsd::kept_option(a[2]) {
             // wave12 GFN
             s.opts.value(a[1] as u32, a[2] as u32).map_or(alloc::vec![0; 4], |v| v.to_vec())
         } else {
@@ -1604,6 +1611,11 @@ fn ioctl(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
             cx.copy_out(arg, &(n as i32).to_le_bytes()).map_or_else(|e| e, |()| 0)
         }
         r if r & 0xFF00 == 0x5400 => ENOTTY,
+        // wave13 GFX: FreeBSD's interface ioctls (ifconfig), in the socket's namespace
+        c if crate::fbsdsvc::is_fbsd(cx) && crate::fbsdif::is_if_ioctl(c as u32) => {
+            let ns = sock.lock().ns;
+            crate::fbsdif::ioctl(cx, ns, c as u32, arg)
+        }
         _ => EINVAL,
     }
 }
@@ -1679,25 +1691,22 @@ fn pad(mut l: String, width: usize) -> String {
 }
 
 /// `/proc/net/tcp` (`file` 0), `tcp6` (1), `udp` (2), `udp6` (3), as the kernel's copy
-/// makes them, for a reader in a network namespace of its own (`isolated`) or not.
-pub fn proc_net(file: u64, isolated: bool) -> String {
+/// makes them, for a reader in network namespace `ns` (wave13 GFX: its stack's sockets).
+pub fn proc_net(file: u64, ns: u32) -> String {
     if file <= 1 {
         let mut out = pad(String::from("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"), 149);
-        if isolated {
-            return out;
-        }
         let want6 = file == 1;
         let own = owners();
         #[allow(clippy::type_complexity)]
         let mut rows: Vec<(([u8; 4], u16), ([u8; 4], u16), u8, usize, usize, u32, u64)> = Vec::new();
-        for (id, ip, port, waiting, backlog) in stack::listener_list() {
+        for (id, ip, port, waiting, backlog) in stack::listener_list_in(ns) {
             let o = own.get(&id);
             if o.is_some_and(|o| o.v6) != want6 {
                 continue;
             }
             rows.push(((ip, port), ([0; 4], 0), 0x0A, backlog, waiting, o.map_or(0, |o| o.uid), o.map_or(0, |o| o.inode)));
         }
-        for (id, local, remote, state, tx, rx) in stack::tcp_list() {
+        for (id, local, remote, state, tx, rx) in stack::tcp_list_in(ns) {
             let o = own.get(&id);
             if o.map_or(stack::is_v6(local.0), |o| o.v6) != want6 {
                 continue;
@@ -1722,12 +1731,9 @@ pub fn proc_net(file: u64, isolated: bool) -> String {
         return out;
     }
     let mut out = pad(String::from("   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"), 127);
-    if isolated {
-        return out;
-    }
     let want6 = file == 3;
     let own = owners();
-    let socks = stack::udp_list().into_iter().filter(|(id, _, _)| own.get(id).is_some_and(|o| o.v6) == want6);
+    let socks = stack::udp_list_in(ns).into_iter().filter(|(id, _, _)| own.get(id).is_some_and(|o| o.v6) == want6);
     for (i, (id, port, rx)) in socks.enumerate() {
         let o = own.get(&id);
         let (bound, peer) = o.map_or(([0; 4], None), |o| (o.bound_ip, o.peer));
