@@ -86,6 +86,11 @@ pub mod note {
     pub const FORK: u32 = 0x4000_0000;
     pub const EXEC: u32 = 0x2000_0000;
     pub const PDATAMASK: u32 = 0x000f_ffff;
+    // wave13 FC: NOTE_TRACK follows the process across fork; the child's knote reports
+    // NOTE_CHILD once with the parent's pid in `data`
+    pub const TRACK: u32 = 0x0000_0001;
+    pub const TRACKERR: u32 = 0x0000_0002;
+    pub const CHILD: u32 = 0x0000_0004;
     // EVFILT_TIMER
     pub const SECONDS: u32 = 0x0001;
     pub const MSECONDS: u32 = 0x0002;
@@ -205,6 +210,93 @@ pub struct Probe {
     pub edge: u64,
     /// `EVFILT_VNODE`: `(size, mtime, nlink, ctime)`.
     pub vnode: [u64; 4],
+    /// wave13 FC: `EVFILT_VNODE`: the watched node is a directory (its link count is not
+    /// compared: ZFS counts every entry; `NOTE_LINK` comes from the change notices instead).
+    pub is_dir: bool,
+}
+
+/// wave13 FC: the `NOTE_*` flags of one inotify event `mask` on a watched node (`is_dir`:
+/// the node is a directory; the event's own `IN_ISDIR` says whether the *entry* is one).
+/// A directory's contents change with every entry change (`NOTE_WRITE`), its link count
+/// when a subdirectory is made or removed in it (`NOTE_LINK`; moves are counted by
+/// [`dir_link_change`]); a moved node reports `NOTE_RENAME`, a removed one `NOTE_DELETE`.
+pub fn inotify_to_note(mask: u32, is_dir: bool) -> u32 {
+    const IN_MODIFY: u32 = 0x2;
+    const IN_ATTRIB: u32 = 0x4;
+    const IN_MOVED_FROM: u32 = 0x40;
+    const IN_MOVED_TO: u32 = 0x80;
+    const IN_CREATE: u32 = 0x100;
+    const IN_DELETE: u32 = 0x200;
+    const IN_DELETE_SELF: u32 = 0x400;
+    const IN_MOVE_SELF: u32 = 0x800;
+    const IN_ISDIR: u32 = 0x4000_0000;
+    let mut f = 0;
+    if mask & IN_MODIFY != 0 {
+        f |= note::WRITE;
+    }
+    if mask & IN_ATTRIB != 0 {
+        f |= note::ATTRIB;
+    }
+    if mask & IN_DELETE_SELF != 0 {
+        f |= note::DELETE;
+    }
+    if mask & IN_MOVE_SELF != 0 {
+        f |= note::RENAME;
+    }
+    if is_dir && mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO) != 0 {
+        f |= note::WRITE;
+        if mask & IN_ISDIR != 0 && mask & (IN_CREATE | IN_DELETE) != 0 {
+            f |= note::LINK;
+        }
+    }
+    f
+}
+
+/// wave13 FC: the net link-count change of a watched directory from the moves in a batch
+/// of inotify events on it (`+1` per subdirectory moved in, `-1` per one moved out; a
+/// rename within the directory gives one of each: 0).
+pub fn dir_link_change(masks: &[u32]) -> i64 {
+    const IN_MOVED_FROM: u32 = 0x40;
+    const IN_MOVED_TO: u32 = 0x80;
+    const IN_ISDIR: u32 = 0x4000_0000;
+    let mut n = 0i64;
+    for &m in masks {
+        if m & IN_ISDIR == 0 {
+            continue;
+        }
+        if m & IN_MOVED_TO != 0 {
+            n += 1;
+        }
+        if m & IN_MOVED_FROM != 0 {
+            n -= 1;
+        }
+    }
+    n
+}
+
+/// wave13 FC: the `NOTE_*` flags of a batch of inotify event masks on one watched node.
+pub fn inotify_batch(masks: &[u32], is_dir: bool) -> u32 {
+    let mut f = masks.iter().fold(0, |f, &m| f | inotify_to_note(m, is_dir));
+    if is_dir && dir_link_change(masks) != 0 {
+        f |= note::LINK;
+    }
+    f
+}
+
+/// wave13 FC: one `struct inotify_event` read back: `(wd, mask, cookie)` of each event in
+/// `buf` (16-byte header plus `len` name bytes each).
+pub fn parse_inotify(buf: &[u8]) -> Vec<(i32, u32, u32)> {
+    let mut out = Vec::new();
+    let mut o = 0;
+    while o + 16 <= buf.len() {
+        let wd = i32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
+        let mask = u32::from_le_bytes(buf[o + 4..o + 8].try_into().unwrap());
+        let cookie = u32::from_le_bytes(buf[o + 8..o + 12].try_into().unwrap());
+        let len = u32::from_le_bytes(buf[o + 12..o + 16].try_into().unwrap()) as usize;
+        out.push((wd, mask, cookie));
+        o += 16 + len;
+    }
+    out
 }
 
 /// The `NOTE_*` changes between two `EVFILT_VNODE` states `(size, mtime, nlink, ctime)`.
@@ -265,6 +357,31 @@ pub struct Knote {
     pub primed: bool,
     /// `EVFILT_VNODE`: changes seen but not reported yet.
     pub vpending: u32,
+    /// wave13 FC: `EVFILT_VNODE`: the node is a directory (see [`Probe::is_dir`]).
+    pub is_dir: bool,
+    /// wave13 FC: `EVFILT_PROC`: `NOTE_FORK`/`NOTE_EXEC` seen but not reported yet.
+    pub pflags: u32,
+    /// wave13 FC: `EVFILT_PROC`: a knote `NOTE_TRACK` made for a child: its `NOTE_CHILD`
+    /// (with this parent pid in `data`) is still to be reported (0: none).
+    pub child_of: u64,
+    /// wave13 FC: `EVFILT_PROC`: the last process event ([`ProcEv::seq`]) looked at.
+    pub pseq: u64,
+    /// wave13 FC: `EV_CLEAR` on `EVFILT_READ`: the `data` last reported or seen.
+    pub last_data: i64,
+}
+
+/// wave13 FC: one process event the kernel recorded for `EVFILT_PROC` (`fork` or `execve`
+/// of a process while some kqueue watched processes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcEv {
+    /// Increasing number of the event.
+    pub seq: u64,
+    /// The process it happened to.
+    pub pid: u64,
+    /// `note::FORK` or `note::EXEC`.
+    pub kind: u32,
+    /// `NOTE_FORK`: the new child's pid.
+    pub child: u64,
 }
 
 /// The persistent flags a change may set on a knote.
@@ -292,6 +409,9 @@ pub struct Target {
     pub now: u64,
     /// See `now`: realtime ns = boot ns + `rt_offset`.
     pub rt_offset: u64,
+    /// wave13 FC: `EVFILT_PROC`: the newest process event's number now (the knote reports
+    /// only later ones).
+    pub proc_seq: u64,
 }
 
 impl KqCore {
@@ -342,11 +462,18 @@ impl KqCore {
             if c.filter == filt::USER {
                 k.sfflags = 0;
             }
+            if c.filter == filt::PROC {
+                k.pseq = t.proc_seq;
+            }
             self.notes.insert(key, k);
         }
         let k = self.notes.get_mut(&key).unwrap();
         if c.flags & ev::ADD != 0 {
             k.flags = (k.flags & !KEEP) | (c.flags & KEEP);
+            if c.filter == filt::PROC || c.filter == filt::SIGNAL {
+                // (wave13 FC: FreeBSD's filt_procattach and filt_sigattach set EV_CLEAR)
+                k.flags |= ev::CLEAR;
+            }
             if c.flags & ev::KEEPUDATA == 0 || !exists {
                 k.udata = c.udata;
             }
@@ -404,10 +531,92 @@ impl KqCore {
         self.notes.values().filter(|k| k.filter == filt::TIMER && k.enabled).map(|k| k.deadline).min()
     }
 
-    /// Whether some knote can only be found ready by looking again later (files, vnodes and
-    /// processes have no wakeup of their own here).
+    /// Whether some knote can only be found ready by looking again later. wave13 FC:
+    /// processes have a wakeup of their own now (fork, exec and exit wake the waiters), and
+    /// vnodes theirs while the kernel's change notices work ([`KqCore::watches_vnodes`]).
     pub fn needs_poll(&self) -> bool {
-        self.notes.values().any(|k| k.enabled && matches!(k.filter, filt::VNODE | filt::PROC | filt::PROCDESC | filt::EMPTY))
+        self.notes.values().any(|k| k.enabled && k.filter == filt::EMPTY)
+    }
+
+    /// wave13 FC: whether some enabled knote watches a vnode (`EVFILT_VNODE`).
+    pub fn watches_vnodes(&self) -> bool {
+        self.notes.values().any(|k| k.enabled && k.filter == filt::VNODE)
+    }
+
+    /// wave13 FC: whether some knote watches a process (`EVFILT_PROC`, `EVFILT_PROCDESC`).
+    pub fn watches_procs(&self) -> bool {
+        self.notes.values().any(|k| matches!(k.filter, filt::PROC | filt::PROCDESC))
+    }
+
+    /// wave13 FC: takes the process events `evs` (in `seq` order): `NOTE_FORK`/`NOTE_EXEC`
+    /// for the knotes that asked, and for `NOTE_TRACK` a knote on each new child (it reports
+    /// `NOTE_CHILD` with the parent's pid once, then the same events its parent's knote
+    /// asked for, and follows its own children).
+    pub fn proc_events(&mut self, evs: &[ProcEv]) {
+        let mut changed = false;
+        for e in evs {
+            let mut children: Vec<Knote> = Vec::new();
+            for k in self.notes.values_mut() {
+                if k.filter != filt::PROC || k.ident != e.pid || e.seq <= k.pseq {
+                    continue;
+                }
+                k.pseq = e.seq;
+                k.pflags |= e.kind & k.sfflags & (note::FORK | note::EXEC);
+                if e.kind == note::FORK && k.sfflags & note::TRACK != 0 && e.child != 0 {
+                    children.push(Knote {
+                        ident: e.child,
+                        filter: filt::PROC,
+                        flags: k.flags | ev::CLEAR,
+                        sfflags: k.sfflags,
+                        udata: k.udata,
+                        ext: k.ext,
+                        enabled: true,
+                        last_edge: u64::MAX,
+                        child_of: e.pid,
+                        pseq: e.seq,
+                        ..Default::default()
+                    });
+                }
+            }
+            for c in children {
+                let key = (c.ident, c.filter);
+                if let Some(old) = self.notes.get_mut(&key) {
+                    // (already watched: it reports NOTE_CHILD, as FreeBSD's re-registration does)
+                    old.child_of = c.child_of;
+                } else {
+                    self.notes.insert(key, c);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.generation += 1;
+        }
+    }
+
+    /// wave13 FC: gives the not yet primed `EVFILT_VNODE` knotes their node's state now
+    /// (`state`: `(size, mtime, nlink, ctime)` and whether it is a directory; `None`: not
+    /// known), so a change right after `EV_ADD` is reported by the next `kevent`.
+    pub fn prime_vnodes(&mut self, mut state: impl FnMut(&Knote) -> Option<([u64; 4], bool)>) {
+        for k in self.notes.values_mut() {
+            if k.filter == filt::VNODE && !k.primed {
+                if let Some((v, d)) = state(k) {
+                    k.vsnap = v;
+                    k.is_dir = d;
+                    k.primed = true;
+                }
+            }
+        }
+    }
+
+    /// wave13 FC: adds the `NOTE_*` flags `flags(k)` (from change notices) to the pending
+    /// changes of every enabled `EVFILT_VNODE` knote (only the flags it asked for).
+    pub fn note_vnodes(&mut self, mut flags: impl FnMut(&Knote) -> u32) {
+        for k in self.notes.values_mut() {
+            if k.filter == filt::VNODE && k.enabled {
+                k.vpending |= flags(k) & k.sfflags;
+            }
+        }
     }
 
     /// The pending events, at most `max`, given `probe` for every knote that needs one
@@ -462,21 +671,27 @@ impl KqCore {
                     }
                 }
                 filt::PROC | filt::PROCDESC => {
-                    let p = probe(k);
-                    if p.gone && !p.active {
-                        remove.push(*key);
-                        false
-                    } else if p.active && k.sfflags & note::EXIT != 0 {
-                        e.fflags = note::EXIT;
-                        e.data = p.data;
-                        e.flags |= ev::EOF | ev::ONESHOT;
-                        remove.push(*key);
+                    // wave13 FC: NOTE_CHILD first (its data is the parent), then the
+                    // accumulated NOTE_FORK/NOTE_EXEC, with NOTE_EXIT once it ended
+                    if k.child_of != 0 {
+                        e.fflags = note::CHILD;
+                        e.data = core::mem::take(&mut k.child_of) as i64;
                         true
                     } else {
+                        let p = probe(k);
+                        let mut ff = core::mem::take(&mut k.pflags);
                         if p.active {
+                            if k.sfflags & note::EXIT != 0 {
+                                ff |= note::EXIT;
+                                e.data = p.data;
+                            }
+                            e.flags |= ev::EOF | ev::ONESHOT;
+                            remove.push(*key);
+                        } else if p.gone {
                             remove.push(*key);
                         }
-                        false
+                        e.fflags = ff;
+                        ff != 0
                     }
                 }
                 filt::VNODE => {
@@ -487,9 +702,22 @@ impl KqCore {
                     } else if !k.primed {
                         k.primed = true;
                         k.vsnap = p.vnode;
-                        false
+                        k.is_dir = p.is_dir;
+                        // (notices that came before the first look still count)
+                        if k.vpending != 0 {
+                            e.fflags = core::mem::take(&mut k.vpending);
+                            true
+                        } else {
+                            false
+                        }
                     } else {
-                        k.vpending |= vnode_changes(k.vsnap, p.vnode) & k.sfflags;
+                        let mut ch = vnode_changes(k.vsnap, p.vnode);
+                        if k.is_dir {
+                            // (wave13 FC: a ZFS directory's link count moves with every
+                            // entry: the notices say when a subdirectory came or went)
+                            ch &= !note::LINK;
+                        }
+                        k.vpending |= ch & k.sfflags;
                         k.vsnap = p.vnode;
                         if k.vpending != 0 {
                             e.fflags = core::mem::take(&mut k.vpending);
@@ -508,7 +736,15 @@ impl KqCore {
                     } else {
                         let lowat = if k.sfflags & note::LOWAT != 0 && k.sdata > 0 { k.sdata } else { 1 };
                         let ready = p.eof || (p.active && (p.data >= lowat || p.data == 0));
-                        let fresh = k.flags & ev::CLEAR == 0 || p.edge != k.last_edge;
+                        let mut fresh = k.flags & ev::CLEAR == 0 || p.edge != k.last_edge;
+                        // wave13 FC: with EV_CLEAR only new data (or EOF) fires again: a
+                        // read that leaves bytes behind is no new event (FreeBSD activates
+                        // the knote on arrivals, not on reads)
+                        if fresh && k.flags & ev::CLEAR != 0 && k.filter == filt::READ && k.last_edge != u64::MAX && !p.eof && (p.edge < k.last_edge || p.data < k.last_data) {
+                            k.last_edge = p.edge;
+                            k.last_data = p.data;
+                            fresh = false;
+                        }
                         if ready && fresh {
                             e.data = p.data;
                             if p.eof {
@@ -516,9 +752,15 @@ impl KqCore {
                             }
                             if k.flags & ev::CLEAR != 0 {
                                 k.last_edge = p.edge;
+                                k.last_data = p.data;
                             }
                             true
                         } else {
+                            // (the data seen now: a later arrival is told by more data than
+                            // this, a read by less)
+                            if k.flags & ev::CLEAR != 0 && k.last_edge != u64::MAX {
+                                k.last_data = p.data;
+                            }
                             false
                         }
                     }

@@ -576,3 +576,27 @@ pub fn kstat_of(state: u8) -> u8 {
         _ => kstat::SSLEEP,
     }
 }
+
+// wave13 FC begin
+/// FreeBSD's decayed CPU share (`ki_pctcpu`, in [`FSCALE`] units of one CPU) after a process
+/// used `run_ns` of CPU time by `now_ns` (both since boot; it started at `start_ns`), given
+/// what was seen last (`prev`: runtime, time, share). The share decays toward the recent rate
+/// with a time constant of 20 s, as the 4BSD scheduler's `ccpu` (`top`'s WCPU, `ps`'s %CPU);
+/// a process seen for the first time gets its lifetime average.
+pub fn pctcpu_next(prev: Option<(u64, u64, u32)>, run_ns: u64, start_ns: u64, now_ns: u64) -> u32 {
+    const T: u128 = 20_000_000_000;
+    let v = match prev {
+        Some((prun, pat, ppct)) if now_ns > pat => {
+            let drun = run_ns.saturating_sub(prun) as u128;
+            let dt = (now_ns - pat) as u128;
+            (ppct as u128 * T + drun * FSCALE as u128) / (T + dt)
+        }
+        Some((_, _, p)) => p as u128,
+        None => {
+            let life = now_ns.saturating_sub(start_ns).max(1) as u128;
+            run_ns as u128 * FSCALE as u128 / life
+        }
+    };
+    v.min(u32::MAX as u128) as u32
+}
+// wave13 FC end

@@ -398,6 +398,30 @@ impl Ttys {
         self.pairs.iter().find(|(_, p)| p.tty.session == sid).map(|(&id, _)| id)
     }
 
+    // wave13 FC begin
+    /// Session `sid`'s controlling terminal: `(Some(slave number), foreground group)` for a
+    /// pseudo-terminal, `(None, group)` for the console (lx-proc's `ki_tdev`/`ki_tpgid`).
+    pub fn ctty_of(&self, sid: u64) -> Option<(Option<u32>, u64)> {
+        if sid == 0 {
+            return None;
+        }
+        if self.console.tty.session == sid {
+            return Some((None, self.console.tty.fg_pgrp));
+        }
+        let id = self.controlling(sid)?;
+        let p = self.pairs.get(&id)?;
+        Some((Some(p.index), p.tty.fg_pgrp))
+    }
+
+    /// The slave of pair number `index` may be opened (FreeBSD has no pty lock: its
+    /// `unlockpt` only checks the master, so a FreeBSD program's pairs start unlocked).
+    pub fn unlock(&mut self, index: u32) {
+        if let Some(p) = self.live.get(&index).and_then(|id| self.pairs.get_mut(id)) {
+            p.locked = false;
+        }
+    }
+    // wave13 FC end
+
     /// Whether session `sid` has a controlling terminal (one of the pairs, or the console).
     fn has_controlling(&self, sid: u64) -> bool {
         sid != 0 && (self.console.tty.session == sid || self.controlling(sid).is_some())
@@ -1006,3 +1030,177 @@ pub fn may_open(mode: u32, uid: u32, gid: u32, want: u32, euid: u32, in_group: &
     };
     bits & want == want
 }
+
+// wave13 FC begin
+// ----------------------------------------------------------------------
+// Restart state: each pair's terminal settings and ends, kept across a restart
+// ----------------------------------------------------------------------
+
+/// Bytes of one pair's restart record ([`Ttys::pair_records`]).
+pub const PAIR_REC: usize = 512;
+/// Pairs whose records are kept (slave numbers below this; the others fail on a restart).
+pub const KEPT_PAIRS: u32 = 256;
+const PAIR_MAGIC: u32 = 0x5054_5931; // "PTY1"
+/// Most slave ends a record keeps.
+const REC_SLAVES: usize = (PAIR_REC - 96) / 8;
+
+impl Ttys {
+    /// The restart record of every pair kept (by slave number): its node (owner, group,
+    /// mode), lock, view, hang-up count, the terminal's settings (termios, window size,
+    /// session, foreground group) and its open ends (the master's slot, each slave's slot
+    /// and hang-up count). Not kept: bytes waiting in either direction (output queued for
+    /// the master, typed input not read yet), the line being edited, and the waiting calls
+    /// (a Transparent restart sends those again); pairs numbered [`KEPT_PAIRS`] (256) and up
+    /// fail on a restart as before.
+    /// A cheap fingerprint of everything [`Ttys::pair_records`] writes (FNV-1a over the
+    /// kept fields of every pair): the records are made again only when it changes.
+    pub fn pair_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        };
+        for p in self.pairs.values() {
+            let t = &p.tty.termios;
+            let (r, c) = p.tty.winsize.unwrap_or((u16::MAX, u16::MAX));
+            mix(p.index as u64 | (p.uid as u64) << 32);
+            mix(p.gid as u64 | (p.mode as u64) << 32);
+            mix(p.locked as u64 | (p.inst as u64) << 1 | (p.slave_opened as u64) << 2 | (r as u64) << 8 | (c as u64) << 24);
+            mix(p.hangups);
+            mix(p.tty.session);
+            mix(p.tty.fg_pgrp);
+            mix(t.iflag as u64 | (t.oflag as u64) << 32);
+            mix(t.cflag as u64 | (t.lflag as u64) << 32);
+            mix(t.line as u64 | u64::from_le_bytes(t.cc[0..8].try_into().unwrap()) << 8);
+            mix(u64::from_le_bytes(t.cc[8..16].try_into().unwrap()));
+            mix(t.cc[16] as u64 | (t.cc[17] as u64) << 8 | (t.cc[18] as u64) << 16);
+            mix(p.master.map_or(u64::MAX, |m| m as u64));
+            for s in &p.slaves {
+                mix(*s as u64 | self.slots.get(s).map_or(0, |x| x.gen) << 32);
+            }
+        }
+        mix(self.pairs.len() as u64);
+        h
+    }
+
+    pub fn pair_records(&self) -> BTreeMap<u32, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        for p in self.pairs.values() {
+            if p.index >= KEPT_PAIRS {
+                continue;
+            }
+            let mut b = alloc::vec![0u8; PAIR_REC];
+            let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+            w32(&mut b, 0, PAIR_MAGIC);
+            w32(&mut b, 4, p.index);
+            w32(&mut b, 8, p.uid);
+            w32(&mut b, 12, p.gid);
+            w32(&mut b, 16, p.mode);
+            b[20] = (p.locked as u8) | (p.inst as u8) << 1 | (p.slave_opened as u8) << 2 | (p.tty.winsize.is_some() as u8) << 3 | (p.master.is_some() as u8) << 4;
+            w64(&mut b, 24, p.hangups);
+            w64(&mut b, 32, p.tty.session);
+            w64(&mut b, 40, p.tty.fg_pgrp);
+            let (r, c) = p.tty.winsize.unwrap_or((0, 0));
+            b[48..50].copy_from_slice(&r.to_le_bytes());
+            b[50..52].copy_from_slice(&c.to_le_bytes());
+            let t = &p.tty.termios;
+            w32(&mut b, 52, t.iflag);
+            w32(&mut b, 56, t.oflag);
+            w32(&mut b, 60, t.cflag);
+            w32(&mut b, 64, t.lflag);
+            b[68] = t.line;
+            b[69..88].copy_from_slice(&t.cc);
+            w32(&mut b, 88, p.master.unwrap_or(u32::MAX));
+            let slaves: Vec<(u32, u64)> = p.slaves.iter().take(REC_SLAVES).map(|s| (*s, self.slots.get(s).map_or(0, |x| x.gen))).collect();
+            b[92..94].copy_from_slice(&(slaves.len() as u16).to_le_bytes());
+            for (i, (s, g)) in slaves.iter().enumerate() {
+                w32(&mut b, 96 + i * 8, *s);
+                w32(&mut b, 100 + i * 8, *g as u32);
+            }
+            out.insert(p.index, b);
+        }
+        out
+    }
+
+    /// A new instance takes the pairs back from their records `recs`; `live(slot)` says
+    /// whether the kernel still has object `slot` (the old instance's ends). A pair comes
+    /// back with the ends that are still open; one with none is dropped. Returns the slots
+    /// taken back (every other old slot is dead).
+    pub fn restore_pairs(&mut self, recs: &[&[u8]], live: &dyn Fn(u32) -> bool) -> Vec<u32> {
+        let mut taken = Vec::new();
+        for b in recs {
+            if b.len() < 96 || u32::from_le_bytes(b[0..4].try_into().unwrap()) != PAIR_MAGIC {
+                continue;
+            }
+            let r32 = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+            let r64 = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+            let index = r32(4);
+            if self.pairs.values().any(|p| p.index == index) {
+                continue;
+            }
+            let fl = b[20];
+            let master = Some(r32(88)).filter(|&s| s != u32::MAX && fl & 16 != 0 && live(s));
+            let n = (u16::from_le_bytes([b[92], b[93]]) as usize).min(REC_SLAVES);
+            let slaves: Vec<(u32, u64)> = (0..n).map(|i| (r32(96 + i * 8), r32(100 + i * 8) as u64)).filter(|(s, _)| live(*s)).collect();
+            if master.is_none() && slaves.is_empty() {
+                continue;
+            }
+            let mut tty = Tty::new();
+            tty.session = r64(32);
+            tty.fg_pgrp = r64(40);
+            if fl & 8 != 0 {
+                tty.winsize = Some((u16::from_le_bytes([b[48], b[49]]), u16::from_le_bytes([b[50], b[51]])));
+            }
+            tty.termios.iflag = r32(52);
+            tty.termios.oflag = r32(56);
+            tty.termios.cflag = r32(60);
+            tty.termios.lflag = r32(64);
+            tty.termios.line = b[68];
+            tty.termios.cc.copy_from_slice(&b[69..88]);
+            let id = self.next;
+            self.next += 1;
+            let hangups = r64(24);
+            self.pairs.insert(
+                id,
+                Pair {
+                    index,
+                    tty,
+                    to_master: VecDeque::new(),
+                    master,
+                    slaves: slaves.iter().map(|(s, _)| *s).collect(),
+                    slave_opened: fl & 4 != 0,
+                    locked: fl & 1 != 0,
+                    uid: r32(8),
+                    gid: r32(12),
+                    mode: r32(16),
+                    hangups,
+                    rm: VecDeque::new(),
+                    rs: VecDeque::new(),
+                    ws: VecDeque::new(),
+                    inst: fl & 2 != 0,
+                },
+            );
+            if let Some(m) = master {
+                self.live.insert(index, id);
+                self.slots.insert(m, Slot { pair: id, master: true, gen: 0 });
+                taken.push(m);
+            }
+            for (s, g) in slaves {
+                // (a slave opened before a hang-up stays dead: its count is kept)
+                let gen = if g == hangups as u32 as u64 { hangups } else { g };
+                self.slots.insert(s, Slot { pair: id, master: false, gen });
+                taken.push(s);
+            }
+        }
+        taken
+    }
+
+    /// Sets every pair's readiness words again (after [`Ttys::restore_pairs`]).
+    pub fn publish_all(&self, io: &mut dyn Io) {
+        for &id in self.pairs.keys() {
+            self.publish(id, false, false, io);
+        }
+    }
+}
+// wave13 FC end

@@ -52,6 +52,7 @@ mod mqueue;
 mod netlink;
 mod pidfd;
 mod pipe;
+mod fifo_rules; // wave13 FC
 mod restore; // wave9 GX3
 mod shmrec; // wave12 GV
 mod signalfd;

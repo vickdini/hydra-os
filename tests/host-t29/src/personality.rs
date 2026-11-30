@@ -49,5 +49,8 @@ pub mod fbsd_kq {
     }
     pub fn count_signal(_pid: u64, _sig: u32) {}
     pub fn on_exit(_pid: u64, _status: i32) {}
+    // wave13 FC: EVFILT_PROC NOTE_FORK/NOTE_EXEC hooks
+    pub fn on_fork(_parent: u64, _child: u64) {}
+    pub fn on_exec(_pid: u64) {}
     pub fn on_close(_fd: usize, _id: usize) {}
 }

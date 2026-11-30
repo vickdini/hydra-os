@@ -404,6 +404,11 @@ pub fn register_process(pid: u64, ppid: u64, tid: u64, inherit_from: Option<u64>
             fs_peer: 0,
         }),
     );
+    // wave13 GFC begin: EVFILT_PROC NOTE_FORK (one relaxed load while no kqueue watches)
+    if let Some(parent) = inherit_from {
+        crate::personality::fbsd_kq::on_fork(parent, pid);
+    }
+    // wave13 GFC end
 }
 
 /// Records that process `pid` shares process `peer`'s root and working directory.
@@ -551,15 +556,55 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
             crate::task::wait::wake_process_deferred(m);
         }
     }
-    // Orphans are adopted by "init" (pid 1); zombies of init are reaped at once
+    // Orphans are adopted by "init" (pid 1); zombies of init are reaped at once.
+    // wave13 GFC begin: ... unless a living ancestor is a reaper (Linux
+    // PR_SET_CHILD_SUBREAPER, FreeBSD PROC_REAP_ACQUIRE): the nearest one adopts them, gets
+    // SIGCHLD for a zombie among them and reaps them itself. The walk stops at the init of
+    // the dying process's PID namespace, which adopts them otherwise (as on Linux).
+    let ns_init = procs.get(&pid).and_then(|p| p.ns.pid_inits.last().copied()).filter(|&i| i != pid && procs.get(&i).is_some_and(|p| !p.zombie));
+    let reaper = {
+        let (mut at, mut found) = (ppid, ns_init.unwrap_or(1));
+        for _ in 0..256 {
+            if Some(at) == ns_init {
+                break;
+            }
+            match procs.get(&at) {
+                Some(p) if at > 1 => {
+                    if !p.zombie && crate::lx::proc::proc_attrs(at).subreaper {
+                        found = at;
+                        break;
+                    }
+                    if p.ppid == at {
+                        break;
+                    }
+                    at = p.ppid;
+                }
+                _ => break,
+            }
+        }
+        found
+    };
+    // (a reaper that ignores SIGCHLD or set SA_NOCLDWAIT gets no zombies: reaped at once,
+    // as the normal exit path does)
+    let reaper_autoreaps = reaper == 1
+        || procs.get(&reaper).is_none_or(|r| r.actions[SIGCHLD as usize].handler == SIG_IGN || r.actions[SIGCHLD as usize].flags & SA_NOCLDWAIT != 0);
+    // wave13 GFC end
     let orphans: Vec<u64> = procs.values().filter(|c| c.ppid == pid).map(|c| c.pid).collect();
     for c in orphans {
         let reap = procs.get(&c).map_or(false, |c| c.zombie);
-        if reap {
+        if reap && reaper_autoreaps {
             procs.remove(&c);
         } else if let Some(child) = procs.get_mut(&c) {
-            child.ppid = 1;
+            child.ppid = reaper;
             super::ident_changed();
+            // wave13 GFC: a zombie handed to a reaper is its to wait for
+            if reap {
+                if let Some(r) = procs.get_mut(&reaper) {
+                    r.pending |= bit(SIGCHLD);
+                }
+                crate::personality::fbsd_kq::count_signal(reaper, SIGCHLD);
+                crate::task::wait::wake_process_deferred(reaper);
+            }
         }
     }
     // SA_NOCLDWAIT: the parent gets SIGCHLD but no zombie (Linux's autoreap)
@@ -831,6 +876,7 @@ pub fn reset_handlers(pid: u64) {
 /// # Arguments
 /// * `pid` - Process ID undergoing execution reset.
 pub fn exec_reset(pid: u64) {
+    crate::personality::fbsd_kq::on_exec(pid); // wave13 GFC: EVFILT_PROC NOTE_EXEC
     super::misc::forget_process(pid);
     super::ptimer::forget_process(pid);
     super::sysv::forget_process(pid, false);
@@ -2103,6 +2149,40 @@ pub fn signal_pending() -> bool {
         None => false,
     }
 }
+
+// wave13 GFC begin
+/// Whether the calling thread has a pending, unblocked signal that delivery would act on (a
+/// handler, a stop, termination, a tracer). Pending signals delivery would only discard
+/// (`SIG_IGN`, or a default action of ignoring, as a child's `SIGCHLD` without a handler) are
+/// dropped here, as delivery would drop them. FreeBSD's `kevent` asks this before it ends a
+/// wait with `EINTR` (FreeBSD never makes an ignored signal pending).
+pub fn deliverable_pending() -> bool {
+    let (tid, pid) = current_ids();
+    if super::ptrace::is_traced(tid) {
+        return signal_pending();
+    }
+    let Some(mut procs) = PROCS.try_lock() else { return true };
+    let Some(p) = procs.get_mut(&pid) else { return false };
+    let (t_pending, t_mask) = p.threads.get(&tid).map_or((0, 0), |t| (t.pending, t.mask));
+    let live = (p.pending | t_pending) & !(t_mask & !UNBLOCKABLE);
+    let mut discard = 0u64;
+    for sig in 1..32u32 {
+        if live & bit(sig) != 0 {
+            let h = p.actions[sig as usize].handler;
+            if h == SIG_IGN || (h == SIG_DFL && default_ignored(sig)) {
+                discard |= bit(sig);
+            }
+        }
+    }
+    if discard != 0 {
+        p.pending &= !discard;
+        if let Some(t) = p.threads.get_mut(&tid) {
+            t.pending &= !discard;
+        }
+    }
+    live & !discard != 0
+}
+// wave13 GFC end
 
 // ----------------------------------------------------------------------
 // Delivery

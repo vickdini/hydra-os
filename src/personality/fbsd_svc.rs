@@ -238,6 +238,10 @@ pub fn fcntl(f: &SyscallFrame, a: [u64; 6]) -> Result<i64, i64> {
         let cloexec = (cmd >> 16) & 1 != 0;
         return Ok(linux_call(292, [fd, arg, if cloexec { 0o2000000 } else { 0 }, 0, 0, 0]));
     }
+    // wave13 GFC: F_KINFO, the descriptor's struct kinfo_file
+    if cmd == super::fbsd_fc::F_KINFO {
+        return Ok(super::fbsd_fc::f_kinfo(fd, arg));
+    }
     let Some(lcmd) = lock_cmd(cmd) else { return super::fbsd_calls::fcntl(fd, cmd, arg) };
     let fb: [u8; 32] = get(arg, 32)?.try_into().unwrap();
     let lf = flock_to_linux(&fb).ok_or(EINVAL)?;

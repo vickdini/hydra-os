@@ -278,8 +278,9 @@ pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
             ok(put(a[0], &tid.to_le_bytes()).map(|_| 0))
         }
         // --- paths and the AT_* flags ---
-        L_OPEN => Ret::of(lx(2, [a[0], x::open_flags(a[1]), a[2], 0, 0, 0])),
-        L_OPENAT => Ret::of(lx(257, [fd(a[0]), a[1], x::open_flags(a[2]), a[3], 0, 0])),
+        // (wave13 GFC: an O_EXEC open is marked, F_GETFL shows O_EXEC)
+        L_OPEN => Ret::of(super::fbsd_fc::after_open(lx(2, [a[0], x::open_flags(a[1]), a[2], 0, 0, 0]), a[1])),
+        L_OPENAT => Ret::of(super::fbsd_fc::after_open(lx(257, [fd(a[0]), a[1], x::open_flags(a[2]), a[3], 0, 0]), a[2])),
         L_FACCESSAT => Ret::of(faccessat(fd(a[0]), a[1], a[2], x::at_flags(a[3]))),
         L_EACCESS => Ret::of(faccessat(fd(x::at::FDCWD as u64), a[0], a[1], 0x200)),
         L_FCHMODAT => Ret::of(if a[3] & x::at::SYMLINK_NOFOLLOW != 0 { EOPNOTSUPP } else { lx(268, [fd(a[0]), a[1], a[2], 0, 0, 0]) }),
@@ -441,6 +442,8 @@ pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
         100..=119 => super::fbsd_ct::local_call(id, f, a),
         // wave13 GFG: shared memory for graphical programs
         240..=269 => super::fbsd_fg::local_call(id, f, a),
+        // wave13 GFC: Group FC's calls
+        210..=239 => super::fbsd_fc::local_call(id, f, a),
         // --- fixed answers ---
         L_ZERO => Ret::of(0),
         L_EPERM => Ret::of(EPERM),
@@ -633,7 +636,7 @@ pub(super) fn fcntl(fd: u64, cmd: u64, arg: u64) -> Result<i64, i64> {
         x::Fcntl::Linux { cmd: lc, setfl, getfl } => {
             let la = if setfl { x::open_flags(arg) & !x::lo::LARGEFILE } else { arg };
             let r = lx(72, [fd, lc, la, 0, 0, 0]);
-            Ok(if getfl && r >= 0 { x::open_flags_to_fbsd(r as u64) as i64 } else { r })
+            Ok(if getfl && r >= 0 { super::fbsd_fc::getfl_exec(fd, x::open_flags_to_fbsd(r as u64) as i64) } else { r }) // wave13 GFC
         }
         x::Fcntl::Dup2 { cloexec } => {
             if fd == arg {

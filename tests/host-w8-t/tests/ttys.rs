@@ -656,3 +656,74 @@ fn hang_up_flushes_typed_input_and_signals_the_leaders_own_group() {
     t2.open_slave(0, 30, true, 0, &who(1, 1, 1), &no_group, &mut io2).unwrap();
     assert_eq!(t2.read(30, 9, 50, Iov::one(0x1, 10), true, &mut io2), Ans::Now(EAGAIN), "nothing typed before the hang-up is left");
 }
+
+// ---------------------------------------------------------------- wave13 FC: restarts
+
+#[test]
+fn restart_keeps_pairs_settings_and_ends() {
+    let mut io = FakeIo::default();
+    let mut t = pair(&mut io);
+    let mem = FakeMem::with(0x100, &0u32.to_le_bytes());
+    t.ioctl(S, ldisc::TIOCSCTTY, 0, &who(70, 71, 70), &mem, &mut io).unwrap();
+    let recs = t.pair_records();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[&0].len(), PAIR_REC);
+    // the new instance: both ends still open
+    let mut n = Ttys::new();
+    let refs: Vec<&[u8]> = recs.values().map(|v| v.as_slice()).collect();
+    let mut taken = n.restore_pairs(&refs, &|s| s == M || s == S);
+    taken.sort();
+    assert_eq!(taken, vec![M, S]);
+    assert_eq!(n.index_of(S), Some(0));
+    assert_eq!(n.index_of(M), Some(0));
+    assert_eq!(n.ctty_of(70), Some((Some(0), 71)), "session and foreground group kept");
+    // the slave is still a terminal: it reads and writes through the pair
+    let mut io2 = FakeIo::default();
+    n.publish_all(&mut io2);
+    assert_eq!(io2.ready[&S] & POLLOUT, POLLOUT);
+    assert_eq!(wr(&mut n, M, 1, b"x\n", &mut io2), Ans::Now(2));
+    assert_eq!(rd(&mut n, S, 2, 10, &mut io2), Ans::Now(2));
+    // records are stable (nothing changed: nothing to write)
+    assert_eq!(n.pair_records()[&0][..96], recs[&0][..96]);
+}
+
+#[test]
+fn restart_drops_pairs_with_no_end_left_and_keeps_the_rest() {
+    let mut io = FakeIo::default();
+    let t = pair(&mut io);
+    let recs = t.pair_records();
+    let refs: Vec<&[u8]> = recs.values().map(|v| v.as_slice()).collect();
+    let mut n = Ttys::new();
+    assert!(n.restore_pairs(&refs, &|_| false).is_empty());
+    assert_eq!(n.pair_count(), 0);
+    // only the slave left (the master closed during the restart): kept, not live by number
+    let mut n = Ttys::new();
+    assert_eq!(n.restore_pairs(&refs, &|s| s == S), vec![S]);
+    assert_eq!(n.pair_count(), 1);
+    // garbage records are ignored
+    let mut n = Ttys::new();
+    let junk = [0u8; PAIR_REC];
+    assert!(n.restore_pairs(&[&junk[..]], &|_| true).is_empty());
+}
+
+#[test]
+fn unlock_for_freebsd() {
+    let mut io = FakeIo::default();
+    let mut t = Ttys::new();
+    let i = t.open_master(M, 1000, &mut io).unwrap();
+    assert_eq!(t.open_slave(i, S, true, 0, &who(1, 1, 1), &no_group, &mut io), Err(EIO), "Linux: locked until unlockpt");
+    t.unlock(i);
+    assert!(t.open_slave(i, S, true, 0, &who(1, 1, 1), &no_group, &mut io).is_ok());
+}
+
+#[test]
+fn fingerprint_moves_only_with_kept_state() {
+    let mut io = FakeIo::default();
+    let mut t = pair(&mut io);
+    let a = t.pair_fingerprint();
+    assert_eq!(wr(&mut t, M, 1, b"x", &mut io), Ans::Now(1));
+    assert_eq!(t.pair_fingerprint(), a, "bytes in flight are not kept");
+    let mem = FakeMem::with(0x100, &0u32.to_le_bytes());
+    t.ioctl(S, ldisc::TIOCSCTTY, 0, &who(70, 71, 70), &mem, &mut io).unwrap();
+    assert_ne!(t.pair_fingerprint(), a, "a new session is");
+}

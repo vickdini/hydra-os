@@ -280,6 +280,13 @@ const fn entries() -> [u32; TABLE_LEN] {
         i += 1;
     }
     // wave13 GFG end
+    // wave13 GFC begin: Group FC's rows (fbsd_fc.rs, handlers 210..=239)
+    let mut i = 0;
+    while i < super::fbsd_fc::ROWS.len() {
+        e[super::fbsd_fc::ROWS[i].0 as usize] = super::fbsd_fc::ROWS[i].1;
+        i += 1;
+    }
+    // wave13 GFC end
     e
 }
 

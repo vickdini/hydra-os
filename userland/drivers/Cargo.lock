@@ -133,6 +133,7 @@ name = "lx-proc"
 version = "0.1.0"
 dependencies = [
  "hydra-rt",
+ "spin",
 ]
 
 [[package]]

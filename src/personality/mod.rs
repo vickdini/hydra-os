@@ -55,6 +55,11 @@ pub mod fbsd_fg;
 pub mod fbsd_fg_xlat;
 // wave13 GFG end
 pub mod fbsd_thr;
+// wave13 GFC begin: Group FC's calls, kinfo_file
+pub mod fbsd_fc;
+pub mod fbsd_kinfo;
+pub mod fbsd_reap;
+// wave13 GFC end
 // wave12 GFS: the calls that go to the services (FK's fbsd_sysctl.rs/fbsd_tmp.rs moved there)
 pub mod fbsd_svc;
 pub mod fbsd_svc_xlat;

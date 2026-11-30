@@ -680,6 +680,9 @@ pub mod personality {
         }
         pub fn count_signal(_pid: u64, _sig: u32) {}
         pub fn on_exit(_pid: u64, _status: i32) {}
+        // wave13 FC: EVFILT_PROC NOTE_FORK/NOTE_EXEC hooks
+        pub fn on_fork(_parent: u64, _child: u64) {}
+        pub fn on_exec(_pid: u64) {}
     pub fn on_close(_fd: usize, _id: usize) {}
     }
     /// *stub* A frame builder of another personality.
@@ -735,6 +738,13 @@ pub mod lx {
         }
         /// *stub* wave10 G7b-1: lx-proc's prctl records (none on the host).
         pub fn attrs_on_exit(_tgid: u64) {}
+        /// *stub* wave13 FC: no subreapers on the host (orphans go to init).
+        pub struct ProcAttrs {
+            pub subreaper: bool,
+        }
+        pub fn proc_attrs(_tgid: u64) -> ProcAttrs {
+            ProcAttrs { subreaper: false }
+        }
         pub fn clear_approval(_tid: u64) {}
         pub fn attrs_on_fork(_parent_tid: u64, _parent: u64, _child: u64) {}
         pub fn attrs_on_exec(_tid: u64, _tgid: u64) {}

@@ -313,6 +313,18 @@ pub mod pkg;
 /// *stub* The forwarding to the ring-3 Linux server.
 pub mod lx {
     pub fn note(_kind: u64, _a: u64, _b: u64, _c: u64) {}
+    // wave13 FC begin: *stub* the calls on service objects kqueue's notices make (no
+    // services on the host: ENOSYS, kevent polls as before)
+    pub fn call_obj(_nr: u64, _args: [u64; 6], _dev: &alloc::sync::Arc<dyn crate::compat::linux::chardev::CharDevice>) -> i64 {
+        -38
+    }
+    pub fn call_obj_kbuf(_dev: &alloc::sync::Arc<dyn crate::compat::linux::chardev::CharDevice>, _write: bool, _data: &[u8], _out: &mut [u8]) -> i64 {
+        -38
+    }
+    pub fn call_plain(_nr: u64, _args: [u64; 6]) -> i64 {
+        -38
+    }
+    // wave13 FC end
     // wave10 G8-1 begin: the tracing calls' rule (real) and a *stub* of the kernel's half
     // (`src/lx/trace.rs`): the facts from the fakes (the caller's capabilities; the target
     // by `proc::tgid_of` and `extra::may_access`: Ok = same ids, ESRCH = gone, else another
@@ -350,6 +362,13 @@ pub mod lx {
     pub mod proc {
         pub fn take_approval(_tid: u64, _nr: u64) -> bool {
             false
+        }
+        /// *stub* wave13 FC: no subreapers on the host.
+        pub struct ProcAttrs {
+            pub subreaper: bool,
+        }
+        pub fn proc_attrs(_tgid: u64) -> ProcAttrs {
+            ProcAttrs { subreaper: false }
         }
     }
     // wave10 G8-2 begin: *stub* System V shared memory in lx-ipc (`src/lx/shm.rs`): never
@@ -437,6 +456,10 @@ pub mod lx {
                 0
             }
             pub fn tag(&self) -> u64 {
+                0
+            }
+            /// *stub* wave13 FC: the owning service.
+            pub fn svc(&self) -> u8 {
                 0
             }
         }

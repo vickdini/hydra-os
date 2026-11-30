@@ -26,6 +26,9 @@ const MAX: usize = i64::MAX as usize;
 struct Shared {
     pos: AtomicUsize,
     io: spin::Mutex<()>,
+    /// wave13 GFC: status flags `F_SETFL` set that the descriptor has no field for
+    /// (`O_NONBLOCK`, `O_ASYNC`): `/dev/null`'s `F_GETFL` shows them again.
+    status: core::sync::atomic::AtomicU32,
 }
 
 /// The shared offset of one open file description.
@@ -47,8 +50,20 @@ impl Default for FileCursor {
 impl FileCursor {
     /// A new description's offset, at `pos`.
     pub fn new(pos: usize) -> Self {
-        Self(Arc::new(Shared { pos: AtomicUsize::new(pos.min(MAX)), io: spin::Mutex::new(()) }))
+        Self(Arc::new(Shared { pos: AtomicUsize::new(pos.min(MAX)), io: spin::Mutex::new(()), status: core::sync::atomic::AtomicU32::new(0) }))
     }
+
+    // wave13 GFC begin
+    /// The status flags kept for `F_GETFL` (see `Shared::status`).
+    pub fn status(&self) -> u32 {
+        self.0.status.load(Ordering::Relaxed)
+    }
+
+    /// Sets the status flags kept for `F_GETFL`.
+    pub fn set_status(&self, v: u32) {
+        self.0.status.store(v, Ordering::Relaxed);
+    }
+    // wave13 GFC end
 
     /// The offset (without waiting for an I/O in progress).
     pub fn get(&self) -> usize {
