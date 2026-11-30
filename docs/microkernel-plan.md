@@ -349,7 +349,7 @@ About 19–24 agent-days.
 - lx-proc following magic links and vfs-server deciding bubblewrap mounts and Landlock, after which the kernel walk can go;
 - System Monitor's Applications view.
 
-After that, the diagnostics stick ([diagnostics-live-plan.md](diagnostics-live-plan.md)), the Wi-Fi driver and copy-to-RAM, then macOS.
+After that, the GPU driver (wave 14, decision 47), then the diagnostics stick ([diagnostics-live-plan.md](diagnostics-live-plan.md)), the Wi-Fi driver and copy-to-RAM, then macOS.
 
 **12-C as done (2026-11-29, 703791b, deployed; NUC stick w12c built):**
 - **CK:** keyboard lights over USB `SET_REPORT` and PS/2 `0xED`; Scroll Lock is a lock key, and syscall tracing moved to Ctrl+Scroll Lock; media keys (HID consumer page → E0 codes → `KEY_VOLUMEUP` etc.); vfs-server forgets a reused object number at every create (`fsreuse` fails on the base, passes after).
@@ -378,6 +378,19 @@ After that, the diagnostics stick ([diagnostics-live-plan.md](diagnostics-live-p
 | | **13-C** | kyua numbers again, the Linux budget (`lxbench`, KDE idle CPU), kill tests with FreeBSD GUI and Wine programs, the NUC stick; then your NUC run | 1–2 |
 
 About 35–47 agent-days (decisions 44 and 46 added the GPU-style path and VNET).
+
+### Wave 14: the GPU driver (approved 2026-11-30, decision 47)
+
+**The goal:** hardware-accelerated drawing for KWin, Firefox and Qt programs (Linux and FreeBSD), first in QEMU, then on the NUC's Intel HD 5000 (Haswell, Gen 7.5), whose user-space 3D driver (Mesa's `crocus`) is already in Ubuntu.
+
+| Step | Work | Agent-days |
+|---|---|---:|
+| 1 | **virtio-gpu** as a ring-3 driver service: 2D KMS (real modes, page flips without the full-screen copy), GEM-style buffers, a render node, and the 3D path through Mesa's `virgl` (virglrenderer on the host). Testable in automated VMs; whether WSL's QEMU can do the 3D part is checked first (2D works). KWin with OpenGL compositing and `linux-dmabuf`, which also finishes wave 13 FG's DRM path for FreeBSD programs | 8–12 |
+| 2 | **Intel Haswell display** (`i915`-compatible uAPI): modesetting for eDP/HDMI/DisplayPort, the NUC's monitor at its native mode, hot plug | 10–15 |
+| 3 | **Intel Haswell rendering:** GTT/PPGTT, contexts, `execbuffer2` command submission on the render and blitter rings, fences, interrupts, so `crocus` runs | 15–25 |
+| 4 | Power and clocks (RC6, frequency) | 3–5 |
+
+About 35–55 agent-days. Steps 2–4 need NUC runs by the user (QEMU has no Intel GPU); each NUC run gets a stick and a short checklist.
 
 ### Waves 5–9: the rest of the Linux layer (one-server plan, superseded after wave 5)
 
@@ -567,6 +580,7 @@ Also 2026-11-19: a seventh, bug-fixing group joins wave 6, and wave 6 starts rig
 44. **FreeBSD graphics: software rendering first, and the GPU-style path too** (2026-11-29): Mesa's llvmpipe over `wl_shm`, plus FreeBSD's Mesa through Hydra's DRM device with GBM and `linux-dmabuf` (CPU-drawn until a GPU driver exists).
 45. **FreeBSD's Wine: 64-bit Windows programs, 32-bit ones only through Wine's WoW64** (2026-11-29). No 32-bit FreeBSD user space.
 46. **Capsicum and jails really enforced, including VNET jails** (2026-11-29): capability mode and descriptor rights; jails on namespaces and ABAC, each VNET jail with its own network stack instance.
+47. **Wave 14 is the GPU driver** (2026-11-30): virtio-gpu first (testable in VMs, with virgl 3D), then Intel Haswell display, rendering and power for the NUC; before the diagnostics stick, Wi-Fi and copy-to-RAM.
 
 ### Still open, and when they are needed
 
