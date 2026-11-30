@@ -230,19 +230,38 @@ chmod 755 /usr/local/bin/freebsd
 # `env "WINEPREFIX=$HOME/.wine-freebsd" wine ...`: a `wine` on the Ubuntu side sends a
 # FreeBSD prefix to FreeBSD's Wine (through the launcher) and everything else to the Linux Wine
 # unchanged, so neither Wine ever opens the other's prefix.
-if [ -x /usr/bin/wine ] && { [ ! -e /usr/local/bin/wine ] || grep -q "wave13 GFW" /usr/local/bin/wine 2>/dev/null; }; then
-    cat > /usr/local/bin/wine <<'WINE_EOF'
+# The Linux Wine the dispatcher hands everything else to: what /usr/local/bin/wine pointed to
+# (Hydra's Wine is /opt/wine/bin/wine with a link there), the one recorded by an earlier run,
+# or /usr/bin/wine
+LW=""
+if [ -e /usr/local/bin/wine ] && grep -q "wave13 GFW" /usr/local/bin/wine 2>/dev/null; then
+    LW=$(sed -n 's/^LINUX_WINE=//p' /usr/local/bin/wine | head -1)
+elif [ -L /usr/local/bin/wine ]; then
+    LW=$(readlink -f /usr/local/bin/wine)
+elif [ ! -e /usr/local/bin/wine ] && [ -x /usr/bin/wine ]; then
+    LW=/usr/bin/wine
+fi
+case "$LW" in /*) ;; *) LW="" ;; esac
+if [ -n "$LW" ] && [ -x "$LW" ]; then
+    rm -f /usr/local/bin/wine.new
+    cat > /usr/local/bin/wine.new <<'WINE_EOF'
 #!/bin/sh
 # wave13 GFW (installed by Hydra's install-freebsd-root.sh): `wine` on the Ubuntu side. A
 # prefix of FreeBSD's Wine (WINEPREFIX ending in /.wine-freebsd: the menu entries FreeBSD's
 # Wine writes name it) goes to FreeBSD's Wine through the freebsd launcher; everything else
-# goes to the Linux Wine (/usr/bin/wine) as before.
+# goes to the Linux Wine (LINUX_WINE) as before.
+LINUX_WINE=@LINUX_WINE@
 case "${WINEPREFIX%/}" in
 */.wine-freebsd) exec /usr/local/bin/freebsd wine "$@" ;;
 esac
-exec /usr/bin/wine "$@"
+exec "$LINUX_WINE" "$@"
 WINE_EOF
-    chmod 755 /usr/local/bin/wine
+    sed -i "s#@LINUX_WINE@#$LW#" /usr/local/bin/wine.new
+    chmod 755 /usr/local/bin/wine.new
+    mv -f /usr/local/bin/wine.new /usr/local/bin/wine
+    echo "wine dispatcher: /usr/local/bin/wine (Linux Wine $LW)"
+else
+    echo "wine dispatcher: not installed (no Linux Wine found next to /usr/local/bin/wine)"
 fi
 if [ -d /usr/share/applications ]; then
     cat > /usr/share/applications/wine-freebsd.desktop <<'DESKTOP_EOF'
