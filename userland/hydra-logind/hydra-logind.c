@@ -2456,6 +2456,7 @@ int main(int argc, char **argv) {
         if (t - last_check >= 30) {
             last_check = t;
             drain_access_audit();
+            cg_prune(CG "/user.slice", 1, 0); /* wave13 GSA: scopes emptied since */
             for (int i = 0; i < MAX_SESSIONS; i++)
                 if (sessions[i].used && strcmp(sessions[i].klass, "user") == 0 && !session_allowed(&sessions[i])) {
                     logmsg("session %s of %s: outside its allowed hours, ending it", sessions[i].id, sessions[i].user);

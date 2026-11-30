@@ -484,6 +484,9 @@ static DBusMessage *start_transient(DBusMessage *m) {
                          "Failed to add PID %u to scope %s: %s", p, name, strerror(e));
         }
     }
+    /* (hydra-logind removes empty groups now and then: had it taken the new one before the
+     * move, it comes back here; the processes' group path is unchanged) */
+    mkdirs_rel(rel);
     int s = add_unit(name, desc, source, slice, rel, 1);
     if (s < 0)
         return error(m, DBUS_ERROR_LIMITS_EXCEEDED, "too many units");
