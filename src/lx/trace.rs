@@ -120,6 +120,10 @@ fn target_ex(id: u64, process: bool, me: u64, euid: u32, wait: bool, traceme: bo
     };
     let Some((tid, tgid, uid, gid, service, perm, eff)) = got else { return Ok(None) };
     let same = tgid == me;
+    // wave13 GFX (review): a process outside the caller's jail is not there
+    if !same && !procs(wait, |p| crate::personality::fbsd_jail::sees_in(p, me, tgid))? {
+        return Ok(None);
+    }
     let (within, same_ns, owned) = if same {
         (true, true, false)
     } else {
@@ -149,8 +153,10 @@ fn vm_target(pid: u64, me: u64, init: Option<u64>, wait: bool) -> Result<u64, Mi
         return Ok(me);
     }
     let sys = mech::pid_from_view(pid as u64, init);
-    if procs(wait, |p| p.get(&sys).map_or(true, |p| p.zombie))? {
-        return thread_tgid(sys).ok_or(Miss::Err(ESRCH));
+    let sys = if procs(wait, |p| p.get(&sys).map_or(true, |p| p.zombie))? { thread_tgid(sys).ok_or(Miss::Err(ESRCH))? } else { sys };
+    // wave13 GFX (review): not outside the caller's jail
+    if !procs(wait, |p| crate::personality::fbsd_jail::sees_in(p, me, sys))? {
+        return Err(Miss::Err(ESRCH));
     }
     Ok(sys)
 }

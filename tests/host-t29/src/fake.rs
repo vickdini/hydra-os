@@ -567,6 +567,10 @@ impl Default for FdTable {
 }
 
 impl FdTable {
+    /// *stub* wave13 GFX: Capsicum's capability mode (never on the host).
+    pub fn cap_mode(&self) -> bool {
+        false
+    }
     /// A copy for a new process (`fork`, `unshare(CLONE_FILES)`, `execve`).
     pub fn fork_copy(&self) -> FdTable {
         self.clone()

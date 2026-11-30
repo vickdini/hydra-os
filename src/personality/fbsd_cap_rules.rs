@@ -176,7 +176,7 @@ pub const ECAPMODE: i64 = -(512 + 94);
 const EINVAL: i64 = -22;
 
 /// A rights set (`cap_rights_t` version 0: two words with their index bits).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Rights(pub [u64; 2]);
 
 /// The right bits of a word (without the version and index bits).
@@ -351,9 +351,10 @@ pub const AT_EMPTY_PATH: u64 = 0x4000;
 pub const AT_SYMLINK_NOFOLLOW: u64 = 0x200;
 
 /// Whether a lookup follows a final symbolic link.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Follow {
     /// Always (`open` without `O_NOFOLLOW` style calls with no flag).
+    #[default]
     Always,
     /// Never (`unlinkat`, `mkdirat`, `readlinkat`, ...).
     Never,
@@ -365,7 +366,7 @@ pub enum Follow {
 
 /// A path lookup a call makes: the directory descriptor's argument, the path's argument,
 /// and whether a final symbolic link is followed.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Lookup {
     /// Argument holding the directory descriptor.
     pub dirfd: usize,
@@ -377,14 +378,58 @@ pub struct Lookup {
     pub empty_ok: Option<usize>,
 }
 
-/// What one call needs: up to two descriptors with their rights, up to two lookups.
+/// A few items without a heap allocation (review: the gate runs on every FreeBSD call once
+/// Capsicum is in use).
+#[derive(Clone, Copy, Debug)]
+pub struct Few<T: Copy + Default, const N: usize> {
+    items: [T; N],
+    len: usize,
+}
+
+impl<T: Copy + Default, const N: usize> Default for Few<T, N> {
+    fn default() -> Self {
+        Few { items: [T::default(); N], len: 0 }
+    }
+}
+
+impl<T: Copy + Default, const N: usize> Few<T, N> {
+    /// Adds `t` (dropped when full: no call takes more).
+    pub fn push(&mut self, t: T) {
+        if self.len < N {
+            self.items[self.len] = t;
+            self.len += 1;
+        }
+    }
+}
+
+impl<T: Copy + Default, const N: usize> core::ops::Deref for Few<T, N> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.items[..self.len]
+    }
+}
+
+impl<T: Copy + Default + PartialEq, const N: usize> PartialEq for Few<T, N> {
+    fn eq(&self, o: &Self) -> bool {
+        **self == **o
+    }
+}
+impl<T: Copy + Default + Eq, const N: usize> Eq for Few<T, N> {}
+
+impl<T: Copy + Default + PartialEq, const N: usize> PartialEq<Vec<T>> for Few<T, N> {
+    fn eq(&self, o: &Vec<T>) -> bool {
+        **self == o[..]
+    }
+}
+
+/// What one call needs: up to four descriptors with their rights, up to two lookups.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct Need {
     /// (argument, rights) for each descriptor the call uses (a lookup's directory
     /// descriptor is listed here too, with the lookup's rights).
-    pub fds: Vec<(usize, Rights)>,
+    pub fds: Few<(usize, Rights), 4>,
     /// The lookups below a directory descriptor.
-    pub lookups: Vec<Lookup>,
+    pub lookups: Few<Lookup, 2>,
     /// `fcntl`'s command needs this `CAP_FCNTL_*` bit too.
     pub fcntl_bit: u32,
     /// `ioctl`: the command (checked against the ioctl list).
@@ -676,6 +721,24 @@ pub fn beneath_lexical(path: &[u8]) -> Result<(), i64> {
         }
     }
     Ok(())
+}
+
+/// The descriptor a path names when it reopens one of the caller's descriptors
+/// (`/dev/fd/N`, `/proc/self/fd/N`, `/proc/thread-self/fd/N`, `/proc/<own pid>/fd/N`): the
+/// reopened descriptor keeps that one's limits (review; FreeBSD's `dupfdopen` copies them).
+pub fn reopened_fd(path: &[u8], own_pid: u64) -> Option<usize> {
+    let p = core::str::from_utf8(path).ok()?;
+    let rest = p.strip_prefix("/dev/fd/").or_else(|| {
+        let r = p.strip_prefix("/proc/")?;
+        let (who, r) = r.split_once('/')?;
+        let mine = who == "self" || who == "thread-self" || who.parse::<u64>().ok() == Some(own_pid) || (who == "curproc");
+        if mine { r.strip_prefix("fd/") } else { None }
+    })?;
+    let n = rest.trim_end_matches('/');
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) || n.len() > 9 {
+        return None;
+    }
+    n.parse().ok()
 }
 
 /// Calls whose new descriptor takes the rights of a descriptor argument (FreeBSD:

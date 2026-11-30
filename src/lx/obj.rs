@@ -500,7 +500,8 @@ pub(super) fn offline(x: &Host) {
     drop(pins);
     // Descriptors in flight in the service's sockets (Group 13)
     let kept = core::mem::take(&mut *x.objs.kept.lock());
-    for (_, d) in kept {
+    for (token, d) in kept {
+        crate::personality::fbsd_cap::on_drop(token); // wave13 GFX: its rights in flight too
         release_kept(d);
     }
     // (wave10 G10-C: the bpf device programs are not dropped with lx-sec's objects: the

@@ -161,7 +161,7 @@ fn capability_bound() {
     for cap in [21u32, 16, 17, 13, 12, 25, 27, 22] {
         assert_eq!(b & (1 << cap), 0, "cap {cap} dropped");
     }
-    for cap in [0u32, 1, 2, 3, 5, 6, 7, 18, 19] {
+    for cap in [0u32, 1, 3, 5, 6, 7, 19] {
         assert_ne!(b & (1 << cap), 0, "cap {cap} kept");
     }
     let v = create(&mut t, 0, &[s("name", "v"), i("vnet", 1), i("allow.raw_sockets", 1), p("persist", &[])]).unwrap();

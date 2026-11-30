@@ -3383,7 +3383,8 @@ pub const MSG_NETS_ROUTES: u32 = 0x9041;
 /// Bytes per [`MSG_NETS_ROUTES`] record.
 pub const NETS_ROUTE_RECORD: usize = 16;
 /// A pair of links `[ns, kind | peer ns << 32, offset of two 16-byte names (empty: chosen),
-/// 0]` -> `[0, index of the end in ns, index of the peer]`.
+/// index (0: the next; else this one and the next, for a replay)]` -> `[0, index of the end
+/// in ns, index of the peer]`.
 pub const MSG_NETS_LINK_ADD: u32 = 0x9042;
 /// Changes a link `[ns, index, op, value]`: op 1 up (value 1) or down, 2 move to namespace
 /// `value`, 3 rename (16-byte name at data offset `value`), 4 MTU.
@@ -3394,8 +3395,14 @@ pub const MSG_NETS_LINK_DEL: u32 = 0x9044;
 pub const MSG_NETS_ADDR: u32 = 0x9045;
 /// A route `[ns, dst | prefix << 32, gateway, 1 add / 0 delete | link index << 32]`.
 pub const MSG_NETS_ROUTE: u32 = 0x9046;
-/// Namespace `[ns]` is gone: its links go back to the first one.
+/// Namespace `[ns]` is gone: its stack goes, its links go back to the first one.
 pub const MSG_NETS_NS_GONE: u32 = 0x9047;
+/// Note to lx-net: network namespace `a` has no process left and no jail holds it (lx-net
+/// sends [`MSG_NETS_NS_GONE`]).
+pub const LX_NOTE_NETNS: u64 = 14;
+/// Most network stacks net-server keeps (namespace 0 included): a new namespace beyond them
+/// gets `ENOBUFS` on its first socket.
+pub const NETS_MAX_STACKS: usize = 256;
 /// Link kinds: the loopback, the card, an `epair` end, a `veth` end.
 pub const NETS_LINK_LO: u32 = 0;
 /// See [`NETS_LINK_LO`].

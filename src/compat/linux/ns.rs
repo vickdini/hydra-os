@@ -156,10 +156,8 @@ pub struct Ns {
     pub uts: u64,
     /// Cgroup namespace.
     pub cgroup: u64,
-    // wave13 GFX begin: not namespaces, but inherited the same way (every child, kept by
-    // execve, never left): FreeBSD's Capsicum capability mode and the jail the process is in
-    /// Capsicum capability mode (`cap_enter`).
-    pub cap_mode: bool,
+    // wave13 GFX begin: not a namespace, but inherited the same way (every child, kept by
+    // execve, never left): the FreeBSD jail the process is in
     /// The jail (`crate::personality::fbsd_jail`; 0: none, the host).
     pub jail: u32,
     // wave13 GFX end
@@ -406,11 +404,15 @@ pub fn sys_unshare(flags: u64) -> i64 {
     };
     let mine = current_ns();
     let old_mnt = mine.mnt;
+    let old_net = mine.net; // wave13 GFX
     let mut plan = plan_new(&mine, ns_flags, true);
     if let Some(u) = user.clone() {
         plan.insert(0, NsChange::User(Some(u)));
     }
     let new_mnt = mech::ns_set(pid, &plan).map_or(0, |ids| ids.mnt);
+    if ns_flags & CLONE_NEWNET != 0 {
+        net_maybe_gone(old_net); // wave13 GFX
+    }
     // wave7 G7-3: vfs-server copies the table; the old namespace may be empty now (both
     // posted with the process table held: ordered with every other namespace note)
     if ns_flags & CLONE_NEWNS != 0 {
@@ -522,6 +524,27 @@ pub fn net_isolated() -> bool {
 /// net-server answers its sockets from.
 pub fn net_id() -> u64 {
     current_ns().net
+}
+
+/// wave13 GFX (review): network namespace `ns` lost a process (exit, `unshare`, `setns`) or
+/// its jail: with no live process in it and no jail holding it, lx-net is told (it has
+/// net-server drop the namespace's stack and give its links back to the first namespace).
+pub fn net_maybe_gone(ns: u64) {
+    if ns == 0 {
+        return;
+    }
+    let empty = !super::proc::PROCS.lock().values().any(|p| !p.zombie && p.ns.net == ns);
+    if empty && !crate::personality::fbsd_jail::holds_net(ns) {
+        note_netns_gone(ns);
+    }
+}
+
+/// Tells lx-net that network namespace `ns` is gone.
+pub fn note_netns_gone(ns: u64) {
+    let h = crate::lx::svc::host_of(crate::ipc::protocol::LXS_NET);
+    if h != 0 {
+        crate::lx::note_to(h, crate::ipc::protocol::LX_NOTE_NETNS, ns, 0, 0);
+    }
 }
 
 /// Whether `rest` (a path after `/proc/`) is one of the namespace files of a process:

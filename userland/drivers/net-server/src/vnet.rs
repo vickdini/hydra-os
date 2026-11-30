@@ -30,6 +30,9 @@ const ESRCH: i64 = -3;
 pub const FIRST_INDEX: u32 = 10;
 /// Most links.
 pub const MAX_LINKS: usize = 256;
+/// Most link ends in one namespace other than the first (review: one namespace, or one
+/// jail, cannot take every link).
+pub const MAX_LINKS_PER_NS: usize = 32;
 /// Interface name length (`IFNAMSIZ`, NUL included).
 pub const IFNAMSIZ: usize = 16;
 
@@ -124,12 +127,27 @@ impl Net {
 
     /// Makes a pair: end A in namespace `ns_a` named `name_a`, end B in `ns_b` named
     /// `name_b` (empty names: `epairNa`/`epairNb`, `vethN`/`vethN+1`). Returns both indexes.
+    #[allow(dead_code)] // (the host tests; net-server uses add_pair_at)
     pub fn add_pair(&mut self, kind: u32, ns_a: u32, name_a: &str, ns_b: u32, name_b: &str) -> Result<(u32, u32), i64> {
+        self.add_pair_at(kind, ns_a, name_a, ns_b, name_b, 0)
+    }
+
+    /// [`Net::add_pair`] with the indexes `at` and `at + 1` (0: the next ones): lx-net's
+    /// journal makes the same links again after a restart.
+    pub fn add_pair_at(&mut self, kind: u32, ns_a: u32, name_a: &str, ns_b: u32, name_b: &str, at: u32) -> Result<(u32, u32), i64> {
+        if at != 0 && (at < FIRST_INDEX || self.links.contains_key(&at) || self.links.contains_key(&(at + 1))) {
+            return Err(EEXIST);
+        }
         if kind != KIND_EPAIR && kind != KIND_VETH {
             return Err(EINVAL);
         }
         if self.links.len() + 2 > MAX_LINKS {
             return Err(-105); // ENOBUFS
+        }
+        let ends = |ns: u32| self.links.values().filter(|l| l.ns == ns).count();
+        let need_a = if ns_a == ns_b { 2 } else { 1 };
+        if (ns_a != 0 && ends(ns_a) + need_a > MAX_LINKS_PER_NS) || (ns_b != 0 && ns_b != ns_a && ends(ns_b) + 1 > MAX_LINKS_PER_NS) {
+            return Err(-105);
         }
         let (na, nb) = match (name_a.is_empty(), name_b.is_empty(), kind) {
             (true, true, KIND_EPAIR) => {
@@ -154,9 +172,9 @@ impl Net {
         if self.name_taken(ns_a, &na) || self.name_taken(ns_b, &nb) || (ns_a == ns_b && na == nb) {
             return Err(EEXIST);
         }
-        let ia = self.next_index;
+        let ia = if at != 0 { at } else { self.next_index };
         let ib = ia + 1;
-        self.next_index += 2;
+        self.next_index = self.next_index.max(ia + 2);
         let mac = |i: u32| [0x02, 0x48, 0x59, (i >> 16) as u8, (i >> 8) as u8, i as u8];
         let link = |index: u32, name: String, ns: u32, peer: u32| Link { index, name, ns, peer, kind, up: false, mac: mac(index), addrs: Vec::new(), mtu: 1500, rx: (0, 0), tx: (0, 0) };
         self.links.insert(ia, link(ia, na, ns_a, ib));
@@ -196,6 +214,9 @@ impl Net {
         }
         if self.name_taken(to, &name) {
             return Err(EEXIST);
+        }
+        if to != 0 && self.links.values().filter(|l| l.ns == to).count() >= MAX_LINKS_PER_NS {
+            return Err(-105);
         }
         let l = self.links.get_mut(&index).unwrap();
         l.ns = to;

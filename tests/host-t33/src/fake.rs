@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 thread_local! {
     /// wave13 GFX: `extra::uts_set` calls (namespace id, host name).
+    pub static NETNS_GONE: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     pub static UTS_SET: RefCell<Vec<(u64, alloc::string::String)>> = const { RefCell::new(Vec::new()) };
     /// Effective capability bits of the "current task". `None` = no task.
     pub static CAPS: Cell<Option<u64>> = const { Cell::new(Some(0)) };
@@ -825,6 +826,10 @@ pub mod linux_stubs {
             crate::fake::POSTED.with_borrow_mut(|v| v.push((pid, sig, 0, 0, 0, 0)));
             process_exists(pid)
         }
+        /// *stub* wave13 GFX: one thread per process on the host.
+        pub fn thread_ids_of(pid: u64) -> Vec<u64> {
+            alloc::vec![pid]
+        }
         pub fn post_process(pid: u64, sig: u32) -> bool {
             SIGNALS.with_borrow_mut(|v| v.push((pid, sig, false)));
             true
@@ -921,6 +926,10 @@ pub mod linux_stubs {
 
     /// *stub* Namespaces.
     pub mod ns {
+        /// *stub* wave13 GFX: namespaces gone (recorded).
+        pub fn net_maybe_gone(ns: u64) {
+            crate::fake::NETNS_GONE.with_borrow_mut(|v| v.push(ns));
+        }
         pub fn pid_from_caller(id: u64) -> u64 {
             id
         }

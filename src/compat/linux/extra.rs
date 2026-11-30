@@ -913,7 +913,7 @@ fn sched_target(pid: u64) -> Result<u64, i64> {
         return Ok(super::proc::current_ids().0);
     }
     let tid = super::ns::pid_from_caller(pid as u64);
-    if with_thread(tid, |_| ()).is_none() {
+    if with_thread(tid, |_| ()).is_none() || !crate::personality::fbsd_jail::sees_id(tid) {
         return Err(ESRCH);
     }
     Ok(tid)

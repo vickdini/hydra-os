@@ -100,7 +100,8 @@ fn bits(w: u64) -> u64 {
 pub fn gone() {
     GEN.fetch_add(1, Ordering::AcqRel);
     TAIL.store(0, Ordering::Release);
-    // wave13 GFX: the next net-server gets the virtual links back
+    // wave13 GFX: the next net-server gets the virtual links back (from the start)
+    JOURNAL.lock().pos = 0;
     REPLAY.store(true, Ordering::Release);
 }
 
@@ -108,65 +109,86 @@ pub fn gone() {
 // net-server, which keeps no state across a restart; every change made through here is kept in
 // a journal and sent again, in order, to the next instance (the same order makes the same
 // interface indexes and names). Sockets do not come back: programs make new ones.
-/// One change: the request and the name data it carried (names in the data area).
-struct Entry {
-    label: u32,
-    args: [u64; 4],
-    /// Bytes for the data area, and the argument their offset goes in.
-    data: Option<(Vec<u8>, usize)>,
-}
+#[path = "netjournal.rs"]
+pub mod netjournal;
+use netjournal::{Entry, Journal};
 
-static JOURNAL: spin::Mutex<Vec<Entry>> = spin::Mutex::new(Vec::new());
+static JOURNAL: spin::Mutex<Journal> = spin::Mutex::new(Journal { entries: Vec::new(), pos: 0 });
 static REPLAY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// Most changes kept.
-const JOURNAL_MAX: usize = 4096;
+/// Held through a replay: the other threads wait for it instead of going ahead.
+static REPLAYING: spin::Mutex<()> = spin::Mutex::new(());
 
-/// Sends change `label` and keeps it when net-server took it.
-fn change(label: u32, mut args: [u64; 4], data: Option<(&[u8], usize)>) -> Result<[u64; 4], i64> {
-    replay_if_due();
-    let r = match data {
+/// Sends one journal entry (its names put in the data area).
+fn send_entry(e: &Entry) -> Result<[u64; 4], i64> {
+    let mut args = e.args;
+    match &e.data {
         Some((d, at)) => {
             let reg = Region::take();
             reg.bytes()[..d.len()].copy_from_slice(d);
-            args[at] = reg.off();
-            request(label, args)
+            args[*at] = reg.off();
+            request(e.label, args)
         }
-        None => request(label, args),
-    };
-    if r.is_ok() {
-        let mut j = JOURNAL.lock();
-        if j.len() < JOURNAL_MAX {
-            j.push(Entry { label, args, data: data.map(|(d, at)| (d.to_vec(), at)) });
+        None => request(e.label, args),
+    }
+}
+
+/// Sends change `label` and keeps it when net-server took it (refused with `ENOBUFS` when the
+/// journal is full: a change it could not give back after a restart is not made).
+fn change(label: u32, args: [u64; 4], data: Option<(&[u8], usize)>) -> Result<[u64; 4], i64> {
+    replay_if_due();
+    if !JOURNAL.lock().has_room() {
+        hydra_rt::println!("[lx-net] the virtual network journal is full: change refused");
+        return Err(-105);
+    }
+    let e = Entry { label, args, data: data.map(|(d, at)| (d.to_vec(), at)) };
+    let r = send_entry(&e);
+    if let Ok(w) = r {
+        let mut e = e;
+        if label == MSG_NETS_LINK_ADD {
+            // the pair's index (a replay makes the same one) and names
+            e.args[3] = w[1];
+            let (na, nb) = (name_of(e.args[0] as u32, w[1] as u32), name_of((e.args[1] >> 32) as u32, w[2] as u32));
+            let mut names = alloc::vec![0u8; 32];
+            names[..na.len().min(15)].copy_from_slice(&na.as_bytes()[..na.len().min(15)]);
+            names[16..16 + nb.len().min(15)].copy_from_slice(&nb.as_bytes()[..nb.len().min(15)]);
+            e.data = Some((names, 2));
         }
+        JOURNAL.lock().push(e);
     }
     r
 }
 
-/// After a net-server restart, once the new one answers: the journal again.
+/// The name of link `index` in namespace `ns` (empty if not found).
+fn name_of(ns: u32, index: u32) -> alloc::string::String {
+    iflist(ns).into_iter().find(|i| i.index == index).map(|i| i.name).unwrap_or_default()
+}
+
+/// Network namespace `ns` is gone (the kernel's `LX_NOTE_NETNS`): net-server drops its stack.
+pub fn ns_gone(ns: u32) {
+    let e = Entry { label: MSG_NETS_NS_GONE, args: [ns as u64, 0, 0, 0], data: None };
+    let _ = send_entry(&e);
+    JOURNAL.lock().push(e);
+}
+
+/// After a net-server restart, once the new one answers: the journal again, from where a
+/// broken-off replay stopped; other threads wait for it.
 fn replay_if_due() {
     if !REPLAY.load(Ordering::Acquire) || status(NETS_ST_MAGIC) != NETS_MAGIC {
         return;
     }
-    if REPLAY.swap(false, Ordering::AcqRel) {
-        let j = JOURNAL.lock();
-        let mut down = false;
-        for e in j.iter() {
-            let mut args = e.args;
-            let r = match &e.data {
-                Some((d, at)) => {
-                    let reg = Region::take();
-                    reg.bytes()[..d.len()].copy_from_slice(d);
-                    args[*at] = reg.off();
-                    request(e.label, args)
-                }
-                None => request(e.label, args),
-            };
-            down |= r == Err(ENETDOWN);
-        }
-        if down {
-            REPLAY.store(true, Ordering::Release);
-        } else if !j.is_empty() {
-            hydra_rt::println!("[lx-net] net-server restarted: {} virtual network changes sent again", j.len());
+    let _g = REPLAYING.lock();
+    if !REPLAY.load(Ordering::Acquire) {
+        return; // (another thread did it meanwhile)
+    }
+    let mut j = JOURNAL.lock();
+    let done = j.replay(|e| match send_entry(e) {
+        Err(ENETDOWN) => Err(true),
+        _ => Ok(()),
+    });
+    if done {
+        REPLAY.store(false, Ordering::Release);
+        if !j.entries.is_empty() {
+            hydra_rt::println!("[lx-net] net-server restarted: {} virtual network changes sent again", j.entries.len());
         }
     }
 }

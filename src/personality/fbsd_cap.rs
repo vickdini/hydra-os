@@ -31,6 +31,8 @@ use crate::arch::syscall::SyscallFrame;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 const EBADF: i64 = -9;
+const ENOENT: i64 = -2;
+const ENOTDIR: i64 = -20;
 const EINVAL: i64 = -22;
 const EFAULT: i64 = -14;
 const EXDEV: i64 = -18;
@@ -77,10 +79,10 @@ pub const ROWS: [(u16, u32); 11] = [
     (601, super::local(L_PDWAIT, 0)),
 ];
 
-/// Whether the calling process is in capability mode.
+/// Whether the calling process is in capability mode (its descriptor table's flag: shared
+/// by its threads, copied by `fork`, kept by `execve`).
 pub fn in_capmode() -> bool {
-    let (_, pid) = crate::compat::linux::proc::current_ids();
-    crate::compat::linux::proc::PROCS.lock().get(&pid).is_some_and(|p| p.ns.cap_mode)
+    crate::task::with_current_fds_mut(|fds| fds.cap_mode())
 }
 
 /// Runs `f` on descriptor `fd`'s Capsicum entry (all rights when it has none), stores the
@@ -132,10 +134,7 @@ fn put(addr: u64, b: &[u8]) -> i64 {
 pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
     Ret::of(match id {
         L_CAP_ENTER => {
-            let (_, pid) = crate::compat::linux::proc::current_ids();
-            if let Some(p) = crate::compat::linux::proc::PROCS.lock().get_mut(&pid) {
-                p.ns.cap_mode = true;
-            }
+            crate::task::with_current_fds_mut(|fds| fds.set_cap_mode());
             ACTIVE.store(true, Ordering::Relaxed);
             0
         }
@@ -273,10 +272,24 @@ fn user_path(p: u64) -> Option<alloc::vec::Vec<u8>> {
     crate::compat::linux::vfs::user_cstr(p).ok()
 }
 
+/// What the gate saw under the descriptor table's lock.
+#[derive(Default)]
+struct Seen {
+    /// Lookups that are strict-relative.
+    strict: [bool; 2],
+    /// A path naming one of the caller's limited descriptors (`/dev/fd/N`): `(N, its rights)`.
+    reopen: Option<(usize, Rights)>,
+}
+
 /// The capability-mode and rights check of FreeBSD call `nr` with arguments `a`, before it
 /// runs ([`ACTIVE`] is set). `Err` with `ENOTCAPABLE` or `ECAPMODE` refuses it.
 pub fn gate(nr: u64, a: &[u64; 6], frame: &SyscallFrame) -> Result<Passed, i64> {
-    let capmode = in_capmode();
+    // (review: capability mode is the descriptor table's flag: no process-table lock; a
+    // table with no limit and no capability mode costs this one look)
+    let (capmode, limited) = crate::task::with_current_fds_mut(|fds| (fds.cap_mode(), fds.caps_used()));
+    if !capmode && !limited {
+        return Ok(Passed::default());
+    }
     if capmode {
         if !r::cap_enabled(nr) {
             return Err(ECAPMODE);
@@ -284,17 +297,33 @@ pub fn gate(nr: u64, a: &[u64; 6], frame: &SyscallFrame) -> Result<Passed, i64> 
         let own = if nr == 37 { super::linux_call(39, [0; 6]) as u64 } else { 0 };
         r::capmode_rule(nr, a, own)?;
     }
-    let need = r::need(nr, a);
-    if need.fds.is_empty() {
+    let mut need = r::need(nr, a);
+    // sendmsg with an address (msghdr.msg_name): refused in capability mode, CAP_CONNECT
+    // otherwise (review)
+    if nr == 28 {
+        let named = crate::compat::linux::vfs::copy_in(a[1], 8).is_ok_and(|b| u64::from_le_bytes(b[..8].try_into().unwrap()) != 0);
+        if named {
+            if capmode {
+                return Err(ECAPMODE);
+            }
+            need = r::Need::default();
+            need.fds.push((0, Rights::of(r::CAP_WRITE | r::CAP_CONNECT, 0)));
+        }
+    }
+    // open/openat of /dev/fd/N or /proc/self/fd/N: the reopened descriptor keeps N's limits
+    let reopen_path = match nr {
+        5 => Some((a[0], a[1])),
+        499 => Some((a[1], a[2])),
+        _ => None,
+    }
+    .and_then(|(p, fl)| user_path(p).map(|p| (p, fl)))
+    .and_then(|(p, fl)| r::reopened_fd(&p, crate::compat::linux::proc::current_ids().1).map(|n| (n, fl)));
+    if need.fds.is_empty() && reopen_path.is_none() {
         return Ok(Passed::default());
     }
-    // The rights of each descriptor the call takes, and which lookups are strict-relative
-    let mut strict = [false; 2];
-    let checked: Result<(), i64> = crate::task::with_current_fds_mut(|fds| {
-        if !fds.caps_used() && !capmode {
-            return Ok(());
-        }
-        for (arg, want) in &need.fds {
+    let seen: Result<Seen, i64> = crate::task::with_current_fds_mut(|fds| {
+        let mut seen = Seen::default();
+        for (arg, want) in need.fds.iter() {
             let fd = a[*arg] as i32;
             if fd < 0 {
                 continue; // AT_FDCWD (a lookup, below) or an error of the call's own
@@ -314,14 +343,26 @@ pub fn gate(nr: u64, a: &[u64; 6], frame: &SyscallFrame) -> Result<Passed, i64> 
         }
         for (i, l) in need.lookups.iter().enumerate().take(2) {
             let fd = a[l.dirfd] as i32;
-            strict[i] = capmode || (fd >= 0 && fds.cap_get(fd as usize).is_some());
+            seen.strict[i] = capmode || (fd >= 0 && fds.cap_get(fd as usize).is_some());
         }
-        Ok(())
+        if let Some((n, _)) = reopen_path {
+            seen.reopen = fds.cap_get(n).map(|e| (n, e.rights));
+        }
+        Ok(seen)
     });
-    checked?;
+    let seen = seen?;
     let mut passed = Passed::default();
+    if let (Some((n, rights)), Some((_, flags))) = (seen.reopen, reopen_path) {
+        // (the open asks no more than the descriptor has; CAP_LOOKUP is the path's, not N's)
+        let mut want = r::open_rights(flags);
+        want.0[0] &= !(r::CAP_LOOKUP & 0x01FF_FFFF_FFFF_FFFF);
+        if !rights.contains(&want) {
+            return Err(ENOTCAPABLE);
+        }
+        passed.inherit = Some(n);
+    }
     for (i, l) in need.lookups.iter().enumerate().take(2) {
-        if !strict[i] {
+        if !seen.strict[i] {
             continue;
         }
         let dirfd = a[l.dirfd] as i32;
@@ -334,9 +375,12 @@ pub fn gate(nr: u64, a: &[u64; 6], frame: &SyscallFrame) -> Result<Passed, i64> 
         }
         r::beneath_lexical(&path)?;
         let p = alloc::string::String::from_utf8_lossy(&path);
+        // (review: fail closed: only a missing last part or a non-directory lets the call go
+        // on to give its own error; an escape is ENOTCAPABLE, anything else the walk's error)
         match crate::compat::linux::recent::beneath_ok(frame, dirfd as i64 as u64, &p, r::follows(l, a)) {
+            Ok(()) | Err(ENOENT) | Err(ENOTDIR) => {}
             Err(EXDEV) => return Err(ENOTCAPABLE),
-            _ => {}
+            Err(e) => return Err(e),
         }
         if r::inherits_from(nr) == Some(l.dirfd) {
             passed.inherit = Some(dirfd as usize);
@@ -349,10 +393,10 @@ pub fn gate(nr: u64, a: &[u64; 6], frame: &SyscallFrame) -> Result<Passed, i64> 
 }
 
 /// After FreeBSD call `nr` succeeded with result `ret`: a new descriptor takes the rights
-/// of the one it came from (`accept`, a strict-relative `openat`).
-pub fn after(nr: u64, p: Passed, ret: i64) {
+/// of the one it came from (`accept`, a strict-relative `openat`, a reopened `/dev/fd/N`).
+pub fn after(_nr: u64, p: Passed, ret: i64) {
     let Some(from) = p.inherit else { return };
-    if ret < 0 || r::inherits_from(nr).is_none() {
+    if ret < 0 {
         return;
     }
     crate::task::with_current_fds_mut(|fds| {
@@ -369,34 +413,18 @@ pub fn after(nr: u64, p: Passed, ret: i64) {
 
 /// Processes made by `pdfork(PD_DAEMON)`.
 static PD_DAEMONS: spin::Mutex<alloc::collections::BTreeSet<u64>> = spin::Mutex::new(alloc::collections::BTreeSet::new());
+/// Set once a FreeBSD process made a process descriptor: until then a close costs one
+/// relaxed load.
+static PD_USED: AtomicBool = AtomicBool::new(false);
 
-/// Before FreeBSD call `nr` (`close`, `pdfork`): the process a closing descriptor's last
-/// reference stands for (`Some(pid)`: kill it once the close worked).
-pub fn procdesc_before(nr: u64, a: &[u64; 6]) -> Option<u64> {
-    if nr != 6 {
-        return None;
-    }
-    let fd = a[0] as i32;
-    if fd < 0 {
-        return None;
-    }
-    let (id, last) = crate::task::with_current_fds_mut(|fds| match fds.get(fd as usize) {
-        Some(crate::fs::FileDescriptor::Device(d)) => Some((alloc::sync::Arc::as_ptr(d) as *const u8 as usize, alloc::sync::Arc::strong_count(d) == 1)),
-        _ => None,
-    })?;
-    if !last {
-        return None;
-    }
-    let pid = super::fbsd_kq::procdesc_pid(id)?;
-    let daemon = x86_64::instructions::interrupts::without_interrupts(|| PD_DAEMONS.lock().contains(&pid));
-    (!daemon).then_some(pid)
-}
-
-/// After FreeBSD call `nr` returned `ret`: a `pdfork(PD_DAEMON)` child is noted; a process
-/// whose last descriptor closed gets `SIGKILL`.
-pub fn procdesc_after(nr: u64, a: &[u64; 6], kill: Option<u64>, ret: i64) {
+/// After `pdfork(fdp, flags)` returned `ret`: a `PD_DAEMON` child is noted.
+pub fn pdfork_after(a: &[u64; 6], ret: i64) {
     const PD_DAEMON: u64 = 1;
-    if nr == 518 && ret > 0 && a[1] & PD_DAEMON != 0 {
+    if ret <= 0 {
+        return;
+    }
+    PD_USED.store(true, Ordering::Relaxed);
+    if a[1] & PD_DAEMON != 0 {
         x86_64::instructions::interrupts::without_interrupts(|| {
             let mut s = PD_DAEMONS.lock();
             if s.len() < 4096 {
@@ -404,7 +432,31 @@ pub fn procdesc_after(nr: u64, a: &[u64; 6], kill: Option<u64>, ret: i64) {
             }
         });
     }
-    if let (Some(pid), 0) = (kill, ret) {
+}
+
+/// A descriptor is being closed (every path: `close`, `dup2` over it, `close_range`,
+/// close-on-exec, the process's exit): the last reference to a process descriptor kills its
+/// process (FreeBSD's procdesc), unless it was made with `PD_DAEMON`. Review: the
+/// descriptor must still be the pidfd of that pid, and the process the closer's child, so a
+/// stale entry (a recycled address, a recycled pid) kills nobody; the entry goes either way.
+pub fn on_fd_close(d: &crate::fs::FileDescriptor) {
+    if !PD_USED.load(Ordering::Relaxed) {
+        return;
+    }
+    let crate::fs::FileDescriptor::Device(dev) = d else { return };
+    if alloc::sync::Arc::strong_count(dev) != 1 {
+        return;
+    }
+    let id = alloc::sync::Arc::as_ptr(dev) as *const u8 as usize;
+    let Some(pid) = super::fbsd_kq::procdesc_forget(id) else { return };
+    let pidfd = dev.as_server().is_some_and(|o| o.kind() == crate::ipc::protocol::LX_OBJ_KIND_PIDFD && o.tag() == pid);
+    let daemon = x86_64::instructions::interrupts::without_interrupts(|| PD_DAEMONS.lock().remove(&pid));
+    if !pidfd || daemon {
+        return;
+    }
+    let (_, me) = crate::compat::linux::proc::current_ids();
+    let child = crate::compat::linux::proc::PROCS.try_lock().is_some_and(|p| p.get(&pid).is_some_and(|q| q.ppid == me && !q.zombie));
+    if child {
         crate::compat::linux::proc::post_process(pid, 9);
     }
 }

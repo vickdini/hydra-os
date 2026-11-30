@@ -41,7 +41,12 @@ fn gate(nr: u64, a: [u64; 6]) -> Result<Passed, i64> {
 }
 
 fn set_capmode(on: bool) {
-    fake::PROCS.lock().get_mut(&1).unwrap().ns.cap_mode = on;
+    if on {
+        fake::with_current_fds_mut(|t| t.set_cap_mode());
+    } else {
+        // (capability mode is never left: a fresh table stands for another process)
+        fake::with_current_fds_mut(|t| *t = hydra_hosttests_t33::fs::FdTable::new_default());
+    }
 }
 
 #[test]
@@ -132,7 +137,7 @@ fn gate_capmode() {
     let _g = serial();
     ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(call(L_CAP_ENTER, [0; 6]), 0);
-    assert!(fake::PROCS.lock().get(&1).unwrap().ns.cap_mode);
+    assert!(fake::with_current_fds_mut(|t| t.cap_mode()));
     let mut m = 9u32;
     assert_eq!(call(L_CAP_GETMODE, [&mut m as *mut u32 as u64, 0, 0, 0, 0, 0]), 0);
     assert_eq!(m, 1);

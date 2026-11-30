@@ -15,6 +15,7 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/event.h>
 #include <errno.h>
 #include <jail.h>
 #include <signal.h>
@@ -61,8 +62,26 @@ static int lines(const char *s)
     return n;
 }
 
-int main(void)
+/* (review) inside a jail: an EVFILT_PROC knote on a host process must fail with ESRCH */
+static int kq_mode(int pid)
 {
+    int kq = kqueue();
+    struct kevent ch, ev;
+    EV_SET(&ch, pid, EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, NULL);
+    struct timespec ts = { 0, 0 };
+    int n = kevent(kq, &ch, 1, &ev, 1, &ts);
+    int err = n == 1 && (ev.flags & EV_ERROR) ? (int)ev.data : (n < 0 ? errno : 0);
+    if (err == ESRCH)
+        printf("KQ-ESRCH\n");
+    else
+        printf("KQ-OTHER %d %d\n", n, err);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 2 && strcmp(argv[1], "kq") == 0)
+        return kq_mode(atoi(argv[2]));
     char cmd[1024];
     sh("jail -r fxt1 fxt2 >/dev/null 2>&1; rm -rf /tmp/fxjr; mkdir -p /tmp/fxjr/bin /tmp/fxjr/tmp && cp /rescue/sh /tmp/fxjr/bin/sh && cp /rescue/ls /tmp/fxjr/bin/ls && echo inside > /tmp/fxjr/marker");
     int r = sh("jail -c name=fxt1 path=/ host.hostname=fxjailhost persist");
@@ -92,6 +111,9 @@ int main(void)
     snprintf(cmd, sizeof cmd, "jexec fxt1 kill -0 %d", (int)getpid());
     r = sh(cmd);
     check("kill of a host process from inside refused", r != 0, out);
+    snprintf(cmd, sizeof cmd, "jexec fxt1 /tmp/fxjail kq %d", (int)getpid());
+    sh(cmd);
+    check("kqueue EVFILT_PROC on a host process from inside: ESRCH", strstr(out, "KQ-ESRCH") != NULL, out);
     r = sh("jexec fxt1 mount -t tmpfs tmpfs /mnt");
     check("mount inside refused", r != 0, out);
     r = sh("jexec fxt1 sysctl kern.hostname=other");

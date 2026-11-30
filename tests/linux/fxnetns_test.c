@@ -2,7 +2,7 @@
  * fxnetns: Linux network namespaces with stacks of their own (microkernel wave 13, Group FX;
  * decision 46). As root in the Ubuntu root:
  *
- *   fxnetns
+ *   fxnetns [many]   (many: also 300 namespaces against the stack cap)
  *
  * A child unshares its network namespace: its own loopback (a TCP transfer over 127.0.0.1),
  * no route to the first namespace's network, a link dump shows only lo. The parent makes a
@@ -255,8 +255,105 @@ static int connect_to(const char *ip, int port)
 
 #define MB 8
 
-int main(void)
+/* ---- (review) many namespaces: the stack cap holds, namespace 0 keeps its speed, the
+ * stacks go when their namespaces do ---- */
+
+/* 2000 UDP round trips over 127.0.0.1 in the caller's namespace: microseconds each. */
+static double udp_rtt(void)
 {
+    int a = socket(AF_INET, SOCK_DGRAM, 0), b = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in sa = { .sin_family = AF_INET };
+    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    socklen_t l = sizeof sa;
+    bind(a, (struct sockaddr *)&sa, sizeof sa);
+    getsockname(a, (struct sockaddr *)&sa, &l);
+    struct sockaddr_in sb = { .sin_family = AF_INET };
+    inet_pton(AF_INET, "127.0.0.1", &sb.sin_addr);
+    bind(b, (struct sockaddr *)&sb, sizeof sb);
+    l = sizeof sb;
+    getsockname(b, (struct sockaddr *)&sb, &l);
+    char c = 'x';
+    double t0 = now();
+    for (int i = 0; i < 2000; i++) {
+        sendto(b, &c, 1, 0, (struct sockaddr *)&sa, sizeof sa);
+        recv(a, &c, 1, 0);
+        sendto(a, &c, 1, 0, (struct sockaddr *)&sb, sizeof sb);
+        recv(b, &c, 1, 0);
+    }
+    double t = now() - t0;
+    close(a);
+    close(b);
+    return t * 1e6 / 2000;
+}
+
+/* A child in a namespace of its own with one bound socket: writes 'O', 'E' (ENOBUFS) or
+ * 'X', then waits for SIGKILL. */
+static pid_t parked(int w)
+{
+    pid_t c = fork();
+    if (c == 0) {
+        char r = 'X';
+        if (unshare(CLONE_NEWNET) == 0) {
+            int s = socket(AF_INET, SOCK_DGRAM, 0);
+            struct sockaddr_in sa = { .sin_family = AF_INET };
+            inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+            if (s >= 0 && bind(s, (struct sockaddr *)&sa, sizeof sa) == 0)
+                r = 'O';
+            else if (errno == ENOBUFS)
+                r = 'E';
+        }
+        write(w, &r, 1);
+        pause();
+        _exit(0);
+    }
+    return c;
+}
+
+#define MANY 300
+
+static void many(void)
+{
+    double before = udp_rtt();
+    int p[2];
+    pipe(p);
+    static pid_t kids[MANY];
+    int ok = 0, nobufs = 0, other = 0;
+    for (int i = 0; i < MANY; i++) {
+        kids[i] = parked(p[1]);
+        char r = 0;
+        read(p[0], &r, 1);
+        ok += r == 'O';
+        nobufs += r == 'E';
+        other += r == 'X';
+        if (i % 50 == 49) {
+            printf("many: %d made (%d/%d/%d)\n", i + 1, ok, nobufs, other);
+            fflush(stdout);
+        }
+    }
+    double during = udp_rtt();
+    printf("many namespaces: %d with a stack, %d refused (ENOBUFS), %d other; namespace 0 UDP round trip %.1f us before, %.1f us with them parked\n", ok, nobufs, other, before, during);
+    char d[64];
+    snprintf(d, sizeof d, "%d/%d/%d", ok, nobufs, other);
+    check("the stack cap holds (some namespaces refused, none failed otherwise)", nobufs > 0 && other == 0 && ok >= 200 && ok < MANY, d);
+    check("namespace 0 keeps its speed with the stacks parked (less than 3x)", during < before * 3 + 20, d);
+    for (int i = 0; i < MANY; i++)
+        kill(kids[i], SIGKILL);
+    for (int i = 0; i < MANY; i++)
+        waitpid(kids[i], NULL, 0);
+    sleep(2);
+    pid_t c = parked(p[1]);
+    char r = 0;
+    read(p[0], &r, 1);
+    kill(c, SIGKILL);
+    waitpid(c, NULL, 0);
+    check("the stacks went with their namespaces (a new one gets a stack again)", r == 'O', "");
+    close(p[0]);
+    close(p[1]);
+}
+
+int main(int argc, char **argv)
+{
+    int with_many = argc > 1 && strcmp(argv[1], "many") == 0; /* (300 namespaces: minutes) */
     int to_child[2], to_parent[2];
     char names[1024], buf[64];
     pipe(to_child);
@@ -352,6 +449,8 @@ int main(void)
     waitpid(c, &st, 0);
     check("namespace side passed", WIFEXITED(st) && WEXITSTATUS(st) == 0, "");
     check("RTM_DELLINK fxv0", link_del(idx) == 0 && link_index("fxv0") < 0, "");
+    if (with_many)
+        many();
     printf("FXNETNS-DONE fails=%d\n", fails);
     return fails != 0;
 }

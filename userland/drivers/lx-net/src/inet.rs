@@ -1000,7 +1000,7 @@ fn bind(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32) -> i64 {
             } else if s.udp.is_some() {
                 EINVAL
             } else {
-                match stack::udp_open(port) {
+                match stack::udp_open_in(s.ns, port) {
                     Ok(id) => {
                         s.udp = Some(id);
                         track(id, slot);

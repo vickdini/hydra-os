@@ -289,19 +289,19 @@ fn prio_targets(which: u64, who: u64) -> Result<Vec<u64>, i64> {
                 Ok(alloc::vec![tid])
             } else {
                 let t = super::ns::pid_from_caller(who);
-                if super::proc::tgid_of(t).is_some() { Ok(alloc::vec![t]) } else { Err(ESRCH) }
+                if super::proc::tgid_of(t).is_some() && crate::personality::fbsd_jail::sees_id(t) { Ok(alloc::vec![t]) } else { Err(ESRCH) }
             }
         }
         // PRIO_PGRP: every thread of the group's processes
         1 => {
             let pgid = if who == 0 { super::proc::getpgid(0) as u64 } else { super::ns::pid_from_caller(who) };
-            let tids: Vec<u64> = super::proc::group_members(pgid).iter().flat_map(|&p| super::proc::thread_ids_of(p)).collect();
+            let tids: Vec<u64> = super::proc::group_members(pgid).iter().flat_map(|&p| super::proc::thread_ids_of(p)).filter(|&t| crate::personality::fbsd_jail::sees_id(t)).collect();
             if tids.is_empty() { Err(ESRCH) } else { Ok(tids) }
         }
         // PRIO_USER: every thread of the user's processes
         2 => {
             let uid = if who == 0 { crate::task::with_current_task_mut(|t| t.uid).unwrap_or(0) } else { who as u32 };
-            let tids = user_tasks(uid, false);
+            let tids: Vec<u64> = user_tasks(uid, false).into_iter().filter(|&t| crate::personality::fbsd_jail::sees_id(t)).collect();
             let _ = pid;
             if tids.is_empty() { Err(ESRCH) } else { Ok(tids) }
         }
@@ -408,7 +408,8 @@ fn target_tid(pid: u64) -> Result<u64, i64> {
         0 => Ok(super::proc::current_ids().0),
         p if p > 0 => {
             let t = super::ns::pid_from_caller(p as u64);
-            if super::proc::tgid_of(t).is_some() { Ok(t) } else { Err(ESRCH) }
+            // (wave13 GFX: not outside the caller's jail)
+            if super::proc::tgid_of(t).is_some() && crate::personality::fbsd_jail::sees_id(t) { Ok(t) } else { Err(ESRCH) }
         }
         _ => Err(EINVAL),
     }

@@ -117,14 +117,59 @@ pub fn jail_of(pid: u64) -> u32 {
     crate::compat::linux::proc::PROCS.lock().get(&pid).map_or(0, |p| p.ns.jail)
 }
 
-/// Live processes of jail `jid`.
-fn members(jid: u32) -> usize {
-    crate::compat::linux::proc::PROCS.lock().values().filter(|p| !p.zombie && p.ns.jail == jid).count()
+/// Live processes per jail, counted before the jail table is locked (lock order: the process
+/// table is never taken while the jail table is held).
+fn member_counts() -> alloc::collections::BTreeMap<u32, usize> {
+    let mut m = alloc::collections::BTreeMap::new();
+    for p in crate::compat::linux::proc::PROCS.lock().values().filter(|p| !p.zombie && p.ns.jail != 0) {
+        *m.entry(p.ns.jail).or_insert(0) += 1;
+    }
+    m
+}
+
+/// Drops the jails nobody needs any more; the network namespaces of the VNET ones that went.
+fn prune() {
+    let counts = member_counts();
+    let gone_nets = with_table(|t| {
+        let before: Vec<(u32, u64)> = t.jails.values().map(|j| (j.jid, j.net)).collect();
+        t.prune(|j| counts.get(&j).copied().unwrap_or(0));
+        before.into_iter().filter(|(j, n)| *n != 0 && !t.jails.contains_key(j)).map(|(_, n)| n).collect::<Vec<u64>>()
+    });
+    for n in gone_nets {
+        crate::compat::linux::ns::net_maybe_gone(n);
+    }
+}
+
+/// Whether network namespace `ns` belongs to a jail that still exists.
+pub fn holds_net(ns: u64) -> bool {
+    USED.load(Ordering::Relaxed) && ns != 0 && with_table(|t| t.jails.values().any(|j| j.net == ns))
 }
 
 /// Whether a process of jail `caller_jail` sees a process of jail `target_jail`.
 pub fn jail_sees(caller_jail: u32, target_jail: u32) -> bool {
     caller_jail == 0 || with_table(|t| t.within(target_jail, caller_jail))
+}
+
+/// Whether the calling process sees thread or process `id` (review: every target lookup:
+/// ptrace, process_vm_*, priorities, scheduling, limits, kqueue's `EVFILT_PROC`).
+pub fn sees_id(id: u64) -> bool {
+    if !USED.load(Ordering::Relaxed) {
+        return true;
+    }
+    let (_, me) = crate::compat::linux::proc::current_ids();
+    let pid = crate::compat::linux::proc::tgid_of(id).unwrap_or(id);
+    sees(me, pid)
+}
+
+/// [`sees`] with the process table already in hand (`procs`): for callers that hold it or
+/// must not wait for it.
+pub fn sees_in(procs: &alloc::collections::BTreeMap<u64, alloc::boxed::Box<crate::compat::linux::proc::Process>>, caller: u64, pid: u64) -> bool {
+    if !USED.load(Ordering::Relaxed) || caller == pid {
+        return true;
+    }
+    let cj = procs.get(&caller).map_or(0, |p| p.ns.jail);
+    let tj = procs.get(&pid).map_or(0, |p| p.ns.jail);
+    cj == 0 || jail_sees(cj, tj)
 }
 
 /// Whether process `caller` (a process id) sees process `pid` (the jail rule of `ps`,
@@ -153,9 +198,32 @@ pub fn view_of(caller: u64) -> Option<Vec<u32>> {
     Some(with_table(|t| t.jails.keys().copied().filter(|&k| t.within(k, me)).collect()))
 }
 
-/// The caller may manage jails: root with `CAP_SYS_ADMIN` outside a user namespace.
+/// The caller may manage jails: root with `CAP_SYS_ADMIN` outside a user namespace, or
+/// (as FreeBSD: `children.max` > 0) root of a jail that may have jails below it.
 fn may_admin() -> bool {
-    crate::task::with_current_task_mut(|t| t.caps.has(1 << 21)).unwrap_or(false)
+    if crate::task::with_current_task_mut(|t| t.caps.has(1 << 21)).unwrap_or(false) {
+        return true;
+    }
+    let (_, pid) = crate::compat::linux::proc::current_ids();
+    let me = jail_of(pid);
+    let root = crate::task::with_current_task_mut(|t| t.euid == 0 && !t.caps.in_userns).unwrap_or(false);
+    me != 0 && root && with_table(|t| t.jails.get(&me).is_some_and(|j| j.children_max > 0))
+}
+
+/// Whether directory `path` exists for the caller (a jail's path, checked at `jail_set`).
+fn dir_exists(f: &SyscallFrame, path: &[u8]) -> bool {
+    let mut p = path.to_vec();
+    p.push(0);
+    let s = scratch(f, p.len() + 160);
+    let st = s + ((p.len() as u64 + 15) & !15);
+    if crate::compat::linux::vfs::copy_out(s, &p).is_err() {
+        return false;
+    }
+    // newfstatat(AT_FDCWD, path, st, 0): st_mode at 24
+    if super::linux_call(262, [(-100i64) as u64, s, st, 0, 0, 0]) != 0 {
+        return false;
+    }
+    crate::compat::linux::vfs::copy_in(st + 24, 4).is_ok_and(|m| u32::from_le_bytes(m[..4].try_into().unwrap()) & 0o170000 == 0o040000)
 }
 
 /// The `iovec` pairs of a `jail_set`/`jail_get`: each parameter and where its value lives
@@ -258,13 +326,19 @@ fn jail_set(f: &mut SyscallFrame, iov: u64, niov: u64, flags: u32) -> i64 {
         put_errmsg(&params, &where_, "not permitted");
         return EPERM;
     }
+    // (review) a jail's path is an absolute directory that exists
+    if let Some(p) = params.iter().find(|p| p.name == "path") {
+        let end = p.value.iter().position(|&c| c == 0).unwrap_or(p.value.len());
+        if p.value.first() == Some(&b'/') && !dir_exists(f, &p.value[..end]) {
+            put_errmsg(&params, &where_, "path is not a directory");
+            return -2; // ENOENT
+        }
+    }
     let (_, pid) = crate::compat::linux::proc::current_ids();
     let me = jail_of(pid);
     let (host, dom) = crate::compat::linux::extra::uts_names();
-    let done = with_table(|t| {
-        t.prune(members);
-        t.set(me, (&host, &dom), &params, flags, crate::lx::proc::ns_new_id)
-    });
+    prune();
+    let done = with_table(|t| t.set(me, (&host, &dom), &params, flags, crate::lx::proc::ns_new_id));
     let done = match done {
         Ok(d) => d,
         Err((e, msg)) => {
@@ -296,10 +370,8 @@ fn jail_get(iov: u64, niov: u64, flags: u32) -> i64 {
     };
     let (_, pid) = crate::compat::linux::proc::current_ids();
     let me = jail_of(pid);
-    let got = with_table(|t| {
-        t.prune(members);
-        t.get(me, &params, flags)
-    });
+    prune();
+    let got = with_table(|t| t.get(me, &params, flags));
     let (jid, values) = match got {
         Ok(v) => v,
         Err((e, msg)) => {
@@ -337,10 +409,8 @@ fn attach(f: &mut SyscallFrame, jid: i64) -> i64 {
     }
     let (_, pid) = crate::compat::linux::proc::current_ids();
     let me = jail_of(pid);
-    let j = with_table(|t| {
-        t.prune(members);
-        t.jails.get(&(jid as u32)).filter(|j| !j.dying && t.visible(me, j)).cloned()
-    });
+    prune();
+    let j = with_table(|t| t.jails.get(&(jid as u32)).filter(|j| !j.dying && t.visible(me, j)).cloned());
     let Some(j) = j else { return EINVAL };
     // The root first: a refused chroot leaves the caller where it was
     let mut p = j.path.as_bytes().to_vec();
@@ -363,7 +433,11 @@ fn attach(f: &mut SyscallFrame, jid: i64) -> i64 {
             proc_.ns.net = j.net;
         }
     }
+    // (review: every thread of the process, not only the caller)
     let bound = r::jailed_bound(&j);
+    for tid in crate::compat::linux::proc::thread_ids_of(pid) {
+        crate::task::SCHEDULER.lock().with_task_mut(crate::task::TaskId(tid), |t| t.caps.limit_bound(bound));
+    }
     crate::task::with_current_task_mut(|t| t.caps.limit_bound(bound));
     crate::compat::linux::ident_changed();
     USED.store(true, Ordering::Relaxed);
@@ -388,7 +462,7 @@ fn remove(jid: i64) -> i64 {
     for v in victims {
         crate::compat::linux::proc::post_process(v, 9);
     }
-    with_table(|t| t.prune(members));
+    prune();
     0
 }
 

@@ -423,7 +423,6 @@ pub fn syscall(frame: &mut SyscallFrame, fpu: *mut FpuState, t: &'static Table) 
     let mut linux_nr = u64::MAX;
     // wave13 GFX begin: Capsicum's gate (one relaxed load until some process uses it)
     let capsicum = fbsd_cap::ACTIVE.load(Ordering::Relaxed) && t.pers == TaskPersonality::FreeBsd;
-    let pd_kill = if (nr == 6 || nr == 518) && t.pers == TaskPersonality::FreeBsd { fbsd_cap::procdesc_before(nr, &args) } else { None };
     let passed = if capsicum { fbsd_cap::gate(nr, &args, frame) } else { Ok(fbsd_cap::Passed::default()) };
     let ret = if let Err(err) = passed {
         Ret::of(err)
@@ -456,8 +455,8 @@ pub fn syscall(frame: &mut SyscallFrame, fpu: *mut FpuState, t: &'static Table) 
     if let (true, Ok(p)) = (capsicum, passed) {
         fbsd_cap::after(nr, p, ret.r);
     }
-    if (nr == 6 || nr == 518) && t.pers == TaskPersonality::FreeBsd {
-        fbsd_cap::procdesc_after(nr, &args, pd_kill, ret.r);
+    if nr == 518 && t.pers == TaskPersonality::FreeBsd {
+        fbsd_cap::pdfork_after(&args, ret.r); // (the last close kills: fs/fd.rs `close_as`)
     }
     // wave13 GFX end
     crate::task::CURRENT_SYSCALL.store(u64::MAX, Ordering::Relaxed);

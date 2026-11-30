@@ -1,0 +1,126 @@
+//! # The journal of virtual network changes (wave 13, Group FX; review)
+//!
+//! net-server keeps no state across a restart; lx-net keeps every change to the virtual
+//! network (links, addresses, routes, namespaces gone) that net-server took, and sends them
+//! again, in order, to the next instance. Pure (tested on the host, `tests/host-w13-fx`):
+//!
+//! - a pair is recorded with the indexes and names it got, so a replay makes the same pair
+//!   even when earlier entries were dropped (`MSG_NETS_LINK_ADD`'s forced index);
+//! - **compaction** keeps the journal as short as the state it describes: a deleted pair takes
+//!   every entry about it along; a link's later up/down or MTU replaces the earlier one; an
+//!   address or route deleted takes its addition along;
+//! - full after compaction: the change is refused (`ENOBUFS`), never silently forgotten;
+//! - a replay that net-server breaks off (`ENETDOWN`) resumes where it stopped.
+
+use alloc::vec::Vec;
+
+use super::{MSG_NETS_ADDR, MSG_NETS_LINK_ADD, MSG_NETS_LINK_DEL, MSG_NETS_LINK_SET, MSG_NETS_NS_GONE, MSG_NETS_ROUTE};
+
+/// One change: the request and the name data it carried (put in the data area, its offset in
+/// argument `.1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// `MSG_NETS_*`.
+    pub label: u32,
+    /// The request's words (a pair's: with its index in `args[3]`).
+    pub args: [u64; 4],
+    /// Name bytes for the data area and the argument their offset goes in.
+    pub data: Option<(Vec<u8>, usize)>,
+}
+
+/// The journal.
+#[derive(Default, Debug)]
+pub struct Journal {
+    /// The changes, oldest first.
+    pub entries: Vec<Entry>,
+    /// How far the current replay got.
+    pub pos: usize,
+}
+
+/// Most entries kept.
+pub const MAX: usize = 4096;
+
+fn pair_of(e: &Entry) -> Option<(u32, u32)> {
+    (e.label == MSG_NETS_LINK_ADD && e.args[3] != 0).then(|| (e.args[3] as u32, e.args[3] as u32 + 1))
+}
+
+impl Journal {
+    /// Whether one more change fits (after compaction).
+    pub fn has_room(&self) -> bool {
+        self.entries.len() < MAX
+    }
+
+    /// Records change `e` (net-server took it), compacting what it makes moot. `false`: no
+    /// room (the caller should have asked [`Journal::has_room`] first).
+    pub fn push(&mut self, e: Entry) -> bool {
+        let idx = e.args[1] as u32;
+        match e.label {
+            MSG_NETS_LINK_DEL => {
+                // the pair and everything about it go; so does the deletion
+                let pair = self.entries.iter().filter_map(pair_of).find(|&(a, b)| a == idx || b == idx);
+                if let Some((a, b)) = pair {
+                    let about = |x: &Entry| match x.label {
+                        MSG_NETS_LINK_ADD => pair_of(x) == Some((a, b)),
+                        MSG_NETS_LINK_SET | MSG_NETS_ADDR => {
+                            let i = x.args[1] as u32;
+                            i == a || i == b
+                        }
+                        MSG_NETS_ROUTE => {
+                            let l = (x.args[3] >> 32) as u32;
+                            l == a || l == b
+                        }
+                        _ => false,
+                    };
+                    self.entries.retain(|x| !about(x));
+                    return true;
+                }
+            }
+            MSG_NETS_LINK_SET if e.args[2] == 1 || e.args[2] == 4 => {
+                // up/down and MTU: only the last one counts
+                self.entries.retain(|x| !(x.label == MSG_NETS_LINK_SET && x.args[0] == e.args[0] && x.args[1] == e.args[1] && x.args[2] == e.args[2]));
+            }
+            MSG_NETS_ADDR if e.args[3] == 0 => {
+                // a deletion cancels its addition (same namespace, link and address)
+                let added = |x: &Entry| x.label == MSG_NETS_ADDR && x.args[3] != 0 && x.args[0] == e.args[0] && x.args[1] == e.args[1] && x.args[2] as u32 == e.args[2] as u32;
+                if let Some(i) = self.entries.iter().rposition(added) {
+                    self.entries.remove(i);
+                    return true;
+                }
+            }
+            MSG_NETS_ROUTE if e.args[3] & 1 == 0 => {
+                let added = |x: &Entry| x.label == MSG_NETS_ROUTE && x.args[3] & 1 != 0 && x.args[0] == e.args[0] && x.args[1] == e.args[1];
+                if let Some(i) = self.entries.iter().rposition(added) {
+                    self.entries.remove(i);
+                    return true;
+                }
+            }
+            MSG_NETS_NS_GONE => {
+                // only worth keeping when an entry is about that namespace
+                let ns = e.args[0];
+                let about = self.entries.iter().any(|x| x.args[0] == ns || (x.label == MSG_NETS_LINK_ADD && x.args[1] >> 32 == ns) || (x.label == MSG_NETS_LINK_SET && x.args[2] == 2 && x.args[3] == ns));
+                if !about {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        if self.entries.len() >= MAX {
+            return false;
+        }
+        self.entries.push(e);
+        true
+    }
+
+    /// Replays from where the last replay stopped: `send` makes one request (`Err(true)`:
+    /// net-server is down, stop and resume there next time; `Err(false)` or `Ok`: go on).
+    /// Returns whether the whole journal went.
+    pub fn replay(&mut self, mut send: impl FnMut(&Entry) -> Result<(), bool>) -> bool {
+        while self.pos < self.entries.len() {
+            if send(&self.entries[self.pos]) == Err(true) {
+                return false;
+            }
+            self.pos += 1;
+        }
+        true
+    }
+}

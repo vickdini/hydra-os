@@ -221,6 +221,7 @@ fn on_note(kind: u64, a: u64, b: u64, _c: u64) {
             netsvc::interrupted(a);
         }
         LX_NOTE_CLOSE => obj::closed(a as u32, b as u32),
+        LX_NOTE_NETNS => netc::ns_gone(a as u32), // wave13 GFX
         _ => {}
     }
 }

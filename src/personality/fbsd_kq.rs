@@ -422,6 +422,12 @@ pub fn procdesc_pid(id: usize) -> Option<u64> {
     x86_64::instructions::interrupts::without_interrupts(|| PDS.lock().get(&id).copied())
 }
 
+/// wave13 GFX (review): the descriptor with object id `id` closed for good: its entry goes
+/// (an object later made at the same address is not taken for it), and its pid.
+pub fn procdesc_forget(id: usize) -> Option<u64> {
+    x86_64::instructions::interrupts::without_interrupts(|| PDS.lock().remove(&id))
+}
+
 // ----------------------------------------------------------------------
 // kevent
 // ----------------------------------------------------------------------
@@ -618,7 +624,8 @@ pub fn kevent(kqfd: u64, changes: u64, nchanges: u64, events: u64, nevents: u64,
                 if !kq.watches_procs.swap(true, Ordering::Relaxed) {
                     PROC_WATCH.fetch_add(1, Ordering::Relaxed);
                 }
-                t.proc_exists = proc_state(c.ident).0;
+                // (wave13 GFX: not a process outside the caller's jail)
+                t.proc_exists = proc_state(c.ident).0 && super::fbsd_jail::sees_id(c.ident);
             }
             let r = if c.filter == filt::SIGNAL && sig == 0 {
                 Err(EINVAL)

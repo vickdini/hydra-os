@@ -408,7 +408,9 @@ impl Table {
         };
         let mut names_changed = created;
         let mut vnet_new = false;
-        {
+        // (review: a refused parameter leaves no half-made jail and no half-changed one)
+        let backup = self.jails.get(&jid).cloned();
+        let applied: Result<(), Refusal> = (|| {
             let j = self.jails.get_mut(&jid).unwrap();
             for p in params {
                 let v = &p.value;
@@ -423,7 +425,13 @@ impl Table {
                         j.name = n;
                     }
                     "path" if !created => return refuse(EINVAL, "path cannot be changed after creation"),
-                    "path" => j.path = text(v),
+                    "path" => {
+                        let p = text(v);
+                        if !p.starts_with('/') {
+                            return refuse(EINVAL, "path must be absolute");
+                        }
+                        j.path = p;
+                    }
                     "vnet" if !created => return refuse(EINVAL, "vnet cannot be changed after creation"),
                     "vnet" => vnet_new = int(v) == Some(JAIL_SYS_NEW),
                     "persist" => j.persist = b(),
@@ -462,6 +470,15 @@ impl Table {
             if j.name.is_empty() {
                 j.name = jid.to_string();
             }
+            Ok(())
+        })();
+        if let Err(e) = applied {
+            if created {
+                self.jails.remove(&jid);
+            } else if let Some(b) = backup {
+                self.jails.insert(jid, b);
+            }
+            return Err(e);
         }
         if vnet_new {
             let net = new_id();
@@ -560,11 +577,16 @@ impl Table {
 /// `allow.raw_sockets`), `CAP_NET_ADMIN` 12 (unless `vnet`: the jail's root configures its
 /// own stack), `CAP_IPC_LOCK` 14 (unless `allow.mlock`), `CAP_LINUX_IMMUTABLE` 9 (unless
 /// `allow.chflags`), `CAP_SYSLOG` 34, `CAP_MAC_*` 32-33, `CAP_AUDIT_*` 29-30/37,
-/// `CAP_BPF` 39, `CAP_PERFMON` 38, `CAP_SYS_PACCT` 20.
+/// `CAP_BPF` 39, `CAP_PERFMON` 38, `CAP_SYS_PACCT` 20, and (review) `CAP_DAC_READ_SEARCH` 2
+/// (`open_by_handle_at` names any inode, outside the jail's root too) and `CAP_SYS_CHROOT` 18
+/// (a second `chroot` inside the jail is the classic way out; FreeBSD guards it with
+/// `fd_jdir`, Hydra's descriptor table has no such fence yet). `CAP_SYS_PTRACE`,
+/// `CAP_SYS_NICE` and `CAP_SYS_RESOURCE` stay (FreeBSD's jailed root may debug and renice its
+/// own processes): every target lookup refuses processes outside the jail (`fbsd_jail::sees`).
 pub fn jailed_bound(j: &Jail) -> u64 {
     let has = |a: &str| j.allow.iter().any(|x| x == a);
     let mut drop: u64 = 0;
-    for c in [16u32, 17, 21, 22, 25, 27, 34, 32, 33, 29, 30, 37, 39, 38, 20] {
+    for c in [2u32, 16, 17, 18, 21, 22, 25, 27, 34, 32, 33, 29, 30, 37, 39, 38, 20] {
         drop |= 1 << c;
     }
     if !has("allow.raw_sockets") {

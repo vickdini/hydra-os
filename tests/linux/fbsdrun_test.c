@@ -41,6 +41,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/syscall.h>
 
 #define ROOT "/freebsd"
 static int fails;
@@ -399,7 +400,10 @@ int main(int argc, char **argv)
      * descriptors) and base programs that enter capability mode through capsicum_helpers */
     snprintf(path, sizeof path, "%s/fxcap.elf", dir);
     if (copy(path, ROOT "/tmp/fxcap") == 0) {
-        char *fx[] = { "/tmp/fxcap", "/tmp", NULL };
+        char lp[600];
+        snprintf(lp, sizeof lp, "%s/fxescape.elf", dir);
+        copy(lp, ROOT "/tmp/fxescape"); /* (a Linux program for fexecve in capability mode) */
+        char *fx[] = { "/tmp/fxcap", "/tmp", "/tmp/fxescape", NULL };
         st = run(fx, out, sizeof out, 60);
         check("fxcap (Capsicum rights, capability mode, pdfork/pdwait)", st == 0 && strstr(out, "FXCAP-DONE fails=0"), st, out);
     } else {
@@ -444,6 +448,30 @@ int main(int argc, char **argv)
         check("fxnetns (unshare -n: own loopback, veth pair to the host by netlink)", st == 0 && strstr(out, "FXNETNS-DONE fails=0"), st, out);
     } else {
         check("fxnetns: no DIR/fxnetns.elf (add fxnetns to the suite's EXTRA_TESTS)", 0, -1, "");
+    }
+    /* (review) a jailed root cannot reach outside: a static Linux program in a FreeBSD jail
+     * (tests/linux/fxescape_test.c) tries open_by_handle_at on the host's root, chroot,
+     * ptrace, process_vm_readv, pidfd_getfd, kill, setpriority, sched_getparam, prlimit on
+     * this (host) process */
+    snprintf(path, sizeof path, "%s/fxescape.elf", dir);
+    if (copy(path, ROOT "/tmp/fxescape") == 0) {
+        struct { unsigned int bytes; int type; unsigned char h[64]; } fh = { 64, 0 };
+        int mnt = 0;
+        char hex[200] = "";
+        if (syscall(SYS_name_to_handle_at, AT_FDCWD, "/", &fh, &mnt, 0) == 0)
+            for (unsigned i = 0; i < 8 + fh.bytes && i < 72; i++)
+                sprintf(hex + 2 * i, "%02x", ((unsigned char *)&fh)[i]);
+        char *jc[] = { "/usr/sbin/jail", "-c", "name=fxesc", "path=/", "persist", NULL };
+        run(jc, out, sizeof out, 30);
+        char pid[16];
+        snprintf(pid, sizeof pid, "%d", (int)getpid());
+        char *je[] = { "/usr/sbin/jexec", "fxesc", "/tmp/fxescape", pid, hex[0] ? hex : "00", NULL };
+        st = run(je, out, sizeof out, 60);
+        check("fxescape (a jailed root stays in its jail)", st == 0 && strstr(out, "FXESCAPE-DONE fails=0"), st, out);
+        char *jr[] = { "/usr/sbin/jail", "-r", "fxesc", NULL };
+        run(jr, out, sizeof out, 30);
+    } else {
+        check("fxescape: no DIR/fxescape.elf (add fxescape to the suite's EXTRA_TESTS)", 0, -1, "");
     }
     /* wave13 GFX end */
 

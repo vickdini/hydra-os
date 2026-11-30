@@ -691,6 +691,9 @@ pub struct FdTable {
     // every other descriptor has all rights). Copied by fork, dup, dup2 and F_DUPFD; a slot
     // that gets a new descriptor loses its entry.
     caps: Option<alloc::boxed::Box<alloc::collections::BTreeMap<usize, crate::personality::fbsd_cap_rules::CapEntry>>>,
+    /// Capsicum capability mode of the process(es) using this table (`cap_enter`): copied by
+    /// `fork`, kept by `execve`, never left.
+    cap_mode: bool,
     // wave13 GFX end
 }
 
@@ -814,6 +817,7 @@ impl FdTable {
             cwd_mnt: 0,
             srv: SrvPtr::new(),
             caps: None, // wave13 GFX
+            cap_mode: false,
         }
     }
 
@@ -1152,6 +1156,7 @@ impl FdTable {
         self.cloexec[fd] = false;
         self.srv.note(fd, None);
         self.cap_clear(fd); // wave13 GFX
+        crate::personality::fbsd_cap::on_fd_close(&desc); // wave13 GFX: procdesc's last close
         if by_owner {
             crate::personality::fbsd_kq::on_close(fd, desc.object_id()); // wave12 GFN: knotes go
         }
@@ -1303,6 +1308,17 @@ impl FdTable {
     /// Descriptor `fd`'s limited rights (`None`: all rights).
     pub fn cap_get(&self, fd: usize) -> Option<&crate::personality::fbsd_cap_rules::CapEntry> {
         self.caps.as_ref().and_then(|m| m.get(&fd))
+    }
+
+    /// Whether the process is in capability mode.
+    #[inline]
+    pub fn cap_mode(&self) -> bool {
+        self.cap_mode
+    }
+
+    /// Enters capability mode.
+    pub fn set_cap_mode(&mut self) {
+        self.cap_mode = true;
     }
 
     /// Whether some descriptor has limited rights.

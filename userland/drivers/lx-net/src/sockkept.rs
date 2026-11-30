@@ -228,6 +228,9 @@ pub const K_SHUT_RD: u16 = 2;
 pub const K_UDP_USED: u16 = 4;
 pub const K_V6: u16 = 8;
 pub const K_RAW: u16 = 16;
+/// wave13 GFX: the record carries its network namespace (records of an older lx-net do not:
+/// their sockets are in namespace 0).
+pub const K_NS: u16 = 0x4000;
 /// (Set by [`InetRec::encode`] when there is a peer.)
 const K_PEER: u16 = 32;
 
@@ -258,7 +261,7 @@ impl InetRec {
     /// Appends the record (kind byte first) to `out`.
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.push(KIND_INET);
-        let f = (self.flags & !K_PEER) | if self.peer.is_some() { K_PEER } else { 0 };
+        let f = (self.flags & !K_PEER) | if self.peer.is_some() { K_PEER } else { 0 } | K_NS;
         out.extend_from_slice(&f.to_le_bytes());
         for h in self.handles {
             out.extend_from_slice(&h.to_le_bytes());
@@ -291,8 +294,8 @@ impl InetRec {
         let pport = r.u16()?;
         let uid = r.u32()?;
         let inode = r.u64()?;
-        let ns = r.u32()?; // wave13 GFX
-        let rec = Self { flags: f & !K_PEER, handles, bound_port, bound_ip, peer: (f & K_PEER != 0).then_some((pip, pport)), uid, inode, ns };
+        let ns = if f & K_NS != 0 { r.u32()? } else { 0 }; // wave13 GFX (older records: none)
+        let rec = Self { flags: f & !(K_PEER | K_NS), handles, bound_port, bound_ip, peer: (f & K_PEER != 0).then_some((pip, pport)), uid, inode, ns };
         Some((rec, r.rest()))
     }
 }

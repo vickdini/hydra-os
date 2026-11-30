@@ -147,7 +147,7 @@ fn run(client: u64, tgid: u64, sub: u64, x: &mut LxProcIo) -> i64 {
         }
         LXP_PID_GET => {
             let sys = mech::pid_from_view(a[0], mech::pid_ns_init(tgid));
-            match crate::compat::linux::proc::tgid_of(sys) {
+            match crate::compat::linux::proc::tgid_of(sys).filter(|&p| crate::personality::fbsd_jail::sees(tgid, p)) {
                 Some(p) => {
                     x.a[0] = p;
                     0

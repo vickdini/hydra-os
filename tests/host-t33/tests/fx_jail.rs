@@ -73,7 +73,8 @@ fn int(v: i32) -> Vec<u8> {
 }
 
 fn call(id: u16, a: [u64; 6]) -> i64 {
-    let mut stack = vec![0u8; 8192];
+    // (every 4 bytes 0x4000, S_IFDIR: what the fake stat of a jail's path finds there)
+    let mut stack: Vec<u8> = (0..8192).map(|i| if i % 4 == 1 { 0x40 } else { 0 }).collect();
     let mut f = SyscallFrame { rsp: stack.as_mut_ptr() as u64 + 8192, ..Default::default() };
     jail::local_call(id, &mut f, a).r
 }

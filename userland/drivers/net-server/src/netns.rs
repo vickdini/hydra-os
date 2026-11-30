@@ -14,9 +14,14 @@
 //! namespace was noted when it was made ([`note`]). The background work (loopback, timers,
 //! virtual links) visits every namespace; the card's frames are namespace 0's.
 //!
-//! Virtual links and routes: [`crate::vnet`]. Not yet: a namespace's stack is not freed
-//! when the namespace dies (it is empty once its sockets close); no forwarding or NAT
-//! between namespaces.
+//! Virtual links and routes: [`crate::vnet`]. A namespace's stack goes when the kernel says
+//! the namespace is gone (`LX_NOTE_NETNS` to lx-net, which sends `MSG_NETS_NS_GONE`); at
+//! most `NETS_MAX_STACKS` stacks exist (a new namespace beyond them gets `ENOBUFS`), and each
+//! namespace may hold `vnet::MAX_LINKS_PER_NS` link ends. The background round visits only
+//! the namespaces with work (loopback, timers); the readiness round only those entered since.
+//! DHCP and DNS (`MSG_NETS_DHCP`, `MSG_NETS_RESOLVE`) are namespace 0's: a name looked up from
+//! another namespace is resolved through the card's network. No forwarding or NAT between
+//! namespaces.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -45,9 +50,66 @@ pub fn cur() -> u32 {
     CUR.load(Ordering::Relaxed)
 }
 
+/// Namespaces entered since the last [`take_touched`] (their sockets' readiness may have
+/// moved): the publishing round visits only them.
+static TOUCHED: Mutex<alloc::collections::BTreeSet<u32>> = Mutex::new(alloc::collections::BTreeSet::new());
+
+/// Whether a request in namespace `ns` may go on: a known namespace, or room for one more
+/// stack (`NETS_MAX_STACKS`).
+pub fn admit(ns: u32) -> bool {
+    if ns == 0 || ns == cur() {
+        return true;
+    }
+    let parked = PARKED.lock();
+    parked.contains_key(&ns) || parked.len() + 1 < hydra_rt::protocol::NETS_MAX_STACKS
+}
+
+/// Namespace `ns` is gone (`MSG_NETS_NS_GONE`): its stack and its handles go.
+pub fn drop_ns(ns: u32) {
+    if ns == 0 {
+        return;
+    }
+    if cur() == ns {
+        enter(0);
+    }
+    PARKED.lock().remove(&ns);
+    HANDLE_NS.lock().retain(|_, n| *n != ns);
+    TOUCHED.lock().remove(&ns);
+    INBOX.lock().retain(|e| e.0 != ns);
+}
+
+/// The namespaces entered since the last call (namespace 0 always).
+pub fn take_touched() -> Vec<u32> {
+    let mut t = core::mem::take(&mut *TOUCHED.lock());
+    t.insert(0);
+    t.insert(cur());
+    t.into_iter().collect()
+}
+
+/// The handles of the parked namespaces not in `visited` (their readiness words stand).
+pub fn idle_handles(visited: &[u32]) -> Vec<u32> {
+    // (one pass over the handle map: no per-stack lists, review: namespace 0's requests must
+    // not pay per parked stack)
+    HANDLE_NS.lock().iter().filter(|(_, ns)| !visited.contains(ns)).map(|(h, _)| *h).collect()
+}
+
+/// Runs `f` in namespace 0 and every namespace with work waiting (loopback packets, armed
+/// timers), then goes back to namespace 0: idle stacks are not visited.
+pub fn each_busy(mut f: impl FnMut(u32)) {
+    let busy: Vec<u32> = PARKED.lock().iter().filter(|(_, s)| s.busy()).map(|(ns, _)| *ns).collect();
+    enter(0);
+    f(0);
+    for ns in busy {
+        enter(ns);
+        f(ns);
+    }
+    enter(0);
+}
+
 /// Makes namespace `ns`'s stack the current one (a new one for a namespace seen first).
 pub fn enter(ns: u32) {
     let old = cur();
+    TOUCHED.lock().insert(ns);
     if old == ns {
         return;
     }
@@ -57,24 +119,6 @@ pub fn enter(ns: u32) {
     // (`next` now holds the old namespace's stack)
     parked.insert(old, next);
     CUR.store(ns, Ordering::Relaxed);
-}
-
-/// Every namespace that has a stack.
-pub fn all() -> Vec<u32> {
-    let mut v: Vec<u32> = PARKED.lock().keys().copied().collect();
-    v.push(cur());
-    v.sort_unstable();
-    v.dedup();
-    v
-}
-
-/// Runs `f` in every namespace's stack, then goes back to namespace 0.
-pub fn each(mut f: impl FnMut(u32)) {
-    for ns in all() {
-        enter(ns);
-        f(ns);
-    }
-    enter(0);
 }
 
 /// Whether some namespace other than the current one has work waiting.

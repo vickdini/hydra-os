@@ -24,6 +24,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <errno.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -183,6 +184,8 @@ static void rights(void)
 }
 
 /* Capability mode, in a child */
+static const char *argv_linux;
+
 static int capmode(void)
 {
     char p[600];
@@ -194,6 +197,13 @@ static int capmode(void)
     path(p, "f");
     int fd = open(p, O_RDONLY);
     int s = socket(AF_INET, SOCK_STREAM, 0);
+    /* (review) a symlink loop below the directory; a Linux program to fexecve; a datagram
+     * socket for sendmsg with an address */
+    path(p, "sub/loop");
+    unlink(p);
+    symlink("loop", p);
+    int lin = argv_linux ? open(argv_linux, O_RDONLY | O_EXEC) : -1;
+    int us = socket(AF_INET, SOCK_DGRAM, 0);
     u_int mode = 7;
     check("cap_getmode before: 0", cap_getmode(&mode) == 0 && mode == 0, "mode=%ld", mode);
     check("cap_enter", cap_enter() == 0, "%ld", 0);
@@ -246,14 +256,87 @@ static int capmode(void)
     st = -1;
     w = pdwait(pd, &st, 0, NULL, NULL);
     check("pdwait after pdkill", w == 0 && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL, "status=%ld", st);
+    /* (review) */
+    struct sockaddr_in to = { .sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(9) };
+    to.sin_addr.s_addr = htonl(0x7f000001);
+    struct iovec io = { "x", 1 };
+    struct msghdr mh = { 0 };
+    mh.msg_name = &to;
+    mh.msg_namelen = sizeof to;
+    mh.msg_iov = &io;
+    mh.msg_iovlen = 1;
+    refused("sendmsg with an address: ECAPMODE", sendmsg(us, &mh, 0), ECAPMODE);
+    errno = 0;
+    long lr = openat(dfd, "loop", O_RDONLY);
+    check("a symlink loop below the directory is refused (the walk's error, not a pass)", lr == -1 && errno == ELOOP, "r=%ld", lr);
+    if (lin >= 0) {
+        char *av[] = { "fxlinux", NULL };
+        char *ev[] = { NULL };
+        errno = 0;
+        long fr = fexecve(lin, av, ev);
+        check("fexecve of a Linux program refused", fr == -1, "r=%ld", fr);
+    }
     return 0;
+}
+
+/* (review) the last close of a process descriptor kills the process, unless PD_DAEMON */
+static void pdclose(void)
+{
+    for (int daemon = 0; daemon <= 1; daemon++) {
+        int p[2];
+        pipe(p);
+        int pd = -1;
+        pid_t c = pdfork(&pd, daemon ? PD_DAEMON : 0);
+        if (c == 0) {
+            close(p[0]);
+            for (;;) {
+                write(p[1], "x", 1);
+                usleep(100000);
+            }
+        }
+        close(p[1]);
+        char b;
+        read(p[0], &b, 1);
+        close(pd);
+        /* drain for 1.5 s: EOF means the child died */
+        int eof = 0;
+        for (int i = 0; i < 15 && !eof; i++) {
+            struct pollfd pf = { p[0], POLLIN, 0 };
+            if (poll(&pf, 1, 100) > 0 && read(p[0], &b, 1) == 0)
+                eof = 1;
+        }
+        if (daemon) {
+            check("PD_DAEMON: the child outlives its descriptor's close", !eof, "%ld", eof);
+            kill(c, SIGKILL);
+            waitpid(c, NULL, 0);
+        } else {
+            check("the last close of a process descriptor kills the child", eof, "%ld", eof);
+        }
+        close(p[0]);
+    }
 }
 
 int main(int argc, char **argv)
 {
     snprintf(dir, sizeof dir, "%s/fxcap.%d", argc > 1 ? argv[1] : "/tmp", (int)getpid());
     mkdir(dir, 0755);
+    argv_linux = argc > 2 ? argv[2] : NULL;
     rights();
+    pdclose();
+    /* reopening a limited descriptor through /dev/fd/N must not widen it (review) */
+    {
+        char p2[600];
+        path(p2, "ro");
+        int fd = open(p2, O_RDWR | O_CREAT, 0644);
+        cap_rights_t r;
+        cap_rights_init(&r, CAP_READ, CAP_FSTAT);
+        cap_rights_limit(fd, &r);
+        char dev[32];
+        snprintf(dev, sizeof dev, "/dev/fd/%d", fd);
+        errno = 0;
+        refused("open /dev/fd/N for writing when N is read-only: ENOTCAPABLE", open(dev, O_RDWR), ENOTCAPABLE);
+        close(fd);
+    }
     fflush(stdout);
     pid_t c = fork();
     if (c == 0) {

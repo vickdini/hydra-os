@@ -270,6 +270,10 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
     let h = a[0] as u32;
     // wave13 GFX begin: the request's network namespace
     let label = m.label as u32;
+    let creates = matches!(label, MSG_NETS_TCP_CONNECT | MSG_NETS_TCP_BIND | MSG_NETS_UDP_OPEN | MSG_NETS_ICMP_OPEN);
+    if creates && !netns::admit((a[3] >> 32) as u32) {
+        return Some(result(-105)); // ENOBUFS (review: NETS_MAX_STACKS)
+    }
     netns::enter(match label {
         MSG_NETS_TCP_CONNECT | MSG_NETS_TCP_BIND | MSG_NETS_UDP_OPEN | MSG_NETS_ICMP_OPEN => (a[3] >> 32) as u32,
         MSG_NETS_LIST => a[3] as u32,
@@ -602,7 +606,7 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
                 (Some(x), Some(y)) => (x, y),
                 _ => return result(EINVAL),
             };
-            let r = netns::NET.lock().add_pair(kind, ns, &na, peer_ns, &nb);
+            let r = netns::NET.lock().add_pair_at(kind, ns, &na, peer_ns, &nb, a[3] as u32);
             IFACE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             return match r {
                 Ok((ia, ib)) => reply([0, ia as u64, ib as u64, 0]),
@@ -629,6 +633,7 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
         MSG_NETS_ROUTE => netns::NET.lock().route(ns, ip_of(a[1]), (a[1] >> 32) as u8, ip_of(a[2]), (a[3] >> 32) as u32, a[3] & 1 != 0).map_or_else(|e| e, |()| 0),
         MSG_NETS_NS_GONE => {
             netns::NET.lock().ns_gone(ns);
+            netns::drop_ns(ns);
             0
         }
         _ => ENOSYS,
@@ -681,14 +686,27 @@ fn list(st: &State, kind: u64, off: u64, cap: u64) -> i64 {
 /// Publishes readiness changes, the interface and counters; rings the doorbell if any
 /// socket changed.
 fn publish(st: &mut State) {
-    // wave13 GFX: every namespace's sockets (one readiness table)
+    // wave13 GFX: the sockets of every namespace entered since the last round (one readiness
+    // table); the idle namespaces' words stand
     let mut words = Vec::new();
-    netns::each(|_| words.extend(stack::readiness()));
+    let visited = netns::take_touched();
+    for &ns in &visited {
+        netns::enter(ns);
+        words.extend(stack::readiness());
+    }
+    netns::enter(0);
+    netns::take_touched(); // (the visits above are not changes)
+    let idle = netns::idle_handles(&visited);
     // wave10 GN: the live slots marked with the round's number (no 4 KiB array made and
     // cleared per run)
     st.live.next_round();
     let before = st.event_head;
     let mut slots = Vec::with_capacity(words.len());
+    for h in idle {
+        let slot = stack::slot_of(h);
+        st.live.mark(slot);
+        slots.push(slot);
+    }
     for (id, w) in words {
         let slot = stack::slot_of(id);
         st.live.mark(slot);
@@ -760,7 +778,7 @@ fn background(st: &mut State, poll_nic: bool) {
     // wave13 GFX: loopback, virtual links and closed connections in every namespace
     for _ in 0..16 {
         let mut more = false;
-        netns::each(|_| more |= stack::poll_loopback());
+        netns::each_busy(|_| more |= stack::poll_loopback());
         more |= netns::deliver();
         if !more {
             break;
@@ -768,10 +786,10 @@ fn background(st: &mut State, poll_nic: bool) {
     }
     // wave10 GN: closed connections nobody holds go now, not at the next timer round (every
     // lookup scans the connections)
-    netns::each(|_| stack::forget_closed());
+    netns::each_busy(|_| stack::forget_closed());
     if now >= st.next_timer {
         st.next_timer = now + TIMER_TICKS;
-        netns::each(|_| stack::run_timers());
+        netns::each_busy(|_| stack::run_timers());
         if let Some(msg) = DHCP.lock().timer(now) {
             dhcp_send(&msg);
         }
