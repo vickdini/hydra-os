@@ -60,8 +60,8 @@ fn gdt_layout_follows_linux() {
 // wave13 GFW: FreeBSD's selector layout, switched per CPU
 #[test]
 fn freebsd_layout_switches_entry6_star_and_back() {
-    on_cpu(7);
-    let g = unsafe { &(*gdt::CPU_GDT[7].load(std::sync::atomic::Ordering::Acquire)).0 };
+    on_cpu(12);
+    let g = unsafe { &(*gdt::CPU_GDT[12].load(std::sync::atomic::Ordering::Acquire)).0 };
     use x86_64::structures::gdt::DescriptorFlags as F;
     assert!(!segments::layout_fbsd());
     host::MSR_WRITES.with_borrow_mut(|l| l.clear());
@@ -96,7 +96,7 @@ fn freebsd_layout_switches_entry6_star_and_back() {
 
 #[test]
 fn freebsd_threads_keep_their_bases_whatever_their_selectors() {
-    on_cpu(8);
+    on_cpu(13);
     segments::set_layout(true);
     // Wine's 64-bit code after wrfsbase, with fs still naming a TLS (here: GDT TLS) entry
     let mut b = UserSegs { fs: 13 << 3 | 3, gs: 0, gs_base: 0x5555_0000, tls_base: 0x7777_0000, ..Default::default() };
