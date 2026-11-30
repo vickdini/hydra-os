@@ -899,7 +899,13 @@ pub fn obj_ctl(op: u64, a: u64, b: u64, c: u64) -> i64 {
             };
             let gone: alloc::vec::Vec<FileDescriptor> = {
                 let mut kept = x.objs.kept.lock();
-                raw.chunks_exact(8).filter_map(|t| kept.remove(&u64::from_le_bytes(t.try_into().unwrap()))).collect()
+                raw.chunks_exact(8)
+                    .filter_map(|t| {
+                        let token = u64::from_le_bytes(t.try_into().unwrap());
+                        crate::personality::fbsd_cap::on_drop(token); // wave13 GFX
+                        kept.remove(&token)
+                    })
+                    .collect()
             };
             for d in gone {
                 release_kept(d);
@@ -1095,12 +1101,16 @@ fn take(x: &Host, id: u64, buf: u64, n: u64) -> i64 {
         Err(e) => return e,
     };
     let mut descs = alloc::vec::Vec::with_capacity(n as usize);
+    let mut caps = alloc::vec::Vec::with_capacity(n as usize); // wave13 GFX: Capsicum rights
     {
         let t = fds.lock();
         for e in raw.chunks_exact(24) {
             let fd = u64::from_le_bytes(e[0..8].try_into().unwrap()) as i64;
             match (fd >= 0).then(|| t.get(fd as usize)).flatten() {
-                Some(d) => descs.push(d.clone()),
+                Some(d) => {
+                    descs.push(d.clone());
+                    caps.push(t.cap_get(fd as usize).cloned()); // wave13 GFX
+                }
                 None => return EBADF,
             }
         }
@@ -1116,6 +1126,7 @@ fn take(x: &Host, id: u64, buf: u64, n: u64) -> i64 {
             let token = NEXT_PIN.fetch_add(1, Ordering::Relaxed);
             out[i * 24 + 8..i * 24 + 16].copy_from_slice(&token.to_le_bytes());
             out[i * 24 + 16..i * 24 + 24].copy_from_slice(&describe(&d, x.id).to_le_bytes());
+            crate::personality::fbsd_cap::on_take(token, caps[i].take()); // wave13 GFX
             kept.insert(token, d);
         }
     }
@@ -1152,6 +1163,7 @@ fn give(x: &Host, id: u64, buf: u64, nf: u64) -> i64 {
         match t.alloc_fd(d.clone()) {
             Ok(fd) => {
                 t.set_cloexec(fd, cloexec);
+                crate::personality::fbsd_cap::on_give(token, &mut t, fd); // wave13 GFX
                 drop(t);
                 // (the kept reference moved into the table)
                 drop(d);

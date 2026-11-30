@@ -687,6 +687,11 @@ pub struct FdTable {
     /// Which descriptors hold a server object (null until the first one comes): read without
     /// the table's lock by the forwarding trap ([`SrvBits`]).
     srv: SrvPtr,
+    // wave13 GFX begin: Capsicum: the descriptors whose rights are limited (None: none is;
+    // every other descriptor has all rights). Copied by fork, dup, dup2 and F_DUPFD; a slot
+    // that gets a new descriptor loses its entry.
+    caps: Option<alloc::boxed::Box<alloc::collections::BTreeMap<usize, crate::personality::fbsd_cap_rules::CapEntry>>>,
+    // wave13 GFX end
 }
 
 /// Descriptors below this number have a bit each in [`SrvBits`]; above it one flag covers all.
@@ -808,6 +813,7 @@ impl FdTable {
             root_mnt: 0,
             cwd_mnt: 0,
             srv: SrvPtr::new(),
+            caps: None, // wave13 GFX
         }
     }
 
@@ -877,6 +883,7 @@ impl FdTable {
                 self.srv.note(i, Some(&desc));
                 self.fds[i] = Some(desc);
                 self.cloexec[i] = false;
+                self.cap_clear(i); // wave13 GFX
                 Ok(i)
             }
             None => Err("Process file descriptor table is full (EMFILE)"),
@@ -1088,6 +1095,7 @@ impl FdTable {
         self.ensure(fd);
         self.cloexec[fd] = false;
         self.srv.note(fd, desc.as_ref());
+        self.cap_clear(fd); // wave13 GFX
         core::mem::replace(&mut self.fds[fd], desc)
     }
 
@@ -1143,6 +1151,7 @@ impl FdTable {
         };
         self.cloexec[fd] = false;
         self.srv.note(fd, None);
+        self.cap_clear(fd); // wave13 GFX
         if by_owner {
             crate::personality::fbsd_kq::on_close(fd, desc.object_id()); // wave12 GFN: knotes go
         }
@@ -1199,6 +1208,7 @@ impl FdTable {
         self.srv.note(newfd, Some(&desc));
         self.fds[newfd] = Some(desc);
         self.cloexec[newfd] = false;
+        self.cap_copy(oldfd, newfd); // wave13 GFX
         Ok(newfd)
     }
 
@@ -1283,8 +1293,49 @@ impl FdTable {
             FileDescriptor::PipeWrite(pipe) => pipe.lock().add_writer(),
             _ => {}
         }
-        self.alloc_fd_from(desc, min)
+        // wave13 GFX: the copy keeps the original's Capsicum rights
+        let n = self.alloc_fd_from(desc, min)?;
+        self.cap_copy(oldfd, n);
+        Ok(n)
     }
+
+    // wave13 GFX begin: Capsicum rights (`crate::personality::fbsd_cap`)
+    /// Descriptor `fd`'s limited rights (`None`: all rights).
+    pub fn cap_get(&self, fd: usize) -> Option<&crate::personality::fbsd_cap_rules::CapEntry> {
+        self.caps.as_ref().and_then(|m| m.get(&fd))
+    }
+
+    /// Whether some descriptor has limited rights.
+    pub fn caps_used(&self) -> bool {
+        self.caps.as_ref().is_some_and(|m| !m.is_empty())
+    }
+
+    /// Sets descriptor `fd`'s rights (all rights: the entry goes).
+    pub fn cap_set(&mut self, fd: usize, e: crate::personality::fbsd_cap_rules::CapEntry) {
+        if e.is_all() {
+            self.cap_clear(fd);
+        } else {
+            self.caps.get_or_insert_with(Default::default).insert(fd, e);
+        }
+    }
+
+    /// Gives `to` the rights of `from`.
+    pub fn cap_copy(&mut self, from: usize, to: usize) {
+        match self.cap_get(from).cloned() {
+            Some(e) if from != to => self.cap_set(to, e),
+            Some(_) => {}
+            None => self.cap_clear(to),
+        }
+    }
+
+    /// Descriptor `fd` has all rights again (its slot got a new descriptor or was closed).
+    #[inline]
+    fn cap_clear(&mut self, fd: usize) {
+        if let Some(m) = self.caps.as_mut() {
+            m.remove(&fd);
+        }
+    }
+    // wave13 GFX end
 }
 
 impl Default for FdTable {

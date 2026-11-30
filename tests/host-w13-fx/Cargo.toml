@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w13_fx"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group FX's host unit tests (wave 13): Capsicum rules (src/personality/fbsd_cap_rules.rs), jail parameters, network stack selection"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

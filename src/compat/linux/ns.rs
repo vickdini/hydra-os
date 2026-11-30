@@ -155,6 +155,13 @@ pub struct Ns {
     pub uts: u64,
     /// Cgroup namespace.
     pub cgroup: u64,
+    // wave13 GFX begin: not namespaces, but inherited the same way (every child, kept by
+    // execve, never left): FreeBSD's Capsicum capability mode and the jail the process is in
+    /// Capsicum capability mode (`cap_enter`).
+    pub cap_mode: bool,
+    /// The jail (`crate::personality::fbsd_jail`; 0: none, the host).
+    pub jail: u32,
+    // wave13 GFX end
 }
 
 impl Ns {

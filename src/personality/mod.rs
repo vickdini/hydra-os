@@ -41,6 +41,10 @@
 
 pub mod abi;
 pub mod fbsd_calls;
+// wave13 GFX begin: Capsicum and jails (handlers 270..=299)
+pub mod fbsd_cap;
+pub mod fbsd_cap_rules;
+// wave13 GFX end
 // wave12 CT begin: calls added after the kyua numbers (12-C)
 pub mod fbsd_ct;
 pub mod fbsd_ct_xlat;
@@ -415,7 +419,14 @@ pub fn syscall(frame: &mut SyscallFrame, fpu: *mut FpuState, t: &'static Table) 
     // What the task dump shows: 0x2_0000 + the personality's number
     crate::task::CURRENT_SYSCALL.store(0x2_0000 | nr, Ordering::Relaxed);
     let mut linux_nr = u64::MAX;
-    let ret = match e & 7 {
+    // wave13 GFX begin: Capsicum's gate (one relaxed load until some process uses it)
+    let capsicum = fbsd_cap::ACTIVE.load(Ordering::Relaxed) && t.pers == TaskPersonality::FreeBsd;
+    let passed = if capsicum { fbsd_cap::gate(nr, &args, frame) } else { Ok(fbsd_cap::Passed::default()) };
+    let ret = if let Err(err) = passed {
+        Ret::of(err)
+    } else {
+    // wave13 GFX end
+    match e & 7 {
         R_LINUX_AS => {
             linux_nr = arg as u64;
             frame.rax = linux_nr;
@@ -436,7 +447,13 @@ pub fn syscall(frame: &mut SyscallFrame, fpu: *mut FpuState, t: &'static Table) 
             }
             Ret::of(ENOSYS)
         }
-    };
+    }
+    }; // wave13 GFX
+    // wave13 GFX begin: a new descriptor takes the rights of the one it came from
+    if let (true, Ok(p)) = (capsicum, passed) {
+        fbsd_cap::after(nr, p, ret.r);
+    }
+    // wave13 GFX end
     crate::task::CURRENT_SYSCALL.store(u64::MAX, Ordering::Relaxed);
     // wave12 GFN begin: `linux trace on [filter]` shows FreeBSD calls too (personality number,
     // arguments, internal result)

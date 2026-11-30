@@ -395,6 +395,26 @@ int main(int argc, char **argv)
         check("fbsdshm: no DIR/fbsdshm.elf (add fbsdshm to the suite's EXTRA_TESTS)", 0, -1, "");
     }
 
+    /* wave13 GFX begin: Capsicum (tests/freebsd/fxcap.c: rights, capability mode, process
+     * descriptors) and base programs that enter capability mode through capsicum_helpers */
+    snprintf(path, sizeof path, "%s/fxcap.elf", dir);
+    if (copy(path, ROOT "/tmp/fxcap") == 0) {
+        char *fx[] = { "/tmp/fxcap", "/tmp", NULL };
+        st = run(fx, out, sizeof out, 60);
+        check("fxcap (Capsicum rights, capability mode, pdfork/pdwait)", st == 0 && strstr(out, "FXCAP-DONE fails=0"), st, out);
+    } else {
+        check("fxcap: no DIR/fxcap.elf (add fxcap to the suite's EXTRA_TESTS)", 0, -1, "");
+    }
+    {
+        char *wc[] = { "/usr/bin/wc", "-l", "/etc/passwd", NULL };
+        st = run(wc, out, sizeof out, 30);
+        check("wc -l (enters capability mode)", st == 0 && strstr(out, "/etc/passwd") != NULL, st, out);
+        char *ct[] = { "/bin/sh", "-c", "echo capsicum | /bin/cat", NULL };
+        st = run(ct, out, sizeof out, 30);
+        check("cat on a pipe (enters capability mode)", st == 0 && strstr(out, "capsicum") != NULL, st, out);
+    }
+    /* wave13 GFX end */
+
     printf("FBSDRUN-DONE fails=%d\n", fails);
     return fails != 0;
 }

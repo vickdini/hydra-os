@@ -504,6 +504,15 @@ pub struct Process {
     /// wave13 FC: the process id and job-control stop (procctl's reaper tree).
     pub pid: u64,
     pub stopped: bool,
+    /// wave13 GFX: the namespace word the Capsicum and jail code read.
+    pub ns: FakeNs,
+}
+
+/// wave13 GFX: *stub* the parts of `compat::linux::ns::Ns` Capsicum and jails read.
+#[derive(Default, Clone)]
+pub struct FakeNs {
+    pub cap_mode: bool,
+    pub jail: u32,
 }
 
 /// Process table (shared by all test threads, like the kernel's). Key by tgid.
@@ -577,6 +586,13 @@ impl<T> PerCpuPtr<T> {
 /// `crate::compat::linux`.
 pub mod linux_stubs {
     use super::*;
+
+    /// wave13 GFX: *stub* `compat::linux::recent` (openat2's walk): every lookup stays below.
+    pub mod recent {
+        pub fn beneath_ok(_f: &crate::arch::syscall::SyscallFrame, _dirfd: u64, path: &str, _follow: bool) -> Result<(), i64> {
+            if path.contains("escape") { Err(-18) } else { Ok(()) }
+        }
+    }
 
     thread_local! {
         /// Linux calls run through `dispatch_linux_syscall`: (nr, args).
