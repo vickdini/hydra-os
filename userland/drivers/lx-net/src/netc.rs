@@ -100,7 +100,77 @@ fn bits(w: u64) -> u64 {
 pub fn gone() {
     GEN.fetch_add(1, Ordering::AcqRel);
     TAIL.store(0, Ordering::Release);
+    // wave13 GFX: the next net-server gets the virtual links back
+    REPLAY.store(true, Ordering::Release);
 }
+
+// wave13 GFX begin: the virtual network configuration (links, addresses, routes) lives in
+// net-server, which keeps no state across a restart; every change made through here is kept in
+// a journal and sent again, in order, to the next instance (the same order makes the same
+// interface indexes and names). Sockets do not come back: programs make new ones.
+/// One change: the request and the name data it carried (names in the data area).
+struct Entry {
+    label: u32,
+    args: [u64; 4],
+    /// Bytes for the data area, and the argument their offset goes in.
+    data: Option<(Vec<u8>, usize)>,
+}
+
+static JOURNAL: spin::Mutex<Vec<Entry>> = spin::Mutex::new(Vec::new());
+static REPLAY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Most changes kept.
+const JOURNAL_MAX: usize = 4096;
+
+/// Sends change `label` and keeps it when net-server took it.
+fn change(label: u32, mut args: [u64; 4], data: Option<(&[u8], usize)>) -> Result<[u64; 4], i64> {
+    replay_if_due();
+    let r = match data {
+        Some((d, at)) => {
+            let reg = Region::take();
+            reg.bytes()[..d.len()].copy_from_slice(d);
+            args[at] = reg.off();
+            request(label, args)
+        }
+        None => request(label, args),
+    };
+    if r.is_ok() {
+        let mut j = JOURNAL.lock();
+        if j.len() < JOURNAL_MAX {
+            j.push(Entry { label, args, data: data.map(|(d, at)| (d.to_vec(), at)) });
+        }
+    }
+    r
+}
+
+/// After a net-server restart, once the new one answers: the journal again.
+fn replay_if_due() {
+    if !REPLAY.load(Ordering::Acquire) || status(NETS_ST_MAGIC) != NETS_MAGIC {
+        return;
+    }
+    if REPLAY.swap(false, Ordering::AcqRel) {
+        let j = JOURNAL.lock();
+        let mut down = false;
+        for e in j.iter() {
+            let mut args = e.args;
+            let r = match &e.data {
+                Some((d, at)) => {
+                    let reg = Region::take();
+                    reg.bytes()[..d.len()].copy_from_slice(d);
+                    args[*at] = reg.off();
+                    request(e.label, args)
+                }
+                None => request(e.label, args),
+            };
+            down |= r == Err(ENETDOWN);
+        }
+        if down {
+            REPLAY.store(true, Ordering::Release);
+        } else if !j.is_empty() {
+            hydra_rt::println!("[lx-net] net-server restarted: {} virtual network changes sent again", j.len());
+        }
+    }
+}
+// wave13 GFX end
 
 /// The handles whose readiness changed since the last call, from net-server's event ring;
 /// `None` when the ring overflowed (everything may have changed).
@@ -270,6 +340,7 @@ pub fn iflist(ns: u32) -> Vec<IfRec> {
     if base().is_none() {
         return Vec::new();
     }
+    replay_if_due();
     let reg = Region::take();
     let cap = (REGION / NETS_IF_RECORD) as u64;
     let Ok(r) = request(MSG_NETS_IFLIST, [ns as u64, reg.off(), cap, 0]) else { return Vec::new() };
@@ -327,12 +398,14 @@ pub fn link_add(kind: u32, ns: u32, name: &str, peer_ns: u32, peer_name: &str) -
     b[..32].fill(0);
     b[..name.len().min(15)].copy_from_slice(&name.as_bytes()[..name.len().min(15)]);
     b[16..16 + peer_name.len().min(15)].copy_from_slice(&peer_name.as_bytes()[..peer_name.len().min(15)]);
-    request(MSG_NETS_LINK_ADD, [ns as u64, kind as u64 | (peer_ns as u64) << 32, reg.off(), 0]).map(|r| (r[1] as u32, r[2] as u32))
+    let names = reg.bytes()[..32].to_vec();
+    drop(reg);
+    change(MSG_NETS_LINK_ADD, [ns as u64, kind as u64 | (peer_ns as u64) << 32, 0, 0], Some((&names, 2))).map(|r| (r[1] as u32, r[2] as u32))
 }
 
 /// Link `index` of namespace `ns`: op 1 up/down, 2 move to namespace `v`, 4 MTU.
 pub fn link_set(ns: u32, index: u32, op: u64, v: u64) -> Result<(), i64> {
-    request(MSG_NETS_LINK_SET, [ns as u64, index as u64, op, v]).map(|_| ())
+    change(MSG_NETS_LINK_SET, [ns as u64, index as u64, op, v], None).map(|_| ())
 }
 
 /// Renames link `index` of namespace `ns`.
@@ -344,22 +417,24 @@ pub fn link_rename(ns: u32, index: u32, name: &str) -> Result<(), i64> {
     let b = reg.bytes();
     b[..16].fill(0);
     b[..name.len().min(15)].copy_from_slice(&name.as_bytes()[..name.len().min(15)]);
-    request(MSG_NETS_LINK_SET, [ns as u64, index as u64, 3, reg.off()]).map(|_| ())
+    let n = reg.bytes()[..16].to_vec();
+    drop(reg);
+    change(MSG_NETS_LINK_SET, [ns as u64, index as u64, 3, 0], Some((&n, 3))).map(|_| ())
 }
 
 /// Deletes link `index` (and its peer).
 pub fn link_del(ns: u32, index: u32) -> Result<(), i64> {
-    request(MSG_NETS_LINK_DEL, [ns as u64, index as u64, 0, 0]).map(|_| ())
+    change(MSG_NETS_LINK_DEL, [ns as u64, index as u64, 0, 0], None).map(|_| ())
 }
 
 /// Adds or deletes an address on link `index`.
 pub fn address(ns: u32, index: u32, ip: [u8; 4], prefix: u8, add: bool) -> Result<(), i64> {
-    request(MSG_NETS_ADDR, [ns as u64, index as u64, addr(ip) | (prefix as u64) << 32, add as u64]).map(|_| ())
+    change(MSG_NETS_ADDR, [ns as u64, index as u64, addr(ip) | (prefix as u64) << 32, add as u64], None).map(|_| ())
 }
 
 /// Adds or deletes a route (`link` 0: the one reaching the gateway).
 pub fn route(ns: u32, dst: [u8; 4], prefix: u8, gw: [u8; 4], link: u32, add: bool) -> Result<(), i64> {
-    request(MSG_NETS_ROUTE, [ns as u64, addr(dst) | (prefix as u64) << 32, addr(gw), add as u64 | (link as u64) << 32]).map(|_| ())
+    change(MSG_NETS_ROUTE, [ns as u64, addr(dst) | (prefix as u64) << 32, addr(gw), add as u64 | (link as u64) << 32], None).map(|_| ())
 }
 
 /// Whether `ip` is one of namespace `ns`'s own addresses.
@@ -499,6 +574,7 @@ pub fn tcp_connect(ip: [u8; 4], port: u16, local_port: Option<u16>) -> Result<u3
 
 /// wave13 GFX: [`tcp_connect`] in network namespace `ns` (net-server's stack of it).
 pub fn tcp_connect_in(ns: u32, ip: [u8; 4], port: u16, local_port: Option<u16>) -> Result<u32, i64> {
+    replay_if_due(); // wave13 GFX
     request(MSG_NETS_TCP_CONNECT, [addr(ip), port as u64, local_port.unwrap_or(0) as u64, tag() | (ns as u64) << 32]).map(|r| r[0] as u32)
 }
 
@@ -576,6 +652,7 @@ pub fn tcp_bind(ip: [u8; 4], port: u16, reuse_addr: bool, reuse_port: bool, v4: 
 
 /// wave13 GFX: [`tcp_bind`] in network namespace `ns`.
 pub fn tcp_bind_in(ns: u32, ip: [u8; 4], port: u16, reuse_addr: bool, reuse_port: bool, v4: bool, v6: bool) -> Result<(u32, u16), i64> {
+    replay_if_due(); // wave13 GFX
     let flags = reuse_addr as u64 | (reuse_port as u64) << 1 | (v4 as u64) << 2 | (v6 as u64) << 3;
     request(MSG_NETS_TCP_BIND, [addr(ip), port as u64, flags, tag() | (ns as u64) << 32]).map(|r| (r[0] as u32, r[1] as u16))
 }
@@ -619,6 +696,7 @@ pub fn udp_open(port: u16) -> Result<u32, i64> {
 
 /// wave13 GFX: [`udp_open`] in network namespace `ns`.
 pub fn udp_open_in(ns: u32, port: u16) -> Result<u32, i64> {
+    replay_if_due(); // wave13 GFX
     request(MSG_NETS_UDP_OPEN, [port as u64, 0, 0, tag() | (ns as u64) << 32]).map(|r| r[0] as u32)
 }
 
@@ -672,6 +750,7 @@ pub fn icmp_open(raw: bool, v6: bool) -> u32 {
 
 /// wave13 GFX: [`icmp_open`] in network namespace `ns`.
 pub fn icmp_open_in(ns: u32, raw: bool, v6: bool) -> u32 {
+    replay_if_due(); // wave13 GFX
     request(MSG_NETS_ICMP_OPEN, [raw as u64, v6 as u64, 0, tag() | (ns as u64) << 32]).map_or(0, |r| r[0] as u32)
 }
 
