@@ -77,6 +77,32 @@ static void logmsg(const char *fmt, ...) {
     va_end(ap);
 }
 
+#define PROG "sd-user"
+/* wave13 GSA: timing trace (only when /etc/hydra/cgtrace exists): monotonic ms per event,
+ * appended to /tmp/cgtrace.log (the login budget's measurements) */
+static int cg_tracing = -1;
+static void cgtrace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void cgtrace(const char *fmt, ...) {
+    if (cg_tracing <= 0) /* (looked at again until found: it may appear after start) */
+        cg_tracing = access("/etc/hydra/cgtrace", F_OK) == 0;
+    if (!cg_tracing)
+        return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    char tf[64];
+    snprintf(tf, sizeof tf, "/tmp/cgtrace-%s-%u.log", PROG, (unsigned)getuid());
+    FILE *f = fopen(tf, "ae");
+    if (!f)
+        return;
+    fprintf(f, "%llu.%03llu %s[%d] ", (unsigned long long)ts.tv_sec, (unsigned long long)ts.tv_nsec / 1000000, PROG, (int)getpid());
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
 /* ---------- units ---------- */
 
 struct unit {
@@ -88,6 +114,7 @@ struct unit {
     char rel[400];  /* group below base_abs (e.g. app.slice/app-firefox-1.scope) */
     char path[400]; /* object path */
     int scope;      /* made here (removed when empty) */
+    int pending;    /* its processes are still being moved (hydra-logind): not collected */
 };
 
 static struct unit units[MAX_UNITS];
@@ -245,6 +272,34 @@ static void reply_job(DBusMessage *m, const char *unit) {
     job_signals(id, job, unit);
 }
 
+/* A job answered at once whose work goes on (JobNew now, JobRemoved by `job_done`). */
+static unsigned reply_job_started(DBusMessage *m, const char *unit) {
+    char job[96];
+    unsigned id = next_job++;
+    snprintf(job, sizeof job, ROOT_PATH "/job/%u", id);
+    const char *j = job;
+    DBusMessage *r = dbus_message_new_method_return(m);
+    dbus_message_append_args(r, DBUS_TYPE_OBJECT_PATH, &j, DBUS_TYPE_INVALID);
+    send_reply(r);
+    dbus_uint32_t i = id;
+    DBusMessage *sig = dbus_message_new_signal(ROOT_PATH, MANAGER_IFACE, "JobNew");
+    dbus_message_append_args(sig, DBUS_TYPE_UINT32, &i, DBUS_TYPE_OBJECT_PATH, &j, DBUS_TYPE_STRING, &unit, DBUS_TYPE_INVALID);
+    emit(sig);
+    return id;
+}
+
+/* The end of job `id` of `unit` (`result`: "done" or "failed"). */
+static void job_done(unsigned id, const char *unit, const char *result) {
+    char job[96];
+    snprintf(job, sizeof job, ROOT_PATH "/job/%u", id);
+    const char *j = job;
+    dbus_uint32_t i = id;
+    DBusMessage *sig = dbus_message_new_signal(ROOT_PATH, MANAGER_IFACE, "JobRemoved");
+    dbus_message_append_args(sig, DBUS_TYPE_UINT32, &i, DBUS_TYPE_OBJECT_PATH, &j, DBUS_TYPE_STRING, &unit, DBUS_TYPE_STRING, &result,
+                             DBUS_TYPE_INVALID);
+    emit(sig);
+}
+
 static DBusMessage *reply_path(DBusMessage *m, const char *path) {
     DBusMessage *r = dbus_message_new_method_return(m);
     dbus_message_append_args(r, DBUS_TYPE_OBJECT_PATH, &path, DBUS_TYPE_INVALID);
@@ -311,16 +366,70 @@ static int write_pid(unsigned pid, const char *rel) {
     return e;
 }
 
-/* Asks hydra-logind to move `n` processes `pids` (at most 16) of this user from its session
- * scope into group `rel` (one system-bus call for them all). 0 or an errno. */
-static int attach_by_logind(const unsigned *pids, int n, const char *rel) {
-    DBusError err;
-    dbus_error_init(&err);
-    DBusConnection *sys = dbus_bus_get(DBUS_BUS_SYSTEM, &err);
-    if (!sys) {
-        dbus_error_free(&err);
-        return EACCES;
+/* The system bus (hydra-logind), connected on first use and polled with the session bus. */
+static DBusConnection *sysbus;
+
+static DBusConnection *system_bus(void) {
+    if (!sysbus) {
+        DBusError err;
+        dbus_error_init(&err);
+        sysbus = dbus_bus_get(DBUS_BUS_SYSTEM, &err);
+        if (!sysbus) {
+            dbus_error_free(&err);
+            return NULL;
+        }
+        dbus_connection_set_exit_on_disconnect(sysbus, FALSE);
     }
+    return sysbus;
+}
+
+/* A move hydra-logind is doing for a unit whose job was answered already. */
+struct pending_move {
+    char name[256];
+    unsigned job;
+    unsigned long long t0;
+};
+
+static unsigned long long mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void drop_unit(int s);
+
+/* hydra-logind's answer: the job is done, or the unit goes (its processes stayed where they
+ * were: the program runs on, outside a scope of its own). */
+static void moved_by_logind(DBusPendingCall *pc, void *data) {
+    struct pending_move *pm = data;
+    DBusMessage *r = dbus_pending_call_steal_reply(pc);
+    int ok = r && dbus_message_get_type(r) == DBUS_MESSAGE_TYPE_METHOD_RETURN;
+    int s = unit_by_name(pm->name);
+    cgtrace("attach by logind %s: %s after %llu ms", pm->name, ok ? "done" : "failed", mono_ms() - pm->t0);
+    if (!ok) {
+        const char *msg = NULL;
+        if (r)
+            dbus_message_get_args(r, NULL, DBUS_TYPE_STRING, &msg, DBUS_TYPE_INVALID);
+        logmsg("hydra-logind did not move the processes of %s: %s", pm->name, msg ? msg : "no answer");
+    }
+    if (s >= 0) {
+        units[s].pending = 0;
+        if (!ok)
+            drop_unit(s);
+    }
+    job_done(pm->job, pm->name, ok ? "done" : "failed");
+    if (r)
+        dbus_message_unref(r);
+    dbus_pending_call_unref(pc);
+}
+
+/* Asks hydra-logind (without waiting) to move `n` processes `pids` (at most 16) of this
+ * user from its session scope into group `rel` of unit `unit`, whose job `job` was answered;
+ * the job ends when it answers. 0, or an errno when the call could not be sent. */
+static int attach_by_logind(const unsigned *pids, int n, const char *rel, const char *unit, unsigned job) {
+    DBusConnection *sys = system_bus();
+    if (!sys)
+        return EACCES;
     DBusMessage *q = dbus_message_new_method_call("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
                                                   "HydraAttachToUserGroup");
     dbus_uint32_t p[16];
@@ -328,23 +437,25 @@ static int attach_by_logind(const unsigned *pids, int n, const char *rel) {
         p[i] = pids[i];
     const dbus_uint32_t *pp = p;
     dbus_message_append_args(q, DBUS_TYPE_STRING, &rel, DBUS_TYPE_ARRAY, DBUS_TYPE_UINT32, &pp, n, DBUS_TYPE_INVALID);
-    DBusMessage *r = dbus_connection_send_with_reply_and_block(sys, q, 5000, &err);
+    DBusPendingCall *pc = NULL;
+    int ok = dbus_connection_send_with_reply(sys, q, &pc, 5000) && pc;
     dbus_message_unref(q);
-    if (!r) {
-        logmsg("hydra-logind did not move %d process(es) into %s: %s", n, rel, err.message);
-        dbus_error_free(&err);
+    if (!ok)
         return EACCES;
-    }
-    dbus_message_unref(r);
+    struct pending_move *pm = calloc(1, sizeof *pm);
+    snprintf(pm->name, sizeof pm->name, "%s", unit);
+    pm->job = job;
+    pm->t0 = mono_ms();
+    dbus_pending_call_set_notify(pc, moved_by_logind, pm, free);
+    dbus_connection_flush(sys);
     return 0;
 }
 
-/* Moves processes `pids` into group `rel`: those already in the manager's subtree directly
- * (cgroup v2 delegation), the others (still in the session's scope) in one call to
- * hydra-logind, as systemd's user manager asks PID 1. 0 or an errno (`*bad`: the PID). */
-static int move_pids(const unsigned *pids, int n, const char *rel, unsigned *bad) {
-    unsigned other[16];
-    int no = 0;
+/* Moves the processes of `pids` already in the manager's subtree into group `rel` itself
+ * (cgroup v2 delegation); the others (still in the session's scope) are listed in `other`
+ * (`*no` of them) for hydra-logind. 0 or an errno (`*bad`: the PID). */
+static int move_own(unsigned *pids, int n, const char *rel, unsigned *other, int *no, unsigned *bad) {
+    *no = 0;
     for (int i = 0; i < n; i++) {
         if (in_own_tree(pids[i])) {
             int e = write_pid(pids[i], rel);
@@ -361,14 +472,8 @@ static int move_pids(const unsigned *pids, int n, const char *rel, unsigned *bad
                 *bad = pids[i];
                 return ESRCH;
             }
-            other[no++] = pids[i];
+            other[(*no)++] = pids[i];
         }
-    }
-    if (no) {
-        int e = attach_by_logind(other, no, rel);
-        if (e)
-            *bad = other[0];
-        return e;
     }
     return 0;
 }
@@ -423,7 +528,7 @@ static void drop_unit(int s) {
 /* Scopes whose processes have all exited go (systemd: an exited scope is collected). */
 static void collect(void) {
     for (int i = 0; i < MAX_UNITS; i++)
-        if (units[i].used && units[i].scope && populated(units[i].rel) != 1)
+        if (units[i].used && units[i].scope && !units[i].pending && populated(units[i].rel) != 1)
             drop_unit(i);
 }
 
@@ -529,8 +634,11 @@ static DBusMessage *start_transient(DBusMessage *m) {
     for (int i = 0; i < npids; i++)
         if (!pids[i] && !(pids[i] = sender_pid(m)))
             return error(m, "org.freedesktop.DBus.Error.UnixProcessIdUnknown", "Unknown caller for scope %s", name);
-    unsigned bad = 0;
-    int e = move_pids(pids, npids, rel, &bad);
+    unsigned bad = 0, other[16];
+    int no = 0;
+    cgtrace("scope %s: moving %d", name, npids);
+    int e = move_own(pids, npids, rel, other, &no, &bad);
+    cgtrace("scope %s: own moved (%d), %d for logind", name, e, no);
     if (e) {
         char d[600];
         snprintf(d, sizeof d, "%s/%s", base_abs, rel);
@@ -545,7 +653,22 @@ static DBusMessage *start_transient(DBusMessage *m) {
     if (verbose)
         logmsg("%s (%s): %d process(es), mode %s", name, units[s].desc, npids, mode);
     unit_signal("UnitNew", &units[s]);
-    reply_job(m, name);
+    /* Answered at once (the caller's new process waits for this answer); the processes
+     * still in the session's scope are moved by hydra-logind meanwhile, and the job ends when
+     * that is done (JobRemoved) */
+    unsigned job = reply_job_started(m, name);
+    cgtrace("scope %s: answered", name);
+    if (!no) {
+        job_done(job, name, "done");
+    } else {
+        units[s].pending = 1;
+        if (attach_by_logind(other, no, rel, name, job) != 0) {
+            logmsg("cannot ask hydra-logind to move the processes of %s", name);
+            units[s].pending = 0;
+            drop_unit(s);
+            job_done(job, name, "failed");
+        }
+    }
     return NULL;
 }
 
@@ -909,6 +1032,7 @@ static DBusHandlerResult on_message(DBusConnection *c, DBusMessage *m, void *dat
         return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
     if (verbose)
         logmsg("%s %s.%s from %s", path, iface ? iface : "?", member, dbus_message_get_sender(m));
+    cgtrace("call %s", member);
     collect(); /* (a unit asked for right after its last process went is gone) */
     int s = -1, manager = !strcmp(path, ROOT_PATH);
     if (!manager && !(!strncmp(path, UNIT_PREFIX, strlen(UNIT_PREFIX)) && (s = unit_by_path(path)) >= 0)) {
@@ -948,6 +1072,7 @@ int main(int argc, char **argv) {
     const char *rt = getenv("XDG_RUNTIME_DIR");
     snprintf(state_dir, sizeof state_dir, "%s/hydra-systemd", rt && *rt ? rt : "/tmp");
     struct stat st;
+    cgtrace("start");
     if (stat(base_abs, &st) < 0)
         logmsg("%s is missing (made at login by hydra-logind): scopes will fail", base_abs);
 
@@ -975,15 +1100,30 @@ int main(int argc, char **argv) {
         while (dbus_connection_dispatch(bus) == DBUS_DISPATCH_DATA_REMAINS)
             ;
         dbus_connection_flush(bus);
-        struct pollfd p = {.fd = fd, .events = POLLIN};
-        if (poll(&p, 1, 2000) < 0 && errno != EINTR)
+        /* (hydra-logind's answers come on the system bus) */
+        int sfd = -1;
+        if (sysbus) {
+            while (dbus_connection_dispatch(sysbus) == DBUS_DISPATCH_DATA_REMAINS)
+                ;
+            dbus_connection_flush(sysbus);
+            if (!dbus_connection_get_unix_fd(sysbus, &sfd))
+                sfd = -1;
+        }
+        struct pollfd p[2] = {{.fd = fd, .events = POLLIN}, {.fd = sfd, .events = POLLIN}};
+        /* (emptied scopes are looked for every 5 s while there are scopes; no timer else) */
+        int scopes = 0;
+        for (int i = 0; i < MAX_UNITS && !scopes; i++)
+            scopes = units[i].used && units[i].scope;
+        if (poll(p, sfd >= 0 ? 2 : 1, scopes ? 5000 : -1) < 0 && errno != EINTR)
             break;
-        if (p.revents & (POLLHUP | POLLERR))
+        if (p[0].revents & (POLLHUP | POLLERR))
             break;
-        if (p.revents && !dbus_connection_read_write(bus, 0))
+        if (sfd >= 0 && p[1].revents)
+            dbus_connection_read_write(sysbus, 0);
+        if (p[0].revents && !dbus_connection_read_write(bus, 0))
             break;
         time_t t = time(NULL);
-        if (t - last >= 2) {
+        if (t - last >= 5) {
             last = t;
             collect();
             dbus_connection_flush(bus);

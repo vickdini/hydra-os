@@ -125,4 +125,8 @@ impl Backend for ZfsBackend {
     fn served(&self, cx: &crate::ctx::Ctx, dir: Node, name: &[u8], rest: &[&[u8]]) -> Option<(crate::proto::SvcId, u64)> {
         crate::calls::served::check(self, cx, dir, name, rest, false)
     }
+    // wave13 SA
+    fn pool_object(&self, n: Node) -> bool {
+        mount::tmpfs_of(self.ns, n.mnt).is_none() && crate::fuse::wire::split(n.ino).is_none()
+    }
 }

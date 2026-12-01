@@ -27,6 +27,17 @@ const CAP_DAC_OVERRIDE: u64 = 1 << 1;
 pub const LX_CG_MADE: u64 = 1;
 /// See [`LX_CG_MADE`]: remove a group (`EBUSY` while populated).
 pub const LX_CG_REMOVE: u64 = 2;
+/// See [`LX_CG_MADE`]: the real tree's top object number.
+pub const LX_CG_ROOT: u64 = 3;
+
+/// The pool object number of the Linux root's `/sys/fs/cgroup` (made by `devices` at boot;
+/// 0 before): the one tree whose directories are groups.
+static ROOT_INO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Records the real tree's top (`devices::populate`).
+pub fn set_root_ino(ino: u64) {
+    ROOT_INO.store(ino, core::sync::atomic::Ordering::Relaxed);
+}
 
 /// The group and file `abs` names, when it is an interface file of a group that exists.
 pub fn file_of(abs: &str) -> Option<(String, Kind)> {
@@ -202,12 +213,22 @@ pub fn svc_ctl(h: crate::ipc::protocol::SvcId, a: u64, b: u64, c: u64) -> i64 {
     if crate::lx::svc::host_of(crate::ipc::protocol::LXS_VFS) != h {
         return rules::EPERM;
     }
+    let root = ROOT_INO.load(core::sync::atomic::Ordering::Relaxed);
+    if a & 0xFF == LX_CG_ROOT {
+        return if root == 0 { -11 } else { root as i64 }; // (EAGAIN before boot made it)
+    }
     let len = (a >> 8) as usize;
-    if len == 0 || len > rules::PATH_MAX {
+    if len <= 8 || len > rules::PATH_MAX + 8 {
         return rules::EINVAL;
     }
     let Ok(raw) = super::vfs::copy_in(b, len) else { return -14 };
-    let Ok(g) = core::str::from_utf8(&raw) else { return rules::EINVAL };
+    // (the tree vfs-server walked must be the real one: a directory a caller's own mount
+    // namespace or root shows at /sys/fs/cgroup is not; EXDEV)
+    let ino = u64::from_le_bytes(raw[..8].try_into().unwrap_or([0; 8]));
+    if root == 0 || ino != root {
+        return -18;
+    }
+    let Ok(g) = core::str::from_utf8(&raw[8..]) else { return rules::EINVAL };
     if !rules::group_ok(g) {
         return rules::EINVAL;
     }

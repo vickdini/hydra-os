@@ -3422,4 +3422,8 @@ pub const LX_FH_CGROUP: u64 = 87;
 pub const LX_CG_MADE: u64 = 1;
 /// See [`LX_FH_CGROUP`].
 pub const LX_CG_REMOVE: u64 = 2;
+/// [`LX_FH_CGROUP`]: the pool object number of the real tree's top (`/sys/fs/cgroup` of the
+/// Linux root, made at boot). `LX_CG_MADE`/`LX_CG_REMOVE` name it in their buffer's first 8
+/// bytes (little endian; the path follows), and the kernel refuses another (`EXDEV`).
+pub const LX_CG_ROOT: u64 = 3;
 // wave13 GSA end

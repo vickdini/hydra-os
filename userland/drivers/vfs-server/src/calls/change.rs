@@ -17,7 +17,7 @@ use crate::cache;
 use crate::ctx::{Ctx, Node};
 use crate::fs::fsproto::{suid_killed, Attr, SetAttr, FS_MKDIR, FS_RENAME, FS_RMDIR, FS_SETATTR, FS_SYMLINK, FS_UNLINK};
 use crate::policy::{self, ll};
-use crate::proto::{LX_CG_MADE, LX_CG_REMOVE, LX_FH_CGROUP}; // wave13 SA
+use crate::proto::{LX_CG_MADE, LX_CG_REMOVE, LX_CG_ROOT, LX_FH_CGROUP}; // wave13 SA
 use alloc::vec::Vec; // wave13 SA
 use crate::proto::{LxCall, LX_FHC_ALL_ATTRS, LX_FHC_ATTR, LX_FHC_GONE, LX_FHC_NAMES, LX_FHC_TRUNC, LX_FH_CHANGED, LX_FH_NOTRUNC, LX_FS_FANOTIFY, LX_FS_INOTIFY};
 use crate::walk::{self, Backend, ParentWalked};
@@ -426,7 +426,7 @@ pub fn mkdir(cx: &Cx) -> Result<i64, i64> {
     // wave13 SA: the group exists (the kernel's table refused it: the directory goes again)
     if let (Ok(_), Some(base)) = (&r, &cgroup) {
         let g = cgroup_join(base, &p.name);
-        if let Err(e) = sys::lx_obj(LX_FH_CGROUP, LX_CG_MADE | (g.len() as u64) << 8, g.as_ptr() as u64, c.euid as u64 | (c.egid as u64) << 32) {
+        if let Err(e) = cgroup_tell(LX_CG_MADE, &g, c.euid as u64 | (c.egid as u64) << 32) {
             let _ = zfs::request(FS_RMDIR, |w| {
                 w.u64(p.dir.ino);
                 w.bytes(&p.name);
@@ -474,6 +474,20 @@ fn name_in(dir: Node, child: Node) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// Tells the kernel's group table (`LX_FH_CGROUP`) that group `g` was made / is to go: the
+/// buffer is the real tree's top object number (the kernel checks it is its own) and the
+/// path.
+fn cgroup_tell(sub: u64, g: &[u8], ids: u64) -> Result<u64, i64> {
+    let mut buf = super::served::CG_ROOT_INO.load(core::sync::atomic::Ordering::Relaxed).to_le_bytes().to_vec();
+    buf.extend_from_slice(g);
+    sys::lx_obj(LX_FH_CGROUP, sub | (buf.len() as u64) << 8, buf.as_ptr() as u64, ids)
+}
+
+/// The real cgroup tree's top object number, from the kernel (0: not known yet).
+pub fn cgroup_root_ino() -> u64 {
+    sys::lx_obj(LX_FH_CGROUP, LX_CG_ROOT, 0, 0).unwrap_or(0)
 }
 
 /// Group path `base` + `/` + `name`.
@@ -603,7 +617,7 @@ pub fn unlink(cx: &Cx) -> Result<i64, i64> {
                     return Err(-39); // ENOTEMPTY
                 }
                 let g = cgroup_join(&base, &p.name);
-                sys::lx_obj(LX_FH_CGROUP, LX_CG_REMOVE | (g.len() as u64) << 8, g.as_ptr() as u64, 0)?;
+                cgroup_tell(LX_CG_REMOVE, &g, 0)?;
             }
         }
     }

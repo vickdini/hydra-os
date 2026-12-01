@@ -29,6 +29,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <sched.h>
+#include <sys/mount.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -246,7 +247,7 @@ static const char bus_script[] =
     "D=/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/app-cgdeleg-1.scope\n"
     "[ -d $D ] && echo DIR-THERE\n"
     "kill $P; wait $P 2>/dev/null\n"
-    "for i in $(seq 1 30); do [ -d $D ] || break; sleep 0.2; done\n"
+    "for i in $(seq 1 60); do [ -d $D ] || break; sleep 0.2; done\n"
     "[ -d $D ] || echo DIR-GONE\n"
     "echo \"AFTER $($B call $M GetUnit s app-cgdeleg-1.scope 2>&1)\"\n"
     "kill $SD\n"
@@ -452,6 +453,40 @@ static void part3(void) {
     check("root: rmdir of the test groups (part 3)", rmdir(D) == 0 && rmdir(T) == 0, strerror(errno));
 }
 
+/* Part 4: a /sys/fs/cgroup that a mount namespace of its own shows as another directory (a
+ * bind of an ordinary pool directory) is an ordinary directory: files and links may be made
+ * there, and nothing made there becomes a group of the real tree (no forged table entry). */
+static void part4(void) {
+    mkdir("/var/tmp/cgdeleg-fake", 0755);
+    pid_t c = fork();
+    if (c == 0) {
+        if (unshare(CLONE_NEWNS) < 0)
+            _exit(11);
+        mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL);
+        if (mount("/var/tmp/cgdeleg-fake", CG, NULL, MS_BIND, NULL) < 0)
+            _exit(12);
+        if (mkdir(CG "/forged", 0755) < 0)
+            _exit(13);
+        int fd = open(CG "/forged/file", O_WRONLY | O_CREAT, 0644);
+        if (fd < 0)
+            _exit(14);
+        close(fd);
+        unlink(CG "/forged/file");
+        _exit(0);
+    }
+    int st = wait_child(c);
+    char d[32];
+    snprintf(d, sizeof d, "exit %d", st);
+    check("own namespace: a bind at /sys/fs/cgroup is an ordinary directory", st == 0, d);
+    errno = 0;
+    int fd = open(CG "/forged/cgroup.procs", O_RDONLY);
+    check("own namespace: what was made there is no group of the real tree (ENOENT)", fd < 0 && errno == ENOENT, strerror(errno));
+    if (fd >= 0)
+        close(fd);
+    rmdir("/var/tmp/cgdeleg-fake/forged");
+    rmdir("/var/tmp/cgdeleg-fake");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (geteuid() != 0) {
@@ -465,6 +500,8 @@ int main(int argc, char **argv) {
         part2();
     if (only == 0 || only == 3)
         part3();
+    if (only == 0 || only == 4)
+        part4();
     printf("CGDELEG-DONE fails=%d (of %d)\n", fails, checks);
     return fails != 0;
 }

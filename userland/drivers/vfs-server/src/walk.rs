@@ -157,6 +157,11 @@ pub trait Backend {
         None
     }
     // wave10 GV2 end
+    /// wave13 SA: whether `n` is a pool object (not in a tmpfs or a FUSE mount, whose object
+    /// numbers are of another space); yes by default.
+    fn pool_object(&self, _n: Node) -> bool {
+        true
+    }
 }
 
 /// Where a relative path starts.

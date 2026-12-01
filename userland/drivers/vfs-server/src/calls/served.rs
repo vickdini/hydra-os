@@ -89,7 +89,7 @@ pub fn check(be: &dyn Backend, cx: &Ctx, dir: Node, name: &[u8], rest: &[&[u8]],
 /// from the caches, 32 levels at most; wave13 SA: at once no for a directory of another mount).
 pub fn in_cgroup(be: &dyn Backend, cx: &Ctx, dir: Node) -> bool {
     let Some(cg) = cgroup_root(be, cx) else { return false };
-    if dir.mnt != cg.mnt {
+    if dir.mnt != cg.mnt || !be.pool_object(dir) {
         return false;
     }
     let mut d = dir;
@@ -109,9 +109,31 @@ pub fn in_cgroup(be: &dyn Backend, cx: &Ctx, dir: Node) -> bool {
 }
 
 // wave13 SA begin: the cgroup tree's directories (the kernel keeps the table of groups)
-/// The caller's root's `sys/fs/cgroup` (from the caches).
+/// The pool object number of the one real cgroup tree's top (the directory the kernel made
+/// at boot: `LX_FH_CGROUP(LX_CG_ROOT)`); 0 until known. With [`CG_STRICT`] (the service,
+/// not the host tests), only that directory is a cgroup tree: a `/sys/fs/cgroup` that a
+/// caller's own mount namespace or root shows as some other directory (a bind of its own,
+/// a tmpfs, another root such as /freebsd) is an ordinary directory, and nothing done in it
+/// reaches the kernel's table.
+pub static CG_ROOT_INO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// See [`CG_ROOT_INO`].
+pub static CG_STRICT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// How the service learns [`CG_ROOT_INO`] (set at start).
+pub static CG_FETCH: spin::Once<fn() -> u64> = spin::Once::new();
+
+/// The caller's root's `sys/fs/cgroup` (from the caches), when it is the real tree.
 fn cgroup_root(be: &dyn Backend, cx: &Ctx) -> Option<Node> {
-    be.lookup(be.lookup(be.lookup(cx.root, b"sys").ok()?, b"fs").ok()?, b"cgroup").ok()
+    use core::sync::atomic::Ordering::Relaxed;
+    let cg = be.lookup(be.lookup(be.lookup(cx.root, b"sys").ok()?, b"fs").ok()?, b"cgroup").ok()?;
+    if !CG_STRICT.load(Relaxed) {
+        return Some(cg);
+    }
+    let mut real = CG_ROOT_INO.load(Relaxed);
+    if real == 0 {
+        real = CG_FETCH.get().map_or(0, |f| f());
+        CG_ROOT_INO.store(real, Relaxed);
+    }
+    (real != 0 && cg.ino == real && be.pool_object(cg)).then_some(cg)
 }
 
 /// The group path of directory `dir` (below `sys/fs/cgroup`: `""` for the root group, else
