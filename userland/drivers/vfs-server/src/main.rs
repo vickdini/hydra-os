@@ -180,6 +180,9 @@ fn main(args: &[&str]) {
     // wave11 GK: the claims before going online (were after it): a call made meanwhile
     // waits for this instance (the kernel's first-start wait) instead of reaching the kernel
     // wave7 G7-2: the calls go to vfs-server from now on (`calls=0`: none, `calls=4,6,..`: these)
+    // wave13 SA: only the real cgroup tree reaches the kernel's table of groups
+    calls::served::CG_FETCH.call_once(|| calls::change::cgroup_root_ino);
+    calls::served::CG_STRICT.store(true, core::sync::atomic::Ordering::Relaxed);
     println!("[vfs-server] {} file calls claimed", calls::claim_all(args));
     // wave7 G7-3: the mount calls moved so far (`mcalls=0`: none)
     println!("[vfs-server] {} mount calls claimed", mountcalls::claim_all(args));

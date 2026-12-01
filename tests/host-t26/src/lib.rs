@@ -147,6 +147,11 @@ pub mod compat {
         pub mod acl;
         #[path = "../../../../../src/compat/linux/aio.rs"]
         pub mod aio;
+        // wave13 GSA: the cgroup files fs.rs serves
+        #[path = "../../../../../src/compat/linux/cgroup.rs"]
+        pub mod cgroup;
+        #[path = "../../../../../src/compat/linux/cgroup_rules.rs"]
+        pub mod cgroup_rules;
         #[path = "../../../../../src/compat/linux/efivars.rs"]
         pub mod efivars;
         #[path = "../../../../../src/compat/linux/fanotify.rs"]

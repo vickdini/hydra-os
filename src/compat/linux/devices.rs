@@ -475,8 +475,13 @@ fn populate_tree(t: &mut Tree, s: &mut ZfsServer) -> Result<(), i64> {
     t.link(s, &alloc::format!("{}/subsystem", card), "../../../../../class/drm")?;
     t.link(s, &alloc::format!("{}/device", card), &alloc::format!("../../../{}", v.slot))?;
     t.file(s, "/sys/class/drm/version", "drm 1.1.0 20060810\n")?;
-    // The cgroup v2 mount point (its cgroup.procs files are the kernel's)
-    t.dir(s, super::fs::CGROUP_ROOT)?;
+    // The cgroup v2 mount point (its cgroup.procs files are the kernel's; wave13 GSA: the
+    // one tree whose directories are groups, by its object number)
+    let cg = t.dir(s, super::fs::CGROUP_ROOT)?;
+    #[cfg(target_os = "uefi")]
+    super::cgroup::set_root_ino(cg);
+    #[cfg(not(target_os = "uefi"))]
+    let _ = cg;
     t.link(s, "/sys/class/drm/card0", &alloc::format!("../../devices/pci0000:00/{}/drm/card0", v.slot))?;
     t.link(s, "/sys/dev/char/226:0", &alloc::format!("../../devices/pci0000:00/{}/drm/card0", v.slot))?;
     t.node(s, "/dev/dri/card0", super::chardev::makedev(226, 0), video)?;
@@ -729,6 +734,11 @@ MaximumUid=60000
     }
     if let Some(sockact) = boot_binary(s, "/bin/hydra-socket-activate.elf") {
         t.file_bytes(s, "/usr/libexec/hydra-socket-activate", &sockact, 0o755)?;
+    }
+    // wave13 GSA: the user's manager on the session bus (KDE's application scopes;
+    // hydra-session writes its D-Bus activation file)
+    if let Some(sysuser) = boot_binary(s, "/bin/hydra-systemd-user.elf") {
+        t.file_bytes(s, "/usr/libexec/hydra-systemd-user", &sysuser, 0o755)?;
     }
 
     t.file_bytes(

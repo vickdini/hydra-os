@@ -20,6 +20,11 @@ pub mod blockdev;
 pub mod bpf;
 #[cfg(target_os = "uefi")]
 pub mod chardev;
+// wave13 GSA: cgroup v2 interface files and their rules
+#[cfg(target_os = "uefi")]
+pub mod cgroup;
+#[cfg(target_os = "uefi")]
+pub mod cgroup_rules;
 #[cfg(target_os = "uefi")]
 pub mod devices;
 #[cfg(target_os = "uefi")]

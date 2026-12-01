@@ -26,7 +26,7 @@ pub mod enc;
 pub mod acl;
 mod make;
 mod xattr;
-mod change;
+pub mod change;
 // wave10 GV2: chdir, fchdir; the names other services serve in `/sys` and `/dev`
 mod cwd;
 pub mod served;

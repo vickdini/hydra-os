@@ -62,6 +62,19 @@ pub mod gdt {
     pub const USER_DS: u16 = 0x1b;
     pub const TLS_ENTRY_MIN: usize = 12;
     pub const TLS_ENTRIES: usize = 3;
+    // wave13 merge fix: FW's FreeBSD layout (mirror of src/arch/gdt.rs)
+    pub const KERNEL_CS: u16 = 0x08;
+    pub const FBSD_UCODE32: u16 = 0x33;
+    pub const FBSD_UDATA: u16 = 0x3b;
+    pub const FBSD_UCODE: u16 = 0x43;
+    pub const fn user_cs_ss(fbsd: bool) -> (u16, u16) {
+        if fbsd { (FBSD_UCODE, FBSD_UDATA) } else { (USER_CS, USER_DS) }
+    }
+    /// GDT entry 6 of a layout: 32-bit user code for FreeBSD, 64-bit user code otherwise.
+    pub fn entry6(fbsd: bool) -> u64 {
+        use x86_64::structures::gdt::DescriptorFlags;
+        if fbsd { DescriptorFlags::USER_CODE32.bits() } else { DescriptorFlags::USER_CODE64.bits() }
+    }
     /// *stub* A CPU's GDT (none is loaded on the host).
     pub struct Gdt(pub [u64; 16]);
     pub static CPU_GDT: [core::sync::atomic::AtomicPtr<Gdt>; crate::arch::smp::MAX_CPUS] =
@@ -136,6 +149,8 @@ pub mod relocate {
 pub mod vdso;
 pub mod syscall {
     pub use crate::fake::{rdmsr, wrmsr};
+    /// wave13 merge fix: the MSR `set_layout` writes.
+    pub const IA32_STAR: u32 = 0xC000_0081;
     /// The saved user registers at syscall entry (same fields and order as the kernel).
     #[repr(C)]
     #[derive(Default, Clone, Debug, PartialEq)]
@@ -206,5 +221,18 @@ pub mod segments {
     }
     pub fn reset_current() {
         crate::fake::rec("segments::reset_current()");
+    }
+    // wave13 merge fix: FW's layout calls (no segments on the host: Linux's layout)
+    pub fn layout_fbsd() -> bool {
+        false
+    }
+    pub fn set_layout(fbsd: bool) {
+        crate::fake::rec(alloc::format!("segments::set_layout({fbsd})"));
+    }
+    pub fn current_selectors() -> (u16, u16, u16, u16) {
+        (0, 0, 0, 0)
+    }
+    pub fn load(_s: &UserSegs, _fs_base: u64, _ldt: Option<&SharedLdt>) {
+        crate::fake::rec("segments::load()");
     }
 }

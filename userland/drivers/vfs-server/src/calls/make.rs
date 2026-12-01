@@ -80,6 +80,7 @@ pub fn mknod(cx: &Cx) -> Result<i64, i64> {
     let k = ctxt::call(c)?;
     let who = &k.who;
     let p = parent(c, who, &path, true)?;
+    super::change::not_in_cgroup(c, who, p.dir)?; // wave13 SA
     let ftype = mode & rules::S_IFMT;
     // Device nodes: root only, and the control group's device programs decide (the kernel's)
     let devnode = ftype == 0o020000 || ftype == 0o060000;
@@ -184,6 +185,7 @@ pub fn link(cx: &Cx) -> Result<i64, i64> {
     c2.at_ino = c.at2_ino;
     c2.at_mnt = c.at2_mnt;
     let p = parent(&c2, &who, &np, true)?;
+    super::change::not_in_cgroup(c, &who, p.dir)?; // wave13 SA
     if attr.is_dir() {
         return Err(EPERM);
     }
@@ -335,6 +337,7 @@ pub fn create(cx: &Cx, k: &Call, path: &[u8], flags: u32, mode: u32) -> Result<M
     }
     let who = &k.who;
     let p = parent_checks(c, who, p, &named, true)?;
+    super::change::not_in_cgroup(c, who, p.dir)?; // wave13 SA
     if let Some(d) = policy::domain(c)? {
         policy::check_dir(&d, p.dir, ll::MAKE_REG)?;
     }

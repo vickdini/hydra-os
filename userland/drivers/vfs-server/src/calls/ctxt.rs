@@ -109,6 +109,10 @@ impl Backend for Walker {
     fn served(&self, cx: &Ctx, dir: Node, name: &[u8], rest: &[&[u8]]) -> Option<(crate::proto::SvcId, u64)> {
         super::served::check(self, cx, dir, name, rest, matches!(self.nr, 2 | 257 | 85))
     }
+    // wave13 SA
+    fn pool_object(&self, n: Node) -> bool {
+        !(n.mnt != 0 && self.view.is_tmpfs(n.mnt)) && !is_fuse(n)
+    }
     // wave10 GV2 end
 }
 

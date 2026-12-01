@@ -17,6 +17,7 @@
 use crate::ctx::{Ctx, Node};
 use crate::proto::{SvcId, LXS_LINUX, LXS_TTY, LX_VFS_PSEUDO_DEVPTS, LX_VFS_PSEUDO_SYS};
 use crate::walk::Backend;
+use alloc::vec::Vec; // wave13 SA
 
 /// The tree a served name may start in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,8 +32,20 @@ pub enum Tree {
 /// tree's top: the walk asks only then; review 3: and the names a walk that starts inside
 /// `/dev/pts` or a control group directory meets: a slave's number, `ptmx`, `cgroup.procs`).
 pub fn may_serve(name: &[u8]) -> bool {
-    matches!(name, b"devices" | b"firmware" | b"fs" | b"pts" | b"ptmx" | b"cgroup.procs") || is_number(name)
+    matches!(name, b"devices" | b"firmware" | b"fs" | b"pts" | b"ptmx") || is_cgroup_file(name) || is_number(name)
 }
+
+// wave13 SA begin: every interface file of a control group is the kernel's
+/// The interface files of a control group directory (the kernel's cgroup files,
+/// `src/compat/linux/cgroup_rules.rs` `FILES`).
+pub const CGROUP_FILES: [&[u8]; 6] =
+    [b"cgroup.procs", b"cgroup.threads", b"cgroup.events", b"cgroup.controllers", b"cgroup.subtree_control", b"cgroup.type"];
+
+/// Whether `name` is a control group's interface file.
+pub fn is_cgroup_file(name: &[u8]) -> bool {
+    CGROUP_FILES.contains(&name)
+}
+// wave13 SA end
 
 /// Whether `name` is a decimal number (a pseudo-terminal slave's name).
 fn is_number(name: &[u8]) -> bool {
@@ -57,7 +70,7 @@ pub fn tree_of(name: &[u8]) -> Tree {
 pub fn check(be: &dyn Backend, cx: &Ctx, dir: Node, name: &[u8], rest: &[&[u8]], open: bool) -> Option<(SvcId, u64)> {
     // review 3: walks that start inside /dev/pts or a control group directory (a descriptor
     // or the working directory there)
-    if name == b"cgroup.procs" {
+    if is_cgroup_file(name) {
         return in_cgroup(be, cx, dir).then_some((0, 0));
     }
     if name == b"ptmx" || is_number(name) {
@@ -73,10 +86,12 @@ pub fn check(be: &dyn Backend, cx: &Ctx, dir: Node, name: &[u8], rest: &[&[u8]],
 }
 
 /// Whether directory `dir` is the caller's root's `sys/fs/cgroup` or below it (climbing `..`
-/// from the caches, 32 levels at most).
-fn in_cgroup(be: &dyn Backend, cx: &Ctx, dir: Node) -> bool {
-    let cg = (|| be.lookup(be.lookup(be.lookup(cx.root, b"sys").ok()?, b"fs").ok()?, b"cgroup").ok())();
-    let Some(cg) = cg else { return false };
+/// from the caches, 32 levels at most; wave13 SA: at once no for a directory of another mount).
+pub fn in_cgroup(be: &dyn Backend, cx: &Ctx, dir: Node) -> bool {
+    let Some(cg) = cgroup_root(be, cx) else { return false };
+    if dir.mnt != cg.mnt || !be.pool_object(dir) {
+        return false;
+    }
     let mut d = dir;
     for _ in 0..32 {
         if d == cg {
@@ -93,6 +108,70 @@ fn in_cgroup(be: &dyn Backend, cx: &Ctx, dir: Node) -> bool {
     false
 }
 
+// wave13 SA begin: the cgroup tree's directories (the kernel keeps the table of groups)
+/// The pool object number of the one real cgroup tree's top (the directory the kernel made
+/// at boot: `LX_FH_CGROUP(LX_CG_ROOT)`); 0 until known. With [`CG_STRICT`] (the service,
+/// not the host tests), only that directory is a cgroup tree: a `/sys/fs/cgroup` that a
+/// caller's own mount namespace or root shows as some other directory (a bind of its own,
+/// a tmpfs, another root such as /freebsd) is an ordinary directory, and nothing done in it
+/// reaches the kernel's table.
+pub static CG_ROOT_INO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// See [`CG_ROOT_INO`].
+pub static CG_STRICT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// How the service learns [`CG_ROOT_INO`] (set at start).
+pub static CG_FETCH: spin::Once<fn() -> u64> = spin::Once::new();
+
+/// The caller's root's `sys/fs/cgroup` (from the caches), when it is the real tree.
+fn cgroup_root(be: &dyn Backend, cx: &Ctx) -> Option<Node> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let cg = be.lookup(be.lookup(be.lookup(cx.root, b"sys").ok()?, b"fs").ok()?, b"cgroup").ok()?;
+    if !CG_STRICT.load(Relaxed) {
+        return Some(cg);
+    }
+    let mut real = CG_ROOT_INO.load(Relaxed);
+    if real == 0 {
+        real = CG_FETCH.get().map_or(0, |f| f());
+        CG_ROOT_INO.store(real, Relaxed);
+    }
+    (real != 0 && cg.ino == real && be.pool_object(cg)).then_some(cg)
+}
+
+/// The group path of directory `dir` (below `sys/fs/cgroup`: `""` for the root group, else
+/// `/a/b`), when it is in the cgroup tree: the names found by climbing `..` and asking
+/// `name_of(parent, child)` for each child's name (16 levels at most).
+pub fn cgroup_path(be: &dyn Backend, cx: &Ctx, dir: Node, name_of: &dyn Fn(Node, Node) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let cg = cgroup_root(be, cx)?;
+    if dir.mnt != cg.mnt {
+        return None;
+    }
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut d = dir;
+    for _ in 0..17 {
+        if d == cg {
+            let mut out = Vec::new();
+            for n in names.iter().rev() {
+                out.push(b'/');
+                out.extend_from_slice(n);
+            }
+            return Some(out);
+        }
+        if d == cx.root {
+            return None;
+        }
+        let p = be.lookup(d, b"..").ok().filter(|p| *p != d)?;
+        names.push(name_of(p, d)?);
+        d = p;
+    }
+    None
+}
+
+/// Whether `name` may name a group directory: no control characters (a newline would forge
+/// lines of `/proc/N/cgroup`), and not an interface file's name.
+pub fn cgroup_name_ok(name: &[u8]) -> bool {
+    !name.is_empty() && name.len() <= 255 && !name.iter().any(|&b| b < 0x20 || b == 0x7f) && !is_cgroup_file(name) && name != b"." && name != b".."
+}
+// wave13 SA end
+
 /// The service serving `name` with `rest` after it, directly below the top of `tree`:
 /// `(service, object)` for the redirect (service 0: the kernel). `open`: the call is an
 /// open (efivars files are redirected only then).
@@ -100,7 +179,7 @@ pub fn served(tree: Tree, name: &[u8], rest: &[&[u8]], open: bool) -> Option<(Sv
     match (tree, name, rest) {
         (Tree::Sys, b"devices", [b"system", b"cpu", b"online" | b"possible" | b"present"]) => Some((LXS_LINUX, LX_VFS_PSEUDO_SYS)),
         (Tree::Sys, b"firmware", [b"efi", b"efivars", n]) if open && !n.is_empty() => Some((LXS_LINUX, LX_VFS_PSEUDO_SYS)),
-        (Tree::Sys, b"fs", [b"cgroup", .., last]) if *last == b"cgroup.procs" => Some((0, 0)),
+        (Tree::Sys, b"fs", [b"cgroup", .., last]) if is_cgroup_file(last) => Some((0, 0)), // wave13 SA: all of them
         // (wave11 GF: an open of the directory itself is the pool's `/dev/pts`: a handle that
         // `*at` calls start from and that the kernel lists through tty-server)
         (Tree::Dev, b"pts", []) if open => None,

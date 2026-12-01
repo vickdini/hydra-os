@@ -17,6 +17,8 @@ use crate::cache;
 use crate::ctx::{Ctx, Node};
 use crate::fs::fsproto::{suid_killed, Attr, SetAttr, FS_MKDIR, FS_RENAME, FS_RMDIR, FS_SETATTR, FS_SYMLINK, FS_UNLINK};
 use crate::policy::{self, ll};
+use crate::proto::{LX_CG_MADE, LX_CG_REMOVE, LX_CG_ROOT, LX_FH_CGROUP}; // wave13 SA
+use alloc::vec::Vec; // wave13 SA
 use crate::proto::{LxCall, LX_FHC_ALL_ATTRS, LX_FHC_ATTR, LX_FHC_GONE, LX_FHC_NAMES, LX_FHC_TRUNC, LX_FH_CHANGED, LX_FH_NOTRUNC, LX_FS_FANOTIFY, LX_FS_INOTIFY};
 use crate::walk::{self, Backend, ParentWalked};
 use crate::zfs;
@@ -27,6 +29,7 @@ const ENOTDIR: i64 = -20;
 const EINVAL: i64 = -22;
 const EXDEV: i64 = -18; // wave10 GV1
 const EACCES: i64 = -13;
+const EBUSY: i64 = -16; // wave13 SA
 
 /// What only the kernel has for a change (wave9 G6b-3: Landlock and ABAC are checked here).
 const NEED: u32 = LX_FS_INOTIFY | LX_FS_FANOTIFY;
@@ -401,6 +404,11 @@ pub fn mkdir(cx: &Cx) -> Result<i64, i64> {
     if let Some(d) = policy::domain(c)? {
         policy::check_dir(&d, p.dir, ll::MAKE_DIR)?;
     }
+    // wave13 SA: a control group: a plain name, and the kernel's table learns it
+    let cgroup = cgroup_dir(c, &who, p.dir)?;
+    if cgroup.is_some() && !super::served::cgroup_name_ok(&p.name) {
+        return Err(EINVAL);
+    }
     // wave11 GF: in a FUSE mount: the daemon's MKDIR (the umask applied here)
     if ctxt::is_fuse(p.dir) {
         let perm = mode as u32 & 0o7777 & !(c.umask as u32);
@@ -415,6 +423,18 @@ pub fn mkdir(cx: &Cx) -> Result<i64, i64> {
         w.u64(c.euid as u64);
         w.u64(c.egid as u64);
     });
+    // wave13 SA: the group exists (the kernel's table refused it: the directory goes again)
+    if let (Ok(_), Some(base)) = (&r, &cgroup) {
+        let g = cgroup_join(base, &p.name);
+        if let Err(e) = cgroup_tell(LX_CG_MADE, &g, c.euid as u64 | (c.egid as u64) << 32) {
+            let _ = zfs::request(FS_RMDIR, |w| {
+                w.u64(p.dir.ino);
+                w.bytes(&p.name);
+            });
+            names_changed(&[p.dir], None);
+            return Err(e);
+        }
+    }
     // wave9 G6b-1: the events of the change for inotify/fanotify
     crate::notify::changed(&r, &who);
     if let Ok(made) = &r {
@@ -426,6 +446,74 @@ pub fn mkdir(cx: &Cx) -> Result<i64, i64> {
     r.map(|_| 0)
 }
 
+// wave13 SA begin: the cgroup tree (no symbolic links, files or renames in it; its groups in
+// the kernel's table)
+/// The group path of directory `dir` when it is in the caller's cgroup tree (`""` for the
+/// root group), `None` elsewhere; `EIO` when its name cannot be found.
+fn cgroup_dir(c: &LxCall, who: &Ctx, dir: Node) -> Result<Option<Vec<u8>>, i64> {
+    let be = ctxt::walker(c)?;
+    if !super::served::in_cgroup(&be, who, dir) {
+        return Ok(None);
+    }
+    super::served::cgroup_path(&be, who, dir, &name_in).map(Some).ok_or(-5)
+}
+
+/// The name of `child` in directory `dir` (a pool directory: its entries searched).
+fn name_in(dir: Node, child: Node) -> Option<Vec<u8>> {
+    let mut cookie = 0;
+    for _ in 0..64 {
+        let batch = zfs::readdir(dir.ino, cookie, 64).ok()?;
+        if batch.is_empty() {
+            return None;
+        }
+        for e in &batch {
+            if e.ino == child.ino && e.name != b"." && e.name != b".." {
+                return Some(e.name.clone());
+            }
+            cookie = e.next_cookie;
+        }
+    }
+    None
+}
+
+/// Tells the kernel's group table (`LX_FH_CGROUP`) that group `g` was made / is to go: the
+/// buffer is the real tree's top object number (the kernel checks it is its own) and the
+/// path.
+fn cgroup_tell(sub: u64, g: &[u8], ids: u64) -> Result<u64, i64> {
+    let mut buf = super::served::CG_ROOT_INO.load(core::sync::atomic::Ordering::Relaxed).to_le_bytes().to_vec();
+    buf.extend_from_slice(g);
+    sys::lx_obj(LX_FH_CGROUP, sub | (buf.len() as u64) << 8, buf.as_ptr() as u64, ids)
+}
+
+/// The real cgroup tree's top object number, from the kernel (0: not known yet).
+pub fn cgroup_root_ino() -> u64 {
+    sys::lx_obj(LX_FH_CGROUP, LX_CG_ROOT, 0, 0).unwrap_or(0)
+}
+
+/// Group path `base` + `/` + `name`.
+fn cgroup_join(base: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut g = base.to_vec();
+    g.push(b'/');
+    g.extend_from_slice(name);
+    g
+}
+
+/// `EPERM` when directory `dir` is in the caller's cgroup tree (symbolic links, files, device
+/// nodes, hard links and renames have no place there).
+pub(super) fn not_in_cgroup(c: &LxCall, who: &Ctx, dir: Node) -> Result<(), i64> {
+    let be = ctxt::walker(c)?;
+    if super::served::in_cgroup(&be, who, dir) {
+        return Err(EPERM);
+    }
+    Ok(())
+}
+
+/// Whether pool directory `dir` has entries (besides `.` and `..`).
+fn has_entries(dir: Node) -> Result<bool, i64> {
+    Ok(zfs::readdir(dir.ino, 0, 4)?.iter().any(|e| e.name != b"." && e.name != b".."))
+}
+// wave13 SA end
+
 /// `symlink(target, path)`, `symlinkat(target, dirfd, path)`.
 pub fn symlink(cx: &Cx) -> Result<i64, i64> {
     let c = &cx.c;
@@ -436,6 +524,7 @@ pub fn symlink(cx: &Cx) -> Result<i64, i64> {
     let path = ctxt::path(cx, ptr, false)?;
     let who = ctxt::caller(c)?;
     let p = parent(c, &who, &path, true)?;
+    not_in_cgroup(c, &who, p.dir)?; // wave13 SA
     // wave9 G6b-3: Landlock
     if let Some(d) = policy::domain(c)? {
         policy::check_dir(&d, p.dir, ll::MAKE_SYM)?;
@@ -516,6 +605,22 @@ pub fn unlink(cx: &Cx) -> Result<i64, i64> {
         let req = if rmdir { crate::fuse::Req::Rmdir { name: p.name } } else { crate::fuse::Req::Unlink { name: p.name } };
         return fuse_names(c, p.dir, req);
     }
+    // wave13 SA: a control group goes only empty (no groups below it) and unpopulated
+    // (the kernel's table: EBUSY)
+    if let (true, Some(v)) = (rmdir, victim) {
+        if let Some(base) = cgroup_dir(c, &who, p.dir)? {
+            if p.name == b"." || p.name == b".." {
+                return Err(EBUSY);
+            }
+            if ctxt::attr_of(c, v)?.is_dir() {
+                if has_entries(v)? {
+                    return Err(-39); // ENOTEMPTY
+                }
+                let g = cgroup_join(&base, &p.name);
+                cgroup_tell(LX_CG_REMOVE, &g, 0)?;
+            }
+        }
+    }
     let r = zfs::request(if rmdir { FS_RMDIR } else { FS_UNLINK }, |w| {
         w.u64(p.dir.ino);
         w.bytes(&p.name);
@@ -569,6 +674,9 @@ pub fn rename(cx: &Cx) -> Result<i64, i64> {
     if src.dir.mnt != dst.dir.mnt {
         return Err(EXDEV);
     }
+    // wave13 SA: nothing moves into, out of or within the cgroup tree
+    not_in_cgroup(c, &who, src.dir)?;
+    not_in_cgroup(c, &who, dst.dir)?;
     ctxt::writable(c, src.dir)?;
     // wave9 GM: moving or replacing an in-memory tmpfs file (wave10 GV1: the kernel says
     // whether its data may follow the name, and frees a replaced one's)

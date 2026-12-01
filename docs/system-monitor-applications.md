@@ -1,7 +1,8 @@
 # KDE System Monitor's Applications view on Hydra (design note, wave 11 Group D)
 
-**Status:** not implemented. System Monitor shows "Applications view is unsupported on
-your system". This note says why, what it needs, and how Hydra could provide it.
+**Status:** implemented in wave 13 (Group SA) as option A; see "As built (wave 13)" at the
+end. Before that, System Monitor showed "Applications view is unsupported on your system".
+This note says why, what it needs, and how Hydra provides it.
 
 ## What System Monitor checks
 
@@ -68,3 +69,58 @@ itself is right as far as Solid goes, but the list misses the disk that matters.
 it needs the root pool's partition reported as the volume mounted at `/` (on Linux,
 UDisks2 does this through libblockdev's ZFS support, which Hydra does not have); left
 for later.
+
+## As built (wave 13, Group SA)
+
+**The tree.** The group directories are ordinary pool directories under `/sys/fs/cgroup`
+(vfs-server makes, lists, removes and chowns them). The interface files in every group
+directory (`cgroup.procs`, `cgroup.threads`, `cgroup.events`, `cgroup.controllers`,
+`cgroup.subtree_control`, `cgroup.type`) are names vfs-server redirects to the kernel
+(`calls/served.rs`), served by the kernel's cgroup mechanism (`src/compat/linux/cgroup.rs`;
+the rules in `cgroup_rules.rs`, host-tested in `tests/host-w13-sa`), which keeps each
+process's group (`Process::cgroup`: inherited at fork; `/proc/N/cgroup`; bpf device
+programs). `cgroup.events` says `populated 1` while the group or one below it has a live
+process. Hydra has no controllers: `cgroup.controllers` is empty and enabling one in
+`cgroup.subtree_control` is `ENOENT`.
+
+**Delegation.** Root's `chown` of a group's `cgroup.procs` (as systemd chowns
+`user@UID.service`) gives the group, and the groups made below it, to that user. Opening a
+group's `cgroup.procs` for writing needs root or its owner; a user may move a process only
+if it is its own (real or effective uid) and it owns both the target group and the common
+ancestor of the process's group and the target (cgroup v2's rule). So a user moves its
+processes freely inside its `user@UID.service` subtree and nowhere else. Not done: `rmdir`
+of a populated group is not refused (vfs-server removes the directory; the processes keep
+their group path, and the stand-in and hydra-logind remove only empty groups), and a
+write naming a group whose directory does not exist is accepted for root.
+
+**At login** hydra-logind makes `user.slice/user-UID.slice/user@UID.service/app.slice`
+(given to the user), the session's `session-N.scope` (root's) and the session bus's
+`app.slice/dbus.service`; it removes empty groups at start, at a session's end and every
+30 s, and when a user's last session ends it ends the processes of the user's application
+scopes (the session bus stays, as before). Its method `HydraAttachToUserGroup(s group, au
+pids)` moves a caller's own processes from its session scope into a group of its subtree
+(the user manager asks PID 1 for this on systemd).
+
+**The stand-in** `hydra-systemd-user` (`userland/hydra-logind/hydra-systemd-user.c`;
+`/usr/libexec/hydra-systemd-user`, started by D-Bus activation of
+`org.freedesktop.systemd1` on the session bus; hydra-session writes the activation file in
+place of systemd's diverted one) answers `Version` = 249, so KDE's launcher (KIO) starts a
+program itself and asks for a scope: `StartTransientUnit("app-<desktop id>-<random>.scope",
+"fail", [Slice, Description, SourcePath, PIDs])` while the new process waits. The stand-in
+makes the directory, moves the PIDs (directly, or through hydra-logind for a process still
+in the session scope) and answers with a job that is done (`JobNew`/`JobRemoved`). Also:
+`GetUnit`, `LoadUnit`, `GetUnitByPID`, `ListUnits`, `StopUnit`, `KillUnit`, `Subscribe`,
+`Unsubscribe`, `SetEnvironment`/`UnsetEnvironment`/`UnsetAndSetEnvironment` (the
+activation environment startplasma sends), `ListUnitFiles(ByPatterns)` (empty: startplasma
+keeps its own start), the Manager's `Version`, `Environment`, `ControlGroup`, and each
+unit's `Id`, `Description`, `ControlGroup`, `Slice`, `ActiveState`; `UnitNew`/
+`UnitRemoved`. Anything else gets a plain D-Bus error. Scopes whose processes have all
+exited are removed within 2 s. A restarted stand-in takes over the scopes it finds (their
+descriptions are kept in `$XDG_RUNTIME_DIR/hydra-systemd/`).
+
+**Seen in a KDE session** (wave 13 SA): Plasma itself, Firefox, Dolphin, Konsole (which
+makes its own `main.scope` and per-tab scopes below its scope, through delegation), System
+Monitor, System Settings, the session's autostart programs and a FreeBSD program started
+from Kickoff through a `.desktop` file are listed with their names, icons, CPU and memory;
+"Quit Application" on one removes it. Programs started from the console or `linux chroot`
+stay in their parent's group.
