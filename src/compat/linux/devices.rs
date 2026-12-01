@@ -478,7 +478,10 @@ fn populate_tree(t: &mut Tree, s: &mut ZfsServer) -> Result<(), i64> {
     // The cgroup v2 mount point (its cgroup.procs files are the kernel's; wave13 GSA: the
     // one tree whose directories are groups, by its object number)
     let cg = t.dir(s, super::fs::CGROUP_ROOT)?;
+    #[cfg(target_os = "uefi")]
     super::cgroup::set_root_ino(cg);
+    #[cfg(not(target_os = "uefi"))]
+    let _ = cg;
     t.link(s, "/sys/class/drm/card0", &alloc::format!("../../devices/pci0000:00/{}/drm/card0", v.slot))?;
     t.link(s, "/sys/dev/char/226:0", &alloc::format!("../../devices/pci0000:00/{}/drm/card0", v.slot))?;
     t.node(s, "/dev/dri/card0", super::chardev::makedev(226, 0), video)?;
