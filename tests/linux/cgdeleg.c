@@ -17,10 +17,18 @@
  * GetUnitByPID, the unit's Id/Description/ControlGroup, an unknown method's error, and the
  * scope removed once its process is gone.
  *
+ * Part 3 (review): the tree holds only group directories (symbolic links, files, device
+ * nodes, hard links and renames refused: EPERM); a group that does not exist has no files
+ * (ENOENT); rmdir of a populated group is EBUSY; a newline in a group name is EINVAL; a
+ * root process that only set its effective uid to the user's is not the user's to move; a
+ * root of its own user namespace owns none of root's groups; a caller in a PID namespace
+ * sees only its namespace's processes in cgroup.procs and cannot move others (ESRCH).
+ *
  * Prints "CGDELEG-DONE fails=N".
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <sched.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -250,7 +258,7 @@ static void part2(void) {
     /* What hydra-logind does at login */
     char cmd[512];
     snprintf(cmd, sizeof cmd, "mkdir -p %s/app.slice/cgdeleg.service && chown 1000:1000 %s %s/app.slice %s/app.slice/cgdeleg.service "
-             "%s/cgroup.procs %s/cgroup.subtree_control", svc, svc, svc, svc, svc, svc);
+             "%s/cgroup.procs %s/app.slice/cgroup.procs %s/app.slice/cgdeleg.service/cgroup.procs", svc, svc, svc, svc, svc, svc, svc);
     check("root: the user's delegated subtree", system(cmd) == 0, NULL);
     FILE *f = fopen("/tmp/cgdeleg-bus.sh", "we");
     if (!f) {
@@ -314,6 +322,136 @@ static void part2(void) {
     system("rm -rf /tmp/cgdeleg-rt /tmp/cgdeleg-bus.sh");
 }
 
+/* Part 3 (review fixes). */
+static void part3(void) {
+    mkdir(T, 0755);
+    mkdir(D, 0755);
+    if (chown(D, U, U) < 0 || chown(D "/cgroup.procs", U, U) < 0)
+        check("root: delegate the test group", 0, strerror(errno));
+    /* Only group directories in the tree, for anyone */
+    errno = 0;
+    check("symlink in the tree refused (EPERM)", symlink("/etc", D "/link") < 0 && errno == EPERM, strerror(errno));
+    errno = 0;
+    check("symlink in the root group refused (EPERM)", symlink("/home", CG "/link") < 0 && errno == EPERM, strerror(errno));
+    errno = 0;
+    int fd = open(D "/file", O_WRONLY | O_CREAT | O_EXCL, 0644);
+    check("file creation in the tree refused (EPERM)", fd < 0 && errno == EPERM, strerror(errno));
+    if (fd >= 0)
+        close(fd);
+    errno = 0;
+    check("mknod (fifo) in the tree refused (EPERM)", mknod(D "/fifo", S_IFIFO | 0644, 0) < 0 && errno == EPERM, strerror(errno));
+    mkdir(D "/r", 0755);
+    errno = 0;
+    check("rename within the tree refused (EPERM)", rename(D "/r", D "/r2") < 0 && errno == EPERM, strerror(errno));
+    errno = 0;
+    mkdir("/var/tmp/cgdeleg-out", 0755);
+    check("rename into the tree refused (EPERM)", rename("/var/tmp/cgdeleg-out", D "/in") < 0 && errno == EPERM, strerror(errno));
+    rmdir("/var/tmp/cgdeleg-out");
+    errno = 0;
+    check("rename out of the tree refused (EPERM)", rename(D "/r", "/var/tmp/cgdeleg-r") < 0 && errno == EPERM, strerror(errno));
+    rmdir(D "/r");
+    /* No files in a group that does not exist */
+    errno = 0;
+    fd = open(T "/nonexistent/cgroup.procs", O_WRONLY);
+    check("cgroup.procs of a group that does not exist: ENOENT", fd < 0 && errno == ENOENT, strerror(errno));
+    if (fd >= 0)
+        close(fd);
+    errno = 0;
+    check("a newline in a group name: EINVAL", mkdir(D "/a\nb", 0755) < 0 && errno == EINVAL, strerror(errno));
+    /* rmdir of a populated group: EBUSY (and the process stays in it) */
+    mkdir(D "/busy", 0755);
+    pid_t k = fork();
+    if (k == 0) {
+        put_pid(D "/busy", 0);
+        pause();
+        _exit(0);
+    }
+    usleep(200000);
+    errno = 0;
+    check("rmdir of a populated group: EBUSY", rmdir(D "/busy") < 0 && errno == EBUSY && populated(D "/busy") == 1, strerror(errno));
+    kill(k, SIGKILL);
+    waitpid(k, NULL, 0);
+    usleep(100000);
+    check("rmdir of the emptied group", rmdir(D "/busy") == 0, strerror(errno));
+    /* A root process that set only its effective uid to the user's */
+    pid_t r = fork();
+    if (r == 0) {
+        put_pid(D, 0);
+        if (setresuid(0, U, 0) < 0)
+            _exit(9);
+        pause();
+        _exit(0);
+    }
+    usleep(200000);
+    mkdir(D "/x", 0755);
+    if (chown(D "/x/cgroup.procs", U, U) < 0) {}
+    pid_t o = fork();
+    if (o == 0) {
+        put_pid(D, 0);
+        as_user(U);
+        int e = put_pid(D "/x", r);
+        _exit(e == -EACCES ? 0 : 1);
+    }
+    check("owner may not move a root process with euid = owner (EACCES)", wait_child(o) == 0, NULL);
+    kill(r, SIGKILL);
+    waitpid(r, NULL, 0);
+    /* Root of its own user namespace (uid 0 mapped to 0): owns none of root's groups */
+    int sync[2];
+    if (pipe(sync) == 0) {
+        pid_t u = fork();
+        if (u == 0) {
+            close(sync[1]);
+            if (unshare(CLONE_NEWUSER) < 0)
+                _exit(8);
+            char c;
+            if (read(sync[0], &c, 1) != 1)
+                _exit(7);
+            int e = put_pid(T, 0);
+            _exit(e == -EACCES ? 0 : 10 + (e < 0 ? -e : e) % 100);
+        }
+        close(sync[0]);
+        usleep(200000);
+        char f[64];
+        snprintf(f, sizeof f, "/proc/%d/setgroups", (int)u);
+        put(f, "deny");
+        snprintf(f, sizeof f, "/proc/%d/gid_map", (int)u);
+        put(f, "0 0 1\n");
+        snprintf(f, sizeof f, "/proc/%d/uid_map", (int)u);
+        put(f, "0 0 1\n");
+        if (write(sync[1], "x", 1) != 1) {}
+        close(sync[1]);
+        int st = wait_child(u);
+        char d[32];
+        snprintf(d, sizeof d, "exit %d", st);
+        check("root of a user namespace may not move into root's group (EACCES)", st == 0, d);
+    }
+    /* A caller in a PID namespace: sees only its own in cgroup.procs, cannot move others */
+    mkdir(D "/ns", 0755);
+    put_pid(D "/ns", 0);
+    pid_t outside = getpid();
+    if (unshare(CLONE_NEWPID) == 0) {
+        pid_t n = fork();
+        if (n == 0) {
+            /* pid 1 of the new namespace, in D/ns with its parent */
+            char t[256], want[32];
+            get(D "/ns/cgroup.procs", t, sizeof t);
+            snprintf(want, sizeof want, "%d\n", (int)outside);
+            int ok_list = strstr(t, "1\n") != NULL && strstr(t, want) == NULL;
+            int e = put_pid(T, outside);
+            if (!(ok_list && e == -ESRCH))
+                printf("  (in the PID namespace: getpid %d, cgroup.procs [%s], write of %d: %d)\n", (int)getpid(), t, (int)outside, e);
+            _exit(ok_list && e == -ESRCH ? 0 : 1);
+        }
+        check("PID namespace: cgroup.procs filtered, others not movable (ESRCH)", wait_child(n) == 0, NULL);
+    } else {
+        check("unshare(CLONE_NEWPID)", 0, strerror(errno));
+    }
+    put_pid(CG, 0);
+    rmdir(D "/x");
+    rmdir(D "/ns");
+    check("root: rmdir of the test groups (part 3)", rmdir(D) == 0 && rmdir(T) == 0, strerror(errno));
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (geteuid() != 0) {
@@ -321,10 +459,12 @@ int main(int argc, char **argv) {
         return 1;
     }
     int only = argc > 1 ? atoi(argv[1]) : 0;
-    if (only != 2)
+    if (only == 0 || only == 1)
         part1();
-    if (only != 1)
+    if (only != 1 && only != 3)
         part2();
+    if (only == 0 || only == 3)
+        part3();
     printf("CGDELEG-DONE fails=%d (of %d)\n", fails, checks);
     return fails != 0;
 }

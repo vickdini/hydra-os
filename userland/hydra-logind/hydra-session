@@ -21,7 +21,8 @@ ping() {
 # so each probe for it by Plasma logs a failed activation instead of getting the plain
 # "not provided" reply of a system without systemd: divert it (dpkg upgrades keep the move)
 f=/usr/share/dbus-1/services/org.freedesktop.systemd1.service
-if [ -e "$f" ] && [ "$(id -u)" = 0 ]; then
+# (wave13 GSA: once; afterwards the diverted copy is there and the name holds Hydra's own file)
+if [ -e "$f" ] && ! [ -e "$f.hydra-disabled" ] && [ "$(id -u)" = 0 ] && ! grep -qs hydra-systemd-user "$f"; then
     dpkg-divert --quiet --local --rename --divert "$f.hydra-disabled" --add "$f"
 fi
 # wave13 GSA: in its place, Hydra's stand-in for the user manager (the part KDE uses to give

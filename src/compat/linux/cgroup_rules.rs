@@ -1,40 +1,49 @@
 //! # cgroup v2 rules (wave 13, Group SA): pure functions of their inputs
 //!
 //! The control-group *directories* are pool directories under `/sys/fs/cgroup` (vfs-server
-//! makes, lists and removes them like any directory); a process's group is the kernel's
-//! `Process::cgroup` path; the interface files in every group directory (`cgroup.procs`,
-//! `cgroup.events`, ...) are the kernel's ([`super::cgroup`]). This file holds the decisions,
-//! host-tested in `tests/host-w13-sa`:
+//! makes, lists and removes them like any directory, and tells the kernel: `LX_FH_CGROUP`);
+//! a process's group is the kernel's `Process::cgroup` path; the interface files in every
+//! group directory (`cgroup.procs`, `cgroup.events`, ...) are the kernel's
+//! ([`super::cgroup`]). This file holds the decisions, host-tested in `tests/host-w13-sa`:
 //!
-//! - **Which file** a path names ([`file_of`]).
-//! - **Owners (delegation).** A group's interface files belong to the user root gave the
-//!   group to (`chown` of its `cgroup.procs`, as systemd chowns `user@UID.service` for the
-//!   user's manager); a group made below it belongs to the same user (Linux gives a new
-//!   group's files to its creator, who in a delegated subtree is that user); else root
-//!   ([`owner_of`]).
+//! - **Which file** a path names ([`file_of`]); group names are plain (no empty, `.`,
+//!   `..` or control-character parts: [`group_ok`]).
+//! - **The groups** that exist ([`Groups`]: made by vfs-server's `mkdir`, with the maker's
+//!   ids as owner, as Linux gives a new group's files to its creator; removed by `rmdir`,
+//!   which fails with `EBUSY` while the group is populated: [`may_remove`]). Root's `chown`
+//!   of a group's files gives it to a user (systemd's delegation of `user@UID.service`).
 //! - **Moving a process** (a write of a PID to `cgroup.procs`), cgroup v2's rule: the writer
 //!   may write the target group's `cgroup.procs` (it owns it) and the `cgroup.procs` of the
-//!   common ancestor of the process's group and the target; Hydra also asks that a user
-//!   moves only its own processes ([`may_move`]).
+//!   common ancestor of the process's group and the target; Hydra also asks, as Linux's
+//!   `cgroup_procs_write_permission` once did, that the process's real or saved uid is the
+//!   writer's effective uid ([`may_move`]). "Privileged" (any group, any process) is root of
+//!   the initial user namespace outside any jail ([`super::cgroup`] decides it).
+//! - **Who sees which process** in `cgroup.procs`: its PID namespace ([`pid_visible`]).
 //! - **`populated`** in `cgroup.events`: the group or a group below it has a live process
 //!   ([`populated`]).
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 
-/// `EACCES`.
-pub const EACCES: i64 = -13;
-/// `EINVAL`.
-pub const EINVAL: i64 = -22;
-/// `ESRCH`.
-pub const ESRCH: i64 = -3;
+/// `EPERM`.
+pub const EPERM: i64 = -1;
 /// `ENOENT`.
 pub const ENOENT: i64 = -2;
+/// `ESRCH`.
+pub const ESRCH: i64 = -3;
+/// `EACCES`.
+pub const EACCES: i64 = -13;
+/// `EBUSY`.
+pub const EBUSY: i64 = -16;
+/// `EINVAL`.
+pub const EINVAL: i64 = -22;
 /// `EOPNOTSUPP`.
 pub const EOPNOTSUPP: i64 = -95;
 
 /// Where the cgroup v2 hierarchy is mounted.
 pub const ROOT: &str = "/sys/fs/cgroup";
+/// The longest group path accepted (bytes).
+pub const PATH_MAX: usize = 1024;
 
 /// An interface file of a group directory.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -69,22 +78,34 @@ pub fn kind_of(name: &str) -> Option<Kind> {
 }
 
 /// The group (path below [`ROOT`]: `""` for the root group, else `/a/b`) and the file an
-/// absolute path names, when it names a group's interface file.
+/// absolute path names, when it names a group's interface file (whether the group exists is
+/// [`Groups`]' question).
 pub fn file_of(abs: &str) -> Option<(&str, Kind)> {
     let rest = abs.strip_prefix(ROOT)?;
     let (group, name) = rest.rsplit_once('/')?;
     let kind = kind_of(name)?;
-    (group.is_empty() || (group.starts_with('/') && group_ok(group))).then_some((group, kind))
+    (group.is_empty() || group_ok(group)).then_some((group, kind))
 }
 
-/// Whether group path `g` (`/a/b`) has only plain names (no empty, `.` or `..` parts).
+/// Whether one name of a group path is acceptable: not empty, `.` or `..`, no control
+/// characters (a newline would forge lines of `/proc/N/cgroup`), no `/`.
+pub fn name_ok(n: &str) -> bool {
+    !n.is_empty() && n != "." && n != ".." && n.len() <= 255 && !n.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'/')
+}
+
+/// Whether group path `g` (`/a/b`) has only acceptable names.
 pub fn group_ok(g: &str) -> bool {
-    g.split('/').skip(1).all(|c| !c.is_empty() && c != "." && c != "..")
+    g.len() <= PATH_MAX && g.starts_with('/') && g[1..].split('/').all(name_ok)
 }
 
 /// Whether group `g` is `anc` or below it (`""` is the root group).
 pub fn within(g: &str, anc: &str) -> bool {
     anc.is_empty() || g == anc || (g.starts_with(anc) && g.as_bytes().get(anc.len()) == Some(&b'/'))
+}
+
+/// The parent of group `g` (`""` for a top-level group and for the root itself).
+pub fn parent_of(g: &str) -> &str {
+    g.rfind('/').map_or("", |i| &g[..i])
 }
 
 /// The nearest common ancestor of groups `a` and `b` (`""`: the root group).
@@ -94,33 +115,52 @@ pub fn common_ancestor<'a>(a: &'a str, b: &str) -> &'a str {
         if within(b, c) {
             return c;
         }
-        c = match c.rfind('/') {
-            Some(i) => &c[..i],
-            None => "",
-        };
+        c = parent_of(c);
     }
 }
 
-/// The owner `(uid, gid)` of group `g`'s interface files: the nearest recorded owner of `g`
-/// or a group above it ([`Owners`]), else root.
-pub fn owner_of(owners: &Owners, g: &str) -> (u32, u32) {
-    let mut c = g;
-    loop {
-        if let Some(o) = owners.get(c) {
-            return *o;
-        }
-        if c.is_empty() {
-            return (0, 0);
-        }
-        c = match c.rfind('/') {
-            Some(i) => &c[..i],
-            None => "",
-        };
-    }
+/// The groups that exist (the root `""` always does), with their owners `(uid, gid)`.
+pub type Groups = BTreeMap<String, (u32, u32)>;
+
+/// Whether group `g` exists.
+pub fn exists(groups: &Groups, g: &str) -> bool {
+    g.is_empty() || groups.contains_key(g)
 }
 
-/// The recorded owners: group path to `(uid, gid)` (set by root's `chown` of its files).
-pub type Owners = BTreeMap<String, (u32, u32)>;
+/// The owner of group `g`'s files (root's for the root group and for a group the table does
+/// not know).
+pub fn owner_of(groups: &Groups, g: &str) -> (u32, u32) {
+    groups.get(g).copied().unwrap_or((0, 0))
+}
+
+/// vfs-server made directory `g` for a caller with ids `ids`: the group exists, its files
+/// the maker's; an ancestor the table does not know (a directory an earlier boot left in the
+/// pool) is recorded as root's.
+pub fn made(groups: &mut Groups, g: &str, ids: (u32, u32)) -> Result<(), i64> {
+    if !group_ok(g) {
+        return Err(EINVAL);
+    }
+    let mut p = parent_of(g);
+    while !p.is_empty() && !groups.contains_key(p) {
+        groups.insert(String::from(p), (0, 0));
+        p = parent_of(p);
+    }
+    groups.entry(String::from(g)).or_insert(ids);
+    Ok(())
+}
+
+/// Whether group `g` may be removed: never the root, and not while populated (`EBUSY`).
+pub fn may_remove(g: &str, populated: bool) -> Result<(), i64> {
+    if g.is_empty() || populated {
+        return Err(EBUSY);
+    }
+    Ok(())
+}
+
+/// Forgets group `g` and every group below it (its directory is gone).
+pub fn removed(groups: &mut Groups, g: &str) {
+    groups.retain(|k, _| !within(k, g));
+}
 
 /// The mode of an interface file.
 pub fn mode_of(kind: Kind) -> u32 {
@@ -130,26 +170,43 @@ pub fn mode_of(kind: Kind) -> u32 {
     }
 }
 
-/// Whether a caller with effective uid `euid` may open a file of kind `kind` whose owner is
-/// `owner` for writing.
-pub fn may_open_write(euid: u32, kind: Kind, owner: u32) -> bool {
-    mode_of(kind) & 0o200 != 0 && (euid == 0 || euid == owner)
+/// Whether a caller with effective uid `euid` (`privileged`: root of the initial user
+/// namespace, not jailed) may open a file of kind `kind` whose owner is `owner` for writing.
+pub fn may_open_write(privileged: bool, euid: u32, kind: Kind, owner: u32) -> bool {
+    // (root's groups are the privileged root's only: a jailed or user-namespaced root owns
+    // none of them)
+    mode_of(kind) & 0o200 != 0 && (privileged || (euid == owner && owner != 0))
 }
 
-/// Whether a writer with effective uid `euid` may move a process whose real and effective
-/// uids are `target` from group `from` into group `to` (cgroup v2: write access to the target
-/// and to the common ancestor's `cgroup.procs`; Hydra: and only its own processes).
-pub fn may_move(owners: &Owners, euid: u32, target: (u32, u32), from: &str, to: &str) -> Result<(), i64> {
-    if euid == 0 {
+/// Whether a writer with effective uid `euid` may move a process whose real and saved uids
+/// are `target` from group `from` into group `to` (cgroup v2: write access to the target's
+/// and to the common ancestor's `cgroup.procs`; and the process must be the writer's: its
+/// real or saved uid, not merely its effective one).
+pub fn may_move(groups: &Groups, privileged: bool, euid: u32, target: (u32, u32), from: &str, to: &str) -> Result<(), i64> {
+    if !exists(groups, to) {
+        return Err(ENOENT);
+    }
+    if privileged {
         return Ok(());
     }
-    if target.0 != euid && target.1 != euid {
+    // (an unprivileged uid 0 owns no group: root's groups, the root group among them, are the
+    // privileged root's)
+    if euid == 0 || (target.0 != euid && target.1 != euid) {
         return Err(EACCES);
     }
-    if owner_of(owners, to).0 != euid || owner_of(owners, common_ancestor(from, to)).0 != euid {
+    if owner_of(groups, to).0 != euid || owner_of(groups, common_ancestor(from, to)).0 != euid {
         return Err(EACCES);
     }
     Ok(())
+}
+
+/// Whether a caller whose PID namespace's init is `caller_init` (`None`: the initial one)
+/// sees process `pid`, which is in the PID namespaces whose inits are `target_inits`.
+pub fn pid_visible(caller_init: Option<u64>, pid: u64, target_inits: &[u64]) -> bool {
+    match caller_init {
+        None => true,
+        Some(i) => pid == i || target_inits.contains(&i),
+    }
 }
 
 /// The process ID a write to `cgroup.procs` names (`"0"`: the writer; surrounding white

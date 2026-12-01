@@ -3412,3 +3412,14 @@ pub const NETS_LINK_EPAIR: u32 = 2;
 /// See [`NETS_LINK_LO`].
 pub const NETS_LINK_VETH: u32 = 3;
 // wave13 GFX end
+// wave13 GSA begin: the cgroup table (`compat::linux::cgroup`)
+/// `SYS_LX_OBJ` op (the file service's host only): `LX_FH_CGROUP(sub | len << 8, path,
+/// uid | gid << 32)`: control-group directory `path` (`len` bytes, below `/sys/fs/cgroup`,
+/// e.g. `/user.slice/x`) was made by a caller with those ids (`LX_CG_MADE` 1), or is to be
+/// removed (`LX_CG_REMOVE` 2: `EBUSY` while a process is in it or below it).
+pub const LX_FH_CGROUP: u64 = 87;
+/// See [`LX_FH_CGROUP`].
+pub const LX_CG_MADE: u64 = 1;
+/// See [`LX_FH_CGROUP`].
+pub const LX_CG_REMOVE: u64 = 2;
+// wave13 GSA end

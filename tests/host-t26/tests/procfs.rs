@@ -185,6 +185,8 @@ fn stat_of_pseudo_files() {
 #[test]
 fn cgroups() {
     let _e = setup();
+    // (wave13 GSA: the group exists once vfs-server made its directory)
+    lx::cgroup::made("/app.slice", (0, 0)).unwrap();
     // (wave13 GSA: a moved process must be a task: its uids are checked)
     task::add_process(200, 0);
     lx::proc::add(201, 1);

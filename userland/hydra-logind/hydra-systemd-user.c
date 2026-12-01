@@ -281,10 +281,25 @@ static void mkdirs_rel(const char *rel) {
     mkdir(p, 0755);
 }
 
-/* Moves process `pid` into group `rel`: directly (cgroup v2 delegation lets the user move
- * its processes inside its subtree), else through hydra-logind (a process in root's session
- * scope). 0 or an errno. */
-static int move_pid(unsigned pid, const char *rel) {
+/* Whether process `pid` is in the manager's own subtree (then it moves it itself: the
+ * user owns both groups and their common ancestor); else it is still in root's session
+ * scope and hydra-logind moves it. */
+static int in_own_tree(unsigned pid) {
+    char f[64], line[700];
+    snprintf(f, sizeof f, "/proc/%u/cgroup", pid);
+    FILE *c = fopen(f, "re");
+    if (!c)
+        return 0;
+    int in = 0;
+    size_t bl = strlen(base_rel);
+    while (fgets(line, sizeof line, c))
+        in |= !strncmp(line, "0::", 3) && !strncmp(line + 3, base_rel, bl) && (line[3 + bl] == '/' || line[3 + bl] == '\n');
+    fclose(c);
+    return in;
+}
+
+/* Writes `pid` to group `rel`'s cgroup.procs. 0 or an errno. */
+static int write_pid(unsigned pid, const char *rel) {
     char f[600], text[16];
     snprintf(f, sizeof f, "%s/%s/cgroup.procs", base_abs, rel);
     int len = snprintf(text, sizeof text, "%u\n", pid);
@@ -293,30 +308,68 @@ static int move_pid(unsigned pid, const char *rel) {
     int e = ok ? 0 : errno;
     if (fd >= 0)
         close(fd);
-    if (ok)
-        return 0;
-    if (e != EACCES && e != EPERM)
-        return e;
+    return e;
+}
+
+/* Asks hydra-logind to move `n` processes `pids` (at most 16) of this user from its session
+ * scope into group `rel` (one system-bus call for them all). 0 or an errno. */
+static int attach_by_logind(const unsigned *pids, int n, const char *rel) {
     DBusError err;
     dbus_error_init(&err);
     DBusConnection *sys = dbus_bus_get(DBUS_BUS_SYSTEM, &err);
     if (!sys) {
         dbus_error_free(&err);
-        return e;
+        return EACCES;
     }
     DBusMessage *q = dbus_message_new_method_call("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
                                                   "HydraAttachToUserGroup");
-    dbus_uint32_t p = pid;
-    const dbus_uint32_t *pp = &p;
-    dbus_message_append_args(q, DBUS_TYPE_STRING, &rel, DBUS_TYPE_ARRAY, DBUS_TYPE_UINT32, &pp, 1, DBUS_TYPE_INVALID);
+    dbus_uint32_t p[16];
+    for (int i = 0; i < n; i++)
+        p[i] = pids[i];
+    const dbus_uint32_t *pp = p;
+    dbus_message_append_args(q, DBUS_TYPE_STRING, &rel, DBUS_TYPE_ARRAY, DBUS_TYPE_UINT32, &pp, n, DBUS_TYPE_INVALID);
     DBusMessage *r = dbus_connection_send_with_reply_and_block(sys, q, 5000, &err);
     dbus_message_unref(q);
     if (!r) {
-        logmsg("hydra-logind did not move %u into %s: %s", pid, rel, err.message);
+        logmsg("hydra-logind did not move %d process(es) into %s: %s", n, rel, err.message);
         dbus_error_free(&err);
-        return e;
+        return EACCES;
     }
     dbus_message_unref(r);
+    return 0;
+}
+
+/* Moves processes `pids` into group `rel`: those already in the manager's subtree directly
+ * (cgroup v2 delegation), the others (still in the session's scope) in one call to
+ * hydra-logind, as systemd's user manager asks PID 1. 0 or an errno (`*bad`: the PID). */
+static int move_pids(const unsigned *pids, int n, const char *rel, unsigned *bad) {
+    unsigned other[16];
+    int no = 0;
+    for (int i = 0; i < n; i++) {
+        if (in_own_tree(pids[i])) {
+            int e = write_pid(pids[i], rel);
+            if (e == ENOENT) { /* (its directory went meanwhile: made again) */
+                mkdirs_rel(rel);
+                e = write_pid(pids[i], rel);
+            }
+            if (e) {
+                *bad = pids[i];
+                return e;
+            }
+        } else {
+            if (kill((pid_t)pids[i], 0) < 0 && errno == ESRCH) {
+                *bad = pids[i];
+                return ESRCH;
+            }
+            other[no++] = pids[i];
+        }
+    }
+    if (no) {
+        int e = attach_by_logind(other, no, rel);
+        if (e)
+            *bad = other[0];
+        return e;
+    }
     return 0;
 }
 
@@ -436,7 +489,7 @@ static DBusMessage *start_transient(DBusMessage *m) {
     if (unit_by_name(name) >= 0)
         return error(m, "org.freedesktop.systemd1.UnitExists", "Unit %s already exists.", name);
     const char *desc = "", *source = "", *slice = "";
-    unsigned pids[64];
+    unsigned pids[16];
     int npids = 0;
     dbus_message_iter_recurse(&it, &arr);
     for (; dbus_message_iter_get_arg_type(&arr) == DBUS_TYPE_STRUCT; dbus_message_iter_next(&arr)) {
@@ -458,7 +511,7 @@ static DBusMessage *start_transient(DBusMessage *m) {
             dbus_message_iter_get_basic(&var, &slice);
         else if (t == DBUS_TYPE_ARRAY && !strcmp(key, "PIDs")) {
             dbus_message_iter_recurse(&var, &a2);
-            for (; dbus_message_iter_get_arg_type(&a2) == DBUS_TYPE_UINT32 && npids < 64; dbus_message_iter_next(&a2)) {
+            for (; dbus_message_iter_get_arg_type(&a2) == DBUS_TYPE_UINT32 && npids < 16; dbus_message_iter_next(&a2)) {
                 dbus_uint32_t p;
                 dbus_message_iter_get_basic(&a2, &p);
                 pids[npids++] = p;
@@ -473,20 +526,18 @@ static DBusMessage *start_transient(DBusMessage *m) {
         return error(m, DBUS_ERROR_INVALID_ARGS, "Invalid slice: %s", slice);
     snprintf(rel, sizeof rel, "%s%s%s", srel, *srel ? "/" : "", name);
     mkdirs_rel(rel);
-    for (int i = 0; i < npids; i++) {
-        unsigned p = pids[i] ? pids[i] : sender_pid(m);
-        int e = p ? move_pid(p, rel) : ESRCH;
-        if (e) {
-            char d[600];
-            snprintf(d, sizeof d, "%s/%s", base_abs, rel);
-            rmdir(d);
-            return error(m, e == ESRCH ? "org.freedesktop.DBus.Error.UnixProcessIdUnknown" : DBUS_ERROR_ACCESS_DENIED,
-                         "Failed to add PID %u to scope %s: %s", p, name, strerror(e));
-        }
+    for (int i = 0; i < npids; i++)
+        if (!pids[i] && !(pids[i] = sender_pid(m)))
+            return error(m, "org.freedesktop.DBus.Error.UnixProcessIdUnknown", "Unknown caller for scope %s", name);
+    unsigned bad = 0;
+    int e = move_pids(pids, npids, rel, &bad);
+    if (e) {
+        char d[600];
+        snprintf(d, sizeof d, "%s/%s", base_abs, rel);
+        rmdir(d);
+        return error(m, e == ESRCH ? "org.freedesktop.DBus.Error.UnixProcessIdUnknown" : DBUS_ERROR_ACCESS_DENIED,
+                     "Failed to add PID %u to scope %s: %s", bad, name, strerror(e));
     }
-    /* (hydra-logind removes empty groups now and then: had it taken the new one before the
-     * move, it comes back here; the processes' group path is unchanged) */
-    mkdirs_rel(rel);
     int s = add_unit(name, desc, source, slice, rel, 1);
     if (s < 0)
         return error(m, DBUS_ERROR_LIMITS_EXCEEDED, "too many units");

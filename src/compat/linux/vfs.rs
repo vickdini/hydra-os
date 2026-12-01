@@ -2501,6 +2501,10 @@ fn setattr_at(dirfd: i64, path_ptr: u64, follow: bool, empty_ok: bool, set: SetA
             }
             // wave13 GSA: root's chown of a control group's file delegates the group
             if let Some(super::fs::PseudoFile::Cgroup(group, _)) = super::fs::match_pseudo_path(&abs) {
+                // (a mode change is refused: the files' modes are fixed here)
+                if set.mode.is_some() {
+                    return Err(super::cgroup_rules::EPERM);
+                }
                 if set.uid.is_none() && set.gid.is_none() {
                     return Ok(0);
                 }

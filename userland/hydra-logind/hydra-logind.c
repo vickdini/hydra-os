@@ -758,54 +758,111 @@ static void save_state(void) {
 
 /* wave13 GSA begin: the control-group tree, as systemd makes it. The groups are pool
  * directories under /sys/fs/cgroup; their cgroup.* files are the kernel's (a chown of them
- * by root gives the group to a user: delegation). */
+ * by root gives the group to a user: delegation). vfs-server refuses symbolic links, other
+ * files and renames in that tree, so a path checked here (every part a real directory,
+ * lstat) stays what it was; root's own steps never follow a link (O_NOFOLLOW, lchown) and
+ * stop at anything that is not a plain directory (review: a user who owns a group must not
+ * steer root's mkdir/chown/write elsewhere). */
 
-/* Makes directory `path` and its parents below /sys/fs/cgroup (mode 0755, root's). */
-static void cg_mkdirs(const char *path) {
-    char p[256];
+/* Whether every part of `path` below /sys/fs/cgroup is a real directory (lstat). */
+static int cg_plain(const char *path) {
+    char p[512];
+    struct stat st;
     snprintf(p, sizeof p, "%s", path);
-    for (char *c = p + strlen(CG) + 1; *c; c++)
-        if (*c == '/') {
+    if (strncmp(p, CG "/", strlen(CG) + 1) != 0)
+        return 0;
+    for (char *c = p + strlen(CG) + 1;; c++) {
+        if (*c == '/' || !*c) {
+            char was = *c;
             *c = 0;
-            mkdir(p, 0755);
-            *c = '/';
+            if (lstat(p, &st) < 0 || !S_ISDIR(st.st_mode))
+                return 0;
+            if (!was)
+                return 1;
+            *c = was;
         }
-    mkdir(p, 0755);
+    }
 }
 
-/* Gives group directory `dir` and its files to `uid`:`gid` (systemd's Delegate=yes). */
+/* Makes directory `path` and its parents below /sys/fs/cgroup (mode 0755, root's); 0, or
+ * -1 when a part is not a plain directory. */
+static int cg_mkdirs(const char *path) {
+    char p[512];
+    struct stat st;
+    snprintf(p, sizeof p, "%s", path);
+    for (char *c = p + strlen(CG) + 1;; c++) {
+        if (*c == '/' || !*c) {
+            char was = *c;
+            *c = 0;
+            if (lstat(p, &st) < 0 && mkdir(p, 0755) < 0 && errno != EEXIST)
+                return -1;
+            if (lstat(p, &st) < 0 || !S_ISDIR(st.st_mode)) {
+                logmsg("%s is not a plain directory: left alone", p);
+                return -1;
+            }
+            if (!was)
+                return 0;
+            *c = was;
+        }
+    }
+}
+
+/* Makes group `dir` (below a path root made) and gives it and its files to `uid`:`gid`
+ * (systemd's Delegate=yes): only a plain directory, never through a link. */
 static void cg_delegate(const char *dir, unsigned uid, unsigned gid) {
     static const char *const files[] = {"cgroup.procs", "cgroup.subtree_control", "cgroup.threads"};
-    char f[300];
-    if (chown(dir, uid, gid) < 0)
+    char f[600];
+    if (cg_mkdirs(dir) < 0 || !cg_plain(dir))
+        return;
+    if (lchown(dir, uid, gid) < 0)
         logmsg("chown %s: %s", dir, strerror(errno));
     for (unsigned i = 0; i < sizeof files / sizeof *files; i++) {
         snprintf(f, sizeof f, "%s/%s", dir, files[i]);
-        if (chown(f, uid, gid) < 0)
+        if (lchown(f, uid, gid) < 0)
             logmsg("chown %s: %s", f, strerror(errno));
     }
 }
 
-/* The user's slice and its manager's delegated subtree (user@UID.service, with app.slice),
- * made at the user's first session as systemd starts user@UID.service. */
+/* The user's slice and its manager's delegated subtree (user@UID.service with app.slice and
+ * the session bus's dbus.service, all the user's), made at the user's first session as
+ * systemd starts user@UID.service. */
 static void cg_user_tree(unsigned uid, unsigned gid) {
-    char svc[160], app[200];
+    char svc[160], sub[220];
     snprintf(svc, sizeof svc, CG "/user.slice/user-%u.slice/user@%u.service", uid, uid);
-    cg_mkdirs(svc);
     cg_delegate(svc, uid, gid);
-    snprintf(app, sizeof app, "%s/app.slice", svc);
-    mkdir(app, 0755);
-    if (chown(app, uid, gid) < 0)
-        logmsg("chown %s: %s", app, strerror(errno));
+    snprintf(sub, sizeof sub, "%s/app.slice", svc);
+    cg_delegate(sub, uid, gid);
+    snprintf(sub, sizeof sub, "%s/app.slice/dbus.service", svc);
+    cg_delegate(sub, uid, gid);
+}
+
+/* Writes `pid` to group `dir`'s cgroup.procs as root: only a plain group directory, never
+ * through a link. 0 or an errno. */
+static int cg_put(const char *dir, pid_t pid) {
+    char f[600], text[16];
+    if (!cg_plain(dir))
+        return ENOTDIR;
+    snprintf(f, sizeof f, "%s/cgroup.procs", dir);
+    int len = snprintf(text, sizeof text, "%d\n", (int)pid);
+    int fd = open(f, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+    int ok = fd >= 0 && write(fd, text, len) == len;
+    int e = ok ? 0 : errno;
+    if (fd >= 0)
+        close(fd);
+    return e;
 }
 
 /* Whether group directory `dir` has a live process in it or below it (cgroup.events). */
 static int cg_populated(const char *dir) {
-    char f[300], line[64];
+    char f[600], line[64];
     snprintf(f, sizeof f, "%s/cgroup.events", dir);
-    FILE *e = fopen(f, "re");
-    if (!e)
+    int fd = open(f, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    FILE *e = fd >= 0 ? fdopen(fd, "r") : NULL;
+    if (!e) {
+        if (fd >= 0)
+            close(fd);
         return 1;
+    }
     int pop = 1;
     while (fgets(line, sizeof line, e))
         if (!strncmp(line, "populated ", 10))
@@ -814,38 +871,61 @@ static int cg_populated(const char *dir) {
     return pop;
 }
 
-/* Removes the empty groups at and below `dir` (depth first); `keep_top`: not `dir` itself. */
-static void cg_prune(const char *dir, int keep_top, int depth) {
-    DIR *d = depth > 16 ? NULL : opendir(dir);
+/* The groups a sweep looks at, at most (a user's tree may be large: logind stays
+ * responsive; the rest waits for the next sweep). */
+#define CG_SWEEP_MAX 512
+static int cg_swept;
+
+/* Removes the empty groups at and below `dir` (depth first, 16 levels, CG_SWEEP_MAX groups
+ * a sweep); `keep_top`: not `dir` itself. A group younger than 10 s stays (the user manager
+ * may be about to move a process into a scope it just made). */
+static void cg_prune_dir(const char *dir, int keep_top, int depth) {
+    if (depth > 16 || cg_swept++ >= CG_SWEEP_MAX)
+        return;
+    struct stat st;
+    if (lstat(dir, &st) < 0 || !S_ISDIR(st.st_mode))
+        return;
+    DIR *d = opendir(dir);
     if (!d)
         return;
     struct dirent *e;
-    char sub[512];
+    char sub[600];
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.' || e->d_type != DT_DIR)
             continue;
         snprintf(sub, sizeof sub, "%s/%s", dir, e->d_name);
-        cg_prune(sub, 0, depth + 1);
+        cg_prune_dir(sub, 0, depth + 1);
     }
     closedir(d);
-    if (!keep_top && !cg_populated(dir))
+    if (!keep_top && time(NULL) - st.st_mtime >= 10 && !cg_populated(dir))
         rmdir(dir);
+}
+
+static void cg_prune(const char *dir, int keep_top, int depth) {
+    cg_swept = 0;
+    cg_prune_dir(dir, keep_top, depth);
 }
 
 /* Sends SIGTERM to every process in group `dir` and below it, except in groups named
  * `skip`. The number signalled. */
 static int cg_kill_tree(const char *dir, const char *skip, int depth) {
-    char f[512];
+    char f[600];
     int n = 0, pid;
+    struct stat st;
+    if (depth > 16 || lstat(dir, &st) < 0 || !S_ISDIR(st.st_mode))
+        return 0;
     snprintf(f, sizeof f, "%s/cgroup.procs", dir);
-    FILE *p = fopen(f, "re");
+    int fd = open(f, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    FILE *p = fd >= 0 ? fdopen(fd, "r") : NULL;
     if (p) {
         while (fscanf(p, "%d", &pid) == 1)
             if (pid > 1 && kill(pid, SIGTERM) == 0)
                 n++;
         fclose(p);
+    } else if (fd >= 0) {
+        close(fd);
     }
-    DIR *d = depth > 16 ? NULL : opendir(dir);
+    DIR *d = opendir(dir);
     if (!d)
         return n;
     struct dirent *e;
@@ -864,7 +944,7 @@ static int cg_name_ok(const char *g) {
     if (!*g || strlen(g) > 200)
         return 0;
     for (const char *c = g; *c; c++)
-        if (!(isalnum((unsigned char)*c) || strchr("_.@:-\\/", *c)))
+        if (!(isalnum((unsigned char)*c) || strchr("_.@:-\\/()", *c)))
             return 0;
     const char *c = g;
     for (;;) {
@@ -878,24 +958,29 @@ static int cg_name_ok(const char *g) {
     }
 }
 
-/* Real and effective uid of process `pid`. */
-static int pid_uids(pid_t pid, unsigned *ruid, unsigned *euid) {
+/* Real and saved uid of process `pid` (the kernel's rule: a process is a user's when its
+ * real or saved uid is the user's, not merely its effective one). */
+static int pid_uids(pid_t pid, unsigned *ruid, unsigned *suid) {
     char path[64], line[256];
     snprintf(path, sizeof path, "/proc/%d/status", pid);
     FILE *f = fopen(path, "re");
     if (!f)
         return -1;
     int ok = -1;
+    unsigned eu;
     while (fgets(line, sizeof line, f))
-        if (!strncmp(line, "Uid:", 4) && sscanf(line + 4, "%u %u", ruid, euid) == 2)
+        if (!strncmp(line, "Uid:", 4) && sscanf(line + 4, "%u %u %u", ruid, &eu, suid) == 3)
             ok = 0;
     fclose(f);
     return ok;
 }
 
-/* Whether process `pid` is in user `uid`'s slice. */
-static int pid_in_slice(pid_t pid, unsigned uid) {
+/* Whether process `pid` is the user's (real or saved uid) and in its slice. */
+static int pid_of_user(pid_t pid, unsigned uid) {
     char path[64], line[512], want[64];
+    unsigned ru, su;
+    if (pid <= 1 || pid_uids(pid, &ru, &su) < 0 || (ru != uid && su != uid))
+        return 0;
     snprintf(path, sizeof path, "/proc/%d/cgroup", pid);
     snprintf(want, sizeof want, "0::/user.slice/user-%u.slice/", uid);
     FILE *f = fopen(path, "re");
@@ -910,11 +995,15 @@ static int pid_in_slice(pid_t pid, unsigned uid) {
 
 static DBusMessage *error(DBusMessage *m, const char *name, const char *text);
 
+/* At most this many PIDs a call (the user manager sends one per program it starts). */
+#define ATTACH_MAX 16
+
 /* HydraAttachToUserGroup(s group, au pids): hydra-systemd-user (the user's manager on the
  * session bus) asks this, as systemd's user manager asks PID 1, to move processes of the
  * caller's that sit in a group it does not own (its session's scope) into `group` below the
- * caller's user@UID.service. Each must be the caller's (real or effective uid) and in its
- * user-UID.slice; the group must be a directory the caller owns. */
+ * caller's user@UID.service. Each must be the caller's (real or saved uid) and in its
+ * user-UID.slice, checked again right before the write; the group must be a plain
+ * directory the caller owns, reached through plain directories. */
 static DBusMessage *attach_to_user_group(DBusMessage *m) {
     pid_t cpid;
     unsigned uid;
@@ -923,6 +1012,8 @@ static DBusMessage *attach_to_user_group(DBusMessage *m) {
     int npids = 0;
     if (!dbus_message_get_args(m, NULL, DBUS_TYPE_STRING, &group, DBUS_TYPE_ARRAY, DBUS_TYPE_UINT32, &pids, &npids, DBUS_TYPE_INVALID))
         return error(m, DBUS_ERROR_INVALID_ARGS, "expected (s group, au pids)");
+    if (npids < 1 || npids > ATTACH_MAX)
+        return error(m, DBUS_ERROR_LIMITS_EXCEEDED, "1 to 16 processes a call");
     if (sender_creds(m, &cpid, &uid) < 0)
         return error(m, DBUS_ERROR_ACCESS_DENIED, "who is calling?");
     if (!cg_name_ok(group))
@@ -930,23 +1021,23 @@ static DBusMessage *attach_to_user_group(DBusMessage *m) {
     char dir[400], file[440];
     snprintf(dir, sizeof dir, CG "/user.slice/user-%u.slice/user@%u.service/%s", uid, uid, group);
     struct stat st;
-    if (stat(dir, &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != uid)
+    if (!cg_plain(dir) || lstat(dir, &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != uid)
         return error(m, DBUS_ERROR_ACCESS_DENIED, "not a group of the caller's");
     snprintf(file, sizeof file, "%s/cgroup.procs", dir);
     for (int i = 0; i < npids; i++) {
-        unsigned ru, eu;
         pid_t p = (pid_t)pids[i];
-        if (p <= 1 || pid_uids(p, &ru, &eu) < 0 || (ru != uid && eu != uid) || !pid_in_slice(p, uid))
+        if (!pid_of_user(p, uid))
             return error(m, DBUS_ERROR_ACCESS_DENIED, "not the caller's process");
-        int fd = open(file, O_WRONLY | O_CLOEXEC);
+        int fd = open(file, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
         char text[16];
         int len = snprintf(text, sizeof text, "%d\n", (int)p);
-        int ok = fd >= 0 && write(fd, text, len) == len;
+        /* (again right before the write: the PID may have been reused since) */
+        int ok = fd >= 0 && pid_of_user(p, uid) && write(fd, text, len) == len;
         int e = errno;
         if (fd >= 0)
             close(fd);
         if (!ok)
-            return error(m, DBUS_ERROR_FAILED, strerror(e));
+            return error(m, DBUS_ERROR_FAILED, e ? strerror(e) : "not the caller's process");
     }
     if (verbose)
         logmsg("moved %d process(es) of uid %u into %s", npids, uid, group);
@@ -961,14 +1052,10 @@ static void place_in_scope(int s, pid_t pid) {
     /* wave13 GSA: the user's tree and the scope's directory (root's, as systemd's) */
     cg_user_tree(sessions[s].uid, sessions[s].gid);
     snprintf(path, sizeof path, CG "/user.slice/user-%u.slice/session-%s.scope", sessions[s].uid, sessions[s].id);
-    cg_mkdirs(path);
-    snprintf(path, sizeof path, "/sys/fs/cgroup/user.slice/user-%u.slice/session-%s.scope/cgroup.procs", sessions[s].uid, sessions[s].id);
-    int len = snprintf(text, sizeof text, "%d\n", (int)pid);
-    int fd = open(path, O_WRONLY | O_CLOEXEC);
-    if (fd < 0 || write(fd, text, len) != len)
-        logmsg("cannot move %d into session %s's scope: %s", (int)pid, sessions[s].id, fd < 0 ? strerror(errno) : "no such process");
-    if (fd >= 0)
-        close(fd);
+    (void)text;
+    int e = cg_mkdirs(path) < 0 ? ENOTDIR : cg_put(path, pid);
+    if (e)
+        logmsg("cannot move %d into session %s's scope: %s", (int)pid, sessions[s].id, strerror(e));
 }
 
 /* Whether a D-Bus daemon accepts connections at socket `path`. */
@@ -1015,22 +1102,13 @@ static void start_user_bus(const struct session *se, unsigned uid, unsigned gid,
          * starts inherit the group, and polkit gives a process outside any session the
          * user's graphical session only when its group is under user-UID.slice (without
          * it, plasma-shutdown's PowerOff waited forever for a password) */
-        char group[160], self[16];
-        snprintf(group, sizeof group, "/sys/fs/cgroup/user.slice/user-%u.slice/user@%u.service/app.slice/dbus.service/cgroup.procs",
-                 uid, uid);
-        int len = snprintf(self, sizeof self, "%d\n", (int)getpid());
-        /* wave13 GSA: its directory, the user's (the user's manager makes it under systemd) */
+        /* wave13 GSA: its directory, the user's (the user's manager makes it under systemd),
+         * written without following links */
         cg_user_tree(uid, gid);
         char gdir[160];
         snprintf(gdir, sizeof gdir, CG "/user.slice/user-%u.slice/user@%u.service/app.slice/dbus.service", uid, uid);
-        mkdir(gdir, 0755);
-        if (chown(gdir, uid, gid) < 0) {}
-        int g = open(group, O_WRONLY | O_CLOEXEC);
-        if (g >= 0) {
-            if (write(g, self, len) != len)
-                logmsg("cannot move the session bus into %s", group);
-            close(g);
-        }
+        if (cg_put(gdir, getpid()))
+            logmsg("cannot move the session bus into %s", gdir);
         /* The user's access attributes: apps the bus starts are the user's too */
         if (se)
             attach_access(se, getpid());
