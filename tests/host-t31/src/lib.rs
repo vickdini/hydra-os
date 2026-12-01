@@ -76,6 +76,10 @@ pub mod arch {
         use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
         use crate::fake::MAX_CPUS;
 
+        /// wave13 merge fix: FW's paranoid-entry count (none on the host).
+        pub fn paranoid_fixups() -> u64 {
+            0
+        }
         pub fn cpu() -> usize {
             crate::fake::cpu()
         }
@@ -267,6 +271,12 @@ pub mod arch {
         pub const USER_CS: u16 = 0x2b;
         pub const USER32_CS: u16 = 0x23;
         pub const USER_DS: u16 = 0x1b;
+        // wave13 merge fix: FW's FreeBSD layout (mirror of src/arch/gdt.rs)
+        pub const FBSD_UDATA: u16 = 0x3b;
+        pub const FBSD_UCODE: u16 = 0x43;
+        pub const fn user_cs_ss(fbsd: bool) -> (u16, u16) {
+            if fbsd { (FBSD_UCODE, FBSD_UDATA) } else { (USER_CS, USER_DS) }
+        }
         pub fn set_privilege_stack(top: x86_64::VirtAddr) {
             crate::fake::RSP0[super::percpu::cpu()].store(top.as_u64(), core::sync::atomic::Ordering::SeqCst);
         }
@@ -342,6 +352,8 @@ pub mod arch {
             pub fs: u16,
             pub gs: u16,
             pub tls: [u64; TLS_ENTRIES],
+            /// wave13 merge fix: FW's FreeBSD TLS base (mirror).
+            pub tls_base: u64,
         }
         pub struct Ldt {
             entries: Box<[u64]>,
@@ -361,6 +373,8 @@ pub mod arch {
         }
         pub type SharedLdt = Arc<Mutex<Option<Arc<Ldt>>>>;
         pub fn save(_s: &mut UserSegs) {}
+        /// wave13 merge fix: FW's per-CPU layout (none on the host).
+        pub fn set_layout(_fbsd: bool) {}
         pub fn load(_s: &UserSegs, fs_base: u64, _ldt: Option<&SharedLdt>) {
             crate::fake::FS_BASE[super::percpu::cpu()].store(fs_base, core::sync::atomic::Ordering::SeqCst);
         }

@@ -157,6 +157,9 @@ pub struct Task {
     pub fs_base: u64,
     /// A personality's system call in progress (`personality::syscall`).
     pub pers_call: Option<[u64; 8]>,
+    /// wave13 merge fix: FW's user segment state and LDT (mirror fields).
+    pub segs: crate::arch::segments::UserSegs,
+    pub ldt: Option<crate::arch::segments::SharedLdt>,
 }
 
 /// Thread id, as in the kernel's `task::TaskId`.
@@ -190,6 +193,8 @@ impl Task {
             exe: None,
             fs_base: 0,
             pers_call: None,
+            segs: Default::default(),
+            ldt: None,
         }
     }
 }
@@ -241,6 +246,8 @@ pub fn with_current_task_mut<R>(f: impl FnOnce(&mut Task) -> R) -> Option<R> {
         exe: EXE.with_borrow(|e| e.clone()),
         fs_base: FS_BASE.get(),
         pers_call: PERS_CALL.get(),
+        segs: Default::default(),
+        ldt: None,
     };
     let r = f(&mut t);
     CAPS.set(Some(t.caps.effective));

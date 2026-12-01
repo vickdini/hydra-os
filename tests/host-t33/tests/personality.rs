@@ -374,6 +374,9 @@ fn ucontext(rip: u64, rsp: u64, mc_len: u64, fpu_owned: bool, mask: &[u32]) -> V
         put(&mut uc, mc + 8 + i * 8, 0x100 + i as u64);
     }
     put(&mut uc, mc + 160, rip);
+    // (wave13 merge fix: FW's sigreturn checks the segments: FreeBSD's 64-bit user code and data)
+    put(&mut uc, mc + 168, 0x43);
+    put(&mut uc, mc + 192, 0x3b);
     put(&mut uc, mc + 176, 0xFFFF_FFFF);
     put(&mut uc, mc + 184, rsp);
     put(&mut uc, mc + 200, mc_len);
@@ -407,7 +410,7 @@ fn sigreturn_restores_a_checked_context() {
     assert_eq!(r.regs.rflags, (0xFFFF_FFFF & 0x0024_0DD5) | 0x202, "only the user flags, IF set (NT and RF cleared)");
     assert_eq!(r.mxcsr, 0x1F80, "MXCSR's reserved bits cleared");
     assert!(r.fpu_written);
-    assert_eq!(r.cs, 0x2b);
+    assert_eq!(r.cs, 0x43, "FreeBSD's 64-bit user code (wave13 GFW)");
     assert_eq!(MASK.get(), (1 << 1) | (1 << 11), "the mask comes back (SIGUSR2 = 12)");
     // Without an FPU state the default one is loaded
     let r = sigreturn(&ucontext(0x40_1234, 0x7FFF_0000, 800, false, &[])).unwrap_err();

@@ -113,6 +113,50 @@ pub mod arch {
         pub const USER_CS: u16 = 0x2b;
         pub const USER32_CS: u16 = 0x23;
         pub const USER_DS: u16 = 0x1b;
+        // wave13 merge fix: FW's FreeBSD layout (mirror of src/arch/gdt.rs)
+        pub const FBSD_UCODE32: u16 = 0x33;
+        pub const FBSD_UDATA: u16 = 0x3b;
+        pub const FBSD_UCODE: u16 = 0x43;
+        pub const fn user_cs_ss(fbsd: bool) -> (u16, u16) {
+            if fbsd { (FBSD_UCODE, FBSD_UDATA) } else { (USER_CS, USER_DS) }
+        }
+    }
+    /// *stub* wave13 merge fix: FW's segment state (no segments on the host; the selector rules
+    /// mirror src/arch/segments.rs for the GDT's own selectors).
+    pub mod segments {
+        use alloc::sync::Arc;
+        pub const TLS_ENTRIES: usize = 3;
+        pub const LDT_ENTRIES: usize = 8192;
+        #[derive(Clone, Copy, Default, Debug)]
+        pub struct UserSegs {
+            pub gs_base: u64,
+            pub ds: u16,
+            pub es: u16,
+            pub fs: u16,
+            pub gs: u16,
+            pub tls: [u64; TLS_ENTRIES],
+            pub tls_base: u64,
+        }
+        pub struct Ldt(pub alloc::vec::Vec<u64>);
+        pub type SharedLdt = Arc<spin::Mutex<Option<Arc<Ldt>>>>;
+        pub fn current_selectors() -> (u16, u16, u16, u16) {
+            (0, 0, 0, 0)
+        }
+        /// (the CPU's FS/GS bases: the running task's)
+        pub fn current_bases() -> (u64, u64) {
+            crate::task::with_current_task_mut(|t| (t.fs_base, t.segs.gs_base)).unwrap_or((0, 0))
+        }
+        pub fn load(_s: &UserSegs, _fs_base: u64, _ldt: Option<&SharedLdt>) {}
+        pub fn frame_ok(fbsd: bool, cs: u16, rip: u64) -> bool {
+            let (code64, code32) = if fbsd { (super::gdt::FBSD_UCODE, super::gdt::FBSD_UCODE32) } else { (super::gdt::USER_CS, super::gdt::USER32_CS) };
+            cs == code64 || (cs == code32 && rip <= u32::MAX as u64)
+        }
+        pub fn stack_ok(sel: u16) -> bool {
+            sel == super::gdt::USER_DS || sel == super::gdt::FBSD_UDATA
+        }
+        pub fn loadable(sel: u16) -> bool {
+            sel == 0 || stack_ok(sel)
+        }
     }
     /// *mirror* of the kernel's FXSAVE area.
     pub mod idt {
@@ -239,6 +283,29 @@ pub mod compat {
         pub mod seccomp;
         #[path = "../../../../../src/compat/linux/types.rs"]
         pub mod types;
+        // wave13 merge fix: SA's cgroup files (fs/fd.rs names them) and FW's LDT calls
+        #[path = "../../../../../src/compat/linux/cgroup_rules.rs"]
+        pub mod cgroup_rules;
+        /// *stub* The cgroup files (none on the host).
+        pub mod cgroup {
+            pub use super::cgroup_rules::Kind;
+            pub fn write(_group: &str, _kind: Kind, _data: &[u8]) -> Result<usize, i64> {
+                Err(-22)
+            }
+        }
+        /// *stub* FW's LDT and FS/GS base calls (no segments on the host).
+        pub mod ldt {
+            pub fn sys_arch_prctl(_code: u64, _addr: u64) -> i64 {
+                0
+            }
+            pub fn raw_entries() -> alloc::vec::Vec<u64> {
+                alloc::vec::Vec::new()
+            }
+            pub fn write_raw(start: Option<usize>, descs: &[u64], _free: bool, pick: impl Fn(&[u64]) -> Option<usize>) -> Result<usize, i64> {
+                let _ = descs;
+                start.or_else(|| pick(&[])).ok_or(-28)
+            }
+        }
 
         pub use crate::fake::linux_stubs::*;
 
@@ -254,6 +321,8 @@ pub mod compat {
                 DevFull,
                 DevZero,
                 Text(&'static [u8]),
+                /// wave13 merge fix: a cgroup file (SA's; never matched on the host).
+                Cgroup(alloc::string::String, super::cgroup::Kind),
             }
             impl PseudoFile {
                 pub fn read(&self, offset: usize, buf: &mut [u8]) -> usize {
@@ -269,6 +338,7 @@ pub mod compat {
                             buf[..n].copy_from_slice(&t[start..start + n]);
                             n
                         }
+                        PseudoFile::Cgroup(..) => 0,
                     }
                 }
                 pub fn write(&self, data: &[u8]) -> usize {
