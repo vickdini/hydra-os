@@ -1298,7 +1298,21 @@ the boot-file import, `admin/linux.rs`, `pkg/rootfs.rs`).
 per-process file capture, `pseudo_via_link`, `gone_proc_pid`, `proc_root_path`), the foreign
 lookups (`mount::{note,take,clear,last}_foreign`, `process_root`, `resolve_foreign`), the
 kernel's `/proc` directory listings (`getdents64_proc`, `getdents64_proc_root`), `base_dir`'s
-`/proc` directory bases, `path_exists`.
+`/proc` directory bases, `path_exists`. The kernel's `/proc` text in `compat/linux/fs.rs`
+(`PseudoFile`'s /proc variants) is no longer reached by any call but stays until Group SA's
+cgroup change of the same enum is merged (13-C); its text functions remain lx-proc's sources
+through `LX_INFO_PROCX`.
+
+**Numbers:** kernel `src/` 120,483 lines at the base (783189b), 121,067 after KW (+1,116,
+-532: the deletions above, and `lx::magic`, writable and chdir snapshots, the foreign handle
+walks, the service lookup as new mechanism). Cost (base vs KW, alternating, two rounds each,
+a busy host): the general rows within noise (open/close, stat, fstat, lx_null, `ps aux` x100
+1.05 s both), a magic-link re-open about 17 -> 33 us and a followed `stat` of
+`/proc/self/exe` about 13 -> 27 us (one more service hop: vfs-server -> lx-proc -> kernel ->
+vfs-server; about 330 such calls a KDE session).
+
+**Tests:** `tests/linux/kwproc.c` (run by `fbsdrun`; `kwproc bench N`, `kwproc loop SECS`),
+`tests/host-w13-kw` (the magic-link rules, lx-proc's names, mounts on named roots).
 
 ## lx-proc: the process service (wave 10, Group 7b-1)
 
