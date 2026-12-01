@@ -1311,6 +1311,38 @@ a busy host): the general rows within noise (open/close, stat, fstat, lx_null, `
 `/proc/self/exe` about 13 -> 27 us (one more service hop: vfs-server -> lx-proc -> kernel ->
 vfs-server; about 330 such calls a KDE session).
 
+**Review fixes (wave 13 KW, before the merge):**
+
+- **The caller's own links without lx-proc:** when vfs-server's walk reaches the proc mount
+  with `self/fd/N`, `self/exe`, `self/cwd`, `self/root` (or `thread-self/`, or the caller's
+  own ID) and something below it or a call that follows it, it answers `LX_REDIR_MAGIC` itself
+  with `LX_MAGIC_SELF` (no rule: its own process; no approval mark). On the lock-free path the
+  redirect is kept per CPU (`magic::stash`) and the ordinary path follows it without asking
+  the service again.
+- **Approval marks** carry the target's start time (a process that replaced it under the same
+  ID is not followed); the read rule uses the effective ids, which are Hydra's file-system
+  ids. Marks, kept texts go with their thread.
+- **`/proc/<pid>/exe`** follows the running object (its inode, noted at the exec's commit and
+  copied at fork), also when the file was replaced or removed.
+- **Another user's pipe** re-opened through its link needs the pipe's owner (the target's
+  effective user) or `CAP_DAC_OVERRIDE`, as Linux's 0600 pipe inode.
+- **Capsicum:** a caller in capability mode is refused (`ECAPMODE`); a re-opened descriptor of
+  the caller's own keeps its rights.
+- **Writable snapshots** check the target's start time (`ESRCH`); namespace maps need the
+  writer's capabilities in the parent of the namespace written (Linux's `ns_capable(parent)`;
+  the kernel's code before only asked for the capabilities anywhere).
+- **A /proc working directory:** a landlocked or ABAC-subject caller's relative calls go to
+  vfs-server as the absolute path (its checks above the proc mount apply); `rename`, `link`,
+  `symlink`, `chroot` relative to it answer `EXDEV`/`EACCES`.
+- **`fchdir` (and `chroot`) to a directory opened in another namespace** is `EXDEV`: a
+  descriptor table's working directory and root have no namespace of their own.
+- **Set-ID exec from the services' plan:** vfs-server's exec walk gives the mount's `nosuid`
+  and `noexec` with the object (`LxVfsExecOut::mnt_flags`, the plan's head bytes 36..40), and
+  the kernel's `level` uses those (not the path's mount by prefix). Files of a namespace's
+  binds and tmpfs trees run from the plan too (only FUSE files take the kernel's own front half).
+- **Devices** re-opened through a link (`/dev/null` as a descriptor): the device answer is
+  taken after the kernel's own magic redirect.
+
 **Tests:** `tests/linux/kwproc.c` (run by `fbsdrun`; `kwproc bench N`, `kwproc loop SECS`),
 `tests/host-w13-kw` (the magic-link rules, lx-proc's names, mounts on named roots).
 

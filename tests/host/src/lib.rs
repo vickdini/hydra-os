@@ -754,6 +754,11 @@ pub mod lx {
     // wave10 G8-2 end
     // wave9 G7a begin: *stub* the process-identity primitives (`src/lx/proc.rs`, tested in
     // host-t29) over the real process table; the real rules
+    /// *stub* wave13 GKW `lx::magic`: nothing kept per thread on the host.
+    pub mod magic {
+        pub fn forget_thread(_tid: u64) {}
+        pub fn on_fork(_parent: u64, _child: u64) {}
+    }
     pub mod proc {
         use crate::compat::linux::proc_real::PROCS;
         use alloc::vec::Vec;

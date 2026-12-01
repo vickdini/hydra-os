@@ -808,7 +808,11 @@ pub(super) fn forward(frame: &SyscallFrame) -> Option<i64> {
         c.flags |= crate::ipc::protocol::LX_CALL_FHANSWER; // wave9 GP2
     }
     let args = c.args;
-    let r = super::call_ident_raw(x, c, true);
+    // wave13 GKW: the lock-free path got a magic-link redirect for this very call: follow it
+    let r = match super::magic::take_stash(tid, nr, &args) {
+        Some(redir) => super::call_magic_resume(x, c, redir),
+        None => super::call_ident_raw(x, c, true),
+    };
     drop(held);
     // wave9 GP2: the handle in the answer (an unreadable path: the kernel opens)
     if let Some(h) = fh_decode(r) {
@@ -1128,6 +1132,9 @@ pub fn service_lookup(dirfd: u64, path_ptr: u64, follow: bool) -> Result<(u64, u
 // wave13 GKW end
 
 // wave13 GKW begin: calls relative to a working directory under /proc
+/// wave13 GKW: `EACCES`.
+const EACCES_KW: i64 = -13;
+
 /// The inode a working directory under `/proc` has in a descriptor table (lx-proc's
 /// `LX_PSNAP_CHDIR`; not a pool object).
 pub const PROC_CWD: u64 = u64::MAX - 1;
@@ -1143,16 +1150,58 @@ fn proc_cwd_call(_nr: u64, _args: &[u64; 6]) -> Option<Option<i64>> {
 #[cfg(target_os = "uefi")]
 fn proc_cwd_call(nr: u64, args: &[u64; 6]) -> Option<Option<i64>> {
     use crate::ipc::protocol::{LXS_PROC, LX_PROC_AT_CWD, LX_VFS_PSEUDO_PROC};
-    let pi = super::magic::path_arg(nr)?;
-    if pi == 1 && args[0] as i32 != AT_FDCWD {
+    if crate::task::with_current_fds_mut(|t| t.cwd_ino) != PROC_CWD {
         return None;
     }
-    if crate::task::with_current_fds_mut(|t| t.cwd_ino) != PROC_CWD {
+    // (review: the calls with two paths, symlink and chroot, relative to a /proc working
+    // directory: procfs makes and moves no names: Linux's errno, nothing for the walk)
+    let rel = |i: usize| crate::compat::linux::vfs::user_cstr(args[i]).is_ok_and(|p| !p.is_empty() && p[0] != b'/');
+    let at = |d: usize| args[d] as i32 == AT_FDCWD;
+    let other = match nr {
+        // rename, link: across file systems
+        82 | 86 if rel(0) || rel(1) => Some(-18),
+        264 | 316 | 265 if (at(0) && rel(1)) || (at(2) && rel(3)) => Some(-18),
+        // symlink: no new name in procfs
+        88 if rel(1) => Some(EACCES_KW),
+        266 if at(1) && rel(2) => Some(EACCES_KW),
+        // chroot into a /proc directory by a relative name
+        161 if rel(0) => Some(EACCES_KW),
+        _ => None,
+    };
+    if let Some(e) = other {
+        return Some(Some(e));
+    }
+    let pi = super::magic::path_arg(nr)?;
+    if pi == 1 && args[0] as i32 != AT_FDCWD {
         return None;
     }
     let path = crate::compat::linux::vfs::user_cstr(args[pi]).ok()?;
     if path.is_empty() || path[0] == b'/' {
         return None;
+    }
+    // (review: a caller under Landlock or ABAC: the file service walks the absolute path, so
+    // its checks above the /proc mount apply, as for an absolute /proc path)
+    {
+        use crate::compat::linux as l;
+        if l::landlock::domain_id() != 0 || ((l::abac::active() || l::abac::apps_active()) && l::abac::applies_to_current()) {
+            let cwd = crate::task::with_current_fds_mut(|t| t.cwd_path.clone());
+            let abs = join_path(&cwd, &path);
+            let kb = super::magic::copy_of(abs.as_bytes(), pi).ok()?;
+            let x = vfs_host()?;
+            let mut c = LxCall::EMPTY;
+            c.nr = nr;
+            c.args = *args;
+            c.svc = LXS_VFS as u32;
+            c.tgid = crate::task::with_current_task_mut(|t| t.tgid).unwrap_or(0);
+            super::fill_ctx(&mut c, true);
+            let sh = shape(nr)?;
+            let held = crate::task::with_current_fds_mut(|t| fill(&mut c, t, sh, true)).ok().flatten()?;
+            let f = fs_flags_global(&mut c);
+            c.fs_flags |= f;
+            let r = super::call_ident_kbuf(x, c, &kb);
+            drop(held);
+            return Some(Some(if r == LX_TO_KERNEL { EIO } else { r }));
+        }
     }
     let x = svc::host(svc::host_of(LXS_PROC))?;
     let mut c = LxCall::EMPTY;
@@ -1492,8 +1541,18 @@ fn magic_parts(d: &LxFhDesc, note: Option<super::magic::Note>) -> Result<(String
 }
 // wave13 GKW end
 
+/// wave13 GKW: whether handle `d` was reached from a descriptor opened in another process's
+/// root or mount namespace (`OpenFile::foreign`): a working directory or root has no place
+/// for that namespace in the table (`EXDEV`, as a magic `chdir` into one).
+fn from_foreign(t: &FdTable, d: &LxFhDesc) -> bool {
+    d.path_kind == LX_FHP_AT && d.at_fd >= 0 && matches!(t.get(d.at_fd as usize), Some(FileDescriptor::Vnode(f)) if f.lock().foreign.is_some())
+}
+
 /// Makes the directory `d` names the current directory of table `t`.
 pub fn chdir_in(t: &mut FdTable, d: &LxFhDesc) -> Result<(), i64> {
+    if from_foreign(t, d) {
+        return Err(-18); // EXDEV (wave13 GKW)
+    }
     // (wave11 GF: or a directory of vfs-server's FUSE connections)
     if !served_ino(d.ino) || d.is_dir == 0 {
         return Err(EINVAL);
@@ -1516,6 +1575,9 @@ fn chdir_shown(t: &mut FdTable, d: &LxFhDesc, path: String) -> Result<(), i64> {
 /// Makes the directory `d` names the root of table `t` (`chroot`; group 7-3 checks the
 /// permission and the walk).
 pub fn chroot_in(t: &mut FdTable, d: &LxFhDesc) -> Result<(), i64> {
+    if from_foreign(t, d) {
+        return Err(-18); // EXDEV (wave13 GKW)
+    }
     if !plain_ino(d.ino) || d.is_dir == 0 {
         return Err(EINVAL);
     }
@@ -1804,7 +1866,16 @@ pub fn ctl(h: SvcId, op: u64, a: u64, b: u64, c: u64) -> i64 {
             let note = if d.path_kind == crate::ipc::protocol::LX_FHP_MAGIC { super::client_of(a).and_then(super::magic::note) } else { None };
             let mut t = fds.lock();
             let r = match op {
-                LX_FH_INSTALL if d.path_kind == crate::ipc::protocol::LX_FHP_MAGIC => magic_parts(&d, note).and_then(|(p, fr)| install_with(&mut t, &d, p, fr)).map(|fd| fd as i64),
+                LX_FH_INSTALL if d.path_kind == crate::ipc::protocol::LX_FHP_MAGIC => {
+                    let cap_from = note.as_ref().and_then(|n| n.cap_from);
+                    magic_parts(&d, note).and_then(|(p, fr)| install_with(&mut t, &d, p, fr)).map(|fd| {
+                        // (review: a re-opened descriptor keeps the Capsicum rights it had)
+                        if let Some(from) = cap_from {
+                            t.cap_copy(from, fd);
+                        }
+                        fd as i64
+                    })
+                }
                 // (a working directory in another namespace has no place in the table)
                 LX_FH_CHDIR if d.path_kind == crate::ipc::protocol::LX_FHP_MAGIC => match magic_parts(&d, note) {
                     Ok((_, Some(_))) => Err(-18), // EXDEV

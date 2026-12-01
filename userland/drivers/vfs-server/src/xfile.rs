@@ -138,14 +138,21 @@ fn exec(cx: &Cx, a: &DcallArgs) -> Result<i64, i64> {
     // wave9 G6b-1: a noexec mount runs nothing (Linux's `path_noexec`: EACCES), whoever
     // loads the file (found once the fanotify test no longer kept every later call in the
     // kernel: the kernel's own front half did not see this namespace's tmpfs mount flags)
-    if node.mnt != 0 && ctxt::mount_flags(&c, node)? & crate::kmounts::MS_NOEXEC != 0 {
+    // (wave13 GKW: the mount's flags go to the kernel with the object: `nosuid` and
+    // `noexec` from this very walk)
+    let mf = ctxt::mount_flags(&c, node)?;
+    if mf & crate::kmounts::MS_NOEXEC != 0 {
         return Err(EACCES);
     }
     crate::tmem::overlay(&mut attr); // wave9 GM: an in-memory tmpfs file's size
-    // (the kernel loads pool objects only)
-    if node.mnt != 0 {
+    // (the kernel loads pool objects only; wave13 GKW: those of every mount but a FUSE one,
+    // a namespace's binds and tmpfs trees included)
+    if crate::fuse::wire::split(node.ino).is_some() {
         return Err(KERNEL);
     }
+    let mnt_flags = crate::proto::LX_VFS_EXEC_MF_VALID
+        | if mf & crate::kmounts::MS_NOSUID != 0 { crate::proto::LX_VFS_EXEC_MF_NOSUID } else { 0 }
+        | if mf & crate::kmounts::MS_NOEXEC != 0 { crate::proto::LX_VFS_EXEC_MF_NOEXEC } else { 0 };
     // execveat(AT_SYMLINK_NOFOLLOW) of a symbolic link: ELOOP, as Linux's open_exec
     if attr.mode & S_IFMT == crate::fs::types::S_IFLNK {
         return Err(ELOOP);
@@ -164,7 +171,7 @@ fn exec(cx: &Cx, a: &DcallArgs) -> Result<i64, i64> {
     let head = if attr.mode & S_IFMT == S_IFREG { read_obj(attr.ino, 0, (e.head_max as usize).min(room).min(attr.size as usize))? } else { Vec::new() };
     let real = if e.flags & LX_VFS_EXEC_REAL != 0 { xpath::real_path(&ctxt::BE, who.root, abs, attr.ino) } else { None };
     let real = real.filter(|r| head.len() + r.len() <= room).unwrap_or_default();
-    let o = LxVfsExecOut { ino: attr.ino, mnt: 0, mode: attr.mode, uid: attr.uid, gid: attr.gid, head_len: head.len() as u32, size: attr.size, real_len: real.len() as u32, pad: 0 };
+    let o = LxVfsExecOut { ino: attr.ino, mnt: 0, mode: attr.mode, uid: attr.uid, gid: attr.gid, head_len: head.len() as u32, size: attr.size, real_len: real.len() as u32, mnt_flags };
     let mut out = Vec::with_capacity(os + head.len() + real.len());
     out.extend_from_slice(bytes_of(&o));
     out.extend_from_slice(&head);

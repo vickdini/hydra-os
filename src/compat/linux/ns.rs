@@ -659,6 +659,18 @@ pub fn write_pid_file(pid: u64, file: &str, buf: &[u8]) -> i64 {
         (t.euid, t.egid, t.caps.has(crate::task::tcb::Caps::SETUID) && t.caps.has(crate::task::tcb::Caps::SETGID))
     })
     .unwrap_or((u32::MAX, u32::MAX, false));
+    // wave13 GKW (review): the capabilities count only in the parent of the namespace whose
+    // map is written (Linux's `ns_capable(ns->parent, ...)`): the writer's own user namespace
+    // must be that parent (the first one: no namespace of its own)
+    let in_parent = {
+        let own = current_ns().user;
+        match (&own, &user.parent) {
+            (None, None) => true,
+            (Some(o), Some(p)) => Arc::ptr_eq(o, p),
+            _ => false,
+        }
+    };
+    let privileged = privileged && in_parent;
     if file == "setgroups" {
         let deny = match text {
             "deny" => true,

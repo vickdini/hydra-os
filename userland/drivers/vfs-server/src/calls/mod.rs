@@ -152,6 +152,85 @@ fn landlock_above(cx: &Cx, tail: u32) -> Result<(), i64> {
     }
 }
 
+/// Magic links of the caller's own process followed from here since start.
+pub static MAGIC_SELF: AtomicU64 = AtomicU64::new(0);
+
+/// The path argument of call `cx` for [`self_link`], and whether the call follows a last
+/// magic link (`None`: not a call that may follow one).
+fn follow_arg(cx: &Cx) -> Option<(u64, bool)> {
+    const NOFOLLOW: u64 = 0x100;
+    const O_NOFOLLOW: u64 = 0o400000;
+    let a = cx.args;
+    Some(match cx.nr {
+        2 => (a[0], a[1] & O_NOFOLLOW == 0),
+        257 => (a[1], a[2] & O_NOFOLLOW == 0),
+        4 | 21 | 137 | 191 | 194 => (a[0], true),
+        262 => (a[1], a[3] & NOFOLLOW == 0),
+        332 => (a[1], a[2] & NOFOLLOW == 0),
+        439 => (a[1], a[3] & NOFOLLOW == 0),
+        269 => (a[1], true),
+        6 | 192 | 195 | 89 => (a[0], false),
+        267 => (a[1], false),
+        _ => return None,
+    })
+}
+
+/// A path whose part below the proc mount (from byte `tail`) goes through a magic link of
+/// the caller's own process (`self`, `thread-self` or its own ID: `fd/N`, `exe`, `cwd`,
+/// `root`), with something after it or followed by the call: the redirect's object
+/// (`LX_MAGIC_SELF`) and where the part below the link starts in the path. Anything less
+/// plain (`.`/`..` before the link, another process) is lx-proc's.
+fn self_link(cx: &Cx, tail: u32) -> Option<(u64, u32)> {
+    use crate::proto::{lx_magic_obj, LX_MAGIC_CWD, LX_MAGIC_EXE, LX_MAGIC_FD, LX_MAGIC_ROOT, LX_MAGIC_SELF};
+    let (ptr, follows) = follow_arg(cx)?;
+    let p = cx.user_cstr(ptr).ok()?;
+    let t = p.get(tail as usize..)?;
+    let mut comps: alloc::vec::Vec<(&[u8], usize)> = alloc::vec::Vec::new();
+    let mut at = 0;
+    for x in t.split(|&b| b == b'/') {
+        let end = at + x.len();
+        at = end + 1;
+        if !x.is_empty() {
+            comps.push((x, end));
+        }
+        if comps.len() == 3 {
+            break;
+        }
+    }
+    let own = |w: &[u8]| w == b"self" || w == b"thread-self" || (cx.c.pid_ns == 0 && core::str::from_utf8(w).ok().and_then(|s| s.parse::<u64>().ok()) == Some(cx.c.tgid) && w[0] != b'0');
+    if comps.is_empty() || !own(comps[0].0) || comps.len() < 2 {
+        return None;
+    }
+    let (kind, fd, end) = match comps[1].0 {
+        b"fd" if comps.len() == 3 => {
+            let n = comps[2].0;
+            if n.is_empty() || n.len() > 9 || !n.iter().all(|b| b.is_ascii_digit()) || (n.len() > 1 && n[0] == b'0') {
+                return None;
+            }
+            (LX_MAGIC_FD, core::str::from_utf8(n).ok()?.parse::<u64>().ok()?, comps[2].1)
+        }
+        b"exe" => (LX_MAGIC_EXE, 0, comps[1].1),
+        b"cwd" => (LX_MAGIC_CWD, 0, comps[1].1),
+        b"root" => (LX_MAGIC_ROOT, 0, comps[1].1),
+        _ => return None,
+    };
+    // (the link itself: only for a call that follows it; something below it: any call the
+    // kernel can send on)
+    let below = t[end..].iter().any(|&b| b != b'/');
+    if !below && !follows {
+        return None;
+    }
+    if below && !crate::calls::magic_walk_call(cx.nr) {
+        return None;
+    }
+    Some((lx_magic_obj(kind, fd) | LX_MAGIC_SELF, tail + end as u32))
+}
+
+/// Whether call `nr` may walk below a magic link (`lx::magic`'s path calls).
+pub fn magic_walk_call(nr: u64) -> bool {
+    retext_call(nr)
+}
+
 /// The tail of a [`pseudo_redirect`] whose rest the kernel keeps as text.
 const TEXT_TAIL: u32 = 0xF_FFFF;
 
@@ -289,6 +368,15 @@ pub fn answer(cx: &Cx, r: Result<i64, i64>) -> Answer {
     // wave7 G7-4: a walk into `/proc` or `/sys`: linux-server serves the call
     if let Err(e) = r {
         if let Some((svc, obj, tail)) = pseudo_of(e) {
+            // wave13 GKW: the caller's own magic links (`self/fd/N`, `self/exe`, ...): followed
+            // from here, without lx-proc (no rule to check for its own process)
+            if svc == crate::proto::LXS_PROC && obj == crate::proto::LX_VFS_PSEUDO_PROC && tail != TEXT_TAIL && cx.c.ll_dom == 0 {
+                if let Some((o, at)) = self_link(cx, tail) {
+                    MAGIC_SELF.fetch_add(1, Ordering::Relaxed);
+                    SERVED.fetch_add(1, Ordering::Relaxed);
+                    return svcrt::redirect(cx.page(), crate::proto::LX_REDIR_MAGIC, o, at);
+                }
+            }
             // wave10 GV2: under /dev/pts: the terminal service's calls, the others refused
             let pts = svc == crate::proto::LXS_TTY;
             if pts && !pts_served(cx.nr) && !(cx.c.ll_dom != 0 && matches!(cx.nr, 2 | 257)) {

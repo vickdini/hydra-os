@@ -264,6 +264,297 @@ static void bwrap_sandbox(void) {
     check(r == 0, "bwrap with its own PID namespace and --proc");
 }
 
+// ---------------------------------------------------------------- review tests (wave 13 KW)
+
+#include <linux/capability.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+
+static char self_path[256];
+
+static int child_status(pid_t c) {
+    int s = 0;
+    waitpid(c, &s, 0);
+    return WIFEXITED(s) ? WEXITSTATUS(s) : 128 + WTERMSIG(s);
+}
+
+// a process in a PID namespace of its own does not reach an outside process's links
+static void pidns_denial(void) {
+    pid_t me = getpid();
+    pid_t c = fork();
+    if (c == 0) {
+        if (unshare(CLONE_NEWPID) < 0) _exit(2);
+        pid_t g = fork();
+        if (g == 0) {
+            char p[64];
+            snprintf(p, sizeof p, "/proc/%d/root/etc/hostname", me);
+            int f = open(p, O_RDONLY);
+            // (the outside ID names no process here, or another one: never this process's root
+            // through a hidden ID)
+            struct stat a, b;
+            int same = f >= 0 && fstat(f, &a) == 0 && stat("/etc/hostname", &b) == 0 && a.st_ino == b.st_ino;
+            (void)same;
+            _exit(f < 0 ? 0 : 5);
+        }
+        _exit(child_status(g));
+    }
+    check(child_status(c) == 0, "a PID namespace's process: outside IDs are not its to follow");
+}
+
+static int capset_only(unsigned bit) {
+    struct __user_cap_header_struct h = { _LINUX_CAPABILITY_VERSION_3, 0 };
+    struct __user_cap_data_struct d[2];
+    memset(d, 0, sizeof d);
+    d[bit / 32].effective = d[bit / 32].permitted = 1u << (bit % 32);
+    return syscall(SYS_capset, &h, d);
+}
+
+// another user's pipe: CAP_SYS_PTRACE passes the link rule, the pipe's mode still needs its
+// owner or CAP_DAC_OVERRIDE
+static void pipe_owner(void) {
+    int pp[2];
+    pipe(pp);
+    pid_t me = getpid();
+    pid_t c = fork();
+    if (c == 0) {
+        prctl(PR_SET_KEEPCAPS, 1);
+        if (setgid(65534) < 0 || setuid(65534) < 0) _exit(2);
+        if (capset_only(CAP_SYS_PTRACE) < 0) _exit(3);
+        char p[64];
+        snprintf(p, sizeof p, "/proc/%d/fd/%d", me, pp[0]);
+        int f = open(p, O_RDONLY);
+        _exit(f < 0 && errno == EACCES ? 0 : 4);
+    }
+    check(child_status(c) == 0, "CAP_SYS_PTRACE without CAP_DAC_OVERRIDE: another user's pipe: EACCES");
+    c = fork();
+    if (c == 0) {
+        if (setgid(65534) < 0 || setuid(65534) < 0) _exit(2);
+        write(pp[1], "z", 1);
+        pause();
+        _exit(0);
+    }
+    usleep(200000);
+    char p[64], b;
+    snprintf(p, sizeof p, "/proc/%d/fd/%d", c, pp[0]);
+    int f = open(p, O_RDONLY);
+    check(f >= 0 && read(f, &b, 1) == 1 && b == 'z', "root re-opens another user's pipe (CAP_SYS_PTRACE, CAP_DAC_OVERRIDE)");
+    close(f);
+    kill(c, SIGKILL);
+    child_status(c);
+    close(pp[0]), close(pp[1]);
+}
+
+// a target that ran a set-ID program: not dumpable, its links are not followed by its user
+static void setid_target(void) {
+    if (access("/usr/bin/su", X_OK) < 0) {
+        printf("ok   (no su)\n");
+        return;
+    }
+    int pp[2];
+    pipe(pp);
+    pid_t t = fork();
+    if (t == 0) {
+        dup2(pp[0], 0);
+        if (setgid(1000) < 0 || setuid(1000) < 0) _exit(2);
+        execl("/usr/bin/su", "su", "-c", "true", (char *)0);
+        _exit(3);
+    }
+    usleep(800000);
+    pid_t c = fork();
+    if (c == 0) {
+        if (setgid(1000) < 0 || setuid(1000) < 0) _exit(2);
+        char p[64];
+        snprintf(p, sizeof p, "/proc/%d/fd/0", t);
+        int f = open(p, O_RDONLY);
+        _exit(f < 0 && errno == EACCES ? 0 : 4);
+    }
+    check(child_status(c) == 0, "a set-ID program's links: refused to its user (not dumpable)");
+    kill(t, SIGKILL);
+    child_status(t);
+    close(pp[0]), close(pp[1]);
+}
+
+// O_PATH re-opened for writing, a read-only open re-opened read-write on a read-only mount
+static void reopen_rules(void) {
+    int f = open("/tmp/kwproc.ro", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    close(f);
+    pid_t c = fork();
+    if (c == 0) {
+        if (setgid(65534) < 0 || setuid(65534) < 0) _exit(2);
+        int o = open("/tmp/kwproc.ro", O_PATH);
+        char p[64];
+        snprintf(p, sizeof p, "/proc/self/fd/%d", o);
+        int w = open(p, O_WRONLY);
+        _exit(o >= 0 && w < 0 && errno == EACCES ? 0 : 4);
+    }
+    check(child_status(c) == 0, "an O_PATH descriptor re-opened for writing: the file's mode decides (EACCES)");
+    c = fork();
+    if (c == 0) {
+        if (unshare(CLONE_NEWNS) < 0 || mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0) _exit(2);
+        if (mount("/tmp/kwproc.ro", "/tmp/kwproc.ro", NULL, MS_BIND, NULL) < 0 || mount(NULL, "/tmp/kwproc.ro", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) < 0) _exit(3);
+        int r = open("/tmp/kwproc.ro", O_RDONLY);
+        char p[64];
+        snprintf(p, sizeof p, "/proc/self/fd/%d", r);
+        int w = open(p, O_RDWR);
+        _exit(r >= 0 && w < 0 && errno == EROFS ? 0 : 4);
+    }
+    int st = child_status(c);
+    check(st == 0, "a read-only descriptor re-opened read-write on a read-only mount: EROFS");
+    if (st) printf("     (status %d)\n", st);
+    unlink("/tmp/kwproc.ro");
+}
+
+// a landlocked caller with a working directory under /proc: its rules apply (none: refused)
+static void landlock_proc_cwd(void) {
+    pid_t c = fork();
+    if (c == 0) {
+        unsigned long long ra = 1ull << 2; // handled_access_fs: LANDLOCK_ACCESS_FS_READ_FILE
+        int rs = syscall(444, &ra, sizeof ra, 0);
+        if (rs < 0) _exit(0); // (no Landlock: nothing to check)
+        if (chdir("/proc/self") < 0) _exit(2);
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        if (syscall(446, rs, 0) < 0) _exit(3);
+        int f = open("status", O_RDONLY);
+        _exit(f < 0 && errno == EACCES ? 0 : 4);
+    }
+    int st = child_status(c);
+    check(st == 0, "a landlocked caller in /proc: a relative open is checked (EACCES)");
+    if (st) printf("     (status %d)\n", st);
+}
+
+// fchdir to a directory opened through another namespace's /proc/N/root: EXDEV
+static void foreign_fchdir(void) {
+    int go[2], done[2];
+    pipe(go), pipe(done);
+    pid_t c = fork();
+    if (c == 0) {
+        if (unshare(CLONE_NEWNS) < 0) _exit(2);
+        write(go[1], "x", 1);
+        char b;
+        read(done[0], &b, 1);
+        _exit(0);
+    }
+    char b, p[64];
+    read(go[0], &b, 1);
+    snprintf(p, sizeof p, "/proc/%d/root", c);
+    int d = open(p, O_RDONLY | O_DIRECTORY);
+    check(d >= 0 && fchdir(d) < 0 && errno == EXDEV, "fchdir to another namespace's root: EXDEV");
+    close(d);
+    write(done[1], "x", 1);
+    child_status(c);
+}
+
+// set-ID programs: a nosuid mount, no_new_privs, a chroot
+static int run_euid(const char *prog, int nnp, const char *root) {
+    pid_t c = fork();
+    if (c == 0) {
+        if (root && (chroot(root) < 0 || chdir("/") < 0)) _exit(90);
+        if (setgid(65534) < 0 || setuid(65534) < 0) _exit(91);
+        if (nnp) prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        execl(prog, prog, "euid", (char *)0);
+        _exit(92);
+    }
+    return child_status(c);
+}
+
+static int copy_file(const char *from, const char *to) {
+    int a = open(from, O_RDONLY), b = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    char buf[65536];
+    int n, ok = a >= 0 && b >= 0;
+    while (ok && (n = read(a, buf, sizeof buf)) > 0) ok = write(b, buf, n) == n;
+    close(a), close(b);
+    return ok ? 0 : -1;
+}
+
+static void setid_exec(void) {
+    pid_t c = fork();
+    if (c == 0) {
+        if (unshare(CLONE_NEWNS) < 0 || mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0) _exit(2);
+        mkdir("/tmp/kwsuid", 0755), mkdir("/tmp/kwns", 0755);
+        if (mount("tmpfs", "/tmp/kwsuid", "tmpfs", 0, "size=4m") < 0 || mount("tmpfs", "/tmp/kwns", "tmpfs", MS_NOSUID, "size=4m") < 0) _exit(3);
+        if (copy_file(self_path, "/tmp/kwsuid/k") || copy_file(self_path, "/tmp/kwns/k")) _exit(4);
+        chmod("/tmp/kwsuid/k", 04755), chmod("/tmp/kwns/k", 04755);
+        int a = run_euid("/tmp/kwsuid/k", 0, NULL);   // 0: euid 0
+        int b = run_euid("/tmp/kwns/k", 0, NULL);     // 1: nosuid
+        int d = run_euid("/tmp/kwsuid/k", 1, NULL);   // 1: no_new_privs
+        mkdir("/tmp/kwsuid/r", 0755);
+        copy_file(self_path, "/tmp/kwsuid/r/k");
+        chmod("/tmp/kwsuid/r/k", 04755);
+        int e = run_euid("/k", 0, "/tmp/kwsuid/r");    // 0: in a chroot
+        printf("     set-ID: plain %d, nosuid %d, no_new_privs %d, chroot %d\n", a, b, d, e);
+        _exit(a == 0 && b == 1 && d == 1 && e == 0 ? 0 : 5);
+    }
+    check(child_status(c) == 0, "set-ID exec: runs as owner, not on a nosuid mount, not with no_new_privs, also in a chroot");
+}
+
+// the writes through the kernel's mechanism, by the wrong writer
+static void writable_snapshots(void) {
+    int go[2], done[2];
+    pipe(go), pipe(done);
+    pid_t t = fork();
+    if (t == 0) {
+        if (setgid(1000) < 0 || setuid(1000) < 0) _exit(2);
+        if (unshare(CLONE_NEWUSER) < 0) _exit(3);
+        write(go[1], "x", 1);
+        char b;
+        read(done[0], &b, 1);
+        _exit(0);
+    }
+    char b, p[64];
+    read(go[0], &b, 1);
+    pid_t c = fork();
+    if (c == 0) {
+        if (setgid(65534) < 0 || setuid(65534) < 0) _exit(2);
+        int bad = 0;
+        snprintf(p, sizeof p, "/proc/%d/uid_map", t);
+        int f = open(p, O_WRONLY);
+        if (f >= 0 && write(f, "0 65534 1", 9) > 0) bad |= 1;
+        close(f);
+        _exit(bad);
+    }
+    check(child_status(c) == 0, "uid_map written by another unprivileged user: refused");
+    c = fork();
+    if (c == 0) {
+        if (setgid(1000) < 0 || setuid(1000) < 0) _exit(2);
+        snprintf(p, sizeof p, "/proc/%d/gid_map", t);
+        int f = open(p, O_WRONLY);
+        _exit(f >= 0 && write(f, "0 1000 1", 8) < 0 ? 0 : 4);
+    }
+    check(child_status(c) == 0, "gid_map by its owner before setgroups is denied: refused");
+    write(done[1], "x", 1);
+    child_status(t);
+    c = fork();
+    if (c == 0) {
+        if (setgid(1000) < 0 || setuid(1000) < 0) _exit(2);
+        int f = open("/proc/self/oom_score_adj", O_WRONLY);
+        _exit(f >= 0 && write(f, "-100", 4) < 0 && errno == EACCES ? 0 : 4);
+    }
+    check(child_status(c) == 0, "oom_score_adj lowered without CAP_SYS_RESOURCE: EACCES");
+}
+
+// /proc/<pid>/exe of a program whose file was removed: still the running object
+static void unlinked_exe(void) {
+    if (copy_file(self_path, "/tmp/kwexe") < 0) return;
+    struct stat a;
+    stat("/tmp/kwexe", &a);
+    pid_t c = fork();
+    if (c == 0) {
+        execl("/tmp/kwexe", "kwexe", "sleep", (char *)0);
+        _exit(3);
+    }
+    usleep(500000);
+    unlink("/tmp/kwexe");
+    char p[64];
+    snprintf(p, sizeof p, "/proc/%d/exe", c);
+    struct stat b;
+    check(stat(p, &b) == 0 && b.st_ino == a.st_ino, "/proc/N/exe of an unlinked program: the running object");
+    int f = open(p, O_RDONLY);
+    check(f >= 0, "... and it opens");
+    close(f);
+    kill(c, SIGKILL);
+    child_status(c);
+}
+
 static double now_us(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -271,6 +562,14 @@ static double now_us(void) {
 }
 
 int main(int argc, char **argv) {
+    // (the program's own copy, for the set-ID and exe checks)
+    int sl = readlink("/proc/self/exe", self_path, sizeof self_path - 1);
+    if (sl > 0) self_path[sl] = 0;
+    if (argc > 1 && !strcmp(argv[1], "euid")) return geteuid() == 0 ? 0 : 1;
+    if (argc > 1 && !strcmp(argv[1], "sleep")) {
+        sleep(30);
+        return 0;
+    }
     if (argc > 2 && !strcmp(argv[1], "bench")) {
         int n = atoi(argv[2]);
         int fd = open("/etc/hostname", O_RDONLY);
@@ -305,6 +604,15 @@ int main(int argc, char **argv) {
     denied();
     user_maps();
     bwrap_sandbox();
+    pidns_denial();
+    pipe_owner();
+    setid_target();
+    reopen_rules();
+    landlock_proc_cwd();
+    foreign_fchdir();
+    setid_exec();
+    writable_snapshots();
+    unlinked_exe();
     printf("kwproc: %d failed\nKWPROC-DONE fails=%d\n", fails, fails);
     return fails != 0;
 }

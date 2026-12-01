@@ -228,6 +228,11 @@ pub mod glue {
         fn mech_write(&self, data: &[u8]) -> i64 {
             use crate::ipc::protocol::{LX_PSNAP_W_GIDMAP, LX_PSNAP_W_MAXUSERNS, LX_PSNAP_W_OOMADJ, LX_PSNAP_W_SETGROUPS, LX_PSNAP_W_UIDMAP};
             let pid = crate::lx::info::resolve_pid(self.ident[1], self.opener.tgid, self.opener.init);
+            // (review: the process the file was opened for, not another under its ID)
+            let start = crate::compat::linux::proc::PROCS.lock().get(&pid).filter(|p| !p.zombie).map_or(0, |p| p.start_time);
+            if self.ident[3] != 0 && start != self.ident[3] {
+                return -3; // ESRCH
+            }
             match self.wkind {
                 LX_PSNAP_W_UIDMAP => crate::compat::linux::ns::write_pid_file(pid, "uid_map", data),
                 LX_PSNAP_W_GIDMAP => crate::compat::linux::ns::write_pid_file(pid, "gid_map", data),

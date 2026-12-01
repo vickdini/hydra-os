@@ -49,6 +49,45 @@ const ENOTDIR: i64 = -20;
 const EINVAL: i64 = -22;
 const ENAMETOOLONG: i64 = -36;
 
+// ----------------------------------------------------------------------
+// The lock-free path's redirects, kept for the ordinary path
+// ----------------------------------------------------------------------
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Per CPU: `(thread, number, path argument words, redirect, tick)` of a magic redirect the
+/// lock-free path got: the ordinary path follows it without asking the service again.
+static MSTASH: [[AtomicU64; 7]; crate::arch::smp::MAX_CPUS] = [const { [const { AtomicU64::new(0) }; 7] }; crate::arch::smp::MAX_CPUS];
+
+/// Keeps redirect `redir` of call (`tid`, `nr`, `args`) for [`take_stash`] on this CPU.
+pub fn stash(tid: u64, nr: u64, args: &[u64; 6], redir: (u64, u64)) {
+    let cpu = crate::arch::percpu::cpu().min(crate::arch::smp::MAX_CPUS - 1);
+    let s = &MSTASH[cpu];
+    s[1].store(nr, Ordering::Relaxed);
+    s[2].store(args[0], Ordering::Relaxed);
+    s[3].store(args[1], Ordering::Relaxed);
+    s[4].store(redir.0, Ordering::Relaxed);
+    s[5].store(redir.1, Ordering::Relaxed);
+    s[6].store(crate::arch::pit::ticks(), Ordering::Relaxed);
+    s[0].store(tid, Ordering::Release);
+}
+
+/// The redirect [`stash`] kept on this CPU for exactly this call (same thread, number, first
+/// two arguments, within a tick); taken in any case.
+pub fn take_stash(tid: u64, nr: u64, args: &[u64; 6]) -> Option<(u64, u64)> {
+    let cpu = crate::arch::percpu::cpu().min(crate::arch::smp::MAX_CPUS - 1);
+    let s = &MSTASH[cpu];
+    if tid == 0 || s[0].load(Ordering::Acquire) != tid {
+        return None;
+    }
+    s[0].store(0, Ordering::Relaxed);
+    let fresh = crate::arch::pit::ticks().saturating_sub(s[6].load(Ordering::Relaxed)) <= 1;
+    if !fresh || s[1].load(Ordering::Relaxed) != nr || s[2].load(Ordering::Relaxed) != args[0] || s[3].load(Ordering::Relaxed) != args[1] {
+        return None;
+    }
+    Some((s[4].load(Ordering::Relaxed), s[5].load(Ordering::Relaxed)))
+}
+
 /// The answer of a call whose magic redirect came on the lock-free path (interrupts off): the
 /// ordinary path sends the call again (`fileh::fast`).
 pub const SLOW: i64 = -4120;
@@ -80,6 +119,14 @@ struct Approval {
     pid: u64,
     obj: u64,
     at: u64,
+    /// (review) the target's start time when lx-proc decided: a process that replaced it
+    /// under the same ID is not followed.
+    start: u64,
+}
+
+/// The start time of process `pid` (0: none).
+fn start_of(pid: u64) -> u64 {
+    crate::compat::linux::proc::PROCS.lock().get(&pid).filter(|p| !p.zombie).map_or(0, |p| p.start_time)
 }
 
 /// Approvals by thread (one call each, at most one second old).
@@ -93,6 +140,8 @@ pub struct Note {
     pub base: String,
     /// Another root or mount namespace than the caller's.
     pub foreign: Option<(u64, u64, usize)>,
+    /// (review) the caller's own descriptor re-opened: the new one takes its Capsicum rights.
+    pub cap_from: Option<usize>,
 }
 
 static NOTES: Mutex<BTreeMap<u64, Note>> = Mutex::new(BTreeMap::new());
@@ -108,14 +157,15 @@ pub fn approve(tid: u64, pid: u64, obj: u64) -> i64 {
     if kind == LX_MAGIC_FD && fds.lock().get((obj >> 8) as usize).is_none() {
         return ENOENT;
     }
-    APPROVALS.lock().insert(tid, Approval { pid, obj, at: crate::arch::pit::ticks() });
+    let start = start_of(pid);
+    APPROVALS.lock().insert(tid, Approval { pid, obj, at: crate::arch::pit::ticks(), start });
     0
 }
 
 /// Takes thread `tid`'s approval for link `obj`.
 fn take(tid: u64, obj: u64) -> Option<u64> {
     let a = APPROVALS.lock().remove(&tid)?;
-    (a.obj == obj && crate::arch::pit::ticks().saturating_sub(a.at) <= 100).then_some(a.pid)
+    (a.obj == obj && crate::arch::pit::ticks().saturating_sub(a.at) <= 100 && a.start != 0 && start_of(a.pid) == a.start).then_some(a.pid)
 }
 
 /// The note of thread `tid`'s call (see [`Note`]).
@@ -127,6 +177,41 @@ pub fn note(tid: u64) -> Option<Note> {
 pub fn done(tid: u64) {
     NOTES.lock().remove(&tid);
     APPROVALS.lock().remove(&tid);
+}
+
+/// (review) The object each process runs: `(start time, inode)` by process ID (a stale
+/// entry of a gone process never matches a new one's start time).
+static EXES: Mutex<BTreeMap<u64, (u64, u64)>> = Mutex::new(BTreeMap::new());
+
+/// Process `pid` now runs object `ino` (its exec's commit).
+pub fn note_exe(pid: u64, ino: u64) {
+    let start = start_of(pid);
+    let mut m = EXES.lock();
+    if m.len() >= 4096 {
+        let procs = crate::compat::linux::proc::PROCS.lock();
+        m.retain(|p, _| procs.contains_key(p));
+    }
+    m.insert(pid, (start, ino));
+}
+
+/// Process `child` (forked from `parent`) runs what its parent runs.
+pub fn on_fork(parent: u64, child: u64) {
+    let ino = EXES.lock().get(&parent).map(|e| e.1);
+    if let Some(ino) = ino {
+        note_exe(child, ino);
+    }
+}
+
+/// The object process `pid` runs, if known.
+fn exe_ino(pid: u64) -> Option<u64> {
+    let (start, ino) = *EXES.lock().get(&pid)?;
+    (start != 0 && start == start_of(pid) && ino != 0).then_some(ino)
+}
+
+/// (review) Thread `tid` ended: whatever it left here goes.
+pub fn forget_thread(tid: u64) {
+    done(tid);
+    TEXTS.lock().remove(&tid);
 }
 
 // ----------------------------------------------------------------------
@@ -161,7 +246,7 @@ fn walkable(ino: u64) -> bool {
 fn object(pid: u64, obj: u64) -> Result<Obj, i64> {
     let ctx = ctx_of(pid).ok_or(ESRCH)?;
     let fds = crate::task::SCHEDULER.lock().with_process(pid, |t| t.fds.clone()).ok_or(ESRCH)?;
-    match obj & 0xFF {
+    match obj & 0x7F {
         LX_MAGIC_FD => {
             let desc = fds.lock().get((obj >> 8) as usize).cloned().ok_or(ENOENT)?;
             match desc {
@@ -207,6 +292,10 @@ fn object(pid: u64, obj: u64) -> Result<Obj, i64> {
         }
         LX_MAGIC_EXE => {
             let exe = crate::task::SCHEDULER.lock().exe_of(pid).ok_or(ESRCH)?;
+            // (review: the running object, also when the file was replaced or removed)
+            if let Some(ino) = exe_ino(pid) {
+                return Ok(Obj::Node(ino, 0, false, exe, ctx));
+            }
             if !exe.starts_with('/') {
                 return Err(ENOENT);
             }
@@ -241,7 +330,7 @@ pub fn kernel_path(kb: &CopyBuf, pi: usize) -> Option<&[u8]> {
 }
 
 /// A kernel copy area holding `text` as call argument `pi`.
-fn copy_of(text: &[u8], pi: usize) -> Result<Box<CopyBuf>, i64> {
+pub fn copy_of(text: &[u8], pi: usize) -> Result<Box<CopyBuf>, i64> {
     if text.len() + 1 > LX_DATA_SIZE.min(4096) {
         return Err(ENAMETOOLONG);
     }
@@ -304,7 +393,23 @@ pub fn follow(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Follow {
 
 fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<Follow, i64> {
     let obj = redir.1;
-    let Some(pid) = take(c.tid, obj) else { return Err(EACCES) };
+    // (the caller's own links: no rule, no mark; else lx-proc's approval)
+    let pid = if obj & crate::ipc::protocol::LX_MAGIC_SELF != 0 {
+        APPROVALS.lock().remove(&c.tid);
+        c.tgid
+    } else {
+        match take(c.tid, obj) {
+            Some(p) => p,
+            None => return Err(EACCES),
+        }
+    };
+    let obj = obj & !crate::ipc::protocol::LX_MAGIC_SELF;
+    // (review) Capsicum: no global namespace in capability mode
+    if crate::task::with_current_fds_mut(|t| t.cap_mode()) {
+        return Err(crate::personality::fbsd_cap_rules::ECAPMODE);
+    }
+    // (the caller's own descriptor: a re-open keeps its rights)
+    let cap_from = (obj & 0xFF == LX_MAGIC_FD && pid == c.tgid).then_some((obj >> 8) as usize);
     // `/proc/<pid>/mem`: the kernel's device of the process's memory (its own check)
     if obj & 0xFF == crate::ipc::protocol::LX_MAGIC_MEM {
         let flags = match c.nr {
@@ -333,13 +438,20 @@ fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<F
     let rest = below(&path, (redir.0 >> 32) as usize).ok_or(EINVAL)?;
     let own = own_ctx(c);
     let (text, ctx, base, node) = match object(pid, obj)? {
+        // (review: a landlocked caller's re-open of a file is walked by its path, so Landlock's
+        // rules see the file's place, as for any open; a directory is checked from itself)
+        Obj::Node(_, _, false, shown, ctx) if c.ll_dom != 0 && shown.starts_with('/') => (magic_text(Some(&shown), false, rest), ctx, String::new(), None),
         Obj::Node(ino, mnt, is_dir, shown, ctx) => (magic_text(None, is_dir, rest), ctx, shown, Some((ino, mnt, is_dir))),
         Obj::Named(name, ctx) => (magic_text(Some(&name), false, rest), ctx, String::new(), None),
         Obj::Anon(desc) => {
             if !rest.is_empty() {
                 return Err(ENOTDIR);
             }
-            return Ok(Follow::Answer(anon(c, desc)));
+            let r = anon(c, desc, pid);
+            if let (Some(from), true) = (cap_from, r >= 0 && matches!(c.nr, 2 | 85 | 257)) {
+                crate::task::with_current_fds_mut(|t| t.cap_copy(from, r as usize));
+            }
+            return Ok(Follow::Answer(r));
         }
     };
     let kb = copy_of(&text, pi)?;
@@ -376,12 +488,12 @@ fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<F
     }
     // (the path is in the kernel's copy area: the walk never reads the caller's own string)
     let foreign = (ctx != own).then_some(ctx);
-    NOTES.lock().insert(c.tid, Note { base, foreign });
+    NOTES.lock().insert(c.tid, Note { base, foreign, cap_from: if rest.is_empty() { cap_from } else { None } });
     Ok(Follow::To(LXS_VFS, c2, kb))
 }
 
 /// The answer of call `c` (of the current thread) on an object without a node.
-fn anon(c: &LxCall, desc: FileDescriptor) -> i64 {
+fn anon(c: &LxCall, desc: FileDescriptor, pid: u64) -> i64 {
     use crate::compat::linux::vfs;
     let socket = matches!(&desc, FileDescriptor::Device(d) if d.as_server().is_some_and(|o| matches!(o.kind(), crate::ipc::protocol::LX_OBJ_KIND_UNIX | crate::ipc::protocol::LX_OBJ_KIND_INET | crate::ipc::protocol::LX_OBJ_KIND_NETLINK)));
     if let Some(e) = anon_rule(c.nr, socket) {
@@ -395,6 +507,17 @@ fn anon(c: &LxCall, desc: FileDescriptor) -> i64 {
                 85 => 0o1101,
                 _ => a[2],
             } as u32;
+            // (review: another process's pipe, Linux's inode check: a pipe is its creator's,
+            // 0600 (here: the target's effective user), unless CAP_DAC_OVERRIDE; a memfd is 0777)
+            const CAP_DAC_OVERRIDE: u64 = 1 << 1;
+            let pipe = matches!(&desc, FileDescriptor::PipeRead(_) | FileDescriptor::PipeWrite(_))
+                || matches!(&desc, FileDescriptor::Device(d) if matches!(d.as_server().map(|o| o.kind()), Some(crate::ipc::protocol::LX_OBJ_KIND_PIPE_R | crate::ipc::protocol::LX_OBJ_KIND_PIPE_W)));
+            if pipe && pid != c.tgid && c.caps & CAP_DAC_OVERRIDE == 0 {
+                let owner = crate::task::SCHEDULER.lock().with_process(pid, |t| t.euid);
+                if owner != Some(c.euid) {
+                    return EACCES;
+                }
+            }
             reopen(desc, flags).map_or_else(|e| e, |fd| fd as i64)
         }
         4 | 262 | 332 => {

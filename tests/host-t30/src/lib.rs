@@ -132,6 +132,13 @@ pub mod host {
         pub fn keep_text(_tid: u64, _svc: u8, _text: alloc::vec::Vec<u8>) -> i64 {
             -38
         }
+        pub fn stash(_tid: u64, _nr: u64, _args: &[u64; 6], _redir: (u64, u64)) {}
+        pub fn take_stash(_tid: u64, _nr: u64, _args: &[u64; 6]) -> Option<(u64, u64)> {
+            None
+        }
+        pub fn copy_of(_text: &[u8], _pi: usize) -> Result<alloc::boxed::Box<crate::lx::copy::CopyBuf>, i64> {
+            Err(-5)
+        }
         pub fn done(_tid: u64) {}
         pub const SLOW: i64 = -4120;
         /// *mirror* of the kernel's note of a magic call.
@@ -139,6 +146,7 @@ pub mod host {
         pub struct Note {
             pub base: alloc::string::String,
             pub foreign: Option<(u64, u64, usize)>,
+            pub cap_from: Option<usize>,
         }
         pub fn note(_tid: u64) -> Option<Note> {
             None
@@ -799,6 +807,8 @@ pub mod fs {
             }
             core::mem::replace(&mut self.fds[fd], d)
         }
+        /// *stub* wave13 GKW: Capsicum rights (none on the host).
+        pub fn cap_copy(&mut self, _from: usize, _to: usize) {}
         pub fn set_cloexec(&mut self, fd: usize, on: bool) {
             if on {
                 self.cloexec.insert(fd);

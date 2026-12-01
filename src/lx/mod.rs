@@ -1322,7 +1322,23 @@ fn call_ident(x: &'static Host, c: LxCall, groups: bool) -> i64 {
 }
 
 /// [`call_ident`], with a redirect to the kernel returned as [`fileh::LX_TO_KERNEL`].
-fn call_ident_raw(x: &'static Host, mut c: LxCall, groups: bool) -> i64 {
+fn call_ident_raw(x: &'static Host, c: LxCall, groups: bool) -> i64 {
+    call_ident_src(x, c, groups, None, None)
+}
+
+/// wave13 GKW: call `c` whose first answer, on the lock-free path, was a magic-link redirect
+/// `redir` (kept by `magic::stash`): followed here without asking the service again.
+pub(super) fn call_magic_resume(x: &'static Host, c: LxCall, redir: (u64, u64)) -> i64 {
+    call_ident_src(x, c, true, None, Some(redir))
+}
+
+/// wave13 GKW: [`call_ident_raw`] with the call's path in a kernel copy area `kb` (a path
+/// the kernel made, `fileh::proc_cwd_call`), or the caller's memory (`None`).
+pub(super) fn call_ident_kbuf(x: &'static Host, c: LxCall, kb: &copy::CopyBuf) -> i64 {
+    call_ident_src(x, c, true, Some(kb), None)
+}
+
+fn call_ident_src(x: &'static Host, mut c: LxCall, groups: bool, kb: Option<&copy::CopyBuf>, magic_redir: Option<(u64, u64)>) -> i64 {
     let mut sched = crate::task::SCHEDULER.lock();
     let my_idx = sched.current_index();
     let me = sched.current_task_mut(|t| {
@@ -1354,7 +1370,15 @@ fn call_ident_raw(x: &'static Host, mut c: LxCall, groups: bool) -> i64 {
     // The waits of `call_with` need no kernel lock: let the worker's answer switch straight
     // back to this thread even from a CPU without it (a thread blocked under the lock could
     // only be woken through the scheduler), and take the lock again before going on
-    let r = call_with(x, me, my_idx, c, true);
+    let r = match (kb, magic_redir) {
+        (_, Some(redir)) => {
+            let _ = x;
+            let tid = c.tid;
+            magic_on(magic::follow(&c, redir, None), me, my_idx, true, tid)
+        }
+        (Some(kb), None) => call_with_src(x, me, my_idx, c, copy::Src::Kernel(kb), true),
+        (None, None) => call_with(x, me, my_idx, c, true),
+    };
     if !crate::arch::smp::bkl_held() {
         crate::arch::smp::bkl_enter();
         crate::task::scheduler::wait_out_handoff();
@@ -1413,8 +1437,9 @@ fn call_with_src(x: &'static Host, me: u64, my_idx: usize, mut c: LxCall, copies
             }
             // wave10 GV2 begin: a device node vfs-server found: the kernel opens the device
             if s == crate::ipc::protocol::LX_REDIR_DEV {
-                // (review 4: only the file service's own answer, never after a redirect)
-                if x.id != svc::host_of(crate::ipc::protocol::LXS_VFS) || c.redirs != 0 {
+                // (review 4: only the file service's own answer, never after a redirect; wave13
+                // GKW: or after the kernel's own magic-link redirect to it)
+                if x.id != svc::host_of(crate::ipc::protocol::LXS_VFS) || (c.redirs != 0 && c.redir_obj != crate::ipc::protocol::LX_VFS_MAGIC) {
                     return EIO;
                 }
                 return fileh::dev_answer(&c, redir);
@@ -1423,12 +1448,21 @@ fn call_with_src(x: &'static Host, me: u64, my_idx: usize, mut c: LxCall, copies
             // wave13 GKW begin: lx-proc followed a magic link: the call goes on from the
             // object it names (or is answered from it)
             if s == crate::ipc::protocol::LX_REDIR_MAGIC {
-                if x.id != svc::host_of(crate::ipc::protocol::LXS_PROC) {
+                // (lx-proc's, or the file service's for the caller's own links: `LX_MAGIC_SELF`)
+                let from_vfs = x.id == svc::host_of(crate::ipc::protocol::LXS_VFS) && redir.1 & crate::ipc::protocol::LX_MAGIC_SELF != 0 && (c.redirs == 0 || c.redir_obj == crate::ipc::protocol::LX_VFS_MAGIC);
+                if x.id != svc::host_of(crate::ipc::protocol::LXS_PROC) && !from_vfs {
                     return EIO;
                 }
-                // (the lock-free path, interrupts off: the ordinary path makes the call again)
+                // (the lock-free path, interrupts off: the ordinary path follows it, from the
+                // redirect kept for it)
                 if !x86_64::instructions::interrupts::are_enabled() {
-                    magic::done(c.tid);
+                    // (a path the kernel made, a symlink's rest or a link's below: the call is
+                    // made again from the start)
+                    if matches!(copies, copy::Src::Kernel(_)) {
+                        magic::done(c.tid);
+                    } else {
+                        magic::stash(c.tid, c.nr, &c.args, redir);
+                    }
                     return magic::SLOW;
                 }
                 let kpath = match (&copies, magic::path_arg(c.nr)) {

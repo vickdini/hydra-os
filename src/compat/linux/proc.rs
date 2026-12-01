@@ -409,6 +409,11 @@ pub fn register_process(pid: u64, ppid: u64, tid: u64, inherit_from: Option<u64>
         crate::personality::fbsd_kq::on_fork(parent, pid);
     }
     // wave13 GFC end
+    // wave13 GKW: the program's object (outside the process table's lock: it reads the table)
+    drop(procs);
+    if let Some(parent) = inherit_from {
+        crate::lx::magic::on_fork(parent, pid);
+    }
 }
 
 /// Records that process `pid` shares process `peer`'s root and working directory.
@@ -476,6 +481,7 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     super::mount::forget_thread(tid);
     // wave10 G7b-1: an approval lx-proc left for this thread goes with it
     crate::lx::proc::clear_approval(tid);
+    crate::lx::magic::forget_thread(tid); // wave13 GKW: its magic-link marks and kept texts
     let mut procs = PROCS.lock();
     let (ppid, now_zombie) = match procs.get_mut(&pid) {
         Some(p) => {

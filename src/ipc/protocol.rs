@@ -2314,9 +2314,20 @@ pub struct LxVfsExecOut {
     pub size: u64,
     /// Bytes of the real path after the head (0: none, keep the lexical path).
     pub real_len: u32,
-    /// Reserved.
-    pub pad: u32,
+    /// wave13 GKW (was reserved): the flags of the mount the walk found the object in
+    /// (`LX_VFS_EXEC_MF_*`; 0: not given), so `nosuid` and `noexec` come from the walk that
+    /// fixed the object.
+    pub mnt_flags: u32,
 }
+
+// wave13 GKW begin
+/// [`LxVfsExecOut::mnt_flags`] (and the exec plan's head, bytes 36..40): the flags are given.
+pub const LX_VFS_EXEC_MF_VALID: u32 = 1;
+/// See [`LX_VFS_EXEC_MF_VALID`]: the mount is `nosuid`.
+pub const LX_VFS_EXEC_MF_NOSUID: u32 = 2;
+/// See [`LX_VFS_EXEC_MF_VALID`]: the mount is `noexec`.
+pub const LX_VFS_EXEC_MF_NOEXEC: u32 = 4;
+// wave13 GKW end
 
 /// [`LxCall::obj_flags`] of `bind`/`connect` on a Unix socket: the caller's file context is
 /// filled (as for a file-service call) and the socket node is not resolved: the server asks
@@ -3436,6 +3447,10 @@ pub const LX_MAGIC_MEM: u64 = 5;
 /// See [`LX_MAGIC_FD`]: `/proc/<pid>/ns/<kind>` opened (`fd` = the index in
 /// [`LX_PX_NS_NAMES`]): the kernel's namespace descriptor (for `setns`).
 pub const LX_MAGIC_NS: u64 = 6;
+/// [`lx_magic_obj`] flag: the caller's own process (`self`, `thread-self` or its own ID): no
+/// rule to check, no approval mark; the file service answers such links itself when its walk
+/// reaches them (no hop through lx-proc).
+pub const LX_MAGIC_SELF: u64 = 0x80;
 /// The object word of an [`LX_REDIR_MAGIC`] redirect.
 pub const fn lx_magic_obj(kind: u64, fd: u64) -> u64 {
     kind | (fd & 0xFFFF_FFFF) << 8

@@ -205,6 +205,8 @@ struct Level {
     file_caps: Option<(u64, bool)>,
     /// The effective bit of the file capabilities (secure mode even if not granted).
     caps_secure: bool,
+    /// wave13 GKW: the program's object (`/proc/<pid>/exe` follows it).
+    ino: u64,
 }
 
 /// The checks and the bytes of file `ino`, run as `abs_path` (`follow`: how its last
@@ -212,6 +214,13 @@ struct Level {
 /// app control, Landlock and fanotify, then the set-ID bits and file capabilities as
 /// `nosuid`, tracing, `no_new_privs` and user namespaces leave them.
 fn level(ino: u64, abs_path: &str, follow: bool) -> Result<Level, i64> {
+    level_with(ino, abs_path, follow, 0)
+}
+
+/// [`level`] with the flags of the mount the services' walk found the program in
+/// (`LX_VFS_EXEC_MF_*`, wave13 GKW; 0: not given, the kernel's own notes and the path's
+/// mount decide).
+fn level_with(ino: u64, abs_path: &str, follow: bool, mnt_flags: u32) -> Result<Level, i64> {
     let c = creds();
     let attr = ZfsClient::getattr(ino)?;
     if attr.mode & S_IFMT != S_IFREG || !may_access(&attr, c.euid, c.egid, 1) || attr.mode & 0o111 == 0 {
@@ -242,10 +251,17 @@ fn level(ino: u64, abs_path: &str, follow: bool) -> Result<Level, i64> {
     let caps_secure = file_caps.is_some_and(|(_, e)| e);
     let mut set_gid = (attr.mode & 0o2010 == 0o2010).then_some(attr.gid);
     // A noexec mount refuses to run anything; a nosuid one ignores the set-ID bits
-    let (noexec, nosuid) = super::mount::exec_flags();
-    // wave9 G6b-1: also the mount the path lies in (the lookup may have been the services')
-    let (noexec2, nosuid2) = super::mount::exec_flags_of_path(abs_path);
-    let (noexec, nosuid) = (noexec || noexec2, nosuid || nosuid2);
+    // wave13 GKW: from the services' plan, the mount of the very walk that fixed the object
+    // (a set-ID program runs from the plan); else the kernel's own lookup's notes
+    use crate::ipc::protocol::{LX_VFS_EXEC_MF_NOEXEC, LX_VFS_EXEC_MF_NOSUID, LX_VFS_EXEC_MF_VALID};
+    let (noexec, nosuid) = if mnt_flags & LX_VFS_EXEC_MF_VALID != 0 {
+        (mnt_flags & LX_VFS_EXEC_MF_NOEXEC != 0, mnt_flags & LX_VFS_EXEC_MF_NOSUID != 0)
+    } else {
+        let (noexec, nosuid) = super::mount::exec_flags();
+        // wave9 G6b-1: also the mount the path lies in (the lookup may have been the services')
+        let (noexec2, nosuid2) = super::mount::exec_flags_of_path(abs_path);
+        (noexec || noexec2, nosuid || nosuid2)
+    };
     if noexec {
         return Err(EACCES);
     }
@@ -257,7 +273,7 @@ fn level(ino: u64, abs_path: &str, follow: bool) -> Result<Level, i64> {
         set_gid = None;
         file_caps = None;
     }
-    Ok(Level { source, set_uid, set_gid, file_caps, caps_secure })
+    Ok(Level { source, set_uid, set_gid, file_caps, caps_secure, ino })
 }
 
 /// A new image, built and not yet committed.
@@ -269,6 +285,8 @@ struct Ready {
     set_gid: Option<u32>,
     file_caps: Option<(u64, bool)>,
     via_script: bool,
+    /// wave13 GKW: the program's object.
+    exe_ino: u64,
 }
 
 /// Loads the program of `lv` (shown as `abs_path`) into a new address space (`task_exec`'s
@@ -353,7 +371,7 @@ fn load(lv: Level, abs_path: String, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], via_s
         Err(crate::task::elf::ElfError::AllocationFailed) => return Err(ENOMEM),
         Err(_) => return Err(ENOEXEC),
     };
-    Ok(Ready { image, abs_path, argv, set_uid: lv.set_uid, set_gid: lv.set_gid, file_caps: lv.file_caps, via_script })
+    Ok(Ready { image, abs_path, argv, set_uid: lv.set_uid, set_gid: lv.set_gid, file_caps: lv.file_caps, via_script, exe_ino: lv.ino })
 }
 
 /// wave7 G7-5: plans of programs that gain privileges ([`from_plan`]; wave13 GKW: run from
@@ -372,7 +390,11 @@ fn from_plan(plan: crate::lx::xexec::ExecPlan, argv: &[Vec<u8>], envp: &[Vec<u8>
         return None;
     }
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0 || !plan.prefix.is_empty();
-    let lv = match level(plan.ino, &plan.shown, follow) {
+    // (a plan without the mount's flags, from an older linux-server: the kernel's own lookup)
+    if plan.mnt_flags & crate::ipc::protocol::LX_VFS_EXEC_MF_VALID == 0 {
+        return None;
+    }
+    let lv = match level_with(plan.ino, &plan.shown, follow, plan.mnt_flags) {
         Ok(l) => l,
         Err(e) => return Some(Err(e)),
     };
@@ -517,7 +539,9 @@ fn front_kernel(dirfd: i64, mut path: Vec<u8>, mut argv: Vec<Vec<u8>>, envp: &[V
 
 /// The point of no return: the new image `r` replaces the caller's (`task_exec`'s commit).
 fn commit(frame: &mut SyscallFrame, fpu: *mut FpuState, r: Ready) -> i64 {
-    let Ready { image, abs_path, argv, set_uid, set_gid, file_caps, via_script } = r;
+    let Ready { image, abs_path, argv, set_uid, set_gid, file_caps, via_script, exe_ino } = r;
+    // wave13 GKW: the program's object, for /proc/<pid>/exe followed (lx::magic)
+    crate::lx::magic::note_exe(super::proc::current_ids().1, exe_ino);
     // wave10 G8-1 begin: Linux's cred_guard_mutex: a thread that became traced after its
     // set-ID bits and file capabilities were weighed (`level`) gains nothing
     // (LSM_UNSAFE_PTRACE); the attach and this test both run under the kernel lock
