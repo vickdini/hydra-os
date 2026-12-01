@@ -3181,6 +3181,13 @@ pub fn proc_net_text_in(file: &str, ns: u64) -> Option<alloc::string::String> {
 /// forwarded (`None`: the in-kernel table answers). A hand-off call: the reader may hold
 /// its descriptor table's lock.
 pub fn proc_keys_text() -> Option<alloc::string::String> {
+    let tid = crate::task::with_current_task_mut(|t| t.id.0)?;
+    proc_keys_text_of(tid)
+}
+
+/// [`proc_keys_text`] for thread `tid`'s view (wave13 GKW: lx-proc's reader's, through
+/// `LX_INFO_PROCX`).
+pub fn proc_keys_text_of(tid: u64) -> Option<alloc::string::String> {
     use crate::ipc::protocol::{LX_PROC_KEYS_GROUPS_OFF, MSG_LX_PROC_KEYS};
     if !keys_forwarded() {
         return None;
@@ -3188,7 +3195,7 @@ pub fn proc_keys_text() -> Option<alloc::string::String> {
     if !svc::online(LXS_SEC) {
         return Some(alloc::string::String::new());
     }
-    let (tid, tgid, euid, egid, caps) = crate::task::with_current_task_mut(|t| (t.id.0, t.tgid, t.euid, t.egid, if t.caps.in_userns { 0 } else { t.caps.effective }))?;
+    let (tid, tgid, euid, egid, caps) = crate::task::SCHEDULER.lock().with_task_mut(crate::task::TaskId(tid), |t| (t.id.0, t.tgid, t.euid, t.egid, if t.caps.in_userns { 0 } else { t.caps.effective }))?;
     let groups: alloc::vec::Vec<u32> = crate::compat::linux::proc::PROCS.lock().get(&tgid).map(|p| p.groups.clone()).unwrap_or_default();
     let msg = crate::ipc::Message::with_args(MSG_LX_PROC_KEYS, [tid, tgid, euid as u64 | (egid as u64) << 32, caps]);
     let text = window_text(LXS_SEC, msg, |win| {

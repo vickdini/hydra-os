@@ -3433,6 +3433,9 @@ pub const LX_MAGIC_CWD: u64 = 3;
 pub const LX_MAGIC_ROOT: u64 = 4;
 /// See [`LX_MAGIC_FD`]: `/proc/<pid>/mem` (opened through the kernel's mechanism).
 pub const LX_MAGIC_MEM: u64 = 5;
+/// See [`LX_MAGIC_FD`]: `/proc/<pid>/ns/<kind>` opened (`fd` = the index in
+/// [`LX_PX_NS_NAMES`]): the kernel's namespace descriptor (for `setns`).
+pub const LX_MAGIC_NS: u64 = 6;
 /// The object word of an [`LX_REDIR_MAGIC`] redirect.
 pub const fn lx_magic_obj(kind: u64, fd: u64) -> u64 {
     kind | (fd & 0xFFFF_FFFF) << 8

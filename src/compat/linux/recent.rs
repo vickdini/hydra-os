@@ -122,7 +122,7 @@ fn openat2(frame: &SyscallFrame, dirfd: u64, path_ptr: u64, how: u64, size: u64)
         return EAGAIN;
     }
     if resolve == 0 {
-        return super::nested(frame, NR_OPENAT, [dirfd, path_ptr, flags, mode, 0, 0]);
+        return super::nested_fs(frame, NR_OPENAT, [dirfd, path_ptr, flags, mode, 0, 0]);
     }
     let path = match super::vfs::user_path(path_ptr) {
         Ok(p) => String::from_utf8_lossy(&p).into_owned(),
@@ -138,7 +138,7 @@ fn openat2(frame: &SyscallFrame, dirfd: u64, path_ptr: u64, how: u64, size: u64)
                 Ok(p) => p,
                 Err(e) => return e,
             };
-            super::nested(frame, NR_OPENAT, [base, p, flags, mode, 0, 0])
+            super::nested_fs(frame, NR_OPENAT, [base, p, flags, mode, 0, 0])
         }
         Err(e) => e,
     }
@@ -154,7 +154,7 @@ fn walk(frame: &SyscallFrame, s: &Scratch, dirfd: u64, path: &str, flags: u64, r
     let in_root = resolve & RESOLVE_IN_ROOT != 0;
     let stat_at = |base: u64, p: &str| -> Result<(u64, u32), i64> {
         let pp = s.path(p)?;
-        let r = super::nested(frame, NR_NEWFSTATAT, [base, pp, s.buf.addr + Scratch::STAT, AT_SYMLINK_NOFOLLOW, 0, 0]);
+        let r = super::nested_fs(frame, NR_NEWFSTATAT, [base, pp, s.buf.addr + Scratch::STAT, AT_SYMLINK_NOFOLLOW, 0, 0]);
         if r < 0 {
             return Err(r);
         }
@@ -184,7 +184,7 @@ fn walk(frame: &SyscallFrame, s: &Scratch, dirfd: u64, path: &str, flags: u64, r
         } else if dirfd == AT_FDCWD {
             Some(stat_at(AT_FDCWD, ".")?.0)
         } else {
-            let r = super::nested(frame, NR_FSTAT, [dirfd, s.buf.addr + Scratch::STAT, 0, 0, 0, 0]);
+            let r = super::nested_fs(frame, NR_FSTAT, [dirfd, s.buf.addr + Scratch::STAT, 0, 0, 0, 0]);
             if r < 0 {
                 return Err(r);
             }
@@ -199,7 +199,7 @@ fn walk(frame: &SyscallFrame, s: &Scratch, dirfd: u64, path: &str, flags: u64, r
     } else {
         let link = alloc::format!("/proc/self/fd/{}", dirfd as i32);
         let pp = s.path(&link)?;
-        let n = super::nested(frame, NR_READLINKAT, [AT_FDCWD, pp, s.buf.addr + Scratch::LINK, 3800, 0, 0]);
+        let n = super::nested_fs(frame, NR_READLINKAT, [AT_FDCWD, pp, s.buf.addr + Scratch::LINK, 3800, 0, 0]);
         if n < 0 {
             return Err(EBADF);
         }
@@ -253,7 +253,7 @@ fn walk(frame: &SyscallFrame, s: &Scratch, dirfd: u64, path: &str, flags: u64, r
             return Err(ELOOP);
         }
         let pp = s.path(&cur)?;
-        let n = super::nested(frame, NR_READLINKAT, [base_of(absolute), pp, s.buf.addr + Scratch::LINK, 3800, 0, 0]);
+        let n = super::nested_fs(frame, NR_READLINKAT, [base_of(absolute), pp, s.buf.addr + Scratch::LINK, 3800, 0, 0]);
         if n < 0 {
             return Err(n);
         }

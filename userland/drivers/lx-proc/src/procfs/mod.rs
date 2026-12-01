@@ -244,6 +244,8 @@ pub fn redirected(cx: &Cx) -> Answer {
             }
             // (the link itself: always there for its process)
             (21 | 269 | 439, _) if access_nofollow => return done(0),
+            // (a namespace's file opened: the kernel's namespace descriptor)
+            (2 | 257, Link::Ns(_)) => return follow(cx, who, l, p.len()),
             (_, Link::Ns(_)) => {}
             (4 | 262 | 332, _) if follows(cx) => return follow(cx, who, l, p.len()),
             (21 | 269 | 439, _) => return follow(cx, who, l, p.len()),
@@ -357,7 +359,7 @@ fn follow(cx: &Cx, who: Who, link: Link, user_off: usize) -> Answer {
         Link::Exe => (LX_MAGIC_EXE, 0),
         Link::Cwd => (LX_MAGIC_CWD, 0),
         Link::Root => (LX_MAGIC_ROOT, 0),
-        Link::Ns(_) => return done(EINVAL),
+        Link::Ns(k) => (LX_MAGIC_NS, k as u64),
     };
     let obj = lx_magic_obj(kind, fd);
     match procx(cx.id, LX_PX_MAYFOLLOW, pid_word(who), obj, &[]) {

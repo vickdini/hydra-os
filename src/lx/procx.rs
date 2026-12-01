@@ -291,7 +291,8 @@ mod glue {
                         }
                     }
                     // wave13 GKW begin: /proc/keys, max_user_namespaces, net/<table>
-                    crate::ipc::protocol::LX_PX_T_KEYS => crate::lx::proc_keys_text().unwrap_or_default(),
+                    // (the reader's keys: its process's main thread)
+                    crate::ipc::protocol::LX_PX_T_KEYS => crate::lx::proc_keys_text_of(c.tgid).unwrap_or_default(),
                     crate::ipc::protocol::LX_PX_T_MAXUSERNS => lx::ns::max_user_namespaces_text(),
                     a if (crate::ipc::protocol::LX_PX_T_NET..crate::ipc::protocol::LX_PX_T_NET + LX_PX_NET_NAMES.len() as u64).contains(&a) => {
                         let t = LX_PX_NET_NAMES[(a - crate::ipc::protocol::LX_PX_T_NET) as usize];

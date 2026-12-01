@@ -1114,7 +1114,9 @@ pub fn service_lookup(dirfd: u64, path_ptr: u64, follow: bool) -> Result<(u64, u
     crate::task::with_current_fds_mut(|t| {
         let found = match t.get(fd) {
             Some(FileDescriptor::Vnode(f)) => {
-                let f = f.lock();
+                let mut f = f.lock();
+                // (its close makes no fanotify/inotify event: the caller never opened it)
+                f.nonotify = true;
                 Ok((f.ino, f.mnt))
             }
             _ => Err(-95), // EOPNOTSUPP

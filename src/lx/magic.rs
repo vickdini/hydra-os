@@ -101,7 +101,7 @@ static NOTES: Mutex<BTreeMap<u64, Note>> = Mutex::new(BTreeMap::new());
 /// (system-wide). The descriptor must be open.
 pub fn approve(tid: u64, pid: u64, obj: u64) -> i64 {
     let kind = obj & 0xFF;
-    if !matches!(kind, LX_MAGIC_FD | LX_MAGIC_EXE | LX_MAGIC_CWD | LX_MAGIC_ROOT | crate::ipc::protocol::LX_MAGIC_MEM) {
+    if !matches!(kind, LX_MAGIC_FD | LX_MAGIC_EXE | LX_MAGIC_CWD | LX_MAGIC_ROOT | crate::ipc::protocol::LX_MAGIC_MEM | crate::ipc::protocol::LX_MAGIC_NS) {
         return EINVAL;
     }
     let Some(fds) = crate::task::SCHEDULER.lock().with_process(pid, |t| t.fds.clone()) else { return ESRCH };
@@ -178,7 +178,8 @@ fn object(pid: u64, obj: u64) -> Result<Obj, i64> {
                 FileDescriptor::Device(ref d) => {
                     let p = d.path();
                     let sock = d.as_server().is_some_and(|o| matches!(o.kind(), crate::ipc::protocol::LX_OBJ_KIND_UNIX | crate::ipc::protocol::LX_OBJ_KIND_INET | crate::ipc::protocol::LX_OBJ_KIND_NETLINK));
-                    if p.starts_with('/') && !sock && d.proc_ident().is_none() {
+                    // (a /proc snapshot too: lx-proc opens its file again)
+                    if p.starts_with('/') && !sock {
                         Ok(Obj::Named(p, ctx))
                     } else {
                         Ok(Obj::Anon(desc))
@@ -314,6 +315,18 @@ fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<F
         let acc = flags & 3;
         let dev = crate::compat::linux::ptrace::open_proc_mem(pid, acc != 1, acc != 0)?;
         return Ok(Follow::Answer(crate::compat::linux::vfs::install(FileDescriptor::Device(dev), flags).map_or_else(|e| e, |fd| fd as i64)));
+    }
+    // `/proc/<pid>/ns/<kind>` opened: the kernel's namespace descriptor (what `setns` takes)
+    if obj & 0xFF == crate::ipc::protocol::LX_MAGIC_NS {
+        let flags = match c.nr {
+            2 => c.args[1],
+            257 => c.args[2],
+            _ => return Err(EINVAL),
+        } as u32;
+        let name = crate::ipc::protocol::LX_PX_NS_NAMES.get((obj >> 8) as usize).ok_or(EINVAL)?;
+        let path = alloc::format!("/proc/{}/ns/{}", crate::compat::linux::ns::pid_to_caller(pid), name);
+        let d = FileDescriptor::File { path, cursor: crate::fs::FileCursor::new(0), readable: true, writable: false, append: false, shown: None };
+        return Ok(Follow::Answer(crate::compat::linux::vfs::install(d, flags).map_or_else(|e| e, |fd| fd as i64)));
     }
     let Some(pi) = path_arg(c.nr) else { return Err(EINVAL) };
     let path = call_path(c, pi, kpath)?;

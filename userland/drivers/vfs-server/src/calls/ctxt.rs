@@ -107,7 +107,8 @@ impl Backend for Walker {
         super::served::may_serve(name)
     }
     fn served(&self, cx: &Ctx, dir: Node, name: &[u8], rest: &[&[u8]]) -> Option<(crate::proto::SvcId, u64)> {
-        super::served::check(self, cx, dir, name, rest, matches!(self.nr, 2 | 257 | 85))
+        // (wave13 GKW: and chdir: the pool's /dev/pts directory, as the kernel's chdir took it)
+        super::served::check(self, cx, dir, name, rest, matches!(self.nr, 2 | 257 | 85 | 80))
     }
     // wave10 GV2 end
 }
