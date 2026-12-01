@@ -405,65 +405,11 @@ fn lookups_through_the_table() {
     assert_eq!(mount::noted_base(), 0);
 }
 
-#[test]
-fn other_process_roots() {
-    let _e = setup();
-    let f = memfs::mkfile("/jail/etc/x", b"");
-    let jail = memfs::lookup("/jail").unwrap();
-    let ns = unshare();
-    // Another process in the namespace, chrooted in /jail
-    let fds = task::add_process(700, 0);
-    fds.lock().root_ino = jail;
-    lx::proc::with(700, |p| p.ns.mnt = ns);
-    let r = mount::process_root(700).unwrap();
-    assert_eq!(r.0, ns);
-    assert_eq!(r.1, jail);
-    assert_eq!(mount::resolve_foreign(r, 0, 0, b"etc/x", true).unwrap(), f);
-    assert_eq!(mount::last_foreign(), Some(r));
-    mount::clear_foreign();
-    assert_eq!(mount::last_foreign(), None);
-    // A pending foreign lookup is taken once
-    mount::note_foreign(r);
-    assert_eq!(mount::take_foreign(), Some(r));
-    assert_eq!(mount::take_foreign(), None);
-    // The initial namespace's process root
-    task::add_process(701, 0);
-    let r0 = mount::process_root(701).unwrap();
-    assert_eq!(r0.0, 0);
-    assert!(mount::resolve_foreign(r0, 0, 0, b"jail/etc/x", true).is_ok());
-    // A zombie or missing process
-    lx::proc::with(701, |p| p.zombie = true);
-    assert!(mount::process_root(701).is_none());
-    assert!(mount::process_root(999).is_none());
-    // Its namespace's default root and mount
-    let fds2 = task::add_process(702, 0);
-    let _ = fds2;
-    lx::proc::with(702, |p| p.ns.mnt = ns);
-    let r2 = mount::process_root(702).unwrap();
-    assert_eq!((r2.1, r2.2), (memfs::root(), 1));
-    // A missing namespace
-    assert_eq!(mount::resolve_foreign((ns + 1000, 1, 1), 0, 0, b"x", true).unwrap_err(), ENOENT);
-}
+// (wave13 GKW: `other_process_roots` went with the kernel's foreign lookups: walks through
+// /proc/<pid>/root are the file service's, tested in the VM by kwproc)
 
-#[test]
-fn open_through_proc_pid_root_and_its_descriptor() {
-    let _e = setup();
-    let f = memfs::mkfile("/jail/etc/x", b"");
-    let jail = memfs::lookup("/jail").unwrap();
-    let ns = unshare();
-    let fds = task::add_process(710, 0);
-    fds.lock().root_ino = jail;
-    lx::proc::with(710, |p| p.ns.mnt = ns);
-    // Back to the initial namespace ourselves
-    lx::proc::with(task::SELF_PID, |p| p.ns.mnt = 0);
-    task::with_current_fds_mut(|t| (t.root_mnt, t.cwd_mnt) = (0, 0));
-    let d = open("/proc/710/root/etc", O_RDONLY | O_DIRECTORY);
-    assert!(d >= 0, "{}", d);
-    assert!(vnode(d).lock().foreign.is_some());
-    // Lookups relative to it stay in that root
-    assert_eq!(fstatat(d as u64, "x", 0).unwrap().st_ino, f);
-    assert_eq!(fstatat(d as u64, "../../etc/x", 0).unwrap().st_ino, f);
-}
+// (wave13 GKW: `open_through_proc_pid_root_and_its_descriptor` went with the kernel's foreign
+// lookups: the file service walks /proc/<pid>/root in that process's namespace)
 
 #[test]
 fn copy_of_a_namespace_and_collection() {

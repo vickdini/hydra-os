@@ -128,7 +128,7 @@ fn serve(c: &LxCall, page: *mut u8) -> Answer {
     }
     // wave10 G7b-2 begin: `/proc` path calls the file service redirected here, and the
     // kernel's remakes of open `/proc` files
-    if c.redirs != 0 && procfs::is_path_call(c.nr) {
+    if c.redirs != 0 && (procfs::is_path_call(c.nr) || procfs::is_other_call(c.nr)) {
         return procfs::redirected(&cx);
     }
     if c.nr == LX_KCALL_PREMAKE {

@@ -23,12 +23,13 @@ const EINVAL: i64 = -22;
 /// Whether operation `what` reads what the `ptrace` read rule guards (Linux: `fd/`,
 /// `fdinfo/`, `exe`, `cwd`, `root`, `auxv` need `PTRACE_MODE_READ_FSCREDS`).
 pub fn guarded(what: u64) -> bool {
-    matches!(what, LX_PX_FDS | LX_PX_FDLINK | LX_PX_FDINFO | LX_PX_LINK | LX_PX_AUXV | LX_PX_NSINO)
+    // (wave13 GKW: and following a magic link, whatever its kind)
+    matches!(what, LX_PX_FDS | LX_PX_FDLINK | LX_PX_FDINFO | LX_PX_LINK | LX_PX_AUXV | LX_PX_NSINO | crate::ipc::protocol::LX_PX_MAYFOLLOW)
 }
 
 /// Whether operation `what` is about one process (`pid`), not the whole system.
 pub fn per_process(what: u64) -> bool {
-    matches!(what, LX_PX_FDS | LX_PX_FDLINK | LX_PX_FDINFO | LX_PX_LINK | LX_PX_AUXV | LX_PX_CGROUP | LX_PX_NSINO | LX_PX_TASKS | LX_PX_IDMAP | LX_PX_OOM)
+    matches!(what, LX_PX_FDS | LX_PX_FDLINK | LX_PX_FDINFO | LX_PX_LINK | LX_PX_AUXV | LX_PX_CGROUP | LX_PX_NSINO | LX_PX_TASKS | LX_PX_IDMAP | LX_PX_OOM | crate::ipc::protocol::LX_PX_MAYFOLLOW)
 }
 
 /// The `flags:` field of `fdinfo` (octal in the text): the open's flags without
@@ -47,7 +48,7 @@ mod glue {
     use crate::ipc::protocol::{LX_PX_PIDS, LX_PX_TEXT};
     use crate::fs::FileDescriptor;
     use crate::ipc::protocol::{
-        LxProcxIo, LX_PX_NS_NAMES, LX_PX_T_ASOUND, LX_PX_T_BOOTID, LX_PX_T_FILESYSTEMS, LX_PX_T_LOCKS, LX_PX_T_MOUNTINFO, LX_PX_T_MOUNTS, LX_PX_T_SWAPS, LX_PX_T_UUID,
+        LxProcxIo, LX_PX_NET_NAMES, LX_PX_NS_NAMES, LX_PX_T_ASOUND, LX_PX_T_BOOTID, LX_PX_T_FILESYSTEMS, LX_PX_T_LOCKS, LX_PX_T_MOUNTINFO, LX_PX_T_MOUNTS, LX_PX_T_SWAPS, LX_PX_T_UUID,
     };
     use crate::lx::info::glue::{caller, is_service, out_bytes, target_caps, visible, Caller};
     use crate::lx::info::{may_read, resolve_pid, to_caller, u32_list};
@@ -69,6 +70,15 @@ mod glue {
             Err(e) => return e,
         };
         let r = run(&c, what, &mut x);
+        // wave13 GKW: the approval mark of a magic link lx-proc may follow
+        let r = if what == crate::ipc::protocol::LX_PX_MAYFOLLOW && r == 0 {
+            match crate::lx::client_of(req) {
+                Some(tid) => crate::lx::magic::approve(tid, x.out[0], x.arg),
+                None => ESRCH,
+            }
+        } else {
+            r
+        };
         // (the words out, whatever the answer)
         // SAFETY: as above
         let raw = unsafe { core::slice::from_raw_parts(&x as *const LxProcxIo as *const u8, core::mem::size_of::<LxProcxIo>()) };
@@ -112,6 +122,12 @@ mod glue {
             }
         }
         let (buf, cap) = (x.buf, x.cap);
+        // wave13 GKW: following a magic link: decided above (the read rule); the descriptor
+        // must be open; the caller's thread gets the approval mark its redirect takes
+        if what == crate::ipc::protocol::LX_PX_MAYFOLLOW {
+            x.out[0] = pid;
+            return 0;
+        }
         match what {
             LX_PX_FDS => {
                 let Some(fds) = crate::task::SCHEDULER.lock().with_process(pid, |t| t.fds.clone()) else { return ESRCH };
@@ -274,6 +290,20 @@ mod glue {
                             None => return ENOENT,
                         }
                     }
+                    // wave13 GKW begin: /proc/keys, max_user_namespaces, net/<table>
+                    crate::ipc::protocol::LX_PX_T_KEYS => crate::lx::proc_keys_text().unwrap_or_default(),
+                    crate::ipc::protocol::LX_PX_T_MAXUSERNS => lx::ns::max_user_namespaces_text(),
+                    a if (crate::ipc::protocol::LX_PX_T_NET..crate::ipc::protocol::LX_PX_T_NET + LX_PX_NET_NAMES.len() as u64).contains(&a) => {
+                        let t = LX_PX_NET_NAMES[(a - crate::ipc::protocol::LX_PX_T_NET) as usize];
+                        // (the reader's network namespace)
+                        let ns = lx::proc::PROCS.lock().get(&c.tgid).map_or(0, |p| p.ns.net);
+                        if t == "unix" {
+                            crate::lx::proc_net_unix_text().unwrap_or_default()
+                        } else {
+                            crate::lx::proc_net_text_in(t, ns).or_else(|| lx::rtnetlink::proc_net_text(t)).unwrap_or_default()
+                        }
+                    }
+                    // wave13 GKW end
                     _ => return EINVAL,
                 };
                 out_bytes(buf, cap, text.as_bytes())

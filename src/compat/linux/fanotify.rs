@@ -70,15 +70,20 @@ pub fn name_to_handle_at(dirfd: u64, path: u64, handle: u64, mount_id: u64, flag
     if p.is_empty() && flags & AT_EMPTY_PATH == 0 {
         return ENOENT;
     }
-    let (base, _) = match super::vfs::base_dir(dirfd as i32 as i64, if p.is_empty() { b"x" } else { &p }) {
-        Ok(b) => b,
-        Err(e) => return e,
-    };
+    // wave13 GKW: the object the file service finds (the descriptor itself for an empty
+    // path), never the kernel's own walk
     let ino = if p.is_empty() {
-        base
-    } else {
-        match super::vfs::resolve(base, &p, flags & AT_SYMLINK_FOLLOW != 0) {
+        match crate::task::with_current_fds_mut(|t| match t.get(dirfd as i32 as usize) {
+            Some(crate::fs::FileDescriptor::Vnode(f)) if dirfd as i32 >= 0 => Ok(f.lock().ino),
+            Some(_) => Err(-95), // EOPNOTSUPP
+            None => Err(-9),     // EBADF
+        }) {
             Ok(i) => i,
+            Err(e) => return e,
+        }
+    } else {
+        match crate::lx::fileh::service_lookup(dirfd, path, flags & AT_SYMLINK_FOLLOW != 0) {
+            Ok((i, _)) => i,
             Err(e) => return e,
         }
     };

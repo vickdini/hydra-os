@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w13_kw"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group KW's host unit tests (wave 13): the rules of following /proc magic links (src/lx/magic_rules.rs), lx-proc's /proc names after the kernel walk went (procfs/path.rs: walks through links, the files and directories lx-proc now serves), and vfs-server's mounts on a named mount's root (ktab.rs)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

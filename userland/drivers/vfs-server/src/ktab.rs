@@ -245,9 +245,24 @@ pub fn mount(t: &mut MntTable, src: Result<&Loc, i64>, target: &Loc, fs: Option<
         if s.is_dir != target.is_dir {
             return Err(ENOTDIR);
         }
+        // (wave13 GKW: a bind of a named mount's root, bubblewrap's proc: the same named file
+        // system there; vfs-server locates such a root by the place it is mounted on)
+        if let Some(named) = t.slots.iter().rev().flatten().find(|m| m.kind == MK_NAMED && m.path == s.path && m.parent == s.mnt && m.mountpoint == s.ino).cloned() {
+            t.push(new_mount(target.mnt, target, 0, MK_NAMED, 0, per, &named.fstype, &named.source, named.serves.as_deref()));
+            return Ok(Done::default());
+        }
         let from = t.get(s.mnt).cloned().ok_or(EINVAL)?;
+        // (wave13 GKW: a directory below a proc mount: the same file system's subtree there)
+        if from.kind == MK_NAMED && s.ino == 0 {
+            let rel = s.path.strip_prefix(from.path.as_str()).unwrap_or("");
+            let serves = alloc::format!("{}{}", from.serves.as_deref().unwrap_or("/proc"), rel);
+            t.push(new_mount(target.mnt, target, 0, MK_NAMED, 0, per, &from.fstype, &from.source, Some(&serves)));
+            return Ok(Done::default());
+        }
         let tmpfs = if from.kind == MK_TREE { from.tmpfs } else { 0 };
-        let new = t.push(new_mount(target.mnt, target, s.ino, MK_TREE, tmpfs, per, &from.fstype, &from.source, None));
+        let new = {
+            t.push(new_mount(target.mnt, target, s.ino, MK_TREE, tmpfs, per, &from.fstype, &from.source, None))
+        };
         if flags & MS_REC != 0 {
             // The source's submounts, under the new mount at the same places
             let below: Vec<u32> = t.subtree(s.mnt).into_iter().filter(|i| *i != s.mnt).collect();

@@ -211,6 +211,16 @@ pub fn refused_on(d: &Domain, req: u64, n: Node, is_dir: bool, want: u64) -> Res
     Ok(ll::refused(d, &chain_of(req, n, is_dir)?, want))
 }
 
+/// wave13 GKW: which of `want` the domain refuses on objects below directory `dir` (a name
+/// another service serves there: only the rules on `dir` and above can apply).
+pub fn refused_below(d: &Domain, dir: Node, want: u64) -> u64 {
+    LL_CHECKS.fetch_add(1, Ordering::Relaxed);
+    if pool_only(dir.ino).is_err() {
+        return want;
+    }
+    ll::refused(d, &dir_chain(dir.ino), want)
+}
+
 /// Checks making or removing an entry (`want`) in directory `dir`: `EACCES` when refused.
 pub fn check_dir(d: &Domain, dir: Node, want: u64) -> Result<(), i64> {
     LL_CHECKS.fetch_add(1, Ordering::Relaxed);

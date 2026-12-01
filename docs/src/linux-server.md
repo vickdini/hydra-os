@@ -1219,6 +1219,87 @@ Kernel `src/`: 102,152 lines after wave 10, 107,335 at 11-C's start (F, P and H 
 `/proc` facts, FUSE changes, boot logs and hardware), 107,571 after 11-C (+349/-113).
 
 
+## The kernel walk goes (wave 13, Group KW)
+
+Measured first (KDE login + Firefox + Dolphin on `/proc` and `/proc/self/fd`, bubblewrap, the
+FreeBSD launcher, `ps`, a temporary print of every kernel-answered path call and every walk
+inside the kernel): about 1,100 path calls a session still reached the kernel's walk, plus
+about 350 walks the kernel made for itself. The list by cause is in NOTES.md (Group KW, wave
+13). After KW the `vfs to kernel by call` counter shows only `cgroup.procs` opens (the cgroup
+files stay with the kernel's cgroup mechanism: Group SA's design), 5 in a KDE session; the
+console checks show 0.
+
+**Magic links** (`/proc/<pid>/fd/<n>`, `exe`, `cwd`, `root`, also with a path below them, and
+`/proc/<pid>/mem`) are followed by lx-proc:
+
+- lx-proc classifies the path (`procfs/path.rs` `through`: the link and where the part below it
+  starts), checks Linux's rule with `LX_INFO_PROCX` op `LX_PX_MAYFOLLOW` (the `ptrace` read rule
+  for every kind, the descriptor must be open; the kernel keeps an approval mark for the
+  caller's thread) and answers with a redirect to **`LX_REDIR_MAGIC`** (0xFB, not a service;
+  object `lx_magic_obj(kind, fd)`, tail = where the rest starts in the caller's path).
+- The kernel (`src/lx/magic.rs`) takes the mark and turns the call into a call to vfs-server
+  that starts at the link's object: a pool or FUSE handle, a working directory or a root, in
+  the **target's** mount namespace and root (`LxCall::mnt_ns`, `root`, `at_*`), with the rest
+  as the path (in a kernel copy area: `.` for a directory itself, the empty path for a file
+  itself, which vfs-server reads as "the object" when `redir_obj` is `LX_VFS_MAGIC`). Objects
+  known by name (`exe`, a terminal or device opened by name, a working directory under `/proc`)
+  go with that name as an absolute path. Objects with no node are answered from the object:
+  a pipe re-opened as a new end of the access asked for, a memfd as itself, a service's pipe
+  through `LX_KCALL_REOPEN`, `fstat`/`access`/`statfs` of it; a socket is `ENXIO`. `mem` opens
+  the kernel's process-memory device (its own attach check).
+- A handle opened this way shows the target's path (`LX_FHP_MAGIC`: the kernel joins the path
+  it kept for the call) and, from another root or mount namespace, keeps that namespace
+  (`OpenFile::foreign`): walks relative to it, and calls on it, go to vfs-server in that
+  namespace (`fileh::fill`; an absolute path from it is the caller's own). The kernel's
+  `resolve_foreign`/`process_root` lookups are gone.
+- Symbolic links that lead into `/proc` or `/dev/pts` (`/dev/stdin`, `/dev/fd/N`, `/etc/mtab`)
+  : vfs-server keeps the rest of the path with the kernel (`SYS_LX_OBJ` op 85
+  **`LX_FH_RETEXT`**) and answers **`LX_REDIR_TEXT`** (0xFA); the kernel sends the call on to
+  that service with the text as its path.
+- The lock-free path never follows a link: a magic redirect there makes the ordinary path send
+  the call again (`magic::SLOW`).
+
+**All of `/proc` is lx-proc's:** vfs-server redirects every path call under a proc mount to it
+(also statfs, the xattr calls, chdir, the changes; landlocked opens after vfs-server checked the
+Landlock rules on the directories above the mount). lx-proc answers procfs's numbers for
+`statfs`, `EOPNOTSUPP`/an empty list for the xattr calls, `EACCES`/`EEXIST`/`ENOENT` for the
+changes (through a magic link: the file service's change of the object), `ENOTDIR` for a file
+named with a trailing slash, lexical `..`, and serves what the kernel still served: `net/*`,
+`keys`, `sys/user/max_user_namespaces` (texts from `LX_PX_TEXT`), the sound card's stream files
+and directories, `thread-self/`, O_PATH/O_CREAT opens. **Writes** to `uid_map`, `gid_map`,
+`setgroups`, `oom_score_adj` and `max_user_namespaces` go through a writable snapshot
+(`LxSnapIo::flags` `LX_PSNAP_W_*`) whose `write` applies the kernel's mechanism in the writer's
+context. **`chdir` into `/proc`** makes the working directory a `/proc` path
+(`LX_PSNAP_CHDIR`, `fileh::PROC_CWD`); relative calls from it go to lx-proc
+(`LX_PROC_AT_CWD`, its path from `LX_PSNAP_IDENT(AT_FDCWD)`).
+
+**vfs-server decides the rest:** a mount on top of a named mount's root (bubblewrap's `--proc`
+over the rbind's proc) and a bind of one (located by the place the topmost named mount there is
+mounted on, `ktab::mount`), relative paths of mount calls (the working directory's path,
+`SYS_LX_OBJ` op 86 **`LX_FH_CWDPATH`**), a working directory with mount 0 in a namespace (the
+namespace's root tree), errors instead of a kernel fallback for a user namespace's walks, O_PATH
+opens under `/proc`, `/sys` statfs and xattr calls. `name_to_handle_at` and `quotactl` find
+their object through the file service (`fileh::service_lookup`: an O_PATH open of the
+caller's path, read and closed); a set-ID or file-capability program runs from the services'
+exec plan (the file is fixed by its inode, which the kernel checks); `stat`/`statx` with an
+empty path on a descriptor that is no file are the kernel's `fstat` (not counted as walks).
+A vfs-server the restart ladder gave up answers `EIO` (no kernel fallback).
+
+**Still the kernel's walk** (by design or not moved, all off the desktop's paths): the cgroup
+files (SA); exec of a landlocked, ABAC-subject or fanotify-watched caller, `fexecve`, an exec
+of `/proc/self/exe`, and of a file inside a FUSE mount (the kernel's own exec front half);
+the kernel's mount code when vfs-server answers "the kernel" (sysfs/devtmpfs binds, a chroot
+inside a user namespace); a FUSE change by a landlocked caller (vfs-server's FUSE path asks
+the kernel's lexical chain); the boot-time users (`ZfsClient` lookups, `devices::populate`,
+the boot-file import, `admin/linux.rs`, `pkg/rootfs.rs`).
+
+**Deleted:** the kernel's `/proc` magic-link code in the open, stat, access and readlink paths
+(`fd_link`/`proc_link` re-opens, `own_fd_number` stats, `/proc/<pid>/mem` by path, the
+per-process file capture, `pseudo_via_link`, `gone_proc_pid`, `proc_root_path`), the foreign
+lookups (`mount::{note,take,clear,last}_foreign`, `process_root`, `resolve_foreign`), the
+kernel's `/proc` directory listings (`getdents64_proc`, `getdents64_proc_root`), `base_dir`'s
+`/proc` directory bases, `path_exists`.
+
 ## lx-proc: the process service (wave 10, Group 7b-1)
 
 lx-proc (`userland/drivers/lx-proc`, service id `LXS_PROC`, endpoint `0x30`, two workers) holds the **policy** of process identity; the **data** stay in the kernel (decision 11: credentials, the process table with groups and sessions, limits, namespace ids, UTS names, the log ring, the accounting file).

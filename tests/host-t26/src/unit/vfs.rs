@@ -39,8 +39,7 @@ fn socket_nodes() {
     let ino = vfs::make_socket_node(b"/run/user/bus").unwrap();
     assert_eq!(memfs::attr(ino).mode, 0o140755);
     assert_eq!(vfs::socket_node_for_connect(b"/run/user/bus").unwrap(), ino);
-    assert!(vfs::path_exists(b"/run/user/bus"));
-    assert!(!vfs::path_exists(b"/run/user/none"));
+    // (wave13 GKW: `path_exists` is gone: nothing used it)
     // connect to something that is not a socket, or missing
     memfs::mkfile("/run/user/file", b"");
     assert_eq!(vfs::socket_node_for_connect(b"/run/user/file").unwrap_err(), -111);

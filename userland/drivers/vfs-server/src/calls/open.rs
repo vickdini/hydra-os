@@ -99,7 +99,8 @@ fn open_or_fifo(cx: &Cx, fifo: &mut u64) -> Result<i64, i64> {
         return super::make::tmpfile(cx, &k, &path, flags, mode, dirfd).map_err(plain);
     }
     if flags & rules::O_PATH != 0 {
-        let (n, attr) = k.find(c, &path, follow).map_err(plain)?;
+        // (wave13 GKW: under /proc: lx-proc's, which makes the descriptor)
+        let (n, attr) = k.find(c, &path, follow).map_err(|e| if super::proc_redirect(e) { e } else { plain(e) })?;
         return opath(cx, c, n, &attr, flags, &path, dirfd, fifo);
     }
     // A file this call makes opens with the access asked for, whatever its new mode says

@@ -106,6 +106,48 @@ pub mod host {
         }
     }
     // wave10 G8-2 end
+    // wave13 GKW begin
+    /// *stub* `crate::lx::magic` (magic links lx-proc follows, `src/lx/magic.rs`; its rules are
+    /// tested in host-w13-kw): every redirect to `LX_REDIR_MAGIC` answers EIO.
+    pub mod lx_magic {
+        /// What a magic redirect turns into.
+        pub enum Follow {
+            /// The answer.
+            Answer(i64),
+            /// The call for a service and its copies (never made on the host).
+            To(crate::ipc::protocol::SvcId, crate::ipc::protocol::LxCall, alloc::boxed::Box<crate::lx::copy::CopyBuf>),
+        }
+        pub fn follow(_c: &crate::ipc::protocol::LxCall, _redir: (u64, u64), _kpath: Option<&[u8]>) -> Follow {
+            Follow::Answer(-5)
+        }
+        pub fn retext(_c: &crate::ipc::protocol::LxCall, _redir: (u64, u64)) -> Follow {
+            Follow::Answer(-5)
+        }
+        pub fn path_arg(_nr: u64) -> Option<usize> {
+            None
+        }
+        pub fn kernel_path(_kb: &crate::lx::copy::CopyBuf, _pi: usize) -> Option<&[u8]> {
+            None
+        }
+        pub fn keep_text(_tid: u64, _svc: u8, _text: alloc::vec::Vec<u8>) -> i64 {
+            -38
+        }
+        pub fn done(_tid: u64) {}
+        pub const SLOW: i64 = -4120;
+        /// *mirror* of the kernel's note of a magic call.
+        #[derive(Clone)]
+        pub struct Note {
+            pub base: alloc::string::String,
+            pub foreign: Option<(u64, u64, usize)>,
+        }
+        pub fn note(_tid: u64) -> Option<Note> {
+            None
+        }
+        pub fn shown(base: &str, rel: &[u8]) -> alloc::string::String {
+            crate::lx::fileh::join_path(if base.is_empty() { "/" } else { base }, rel)
+        }
+    }
+    // wave13 GKW end
     // wave9 G7a begin
     /// *stub* `crate::lx::proc` (the kernel's process-identity primitives, `src/lx/proc.rs`,
     /// tested in host-t29): the call context from the fake process table.
@@ -1048,6 +1090,22 @@ pub mod compat {
                 // SAFETY: tests pass host buffers
                 unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len()) };
                 Ok(())
+            }
+            /// wave13 GKW: a NUL-terminated string of the caller (a host buffer in the tests).
+            pub fn user_cstr(ptr: u64) -> Result<alloc::vec::Vec<u8>, i64> {
+                if ptr < 0x10000 {
+                    return Err(EFAULT);
+                }
+                let mut v = alloc::vec::Vec::new();
+                // SAFETY: tests pass NUL-terminated host buffers
+                unsafe {
+                    let mut p = ptr as *const u8;
+                    while *p != 0 && v.len() < 4096 {
+                        v.push(*p);
+                        p = p.add(1);
+                    }
+                }
+                Ok(v)
             }
         }
 

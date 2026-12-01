@@ -7,7 +7,7 @@
 //! or the kernel's in-kernel code answers ([`Target::Kernel`]): everything not listed here,
 //! `..` inside the tail, directories, and the links that lead out of `/proc`.
 
-use crate::proto::LX_VFS_PSEUDO_PROC;
+use crate::proto::{LX_PX_NET_NAMES, LX_VFS_PSEUDO_PROC};
 
 /// Whose `/proc/<pid>` entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +90,14 @@ pub enum File {
     Uuid,
     /// wave11 GP: `/proc/asound/<name>` ([`ASOUND`] index): the sound card's state.
     Asound(u8),
+    /// wave13 GKW: `/proc/net/<name>` ([`LX_PX_NET_NAMES`] index; also `/proc/<pid>/net/`):
+    /// the kernel's relayed tables.
+    Net(u8),
+    /// wave13 GKW: `/proc/keys`.
+    Keys,
+    /// wave13 GKW: `/proc/sys/user/max_user_namespaces` (written through the kernel's
+    /// mechanism).
+    MaxUserNs,
     /// wave11 GP: `/proc/<who>/fdinfo/<fd>` (the `ptrace` read rule).
     FdInfo {
         /// The process.
@@ -115,14 +123,16 @@ impl File {
         match self {
             File::Pid { file: PidFile::Environ | PidFile::Auxv, .. } => 0o400,
             File::Pid { file: PidFile::UidMap | PidFile::GidMap | PidFile::Setgroups | PidFile::OomScoreAdj, .. } => 0o644,
+            File::MaxUserNs => 0o644, // wave13 GKW
             _ => 0o444,
         }
     }
 
-    /// wave11 GP: whether writes to it are taken (by the kernel's mechanism, after a
-    /// redirect): the namespace maps and `oom_score_adj`.
+    /// wave11 GP: whether writes to it are taken by the kernel's mechanism (wave13 GKW:
+    /// through the snapshot lx-proc opens, `write_kind` in procfs/mod.rs): the namespace maps,
+    /// `oom_score_adj`, `max_user_namespaces`.
     pub fn writable(&self) -> bool {
-        matches!(self, File::Pid { tid: 0, file: PidFile::UidMap | PidFile::GidMap | PidFile::Setgroups | PidFile::OomScoreAdj, .. })
+        matches!(self, File::Pid { tid: 0, file: PidFile::UidMap | PidFile::GidMap | PidFile::Setgroups | PidFile::OomScoreAdj, .. } | File::MaxUserNs)
     }
 }
 
@@ -152,6 +162,8 @@ const PID_FILES: [PidFile; 17] = [
 ];
 /// wave11 GP: the code of `fdinfo/<fd>` (`[FDINFO_CODE, process, fd, start]`).
 const FDINFO_CODE: u64 = 48;
+/// wave13 GKW: the first code of the `net/` tables (`NET_CODE + index`).
+const NET_CODE: u64 = 50;
 /// wave11 GP: the first directory code (`DIR_BASE + kind`, `[code, process, thread, start]`).
 const DIR_BASE: u64 = 64;
 /// wave11 GP: the first code of the system files added in wave 11.
@@ -179,6 +191,10 @@ pub fn ident(file: File, start: u64) -> [u64; 4] {
         File::Locks => code(SYS_BASE + 2),
         File::Uuid => code(SYS_BASE + 3),
         File::Asound(i) => [SYS_BASE + 4, i as u64, 0, 0],
+        // wave13 GKW
+        File::Keys => code(SYS_BASE + 5),
+        File::MaxUserNs => code(SYS_BASE + 6),
+        File::Net(i) => code(NET_CODE + i as u64),
         File::FdInfo { who, fd } => [FDINFO_CODE, pid_of(who), fd, start],
         // wave11 GP end
         File::Pid { who, tid, file } => {
@@ -208,6 +224,10 @@ pub fn of_ident(id: [u64; 4]) -> Option<(File, u64)> {
         c if c == SYS_BASE + 2 => File::Locks,
         c if c == SYS_BASE + 3 => File::Uuid,
         c if c == SYS_BASE + 4 && (id[1] as usize) < ASOUND.len() => File::Asound(id[1] as u8),
+        // wave13 GKW
+        c if c == SYS_BASE + 5 => File::Keys,
+        c if c == SYS_BASE + 6 => File::MaxUserNs,
+        c if (NET_CODE..NET_CODE + LX_PX_NET_NAMES.len() as u64).contains(&c) => File::Net((c - NET_CODE) as u8),
         FDINFO_CODE => {
             if id[1] == 0 || id[1] > i32::MAX as u64 || id[2] > i32::MAX as u64 {
                 return None;
@@ -251,6 +271,7 @@ pub fn dir_ident(d: Dir, start: u64) -> [u64; 4] {
         Dir::Static(i) => [DIR_BASE + 7, i as u64, 0, 0],
         Dir::SysvIpc => [DIR_BASE + 8, 0, 0, 0],
         Dir::Asound => [DIR_BASE + 9, 0, 0, 0],
+        Dir::Named(i) => [DIR_BASE + 10, i as u64, 0, 0], // wave13 GKW
     }
 }
 
@@ -270,6 +291,7 @@ pub fn dir_of_ident(id: [u64; 4]) -> Option<(Dir, u64)> {
         7 if (pid as usize) < static_dirs().len() => Dir::Static(pid as u16),
         8 => Dir::SysvIpc,
         9 => Dir::Asound,
+        10 if (pid as usize) < NAMED_DIRS.len() => Dir::Named(pid as u8), // wave13 GKW
         _ => return None,
     };
     Some((d, id[3]))
@@ -293,6 +315,7 @@ pub fn dir_tail(d: Dir) -> alloc::string::String {
         Dir::Static(i) => alloc::string::String::from(static_dirs().get(i as usize).copied().unwrap_or("sys")),
         Dir::SysvIpc => alloc::string::String::from("sysvipc"),
         Dir::Asound => alloc::string::String::from("asound"),
+        Dir::Named(i) => alloc::string::String::from(NAMED_DIRS.get(i as usize).copied().unwrap_or("net")), // wave13 GKW
     }
 }
 
@@ -317,7 +340,28 @@ pub fn static_dirs() -> alloc::vec::Vec<&'static str> {
 pub const MORE_SYS: [(&str, &[u8]); 2] = [("sys/kernel/random/boot_id", b""), ("sys/kernel/random/uuid", b"")];
 
 /// The `/proc/asound` files (`snd::proc_text` of the kernel's sound card).
-pub const ASOUND: [&str; 6] = ["cards", "version", "devices", "pcm", "card0/id", "card0/codec#0"];
+pub const ASOUND: [&str; 16] = [
+    "cards",
+    "version",
+    "devices",
+    "pcm",
+    "card0/id",
+    "card0/codec#0",
+    // wave13 GKW: the streams' files (the kernel's card code makes their text)
+    "card0/pcm0p/info",
+    "card0/pcm0p/sub0/info",
+    "card0/pcm0p/sub0/status",
+    "card0/pcm0p/sub0/hw_params",
+    "card0/pcm0p/sub0/sw_params",
+    "card0/pcm0c/info",
+    "card0/pcm0c/sub0/info",
+    "card0/pcm0c/sub0/status",
+    "card0/pcm0c/sub0/hw_params",
+    "card0/pcm0c/sub0/sw_params",
+];
+
+/// wave13 GKW: the directories [`Dir::Named`] names (below `/proc`).
+pub const NAMED_DIRS: [&str; 6] = ["net", "asound/card0", "asound/card0/pcm0p", "asound/card0/pcm0p/sub0", "asound/card0/pcm0c", "asound/card0/pcm0c/sub0"];
 
 /// A magic link of a process: what it leads to is a kernel handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -360,6 +404,8 @@ pub enum Dir {
     /// `/proc/asound`.
     Asound,
     // wave11 GP end
+    /// wave13 GKW: a directory of [`NAMED_DIRS`] (`net/`, the sound card's directories).
+    Named(u8),
 }
 
 impl Dir {
@@ -399,7 +445,16 @@ pub enum Target {
     /// wave11 GP: a magic link of a process (`fd/N`, `exe`, `cwd`, `root`, `ns/<kind>`):
     /// `readlink`, `lstat` here; following it is the kernel's (the handle it names).
     Link(Who, Link),
-    /// The kernel answers.
+    /// wave13 GKW: a path through a magic link (`fd/N/...`, `cwd/...`, `root/...`,
+    /// `exe/...`): the link, and the offset in the tail where the part below it starts (the
+    /// file service walks that from the link's object).
+    Through(Who, Link, usize),
+    /// wave13 GKW: a file named with a trailing slash (`ENOTDIR`).
+    NotDir,
+    /// wave13 GKW: `/proc/<pid>/mem` (opened through the kernel's mechanism, as a magic link
+    /// is followed).
+    Mem(Who),
+    /// The kernel answers (since wave 13: nothing names this; kept for `pseudo=0`).
     Kernel,
     /// Nothing there (`ENOENT`): a process or thread number with leading zeros (Linux's
     /// /proc has no `01`; the in-kernel copy would take it as 1).
@@ -447,12 +502,65 @@ pub fn components(tail: &[u8]) -> Option<alloc::vec::Vec<&str>> {
     for c in tail.split(|&b| b == b'/') {
         match c {
             b"" | b"." => {}
-            b".." => return None,
+            // wave13 GKW: `..` lexically (the directories below /proc are no links; `self`
+            // names the process's directory, `thread-self` its thread's; a walk through a magic
+            // link is [`through`]'s); above /proc: not lx-proc's (`None`)
+            b".." => match v.pop() {
+                Some("thread-self") => {
+                    v.push("self");
+                    v.push("task");
+                }
+                Some(_) => {}
+                None => return None,
+            },
             c => v.push(core::str::from_utf8(c).ok()?),
         }
     }
     Some(v)
 }
+
+// wave13 GKW begin
+/// A path below `/proc` that goes through a magic link of a process (`<pid>/fd/<n>`,
+/// `cwd`, `root`, `exe`, with something after it, a trailing slash too): the process, the link
+/// and the byte offset in `tail` where the part below the link starts (`..` before the link
+/// is lexical, as in [`components`]).
+pub fn through(tail: &[u8]) -> Option<(Who, Link, usize)> {
+    let mut v: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    let mut at = 0usize;
+    for c in tail.split(|&b| b == b'/') {
+        let end = at + c.len();
+        at = end + 1;
+        match c {
+            b"" | b"." => continue,
+            b".." => {
+                if v.pop() == Some("thread-self") {
+                    v.push("self");
+                    v.push("task");
+                }
+                continue;
+            }
+            c => v.push(core::str::from_utf8(c).ok()?),
+        }
+        let link = match v.as_slice() {
+            [_, "fd", n] => Link::Fd(number(n)?),
+            [_, "cwd"] => Link::Cwd,
+            [_, "root"] => Link::Root,
+            [_, "exe"] => Link::Exe,
+            _ => continue,
+        };
+        // (only with something after the link: the link itself is [`classify`]'s)
+        if end >= tail.len() {
+            return None;
+        }
+        let who = match v[0] {
+            "self" | "thread-self" => Who::Caller,
+            n => Who::Pid(number(n).filter(|&p| p != 0)?),
+        };
+        return Some((who, link, end));
+    }
+    None
+}
+// wave13 GKW end
 
 /// A decimal number of at most 10 digits (no sign, no leading `+`) that fits in 31 bits
 /// (process and thread IDs travel in 32-bit halves of the info primitives' words).
@@ -527,10 +635,16 @@ fn pid_file(name: &str, in_task: bool) -> Option<PidFile> {
 /// (`fd/3/x`, `cwd/...`, `root/...`), `..`, `thread-self/` as a directory, `net/`, and names
 /// that do not exist (the kernel answers `ENOENT` as before).
 pub fn classify(obj: u64, tail: &[u8]) -> Target {
+    // wave13 GKW: a walk through a magic link
+    if obj & 0xFFFF_FFFF == LX_VFS_PSEUDO_PROC {
+        if let Some((who, link, off)) = through(tail) {
+            return Target::Through(who, link, off);
+        }
+    }
     let Some(c) = components(tail) else { return Target::Kernel };
     // (a path ending in `/` or `/.` must name a directory: the kernel's rules)
-    let trailing = tail.last() == Some(&b'/') || tail.ends_with(b"/.") || tail == b".";
-    let file = |f: File| if trailing { Target::Kernel } else { Target::File(f) };
+    let trailing = tail.last() == Some(&b'/') || tail.ends_with(b"/.") || tail == b"." || tail.ends_with(b"/..") || tail == b".."; // (wave13 GKW: and `..`)
+    let file = |f: File| if trailing { Target::NotDir } else { Target::File(f) }; // (wave13 GKW: ENOTDIR)
     if obj & 0xFFFF_FFFF != LX_VFS_PSEUDO_PROC {
         return Target::Kernel;
     }
@@ -556,7 +670,11 @@ pub fn classify(obj: u64, tail: &[u8]) -> Target {
             // card code names them; its relayed text is not made for them here)
             match ASOUND.iter().position(|n| *n == joined) {
                 Some(i) => file(File::Asound(i as u8)),
-                None => Target::Kernel,
+                // (wave13 GKW: the card's directories; nothing else is there)
+                None => match NAMED_DIRS.iter().position(|d| d.strip_prefix("asound/") == Some(joined.as_str())) {
+                    Some(i) => Target::Dir(Dir::Named(i as u8)),
+                    None => Target::Missing,
+                },
             }
         }
         // wave11 GP end
@@ -570,8 +688,8 @@ pub fn classify(obj: u64, tail: &[u8]) -> Target {
         ["thread-self"] if !trailing => Target::SelfLink(true),
         // wave10 G7b-2: a process's directory (`self/`: the caller's)
         ["self"] => Target::Dir(Dir::Pid(Who::Caller)),
-        // (`thread-self/` as a directory: the kernel's)
-        ["thread-self"] => Target::Kernel,
+        // (wave13 GKW: `thread-self/` as a directory: the caller's, as `thread-self/...`)
+        ["thread-self"] => Target::Dir(Dir::Pid(Who::Caller)),
         [n] => match number(n) {
             Some(p) if p != 0 => Target::Dir(Dir::Pid(Who::Pid(p))),
             _ if zero_led(n) => Target::Missing,
@@ -618,8 +736,8 @@ pub fn classify(obj: u64, tail: &[u8]) -> Target {
                 ["ns"] => Target::Dir(Dir::Ns(who)),
                 ["fd", n] if !trailing => match number(n) {
                     Some(fd) => Target::Link(who, Link::Fd(fd)),
-                    _ if zero_led(n) => Target::Missing,
-                    _ => Target::Kernel,
+                    // (wave13 GKW: no such descriptor name)
+                    _ => Target::Missing,
                 },
                 ["fdinfo", n] => match number(n) {
                     Some(fd) => file(File::FdInfo { who, fd }),
@@ -635,29 +753,51 @@ pub fn classify(obj: u64, tail: &[u8]) -> Target {
                 // wave11 GP end
                 // wave11 GP: the kernel's: another process's memory (`mem`), its network
                 // view (`net/`), and walks through a magic link (into a directory it names)
-                ["mem"] | ["net", ..] | ["task", _, "mem"] => Target::Kernel,
-                ["fd", _, _, ..] | ["cwd" | "root" | "exe", _, ..] => Target::Kernel,
-                [f] => pid_file(f, false).map_or_else(|| if trailing { Target::Kernel } else { Target::Missing }, |f| file(File::Pid { who, tid: 0, file: f })),
+                // (wave13 GKW: memory through the kernel's mechanism; the network view the
+                // kernel's relayed tables, as /proc/net)
+                ["mem"] => Target::Mem(who),
+                ["task", _, "mem"] => Target::Mem(who),
+                ["net"] => Target::Dir(Dir::Named(0)),
+                ["net", t] => net_file(t, trailing),
+                ["net", ..] => Target::Missing,
+                // (wave13 GKW: a walk through a link is [`through`]'s; what is left names no
+                // descriptor)
+                ["fd", _, _, ..] | ["cwd" | "root" | "exe", _, ..] => Target::Missing,
+                [f] => pid_file(f, false).map_or_else(|| Target::Missing, |f| file(File::Pid { who, tid: 0, file: f })),
                 ["task", t, f] => match (number(t), pid_file(f, true)) {
                     (Some(tid), Some(f)) if tid != 0 => file(File::Pid { who, tid, file: f }),
                     _ => Target::Missing,
                 },
                 // (wave11 GP: anything else below a process is not there)
-                _ if trailing => Target::Kernel,
                 _ => Target::Missing,
             }
         }
-        _ => Target::Kernel,
+        _ => Target::Missing,
     }
 }
+
+// wave13 GKW begin
+/// `net/<t>`: one of the kernel's relayed tables.
+fn net_file(t: &str, trailing: bool) -> Target {
+    match LX_PX_NET_NAMES.iter().position(|n| *n == t) {
+        Some(_) if trailing => Target::NotDir,
+        Some(i) => Target::File(File::Net(i as u8)),
+        None => Target::Missing,
+    }
+}
+// wave13 GKW end
 
 // wave11 GP begin
 /// A name below `/proc` that is neither a process nor a file lx-proc serves: the kernel's
 /// `net/`, `keys` and `sys/user/max_user_namespaces` (its tables, read and written there);
 /// anything else does not exist (`ENOENT`, as the kernel answered).
 fn kernel_or_missing(c: &[&str]) -> Target {
+    // (wave13 GKW: lx-proc's now, from the kernel's tables)
     match c {
-        ["net", ..] | ["keys"] | ["sys", "user", "max_user_namespaces"] => Target::Kernel,
+        ["net"] => Target::Dir(Dir::Named(0)),
+        ["net", t] => net_file(t, false),
+        ["keys"] => Target::File(File::Keys),
+        ["sys", "user", "max_user_namespaces"] => Target::File(File::MaxUserNs),
         _ => Target::Missing,
     }
 }

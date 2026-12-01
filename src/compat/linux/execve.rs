@@ -356,8 +356,8 @@ fn load(lv: Level, abs_path: String, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], via_s
     Ok(Ready { image, abs_path, argv, set_uid: lv.set_uid, set_gid: lv.set_gid, file_caps: lv.file_caps, via_script })
 }
 
-/// wave7 G7-5: plans of programs that would gain privileges, handed to the kernel's own
-/// front half ([`from_plan`]).
+/// wave7 G7-5: plans of programs that gain privileges ([`from_plan`]; wave13 GKW: run from
+/// the plan, no longer handed to the kernel's own front half).
 pub static PRIVILEGED_TO_KERNEL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// wave7 G7-5: the front half by the services (`crate::lx::xexec`): linux-server and
@@ -379,12 +379,12 @@ fn from_plan(plan: crate::lx::xexec::ExecPlan, argv: &[Vec<u8>], envp: &[Vec<u8>
     if parse_shebang(&lv.source.head).is_some() {
         return None;
     }
-    // A program that would gain privileges (set-user/group-ID, file capabilities): the kernel
-    // looks it up itself, so the services' plan never decides which file or interpreter runs
-    // with them (rare: su, sudo, passwd, ping; the plan costs the same lookup again)
+    // A program that gains privileges (set-user/group-ID, file capabilities): wave13 GKW: the
+    // services' plan runs it too (the kernel's walk is gone; the file is fixed by its inode,
+    // which level() checked, and the file service decides every other open of the caller's
+    // anyway); counted
     if lv.set_uid.is_some() || lv.set_gid.is_some() || lv.file_caps.is_some() {
         PRIVILEGED_TO_KERNEL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        return None;
     }
     let via_script = !plan.prefix.is_empty();
     let argv: Vec<Vec<u8>> = if via_script { plan.prefix.iter().cloned().chain(argv.iter().skip(1).cloned()).collect() } else { argv.to_vec() };

@@ -3412,3 +3412,74 @@ pub const NETS_LINK_EPAIR: u32 = 2;
 /// See [`NETS_LINK_LO`].
 pub const NETS_LINK_VETH: u32 = 3;
 // wave13 GFX end
+
+// wave13 GKW begin: /proc magic links followed by lx-proc (docs/src/linux-server.md, "Magic
+// links after wave 13")
+/// A redirect target (not a service): lx-proc's answer for a call that follows a magic link
+/// (`/proc/<pid>/fd/<n>`, `exe`, `cwd`, `root`, also with a path below them). The redirect's
+/// object is [`lx_magic_obj`]`(kind, fd)`, its tail the offset in the call's path where the
+/// part below the link starts. The kernel takes lx-proc's approval mark
+/// ([`LX_PX_MAYFOLLOW`]) and sends the call on to the file service, starting at the object the
+/// link names (in the target's mount namespace and root), or answers it from the object itself
+/// when it has no node in the file system (a pipe, a memfd, a socket).
+pub const LX_REDIR_MAGIC: SvcId = 0xFB;
+/// [`LX_REDIR_MAGIC`] kinds: descriptor `fd/<n>`, `exe`, `cwd`, `root`.
+pub const LX_MAGIC_FD: u64 = 1;
+/// See [`LX_MAGIC_FD`].
+pub const LX_MAGIC_EXE: u64 = 2;
+/// See [`LX_MAGIC_FD`].
+pub const LX_MAGIC_CWD: u64 = 3;
+/// See [`LX_MAGIC_FD`].
+pub const LX_MAGIC_ROOT: u64 = 4;
+/// See [`LX_MAGIC_FD`]: `/proc/<pid>/mem` (opened through the kernel's mechanism).
+pub const LX_MAGIC_MEM: u64 = 5;
+/// The object word of an [`LX_REDIR_MAGIC`] redirect.
+pub const fn lx_magic_obj(kind: u64, fd: u64) -> u64 {
+    kind | (fd & 0xFFFF_FFFF) << 8
+}
+/// `LX_INFO_PROCX` operation: may the caller follow magic link `arg` = [`lx_magic_obj`] of
+/// process `pid` (the `ptrace` read rule, `PTRACE_MODE_READ_FSCREDS`, for every kind; the
+/// descriptor must be open)? 0: yes, and the kernel keeps an approval mark for the caller's
+/// thread that the next [`LX_REDIR_MAGIC`] redirect of its call takes.
+pub const LX_PX_MAYFOLLOW: u64 = 13;
+/// `LxCall::redir_obj` of a call the kernel sent on to the file service after an
+/// [`LX_REDIR_MAGIC`] redirect: the walk starts at the call's `at_*` object, in the call's
+/// namespace and root, and an empty path names that object itself.
+pub const LX_VFS_MAGIC: u64 = 0x4D41_4749_4300;
+/// `LxFhDesc::path_kind` of a handle installed for such a call: the shown path is the link
+/// target's (kept by the kernel for the call) joined with `path`.
+pub const LX_FHP_MAGIC: u32 = 3;
+/// `SYS_LX_OBJ(LX_FH_RETEXT, req, text, len | svc << 32)` (the file service only): the rest of
+/// request `req`'s path after symbolic links led its walk into a tree service `svc` serves
+/// (`/dev/stdin` -> `/proc/self/fd/0`, `/etc/mtab` -> `../proc/self/mounts`). The kernel keeps
+/// the text for the request's caller; the answer [`LX_REDIR_TEXT`] then sends the call on to
+/// `svc` with that text as its path (tail 0) and the redirect's object.
+pub const LX_FH_RETEXT: u64 = 85;
+/// A redirect target (not a service): see [`LX_FH_RETEXT`].
+pub const LX_REDIR_TEXT: SvcId = 0xFA;
+/// `SYS_LX_OBJ(LX_FH_CWDPATH, req, buf, cap)` (the file service only): the shown path of
+/// request `req`'s caller's working directory (as its root sees it) to `buf`; its length.
+/// vfs-server makes the absolute paths of a mount call's relative arguments with it.
+pub const LX_FH_CWDPATH: u64 = 86;
+/// `LxCall::redir_obj` bit of a call the kernel sent to lx-proc because it is relative to a
+/// working directory under `/proc` (lx-proc reads that path with `LX_PSNAP_IDENT` of
+/// descriptor `AT_FDCWD`).
+pub const LX_PROC_AT_CWD: u64 = 1 << 41;
+/// `LX_OBJ_PSNAP` sub-op: makes the caller's working directory the `/proc` directory named
+/// `LxSnapIo::name` (lx-proc checked it).
+pub const LX_PSNAP_CHDIR: u64 = 4;
+/// `LxSnapIo::flags` bits 28..31 of a snapshot opened for writing: the kernel's mechanism the
+/// writes go to (by the snapshot's identity `[code, pid, tid, start]`, the pid as the opener
+/// names it): `uid_map`, `gid_map`, `setgroups`, `oom_score_adj`, `max_user_namespaces`.
+pub const LX_PSNAP_W_SHIFT: u32 = 28;
+/// See [`LX_PSNAP_W_SHIFT`].
+pub const LX_PSNAP_W_UIDMAP: u32 = 1;
+/// See [`LX_PSNAP_W_SHIFT`].
+pub const LX_PSNAP_W_GIDMAP: u32 = 2;
+/// See [`LX_PSNAP_W_SHIFT`].
+pub const LX_PSNAP_W_SETGROUPS: u32 = 3;
+/// See [`LX_PSNAP_W_SHIFT`].
+pub const LX_PSNAP_W_OOMADJ: u32 = 4;
+/// See [`LX_PSNAP_W_SHIFT`].
+pub const LX_PSNAP_W_MAXUSERNS: u32 = 5;
+// wave13 GKW end

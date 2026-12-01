@@ -246,6 +246,9 @@ pub struct AtInfo {
     pub off: u64,
     /// The handle's open flags.
     pub flags: u32,
+    /// wave13 GKW: opened in another process's root or mount namespace: `(namespace, root,
+    /// root mount)` (walks relative to it are there).
+    pub foreign: Option<(u64, u64, usize)>,
 }
 
 /// Whether inode `ino` is a plain pool object the service can walk from (not a FUSE file,
@@ -276,14 +279,15 @@ pub fn pseudo_path(path: &str) -> bool {
 pub fn info_of_open(f: &OpenFile) -> Option<AtInfo> {
     // (the `/proc` directory of the pool is served by name: the kernel lists it)
     // (wave11 GF: a file of vfs-server's FUSE connections too)
-    if f.foreign.is_some() || !served_ino(f.ino) || f.path.ends_with("/proc") || pseudo_path(&f.path) {
+    // (wave13 GKW: one of another root or namespace is a handle there)
+    if !served_ino(f.ino) || f.path.ends_with("/proc") || pseudo_path(&f.path) {
         return None;
     }
     // wave9 G6b-3: and whether Landlock refused truncating it at the open
     let notrunc = if f.no_truncate { crate::ipc::protocol::LX_FH_NOTRUNC } else { 0 };
     // wave10 GV2: and the tree its path is in (`statfs` shows sysfs, cgroup2, ...)
     let tree = fstree::at_bits(&f.path);
-    Some(AtInfo { kind: if f.is_dir { LX_AT_DIR } else { LX_AT_FILE }, ino: f.ino, mnt: f.mnt as u32, off: f.offset, flags: f.flags | notrunc | tree })
+    Some(AtInfo { kind: if f.is_dir { LX_AT_DIR } else { LX_AT_FILE }, ino: f.ino, mnt: f.mnt as u32, off: f.offset, flags: f.flags | notrunc | tree, foreign: f.foreign })
 }
 
 /// What descriptor `fd` of table `t` is for a file-service call, and the open file to hold
@@ -388,7 +392,12 @@ pub(super) fn fill(c: &mut LxCall, t: &FdTable, sh: Shape, wait: bool) -> Result
     c.cwd_mnt = t.cwd_mnt as u32;
     c.umask = t.umask as u64;
     // (wave11 GF: a working directory in one of vfs-server's FUSE mounts too)
-    if !plain_ino(t.root_ino) || !served_ino(t.cwd_ino) || pseudo_path(&t.cwd_path) || t.cwd_path.ends_with("/proc") {
+    // (wave13 GKW: a working directory under /proc is lx-proc's: relative calls from it go
+    // there, `proc_cwd_call`; the lock-free path leaves them to the ordinary one)
+    if t.cwd_ino == PROC_CWD && !wait {
+        return Err(());
+    }
+    if !plain_ino(t.root_ino) || (!served_ino(t.cwd_ino) && t.cwd_ino != PROC_CWD) {
         c.fs_flags |= LX_FS_FOREIGN;
     }
     c.fs_flags |= fstree::cwd_bits(&t.cwd_path); // wave10 GV2
@@ -414,6 +423,39 @@ pub(super) fn fill(c: &mut LxCall, t: &FdTable, sh: Shape, wait: bool) -> Result
     };
     if let Some(fd) = first {
         let (i, h) = at_of(t, fd, wait)?;
+        // wave13 GKW: the stat of a descriptor that is no handle (a pipe, a socket, a device, a
+        // /proc snapshot) through an empty path: the kernel's fstat, never the walk
+        if sh == Shape::At0 && i.kind == LX_AT_OTHER && matches!(c.nr, 262 | 332) && crate::personality::lx_pers() != crate::ipc::protocol::LX_PERS_FREEBSD {
+            let fl = if c.nr == 262 { c.args[3] } else { c.args[2] };
+            if fl & 0x1000 != 0 {
+                if !wait {
+                    return Err(());
+                }
+                if crate::compat::linux::vfs::user_cstr(c.args[1]).is_ok_and(|p| p.is_empty()) {
+                    return Ok(None);
+                }
+            }
+        }
+        // wave13 GKW begin: a handle in another root or mount namespace (opened through a
+        // magic link): a relative walk from it, or a call on it, is in that namespace
+        if let Some((ns, root, root_mnt)) = i.foreign {
+            // (an absolute path ignores the descriptor: read on the ordinary path only)
+            let abs = sh == Shape::At0 && {
+                if !wait {
+                    return Err(());
+                }
+                crate::compat::linux::vfs::user_cstr(c.args[1]).is_ok_and(|p| p.first() == Some(&b'/'))
+            };
+            if !abs {
+                c.mnt_ns = ns as u32;
+                c.root = root;
+                c.root_mnt = root_mnt as u32;
+                c.cwd = root;
+                c.cwd_mnt = root_mnt as u32;
+                c.fs_flags &= !LX_FS_FOREIGN;
+            }
+        }
+        // wave13 GKW end
         // (a call on an O_PATH descriptor is the kernel's: it decides what such a one may do)
         // (wave10 GV1: but fstatfs is allowed on one, as on Linux)
         if sh == Shape::Handle && (!matches!(i.kind, LX_AT_FILE | LX_AT_DIR) || (i.flags & 0o10000000 != 0 && c.nr != 138)) {
@@ -563,6 +605,8 @@ pub static SERVED: AtomicU64 = AtomicU64::new(0);
 pub static TO_KERNEL_CALLS: AtomicU64 = AtomicU64::new(0);
 /// See [`SERVED`].
 pub static KEPT: AtomicU64 = AtomicU64::new(0);
+/// wave13 GKW: file calls answered `EIO` because the ladder gave vfs-server up (since boot).
+pub static GIVEN_UP: AtomicU64 = AtomicU64::new(0);
 
 // wave9 G9-C begin: which calls the kernel's file code still answers, by number
 /// Per call number below 512: (sent back by vfs-server, kept without asking, wave10 GV1:
@@ -679,6 +723,10 @@ pub(super) fn forward(frame: &SyscallFrame) -> Option<i64> {
     if let Some(r) = proc_dirfd_call(nr, &args) {
         return r;
     }
+    // wave13 GKW: relative to a working directory under /proc: lx-proc's
+    if let Some(r) = proc_cwd_call(nr, &args) {
+        return r;
+    }
     if take_mark(tid, nr) {
         return None;
     }
@@ -698,10 +746,10 @@ pub(super) fn forward(frame: &SyscallFrame) -> Option<i64> {
             Err(e) => return Some(e),
         },
     };
+    // (wave13 GKW: a vfs-server the ladder gave up: errors, no kernel walk to fall back to)
     if host.is_none() && !is_mount_call(nr) {
-        KEPT.fetch_add(1, Ordering::Relaxed);
-        count_kernel(nr, false);
-        return None;
+        GIVEN_UP.fetch_add(1, Ordering::Relaxed);
+        return Some(EIO);
     }
     let mut c = LxCall::EMPTY;
     c.nr = nr;
@@ -721,10 +769,10 @@ pub(super) fn forward(frame: &SyscallFrame) -> Option<i64> {
         // kernel's copy when it is back)
         None => match mount_wait(c.mnt_ns) {
             Some(x) => x,
+            // (wave13 GKW: errors once the ladder gave vfs-server up, as for the other calls)
             None => {
-                KEPT.fetch_add(1, Ordering::Relaxed);
-                count_kernel(nr, false);
-                return None;
+                GIVEN_UP.fetch_add(1, Ordering::Relaxed);
+                return Some(EIO);
             }
         },
     };
@@ -736,7 +784,8 @@ pub(super) fn forward(frame: &SyscallFrame) -> Option<i64> {
             KEPT.fetch_add(1, Ordering::Relaxed);
             // wave10 GV1: a call on a descriptor that is no pool file (a memfd, a socket, a
             // device) is not the file code's: not counted by number
-            if sh != Shape::Handle || crate::task::with_current_fds_mut(|t| matches!(t.get(c.args[0] as i32 as usize), Some(FileDescriptor::Vnode(_)))) {
+            // (wave13 GKW: nor the stat of such a descriptor through an empty path)
+            if !matches!(sh, Shape::Handle | Shape::At0) || crate::task::with_current_fds_mut(|t| matches!(t.get(c.args[0] as i32 as usize), Some(FileDescriptor::Vnode(_)))) {
                 count_kernel(nr, false);
             }
             return None;
@@ -971,7 +1020,7 @@ pub(super) fn fast(id: &super::Ident, frame: &SyscallFrame) -> Option<i64> {
     let (fds, _) = super::cached_fds(id)?;
     // (wave10 GV2: and whether a call on a descriptor is on a file of the file code at all,
     // counted by number as on the ordinary path)
-    let mut vnode = sh != Shape::Handle;
+    let mut vnode = !matches!(sh, Shape::Handle | Shape::At0); // (wave13 GKW: At0 too)
     let r = match fds.try_lock() {
         // wave11 GP: a call relative to a `/proc` directory snapshot takes the ordinary path
         // (`proc_dirfd_call`)
@@ -1014,6 +1063,10 @@ pub(super) fn fast(id: &super::Ident, frame: &SyscallFrame) -> Option<i64> {
     for h in held.into_iter().flatten() {
         super::drop_last(h);
     }
+    // wave13 GKW: a magic link lx-proc followed: the ordinary path sends the call again
+    if r == super::magic::SLOW {
+        return None;
+    }
     // wave9 GP2 begin: the handle in the answer is made on the ordinary path, as
     // `LX_FH_INSTALL` made it (under the kernel lock, interrupts on: the first open
     // reference of a file may ask zfs-server), from this CPU's stash: the call is not sent
@@ -1036,6 +1089,84 @@ pub(super) fn fast(id: &super::Ident, frame: &SyscallFrame) -> Option<i64> {
         }
     }
 }
+
+// wave13 GKW begin: a lookup for the kernel's own calls on a path (name_to_handle_at,
+// quotactl) through the file service: an O_PATH open of the caller's path, read and closed
+/// The object (inode, mount) path `path_ptr` of the current caller names relative to `dirfd`
+/// (`follow`: its last symbolic link too), found by the file service: `EOPNOTSUPP` for one
+/// served by name (a `/proc` file, a terminal), errors as the open's.
+pub fn service_lookup(dirfd: u64, path_ptr: u64, follow: bool) -> Result<(u64, usize), i64> {
+    const O_PATH: u64 = 0o10000000;
+    const O_NOFOLLOW: u64 = 0o400000;
+    const O_CLOEXEC: u64 = 0o2000000;
+    // SAFETY: a frame of plain integers, all zero but the call's number and arguments
+    let mut frame: SyscallFrame = unsafe { core::mem::zeroed() };
+    frame.rax = 257;
+    frame.rdi = dirfd;
+    frame.rsi = path_ptr;
+    frame.rdx = O_PATH | O_CLOEXEC | if follow { 0 } else { O_NOFOLLOW };
+    let fd = match forward(&frame) {
+        Some(r) if r < 0 => return Err(r),
+        Some(r) => r as usize,
+        // (a file call the kernel would answer: none is left)
+        None => return Err(EIO),
+    };
+    crate::task::with_current_fds_mut(|t| {
+        let found = match t.get(fd) {
+            Some(FileDescriptor::Vnode(f)) => {
+                let f = f.lock();
+                Ok((f.ino, f.mnt))
+            }
+            _ => Err(-95), // EOPNOTSUPP
+        };
+        let _ = t.close(fd);
+        found
+    })
+}
+// wave13 GKW end
+
+// wave13 GKW begin: calls relative to a working directory under /proc
+/// The inode a working directory under `/proc` has in a descriptor table (lx-proc's
+/// `LX_PSNAP_CHDIR`; not a pool object).
+pub const PROC_CWD: u64 = u64::MAX - 1;
+
+#[cfg(not(target_os = "uefi"))]
+fn proc_cwd_call(_nr: u64, _args: &[u64; 6]) -> Option<Option<i64>> {
+    None
+}
+
+/// A path call relative to a working directory under `/proc` goes to lx-proc as if the file
+/// service had redirected it there (`LX_PROC_AT_CWD`: lx-proc reads the directory's path).
+/// `None`: not such a call.
+#[cfg(target_os = "uefi")]
+fn proc_cwd_call(nr: u64, args: &[u64; 6]) -> Option<Option<i64>> {
+    use crate::ipc::protocol::{LXS_PROC, LX_PROC_AT_CWD, LX_VFS_PSEUDO_PROC};
+    let pi = super::magic::path_arg(nr)?;
+    if pi == 1 && args[0] as i32 != AT_FDCWD {
+        return None;
+    }
+    if crate::task::with_current_fds_mut(|t| t.cwd_ino) != PROC_CWD {
+        return None;
+    }
+    let path = crate::compat::linux::vfs::user_cstr(args[pi]).ok()?;
+    if path.is_empty() || path[0] == b'/' {
+        return None;
+    }
+    let x = svc::host(svc::host_of(LXS_PROC))?;
+    let mut c = LxCall::EMPTY;
+    c.nr = nr;
+    c.args = *args;
+    c.svc = LXS_PROC as u32;
+    c.tgid = crate::task::with_current_task_mut(|t| t.tgid).unwrap_or(0);
+    super::fill_ctx(&mut c, true);
+    c.redirs = 1;
+    c.redir_obj = LX_VFS_PSEUDO_PROC | LX_PROC_AT_CWD;
+    c.redir_tail = 0;
+    let r = super::call_ident_raw(x, c, true);
+    // (lx-proc never sends such a call on to the kernel)
+    Some(Some(if r == LX_TO_KERNEL { EIO } else { r }))
+}
+// wave13 GKW end
 
 // wave11 GP begin: calls relative to a `/proc` directory descriptor (with Group F)
 /// The calls lx-proc serves under `/proc` that take a directory descriptor first.
@@ -1302,9 +1433,43 @@ pub fn install_in(t: &mut FdTable, d: &LxFhDesc) -> Result<usize, i64> {
         return Err(EINVAL);
     }
     let path = shown_path(t, d)?;
+    // wave13 GKW: a handle reached from one in another process's root or mount namespace
+    // stays there (the walks relative to it are in that namespace)
+    let foreign = if d.path_kind == LX_FHP_AT && d.at_fd >= 0 {
+        match t.get(d.at_fd as usize) {
+            Some(FileDescriptor::Vnode(f)) => f.lock().foreign,
+            _ => None,
+        }
+    } else {
+        None
+    };
+    install_with(t, d, path, foreign)
+}
+
+// wave13 GKW begin
+/// `LX_FH_RETEXT(req, text, len | svc << 32)`: keeps the text for request `req`'s caller.
+fn retext(req: u64, text: u64, w: u64) -> i64 {
+    let Some(tid) = super::client_of(req) else { return ESRCH };
+    let len = (w & 0xFFFF_FFFF) as usize;
+    if len > 4096 {
+        return -36; // ENAMETOOLONG
+    }
+    match crate::compat::linux::vfs::copy_in(text, len) {
+        Ok(t) => super::magic::keep_text(tid, (w >> 32) as u8, t),
+        Err(_) => EFAULT,
+    }
+}
+
+/// Makes the handle `d` names in table `t`, shown as `path`, in another root or namespace
+/// (`foreign`) or the table's own.
+fn install_with(t: &mut FdTable, d: &LxFhDesc, path: String, foreign: Option<(u64, u64, usize)>) -> Result<usize, i64> {
+    if !plain_ino(d.ino) && !crate::compat::linux::fuse_svc::is_remote(d.ino) {
+        return Err(EINVAL);
+    }
     let file = OpenFile::new(d.ino, d.flags & KEEP, path);
     {
         let mut f = file.lock();
+        f.foreign = foreign;
         f.mnt = d.mnt as usize;
         f.is_dir = d.is_dir != 0;
         // wave9 G6b-1: a fanotify event's descriptor makes no events
@@ -1316,6 +1481,15 @@ pub fn install_in(t: &mut FdTable, d: &LxFhDesc) -> Result<usize, i64> {
     Ok(fd)
 }
 
+/// The shown path and the namespace of a handle vfs-server installs for a call that followed
+/// a magic link (`LX_FHP_MAGIC`; the kernel's note of the call, `magic::note`).
+fn magic_parts(d: &LxFhDesc, note: Option<super::magic::Note>) -> Result<(String, Option<(u64, u64, usize)>), i64> {
+    let note = note.ok_or(EINVAL)?;
+    let n = (d.path_len as usize).min(LX_FH_PATH_MAX);
+    Ok((super::magic::shown(&note.base, &d.path[..n]), note.foreign))
+}
+// wave13 GKW end
+
 /// Makes the directory `d` names the current directory of table `t`.
 pub fn chdir_in(t: &mut FdTable, d: &LxFhDesc) -> Result<(), i64> {
     // (wave11 GF: or a directory of vfs-server's FUSE connections)
@@ -1323,6 +1497,14 @@ pub fn chdir_in(t: &mut FdTable, d: &LxFhDesc) -> Result<(), i64> {
         return Err(EINVAL);
     }
     let path = shown_path(t, d)?;
+    chdir_shown(t, d, path)
+}
+
+/// [`chdir_in`] with the shown path given (wave13 GKW).
+fn chdir_shown(t: &mut FdTable, d: &LxFhDesc, path: String) -> Result<(), i64> {
+    if !served_ino(d.ino) || d.is_dir == 0 {
+        return Err(EINVAL);
+    }
     t.cwd_ino = d.ino;
     t.cwd_mnt = d.mnt as usize;
     t.cwd_path = path;
@@ -1589,6 +1771,21 @@ pub fn ctl(h: SvcId, op: u64, a: u64, b: u64, c: u64) -> i64 {
         // wave12 GFS: the kernel's stat of any descriptor of the caller (FreeBSD's fstat)
         crate::ipc::protocol::LX_FH_KSTAT if own(a) => kstat(a, b, c),
         crate::ipc::protocol::LX_FH_KSTAT => ESRCH,
+        // wave13 GKW: the rest of a path symbolic links led into another service's tree
+        crate::ipc::protocol::LX_FH_RETEXT if own(a) => retext(a, b, c),
+        crate::ipc::protocol::LX_FH_RETEXT => ESRCH,
+        crate::ipc::protocol::LX_FH_CWDPATH if own(a) => match client_fds(a) {
+            Ok(fds) => {
+                let p = fds.lock().cwd_path.clone();
+                if p.len() as u64 > c {
+                    p.len() as i64
+                } else {
+                    crate::compat::linux::vfs::copy_out(b, p.as_bytes()).map_or_else(|e| e, |()| p.len() as i64)
+                }
+            }
+            Err(e) => e,
+        },
+        crate::ipc::protocol::LX_FH_CWDPATH => ESRCH,
         LX_FH_INSTALL | LX_FH_CHDIR | LX_FH_CHROOT => {
             if !own(a) {
                 return ESRCH;
@@ -1601,8 +1798,17 @@ pub fn ctl(h: SvcId, op: u64, a: u64, b: u64, c: u64) -> i64 {
                 Ok(f) => f,
                 Err(e) => return e,
             };
+            // wave13 GKW: a handle of a call that followed a magic link
+            let note = if d.path_kind == crate::ipc::protocol::LX_FHP_MAGIC { super::client_of(a).and_then(super::magic::note) } else { None };
             let mut t = fds.lock();
             let r = match op {
+                LX_FH_INSTALL if d.path_kind == crate::ipc::protocol::LX_FHP_MAGIC => magic_parts(&d, note).and_then(|(p, fr)| install_with(&mut t, &d, p, fr)).map(|fd| fd as i64),
+                // (a working directory in another namespace has no place in the table)
+                LX_FH_CHDIR if d.path_kind == crate::ipc::protocol::LX_FHP_MAGIC => match magic_parts(&d, note) {
+                    Ok((_, Some(_))) => Err(-18), // EXDEV
+                    Ok((p, None)) => chdir_shown(&mut t, &d, p).map(|()| 0),
+                    Err(e) => Err(e),
+                },
                 LX_FH_INSTALL => install_in(&mut t, &d).map(|fd| fd as i64),
                 LX_FH_CHDIR => chdir_in(&mut t, &d).map(|()| 0),
                 _ => chroot_in(&mut t, &d).map(|()| 0),

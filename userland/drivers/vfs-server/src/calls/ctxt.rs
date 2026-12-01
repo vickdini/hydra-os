@@ -156,6 +156,9 @@ fn node_in(v: &View, root: Node, ino: u64, mnt: u32) -> Result<Node, i64> {
     if ino == 0 || (mnt == 0 && ino == root.ino) {
         return Ok(root);
     }
+    // (wave13 GKW: mount 0 is the namespace's root tree, where a working directory from
+    // before the namespace was made lies: bubblewrap's stat(".") after its mounts)
+    let mnt = if mnt == 0 { v.root } else { mnt };
     let n = Node::new(u16::try_from(mnt).map_err(|_| KERNEL)?, ino);
     if mnt == 0 || !v.walkable_or_fuse(n) {
         return Err(KERNEL);
@@ -258,11 +261,27 @@ pub fn handle(c: &LxCall) -> Result<Node, i64> {
 }
 
 /// The path at `ptr` as the kernel reads one for a path call ([`super::rules::check_path`]).
+/// wave13 GKW: for a call that followed a magic link the empty path names the link's object.
 pub fn path(cx: &Cx, ptr: u64, empty_ok: bool) -> Result<Vec<u8>, i64> {
     let p = cx.user_cstr(ptr)?;
-    super::rules::check_path(&p, empty_ok)?;
+    super::rules::check_path(&p, empty_ok || magic(&cx.c))?;
     Ok(p)
 }
+
+// wave13 GKW begin
+/// Whether call `c` followed a `/proc` magic link (lx-proc decided it; the kernel sent it on
+/// with the path below the link, starting at the link's object `at_*`, in the target's
+/// namespace and root): its empty path names that object itself.
+pub fn magic(c: &LxCall) -> bool {
+    c.redirs != 0 && c.redir_obj == crate::proto::LX_VFS_MAGIC
+}
+
+/// The link's object of a [`magic`] call, with its attributes.
+fn magic_object(c: &LxCall, v: &View, root: Node) -> Result<(Node, Attr), i64> {
+    let n = node_in(v, root, c.at_ino, c.at_mnt)?;
+    Ok((n, attr_of(c, n)?))
+}
+// wave13 GKW end
 
 // wave9 GP2 begin: one copy of the caller's mount table for the whole call
 /// A call's walker and caller, made once (`caller`, `start`, `find` and `mount_flags` each
@@ -297,10 +316,13 @@ impl Call {
 
     /// As [`find`], in this call's table.
     pub fn find(&self, c: &LxCall, path: &[u8], follow: bool) -> Result<(Node, Attr), i64> {
+        if path.is_empty() && magic(c) {
+            return magic_object(c, &self.w.view, self.who.root); // wave13 GKW
+        }
         let start = self.start(c, path)?;
         match walk::walk(&self.w, &self.who, start, path, if follow { 0 } else { walk::NOFOLLOW })? {
             Walked::Found { node, attr } => Ok((node, attr)),
-            Walked::Redirect(r) => Err(super::pseudo_redirect(&r)),
+            Walked::Redirect(r) => Err(super::pseudo_redirect(c, &r)),
         }
     }
 
@@ -325,11 +347,15 @@ impl Call {
 /// Walks `path` of call `c` for `who`: the object and its attributes; a walk into a tree
 /// another service (today: the kernel) serves is [`KERNEL`].
 pub fn find(c: &LxCall, who: &Ctx, path: &[u8], follow: bool) -> Result<(Node, Attr), i64> {
+    if path.is_empty() && magic(c) {
+        let w = walker(c)?;
+        return magic_object(c, &w.view, who.root); // wave13 GKW
+    }
     let start = start(c, path)?;
     match walk::walk(&walker(c)?, who, start, path, if follow { 0 } else { walk::NOFOLLOW })? {
         Walked::Found { node, attr } => Ok((node, attr)),
         // wave7 G7-4: `/proc` and `/sys` go to linux-server (the answer makes the redirect)
-        Walked::Redirect(r) => Err(super::pseudo_redirect(&r)),
+        Walked::Redirect(r) => Err(super::pseudo_redirect(c, &r)),
     }
 }
 

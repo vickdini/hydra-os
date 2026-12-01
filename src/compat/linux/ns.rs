@@ -647,6 +647,12 @@ pub fn read_file_of(pid: u64, file: &str) -> String {
 /// Bytes accepted, or a negative errno.
 pub fn write_file(rest: &str, buf: &[u8]) -> i64 {
     let Some((pid, file)) = split(rest) else { return EINVAL };
+    write_pid_file(pid, file, buf)
+}
+
+/// wave13 GKW: [`write_file`] for process `pid` (system-wide ID) and `file` (`uid_map`,
+/// `gid_map`, `setgroups`): the write of a snapshot lx-proc opened (`lx::procsnap`).
+pub fn write_pid_file(pid: u64, file: &str, buf: &[u8]) -> i64 {
     let Some(user) = ns_of(pid).and_then(|n| n.user) else { return EPERM };
     let text = core::str::from_utf8(buf).unwrap_or("").trim();
     let (euid, egid, privileged) = crate::task::with_current_task_mut(|t| {

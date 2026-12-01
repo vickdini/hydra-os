@@ -1,0 +1,77 @@
+//! # The plain rules of following `/proc` magic links (wave 13, Group KW)
+//!
+//! Which calls may follow a link and where their path is, the part of a path below a link,
+//! the path the file service walks from the link's object, and the answers an object without
+//! a node gives (`lx::magic`). Host-tested in `tests/host-w13-kw`.
+
+const ENXIO: i64 = -6;
+const ENOTDIR: i64 = -20;
+const EINVAL: i64 = -22;
+const ENODATA: i64 = -61;
+const EOPNOTSUPP: i64 = -95;
+
+use alloc::vec::Vec;
+
+/// The index of call `nr`'s path argument, for the calls a magic link may be followed by
+/// (`None`: no such call).
+pub fn path_arg(nr: u64) -> Option<usize> {
+    Some(match nr {
+        // open, creat, stat, lstat, access, readlink, truncate, chdir, chmod, chown, lchown,
+        // utime, utimes, the xattrs by path, statfs, mkdir, rmdir, unlink, mknod
+        2 | 85 | 4 | 6 | 21 | 89 | 76 | 80 | 90 | 92 | 94 | 132 | 235 | 188 | 189 | 191 | 192 | 194 | 195 | 197 | 198 | 137 | 83 | 84 | 87 | 133 => 0,
+        // openat, newfstatat, statx, faccessat, faccessat2, readlinkat, fchmodat, fchmodat2,
+        // fchownat, futimesat, utimensat, mkdirat, unlinkat, mknodat
+        257 | 262 | 332 | 269 | 439 | 267 | 268 | 452 | 260 | 261 | 280 | 258 | 263 | 259 => 1,
+        _ => return None,
+    })
+}
+
+/// The part of `path` below a magic link whose name ends at byte `tail`: the rest without its
+/// leading slashes (empty: the link's object itself). `None`: `tail` is not in `path`.
+pub fn below(path: &[u8], tail: usize) -> Option<&[u8]> {
+    let mut rest = path.get(tail..)?;
+    while rest.first() == Some(&b'/') {
+        rest = &rest[1..];
+    }
+    Some(rest)
+}
+
+/// The path the file service walks for the part `rest` below a link: from a directory, `rest`
+/// (`.` for the directory itself, kept with a trailing slash); from a file, the empty path (the
+/// file itself) or, with a rest, the rest (the walk says `ENOTDIR`); from an object known by
+/// its absolute `name`, `name/rest`.
+pub fn magic_text(name: Option<&str>, is_dir: bool, rest: &[u8]) -> Vec<u8> {
+    match name {
+        Some(n) => {
+            let mut t = Vec::from(n.as_bytes());
+            if !rest.is_empty() {
+                if t.last() != Some(&b'/') {
+                    t.push(b'/');
+                }
+                t.extend_from_slice(rest);
+            }
+            t
+        }
+        None if rest.is_empty() && is_dir => Vec::from(&b"."[..]),
+        None => Vec::from(rest),
+    }
+}
+
+/// The answer a call `nr` (with access mode `acc` for an open) gets from an object without a
+/// node in the file system when nothing below the link is named: `Some(errno)` when the
+/// kernel answers with an error at once, `None` when the object answers (re-open, `fstat`, ...).
+pub fn anon_rule(nr: u64, socket: bool) -> Option<i64> {
+    match nr {
+        // (a socket cannot be opened through its link, as Linux: ENXIO)
+        2 | 85 | 257 if socket => Some(ENXIO),
+        2 | 85 | 257 | 4 | 262 | 332 | 21 | 269 | 439 | 137 => None,
+        // the xattrs: none on a pipe or memfd
+        191 | 192 => Some(ENODATA),
+        194 | 195 => Some(0),
+        188 | 189 | 197 | 198 => Some(EOPNOTSUPP),
+        // the changes need a file: chdir needs a directory
+        80 => Some(ENOTDIR),
+        _ => Some(EINVAL),
+    }
+}
+

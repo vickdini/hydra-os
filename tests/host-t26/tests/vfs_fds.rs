@@ -170,71 +170,11 @@ fn getdents_lists_a_directory() {
     assert_eq!(sys(217, &[fd as u64, b, 4096]), -5);
 }
 
-#[test]
-fn getdents_of_proc() {
-    let _e = setup();
-    let pd = memfs::mkdir_p("/proc");
-    let _ = pd;
-    task::add_process(400, 0);
-    let fd = open("/proc", O_RDONLY | O_DIRECTORY);
-    let names = list_dir(fd);
-    assert!(names.contains(&"self".to_string()));
-    assert!(names.contains(&"thread-self".to_string()));
-    assert!(names.contains(&"cpuinfo".to_string()));
-    assert!(names.contains(&"net".to_string()));
-    assert!(names.contains(&"400".to_string()));
-    assert!(names.contains(&format!("{}", task::SELF_PID)));
-    assert!(!names.contains(&"kmsg".to_string()));
-    // A small buffer that holds nothing
-    sys(8, &[fd as u64, 0, 0]);
-    assert_eq!(sys(217, &[fd as u64, buf(8), 8]), EINVAL);
-    assert_eq!(sys(217, &[fd as u64, 16, 4096]), EFAULT);
-}
+// (wave13 GKW: `getdents_of_proc` went with the kernel's /proc code: lx-proc lists /proc and serves walks from its directories (kwproc, procrest in the VM))
 
-#[test]
-fn getdents_of_proc_directories() {
-    let _e = setup();
-    lx::proc::with(task::SELF_PID, |p| p.threads = vec![task::SELF_PID, 101]);
-    // /proc/self
-    let fd = open("/proc/self", O_RDONLY);
-    let names = list_dir(fd);
-    assert!(names.contains(&"fd".to_string()) && names.contains(&"exe".to_string()) && names.contains(&"mountinfo".to_string()));
-    // /proc/self/task
-    let fd = open("/proc/self/task", O_RDONLY);
-    assert_eq!(list_dir(fd), vec![".", "..", "100", "101"]);
-    // /proc/self/ns
-    let fd = open("/proc/self/ns", O_RDONLY);
-    let ns = list_dir(fd);
-    assert_eq!(ns.len(), 10);
-    assert!(ns.contains(&"pid_for_children".to_string()));
-    // /proc/self/fd: the open descriptors
-    let fd = open("/proc/self/fd", O_RDONLY);
-    let open_fds = list_dir(fd);
-    assert!(open_fds.contains(&format!("{}", fd)));
-    // Another process's descriptors
-    let other = task::add_process(410, 0);
-    other.lock().alloc_fd(FileDescriptor::ConsoleIn).unwrap();
-    other.lock().alloc_fd(FileDescriptor::ConsoleOut).unwrap();
-    let fd = open("/proc/410/fd", O_RDONLY);
-    assert_eq!(list_dir(fd), vec![".", "..", "0", "1"]);
-    lx::extra::deny(410);
-    let fd = open("/proc/410/fd", O_RDONLY);
-    assert_eq!(list_dir(fd), vec![".", ".."]);
-    // Small buffer; a bad buffer
-    let fd = open("/proc/self/task", O_RDONLY);
-    assert_eq!(sys(217, &[fd as u64, buf(8), 8]), EINVAL);
-    assert_eq!(sys(217, &[fd as u64, 16, 4096]), EFAULT);
-}
+// (wave13 GKW: `getdents_of_proc_directories` went with the kernel's /proc listings)
 
-#[test]
-fn proc_directory_as_dirfd() {
-    let _e = setup();
-    let fd = open("/proc/self/fd", O_RDONLY);
-    // Lookups relative to a /proc directory descriptor find nothing in the pool
-    assert_eq!(fstatat(fd as u64, "999", 0).unwrap_err(), ENOENT);
-    // ... but its own entries are the descriptors
-    assert!(fstatat(fd as u64, &format!("{}", fd), 0).is_ok());
-}
+// (wave13 GKW: `proc_directory_as_dirfd` went with the kernel's /proc code: lx-proc lists /proc and serves walks from its directories (kwproc, procrest in the VM))
 
 #[test]
 fn statfs_reports_the_file_system() {

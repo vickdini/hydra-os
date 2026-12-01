@@ -218,82 +218,13 @@ fn device_control_on_named_devices() {
     assert!(checks.contains(&(lx::bpf::DEV_CHAR, 1, 5, lx::bpf::DEV_READ)));
 }
 
-#[test]
-fn per_process_proc_files_are_captured() {
-    let _e = setup();
-    let fd = open("/proc/self/comm", O_RDONLY);
-    match desc(fd) {
-        Some(FileDescriptor::MemFd { memfd, flags }) => {
-            assert_eq!(flags, 0);
-            assert_eq!(memfd.lock().data, b"test-program\n");
-        }
-        _ => panic!("not captured"),
-    }
-    // A process that does not exist
-    assert_eq!(open("/proc/999/comm", O_RDONLY), ENOENT);
-    assert_eq!(open("/proc/999/stat", O_RDONLY), ENOENT);
-}
+// (wave13 GKW: `per_process_proc_files_are_captured` went with the kernel's /proc code: lx-proc follows magic links, `lx::magic` re-opens the objects (kwproc in the VM))
 
-#[test]
-fn magic_links_reopen() {
-    let _e = setup();
-    let ino = memfs::mkfile("/f", b"x");
-    let fd = open("/f", O_RDONLY);
-    let again = open(&format!("/proc/self/fd/{}", fd), O_RDONLY);
-    assert!(again >= 0);
-    assert_eq!(vnode(again).lock().ino, ino);
-    assert!(!std::sync::Arc::ptr_eq(&vnode(fd), &vnode(again)));
-    // Through /proc/<own pid>/fd/N and /dev/fd/N
-    assert!(open(&format!("/proc/{}/fd/{}", task::SELF_PID, fd), O_RDONLY) >= 0);
-    // /proc/self/exe opens the executable
-    let exe = memfs::mkfile("/usr/bin/test-program", b"\x7fELF");
-    let efd = open("/proc/self/exe", O_RDONLY);
-    assert_eq!(vnode(efd).lock().ino, exe);
-}
+// (wave13 GKW: `magic_links_reopen` went with the kernel's /proc code: lx-proc follows magic links, `lx::magic` re-opens the objects (kwproc in the VM))
 
-#[test]
-fn reopen_pipes_and_memfds() {
-    let _e = setup();
-    let pipe = hydra_hosttests_t26::fs::pipe::PipeBuffer::new();
-    let r = install(FileDescriptor::PipeRead(pipe.clone()));
-    let readers = pipe.lock().readers_count();
-    let w = open(&format!("/dev/fd/{}", r), O_WRONLY);
-    assert!(matches!(desc(w), Some(FileDescriptor::PipeWrite(_))));
-    let r2 = open(&format!("/proc/self/fd/{}", r), O_RDONLY);
-    assert!(matches!(desc(r2), Some(FileDescriptor::PipeRead(_))));
-    assert_eq!(pipe.lock().readers_count(), readers + 1);
-    // A memfd reopens with the new flags
-    let m = lx::memfd::MemFd::new("buf");
-    let mfd = install(FileDescriptor::MemFd { memfd: m.clone(), flags: 0 });
-    let again = open(&format!("/proc/self/fd/{}", mfd), O_RDWR);
-    match desc(again) {
-        Some(FileDescriptor::MemFd { memfd, flags }) => {
-            assert!(std::sync::Arc::ptr_eq(&memfd, &m));
-            assert_eq!(flags, O_RDWR as u32);
-        }
-        _ => panic!(),
-    }
-    // A linux-server pipe: the server makes the new end
-    let dev: std::sync::Arc<dyn lx::chardev::CharDevice> = std::sync::Arc::new(lx::chardev::TestDev::server(16, Some(4)));
-    let sfd = install(FileDescriptor::Device(dev));
-    hydra_hosttests_t26::fake::lx::ANSWER.set(9);
-    assert_eq!(open(&format!("/proc/self/fd/{}", sfd), O_RDONLY), 9);
-    assert_eq!(hydra_hosttests_t26::fake::lx::calls()[0].0, 0x6780);
-    hydra_hosttests_t26::fake::lx::ANSWER.set(-24);
-    assert_eq!(open(&format!("/proc/self/fd/{}", sfd), O_RDONLY), -24);
-}
+// (wave13 GKW: `reopen_pipes_and_memfds` went with the kernel's /proc code: lx-proc follows magic links, `lx::magic` re-opens the objects (kwproc in the VM))
 
-#[test]
-fn proc_mem_opens_a_device() {
-    let _e = setup();
-    let fd = open("/proc/self/mem", O_RDWR);
-    match desc(fd) {
-        Some(FileDescriptor::Device(d)) => assert_eq!(d.path(), format!("/proc/{}/mem", task::SELF_PID)),
-        _ => panic!(),
-    }
-    assert!(open(&format!("/proc/self/task/{}/mem", task::SELF_PID), O_RDONLY) >= 0);
-    assert_eq!(open("/proc/12345/mem", O_RDONLY), -3);
-}
+// (wave13 GKW: `proc_mem_opens_a_device` went with the kernel's /proc code: lx-proc follows magic links, `lx::magic` re-opens the objects (kwproc in the VM))
 
 #[test]
 fn read_only_mounts_and_efivars() {

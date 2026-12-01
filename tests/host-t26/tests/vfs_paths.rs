@@ -163,13 +163,7 @@ fn pseudo_files_and_devices_stat() {
     assert_eq!(st.st_mode, 0o020620);
     assert_eq!(st.st_ino, 0x401);
     assert!(stat("/dev/console").is_ok());
-    // /proc/self is a link when not followed
-    let l = lstat("/proc/self").unwrap();
-    assert_eq!(l.st_mode, 0o120777);
-    // A /proc/<pid> of a process that does not exist; 1 always does
-    assert_eq!(stat("/proc/4242").unwrap_err(), ENOENT);
-    assert!(stat("/proc/1").is_ok());
-    assert!(stat(&format!("/proc/{}", task::SELF_PID)).is_ok());
+    // (wave13 GKW: /proc names are lx-proc's)
 }
 
 #[test]
@@ -181,38 +175,9 @@ fn pty_paths_stat_through_the_pty_layer() {
     assert_eq!(stat("/dev/pts/9").unwrap_err(), ENOENT);
 }
 
-#[test]
-fn links_in_the_pool_to_files_served_by_name() {
-    let _e = setup();
-    // /etc/mtab -> ../proc/self/mounts: the server cannot follow it there
-    memfs::mklink("/etc/mtab", "../proc/self/mounts");
-    let st = stat("/etc/mtab").unwrap();
-    assert_eq!(st.st_mode & 0o170000, 0o100000);
-    // Opening it opens the /proc file
-    let fd = open("/etc/mtab", O_RDONLY);
-    assert!(fd >= 0);
-    match desc(fd) {
-        Some(FileDescriptor::File { path, .. }) => assert_eq!(path, "/proc/self/mounts"),
-        _ => panic!("not a by-name file"),
-    }
-    // A chain through a directory link
-    memfs::mklink("/pp", "/proc");
-    assert!(stat("/pp/version").is_ok());
-}
+// (wave13 GKW: `links_in_the_pool_to_files_served_by_name` went with the kernel's /proc code: symlinks into /proc and /proc/<pid>/root are vfs-server's and lx-proc's (kwproc in the VM))
 
-#[test]
-fn proc_root_of_another_process() {
-    let _e = setup();
-    let f = memfs::mkfile("/.flatpak-info", b"[Application]");
-    task::add_process(300, 0);
-    // /proc/300/root/... resolves in that process's root (the same pool root here)
-    assert_eq!(stat("/proc/300/root/.flatpak-info").unwrap().st_ino, f);
-    // Not for a process the caller may not inspect
-    lx::extra::deny(300);
-    assert_eq!(stat("/proc/300/root/.flatpak-info").unwrap_err(), EPERM);
-    // A missing process
-    assert_eq!(stat("/proc/301/root/.flatpak-info").unwrap_err(), ENOENT);
-}
+// (wave13 GKW: `proc_root_of_another_process` went with the kernel's /proc code: symlinks into /proc and /proc/<pid>/root are vfs-server's and lx-proc's (kwproc in the VM))
 
 #[test]
 fn file_server_down() {

@@ -54,6 +54,13 @@ pub mod task {
 
 pub mod lx {
     pub use crate::fake::lx::*;
+    // wave13 GKW: *stub* the file service's lookup for the kernel's own path calls
+    // (name_to_handle_at, quotactl): no service on the host
+    pub mod fileh {
+        pub fn service_lookup(_dirfd: u64, _path: u64, _follow: bool) -> Result<(u64, usize), i64> {
+            Err(-5)
+        }
+    }
     // wave9 G6b-1 begin: *stub* the kernel's events for vfs-server's inotify/fanotify
     // (`lx::notifyfwd`): vfs-server wants none here
     pub mod notifyfwd {

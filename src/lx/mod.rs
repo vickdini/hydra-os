@@ -128,6 +128,14 @@ pub mod procsnap;
 // wave10 G7b-2 end
 // wave11 GP begin: more `/proc` facts for lx-proc (op 82)
 pub mod procx;
+// wave13 GKW: the plain rules of magic links (also host-tested in tests/host-w13-kw)
+pub mod magic_rules;
+// wave13 GKW begin: magic links lx-proc follows (the host build, tests/host-t30, brings its own)
+#[cfg(target_os = "uefi")]
+pub mod magic;
+#[cfg(not(target_os = "uefi"))]
+pub use crate::host::lx_magic as magic;
+// wave13 GKW end
 // wave11 GP end
 
 /// Whether calls to service `s` should be made: its host is online, or it is restarting and
@@ -1357,9 +1365,7 @@ fn call_ident_raw(x: &'static Host, mut c: LxCall, groups: bool) -> i64 {
 /// Forwards call `c` (its identity filled in) of task `me` (at `my_idx`, a hint) to host
 /// `x` and waits for the answer, following redirects to other services. `nobkl`: the
 /// lock-free path ([`fast_entry`]), whose waits do not need the kernel lock.
-fn call_with(x: &'static Host, me: u64, my_idx: usize, mut c: LxCall, nobkl: bool) -> i64 {
-    let mut x = x;
-    c.note_seq = x.notes_head();
+fn call_with(x: &'static Host, me: u64, my_idx: usize, c: LxCall, nobkl: bool) -> i64 {
     // wave6 G22 begin: the copy-in table: the call's pointer arguments are copied when the
     // call is placed, straight into the worker's page (`place`; a bad one fails there; a
     // redirect or a retry copies them again from the caller's memory)
@@ -1368,6 +1374,14 @@ fn call_with(x: &'static Host, me: u64, my_idx: usize, mut c: LxCall, nobkl: boo
         None => copy::Src::None,
     };
     // wave6 G22 end
+    call_with_src(x, me, my_idx, c, copies, nobkl)
+}
+
+/// [`call_with`] with the call's copies made already (wave13 GKW: a magic link's call goes on
+/// to the file service with the path the kernel gives it, `magic::follow`).
+fn call_with_src(x: &'static Host, me: u64, my_idx: usize, mut c: LxCall, copies: copy::Src<'_>, nobkl: bool) -> i64 {
+    let mut x = x;
+    c.note_seq = x.notes_head();
     // wave6 G21: installs for this thread from here on belong to this call
     let mark = restart::install_mark();
     // Interrupts stay off from handing the call over until the answer is taken: nothing on
@@ -1406,6 +1420,33 @@ fn call_with(x: &'static Host, me: u64, my_idx: usize, mut c: LxCall, nobkl: boo
                 return fileh::dev_answer(&c, redir);
             }
             // wave10 GV2 end
+            // wave13 GKW begin: lx-proc followed a magic link: the call goes on from the
+            // object it names (or is answered from it)
+            if s == crate::ipc::protocol::LX_REDIR_MAGIC {
+                if x.id != svc::host_of(crate::ipc::protocol::LXS_PROC) {
+                    return EIO;
+                }
+                // (the lock-free path, interrupts off: the ordinary path makes the call again)
+                if !x86_64::instructions::interrupts::are_enabled() {
+                    magic::done(c.tid);
+                    return magic::SLOW;
+                }
+                let kpath = match (&copies, magic::path_arg(c.nr)) {
+                    (copy::Src::Kernel(b), Some(pi)) => magic::kernel_path(b, pi),
+                    _ => None,
+                };
+                let f = magic::follow(&c, redir, kpath);
+                return magic_on(f, me, my_idx, nobkl, c.tid);
+            }
+            // vfs-server's walk went through symbolic links into another service's tree: the
+            // call goes there with the rest of the path the kernel keeps for it
+            if s == crate::ipc::protocol::LX_REDIR_TEXT {
+                if x.id != svc::host_of(crate::ipc::protocol::LXS_VFS) {
+                    return EIO;
+                }
+                return magic_on(magic::retext(&c, redir), me, my_idx, nobkl, c.tid);
+            }
+            // wave13 GKW end
             // wave7 G7-2: service 0: the kernel's own code answers the call
             if s == 0 {
                 // wave10 G8-1: a tracing call's verdict rides on lx-proc's redirect (its key,
@@ -1446,6 +1487,27 @@ fn call_with(x: &'static Host, me: u64, my_idx: usize, mut c: LxCall, nobkl: boo
         // wave6 G21 end
     }
 }
+
+// wave13 GKW begin
+/// Makes the call a magic link or a symlink text redirect turned into (`magic::Follow`).
+fn magic_on(f: magic::Follow, me: u64, my_idx: usize, nobkl: bool, tid: u64) -> i64 {
+    match f {
+        magic::Follow::Answer(v) => v,
+        magic::Follow::To(s, c2, kb) => {
+            let Some(nx) = svc::host(redirect_host(s)).filter(|h| host_usable(h)) else { return EIO };
+            REDIRECTS.fetch_add(1, Ordering::Relaxed);
+            let r = call_with_src(nx, me, my_idx, c2, copy::Src::Kernel(&kb), nobkl);
+            magic::done(tid);
+            // (the services never send such a call back to the kernel)
+            if r == fileh::LX_TO_KERNEL {
+                EIO
+            } else {
+                r
+            }
+        }
+    }
+}
+// wave13 GKW end
 
 // wave6 G21 begin
 /// What a caller does with host `x`'s answer `r` to call `c` (made since install count
@@ -3094,6 +3156,12 @@ fn window_text(s: SvcId, msg: crate::ipc::Message, prep: impl FnOnce(&mut [u8]))
 /// `/proc/net/tcp`, `tcp6`, `udp` or `udp6` (Group 12): from the network service, whose
 /// sockets they list, once Internet sockets moved; `None` while they are the kernel's.
 pub fn proc_net_text(file: &str) -> Option<alloc::string::String> {
+    proc_net_text_in(file, crate::compat::linux::ns::net_id())
+}
+
+/// [`proc_net_text`] for network namespace `ns` (wave13 GKW: lx-proc's reader's, through
+/// `LX_INFO_PROCX`).
+pub fn proc_net_text_in(file: &str, ns: u64) -> Option<alloc::string::String> {
     use crate::ipc::protocol::MSG_LX_PROC_NET;
     let code = match file {
         "tcp" => 0,
@@ -3106,7 +3174,6 @@ pub fn proc_net_text(file: &str) -> Option<alloc::string::String> {
         return None;
     }
     // wave13 GFX: the reader's network namespace (its stack's sockets)
-    let ns = crate::compat::linux::ns::net_id();
     window_text(LXS_NET, crate::ipc::Message::with_args(MSG_LX_PROC_NET, [code, ns, 0, 0]), |_| {})
 }
 

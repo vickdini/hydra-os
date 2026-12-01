@@ -212,7 +212,7 @@ fn classify_pid_files() {
     assert_eq!(p("123/limits"), f(Who::Pid(123), 0, PidFile::Limits));
     assert_eq!(p("123/task/124/environ"), Target::Missing);
     assert_eq!(p("123/task/124/limits"), Target::Missing);
-    assert_eq!(p("self/environ/"), Target::Kernel);
+    assert_eq!(p("self/environ/"), Target::NotDir); // (wave13 GKW: ENOTDIR here)
 }
 
 // ---------------------------------------------------------------- wave10 G7b-2
@@ -223,7 +223,7 @@ fn classify_process_directories() {
     assert_eq!(p("123"), Target::Dir(Dir::Pid(Who::Pid(123))));
     assert_eq!(p("123/"), Target::Dir(Dir::Pid(Who::Pid(123))));
     assert_eq!(p("self/"), Target::Dir(Dir::Pid(Who::Caller)));
-    assert_eq!(p("thread-self/"), Target::Kernel);
+    assert_eq!(p("thread-self/"), Target::Dir(Dir::Pid(Who::Caller))); // (wave13 GKW)
     assert_eq!(p("123/task"), Target::Dir(Dir::Task(Who::Pid(123))));
     assert_eq!(p("self/task/"), Target::Dir(Dir::Task(Who::Caller)));
     assert_eq!(p("123/task/124"), Target::Dir(Dir::Thread(Who::Pid(123), 124)));
@@ -246,7 +246,7 @@ fn classify_sysvipc_files() {
     // wave11 GP: the directory is lx-proc's; other names are not there
     assert_eq!(p("sysvipc"), Target::Dir(crate::pseudo::path::Dir::SysvIpc));
     assert_eq!(p("sysvipc/"), Target::Dir(crate::pseudo::path::Dir::SysvIpc));
-    assert_eq!(p("sysvipc/shm/"), Target::Kernel);
+    assert_eq!(p("sysvipc/shm/"), Target::NotDir); // (wave13 GKW)
     assert_eq!(p("sysvipc/other"), Target::Missing);
 }
 
@@ -281,7 +281,8 @@ fn identity_round_trips() {
     assert_eq!(path::of_ident([0, 0, 0, 0]), None);
     // codes that name nothing, and process files without a (valid) process
     // (wave11 GP: 9..=13 and 24..=32 are wave 11's files now)
-    for id in [[14, 0, 0, 0], [15, 0, 0, 0], [33, 1, 0, 0], [99, 1, 0, 0], [16, 0, 0, 1], [16, 1 << 31, 0, 1], [16, 5, 1 << 31, 1], [13, 9, 0, 0], [48, 0, 3, 1]] {
+    // (wave13 GKW: 14 and 15 are /proc/keys and max_user_namespaces now; 50..=61 net/)
+    for id in [[62, 0, 0, 0], [49, 0, 0, 0], [33, 1, 0, 0], [99, 1, 0, 0], [16, 0, 0, 1], [16, 1 << 31, 0, 1], [16, 5, 1 << 31, 1], [13, 16, 0, 0], [48, 0, 3, 1]] {
         assert_eq!(path::of_ident(id), None, "{:?}", id);
     }
 }
@@ -304,14 +305,26 @@ fn limits_text_matches_the_kernels_layout() {
 
 #[test]
 fn classify_sends_the_rest_to_the_kernel() {
-    // wave11 GP: what is still the kernel's: walks through magic links, `..`, `net/`,
-    // `keys`, `max_user_namespaces`, another process's memory, `thread-self/`
-    for t in [
-        "net/tcp", "net", "self/net/tcp", "keys", "sys/user/max_user_namespaces", "self/mem", "self/task/5/mem", "self/fd/3/x", "self/cwd/etc",
-        "self/root/.flatpak-info", "self/exe/x", "asound/card0/pcm0p/sub0/status", "self/../uptime", "../etc/passwd", "uptime/", "self/stat/", "thread-self/",
-    ] {
-        assert_eq!(p(t), Target::Kernel, "{:?}", t);
-    }
+    // wave13 GKW: nothing is the kernel's any more: the tables it relays, walks through magic
+    // links (the file service walks the rest from the link's object), memory, `..`
+    use crate::pseudo::path::{Dir as D2, File as F2, Link};
+    assert_eq!(p("net/tcp"), Target::File(F2::Net(0)));
+    assert_eq!(p("net"), Target::Dir(D2::Named(0)));
+    assert_eq!(p("self/net/tcp"), Target::File(F2::Net(0)));
+    assert_eq!(p("keys"), Target::File(F2::Keys));
+    assert_eq!(p("sys/user/max_user_namespaces"), Target::File(F2::MaxUserNs));
+    assert_eq!(p("self/mem"), Target::Mem(Who::Caller));
+    assert_eq!(p("self/task/5/mem"), Target::Mem(Who::Caller));
+    assert_eq!(p("self/fd/3/x"), Target::Through(Who::Caller, Link::Fd(3), 9));
+    assert_eq!(p("self/cwd/etc"), Target::Through(Who::Caller, Link::Cwd, 8));
+    assert_eq!(p("self/root/.flatpak-info"), Target::Through(Who::Caller, Link::Root, 9));
+    assert_eq!(p("self/exe/x"), Target::Through(Who::Caller, Link::Exe, 8));
+    assert!(matches!(p("asound/card0/pcm0p/sub0/status"), Target::File(F2::Asound(_))));
+    assert_eq!(p("self/../uptime"), Target::File(F2::Uptime));
+    assert_eq!(p("../etc/passwd"), Target::Kernel);
+    assert_eq!(p("uptime/"), Target::NotDir);
+    assert_eq!(p("self/stat/"), Target::NotDir);
+    assert_eq!(p("thread-self/"), Target::Dir(D2::Pid(Who::Caller)));
     // ... and what is not there at all (the kernel answered ENOENT for them too)
     for t in ["nothing", "sys/kernel/nothing", "pressure/cpu", "self/ctty", "self/.directory", "self/smaps", "12a/stat", "-1/stat", "12345678901/stat", "0/stat", "123/task/x/stat", "123/task/0/stat", "self/fdinfo/x", "self/ns/nothing"] {
         assert_eq!(p(t), Target::Missing, "{:?}", t);
@@ -336,11 +349,11 @@ fn classify_wave11_files_dirs_and_links() {
     assert_eq!(p("self/fd/3"), Target::Link(Who::Caller, Link::Fd(3)));
     assert_eq!(p("self/fd/0"), Target::Link(Who::Caller, Link::Fd(0)));
     assert_eq!(p("self/fd/03"), Target::Missing);
-    assert_eq!(p("self/fd/3/"), Target::Kernel);
+    assert_eq!(p("self/fd/3/"), Target::Through(Who::Caller, Link::Fd(3), 9)); // (wave13 GKW)
     assert_eq!(p("12/exe"), Target::Link(Who::Pid(12), Link::Exe));
     assert_eq!(p("12/cwd"), Target::Link(Who::Pid(12), Link::Cwd));
     assert_eq!(p("12/root"), Target::Link(Who::Pid(12), Link::Root));
-    assert_eq!(p("12/root/"), Target::Kernel);
+    assert_eq!(p("12/root/"), Target::Through(Who::Pid(12), Link::Root, 7)); // (wave13 GKW)
     assert_eq!(p("self/ns/mnt"), Target::Link(Who::Caller, Link::Ns(2)));
     assert_eq!(p("self/ns/pid_for_children"), Target::Link(Who::Caller, Link::Ns(5)));
     assert_eq!(p("self/fdinfo/7"), Target::File(File::FdInfo { who: Who::Caller, fd: 7 }));
@@ -402,7 +415,7 @@ fn wave11_identities_round_trip() {
         assert_eq!(path::of_ident(id), Some((f, 0)), "{:?}", f);
     }
     assert_eq!(path::ident(File::BootId, 1)[0], 0); // (one per boot: never made again)
-    assert_eq!(path::of_ident(path::ident(File::Asound(6), 0)), None);
+    assert_eq!(path::of_ident(path::ident(File::Asound(16), 0)), None); // (wave13 GKW: 16 sound files)
     let fi = File::FdInfo { who: Who::Pid(77), fd: 5 };
     assert_eq!(path::of_ident(path::ident(fi, 123)), Some((fi, 123)));
     for pf in [PidFile::Auxv, PidFile::Cgroup, PidFile::Mountinfo, PidFile::Mounts, PidFile::UidMap, PidFile::GidMap, PidFile::Setgroups, PidFile::OomScoreAdj, PidFile::OomScore] {
@@ -418,7 +431,7 @@ fn wave11_identities_round_trip() {
         assert_eq!(path::of_ident(id), None, "{:?}", d);
     }
     // directories of no process, thread 0, a static index past the end, file codes
-    for id in [[65, 0, 0, 1], [67, 5, 0, 1], [71, n as u64, 0, 0], [74, 0, 0, 0], [16, 5, 0, 1], [63, 0, 0, 0]] {
+    for id in [[65, 0, 0, 1], [67, 5, 0, 1], [71, n as u64, 0, 0], [74, 6, 0, 0], [75, 0, 0, 0], [16, 5, 0, 1], [63, 0, 0, 0]] {
         assert_eq!(path::dir_of_ident(id), None, "{:?}", id);
     }
     assert_eq!(path::dir_tail(Dir::Root), "");
@@ -530,7 +543,9 @@ fn classify_sys_and_other_mounts() {
 #[test]
 fn components_reject_dotdot() {
     assert_eq!(path::components(b"a/./b//c"), Some(alloc::vec!["a", "b", "c"]));
-    assert_eq!(path::components(b"a/../b"), None);
+    // (wave13 GKW: `..` is lexical inside /proc; above it `None`)
+    assert_eq!(path::components(b"a/../b"), Some(alloc::vec!["b"]));
+    assert_eq!(path::components(b"../b"), None);
     assert_eq!(path::components(b""), Some(Vec::new()));
 }
 
@@ -763,9 +778,9 @@ fn classify_rejects_big_ids_and_dot_endings() {
     assert_eq!(p("9999999999/stat"), Target::Missing);
     assert_eq!(p("1/task/4294967296/stat"), Target::Missing);
     // `/.` at the end: must be a directory (ENOTDIR for a file, the kernel's rules)
-    assert_eq!(p("version/."), Target::Kernel);
+    assert_eq!(p("version/."), Target::NotDir); // (wave13 GKW)
     assert_eq!(p("self/."), Target::Dir(crate::pseudo::path::Dir::Pid(Who::Caller))); // (wave10 G7b-2: a directory)
-    assert_eq!(p("self/stat/."), Target::Kernel);
+    assert_eq!(p("self/stat/."), Target::NotDir); // (wave13 GKW)
     assert_eq!(p("."), Target::Dir(crate::pseudo::path::Dir::Root)); // (wave11 GP: /proc itself)
     // `.` in the middle is fine
     assert_eq!(p("./self/./stat"), Target::File(File::Pid { who: Who::Caller, tid: 0, file: PidFile::Stat }));

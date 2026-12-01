@@ -323,20 +323,8 @@ pub(crate) fn proc_root() -> u64 {
 /// # Errors
 /// Returns negative Linux error code on lookup or permission failure.
 pub(crate) fn resolve(base: u64, path: &[u8], follow: bool) -> Result<u64, i64> {
-    // Relative to a directory opened through /proc/<pid>/root: in that process's root
-    if let Some(f) = super::mount::take_foreign() {
-        let base_mnt = super::mount::noted_base();
-        return super::mount::resolve_foreign(f, base, base_mnt, path, follow);
-    }
-    // /proc/<pid>/root[/...]: in another process's root and mount namespace (portals
-    // read a Flatpak client's /.flatpak-info this way)
-    if let Some((pid, rest)) = proc_root_path(path) {
-        super::extra::may_access(pid)?;
-        let f = super::mount::process_root(pid).ok_or(ENOENT)?;
-        let rel: &[u8] = if rest.is_empty() { b"." } else { rest };
-        return super::mount::resolve_foreign(f, 0, 0, rel, follow);
-    }
-    super::mount::clear_foreign();
+    // (wave13 GKW: walks through /proc/<pid>/root and from a directory opened there are the
+    // file service's, in that process's namespace: `lx::magic`)
     if base != PSEUDO_DIR_BASE && proc_root() != EMPTY_ROOT {
         // A mount namespace of its own: through its mount table
         if let Some(r) = super::mount::resolve(base, path, follow) {
@@ -373,30 +361,6 @@ fn may_search(dirs: &[u64]) -> Result<(), i64> {
         }
     }
     Ok(())
-}
-
-/// `(pid, rest)` of an absolute path `/proc/<pid>/root[/rest]` naming another process's
-/// root (not the caller's own, which is just its root).
-fn proc_root_path(path: &[u8]) -> Option<(u64, &[u8])> {
-    let p = path.strip_prefix(b"/proc/")?;
-    let slash = p.iter().position(|&b| b == b'/')?;
-    let (who, after) = (&p[..slash], &p[slash + 1..]);
-    if who.is_empty() || !who.iter().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let rest = after.strip_prefix(b"root")?;
-    if !(rest.is_empty() || rest[0] == b'/') {
-        return None;
-    }
-    let pid = super::ns::pid_from_caller(core::str::from_utf8(who).ok()?.parse().ok()?);
-    if pid == super::proc::current_ids().1 {
-        return None;
-    }
-    let mut rest = rest;
-    while rest.first() == Some(&b'/') {
-        rest = &rest[1..];
-    }
-    Some((pid, rest))
 }
 
 /// Creates the socket node `bind` makes for a path name (mode 0777 minus the umask);
@@ -471,17 +435,6 @@ pub(crate) fn lookup_path(path_ptr: u64, follow: bool) -> Result<(u64, bool), i6
     Ok((ino, ZfsClient::getattr(ino)?.is_dir()))
 }
 
-/// True if `path` names an existing file.
-///
-/// # Arguments
-/// * `path` - Path byte slice to test.
-///
-/// # Returns
-/// `true` if file exists, `false` otherwise.
-pub(crate) fn path_exists(path: &[u8]) -> bool {
-    base_dir(AT_FDCWD, path).and_then(|(base, _)| resolve(base, path, true)).is_ok()
-}
-
 /// Resolves the parent directory and final component name of a path.
 ///
 /// # Arguments
@@ -552,27 +505,11 @@ pub(crate) fn base_dir(dirfd: i64, path: &[u8]) -> Result<(u64, String), i64> {
         Some(f) => {
             let f = f.lock();
             super::mount::note_base(f.mnt);
-            if let Some(fr) = f.foreign {
-                if path.first() != Some(&b'/') {
-                    super::mount::note_foreign(fr);
-                }
-            }
             Ok((f.ino, f.path.clone()))
         }
-        None => {
-            // A /proc directory (Chromium walks /proc/self/fd through one)
-            let pseudo_dir = crate::task::with_current_fds_mut(|fds| match fds.get(dirfd as usize) {
-                Some(FileDescriptor::File { path, .. }) if super::fs::is_proc_dir(path) => Some(path.clone()),
-                // wave11 GP: a `/proc` directory lx-proc listed (a snapshot): the calls lx-proc
-                // hands back (links followed, `..`, `net/`, writes) walk from its path
-                Some(FileDescriptor::Device(d)) => d.proc_ident().filter(|(_, mode, _)| mode & 0o170000 == 0o040000).map(|(_, _, name)| name),
-                _ => None,
-            });
-            match pseudo_dir {
-                Some(path) => Ok((PSEUDO_DIR_BASE, path)),
-                None => Err(if fd_exists(dirfd as i32) { ENOTDIR } else { EBADF }),
-            }
-        }
+        // (wave13 GKW: walks from a /proc directory, or from one opened through another
+        // process's root, are lx-proc's and the file service's: none reaches here)
+        None => Err(if fd_exists(dirfd as i32) { ENOTDIR } else { EBADF }),
     }
 }
 
@@ -841,7 +778,7 @@ pub fn stat_bytes(st: &super::types::LinuxStat) -> &[u8] {
     unsafe { core::slice::from_raw_parts(st as *const _ as *const u8, core::mem::size_of::<super::types::LinuxStat>()) }
 }
 
-fn write_stat(ptr: u64, st: &super::types::LinuxStat) -> i64 {
+pub(crate) fn write_stat(ptr: u64, st: &super::types::LinuxStat) -> i64 {
     let bytes = unsafe {
         core::slice::from_raw_parts(st as *const _ as *const u8, core::mem::size_of::<super::types::LinuxStat>())
     };
@@ -859,7 +796,7 @@ fn write_stat(ptr: u64, st: &super::types::LinuxStat) -> i64 {
 ///
 /// # Returns
 /// `0` on success, or a negative Linux error code on failure.
-fn write_statx(ptr: u64, st: &super::types::LinuxStat) -> i64 {
+pub(crate) fn write_statx(ptr: u64, st: &super::types::LinuxStat) -> i64 {
     let mut b = [0u8; 256];
     let put32 = |b: &mut [u8; 256], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
     let put64 = |b: &mut [u8; 256], off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
@@ -929,70 +866,14 @@ fn stat_at(dirfd: i64, path_ptr: u64, flags: u64) -> Result<super::types::LinuxS
     if is_console_path(&abs) {
         return Ok(console_stat());
     }
-    if gone_proc_pid(&abs) {
-        return Err(ENOENT);
-    }
-    if matches!(abs.trim_end_matches('/'), "/proc/self" | "/proc/thread-self") && flags & AT_SYMLINK_NOFOLLOW != 0 && !abs.ends_with('/') {
-        // Symbolic links to the caller's own /proc entries
-        let mut st = super::types::LinuxStat::default();
-        st.st_mode = 0o120777;
-        st.st_nlink = 1;
-        return Ok(st);
-    }
+    // (wave13 GKW: /proc and its magic links are lx-proc's: only the files served by name
+    // that stay the kernel's, the cgroup files, are stat'ed here)
     if is_pseudo(&abs) {
         return Ok(pseudo_stat(&abs));
     }
-    if let Some(fd) = own_fd_number(&abs) {
-        // /proc/self/fd/N: a link to the open file, which stat follows
-        if flags & AT_SYMLINK_NOFOLLOW == 0 {
-            if let Some(st) = fstat_fd(fd) {
-                return st;
-            }
-        }
-        let mut st = super::types::LinuxStat::default();
-        st.st_mode = if flags & AT_SYMLINK_NOFOLLOW != 0 { 0o120700 } else { 0o010600 };
-        st.st_nlink = 1;
-        return Ok(st);
-    }
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-    let ino = match resolve(base, &path, follow) {
-        Err(ENOENT) if follow => match pseudo_via_link(&abs) {
-            Some(p) => return Ok(pseudo_stat(&p)),
-            None => return Err(ENOENT),
-        },
-        r => r?,
-    };
+    let ino = resolve(base, &path, follow)?;
     Ok(fill_stat(&ZfsClient::getattr(ino)?))
-}
-
-/// Where a path leads through symbolic links in the pool when that is a file Hydra serves by
-/// name (`/etc/mtab` -> `../proc/self/mounts`): the file server cannot follow them there.
-fn pseudo_via_link(abs: &str) -> Option<String> {
-    let mut cur = normalize_path(abs);
-    for _ in 0..8 {
-        let comps: Vec<String> = cur.split('/').filter(|c| !c.is_empty()).map(String::from).collect();
-        let mut prefix = String::new();
-        let mut next = None;
-        for (i, c) in comps.iter().enumerate() {
-            prefix.push('/');
-            prefix.push_str(c);
-            let ino = resolve(0, prefix.as_bytes(), false).ok()?;
-            if ZfsClient::getattr(ino).ok()?.mode & S_IFMT != S_IFLNK {
-                continue;
-            }
-            let target = String::from_utf8_lossy(&ZfsClient::readlink(ino).ok()?).into_owned();
-            let dir = prefix.rsplit_once('/').map_or("", |p| p.0);
-            let base = if target.starts_with('/') { target } else { alloc::format!("{}/{}", dir, target) };
-            let rest = comps[i + 1..].join("/");
-            next = Some(normalize_path(&if rest.is_empty() { base } else { alloc::format!("{}/{}", base, rest) }));
-            break;
-        }
-        cur = next?;
-        if is_pseudo(&cur) {
-            return Some(cur);
-        }
-    }
-    None
 }
 
 /// Stat of an open descriptor, or `None` if the descriptor is not a file this layer owns.
@@ -1128,53 +1009,9 @@ pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize
     if let Some(desc) = open_pty_path(&abs, flags)? {
         return install(desc, flags);
     }
-    // /proc/<pid>/mem: the process's memory (debuggers)
-    if let Some(pid) = proc_mem_target(&abs) {
-        let dev = super::ptrace::open_proc_mem(pid, acc != O_WRONLY, acc != O_RDONLY)?;
-        return install(FileDescriptor::Device(dev), flags);
-    }
-    // Opening /proc/self/fd/N, /proc/<own-pid>/fd/N or /dev/fd/N (Linux magic link re-open;
-    // shells pass pipes as /dev/fd/N for process substitution)
-    let fd_path = abs.strip_prefix("/dev/fd/").map(|n| ("self", n)).or_else(|| abs.strip_prefix("/proc/")?.split_once("/fd/"));
-    if let Some((who, fd_str)) = fd_path {
-        let (_, pid) = super::proc::current_ids();
-        if who == "self" || who.parse::<u64>().ok() == Some(pid) {
-            if let Ok(target_fd) = fd_str.parse::<usize>() {
-                let desc = crate::task::with_current_fds_mut(|fds| fds.get(target_fd).cloned());
-                if let Some(desc) = desc {
-                    match desc {
-                        FileDescriptor::MemFd { memfd: m, .. } => {
-                            return install(FileDescriptor::MemFd { memfd: m, flags }, flags);
-                        }
-                        // A pipe opens as a new end of the same pipe, of the access asked for
-                        FileDescriptor::PipeRead(p) | FileDescriptor::PipeWrite(p) if acc == O_RDONLY => {
-                            p.lock().add_reader();
-                            return install(FileDescriptor::PipeRead(p), flags);
-                        }
-                        FileDescriptor::PipeRead(p) | FileDescriptor::PipeWrite(p) if acc == O_WRONLY => {
-                            p.lock().add_writer();
-                            return install(FileDescriptor::PipeWrite(p), flags);
-                        }
-                        // Group 13: a pipe of linux-server: the server makes the new end
-                        FileDescriptor::Device(d)
-                            if (acc == O_RDONLY || acc == O_WRONLY)
-                                && matches!(d.as_server().map(|o| o.kind()), Some(crate::ipc::protocol::LX_OBJ_KIND_PIPE_R | crate::ipc::protocol::LX_OBJ_KIND_PIPE_W)) =>
-                        {
-                            let r = crate::lx::call_obj(crate::ipc::protocol::LX_KCALL_REOPEN, [target_fd as u64, flags as u64, 0, 0, 0, 0], &d);
-                            return if r < 0 { Err(r) } else { Ok(r as usize) };
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-    if let Some(target) = fd_link(&abs).or_else(|| super::fs::proc_link(&abs)) {
-        // Magic links (/proc/self/exe, /proc/self/fd/N) open what they point at
-        if target.starts_with('/') && target != abs {
-            return open_path(AT_FDCWD, target.as_bytes(), flags, mode);
-        }
-    }
+    // (wave13 GKW: `/proc/<pid>/mem`, `/proc/self/fd/N`, `/dev/fd/N` and the other magic
+    // links are lx-proc's, the objects they name opened by `lx::magic`: no /proc path
+    // reaches this open)
     if abs == "/dev/tty" || is_console_path(&abs) {
         let fd = install(FileDescriptor::ConsoleOut, flags)?;
         if raw != abs {
@@ -1182,17 +1019,6 @@ pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize
             CONSOLE_SHOWN.lock().insert((super::proc::current_ids().1, fd), raw);
         }
         return Ok(fd);
-    }
-    // Per-process /proc files are captured now: generating them takes the scheduler and
-    // descriptor table locks, which reads run under
-    if let Some(super::fs::PseudoFile::ProcPidFile(rest)) = super::fs::match_pseudo_path(&abs) {
-        let text = super::fs::proc_pid_file_text(&rest).ok_or(ENOENT)?;
-        let snapshot = super::memfd::MemFd::new(&abs);
-        snapshot.lock().write_at(0, &text);
-        return install(FileDescriptor::MemFd { memfd: snapshot, flags: 0 }, flags);
-    }
-    if gone_proc_pid(&abs) {
-        return Err(ENOENT);
     }
     if is_pseudo(&abs) {
         // Only root moves processes between control groups (cgroup.procs is root's, 0644)
@@ -1255,13 +1081,7 @@ pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize
             Err(e) => return Err(e),
         }
     } else {
-        match resolve(base, path, follow) {
-            Err(ENOENT) if follow => match pseudo_via_link(&abs) {
-                Some(p) => return open_path(AT_FDCWD, p.as_bytes(), flags, mode),
-                None => return Err(ENOENT),
-            },
-            r => r?,
-        }
+        resolve(base, path, follow)?
     };
 
     let attr = ZfsClient::getattr(ino)?;
@@ -1363,7 +1183,6 @@ pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize
     }
     let file = OpenFile::new(ino, keep, raw);
     file.lock().mnt = super::mount::last_mount();
-    file.lock().foreign = super::mount::last_foreign();
     file.lock().no_truncate = no_truncate;
     file.lock().fan_dir = fan_dir;
     file.lock().is_dir = ftype == S_IFDIR;
@@ -1430,20 +1249,6 @@ pub fn open_device(rdev: u64, block: bool, flags: u32, shown: &str) -> Result<us
     )
 }
 // wave10 GV2 end
-
-/// The process whose memory `/proc/<pid>/mem` or `/proc/<pid>/task/<tid>/mem` (or `self`,
-/// `thread-self`) names.
-fn proc_mem_target(abs: &str) -> Option<u64> {
-    let (who, file) = abs.strip_prefix("/proc/")?.split_once('/')?;
-    let per_thread = file.strip_prefix("task/").and_then(|r| r.split_once('/')).is_some_and(|(t, f)| f == "mem" && t.bytes().all(|b| b.is_ascii_digit()));
-    if file != "mem" && !per_thread {
-        return None;
-    }
-    match who {
-        "self" | "thread-self" => Some(super::proc::current_ids().1),
-        n => Some(super::ns::pid_from_caller(n.parse().ok()?)),
-    }
-}
 
 /// Extended attribute call of kind `k` (0 set, 1 get, 2 list, 3 remove) on inode `ino`,
 /// with Linux's namespace rules:
@@ -1757,7 +1562,7 @@ pub(crate) fn landlock_path(dirfd: i64, path_ptr: u64, want: u64) -> u64 {
 ///
 /// # Errors
 /// Returns `-EMFILE` if descriptor table is full.
-fn install(desc: FileDescriptor, flags: u32) -> Result<usize, i64> {
+pub(crate) fn install(desc: FileDescriptor, flags: u32) -> Result<usize, i64> {
     crate::task::with_current_fds_mut(|fds| {
         let fd = fds.alloc_fd(desc).map_err(|_| EMFILE)?;
         fds.set_cloexec(fd, flags & O_CLOEXEC != 0);
@@ -1793,16 +1598,7 @@ fn getdents64(fd: i32, buf: u64, count: usize) -> i64 {
         };
     }
     // wave11 GP end
-    if let Some((path, cursor)) = crate::task::with_current_fds_mut(|fds| {
-        match fds.get(fd as usize) {
-            Some(FileDescriptor::File { path, cursor, .. }) => Some((path.clone(), cursor.get())),
-            _ => None,
-        }
-    }) {
-        if super::fs::is_proc_dir(&path) {
-            return getdents64_proc(&path, cursor, buf, count, fd);
-        }
-    }
+    // (wave13 GKW: /proc directories are lx-proc's snapshots, listed above)
     let file = match fd_vnode(fd) {
         Some(f) => f,
         None => return if fd_exists(fd) { ENOTDIR } else { EBADF },
@@ -1829,13 +1625,6 @@ fn getdents64(fd: i32, buf: u64, count: usize) -> i64 {
             }
             Err(e) => e,
         };
-    }
-    // The /proc directory itself: its processes and files, not what is stored there
-    if file.lock().path.trim_end_matches('/').ends_with("/proc") || file.lock().path == "/proc" {
-        let is_proc = base_dir(AT_FDCWD, b"/proc").and_then(|(b, _)| resolve(b, b"/proc", true)).is_ok_and(|i| i == ino);
-        if is_proc {
-            return getdents64_proc_root(&file, cookie as usize, buf, count);
-        }
     }
     match ZfsClient::getattr(ino) {
         Ok(a) if a.is_dir() => {}
@@ -1874,161 +1663,6 @@ fn getdents64(fd: i32, buf: u64, count: usize) -> i64 {
         return e;
     }
     file.lock().offset = next;
-    out.len() as i64
-}
-
-/// `getdents64` of `/proc`: `self`, `thread-self`, the files and directories served
-/// there, and a directory for each process the caller can see. The directory offset is
-/// the entry index.
-fn getdents64_proc_root(file: &alloc::sync::Arc<spin::Mutex<crate::fs::fd::OpenFile>>, cursor: usize, buf: u64, count: usize) -> i64 {
-    let mut entries: Vec<(u64, String, u8)> = alloc::vec![(1, String::from("."), 4), (1, String::from(".."), 4)];
-    entries.push((2, String::from("self"), 10));
-    entries.push((3, String::from("thread-self"), 10));
-    const NAMES: [(&str, u8); 31] = [
-        ("cpuinfo", 8), ("meminfo", 8), ("stat", 8), ("uptime", 8), ("loadavg", 8), ("version", 8), ("filesystems", 8),
-        ("mounts", 10), ("swaps", 8), ("locks", 8), ("keys", 8), ("key-users", 8), ("cmdline", 8), ("devices", 8),
-        ("partitions", 8), ("modules", 8), ("interrupts", 8), ("kmsg", 8), ("vmstat", 8), ("zoneinfo", 8),
-        ("diskstats", 8), ("crypto", 8), ("misc", 8), ("consoles", 8), ("cgroups", 8), ("sys", 4), ("net", 4),
-        ("sysvipc", 4), ("pressure", 4), ("tty", 4), ("asound", 4),
-    ];
-    for (i, (name, kind)) in NAMES.iter().enumerate() {
-        let path = alloc::format!("/proc/{}", name);
-        let served = if *kind == 4 { super::fs::is_proc_dir(&path) || path_exists(path.as_bytes()) } else { served_by_name(&path) || path_exists(path.as_bytes()) };
-        if served || *name == "net" {
-            entries.push((10 + i as u64, String::from(*name), *kind));
-        }
-    }
-    for pid in super::proc::visible_pids() {
-        entries.push((0x1_0000_0000 + pid, alloc::format!("{}", pid), 4));
-    }
-    let mut out: Vec<u8> = Vec::with_capacity(count);
-    let mut next = cursor;
-    for (idx, (ino, name, dtype)) in entries.iter().enumerate().skip(cursor) {
-        let reclen = (19 + name.len() + 1 + 7) & !7;
-        if out.len() + reclen > count {
-            break;
-        }
-        let start = out.len();
-        out.extend_from_slice(&ino.to_le_bytes());
-        out.extend_from_slice(&((idx + 1) as i64).to_le_bytes());
-        out.extend_from_slice(&(reclen as u16).to_le_bytes());
-        out.push(*dtype);
-        out.extend_from_slice(name.as_bytes());
-        out.push(0);
-        out.resize(start + reclen, 0);
-        next = idx + 1;
-    }
-    if out.is_empty() {
-        return if cursor >= entries.len() { 0 } else { EINVAL };
-    }
-    if let Err(e) = copy_out(buf, &out) {
-        return e;
-    }
-    file.lock().offset = next as u64;
-    out.len() as i64
-}
-
-fn getdents64_proc(path: &str, cursor: usize, buf: u64, count: usize, fd: i32) -> i64 {
-    let clean = path.trim_end_matches('/');
-    let Some(rest) = clean.strip_prefix("/proc/") else { return ENOTDIR };
-    let (who, dir) = rest.split_once('/').unwrap_or((rest, ""));
-    let (_, my_pid) = super::proc::current_ids();
-    let target_pid = if who == "self" || who == "thread-self" {
-        my_pid
-    } else {
-        who.parse::<u64>().map(super::ns::pid_from_caller).unwrap_or(my_pid)
-    };
-
-    let mut entries: Vec<(u64, alloc::string::String, u8)> = Vec::new();
-    entries.push((1, alloc::string::String::from("."), 4));
-    entries.push((1, alloc::string::String::from(".."), 4));
-
-    if dir.is_empty() {
-        // /proc/<pid>: the entries Hydra provides (directories, then files and links)
-        for (i, (name, kind)) in [
-            ("fd", 4u8), ("task", 4), ("ns", 4), ("cmdline", 8), ("comm", 8), ("status", 8), ("stat", 8), ("statm", 8), ("cgroup", 8),
-            ("mountinfo", 8), ("mounts", 8), ("maps", 8), ("auxv", 8), ("uid_map", 8), ("gid_map", 8), ("setgroups", 8),
-            ("exe", 10), ("cwd", 10), ("root", 10),
-        ]
-        .iter()
-        .enumerate()
-        {
-            entries.push((300 + i as u64, alloc::string::String::from(*name), *kind));
-        }
-    } else if dir == "ns" {
-        for (i, kind) in ["cgroup", "ipc", "mnt", "net", "pid", "pid_for_children", "user", "uts"].iter().enumerate() {
-            entries.push((200 + i as u64, alloc::string::String::from(*kind), 10));
-        }
-    } else if dir == "task" {
-        for tid in super::proc::thread_ids_of(target_pid) {
-            entries.push((tid, alloc::format!("{}", tid), 4));
-        }
-    } else if dir == "fd" {
-        if target_pid == my_pid {
-            let open_fds = crate::task::with_current_fds_mut(|fds| {
-                let mut list = Vec::new();
-                for i in 0..1024 {
-                    if fds.get(i).is_some() {
-                        list.push(i);
-                    }
-                }
-                list
-            });
-            for fd_num in open_fds {
-                entries.push((fd_num as u64 + 100, alloc::format!("{}", fd_num), 10));
-            }
-        } else if super::extra::may_access(target_pid).is_ok() {
-            // Another process's descriptors (lsof, ps): its table, read without holding
-            // the scheduler
-            let fds = crate::task::SCHEDULER.lock().with_process(target_pid, |t| t.fds.clone());
-            if let Some(fds) = fds {
-                let table = fds.lock();
-                for i in 0..crate::fs::MAX_FDS {
-                    if table.get(i).is_some() {
-                        entries.push((i as u64 + 100, alloc::format!("{}", i), 10));
-                    }
-                }
-            }
-        }
-    }
-
-    if cursor >= entries.len() {
-        return 0;
-    }
-
-    let mut out: Vec<u8> = Vec::with_capacity(count);
-    let mut next_cursor = cursor;
-    for (idx, (ino, name, dtype)) in entries.iter().enumerate().skip(cursor) {
-        let reclen = (19 + name.len() + 1 + 7) & !7;
-        if out.len() + reclen > count {
-            break;
-        }
-        let start = out.len();
-        let cookie = (idx + 1) as i64;
-        out.extend_from_slice(&ino.to_le_bytes());
-        out.extend_from_slice(&cookie.to_le_bytes());
-        out.extend_from_slice(&(reclen as u16).to_le_bytes());
-        out.push(*dtype);
-        out.extend_from_slice(name.as_bytes());
-        out.push(0);
-        out.resize(start + reclen, 0);
-        next_cursor = idx + 1;
-    }
-
-    if out.is_empty() && next_cursor == cursor {
-        return EINVAL;
-    }
-
-    if let Err(e) = copy_out(buf, &out) {
-        return e;
-    }
-
-    crate::task::with_current_fds_mut(|fds| {
-        if let Some(FileDescriptor::File { cursor: c, .. }) = fds.get_mut(fd as usize) {
-            c.set(next_cursor);
-        }
-    });
-
     out.len() as i64
 }
 
@@ -2117,14 +1751,8 @@ fn access_at(dirfd: i64, path_ptr: u64, mode: u32, flags: u64) -> i64 {
             return Ok(());
         }
         let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-        // /proc/self/fd/N: the open file it links to (portals check an O_PATH descriptor's
-        // file this way)
-        let magic = if follow { magic_fd_target(&abs) } else { None };
-        let ino = match magic {
-            Some((ino, _, _)) => ino,
-            None if follow && own_fd_number(&abs).is_some() => return Ok(()),
-            None => resolve(base, &path, follow)?,
-        };
+        // (wave13 GKW: /proc/self/fd/N is lx-proc's)
+        let ino = resolve(base, &path, follow)?;
         if mode & 7 == 0 {
             return Ok(());
         }
@@ -2138,16 +1766,6 @@ fn access_at(dirfd: i64, path_ptr: u64, mode: u32, flags: u64) -> i64 {
         }
     })();
     r.err().unwrap_or(0)
-}
-
-/// Whether `abs` is `/proc/<pid>` for a process that does not exist (the path matcher
-/// accepts any number: it cannot take the process table's lock).
-fn gone_proc_pid(abs: &str) -> bool {
-    abs.trim_end_matches('/')
-        .strip_prefix("/proc/")
-        .and_then(|p| p.parse::<u64>().ok())
-        // Process 1 is always there on Linux (Hydra's kernel plays init)
-        .is_some_and(|pid| pid != 1 && !super::proc::process_exists(super::ns::pid_from_caller(pid)))
 }
 
 /// Normalizes an absolute path lexically (`.`, `..`, repeated `/`).
@@ -2274,25 +1892,7 @@ fn readlink_at(dirfd: i64, path_ptr: u64, buf: u64, size: usize) -> i64 {
         if super::mount::is_named_mountpoint(&join_path_raw(&base_path, &path)) {
             return Err(EINVAL); // a mount point shows the mounted object, not a link
         }
-        if let Some(target) = fd_link(&abs) {
-            let n = target.len().min(size);
-            copy_out(buf, &target.as_bytes()[..n])?;
-            return Ok(n as i64);
-        }
-        // Another process's root: shown as "/" (opening it goes into that root)
-        if proc_root_path(abs.as_bytes()).is_some_and(|(_, rest)| rest.is_empty()) {
-            let n = 1.min(size);
-            copy_out(buf, &b"/"[..n])?;
-            return Ok(n as i64);
-        }
-        if let Some(target) = super::fs::proc_link(&abs) {
-            let n = target.len().min(size);
-            copy_out(buf, &target.as_bytes()[..n])?;
-            return Ok(n as i64);
-        }
-        if gone_proc_pid(&abs) {
-            return Err(ENOENT);
-        }
+        // (wave13 GKW: the /proc links are lx-proc's)
         if served_by_name(&abs) || abs == "/proc" {
             return Err(EINVAL); // a /proc file or directory, a device: not a link
         }
@@ -2673,7 +2273,7 @@ fn tmpfs_statfs_out(ptr: u64, limit: u64, used: u64, files: u64) -> i64 {
 }
 // wave9 GM end
 
-fn statfs_out(ptr: u64, magic: i64) -> i64 {
+pub(crate) fn statfs_out(ptr: u64, magic: i64) -> i64 {
     let (total, free, objs) = match zfs(|s| Ok(s.statfs())) {
         Ok(v) => v,
         Err(e) => return e,
