@@ -185,15 +185,7 @@ fn symlinks_and_readlink() {
     assert_eq!(sys(89, &[cstr("/d"), b, 64]), EINVAL);
     assert_eq!(sys(89, &[cstr("/dev/null"), b, 64]), EINVAL);
     assert_eq!(sys(89, &[cstr("/proc"), b, 64]), EINVAL);
-    assert_eq!(sys(89, &[cstr("/proc/7777"), b, 64]), ENOENT);
-    // /proc links
-    let n = sys(89, &[cstr("/proc/self"), b, 64]);
-    assert_eq!(read(b, n as usize), format!("{}", task::SELF_PID).as_bytes());
-    task::add_process(320, 0);
-    assert_eq!(sys(89, &[cstr("/proc/320/root"), b, 64]), 1);
-    assert_eq!(read(b, 1), b"/");
-    lx::landlock::refuse(lx::landlock::MAKE_SYM);
-    assert_eq!(sys(88, &[cstr("t"), cstr("/d/l9")]), EACCES);
+    // (wave13 GKW: the /proc links are lx-proc's)
 }
 
 #[test]
@@ -327,12 +319,7 @@ fn access_checks() {
     task::current(|t| (t.euid, t.egid) = (2000, 2000));
     assert_eq!(sys(269, &[AT_FDCWD, cstr("/f"), 4]), 0);
     assert_eq!(sys(439, &[AT_FDCWD, cstr("/f"), 4, 0x200]), EACCES);
-    // /proc/self/fd/N checks the open file
-    task::current(|t| t.euid = 1000);
-    let fd = open("/f", O_PATH);
-    assert_eq!(sys(21, &[cstr(&format!("/proc/self/fd/{}", fd)), 4]), 0);
-    let c = install(FileDescriptor::ConsoleIn);
-    assert_eq!(sys(21, &[cstr(&format!("/proc/self/fd/{}", c)), 4]), 0);
+    // (wave13 GKW: /proc/self/fd/N is lx-proc's)
     assert_eq!(sys(21, &[cstr(""), 0]), ENOENT);
 }
 

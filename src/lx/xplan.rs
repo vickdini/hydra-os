@@ -19,6 +19,9 @@ pub struct ExecPlan {
     pub prefix: Vec<Vec<u8>>,
     /// The ELF interpreter linux-server looked up: `(path, ino)`, ino 0 = not found.
     pub interp: Option<(String, u64)>,
+    /// wave13 GKW: the flags of the mount vfs-server's walk found the program in
+    /// (`LX_VFS_EXEC_MF_*`; 0: not given).
+    pub mnt_flags: u32,
 }
 
 /// Decodes linux-server's plan (`execplan::encode_plan`, the `LxExecPlan` layout).
@@ -52,5 +55,6 @@ pub fn decode_plan(b: &[u8]) -> Option<ExecPlan> {
         }
     }
     let interp = (interp_len > 0).then(|| (String::from_utf8_lossy(&b[HEAD + real + pre_len..end]).into_owned(), interp_ino));
-    Some(ExecPlan { ino, shown, prefix, interp })
+    let mnt_flags = u32_at(36) as u32; // wave13 GKW
+    Some(ExecPlan { ino, shown, prefix, interp, mnt_flags })
 }

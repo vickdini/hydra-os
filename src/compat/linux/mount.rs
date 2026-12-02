@@ -199,69 +199,7 @@ fn table(id: u64) -> Option<Arc<Mutex<MountNs>>> {
     NAMESPACES.lock().get(&id).cloned()
 }
 
-/// Lookups in another process's root (`/proc/<pid>/root`): `(namespace, root, root
-/// mount)` for the current thread's next lookup, and whether its last lookup was one.
-static FOREIGN: Mutex<BTreeMap<u64, (u64, u64, usize)>> = Mutex::new(BTreeMap::new());
-static LAST_FOREIGN: Mutex<BTreeMap<u64, (u64, u64, usize)>> = Mutex::new(BTreeMap::new());
-
-/// The next lookup of this thread starts in another process's root and namespace.
-pub fn note_foreign(f: (u64, u64, usize)) {
-    FOREIGN.lock().insert(tid(), f);
-}
-
-/// The other process's root and namespace this thread's last lookup went through, if any.
-pub fn last_foreign() -> Option<(u64, u64, usize)> {
-    LAST_FOREIGN.lock().get(&tid()).copied()
-}
-
-/// The root directory of process `pid`, its mount and its mount namespace:
-/// `(namespace, root, root mount)` (namespace 0: the initial one).
-pub fn process_root(pid: u64) -> Option<(u64, u64, usize)> {
-    let ns = super::proc::PROCS.lock().get(&pid).filter(|p| !p.zombie).map(|p| p.ns.mnt)?;
-    let fds = crate::task::SCHEDULER.lock().with_process(pid, |t| t.fds.clone())?;
-    let (mut root, mut root_mnt) = {
-        let t = fds.lock();
-        (t.root_ino, t.root_mnt)
-    };
-    if ns != 0 {
-        let t = table(ns)?;
-        let t = t.lock();
-        if root == 0 {
-            root = t.get(t.root).map_or(0, |m| m.root);
-        }
-        if root_mnt == 0 {
-            root_mnt = t.root;
-        }
-    }
-    Some((ns, root, root_mnt))
-}
-
-/// Resolves `path` from `base` (on mount `base_mnt`) inside another process's root and
-/// mount namespace `f`.
-pub fn resolve_foreign(f: (u64, u64, usize), base: u64, base_mnt: usize, path: &[u8], follow: bool) -> Result<u64, i64> {
-    let (ns, root, root_mnt) = f;
-    LAST_FOREIGN.lock().insert(tid(), f);
-    if ns == 0 {
-        NOTES.lock().insert(tid(), (0, 0, 0));
-        return ZfsClient::resolve_in(root, base, path, follow);
-    }
-    let list = table(ns).ok_or(-2i64)?.lock().server_list();
-    let base = if base == 0 { root } else { base };
-    let base_mnt = if base_mnt == 0 { root_mnt } else { base_mnt };
-    let (ino, mnt) = crate::fs::zfs::with_server(|s| s.resolve_mnt(root, root_mnt, base, base_mnt, path, follow, &list))?;
-    NOTES.lock().insert(tid(), (0, mnt, ns));
-    Ok(ino)
-}
-
-/// A lookup in this thread's own root and namespace follows: no longer through another's.
-pub fn clear_foreign() {
-    LAST_FOREIGN.lock().remove(&tid());
-}
-
-/// Takes the other process's root a pending lookup starts in (see [`note_foreign`]).
-pub fn take_foreign() -> Option<(u64, u64, usize)> {
-    FOREIGN.lock().remove(&tid())
-}
+// (wave13 GKW: lookups in another process's root are the file service's: `lx::magic`)
 
 /// The base mount noted for this thread's next lookup.
 pub fn noted_base() -> usize {
@@ -282,8 +220,6 @@ pub fn last_mount() -> usize {
 /// Forgets a thread's notes (it exited).
 pub fn forget_thread(tid: u64) {
     NOTES.lock().remove(&tid);
-    FOREIGN.lock().remove(&tid);
-    LAST_FOREIGN.lock().remove(&tid);
 }
 
 /// Resolves `path` from `base` through the caller's mount table, if it has one.
@@ -1499,10 +1435,40 @@ fn open_tree(dirfd: u64, path: u64, flags: u64) -> i64 {
     }
     if flags & OPEN_TREE_CLONE == 0 {
         // A plain O_PATH descriptor on the path
-        let target = if p.is_empty() { alloc::format!("/proc/self/fd/{}", dirfd as i32).into_bytes() } else { p };
-        let dirfd = if target.first() == Some(&b'/') { -100 } else { dirfd as i32 as i64 };
         let fl = 0o10000000 | (flags & O_CLOEXEC) as u32 | if flags & AT_SYMLINK_NOFOLLOW != 0 { 0o400000 } else { 0 };
-        return super::vfs::open_path(dirfd, &target, fl, 0).map_or_else(|e| e, |fd| fd as i64);
+        // (wave13 GKW: an empty path: the descriptor's own object, a new O_PATH descriptor of it;
+        // the kernel no longer re-opens /proc/self/fd/N by path)
+        if p.is_empty() {
+            let f = crate::task::with_current_fds_mut(|t| match t.get(dirfd as i32 as usize) {
+                Some(crate::fs::FileDescriptor::Vnode(f)) if dirfd as i32 >= 0 => Ok(f.clone()),
+                Some(_) => Err(-22i64),
+                None => Err(-9),
+            });
+            let f = match f {
+                Ok(f) => f,
+                Err(e) => return e,
+            };
+            let (ino, path, mnt, is_dir, foreign) = {
+                let g = f.lock();
+                (g.ino, g.path.clone(), g.mnt, g.is_dir, g.foreign)
+            };
+            let file = crate::fs::fd::OpenFile::new(ino, 0o10000000, path);
+            {
+                let mut g = file.lock();
+                g.mnt = mnt;
+                g.is_dir = is_dir;
+                g.foreign = foreign;
+            }
+            return crate::task::with_current_fds_mut(|t| match t.alloc_fd(crate::fs::FileDescriptor::Vnode(file)) {
+                Ok(fd) => {
+                    t.set_cloexec(fd, flags & O_CLOEXEC != 0);
+                    fd as i64
+                }
+                Err(_) => -24, // EMFILE
+            });
+        }
+        let dirfd = if p.first() == Some(&b'/') { -100 } else { dirfd as i32 as i64 };
+        return super::vfs::open_path(dirfd, &p, fl, 0).map_or_else(|e| e, |fd| fd as i64);
     }
     if let Err(e) = admin_ns() {
         return e;
@@ -2043,6 +2009,10 @@ fn vfs_mount(m: &Mount) -> Option<VfsMount> {
         Kind::Named if located && m.serves.as_deref() == Some("/proc") => crate::ipc::protocol::LX_MNT_PROC,
         Kind::Named if located && m.serves.as_deref() == Some("/dev/pts") => crate::ipc::protocol::LX_MNT_DEVPTS,
         // wave11 GF end
+        // wave13 GKW: a bind of a directory below a proc mount onto itself or elsewhere below
+        // one (bubblewrap's /proc/sys made read-only): lx-proc serves that whole tree, the walk
+        // never meets it
+        Kind::Named if !located && m.serves.as_deref().is_some_and(|s| s.starts_with("/proc/")) => VFS_HOLE,
         Kind::Named if named_elsewhere(m) => {
             // (a mount point the kernel could not locate: only its path names it)
             if !located {

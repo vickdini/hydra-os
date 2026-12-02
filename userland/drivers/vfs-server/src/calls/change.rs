@@ -24,6 +24,8 @@ use crate::walk::{self, Backend, ParentWalked};
 use crate::zfs;
 
 const EPERM: i64 = -1;
+/// wave13 GKW: `EXDEV`.
+const EXDEV_KW: i64 = -18;
 const EEXIST: i64 = -17;
 const ENOTDIR: i64 = -20;
 const EINVAL: i64 = -22;
@@ -52,7 +54,8 @@ pub fn tell_kernel(ino: u64, what: u64, size: u64) {
 fn target(cx: &Cx, who: &Ctx, ptr: u64, follow: bool, empty_ok: bool) -> Result<(Node, Attr), i64> {
     let c = &cx.c;
     let path = if ptr == 0 { alloc::vec::Vec::new() } else { cx.user_cstr(ptr)? };
-    if path.is_empty() {
+    // (wave13 GKW: a call that followed a magic link: the empty path is the link's object)
+    if path.is_empty() && !ctxt::magic(c) {
         if !empty_ok {
             return Err(rules::ENOENT);
         }
@@ -337,7 +340,8 @@ pub(super) fn parent(c: &LxCall, who: &Ctx, path: &[u8], create: bool) -> Result
     let start = ctxt::start(c, path)?;
     let p = match walk::walk_parent(&ctxt::walker(c)?, who, start, path)? {
         ParentWalked::Found(p) => p,
-        ParentWalked::Redirect(_) => return Err(KERNEL),
+        // (wave13 GKW: under /proc: lx-proc's)
+        ParentWalked::Redirect(r) => return Err(super::pseudo_redirect(c, &r)),
     };
     parent_checks(c, who, p, path, create)
 }
@@ -581,7 +585,7 @@ pub fn unlink(cx: &Cx) -> Result<i64, i64> {
     if !rmdir && super::served::is_efivars_dir(&ctxt::walker(c)?, &who, p.dir) {
         if let Some(tail) = super::served::efivars_tail(&path) {
             let r = crate::walk::Redirect { svc: crate::proto::LXS_LINUX, obj: crate::proto::LX_VFS_PSEUDO_SYS, tail: Some(tail), text: alloc::vec::Vec::new() };
-            return Err(super::pseudo_redirect(&r));
+            return Err(super::pseudo_redirect(c, &r));
         }
         return Err(KERNEL);
     }
@@ -663,11 +667,13 @@ pub fn rename(cx: &Cx) -> Result<i64, i64> {
     c2.at_mnt = c.at2_mnt;
     let src = match walk::walk_parent(&ctxt::walker(c)?, &who, ctxt::start(c, &op)?, &op)? {
         ParentWalked::Found(p) => p,
-        ParentWalked::Redirect(_) => return Err(KERNEL),
+        // (wave13 GKW: a name another service serves: not renamed across, as Linux)
+        ParentWalked::Redirect(_) => return Err(EXDEV_KW),
     };
     let dst = match walk::walk_parent(&ctxt::walker(c)?, &who, ctxt::start(&c2, &np)?, &np)? {
         ParentWalked::Found(p) => p,
-        ParentWalked::Redirect(_) => return Err(KERNEL),
+        // (wave13 GKW: a name another service serves: not renamed across, as Linux)
+        ParentWalked::Redirect(_) => return Err(EXDEV_KW),
     };
     // wave7 G7-7: a mount point: the kernel's (wave10 GV1: across mounts EXDEV, a read-only
     // one EROFS, here)

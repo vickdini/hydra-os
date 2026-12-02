@@ -537,6 +537,20 @@ int main(int argc, char **argv)
     } else {
         check("fxnetns: no DIR/fxnetns.elf (add fxnetns to the suite's EXTRA_TESTS)", 0, -1, "");
     }
+    /* wave13 GKW: /proc magic links and the paths the kernel's walk answered until wave 13
+     * (tests/linux/kwproc.c, a Linux program run here: the suite's loop line is full) */
+    snprintf(path, sizeof path, "%s/kwproc.elf", dir);
+    if (access(path, X_OK) == 0 || chmod(path, 0755) == 0) {
+        char cmd[600];
+        snprintf(cmd, sizeof cmd, "cd /tmp && timeout 180 %s 2>&1 | grep -a -E 'FAIL|KWPROC-DONE'", path);
+        FILE *p = popen(cmd, "r");
+        size_t n = p ? fread(out, 1, sizeof out - 1, p) : 0;
+        out[n] = 0;
+        st = p ? pclose(p) : -1;
+        check("kwproc (magic links followed by lx-proc, /proc walks across namespaces, denied links, bwrap)", strstr(out, "KWPROC-DONE fails=0") != NULL, st, out);
+    } else {
+        check("kwproc: no DIR/kwproc.elf (add kwproc to the suite's EXTRA_TESTS)", 0, -1, "");
+    }
     /* (review) a jailed root cannot reach outside: a static Linux program in a FreeBSD jail
      * (tests/linux/fxescape_test.c) tries open_by_handle_at on the host's root, chroot,
      * ptrace, process_vm_readv, pidfd_getfd, kill, setpriority, sched_getparam, prlimit on

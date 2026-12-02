@@ -8,7 +8,7 @@ use hydra_rt::svcrt::Cx;
 use hydra_rt::sys;
 
 use super::ctxt;
-use super::rules::{self, KERNEL};
+use super::rules;
 use crate::perm::MAY_EXEC;
 use crate::proto::{LxFhDesc, LX_FH_CHDIR};
 use crate::walk::{self, Walked};
@@ -25,8 +25,8 @@ pub fn chdir(cx: &Cx) -> Result<i64, i64> {
     let start = k.start(c, &path)?;
     let (n, attr, track) = match walk::walk_track(&k.w, &k.who, start, &path, 0)? {
         (Walked::Found { node, attr }, t) => (node, attr, t),
-        // (a directory another service serves, `/proc`: the kernel's)
-        (Walked::Redirect(_), _) => return Err(KERNEL),
+        // (wave13 GKW: a directory another service serves, `/proc`: its)
+        (Walked::Redirect(r), _) => return Err(super::pseudo_redirect(c, &r)),
     };
     enter(cx, &k.who, n, &attr, &path, &track.text(), AT_FDCWD)
 }

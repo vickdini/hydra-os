@@ -124,7 +124,7 @@ fn a_successful_exec_replaces_the_image() {
         "personality::set_current(Linux)",
         "wrmsr(0xc0000100,0x0)",
         "load_cr3(",
-        "note_loaded_cr3(",
+        "note_loaded_cr3(",
         "lx::note(",
         "perf::on_exec(1100,)",
         "admin::note_exec(1100,)",
@@ -347,7 +347,7 @@ fn proc_self_exe_and_resolved_paths() {
 // ---------------------------------------------------------------- wave7 G7-5
 
 fn plan(ino: u64, shown: &str, prefix: &[&str], interp: Option<(&str, u64)>) -> crate::lx::xexec::ExecPlan {
-    crate::lx::xexec::ExecPlan { ino, shown: shown.into(), prefix: prefix.iter().map(|s| s.as_bytes().to_vec()).collect(), interp: interp.map(|(p, i)| (p.to_string(), i)) }
+    crate::lx::xexec::ExecPlan { ino, shown: shown.into(), prefix: prefix.iter().map(|s| s.as_bytes().to_vec()).collect(), interp: interp.map(|(p, i)| (p.to_string(), i)), mnt_flags: 1 }
 }
 
 #[test]

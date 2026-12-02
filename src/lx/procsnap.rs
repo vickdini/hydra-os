@@ -217,6 +217,31 @@ pub mod glue {
         nonblock: AtomicBool,
         /// The open's access mode (`O_ACCMODE`).
         acc: u32,
+        /// wave13 GKW: the kernel's mechanism its writes go to (`LX_PSNAP_W_*`; 0: none).
+        wkind: u32,
+    }
+
+    impl ProcSnap {
+        /// wave13 GKW: a write the kernel's mechanism takes (the namespace maps,
+        /// `oom_score_adj`, `max_user_namespaces`): in the writer's context, which the
+        /// mechanism checks, for the process the snapshot names (as its opener named it).
+        fn mech_write(&self, data: &[u8]) -> i64 {
+            use crate::ipc::protocol::{LX_PSNAP_W_GIDMAP, LX_PSNAP_W_MAXUSERNS, LX_PSNAP_W_OOMADJ, LX_PSNAP_W_SETGROUPS, LX_PSNAP_W_UIDMAP};
+            let pid = crate::lx::info::resolve_pid(self.ident[1], self.opener.tgid, self.opener.init);
+            // (review: the process the file was opened for, not another under its ID)
+            let start = crate::compat::linux::proc::PROCS.lock().get(&pid).filter(|p| !p.zombie).map_or(0, |p| p.start_time);
+            if self.ident[3] != 0 && start != self.ident[3] {
+                return -3; // ESRCH
+            }
+            match self.wkind {
+                LX_PSNAP_W_UIDMAP => crate::compat::linux::ns::write_pid_file(pid, "uid_map", data),
+                LX_PSNAP_W_GIDMAP => crate::compat::linux::ns::write_pid_file(pid, "gid_map", data),
+                LX_PSNAP_W_SETGROUPS => crate::compat::linux::ns::write_pid_file(pid, "setgroups", data),
+                LX_PSNAP_W_OOMADJ => crate::compat::linux::proc::write_oom_score_adj(pid, data),
+                LX_PSNAP_W_MAXUSERNS => crate::compat::linux::ns::set_max_user_namespaces(data),
+                _ => EIO,
+            }
+        }
     }
 
     /// Remakes under way: the reader's thread -> the opener whose rights apply and the text
@@ -376,14 +401,17 @@ pub mod glue {
             Some(self.read_at_pos(buf))
         }
 
-        fn write(&self, _data: &[u8]) -> i64 {
+        fn write(&self, data: &[u8]) -> i64 {
             // (opened for writing, which only root may: the file takes no writes, as Linux's
             // `/proc` files without a write handler)
             if self.acc == O_RDONLY {
-                EBADF
-            } else {
-                EIO
+                return EBADF;
             }
+            // wave13 GKW: the files whose writes the kernel's mechanism takes
+            if self.wkind != 0 {
+                return self.mech_write(data);
+            }
+            EIO
         }
 
         fn ioctl(&self, _cmd: u64, _arg: u64) -> i64 {
@@ -535,6 +563,19 @@ pub mod glue {
         if sub == LX_PSNAP_IDENT {
             return ident_of(client, d.ident[0], io);
         }
+        // wave13 GKW: the caller's working directory becomes a /proc directory
+        if sub == crate::ipc::protocol::LX_PSNAP_CHDIR {
+            let name = String::from_utf8_lossy(&d.name[..d.name_len as usize]).into_owned();
+            if !(name == "/proc" || name.starts_with("/proc/")) {
+                return EINVAL;
+            }
+            let Some(fds) = crate::task::SCHEDULER.lock().with_task_mut(TaskId(client), |t| t.fds.clone()) else { return ESRCH };
+            let mut t = fds.lock();
+            t.cwd_ino = PROC_CWD;
+            t.cwd_mnt = 0;
+            t.cwd_path = name;
+            return 0;
+        }
         // (a FILL only for a remake this thread is waiting for: nothing is allocated otherwise)
         if sub == LX_PSNAP_FILL && pending(|p| !p.contains_key(&client)) {
             return EINVAL;
@@ -564,12 +605,25 @@ pub mod glue {
     /// `fd`, written to lx-proc's `io`.
     fn ident_of(client: u64, fd: u64, io: u64) -> i64 {
         let Some(fds) = crate::task::SCHEDULER.lock().with_task_mut(TaskId(client), |t| t.fds.clone()) else { return ESRCH };
+        // wave13 GKW: AT_FDCWD: a working directory under /proc (by its path)
+        if fd as i32 == -100 {
+            let cwd = fds.lock().cwd_path.clone();
+            if !crate::lx::fileh::pseudo_path(&cwd) {
+                return ENOTDIR;
+            }
+            return ident_out(io, [0; 4], 0o040000, &cwd);
+        }
         let dev = match fds.lock().get(fd as i32 as usize) {
             Some(FileDescriptor::Device(d)) if (fd as i32) >= 0 => d.clone(),
             Some(_) => return ENOTDIR,
             None => return EBADF,
         };
         let Some((ident, mode, name)) = dev.proc_ident() else { return ENOTDIR };
+        ident_out(io, ident, mode, &name)
+    }
+
+    /// Writes an identity, mode and shown path to lx-proc's `io`.
+    fn ident_out(io: u64, ident: [u64; 4], mode: u32, name: &str) -> i64 {
         let mut d = LxSnapIo::EMPTY;
         d.ident = ident;
         d.mode = mode;
@@ -584,6 +638,10 @@ pub mod glue {
         }
     }
     // wave11 GP end
+
+    /// wave13 GKW: the inode a working directory under `/proc` has in a descriptor table (not
+    /// a pool object: relative calls from it go to lx-proc, `fileh`).
+    pub use crate::lx::fileh::PROC_CWD;
 
     /// The rights of thread `client` (a request's caller), kept with its snapshots.
     fn opener(client: u64) -> Option<Opener> {
@@ -616,6 +674,7 @@ pub mod glue {
             name: String::from_utf8_lossy(&d.name[..d.name_len as usize]).into_owned(),
             nonblock: AtomicBool::new(d.flags & O_NONBLOCK != 0),
             acc: d.flags & 3,
+            wkind: (d.flags >> crate::ipc::protocol::LX_PSNAP_W_SHIFT) & 7, // wave13 GKW
         });
         let dev: Arc<dyn CharDevice> = snap;
         let r = {

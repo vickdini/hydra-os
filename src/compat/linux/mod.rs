@@ -2038,6 +2038,22 @@ pub(crate) fn nested(frame: &SyscallFrame, num: u64, args: [u64; 6]) -> i64 {
     dispatch_checked(&mut f)
 }
 
+/// wave13 GKW: [`nested`] for a file call (openat2's and Capsicum's step-by-step walks in
+/// `recent`): forwarded as the program's own call would be (vfs-server, lx-proc), the kernel's
+/// dispatcher only for what nothing forwards.
+pub(crate) fn nested_fs(frame: &SyscallFrame, num: u64, args: [u64; 6]) -> i64 {
+    let mut f = nested_frame(frame, num, args);
+    // (a FreeBSD caller's Capsicum walk keeps the kernel's code: the file service would answer
+    // its stat calls in FreeBSD's layout, which the walk does not read)
+    #[cfg(target_os = "uefi")]
+    if crate::personality::lx_pers() != crate::ipc::protocol::LX_PERS_FREEBSD {
+        if let Some(r) = crate::lx::forward(&f) {
+            return r;
+        }
+    }
+    dispatch_checked(&mut f)
+}
+
 /// The program's registers `frame` with call `num` and `args` in the call registers.
 fn nested_frame(frame: &SyscallFrame, num: u64, args: [u64; 6]) -> SyscallFrame {
     // SAFETY: SyscallFrame is plain register data (repr(C), no references)

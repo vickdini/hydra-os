@@ -189,8 +189,10 @@ fn foreign_roots_and_busy_files_are_marked() {
     let mut c = LxCall::EMPTY;
     c.args[0] = 3;
     fill(&mut c, &t, Shape::At0, true).unwrap().unwrap();
-    assert_ne!(c.fs_flags & LX_FS_FOREIGN, 0);
-    assert_eq!(c.at_kind, LX_AT_OTHER);
+    // (wave13 GKW: a handle in another root and namespace is a walk start there)
+    assert_eq!(c.fs_flags & LX_FS_FOREIGN, 0);
+    assert_eq!(c.at_kind, LX_AT_DIR);
+    assert_eq!((c.mnt_ns, c.root, c.root_mnt), (1, 2, 3));
     // The lock-free path never waits for an open file's lock
     if let FileDescriptor::Vnode(f) = &v {
         let _g = f.lock();
@@ -402,10 +404,11 @@ fn without_the_service_the_kernel_answers() {
     let _sim = world();
     claim_nr(4);
     crate::world::bkl_enter();
-    assert_eq!(forward(&frame(4, [p(), o(), 0, 0, 0, 0])), None);
+    // (wave13 GKW: errors, no kernel walk to fall back to)
+    assert_eq!(forward(&frame(4, [p(), o(), 0, 0, 0, 0])), Some(-5));
     crate::world::bkl_exit();
     assert!(fast_entry(&frame(4, [p(), o(), 0, 0, 0, 0])).is_none());
-    assert!(KEPT.load(Ordering::Relaxed) >= 1);
+    assert!(GIVEN_UP.load(Ordering::Relaxed) >= 1);
 }
 
 // ----------------------------------------------------------------------
@@ -644,8 +647,16 @@ fn lookups_from_the_trees_served_by_name_are_the_kernels() {
     let mut c = LxCall::EMPTY;
     c.args[0] = 3;
     fill(&mut c, &t, Shape::At0, true).unwrap().unwrap();
-    assert_ne!(c.fs_flags & LX_FS_FOREIGN, 0);
+    // (wave13 GKW: a working directory under /proc is lx-proc's, `PROC_CWD`, and relative
+    // calls from it go there; a path shown there alone keeps nothing in the kernel)
+    assert_eq!(c.fs_flags & LX_FS_FOREIGN, 0);
     assert_eq!(c.at_kind, LX_AT_OTHER);
+    t.cwd_ino = PROC_CWD;
+    let mut c = LxCall::EMPTY;
+    c.args[0] = 3;
+    assert!(fill(&mut c, &t, Shape::At0, false).is_err());
+    fill(&mut c, &t, Shape::At0, true).unwrap().unwrap();
+    assert_eq!(c.fs_flags & LX_FS_FOREIGN, 0);
 }
 
 // wave10 GV2 begin

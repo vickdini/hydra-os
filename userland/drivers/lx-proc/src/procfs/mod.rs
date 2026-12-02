@@ -75,7 +75,8 @@ pub fn init(args: &[&str]) {
 
 /// Whether `nr` is a path call this module serves when redirected here.
 pub fn is_path_call(nr: u64) -> bool {
-    matches!(nr, 4 | 6 | 262 | 332 | 21 | 269 | 439 | 89 | 267 | 2 | 257)
+    // (wave13 GKW: and statfs, getxattr, lgetxattr, listxattr, llistxattr)
+    matches!(nr, 4 | 6 | 262 | 332 | 21 | 269 | 439 | 89 | 267 | 2 | 257 | 137 | 191 | 192 | 194 | 195)
 }
 
 /// The answer that sends the call on to the kernel's own code.
@@ -96,10 +97,83 @@ fn done(r: i64) -> Answer {
 /// The path argument of path call `cx`.
 fn path_arg(cx: &Cx) -> u64 {
     match cx.nr {
-        4 | 6 | 21 | 89 | 2 => cx.args[0],
+        4 | 6 | 21 | 89 | 2 | 137 | 191 | 192 | 194 | 195 => cx.args[0],
+        // (wave13 GKW: the other calls under /proc)
+        80 | 83 | 84 | 85 | 87 | 90 | 92 | 94 | 76 | 132 | 133 | 235 | 188 | 189 | 197 | 198 => cx.args[0],
+        88 => cx.args[1],
+        266 => cx.args[2],
         _ => cx.args[1],
     }
 }
+
+// wave13 GKW begin
+/// The other file calls the file service sends here under `/proc` (since wave 13 every path
+/// call there is lx-proc's): chdir, the changes, making and removing names.
+pub fn is_other_call(nr: u64) -> bool {
+    matches!(nr, 80 | 83 | 84 | 85 | 87 | 88 | 90 | 92 | 94 | 76 | 132 | 133 | 235 | 188 | 189 | 197 | 198 | 258 | 259 | 260 | 261 | 263 | 266 | 268 | 280 | 452)
+}
+
+/// `chdir` into `/proc` (a directory: the working directory is that `/proc` directory, which
+/// the kernel keeps by its path; relative calls from it come here) or through a magic link.
+fn chdir(cx: &Cx, target: Target, plen: usize) -> Answer {
+    let me = own_ids(cx).0;
+    let d = match target {
+        Target::Link(who, l) if !matches!(l, Link::Ns(_)) => return follow(cx, who, l, plen),
+        Target::SelfLink(false) => Dir::Pid(Who::Pid(me)),
+        Target::Dir(d) => match d {
+            Dir::Pid(Who::Caller) => Dir::Pid(Who::Pid(me)),
+            Dir::Task(Who::Caller) => Dir::Task(Who::Pid(me)),
+            Dir::Thread(Who::Caller, t) => Dir::Thread(Who::Pid(me), t),
+            Dir::Fd(Who::Caller) => Dir::Fd(Who::Pid(me)),
+            Dir::FdInfo(Who::Caller) => Dir::FdInfo(Who::Pid(me)),
+            Dir::Ns(Who::Caller) => Dir::Ns(Who::Pid(me)),
+            d => d,
+        },
+        Target::SelfLink(true) => Dir::Thread(Who::Pid(me), own_ids(cx).1),
+        Target::Missing | Target::Kernel => return done(ENOENT),
+        _ => return done(ENOTDIR),
+    };
+    // (the process must be there; its directories are 0555, the fd directories 0500)
+    if let Err(e) = dir_facts(cx.id, d) {
+        return done(e);
+    }
+    let name = if d == Dir::Root { alloc::string::String::from("/proc") } else { alloc::format!("/proc/{}", path::dir_tail(d)) };
+    let mut s = LxSnapIo::EMPTY;
+    let n = name.len().min(LX_OBJ_NAME_MAX);
+    s.name[..n].copy_from_slice(&name.as_bytes()[..n]);
+    s.name_len = n as u32;
+    done(match sys::lx_obj(LX_OBJ_PSNAP, cx.id, LX_PSNAP_CHDIR, &s as *const LxSnapIo as u64) {
+        Ok(_) => 0,
+        Err(e) => e,
+    })
+}
+
+/// The changes, and making or removing names, under `/proc`: through a magic link the file
+/// service does them on the link's object (or below it); procfs itself takes none (`EACCES`;
+/// extended attributes `EOPNOTSUPP`; a name that is not there `ENOENT`).
+fn change(cx: &Cx, target: Target, plen: usize) -> Answer {
+    const EOPNOTSUPP: i64 = -95;
+    const EEXIST: i64 = -17;
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    let nofollow_flag = match cx.nr {
+        268 | 452 | 280 => cx.args[3] & AT_SYMLINK_NOFOLLOW != 0,
+        260 => cx.args[4] & AT_SYMLINK_NOFOLLOW != 0,
+        _ => false,
+    };
+    // (the calls that follow a last magic link: chmod, chown, truncate, utime(s), setxattr,
+    // removexattr, and the *at forms without AT_SYMLINK_NOFOLLOW)
+    let follows_last = matches!(cx.nr, 90 | 92 | 76 | 132 | 235 | 188 | 197 | 261) || (matches!(cx.nr, 268 | 452 | 260 | 280) && !nofollow_flag);
+    let making = matches!(cx.nr, 83 | 258 | 133 | 259 | 85 | 88 | 266);
+    match target {
+        Target::Link(who, l) if follows_last && !matches!(l, Link::Ns(_)) => follow(cx, who, l, plen),
+        Target::Missing | Target::Kernel if making => done(EACCES),
+        Target::Missing | Target::Kernel => done(ENOENT),
+        _ if making => done(EEXIST),
+        _ if matches!(cx.nr, 188 | 189 | 197 | 198) => done(EOPNOTSUPP),
+        _ => done(EACCES),
+    }
+}
+// wave13 GKW end
 
 /// Serves a path call the file service redirected here (wave11 GP: or the kernel sent here,
 /// relative to a `/proc` directory descriptor).
@@ -111,18 +185,28 @@ pub fn redirected(cx: &Cx) -> Answer {
     let Ok(p) = cx.user_cstr(path_arg(cx)) else { return kernel(cx) };
     // wave11 GP: relative to a `/proc` directory snapshot: its path, then the call's
     let owned;
-    let tail: &[u8] = if c.redir_obj & LX_PROC_AT_DIRFD != 0 {
+    // (wave13 GKW: or to a working directory under /proc, `LX_PROC_AT_CWD`)
+    let tail: &[u8] = if c.redir_obj & (LX_PROC_AT_DIRFD | LX_PROC_AT_CWD) != 0 {
         let mut d = LxSnapIo::EMPTY;
-        d.ident[0] = cx.args[0];
-        if sys::lx_obj(LX_OBJ_PSNAP, cx.id, LX_PSNAP_IDENT, &mut d as *mut LxSnapIo as u64).is_err() {
-            return kernel(cx);
+        d.ident[0] = if c.redir_obj & LX_PROC_AT_CWD != 0 { (-100i64) as u64 } else { cx.args[0] };
+        if let Err(e) = sys::lx_obj(LX_OBJ_PSNAP, cx.id, LX_PSNAP_IDENT, &mut d as *mut LxSnapIo as u64) {
+            return done(e);
         }
-        match path::relative_tail(&d.name[..(d.name_len as usize).min(d.name.len())], &p) {
+        // (wave13 GKW: a directory snapshot names its directory by its identity, whatever the
+        // mount point it was opened under)
+        let base = match path::dir_of_ident(d.ident) {
+            Some((dir, _)) if c.redir_obj & LX_PROC_AT_DIRFD != 0 => {
+                let t = path::dir_tail(dir);
+                if t.is_empty() { alloc::string::String::from("/proc") } else { alloc::format!("/proc/{}", t) }
+            }
+            _ => alloc::string::String::from_utf8_lossy(&d.name[..(d.name_len as usize).min(d.name.len())]).into_owned(),
+        };
+        match path::relative_tail(base.as_bytes(), &p) {
             Some(t) => {
                 owned = t;
                 &owned
             }
-            None => return kernel(cx),
+            None => return done(ENOENT),
         }
     } else {
         match p.get(c.redir_tail as usize..) {
@@ -132,16 +216,77 @@ pub fn redirected(cx: &Cx) -> Answer {
     };
     let obj = c.redir_obj & 0xFFFF_FFFF;
     let target = path::classify(obj, tail);
-    if target == Target::Kernel {
-        return kernel(cx);
+    // wave13 GKW begin: a walk through a magic link: decided here, the rest walked by the
+    // file service from the link's object (the offset in the caller's own path)
+    if let Target::Through(who, link, off) = target {
+        let lead = tail.len().saturating_sub(p.len());
+        let user_off = if c.redir_obj & LX_PROC_AT_DIRFD != 0 { off.checked_sub(lead) } else { Some(c.redir_tail as usize + off) };
+        return match (link, user_off) {
+            (Link::Ns(_), _) => done(ENOTDIR),
+            (_, Some(u)) => follow(cx, who, link, u),
+            (_, None) => done(ENOENT),
+        };
     }
-    if target == Target::Missing {
+    // wave13 GKW: a magic link followed by the stat family, access or open
+    if let Target::Link(who, l) = target {
+        const O_NOFOLLOW: u64 = 0o400000;
+        let oflags = match cx.nr {
+            2 => cx.args[1],
+            257 => cx.args[2],
+            _ => 0,
+        };
+        let access_nofollow = cx.nr == 439 && cx.args[3] & 0x100 != 0;
+        match (cx.nr, l) {
+            // (a namespace's file: nsfs's, 0444)
+            (21 | 269 | 439, Link::Ns(_)) if !access_nofollow => {
+                let mode = if cx.nr == 21 { cx.args[1] } else { cx.args[2] };
+                return done(if mode & !4 & 7 != 0 { EACCES } else { 0 });
+            }
+            // (the link itself: always there for its process)
+            (21 | 269 | 439, _) if access_nofollow => return done(0),
+            // (a namespace's file opened: the kernel's namespace descriptor)
+            (2 | 257, Link::Ns(_)) => return follow(cx, who, l, p.len()),
+            (_, Link::Ns(_)) => {}
+            (4 | 262 | 332, _) if follows(cx) => return follow(cx, who, l, p.len()),
+            (21 | 269 | 439, _) => return follow(cx, who, l, p.len()),
+            // (O_NOFOLLOW on a magic link: ELOOP, as Linux; an O_PATH descriptor of the link
+            // itself is not made here either)
+            (2 | 257, _) if oflags & O_NOFOLLOW != 0 => return done(-40),
+            (2 | 257, _) => return follow(cx, who, l, p.len()),
+            _ => {}
+        }
+    }
+    // wave13 GKW: statfs, the xattr calls, chdir, the changes
+    match cx.nr {
+        80 => return chdir(cx, target, p.len()),
+        n if is_other_call(n) => return change(cx, target, p.len()),
+        137 => return statfs(cx, target, p.len()),
+        191 | 192 | 194 | 195 => return xattr(cx, target, p.len()),
+        _ => {}
+    }
+    // wave13 GKW end
+    // (wave13 GKW: what names nothing here is not there: a path above /proc through `..`)
+    if target == Target::Missing || target == Target::Kernel {
         return done(ENOENT);
     }
-    // wave10 G8-2: /proc/sysvipc/* only while an IPC service answers the info call (with
-    // `lx.ipc=kernel` the kernel decides: there is no such file then)
+    if target == Target::NotDir {
+        return done(ENOTDIR);
+    }
+    // wave10 G8-2: /proc/sysvipc/* only while an IPC service answers the info call
+    // (wave13 GKW: without one there is no such file)
     if matches!(target, Target::File(File::SysvIpc(_))) && hydra_rt::svccall::dcall(LXS_IPC, LX_DCALL_OP_NULL, &[], &mut []) < 0 {
-        return kernel(cx);
+        return done(ENOENT);
+    }
+    // wave13 GKW: /proc/<pid>/mem: opened through the kernel's mechanism (the ptrace rule)
+    if let Target::Mem(who) = target {
+        if matches!(cx.nr, 2 | 257) {
+            let obj = lx_magic_obj(LX_MAGIC_MEM, 0);
+            return match procx(cx.id, LX_PX_MAYFOLLOW, pid_word(who), obj, &[]) {
+                Ok(_) => svcrt::redirect(cx.page(), LX_REDIR_MAGIC, obj, p.len() as u32),
+                Err(ESRCH) => done(ENOENT),
+                Err(e) => done(e),
+            };
+        }
     }
     let r = match cx.nr {
         4 | 6 | 262 | 332 => stat(cx, obj, tail, target),
@@ -152,9 +297,130 @@ pub fn redirected(cx: &Cx) -> Answer {
     };
     match r {
         Some(v) => done(v),
-        None => kernel(cx),
+        // (wave13 GKW: nothing goes on to the kernel)
+        None => done(ENOENT),
     }
 }
+
+// wave13 GKW begin
+/// The mount point of `/proc` as the caller's absolute path named it (`/proc`, or bubblewrap's
+/// `/newroot/proc`), for the paths an opened descriptor shows; `/proc` for a relative path.
+fn mount_shown(cx: &Cx) -> alloc::string::String {
+    let c = &cx.c;
+    if c.redir_obj & (LX_PROC_AT_DIRFD | LX_PROC_AT_CWD) == 0 {
+        if let Ok(p) = cx.user_cstr(path_arg(cx)) {
+            if p.first() == Some(&b'/') {
+                if let Some(pre) = p.get(..c.redir_tail as usize) {
+                    // (lexically: `.`, `..`, repeated slashes)
+                    let mut parts: Vec<&[u8]> = Vec::new();
+                    for x in pre.split(|&b| b == b'/') {
+                        match x {
+                            b"" | b"." => {}
+                            b".." => {
+                                parts.pop();
+                            }
+                            x => parts.push(x),
+                        }
+                    }
+                    if !parts.is_empty() {
+                        let mut s = alloc::string::String::new();
+                        for x in parts {
+                            s.push('/');
+                            s.push_str(&alloc::string::String::from_utf8_lossy(x));
+                        }
+                        return s;
+                    }
+                }
+            }
+        }
+    }
+    alloc::string::String::from("/proc")
+}
+
+/// The kernel mechanism writes to `file` go to (`LX_PSNAP_W_*`; 0: none).
+fn write_kind(file: File) -> u32 {
+    match file {
+        File::Pid { tid: 0, file: PidFile::UidMap, .. } => LX_PSNAP_W_UIDMAP,
+        File::Pid { tid: 0, file: PidFile::GidMap, .. } => LX_PSNAP_W_GIDMAP,
+        File::Pid { tid: 0, file: PidFile::Setgroups, .. } => LX_PSNAP_W_SETGROUPS,
+        File::Pid { tid: 0, file: PidFile::OomScoreAdj, .. } => LX_PSNAP_W_OOMADJ,
+        File::MaxUserNs => LX_PSNAP_W_MAXUSERNS,
+        _ => 0,
+    }
+}
+
+/// Follows magic link `link` of `who` for call `cx`: the `ptrace` read rule (the kernel's
+/// info primitive, which leaves the approval mark), then the redirect that sends the call on
+/// from the link's object; `user_off`: where the part below the link starts in the caller's
+/// path (its end: the object itself).
+fn follow(cx: &Cx, who: Who, link: Link, user_off: usize) -> Answer {
+    let (kind, fd) = match link {
+        Link::Fd(n) => (LX_MAGIC_FD, n),
+        Link::Exe => (LX_MAGIC_EXE, 0),
+        Link::Cwd => (LX_MAGIC_CWD, 0),
+        Link::Root => (LX_MAGIC_ROOT, 0),
+        Link::Ns(k) => (LX_MAGIC_NS, k as u64),
+    };
+    let obj = lx_magic_obj(kind, fd);
+    match procx(cx.id, LX_PX_MAYFOLLOW, pid_word(who), obj, &[]) {
+        Ok(_) => {
+            FOLLOWED.fetch_add(1, Ordering::Relaxed);
+            svcrt::redirect(cx.page(), LX_REDIR_MAGIC, obj, user_off as u32)
+        }
+        // (no such process: no such file)
+        Err(ESRCH) => done(ENOENT),
+        Err(e) => done(e),
+    }
+}
+
+/// Magic links followed (redirected to the file service through the kernel) since start.
+pub static FOLLOWED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether call `cx` (a `stat`-family call) follows its last link.
+fn follows(cx: &Cx) -> bool {
+    match cx.nr {
+        6 => false,
+        262 => cx.args[3] & 0x100 == 0,
+        332 => cx.args[2] & 0x100 == 0,
+        _ => true,
+    }
+}
+
+/// `statfs` of a `/proc` name: procfs's numbers (a magic link followed: its object's file
+/// system).
+fn statfs(cx: &Cx, target: Target, plen: usize) -> Answer {
+    const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+    match target {
+        Target::Link(who, l) if !matches!(l, Link::Ns(_)) => follow(cx, who, l, plen),
+        Target::Missing | Target::Kernel => done(ENOENT),
+        _ => {
+            // struct statfs: type, bsize, blocks, bfree, bavail, files, ffree, fsid, namelen,
+            // frsize, flags (ST_NOSUID | ST_NODEV | ST_NOEXEC | ST_RELATIME), spare
+            let mut b = [0u8; 120];
+            let w = |b: &mut [u8; 120], i: usize, v: u64| b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+            w(&mut b, 0, PROC_SUPER_MAGIC);
+            w(&mut b, 1, 4096);
+            w(&mut b, 8, 255);
+            w(&mut b, 9, 4096);
+            w(&mut b, 10, 2 | 4 | 8 | 1024);
+            done(cx.copy_out(cx.args[1], &b).err().unwrap_or(0))
+        }
+    }
+}
+
+/// `getxattr`, `lgetxattr`, `listxattr`, `llistxattr` of a `/proc` name: procfs keeps no
+/// extended attributes (`EOPNOTSUPP`; an empty list); a magic link followed: its object's.
+fn xattr(cx: &Cx, target: Target, plen: usize) -> Answer {
+    const EOPNOTSUPP: i64 = -95;
+    let follow_last = matches!(cx.nr, 191 | 194);
+    match target {
+        Target::Link(who, l) if follow_last && !matches!(l, Link::Ns(_)) => follow(cx, who, l, plen),
+        Target::Missing | Target::Kernel => done(ENOENT),
+        _ if matches!(cx.nr, 194 | 195) => done(0),
+        _ => done(EOPNOTSUPP),
+    }
+}
+// wave13 GKW end
 
 /// The `stat` family: a served file is a read-only regular file; `/proc/self` a link
 /// (`lstat`; followed it is a directory: the kernel's).
@@ -190,6 +456,8 @@ fn stat(cx: &Cx, obj: u64, tail: &[u8], target: Target) -> Option<i64> {
         }
         // (the kernel's numbers for a /proc directory: 0555, 4096 bytes)
         Target::Dir(d) => (S_IFDIR | d.mode(), 4096),
+        // (wave13 GKW: a process's memory: 0600, as Linux)
+        Target::Mem(_) => (S_IFREG | 0o600, 0),
         _ => return None,
     };
     // A process's files and directories: the process must exist; they belong to its
@@ -204,6 +472,10 @@ fn stat(cx: &Cx, obj: u64, tail: &[u8], target: Target) -> Option<i64> {
         // (review 11-P 6: `lstat` of `cwd`, `exe`, `root`, `ns/*` needs only the process, as
         // Linux: reading the link is what the ptrace rule guards; `fd/N` must be open, and its
         // directory is the owner's alone anyway)
+        Target::Mem(who) => match task(cx.id, who, LX_INFO_TASK_NOMEM >> 32) {
+            Ok(i) => (i.ids[1], i.ids[4], 1),
+            Err(_) => return Some(ENOENT),
+        },
         Target::Link(who, l) => {
             if let Link::Fd(_) = l {
                 if let Err(e) = link_text(cx.id, who, l) {
@@ -307,6 +579,11 @@ fn access_of(cx: &Cx, target: Target) -> i64 {
             Err(e) => return e,
         },
         Target::SelfLink(_) => (0o555, uid),
+        // (wave13 GKW: a process's memory, 0600)
+        Target::Mem(w) => match task(cx.id, w, LX_INFO_TASK_NOMEM >> 32) {
+            Ok(i) => (0o600, i.ids[1]),
+            Err(_) => return ENOENT,
+        },
         Target::File(f) => match owner(cx.id, target) {
             Ok((u, _)) => (f.mode(), u),
             Err(e) => return e,
@@ -382,7 +659,7 @@ fn readlink(cx: &Cx, target: Target) -> Option<i64> {
             Ok(t) => t,
             Err(e) => return Some(e),
         },
-        Target::File(_) | Target::Dir(_) => return Some(EINVAL),
+        Target::File(_) | Target::Dir(_) | Target::Mem(_) => return Some(EINVAL),
         _ => return None,
     };
     let n = t.len().min(size as usize);
@@ -520,6 +797,26 @@ fn list(id: u64, d: Dir) -> Result<Vec<u8>, i64> {
                 push(n, text::DT_REG);
             }
         }
+        // wave13 GKW: net/ and the sound card's directories
+        Dir::Named(0) => {
+            for n in LX_PX_NET_NAMES {
+                push(n, text::DT_REG);
+            }
+        }
+        Dir::Named(i) => {
+            let here = path::NAMED_DIRS.get(i as usize).copied().ok_or(ENOENT)?;
+            let here = here.strip_prefix("asound/").unwrap_or(here);
+            for f in path::ASOUND {
+                if let Some(n) = f.strip_prefix(here).and_then(|r| r.strip_prefix('/')).filter(|n| !n.contains('/')) {
+                    push(n, text::DT_REG);
+                }
+            }
+            for d in path::NAMED_DIRS {
+                if let Some(n) = d.strip_prefix("asound/").and_then(|d| d.strip_prefix(here)).and_then(|r| r.strip_prefix('/')).filter(|n| !n.contains('/')) {
+                    push(n, text::DT_DIR);
+                }
+            }
+        }
         Dir::Fd(w) | Dir::FdInfo(w) => {
             let t = if matches!(d, Dir::Fd(_)) { text::DT_LNK } else { text::DT_REG };
             for fd in text::u32s(&procx(id, LX_PX_FDS, pid_word(w), 0, &[])?.0) {
@@ -568,6 +865,10 @@ fn list(id: u64, d: Dir) -> Result<Vec<u8>, i64> {
                 if !n.contains('/') && make(id, File::Asound(path::ASOUND.iter().position(|x| *x == n).unwrap_or(0) as u8), u64::MAX).is_ok() {
                     push(n, text::DT_REG);
                 }
+            }
+            // (wave13 GKW: the card's directory, when there is a card)
+            if make(id, File::Asound(0), u64::MAX).is_ok() {
+                push("card0", text::DT_DIR);
             }
         }
     }
@@ -686,6 +987,10 @@ fn make(id: u64, file: File, ipc_ns: u64) -> Result<Vec<u8>, i64> {
     Ok(match file {
         File::Static(t) => t.to_vec(),
         File::Version => text::VERSION.to_vec(),
+        // wave13 GKW: the kernel's tables
+        File::Net(i) => procx(id, LX_PX_TEXT, 0, LX_PX_T_NET + i as u64, &[])?.0,
+        File::Keys => procx(id, LX_PX_TEXT, 0, LX_PX_T_KEYS, &[])?.0,
+        File::MaxUserNs => procx(id, LX_PX_TEXT, 0, LX_PX_T_MAXUSERNS, &[])?.0,
         File::Uptime | File::Loadavg | File::Stat => {
             let s = sysinfo(LX_INFO_SYS_CPU)?;
             match file {
@@ -758,27 +1063,39 @@ fn open(cx: &Cx, obj: u64, tail: &[u8], target: Target) -> Option<i64> {
     // itself, `O_NOFOLLOW`, is the kernel's)
     const O_NOFOLLOW: u64 = 0o400000;
     if let Target::SelfLink(thread) = target {
+        // (wave13 GKW: the link itself is not opened: ELOOP, as Linux without O_PATH)
         if flags & O_NOFOLLOW != 0 {
-            return None;
+            return Some(-40);
         }
         let d = if thread { Dir::Thread(Who::Caller, own_ids(cx).1) } else { Dir::Pid(Who::Caller) };
         return open_dir(cx, obj, tail, d, flags);
     }
-    let Target::File(mut file) = target else { return None };
-    if flags & (O_CREAT | O_DIRECTORY | O_PATH | O_TMPFILE) != 0 || flags & O_ACCMODE == 3 {
-        // (wave11 GP: opening a file as a directory: ENOTDIR, as Linux)
-        if flags & O_DIRECTORY != 0 && flags & O_CREAT == 0 && flags & O_TMPFILE != O_TMPFILE {
-            return Some(ENOTDIR);
-        }
-        return None;
+    // (wave13 GKW: every open under /proc is answered here)
+    let Target::File(mut file) = target else {
+        return Some(if target == Target::NotDir { ENOTDIR } else { ENOENT });
+    };
+    const O_EXCL: u64 = 0o200;
+    // (wave11 GP: opening a file as a directory: ENOTDIR, as Linux; wave13 GKW: an existing
+    // file with O_CREAT opens, with O_EXCL it exists; O_TMPFILE makes nothing here)
+    if flags & O_TMPFILE == O_TMPFILE {
+        return Some(-95); // EOPNOTSUPP
     }
-    // wave11 GP: written through the kernel's mechanism (namespace maps, oom_score_adj)
-    if flags & O_ACCMODE != 0 && file.writable() {
-        return None;
+    if flags & O_DIRECTORY != 0 {
+        return Some(ENOTDIR);
     }
-    // Writing: the files are read-only (0444, `environ` 0400): refused for everyone but root
-    // (as Linux: root's open works, its writes fail with `EIO`)
-    if flags & O_ACCMODE != 0 && cx.c.euid != 0 {
+    if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+        return Some(-17); // EEXIST
+    }
+    // wave13 GKW: an O_PATH descriptor of the file: its snapshot, not read through
+    let opath = flags & O_PATH != 0;
+    let flags = if opath { flags & !O_ACCMODE } else { flags };
+    // wave13 GKW (was the kernel's after a redirect): the files whose writes the kernel's
+    // mechanism takes: the writes are checked there, in the writer's context (its rules for
+    // the namespace maps and oom_score_adj, as the kernel's open let anyone open them)
+    let wkind = if flags & O_ACCMODE != 0 && file.writable() { write_kind(file) } else { 0 };
+    if wkind == 0 && flags & O_ACCMODE != 0 && cx.c.euid != 0 {
+        // Writing: the files are read-only (0444, `environ` 0400): refused for everyone but
+        // root (as Linux: root's open works, its writes fail with `EIO`)
         return Some(EACCES);
     }
     // A process's file: the process (its start time pins it for later remakes) and owner;
@@ -800,12 +1117,13 @@ fn open(cx: &Cx, obj: u64, tail: &[u8], target: Target) -> Option<i64> {
         // (wave11 GP: `/proc/1/cgroup` without a process 1: the kernel's `init.scope`)
         (None, File::Pid { who: Who::Pid(1), tid: 0, file: PidFile::Cgroup }) if task(cx.id, Who::Pid(1), LX_INFO_TASK_NOMEM >> 32).is_err() => (0, 0, 0, None),
         (None, File::Pid { who, tid, .. }) => {
-            let i = task(cx.id, who, tid | LX_INFO_TASK_NOMEM >> 32).ok()?;
+            // (wave13 GKW: no such process: no such file)
+            let Ok(i) = task(cx.id, who, tid | LX_INFO_TASK_NOMEM >> 32) else { return Some(ENOENT) };
             (i.start.max(1), i.ids[1], i.ids[4], None)
         }
         // (wave11 GP: fdinfo: the process's, pinned as its other files)
         (None, File::FdInfo { who, .. }) => {
-            let i = task(cx.id, who, LX_INFO_TASK_NOMEM >> 32).ok()?;
+            let Ok(i) = task(cx.id, who, LX_INFO_TASK_NOMEM >> 32) else { return Some(ENOENT) };
             (i.start.max(1), i.ids[1], i.ids[4], None)
         }
         _ => (0, 0, 0, None),
@@ -819,13 +1137,17 @@ fn open(cx: &Cx, obj: u64, tail: &[u8], target: Target) -> Option<i64> {
             Err(EACCES) => return Some(EACCES),
             // (wave11 GP: no such descriptor, not a sound card: as Linux)
             Err(ENOENT) if matches!(file, File::FdInfo { .. } | File::Asound(_)) => return Some(ENOENT),
-            Err(_) => return None,
+            // (wave13 GKW: the process went meanwhile: no such file)
+            Err(ESRCH) | Err(ENOENT) => return Some(ENOENT),
+            Err(e) => return Some(e),
         },
     };
     // The process by its ID from now on (reads may come from another process): the
     // system-wide one, or (wave11 GP) the one the caller's PID namespace shows, as the
     // remake asks with the opener's rights
-    let mut shown = alloc::string::String::from("/proc/");
+    // (wave13 GKW: under the mount point as the caller named it: bubblewrap's /newroot/proc)
+    let mp = mount_shown(cx);
+    let mut shown = alloc::format!("{}/", mp);
     shown.push_str(&alloc::string::String::from_utf8_lossy(tail));
     let me = own_ids(cx).0;
     let named = match file {
@@ -840,15 +1162,16 @@ fn open(cx: &Cx, obj: u64, tail: &[u8], target: Target) -> Option<i64> {
         _ => false,
     };
     if named {
-        if let Some(rest) = shown.strip_prefix("/proc/self/").or_else(|| shown.strip_prefix("/proc/thread-self/")) {
-            shown = alloc::format!("/proc/{}/{}", me, rest);
+        let (s1, s2) = (alloc::format!("{}/self/", mp), alloc::format!("{}/thread-self/", mp));
+        if let Some(rest) = shown.strip_prefix(s1.as_str()).or_else(|| shown.strip_prefix(s2.as_str())) {
+            shown = alloc::format!("{}/{}/{}", mp, me, rest);
         }
     }
     let mut d = LxSnapIo::EMPTY;
     d.text = text.as_ptr() as u64;
     d.len = text.len() as u64;
     d.ident = path::ident(file, start);
-    d.flags = (flags & (O_NONBLOCK | O_CLOEXEC | O_ACCMODE)) as u32;
+    d.flags = (flags & (O_NONBLOCK | O_CLOEXEC | O_ACCMODE)) as u32 | wkind << LX_PSNAP_W_SHIFT; // wave13 GKW
     d.mode = S_IFREG | file.mode();
     d.uid = uid;
     d.gid = gid;
@@ -871,10 +1194,8 @@ fn open(cx: &Cx, obj: u64, tail: &[u8], target: Target) -> Option<i64> {
 /// from); writing: `EISDIR`. A process's directory pins its process (start time).
 fn open_dir(cx: &Cx, obj: u64, tail: &[u8], d: Dir, flags: u64) -> Option<i64> {
     // (`O_TMPFILE` holds `O_DIRECTORY`: only the whole of it is a temporary file)
-    if flags & O_CREAT != 0 || flags & O_TMPFILE == O_TMPFILE {
-        return None;
-    }
-    if flags & O_ACCMODE != 0 {
+    // (wave13 GKW: O_CREAT or O_TMPFILE on a directory, or writing it: EISDIR)
+    if flags & O_CREAT != 0 || flags & O_TMPFILE == O_TMPFILE || flags & O_ACCMODE != 0 {
         return Some(-21); // EISDIR
     }
     // The process (its start time pins it) and its ids; the caller's own by its ID
@@ -905,9 +1226,10 @@ fn open_dir(cx: &Cx, obj: u64, tail: &[u8], d: Dir, flags: u64) -> Option<i64> {
         Ok(t) => t,
         Err(EACCES) => return Some(EACCES),
         Err(ENOENT) | Err(ESRCH) => return Some(ENOENT),
-        Err(_) => return None,
+        Err(e) => return Some(e),
     };
-    let shown = if d == Dir::Root { alloc::string::String::from("/proc") } else { alloc::format!("/proc/{}", path::dir_tail(d)) };
+    let mp = mount_shown(cx); // wave13 GKW
+    let shown = if d == Dir::Root { mp } else { alloc::format!("{}/{}", mp, path::dir_tail(d)) };
     let mut s = LxSnapIo::EMPTY;
     s.text = text.as_ptr() as u64;
     s.len = text.len() as u64;

@@ -48,6 +48,12 @@ pub fn nested_routed(frame: &SyscallFrame, num: u64, args: [u64; 6]) -> i64 {
     nested(frame, num, args)
 }
 
+/// *stub* wave13 GKW `compat::linux::nested_fs` (a file call forwarded as the program's own):
+/// here as [`nested`].
+pub fn nested_fs(frame: &SyscallFrame, num: u64, args: [u64; 6]) -> i64 {
+    nested(frame, num, args)
+}
+
 /// *stub* `compat::linux::nested`: one of the caller's own system calls, run by the kernel.
 pub fn nested(_frame: &SyscallFrame, num: u64, args: [u64; 6]) -> i64 {
     NESTED_CALLS.with_borrow_mut(|n| n.push((num, args)));

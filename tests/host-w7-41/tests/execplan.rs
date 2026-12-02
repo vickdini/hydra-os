@@ -111,10 +111,10 @@ fn plans_round_trip() {
     let b = encode_plan(77, 99, b"/usr/lib/x/prog", false, &pre, b"/lib64/ld.so", 3000).unwrap();
     assert_eq!(b.len(), PLAN_HEAD + 15 + (8 + 3 + 4) + 12);
     let p = decode_plan(&b).unwrap();
-    assert_eq!(p, ExecPlan { ino: 77, shown: "/usr/lib/x/prog".into(), prefix: pre.clone(), interp: Some(("/lib64/ld.so".into(), 99)) });
+    assert_eq!(p, ExecPlan { ino: 77, shown: "/usr/lib/x/prog".into(), prefix: pre.clone(), interp: Some(("/lib64/ld.so".into(), 99)), mnt_flags: 0 });
     // No script, no interpreter (static), interpreter not found
     let p = decode_plan(&encode_plan(5, 0, b"/bin/x", true, &[], b"", 3000).unwrap()).unwrap();
-    assert_eq!(p, ExecPlan { ino: 5, shown: "/bin/x".into(), prefix: vec![], interp: None });
+    assert_eq!(p, ExecPlan { ino: 5, shown: "/bin/x".into(), prefix: vec![], interp: None, mnt_flags: 0 });
     let p = decode_plan(&encode_plan(5, 0, b"/bin/x", true, &[], b"/nope", 3000).unwrap()).unwrap();
     assert_eq!(p.interp, Some(("/nope".into(), 0)));
     // An empty argv string survives (`#!/bin/sh ""` cannot make one, but the encoding allows it)
@@ -173,4 +173,12 @@ fn stray_argv_bytes_without_strings_are_refused() {
     let mut c = b[..PLAN_HEAD + 6].to_vec();
     c.extend_from_slice(b"a\0");
     assert_eq!(decode_plan(&c), None);
+}
+
+// wave13 GKW: the mount's flags of the walk that found the program, in the head's last word
+#[test]
+fn plan_carries_the_mount_flags() {
+    let mut b = encode_plan(9, 0, b"/bin/su", true, &[], b"", 3000).unwrap();
+    b[36..40].copy_from_slice(&3u32.to_le_bytes());
+    assert_eq!(decode_plan(&b).unwrap().mnt_flags, 3);
 }

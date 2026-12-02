@@ -65,10 +65,9 @@ fn open_or_fifo(cx: &Cx, fifo: &mut u64) -> Result<i64, i64> {
     // (wave9 G6b-3: Landlock and ABAC are checked here)
     ctxt::check(c, LX_FS_FANOTIFY)?;
     // wave9 G6b-1: with vfs-server's fanotify groups the kernel opens (FAN_OPEN and the
-    // permission events are made there, with the kernel's path)
-    if crate::notify::fan_any() {
-        return Err(KERNEL);
-    }
+    // permission events are made there, with the kernel's path); wave13 GKW: not an O_PATH
+    // open, which makes no event (below)
+    let fan_kernel = crate::notify::fan_any();
     let dom = policy::domain(c)?;
     let a = cx.args;
     // (wave10 GV1: the mode of a new file; creat(path, mode) = open(path, O_CREAT | O_WRONLY |
@@ -78,6 +77,9 @@ fn open_or_fifo(cx: &Cx, fifo: &mut u64) -> Result<i64, i64> {
         85 => (-100i32, a[0], O_CREAT | rules::O_WRONLY | rules::O_TRUNC, a[1] as u32),
         _ => (a[0] as i32, a[1], a[2] as u32, a[3] as u32),
     };
+    if fan_kernel && flags & rules::O_PATH == 0 {
+        return Err(KERNEL);
+    }
     if !rules::servable(flags) {
         return Err(KERNEL);
     }
@@ -99,7 +101,8 @@ fn open_or_fifo(cx: &Cx, fifo: &mut u64) -> Result<i64, i64> {
         return super::make::tmpfile(cx, &k, &path, flags, mode, dirfd).map_err(plain);
     }
     if flags & rules::O_PATH != 0 {
-        let (n, attr) = k.find(c, &path, follow).map_err(plain)?;
+        // (wave13 GKW: under /proc: lx-proc's, which makes the descriptor)
+        let (n, attr) = k.find(c, &path, follow).map_err(|e| if super::proc_redirect(e) { e } else { plain(e) })?;
         return opath(cx, c, n, &attr, flags, &path, dirfd, fifo);
     }
     // A file this call makes opens with the access asked for, whatever its new mode says

@@ -90,7 +90,7 @@ const PSEUDO_TAG: u64 = 0x9 << 60;
 /// The error a walk that ended in a served mount answers: a redirect to linux-server for
 /// `/proc` and `/sys` (when the rest of the path is the argument's suffix), else [`KERNEL`].
 /// [`answer`] makes the redirect, for the calls linux-server serves.
-pub fn pseudo_redirect(r: &crate::walk::Redirect) -> i64 {
+pub fn pseudo_redirect(c: &crate::proto::LxCall, r: &crate::walk::Redirect) -> i64 {
     use crate::proto::{LXS_LINUX, LXS_PROC, LXS_TTY, LX_VFS_PSEUDO_DEVPTS, LX_VFS_PSEUDO_PROC, LX_VFS_PSEUDO_SYS};
     let obj = r.obj & 0xFFFF_FFFF;
     // (wave10 GV2: and `/dev/pts`, the terminal service's)
@@ -99,9 +99,156 @@ pub fn pseudo_redirect(r: &crate::walk::Redirect) -> i64 {
         Some(t) if !PSEUDO_OFF.load(Ordering::Relaxed) && known && t < 1 << 20 => {
             (PSEUDO_TAG | (r.svc as u64) << 48 | obj << 36 | t as u64) as i64
         }
+        // wave13 GKW: symbolic links led there (`/dev/stdin`, `/etc/mtab`): the kernel keeps
+        // the rest of the path for the call and sends it on with it (`LX_REDIR_TEXT`)
+        None if !PSEUDO_OFF.load(Ordering::Relaxed) && known && retext_call(c.nr) => {
+            let w = r.text.len() as u64 | (r.svc as u64) << 32;
+            match hydra_rt::sys::lx_obj(crate::proto::LX_FH_RETEXT, c.id, r.text.as_ptr() as u64, w) {
+                Ok(_) => (PSEUDO_TAG | (r.svc as u64) << 48 | obj << 36 | TEXT_TAIL as u64) as i64,
+                Err(e) => e,
+            }
+        }
         _ => KERNEL,
     }
 }
+
+// wave13 GKW begin
+/// The tail in the caller's path of a walk's redirect `e` (`None`: not one, or a kept text).
+pub fn pseudo_tail(e: i64) -> Option<u32> {
+    pseudo_of(e).map(|(_, _, t)| t).filter(|&t| t != TEXT_TAIL)
+}
+
+/// Whether `e` is a walk's redirect to lx-proc (`/proc`).
+pub fn proc_redirect(e: i64) -> bool {
+    pseudo_of(e).is_some_and(|(s, _, _)| s == crate::proto::LXS_PROC)
+}
+
+/// A landlocked caller's open below the mount another service serves (`tail` where its part
+/// starts): the open's rights on the directory the mount is in (`EACCES` when refused; a path
+/// that symbolic links led there: refused).
+fn landlock_above(cx: &Cx, tail: u32) -> Result<(), i64> {
+    let c = &cx.c;
+    let Some(d) = crate::policy::domain(c)? else { return Ok(()) };
+    if tail == TEXT_TAIL {
+        return Err(-13);
+    }
+    let (ptr, flags) = if cx.nr == 2 { (cx.args[0], cx.args[1] as u32) } else { (cx.args[1], cx.args[2] as u32) };
+    let path = cx.user_cstr(ptr)?;
+    let mut prefix = path.get(..tail as usize).ok_or(-13i64)?;
+    while prefix.len() > 1 && prefix.last() == Some(&b'/') {
+        prefix = &prefix[..prefix.len() - 1];
+    }
+    let k = ctxt::call(c)?;
+    let start = k.start(c, prefix)?;
+    match crate::walk::walk_parent(&k.w, &k.who, start, prefix)? {
+        crate::walk::ParentWalked::Found(p) => {
+            let want = crate::policy::ll::open_rights(flags, flags & rules::O_DIRECTORY != 0);
+            if crate::policy::refused_below(&d, p.dir, want) != 0 {
+                return Err(-13);
+            }
+            Ok(())
+        }
+        crate::walk::ParentWalked::Redirect(_) => Err(-13),
+    }
+}
+
+/// Magic links of the caller's own process followed from here since start.
+pub static MAGIC_SELF: AtomicU64 = AtomicU64::new(0);
+
+/// The path argument of call `cx` for [`self_link`], and whether the call follows a last
+/// magic link (`None`: not a call that may follow one).
+fn follow_arg(cx: &Cx) -> Option<(u64, bool)> {
+    const NOFOLLOW: u64 = 0x100;
+    const O_NOFOLLOW: u64 = 0o400000;
+    let a = cx.args;
+    Some(match cx.nr {
+        2 => (a[0], a[1] & O_NOFOLLOW == 0),
+        257 => (a[1], a[2] & O_NOFOLLOW == 0),
+        4 | 21 | 137 | 191 | 194 => (a[0], true),
+        262 => (a[1], a[3] & NOFOLLOW == 0),
+        332 => (a[1], a[2] & NOFOLLOW == 0),
+        439 => (a[1], a[3] & NOFOLLOW == 0),
+        269 => (a[1], true),
+        6 | 192 | 195 | 89 => (a[0], false),
+        267 => (a[1], false),
+        _ => return None,
+    })
+}
+
+/// A path whose part below the proc mount (from byte `tail`) goes through a magic link of
+/// the caller's own process (`self`, `thread-self` or its own ID: `fd/N`, `exe`, `cwd`,
+/// `root`), with something after it or followed by the call: the redirect's object
+/// (`LX_MAGIC_SELF`) and where the part below the link starts in the path. Anything less
+/// plain (`.`/`..` before the link, another process) is lx-proc's.
+fn self_link(cx: &Cx, tail: u32) -> Option<(u64, u32)> {
+    use crate::proto::{lx_magic_obj, LX_MAGIC_CWD, LX_MAGIC_EXE, LX_MAGIC_FD, LX_MAGIC_ROOT, LX_MAGIC_SELF};
+    let (ptr, follows) = follow_arg(cx)?;
+    let p = cx.user_cstr(ptr).ok()?;
+    let t = p.get(tail as usize..)?;
+    let mut comps: alloc::vec::Vec<(&[u8], usize)> = alloc::vec::Vec::new();
+    let mut at = 0;
+    for x in t.split(|&b| b == b'/') {
+        let end = at + x.len();
+        at = end + 1;
+        if !x.is_empty() {
+            comps.push((x, end));
+        }
+        if comps.len() == 3 {
+            break;
+        }
+    }
+    let own = |w: &[u8]| w == b"self" || w == b"thread-self" || (cx.c.pid_ns == 0 && core::str::from_utf8(w).ok().and_then(|s| s.parse::<u64>().ok()) == Some(cx.c.tgid) && w[0] != b'0');
+    if comps.is_empty() || !own(comps[0].0) || comps.len() < 2 {
+        return None;
+    }
+    let (kind, fd, end) = match comps[1].0 {
+        b"fd" if comps.len() == 3 => {
+            let n = comps[2].0;
+            if n.is_empty() || n.len() > 9 || !n.iter().all(|b| b.is_ascii_digit()) || (n.len() > 1 && n[0] == b'0') {
+                return None;
+            }
+            (LX_MAGIC_FD, core::str::from_utf8(n).ok()?.parse::<u64>().ok()?, comps[2].1)
+        }
+        b"exe" => (LX_MAGIC_EXE, 0, comps[1].1),
+        b"cwd" => (LX_MAGIC_CWD, 0, comps[1].1),
+        b"root" => (LX_MAGIC_ROOT, 0, comps[1].1),
+        _ => return None,
+    };
+    // (the link itself: only for a call that follows it; something below it: any call the
+    // kernel can send on)
+    let below = t[end..].iter().any(|&b| b != b'/');
+    if !below && !follows {
+        return None;
+    }
+    if below && !crate::calls::magic_walk_call(cx.nr) {
+        return None;
+    }
+    Some((lx_magic_obj(kind, fd) | LX_MAGIC_SELF, tail + end as u32))
+}
+
+/// Whether call `nr` may walk below a magic link (`lx::magic`'s path calls).
+pub fn magic_walk_call(nr: u64) -> bool {
+    retext_call(nr)
+}
+
+/// The tail of a [`pseudo_redirect`] whose rest the kernel keeps as text.
+const TEXT_TAIL: u32 = 0xF_FFFF;
+
+/// The calls whose path the kernel can send on as a kept text (`magic::path_arg`'s).
+fn retext_call(nr: u64) -> bool {
+    matches!(nr, 2 | 85 | 4 | 6 | 21 | 89 | 76 | 80 | 90 | 92 | 94 | 132 | 235 | 188 | 189 | 191 | 192 | 194 | 195 | 197 | 198 | 137 | 83 | 84 | 87 | 133)
+        || matches!(nr, 257 | 262 | 332 | 269 | 439 | 267 | 268 | 452 | 260 | 261 | 280 | 258 | 263 | 259)
+}
+
+/// The redirect of a walk's answer: to the service, with the tail in the caller's path or
+/// (`TEXT_TAIL`) the kernel's kept text.
+fn redirect_to(cx: &Cx, svc: u8, obj: u64, tail: u32) -> Answer {
+    if tail == TEXT_TAIL {
+        return svcrt::redirect(cx.page(), crate::proto::LX_REDIR_TEXT, obj, 0);
+    }
+    svcrt::redirect(cx.page(), svc, obj, tail)
+}
+// wave13 GKW end
 
 /// wave12 GFS: whether error `e` is a [`pseudo_redirect`] (a walk that ended where another
 /// service serves the names).
@@ -221,6 +368,15 @@ pub fn answer(cx: &Cx, r: Result<i64, i64>) -> Answer {
     // wave7 G7-4: a walk into `/proc` or `/sys`: linux-server serves the call
     if let Err(e) = r {
         if let Some((svc, obj, tail)) = pseudo_of(e) {
+            // wave13 GKW: the caller's own magic links (`self/fd/N`, `self/exe`, ...): followed
+            // from here, without lx-proc (no rule to check for its own process)
+            if svc == crate::proto::LXS_PROC && obj == crate::proto::LX_VFS_PSEUDO_PROC && tail != TEXT_TAIL && cx.c.ll_dom == 0 {
+                if let Some((o, at)) = self_link(cx, tail) {
+                    MAGIC_SELF.fetch_add(1, Ordering::Relaxed);
+                    SERVED.fetch_add(1, Ordering::Relaxed);
+                    return svcrt::redirect(cx.page(), crate::proto::LX_REDIR_MAGIC, o, at);
+                }
+            }
             // wave10 GV2: under /dev/pts: the terminal service's calls, the others refused
             let pts = svc == crate::proto::LXS_TTY;
             if pts && !pts_served(cx.nr) && !(cx.c.ll_dom != 0 && matches!(cx.nr, 2 | 257)) {
@@ -231,15 +387,34 @@ pub fn answer(cx: &Cx, r: Result<i64, i64>) -> Answer {
             // (wave11 GF: and an efivars unlink, linux-server's)
             // (review 2: not for a landlocked caller, as its opens there)
             let efi_unlink = svc == crate::proto::LXS_LINUX && obj == crate::proto::LX_VFS_PSEUDO_SYS && matches!(cx.nr, 87 | 263) && cx.c.ll_dom == 0;
-            if (pseudo_served(cx.nr) || (pts && pts_served(cx.nr)) || efi_unlink) && !(cx.c.ll_dom != 0 && matches!(cx.nr, 2 | 257)) {
+            // (wave13 GKW: lx-proc answers every path call under /proc)
+            let proc_more = svc == crate::proto::LXS_PROC;
+            // wave13 GKW: a landlocked caller's open there: its Landlock rules on the
+            // directories above the mount (no rule can name a directory below it: those are
+            // the service's names), then the service's
+            let ll_open = cx.c.ll_dom != 0 && matches!(cx.nr, 2 | 257);
+            if ll_open && (pseudo_served(cx.nr) || proc_more) {
+                if let Err(e) = landlock_above(cx, tail) {
+                    SERVED.fetch_add(1, Ordering::Relaxed);
+                    return (e, 0);
+                }
+            }
+            if pseudo_served(cx.nr) || (pts && pts_served(cx.nr)) || efi_unlink || proc_more {
                 let n = TO_PSEUDO.fetch_add(1, Ordering::Relaxed) + 1;
                 if n == 1 || (n >= 1024 && n.is_power_of_two()) {
                     hydra_rt::println!("[vfs-server] {} calls redirected to the Linux services (/proc, /sys, /dev/pts)", n);
                 }
-                return svcrt::redirect(cx.page(), svc, obj, tail);
+                return redirect_to(cx, svc, obj, tail);
             }
-            TO_KERNEL.fetch_add(1, Ordering::Relaxed);
-            return svcrt::redirect(cx.page(), 0, 0, 0);
+            // wave13 GKW: the calls /sys's service does not take (it serves the stat family,
+            // access, readlink, open): no extended attributes, no changes there
+            SERVED.fetch_add(1, Ordering::Relaxed);
+            return (match cx.nr {
+                191 | 192 => -95, // EOPNOTSUPP
+                194 | 195 => 0,
+                188 | 189 | 197 | 198 => -95,
+                _ => -13, // EACCES
+            }, 0);
         }
     }
     match r {

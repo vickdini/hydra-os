@@ -172,7 +172,8 @@ pub fn link(cx: &Cx) -> Result<i64, i64> {
         let sdir = if dom.is_some() {
             match walk::walk_parent(&ctxt::walker(c)?, &who, ctxt::start(c, &op)?, &op)? {
                 ParentWalked::Found(p) => Some(p.dir),
-                ParentWalked::Redirect(_) => return Err(KERNEL),
+                // (wave13 GKW: another service's tree: no link across)
+                ParentWalked::Redirect(_) => return Err(-18),
             }
         } else {
             None
@@ -292,7 +293,8 @@ pub fn create(cx: &Cx, k: &Call, path: &[u8], flags: u32, mode: u32) -> Result<M
     let p = loop {
         let p = match walk::walk_parent(&k.w, &k.who, start, at)? {
             ParentWalked::Found(p) => p,
-            ParentWalked::Redirect(_) => return Err(KERNEL),
+            // (wave13 GKW: under /proc: lx-proc's)
+            ParentWalked::Redirect(r) => return Err(super::pseudo_redirect(c, &r)),
         };
         // The name exists, though the walk found nothing: a dangling symbolic link to make
         // the target of, or another caller was faster

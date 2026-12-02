@@ -60,6 +60,8 @@ fn bytes_of<T: Copy>(v: &T) -> &[u8] {
 
 /// What vfs-server found for one file.
 struct Found {
+    /// wave13 GKW: the flags of the mount it is in (`LX_VFS_EXEC_MF_*`).
+    mnt_flags: u32,
     ino: u64,
     head: Vec<u8>,
     real: Vec<u8>,
@@ -95,7 +97,7 @@ fn walk(c: &LxCall, flags: u32, path: &[u8], abs: &[u8], head_max: usize) -> Res
     if (h as u64) < o.size.min(256).min(head_max as u64) {
         return Err(Stop::Kernel);
     }
-    Ok(Found { ino: o.ino, head: out[os..os + h].to_vec(), real: out[os + h..os + h + rl].to_vec() })
+    Ok(Found { mnt_flags: o.mnt_flags, ino: o.ino, head: out[os..os + h].to_vec(), real: out[os + h..os + h + rl].to_vec() })
 }
 
 /// `len` bytes of pool object `ino` at `off`.
@@ -187,7 +189,9 @@ fn plan(cx: &Cx) -> Result<(), Stop> {
     let shown = if lexical { abs } else { found.real };
     // (the kernel's copy area: the input, then the room for the plan)
     let room = (LX_DATA_SIZE).saturating_sub(a[5] as usize);
-    let Some(bytes) = execplan::encode_plan(found.ino, interp_ino, &shown, lexical, &pre, &interp_path, room) else { return Err(Stop::Kernel) };
+    let Some(mut bytes) = execplan::encode_plan(found.ino, interp_ino, &shown, lexical, &pre, &interp_path, room) else { return Err(Stop::Kernel) };
+    // wave13 GKW: the program's mount flags, from the walk that found it (head bytes 36..40)
+    bytes[36..40].copy_from_slice(&found.mnt_flags.to_le_bytes());
     cx.copy_out(a[1], &bytes).map_err(|_| Stop::Kernel)?;
     Ok(())
 }

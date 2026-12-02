@@ -612,8 +612,11 @@ fn quotactl(cmd: u64, special: u64, _id: u64, _addr: u64) -> i64 {
     if sub == Q_SYNC && special == 0 {
         return 0;
     }
-    let (ino, _) = match super::vfs::lookup_path(special, true) {
+    // wave13 GKW: the device the file service finds (never the kernel's own walk)
+    let (ino, _) = match crate::lx::fileh::service_lookup(-100i64 as u64, special, true) {
         Ok(v) => v,
+        // (a name served by name, a terminal: no block device)
+        Err(-95) => return ENOTBLK,
         Err(e) => return e,
     };
     let attr = match crate::fs::ZfsClient::getattr(ino) {

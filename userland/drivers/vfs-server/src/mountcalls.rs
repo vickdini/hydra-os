@@ -372,8 +372,8 @@ fn push(ns: u32, t: &MntTable) -> Result<(), i64> {
             Ok(())
         }
         Err(EAGAIN) => Err(EAGAIN_PUT),
-        // (a table the kernel refuses, a namespace that went: the kernel answers)
-        Err(_) => Err(calls::KERNEL),
+        // (a table the kernel refuses, a namespace that went; wave13 GKW: refused)
+        Err(e) => Err(e),
     }
 }
 
@@ -383,19 +383,39 @@ fn push(ns: u32, t: &MntTable) -> Result<(), i64> {
 fn locate(cx: &Cx, t: &MntTable, who: &Ctx, ptr: u64, follow: bool, lenient: bool) -> Result<Loc, i64> {
     let c = &cx.c;
     let path = ctxt::path(cx, ptr, false)?;
-    let text = core::str::from_utf8(&path).map_err(|_| calls::KERNEL)?;
+    let text = core::str::from_utf8(&path).map_err(|_| ktab::EINVAL)?;
     let abs = if path.first() == Some(&b'/') {
         ktab::normalize(text)
     } else {
-        // (relative: only from a working directory at the root, whose path is "/")
+        // (relative: from a working directory at the root, whose path is "/"; wave13 GKW:
+        // or from the working directory's path the kernel shows)
         let root_ino = t.get(t.root).map_or(0, |m| m.root);
         let at_root = c.cwd == 0 || (c.cwd == root_ino && (c.cwd_mnt == 0 || c.cwd_mnt == t.root));
-        if !at_root {
-            return Err(calls::KERNEL);
-        }
-        ktab::normalize(&alloc::format!("/{}", text))
+        let base = if at_root { String::from("/") } else { cwd_path(cx)? };
+        ktab::normalize(&alloc::format!("{}/{}", base, text))
     };
     let found = ctxt::find(c, who, &path, follow);
+    // wave13 GKW: the root of a named mount (proc, devpts: a mount on top of one, bubblewrap's
+    // --proc over the rbind's proc): located by its path, as the kernel located it
+    if let Err(e) = found {
+        // (below a named mount's root, a directory of a proc mount: named by its path in that
+        // mount, `ktab::mount` binds it as that file system's subtree)
+        if let Some(t0) = calls::pseudo_tail(e).filter(|&t0| path.get(t0 as usize..).is_some_and(|r| r.iter().any(|&b| b != b'/'))) {
+            let _ = t0;
+            let inner = t.slots.iter().enumerate().rev().find(|(_, m)| m.as_ref().is_some_and(|m| m.kind == mntrec::MK_NAMED && m.serves.as_deref() == Some("/proc") && abs.starts_with(&alloc::format!("{}/", m.path))));
+            if let Some((i, _)) = inner {
+                return Ok(Loc { path: abs, ino: 0, mnt: i as u32 + 1, is_dir: true });
+            }
+        }
+        if calls::pseudo_tail(e).is_some_and(|t| path.get(t as usize..).is_some_and(|r| r.iter().all(|&b| b == b'/'))) {
+            // (the place of the topmost named mount there: a mount on top of it stacks on the
+            // same mount point, which the walk takes the latest of; a bind's source is that
+            // named mount, `ktab::mount` finds it by path)
+            let top = t.slots.iter().rev().flatten().find(|m| m.kind == mntrec::MK_NAMED && m.path == abs);
+            let (ino, mnt) = top.map_or((0, 0), |m| (m.mountpoint, m.parent));
+            return Ok(Loc { path: abs, ino, mnt, is_dir: true });
+        }
+    }
     // (the first failures of this instance in the log, to tell vfs-server's answer from the
     // kernel's when a program is surprised)
     if let Err(e) = found {
@@ -409,12 +429,23 @@ fn locate(cx: &Cx, t: &MntTable, who: &Ctx, ptr: u64, follow: bool, lenient: boo
     match found {
         Ok((node, attr)) => Ok(Loc { path: abs, ino: node.ino, mnt: node.mnt as u32, is_dir: attr.is_dir() }),
         Err(e) if lenient && (e == ENOENT || e == ENOTDIR) => Ok(Loc { path: abs, ino: 0, mnt: 0, is_dir: false }),
-        // (inside a user namespace of its own the walk has no capabilities here: the kernel
-        // decides what it may see)
-        Err(e) if c.user_ns != 0 && (-4095..0).contains(&e) => Err(calls::KERNEL),
+        // (wave13 GKW: also inside a user namespace of its own: the walk's answer)
         Err(e) => Err(errno_or_kernel(e)),
     }
 }
+
+// wave13 GKW begin
+/// The caller's working directory as the kernel shows it (`LX_FH_CWDPATH`).
+fn cwd_path(cx: &Cx) -> Result<String, i64> {
+    let mut buf = alloc::vec![0u8; 4096];
+    let n = sys::lx_obj(crate::proto::LX_FH_CWDPATH, cx.id, buf.as_mut_ptr() as u64, buf.len() as u64)? as usize;
+    if n > buf.len() {
+        return Err(-36); // ENAMETOOLONG
+    }
+    buf.truncate(n);
+    String::from_utf8(buf).map_err(|_| ktab::EINVAL)
+}
+// wave13 GKW end
 
 /// Paths of mount calls that did not resolve here (the first are logged).
 static LOCATE_ERRS: AtomicU64 = AtomicU64::new(0);

@@ -276,7 +276,11 @@ pub fn handle_desc(c: &LxCall, ino: u64, mnt: u16, is_dir: bool, flags: u32, pat
     d.mnt = mnt as u32;
     d.is_dir = is_dir as u32;
     d.flags = flags & FH_PLAIN;
-    d.path_kind = if path.first() == Some(&b'/') {
+    // (wave13 GKW: a call that followed a magic link: the kernel shows the link target's path
+    // joined with this one)
+    d.path_kind = if c.redirs != 0 && c.redir_obj == crate::proto::LX_VFS_MAGIC {
+        crate::proto::LX_FHP_MAGIC
+    } else if path.first() == Some(&b'/') {
         LX_FHP_ABS
     } else if c.at_kind == LX_AT_CWD {
         LX_FHP_CWD

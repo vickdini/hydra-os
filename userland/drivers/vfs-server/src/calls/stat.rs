@@ -23,7 +23,9 @@ pub fn stat(cx: &Cx) -> Result<i64, i64> {
     // wave12 GFS: FreeBSD's fstat comes as newfstatat(fd, NULL, sb, AT_EMPTY_PATH)
     let fbsd = super::fbsd::is_fbsd(cx);
     let path = if fbsd && path_ptr == 0 && flags & AT_EMPTY_PATH != 0 { alloc::vec::Vec::new() } else { cx.user_cstr(path_ptr)? };
-    let mut attr = if path.is_empty() {
+    let mut attr = if path.is_empty() && ctxt::magic(c) {
+        ctxt::call(c)?.find(c, &path, true)?.1 // wave13 GKW: the link's object
+    } else if path.is_empty() {
         if flags & AT_EMPTY_PATH == 0 {
             return Err(ctxt::ENOENT);
         }
@@ -119,10 +121,22 @@ pub fn statfs(cx: &Cx) -> Result<i64, i64> {
     let path = ctxt::path(cx, cx.args[0], false)?;
     // wave10 GV2: the tree the walk ended in (sysfs, cgroup2, efivarfs, devpts by type)
     let k = ctxt::call(c)?;
+    // wave13 GKW: a file a magic link names (its file system: the pool's or FUSE's)
+    if path.is_empty() && ctxt::magic(c) {
+        let (n, _) = k.find(c, &path, true)?;
+        return statfs_of(cx, n, cx.args[1]);
+    }
     let start = k.start(c, &path)?;
     let (n, track) = match crate::walk::walk_track(&k.w, &k.who, start, &path, 0)? {
         (crate::walk::Walked::Found { node, .. }, t) => (node, t),
-        (crate::walk::Walked::Redirect(r), _) => return Err(super::pseudo_redirect(&r)),
+        // (wave13 GKW: /sys and /dev/pts files by their file system's type; /proc lx-proc's)
+        (crate::walk::Walked::Redirect(r), _) if r.svc == crate::proto::LXS_LINUX => {
+            return super::fbsd::out_statfs(cx, cx.args[1], &enc::statfs_named(0x6265_6572), b"/").map(|_| 0);
+        }
+        (crate::walk::Walked::Redirect(r), _) if r.svc == crate::proto::LXS_TTY => {
+            return super::fbsd::out_statfs(cx, cx.args[1], &enc::statfs_named(0x1cd1), b"/").map(|_| 0);
+        }
+        (crate::walk::Walked::Redirect(r), _) => return Err(super::pseudo_redirect(c, &r)),
     };
     let names: alloc::vec::Vec<&[u8]> = track.names.iter().map(|n| &n[..]).collect();
     let tree = if track.abs {
