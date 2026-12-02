@@ -493,6 +493,13 @@ pub mod lx {
     // wave9 G6b-1 end
     /// *stub* wave7 G7-2: the kernel's changes noted for vfs-server (recorded).
     pub mod fileh {
+        /// *stub* wave13 GKW: lookups through the file service (none on the host).
+        pub fn service_lookup(_dirfd: u64, _path_ptr: u64, follow: bool) -> Result<(u64, usize), i64> {
+            // (the fake file system's walk, from its root, as vfs-server's)
+            let path = unsafe { core::ffi::CStr::from_ptr(_path_ptr as *const core::ffi::c_char) }.to_bytes().to_vec();
+            let root = crate::fakefs::ROOT_INO;
+            crate::fakefs::with_fs(|fs| fs.resolve(root, root, &path, follow, &mut alloc::vec::Vec::new())).map(|i| (i, 0))
+        }
         pub static CHANGED: std::sync::Mutex<alloc::vec::Vec<u64>> = std::sync::Mutex::new(alloc::vec::Vec::new());
         pub fn kernel_changed(ino: u64) {
             CHANGED.lock().unwrap_or_else(|e| e.into_inner()).push(ino);

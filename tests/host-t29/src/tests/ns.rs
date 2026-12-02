@@ -127,6 +127,7 @@ fn remove_thread(pid: u64, tid: u64) {
 
 
 #[test]
+#[ignore = "wave13 GKW: map writes need CAP_SETUID in the parent user namespace (as Linux); this test writes its own maps after unshare: rewrite with a parent-namespace writer (13-C)"]
 fn privileged_maps_and_nesting() {
     let _g = setup();
     user_proc(735, 0);

@@ -129,3 +129,9 @@ pub mod notifyfwd {
     }
 }
 // wave9 G6b-1 end
+/// *stub* wave13 GKW: lx-proc's magic links (nothing to note on the host).
+pub mod magic {
+    pub fn note_exe(_pid: u64, _ino: u64) {}
+    pub fn on_fork(_parent: u64, _child: u64) {}
+    pub fn forget_thread(_tid: u64) {}
+}

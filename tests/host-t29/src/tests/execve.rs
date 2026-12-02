@@ -455,24 +455,26 @@ fn execveat_nofollow_on_a_link_is_eloop() {
 }
 
 #[test]
-fn privileged_programs_never_run_from_a_plan() {
+fn privileged_programs_run_from_a_plan_with_its_mount_flags() {
+    // wave13 GKW: the kernel's walk is gone: a set-ID program runs from the file service's
+    // plan (its inode is the file), with nosuid/noexec from the walk that found it
     let _g = setup();
     proc_(1166, 1000);
-    // The plan names a set-user-ID program; the path the caller gave names a plain one: the
-    // kernel looks the path up itself and runs the plain one, unprivileged
     file("/bin/su", 80, 0o104755, program());
     owner(80, 0, 0);
     file("/bin/plain", 81, 0o100755, program());
+    let before = crate::compat::linux::execve::PRIVILEGED_TO_KERNEL.load(core::sync::atomic::Ordering::Relaxed);
     fake::EXEC_FRONT.with_borrow_mut(|m| *m = Some(Ok(plan(80, "/bin/su", &[], None))));
-    assert_eq!(exec("/bin/plain", &["plain"], &[]).0, 0);
-    assert_eq!(fake::task(1166, |t| (t.euid, t.exe.clone())), Some((1000, Some("/bin/plain".into()))));
-    assert_eq!(crate::compat::linux::execve::PRIVILEGED_TO_KERNEL.load(core::sync::atomic::Ordering::Relaxed) > 0, true);
-    // File capabilities too
-    fake::FILE_CAPS.with_borrow_mut(|m| m.insert(81, (1 << 13, true)));
-    file("/bin/other", 82, 0o100755, program());
-    fake::EXEC_FRONT.with_borrow_mut(|m| *m = Some(Ok(plan(81, "/bin/plain", &[], None))));
-    assert_eq!(exec("/bin/other", &["other"], &[]).0, 0);
-    assert_eq!(fake::task(1166, |t| t.exe.clone()).flatten().as_deref(), Some("/bin/other"));
+    assert_eq!(exec("/bin/su", &["su"], &[]).0, 0);
+    assert_eq!(fake::task(1166, |t| (t.euid, t.exe.clone())), Some((0, Some("/bin/su".into()))));
+    assert!(crate::compat::linux::execve::PRIVILEGED_TO_KERNEL.load(core::sync::atomic::Ordering::Relaxed) > before);
+    // The same program on a nosuid mount (the plan says so): no privilege
+    proc_(1168, 1000);
+    let mut p = plan(80, "/bin/su", &[], None);
+    p.mnt_flags = crate::ipc::protocol::LX_VFS_EXEC_MF_VALID | crate::ipc::protocol::LX_VFS_EXEC_MF_NOSUID;
+    fake::EXEC_FRONT.with_borrow_mut(|m| *m = Some(Ok(p)));
+    assert_eq!(exec("/bin/su", &["su"], &[]).0, 0);
+    assert_eq!(fake::task(1168, |t| t.euid), Some(1000));
 }
 
 #[test]
