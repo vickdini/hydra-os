@@ -121,6 +121,10 @@ pub mod userfaultfd;
 pub mod vfs;
 #[cfg(target_os = "uefi")]
 pub mod xfer;
+/// wave13 G13C: per-process I/O counters (`/proc/<pid>/io`)
+pub mod ioacct;
+/// wave13 G13C: udev's name encoding for the device records
+pub mod udev_names;
 // A host test build (not the UEFI target) supplies these modules itself: the real files it
 // compiles and stubs for the rest (`tests/host-t29`).
 #[cfg(not(target_os = "uefi"))]
@@ -337,6 +341,7 @@ pub fn dispatch_linux_syscall(frame: &mut SyscallFrame) -> i64 {
         Some(r) => r,
         None => dispatch_checked(frame),
     };
+    ioacct::syscall_done(num, r); // wave13 G13C: /proc/<pid>/io
     prof::syscall(num, t0);
     if t0 != 0 {
         prof::slow(num, r, arg0, arg1, arg2, t0);

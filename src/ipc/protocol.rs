@@ -3516,3 +3516,10 @@ pub const LX_PSNAP_W_OOMADJ: u32 = 4;
 /// See [`LX_PSNAP_W_SHIFT`].
 pub const LX_PSNAP_W_MAXUSERNS: u32 = 5;
 // wave13 GKW end
+
+// wave13 G13C begin
+/// `LX_INFO_PROCX` operation: process `pid`'s I/O counters for `/proc/<pid>/io` (the
+/// `ptrace` read rule, as Linux): `out[0..7]` = rchar, wchar, syscr, syscw, read_bytes,
+/// write_bytes, cancelled_write_bytes (`src/compat/linux/ioacct.rs`).
+pub const LX_PX_IO: u64 = 14;
+// wave13 G13C end

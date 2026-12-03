@@ -25,7 +25,9 @@ def run(crate):
     ignored = sum(int(m) for m in re.findall(r"test result: \w+\. \d+ passed; \d+ failed; (\d+) ignored", out))
     errors = [l for l in out.splitlines() if l.startswith("error")][:5]
     fails = [l for l in out.splitlines() if l.strip().startswith("---- ") or "FAILED" in l][:10]
-    return os.path.basename(crate), p.returncode, passed, failed, ignored, errors, fails
+    # (a crate that did not compile prints no "test result" line: rc 101 with 0 passed)
+    built = "test result:" in out
+    return os.path.basename(crate), p.returncode, passed, failed, ignored, errors, fails, built
 
 
 def main():
@@ -35,17 +37,26 @@ def main():
     crates = sorted(os.path.dirname(c) for c in glob.glob(os.path.join(ROOT, "tests", "host*", "Cargo.toml")))
     tot = [0, 0, 0]
     bad = False
+    unbuilt, failing = [], []
     with concurrent.futures.ThreadPoolExecutor(a.j) as ex:
-        for name, rc, p, f, i, errors, fails in ex.map(run, crates):
+        for name, rc, p, f, i, errors, fails, built in ex.map(run, crates):
             tot[0] += p
             tot[1] += f
             tot[2] += i
-            mark = "" if rc == 0 else "   <-- rc %d" % rc
+            if rc != 0:
+                (failing if built else unbuilt).append(name)
+            mark = "" if rc == 0 else ("   <-- rc %d" % rc if built else "   <-- rc %d: DID NOT BUILD" % rc)
             print(f"{name:12} passed {p:5}  failed {f:3}  ignored {i:3}{mark}")
             for l in errors + fails:
                 print("    " + l)
             bad |= rc != 0
     print(f"{'total':12} passed {tot[0]:5}  failed {tot[1]:3}  ignored {tot[2]:3}")
+    if unbuilt:
+        print("FAILED: %d crate(s) did not build (their tests did not run): %s" % (len(unbuilt), ", ".join(unbuilt)))
+    if failing:
+        print("FAILED: %d crate(s) with failing tests or a non-zero exit: %s" % (len(failing), ", ".join(failing)))
+    if not bad:
+        print("OK: all %d crates built and passed" % len(crates))
     raise SystemExit(1 if bad else 0)
 
 

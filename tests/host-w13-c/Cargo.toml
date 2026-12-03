@@ -1,0 +1,16 @@
+[package]
+name = "hydra_hosttests_w13_c"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 13-C's host unit tests (wave 13): /proc/<pid>/io counters (src/compat/linux/ioacct.rs), udev name encoding (src/compat/linux/udev_names.rs)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+spin = "0.9"

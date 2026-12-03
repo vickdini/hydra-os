@@ -503,7 +503,7 @@ fn size_of(f: File) -> u64 {
         File::Static(t) => t.len() as u64,
         // (wave11 GP: the files added in wave 11 say 0, as Linux's `/proc`)
         File::Filesystems | File::Swaps | File::Locks | File::BootId | File::Uuid | File::Asound(_) | File::FdInfo { .. } => 0,
-        File::Pid { file: PidFile::Auxv | PidFile::Cgroup | PidFile::Mountinfo | PidFile::Mounts | PidFile::UidMap | PidFile::GidMap | PidFile::Setgroups | PidFile::OomScoreAdj | PidFile::OomScore, .. } => 0,
+        File::Pid { file: PidFile::Auxv | PidFile::Cgroup | PidFile::Mountinfo | PidFile::Mounts | PidFile::UidMap | PidFile::GidMap | PidFile::Setgroups | PidFile::OomScoreAdj | PidFile::OomScore | PidFile::Io, .. } => 0,
         _ => GEN_SIZE,
     }
 }
@@ -734,7 +734,7 @@ fn entry_ino(dir_tail: &str, name: &str) -> u64 {
 }
 
 /// The names a process directory lists (besides `fd`, `fdinfo`, `ns`, `task`).
-const PID_NAMES: [(&str, u8); 23] = [
+const PID_NAMES: [(&str, u8); 24] = [
     ("fd", text::DT_DIR),
     ("fdinfo", text::DT_DIR),
     ("ns", text::DT_DIR),
@@ -746,6 +746,7 @@ const PID_NAMES: [(&str, u8); 23] = [
     ("comm", text::DT_REG),
     ("environ", text::DT_REG),
     ("gid_map", text::DT_REG),
+    ("io", text::DT_REG), // wave13 G13C
     ("limits", text::DT_REG),
     ("maps", text::DT_REG),
     ("mountinfo", text::DT_REG),
@@ -1040,6 +1041,9 @@ fn make(id: u64, file: File, ipc_ns: u64) -> Result<Vec<u8>, i64> {
             PidFile::OomScoreAdj => text::number_line(procx(id, LX_PX_OOM, pid_word(who), 0, &[])?.1[0] as i64),
             PidFile::OomScore => text::number_line(procx(id, LX_PX_OOM, pid_word(who), 0, &[])?.1[1] as i64),
             // wave11 GP end
+            // wave13 G13C: the kernel's counters (a thread: its process's, as the kernel
+            // keeps them per process)
+            PidFile::Io => text::io(&procx(id, LX_PX_IO, pid_word(who), 0, &[])?.1),
         },
     })
 }

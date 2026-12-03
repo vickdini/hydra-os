@@ -124,3 +124,46 @@ Monitor, System Settings, the session's autostart programs and a FreeBSD program
 from Kickoff through a `.desktop` file are listed with their names, icons, CPU and memory;
 "Quit Application" on one removes it. Programs started from the console or `linux chroot`
 stay in their parent's group.
+
+## Wave 13, Group 13-C: the missing sensors, Read/Write, the disk name
+
+**Networks box and "This page is missing some sensors".** ksystemstats' network plugin
+takes NetworkManager if it answers on the system bus, else its netlink backend (libnl:
+link, address and route dumps). Hydra has no NetworkManager; the netlink dumps were fine
+(`tests/linux/nlprobe.c` runs the plugin's calls through libnl: `eth0` kept, addresses,
+counters). The cause is timing: the backend skips its first update (an invalid
+`QElapsedTimer` gives a negative interval), so a ksystemstats started by D-Bus activation
+has no interfaces for its first half second, and System Monitor's Overview, which starts
+it and asks at once, marks its `network/(?!all).*/...` sensors missing for as long as the
+page stays open (later instances, started while something else was subscribed, had them;
+on Linux the NetworkManager backend adds the devices at start). Hydra now starts
+`ksystemstats --remain` with the session (`/etc/xdg/autostart/hydra-ksystemstats.desktop`,
+written by the kernel's image setup), so it has the interfaces long before System Monitor
+opens and keeps them when the last client goes. Checked in QEMU: with a warm daemon the
+Networks box shows `eth0` with IPv4/IPv6 addresses and rates; what the page still lists as
+missing is `gpu/all/usage` (no supported GPU) and the disk sensors when no disk is mounted.
+
+**Read/Write columns.** They are the rates of `/proc/<pid>/io`'s `read_bytes`/
+`write_bytes`, which Hydra did not have. The kernel now counts per thread
+(`src/compat/linux/ioacct.rs`): `rchar`/`wchar`/`syscr`/`syscw` from the results of the
+read and write family (and `sendfile`, `copy_file_range`), `read_bytes`/`write_bytes` from
+the bytes moved through files in a file system (`Vnode` descriptors; there is no page cache
+to attribute storage reads to). A thread's counts go to its process when it exits and a
+process's to its parent when it ends. lx-proc serves `/proc/<pid>/io` (mode 0400, the
+`ptrace` read rule) from `LX_INFO_PROCX` op `LX_PX_IO` 14. FreeBSD programs are not counted.
+
+**Per-process Download/Upload.** Not done: System Monitor gets them from
+`ksgrd_network_helper`, which captures every packet with libpcap on an `AF_PACKET` socket
+(needs `CAP_NET_RAW`) and maps them to processes through `/proc/net/tcp|udp` socket inodes
+and `/proc/<pid>/fd`. Hydra has no packet capture (`AF_PACKET` is in no service), and
+adding a copy of every packet to a capturing socket is not cheap.
+
+**The disk name.** The kernel wrote GPT partition names and labels into the udev records
+with every space as `_`; udev stores them encoded (`\x20`), and UDisks decodes them, so a
+Windows data partition showed as "Basic_data_partition". The records now use udev's
+encoding (`src/compat/linux/udev_names.rs`), and a partition whose GPT name is only a
+tool's default for its type ("Basic data partition", "Microsoft basic data", "Linux
+filesystem", ...) and whose file system has no label gets no `ID_PART_ENTRY_NAME`: Solid
+then names it by the drive ("<size> Internal Drive (<model>)"). Checked in QEMU on the
+udev record and UDisks' `Name`/`IdLabel` of such a partition; the System Monitor entry
+itself was not seen (a FAT partition could not be mounted from the console in that run).

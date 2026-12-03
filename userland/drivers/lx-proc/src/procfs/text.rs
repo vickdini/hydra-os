@@ -303,6 +303,22 @@ pub fn number_line(n: i64) -> Vec<u8> {
     alloc::format!("{}\n", n).into_bytes()
 }
 
+/// wave13 G13C: `/proc/<pid>/io` from the kernel's counters (`LX_PX_IO`'s words).
+pub fn io(w: &[u64; 11]) -> Vec<u8> {
+    alloc::format!(
+        "rchar: {}
+wchar: {}
+syscr: {}
+syscw: {}
+read_bytes: {}
+write_bytes: {}
+cancelled_write_bytes: {}
+",
+        w[0], w[1], w[2], w[3], w[4], w[5], w[6]
+    )
+    .into_bytes()
+}
+
 /// The IDs of an `LX_PX_FDS`/`TASKS`/`PIDS` answer.
 pub fn u32s(raw: &[u8]) -> Vec<u64> {
     raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64).collect()

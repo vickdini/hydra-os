@@ -479,6 +479,8 @@ pub fn to_clock_ticks(ticks: u64) -> u64 {
 /// * `cred` - The thread's real and saved uid (a zombie's, for signal permission checks).
 pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     super::mount::forget_thread(tid);
+    #[cfg(target_os = "uefi")]
+    super::ioacct::TABLE.thread_exited(pid, tid); // wave13 G13C: its I/O counts stay the process's
     // wave10 G7b-1: an approval lx-proc left for this thread goes with it
     crate::lx::proc::clear_approval(tid);
     crate::lx::magic::forget_thread(tid); // wave13 GKW: its magic-link marks and kept texts
@@ -514,6 +516,9 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     if !now_zombie {
         return;
     }
+    // wave13 G13C: the process's I/O counts go to its parent (Linux: at the reap)
+    #[cfg(target_os = "uefi")]
+    super::ioacct::TABLE.process_ended(pid, &[], ppid);
     // The Linux server forgets the process (its keyrings)
     crate::lx::note(crate::ipc::protocol::LX_NOTE_EXIT, pid, 0, 0);
     // wave10 G7b-1: its prctl records go
