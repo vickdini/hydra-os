@@ -358,6 +358,9 @@ impl Hda {
         self.corb_wp = 0;
         // (a response the stray entry may have produced is skipped)
         self.rirb_rp = (r.r16(RIRBWP) & 0xFF) as usize % self.rirb_entries;
+        // (and acknowledged: with a response count of 1 the controller holds the ring until
+        // the response status is cleared)
+        r.w8(RIRBSTS, 0x05);
         r.w8(CORBCTL, 0x02);
         wait_for(10, || r.r8(CORBCTL) & 2 != 0);
         Ok(())

@@ -18,6 +18,9 @@
 # /freebsd/usr/local/bin/wine exists (the "Wine (FreeBSD)" Open-with entry appears once it
 # does: its TryExec).
 #
+# FreeBSD 15's second repository (FreeBSD-ports-kmods: kernel modules, of no use under Hydra) stops
+# `pkg bootstrap` with an error; the script turns it off in /usr/local/etc/pkg/repos first.
+#
 # Make a backup first (the script refuses to run without BACKUP_DONE=1 for the main pool).
 set -u
 R=/opt/u2604
@@ -33,6 +36,8 @@ if command -v fuser >/dev/null && fuser "$R$POOL" >/dev/null 2>&1; then say "$PO
 if pgrep -x qemu-system-x86_64 >/dev/null && ps -eo args | grep -v grep | grep -q -- "$POOL"; then say "a QEMU process names $POOL"; exit 1; fi
 mountpoint -q $R/proc || mount -t proc proc $R/proc
 for m in sys dev dev/pts; do mountpoint -q $R/$m || mount --bind /$m $R/$m; done
+# (this tree inside the QEMU root, for hydra_run.py)
+case "$TREE" in /mnt/?/*) m=${TREE:0:6}; mkdir -p $R$m; mountpoint -q $R$m || mount --bind $m $R$m ;; esac
 mkdir -p $R/tmp/$TAG
 cp "$ISO" $R/tmp/$TAG/kernel.iso
 t0=$(date +%s)
@@ -41,20 +46,21 @@ say "before: $before"
 chroot $R qemu-img resize "$POOL" +"$GROW" || { say "resize failed"; exit 1; }
 say "resized: $(chroot $R qemu-img info "$POOL" | grep 'virtual size')"
 # One boot: the import grows the pool; then the package
-FB='freebsd /bin/sh -c'
-# (one command: hydra-shell loses what is typed while a command runs)
+# (one command: hydra-shell loses what is typed while a command runs; root through sudo in the
+# Ubuntu root, where /freebsd is the FreeBSD root and the `freebsd` wrapper runs pkg as root)
 cmds=(
-  "$FB 'df -h /; ls -la /usr/local/bin/wine 2>&1; (pkg -N >/dev/null 2>&1 || env ASSUME_ALWAYS_YES=yes pkg bootstrap >/dev/null 2>&1); env ASSUME_ALWAYS_YES=yes pkg install -y wine-devel > /tmp/pkg-wine.log 2>&1; echo PKG-RC=\$?; tail -3 /tmp/pkg-wine.log; ls -la /usr/local/bin/wine; du -sh /usr/local 2>/dev/null; df -h /; sync; echo POST""CHECK'"
+  "linux chroot /ubuntu /usr/bin/bash -c 'df -h /freebsd; ls -la /freebsd/usr/local/bin/wine 2>&1; echo hydra | sudo -S bash -c \"mkdir -p /freebsd/usr/local/etc/pkg/repos; echo FreeBSD-ports-kmods: { enabled: no } > /freebsd/usr/local/etc/pkg/repos/hydra-no-kmods.conf; ASSUME_ALWAYS_YES=yes /usr/local/bin/freebsd pkg install -y wine-devel > /tmp/pkg-wine.log 2>&1; echo PKG-RC=\\\$?; tail -3 /tmp/pkg-wine.log; ls -la /freebsd/usr/local/bin/wine; du -sh /freebsd/usr/local; df -h /freebsd; sync\"; echo POST\"\"CHECK'"
 )
 CMDS=""; for c in "${cmds[@]}"; do CMDS="$CMDS $(printf '%q' "$c")"; done
-chroot $R /bin/bash -c "cd /tmp/$TAG && cp $TREE/tools/hydra_run.py . 2>/dev/null; HYDRA_ISO=/tmp/$TAG/kernel.iso timeout 7200 python3 /tmp/$TAG/hydra_run.py --accel kvm --smp 2 --shared-host --disk $POOL --log /tmp/$TAG/grow.log --boot-wait 300 --wait 5400 --until 'POSTCHECK' $CMDS > /tmp/$TAG/harness.txt 2>&1; echo harness rc=\$?"
+SLOT=; [ -x $R/usr/local/bin/vmslot ] && SLOT=/usr/local/bin/vmslot   # (the shared VM slots, when there)
+chroot $R $SLOT /bin/bash -c "cd /tmp/$TAG && cp $TREE/tools/hydra_run.py . 2>/dev/null; HYDRA_ISO=/tmp/$TAG/kernel.iso timeout 7200 python3 /tmp/$TAG/hydra_run.py --accel kvm --smp 2 --shared-host --disk $POOL --log /tmp/$TAG/grow.log --boot-wait 300 --wait 5400 --until 'POSTCHECK' $CMDS > /tmp/$TAG/harness.txt 2>&1; echo harness rc=\$?"
 t1=$(date +%s)
 L=$R/tmp/$TAG/grow.log
 tr -d '\000\r' < $L | grep -a -E "pool grew|PKG-RC|/usr/local/bin/wine|Avail|hydrapool|PRECHECK|POSTCHECK|out of space|[0-9.]+G[[:space:]]+/usr/local" | grep -v "echo " | head -30
 after=$(chroot $R qemu-img info "$POOL" | grep -E "virtual size|disk size" | tr '\n' ' ')
 say "after: $after"
 say "time: $((t1 - t0)) s (resize + boot + pkg install)"
-if tr -d '\000\r' < $L | grep -aq "PKG-RC=0" && tr -d '\000\r' < $L | grep -aq "^-r.x.*/usr/local/bin/wine"; then
+if tr -d '\000\r' < $L | grep -aq "PKG-RC=0" && tr -d '\000\r' < $L | grep -aq "^[-l]r.x.*/freebsd/usr/local/bin/wine"; then
   say "OK: wine-devel installed; the log is $L"
   rc=0
 else
