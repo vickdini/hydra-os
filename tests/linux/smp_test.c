@@ -58,6 +58,29 @@ static void *thread_work(void *n) {
     return NULL;
 }
 
+// wave13 13-C: sched_getcpu checked deterministically: a thread bound to one CPU
+// (sched_setaffinity) must report that CPU, whatever else the host runs. The CPU each
+// pinned thread saw (-1: it could not be bound; -2: not yet run)
+static int pinned_seen[64];
+static void *pinned_work(void *arg) {
+    long cpu = (long)arg;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    if (sched_setaffinity(0, sizeof set, &set) != 0) {
+        pinned_seen[cpu] = -1;
+        return NULL;
+    }
+    // (a few rounds: the move to the CPU happens at the next switch)
+    int c = -3;
+    for (int i = 0; i < 20 && c != cpu; i++) {
+        sched_yield();
+        c = sched_getcpu();
+    }
+    pinned_seen[cpu] = c;
+    return NULL;
+}
+
 // Runs `threads` threads of this process each doing `n` iterations; returns the wall time
 static double run_threads(int threads, unsigned long n) {
     pthread_t t[8];
@@ -181,8 +204,22 @@ int main(void) {
         for (int j = 0; j < i; j++) seen |= thread_cpu_seen[j] == c;
         distinct += !seen;
     }
+    // (how the free-running threads spread is the host's business: printed, not checked;
+    // 13-C: it failed on a busy host when two threads ended on one CPU)
     printf("     sched_getcpu: %d threads on %d distinct CPUs\n", k, distinct);
-    check(valid && (k == 1 || distinct > 1), "sched_getcpu reports the CPU a thread runs on");
+    check(valid, "sched_getcpu reports a CPU below the CPU count");
+    int pinned_ok = 1, bound = 1;
+    for (long i = 0; i < n && i < 64; i++) {
+        pthread_t pt;
+        pinned_seen[i] = -2;
+        pthread_create(&pt, NULL, pinned_work, (void *)i);
+        pthread_join(pt, NULL);
+        if (pinned_seen[i] == -1) bound = 0;
+        else if (pinned_seen[i] != i) pinned_ok = 0;
+        printf("     pinned to CPU %ld: sched_getcpu %d\n", i, pinned_seen[i]);
+    }
+    check(bound, "sched_setaffinity binds a thread to each CPU");
+    check(pinned_ok, "sched_getcpu reports the CPU a thread is bound to");
 
     // Protecting a page another thread keeps reading (on another CPU) takes effect at once
     page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

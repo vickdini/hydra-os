@@ -1299,9 +1299,11 @@ per-process file capture, `pseudo_via_link`, `gone_proc_pid`, `proc_root_path`),
 lookups (`mount::{note,take,clear,last}_foreign`, `process_root`, `resolve_foreign`), the
 kernel's `/proc` directory listings (`getdents64_proc`, `getdents64_proc_root`), `base_dir`'s
 `/proc` directory bases, `path_exists`. The kernel's `/proc` text in `compat/linux/fs.rs`
-(`PseudoFile`'s /proc variants) is no longer reached by any call but stays until Group SA's
-cgroup change of the same enum is merged (13-C); its text functions remain lx-proc's sources
-through `LX_INFO_PROCX`.
+(`PseudoFile`'s /proc variants, no longer reached by any call) went in 13-C (-331 lines):
+`match_pseudo_path` now knows `/dev/{null,zero,full,random,urandom}`, the CPU range files and
+the cgroup interface files only; `ProcVersion` stays as the admin interface's banner, and the
+text functions lx-proc reads through `LX_INFO_PROCX` (mount tables, boot ID, the per-process
+texts) stay.
 
 **Numbers:** kernel `src/` 120,483 lines at the base (783189b), 121,067 after KW (+1,116,
 -532: the deletions above, and `lx::magic`, writable and chdir snapshots, the foreign handle

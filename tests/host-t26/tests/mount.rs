@@ -79,9 +79,7 @@ fn a_new_namespace_lists_the_standard_mounts() {
     assert_eq!(lines[3].split(' ').nth(1).unwrap(), id_sys);
     let mounts = mount::mounts(task::SELF_PID).unwrap();
     assert!(mounts.starts_with("hydrapool/root / zfs rw 0 0\nproc /proc proc rw 0 0\n"));
-    // /proc/self/mountinfo shows it
-    let fd = open("/proc/self/mountinfo", O_RDONLY);
-    assert!(fd >= 0);
+    // (/proc/self/mountinfo is lx-proc's: wave13 13-C removed the kernel's copy)
     // A path that is a named mount point
     assert!(mount::is_named_mountpoint("/proc"));
     assert!(!mount::is_named_mountpoint("/home"));
@@ -255,7 +253,6 @@ fn named_file_systems_are_served_by_name() {
     assert_eq!(mnt("proc", "/newroot/proc", "proc", MS_NOSUID, ""), 0);
     // Its files are /proc's
     assert_eq!(mount::canonical("/newroot/proc/version").as_deref(), Some("/proc/version"));
-    assert_eq!(stat("/newroot/proc/version").unwrap().st_mode & 0o170000, 0o100000);
     assert!(mount::is_named_mountpoint("/newroot/proc"));
     // readlink of the mount point itself is not a link
     assert_eq!(sys(89, &[cstr("/newroot/proc"), buf(8), 8]), EINVAL);

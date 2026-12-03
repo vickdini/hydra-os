@@ -5,6 +5,7 @@ use super::common::*;
 use crate::compat::linux::ns::{self, *};
 use crate::fs::FileDescriptor;
 use crate::task::with_current_fds_mut;
+use alloc::sync::Arc;
 
 const EPERM: i64 = -1;
 const ESRCH: i64 = -3;
@@ -126,36 +127,58 @@ fn remove_thread(pid: u64, tid: u64) {
 }
 
 
+/// Makes process `pid` the running one with `CAP_SETUID` and `CAP_SETGID` in its own user
+/// namespace (`caps` marks them as the namespace's, not the system's).
+fn privileged_writer(pid: u64) {
+    run(pid);
+    caps(pid, (1 << 6) | (1 << 7));
+}
+
 #[test]
-#[ignore = "wave13 GKW: map writes need CAP_SETUID in the parent user namespace (as Linux); this test writes its own maps after unshare: rewrite with a parent-namespace writer (13-C)"]
 fn privileged_maps_and_nesting() {
+    // wave13 13-C: rewritten for KW's rule (as Linux): a map is written with CAP_SETUID /
+    // CAP_SETGID in the *parent* of the namespace whose map it is, so the privileged writes
+    // come from a process in that parent, not from the namespace's own process
     let _g = setup();
+    user_proc(734, 0); // the writer, in the initial namespace
     user_proc(735, 0);
     assert_eq!(sys_unshare(CLONE_NEWUSER), 0);
-    // Root with CAP_SETUID/SETGID over the system: any map (caps are in_userns now, so give
-    // them back as host capabilities for the test)
+    // Capabilities inside the new namespace do not count for its own maps
     caps(735, (1 << 6) | (1 << 7));
+    assert_eq!(write_file("735/uid_map", b"0 100000 65536"), EPERM, "the namespace's own capabilities");
+    // Root with CAP_SETUID/SETGID in the parent (the initial namespace): any map
+    privileged_writer(734);
     assert_eq!(write_file("735/uid_map", b"0 100000 65536"), 14);
     assert_eq!(write_file("735/gid_map", b"0 100000 65536"), 14);
     assert_eq!(write_file("735/setgroups", b"deny"), EPERM, "after gid_map");
+    run(735);
     assert_eq!(id_for_caller(100_005, false), 5);
     assert_eq!(id_for_caller(5, false), 65534);
-    // A nested namespace maps through both
+    // A nested namespace maps through both: its writer is a process of the first one
+    spawn_as(737, 735, 0, 0);
+    assert!(Arc::ptr_eq(ns_of(737).user.as_ref().unwrap(), ns_of(735).user.as_ref().unwrap()), "the child shares the first namespace");
+    run(735);
     assert_eq!(sys_unshare(CLONE_NEWUSER), 0);
-    caps(735, (1 << 6) | (1 << 7));
-    assert_eq!(write_file("self/uid_map", b"10 5 1"), 6);
+    privileged_writer(737);
+    assert_eq!(write_file("735/uid_map", b"10 5 1"), 6);
+    run(735);
     assert_eq!(id_for_caller(100_005, false), 10);
     assert_eq!(id_for_caller(100_006, false), 65534);
+    // The initial namespace's writer is not in the nested one's parent: no privilege there
+    privileged_writer(734);
+    assert_eq!(write_file("735/gid_map", b"10 5 1"), EPERM, "the grandparent's capabilities");
     // Unprivileged in a nested namespace: the creator's ID as the parent sees it
     user_proc(736, 0);
     assert_eq!(sys_unshare(CLONE_NEWUSER), 0);
-    caps(736, (1 << 6) | (1 << 7));
-    assert_eq!(write_file("self/uid_map", b"1000 0 1"), 8);
-    assert_eq!(write_file("self/gid_map", b"1000 0 1"), 8);
+    privileged_writer(734);
+    assert_eq!(write_file("736/uid_map", b"1000 0 1"), 8);
+    assert_eq!(write_file("736/gid_map", b"1000 0 1"), 8);
+    run(736);
     assert_eq!(sys_unshare(CLONE_NEWUSER), 0, "a child of the mapped namespace");
     caps(736, 0);
     assert_eq!(write_file("self/uid_map", b"0 999 1"), EPERM, "999 is not the creator in the parent");
     assert_eq!(write_file("self/uid_map", b"0 1000 1"), 8, "1000 is the creator as the parent sees it");
+    assert_eq!(write_file("self/gid_map", b"0 1000 1"), EPERM, "groups only after setgroups deny");
     assert_eq!(write_file("self/setgroups", b"deny"), 4);
     assert_eq!(write_file("self/gid_map", b"0 1000 1"), 8);
 }

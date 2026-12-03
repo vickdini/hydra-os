@@ -212,3 +212,8 @@ pub fn file_bytes(read: bool, n: usize) {
         TABLE.with(tid, |a| if read { a.read_bytes += n as u64 } else { a.write_bytes += n as u64 });
     }
 }
+
+/// Host builds: nothing is counted.
+#[cfg(not(target_os = "uefi"))]
+#[inline]
+pub fn syscall_done(_nr: u64, _r: i64) {}

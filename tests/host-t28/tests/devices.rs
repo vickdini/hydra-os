@@ -496,7 +496,7 @@ fn block_devices_sysfs_and_udev() {
     assert!(rec.contains("E:ID_PATH=pci-0000:00:1f.2-ata-1\nE:ID_PATH_TAG=pci-0000_00_1f_2-ata-1\n"), "{rec}");
     assert!(rec.contains("E:UDISKS_IGNORE=1\n") && rec.contains("E:ID_PART_TABLE_TYPE=gpt\nE:ID_PART_TABLE_UUID=13121110-1514-1716-1819-1a1b1c1d1e1f\n"), "{rec}");
     let esp = text("/run/udev/data/b8:1");
-    assert!(esp.contains("E:ID_PART_ENTRY_SCHEME=gpt\n") && esp.contains("E:ID_PART_ENTRY_NAME=EFI_system_partition\n"), "{esp}");
+    assert!(esp.contains("E:ID_PART_ENTRY_SCHEME=gpt\n") && esp.contains("E:ID_PART_ENTRY_NAME=EFI\\x20system\\x20partition\n"), "{esp}"); // (wave13 13-C: udev's encoding; kept: the file system has a label)
     assert!(esp.contains("E:ID_FS_TYPE=vfat\n") && esp.contains("E:ID_FS_VERSION=FAT32\n") && esp.contains("E:ID_FS_UUID=ABCD-1234\n") && esp.contains("E:ID_FS_LABEL=EFI\nE:ID_FS_LABEL_ENC=EFI\n"), "{esp}");
     assert!(esp.contains("E:ID_PART_ENTRY_OFFSET=2048\nE:ID_PART_ENTRY_SIZE=4096\nE:ID_PART_ENTRY_DISK=8:0\n"), "{esp}");
     let pool = text("/run/udev/data/b8:2");

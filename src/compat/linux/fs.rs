@@ -33,64 +33,16 @@ pub enum PseudoFile {
     DevFull,
     /// `/dev/urandom` and `/dev/random`: generates pseudo-random bytes on read.
     DevUrandom,
-    /// `/proc/version`: reports the kernel release and compiler version banner.
+    /// The kernel release and compiler banner (`/proc/version`'s text, for the admin interface;
+    /// lx-proc serves the file).
     ProcVersion,
-    /// `/proc/meminfo`: reports total and free kernel heap memory in `kB`.
-    ProcMeminfo,
-    /// `/proc/swaps`: the active swap areas.
-    ProcSwaps,
-    /// `/proc/locks`: the file locks held.
-    ProcLocks,
-    /// `/proc/net/{tcp,udp,tcp6,udp6,dev,unix}`: sockets and interfaces (index into
-    /// [`PROC_NET`]).
-    ProcNet(u8),
-    /// `/proc/filesystems`: the file system types.
-    ProcFilesystems,
-    /// `/proc/cpuinfo`: reports `x86_64` processor identification and feature flags.
-    ProcCpuinfo,
     /// `/sys/devices/system/cpu/{online,possible,present}`: the CPUs ("0-3").
     CpuRange,
-    /// `/proc/stat`: CPU time per CPU (user, system, idle), boot time, process counts.
-    ProcStat,
-    /// `/proc/uptime`: seconds since boot, and idle seconds summed over the CPUs.
-    ProcUptime,
-    /// `/proc/loadavg`: load averages, running and total tasks, the last process ID.
-    ProcLoadavg,
-    /// `/proc/self/maps`: reports the virtual memory regions of the calling process.
-    ProcSelfMaps,
-    /// `/proc/self/auxv`: exposes the raw ELF auxiliary vector of the calling process.
-    ProcSelfAuxv,
-    /// `/proc/self/mountinfo` (and `/proc/<pid>/mountinfo`): the mount table, detailed.
-    ProcMountinfo,
-    /// `/proc/mounts` (`/proc/self/mounts`): the mount table in `fstab` format.
-    ProcMounts,
-    /// `/proc/<pid>/cmdline`, `comm` and `fdinfo/<fd>` (the path after `/proc/`). Their
-    /// text is captured when opened ([`proc_pid_file_text`]); reads through the path see EOF.
-    ProcPidFile(alloc::string::String),
-    /// Static read-only byte slice pseudo-file (e.g. `/proc/sys/fs/inotify/max_user_watches`).
-    ProcStatic(&'static [u8]),
-    /// `/proc/sys/kernel/random/boot_id` (`true`: one UUID per boot) and `uuid` (`false`: a
-    /// new random UUID on every read).
-    ProcUuid(bool),
-    /// `/proc/keys`: the keys the caller may view
-    ProcKeys,
-    /// Virtual directory under `/proc` (e.g. `/proc/self/task`, `/proc/self/fd`, `/proc/<pid>/task`).
-    ProcDir(alloc::string::String),
     // wave13 GSA begin: every interface file of a group, served by `super::cgroup`
     /// `/sys/fs/cgroup<group>/cgroup.<file>`: an interface file of a control group (`group` is
     /// empty for the root), e.g. `cgroup.procs` (writing a process ID moves the process there).
     Cgroup(alloc::string::String, super::cgroup::Kind),
     // wave13 GSA end
-    /// `/proc/<pid>/uid_map`, `gid_map`, `setgroups` and `ns/<kind>` (the path after
-    /// `/proc/`): read and written through [`super::ns`].
-    ProcNs(alloc::string::String),
-    /// `/proc/sys/user/max_user_namespaces` (per user namespace, writable there).
-    MaxUserNs,
-    /// `/proc/<pid>/oom_score_adj` and `oom_score` (the path after `/proc/`).
-    ProcOom(alloc::string::String),
-    /// `/proc/asound/...` (the path after `/proc/asound/`): the sound card's state, from
-    /// [`super::snd::proc_text`].
-    ProcSnd(alloc::string::String),
 }
 
 /// Where the cgroup v2 hierarchy is mounted.
@@ -135,26 +87,6 @@ devpts /dev/pts devpts rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=000 0 0
 tmpfs /run tmpfs rw,nosuid,nodev,noexec,relatime,mode=755 0 0
 ";
 
-/// The socket, interface and routing tables under `/proc/net`.
-const PROC_NET: [&str; 12] = ["tcp", "udp", "tcp6", "udp6", "dev", "unix", "route", "ipv6_route", "if_inet6", "arp", "snmp", "snmp6"];
-
-/// `/proc/net/<table>`, `/proc/self/net/<table>` or `/proc/<pid>/net/<table>` (one network
-/// namespace view per caller, as `/proc/net` links to `self/net`).
-fn proc_net_index(path: &str) -> Option<u8> {
-    let rest = path.strip_prefix("/proc/")?;
-    let table = match rest.strip_prefix("net/") {
-        Some(t) => t,
-        None => {
-            let (who, t) = rest.split_once("/net/")?;
-            if who != "self" && !who.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            t
-        }
-    };
-    PROC_NET.iter().position(|&n| n == table).map(|i| i as u8)
-}
-
 /// Matches a normalized filesystem path against known `/dev` and `/proc` pseudo-files.
 ///
 /// # Arguments
@@ -169,63 +101,8 @@ pub fn match_pseudo_path(path: &str) -> Option<PseudoFile> {
         "/dev/zero" => Some(PseudoFile::DevZero),
         "/dev/full" => Some(PseudoFile::DevFull),
         "/dev/urandom" | "/dev/random" => Some(PseudoFile::DevUrandom),
-        "/proc/version" => Some(PseudoFile::ProcVersion),
-        "/proc/meminfo" => Some(PseudoFile::ProcMeminfo),
-        "/proc/swaps" => Some(PseudoFile::ProcSwaps),
-        "/proc/locks" => Some(PseudoFile::ProcLocks),
-        p if proc_net_index(p).is_some() => proc_net_index(p).map(PseudoFile::ProcNet),
-        "/proc/filesystems" => Some(PseudoFile::ProcFilesystems),
-        "/proc/sys/kernel/dmesg_restrict" => Some(PseudoFile::ProcStatic(b"1\n")),
-        "/proc/sys/net/ipv4/conf/default/forwarding" | "/proc/sys/net/ipv6/conf/default/forwarding" | "/proc/sys/net/ipv4/ip_forward" => {
-            Some(PseudoFile::ProcStatic(b"0\n"))
-        }
-        "/proc/sys/net/ipv4/ip_default_ttl" | "/proc/sys/net/ipv6/conf/default/hop_limit" => Some(PseudoFile::ProcStatic(b"64\n")),
-        "/proc/cpuinfo" => Some(PseudoFile::ProcCpuinfo),
-        "/proc/stat" => Some(PseudoFile::ProcStat),
-        "/proc/uptime" => Some(PseudoFile::ProcUptime),
-        "/proc/loadavg" => Some(PseudoFile::ProcLoadavg),
         "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/possible" | "/sys/devices/system/cpu/present" => Some(PseudoFile::CpuRange),
-        "/proc/self/maps" => Some(PseudoFile::ProcSelfMaps),
-        "/proc/self/auxv" => Some(PseudoFile::ProcSelfAuxv),
-        "/proc/self/mountinfo" | "/proc/thread-self/mountinfo" => Some(PseudoFile::ProcMountinfo),
-        "/proc/mounts" | "/proc/self/mounts" | "/proc/thread-self/mounts" => Some(PseudoFile::ProcMounts),
-        "/proc/sys/fs/inotify/max_user_watches" => Some(PseudoFile::ProcStatic(b"1048576\n")),
-        "/proc/sys/fs/inotify/max_user_instances" => Some(PseudoFile::ProcStatic(b"1024\n")),
-        "/proc/sys/fs/inotify/max_queued_events" => Some(PseudoFile::ProcStatic(b"16384\n")),
-        // The IDs unmapped users and groups show as in a user namespace (see super::ns)
-        "/proc/sys/kernel/overflowuid" | "/proc/sys/kernel/overflowgid" | "/proc/sys/fs/overflowuid" | "/proc/sys/fs/overflowgid" => {
-            Some(PseudoFile::ProcStatic(b"65534\n"))
-        }
-        "/proc/sys/user/max_user_namespaces" => Some(PseudoFile::MaxUserNs),
-        "/proc/sys/kernel/random/boot_id" => Some(PseudoFile::ProcUuid(true)),
-        "/proc/sys/kernel/random/uuid" => Some(PseudoFile::ProcUuid(false)),
-        "/proc/keys" => Some(PseudoFile::ProcKeys),
-        "/proc/sys/kernel/random/entropy_avail" | "/proc/sys/kernel/random/poolsize" => Some(PseudoFile::ProcStatic(b"256\n")),
-        // POSIX message queue limits (see super::mqueue)
-        "/proc/sys/fs/mqueue/msg_max" | "/proc/sys/fs/mqueue/msg_default" => Some(PseudoFile::ProcStatic(b"10\n")),
-        "/proc/sys/fs/mqueue/msgsize_max" | "/proc/sys/fs/mqueue/msgsize_default" => Some(PseudoFile::ProcStatic(b"8192\n")),
-        "/proc/sys/fs/mqueue/queues_max" => Some(PseudoFile::ProcStatic(b"256\n")),
-        // System V IPC limits (see super::sysv)
-        "/proc/sys/kernel/shmmax" => Some(PseudoFile::ProcStatic(b"1099511627776\n")),
-        "/proc/sys/kernel/shmall" => Some(PseudoFile::ProcStatic(b"268435456\n")),
-        "/proc/sys/kernel/shmmni" => Some(PseudoFile::ProcStatic(b"4096\n")),
-        "/proc/sys/kernel/sem" => Some(PseudoFile::ProcStatic(b"32000\t1024000000\t500\t32000\n")),
-        "/proc/sys/kernel/msgmax" => Some(PseudoFile::ProcStatic(b"8192\n")),
-        "/proc/sys/kernel/msgmnb" => Some(PseudoFile::ProcStatic(b"16384\n")),
-        "/proc/sys/kernel/msgmni" => Some(PseudoFile::ProcStatic(b"32000\n")),
-        // wave10 G8-1: Yama scope 0 ("classic ptrace permissions"): what Hydra enforces
-        // (`lx::ptrace_rules`; no Yama restrictions); gdb and others read it to explain a refusal
-        "/proc/sys/kernel/yama/ptrace_scope" => Some(PseudoFile::ProcStatic(b"0\n")),
-        "/proc/sys/kernel/perf_event_paranoid" => Some(PseudoFile::ProcStatic(b"2\n")),
-        // /proc/<pid>/oom_score_adj and oom_score
-        p if p.starts_with("/proc/asound/") && super::snd::is_proc_file(p) => Some(PseudoFile::ProcSnd(alloc::string::String::from(&p[13..]))),
-        p if OOM_FILES && p.starts_with("/proc/") && is_oom_file(&p[6..]) => Some(PseudoFile::ProcOom(alloc::string::String::from(&p[6..]))),
-        p if is_proc_dir(p) => Some(PseudoFile::ProcDir(alloc::string::String::from(p))),
-        p if p.starts_with("/proc/") && p.ends_with("/mountinfo") && p[6..p.len() - 10].bytes().all(|b| b.is_ascii_digit()) => {
-            Some(PseudoFile::ProcMountinfo)
-        }
-        p if p.starts_with("/proc/") && super::ns::is_ns_file(&p[6..]) => Some(PseudoFile::ProcNs(alloc::string::String::from(&p[6..]))),
-        p if p.starts_with("/proc/") && is_proc_pid_file(&p[6..]) => Some(PseudoFile::ProcPidFile(alloc::string::String::from(&p[6..]))),
+        // wave13 G13C: the kernel's `/proc` files went (KW: every `/proc` path call is lx-proc's)
         // wave13 GSA: a control group's interface files
         p => super::cgroup::file_of(p).map(|(group, kind)| PseudoFile::Cgroup(group, kind)),
     }
@@ -308,45 +185,6 @@ pub(crate) fn live_environ(pid: u64) -> Option<alloc::vec::Vec<u8>> {
     Some(out)
 }
 // wave10 G7b-2 end
-
-/// Whether `rest` (a path after `/proc/`) names `<pid>/cmdline`, `<pid>/comm` or
-/// `<pid>/fdinfo/<fd>`, with `<pid>` also `self` or `thread-self`. Takes no locks: path
-/// lookups run under the scheduler lock.
-///
-/// # Arguments
-///
-/// * `rest` - Path suffix following `/proc/`.
-///
-/// # Returns
-///
-/// `true` if the path matches a known process-specific `/proc` virtual file.
-fn is_proc_pid_file(rest: &str) -> bool {
-    let Some((who, file)) = rest.split_once('/') else { return false };
-    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    (who == "self" || who == "thread-self" || numeric(who))
-        && (matches!(file, "cmdline" | "comm" | "status" | "stat" | "statm" | "cgroup" | "auxv" | "maps" | "limits")
-            || file.strip_prefix("fdinfo/").is_some_and(numeric)
-            || file.strip_prefix("task/").and_then(|r| r.split_once('/')).is_some_and(|(t, f)| numeric(t) && matches!(f, "status" | "stat" | "comm")))
-}
-
-/// Serve `/proc/<pid>/oom_score_adj` and `oom_score` (see [`match_pseudo_path`]).
-const OOM_FILES: bool = true;
-
-/// Whether `rest` (a path after `/proc/`) is `<pid>/oom_score_adj` or `<pid>/oom_score`.
-fn is_oom_file(rest: &str) -> bool {
-    let Some((who, file)) = rest.split_once('/') else { return false };
-    (who == "self" || (!who.is_empty() && who.bytes().all(|b| b.is_ascii_digit()))) && matches!(file, "oom_score_adj" | "oom_score")
-}
-
-/// Process ID and file name of a `/proc/<pid>/<file>` path (after `/proc/`).
-fn pid_and_file(rest: &str) -> Option<(u64, &str)> {
-    let (who, file) = rest.split_once('/')?;
-    let pid = match who {
-        "self" | "thread-self" => super::proc::current_ids().1,
-        n => super::ns::pid_from_caller(n.parse().ok()?),
-    };
-    Some((pid, file))
-}
 
 /// Text of `/proc/<pid>/cmdline`, `comm` or `fdinfo/<fd>` (`rest` is the path after
 /// `/proc/`), or `None` if the process or descriptor does not exist.
@@ -601,109 +439,12 @@ impl PseudoFile {
                 let content = b"Linux version 6.8.0-hydra (gcc-13 / rustc-1.80) #1 SMP PREEMPT Hydra Microkernel\n";
                 read_slice(content, cursor, buf)
             }
-            PseudoFile::ProcMeminfo => {
-                // Physical memory (as sysinfo reports it); no swap. System monitors read
-                // the swap and cache lines too and show garbage when they are missing.
-                let fa = crate::memory::frame_allocator::FRAME_ALLOCATOR.lock();
-                let (total, free) = (fa.total_usable_memory() / 1024, fa.free_memory() / 1024);
-                drop(fa);
-                // The kernel's page cache: what only it keeps counts as available (it is
-                // given back when memory runs short). File data the ZFS server caches is that
-                // program's own memory, as ZFS's ARC is on Linux
-                let (cached, reclaimable) = super::mm::cache_pages();
-                let (cached, reclaimable) = (cached as u64 * 4, reclaimable as u64 * 4);
-                let available = (free + reclaimable).min(total);
-                let mut text =
-                    alloc::format!("MemTotal:       {:8} kB\nMemFree:        {:8} kB\nMemAvailable:   {:8} kB\n", total, free, available);
-                let (swap_total, swap_free) = super::admin::swap_kib();
-                for field in ["Buffers", "Cached", "SwapCached", "SwapTotal", "SwapFree", "Shmem", "SReclaimable", "SUnreclaim"] {
-                    let v = match field {
-                        "Cached" => cached,
-                        "SwapTotal" => swap_total,
-                        "SwapFree" => swap_free,
-                        _ => 0,
-                    };
-                    text.push_str(&alloc::format!("{:<16}{:8} kB\n", alloc::format!("{}:", field), v));
-                }
-                read_slice(text.as_bytes(), cursor, buf)
-            }
-            PseudoFile::ProcSwaps => read_slice(super::admin::swaps_text().as_bytes(), cursor, buf),
-            PseudoFile::ProcLocks => read_slice(super::locks::proc_locks().as_bytes(), cursor, buf),
-            PseudoFile::ProcNet(i) => {
-                let text = match PROC_NET[*i as usize] {
-                    "unix" => crate::lx::proc_net_unix_text().unwrap_or_default(),
-                    // Internet sockets in linux-server (wave 5): it lists them
-                    t => crate::lx::proc_net_text(t)
-                        .or_else(|| super::rtnetlink::proc_net_text(t))
-                        .unwrap_or_default(),
-                };
-                read_slice(text.as_bytes(), cursor, buf)
-            }
-            PseudoFile::ProcFilesystems => read_slice(super::admin::filesystems_text().as_bytes(), cursor, buf),
-            PseudoFile::ProcStat => read_slice(proc_stat_text().as_bytes(), cursor, buf),
-            PseudoFile::ProcUptime => {
-                let up = crate::arch::pit::now_ns() / 10_000_000; // hundredths of a second
-                let n = crate::arch::smp::online().max(1);
-                let idle: u64 = (0..n).map(|c| super::proc::to_clock_ticks(cpu_ticks(c)[crate::task::scheduler::CPU_IDLE])).sum();
-                let text = alloc::format!("{}.{:02} {}.{:02}\n", up / 100, up % 100, idle / 100, idle % 100);
-                read_slice(text.as_bytes(), cursor, buf)
-            }
-            PseudoFile::ProcLoadavg => {
-                let l = |i: usize| crate::task::scheduler::LOAD_AVG[i].load(core::sync::atomic::Ordering::Relaxed);
-                let f = |v: u64| alloc::format!("{}.{:02}", v >> 11, ((v & 2047) * 100) >> 11);
-                let (running, total) = crate::task::SCHEDULER.lock().task_counts();
-                let last = super::proc::PROCS.lock().keys().next_back().copied().unwrap_or(0);
-                let text = alloc::format!("{} {} {} {}/{} {}\n", f(l(0)), f(l(1)), f(l(2)), running, total, last);
-                read_slice(text.as_bytes(), cursor, buf)
-            }
-            PseudoFile::ProcCpuinfo => {
-                // One entry per CPU online
-                let n = crate::arch::smp::online();
-                let mut text = alloc::string::String::new();
-                for i in 0..n {
-                    text.push_str(&alloc::format!(
-                        "processor\t: {i}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 1\nmodel name\t: x86_64 Hydra Virtual CPU\nphysical id\t: 0\nsiblings\t: {n}\ncore id\t\t: {i}\ncpu cores\t: {n}\napicid\t\t: {i}\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss syscall nx lm\n\n"
-                    ));
-                }
-                read_slice(text.as_bytes(), cursor, buf)
-            }
             PseudoFile::CpuRange => {
                 let n = crate::arch::smp::online();
                 let text = if n > 1 { alloc::format!("0-{}\n", n - 1) } else { alloc::string::String::from("0\n") };
                 read_slice(text.as_bytes(), cursor, buf)
             }
-            PseudoFile::ProcSelfAuxv => {
-                let auxv = super::process::current_auxv();
-                read_slice(&auxv, cursor, buf)
-            }
-            // A mount namespace of its own lists its own table
-            PseudoFile::ProcMountinfo => match super::mount::mountinfo(super::proc::current_ids().1) {
-                Some(t) => read_slice(t.as_bytes(), cursor, buf),
-                None => read_slice(alloc::format!("{}{}", MOUNTINFO, super::fuse::ns0_mountinfo_text()).as_bytes(), cursor, buf),
-            },
-            PseudoFile::ProcMounts => match super::mount::mounts(super::proc::current_ids().1) {
-                Some(t) => read_slice(t.as_bytes(), cursor, buf),
-                None => read_slice(alloc::format!("{}{}", MOUNTS, super::fuse::ns0_mounts_text()).as_bytes(), cursor, buf),
-            },
-            PseudoFile::ProcPidFile(_) => 0,
-            PseudoFile::ProcOom(rest) => match pid_and_file(rest).and_then(|(pid, f)| super::proc::oom_file_text(pid, f)) {
-                Some(text) => read_slice(text.as_bytes(), cursor, buf),
-                None => 0,
-            },
-            PseudoFile::MaxUserNs => read_slice(super::ns::max_user_namespaces_text().as_bytes(), cursor, buf),
-            PseudoFile::ProcNs(rest) if rest.contains("/ns/") => 0,
-            PseudoFile::ProcNs(rest) => read_slice(super::ns::read_file(rest).as_bytes(), cursor, buf),
             PseudoFile::Cgroup(group, kind) => read_slice(super::cgroup::text(group, *kind).as_bytes(), cursor, buf), // wave13 GSA
-            PseudoFile::ProcStatic(content) => read_slice(content, cursor, buf),
-            PseudoFile::ProcSnd(rest) => read_slice(super::snd::proc_text(rest).unwrap_or_default().as_bytes(), cursor, buf),
-            PseudoFile::ProcUuid(boot) => read_slice(uuid_text(*boot).as_bytes(), cursor, buf),
-            // From lx-sec (the keys are its own)
-            PseudoFile::ProcKeys => read_slice(crate::lx::proc_keys_text().unwrap_or_default().as_bytes(), cursor, buf),
-            PseudoFile::ProcDir(_) => 0,
-            PseudoFile::ProcSelfMaps => {
-                let text = super::mm::current_mm().map(|m| m.lock().maps_text()).unwrap_or_default();
-                read_slice(text.as_bytes(), cursor, buf)
-            }
         }
     }
 
@@ -723,13 +464,7 @@ impl PseudoFile {
             // wave13 GSA: a process ID ("0": the writer) moves that whole process into the
             // group, under the delegation rules (`super::cgroup::write` gives the errors)
             PseudoFile::Cgroup(group, kind) => super::cgroup::write(group, *kind, buf).unwrap_or(0),
-            PseudoFile::ProcNs(rest) => super::ns::write_file(rest, buf).max(0) as usize,
-            PseudoFile::MaxUserNs => super::ns::set_max_user_namespaces(buf).max(0) as usize,
-            PseudoFile::ProcOom(rest) => match pid_and_file(rest) {
-                Some((pid, "oom_score_adj")) => super::proc::write_oom_score_adj(pid, buf).max(0) as usize,
-                _ => 0,
-            },
-            _ => 0, // /proc is read-only
+            _ => 0,
         }
     }
 
@@ -751,39 +486,6 @@ impl PseudoFile {
                 statbuf.st_size = 0;
             }
             PseudoFile::Cgroup(group, kind) => super::cgroup::stat(group, *kind, statbuf), // wave13 GSA
-            PseudoFile::ProcOom(rest) => {
-                statbuf.st_mode = S_IFREG | if rest.ends_with("_adj") { 0o644 } else { 0o444 };
-                statbuf.st_size = 0;
-            }
-            PseudoFile::ProcNs(rest) => {
-                // ns/<kind> stats as the namespace (nsfs inodes are regular files, 0444)
-                statbuf.st_mode = S_IFREG | if rest.contains("/ns/") { 0o444 } else { 0o644 };
-                statbuf.st_size = 0;
-                // wave11 GP: its inode number and nsfs's device (0:4), as lx-proc's `stat`
-                // of the link shows them (programs compare them to tell namespaces apart)
-                if let Some((who, kind)) = rest.split_once("/ns/") {
-                    let pid = if who == "self" || who == "thread-self" { super::proc::current_ids().1 } else { who.parse().map(super::ns::pid_from_caller).unwrap_or(0) };
-                    if let Some(ino) = super::ns::ns_ino_of(pid, kind) {
-                        statbuf.st_ino = ino;
-                        statbuf.st_dev = 4;
-                    }
-                }
-            }
-            PseudoFile::ProcDir(path) => {
-                statbuf.st_mode = S_IFDIR | 0o555;
-                statbuf.st_size = 4096;
-                // A directory links "." and ".." plus one per subdirectory: for task/ that is
-                // one per thread (Chromium counts threads this way and checks it is above 2)
-                statbuf.st_nlink = 2;
-                if let Some(rest) = path.trim_end_matches('/').strip_prefix("/proc/").and_then(|r| r.strip_suffix("/task")) {
-                    let pid = if rest == "self" || rest == "thread-self" { super::proc::current_ids().1 } else { rest.parse().unwrap_or(0) };
-                    statbuf.st_nlink += super::proc::thread_ids_of(pid).len() as u64;
-                }
-            }
-            PseudoFile::ProcStatic(content) => {
-                statbuf.st_mode = S_IFREG | 0o444;
-                statbuf.st_size = content.len() as i64;
-            }
             _ => {
                 statbuf.st_mode = S_IFREG | 0o444;
                 statbuf.st_size = 512;
@@ -796,7 +498,7 @@ impl PseudoFile {
 static BOOT_ID: spin::Mutex<Option<[u8; 16]>> = spin::Mutex::new(None);
 
 /// A random (version 4) UUID as text with a newline: this boot's ID (`boot`), or a new one.
-pub(crate) fn uuid_text(boot: bool) -> alloc::string::String {
+pub fn uuid_text(boot: bool) -> alloc::string::String {
     let mut b = [0u8; 16];
     if boot {
         let mut id = BOOT_ID.lock();
@@ -878,33 +580,4 @@ pub fn proc_link(path: &str) -> Option<alloc::string::String> {
             }
         }
     }
-}
-
-/// The timer ticks CPU `cpu` spent in user mode, kernel mode and idle.
-fn cpu_ticks(cpu: usize) -> [u64; 3] {
-    let t = &crate::task::scheduler::CPU_TIMES[cpu.min(crate::arch::smp::MAX_CPUS - 1)];
-    [0, 1, 2].map(|k| t[k].load(core::sync::atomic::Ordering::Relaxed))
-}
-
-/// The text of `/proc/stat`: per CPU (and summed) user, nice, system, idle, iowait, irq,
-/// softirq, steal, guest and guest_nice times in clock ticks; then the boot time and the
-/// process counts (as `top`, `vmstat` and system monitors read them).
-fn proc_stat_text() -> alloc::string::String {
-    let n = crate::arch::smp::online().max(1);
-    let ct = super::proc::to_clock_ticks;
-    let per: alloc::vec::Vec<[u64; 3]> = (0..n).map(|c| cpu_ticks(c).map(ct)).collect();
-    let line = |name: &str, t: [u64; 3]| alloc::format!("{} {} 0 {} {} 0 0 0 0 0 0\n", name, t[0], t[1], t[2]);
-    let total = per.iter().fold([0u64; 3], |a, t| [a[0] + t[0], a[1] + t[1], a[2] + t[2]]);
-    let mut text = line("cpu ", total);
-    for (i, t) in per.iter().enumerate() {
-        text.push_str(&line(&alloc::format!("cpu{}", i), *t));
-    }
-    let boot = crate::arch::rtc::now().0.saturating_sub(crate::arch::pit::now_ns() / 1_000_000_000);
-    let (running, _) = crate::task::SCHEDULER.lock().task_counts();
-    let procs = super::proc::PROCS.lock().len();
-    text.push_str(&alloc::format!(
-        "intr 0\nctxt 0\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked 0\n",
-        boot, procs, running.max(1)
-    ));
-    text
 }

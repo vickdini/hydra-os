@@ -1,4 +1,6 @@
-//! fs.rs: the pseudo files of /dev and /proc (matching, contents, writes, stat, links).
+//! fs.rs: the pseudo files of /dev, the CPU range and the cgroup files (matching, contents,
+//! writes, stat), the `/proc` texts the kernel still makes for lx-proc, and the links.
+//! (wave13 13-C: the kernel's `/proc` files went: every `/proc` path call is lx-proc's.)
 mod common;
 use common::*;
 use lx::fs::{self as pfs, PseudoFile};
@@ -38,129 +40,56 @@ fn devices() {
     assert_eq!(pfs::match_pseudo_path("/dev/urandom").unwrap().write(b"x"), 1);
     assert_eq!(pfs::match_pseudo_path("/dev/null").unwrap().write(b"abc"), 3);
     assert_eq!(pfs::match_pseudo_path("/dev/full").unwrap().write(b"abc"), 0);
-    assert_eq!(pfs::match_pseudo_path("/proc/version").unwrap().write(b"abc"), 0);
+    assert_eq!(PseudoFile::ProcVersion.write(b"abc"), 0);
     assert!(pfs::match_pseudo_path("/dev/sda").is_none());
     assert!(pfs::match_pseudo_path("/etc/passwd").is_none());
 }
 
 #[test]
-fn static_and_system_files() {
+fn proc_paths_are_not_the_kernels() {
     let _e = setup();
-    assert!(text("/proc/version").starts_with("Linux version 6.8.0-hydra"));
-    let m = text("/proc/meminfo");
-    assert!(m.starts_with("MemTotal:        8388608 kB\nMemFree:         6291456 kB\nMemAvailable:    6291472 kB\n"));
-    assert!(m.contains("Cached:               40 kB\n"));
-    assert!(m.contains("SwapTotal:          2048 kB\n") && m.contains("SwapFree:           1024 kB\n"));
-    assert!(text("/proc/swaps").starts_with("Filename"));
-    assert_eq!(text("/proc/filesystems"), "nodev\tproc\n\tzfs\n");
-    assert_eq!(text("/proc/sys/kernel/dmesg_restrict"), "1\n");
-    assert_eq!(text("/proc/sys/net/ipv4/ip_forward"), "0\n");
-    assert_eq!(text("/proc/sys/net/ipv6/conf/default/hop_limit"), "64\n");
-    assert_eq!(text("/proc/sys/fs/inotify/max_user_watches"), "1048576\n");
-    assert_eq!(text("/proc/sys/fs/inotify/max_user_instances"), "1024\n");
-    assert_eq!(text("/proc/sys/fs/inotify/max_queued_events"), "16384\n");
-    assert_eq!(text("/proc/sys/kernel/overflowuid"), "65534\n");
-    assert_eq!(text("/proc/sys/kernel/random/entropy_avail"), "256\n");
-    assert_eq!(text("/proc/sys/fs/mqueue/msg_max"), "10\n");
-    assert_eq!(text("/proc/sys/fs/mqueue/msgsize_max"), "8192\n");
-    assert_eq!(text("/proc/sys/fs/mqueue/queues_max"), "256\n");
-    assert_eq!(text("/proc/sys/kernel/shmmax"), "1099511627776\n");
-    assert_eq!(text("/proc/sys/kernel/shmall"), "268435456\n");
-    assert_eq!(text("/proc/sys/kernel/shmmni"), "4096\n");
-    assert_eq!(text("/proc/sys/kernel/sem"), "32000\t1024000000\t500\t32000\n");
-    assert_eq!(text("/proc/sys/kernel/msgmax"), "8192\n");
-    assert_eq!(text("/proc/sys/kernel/msgmnb"), "16384\n");
-    assert_eq!(text("/proc/sys/kernel/msgmni"), "32000\n");
-    assert_eq!(text("/proc/sys/kernel/yama/ptrace_scope"), "0\n");
-    assert_eq!(text("/proc/sys/kernel/perf_event_paranoid"), "2\n");
-    assert_eq!(text("/proc/sys/user/max_user_namespaces"), "15000\n");
-    assert_eq!(pfs::match_pseudo_path("/proc/sys/user/max_user_namespaces").unwrap().write(b"5\n"), 2);
+    // (wave13 13-C) lx-proc serves all of /proc: the kernel matches none of it any more
+    for p in [
+        "/proc/version", "/proc/meminfo", "/proc/swaps", "/proc/filesystems", "/proc/cpuinfo", "/proc/stat", "/proc/uptime",
+        "/proc/loadavg", "/proc/keys", "/proc/locks", "/proc/net/tcp", "/proc/self/net/unix", "/proc/asound/cards",
+        "/proc/sys/kernel/msgmax", "/proc/sys/user/max_user_namespaces", "/proc/sys/kernel/random/boot_id", "/proc/self/maps",
+        "/proc/self/auxv", "/proc/self/mountinfo", "/proc/123/mountinfo", "/proc/mounts", "/proc/self/comm", "/proc/self/status",
+        "/proc/self/oom_score_adj", "/proc/self/uid_map", "/proc/self/ns/mnt", "/proc/self/task", "/proc/self",
+    ] {
+        assert!(pfs::match_pseudo_path(p).is_none(), "{}", p);
+    }
+    // The version banner stays for the admin interface
+    let mut b = [0u8; 64];
+    let n = PseudoFile::ProcVersion.read(0, &mut b);
+    assert!(b[..n].starts_with(b"Linux version 6.8.0-hydra"));
     // CPUs
-    let c = text("/proc/cpuinfo");
-    assert_eq!(c.matches("processor\t:").count(), 2);
     assert_eq!(text("/sys/devices/system/cpu/online"), "0-1\n");
     hydra_hosttests_t26::fake::arch::CPUS.set(1);
     assert_eq!(text("/sys/devices/system/cpu/possible"), "0\n");
-    // stat, uptime, loadavg
     hydra_hosttests_t26::fake::arch::CPUS.set(2);
-    lx::proc::add(150, 1);
-    let st = text("/proc/stat");
-    assert!(st.starts_with("cpu "));
-    assert!(st.contains("cpu0 ") && st.contains("cpu1 "));
-    assert!(st.contains("btime 1767225599\n"));
-    assert!(st.contains("processes 2\n"));
-    hydra_hosttests_t26::fake::arch::TICKS.set(12_340);
-    assert!(text("/proc/uptime").starts_with("12.34 "));
-    assert_eq!(text("/proc/loadavg"), "0.00 0.00 0.00 1/1 150\n");
-    // Keys, network tables, locks, sound
-    assert_eq!(text("/proc/keys"), ""); // (wave10 G10-C: only lx-sec has keys)
-    hydra_hosttests_t26::fake::lx::KEYS_TEXT.with_borrow_mut(|k| *k = Some("from server\n".into()));
-    assert_eq!(text("/proc/keys"), "from server\n");
-    assert_eq!(text("/proc/net/tcp"), ""); // (wave10 G10-C: lx-net lists the sockets)
-    assert_eq!(text("/proc/self/net/unix"), ""); // (lx-ipc lists them)
-    assert!(text("/proc/100/net/route").starts_with("Iface"));
-    assert_eq!(text("/proc/net/snmp"), "");
-    hydra_hosttests_t26::fake::lx::NET_TEXT.with_borrow_mut(|k| *k = Some("srv\n".into()));
-    hydra_hosttests_t26::fake::lx::UNIX_TEXT.with_borrow_mut(|k| *k = Some("srvunix\n".into()));
-    assert_eq!(text("/proc/net/tcp6"), "srv\n");
-    assert_eq!(text("/proc/net/unix"), "srvunix\n");
-    assert!(pfs::match_pseudo_path("/proc/abc/net/tcp").is_none());
-    assert!(pfs::match_pseudo_path("/proc/net/nothing").is_none());
-    assert_eq!(text("/proc/locks"), "");
-    assert!(text("/proc/asound/cards").contains("HDA"));
-    assert!(pfs::match_pseudo_path("/proc/asound/none").is_none());
 }
 
 #[test]
 fn uuids() {
     let _e = setup();
-    let a = text("/proc/sys/kernel/random/boot_id");
-    let b = text("/proc/sys/kernel/random/boot_id");
+    let a = pfs::uuid_text(true);
+    let b = pfs::uuid_text(true);
     assert_eq!(a, b);
     assert_eq!(a.len(), 37);
     assert_eq!(&a[14..15], "4");
-    let u1 = text("/proc/sys/kernel/random/uuid");
-    let u2 = text("/proc/sys/kernel/random/uuid");
+    let u1 = pfs::uuid_text(false);
+    let u2 = pfs::uuid_text(false);
     assert_ne!(u1, u2);
 }
 
 #[test]
-fn self_files() {
+fn mount_tables() {
     let _e = setup();
-    let mm = std::sync::Arc::new(spin::Mutex::new(hydra_hosttests_t26::memory::vm::Mm { maps: "00400000-00401000 r-xp\n".into(), auxv: vec![9, 9], usage: (8 << 20, 10, 5), ..Default::default() }));
-    task::current(|t| t.mm = Some(mm.clone()));
-    assert_eq!(text("/proc/self/maps"), "00400000-00401000 r-xp\n");
-    assert_eq!(text("/proc/self/auxv").as_bytes(), &(1..=16).collect::<Vec<u8>>()[..]);
-    task::current(|t| t.mm = None);
-    assert_eq!(text("/proc/self/maps"), "");
-    // Mount tables: Hydra's fixed layout in the initial namespace
-    assert!(text("/proc/self/mountinfo").starts_with("2069 1 8:1 / / rw,relatime shared:1 - zfs hydrapool/root rw,xattr\n"));
-    assert!(text("/proc/mounts").starts_with("hydrapool/root / zfs"));
-    assert!(text("/proc/self/mounts").contains("devpts /dev/pts"));
-    assert!(pfs::match_pseudo_path("/proc/123/mountinfo").is_some());
-    assert!(pfs::mountinfo_text().contains("/sys/fs/cgroup"));
-    // Per-process files are captured at open: through the path they read empty
-    assert_eq!(text("/proc/self/comm"), "");
-}
-
-#[test]
-fn proc_directories() {
-    let _e = setup();
-    for p in ["/proc/self", "/proc/thread-self", "/proc/12", "/proc/self/task", "/proc/12/fd/", "/proc/self/ns"] {
-        assert!(pfs::is_proc_dir(p), "{}", p);
-    }
-    for p in ["/proc", "/proc/x", "/proc/self/maps", "/etc/self", "/proc/12/fdinfo"] {
-        assert!(!pfs::is_proc_dir(p), "{}", p);
-    }
-    let mut st = lx::types::LinuxStat::default();
-    lx::proc::with(task::SELF_PID, |p| p.threads = vec![100, 101, 102]);
-    PseudoFile::ProcDir("/proc/self/task".into()).stat(&mut st);
-    assert_eq!((st.st_mode, st.st_nlink), (0o040555, 5));
-    PseudoFile::ProcDir("/proc/100/task/".into()).stat(&mut st);
-    assert_eq!(st.st_nlink, 5);
-    PseudoFile::ProcDir("/proc/self".into()).stat(&mut st);
-    assert_eq!(st.st_nlink, 2);
-    assert_eq!(text("/proc/self/fd"), "");
+    // Mount tables (lx-proc's through LX_INFO_PROCX): Hydra's fixed layout in the initial namespace
+    assert!(pfs::mountinfo_text().starts_with("2069 1 8:1 / / rw,relatime shared:1 - zfs hydrapool/root rw,xattr\n"));
+    assert!(pfs::mountinfo_for(100).contains("/sys/fs/cgroup"));
+    assert!(pfs::mounts_for(100).starts_with("hydrapool/root / zfs"));
+    assert!(pfs::mounts_for(100).contains("devpts /dev/pts"));
 }
 
 #[test]
@@ -173,13 +102,9 @@ fn stat_of_pseudo_files() {
     };
     assert_eq!(st("/dev/zero").st_mode, 0o020666);
     assert_eq!(st("/sys/fs/cgroup/cgroup.procs").st_mode, 0o100644);
-    assert_eq!(st("/proc/self/oom_score_adj").st_mode, 0o100644);
-    assert_eq!(st("/proc/self/oom_score").st_mode, 0o100444);
-    assert_eq!(st("/proc/self/uid_map").st_mode, 0o100644);
-    assert_eq!(st("/proc/self/ns/mnt").st_mode, 0o100444);
-    let s = st("/proc/sys/kernel/msgmax");
-    assert_eq!((s.st_mode, s.st_size), (0o100444, 5));
-    assert_eq!(st("/proc/version").st_size, 512);
+    let mut v = lx::types::LinuxStat::default();
+    PseudoFile::ProcVersion.stat(&mut v);
+    assert_eq!((v.st_mode, v.st_size), (0o100444, 512));
 }
 
 #[test]
@@ -219,25 +144,6 @@ fn cgroups() {
     lx::proc::PROCS.lock().remove(&1);
     assert_eq!(pid_text("1/cgroup").unwrap(), "0::/init.scope\n");
     assert!(pid_text("999/cgroup").is_none());
-}
-
-#[test]
-fn oom_and_namespace_files() {
-    let _e = setup();
-    assert_eq!(text("/proc/self/oom_score_adj"), "0\n");
-    assert_eq!(text("/proc/100/oom_score"), "666\n");
-    let f = pfs::match_pseudo_path("/proc/self/oom_score_adj").unwrap();
-    assert_eq!(f.write(b"-500\n"), 5);
-    assert_eq!(text("/proc/self/oom_score_adj"), "-500\n");
-    assert_eq!(f.write(b"abc"), 0);
-    assert_eq!(pfs::match_pseudo_path("/proc/self/oom_score").unwrap().write(b"1"), 0);
-    assert_eq!(pfs::match_pseudo_path("/proc/999/oom_score_adj").unwrap().write(b"1"), 0);
-    assert_eq!(text("/proc/999/oom_score_adj"), "");
-    assert!(pfs::match_pseudo_path("/proc/x/oom_score").is_none());
-    // uid_map and friends go to ns
-    assert!(text("/proc/self/uid_map").contains("4294967295"));
-    assert_eq!(pfs::match_pseudo_path("/proc/self/gid_map").unwrap().write(b"0 0 1\n"), 6);
-    assert_eq!(text("/proc/self/ns/net"), "");
 }
 
 #[test]

@@ -266,7 +266,7 @@ fn identity_round_trips() {
         assert_ne!(id[0], 0);
         assert_eq!(path::of_ident(id), Some((f, 0)), "{:?}", f);
     }
-    for pf in [PidFile::Stat, PidFile::Status, PidFile::Statm, PidFile::Comm, PidFile::Cmdline, PidFile::Maps, PidFile::Environ, PidFile::Limits] {
+    for pf in [PidFile::Stat, PidFile::Status, PidFile::Statm, PidFile::Comm, PidFile::Cmdline, PidFile::Maps, PidFile::Environ, PidFile::Limits, PidFile::Io] {
         for tid in [0u64, 77] {
             let f = File::Pid { who: Who::Pid(1234), tid, file: pf };
             let id = path::ident(f, 555);
@@ -282,7 +282,8 @@ fn identity_round_trips() {
     // codes that name nothing, and process files without a (valid) process
     // (wave11 GP: 9..=13 and 24..=32 are wave 11's files now)
     // (wave13 GKW: 14 and 15 are /proc/keys and max_user_namespaces now; 50..=61 net/)
-    for id in [[62, 0, 0, 0], [49, 0, 0, 0], [33, 1, 0, 0], [99, 1, 0, 0], [16, 0, 0, 1], [16, 1 << 31, 0, 1], [16, 5, 1 << 31, 1], [13, 16, 0, 0], [48, 0, 3, 1]] {
+    // (wave13 13-C: 33 is /proc/<pid>/io now)
+    for id in [[62, 0, 0, 0], [49, 0, 0, 0], [34, 1, 0, 0], [99, 1, 0, 0], [16, 0, 0, 1], [16, 1 << 31, 0, 1], [16, 5, 1 << 31, 1], [13, 16, 0, 0], [48, 0, 3, 1]] {
         assert_eq!(path::of_ident(id), None, "{:?}", id);
     }
 }

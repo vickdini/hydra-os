@@ -335,6 +335,8 @@ pub mod compat {
         pub mod chardev;
         #[path = "../../../../../src/compat/linux/devices.rs"]
         pub mod devices;
+        #[path = "../../../../../src/compat/linux/udev_names.rs"]
+        pub mod udev_names; // wave13 13-C
         #[path = "../../../../../src/compat/linux/drm.rs"]
         pub mod drm;
         #[path = "../../../../../src/compat/linux/evdev.rs"]
