@@ -31,9 +31,35 @@ GROW=${GROW:-16G}
 TAG=grow$$
 say() { echo "[grow-pool] $*"; }
 [ -f "$R$POOL" ] || { say "no image $R$POOL"; exit 1; }
-case "$POOL" in */hydrapool.qcow2) [ "${BACKUP_DONE:-0}" = 1 ] || { say "the main pool: back it up first, then run with BACKUP_DONE=1"; exit 1; } ;; esac
-if command -v fuser >/dev/null && fuser "$R$POOL" >/dev/null 2>&1; then say "$POOL is in use (a VM runs on it)"; exit 1; fi
-if pgrep -x qemu-system-x86_64 >/dev/null && ps -eo args | grep -v grep | grep -q -- "$POOL"; then say "a QEMU process names $POOL"; exit 1; fi
+command -v fuser >/dev/null || { say "fuser (psmisc) is missing: cannot tell whether a VM uses the image; install psmisc"; exit 1; }
+# The main pool (or its backups) under any name: the resolved path, the inode and the name
+REAL=$(readlink -f "$R$POOL")
+MAIN=$(readlink -f $R/root/pool/hydrapool.qcow2 2>/dev/null)
+IS_MAIN=0
+[ -n "$MAIN" ] && [ "$REAL" = "$MAIN" ] && IS_MAIN=1
+[ -n "$MAIN" ] && [ -e "$MAIN" ] && [ "$(stat -L -c %d:%i "$REAL")" = "$(stat -L -c %d:%i "$MAIN")" ] && IS_MAIN=1
+case "$(basename "$REAL")" in hydrapool*.qcow2) IS_MAIN=1 ;; esac
+if [ $IS_MAIN = 1 ] && [ "${BACKUP_DONE:-0}" != 1 ]; then
+    say "$POOL is the main pool (or one of its copies): back it up first, then run with BACKUP_DONE=1"; exit 1
+fi
+# In use: the image itself open, or any image a running QEMU has open whose backing chain
+# names it (an overlay on top of it: growing the base under a running overlay corrupts it)
+if fuser "$REAL" >/dev/null 2>&1; then say "$POOL is open (a VM runs on it)"; exit 1; fi
+REL=${REAL#$R}
+for p in $(pgrep -x qemu-system-x86_64); do
+    for f in /proc/$p/fd/*; do
+        t=$(readlink "$f" 2>/dev/null) || continue
+        case "$t" in *.qcow2|*.raw|*.img) ;; *) continue ;; esac
+        t=${t#$R}
+        [ "$t" = "$REL" ] && { say "QEMU process $p has $POOL open"; exit 1; }
+        if chroot $R qemu-img info -U --backing-chain "$t" 2>/dev/null | grep -q "^image: \(.*/\)\?$(basename "$REL")$"; then
+            chain=$(chroot $R qemu-img info -U --backing-chain "$t" 2>/dev/null | sed -n 's/^image: //p' | while read -r i; do readlink -f "$R$i" 2>/dev/null || echo "$R$i"; done)
+            if echo "$chain" | grep -qxF "$REAL"; then say "QEMU process $p runs an overlay ($t) backed by $POOL"; exit 1; fi
+        fi
+    done
+done
+say "WARNING: the resize of $POOL by $GROW cannot be undone (the pool grows into it at the next import); starting in 10 s (Ctrl+C to stop)"
+sleep 10
 mountpoint -q $R/proc || mount -t proc proc $R/proc
 for m in sys dev dev/pts; do mountpoint -q $R/$m || mount --bind /$m $R/$m; done
 # (this tree inside the QEMU root, for hydra_run.py)

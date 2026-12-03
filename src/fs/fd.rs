@@ -326,7 +326,8 @@ impl FileDescriptor {
     }
 
     /// wave13 G13C: as [`Self::read_desc`]; bytes moved through a file in a file system
-    /// count for `/proc/<pid>/io` (`read_bytes`/`write_bytes`).
+    /// count for `/proc/<pid>/io` (`read_bytes`/`write_bytes`) of the running thread, whatever its
+    /// personality (see `compat::linux::ioacct` for how that differs from `syscr`/`syscw`).
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, &'static str> {
         let file = matches!(self, FileDescriptor::Vnode(_));
         let r = self.read_desc(buf);
@@ -428,7 +429,8 @@ impl FileDescriptor {
     }
 
     /// wave13 G13C: as [`Self::pread_desc`]; bytes moved through a file in a file system
-    /// count for `/proc/<pid>/io` (`read_bytes`/`write_bytes`).
+    /// count for `/proc/<pid>/io` (`read_bytes`/`write_bytes`) of the running thread, whatever its
+    /// personality (see `compat::linux::ioacct` for how that differs from `syscr`/`syscw`).
     pub fn pread(&mut self, buf: &mut [u8], offset: usize) -> Result<usize, &'static str> {
         let file = matches!(self, FileDescriptor::Vnode(_));
         let r = self.pread_desc(buf, offset);
@@ -487,7 +489,8 @@ impl FileDescriptor {
     }
 
     /// wave13 G13C: as [`Self::pwrite_desc`]; bytes moved through a file in a file system
-    /// count for `/proc/<pid>/io` (`read_bytes`/`write_bytes`).
+    /// count for `/proc/<pid>/io` (`read_bytes`/`write_bytes`) of the running thread, whatever its
+    /// personality (see `compat::linux::ioacct` for how that differs from `syscr`/`syscw`).
     pub fn pwrite(&mut self, data: &[u8], offset: usize) -> Result<usize, &'static str> {
         let file = matches!(self, FileDescriptor::Vnode(_));
         let r = self.pwrite_desc(data, offset);
@@ -549,7 +552,8 @@ impl FileDescriptor {
     }
 
     /// wave13 G13C: as [`Self::write_desc`]; bytes moved through a file in a file system
-    /// count for `/proc/<pid>/io` (`read_bytes`/`write_bytes`).
+    /// count for `/proc/<pid>/io` (`read_bytes`/`write_bytes`) of the running thread, whatever its
+    /// personality (see `compat::linux::ioacct` for how that differs from `syscr`/`syscw`).
     pub fn write(&mut self, data: &[u8]) -> Result<usize, &'static str> {
         let file = matches!(self, FileDescriptor::Vnode(_));
         let r = self.write_desc(data);

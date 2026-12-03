@@ -16,7 +16,17 @@
 //! different CPUs rarely meet); a thread that exits adds its counts to its process's entry
 //! (the leader's id), and a process that ends adds its total to its parent's (Linux adds a
 //! reaped child's I/O to the parent's). Reading a process sums its entry and its live
-//! threads'. Only Linux callers are counted (FreeBSD programs' calls take another path).
+//! threads'.
+//!
+//! Known differences from Linux (review of 13-C):
+//! - `rchar`/`wchar`/`syscr`/`syscw` count Linux calls only (the Linux dispatcher's exit);
+//!   `read_bytes`/`write_bytes` are counted where a file's data is moved (`fs::fd`) for the
+//!   thread running, so a FreeBSD program's file reads also count there; kernel-internal file
+//!   I/O runs on a kernel task (tid 0, not counted) or on behalf of the calling thread.
+//! - The counts move to the parent when the process becomes a zombie, not at the reap: a
+//!   zombie's `/proc/<pid>/io` reads zero. A parent that is not a Linux process (the
+//!   kernel's PID 1, a service) gets nothing (no entry is made for it).
+//! - `/proc/<pid>/task/<tid>/io` shows the whole process (Linux: that thread).
 
 use alloc::collections::BTreeMap;
 
@@ -116,12 +126,16 @@ const SHARDS: usize = 16;
 /// The counters by thread id, in [`SHARDS`] tables (a thread's shard: its id modulo).
 pub struct Table {
     shards: [spin::Mutex<BTreeMap<u64, Acct>>; SHARDS],
+    /// Held while a thread's counts move to its process and while a process's total is
+    /// summed (review: a reader must never see them in neither place, nor in both). The
+    /// per-call counting does not take it.
+    fold: spin::Mutex<()>,
 }
 
 impl Table {
     /// An empty table.
     pub const fn new() -> Self {
-        Table { shards: [const { spin::Mutex::new(BTreeMap::new()) }; SHARDS] }
+        Table { shards: [const { spin::Mutex::new(BTreeMap::new()) }; SHARDS], fold: spin::Mutex::new(()) }
     }
 
     fn shard(&self, tid: u64) -> &spin::Mutex<BTreeMap<u64, Acct>> {
@@ -144,19 +158,26 @@ impl Table {
     }
 
     /// Thread `tid` of process `tgid` exited: its counts go to the process's entry (the
-    /// leader's id; nothing to move for the leader itself).
+    /// leader's id; nothing to move for the leader itself): added to the leader first, then
+    /// the thread's entry removed, both under the fold lock [`Self::total`] takes, so a
+    /// reader sees the counts once, never zero times or twice. Called before the thread
+    /// leaves the process's thread list (a reader that still lists it finds no entry).
     pub fn thread_exited(&self, tgid: u64, tid: u64) {
         if tid == tgid {
             return;
         }
-        if let Some(a) = self.take(tid) {
+        let _g = self.fold.lock();
+        let a = self.get(tid);
+        if a != Acct::default() {
             self.with(tgid, |p| p.add(&a));
         }
+        self.take(tid);
     }
 
     /// Process `pid` ended (its live threads `tids` folded in first): its total goes to
     /// parent `ppid` (0: nobody), its entry goes.
     pub fn process_ended(&self, pid: u64, tids: &[u64], ppid: u64) {
+        let _g = self.fold.lock();
         let mut total = self.take(pid).unwrap_or_default();
         for &t in tids {
             if t != pid {
@@ -172,6 +193,7 @@ impl Table {
 
     /// Process `pid`'s total: its entry and its live threads' (`tids`).
     pub fn total(&self, pid: u64, tids: &[u64]) -> Acct {
+        let _g = self.fold.lock();
         let mut a = self.get(pid);
         for &t in tids {
             if t != pid {

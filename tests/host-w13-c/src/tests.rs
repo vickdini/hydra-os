@@ -133,3 +133,49 @@ fn generic_names() {
         assert!(!generic_part_name(n), "{n}");
     }
 }
+
+#[test]
+fn exited_thread_still_listed_counts_once() {
+    // review: a reader whose thread list still has the exited thread sees its counts once
+    let t = Table::new();
+    t.with(300, |a| account(a, 0, 5));
+    t.with(301, |a| account(a, 0, 7));
+    let before = t.total(300, &[300, 301]);
+    t.thread_exited(300, 301);
+    assert_eq!(t.total(300, &[300, 301]), before, "listed and folded: once");
+    assert_eq!(t.total(300, &[300]), before, "no longer listed: once");
+}
+
+#[test]
+fn concurrent_readers_never_see_a_dip() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let t: Arc<Table> = Arc::new(Table::new());
+    t.with(400, |a| account(a, 0, 1));
+    for tid in 401..=440u64 {
+        t.with(tid, |a| account(a, 0, 1));
+    }
+    let want = t.total(400, &(400..=440).collect::<Vec<_>>()).rchar;
+    let done = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicBool::new(false));
+    let (t2, d2, s2) = (t.clone(), done.clone(), started.clone());
+    let reader = std::thread::spawn(move || {
+        let mut n = 0;
+        while n == 0 || !d2.load(Ordering::Relaxed) {
+            s2.store(true, Ordering::Relaxed);
+            // (the thread list a reader took before the exits: every thread)
+            assert_eq!(t2.total(400, &(400..=440).collect::<Vec<_>>()).rchar, want);
+            n += 1;
+        }
+        n
+    });
+    while !started.load(Ordering::Relaxed) {
+        std::hint::spin_loop();
+    }
+    for tid in 401..=440u64 {
+        t.thread_exited(400, tid);
+    }
+    done.store(true, Ordering::Relaxed);
+    assert!(reader.join().unwrap() > 0);
+    assert_eq!(t.total(400, &[400]).rchar, want);
+}

@@ -518,7 +518,7 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     }
     // wave13 G13C: the process's I/O counts go to its parent (Linux: at the reap)
     #[cfg(target_os = "uefi")]
-    super::ioacct::TABLE.process_ended(pid, &[], ppid);
+    super::ioacct::TABLE.process_ended(pid, &[], if procs.contains_key(&ppid) { ppid } else { 0 });
     // The Linux server forgets the process (its keyrings)
     crate::lx::note(crate::ipc::protocol::LX_NOTE_EXIT, pid, 0, 0);
     // wave10 G7b-1: its prctl records go

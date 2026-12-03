@@ -149,8 +149,13 @@ missing is `gpu/all/usage` (no supported GPU) and the disk sensors when no disk 
 read and write family (and `sendfile`, `copy_file_range`), `read_bytes`/`write_bytes` from
 the bytes moved through files in a file system (`Vnode` descriptors; there is no page cache
 to attribute storage reads to). A thread's counts go to its process when it exits and a
-process's to its parent when it ends. lx-proc serves `/proc/<pid>/io` (mode 0400, the
-`ptrace` read rule) from `LX_INFO_PROCX` op `LX_PX_IO` 14. FreeBSD programs are not counted.
+process's to its parent when it ends (both moves under one lock with the readers, so a total
+never dips). lx-proc serves `/proc/<pid>/io` (mode 0400, the
+`ptrace` read rule) from `LX_INFO_PROCX` op `LX_PX_IO` 14. Known differences from Linux:
+`syscr`/`syscw`/`rchar`/`wchar` count Linux calls only, while `read_bytes`/`write_bytes` are
+counted where file data moves, for whatever thread runs (a FreeBSD program's file reads count
+there too); a zombie reads zero (its counts went to the parent at exit, Linux moves them at the
+reap); a parent that is not a Linux process gets nothing; `task/<tid>/io` shows the whole process.
 
 **Per-process Download/Upload.** Not done: System Monitor gets them from
 `ksgrd_network_helper`, which captures every packet with libpcap on an `AF_PACKET` socket
