@@ -46,7 +46,7 @@ fi
 # names it (an overlay on top of it: growing the base under a running overlay corrupts it)
 if fuser "$REAL" >/dev/null 2>&1; then say "$POOL is open (a VM runs on it)"; exit 1; fi
 REL=${REAL#$R}
-for p in $(pgrep -x qemu-system-x86_64); do
+for p in $(pgrep -x qemu-system-x86); do   # (the 15-character process name)
     for f in /proc/$p/fd/*; do
         t=$(readlink "$f" 2>/dev/null) || continue
         case "$t" in *.qcow2|*.raw|*.img) ;; *) continue ;; esac
