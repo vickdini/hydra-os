@@ -233,7 +233,8 @@ EOF
 sed -i "s#@TARGET@#$TARGET#g" /usr/local/bin/freebsd
 chmod 755 /usr/local/bin/freebsd
 # wave13 GFW begin: FreeBSD's Wine next to the Linux Wine. The Linux Wine stays the default
-# for .exe files; "Wine (FreeBSD)" is a second "Open with" entry. Menu entries and file
+# for .exe files; "Wine (FreeBSD)" is a second "Open with" entry, shown only once FreeBSD's
+# Wine is installed (TryExec: NUC run 2026-12-03, the entry failed silently without it). Menu entries and file
 # associations FreeBSD's Wine writes into the (shared) home say
 # `env "WINEPREFIX=$HOME/.wine-freebsd" wine ...`: a `wine` on the Ubuntu side sends a
 # FreeBSD prefix to FreeBSD's Wine (through the launcher) and everything else to the Linux Wine
@@ -283,6 +284,7 @@ Type=Application
 Name=Wine (FreeBSD)
 Comment=Run a Windows program with FreeBSD's Wine (prefix ~/.wine-freebsd)
 Exec=freebsd wine start /unix %f
+TryExec=/freebsd/usr/local/bin/wine
 MimeType=application/x-ms-dos-executable;application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-msi;application/x-ms-shortcut;
 NoDisplay=true
 Terminal=false
