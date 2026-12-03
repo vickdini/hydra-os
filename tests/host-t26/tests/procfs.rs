@@ -54,10 +54,17 @@ fn proc_paths_are_not_the_kernels() {
         "/proc/loadavg", "/proc/keys", "/proc/locks", "/proc/net/tcp", "/proc/self/net/unix", "/proc/asound/cards",
         "/proc/sys/kernel/msgmax", "/proc/sys/user/max_user_namespaces", "/proc/sys/kernel/random/boot_id", "/proc/self/maps",
         "/proc/self/auxv", "/proc/self/mountinfo", "/proc/123/mountinfo", "/proc/mounts", "/proc/self/comm", "/proc/self/status",
-        "/proc/self/oom_score_adj", "/proc/self/uid_map", "/proc/self/ns/mnt", "/proc/self/task", "/proc/self",
+        "/proc/self/oom_score_adj", "/proc/self/uid_map", "/proc/self/ns", "/proc/self/task", "/proc/self",
     ] {
         assert!(pfs::match_pseudo_path(p).is_none(), "{}", p);
     }
+    // Namespace descriptors stay (lx-proc's follow of ns/<kind> opens them as kernel files)
+    let mut st = lx::types::LinuxStat::default();
+    let ns = pfs::match_pseudo_path("/proc/self/ns/mnt").expect("ns descriptor");
+    ns.stat(&mut st);
+    assert_eq!(st.st_mode, 0o100444);
+    let mut b0 = [0u8; 8];
+    assert_eq!(ns.read(0, &mut b0), 0);
     // The version banner stays for the admin interface
     let mut b = [0u8; 64];
     let n = PseudoFile::ProcVersion.read(0, &mut b);

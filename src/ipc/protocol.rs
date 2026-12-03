@@ -3522,4 +3522,9 @@ pub const LX_PSNAP_W_MAXUSERNS: u32 = 5;
 /// `ptrace` read rule, as Linux): `out[0..7]` = rchar, wchar, syscr, syscw, read_bytes,
 /// write_bytes, cancelled_write_bytes (`src/compat/linux/ioacct.rs`).
 pub const LX_PX_IO: u64 = 14;
+/// Test only (QEMU `opt/hydra/iommu=test`, driver argument `dma_test=1`): `[phys]`: the HDA
+/// controller is made to read its command ring (CORB) from physical `phys`, a page it was
+/// never given (the IOMMU must block it); the ring is put back after. Answer
+/// [`MSG_SND_REPLY`] `[0]`.
+pub const MSG_SND_DMA_TEST: u32 = 0x8006;
 // wave13 G13C end

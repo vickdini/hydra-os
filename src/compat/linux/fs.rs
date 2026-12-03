@@ -43,6 +43,9 @@ pub enum PseudoFile {
     /// empty for the root), e.g. `cgroup.procs` (writing a process ID moves the process there).
     Cgroup(alloc::string::String, super::cgroup::Kind),
     // wave13 GSA end
+    /// `/proc/<pid>/ns/<kind>` (the path after `/proc/`): a namespace descriptor (what `setns`
+    /// takes), opened by lx-proc's magic-link follow; reads nothing, `stat`s as the namespace.
+    ProcNs(alloc::string::String),
 }
 
 /// Where the cgroup v2 hierarchy is mounted.
@@ -102,7 +105,10 @@ pub fn match_pseudo_path(path: &str) -> Option<PseudoFile> {
         "/dev/full" => Some(PseudoFile::DevFull),
         "/dev/urandom" | "/dev/random" => Some(PseudoFile::DevUrandom),
         "/sys/devices/system/cpu/online" | "/sys/devices/system/cpu/possible" | "/sys/devices/system/cpu/present" => Some(PseudoFile::CpuRange),
-        // wave13 G13C: the kernel's `/proc` files went (KW: every `/proc` path call is lx-proc's)
+        // wave13 G13C: the kernel's `/proc` files went (KW: every `/proc` path call is lx-proc's),
+        // except the namespace descriptors lx-proc's magic-link follow opens as kernel files
+        // (`lx::magic`, LX_MAGIC_NS): `fstat` and `setns` read them by path
+        p if p.starts_with("/proc/") && p[6..].contains("/ns/") && super::ns::is_ns_file(&p[6..]) => Some(PseudoFile::ProcNs(alloc::string::String::from(&p[6..]))),
         // wave13 GSA: a control group's interface files
         p => super::cgroup::file_of(p).map(|(group, kind)| PseudoFile::Cgroup(group, kind)),
     }
@@ -445,6 +451,7 @@ impl PseudoFile {
                 read_slice(text.as_bytes(), cursor, buf)
             }
             PseudoFile::Cgroup(group, kind) => read_slice(super::cgroup::text(group, *kind).as_bytes(), cursor, buf), // wave13 GSA
+            PseudoFile::ProcNs(_) => 0,
         }
     }
 
@@ -486,6 +493,20 @@ impl PseudoFile {
                 statbuf.st_size = 0;
             }
             PseudoFile::Cgroup(group, kind) => super::cgroup::stat(group, *kind, statbuf), // wave13 GSA
+            PseudoFile::ProcNs(rest) => {
+                // ns/<kind> stats as the namespace (nsfs inodes are regular files, 0444): its
+                // inode number and nsfs's device (0:4), as lx-proc's `stat` of the link shows
+                // them (programs compare them to tell namespaces apart)
+                statbuf.st_mode = S_IFREG | 0o444;
+                statbuf.st_size = 0;
+                if let Some((who, kind)) = rest.split_once("/ns/") {
+                    let pid = if who == "self" || who == "thread-self" { super::proc::current_ids().1 } else { who.parse().map(super::ns::pid_from_caller).unwrap_or(0) };
+                    if let Some(ino) = super::ns::ns_ino_of(pid, kind) {
+                        statbuf.st_ino = ino;
+                        statbuf.st_dev = 4;
+                    }
+                }
+            }
             _ => {
                 statbuf.st_mode = S_IFREG | 0o444;
                 statbuf.st_size = 512;

@@ -156,8 +156,8 @@ fn pseudo_files_and_devices_stat() {
     assert_eq!(st.st_rdev, (1 << 8) | 3);
     let st = stat("/dev/full").unwrap();
     assert_eq!(st.st_rdev, (1 << 8) | 7);
-    let st = stat("/proc/version").unwrap();
-    assert_eq!(st.st_mode & 0o170000, 0o100000);
+    // (13-C: /proc/version is lx-proc's: the kernel's stat does not know it)
+    assert!(stat("/proc/version").is_err());
     // The console and its terminals
     let st = stat("/dev/tty1").unwrap();
     assert_eq!(st.st_mode, 0o020620);

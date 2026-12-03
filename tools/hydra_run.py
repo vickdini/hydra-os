@@ -229,6 +229,8 @@ def main():
                     help="the chipset: pc (i440fx, IDE) or q35 (ICH9; -drive if=ide lands on its built-in AHCI)")
     ap.add_argument("--iommu", action="store_true", help="add an Intel VT-d IOMMU (intel-iommu; implies --machine q35)")
     ap.add_argument("--allow-reboot", action="store_true", help="wave11 GH: a restart restarts the VM (default: QEMU exits, -no-reboot)")
+    ap.add_argument("--iommu-props", default="intremap=off,caching-mode=on",
+                    help="properties of the intel-iommu device (13-C: e.g. caching-mode=off, aw-bits=48, device-iotlb=on)")
     ap.add_argument("--iommu-test", action="store_true",
                     help="tell the kernel (fw_cfg opt/hydra/iommu=test) to allow the rogue-DMA test (`iommu dmatest`)")
     ap.add_argument("--iommu-off", action="store_true", help="tell the kernel (fw_cfg opt/hydra/iommu=off) not to use the IOMMU")
@@ -303,7 +305,7 @@ def main():
             # The IOMMU must come before every other PCI device. Interrupt remapping is
             # not used by Hydra; caching-mode makes QEMU see each new mapping (the kernel
             # flushes the IOTLB on map when CAP.CM is set).
-            args += ["-device", "intel-iommu,intremap=off,caching-mode=on"]
+            args += ["-device", "intel-iommu," + a.iommu_props]
     if a.iommu_test:
         args += ["-fw_cfg", "name=opt/hydra/iommu,string=test"]
     elif a.iommu_off:

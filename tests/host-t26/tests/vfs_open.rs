@@ -180,7 +180,7 @@ fn landlock_on_open() {
     assert_eq!(open("/f", O_WRONLY | O_TRUNC), EACCES);
     // Files outside the pool are checked too
     lx::landlock::refuse(lx::landlock::READ_FILE);
-    assert_eq!(open("/proc/version", O_RDONLY), EACCES);
+    assert_eq!(open("/dev/zero", O_RDONLY), EACCES); // (13-C: /proc is lx-proc's, a device stands in)
     lx::landlock::refuse(lx::landlock::READ_DIR);
     assert_eq!(open("/d", O_RDONLY), EACCES);
 }
@@ -197,7 +197,7 @@ fn pseudo_files_open_by_name() {
         }
         _ => panic!(),
     }
-    let ro = open("/proc/version", O_RDONLY);
+    let ro = open("/dev/zero", O_RDONLY); // (13-C: /proc is lx-proc's)
     match desc(ro) {
         Some(FileDescriptor::File { readable, writable, .. }) => assert!(readable && !writable),
         _ => panic!(),
