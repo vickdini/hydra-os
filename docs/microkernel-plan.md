@@ -379,6 +379,28 @@ After that, the GPU driver (wave 14, decision 47), then the diagnostics stick ([
 
 About 35–47 agent-days (decisions 44 and 46 added the GPU-style path and VNET).
 
+**Wave 13 as done (stages 1–3 deployed; 13-C pending):**
+- **Stage 1** (a2c1327, 2026-11-30): FG (FreeBSD Qt 6 Wayland programs on KDE through the `freebsd` launcher, bubblewrap for users, no sudo) and FC (kqueue process and vnode events, FIFO hang-up rules, kinfo_file, subreapers, pty state across tty-server restarts; kyua `usr.bin` 1,002/1,050).
+- **Stage 2** (783189b, 2026-11-30):
+  - **FW:** FreeBSD's Wine, `wine-devel` 11.18 with WoW64 (milestone 11 in a VM). It needed:
+    - FreeBSD's selector layout per personality;
+    - `sysarch` LDT calls and FreeBSD signal contexts;
+    - paranoid GS entry and IST stacks for NMI/#DB/#MC, found in review;
+    - a separate `~/.wine-freebsd` prefix.
+  - **FX:** Capsicum rights and capability mode; jails on namespaces, with the escapes found in review closed; VNET, one net-server stack per network namespace, also for Linux `unshare -n`.
+- **Stage 3** (98344ec, 2026-12-02):
+  - **KW:** `/proc` magic links followed by lx-proc, `/proc` path calls and bubblewrap mounts decided by the services, and set-ID exec from the file service's plan with mount flags from the same walk. About 1,100 path calls per KDE session reached the kernel's walk before, 5 (`cgroup.procs`) after. Left on the kernel walk: landlocked FUSE changes and exec, Capsicum's walk, some mount cases.
+  - **SA:** KDE System Monitor's Applications view, through a systemd user-manager stand-in, cgroup v2 delegation by hydra-logind and a kernel group table fed only by vfs-server.
+- **NUC run, 2026-12-03** (wave 13 stick, live, i5-4250U):
+  - **Working:** KDE, Firefox, the keyboard lights, Scroll Lock, the volume keys, FreeBSD programs, the Linux Wine and System Monitor's Applications page (idle CPU about 5 %).
+  - **VT-d on real hardware for the first time:** one unit translating, the graphics unit left off, the disk, USB, network and sound drivers each in their own DMA domain, 0 faults in 3 boots.
+  - **Open, in 13-C:**
+    - System Monitor's per-interface network sensors, per-application I/O columns and disk name;
+    - no WoW64 on the NUC (GiB slot 2 stays the kernel's on the late boot path);
+    - FreeBSD's Wine not in the pool (it needs a bigger pool);
+    - an sddm PAM warning at logout.
+- **13-C brief:** `D:\os-mk-shared\briefs\wave13-groupC.md`. It adds an IOMMU testbench (model test, kill-during-DMA and rogue-DMA tests per driver, more QEMU IOMMU settings).
+
 ### Wave 14: the GPU driver (approved 2026-11-30, decision 47)
 
 **The goal:** hardware-accelerated drawing for KWin, Firefox and Qt programs (Linux and FreeBSD), first in QEMU, then on the NUC's Intel HD 5000 (Haswell, Gen 7.5), whose user-space 3D driver (Mesa's `crocus`) is already in Ubuntu.
