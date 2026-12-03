@@ -411,7 +411,8 @@ fn the_rogue_dma_test() {
     assert!(fake::take_out().contains("IOMMU-DMATEST: not enabled"));
     fake::with(|s| s.iommu_test = true);
     system::iommu(2).must();
-    assert!(fake::take_out().contains("IOMMU-DMATEST: FAIL (the network driver is not running)"));
+    // (13-C: the network adapter and the sound controller are tested; neither runs)
+    assert!(fake::take_out().contains("IOMMU-DMATEST: FAIL (no test-enabled driver is running)"));
     fake::with(|s| {
         s.online.insert(k::ipc::protocol::ENDPOINT_NET_DEV);
         s.no_frames = true;
@@ -422,11 +423,29 @@ fn the_rogue_dma_test() {
     // Blocked and logged, driver alive: PASS
     let out = dma_test(true, true, true);
     assert!(out.contains("(IOMMU on)"));
-    assert!(out.contains("driver answered: true; fault logged for the adapter at that page: true; driver still online: true"));
-    assert!(out.contains("IOMMU-DMATEST: PASS"), "{}", out);
+    assert!(out.contains("DMA test (network adapter): driver answered: true; fault logged for it at that page: true; driver still online: true"), "{}", out);
+    assert!(out.contains("the sound controller driver is not running: skipped"));
+    assert!(out.contains("IOMMU-DMATEST: PASS (1 device(s)"), "{}", out);
     // The IOMMU off
-    assert!(dma_test(false, false, true).contains("IOMMU-DMATEST: FAIL (the IOMMU is off: nothing stopped the read)"));
+    assert!(dma_test(false, false, true).contains("IOMMU-DMATEST: FAIL (the IOMMU is off: nothing stopped the reads)"));
     // On, but nothing logged, or the driver died
-    assert!(dma_test(true, false, true).ends_with("IOMMU-DMATEST: FAIL\n"));
-    assert!(dma_test(true, true, false).ends_with("IOMMU-DMATEST: FAIL\n"));
+    assert!(dma_test(true, false, true).ends_with("IOMMU-DMATEST: FAIL (1 of 1 device(s))\n"));
+    assert!(dma_test(true, true, false).ends_with("IOMMU-DMATEST: FAIL (1 of 1 device(s))\n"));
+    // Both devices (13-C): each one's rogue read blocked and logged for its own domain
+    use k::ipc::protocol::{ENDPOINT_NET_DEV, ENDPOINT_SOUND_DEV, MSG_NET_REPLY, MSG_SND_DMA_TEST, MSG_SND_REPLY};
+    use k::arch::iommu::{Fault, FaultRecord};
+    fake::with(|s| {
+        s.iommu_on = true;
+        s.online.insert(ENDPOINT_NET_DEV);
+        s.online.insert(ENDPOINT_SOUND_DEV);
+        s.handler = Some(Box::new(move |ep, m, _| {
+            let target = m.args[0];
+            fake::with(|s| s.iommu_new_faults.push(FaultRecord { tick: 1, fault: Fault { source: 0x0018, read: true, address: target, reason: 6 } }));
+            Ok(k::ipc::Message::with_args(if ep == ENDPOINT_SOUND_DEV { assert_eq!(m.label, MSG_SND_DMA_TEST); MSG_SND_REPLY } else { MSG_NET_REPLY }, [0; 4]))
+        }));
+    });
+    system::iommu(2).must();
+    let out = fake::take_out();
+    assert!(out.contains("DMA test (sound controller): driver answered: true; fault logged for it at that page: true"), "{}", out);
+    assert!(out.contains("IOMMU-DMATEST: PASS (2 device(s)"), "{}", out);
 }

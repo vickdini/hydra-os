@@ -58,6 +58,27 @@ static void *thread_work(void *n) {
     return NULL;
 }
 
+// wave13 13-C: sched_getcpu checked without depending on how a busy host spreads a few
+// short threads (the old check failed when two threads happened to end on one CPU): threads
+// keep running and noting every CPU sched_getcpu reports until every online CPU was seen or
+// 10 s passed. (Hydra does not bind threads to CPUs: sched_setaffinity accepts any mask with
+// an online CPU and the scheduler places threads itself, so binding cannot be used.)
+static unsigned long cpus_seen_mask;
+static volatile int cpus_wanted_mask_done;
+static int cpus_bad;
+static void *cpu_sampler(void *arg) {
+    long n = (long)arg;
+    unsigned long all = n >= 64 ? ~0UL : (1UL << n) - 1;
+    double t0 = now();
+    while (!cpus_wanted_mask_done && now() - t0 < 10) {
+        int c = sched_getcpu();
+        if (c < 0 || c >= n) __atomic_store_n(&cpus_bad, 1, __ATOMIC_RELAXED);
+        else if ((__atomic_fetch_or(&cpus_seen_mask, 1UL << c, __ATOMIC_RELAXED) | 1UL << c) == all) cpus_wanted_mask_done = 1;
+        for (volatile int k = 0; k < 20000; k++) {}
+    }
+    return NULL;
+}
+
 // Runs `threads` threads of this process each doing `n` iterations; returns the wall time
 static double run_threads(int threads, unsigned long n) {
     pthread_t t[8];
@@ -181,8 +202,20 @@ int main(void) {
         for (int j = 0; j < i; j++) seen |= thread_cpu_seen[j] == c;
         distinct += !seen;
     }
+    // (how the free-running threads spread is the host's business: printed, not checked;
+    // 13-C: it failed on a busy host when two threads ended on one CPU)
     printf("     sched_getcpu: %d threads on %d distinct CPUs\n", k, distinct);
-    check(valid && (k == 1 || distinct > 1), "sched_getcpu reports the CPU a thread runs on");
+    check(valid, "sched_getcpu reports a CPU below the CPU count");
+    if (n > 1) {
+        pthread_t st[8];
+        int ns = n < 8 ? (int)n : 8;
+        double s0 = now();
+        for (int i = 0; i < ns; i++) pthread_create(&st[i], NULL, cpu_sampler, (void *)n);
+        for (int i = 0; i < ns; i++) pthread_join(st[i], NULL);
+        printf("     sched_getcpu over time: CPUs seen %#lx of %ld in %.2f s\n", cpus_seen_mask, n, now() - s0);
+        unsigned long all = n >= 64 ? ~0UL : (1UL << n) - 1;
+        check(!cpus_bad && cpus_seen_mask == all, "sched_getcpu reports every CPU threads run on");
+    }
 
     // Protecting a page another thread keeps reading (on another CPU) takes effect at once
     page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

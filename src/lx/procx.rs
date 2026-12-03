@@ -24,12 +24,12 @@ const EINVAL: i64 = -22;
 /// `fdinfo/`, `exe`, `cwd`, `root`, `auxv` need `PTRACE_MODE_READ_FSCREDS`).
 pub fn guarded(what: u64) -> bool {
     // (wave13 GKW: and following a magic link, whatever its kind)
-    matches!(what, LX_PX_FDS | LX_PX_FDLINK | LX_PX_FDINFO | LX_PX_LINK | LX_PX_AUXV | LX_PX_NSINO | crate::ipc::protocol::LX_PX_MAYFOLLOW)
+    matches!(what, LX_PX_FDS | LX_PX_FDLINK | LX_PX_FDINFO | LX_PX_LINK | LX_PX_AUXV | LX_PX_NSINO | crate::ipc::protocol::LX_PX_MAYFOLLOW | crate::ipc::protocol::LX_PX_IO)
 }
 
 /// Whether operation `what` is about one process (`pid`), not the whole system.
 pub fn per_process(what: u64) -> bool {
-    matches!(what, LX_PX_FDS | LX_PX_FDLINK | LX_PX_FDINFO | LX_PX_LINK | LX_PX_AUXV | LX_PX_CGROUP | LX_PX_NSINO | LX_PX_TASKS | LX_PX_IDMAP | LX_PX_OOM | crate::ipc::protocol::LX_PX_MAYFOLLOW)
+    matches!(what, LX_PX_FDS | LX_PX_FDLINK | LX_PX_FDINFO | LX_PX_LINK | LX_PX_AUXV | LX_PX_CGROUP | LX_PX_NSINO | LX_PX_TASKS | LX_PX_IDMAP | LX_PX_OOM | crate::ipc::protocol::LX_PX_MAYFOLLOW | crate::ipc::protocol::LX_PX_IO)
 }
 
 /// The `flags:` field of `fdinfo` (octal in the text): the open's flags without
@@ -250,6 +250,12 @@ mod glue {
                     _ => return EINVAL,
                 };
                 out_bytes(buf, cap, lx::ns::read_file_of(pid, file).as_bytes())
+            }
+            // wave13 G13C: `/proc/<pid>/io`
+            crate::ipc::protocol::LX_PX_IO => {
+                let w = lx::ioacct::TABLE.total(pid, &lx::proc::thread_ids_of(pid)).words();
+                x.out[..7].copy_from_slice(&w);
+                0
             }
             LX_PX_OOM => {
                 let num = |f: &str| lx::proc::oom_file_text(pid, f).and_then(|t| t.trim().parse::<i64>().ok());

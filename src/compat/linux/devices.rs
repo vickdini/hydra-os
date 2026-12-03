@@ -674,6 +674,27 @@ X-KDE-autostart-phase={}
             ),
         )?;
     }
+    // wave13 G13C: System Monitor's statistics daemon from the start of the session, kept
+    // running. Started on demand (D-Bus activation), its network plugin has no interfaces
+    // for the first half second: its netlink backend (Hydra has no NetworkManager) skips
+    // its first update, and System Monitor's Overview, which asks at once, then says "This
+    // page is missing some sensors" and leaves its Networks box empty. Started at login it
+    // has them long before; --remain keeps it when the last client goes (it would quit and
+    // start cold again with the next System Monitor).
+    t.file(
+        s,
+        "/etc/xdg/autostart/hydra-ksystemstats.desktop",
+        "[Desktop Entry]
+# Written by Hydra: System Monitor's statistics daemon, running before System Monitor asks
+Type=Application
+Name=ksystemstats
+Exec=ksystemstats --remain
+TryExec=ksystemstats
+NoDisplay=true
+OnlyShowIn=KDE;
+X-KDE-autostart-phase=2
+",
+    )?;
     // Sessions start at the login screen, with a password: the screen locks on idle as on
     // Ubuntu. Remove the override older Hydra versions wrote (sessions had no password)
     if let (Some(dir), Some(ino)) = (lookup_path(s, t.root, "/etc/xdg"), lookup_path(s, t.root, "/etc/xdg/kscreenlockerrc")) {
@@ -1957,8 +1978,13 @@ fn block_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::b
                         crate::fs::gpt::guid_string(&e.part_guid),
                         crate::fs::gpt::guid_string(&e.type_guid)
                     ));
-                    if !e.name.is_empty() {
-                        rec.push_str(&alloc::format!("E:ID_PART_ENTRY_NAME={}\n", udev_safe(&e.name)));
+                    // wave13 G13C: encoded as udev's blkid builtin does (UDisks decodes it), and
+                    // left out when it is only a partitioning tool's default name for the type
+                    // and the file system has no label: Solid then names the volume by the
+                    // drive ("<size> Internal Drive (<model>)"), not "Basic data partition"
+                    let label_set = fs.as_ref().is_some_and(|f| !f.label.is_empty());
+                    if !e.name.is_empty() && (label_set || !super::udev_names::generic_part_name(&e.name)) {
+                        rec.push_str(&alloc::format!("E:ID_PART_ENTRY_NAME={}\n", super::udev_names::encode(&e.name)));
                     }
                 } else {
                     rec.push_str(&alloc::format!("E:ID_PART_ENTRY_SCHEME=dos\nE:ID_PART_ENTRY_TYPE=0x{:x}\n", e.mbr_type));
@@ -1977,7 +2003,8 @@ fn block_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::b
                     rec.push_str(&alloc::format!("E:ID_FS_UUID={}\nE:ID_FS_UUID_ENC={}\n", f.uuid, f.uuid));
                 }
                 if !f.label.is_empty() {
-                    rec.push_str(&alloc::format!("E:ID_FS_LABEL={}\nE:ID_FS_LABEL_ENC={}\n", udev_safe(&f.label), f.label));
+                    // (wave13 G13C: the _ENC form encoded as udev's, not the raw label)
+                    rec.push_str(&alloc::format!("E:ID_FS_LABEL={}\nE:ID_FS_LABEL_ENC={}\n", udev_safe(&f.label), super::udev_names::encode(&f.label)));
                 }
             }
             rec.push_str("G:systemd\nQ:systemd\nV:1\n");

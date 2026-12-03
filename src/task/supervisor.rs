@@ -523,7 +523,12 @@ fn hda_args() -> Option<Vec<String>> {
         dev.device_id,
         sub,
     );
-    Some(alloc::vec![alloc::format!("mmio={:#x}", base)])
+    let mut args = alloc::vec![alloc::format!("mmio={:#x}", base)];
+    // wave13 G13C: QEMU's opt/hydra/iommu=test: the driver accepts the rogue-DMA test request
+    if crate::arch::iommu::dma_test_enabled() {
+        args.push(String::from("dma_test=1"));
+    }
+    Some(args)
 }
 
 // wave8 GS begin

@@ -325,6 +325,21 @@ impl FileDescriptor {
         }
     }
 
+    /// wave13 G13C: as [`Self::read_desc`]; bytes moved through a file in a file system
+    /// count for `/proc/<pid>/io` (`read_bytes`/`write_bytes`) of the running thread, whatever its
+    /// personality (see `compat::linux::ioacct` for how that differs from `syscr`/`syscw`).
+    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, &'static str> {
+        let file = matches!(self, FileDescriptor::Vnode(_));
+        let r = self.read_desc(buf);
+        #[cfg(target_os = "uefi")]
+        if let (true, Ok(n)) = (file, &r) {
+            crate::compat::linux::ioacct::file_bytes(true, *n);
+        }
+        #[cfg(not(target_os = "uefi"))]
+        let _ = file;
+        r
+    }
+
     /// Reads up to `buf.len()` bytes from the descriptor and advances its stream cursor if applicable.
     ///
     /// # Arguments
@@ -339,7 +354,7 @@ impl FileDescriptor {
     ///
     /// Returns a static error description if the descriptor is write-only, does not support
     /// direct `read` (e.g., `Epoll`, `PidFd`), or encounters a backing ZFS I/O error.
-    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, &'static str> {
+    fn read_desc(&mut self, buf: &mut [u8]) -> Result<usize, &'static str> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -413,6 +428,21 @@ impl FileDescriptor {
         }
     }
 
+    /// wave13 G13C: as [`Self::pread_desc`]; bytes moved through a file in a file system
+    /// count for `/proc/<pid>/io` (`read_bytes`/`write_bytes`) of the running thread, whatever its
+    /// personality (see `compat::linux::ioacct` for how that differs from `syscr`/`syscw`).
+    pub fn pread(&mut self, buf: &mut [u8], offset: usize) -> Result<usize, &'static str> {
+        let file = matches!(self, FileDescriptor::Vnode(_));
+        let r = self.pread_desc(buf, offset);
+        #[cfg(target_os = "uefi")]
+        if let (true, Ok(n)) = (file, &r) {
+            crate::compat::linux::ioacct::file_bytes(true, *n);
+        }
+        #[cfg(not(target_os = "uefi"))]
+        let _ = file;
+        r
+    }
+
     /// Reads up to `buf.len()` bytes at an explicit byte `offset` without modifying the file cursor (`pread64`).
     ///
     /// # Arguments
@@ -428,7 +458,7 @@ impl FileDescriptor {
     ///
     /// * `Err("Descriptor is not seekable")` - Descriptor is a pipe, socket, console, or special fd.
     /// * `Err("ZFS read error")` / `Err("File not found")` - Underlying storage read failed.
-    pub fn pread(&mut self, buf: &mut [u8], offset: usize) -> Result<usize, &'static str> {
+    fn pread_desc(&mut self, buf: &mut [u8], offset: usize) -> Result<usize, &'static str> {
         match self {
             FileDescriptor::MemFd { memfd, flags } => {
                 if *flags & 3 == 1 {
@@ -458,6 +488,21 @@ impl FileDescriptor {
         }
     }
 
+    /// wave13 G13C: as [`Self::pwrite_desc`]; bytes moved through a file in a file system
+    /// count for `/proc/<pid>/io` (`read_bytes`/`write_bytes`) of the running thread, whatever its
+    /// personality (see `compat::linux::ioacct` for how that differs from `syscr`/`syscw`).
+    pub fn pwrite(&mut self, data: &[u8], offset: usize) -> Result<usize, &'static str> {
+        let file = matches!(self, FileDescriptor::Vnode(_));
+        let r = self.pwrite_desc(data, offset);
+        #[cfg(target_os = "uefi")]
+        if let (true, Ok(n)) = (file, &r) {
+            crate::compat::linux::ioacct::file_bytes(false, *n);
+        }
+        #[cfg(not(target_os = "uefi"))]
+        let _ = file;
+        r
+    }
+
     /// Writes `data` at an explicit byte `offset` without modifying the file cursor (`pwrite64`).
     ///
     /// # Arguments
@@ -473,7 +518,7 @@ impl FileDescriptor {
     ///
     /// * `Err("Descriptor is not seekable")` - Descriptor is not a seekable regular/memory file.
     /// * `Err("ZFS write error")` / `Err("File not found")` - Underlying storage write failed.
-    pub fn pwrite(&mut self, data: &[u8], offset: usize) -> Result<usize, &'static str> {
+    fn pwrite_desc(&mut self, data: &[u8], offset: usize) -> Result<usize, &'static str> {
         match self {
             FileDescriptor::MemFd { memfd, flags } => {
                 if *flags & 3 == 0 {
@@ -506,6 +551,21 @@ impl FileDescriptor {
         }
     }
 
+    /// wave13 G13C: as [`Self::write_desc`]; bytes moved through a file in a file system
+    /// count for `/proc/<pid>/io` (`read_bytes`/`write_bytes`) of the running thread, whatever its
+    /// personality (see `compat::linux::ioacct` for how that differs from `syscr`/`syscw`).
+    pub fn write(&mut self, data: &[u8]) -> Result<usize, &'static str> {
+        let file = matches!(self, FileDescriptor::Vnode(_));
+        let r = self.write_desc(data);
+        #[cfg(target_os = "uefi")]
+        if let (true, Ok(n)) = (file, &r) {
+            crate::compat::linux::ioacct::file_bytes(false, *n);
+        }
+        #[cfg(not(target_os = "uefi"))]
+        let _ = file;
+        r
+    }
+
     /// Writes `data` to the file descriptor and advances its stream cursor if applicable.
     ///
     /// # Arguments
@@ -519,7 +579,7 @@ impl FileDescriptor {
     /// # Errors
     ///
     /// Returns a static error string if the descriptor is read-only, broken (`EPIPE`), or un-writable.
-    pub fn write(&mut self, data: &[u8]) -> Result<usize, &'static str> {
+    fn write_desc(&mut self, data: &[u8]) -> Result<usize, &'static str> {
         if data.is_empty() {
             return Ok(0);
         }

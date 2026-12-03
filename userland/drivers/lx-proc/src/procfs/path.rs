@@ -57,6 +57,8 @@ pub enum PidFile {
     /// `oom_score`.
     OomScore,
     // wave11 GP end
+    /// wave13 G13C: `io` (the `ptrace` read rule, mode 0400).
+    Io,
 }
 
 /// A `/proc` file lx-proc serves.
@@ -121,7 +123,7 @@ impl File {
     /// mechanism takes writes for 0644 (as Linux).
     pub fn mode(&self) -> u32 {
         match self {
-            File::Pid { file: PidFile::Environ | PidFile::Auxv, .. } => 0o400,
+            File::Pid { file: PidFile::Environ | PidFile::Auxv | PidFile::Io, .. } => 0o400,
             File::Pid { file: PidFile::UidMap | PidFile::GidMap | PidFile::Setgroups | PidFile::OomScoreAdj, .. } => 0o644,
             File::MaxUserNs => 0o644, // wave13 GKW
             _ => 0o444,
@@ -140,7 +142,7 @@ impl File {
 // and given back when the text is made again (`LxSnapIo::ident`)
 
 /// The per-process files in [`ident`]'s code order (code `PID_BASE + index`).
-const PID_FILES: [PidFile; 17] = [
+const PID_FILES: [PidFile; 18] = [
     PidFile::Stat,
     PidFile::Status,
     PidFile::Statm,
@@ -159,6 +161,7 @@ const PID_FILES: [PidFile; 17] = [
     PidFile::Setgroups,
     PidFile::OomScoreAdj,
     PidFile::OomScore,
+    PidFile::Io, // wave13 G13C (code 33)
 ];
 /// wave11 GP: the code of `fdinfo/<fd>` (`[FDINFO_CODE, process, fd, start]`).
 const FDINFO_CODE: u64 = 48;
@@ -623,6 +626,7 @@ fn pid_file(name: &str, in_task: bool) -> Option<PidFile> {
         "setgroups" if !in_task => PidFile::Setgroups,
         "oom_score_adj" if !in_task => PidFile::OomScoreAdj,
         "oom_score" if !in_task => PidFile::OomScore,
+        "io" => PidFile::Io, // wave13 G13C
         _ => return None,
     })
 }

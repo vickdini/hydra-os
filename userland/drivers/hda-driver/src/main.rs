@@ -34,7 +34,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use hydra_rt::protocol::{
-    ENDPOINT_SOUND_DEV, MSG_SND_INFO, MSG_SND_POSITION, MSG_SND_REPLY, MSG_SND_SETUP, MSG_SND_TRIGGER, MSG_SND_VOLUME,
+    ENDPOINT_SOUND_DEV, MSG_SND_DMA_TEST, MSG_SND_INFO, MSG_SND_POSITION, MSG_SND_REPLY, MSG_SND_SETUP, MSG_SND_TRIGGER, MSG_SND_VOLUME,
 };
 use hydra_rt::{println, sys, Message, Server};
 
@@ -50,6 +50,8 @@ const CORBUBASE: usize = 0x44;
 const CORBWP: usize = 0x48;
 const CORBRP: usize = 0x4A;
 const CORBCTL: usize = 0x4C;
+/// wave13 G13C: CORB status (bit 0: memory error).
+const CORBSTS: usize = 0x4D;
 const CORBSIZE: usize = 0x4E;
 const RIRBLBASE: usize = 0x50;
 const RIRBUBASE: usize = 0x54;
@@ -318,6 +320,67 @@ impl Hda {
             }
         }
         resp
+    }
+
+    /// wave13 G13C, test only: makes the controller read one command ring entry from
+    /// physical `phys` (outside this driver's DMA memory, as a rogue driver would), then puts
+    /// the ring back where it was. With the IOMMU on, the read is blocked and logged.
+    fn rogue_dma(&mut self, phys: u64) -> Result<(), &'static str> {
+        if self.transport != Transport::Rings {
+            return Err("the command ring is not in use");
+        }
+        let r = self.regs;
+        // The ring is stopped and pointed away; whatever happens below, `restore` puts it back
+        let r1 = (|| {
+            r.w8(CORBCTL, 0);
+            if !wait_for(10, || r.r8(CORBCTL) & 2 == 0) {
+                return Err("the command ring did not stop");
+            }
+            r.w32(CORBLBASE, phys as u32);
+            r.w32(CORBUBASE, (phys >> 32) as u32);
+            r.w16(CORBRP, 0x8000);
+            wait_for(10, || r.r16(CORBRP) & 0x8000 != 0);
+            r.w16(CORBRP, 0);
+            wait_for(10, || r.r16(CORBRP) & 0x8000 == 0);
+            r.w16(CORBWP, 0);
+            r.w8(CORBCTL, 0x02);
+            if !wait_for(10, || r.r8(CORBCTL) & 2 != 0) {
+                return Err("the command ring did not start");
+            }
+            // One entry to fetch: the controller reads it from `phys`
+            r.w16(CORBWP, 1);
+            sys::sleep_ms(20);
+            Ok(())
+        })();
+        let r2 = self.restore_ring();
+        r1.and(r2)
+    }
+
+    /// wave13 G13C: the driver's own command ring back after [`Self::rogue_dma`]: stopped,
+    /// at its own memory, empty, the pointers where the command loop expects them, the
+    /// memory-error status (`CORBSTS`, set by the blocked read) and the response status
+    /// cleared, running again.
+    fn restore_ring(&mut self) -> Result<(), &'static str> {
+        let r = self.regs;
+        let own = self.mem_phys + CORB_OFF as u64;
+        r.w8(CORBCTL, 0);
+        let stopped = wait_for(10, || r.r8(CORBCTL) & 2 == 0);
+        r.w32(CORBLBASE, own as u32);
+        r.w32(CORBUBASE, (own >> 32) as u32);
+        r.w16(CORBRP, 0x8000);
+        wait_for(10, || r.r16(CORBRP) & 0x8000 != 0);
+        r.w16(CORBRP, 0);
+        wait_for(10, || r.r16(CORBRP) & 0x8000 == 0);
+        r.w16(CORBWP, 0);
+        self.corb_wp = 0;
+        r.w8(CORBSTS, 0x01);
+        // (a response the stray entry may have produced is skipped, and acknowledged: with a
+        // response count of 1 the controller holds the ring until the status is cleared)
+        self.rirb_rp = (r.r16(RIRBWP) & 0xFF) as usize % self.rirb_entries;
+        r.w8(RIRBSTS, 0x05);
+        r.w8(CORBCTL, 0x02);
+        let running = wait_for(10, || r.r8(CORBCTL) & 2 != 0);
+        if stopped && running { Ok(()) } else { Err("the command ring did not restart") }
     }
 
     /// [`Self::command`] on the transport in use.
@@ -1061,7 +1124,23 @@ fn main(args: &[&str]) {
     };
     let text = hda.describe();
     println!("[hda-driver] {}", text);
+    // wave13 G13C, test only (QEMU opt/hydra/iommu=test): accept MSG_SND_DMA_TEST
+    let dma_test = arg(args, "dma_test") == Some(1);
     server.serve(|srv, msg| {
+        if msg.label as u32 == MSG_SND_DMA_TEST {
+            if !dma_test {
+                return err(EINVAL);
+            }
+            println!("[hda-driver] DMA test: pointing the command ring at {:#x}", msg.args[0]);
+            let r = hda.rogue_dma(msg.args[0]);
+            // the codec still answers through the restored ring
+            let alive = hda.param(0, 0) != 0;
+            println!("[hda-driver] DMA test: {:?}; codec answers after: {}", r, alive);
+            return match (r, alive) {
+                (Ok(()), true) => reply([0; 4]),
+                _ => err(EIO),
+            };
+        }
         let dir = msg.args[0] as usize;
         if msg.label as u32 != MSG_SND_INFO && dir > 1 {
             return err(EINVAL);

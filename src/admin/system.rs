@@ -422,50 +422,66 @@ pub fn iommu(what: u64) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The rogue-DMA test: the network adapter (driver argument `dma_test=1`) is asked to read
-/// a kernel page it was never given; with the IOMMU on, the read must be blocked and
-/// logged, and the driver must stay up. Needs QEMU's `-fw_cfg name=opt/hydra/iommu,string=test`.
+/// The rogue-DMA test: each test-enabled driver (argument `dma_test=1`: the network adapter,
+/// and since wave13 13-C the HDA sound controller) is asked to make its device read a kernel
+/// page it was never given; with the IOMMU on, the read must be blocked and logged for that
+/// device's domain, and the driver must stay up. Needs QEMU's
+/// `-fw_cfg name=opt/hydra/iommu,string=test`.
 fn iommu_dma_test() {
-    use crate::ipc::protocol::{ENDPOINT_NET_DEV, MSG_NET_DMA_TEST, MSG_NET_REPLY};
+    use crate::ipc::protocol::{ENDPOINT_NET_DEV, ENDPOINT_SOUND_DEV, MSG_NET_DMA_TEST, MSG_NET_REPLY, MSG_SND_DMA_TEST, MSG_SND_REPLY};
     use crate::ipc::service;
     if !crate::arch::iommu::dma_test_enabled() {
         crate::println!("IOMMU-DMATEST: not enabled (QEMU -fw_cfg name=opt/hydra/iommu,string=test)");
         return;
     }
-    if !service::is_online(ENDPOINT_NET_DEV) {
-        crate::println!("IOMMU-DMATEST: FAIL (the network driver is not running)");
-        return;
-    }
-    // A kernel page the driver was never given, filled with a pattern
-    let Some(page) = service::ContiguousFrames::allocate(1) else {
-        crate::println!("IOMMU-DMATEST: FAIL (no memory)");
-        return;
-    };
-    unsafe { page.bytes().fill(0x5A) };
-    let target = page.base;
-    crate::arch::iommu::poll_faults();
-    let before = crate::arch::iommu::recent_faults().len();
     let on = crate::arch::iommu::active();
-    crate::println!("[iommu] DMA test: the network adapter will try to read kernel page {:#x} (IOMMU {})", target, if on { "on" } else { "off" });
-    let r = service::call(ENDPOINT_NET_DEV, crate::ipc::Message::with_args(MSG_NET_DMA_TEST, [target, 0, 0, 0]), service::CALL_TIMEOUT_TICKS);
-    let answered = matches!(r, Ok(m) if m.label == MSG_NET_REPLY);
-    crate::task::sleep_ms(100);
-    crate::arch::iommu::poll_faults();
-    let dev = crate::arch::iommu::device_of(ENDPOINT_NET_DEV);
-    let faults = crate::arch::iommu::recent_faults();
-    let hit = faults.iter().skip(before.min(faults.len())).find(|f| Some(f.fault.source) == dev && f.fault.address == target && f.fault.read);
-    let alive = service::is_online(ENDPOINT_NET_DEV);
-    crate::println!(
-        "[iommu] DMA test: driver answered: {}; fault logged for the adapter at that page: {}; driver still online: {}",
-        answered,
-        hit.is_some(),
-        alive
-    );
-    if on && hit.is_some() && alive {
-        crate::println!("IOMMU-DMATEST: PASS (the IOMMU blocked the rogue read and logged it)");
+    let mut tested = 0;
+    let mut failed = 0;
+    for (endpoint, what, request, answer) in [
+        (ENDPOINT_NET_DEV, "network adapter", MSG_NET_DMA_TEST, MSG_NET_REPLY),
+        (ENDPOINT_SOUND_DEV, "sound controller", MSG_SND_DMA_TEST, MSG_SND_REPLY),
+    ] {
+        if !service::is_online(endpoint) {
+            crate::println!("[iommu] DMA test: the {} driver is not running: skipped", what);
+            continue;
+        }
+        // A kernel page the driver was never given, filled with a pattern
+        let Some(page) = service::ContiguousFrames::allocate(1) else {
+            crate::println!("IOMMU-DMATEST: FAIL (no memory)");
+            return;
+        };
+        unsafe { page.bytes().fill(0x5A) };
+        let target = page.base;
+        crate::arch::iommu::poll_faults();
+        let before = crate::arch::iommu::recent_faults().len();
+        crate::println!("[iommu] DMA test: the {} will try to read kernel page {:#x} (IOMMU {})", what, target, if on { "on" } else { "off" });
+        let r = service::call(endpoint, crate::ipc::Message::with_args(request, [target, 0, 0, 0]), service::CALL_TIMEOUT_TICKS);
+        let answered = matches!(r, Ok(m) if m.label == answer);
+        crate::task::sleep_ms(100);
+        crate::arch::iommu::poll_faults();
+        let dev = crate::arch::iommu::device_of(endpoint);
+        let faults = crate::arch::iommu::recent_faults();
+        let hit = faults.iter().skip(before.min(faults.len())).find(|f| Some(f.fault.source) == dev && f.fault.address & !0xFFF == target & !0xFFF && f.fault.read);
+        let alive = service::is_online(endpoint);
+        crate::println!(
+            "[iommu] DMA test ({}): driver answered: {}; fault logged for it at that page: {}; driver still online: {}",
+            what,
+            answered,
+            hit.is_some(),
+            alive
+        );
+        tested += 1;
+        if !(on && hit.is_some() && alive) {
+            failed += 1;
+        }
+    }
+    if tested == 0 {
+        crate::println!("IOMMU-DMATEST: FAIL (no test-enabled driver is running)");
     } else if !on {
-        crate::println!("IOMMU-DMATEST: FAIL (the IOMMU is off: nothing stopped the read)");
+        crate::println!("IOMMU-DMATEST: FAIL (the IOMMU is off: nothing stopped the reads)");
+    } else if failed == 0 {
+        crate::println!("IOMMU-DMATEST: PASS ({} device(s): the IOMMU blocked each rogue read and logged it)", tested);
     } else {
-        crate::println!("IOMMU-DMATEST: FAIL");
+        crate::println!("IOMMU-DMATEST: FAIL ({} of {} device(s))", failed, tested);
     }
 }
