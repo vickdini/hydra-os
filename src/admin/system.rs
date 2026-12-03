@@ -461,7 +461,7 @@ fn iommu_dma_test() {
         crate::arch::iommu::poll_faults();
         let dev = crate::arch::iommu::device_of(endpoint);
         let faults = crate::arch::iommu::recent_faults();
-        let hit = faults.iter().skip(before.min(faults.len())).find(|f| Some(f.fault.source) == dev && f.fault.address & !0xFFF == target && f.fault.read);
+        let hit = faults.iter().skip(before.min(faults.len())).find(|f| Some(f.fault.source) == dev && f.fault.address & !0xFFF == target & !0xFFF && f.fault.read);
         let alive = service::is_online(endpoint);
         crate::println!(
             "[iommu] DMA test ({}): driver answered: {}; fault logged for it at that page: {}; driver still online: {}",
