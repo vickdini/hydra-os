@@ -26,9 +26,14 @@ pub mod dp;
 #[path = "../../../userland/drivers/intel-gpu/src/modeset.rs"]
 pub mod modeset;
 
+#[path = "../../../src/arch/igfx.rs"]
+pub mod igfx;
+
 #[cfg(test)]
 pub mod model;
 #[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
 mod driver_tests;
+#[cfg(test)]
+mod igfx_tests;

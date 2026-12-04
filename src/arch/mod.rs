@@ -139,6 +139,8 @@ pub mod syscall;
 pub mod vdso;
 // wave14 GI: the Intel display's read-only probe (NUC run 1, boot word igfxprobe)
 pub mod igfx_probe;
+// wave14 GI: the Intel display driver's kernel part (its arguments, the console's planes)
+pub mod igfx;
 // wave14 GV: the virtio-gpu adapter (capabilities for its ring-3 driver, the console's reset)
 pub mod virtio_gpu;
 

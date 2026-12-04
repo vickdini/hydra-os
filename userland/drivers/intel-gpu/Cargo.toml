@@ -1,0 +1,8 @@
+[package]
+name = "intel-gpu"
+version = "0.1.0"
+edition = "2021"
+description = "Hydra's Intel display driver (wave 14, Group I): Haswell display for display-server"
+
+[dependencies]
+hydra-rt = { workspace = true }

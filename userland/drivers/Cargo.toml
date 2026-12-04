@@ -17,6 +17,8 @@ members = ["hydra-rt", "ata-driver", "ahci-driver", "e1000-driver", "net-server"
     # wave10 G7b-1 end
     # wave14 GV: the virtio-gpu driver
     "virtio-gpu",
+    # wave14 GI: the Intel display driver
+    "intel-gpu",
     ]
 
 [workspace.dependencies]
