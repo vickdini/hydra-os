@@ -212,6 +212,9 @@ fn apply(ev: Event) -> u32 {
 /// before it reads the state, as for the framebuffer copies; bounded: 100 ms), the device is
 /// reset, so its VGA side, where the console draws, shows. Without a virtio-gpu: nothing.
 fn gpu_to_console() {
+    if !crate::arch::virtio_gpu::present() {
+        return;
+    }
     let until = crate::arch::pit::now_ns() + 100_000_000;
     while status_get(SCREEN_ST_COPYING) != 0 && crate::arch::pit::now_ns() < until {
         core::hint::spin_loop();

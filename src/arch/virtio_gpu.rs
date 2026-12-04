@@ -204,6 +204,9 @@ mod hw {
                 PCI_CFG.store(off as u32, Ordering::Release);
             }
             BDF.store(((dev.bus as u32) << 16 | (dev.device as u32) << 8 | dev.function as u32) + 1, Ordering::Release);
+            // Read once, here, before the driver starts: the configuration window is shared
+            // with it (no lock)
+            VIRGL.store(read_virgl(caps.common), Ordering::Release);
             Some((dev, caps, bars))
         })
     }
@@ -231,13 +234,28 @@ mod hw {
     pub static RESETS: AtomicU32 = AtomicU32::new(0);
 
     /// Whether the adapter offers 3D (`VIRTIO_GPU_F_VIRGL`, feature bit 0: QEMU's
-    /// `virtio-vga-gl`), read through the configuration window (device feature select 0,
-    /// then the device features). For the render node's records (`/dev/dri/renderD128`).
+    /// `virtio-vga-gl`), as read when the adapter was found. For the render node's records
+    /// (`/dev/dri/renderD128`).
     pub fn has_virgl() -> bool {
+        adapter().is_some() && VIRGL.load(Ordering::Acquire)
+    }
+
+    /// Whether an adapter was found (no probing: for the console's switch).
+    pub fn present() -> bool {
+        FOUND.get().is_some_and(|f| f.is_some())
+    }
+
+    static VIRGL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    /// Feature bit 0 through the configuration window (device feature select 0, then the
+    /// device features); called once, from [`adapter`], before the driver runs.
+    fn read_virgl(common: Option<Region>) -> bool {
         let key = BDF.load(Ordering::Acquire);
         let cap = PCI_CFG.load(Ordering::Acquire) as u8;
-        let (Some((_, caps, _)), true) = (adapter(), key != 0 && cap != 0) else { return false };
-        let Some(common) = caps.common else { return false };
+        if key == 0 || cap == 0 {
+            return false;
+        }
+        let Some(common) = common else { return false };
         let key = key - 1;
         let (b, d, f) = ((key >> 16) as u8, (key >> 8) as u8, key as u8);
         let word = pci::pci_read_u32(b, d, f, cap + 4);
@@ -251,11 +269,17 @@ mod hw {
 }
 
 #[cfg(target_os = "uefi")]
-pub use hw::{adapter, has_virgl, reset, RESETS};
+pub use hw::{adapter, has_virgl, present, reset, RESETS};
 
 /// Without the hardware (host tests): nothing to reset.
 #[cfg(not(target_os = "uefi"))]
 pub fn reset() {}
+
+/// Without the hardware (host tests): no adapter.
+#[cfg(not(target_os = "uefi"))]
+pub fn present() -> bool {
+    false
+}
 
 /// Without the hardware (host tests): no 3D.
 #[cfg(not(target_os = "uefi"))]
