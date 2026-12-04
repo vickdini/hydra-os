@@ -582,6 +582,7 @@ fn boot_after_firmware() -> ! {
     // saves the log when the pool's disk never came
     arch::bootlog::start_writer();
     arch::bootlog::check_pool();
+    arch::igfx_probe::start(); // wave14 GI: the Intel display probe (boot word igfxprobe)
     console::set_color(Color::LightGreen, Color::Black);
     println!(
         "[+] ZFS File Server Online (Endpoint #{:#x}):",

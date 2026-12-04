@@ -1,0 +1,79 @@
+# NUC graphics tests (wave 14): checklists
+
+Hydra is getting a real driver for the NUC's graphics (Intel HD 5000). The NUC is the only
+machine with that graphics chip, so a few short runs on it are needed. Each run uses a small
+**test kit** (a folder of about 10 MB): it puts a test version of Hydra onto your existing
+Hydra USB stick, and takes it off again afterwards. **No new stick needs to be written**, and
+the NUC's own disk is never touched.
+
+You need: the Windows PC, the Hydra USB stick, the NUC with its monitor, keyboard and mouse.
+
+## Run 1: reading out the graphics chip (about 25 minutes)
+
+This run changes nothing on the screen. The test version of Hydra only *reads* how the
+graphics chip is set up and asks the monitor for its description, and writes all of it
+into its log on the stick.
+
+### A. Put the test version on the stick (Windows PC, 5 minutes)
+
+1. Unpack the kit `kit-gpu-run1.zip` into a folder (right-click > "Extract All").
+2. Plug the Hydra stick into the PC. If Windows says a drive "needs to be formatted":
+   **click Cancel. Never format it.**
+3. In the kit folder, **right-click `hydra-test-kernel.cmd` > "Run as administrator"**, and
+   confirm. A window shows `Hydra stick: disk ...`, then **"The test kernel is on the stick"**
+   and **"Done"**. Press Enter to close it.
+   - If it says "STOPPED: ...", take a photo or copy of the window and send it; stop here.
+4. Eject the stick ("Safely remove") and unplug it.
+
+### B. Start the NUC from the stick (about 10 minutes)
+
+1. Note **which socket of the NUC the monitor cable is in**: HDMI or Mini DisplayPort (the
+   NUC has one of each on the back), and the monitor's make and model (on its back or in its
+   menu).
+2. Plug the stick into the NUC, switch it on, press **F10** and choose the stick's **"UEFI"**
+   entry, as usual. Let the start menu count down (entry 1 starts by itself).
+3. The desktop appears as always. **Nothing should look different.**
+4. Wait **2 minutes** without doing anything.
+5. Then take the "You are trying Hydra" window by its title bar and **drag it around in
+   circles for about 1 minute** (this measures how fast the screen is drawn today, to
+   compare with the new driver later).
+6. Open the start menu > **Shut Down**, and wait until the black screen says "Hydra has
+   stopped". Press Enter (the NUC switches off).
+7. **Only if you have a cable for the other socket** (HDMI if you used Mini DisplayPort, or
+   the other way round; an adapter is fine): with the NUC switched off, move the monitor to
+   the other socket and do steps 2 to 6 once more. Afterwards put the cable back where it was.
+
+**If something goes wrong** (the screen stays black, the NUC freezes, or a red "KERNEL
+PANIC" text appears): take a photo of the screen, wait one minute, hold the power button for
+5 seconds to switch off, and go on with part C. Do not try again.
+
+### C. Bring the logs back and remove the test version (Windows PC, 5 minutes)
+
+1. Plug the stick into the PC.
+2. In the kit folder, **right-click `read-hydra-logs.cmd` > "Run as administrator"**. It puts
+   a folder and a zip file `hydra-logs-<date>.zip` on the Desktop.
+3. Then **right-click `hydra-test-restore.cmd` > "Run as administrator"**. It says "The
+   original Hydra kernel is back". The stick is now exactly as before the test.
+4. Eject the stick ("Safely remove").
+5. Send back: the **zip file**, which socket(s) you used (HDMI / Mini DisplayPort), the
+   monitor's make and model, whether anything looked different from usual, and any photos.
+
+## For the developers
+
+- The kit: `tools/nuc/make-test-kit.sh NAME "WORDS"` builds `kit-NAME/` and `kit-NAME.zip`
+  (in `E:\hydra-nuc`) from the tree's `dist/x86_64/bootx64.efi`, with
+  `hydra-test-kernel.cmd/.ps1`, `hydra-test-restore.cmd`, `read-hydra-logs.cmd/.ps1` and
+  `test-words.txt`. The script finds the stick as `read-hydra-logs.ps1` does (a USB disk:
+  partition 1 an EFI partition of at most 1 GB, partition 2 a Hydra pool partition), gives
+  the EFI partition a drive letter for the moment (`Add-PartitionAccessPath`, `mountvol` as
+  the fallback), keeps the original kernel as `\EFI\BOOT\BOOTX64.ORG` and the original
+  `\hydra\options.txt` as `options.org` (`options.none` if there was none), copies the test
+  kernel over `\EFI\BOOT\BOOTX64.EFI` (checked by SHA-256), appends the kit's words to
+  `options.txt` and notes the kit in `\hydra\test-kernel.txt`. A second kit replaces only
+  the kernel and the words (the originals stay kept); `-Restore` puts the originals back.
+  `-TestRoot DIR -NoPause` runs it on a folder (no administrator rights needed).
+- The kernel must fit the stick's pool: a kit kernel is built from a tree no older than the
+  stick's own (the stick's userland in the pool is not changed by a kit).
+- Run 1's word is `igfxprobe` (`src/arch/igfx_probe.rs`): a kernel task 5 s after the boot
+  log's writer starts reads the Intel display's state and writes one `[igfx]` block into
+  the boot log; `tools/nuc/igfx_parse.py LOG... [--out DIR]` decodes it.
