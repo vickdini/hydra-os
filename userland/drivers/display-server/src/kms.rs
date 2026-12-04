@@ -695,9 +695,9 @@ impl Kms {
         }
         match nr {
             0x41 => {
-                // MAP: the buffer's offset for mmap
-                let (bo, _) = self.bo3d(id, get32(b, 0))?;
-                put64(b, 8, bo.map_pgoff * PAGE);
+                // MAP: the buffer's offset for mmap (struct: offset, then handle)
+                let (bo, _) = self.bo3d(id, get32(b, 8))?;
+                put64(b, 0, bo.map_pgoff * PAGE);
                 Ok(0)
             }
             0x42 => {
@@ -882,6 +882,11 @@ impl Kms {
     pub fn open_render(&mut self, id: u32) {
         self.files.insert(id, File::new());
         self.render.insert(id);
+    }
+
+    /// wave14 GV: whether file `id` is on the render node.
+    pub fn is_render(&self, id: u32) -> bool {
+        self.render.contains(&id)
     }
 
     /// wave14 GV: whether 3D (virgl) is offered (the render node).
@@ -1450,8 +1455,9 @@ impl Kms {
             // (card0 stays the plain KMS device the desktop knows)
             0x41..=0x4B if render => self.virgl_ioctl(env, id, nr, b),
             0x00 => {
-                // VERSION (wave14 GV: the render node is virtio-gpu's, for Mesa's virgl)
-                put32(b, 0, 1);
+                // VERSION (wave14 GV: the render node is virtio-gpu's, for Mesa's virgl: version
+                // 0.0, as Linux's before fence descriptors, so Mesa waits with WAIT)
+                put32(b, 0, if render { 0 } else { 1 });
                 put32(b, 4, 0);
                 put32(b, 8, 0);
                 put_string(env, b, 16, if render { "virtio_gpu" } else { "hydradrm" })?;

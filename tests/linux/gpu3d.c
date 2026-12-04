@@ -22,7 +22,7 @@
 #include <unistd.h>
 
 /* virtgpu_drm.h */
-struct v_map { uint32_t handle, pad; uint64_t offset; };
+struct v_map { uint64_t offset; uint32_t handle, pad; };
 struct v_exec { uint32_t flags, size; uint64_t command, bo_handles; uint32_t num_bo_handles; int32_t fence_fd; };
 struct v_getparam { uint64_t param, value; };
 struct v_create { uint32_t target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags, bo_handle, res_handle, size, stride; };

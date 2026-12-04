@@ -609,9 +609,9 @@ fn resources_contexts_and_submissions() {
     assert_eq!((c[3].2, c[5].1, c[5].2), (res, 10, res));
     // MAP: an mmap offset of the file
     let mut m = [0u8; 16];
-    put32(&mut m, 0, h);
+    put32(&mut m, 8, h);
     assert_eq!(vcall(&mut k, &env, 9, 0x01, &mut m), 0);
-    assert!(k.mmap_file(9, get64(&m, 8), 4096).is_ok());
+    assert!(k.mmap_file(9, get64(&m, 0), 4096).is_ok());
     // A submission: the stream as given, in the file's context
     let stream: [u32; 3] = [0x0001_001D, 1, 0xdead];
     let mut e = [0u8; 32];
