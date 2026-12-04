@@ -482,6 +482,17 @@ pub mod arch {
             true
         }
     }
+    // wave14 GV begin
+    /// The virtio-gpu adapter: the pure capability code from the kernel; *stub* no adapter.
+    pub mod virtio_gpu {
+        #[path = "../../../../../src/arch/virtio_gpu.rs"]
+        mod real;
+        pub use real::*;
+        pub fn adapter() -> Option<(super::pci::PciDevice, Caps, [u64; 6])> {
+            None
+        }
+    }
+    // wave14 GV end
     #[path = "../../../../src/arch/vdso.rs"]
     pub mod vdso;
     /// *stub* PCI configuration space: the fake functions of `fake::PCI`.
@@ -565,6 +576,10 @@ pub mod arch {
         use core::sync::atomic::Ordering;
         pub fn attach(endpoint: u32, name: &'static str, _dev: &super::pci::PciDevice) {
             crate::fake::IOMMU_ATTACH.lock().unwrap().push((endpoint, name));
+        }
+        /// wave14 GV: no IOMMU on the host
+        pub fn active() -> bool {
+            false
         }
         pub fn dma_test_enabled() -> bool {
             crate::fake::IOMMU_DMA_TEST.load(Ordering::SeqCst)

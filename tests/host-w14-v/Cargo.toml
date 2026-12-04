@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w14_v"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group V's host unit tests (wave 14): the virtio-gpu driver's commands and virtqueue, the kernel's virtio capability parsing, display-server's DRM layer through a fake GPU"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

@@ -354,3 +354,126 @@ pub fn pack_damage(x0: u32, y0: u32, x1: u32, y1: u32) -> u64 {
     let c = |v: u32| v.min(0xFFFF) as u64;
     c(x0) | c(y0) << 16 | c(x1) << 32 | c(y1) << 48
 }
+
+// ----------------------------------------------------------------------
+// 3D (virgl): contexts, 3D resources, transfers, command submission, capability sets
+// ----------------------------------------------------------------------
+
+pub const CMD_CTX_CREATE: u32 = 0x0200;
+pub const CMD_CTX_DESTROY: u32 = 0x0201;
+pub const CMD_CTX_ATTACH_RESOURCE: u32 = 0x0202;
+pub const CMD_CTX_DETACH_RESOURCE: u32 = 0x0203;
+pub const CMD_RESOURCE_CREATE_3D: u32 = 0x0204;
+pub const CMD_TRANSFER_TO_HOST_3D: u32 = 0x0205;
+pub const CMD_TRANSFER_FROM_HOST_3D: u32 = 0x0206;
+pub const CMD_SUBMIT_3D: u32 = 0x0207;
+
+/// Capability sets (`VIRTIO_GPU_CAPSET_VIRGL`, `..._VIRGL2`).
+pub const CAPSET_VIRGL: u32 = 1;
+pub const CAPSET_VIRGL2: u32 = 2;
+/// `GET_CAPSET_INFO`'s answer length.
+pub const CAPSET_INFO_LEN: usize = HDR + 16;
+
+/// `CTX_CREATE` for context `ctx` (named `name`, at most 63 bytes).
+pub fn ctx_create(ctx: u32, name: &[u8]) -> Vec<u8> {
+    let mut v = hdr(CMD_CTX_CREATE, 0, ctx);
+    let n = name.len().min(63);
+    put32(&mut v, n as u32);
+    put32(&mut v, 0);
+    let mut dn = [0u8; 64];
+    dn[..n].copy_from_slice(&name[..n]);
+    v.extend_from_slice(&dn);
+    v
+}
+
+pub fn ctx_destroy(ctx: u32) -> Vec<u8> {
+    hdr(CMD_CTX_DESTROY, 0, ctx)
+}
+
+/// `CTX_ATTACH_RESOURCE` (`attach`) or `CTX_DETACH_RESOURCE`.
+pub fn ctx_resource(attach: bool, ctx: u32, res: u32) -> Vec<u8> {
+    let mut v = hdr(if attach { CMD_CTX_ATTACH_RESOURCE } else { CMD_CTX_DETACH_RESOURCE }, 0, ctx);
+    put32(&mut v, res);
+    put32(&mut v, 0);
+    v
+}
+
+/// The fields of `RESOURCE_CREATE_3D` (and of `DRM_IOCTL_VIRTGPU_RESOURCE_CREATE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Res3d {
+    pub target: u32,
+    pub format: u32,
+    pub bind: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub array_size: u32,
+    pub last_level: u32,
+    pub nr_samples: u32,
+    pub flags: u32,
+}
+
+pub fn resource_create_3d(res: u32, r: &Res3d) -> Vec<u8> {
+    let mut v = hdr(CMD_RESOURCE_CREATE_3D, 0, 0);
+    for x in [res, r.target, r.format, r.bind, r.width, r.height, r.depth, r.array_size, r.last_level, r.nr_samples, r.flags, 0] {
+        put32(&mut v, x);
+    }
+    v
+}
+
+/// A 3D box (x, y, z, w, h, d).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Box3 {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub w: u32,
+    pub h: u32,
+    pub d: u32,
+}
+
+/// `TRANSFER_TO_HOST_3D` (`to_host`) or `TRANSFER_FROM_HOST_3D` of `b` at `level`, the
+/// backing at `offset` with the given strides, in context `ctx`.
+#[allow(clippy::too_many_arguments)]
+pub fn transfer_3d(to_host: bool, ctx: u32, res: u32, b: &Box3, offset: u64, level: u32, stride: u32, layer_stride: u32, fence: u64) -> Vec<u8> {
+    let mut v = hdr(if to_host { CMD_TRANSFER_TO_HOST_3D } else { CMD_TRANSFER_FROM_HOST_3D }, fence, ctx);
+    for x in [b.x, b.y, b.z, b.w, b.h, b.d] {
+        put32(&mut v, x);
+    }
+    put64(&mut v, offset);
+    put32(&mut v, res);
+    put32(&mut v, level);
+    put32(&mut v, stride);
+    put32(&mut v, layer_stride);
+    v
+}
+
+/// `SUBMIT_3D`'s header for `size` bytes of commands (which follow in their own buffer).
+pub fn submit_3d(ctx: u32, size: u32, fence: u64) -> Vec<u8> {
+    let mut v = hdr(CMD_SUBMIT_3D, fence, ctx);
+    put32(&mut v, size);
+    put32(&mut v, 0);
+    v
+}
+
+pub fn get_capset_info(index: u32) -> Vec<u8> {
+    let mut v = hdr(CMD_GET_CAPSET_INFO, 0, 0);
+    put32(&mut v, index);
+    put32(&mut v, 0);
+    v
+}
+
+pub fn get_capset(id: u32, version: u32) -> Vec<u8> {
+    let mut v = hdr(CMD_GET_CAPSET, 0, 0);
+    put32(&mut v, id);
+    put32(&mut v, version);
+    v
+}
+
+/// A capability set's (id, highest version, size) from `GET_CAPSET_INFO`'s answer.
+pub fn parse_capset_info(b: &[u8]) -> Option<(u32, u32, u32)> {
+    if resp_type(b) != RESP_OK_CAPSET_INFO || b.len() < CAPSET_INFO_LEN {
+        return None;
+    }
+    Some((rd32(b, HDR), rd32(b, HDR + 4), rd32(b, HDR + 8)))
+}
