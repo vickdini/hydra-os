@@ -884,11 +884,6 @@ impl Kms {
         self.render.insert(id);
     }
 
-    /// wave14 GV: whether file `id` is on the render node.
-    pub fn is_render(&self, id: u32) -> bool {
-        self.render.contains(&id)
-    }
-
     /// wave14 GV: whether 3D (virgl) is offered (the render node).
     pub fn virgl(&self) -> bool {
         !self.capsets.is_empty()
