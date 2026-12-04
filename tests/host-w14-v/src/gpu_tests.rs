@@ -31,6 +31,8 @@ struct Dev {
     calls: Mutex<Vec<Call>>,
     gen: AtomicU64,
     fail_present: AtomicU64,
+    /// [`DMA_FREED`] at the last destroy.
+    freed_at_destroy: AtomicU64,
 }
 
 struct FakeGpu(Arc<Dev>);
@@ -42,6 +44,7 @@ impl Gpu for FakeGpu {
     }
     fn destroy(&mut self, res: u32) -> Result<(), i64> {
         self.0.calls.lock().unwrap().push(Call::Destroy(res));
+        self.0.freed_at_destroy.store(DMA_FREED.load(Ordering::SeqCst), Ordering::SeqCst);
         Ok(())
     }
     fn present(&mut self, res: u32, _xy: (u32, u32), wh: (u32, u32), d: (u32, u32, u32, u32)) -> Result<(), i64> {
@@ -77,6 +80,15 @@ struct DmaMem {
 
 unsafe impl Send for DmaMem {}
 unsafe impl Sync for DmaMem {}
+
+/// Buffer memories freed so far (to see that a resource is detached before its memory goes).
+static DMA_FREED: AtomicU64 = AtomicU64::new(0);
+
+impl Drop for DmaMem {
+    fn drop(&mut self) {
+        DMA_FREED.fetch_add(1, Ordering::SeqCst);
+    }
+}
 
 impl BoMem for DmaMem {
     fn ptr(&self) -> *mut u8 {
@@ -456,6 +468,8 @@ fn the_cursor_is_the_devices() {
 struct Dev3 {
     cmds: Mutex<Vec<(u32, u32, u32)>>,
     submitted: Mutex<Vec<u8>>,
+    /// [`DMA_FREED`] at each detach.
+    freed_at_detach: Mutex<Vec<u64>>,
 }
 
 struct FakeVirgl(Arc<Dev3>, Arc<Dev>);
@@ -479,6 +493,9 @@ impl Gpu for FakeVirgl {
     fn cmd3d(&mut self, c: &[u8], resp_len: usize) -> Result<Vec<u8>, i64> {
         let r32 = |o: usize| u32::from_le_bytes(c[o..o + 4].try_into().unwrap());
         let ty = r32(0);
+        if ty == crate::cmd::CMD_RESOURCE_DETACH_BACKING {
+            self.0.freed_at_detach.lock().unwrap().push(DMA_FREED.load(Ordering::SeqCst));
+        }
         self.0.cmds.lock().unwrap().push((ty, r32(16), if c.len() >= 28 { r32(24) } else { 0 }));
         let mut a = vec![0u8; resp_len];
         let ok = match ty {
@@ -675,4 +692,52 @@ fn two_files_two_contexts_and_a_reset_forgets_them() {
     // Sizes: none, too large
     assert_eq!(res_create(&mut k, &env, 4, 0, 8, 256), Err(EINVAL));
     assert_eq!(res_create(&mut k, &env, 4, 8, 8, 32 << 20), Err(EINVAL));
+}
+
+#[test]
+fn a_file_that_goes_with_many_buffers_frees_them_all_after_detaching() {
+    let _l = LOCK.lock().unwrap();
+    let (mut k, _v, env, d3, _d) = new3d();
+    // A session shows (the device is touched only then)
+    let _fb = desktop(&mut k, &env);
+    k.open_render(3);
+    for _ in 0..300 {
+        res_create(&mut k, &env, 3, 8, 8, 256).unwrap();
+    }
+    let ids: Vec<u32> = d3.cmds.lock().unwrap().iter().filter(|x| x.0 == crate::cmd::CMD_RESOURCE_CREATE_3D).map(|x| x.2).collect();
+    assert_eq!(ids.len(), 300);
+    d3.cmds.lock().unwrap().clear();
+    let freed = DMA_FREED.load(Ordering::SeqCst);
+    // The file goes: every resource is detached and unreferenced now (more than the old
+    // 256-slot list held), and no buffer memory went before its resource was detached
+    k.close(3);
+    let c = core::mem::take(&mut *d3.cmds.lock().unwrap());
+    for r in &ids {
+        assert!(c.contains(&(crate::cmd::CMD_RESOURCE_DETACH_BACKING, 0, *r)) && c.contains(&(crate::cmd::CMD_RESOURCE_UNREF, 0, *r)), "resource {r}");
+    }
+    let at = core::mem::take(&mut *d3.freed_at_detach.lock().unwrap());
+    assert_eq!(at.len(), 300);
+    assert!(at.iter().enumerate().all(|(i, &n)| n <= freed + i as u64), "memory freed before its detach: {at:?}");
+    assert_eq!(DMA_FREED.load(Ordering::SeqCst), freed + 300);
+}
+
+#[test]
+fn a_removed_framebuffer_keeps_its_memory_until_destroyed() {
+    let _l = LOCK.lock().unwrap();
+    let (mut k, _v, env, d) = new();
+    let _fb = desktop(&mut k, &env);
+    let (h2, pitch) = dumb(&mut k, &env, 7, W, H);
+    let fb2 = addfb2(&mut k, &env, 7, h2, pitch, W, H, FMT_XRGB8888) as u32;
+    let res2 = d.take().iter().rev().find_map(|c| if let Call::Create { res, .. } = c { Some(*res) } else { None }).unwrap();
+    // The handle goes, then the framebuffer (its buffer's last holder): the memory stays
+    // until the resource is destroyed
+    let mut g = [0u8; 8];
+    put32(&mut g, 0, h2);
+    assert_eq!(call(&mut k, &env, 7, 0x09, &mut g), 0);
+    let freed = DMA_FREED.load(Ordering::SeqCst);
+    assert_eq!(rmfb(&mut k, &env, 7, fb2), 0);
+    k.gpu_sync();
+    assert!(d.take().contains(&Call::Destroy(res2)));
+    assert_eq!(d.freed_at_destroy.load(Ordering::SeqCst), freed, "freed before the destroy");
+    assert_eq!(DMA_FREED.load(Ordering::SeqCst), freed + 1);
 }

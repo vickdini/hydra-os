@@ -154,23 +154,49 @@ pub const GPU_FORMAT_B8G8R8X8: u32 = 2;
 pub const EDID_BLOB: u32 = 999;
 
 /// Resources whose framebuffer went (an `Fb` is dropped wherever its last holder lets go,
-/// without the device at hand): destroyed at the next GPU call. Lock-free slots (0: free);
-/// when all are taken a resource lives until the next reset.
-static DEAD_RES: [core::sync::atomic::AtomicU32; 256] = [const { core::sync::atomic::AtomicU32::new(0) }; 256];
-
-fn dead_res_push(res: u32) {
-    for s in DEAD_RES.iter() {
-        if s.compare_exchange(0, res, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            return;
-        }
-    }
+/// without the device at hand): detached and destroyed at the next GPU call while the
+/// session shows (a console switch resets the device: they are gone then). Each entry keeps
+/// the memory behind the resource (its buffer) until then, so the device never points at
+/// freed pages. No bound: a client that leaves thousands of buffers only makes it longer.
+struct DeadRes {
+    lock: core::sync::atomic::AtomicBool,
+    list: core::cell::UnsafeCell<Vec<(u32, Option<Box<dyn core::any::Any + Send>>)>>,
 }
 
-fn dead_res_take() -> Vec<u32> {
-    DEAD_RES.iter().filter_map(|s| match s.swap(0, Ordering::AcqRel) {
-        0 => None,
-        r => Some(r),
-    }).collect()
+// SAFETY: `list` is only touched with `lock` held
+unsafe impl Sync for DeadRes {}
+
+static DEAD_RES: DeadRes = DeadRes { lock: core::sync::atomic::AtomicBool::new(false), list: core::cell::UnsafeCell::new(Vec::new()) };
+
+fn dead_res_with<R>(f: impl FnOnce(&mut Vec<(u32, Option<Box<dyn core::any::Any + Send>>)>) -> R) -> R {
+    while DEAD_RES.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    // SAFETY: the lock is held
+    let r = f(unsafe { &mut *DEAD_RES.list.get() });
+    DEAD_RES.lock.store(false, Ordering::Release);
+    r
+}
+
+/// Resource `res` goes; `keep` (its memory) is dropped after it was destroyed.
+fn dead_res_push(res: u32, keep: Option<Box<dyn core::any::Any + Send>>) {
+    dead_res_with(|l| l.push((res, keep)));
+}
+
+fn dead_res_take() -> Vec<(u32, Option<Box<dyn core::any::Any + Send>>)> {
+    dead_res_with(core::mem::take)
+}
+
+/// Stands in for a dropped buffer's memory (moved to the dead list).
+struct NoMem;
+
+impl BoMem for NoMem {
+    fn ptr(&self) -> *mut u8 {
+        core::ptr::null_mut()
+    }
+    fn handle(&self) -> u32 {
+        0
+    }
 }
 // wave14 GV end
 
@@ -211,7 +237,9 @@ impl Drop for Bo {
         }
         let r = self.res3d.load(Ordering::Relaxed);
         if r != 0 {
-            dead_res_push(r | RES3D);
+            // The memory stays until the resource is detached
+            let mem = core::mem::replace(&mut self.mem, Box::new(NoMem));
+            dead_res_push(r | RES3D, Some(Box::new(mem)));
         }
     }
 }
@@ -242,7 +270,7 @@ pub struct Fb {
 impl Drop for Fb {
     fn drop(&mut self) {
         if self.res != 0 {
-            dead_res_push(self.res);
+            dead_res_push(self.res, Some(Box::new(self.bo.clone())));
         }
     }
 }
@@ -587,13 +615,14 @@ impl Kms {
         let Some(g) = self.gpu.as_mut() else { return };
         let dead = dead_res_take();
         if g.gen() == self.gpu_gen {
-            for r in dead {
+            for (r, keep) in dead {
                 if r & RES3D != 0 {
                     let _ = g.cmd3d(&vcmd::detach_backing(r & !RES3D), vcmd::HDR);
                     let _ = g.cmd3d(&vcmd::resource_unref(r & !RES3D), vcmd::HDR);
                 } else {
                     let _ = g.destroy(r);
                 }
+                drop(keep);
             }
             return;
         }
@@ -651,6 +680,7 @@ impl Kms {
 
     /// 3D: runs `c` and fails with its error answer; the answer.
     fn run3d(&mut self, c: &[u8], resp_len: usize) -> Result<Vec<u8>, i64> {
+        self.dead_drain();
         let g = self.gpu.as_mut().ok_or(ENODEV)?;
         let a = g.cmd3d(c, resp_len)?;
         match vcmd::errno_of(vcmd::resp_type(&a)) {
@@ -815,7 +845,7 @@ impl Kms {
         let cur = self.cursor_bo.clone();
         let r = match cur {
             None => {
-                let shown = self.cursor_res.take().map(|(r, _)| dead_res_push(r)).is_some();
+                let shown = self.cursor_res.take().map(|(r, b)| dead_res_push(r, Some(Box::new(b)))).is_some();
                 self.gpu_sync();
                 if shown || self.cursor_new {
                     self.gpu.as_mut().map_or(Ok(()), |g| g.cursor(0, x, y, hot, true))
@@ -845,8 +875,8 @@ impl Kms {
         let same = self.cursor_res.as_ref().is_some_and(|(_, b)| Arc::ptr_eq(b, &bo));
         let mut changed = self.cursor_new;
         if !same {
-            if let Some((old, _)) = self.cursor_res.take() {
-                dead_res_push(old);
+            if let Some((old, b)) = self.cursor_res.take() {
+                dead_res_push(old, Some(Box::new(b)));
                 self.gpu_sync();
             }
             let res = self.next_res;
@@ -932,6 +962,18 @@ impl Kms {
         if self.files.is_empty() && self.master.is_none() && self.taken {
             self.gone_since = Some(self.screen.now_ns());
         }
+        // wave14 GV: the resources of its buffers go now, not at some later picture
+        self.dead_drain();
+    }
+
+    /// wave14 GV: destroys the resources of buffers that went, while the session shows (the
+    /// device is not touched otherwise: the console's reset took them).
+    fn dead_drain(&mut self) {
+        if !self.shown() || self.gpu.is_none() || self.screen.begin().is_none() {
+            return;
+        }
+        self.gpu_sync();
+        self.screen.end();
     }
 
     /// The grace timer: the console takes the screen back 10 s after the last file of a
