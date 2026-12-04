@@ -1,0 +1,107 @@
+//! # The virtio-gpu driver as the screen's device (wave 14, Group V)
+//!
+//! When the supervisor started the virtio-gpu driver (`userland/drivers/virtio-gpu`,
+//! endpoint `ENDPOINT_GPU_DEV`), the DRM layer (`kms.rs`) shows pictures through it instead
+//! of copying them to the firmware framebuffer: dumb buffers are DMA memory the driver
+//! makes ([`alloc`]), framebuffers are host resources over them, a flip is a transfer and a
+//! flush of the damage, the cursor is the device's. This file is the [`kms::Gpu`] over the
+//! driver's `MSG_GPU_*` calls (`src/ipc/protocol.rs`).
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use hydra_rt::protocol::{
+    ENDPOINT_GPU_DEV, MSG_GPU_ALLOC, MSG_GPU_CURSOR, MSG_GPU_EDID, MSG_GPU_INFO, MSG_GPU_MODE, MSG_GPU_PRESENT, MSG_GPU_REPLY, MSG_GPU_RES_CREATE, MSG_GPU_RES_DESTROY,
+};
+use hydra_rt::{sys, Message};
+
+use crate::kms;
+
+const EIO: i64 = -5;
+const ENODEV: i64 = -19;
+
+/// The driver's generation as of its last answer (shared: buffer allocations answer it too).
+static GEN: AtomicU64 = AtomicU64::new(0);
+
+/// One call to the driver: `[a, b]` of the answer, or the error. Every answer carries the
+/// device's generation in its last word.
+fn call(label: u32, args: [u64; 4]) -> Result<[u64; 2], i64> {
+    match sys::svc_call(ENDPOINT_GPU_DEV, Message::new(label as u64, args), 0) {
+        Ok(m) if m.label == MSG_GPU_REPLY as u64 => {
+            if label != MSG_GPU_EDID {
+                GEN.store(m.args[3], Ordering::Release);
+            }
+            if m.args[0] != 0 {
+                Err(m.args[0] as i64)
+            } else {
+                Ok([m.args[1], m.args[2]])
+            }
+        }
+        Ok(_) => Err(EIO),
+        Err(e) => Err(if e == ENODEV { ENODEV } else { EIO }),
+    }
+}
+
+/// New buffer memory the GPU reaches: (our handle to it, its device address).
+pub fn alloc(size: u64) -> Result<(u32, u64), i64> {
+    call(MSG_GPU_ALLOC, [size, 0, 0, 0]).map(|[h, dev]| (h as u32, dev))
+}
+
+/// The driver as the DRM layer's device.
+pub struct Dev;
+
+impl kms::Gpu for Dev {
+    fn create(&mut self, res: u32, w: u32, h: u32, format: u32, addr: u64) -> Result<(), i64> {
+        call(MSG_GPU_RES_CREATE, [res as u64, (w as u64) << 32 | h as u64, format as u64, addr]).map(|_| ())
+    }
+
+    fn destroy(&mut self, res: u32) -> Result<(), i64> {
+        call(MSG_GPU_RES_DESTROY, [res as u64, 0, 0, 0]).map(|_| ())
+    }
+
+    fn present(&mut self, res: u32, xy: (u32, u32), wh: (u32, u32), d: (u32, u32, u32, u32)) -> Result<(), i64> {
+        let c = |v: u32| v.min(0xFFFF) as u64;
+        let damage = c(d.0) | c(d.1) << 16 | c(d.2) << 32 | c(d.3) << 48;
+        call(MSG_GPU_PRESENT, [res as u64, (xy.0 as u64) << 32 | xy.1 as u64, (wh.0 as u64) << 32 | wh.1 as u64, damage]).map(|_| ())
+    }
+
+    fn cursor(&mut self, res: u32, x: i32, y: i32, hot: (u32, u32), changed: bool) -> Result<(), i64> {
+        call(MSG_GPU_CURSOR, [res as u64, (x as u32 as u64) << 32 | y as u32 as u64, (hot.0 as u64) << 32 | hot.1 as u64, changed as u64]).map(|_| ())
+    }
+
+    fn gen(&self) -> u64 {
+        GEN.load(Ordering::Acquire)
+    }
+}
+
+/// The driver, if it serves: its modes (the preferred one first) and the EDID.
+pub fn probe() -> Option<(Dev, Vec<(u32, u32)>, Vec<u8>)> {
+    let [flags, _pref] = call(MSG_GPU_INFO, [0; 4]).ok()?;
+    let n = (flags >> 8 & 0xFF) as usize;
+    let mut modes = Vec::new();
+    for i in 0..n {
+        if let Ok([wh, _mhz]) = call(MSG_GPU_MODE, [i as u64, 0, 0, 0]) {
+            modes.push(((wh >> 32) as u32, wh as u32));
+        }
+    }
+    if modes.is_empty() {
+        return None;
+    }
+    let mut edid = Vec::new();
+    if flags & hydra_rt::protocol::GPU_F_EDID != 0 {
+        let mut off = 0usize;
+        loop {
+            let Ok(m) = sys::svc_call(ENDPOINT_GPU_DEV, Message::new(MSG_GPU_EDID as u64, [off as u64, 0, 0, 0]), 0) else { break };
+            let total = (m.args[1] as usize).min(1024);
+            if m.args[0] != 0 || off >= total {
+                break;
+            }
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&m.args[2].to_le_bytes());
+            b[8..].copy_from_slice(&m.args[3].to_le_bytes());
+            edid.extend_from_slice(&b[..(total - off).min(16)]);
+            off += 16;
+        }
+    }
+    Some((Dev, modes, edid))
+}

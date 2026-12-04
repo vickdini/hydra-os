@@ -102,7 +102,62 @@ pub trait BoMem: Send + Sync {
     fn ptr(&self) -> *mut u8;
     /// The memory object's handle (for the `mmap` answer).
     fn handle(&self) -> u32;
+    /// wave14 GV: the device address of memory a GPU can reach (DMA memory the GPU driver
+    /// made), `None` for ordinary memory.
+    fn dev_addr(&self) -> Option<u64> {
+        None
+    }
 }
+
+// wave14 GV begin
+/// A graphics device that shows host resources (`main.rs`: the virtio-gpu driver through
+/// `MSG_GPU_*`; the host tests: a fake). Resource ids are this layer's; after a reset of the
+/// device (the console took the screen back) or a restart of its driver, [`Gpu::gen`]
+/// changes and every live resource is made again ([`Kms::gpu_sync`]).
+pub trait Gpu: Send {
+    /// A 2D resource `res` of `w` x `h` pixels (virtio format `format`) over `w * 4 * h`
+    /// bytes of device memory at `addr`.
+    fn create(&mut self, res: u32, w: u32, h: u32, format: u32, addr: u64) -> Result<(), i64>;
+    /// Resource `res` goes.
+    fn destroy(&mut self, res: u32) -> Result<(), i64>;
+    /// The screen shows the `wh` rectangle of resource `res` at `xy` (`res` 0: blank); the
+    /// damaged part (screen coordinates `x0, y0, x1, y1`) is sent and flushed. Returns when
+    /// the device has done it.
+    fn present(&mut self, res: u32, xy: (u32, u32), wh: (u32, u32), damage: (u32, u32, u32, u32)) -> Result<(), i64>;
+    /// The hardware cursor: 64x64 resource `res` (0: hidden) at (`x`, `y`) with hot spot
+    /// `hot`; `changed`: its image is new.
+    fn cursor(&mut self, res: u32, x: i32, y: i32, hot: (u32, u32), changed: bool) -> Result<(), i64>;
+    /// The device's generation as of the last answer.
+    fn gen(&self) -> u64;
+}
+
+/// virtio formats (`VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM`, `..._B8G8R8X8_UNORM`): DRM's
+/// `ARGB8888` and `XRGB8888` byte orders.
+pub const GPU_FORMAT_B8G8R8A8: u32 = 1;
+pub const GPU_FORMAT_B8G8R8X8: u32 = 2;
+/// The EDID's property blob id.
+pub const EDID_BLOB: u32 = 999;
+
+/// Resources whose framebuffer went (an `Fb` is dropped wherever its last holder lets go,
+/// without the device at hand): destroyed at the next GPU call. Lock-free slots (0: free);
+/// when all are taken a resource lives until the next reset.
+static DEAD_RES: [core::sync::atomic::AtomicU32; 256] = [const { core::sync::atomic::AtomicU32::new(0) }; 256];
+
+fn dead_res_push(res: u32) {
+    for s in DEAD_RES.iter() {
+        if s.compare_exchange(0, res, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            return;
+        }
+    }
+}
+
+fn dead_res_take() -> Vec<u32> {
+    DEAD_RES.iter().filter_map(|s| match s.swap(0, Ordering::AcqRel) {
+        0 => None,
+        r => Some(r),
+    }).collect()
+}
+// wave14 GV end
 
 /// What a call needs from its caller and the system.
 pub trait Env {
@@ -158,6 +213,17 @@ pub struct Fb {
     pub owner: u32,
     /// GEM handle in the owner's table (for `GETFB`).
     pub handle: u32,
+    /// wave14 GV: its GPU resource (0: none, the firmware framebuffer).
+    pub res: u32,
+}
+
+// wave14 GV: the resource goes with the framebuffer (at the next GPU call)
+impl Drop for Fb {
+    fn drop(&mut self) {
+        if self.res != 0 {
+            dead_res_push(self.res);
+        }
+    }
 }
 
 impl Fb {
@@ -247,6 +313,11 @@ pub struct Stats {
     /// wave11 GD: the longest wait from a flip to the end of its picture's copy (the copy
     /// runs in bands on the screen thread, cursor moves served in between).
     pub lat_max_ns: u64,
+    /// wave14 GV: times the resources were made again after a device reset, and GPU calls
+    /// that failed.
+    pub gpu_replays: u64,
+    pub gpu_errors: u64,
+    pub mode_changes: u64,
 }
 
 /// The device's state.
@@ -294,6 +365,25 @@ pub struct Kms {
     total_bytes: Arc<AtomicU64>,
     /// The byte limits: per file, whole service ([`FILE_BYTES_MAX`], [`TOTAL_BYTES_MAX`]).
     pub limits: (u64, u64),
+    // wave14 GV begin
+    /// The graphics device, when the screen is a GPU's (`None`: the firmware framebuffer,
+    /// pictures copied).
+    gpu: Option<Box<dyn Gpu>>,
+    /// The device generation the resources were made for.
+    gpu_gen: u64,
+    /// The modes offered (the first is the preferred one); the current one is
+    /// `width` x `height`.
+    modes: Vec<(u32, u32)>,
+    next_res: u32,
+    /// Every framebuffer with a resource (made again after a reset).
+    res_live: BTreeMap<u32, Weak<Fb>>,
+    /// The cursor's resource and the buffer it was made over; the hot spot; a new image.
+    cursor_res: Option<(u32, Arc<Bo>)>,
+    cursor_hot: (u32, u32),
+    cursor_new: bool,
+    /// The connector's EDID blob (0: none).
+    edid_blob: u32,
+    // wave14 GV end
 }
 
 pub fn get32(b: &[u8], off: usize) -> u32 {
@@ -343,8 +433,14 @@ fn put_string(env: &dyn Env, b: &mut [u8], len_off: usize, s: &str) -> Result<()
     Ok(())
 }
 
-/// A 68-byte `drm_mode_modeinfo` for `w` x `h` at 60 Hz.
+/// A 68-byte `drm_mode_modeinfo` for `w` x `h` at 60 Hz (marked preferred).
+#[allow(dead_code)]
 pub fn mode_info(w: u32, h: u32) -> [u8; 68] {
+    mode_info_as(w, h, true)
+}
+
+/// wave14 GV: as [`mode_info`], preferred or not (a GPU offers several modes, one preferred).
+pub fn mode_info_as(w: u32, h: u32, preferred: bool) -> [u8; 68] {
     let (hs, he, ht) = (w + 16, w + 16 + 96, w + 160);
     let (vs, ve, vt) = (h + 3, h + 9, h + 30);
     let clock = ht * vt * 60 / 1000;
@@ -354,7 +450,7 @@ pub fn mode_info(w: u32, h: u32) -> [u8; 68] {
         m[4 + i * 2..6 + i * 2].copy_from_slice(&(*v as u16).to_le_bytes());
     }
     m[24..28].copy_from_slice(&60u32.to_le_bytes());
-    m[32..36].copy_from_slice(&(0x8u32 | 0x40).to_le_bytes()); // PREFERRED | DRIVER
+    m[32..36].copy_from_slice(&(if preferred { 0x8u32 } else { 0 } | 0x40).to_le_bytes()); // PREFERRED | DRIVER
     let name = alloc::format!("{}x{}", w, h);
     m[36..36 + name.len()].copy_from_slice(name.as_bytes());
     m
@@ -397,8 +493,184 @@ impl Kms {
             woke: Vec::new(),
             total_bytes: Arc::new(AtomicU64::new(0)),
             limits: (FILE_BYTES_MAX, TOTAL_BYTES_MAX),
+            gpu: None,
+            gpu_gen: 0,
+            modes: alloc::vec![(width, height)],
+            next_res: 1,
+            res_live: BTreeMap::new(),
+            cursor_res: None,
+            cursor_hot: (0, 0),
+            cursor_new: false,
+            edid_blob: 0,
         }
     }
+
+    // wave14 GV begin
+    // ------------------------------------------------------------------
+    // The GPU
+    // ------------------------------------------------------------------
+
+    /// The screen is `gpu`'s: its `modes` (the first preferred, which becomes the current
+    /// one) and the display's EDID.
+    pub fn set_gpu(&mut self, gpu: Box<dyn Gpu>, modes: Vec<(u32, u32)>, edid: Vec<u8>) {
+        if let Some(&(w, h)) = modes.first() {
+            self.width = w;
+            self.height = h;
+            self.shown = dcore::Shadow::new(w, h);
+            self.modes = modes;
+        }
+        self.gpu_gen = gpu.gen();
+        if !edid.is_empty() {
+            self.blobs.insert(EDID_BLOB, edid);
+            self.edid_blob = EDID_BLOB;
+        }
+        self.gpu = Some(gpu);
+    }
+
+    /// Whether pictures go through a GPU (no copies).
+    #[allow(dead_code)]
+    pub fn gpu_mode(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    /// The modes offered.
+    #[allow(dead_code)]
+    pub fn modes(&self) -> &[(u32, u32)] {
+        &self.modes
+    }
+
+    /// Makes framebuffer `fb`'s resource on the device.
+    fn gpu_create_fb(gpu: &mut dyn Gpu, fb: &Fb) -> Result<(), i64> {
+        let format = if fb.format == FMT_ARGB8888 { GPU_FORMAT_B8G8R8A8 } else { GPU_FORMAT_B8G8R8X8 };
+        let addr = fb.bo.mem.dev_addr().ok_or(EINVAL)? + fb.offset as u64;
+        if fb.pitch % 4 != 0 {
+            return Err(EINVAL);
+        }
+        gpu.create(fb.res, fb.pitch / 4, fb.height, format, addr)
+    }
+
+    /// Before a GPU call: after a reset of the device (a new generation) every live
+    /// framebuffer's resource is made again; otherwise the resources of framebuffers that
+    /// went are destroyed.
+    pub fn gpu_sync(&mut self) {
+        let Some(g) = self.gpu.as_mut() else { return };
+        let dead = dead_res_take();
+        if g.gen() == self.gpu_gen {
+            for r in dead {
+                let _ = g.destroy(r);
+            }
+            return;
+        }
+        self.gpu_gen = g.gen();
+        self.cursor_res = None;
+        self.stats.gpu_replays += 1;
+        self.res_live.retain(|_, w| w.strong_count() > 0);
+        let live: Vec<Arc<Fb>> = self.res_live.values().filter_map(|w| w.upgrade()).collect();
+        for fb in live {
+            let _ = Self::gpu_create_fb(g.as_mut(), &fb);
+        }
+        // (a reset during the replay: the next call makes them again)
+        self.gpu_gen = g.gen();
+    }
+
+    /// Shows the scanout through the GPU, damage `d` (`x0, y0, x1, y1` on the screen) sent
+    /// to the device; answered by the device when done. Nothing while the session does not
+    /// show (the console's reset follows a state change; the "copying" word keeps the two
+    /// apart, as for the copies).
+    fn gpu_present(&mut self, d: (u32, u32, u32, u32)) {
+        if !self.shown() || self.dpms != 0 || self.gpu.is_none() {
+            return;
+        }
+        let t0 = self.screen.now_ns();
+        if self.screen.begin().is_none() {
+            return;
+        }
+        self.gpu_sync();
+        let mut r = self.gpu_present_once(d);
+        if r.is_err() && self.gpu.as_ref().is_some_and(|g| g.gen() != self.gpu_gen) {
+            // The device was reset meanwhile: the resources again, then the whole picture
+            self.gpu_sync();
+            r = self.gpu_present_once((0, 0, self.width, self.height));
+        }
+        if r.is_err() {
+            self.stats.gpu_errors += 1;
+        }
+        self.screen.end();
+        let dt = self.screen.now_ns().saturating_sub(t0);
+        self.stats.presents += 1;
+        self.stats.copy_ns += dt;
+        self.stats.copy_max_ns = self.stats.copy_max_ns.max(dt);
+        self.stats.composed_px += (d.2.saturating_sub(d.0) as u64) * (d.3.saturating_sub(d.1) as u64);
+    }
+
+    fn gpu_present_once(&mut self, d: (u32, u32, u32, u32)) -> Result<(), i64> {
+        let (xy, wh) = (self.crtc_xy, (self.width, self.height));
+        let res = self.scanout.as_ref().map_or(0, |f| f.res);
+        let g = self.gpu.as_mut().ok_or(EINVAL)?;
+        g.present(res, xy, wh, d)
+    }
+
+    /// The hardware cursor (its own queue; no picture is drawn).
+    fn gpu_cursor(&mut self) {
+        if !self.shown() || self.dpms != 0 || self.gpu.is_none() {
+            return;
+        }
+        let t0 = self.screen.now_ns();
+        if self.screen.begin().is_none() {
+            return;
+        }
+        self.gpu_sync();
+        let (x, y) = self.cursor;
+        let hot = self.cursor_hot;
+        let cur = self.cursor_bo.clone();
+        let r = match cur {
+            None => {
+                let shown = self.cursor_res.take().map(|(r, _)| dead_res_push(r)).is_some();
+                self.gpu_sync();
+                if shown || self.cursor_new {
+                    self.gpu.as_mut().map_or(Ok(()), |g| g.cursor(0, x, y, hot, true))
+                } else {
+                    Ok(())
+                }
+            }
+            Some((bo, w, h)) => self.gpu_cursor_image(bo, w, h, x, y, hot),
+        };
+        self.cursor_new = false;
+        if r.is_err() {
+            self.stats.gpu_errors += 1;
+        }
+        self.screen.end();
+        self.stats.cursor_updates += 1;
+        let dt = self.screen.now_ns().saturating_sub(t0);
+        self.stats.cursor_ns += dt;
+        self.stats.cursor_max_ns = self.stats.cursor_max_ns.max(dt);
+    }
+
+    fn gpu_cursor_image(&mut self, bo: Arc<Bo>, w: u32, h: u32, x: i32, y: i32, hot: (u32, u32)) -> Result<(), i64> {
+        // virtio cursors are 64x64: the buffer must hold a 64-pixel-wide image
+        if w > CURSOR_SIZE || h > CURSOR_SIZE || bo.size < (CURSOR_SIZE * CURSOR_SIZE * 4) as u64 {
+            return Err(EINVAL);
+        }
+        let addr = bo.mem.dev_addr().ok_or(EINVAL)?;
+        let same = self.cursor_res.as_ref().is_some_and(|(_, b)| Arc::ptr_eq(b, &bo));
+        let mut changed = self.cursor_new;
+        if !same {
+            if let Some((old, _)) = self.cursor_res.take() {
+                dead_res_push(old);
+                self.gpu_sync();
+            }
+            let res = self.next_res;
+            self.next_res += 1;
+            let g = self.gpu.as_mut().ok_or(EINVAL)?;
+            g.create(res, CURSOR_SIZE, CURSOR_SIZE, GPU_FORMAT_B8G8R8A8, addr)?;
+            self.cursor_res = Some((res, bo));
+            changed = true;
+        }
+        let res = self.cursor_res.as_ref().map_or(0, |(r, _)| *r);
+        let g = self.gpu.as_mut().ok_or(EINVAL)?;
+        g.cursor(res, x, y, hot, changed)
+    }
+    // wave14 GV end
 
     // ------------------------------------------------------------------
     // Files and buffers
@@ -562,6 +834,11 @@ impl Kms {
         if !self.shown() || self.dpms != 0 {
             return;
         }
+        // wave14 GV: a GPU shows the buffer itself
+        if self.gpu.is_some() {
+            self.gpu_present(r);
+            return;
+        }
         let dt = self.draw_part(r);
         self.stats.presents += 1;
         self.stats.copy_ns += dt;
@@ -625,6 +902,16 @@ impl Kms {
     /// flips complete at the next blank.
     pub fn copy_band(&mut self) -> bool {
         let Some((x0, y0, x1, y1)) = self.dirty else { return false };
+        // wave14 GV: a GPU takes the whole changed part in one go (no copy: a transfer and a
+        // flush the device answers when done); the flips complete at the next blank after
+        if self.gpu.is_some() {
+            self.dirty = None;
+            self.gpu_present((x0, y0, x1, y1));
+            let lat = self.screen.now_ns().saturating_sub(self.dirty_since);
+            self.stats.lat_max_ns = self.stats.lat_max_ns.max(lat);
+            self.flips_copied();
+            return false;
+        }
         if !self.shown() || self.dpms != 0 {
             self.dirty = None;
             self.flips_copied();
@@ -661,6 +948,11 @@ impl Kms {
     /// Moves or changes the cursor, repairing only the area it covered.
     fn update_cursor(&mut self) {
         if !self.shown() || self.dpms != 0 {
+            return;
+        }
+        // wave14 GV: the device's cursor
+        if self.gpu.is_some() {
+            self.gpu_cursor();
             return;
         }
         let t0 = self.screen.now_ns();
@@ -806,7 +1098,13 @@ impl Kms {
                 Err(_) => return EFAULT,
             }
         }
-        match self.handle(env, id, nr, &mut b) {
+        let res = self.handle(env, id, nr, &mut b);
+        // wave14 GV: resources of framebuffers that went (while the session shows; a reset
+        // of the device takes them anyway)
+        if self.gpu.is_some() && self.shown() {
+            self.gpu_sync();
+        }
+        match res {
             Ok(r) => {
                 if dir & 2 != 0 && size > 0 && env.copy_out(arg, &b[..size]).is_err() {
                     return EFAULT;
@@ -820,7 +1118,7 @@ impl Kms {
     /// Properties of an object: (ids, values).
     fn object_props(&self, obj: u32) -> Option<(Vec<u32>, Vec<u64>)> {
         match obj {
-            CONNECTOR_ID => Some((alloc::vec![PROP_DPMS, PROP_EDID, PROP_NON_DESKTOP], alloc::vec![self.dpms, 0, 0])),
+            CONNECTOR_ID => Some((alloc::vec![PROP_DPMS, PROP_EDID, PROP_NON_DESKTOP], alloc::vec![self.dpms, self.edid_blob as u64, 0])),
             PRIMARY_PLANE_ID => Some((alloc::vec![PROP_TYPE], alloc::vec![1])),
             CURSOR_PLANE_ID => Some((alloc::vec![PROP_TYPE], alloc::vec![2])),
             CRTC_ID | ENCODER_ID => Some((Vec::new(), Vec::new())),
@@ -837,8 +1135,33 @@ impl Kms {
             return Err(EINVAL);
         }
         let fid = self.next_fb;
+        // wave14 GV: a GPU's framebuffer is a resource over the buffer (made now; again after
+        // a reset of the device)
+        let res = if self.gpu.is_some() {
+            let r = self.next_res;
+            self.next_res += 1;
+            r
+        } else {
+            0
+        };
+        let fb = Arc::new(Fb { bo, width, height, pitch, offset, format, owner: id, handle, res });
+        if let Some(g) = self.gpu.as_mut() {
+            if fb.bo.mem.dev_addr().is_none() {
+                return Err(EINVAL);
+            }
+            // (a device reset since the last call: made with the others at the next sync; a
+            // failure drops the framebuffer, whose resource goes on the dead list)
+            if g.gen() == self.gpu_gen {
+                if let Err(e) = Self::gpu_create_fb(g.as_mut(), &fb) {
+                    if g.gen() == self.gpu_gen {
+                        return Err(if e == ENOENT { EINVAL } else { e });
+                    }
+                }
+            }
+            self.res_live.insert(res, Arc::downgrade(&fb));
+        }
         self.next_fb += 1;
-        self.fbs.insert(fid, Arc::new(Fb { bo, width, height, pitch, offset, format, owner: id, handle }));
+        self.fbs.insert(fid, fb);
         Ok(fid)
     }
 
@@ -848,6 +1171,14 @@ impl Kms {
         }
         match prop {
             PROP_DPMS if value <= 3 => {
+                // wave14 GV: a GPU's screen goes blank (scanout off) with the display
+                if value != 0 && self.dpms == 0 && self.shown() && self.screen.begin().is_some() {
+                    self.gpu_sync();
+                    if let Some(g) = self.gpu.as_mut() {
+                        let _ = g.present(0, (0, 0), (0, 0), (0, 0, 0, 0));
+                    }
+                    self.screen.end();
+                }
                 self.dpms = value;
                 if value == 0 {
                     self.present();
@@ -1036,9 +1367,9 @@ impl Kms {
                 put32(b, 40, 1);
                 put32(b, 44, 1);
                 put32(b, 48, 1);
-                put32(b, 52, self.width.max(4096));
+                put32(b, 52, self.modes.iter().map(|m| m.0).max().unwrap_or(0).max(self.width).max(4096));
                 put32(b, 56, 1);
-                put32(b, 60, self.height.max(4096));
+                put32(b, 60, self.modes.iter().map(|m| m.1).max().unwrap_or(0).max(self.height).max(4096));
                 Ok(0)
             }
             0xA1 => {
@@ -1053,7 +1384,7 @@ impl Kms {
                 put32(b, 28, 256); // gamma_size
                 put32(b, 32, self.scanout.is_some() as u32);
                 if self.scanout.is_some() {
-                    b[36..104].copy_from_slice(&mode_info(self.width, self.height));
+                    b[36..104].copy_from_slice(&mode_info_as(self.width, self.height, self.modes.first() == Some(&(self.width, self.height))));
                 } else {
                     b[36..104].fill(0);
                 }
@@ -1087,7 +1418,8 @@ impl Kms {
                 }
                 let hd = u16::from_le_bytes([b[40], b[41]]) as u32;
                 let vd = u16::from_le_bytes([b[50], b[51]]) as u32;
-                if hd != self.width || vd != self.height {
+                // wave14 GV: one of the modes offered (a GPU offers several: a mode change)
+                if !self.modes.contains(&(hd, vd)) {
                     return Err(EINVAL);
                 }
                 let fb = if fb_id == u32::MAX {
@@ -1095,10 +1427,18 @@ impl Kms {
                 } else {
                     self.fbs.get(&fb_id).cloned().ok_or(ENOENT)?
                 };
-                if x as u64 + self.width as u64 > fb.width as u64 || y as u64 + self.height as u64 > fb.height as u64 {
+                if x as u64 + hd as u64 > fb.width as u64 || y as u64 + vd as u64 > fb.height as u64 {
                     return Err(ENOSPC);
                 }
                 self.take_screen()?;
+                // wave14 GV: the new mode (only a GPU offers another one)
+                if (hd, vd) != (self.width, self.height) {
+                    self.width = hd;
+                    self.height = vd;
+                    self.shown = dcore::Shadow::new(hd, vd);
+                    self.drawn_cursor = None;
+                    self.stats.mode_changes += 1;
+                }
                 let f = self.file(id)?;
                 f.last_scanout = Some(fb.clone());
                 f.last_crtc_xy = (x, y);
@@ -1131,6 +1471,11 @@ impl Kms {
                     let c = new_bo.map(|bo| (bo, w, h));
                     self.file(id)?.last_cursor_bo = c.clone();
                     self.cursor_bo = c;
+                    // wave14 GV: a new image (and CURSOR2's hot spot) for the device's cursor
+                    self.cursor_new = true;
+                    if nr == 0xBB {
+                        self.cursor_hot = (get32(b, 28).min(CURSOR_SIZE - 1), get32(b, 32).min(CURSOR_SIZE - 1));
+                    }
                 }
                 if flags & 2 != 0 {
                     // (far off screen is off screen: no overflow in the repairs)
@@ -1173,21 +1518,23 @@ impl Kms {
                 if get32(b, 48) != CONNECTOR_ID {
                     return Err(ENOENT);
                 }
-                let mode = mode_info(self.width, self.height);
+                // wave14 GV: every mode offered, the first preferred
+                let modes: Vec<[u8; 68]> = self.modes.iter().enumerate().map(|(i, &(w, h))| mode_info_as(w, h, i == 0)).collect();
                 let props = self.object_props(CONNECTOR_ID).unwrap_or_default();
-                put_array(env, get64(b, 8), get32(b, 32), &[mode], |m| m.to_vec())?;
+                put_array(env, get64(b, 8), get32(b, 32), &modes, |m| m.to_vec())?;
                 u32s(env, get64(b, 16), get32(b, 36), &props.0)?;
                 u64s(env, get64(b, 24), get32(b, 36), &props.1)?;
                 u32s(env, get64(b, 0), get32(b, 40), &[ENCODER_ID])?;
-                put32(b, 32, 1);
+                put32(b, 32, modes.len() as u32);
                 put32(b, 36, props.0.len() as u32);
                 put32(b, 40, 1);
                 put32(b, 44, ENCODER_ID);
                 put32(b, 52, 15); // DRM_MODE_CONNECTOR_VIRTUAL
                 put32(b, 56, 1);
                 put32(b, 60, 1); // connected
-                put32(b, 64, self.width * 254 / 960); // 96 dpi
-                put32(b, 68, self.height * 254 / 960);
+                let (pw, ph) = self.modes.first().copied().unwrap_or((self.width, self.height));
+                put32(b, 64, pw * 254 / 960); // 96 dpi
+                put32(b, 68, ph * 254 / 960);
                 put32(b, 72, 1); // subpixel unknown
                 Ok(0)
             }
@@ -1290,6 +1637,10 @@ impl Kms {
                     return Err(EBUSY);
                 }
                 let fb = self.fbs.get(&fb_id).cloned().ok_or(ENOENT)?;
+                // wave14 GV: a GPU scans the buffer out itself: it must cover the mode
+                if self.gpu.is_some() && (self.crtc_xy.0 as u64 + self.width as u64 > fb.width as u64 || self.crtc_xy.1 as u64 + self.height as u64 > fb.height as u64) {
+                    return Err(ENOSPC);
+                }
                 self.take_screen()?;
                 self.file(id)?.last_scanout = Some(fb.clone());
                 self.scanout = Some(fb);

@@ -193,6 +193,20 @@ def running_qemus():
     return found
 
 
+# wave14 GV begin
+def gpu_args(a):
+    """The display adapter and display backend for --gpu (std: unchanged from before wave 14)."""
+    if a.gpu == "std":
+        return ["-vga", "std", "-display", "none"]
+    # Under --iommu the device's DMA goes through the IOMMU (VIRTIO_F_ACCESS_PLATFORM)
+    props = ",iommu_platform=on,disable-legacy=on" if a.iommu else ""
+    if a.gpu == "virtio":
+        return ["-vga", "none", "-device", "virtio-vga" + props, "-display", "none"]
+    # virgl: the host renders with virglrenderer on an EGL context without a window
+    return ["-vga", "none", "-device", "virtio-vga-gl" + props, "-display", "egl-headless"]
+# wave14 GV end
+
+
 def main():
     sys.stdout.reconfigure(errors="replace")
     ap = argparse.ArgumentParser()
@@ -241,6 +255,10 @@ def main():
     # wave6 G21: a Linux service's restart class (fw_cfg opt/hydra/restart.NAME)
     ap.add_argument("--restart", action="append", default=[], metavar="NAME=CLASS", help="restart class of Linux service NAME (linux, sec, test, ...): transparent, failobjects or endlinux")
     ap.add_argument("--lx", default=None, help="wave 6: per-service switch-back words for fw_cfg opt/hydra/lx, joined by '+', e.g. 'sec=kernel+ipc=kernel' or 'test=linux'")
+    # wave14 GV begin
+    ap.add_argument("--gpu", default="std", choices=["std", "virtio", "virgl"],
+                    help="wave14 GV: display adapter: std (-vga std, the firmware framebuffer), virtio (virtio-vga, 2D) or virgl (virtio-vga-gl with virglrenderer on egl-headless)")
+    # wave14 GV end
     ap.add_argument("commands", nargs="*")
     a = ap.parse_args()
     if a.iommu:
@@ -295,7 +313,7 @@ def main():
     args = [
         QEMU,
         *firmware,
-        "-m", a.mem, "-smp", str(a.smp), "-vga", "std", "-display", "none",
+        "-m", a.mem, "-smp", str(a.smp), *gpu_args(a),
         "-serial", f"file:{a.log}",
         "-qmp", "stdio",
     ] + ([] if a.allow_reboot else ["-no-reboot"])

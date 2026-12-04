@@ -3528,3 +3528,48 @@ pub const LX_PX_IO: u64 = 14;
 /// [`MSG_SND_REPLY`] `[0]`.
 pub const MSG_SND_DMA_TEST: u32 = 0x8006;
 // wave13 G13C end
+
+// wave14 GV begin
+/// The virtio-gpu driver (`userland/drivers/virtio-gpu`, service `gpu_driver`): the
+/// virtio 1.x graphics adapter (QEMU's `virtio-vga`, `virtio-vga-gl`). Its only client is
+/// display-server, which keeps the DRM layer and the console logic and decides every
+/// resource id; the driver keeps no state that display-server could not make again (after a
+/// device reset or a restart of the driver it answers with a new generation, and
+/// display-server creates its resources again). Every answer is [`MSG_GPU_REPLY`]
+/// `[status (0 or a negative errno), a, b, generation]`.
+pub const ENDPOINT_GPU_DEV: u32 = 0x33;
+/// `[]`: answer `[0, flags, (preferred width << 32) | height, gen]`; flags: [`GPU_F_VIRGL`],
+/// [`GPU_F_EDID`], the mode count in bits 8..15.
+pub const MSG_GPU_INFO: u32 = 0xB001;
+/// `[i]`: mode `i` (0 is the preferred one): answer `[0, (width << 32) | height, refresh mHz, gen]`.
+pub const MSG_GPU_MODE: u32 = 0xB002;
+/// `[offset]`: 16 bytes of the EDID at `offset`: answer `[0, total length, bytes 0..8, bytes 8..16]`
+/// (the generation is not in this answer).
+pub const MSG_GPU_EDID: u32 = 0xB003;
+/// `[size]`: new buffer memory the device can reach (contiguous DMA memory in the driver's
+/// IOMMU domain), shared with the caller: answer `[0, caller's handle, device address, gen]`.
+pub const MSG_GPU_ALLOC: u32 = 0xB004;
+/// `[res, (width << 32) | height, format, device address]`: a 2D host resource of the
+/// virtio format (`VIRTIO_GPU_FORMAT_*`) whose backing is `width * 4 * height` bytes at the
+/// device address. Answer `[0, 0, 0, gen]`.
+pub const MSG_GPU_RES_CREATE: u32 = 0xB005;
+/// `[res]`: the resource goes (its backing detached first).
+pub const MSG_GPU_RES_DESTROY: u32 = 0xB006;
+/// `[res, (x << 32) | y, (width << 32) | height, damage]`: scanout 0 shows the `width` x
+/// `height` rectangle of resource `res` at (`x`, `y`) (0: blank); the damaged part, in
+/// screen coordinates packed as four 16-bit fields x0 | y0 << 16 | x1 << 32 | y1 << 48, is
+/// transferred to the host and flushed. Answered when the host has done it.
+pub const MSG_GPU_PRESENT: u32 = 0xB007;
+/// `[res, (x << 32) | y (signed), (hot_x << 32) | hot_y, flags]`: the cursor (64x64 resource
+/// `res`, 0 hides it) at (x, y); flags bit 0: the image changed (transferred, then shown).
+pub const MSG_GPU_CURSOR: u32 = 0xB008;
+/// `[]`: resets the device (its VGA side shows the console again); the next call starts it
+/// again with a new generation.
+pub const MSG_GPU_RESET: u32 = 0xB009;
+/// The answer to every `MSG_GPU_*`.
+pub const MSG_GPU_REPLY: u32 = 0xB0FF;
+/// [`MSG_GPU_INFO`] flag: the host renders 3D (virgl).
+pub const GPU_F_VIRGL: u64 = 1;
+/// [`MSG_GPU_INFO`] flag: the display has an EDID.
+pub const GPU_F_EDID: u64 = 2;
+// wave14 GV end
