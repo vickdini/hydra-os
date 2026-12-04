@@ -1,0 +1,46 @@
+//! Group V's host build (wave 14, virtio-gpu): the pure files compiled from their own
+//! sources at the module paths they use.
+//! - the driver's commands (`cmd.rs`) and split virtqueue (`virtq.rs`);
+//! - the kernel's virtio capability parsing (`src/arch/virtio_gpu.rs`, its non-UEFI part);
+//! - display-server's DRM layer (`kms.rs`, with `native.rs` and the protocol) in GPU mode,
+//!   against a fake GPU ([`gpu_tests`]) and the wave 8 fake screen.
+#![allow(dead_code)]
+
+extern crate alloc;
+
+#[path = "../../../userland/drivers/virtio-gpu/src/cmd.rs"]
+pub mod cmd;
+#[path = "../../../userland/drivers/virtio-gpu/src/virtq.rs"]
+pub mod virtq;
+#[path = "../../../src/arch/virtio_gpu.rs"]
+pub mod virtio_gpu;
+
+pub mod ipc {
+    #[path = "../../../../src/ipc/protocol.rs"]
+    pub mod protocol;
+}
+
+/// display-server's view of the protocol.
+pub mod proto {
+    pub use crate::ipc::protocol::*;
+}
+
+#[path = "../../../userland/drivers/display-server/src/native.rs"]
+pub mod native;
+#[path = "../../../userland/drivers/display-server/src/kms.rs"]
+pub mod kms;
+/// kms.rs's name for the commands.
+pub use cmd as vcmd;
+
+/// The wave 8 fakes (a caller and a screen in memory).
+#[path = "../../host-w8-d/src/fakes.rs"]
+pub mod fakes;
+
+#[cfg(test)]
+mod cmd_tests;
+#[cfg(test)]
+mod virtq_tests;
+#[cfg(test)]
+mod caps_tests;
+#[cfg(test)]
+mod gpu_tests;

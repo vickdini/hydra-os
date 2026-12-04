@@ -137,4 +137,6 @@ pub mod smp;
 /// Fast `x86_64` MSR-based `syscall`/`sysretq` entry stub and kernel system call dispatcher.
 pub mod syscall;
 pub mod vdso;
+// wave14 GV: the virtio-gpu adapter (capabilities for its ring-3 driver, the console's reset)
+pub mod virtio_gpu;
 

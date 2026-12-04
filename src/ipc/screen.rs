@@ -193,6 +193,8 @@ fn apply(ev: Event) -> u32 {
         route_input(on);
     }
     if act.reclaim {
+        // wave14 GV: a virtio-gpu shows its VGA side (the console) again once reset
+        gpu_to_console();
         crate::video::console::reclaim_display();
     }
     if act.notify {
@@ -203,6 +205,23 @@ fn apply(ev: Event) -> u32 {
     drop(inner);
     new
 }
+
+// wave14 GV begin
+/// The console takes the screen back from a session drawn by the virtio-gpu driver: once a
+/// present the service started before the state changed has ended (it raises "copying"
+/// before it reads the state, as for the framebuffer copies; bounded: 100 ms), the device is
+/// reset, so its VGA side, where the console draws, shows. Without a virtio-gpu: nothing.
+fn gpu_to_console() {
+    if !crate::arch::virtio_gpu::present() {
+        return;
+    }
+    let until = crate::arch::pit::now_ns() + 100_000_000;
+    while status_get(SCREEN_ST_COPYING) != 0 && crate::arch::pit::now_ns() < until {
+        core::hint::spin_loop();
+    }
+    crate::arch::virtio_gpu::reset();
+}
+// wave14 GV end
 
 /// The `screend` task: carries out the hot keys' switches.
 fn screend_main() {
@@ -338,6 +357,8 @@ fn panic_stop() {
         }
         core::hint::spin_loop();
     }
+    // wave14 GV: the panic shows on a virtio-gpu too (lock-free)
+    crate::arch::virtio_gpu::reset();
 }
 
 /// Whether the display service serves `/dev/dri/card0` this boot (it mapped the screen).

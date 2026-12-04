@@ -1,6 +1,6 @@
 #!/bin/bash
 # Group 6: KDE login-to-desktop time and the system calls of a desktop start.
-#   kde.sh NAME ISO   (screendumps -> /opt/u2604/tmp/TAG/kde-NAME/*.ppm, their mtimes are the times)
+#   kde.sh NAME ISO   (KDE_ARGS: more harness arguments, e.g. "--gpu virtio"; screendumps -> /opt/u2604/tmp/TAG/kde-NAME/*.ppm, their mtimes are the times)
 NAME=$1; ISO=$2
 TREE=$(cd "$(dirname "$0")/../.." && pwd); TAG=${TAG:-$(basename "$TREE" | tr -d -)}
 D=/tmp/$TAG/kde-$NAME
@@ -11,4 +11,4 @@ A=( "linux plasma" "~150" "!screendump $D/sddm.ppm"
 for i in $(seq 2 100); do A+=( "!screendump $D/f$(printf %03d $i).ppm" "~0.7" ); done
 A+=( "!sendkey ctrl-alt-f1" "~4" "@linux prof off" "~2" "@linux prof show 400" "~8"
      "@linux chroot /ubuntu /usr/bin/bash -c 'echo LXB-KDE-E\"\"ND'" )
-exec bash "$(dirname "$0")/vm.sh" $NAME $ISO ${KDE_TO:-900} "--wait 400 --gap 0.3 --until LXB-KDE-END" "${A[@]}"
+exec bash "$(dirname "$0")/vm.sh" $NAME $ISO ${KDE_TO:-900} "--wait 400 --gap 0.3 --until LXB-KDE-END ${KDE_ARGS:-}" "${A[@]}"

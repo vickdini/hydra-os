@@ -50,16 +50,19 @@ int main(void) {
     CHECK(ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) == 0, "GETRESOURCES ids");
 
     struct drm_mode_get_connector conn = {.connector_id = conn_id};
-    CHECK(ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) == 0 && conn.count_modes == 1 && conn.connection == 1, "GETCONNECTOR connected, 1 mode");
-    struct drm_mode_modeinfo mode;
+    /* (wave14 GV: a virtio-gpu offers several modes, the first preferred; the firmware framebuffer one) */
+    CHECK(ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) == 0 && conn.count_modes >= 1 && conn.count_modes <= 64 && conn.connection == 1, "GETCONNECTOR connected, modes");
+    struct drm_mode_modeinfo modes[64], mode;
     uint32_t props[8];
     uint64_t vals[8];
     uint32_t encs[2];
-    conn.modes_ptr = (uintptr_t)&mode;
+    if (conn.count_modes > 64) conn.count_modes = 64;
+    conn.modes_ptr = (uintptr_t)modes;
     conn.props_ptr = (uintptr_t)props;
     conn.prop_values_ptr = (uintptr_t)vals;
     conn.encoders_ptr = (uintptr_t)encs;
-    CHECK(ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) == 0 && mode.hdisplay > 0, "GETCONNECTOR mode");
+    CHECK(ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) == 0 && modes[0].hdisplay > 0, "GETCONNECTOR mode");
+    mode = modes[0];
     printf("[drmtest] mode %s %ux%u@%u, %u props\n", mode.name, mode.hdisplay, mode.vdisplay, mode.vrefresh, conn.count_props);
     struct drm_mode_get_property gp = {.prop_id = props[0]};
     CHECK(ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) == 0 && strcmp(gp.name, "DPMS") == 0, "GETPROPERTY DPMS");

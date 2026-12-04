@@ -36,6 +36,12 @@ macro_rules! println {
 }
 
 pub mod arch {
+    /// wave14 GV *stub*: no virtio-gpu with 3D on the host.
+    pub mod virtio_gpu {
+        pub fn has_virgl() -> bool {
+            false
+        }
+    }
     /// *stub* (wave10 GV2: devices.rs writes the cpu ranges)
     pub mod smp {
         pub fn online() -> usize {

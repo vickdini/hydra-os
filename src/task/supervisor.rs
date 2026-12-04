@@ -91,6 +91,47 @@ static HDA_DRIVER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR")
 /// The sound service (wave 8: the ALSA devices, `userland/drivers/sound-server`).
 static SOUND_SERVER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/drivers/x86_64-unknown-none/release/sound-server"));
 // wave8 GS end
+// wave14 GV begin
+/// The virtio-gpu driver (wave 14: `userland/drivers/virtio-gpu`).
+static GPU_DRIVER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/drivers/x86_64-unknown-none/release/virtio-gpu"));
+
+/// virtio-gpu driver: the adapter's register regions (the kernel reads its virtio
+/// capabilities), its MSI-X line where it has one, bus mastering and its IOMMU domain.
+/// Not started without a virtio-gpu adapter (`--gpu std`, the NUC).
+fn gpu_args() -> Option<Vec<String>> {
+    let (dev, caps, bars) = crate::arch::virtio_gpu::adapter()?;
+    let mut args = crate::arch::virtio_gpu::args(&caps, &bars)?;
+    crate::arch::iommu::attach(crate::ipc::protocol::ENDPOINT_GPU_DEV, "gpu_driver", &dev);
+    crate::arch::pci::enable_bus_mastering(&dev);
+    args.push(alloc::format!("dev={:02x}:{:02x}.{}", dev.bus, dev.device, dev.function));
+    if crate::arch::iommu::active() {
+        args.push(String::from("iommu=1"));
+    }
+    match service::msix_line(&dev) {
+        Some((line, table, addr, data)) => {
+            args.push(alloc::format!("irq={}", line));
+            args.push(alloc::format!("msix={:#x}:{:#x}:{:#x}", table, addr, data));
+        }
+        None => crate::kprintln!("[supervisor] virtio-gpu {:02x}:{:02x}.{}: no MSI-X; its driver polls", dev.bus, dev.device, dev.function),
+    }
+    Some(args)
+}
+
+/// virtio-gpu driver: the pages of its register regions and of its MSI-X table.
+fn gpu_grants() -> Vec<(u64, u64)> {
+    let Some((dev, caps, bars)) = crate::arch::virtio_gpu::adapter() else { return Vec::new() };
+    let mut g = crate::arch::virtio_gpu::grants(&caps, &bars);
+    if let Some(cap) = crate::arch::pci::find_capability(&dev, 0x11) {
+        let t = crate::arch::pci::pci_read_u32(dev.bus, dev.device, dev.function, cap + 4);
+        let base = bars[(t & 7) as usize % 6];
+        if base != 0 {
+            let start = (base + (t & !7) as u64) & !0xFFF;
+            crate::arch::virtio_gpu::add_range(&mut g, start, start + 0x1000);
+        }
+    }
+    g
+}
+// wave14 GV end
 
 /// Operational state of a supervised service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -925,6 +966,11 @@ pub fn supervisor_init() {
         service::allow_client(crate::ipc::protocol::ENDPOINT_VFS_SERVER, ENDPOINT_ZFS_SERVER);
         service::set_signal_hook(crate::ipc::protocol::ENDPOINT_VFS_SERVER, crate::lx::on_signal_for::<{ crate::ipc::protocol::ENDPOINT_VFS_SERVER }>);
         // wave7 G7-1 end
+        // wave14 GV begin: the virtio-gpu driver, before the display service (its only
+        // client, which finds it at its start and draws through it)
+        sup.services.push(ServiceDescriptor::new("gpu_driver", crate::ipc::protocol::ENDPOINT_GPU_DEV, GPU_DRIVER_ELF, gpu_args, gpu_grants));
+        service::allow_client(crate::ipc::protocol::ENDPOINT_GPU_DEV, crate::ipc::protocol::ENDPOINT_DISPLAY_DEV);
+        // wave14 GV end
         // wave8 GD begin: the display service: its going away shows the console at once and
         // fails its objects (the desktop session ends; SDDM comes back after the restart)
         sup.services.push(

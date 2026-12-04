@@ -1,0 +1,8 @@
+[package]
+name = "virtio-gpu"
+version = "0.1.0"
+edition = "2021"
+description = "Hydra's virtio-gpu driver (wave 14): the virtio 1.x graphics adapter for display-server"
+
+[dependencies]
+hydra-rt = { workspace = true }

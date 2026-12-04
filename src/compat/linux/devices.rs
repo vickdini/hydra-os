@@ -520,6 +520,32 @@ fn populate_tree(t: &mut Tree, s: &mut ZfsServer) -> Result<(), i64> {
     t.link(s, "/etc/mtab", "../proc/self/mounts")?;
     let path_tag: String = v.slot.chars().map(|c| if c == ':' || c == '.' { '_' } else { c }).collect();
     t.link(s, &alloc::format!("/dev/dri/by-path/pci-{}-card", v.slot), "../card0")?;
+    // wave14 GV begin: the render node of a virtio-gpu that renders 3D (virgl; served by
+    // display-server, which tells Mesa it is "virtio_gpu")
+    if crate::arch::virtio_gpu::has_virgl() {
+        let rn = alloc::format!("{}/drm/renderD128", pci);
+        t.file(s, &alloc::format!("{}/uevent", rn), "MAJOR=226
+MINOR=128
+DEVNAME=dri/renderD128
+DEVTYPE=drm_minor
+")?;
+        t.file(s, &alloc::format!("{}/dev", rn), "226:128
+")?;
+        t.link(s, &alloc::format!("{}/subsystem", rn), "../../../../../class/drm")?;
+        t.link(s, &alloc::format!("{}/device", rn), &alloc::format!("../../../{}", v.slot))?;
+        t.link(s, "/sys/class/drm/renderD128", &alloc::format!("../../devices/pci0000:00/{}/drm/renderD128", v.slot))?;
+        t.link(s, "/sys/dev/char/226:128", &alloc::format!("../../devices/pci0000:00/{}/drm/renderD128", v.slot))?;
+        t.node_mode(s, "/dev/dri/renderD128", super::chardev::makedev(226, 128), video, 0o666)?;
+        t.link(s, &alloc::format!("/dev/dri/by-path/pci-{}-render", v.slot), "../renderD128")?;
+        t.file(s, "/run/udev/data/c226:128", &alloc::format!("I:{}
+E:ID_PATH=pci-{}
+E:ID_PATH_TAG=pci-{}
+G:uaccess
+Q:uaccess
+V:1
+", usec, v.slot, path_tag))?;
+    }
+    // wave14 GV end
     t.file(
         s,
         "/run/udev/data/c226:0",

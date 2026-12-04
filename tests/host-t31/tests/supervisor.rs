@@ -76,8 +76,11 @@ fn init_lists_every_service_once_and_wires_their_endpoints() {
     let names: Vec<&str> = supervisor::get_service_snapshots().iter().map(|s| s.name).collect();
     assert_eq!(
         names,
-        ["ahci_driver", "ata_driver", "usb_driver", "zfs_server", "net_driver", "net_server", "linux_server", "lx_sec", "lx_proc", "lx_net", "lx_ipc", "vfs_server", "display_server", "svc_test", "input_server", "tty_server", "sound_driver", "sound_server"]
+        ["ahci_driver", "ata_driver", "usb_driver", "zfs_server", "net_driver", "net_server", "linux_server", "lx_sec", "lx_proc", "lx_net", "lx_ipc", "vfs_server", "gpu_driver", "display_server", "svc_test", "input_server", "tty_server", "sound_driver", "sound_server"]
     );
+    // wave14 GV: the virtio-gpu driver (before display-server, its only client)
+    assert!(fake::SVC_LOG.lock().unwrap().contains(&("allow_client", ENDPOINT_GPU_DEV, ENDPOINT_DISPLAY_DEV as u64, 0)));
+    assert_eq!(SUPERVISOR.lock().start_service("gpu_driver").err(), Some("no device for this service"));
     // wave8 GX2: lx-net is net-server's client, both services have their hooks
     let log0 = fake::SVC_LOG.lock().unwrap().clone();
     assert!(log0.contains(&("allow_client", ENDPOINT_NET_SERVER, ENDPOINT_LX_NET as u64, 0)));
