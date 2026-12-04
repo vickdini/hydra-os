@@ -172,6 +172,8 @@ struct Gpu {
     noff: [u16; 2],
     /// Set up and running (cleared by a reset).
     ready: bool,
+    /// The generation: starts at a value unique to this instance (pid and uptime), so a
+    /// restarted driver never answers a generation display-server has already seen.
     gen: u64,
     features: u64,
     /// Scanout 0's preferred size and the EDID.
@@ -612,7 +614,7 @@ fn main(args: &[&str]) {
         cursor,
         noff: [0; 2],
         ready: false,
-        gen: 0,
+        gen: sys::getpid() << 40 ^ sys::uptime_ticks() << 8,
         features: 0,
         preferred: (1280, 800),
         edid: Vec::new(),
