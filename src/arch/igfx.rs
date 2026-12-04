@@ -17,6 +17,30 @@
 //!   firmware's pipe keeps running underneath unless the driver changed the mode; the
 //!   driver itself puts the firmware's mode back on `MSG_GPU_RESET`.
 //!
+//! ## No IOMMU domain for `intel_gpu` (differs from the wave 14 brief)
+//!
+//! The brief asked for the driver in its own IOMMU domain. It has none: `iommu::init`
+//! leaves a remapping unit whose scope is only graphics devices untranslated ("graphics
+//! only; the firmware framebuffer stays untranslated"), and on the NUC's Haswell the
+//! integrated GPU sits behind such a unit of its own. So the display engine reads physical
+//! memory through the GTT unchecked (reads only: the render engine is never started).
+//!
+//! **Turning that unit on later** is possible without changing the driver (its GTT
+//! entries are physical addresses, which are the I/O addresses under Hydra's identity
+//! domains). The kernel would need:
+//! 1. a domain for 00:02.0 that maps, before translation is turned on, everything the
+//!    display engine already reads: the RMRR(s) the firmware lists for the GPU (stolen
+//!    memory: the GOP framebuffer and the GTT's own table), with no gap (a gap is a
+//!    black screen or a fault storm while the firmware picture is up, i.e. the console);
+//! 2. the driver's `MemObj::dma` buffers mapped into that domain (the service attached to
+//!    the device as `gpu_driver` is) and unmapped when freed;
+//! 3. on the driver's death, [`to_console`] *before* its buffers are unmapped (else the
+//!    plane scans out an unmapped surface: faults until the console is back);
+//! 4. a check of the chip against the known integrated-GPU remapping errata (Linux keeps
+//!    quirks that turn graphics translation off on some generations);
+//! 5. a NUC run to verify it (QEMU's IOMMU has no Intel GPU behind it): `[iommu]` fault
+//!    lines, flips, kills.
+//!
 //! Register offsets: Intel's Haswell PRM vol 2c (DSPCNTR/DSPSTRIDE/DSPSURF/DSPLINOFF/
 //! DSPTILEOFF, CURCNTR/CURBASE).
 

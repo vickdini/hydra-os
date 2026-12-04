@@ -27,6 +27,17 @@
 //! mappings stay). The display engine does not snoop the CPU's caches, so the damaged
 //! lines are flushed (`clflush`) before each flip.
 //!
+//! **No IOMMU domain (differs from the wave 14 brief).** Unlike virtio-gpu's driver, this
+//! one gets no DMA domain: Hydra leaves a remapping unit that covers only graphics devices
+//! untranslated (`src/arch/iommu.rs`, like Linux's `intel_iommu=igfx_off`; on Intel client
+//! chips the integrated GPU has such a unit of its own). The GPU's reads therefore go to
+//! physical memory unchecked: a wrong GTT entry could make the display engine read any
+//! memory (it only reads; the driver never starts the render engine, so nothing is
+//! written by the device). GTT entries hold physical addresses, which are also what
+//! `MemObj::dma` returns under a translating IOMMU (identity I/O addresses), so turning
+//! the unit on later needs no change here; what it needs is in the kernel (see
+//! `src/arch/igfx.rs`).
+//!
 //! The register logic is in the pure modules (`regs`, `edid`, `wrpll`, `gtt`, `dp`,
 //! `modeset`, and the probe's GMBUS/AUX code shared with the kernel), tested on the host in
 //! `tests/host-w14-i`.
