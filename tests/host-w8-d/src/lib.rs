@@ -31,6 +31,9 @@ pub mod proto {
 pub mod native;
 #[path = "../../../userland/drivers/display-server/src/kms.rs"]
 pub mod kms;
+/// wave14 GV: the virtio-gpu commands kms.rs builds for 3D.
+#[path = "../../../userland/drivers/virtio-gpu/src/cmd.rs"]
+pub mod vcmd;
 
 pub mod fakes;
 

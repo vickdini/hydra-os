@@ -10,14 +10,16 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use hydra_rt::mem::MemObj;
 use hydra_rt::protocol::{
-    ENDPOINT_GPU_DEV, MSG_GPU_ALLOC, MSG_GPU_CURSOR, MSG_GPU_EDID, MSG_GPU_INFO, MSG_GPU_MODE, MSG_GPU_PRESENT, MSG_GPU_REPLY, MSG_GPU_RES_CREATE, MSG_GPU_RES_DESTROY,
+    ENDPOINT_GPU_DEV, MSG_GPU_ALLOC, MSG_GPU_CMD, MSG_GPU_STAGING, MSG_GPU_CURSOR, MSG_GPU_EDID, MSG_GPU_INFO, MSG_GPU_MODE, MSG_GPU_PRESENT, MSG_GPU_REPLY, MSG_GPU_RES_CREATE, MSG_GPU_RES_DESTROY,
 };
 use hydra_rt::{sys, Message};
 
 use crate::kms;
 
 const EIO: i64 = -5;
+const EINVAL: i64 = -22;
 const ENODEV: i64 = -19;
 
 /// The driver's generation as of its last answer (shared: buffer allocations answer it too).
@@ -47,8 +49,46 @@ pub fn alloc(size: u64) -> Result<(u32, u64), i64> {
     call(MSG_GPU_ALLOC, [size, 0, 0, 0]).map(|[h, dev]| (h as u32, dev))
 }
 
-/// The driver as the DRM layer's device.
-pub struct Dev;
+/// The driver as the DRM layer's device; 3D: its staging memory (our view), got at the
+/// first 3D command.
+pub struct Dev {
+    staging: Option<(MemObj, *mut u8)>,
+}
+
+// SAFETY: the staging mapping is used under the DRM layer's lock only
+unsafe impl Send for Dev {}
+
+/// The staging memory: the command at 0, its answer at [`RESP_AT`].
+const STAGING: usize = 1 << 20;
+const RESP_AT: usize = STAGING / 2;
+
+impl Dev {
+    fn staging(&mut self) -> Result<*mut u8, i64> {
+        if let Some((_, p)) = self.staging {
+            return Ok(p);
+        }
+        let [h, _dev] = call(MSG_GPU_STAGING, [0; 4])?;
+        let obj = MemObj::from_raw(h as u32);
+        let p = obj.map(0, STAGING as u64, hydra_rt::mem::PROT_RW)?;
+        self.staging = Some((obj, p));
+        Ok(p)
+    }
+
+    fn cmd3d_once(&mut self, c: &[u8], resp_len: usize) -> Result<Vec<u8>, i64> {
+        if c.len() > RESP_AT || resp_len > STAGING - RESP_AT {
+            return Err(EINVAL);
+        }
+        let p = self.staging()?;
+        // SAFETY: inside our mapping of the staging memory
+        unsafe { core::ptr::copy_nonoverlapping(c.as_ptr(), p, c.len()) };
+        let [e, _ty] = call(MSG_GPU_CMD, [0, c.len() as u64, RESP_AT as u64, resp_len as u64])?;
+        let _ = e;
+        let mut a = alloc::vec![0u8; resp_len];
+        // SAFETY: the answer, inside the mapping
+        unsafe { core::ptr::copy_nonoverlapping(p.add(RESP_AT), a.as_mut_ptr(), resp_len) };
+        Ok(a)
+    }
+}
 
 impl kms::Gpu for Dev {
     fn create(&mut self, res: u32, w: u32, h: u32, format: u32, addr: u64) -> Result<(), i64> {
@@ -72,10 +112,22 @@ impl kms::Gpu for Dev {
     fn gen(&self) -> u64 {
         GEN.load(Ordering::Acquire)
     }
+
+    fn cmd3d(&mut self, c: &[u8], resp_len: usize) -> Result<Vec<u8>, i64> {
+        match self.cmd3d_once(c, resp_len) {
+            // A restarted driver has new staging memory
+            Err(EINVAL) if self.staging.is_some() => {
+                self.staging = None;
+                self.cmd3d_once(c, resp_len)
+            }
+            r => r,
+        }
+    }
 }
 
-/// The driver, if it serves: its modes (the preferred one first) and the EDID.
-pub fn probe() -> Option<(Dev, Vec<(u32, u32)>, Vec<u8>)> {
+/// The driver, if it serves: its modes (the preferred one first), the EDID and the number
+/// of 3D capability sets (0: no 3D).
+pub fn probe() -> Option<(Dev, Vec<(u32, u32)>, Vec<u8>, u32)> {
     let [flags, _pref] = call(MSG_GPU_INFO, [0; 4]).ok()?;
     let n = (flags >> 8 & 0xFF) as usize;
     let mut modes = Vec::new();
@@ -103,5 +155,6 @@ pub fn probe() -> Option<(Dev, Vec<(u32, u32)>, Vec<u8>)> {
             off += 16;
         }
     }
-    Some((Dev, modes, edid))
+    let capsets = if flags & hydra_rt::protocol::GPU_F_VIRGL != 0 { (flags >> 16 & 0xFF) as u32 } else { 0 };
+    Some((Dev { staging: None }, modes, edid, capsets))
 }

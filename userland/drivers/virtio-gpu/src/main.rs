@@ -24,7 +24,11 @@
 //! - `PRESENT`: what scanout 0 shows, and the damaged part transferred and flushed
 //!   (answered when the host has done it: the page flip's real completion);
 //! - `CURSOR`: the hardware cursor on the cursor queue;
-//! - `RESET`: the device goes back to its VGA side.
+//! - `RESET`: the device goes back to its VGA side;
+//! - 3D (virgl): `STAGING` (DMA memory shared with display-server, where it builds the
+//!   commands) and `CMD` (runs one of them: contexts, 3D resources and their backing,
+//!   transfers, command submissions, capability sets; fenced, so answered when the host has
+//!   finished the work).
 
 #![no_std]
 #![no_main]
@@ -40,7 +44,7 @@ use alloc::vec::Vec;
 use hydra_rt::mem::MemObj;
 use hydra_rt::protocol::{
     ENDPOINT_DISPLAY_DEV, ENDPOINT_GPU_DEV, GPU_F_EDID, GPU_F_VIRGL, MSG_GPU_ALLOC, MSG_GPU_CURSOR, MSG_GPU_EDID, MSG_GPU_INFO, MSG_GPU_MODE, MSG_GPU_PRESENT, MSG_GPU_REPLY,
-    MSG_GPU_RESET, MSG_GPU_RES_CREATE, MSG_GPU_RES_DESTROY,
+    MSG_GPU_CMD, MSG_GPU_RESET, MSG_GPU_RES_CREATE, MSG_GPU_RES_DESTROY, MSG_GPU_STAGING,
 };
 use hydra_rt::{println, sys, Message, Server};
 
@@ -91,6 +95,10 @@ const DMA_LEN: usize = 2 * 4096 + SLOTS * SLOT;
 const MAX_BUF: u64 = 16 << 20;
 /// How long a batch may take (10 ms ticks).
 const WAIT_TICKS: u64 = 200;
+/// How long a 3D command may take (the host renders it first; llvmpipe can be slow).
+const WAIT_TICKS_3D: u64 = 2000;
+/// The 3D staging memory.
+const STAGING: usize = 1 << 20;
 
 /// Value of a `key=<number>` argument (decimal or `0x` hex).
 fn arg(args: &[&str], key: &str) -> Option<u64> {
@@ -175,6 +183,11 @@ struct Gpu {
     /// What scanout 0 shows: (resource, rectangle).
     scanout: Option<(u32, Rect)>,
     stats: Stats,
+    /// 3D: the staging memory (our view, device address) and the fence counter.
+    staging: Option<(MemObj, *mut u8, u64)>,
+    fence: u64,
+    /// The current batch's time limit.
+    wait_ticks: u64,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -310,8 +323,8 @@ impl Gpu {
                 self.ready = false;
                 return Err(EAGAIN);
             }
-            if sys::uptime_ticks() > t0 + WAIT_TICKS {
-                println!("[gpu-driver] queue {}: {} of {} commands not answered in 2 s", q, n - done, n);
+            if sys::uptime_ticks() > t0 + self.wait_ticks {
+                println!("[gpu-driver] queue {}: {} of {} commands not answered in {} s", q, n - done, n, self.wait_ticks / 100);
                 self.ready = false;
                 return Err(ETIMEDOUT);
             }
@@ -462,6 +475,71 @@ impl Gpu {
         self.run_cursor(cmd::cursor(changed, 0, x, y, res, hot.0, hot.1))
     }
 
+    /// 3D: the staging memory, made once: display-server's handle to it and its device
+    /// address.
+    fn staging(&mut self) -> Result<(u32, u64), i64> {
+        if self.staging.is_none() {
+            let (obj, dev) = MemObj::dma(STAGING as u64)?;
+            let p = obj.map(0, STAGING as u64, hydra_rt::mem::PROT_RW)?;
+            self.staging = Some((obj, p, dev));
+        }
+        let (obj, _, dev) = self.staging.as_ref().ok_or(EIO)?;
+        Ok((obj.share(ENDPOINT_DISPLAY_DEV)?, *dev))
+    }
+
+    /// 3D: runs the command at `off` (`len` bytes) of the staging memory, its answer at
+    /// `resp` (`rlen` bytes). Only the 3D commands and those 3D resources need; the fenced
+    /// ones are answered when the host has done the work. `(errno, answer type)`.
+    fn cmd3d(&mut self, off: usize, len: usize, resp: usize, rlen: usize) -> Result<(i64, u32), i64> {
+        let (_, p, dev) = self.staging.as_ref().map(|(o, p, d)| (o.handle(), *p, *d)).ok_or(EINVAL)?;
+        let inside = |o: usize, l: usize| o.checked_add(l).is_some_and(|e| e <= STAGING);
+        if len < cmd::HDR || rlen < cmd::HDR || !inside(off, len) || !inside(resp, rlen) || (off < resp + rlen && resp < off + len) {
+            return Err(EINVAL);
+        }
+        // SAFETY: inside the staging memory (checked above)
+        let ty = unsafe { core::ptr::read_volatile(p.add(off) as *const u32) };
+        let fenced = matches!(ty, cmd::CMD_SUBMIT_3D | cmd::CMD_TRANSFER_TO_HOST_3D | cmd::CMD_TRANSFER_FROM_HOST_3D);
+        let allowed = fenced
+            || matches!(
+                ty,
+                cmd::CMD_CTX_CREATE
+                    | cmd::CMD_CTX_DESTROY
+                    | cmd::CMD_CTX_ATTACH_RESOURCE
+                    | cmd::CMD_CTX_DETACH_RESOURCE
+                    | cmd::CMD_RESOURCE_CREATE_3D
+                    | cmd::CMD_RESOURCE_ATTACH_BACKING
+                    | cmd::CMD_RESOURCE_DETACH_BACKING
+                    | cmd::CMD_RESOURCE_UNREF
+                    | cmd::CMD_GET_CAPSET_INFO
+                    | cmd::CMD_GET_CAPSET
+            );
+        if !allowed || self.features & cmd::F_VIRGL == 0 {
+            return Err(EINVAL);
+        }
+        // SAFETY: as above (flags at +4, fence id at +8)
+        unsafe {
+            if fenced {
+                self.fence += 1;
+                core::ptr::write_volatile(p.add(off + 4) as *mut u32, cmd::FLAG_FENCE);
+                core::ptr::write_volatile(p.add(off + 8) as *mut u64, self.fence);
+            } else {
+                core::ptr::write_volatile(p.add(off + 4) as *mut u32, 0);
+            }
+            core::ptr::write_bytes(p.add(resp), 0, rlen);
+        }
+        self.ctrl.add(&[Buf { addr: dev + off as u64, len: len as u32, write: false }, Buf { addr: dev + resp as u64, len: rlen as u32, write: true }]).ok_or(EINVAL)?;
+        self.ctrl.publish();
+        self.notify(0);
+        self.wait_ticks = WAIT_TICKS_3D;
+        let r = self.wait(0, 1);
+        self.wait_ticks = WAIT_TICKS;
+        r?;
+        self.stats.batches += 1;
+        // SAFETY: the answer, inside the staging memory
+        let rt = unsafe { core::ptr::read_volatile(p.add(resp) as *const u32) };
+        Ok((cmd::errno_of(rt), rt))
+    }
+
     fn reset(&mut self) {
         self.regs.w8(C_STATUS, 0);
         self.ready = false;
@@ -542,6 +620,9 @@ fn main(args: &[&str]) {
         res: BTreeMap::new(),
         scanout: None,
         stats: Stats::default(),
+        staging: None,
+        fence: 0,
+        wait_ticks: WAIT_TICKS,
     };
     if let Err(e) = gpu.init() {
         println!("[gpu-driver] the adapter did not start: error {}", e);
@@ -587,6 +668,12 @@ fn handle(gpu: &mut Gpu, msg: &Message) -> Message {
         gpu.reset();
         return reply([0, 0, 0, gpu.gen]);
     }
+    if label == MSG_GPU_STAGING {
+        return match gpu.staging() {
+            Ok((h, dev)) => reply([0, h as u64, dev, gpu.gen]),
+            Err(e) => reply([e as u64, 0, 0, gpu.gen]),
+        };
+    }
     if label == MSG_GPU_ALLOC {
         // No device access: the memory only
         return match alloc_buf(a[0]) {
@@ -599,7 +686,8 @@ fn handle(gpu: &mut Gpu, msg: &Message) -> Message {
     }
     let r: Result<[u64; 2], i64> = match label {
         MSG_GPU_INFO => {
-            let flags = (gpu.features & cmd::F_VIRGL != 0) as u64 * GPU_F_VIRGL | (!gpu.edid.is_empty()) as u64 * GPU_F_EDID | (gpu.modes.len() as u64 & 0xFF) << 8;
+            let capsets = if gpu.features & cmd::F_VIRGL != 0 { gpu.regs.dev32(12) as u64 & 0xFF } else { 0 };
+            let flags = (gpu.features & cmd::F_VIRGL != 0) as u64 * GPU_F_VIRGL | (!gpu.edid.is_empty()) as u64 * GPU_F_EDID | (gpu.modes.len() as u64 & 0xFF) << 8 | capsets << 16;
             Ok([flags, (gpu.preferred.0 as u64) << 32 | gpu.preferred.1 as u64])
         }
         MSG_GPU_MODE => match gpu.modes.get(a[0] as usize) {
@@ -618,6 +706,7 @@ fn handle(gpu: &mut Gpu, msg: &Message) -> Message {
         MSG_GPU_RES_CREATE => gpu.create(a[0] as u32, (a[1] >> 32) as u32, a[1] as u32, a[2] as u32, a[3]).map(|()| [0, 0]),
         MSG_GPU_RES_DESTROY => gpu.destroy(a[0] as u32).map(|()| [0, 0]),
         MSG_GPU_PRESENT => gpu.present(a[0] as u32, (a[1] >> 32) as u32, a[1] as u32, (a[2] >> 32) as u32, a[2] as u32, cmd::unpack_damage(a[3])).map(|()| [0, 0]),
+        MSG_GPU_CMD => gpu.cmd3d(a[0] as usize, a[1] as usize, a[2] as usize, a[3] as usize).map(|(e, t)| [e as u64, t as u64]),
         MSG_GPU_CURSOR => gpu.cursor(a[0] as u32, (a[1] >> 32) as i32, a[1] as u32 as i32, ((a[2] >> 32) as u32, a[2] as u32), a[3] & 1 != 0).map(|()| [0, 0]),
         _ => Err(EINVAL),
     };

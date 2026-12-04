@@ -3539,7 +3539,7 @@ pub const MSG_SND_DMA_TEST: u32 = 0x8006;
 /// `[status (0 or a negative errno), a, b, generation]`.
 pub const ENDPOINT_GPU_DEV: u32 = 0x33;
 /// `[]`: answer `[0, flags, (preferred width << 32) | height, gen]`; flags: [`GPU_F_VIRGL`],
-/// [`GPU_F_EDID`], the mode count in bits 8..15.
+/// [`GPU_F_EDID`], the mode count in bits 8..15, the capability-set count (3D) in bits 16..23.
 pub const MSG_GPU_INFO: u32 = 0xB001;
 /// `[i]`: mode `i` (0 is the preferred one): answer `[0, (width << 32) | height, refresh mHz, gen]`.
 pub const MSG_GPU_MODE: u32 = 0xB002;
@@ -3566,6 +3566,14 @@ pub const MSG_GPU_CURSOR: u32 = 0xB008;
 /// `[]`: resets the device (its VGA side shows the console again); the next call starts it
 /// again with a new generation.
 pub const MSG_GPU_RESET: u32 = 0xB009;
+/// 3D (virgl): the driver's staging memory (1 MiB of DMA memory shared with display-server,
+/// made once): answers `[0, handle, device address, generation]`.
+pub const MSG_GPU_STAGING: u32 = 0xB00A;
+/// 3D: runs the control command display-server built in the staging memory at
+/// `[offset, length, answer offset, answer length]` (contexts, 3D resources, their
+/// backing, transfers, submissions, capability sets only; fenced commands are answered when
+/// the host is done): `[errno, answer type]`.
+pub const MSG_GPU_CMD: u32 = 0xB00B;
 /// The answer to every `MSG_GPU_*`.
 pub const MSG_GPU_REPLY: u32 = 0xB0FF;
 /// [`MSG_GPU_INFO`] flag: the host renders 3D (virgl).

@@ -21,12 +21,13 @@
 //! descriptors) and the [`Screen`]; `main.rs` provides both, the host tests fakes.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::native::{self as dcore, Screen, Src};
+use crate::vcmd;
 use crate::proto::{SCREEN_HIDDEN, SCREEN_SHOWN};
 
 pub const EPERM: i64 = -1;
@@ -37,6 +38,8 @@ pub const EACCES: i64 = -13;
 pub const EFAULT: i64 = -14;
 pub const EBUSY: i64 = -16;
 pub const ENXIO: i64 = -6;
+/// wave14 GV
+pub const ENODEV: i64 = -19;
 pub const EINVAL: i64 = -22;
 pub const ENOTTY: i64 = -25;
 pub const ENOSPC: i64 = -28;
@@ -129,7 +132,19 @@ pub trait Gpu: Send {
     fn cursor(&mut self, res: u32, x: i32, y: i32, hot: (u32, u32), changed: bool) -> Result<(), i64>;
     /// The device's generation as of the last answer.
     fn gen(&self) -> u64;
+    /// 3D (virgl): runs control command `cmd` (built with the driver's `cmd.rs`), the
+    /// answer of `resp_len` bytes back.
+    fn cmd3d(&mut self, _cmd: &[u8], _resp_len: usize) -> Result<Vec<u8>, i64> {
+        Err(ENXIO)
+    }
 }
+
+/// Marks a 3D resource on the dead list.
+const RES3D: u32 = 1 << 31;
+/// The largest 3D command stream (it goes through the driver's staging memory).
+pub const VIRGL_CMD_MAX: usize = 256 * 1024;
+/// The largest 3D resource's buffer (one DMA buffer).
+pub const VIRGL_BUF_MAX: u64 = 16 << 20;
 
 /// virtio formats (`VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM`, `..._B8G8R8X8_UNORM`): DRM's
 /// `ARGB8888` and `XRGB8888` byte orders.
@@ -185,12 +200,18 @@ pub struct Bo {
     /// The byte counts it is charged to (its creator file's, the service's): given back
     /// when the last reference goes.
     charged: [Arc<AtomicU64>; 2],
+    /// wave14 GV: its 3D resource (virgl render node; 0: none), unreferenced with it.
+    pub res3d: core::sync::atomic::AtomicU32,
 }
 
 impl Drop for Bo {
     fn drop(&mut self) {
         for c in &self.charged {
             c.fetch_sub(self.size, Ordering::Relaxed);
+        }
+        let r = self.res3d.load(Ordering::Relaxed);
+        if r != 0 {
+            dead_res_push(r | RES3D);
         }
     }
 }
@@ -318,6 +339,8 @@ pub struct Stats {
     pub gpu_replays: u64,
     pub gpu_errors: u64,
     pub mode_changes: u64,
+    /// 3D command streams submitted.
+    pub submits3d: u64,
 }
 
 /// The device's state.
@@ -383,6 +406,11 @@ pub struct Kms {
     cursor_new: bool,
     /// The connector's EDID blob (0: none).
     edid_blob: u32,
+    /// 3D (virgl): files opened on the render node; the capability sets (id, highest
+    /// version, size); files with a 3D context (context id: their slot + 1).
+    render: BTreeSet<u32>,
+    capsets: Vec<(u32, u32, u32)>,
+    ctx3d: BTreeSet<u32>,
     // wave14 GV end
 }
 
@@ -502,6 +530,9 @@ impl Kms {
             cursor_hot: (0, 0),
             cursor_new: false,
             edid_blob: 0,
+            render: BTreeSet::new(),
+            capsets: Vec::new(),
+            ctx3d: BTreeSet::new(),
         }
     }
 
@@ -557,12 +588,20 @@ impl Kms {
         let dead = dead_res_take();
         if g.gen() == self.gpu_gen {
             for r in dead {
-                let _ = g.destroy(r);
+                if r & RES3D != 0 {
+                    let _ = g.cmd3d(&vcmd::detach_backing(r & !RES3D), vcmd::HDR);
+                    let _ = g.cmd3d(&vcmd::resource_unref(r & !RES3D), vcmd::HDR);
+                } else {
+                    let _ = g.destroy(r);
+                }
             }
             return;
         }
         self.gpu_gen = g.gen();
         self.cursor_res = None;
+        // (3D contexts and resources are gone with the reset: their contents cannot be made
+        // again; the render files' next calls fail)
+        self.ctx3d.clear();
         self.stats.gpu_replays += 1;
         self.res_live.retain(|_, w| w.strong_count() > 0);
         let live: Vec<Arc<Fb>> = self.res_live.values().filter_map(|w| w.upgrade()).collect();
@@ -608,6 +647,157 @@ impl Kms {
         let res = self.scanout.as_ref().map_or(0, |f| f.res);
         let g = self.gpu.as_mut().ok_or(EINVAL)?;
         g.present(res, xy, wh, d)
+    }
+
+    /// 3D: runs `c` and fails with its error answer; the answer.
+    fn run3d(&mut self, c: &[u8], resp_len: usize) -> Result<Vec<u8>, i64> {
+        let g = self.gpu.as_mut().ok_or(ENODEV)?;
+        let a = g.cmd3d(c, resp_len)?;
+        match vcmd::errno_of(vcmd::resp_type(&a)) {
+            0 => Ok(a),
+            e => Err(e),
+        }
+    }
+
+    /// 3D: file `id`'s context (made at its first use): the file's slot + 1 (the host's
+    /// context 0 is its own).
+    fn ctx3d(&mut self, id: u32) -> Result<u32, i64> {
+        if self.capsets.is_empty() {
+            return Err(ENODEV);
+        }
+        if self.gpu.as_ref().is_some_and(|g| g.gen() != self.gpu_gen) {
+            self.gpu_sync();
+        }
+        if !self.ctx3d.contains(&id) {
+            let name = alloc::format!("drm{}", id);
+            self.run3d(&vcmd::ctx_create(id + 1, name.as_bytes()), vcmd::HDR)?;
+            self.ctx3d.insert(id);
+        }
+        Ok(id + 1)
+    }
+
+    /// 3D: file `id`'s buffer `handle` and its resource.
+    fn bo3d(&self, id: u32, handle: u32) -> Result<(Arc<Bo>, u32), i64> {
+        let bo = self.bo(id, handle)?;
+        let r = bo.res3d.load(Ordering::Relaxed);
+        if r == 0 {
+            return Err(EINVAL);
+        }
+        Ok((bo, r))
+    }
+
+    /// `DRM_IOCTL_VIRTGPU_*` (`virtgpu_drm.h`): what Mesa's virgl driver calls. Every
+    /// command is answered when the host has done it (submissions and transfers are
+    /// fenced), so `WAIT` has nothing to wait for and no fence descriptors are made.
+    fn virgl_ioctl(&mut self, env: &dyn Env, id: u32, nr: u64, b: &mut [u8]) -> Result<i64, i64> {
+        if self.capsets.is_empty() {
+            return Err(ENODEV);
+        }
+        match nr {
+            0x41 => {
+                // MAP: the buffer's offset for mmap
+                let (bo, _) = self.bo3d(id, get32(b, 0))?;
+                put64(b, 8, bo.map_pgoff * PAGE);
+                Ok(0)
+            }
+            0x42 => {
+                // EXECBUFFER: the command stream, submitted in the file's context
+                let (flags, size, cmds) = (get32(b, 0), get32(b, 4) as usize, get64(b, 8));
+                if flags & !0x7 != 0 || size % 4 != 0 || size > VIRGL_CMD_MAX {
+                    return Err(EINVAL);
+                }
+                let ctx = self.ctx3d(id)?;
+                if size == 0 {
+                    return Ok(0);
+                }
+                let data = env.copy_in(cmds, size)?;
+                let mut c = vcmd::submit_3d(ctx, size as u32, 0);
+                c.extend_from_slice(&data);
+                self.run3d(&c, vcmd::HDR)?;
+                self.stats.submits3d += 1;
+                // (FENCE_FD_OUT: the work is done already; no fence descriptor)
+                put32(b, 28, u32::MAX);
+                Ok(0)
+            }
+            0x43 => {
+                // GETPARAM: an int at `value`
+                let (param, ptr) = (get64(b, 0), get64(b, 8));
+                let v: i32 = match param {
+                    1 | 2 => 1, // 3D_FEATURES, CAPSET_QUERY_FIX
+                    3..=6 | 8 => 0, // RESOURCE_BLOB, HOST_VISIBLE, CROSS_DEVICE, CONTEXT_INIT, EXPLICIT_DEBUG_NAME
+                    7 => self.capsets.iter().fold(0, |m, c| m | (1i32 << c.0.min(30))), // SUPPORTED_CAPSET_IDs
+                    _ => return Err(EINVAL),
+                };
+                env.copy_out(ptr, &v.to_le_bytes())?;
+                Ok(0)
+            }
+            0x44 => {
+                // RESOURCE_CREATE: a 3D resource over a new buffer, in the file's context
+                let f = |i: usize| get32(b, i * 4);
+                let r = vcmd::Res3d { target: f(0), format: f(1), bind: f(2), width: f(3), height: f(4), depth: f(5), array_size: f(6), last_level: f(7), nr_samples: f(8), flags: f(9) };
+                let size = (f(12) as u64).max(PAGE);
+                if r.width == 0 || r.height == 0 || size > VIRGL_BUF_MAX {
+                    return Err(EINVAL);
+                }
+                let ctx = self.ctx3d(id)?;
+                if self.files.get(&id).is_some_and(|f| f.handles.len() >= HANDLES_MAX) {
+                    return Err(ENOSPC);
+                }
+                let bo = self.new_bo(env, id, size)?;
+                let addr = bo.mem.dev_addr().ok_or(EINVAL)?;
+                let res = self.next_res;
+                self.next_res += 1;
+                self.run3d(&vcmd::resource_create_3d(res, &r), vcmd::HDR)?;
+                if let Err(e) = self.run3d(&vcmd::attach_backing(res, &[(addr, bo.size as u32)]), vcmd::HDR) {
+                    let _ = self.run3d(&vcmd::resource_unref(res), vcmd::HDR);
+                    return Err(e);
+                }
+                bo.res3d.store(res, Ordering::Relaxed);
+                self.run3d(&vcmd::ctx_resource(true, ctx, res), vcmd::HDR)?;
+                let handle = self.file(id)?.add_handle(bo)?;
+                put32(b, 40, handle);
+                put32(b, 44, res);
+                Ok(0)
+            }
+            0x45 => {
+                // RESOURCE_INFO
+                let (bo, res) = self.bo3d(id, get32(b, 0))?;
+                put32(b, 4, res);
+                put32(b, 8, bo.size as u32);
+                put32(b, 12, 0);
+                Ok(0)
+            }
+            0x46 | 0x47 => {
+                // TRANSFER_FROM_HOST / TRANSFER_TO_HOST
+                let (bo, res) = self.bo3d(id, get32(b, 0))?;
+                let bx = vcmd::Box3 { x: get32(b, 4), y: get32(b, 8), z: get32(b, 12), w: get32(b, 16), h: get32(b, 20), d: get32(b, 24) };
+                let (level, offset, stride, layer_stride) = (get32(b, 28), get32(b, 32), get32(b, 36), get32(b, 40));
+                if offset as u64 >= bo.size {
+                    return Err(EINVAL);
+                }
+                let ctx = self.ctx3d(id)?;
+                self.run3d(&vcmd::transfer_3d(nr == 0x47, ctx, res, &bx, offset as u64, level, stride, layer_stride, 0), vcmd::HDR)?;
+                Ok(0)
+            }
+            0x48 => {
+                // WAIT: nothing is in flight
+                self.bo3d(id, get32(b, 0))?;
+                Ok(0)
+            }
+            0x49 => {
+                // GET_CAPS: a capability set
+                let (cid, ver, ptr, size) = (get32(b, 0), get32(b, 4), get64(b, 8), get32(b, 16) as usize);
+                let &(_, max_ver, csize) = self.capsets.iter().find(|c| c.0 == cid).ok_or(EINVAL)?;
+                if ver > max_ver || csize as usize > VIRGL_CMD_MAX {
+                    return Err(EINVAL);
+                }
+                let a = self.run3d(&vcmd::get_capset(cid, ver), vcmd::HDR + csize as usize)?;
+                let n = size.min(csize as usize).min(a.len() - vcmd::HDR);
+                env.copy_out(ptr, &a[vcmd::HDR..vcmd::HDR + n])?;
+                Ok(0)
+            }
+            _ => Err(EINVAL),
+        }
     }
 
     /// The hardware cursor (its own queue; no picture is drawn).
@@ -688,10 +878,45 @@ impl Kms {
         self.gone_since = None;
     }
 
+    /// wave14 GV: a new file on the render node (3D only: never master, no mode setting).
+    pub fn open_render(&mut self, id: u32) {
+        self.files.insert(id, File::new());
+        self.render.insert(id);
+    }
+
+    /// wave14 GV: whether 3D (virgl) is offered (the render node).
+    pub fn virgl(&self) -> bool {
+        !self.capsets.is_empty()
+    }
+
+    /// wave14 GV: the device renders 3D with `count` capability sets: their information.
+    pub fn set_virgl(&mut self, count: u32) {
+        let Some(g) = self.gpu.as_mut() else { return };
+        for i in 0..count.min(8) {
+            if let Ok(a) = g.cmd3d(&vcmd::get_capset_info(i), vcmd::CAPSET_INFO_LEN) {
+                if let Some(c) = vcmd::parse_capset_info(&a) {
+                    self.capsets.push(c);
+                }
+            }
+        }
+    }
+
+    /// wave14 GV: the capability sets (id, highest version, size).
+    pub fn capsets(&self) -> &[(u32, u32, u32)] {
+        &self.capsets
+    }
+
     /// File `id`'s last descriptor went.
     pub fn close(&mut self, id: u32) {
         if self.files.remove(&id).is_none() {
             return;
+        }
+        // wave14 GV: its 3D context goes (its resources with their buffers)
+        self.render.remove(&id);
+        if self.ctx3d.remove(&id) {
+            if let Some(g) = self.gpu.as_mut() {
+                let _ = g.cmd3d(&vcmd::ctx_destroy(id + 1), vcmd::HDR);
+            }
         }
         self.fbs.retain(|_, fb| fb.owner != id);
         if self.scanout.as_ref().is_some_and(|fb| fb.owner == id) {
@@ -744,7 +969,7 @@ impl Kms {
         // A guard page between buffers keeps their offset ranges apart
         let map_pgoff = self.next_map_pgoff;
         self.next_map_pgoff += pages + 1;
-        let bo = Arc::new(Bo { mem, size: bytes, map_pgoff, charged: [file, self.total_bytes.clone()] });
+        let bo = Arc::new(Bo { mem, size: bytes, map_pgoff, charged: [file, self.total_bytes.clone()], res3d: Default::default() });
         self.map_space.insert(map_pgoff, Arc::downgrade(&bo));
         self.map_space.retain(|_, w| w.strong_count() > 0);
         Ok(bo)
@@ -1215,13 +1440,21 @@ impl Kms {
     }
 
     fn handle(&mut self, env: &dyn Env, id: u32, nr: u64, b: &mut [u8]) -> Result<i64, i64> {
+        // wave14 GV: the render node: the calls Linux allows there (DRM_RENDER_ALLOW)
+        let render = self.render.contains(&id);
+        if render && !matches!(nr, 0x00 | 0x09 | 0x0c | 0x2d | 0x2e | 0x41..=0x4B) {
+            return Err(EACCES);
+        }
         match nr {
+            // wave14 GV: virtio-gpu's 3D calls (DRM_IOCTL_VIRTGPU_*), on the render node only
+            // (card0 stays the plain KMS device the desktop knows)
+            0x41..=0x4B if render => self.virgl_ioctl(env, id, nr, b),
             0x00 => {
-                // VERSION
+                // VERSION (wave14 GV: the render node is virtio-gpu's, for Mesa's virgl)
                 put32(b, 0, 1);
                 put32(b, 4, 0);
                 put32(b, 8, 0);
-                put_string(env, b, 16, "hydradrm")?;
+                put_string(env, b, 16, if render { "virtio_gpu" } else { "hydradrm" })?;
                 put_string(env, b, 32, "20261031")?;
                 put_string(env, b, 48, "Hydra kernel mode setting")?;
                 Ok(0)

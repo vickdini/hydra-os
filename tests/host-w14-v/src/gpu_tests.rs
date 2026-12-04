@@ -445,3 +445,234 @@ fn the_cursor_is_the_devices() {
     let _ = cursor2(&mut k, &env, 7, 1, small, 0, 0, (0, 0));
     assert!(k.stats.gpu_errors > errs || d.take().iter().all(|c| !matches!(c, Call::Create { w: 16, .. })));
 }
+
+// ----------------------------------------------------------------------
+// 3D: the render node and DRM_IOCTL_VIRTGPU_* through a fake virgl device
+// ----------------------------------------------------------------------
+
+/// A virgl device: answers every 3D command OK (capability set information for two sets)
+/// and records them (type, context, first body word).
+#[derive(Default)]
+struct Dev3 {
+    cmds: Mutex<Vec<(u32, u32, u32)>>,
+    submitted: Mutex<Vec<u8>>,
+}
+
+struct FakeVirgl(Arc<Dev3>, Arc<Dev>);
+
+impl Gpu for FakeVirgl {
+    fn create(&mut self, r: u32, w: u32, h: u32, f: u32, a: u64) -> Result<(), i64> {
+        FakeGpu(self.1.clone()).create(r, w, h, f, a)
+    }
+    fn destroy(&mut self, r: u32) -> Result<(), i64> {
+        FakeGpu(self.1.clone()).destroy(r)
+    }
+    fn present(&mut self, r: u32, xy: (u32, u32), wh: (u32, u32), d: (u32, u32, u32, u32)) -> Result<(), i64> {
+        FakeGpu(self.1.clone()).present(r, xy, wh, d)
+    }
+    fn cursor(&mut self, r: u32, x: i32, y: i32, hot: (u32, u32), c: bool) -> Result<(), i64> {
+        FakeGpu(self.1.clone()).cursor(r, x, y, hot, c)
+    }
+    fn gen(&self) -> u64 {
+        self.1.gen.load(Ordering::SeqCst)
+    }
+    fn cmd3d(&mut self, c: &[u8], resp_len: usize) -> Result<Vec<u8>, i64> {
+        let r32 = |o: usize| u32::from_le_bytes(c[o..o + 4].try_into().unwrap());
+        let ty = r32(0);
+        self.0.cmds.lock().unwrap().push((ty, r32(16), if c.len() >= 28 { r32(24) } else { 0 }));
+        let mut a = vec![0u8; resp_len];
+        let ok = match ty {
+            crate::cmd::CMD_GET_CAPSET_INFO => {
+                let i = r32(24);
+                a[24..28].copy_from_slice(&(i + 1).to_le_bytes());
+                a[28..32].copy_from_slice(&(i + 1).to_le_bytes());
+                a[32..36].copy_from_slice(&(300 + i * 1000).to_le_bytes());
+                crate::cmd::RESP_OK_CAPSET_INFO
+            }
+            crate::cmd::CMD_GET_CAPSET => {
+                for (k, x) in a[24..].iter_mut().enumerate() {
+                    *x = k as u8;
+                }
+                crate::cmd::RESP_OK_CAPSET
+            }
+            crate::cmd::CMD_SUBMIT_3D => {
+                *self.0.submitted.lock().unwrap() = c[32..].to_vec();
+                crate::cmd::RESP_OK_NODATA
+            }
+            _ => crate::cmd::RESP_OK_NODATA,
+        };
+        a[0..4].copy_from_slice(&ok.to_le_bytes());
+        Ok(a)
+    }
+}
+
+fn new3d() -> (Kms, Arc<ScreenView>, GpuEnv, Arc<Dev3>, Arc<Dev>) {
+    let (s, v) = FakeScreen::new(W, H, true);
+    let mut k = Kms::new(s, "0000:00:02.0".into(), 60_000);
+    let (d3, d) = (Arc::new(Dev3::default()), Arc::new(Dev::default()));
+    k.set_gpu(Box::new(FakeVirgl(d3.clone(), d.clone())), MODES.to_vec(), Vec::new());
+    k.set_virgl(2);
+    (k, v, GpuEnv::default(), d3, d)
+}
+
+fn vcall(k: &mut Kms, env: &GpuEnv, f: u32, nr: u64, b: &mut [u8]) -> i64 {
+    call(k, env, f, 0x40 + nr, b)
+}
+
+fn res_create(k: &mut Kms, env: &GpuEnv, f: u32, w: u32, h: u32, size: u32) -> Result<(u32, u32), i64> {
+    let mut b = [0u8; 56];
+    for (i, v) in [2u32, 1, 2, w, h, 1, 1, 0, 0, 0].iter().enumerate() {
+        put32(&mut b, i * 4, *v);
+    }
+    put32(&mut b, 48, size);
+    match vcall(k, env, f, 0x04, &mut b) {
+        0 => Ok((get32(&b, 40), get32(&b, 44))),
+        e => Err(e),
+    }
+}
+
+#[test]
+fn capability_sets_are_read_at_start() {
+    let (k, ..) = new3d();
+    assert!(k.virgl());
+    assert_eq!(k.capsets(), &[(1, 1, 300), (2, 2, 1300)]);
+    // A GPU without 3D: no render node
+    let (k2, ..) = new();
+    assert!(!k2.virgl());
+}
+
+#[test]
+fn the_render_node_is_virtio_gpu_and_refuses_mode_setting() {
+    let (mut k, _v, env, ..) = new3d();
+    k.open_render(9);
+    let mut name = [0u8; 16];
+    let mut b = [0u8; 64];
+    put64(&mut b, 16, 15);
+    put64(&mut b, 24, name.as_mut_ptr() as u64);
+    assert_eq!(call(&mut k, &env, 9, 0x00, &mut b), 0);
+    assert_eq!(&name[..10], b"virtio_gpu");
+    let mut r = [0u8; 64];
+    assert_eq!(call(&mut k, &env, 9, 0xA0, &mut r), EACCES);
+    let mut d = [0u8; 32];
+    assert_eq!(call(&mut k, &env, 9, 0xB2, &mut d), EACCES, "no dumb buffers there");
+    // The render node never becomes master; card0's first opener still does
+    k.open(3);
+    let mut m = [0u8; 8];
+    assert_eq!(call(&mut k, &env, 3, 0x1e, &mut m), 0, "card0's opener is master");
+    // card0 does not take the 3D calls
+    let mut gp = [0u8; 16];
+    assert_eq!(vcall(&mut k, &env, 3, 0x03, &mut gp), EINVAL);
+}
+
+#[test]
+fn getparam_and_capability_sets() {
+    let (mut k, _v, env, ..) = new3d();
+    k.open_render(9);
+    let mut val = 0i32;
+    let mut b = [0u8; 16];
+    for (p, want) in [(1u64, 1i32), (2, 1), (3, 0), (7, 0b110)] {
+        put64(&mut b, 0, p);
+        put64(&mut b, 8, &mut val as *mut i32 as u64);
+        assert_eq!(vcall(&mut k, &env, 9, 0x03, &mut b), 0);
+        assert_eq!(val, want, "param {p}");
+    }
+    put64(&mut b, 0, 99);
+    assert_eq!(vcall(&mut k, &env, 9, 0x03, &mut b), EINVAL);
+    let mut caps = [0u8; 64];
+    let mut c = [0u8; 24];
+    put32(&mut c, 0, 2);
+    put32(&mut c, 4, 2);
+    put64(&mut c, 8, caps.as_mut_ptr() as u64);
+    put32(&mut c, 16, 64);
+    assert_eq!(vcall(&mut k, &env, 9, 0x09, &mut c), 0);
+    assert_eq!((caps[0], caps[63]), (0, 63), "the set's bytes, cut to the caller's size");
+    put32(&mut c, 0, 7);
+    assert_eq!(vcall(&mut k, &env, 9, 0x09, &mut c), EINVAL, "unknown set");
+    put32(&mut c, 0, 1);
+    put32(&mut c, 4, 2);
+    assert_eq!(vcall(&mut k, &env, 9, 0x09, &mut c), EINVAL, "version too new");
+}
+
+#[test]
+fn resources_contexts_and_submissions() {
+    let _l = LOCK.lock().unwrap();
+    let (mut k, _v, env, d3, _d) = new3d();
+    k.open_render(9);
+    let (h, res) = res_create(&mut k, &env, 9, 64, 64, 64 * 64 * 4).unwrap();
+    let c = core::mem::take(&mut *d3.cmds.lock().unwrap());
+    use crate::cmd::*;
+    let types: Vec<u32> = c.iter().map(|x| x.0).collect();
+    // GET_CAPSET_INFO x2 at start, then the context (slot 9 -> context 10), the resource,
+    // its backing, its attachment
+    assert_eq!(&types[2..], &[CMD_CTX_CREATE, CMD_RESOURCE_CREATE_3D, CMD_RESOURCE_ATTACH_BACKING, CMD_CTX_ATTACH_RESOURCE]);
+    assert_eq!(c[2].1, 10, "context id = slot + 1 (0 is the host's own)");
+    assert_eq!((c[3].2, c[5].1, c[5].2), (res, 10, res));
+    // MAP: an mmap offset of the file
+    let mut m = [0u8; 16];
+    put32(&mut m, 0, h);
+    assert_eq!(vcall(&mut k, &env, 9, 0x01, &mut m), 0);
+    assert!(k.mmap_file(9, get64(&m, 8), 4096).is_ok());
+    // A submission: the stream as given, in the file's context
+    let stream: [u32; 3] = [0x0001_001D, 1, 0xdead];
+    let mut e = [0u8; 32];
+    put32(&mut e, 4, 12);
+    put64(&mut e, 8, stream.as_ptr() as u64);
+    assert_eq!(vcall(&mut k, &env, 9, 0x02, &mut e), 0);
+    assert_eq!(&*d3.submitted.lock().unwrap(), &[0x1D, 0, 1, 0, 1, 0, 0, 0, 0xad, 0xde, 0, 0]);
+    assert_eq!(get32(&e, 28) as i32, -1, "no fence descriptor");
+    put32(&mut e, 4, 6);
+    assert_eq!(vcall(&mut k, &env, 9, 0x02, &mut e), EINVAL, "not whole words");
+    put32(&mut e, 4, 12);
+    put32(&mut e, 0, 0x100);
+    assert_eq!(vcall(&mut k, &env, 9, 0x02, &mut e), EINVAL, "unknown flags");
+    // Transfers name the resource and the context
+    d3.cmds.lock().unwrap().clear();
+    let mut t = [0u8; 44];
+    put32(&mut t, 0, h);
+    put32(&mut t, 16, 64);
+    put32(&mut t, 20, 64);
+    put32(&mut t, 24, 1);
+    assert_eq!(vcall(&mut k, &env, 9, 0x06, &mut t), 0);
+    assert_eq!(vcall(&mut k, &env, 9, 0x07, &mut t), 0);
+    let c = core::mem::take(&mut *d3.cmds.lock().unwrap());
+    assert_eq!(c.iter().map(|x| (x.0, x.1)).collect::<Vec<_>>(), vec![(CMD_TRANSFER_FROM_HOST_3D, 10), (CMD_TRANSFER_TO_HOST_3D, 10)]);
+    put32(&mut t, 32, 1 << 20);
+    assert_eq!(vcall(&mut k, &env, 9, 0x07, &mut t), EINVAL, "offset past the buffer");
+    put32(&mut t, 0, 777);
+    assert_eq!(vcall(&mut k, &env, 9, 0x07, &mut t), ENOENT, "unknown handle");
+    // RESOURCE_INFO
+    let mut i = [0u8; 16];
+    put32(&mut i, 0, h);
+    assert_eq!(vcall(&mut k, &env, 9, 0x05, &mut i), 0);
+    assert_eq!((get32(&i, 4), get32(&i, 8)), (res, 16384));
+    // GEM_CLOSE: the resource goes (detached, unreferenced) at the next sync
+    let mut g = [0u8; 8];
+    put32(&mut g, 0, h);
+    assert_eq!(call(&mut k, &env, 9, 0x09, &mut g), 0);
+    k.gpu_sync();
+    let c = core::mem::take(&mut *d3.cmds.lock().unwrap());
+    assert!(c.contains(&(CMD_RESOURCE_DETACH_BACKING, 0, res)) && c.contains(&(CMD_RESOURCE_UNREF, 0, res)), "{c:?}");
+    // The file goes: its context too
+    k.close(9);
+    assert!(d3.cmds.lock().unwrap().contains(&(CMD_CTX_DESTROY, 10, 0)));
+}
+
+#[test]
+fn two_files_two_contexts_and_a_reset_forgets_them() {
+    let _l = LOCK.lock().unwrap();
+    let (mut k, _v, env, d3, d) = new3d();
+    k.open_render(4);
+    k.open_render(5);
+    res_create(&mut k, &env, 4, 8, 8, 256).unwrap();
+    res_create(&mut k, &env, 5, 8, 8, 256).unwrap();
+    let made: Vec<u32> = d3.cmds.lock().unwrap().iter().filter(|x| x.0 == crate::cmd::CMD_CTX_CREATE).map(|x| x.1).collect();
+    assert_eq!(made, vec![5, 6]);
+    // A device reset: the contexts are made again at the next use
+    d.gen.fetch_add(1, Ordering::SeqCst);
+    d3.cmds.lock().unwrap().clear();
+    res_create(&mut k, &env, 4, 8, 8, 256).unwrap();
+    assert_eq!(d3.cmds.lock().unwrap()[0], (crate::cmd::CMD_CTX_CREATE, 5, 4));
+    // Sizes: none, too large
+    assert_eq!(res_create(&mut k, &env, 4, 0, 8, 256), Err(EINVAL));
+    assert_eq!(res_create(&mut k, &env, 4, 8, 8, 32 << 20), Err(EINVAL));
+}

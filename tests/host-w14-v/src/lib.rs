@@ -29,6 +29,8 @@ pub mod proto {
 pub mod native;
 #[path = "../../../userland/drivers/display-server/src/kms.rs"]
 pub mod kms;
+/// kms.rs's name for the commands.
+pub use cmd as vcmd;
 
 /// The wave 8 fakes (a caller and a screen in memory).
 #[path = "../../host-w8-d/src/fakes.rs"]

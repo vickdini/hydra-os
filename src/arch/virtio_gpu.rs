@@ -229,11 +229,36 @@ mod hw {
 
     /// Resets made (diagnostics).
     pub static RESETS: AtomicU32 = AtomicU32::new(0);
+
+    /// Whether the adapter offers 3D (`VIRTIO_GPU_F_VIRGL`, feature bit 0: QEMU's
+    /// `virtio-vga-gl`), read through the configuration window (device feature select 0,
+    /// then the device features). For the render node's records (`/dev/dri/renderD128`).
+    pub fn has_virgl() -> bool {
+        let key = BDF.load(Ordering::Acquire);
+        let cap = PCI_CFG.load(Ordering::Acquire) as u8;
+        let (Some((_, caps, _)), true) = (adapter(), key != 0 && cap != 0) else { return false };
+        let Some(common) = caps.common else { return false };
+        let key = key - 1;
+        let (b, d, f) = ((key >> 16) as u8, (key >> 8) as u8, key as u8);
+        let word = pci::pci_read_u32(b, d, f, cap + 4);
+        pci::pci_write_u32(b, d, f, cap + 4, (word & !0xFF) | common.bar as u32);
+        pci::pci_write_u32(b, d, f, cap + 12, 4);
+        pci::pci_write_u32(b, d, f, cap + 8, common.offset);
+        pci::pci_write_u32(b, d, f, cap + 16, 0);
+        pci::pci_write_u32(b, d, f, cap + 8, common.offset + 4);
+        pci::pci_read_u32(b, d, f, cap + 16) & 1 != 0
+    }
 }
 
 #[cfg(target_os = "uefi")]
-pub use hw::{adapter, reset, RESETS};
+pub use hw::{adapter, has_virgl, reset, RESETS};
 
 /// Without the hardware (host tests): nothing to reset.
 #[cfg(not(target_os = "uefi"))]
 pub fn reset() {}
+
+/// Without the hardware (host tests): no 3D.
+#[cfg(not(target_os = "uefi"))]
+pub fn has_virgl() -> bool {
+    false
+}

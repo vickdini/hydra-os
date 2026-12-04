@@ -35,6 +35,9 @@ mod fbsd;
 mod gpu;
 mod kms;
 mod native;
+// wave14 GV: the virtio-gpu commands (the 3D ones are built here, run by the driver)
+#[path = "../../virtio-gpu/src/cmd.rs"]
+mod vcmd;
 
 /// The kernel's protocol (one source: `src/ipc/protocol.rs`).
 pub mod proto {
@@ -280,10 +283,15 @@ fn main(args: &[&str]) {
     let slot = alloc::string::String::from_utf8_lossy(&info.slot[..slot_len]).into_owned();
     let mut kms = Kms::new(Box::new(FbScreen { info }), slot, info.refresh_mhz);
     // wave14 GV: a virtio-gpu adapter: pictures go through its driver (no copies)
-    if let Some((dev, modes, edid)) = gpu::probe() {
+    if let Some((dev, modes, edid, capsets)) = gpu::probe() {
         println!("[display] virtio-gpu: {} modes (preferred {}x{}), EDID {} bytes", modes.len(), modes[0].0, modes[0].1, edid.len());
         kms.set_gpu(Box::new(dev), modes, edid);
         GPU.store(true, Ordering::Release);
+        // 3D: the render node (Mesa's virgl)
+        if capsets > 0 {
+            kms.set_virgl(capsets);
+            println!("[display] virgl: capability sets {:?} (id, version, size): /dev/dri/renderD128", kms.capsets());
+        }
     }
     *KMS.lock() = Some(kms);
     if let Err(e) = svc.online() {
@@ -350,7 +358,7 @@ fn report(last: kms::Stats) -> kms::Stats {
     );
     // wave14 GV: the GPU's side
     if GPU.load(Ordering::Acquire) {
-        println!("[display] 60s gpu: presents {} (avg {} us max {} us), replays {}, errors {}, mode changes {}", presents, avg, s.copy_max_ns / 1000, s.gpu_replays, s.gpu_errors, s.mode_changes);
+        println!("[display] 60s gpu: presents {} (avg {} us max {} us), replays {}, errors {}, mode changes {}, 3D submissions {}", presents, avg, s.copy_max_ns / 1000, s.gpu_replays, s.gpu_errors, s.mode_changes, s.submits3d);
     }
     if let Some(k) = KMS.lock().as_mut() {
         k.stats.copy_max_ns = 0;
@@ -522,10 +530,12 @@ fn serve(c: &LxCall, page: *mut u8) -> Answer {
     r
 }
 
-/// `open("/dev/dri/card0")`: a new DRM file.
+/// `open("/dev/dri/card0")`: a new DRM file (wave14 GV: or `/dev/dri/renderD128`, the
+/// render node, when the GPU renders 3D).
 fn open_file(cx: &Cx) -> i64 {
     let minor = (cx.c.dev & 0xFF) | ((cx.c.dev >> 12) & 0xFFF00);
-    if minor != 0 {
+    let render = minor == 128 && KMS.lock().as_ref().is_some_and(|k| k.virgl());
+    if minor != 0 && !render {
         return ENXIO;
     }
     let slot = match objs::alloc() {
@@ -533,14 +543,15 @@ fn open_file(cx: &Cx) -> i64 {
         Err(e) => return e,
     };
     KINDS.lock().insert(slot, LX_OBJ_KIND_DRM);
-    let opened = KMS.lock().as_mut().map(|k| k.open(slot)).is_some();
+    let opened = KMS.lock().as_mut().map(|k| if render { k.open_render(slot) } else { k.open(slot) }).is_some();
     if !opened {
         KINDS.lock().remove(&slot);
         objs::free(slot);
         return ENODEV;
     }
     objs::set(slot, 0x4, 0);
-    match objs::install_keyed(cx, slot, LX_OBJ_KIND_DRM, cx.args[1] as u32 & FD_FLAGS, 0o020666, b"/dev/dri/card0", 0, cx.c.dev) {
+    let path: &[u8] = if render { b"/dev/dri/renderD128" } else { b"/dev/dri/card0" };
+    match objs::install_keyed(cx, slot, LX_OBJ_KIND_DRM, cx.args[1] as u32 & FD_FLAGS, 0o020666, path, 0, cx.c.dev) {
         Ok(fd) => fd,
         Err(e) => {
             KINDS.lock().remove(&slot);

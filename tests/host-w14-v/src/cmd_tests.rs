@@ -189,3 +189,43 @@ fn drm_formats() {
     assert_eq!(format_of_drm(DRM_ARGB8888), Some(FORMAT_B8G8R8A8));
     assert_eq!(format_of_drm(0x3231_4752), None);
 }
+
+#[test]
+fn three_d_command_sizes_and_fields() {
+    let c = ctx_create(5, b"drm4");
+    assert_eq!(c.len(), 24 + 8 + 64);
+    assert_eq!((rd32(&c, 0), rd32(&c, 16), rd32(&c, 24)), (CMD_CTX_CREATE, 5, 4));
+    assert_eq!(&c[32..36], b"drm4");
+    let long = [b'x'; 100];
+    assert_eq!(rd32(&ctx_create(1, &long), 24), 63, "name cut to 63 bytes");
+    assert_eq!(ctx_destroy(5).len(), 24);
+    let a = ctx_resource(true, 5, 9);
+    assert_eq!((a.len(), rd32(&a, 0), rd32(&a, 16), rd32(&a, 24)), (32, CMD_CTX_ATTACH_RESOURCE, 5, 9));
+    assert_eq!(rd32(&ctx_resource(false, 5, 9), 0), CMD_CTX_DETACH_RESOURCE);
+    let r = Res3d { target: 2, format: 1, bind: 2, width: 64, height: 32, depth: 1, array_size: 1, last_level: 0, nr_samples: 0, flags: 0 };
+    let c = resource_create_3d(7, &r);
+    assert_eq!(c.len(), 72);
+    assert_eq!((rd32(&c, 24), rd32(&c, 28), rd32(&c, 32), rd32(&c, 36), rd32(&c, 40), rd32(&c, 44)), (7, 2, 1, 2, 64, 32));
+    let t = transfer_3d(false, 5, 7, &Box3 { x: 1, y: 2, z: 0, w: 3, h: 4, d: 1 }, 0x40, 0, 256, 0, 0);
+    assert_eq!(t.len(), 72);
+    assert_eq!((rd32(&t, 0), rd32(&t, 16), rd32(&t, 24), rd32(&t, 36), rd64(&t, 48), rd32(&t, 56), rd32(&t, 64)), (CMD_TRANSFER_FROM_HOST_3D, 5, 1, 3, 0x40, 7, 256));
+    assert_eq!(rd32(&transfer_3d(true, 5, 7, &Box3::default(), 0, 0, 0, 0, 0), 0), CMD_TRANSFER_TO_HOST_3D);
+    let s = submit_3d(5, 92, 0);
+    assert_eq!((s.len(), rd32(&s, 0), rd32(&s, 16), rd32(&s, 24)), (32, CMD_SUBMIT_3D, 5, 92));
+    assert_eq!(get_capset_info(1).len(), 32);
+    let g = get_capset(2, 2);
+    assert_eq!((g.len(), rd32(&g, 24), rd32(&g, 28)), (32, 2, 2));
+}
+
+#[test]
+fn capset_info_answers() {
+    let mut b = vec![0u8; CAPSET_INFO_LEN];
+    b[0..4].copy_from_slice(&RESP_OK_CAPSET_INFO.to_le_bytes());
+    b[24..28].copy_from_slice(&2u32.to_le_bytes());
+    b[28..32].copy_from_slice(&2u32.to_le_bytes());
+    b[32..36].copy_from_slice(&1408u32.to_le_bytes());
+    assert_eq!(parse_capset_info(&b), Some((2, 2, 1408)));
+    assert!(parse_capset_info(&b[..30]).is_none());
+    b[0] = 0;
+    assert!(parse_capset_info(&b).is_none());
+}
