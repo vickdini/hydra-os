@@ -298,6 +298,12 @@ pub mod arch {
         }
     }
 
+    // wave14 GI begin
+    /// *stub* The Intel display probe (boot word `igfxprobe`): never on the host.
+    pub mod igfx_probe {
+        pub fn start() {}
+    }
+    // wave14 GI end
     // wave11 GH begin
     /// *stub* The boot log: nothing is kept.
     pub mod bootlog {
