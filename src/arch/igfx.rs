@@ -112,7 +112,8 @@ mod machine {
         let dev = wanted()?;
         let mmio = mmio_of(&dev);
         let virt = crate::memory::frame_allocator::phys_to_virt(mmio) as u64;
-        if !HAVE_SAVED.load(Ordering::Acquire) {
+        let restart = HAVE_SAVED.load(Ordering::Acquire);
+        if !restart {
             for (p, regs) in SAVED.iter().enumerate() {
                 for (i, off) in PLANE_REGS.iter().enumerate() {
                     // SAFETY: inside the MMIO window
@@ -129,6 +130,11 @@ mod machine {
             );
         }
         MMIO.store(virt, Ordering::Release);
+        if restart {
+            // A restart: the dead driver's surfaces are graphics addresses the new one hands
+            // out again: the firmware's planes first (the new driver takes those over)
+            to_console();
+        }
         let mut a = alloc::vec![alloc::format!("mmio={:#x}", mmio), String::from("dev=00:02.0")];
         if let Some((pa, bytes)) = crate::video::gop::framebuffer_phys() {
             let (w, h, s) = crate::video::gop::get_video_info().map(|v| (v.width, v.height, v.stride)).unwrap_or((0, 0, 0));

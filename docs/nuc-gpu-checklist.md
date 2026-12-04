@@ -58,6 +58,56 @@ PANIC" text appears): take a photo of the screen, wait one minute, hold the powe
 5. Send back: the **zip file**, which socket(s) you used (HDMI / Mini DisplayPort), the
    monitor's make and model, whether anything looked different from usual, and any photos.
 
+## Run 2: the new graphics driver (about 35 minutes)
+
+This run switches the new driver on. It also repeats run 1's read-out, so it works even if
+run 1 was not done. Use the kit `kit-gpu-run2.zip`. Have paper or a phone ready for notes.
+
+### A. Put the test version on the stick (Windows PC, 5 minutes)
+
+As in run 1, part A, with `kit-gpu-run2.zip` (if run 1's test version is still on the
+stick, the script simply replaces it).
+
+### B. Start the NUC from the stick (about 25 minutes)
+
+1. Note which socket the monitor cable is in (HDMI or Mini DisplayPort) and the monitor's
+   make and model, as in run 1.
+2. Start the NUC from the stick as usual (F10, the stick's "UEFI" entry).
+3. **Watch the screen from the start menu on.** About half a minute later the screen may go
+   black or flicker a few times for about 10 seconds, and once show a different picture size
+   (bigger letters or black borders) for about 3 seconds. That is the driver's own test.
+   **Note what you saw.** If the screen stays black for more than 2 minutes, see "If
+   something goes wrong" below.
+4. Log in as usual. **Does the desktop look as always** (sharp, the right size, the right
+   colours)? Note anything odd.
+5. Move the mouse pointer over the whole screen. Is it smooth? Does it flicker, jump or leave
+   trails?
+6. Wait **2 minutes** without doing anything. Then drag the "You are trying Hydra" window in
+   circles for **about 1 minute**, as in run 1. Does it feel smoother, the same, or worse than
+   usual?
+7. Press **Ctrl+Alt+F1**: a black text screen should appear. Then press **Ctrl+Alt+F2**: the
+   desktop should come back. Note if either did not work.
+8. **Restart test (3 times):** press Ctrl+Alt+F1 (log in on the text screen if it asks, as
+   usual), type `service kill intel_gpu after 15` and press Enter, then at once press
+   Ctrl+Alt+F2. Within about 30 seconds the desktop may flicker once; it should stay usable.
+   Do this **three times** in a row. Note whether the desktop stayed or came back each time.
+9. **Cable test:** pull the monitor cable out of the NUC, wait 10 seconds, plug it back in.
+   Does the desktop come back within about 10 seconds?
+10. **Only if you have a cable for the other socket:** while the desktop runs, move the
+    monitor to the other socket. Does the picture appear there within about 10 seconds?
+    Then move it back.
+11. Open the start menu > **Shut Down**, wait for "Hydra has stopped", press Enter.
+
+**If something goes wrong** (the screen stays black, the NUC freezes, a red "KERNEL PANIC"
+text): take a photo of the screen, wait one minute, hold the power button for 5 seconds, and
+go on with part C. Do not try again.
+
+### C. Bring the logs back and remove the test version (Windows PC, 5 minutes)
+
+As in run 1, part C (`read-hydra-logs.cmd`, then `hydra-test-restore.cmd`, both "Run as
+administrator"). Send back: the zip file, the socket(s), the monitor, your notes from steps
+3 to 10, and any photos.
+
 ## For the developers
 
 - The kit: `tools/nuc/make-test-kit.sh NAME "WORDS"` builds `kit-NAME/` and `kit-NAME.zip`
@@ -77,3 +127,11 @@ PANIC" text appears): take a photo of the screen, wait one minute, hold the powe
 - Run 1's word is `igfxprobe` (`src/arch/igfx_probe.rs`): a kernel task 5 s after the boot
   log's writer starts reads the Intel display's state and writes one `[igfx]` block into
   the boot log; `tools/nuc/igfx_parse.py LOG... [--out DIR]` decodes it.
+- Run 2's words are `igfxprobe intelgpu=test`: the probe as in run 1, and the driver
+  (`userland/drivers/intel-gpu`, service `intel_gpu`) with its self test before it registers
+  (a full mode set to the firmware's mode, another EDID mode for 3 s, back). Read the
+  `[intel-gpu]` lines (taking over, mode sets with their times, `test:` lines with frame
+  counts, hot plug, the minute's `60s:` statistics: flips, flip wait, flush time),
+  `[display]` (virtio-gpu line = the GPU path is used; its `60s` lines against run 1's copy
+  times), `[igfx]` (planes saved, console takeovers) and the supervisor's restarts of
+  `intel_gpu`. Without the words nothing of the driver runs (and never in VMs).
