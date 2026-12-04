@@ -431,6 +431,29 @@ pub fn dpcd_read(hw: &mut dyn Hw, ctl: u32, div: u32, addr: u32, buf: &mut [u8])
     Err(AuxErr::Defer)
 }
 
+/// A native AUX write of `b` (1 to 16 bytes) to DPCD `addr` (the driver's link training;
+/// the probe never writes the sink), DEFERs retried.
+pub fn dpcd_write(hw: &mut dyn Hw, ctl: u32, div: u32, addr: u32, b: &[u8]) -> Result<(), AuxErr> {
+    if b.is_empty() || b.len() > 16 {
+        return Err(AuxErr::Short);
+    }
+    let mut msg: Vec<u8> = alloc::vec![0x80 | ((addr >> 16) & 0xF) as u8, (addr >> 8) as u8, addr as u8, (b.len() - 1) as u8];
+    msg.extend_from_slice(b);
+    for _ in 0..8 {
+        let mut r = [0u8; 20];
+        let n = aux_xfer(hw, ctl, div, &msg, &mut r)?;
+        if n == 0 {
+            return Err(AuxErr::Short);
+        }
+        match (r[0] >> 4) & 3 {
+            0 => return Ok(()),
+            1 => return Err(AuxErr::Nack),
+            _ => hw.delay_us(500),
+        }
+    }
+    Err(AuxErr::Defer)
+}
+
 /// One I2C-over-AUX request to address `i2c`: `req` is the request nibble (0 write, 1 read,
 /// with 4 = middle-of-transaction), `data` the bytes written (or the read length in
 /// `read_len`); returns the bytes read. DEFERs (native and I2C) retried.

@@ -18,6 +18,10 @@ pub struct Sink {
     pub defers: u32,
     /// The I2C offset pointer.
     ptr: usize,
+    /// Refuses native writes.
+    pub read_only: bool,
+    /// Native writes seen (address, bytes).
+    pub writes: Vec<(u32, Vec<u8>)>,
 }
 
 #[derive(Default)]
@@ -155,7 +159,21 @@ impl Model {
                         reply.push(*sink.dpcd.get(&(addr + i)).unwrap_or(&0));
                     }
                 }
-                0x8 => reply = vec![0x10], // native writes: NACK (the probe must not write)
+                0x8 => {
+                    // native writes: stored (link training), or NACK when the sink is read-only
+                    if sink.read_only {
+                        reply = vec![0x10];
+                    } else {
+                        let len = msg[3] as usize + 1;
+                        for i in 0..len {
+                            if let Some(b) = msg.get(4 + i) {
+                                sink.dpcd.insert(addr + i as u32, *b);
+                            }
+                        }
+                        sink.writes.push((addr, msg[4..].to_vec()));
+                        reply = vec![0];
+                    }
+                }
                 0x4 | 0x0 if addr == 0x50 => {
                     if size > 4 {
                         sink.ptr = msg[4] as usize;
@@ -231,6 +249,23 @@ impl Hw for Model {
                 let cur = self.reg(off);
                 self.regs.insert(off, cur & !(v & (AUX_DONE | AUX_TIME_OUT_ERROR | AUX_RECEIVE_ERROR)));
             }
+            return;
+        }
+        // Pipes and the power well: their state follows their request at once
+        if [0x70008u32, 0x71008, 0x72008, 0x7F008].contains(&off) {
+            let v = if v & (1 << 31) != 0 { v | (1 << 30) } else { v & !(1 << 30) };
+            self.regs.insert(off, v);
+            return;
+        }
+        if off == 0x45404 {
+            let v = if v & (1 << 31) != 0 { v | (1 << 30) } else { v & !(1 << 30) };
+            self.regs.insert(off, v);
+            return;
+        }
+        // DDI buffers: idle when disabled
+        if (0x64000..0x64500).contains(&off) && off & 0xFF == 0 {
+            let v = if v & (1 << 31) != 0 { v & !(1 << 7) } else { v | (1 << 7) };
+            self.regs.insert(off, v);
             return;
         }
         self.regs.insert(off, v);
