@@ -29,3 +29,29 @@ fn nothing_saved_enabled_means_cursors_only() {
     assert_eq!(w.len(), 6);
     assert!(w.iter().all(|(_, v)| *v == 0));
 }
+
+#[test]
+fn only_haswell_displays_and_the_gtt_size_from_ggc() {
+    use crate::igfx::{ggms_mib, haswell_display};
+    for id in [0x0A26u16, 0x0A16, 0x0A2E, 0x0402, 0x0412, 0x0416, 0x041E, 0x0D22, 0x0C16] {
+        assert!(haswell_display(id), "{:04x}", id);
+    }
+    // Ivy Bridge, Broadwell, Skylake, made-up neighbours
+    for id in [0x0166u16, 0x0162, 0x1616, 0x1916, 0x0A36, 0x0A21, 0x0B26] {
+        assert!(!haswell_display(id), "{:04x}", id);
+    }
+    // The NUC's GGC 0x0209: 2 MiB of GTT
+    assert_eq!(ggms_mib(0x0209), 2);
+    assert_eq!(ggms_mib(0x0109), 1);
+    assert_eq!(ggms_mib(0x0009), 0);
+    assert_eq!(ggms_mib(0x0309), 0);
+}
+
+#[test]
+fn the_console_writes_need_no_list() {
+    let mut saved = [[0u32; 5]; 3];
+    saved[0] = [0x9800_0000, 0, 7680, 0, 0];
+    let mut n = 0;
+    crate::igfx::for_console_writes(&saved, |_, _| n += 1);
+    assert_eq!(n, crate::igfx::console_writes(&saved).len());
+}

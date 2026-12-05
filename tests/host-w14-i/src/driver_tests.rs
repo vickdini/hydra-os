@@ -413,3 +413,9 @@ fn dp_sinks_are_described_and_their_link_checked() {
     assert!(!dp::link_ok(&[0x17, 0x77, 0x01], 4)); // lane 1 lost equalisation
     assert!(!dp::link_ok(&[0x77, 0x77, 0x00], 4)); // not aligned
 }
+
+#[test]
+fn cursor_positions_never_overflow() {
+    assert_eq!(modeset::cursor_pos(i32::MIN, 5), 5 << 16 | 0x8000);
+    assert_eq!(modeset::cursor_pos(-3, -1), (0x8000 | 1) << 16 | 0x8000 | 3);
+}

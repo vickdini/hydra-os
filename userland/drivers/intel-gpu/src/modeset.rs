@@ -198,7 +198,7 @@ pub fn flip_done(hw: &mut dyn Hw, pipe: usize, surf: u32) -> bool {
 
 /// The CURPOS value for (x, y) (sign-magnitude fields).
 pub fn cursor_pos(x: i32, y: i32) -> u32 {
-    let f = |v: i32| if v < 0 { 0x8000 | ((-v) as u32 & 0x7FF) } else { v as u32 & 0x7FF };
+    let f = |v: i32| if v < 0 { 0x8000 | (v.unsigned_abs() & 0x7FF) } else { v as u32 & 0x7FF };
     f(y) << 16 | f(x)
 }
 

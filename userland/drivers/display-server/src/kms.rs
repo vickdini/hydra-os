@@ -725,7 +725,7 @@ impl Kms {
         if res != 0 && self.gpu.as_ref().is_some_and(|g| g.cpu_flush()) {
             if let Some(fb) = self.scanout.as_ref() {
                 let t0 = self.screen.now_ns();
-                let r = (xy.0 + d.0, xy.1 + d.1, xy.0 + d.2, xy.1 + d.3);
+                let r = (xy.0.saturating_add(d.0), xy.1.saturating_add(d.1), xy.0.saturating_add(d.2), xy.1.saturating_add(d.3));
                 flush_rect(fb.bo.mem.ptr(), fb.bo.size, fb.offset as u64, fb.pitch, fb.width, fb.height, r);
                 let dt = self.screen.now_ns().saturating_sub(t0);
                 FLUSH_NS.fetch_add(dt, Ordering::Relaxed);

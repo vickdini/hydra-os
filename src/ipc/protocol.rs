@@ -3588,4 +3588,9 @@ pub const GPU_F_EDID: u64 = 2;
 /// changed image. (The client has the mapping and the damage; a restarted driver has
 /// neither.)
 pub const GPU_F_CPU_FLUSH: u64 = 4;
+/// `SYS_LX_MEM` op (wave 14, the Intel display driver's guard: no IOMMU domain checks its
+/// scanout addresses): `(peer endpoint, address, length)`: 0 when service `peer` holds a
+/// DMA object whose physical range contains `[address, address + length)`, else `-ENOENT`
+/// (`-EINVAL` for an empty or wrapping range). Only the answer, no access.
+pub const LX_MEM_DMA_HELD: u64 = 11;
 // wave14 GI end

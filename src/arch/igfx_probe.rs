@@ -894,6 +894,13 @@ pub fn start() {
         crate::kprintln!("[igfx] probe asked for, but no Intel display device at 00:02.0");
         return;
     }
+    // The driver (word intelgpu) owns GMBUS, AUX and hot plug: a probe beside it would race
+    // its transactions (the driver logs the link, EDID and modes itself)
+    let w = super::bootopts::words();
+    if w.has(b"intelgpu") || w.has(b"intelgpu=test") {
+        crate::kprintln!("[igfx] probe skipped: the Intel display driver runs (word intelgpu)");
+        return;
+    }
     crate::task::spawn("igfx-probe", probe_task, crate::task::TaskPriority::Low);
 }
 

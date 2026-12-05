@@ -93,7 +93,9 @@ const MAX_BUF: u64 = 64 << 20;
 /// Graphics address space the driver hands out: above the firmware's mappings.
 const GTT_BASE: u64 = 256 << 20;
 /// The global GTT's reach: 2 MiB of 4-byte entries.
-const GTT_END: u64 = (2 << 20) / 4 * 4096;
+/// The global GTT's reach with the largest table (2 MiB of 4-byte entries); the real one
+/// is the kernel's `ggtt=` (the GGC register's GGMS field).
+const GTT_END_MAX: u64 = (2 << 20) / 4 * 4096;
 
 /// The MMIO window.
 struct Mmio {
@@ -259,11 +261,19 @@ impl Drv {
         if id == 0 || w == 0 || h == 0 || w > 8192 || h > 8192 {
             return Err(EINVAL);
         }
-        let _ = self.destroy(id);
         let stride = w * 4;
         let len = stride as u64 * h as u64;
+        // The only guard on what the display engine reads (no IOMMU domain): the picture
+        // must lie inside DMA memory display-server holds (made by our ALLOC, also by a
+        // predecessor of ours before a restart), asked of the kernel
+        let Some(end) = dev.checked_add(len) else { return Err(EINVAL) };
+        if !hydra_rt::mem::dma_held(ENDPOINT_DISPLAY_DEV, dev, len) {
+            println!("[intel-gpu] resource {}: {:#x}..{:#x} is not DMA memory display-server holds: refused", id, dev, end);
+            return Err(EINVAL);
+        }
+        let _ = self.destroy(id);
         let first = dev & !0xFFF;
-        let glen = (dev + len - first).div_ceil(4096) * 4096;
+        let glen = (end - first).div_ceil(4096) * 4096;
         // 256 KiB alignment: what the planes want of a linear surface
         let gaddr = self.space.alloc(glen, 256 << 10).ok_or(ENOSPC)?;
         for k in 0..glen / 4096 {
@@ -370,7 +380,7 @@ impl Drv {
             return Ok(());
         }
         let r = *self.res.get(&id).ok_or(ENOENT)?;
-        if x + w > r.width || y + h > r.height {
+        if x as u64 + w as u64 > r.width as u64 || y as u64 + h as u64 > r.height as u64 {
             return Err(EINVAL);
         }
         if (w, h) != (self.cur.mode.hdisplay as u32, self.cur.mode.vdisplay as u32) {
@@ -486,7 +496,8 @@ impl Drv {
         }
         let _ = changed; // (the image was flushed by display-server)
         self.cursor_res = id;
-        modeset::cursor(&mut self.hw, pipe, r.gaddr as u32, x - hot.0 as i32, y - hot.1 as i32);
+        let at = |v: i32, h: u32| (v as i64 - h as i64).clamp(-4095, 4095) as i32;
+        modeset::cursor(&mut self.hw, pipe, r.gaddr as u32, at(x, hot.0), at(y, hot.1));
         Ok(())
     }
 
@@ -502,7 +513,10 @@ impl Drv {
         self.cursor_res = 0;
         self.hw.mmio_w32(dspcntr(fw.pipe), fw.plane_ctl);
         self.flip_to_raw(fw);
-        self.drop_inherited();
+        // (the predecessor's range is free again only once the plane left it)
+        if self.wait_flip(fw.surface) {
+            self.drop_inherited();
+        }
         let ids: Vec<u32> = self.res.keys().copied().collect();
         for id in ids {
             let _ = self.destroy(id);
@@ -768,11 +782,32 @@ fn main(args: &[&str]) {
     let restart = args.iter().any(|a| *a == "restart");
     // A picture of our predecessor's on the screen: its graphics range stays out of use
     // until display-server's next picture replaces it (no flash of the console between)
-    let mut space = gtt::Space::new(GTT_BASE, GTT_END);
+    // The GTT's real size (GGC's GGMS field, from the kernel: MiB of entries)
+    let gtt_end = match arg(args, "ggtt").and_then(num) {
+        Some(mib @ 1..=2) => (mib << 20) / 4 * 4096,
+        Some(_) => {
+            println!("[intel-gpu] the firmware gave the GTT no space: leaving the firmware's picture");
+            return;
+        }
+        None => (1 << 20) / 4 * 4096,
+    }
+    .min(GTT_END_MAX);
+    if gtt_end <= GTT_BASE {
+        println!("[intel-gpu] a GTT of {} MiB leaves nothing above {} MiB: leaving the firmware's picture", gtt_end >> 20, GTT_BASE >> 20);
+        return;
+    }
+    let mut space = gtt::Space::new(GTT_BASE, gtt_end);
     let shown = live.surface as u64 & !0xFFF;
-    let inherited = if (GTT_BASE..GTT_END).contains(&shown) {
+    let inherited = if (GTT_BASE..gtt_end).contains(&shown) {
         let len = live.stride as u64 * live.mode.vdisplay as u64 + hw.mmio_r32(dsplinoff(live.pipe)) as u64 + 4096;
-        space.take(shown, len).then_some((shown, len))
+        if space.take(shown, len) {
+            Some((shown, len))
+        } else {
+            // (past the GTT's end: hand out only what lies below it, never that range)
+            println!("[intel-gpu] the shown range {:#x}+{:#x} is not all inside our GTT space: kept out of use", shown, len);
+            space = gtt::Space::new(GTT_BASE, shown);
+            None
+        }
     } else {
         None
     };

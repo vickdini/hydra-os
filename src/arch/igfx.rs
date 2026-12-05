@@ -51,29 +51,56 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 /// DSPSURF, DSPTILEOFF.
 pub const PLANE_REGS: [u32; 5] = [0x70180, 0x70184, 0x70188, 0x7019C, 0x701A4];
 
-/// What [`to_console`] writes: (offset, value) pairs, planes first (the surface last, its
-/// write arms the change), cursors off. Pure: `saved[p][i]` is pipe `p`'s [`PLANE_REGS`].
-pub fn console_writes(saved: &[[u32; 5]; 3]) -> Vec<(u32, u32)> {
-    let mut w = Vec::new();
+/// What [`to_console`] writes, in order, to `write(offset, value)`: per pipe the cursor off,
+/// then (if the firmware showed that plane) its registers, the surface last (its write arms
+/// the change). `saved[p][i]` is pipe `p`'s [`PLANE_REGS`]. No heap: the panic path uses it.
+pub fn for_console_writes(saved: &[[u32; 5]; 3], mut write: impl FnMut(u32, u32)) {
     for (p, regs) in saved.iter().enumerate() {
         let base = 0x1000 * p as u32;
-        // cursor off
-        w.push((0x70080 + base, 0));
-        w.push((0x70084 + base, 0));
+        write(0x70080 + base, 0);
+        write(0x70084 + base, 0);
         if regs[0] & (1 << 31) == 0 {
             continue;
         }
         for (i, off) in PLANE_REGS.iter().enumerate() {
             if i != 3 {
-                w.push((off + base, regs[i]));
+                write(off + base, regs[i]);
             }
         }
-        w.push((PLANE_REGS[3] + base, regs[3]));
+        write(PLANE_REGS[3] + base, regs[3]);
     }
+}
+
+/// [`for_console_writes`] as a list (the host tests).
+pub fn console_writes(saved: &[[u32; 5]; 3]) -> Vec<(u32, u32)> {
+    let mut w = Vec::new();
+    for_console_writes(saved, |o, v| w.push((o, v)));
     w
 }
 
+/// Whether PCI device ID `id` is a Haswell (Gen 7.5) display: 0x04xx (desktop/server),
+/// 0x0Axx (ULT, the NUC's 0x0A26), 0x0Cxx (SDV), 0x0Dxx (CRW), with the GT1/GT2/GT3 low
+/// bytes x2, x6, xA, xB, xE for x in 0, 1, 2. The register sequences are Haswell's.
+pub fn haswell_display(id: u16) -> bool {
+    matches!(id >> 8, 0x04 | 0x0A | 0x0C | 0x0D) && matches!(id & 0xF, 0x2 | 0x6 | 0xA | 0xB | 0xE) && (id & 0xF0) <= 0x20
+}
+
+/// The global GTT's size in MiB from Haswell's GGC register (PCI config 0x50 of 00:02.0):
+/// its GGMS field, bits 9:8 (0: none, 1: 1 MiB, 2: 2 MiB; 3 is reserved: none).
+pub fn ggms_mib(ggc: u16) -> u32 {
+    match ggc >> 8 & 3 {
+        1 => 1,
+        2 => 2,
+        _ => 0,
+    }
+}
+
+/// The register window the driver needs: registers (2 MiB) and the global GTT (2 MiB).
+pub const MMIO_NEED: u64 = 4 << 20;
+
 static MMIO: AtomicU64 = AtomicU64::new(0);
+/// BAR 0's size, measured once before the driver's first start (0: not yet).
+static BAR0_SIZE: AtomicU64 = AtomicU64::new(0);
 static SAVED: [[AtomicU32; 5]; 3] = [const { [const { AtomicU32::new(0) }; 5] }; 3];
 static HAVE_SAVED: AtomicBool = AtomicBool::new(false);
 /// Times the console took the screen back from the driver (diagnostics).
@@ -85,8 +112,17 @@ pub fn active() -> bool {
 }
 
 /// Puts the firmware's planes back and hides the cursors (the console draws into the
-/// firmware framebuffer, which the firmware's plane shows). Lock-free; nothing without the
-/// driver.
+/// firmware framebuffer, which the firmware's plane shows). Lock-free and without the heap
+/// (the panic path); nothing without the driver.
+///
+/// **Known limit:** only the planes come back, not the firmware's mode. After a mode change
+/// (a session's other resolution, or the driver's self test) the pipe keeps the session's
+/// timings and source size, so the console shows the top-left part of the firmware
+/// framebuffer at that size (readable: the console writes from the top left; the monitor
+/// scales it). A full mode set here would need the PLL and port sequence, which is not
+/// safe from the panic path. display-server sends no `MSG_GPU_RESET` when its session is
+/// hidden (the session keeps its mode while the console shows); the driver's own
+/// `MSG_GPU_RESET` handling does restore the firmware's mode.
 pub fn to_console() {
     let base = MMIO.load(Ordering::Acquire);
     if base == 0 || !HAVE_SAVED.load(Ordering::Acquire) {
@@ -98,10 +134,10 @@ pub fn to_console() {
             saved[p][i] = r.load(Ordering::Relaxed);
         }
     }
-    for (off, v) in console_writes(&saved) {
+    for_console_writes(&saved, |off, v| {
         // SAFETY: inside the MMIO window (below 4 GiB, in the direct map)
         unsafe { ((base + off as u64) as *mut u32).write_volatile(v) };
-    }
+    });
     TO_CONSOLE.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -121,8 +157,25 @@ mod machine {
             return None;
         }
         let dev = pci::find_all_class(0x03, 0x00).into_iter().find(|d| d.bus == 0 && d.device == 2 && d.function == 0 && d.vendor_id == 0x8086)?;
+        if !haswell_display(dev.device_id) {
+            crate::kprintln!("[igfx] display {:04x} is not a Haswell display: the driver does not start", dev.device_id);
+            return None;
+        }
         let bar = pci::bar_address(&dev, 0);
-        (bar != 0 && bar < 4 << 30).then_some(dev)
+        if bar == 0 || bar >= 4 << 30 {
+            return None;
+        }
+        // The real size (once, before the driver runs: sizing turns memory decoding off for
+        // a moment, as Linux's PCI scan does at boot)
+        if BAR0_SIZE.load(Ordering::Acquire) == 0 {
+            BAR0_SIZE.store(pci::bar_size(&dev, 0).max(1), Ordering::Release);
+        }
+        let size = BAR0_SIZE.load(Ordering::Acquire);
+        if size < MMIO_NEED {
+            crate::kprintln!("[igfx] BAR 0 is {} bytes, the driver needs {}: it does not start", size, MMIO_NEED);
+            return None;
+        }
+        Some(dev)
     }
 
     fn mmio_of(dev: &pci::PciDevice) -> u64 {
@@ -164,6 +217,9 @@ mod machine {
         if restart {
             a.push(String::from("restart"));
         }
+        // The global GTT's size: GGC (config 0x50) bits 9:8, GGMS, in MiB of entries
+        let ggc = pci::pci_read_u16(dev.bus, dev.device, dev.function, 0x50);
+        a.push(alloc::format!("ggtt={}", ggms_mib(ggc)));
         if let Some((pa, bytes)) = crate::video::gop::framebuffer_phys() {
             let (w, h, s) = crate::video::gop::get_video_info().map(|v| (v.width, v.height, v.stride)).unwrap_or((0, 0, 0));
             a.push(alloc::format!("fb={:#x}:{}:{}:{}:{}", pa, bytes, w, h, s));
@@ -182,7 +238,7 @@ mod machine {
     /// The driver's grant: the whole MMIO window (4 MiB: registers and global GTT).
     pub fn grants() -> Vec<(u64, u64)> {
         match wanted() {
-            Some(dev) => alloc::vec![(mmio_of(&dev), 4 << 20)],
+            Some(dev) => alloc::vec![(mmio_of(&dev), BAR0_SIZE.load(Ordering::Acquire))],
             None => Vec::new(),
         }
     }
