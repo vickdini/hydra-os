@@ -56,6 +56,26 @@ impl Space {
         None
     }
 
+    /// Takes the free range `[addr, addr + len)` (whole pages) out of the free list (a
+    /// range still shown when a restarted driver starts): whether it was all free.
+    pub fn take(&mut self, addr: u64, len: u64) -> bool {
+        let a = addr / PAGE * PAGE;
+        let e = (addr + len).div_ceil(PAGE) * PAGE;
+        let Some(i) = self.free.iter().position(|(s, l)| *s <= a && e <= s + l) else {
+            return false;
+        };
+        let (s, l) = self.free[i];
+        let mut parts = Vec::new();
+        if a > s {
+            parts.push((s, a - s));
+        }
+        if e < s + l {
+            parts.push((e, s + l - e));
+        }
+        self.free.splice(i..i + 1, parts);
+        true
+    }
+
     /// Gives `[addr, addr + len)` back.
     pub fn free(&mut self, addr: u64, len: u64) {
         let len = len.div_ceil(PAGE).max(1) * PAGE;

@@ -108,6 +108,43 @@ As in run 1, part C (`read-hydra-logs.cmd`, then `hydra-test-restore.cmd`, both 
 administrator"). Send back: the zip file, the socket(s), the monitor, your notes from steps
 3 to 10, and any photos.
 
+## Run 3: restarts and a resolution change (about 25 minutes)
+
+Use the kit `kit-gpu-run3.zip`. This time there is no self test at the start (no black
+screen, no big letters).
+
+### A. Put the test version on the stick (Windows PC, 5 minutes)
+
+As in run 1, part A, with `kit-gpu-run3.zip`.
+
+### B. Start the NUC from the stick (about 15 minutes)
+
+1. Start the NUC from the stick as usual and log in. Does the desktop look as always?
+2. Drag the "You are trying Hydra" window in circles for **about 30 seconds**. Note how
+   smooth it is (this is the comparison for step 3).
+3. **Restart test (3 times):** press Ctrl+Alt+F1 (log in on the text screen if it asks),
+   type `service kill intel_gpu after 15` and press Enter, then at once press Ctrl+Alt+F2.
+   Wait 30 seconds. Then **drag the window in circles for 20 seconds**. Note each time:
+   - did the screen go black or show the text screen at the kill (it should not)?
+   - any white lines or other marks around the window?
+   - as smooth as in step 2?
+4. **Resolution change:** open the start menu > **System Settings** > **Display and
+   Monitor** (or "Display Configuration"). Pick a smaller **Resolution** (for example
+   1280 x 720) and click **Apply**. The screen may go black for a moment and then show
+   the smaller picture. When KDE asks whether to keep it, click **Revert** (or wait 15
+   seconds): the picture should go back to normal. Note what you saw. If nothing in the
+   list can be chosen, or the page does not open, just note that.
+5. Press **Ctrl+Alt+F1**, then **Ctrl+Alt+F2**: text screen, then desktop back?
+6. Open the start menu > **Shut Down**, wait for "Hydra has stopped", press Enter.
+
+**If something goes wrong** (the screen stays black for more than a minute, the NUC
+freezes, a red "KERNEL PANIC" text): take a photo, wait one minute, hold the power button
+for 5 seconds, and go on with part C. Do not try again.
+
+### C. Bring the logs back and remove the test version (Windows PC, 5 minutes)
+
+As in run 1, part C. Send back: the zip file and your notes from steps 1 to 5.
+
 ## For the developers
 
 - The kit: `tools/nuc/make-test-kit.sh NAME "WORDS"` builds `kit-NAME/` and `kit-NAME.zip`
@@ -135,3 +172,10 @@ administrator"). Send back: the zip file, the socket(s), the monitor, your notes
   `[display]` (virtio-gpu line = the GPU path is used; its `60s` lines against run 1's copy
   times), `[igfx]` (planes saved, console takeovers) and the supervisor's restarts of
   `intel_gpu`. Without the words nothing of the driver runs (and never in VMs).
+- Run 3's word is `intelgpu` (no self test). Since run 3: display-server flushes the CPU
+  caches itself (`GPU_F_CPU_FLUSH`; `[display] 60s gpu flush:` lines give the time), a
+  restarted driver keeps its predecessor's picture on the screen until display-server's
+  next one (`[intel-gpu] restarted, keeping the picture on the screen`), the self test runs
+  only at the first start, and the driver logs the link (`[intel-gpu] port C: HDMI
+  signalling, DP++ socket ...` or `DisplayPort: DPCD ...`, a converter as a branch
+  device) and retrains a DisplayPort link that drops.

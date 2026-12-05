@@ -360,6 +360,12 @@ fn report(last: kms::Stats) -> kms::Stats {
     if GPU.load(Ordering::Acquire) {
         println!("[display] 60s gpu: presents {} (avg {} us max {} us), replays {}, errors {}, mode changes {}, 3D submissions {}", presents, avg, s.copy_max_ns / 1000, s.gpu_replays, s.gpu_errors, s.mode_changes, s.submits3d);
     }
+    // wave14 GI begin: the CPU cache flushes for a device that does not snoop (Intel)
+    let (fns, fnum) = (kms::FLUSH_NS.swap(0, Ordering::Relaxed), kms::FLUSH_N.swap(0, Ordering::Relaxed));
+    if fnum > 0 {
+        println!("[display] 60s gpu flush: {} pictures, avg {} us", fnum, fns / fnum / 1000);
+    }
+    // wave14 GI end
     if let Some(k) = KMS.lock().as_mut() {
         k.stats.copy_max_ns = 0;
         k.stats.cursor_max_ns = 0;

@@ -365,3 +365,51 @@ fn power_well_and_flip() {
     modeset::cursor(&mut m, 0, 0, 0, 0);
     assert_eq!(m.reg(curcntr(0)), 0);
 }
+
+// ---- run 3: restarts, DP++ adapters, DisplayPort sinks ----
+
+#[test]
+fn a_restarted_driver_keeps_the_shown_range_out_of_use() {
+    let mut s = gtt::Space::new(256 << 20, 2 << 30);
+    let shown = (256 << 20) + (8 << 20);
+    assert!(s.take(shown, 8_294_400 + 4096));
+    // Allocations go around it
+    for _ in 0..4 {
+        let a = s.alloc(8 << 20, 256 << 10).unwrap();
+        assert!(a + (8 << 20) <= shown || a >= shown + 8_294_400 + 4096, "{:#x}", a);
+    }
+    // Not twice; given back it is free again
+    assert!(!s.take(shown, 4096));
+    s.free(shown, 8_294_400 + 4096);
+    assert!(s.take(shown, 4096));
+}
+
+#[test]
+fn dual_mode_adapters_limit_hdmi() {
+    // Nothing at 0x40 (the NUC's run 2: a passive cable): type 1, 165 MHz
+    assert_eq!(dp::dual_mode(None), dp::DualMode { type2: false, max_tmds_khz: 165_000 });
+    let mut id = [0xFFu8; 32];
+    assert_eq!(dp::dual_mode(Some(&id)).max_tmds_khz, 165_000);
+    id[..16].copy_from_slice(b"DP-HDMI ADAPTOR\x04");
+    id[0x10] = 0xA0;
+    id[0x1D] = 120; // 300 MHz
+    assert_eq!(dp::dual_mode(Some(&id)), dp::DualMode { type2: true, max_tmds_khz: 300_000 });
+    id[0x10] = 0x00; // type 1 with the ID string
+    assert_eq!(dp::dual_mode(Some(&id)).max_tmds_khz, 165_000);
+}
+
+#[test]
+fn dp_sinks_are_described_and_their_link_checked() {
+    let mut c = [0u8; 16];
+    c[0] = 0x12;
+    c[1] = 0x14;
+    c[2] = 0x84;
+    assert_eq!(dp::describe(&c), "DPCD 1.2, 5.4 Gb/s x 4 lanes, a DisplayPort monitor");
+    c[5] = 0x01 | 2 << 1;
+    assert!(dp::describe(&c).ends_with("branch device (converter to DVI/HDMI)"));
+    assert!(dp::link_ok(&[0x77, 0x77, 0x01], 4));
+    assert!(dp::link_ok(&[0x77, 0x00, 0x01], 2));
+    assert!(!dp::link_ok(&[0x77, 0x00, 0x01], 4));
+    assert!(!dp::link_ok(&[0x17, 0x77, 0x01], 4)); // lane 1 lost equalisation
+    assert!(!dp::link_ok(&[0x77, 0x77, 0x00], 4)); // not aligned
+}

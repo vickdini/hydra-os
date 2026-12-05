@@ -44,3 +44,6 @@ mod virtq_tests;
 mod caps_tests;
 #[cfg(test)]
 mod gpu_tests;
+// wave14 GI: the CPU cache flushes (Intel display)
+#[cfg(test)]
+mod gi_flush_tests;

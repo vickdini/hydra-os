@@ -3581,3 +3581,11 @@ pub const GPU_F_VIRGL: u64 = 1;
 /// [`MSG_GPU_INFO`] flag: the display has an EDID.
 pub const GPU_F_EDID: u64 = 2;
 // wave14 GV end
+// wave14 GI begin
+/// [`MSG_GPU_INFO`] flag (wave 14, the Intel display): the device does not see the CPU's
+/// caches. The client flushes them (`clflush`) for the damaged part of the picture before
+/// [`MSG_GPU_PRESENT`] and for the cursor's 64 rows before a [`MSG_GPU_CURSOR`] with a
+/// changed image. (The client has the mapping and the damage; a restarted driver has
+/// neither.)
+pub const GPU_F_CPU_FLUSH: u64 = 4;
+// wave14 GI end

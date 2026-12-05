@@ -53,6 +53,8 @@ pub fn alloc(size: u64) -> Result<(u32, u64), i64> {
 /// first 3D command.
 pub struct Dev {
     staging: Option<(MemObj, *mut u8)>,
+    // wave14 GI: the device does not see the CPU's caches (`GPU_F_CPU_FLUSH`: the Intel display)
+    cpu_flush: bool,
 }
 
 // SAFETY: the staging mapping is used under the DRM layer's lock only
@@ -113,6 +115,12 @@ impl kms::Gpu for Dev {
         GEN.load(Ordering::Acquire)
     }
 
+    // wave14 GI begin
+    fn cpu_flush(&self) -> bool {
+        self.cpu_flush
+    }
+    // wave14 GI end
+
     fn cmd3d(&mut self, c: &[u8], resp_len: usize) -> Result<Vec<u8>, i64> {
         match self.cmd3d_once(c, resp_len) {
             // A restarted driver has new staging memory
@@ -156,5 +164,6 @@ pub fn probe() -> Option<(Dev, Vec<(u32, u32)>, Vec<u8>, u32)> {
         }
     }
     let capsets = if flags & hydra_rt::protocol::GPU_F_VIRGL != 0 { (flags >> 16 & 0xFF) as u32 } else { 0 };
-    Some((Dev { staging: None }, modes, edid, capsets))
+    let cpu_flush = flags & hydra_rt::protocol::GPU_F_CPU_FLUSH != 0; // wave14 GI
+    Some((Dev { staging: None, cpu_flush }, modes, edid, capsets))
 }

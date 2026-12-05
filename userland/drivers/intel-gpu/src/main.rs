@@ -24,8 +24,10 @@
 //! **Buffers:** `ALLOC` gives contiguous DMA memory (physical addresses: the graphics-only
 //! IOMMU unit stays off); a framebuffer resource maps it into the global GTT (uncached
 //! entries above 256 MiB of graphics address space, below which the firmware's own
-//! mappings stay). The display engine does not snoop the CPU's caches, so the damaged
-//! lines are flushed (`clflush`) before each flip.
+//! mappings stay). The display engine does not snoop the CPU's caches: the driver says so
+//! (`GPU_F_CPU_FLUSH`) and display-server flushes the damaged part (and a new cursor image)
+//! before it asks for the flip. The driver keeps no buffer state, so a restarted driver
+//! serves display-server's replayed resources exactly as the first one did.
 //!
 //! **No IOMMU domain (differs from the wave 14 brief).** Unlike virtio-gpu's driver, this
 //! one gets no DMA domain: Hydra leaves a remapping unit that covers only graphics devices
@@ -68,7 +70,7 @@ use alloc::vec::Vec;
 
 use hydra_rt::mem::MemObj;
 use hydra_rt::protocol::{
-    ENDPOINT_DISPLAY_DEV, ENDPOINT_GPU_DEV, GPU_F_EDID, MSG_GPU_ALLOC, MSG_GPU_CURSOR, MSG_GPU_EDID, MSG_GPU_INFO, MSG_GPU_MODE, MSG_GPU_PRESENT, MSG_GPU_REPLY, MSG_GPU_RESET, MSG_GPU_RES_CREATE,
+    ENDPOINT_DISPLAY_DEV, ENDPOINT_GPU_DEV, GPU_F_CPU_FLUSH, GPU_F_EDID, MSG_GPU_ALLOC, MSG_GPU_CURSOR, MSG_GPU_EDID, MSG_GPU_INFO, MSG_GPU_MODE, MSG_GPU_PRESENT, MSG_GPU_REPLY, MSG_GPU_RESET, MSG_GPU_RES_CREATE,
     MSG_GPU_RES_DESTROY, MSG_SUPERVISOR_PING, MSG_SUPERVISOR_PONG,
 };
 use hydra_rt::{println, sys, Message};
@@ -92,9 +94,6 @@ const MAX_BUF: u64 = 64 << 20;
 const GTT_BASE: u64 = 256 << 20;
 /// The global GTT's reach: 2 MiB of 4-byte entries.
 const GTT_END: u64 = (2 << 20) / 4 * 4096;
-/// Buffers we keep a handle and mapping to (for the cache flushes) beyond which those not
-/// shown by any resource are let go.
-const KEEP_UNBOUND: u64 = 128 << 20;
 
 /// The MMIO window.
 struct Mmio {
@@ -138,16 +137,6 @@ impl Hw for Mmio {
     }
 }
 
-/// A buffer made for display-server: our handle and mapping (for the flushes).
-struct Buf {
-    obj: MemObj,
-    ptr: *mut u8,
-    dev: u64,
-    size: u64,
-    /// Resources showing it.
-    bound: u32,
-}
-
 /// A framebuffer resource: where its buffer is in graphics address space.
 #[derive(Clone, Copy)]
 struct Res {
@@ -169,11 +158,11 @@ struct Stats {
     flip_timeouts: u64,
     flip_us_max: u64,
     flip_us_sum: u64,
-    flush_us_sum: u64,
     cursor_moves: u64,
     modesets: u64,
     hotplugs: u64,
     irqs: u64,
+    retrains: u64,
 }
 
 struct Drv {
@@ -189,13 +178,18 @@ struct Drv {
     dpcd: [u8; 16],
     edid: Vec<u8>,
     modes: Vec<Mode>,
-    bufs: Vec<Buf>,
     res: BTreeMap<u32, Res>,
     space: gtt::Space,
+    /// The graphics range of a picture our predecessor left on the screen (kept out of use
+    /// until another picture shows).
+    inherited: Option<(u64, u64)>,
     /// Cursor: resource shown (0 none).
     cursor_res: u32,
     /// Which ports had a monitor at the last look (bit per port).
     plugged: u32,
+    /// HDMI's pixel clock limit on the current port (kHz).
+    hdmi_max: u32,
+    last_link_check: u64,
     stats: Stats,
     last_report: u64,
 }
@@ -218,20 +212,6 @@ fn gmbus_pin(port: usize) -> Option<u32> {
     }
 }
 
-/// Flushes the CPU caches' lines of `[p, p + len)` to memory.
-fn flush(p: *const u8, len: usize) {
-    let start = p as usize & !63;
-    let end = p as usize + len;
-    let mut a = start;
-    while a < end {
-        // SAFETY: inside one of our mappings (callers bound it)
-        unsafe { core::arch::x86_64::_mm_clflush(a as *const u8) };
-        a += 64;
-    }
-    // SAFETY: a fence, no memory access
-    unsafe { core::arch::x86_64::_mm_mfence() };
-}
-
 impl Drv {
     fn lcpll(&mut self) -> u32 {
         self.hw.mmio_r32(LCPLL_CTL)
@@ -248,9 +228,10 @@ impl Drv {
 
     /// Modes for `kind` on the monitor with EDID `e`: the current one (`keep`) first when the
     /// monitor offers it (or when there is no EDID), then the EDID's.
-    fn mode_list(e: &[u8], keep: Option<Mode>, kind: Kind, dpcd: &[u8; 16]) -> Vec<Mode> {
-        // HDMI on Haswell's DDI up to 300 MHz; DisplayPort by the sink's link
-        let mut ms: Vec<Mode> = edid::modes(e, 300_000).into_iter().filter(|m| kind == Kind::Hdmi || dp::choose(dpcd, m.clock, 24).is_some()).collect();
+    fn mode_list(e: &[u8], keep: Option<Mode>, kind: Kind, dpcd: &[u8; 16], hdmi_max: u32) -> Vec<Mode> {
+        // HDMI on Haswell's DDI up to 300 MHz (less through a DP++ adapter); DisplayPort by
+        // the sink's link
+        let mut ms: Vec<Mode> = edid::modes(e, hdmi_max).into_iter().filter(|m| kind == Kind::Hdmi || dp::choose(dpcd, m.clock, 24).is_some()).collect();
         if let Some(k) = keep {
             if let Some(i) = ms.iter().position(|m| m.hdisplay == k.hdisplay && m.vdisplay == k.vdisplay && m.htotal == k.htotal && m.vtotal == k.vtotal) {
                 let m = ms.remove(i);
@@ -262,37 +243,16 @@ impl Drv {
         ms
     }
 
-    fn find_buf(&self, dev: u64, len: u64) -> Option<usize> {
-        self.bufs.iter().position(|b| dev >= b.dev && dev + len <= b.dev + b.size)
-    }
-
+    /// New buffer memory of `size` bytes for display-server: contiguous DMA memory shared
+    /// with it; its handle there and the device (physical) address. Our own handle goes
+    /// (display-server's keeps the memory; it also flushes the CPU caches: `GPU_F_CPU_FLUSH`).
     fn alloc_buf(&mut self, size: u64) -> Result<(u32, u64), i64> {
         if size == 0 || size > MAX_BUF {
             return Err(EINVAL);
         }
-        self.trim_bufs();
         let (obj, dev) = MemObj::dma(size)?;
-        let ptr = obj.map(0, size, hydra_rt::mem::PROT_RW)?;
         let h = obj.share(ENDPOINT_DISPLAY_DEV)?;
-        self.bufs.push(Buf { obj, ptr, dev, size, bound: 0 });
         Ok((h, dev))
-    }
-
-    /// Lets go of the oldest buffers no resource shows once we hold too much (their memory
-    /// goes when display-server closes them too).
-    fn trim_bufs(&mut self) {
-        let mut total: u64 = self.bufs.iter().map(|b| b.size).sum();
-        let mut i = 0;
-        while total > KEEP_UNBOUND && i < self.bufs.len() {
-            if self.bufs[i].bound == 0 {
-                let b = self.bufs.remove(i);
-                total -= b.size;
-                let _ = hydra_rt::mem::unmap(b.ptr, b.size);
-                drop(b.obj);
-            } else {
-                i += 1;
-            }
-        }
     }
 
     fn create(&mut self, id: u32, w: u32, h: u32, dev: u64) -> Result<(), i64> {
@@ -302,11 +262,6 @@ impl Drv {
         let _ = self.destroy(id);
         let stride = w * 4;
         let len = stride as u64 * h as u64;
-        // A buffer we let go of (or never made) is shown without the cache flushes
-        let bi = self.find_buf(dev, len);
-        if bi.is_none() {
-            println!("[intel-gpu] resource {} over memory {:#x} we hold no mapping of: shown without cache flushes", id, dev);
-        }
         let first = dev & !0xFFF;
         let glen = (dev + len - first).div_ceil(4096) * 4096;
         // 256 KiB alignment: what the planes want of a linear surface
@@ -317,9 +272,6 @@ impl Drv {
         }
         // The last entry read back: the writes reached the GTT
         let _ = self.hw.mmio_r32(GTT_OFFSET + ((gaddr + glen) / 4096 - 1) as u32 * 4);
-        if let Some(bi) = bi {
-            self.bufs[bi].bound += 1;
-        }
         self.res.insert(id, Res { gaddr, glen, dev, width: w, height: h, stride });
         Ok(())
     }
@@ -341,9 +293,6 @@ impl Drv {
             self.hw.mmio_w32(GTT_OFFSET + ((r.gaddr / 4096 + k) as u32) * 4, 0);
         }
         self.space.free(r.gaddr, r.glen);
-        if let Some(bi) = self.find_buf(r.dev, r.stride as u64 * r.height as u64) {
-            self.bufs[bi].bound = self.bufs[bi].bound.saturating_sub(1);
-        }
         Ok(())
     }
 
@@ -427,23 +376,9 @@ impl Drv {
         if (w, h) != (self.cur.mode.hdisplay as u32, self.cur.mode.vdisplay as u32) {
             self.set_size(w, h, &r)?;
         }
-        // The damaged lines to memory (the display engine does not see the CPU's caches)
-        let t0 = self.hw.now_us();
-        if let Some(bi) = self.find_buf(r.dev, r.stride as u64 * r.height as u64) {
-            let (x0, y0, x1, y1) = damage;
-            let (y0, y1) = ((y + y0).min(r.height), (y + y1).min(r.height));
-            let (x0, x1) = ((x + x0).min(r.width), (x + x1).min(r.width));
-            if y1 > y0 && x1 > x0 {
-                let off = r.dev - self.bufs[bi].dev;
-                for row in y0..y1 {
-                    let o = off + row as u64 * r.stride as u64 + x0 as u64 * 4;
-                    // SAFETY: inside the buffer's mapping (rows bounded by the resource)
-                    flush(unsafe { self.bufs[bi].ptr.add(o as usize) }, (x1 - x0) as usize * 4);
-                }
-            }
-        }
+        // (display-server flushed the damaged part from the CPU's caches: GPU_F_CPU_FLUSH)
+        let _ = damage;
         let t1 = self.hw.now_us();
-        self.stats.flush_us_sum += t1 - t0;
         let (surf, linoff) = Self::surface_of(&r, x, y);
         self.flip_to(surf, linoff, r.stride);
         let ok = self.wait_flip(surf);
@@ -452,10 +387,18 @@ impl Drv {
         self.stats.flip_us_sum += dt;
         if ok {
             self.stats.flips_done += 1;
+            self.drop_inherited();
             Ok(())
         } else {
             self.stats.flip_timeouts += 1;
             Err(ETIMEDOUT)
+        }
+    }
+
+    /// Our predecessor's picture is gone from the screen: its graphics range is ours again.
+    fn drop_inherited(&mut self) {
+        if let Some((a, l)) = self.inherited.take() {
+            self.space.free(a, l);
         }
     }
 
@@ -539,15 +482,7 @@ impl Drv {
         if r.width != 64 || r.height < 64 || r.dev & 0xFFF != 0 {
             return Err(EINVAL);
         }
-        if changed {
-            if let Some(bi) = self.find_buf(r.dev, 64 * 64 * 4) {
-                let off = (r.dev - self.bufs[bi].dev) as usize;
-                for row in 0..64usize {
-                    // SAFETY: the cursor's 64 rows inside the buffer
-                    flush(unsafe { self.bufs[bi].ptr.add(off + row * r.stride as usize) }, 256);
-                }
-            }
-        }
+        let _ = changed; // (the image was flushed by display-server)
         self.cursor_res = id;
         modeset::cursor(&mut self.hw, pipe, r.gaddr as u32, x - hot.0 as i32, y - hot.1 as i32);
         Ok(())
@@ -565,6 +500,7 @@ impl Drv {
         self.cursor_res = 0;
         self.hw.mmio_w32(dspcntr(fw.pipe), fw.plane_ctl);
         self.flip_to_raw(fw);
+        self.drop_inherited();
         let ids: Vec<u32> = self.res.keys().copied().collect();
         for id in ids {
             let _ = self.destroy(id);
@@ -591,6 +527,69 @@ impl Drv {
         }
     }
 
+    /// The fastest pixel clock HDMI signalling on `port` passes, and what drives it: port B
+    /// is the NUC's HDMI socket (Haswell's DDI: 300 MHz); ports C and D are DP++ sockets
+    /// whose HDMI mode goes through a dual-mode adapter (its registers at I2C 0x40 tell
+    /// type 2's limit; type 1: 165 MHz).
+    fn hdmi_limit(&mut self, port: usize) -> (u32, alloc::string::String) {
+        if port == 1 {
+            return (300_000, alloc::string::String::from("HDMI socket"));
+        }
+        let Some(pin) = gmbus_pin(port) else {
+            return (165_000, alloc::string::String::from("unknown socket"));
+        };
+        let mut id = [0u8; 32];
+        let got = probe::gmbus_read(&mut self.hw, pin, 0x40, 0, &mut id).is_ok();
+        let a = dp::dual_mode(got.then_some(&id[..]));
+        (a.max_tmds_khz, alloc::format!("DP++ socket in HDMI mode, {} adapter{}", if a.type2 { "type 2" } else { "type 1" }, if got { "" } else { " (no adapter ID: passive)" }))
+    }
+
+    /// The link on `port` for the log (and the HDMI clock limit): a DisplayPort sink by its
+    /// DPCD (a monitor, or an active converter: a branch device), or HDMI signalling.
+    fn link_info(&mut self, port: usize, kind: Kind) -> alloc::string::String {
+        match kind {
+            Kind::Dp => {
+                self.hdmi_max = 300_000;
+                let d = self.dpcd;
+                if d[0] == 0 {
+                    alloc::string::String::from("DisplayPort, no DPCD answer")
+                } else {
+                    alloc::format!("DisplayPort: {}", dp::describe(&d))
+                }
+            }
+            Kind::Hdmi => {
+                let (max, what) = self.hdmi_limit(port);
+                self.hdmi_max = max;
+                alloc::format!("HDMI signalling, {}, up to {} MHz", what, max / 1000)
+            }
+        }
+    }
+
+    /// DisplayPort: the link still trained (the sink's lane status), else trained again by
+    /// a mode set of the same mode (a sink that lost it: a converter or monitor power cycle,
+    /// a short HPD pulse). Every ~2 s from the idle loop.
+    fn check_link(&mut self) {
+        if self.cur.kind != Kind::Dp {
+            return;
+        }
+        let now = self.hw.now_us();
+        if now - self.last_link_check < 2_000_000 {
+            return;
+        }
+        self.last_link_check = now;
+        let Some(a) = self.aux else { return };
+        let mut st = [0u8; 3];
+        if probe::dpcd_read(&mut self.hw, a.ctl, a.div, dp::DPCD_LANE0_1_STATUS, &mut st).is_err() {
+            return; // (no sink: hot plug handles it)
+        }
+        if !dp::link_ok(&st, self.cur.lanes) {
+            println!("[intel-gpu] DisplayPort link lost (lane status {:02x} {:02x} {:02x}): training again", st[0], st[1], st[2]);
+            self.stats.retrains += 1;
+            let (m, s, stv) = (self.cur.mode, self.cur.surface_now(&mut self.hw), self.cur.stride);
+            let _ = self.modeset(m, s, stv);
+        }
+    }
+
     /// Ports B-D with a monitor now (the live hot-plug state).
     fn plugged_now(&mut self) -> u32 {
         let isr = self.hw.mmio_r32(SDEISR);
@@ -611,7 +610,12 @@ impl Drv {
         println!("[intel-gpu] hot plug: monitors on ports {:03b} -> {:03b} (bits D C B)", before >> 1, now >> 1);
         let port = self.cur.port;
         if now & (1 << port) != 0 && before & (1 << port) == 0 {
-            // Back on the same port
+            // Back on the same port: perhaps through another cable or converter (a DP sink
+            // answering on AUX now, or none any more): set up again as a move
+            if self.detect_kind(port) != self.cur.kind {
+                self.move_to(port);
+                return;
+            }
             if self.cur.kind == Kind::Dp {
                 self.dpcd_for(port, Kind::Dp);
                 let (m, s, st) = (self.cur.mode, self.cur.surface_now(&mut self.hw), self.cur.stride);
@@ -627,18 +631,28 @@ impl Drv {
         }
     }
 
-    /// The picture moves to the monitor on `port`.
-    fn move_to(&mut self, port: usize) {
+    /// What drives the monitor on `port` now: DisplayPort when a sink answers on its AUX
+    /// channel (a DP monitor or an active converter), else HDMI signalling (port B's HDMI
+    /// socket, or a DP++ socket through a passive adapter). The DPCD is kept.
+    fn detect_kind(&mut self, port: usize) -> Kind {
         let lcpll = self.lcpll();
         let mut c = [0u8; 16];
         let kind = match aux_of(port, lcpll) {
-            Some(a) if probe::dpcd_read(&mut self.hw, a.ctl, a.div, 0, &mut c).is_ok() => Kind::Dp,
+            Some(a) if port != 1 && probe::dpcd_read(&mut self.hw, a.ctl, a.div, 0, &mut c).is_ok() && c[0] != 0 => Kind::Dp,
             _ => Kind::Hdmi,
         };
-        self.dpcd = c;
+        self.dpcd = if kind == Kind::Dp { c } else { [0; 16] };
+        kind
+    }
+
+    /// The picture moves to the monitor on `port`.
+    fn move_to(&mut self, port: usize) {
+        let kind = self.detect_kind(port);
         let e = self.read_edid(port, kind);
+        let link = self.link_info(port, kind);
+        println!("[intel-gpu] port {}: {}", (b'A' + port as u8) as char, link);
         let keep = self.cur.mode;
-        let modes = Self::mode_list(&e, None, kind, &self.dpcd);
+        let modes = Self::mode_list(&e, None, kind, &self.dpcd, self.hdmi_max);
         let m = modes.iter().find(|m| m.hdisplay == keep.hdisplay && m.vdisplay == keep.vdisplay).or(modes.first()).copied().unwrap_or(keep);
         println!("[intel-gpu] monitor now on port {} ({:?}, EDID {} bytes): {}x{}", (b'A' + port as u8) as char, kind, e.len(), m.hdisplay, m.vdisplay);
         let (s, st) = (self.cur.surface_now(&mut self.hw), self.cur.stride);
@@ -647,6 +661,8 @@ impl Drv {
         if self.modeset_once(m, port, kind, s, st).is_err() {
             println!("[intel-gpu] the mode set on the new port failed");
         }
+        let lcpll = self.lcpll();
+        self.aux = if kind == Kind::Dp { aux_of(port, lcpll) } else { None };
         self.edid = e;
         self.modes = modes;
     }
@@ -660,10 +676,10 @@ impl Drv {
         let s = &self.stats;
         let n = s.flips_done.max(1);
         println!(
-            "[intel-gpu] 60s: presents {}, flips {} (timeouts {}), flip wait avg {} us max {} us, flush avg {} us, cursor {}, mode sets {}, hot plugs {}, irqs {}, resources {}, buffers {}",
-            s.presents, s.flips_done, s.flip_timeouts, s.flip_us_sum / n, s.flip_us_max, s.flush_us_sum / s.presents.max(1), s.cursor_moves, s.modesets, s.hotplugs, s.irqs, self.res.len(), self.bufs.len()
+            "[intel-gpu] 60s: presents {}, flips {} (timeouts {}), flip wait avg {} us max {} us, cursor {}, mode sets {}, hot plugs {}, link retrains {}, irqs {}, resources {}",
+            s.presents, s.flips_done, s.flip_timeouts, s.flip_us_sum / n, s.flip_us_max, s.cursor_moves, s.modesets, s.hotplugs, s.retrains, s.irqs, self.res.len()
         );
-        self.stats = Stats { modesets: self.stats.modesets, hotplugs: self.stats.hotplugs, ..Stats::default() };
+        self.stats = Stats { modesets: self.stats.modesets, hotplugs: self.stats.hotplugs, retrains: self.stats.retrains, ..Stats::default() };
     }
 
     /// The start's self test (`test`): a full mode set to the same mode, then to another
@@ -732,25 +748,52 @@ fn main(args: &[&str]) {
         println!("[intel-gpu] the display power well did not come on: leaving the firmware's picture");
         return;
     }
-    let Some(fw) = modeset::read_state(&mut hw) else {
+    let Some(live) = modeset::read_state(&mut hw) else {
         println!("[intel-gpu] no pipeline running (the firmware showed nothing): leaving it to the firmware framebuffer");
         return;
     };
+    // The firmware's plane as the kernel saved it before our first start (a restarted
+    // driver finds its predecessor's picture on the screen instead)
+    let mut fw = live;
+    if let Some(v) = arg(args, "fwplane") {
+        let f: Vec<u64> = v.split(':').filter_map(num).collect();
+        if f.len() == 4 && f[0] as usize == live.pipe {
+            fw.plane_ctl = f[1] as u32;
+            fw.surface = f[2] as u32;
+            fw.stride = f[3] as u32;
+        }
+    }
+    let restart = args.iter().any(|a| *a == "restart");
+    // A picture of our predecessor's on the screen: its graphics range stays out of use
+    // until display-server's next picture replaces it (no flash of the console between)
+    let mut space = gtt::Space::new(GTT_BASE, GTT_END);
+    let shown = live.surface as u64 & !0xFFF;
+    let inherited = if (GTT_BASE..GTT_END).contains(&shown) {
+        let len = live.stride as u64 * live.mode.vdisplay as u64 + hw.mmio_r32(dsplinoff(live.pipe)) as u64 + 4096;
+        space.take(shown, len).then_some((shown, len))
+    } else {
+        None
+    };
+    // Our predecessor's cursor points into ranges we hand out again: off until display-server
+    // shows it again
+    modeset::cursor(&mut hw, live.pipe, 0, 0, 0);
     let mut d = Drv {
         hw,
         irq: None,
         gen: sys::getpid() << 40 ^ sys::uptime_ticks() << 8,
         fw,
-        cur: fw,
+        cur: live,
+        inherited,
         aux: None,
         dpcd: [0; 16],
         edid: Vec::new(),
         modes: Vec::new(),
-        bufs: Vec::new(),
         res: BTreeMap::new(),
-        space: gtt::Space::new(GTT_BASE, GTT_END),
+        space,
         cursor_res: 0,
         plugged: 0,
+        hdmi_max: 300_000,
+        last_link_check: 0,
         stats: Stats::default(),
         last_report: 0,
     };
@@ -758,7 +801,9 @@ fn main(args: &[&str]) {
     let lcpll = d.lcpll();
     d.aux = if fw.kind == Kind::Dp { aux_of(fw.port, lcpll) } else { None };
     d.edid = d.read_edid(fw.port, fw.kind);
-    d.modes = Drv::mode_list(&d.edid, Some(fw.mode), fw.kind, &d.dpcd);
+    let link = d.link_info(fw.port, fw.kind);
+    println!("[intel-gpu] port {}: {}", (b'A' + fw.port as u8) as char, link);
+    d.modes = Drv::mode_list(&d.edid, Some(fw.mode), fw.kind, &d.dpcd, d.hdmi_max);
     if d.modes.is_empty() {
         println!("[intel-gpu] no usable mode (firmware clock unknown, no EDID): leaving the firmware's picture");
         return;
@@ -773,7 +818,8 @@ fn main(args: &[&str]) {
     d.plugged = d.plugged_now();
     let m0 = d.modes[0];
     println!(
-        "[intel-gpu] taking over: port {} ({:?}), transcoder {}, pipe {}, {}x{} ({} kHz, firmware's), surface {:#x} stride {}; EDID {} bytes ({}), {} modes; monitors on ports {:03b} (D C B); {}",
+        "[intel-gpu] {}: port {} ({:?}), transcoder {}, pipe {}, {}x{} ({} kHz, firmware's), surface {:#x} stride {}; EDID {} bytes ({}), {} modes; monitors on ports {:03b} (D C B); {}",
+        if restart { "restarted, keeping the picture on the screen" } else { "taking over" },
         (b'A' + fw.port as u8) as char,
         fw.kind,
         fw.trans,
@@ -812,6 +858,7 @@ fn main(args: &[&str]) {
                 }
             }
             d.hotplug();
+            d.check_link();
             d.report();
             continue;
         }
@@ -832,7 +879,7 @@ fn handle(d: &mut Drv, msg: &Message) -> Message {
     let gen = d.gen;
     let r: Result<[u64; 2], i64> = match msg.label as u32 {
         MSG_GPU_INFO => {
-            let flags = (!d.edid.is_empty()) as u64 * GPU_F_EDID | (d.modes.len().min(255) as u64) << 8;
+            let flags = GPU_F_CPU_FLUSH | (!d.edid.is_empty()) as u64 * GPU_F_EDID | (d.modes.len().min(255) as u64) << 8;
             let m = d.modes[0];
             Ok([flags, (m.hdisplay as u64) << 32 | m.vdisplay as u64])
         }

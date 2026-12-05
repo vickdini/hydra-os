@@ -272,3 +272,66 @@ pub fn train<L: Link>(l: &mut L, cfg: &LinkConfig, interval_us: u64) -> Result<T
     l.dpcd_write(DPCD_TRAINING_PATTERN_SET, &[0]).map_err(|_| TrainErr::Aux)?;
     Ok(Trained { swing: v, preemph: p, cr_rounds, eq_rounds: eq })
 }
+
+/// A DisplayPort dual-mode (DP++) adapter as its I2C registers at address 0x40 describe it
+/// (VESA DisplayPort Dual-Mode Standard: the ID "DP-HDMI ADAPTOR\x04" at 0x00, the
+/// adaptor ID at 0x10, type 2's maximum TMDS clock at 0x1D in 2.5 MHz steps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DualMode {
+    /// Type 2 (says so in its adaptor ID); type 1 otherwise.
+    pub type2: bool,
+    /// The fastest pixel clock (kHz) it passes in HDMI mode.
+    pub max_tmds_khz: u32,
+}
+
+/// The adapter of a DP++ socket driven in HDMI mode, from the first 32 bytes at I2C address
+/// 0x40 (`None`: nothing answered there, so a type 1 adapter that does not implement the
+/// registers, or a plain cable). Type 1: 165 MHz.
+pub fn dual_mode(id: Option<&[u8]>) -> DualMode {
+    const TYPE1: DualMode = DualMode { type2: false, max_tmds_khz: 165_000 };
+    let Some(b) = id else { return TYPE1 };
+    if b.len() < 0x1E || &b[..16] != b"DP-HDMI ADAPTOR\x04" {
+        return TYPE1;
+    }
+    if b[0x10] & 0xF0 == 0xA0 {
+        let max = b[0x1D] as u32 * 2500;
+        return DualMode { type2: true, max_tmds_khz: if max >= 165_000 { max } else { 165_000 } };
+    }
+    TYPE1
+}
+
+/// The sink as its DPCD receiver capabilities (0x000-0x00F) describe it, for the log: the
+/// revision, link rate and lanes, and whether it is a branch device (a converter: its
+/// downstream port type from DOWNSTREAMPORT_PRESENT, 0x005 bits 2:1).
+pub fn describe(c: &[u8; 16]) -> alloc::string::String {
+    let rate = match c[1] {
+        0x06 => "1.62",
+        0x0A => "2.7",
+        0x14 => "5.4",
+        _ => "?",
+    };
+    let mut s = alloc::format!("DPCD {}.{}, {} Gb/s x {} lanes", c[0] >> 4, c[0] & 0xF, rate, c[2] & 0x1F);
+    if c[5] & 1 != 0 {
+        let t = match c[5] >> 1 & 3 {
+            0 => "DisplayPort",
+            1 => "VGA",
+            2 => "DVI/HDMI",
+            _ => "other",
+        };
+        s.push_str(alloc::format!(", branch device (converter to {})", t).as_str());
+    } else {
+        s.push_str(", a DisplayPort monitor");
+    }
+    s
+}
+
+/// Whether a trained link still holds: every one of `lanes` lanes has clock recovery,
+/// channel equalisation and symbol lock, and the lanes are aligned (`s` = DPCD 0x202-0x204,
+/// as the DP 1.2 standard's lane status bytes).
+pub fn link_ok(s: &[u8; 3], lanes: u32) -> bool {
+    if lanes == 0 || lanes > 4 {
+        return false;
+    }
+    let all = (0..lanes).all(|l| (s[l as usize / 2] >> (4 * (l % 2))) & 0x7 == 0x7);
+    all && s[2] & 1 != 0
+}

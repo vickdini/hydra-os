@@ -154,17 +154,22 @@ mod machine {
             );
         }
         MMIO.store(virt, Ordering::Release);
-        if restart {
-            // A restart: the dead driver's surfaces are graphics addresses the new one hands
-            // out again: the firmware's planes first (the new driver takes those over)
-            to_console();
-        }
         let mut a = alloc::vec![alloc::format!("mmio={:#x}", mmio), String::from("dev=00:02.0")];
+        // The firmware's plane (what the console shows), for a restarted driver too: it finds
+        // its predecessor's picture on the screen and keeps it until display-server's next
+        // one (no flash of the console in between)
+        if let Some(p) = (0..3).find(|&p| SAVED[p][0].load(Ordering::Relaxed) & (1 << 31) != 0) {
+            a.push(alloc::format!("fwplane={}:{:#x}:{:#x}:{}", p, SAVED[p][0].load(Ordering::Relaxed), SAVED[p][3].load(Ordering::Relaxed), SAVED[p][2].load(Ordering::Relaxed)));
+        }
+        if restart {
+            a.push(String::from("restart"));
+        }
         if let Some((pa, bytes)) = crate::video::gop::framebuffer_phys() {
             let (w, h, s) = crate::video::gop::get_video_info().map(|v| (v.width, v.height, v.stride)).unwrap_or((0, 0, 0));
             a.push(alloc::format!("fb={:#x}:{}:{}:{}:{}", pa, bytes, w, h, s));
         }
-        if crate::arch::bootopts::words().has(b"intelgpu=test") {
+        // The self test at the first start only (a restart takes over the running picture)
+        if !restart && crate::arch::bootopts::words().has(b"intelgpu=test") {
             a.push(String::from("test"));
         }
         match crate::ipc::service::msi_line(&dev) {
