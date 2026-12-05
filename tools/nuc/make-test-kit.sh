@@ -24,8 +24,17 @@ for f in hydra-test-kernel.ps1 hydra-test-kernel.cmd hydra-test-restore.cmd read
   cp "$TREE/tools/nuc/$f" "$K/$f"
 done
 printf '%s\r\n' $WORDS > "$K/test-words.txt"
-COMMIT=$(cd "$TREE" && git -c safe.directory='*' rev-parse --short HEAD 2>/dev/null || echo unknown)
-DIRTY=$(cd "$TREE" && git -c safe.directory='*' status --porcelain --untracked-files=no 2>/dev/null | grep -v '^.. dist/' | head -1)
+# A worktree made by Windows git has a .git file naming a Windows path (gitdir: E:/os/...),
+# which git under WSL cannot follow: point it at the /mnt/<drive> form of that path (with
+# Windows git's line endings, or every CRLF file looks changed).
+G() { git -c safe.directory='*' "$@"; }
+if [ -f "$TREE/.git" ] && [ -d /mnt/c ]; then
+  GD=$(sed -n 's/^gitdir: *//p' "$TREE/.git" | tr -d '\r')
+  case "$GD" in [A-Za-z]:/*) GD=/mnt/$(echo "${GD%%:*}" | tr A-Z a-z)${GD#?:};; esac
+  [ -d "$GD" ] && G() { GIT_DIR="$GD" GIT_WORK_TREE="$TREE" git -c safe.directory='*' -c core.autocrlf=true "$@"; }
+fi
+COMMIT=$(cd "$TREE" && G rev-parse --short HEAD 2>/dev/null || echo unknown)
+DIRTY=$(cd "$TREE" && G status --porcelain --untracked-files=no 2>/dev/null | grep -v '^.. dist/' | head -1)
 SUM=$(sha256sum "$K/BOOTX64.EFI" | cut -c1-16)
 printf 'kit %s: kernel of commit %s%s, built %s, sha256 %s...\r\nstart words: %s\r\n' "$NAME" "$COMMIT" "${DIRTY:+ (with uncommitted changes)}" "$(date -r "$EFI" '+%Y-%m-%d %H:%M')" "$SUM" "$WORDS" > "$K/kit.txt"
 [ -f "$TREE/docs/nuc-gpu-checklist.md" ] && cp "$TREE/docs/nuc-gpu-checklist.md" "$K/CHECKLIST.md"
