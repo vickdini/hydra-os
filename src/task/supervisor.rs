@@ -132,6 +132,22 @@ fn gpu_grants() -> Vec<(u64, u64)> {
     g
 }
 // wave14 GV end
+// wave14 GI begin
+/// The Intel display driver (wave 14: `userland/drivers/intel-gpu`), on the same endpoint
+/// as the virtio-gpu driver (never both: each needs its own device).
+static INTEL_GPU_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/drivers/x86_64-unknown-none/release/intel-gpu"));
+
+/// Intel display driver: only with the boot word `intelgpu` and an Intel display device
+/// (never in VMs, never in safe mode).
+fn intel_gpu_args() -> Option<Vec<String>> {
+    crate::arch::igfx::args()
+}
+
+/// Intel display driver: its MMIO window (registers and global GTT).
+fn intel_gpu_grants() -> Vec<(u64, u64)> {
+    crate::arch::igfx::grants()
+}
+// wave14 GI end
 
 /// Operational state of a supervised service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -971,6 +987,10 @@ pub fn supervisor_init() {
         sup.services.push(ServiceDescriptor::new("gpu_driver", crate::ipc::protocol::ENDPOINT_GPU_DEV, GPU_DRIVER_ELF, gpu_args, gpu_grants));
         service::allow_client(crate::ipc::protocol::ENDPOINT_GPU_DEV, crate::ipc::protocol::ENDPOINT_DISPLAY_DEV);
         // wave14 GV end
+        // wave14 GI begin: the Intel display driver (same endpoint; only one of the two has a
+        // device), also before the display service
+        sup.services.push(ServiceDescriptor::new("intel_gpu", crate::ipc::protocol::ENDPOINT_GPU_DEV, INTEL_GPU_ELF, intel_gpu_args, intel_gpu_grants));
+        // wave14 GI end
         // wave8 GD begin: the display service: its going away shows the console at once and
         // fails its objects (the desktop session ends; SDDM comes back after the restart)
         sup.services.push(

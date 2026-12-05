@@ -493,6 +493,21 @@ pub mod arch {
         }
     }
     // wave14 GV end
+    // wave14 GI begin
+    /// The Intel display's kernel part: the pure code; *stub* no Intel display (the driver
+    /// never starts).
+    pub mod igfx {
+        #[path = "../../../../../src/arch/igfx.rs"]
+        mod real;
+        pub use real::*;
+        pub fn args() -> Option<alloc::vec::Vec<alloc::string::String>> {
+            None
+        }
+        pub fn grants() -> alloc::vec::Vec<(u64, u64)> {
+            alloc::vec::Vec::new()
+        }
+    }
+    // wave14 GI end
     #[path = "../../../../src/arch/vdso.rs"]
     pub mod vdso;
     /// *stub* PCI configuration space: the fake functions of `fake::PCI`.

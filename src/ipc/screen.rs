@@ -195,6 +195,7 @@ fn apply(ev: Event) -> u32 {
     if act.reclaim {
         // wave14 GV: a virtio-gpu shows its VGA side (the console) again once reset
         gpu_to_console();
+        igfx_to_console(); // wave14 GI: the firmware's planes (Intel display)
         crate::video::console::reclaim_display();
     }
     if act.notify {
@@ -222,6 +223,22 @@ fn gpu_to_console() {
     crate::arch::virtio_gpu::reset();
 }
 // wave14 GV end
+
+// wave14 GI begin
+/// The console takes the screen back from a session drawn by the Intel display driver: as
+/// for the virtio-gpu, once a present the service started has ended (bounded: 100 ms), the
+/// firmware's planes are put back. Without the Intel driver: nothing.
+fn igfx_to_console() {
+    if !crate::arch::igfx::active() {
+        return;
+    }
+    let until = crate::arch::pit::now_ns() + 100_000_000;
+    while status_get(SCREEN_ST_COPYING) != 0 && crate::arch::pit::now_ns() < until {
+        core::hint::spin_loop();
+    }
+    crate::arch::igfx::to_console();
+}
+// wave14 GI end
 
 /// The `screend` task: carries out the hot keys' switches.
 fn screend_main() {
@@ -359,6 +376,7 @@ fn panic_stop() {
     }
     // wave14 GV: the panic shows on a virtio-gpu too (lock-free)
     crate::arch::virtio_gpu::reset();
+    crate::arch::igfx::to_console(); // wave14 GI: and on the Intel display
 }
 
 /// Whether the display service serves `/dev/dri/card0` this boot (it mapped the screen).

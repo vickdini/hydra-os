@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w14_i"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group I's host unit tests (wave 14): the Intel display probe (GMBUS, DP AUX, OpRegion, GTT) against a register model"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

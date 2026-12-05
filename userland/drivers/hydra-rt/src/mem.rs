@@ -127,6 +127,14 @@ impl Drop for MemObj {
     }
 }
 
+// wave14 GI begin
+/// Whether service `peer` holds DMA memory covering the physical range `[addr, addr + len)`
+/// (`LX_MEM_DMA_HELD`: the Intel display driver's check of the scanout addresses it is given).
+pub fn dma_held(peer: u32, addr: u64, len: u64) -> bool {
+    check(lx_mem(crate::protocol::LX_MEM_DMA_HELD, peer as u64, addr, len, 0)).is_ok()
+}
+// wave14 GI end
+
 /// Unmaps `len` bytes at `addr` (a range [`MemObj::map`] returned).
 pub fn unmap(addr: *mut u8, len: u64) -> Result<(), i64> {
     check(lx_mem(LX_MEM_UNMAP, addr as u64, len, 0, 0)).map(|_| ())

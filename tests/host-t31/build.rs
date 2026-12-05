@@ -27,6 +27,7 @@ const DRIVERS: &[&str] = &[
     // wave8 GS
     "sound-server",
     "virtio-gpu", // wave14 GV
+    "intel-gpu", // wave14 GI
 ];
 
 fn stand_in() -> Vec<u8> {

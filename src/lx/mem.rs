@@ -52,6 +52,7 @@ const EMFILE: i64 = -24;
 const ENODEV: i64 = -19;
 const ENOSYS: i64 = -38;
 const EACCES: i64 = -13;
+const ENOENT: i64 = -2; // wave14 GI
 
 /// Largest DMA object (as `SYS_DMA_ALLOC`).
 const DMA_MAX: u64 = 16 * 1024 * 1024;
@@ -351,6 +352,24 @@ pub fn map_current(obj: Arc<MemObject>, offset: u64, len: u64, prot: u32, fixed:
     Ok(a)
 }
 
+// wave14 GI begin
+/// [`crate::ipc::protocol::LX_MEM_DMA_HELD`]: 0 when service `peer`'s table holds a DMA
+/// object covering `[addr, addr + len)`, `-ENOENT` otherwise.
+fn dma_held(peer: u32, addr: u64, len: u64) -> i64 {
+    let Some(end) = addr.checked_add(len).filter(|_| len > 0) else { return EINVAL };
+    let held = tables(|t| {
+        t.iter().find(|x| x.endpoint == peer).is_some_and(|x| {
+            x.slots.iter().flatten().any(|e| e.dma && e.obj.phys_base().is_some_and(|b| addr >= b && end <= b + e.obj.pages() * PAGE_SIZE))
+        })
+    });
+    if held {
+        0
+    } else {
+        ENOENT
+    }
+}
+// wave14 GI end
+
 /// `SYS_LX_MEM(op, a, b, c, d)` (native 64): a service's operations on memory objects (the
 /// `LX_MEM_*` constants in `ipc/protocol.rs`). Only registered services may call it.
 pub fn sys_mem(op: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
@@ -427,6 +446,9 @@ pub fn sys_mem(op: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             Some(svc) => kept_keys(svc, a, b, c),
             None => EPERM,
         },
+        // wave14 GI: whether a peer holds DMA memory at a physical range (intel_gpu checks
+        // display-server's scanout addresses; it has no IOMMU domain)
+        crate::ipc::protocol::LX_MEM_DMA_HELD => dma_held(a as u32, b, c),
         // wave9 GM: frees an anonymous object's pages past a size (tmpfs truncation)
         crate::ipc::protocol::LX_MEM_TRUNC => match entry(ep, a as u32) {
             Some(e) if !e.dma => e.obj.truncate(b).map_or_else(|e| e, |()| 0),

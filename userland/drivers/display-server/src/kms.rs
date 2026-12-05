@@ -112,6 +112,46 @@ pub trait BoMem: Send + Sync {
     }
 }
 
+// wave14 GI begin
+/// Time spent flushing pictures out of the CPU's caches, and how many (the Intel display;
+/// `main.rs` prints them with the minute's statistics and resets them).
+pub static FLUSH_NS: AtomicU64 = AtomicU64::new(0);
+pub static FLUSH_N: AtomicU64 = AtomicU64::new(0);
+
+/// The byte ranges (offset, length) of rectangle `r` (`x0, y0, x1, y1`, clipped to `w` x
+/// `h`) of a picture at `offset` with `pitch` bytes per row, inside a buffer of `size`
+/// bytes. Pure (the host tests).
+pub fn rect_rows(size: u64, offset: u64, pitch: u32, w: u32, h: u32, r: (u32, u32, u32, u32)) -> impl Iterator<Item = (u64, u64)> {
+    let (x0, x1) = (r.0.min(w), r.2.min(w));
+    let (y0, y1) = (r.1.min(h), r.3.min(h));
+    let span = if x1 > x0 { (x1 - x0) as u64 * 4 } else { 0 };
+    (y0..y1).filter_map(move |y| {
+        let o = offset + y as u64 * pitch as u64 + x0 as u64 * 4;
+        (span > 0 && o + span <= size).then_some((o, span))
+    })
+}
+
+/// Flushes rectangle `r` of the picture in the buffer at `base` from the CPU's caches to
+/// memory (`clflush` per 64-byte line, then a fence), for a device that does not snoop.
+pub fn flush_rect(base: *mut u8, size: u64, offset: u64, pitch: u32, w: u32, h: u32, r: (u32, u32, u32, u32)) {
+    if base.is_null() {
+        return;
+    }
+    for (o, len) in rect_rows(size, offset, pitch, w, h, r) {
+        let start = (base as u64 + o) & !63;
+        let end = base as u64 + o + len;
+        let mut a = start;
+        while a < end {
+            // SAFETY: inside the buffer's mapping (rows bounded by its size above)
+            unsafe { core::arch::x86_64::_mm_clflush(a as *const u8) };
+            a += 64;
+        }
+    }
+    // SAFETY: a fence, no memory access
+    unsafe { core::arch::x86_64::_mm_mfence() };
+}
+// wave14 GI end
+
 // wave14 GV begin
 /// A graphics device that shows host resources (`main.rs`: the virtio-gpu driver through
 /// `MSG_GPU_*`; the host tests: a fake). Resource ids are this layer's; after a reset of the
@@ -132,6 +172,13 @@ pub trait Gpu: Send {
     fn cursor(&mut self, res: u32, x: i32, y: i32, hot: (u32, u32), changed: bool) -> Result<(), i64>;
     /// The device's generation as of the last answer.
     fn gen(&self) -> u64;
+    // wave14 GI begin
+    /// The device does not see the CPU's caches (`GPU_F_CPU_FLUSH`): the damaged part of a
+    /// picture and a new cursor image are flushed ([`flush_rect`]) before they are shown.
+    fn cpu_flush(&self) -> bool {
+        false
+    }
+    // wave14 GI end
     /// 3D (virgl): runs control command `cmd` (built with the driver's `cmd.rs`), the
     /// answer of `resp_len` bytes back.
     fn cmd3d(&mut self, _cmd: &[u8], _resp_len: usize) -> Result<Vec<u8>, i64> {
@@ -674,6 +721,18 @@ impl Kms {
     fn gpu_present_once(&mut self, d: (u32, u32, u32, u32)) -> Result<(), i64> {
         let (xy, wh) = (self.crtc_xy, (self.width, self.height));
         let res = self.scanout.as_ref().map_or(0, |f| f.res);
+        // wave14 GI begin: the damaged part out of the CPU's caches (the Intel display)
+        if res != 0 && self.gpu.as_ref().is_some_and(|g| g.cpu_flush()) {
+            if let Some(fb) = self.scanout.as_ref() {
+                let t0 = self.screen.now_ns();
+                let r = (xy.0.saturating_add(d.0), xy.1.saturating_add(d.1), xy.0.saturating_add(d.2), xy.1.saturating_add(d.3));
+                flush_rect(fb.bo.mem.ptr(), fb.bo.size, fb.offset as u64, fb.pitch, fb.width, fb.height, r);
+                let dt = self.screen.now_ns().saturating_sub(t0);
+                FLUSH_NS.fetch_add(dt, Ordering::Relaxed);
+                FLUSH_N.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        // wave14 GI end
         let g = self.gpu.as_mut().ok_or(EINVAL)?;
         g.present(res, xy, wh, d)
     }
@@ -887,6 +946,11 @@ impl Kms {
             changed = true;
         }
         let res = self.cursor_res.as_ref().map_or(0, |(r, _)| *r);
+        // wave14 GI: a new image out of the CPU's caches (the Intel display)
+        if changed && self.gpu.as_ref().is_some_and(|g| g.cpu_flush()) {
+            let (p, sz) = self.cursor_res.as_ref().map_or((core::ptr::null_mut(), 0), |(_, b)| (b.mem.ptr(), b.size));
+            flush_rect(p, sz, 0, CURSOR_SIZE * 4, CURSOR_SIZE, CURSOR_SIZE, (0, 0, CURSOR_SIZE, CURSOR_SIZE));
+        }
         let g = self.gpu.as_mut().ok_or(EINVAL)?;
         g.cursor(res, x, y, hot, changed)
     }
