@@ -425,7 +425,9 @@ impl Drv {
 
     /// A mode set to the mode of size `w` x `h`, showing `r`.
     fn set_size(&mut self, w: u32, h: u32, r: &Res) -> Result<(), i64> {
-        let Some(m) = self.modes.iter().find(|m| m.hdisplay as u32 == w && m.vdisplay as u32 == h).copied() else {
+        // display-server asks by size only: of the monitor's modes of that size, the one
+        // nearest 60 Hz (an EDID often lists 50 Hz TV timings too)
+        let Some(m) = self.modes.iter().filter(|m| m.hdisplay as u32 == w && m.vdisplay as u32 == h).min_by_key(|m| m.refresh_mhz().abs_diff(60_000)).copied() else {
             println!("[intel-gpu] no {}x{} mode on this monitor", w, h);
             return Err(EINVAL);
         };
