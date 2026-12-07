@@ -27,6 +27,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::native::{self as dcore, Screen, Src};
+// wave14 GR: the i915 render node (a child: it uses the layer's buffers and files)
+#[path = "i915.rs"]
+pub mod i915;
 use crate::vcmd;
 use crate::proto::{SCREEN_HIDDEN, SCREEN_SHOWN};
 
@@ -262,6 +265,10 @@ pub trait Env {
     fn dmabuf_slot(&self, fd: u32) -> Result<u32, i64>;
     /// Whether the caller holds `CAP_SYS_ADMIN` (Linux's test for `SET_MASTER`).
     fn privileged(&self) -> bool;
+    /// wave14 GR: the monotonic clock (syncobj waits have absolute timeouts).
+    fn now_ns(&self) -> u64 {
+        0
+    }
 }
 
 /// One dumb buffer.
@@ -487,6 +494,8 @@ pub struct Kms {
     capsets: Vec<(u32, u32, u32)>,
     ctx3d: BTreeSet<u32>,
     // wave14 GV end
+    /// wave14 GR: the i915 render node (the Intel render engine), when offered.
+    i915: Option<i915::I915>,
 }
 
 pub fn get32(b: &[u8], off: usize) -> u32 {
@@ -608,6 +617,7 @@ impl Kms {
             render: BTreeSet::new(),
             capsets: Vec::new(),
             ctx3d: BTreeSet::new(),
+            i915: None,
         }
     }
 
@@ -1004,6 +1014,10 @@ impl Kms {
     pub fn close(&mut self, id: u32) {
         if self.files.remove(&id).is_none() {
             return;
+        }
+        // wave14 GR: its i915 contexts, address space and bindings go
+        if let Some(i) = self.i915.as_mut() {
+            i.close(id);
         }
         // wave14 GV: its 3D context goes (its resources with their buffers)
         self.render.remove(&id);
@@ -1548,10 +1562,29 @@ impl Kms {
     fn handle(&mut self, env: &dyn Env, id: u32, nr: u64, b: &mut [u8]) -> Result<i64, i64> {
         // wave14 GV: the render node: the calls Linux allows there (DRM_RENDER_ALLOW)
         let render = self.render.contains(&id);
-        if render && !matches!(nr, 0x00 | 0x09 | 0x0c | 0x2d | 0x2e | 0x41..=0x4B) {
+        // wave14 GR: with the Intel render engine the render node speaks i915
+        let i915 = render && self.i915.is_some();
+        if render && !matches!(nr, 0x00 | 0x09 | 0x0c | 0x2d | 0x2e | 0x41..=0x4B) && !(i915 && matches!(nr, 0x40..=0x7F | 0xBF..=0xCF)) {
             return Err(EACCES);
         }
         match nr {
+            // wave14 GR begin
+            0x40..=0x7F if i915 => self.i915_ioctl(env, id, nr, b),
+            0xBF..=0xCF if i915 => self.i915_syncobj(env, id, nr, b),
+            0x00 if i915 => {
+                put32(b, 0, 1);
+                put32(b, 4, 6);
+                put32(b, 8, 0);
+                put_string(env, b, 16, "i915")?;
+                put_string(env, b, 32, "20201103")?;
+                put_string(env, b, 48, "Intel Graphics")?;
+                Ok(0)
+            }
+            0x0c if i915 && get64(b, 0) == 0x13 => {
+                put64(b, 8, 1); // SYNCOBJ
+                Ok(0)
+            }
+            // wave14 GR end
             // wave14 GV: virtio-gpu's 3D calls (DRM_IOCTL_VIRTGPU_*), on the render node only
             // (card0 stays the plain KMS device the desktop knows)
             0x41..=0x4B if render => self.virgl_ioctl(env, id, nr, b),
@@ -1597,7 +1630,12 @@ impl Kms {
             0x09 => {
                 // GEM_CLOSE
                 let h = get32(b, 0);
-                self.file(id)?.handles.remove(&h).map(|_| 0).ok_or(EINVAL)
+                let r = self.file(id)?.handles.remove(&h).map(|_| 0).ok_or(EINVAL);
+                // wave14 GR: its GPU address goes when no handle of the file names it
+                if let (Some(i), Some(f)) = (self.i915.as_mut(), self.files.get(&id)) {
+                    i.unbind_unused(id, &f.handles);
+                }
+                r
             }
             0x0c => {
                 // GET_CAP

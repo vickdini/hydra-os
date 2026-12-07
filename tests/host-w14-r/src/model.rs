@@ -28,7 +28,13 @@ pub struct Gpu {
     pub bad_commands: Vec<u32>,
     pub ggtt_writes_nonpriv: u32,
     pub dma_live: usize,
+    /// Memory outside the model (the DRM layer's buffers in the end-to-end tests): device
+    /// address, host pointer, bytes.
+    pub ext: Vec<(u64, *mut u8, u64)>,
 }
+
+// SAFETY: the tests use the model from one thread at a time (behind a mutex)
+unsafe impl Send for Gpu {}
 
 const MASKED: [u32; 4] = [FORCEWAKE_MT, RCS_BASE + RING_MI_MODE, RCS_BASE + RING_GFX_MODE, INSTPM];
 
@@ -49,6 +55,7 @@ impl Gpu {
             bad_commands: Vec::new(),
             ggtt_writes_nonpriv: 0,
             dma_live: 0,
+            ext: Vec::new(),
         }
     }
 
@@ -57,10 +64,17 @@ impl Gpu {
     }
 
     pub fn rd(&self, dev: u64) -> u32 {
+        if let Some(&(d, p, _)) = self.ext.iter().find(|(d, _, l)| dev >= *d && dev + 4 <= d + l) {
+            return unsafe { core::ptr::read_unaligned(p.add((dev - d) as usize) as *const u32) };
+        }
         self.mem.get(&(dev >> 12)).map(|p| p[((dev & 0xFFF) / 4) as usize]).unwrap_or(0)
     }
 
     pub fn wr(&mut self, dev: u64, v: u32) {
+        if let Some(&(d, p, _)) = self.ext.iter().find(|(d, _, l)| dev >= *d && dev + 4 <= d + l) {
+            unsafe { core::ptr::write_unaligned(p.add((dev - d) as usize) as *mut u32, v) };
+            return;
+        }
         if let Some(p) = self.mem.get_mut(&(dev >> 12)) {
             p[((dev & 0xFFF) / 4) as usize] = v;
         }

@@ -236,6 +236,11 @@ impl Env for CxEnv<'_> {
         self.cx.has_cap(21) // CAP_SYS_ADMIN
     }
 
+    // wave14 GR: syncobj waits' absolute timeouts
+    fn now_ns(&self) -> u64 {
+        now_ns()
+    }
+
     fn dmabuf_slot(&self, fd: u32) -> Result<u32, i64> {
         let r = sys::lx_obj(LX_OBJ_FD, self.cx.id, fd as u64, 0).map_err(|e| if e == EINVAL { EINVAL } else { EBADF })?;
         if (r >> 32) as u32 & 0x3FFF_FFFF != LX_OBJ_KIND_DMABUF {
@@ -287,6 +292,11 @@ fn main(args: &[&str]) {
         println!("[display] virtio-gpu: {} modes (preferred {}x{}), EDID {} bytes", modes.len(), modes[0].0, modes[0].1, edid.len());
         kms.set_gpu(Box::new(dev), modes, edid);
         GPU.store(true, Ordering::Release);
+        // wave14 GR: the Intel render engine: the render node speaks i915 (Mesa's crocus)
+        if let Some((dev, id, rev)) = gpu::i915() {
+            kms.set_i915(Box::new(dev), id, rev);
+            println!("[display] i915: render engine of {:04x} rev {:#x}: /dev/dri/renderD128", id, rev);
+        }
         // 3D: the render node (Mesa's virgl)
         if capsets > 0 {
             kms.set_virgl(capsets);
@@ -540,7 +550,7 @@ fn serve(c: &LxCall, page: *mut u8) -> Answer {
 /// render node, when the GPU renders 3D).
 fn open_file(cx: &Cx) -> i64 {
     let minor = (cx.c.dev & 0xFF) | ((cx.c.dev >> 12) & 0xFFF00);
-    let render = minor == 128 && KMS.lock().as_ref().is_some_and(|k| k.virgl());
+    let render = minor == 128 && KMS.lock().as_ref().is_some_and(|k| k.virgl() || k.i915()); // wave14 GR: or i915
     if minor != 0 && !render {
         return ENXIO;
     }

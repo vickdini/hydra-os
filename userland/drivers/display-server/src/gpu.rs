@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use hydra_rt::mem::MemObj;
 use hydra_rt::protocol::{
+    MSG_GPU_I915_CTX, MSG_GPU_I915_EXEC, MSG_GPU_I915_HWS, MSG_GPU_I915_MAP, MSG_GPU_I915_TIMESTAMP, MSG_GPU_I915_VM, MSG_GPU_I915_WAIT, // wave14 GR
     ENDPOINT_GPU_DEV, MSG_GPU_ALLOC, MSG_GPU_CMD, MSG_GPU_STAGING, MSG_GPU_CURSOR, MSG_GPU_EDID, MSG_GPU_INFO, MSG_GPU_MODE, MSG_GPU_PRESENT, MSG_GPU_REPLY, MSG_GPU_RES_CREATE, MSG_GPU_RES_DESTROY,
 };
 use hydra_rt::{sys, Message};
@@ -165,5 +166,97 @@ pub fn probe() -> Option<(Dev, Vec<(u32, u32)>, Vec<u8>, u32)> {
     }
     let capsets = if flags & hydra_rt::protocol::GPU_F_VIRGL != 0 { (flags >> 16 & 0xFF) as u32 } else { 0 };
     let cpu_flush = flags & hydra_rt::protocol::GPU_F_CPU_FLUSH != 0; // wave14 GI
+    INFO_FLAGS.store(flags, Ordering::Release); // wave14 GR
     Some((Dev { staging: None, cpu_flush }, modes, edid, capsets))
 }
+
+// wave14 GR begin: the Intel render engine under the i915 render node
+/// The driver's INFO flags at the probe.
+static INFO_FLAGS: AtomicU64 = AtomicU64::new(0);
+
+/// The Intel driver's render engine (`GPU_F_I915`): the device, its PCI id and revision.
+pub fn i915() -> Option<(I915Dev, u16, u8)> {
+    let flags = INFO_FLAGS.load(Ordering::Acquire);
+    if flags & hydra_rt::protocol::GPU_F_I915 == 0 {
+        return None;
+    }
+    let mut d = I915Dev { staging: None, hws: None };
+    d.attach().ok()?;
+    Some((d, (flags >> 32) as u16, (flags >> 48) as u8))
+}
+
+/// The render engine through `MSG_GPU_I915_*`: batches through the staging memory, the
+/// finished sequence number read from the shared status page.
+pub struct I915Dev {
+    staging: Option<(MemObj, *mut u8)>,
+    hws: Option<(MemObj, *const u32)>,
+}
+
+// SAFETY: the mappings are used under the DRM layer's lock only
+unsafe impl Send for I915Dev {}
+
+impl I915Dev {
+    /// The staging memory and the status page (again after a restart of the driver).
+    fn attach(&mut self) -> Result<(), i64> {
+        let [h, _] = call(MSG_GPU_STAGING, [0; 4])?;
+        let obj = MemObj::from_raw(h as u32);
+        let p = obj.map(0, STAGING as u64, hydra_rt::mem::PROT_RW)?;
+        self.staging = Some((obj, p));
+        let [h, off] = call(MSG_GPU_I915_HWS, [0; 4])?;
+        let obj = MemObj::from_raw(h as u32);
+        let p = obj.map(0, 4096, hydra_rt::mem::PROT_READ)?;
+        // SAFETY: inside the page
+        self.hws = Some((obj, unsafe { p.add(off as usize & 0xFFC) } as *const u32));
+        Ok(())
+    }
+}
+
+impl kms::i915::I915Hw for I915Dev {
+    fn vm_new(&mut self) -> Result<u32, i64> {
+        call(MSG_GPU_I915_VM, [0, 0, 0, 0]).map(|[v, _]| v as u32)
+    }
+    fn vm_free(&mut self, vm: u32) -> Result<(), i64> {
+        call(MSG_GPU_I915_VM, [1, vm as u64, 0, 0]).map(|_| ())
+    }
+    fn ctx_new(&mut self, vm: u32) -> Result<u32, i64> {
+        call(MSG_GPU_I915_CTX, [0, vm as u64, 0, 0]).map(|[c, _]| c as u32)
+    }
+    fn ctx_free(&mut self, ctx: u32) -> Result<(), i64> {
+        call(MSG_GPU_I915_CTX, [1, ctx as u64, 0, 0]).map(|_| ())
+    }
+    fn ctx_resets(&mut self, ctx: u32) -> Result<(u32, u32), i64> {
+        call(MSG_GPU_I915_CTX, [2, ctx as u64, 0, 0]).map(|[g, i]| (g as u32, i as u32))
+    }
+    fn map(&mut self, vm: u32, va: u64, dev: u64, len: u64, cached: bool) -> Result<(), i64> {
+        call(MSG_GPU_I915_MAP, [vm as u64 | (cached as u64) << 32, va, dev, len]).map(|_| ())
+    }
+    fn unmap(&mut self, vm: u32, va: u64) -> Result<(), i64> {
+        call(MSG_GPU_I915_MAP, [vm as u64 | 2 << 32, va, 0, 0]).map(|_| ())
+    }
+    fn exec(&mut self, ctx: u32, batch: &[u32]) -> Result<u32, i64> {
+        if batch.len() * 4 > STAGING {
+            return Err(EINVAL);
+        }
+        if self.staging.is_none() {
+            self.attach()?;
+        }
+        let (_, p) = self.staging.as_ref().unwrap();
+        // SAFETY: inside our mapping of the staging memory
+        unsafe { core::ptr::copy_nonoverlapping(batch.as_ptr(), *p as *mut u32, batch.len()) };
+        call(MSG_GPU_I915_EXEC, [ctx as u64, batch.len() as u64, 0, 0]).map(|[s, _]| s as u32)
+    }
+    fn completed(&self) -> u32 {
+        match self.hws {
+            // SAFETY: inside the shared status page
+            Some((_, p)) => unsafe { core::ptr::read_volatile(p) },
+            None => 0,
+        }
+    }
+    fn wait(&mut self, seqno: u32, ms: u64) -> Result<(), i64> {
+        call(MSG_GPU_I915_WAIT, [seqno as u64, ms, 0, 0]).map(|_| ())
+    }
+    fn timestamp(&mut self) -> Result<u64, i64> {
+        call(MSG_GPU_I915_TIMESTAMP, [0; 4]).map(|[t, _]| t)
+    }
+}
+// wave14 GR end

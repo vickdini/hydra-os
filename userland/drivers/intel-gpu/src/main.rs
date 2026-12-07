@@ -79,6 +79,8 @@ use hydra_rt::protocol::{
     ENDPOINT_DISPLAY_DEV, ENDPOINT_GPU_DEV, GPU_F_CPU_FLUSH, GPU_F_EDID, MSG_GPU_ALLOC, MSG_GPU_CURSOR, MSG_GPU_EDID, MSG_GPU_INFO, MSG_GPU_MODE, MSG_GPU_PRESENT, MSG_GPU_REPLY, MSG_GPU_RESET, MSG_GPU_RES_CREATE,
     MSG_GPU_RES_DESTROY, MSG_SUPERVISOR_PING, MSG_SUPERVISOR_PONG,
 };
+// wave14 GR
+use hydra_rt::protocol::{GPU_F_I915, MSG_GPU_I915_CTX, MSG_GPU_I915_EXEC, MSG_GPU_I915_HWS, MSG_GPU_I915_MAP, MSG_GPU_I915_TIMESTAMP, MSG_GPU_I915_VM, MSG_GPU_I915_WAIT, MSG_GPU_STAGING};
 use hydra_rt::{println, sys, Message};
 
 use edid::Mode;
@@ -264,6 +266,15 @@ struct Drv {
     last_report: u64,
     /// wave14 GR: the render engine (boot word `intelrender`).
     engine: Option<engine::Engine>,
+    /// wave14 GR: the staging memory shared with display-server (batches come through it).
+    staging: Option<(MemObj, *mut u8)>,
+    /// wave14 GR: batch shadows in flight (address space, address, memory, sequence number)
+    /// and each space's shadow addresses.
+    shadows: Vec<(u32, u64, u64, u32, u64)>,
+    shadow_space: BTreeMap<u32, gtt::Space>,
+    /// wave14 GR: the PCI device id and revision (for Mesa, through display-server).
+    pci_id: u16,
+    pci_rev: u8,
 }
 
 /// The AUX channel of DDI port `port` (A in the CPU, B-D in the PCH).
@@ -904,7 +915,19 @@ fn main(args: &[&str]) {
         stats: Stats::default(),
         last_report: 0,
         engine: None,
+        staging: None,
+        shadows: Vec::new(),
+        shadow_space: BTreeMap::new(),
+        pci_id: 0,
+        pci_rev: 0,
     };
+    if let Some(v) = arg(args, "pciid") {
+        let f: Vec<u64> = v.split(':').filter_map(num).collect();
+        if f.len() == 2 {
+            d.pci_id = f[0] as u16;
+            d.pci_rev = f[1] as u8;
+        }
+    }
     d.dpcd_for(fw.port, fw.kind);
     let lcpll = d.lcpll();
     d.aux = if fw.kind == Kind::Dp { aux_of(fw.port, lcpll) } else { None };
@@ -997,6 +1020,178 @@ fn main(args: &[&str]) {
 }
 
 // wave14 GR begin
+/// The staging memory (1 MiB, shared with display-server): `[handle there, device address]`.
+const STAGING: u64 = 1 << 20;
+/// Batch shadows live in the top 64 MiB of every address space; display-server's buffers below.
+const SHADOW_BASE: u64 = render::VM_SIZE - (64 << 20);
+const ETIME: i64 = -62;
+const EACCES: i64 = -13;
+
+fn staging(d: &mut Drv) -> Result<[u64; 2], i64> {
+    if d.engine.is_none() {
+        return Err(EINVAL);
+    }
+    if d.staging.is_none() {
+        let (obj, _dev) = MemObj::dma(STAGING)?;
+        let p = obj.map(0, STAGING, hydra_rt::mem::PROT_RW)?;
+        d.staging = Some((obj, p));
+    }
+    let (obj, _) = d.staging.as_ref().unwrap();
+    Ok([obj.share(ENDPOINT_DISPLAY_DEV)? as u64, 0])
+}
+
+/// A new display-server: every address space, context and shadow of the old one goes, and
+/// the engine starts afresh (also when the kernel stopped it).
+fn render_new_client(d: &mut Drv) {
+    let Some(e) = d.engine.as_mut() else { return };
+    for (_, _, dev, _, _) in d.shadows.drain(..) {
+        engine::Plat::dma_free(&mut d.hw, dev);
+    }
+    d.shadow_space.clear();
+    if let Err(x) = e.forget_all(&mut d.hw) {
+        println!("[intel-gpu] render: restarting the engine for a new display-server failed: {:?}", x);
+    }
+}
+
+fn eng_err(e: engine::Err) -> i64 {
+    match e {
+        engine::Err::NoMemory => -12,
+        engine::Err::NoSpace => ENOSPC,
+        engine::Err::NotFound => ENOENT,
+        engine::Err::Banned => EIO,
+        engine::Err::Refused(_) => EACCES,
+        engine::Err::Timeout => ETIME,
+        engine::Err::Invalid => EINVAL,
+        engine::Err::Hardware(_) => EIO,
+    }
+}
+
+/// Frees the shadows whose batches finished.
+fn reap_shadows(d: &mut Drv) {
+    let Some(e) = d.engine.as_mut() else { return };
+    let mut i = 0;
+    while i < d.shadows.len() {
+        let (vm, va, dev, s, bytes) = d.shadows[i];
+        if e.done(&mut d.hw, s) {
+            let _ = e.unmap(&mut d.hw, vm, va);
+            engine::Plat::dma_free(&mut d.hw, dev);
+            if let Some(sp) = d.shadow_space.get_mut(&vm) {
+                sp.free(va, bytes);
+            }
+            d.shadows.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// The `MSG_GPU_I915_*` calls (display-server's i915 render node).
+fn i915_call(d: &mut Drv, label: u32, a: [u64; 4]) -> Result<[u64; 2], i64> {
+    if d.engine.is_none() {
+        return Err(EINVAL);
+    }
+    reap_shadows(d);
+    let e = d.engine.as_mut().unwrap();
+    let hw = &mut d.hw;
+    match label {
+        MSG_GPU_I915_VM => match a[0] {
+            0 => e.vm_new(hw).map(|v| [v as u64, 0]).map_err(eng_err),
+            _ => {
+                let vm = a[1] as u32;
+                // its shadows first (the space is idle when it goes)
+                e.idle(hw, 2000);
+                let mut keep = Vec::new();
+                for sh in d.shadows.drain(..) {
+                    if sh.0 == vm {
+                        let _ = e.unmap(hw, vm, sh.1);
+                        engine::Plat::dma_free(hw, sh.2);
+                    } else {
+                        keep.push(sh);
+                    }
+                }
+                d.shadows = keep;
+                d.shadow_space.remove(&vm);
+                e.vm_free(hw, vm).map(|()| [0, 0]).map_err(eng_err)
+            }
+        },
+        MSG_GPU_I915_CTX => match a[0] {
+            0 => e.ctx_new(hw, a[1] as u32).map(|c| [c as u64, 0]).map_err(eng_err),
+            1 => e.ctx_free(hw, a[1] as u32).map(|()| [0, 0]).map_err(eng_err),
+            _ => e.ctx_resets(a[1] as u32).map(|(g, i)| [g as u64, i as u64]).ok_or(ENOENT),
+        },
+        MSG_GPU_I915_MAP => {
+            let (vm, flags) = (a[0] as u32, (a[0] >> 32) as u32);
+            let (va, dev, len) = (a[1], a[2], a[3]);
+            if flags & 2 != 0 {
+                return e.unmap(hw, vm, va).map(|()| [0, 0]).map_err(eng_err);
+            }
+            if len == 0 || va.checked_add(len).map_or(true, |end| end > SHADOW_BASE) {
+                return Err(EINVAL);
+            }
+            // The only guard on what the render engine reaches through this space: memory
+            // display-server holds as DMA objects (our ALLOC), asked of the kernel
+            if !hydra_rt::mem::dma_held(ENDPOINT_DISPLAY_DEV, dev, len) {
+                println!("[intel-gpu] render: map {:#x}+{:#x} is not DMA memory display-server holds: refused", dev, len);
+                return Err(EINVAL);
+            }
+            e.map(hw, vm, va, dev, len, flags & 1 != 0).map(|()| [0, 0]).map_err(eng_err)
+        }
+        MSG_GPU_I915_EXEC => {
+            let (ctx, n) = (a[0] as u32, a[1] as usize);
+            let Some((_, p)) = d.staging.as_ref() else { return Err(EINVAL) };
+            if n == 0 || n * 4 > STAGING as usize {
+                return Err(EINVAL);
+            }
+            let mut dw = alloc::vec![0u32; n];
+            // SAFETY: inside our mapping of the staging memory; copied before it is checked
+            unsafe { core::ptr::copy_nonoverlapping(*p as *const u32, dw.as_mut_ptr(), n) };
+            let vm = e.ctx_vm(ctx).ok_or(ENOENT)?;
+            let sp = d.shadow_space.entry(vm).or_insert_with(|| gtt::Space::new(SHADOW_BASE, render::VM_SIZE));
+            let bytes = (n as u64 * 4).div_ceil(4096) * 4096;
+            let va = sp.alloc(bytes, 4096).ok_or(ENOSPC)?;
+            let dev = match e.shadow_batch(hw, vm, va, &dw) {
+                Ok(dev) => dev,
+                Err(x) => {
+                    sp.free(va, bytes);
+                    if let engine::Err::Refused(r) = x {
+                        println!("[intel-gpu] render: batch refused: {:?}", r);
+                    }
+                    return Err(eng_err(x));
+                }
+            };
+            match e.submit(hw, ctx, va as u32) {
+                Ok(s) => {
+                    d.shadows.push((vm, va, dev, s, bytes));
+                    Ok([s as u64, 0])
+                }
+                Err(x) => {
+                    let _ = e.unmap(hw, vm, va);
+                    engine::Plat::dma_free(hw, dev);
+                    sp.free(va, bytes);
+                    Err(eng_err(x))
+                }
+            }
+        }
+        MSG_GPU_I915_WAIT => {
+            let r = e.wait(hw, a[0] as u32, a[1].min(60_000));
+            if let Some(h) = e.last_hang.take() {
+                println!("[intel-gpu] render: hang found and the engine reset: {}", h);
+            }
+            r.map(|()| [0, 0]).map_err(eng_err)
+        }
+        MSG_GPU_I915_HWS => {
+            let dev = e.hws_dev();
+            let obj = hw.dma.get(&dev).map(|(o, _, _)| o).ok_or(EIO)?;
+            Ok([obj.share(ENDPOINT_DISPLAY_DEV)? as u64, render::HWS_SEQNO as u64])
+        }
+        _ => {
+            let lo = engine::Plat::r32(hw, render::RCS_TIMESTAMP) as u64;
+            let hi = engine::Plat::r32(hw, render::RCS_TIMESTAMP + 4) as u64;
+            Ok([hi << 32 | lo, 0])
+        }
+    }
+}
+
 /// Brings the render engine up in a global-GTT range of its own (128 MiB: rings, status
 /// page, context images and the page directories of up to ~60 address spaces); `test`:
 /// the self tests (NUC run A). `None` (logged) when it does not come up: the display works on.
@@ -1030,7 +1225,13 @@ fn handle(d: &mut Drv, msg: &Message) -> Message {
     let gen = d.gen;
     let r: Result<[u64; 2], i64> = match msg.label as u32 {
         MSG_GPU_INFO => {
-            let flags = GPU_F_CPU_FLUSH | (!d.edid.is_empty()) as u64 * GPU_F_EDID | (d.modes.len().min(255) as u64) << 8;
+            let mut flags = GPU_F_CPU_FLUSH | (!d.edid.is_empty()) as u64 * GPU_F_EDID | (d.modes.len().min(255) as u64) << 8;
+            // wave14 GR: the render engine (a new display-server: what the old one's programs
+            // had goes; the kernel stopped the engine when it went)
+            if d.engine.is_some() {
+                render_new_client(d);
+                flags |= GPU_F_I915 | (d.pci_id as u64) << 32 | (d.pci_rev as u64) << 48;
+            }
             let m = d.modes[0];
             Ok([flags, (m.hdisplay as u64) << 32 | m.vdisplay as u64])
         }
@@ -1060,6 +1261,10 @@ fn handle(d: &mut Drv, msg: &Message) -> Message {
             d.reset();
             Ok([0, 0])
         }
+        // wave14 GR begin
+        MSG_GPU_STAGING => staging(d),
+        MSG_GPU_I915_VM | MSG_GPU_I915_CTX | MSG_GPU_I915_MAP | MSG_GPU_I915_EXEC | MSG_GPU_I915_WAIT | MSG_GPU_I915_HWS | MSG_GPU_I915_TIMESTAMP => i915_call(d, msg.label as u32, a),
+        // wave14 GR end
         _ => Err(EINVAL),
     };
     match r {

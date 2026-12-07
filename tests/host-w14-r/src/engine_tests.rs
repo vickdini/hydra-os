@@ -49,7 +49,7 @@ fn self_tests_pass_on_the_model() {
     assert!(o.lines.iter().any(|l| l.contains("ggtt: INFO") && l.contains("dropped by the hardware")));
     assert!(o.lines.iter().any(|l| l.contains("regs: INFO") && l.contains("SRM dropped")));
     assert!(g.bad_commands.is_empty(), "{:x?}", g.bad_commands);
-    assert_eq!(g.resets, 1);
+    assert_eq!(g.resets, 2, "one at bring-up, one for the hang");
     // everything the tests made is gone again (the park image stays)
     assert!(g.dma_live <= live + 1, "{} -> {}", live, g.dma_live);
     // the engine still runs batches

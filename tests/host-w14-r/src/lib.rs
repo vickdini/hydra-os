@@ -14,8 +14,28 @@ pub mod engine;
 #[path = "../../../userland/drivers/intel-gpu/src/selftest.rs"]
 pub mod selftest;
 
+// display-server's DRM layer with its i915 render node (`kms.rs` + `i915.rs`)
+pub mod ipc {
+    #[path = "../../../../src/ipc/protocol.rs"]
+    pub mod protocol;
+}
+/// display-server's view of the protocol.
+pub mod proto {
+    pub use crate::ipc::protocol::*;
+}
+#[path = "../../../userland/drivers/display-server/src/native.rs"]
+pub mod native;
+#[path = "../../../userland/drivers/display-server/src/kms.rs"]
+pub mod kms;
+#[path = "../../../userland/drivers/virtio-gpu/src/cmd.rs"]
+pub mod vcmd;
+#[path = "../../host-w8-d/src/fakes.rs"]
+pub mod fakes;
+
 #[cfg(test)]
 pub mod model;
+#[cfg(test)]
+mod i915_tests;
 #[cfg(test)]
 mod render_tests;
 #[cfg(test)]

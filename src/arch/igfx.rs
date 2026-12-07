@@ -253,6 +253,8 @@ mod machine {
         }
         MMIO.store(virt, Ordering::Release);
         let mut a = alloc::vec![alloc::format!("mmio={:#x}", mmio), String::from("dev=00:02.0")];
+        // wave14 GR: the device id and revision (Mesa picks crocus and its tables by them)
+        a.push(alloc::format!("pciid={:#x}:{:#x}", dev.device_id, pci::pci_read_u8(dev.bus, dev.device, dev.function, pci::PCI_REG_REVISION)));
         // The firmware's plane (what the console shows), for a restarted driver too: it finds
         // its predecessor's picture on the screen and keeps it until display-server's next
         // one (no flash of the console in between)
@@ -289,6 +291,13 @@ mod machine {
         Some(a)
     }
 
+    /// wave14 GR: whether the render node is offered this boot (the driver runs and the
+    /// word `intelrender` asks for the render engine): `/sys` and `/dev` records.
+    pub fn render_offered() -> bool {
+        let words = crate::arch::bootopts::words();
+        render_words(|w| words.has(w)).0 && wanted().is_some()
+    }
+
     /// The driver's grant: the whole MMIO window (4 MiB: registers and global GTT).
     pub fn grants() -> Vec<(u64, u64)> {
         match wanted() {
@@ -299,4 +308,4 @@ mod machine {
 }
 
 #[cfg(target_os = "uefi")]
-pub use machine::{args, grants, wanted};
+pub use machine::{args, grants, render_offered, wanted};

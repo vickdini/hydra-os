@@ -325,10 +325,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Unmaps the mapping at `va` in `vm` (its pages point at the scratch page again).
+    /// Unmaps the mapping at `va` in `vm` (its pages point at the scratch page again). The
+    /// caller made sure no unfinished batch uses it (its owner frees the memory after this).
     pub fn unmap<P: Plat>(&mut self, p: &mut P, vm: u32, va: u64) -> Result<(), Err> {
-        // (batches still using it finish first: the memory goes back to its owner after this)
-        self.idle(p, 2000);
         let scratch = pte(self.scratch_dev, true);
         let v = self.vms.get_mut(&vm).ok_or(Err::NotFound)?;
         let (_, bytes) = v.maps.remove(&va).ok_or(Err::NotFound)?;
@@ -604,6 +603,45 @@ impl Engine {
 
     pub fn test_ggtt_unmap<P: Plat>(&mut self, p: &mut P, g: u64) {
         self.ggtt_unmap(p, g, 4096);
+    }
+
+    /// Whether the ring runs (the kernel stops it when display-server goes: `igfx::render_stop`).
+    pub fn running<P: Plat>(&self, p: &mut P) -> bool {
+        p.r32(reg(RING_CTL)) & 1 != 0
+    }
+
+    /// Forgets every address space and context (a new display-server: the buffers the old
+    /// one's programs used are gone) and starts the engine afresh.
+    pub fn forget_all<P: Plat>(&mut self, p: &mut P) -> Result<(), Err> {
+        self.queue.clear();
+        let ctxs: Vec<u32> = self.ctxs.keys().copied().collect();
+        for id in ctxs {
+            if let Some(c) = self.ctxs.remove(&id) {
+                self.ggtt_unmap(p, c.image_g as u64, CTX_BYTES);
+                p.dma_free(c.image_dev);
+            }
+        }
+        let vms: Vec<u32> = self.vms.keys().copied().collect();
+        for id in vms {
+            if let Some(v) = self.vms.remove(&id) {
+                for i in 0..PD_ENTRIES {
+                    p.w32(GTT_REGS + (v.pd_first + i) * 4, 0);
+                }
+                self.space.free(v.pd_g, PD_ENTRIES as u64 * 4096);
+                for pt in v.pts.into_iter().flatten() {
+                    p.dma_free(pt);
+                }
+            }
+        }
+        p.w32(reg(RING_MI_MODE), masked_on(MI_MODE_STOP_RING));
+        p.w32(GDRST, GRDOM_RENDER);
+        let t0 = p.now_us();
+        while p.r32(GDRST) & GRDOM_RENDER != 0 && p.now_us() - t0 < 500_000 {
+            p.wait_irq(1);
+        }
+        self.hang.clear();
+        let _ = forcewake(p);
+        self.start(p)
     }
 
     // ---------------------------------------------------------- user batches

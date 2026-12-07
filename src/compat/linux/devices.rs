@@ -522,7 +522,7 @@ fn populate_tree(t: &mut Tree, s: &mut ZfsServer) -> Result<(), i64> {
     t.link(s, &alloc::format!("/dev/dri/by-path/pci-{}-card", v.slot), "../card0")?;
     // wave14 GV begin: the render node of a virtio-gpu that renders 3D (virgl; served by
     // display-server, which tells Mesa it is "virtio_gpu")
-    if crate::arch::virtio_gpu::has_virgl() {
+    if crate::arch::virtio_gpu::has_virgl() || crate::arch::igfx::render_offered() { // wave14 GR: or the Intel render engine (i915)
         let rn = alloc::format!("{}/drm/renderD128", pci);
         t.file(s, &alloc::format!("{}/uevent", rn), "MAJOR=226
 MINOR=128

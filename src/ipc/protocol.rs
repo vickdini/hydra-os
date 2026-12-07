@@ -3594,3 +3594,30 @@ pub const GPU_F_CPU_FLUSH: u64 = 4;
 /// (`-EINVAL` for an empty or wrapping range). Only the answer, no access.
 pub const LX_MEM_DMA_HELD: u64 = 11;
 // wave14 GI end
+// wave14 GR begin
+/// [`MSG_GPU_INFO`] flag (wave 14, Intel rendering): the driver runs the render engine for
+/// the i915 render node (`MSG_GPU_I915_*`); bits 32..47 of the flags carry the PCI device
+/// id, bits 48..55 the revision.
+pub const GPU_F_I915: u64 = 8;
+/// `[0, vm]`: a new address space, answer `[vm]`; `[1, vm]`: address space `vm` goes (its
+/// contexts first).
+pub const MSG_GPU_I915_VM: u32 = 0xB080;
+/// `[0, vm]`: a new hardware context in `vm`, answer `[ctx]`; `[1, ctx]`: it goes;
+/// `[2, ctx]`: its resets, answer `[hangs it caused, resets it saw]`.
+pub const MSG_GPU_I915_CTX: u32 = 0xB081;
+/// `[vm | flags << 32, va, dev, len]`: maps `len` bytes of DMA memory display-server holds
+/// at device address `dev` at `va` (flags bit 0: cached in the LLC); flags bit 1: unmaps
+/// the mapping at `va` instead (its batches must have finished).
+pub const MSG_GPU_I915_MAP: u32 = 0xB082;
+/// `[ctx, dwords]`: checks and runs the batch of `dwords` commands at the start of the
+/// staging memory ([`MSG_GPU_STAGING`]) in `ctx`, without privileges; answer `[seqno]`
+/// (`-EACCES`: refused by the checker, `-EIO`: the context is banned after a hang).
+pub const MSG_GPU_I915_EXEC: u32 = 0xB083;
+/// `[seqno, ms]`: waits up to `ms` for `seqno` (`-ETIME` when it is not done).
+pub const MSG_GPU_I915_WAIT: u32 = 0xB084;
+/// `[]`: the render engine's status page, shared read-only: answer `[handle, byte offset of
+/// the finished sequence number]`.
+pub const MSG_GPU_I915_HWS: u32 = 0xB085;
+/// `[]`: the render engine's timestamp register (64 bits), answer `[value]`.
+pub const MSG_GPU_I915_TIMESTAMP: u32 = 0xB086;
+// wave14 GR end
