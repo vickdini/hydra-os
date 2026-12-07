@@ -936,6 +936,9 @@ impl Spa {
             self.vdev.read(bp.block, &mut data)?;
         }
         if Fletcher4::compute(&data[..bp.lsize as usize]) != bp.checksum {
+            // wave14 GR begin: loud, with the block (run B's corruption was found only by chance)
+            crate::println!("[!!!] OpenZFS: CHECKSUM ERROR in pool block {} ({} bytes): the disk holds other data", bp.block, bp.lsize);
+            // wave14 GR end
             return Err("ZFS Checksum verification failed (silent data corruption detected)");
         }
         self.cache.put(bp.block, &data);

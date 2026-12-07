@@ -20,6 +20,8 @@ struct Shared {
     /// The driver's run (a restart: a new engine, a new number); `down`: no driver answers.
     inst: u64,
     down: bool,
+    /// Waits give up at once (a hang the driver has not reset within the caller's wait).
+    slow_reset: bool,
 }
 
 struct ModelHw(Arc<Mutex<Shared>>);
@@ -87,6 +89,9 @@ impl I915Hw for ModelHw {
     }
     fn wait(&mut self, seqno: u32, ms: u64) -> Result<(), i64> {
         let s = &mut *self.0.lock().unwrap();
+        if s.slow_reset {
+            return Err(-62);
+        }
         s.e.wait(&mut s.g, seqno, ms).map_err(err)
     }
     fn timestamp(&mut self) -> Result<u64, i64> {
@@ -154,7 +159,7 @@ fn ioc(size: usize, nr: u64) -> u64 {
 fn setup() -> (Kms, TEnv, Arc<Mutex<Shared>>) {
     let mut g = Gpu::new();
     let e = Engine::new(&mut g, Space::new(512 << 20, 640 << 20)).unwrap();
-    let hw = Arc::new(Mutex::new(Shared { e, g, inst: 1, down: false }));
+    let hw = Arc::new(Mutex::new(Shared { e, g, inst: 1, down: false, slow_reset: false }));
     let (screen, _view) = crate::fakes::FakeScreen::new(64, 32, false);
     let mut k = Kms::new(screen, String::from("0000:00:02.0"), 60_000);
     k.set_i915(Box::new(ModelHw(hw.clone())), 0x0A26, 9);
@@ -669,4 +674,43 @@ fn crocus_goes_on_after_the_driver_restarts() {
     k.close(7);
     k.close(8);
     assert!(hw.lock().unwrap().g.bad_commands.is_empty());
+}
+
+#[test]
+fn a_file_closed_on_a_hung_batch_keeps_its_pages_until_the_reset() {
+    // the lead's question after run B: a client dying mid-batch must not give pages back to
+    // the allocator while the GPU may still write them through its space
+    let (mut k, env, hw) = setup();
+    let batch = create(&mut k, &env, 4096);
+    let data = create(&mut k, &env, 4096);
+    put_dwords(ptr(&k, batch), &[MI_STORE_DWORD_IMM, 0, 0, 0x1234, MI_BATCH_BUFFER_END, 0]);
+    let (r, o) = exec(&mut k, &env, 0, &[(batch, vec![reloc(1, 0, 8, 0)]), (data, vec![])], &[], 24);
+    assert_eq!(r, 0);
+    let va = g64(&o, 56 + 48);
+    {
+        let s = &mut *hw.lock().unwrap();
+        s.g.w32(RCS_BASE + RING_MI_MODE, masked_on(MI_MODE_STOP_RING));
+    }
+    assert_eq!(exec(&mut k, &env, 0, &[(batch, vec![reloc(1, 0, 8, 0)]), (data, vec![])], &[], 24).0, 0);
+    let mem = k.files.get(&7).unwrap().handles.get(&data).unwrap().clone();
+    let weak = Arc::downgrade(&mem);
+    drop(mem);
+    // the hang is not reset within the close's 5 s wait (the driver's detector needs up to
+    // 6 s for a batch that moves but never ends)
+    hw.lock().unwrap().slow_reset = true;
+    k.close(7);
+    assert_eq!(k.i915_closing(), 1, "the file waits for its batch");
+    assert!(weak.upgrade().is_some(), "its buffer is not freed");
+    assert_ne!(pte_of(&hw, va) & 1, 0, "and still mapped");
+    // the reset ends the batch: the next call lets it all go
+    {
+        let s = &mut *hw.lock().unwrap();
+        s.slow_reset = false;
+        let seq = s.e.last_seqno();
+        let _ = s.e.wait(&mut s.g, seq, 10_000);
+    }
+    k.open_render(8);
+    k.close(8);
+    assert_eq!(k.i915_closing(), 0);
+    assert!(weak.upgrade().is_none(), "freed after the reset");
 }

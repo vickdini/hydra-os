@@ -198,6 +198,10 @@ pub struct I915 {
     pub stats: I915Stats,
     /// wave14 GR: the run of the driver the spaces and contexts belong to.
     instance: u64,
+    /// wave14 GR: closed files whose last batch had not finished within the close's wait
+    /// (a hang the driver has not reset yet): their space and buffers stay until it has, so
+    /// no page the GPU may still write goes back to the allocator.
+    closing: Vec<(u32, I915File)>,
 }
 
 fn key(bo: &Arc<Bo>) -> usize {
@@ -207,7 +211,7 @@ fn key(bo: &Arc<Bo>) -> usize {
 impl I915 {
     pub fn new(hw: Box<dyn I915Hw>, dev_id: u16, rev: u8) -> I915 {
         let instance = hw.instance();
-        I915 { hw, dev_id, rev, files: BTreeMap::new(), busy: BTreeMap::new(), tiling: BTreeMap::new(), caching: BTreeMap::new(), scanout: BTreeMap::new(), notes: Vec::new(), stats: I915Stats::default(), instance }
+        I915 { hw, dev_id, rev, files: BTreeMap::new(), busy: BTreeMap::new(), tiling: BTreeMap::new(), caching: BTreeMap::new(), scanout: BTreeMap::new(), notes: Vec::new(), stats: I915Stats::default(), instance, closing: Vec::new() }
     }
 
     /// wave14 GR: whether the driver restarted since the spaces and contexts were made; if
@@ -223,6 +227,8 @@ impl I915 {
         self.instance = now;
         self.hw.reattach();
         self.busy.clear();
+        // (the old driver's GPU work was stopped when it went: their buffers can go)
+        self.closing.clear();
         let mut n = 0;
         for f in self.files.values_mut() {
             if f.vm.is_none() && f.ctxs.is_empty() {
@@ -388,6 +394,7 @@ impl I915 {
     /// are idle (busy ones wait for a later call).
     pub fn unbind_unused(&mut self, id: u32, handles: &BTreeMap<u32, Arc<Bo>>) {
         self.check_restart();
+        self.reap_closing();
         let Some(f) = self.files.get(&id) else { return };
         let Some(vm) = f.vm else { return };
         let gone: Vec<usize> = f.binds.iter().filter(|(_, b)| !handles.values().any(|h| Arc::ptr_eq(h, &b.bo))).map(|(&k, _)| k).collect();
@@ -412,14 +419,44 @@ impl I915 {
     /// File `id` closed: its work finishes, its buffers are unbound, its contexts and space go.
     pub fn close(&mut self, id: u32) {
         self.check_restart();
+        self.reap_closing();
         let Some(f) = self.files.remove(&id) else { return };
         let last = f.binds.keys().filter_map(|k| self.busy.get(k).copied()).fold(None, |a: Option<u32>, s| match a {
             Some(x) if passed(x, s) => Some(x),
             _ => Some(s),
         });
         if let Some(s) = last {
-            let _ = self.wait_ms(s, 5000);
+            // wave14 GR: still running after the wait (a hang not reset yet): keep it all
+            if self.wait_ms(s, 5000).is_err() && !self.done(s) && !self.check_restart() {
+                self.notes.push(alloc::format!("[display] i915: file {} closed with work still running (seqno {}): its buffers stay until it ends", id, s));
+                self.closing.push((s, f));
+                return;
+            }
         }
+        self.finish_close(f);
+    }
+
+    /// wave14 GR: the closed files whose last batch has ended now go.
+    pub fn reap_closing(&mut self) {
+        let mut i = 0;
+        while i < self.closing.len() {
+            if self.done(self.closing[i].0) {
+                let (_, f) = self.closing.remove(i);
+                self.finish_close(f);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// wave14 GR: closed files still waiting for their last batch (tests and statistics).
+    #[allow(dead_code)] // (the host tests)
+    pub fn closing_files(&self) -> usize {
+        self.closing.len()
+    }
+
+    /// The end of [`Self::close`]: the space unmapped, contexts and space freed, buffers let go.
+    fn finish_close(&mut self, f: I915File) {
         if let Some(vm) = f.vm {
             for b in f.binds.values() {
                 let _ = self.hw.unmap(vm, b.va);
@@ -448,6 +485,12 @@ impl Kms {
     /// wave14 GR: the render node's counters.
     pub fn i915_stats(&self) -> I915Stats {
         self.i915.as_ref().map(|i| i.stats.clone()).unwrap_or_default()
+    }
+
+    /// Closed render files still waiting for their last batch (their buffers kept).
+    #[allow(dead_code)] // (the host tests)
+    pub fn i915_closing(&self) -> usize {
+        self.i915.as_ref().map_or(0, |i| i.closing_files())
     }
 
     /// wave14 GR: a render-engine buffer becomes a framebuffer: uncached from now on, and

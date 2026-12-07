@@ -42,3 +42,15 @@ mod render_tests;
 mod engine_tests;
 #[cfg(test)]
 mod capture_tests;
+
+// the kernel's disk requests made through zfs-server (run B's window race)
+pub mod zfs {
+    #[path = "../../../../src/fs/zfs/types.rs"]
+    pub mod types;
+    #[path = "../../../../src/fs/zfs/fsproto.rs"]
+    pub mod fsproto;
+}
+#[path = "../../../userland/drivers/zfs-server/src/rawblock.rs"]
+pub mod rawblock;
+#[cfg(test)]
+mod rawblock_tests;

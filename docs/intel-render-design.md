@@ -292,9 +292,24 @@ left for a later step (it needs no change to (b)).
   becomes "off": new sessions (the next login) composite in software.
 - **The gltest results were lost from the log:** 28 KiB of `boot007.txt` (file offsets
   0x4000 to 0xAFFF) held other data (an ELF file, `libspa-v4l2.so`, and dpkg names) instead
-  of the log, and the same boot logged a ZFS checksum failure. Not a gltest problem; a
-  storage or memory fault reported to the lead. The results now go into the log twice more
-  (`[gltest again]`, 2 and 10 minutes later), and the CPU samples into the log only.
+  of the log, and the same boot logged a ZFS checksum failure. The results now go into the
+  log twice more (`[gltest again]`, 2 and 10 minutes later), and the CPU samples into the
+  log only. **Cause (not the GPU):** zfs-server attaches the USB disk driver's window and
+  fills it for its own pool I/O at any time; the kernel's block layer (the boot-log writer,
+  every 20 s) used the same window, guarded only by kernel-side holds, so each overwrote the
+  other's data: the log got a pool write (a dpkg file being installed) and a pool block got
+  log text. The bad range is aligned to the file's 4 KiB clusters, not to the log's pages in
+  RAM (the log starts 64 bytes into its page), and the slots held only line ends before, so
+  it came in by a disk write. Fixed: the kernel sends its requests for zfs-server's disk to
+  zfs-server (`FS_RAW_BLOCK`, `zfs-server/src/rawblock.rs`), which makes them between its
+  own; it refuses writes to the pool view and requests from vfs-server's clients. The first
+  one logs `[blockdev] ... requests go through zfs-server`; a checksum failure now logs
+  `[!!!] OpenZFS: CHECKSUM ERROR in pool block N`. Host tests: `rawblock_tests`.
+  The GPU side was checked too: buffers stay bound while busy, a closed file's pages now stay
+  until its last batch has ended even past the close's 5 s wait
+  (`a_file_closed_on_a_hung_batch_keeps_its_pages_until_the_reset`), a dead driver's work
+  is stopped by the kernel before display-server forgets its spaces, and the driver maps
+  only display-server's held DMA objects.
 - **The "Install Hydra" icon** (a 256x256 PNG) did not show under GPU compositing; theme
   icons did. Not found yet; i915gl now also draws a 256x256 texture with GPU-made mipmaps
   at 48x48 (`test mipmap`), the path Plasma takes for such an icon.
