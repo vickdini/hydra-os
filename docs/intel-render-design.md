@@ -182,8 +182,12 @@ left for a later step (it needs no change to (b)).
 - Sync objects stay inside their file: HANDLE_TO_FD/FD_TO_HANDLE and sync files are
   refused (EOPNOTSUPP); crocus needs them only to share fences with other processes
   (needed for KWin in step 4).
-- Swizzling is reported as none, and there are no fence registers: the CPU sees tiled
-  buffers as they are in memory (crocus maps them with MMAP_OFFSET and handles tiling).
+- Swizzling is reported as none, and since run A3 it is turned off in the hardware too
+  (TILECTL, ARB_MODE, DISP_ARB_CTL; the firmware's values are logged). There are no fence
+  registers: every mmap kind, MMAP_GTT included, gives the buffer as it is in memory.
+  crocus reads and writes tiled images with MAP_RAW and (de)tiles them itself, so this is
+  right for its transfers; only a non-RAW map of a tiled buffer (`crocus_bo_map` then
+  expects a detiled GTT view) would see tiles. None of the captured paths does that.
 - A restart of `intel_gpu` loses every context and address space: running GL programs get
   errors (as after a GPU reset in Linux) and must start again; the desktop's KWin will
   need to handle that (step 4).
@@ -200,7 +204,8 @@ left for a later step (it needs no change to (b)).
   on the NUC: `store`, `ggtt` (INFO), `ggtt-checker`, `regs` (INFO), `unmapped`,
   `isolation`, `switch`, `hang`, `banned`, `after-reset`, `innocent`, `rate`.
 - `tests/linux/i915gl.c`: EGL surfaceless + GLES 2 through crocus (clears, a textured quad
-  through shaders, a 1024x1024 buffer), run at boot on the NUC by the boot word `gltest`
+  through shaders; since run A3 big read-backs with every pixel checked and position-coded
+  pictures, below), run at boot on the NUC by the boot word `gltest`
   (`src/admin/gltest.rs`); its output goes to the boot log.
 - Real crocus batches (`tests/host-w14-r/captures`, `capture_tests.rs`): recorded from
   Ubuntu 26.04's own Mesa 26.0.8 crocus on Mesa's Intel no-op drm-shim posing as the NUC's
@@ -216,3 +221,49 @@ left for a later step (it needs no change to (b)).
   batches pass the checker unchanged; a captured KWin batch with a ring register, a GGTT
   store, a chain or no end is refused. Crocus itself was not rebuilt (it needs LLVM/CLC);
   only the shim was.
+
+## 6. Step 4: KWin composites on the GPU
+
+- **card0 speaks i915** when the render engine is up (KWin opens the card node, not the
+  render node): GEM, contexts, execbuffer and sync objects as on renderD128.
+- **A crocus buffer becomes a framebuffer** (ADDFB2 of a GEM handle): X-tiled when
+  SET_TILING said so or the modifier is `I915_FORMAT_MOD_X_TILED`; the pitch must be a
+  multiple of 512 and the buffer hold whole tile rows. The buffer is remapped **uncached**
+  in every address space that has it (the display engine does not see the LLC; crocus
+  marks such buffers as external, so its MOCS defers to the PTE), and what the LLC holds of
+  it is flushed once. No CPU flush per frame after that (`Fb.gpu_drawn`).
+- **Flips wait for the drawing:** a flip to a buffer the render engine still writes waits
+  for its sequence number (at most 200 ms); while it waits the screen thread polls every
+  250 us. `intel_gpu` scans tiled planes out with DSP_TILED and DSPTILEOFF
+  (`GPU_RES_X_TILED` in the resource's format word).
+- **The gate:** KWin stays on QPainter (`KWIN_COMPOSE=Q` in /etc/environment) unless this
+  boot's GL test passed. `gltest` (boot word) runs i915gl twice; when both runs print
+  `I915GL BASIC PASS` (clears and draw on Haswell) and the boot word `kwingl` is given, the
+  kernel writes this boot's ID to `/run/hydra-kwin-gl` in /ubuntu, and
+  `/etc/xdg/plasma-workspace/env/hydra-kwin-gl.sh` (written at every boot) then clears
+  `KWIN_COMPOSE`, so KWin tries OpenGL (falling back to QPainter itself). An old marker
+  (another boot ID) or an old kernel counts for nothing.
+
+### What NUC run A3 showed (2026-12-07)
+
+- crocus renders on the NUC: self tests 0 failed, clears PASS, draw PASS, no batch
+  refused (i915 totals: 64 batches, 58 relocations, 30 binds, 10 waits).
+- The **1024x1024 test failed with exactly 1640 of 2560 samples wrong in both runs**
+  (about 64%). A uniform clear colour hides any reordering of pixels, so the wrong samples
+  held something that was not written, not something moved: stale or unwritten data, not
+  tiling or swizzling. Deterministic counts point away from a race.
+- Open candidates: CPU/GPU cache coherency on the read-back (64% is close to the share of a
+  4 MiB buffer the NUC's 3 MiB LLC can hold), a mapping problem of big buffers, or the
+  read-back path crocus takes for big surfaces. They cannot be told apart without the NUC.
+- **For run B:** i915gl checks every pixel of 1024x1024 buffers six ways (clear, clear +
+  glFinish, a drawn fill, a scissored clear, read in bands, read through a PBO) and of
+  128..2048 buffers, and says what the wrong pixels hold (the previous colour, the
+  program's 0x11 fill = never written, zero, other), which rows, how many 64-byte lines are
+  partly wrong, and the first and last; position-coded pictures (drawn by a shader, and
+  uploaded as a texture then drawn) show placement errors as "x,y holds x',y'".
+  display-server logs where buffers of 1 MiB or more are bound, and `intel_gpu` logs the
+  firmware's swizzle settings before turning swizzling off.
+- **The gate does not wait for the big test** (it cannot be made sure of without the NUC):
+  KWin's GL compositing needs the clears and draw tests (`I915GL BASIC PASS`) in both runs.
+  The full result (`I915GL PASS` or `FAIL big`/`pattern`) is in the log next to the gate's
+  line.

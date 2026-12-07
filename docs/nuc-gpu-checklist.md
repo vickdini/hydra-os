@@ -215,6 +215,48 @@ administrator"). The restore window should say "The original Hydra kernel is bac
 "Removed the test program hydra\test\i915gl.elf". Send back: the zip file, your notes from
 step 3, and photos of anything unusual.
 
+## Run B: the desktop drawn by the graphics chip (about 30 minutes)
+
+This run first repeats the 3D test of runs A to A3 (with more detail in the log), then lets
+the desktop itself be drawn by the graphics chip, if the test allows it. Use the kit
+`kit-gpu-render-b.zip`. Have paper or a phone ready for notes.
+
+### A. Put the test version on the stick (Windows PC, 3 minutes)
+
+As in run A, part A, with `kit-gpu-render-b.zip`. The window says **"Test program added:
+hydra\test\i915gl.elf"** before "Done".
+
+### B. Start the NUC from the stick (about 20 minutes)
+
+1. Start the NUC from the stick as usual (F10, the stick's "UEFI" entry).
+2. As in run A, the screen may stay on the Hydra logo or show `[gltest]` lines for **up to
+   5 minutes**; do not press keys. Then log in as usual.
+3. Does the desktop look **as always**? Note anything different: black, striped or
+   scrambled areas, flicker, windows that do not draw or draw late, a wrong mouse pointer.
+4. Drag the "You are trying Hydra" window in circles for **about 1 minute**, as in run 2.
+   Does it feel smoother, the same, or worse than usual?
+5. Open **Konsole** from the start menu, type a few words, and open and close the start
+   menu a few times. Do menus and text draw properly?
+6. Open **Firefox** and go to `get.webgl.org`. Is there a spinning cube? Close Firefox.
+7. Press **Ctrl+Alt+F1** (a black text screen), then **Ctrl+Alt+F2** (the desktop back).
+   Note if either did not work.
+8. **Restart test (3 times):** as in run 2 step 8: Ctrl+Alt+F1, type
+   `service kill intel_gpu after 15`, Enter, at once Ctrl+Alt+F2. The desktop may flicker
+   or go black for a moment; note each time whether it stayed or came back, and how long
+   it took.
+9. Leave the desktop alone for **5 minutes** (the log measures how busy it is).
+10. Open the start menu > **Shut Down**, wait for "Hydra has stopped", press Enter.
+
+**If something goes wrong** (the screen stays black or frozen for more than 6 minutes, a red
+"KERNEL PANIC" text): take a photo, wait one minute, hold the power button for 5 seconds,
+and go on with part C. Do not try again.
+
+### C. Bring the logs back and remove the test version (Windows PC, 3 minutes)
+
+As in run A, part C (`read-hydra-logs.cmd`, then `hydra-test-restore.cmd`, both "Run as
+administrator"). Send back: the zip file, your notes from steps 3 to 8, and photos of
+anything unusual.
+
 ## For the developers
 
 - The kit: `tools/nuc/make-test-kit.sh NAME "WORDS"` builds `kit-NAME/` and `kit-NAME.zip`
@@ -270,3 +312,15 @@ step 3, and photos of anything unusual.
   (`src/admin/gltest.rs`); its output is in the log as `[gltest]` lines (`I915GL PASS
   <renderer>` or `I915GL FAIL ...`, Mesa's loader lines, the times). See
   `docs/intel-render-design.md`.
+
+- **Run B (14-R)**: words `intelrender gltest kwingl`, `KIT_BIN=esp/bin/i915gl.elf`.
+  `gltest` runs i915gl twice; besides the clears and draw tests it now checks every pixel of
+  big read-backs (`[i915gl] big ...` lines: how many wrong, what they hold, which rows) and
+  position-coded pictures (`[i915gl] pattern ...`: "x,y holds x',y'"). The gate
+  (`[gltest] gate: ...`) turns KWin's OpenGL compositing on for this boot when both runs
+  printed `I915GL BASIC PASS` (clears and draw on Haswell) and `kwingl` was given; the big
+  and pattern results are reported but do not gate. `[gltest cpu] sN ...` lines are `top`
+  samples of the desktop's processes every 10 s for 15 minutes. `[intel-gpu] render:
+  swizzling was ...` gives the firmware's bit-6 swizzle settings (turned off since de91119f).
+  `[display] i915 bind:` lines list the big buffers' addresses; the totals line has the
+  buffers shown on the screen ("scanout buffers") and the flips that waited for drawing.
