@@ -17,6 +17,9 @@ use crate::render::*;
 struct Shared {
     e: Engine,
     g: Gpu,
+    /// The driver's run (a restart: a new engine, a new number); `down`: no driver answers.
+    inst: u64,
+    down: bool,
 }
 
 struct ModelHw(Arc<Mutex<Shared>>);
@@ -32,8 +35,14 @@ fn err(e: crate::engine::Err) -> i64 {
 }
 
 impl I915Hw for ModelHw {
+    fn instance(&self) -> u64 {
+        self.0.lock().unwrap().inst
+    }
     fn vm_new(&mut self) -> Result<u32, i64> {
         let s = &mut *self.0.lock().unwrap();
+        if s.down {
+            return Err(-19);
+        }
         s.e.vm_new(&mut s.g).map_err(err)
     }
     fn vm_free(&mut self, vm: u32) -> Result<(), i64> {
@@ -42,6 +51,9 @@ impl I915Hw for ModelHw {
     }
     fn ctx_new(&mut self, vm: u32) -> Result<u32, i64> {
         let s = &mut *self.0.lock().unwrap();
+        if s.down {
+            return Err(-19);
+        }
         s.e.ctx_new(&mut s.g, vm).map_err(err)
     }
     fn ctx_free(&mut self, ctx: u32) -> Result<(), i64> {
@@ -62,6 +74,9 @@ impl I915Hw for ModelHw {
     fn exec(&mut self, ctx: u32, batch: &[u32]) -> Result<u32, i64> {
         // as the driver: a checked shadow in the global GTT, started with privileges
         let s = &mut *self.0.lock().unwrap();
+        if s.down {
+            return Err(-19);
+        }
         s.e.ctx_vm(ctx).ok_or(-2)?;
         let (_, g, _) = s.e.shadow_batch(&mut s.g, batch).map_err(err)?;
         s.e.submit_checked(&mut s.g, ctx, g).map_err(err)
@@ -139,7 +154,7 @@ fn ioc(size: usize, nr: u64) -> u64 {
 fn setup() -> (Kms, TEnv, Arc<Mutex<Shared>>) {
     let mut g = Gpu::new();
     let e = Engine::new(&mut g, Space::new(512 << 20, 640 << 20)).unwrap();
-    let hw = Arc::new(Mutex::new(Shared { e, g }));
+    let hw = Arc::new(Mutex::new(Shared { e, g, inst: 1, down: false }));
     let (screen, _view) = crate::fakes::FakeScreen::new(64, 32, false);
     let mut k = Kms::new(screen, String::from("0000:00:02.0"), 60_000);
     k.set_i915(Box::new(ModelHw(hw.clone())), 0x0A26, 9);
@@ -546,4 +561,112 @@ fn kwin_shows_a_buffer_crocus_drew() {
     assert_eq!(shown.lock().unwrap().as_slice(), &[Shown::Present { res }]);
     assert_eq!(FLUSH_N.load(std::sync::atomic::Ordering::SeqCst), flushes, "no CPU flush for a buffer the GPU drew");
     assert_eq!(k.copy_deadline(0), 1);
+}
+
+/// The driver restarts (`service kill intel_gpu`, NUC run B): a new engine with nothing of
+/// the old one. KWin's crocus must go on: its context's next batch fails with EIO (crocus
+/// makes a new context and sends its state again), GET_RESET_STATS reports the reset, the
+/// old fences are done, buffers keep their contents and get addresses again; a file opened
+/// after the restart works at once; while the driver is down, CONTEXT_CREATE still works
+/// and batches fail with EIO (never what makes crocus abort).
+fn restart(hw: &Arc<Mutex<Shared>>) {
+    let s = &mut *hw.lock().unwrap();
+    s.e = Engine::new(&mut s.g, Space::new(512 << 20, 640 << 20)).unwrap();
+    s.inst += 1;
+}
+
+#[test]
+fn crocus_goes_on_after_the_driver_restarts() {
+    let (mut k, env, hw) = setup();
+    let batch = create(&mut k, &env, 4096);
+    let data = create(&mut k, &env, 8192);
+    let mut c = [0u8; 8];
+    assert_eq!(call(&mut k, &env, 0x6d, &mut c), 0);
+    let ctx = g32(&c, 0);
+    let mut sy = [0u8; 8];
+    assert_eq!(k.ioctl(&env, 7, ioc(8, 0xBF), sy.as_mut_ptr() as u64), 0);
+    let sync = g32(&sy, 0);
+    put_dwords(ptr(&k, batch), &[MI_STORE_DWORD_IMM, 0, 0, 0x1111, MI_BATCH_BUFFER_END, 0]);
+    let (r, objs) = exec(&mut k, &env, ctx, &[(batch, vec![reloc(1, 0x10, 8, 0)]), (data, vec![])], &[(sync, 2)], 24);
+    assert_eq!(r, 0);
+    let va = g64(&objs, 56 + 24);
+    // the default context too
+    put_dwords(ptr(&k, batch), &[MI_STORE_DWORD_IMM, 0, 0, 0x2222, MI_BATCH_BUFFER_END, 0]);
+    assert_eq!(exec(&mut k, &env, 0, &[(batch, vec![reloc(1, 0x14, 8, 0)]), (data, vec![])], &[], 24).0, 0);
+
+    restart(&hw);
+    // old fences: done at once (the new engine counts from 0)
+    let mut handles = [sync];
+    let mut w = [0u8; 40];
+    p64(&mut w, 0, handles.as_mut_ptr() as u64);
+    p64(&mut w, 8, 0);
+    p32(&mut w, 16, 1);
+    p32(&mut w, 20, 1);
+    assert_eq!(k.ioctl(&env, 7, ioc(40, 0xC3), w.as_mut_ptr() as u64), 0);
+    // BUSY: idle
+    let mut bz = [0u8; 8];
+    p32(&mut bz, 0, data);
+    assert_eq!(call(&mut k, &env, 0x57, &mut bz), 0);
+    assert_eq!(g32(&bz, 4), 0);
+    // the reset is reported (not caused by this context)
+    let mut rs = [0u8; 24];
+    p32(&mut rs, 0, ctx);
+    assert_eq!(call(&mut k, &env, 0x72, &mut rs), 0);
+    assert_eq!((g32(&rs, 12), g32(&rs, 16)), (0, 1));
+    // the next batch on the old context: EIO, once
+    put_dwords(ptr(&k, batch), &[MI_STORE_DWORD_IMM, 0, 0, 0x3333, MI_BATCH_BUFFER_END, 0]);
+    assert_eq!(exec(&mut k, &env, ctx, &[(batch, vec![reloc(1, 0x18, 8, va)]), (data, vec![])], &[], 24).0, -5);
+    assert_eq!(exec(&mut k, &env, 0, &[(batch, vec![reloc(1, 0x18, 8, va)]), (data, vec![])], &[], 24).0, -5);
+    // crocus: a new context, the old one destroyed, the batch again
+    let mut c2 = [0u8; 8];
+    assert_eq!(call(&mut k, &env, 0x6d, &mut c2), 0);
+    let ctx2 = g32(&c2, 0);
+    let mut cd = [0u8; 8];
+    p32(&mut cd, 0, ctx);
+    assert_eq!(call(&mut k, &env, 0x6e, &mut cd), 0);
+    let (r, objs) = exec(&mut k, &env, ctx2, &[(batch, vec![reloc(1, 0x18, 8, 0)]), (data, vec![])], &[], 24);
+    assert_eq!(r, 0);
+    let va2 = g64(&objs, 56 + 24);
+    let mut handles = [0u32; 1];
+    let _ = &mut handles;
+    let mut wt = [0u8; 16];
+    p32(&mut wt, 0, data);
+    p64(&mut wt, 8, u64::MAX >> 1);
+    assert_eq!(call(&mut k, &env, 0x6c, &mut wt), 0);
+    let dp = ptr(&k, data);
+    let rd = |o: usize| unsafe { core::ptr::read_unaligned(dp.add(o) as *const u32) };
+    assert_eq!((rd(0x10), rd(0x14), rd(0x18)), (0x1111, 0x2222, 0x3333), "contents kept, the new batch ran (va {va:#x} -> {va2:#x})");
+    // the default context works again too
+    put_dwords(ptr(&k, batch), &[MI_STORE_DWORD_IMM, 0, 0, 0x4444, MI_BATCH_BUFFER_END, 0]);
+    assert_eq!(exec(&mut k, &env, 0, &[(batch, vec![reloc(1, 0x1C, 8, 0)]), (data, vec![])], &[], 24).0, 0);
+    assert_eq!(call(&mut k, &env, 0x6c, &mut wt), 0);
+    assert_eq!(rd(0x1C), 0x4444);
+    // a file opened after the restart: no reset to report, works at once
+    k.open_render(8);
+    let mut gb = [0u8; 16];
+    p64(&mut gb, 0, 4096);
+    assert_eq!(k.ioctl(&env, 8, ioc(16, 0x5b), gb.as_mut_ptr() as u64), 0);
+    let b8 = g32(&gb, 8);
+    let p8 = k.files.get(&8).unwrap().handles.get(&b8).unwrap().mem.ptr();
+    put_dwords(p8, &[MI_STORE_DWORD_IMM, 0, 0, 0x5555, MI_BATCH_BUFFER_END, 0]);
+    assert_eq!(exec_on(&mut k, &env, 8, 0, &[(b8, vec![reloc(0, 0x40, 8, 0)])], &[], 24).0, 0);
+    assert_eq!(k.i915_stats().restarts, 1);
+
+    // the driver down: CONTEXT_CREATE works, batches fail with EIO; up again: they run
+    hw.lock().unwrap().down = true;
+    let mut c3 = [0u8; 8];
+    assert_eq!(call(&mut k, &env, 0x6d, &mut c3), 0);
+    let ctx3 = g32(&c3, 0);
+    assert_eq!(exec(&mut k, &env, ctx3, &[(batch, vec![reloc(1, 0x20, 8, 0)]), (data, vec![])], &[], 24).0, -5);
+    restart(&hw);
+    hw.lock().unwrap().down = false;
+    // (the restart took ctx2's state: EIO once, then a new one)
+    assert_eq!(exec(&mut k, &env, ctx3, &[(batch, vec![reloc(1, 0x20, 8, 0)]), (data, vec![])], &[], 24).0, -5);
+    put_dwords(ptr(&k, batch), &[MI_STORE_DWORD_IMM, 0, 0, 0x6666, MI_BATCH_BUFFER_END, 0]);
+    assert_eq!(exec(&mut k, &env, ctx3, &[(batch, vec![reloc(1, 0x20, 8, 0)]), (data, vec![])], &[], 24).0, 0);
+    assert_eq!(call(&mut k, &env, 0x6c, &mut wt), 0);
+    assert_eq!(rd(0x20), 0x6666);
+    k.close(7);
+    k.close(8);
+    assert!(hw.lock().unwrap().g.bad_commands.is_empty());
 }

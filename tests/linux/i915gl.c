@@ -129,6 +129,7 @@ typedef void (*glUniform4f_t)(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
 typedef void *(*glMapBufferRange_t)(GLenum, intptr_t, GLsizeiptr, GLbitfield);
 typedef unsigned char (*glUnmapBuffer_t)(GLenum);
 typedef void (*glUniform1f_t)(GLint, GLfloat);
+typedef void (*glGenerateMipmap_t)(GLenum);
 typedef void (*glDeleteTextures_t)(GLsizei, const GLuint *);
 
 static double ms_since(struct timespec *t0) {
@@ -169,7 +170,7 @@ int main(void) {
     GL(glBindAttribLocation); GL(glLinkProgram); GL(glGetProgramiv); GL(glUseProgram); GL(glGetUniformLocation); GL(glUniform1i);
     GL(glGenBuffers); GL(glBindBuffer); GL(glBufferData); GL(glVertexAttribPointer); GL(glEnableVertexAttribArray); GL(glDrawArrays);
     GL(glGenTextures); GL(glBindTexture); GL(glActiveTexture); GL(glTexParameteri); GL(glTexImage2D);
-    GL(glScissor); GL(glEnable); GL(glDisable); GL(glUniform4f); GL(glMapBufferRange); GL(glUnmapBuffer); GL(glUniform1f); GL(glDeleteTextures);
+    GL(glScissor); GL(glEnable); GL(glDisable); GL(glUniform4f); GL(glMapBufferRange); GL(glUnmapBuffer); GL(glUniform1f); GL(glDeleteTextures); GL(glGenerateMipmap);
     const char *renderer = (const char *)glGetString(GL_RENDERER);
     printf("[i915gl] GL_VENDOR %s\n[i915gl] GL_RENDERER %s\n[i915gl] GL_VERSION %s\n[i915gl] GLSL %s\n", glGetString(GL_VENDOR), renderer, glGetString(GL_VERSION), glGetString(GL_SHADING_LANGUAGE_VERSION));
     char why[256] = "";
@@ -488,6 +489,56 @@ int main(void) {
     free(up);
     free(all);
     if (pat_wrong) strcat(why, "pattern; ");
+
+    /* 5. an icon as Plasma draws it (NUC run B: the 256x256 "Install Hydra" icon did not
+     * show): a 256x256 texture, mipmaps made by the GPU, drawn at 48x48 */
+    int mip_wrong = -1;
+    unsigned char *icon = malloc(256 * 256 * 4);
+    unsigned char *small = malloc(48 * 48 * 4);
+    if (icon && small) {
+        for (int k2 = 0; k2 < 256 * 256; k2++) { icon[k2 * 4] = 200; icon[k2 * 4 + 1] = 100; icon[k2 * 4 + 2] = 50; icon[k2 * 4 + 3] = 255; }
+        GLuint fb3, rb3, tx3;
+        glGenFramebuffers(1, &fb3);
+        glBindFramebuffer(GL_FRAMEBUFFER, fb3);
+        glGenRenderbuffers(1, &rb3);
+        glBindRenderbuffer(GL_RENDERBUFFER, rb3);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 48, 48);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb3);
+        glViewport(0, 0, 48, 48);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glGenTextures(1, &tx3);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tx3);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, icon);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, 0x2703 /* LINEAR_MIPMAP_LINEAR */);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, 0x2601 /* LINEAR */);
+        glUseProgram(pp[1]);
+        glUniform1i(glGetUniformLocation(pp[1], "tex"), 0);
+        glUniform1f(glGetUniformLocation(pp[1], "size"), 48.0f);
+        glBindBuffer(GL_ARRAY_BUFFER, qb);
+        glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, 0);
+        glEnableVertexAttribArray(0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glReadPixels(0, 0, 48, 48, GL_RGBA, GL_UNSIGNED_BYTE, small);
+        mip_wrong = 0;
+        unsigned firstv = 0;
+        int fx2 = -1, fy2 = -1;
+        for (int k2 = 0; k2 < 48 * 48; k2++)
+            if (!near(small + k2 * 4, 200, 100, 50)) {
+                if (!mip_wrong) { fx2 = k2 % 48; fy2 = k2 / 48; firstv = small[k2 * 4] | small[k2 * 4 + 1] << 8 | small[k2 * 4 + 2] << 16 | (unsigned)small[k2 * 4 + 3] << 24; }
+                mip_wrong++;
+            }
+        printf("[i915gl] test mipmap: %s; a 256x256 texture with GPU-made mipmaps drawn at 48x48: %d wrong of 2304 (first %d,%d=%08x, want c86432ff, GL error %#x)\n",
+               mip_wrong ? "FAIL" : "PASS", mip_wrong, fx2, fy2, firstv, glGetError());
+        glDeleteTextures(1, &tx3);
+        glUseProgram(0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    free(icon);
+    free(small);
+    if (mip_wrong) strcat(why, "mipmap; ");
 
     glFinish();
     eglMakeCurrent(d, NULL, NULL, NULL);

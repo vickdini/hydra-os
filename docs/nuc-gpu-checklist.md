@@ -257,6 +257,19 @@ As in run A, part C (`read-hydra-logs.cmd`, then `hydra-test-restore.cmd`, both 
 administrator"). Send back: the zip file, your notes from steps 3 to 8, and photos of
 anything unusual.
 
+## Run C: the desktop on the graphics chip, again, with restarts (about 30 minutes)
+
+Run C repeats run B with the fixes for what run B found: the desktop must now survive the
+restart test. Use the kit `kit-gpu-render-c.zip`. The steps are those of run B, part A to C,
+with these changes in part B:
+
+- Step 8 (restart test, 3 times): after each, wait until the desktop is back (up to 30
+  seconds), then move a window a little. **Note whether the desktop came back each time,
+  and whether it then looked and worked as before.**
+- After step 8: if the login screen appeared instead of the desktop, log in again (password
+  `live`) and note whether the desktop then stays.
+- Step 3: note again whether the "Install Hydra" icon on the desktop shows its picture.
+
 ## For the developers
 
 - The kit: `tools/nuc/make-test-kit.sh NAME "WORDS"` builds `kit-NAME/` and `kit-NAME.zip`
@@ -324,3 +337,8 @@ anything unusual.
   swizzling was ...` gives the firmware's bit-6 swizzle settings (turned off since de91119f).
   `[display] i915 bind:` lines list the big buffers' addresses; the totals line has the
   buffers shown on the screen ("scanout buffers") and the flips that waited for drawing.
+- **Run C (14-R)**: words and program as run B. New in the log: `[gltest again]` (the GL
+  test's results 2 and 10 minutes later: run B's first copy was lost from the log file),
+  `[i915gl] test mipmap`, `[display] i915: the driver restarted: ...` at each kill, and
+  `[gltest] kwin_wayland died by a signal ...` if KWin still dies (new sessions then
+  composite in software). The `[gltest cpu]` samples go into the log only.

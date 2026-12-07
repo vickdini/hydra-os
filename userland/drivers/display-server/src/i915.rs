@@ -41,6 +41,13 @@ pub trait I915Hw: Send {
     fn completed(&self) -> u32;
     fn wait(&mut self, seqno: u32, ms: u64) -> Result<(), i64>;
     fn timestamp(&mut self) -> Result<u64, i64>;
+    /// wave14 GR: which run of the driver answered last (a restart makes a new one: every
+    /// space, context, sequence number and shared page of the old one is gone).
+    fn instance(&self) -> u64 {
+        0
+    }
+    /// wave14 GR: after a restart: the driver's shared memory is found again at the next call.
+    fn reattach(&mut self) {}
 }
 
 /// Addresses display-server hands out in a file's space (the driver keeps the top 64 MiB
@@ -143,7 +150,13 @@ struct Sync {
 struct I915File {
     vm: Option<u32>,
     /// The caller's context ids -> the driver's (0: the default context, made on first use).
+    /// wave14 GR: a driver id of 0: none yet (made at the next batch: after a restart of the
+    /// driver, or when it was down at CONTEXT_CREATE).
     ctxs: BTreeMap<u32, u32>,
+    /// wave14 GR: the caller's contexts whose GPU state a restart of the driver took: their
+    /// next batch fails with EIO (crocus then makes a new context and sends all its state
+    /// again, and reports the reset to the application) and GET_RESET_STATS counts it.
+    lost: alloc::collections::BTreeSet<u32>,
     next_ctx: u32,
     space: Option<VaSpace>,
     binds: BTreeMap<usize, Bind>,
@@ -163,6 +176,8 @@ pub struct I915Stats {
     pub flip_waits: u64,
     /// Binds of 1 MiB or more logged so far (the first ones only).
     pub big_binds: u64,
+    /// wave14 GR: restarts of the driver seen (every file's GPU state was lost).
+    pub restarts: u64,
 }
 
 pub struct I915 {
@@ -181,6 +196,8 @@ pub struct I915 {
     /// Lines for the log (display-server prints them with its statistics).
     pub notes: Vec<alloc::string::String>,
     pub stats: I915Stats,
+    /// wave14 GR: the run of the driver the spaces and contexts belong to.
+    instance: u64,
 }
 
 fn key(bo: &Arc<Bo>) -> usize {
@@ -189,7 +206,44 @@ fn key(bo: &Arc<Bo>) -> usize {
 
 impl I915 {
     pub fn new(hw: Box<dyn I915Hw>, dev_id: u16, rev: u8) -> I915 {
-        I915 { hw, dev_id, rev, files: BTreeMap::new(), busy: BTreeMap::new(), tiling: BTreeMap::new(), caching: BTreeMap::new(), scanout: BTreeMap::new(), notes: Vec::new(), stats: I915Stats::default() }
+        let instance = hw.instance();
+        I915 { hw, dev_id, rev, files: BTreeMap::new(), busy: BTreeMap::new(), tiling: BTreeMap::new(), caching: BTreeMap::new(), scanout: BTreeMap::new(), notes: Vec::new(), stats: I915Stats::default(), instance }
+    }
+
+    /// wave14 GR: whether the driver restarted since the spaces and contexts were made; if
+    /// so, they are forgotten (the new driver has none of them; its ids may name others'
+    /// now): buffers stay (they are this service's memory) and are bound again on use, every
+    /// context reports the reset at its next batch, waits for the old work end at once.
+    /// NUC run B: `service kill intel_gpu` took KDE down (KWin aborted at every start).
+    pub fn check_restart(&mut self) -> bool {
+        let now = self.hw.instance();
+        if now == self.instance {
+            return false;
+        }
+        self.instance = now;
+        self.hw.reattach();
+        self.busy.clear();
+        let mut n = 0;
+        for f in self.files.values_mut() {
+            if f.vm.is_none() && f.ctxs.is_empty() {
+                continue;
+            }
+            n += 1;
+            f.vm = None;
+            f.space = None;
+            f.binds.clear();
+            for (&user, c) in f.ctxs.iter_mut() {
+                *c = 0;
+                f.lost.insert(user);
+            }
+            // (the new driver counts from 0 again: what was submitted counts as done)
+            for x in f.sync.values_mut() {
+                x.seqno = 0;
+            }
+        }
+        self.stats.restarts += 1;
+        self.notes.push(alloc::format!("[display] i915: the driver restarted: the GPU state of {} files is gone (their contexts report a reset; buffers kept)", n));
+        true
     }
 
     /// A render-engine buffer (GEM_CREATE), not a dumb one.
@@ -229,6 +283,7 @@ impl I915 {
 
     /// The render engine's last batch with this buffer, while it runs (`None`: idle).
     pub fn scanout_busy(&mut self, bo: &Arc<Bo>) -> Option<u32> {
+        self.check_restart();
         self.bo_busy(bo)
     }
 
@@ -279,17 +334,17 @@ impl I915 {
         Ok(v)
     }
 
-    /// The driver's context for the caller's `ctx` (0: the file's default one).
+    /// The driver's context for the caller's `ctx` (0: the file's default one), made now if
+    /// it has none yet (wave14 GR).
     fn ctx(&mut self, id: u32, ctx: u32) -> Result<u32, i64> {
-        if let Some(c) = self.files.get(&id).and_then(|f| f.ctxs.get(&ctx)).copied() {
-            return Ok(c);
-        }
-        if ctx != 0 {
-            return Err(ENOENT);
+        match self.files.get(&id).and_then(|f| f.ctxs.get(&ctx)).copied() {
+            Some(c) if c != 0 => return Ok(c),
+            None if ctx != 0 => return Err(ENOENT),
+            _ => {}
         }
         let vm = self.vm(id)?;
         let c = self.hw.ctx_new(vm)?;
-        self.files.get_mut(&id).unwrap().ctxs.insert(0, c);
+        self.files.get_mut(&id).unwrap().ctxs.insert(ctx, c);
         Ok(c)
     }
 
@@ -332,6 +387,7 @@ impl I915 {
     /// Unbinds the buffers of file `id` that no handle of `handles` names any more and that
     /// are idle (busy ones wait for a later call).
     pub fn unbind_unused(&mut self, id: u32, handles: &BTreeMap<u32, Arc<Bo>>) {
+        self.check_restart();
         let Some(f) = self.files.get(&id) else { return };
         let Some(vm) = f.vm else { return };
         let gone: Vec<usize> = f.binds.iter().filter(|(_, b)| !handles.values().any(|h| Arc::ptr_eq(h, &b.bo))).map(|(&k, _)| k).collect();
@@ -355,6 +411,7 @@ impl I915 {
 
     /// File `id` closed: its work finishes, its buffers are unbound, its contexts and space go.
     pub fn close(&mut self, id: u32) {
+        self.check_restart();
         let Some(f) = self.files.remove(&id) else { return };
         let last = f.binds.keys().filter_map(|k| self.busy.get(k).copied()).fold(None, |a: Option<u32>, s| match a {
             Some(x) if passed(x, s) => Some(x),
@@ -367,7 +424,7 @@ impl I915 {
             for b in f.binds.values() {
                 let _ = self.hw.unmap(vm, b.va);
             }
-            for &c in f.ctxs.values() {
+            for &c in f.ctxs.values().filter(|&&c| c != 0) {
                 let _ = self.hw.ctx_free(c);
             }
             let _ = self.hw.vm_free(vm);
@@ -446,6 +503,9 @@ impl Kms {
 
     /// The i915 calls on render-node file `id` (`nr`: the ioctl number; `b`: its argument).
     pub(super) fn i915_ioctl(&mut self, env: &dyn Env, id: u32, nr: u64, b: &mut [u8]) -> Result<i64, i64> {
+        if let Some(i) = self.i915.as_mut() {
+            i.check_restart();
+        }
         let r = self.i915_call(env, id, nr, b);
         if r.is_err() {
             if let Some(i) = self.i915.as_mut() {
@@ -588,9 +648,14 @@ impl Kms {
                     return Err(EINVAL);
                 }
                 let i = self.i915.as_mut().ok_or(ENODEV)?;
-                let vm = i.vm(id)?;
-                let c = i.hw.ctx_new(vm)?;
-                let f = i.files.get_mut(&id).unwrap();
+                // (wave14 GR: while the driver is down or restarting the context is made at
+                // its first batch: crocus aborts when this fails)
+                let c = match i.vm(id).and_then(|vm| i.hw.ctx_new(vm)) {
+                    Ok(c) => c,
+                    Err(e) if e == ENODEV || e == EIO => 0,
+                    Err(e) => return Err(e),
+                };
+                let f = i.files.entry(id).or_default();
                 f.next_ctx += 1;
                 let user = f.next_ctx;
                 f.ctxs.insert(user, c);
@@ -604,15 +669,22 @@ impl Kms {
                 if user == 0 {
                     return Err(ENOENT);
                 }
-                let c = i.files.get_mut(&id).and_then(|f| f.ctxs.remove(&user)).ok_or(ENOENT)?;
-                i.hw.ctx_free(c)?;
+                let f = i.files.get_mut(&id).ok_or(ENOENT)?;
+                let c = f.ctxs.remove(&user).ok_or(ENOENT)?;
+                f.lost.remove(&user);
+                if c != 0 {
+                    // (a driver that went meanwhile took it already)
+                    let _ = i.hw.ctx_free(c);
+                }
                 Ok(0)
             }
             0x74 | 0x75 => {
                 // CONTEXT_GETPARAM / SETPARAM
                 let (user, param, value) = (get32(b, 0), get64(b, 8), get64(b, 16));
                 let i = self.i915.as_mut().ok_or(ENODEV)?;
-                i.ctx(id, user)?;
+                if user != 0 && !i.files.get(&id).is_some_and(|f| f.ctxs.contains_key(&user)) {
+                    return Err(ENOENT);
+                }
                 if nr == 0x74 {
                     let v = match param {
                         3 => 1u64 << 31, // GTT_SIZE
@@ -635,9 +707,22 @@ impl Kms {
                 // GET_RESET_STATS
                 let user = get32(b, 0);
                 let i = self.i915.as_mut().ok_or(ENODEV)?;
-                let c = i.ctx(id, user)?;
-                let (guilty, innocent) = i.hw.ctx_resets(c)?;
-                put32(b, 8, 0);
+                let f = i.files.entry(id).or_default();
+                let c = match f.ctxs.get(&user) {
+                    Some(&c) => c,
+                    None if user == 0 => 0,
+                    None => return Err(ENOENT),
+                };
+                // wave14 GR: a restart of the driver counts as a reset this context did not
+                // cause (crocus then replaces it; robust contexts report it)
+                let (guilty, innocent) = if f.lost.contains(&user) {
+                    (0, 1)
+                } else if c != 0 {
+                    i.hw.ctx_resets(c).unwrap_or((0, 0))
+                } else {
+                    (0, 0)
+                };
+                put32(b, 8, i.stats.restarts as u32);
                 put32(b, 12, guilty);
                 put32(b, 16, innocent);
                 Ok(0)
@@ -703,7 +788,13 @@ impl Kms {
             Vec::new()
         };
         let i = self.i915.as_mut().ok_or(ENODEV)?;
-        let ctx = i.ctx(id, user_ctx)?;
+        // wave14 GR: the context's GPU state went with a restart of the driver: EIO once
+        // (crocus makes a new context and sends its whole state again); while the driver is
+        // down, EIO too (crocus's answer to EIO is to try again, to anything else abort())
+        if i.files.get_mut(&id).is_some_and(|f| f.lost.remove(&user_ctx)) {
+            return Err(EIO);
+        }
+        let ctx = i.ctx(id, user_ctx).map_err(|e| if e == ENODEV { EIO } else { e })?;
         // fences to wait for: one ring runs batches in order; only check they exist
         for fe in fences.chunks(8) {
             let (h, fl) = (get32(fe, 0), get32(fe, 4));
@@ -765,7 +856,16 @@ impl Kms {
         let mut dw = alloc::vec![0u32; blen as usize / 4];
         // SAFETY: inside the batch buffer's mapping (bounded above)
         unsafe { core::ptr::copy_nonoverlapping(bb.mem.ptr().add(start as usize) as *const u32, dw.as_mut_ptr(), dw.len()) };
-        let s = i.hw.exec(ctx, &dw)?;
+        let s = match i.hw.exec(ctx, &dw) {
+            Ok(s) => s,
+            // (the driver went or restarted under the batch: its context's state is gone)
+            Err(_) if i.check_restart() => {
+                i.files.get_mut(&id).map(|f| f.lost.remove(&user_ctx));
+                return Err(EIO);
+            }
+            Err(e) if e == ENODEV => return Err(EIO),
+            Err(e) => return Err(e),
+        };
         i.stats.execs += 1;
         for bo in &bos {
             i.busy.insert(key(bo), s);
@@ -791,6 +891,7 @@ impl Kms {
     pub(super) fn i915_syncobj(&mut self, env: &dyn Env, id: u32, nr: u64, b: &mut [u8]) -> Result<i64, i64> {
         let now = env.now_ns();
         let i = self.i915.as_mut().ok_or(ENODEV)?;
+        i.check_restart();
         let completed = i.hw.completed();
         let f = i.files.entry(id).or_default();
         match nr {

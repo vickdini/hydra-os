@@ -267,3 +267,34 @@ left for a later step (it needs no change to (b)).
   KWin's GL compositing needs the clears and draw tests (`I915GL BASIC PASS`) in both runs.
   The full result (`I915GL PASS` or `FAIL big`/`pattern`) is in the log next to the gate's
   line.
+
+### What NUC run B showed (2026-12-07)
+
+- **KWin composited on the GPU** (gate ON): i915 totals up to 9819 batches, 2 scanout
+  buffers, no `60s gpu flush` lines while KWin drew (no CPU flush per frame); presents 245
+  to 1846 a minute with 9.8 to 20 ms average. kwin_wayland used 3.5 to 7% CPU, Firefox with
+  WebGL open about 24%. Flips never waited for the render engine: KWin finishes its frame
+  before it commits (the wait itself is covered by `kwin_shows_a_buffer_crocus_drew`).
+- **`service kill intel_gpu` took KDE down:** the restarted driver kept the picture, but
+  every kwin_wayland (the session's and the greeter's, 66 starts) aborted. Cause: the render
+  node kept the dead driver's staging memory, status page, address-space and context ids;
+  batches went through memory the new driver never reads and were refused, and crocus
+  aborts on any execbuffer error but EIO. Fixed: display-server notices a new run of the
+  driver (`I915Hw::instance`, the generation's top bits = its process id), forgets every
+  space, binding and context (buffers are its own memory and stay), finds the staging memory
+  and status page again, treats old fences as done, and fails each context's next batch
+  with EIO once; crocus then makes a new context, sends its whole state again and reports
+  the reset (GET_RESET_STATS: innocent). A context made while the driver is down gets its
+  driver context at its first batch. The driver refuses any call made for an earlier run
+  (ESTALE), so an old id never reaches whatever has that id now. Host test:
+  `crocus_goes_on_after_the_driver_restarts`.
+- **Fallback:** if kwin_wayland still dies by a signal in a GPU-compositing boot, the marker
+  becomes "off": new sessions (the next login) composite in software.
+- **The gltest results were lost from the log:** 28 KiB of `boot007.txt` (file offsets
+  0x4000 to 0xAFFF) held other data (an ELF file, `libspa-v4l2.so`, and dpkg names) instead
+  of the log, and the same boot logged a ZFS checksum failure. Not a gltest problem; a
+  storage or memory fault reported to the lead. The results now go into the log twice more
+  (`[gltest again]`, 2 and 10 minutes later), and the CPU samples into the log only.
+- **The "Install Hydra" icon** (a 256x256 PNG) did not show under GPU compositing; theme
+  icons did. Not found yet; i915gl now also draws a 256x256 texture with GPU-made mipmaps
+  at 48x48 (`test mipmap`), the path Plasma takes for such an icon.

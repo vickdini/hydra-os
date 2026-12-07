@@ -1126,9 +1126,23 @@ fn reap_shadows(d: &mut Drv) {
 }
 
 /// The `MSG_GPU_I915_*` calls (display-server's i915 render node).
+/// wave14 GR: a call for an earlier run of the driver.
+const ESTALE: i64 = -116;
+
 fn i915_call(d: &mut Drv, label: u32, a: [u64; 4]) -> Result<[u64; 2], i64> {
     if d.engine.is_none() {
         return Err(EINVAL);
+    }
+    // wave14 GR: ids of spaces and contexts name this run's only: a call made for the run
+    // before a restart (display-server says which, by its process id: the generation's top
+    // bits) is refused, never applied to whatever has the same id now
+    let run = match label {
+        MSG_GPU_I915_MAP => a[0] >> 40,
+        MSG_GPU_I915_VM | MSG_GPU_I915_CTX | MSG_GPU_I915_EXEC | MSG_GPU_I915_WAIT => a[2],
+        _ => 0,
+    };
+    if run != 0 && run != sys::getpid() {
+        return Err(ESTALE);
     }
     reap_shadows(d);
     let e = d.engine.as_mut().unwrap();
@@ -1149,7 +1163,7 @@ fn i915_call(d: &mut Drv, label: u32, a: [u64; 4]) -> Result<[u64; 2], i64> {
             _ => e.ctx_resets(a[1] as u32).map(|(g, i)| [g as u64, i as u64]).ok_or(ENOENT),
         },
         MSG_GPU_I915_MAP => {
-            let (vm, flags) = (a[0] as u32, (a[0] >> 32) as u32);
+            let (vm, flags) = (a[0] as u32, (a[0] >> 32) as u32 & 0xFF);
             let (va, dev, len) = (a[1], a[2], a[3]);
             if flags & 2 != 0 {
                 return e.unmap(hw, vm, va).map(|()| [0, 0]).map_err(eng_err);

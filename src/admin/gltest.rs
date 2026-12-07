@@ -61,7 +61,10 @@ pub fn run_if_asked(root: &str) {
     let _ = crate::fs::ZfsClient::write_file_by_path(&format!("{}{}", root, OUT), b"(no output)\n");
     say(&format!("running i915gl ({} bytes) in {}", prog.len(), root));
     let t0 = crate::arch::pit::ticks();
-    let tid = match super::linux::spawn_in_root(root, &["/bin/sh", "-c", SCRIPT], 0, 0) {
+    // (boot word `glany`, VMs only: the basic tests count on any renderer, so the gate and
+    // KWin on the GPU can be tried on virgl)
+    let script = if crate::arch::bootopts::say(&[b"glany"]) { format!("export I915GL_ANY=1; {}", SCRIPT) } else { String::from(SCRIPT) };
+    let tid = match super::linux::spawn_in_root(root, &["/bin/sh", "-c", &script], 0, 0) {
         Ok(t) => t,
         Err(e) => return say(&format!("cannot start it: {}", e)),
     };
@@ -82,9 +85,39 @@ pub fn run_if_asked(root: &str) {
         crate::println!("[gltest] {}", line);
     }
     say(&format!("done in {} ms", (crate::arch::pit::ticks() - t0) * 10));
+    // NUC run B: the results' 28 KiB of the log file were lost (the file held other data
+    // there): the summary goes into the log again later, by the sampler
+    let summary: Vec<&str> = text.lines().filter(|l| is_result(l)).collect();
+    *SUMMARY.lock() = summary.join("\n");
     gate(root, &text);
     // NUC run B: the desktop's CPU use while it runs (KWin on the GPU or in software)
     crate::task::spawn("gltest-cpu", cpu_sampler, crate::task::TaskPriority::Low);
+}
+
+/// The test's result lines (kept for the log's second copy).
+static SUMMARY: spin::Mutex<String> = spin::Mutex::new(String::new());
+
+/// Whether an output line of i915gl is one of its results (not Mesa's chatter).
+fn is_result(l: &str) -> bool {
+    l.starts_with("I915GL") || l.starts_with("--- run") || l.starts_with("exit ") || ["test ", "big ", "pattern ", "GL_RENDERER"].iter().any(|p| l.starts_with(&format!("[i915gl] {}", p)))
+}
+
+/// A line for the boot log only (not the console: NUC run B's screen filled with samples).
+fn log_only(line: &str) {
+    crate::arch::bootlog::append(format!("{}\r\n", line).as_bytes());
+}
+
+/// While this boot's gate has KWin's GPU compositing on: a death of kwin_wayland by a
+/// signal (`compat::linux::proc`) sends new sessions back to software (the marker says
+/// "off"; KWin's own restarts in the running session keep their environment). NUC run B.
+fn kwin_watch() {
+    let deaths = || crate::compat::linux::proc::KWIN_DEATHS.load(core::sync::atomic::Ordering::Acquire);
+    let first = deaths();
+    while deaths() == first {
+        crate::task::sleep_ms(1000);
+    }
+    let ok = crate::fs::ZfsClient::write_file_by_path(&format!("/ubuntu{}", MARKER), b"off\n").is_ok();
+    crate::println!("[gltest] kwin_wayland died by a signal: GPU compositing off for new sessions{}", if ok { "" } else { " (the marker could not be written)" });
 }
 
 /// The CPU sampler's output in the Linux root.
@@ -103,7 +136,8 @@ fn cpu_sampler() {
         Ok(t) => t,
         Err(e) => return crate::println!("[gltest cpu] cannot start the sampler: {}", e),
     };
-    crate::println!("[gltest cpu] sampling the desktop's CPU use every 10 s for 15 minutes (top)");
+    crate::println!("[gltest cpu] sampling the desktop's CPU use every 10 s for 15 minutes (top; in the log only)");
+    let mut repeated = 0;
     let mut done = 0usize;
     let mut buf = alloc::vec![0u8; 256 * 1024];
     loop {
@@ -114,9 +148,16 @@ fn cpu_sampler() {
         let end = buf[..n].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
         if end > done {
             for line in String::from_utf8_lossy(&buf[done..end]).lines() {
-                crate::println!("[gltest cpu] {}", line);
+                log_only(&format!("[gltest cpu] {}", line));
             }
             done = end;
+        }
+        // the GL test's results again (2 and 10 minutes after it)
+        repeated += 1;
+        if repeated == 6 || repeated == 30 {
+            for line in SUMMARY.lock().lines() {
+                log_only(&format!("[gltest again] {}", line));
+            }
         }
         if !alive || n >= buf.len() {
             break;
@@ -141,6 +182,9 @@ fn gate(root: &str, out: &str) {
     let fails = out.lines().filter(|l| l.starts_with("I915GL FAIL")).count();
     let asked = crate::arch::bootopts::say(&[b"kwingl"]);
     let on = basic >= 2 && asked;
+    if on {
+        crate::task::spawn("gltest-kwin", kwin_watch, crate::task::TaskPriority::Low);
+    }
     let id = if on { crate::compat::linux::fs::uuid_text(true) } else { String::from("off\n") };
     let wrote = crate::fs::ZfsClient::write_file_by_path(&format!("{}{}", root, MARKER), id.as_bytes()).is_ok();
     crate::println!(

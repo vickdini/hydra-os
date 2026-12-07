@@ -174,6 +174,12 @@ pub fn probe() -> Option<(Dev, Vec<(u32, u32)>, Vec<u8>, u32)> {
 /// The driver's INFO flags at the probe.
 static INFO_FLAGS: AtomicU64 = AtomicU64::new(0);
 
+/// wave14 GR: the run of the driver the render node's ids belong to (its process id, the
+/// generation's top bits): the driver refuses a call for another run (ESTALE).
+fn run() -> u64 {
+    GEN.load(Ordering::Acquire) >> 40
+}
+
 /// The Intel driver's render engine (`GPU_F_I915`): the device, its PCI id and revision.
 pub fn i915() -> Option<(I915Dev, u16, u8)> {
     let flags = INFO_FLAGS.load(Ordering::Acquire);
@@ -213,25 +219,25 @@ impl I915Dev {
 
 impl kms::i915::I915Hw for I915Dev {
     fn vm_new(&mut self) -> Result<u32, i64> {
-        call(MSG_GPU_I915_VM, [0, 0, 0, 0]).map(|[v, _]| v as u32)
+        call(MSG_GPU_I915_VM, [0, 0, run(), 0]).map(|[v, _]| v as u32)
     }
     fn vm_free(&mut self, vm: u32) -> Result<(), i64> {
-        call(MSG_GPU_I915_VM, [1, vm as u64, 0, 0]).map(|_| ())
+        call(MSG_GPU_I915_VM, [1, vm as u64, run(), 0]).map(|_| ())
     }
     fn ctx_new(&mut self, vm: u32) -> Result<u32, i64> {
-        call(MSG_GPU_I915_CTX, [0, vm as u64, 0, 0]).map(|[c, _]| c as u32)
+        call(MSG_GPU_I915_CTX, [0, vm as u64, run(), 0]).map(|[c, _]| c as u32)
     }
     fn ctx_free(&mut self, ctx: u32) -> Result<(), i64> {
-        call(MSG_GPU_I915_CTX, [1, ctx as u64, 0, 0]).map(|_| ())
+        call(MSG_GPU_I915_CTX, [1, ctx as u64, run(), 0]).map(|_| ())
     }
     fn ctx_resets(&mut self, ctx: u32) -> Result<(u32, u32), i64> {
-        call(MSG_GPU_I915_CTX, [2, ctx as u64, 0, 0]).map(|[g, i]| (g as u32, i as u32))
+        call(MSG_GPU_I915_CTX, [2, ctx as u64, run(), 0]).map(|[g, i]| (g as u32, i as u32))
     }
     fn map(&mut self, vm: u32, va: u64, dev: u64, len: u64, cached: bool) -> Result<(), i64> {
-        call(MSG_GPU_I915_MAP, [vm as u64 | (cached as u64) << 32, va, dev, len]).map(|_| ())
+        call(MSG_GPU_I915_MAP, [vm as u64 | (cached as u64) << 32 | run() << 40, va, dev, len]).map(|_| ())
     }
     fn unmap(&mut self, vm: u32, va: u64) -> Result<(), i64> {
-        call(MSG_GPU_I915_MAP, [vm as u64 | 2 << 32, va, 0, 0]).map(|_| ())
+        call(MSG_GPU_I915_MAP, [vm as u64 | 2 << 32 | run() << 40, va, 0, 0]).map(|_| ())
     }
     fn exec(&mut self, ctx: u32, batch: &[u32]) -> Result<u32, i64> {
         if batch.len() * 4 > STAGING {
@@ -243,7 +249,7 @@ impl kms::i915::I915Hw for I915Dev {
         let (_, p) = self.staging.as_ref().unwrap();
         // SAFETY: inside our mapping of the staging memory
         unsafe { core::ptr::copy_nonoverlapping(batch.as_ptr(), *p as *mut u32, batch.len()) };
-        call(MSG_GPU_I915_EXEC, [ctx as u64, batch.len() as u64, 0, 0]).map(|[s, _]| s as u32)
+        call(MSG_GPU_I915_EXEC, [ctx as u64, batch.len() as u64, run(), 0]).map(|[s, _]| s as u32)
     }
     fn completed(&self) -> u32 {
         match self.hws {
@@ -253,10 +259,21 @@ impl kms::i915::I915Hw for I915Dev {
         }
     }
     fn wait(&mut self, seqno: u32, ms: u64) -> Result<(), i64> {
-        call(MSG_GPU_I915_WAIT, [seqno as u64, ms, 0, 0]).map(|_| ())
+        call(MSG_GPU_I915_WAIT, [seqno as u64, ms, run(), 0]).map(|_| ())
     }
     fn timestamp(&mut self) -> Result<u64, i64> {
         call(MSG_GPU_I915_TIMESTAMP, [0; 4]).map(|[t, _]| t)
     }
+    // wave14 GR begin: a restarted driver (NUC run B: KWin aborted after `service kill
+    // intel_gpu`: batches went through the dead driver's staging memory)
+    fn instance(&self) -> u64 {
+        // (intel-gpu's generation: its process id from bit 40, console resets below)
+        GEN.load(Ordering::Acquire) >> 40
+    }
+    fn reattach(&mut self) {
+        self.staging = None;
+        self.hws = None;
+    }
+    // wave14 GR end
 }
 // wave14 GR end

@@ -2330,6 +2330,10 @@ fn dequeue() -> Action {
     }
 }
 
+/// wave14 GR: kwin_wayland deaths by a signal (`admin::gltest` turns GPU compositing off
+/// for new sessions after one).
+pub static KWIN_DEATHS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// Terminates the calling process because of `sig` (default action).
 ///
 /// # Arguments
@@ -2347,6 +2351,10 @@ fn die(sig: u32) -> ! {
         let comm = crate::lx::proc::comm_or_exe(tid, &exe);
         let name = core::str::from_utf8(&comm[..comm.iter().position(|&b| b == 0).unwrap_or(16)]).unwrap_or("?");
         crate::kprintln!("[linux] pid {} ({}, {}) killed by signal {}{}", pid, name, exe, sig, if core { " (core dumped)" } else { "" });
+        // wave14 GR: KWin on the GPU died: new sessions go back to software
+        if name == "kwin_wayland" {
+            KWIN_DEATHS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        }
     }
     set_exit_status(pid, (sig as i32) | if core { 0x80 } else { 0 });
     crate::task::exit_group();

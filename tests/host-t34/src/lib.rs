@@ -1473,6 +1473,8 @@ pub mod compat {
         }
         /// *stub*
         pub mod proc {
+            /// wave14 GR (gltest watches KWin)
+            pub static KWIN_DEATHS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
             pub fn take_status(tid: u64) -> Option<i32> {
                 crate::fake::with(|s| s.tasks.get_mut(&tid).and_then(|t| t.status.take()))
             }
