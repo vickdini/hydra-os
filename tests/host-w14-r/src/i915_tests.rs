@@ -60,13 +60,11 @@ impl I915Hw for ModelHw {
         s.e.unmap(&mut s.g, vm, va).map_err(err)
     }
     fn exec(&mut self, ctx: u32, batch: &[u32]) -> Result<u32, i64> {
-        // as the driver: a shadow at the top of the space
+        // as the driver: a checked shadow in the global GTT, started with privileges
         let s = &mut *self.0.lock().unwrap();
-        let vm = s.e.ctx_vm(ctx).ok_or(-2)?;
-        let va = (2u64 << 30) - (32 << 20);
-        let _ = s.e.unmap(&mut s.g, vm, va);
-        s.e.shadow_batch(&mut s.g, vm, va, batch).map_err(err)?;
-        s.e.submit(&mut s.g, ctx, va as u32).map_err(err)
+        s.e.ctx_vm(ctx).ok_or(-2)?;
+        let (_, g, _) = s.e.shadow_batch(&mut s.g, batch).map_err(err)?;
+        s.e.submit_checked(&mut s.g, ctx, g).map_err(err)
     }
     fn completed(&self) -> u32 {
         let s = &mut *self.0.lock().unwrap();

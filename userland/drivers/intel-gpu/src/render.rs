@@ -114,6 +114,8 @@ pub const PC_TEXTURE_INVALIDATE: u32 = 1 << 10;
 pub const PC_INSTRUCTION_INVALIDATE: u32 = 1 << 11;
 pub const PC_RT_FLUSH: u32 = 1 << 12;
 pub const PC_QW_WRITE: u32 = 1 << 14;
+pub const PC_STORE_DATA_INDEX: u32 = 1 << 21;
+pub const PC_LRI_POST_SYNC: u32 = 1 << 23;
 pub const PC_TLB_INVALIDATE: u32 = 1 << 18;
 pub const PC_CS_STALL: u32 = 1 << 20;
 pub const PC_GLOBAL_GTT: u32 = 1 << 24;
@@ -273,56 +275,55 @@ pub enum Refused {
     NoEnd,
 }
 
-/// The registers a batch may load and store (what Mesa's crocus uses on Haswell): pipeline
+/// The registers a batch may load and store: exactly what Mesa 26's crocus, blorp and
+/// mi_builder use on Haswell (traced from the source; docs/intel-render-design.md): pipeline
 /// statistics and the timestamp, MI_PREDICATE, the indirect-draw parameters, the command
 /// streamer's general-purpose registers, the stream-output counters and offsets, and the L3
 /// cache configuration. Without privileges the hardware may still refuse some of them;
 /// nothing outside this list reaches it.
 pub fn register_allowed(reg: u32) -> bool {
     matches!(reg,
-        0x2310..=0x237F   // pipeline statistics, PS_DEPTH_COUNT, TIMESTAMP
-        | 0x2400..=0x2447 // MI_PREDICATE_SRC0/1, DATA, RESULT; 3DPRIM_*
-        | 0x2600..=0x267F // CS_GPR (Haswell)
-        | 0x5200..=0x52FF // SO_NUM_PRIMS_WRITTEN, SO_PRIM_STORAGE_NEEDED, SO_WRITE_OFFSET
-        | 0xB010..=0xB03F // L3SQCREG1, L3CNTLREG2/3, SCRATCH1
-        | 0xE49C          // ROW_CHICKEN3
+        0x2290..=0x2297   // CS_INVOCATION_COUNT
+        | 0x2300..=0x235F // HS/DS/IA/VS/GS/CL/PS statistics, PS_DEPTH_COUNT, TIMESTAMP
+        | 0x2400..=0x241F // MI_PREDICATE_SRC0/1, DATA, RESULT
+        | 0x2420..=0x2447 // 3DPRIM_END_OFFSET .. 3DPRIM_BASE_VERTEX (indirect draws, blorp's copy)
+        | 0x2500..=0x250B // GPGPU_DISPATCHDIMX/Y/Z (indirect compute)
+        | 0x2600..=0x267F // CS_GPR0..15 (Haswell; MI_MATH)
+        | 0x5200..=0x521F // SO_NUM_PRIMS_WRITTEN0..3
+        | 0x5240..=0x525F // SO_PRIM_STORAGE_NEEDED0..3
+        | 0x5280..=0x528F // SO_WRITE_OFFSET0..3
+        | 0xB010          // L3SQCREG1
+        | 0xB020          // L3CNTLREG2
+        | 0xB024          // L3CNTLREG3
+        | 0xB038          // SCRATCH1
+        | 0xE49C          // CHICKEN3
     ) && reg & 3 == 0
 }
 
-/// The dword length of the command starting with `h`, `None` for a type the render engine
-/// does not run (2D, reserved).
-pub fn command_len(h: u32) -> Option<usize> {
-    match h >> 29 {
-        // MI: opcodes below 0x10 are one dword; the rest carry a length in bits 5:0 (7:0 for
-        // MI_LOAD_REGISTER_IMM's big lists)
-        0 => {
-            let op = h >> 23 & 0x3F;
-            if op < 0x10 {
-                Some(1)
-            } else if op == 0x22 {
-                Some((h & 0xFF) as usize + 2)
-            } else {
-                Some((h & 0x3F) as usize + 2)
-            }
-        }
-        // 3D, media and GPGPU: length in bits 7:0 (PIPELINE_SELECT and VF_STATISTICS are one dword)
-        3 => {
-            let top = h >> 16;
-            if top == 0x6904 || top == 0x780B {
-                Some(1)
-            } else {
-                Some((h & 0xFF) as usize + 2)
-            }
-        }
-        _ => None,
-    }
+// The render engine's Gen 7.5 commands: header mask and value, length field, bias, from
+// Mesa's genxml (tools/genxml_lengths.py; a wrong length would make the checker read data
+// as commands: NUC run A2 refused crocus's first batch after 3DSTATE_VF_STATISTICS, 0x680B,
+// was decoded as two dwords).
+include!("gen75_cmds.rs");
+
+/// The command of Gen 7.5's render engine whose header is `h`: its name and dword length;
+/// `None` for anything else (2D, video-engine and reserved headers).
+pub fn command(h: u32) -> Option<(&'static str, usize)> {
+    let &(_, _, lmask, shift, bias, fixed, name) = GEN75_COMMANDS.iter().find(|c| h & c.0 == c.1)?;
+    let n = if lmask == 0 { fixed.max(1) } else { ((h & lmask) >> shift) + bias };
+    Some((name, n as usize))
 }
 
-/// Checks batch `b` (dwords, from its start to its end) before the render engine runs it
-/// without privileges: every command must be one the engine runs, MI commands only from an
-/// allowed list, no global-GTT address bit, registers only from [`register_allowed`], no
-/// jump to another batch, and an end. A second line of defence: the hardware refuses
-/// privileged commands in such a batch too, but not every Gen 7 part checks every bit.
+/// The dword length of the command starting with `h` ([`command`]).
+pub fn command_len(h: u32) -> Option<usize> {
+    command(h).map(|(_, n)| n)
+}
+
+/// Checks batch `b` (dwords, from its start to its end) before the render engine runs its
+/// checked copy with privileges: every command must be one the engine runs (lengths from
+/// genxml), MI commands only from an allowed list, no global-GTT address bit, registers
+/// only from [`register_allowed`], no jump to another batch, and an end. The line that
+/// keeps privileged registers and the global GTT out of user batches.
 pub fn check_batch(b: &[u32]) -> Result<(), Refused> {
     let mut i = 0;
     while i < b.len() {
@@ -375,9 +376,13 @@ pub fn check_batch(b: &[u32]) -> Result<(), Refused> {
                 _ => return Err(Refused::Command(i, h)),
             }
         } else if h >> 16 == 0x7A00 {
-            // PIPE_CONTROL: no global-GTT post-sync address
-            if n >= 2 && c[1] & PC_GLOBAL_GTT != 0 {
+            // PIPE_CONTROL: no global-GTT post-sync address, no write into the status page
+            // (Store Data Index) and no register write (LRI post-sync operation)
+            if n >= 2 && c[1] & (PC_GLOBAL_GTT | PC_STORE_DATA_INDEX) != 0 {
                 return Err(Refused::GlobalGtt(i));
+            }
+            if n >= 2 && c[1] & PC_LRI_POST_SYNC != 0 {
+                return Err(Refused::Register(i, c.get(2).copied().unwrap_or(0)));
             }
         }
         i += n;

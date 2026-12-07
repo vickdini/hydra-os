@@ -268,10 +268,9 @@ struct Drv {
     engine: Option<engine::Engine>,
     /// wave14 GR: the staging memory shared with display-server (batches come through it).
     staging: Option<(MemObj, *mut u8)>,
-    /// wave14 GR: batch shadows in flight (address space, address, memory, sequence number)
-    /// and each space's shadow addresses.
-    shadows: Vec<(u32, u64, u64, u32, u64)>,
-    shadow_space: BTreeMap<u32, gtt::Space>,
+    /// wave14 GR: checked batch shadows in flight (memory, global-GTT address, sequence
+    /// number, bytes).
+    shadows: Vec<(u64, u32, u32, u64)>,
     /// wave14 GR: the PCI device id and revision (for Mesa, through display-server).
     pci_id: u16,
     pci_rev: u8,
@@ -917,7 +916,6 @@ fn main(args: &[&str]) {
         engine: None,
         staging: None,
         shadows: Vec::new(),
-        shadow_space: BTreeMap::new(),
         pci_id: 0,
         pci_rev: 0,
     };
@@ -1022,7 +1020,7 @@ fn main(args: &[&str]) {
 // wave14 GR begin
 /// The staging memory (1 MiB, shared with display-server): `[handle there, device address]`.
 const STAGING: u64 = 1 << 20;
-/// Batch shadows live in the top 64 MiB of every address space; display-server's buffers below.
+/// display-server's buffers stay below this address in every space (the top is kept free).
 const SHADOW_BASE: u64 = render::VM_SIZE - (64 << 20);
 const ETIME: i64 = -62;
 const EACCES: i64 = -13;
@@ -1044,10 +1042,9 @@ fn staging(d: &mut Drv) -> Result<[u64; 2], i64> {
 /// the engine starts afresh (also when the kernel stopped it).
 fn render_new_client(d: &mut Drv) {
     let Some(e) = d.engine.as_mut() else { return };
-    for (_, _, dev, _, _) in d.shadows.drain(..) {
-        engine::Plat::dma_free(&mut d.hw, dev);
+    for (dev, g, _, bytes) in d.shadows.drain(..) {
+        e.shadow_free(&mut d.hw, dev, g, bytes);
     }
-    d.shadow_space.clear();
     if let Err(x) = e.forget_all(&mut d.hw) {
         println!("[intel-gpu] render: restarting the engine for a new display-server failed: {:?}", x);
     }
@@ -1066,18 +1063,42 @@ fn eng_err(e: engine::Err) -> i64 {
     }
 }
 
+/// Logs a refused batch: why, the command's name, and the dwords around it (the first
+/// refusals only: enough to fix the checker from a NUC log).
+fn refused_log(dw: &[u32], r: render::Refused) {
+    static LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    let at = match r {
+        render::Refused::Truncated(i) | render::Refused::Command(i, _) | render::Refused::GlobalGtt(i) | render::Refused::Register(i, _) | render::Refused::Chain(i) => i,
+        render::Refused::NoEnd => dw.len(),
+    };
+    let name = dw.get(at).and_then(|&h| render::command(h)).map(|(n, _)| n).unwrap_or("unknown");
+    println!("[intel-gpu] render: batch refused: {:?} ({}) in a batch of {} dwords", r, name, dw.len());
+    if LOGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 3 {
+        // the commands before it, as decoded
+        let mut i = 0;
+        let mut trail: Vec<alloc::string::String> = Vec::new();
+        while i < dw.len() && i < at {
+            let n = render::command(dw[i]).map(|(n, l)| (n, l)).unwrap_or(("?", 1));
+            trail.push(alloc::format!("{}@{}", n.0, i));
+            i += n.1.max(1);
+        }
+        let from = trail.len().saturating_sub(8);
+        println!("[intel-gpu] render: before it: {}", trail[from..].join(" "));
+        let lo = at.saturating_sub(4);
+        let hi = (at + 8).min(dw.len());
+        let words: Vec<alloc::string::String> = dw[lo..hi].iter().map(|w| alloc::format!("{:08x}", w)).collect();
+        println!("[intel-gpu] render: dwords {}..{}: {}", lo, hi, words.join(" "));
+    }
+}
+
 /// Frees the shadows whose batches finished.
 fn reap_shadows(d: &mut Drv) {
     let Some(e) = d.engine.as_mut() else { return };
     let mut i = 0;
     while i < d.shadows.len() {
-        let (vm, va, dev, s, bytes) = d.shadows[i];
+        let (dev, g, s, bytes) = d.shadows[i];
         if e.done(&mut d.hw, s) {
-            let _ = e.unmap(&mut d.hw, vm, va);
-            engine::Plat::dma_free(&mut d.hw, dev);
-            if let Some(sp) = d.shadow_space.get_mut(&vm) {
-                sp.free(va, bytes);
-            }
+            e.shadow_free(&mut d.hw, dev, g, bytes);
             d.shadows.swap_remove(i);
         } else {
             i += 1;
@@ -1098,19 +1119,8 @@ fn i915_call(d: &mut Drv, label: u32, a: [u64; 4]) -> Result<[u64; 2], i64> {
             0 => e.vm_new(hw).map(|v| [v as u64, 0]).map_err(eng_err),
             _ => {
                 let vm = a[1] as u32;
-                // its shadows first (the space is idle when it goes)
+                // (the space is idle when it goes)
                 e.idle(hw, 2000);
-                let mut keep = Vec::new();
-                for sh in d.shadows.drain(..) {
-                    if sh.0 == vm {
-                        let _ = e.unmap(hw, vm, sh.1);
-                        engine::Plat::dma_free(hw, sh.2);
-                    } else {
-                        keep.push(sh);
-                    }
-                }
-                d.shadows = keep;
-                d.shadow_space.remove(&vm);
                 e.vm_free(hw, vm).map(|()| [0, 0]).map_err(eng_err)
             }
         },
@@ -1145,29 +1155,23 @@ fn i915_call(d: &mut Drv, label: u32, a: [u64; 4]) -> Result<[u64; 2], i64> {
             let mut dw = alloc::vec![0u32; n];
             // SAFETY: inside our mapping of the staging memory; copied before it is checked
             unsafe { core::ptr::copy_nonoverlapping(*p as *const u32, dw.as_mut_ptr(), n) };
-            let vm = e.ctx_vm(ctx).ok_or(ENOENT)?;
-            let sp = d.shadow_space.entry(vm).or_insert_with(|| gtt::Space::new(SHADOW_BASE, render::VM_SIZE));
-            let bytes = (n as u64 * 4).div_ceil(4096) * 4096;
-            let va = sp.alloc(bytes, 4096).ok_or(ENOSPC)?;
-            let dev = match e.shadow_batch(hw, vm, va, &dw) {
-                Ok(dev) => dev,
+            e.ctx_vm(ctx).ok_or(ENOENT)?;
+            let (dev, g, bytes) = match e.shadow_batch(hw, &dw) {
+                Ok(v) => v,
                 Err(x) => {
-                    sp.free(va, bytes);
                     if let engine::Err::Refused(r) = x {
-                        println!("[intel-gpu] render: batch refused: {:?}", r);
+                        refused_log(&dw, r);
                     }
                     return Err(eng_err(x));
                 }
             };
-            match e.submit(hw, ctx, va as u32) {
+            match e.submit_checked(hw, ctx, g) {
                 Ok(s) => {
-                    d.shadows.push((vm, va, dev, s, bytes));
+                    d.shadows.push((dev, g, s, bytes));
                     Ok([s as u64, 0])
                 }
                 Err(x) => {
-                    let _ = e.unmap(hw, vm, va);
-                    engine::Plat::dma_free(hw, dev);
-                    sp.free(va, bytes);
+                    e.shadow_free(hw, dev, g, bytes);
                     Err(eng_err(x))
                 }
             }

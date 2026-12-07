@@ -91,8 +91,8 @@ fn hang_detector_rules() {
 fn checker_passes_crocus_like_batches() {
     let b = [
         0x6904_0000,                    // PIPELINE_SELECT 3D
-        0x7801_0008, 1, 2, 3, 4, 5, 6, 7, 8, 9, // STATE_BASE_ADDRESS (10 dwords)
-        0x780B_0001,                    // 3DSTATE_VF_STATISTICS
+        0x6101_0008, 1, 2, 3, 4, 5, 6, 7, 8, 9, // STATE_BASE_ADDRESS (10 dwords)
+        0x680B_0001,                    // 3DSTATE_VF_STATISTICS (one dword: bit 0 enables)
         PIPE_CONTROL, PC_RT_FLUSH | PC_CS_STALL, 0, 0, 0,
         mi_lri(3), 0xB010, 1, 0xB020, 2, 0xB024, 3, // L3 config
         MI_SRM, 0x2358, 0x1000,         // timestamp to a buffer
@@ -127,7 +127,7 @@ fn checker_refuses_what_a_batch_must_not_do() {
     assert_eq!(check_batch(&[MI_BB_START | BB_PPGTT_HSW, 0, end]), Err(Refused::Chain(0)));
     // 2D commands, truncation, no end, odd LRI
     assert!(matches!(check_batch(&[0x5430_0006, 0, 0, 0, 0, 0, 0, 0, end]), Err(Refused::Command(0, _))));
-    assert_eq!(check_batch(&[0x7801_0008, 1, 2]), Err(Refused::Truncated(0)));
+    assert_eq!(check_batch(&[0x6101_0008, 1, 2]), Err(Refused::Truncated(0)));
     assert_eq!(check_batch(&[MI_NOOP, MI_NOOP]), Err(Refused::NoEnd));
     assert_eq!(check_batch(&[]), Err(Refused::NoEnd));
     assert!(matches!(check_batch(&[mi(0x22, 2), 0x2600, 1, 0x2604, end]), Err(Refused::Command(..))));
@@ -143,8 +143,135 @@ fn command_lengths() {
     assert_eq!(command_len(mi_lri(4)), Some(9));
     assert_eq!(command_len(PIPE_CONTROL), Some(5));
     assert_eq!(command_len(0x6904_0001), Some(1));
-    assert_eq!(command_len(0x780B_0000), Some(1));
-    assert_eq!(command_len(0x7801_0008), Some(10));
+    assert_eq!(command_len(0x680B_0001), Some(1)); // 3DSTATE_VF_STATISTICS
+    assert_eq!(command_len(0x6101_0008), Some(10)); // STATE_BASE_ADDRESS
+    assert_eq!(command_len(0x7917_0105), Some(0x107)); // 3DSTATE_SO_DECL_LIST: 9-bit length
+    assert_eq!(command_len(0x7000_0006), Some(8)); // MEDIA_VFE_STATE (not MFX_PIPE_MODE_SELECT)
+    assert_eq!(command(0x7B00_0005).map(|c| c.0), Some("3DPRIMITIVE"));
     assert_eq!(command_len(0x5000_0000), None);
     assert_eq!(command_len(0x2000_0000), None);
+}
+
+/// NUC run A2: crocus's first batch was refused at dword 121 (0x08000680, no command):
+/// 3DSTATE_VF_STATISTICS (0x680B0001, one dword) had been read as two, and the checker went
+/// on inside the next command's data. Decoded right, the same stream passes.
+#[test]
+fn vf_statistics_is_one_dword() {
+    let b = [0x680B_0001, PIPE_CONTROL, PC_CS_STALL, 0, 0, 0, MI_BATCH_BUFFER_END];
+    assert_eq!(check_batch(&b), Ok(()));
+}
+
+#[test]
+fn pipe_control_may_not_write_registers_or_the_status_page() {
+    let end = MI_BATCH_BUFFER_END;
+    assert_eq!(check_batch(&[PIPE_CONTROL, PC_STORE_DATA_INDEX | PC_QW_WRITE, 0x40, 0, 0, end]), Err(Refused::GlobalGtt(0)));
+    assert!(matches!(check_batch(&[PIPE_CONTROL, PC_LRI_POST_SYNC | PC_QW_WRITE, 0x2034, 0, 0, end]), Err(Refused::Register(0, _))));
+}
+
+/// Every 3D, media and GPGPU command of Gen 7.5's render engine (Mesa's genxml, the table
+/// crocus's own encoders are generated from) passes the checker at every length its field
+/// allows, and the decoder stays on the command boundaries in long mixed streams: a command
+/// crocus emits can never make the checker read data as a header.
+#[test]
+fn every_render_command_of_genxml_is_decoded_and_passes() {
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut rnd = |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as u32
+    };
+    let render: Vec<_> = GEN75_COMMANDS.iter().filter(|c| c.1 >> 29 == 3).collect();
+    assert!(render.len() > 80, "{} commands", render.len());
+    let header = |c: &(u32, u32, u32, u32, u32, u32, &str), len: u32| -> (u32, usize) {
+        if c.2 == 0 {
+            (c.1, c.5.max(1) as usize)
+        } else {
+            let field = (len - c.4) << c.3 & c.2;
+            (c.1 | field, (((c.1 | field) & c.2) >> c.3) as usize + c.4 as usize)
+        }
+    };
+    for c in &render {
+        let min = c.5.max(c.4).max(1);
+        for len in [min, min + 1, min + 7] {
+            let (h, n) = header(c, len);
+            if c.2 == 0 && len != min {
+                continue;
+            }
+            let mut b = vec![h];
+            b.extend(core::iter::repeat(0).take(n - 1));
+            if c.1 >> 16 == 0x7A00 && n >= 2 {
+                b[1] = PC_CS_STALL;
+            }
+            b.push(MI_BATCH_BUFFER_END);
+            assert_eq!(command_len(h), Some(n), "{} {:#x}", c.6, h);
+            assert_eq!(check_batch(&b), Ok(()), "{} {:#x} ({} dwords)", c.6, h, n);
+        }
+    }
+    // Mixed streams with the data dwords set to values that look like other headers
+    for _ in 0..200 {
+        let mut b = Vec::new();
+        let mut starts = Vec::new();
+        for _ in 0..60 {
+            let c = render[rnd(render.len() as u32) as usize];
+            let len = c.5.max(c.4).max(1) + if c.2 == 0 { 0 } else { rnd(5) };
+            let (h, n) = header(c, len);
+            starts.push(b.len());
+            b.push(h);
+            for _ in 1..n {
+                b.push(if c.1 >> 16 == 0x7A00 { 0 } else { 0x0800_0680 + rnd(4) });
+            }
+        }
+        b.push(MI_BATCH_BUFFER_END);
+        assert_eq!(check_batch(&b), Ok(()));
+        // the decoder's own walk visits exactly the starts
+        let mut i = 0;
+        let mut seen = Vec::new();
+        while i < b.len() - 1 {
+            seen.push(i);
+            i += command_len(b[i]).unwrap();
+        }
+        assert_eq!(seen, starts);
+    }
+}
+
+/// The MI commands crocus, blorp and mi_builder emit on Haswell (traced from Mesa 26's
+/// source) all pass with the registers they use; the rest of the MI commands are refused.
+#[test]
+fn mi_commands_crocus_uses_pass_and_the_others_are_refused() {
+    let end = MI_BATCH_BUFFER_END;
+    let ok: &[&[u32]] = &[
+        &[MI_NOOP],
+        &[mi(0x05, 0)],                                // MI_ARB_CHECK
+        &[mi(0x0C, 0)],                                // MI_PREDICATE
+        &[mi(0x1A, 2), 0, 0, 0],                       // MI_MATH (3 ALU dwords)
+        &[MI_STORE_DWORD_IMM, 0, 0x1000, 1],
+        &[mi(0x20, 3), 0, 0x1000, 1, 2],               // MI_STORE_DATA_IMM, a qword
+        &[mi_lri(2), 0x2440, 0, 0x2500, 1],            // 3DPRIM_BASE_VERTEX, GPGPU_DISPATCHDIMX
+        &[MI_SRM, 0x2290, 0x1000],                     // CS_INVOCATION_COUNT
+        &[MI_SRM, 0x2300, 0x1000],                     // HS_INVOCATION_COUNT
+        &[MI_LRM, 0x2508, 0x1000],                     // GPGPU_DISPATCHDIMZ
+        &[MI_LRM, 0x5284, 0x1000],                     // SO_WRITE_OFFSET1
+        &[MI_SRM, 0x5258, 0x1000],                     // SO_PRIM_STORAGE_NEEDED3
+        &[mi(0x2A, 1), 0x2678, 0x2400],                // LOAD_REGISTER_REG GPR15 -> SRC0
+        &[mi_lri(3), 0xB010, 0, 0xB020, 0, 0xB024, 0],
+        &[mi_lri(2), 0xB038, 0, 0xE49C, 0],
+    ];
+    for c in ok {
+        let mut b = c.to_vec();
+        b.push(end);
+        assert_eq!(check_batch(&b), Ok(()), "{:x?}", c);
+    }
+    for c in GEN75_COMMANDS.iter().filter(|c| c.1 >> 29 == 0) {
+        let op = c.1 >> 23 & 0x3F;
+        if [0x00, 0x05, 0x0A, 0x0C, 0x1A, 0x20, 0x22, 0x24, 0x29, 0x2A].contains(&op) {
+            continue;
+        }
+        let n = c.5.max(c.4).max(1) as usize;
+        let h = if c.2 == 0 { c.1 } else { c.1 | ((n as u32 - c.4) << c.3) };
+        let mut b = vec![h];
+        b.extend(core::iter::repeat(0).take(n - 1));
+        b.push(end);
+        assert!(check_batch(&b).is_err(), "{} passed", c.6);
+    }
 }

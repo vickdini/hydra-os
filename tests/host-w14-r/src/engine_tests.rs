@@ -122,15 +122,17 @@ fn user_batches_are_checked_and_copied() {
     e.map(&mut g, vm, 0x20_0000, data, 4096, true).unwrap();
     let c = e.ctx_new(&mut g, vm).unwrap();
     let bad = [MI_STORE_DWORD_IMM | MI_GLOBAL_GTT, 0, 0, 1, MI_BATCH_BUFFER_END];
-    assert!(matches!(e.shadow_batch(&mut g, vm, 0x10_0000, &bad), Err(Err::Refused(Refused::GlobalGtt(0)))));
+    assert!(matches!(e.shadow_batch(&mut g, &bad), Err(Err::Refused(Refused::GlobalGtt(0)))));
     assert_eq!(e.stats.refused, 1);
-    let good = [MI_STORE_DWORD_IMM, 0, 0x20_0000, 77, MI_BATCH_BUFFER_END, MI_NOOP];
-    let sh = e.shadow_batch(&mut g, vm, 0x10_0000, &good).unwrap();
-    let s = e.submit(&mut g, c, 0x10_0000).unwrap();
+    // a checked batch runs with privileges from the global GTT: its register load happens
+    // (Haswell drops it in batches without privileges) and its store goes through the PPGTT
+    let good = [mi_lri(1), CS_GPR0, 0x55, MI_STORE_DWORD_IMM, 0, 0x20_0000, 77, MI_SRM, CS_GPR0, 0x20_0004, MI_BATCH_BUFFER_END, MI_NOOP];
+    let (dev, sg, bytes) = e.shadow_batch(&mut g, &good).unwrap();
+    let s = e.submit_checked(&mut g, c, sg).unwrap();
     e.wait(&mut g, s, 100).unwrap();
     assert_eq!(g.rd(data), 77);
-    e.unmap(&mut g, vm, 0x10_0000).unwrap();
-    g.dma_free(sh);
+    assert_eq!(g.rd(data + 4), 0x55);
+    e.shadow_free(&mut g, dev, sg, bytes);
 }
 
 #[test]

@@ -63,9 +63,9 @@ Mesa (crocus) --ioctl--> renderD128 --> display-server (i915.rs: the i915 uAPI)
   batch, hang detection and reset. It starts with the boot word `intelrender`
   (`intelrender=test` adds the self tests; off by default until NUC run A proves it).
 - **Batches** come to the driver as dwords in the staging buffer. The driver checks them
-  (§4) and copies them into a **shadow** buffer of its own, mapped into the file's address
-  space above the range display-server hands out (the top 64 MiB of the 2 GiB space);
-  the ring starts the shadow, never the program's buffer.
+  (§3) and copies them into a **shadow** buffer of its own, mapped only in the global GTT;
+  the ring starts the shadow (with privileges, from the global GTT), never the program's
+  buffer.
 - **Completion:** the driver writes each batch's sequence number into the status page;
   display-server maps that page read-only (`MSG_GPU_I915_HWS`) and answers BUSY and
   short waits without a message.
@@ -84,41 +84,53 @@ graphics DMAR unit off (14-I), so the GPU's addresses are physical. The requirem
 **a program's batch must not read or write memory outside its own buffers, and must never
 get the global GTT or privileged registers.**
 
-### The choice: (b) full PPGTT per file + batches without privileges + a checker
+### The choice: (b) full PPGTT per file + a complete checker + privileged shadows
+
+This is Linux's scheme on Haswell, written anew from the PRMs and Mesa's genxml. It was
+first built with batches *without* privileges; NUC run A showed that Haswell then drops
+MI_LOAD_REGISTER_IMM, which crocus needs, and run A2 showed that a privileged batch from
+the global GTT runs it while its plain addresses still go through the PPGTT.
 
 1. **Full PPGTT per DRM file.** Each file gets its own Gen 7 page directory (512 entries,
    2 GiB). Only that file's buffers are mapped; every other entry points at one scratch
-   page. Batches run from the PPGTT (`MI_BATCH_BUFFER_START` with Haswell's PPGTT bit), so
-   every address a 3D or MI command uses without the global-GTT bit is translated through
-   that file's tables. Context switches load the file's directory (PP_DIR_BASE/DCLV) on the
-   ring before its batch.
-2. **Batches without privileges** (`MI_BATCH_BUFFER_START` with the non-secure bit). The
-   hardware then refuses privileged commands and the global-GTT bits in the batch (Gen 7's
-   "non-secure batch" rules).
-3. **A checker of our own** (`render::check_batch`, written from the PRMs, not from i915's
-   command parser) in front of every user batch: every command must have a known length
-   and run on the render engine; MI commands only from an allowed list (no
-   MI_BATCH_BUFFER_START: no chaining; no MI_SET_CONTEXT, MI_UPDATE_GTT, MI_DISPLAY_FLIP,
-   semaphores, MI_REPORT_PERF_COUNT, ...); no global-GTT bit on MI_STORE_DATA_IMM,
-   MI_STORE/LOAD_REGISTER_MEM or PIPE_CONTROL; registers in MI_LOAD_REGISTER_* /
-   MI_STORE_REGISTER_MEM only from crocus's list (§1); 2D (blitter) commands refused; the
-   batch must end. A refused batch fails with EACCES and is counted.
-4. **Shadow copies:** the checked dwords are copied into the driver's own buffer, so a
-   program cannot change a batch from the CPU after the check.
-5. **Hangs:** a batch whose sequence number does not move for 6 s, or whose command address
+   page. Every address a 3D, media or MI command uses without the global-GTT bit is
+   translated through that file's tables. Context switches load the file's directory
+   (PP_DIR_BASE/DCLV) on the ring before its batch.
+2. **A complete checker** (`render::check_batch`) in front of every user batch:
+   - lengths from Mesa's genxml for Gen 7.5 (`tools/genxml_lengths.py` generates
+     `gen75_cmds.rs`; the table crocus's own encoders come from), so the walk can never
+     take data for a header; render-engine commands only (no 2D, no video engine);
+   - MI commands only: NOOP, ARB_CHECK, BATCH_BUFFER_END, PREDICATE, MATH,
+     STORE_DATA_IMM, LOAD_REGISTER_IMM/MEM/REG, STORE_REGISTER_MEM (what crocus, blorp and
+     mi_builder emit on Haswell); no BATCH_BUFFER_START (no chaining), no SET_CONTEXT,
+     UPDATE_GTT, STORE_DATA_INDEX, semaphores, REPORT_PERF_COUNT, ...;
+   - no global-GTT bit on MI_STORE_DATA_IMM, MI_LOAD/STORE_REGISTER_MEM or PIPE_CONTROL,
+     and no PIPE_CONTROL Store Data Index (a write into the status page) or LRI post-sync
+     operation (a register write);
+   - registers only from crocus's list: statistics and the timestamp, MI_PREDICATE and
+     3DPRIM_*, GPGPU_DISPATCHDIM*, CS_GPR*, the stream-output counters and offsets, the L3
+     configuration, SCRATCH1, CHICKEN3;
+   - the batch must end. A refused batch fails with EACCES (as Linux's parser does; crocus
+     then aborts, as on Linux) and the driver logs the command and the dwords around it.
+3. **Privileged shadows in the global GTT:** the checked dwords are copied into the driver's
+   own buffer, mapped only in the global GTT, and started from there with privileges
+   (`MI_BATCH_BUFFER_START` without the PPGTT and non-secure bits). The program can change
+   the copy neither from the CPU (its memory is the driver's) nor from the GPU (the global
+   GTT is out of its batches' reach: every way to address it is refused).
+4. **Hangs:** a batch whose sequence number does not move for 6 s, or whose command address
    does not move for 1.5 s, is a hang: the engine is reset (GDRST), the guilty context is
    banned (Mesa sees the reset through GET_RESET_STATS and makes a new context), other
-   contexts are counted innocent and go on. Proven on the model; run A shows it on Haswell.
+   contexts are counted innocent and go on (NUC run A: found after 6.0 s, reset in 10 ms).
 
 ### What each part protects against
 
 | Threat | Stopped by |
 |---|---|
 | A batch writes/reads another program's or the kernel's memory by address | the PPGTT (only the file's buffers and the scratch page are mapped) |
-| A batch uses a global-GTT address (the framebuffer, other files' directories, the ring) | the hardware (non-secure batch) and the checker (refuses the bit) |
-| A batch loads a privileged register (ring, GTT, PP_DIR_BASE, display) | the hardware (non-secure LRI rules) and the checker (register list) |
-| A batch jumps to code that was not checked | the checker (no MI_BATCH_BUFFER_START), shadow copies |
-| A program rewrites its batch after the check (CPU) | shadow copies |
+| A batch uses a global-GTT address (the framebuffer, other files' directories, the ring, the shadows) | the checker (every global-GTT bit, Store Data Index) |
+| A batch loads a privileged register (ring, GTT, PP_DIR_BASE, display) | the checker (register list, no LRI post-sync) |
+| A batch jumps to code that was not checked | the checker (no MI_BATCH_BUFFER_START; lengths from genxml) |
+| A program rewrites its batch after the check (CPU or GPU) | shadow copies in the driver's memory, mapped only in the global GTT |
 | A program maps memory that is not a graphics buffer into its space | display-server's buffers only, and the kernel's `LX_MEM_DMA_HELD` check in the driver |
 | A batch hangs the GPU | hang detection, engine reset, the context banned |
 | The driver or display-server dies while the GPU runs | the kernel stops the render engine before their memory goes |
@@ -143,26 +155,18 @@ left for a later step (it needs no change to (b)).
 - Everything else passed: own batches, unmapped addresses, isolation between two address
   spaces, 20 context switches, the hang found after 6 s and reset in 10 ms with only the
   guilty context banned, 69 us per small batch waited for.
-- Run A2 adds `regs-secure`: the same commands in a batch of the driver's, started **with
-  privileges from the global GTT** (Linux's way for checked batches on Haswell). If LRI
-  runs there and plain stores still go through the PPGTT, checked user batches move to
-  that way (the checker becomes the line that keeps registers and the global GTT out, and
-  the shadow copies must then be out of the batch's own reach).
+- **Run A2** (`regs-secure`): in a batch of the driver's started with privileges from the
+  global GTT, LRI and SRM run and the plain store went through the PPGTT. crocus loaded
+  (`Mesa Intel(R) HD Graphics 5000 (HSW GT3)`, ES 3.2), but its first batch was refused:
+  3DSTATE_VF_STATISTICS (0x680B) had been decoded as two dwords, and the checker read data
+  as a header. Lengths now come from genxml, and user batches run the privileged way.
 
 ### What is left open
 
-- **The GPU can write the shadow.** Gen 7 PTEs have no read-only bit, so the shadow pages
-  are writable in the file's PPGTT: a batch could, from the GPU, overwrite a later batch's
-  checked copy (of the same file) before it runs. That batch still runs without
-  privileges and still sees only its own address space, so this undoes only the checker's
-  layer, not the PPGTT or the hardware's checks. Run A's `ggtt` and `regs` lines say what
-  Haswell itself enforces in non-secure batches; if the hardware dropped neither, the
-  shadows would have to move out of the program's reach (run checked shadows from the
-  global GTT as Linux does on Haswell, which needs the checker to be complete).
-- **Register commands may be dropped by the hardware** in non-secure batches (Haswell runs
-  Linux's parsed batches *with* privileges for that reason). If run A's `regs` line shows
-  LRI/SRM dropped, crocus's L3 setup, transform feedback, indirect draws and some queries
-  degrade (plain GL drawing does not need them). The fix then is the same as above.
+- **The checker is the line** for registers and the global GTT (batches run with
+  privileges, as Linux's parsed batches do on Haswell). It is complete by construction for
+  lengths (genxml) and small for the rest (an allow list), and host tests run every
+  render command of genxml and every MI command through it.
 - **No DMAR** (above). A bug in the driver's page-table code can still point the GPU at any
   physical page.
 - **Denial of service:** a program can keep the GPU busy with long, legal batches; only

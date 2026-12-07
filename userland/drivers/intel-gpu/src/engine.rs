@@ -5,10 +5,11 @@
 //! kept in the global GTT, page tables in DMA memory, unused entries on a scratch page),
 //! hardware contexts (`MI_SET_CONTEXT` images), sequence numbers written after each batch
 //! with a user interrupt, hang detection ([`render::Hang`]) and engine reset (GDRST),
-//! and the batch checker ([`render::check_batch`]) in front of every user batch, which
-//! the ring starts **without privileges from the PPGTT** (`MI_BATCH_BUFFER_START` with
-//! Haswell's non-secure and PPGTT bits): a batch reaches only the pages of its own address
-//! space and no privileged register or global-GTT address. See `docs/intel-render-design.md`.
+//! and the batch checker ([`render::check_batch`]) in front of every user batch, whose
+//! checked copy the ring starts with privileges from the global GTT (Linux's way on
+//! Haswell, which drops register loads in batches without privileges): a batch reaches only
+//! the pages of its own address space and no privileged register or global-GTT address.
+//! See `docs/intel-render-design.md`.
 //!
 //! Generic over [`Plat`] (registers, DMA memory, time) so that `tests/host-w14-r` runs the
 //! same code against a model GPU that executes the ring.
@@ -658,10 +659,12 @@ impl Engine {
 
     // ---------------------------------------------------------- user batches
 
-    /// Checks `dwords` and copies them into a fresh shadow buffer the program cannot write
-    /// from the CPU, mapped at `va` in `vm`: what [`Engine::submit`] then runs. The caller
-    /// frees the shadow with [`Engine::unmap`] + `dma_free` once the batch is done.
-    pub fn shadow_batch<P: Plat>(&mut self, p: &mut P, vm: u32, va: u64, dwords: &[u32]) -> Result<u64, Err> {
+    /// Checks `dwords` and copies them into a fresh shadow buffer of the driver's, mapped
+    /// only in the global GTT: what [`Engine::submit_checked`] then runs. The program can
+    /// write it neither from the CPU nor from the GPU (its batches reach the global GTT only
+    /// through the bits the checker refuses). Answers (memory, global-GTT address, bytes);
+    /// [`Engine::shadow_free`] once the batch is done.
+    pub fn shadow_batch<P: Plat>(&mut self, p: &mut P, dwords: &[u32]) -> Result<(u64, u32, u64), Err> {
         if let Err(r) = render::check_batch(dwords) {
             self.stats.refused += 1;
             return Err(Err::Refused(r));
@@ -671,11 +674,27 @@ impl Engine {
         for (i, d) in dwords.iter().enumerate() {
             p.mem_w32(dev + i as u64 * 4, *d);
         }
-        if let Err(e) = self.map(p, vm, va, dev, bytes, true) {
-            p.dma_free(dev);
-            return Err(e);
+        match self.ggtt_map(p, dev, bytes) {
+            Ok(g) => Ok((dev, g, bytes)),
+            Err(e) => {
+                p.dma_free(dev);
+                Err(e)
+            }
         }
-        Ok(dev)
+    }
+
+    /// Frees a shadow of [`Engine::shadow_batch`] (its batch finished).
+    pub fn shadow_free<P: Plat>(&mut self, p: &mut P, dev: u64, g: u32, bytes: u64) {
+        self.ggtt_unmap(p, g as u64, bytes);
+        p.dma_free(dev);
+    }
+
+    /// Runs a checked shadow ([`Engine::shadow_batch`]) in `ctx`: started with privileges
+    /// from the global GTT, as Linux runs checked batches on Haswell (which drops register
+    /// loads in batches without privileges, NUC run A); its addresses without the
+    /// global-GTT bit still go through `ctx`'s PPGTT (NUC run A2, `regs-secure`).
+    pub fn submit_checked<P: Plat>(&mut self, p: &mut P, ctx: u32, g: u32) -> Result<u32, Err> {
+        self.submit_secure_ggtt(p, ctx, g)
     }
 }
 
