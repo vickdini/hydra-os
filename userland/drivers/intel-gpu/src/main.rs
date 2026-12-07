@@ -53,6 +53,12 @@ extern crate alloc;
 mod dp;
 #[allow(dead_code)] // also the host tests' library
 mod edid;
+#[allow(dead_code)] // wave 14 GR: also the host tests' library
+mod engine;
+#[allow(dead_code)] // wave 14 GR: also the host tests' library
+mod render;
+#[allow(dead_code)] // wave 14 GR: also the host tests' library
+mod selftest;
 #[allow(dead_code)] // also the host tests' library
 mod gtt;
 #[allow(dead_code)] // also the host tests' library
@@ -97,10 +103,72 @@ const GTT_BASE: u64 = 256 << 20;
 /// is the kernel's `ggtt=` (the GGC register's GGMS field).
 const GTT_END_MAX: u64 = (2 << 20) / 4 * 4096;
 
-/// The MMIO window.
+/// The MMIO window (wave14 GR: and the render engine's DMA memory and interrupt line).
 struct Mmio {
     base: *mut u8,
+    /// DMA memory of the render engine: device address -> (object, our mapping, bytes).
+    dma: BTreeMap<u64, (MemObj, *mut u8, u64)>,
+    irq: Option<u8>,
 }
+
+// wave14 GR begin: the render engine's platform
+impl engine::Plat for Mmio {
+    fn r32(&mut self, off: u32) -> u32 {
+        self.mmio_r32(off)
+    }
+    fn w32(&mut self, off: u32, v: u32) {
+        self.mmio_w32(off, v)
+    }
+    fn now_us(&mut self) -> u64 {
+        Hw::now_us(self)
+    }
+    fn wait_irq(&mut self, ms: u64) {
+        match self.irq {
+            Some(line) => {
+                if sys::irq_wait(line, ms.max(1)).is_ok() {
+                    // the render engine's bits; the display's are polled from its registers
+                    let gt = self.mmio_r32(render::GTIIR);
+                    if gt != 0 {
+                        self.mmio_w32(render::GTIIR, gt);
+                    }
+                    let de = self.mmio_r32(DEIIR);
+                    if de != 0 {
+                        self.mmio_w32(DEIIR, de);
+                    }
+                    let _ = sys::irq_ack(line);
+                }
+            }
+            None => sys::sleep_ms(ms.max(1)),
+        }
+    }
+    fn dma(&mut self, bytes: u64) -> Option<u64> {
+        let (obj, dev) = MemObj::dma(bytes).ok()?;
+        let ptr = obj.map(0, bytes, hydra_rt::mem::PROT_RW).ok()?;
+        self.dma.insert(dev, (obj, ptr, bytes));
+        Some(dev)
+    }
+    fn dma_free(&mut self, dev: u64) {
+        if let Some((_obj, ptr, bytes)) = self.dma.remove(&dev) {
+            let _ = hydra_rt::mem::unmap(ptr, bytes);
+        }
+    }
+    fn mem_r32(&mut self, dev: u64) -> u32 {
+        match self.dma.range(..=dev).next_back() {
+            // SAFETY: inside our mapping of that object
+            Some((&d, &(_, p, len))) if dev + 4 <= d + len => unsafe { core::ptr::read_volatile(p.add((dev - d) as usize) as *const u32) },
+            _ => 0,
+        }
+    }
+    fn mem_w32(&mut self, dev: u64, v: u32) {
+        if let Some((&d, &(_, p, len))) = self.dma.range(..=dev).next_back() {
+            if dev + 4 <= d + len {
+                // SAFETY: as above
+                unsafe { core::ptr::write_volatile(p.add((dev - d) as usize) as *mut u32, v) }
+            }
+        }
+    }
+}
+// wave14 GR end
 
 impl Hw for Mmio {
     fn cfg_r32(&mut self, _dev: u8, _func: u8, _off: u8) -> u32 {
@@ -194,6 +262,8 @@ struct Drv {
     last_link_check: u64,
     stats: Stats,
     last_report: u64,
+    /// wave14 GR: the render engine (boot word `intelrender`).
+    engine: Option<engine::Engine>,
 }
 
 /// The AUX channel of DDI port `port` (A in the CPU, B-D in the PCH).
@@ -759,7 +829,7 @@ fn main(args: &[&str]) {
             return;
         }
     };
-    let mut hw = Mmio { base };
+    let mut hw = Mmio { base, dma: BTreeMap::new(), irq: None };
     if !modeset::power_well_on(&mut hw) {
         println!("[intel-gpu] the display power well did not come on: leaving the firmware's picture");
         return;
@@ -833,6 +903,7 @@ fn main(args: &[&str]) {
         last_link_check: 0,
         stats: Stats::default(),
         last_report: 0,
+        engine: None,
     };
     d.dpcd_for(fw.port, fw.kind);
     let lcpll = d.lcpll();
@@ -847,7 +918,10 @@ fn main(args: &[&str]) {
     }
     if let Some(line) = arg(args, "irq").and_then(num) {
         match sys::irq_register(line as u8) {
-            Ok(()) => d.irq = Some(line as u8),
+            Ok(()) => {
+                d.irq = Some(line as u8);
+                d.hw.irq = d.irq;
+            }
             Err(e) => println!("[intel-gpu] cannot take interrupt line {}: error {}; polling", line, e),
         }
     }
@@ -877,6 +951,11 @@ fn main(args: &[&str]) {
     if args.iter().any(|a| *a == "test") {
         d.self_test();
     }
+    // wave14 GR begin: the render engine (words intelrender, intelrender=test)
+    if args.iter().any(|a| *a == "render") {
+        d.engine = render_up(&mut d, args.iter().any(|a| *a == "rendertest"));
+    }
+    // wave14 GR end
     let endpoint = ENDPOINT_GPU_DEV;
     if let Err(e) = sys::svc_register(endpoint) {
         println!("[intel-gpu] cannot register on endpoint {:#x}: error {}", endpoint, e);
@@ -897,6 +976,12 @@ fn main(args: &[&str]) {
             d.hotplug();
             d.check_link();
             d.report();
+            // wave14 GR: hangs are found while nothing waits too
+            if let Some(e) = d.engine.as_mut() {
+                if e.check_hang(&mut d.hw) {
+                    println!("[intel-gpu] render: hang found and the engine reset: {}", e.last_hang.as_deref().unwrap_or(""));
+                }
+            }
             continue;
         }
         let rep = if req.label == MSG_SUPERVISOR_PING as u64 {
@@ -910,6 +995,35 @@ fn main(args: &[&str]) {
         let _ = sys::svc_reply(endpoint, id, &rep);
     }
 }
+
+// wave14 GR begin
+/// Brings the render engine up in a global-GTT range of its own (128 MiB: rings, status
+/// page, context images and the page directories of up to ~60 address spaces); `test`:
+/// the self tests (NUC run A). `None` (logged) when it does not come up: the display works on.
+fn render_up(d: &mut Drv, test: bool) -> Option<engine::Engine> {
+    let len = 128u64 << 20;
+    let Some(g) = d.space.alloc(len, 2 << 20) else {
+        println!("[intel-gpu] render: no global-GTT space left for the render engine");
+        return None;
+    };
+    let t0 = d.hw.now_us();
+    let mut e = match engine::Engine::new(&mut d.hw, gtt::Space::new(g, g + len)) {
+        Ok(e) => e,
+        Err(x) => {
+            println!("[intel-gpu] render: the engine did not come up: {:?}", x);
+            return None;
+        }
+    };
+    println!("[intel-gpu] render: engine up in {} us (ring 32 KiB, PPGTT 2 GiB per address space, GTT {:#x}+{:#x})", d.hw.now_us() - t0, g, len);
+    if test {
+        let o = selftest::run_all(&mut e, &mut d.hw);
+        for l in &o.lines {
+            println!("[intel-gpu] {}", l);
+        }
+    }
+    Some(e)
+}
+// wave14 GR end
 
 fn handle(d: &mut Drv, msg: &Message) -> Message {
     let a = msg.args;

@@ -148,6 +148,44 @@ pub fn to_console() {
     TO_CONSOLE.fetch_add(1, Ordering::Relaxed);
 }
 
+// wave14 GR begin
+/// Stops the render engine (its ring, then an engine reset), lock-free: when the driver
+/// goes away, before its DMA memory (ring, page tables, context images) is freed, and when
+/// display-server goes (the buffers its programs' batches use are freed with it). Nothing
+/// without the driver. The display is a separate reset domain: the picture stays.
+pub fn render_stop() {
+    let base = MMIO.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    let w = |off: u32, v: u32| unsafe { ((base + off as u64) as *mut u32).write_volatile(v) };
+    // SAFETY: inside the MMIO window (below 4 GiB, in the direct map)
+    let r = |off: u32| unsafe { ((base + off as u64) as *const u32).read_volatile() };
+    if r(0x203C) & 1 == 0 {
+        return; // the ring never ran
+    }
+    w(0x209C, 1 << 24 | 1 << 8); // MI_MODE: stop the ring
+    w(0x941C, 1 << 1); // GDRST: render
+    let mut n = 0u32;
+    while r(0x941C) & 2 != 0 && n < 5_000_000 {
+        core::hint::spin_loop();
+        n += 1;
+    }
+    w(0x203C, 0); // RING_CTL: off
+    RENDER_STOPS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Times [`render_stop`] stopped a running render engine (diagnostics).
+pub static RENDER_STOPS: AtomicU32 = AtomicU32::new(0);
+
+/// The render engine's words: `intelrender` offers it (the i915 render node),
+/// `intelrender=test` also runs its self tests at the driver's first start.
+pub fn render_words(has: impl Fn(&[u8]) -> bool) -> (bool, bool) {
+    let test = has(b"intelrender=test");
+    (test || has(b"intelrender"), test)
+}
+// wave14 GR end
+
 #[cfg(target_os = "uefi")]
 mod machine {
     use super::*;
@@ -234,6 +272,15 @@ mod machine {
         // The self test at the first start only (a restart takes over the running picture)
         if !restart && crate::arch::bootopts::words().has(b"intelgpu=test") {
             a.push(String::from("test"));
+        }
+        // wave14 GR: the render engine (self tests at the first start only)
+        let words = crate::arch::bootopts::words();
+        let (render, rtest) = render_words(|w| words.has(w));
+        if render {
+            a.push(String::from("render"));
+            if rtest && !restart {
+                a.push(String::from("rendertest"));
+            }
         }
         match crate::ipc::service::msi_line(&dev) {
             Some(line) => a.push(alloc::format!("irq={}", line)),

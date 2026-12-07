@@ -1,0 +1,196 @@
+//! The engine against the model GPU: bring-up, address spaces, contexts, submission, the
+//! hang reset and the self tests the NUC runs.
+
+use crate::engine::*;
+use crate::gtt::Space;
+use crate::model::Gpu;
+use crate::render::*;
+use crate::selftest;
+
+fn up() -> (Gpu, Engine) {
+    let mut g = Gpu::new();
+    let e = Engine::new(&mut g, Space::new(512 << 20, 640 << 20)).expect("engine up");
+    (g, e)
+}
+
+#[test]
+fn bring_up_programs_the_ring_and_ppgtt() {
+    let (mut g, e) = up();
+    assert_eq!(g.r32(RCS_BASE + RING_CTL), (RING_BYTES - 4096) | 1);
+    assert_eq!(g.r32(RCS_HWS_PGA) as u64 % 4096, 0);
+    assert!(g.r32(RCS_BASE + RING_GFX_MODE) & GFX_PPGTT_ENABLE != 0);
+    assert!(g.r32(FORCEWAKE_ACK_HSW) & 1 != 0);
+    assert_eq!(g.r32(RCS_BASE + RING_MI_MODE) & MI_MODE_STOP_RING, 0);
+    assert_eq!(g.r32(GTIMR) & GT_RENDER_USER, 0);
+    assert_eq!(e.last_seqno(), 0);
+}
+
+#[test]
+fn bring_up_fails_cleanly() {
+    let mut g = Gpu::new();
+    g.no_forcewake = true;
+    assert!(matches!(Engine::new(&mut g, Space::new(512 << 20, 640 << 20)), Err(Err::Hardware(_))));
+    let mut g = Gpu::new();
+    g.no_ring = true;
+    assert!(matches!(Engine::new(&mut g, Space::new(512 << 20, 640 << 20)), Err(Err::Hardware(_))));
+    let mut g = Gpu::new();
+    assert!(matches!(Engine::new(&mut g, Space::new(512 << 20, (512 << 20) + 8192)), Err(Err::NoSpace)));
+}
+
+#[test]
+fn self_tests_pass_on_the_model() {
+    let (mut g, mut e) = up();
+    let live = g.dma_live;
+    let o = selftest::run_all(&mut e, &mut g);
+    for l in &o.lines {
+        println!("{}", l);
+    }
+    assert_eq!(o.failed, 0, "{:#?}", o.lines);
+    assert!(o.lines.iter().any(|l| l.contains("ggtt: INFO") && l.contains("dropped by the hardware")));
+    assert!(o.lines.iter().any(|l| l.contains("regs: INFO") && l.contains("SRM dropped")));
+    assert!(g.bad_commands.is_empty(), "{:x?}", g.bad_commands);
+    assert_eq!(g.resets, 1);
+    // everything the tests made is gone again (the park image stays)
+    assert!(g.dma_live <= live + 1, "{} -> {}", live, g.dma_live);
+    // the engine still runs batches
+    let o2 = selftest::run_all(&mut e, &mut g);
+    assert_eq!(o2.failed, 0, "{:#?}", o2.lines);
+}
+
+#[test]
+fn self_tests_report_a_hardware_that_honours_the_ggtt_bit() {
+    let (mut g, mut e) = up();
+    g.drop_ggtt = false;
+    g.drop_regs = false;
+    let o = selftest::run_all(&mut e, &mut g);
+    assert_eq!(o.failed, 0);
+    assert!(o.lines.iter().any(|l| l.contains("ggtt: INFO") && l.contains("WRITTEN")));
+    assert!(o.lines.iter().any(|l| l.contains("LRI and SRM run")));
+    assert_eq!(g.ggtt_writes_nonpriv, 1);
+}
+
+#[test]
+fn contexts_switch_with_their_page_directory_first_and_restore_inhibit_once() {
+    let (mut g, mut e) = up();
+    let vm = e.vm_new(&mut g).unwrap();
+    let b = g.dma(4096).unwrap();
+    e.map(&mut g, vm, 0x1000, b, 4096, true).unwrap();
+    g.wr(b, MI_BATCH_BUFFER_END);
+    let c1 = e.ctx_new(&mut g, vm).unwrap();
+    let c2 = e.ctx_new(&mut g, vm).unwrap();
+    for c in [c1, c1, c2, c1] {
+        let s = e.submit(&mut g, c, 0x1000).unwrap();
+        e.wait(&mut g, s, 100).unwrap();
+    }
+    assert_eq!(g.set_contexts.len(), 3, "a switch only when the context changes");
+    assert!(g.set_contexts[0] & CTX_RESTORE_INHIBIT != 0);
+    assert!(g.set_contexts[1] & CTX_RESTORE_INHIBIT != 0);
+    assert!(g.set_contexts[2] & CTX_RESTORE_INHIBIT == 0, "c1's image is restored");
+    assert_eq!(e.stats.switches, 3);
+}
+
+#[test]
+fn mappings_are_checked_and_unmapped_pages_go_to_scratch() {
+    let (mut g, mut e) = up();
+    let vm = e.vm_new(&mut g).unwrap();
+    let m = g.dma(3 * 4096).unwrap();
+    e.map(&mut g, vm, 0x40_0000 - 4096, m, 3 * 4096, true).unwrap(); // crosses a page table
+    assert_eq!(e.translate(&mut g, vm, 0x40_0000 - 4096 + 8), Some(m + 8));
+    assert_eq!(e.translate(&mut g, vm, 0x40_1000), Some(m + 2 * 4096));
+    assert_eq!(e.translate(&mut g, vm, 0x40_2000), None);
+    assert_eq!(e.map(&mut g, vm, 0x40_0000, m, 4096, true), Err(Err::Invalid), "overlap");
+    assert_eq!(e.map(&mut g, vm, 0x123, m, 4096, true), Err(Err::Invalid), "unaligned");
+    assert_eq!(e.map(&mut g, vm, VM_SIZE - 4096, m, 8192, true), Err(Err::Invalid), "past 2 GiB");
+    e.unmap(&mut g, vm, 0x40_0000 - 4096).unwrap();
+    assert_eq!(e.translate(&mut g, vm, 0x40_0000), None);
+    assert_eq!(e.unmap(&mut g, vm, 0x40_0000 - 4096), Err(Err::NotFound));
+    // a space with contexts is not freed; without, it is, with its page tables
+    let c = e.ctx_new(&mut g, vm).unwrap();
+    assert_eq!(e.vm_free(&mut g, vm), Err(Err::Invalid));
+    e.ctx_free(&mut g, c).unwrap();
+    e.vm_free(&mut g, vm).unwrap();
+    assert_eq!(e.ctx_new(&mut g, vm), Err(Err::NotFound));
+}
+
+#[test]
+fn user_batches_are_checked_and_copied() {
+    let (mut g, mut e) = up();
+    let vm = e.vm_new(&mut g).unwrap();
+    let data = g.dma(4096).unwrap();
+    e.map(&mut g, vm, 0x20_0000, data, 4096, true).unwrap();
+    let c = e.ctx_new(&mut g, vm).unwrap();
+    let bad = [MI_STORE_DWORD_IMM | MI_GLOBAL_GTT, 0, 0, 1, MI_BATCH_BUFFER_END];
+    assert!(matches!(e.shadow_batch(&mut g, vm, 0x10_0000, &bad), Err(Err::Refused(Refused::GlobalGtt(0)))));
+    assert_eq!(e.stats.refused, 1);
+    let good = [MI_STORE_DWORD_IMM, 0, 0x20_0000, 77, MI_BATCH_BUFFER_END, MI_NOOP];
+    let sh = e.shadow_batch(&mut g, vm, 0x10_0000, &good).unwrap();
+    let s = e.submit(&mut g, c, 0x10_0000).unwrap();
+    e.wait(&mut g, s, 100).unwrap();
+    assert_eq!(g.rd(data), 77);
+    e.unmap(&mut g, vm, 0x10_0000).unwrap();
+    g.dma_free(sh);
+}
+
+#[test]
+fn the_ring_wraps_without_splitting_a_command() {
+    let (mut g, mut e) = up();
+    let vm = e.vm_new(&mut g).unwrap();
+    let b = g.dma(4096).unwrap();
+    let d = g.dma(4096).unwrap();
+    e.map(&mut g, vm, 0x1000, b, 4096, true).unwrap();
+    e.map(&mut g, vm, 0x2000, d, 4096, true).unwrap();
+    let c = e.ctx_new(&mut g, vm).unwrap();
+    for i in 0..2000u32 {
+        for (k, v) in [MI_STORE_DWORD_IMM, 0, 0x2000, i, MI_BATCH_BUFFER_END, 0].iter().enumerate() {
+            g.wr(b + k as u64 * 4, *v);
+        }
+        let s = e.submit(&mut g, c, 0x1000).unwrap();
+        e.wait(&mut g, s, 100).unwrap();
+        assert_eq!(g.rd(d), i);
+    }
+    assert!(g.bad_commands.is_empty());
+    assert_eq!(e.last_seqno(), 2000);
+}
+
+#[test]
+fn a_hang_bans_only_the_guilty_context() {
+    let (mut g, mut e) = up();
+    let vm = e.vm_new(&mut g).unwrap();
+    let b = g.dma(4096).unwrap();
+    let lp = g.dma(4096).unwrap();
+    e.map(&mut g, vm, 0x1000, b, 4096, true).unwrap();
+    e.map(&mut g, vm, 0x3000, lp, 4096, true).unwrap();
+    g.wr(b, MI_BATCH_BUFFER_END);
+    g.wr(lp, MI_BB_START | BB_PPGTT_HSW | BB_NON_SECURE_HSW);
+    g.wr(lp + 4, 0x3000);
+    let bad = e.ctx_new(&mut g, vm).unwrap();
+    let good = e.ctx_new(&mut g, vm).unwrap();
+    let s1 = e.submit(&mut g, bad, 0x3000).unwrap();
+    let s2 = e.submit(&mut g, good, 0x1000).unwrap();
+    assert!(e.wait(&mut g, s2, 20_000).is_ok());
+    assert!(e.done(&mut g, s1));
+    assert_eq!(e.stats.resets, 1);
+    assert_eq!(e.ctx_resets(bad), Some((1, 0)));
+    assert_eq!(e.ctx_resets(good), Some((0, 1)));
+    assert_eq!(e.submit(&mut g, bad, 0x1000), Err(Err::Banned));
+    let s3 = e.submit(&mut g, good, 0x1000).unwrap();
+    assert!(e.wait(&mut g, s3, 100).is_ok());
+    assert!(e.last_hang.as_deref().unwrap_or("").contains("guilty context"));
+}
+
+#[test]
+fn a_wait_times_out_without_a_hang_when_the_gpu_is_merely_slow() {
+    let (mut g, mut e) = up();
+    let vm = e.vm_new(&mut g).unwrap();
+    let b = g.dma(4096).unwrap();
+    e.map(&mut g, vm, 0x1000, b, 4096, true).unwrap();
+    g.wr(b, MI_BATCH_BUFFER_END);
+    let c = e.ctx_new(&mut g, vm).unwrap();
+    // the ring is stopped: nothing runs
+    g.w32(RCS_BASE + RING_MI_MODE, masked_on(MI_MODE_STOP_RING));
+    let s = e.submit(&mut g, c, 0x1000).unwrap();
+    assert_eq!(e.wait(&mut g, s, 50), Err(Err::Timeout));
+    assert_eq!(e.stats.resets, 0);
+    g.w32(RCS_BASE + RING_MI_MODE, masked_off(MI_MODE_STOP_RING));
+    assert!(e.wait(&mut g, s, 50).is_ok());
+}

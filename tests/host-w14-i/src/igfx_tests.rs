@@ -67,3 +67,15 @@ fn the_driver_is_on_by_default_and_off_with_nointelgpu_or_safe() {
     assert!(!driver_on(words(&["intelgpu", "nointelgpu"])));
     assert!(!driver_on(words(&["safe", "iommu=off", "cpus=1"])));
 }
+
+#[test]
+fn render_words_offer_the_engine_and_its_self_test() {
+    use crate::igfx::render_words;
+    let words = |list: &'static [&'static str]| move |w: &[u8]| list.iter().any(|x| x.as_bytes() == w);
+    assert_eq!(render_words(words(&[])), (false, false));
+    assert_eq!(render_words(words(&["intelrender"])), (true, false));
+    assert_eq!(render_words(words(&["intelrender=test"])), (true, true));
+    // without the driver (MMIO unknown) stopping the engine does nothing
+    crate::igfx::render_stop();
+    assert_eq!(crate::igfx::RENDER_STOPS.load(core::sync::atomic::Ordering::Relaxed), 0);
+}
