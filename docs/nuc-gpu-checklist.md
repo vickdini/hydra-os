@@ -179,6 +179,41 @@ administrator"). The restore window should say "The original Hydra kernel is bac
 back: the zip file, your notes from steps 1 to 4, and a photo of any window that says
 "STOPPED".
 
+## Run A: first 3D drawing on the graphics chip (about 20 minutes)
+
+This run switches on the chip's 3D part for the first time. The test version first tests it
+by itself, then runs a small drawing program, and writes everything into its log; only then
+does the desktop start. **You do not need to judge anything on the screen**: just let it run
+and note anything unusual. Use the kit `kit-gpu-render-a.zip`.
+
+### A. Put the test version on the stick (Windows PC, 3 minutes)
+
+As in run 1, part A, with `kit-gpu-render-a.zip`. This kit also adds a small test program
+to the stick: the window says **"Test program added: bin\i915gl.elf"** before "Done". If
+it says "STOPPED: ...", take a photo, send it, and stop here.
+
+### B. Start the NUC from the stick (about 10 minutes)
+
+1. Start the NUC from the stick as usual (F10, the stick's "UEFI" entry).
+2. After the start menu the screen may stay on the Hydra logo or show text lines starting
+   with `[gltest]` for **up to 5 minutes**. That is the test; do not press keys. Then the
+   desktop (or the login screen) appears as usual. Log in if it asks.
+3. Does the desktop look **as always**? Note anything different (black or striped areas,
+   flicker, windows that do not draw).
+4. Wait **1 minute**, then open the start menu > **Shut Down**, wait for "Hydra has
+   stopped", press Enter.
+
+**If something goes wrong** (the screen stays black or frozen for more than 6 minutes, a red
+"KERNEL PANIC" text): take a photo, wait one minute, hold the power button for 5 seconds,
+and go on with part C. Do not try again.
+
+### C. Bring the logs back and remove the test version (Windows PC, 3 minutes)
+
+As in run 1, part C (`read-hydra-logs.cmd`, then `hydra-test-restore.cmd`, both "Run as
+administrator"). The restore window should say "The original Hydra kernel is back" and
+"Removed the test program bin\i915gl.elf". Send back: the zip file, your notes from
+step 3, and photos of anything unusual.
+
 ## For the developers
 
 - The kit: `tools/nuc/make-test-kit.sh NAME "WORDS"` builds `kit-NAME/` and `kit-NAME.zip`
@@ -220,3 +255,14 @@ back: the zip file, your notes from steps 1 to 4, and a photo of any window that
   (start menu entries 2 and 3) also turns it off. If the NUC's picture is wrong with a new
   stick, choose entry 2 (safe start), or add `nointelgpu` to `\hydra\options.txt` on the
   stick's EFI partition. VMs have no Intel display device, so nothing changes there.
+
+- **Run A (14-R)**: words `intelrender=test gltest`, and the kit's `bin\i915gl.elf`
+  (`KIT_BIN=esp/bin/i915gl.elf`; `hydra-test-kernel` adds it to the stick's `\bin`, which
+  the kernel imports into the pool's `/bin` at start, and notes it as `added:` in
+  `test-kernel.txt`; `-Restore` deletes it from `\bin` again; the pool's copy stays,
+  unused). `intelrender` starts the render engine in `intel_gpu` and offers the i915 render
+  node; `=test` runs its self tests at the first start (`[intel-gpu] render test NAME:
+  PASS|FAIL|INFO ...`, then `render tests: N failed`). `gltest` makes the console run
+  `/bin/i915gl.elf` twice in `/ubuntu` before the desktop (`src/admin/gltest.rs`); its
+  output is in the log as `[gltest]` lines (`I915GL PASS <renderer>` or `I915GL FAIL ...`,
+  Mesa's loader lines, the times). See `docs/intel-render-design.md`.

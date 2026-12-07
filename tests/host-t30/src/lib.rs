@@ -203,6 +203,10 @@ pub mod host {
 }
 
 pub mod arch {
+    // wave14 GR: *stub* the render engine's stop when intel_gpu or display-server goes
+    pub mod igfx {
+        pub fn render_stop() {}
+    }
     // wave12 CK begin
     /// *stub* The keyboard lights `ipc/input.rs` sets and reads (`LX_OBJ_INPUT_CTL`).
     pub mod keyboard {

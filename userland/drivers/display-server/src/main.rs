@@ -376,6 +376,11 @@ fn report(last: kms::Stats) -> kms::Stats {
         println!("[display] 60s gpu flush: {} pictures, avg {} us", fnum, fns / fnum / 1000);
     }
     // wave14 GI end
+    // wave14 GR begin: the Intel render node (totals since start)
+    if let Some(i) = KMS.lock().as_ref().filter(|k| k.i915()).map(|k| k.i915_stats()) {
+        println!("[display] i915 totals: batches {}, relocations {}, binds {}, waits {}, errors {}", i.execs, i.relocs, i.binds, i.waits, i.errors);
+    }
+    // wave14 GR end
     if let Some(k) = KMS.lock().as_mut() {
         k.stats.copy_max_ns = 0;
         k.stats.cursor_max_ns = 0;

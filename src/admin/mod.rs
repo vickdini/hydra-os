@@ -29,6 +29,7 @@
 
 pub mod boot;
 pub mod console;
+pub mod gltest; // wave14 GR
 pub mod linux;
 pub mod net;
 pub mod proto;

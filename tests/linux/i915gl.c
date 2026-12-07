@@ -1,0 +1,299 @@
+/* i915gl: Mesa's crocus driver on Hydra's Intel render node (wave 14, Group R; NUC run A).
+ * Built like eglvirgl (no headers needed: `gcc -O1 i915gl.c -ldl`). Opens an EGL display on
+ * the surfaceless platform (Mesa picks the render node and, from its PCI ids, the driver),
+ * makes an OpenGL ES 2 context and checks, each by reading pixels back:
+ *   1. clears of a 64x64 renderbuffer (20 colours);
+ *   2. a shader draw: a quad textured from a 2x2 texture (vertex and fragment shaders,
+ *      vertex buffer, texture upload and sampling: the 3D pipeline end to end);
+ *   3. a 1024x1024 renderbuffer cleared and read back whole (big buffers, many batches).
+ * Prints EGL's and GL's strings (what eglinfo -B / glxinfo -B would) and the times.
+ * Marker: "I915GL PASS <renderer>" / "I915GL FAIL <why>". The renderer must be Haswell's
+ * (crocus: "... (HSW GT...)"), unless I915GL_ANY=1 is set (a virtual machine's virgl, to
+ * check the program itself). */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+typedef void *EGLDisplay, *EGLContext, *EGLConfig;
+typedef int EGLint;
+typedef unsigned int GLenum, GLuint, GLbitfield;
+typedef int GLint, GLsizei;
+typedef float GLfloat;
+typedef char GLchar;
+typedef intptr_t GLsizeiptr;
+
+#define EGL_PLATFORM_SURFACELESS_MESA 0x31DD
+#define EGL_VENDOR 0x3053
+#define EGL_VERSION 0x3054
+#define EGL_EXTENSIONS 0x3055
+#define EGL_CLIENT_APIS 0x308D
+#define EGL_NONE 0x3038
+#define EGL_OPENGL_ES_API 0x30A0
+#define EGL_CONTEXT_CLIENT_VERSION 0x3098
+#define EGL_RENDERABLE_TYPE 0x3040
+#define EGL_OPENGL_ES2_BIT 0x0004
+#define GL_RENDERER 0x1F01
+#define GL_VERSION 0x1F02
+#define GL_VENDOR 0x1F00
+#define GL_SHADING_LANGUAGE_VERSION 0x8B8C
+#define GL_FRAMEBUFFER 0x8D40
+#define GL_RENDERBUFFER 0x8D41
+#define GL_RGBA8 0x8058
+#define GL_COLOR_ATTACHMENT0 0x8CE0
+#define GL_FRAMEBUFFER_COMPLETE 0x8CD5
+#define GL_COLOR_BUFFER_BIT 0x4000
+#define GL_RGBA 0x1908
+#define GL_UNSIGNED_BYTE 0x1401
+#define GL_FLOAT 0x1406
+#define GL_TRIANGLE_STRIP 0x0005
+#define GL_ARRAY_BUFFER 0x8892
+#define GL_STATIC_DRAW 0x88E4
+#define GL_VERTEX_SHADER 0x8B31
+#define GL_FRAGMENT_SHADER 0x8B30
+#define GL_COMPILE_STATUS 0x8B81
+#define GL_LINK_STATUS 0x8B82
+#define GL_TEXTURE_2D 0x0DE1
+#define GL_TEXTURE0 0x84C0
+#define GL_TEXTURE_MIN_FILTER 0x2801
+#define GL_TEXTURE_MAG_FILTER 0x2800
+#define GL_NEAREST 0x2600
+#define GL_NO_ERROR 0
+
+#define LOAD(lib, name) name##_t name = (name##_t)dlsym(lib, #name)
+#define GL(name) name##_t name = (name##_t)eglGetProcAddress(#name)
+
+typedef EGLDisplay (*eglGetPlatformDisplay_t)(GLenum, void *, const intptr_t *);
+typedef int (*eglInitialize_t)(EGLDisplay, EGLint *, EGLint *);
+typedef int (*eglTerminate_t)(EGLDisplay);
+typedef const char *(*eglQueryString_t)(EGLDisplay, EGLint);
+typedef int (*eglBindAPI_t)(GLenum);
+typedef int (*eglChooseConfig_t)(EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *);
+typedef EGLContext (*eglCreateContext_t)(EGLDisplay, EGLConfig, EGLContext, const EGLint *);
+typedef int (*eglDestroyContext_t)(EGLDisplay, EGLContext);
+typedef int (*eglMakeCurrent_t)(EGLDisplay, void *, void *, EGLContext);
+typedef void *(*eglGetProcAddress_t)(const char *);
+typedef EGLint (*eglGetError_t)(void);
+typedef const unsigned char *(*glGetString_t)(GLenum);
+typedef GLenum (*glGetError_t)(void);
+typedef void (*glGenFramebuffers_t)(GLsizei, GLuint *);
+typedef void (*glBindFramebuffer_t)(GLenum, GLuint);
+typedef void (*glGenRenderbuffers_t)(GLsizei, GLuint *);
+typedef void (*glBindRenderbuffer_t)(GLenum, GLuint);
+typedef void (*glRenderbufferStorage_t)(GLenum, GLenum, GLsizei, GLsizei);
+typedef void (*glFramebufferRenderbuffer_t)(GLenum, GLenum, GLenum, GLuint);
+typedef GLenum (*glCheckFramebufferStatus_t)(GLenum);
+typedef void (*glViewport_t)(GLint, GLint, GLsizei, GLsizei);
+typedef void (*glClearColor_t)(GLfloat, GLfloat, GLfloat, GLfloat);
+typedef void (*glClear_t)(GLbitfield);
+typedef void (*glReadPixels_t)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
+typedef void (*glFinish_t)(void);
+typedef GLuint (*glCreateShader_t)(GLenum);
+typedef void (*glShaderSource_t)(GLuint, GLsizei, const GLchar *const *, const GLint *);
+typedef void (*glCompileShader_t)(GLuint);
+typedef void (*glGetShaderiv_t)(GLuint, GLenum, GLint *);
+typedef void (*glGetShaderInfoLog_t)(GLuint, GLsizei, GLsizei *, GLchar *);
+typedef GLuint (*glCreateProgram_t)(void);
+typedef void (*glAttachShader_t)(GLuint, GLuint);
+typedef void (*glBindAttribLocation_t)(GLuint, GLuint, const GLchar *);
+typedef void (*glLinkProgram_t)(GLuint);
+typedef void (*glGetProgramiv_t)(GLuint, GLenum, GLint *);
+typedef void (*glUseProgram_t)(GLuint);
+typedef GLint (*glGetUniformLocation_t)(GLuint, const GLchar *);
+typedef void (*glUniform1i_t)(GLint, GLint);
+typedef void (*glGenBuffers_t)(GLsizei, GLuint *);
+typedef void (*glBindBuffer_t)(GLenum, GLuint);
+typedef void (*glBufferData_t)(GLenum, GLsizeiptr, const void *, GLenum);
+typedef void (*glVertexAttribPointer_t)(GLuint, GLint, GLenum, unsigned char, GLsizei, const void *);
+typedef void (*glEnableVertexAttribArray_t)(GLuint);
+typedef void (*glDrawArrays_t)(GLenum, GLint, GLsizei);
+typedef void (*glGenTextures_t)(GLsizei, GLuint *);
+typedef void (*glBindTexture_t)(GLenum, GLuint);
+typedef void (*glActiveTexture_t)(GLenum);
+typedef void (*glTexParameteri_t)(GLenum, GLenum, GLint);
+typedef void (*glTexImage2D_t)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
+
+static double ms_since(struct timespec *t0) {
+    struct timespec t1;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    return (t1.tv_sec - t0->tv_sec) * 1e3 + (t1.tv_nsec - t0->tv_nsec) / 1e6;
+}
+
+static int near(const unsigned char *px, int r, int g, int b) {
+    return abs(px[0] - r) <= 2 && abs(px[1] - g) <= 2 && abs(px[2] - b) <= 2 && px[3] == 255;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    void *egl = dlopen("libEGL.so.1", RTLD_NOW);
+    if (!egl) { printf("I915GL FAIL no libEGL: %s\n", dlerror()); return 1; }
+    LOAD(egl, eglGetPlatformDisplay); LOAD(egl, eglInitialize); LOAD(egl, eglTerminate); LOAD(egl, eglQueryString); LOAD(egl, eglBindAPI);
+    LOAD(egl, eglChooseConfig); LOAD(egl, eglCreateContext); LOAD(egl, eglDestroyContext); LOAD(egl, eglMakeCurrent); LOAD(egl, eglGetProcAddress); LOAD(egl, eglGetError);
+    if (!eglGetPlatformDisplay) { printf("I915GL FAIL no eglGetPlatformDisplay\n"); return 1; }
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    EGLDisplay d = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, NULL, NULL);
+    EGLint maj = 0, min = 0;
+    if (!d || !eglInitialize(d, &maj, &min)) { printf("I915GL FAIL eglInitialize (error %#x)\n", eglGetError()); return 1; }
+    printf("[i915gl] EGL %d.%d, vendor %s, version %s, APIs %s (%.1f ms)\n", maj, min, eglQueryString(d, EGL_VENDOR), eglQueryString(d, EGL_VERSION), eglQueryString(d, EGL_CLIENT_APIS), ms_since(&t0));
+    printf("[i915gl] EGL extensions: %s\n", eglQueryString(d, EGL_EXTENSIONS));
+    eglBindAPI(EGL_OPENGL_ES_API);
+    EGLint attrs[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE};
+    EGLConfig cfg = NULL;
+    EGLint n = 0;
+    eglChooseConfig(d, attrs, &cfg, 1, &n);
+    EGLint cattrs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    EGLContext c = eglCreateContext(d, n ? cfg : NULL, NULL, cattrs);
+    if (!c || !eglMakeCurrent(d, NULL, NULL, c)) { printf("I915GL FAIL context (error %#x, %d configs)\n", eglGetError(), n); return 1; }
+    GL(glGetString); GL(glGetError); GL(glGenFramebuffers); GL(glBindFramebuffer); GL(glGenRenderbuffers); GL(glBindRenderbuffer); GL(glRenderbufferStorage);
+    GL(glFramebufferRenderbuffer); GL(glCheckFramebufferStatus); GL(glViewport); GL(glClearColor); GL(glClear); GL(glReadPixels); GL(glFinish);
+    GL(glCreateShader); GL(glShaderSource); GL(glCompileShader); GL(glGetShaderiv); GL(glGetShaderInfoLog); GL(glCreateProgram); GL(glAttachShader);
+    GL(glBindAttribLocation); GL(glLinkProgram); GL(glGetProgramiv); GL(glUseProgram); GL(glGetUniformLocation); GL(glUniform1i);
+    GL(glGenBuffers); GL(glBindBuffer); GL(glBufferData); GL(glVertexAttribPointer); GL(glEnableVertexAttribArray); GL(glDrawArrays);
+    GL(glGenTextures); GL(glBindTexture); GL(glActiveTexture); GL(glTexParameteri); GL(glTexImage2D);
+    const char *renderer = (const char *)glGetString(GL_RENDERER);
+    printf("[i915gl] GL_VENDOR %s\n[i915gl] GL_RENDERER %s\n[i915gl] GL_VERSION %s\n[i915gl] GLSL %s\n", glGetString(GL_VENDOR), renderer, glGetString(GL_VERSION), glGetString(GL_SHADING_LANGUAGE_VERSION));
+    char why[256] = "";
+
+    /* 1. clears */
+    GLuint fb, rb;
+    glGenFramebuffers(1, &fb);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glGenRenderbuffers(1, &rb);
+    glBindRenderbuffer(GL_RENDERBUFFER, rb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 64, 64);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { printf("I915GL FAIL framebuffer incomplete\n"); return 1; }
+    glViewport(0, 0, 64, 64);
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int bad = 0;
+    for (int i = 0; i < 20; i++) {
+        float g = i / 20.0f;
+        glClearColor(0.25f, g, 0.75f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        unsigned char px[4] = {0};
+        glReadPixels(10, 10, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        int want = (int)(g * 255 + 0.5f);
+        if (!near(px, 64, want, 191)) {
+            printf("[i915gl] clear %d: pixel %u,%u,%u,%u (want 64,%d,191,255)\n", i, px[0], px[1], px[2], px[3], want);
+            bad++;
+        }
+    }
+    printf("[i915gl] test clears: %s; 20 clears + read backs in %.1f ms\n", bad ? "FAIL" : "PASS", ms_since(&t0));
+    if (bad) strcat(why, "clears; ");
+
+    /* 2. a textured quad through shaders */
+    static const char *vs = "attribute vec2 pos; varying vec2 uv; void main() { uv = pos * 0.5 + 0.5; gl_Position = vec4(pos, 0.0, 1.0); }";
+    static const char *fs = "precision mediump float; varying vec2 uv; uniform sampler2D tex; void main() { gl_FragColor = texture2D(tex, uv); }";
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    GLuint sh[2] = {glCreateShader(GL_VERTEX_SHADER), glCreateShader(GL_FRAGMENT_SHADER)};
+    const char *src[2] = {vs, fs};
+    int draw_ok = 1;
+    for (int i = 0; i < 2; i++) {
+        glShaderSource(sh[i], 1, &src[i], NULL);
+        glCompileShader(sh[i]);
+        GLint ok = 0;
+        glGetShaderiv(sh[i], GL_COMPILE_STATUS, &ok);
+        if (!ok) {
+            char log[512] = "";
+            glGetShaderInfoLog(sh[i], sizeof log, NULL, log);
+            printf("[i915gl] shader %d does not compile: %s\n", i, log);
+            draw_ok = 0;
+        }
+    }
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, sh[0]);
+    glAttachShader(prog, sh[1]);
+    glBindAttribLocation(prog, 0, "pos");
+    glLinkProgram(prog);
+    GLint linked = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (!linked) { printf("[i915gl] the program does not link\n"); draw_ok = 0; }
+    double compile_ms = ms_since(&t0);
+    if (draw_ok) {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        glUseProgram(prog);
+        static const unsigned char texels[16] = {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255};
+        GLuint tex;
+        glGenTextures(1, &tex);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+        glUniform1i(glGetUniformLocation(prog, "tex"), 0);
+        static const float quad[8] = {-1, -1, 1, -1, -1, 1, 1, 1};
+        GLuint vb;
+        glGenBuffers(1, &vb);
+        glBindBuffer(GL_ARRAY_BUFFER, vb);
+        glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+        glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, 0);
+        glEnableVertexAttribArray(0);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        /* bottom-left red, bottom-right green, top-left blue, top-right white */
+        static const int at[4][2] = {{16, 16}, {48, 16}, {16, 48}, {48, 48}};
+        static const int want[4][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 255}};
+        for (int i = 0; i < 4; i++) {
+            unsigned char px[4] = {0};
+            glReadPixels(at[i][0], at[i][1], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            if (!near(px, want[i][0], want[i][1], want[i][2])) {
+                printf("[i915gl] draw: pixel %d,%d is %u,%u,%u,%u (want %d,%d,%d,255)\n", at[i][0], at[i][1], px[0], px[1], px[2], px[3], want[i][0], want[i][1], want[i][2]);
+                draw_ok = 0;
+            }
+        }
+        printf("[i915gl] test draw: %s; shaders compiled in %.1f ms, textured quad drawn and read in %.1f ms (GL error %#x)\n", draw_ok ? "PASS" : "FAIL", compile_ms, ms_since(&t0), glGetError());
+    } else {
+        printf("[i915gl] test draw: FAIL (no program)\n");
+    }
+    if (!draw_ok) strcat(why, "draw; ");
+
+    /* 3. a big renderbuffer */
+    GLuint fb2, rb2;
+    glGenFramebuffers(1, &fb2);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb2);
+    glGenRenderbuffers(1, &rb2);
+    glBindRenderbuffer(GL_RENDERBUFFER, rb2);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 1024, 1024);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb2);
+    int big_ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    unsigned char *all = malloc(1024 * 1024 * 4);
+    if (big_ok && all) {
+        glViewport(0, 0, 1024, 1024);
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        int wrong = 0;
+        for (int f = 0; f < 10; f++) {
+            glClearColor(f / 10.0f, 0.5f, 1.0f - f / 10.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glReadPixels(0, 0, 1024, 1024, GL_RGBA, GL_UNSIGNED_BYTE, all);
+            int r = (int)(f / 10.0f * 255 + 0.5f), b = (int)((1.0f - f / 10.0f) * 255 + 0.5f);
+            for (int p = 0; p < 1024 * 1024; p += 4099)
+                if (!near(all + p * 4, r, 128, b)) wrong++;
+        }
+        big_ok = wrong == 0;
+        printf("[i915gl] test big: %s; 10 clears + full read backs of 1024x1024 in %.1f ms (%d wrong samples)\n", big_ok ? "PASS" : "FAIL", ms_since(&t0), wrong);
+    } else {
+        printf("[i915gl] test big: FAIL (no 1024x1024 framebuffer)\n");
+        big_ok = 0;
+    }
+    free(all);
+    if (!big_ok) strcat(why, "big; ");
+    glFinish();
+    eglMakeCurrent(d, NULL, NULL, NULL);
+    eglDestroyContext(d, c);
+    eglTerminate(d);
+
+    const char *any = getenv("I915GL_ANY");
+    int hsw = renderer && (strstr(renderer, "HSW") || strstr(renderer, "Haswell"));
+    if (!hsw && !(any && *any == '1')) strcat(why, "not Haswell's renderer (crocus); ");
+    if (why[0]) {
+        printf("I915GL FAIL %s(renderer %s)\n", why, renderer ? renderer : "none");
+        return 1;
+    }
+    printf("I915GL PASS %s\n", renderer);
+    return 0;
+}

@@ -103,6 +103,11 @@ pub fn options_text(opts: &[u8]) -> ([u8; 512], usize) {
 /// The console is also reachable from the desktop on the first virtual terminal
 /// (Ctrl+Alt+F1).
 fn start_desktop(emergency: bool) {
+    // wave14 GR begin: NUC run A's GL test (boot word `gltest`), before the desktop
+    if !emergency {
+        super::gltest::run_if_asked("/ubuntu");
+    }
+    // wave14 GR end
     let key = crate::console::read_key().is_some();
     let asked = crate::arch::fwcfg::read_file("opt/hydra/boot").is_some_and(|v| v.starts_with(b"shell") || v.starts_with(b"emergency"))
         || crate::arch::bootopts::say(&[b"nodesktop"]); // wave11 GH: start menu entry 3
