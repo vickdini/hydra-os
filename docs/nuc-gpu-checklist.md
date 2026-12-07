@@ -145,6 +145,40 @@ for 5 seconds, and go on with part C. Do not try again.
 
 As in run 1, part C. Send back: the zip file and your notes from steps 1 to 5.
 
+## Run 4: a short check of the final driver (about 10 minutes)
+
+Use the kit `kit-gpu-run4.zip`. Like run 3, there is no self test at the start. This run also
+tests the new versions of the put-on and take-off scripts.
+
+### A. Put the test version on the stick (Windows PC, 3 minutes)
+
+As in run 1, part A, with `kit-gpu-run4.zip`. If a test version from an earlier run is still
+on the stick, the script replaces it. If the window says "STOPPED: ... BOOTX64.ORG is
+damaged", take a photo, send it, and stop here (the stick is unchanged).
+
+### B. Start the NUC from the stick (about 5 minutes)
+
+1. Start the NUC from the stick as usual and log in. **Is the picture there**, and does the
+   desktop look as always?
+2. Drag the "You are trying Hydra" window in circles for **about 20 seconds**. Smooth?
+3. **One restart:** press Ctrl+Alt+F1 (log in on the text screen if it asks), type
+   `service kill intel_gpu after 15` and press Enter, then at once press Ctrl+Alt+F2.
+   Wait 30 seconds, then drag the window again for 20 seconds. Did the picture stay, with
+   no white lines, as smooth as before?
+4. Press **Ctrl+Alt+F1**, then **Ctrl+Alt+F2**: text screen, then desktop back?
+5. Open the start menu > **Shut Down**, wait for "Hydra has stopped", press Enter.
+
+**If something goes wrong** (the screen stays black for more than a minute, the NUC
+freezes, a red "KERNEL PANIC" text): take a photo, wait one minute, hold the power button
+for 5 seconds, and go on with part C. Do not try again.
+
+### C. Bring the logs back and remove the test version (Windows PC, 3 minutes)
+
+As in run 1, part C (`read-hydra-logs.cmd`, then `hydra-test-restore.cmd`, both "Run as
+administrator"). The restore window should say "The original Hydra kernel is back". Send
+back: the zip file, your notes from steps 1 to 4, and a photo of any window that says
+"STOPPED".
+
 ## For the developers
 
 - The kit: `tools/nuc/make-test-kit.sh NAME "WORDS"` builds `kit-NAME/` and `kit-NAME.zip`
