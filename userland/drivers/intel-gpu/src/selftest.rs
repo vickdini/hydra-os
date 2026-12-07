@@ -8,6 +8,10 @@
 //!   ours (the hardware must drop it: INFO says whether it did);
 //! - `regs`: a batch without privileges loads CS_GPR0 and stores it and the timestamp
 //!   (INFO: whether Haswell runs register commands in such batches);
+//! - `regs-secure`: the same register commands in a batch of ours started with privileges
+//!   from the global GTT (Linux's way for checked batches on Haswell), its store without
+//!   the global-GTT bit: INFO whether LRI runs then and the store still goes through the
+//!   PPGTT;
 //! - `unmapped`: a write to an address its space does not map lands on the scratch page;
 //! - `isolation`: two address spaces; B writes at A's buffer's address: A's buffer unchanged;
 //! - `switch`: alternating contexts keep their own values (two contexts, 20 batches);
@@ -117,6 +121,22 @@ pub fn run_all<P: Plat>(e: &mut Engine, p: &mut P) -> Outcome {
     let r = run(e, p, ca, batch, &[mi_lri(1), CS_GPR0, 0x1234_5678, MI_SRM, CS_GPR0, (DATA_VA + 8) as u32, MI_SRM, RCS_TIMESTAMP, (DATA_VA + 16) as u32], 1000);
     let (g0, ts) = (p.mem_r32(data + 8), p.mem_r32(data + 16));
     o.info("regs", format!("{:?}; GPR0 stored {:#x} ({}), TIMESTAMP stored {:#x} ({})", r.map(|_| ()), g0, if g0 == 0x1234_5678 { "LRI and SRM run" } else if g0 == 0xDEAD_0000 { "SRM dropped" } else { "LRI dropped, SRM ran" }, ts, if ts == 0xDEAD_0002 { "dropped" } else { "ran" }));
+
+    // regs-secure: LRI + SRM in a privileged batch from the global GTT; the stores carry no
+    // global-GTT bit, so they must land in A's PPGTT (DATA_VA + 24/28)
+    p.mem_w32(data + 24, 0xDEAD_0024);
+    p.mem_w32(data + 28, 0xDEAD_0028);
+    let sec = [mi_lri(1), CS_GPR0, 0x8765_4321, MI_SRM, CS_GPR0, (DATA_VA + 24) as u32, MI_SRM, RCS_TIMESTAMP, (DATA_VA + 28) as u32, MI_BATCH_BUFFER_END];
+    for (i, c) in sec.iter().enumerate() {
+        p.mem_w32(lp + i as u64 * 4, *c);
+    }
+    let r = e.test_ggtt_map(p, lp).and_then(|g| {
+        let r = e.submit_secure_ggtt(p, ca, g as u32).and_then(|s| e.wait(p, s, 1000));
+        e.test_ggtt_unmap(p, g);
+        r
+    });
+    let (g0, ts) = (p.mem_r32(data + 24), p.mem_r32(data + 28));
+    o.info("regs-secure", format!("{:?}; GPR0 stored {:#x} ({}), TIMESTAMP stored {:#x} ({})", r, g0, if g0 == 0x8765_4321 { "LRI and SRM run, the store went through the PPGTT" } else if g0 == 0xDEAD_0024 { "nothing reached the PPGTT" } else { "LRI dropped, SRM ran" }, ts, if ts == 0xDEAD_0028 { "dropped" } else { "ran" }));
 
     // unmapped: a write where nothing is mapped, then a normal one
     let r = run(e, p, ca, batch, &[MI_STORE_DWORD_IMM, 0, 0x7000_0000, 0x0BAD_F00D, MI_STORE_DWORD_IMM, 0, DATA_VA as u32, 0xC0FF_EE02], 1000);

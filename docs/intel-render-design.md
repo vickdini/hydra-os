@@ -133,6 +133,22 @@ regions mapped before translation starts and the integrated-GPU remapping errata
 works. (b) is what keeps programs apart; (a) is defence in depth against the driver and is
 left for a later step (it needs no change to (b)).
 
+### What NUC run A showed (2026-12-07, HD 5000)
+
+- A global-GTT write from a batch without privileges is **dropped by the hardware** (the
+  `ggtt` canary stayed); the checker refuses it as well.
+- In such a batch Haswell **drops MI_LOAD_REGISTER_IMM** but runs MI_STORE_REGISTER_MEM
+  (`regs`: GPR0 not loaded, the timestamp stored). So crocus's register loads (L3 setup,
+  stream-output offsets, indirect-draw and predicate registers) do nothing today.
+- Everything else passed: own batches, unmapped addresses, isolation between two address
+  spaces, 20 context switches, the hang found after 6 s and reset in 10 ms with only the
+  guilty context banned, 69 us per small batch waited for.
+- Run A2 adds `regs-secure`: the same commands in a batch of the driver's, started **with
+  privileges from the global GTT** (Linux's way for checked batches on Haswell). If LRI
+  runs there and plain stores still go through the PPGTT, checked user batches move to
+  that way (the checker becomes the line that keeps registers and the global GTT out, and
+  the shadow copies must then be out of the batch's own reach).
+
 ### What is left open
 
 - **The GPU can write the shadow.** Gen 7 PTEs have no read-only bit, so the shadow pages

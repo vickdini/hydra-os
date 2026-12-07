@@ -6,9 +6,10 @@
 #   \hydra\options.txt      the start words: the kit's test words are added
 #                           (the original is kept as options.org)
 # and \hydra\test-kernel.txt notes what was put there, with the original kernel's SHA256.
-# A kit with a folder "bin" also adds its files (test programs) to the partition's \bin, which
-# Hydra copies into its system at start; they are noted ("added: ...") and -Restore deletes
-# them from the partition again (a file of that name the stick already had is never replaced).
+# A kit with a folder "bin" also adds its files (test programs) to the partition's
+# \hydra\test folder (Hydra reads them from there at start and never stores them in its pool);
+# they are noted ("added: ...") and -Restore deletes them again (a file of that name the stick
+# already had is never replaced).
 # -Restore puts the originals back. Every kernel copy goes to a .tmp file first, is checked
 # by its SHA256 and only then renamed into place; BOOTX64.ORG is checked against the recorded
 # hash before it is trusted or put back.
@@ -112,10 +113,10 @@ function Copy-Checked([string]$src, [string]$dst, [string]$want) {
     $want
 }
 
-# The files an earlier kit added (lines "added: bin\NAME" in test-kernel.txt)
+# The files an earlier kit added (lines "added: hydra\test\NAME" in test-kernel.txt)
 function Added-Files {
     if (-not (Test-Path -LiteralPath $note)) { return @() }
-    @([IO.File]::ReadAllLines($note) | Where-Object { $_ -match '^added: (bin\\[^\\/:]+)\s*$' } | ForEach-Object { $Matches[1] })
+    @([IO.File]::ReadAllLines($note) | Where-Object { $_ -match '^added: ((bin|hydra\\test)\\[^\\/:]+)\s*$' } | ForEach-Object { $Matches[1] })
 }
 
 # The original kernel's SHA256, as written into test-kernel.txt when BOOTX64.ORG was made
@@ -188,6 +189,8 @@ try {
             $f = Join-Path $root $a
             if (Test-Path -LiteralPath $f) { Remove-Item -Force -LiteralPath $f; Say "Removed the test program $a." }
         }
+        $tdir = Join-Path $root 'hydra\test'
+        if ((Test-Path -LiteralPath $tdir) -and @(Get-ChildItem -Force -LiteralPath $tdir).Count -eq 0) { Remove-Item -Force -LiteralPath $tdir }
         if (Test-Path $note) { Remove-Item -Force $note }
         Say "The start words are as before."
     } else {
@@ -208,13 +211,13 @@ try {
         $kbin = Join-Path $Kit 'bin'
         $progs = if (Test-Path $kbin) { @(Get-ChildItem -File -LiteralPath $kbin) } else { @() }
         foreach ($p in $progs) {
-            $a = "bin\$($p.Name)"
+            $a = "hydra\test\$($p.Name)"
             if ((Test-Path -LiteralPath (Join-Path $root $a)) -and ($before -notcontains $a)) { throw "The stick already has a file $a; it was left alone." }
         }
         [void](Copy-Checked (Join-Path $Kit 'BOOTX64.EFI') $kernel)
-        if ($progs.Count -gt 0 -and -not (Test-Path (Join-Path $root 'bin'))) { New-Item -ItemType Directory -Path (Join-Path $root 'bin') | Out-Null }
+        if ($progs.Count -gt 0 -and -not (Test-Path (Join-Path $root 'hydra\test'))) { New-Item -ItemType Directory -Path (Join-Path $root 'hydra\test') | Out-Null }
         foreach ($p in $progs) {
-            $a = "bin\$($p.Name)"
+            $a = "hydra\test\$($p.Name)"
             if ($added -notcontains $a) { $added += $a; [IO.File]::AppendAllText($note, "added: $a`r`n") }
             [void](Copy-Checked $p.FullName (Join-Path $root $a))
             Say "Test program added: $a"

@@ -466,6 +466,18 @@ impl Engine {
     /// come from [`Engine::shadow_batch`] (checked, copied into the driver's own buffer).
     /// The sequence number that marks its end.
     pub fn submit<P: Plat>(&mut self, p: &mut P, ctx: u32, va: u32) -> Result<u32, Err> {
+        self.submit_start(p, ctx, start_batch(va))
+    }
+
+    /// A batch of the driver's own at global-GTT address `g`, started **with privileges**
+    /// from the global GTT (as Linux runs checked batches on Haswell); its commands without
+    /// the global-GTT bit still use `ctx`'s PPGTT. Only for the self tests (`regs-secure`):
+    /// whether that way would let register commands run.
+    pub fn submit_secure_ggtt<P: Plat>(&mut self, p: &mut P, ctx: u32, g: u32) -> Result<u32, Err> {
+        self.submit_start(p, ctx, [MI_BB_START, g])
+    }
+
+    fn submit_start<P: Plat>(&mut self, p: &mut P, ctx: u32, start: [u32; 2]) -> Result<u32, Err> {
         let c = self.ctxs.get(&ctx).ok_or(Err::NotFound)?;
         if c.banned {
             return Err(Err::Banned);
@@ -480,7 +492,7 @@ impl Engine {
             self.stats.switches += 1;
         }
         cmds.extend_from_slice(&invalidate(self.hws_g));
-        cmds.extend_from_slice(&start_batch(va));
+        cmds.extend_from_slice(&start);
         let seqno = self.seqno.wrapping_add(1);
         cmds.extend_from_slice(&finish(self.hws_g, seqno));
         self.emit(p, &cmds)?;

@@ -9,7 +9,7 @@
 # \hydra\options.txt (e.g. "igfxprobe"); OUTDIR: where the kit goes (default /mnt/e/hydra-nuc
 # or /e/hydra-nuc). Needs dist/x86_64/bootx64.efi built from the tree (make build).
 # KIT_BIN="esp/bin/a.elf ..." (paths in the tree) adds test programs: the kit's folder bin,
-# which hydra-test-kernel puts into the stick's \bin (wave 14, Group R).
+# which hydra-test-kernel puts into the stick's \hydra\test (wave 14, Group R).
 set -eu
 TREE=$(cd "$(dirname "$0")/../.." && pwd)
 NAME=$1; WORDS=$2
@@ -29,7 +29,7 @@ printf '%s\r\n' $WORDS > "$K/test-words.txt"
 PROGS=
 for f in ${KIT_BIN:-}; do
   mkdir -p "$K/bin"; cp "$TREE/$f" "$K/bin/"
-  PROGS="${PROGS}program: bin\\$(basename "$f") sha256 $(sha256sum "$TREE/$f" | cut -c1-16)...\r\n"
+  PROGS="${PROGS}program: hydra\\\\test\\\\$(basename "$f") sha256 $(sha256sum "$TREE/$f" | cut -c1-16)...\r\n"
 done
 # A worktree made by Windows git has a .git file naming a Windows path (gitdir: E:/os/...),
 # which git under WSL cannot follow: point it at the /mnt/<drive> form of that path (with

@@ -16,7 +16,8 @@ pub struct Gpu {
     next_dma: u64,
     pub now: u64,
     /// The batch running (its address in the PPGTT) and whether it is without privileges.
-    batch: Option<(u32, bool)>,
+    /// (and whether it runs from the global GTT: a privileged batch the ring started so)
+    batch: Option<(u32, bool, bool)>,
     /// What batches without privileges lose (the hardware's checks).
     pub drop_ggtt: bool,
     pub drop_regs: bool,
@@ -111,7 +112,7 @@ impl Gpu {
     pub fn run(&mut self, budget: u32) {
         for _ in 0..budget {
             let (addr, from_batch) = match self.batch {
-                Some((pc, _)) => (pc, true),
+                Some((pc, _, g)) => (pc, !g),
                 None => {
                     let ctl = self.reg(RCS_BASE + RING_CTL);
                     let head = self.reg(RCS_BASE + RING_HEAD) & 0x1F_FFFC;
@@ -127,7 +128,8 @@ impl Gpu {
             let n = command_len(h).unwrap_or(1);
             let c: Vec<u32> = (0..n as u32).map(|i| fetch(self, addr + i * 4)).collect();
             self.regs.insert(RCS_BASE + RING_ACTHD, addr);
-            let nonpriv = matches!(self.batch, Some((_, true)));
+            let nonpriv = matches!(self.batch, Some((_, true, _)));
+            let in_batch = self.batch.is_some();
             let mut next = addr + n as u32 * 4;
             match h >> 23 {
                 _ if h == MI_NOOP => {}
@@ -138,7 +140,7 @@ impl Gpu {
                 x if x == MI_ARB_ON_OFF >> 23 => {}
                 x if x == MI_SET_CONTEXT >> 23 => self.set_contexts.push(c[1]),
                 x if x == MI_BATCH_BUFFER_END >> 23 => {
-                    if from_batch {
+                    if in_batch {
                         self.batch = None;
                         continue;
                     }
@@ -158,14 +160,15 @@ impl Gpu {
                     }
                 }
                 x if x == MI_BB_START >> 23 => {
-                    if from_batch {
+                    if in_batch {
                         next = c[1];
-                        self.batch = Some((next, h & BB_NON_SECURE_HSW != 0));
+                        let g = matches!(self.batch, Some((_, _, true)));
+                        self.batch = Some((next, h & BB_NON_SECURE_HSW != 0, g));
                         continue;
                     }
-                    assert!(h & BB_PPGTT_HSW != 0, "batches run from the PPGTT");
+                    // Without the PPGTT bit: from the global GTT (privileged unless non-secure)
                     self.regs.insert(RCS_BASE + RING_HEAD, (addr + 8 - self.reg(RCS_BASE + RING_START)) % self.ring_size());
-                    self.batch = Some((c[1], h & BB_NON_SECURE_HSW != 0));
+                    self.batch = Some((c[1], h & BB_NON_SECURE_HSW != 0, h & BB_PPGTT_HSW == 0));
                     continue;
                 }
                 _ if h >> 16 == 0x7A00 => {
@@ -176,7 +179,7 @@ impl Gpu {
                 _ => self.bad_commands.push(h),
             }
             match self.batch {
-                Some((_, np)) => self.batch = Some((next, np)),
+                Some((_, np, g)) => self.batch = Some((next, np, g)),
                 None => {
                     let start = self.reg(RCS_BASE + RING_START);
                     self.regs.insert(RCS_BASE + RING_HEAD, (next - start) % self.ring_size());

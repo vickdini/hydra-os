@@ -1,15 +1,40 @@
 //! # The boot word `gltest` (wave 14, Group R: NUC run A)
 //!
 //! A NUC test run has no serial line and no one to type commands, so the run's program is
-//! started by the kernel: with the boot word `gltest`, before the desktop starts, the
-//! console copies `/bin/i915gl.elf` (imported from the boot volume's `\bin` like every
-//! test program) into the Linux root's `/tmp`, runs it there as root through the dynamic
-//! loader (twice: a second process must find the render node as the first left it), and
-//! prints its output, which goes into the boot log on the stick. Bounded: the shell's
-//! `timeout` ends the program after 120 s, and the console gives up waiting after 300 s.
+//! started by the kernel. The kit puts it on the stick's EFI partition as
+//! `\hydra\test\i915gl.elf` (never into the pool: the pool's `/bin` is its own dataset, and
+//! the stick must stay as it was). With the boot word `gltest` the kernel reads it while
+//! the firmware still serves the boot volume ([`stash`]), and before the desktop starts the
+//! console writes it into the Linux root's `/tmp`, runs it there as root through the
+//! dynamic loader (twice: a second process must find the render node as the first left
+//! it), and prints its output, which goes into the boot log on the stick. Bounded: the
+//! shell's `timeout` ends the program after 120 s, and the console gives up waiting after
+//! 300 s.
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
+
+/// The program, read from the boot volume by [`stash`].
+static PROGRAM: spin::Mutex<Option<Vec<u8>>> = spin::Mutex::new(None);
+
+/// Where the kit puts the program on the EFI partition.
+const BOOT_PATH: &str = r"\hydra\test\i915gl.elf";
+
+/// Reads the program from the boot volume when `gltest` asks for it (only while the
+/// firmware's boot services run: called with the boot files).
+pub fn stash() {
+    if !crate::arch::bootopts::say(&[b"gltest"]) {
+        return;
+    }
+    match crate::fs::bootfs::read_boot_file(BOOT_PATH) {
+        Ok(v) => {
+            crate::println!("[gltest] {} ({} bytes) read from the boot volume", BOOT_PATH, v.len());
+            *PROGRAM.lock() = Some(v);
+        }
+        Err(e) => crate::println!("[gltest] cannot read {} from the boot volume: {}", BOOT_PATH, e),
+    }
+}
 
 /// The program's output file in the Linux root.
 const OUT: &str = "/tmp/i915gl.out";
@@ -27,18 +52,8 @@ pub fn run_if_asked(root: &str) {
     }
     let say = |s: &str| crate::println!("[gltest] {}", s);
     let root = root.trim_end_matches('/');
-    let prog = match crate::fs::ZfsClient::file_stat("/bin/i915gl.elf") {
-        Ok(st) => {
-            let mut buf = alloc::vec![0u8; st.size as usize];
-            match crate::fs::ZfsClient::read_file_by_path("/bin/i915gl.elf", &mut buf) {
-                Ok(n) if n > 0 => {
-                    buf.truncate(n);
-                    buf
-                }
-                _ => return say("cannot read /bin/i915gl.elf"),
-            }
-        }
-        Err(_) => return say("no /bin/i915gl.elf (the kit puts it into the stick's \\bin)"),
+    let Some(prog) = PROGRAM.lock().take() else {
+        return say(r"no test program (the kit puts it on the EFI partition as \hydra\test\i915gl.elf)");
     };
     if crate::fs::ZfsClient::write_file_by_path(&format!("{}/tmp/i915gl", root), &prog).is_err() {
         return say("cannot write the program into the Linux root's /tmp");

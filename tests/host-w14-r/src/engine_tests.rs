@@ -48,6 +48,8 @@ fn self_tests_pass_on_the_model() {
     assert_eq!(o.failed, 0, "{:#?}", o.lines);
     assert!(o.lines.iter().any(|l| l.contains("ggtt: INFO") && l.contains("dropped by the hardware")));
     assert!(o.lines.iter().any(|l| l.contains("regs: INFO") && l.contains("SRM dropped")));
+    // a privileged batch from the global GTT runs them, and its plain stores use the PPGTT
+    assert!(o.lines.iter().any(|l| l.contains("regs-secure: INFO") && l.contains("LRI and SRM run, the store went through the PPGTT")));
     assert!(g.bad_commands.is_empty(), "{:x?}", g.bad_commands);
     assert_eq!(g.resets, 2, "one at bring-up, one for the hang");
     // everything the tests made is gone again (the park image stays)
