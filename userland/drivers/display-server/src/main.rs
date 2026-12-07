@@ -378,7 +378,7 @@ fn report(last: kms::Stats) -> kms::Stats {
     // wave14 GI end
     // wave14 GR begin: the Intel render node (totals since start)
     if let Some(i) = KMS.lock().as_ref().filter(|k| k.i915()).map(|k| k.i915_stats()) {
-        println!("[display] i915 totals: batches {}, relocations {}, binds {}, waits {}, errors {}", i.execs, i.relocs, i.binds, i.waits, i.errors);
+        println!("[display] i915 totals: batches {}, relocations {}, binds {}, waits {}, errors {}, scanout buffers {}, flips that waited for the GPU {}", i.execs, i.relocs, i.binds, i.waits, i.errors, i.scanouts, i.flip_waits);
     }
     // wave14 GR end
     if let Some(k) = KMS.lock().as_mut() {
@@ -416,11 +416,12 @@ extern "C" fn screen_thread(_arg: u64) -> ! {
     loop {
         // wave11 GD: while a flip's copy goes on, no wait (a deadline in the past only
         // reads the state): one band per round, the lock free in between
-        let (due, copying) = match KMS.lock().as_ref() {
-            Some(k) => (k.next_due(now_ns()), k.copy_pending()),
-            None => (None, false),
+        // (wave14 GR: a flip waiting for the render engine looks again in a quarter ms)
+        let (due, copying, soon) = match KMS.lock().as_ref() {
+            Some(k) => (k.next_due(now_ns()), k.copy_pending(), k.copy_deadline(now_ns())),
+            None => (None, false, 1),
         };
-        let r = sys::screen(SCREEN_WAIT, gen, if copying { 1 } else { due.unwrap_or(0) });
+        let r = sys::screen(SCREEN_WAIT, gen, if copying { soon } else { due.unwrap_or(0) });
         if r < 0 {
             sys::sleep_ms(10);
             continue;

@@ -76,9 +76,35 @@ pub fn run_if_asked(root: &str) {
     let mut out = alloc::vec![0u8; 64 * 1024];
     let n = crate::fs::ZfsClient::read_file_by_path(&format!("{}{}", root, OUT), &mut out).unwrap_or(0);
     out.truncate(n);
-    for line in String::from_utf8_lossy(&out).lines() {
+    let text = String::from_utf8_lossy(&out);
+    for line in text.lines() {
         // (Mesa's EGL extension list is one long line: the log keeps it whole)
         crate::println!("[gltest] {}", line);
     }
     say(&format!("done in {} ms", (crate::arch::pit::ticks() - t0) * 10));
+    gate(root, &text);
+}
+
+/// Where the gate's answer goes for the session: this boot's ID when KWin may composite
+/// on the GPU (`/etc/xdg/plasma-workspace/env/hydra-kwin-gl.sh` compares it with
+/// `/proc/sys/kernel/random/boot_id`, so an old marker counts for nothing).
+pub const MARKER: &str = "/run/hydra-kwin-gl";
+
+/// Step 4's gate: KWin's OpenGL compositing only in a boot whose GL test passed both runs
+/// (crocus drew and read back on this GPU) and that asked for it (boot word `kwingl`).
+fn gate(root: &str, out: &str) {
+    let passes = out.lines().filter(|l| l.starts_with("I915GL PASS")).count();
+    let fails = out.lines().filter(|l| l.starts_with("I915GL FAIL")).count();
+    let asked = crate::arch::bootopts::say(&[b"kwingl"]);
+    let on = passes >= 2 && fails == 0 && asked;
+    let id = if on { crate::compat::linux::fs::uuid_text(true) } else { String::from("off\n") };
+    let wrote = crate::fs::ZfsClient::write_file_by_path(&format!("{}{}", root, MARKER), id.as_bytes()).is_ok();
+    crate::println!(
+        "[gltest] gate: {} passes, {} failures, kwingl {}: KWin GPU compositing {}{}",
+        passes,
+        fails,
+        if asked { "given" } else { "not given" },
+        if on { "ON" } else { "off" },
+        if wrote { "" } else { " (the marker could not be written: off)" }
+    );
 }

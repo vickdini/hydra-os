@@ -183,6 +183,11 @@ fn put_dwords(p: *mut u8, d: &[u32]) {
 
 /// EXECBUFFER2 of `objs` (handle, relocations), batch first, handle LUT, with a fence array.
 fn exec(k: &mut Kms, env: &TEnv, ctx: u32, objs: &[(u32, Vec<[u8; 32]>)], fences: &[(u32, u32)], len: u32) -> (i64, Vec<u8>) {
+    exec_on(k, env, 7, ctx, objs, fences, len)
+}
+
+/// [`exec`] on file `file`.
+fn exec_on(k: &mut Kms, env: &TEnv, file: u32, ctx: u32, objs: &[(u32, Vec<[u8; 32]>)], fences: &[(u32, u32)], len: u32) -> (i64, Vec<u8>) {
     let mut o = vec![0u8; objs.len() * 56];
     let relocs: Vec<Vec<u8>> = objs.iter().map(|(_, r)| r.concat()).collect();
     for (i, (h, r)) in objs.iter().enumerate() {
@@ -203,7 +208,7 @@ fn exec(k: &mut Kms, env: &TEnv, ctx: u32, objs: &[(u32, Vec<[u8; 32]>)], fences
     p64(&mut b, 32, f.as_ptr() as u64);
     p64(&mut b, 40, 1 | 1 << 11 | 1 << 12 | 1 << 18 | if fences.is_empty() { 0 } else { 1 << 19 });
     p64(&mut b, 48, ctx as u64);
-    let r = call(k, env, 0x69, &mut b);
+    let r = k.ioctl(env, file, ioc(b.len(), 0x69), b.as_mut_ptr() as u64);
     (r, o)
 }
 
@@ -393,9 +398,152 @@ fn bad_calls_are_refused() {
     // the default context (0) is made on first use
     let (r, _) = exec(&mut k, &env, 0, &[(batch, vec![])], &[], 8);
     assert_eq!(r, 0);
-    // card0's calls stay KMS-only: i915 calls on a non-render file are refused
+    // step 4: the card node speaks i915 too (KWin's GBM and EGL on crocus), but GETFB2
+    // (0xCE) stays KMS's there
     k.open(8);
     let mut b = [0u8; 16];
     p64(&mut b, 0, 4096);
-    assert_eq!(k.ioctl(&env, 8, ioc(16, 0x5b), b.as_mut_ptr() as u64), -22);
+    assert_eq!(k.ioctl(&env, 8, ioc(16, 0x5b), b.as_mut_ptr() as u64), 0);
+    let mut f2 = [0u8; 104];
+    assert_eq!(k.ioctl(&env, 8, ioc(104, 0xCE), f2.as_mut_ptr() as u64), -2, "GETFB2 of no framebuffer: ENOENT, not a syncobj call");
+}
+
+// ---------------------------------------------------------------- step 4: KWin on crocus
+
+#[derive(Debug, Clone, PartialEq)]
+enum Shown {
+    Create { res: u32, format: u32 },
+    Present { res: u32 },
+}
+
+/// The Intel display as display-server sees it (`GPU_F_CPU_FLUSH`), recording its calls.
+struct RecGpu(Arc<Mutex<Vec<Shown>>>);
+
+impl crate::kms::Gpu for RecGpu {
+    fn create(&mut self, res: u32, _w: u32, _h: u32, format: u32, _addr: u64) -> Result<(), i64> {
+        self.0.lock().unwrap().push(Shown::Create { res, format });
+        Ok(())
+    }
+    fn destroy(&mut self, _res: u32) -> Result<(), i64> {
+        Ok(())
+    }
+    fn present(&mut self, res: u32, _xy: (u32, u32), _wh: (u32, u32), _d: (u32, u32, u32, u32)) -> Result<(), i64> {
+        self.0.lock().unwrap().push(Shown::Present { res });
+        Ok(())
+    }
+    fn cursor(&mut self, _res: u32, _x: i32, _y: i32, _hot: (u32, u32), _changed: bool) -> Result<(), i64> {
+        Ok(())
+    }
+    fn gen(&self) -> u64 {
+        0
+    }
+    fn cpu_flush(&self) -> bool {
+        true
+    }
+}
+
+/// The raw PPGTT entry of `va` in the space the engine ran last.
+fn pte_of(hw: &Arc<Mutex<Shared>>, va: u64) -> u32 {
+    let s = hw.lock().unwrap();
+    let first = (s.g.regs.get(&(RCS_BASE + RING_PP_DIR_BASE)).copied().unwrap_or(0) >> 16) * 64 / 4;
+    let pde = s.g.regs.get(&(crate::engine::GTT_REGS + (first + (va as u32 >> 22)) * 4)).copied().unwrap_or(0);
+    let pt = pde_addr(pde).unwrap();
+    s.g.rd(pt + ((va >> 12) & 0x3FF) * 4)
+}
+
+#[test]
+fn kwin_shows_a_buffer_crocus_drew() {
+    let (mut k, env, hw) = setup();
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    k.set_gpu(Box::new(RecGpu(shown.clone())), vec![(64, 32)], Vec::new());
+    // KWin opens the card node (master): it speaks i915
+    k.open(8);
+    let mut name = [0u8; 16];
+    let mut v = [0u8; 64];
+    p64(&mut v, 16, name.len() as u64);
+    p64(&mut v, 24, name.as_mut_ptr() as u64);
+    assert_eq!(k.ioctl(&env, 8, ioc(64, 0x00), v.as_mut_ptr() as u64), 0);
+    assert_eq!(&name[..4], b"i915");
+    // GBM's scanout buffer: GEM_CREATE + SET_TILING X (128 x 32 pixels, pitch 512)
+    let mut c = [0u8; 16];
+    p64(&mut c, 0, 512 * 32);
+    assert_eq!(k.ioctl(&env, 8, ioc(16, 0x5b), c.as_mut_ptr() as u64), 0);
+    let fbh = g32(&c, 8);
+    let mut t = [0u8; 16];
+    p32(&mut t, 0, fbh);
+    p32(&mut t, 4, 1);
+    p32(&mut t, 8, 512);
+    assert_eq!(k.ioctl(&env, 8, ioc(16, 0x61), t.as_mut_ptr() as u64), 0);
+    // and a batch buffer; KWin draws into the scanout buffer (bound cached so far)
+    let mut c = [0u8; 16];
+    p64(&mut c, 0, 4096);
+    assert_eq!(k.ioctl(&env, 8, ioc(16, 0x5b), c.as_mut_ptr() as u64), 0);
+    let bb = g32(&c, 8);
+    let bp = k.files.get(&8).unwrap().handles.get(&bb).unwrap().mem.ptr();
+    put_dwords(bp, &[MI_STORE_DWORD_IMM, 0, 0, 0x00FF_00FF, MI_BATCH_BUFFER_END, 0]);
+    let (r, objs) = exec_on(&mut k, &env, 8, 0, &[(bb, vec![reloc(1, 0, 8, 0)]), (fbh, vec![])], &[], 24);
+    assert_eq!(r, 0);
+    let va = g64(&objs, 56 + 24);
+    assert_eq!(pte_of(&hw, va) & 0x4, 0x4, "an ordinary buffer: cached in the LLC");
+    // ADDFB2 without modifiers: X-tiled from SET_TILING, made uncached, resource tiled
+    let mut f = [0u8; 104];
+    p32(&mut f, 4, 128);
+    p32(&mut f, 8, 32);
+    p32(&mut f, 12, u32::from_le_bytes(*b"XR24"));
+    p32(&mut f, 20, fbh);
+    p32(&mut f, 36, 512);
+    assert_eq!(k.ioctl(&env, 8, ioc(104, 0xB8), f.as_mut_ptr() as u64), 0);
+    let fb = g32(&f, 0);
+    let res = match shown.lock().unwrap().last().cloned() {
+        Some(Shown::Create { res, format }) => {
+            assert_eq!(format & crate::proto::GPU_RES_X_TILED, crate::proto::GPU_RES_X_TILED);
+            res
+        }
+        x => panic!("no resource: {x:?}"),
+    };
+    assert_eq!(k.i915_stats().scanouts, 1);
+    let (r, _) = exec_on(&mut k, &env, 8, 0, &[(bb, vec![reloc(1, 0, 8, va)]), (fbh, vec![])], &[], 24);
+    assert_eq!(r, 0);
+    assert_eq!(pte_of(&hw, va) & 0x4, 0, "a shown buffer: uncached (the display engine does not see the LLC)");
+    // a buffer of the wrong pitch cannot be shown tiled
+    let mut c = [0u8; 16];
+    p64(&mut c, 0, 300 * 4 * 32);
+    assert_eq!(k.ioctl(&env, 8, ioc(16, 0x5b), c.as_mut_ptr() as u64), 0);
+    let odd = g32(&c, 8);
+    p32(&mut t, 0, odd);
+    p32(&mut t, 8, 1200);
+    assert_eq!(k.ioctl(&env, 8, ioc(16, 0x61), t.as_mut_ptr() as u64), 0);
+    let mut f2 = f;
+    p32(&mut f2, 4, 300);
+    p32(&mut f2, 20, odd);
+    p32(&mut f2, 36, 1200);
+    assert_eq!(k.ioctl(&env, 8, ioc(104, 0xB8), f2.as_mut_ptr() as u64), -22);
+    // the flip waits while the render engine still draws the picture (the ring stopped)
+    {
+        let s = &mut *hw.lock().unwrap();
+        s.g.w32(RCS_BASE + RING_MI_MODE, masked_on(MI_MODE_STOP_RING));
+    }
+    let (r, _) = exec_on(&mut k, &env, 8, 0, &[(bb, vec![reloc(1, 0, 8, va)]), (fbh, vec![])], &[], 24);
+    assert_eq!(r, 0);
+    shown.lock().unwrap().clear();
+    let flushes = FLUSH_N.load(std::sync::atomic::Ordering::SeqCst);
+    let mut pf = [0u8; 24];
+    p32(&mut pf, 0, CRTC_ID);
+    p32(&mut pf, 4, fb);
+    p32(&mut pf, 8, 1);
+    assert_eq!(k.ioctl(&env, 8, ioc(24, 0xB0), pf.as_mut_ptr() as u64), 0);
+    assert!(k.copy_band(), "waits for the batch");
+    assert!(k.copy_deadline(0) > 1);
+    assert!(shown.lock().unwrap().is_empty(), "nothing shown before the picture is done");
+    assert_eq!(k.i915_stats().flip_waits, 1);
+    // the batch ends: the picture goes out, with no CPU flush (uncached)
+    {
+        let s = &mut *hw.lock().unwrap();
+        s.g.w32(RCS_BASE + RING_MI_MODE, masked_off(MI_MODE_STOP_RING));
+        s.g.run(1000);
+    }
+    assert!(!k.copy_band());
+    assert_eq!(shown.lock().unwrap().as_slice(), &[Shown::Present { res }]);
+    assert_eq!(FLUSH_N.load(std::sync::atomic::Ordering::SeqCst), flushes, "no CPU flush for a buffer the GPU drew");
+    assert_eq!(k.copy_deadline(0), 1);
 }

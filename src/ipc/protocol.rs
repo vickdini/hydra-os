@@ -3599,6 +3599,10 @@ pub const LX_MEM_DMA_HELD: u64 = 11;
 /// the i915 render node (`MSG_GPU_I915_*`); bits 32..47 of the flags carry the PCI device
 /// id, bits 48..55 the revision.
 pub const GPU_F_I915: u64 = 8;
+/// [`MSG_GPU_RES_CREATE`] format flag (the Intel display, with the render engine): the
+/// buffer is X-tiled (crocus's scanout buffers); its start is page aligned and its pitch a
+/// multiple of 512 bytes.
+pub const GPU_RES_X_TILED: u32 = 1 << 8;
 /// `[0, vm]`: a new address space, answer `[vm]`; `[1, vm]`: address space `vm` goes (its
 /// contexts first).
 pub const MSG_GPU_I915_VM: u32 = 0xB080;

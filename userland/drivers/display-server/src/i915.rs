@@ -51,6 +51,11 @@ pub const VA_END: u64 = (2 << 30) - (64 << 20);
 pub const TIMESTAMP_HZ: u64 = 12_500_000;
 /// The largest batch passed on (crocus's are 20 KiB).
 pub const BATCH_MAX: usize = 256 << 10;
+/// DRM's `I915_FORMAT_MOD_X_TILED` (an ADDFB2 modifier).
+pub const I915_FORMAT_MOD_X_TILED: u64 = 0x0100_0000_0000_0001;
+/// The longest a flip waits for the render engine to finish the picture (then it is shown
+/// as it is: a hang must not freeze the screen; the reset ends the batch).
+pub const SCANOUT_WAIT_NS: u64 = 200_000_000;
 
 fn passed(a: u32, b: u32) -> bool {
     a.wrapping_sub(b) as i32 >= 0
@@ -153,6 +158,9 @@ pub struct I915Stats {
     pub relocs: u64,
     pub binds: u64,
     pub waits: u64,
+    /// Buffers made uncached for the screen; flips that waited for the render engine.
+    pub scanouts: u64,
+    pub flip_waits: u64,
 }
 
 pub struct I915 {
@@ -165,6 +173,9 @@ pub struct I915 {
     /// Tiling (mode, stride) and caching of buffers (by address).
     tiling: BTreeMap<usize, (u32, u32)>,
     caching: BTreeMap<usize, u32>,
+    /// Buffers shown on the screen (by address): mapped uncached in every space, as Linux
+    /// does for scanout on Haswell (the display engine does not see the LLC).
+    scanout: BTreeMap<usize, Weak<Bo>>,
     pub stats: I915Stats,
 }
 
@@ -174,7 +185,56 @@ fn key(bo: &Arc<Bo>) -> usize {
 
 impl I915 {
     pub fn new(hw: Box<dyn I915Hw>, dev_id: u16, rev: u8) -> I915 {
-        I915 { hw, dev_id, rev, files: BTreeMap::new(), busy: BTreeMap::new(), tiling: BTreeMap::new(), caching: BTreeMap::new(), stats: I915Stats::default() }
+        I915 { hw, dev_id, rev, files: BTreeMap::new(), busy: BTreeMap::new(), tiling: BTreeMap::new(), caching: BTreeMap::new(), scanout: BTreeMap::new(), stats: I915Stats::default() }
+    }
+
+    /// A render-engine buffer (GEM_CREATE), not a dumb one.
+    pub fn render_bo(&self, bo: &Arc<Bo>) -> bool {
+        bo.gem.load(Ordering::Relaxed)
+    }
+
+    /// Whether crocus made the buffer X-tiled (SET_TILING).
+    pub fn x_tiled(&self, bo: &Arc<Bo>) -> bool {
+        self.render_bo(bo) && self.tiling.get(&key(bo)).is_some_and(|t| t.0 == 1)
+    }
+
+    /// Whether the buffer is shown on the screen (mapped uncached).
+    fn is_scanout(&self, bo: &Arc<Bo>) -> bool {
+        self.scanout.get(&key(bo)).and_then(|w| w.upgrade()).is_some_and(|b| Arc::ptr_eq(&b, bo))
+    }
+
+    /// The buffer is to be shown: mapped uncached from now on, in every space that has it
+    /// (the render engine then writes past the LLC, which the display engine does not see).
+    /// Whether it was new (the caller then flushes what the LLC holds of it, once).
+    pub fn set_scanout(&mut self, bo: &Arc<Bo>) -> bool {
+        if self.is_scanout(bo) {
+            return false;
+        }
+        self.scanout.retain(|_, w| w.strong_count() > 0);
+        self.scanout.insert(key(bo), Arc::downgrade(bo));
+        self.stats.scanouts += 1;
+        let k = key(bo);
+        let Some(dev) = bo.mem.dev_addr() else { return true };
+        let remap: Vec<(u32, u64, u64)> = self.files.values().filter_map(|f| Some((f.vm?, f.binds.get(&k)?))).map(|(vm, b)| (vm, b.va, b.len)).collect();
+        for (vm, va, len) in remap {
+            let _ = self.hw.unmap(vm, va);
+            let _ = self.hw.map(vm, va, dev, len, false);
+        }
+        true
+    }
+
+    /// The render engine's last batch with this buffer, while it runs (`None`: idle).
+    pub fn scanout_busy(&mut self, bo: &Arc<Bo>) -> Option<u32> {
+        self.bo_busy(bo)
+    }
+
+    /// A new buffer at `bo`'s address: what an old one there left goes.
+    fn forget(&mut self, bo: &Arc<Bo>) {
+        let k = key(bo);
+        self.busy.remove(&k);
+        self.tiling.remove(&k);
+        self.caching.remove(&k);
+        self.scanout.remove(&k);
     }
 
     fn done(&self, s: u32) -> bool {
@@ -250,7 +310,8 @@ impl I915 {
             }
             None => space.alloc(bo.size, align).ok_or(ENOSPC)?,
         };
-        if let Err(e) = self.hw.map(vm, va, dev, bo.size, true) {
+        let cached = !self.is_scanout(bo); // wave14 GR: shown buffers uncached
+        if let Err(e) = self.hw.map(vm, va, dev, bo.size, cached) {
             self.files.get_mut(&id).unwrap().space.as_mut().unwrap().free(va, bo.size);
             return Err(e);
         }
@@ -323,6 +384,47 @@ impl Kms {
         self.i915.as_ref().map(|i| i.stats.clone()).unwrap_or_default()
     }
 
+    /// wave14 GR: a render-engine buffer becomes a framebuffer: uncached from now on, and
+    /// what the LLC holds of it written out once (the CPU's `clflush` reaches the LLC).
+    pub(super) fn scanout_uncached(&mut self, bo: &Arc<Bo>) {
+        let Some(i) = self.i915.as_mut() else { return };
+        if i.set_scanout(bo) {
+            flush_range(bo.mem.ptr(), bo.size);
+        }
+    }
+
+    /// wave14 GR: the picture to show is still being drawn by the render engine (the flip
+    /// waits for its batch, at most [`SCANOUT_WAIT_NS`] from the flip): implicit ordering
+    /// between KWin's rendering and the scanout, as Linux's.
+    pub(super) fn scanout_wait(&mut self) -> bool {
+        let Some(fb) = self.scanout.clone().filter(|f| f.gpu_drawn) else {
+            self.scanout_waiting = false;
+            return false;
+        };
+        let since = self.dirty_since;
+        let now = self.screen.now_ns();
+        let Some(i) = self.i915.as_mut() else { return false };
+        if i.scanout_busy(&fb.bo).is_some() && now.saturating_sub(since) < SCANOUT_WAIT_NS {
+            if !self.scanout_waiting {
+                i.stats.flip_waits += 1;
+                self.scanout_waiting = true;
+            }
+            return true;
+        }
+        self.scanout_waiting = false;
+        false
+    }
+
+    /// wave14 GR: when the screen thread looks again (absolute ns): soon while a flip waits
+    /// for the render engine, at once for a copy.
+    pub fn copy_deadline(&self, now_ns: u64) -> u64 {
+        if self.scanout_waiting {
+            now_ns + 250_000
+        } else {
+            1
+        }
+    }
+
     /// wave14 GR: whether the render node speaks i915.
     pub fn i915(&self) -> bool {
         self.i915.is_some()
@@ -366,6 +468,10 @@ impl Kms {
                     return Err(EINVAL);
                 }
                 let bo = self.new_bo(env, id, size)?;
+                bo.gem.store(true, Ordering::Relaxed);
+                if let Some(i) = self.i915.as_mut() {
+                    i.forget(&bo);
+                }
                 let size = bo.size;
                 let h = self.file(id)?.add_handle(bo)?;
                 put64(b, 0, size);

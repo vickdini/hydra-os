@@ -134,6 +134,21 @@ pub fn rect_rows(size: u64, offset: u64, pitch: u32, w: u32, h: u32, r: (u32, u3
     })
 }
 
+/// wave14 GR: flushes `len` bytes at `base` from the CPU's caches (and the LLC) to memory.
+pub fn flush_range(base: *mut u8, len: u64) {
+    if base.is_null() {
+        return;
+    }
+    let mut a = base as u64 & !63;
+    while a < base as u64 + len {
+        // SAFETY: inside the buffer's mapping
+        unsafe { core::arch::x86_64::_mm_clflush(a as *const u8) };
+        a += 64;
+    }
+    // SAFETY: a fence, no memory access
+    unsafe { core::arch::x86_64::_mm_mfence() };
+}
+
 /// Flushes rectangle `r` of the picture in the buffer at `base` from the CPU's caches to
 /// memory (`clflush` per 64-byte line, then a fence), for a device that does not snoop.
 pub fn flush_rect(base: *mut u8, size: u64, offset: u64, pitch: u32, w: u32, h: u32, r: (u32, u32, u32, u32)) {
@@ -282,6 +297,8 @@ pub struct Bo {
     charged: [Arc<AtomicU64>; 2],
     /// wave14 GV: its 3D resource (virgl render node; 0: none), unreferenced with it.
     pub res3d: core::sync::atomic::AtomicU32,
+    /// wave14 GR: made by i915's GEM_CREATE (a render-engine buffer, not a dumb one).
+    pub gem: core::sync::atomic::AtomicBool,
 }
 
 impl Drop for Bo {
@@ -318,6 +335,13 @@ pub struct Fb {
     pub handle: u32,
     /// wave14 GV: its GPU resource (0: none, the firmware framebuffer).
     pub res: u32,
+    // wave14 GR begin
+    /// X-tiled (an i915 buffer whose tiling crocus set, or the X-tiled modifier).
+    pub tiled: bool,
+    /// Drawn by the render engine (an i915 buffer): mapped uncached for the display, so no
+    /// CPU flush before it is shown.
+    pub gpu_drawn: bool,
+    // wave14 GR end
 }
 
 // wave14 GV: the resource goes with the framebuffer (at the next GPU call)
@@ -496,6 +520,8 @@ pub struct Kms {
     // wave14 GV end
     /// wave14 GR: the i915 render node (the Intel render engine), when offered.
     i915: Option<i915::I915>,
+    /// wave14 GR: a flip waits for the render engine to finish its picture.
+    scanout_waiting: bool,
 }
 
 pub fn get32(b: &[u8], off: usize) -> u32 {
@@ -618,6 +644,7 @@ impl Kms {
             capsets: Vec::new(),
             ctx3d: BTreeSet::new(),
             i915: None,
+            scanout_waiting: false,
         }
     }
 
@@ -658,6 +685,8 @@ impl Kms {
     /// Makes framebuffer `fb`'s resource on the device.
     fn gpu_create_fb(gpu: &mut dyn Gpu, fb: &Fb) -> Result<(), i64> {
         let format = if fb.format == FMT_ARGB8888 { GPU_FORMAT_B8G8R8A8 } else { GPU_FORMAT_B8G8R8X8 };
+        // wave14 GR: X-tiled (crocus's scanout buffers)
+        let format = format | if fb.tiled { crate::proto::GPU_RES_X_TILED } else { 0 };
         let addr = fb.bo.mem.dev_addr().ok_or(EINVAL)? + fb.offset as u64;
         if fb.pitch % 4 != 0 {
             return Err(EINVAL);
@@ -733,7 +762,8 @@ impl Kms {
         let res = self.scanout.as_ref().map_or(0, |f| f.res);
         // wave14 GI begin: the damaged part out of the CPU's caches (the Intel display)
         if res != 0 && self.gpu.as_ref().is_some_and(|g| g.cpu_flush()) {
-            if let Some(fb) = self.scanout.as_ref() {
+            // (wave14 GR: not a buffer the render engine drew: uncached, nothing to flush)
+            if let Some(fb) = self.scanout.as_ref().filter(|f| !f.gpu_drawn) {
                 let t0 = self.screen.now_ns();
                 let r = (xy.0.saturating_add(d.0), xy.1.saturating_add(d.1), xy.0.saturating_add(d.2), xy.1.saturating_add(d.3));
                 flush_rect(fb.bo.mem.ptr(), fb.bo.size, fb.offset as u64, fb.pitch, fb.width, fb.height, r);
@@ -1089,7 +1119,7 @@ impl Kms {
         // A guard page between buffers keeps their offset ranges apart
         let map_pgoff = self.next_map_pgoff;
         self.next_map_pgoff += pages + 1;
-        let bo = Arc::new(Bo { mem, size: bytes, map_pgoff, charged: [file, self.total_bytes.clone()], res3d: Default::default() });
+        let bo = Arc::new(Bo { mem, size: bytes, map_pgoff, charged: [file, self.total_bytes.clone()], res3d: Default::default(), gem: Default::default() });
         self.map_space.insert(map_pgoff, Arc::downgrade(&bo));
         self.map_space.retain(|_, w| w.strong_count() > 0);
         Ok(bo)
@@ -1250,6 +1280,10 @@ impl Kms {
         // wave14 GV: a GPU takes the whole changed part in one go (no copy: a transfer and a
         // flush the device answers when done); the flips complete at the next blank after
         if self.gpu.is_some() {
+            // wave14 GR: not before the render engine finished the picture
+            if self.scanout_wait() {
+                return true;
+            }
             self.dirty = None;
             self.gpu_present((x0, y0, x1, y1));
             let lat = self.screen.now_ns().saturating_sub(self.dirty_since);
@@ -1472,6 +1506,13 @@ impl Kms {
     }
 
     fn add_fb(&mut self, id: u32, width: u32, height: u32, format: u32, handle: u32, pitch: u32, offset: u32) -> Result<u32, i64> {
+        self.add_fb_tiled(id, width, height, format, handle, pitch, offset, None)
+    }
+
+    /// wave14 GR: as [`Self::add_fb`]; `x_tiled`: the modifier said (`None`: the buffer's
+    /// i915 tiling decides, as Linux's ADDFB2 without modifiers).
+    #[allow(clippy::too_many_arguments)]
+    fn add_fb_tiled(&mut self, id: u32, width: u32, height: u32, format: u32, handle: u32, pitch: u32, offset: u32, x_tiled: Option<bool>) -> Result<u32, i64> {
         if format != FMT_XRGB8888 && format != FMT_ARGB8888 {
             return Err(EINVAL);
         }
@@ -1479,6 +1520,23 @@ impl Kms {
         if width == 0 || height == 0 || (pitch as u64) < width as u64 * 4 || offset as u64 + pitch as u64 * height as u64 > bo.size {
             return Err(EINVAL);
         }
+        // wave14 GR begin: a render-engine buffer is shown as the GPU drew it (tiled, uncached)
+        let (tiled, gpu_drawn) = match self.i915.as_mut() {
+            Some(i) => {
+                let t = x_tiled.unwrap_or_else(|| i.x_tiled(&bo));
+                let g = i.render_bo(&bo);
+                (t, g)
+            }
+            None => (x_tiled.unwrap_or(false), false),
+        };
+        // (whole tiles: 512-byte rows, 8 lines; the plane reads the last tile row whole)
+        if tiled && (pitch % 512 != 0 || offset != 0 || self.i915.is_none() || pitch as u64 * height.next_multiple_of(8) as u64 > bo.size) {
+            return Err(EINVAL);
+        }
+        if gpu_drawn {
+            self.scanout_uncached(&bo);
+        }
+        // wave14 GR end
         let fid = self.next_fb;
         // wave14 GV: a GPU's framebuffer is a resource over the buffer (made now; again after
         // a reset of the device)
@@ -1489,7 +1547,7 @@ impl Kms {
         } else {
             0
         };
-        let fb = Arc::new(Fb { bo, width, height, pitch, offset, format, owner: id, handle, res });
+        let fb = Arc::new(Fb { bo, width, height, pitch, offset, format, owner: id, handle, res, tiled, gpu_drawn });
         if let Some(g) = self.gpu.as_mut() {
             if fb.bo.mem.dev_addr().is_none() {
                 return Err(EINVAL);
@@ -1562,15 +1620,18 @@ impl Kms {
     fn handle(&mut self, env: &dyn Env, id: u32, nr: u64, b: &mut [u8]) -> Result<i64, i64> {
         // wave14 GV: the render node: the calls Linux allows there (DRM_RENDER_ALLOW)
         let render = self.render.contains(&id);
-        // wave14 GR: with the Intel render engine the render node speaks i915
-        let i915 = render && self.i915.is_some();
+        // wave14 GR: with the Intel render engine the render node speaks i915, and so does
+        // the card node (KWin's GBM and EGL run crocus on it, as on Linux), next to KMS
+        let i915 = self.i915.is_some();
         if render && !matches!(nr, 0x00 | 0x09 | 0x0c | 0x2d | 0x2e | 0x41..=0x4B) && !(i915 && matches!(nr, 0x40..=0x7F | 0xBF..=0xCF)) {
             return Err(EACCES);
         }
         match nr {
             // wave14 GR begin
             0x40..=0x7F if i915 => self.i915_ioctl(env, id, nr, b),
-            0xBF..=0xCF if i915 => self.i915_syncobj(env, id, nr, b),
+            // (the syncobj calls; on the card node not GETFB2, 0xCE, nor the lease calls)
+            0xBF..=0xC5 | 0xCA..=0xCD | 0xCF if i915 => self.i915_syncobj(env, id, nr, b),
+            0xCE if i915 && render => self.i915_syncobj(env, id, nr, b),
             0x00 if i915 => {
                 put32(b, 0, 1);
                 put32(b, 4, 6);
@@ -2119,10 +2180,14 @@ impl Kms {
             0xB8 => {
                 // MODE_ADDFB2
                 let (w, h, format, flags) = (get32(b, 4), get32(b, 8), get32(b, 12), get32(b, 16));
-                if flags & 2 != 0 && get64(b, 72) != 0 {
-                    return Err(EINVAL); // only linear buffers
-                }
-                let fid = self.add_fb(id, w, h, format, get32(b, 20), get32(b, 36), get32(b, 52))?;
+                // linear buffers; wave14 GR: and X-tiled ones with the render engine
+                let x_tiled = match (flags & 2 != 0).then(|| get64(b, 72)) {
+                    None => None,
+                    Some(0) => Some(false),
+                    Some(i915::I915_FORMAT_MOD_X_TILED) if self.i915.is_some() => Some(true),
+                    Some(_) => return Err(EINVAL),
+                };
+                let fid = self.add_fb_tiled(id, w, h, format, get32(b, 20), get32(b, 36), get32(b, 52), x_tiled)?;
                 put32(b, 0, fid);
                 Ok(0)
             }

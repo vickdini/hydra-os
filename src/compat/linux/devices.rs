@@ -773,6 +773,24 @@ MaximumUid=60000
         }
     }
 
+    // wave14 GR begin: KWin on the GPU (OpenGL through crocus) only in a boot whose GL test
+    // passed and that asked for it (src/admin/gltest.rs writes this boot's ID to the marker);
+    // Plasma's startplasma sources this before it starts KWin. Without KWIN_COMPOSE KWin
+    // tries OpenGL first and falls back to software on its own.
+    t.file(
+        s,
+        "/etc/xdg/plasma-workspace/env/hydra-kwin-gl.sh",
+        "# Written by Hydra: GPU compositing only when this boot's GL test passed (boot words gltest kwingl)
+if [ -r /run/hydra-kwin-gl ] && [ \"$(cat /run/hydra-kwin-gl)\" = \"$(cat /proc/sys/kernel/random/boot_id)\" ]; then
+    # empty: KWin tries OpenGL first and falls back to software by itself (startplasma passes
+    # changed variables on, not removed ones)
+    export KWIN_COMPOSE=
+    echo \"hydra: KWin may composite with OpenGL in this boot\" >&2
+fi
+",
+    )?;
+    // wave14 GR end
+
     // ---- The login manager and the script that starts a graphical session ----
     t.file(s, "/usr/share/dbus-1/system.d/org.freedesktop.login1.conf", include_str!("../../../userland/hydra-logind/org.freedesktop.login1.conf"))?;
     t.file_bytes(s, "/usr/libexec/hydra-session", include_bytes!("../../../userland/hydra-logind/hydra-session"), 0o755)?;

@@ -80,7 +80,7 @@ use hydra_rt::protocol::{
     MSG_GPU_RES_DESTROY, MSG_SUPERVISOR_PING, MSG_SUPERVISOR_PONG,
 };
 // wave14 GR
-use hydra_rt::protocol::{GPU_F_I915, MSG_GPU_I915_CTX, MSG_GPU_I915_EXEC, MSG_GPU_I915_HWS, MSG_GPU_I915_MAP, MSG_GPU_I915_TIMESTAMP, MSG_GPU_I915_VM, MSG_GPU_I915_WAIT, MSG_GPU_STAGING};
+use hydra_rt::protocol::{GPU_F_I915, GPU_RES_X_TILED, MSG_GPU_I915_CTX, MSG_GPU_I915_EXEC, MSG_GPU_I915_HWS, MSG_GPU_I915_MAP, MSG_GPU_I915_TIMESTAMP, MSG_GPU_I915_VM, MSG_GPU_I915_WAIT, MSG_GPU_STAGING};
 use hydra_rt::{println, sys, Message};
 
 use edid::Mode;
@@ -221,6 +221,8 @@ struct Res {
     width: u32,
     height: u32,
     stride: u32,
+    /// wave14 GR: X-tiled (a picture the render engine drew).
+    tiled: bool,
 }
 
 #[derive(Default)]
@@ -337,12 +339,18 @@ impl Drv {
         Ok((h, dev))
     }
 
-    fn create(&mut self, id: u32, w: u32, h: u32, dev: u64) -> Result<(), i64> {
+    fn create(&mut self, id: u32, w: u32, h: u32, dev: u64, tiled: bool) -> Result<(), i64> {
         if id == 0 || w == 0 || h == 0 || w > 8192 || h > 8192 {
             return Err(EINVAL);
         }
         let stride = w * 4;
-        let len = stride as u64 * h as u64;
+        // wave14 GR: an X-tiled surface starts on a page and has whole tiles per row (512
+        // bytes; the plane takes at most 32 KiB)
+        if tiled && (dev & 0xFFF != 0 || stride % 512 != 0 || stride > 32 << 10) {
+            return Err(EINVAL);
+        }
+        // (wave14 GR: the plane reads whole tile rows of 8 lines)
+        let len = stride as u64 * if tiled { h.next_multiple_of(8) } else { h } as u64;
         // The only guard on what the display engine reads (no IOMMU domain): the picture
         // must lie inside DMA memory display-server holds (made by our ALLOC, also by a
         // predecessor of ours before a restart), asked of the kernel
@@ -362,7 +370,7 @@ impl Drv {
         }
         // The last entry read back: the writes reached the GTT
         let _ = self.hw.mmio_r32(GTT_OFFSET + ((gaddr + glen) / 4096 - 1) as u32 * 4);
-        self.res.insert(id, Res { gaddr, glen, dev, width: w, height: h, stride });
+        self.res.insert(id, Res { gaddr, glen, dev, width: w, height: h, stride, tiled });
         Ok(())
     }
 
@@ -470,7 +478,7 @@ impl Drv {
         let _ = damage;
         let t1 = self.hw.now_us();
         let (surf, linoff) = Self::surface_of(&r, x, y);
-        self.flip_to(surf, linoff, r.stride);
+        self.flip_to(surf, linoff, r.stride, if r.tiled { Some((x, y)) } else { None });
         let ok = self.wait_flip(surf);
         let dt = self.hw.now_us() - t1;
         self.stats.flip_us_max = self.stats.flip_us_max.max(dt);
@@ -498,18 +506,29 @@ impl Drv {
         (r.gaddr as u32, byte as u32)
     }
 
-    fn flip_to(&mut self, surf: u32, linoff: u32, stride: u32) {
+    /// `tile_xy`: wave14 GR: an X-tiled surface, shown from that pixel (DSPTILEOFF; the
+    /// linear offset is not used then).
+    fn flip_to(&mut self, surf: u32, linoff: u32, stride: u32, tile_xy: Option<(u32, u32)>) {
         let pipe = self.cur.pipe;
         let ctl = self.hw.mmio_r32(dspcntr(pipe));
-        let want = (ctl & !(DSP_FORMAT_MASK | DSP_TILED)) | DSP_ENABLE | DSP_FORMAT_BGRX8888;
+        let tiled = if tile_xy.is_some() { DSP_TILED } else { 0 };
+        let want = (ctl & !(DSP_FORMAT_MASK | DSP_TILED)) | DSP_ENABLE | DSP_FORMAT_BGRX8888 | tiled;
         if want != ctl {
             self.hw.mmio_w32(dspcntr(pipe), want);
         }
         if self.hw.mmio_r32(dspstride(pipe)) != stride {
             self.hw.mmio_w32(dspstride(pipe), stride);
         }
-        self.hw.mmio_w32(dsplinoff(pipe), linoff);
-        self.hw.mmio_w32(dsptileoff(pipe), 0);
+        match tile_xy {
+            Some((x, y)) => {
+                self.hw.mmio_w32(dsplinoff(pipe), 0);
+                self.hw.mmio_w32(dsptileoff(pipe), (y & 0xFFF) << 16 | (x & 0xFFF));
+            }
+            None => {
+                self.hw.mmio_w32(dsplinoff(pipe), linoff);
+                self.hw.mmio_w32(dsptileoff(pipe), 0);
+            }
+        }
         self.hw.mmio_w32(dspsurf(pipe), surf);
     }
 
@@ -1253,7 +1272,7 @@ fn handle(d: &mut Drv, msg: &Message) -> Message {
             return reply([0, d.edid.len() as u64, u64::from_le_bytes(b[..8].try_into().unwrap()), u64::from_le_bytes(b[8..].try_into().unwrap())]);
         }
         MSG_GPU_ALLOC => d.alloc_buf(a[0]).map(|(h, dev)| [h as u64, dev]),
-        MSG_GPU_RES_CREATE => d.create(a[0] as u32, (a[1] >> 32) as u32, a[1] as u32, a[3]).map(|()| [0, 0]),
+        MSG_GPU_RES_CREATE => d.create(a[0] as u32, (a[1] >> 32) as u32, a[1] as u32, a[3], a[2] as u32 & GPU_RES_X_TILED != 0).map(|()| [0, 0]),
         MSG_GPU_RES_DESTROY => d.destroy(a[0] as u32).map(|()| [0, 0]),
         MSG_GPU_PRESENT => {
             let dm = a[3];
