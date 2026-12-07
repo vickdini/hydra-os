@@ -202,3 +202,17 @@ left for a later step (it needs no change to (b)).
 - `tests/linux/i915gl.c`: EGL surfaceless + GLES 2 through crocus (clears, a textured quad
   through shaders, a 1024x1024 buffer), run at boot on the NUC by the boot word `gltest`
   (`src/admin/gltest.rs`); its output goes to the boot log.
+- Real crocus batches (`tests/host-w14-r/captures`, `capture_tests.rs`): recorded from
+  Ubuntu 26.04's own Mesa 26.0.8 crocus on Mesa's Intel no-op drm-shim posing as the NUC's
+  HD 5000 (0x0A26), patched to dump every execbuffer and to export/import PRIME buffers
+  (`tools/crocus_capture/`; built only under `/opt/u2604/tmp/os93-mesa` from pip wheels,
+  no apt, folder deleted afterwards). `tests/linux/crocus_capture.c` drives six phases:
+  clears (colour, depth/stencil, scissored, masked), draws (shaders, mipmaps, blending,
+  indexed + instanced, UBOs, stencil, lines, points), blorp blits (BlitFramebuffer same
+  size/scaled/flipped, CopyTexSubImage, ReadPixels, PBOs, CopyBufferSubData), queries
+  (occlusion, fences, transform feedback), compute (direct and indirect dispatch) and
+  KWin 6's DRM path (X-tiled GBM scanout buffers imported as EGLImages and rendered
+  through FBOs, a client dma-buf imported as a texture, blended window quads). All 29
+  batches pass the checker unchanged; a captured KWin batch with a ring register, a GGTT
+  store, a chain or no end is refused. Crocus itself was not rebuilt (it needs LLVM/CLC);
+  only the shim was.

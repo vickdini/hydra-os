@@ -40,3 +40,5 @@ mod i915_tests;
 mod render_tests;
 #[cfg(test)]
 mod engine_tests;
+#[cfg(test)]
+mod capture_tests;
