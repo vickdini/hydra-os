@@ -113,7 +113,17 @@ pub struct Engine {
     pub stats: Stats,
     /// What the last reset found (for the log).
     pub last_hang: Option<String>,
+    /// wave14 GR: bit-6 swizzling as found (TILECTL, ARB_MODE, DISP_ARB_CTL), now off.
+    pub swizzle_was: (u32, u32, u32),
 }
+
+// wave14 GR: bit-6 swizzling (Linux's i915_gem_init_swizzling sets these on dual-channel memory)
+const TILECTL: u32 = 0x10_1000;
+const TILECTL_SWZCTL: u32 = 1 << 0;
+const ARB_MODE: u32 = 0x4030;
+const ARB_MODE_SWIZZLE_IVB: u32 = 1 << 5;
+const DISP_ARB_CTL: u32 = 0x4_5000;
+const DISP_TILE_SURFACE_SWIZZLING: u32 = 1 << 13;
 
 fn reg(r: u32) -> u32 {
     RCS_BASE + r
@@ -143,6 +153,7 @@ impl Engine {
             hang: Hang::default(),
             stats: Stats::default(),
             last_hang: None,
+            swizzle_was: (0, 0, 0),
         };
         forcewake(p)?;
         // A clean engine: a predecessor of ours (a restarted driver) may have left the ring
@@ -180,6 +191,14 @@ impl Engine {
         let chk = p.r32(GAM_ECOCHK);
         p.w32(GAM_ECOCHK, (chk & !(3 << 3)) | 3 << 3);
         p.w32(INSTPM, masked_on(INSTPM_FORCE_ORDERING));
+        // wave14 GR: no bit-6 swizzling anywhere (GET_TILING tells Mesa so; crocus then
+        // (de)tiles on the CPU without it): the render engine (TILECTL, ARB_MODE) and the display
+        // engine (DISP_ARB_CTL) agree with that whatever the firmware set
+        let (tc, am, da) = (p.r32(TILECTL), p.r32(ARB_MODE), p.r32(DISP_ARB_CTL));
+        self.swizzle_was = (tc, am, da);
+        p.w32(TILECTL, tc & !TILECTL_SWZCTL);
+        p.w32(ARB_MODE, masked_off(ARB_MODE_SWIZZLE_IVB));
+        p.w32(DISP_ARB_CTL, da & !DISP_TILE_SURFACE_SWIZZLING);
         p.w32(reg(RING_GFX_MODE), masked_on(GFX_PPGTT_ENABLE | GFX_REPLAY_MODE) | masked_off(GFX_TLB_INVALIDATE_EXPLICIT));
         // The ring: stopped, emptied, the status page, started
         p.w32(reg(RING_MI_MODE), masked_on(MI_MODE_STOP_RING));

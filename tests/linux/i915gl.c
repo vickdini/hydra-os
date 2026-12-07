@@ -5,9 +5,12 @@
  *   1. clears of a 64x64 renderbuffer (20 colours);
  *   2. a shader draw: a quad textured from a 2x2 texture (vertex and fragment shaders,
  *      vertex buffer, texture upload and sampling: the 3D pipeline end to end);
- *   3. a 1024x1024 renderbuffer cleared and read back whole (big buffers, many batches).
+ *   3. big renderbuffers (128 to 2048 square; at 1024 cleared, cleared + finished, filled by
+ *      a draw, scissor-cleared, read in bands, read through a PBO), every pixel checked, the
+ *      wrong ones described (how many, what they hold, which rows and 64-byte lines).
  * Prints EGL's and GL's strings (what eglinfo -B / glxinfo -B would) and the times.
- * Marker: "I915GL PASS <renderer>" / "I915GL FAIL <why>". The renderer must be Haswell's
+ * Markers: "I915GL PASS <renderer>" / "I915GL FAIL <why>", and "I915GL BASIC PASS" when
+ * the clears and the draw passed on Haswell. The renderer must be Haswell's
  * (crocus: "... (HSW GT...)"), unless I915GL_ANY=1 is set (a virtual machine's virgl, to
  * check the program itself). */
 #define _GNU_SOURCE
@@ -62,6 +65,10 @@ typedef intptr_t GLsizeiptr;
 #define GL_TEXTURE_MAG_FILTER 0x2800
 #define GL_NEAREST 0x2600
 #define GL_NO_ERROR 0
+#define GL_SCISSOR_TEST 0x0C11
+#define GL_PIXEL_PACK_BUFFER 0x88EB
+#define GL_STREAM_READ 0x88E1
+#define GL_MAP_READ_BIT 0x0001
 
 #define LOAD(lib, name) name##_t name = (name##_t)dlsym(lib, #name)
 #define GL(name) name##_t name = (name##_t)eglGetProcAddress(#name)
@@ -115,6 +122,14 @@ typedef void (*glBindTexture_t)(GLenum, GLuint);
 typedef void (*glActiveTexture_t)(GLenum);
 typedef void (*glTexParameteri_t)(GLenum, GLenum, GLint);
 typedef void (*glTexImage2D_t)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
+typedef void (*glScissor_t)(GLint, GLint, GLsizei, GLsizei);
+typedef void (*glEnable_t)(GLenum);
+typedef void (*glDisable_t)(GLenum);
+typedef void (*glUniform4f_t)(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
+typedef void *(*glMapBufferRange_t)(GLenum, intptr_t, GLsizeiptr, GLbitfield);
+typedef unsigned char (*glUnmapBuffer_t)(GLenum);
+typedef void (*glUniform1f_t)(GLint, GLfloat);
+typedef void (*glDeleteTextures_t)(GLsizei, const GLuint *);
 
 static double ms_since(struct timespec *t0) {
     struct timespec t1;
@@ -154,6 +169,7 @@ int main(void) {
     GL(glBindAttribLocation); GL(glLinkProgram); GL(glGetProgramiv); GL(glUseProgram); GL(glGetUniformLocation); GL(glUniform1i);
     GL(glGenBuffers); GL(glBindBuffer); GL(glBufferData); GL(glVertexAttribPointer); GL(glEnableVertexAttribArray); GL(glDrawArrays);
     GL(glGenTextures); GL(glBindTexture); GL(glActiveTexture); GL(glTexParameteri); GL(glTexImage2D);
+    GL(glScissor); GL(glEnable); GL(glDisable); GL(glUniform4f); GL(glMapBufferRange); GL(glUnmapBuffer); GL(glUniform1f); GL(glDeleteTextures);
     const char *renderer = (const char *)glGetString(GL_RENDERER);
     printf("[i915gl] GL_VENDOR %s\n[i915gl] GL_RENDERER %s\n[i915gl] GL_VERSION %s\n[i915gl] GLSL %s\n", glGetString(GL_VENDOR), renderer, glGetString(GL_VERSION), glGetString(GL_SHADING_LANGUAGE_VERSION));
     char why[256] = "";
@@ -252,36 +268,227 @@ int main(void) {
     }
     if (!draw_ok) strcat(why, "draw; ");
 
-    /* 3. a big renderbuffer */
-    GLuint fb2, rb2;
-    glGenFramebuffers(1, &fb2);
-    glBindFramebuffer(GL_FRAMEBUFFER, fb2);
-    glGenRenderbuffers(1, &rb2);
-    glBindRenderbuffer(GL_RENDERBUFFER, rb2);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 1024, 1024);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb2);
-    int big_ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-    unsigned char *all = malloc(1024 * 1024 * 4);
-    if (big_ok && all) {
-        glViewport(0, 0, 1024, 1024);
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        int wrong = 0;
-        for (int f = 0; f < 10; f++) {
-            glClearColor(f / 10.0f, 0.5f, 1.0f - f / 10.0f, 1.0f);
-            glClear(GL_COLOR_BUFFER_BIT);
-            glReadPixels(0, 0, 1024, 1024, GL_RGBA, GL_UNSIGNED_BYTE, all);
-            int r = (int)(f / 10.0f * 255 + 0.5f), b = (int)((1.0f - f / 10.0f) * 255 + 0.5f);
-            for (int p = 0; p < 1024 * 1024; p += 4099)
-                if (!near(all + p * 4, r, 128, b)) wrong++;
-        }
-        big_ok = wrong == 0;
-        printf("[i915gl] test big: %s; 10 clears + full read backs of 1024x1024 in %.1f ms (%d wrong samples)\n", big_ok ? "PASS" : "FAIL", ms_since(&t0), wrong);
-    } else {
-        printf("[i915gl] test big: FAIL (no 1024x1024 framebuffer)\n");
-        big_ok = 0;
+    /* 3. big buffers, every pixel checked (NUC run A3: 1640 of 2560 samples wrong at
+     * 1024x1024 while the small tests passed; this says where and what). */
+    static const char *cvs = "attribute vec2 pos; void main() { gl_Position = vec4(pos, 0.0, 1.0); }";
+    static const char *cfs = "precision mediump float; uniform vec4 col; void main() { gl_FragColor = col; }";
+    GLuint cp = glCreateProgram();
+    const char *csrc[2] = {cvs, cfs};
+    GLenum ctype[2] = {GL_VERTEX_SHADER, GL_FRAGMENT_SHADER};
+    for (int i = 0; i < 2; i++) {
+        GLuint s = glCreateShader(ctype[i]);
+        glShaderSource(s, 1, &csrc[i], NULL);
+        glCompileShader(s);
+        glAttachShader(cp, s);
     }
+    glBindAttribLocation(cp, 0, "pos");
+    glLinkProgram(cp);
+    static const GLfloat quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+    GLuint qb;
+    glGenBuffers(1, &qb);
+    unsigned char *all = malloc(2048 * 2048 * 4);
+    int big_ok = all != NULL;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    /* variants: 0 clear; 1 clear + glFinish; 2 a drawn fill (not a fast clear); 3 a scissored
+     * clear (slow); 4 clear, read back in 64-row bands; 5 clear, read through a PBO */
+    static const char *vname[] = {"clear", "clear+finish", "drawn fill", "scissored clear", "banded read", "PBO read"};
+    static const int sizes[] = {1024, 128, 256, 512, 2048};
+    int prev_r = -1, prev_b = -1, total_wrong = 0;
+    for (int si = 0; si < 5 && all; si++) {
+        int S = sizes[si];
+        GLuint fb2, rb2;
+        glGenFramebuffers(1, &fb2);
+        glBindFramebuffer(GL_FRAMEBUFFER, fb2);
+        glGenRenderbuffers(1, &rb2);
+        glBindRenderbuffer(GL_RENDERBUFFER, rb2);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, S, S);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb2);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            printf("[i915gl] big %d: no framebuffer\n", S);
+            big_ok = 0;
+            continue;
+        }
+        glViewport(0, 0, S, S);
+        int nv = S == 1024 ? 6 : 1, frames = S == 1024 ? 4 : 1;
+        for (int v = 0; v < nv; v++) {
+            for (int f = 0; f < frames; f++) {
+                int k = v * frames + f + si * 7;
+                float fr = (k % 10) / 10.0f, fb = 1.0f - fr;
+                int r = (int)(fr * 255 + 0.5f), b = (int)(fb * 255 + 0.5f);
+                int rows = S;
+                if (v == 2) {
+                    glUseProgram(cp);
+                    glBindBuffer(GL_ARRAY_BUFFER, qb);
+                    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+                    glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, 0);
+                    glEnableVertexAttribArray(0);
+                    glUniform4f(glGetUniformLocation(cp, "col"), fr, 0.5f, fb, 1.0f);
+                    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                } else {
+                    glClearColor(fr, 0.5f, fb, 1.0f);
+                    if (v == 3) {
+                        glEnable(GL_SCISSOR_TEST);
+                        glScissor(0, 0, S, S - 1);
+                        rows = S - 1;
+                    }
+                    glClear(GL_COLOR_BUFFER_BIT);
+                    if (v == 3) glDisable(GL_SCISSOR_TEST);
+                }
+                if (v == 1) glFinish();
+                memset(all, 0x11, (size_t)S * S * 4);
+                if (v == 4) {
+                    for (int y = 0; y < S; y += 64) glReadPixels(0, y, S, 64, GL_RGBA, GL_UNSIGNED_BYTE, all + (size_t)y * S * 4);
+                } else if (v == 5 && glMapBufferRange) {
+                    GLuint pb;
+                    glGenBuffers(1, &pb);
+                    glBindBuffer(GL_PIXEL_PACK_BUFFER, pb);
+                    glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)S * S * 4, NULL, GL_STREAM_READ);
+                    glReadPixels(0, 0, S, S, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+                    void *m = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)S * S * 4, GL_MAP_READ_BIT);
+                    if (m) memcpy(all, m, (size_t)S * S * 4);
+                    if (m) glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+                } else {
+                    glReadPixels(0, 0, S, S, GL_RGBA, GL_UNSIGNED_BYTE, all);
+                }
+                /* every pixel: how many wrong, what they hold, where (rows = 4 KiB pages of the
+                 * read-back at 1024 wide; 64-byte lines = 16 pixels) */
+                int wrong = 0, stale = 0, fill = 0, zero = 0, rows_bad = 0, rows_full = 0, lines_part = 0;
+                int fx = -1, fy = -1, lx = -1, ly = -1;
+                unsigned fv = 0, lv = 0;
+                char ranges[160] = "";
+                int rs = -1;
+                for (int y = 0; y < rows; y++) {
+                    int rw = 0;
+                    for (int x = 0; x < S; x++) {
+                        unsigned char *p = all + ((size_t)y * S + x) * 4;
+                        if (near(p, r, 128, b)) continue;
+                        rw++;
+                        unsigned val = p[0] | p[1] << 8 | p[2] << 16 | (unsigned)p[3] << 24;
+                        if (prev_r >= 0 && near(p, prev_r, 128, prev_b)) stale++;
+                        else if (val == 0x11111111) fill++;
+                        else if (val == 0) zero++;
+                        if (fx < 0) { fx = x; fy = y; fv = val; }
+                        lx = x; ly = y; lv = val;
+                    }
+                    for (int x0 = 0; x0 < S; x0 += 16) {
+                        int w16 = 0;
+                        for (int x = x0; x < x0 + 16; x++) if (!near(all + ((size_t)y * S + x) * 4, r, 128, b)) w16++;
+                        if (w16 && w16 < 16) lines_part++;
+                    }
+                    wrong += rw;
+                    if (rw) rows_bad++;
+                    if (rw == S) rows_full++;
+                    if (rw && rs < 0) rs = y;
+                    if ((!rw || y == rows - 1) && rs >= 0) {
+                        int ye = rw ? y : y - 1;
+                        if (strlen(ranges) < 120) sprintf(ranges + strlen(ranges), "%d-%d ", rs, ye);
+                        rs = -1;
+                    }
+                }
+                total_wrong += wrong;
+                if (wrong || f == 0)
+                    printf("[i915gl] big %dx%d %s #%d: %d wrong of %d (old colour %d, never written %d, zero %d, other %d); rows with wrong %d (whole %d) [%s]; 64-byte lines partly wrong %d; first %d,%d=%08x last %d,%d=%08x (want %02x80%02xff)\n",
+                           S, S, vname[v], f, wrong, rows * S, stale, fill, zero, wrong - stale - fill - zero, rows_bad, rows_full, ranges, lines_part, fx, fy, fv, lx, ly, lv, r, b);
+                prev_r = r;
+                prev_b = b;
+            }
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    big_ok = big_ok && total_wrong == 0;
+    printf("[i915gl] test big: %s; buffers 128..2048 square, 6 ways at 1024, every pixel read back, in %.1f ms (%d wrong pixels)\n", big_ok ? "PASS" : "FAIL", ms_since(&t0), total_wrong);
     free(all);
     if (!big_ok) strcat(why, "big; ");
+    /* 4. a picture where every pixel says where it is (red, green: x, y low bytes; blue: their
+     * high nibbles), drawn by a shader and uploaded as a texture then drawn, read back whole: a
+     * tiling, swizzling or placement error shows as a pixel holding another pixel's place. */
+    static const char *pfs = "precision highp float; void main() { vec2 c = floor(gl_FragCoord.xy); vec2 lo = mod(c, 256.0); vec2 hi = mod(floor(c / 256.0), 16.0); gl_FragColor = vec4(lo.x / 255.0, lo.y / 255.0, (hi.x + hi.y * 16.0) / 255.0, 1.0); }";
+    static const char *tfs = "precision highp float; uniform sampler2D tex; uniform float size; void main() { gl_FragColor = texture2D(tex, gl_FragCoord.xy / size); }";
+    GLuint pp[2];
+    const char *pfsrc[2] = {pfs, tfs};
+    for (int k = 0; k < 2; k++) {
+        pp[k] = glCreateProgram();
+        const char *s2[2] = {cvs, pfsrc[k]};
+        for (int i = 0; i < 2; i++) {
+            GLuint s = glCreateShader(ctype[i]);
+            glShaderSource(s, 1, &s2[i], NULL);
+            glCompileShader(s);
+            glAttachShader(pp[k], s);
+        }
+        glBindAttribLocation(pp[k], 0, "pos");
+        glLinkProgram(pp[k]);
+    }
+    int pat_wrong = 0;
+    all = malloc(2048 * 2048 * 4);
+    unsigned char *up = malloc(2048 * 2048 * 4);
+    static const int psizes[] = {1024, 256, 2048};
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int si = 0; si < 3 && all && up; si++) {
+        int S = psizes[si];
+        GLuint fb2, rb2, tx = 0;
+        glGenFramebuffers(1, &fb2);
+        glBindFramebuffer(GL_FRAMEBUFFER, fb2);
+        glGenRenderbuffers(1, &rb2);
+        glBindRenderbuffer(GL_RENDERBUFFER, rb2);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, S, S);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb2);
+        glViewport(0, 0, S, S);
+        for (int k = 0; k < 2; k++) {
+            glUseProgram(pp[k]);
+            if (k == 1) {
+                for (int y = 0; y < S; y++)
+                    for (int x = 0; x < S; x++) {
+                        unsigned char *q = up + ((size_t)y * S + x) * 4;
+                        q[0] = x & 255; q[1] = y & 255; q[2] = ((x >> 8) & 15) | ((y >> 8) & 15) << 4; q[3] = 255;
+                    }
+                glGenTextures(1, &tx);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, tx);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, S, S, 0, GL_RGBA, GL_UNSIGNED_BYTE, up);
+                glUniform1i(glGetUniformLocation(pp[1], "tex"), 0);
+                glUniform1f(glGetUniformLocation(pp[1], "size"), (float)S);
+            }
+            glBindBuffer(GL_ARRAY_BUFFER, qb);
+            glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+            glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, 0);
+            glEnableVertexAttribArray(0);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            memset(all, 0x11, (size_t)S * S * 4);
+            glReadPixels(0, 0, S, S, GL_RGBA, GL_UNSIGNED_BYTE, all);
+            int wrong = 0, shown = 0, rows_bad = 0;
+            char where[400] = "";
+            for (int y = 0; y < S; y++) {
+                int rw = 0;
+                for (int x = 0; x < S; x++) {
+                    unsigned char *q = all + ((size_t)y * S + x) * 4;
+                    if (q[0] == (x & 255) && q[1] == (y & 255) && q[2] == (((x >> 8) & 15) | ((y >> 8) & 15) << 4) && q[3] == 255) continue;
+                    rw++;
+                    if (shown < 6) {
+                        unsigned val = q[0] | q[1] << 8 | q[2] << 16 | (unsigned)q[3] << 24;
+                        sprintf(where + strlen(where), "%d,%d holds %d,%d (%08x); ", x, y, q[0] | (q[2] & 15) << 8, q[1] | (q[2] >> 4) << 8, val);
+                        shown++;
+                    }
+                }
+                wrong += rw;
+                if (rw) rows_bad++;
+            }
+            pat_wrong += wrong;
+            printf("[i915gl] pattern %dx%d %s: %d wrong of %d, rows with wrong %d%s%s\n",
+                   S, S, k ? "uploaded texture, drawn" : "drawn by a shader", wrong, S * S, rows_bad, wrong ? "; " : "", where);
+            glUseProgram(0);
+        }
+        if (tx) glDeleteTextures(1, &tx);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    if (!all || !up) pat_wrong = -1;
+    printf("[i915gl] test pattern: %s; position-coded pictures 256..2048, drawn and uploaded, in %.1f ms (%d wrong pixels)\n", pat_wrong ? "FAIL" : "PASS", ms_since(&t0), pat_wrong);
+    free(up);
+    free(all);
+    if (pat_wrong) strcat(why, "pattern; ");
+
     glFinish();
     eglMakeCurrent(d, NULL, NULL, NULL);
     eglDestroyContext(d, c);
@@ -290,6 +497,8 @@ int main(void) {
     const char *any = getenv("I915GL_ANY");
     int hsw = renderer && (strstr(renderer, "HSW") || strstr(renderer, "Haswell"));
     if (!hsw && !(any && *any == '1')) strcat(why, "not Haswell's renderer (crocus); ");
+    /* the gate of NUC run B (KWin on the GPU) asks for this one: the small tests on Haswell */
+    if (!bad && draw_ok && (hsw || (any && *any == '1'))) printf("I915GL BASIC PASS (clears, draw) %s\n", renderer);
     if (why[0]) {
         printf("I915GL FAIL %s(renderer %s)\n", why, renderer ? renderer : "none");
         return 1;

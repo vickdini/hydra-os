@@ -1233,6 +1233,11 @@ fn render_up(d: &mut Drv, test: bool) -> Option<engine::Engine> {
         }
     };
     println!("[intel-gpu] render: engine up in {} us (ring 32 KiB, PPGTT 2 GiB per address space, GTT {:#x}+{:#x})", d.hw.now_us() - t0, g, len);
+    // wave14 GR: what the firmware left of bit-6 swizzling (now off everywhere)
+    {
+        let (tc, am, da) = e.swizzle_was;
+        println!("[intel-gpu] render: swizzling was TILECTL {:#x} ARB_MODE {:#x} DISP_ARB_CTL {:#x}; now off", tc, am, da);
+    }
     if test {
         let o = selftest::run_all(&mut e, &mut d.hw);
         for l in &o.lines {

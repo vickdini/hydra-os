@@ -377,6 +377,9 @@ fn report(last: kms::Stats) -> kms::Stats {
     }
     // wave14 GI end
     // wave14 GR begin: the Intel render node (totals since start)
+    for line in KMS.lock().as_mut().map(|k| k.i915_notes()).unwrap_or_default() {
+        println!("{}", line);
+    }
     if let Some(i) = KMS.lock().as_ref().filter(|k| k.i915()).map(|k| k.i915_stats()) {
         println!("[display] i915 totals: batches {}, relocations {}, binds {}, waits {}, errors {}, scanout buffers {}, flips that waited for the GPU {}", i.execs, i.relocs, i.binds, i.waits, i.errors, i.scanouts, i.flip_waits);
     }

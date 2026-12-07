@@ -161,6 +161,8 @@ pub struct I915Stats {
     /// Buffers made uncached for the screen; flips that waited for the render engine.
     pub scanouts: u64,
     pub flip_waits: u64,
+    /// Binds of 1 MiB or more logged so far (the first ones only).
+    pub big_binds: u64,
 }
 
 pub struct I915 {
@@ -176,6 +178,8 @@ pub struct I915 {
     /// Buffers shown on the screen (by address): mapped uncached in every space, as Linux
     /// does for scanout on Haswell (the display engine does not see the LLC).
     scanout: BTreeMap<usize, Weak<Bo>>,
+    /// Lines for the log (display-server prints them with its statistics).
+    pub notes: Vec<alloc::string::String>,
     pub stats: I915Stats,
 }
 
@@ -185,7 +189,7 @@ fn key(bo: &Arc<Bo>) -> usize {
 
 impl I915 {
     pub fn new(hw: Box<dyn I915Hw>, dev_id: u16, rev: u8) -> I915 {
-        I915 { hw, dev_id, rev, files: BTreeMap::new(), busy: BTreeMap::new(), tiling: BTreeMap::new(), caching: BTreeMap::new(), scanout: BTreeMap::new(), stats: I915Stats::default() }
+        I915 { hw, dev_id, rev, files: BTreeMap::new(), busy: BTreeMap::new(), tiling: BTreeMap::new(), caching: BTreeMap::new(), scanout: BTreeMap::new(), notes: Vec::new(), stats: I915Stats::default() }
     }
 
     /// A render-engine buffer (GEM_CREATE), not a dumb one.
@@ -316,6 +320,11 @@ impl I915 {
             return Err(e);
         }
         self.stats.binds += 1;
+        // (NUC run A3: 1024x1024 read-backs partly wrong: where the big buffers went)
+        if bo.size >= 1 << 20 && self.stats.big_binds < 24 {
+            self.stats.big_binds += 1;
+            self.notes.push(alloc::format!("[display] i915 bind: file {} {} KiB at {:#x} -> device {:#x} ({})", id, bo.size >> 10, va, dev, if cached { "cached" } else { "uncached" }));
+        }
         self.files.get_mut(&id).unwrap().binds.insert(key(bo), Bind { va, len: bo.size, bo: bo.clone() });
         Ok(va)
     }
@@ -423,6 +432,11 @@ impl Kms {
         } else {
             1
         }
+    }
+
+    /// wave14 GR: the render node's lines for the log, taken.
+    pub fn i915_notes(&mut self) -> Vec<alloc::string::String> {
+        self.i915.as_mut().map(|i| core::mem::take(&mut i.notes)).unwrap_or_default()
     }
 
     /// wave14 GR: whether the render node speaks i915.
