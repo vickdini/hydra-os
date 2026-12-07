@@ -213,3 +213,10 @@ back: the zip file, your notes from steps 1 to 4, and a photo of any window that
   only at the first start, and the driver logs the link (`[intel-gpu] port C: HDMI
   signalling, DP++ socket ...` or `DisplayPort: DPCD ...`, a converter as a branch
   device) and retrains a DisplayPort link that drops.
+
+- **Since 14-R the driver is on by default** on a Haswell display (the NUC's HD 5000): a
+  stick built from 14-R or later needs no word for it. The word `nointelgpu` turns it off
+  (the firmware framebuffer is used as before 14-I, and `igfxprobe` works again); safe mode
+  (start menu entries 2 and 3) also turns it off. If the NUC's picture is wrong with a new
+  stick, choose entry 2 (safe start), or add `nointelgpu` to `\hydra\options.txt` on the
+  stick's EFI partition. VMs have no Intel display device, so nothing changes there.

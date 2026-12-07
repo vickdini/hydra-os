@@ -2,9 +2,9 @@
 //!
 //! The driver is a ring-3 program (`userland/drivers/intel-gpu`, service `intel_gpu`, on
 //! 14-V's endpoint [`crate::ipc::protocol::ENDPOINT_GPU_DEV`]; display-server is its only
-//! client). It runs **only when asked**: boot word `intelgpu` (`intelgpu=test` also runs
-//! its mode-set self test), an Intel display device at 00:02.0 with its MMIO window below
-//! 4 GiB, and not in safe mode. In VMs (no Intel display device) nothing here does anything.
+//! client). It runs **by default** (since 14-R) when a Haswell display device sits at
+//! 00:02.0 with its MMIO window below 4 GiB; the boot word `nointelgpu` and safe mode turn
+//! it off (`intelgpu=test` also runs its mode-set self test). In VMs (no Intel display device) nothing here does anything.
 //!
 //! The kernel only
 //! - passes the driver its MMIO window (BAR 0: registers and the global GTT, granted), its
@@ -95,6 +95,13 @@ pub fn ggms_mib(ggc: u16) -> u32 {
     }
 }
 
+/// Whether the boot words let the driver run (wave 14 14-R: **on by default** when a
+/// Haswell display is present): off with `nointelgpu` and in safe mode (`safe`). The old
+/// words `intelgpu` / `intelgpu=test` are still accepted (the latter adds the self test).
+pub fn driver_on(has: impl Fn(&[u8]) -> bool) -> bool {
+    !has(b"nointelgpu") && !has(b"safe")
+}
+
 /// The register window the driver needs: registers (2 MiB) and the global GTT (2 MiB).
 pub const MMIO_NEED: u64 = 4 << 20;
 
@@ -150,7 +157,7 @@ mod machine {
     /// The graphics device at 00:02.0 if it is Intel's display and the driver is asked for.
     pub fn wanted() -> Option<pci::PciDevice> {
         let words = crate::arch::bootopts::words();
-        if !(words.has(b"intelgpu") || words.has(b"intelgpu=test")) || words.has(b"safe") {
+        if !driver_on(|w| words.has(w)) {
             return None;
         }
         if !crate::arch::igfx_probe::present() {

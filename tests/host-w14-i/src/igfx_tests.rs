@@ -55,3 +55,15 @@ fn the_console_writes_need_no_list() {
     crate::igfx::for_console_writes(&saved, |_, _| n += 1);
     assert_eq!(n, crate::igfx::console_writes(&saved).len());
 }
+
+#[test]
+fn the_driver_is_on_by_default_and_off_with_nointelgpu_or_safe() {
+    use crate::igfx::driver_on;
+    let words = |list: &'static [&'static str]| move |w: &[u8]| list.iter().any(|x| x.as_bytes() == w);
+    assert!(driver_on(words(&[])));
+    assert!(driver_on(words(&["intelgpu"])));
+    assert!(driver_on(words(&["intelgpu=test", "verbose"])));
+    assert!(!driver_on(words(&["nointelgpu"])));
+    assert!(!driver_on(words(&["intelgpu", "nointelgpu"])));
+    assert!(!driver_on(words(&["safe", "iommu=off", "cpus=1"])));
+}
