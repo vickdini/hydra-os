@@ -1822,7 +1822,9 @@ left alone), as is `ulock_wait`'s `ULF_NO_ERRNO`.
   (`MAP_ANON`'s tag in the descriptor), `madvise`, `msync`, `sigaction` with `sa_tramp`,
   `sigprocmask`/`sigpending`/`sigsuspend`/`sigwait`, the signal frame and `sigreturn`
   (XNU's `sendsig` layout: `ucontext64`, `__siginfo`, `mcontext64` with FXSAVE; the
-  trampoline gets handler, infostyle, signal, siginfo, ucontext and a token), `setitimer`,
+  trampoline gets handler, infostyle, signal, siginfo, ucontext and a token in rdi, rsi, rdx,
+  rcx, r8, r9; `sysretq` cannot load rcx, so a macOS frame built at a system call's return
+  leaves by `iretq`: `personality::leave_signal_frame`), `setitimer`,
   `select`, `utimes` (32-bit `tv_usec`), terminal `ioctl`s (macOS `termios` with 64-bit
   flags), `sysctl`/`sysctlbyname` (a tree of the names libSystem, dyld and the base tools
   read: `kern.osrelease` 20.6.0, `kern.osproductversion` 11.7.10, `hw.*`, `machdep.cpu.*`,
