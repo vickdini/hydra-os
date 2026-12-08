@@ -484,6 +484,22 @@ pub fn end() {
     }
 }
 
+// wave15 GU begin
+/// A start error the user must see (the pool's disk not found, the login screen not
+/// started): the text console shows as with Esc, with everything printed so far (unlike
+/// [`panic_reveal`] it waits for the console's locks, in `splashd`), also over a session
+/// held behind the logo; a later shutdown keeps the text. Normal warnings never call this.
+/// Nothing happens when the logo is not showing (text boots, the harnesses).
+pub fn fatal_reveal() {
+    if !is_active() || SHUTTING_DOWN.load(Ordering::Relaxed) {
+        return;
+    }
+    SHUTDOWN_TEXT.store(true, Ordering::Relaxed);
+    REVEAL_ESC.store(true, Ordering::Relaxed);
+    request_reveal();
+}
+// wave15 GU end
+
 /// Kernel panic (and wave15 GQ: a fatal CPU exception in the kernel, `arch::idt`): the
 /// console shows at once, over the boot logo, the shutdown screen or a desktop session,
 /// without waiting on locks the panicking code may hold.

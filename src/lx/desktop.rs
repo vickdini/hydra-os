@@ -105,6 +105,7 @@ fn recover_task() {
     if !super::svc::online(ipc) {
         // (the desktop is left as it is: without lx-ipc no login screen could replace it)
         crate::kprintln!("[lx] ipc did not come back; the desktop is not restarted");
+        crate::video::splash::fatal_reveal(); // wave15 GU: not left on the boot logo
         RECOVERING.store(false, Ordering::Release);
         crate::task::exit();
     }

@@ -278,6 +278,10 @@ fn in_vm() -> bool {
 
 /// Busy-waits about `ms` milliseconds.
 fn spin_ms(ms: u64) {
+    // wave15 GU: host builds (unit tests): the clock does not run there
+    if cfg!(not(target_os = "uefi")) {
+        return;
+    }
     let end = crate::arch::pit::now_ns() + ms * 1_000_000;
     while crate::arch::pit::now_ns() < end {
         core::hint::spin_loop();
@@ -409,19 +413,40 @@ pub fn reboot() -> ! {
     sync_pool();
     crate::arch::bootlog::at_power("restarted"); // wave11 GH
     remove_stick_prompt(true); // wave8 GB
-    crate::kprintln!("[power] Restarting.");
-    acpi_reset(); // wave11 GH
-    unsafe {
+    // wave15 GU begin: a full reset with a power cycle first on Intel chipsets whose reset
+    // register is port 0xCF9 (`acpi_s5::restart_steps`): the firmware then starts as from
+    // power-off (the NUC's warm restart left the stick on EHCI)
+    let reset = ACPI.lock().and_then(|(f, _)| f.reset);
+    let intel = crate::arch::pci::pci_read_u32(0, 0, 0, 0) & 0xFFFF == 0x8086;
+    let steps = super::acpi_s5::restart_steps(reset, intel);
+    crate::kprintln!("[power] Restarting ({:?} first).", steps[0]);
+    x86_64::instructions::interrupts::disable();
+    for step in steps {
+        use super::acpi_s5::ResetStep;
         use x86_64::instructions::port::Port;
-
-        // 1. Standard x86 8042 Keyboard Controller pulse reset line (Port 0x64, 0xFE)
-        let mut p64: Port<u8> = Port::new(0x64);
-        p64.write(0xFE);
-
-        // 2. Standard x86 PCI Reset Control Register (Port 0xCF9, 0x06)
-        let mut pcf9: Port<u8> = Port::new(0xCF9);
-        pcf9.write(0x06);
+        match step {
+            ResetStep::AcpiRegister => acpi_reset(), // wave11 GH
+            ResetStep::FullCf9 => unsafe {
+                let mut p: Port<u8> = Port::new(0xCF9);
+                let (arm, go) = super::acpi_s5::cf9_full_reset(p.read());
+                p.write(arm);
+                spin_ms(1);
+                p.write(go);
+                spin_ms(500);
+            },
+            // Standard x86 8042 keyboard controller: pulse the reset line
+            ResetStep::Keyboard => unsafe {
+                Port::<u8>::new(0x64).write(0xFE);
+                spin_ms(500);
+            },
+            // The PCI reset control register's hard reset
+            ResetStep::WarmCf9 => unsafe {
+                Port::<u8>::new(0xCF9).write(0x06);
+                spin_ms(500);
+            },
+        }
     }
+    // wave15 GU end
 
     // 3. Fallback to UEFI cold reset (see power_off)
     crate::memory::paging::load_kernel_tables_for_good();

@@ -320,7 +320,9 @@ pub fn plasma(root: &str, nologin: bool) {
             }
             Err(e) => {
                 crate::lx::desktop::cancel_root(); // wave8 GX2
-                crate::println!("[!] linux chroot: {}", e)
+                crate::println!("[!] linux chroot: {}", e);
+                // wave15 GU: no login screen will come: the text, not the logo for 150 s
+                crate::video::splash::fatal_reveal();
             }
         }
         return;

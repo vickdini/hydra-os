@@ -127,3 +127,53 @@ pub fn s5_sleep_types(aml: &[u8]) -> Option<(u8, u8)> {
 pub fn pm1_sleep_value(cur: u16, typ: u8) -> u16 {
     (cur & !(7 << 10 | 1 << 13)) | (typ as u16 & 7) << 10 | 1 << 13
 }
+
+// wave15 GU begin
+/// One way a restart resets the machine ([`restart_steps`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetStep {
+    /// The chipset's reset control port 0xCF9 with a full reset (power cycle): the values
+    /// of [`cf9_full_reset`].
+    FullCf9,
+    /// The FADT's reset register.
+    AcpiRegister,
+    /// The keyboard controller's reset line (0xFE to port 0x64).
+    Keyboard,
+    /// Port 0xCF9 with a hard reset (0x06), no power cycle.
+    WarmCf9,
+}
+
+/// The order in which a restart tries to reset the machine, given the FADT's reset
+/// register (`reset`, as in [`Fadt`]) and whether the chipset is Intel's (`intel`: host
+/// bridge vendor 0x8086).
+///
+/// NUC, 2026-12-08: the FADT's register there is port 0xCF9 with 0x06, a hard reset
+/// without a power cycle; after it the firmware ran the stick through EHCI, not as at a
+/// cold start, and Hydra lost it. So on Intel chipsets whose register is that port (or that
+/// have none) the full reset with a power cycle (0x0E) comes first, as Linux's
+/// `reboot=pci` (cold) does; the FADT's register follows. Any other register (memory, PCI
+/// configuration, another port) is the firmware's only named way and stays first.
+///
+/// A full reset may not keep the memory: the boot log is written to its file before a
+/// restart (`bootlog::at_power`), and the restarts that need the log kept in memory (after
+/// a panic, or to save the log) use `power::hard_reset`, which stays warm.
+pub fn restart_steps(reset: Option<(u8, u64, u8)>, intel: bool) -> [ResetStep; 4] {
+    let cf9 = match reset {
+        None => true,
+        Some((space, addr, _)) => space == 1 && addr == 0xCF9,
+    };
+    if intel && cf9 {
+        [ResetStep::FullCf9, ResetStep::AcpiRegister, ResetStep::Keyboard, ResetStep::WarmCf9]
+    } else {
+        [ResetStep::AcpiRegister, ResetStep::Keyboard, ResetStep::WarmCf9, ResetStep::FullCf9]
+    }
+}
+
+/// The two writes to port 0xCF9 for a full reset, from its value `cur`: first SYS_RST and
+/// FULL_RST (bits 1 and 3: the kind of reset, armed), then the same with RST_CPU (bit 2),
+/// whose 0 to 1 change starts it. The other bits stay as they were.
+pub fn cf9_full_reset(cur: u8) -> (u8, u8) {
+    let base = cur & !0x0E;
+    (base | 0x0A, base | 0x0E)
+}
+// wave15 GU end
