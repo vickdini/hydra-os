@@ -1083,6 +1083,10 @@ pub mod video {
         pub fn shutdown_wanted() -> bool {
             crate::stubs::ans("splash::wanted", 0) != 0
         }
+        /// *stub* wave15 GQ: answer `splash::text`.
+        pub fn text_asked() -> bool {
+            crate::stubs::ans("splash::text", 0) != 0
+        }
         /// *stub* wave15 GQ: answer `splash::held`.
         pub fn is_held() -> bool {
             crate::stubs::ans("splash::held", 0) != 0

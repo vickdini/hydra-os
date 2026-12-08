@@ -248,6 +248,17 @@ fn a_restart_does_not_wait_for_ever_for_a_pool_commit() {
     let calls = stubs::take_calls();
     assert!(r.is_err());
     assert!(!calls.iter().any(|c| c.starts_with("splash::shutdown_screen") || c.starts_with("drm::request_vt_switch")), "{calls:?}");
+    // Esc asked for text this session: no logo, but the console takes the screen back from
+    // the desktop for the text
+    stubs::reset();
+    stubs::task::ACTIVE.set(true);
+    stubs::answer("splash::text", 1);
+    stubs::answer("console::released", 1);
+    let r = std::panic::catch_unwind(|| power::power_off());
+    let calls = stubs::take_calls();
+    assert!(r.is_err());
+    assert!(calls.iter().any(|c| c.starts_with("drm::request_vt_switch")), "{calls:?}");
+    assert!(!calls.iter().any(|c| c.starts_with("splash::shutdown_screen")), "{calls:?}");
     // Before the scheduler runs (the emergency shell): nothing either
     stubs::reset();
     stubs::task::ACTIVE.set(false);

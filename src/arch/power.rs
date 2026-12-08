@@ -139,7 +139,13 @@ pub fn announce(restart: bool) {
 /// it instead of the text console, when the boot showed the logo. A desktop session gives
 /// the screen back first (as Ctrl+Alt+F1 does; at most 2 s). Returns whether the logo shows.
 fn farewell(text: &str, spin: bool) -> bool {
-    if !crate::video::splash::shutdown_wanted() || !crate::task::is_active() {
+    if !crate::task::is_active() {
+        return false;
+    }
+    // Esc asked for the text this session (at boot or earlier in the shutdown): no logo, but
+    // the console's text, not the ending desktop's last picture (review item 3)
+    let text_asked = crate::video::splash::text_asked();
+    if !crate::video::splash::shutdown_wanted() && !text_asked {
         return false;
     }
     // (a logo held for a session that has not drawn yet: the session has the screen)
@@ -150,6 +156,9 @@ fn farewell(text: &str, spin: bool) -> bool {
             crate::task::sleep_ms(20);
             waited += 20;
         }
+    }
+    if text_asked {
+        return false;
     }
     crate::video::splash::shutdown_screen(text, spin)
 }

@@ -162,6 +162,12 @@ pub fn messages_on_screen() -> bool {
     DECIDED.load(Ordering::Relaxed) && !QUIET.load(Ordering::Relaxed)
 }
 
+/// Esc asked for the text during this session (the boot showed the logo): a shutdown shows
+/// the console's text (`arch::power` takes the screen back from a desktop for it).
+pub fn text_asked() -> bool {
+    WANTED.load(Ordering::Relaxed) && SHUTDOWN_TEXT.load(Ordering::Relaxed) && !super::console::panicked()
+}
+
 /// Whether a shutdown or restart shows the logo instead of the text: the boot showed the
 /// logo (no `debug`, `verbose`, `nosplash`, safe mode or test harness), Esc has not been
 /// pressed during this shutdown, and the kernel has not panicked.
