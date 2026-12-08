@@ -519,7 +519,7 @@ pub fn syscall(frame: &mut SyscallFrame, fpu: *mut FpuState, t: &'static Table) 
         [frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9] = [raw[1], raw[2], raw[3], raw[4], raw[5], raw[6]];
         let restart = restart_code(ret.r);
         // wave15 GM: a Mach trap's kern_return_t (or a ULF_NO_ERRNO result) goes back as it is
-        let raw_result = mac && (e & macos::F_RAW != 0 || mac_calls::RAW_RESULT.swap(false, Ordering::Relaxed));
+        let raw_result = mac && (e & macos::F_RAW != 0 || mac_calls::take_raw());
         if restart {
             frame.rax = ret.r as u64;
         } else if raw_result {

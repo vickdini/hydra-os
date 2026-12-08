@@ -24,7 +24,7 @@
 //!   `LC_UNIXTHREAD` (a static program).
 
 use alloc::format;
-use alloc::string::String;
+
 use alloc::vec::Vec;
 
 use super::elf::ElfError;

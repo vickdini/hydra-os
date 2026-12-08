@@ -103,9 +103,10 @@ int main(void)
 #ifdef HAVE_DYLD
     /* Milestone (c) probe: Darling's dyld and a hello world linked against libSystem. The
      * program's LC_LOAD_DYLINKER path /usr/lib/dyld is changed to /tmp/gm/dyld (no /macos
-     * root here); informational only (Darling's libSystem still uses its Linux emulation). */
+     * root here; dyld comes gzip'd, GM_DYLD_PROBE=1 build only); informational only (Darling's libSystem still uses its Linux emulation). */
     mkdir("/tmp/gm", 0755);
-    put("/tmp/gm/dyld", dyld, dyld_len);
+    put("/tmp/gm/dyld.gz", dyld, dyld_len);
+    system("gunzip -f /tmp/gm/dyld.gz");
     unsigned char *h = malloc(hello_len);
     memcpy(h, hello, hello_len);
     for (unsigned i = 0; i + 14 < hello_len; i++)

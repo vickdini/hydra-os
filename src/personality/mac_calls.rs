@@ -144,9 +144,15 @@ pub const ROWS2: [(u16, u16, u32); 6] = [
     (529, L_ZERO, 0), // os_fault_with_payload: a report, nothing to do
 ];
 
-/// Set by a handler whose result goes back as it is, without the carry flag (`ulock_*` with
-/// `ULF_NO_ERRNO`); read and cleared by [`super::syscall`] under the kernel lock.
-pub static RAW_RESULT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The thread whose current call's result goes back as it is, without the carry flag
+/// (`ulock_*` with `ULF_NO_ERRNO`; 0: none): set by the handler, taken by [`take_raw`].
+static RAW_RESULT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Whether the call just handled for the current thread returns its result raw (and clears it).
+pub fn take_raw() -> bool {
+    let tid = crate::compat::linux::proc::current_ids().0;
+    RAW_RESULT.compare_exchange(tid, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_ok()
+}
 
 fn lx(nr: u64, a: [u64; 6]) -> i64 {
     linux_call(nr, a)
@@ -585,7 +591,7 @@ fn ulock_wake(op: u64, addr: u64) -> Ret {
 
 fn raw_if(op: u64, r: i64) -> Ret {
     if op & 0x100_0000 != 0 {
-        RAW_RESULT.store(true, core::sync::atomic::Ordering::Relaxed);
+        RAW_RESULT.store(crate::compat::linux::proc::current_ids().0, core::sync::atomic::Ordering::Relaxed);
         // -errno in macOS's numbers
         let r = if r < 0 { -(super::abi::bsd_errno(&super::abi::MACOS_ERRNO, (-r) as u64) as i64) } else { r };
         return Ret::of(r);

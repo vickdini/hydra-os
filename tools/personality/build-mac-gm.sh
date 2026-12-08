@@ -36,9 +36,13 @@ else
   cp /opt/g11work/mac-tests/rawmac /opt/g15m-mac/
 fi
 xxd -i rawmac > rawmac_bin.h
-# The milestone (c) probe: Darling's dyld and hello (scratch/gm_hello.sh builds hello), if built
+# The milestone (c) probe, only with GM_DYLD_PROBE=1 (the boot medium has little room left):
+# Darling's dyld (gzip'd) and hello (scratch/gm_hello.sh builds hello)
 D=$R/src/darling/build/src/external/dyld/dyld
-if [ -f "$D" ] && [ -f hello ]; then cp "$D" dyld && xxd -i dyld > dyld_bin.h && xxd -i hello > hello_bin.h; else rm -f dyld_bin.h hello_bin.h; fi
+rm -f dyld_bin.h hello_bin.h
+if [ "${GM_DYLD_PROBE:-0}" = 1 ] && [ -f "$D" ] && [ -f hello ]; then
+  gzip -9 -c "$D" > dyld && xxd -i dyld > dyld_bin.h && xxd -i hello > hello_bin.h
+fi
 gcc -O1 -w -pthread -I/opt/g15m-mac -DRAWMAC_H='"rawmac_bin.h"' -o "$TREE/esp/bin/persona.elf" "$TREE/tests/linux/persona_test.c"
 gcc -O1 -w -I/opt/g15m-mac -o "$TREE/esp/bin/macrun.elf" "$TREE/tests/linux/macrun_test.c"
 file rawmac "$TREE/esp/bin/persona.elf" "$TREE/esp/bin/macrun.elf"
