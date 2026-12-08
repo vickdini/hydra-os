@@ -75,9 +75,18 @@ fn map_image(mm: &mut Mm, src: &ElfSource, off: u64, img: &MachImage, slide: u64
             mm.set_name(start, file_map_end, Some(name));
             anon_start = file_map_end;
             let file_end = start + s.filesize;
-            if s.vmsize > s.filesize && file_end & (PAGE_SIZE - 1) != 0 && prot & PROT_WRITE != 0 {
+            if s.vmsize > s.filesize && file_end & (PAGE_SIZE - 1) != 0 {
+                // (review: read-only segments too: the file's bytes past filesize are not the
+                // program's; the page is made writable for the copy, then set back)
+                let page = file_end & !(PAGE_SIZE - 1);
+                if prot & PROT_WRITE == 0 {
+                    mm.mprotect(page, PAGE_SIZE, prot | PROT_WRITE).map_err(|_| ElfError::AllocationFailed)?;
+                }
                 let zeros = alloc::vec![0u8; (file_map_end - file_end) as usize];
                 mm.write_bytes(file_end, &zeros).map_err(|_| ElfError::AllocationFailed)?;
+                if prot & PROT_WRITE == 0 {
+                    mm.mprotect(page, PAGE_SIZE, prot).map_err(|_| ElfError::AllocationFailed)?;
+                }
             }
         }
         if mem_end > anon_start {
@@ -101,16 +110,22 @@ fn reserve_pagezero(mm: &mut Mm, floor: u64) {
     }
 }
 
-fn rdtsc() -> u64 {
-    // SAFETY: rdtsc has no side effects
-    unsafe { core::arch::x86_64::_rdtsc() }
+/// A random 64-bit value (stack guard, pointer munging, malloc entropy) from the kernel's
+/// CSPRNG (the one behind `getrandom`).
+fn entropy() -> u64 {
+    let mut b = [0u8; 8];
+    crate::arch::random::fill(&mut b);
+    u64::from_le_bytes(b)
 }
 
-/// A random-looking 64-bit value (stack guard, pointer munging, malloc entropy).
-fn entropy(i: u64) -> u64 {
-    let v = rdtsc().wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(i.wrapping_mul(0xBF58_476D_1CE4_E5B9));
-    (v ^ (v >> 31)).wrapping_mul(0x94D0_49BB_1331_11EB) ^ (v >> 29)
+/// A fixed mapping that overlaps the image (EEXIST) is a layout the loader refuses (ENOEXEC);
+/// anything else is out of memory.
+fn collision(e: i64) -> ElfError {
+    if e == -17 { ElfError::UnsupportedType } else { ElfError::AllocationFailed }
 }
+
+/// Does the signal frame save the AVX state (`x86_avx_state64`)? Not yet (stage 2).
+const AVX_IN_FRAME: bool = false;
 
 /// The commpage's `_cpu_capabilities` from `cpuid`.
 fn cpu_caps(ncpus: u8) -> u64 {
@@ -133,8 +148,10 @@ fn cpu_caps(ncpus: u8) -> u64 {
             c |= k;
         }
     }
-    // AVX only when the system saves its state (OSXSAVE)
-    if bit(l1.ecx, 27) && bit(l1.ecx, 28) {
+    // AVX, F16C, FMA, AVX2: not advertised in stage 1 (review): the signal frame carries
+    // FXSAVE's 512 bytes only (no x86_avx_state64), so the upper YMM halves would not survive
+    // a handler; libSystem then takes its SSE paths. Stage 2: the AVX frame flavour.
+    if AVX_IN_FRAME && bit(l1.ecx, 27) && bit(l1.ecx, 28) {
         c |= 0x100_0000; // kHasAVX1_0
         if bit(l1.ecx, 29) {
             c |= 0x400_0000; // kHasF16C
@@ -168,7 +185,8 @@ fn map_commpage(mm: &mut Mm) -> Result<(), ElfError> {
         mult,
     };
     let page = m::commpage(&info);
-    mm.mmap(m::COMMPAGE_ADDR, PAGE_SIZE, PROT_READ | PROT_WRITE, false, true, false, Backing::Anon).map_err(|_| ElfError::AllocationFailed)?;
+    // (no replace: an image segment there is refused, ENOEXEC)
+    mm.mmap(m::COMMPAGE_ADDR, PAGE_SIZE, PROT_READ | PROT_WRITE, false, true, true, Backing::Anon).map_err(collision)?;
     mm.write_bytes(m::COMMPAGE_ADDR, &page).map_err(|_| ElfError::AllocationFailed)?;
     mm.mprotect(m::COMMPAGE_ADDR, PAGE_SIZE, PROT_READ).map_err(|_| ElfError::AllocationFailed)?;
     mm.set_name(m::COMMPAGE_ADDR, m::COMMPAGE_ADDR + PAGE_SIZE, Some("[commpage]"));
@@ -183,7 +201,9 @@ fn map_commpage(mm: &mut Mm) -> Result<(), ElfError> {
 /// [`ElfError::InterpreterNotFound`] without the dynamic linker, [`ElfError::AllocationFailed`]
 /// when memory runs out.
 pub fn load_macho_exec(exe: ElfSource, exec_path: &str, argv: &[&str], envp: &[&str], creds: ExecCreds, read_file: &dyn Fn(&str) -> Option<ElfSource>) -> Result<LinuxExecImage, ElfError> {
-    let _ = creds; // (set-ID programs: the kernel's credentials; dyld reads issetugid)
+    // Secure exec (set-ID or file capabilities, as Linux's AT_SECURE): issetugid answers 1
+    // (sticky for the process) and dyld's DYLD_* variables are dropped
+    let secure = creds.uid != creds.euid || creds.gid != creds.egid || creds.secure;
     let (off, img) = parse(&exe, macho::MH_EXECUTE, exec_path)?;
     let mut mm = Mm::new().map_err(ElfError::PagingError)?;
     reserve_pagezero(&mut mm, macho::PAGEZERO_FLOOR);
@@ -193,6 +213,20 @@ pub fn load_macho_exec(exe: ElfSource, exec_path: &str, argv: &[&str], envp: &[&
     mm.brk_start = end;
     mm.brk = end;
     let mh = img.header_vmaddr.wrapping_add(slide);
+
+    // The commpage and the stack before the dynamic linker (its mapping goes elsewhere);
+    // the program's own segments there are refused
+    map_commpage(&mut mm)?;
+
+    // The main stack, below the commpage
+    let size = match img.entry {
+        macho::Entry::Main { stacksize, .. } if stacksize > STACK_SIZE => page_up(stacksize.min(STACK_MAX)),
+        _ => STACK_SIZE,
+    };
+    let stack_base = m::STACK_TOP - size;
+    // (no replace: an image segment there is refused, ENOEXEC)
+    mm.mmap(stack_base, size, PROT_READ | PROT_WRITE, false, true, true, Backing::Anon).map_err(collision)?;
+    mm.set_name(stack_base, m::STACK_TOP, Some("[stack]"));
 
     let (entry, dyld) = match &img.dylinker {
         Some(path) => {
@@ -214,23 +248,12 @@ pub fn load_macho_exec(exe: ElfSource, exec_path: &str, argv: &[&str], envp: &[&
         },
     };
 
-    map_commpage(&mut mm)?;
-
-    // The main stack, below the commpage
-    let size = match img.entry {
-        macho::Entry::Main { stacksize, .. } if stacksize > STACK_SIZE => page_up(stacksize.min(STACK_MAX)),
-        _ => STACK_SIZE,
-    };
-    let stack_base = m::STACK_TOP - size;
-    mm.mmap(stack_base, size, PROT_READ | PROT_WRITE, false, true, false, Backing::Anon).map_err(|_| ElfError::AllocationFailed)?;
-    mm.set_name(stack_base, m::STACK_TOP, Some("[stack]"));
-
     // apple[]: what libSystem and dyld read (XNU's exec_add_apple_strings)
     let tid = crate::compat::linux::proc::current_ids().0;
     let mut apple: Vec<Vec<u8>> = Vec::new();
     apple.push(format!("executable_path={}", exec_path).into_bytes());
     let mut s = Vec::from(&b"ptr_munge="[..]);
-    m::hex(&mut s, entropy(1));
+    m::hex(&mut s, entropy());
     apple.push(s);
     let mut s = Vec::from(&b"main_stack="[..]);
     for (i, v) in [m::STACK_TOP, size, stack_base, size].iter().enumerate() {
@@ -241,18 +264,18 @@ pub fn load_macho_exec(exe: ElfSource, exec_path: &str, argv: &[&str], envp: &[&
     }
     apple.push(s);
     let mut s = Vec::from(&b"stack_guard="[..]);
-    m::hex(&mut s, entropy(2) & !0xFF); // (a zero low byte stops string overruns)
+    m::hex(&mut s, entropy() & !0xFF); // (a zero low byte stops string overruns)
     apple.push(s);
     let mut s = Vec::from(&b"malloc_entropy="[..]);
-    m::hex(&mut s, entropy(3));
+    m::hex(&mut s, entropy());
     s.push(b',');
-    m::hex(&mut s, entropy(4));
+    m::hex(&mut s, entropy());
     apple.push(s);
     let mut s = Vec::from(&b"th_port="[..]);
     m::hex(&mut s, crate::personality::mach_traps::thread_port(tid) as u64);
     apple.push(s);
     let argv_b: Vec<&[u8]> = argv.iter().map(|a| a.as_bytes()).collect();
-    let envp_b: Vec<&[u8]> = envp.iter().map(|e| e.as_bytes()).collect();
+    let envp_b: Vec<&[u8]> = envp.iter().filter(|e| !(secure && e.starts_with("DYLD_"))).map(|e| e.as_bytes()).collect();
     let apple_b: Vec<&[u8]> = apple.iter().map(|a| a.as_slice()).collect();
     let (sp, block, args) = m::initial_stack(m::STACK_TOP, dyld.as_ref().map(|_| mh), exec_path.as_bytes(), &argv_b, &envp_b, &apple_b);
     if m::STACK_TOP - sp > size / 2 {
@@ -260,5 +283,6 @@ pub fn load_macho_exec(exe: ElfSource, exec_path: &str, argv: &[&str], envp: &[&
     }
     mm.write_bytes(sp, &block).map_err(|_| ElfError::AllocationFailed)?;
     mm.args = args;
+    crate::personality::macos::set_secure_exec(crate::compat::linux::proc::current_ids().1, secure);
     Ok(LinuxExecImage { mm, entry, rsp: sp, pers: crate::task::TaskPersonality::MacOs, rdi: 0 })
 }

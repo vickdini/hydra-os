@@ -46,6 +46,7 @@ ids! {
     L_FUTIMES = 1052, L_GETHOSTUUID = 1053, L_ABORT_PAYLOAD = 1054, L_ZERO = 1055,
     L_ENOSYS_QUIET = 1056, L_EINVAL_QUIET = 1057, L_SET_CTHREAD_SELF = 1058, L_PTRACE = 1059,
     L_GETTID = 1060, L_KILL = 1061, L_PTHREAD_KILL = 1062, L_ACCESS = 1063, L_TRUNCATE = 1064,
+    L_ISSETUGID = 1065, // wave15 GM review: sticky secure exec
 }
 
 /// The macOS rows: (macOS BSD number, handler, entry flags).
@@ -135,7 +136,8 @@ pub const ROWS: [(u16, u16, u32); 82] = [
 ];
 
 /// The other rows (kept apart so [`ROWS`] stays one sorted list per area).
-pub const ROWS2: [(u16, u16, u32); 6] = [
+pub const ROWS2: [(u16, u16, u32); 7] = [
+    (327, L_ISSETUGID, 0),
     (33, L_ACCESS, 0),
     (200, L_TRUNCATE, 0),
     (544, L_ULOCK_WAIT2, 0),
@@ -154,7 +156,7 @@ pub fn take_raw() -> bool {
     RAW_RESULT.compare_exchange(tid, 0, core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed).is_ok()
 }
 
-fn lx(nr: u64, a: [u64; 6]) -> i64 {
+pub(crate) fn lx(nr: u64, a: [u64; 6]) -> i64 {
     linux_call(nr, a)
 }
 
@@ -206,6 +208,7 @@ pub fn call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
         L_MKFIFOAT => Ret::of(lx(259, [fd(a[0]), a[1], (a[2] & 0o7777) | 0o010000, 0, 0, 0])),
         L_MKNODAT => Ret::of(lx(259, [fd(a[0]), a[1], a[2], dev_from_mac(a[3]), 0, 0])),
         L_TRUNCATE => Ret::of(lx(76, [a[0], a[1], 0, 0, 0, 0])),
+        L_ISSETUGID => Ret::of(super::macos::issetugid()),
         L_FCNTL => ok(fcntl(f, a)),
         // --- stat and friends ---
         L_STAT => ok(stat(f, CWD, a[0], 0, a[1])),
@@ -215,9 +218,9 @@ pub fn call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
         L_STATFS => ok(statfs(f, Some(a[0]), 0, a[1])),
         L_FSTATFS => ok(statfs(f, None, a[0], a[1])),
         L_GETDIRENTRIES64 => ok(getdirentries64(f, a)),
-        L_GETATTRLIST => ok(super::mac_attr::getattrlist(f, CWD, a[0], a[1], a[2], a[3], a[4])),
-        L_FGETATTRLIST => ok(super::mac_attr::getattrlist(f, a[0], 0, a[1], a[2], a[3], a[4] | super::mac_attr::FD_ONLY)),
-        L_GETATTRLISTAT => ok(super::mac_attr::getattrlist(f, fd(a[0]), a[1], a[2], a[3], a[4], a[5])),
+        L_GETATTRLIST => ok(super::mac_attr::getattrlist(f, CWD, a[0], a[1], a[2], a[3], a[4] & super::mac_attr::FSOPT_KNOWN)),
+        L_FGETATTRLIST => ok(super::mac_attr::getattrlist(f, a[0], 0, a[1], a[2], a[3], (a[4] & super::mac_attr::FSOPT_KNOWN) | super::mac_attr::FD_ONLY)),
+        L_GETATTRLISTAT => ok(super::mac_attr::getattrlist(f, fd(a[0]), a[1], a[2], a[3], a[4], a[5] & super::mac_attr::FSOPT_KNOWN)),
         // --- memory ---
         L_MMAP => ok(mmap(a)),
         L_MADVISE => Ret::of(match a[2] {

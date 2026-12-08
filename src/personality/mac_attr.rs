@@ -22,6 +22,10 @@ pub const FD_ONLY: u64 = 1 << 40;
 pub const FSOPT_NOFOLLOW: u64 = 1;
 /// `FSOPT_REPORT_FULLSIZE`.
 pub const FSOPT_REPORT_FULLSIZE: u64 = 4;
+/// wave15 GM review: the `FSOPT_*` bits a program may pass (NOFOLLOW 1, NOINMEMUPDATE 2,
+/// REPORT_FULLSIZE 4, PACK_INVAL_ATTRS 8, ATTR_CMN_EXTENDED 0x20, RETURN_REALDEV 0x200,
+/// NOFOLLOW_ANY 0x800); the internal [`FD_ONLY`] is not among them.
+pub const FSOPT_KNOWN: u64 = 0xA2F;
 /// `ATTR_CMN_RETURNED_ATTRS`.
 pub const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
 /// `ATTR_VOL_INFO`.

@@ -202,6 +202,11 @@ pub fn sigaction(sig: u64, nsa: u64, osa: u64) -> i64 {
         let tramp = u64::from_le_bytes(b[8..16].try_into().unwrap());
         let mask = u32::from_le_bytes(b[16..20].try_into().unwrap());
         let fl = u32::from_le_bytes(b[20..24].try_into().unwrap()) as u64;
+        // (review: the frame enters the trampoline by iretq: a kernel or non-canonical
+        // address would fault in ring 0; SIG_DFL 0 and SIG_IGN 1 are handlers too)
+        if !m::sigaction_targets_ok(handler, tramp, crate::memory::vm::USER_SPACE_END) {
+            return EINVAL;
+        }
         Some(SigAction { handler, flags: m::sa_flags_in(fl), restorer: tramp, mask: m::mask_from_mac(mask) })
     } else {
         None
@@ -244,9 +249,11 @@ pub fn build_frame(regs: &mut UserRegs, fpu: &FpuState, sig: u32, act: &SigActio
         return false; // no trampoline: the program cannot return from a handler
     }
     let (alt_sp, alt_size, alt_on) = crate::compat::linux::proc::alt_stack();
-    let on_alt = alt_on && regs.rsp > alt_sp && regs.rsp <= alt_sp + alt_size;
-    let top = if act.flags & LINUX_SA_ONSTACK != 0 && alt_on && !on_alt { alt_sp + alt_size } else { regs.rsp };
-    let (uctx, sinfo, mctx, fp) = m::frame_layout(top);
+    let alt_top = alt_sp.saturating_add(alt_size);
+    let on_alt = alt_on && regs.rsp > alt_sp && regs.rsp <= alt_top;
+    let top = if act.flags & LINUX_SA_ONSTACK != 0 && alt_on && !on_alt { alt_top } else { regs.rsp };
+    // (a stack pointer too low for the frame: no frame, the caller sends SIGSEGV)
+    let Some((uctx, sinfo, mctx, fp)) = m::frame_layout(top) else { return false };
     let (linfo, (err, trapno, cr2)) = crate::compat::linux::proc::take_siginfo(sig);
     let si = m::siginfo_from_linux(&linfo);
     let mut fx = [0u8; 512];
@@ -266,14 +273,55 @@ pub fn build_frame(regs: &mut UserRegs, fpu: &FpuState, sig: u32, act: &SigActio
     regs.rdx = m::sig_out(sig) as u64;
     regs.rcx = sinfo;
     regs.r8 = uctx;
-    regs.r9 = uctx ^ TOKEN_KEY;
+    regs.r9 = uctx ^ token_key();
     regs.rflags &= !(0x100 | 0x400); // TF, DF
     true
 }
 
-/// The key of `sigreturn`'s token (XNU uses a per-process random value; a fixed key still
-/// catches a `sigreturn` with a stray context pointer).
-const TOKEN_KEY: u64 = 0x5148_5944_5241_4d43;
+/// The key of `sigreturn`'s token: random per boot, from the kernel's CSPRNG (XNU keeps one
+/// per process). The token only catches a `sigreturn` with a stray context pointer: it is no
+/// defence against a forged frame, since a program may `sigreturn` to any user context it
+/// writes (as on Linux, whose `rt_sigreturn` has no token at all).
+fn token_key() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static KEY: AtomicU64 = AtomicU64::new(0);
+    let k = KEY.load(Relaxed);
+    if k != 0 {
+        return k;
+    }
+    let mut b = [0u8; 8];
+    crate::arch::random::fill(&mut b);
+    let new = u64::from_le_bytes(b) | 1;
+    match KEY.compare_exchange(0, new, Relaxed, Relaxed) {
+        Ok(_) => new,
+        Err(old) => old,
+    }
+}
+
+/// Processes whose current program came from a secure exec (set-ID or file capabilities):
+/// `issetugid` answers 1 for them (XNU's sticky `P_SUGID`; a forked child of a set-ID program
+/// still differs in its real and effective IDs, which `issetugid` also checks).
+static SECURE_EXEC: spin::Mutex<alloc::collections::BTreeSet<u64>> = spin::Mutex::new(alloc::collections::BTreeSet::new());
+
+/// Records whether process `tgid`'s new macOS program came from a secure exec.
+pub fn set_secure_exec(tgid: u64, secure: bool) {
+    let mut s = SECURE_EXEC.lock();
+    if secure {
+        s.insert(tgid);
+    } else {
+        s.remove(&tgid);
+    }
+}
+
+/// macOS `issetugid()`: 1 after a secure exec or while the real and effective IDs differ.
+pub fn issetugid() -> i64 {
+    let (_, tgid) = crate::compat::linux::proc::current_ids();
+    if SECURE_EXEC.lock().contains(&tgid) {
+        return 1;
+    }
+    let ids = |nr| c::lx(nr, [0; 6]);
+    (ids(102) != ids(107) || ids(104) != ids(108)) as i64
+}
 
 /// macOS `sigreturn(uctx, infostyle, token)`: back to the context a signal frame saved (its
 /// mask, registers and FPU state). `UC_RESET_ALT_STACK` only clears the "on the alternate
@@ -282,7 +330,7 @@ pub fn sigreturn(uctx: u64, infostyle: u64, token: u64) -> i64 {
     if infostyle & (m::UC_RESET_ALT_STACK | m::UC_SET_ALT_STACK) != 0 && uctx == 0 {
         return 0;
     }
-    if token != uctx ^ TOKEN_KEY {
+    if token != uctx ^ token_key() {
         return EINVAL;
     }
     let Ok(u) = crate::compat::linux::vfs::copy_in(uctx, m::UCONTEXT64_LEN) else { return EFAULT };
@@ -293,7 +341,7 @@ pub fn sigreturn(uctx: u64, infostyle: u64, token: u64) -> i64 {
     }
     let Ok(mc) = crate::compat::linux::vfs::copy_in(mctx, len) else { return EFAULT };
     let Some((ss, fx)) = m::unpack_mcontext(&mc) else { return EINVAL };
-    let regs = UserRegs {
+    let mut regs = UserRegs {
         rax: ss[0],
         rbx: ss[1],
         rcx: ss[2],
@@ -319,12 +367,21 @@ pub fn sigreturn(uctx: u64, infostyle: u64, token: u64) -> i64 {
     }
     let mut fpu = FpuState::new();
     if let Some(fx) = fx {
+        // (unpack_mcontext cleared MXCSR's reserved bits: FXRSTOR/XRSTOR would fault in ring 0)
         fpu.0[..512].copy_from_slice(&fx);
         fpu.legacy_written();
     }
     crate::compat::linux::proc::set_current_mask(m::mask_from_mac(mask));
     drop(mc);
     drop(u);
+    // A tracer's exit stop for sigreturn (it does not return through the dispatcher); the
+    // tracer may change the registers, so they are checked again
+    if crate::compat::linux::ptrace::is_traced(crate::compat::linux::proc::current_ids().0) {
+        crate::compat::linux::ptrace::sigreturn_exit(&mut regs, &mut fpu);
+        if regs.rip >= crate::memory::vm::USER_SPACE_END || regs.rsp >= crate::memory::vm::USER_SPACE_END {
+            crate::compat::linux::proc::die_by_signal(11); // SIGSEGV
+        }
+    }
     crate::task::CURRENT_SYSCALL.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
     // SAFETY: a user context checked above; the kernel lock is released on the way out
     unsafe { crate::compat::linux::proc::return_to_user(&regs, &fpu, crate::arch::gdt::USER_CS) }

@@ -537,6 +537,7 @@ pub fn unpack_mcontext(m: &[u8]) -> Option<(ThreadState, Option<[u8; 512]>)> {
     let fx = if m.len() >= MC_FS + 8 + 512 {
         let mut f = [0u8; 512];
         f.copy_from_slice(&m[MC_FS + 8..MC_FS + 8 + 512]);
+        sanitize_fx(&mut f);
         Some(f)
     } else {
         None
@@ -569,13 +570,29 @@ pub fn unpack_ucontext(u: &[u8]) -> Option<(u32, u64, u64)> {
 
 /// Where the pieces of a signal frame go below stack pointer `sp` (XNU's `sendsig`): `(ucontext,
 /// siginfo, mcontext, the handler's stack pointer)`; the stack pointer is 16-byte aligned
-/// minus 8, as after a call.
-pub fn frame_layout(sp: u64) -> (u64, u64, u64, u64) {
-    let uctx = sp - REDZONE - UCONTEXT64_LEN as u64;
-    let sinfo = uctx - SIGINFO_LEN as u64;
-    let mctx = (sinfo - MCONTEXT64_LEN as u64) & !0xF;
-    let fp = (mctx & !0xF) - 8;
-    (uctx, sinfo, mctx, fp)
+/// minus 8, as after a call. `None` if `sp` (the program's) is too low for a frame.
+pub fn frame_layout(sp: u64) -> Option<(u64, u64, u64, u64)> {
+    let uctx = sp.checked_sub(REDZONE + UCONTEXT64_LEN as u64)?;
+    let sinfo = uctx.checked_sub(SIGINFO_LEN as u64)?;
+    let mctx = sinfo.checked_sub(MCONTEXT64_LEN as u64)? & !0xF;
+    let fp = (mctx & !0xF).checked_sub(8)?;
+    Some((uctx, sinfo, mctx, fp))
+}
+
+/// wave15 GM review: clears MXCSR's reserved bits (bits 16-31) in a FXSAVE image a program
+/// gave `sigreturn`: FXRSTOR/XRSTOR of a set reserved bit raises #GP in ring 0 (as Linux's
+/// `rt_sigreturn` does).
+pub fn sanitize_fx(fx: &mut [u8; 512]) {
+    let mxcsr = u32::from_le_bytes(fx[24..28].try_into().unwrap()) & 0xFFFF;
+    fx[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+}
+
+/// wave15 GM review: may `sigaction` store this handler and trampoline? Both are entered by
+/// `iretq`, so a kernel or non-canonical address (at or above `user_end`) would fault in ring
+/// 0; `SIG_DFL` (0) and `SIG_IGN` (1) are handlers too, and a zero trampoline only means the
+/// frame cannot be built (the program is killed when the signal comes).
+pub fn sigaction_targets_ok(handler: u64, tramp: u64, user_end: u64) -> bool {
+    handler < user_end && tramp < user_end
 }
 
 // ----------------------------------------------------------------------
@@ -798,4 +815,33 @@ pub fn termios_from_mac(m: &[u8], l: &mut [u8]) {
     for (mi, li) in T_CC {
         l[17 + li] = m[32 + mi];
     }
+}
+
+/// wave15 GM review: the pages a Mach VM call covers, `(page start, length)`, for a range of
+/// `size` bytes at `addr`; `None` if rounding up overflows.
+pub fn page_span(addr: u64, size: u64) -> Option<(u64, u64)> {
+    let len = size.checked_add(addr & 0xFFF)?.checked_add(0xFFF)? & !0xFFF;
+    Some((addr & !0xFFF, len))
+}
+
+/// wave15 GM review: is `mask` an alignment mask (`2^n - 1`) for `mach_vm_map`?
+pub fn vm_mask_ok(mask: u64) -> bool {
+    mask & mask.wrapping_add(1) == 0
+}
+
+/// wave15 GM review: `mach_msg_trap`'s arguments: `option` (`mach_msg_option_t`), `send_size`, `rcv_size` (`mach_msg_size_t`),
+/// `rcv_name` (`mach_port_name_t`) and `timeout` (`mach_msg_timeout_t`) are 32-bit: the
+/// upper halves of their registers are not part of them.
+pub fn mach_msg_args(a: [u64; 6]) -> [u64; 6] {
+    [a[0], a[1] as u32 as u64, a[2] as u32 as u64, a[3] as u32 as u64, a[4] as u32 as u64, a[5] as u32 as u64]
+}
+
+/// wave15 GM review: the index of a dynamic sysctl number `n` (`base + index`) in a tree of
+/// `len` names; `None` for anything else (no overflow on a user number).
+pub fn sysctl_dyn_index(n: i32, base: i32, len: usize) -> Option<usize> {
+    let d = n.checked_sub(base)?;
+    if d < 0 || d as usize >= len {
+        return None;
+    }
+    Some(d as usize)
 }

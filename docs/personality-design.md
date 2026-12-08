@@ -1846,6 +1846,21 @@ get `MIG_BAD_ID` with one log line per message id, a receive with nothing queued
 The class-1 entries are ordinary table entries: switching them to route `R_MACH`
 (mach-server) is a table change.
 
+**Review fixes (wave 15 stage 1, before the merge).** `sigreturn` clears MXCSR's reserved
+bits (FXRSTOR would fault in ring 0); `sigaction` refuses a handler or `sa_tramp` at or above
+the end of user space (EINVAL), and for every personality a signal frame whose handler or
+stack is not a user address kills the program with SIGSEGV (`proc::frame_target_ok`) instead
+of leaving by `sysretq`/`iretq` to it. The commpage does **not** advertise AVX, AVX2, FMA or
+F16C yet: the frame carries FXSAVE's 512 bytes only (no `x86_avx_state64`), so libSystem
+takes its SSE paths until stage 2 adds the AVX frame flavour. `apple[]`'s `ptr_munge`,
+`stack_guard` and `malloc_entropy` and the `sigreturn` token key come from the kernel's
+CSPRNG. A secure exec (set-ID or file capabilities) makes `issetugid` answer 1 for the
+process and drops `DYLD_*` from the environment. The commpage is ordinary private memory of
+each process (read-only, written at exec; XNU shares one page): its time fields are those
+of exec time plus the TSC, which is all `mach_absolute_time` reads. The loader reads the
+first 64 KiB of a file to parse it: a universal (fat) file whose x86_64 slice or load
+commands lie past that is refused with ENOEXEC (stage 2: read the slice's own head).
+
 ### 6.7 mach-server: the decision (wave 15)
 
 **Decision: option 2 of 5.4, darlingserver as a FreeBSD-personality program, reached

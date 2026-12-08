@@ -249,6 +249,7 @@ fn signal_frame_round_trip() {
     for (i, b) in fx.iter_mut().enumerate() {
         *b = i as u8;
     }
+    fx[26..28].fill(0); // (MXCSR's reserved bits: sigreturn clears them)
     let m = pack_mcontext(14, 6, 0xbad, &ss, &fx);
     assert_eq!(m.len(), 708);
     assert_eq!((get16(&m, 0), get32(&m, 4), get64(&m, 8)), (14, 6, 0xbad));
@@ -261,7 +262,7 @@ fn signal_frame_round_trip() {
     assert_eq!(unpack_ucontext(&u), Some((0x55, 708, 0x7000)));
     assert_eq!(unpack_ucontext(&u[..40]), None);
     for sp in [0x7FF7_FFFF_E000u64, 0x7FF7_FFFF_E008, 0x7FF7_FFFF_E00F] {
-        let (uctx, sinfo, mctx, fp) = frame_layout(sp);
+        let (uctx, sinfo, mctx, fp) = frame_layout(sp).unwrap();
         assert!(uctx + UCONTEXT64_LEN as u64 <= sp - REDZONE, "below the red zone");
         assert_eq!(sinfo + SIGINFO_LEN as u64, uctx);
         assert!(mctx + MCONTEXT64_LEN as u64 <= sinfo && mctx % 16 == 0);
@@ -374,4 +375,76 @@ fn names_table() {
     assert!(mac_names::F_TO_FBSD.windows(2).all(|w| w[0].0 < w[1].0));
     // The F rows name the same call on both sides (write 4 = FreeBSD write 4)
     assert!(mac_names::F_TO_FBSD.contains(&(4, 4)));
+}
+
+// --- wave15 GM review fixes ---
+
+#[test]
+fn review_frame_layout_low_stack_is_refused() {
+    // A program's rsp too low for a frame: no frame (SIGSEGV), no wrap to a high address
+    for sp in [0u64, 8, 0x80, REDZONE + UCONTEXT64_LEN as u64, 0x200, 0x300] {
+        assert_eq!(frame_layout(sp), None, "{sp:#x}");
+    }
+    let (_, _, _, fp) = frame_layout(0x10000).unwrap();
+    assert!(fp < 0x10000);
+}
+
+#[test]
+fn review_sigreturn_mxcsr_reserved_bits_cleared() {
+    // Item 1: reserved MXCSR bits would make FXRSTOR fault in ring 0
+    let ss = [7u64; 21];
+    let mut fx = [0u8; 512];
+    fx[24..28].copy_from_slice(&0xFFFF_1F80u32.to_le_bytes());
+    let m = pack_mcontext(0, 0, 0, &ss, &fx);
+    let (_, got) = unpack_mcontext(&m).unwrap();
+    let got = got.unwrap();
+    assert_eq!(u32::from_le_bytes(got[24..28].try_into().unwrap()), 0x1F80);
+    assert_eq!(&got[..24], &fx[..24]);
+    assert_eq!(&got[28..], &fx[28..]);
+    let mut f2 = [0xFFu8; 512];
+    sanitize_fx(&mut f2);
+    assert_eq!(u32::from_le_bytes(f2[24..28].try_into().unwrap()), 0xFFFF);
+}
+
+#[test]
+fn review_sigaction_targets() {
+    // Item 2: handler and trampoline must be user addresses (entered by iretq)
+    let end = 0x0000_8000_0000_0000u64;
+    assert!(sigaction_targets_ok(0, 0, end), "SIG_DFL, no trampoline");
+    assert!(sigaction_targets_ok(1, 0x1000_0000_1000, end), "SIG_IGN");
+    assert!(sigaction_targets_ok(0x1000_0000_2000, 0x1000_0000_1000, end));
+    assert!(!sigaction_targets_ok(0x1000, end, end), "trampoline at the end");
+    assert!(!sigaction_targets_ok(0x8000_0000_0000_1000, 0x1000, end), "non-canonical handler");
+    assert!(!sigaction_targets_ok(0x1000, 0xFFFF_8000_0000_0000, end), "kernel trampoline");
+    assert!(!sigaction_targets_ok(u64::MAX, u64::MAX, end));
+}
+
+#[test]
+fn review_overflow_helpers() {
+    // Item 6: page spans, vm_map masks, dynamic sysctl numbers
+    assert_eq!(page_span(0x1234, 0x10), Some((0x1000, 0x1000)));
+    assert_eq!(page_span(0x1FFF, 2), Some((0x1000, 0x2000)));
+    assert_eq!(page_span(0x1000, 0), Some((0x1000, 0)));
+    assert_eq!(page_span(0x1FFF, u64::MAX), None);
+    assert_eq!(page_span(0, u64::MAX - 0xFFE), None);
+    assert_eq!(page_span(0, u64::MAX - 0x1000), Some((0, u64::MAX - 0xFFF)));
+    for m in [0u64, 0xFFF, 0xFFFF, (1 << 40) - 1, u64::MAX] {
+        assert!(vm_mask_ok(m), "{m:#x}");
+    }
+    for m in [0x1000u64, 0xFFE, 0x1FFE, 0x5FFF, 1 << 63] {
+        assert!(!vm_mask_ok(m), "{m:#x}");
+    }
+    assert_eq!(sysctl_dyn_index(0x1000, 0x1000, 3), Some(0));
+    assert_eq!(sysctl_dyn_index(0x1002, 0x1000, 3), Some(2));
+    assert_eq!(sysctl_dyn_index(0x1003, 0x1000, 3), None);
+    assert_eq!(sysctl_dyn_index(0xFFF, 0x1000, 3), None);
+    assert_eq!(sysctl_dyn_index(i32::MIN, 0x1000, 3), None, "no overflow");
+    assert_eq!(sysctl_dyn_index(i32::MAX, 0x1000, 3), None);
+}
+
+#[test]
+fn review_mach_msg_32bit_args() {
+    // Item 7: send_size, rcv_size, rcv_name, timeout (and option) are 32-bit
+    let a = [0x1000_0000_1000u64, 0xDEAD_0000_0000_0003, 0x1_0000_0018, 0xFFFF_FFFF_0000_0040, 0x7_0000_0103, 0x1_0000_0000];
+    assert_eq!(mach_msg_args(a), [0x1000_0000_1000, 3, 0x18, 0x40, 0x103, 0]);
 }

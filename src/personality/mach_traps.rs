@@ -257,9 +257,11 @@ pub fn call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
             } else if a[2] == 0 {
                 KERN_SUCCESS
             } else {
-                match lx(11, [a[1] & !0xFFF, (a[2] + (a[1] & 0xFFF) + 0xFFF) & !0xFFF, 0, 0, 0, 0]) {
-                    0 => KERN_SUCCESS,
-                    _ => KERN_INVALID_ADDRESS,
+                // (wave15 GM review: the page span without overflow)
+                match super::mac_abi::page_span(a[1], a[2]).map(|(p, n)| lx(11, [p, n, 0, 0, 0, 0])) {
+                    None => KERN_INVALID_ARGUMENT,
+                    Some(0) => KERN_SUCCESS,
+                    Some(_) => KERN_INVALID_ADDRESS,
                 }
             }
         }
@@ -270,10 +272,11 @@ pub fn call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
             } else if a[3] != 0 {
                 KERN_SUCCESS // (no maximum protections: nothing to lower)
             } else {
-                match lx(10, [a[1] & !0xFFF, (a[2] + (a[1] & 0xFFF) + 0xFFF) & !0xFFF, a[4] & 7, 0, 0, 0]) {
-                    0 => KERN_SUCCESS,
-                    -12 => KERN_INVALID_ADDRESS,
-                    _ => 2, // KERN_PROTECTION_FAILURE
+                match super::mac_abi::page_span(a[1], a[2]).map(|(p, n)| lx(10, [p, n, a[4] & 7, 0, 0, 0])) {
+                    None => KERN_INVALID_ARGUMENT,
+                    Some(0) => KERN_SUCCESS,
+                    Some(-12) => KERN_INVALID_ADDRESS,
+                    Some(_) => 2, // KERN_PROTECTION_FAILURE
                 }
             }
         }
@@ -336,7 +339,11 @@ fn vm_map(target: u64, addrp: u64, size: u64, mask: u64, flags: u64, prot: u64) 
     }
     let Ok(b) = copy_in(addrp, 8) else { return KERN_INVALID_ADDRESS };
     let want = u64::from_le_bytes(b[0..8].try_into().unwrap());
-    let size = (size + 0xFFF) & !0xFFF;
+    // (wave15 GM review: no overflow; the mask must be 2^n - 1)
+    let Some(size) = size.checked_add(0xFFF).map(|s| s & !0xFFF) else { return KERN_INVALID_ARGUMENT };
+    if !super::mac_abi::vm_mask_ok(mask) {
+        return KERN_INVALID_ARGUMENT;
+    }
     let anywhere = flags & 1 != 0;
     let align = (mask | 0xFFF).saturating_add(1);
     const PRIVATE_ANON: u64 = 0x02 | 0x20;
@@ -534,7 +541,7 @@ pub fn trailer_size(option: u64) -> usize {
 
 /// `mach_msg_trap(msg, option, send_size, rcv_size, rcv_name, timeout, notify)`.
 fn mach_msg(f: &SyscallFrame, a: [u64; 6]) -> i64 {
-    let [msg, option, send_size, rcv_size, rcv_name, timeout] = a;
+    let [msg, option, send_size, rcv_size, rcv_name, timeout] = super::mac_abi::mach_msg_args(a);
     let mut reply: Option<(Header, Vec<u8>)> = None;
     if option & MACH_SEND_MSG != 0 {
         if send_size < 24 || send_size > 64 * 1024 || send_size % 4 != 0 {
@@ -562,7 +569,7 @@ fn mach_msg(f: &SyscallFrame, a: [u64; 6]) -> i64 {
                 remote: 0,
                 local: h.local,
                 voucher: 0,
-                id: h.id + 100,
+                id: h.id.wrapping_add(100),
             };
             reply = Some((rh, body));
         }

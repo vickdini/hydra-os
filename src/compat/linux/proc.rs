@@ -2406,10 +2406,28 @@ pub fn force_seccomp_sigsys(nr: i32, ip: u64, errno: i32) {
 /// # Returns
 /// `true` on successful frame creation, `false` if stack memory could not be written.
 fn build_frame(regs: &mut UserRegs, fpu: &FpuState, sig: u32, act: &SigAction, old_mask: u64, cs: u16) -> bool {
+    // wave15 GM begin: the handler (or trampoline) and its stack come from the program: a
+    // non-canonical or kernel address would fault in ring 0 at sysretq/iretq (a kernel
+    // panic), so such a frame is refused and the caller kills the program with SIGSEGV
+    // (every personality: Linux, FreeBSD, macOS)
     // The personality hook (wave 5): a FreeBSD or macOS program gets its own system's frame
-    if let Some(other) = crate::personality::frame_builder() {
-        return other(regs, fpu, sig, act, old_mask, cs);
-    }
+    let built = if let Some(other) = crate::personality::frame_builder() {
+        other(regs, fpu, sig, act, old_mask, cs)
+    } else {
+        build_frame_linux(regs, fpu, sig, act, old_mask, cs)
+    };
+    built && frame_target_ok(regs.rip, regs.rsp)
+    // wave15 GM end
+}
+
+/// wave15 GM: may a signal frame send the program to `rip` with stack `rsp` (both below the
+/// end of user space, so canonical user addresses)?
+pub fn frame_target_ok(rip: u64, rsp: u64) -> bool {
+    rip < crate::memory::vm::USER_SPACE_END && rsp < crate::memory::vm::USER_SPACE_END
+}
+
+/// Linux's own signal frame (the body of [`build_frame`] for a Linux program).
+fn build_frame_linux(regs: &mut UserRegs, fpu: &FpuState, sig: u32, act: &SigAction, old_mask: u64, cs: u16) -> bool {
     let (tid, pid) = current_ids();
     let (alt_sp, alt_size) = PROCS.lock().get(&pid).and_then(|p| p.threads.get(&tid).map(|t| (t.alt_sp, t.alt_size))).unwrap_or((0, 0));
     let on_alt = alt_size != 0 && regs.rsp > alt_sp && regs.rsp <= alt_sp + alt_size;

@@ -223,10 +223,8 @@ pub fn sysctl(a: [u64; 6]) -> Result<i64, i64> {
         return answer(&v, a[2], a[3], 0);
     }
     let i = if mib[0] == 0x7FFF {
-        let i = (mib[1] - DYN_BASE) as usize;
-        if i >= TREE.len() {
-            return Err(ENOENT);
-        }
+        // (wave15 GM review: a user number below DYN_BASE must not overflow)
+        let Some(i) = super::mac_abi::sysctl_dyn_index(mib[1], DYN_BASE, TREE.len()) else { return Err(ENOENT) };
         i
     } else {
         match TREE.iter().position(|(_, id, _)| id.0 == mib[0] && id.1 == mib[1]) {

@@ -69,8 +69,12 @@ static u16 rd16(const void *p) { return *(const u16 *)p; }
 static volatile int got_sig, got_code, got_pid;
 static void handler(int sig, void *info, void *uctx)
 {
-    (void)uctx;
     got_sig = sig;
+    /* Review item 1: MXCSR's reserved bits set in the saved FXSAVE image (mcontext64 at
+     * uc_mcontext64 +48; float state at +184, FXSAVE after 8 bytes, MXCSR at +24): sigreturn
+     * must clear them (FXRSTOR would fault in the kernel) */
+    u8 *mc = *(u8 **)((u8 *)uctx + 48);
+    *(u32 *)(mc + 184 + 8 + 24) |= 0xFFFF0000u;
     got_code = (int)rd32((u8 *)info + 8);
     got_pid = (int)rd32((u8 *)info + 12);
 }
@@ -168,6 +172,17 @@ void __attribute__((noreturn, used)) cstart(void)
     r = S2(BSD(37), pid, 30);
     check(!r.carry && got_sig == 30, "kill(self, SIGUSR1): handler ran with macOS's number, sigreturn came back");
     check(got_code == 0x10001 && got_pid == pid, "siginfo: SI_USER, si_pid");
+    u32 mxcsr = 0;
+    __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
+    check((mxcsr >> 16) == 0, "sigreturn: MXCSR's reserved bits cleared (no kernel fault)");
+    /* Review item 2: a kernel or non-canonical trampoline/handler: EINVAL */
+    struct { void *handler; void *tramp; u32 mask; int flags; } bad = { (void *)handler, (void *)0xFFFF800000001000ul, 0, 0x40 };
+    r = S3(BSD(46), 31, &bad, 0);
+    check(r.carry && r.val == 22, "sigaction: kernel sa_tramp refused (EINVAL)");
+    bad.tramp = (void *)tramp;
+    bad.handler = (void *)0x8000000000001000ul;
+    r = S3(BSD(46), 31, &bad, 0);
+    check(r.carry && r.val == 22, "sigaction: non-canonical handler refused (EINVAL)");
     struct { void *handler; u32 mask; int flags; } old; /* the out layout: struct sigaction (no sa_tramp) */
     r = S3(BSD(46), 30, 0, &old);
     check(!r.carry && old.handler == (void *)handler && (old.flags & 0x40), "sigaction: the old action");
