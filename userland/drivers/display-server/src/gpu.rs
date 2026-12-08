@@ -259,7 +259,20 @@ impl kms::i915::I915Hw for I915Dev {
         }
     }
     fn wait(&mut self, seqno: u32, ms: u64) -> Result<(), i64> {
-        call(MSG_GPU_I915_WAIT, [seqno as u64, ms, run(), 0]).map(|_| ())
+        // wave14 GR: in slices: the driver serves one call at a time, and a long wait held
+        // up every flip and cursor move (NUC run C: "call to 0x33 ... no reply" while a
+        // batch hung); between slices the screen goes on. The driver watches for hangs in
+        // each slice, as in one long wait.
+        const SLICE_MS: u64 = 20;
+        let mut left = ms;
+        loop {
+            let now = left.min(SLICE_MS);
+            match call(MSG_GPU_I915_WAIT, [seqno as u64, now, run(), 0]) {
+                Ok(_) => return Ok(()),
+                Err(-62) if left > now => left -= now,
+                Err(e) => return Err(e),
+            }
+        }
     }
     fn timestamp(&mut self) -> Result<u64, i64> {
         call(MSG_GPU_I915_TIMESTAMP, [0; 4]).map(|[t, _]| t)

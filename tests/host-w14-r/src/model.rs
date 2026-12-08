@@ -5,6 +5,7 @@
 //! Batches without privileges have their privileged parts dropped (configurable), as the
 //! hardware is meant to.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::engine::{Plat, GTT_REGS};
@@ -32,6 +33,14 @@ pub struct Gpu {
     /// Memory outside the model (the DRM layer's buffers in the end-to-end tests): device
     /// address, host pointer, bytes.
     pub ext: Vec<(u64, *mut u8, u64)>,
+    /// wave14 GR: the hardware's caches of translations (NUC run C): the global GTT's
+    /// entries stay in a TLB until GFX_FLSH_CNTL is written; the page directory's entries are
+    /// read when PP_DIR_BASE is loaded and kept until the next load. Off: live tables.
+    pub caches: bool,
+    tlb: RefCell<HashMap<u32, u32>>,
+    pd: Vec<u32>,
+    /// Global-GTT reads that found no valid entry (the fault register's case).
+    pub ggtt_faults: u32,
 }
 
 // SAFETY: the tests use the model from one thread at a time (behind a mutex)
@@ -57,6 +66,10 @@ impl Gpu {
             ggtt_writes_nonpriv: 0,
             dma_live: 0,
             ext: Vec::new(),
+            caches: true,
+            tlb: RefCell::new(HashMap::new()),
+            pd: vec![0; 512],
+            ggtt_faults: 0,
         }
     }
 
@@ -82,12 +95,21 @@ impl Gpu {
     }
 
     pub fn ggtt(&self, g: u32) -> Option<u64> {
-        pte_addr(self.reg(GTT_REGS + (g >> 12) * 4)).map(|a| a + (g & 0xFFF) as u64)
+        let live = self.reg(GTT_REGS + (g >> 12) * 4);
+        let e = if self.caches { *self.tlb.borrow_mut().entry(g >> 12).or_insert(live) } else { live };
+        pte_addr(e).map(|a| a + (g & 0xFFF) as u64)
+    }
+
+    /// The directory's entries as PP_DIR_BASE names them (read at its load).
+    fn load_pd(&mut self) {
+        let first = (self.reg(RCS_BASE + RING_PP_DIR_BASE) >> 16) * 64 / 4;
+        self.pd = (0..512).map(|i| self.reg(GTT_REGS + (first + i) * 4)).collect();
     }
 
     pub fn ppgtt(&self, va: u32) -> Option<u64> {
         let first = (self.reg(RCS_BASE + RING_PP_DIR_BASE) >> 16) * 64 / 4;
-        let pt = pde_addr(self.reg(GTT_REGS + (first + (va >> 22)) * 4))?;
+        let e = if self.caches { self.pd[(va >> 22) as usize] } else { self.reg(GTT_REGS + (first + (va >> 22)) * 4) };
+        let pt = pde_addr(e)?;
         pte_addr(self.rd(pt + ((va >> 12) & 0x3FF) as u64 * 4)).map(|a| a + (va & 0xFFF) as u64)
     }
 
@@ -123,6 +145,11 @@ impl Gpu {
                     (self.reg(RCS_BASE + RING_START) + head, false)
                 }
             };
+            if !from_batch && self.ggtt(addr).is_none() {
+                // (the hardware records a fault and stalls: a hang)
+                self.ggtt_faults += 1;
+                return;
+            }
             let fetch = |g: &Gpu, a: u32| if from_batch { g.ppgtt(a).map(|d| g.rd(d)).unwrap_or(0) } else { g.ggtt(a).map(|d| g.rd(d)).unwrap_or(0) };
             let h = fetch(self, addr);
             let n = command_len(h).unwrap_or(1);
@@ -150,6 +177,9 @@ impl Gpu {
                     if !(nonpriv && self.drop_regs) {
                         for p in c[1..].chunks(2) {
                             self.regs.insert(p[0], p[1]);
+                            if p[0] == RCS_BASE + RING_PP_DIR_BASE {
+                                self.load_pd();
+                            }
                         }
                     }
                 }
@@ -231,6 +261,11 @@ impl Plat for Gpu {
                 self.batch = None;
                 self.resets += 1;
                 self.regs.insert(GDRST, 0);
+            }
+            GFX_FLSH_CNTL => self.tlb.borrow_mut().clear(),
+            x if x == RCS_BASE + RING_PP_DIR_BASE => {
+                self.regs.insert(off, v);
+                self.load_pd();
             }
             GTIIR => {
                 let o = self.reg(GTIIR);

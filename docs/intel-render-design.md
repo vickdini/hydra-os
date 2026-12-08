@@ -238,7 +238,7 @@ left for a later step (it needs no change to (b)).
   (`GPU_RES_X_TILED` in the resource's format word).
 - **The gate:** KWin stays on QPainter (`KWIN_COMPOSE=Q` in /etc/environment) unless this
   boot's GL test passed. `gltest` (boot word) runs i915gl twice; when both runs print
-  `I915GL BASIC PASS` (clears and draw on Haswell) and the boot word `kwingl` is given, the
+  `I915GL PASS` (the whole test; since run C) and the boot word `kwingl` is given, the
   kernel writes this boot's ID to `/run/hydra-kwin-gl` in /ubuntu, and
   `/etc/xdg/plasma-workspace/env/hydra-kwin-gl.sh` (written at every boot) then clears
   `KWIN_COMPOSE`, so KWin tries OpenGL (falling back to QPainter itself). An old marker
@@ -263,7 +263,7 @@ left for a later step (it needs no change to (b)).
   uploaded as a texture then drawn) show placement errors as "x,y holds x',y'".
   display-server logs where buffers of 1 MiB or more are bound, and `intel_gpu` logs the
   firmware's swizzle settings before turning swizzling off.
-- **The gate does not wait for the big test** (it cannot be made sure of without the NUC):
+- **(Until run C) the gate did not wait for the big test** (it could not be made sure of without the NUC):
   KWin's GL compositing needs the clears and draw tests (`I915GL BASIC PASS`) in both runs.
   The full result (`I915GL PASS` or `FAIL big`/`pattern`) is in the log next to the gate's
   line.
@@ -313,3 +313,36 @@ left for a later step (it needs no change to (b)).
 - **The "Install Hydra" icon** (a 256x256 PNG) did not show under GPU compositing; theme
   icons did. Not found yet; i915gl now also draws a 256x256 texture with GPU-made mipmaps
   at 48x48 (`test mipmap`), the path Plasma takes for such an icon.
+
+### What NUC run C showed (2026-12-08) and the merged state
+
+- **Storage fixed:** `[blockdev] ... requests go through zfs-server`, no checksum errors,
+  the gltest lines intact.
+- **Swizzling was not the change:** the firmware's DISP_ARB_CTL 0x16661056 has bit 13
+  clear and TILECTL and ARB_MODE were 0: swizzling was already off.
+- **Big, pattern and mipmap failed almost completely:** writes lost from a 4 MiB boundary
+  on (`clear #0`: rows 736 to 1023 zero; later buffers all zero; drawn fills of a buffer
+  already reached passed). Cause: Haswell keeps the page-directory entries it read when
+  PP_DIR_BASE was loaded; the engine loaded it only at context switches, so a page table
+  added for a running context was not seen and its writes went to the scratch page. Fixed:
+  a space with a new table is loaded again before its next batch (`pd_dirty`, as Linux's
+  pd_dirty_rings). Host test: `a_new_page_table_reaches_the_gpu_without_a_context_switch`
+  (the model GPU now caches the directory like the hardware).
+- **The hang:** FAULT 0x1000a819 = valid, global GTT (bit 11), page 0x1000a000, the page
+  of ACTHD 0x1000a23c: the command streamer fetched a shadow batch through a global-GTT
+  entry its TLB still held from before (the shadow's address was reused). The driver never
+  emptied the global GTT's TLB (Linux writes GFX_FLSH_CNTL after each change). Fixed:
+  `ggtt_invalidate` after every map and unmap, before the memory goes back. Host test:
+  `shadows_at_reused_global_addresses_never_fault` (the model has a global-GTT TLB). The
+  head value 0xa05b14 is the wrap count (bits 21 up) and offset 0x5b14: not a bad read.
+  Context 115's owner is not in the log; the hang came about 10 s after Firefox started.
+- **The freeze (not proven):** a stale global-GTT entry that still pointed at a freed
+  shadow page would run whatever the page held by then as a privileged batch (register
+  loads, global-GTT writes): a way to corrupt memory or the GPU's state with no panic,
+  and the run C fault shows such stale entries existed. Also, one driver call at a time:
+  a wait of up to 60 s held up every flip (`call to 0x33 ... no reply`); display-server
+  now waits in 20 ms slices.
+- **Merged state:** the Intel display stays the default on Haswell; the render engine and
+  the i915 render node only with the boot word `intelrender`; KWin's GPU compositing only
+  with `gltest kwingl` and now only when the whole GL test passed in both runs. Without
+  `intelrender`, crocus clients (Firefox, apps) never reach the render engine.

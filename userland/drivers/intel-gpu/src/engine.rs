@@ -66,6 +66,11 @@ struct Vm {
     pts: Vec<Option<u64>>,
     /// Mapped ranges: start -> (device address, bytes).
     maps: BTreeMap<u64, (u64, u64)>,
+    /// wave14 GR: a directory entry changed since the engine loaded the directory (a new page
+    /// table): Haswell keeps the entries it read at PP_DIR_BASE's load, so the next batch in
+    /// this space loads it again (Linux's pd_dirty_rings). Without that, NUC run C: writes
+    /// through a new table went to the scratch page (the big test's zero rows).
+    pd_dirty: bool,
 }
 
 struct Ctx {
@@ -84,6 +89,8 @@ pub struct Stats {
     pub batches: u64,
     pub refused: u64,
     pub switches: u64,
+    /// wave14 GR: page-directory loads for new page tables (same context).
+    pub pd_reloads: u64,
     pub resets: u64,
     pub waits: u64,
     pub wait_us: u64,
@@ -247,6 +254,7 @@ impl Engine {
             p.w32(GTT_REGS + ((g / 4096 + k) as u32) * 4, pte(dev + k * 4096, true));
         }
         let _ = p.r32(GTT_REGS + ((g / 4096) as u32) * 4);
+        ggtt_invalidate(p);
         Ok(g as u32)
     }
 
@@ -254,6 +262,9 @@ impl Engine {
         for k in 0..bytes.div_ceil(4096) {
             p.w32(GTT_REGS + ((g / 4096 + k) as u32) * 4, 0);
         }
+        // (before the memory goes back: no stale translation to it stays in the TLB)
+        let _ = p.r32(GTT_REGS + ((g / 4096) as u32) * 4);
+        ggtt_invalidate(p);
         self.space.free(g, bytes.div_ceil(4096) * 4096);
     }
 
@@ -285,7 +296,7 @@ impl Engine {
         let _ = p.r32(GTT_REGS + first * 4);
         let id = self.next_id;
         self.next_id += 1;
-        self.vms.insert(id, Vm { pd_first: first, pd_g: g, pts: alloc::vec![None; PD_ENTRIES as usize], maps: BTreeMap::new() });
+        self.vms.insert(id, Vm { pd_first: first, pd_g: g, pts: alloc::vec![None; PD_ENTRIES as usize], maps: BTreeMap::new(), pd_dirty: true });
         Ok(id)
     }
 
@@ -335,6 +346,7 @@ impl Engine {
                     }
                     v.pts[pd] = Some(pt);
                     p.w32(GTT_REGS + (v.pd_first + pd as u32) * 4, pde(pt));
+                    v.pd_dirty = true;
                     pt
                 }
             };
@@ -503,13 +515,25 @@ impl Engine {
             return Err(Err::Banned);
         }
         let (vm, image, fresh) = (c.vm, c.image_g, c.fresh);
-        let pd = self.vms.get(&vm).ok_or(Err::NotFound)?.pd_first;
+        let v = self.vms.get(&vm).ok_or(Err::NotFound)?;
+        let (pd, dirty) = (v.pd_first, v.pd_dirty);
+        if dirty {
+            // (its new entries are in the global GTT: out of the TLBs before the load)
+            ggtt_invalidate(p);
+        }
         let mut cmds: Vec<u32> = Vec::with_capacity(48);
         if self.cur_ctx != ctx {
             // Page directory first, then the context (Gen 7: PP_DIR_BASE is not in the image)
             cmds.extend_from_slice(&load_pd(self.hws_g, pd_base(pd)));
             cmds.extend_from_slice(&set_context(image, fresh));
             self.stats.switches += 1;
+        } else if dirty {
+            // wave14 GR: same context, new page tables: the directory again
+            cmds.extend_from_slice(&load_pd(self.hws_g, pd_base(pd)));
+            self.stats.pd_reloads += 1;
+        }
+        if let Some(v) = self.vms.get_mut(&vm) {
+            v.pd_dirty = false;
         }
         cmds.extend_from_slice(&invalidate(self.hws_g));
         cmds.extend_from_slice(&start);
@@ -715,6 +739,15 @@ impl Engine {
     pub fn submit_checked<P: Plat>(&mut self, p: &mut P, ctx: u32, g: u32) -> Result<u32, Err> {
         self.submit_secure_ggtt(p, ctx, g)
     }
+}
+
+/// wave14 GR: empties the global GTT's TLBs after its entries changed (Linux's
+/// gen6_ggtt_invalidate). NUC run C: without it a shadow batch at a reused global-GTT
+/// address faulted (FAULT 0x1000a819: global GTT, page 0x1000a000 = ACTHD's page) and hung
+/// the engine; a stale valid entry would have run a freed page as a privileged batch.
+pub fn ggtt_invalidate<P: Plat>(p: &mut P) {
+    p.w32(GFX_FLSH_CNTL, 1);
+    let _ = p.r32(GFX_FLSH_CNTL);
 }
 
 /// Takes forcewake (Haswell's multi-threaded form) and waits for the acknowledgement; the

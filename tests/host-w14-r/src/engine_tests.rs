@@ -198,3 +198,59 @@ fn a_wait_times_out_without_a_hang_when_the_gpu_is_merely_slow() {
     g.w32(RCS_BASE + RING_MI_MODE, masked_off(MI_MODE_STOP_RING));
     assert!(e.wait(&mut g, s, 50).is_ok());
 }
+
+/// One checked store of `v` at `va` in context `c`, run and its shadow freed.
+fn store(g: &mut Gpu, e: &mut Engine, c: u32, va: u32, v: u32) {
+    let b = [MI_STORE_DWORD_IMM, 0, va, v, MI_BATCH_BUFFER_END, MI_NOOP];
+    let (dev, sg, bytes) = e.shadow_batch(g, &b).unwrap();
+    let s = e.submit_checked(g, c, sg).unwrap();
+    e.wait(g, s, 100).unwrap();
+    e.shadow_free(g, dev, sg, bytes);
+}
+
+#[test]
+fn a_new_page_table_reaches_the_gpu_without_a_context_switch() {
+    // NUC run C: the big test's buffers had zero rows from a 4 MiB boundary on, and later
+    // buffers stayed all zero: a buffer bound in a new 4 MiB region of a space whose context
+    // was already running went through the directory the engine had cached (the scratch
+    // table). The directory is now loaded again before the next batch.
+    let (mut g, mut e) = up();
+    assert!(g.caches);
+    let vm = e.vm_new(&mut g).unwrap();
+    let a = g.dma(4096).unwrap();
+    e.map(&mut g, vm, 0x20_0000, a, 4096, true).unwrap();
+    let c = e.ctx_new(&mut g, vm).unwrap();
+    store(&mut g, &mut e, c, 0x20_0000, 1);
+    assert_eq!(g.rd(a), 1);
+    // same context, a buffer in the next 4 MiB (a new page table)
+    let b = g.dma(4096).unwrap();
+    e.map(&mut g, vm, 0x60_0000, b, 4096, true).unwrap();
+    store(&mut g, &mut e, c, 0x60_0000, 2);
+    assert_eq!(g.rd(b), 2, "the write reached the new table's page");
+    assert_eq!(e.stats.pd_reloads, 1);
+    // an old table: no load needed
+    let a2 = g.dma(4096).unwrap();
+    e.map(&mut g, vm, 0x20_1000, a2, 4096, true).unwrap();
+    store(&mut g, &mut e, c, 0x20_1000, 3);
+    assert_eq!(g.rd(a2), 3);
+    assert_eq!(e.stats.pd_reloads, 1);
+    assert!(g.bad_commands.is_empty(), "{:x?}", g.bad_commands);
+}
+
+#[test]
+fn shadows_at_reused_global_addresses_never_fault() {
+    // NUC run C's hang: FAULT 0x1000a819 (global GTT, page 0x1000a000 = ACTHD's page) on a
+    // shadow batch: the global GTT's TLB still had the entry its last unmap cleared. Shadows
+    // come and go at the same addresses; each change of entries empties the TLB now.
+    let (mut g, mut e) = up();
+    let vm = e.vm_new(&mut g).unwrap();
+    let d = g.dma(4096).unwrap();
+    e.map(&mut g, vm, 0x20_0000, d, 4096, true).unwrap();
+    let c = e.ctx_new(&mut g, vm).unwrap();
+    for i in 0..50u32 {
+        store(&mut g, &mut e, c, 0x20_0000, 100 + i);
+        assert_eq!(g.rd(d), 100 + i, "batch {i}");
+    }
+    assert_eq!(g.ggtt_faults, 0);
+    assert_eq!(e.stats.resets, 0);
+}

@@ -171,17 +171,17 @@ fn cpu_sampler() {
 /// `/proc/sys/kernel/random/boot_id`, so an old marker counts for nothing).
 pub const MARKER: &str = "/run/hydra-kwin-gl";
 
-/// Step 4's gate: KWin's OpenGL compositing only in a boot whose GL test's clears and draw
-/// passed on Haswell in both runs ("I915GL BASIC PASS": crocus drew and read back on this GPU)
-/// and that asked for it (boot word `kwingl`). The big and pattern tests (NUC run A3: wrong
-/// pixels in 1024x1024 read-backs, cause not known yet) are reported but do not gate: they
-/// cannot be made sure of without the NUC. The log says whether the full test passed too.
+/// Step 4's gate: KWin's OpenGL compositing only in a boot that asked for it (boot word
+/// `kwingl`; off by default) and whose whole GL test passed on Haswell in both runs
+/// ("I915GL PASS": clears, draw, big, pattern and mipmap drawn and read back on this GPU).
+/// NUC run C: the gate on the basic tests alone let KWin composite on a GPU whose big
+/// buffers lost their writes (a page-directory reload missing), and the boot froze.
 fn gate(root: &str, out: &str) {
     let basic = out.lines().filter(|l| l.starts_with("I915GL BASIC PASS")).count();
     let passes = out.lines().filter(|l| l.starts_with("I915GL PASS")).count();
     let fails = out.lines().filter(|l| l.starts_with("I915GL FAIL")).count();
     let asked = crate::arch::bootopts::say(&[b"kwingl"]);
-    let on = basic >= 2 && asked;
+    let on = passes >= 2 && fails == 0 && asked;
     if on {
         crate::task::spawn("gltest-kwin", kwin_watch, crate::task::TaskPriority::Low);
     }

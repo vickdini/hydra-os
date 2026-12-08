@@ -43,6 +43,9 @@ pub const GTIER: u32 = 0x4_401C;
 pub const GT_RENDER_USER: u32 = 1;
 /// Engine reset (render domain bit 1; the hardware clears it when done).
 pub const GDRST: u32 = 0x941C;
+/// wave14 GR: GFX_FLSH_CNTL (Linux's GFX_FLSH_CNTL_GEN6): a write empties the global GTT's
+/// TLBs; Linux writes it after every change of global-GTT entries (gen6_ggtt_invalidate).
+pub const GFX_FLSH_CNTL: u32 = 0x10_1008;
 pub const GRDOM_RENDER: u32 = 1 << 1;
 /// The command streamer's timestamp (what DRM_IOCTL_I915_REG_READ gives Mesa).
 pub const RCS_TIMESTAMP: u32 = 0x2358;
