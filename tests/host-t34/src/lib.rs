@@ -840,7 +840,12 @@ pub mod task {
             pub fn wake_all(&self) {
                 self.wakes.fetch_add(1, Ordering::Relaxed);
             }
+            /// *stub* wave15 GQ: registering does nothing (single-threaded tests).
+            pub fn register(&self) {}
+            pub fn unregister(&self) {}
         }
+        /// *stub* wave15 GQ: waiting returns at once.
+        pub fn wait(_deadline: Option<u64>) {}
         pub enum QueueRef {
             Static(&'static WaitQueue),
         }

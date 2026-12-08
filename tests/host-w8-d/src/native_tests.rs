@@ -337,3 +337,29 @@ fn blocks_follow_the_screens_grid_not_the_rectangles() {
     assert_eq!(d.written, 6);
     assert_eq!(px(&scr, w as usize, 9, 0), 0xEEEE_EEEE);
 }
+
+// wave15 GQ begin
+#[test]
+fn blank_pictures_are_judged_on_a_grid() {
+    let (w, h, pitch) = (200u32, 100u32, 840u32);
+    let mut v = vec![0u8; (pitch * h) as usize];
+    // The fourth byte (X of XRGB) does not count
+    for i in (3..v.len()).step_by(4) {
+        v[i] = 0xFF;
+    }
+    let src = |v: &Vec<u8>| Src { base: v.as_ptr(), len: v.len() as u64, offset: 0, pitch, width: w, height: h };
+    assert!(picture_blank(&src(&v)));
+    // A dot between the grid's points is not seen; one on a point is
+    // (160 x 90 points: at 200 x 100 the columns are 0, 1, 3, 4, 5, ...: 2 is not one)
+    v[(0 * pitch + 2 * 4) as usize] = 9;
+    assert!(picture_blank(&src(&v)), "(2, 0) is not a grid point");
+    let (x, y) = (0, 3 * h / 180); // (row 1 of the grid: outside the short buffer below)
+    v[(y * pitch + x * 4 + 1) as usize] = 1;
+    assert!(!picture_blank(&src(&v)));
+    // Short buffers and empty pictures
+    let short = Src { base: v.as_ptr(), len: 16, offset: 0, pitch, width: w, height: h };
+    assert!(picture_blank(&short));
+    let empty = Src { base: core::ptr::null(), len: 0, offset: 0, pitch, width: 0, height: 0 };
+    assert!(picture_blank(&empty));
+}
+// wave15 GQ end

@@ -144,6 +144,24 @@ impl crate::native::Screen for FbScreen {
     fn now_ns(&self) -> u64 {
         now_ns()
     }
+
+    // wave15 GQ begin
+    fn logo_held(&self) -> bool {
+        status_word(SCREEN_ST_LOGO).load(Ordering::SeqCst) != 0
+    }
+
+    fn logo_release(&mut self) {
+        let w = status_word(SCREEN_ST_LOGO);
+        if w.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return;
+        }
+        let until = now_ns() + 200_000_000;
+        while w.load(Ordering::SeqCst) != 0 && now_ns() < until {
+            core::hint::spin_loop();
+        }
+        w.store(0, Ordering::SeqCst);
+    }
+    // wave15 GQ end
 }
 
 fn now_ns() -> u64 {
@@ -348,7 +366,7 @@ fn report(last: kms::Stats) -> kms::Stats {
     let presents = d(s.presents, last.presents);
     let avg = if presents > 0 { d(s.copy_ns, last.copy_ns) / presents / 1000 } else { 0 };
     println!(
-        "[display] 60s: ioctls {} ({} behind the console), flips {}, pictures {}, completions {}, held {}, copy avg {} us max {} us, flip to screen max {} us, cursor {} (avg {} us max {} us), written {} of {} kpx{}",
+        "[display] 60s: ioctls {} ({} behind the console), flips {}, pictures {}, completions {}, held {}, copy avg {} us max {} us, flip to screen max {} us, cursor {} (avg {} us max {} us), written {} of {} kpx, behind the boot screen {}{}",
         d(s.ioctls, last.ioctls),
         d(s.ioctls_hidden, last.ioctls_hidden),
         d(s.flips, last.flips),
@@ -364,6 +382,7 @@ fn report(last: kms::Stats) -> kms::Stats {
         s.cursor_max_ns / 1000,
         d(s.written_px, last.written_px) / 1000,
         d(s.composed_px, last.composed_px) / 1000,
+        d(s.logo_held, last.logo_held), // wave15 GQ: pictures held back by the boot logo/text
         if hidden { " [console shown]" } else { "" }
     );
     // wave14 GV: the GPU's side

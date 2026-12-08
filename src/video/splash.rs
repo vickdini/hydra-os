@@ -17,6 +17,19 @@
 //!
 //! The image is `hydra_logo.bin`, made from `assets/boot/hydra-logo.png` by
 //! `tools/boot-logo/make_logo.py`. Drawing uses integer arithmetic only.
+//!
+//! wave15 GQ:
+//! - **Esc** is seen by the keyboard interrupt itself (PS/2, and USB keyboards through the
+//!   USB input task: `arch::keyboard::handle_scancode`), which wakes the `splashd` task
+//!   ([`start_task`]); the text then comes at once, whoever reads the console. Before the
+//!   kernel takes the keyboard over (the firmware's part of the boot) Esc is not read.
+//! - **Shutdown and restart** ([`shutdown_screen`], from `arch::power`): when the boot
+//!   showed the logo ([`shutdown_wanted`]), the logo comes back with a line of text under it
+//!   ("Shutting down", "Restarting", or on the live stick "Remove the USB stick, then press
+//!   Enter"); Esc shows the text console for the rest of the shutdown.
+//! - **Nothing is ever hidden from the serial port or the boot log**: only the screen is
+//!   quiet. A kernel panic or a fatal CPU exception shows the console at once
+//!   ([`panic_reveal`]).
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -42,10 +55,184 @@ const REVEAL_AFTER_TICKS: u32 = 150 * 100;
 /// end of the splash.
 static SPINNER: Mutex<Option<Spinner>> = Mutex::new(None);
 
+// wave15 GQ begin
+/// The boot showed (or wanted to show) the logo: [`decide`] said so; never changes after.
+static WANTED: AtomicBool = AtomicBool::new(false);
+/// [`decide`] has run (before it, nothing is known about the boot words).
+static DECIDED: AtomicBool = AtomicBool::new(false);
+/// The shutdown screen shows (or showed): no timeout brings the text back.
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+/// Esc was pressed during the shutdown: the text console stays for the rest of it.
+static SHUTDOWN_TEXT: AtomicBool = AtomicBool::new(false);
+/// Wakes `splashd` ([`start_task`]) when the text is asked for.
+static WAKE: crate::task::wait::WaitQueue = crate::task::wait::WaitQueue::new();
+/// The logo is held for a desktop session that has the screen but has not drawn a picture
+/// yet ([`hold_for_session`]): the dots go on until the display service says its first
+/// picture that is not all black is coming.
+static HOLD: AtomicBool = AtomicBool::new(false);
+/// The display service's status word for the hold (`SCREEN_ST_LOGO`: 1 held, 2 the service
+/// asks for the screen, 0 free), as an address (0: none).
+static HOLD_WORD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Ticks the logo has been held.
+static HOLD_TICKS: AtomicU32 = AtomicU32::new(0);
+/// The longest hold: the session's pictures show after this many ticks whatever they are.
+const HOLD_MAX_TICKS: u32 = 120 * 100; // (a cold first start from a stick can be slow; under the 150 s reveal)
+/// Switches the screen to the console like Ctrl+Alt+F1 (set by `ipc::screen`; Esc during a
+/// hold), as a `fn()` address (0: none).
+static CONSOLE_SWITCH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Esc (or the timeout) brought the boot's text back: the next session that takes the screen
+/// is held behind the text (as behind the logo), not shown black until its first picture.
+static BOOT_TEXT: AtomicBool = AtomicBool::new(false);
+/// The pending reveal was asked for with Esc (not by the timeout): it also goes through a
+/// hold (the console as with Ctrl+Alt+F1), the timeout's does not.
+static REVEAL_ESC: AtomicBool = AtomicBool::new(false);
+/// The timeout's reveal has fired for this logo (it fires once, at or after
+/// [`REVEAL_AFTER_TICKS`], when neither held nor shutting down).
+static REVEAL_FIRED: AtomicBool = AtomicBool::new(false);
+// wave15 GQ end
+
 /// Whether boot messages stay off the screen (the console checks before drawing).
 pub fn is_quiet() -> bool {
     QUIET.load(Ordering::Relaxed)
 }
+
+// wave15 GQ begin
+/// A display service is lent the screen while the boot logo shows (`ipc::screen`): the logo
+/// and its dots stay until the service's first real picture. `word` is the status page's
+/// `SCREEN_ST_LOGO` word the service watches; it is set to 1 here. `false` (nothing held,
+/// the word stays 0): no boot logo shows (a shutdown screen is never held).
+pub fn hold_for_session(word: &'static core::sync::atomic::AtomicU32) -> bool {
+    // (after Esc at boot: the text stays as it is until the session's first picture)
+    let text = BOOT_TEXT.swap(false, Ordering::AcqRel);
+    if !(is_active() || text) || SHUTTING_DOWN.load(Ordering::Relaxed) {
+        word.store(0, Ordering::SeqCst);
+        return false;
+    }
+    HOLD_WORD.store(word as *const _ as usize, Ordering::Release);
+    HOLD_TICKS.store(0, Ordering::Relaxed);
+    word.store(1, Ordering::SeqCst);
+    HOLD.store(true, Ordering::Release);
+    true
+}
+
+/// Whether the logo is held for a desktop session (see [`hold_for_session`]).
+pub fn is_held() -> bool {
+    HOLD.load(Ordering::Acquire)
+}
+
+/// The hold's status word.
+fn hold_word() -> Option<&'static core::sync::atomic::AtomicU32> {
+    let a = HOLD_WORD.load(Ordering::Acquire);
+    // SAFETY: set from a `&'static AtomicU32` by `hold_for_session`
+    (a != 0).then(|| unsafe { &*(a as *const core::sync::atomic::AtomicU32) })
+}
+
+/// The hold ends: the dots stop (the session's picture comes), the word says so. No lock
+/// (also from the timer interrupt, between frames).
+fn release_hold() {
+    if !HOLD.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    QUIET.store(false, Ordering::Relaxed);
+    ACTIVE.store(false, Ordering::Release);
+    if let Some(w) = hold_word() {
+        w.store(0, Ordering::SeqCst);
+    }
+}
+
+/// The console takes the screen back from the session (`ipc::screen`: Ctrl+Alt+F1, the
+/// service gone): a hold ends, the console's text shows.
+pub fn end_hold() {
+    if HOLD.load(Ordering::Acquire) {
+        ACTIVE.store(false, Ordering::Release);
+        // (a frame being drawn ends first)
+        drop(SPINNER.lock());
+        release_hold();
+    }
+}
+
+/// Sets the function that switches the screen to the console like Ctrl+Alt+F1.
+pub fn set_console_switch(f: fn()) {
+    CONSOLE_SWITCH.store(f as usize, Ordering::Release);
+}
+
+/// Whether boot messages may go on the firmware's screen (the breadcrumbs ask): only once
+/// [`decide`] has run and said "messages" (before it, the boot words are not known yet).
+pub fn messages_on_screen() -> bool {
+    DECIDED.load(Ordering::Relaxed) && !QUIET.load(Ordering::Relaxed)
+}
+
+/// Esc asked for the text during this session (the boot showed the logo): a shutdown shows
+/// the console's text (`arch::power` takes the screen back from a desktop for it).
+pub fn text_asked() -> bool {
+    WANTED.load(Ordering::Relaxed) && SHUTDOWN_TEXT.load(Ordering::Relaxed) && !super::console::panicked()
+}
+
+/// Whether a shutdown or restart shows the logo instead of the text: the boot showed the
+/// logo (no `debug`, `verbose`, `nosplash`, safe mode or test harness), Esc has not been
+/// pressed during this shutdown, and the kernel has not panicked.
+pub fn shutdown_wanted() -> bool {
+    WANTED.load(Ordering::Relaxed) && !SHUTDOWN_TEXT.load(Ordering::Relaxed) && !super::console::panicked()
+}
+
+/// Starts `splashd`, which shows the text console when Esc is pressed or the desktop is
+/// too long in coming (the keyboard and timer interrupts only ask; the screen is switched in
+/// a task, where the console's locks may be waited for). Once the scheduler runs.
+pub fn start_task() {
+    if WANTED.load(Ordering::Relaxed) {
+        crate::task::spawn("splashd", splashd, crate::task::TaskPriority::High);
+    }
+}
+
+/// The `splashd` task (see [`start_task`]).
+fn splashd() {
+    loop {
+        WAKE.register();
+        if REVEAL_DUE.load(Ordering::Relaxed) {
+            WAKE.unregister();
+            poll();
+            continue;
+        }
+        crate::task::wait::wait(None);
+    }
+}
+
+/// Esc from the keyboard interrupt (`arch::keyboard`): `true` if the logo shows, the key
+/// then only asks for the text (it does not reach the console or a program).
+pub fn escape_pressed() -> bool {
+    if !is_active() {
+        return false;
+    }
+    // Esc asks for the text for the rest of this session: a later shutdown shows it too (not
+    // so for the timeout's reveal or a panic)
+    SHUTDOWN_TEXT.store(true, Ordering::Relaxed);
+    REVEAL_ESC.store(true, Ordering::Relaxed);
+    request_reveal();
+    true
+}
+
+/// The shutdown or restart screen: the logo on black with `text` under it, the dots moving
+/// under the logo while `spin`. The caller (`arch::power`) has taken the screen back from a
+/// desktop session first. Returns whether the logo shows (`false`: the text console stays,
+/// as when the boot showed text, or Esc was pressed, or the screen could not be had). Called
+/// again, it only changes the text.
+pub fn shutdown_screen(text: &str, spin: bool) -> bool {
+    if !shutdown_wanted() || !crate::task::is_active() {
+        return false;
+    }
+    // (set first: a hold must not start and the timeout's reveal must not fire while the
+    // screen is being taken; if show() fails the text console stays, and SHUTTING_DOWN only
+    // keeps those off for the rest of the shutdown, as wanted)
+    SHUTTING_DOWN.store(true, Ordering::Relaxed);
+    if !is_active() && !show() {
+        return false;
+    }
+    if let Some(s) = SPINNER.lock().as_mut() {
+        s.set_text(text, spin);
+    }
+    true
+}
+// wave15 GQ end
 
 /// Whether the logo is showing.
 pub fn is_active() -> bool {
@@ -61,7 +248,23 @@ pub fn decide() {
     let opts = crate::arch::bootopts::words().text();
     let mut buf = [0u8; 16];
     let fw = crate::arch::fwcfg::read_file_into("opt/hydra/boot", &mut buf).map(|n| &buf[..n]);
-    QUIET.store(wants_splash(Some(opts), fw), Ordering::Relaxed);
+    let want = wants_splash(Some(opts), fw);
+    QUIET.store(want, Ordering::Relaxed);
+    // wave15 GQ begin: what the start menu or a breadcrumb left on the firmware's screen goes
+    // (black until the logo comes)
+    WANTED.store(want, Ordering::Relaxed);
+    DECIDED.store(true, Ordering::Relaxed);
+    SHUTTING_DOWN.store(false, Ordering::Relaxed);
+    SHUTDOWN_TEXT.store(false, Ordering::Relaxed);
+    HOLD.store(false, Ordering::Relaxed);
+    BOOT_TEXT.store(false, Ordering::Relaxed);
+    REVEAL_ESC.store(false, Ordering::Relaxed);
+    if want && !crate::console::is_standalone_video() {
+        uefi::system::with_stdout(|o| {
+            let _ = o.clear();
+        });
+    }
+    // wave15 GQ end
 }
 
 /// UCS-2 load options `opts` as lower-case ASCII (other characters as `?`), at most 256
@@ -104,9 +307,16 @@ pub fn start() {
     if !is_quiet() || is_active() {
         return;
     }
-    let Some((fb, w, h, stride, bgr)) = super::console::hide_behind_splash() else {
+    if !show() {
         QUIET.store(false, Ordering::Relaxed);
-        return;
+    }
+}
+
+/// Puts the logo on the real screen, the console moving off screen (boot and shutdown):
+/// `false` when the console has no framebuffer or does not own the screen.
+fn show() -> bool {
+    let Some((fb, w, h, stride, bgr)) = super::console::hide_behind_splash() else {
+        return false;
     };
     let screen = Screen { fb: fb as *mut u32, w, h, stride, bgr };
     // Black, then the logo centred a little above the middle
@@ -134,23 +344,42 @@ pub fn start() {
         radius,
         dot,
         cover: alloc::vec![0u8; 4 * half * half],
+        spin: true,
+        text_y: (cy + half + h * 3 / 100).min(h.saturating_sub(FONT_H * text_scale(w, h) + 4)), // wave15 GQ
     };
     let mut spinner = spinner;
     spinner.draw(0);
     *SPINNER.lock() = Some(spinner);
     TICKS.store(0, Ordering::Relaxed);
+    REVEAL_FIRED.store(false, Ordering::Relaxed); // wave15 GQ
     ACTIVE.store(true, Ordering::Release);
+    true
 }
 
 /// Timer interrupt (100 Hz, boot processor): moves the dots; asks for the text when the
 /// desktop is too long in coming.
 pub fn tick() {
+    // wave15 GQ begin: held for a session (behind the logo or the boot's text): until it
+    // asks (word 2) or the hold is too long
+    let held = HOLD.load(Ordering::Acquire);
+    if held {
+        let ht = HOLD_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+        if ht >= HOLD_MAX_TICKS || hold_word().is_some_and(|w| w.load(Ordering::SeqCst) != 1) {
+            release_hold();
+            return;
+        }
+    }
+    // wave15 GQ end
     if !ACTIVE.load(Ordering::Acquire) {
         return;
     }
     let t = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-    if t >= REVEAL_AFTER_TICKS {
+    // (wave15 GQ: not during a shutdown: the stick prompt waits as long as it takes; nor
+    // while held: the desktop has the screen)
+    // (>=, once: a tick skipped while held or shutting down does not lose it)
+    if t >= REVEAL_AFTER_TICKS && !SHUTTING_DOWN.load(Ordering::Relaxed) && !held && !REVEAL_FIRED.swap(true, Ordering::Relaxed) {
         REVEAL_DUE.store(true, Ordering::Relaxed);
+        WAKE.wake_all(); // wave15 GQ
     }
     if t % 2 != 0 {
         return;
@@ -158,22 +387,37 @@ pub fn tick() {
     if let Some(mut g) = SPINNER.try_lock() {
         if ACTIVE.load(Ordering::Acquire) {
             if let Some(s) = g.as_mut() {
-                s.draw(t);
+                if s.spin {
+                    s.draw(t);
+                }
             }
         }
     }
 }
 
-/// Esc was pressed: the text console comes back at the next [`poll`].
+/// Esc was pressed: the text console comes back at the next [`poll`] (`splashd`'s, or the
+/// console's).
 pub fn request_reveal() {
     if is_active() {
+        // wave15 GQ: during a shutdown, for the rest of it
+        if SHUTTING_DOWN.load(Ordering::Relaxed) {
+            SHUTDOWN_TEXT.store(true, Ordering::Relaxed);
+        }
         REVEAL_DUE.store(true, Ordering::Relaxed);
+        WAKE.wake_all(); // wave15 GQ
     }
 }
 
 /// Called where the console waits for keys (task context): shows the text when asked.
 pub fn poll() {
     if REVEAL_DUE.swap(false, Ordering::Relaxed) {
+        // wave15 GQ: the timeout's reveal when a session took the screen since (a hold
+        // began between the tick and here): the session's picture is about to come, the
+        // console is not forced over it (Esc's reveal is: Ctrl+Alt+F1)
+        if is_held() && !REVEAL_ESC.load(Ordering::Relaxed) {
+            return;
+        }
+        REVEAL_ESC.store(false, Ordering::Relaxed);
         end();
     }
 }
@@ -200,12 +444,29 @@ fn stop() -> bool {
 }
 
 /// A compositor takes the screen (it draws over the logo); the console stays off screen.
+/// wave15 GQ: not while the logo is held for the session (it ends with the session's first
+/// picture, [`hold_for_session`]).
 pub fn compositor_took() {
+    if is_held() {
+        return;
+    }
     stop();
 }
 
 /// The text console takes the screen back, showing what was printed during boot.
 pub fn end() {
+    // wave15 GQ begin: held for a desktop session that has the screen: the console comes as
+    // with Ctrl+Alt+F1 (the session stays, Ctrl+Alt+F2 shows it)
+    if is_held() {
+        let f = CONSOLE_SWITCH.load(Ordering::Acquire);
+        end_hold();
+        if f != 0 {
+            // SAFETY: stored from a `fn()` by `set_console_switch`
+            unsafe { core::mem::transmute::<usize, fn()>(f)() };
+        }
+        return;
+    }
+    // wave15 GQ end
     let quiet = QUIET.load(Ordering::Relaxed);
     if !stop() {
         if quiet && !super::console::display_released() {
@@ -216,9 +477,15 @@ pub fn end() {
     }
     super::console::reclaim_display();
     crate::console::redraw_from_scrollback();
+    // wave15 GQ: the boot's text (not a shutdown's): a session taking the screen next is
+    // held behind it
+    if WANTED.load(Ordering::Relaxed) && !SHUTTING_DOWN.load(Ordering::Relaxed) {
+        BOOT_TEXT.store(true, Ordering::Release);
+    }
 }
 
-/// Kernel panic: the console shows at once, over the boot logo or a desktop session,
+/// Kernel panic (and wave15 GQ: a fatal CPU exception in the kernel, `arch::idt`): the
+/// console shows at once, over the boot logo, the shutdown screen or a desktop session,
 /// without waiting on locks the panicking code may hold.
 pub fn panic_reveal() {
     QUIET.store(false, Ordering::Relaxed);
@@ -353,7 +620,69 @@ struct Spinner {
     dot: usize,
     /// Coverage of each pixel of the square (0..=16), redrawn each frame.
     cover: Vec<u8>,
+    /// wave15 GQ: the dots move (off: the square is black, e.g. while the stick prompt waits).
+    spin: bool,
+    /// wave15 GQ: the top of the text line under the dots.
+    text_y: usize,
 }
+
+// wave15 GQ begin
+/// The console font's glyph height (pixels).
+const FONT_H: usize = super::font::FONT_HEIGHT;
+/// The text's colour under the logo.
+const TEXT_RGB: (u8, u8, u8) = (225, 230, 235);
+
+/// How many screen pixels a font pixel takes for the text under the logo: 2 on screens at
+/// least 1024×720, else 1.
+fn text_scale(w: usize, h: usize) -> usize {
+    if w >= 1024 && h >= 720 {
+        2
+    } else {
+        1
+    }
+}
+
+impl Spinner {
+    /// Writes `text` centred on the text line (the line blanked first; cut at the screen's
+    /// width); `spin` false stops the dots and blanks their square.
+    fn set_text(&mut self, text: &str, spin: bool) {
+        let s = &self.screen;
+        let k = text_scale(s.w, s.h);
+        let (cw, ch) = (super::font::FONT_WIDTH * k, FONT_H * k);
+        for y in self.text_y..(self.text_y + ch).min(s.h) {
+            for x in 0..s.w {
+                s.put(x, y, 0, 0, 0);
+            }
+        }
+        let n = text.chars().count().min(s.w / cw);
+        let x0 = (s.w - n * cw) / 2;
+        for (i, c) in text.chars().take(n).enumerate() {
+            let glyph = super::font::get_char_glyph(c);
+            for (row, bits) in glyph.iter().enumerate() {
+                for col in 0..super::font::FONT_WIDTH {
+                    if (bits >> (7 - col)) & 1 == 0 {
+                        continue;
+                    }
+                    for dy in 0..k {
+                        for dx in 0..k {
+                            let (r, g, b) = TEXT_RGB;
+                            s.put(x0 + i * cw + col * k + dx, self.text_y + row * k + dy, r, g, b);
+                        }
+                    }
+                }
+            }
+        }
+        if self.spin && !spin {
+            for y in 0..self.size {
+                for x in 0..self.size {
+                    s.put(self.x0 + x, self.y0 + y, 0, 0, 0);
+                }
+            }
+        }
+        self.spin = spin;
+    }
+}
+// wave15 GQ end
 
 /// Dots, ticks between them, and ticks per turn.
 const DOTS: u32 = 5;

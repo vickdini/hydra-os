@@ -105,6 +105,10 @@ pub struct ScreenView {
     /// `begin`/`end` balance (must be 0 between calls).
     pub open: AtomicU32,
     pub pixels: Mutex<Vec<u8>>,
+    /// wave15 GQ: the `SCREEN_ST_LOGO` word (1: the kernel holds the boot logo).
+    pub logo: AtomicU32,
+    /// wave15 GQ: logo releases asked for.
+    pub logo_releases: AtomicU32,
     pub w: u32,
     pub h: u32,
     pub bgr: bool,
@@ -134,6 +138,8 @@ impl FakeScreen {
             take_hidden: AtomicU32::new(0),
             open: AtomicU32::new(0),
             pixels: Mutex::new(alloc::vec![0x55u8; (w * h * 4) as usize]),
+            logo: AtomicU32::new(0),
+            logo_releases: AtomicU32::new(0),
             w,
             h,
             bgr,
@@ -174,6 +180,15 @@ impl Screen for FakeScreen {
     fn end(&mut self) {
         self.0.open.fetch_sub(1, Ordering::SeqCst);
     }
+    // wave15 GQ begin: as the kernel, which stops the logo at once
+    fn logo_held(&self) -> bool {
+        self.0.logo.load(Ordering::SeqCst) != 0
+    }
+    fn logo_release(&mut self) {
+        self.0.logo_releases.fetch_add(1, Ordering::SeqCst);
+        self.0.logo.store(0, Ordering::SeqCst);
+    }
+    // wave15 GQ end
     fn now_ns(&self) -> u64 {
         self.0.now.load(Ordering::SeqCst)
     }

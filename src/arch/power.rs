@@ -28,6 +28,7 @@ fn sync_pool() {
     }
     let mut waited = 0;
     while !COMMIT_DONE.load(Ordering::SeqCst) {
+        crate::video::splash::poll(); // wave15 GQ: Esc on the shutdown screen
         if waited >= COMMIT_LIMIT_MS {
             crate::kprintln!("[power] the pool commit did not finish within {} s (its disk gone?): going on without it", COMMIT_LIMIT_MS / 1000);
             return;
@@ -76,7 +77,7 @@ fn commit_task() {
 /// on at once: nothing to ask for any more) or while the prompt shows (the user did what it
 /// says; Enter is not needed then). A task watches the stick ([`watch_stick`]) so that a
 /// disk call that hangs never holds the prompt up.
-fn remove_stick_prompt() {
+fn remove_stick_prompt(restart: bool) {
     if !crate::compat::linux::live::is_live() || !crate::task::is_active() || crate::arch::bootdisk::info().boot_part.is_none() {
         return;
     }
@@ -102,14 +103,19 @@ fn remove_stick_prompt() {
         return;
     }
     // wave11 GH end
-    // The console on the screen (the desktop has ended by now)
-    crate::compat::linux::drm::request_vt_switch(false);
-    crate::task::sleep_ms(500);
+    // wave15 GQ: the question under the Hydra logo (the dots stop), else on the text console
+    let ask = if restart { "Remove the USB stick, then press Enter to restart." } else { "Remove the USB stick, then press Enter to turn the computer off." };
+    if !farewell(ask, false) {
+        // The console on the screen (the desktop has ended by now)
+        crate::compat::linux::drm::request_vt_switch(false);
+        crate::task::sleep_ms(500);
+    }
     let seen = crate::arch::keyboard::ENTER_PRESSES.load(Ordering::Relaxed);
     crate::kprintln!("");
     crate::kprintln!("    Hydra has stopped. Remove the installation stick (USB), then press Enter.");
     crate::kprintln!("");
     while crate::arch::keyboard::ENTER_PRESSES.load(Ordering::Relaxed) == seen {
+        crate::video::splash::poll(); // wave15 GQ: Esc on the shutdown screen
         // wave11 GH: removing the stick is the answer too
         if watched && STICK_STATE.load(Ordering::SeqCst) == STICK_GONE {
             crate::kprintln!("[power] the installation stick was removed");
@@ -120,6 +126,43 @@ fn remove_stick_prompt() {
     STICK_STATE.store(STICK_DONE, Ordering::SeqCst);
 }
 // wave8 GB end
+
+// wave15 GQ begin
+/// The shutdown or restart is starting (hydra-logind, through `reboot(2)`'s Hydra command,
+/// before it ends every process): the shutdown screen shows now, not after the desktop's
+/// last (black) pictures.
+pub fn announce(restart: bool) {
+    farewell(if restart { "Restarting" } else { "Shutting down" }, true);
+}
+
+/// The shutdown screen (`video::splash::shutdown_screen`): the Hydra logo with `text` under
+/// it instead of the text console, when the boot showed the logo. A desktop session gives
+/// the screen back first (as Ctrl+Alt+F1 does; at most 2 s). Returns whether the logo shows.
+fn farewell(text: &str, spin: bool) -> bool {
+    if !crate::task::is_active() {
+        return false;
+    }
+    // Esc asked for the text this session (at boot or earlier in the shutdown): no logo, but
+    // the console's text, not the ending desktop's last picture (review item 3)
+    let text_asked = crate::video::splash::text_asked();
+    if !crate::video::splash::shutdown_wanted() && !text_asked {
+        return false;
+    }
+    // (a logo held for a session that has not drawn yet: the session has the screen)
+    if crate::video::splash::is_held() || (!crate::video::splash::is_active() && crate::video::console::display_released()) {
+        crate::compat::linux::drm::request_vt_switch(false);
+        let mut waited = 0;
+        while crate::video::console::display_released() && waited < 2000 {
+            crate::task::sleep_ms(20);
+            waited += 20;
+        }
+    }
+    if text_asked {
+        return false;
+    }
+    crate::video::splash::shutdown_screen(text, spin)
+}
+// wave15 GQ end
 
 // wave11 GH begin
 /// [`watch_stick`]'s findings: not looked yet, there, gone; done: the watch ends.
@@ -318,9 +361,10 @@ pub fn hard_reset() -> ! {
 /// firmware's tables, then the firmware's shutdown, then (in a virtual machine only) the
 /// usual virtual machines' ports.
 pub fn power_off() -> ! {
+    farewell("Shutting down", true); // wave15 GQ
     sync_pool();
     crate::arch::bootlog::at_power("powered off"); // wave11 GH
-    remove_stick_prompt(); // wave8 GB
+    remove_stick_prompt(false); // wave8 GB
     crate::kprintln!("[power] Powering off.");
     acpi_power_off(); // wave11 GH
     // The firmware's shutdown (with the kernel's tables: the firmware's memory is not
@@ -361,9 +405,10 @@ pub fn power_off() -> ! {
 /// Commits the pool, writes the boot log and restarts the machine: the FADT's reset
 /// register, the keyboard controller, the chipset's reset port 0xCF9, then the firmware.
 pub fn reboot() -> ! {
+    farewell("Restarting", true); // wave15 GQ
     sync_pool();
     crate::arch::bootlog::at_power("restarted"); // wave11 GH
-    remove_stick_prompt(); // wave8 GB
+    remove_stick_prompt(true); // wave8 GB
     crate::kprintln!("[power] Restarting.");
     acpi_reset(); // wave11 GH
     unsafe {

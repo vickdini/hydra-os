@@ -542,6 +542,10 @@ fn sys_reboot(magic: u32, magic2: u32, cmd: u32) -> i64 {
     const CMD_POWER_OFF: u32 = 0x4321_fedc;
     const CMD_CAD_ON: u32 = 0x89ab_cdef;
     const CMD_CAD_OFF: u32 = 0;
+    // wave15 GQ: Hydra's own commands (Linux answers EINVAL): the shutdown or restart is
+    // starting (hydra-logind, before it ends every process): its screen shows now
+    const CMD_HYDRA_SHUTTING_DOWN: u32 = 0x4859_4400;
+    const CMD_HYDRA_RESTARTING: u32 = 0x4859_4401;
     // Linux checks the capability first: without it the answer is EPERM whatever the
     // arguments
     if !crate::task::with_current_task_mut(|t| t.caps.has(crate::task::tcb::Caps::SYS_BOOT)).unwrap_or(false) {
@@ -554,6 +558,11 @@ fn sys_reboot(magic: u32, magic2: u32, cmd: u32) -> i64 {
         CMD_POWER_OFF | CMD_HALT => crate::arch::power::power_off(),
         CMD_RESTART => crate::arch::power::reboot(),
         CMD_CAD_ON | CMD_CAD_OFF => 0,
+        // wave15 GQ
+        CMD_HYDRA_SHUTTING_DOWN | CMD_HYDRA_RESTARTING => {
+            crate::arch::power::announce(cmd == CMD_HYDRA_RESTARTING);
+            0
+        }
         _ => -22,
     }
 }

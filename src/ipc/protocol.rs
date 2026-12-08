@@ -2523,6 +2523,13 @@ pub const SCREEN_ST_STATE: usize = 0;
 pub const SCREEN_ST_COPYING: usize = 1;
 /// Status page word: the generation (low 32 bits), bumped by every state change.
 pub const SCREEN_ST_GEN: usize = 2;
+// wave15 GQ begin
+/// Status page word: the boot logo is held for the session (the kernel writes 1 when it
+/// lends the screen while the logo shows): the service draws nothing while its pictures are
+/// all black; for its first other picture it writes 2 and waits (at most 200 ms) for the
+/// kernel's 0 (the logo's dots have stopped). 0: nothing held.
+pub const SCREEN_ST_LOGO: usize = 3;
+// wave15 GQ end
 
 /// The refresh rate the firmware framebuffer is driven at (an emulated vertical blank), in
 /// millihertz.

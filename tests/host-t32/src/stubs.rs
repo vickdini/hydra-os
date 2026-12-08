@@ -1066,6 +1066,51 @@ pub mod video {
         pub fn tick() {
             rec!("splash::tick");
         }
+        /// *stub* wave15 GQ: a fatal CPU exception shows the console.
+        pub fn panic_reveal() {
+            rec!("splash::panic_reveal");
+        }
+        /// *stub* wave15 GQ: Esc on the logo (answer `splash::active`).
+        pub fn escape_pressed() -> bool {
+            rec!("splash::escape_pressed");
+            is_active()
+        }
+        /// *stub* wave15 GQ
+        pub fn poll() {
+            rec!("splash::poll");
+        }
+        /// *stub* wave15 GQ: answer `splash::wanted`.
+        pub fn shutdown_wanted() -> bool {
+            crate::stubs::ans("splash::wanted", 0) != 0
+        }
+        /// *stub* wave15 GQ: answer `splash::text`.
+        pub fn text_asked() -> bool {
+            crate::stubs::ans("splash::text", 0) != 0
+        }
+        /// *stub* wave15 GQ: answer `splash::held`.
+        pub fn is_held() -> bool {
+            crate::stubs::ans("splash::held", 0) != 0
+        }
+        /// *stub* wave15 GQ: answer `splash::active`.
+        pub fn is_active() -> bool {
+            crate::stubs::ans("splash::active", 0) != 0
+        }
+        /// *stub* wave15 GQ: answer `splash::shown`.
+        pub fn shutdown_screen(text: &str, spin: bool) -> bool {
+            rec!("splash::shutdown_screen {} {}", text, spin);
+            crate::stubs::ans("splash::shown", 1) != 0
+        }
+    }
+    /// *stub* wave15 GQ: the screen lent to a desktop session for `console::released`
+    /// more calls.
+    pub mod console {
+        pub fn display_released() -> bool {
+            let n = crate::stubs::ans("console::released", 0);
+            if n > 0 {
+                crate::stubs::answer("console::released", n - 1);
+            }
+            n > 0
+        }
     }
     /// *stub* wave11 GG: the console's write-combining view and the banner text.
     pub mod gop {

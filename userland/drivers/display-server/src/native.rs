@@ -82,7 +82,45 @@ pub trait Screen: Send {
     fn end(&mut self);
     /// The monotonic clock in nanoseconds.
     fn now_ns(&self) -> u64;
+    // wave15 GQ begin
+    /// Whether the kernel holds the boot logo on the screen for this session
+    /// (`SCREEN_ST_LOGO`): nothing is drawn while the pictures are all black.
+    fn logo_held(&self) -> bool {
+        false
+    }
+    /// The session's first real picture: asks the kernel to stop the logo and waits (at
+    /// most 200 ms) until it has.
+    fn logo_release(&mut self) {}
+    // wave15 GQ end
 }
+
+// wave15 GQ begin
+/// Whether picture `s` is all black (red, green and blue 0; the fourth byte is not looked
+/// at), judged from a grid of 160 x 90 points (one in 8 x 8 pixels at 1280 x 720; any point not
+/// black is content): the boot logo stays for such pictures.
+pub fn picture_blank(s: &Src) -> bool {
+    if s.width == 0 || s.height == 0 || s.base.is_null() {
+        return true;
+    }
+    let (nx, ny) = (160u32.min(s.width), 90u32.min(s.height));
+    for j in 0..ny {
+        let y = (2 * j + 1) * s.height / (2 * ny);
+        for i in 0..nx {
+            let x = (2 * i + 1) * s.width / (2 * nx);
+            let Some(at) = (y as u64).checked_mul(s.pitch as u64).and_then(|r| r.checked_add(s.offset)).and_then(|r| r.checked_add(x as u64 * 4)) else { continue };
+            if at + 3 > s.len {
+                continue;
+            }
+            // SAFETY: inside the buffer (checked above)
+            let px = unsafe { core::ptr::read_volatile(s.base.add(at as usize) as *const [u8; 3]) };
+            if px != [0, 0, 0] {
+                return false;
+            }
+        }
+    }
+    true
+}
+// wave15 GQ end
 
 /// Copies picture row `fy` from column `fx` to `dst` (room for `cap` bytes) as far as the
 /// picture goes; the bytes written.

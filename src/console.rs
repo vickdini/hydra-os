@@ -835,7 +835,9 @@ pub fn read_key() -> Option<Key> {
         None => false,
     };
     if esc && crate::video::splash::is_active() {
-        crate::video::splash::end();
+        // wave15 GQ: as the keyboard interrupt's Esc (a shutdown then keeps the text)
+        crate::video::splash::escape_pressed();
+        crate::video::splash::poll();
         return None;
     }
     key

@@ -46,6 +46,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/reboot.h>
+#include <sys/syscall.h> /* wave15 GQ */
 #include <ftw.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1865,6 +1866,9 @@ static void shut_down(int how) {
     dbus_message_append_args(sig, DBUS_TYPE_BOOLEAN, &start, DBUS_TYPE_INVALID);
     emit(sig);
     dbus_connection_flush(bus);
+    /* wave15 GQ: Hydra shows its shutdown screen (the logo) now, before the desktop ends
+     * (Hydra's own reboot(2) command; elsewhere EINVAL, ignored) */
+    syscall(SYS_reboot, 0xfee1deadu, 672274793, how == RB_AUTOBOOT ? 0x48594401u : 0x48594400u, NULL);
     sleep(1);
     kill(-1, SIGTERM);
     sleep(3);
