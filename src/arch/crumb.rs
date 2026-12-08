@@ -111,6 +111,16 @@ fn record(args: core::fmt::Arguments, show: bool) {
     if !show {
         return;
     }
+    // wave15 GQ begin: on the screen only when the boot shows messages (`verbose`, `debug`,
+    // `nosplash`, safe mode), not over the Hydra logo nor before the boot words are known;
+    // otherwise to the serial port and the boot log
+    if !crate::video::splash::messages_on_screen() {
+        crate::console::serial_write("[hydra] ");
+        crate::console::serial_write(core::str::from_utf8(&t[..k]).unwrap_or("?"));
+        crate::console::serial_write("\n");
+        return;
+    }
+    // wave15 GQ end
     // On the firmware's text console too, a moment long
     uefi::system::with_stdout(|o| {
         let _ = core::fmt::Write::write_str(o, "[hydra] ");
@@ -271,6 +281,12 @@ pub fn want_high() -> bool {
         return false;
     }
     if STATE.load(Ordering::Relaxed) != 1 {
+        return true;
+    }
+    // wave15 GQ: the question (and its 2 s wait) only when options.txt asks for boot
+    // messages on the screen (`verbose`, `debug`, `nosplash`): a breadcrumb stick otherwise
+    // starts as quietly as any other
+    if crate::video::splash::wants_splash(Some(&words[..n]), None) {
         return true;
     }
     uefi::system::with_stdout(|o| {

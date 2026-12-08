@@ -36,7 +36,7 @@ use x86_64::PhysAddr;
 
 use crate::ipc::protocol::{
     ScreenInfo, ENDPOINT_DISPLAY_DEV, SCREEN_CONSOLE, SCREEN_GIVE, SCREEN_HIDDEN, SCREEN_INFO, SCREEN_KICK, SCREEN_MAP, SCREEN_NOW, SCREEN_PANIC, SCREEN_REFRESH_MHZ, SCREEN_SHOWN,
-    SCREEN_ST_COPYING, SCREEN_ST_GEN, SCREEN_ST_STATE, SCREEN_TAKE, SCREEN_WAIT,
+    SCREEN_ST_COPYING, SCREEN_ST_GEN, SCREEN_ST_LOGO, SCREEN_ST_STATE, SCREEN_TAKE, SCREEN_WAIT,
 };
 use crate::memory::vm::{Backing, MappedObject, Mm, PAGE_SIZE};
 use crate::task::wait::WaitQueue;
@@ -129,6 +129,15 @@ fn status_set(i: usize, v: u32) {
     }
 }
 
+// wave15 GQ begin
+/// Status word `i` itself (the status page is kept for good).
+fn status_word(i: usize) -> Option<&'static AtomicU32> {
+    let p = STATUS_VIRT.load(Ordering::Acquire);
+    // SAFETY: as `status_set`
+    (p != 0).then(|| unsafe { &*(p as *const AtomicU32).add(i) })
+}
+// wave15 GQ end
+
 /// Reads status word `i`.
 fn status_get(i: usize) -> u32 {
     let p = STATUS_VIRT.load(Ordering::Acquire);
@@ -156,6 +165,13 @@ fn apply(ev: Event) -> u32 {
     // (a hot key queued before a session ended must not hide the next one)
     if matches!(ev, Event::Give | Event::Gone) {
         REQUEST.store(0, Ordering::Release);
+    }
+    // wave15 GQ: a session's first take while the boot logo shows: the logo stays (its dots
+    // too) until the session's first real picture (`video::splash::hold_for_session`)
+    if st == SCREEN_CONSOLE && ev == Event::Take {
+        if let Some(w) = status_word(SCREEN_ST_LOGO) {
+            crate::video::splash::hold_for_session(w);
+        }
     }
     let release = if policy::needs_release(st, ev) { crate::video::console::release_display().is_some() } else { false };
     let (new, act) = policy::step(st, ev, release);
@@ -193,6 +209,7 @@ fn apply(ev: Event) -> u32 {
         route_input(on);
     }
     if act.reclaim {
+        crate::video::splash::end_hold(); // wave15 GQ: a held logo ends: the console shows
         // wave14 GV: a virtio-gpu shows its VGA side (the console) again once reset
         gpu_to_console();
         igfx_to_console(); // wave14 GI: the firmware's planes (Intel display)
@@ -280,6 +297,14 @@ fn hotkey_switch(to_session: bool) -> bool {
     REQUEST_WQ.wake_all();
     true
 }
+
+// wave15 GQ begin
+/// Esc on a logo held for the session (`video::splash::end`): the console shows as with
+/// Ctrl+Alt+F1.
+fn esc_to_console() {
+    hotkey_switch(false);
+}
+// wave15 GQ end
 
 /// Whether the display service's session is hidden behind the console (Ctrl+Alt+F2 goes
 /// back to it).
@@ -442,6 +467,7 @@ fn map() -> Result<u64, i64> {
     if !SERVICE.swap(true, Ordering::AcqRel) {
         crate::compat::linux::drm::set_screen_hooks(hotkey_switch, session_hidden);
         crate::video::console::set_panic_hook(panic_stop);
+        crate::video::splash::set_console_switch(esc_to_console); // wave15 GQ
     }
     if !SCREEND.swap(true, Ordering::AcqRel) {
         crate::task::spawn("screend", screend_main, crate::task::TaskPriority::High);

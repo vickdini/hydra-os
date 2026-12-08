@@ -309,6 +309,8 @@ fn kernel_faults_halt() {
         let log = stubs::take_log();
         assert!(has(&log, what), "vector {v}: {log:#?}");
         assert!(has(&log, "Register State"));
+        // wave15 GQ: the console shows first (never hidden behind the logo or a desktop)
+        assert!(stubs::take_calls().contains(&"splash::panic_reveal".to_string()), "vector {v}");
         let serial_out = stubs::console::take_serial();
         if matches!(v, 14 | 13 | 6) {
             assert!(serial_out.contains("[!] KERNEL"), "straight to the serial port first: {serial_out}");

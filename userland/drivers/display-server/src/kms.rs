@@ -449,7 +449,21 @@ pub struct Stats {
     pub mode_changes: u64,
     /// 3D command streams submitted.
     pub submits3d: u64,
+    /// wave15 GQ: pictures not drawn because they were all black while the boot logo was held.
+    pub logo_held: u64,
 }
+
+// wave15 GQ begin
+/// [`Kms::logo_gate`]'s answer.
+enum LogoGate {
+    /// Draw nothing (the boot logo stays).
+    Hold,
+    /// The logo has just stopped: draw the whole picture.
+    Full,
+    /// Draw as asked.
+    Go,
+}
+// wave15 GQ end
 
 /// The device's state.
 pub struct Kms {
@@ -737,6 +751,12 @@ impl Kms {
         if !self.shown() || self.dpms != 0 || self.gpu.is_none() {
             return;
         }
+        // wave15 GQ: not over the held boot logo; its end shows the whole picture
+        let d = match self.logo_gate() {
+            LogoGate::Hold => return,
+            LogoGate::Full => (0, 0, self.width, self.height),
+            LogoGate::Go => d,
+        };
         let t0 = self.screen.now_ns();
         if self.screen.begin().is_none() {
             return;
@@ -1206,6 +1226,31 @@ impl Kms {
         self.taken && self.screen.state() == SCREEN_HIDDEN
     }
 
+    // wave15 GQ begin
+    /// The boot logo held on the screen (`SCREEN_ST_LOGO`): `Hold` while the picture is all
+    /// black (nothing is drawn), `Full` for the first other picture (the logo has stopped:
+    /// the whole picture goes out), `Go` otherwise. A picture the GPU drew cannot be looked
+    /// at: it ends the hold.
+    fn logo_gate(&mut self) -> LogoGate {
+        if !self.screen.logo_held() {
+            return LogoGate::Go;
+        }
+        let blank = match self.scanout.as_ref() {
+            Some(f) if !f.gpu_drawn => crate::native::picture_blank(&f.src()),
+            Some(_) => false,
+            None => true,
+        };
+        if blank {
+            self.stats.logo_held += 1;
+            return LogoGate::Hold;
+        }
+        self.screen.logo_release();
+        self.shown.invalidate();
+        self.drawn_cursor = None;
+        LogoGate::Full
+    }
+    // wave15 GQ end
+
     /// Copies rectangle `r` (`x0, y0, x1, y1`) of the picture, then the cursor.
     fn present_rect(&mut self, r: (u32, u32, u32, u32)) {
         if !self.shown() || self.dpms != 0 {
@@ -1224,6 +1269,12 @@ impl Kms {
 
     /// Draws rectangle `r` of the picture, then the cursor's areas; the time it took.
     fn draw_part(&mut self, r: (u32, u32, u32, u32)) -> u64 {
+        // wave15 GQ: not over the held boot logo; its end repaints the whole picture
+        let r = match self.logo_gate() {
+            LogoGate::Hold => return 0,
+            LogoGate::Full => (0, 0, self.width, self.height),
+            LogoGate::Go => r,
+        };
         let t0 = self.screen.now_ns();
         let Some(t) = self.screen.begin() else { return 0 };
         let src = self.scanout.as_ref().map(|f| f.src());
@@ -1328,7 +1379,8 @@ impl Kms {
 
     /// Moves or changes the cursor, repairing only the area it covered.
     fn update_cursor(&mut self) {
-        if !self.shown() || self.dpms != 0 {
+        // (wave15 GQ: not over the held boot logo)
+        if !self.shown() || self.dpms != 0 || self.screen.logo_held() {
             return;
         }
         // wave14 GV: the device's cursor

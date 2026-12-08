@@ -201,6 +201,9 @@ fn a_restart_does_not_wait_for_ever_for_a_pool_commit() {
     // finishes (the pool's disk is gone): the restart goes on after 30 s
     stubs::task::ACTIVE.set(true);
     stubs::task::SPAWNED.with_borrow_mut(|s| s.clear());
+    // wave15 GQ: the boot showed the logo; a desktop session has the screen for two more looks
+    stubs::answer("splash::wanted", 1);
+    stubs::answer("console::released", 2);
     let r = std::panic::catch_unwind(|| power::reboot());
     stubs::task::ACTIVE.set(false);
     assert!(r.is_err());
@@ -208,6 +211,14 @@ fn a_restart_does_not_wait_for_ever_for_a_pool_commit() {
     let calls = stubs::take_calls();
     assert!(calls.contains(&"task::spawn pool-commit".to_string()), "{calls:?}");
     assert_eq!(calls.iter().filter(|c| *c == "task::sleep_ms 100").count(), 300);
+    // wave15 GQ begin: the session gives the screen back first, then the logo with its line,
+    // then the commit, during which Esc is looked for
+    let at = |c: &str| calls.iter().position(|x| x == c).unwrap_or_else(|| panic!("{c}"));
+    assert!(at("drm::request_vt_switch false") < at("splash::shutdown_screen Restarting true"));
+    assert!(at("splash::shutdown_screen Restarting true") < at("task::spawn pool-commit"));
+    assert_eq!(calls.iter().filter(|c| *c == "task::sleep_ms 20").count(), 1, "waited for the console");
+    assert_eq!(calls.iter().filter(|c| *c == "splash::poll").count(), 301);
+    // wave15 GQ end
     assert!(!calls.contains(&"zfs::sync".to_string()), "not made by the caller");
     let log = stubs::take_log();
     assert!(log.iter().any(|l| l.contains("did not finish within 30 s")), "{log:?}");
@@ -218,8 +229,59 @@ fn a_restart_does_not_wait_for_ever_for_a_pool_commit() {
     assert!(r.is_err(), "task::exit");
     let calls = stubs::take_calls();
     assert_eq!((calls.contains(&"zfs::sync".to_string()), calls.contains(&"task::exit".to_string())), (true, true));
+    // wave15 GQ begin (here: the commit task above is started once per boot)
+    // The logo already up (a shutdown during the boot logo): no switch needed
+    stubs::reset();
+    stubs::answer("splash::wanted", 1);
+    stubs::answer("splash::active", 1);
+    stubs::answer("console::released", 5);
+    stubs::task::ACTIVE.set(true);
+    let r = std::panic::catch_unwind(|| power::power_off());
+    let calls = stubs::take_calls();
+    assert!(r.is_err());
+    assert!(calls.contains(&"splash::shutdown_screen Shutting down true".to_string()), "{calls:?}");
+    assert!(!calls.iter().any(|c| c.starts_with("drm::request_vt_switch")));
+    // A boot with messages on screen: the text console as before
+    stubs::reset();
+    stubs::task::ACTIVE.set(true);
+    let r = std::panic::catch_unwind(|| power::power_off());
+    let calls = stubs::take_calls();
+    assert!(r.is_err());
+    assert!(!calls.iter().any(|c| c.starts_with("splash::shutdown_screen") || c.starts_with("drm::request_vt_switch")), "{calls:?}");
+    // Before the scheduler runs (the emergency shell): nothing either
+    stubs::reset();
+    stubs::task::ACTIVE.set(false);
+    stubs::answer("splash::wanted", 1);
+    let r = std::panic::catch_unwind(|| power::power_off());
+    assert!(r.is_err());
+    assert!(!stubs::take_calls().iter().any(|c| c.starts_with("splash::shutdown_screen")));
+    // wave15 GQ end
 }
 // wave7 GB end
+
+// wave15 GQ begin
+#[test]
+fn escape_on_the_logo_goes_no_further() {
+    let _g = serial();
+    release_modifiers();
+    while keyboard::read_key().is_some() {}
+    // No logo: Esc is an ordinary key
+    keyboard::handle_scancode(0x01);
+    keyboard::handle_scancode(0x81);
+    assert_eq!(keyboard::read_key(), ch(''));
+    // The logo shows: Esc only asks for the text
+    stubs::answer("splash::active", 1);
+    keyboard::handle_scancode(0x01);
+    keyboard::handle_scancode(0x81);
+    assert_eq!(keyboard::read_key(), None);
+    assert_eq!(stubs::take_calls().iter().filter(|c| *c == "splash::escape_pressed").count(), 2);
+    // An E0-prefixed 01 is not Esc
+    keyboard::handle_scancode(0xE0);
+    keyboard::handle_scancode(0x01);
+    assert!(!stubs::take_calls().iter().any(|c| c == "splash::escape_pressed"));
+    while keyboard::read_key().is_some() {}
+}
+// wave15 GQ end
 
 // ----------------------------------------------------------------------- keyboard
 

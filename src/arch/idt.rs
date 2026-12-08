@@ -1134,6 +1134,7 @@ fn dispatch_exception(ctx: &mut ExceptionContext) {
                 crate::task::SCHEDULER.is_locked()
             );
             kernel_fault_stack(ctx);
+            crate::video::splash::panic_reveal(); // wave15 GQ: never hidden behind the logo or a desktop
             set_color(Color::LightRed, Color::Black);
             println!("\n============================================================");
             println!(" [!] CPU EXCEPTION: PAGE FAULT (#PF)");
@@ -1172,6 +1173,7 @@ fn dispatch_exception(ctx: &mut ExceptionContext) {
             // (straight to the serial port first, as for #PF)
             emerg!("[!] KERNEL #GP: rip {:#x} err {:#x} rsp {:#x} cpu {} task {} stack top {:#x} (scheduler lock held: {})", ctx.rip, ctx.error_code, ctx.rsp, crate::arch::percpu::cpu(), crate::task::CURRENT_TID.load(Ordering::Relaxed), crate::arch::gdt::privilege_stack(), crate::task::SCHEDULER.is_locked());
             kernel_fault_stack(ctx);
+            crate::video::splash::panic_reveal(); // wave15 GQ: never hidden behind the logo or a desktop
             set_color(Color::LightRed, Color::Black);
             println!("\n============================================================");
             println!(" [!] CPU EXCEPTION: GENERAL PROTECTION FAULT (#GP)");
@@ -1186,6 +1188,7 @@ fn dispatch_exception(ctx: &mut ExceptionContext) {
         }
         8 => {
             // #DF - Double Fault (IST Stack)
+            crate::video::splash::panic_reveal(); // wave15 GQ: never hidden behind the logo or a desktop
             set_color(Color::LightRed, Color::Black);
             println!("\n============================================================");
             println!(" [!] CPU EXCEPTION: DOUBLE FAULT (#DF - RECOVERY STACK)");
@@ -1227,6 +1230,7 @@ fn dispatch_exception(ctx: &mut ExceptionContext) {
 
             emerg!("[!] KERNEL #UD: rip {:#x} rsp {:#x} cpu {} task {} stack top {:#x} (scheduler lock held: {})", ctx.rip, ctx.rsp, crate::arch::percpu::cpu(), crate::task::CURRENT_TID.load(Ordering::Relaxed), crate::arch::gdt::privilege_stack(), crate::task::SCHEDULER.is_locked());
             kernel_fault_stack(ctx);
+            crate::video::splash::panic_reveal(); // wave15 GQ: never hidden behind the logo or a desktop
             set_color(Color::LightRed, Color::Black);
             println!("\n============================================================");
             println!(" [!] CPU EXCEPTION: INVALID OPCODE (#UD)");
@@ -1248,6 +1252,7 @@ fn dispatch_exception(ctx: &mut ExceptionContext) {
                 return;
             }
 
+            crate::video::splash::panic_reveal(); // wave15 GQ: never hidden behind the logo or a desktop
             set_color(Color::LightRed, Color::Black);
             println!("\n============================================================");
             println!(" [!] CPU EXCEPTION: DIVIDE-BY-ZERO (#DE)");
@@ -1394,6 +1399,7 @@ fn dispatch_exception(ctx: &mut ExceptionContext) {
             // Spurious or unhandled interrupt / trap - return cleanly
         }
         unknown => {
+            crate::video::splash::panic_reveal(); // wave15 GQ: never hidden behind the logo or a desktop
             set_color(Color::LightRed, Color::Black);
             println!("\n[!] UNHANDLED CPU EXCEPTION #{}: Error Code={:#x}", unknown, ctx.error_code);
             println!("    RIP={:#x}, CS={:#x}, RSP={:#x}, SS={:#x}", ctx.rip, ctx.cs, ctx.rsp, ctx.ss);

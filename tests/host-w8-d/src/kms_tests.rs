@@ -722,3 +722,41 @@ fn a_copy_stops_when_the_console_shows_and_closing_drops_waiting_flips() {
     assert!(k.next_due(0).is_none(), "no completion for a closed file");
 }
 // wave11 GD end
+
+// wave15 GQ begin
+#[test]
+fn black_pictures_leave_the_held_boot_logo() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (mut k, v, env) = new();
+    v.logo.store(1, SeqCst);
+    // A flip, then its completion at the next blank (held pictures complete as any other:
+    // the compositor must go on drawing)
+    let mut flip_done = |k: &mut Kms, fb: u32, data: u64| {
+        assert_eq!(flip(k, &env, 7, fb, data), 0);
+        let due = k.next_due(v.now.load(SeqCst)).unwrap();
+        v.set_now(due);
+        assert_eq!(k.vblank_tick(due), 1, "flip {data} completed");
+        assert!(k.take_events(7, 64).unwrap().is_ok());
+    };
+    // The compositor's first pictures are black: the screen keeps the logo (0x55 here)
+    let (fb, _h, off) = desktop(&mut k, &env, 0xFF00_0000);
+    assert!(k.shown());
+    assert_eq!(v.pixel(0, 0), 0x5555_5555);
+    flip_done(&mut k, fb, 1);
+    assert_eq!(v.pixel(W / 2, H / 2), 0x5555_5555);
+    assert_eq!(v.logo_releases.load(SeqCst), 0);
+    assert!(k.stats.logo_held >= 2);
+    // The first real picture: the logo is released and the whole picture shows
+    fill(&k, off, (W * H * 4) as u64, 0xFF20_3040);
+    flip_done(&mut k, fb, 2);
+    assert_eq!(v.logo_releases.load(SeqCst), 1);
+    assert_eq!(v.pixel(0, 0), 0xFF20_3040);
+    assert_eq!(v.pixel(W - 1, H - 1), 0xFF20_3040);
+    // Black again later: drawn as any picture
+    fill(&k, off, (W * H * 4) as u64, 0xFF00_0000);
+    flip_done(&mut k, fb, 3);
+    assert_eq!(v.pixel(0, 0) & 0xFF_FFFF, 0);
+    assert_eq!(v.logo_releases.load(SeqCst), 1);
+}
+
+// wave15 GQ end

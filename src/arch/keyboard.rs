@@ -452,6 +452,11 @@ pub fn handle_scancode(scancode: u8) {
     if scancode == 0x1C {
         ENTER_PRESSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
+    // wave15 GQ: Esc while the Hydra logo shows (boot or shutdown) asks for the text console
+    // (`video::splash`'s task switches); the key goes no further
+    if scancode == 0x01 && !after_e0 && crate::video::splash::escape_pressed() {
+        return;
+    }
     if scancode == 0x58 {
         // F12: dump the task list on the serial port (handled by the timer interrupt)
         TASK_DUMP_REQUESTED.store(true, core::sync::atomic::Ordering::Relaxed);

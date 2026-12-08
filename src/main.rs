@@ -568,6 +568,7 @@ fn boot_after_firmware() -> ! {
         console::set_color(Color::LightRed, Color::Black);
         println!("[!] Hardware takeover failed: {}", e);
     }
+    video::splash::start_task(); // wave15 GQ: Esc on the logo, from the keyboard interrupt on
 
     // 10. ZFS file server, on the disk driver
     console::set_color(Color::Yellow, Color::Black);

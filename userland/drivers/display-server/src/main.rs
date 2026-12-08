@@ -144,6 +144,24 @@ impl crate::native::Screen for FbScreen {
     fn now_ns(&self) -> u64 {
         now_ns()
     }
+
+    // wave15 GQ begin
+    fn logo_held(&self) -> bool {
+        status_word(SCREEN_ST_LOGO).load(Ordering::SeqCst) != 0
+    }
+
+    fn logo_release(&mut self) {
+        let w = status_word(SCREEN_ST_LOGO);
+        if w.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return;
+        }
+        let until = now_ns() + 200_000_000;
+        while w.load(Ordering::SeqCst) != 0 && now_ns() < until {
+            core::hint::spin_loop();
+        }
+        w.store(0, Ordering::SeqCst);
+    }
+    // wave15 GQ end
 }
 
 fn now_ns() -> u64 {
