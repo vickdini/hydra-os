@@ -211,6 +211,12 @@ pub mod memory {
 }
 
 pub mod fs {
+    /// wave15 GR: *stub* `/run/hydra/toram` (no copy into RAM)
+    pub mod toram {
+        pub fn run_file() -> Option<alloc::vec::Vec<u8>> {
+            None
+        }
+    }
     /// wave9 GM: *stub* of `src/fs/tmem.rs`
     pub mod tmem {
         include!("../../tmem_stub.rs");
