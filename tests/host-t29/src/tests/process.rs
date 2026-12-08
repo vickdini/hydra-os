@@ -381,6 +381,12 @@ fn reboot_needs_privilege_and_magic() {
     assert_eq!(call(169, [M1, 85072278, 0x89ab_cdef, 0, 0, 0]), 0, "CAD on");
     assert_eq!(call(169, [M1, M2, 0, 0, 0, 0]), 0, "CAD off");
     assert_eq!(call(169, [M1, M2, 5, 0, 0, 0]), EINVAL, "unknown command");
+    // wave15 GQ: Hydra's "a shutdown starts" commands only announce it (the logo with text)
+    fake::take_calls();
+    assert_eq!(call(169, [M1, M2, 0x4859_4400, 0, 0, 0]), 0, "shutting down");
+    assert_eq!(call(169, [M1, M2, 0x4859_4401, 0, 0, 0]), 0, "restarting");
+    let calls: Vec<String> = fake::take_calls().into_iter().filter(|c| c.starts_with("power::")).collect();
+    assert_eq!(calls, ["power::announce(false)", "power::announce(true)"]);
     panics_with("power_off", || {
         call(169, [M1, 369367448, 0x4321_fedc, 0, 0, 0]);
     });

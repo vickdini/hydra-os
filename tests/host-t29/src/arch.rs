@@ -188,6 +188,10 @@ pub mod power {
     pub fn reboot() -> ! {
         panic!("reboot")
     }
+    // wave15 GQ: the shutdown announcement of hydra-logind's reboot(2) command
+    pub fn announce(restart: bool) {
+        crate::fake::rec(alloc::format!("power::announce({})", restart));
+    }
 }
 
 /// The kernel's segment code: descriptors are pure, CPU loads go to the stubs below.
