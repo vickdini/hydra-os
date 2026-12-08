@@ -478,7 +478,7 @@ pub fn syscall(frame: &mut SyscallFrame, fpu: *mut FpuState, t: &'static Table) 
         }
         R_SERVER | R_MACH => Ret::of(ENOSYS),
         _ => {
-            if mac { macos::note_missing(nr.min(TABLE_LEN as u64 - 1), None) } else { note_missing(nr, None) } // wave15 GM
+            if mac { macos::note_missing(nr, (nr >= TABLE_LEN as u64).then_some(frame.rax)) } else { note_missing(nr, None) } // wave15 GM
             // Unknown: ENOSYS, and the personality's signal (FreeBSD's nosys sends SIGSYS)
             if t.nosys_signal != 0 {
                 let (tid, pid) = crate::compat::linux::proc::current_ids();

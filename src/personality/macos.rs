@@ -131,10 +131,20 @@ pub fn local_call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> super::Ret {
 
 /// macOS calls already reported missing (one log line each).
 static MISSING: spin::Mutex<[u64; TABLE_LEN / 64]> = spin::Mutex::new([0; TABLE_LEN / 64]);
+static MISSING_BAD_CLASS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 
 /// Logs, once per table index, that macOS call `idx` is not implemented yet.
 pub fn note_missing(idx: u64, detail: Option<u64>) {
-    let i = (idx as usize).min(TABLE_LEN - 1);
+    // No class or number macOS has (e.g. a Linux system call number from a Linux-built stub)
+    if idx >= TABLE_LEN as u64 {
+        if !MISSING_BAD_CLASS.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            let prog = crate::task::with_current_task_mut(|t| alloc::string::String::from(t.exe_path())).unwrap_or_default();
+            crate::kprintln!("[persona] macOS {}: rax {:#x} is no macOS call class or number: ENOSYS, SIGSYS (logged once)", prog, detail.unwrap_or(0));
+        }
+        return;
+    }
+    let i = idx as usize;
     {
         let mut ms = MISSING.lock();
         if ms[i / 64] & (1 << (i % 64)) != 0 {

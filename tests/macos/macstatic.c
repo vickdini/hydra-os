@@ -85,8 +85,10 @@ static void __attribute__((noreturn)) tramp(void (*catcher)(int, void *, void *)
 static char buf[8192];
 static u64 tls[4] = { 0, 0x5A5A1234, 0, 0 };
 
-void start(void) __asm__("start");
-void __attribute__((noreturn)) start(void)
+/* The entry: the kernel starts the thread with rsp at argc, 16-byte aligned (XNU's
+ * LC_UNIXTHREAD layout); a C function expects rsp = 8 mod 16, as after a call. */
+__asm__(".globl start\nstart:\n\tmov %rsp, %rdi\n\tand $-16, %rsp\n\tcall _cstart\n\thlt\n");
+void __attribute__((noreturn, used)) cstart(void)
 {
     struct res r;
     long pid = S0(BSD(20)).val;
