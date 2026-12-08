@@ -236,6 +236,11 @@ impl Env for CxEnv<'_> {
         self.cx.has_cap(21) // CAP_SYS_ADMIN
     }
 
+    // wave14 GR: syncobj waits' absolute timeouts
+    fn now_ns(&self) -> u64 {
+        now_ns()
+    }
+
     fn dmabuf_slot(&self, fd: u32) -> Result<u32, i64> {
         let r = sys::lx_obj(LX_OBJ_FD, self.cx.id, fd as u64, 0).map_err(|e| if e == EINVAL { EINVAL } else { EBADF })?;
         if (r >> 32) as u32 & 0x3FFF_FFFF != LX_OBJ_KIND_DMABUF {
@@ -287,6 +292,11 @@ fn main(args: &[&str]) {
         println!("[display] virtio-gpu: {} modes (preferred {}x{}), EDID {} bytes", modes.len(), modes[0].0, modes[0].1, edid.len());
         kms.set_gpu(Box::new(dev), modes, edid);
         GPU.store(true, Ordering::Release);
+        // wave14 GR: the Intel render engine: the render node speaks i915 (Mesa's crocus)
+        if let Some((dev, id, rev)) = gpu::i915() {
+            kms.set_i915(Box::new(dev), id, rev);
+            println!("[display] i915: render engine of {:04x} rev {:#x}: /dev/dri/renderD128", id, rev);
+        }
         // 3D: the render node (Mesa's virgl)
         if capsets > 0 {
             kms.set_virgl(capsets);
@@ -366,6 +376,14 @@ fn report(last: kms::Stats) -> kms::Stats {
         println!("[display] 60s gpu flush: {} pictures, avg {} us", fnum, fns / fnum / 1000);
     }
     // wave14 GI end
+    // wave14 GR begin: the Intel render node (totals since start)
+    for line in KMS.lock().as_mut().map(|k| k.i915_notes()).unwrap_or_default() {
+        println!("{}", line);
+    }
+    if let Some(i) = KMS.lock().as_ref().filter(|k| k.i915()).map(|k| k.i915_stats()) {
+        println!("[display] i915 totals: batches {}, relocations {}, binds {}, waits {}, errors {}, scanout buffers {}, flips that waited for the GPU {}", i.execs, i.relocs, i.binds, i.waits, i.errors, i.scanouts, i.flip_waits);
+    }
+    // wave14 GR end
     if let Some(k) = KMS.lock().as_mut() {
         k.stats.copy_max_ns = 0;
         k.stats.cursor_max_ns = 0;
@@ -401,11 +419,12 @@ extern "C" fn screen_thread(_arg: u64) -> ! {
     loop {
         // wave11 GD: while a flip's copy goes on, no wait (a deadline in the past only
         // reads the state): one band per round, the lock free in between
-        let (due, copying) = match KMS.lock().as_ref() {
-            Some(k) => (k.next_due(now_ns()), k.copy_pending()),
-            None => (None, false),
+        // (wave14 GR: a flip waiting for the render engine looks again in a quarter ms)
+        let (due, copying, soon) = match KMS.lock().as_ref() {
+            Some(k) => (k.next_due(now_ns()), k.copy_pending(), k.copy_deadline(now_ns())),
+            None => (None, false, 1),
         };
-        let r = sys::screen(SCREEN_WAIT, gen, if copying { 1 } else { due.unwrap_or(0) });
+        let r = sys::screen(SCREEN_WAIT, gen, if copying { soon } else { due.unwrap_or(0) });
         if r < 0 {
             sys::sleep_ms(10);
             continue;
@@ -540,7 +559,7 @@ fn serve(c: &LxCall, page: *mut u8) -> Answer {
 /// render node, when the GPU renders 3D).
 fn open_file(cx: &Cx) -> i64 {
     let minor = (cx.c.dev & 0xFF) | ((cx.c.dev >> 12) & 0xFFF00);
-    let render = minor == 128 && KMS.lock().as_ref().is_some_and(|k| k.virgl());
+    let render = minor == 128 && KMS.lock().as_ref().is_some_and(|k| k.virgl() || k.i915()); // wave14 GR: or i915
     if minor != 0 && !render {
         return ENXIO;
     }

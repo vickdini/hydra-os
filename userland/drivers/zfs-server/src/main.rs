@@ -80,6 +80,8 @@ pub mod arch {
 }
 
 /// Calls to the disk driver, as the kernel's `ipc` module made them.
+mod rawblock; // wave14 GR
+
 pub mod ipc {
     pub use hydra_rt::protocol;
 
@@ -145,6 +147,11 @@ pub mod ipc {
         pub fn use_disk(endpoint: u32, number: u64) {
             DISK_ENDPOINT.store(endpoint, Ordering::Release);
             DISK_NUMBER.store(number, Ordering::Release);
+        }
+
+        /// wave14 GR: the endpoint of the disk this server uses (its window attached).
+        pub fn disk_endpoint() -> Option<u32> {
+            (BLOCK_WINDOW.load(Ordering::Acquire) != 0).then(|| DISK_ENDPOINT.load(Ordering::Acquire))
         }
 
         /// Forgets the disk driver: the pool goes to a RAM disk.
@@ -307,6 +314,16 @@ fn main(args: &[&str]) {
         // wave7 G7-1 begin: vfs-server's requests are in its own window (attached here
         // the first time), the kernel's in this server's
         let vfs = msg.args[1] == FS_CLIENT_VFS;
+        // wave14 GR: a disk request of the kernel's (never vfs-server's). The IPC layer does
+        // not tell this server who sent a request, so "the kernel" is args[1] alone: only the
+        // kernel and vfs-server may call this endpoint, and vfs-server could pose as the
+        // kernel. Its data would still be what the kernel left in this server's window
+        // (vfs-server writes only its own), and the pool view (unit 0) is refused: a trusted
+        // service misbehaving, not a program's reach.
+        if msg.label as u32 == FS_RAW_BLOCK {
+            let status = if vfs { -1 } else { raw_block(srv.window(), msg.args) };
+            return Message::new(FS_REPLY as u64, [status as u64, 0, 0, 0]);
+        }
         // SAFETY (vfs_window): used only within this request, while vfs-server waits for it
         let (window, base, data_end, events_end): (&mut [u8], usize, usize, usize) = if vfs {
             match unsafe { vfs_window() } {
@@ -434,6 +451,22 @@ unsafe fn vfs_window<'a>() -> Option<&'a mut [u8]> {
     Some(core::slice::from_raw_parts_mut((a as usize + FS_VFS_OFF) as *mut u8, FS_VFS_END - FS_VFS_OFF))
 }
 // wave7 G7-1 end
+
+// wave14 GR begin
+/// [`FS_RAW_BLOCK`]: the kernel's disk request, made through the disk driver's window
+/// between this server's own (see `rawblock.rs`).
+fn raw_block(kwin: &mut [u8], a: [u64; 4]) -> i64 {
+    let disk = ipc::service::disk_endpoint();
+    let dw = ipc::service::window(ipc::protocol::ENDPOINT_BLOCK_DEV);
+    rawblock::serve(kwin, a, disk, dw, ipc::protocol::MSG_BLOCK_READ, ipc::protocol::MSG_BLOCK_WRITE, |ep, label, args| {
+        match sys::svc_call(ep, hydra_rt::Message::new(label as u64, args), 6000) {
+            Ok(r) if r.label == ipc::protocol::MSG_BLOCK_REPLY as u64 => Ok(r.args[0] as i64),
+            Ok(_) => Err(rawblock::EIO),
+            Err(e) => Err(e),
+        }
+    })
+}
+// wave14 GR end
 
 /// Attaches the disk driver's window and imports the pool.
 ///

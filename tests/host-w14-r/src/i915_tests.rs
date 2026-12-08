@@ -1,0 +1,735 @@
+//! End to end: display-server's i915 render node (`kms.rs` + `i915.rs`) on the driver's
+//! render engine (`engine.rs`) on the model GPU. The calls crocus makes, in its order:
+//! VERSION, GETPARAM, QUERY, GEM_CREATE, CONTEXT_CREATE, MMAP_OFFSET, SYNCOBJ_CREATE,
+//! EXECBUFFER2 with relocations and a fence array, SYNCOBJ_WAIT, BUSY, WAIT,
+//! GET_RESET_STATS; a refused batch; a hang; closing the file.
+
+use std::cell::Cell;
+use std::sync::{Arc, Mutex};
+
+use crate::engine::{Engine, Plat};
+use crate::gtt::Space;
+use crate::kms::i915::I915Hw;
+use crate::kms::*;
+use crate::model::Gpu;
+use crate::render::*;
+
+struct Shared {
+    e: Engine,
+    g: Gpu,
+    /// The driver's run (a restart: a new engine, a new number); `down`: no driver answers.
+    inst: u64,
+    down: bool,
+    /// Waits give up at once (a hang the driver has not reset within the caller's wait).
+    slow_reset: bool,
+}
+
+struct ModelHw(Arc<Mutex<Shared>>);
+
+fn err(e: crate::engine::Err) -> i64 {
+    match e {
+        crate::engine::Err::Banned => -5,
+        crate::engine::Err::Refused(_) => -13,
+        crate::engine::Err::Timeout => -62,
+        crate::engine::Err::NotFound => -2,
+        _ => -22,
+    }
+}
+
+impl I915Hw for ModelHw {
+    fn instance(&self) -> u64 {
+        self.0.lock().unwrap().inst
+    }
+    fn vm_new(&mut self) -> Result<u32, i64> {
+        let s = &mut *self.0.lock().unwrap();
+        if s.down {
+            return Err(-19);
+        }
+        s.e.vm_new(&mut s.g).map_err(err)
+    }
+    fn vm_free(&mut self, vm: u32) -> Result<(), i64> {
+        let s = &mut *self.0.lock().unwrap();
+        s.e.vm_free(&mut s.g, vm).map_err(err)
+    }
+    fn ctx_new(&mut self, vm: u32) -> Result<u32, i64> {
+        let s = &mut *self.0.lock().unwrap();
+        if s.down {
+            return Err(-19);
+        }
+        s.e.ctx_new(&mut s.g, vm).map_err(err)
+    }
+    fn ctx_free(&mut self, ctx: u32) -> Result<(), i64> {
+        let s = &mut *self.0.lock().unwrap();
+        s.e.ctx_free(&mut s.g, ctx).map_err(err)
+    }
+    fn ctx_resets(&mut self, ctx: u32) -> Result<(u32, u32), i64> {
+        self.0.lock().unwrap().e.ctx_resets(ctx).ok_or(-2)
+    }
+    fn map(&mut self, vm: u32, va: u64, dev: u64, len: u64, cached: bool) -> Result<(), i64> {
+        let s = &mut *self.0.lock().unwrap();
+        s.e.map(&mut s.g, vm, va, dev, len, cached).map_err(err)
+    }
+    fn unmap(&mut self, vm: u32, va: u64) -> Result<(), i64> {
+        let s = &mut *self.0.lock().unwrap();
+        s.e.unmap(&mut s.g, vm, va).map_err(err)
+    }
+    fn exec(&mut self, ctx: u32, batch: &[u32]) -> Result<u32, i64> {
+        // as the driver: a checked shadow in the global GTT, started with privileges
+        let s = &mut *self.0.lock().unwrap();
+        if s.down {
+            return Err(-19);
+        }
+        s.e.ctx_vm(ctx).ok_or(-2)?;
+        let (_, g, _) = s.e.shadow_batch(&mut s.g, batch).map_err(err)?;
+        s.e.submit_checked(&mut s.g, ctx, g).map_err(err)
+    }
+    fn completed(&self) -> u32 {
+        let s = &mut *self.0.lock().unwrap();
+        s.e.completed(&mut s.g)
+    }
+    fn wait(&mut self, seqno: u32, ms: u64) -> Result<(), i64> {
+        let s = &mut *self.0.lock().unwrap();
+        if s.slow_reset {
+            return Err(-62);
+        }
+        s.e.wait(&mut s.g, seqno, ms).map_err(err)
+    }
+    fn timestamp(&mut self) -> Result<u64, i64> {
+        Ok(12345)
+    }
+}
+
+/// Buffers in host memory, registered with the model at their device addresses.
+struct Mem {
+    data: Box<[u8]>,
+    dev: u64,
+}
+unsafe impl Send for Mem {}
+unsafe impl Sync for Mem {}
+impl BoMem for Mem {
+    fn ptr(&self) -> *mut u8 {
+        self.data.as_ptr() as *mut u8
+    }
+    fn handle(&self) -> u32 {
+        1
+    }
+    fn dev_addr(&self) -> Option<u64> {
+        Some(self.dev)
+    }
+}
+
+struct TEnv {
+    hw: Arc<Mutex<Shared>>,
+    n: Cell<u64>,
+}
+
+impl Env for TEnv {
+    fn copy_in(&self, ptr: u64, len: usize) -> Result<Vec<u8>, i64> {
+        Ok(unsafe { core::slice::from_raw_parts(ptr as *const u8, len) }.to_vec())
+    }
+    fn copy_out(&self, ptr: u64, data: &[u8]) -> Result<(), i64> {
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len()) };
+        Ok(())
+    }
+    fn new_mem(&self, size: u64) -> Result<Box<dyn BoMem>, i64> {
+        let i = self.n.get();
+        self.n.set(i + 1);
+        let m = Mem { data: vec![0u8; size as usize].into_boxed_slice(), dev: 0x40_0000_0000 + (i << 24) };
+        self.hw.lock().unwrap().g.ext.push((m.dev, m.data.as_ptr() as *mut u8, size));
+        Ok(Box::new(m))
+    }
+    fn install_dmabuf(&self, _flags: u32, _size: u64) -> Result<(i64, u32), i64> {
+        Err(-95)
+    }
+    fn dmabuf_slot(&self, _fd: u32) -> Result<u32, i64> {
+        Err(-9)
+    }
+    fn privileged(&self) -> bool {
+        false
+    }
+    fn now_ns(&self) -> u64 {
+        1_000_000_000
+    }
+}
+
+fn ioc(size: usize, nr: u64) -> u64 {
+    3 << 30 | (size as u64) << 16 | 0x64 << 8 | nr
+}
+
+fn setup() -> (Kms, TEnv, Arc<Mutex<Shared>>) {
+    let mut g = Gpu::new();
+    let e = Engine::new(&mut g, Space::new(512 << 20, 640 << 20)).unwrap();
+    let hw = Arc::new(Mutex::new(Shared { e, g, inst: 1, down: false, slow_reset: false }));
+    let (screen, _view) = crate::fakes::FakeScreen::new(64, 32, false);
+    let mut k = Kms::new(screen, String::from("0000:00:02.0"), 60_000);
+    k.set_i915(Box::new(ModelHw(hw.clone())), 0x0A26, 9);
+    k.open_render(7);
+    (k, TEnv { hw: hw.clone(), n: Cell::new(0) }, hw)
+}
+
+fn call(k: &mut Kms, env: &TEnv, nr: u64, b: &mut [u8]) -> i64 {
+    k.ioctl(env, 7, ioc(b.len(), nr), b.as_mut_ptr() as u64)
+}
+
+fn p32(b: &mut [u8], o: usize, v: u32) {
+    b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn p64(b: &mut [u8], o: usize, v: u64) {
+    b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+}
+fn g32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+fn g64(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+fn create(k: &mut Kms, env: &TEnv, size: u64) -> u32 {
+    let mut b = [0u8; 16];
+    p64(&mut b, 0, size);
+    assert_eq!(call(k, env, 0x5b, &mut b), 0);
+    g32(&b, 8)
+}
+
+fn ptr(k: &Kms, h: u32) -> *mut u8 {
+    k.files.get(&7).unwrap().handles.get(&h).unwrap().mem.ptr()
+}
+
+fn put_dwords(p: *mut u8, d: &[u32]) {
+    for (i, v) in d.iter().enumerate() {
+        unsafe { core::ptr::write_unaligned(p.add(i * 4) as *mut u32, *v) };
+    }
+}
+
+/// EXECBUFFER2 of `objs` (handle, relocations), batch first, handle LUT, with a fence array.
+fn exec(k: &mut Kms, env: &TEnv, ctx: u32, objs: &[(u32, Vec<[u8; 32]>)], fences: &[(u32, u32)], len: u32) -> (i64, Vec<u8>) {
+    exec_on(k, env, 7, ctx, objs, fences, len)
+}
+
+/// [`exec`] on file `file`.
+fn exec_on(k: &mut Kms, env: &TEnv, file: u32, ctx: u32, objs: &[(u32, Vec<[u8; 32]>)], fences: &[(u32, u32)], len: u32) -> (i64, Vec<u8>) {
+    let mut o = vec![0u8; objs.len() * 56];
+    let relocs: Vec<Vec<u8>> = objs.iter().map(|(_, r)| r.concat()).collect();
+    for (i, (h, r)) in objs.iter().enumerate() {
+        p32(&mut o, i * 56, *h);
+        p32(&mut o, i * 56 + 4, r.len() as u32);
+        p64(&mut o, i * 56 + 8, relocs[i].as_ptr() as u64);
+    }
+    let mut f = vec![0u8; fences.len() * 8];
+    for (i, (h, fl)) in fences.iter().enumerate() {
+        p32(&mut f, i * 8, *h);
+        p32(&mut f, i * 8 + 4, *fl);
+    }
+    let mut b = [0u8; 64];
+    p64(&mut b, 0, o.as_ptr() as u64);
+    p32(&mut b, 8, objs.len() as u32);
+    p32(&mut b, 16, len);
+    p32(&mut b, 28, fences.len() as u32);
+    p64(&mut b, 32, f.as_ptr() as u64);
+    p64(&mut b, 40, 1 | 1 << 11 | 1 << 12 | 1 << 18 | if fences.is_empty() { 0 } else { 1 << 19 });
+    p64(&mut b, 48, ctx as u64);
+    let r = k.ioctl(env, file, ioc(b.len(), 0x69), b.as_mut_ptr() as u64);
+    (r, o)
+}
+
+fn reloc(target: u32, delta: u32, offset: u64, presumed: u64) -> [u8; 32] {
+    let mut r = [0u8; 32];
+    p32(&mut r, 0, target);
+    p32(&mut r, 4, delta);
+    p64(&mut r, 8, offset);
+    p64(&mut r, 16, presumed);
+    r
+}
+
+#[test]
+fn crocus_like_session() {
+    let (mut k, env, hw) = setup();
+    // VERSION: i915
+    let mut name = [0u8; 16];
+    let mut v = [0u8; 64];
+    p64(&mut v, 16, name.len() as u64);
+    p64(&mut v, 24, name.as_mut_ptr() as u64);
+    assert_eq!(call(&mut k, &env, 0x00, &mut v), 0);
+    assert_eq!(&name[..4], b"i915");
+    // GETPARAM: chipset, timestamp frequency, mmap version; an unknown one
+    for (param, want) in [(4u32, 0x0A26i32), (32, 9), (51, 12_500_000), (40, 4)] {
+        let mut out = 0i32;
+        let mut b = [0u8; 16];
+        p32(&mut b, 0, param);
+        p64(&mut b, 8, &mut out as *mut i32 as u64);
+        assert_eq!(call(&mut k, &env, 0x46, &mut b), 0);
+        assert_eq!(out, want);
+    }
+    let mut b = [0u8; 16];
+    p32(&mut b, 0, 46);
+    assert_eq!(call(&mut k, &env, 0x46, &mut b), -22);
+    // QUERY: the item says "not supported"
+    let mut item = [0u8; 24];
+    p64(&mut item, 0, 1);
+    let mut q = [0u8; 16];
+    p32(&mut q, 0, 1);
+    p64(&mut q, 8, item.as_mut_ptr() as u64);
+    assert_eq!(call(&mut k, &env, 0x79, &mut q), 0);
+    assert_eq!(g32(&item, 8) as i32, -22);
+    // buffers, a context, a syncobj
+    let batch = create(&mut k, &env, 4096);
+    let data = create(&mut k, &env, 8192);
+    let mut c = [0u8; 8];
+    assert_eq!(call(&mut k, &env, 0x6d, &mut c), 0);
+    let ctx = g32(&c, 0);
+    assert_eq!(ctx, 1);
+    let mut m = [0u8; 32];
+    p32(&mut m, 0, data);
+    assert_eq!(call(&mut k, &env, 0x64, &mut m), 0);
+    assert!(g64(&m, 8) % 4096 == 0);
+    let mut sy = [0u8; 8];
+    assert_eq!(k.ioctl(&env, 7, ioc(8, 0xBF), sy.as_mut_ptr() as u64), 0);
+    let sync = g32(&sy, 0);
+    // a batch that stores through a relocated address
+    put_dwords(ptr(&k, batch), &[MI_STORE_DWORD_IMM, 0, 0, 0xABCD, MI_BATCH_BUFFER_END, 0]);
+    let (r, objs) = exec(&mut k, &env, ctx, &[(batch, vec![reloc(1, 0x10, 8, 0)]), (data, vec![])], &[(sync, 2)], 24);
+    assert_eq!(r, 0);
+    let data_va = g64(&objs, 56 + 24);
+    assert!(data_va >= 1 << 20 && data_va % 4096 == 0);
+    // the fence, then the data
+    let mut handles = [sync];
+    let mut w = [0u8; 40];
+    p64(&mut w, 0, handles.as_mut_ptr() as u64);
+    p64(&mut w, 8, i64::MAX as u64);
+    p32(&mut w, 16, 1);
+    p32(&mut w, 20, 1);
+    assert_eq!(k.ioctl(&env, 7, ioc(40, 0xC3), w.as_mut_ptr() as u64), 0);
+    assert_eq!(unsafe { core::ptr::read_unaligned(ptr(&k, data).add(0x10) as *const u32) }, 0xABCD);
+    // BUSY and WAIT: idle
+    let mut bz = [0u8; 8];
+    p32(&mut bz, 0, data);
+    assert_eq!(call(&mut k, &env, 0x57, &mut bz), 0);
+    assert_eq!(g32(&bz, 4), 0);
+    let mut wt = [0u8; 16];
+    p32(&mut wt, 0, data);
+    p64(&mut wt, 8, 0);
+    assert_eq!(call(&mut k, &env, 0x6c, &mut wt), 0);
+    // again with the right guess: no relocation written
+    let relocs = k.i915_stats().relocs;
+    put_dwords(ptr(&k, batch), &[MI_STORE_DWORD_IMM, 0, data_va as u32 + 0x20, 0x1234, MI_BATCH_BUFFER_END, 0]);
+    let (r, _) = exec(&mut k, &env, ctx, &[(batch, vec![reloc(1, 0x20, 8, data_va)]), (data, vec![])], &[], 24);
+    assert_eq!(r, 0);
+    assert_eq!(k.i915_stats().relocs, relocs);
+    assert_eq!(unsafe { core::ptr::read_unaligned(ptr(&k, data).add(0x20) as *const u32) }, 0x1234);
+    // a refused batch: -EACCES, nothing runs
+    put_dwords(ptr(&k, batch), &[MI_STORE_DWORD_IMM | MI_GLOBAL_GTT, 0, 0x1000, 1, MI_BATCH_BUFFER_END, 0]);
+    let (r, _) = exec(&mut k, &env, ctx, &[(batch, vec![])], &[], 24);
+    assert_eq!(r, -13);
+    // reset stats: nothing so far
+    let mut rs = [0u8; 24];
+    p32(&mut rs, 0, ctx);
+    assert_eq!(call(&mut k, &env, 0x72, &mut rs), 0);
+    assert_eq!((g32(&rs, 12), g32(&rs, 16)), (0, 0));
+    // a jump to another batch is refused too (crocus never chains)
+    let lp = create(&mut k, &env, 4096);
+    put_dwords(ptr(&k, lp), &[MI_BB_START | BB_PPGTT_HSW | BB_NON_SECURE_HSW, 0, MI_BATCH_BUFFER_END, 0]);
+    let (r, _) = exec(&mut k, &env, ctx, &[(lp, vec![])], &[], 16);
+    assert_eq!(r, -13);
+    // GEM_CLOSE of the data buffer unbinds it (its address is free again)
+    let binds = k.i915_stats().binds;
+    let mut gc = [0u8; 8];
+    p32(&mut gc, 0, data);
+    assert_eq!(call(&mut k, &env, 0x09, &mut gc), 0);
+    let d2 = create(&mut k, &env, 8192);
+    put_dwords(ptr(&k, batch), &[MI_STORE_DWORD_IMM, 0, 0, 7, MI_BATCH_BUFFER_END, 0]);
+    let (r, objs) = exec(&mut k, &env, ctx, &[(batch, vec![reloc(1, 0, 8, 0)]), (d2, vec![])], &[], 24);
+    assert_eq!(r, 0);
+    assert_eq!(g64(&objs, 56 + 24), data_va, "the freed address is used again");
+    assert_eq!(k.i915_stats().binds, binds + 1);
+    // CONTEXT_DESTROY, then closing the file frees the space
+    let mut cd = [0u8; 8];
+    p32(&mut cd, 0, ctx);
+    assert_eq!(call(&mut k, &env, 0x6e, &mut cd), 0);
+    assert_eq!(call(&mut k, &env, 0x6e, &mut cd), -2);
+    k.close(7);
+    assert!(hw.lock().unwrap().g.bad_commands.is_empty());
+}
+
+#[test]
+fn a_hang_through_the_render_node() {
+    let (mut k, env, hw) = setup();
+    let batch = create(&mut k, &env, 4096);
+    let mut c = [0u8; 8];
+    assert_eq!(call(&mut k, &env, 0x6d, &mut c), 0);
+    let ctx = g32(&c, 0);
+    put_dwords(ptr(&k, batch), &[MI_BATCH_BUFFER_END, 0]);
+    let (r, _) = exec(&mut k, &env, ctx, &[(batch, vec![])], &[], 8);
+    assert_eq!(r, 0);
+    // hang the engine as a hardware fault would: the ring stops with work queued (the
+    // checker refuses the loops a program could write)
+    {
+        let s = &mut *hw.lock().unwrap();
+        s.g.w32(RCS_BASE + RING_MI_MODE, masked_on(MI_MODE_STOP_RING));
+    }
+    let (r, _) = exec(&mut k, &env, ctx, &[(batch, vec![])], &[], 8);
+    assert_eq!(r, 0);
+    let mut wt = [0u8; 16];
+    p32(&mut wt, 0, batch);
+    p64(&mut wt, 8, u64::MAX); // forever
+    assert_eq!(call(&mut k, &env, 0x6c, &mut wt), 0, "the reset ends the wait");
+    let mut rs = [0u8; 24];
+    p32(&mut rs, 0, ctx);
+    assert_eq!(call(&mut k, &env, 0x72, &mut rs), 0);
+    assert_eq!(g32(&rs, 12), 1, "batch_active: the context's batch was running");
+    let (r, _) = exec(&mut k, &env, ctx, &[(batch, vec![])], &[], 8);
+    assert_eq!(r, -5, "banned");
+    // a new context works
+    let mut c2 = [0u8; 8];
+    assert_eq!(call(&mut k, &env, 0x6d, &mut c2), 0);
+    let (r, _) = exec(&mut k, &env, g32(&c2, 0), &[(batch, vec![])], &[], 8);
+    assert_eq!(r, 0);
+}
+
+#[test]
+fn bad_calls_are_refused() {
+    let (mut k, env, _hw) = setup();
+    let batch = create(&mut k, &env, 4096);
+    // unknown handle, unknown context, the blitter ring, out fences, a batch past the end
+    let (r, _) = exec(&mut k, &env, 0, &[(999, vec![])], &[], 8);
+    assert_eq!(r, -2);
+    let (r, _) = exec(&mut k, &env, 42, &[(batch, vec![])], &[], 8);
+    assert_eq!(r, -2);
+    let (r, _) = exec(&mut k, &env, 0, &[(batch, vec![])], &[], 8192);
+    assert_eq!(r, -22);
+    // a relocation outside the buffer
+    put_dwords(ptr(&k, batch), &[MI_BATCH_BUFFER_END, 0]);
+    let (r, _) = exec(&mut k, &env, 0, &[(batch, vec![reloc(0, 0, 4096, 0)])], &[], 8);
+    assert_eq!(r, -22);
+    // REG_READ only the timestamp
+    let mut rr = [0u8; 16];
+    p64(&mut rr, 0, 0x2358 | 1);
+    assert_eq!(call(&mut k, &env, 0x71, &mut rr), 0);
+    assert_eq!(g64(&rr, 8), 12345);
+    p64(&mut rr, 0, 0x2034);
+    assert_eq!(call(&mut k, &env, 0x71, &mut rr), -22);
+    // syncobj wait on one never submitted
+    let mut sy = [0u8; 8];
+    assert_eq!(k.ioctl(&env, 7, ioc(8, 0xBF), sy.as_mut_ptr() as u64), 0);
+    let mut hs = [g32(&sy, 0)];
+    let mut w = [0u8; 40];
+    p64(&mut w, 0, hs.as_mut_ptr() as u64);
+    p32(&mut w, 16, 1);
+    assert_eq!(k.ioctl(&env, 7, ioc(40, 0xC3), w.as_mut_ptr() as u64), -22);
+    // the default context (0) is made on first use
+    let (r, _) = exec(&mut k, &env, 0, &[(batch, vec![])], &[], 8);
+    assert_eq!(r, 0);
+    // step 4: the card node speaks i915 too (KWin's GBM and EGL on crocus), but GETFB2
+    // (0xCE) stays KMS's there
+    k.open(8);
+    let mut b = [0u8; 16];
+    p64(&mut b, 0, 4096);
+    assert_eq!(k.ioctl(&env, 8, ioc(16, 0x5b), b.as_mut_ptr() as u64), 0);
+    let mut f2 = [0u8; 104];
+    assert_eq!(k.ioctl(&env, 8, ioc(104, 0xCE), f2.as_mut_ptr() as u64), -2, "GETFB2 of no framebuffer: ENOENT, not a syncobj call");
+}
+
+// ---------------------------------------------------------------- step 4: KWin on crocus
+
+#[derive(Debug, Clone, PartialEq)]
+enum Shown {
+    Create { res: u32, format: u32 },
+    Present { res: u32 },
+}
+
+/// The Intel display as display-server sees it (`GPU_F_CPU_FLUSH`), recording its calls.
+struct RecGpu(Arc<Mutex<Vec<Shown>>>);
+
+impl crate::kms::Gpu for RecGpu {
+    fn create(&mut self, res: u32, _w: u32, _h: u32, format: u32, _addr: u64) -> Result<(), i64> {
+        self.0.lock().unwrap().push(Shown::Create { res, format });
+        Ok(())
+    }
+    fn destroy(&mut self, _res: u32) -> Result<(), i64> {
+        Ok(())
+    }
+    fn present(&mut self, res: u32, _xy: (u32, u32), _wh: (u32, u32), _d: (u32, u32, u32, u32)) -> Result<(), i64> {
+        self.0.lock().unwrap().push(Shown::Present { res });
+        Ok(())
+    }
+    fn cursor(&mut self, _res: u32, _x: i32, _y: i32, _hot: (u32, u32), _changed: bool) -> Result<(), i64> {
+        Ok(())
+    }
+    fn gen(&self) -> u64 {
+        0
+    }
+    fn cpu_flush(&self) -> bool {
+        true
+    }
+}
+
+/// The raw PPGTT entry of `va` in the space the engine ran last.
+fn pte_of(hw: &Arc<Mutex<Shared>>, va: u64) -> u32 {
+    let s = hw.lock().unwrap();
+    let first = (s.g.regs.get(&(RCS_BASE + RING_PP_DIR_BASE)).copied().unwrap_or(0) >> 16) * 64 / 4;
+    let pde = s.g.regs.get(&(crate::engine::GTT_REGS + (first + (va as u32 >> 22)) * 4)).copied().unwrap_or(0);
+    let pt = pde_addr(pde).unwrap();
+    s.g.rd(pt + ((va >> 12) & 0x3FF) * 4)
+}
+
+#[test]
+fn kwin_shows_a_buffer_crocus_drew() {
+    let (mut k, env, hw) = setup();
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    k.set_gpu(Box::new(RecGpu(shown.clone())), vec![(64, 32)], Vec::new());
+    // KWin opens the card node (master): it speaks i915
+    k.open(8);
+    let mut name = [0u8; 16];
+    let mut v = [0u8; 64];
+    p64(&mut v, 16, name.len() as u64);
+    p64(&mut v, 24, name.as_mut_ptr() as u64);
+    assert_eq!(k.ioctl(&env, 8, ioc(64, 0x00), v.as_mut_ptr() as u64), 0);
+    assert_eq!(&name[..4], b"i915");
+    // GBM's scanout buffer: GEM_CREATE + SET_TILING X (128 x 32 pixels, pitch 512)
+    let mut c = [0u8; 16];
+    p64(&mut c, 0, 512 * 32);
+    assert_eq!(k.ioctl(&env, 8, ioc(16, 0x5b), c.as_mut_ptr() as u64), 0);
+    let fbh = g32(&c, 8);
+    let mut t = [0u8; 16];
+    p32(&mut t, 0, fbh);
+    p32(&mut t, 4, 1);
+    p32(&mut t, 8, 512);
+    assert_eq!(k.ioctl(&env, 8, ioc(16, 0x61), t.as_mut_ptr() as u64), 0);
+    // and a batch buffer; KWin draws into the scanout buffer (bound cached so far)
+    let mut c = [0u8; 16];
+    p64(&mut c, 0, 4096);
+    assert_eq!(k.ioctl(&env, 8, ioc(16, 0x5b), c.as_mut_ptr() as u64), 0);
+    let bb = g32(&c, 8);
+    let bp = k.files.get(&8).unwrap().handles.get(&bb).unwrap().mem.ptr();
+    put_dwords(bp, &[MI_STORE_DWORD_IMM, 0, 0, 0x00FF_00FF, MI_BATCH_BUFFER_END, 0]);
+    let (r, objs) = exec_on(&mut k, &env, 8, 0, &[(bb, vec![reloc(1, 0, 8, 0)]), (fbh, vec![])], &[], 24);
+    assert_eq!(r, 0);
+    let va = g64(&objs, 56 + 24);
+    assert_eq!(pte_of(&hw, va) & 0x4, 0x4, "an ordinary buffer: cached in the LLC");
+    // ADDFB2 without modifiers: X-tiled from SET_TILING, made uncached, resource tiled
+    let mut f = [0u8; 104];
+    p32(&mut f, 4, 128);
+    p32(&mut f, 8, 32);
+    p32(&mut f, 12, u32::from_le_bytes(*b"XR24"));
+    p32(&mut f, 20, fbh);
+    p32(&mut f, 36, 512);
+    assert_eq!(k.ioctl(&env, 8, ioc(104, 0xB8), f.as_mut_ptr() as u64), 0);
+    let fb = g32(&f, 0);
+    let res = match shown.lock().unwrap().last().cloned() {
+        Some(Shown::Create { res, format }) => {
+            assert_eq!(format & crate::proto::GPU_RES_X_TILED, crate::proto::GPU_RES_X_TILED);
+            res
+        }
+        x => panic!("no resource: {x:?}"),
+    };
+    assert_eq!(k.i915_stats().scanouts, 1);
+    let (r, _) = exec_on(&mut k, &env, 8, 0, &[(bb, vec![reloc(1, 0, 8, va)]), (fbh, vec![])], &[], 24);
+    assert_eq!(r, 0);
+    assert_eq!(pte_of(&hw, va) & 0x4, 0, "a shown buffer: uncached (the display engine does not see the LLC)");
+    // a buffer of the wrong pitch cannot be shown tiled
+    let mut c = [0u8; 16];
+    p64(&mut c, 0, 300 * 4 * 32);
+    assert_eq!(k.ioctl(&env, 8, ioc(16, 0x5b), c.as_mut_ptr() as u64), 0);
+    let odd = g32(&c, 8);
+    p32(&mut t, 0, odd);
+    p32(&mut t, 8, 1200);
+    assert_eq!(k.ioctl(&env, 8, ioc(16, 0x61), t.as_mut_ptr() as u64), 0);
+    let mut f2 = f;
+    p32(&mut f2, 4, 300);
+    p32(&mut f2, 20, odd);
+    p32(&mut f2, 36, 1200);
+    assert_eq!(k.ioctl(&env, 8, ioc(104, 0xB8), f2.as_mut_ptr() as u64), -22);
+    // the flip waits while the render engine still draws the picture (the ring stopped)
+    {
+        let s = &mut *hw.lock().unwrap();
+        s.g.w32(RCS_BASE + RING_MI_MODE, masked_on(MI_MODE_STOP_RING));
+    }
+    let (r, _) = exec_on(&mut k, &env, 8, 0, &[(bb, vec![reloc(1, 0, 8, va)]), (fbh, vec![])], &[], 24);
+    assert_eq!(r, 0);
+    shown.lock().unwrap().clear();
+    let flushes = FLUSH_N.load(std::sync::atomic::Ordering::SeqCst);
+    let mut pf = [0u8; 24];
+    p32(&mut pf, 0, CRTC_ID);
+    p32(&mut pf, 4, fb);
+    p32(&mut pf, 8, 1);
+    assert_eq!(k.ioctl(&env, 8, ioc(24, 0xB0), pf.as_mut_ptr() as u64), 0);
+    assert!(k.copy_band(), "waits for the batch");
+    assert!(k.copy_deadline(0) > 1);
+    assert!(shown.lock().unwrap().is_empty(), "nothing shown before the picture is done");
+    assert_eq!(k.i915_stats().flip_waits, 1);
+    // the batch ends: the picture goes out, with no CPU flush (uncached)
+    {
+        let s = &mut *hw.lock().unwrap();
+        s.g.w32(RCS_BASE + RING_MI_MODE, masked_off(MI_MODE_STOP_RING));
+        s.g.run(1000);
+    }
+    assert!(!k.copy_band());
+    assert_eq!(shown.lock().unwrap().as_slice(), &[Shown::Present { res }]);
+    assert_eq!(FLUSH_N.load(std::sync::atomic::Ordering::SeqCst), flushes, "no CPU flush for a buffer the GPU drew");
+    assert_eq!(k.copy_deadline(0), 1);
+}
+
+/// The driver restarts (`service kill intel_gpu`, NUC run B): a new engine with nothing of
+/// the old one. KWin's crocus must go on: its context's next batch fails with EIO (crocus
+/// makes a new context and sends its state again), GET_RESET_STATS reports the reset, the
+/// old fences are done, buffers keep their contents and get addresses again; a file opened
+/// after the restart works at once; while the driver is down, CONTEXT_CREATE still works
+/// and batches fail with EIO (never what makes crocus abort).
+fn restart(hw: &Arc<Mutex<Shared>>) {
+    let s = &mut *hw.lock().unwrap();
+    s.e = Engine::new(&mut s.g, Space::new(512 << 20, 640 << 20)).unwrap();
+    s.inst += 1;
+}
+
+#[test]
+fn crocus_goes_on_after_the_driver_restarts() {
+    let (mut k, env, hw) = setup();
+    let batch = create(&mut k, &env, 4096);
+    let data = create(&mut k, &env, 8192);
+    let mut c = [0u8; 8];
+    assert_eq!(call(&mut k, &env, 0x6d, &mut c), 0);
+    let ctx = g32(&c, 0);
+    let mut sy = [0u8; 8];
+    assert_eq!(k.ioctl(&env, 7, ioc(8, 0xBF), sy.as_mut_ptr() as u64), 0);
+    let sync = g32(&sy, 0);
+    put_dwords(ptr(&k, batch), &[MI_STORE_DWORD_IMM, 0, 0, 0x1111, MI_BATCH_BUFFER_END, 0]);
+    let (r, objs) = exec(&mut k, &env, ctx, &[(batch, vec![reloc(1, 0x10, 8, 0)]), (data, vec![])], &[(sync, 2)], 24);
+    assert_eq!(r, 0);
+    let va = g64(&objs, 56 + 24);
+    // the default context too
+    put_dwords(ptr(&k, batch), &[MI_STORE_DWORD_IMM, 0, 0, 0x2222, MI_BATCH_BUFFER_END, 0]);
+    assert_eq!(exec(&mut k, &env, 0, &[(batch, vec![reloc(1, 0x14, 8, 0)]), (data, vec![])], &[], 24).0, 0);
+
+    restart(&hw);
+    // old fences: done at once (the new engine counts from 0)
+    let mut handles = [sync];
+    let mut w = [0u8; 40];
+    p64(&mut w, 0, handles.as_mut_ptr() as u64);
+    p64(&mut w, 8, 0);
+    p32(&mut w, 16, 1);
+    p32(&mut w, 20, 1);
+    assert_eq!(k.ioctl(&env, 7, ioc(40, 0xC3), w.as_mut_ptr() as u64), 0);
+    // BUSY: idle
+    let mut bz = [0u8; 8];
+    p32(&mut bz, 0, data);
+    assert_eq!(call(&mut k, &env, 0x57, &mut bz), 0);
+    assert_eq!(g32(&bz, 4), 0);
+    // the reset is reported (not caused by this context)
+    let mut rs = [0u8; 24];
+    p32(&mut rs, 0, ctx);
+    assert_eq!(call(&mut k, &env, 0x72, &mut rs), 0);
+    assert_eq!((g32(&rs, 12), g32(&rs, 16)), (0, 1));
+    // the next batch on the old context: EIO, once
+    put_dwords(ptr(&k, batch), &[MI_STORE_DWORD_IMM, 0, 0, 0x3333, MI_BATCH_BUFFER_END, 0]);
+    assert_eq!(exec(&mut k, &env, ctx, &[(batch, vec![reloc(1, 0x18, 8, va)]), (data, vec![])], &[], 24).0, -5);
+    assert_eq!(exec(&mut k, &env, 0, &[(batch, vec![reloc(1, 0x18, 8, va)]), (data, vec![])], &[], 24).0, -5);
+    // crocus: a new context, the old one destroyed, the batch again
+    let mut c2 = [0u8; 8];
+    assert_eq!(call(&mut k, &env, 0x6d, &mut c2), 0);
+    let ctx2 = g32(&c2, 0);
+    let mut cd = [0u8; 8];
+    p32(&mut cd, 0, ctx);
+    assert_eq!(call(&mut k, &env, 0x6e, &mut cd), 0);
+    let (r, objs) = exec(&mut k, &env, ctx2, &[(batch, vec![reloc(1, 0x18, 8, 0)]), (data, vec![])], &[], 24);
+    assert_eq!(r, 0);
+    let va2 = g64(&objs, 56 + 24);
+    let mut handles = [0u32; 1];
+    let _ = &mut handles;
+    let mut wt = [0u8; 16];
+    p32(&mut wt, 0, data);
+    p64(&mut wt, 8, u64::MAX >> 1);
+    assert_eq!(call(&mut k, &env, 0x6c, &mut wt), 0);
+    let dp = ptr(&k, data);
+    let rd = |o: usize| unsafe { core::ptr::read_unaligned(dp.add(o) as *const u32) };
+    assert_eq!((rd(0x10), rd(0x14), rd(0x18)), (0x1111, 0x2222, 0x3333), "contents kept, the new batch ran (va {va:#x} -> {va2:#x})");
+    // the default context works again too
+    put_dwords(ptr(&k, batch), &[MI_STORE_DWORD_IMM, 0, 0, 0x4444, MI_BATCH_BUFFER_END, 0]);
+    assert_eq!(exec(&mut k, &env, 0, &[(batch, vec![reloc(1, 0x1C, 8, 0)]), (data, vec![])], &[], 24).0, 0);
+    assert_eq!(call(&mut k, &env, 0x6c, &mut wt), 0);
+    assert_eq!(rd(0x1C), 0x4444);
+    // a file opened after the restart: no reset to report, works at once
+    k.open_render(8);
+    let mut gb = [0u8; 16];
+    p64(&mut gb, 0, 4096);
+    assert_eq!(k.ioctl(&env, 8, ioc(16, 0x5b), gb.as_mut_ptr() as u64), 0);
+    let b8 = g32(&gb, 8);
+    let p8 = k.files.get(&8).unwrap().handles.get(&b8).unwrap().mem.ptr();
+    put_dwords(p8, &[MI_STORE_DWORD_IMM, 0, 0, 0x5555, MI_BATCH_BUFFER_END, 0]);
+    assert_eq!(exec_on(&mut k, &env, 8, 0, &[(b8, vec![reloc(0, 0x40, 8, 0)])], &[], 24).0, 0);
+    assert_eq!(k.i915_stats().restarts, 1);
+
+    // the driver down: CONTEXT_CREATE works, batches fail with EIO; up again: they run
+    hw.lock().unwrap().down = true;
+    let mut c3 = [0u8; 8];
+    assert_eq!(call(&mut k, &env, 0x6d, &mut c3), 0);
+    let ctx3 = g32(&c3, 0);
+    assert_eq!(exec(&mut k, &env, ctx3, &[(batch, vec![reloc(1, 0x20, 8, 0)]), (data, vec![])], &[], 24).0, -5);
+    restart(&hw);
+    hw.lock().unwrap().down = false;
+    // (the restart took ctx2's state: EIO once, then a new one)
+    assert_eq!(exec(&mut k, &env, ctx3, &[(batch, vec![reloc(1, 0x20, 8, 0)]), (data, vec![])], &[], 24).0, -5);
+    put_dwords(ptr(&k, batch), &[MI_STORE_DWORD_IMM, 0, 0, 0x6666, MI_BATCH_BUFFER_END, 0]);
+    assert_eq!(exec(&mut k, &env, ctx3, &[(batch, vec![reloc(1, 0x20, 8, 0)]), (data, vec![])], &[], 24).0, 0);
+    assert_eq!(call(&mut k, &env, 0x6c, &mut wt), 0);
+    assert_eq!(rd(0x20), 0x6666);
+    k.close(7);
+    k.close(8);
+    assert!(hw.lock().unwrap().g.bad_commands.is_empty());
+}
+
+#[test]
+fn a_file_closed_on_a_hung_batch_keeps_its_pages_until_the_reset() {
+    // the lead's question after run B: a client dying mid-batch must not give pages back to
+    // the allocator while the GPU may still write them through its space
+    let (mut k, env, hw) = setup();
+    let batch = create(&mut k, &env, 4096);
+    let data = create(&mut k, &env, 4096);
+    put_dwords(ptr(&k, batch), &[MI_STORE_DWORD_IMM, 0, 0, 0x1234, MI_BATCH_BUFFER_END, 0]);
+    let (r, o) = exec(&mut k, &env, 0, &[(batch, vec![reloc(1, 0, 8, 0)]), (data, vec![])], &[], 24);
+    assert_eq!(r, 0);
+    let va = g64(&o, 56 + 48);
+    {
+        let s = &mut *hw.lock().unwrap();
+        s.g.w32(RCS_BASE + RING_MI_MODE, masked_on(MI_MODE_STOP_RING));
+    }
+    assert_eq!(exec(&mut k, &env, 0, &[(batch, vec![reloc(1, 0, 8, 0)]), (data, vec![])], &[], 24).0, 0);
+    let mem = k.files.get(&7).unwrap().handles.get(&data).unwrap().clone();
+    let weak = Arc::downgrade(&mem);
+    drop(mem);
+    // the hang is not reset within the close's 5 s wait (the driver's detector needs up to
+    // 6 s for a batch that moves but never ends)
+    hw.lock().unwrap().slow_reset = true;
+    k.close(7);
+    assert_eq!(k.i915_closing(), 1, "the file waits for its batch");
+    assert!(weak.upgrade().is_some(), "its buffer is not freed");
+    assert_ne!(pte_of(&hw, va) & 1, 0, "and still mapped");
+    // the reset ends the batch: the next call lets it all go
+    {
+        let s = &mut *hw.lock().unwrap();
+        s.slow_reset = false;
+        let seq = s.e.last_seqno();
+        let _ = s.e.wait(&mut s.g, seq, 10_000);
+    }
+    k.open_render(8);
+    k.close(8);
+    assert_eq!(k.i915_closing(), 0);
+    assert!(weak.upgrade().is_none(), "freed after the reset");
+}
+
+#[test]
+fn hostile_sizes_alignments_and_offsets_are_refused_not_fatal() {
+    // review of 14-R: exec_object2.alignment above 2^63 made next_power_of_two() wrap to 0
+    // and display-server divide by it; a PINNED offset near 2^64 overflowed `a + len`
+    use crate::kms::i915::{VaSpace, VA_BASE, VA_END};
+    let mut s = VaSpace::new(VA_BASE, VA_END);
+    for align in [(1u64 << 63) + 1, u64::MAX, 1 << 40] {
+        assert_eq!(s.alloc(4096, align), None, "{align:#x}");
+    }
+    assert_eq!(s.alloc(u64::MAX, 0), None);
+    assert_eq!(s.alloc(u64::MAX - 4095, 4096), None);
+    assert!(!s.take(u64::MAX - 100, 4096));
+    assert!(!s.take(VA_BASE, u64::MAX));
+    assert!(!s.take(VA_END - 4096, u64::MAX - 10));
+    // the space is untouched
+    assert_eq!(s.alloc(4096, 4096), Some(VA_BASE));
+    assert!(s.take(VA_BASE + 4096, 4096));
+}

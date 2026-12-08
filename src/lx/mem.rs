@@ -184,6 +184,12 @@ pub fn service_gone(endpoint: u32) {
         crate::ipc::sound::service_gone();
     }
     // wave8 GS end
+    // wave14 GR begin: the Intel render engine stops before memory it may use goes (the
+    // driver's rings and page tables, or display-server's buffers)
+    if endpoint == crate::ipc::protocol::ENDPOINT_GPU_DEV || endpoint == crate::ipc::protocol::ENDPOINT_DISPLAY_DEV {
+        crate::arch::igfx::render_stop();
+    }
+    // wave14 GR end
     let table = tables(|t| t.iter().position(|x| x.endpoint == endpoint).map(|i| t.swap_remove(i)));
     let Some(table) = table else { return };
     let (mut n, mut alive, mut kept_n) = (0, 0, 0);

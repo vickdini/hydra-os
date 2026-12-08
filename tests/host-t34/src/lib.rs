@@ -966,6 +966,10 @@ pub mod fs {
         pub fn file_exists(path: &str) -> bool {
             crate::fake::with(|s| s.boot_files.contains(path))
         }
+        /// wave14 GR (gltest): no boot volume on the host.
+        pub fn read_boot_file(_path: &str) -> Result<alloc::vec::Vec<u8>, &'static str> {
+            Err("no boot volume (host test)")
+        }
     }
 
     pub mod zfs {
@@ -1429,6 +1433,11 @@ pub mod compat {
         }
         /// *stub*
         pub mod fs {
+            /// wave14 GR (gltest's gate): a fixed boot ID.
+            pub fn uuid_text(_boot: bool) -> alloc::string::String {
+                alloc::string::String::from("00000000-0000-4000-8000-000000000000
+")
+            }
             pub enum PseudoFile {
                 ProcVersion,
                 DevUrandom,
@@ -1464,6 +1473,8 @@ pub mod compat {
         }
         /// *stub*
         pub mod proc {
+            /// wave14 GR (gltest watches KWin)
+            pub static KWIN_DEATHS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
             pub fn take_status(tid: u64) -> Option<i32> {
                 crate::fake::with(|s| s.tasks.get_mut(&tid).and_then(|t| t.status.take()))
             }

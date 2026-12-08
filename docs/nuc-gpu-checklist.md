@@ -179,6 +179,97 @@ administrator"). The restore window should say "The original Hydra kernel is bac
 back: the zip file, your notes from steps 1 to 4, and a photo of any window that says
 "STOPPED".
 
+## Run A and A2: first 3D drawing on the graphics chip (about 20 minutes)
+
+This run switches on the chip's 3D part for the first time. The test version first tests it
+by itself, then runs a small drawing program, and writes everything into its log; only then
+does the desktop start. **You do not need to judge anything on the screen**: just let it run
+and note anything unusual. Use the kit `kit-gpu-render-a2.zip` (run A2 repeats run A, whose
+drawing program did not start; the steps are the same).
+
+### A. Put the test version on the stick (Windows PC, 3 minutes)
+
+As in run 1, part A, with `kit-gpu-render-a2.zip`. This kit also adds a small test program
+to the stick: the window says **"Test program added: hydra\test\i915gl.elf"** before "Done". If
+it says "STOPPED: ...", take a photo, send it, and stop here.
+
+### B. Start the NUC from the stick (about 10 minutes)
+
+1. Start the NUC from the stick as usual (F10, the stick's "UEFI" entry).
+2. After the start menu the screen may stay on the Hydra logo or show text lines starting
+   with `[gltest]` for **up to 5 minutes**. That is the test; do not press keys. Then the
+   desktop (or the login screen) appears as usual. Log in if it asks.
+3. Does the desktop look **as always**? Note anything different (black or striped areas,
+   flicker, windows that do not draw).
+4. Wait **1 minute**, then open the start menu > **Shut Down**, wait for "Hydra has
+   stopped", press Enter.
+
+**If something goes wrong** (the screen stays black or frozen for more than 6 minutes, a red
+"KERNEL PANIC" text): take a photo, wait one minute, hold the power button for 5 seconds,
+and go on with part C. Do not try again.
+
+### C. Bring the logs back and remove the test version (Windows PC, 3 minutes)
+
+As in run 1, part C (`read-hydra-logs.cmd`, then `hydra-test-restore.cmd`, both "Run as
+administrator"). The restore window should say "The original Hydra kernel is back" and
+"Removed the test program hydra\test\i915gl.elf". Send back: the zip file, your notes from
+step 3, and photos of anything unusual.
+
+## Run B: the desktop drawn by the graphics chip (about 30 minutes)
+
+This run first repeats the 3D test of runs A to A3 (with more detail in the log), then lets
+the desktop itself be drawn by the graphics chip, if the test allows it. Use the kit
+`kit-gpu-render-b.zip`. Have paper or a phone ready for notes.
+
+### A. Put the test version on the stick (Windows PC, 3 minutes)
+
+As in run A, part A, with `kit-gpu-render-b.zip`. The window says **"Test program added:
+hydra\test\i915gl.elf"** before "Done".
+
+### B. Start the NUC from the stick (about 20 minutes)
+
+1. Start the NUC from the stick as usual (F10, the stick's "UEFI" entry).
+2. As in run A, the screen may stay on the Hydra logo or show `[gltest]` lines for **up to
+   5 minutes**; do not press keys. Then log in as usual.
+3. Does the desktop look **as always**? Note anything different: black, striped or
+   scrambled areas, flicker, windows that do not draw or draw late, a wrong mouse pointer.
+4. Drag the "You are trying Hydra" window in circles for **about 1 minute**, as in run 2.
+   Does it feel smoother, the same, or worse than usual?
+5. Open **Konsole** from the start menu, type a few words, and open and close the start
+   menu a few times. Do menus and text draw properly?
+6. Open **Firefox** and go to `get.webgl.org`. Is there a spinning cube? Close Firefox.
+7. Press **Ctrl+Alt+F1** (a black text screen), then **Ctrl+Alt+F2** (the desktop back).
+   Note if either did not work.
+8. **Restart test (3 times):** as in run 2 step 8: Ctrl+Alt+F1, type
+   `service kill intel_gpu after 15`, Enter, at once Ctrl+Alt+F2. The desktop may flicker
+   or go black for a moment; note each time whether it stayed or came back, and how long
+   it took.
+9. Leave the desktop alone for **5 minutes** (the log measures how busy it is).
+10. Open the start menu > **Shut Down**, wait for "Hydra has stopped", press Enter.
+
+**If something goes wrong** (the screen stays black or frozen for more than 6 minutes, a red
+"KERNEL PANIC" text): take a photo, wait one minute, hold the power button for 5 seconds,
+and go on with part C. Do not try again.
+
+### C. Bring the logs back and remove the test version (Windows PC, 3 minutes)
+
+As in run A, part C (`read-hydra-logs.cmd`, then `hydra-test-restore.cmd`, both "Run as
+administrator"). Send back: the zip file, your notes from steps 3 to 8, and photos of
+anything unusual.
+
+## Run C: the desktop on the graphics chip, again, with restarts (about 30 minutes)
+
+Run C repeats run B with the fixes for what run B found: the desktop must now survive the
+restart test. Use the kit `kit-gpu-render-c.zip`. The steps are those of run B, part A to C,
+with these changes in part B:
+
+- Step 8 (restart test, 3 times): after each, wait until the desktop is back (up to 30
+  seconds), then move a window a little. **Note whether the desktop came back each time,
+  and whether it then looked and worked as before.**
+- After step 8: if the login screen appeared instead of the desktop, log in again (password
+  `live`) and note whether the desktop then stays.
+- Step 3: note again whether the "Install Hydra" icon on the desktop shows its picture.
+
 ## For the developers
 
 - The kit: `tools/nuc/make-test-kit.sh NAME "WORDS"` builds `kit-NAME/` and `kit-NAME.zip`
@@ -213,3 +304,41 @@ back: the zip file, your notes from steps 1 to 4, and a photo of any window that
   only at the first start, and the driver logs the link (`[intel-gpu] port C: HDMI
   signalling, DP++ socket ...` or `DisplayPort: DPCD ...`, a converter as a branch
   device) and retrains a DisplayPort link that drops.
+
+- **Since 14-R the driver is on by default** on a Haswell display (the NUC's HD 5000): a
+  stick built from 14-R or later needs no word for it. The word `nointelgpu` turns it off
+  (the firmware framebuffer is used as before 14-I, and `igfxprobe` works again); safe mode
+  (start menu entries 2 and 3) also turns it off. If the NUC's picture is wrong with a new
+  stick, choose entry 2 (safe start), or add `nointelgpu` to `\hydra\options.txt` on the
+  stick's EFI partition. VMs have no Intel display device, so nothing changes there.
+
+- **Run A / A2 (14-R)**: words `intelrender=test gltest`, and the kit's `bin\i915gl.elf`
+  (`KIT_BIN=esp/bin/i915gl.elf`). `hydra-test-kernel` puts it on the EFI partition as
+  `\hydra\test\i915gl.elf`, notes it as `added:` in `test-kernel.txt`, and `-Restore`
+  deletes it again. The kernel reads it from there while the firmware serves the boot
+  volume (`gltest::stash`); it never goes into the pool. (Run A put it into `\bin`, whose
+  files Hydra imports into the pool's `/bin`: on the NUC it was not imported, and a kit
+  must not change the pool anyway.) `intelrender` starts the render engine in `intel_gpu`
+  and offers the i915 render node; `=test` runs its self tests at the first start
+  (`[intel-gpu] render test NAME: PASS|FAIL|INFO ...`, then `render tests: N failed`).
+  `gltest` makes the console run the program twice in `/ubuntu` before the desktop
+  (`src/admin/gltest.rs`); its output is in the log as `[gltest]` lines (`I915GL PASS
+  <renderer>` or `I915GL FAIL ...`, Mesa's loader lines, the times). See
+  `docs/intel-render-design.md`.
+
+- **Run B (14-R)**: words `intelrender gltest kwingl`, `KIT_BIN=esp/bin/i915gl.elf`.
+  `gltest` runs i915gl twice; besides the clears and draw tests it now checks every pixel of
+  big read-backs (`[i915gl] big ...` lines: how many wrong, what they hold, which rows) and
+  position-coded pictures (`[i915gl] pattern ...`: "x,y holds x',y'"). The gate
+  (`[gltest] gate: ...`) turns KWin's OpenGL compositing on for this boot when both runs
+  printed `I915GL BASIC PASS` (clears and draw on Haswell) and `kwingl` was given; the big
+  and pattern results are reported but do not gate. `[gltest cpu] sN ...` lines are `top`
+  samples of the desktop's processes every 10 s for 15 minutes. `[intel-gpu] render:
+  swizzling was ...` gives the firmware's bit-6 swizzle settings (turned off since de91119f).
+  `[display] i915 bind:` lines list the big buffers' addresses; the totals line has the
+  buffers shown on the screen ("scanout buffers") and the flips that waited for drawing.
+- **Run C (14-R)**: words and program as run B. New in the log: `[gltest again]` (the GL
+  test's results 2 and 10 minutes later: run B's first copy was lost from the log file),
+  `[i915gl] test mipmap`, `[display] i915: the driver restarted: ...` at each kill, and
+  `[gltest] kwin_wayland died by a signal ...` if KWin still dies (new sessions then
+  composite in software). The `[gltest cpu]` samples go into the log only.

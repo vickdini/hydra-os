@@ -42,6 +42,12 @@ pub mod arch {
             false
         }
     }
+    /// *stub* (wave14 GR: devices.rs writes the i915 render node's records)
+    pub mod igfx {
+        pub fn render_offered() -> bool {
+            false
+        }
+    }
     /// *stub* (wave10 GV2: devices.rs writes the cpu ranges)
     pub mod smp {
         pub fn online() -> usize {

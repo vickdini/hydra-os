@@ -53,6 +53,12 @@ extern crate alloc;
 mod dp;
 #[allow(dead_code)] // also the host tests' library
 mod edid;
+#[allow(dead_code)] // wave 14 GR: also the host tests' library
+mod engine;
+#[allow(dead_code)] // wave 14 GR: also the host tests' library
+mod render;
+#[allow(dead_code)] // wave 14 GR: also the host tests' library
+mod selftest;
 #[allow(dead_code)] // also the host tests' library
 mod gtt;
 #[allow(dead_code)] // also the host tests' library
@@ -73,6 +79,8 @@ use hydra_rt::protocol::{
     ENDPOINT_DISPLAY_DEV, ENDPOINT_GPU_DEV, GPU_F_CPU_FLUSH, GPU_F_EDID, MSG_GPU_ALLOC, MSG_GPU_CURSOR, MSG_GPU_EDID, MSG_GPU_INFO, MSG_GPU_MODE, MSG_GPU_PRESENT, MSG_GPU_REPLY, MSG_GPU_RESET, MSG_GPU_RES_CREATE,
     MSG_GPU_RES_DESTROY, MSG_SUPERVISOR_PING, MSG_SUPERVISOR_PONG,
 };
+// wave14 GR
+use hydra_rt::protocol::{GPU_F_I915, GPU_RES_X_TILED, MSG_GPU_I915_CTX, MSG_GPU_I915_EXEC, MSG_GPU_I915_HWS, MSG_GPU_I915_MAP, MSG_GPU_I915_TIMESTAMP, MSG_GPU_I915_VM, MSG_GPU_I915_WAIT, MSG_GPU_STAGING};
 use hydra_rt::{println, sys, Message};
 
 use edid::Mode;
@@ -97,10 +105,72 @@ const GTT_BASE: u64 = 256 << 20;
 /// is the kernel's `ggtt=` (the GGC register's GGMS field).
 const GTT_END_MAX: u64 = (2 << 20) / 4 * 4096;
 
-/// The MMIO window.
+/// The MMIO window (wave14 GR: and the render engine's DMA memory and interrupt line).
 struct Mmio {
     base: *mut u8,
+    /// DMA memory of the render engine: device address -> (object, our mapping, bytes).
+    dma: BTreeMap<u64, (MemObj, *mut u8, u64)>,
+    irq: Option<u8>,
 }
+
+// wave14 GR begin: the render engine's platform
+impl engine::Plat for Mmio {
+    fn r32(&mut self, off: u32) -> u32 {
+        self.mmio_r32(off)
+    }
+    fn w32(&mut self, off: u32, v: u32) {
+        self.mmio_w32(off, v)
+    }
+    fn now_us(&mut self) -> u64 {
+        Hw::now_us(self)
+    }
+    fn wait_irq(&mut self, ms: u64) {
+        match self.irq {
+            Some(line) => {
+                if sys::irq_wait(line, ms.max(1)).is_ok() {
+                    // the render engine's bits; the display's are polled from its registers
+                    let gt = self.mmio_r32(render::GTIIR);
+                    if gt != 0 {
+                        self.mmio_w32(render::GTIIR, gt);
+                    }
+                    let de = self.mmio_r32(DEIIR);
+                    if de != 0 {
+                        self.mmio_w32(DEIIR, de);
+                    }
+                    let _ = sys::irq_ack(line);
+                }
+            }
+            None => sys::sleep_ms(ms.max(1)),
+        }
+    }
+    fn dma(&mut self, bytes: u64) -> Option<u64> {
+        let (obj, dev) = MemObj::dma(bytes).ok()?;
+        let ptr = obj.map(0, bytes, hydra_rt::mem::PROT_RW).ok()?;
+        self.dma.insert(dev, (obj, ptr, bytes));
+        Some(dev)
+    }
+    fn dma_free(&mut self, dev: u64) {
+        if let Some((_obj, ptr, bytes)) = self.dma.remove(&dev) {
+            let _ = hydra_rt::mem::unmap(ptr, bytes);
+        }
+    }
+    fn mem_r32(&mut self, dev: u64) -> u32 {
+        match self.dma.range(..=dev).next_back() {
+            // SAFETY: inside our mapping of that object
+            Some((&d, &(_, p, len))) if dev + 4 <= d + len => unsafe { core::ptr::read_volatile(p.add((dev - d) as usize) as *const u32) },
+            _ => 0,
+        }
+    }
+    fn mem_w32(&mut self, dev: u64, v: u32) {
+        if let Some((&d, &(_, p, len))) = self.dma.range(..=dev).next_back() {
+            if dev + 4 <= d + len {
+                // SAFETY: as above
+                unsafe { core::ptr::write_volatile(p.add((dev - d) as usize) as *mut u32, v) }
+            }
+        }
+    }
+}
+// wave14 GR end
 
 impl Hw for Mmio {
     fn cfg_r32(&mut self, _dev: u8, _func: u8, _off: u8) -> u32 {
@@ -151,6 +221,8 @@ struct Res {
     width: u32,
     height: u32,
     stride: u32,
+    /// wave14 GR: X-tiled (a picture the render engine drew).
+    tiled: bool,
 }
 
 #[derive(Default)]
@@ -194,6 +266,16 @@ struct Drv {
     last_link_check: u64,
     stats: Stats,
     last_report: u64,
+    /// wave14 GR: the render engine (boot word `intelrender`).
+    engine: Option<engine::Engine>,
+    /// wave14 GR: the staging memory shared with display-server (batches come through it).
+    staging: Option<(MemObj, *mut u8)>,
+    /// wave14 GR: checked batch shadows in flight (memory, global-GTT address, sequence
+    /// number, bytes).
+    shadows: Vec<(u64, u32, u32, u64)>,
+    /// wave14 GR: the PCI device id and revision (for Mesa, through display-server).
+    pci_id: u16,
+    pci_rev: u8,
 }
 
 /// The AUX channel of DDI port `port` (A in the CPU, B-D in the PCH).
@@ -257,12 +339,18 @@ impl Drv {
         Ok((h, dev))
     }
 
-    fn create(&mut self, id: u32, w: u32, h: u32, dev: u64) -> Result<(), i64> {
+    fn create(&mut self, id: u32, w: u32, h: u32, dev: u64, tiled: bool) -> Result<(), i64> {
         if id == 0 || w == 0 || h == 0 || w > 8192 || h > 8192 {
             return Err(EINVAL);
         }
         let stride = w * 4;
-        let len = stride as u64 * h as u64;
+        // wave14 GR: an X-tiled surface starts on a page and has whole tiles per row (512
+        // bytes; the plane takes at most 32 KiB)
+        if tiled && (dev & 0xFFF != 0 || stride % 512 != 0 || stride > 32 << 10) {
+            return Err(EINVAL);
+        }
+        // (wave14 GR: the plane reads whole tile rows of 8 lines)
+        let len = stride as u64 * if tiled { h.next_multiple_of(8) } else { h } as u64;
         // The only guard on what the display engine reads (no IOMMU domain): the picture
         // must lie inside DMA memory display-server holds (made by our ALLOC, also by a
         // predecessor of ours before a restart), asked of the kernel
@@ -282,7 +370,7 @@ impl Drv {
         }
         // The last entry read back: the writes reached the GTT
         let _ = self.hw.mmio_r32(GTT_OFFSET + ((gaddr + glen) / 4096 - 1) as u32 * 4);
-        self.res.insert(id, Res { gaddr, glen, dev, width: w, height: h, stride });
+        self.res.insert(id, Res { gaddr, glen, dev, width: w, height: h, stride, tiled });
         Ok(())
     }
 
@@ -390,7 +478,7 @@ impl Drv {
         let _ = damage;
         let t1 = self.hw.now_us();
         let (surf, linoff) = Self::surface_of(&r, x, y);
-        self.flip_to(surf, linoff, r.stride);
+        self.flip_to(surf, linoff, r.stride, if r.tiled { Some((x, y)) } else { None });
         let ok = self.wait_flip(surf);
         let dt = self.hw.now_us() - t1;
         self.stats.flip_us_max = self.stats.flip_us_max.max(dt);
@@ -418,18 +506,29 @@ impl Drv {
         (r.gaddr as u32, byte as u32)
     }
 
-    fn flip_to(&mut self, surf: u32, linoff: u32, stride: u32) {
+    /// `tile_xy`: wave14 GR: an X-tiled surface, shown from that pixel (DSPTILEOFF; the
+    /// linear offset is not used then).
+    fn flip_to(&mut self, surf: u32, linoff: u32, stride: u32, tile_xy: Option<(u32, u32)>) {
         let pipe = self.cur.pipe;
         let ctl = self.hw.mmio_r32(dspcntr(pipe));
-        let want = (ctl & !(DSP_FORMAT_MASK | DSP_TILED)) | DSP_ENABLE | DSP_FORMAT_BGRX8888;
+        let tiled = if tile_xy.is_some() { DSP_TILED } else { 0 };
+        let want = (ctl & !(DSP_FORMAT_MASK | DSP_TILED)) | DSP_ENABLE | DSP_FORMAT_BGRX8888 | tiled;
         if want != ctl {
             self.hw.mmio_w32(dspcntr(pipe), want);
         }
         if self.hw.mmio_r32(dspstride(pipe)) != stride {
             self.hw.mmio_w32(dspstride(pipe), stride);
         }
-        self.hw.mmio_w32(dsplinoff(pipe), linoff);
-        self.hw.mmio_w32(dsptileoff(pipe), 0);
+        match tile_xy {
+            Some((x, y)) => {
+                self.hw.mmio_w32(dsplinoff(pipe), 0);
+                self.hw.mmio_w32(dsptileoff(pipe), (y & 0xFFF) << 16 | (x & 0xFFF));
+            }
+            None => {
+                self.hw.mmio_w32(dsplinoff(pipe), linoff);
+                self.hw.mmio_w32(dsptileoff(pipe), 0);
+            }
+        }
         self.hw.mmio_w32(dspsurf(pipe), surf);
     }
 
@@ -759,7 +858,7 @@ fn main(args: &[&str]) {
             return;
         }
     };
-    let mut hw = Mmio { base };
+    let mut hw = Mmio { base, dma: BTreeMap::new(), irq: None };
     if !modeset::power_well_on(&mut hw) {
         println!("[intel-gpu] the display power well did not come on: leaving the firmware's picture");
         return;
@@ -833,7 +932,19 @@ fn main(args: &[&str]) {
         last_link_check: 0,
         stats: Stats::default(),
         last_report: 0,
+        engine: None,
+        staging: None,
+        shadows: Vec::new(),
+        pci_id: 0,
+        pci_rev: 0,
     };
+    if let Some(v) = arg(args, "pciid") {
+        let f: Vec<u64> = v.split(':').filter_map(num).collect();
+        if f.len() == 2 {
+            d.pci_id = f[0] as u16;
+            d.pci_rev = f[1] as u8;
+        }
+    }
     d.dpcd_for(fw.port, fw.kind);
     let lcpll = d.lcpll();
     d.aux = if fw.kind == Kind::Dp { aux_of(fw.port, lcpll) } else { None };
@@ -847,7 +958,10 @@ fn main(args: &[&str]) {
     }
     if let Some(line) = arg(args, "irq").and_then(num) {
         match sys::irq_register(line as u8) {
-            Ok(()) => d.irq = Some(line as u8),
+            Ok(()) => {
+                d.irq = Some(line as u8);
+                d.hw.irq = d.irq;
+            }
             Err(e) => println!("[intel-gpu] cannot take interrupt line {}: error {}; polling", line, e),
         }
     }
@@ -877,6 +991,11 @@ fn main(args: &[&str]) {
     if args.iter().any(|a| *a == "test") {
         d.self_test();
     }
+    // wave14 GR begin: the render engine (words intelrender, intelrender=test)
+    if args.iter().any(|a| *a == "render") {
+        d.engine = render_up(&mut d, args.iter().any(|a| *a == "rendertest"));
+    }
+    // wave14 GR end
     let endpoint = ENDPOINT_GPU_DEV;
     if let Err(e) = sys::svc_register(endpoint) {
         println!("[intel-gpu] cannot register on endpoint {:#x}: error {}", endpoint, e);
@@ -897,6 +1016,12 @@ fn main(args: &[&str]) {
             d.hotplug();
             d.check_link();
             d.report();
+            // wave14 GR: hangs are found while nothing waits too
+            if let Some(e) = d.engine.as_mut() {
+                if e.check_hang(&mut d.hw) {
+                    println!("[intel-gpu] render: hang found and the engine reset: {}", e.last_hang.as_deref().unwrap_or(""));
+                }
+            }
             continue;
         }
         let rep = if req.label == MSG_SUPERVISOR_PING as u64 {
@@ -911,12 +1036,244 @@ fn main(args: &[&str]) {
     }
 }
 
+// wave14 GR begin
+/// The staging memory (1 MiB, shared with display-server): `[handle there, device address]`.
+const STAGING: u64 = 1 << 20;
+/// display-server's buffers stay below this address in every space (the top is kept free).
+const SHADOW_BASE: u64 = render::VM_SIZE - (64 << 20);
+const ETIME: i64 = -62;
+const EACCES: i64 = -13;
+
+fn staging(d: &mut Drv) -> Result<[u64; 2], i64> {
+    if d.engine.is_none() {
+        return Err(EINVAL);
+    }
+    if d.staging.is_none() {
+        let (obj, _dev) = MemObj::dma(STAGING)?;
+        let p = obj.map(0, STAGING, hydra_rt::mem::PROT_RW)?;
+        d.staging = Some((obj, p));
+    }
+    let (obj, _) = d.staging.as_ref().unwrap();
+    Ok([obj.share(ENDPOINT_DISPLAY_DEV)? as u64, 0])
+}
+
+/// A new display-server: every address space, context and shadow of the old one goes, and
+/// the engine starts afresh (also when the kernel stopped it).
+fn render_new_client(d: &mut Drv) {
+    let Some(e) = d.engine.as_mut() else { return };
+    for (dev, g, _, bytes) in d.shadows.drain(..) {
+        e.shadow_free(&mut d.hw, dev, g, bytes);
+    }
+    if let Err(x) = e.forget_all(&mut d.hw) {
+        println!("[intel-gpu] render: restarting the engine for a new display-server failed: {:?}", x);
+    }
+}
+
+fn eng_err(e: engine::Err) -> i64 {
+    match e {
+        engine::Err::NoMemory => -12,
+        engine::Err::NoSpace => ENOSPC,
+        engine::Err::NotFound => ENOENT,
+        engine::Err::Banned => EIO,
+        engine::Err::Refused(_) => EACCES,
+        engine::Err::Timeout => ETIME,
+        engine::Err::Invalid => EINVAL,
+        engine::Err::Hardware(_) => EIO,
+    }
+}
+
+/// Logs a refused batch: why, the command's name, and the dwords around it (the first
+/// refusals only: enough to fix the checker from a NUC log).
+fn refused_log(dw: &[u32], r: render::Refused) {
+    static LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    let at = match r {
+        render::Refused::Truncated(i) | render::Refused::Command(i, _) | render::Refused::GlobalGtt(i) | render::Refused::Register(i, _) | render::Refused::Chain(i) => i,
+        render::Refused::NoEnd => dw.len(),
+    };
+    let name = dw.get(at).and_then(|&h| render::command_name(h)).unwrap_or("unknown");
+    println!("[intel-gpu] render: batch refused: {:?} ({}) in a batch of {} dwords", r, name, dw.len());
+    if LOGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 3 {
+        // the commands before it, as decoded
+        let mut i = 0;
+        let mut trail: Vec<alloc::string::String> = Vec::new();
+        while i < dw.len() && i < at {
+            let n = render::command(dw[i]).map(|(n, l)| (n, l)).unwrap_or(("?", 1));
+            trail.push(alloc::format!("{}@{}", n.0, i));
+            i += n.1.max(1);
+        }
+        let from = trail.len().saturating_sub(8);
+        println!("[intel-gpu] render: before it: {}", trail[from..].join(" "));
+        let lo = at.saturating_sub(4);
+        let hi = (at + 8).min(dw.len());
+        let words: Vec<alloc::string::String> = dw[lo..hi].iter().map(|w| alloc::format!("{:08x}", w)).collect();
+        println!("[intel-gpu] render: dwords {}..{}: {}", lo, hi, words.join(" "));
+    }
+}
+
+/// Frees the shadows whose batches finished.
+fn reap_shadows(d: &mut Drv) {
+    let Some(e) = d.engine.as_mut() else { return };
+    let mut i = 0;
+    while i < d.shadows.len() {
+        let (dev, g, s, bytes) = d.shadows[i];
+        if e.done(&mut d.hw, s) {
+            e.shadow_free(&mut d.hw, dev, g, bytes);
+            d.shadows.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// The `MSG_GPU_I915_*` calls (display-server's i915 render node).
+/// wave14 GR: a call for an earlier run of the driver.
+const ESTALE: i64 = -116;
+
+fn i915_call(d: &mut Drv, label: u32, a: [u64; 4]) -> Result<[u64; 2], i64> {
+    if d.engine.is_none() {
+        return Err(EINVAL);
+    }
+    // wave14 GR: ids of spaces and contexts name this run's only: a call made for the run
+    // before a restart (display-server says which, by its process id: the generation's top
+    // bits) is refused, never applied to whatever has the same id now
+    let run = match label {
+        MSG_GPU_I915_MAP => a[0] >> 40,
+        MSG_GPU_I915_VM | MSG_GPU_I915_CTX | MSG_GPU_I915_EXEC | MSG_GPU_I915_WAIT => a[2],
+        _ => 0,
+    };
+    if run != 0 && run != sys::getpid() {
+        return Err(ESTALE);
+    }
+    reap_shadows(d);
+    let e = d.engine.as_mut().unwrap();
+    let hw = &mut d.hw;
+    match label {
+        MSG_GPU_I915_VM => match a[0] {
+            0 => e.vm_new(hw).map(|v| [v as u64, 0]).map_err(eng_err),
+            _ => {
+                let vm = a[1] as u32;
+                // (the space is idle when it goes)
+                // (vm_free waits, or resets the engine, before the tables go)
+                e.vm_free(hw, vm).map(|()| [0, 0]).map_err(eng_err)
+            }
+        },
+        MSG_GPU_I915_CTX => match a[0] {
+            0 => e.ctx_new(hw, a[1] as u32).map(|c| [c as u64, 0]).map_err(eng_err),
+            1 => e.ctx_free(hw, a[1] as u32).map(|()| [0, 0]).map_err(eng_err),
+            _ => e.ctx_resets(a[1] as u32).map(|(g, i)| [g as u64, i as u64]).ok_or(ENOENT),
+        },
+        MSG_GPU_I915_MAP => {
+            let (vm, flags) = (a[0] as u32, (a[0] >> 32) as u32 & 0xFF);
+            let (va, dev, len) = (a[1], a[2], a[3]);
+            if flags & 2 != 0 {
+                return e.unmap(hw, vm, va).map(|()| [0, 0]).map_err(eng_err);
+            }
+            if len == 0 || va.checked_add(len).map_or(true, |end| end > SHADOW_BASE) {
+                return Err(EINVAL);
+            }
+            // The only guard on what the render engine reaches through this space: memory
+            // display-server holds as DMA objects (our ALLOC), asked of the kernel
+            if !hydra_rt::mem::dma_held(ENDPOINT_DISPLAY_DEV, dev, len) {
+                println!("[intel-gpu] render: map {:#x}+{:#x} is not DMA memory display-server holds: refused", dev, len);
+                return Err(EINVAL);
+            }
+            e.map(hw, vm, va, dev, len, flags & 1 != 0).map(|()| [0, 0]).map_err(eng_err)
+        }
+        MSG_GPU_I915_EXEC => {
+            let (ctx, n) = (a[0] as u32, a[1] as usize);
+            let Some((_, p)) = d.staging.as_ref() else { return Err(EINVAL) };
+            if n == 0 || n > STAGING as usize / 4 {
+                return Err(EINVAL);
+            }
+            let mut dw = alloc::vec![0u32; n];
+            // SAFETY: inside our mapping of the staging memory; copied before it is checked
+            unsafe { core::ptr::copy_nonoverlapping(*p as *const u32, dw.as_mut_ptr(), n) };
+            e.ctx_vm(ctx).ok_or(ENOENT)?;
+            let (dev, g, bytes) = match e.shadow_batch(hw, &dw) {
+                Ok(v) => v,
+                Err(x) => {
+                    if let engine::Err::Refused(r) = x {
+                        refused_log(&dw, r);
+                    }
+                    return Err(eng_err(x));
+                }
+            };
+            match e.submit_checked(hw, ctx, g) {
+                Ok(s) => {
+                    d.shadows.push((dev, g, s, bytes));
+                    Ok([s as u64, 0])
+                }
+                Err(x) => {
+                    e.shadow_free(hw, dev, g, bytes);
+                    Err(eng_err(x))
+                }
+            }
+        }
+        MSG_GPU_I915_WAIT => {
+            let r = e.wait(hw, a[0] as u32, a[1].min(60_000));
+            if let Some(h) = e.last_hang.take() {
+                println!("[intel-gpu] render: hang found and the engine reset: {}", h);
+            }
+            r.map(|()| [0, 0]).map_err(eng_err)
+        }
+        MSG_GPU_I915_HWS => {
+            let dev = e.hws_dev();
+            let obj = hw.dma.get(&dev).map(|(o, _, _)| o).ok_or(EIO)?;
+            Ok([obj.share(ENDPOINT_DISPLAY_DEV)? as u64, render::HWS_SEQNO as u64])
+        }
+        _ => {
+            let lo = engine::Plat::r32(hw, render::RCS_TIMESTAMP) as u64;
+            let hi = engine::Plat::r32(hw, render::RCS_TIMESTAMP + 4) as u64;
+            Ok([hi << 32 | lo, 0])
+        }
+    }
+}
+
+/// Brings the render engine up in a global-GTT range of its own (128 MiB: rings, status
+/// page, context images and the page directories of up to ~60 address spaces); `test`:
+/// the self tests (NUC run A). `None` (logged) when it does not come up: the display works on.
+fn render_up(d: &mut Drv, test: bool) -> Option<engine::Engine> {
+    let len = 128u64 << 20;
+    let Some(g) = d.space.alloc(len, 2 << 20) else {
+        println!("[intel-gpu] render: no global-GTT space left for the render engine");
+        return None;
+    };
+    let t0 = d.hw.now_us();
+    let mut e = match engine::Engine::new(&mut d.hw, gtt::Space::new(g, g + len)) {
+        Ok(e) => e,
+        Err(x) => {
+            println!("[intel-gpu] render: the engine did not come up: {:?}", x);
+            return None;
+        }
+    };
+    println!("[intel-gpu] render: engine up in {} us (ring 32 KiB, PPGTT 2 GiB per address space, GTT {:#x}+{:#x})", d.hw.now_us() - t0, g, len);
+    // wave14 GR: what the firmware left of bit-6 swizzling (now off everywhere)
+    {
+        let (tc, am, da) = e.swizzle_was;
+        println!("[intel-gpu] render: swizzling was TILECTL {:#x} ARB_MODE {:#x} DISP_ARB_CTL {:#x}; now off", tc, am, da);
+    }
+    if test {
+        let o = selftest::run_all(&mut e, &mut d.hw);
+        for l in &o.lines {
+            println!("[intel-gpu] {}", l);
+        }
+    }
+    Some(e)
+}
+// wave14 GR end
+
 fn handle(d: &mut Drv, msg: &Message) -> Message {
     let a = msg.args;
     let gen = d.gen;
     let r: Result<[u64; 2], i64> = match msg.label as u32 {
         MSG_GPU_INFO => {
-            let flags = GPU_F_CPU_FLUSH | (!d.edid.is_empty()) as u64 * GPU_F_EDID | (d.modes.len().min(255) as u64) << 8;
+            let mut flags = GPU_F_CPU_FLUSH | (!d.edid.is_empty()) as u64 * GPU_F_EDID | (d.modes.len().min(255) as u64) << 8;
+            // wave14 GR: the render engine (a new display-server: what the old one's programs
+            // had goes; the kernel stopped the engine when it went)
+            if d.engine.is_some() {
+                render_new_client(d);
+                flags |= GPU_F_I915 | (d.pci_id as u64) << 32 | (d.pci_rev as u64) << 48;
+            }
             let m = d.modes[0];
             Ok([flags, (m.hdisplay as u64) << 32 | m.vdisplay as u64])
         }
@@ -934,7 +1291,7 @@ fn handle(d: &mut Drv, msg: &Message) -> Message {
             return reply([0, d.edid.len() as u64, u64::from_le_bytes(b[..8].try_into().unwrap()), u64::from_le_bytes(b[8..].try_into().unwrap())]);
         }
         MSG_GPU_ALLOC => d.alloc_buf(a[0]).map(|(h, dev)| [h as u64, dev]),
-        MSG_GPU_RES_CREATE => d.create(a[0] as u32, (a[1] >> 32) as u32, a[1] as u32, a[3]).map(|()| [0, 0]),
+        MSG_GPU_RES_CREATE => d.create(a[0] as u32, (a[1] >> 32) as u32, a[1] as u32, a[3], a[2] as u32 & GPU_RES_X_TILED != 0).map(|()| [0, 0]),
         MSG_GPU_RES_DESTROY => d.destroy(a[0] as u32).map(|()| [0, 0]),
         MSG_GPU_PRESENT => {
             let dm = a[3];
@@ -946,6 +1303,10 @@ fn handle(d: &mut Drv, msg: &Message) -> Message {
             d.reset();
             Ok([0, 0])
         }
+        // wave14 GR begin
+        MSG_GPU_STAGING => staging(d),
+        MSG_GPU_I915_VM | MSG_GPU_I915_CTX | MSG_GPU_I915_MAP | MSG_GPU_I915_EXEC | MSG_GPU_I915_WAIT | MSG_GPU_I915_HWS | MSG_GPU_I915_TIMESTAMP => i915_call(d, msg.label as u32, a),
+        // wave14 GR end
         _ => Err(EINVAL),
     };
     match r {

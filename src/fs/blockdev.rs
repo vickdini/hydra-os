@@ -138,8 +138,67 @@ fn call<R>(endpoint: u32, label: u32, args: [u64; 4], with: impl FnOnce(&mut [u8
     Ok(after(&r, window))
 }
 
+// wave14 GR begin
+/// The disk request through zfs-server when the disk is the one it uses
+/// ([`super::zfs::fsproto::FS_RAW_BLOCK`]): zfs-server attached that driver's window too and
+/// fills it for its own requests at any time (those of vfs-server's clients), so the kernel
+/// must not write there itself. NUC run B: the boot log and a file being written overwrote
+/// each other in the window (28 KiB of the log held the file; a pool block failed its
+/// checksum). `None`: not zfs-server's disk, or no zfs-server (or an older one): the caller
+/// uses the driver directly (nothing else uses the window then).
+fn via_zfs(endpoint: u32, unit: u64, block: u64, buf: &mut [u8], write: bool) -> Option<Result<(), i64>> {
+    use super::zfs::fsproto::{FS_RAW_BLOCK, FS_REPLY, RAW_MAX};
+    const ENXIO: i64 = -6;
+    const ENOSYS: i64 = -38;
+    const EAGAIN: i64 = -11;
+    // (review: the disk zfs-server was seen to use: while zfs-server is not online, during
+    // a restart, it may still use that window; requests for that disk wait for it)
+    static ZFS_DISK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let tag = 1 << 63 | (endpoint as u64);
+    if !service::is_online(ENDPOINT_ZFS_SERVER) {
+        if ZFS_DISK.load(core::sync::atomic::Ordering::Relaxed) == tag {
+            return Some(Err(EAGAIN));
+        }
+        return None;
+    }
+    let _zfs = service::hold_window(ENDPOINT_ZFS_SERVER);
+    let window = service::window(ENDPOINT_ZFS_SERVER)?;
+    for (i, chunk) in buf.chunks_mut(RAW_MAX).enumerate() {
+        let at = block + (i * RAW_MAX) as u64 / BLOCK;
+        if write {
+            window[..chunk.len()].copy_from_slice(chunk);
+        }
+        let how = (endpoint as u64) << 32 | (unit & 0x7FFF_FFFF) << 1 | write as u64;
+        let r = service::call(ENDPOINT_ZFS_SERVER, Message::with_args(FS_RAW_BLOCK, [chunk.len() as u64, 0, at, how]), DISK_TIMEOUT_TICKS);
+        let status = match r {
+            Ok(m) if m.label == FS_REPLY => m.args[0] as i64,
+            _ => -5,
+        };
+        match status {
+            0 => {
+                if !write {
+                    chunk.copy_from_slice(&window[..chunk.len()]);
+                }
+                ZFS_DISK.store(tag, core::sync::atomic::Ordering::Relaxed);
+                static SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                    crate::kprintln!("[blockdev] disk {} unit {}: requests go through zfs-server (its disk)", endpoint, unit);
+                }
+            }
+            // (the first request tells: not its disk, or a server without these requests)
+            ENXIO | ENOSYS if i == 0 => return None,
+            e => return Some(Err(if e < 0 { e } else { -5 })),
+        }
+    }
+    Some(Ok(()))
+}
+// wave14 GR end
+
 /// Reads whole blocks of a disk from `block` into `buf` (a multiple of [`BLOCK`] long).
 fn read_blocks(endpoint: u32, unit: u64, block: u64, buf: &mut [u8]) -> Result<(), i64> {
+    if let Some(r) = via_zfs(endpoint, unit, block, buf, false) {
+        return r;
+    }
     let max = service::WINDOW_SIZE;
     for (i, chunk) in buf.chunks_mut(max).enumerate() {
         let at = block + (i * max) as u64 / BLOCK;
@@ -151,6 +210,11 @@ fn read_blocks(endpoint: u32, unit: u64, block: u64, buf: &mut [u8]) -> Result<(
 
 /// Writes whole blocks of a disk from `data` at `block`.
 fn write_blocks(endpoint: u32, unit: u64, block: u64, data: &[u8]) -> Result<(), i64> {
+    // wave14 GR: (the data is copied: `via_zfs` takes a buffer it may fill)
+    let mut copy = data.to_vec();
+    if let Some(r) = via_zfs(endpoint, unit, block, &mut copy, true) {
+        return r;
+    }
     let max = service::WINDOW_SIZE;
     for (i, chunk) in data.chunks(max).enumerate() {
         let at = block + (i * max) as u64 / BLOCK;

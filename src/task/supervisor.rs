@@ -137,8 +137,8 @@ fn gpu_grants() -> Vec<(u64, u64)> {
 /// as the virtio-gpu driver (never both: each needs its own device).
 static INTEL_GPU_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/drivers/x86_64-unknown-none/release/intel-gpu"));
 
-/// Intel display driver: only with the boot word `intelgpu` and an Intel display device
-/// (never in VMs, never in safe mode).
+/// Intel display driver: by default with a Haswell display device (14-R); never in VMs,
+/// never with `nointelgpu` or in safe mode.
 fn intel_gpu_args() -> Option<Vec<String>> {
     crate::arch::igfx::args()
 }

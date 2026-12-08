@@ -100,6 +100,19 @@ pub const FS_SETXATTR: u32 = 0x3121;
 pub const FS_LISTXATTR: u32 = 0x3122;
 /// Removes extended attribute `name` of an inode.
 pub const FS_REMOVEXATTR: u32 = 0x3123;
+// wave14 GR begin: NUC run B: the kernel's own disk requests (the boot log on the stick's EFI
+// partition) and this server's shared the disk driver's one window: each overwrote the
+// other's data (28 KiB of the log held a file this server was writing; a block of the pool
+// failed its checksum). A disk request of the kernel's to the disk this server uses goes
+// through this server, one request at a time with its own.
+/// The kernel's disk request: `args[0]` the bytes (whole 4 KiB blocks, at most [`RAW_MAX`],
+/// at the window's start), `args[2]` the first block, `args[3]` the driver's endpoint << 32
+/// | the unit << 1 | 1 for a write. `ENXIO`: not this server's disk (the kernel calls the
+/// driver itself, no window is shared then).
+pub const FS_RAW_BLOCK: u32 = 0x3124;
+/// The largest [`FS_RAW_BLOCK`] request.
+pub const RAW_MAX: usize = 128 * 1024;
+// wave14 GR end
 /// Bit position of the mount index in an [`FS_RESOLVE_MNT`] reply.
 pub const MNT_SHIFT: u32 = 48;
 

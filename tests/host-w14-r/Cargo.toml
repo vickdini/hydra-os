@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w14_r"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group R's host unit tests (wave 14): the Intel render engine (ring, PPGTT, contexts, hang reset, batch checker) against a model GPU that executes the ring"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

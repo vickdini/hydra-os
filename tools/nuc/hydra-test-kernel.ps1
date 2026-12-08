@@ -6,6 +6,10 @@
 #   \hydra\options.txt      the start words: the kit's test words are added
 #                           (the original is kept as options.org)
 # and \hydra\test-kernel.txt notes what was put there, with the original kernel's SHA256.
+# A kit with a folder "bin" also adds its files (test programs) to the partition's
+# \hydra\test folder (Hydra reads them from there at start and never stores them in its pool);
+# they are noted ("added: ...") and -Restore deletes them again (a file of that name the stick
+# already had is never replaced).
 # -Restore puts the originals back. Every kernel copy goes to a .tmp file first, is checked
 # by its SHA256 and only then renamed into place; BOOTX64.ORG is checked against the recorded
 # hash before it is trusted or put back.
@@ -109,6 +113,20 @@ function Copy-Checked([string]$src, [string]$dst, [string]$want) {
     $want
 }
 
+# The files an earlier kit added (lines "added: hydra\test\NAME" in test-kernel.txt)
+function Added-Files {
+    if (-not (Test-Path -LiteralPath $note)) { return @() }
+    # (only files directly in hydra\test, never . or ..: review of 14-R)
+    $out = @()
+    foreach ($l in [IO.File]::ReadAllLines($note)) {
+        if ($l -match '^added: hydra\\test\\([^\\/:*?"<>|]+)\s*$') {
+            $n = $Matches[1].Trim()
+            if ($n -ne '' -and $n -notmatch '^\.+$') { $out += "hydra\test\$n" }
+        }
+    }
+    @($out)
+}
+
 # The original kernel's SHA256, as written into test-kernel.txt when BOOTX64.ORG was made
 function Recorded-Hash {
     if (-not (Test-Path -LiteralPath $note)) { return $null }
@@ -175,6 +193,12 @@ try {
             $i = $t.IndexOf($marker)
             if ($i -ge 0) { [IO.File]::WriteAllText($opts, $t.Substring(0, $i)) }
         }
+        foreach ($a in (Added-Files)) {
+            $f = Join-Path $root $a
+            if (Test-Path -LiteralPath $f) { Remove-Item -Force -LiteralPath $f; Say "Removed the test program $a." }
+        }
+        $tdir = Join-Path $root 'hydra\test'
+        if ((Test-Path -LiteralPath $tdir) -and @(Get-ChildItem -Force -LiteralPath $tdir).Count -eq 0) { Remove-Item -Force -LiteralPath $tdir }
         if (Test-Path $note) { Remove-Item -Force $note }
         Say "The start words are as before."
     } else {
@@ -189,13 +213,30 @@ try {
         if (-not (Test-Path $optsOrg) -and -not (Test-Path $optsNone)) {
             if (Test-Path $opts) { Copy-Item $opts $optsOrg } else { Set-Content -Path $optsNone -Value 'there was no options.txt' -Encoding ASCII }
         }
+        # The kit's test programs (checked before anything else changes)
+        $before = @(Added-Files)
+        $added = @($before)
+        $kbin = Join-Path $Kit 'bin'
+        $progs = if (Test-Path $kbin) { @(Get-ChildItem -File -LiteralPath $kbin) } else { @() }
+        foreach ($p in $progs) {
+            $a = "hydra\test\$($p.Name)"
+            if ((Test-Path -LiteralPath (Join-Path $root $a)) -and ($before -notcontains $a)) { throw "The stick already has a file $a; it was left alone." }
+        }
         [void](Copy-Checked (Join-Path $Kit 'BOOTX64.EFI') $kernel)
+        if ($progs.Count -gt 0 -and -not (Test-Path (Join-Path $root 'hydra\test'))) { New-Item -ItemType Directory -Path (Join-Path $root 'hydra\test') | Out-Null }
+        foreach ($p in $progs) {
+            $a = "hydra\test\$($p.Name)"
+            if ($added -notcontains $a) { $added += $a; [IO.File]::AppendAllText($note, "added: $a`r`n") }
+            [void](Copy-Checked $p.FullName (Join-Path $root $a))
+            Say "Test program added: $a"
+        }
         $base = if (Test-Path $optsOrg) { [IO.File]::ReadAllText($optsOrg) } else { '' }
         if ($base -and -not $base.EndsWith("`n")) { $base += "`r`n" }
         $words = [IO.File]::ReadAllText((Join-Path $Kit 'test-words.txt'))
         [IO.File]::WriteAllText($opts, $base + $marker + "`r`n" + $words)
         $kitNote = if (Test-Path (Join-Path $Kit 'kit.txt')) { [IO.File]::ReadAllText((Join-Path $Kit 'kit.txt')) } else { '' }
-        [IO.File]::WriteAllText($note, "original-sha256: $origHash`r`nTest kernel put on " + (Get-Date -Format 'yyyy-MM-dd HH:mm') + "`r`n" + $kitNote)
+        $addedText = ($added | ForEach-Object { "added: $_`r`n" }) -join ''
+        [IO.File]::WriteAllText($note, "original-sha256: $origHash`r`n" + $addedText + "Test kernel put on " + (Get-Date -Format 'yyyy-MM-dd HH:mm') + "`r`n" + $kitNote)
         Say "The test kernel is on the stick (the original is kept)."
         Say "Start words added: $($words.Trim() -replace '\s+', ' ')"
     }

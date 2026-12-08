@@ -2,9 +2,9 @@
 //!
 //! The driver is a ring-3 program (`userland/drivers/intel-gpu`, service `intel_gpu`, on
 //! 14-V's endpoint [`crate::ipc::protocol::ENDPOINT_GPU_DEV`]; display-server is its only
-//! client). It runs **only when asked**: boot word `intelgpu` (`intelgpu=test` also runs
-//! its mode-set self test), an Intel display device at 00:02.0 with its MMIO window below
-//! 4 GiB, and not in safe mode. In VMs (no Intel display device) nothing here does anything.
+//! client). It runs **by default** (since 14-R) when a Haswell display device sits at
+//! 00:02.0 with its MMIO window below 4 GiB; the boot word `nointelgpu` and safe mode turn
+//! it off (`intelgpu=test` also runs its mode-set self test). In VMs (no Intel display device) nothing here does anything.
 //!
 //! The kernel only
 //! - passes the driver its MMIO window (BAR 0: registers and the global GTT, granted), its
@@ -95,6 +95,13 @@ pub fn ggms_mib(ggc: u16) -> u32 {
     }
 }
 
+/// Whether the boot words let the driver run (wave 14 14-R: **on by default** when a
+/// Haswell display is present): off with `nointelgpu` and in safe mode (`safe`). The old
+/// words `intelgpu` / `intelgpu=test` are still accepted (the latter adds the self test).
+pub fn driver_on(has: impl Fn(&[u8]) -> bool) -> bool {
+    !has(b"nointelgpu") && !has(b"safe")
+}
+
 /// The register window the driver needs: registers (2 MiB) and the global GTT (2 MiB).
 pub const MMIO_NEED: u64 = 4 << 20;
 
@@ -141,6 +148,49 @@ pub fn to_console() {
     TO_CONSOLE.fetch_add(1, Ordering::Relaxed);
 }
 
+// wave14 GR begin
+/// Stops the render engine (its ring, then an engine reset), lock-free: when the driver
+/// goes away, before its DMA memory (ring, page tables, context images) is freed, and when
+/// display-server goes (the buffers its programs' batches use are freed with it). Nothing
+/// without the driver. The display is a separate reset domain: the picture stays.
+pub fn render_stop() {
+    let base = MMIO.load(Ordering::Acquire);
+    // (review: only an engine Hydra's driver brought up: a ring the firmware left enabled
+    // is not Hydra's to reset when display-server goes)
+    if base == 0 || !RENDER_GIVEN.load(Ordering::Acquire) {
+        return;
+    }
+    let w = |off: u32, v: u32| unsafe { ((base + off as u64) as *mut u32).write_volatile(v) };
+    // SAFETY: inside the MMIO window (below 4 GiB, in the direct map)
+    let r = |off: u32| unsafe { ((base + off as u64) as *const u32).read_volatile() };
+    if r(0x203C) & 1 == 0 {
+        return; // the ring never ran
+    }
+    w(0x209C, 1 << 24 | 1 << 8); // MI_MODE: stop the ring
+    w(0x941C, 1 << 1); // GDRST: render
+    let mut n = 0u32;
+    while r(0x941C) & 2 != 0 && n < 5_000_000 {
+        core::hint::spin_loop();
+        n += 1;
+    }
+    w(0x203C, 0); // RING_CTL: off
+    RENDER_STOPS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// wave14 GR (review): the driver was started with its render engine (word `intelrender`).
+pub static RENDER_GIVEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Times [`render_stop`] stopped a running render engine (diagnostics).
+pub static RENDER_STOPS: AtomicU32 = AtomicU32::new(0);
+
+/// The render engine's words: `intelrender` offers it (the i915 render node),
+/// `intelrender=test` also runs its self tests at the driver's first start.
+pub fn render_words(has: impl Fn(&[u8]) -> bool) -> (bool, bool) {
+    let test = has(b"intelrender=test");
+    (test || has(b"intelrender"), test)
+}
+// wave14 GR end
+
 #[cfg(target_os = "uefi")]
 mod machine {
     use super::*;
@@ -150,7 +200,7 @@ mod machine {
     /// The graphics device at 00:02.0 if it is Intel's display and the driver is asked for.
     pub fn wanted() -> Option<pci::PciDevice> {
         let words = crate::arch::bootopts::words();
-        if !(words.has(b"intelgpu") || words.has(b"intelgpu=test")) || words.has(b"safe") {
+        if !driver_on(|w| words.has(w)) {
             return None;
         }
         if !crate::arch::igfx_probe::present() {
@@ -208,6 +258,8 @@ mod machine {
         }
         MMIO.store(virt, Ordering::Release);
         let mut a = alloc::vec![alloc::format!("mmio={:#x}", mmio), String::from("dev=00:02.0")];
+        // wave14 GR: the device id and revision (Mesa picks crocus and its tables by them)
+        a.push(alloc::format!("pciid={:#x}:{:#x}", dev.device_id, pci::pci_read_u8(dev.bus, dev.device, dev.function, pci::PCI_REG_REVISION)));
         // The firmware's plane (what the console shows), for a restarted driver too: it finds
         // its predecessor's picture on the screen and keeps it until display-server's next
         // one (no flash of the console in between)
@@ -228,11 +280,28 @@ mod machine {
         if !restart && crate::arch::bootopts::words().has(b"intelgpu=test") {
             a.push(String::from("test"));
         }
+        // wave14 GR: the render engine (self tests at the first start only)
+        let words = crate::arch::bootopts::words();
+        let (render, rtest) = render_words(|w| words.has(w));
+        if render {
+            super::RENDER_GIVEN.store(true, Ordering::Release);
+            a.push(String::from("render"));
+            if rtest && !restart {
+                a.push(String::from("rendertest"));
+            }
+        }
         match crate::ipc::service::msi_line(&dev) {
             Some(line) => a.push(alloc::format!("irq={}", line)),
             None => crate::kprintln!("[igfx] no MSI line for the display; the driver polls"),
         }
         Some(a)
+    }
+
+    /// wave14 GR: whether the render node is offered this boot (the driver runs and the
+    /// word `intelrender` asks for the render engine): `/sys` and `/dev` records.
+    pub fn render_offered() -> bool {
+        let words = crate::arch::bootopts::words();
+        render_words(|w| words.has(w)).0 && wanted().is_some()
     }
 
     /// The driver's grant: the whole MMIO window (4 MiB: registers and global GTT).
@@ -245,4 +314,4 @@ mod machine {
 }
 
 #[cfg(target_os = "uefi")]
-pub use machine::{args, grants, wanted};
+pub use machine::{args, grants, render_offered, wanted};

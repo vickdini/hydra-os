@@ -517,6 +517,7 @@ pub fn boot() -> ! {
     arch::bootlog::prepare_file(); // wave11 GH: \logs\bootNNN.txt on the EFI partition
     arch::crumb::step_fmt(format_args!("boot log file: {}", if arch::bootlog::file_on() { "made" } else { "none" })); // wave11 GH
     let boot_files = fs::ZfsClient::read_boot_files();
+    admin::gltest::stash(); // wave14 GR: NUC run A's test program, from the boot volume (never the pool)
     console::set_color(Color::LightGreen, Color::Black);
     println!("[+] Boot volume: {} files staged for the pool", boot_files.len());
 

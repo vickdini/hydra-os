@@ -522,7 +522,7 @@ fn populate_tree(t: &mut Tree, s: &mut ZfsServer) -> Result<(), i64> {
     t.link(s, &alloc::format!("/dev/dri/by-path/pci-{}-card", v.slot), "../card0")?;
     // wave14 GV begin: the render node of a virtio-gpu that renders 3D (virgl; served by
     // display-server, which tells Mesa it is "virtio_gpu")
-    if crate::arch::virtio_gpu::has_virgl() {
+    if crate::arch::virtio_gpu::has_virgl() || crate::arch::igfx::render_offered() { // wave14 GR: or the Intel render engine (i915)
         let rn = alloc::format!("{}/drm/renderD128", pci);
         t.file(s, &alloc::format!("{}/uevent", rn), "MAJOR=226
 MINOR=128
@@ -772,6 +772,24 @@ MaximumUid=60000
             t.file_bytes(s, "/etc/environment", &env, 0o644)?;
         }
     }
+
+    // wave14 GR begin: KWin on the GPU (OpenGL through crocus) only in a boot whose GL test
+    // passed and that asked for it (src/admin/gltest.rs writes this boot's ID to the marker);
+    // Plasma's startplasma sources this before it starts KWin. Without KWIN_COMPOSE KWin
+    // tries OpenGL first and falls back to software on its own.
+    t.file(
+        s,
+        "/etc/xdg/plasma-workspace/env/hydra-kwin-gl.sh",
+        "# Written by Hydra: GPU compositing only when this boot's GL test passed (boot words gltest kwingl)
+if [ -r /run/hydra-kwin-gl ] && [ \"$(cat /run/hydra-kwin-gl)\" = \"$(cat /proc/sys/kernel/random/boot_id)\" ]; then
+    # empty: KWin tries OpenGL first and falls back to software by itself (startplasma passes
+    # changed variables on, not removed ones)
+    export KWIN_COMPOSE=
+    echo \"hydra: KWin may composite with OpenGL in this boot\" >&2
+fi
+",
+    )?;
+    // wave14 GR end
 
     // ---- The login manager and the script that starts a graphical session ----
     t.file(s, "/usr/share/dbus-1/system.d/org.freedesktop.login1.conf", include_str!("../../../userland/hydra-logind/org.freedesktop.login1.conf"))?;
