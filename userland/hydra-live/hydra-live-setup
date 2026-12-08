@@ -43,6 +43,18 @@ if [ ! -e "$home/.config/hydra-live-prepared" ]; then
     touch "$home/.config/hydra-live-prepared"
     chown -R "$user:" "$home"
 fi
+# wave15 GQ: every start is a new session. Plasma (6.6) restores the programs of the last
+# session on Wayland by their desktop file (~/.local/state/plasmasessionrestorestaterc, written
+# at a logout or restart from the menu), and this home stays on the stick: the installer, open
+# at a restart, came back by itself at the next start (behind the "You are trying Hydra"
+# window). So: no restore (loginMode=emptySession) and no saved session left over.
+mkdir -p "$home/.config" "$home/.local/state"
+printf '[General]
+loginMode=emptySession
+' > "$home/.config/ksmserverrc"
+rm -f "$home/.local/state/plasmasessionrestorestaterc"
+rm -rf "$home/.config/session"
+chown "$user:" "$home/.config" "$home/.config/ksmserverrc" "$home/.local" "$home/.local/state"
 # wave11 GH: with the start word nettest (the kernel then writes /run/hydra/nettest), the
 # network self-test once, about a minute after the session comes up, in the background (its
 # "[nettest]" lines go to the console and so to the boot log)
