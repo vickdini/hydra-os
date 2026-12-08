@@ -504,6 +504,9 @@ pub struct Kms {
     /// The adapter's PCI slot (`GET_UNIQUE`).
     pub slot: alloc::string::String,
     pub stats: Stats,
+    /// wave15 GQ: the boot logo/text held this service's pictures back (`logo_gate`): when
+    /// the hold ends without the gate (the kernel's timeout), the next picture is drawn whole
+    logo_was_held: bool,
     /// Files whose event queue grew (the caller updates their readiness and wakes readers).
     pub woke: Vec<u32>,
     /// Bytes of all live dumb buffers.
@@ -644,6 +647,7 @@ impl Kms {
             vblank: dcore::Vblank::new(refresh_mhz),
             slot,
             stats: Stats::default(),
+            logo_was_held: false,
             woke: Vec::new(),
             total_bytes: Arc::new(AtomicU64::new(0)),
             limits: (FILE_BYTES_MAX, TOTAL_BYTES_MAX),
@@ -1233,8 +1237,16 @@ impl Kms {
     /// at: it ends the hold.
     fn logo_gate(&mut self) -> LogoGate {
         if !self.screen.logo_held() {
+            if core::mem::take(&mut self.logo_was_held) {
+                // The kernel let go (its timeout): the logo's pixels are still on the
+                // screen, so all of the picture, not only its damage
+                self.shown.invalidate();
+                self.drawn_cursor = None;
+                return LogoGate::Full;
+            }
             return LogoGate::Go;
         }
+        self.logo_was_held = true;
         let blank = match self.scanout.as_ref() {
             Some(f) if !f.gpu_drawn => crate::native::picture_blank(&f.src()),
             Some(_) => false,
@@ -1245,6 +1257,7 @@ impl Kms {
             return LogoGate::Hold;
         }
         self.screen.logo_release();
+        self.logo_was_held = false;
         self.shown.invalidate();
         self.drawn_cursor = None;
         LogoGate::Full

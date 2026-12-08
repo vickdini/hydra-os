@@ -759,4 +759,32 @@ fn black_pictures_leave_the_held_boot_logo() {
     assert_eq!(v.logo_releases.load(SeqCst), 1);
 }
 
+#[test]
+fn a_hold_ended_by_the_kernel_draws_the_whole_next_picture() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (mut k, v, env) = new();
+    v.logo.store(1, SeqCst);
+    // Black pictures while held: the logo (0x55) stays
+    let (fb, _h, off) = desktop(&mut k, &env, 0xFF00_0000);
+    assert_eq!(v.pixel(W / 2, H / 2), 0x5555_5555);
+    // The kernel's timeout lets go (word 0) without the service asking
+    v.logo.store(0, SeqCst);
+    // The next update has a small damage rectangle only: all of the picture is drawn anyway
+    fill(&k, off, (W * H * 4) as u64, 0xFF00_0000);
+    let clip: [u16; 4] = [2, 3, 6, 5];
+    let mut b = [0u8; 24];
+    put32(&mut b, 0, fb);
+    put32(&mut b, 12, 1);
+    put64(&mut b, 16, clip.as_ptr() as u64);
+    assert_eq!(call(&mut k, &env, 7, 0xB1, &mut b), 0);
+    assert_eq!(v.pixel(W - 1, H - 1) & 0xFF_FFFF, 0, "no logo pixels left");
+    assert_eq!(v.pixel(W / 2, H / 2) & 0xFF_FFFF, 0);
+    assert_eq!(v.logo_releases.load(SeqCst), 0, "the kernel let go, the service did not ask");
+    // Later damage is partial again
+    fill(&k, off, (W * H * 4) as u64, 0xFF11_2233);
+    assert_eq!(call(&mut k, &env, 7, 0xB1, &mut b), 0);
+    assert_eq!(v.pixel(2, 3), 0xFF11_2233);
+    assert_eq!(v.pixel(W - 1, H - 1) & 0xFF_FFFF, 0, "outside the clip");
+}
+
 // wave15 GQ end

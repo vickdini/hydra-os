@@ -76,13 +76,19 @@ static HOLD_WORD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUs
 /// Ticks the logo has been held.
 static HOLD_TICKS: AtomicU32 = AtomicU32::new(0);
 /// The longest hold: the session's pictures show after this many ticks whatever they are.
-const HOLD_MAX_TICKS: u32 = 60 * 100;
+const HOLD_MAX_TICKS: u32 = 120 * 100; // (a cold first start from a stick can be slow; under the 150 s reveal)
 /// Switches the screen to the console like Ctrl+Alt+F1 (set by `ipc::screen`; Esc during a
 /// hold), as a `fn()` address (0: none).
 static CONSOLE_SWITCH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 /// Esc (or the timeout) brought the boot's text back: the next session that takes the screen
 /// is held behind the text (as behind the logo), not shown black until its first picture.
 static BOOT_TEXT: AtomicBool = AtomicBool::new(false);
+/// The pending reveal was asked for with Esc (not by the timeout): it also goes through a
+/// hold (the console as with Ctrl+Alt+F1), the timeout's does not.
+static REVEAL_ESC: AtomicBool = AtomicBool::new(false);
+/// The timeout's reveal has fired for this logo (it fires once, at or after
+/// [`REVEAL_AFTER_TICKS`], when neither held nor shutting down).
+static REVEAL_FIRED: AtomicBool = AtomicBool::new(false);
 // wave15 GQ end
 
 /// Whether boot messages stay off the screen (the console checks before drawing).
@@ -191,6 +197,10 @@ pub fn escape_pressed() -> bool {
     if !is_active() {
         return false;
     }
+    // Esc asks for the text for the rest of this session: a later shutdown shows it too (not
+    // so for the timeout's reveal or a panic)
+    SHUTDOWN_TEXT.store(true, Ordering::Relaxed);
+    REVEAL_ESC.store(true, Ordering::Relaxed);
     request_reveal();
     true
 }
@@ -204,6 +214,9 @@ pub fn shutdown_screen(text: &str, spin: bool) -> bool {
     if !shutdown_wanted() || !crate::task::is_active() {
         return false;
     }
+    // (set first: a hold must not start and the timeout's reveal must not fire while the
+    // screen is being taken; if show() fails the text console stays, and SHUTTING_DOWN only
+    // keeps those off for the rest of the shutdown, as wanted)
     SHUTTING_DOWN.store(true, Ordering::Relaxed);
     if !is_active() && !show() {
         return false;
@@ -239,6 +252,7 @@ pub fn decide() {
     SHUTDOWN_TEXT.store(false, Ordering::Relaxed);
     HOLD.store(false, Ordering::Relaxed);
     BOOT_TEXT.store(false, Ordering::Relaxed);
+    REVEAL_ESC.store(false, Ordering::Relaxed);
     if want && !crate::console::is_standalone_video() {
         uefi::system::with_stdout(|o| {
             let _ = o.clear();
@@ -331,6 +345,7 @@ fn show() -> bool {
     spinner.draw(0);
     *SPINNER.lock() = Some(spinner);
     TICKS.store(0, Ordering::Relaxed);
+    REVEAL_FIRED.store(false, Ordering::Relaxed); // wave15 GQ
     ACTIVE.store(true, Ordering::Release);
     true
 }
@@ -355,7 +370,8 @@ pub fn tick() {
     let t = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
     // (wave15 GQ: not during a shutdown: the stick prompt waits as long as it takes; nor
     // while held: the desktop has the screen)
-    if t == REVEAL_AFTER_TICKS && !SHUTTING_DOWN.load(Ordering::Relaxed) && !held {
+    // (>=, once: a tick skipped while held or shutting down does not lose it)
+    if t >= REVEAL_AFTER_TICKS && !SHUTTING_DOWN.load(Ordering::Relaxed) && !held && !REVEAL_FIRED.swap(true, Ordering::Relaxed) {
         REVEAL_DUE.store(true, Ordering::Relaxed);
         WAKE.wake_all(); // wave15 GQ
     }
@@ -389,6 +405,13 @@ pub fn request_reveal() {
 /// Called where the console waits for keys (task context): shows the text when asked.
 pub fn poll() {
     if REVEAL_DUE.swap(false, Ordering::Relaxed) {
+        // wave15 GQ: the timeout's reveal when a session took the screen since (a hold
+        // began between the tick and here): the session's picture is about to come, the
+        // console is not forced over it (Esc's reveal is: Ctrl+Alt+F1)
+        if is_held() && !REVEAL_ESC.load(Ordering::Relaxed) {
+            return;
+        }
+        REVEAL_ESC.store(false, Ordering::Relaxed);
         end();
     }
 }

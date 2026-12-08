@@ -350,9 +350,10 @@ fn blank_pictures_are_judged_on_a_grid() {
     let src = |v: &Vec<u8>| Src { base: v.as_ptr(), len: v.len() as u64, offset: 0, pitch, width: w, height: h };
     assert!(picture_blank(&src(&v)));
     // A dot between the grid's points is not seen; one on a point is
-    v[(0 * pitch + 0 * 4) as usize] = 9;
-    assert!(picture_blank(&src(&v)), "(0, 0) is not a grid point");
-    let (x, y) = (w / 128, h / 72);
+    // (160 x 90 points: at 200 x 100 the columns are 0, 1, 3, 4, 5, ...: 2 is not one)
+    v[(0 * pitch + 2 * 4) as usize] = 9;
+    assert!(picture_blank(&src(&v)), "(2, 0) is not a grid point");
+    let (x, y) = (0, 3 * h / 180); // (row 1 of the grid: outside the short buffer below)
     v[(y * pitch + x * 4 + 1) as usize] = 1;
     assert!(!picture_blank(&src(&v)));
     // Short buffers and empty pictures

@@ -162,7 +162,7 @@ fn the_logo_is_held_until_the_session_draws() {
 }
 
 #[test]
-fn a_hold_ends_after_a_minute_or_with_the_console() {
+fn a_hold_ends_after_two_minutes_or_with_the_console() {
     let _g = setup();
     video(320, 240);
     quiet_boot();
@@ -170,8 +170,8 @@ fn a_hold_ends_after_a_minute_or_with_the_console() {
     k::console::enable_standalone_video(true);
     assert!(splash::hold_for_session(&WORD));
     vc::release_display().unwrap();
-    // A session that never draws: the hold ends after 60 s
-    for _ in 0..5_999 {
+    // A session that never draws: the hold ends after 120 s
+    for _ in 0..11_999 {
         splash::tick();
     }
     assert!(splash::is_held());
@@ -228,10 +228,12 @@ fn after_esc_at_boot_the_text_is_held_for_the_session() {
     quiet_boot();
     splash::start();
     k::console::enable_standalone_video(true);
-    // Esc: the text comes back
+    // Esc: the text comes back, and a shutdown of this session keeps it (review item 3)
+    assert!(splash::shutdown_wanted());
     assert!(splash::escape_pressed());
     splash::poll();
     assert!(!splash::is_active() && !vc::display_released());
+    assert!(!splash::shutdown_wanted(), "Esc at boot: text at shutdown too");
     // The session takes the screen: held behind the text until its first real picture
     assert!(splash::hold_for_session(&WORD));
     assert_eq!(WORD.load(Ordering::SeqCst), 1);
@@ -247,5 +249,54 @@ fn after_esc_at_boot_the_text_is_held_for_the_session() {
     assert_eq!(WORD.load(Ordering::SeqCst), 0);
     // Only the first session after the Esc: a later take is not held
     assert!(!splash::hold_for_session(&WORD));
+    vc::reclaim_display();
+}
+
+#[test]
+fn the_timeout_reveal_is_not_lost_and_not_forced_over_a_session() {
+    let _g = setup();
+    video(320, 240);
+    quiet_boot();
+    splash::start();
+    k::console::enable_standalone_video(true);
+    // 50 s of logo, then held past the 150 s mark: no reveal while held
+    for _ in 0..5_000 {
+        splash::tick();
+    }
+    assert!(splash::hold_for_session(&WORD));
+    vc::release_display().unwrap();
+    for _ in 0..11_000 {
+        splash::tick();
+    }
+    assert!(splash::is_held());
+    splash::poll();
+    assert!(splash::is_held(), "no reveal over the session");
+    // The session draws: the hold ends; the logo is gone with it, nothing to reveal
+    WORD.store(2, Ordering::SeqCst);
+    splash::tick();
+    assert!(!splash::is_held() && !splash::is_active());
+    vc::reclaim_display();
+    // A logo that is never held: the reveal comes at 150 s (once), and the timeout reveal
+    // keeps a later shutdown on the logo (only Esc asks for text)
+    quiet_boot();
+    splash::start();
+    for _ in 0..15_000 {
+        splash::tick();
+    }
+    splash::poll();
+    assert!(!splash::is_active(), "revealed at 150 s");
+    assert!(splash::shutdown_wanted());
+    // A reveal due when a hold begins before the poll: the session is not covered
+    quiet_boot();
+    splash::start();
+    for _ in 0..15_000 {
+        splash::tick();
+    }
+    assert!(splash::hold_for_session(&WORD));
+    vc::release_display().unwrap();
+    splash::poll();
+    assert!(splash::is_held(), "the timeout reveal does not end a hold");
+    WORD.store(2, Ordering::SeqCst);
+    splash::tick();
     vc::reclaim_display();
 }

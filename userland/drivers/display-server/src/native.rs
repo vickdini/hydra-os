@@ -96,12 +96,13 @@ pub trait Screen: Send {
 
 // wave15 GQ begin
 /// Whether picture `s` is all black (red, green and blue 0; the fourth byte is not looked
-/// at), judged from a grid of 64 x 36 points: the boot logo stays for such pictures.
+/// at), judged from a grid of 160 x 90 points (one in 8 x 8 pixels at 1280 x 720; any point not
+/// black is content): the boot logo stays for such pictures.
 pub fn picture_blank(s: &Src) -> bool {
     if s.width == 0 || s.height == 0 || s.base.is_null() {
         return true;
     }
-    let (nx, ny) = (64u32.min(s.width), 36u32.min(s.height));
+    let (nx, ny) = (160u32.min(s.width), 90u32.min(s.height));
     for j in 0..ny {
         let y = (2 * j + 1) * s.height / (2 * ny);
         for i in 0..nx {
