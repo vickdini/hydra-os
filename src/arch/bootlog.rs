@@ -629,6 +629,11 @@ pub fn check_pool() {
     if crate::fs::zfs::disk_info().is_some() {
         return;
     }
+    // wave15 GR: the whole pool runs from RAM (the stick may be gone): not a missing disk,
+    // so no text reveal and no restart
+    if crate::fs::toram::runs_from_ram() {
+        return;
+    }
     crate::kprintln!("[bootlog] the pool's disk was not found");
     // wave15 GU: Hydra cannot start properly without its disk: the text shows, not the logo
     // (also when the log goes to no file)
