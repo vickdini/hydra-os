@@ -105,6 +105,13 @@ pub fn detect() {
     *INFO.lock() = Some(info);
 }
 
+/// wave15 GR: a live session started from the stick (the live flag on a GPT partition; not
+/// the image build's live ISO): its pool may be copied into RAM.
+pub fn live_stick() -> bool {
+    let i = info();
+    i.live && i.boot_part.is_some()
+}
+
 /// The disk driver argument naming the boot partition, if the kernel came from one.
 pub fn driver_arg() -> Option<alloc::string::String> {
     info().boot_part.map(|g| alloc::format!("boot_part={}", crate::fs::gpt::guid_string(&g)))

@@ -158,6 +158,16 @@ fn menu(wait: u32) -> Option<&'static str> {
     out("    8  Test: memory from firmware blocks (fwmem=new)\r\n");
     out("    9  Test: 7 and 8 (as runs 11-13)\r\n");
     out("    0  Test: memory layout as before wave 12 (high=off)\r\n\r\n"); // wave12 GV
+    // wave15 GR begin: the live stick: how much of it goes into memory (entry 1 chooses by
+    // the RAM: all of it, only the installer, or nothing)
+    let live = read_small("\\hydra\\live", &mut [0u8; 16]).is_some();
+    if live {
+        out("    M  Copy all of Hydra into memory: the stick can then be removed\r\n");
+        out("    I  Copy only the installer into memory\r\n");
+        out("    S  Run from the USB stick (copy nothing into memory)\r\n\r\n");
+    }
+    let keys = if live { "0 to 9, M, I or S" } else { "0 to 9" };
+    // wave15 GR end
     if wait == 0 {
         return None;
     }
@@ -174,7 +184,7 @@ fn menu(wait: u32) -> Option<&'static str> {
         if m.counting && m.left / 10 != shown {
             shown = m.left / 10;
             let mut line = crate::console::FixedBuf::new();
-            let _ = core::fmt::Write::write_fmt(&mut line, format_args!("\r  Press 0 to 9. Starting entry 1 in {} s ", shown));
+            let _ = core::fmt::Write::write_fmt(&mut line, format_args!("\r  Press {}. Starting entry 1 in {} s ", keys, shown)); // wave15 GR: keys
             out(line.as_str());
         }
         let key = uefi::system::with_stdin(|i| i.read_key().ok().flatten()).map(|k| match k {
@@ -194,7 +204,10 @@ fn menu(wait: u32) -> Option<&'static str> {
             was_counting = false;
             // (the firmware restarts the machine after 5 minutes in a boot program otherwise)
             let _ = uefi::boot::set_watchdog_timer(0, 0x10000, None);
-            out("\r  Press 0 to 9 (entry 1 starts after 30 s without a key).   ");
+            // wave15 GR: the keys
+            let mut line = crate::console::FixedBuf::new();
+            let _ = core::fmt::Write::write_fmt(&mut line, format_args!("\r  Press {} (entry 1 starts after 30 s without a key).   ", keys));
+            out(line.as_str());
         }
         uefi::boot::stall(core::time::Duration::from_millis(100));
     }

@@ -47,6 +47,7 @@ pub mod zfs {
     pub mod spa;
     pub mod zap;
     pub mod zpl;
+    pub mod toram; // wave15 GR: the live session copied into RAM
 }
 
 /// Path resolution over the server (the kernel's `fs::client` helpers).
@@ -81,6 +82,8 @@ pub mod arch {
 
 /// Calls to the disk driver, as the kernel's `ipc` module made them.
 mod rawblock; // wave14 GR
+/// The RAM disk's memory and status page (the live session copied into RAM).
+mod ramdisk; // wave15 GR
 
 pub mod ipc {
     pub use hydra_rt::protocol;
@@ -292,7 +295,9 @@ fn main(args: &[&str]) {
     }
     // disk=usb: the pool is on a USB disk (there is no ATA or SATA disk)
     let usb = args.iter().any(|a| *a == "disk=usb");
-    if let Err(e) = zfs_init(usb) {
+    // wave15 GR: toram=... ram_mib=N: a live stick (the pool may be copied into RAM)
+    let toram = ramdisk::Args::parse(args);
+    if let Err(e) = zfs_init(usb, &toram) {
         hydra_rt::println!("[zfs-server] {}", e);
         return;
     }
@@ -475,7 +480,7 @@ fn raw_block(kwin: &mut [u8], a: [u64; 4]) -> i64 {
 ///
 /// # Errors
 /// Static error string if disk driver is unavailable.
-fn zfs_init(usb: bool) -> Result<(), &'static str> {
+fn zfs_init(usb: bool, toram: &ramdisk::Args) -> Result<(), &'static str> {
     if usb {
         ipc::service::use_disk(ipc::protocol::ENDPOINT_USB_DISK, 0);
     }
@@ -493,7 +498,23 @@ fn zfs_init(usb: bool) -> Result<(), &'static str> {
         // as the first USB disk holding a pool
         hydra_rt::println!("[zfs-server] the pool is on a USB disk");
     }
-    let server = ZfsServer::new();
+    // wave15 GR begin: on a live stick, the pool may be in RAM already (this server was
+    // restarted: never the stick then), or be copied there now (before this server registers:
+    // the kernel waits while the copy makes progress and shows it under the boot logo)
+    let server = if toram.ask.is_some() {
+        match ramdisk::resume() {
+            ramdisk::Resume::Ram(vdev) => ZfsServer::on(vdev),
+            ramdisk::Resume::Stick => ZfsServer::new(),
+            ramdisk::Resume::Fresh => {
+                let mut s = ZfsServer::new();
+                ramdisk::start(&mut s, toram);
+                s
+            }
+        }
+    } else {
+        ZfsServer::new()
+    };
+    // wave15 GR end
     *ZFS_SERVER.lock() = Some(server);
     Ok(())
 }

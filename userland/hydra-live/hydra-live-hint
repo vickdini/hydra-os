@@ -40,7 +40,21 @@ f = title.font()
 f.setPointSizeF(f.pointSizeF() * 1.6)
 title.setFont(f)
 box.addWidget(title)
-text = QLabel("Hydra is running from the USB stick. Nothing you do here is saved to this computer, "
+# wave15 GR: where Hydra runs from (/run/hydra/toram: the pool copied into memory at start)
+toram = {}
+try:
+    with open("/run/hydra/toram") as f:
+        toram = dict(l.rstrip("\n").split("=", 1) for l in f if "=" in l)
+except OSError:
+    pass
+if toram.get("stick_removable") == "1":
+    where = "Hydra is running from this computer's memory: you can remove the USB stick now."
+elif toram.get("state") == "active" and toram.get("mode") == "install":
+    where = "Hydra is running from the USB stick (the installer is in memory)."
+else:
+    where = "Hydra is running from the USB stick."
+print(time.ctime(), "toram:", toram.get("mode", "-"), toram.get("state", "-"), file=log, flush=True)
+text = QLabel(where + " Nothing you do here is saved to this computer, "
               "and nothing on it is changed.\n\nTo keep Hydra, click \"Install Hydra\" (also on the desktop).")
 text.setWordWrap(True)
 text.setMinimumWidth(420)

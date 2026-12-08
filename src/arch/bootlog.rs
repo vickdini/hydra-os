@@ -548,6 +548,14 @@ fn writer_task() {
         if write_out(&end, false, 60_000) {
             failures = 0;
         } else {
+            // wave15 GR begin: Hydra runs from memory and its stick was removed: the log stays
+            // in memory (`logring`), said once, and no more tries
+            if crate::fs::toram::runs_from_ram() && boot_disk().map_or(true, |idx| !disk_present(idx, &mut [0u8; 512])) {
+                crate::kprintln!("[bootlog] the USB stick was removed (Hydra runs from memory): the log stays in memory from now on, not written to the stick");
+                STOPPED.store(true, Ordering::Release);
+                crate::task::exit();
+            }
+            // wave15 GR end
             failures += 1;
             if failures == 3 {
                 crate::kprintln!("[bootlog] the log file could not be written 3 times; trying again every minute");
