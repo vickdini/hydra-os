@@ -195,7 +195,8 @@ fn every_render_command_of_genxml_is_decoded_and_passes() {
         let min = c.5.max(c.4).max(1);
         for len in [min, min + 1, min + 7] {
             let (h, n) = header(c, len);
-            if c.2 == 0 && len != min {
+            // (a fixed command in its one length only: others are refused, tested below)
+            if (c.2 == 0 || c.5 != 0) && len != min {
                 continue;
             }
             let mut b = vec![h];
@@ -214,7 +215,7 @@ fn every_render_command_of_genxml_is_decoded_and_passes() {
         let mut starts = Vec::new();
         for _ in 0..60 {
             let c = render[rnd(render.len() as u32) as usize];
-            let len = c.5.max(c.4).max(1) + if c.2 == 0 { 0 } else { rnd(5) };
+            let len = c.5.max(c.4).max(1) + if c.2 == 0 || c.5 != 0 { 0 } else { rnd(5) };
             let (h, n) = header(c, len);
             starts.push(b.len());
             b.push(h);
@@ -274,4 +275,63 @@ fn mi_commands_crocus_uses_pass_and_the_others_are_refused() {
         b.push(end);
         assert!(check_batch(&b).is_err(), "{} passed", c.6);
     }
+}
+
+#[test]
+fn a_fixed_command_with_another_length_field_is_refused() {
+    // review of 14-R: the length field drove the decode even for fixed commands, so a
+    // PIPE_CONTROL with field 0xFF hid 252 dwords from the checker (the hardware may stop
+    // after its 5). Every fixed command of the table, with every other field value.
+    let mut n_fixed = 0;
+    for &(mask, value, lmask, shift, bias, fixed, name) in GEN75_COMMANDS {
+        if fixed == 0 || lmask == 0 {
+            continue;
+        }
+        n_fixed += 1;
+        let base = value & !lmask;
+        let right = ((fixed - bias) << shift) & lmask;
+        assert_eq!(command(base | right), Some((name, fixed as usize)), "{name}");
+        let want = fixed - bias;
+        for field in [0, 1, want.wrapping_sub(1), want + 1, lmask >> shift] {
+            let f = (field << shift) & lmask;
+            if f == right || field > lmask >> shift {
+                continue;
+            }
+            let h = base | f;
+            assert!(h & mask == value);
+            assert_eq!(command(h), None, "{name} with field {field}");
+            // in a batch: refused at that command
+            let mut b = vec![h];
+            b.extend(std::iter::repeat(0).take(300));
+            b.push(MI_BATCH_BUFFER_END);
+            assert_eq!(check_batch(&b), Err(Refused::Command(0, h)), "{name} with field {field}");
+        }
+    }
+    assert!(n_fixed > 50, "{n_fixed}");
+    // the ones the review named
+    for (h, n) in [(PIPE_CONTROL, 5), (MI_SRM, 3)] {
+        assert_eq!(command_len(h), Some(n));
+    }
+    assert_eq!(command_len(PIPE_CONTROL | 0xFF), None);
+    assert_eq!(command_len((PIPE_CONTROL & !0xFF) | 2), None);
+    // the variable ones keep their field: LRI with 2 registers, SDI's qword form
+    assert_eq!(command_len(mi_lri(2)), Some(5));
+    assert_eq!(command_len(MI_STORE_DWORD_IMM + 1), Some(5));
+}
+
+#[test]
+fn chicken_and_scratch_registers_take_only_the_atomics_bits() {
+    // review of 14-R: SCRATCH1 and ROW_CHICKEN3 were loadable whole (Linux masks them)
+    let lri = |r: u32, v: u32| vec![mi_lri(1), r, v, MI_BATCH_BUFFER_END];
+    assert_eq!(check_batch(&lri(0xB038, 1 << 27)), Ok(()));
+    assert_eq!(check_batch(&lri(0xB038, 0)), Ok(()));
+    assert_eq!(check_batch(&lri(0xB038, 1)), Err(Refused::Register(0, 0xB038)));
+    assert_eq!(check_batch(&lri(0xE49C, 1 << 22 | 1 << 6)), Ok(()));
+    assert_eq!(check_batch(&lri(0xE49C, 1 << 22)), Ok(()));
+    assert_eq!(check_batch(&lri(0xE49C, 0xFFFF_FFFF)), Err(Refused::Register(0, 0xE49C)));
+    // never from memory or another register
+    assert_eq!(check_batch(&[MI_LRM, 0xE49C, 0x1000, MI_BATCH_BUFFER_END]), Err(Refused::Register(0, 0xE49C)));
+    assert_eq!(check_batch(&[MI_LRM, 0x2600, 0x1000, MI_BATCH_BUFFER_END]), Ok(()));
+    // the L3 configuration stays whole
+    assert_eq!(check_batch(&lri(0xB020, 0xFFFF_FFFC)), Ok(()));
 }

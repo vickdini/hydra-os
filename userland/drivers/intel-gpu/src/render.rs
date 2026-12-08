@@ -303,6 +303,23 @@ pub fn register_allowed(reg: u32) -> bool {
     ) && reg & 3 == 0
 }
 
+/// wave14 GR (review): registers a batch may load only some bits of (Linux's Haswell list
+/// gives these two a mask): SCRATCH1 only its L3 data-atomics disable (bit 27), ROW_CHICKEN3
+/// (masked) only its L3 global-atomics disable (bit 6 and its mask bit 22): what crocus's L3
+/// set-up writes. The L3 configuration registers stay whole, as in Linux's list.
+pub fn value_allowed(reg: u32, v: u32) -> bool {
+    match reg {
+        0xB038 => v & !(1 << 27) == 0,
+        0xE49C => v & !(1 << 6 | 1 << 22) == 0,
+        _ => true,
+    }
+}
+
+/// Whether [`value_allowed`] restricts `reg` (no load from memory or another register).
+pub fn value_checked(reg: u32) -> bool {
+    matches!(reg, 0xB038 | 0xE49C)
+}
+
 // The render engine's Gen 7.5 commands: header mask and value, length field, bias, from
 // Mesa's genxml (tools/genxml_lengths.py; a wrong length would make the checker read data
 // as commands: NUC run A2 refused crocus's first batch after 3DSTATE_VF_STATISTICS, 0x680B,
@@ -310,11 +327,21 @@ pub fn register_allowed(reg: u32) -> bool {
 include!("gen75_cmds.rs");
 
 /// The command of Gen 7.5's render engine whose header is `h`: its name and dword length;
-/// `None` for anything else (2D, video-engine and reserved headers).
+/// `None` for anything else (2D, video-engine and reserved headers) and for a command of
+/// fixed length whose length field says otherwise (as Linux's CMD_DESC_FIXED: the checker
+/// and the hardware must never disagree on where the next command starts; review of 14-R).
 pub fn command(h: u32) -> Option<(&'static str, usize)> {
     let &(_, _, lmask, shift, bias, fixed, name) = GEN75_COMMANDS.iter().find(|c| h & c.0 == c.1)?;
     let n = if lmask == 0 { fixed.max(1) } else { ((h & lmask) >> shift) + bias };
+    if fixed != 0 && n != fixed {
+        return None;
+    }
     Some((name, n as usize))
+}
+
+/// The table's entry for header `h` whatever its length field says (logs only).
+pub fn command_name(h: u32) -> Option<&'static str> {
+    GEN75_COMMANDS.iter().find(|c| h & c.0 == c.1).map(|c| c.6)
 }
 
 /// The dword length of the command starting with `h` ([`command`]).
@@ -355,7 +382,7 @@ pub fn check_batch(b: &[u32]) -> Result<(), Refused> {
                         return Err(Refused::Command(i, h));
                     }
                     for p in c[1..].chunks(2) {
-                        if !register_allowed(p[0]) {
+                        if !register_allowed(p[0]) || !value_allowed(p[0], p[1]) {
                             return Err(Refused::Register(i, p[0]));
                         }
                     }
@@ -368,10 +395,14 @@ pub fn check_batch(b: &[u32]) -> Result<(), Refused> {
                     if n < 3 || !register_allowed(c[1]) {
                         return Err(Refused::Register(i, c.get(1).copied().unwrap_or(0)));
                     }
+                    // (a register with checked values only from an immediate load)
+                    if op == 0x29 && value_checked(c[1]) {
+                        return Err(Refused::Register(i, c[1]));
+                    }
                 }
                 0x2A => {
                     // MI_LOAD_REGISTER_REG (Haswell): both registers
-                    if n < 3 || !register_allowed(c[1]) || !register_allowed(c[2]) {
+                    if n < 3 || !register_allowed(c[1]) || !register_allowed(c[2]) || value_checked(c[2]) {
                         return Err(Refused::Register(i, c.get(1).copied().unwrap_or(0)));
                     }
                 }

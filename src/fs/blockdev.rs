@@ -150,7 +150,15 @@ fn via_zfs(endpoint: u32, unit: u64, block: u64, buf: &mut [u8], write: bool) ->
     use super::zfs::fsproto::{FS_RAW_BLOCK, FS_REPLY, RAW_MAX};
     const ENXIO: i64 = -6;
     const ENOSYS: i64 = -38;
+    const EAGAIN: i64 = -11;
+    // (review: the disk zfs-server was seen to use: while zfs-server is not online, during
+    // a restart, it may still use that window; requests for that disk wait for it)
+    static ZFS_DISK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let tag = 1 << 63 | (endpoint as u64);
     if !service::is_online(ENDPOINT_ZFS_SERVER) {
+        if ZFS_DISK.load(core::sync::atomic::Ordering::Relaxed) == tag {
+            return Some(Err(EAGAIN));
+        }
         return None;
     }
     let _zfs = service::hold_window(ENDPOINT_ZFS_SERVER);
@@ -171,6 +179,7 @@ fn via_zfs(endpoint: u32, unit: u64, block: u64, buf: &mut [u8], write: bool) ->
                 if !write {
                     chunk.copy_from_slice(&window[..chunk.len()]);
                 }
+                ZFS_DISK.store(tag, core::sync::atomic::Ordering::Relaxed);
                 static SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
                 if !SAID.swap(true, core::sync::atomic::Ordering::Relaxed) {
                     crate::kprintln!("[blockdev] disk {} unit {}: requests go through zfs-server (its disk)", endpoint, unit);

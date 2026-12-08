@@ -314,7 +314,12 @@ fn main(args: &[&str]) {
         // wave7 G7-1 begin: vfs-server's requests are in its own window (attached here
         // the first time), the kernel's in this server's
         let vfs = msg.args[1] == FS_CLIENT_VFS;
-        // wave14 GR: a disk request of the kernel's (never vfs-server's)
+        // wave14 GR: a disk request of the kernel's (never vfs-server's). The IPC layer does
+        // not tell this server who sent a request, so "the kernel" is args[1] alone: only the
+        // kernel and vfs-server may call this endpoint, and vfs-server could pose as the
+        // kernel. Its data would still be what the kernel left in this server's window
+        // (vfs-server writes only its own), and the pool view (unit 0) is refused: a trusted
+        // service misbehaving, not a program's reach.
         if msg.label as u32 == FS_RAW_BLOCK {
             let status = if vfs { -1 } else { raw_block(srv.window(), msg.args) };
             return Message::new(FS_REPLY as u64, [status as u64, 0, 0, 0]);

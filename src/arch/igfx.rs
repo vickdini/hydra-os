@@ -155,7 +155,9 @@ pub fn to_console() {
 /// without the driver. The display is a separate reset domain: the picture stays.
 pub fn render_stop() {
     let base = MMIO.load(Ordering::Acquire);
-    if base == 0 {
+    // (review: only an engine Hydra's driver brought up: a ring the firmware left enabled
+    // is not Hydra's to reset when display-server goes)
+    if base == 0 || !RENDER_GIVEN.load(Ordering::Acquire) {
         return;
     }
     let w = |off: u32, v: u32| unsafe { ((base + off as u64) as *mut u32).write_volatile(v) };
@@ -174,6 +176,9 @@ pub fn render_stop() {
     w(0x203C, 0); // RING_CTL: off
     RENDER_STOPS.fetch_add(1, Ordering::Relaxed);
 }
+
+/// wave14 GR (review): the driver was started with its render engine (word `intelrender`).
+pub static RENDER_GIVEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Times [`render_stop`] stopped a running render engine (diagnostics).
 pub static RENDER_STOPS: AtomicU32 = AtomicU32::new(0);
@@ -279,6 +284,7 @@ mod machine {
         let words = crate::arch::bootopts::words();
         let (render, rtest) = render_words(|w| words.has(w));
         if render {
+            super::RENDER_GIVEN.store(true, Ordering::Release);
             a.push(String::from("render"));
             if rtest && !restart {
                 a.push(String::from("rendertest"));

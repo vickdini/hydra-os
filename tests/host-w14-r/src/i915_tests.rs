@@ -714,3 +714,22 @@ fn a_file_closed_on_a_hung_batch_keeps_its_pages_until_the_reset() {
     assert_eq!(k.i915_closing(), 0);
     assert!(weak.upgrade().is_none(), "freed after the reset");
 }
+
+#[test]
+fn hostile_sizes_alignments_and_offsets_are_refused_not_fatal() {
+    // review of 14-R: exec_object2.alignment above 2^63 made next_power_of_two() wrap to 0
+    // and display-server divide by it; a PINNED offset near 2^64 overflowed `a + len`
+    use crate::kms::i915::{VaSpace, VA_BASE, VA_END};
+    let mut s = VaSpace::new(VA_BASE, VA_END);
+    for align in [(1u64 << 63) + 1, u64::MAX, 1 << 40] {
+        assert_eq!(s.alloc(4096, align), None, "{align:#x}");
+    }
+    assert_eq!(s.alloc(u64::MAX, 0), None);
+    assert_eq!(s.alloc(u64::MAX - 4095, 4096), None);
+    assert!(!s.take(u64::MAX - 100, 4096));
+    assert!(!s.take(VA_BASE, u64::MAX));
+    assert!(!s.take(VA_END - 4096, u64::MAX - 10));
+    // the space is untouched
+    assert_eq!(s.alloc(4096, 4096), Some(VA_BASE));
+    assert!(s.take(VA_BASE + 4096, 4096));
+}

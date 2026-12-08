@@ -254,3 +254,63 @@ fn shadows_at_reused_global_addresses_never_fault() {
     assert_eq!(g.ggtt_faults, 0);
     assert_eq!(e.stats.resets, 0);
 }
+
+#[test]
+fn a_failed_map_leaves_no_entry_behind() {
+    // review of 14-R: a page table that could not be made half way left the entries already
+    // written live (and no mapping to undo them)
+    let (mut g, mut e) = up();
+    let vm = e.vm_new(&mut g).unwrap();
+    let mem = g.dma(12 << 20).unwrap();
+    let live = g.dma_live;
+    // 12 MiB from 0x20_0000 spans 4 page tables: the second one fails
+    g.dma_left = Some(1);
+    assert!(matches!(e.map(&mut g, vm, 0x20_0000, mem, 12 << 20, true), Err(Err::NoMemory)));
+    g.dma_left = None;
+    assert_eq!(g.dma_live, live, "the table made before the failure went back");
+    // nothing mapped: the range is free and maps whole now
+    e.map(&mut g, vm, 0x20_0000, mem, 12 << 20, true).unwrap();
+    e.unmap(&mut g, vm, 0x20_0000).unwrap();
+}
+
+#[test]
+fn memory_goes_only_when_nothing_runs() {
+    // review of 14-R: vm_free and ctx_free freed after a 2 s wait whose timeout was
+    // ignored; a batch that keeps moving is only called hung after 6 s
+    let (mut g, mut e) = up();
+    let vm = e.vm_new(&mut g).unwrap();
+    let c = e.ctx_new(&mut g, vm).unwrap();
+    let vm2 = e.vm_new(&mut g).unwrap();
+    let c2 = e.ctx_new(&mut g, vm2).unwrap();
+    let b = [MI_BATCH_BUFFER_END, MI_NOOP];
+    let (_, sg, _) = e.shadow_batch(&mut g, &b).unwrap();
+    g.busy_forever = true;
+    let s = e.submit_checked(&mut g, c, sg).unwrap();
+    let resets = g.resets;
+    // the other context goes: the engine is reset first (the batch did not end in 2 s)
+    e.ctx_free(&mut g, c2).unwrap();
+    assert_eq!(g.resets, resets + 1);
+    assert!(e.done(&mut g, s));
+    e.vm_free(&mut g, vm2).unwrap();
+    // a reset that never finishes: the memory stays
+    let c3 = e.ctx_new(&mut g, vm).unwrap();
+    let (_, sg2, _) = e.shadow_batch(&mut g, &b).unwrap();
+    g.busy_forever = true;
+    let _ = e.submit_checked(&mut g, c3, sg2);
+    g.stuck_reset = true;
+    assert!(e.ctx_free(&mut g, c3).is_err(), "kept");
+    assert!(e.ctx_resets(c3).is_some(), "still there");
+}
+
+#[test]
+fn a_reset_that_keeps_failing_ends_the_wait() {
+    // review of 14-R: the wait retried the reset for ever and the driver stopped answering
+    let (mut g, mut e) = up();
+    let vm = e.vm_new(&mut g).unwrap();
+    let c = e.ctx_new(&mut g, vm).unwrap();
+    let (_, sg, _) = e.shadow_batch(&mut g, &[MI_BATCH_BUFFER_END, MI_NOOP]).unwrap();
+    g.w32(RCS_BASE + RING_MI_MODE, masked_on(MI_MODE_STOP_RING));
+    let s = e.submit_checked(&mut g, c, sg).unwrap();
+    g.stuck_reset = true;
+    assert!(matches!(e.wait(&mut g, s, 60_000), Err(Err::Hardware(_))));
+}

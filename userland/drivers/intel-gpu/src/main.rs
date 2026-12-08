@@ -1090,7 +1090,7 @@ fn refused_log(dw: &[u32], r: render::Refused) {
         render::Refused::Truncated(i) | render::Refused::Command(i, _) | render::Refused::GlobalGtt(i) | render::Refused::Register(i, _) | render::Refused::Chain(i) => i,
         render::Refused::NoEnd => dw.len(),
     };
-    let name = dw.get(at).and_then(|&h| render::command(h)).map(|(n, _)| n).unwrap_or("unknown");
+    let name = dw.get(at).and_then(|&h| render::command_name(h)).unwrap_or("unknown");
     println!("[intel-gpu] render: batch refused: {:?} ({}) in a batch of {} dwords", r, name, dw.len());
     if LOGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 3 {
         // the commands before it, as decoded
@@ -1153,7 +1153,7 @@ fn i915_call(d: &mut Drv, label: u32, a: [u64; 4]) -> Result<[u64; 2], i64> {
             _ => {
                 let vm = a[1] as u32;
                 // (the space is idle when it goes)
-                e.idle(hw, 2000);
+                // (vm_free waits, or resets the engine, before the tables go)
                 e.vm_free(hw, vm).map(|()| [0, 0]).map_err(eng_err)
             }
         },
@@ -1182,7 +1182,7 @@ fn i915_call(d: &mut Drv, label: u32, a: [u64; 4]) -> Result<[u64; 2], i64> {
         MSG_GPU_I915_EXEC => {
             let (ctx, n) = (a[0] as u32, a[1] as usize);
             let Some((_, p)) = d.staging.as_ref() else { return Err(EINVAL) };
-            if n == 0 || n * 4 > STAGING as usize {
+            if n == 0 || n > STAGING as usize / 4 {
                 return Err(EINVAL);
             }
             let mut dw = alloc::vec![0u32; n];

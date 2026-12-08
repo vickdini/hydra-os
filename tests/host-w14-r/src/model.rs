@@ -41,6 +41,13 @@ pub struct Gpu {
     pd: Vec<u32>,
     /// Global-GTT reads that found no valid entry (the fault register's case).
     pub ggtt_faults: u32,
+    /// DMA allocations left before they fail (`None`: never).
+    pub dma_left: Option<usize>,
+    /// A batch that keeps running: the ring executes nothing, ACTHD keeps moving (the hang
+    /// detector's 6 s rule, not its 1.5 s one).
+    pub busy_forever: bool,
+    /// GDRST never finishes.
+    pub stuck_reset: bool,
 }
 
 // SAFETY: the tests use the model from one thread at a time (behind a mutex)
@@ -70,6 +77,9 @@ impl Gpu {
             tlb: RefCell::new(HashMap::new()),
             pd: vec![0; 512],
             ggtt_faults: 0,
+            dma_left: None,
+            busy_forever: false,
+            stuck_reset: false,
         }
     }
 
@@ -132,6 +142,9 @@ impl Gpu {
 
     /// Runs up to `budget` commands.
     pub fn run(&mut self, budget: u32) {
+        if self.busy_forever {
+            return;
+        }
         for _ in 0..budget {
             let (addr, from_batch) = match self.batch {
                 Some((pc, _, g)) => (pc, !g),
@@ -239,6 +252,7 @@ impl Plat for Gpu {
                 }
             }
             x if x == RCS_BASE + RING_CTL && self.no_ring => 0,
+            x if x == RCS_BASE + RING_ACTHD && self.busy_forever => self.now as u32,
             _ => self.reg(off),
         }
     }
@@ -254,11 +268,15 @@ impl Plat for Gpu {
             return;
         }
         match off {
+            GDRST if v & GRDOM_RENDER != 0 && self.stuck_reset => {
+                self.regs.insert(GDRST, v);
+            }
             GDRST if v & GRDOM_RENDER != 0 => {
                 for r in [RING_CTL, RING_HEAD, RING_TAIL, RING_START, RING_PP_DIR_BASE, RING_GFX_MODE, RING_MI_MODE] {
                     self.regs.insert(RCS_BASE + r, 0);
                 }
                 self.batch = None;
+                self.busy_forever = false;
                 self.resets += 1;
                 self.regs.insert(GDRST, 0);
             }
@@ -292,6 +310,12 @@ impl Plat for Gpu {
     }
 
     fn dma(&mut self, bytes: u64) -> Option<u64> {
+        if let Some(n) = self.dma_left.as_mut() {
+            if *n == 0 {
+                return None;
+            }
+            *n -= 1;
+        }
         let pages = bytes.div_ceil(4096);
         let dev = self.next_dma;
         for k in 0..pages {

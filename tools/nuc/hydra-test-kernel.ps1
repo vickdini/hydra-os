@@ -116,7 +116,15 @@ function Copy-Checked([string]$src, [string]$dst, [string]$want) {
 # The files an earlier kit added (lines "added: hydra\test\NAME" in test-kernel.txt)
 function Added-Files {
     if (-not (Test-Path -LiteralPath $note)) { return @() }
-    @([IO.File]::ReadAllLines($note) | Where-Object { $_ -match '^added: ((bin|hydra\\test)\\[^\\/:]+)\s*$' } | ForEach-Object { $Matches[1] })
+    # (only files directly in hydra\test, never . or ..: review of 14-R)
+    $out = @()
+    foreach ($l in [IO.File]::ReadAllLines($note)) {
+        if ($l -match '^added: hydra\\test\\([^\\/:*?"<>|]+)\s*$') {
+            $n = $Matches[1].Trim()
+            if ($n -ne '' -and $n -notmatch '^\.+$') { $out += "hydra\test\$n" }
+        }
+    }
+    @($out)
 }
 
 # The original kernel's SHA256, as written into test-kernel.txt when BOOTX64.ORG was made

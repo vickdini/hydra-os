@@ -113,6 +113,8 @@ pub struct Engine {
     queue: VecDeque<(u32, u32)>,
     cur_ctx: u32,
     cur_vm: u32,
+    /// wave14 GR (review): hang resets that did not finish, in a row.
+    reset_failures: u32,
     vms: BTreeMap<u32, Vm>,
     ctxs: BTreeMap<u32, Ctx>,
     next_id: u32,
@@ -154,6 +156,7 @@ impl Engine {
             queue: VecDeque::new(),
             cur_ctx: 0,
             cur_vm: 0,
+            reset_failures: 0,
             vms: BTreeMap::new(),
             ctxs: BTreeMap::new(),
             next_id: 1,
@@ -305,7 +308,11 @@ impl Engine {
         if self.ctxs.values().any(|c| c.vm == vm) {
             return Err(Err::Invalid);
         }
-        self.idle(p, 2000);
+        if !self.vms.contains_key(&vm) {
+            return Err(Err::NotFound);
+        }
+        // wave14 GR (review): the page tables go only when nothing runs
+        self.quiesce(p)?;
         let v = self.vms.remove(&vm).ok_or(Err::NotFound)?;
         for i in 0..PD_ENTRIES {
             p.w32(GTT_REGS + (v.pd_first + i) * 4, 0);
@@ -334,22 +341,35 @@ impl Engine {
                 return Err(Err::Invalid);
             }
         }
+        // wave14 GR (review): every page table first, so a failure leaves no entry written
+        // (entries without a mapping would outlive the memory they point to)
+        let first_pd = (va >> 22) as usize;
+        let last_pd = ((va + pages * 4096 - 1) >> 22) as usize;
+        let mut fresh: Vec<(usize, u64)> = Vec::new();
+        for pd in first_pd..=last_pd {
+            if v.pts[pd].is_none() {
+                match p.dma(4096) {
+                    Some(pt) => fresh.push((pd, pt)),
+                    None => {
+                        for (_, pt) in fresh {
+                            p.dma_free(pt);
+                        }
+                        return Err(Err::NoMemory);
+                    }
+                }
+            }
+        }
+        for (pd, pt) in fresh {
+            for i in 0..PT_ENTRIES as u64 {
+                p.mem_w32(pt + i * 4, sp);
+            }
+            v.pts[pd] = Some(pt);
+            p.w32(GTT_REGS + (v.pd_first + pd as u32) * 4, pde(pt));
+            v.pd_dirty = true;
+        }
         for k in 0..pages {
             let a = va + k * 4096;
-            let pd = (a >> 22) as usize;
-            let pt = match v.pts[pd] {
-                Some(pt) => pt,
-                None => {
-                    let pt = p.dma(4096).ok_or(Err::NoMemory)?;
-                    for i in 0..PT_ENTRIES as u64 {
-                        p.mem_w32(pt + i * 4, sp);
-                    }
-                    v.pts[pd] = Some(pt);
-                    p.w32(GTT_REGS + (v.pd_first + pd as u32) * 4, pde(pt));
-                    v.pd_dirty = true;
-                    pt
-                }
-            };
+            let pt = v.pts[(a >> 22) as usize].ok_or(Err::NoMemory)?;
             p.mem_w32(pt + ((a >> 12) & 0x3FF) * 4, pte(dev + k * 4096, cached));
         }
         let _ = p.r32(GTT_REGS + v.pd_first * 4);
@@ -407,7 +427,8 @@ impl Engine {
         }
         // The hardware saves the current context into its image at the next switch: the
         // ring must have left it (and finished its work) before the image goes
-        self.idle(p, 2000);
+        // wave14 GR (review): never while a batch may still run
+        self.quiesce(p)?;
         if self.cur_ctx == ctx {
             self.cur_ctx = 0;
             // (the next switch inhibits nothing but saves into a freed image: switch away now)
@@ -575,6 +596,11 @@ impl Engine {
                 return Ok(());
             }
             if self.check_hang(p) {
+                // wave14 GR (review): a reset that keeps failing ends the wait (the driver
+                // must go on answering)
+                if self.reset_failures >= 3 {
+                    return Err(Err::Hardware("render resets fail"));
+                }
                 continue;
             }
             if p.now_us() - t0 >= ms * 1000 {
@@ -582,6 +608,18 @@ impl Engine {
             }
             p.wait_irq(1);
         }
+    }
+
+    /// wave14 GR (review): nothing runs any more, before memory the engine may reach is
+    /// freed: everything queued finished within 2 s, or the engine was reset (the hang
+    /// detector may need up to 6 s for a batch that keeps moving). An error (the reset did
+    /// not finish): the caller keeps the memory.
+    pub fn quiesce<P: Plat>(&mut self, p: &mut P) -> Result<(), Err> {
+        let s = self.seqno;
+        if self.wait(p, s, 2000).is_ok() {
+            return Ok(());
+        }
+        self.reset(p)
     }
 
     /// Waits until nothing is queued (at most `ms`).
@@ -599,7 +637,11 @@ impl Engine {
         if !self.hang.tick(now, pending, c, acthd) {
             return false;
         }
-        let _ = self.reset(p);
+        if self.reset(p).is_ok() {
+            self.reset_failures = 0;
+        } else {
+            self.reset_failures += 1;
+        }
         true
     }
 

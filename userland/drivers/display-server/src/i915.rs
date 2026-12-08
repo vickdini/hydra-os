@@ -80,12 +80,17 @@ impl VaSpace {
     }
 
     pub fn alloc(&mut self, len: u64, align: u64) -> Option<u64> {
+        // wave14 GR (review): sizes and alignments from programs: nothing larger than the
+        // space (an alignment above 2^63 wrapped to 0 and divided by it)
+        if len > VA_END || align > VA_END {
+            return None;
+        }
         let len = len.div_ceil(PAGE).max(1) * PAGE;
         let align = align.max(PAGE).next_power_of_two();
         for i in 0..self.free.len() {
             let (s, l) = self.free[i];
             let a = s.div_ceil(align) * align;
-            if a + len > s + l {
+            if a.checked_add(len).map_or(true, |e| e > s + l) {
                 continue;
             }
             let mut parts = Vec::new();
@@ -103,6 +108,10 @@ impl VaSpace {
 
     /// Takes `[a, a + len)` if all of it is free.
     pub fn take(&mut self, a: u64, len: u64) -> bool {
+        // wave14 GR (review): `a` is a program's PINNED offset
+        if len > VA_END || a > VA_END {
+            return false;
+        }
         let len = len.div_ceil(PAGE).max(1) * PAGE;
         let Some(i) = self.free.iter().position(|&(s, l)| a >= s && a + len <= s + l) else { return false };
         let (s, l) = self.free[i];
@@ -373,6 +382,8 @@ impl I915 {
                 }
                 w
             }
+            // (an alignment beyond the space: EINVAL, as Linux)
+            None if align > VA_END => return Err(EINVAL),
             None => space.alloc(bo.size, align).ok_or(ENOSPC)?,
         };
         let cached = !self.is_scanout(bo); // wave14 GR: shown buffers uncached
