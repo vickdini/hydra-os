@@ -804,18 +804,19 @@ impl Xhci {
         // wave15 GU begin: a device came: this port's warm resets are refilled, and a device
         // that a port lost during setup has come back (here or on its SuperSpeed port)
         self.warm_left[port as usize & 0xFF] = ports::MAX_WARM_RESETS;
-        let was_lost: Vec<u32> = self.lost.iter().map(|l| l.0).collect();
         let r = self.attach_device(port, 0, 0, speed, 0, 0, (0, 0));
-        if r.is_ok() && !was_lost.is_empty() {
-            if was_lost.contains(&port) {
-                println!("[usb-driver] port {}: recovered: the device that left it during setup is back", port);
-            } else {
-                println!(
-                    "[usb-driver] port {}: recovered: a device came (speed {}) after port {} lost one during setup",
-                    port, speed, was_lost[0]
-                );
+        if r.is_ok() && !self.lost.is_empty() {
+            // (only the entry this device recovers: an unrelated device, such as the hub on
+            // another USB 2 port, does not end the wait for the lost one)
+            let lost: Vec<(u32, bool)> = self.lost.iter().map(|l| (l.0, self.is_usb3(l.0))).collect();
+            if let Some(i) = ports::recovered_entry(&lost, port, self.is_usb3(port)) {
+                let from = self.lost.remove(i).0;
+                if from == port {
+                    println!("[usb-driver] port {}: recovered: the device that left it during setup is back", port);
+                } else {
+                    println!("[usb-driver] port {}: recovered: the device that left port {} during setup came back here (speed {})", port, from, speed);
+                }
             }
-            self.lost.clear();
         }
         r
         // wave15 GU end
@@ -827,14 +828,11 @@ impl Xhci {
         ports::is_usb3(&self.protos, port)
     }
 
-    /// Remembers that root port `port` lost its device during setup (see `lost`).
+    /// Remembers that root port `port` lost its device during setup (see `lost`; the tries
+    /// are counted where the port is set up again, [`Xhci::retry_lost`]).
     fn note_lost(&mut self, port: u32) {
-        let ms = if self.lost_at_start == usize::MAX { ports::SETTLE_MS } else { LOST_WATCH_MS };
-        if let Some(l) = self.lost.iter_mut().find(|l| l.0 == port) {
-            l.1 = Deadline::after_ms(ms);
-            l.2 = l.2.saturating_add(1);
-        } else {
-            self.lost.push((port, Deadline::after_ms(ms), 1));
+        if !self.lost.iter().any(|l| l.0 == port) {
+            self.lost.push((port, Deadline::after_ms(LOST_WATCH_MS), 0));
         }
     }
 
@@ -846,7 +844,8 @@ impl Xhci {
         *slot = slot.saturating_sub(1);
         let sc = self.portsc(port);
         self.set_portsc(port, (sc & !PORT_WRITE_ZERO) | ports::WPR);
-        let d = Deadline::after_ms(500);
+        // (short waits, at most about 460 ms in all: the settle wait stays bounded)
+        let d = Deadline::after_ms(300);
         while self.portsc(port) & (ports::PRC | ports::WRC) == 0 {
             if d.expired() {
                 break;
@@ -854,7 +853,7 @@ impl Xhci {
             sys::sleep_ms(1);
         }
         // (the device may take a moment to connect after the link trains)
-        let d = Deadline::after_ms(200);
+        let d = Deadline::after_ms(150);
         while self.portsc(port) & PORT_CCS == 0 && !d.expired() {
             sys::sleep_ms(5);
         }
@@ -896,20 +895,22 @@ impl Xhci {
     }
 
     /// Looks at every root port without a change event: a stuck USB 3 port is warm-reset
-    /// and, with `attach`, a device not set up yet is set up. Returns the USB 3 ports still
+    /// (not once `until` has passed) and, with `attach`, a device not set up yet is set up,
+    /// unless its setup already failed in this wait (`failed`). Returns the USB 3 ports still
     /// stuck.
-    fn scan_ports(&mut self, attach: bool) -> usize {
+    fn scan_ports(&mut self, attach: bool, until: &Deadline, failed: &mut Vec<u32>) -> usize {
         let mut stuck = 0;
         for port in 1..=self.max_ports {
             let sc = self.portsc(port);
             let known = self.devices.iter().any(|d| d.port == port && d.depth == 0);
             match ports::decide(sc, self.is_usb3(port), known, self.warm_left[port as usize & 0xFF] > 0) {
-                ports::Action::Attach if attach => {
-                    if !self.port_changes.contains(&port) {
-                        self.port_changes.push(port);
+                ports::Action::Attach if attach && !failed.contains(&port) => {
+                    if let Err(e) = self.attach(port) {
+                        println!("[usb-driver] port {}: {}", port, e);
+                        failed.push(port);
                     }
                 }
-                ports::Action::WarmReset => {
+                ports::Action::WarmReset if !until.expired() => {
                     self.recover_port(port, sc);
                     if ports::decide(self.portsc(port), true, false, self.warm_left[port as usize & 0xFF] > 0) == ports::Action::WarmReset {
                         stuck += 1;
@@ -918,36 +919,31 @@ impl Xhci {
                 _ => {}
             }
         }
-        if !self.port_changes.is_empty() {
-            self.handle_port_changes();
-        }
         stuck
     }
 
     /// After the first look at the ports: when a device left its port during setup (the
     /// stick after the routing switch from EHCI: it comes back on its SuperSpeed port), or a
-    /// USB 3 port is stuck, waits up to [`ports::SETTLE_MS`] for the devices to come,
-    /// warm-resetting stuck USB 3 ports, as Linux waits after `usb_enable_intel_xhci_ports`.
+    /// USB 3 port is stuck, waits up to [`ports::SETTLE_MS`] (plus at most one warm reset,
+    /// about 2.5 s in all) for the lost devices to come back, warm-resetting stuck USB 3
+    /// ports, as Linux waits after `usb_enable_intel_xhci_ports`. Only a device that
+    /// recovers a lost port ends the wait (`ports::recovered_entry`).
     fn settle(&mut self) {
         let lost = self.lost_at_start;
-        let before = self.devices.iter().filter(|d| d.depth == 0).count();
+        let first = self.lost.first().map_or(0, |l| l.0);
         let d = Deadline::after_ms(ports::SETTLE_MS);
+        let mut failed = Vec::new();
         // (with nothing lost only the stuck USB 3 ports: a device that failed its setup is
         // not tried again at every start)
-        let mut stuck = self.scan_ports(lost > 0);
+        let mut stuck = self.scan_ports(lost > 0, &d, &mut failed);
         let mut waited = false;
-        loop {
-            let found = self.devices.iter().filter(|d| d.depth == 0).count().saturating_sub(before);
-            if !ports::keep_settling(lost, stuck, found, d.expired()) {
-                break;
-            }
+        while ports::keep_settling(self.lost.len(), stuck, d.expired()) {
             waited = true;
             sys::sleep_ms(20);
             self.drain_events();
-            if !self.port_changes.is_empty() {
-                self.handle_port_changes();
-            }
-            stuck = self.scan_ports(lost > 0);
+            // (port events are looked at by the scan below, which remembers failed setups)
+            self.port_changes.clear();
+            stuck = self.scan_ports(lost > 0, &d, &mut failed);
         }
         if waited && lost > 0 && !self.lost.is_empty() {
             // Nothing came for a lost device: the USB 3 ports' states, for the log
@@ -956,17 +952,24 @@ impl Xhci {
                 let sc = self.portsc(port);
                 let _ = core::fmt::Write::write_fmt(&mut line, format_args!(" {}:{:#x}({})", port, sc, ports::link_name(ports::link_state(sc))));
             }
-            println!("[usb-driver] no device came back within {} ms after port {} lost one; USB 3 ports:{}", ports::SETTLE_MS, self.lost[0].0, line);
+            println!("[usb-driver] no device came back within {} ms after port {} lost one; USB 3 ports:{}", ports::SETTLE_MS, first, line);
+        }
+        // Lost ports are watched a little longer in normal operation
+        for l in self.lost.iter_mut() {
+            l.1 = Deadline::after_ms(LOST_WATCH_MS);
         }
     }
 
     /// Normal operation: lost root ports whose device is connected again are set up again
     /// (at most [`LOST_TRIES`] times, until their deadline).
+    /// Every retry counts, whatever its setup's result, so a port that keeps failing holds
+    /// up input requests at most [`LOST_TRIES`] times.
     fn retry_lost(&mut self) {
-        self.lost.retain(|l| !l.1.expired() && l.2 <= LOST_TRIES);
+        self.lost.retain(|l| !l.1.expired() && l.2 < LOST_TRIES);
         for i in 0..self.lost.len() {
             let port = self.lost[i].0;
             if self.portsc(port) & PORT_CCS != 0 && !self.port_changes.contains(&port) && !self.devices.iter().any(|d| d.port == port && d.depth == 0) {
+                self.lost[i].2 += 1;
                 self.port_changes.push(port);
             }
         }
@@ -1579,7 +1582,7 @@ fn main(args: &[&str]) {
         protos: ports::protocols(hcc >> 16, |off| if off + 4 <= len as usize { rd(cap, off) } else { u32::MAX }),
         warm_left: [ports::MAX_WARM_RESETS; 256],
         lost: Vec::new(),
-        lost_at_start: usize::MAX,
+        lost_at_start: 0,
         // wave15 GU end
     };
     println!(

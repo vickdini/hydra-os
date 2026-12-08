@@ -6,7 +6,7 @@
 //! device leave it (a USB 3 device that fell back to USB 2 tries SuperSpeed again on a
 //! USB 2 reset), so it was "disconnected during the reset" and dropped. Its SuperSpeed
 //! port's later state was not looked at: a USB 3 port whose link sits in Inactive or
-//! Compliance (or is not in RxDetect with nothing connected) shows no device (CCS 0) and
+//! Compliance shows no device (CCS 0) and
 //! raises only a link state change, which the driver ignored; such a port needs a warm
 //! reset (xHCI 1.1 section 4.19.5.1) before the device can connect.
 //!
@@ -31,9 +31,12 @@ pub const PRC: u32 = 1 << 21;
 pub const WPR: u32 = 1 << 31;
 
 /// Link states (PORTSC.PLS) that matter here.
+#[allow(dead_code)] // (named in the host tests)
 pub const PLS_DISABLED: u32 = 4;
+#[allow(dead_code)]
 pub const PLS_RX_DETECT: u32 = 5;
 pub const PLS_INACTIVE: u32 = 6;
+#[allow(dead_code)]
 pub const PLS_POLLING: u32 = 7;
 pub const PLS_COMPLIANCE: u32 = 10;
 
@@ -70,18 +73,13 @@ pub fn link_name(pls: u32) -> &'static str {
 }
 
 /// Whether a USB 3 root port with status `sc` needs a warm reset before a device can
-/// connect: its link is in Inactive or Compliance, or nothing is connected (CCS 0) and the
-/// link is not where an empty port waits (RxDetect), nor training (Polling), nor off
-/// (Disabled: no power or SuperSpeed not enabled there). Only powered ports.
+/// connect: its link is in Inactive or Compliance (as Linux's
+/// `hub_port_warm_reset_required`). Other link states without a device (U0..U3, Recovery,
+/// Resume) pass during a normal unplug and are left alone; RxDetect (an empty port),
+/// Polling (training) and Disabled (no power, or SuperSpeed off there) are never stuck.
+/// Only powered ports.
 pub fn needs_warm_reset(sc: u32, usb3: bool) -> bool {
-    if !usb3 || sc & PP == 0 {
-        return false;
-    }
-    match link_state(sc) {
-        PLS_INACTIVE | PLS_COMPLIANCE => true,
-        PLS_RX_DETECT | PLS_POLLING | PLS_DISABLED => false,
-        _ => sc & CCS == 0,
-    }
+    usb3 && sc & PP != 0 && matches!(link_state(sc), PLS_INACTIVE | PLS_COMPLIANCE)
 }
 
 /// What to do with a root port, from its status.
@@ -164,13 +162,26 @@ pub fn is_usb3(protos: &[Protocol], port: u32) -> bool {
 }
 
 /// The settle wait after the first look at the ports (see [`SETTLE_MS`]): whether to keep
-/// waiting, given that `lost` ports lost their device during setup, `stuck` USB 3 ports
-/// still need a warm reset, `found` devices were set up since the wait began, and the wait
-/// is `expired`. The wait is only for a lost device (a USB 3 one reappears on another port)
-/// or a port being recovered; it ends once a device came for every lost one.
-pub fn keep_settling(lost: usize, stuck: usize, found: usize, expired: bool) -> bool {
-    if expired {
-        return false;
+/// waiting, given that `lost` root ports still wait for their device (entries
+/// [`recovered_entry`] has not taken away: an unrelated device such as a keyboard or a hub
+/// does not end the wait), `stuck` USB 3 ports still need a warm reset, and the wait is
+/// `expired`.
+pub fn keep_settling(lost: usize, stuck: usize, expired: bool) -> bool {
+    !expired && (stuck > 0 || lost > 0)
+}
+
+/// Which entry of `lost` (root ports that lost their device during setup, each with
+/// whether it is a USB 3 port, oldest first) a device just set up on root port `port`
+/// (`usb3`: a USB 3 port) recovers: the entry of that same port; else, for a device on a
+/// USB 3 port, the oldest lost USB 2 port (a USB 3 device that fell back to USB 2 leaves its
+/// USB 2 port on the reset and comes back on its SuperSpeed port). A device on another USB 2
+/// port (the NUC's hub on port 4, a keyboard) recovers nothing.
+pub fn recovered_entry(lost: &[(u32, bool)], port: u32, usb3: bool) -> Option<usize> {
+    if let Some(i) = lost.iter().position(|&(p, _)| p == port) {
+        return Some(i);
     }
-    stuck > 0 || found < lost
+    if usb3 {
+        return lost.iter().position(|&(_, u3)| !u3);
+    }
+    None
 }

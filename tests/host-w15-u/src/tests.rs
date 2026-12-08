@@ -14,13 +14,11 @@ fn stuck_usb3_links_need_a_warm_reset() {
     assert!(needs_warm_reset(sc(PLS_INACTIVE, 0), true));
     assert!(needs_warm_reset(sc(PLS_COMPLIANCE, 0), true));
     assert!(needs_warm_reset(sc(PLS_COMPLIANCE, CCS), true));
-    // Nothing connected and the link neither waiting (RxDetect), training (Polling) nor off
-    for pls in [0, 1, 2, 3, 8, 9, 11, 15] {
-        assert!(needs_warm_reset(sc(pls, 0), true), "pls {pls}");
-        assert!(!needs_warm_reset(sc(pls, CCS), true), "pls {pls} with a device");
-    }
-    for pls in [PLS_RX_DETECT, PLS_POLLING, PLS_DISABLED] {
+    // Every other link state, with or without a device: left alone (U0..U3, Recovery,
+    // Resume pass during a normal unplug; RxDetect, Polling, Disabled are never stuck)
+    for pls in [0, 1, 2, 3, 8, 9, 11, 15, PLS_RX_DETECT, PLS_POLLING, PLS_DISABLED] {
         assert!(!needs_warm_reset(sc(pls, 0), true), "pls {pls}");
+        assert!(!needs_warm_reset(sc(pls, CCS), true), "pls {pls} with a device");
     }
 }
 
@@ -113,15 +111,51 @@ fn protocol_walk_ends_on_bad_lists() {
 #[test]
 fn settle_waits_only_for_lost_devices_or_stuck_ports() {
     // a normal start: nothing lost, nothing stuck
-    assert!(!keep_settling(0, 0, 0, false));
-    // the NUC case: one lost, nothing came yet
-    assert!(keep_settling(1, 0, 0, false));
-    assert!(!keep_settling(1, 0, 1, false));
-    // a stuck port being recovered
-    assert!(keep_settling(0, 1, 0, false));
+    assert!(!keep_settling(0, 0, false));
+    // a lost port still waiting; a stuck port being recovered
+    assert!(keep_settling(1, 0, false));
+    assert!(keep_settling(0, 1, false));
     // bounded
-    assert!(!keep_settling(1, 1, 0, true));
+    assert!(!keep_settling(1, 1, true));
     assert_eq!(SETTLE_MS, 2000);
+}
+
+/// The lost ports as the driver passes them to `recovered_entry`: (port, USB 3).
+fn take(lost: &mut Vec<(u32, bool)>, port: u32, usb3: bool) -> Option<u32> {
+    recovered_entry(lost, port, usb3).map(|i| lost.remove(i).0)
+}
+
+#[test]
+fn an_unrelated_device_does_not_end_the_wait_for_the_lost_stick() {
+    // The NUC after the warm restart (review finding 1), in this order: the stick drops off
+    // USB 2 port 2 during its reset; the hub on USB 2 port 4 and a keyboard behind it come
+    // up fine; only then does the stick connect on SuperSpeed port 11
+    let mut lost = vec![(2, false)];
+    assert!(keep_settling(lost.len(), 0, false));
+    assert_eq!(take(&mut lost, 4, false), None, "the hub on port 4 recovers nothing");
+    assert!(keep_settling(lost.len(), 0, false), "the wait goes on after the hub");
+    assert_eq!(take(&mut lost, 3, false), None, "nor a keyboard on another USB 2 port");
+    assert!(keep_settling(lost.len(), 0, false));
+    assert_eq!(take(&mut lost, 11, true), Some(2), "the stick on port 11 recovers port 2");
+    assert!(lost.is_empty());
+    assert!(!keep_settling(lost.len(), 0, false), "the wait ends with the stick");
+}
+
+#[test]
+fn recovered_entries() {
+    // the same port, USB 2 or 3
+    assert_eq!(recovered_entry(&[(2, false), (11, true)], 11, true), Some(1));
+    assert_eq!(recovered_entry(&[(2, false)], 2, false), Some(0));
+    // a USB 3 port takes the oldest lost USB 2 port
+    assert_eq!(recovered_entry(&[(11, true), (2, false), (3, false)], 12, true), Some(1));
+    // a USB 2 port never takes another port's entry; nothing lost
+    assert_eq!(recovered_entry(&[(11, true)], 2, false), None);
+    assert_eq!(recovered_entry(&[], 11, true), None);
+    // two sticks lost: one recovery each
+    let mut lost = vec![(1, false), (2, false)];
+    assert_eq!(take(&mut lost, 10, true), Some(1));
+    assert_eq!(take(&mut lost, 11, true), Some(2));
+    assert_eq!(take(&mut lost, 12, true), None);
 }
 
 #[test]

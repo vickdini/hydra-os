@@ -618,12 +618,16 @@ pub fn after_panic() {
 /// the boot disk through the drivers either (the same disk, usually): restart once so the
 /// next start saves it. Waits for the writer first (it may still manage).
 pub fn check_pool() {
-    if !file_on() || crate::fs::zfs::disk_info().is_some() {
+    if crate::fs::zfs::disk_info().is_some() {
         return;
     }
     crate::kprintln!("[bootlog] the pool's disk was not found");
     // wave15 GU: Hydra cannot start properly without its disk: the text shows, not the logo
+    // (also when the log goes to no file)
     crate::video::splash::fatal_reveal();
+    if !file_on() {
+        return;
+    }
     if write_out("\r\n--- the log so far (the pool's disk was not found) ---\r\n", false, 10_000) {
         return;
     }

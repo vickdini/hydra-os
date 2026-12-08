@@ -153,6 +153,10 @@ pub enum ResetStep {
 /// have none) the full reset with a power cycle (0x0E) comes first, as Linux's
 /// `reboot=pci` (cold) does; the FADT's register follows. Any other register (memory, PCI
 /// configuration, another port) is the firmware's only named way and stays first.
+///
+/// A full reset may not keep the memory: the boot log is written to its file before a
+/// restart (`bootlog::at_power`), and the restarts that need the log kept in memory (after
+/// a panic, or to save the log) use `power::hard_reset`, which stays warm.
 pub fn restart_steps(reset: Option<(u8, u64, u8)>, intel: bool) -> [ResetStep; 4] {
     let cf9 = match reset {
         None => true,
