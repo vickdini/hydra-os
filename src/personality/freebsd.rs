@@ -227,7 +227,7 @@ pub const STUBS: [(u16, u16); 37] = [
 
 /// The full table. Every live FreeBSD number gets an entry: unlisted ones are `R_ENOSYS`
 /// (logged once per call); numbers FreeBSD does not have stay `R_NOSYS` (`SIGSYS`).
-const fn entries() -> [u32; TABLE_LEN] {
+pub(crate) const fn entries() -> [u32; TABLE_LEN] { // wave15 GM: pub(crate), the macOS table takes its F rows
     let mut e = [R_NOSYS; TABLE_LEN];
     // Every live call first: "not implemented yet" (ENOSYS, logged)
     let mut i = 0;

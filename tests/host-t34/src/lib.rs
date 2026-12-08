@@ -1570,6 +1570,8 @@ pub mod personality {
     use core::sync::atomic::AtomicBool;
     pub static STUB_BY_BOOT_OPTION: AtomicBool = AtomicBool::new(false);
     pub static OFF_BY_BOOT_OPTION: AtomicBool = AtomicBool::new(false);
+    /// wave15 GM: *mirror* the `persona=mac-off` boot word's flag.
+    pub static MAC_OFF_BY_BOOT_OPTION: AtomicBool = AtomicBool::new(false);
     pub fn init() {
         crate::fake::log("personality_init");
     }

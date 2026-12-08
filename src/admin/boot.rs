@@ -71,6 +71,10 @@ pub fn discover_with(fw: Option<&[u8]>, opts: Option<&[u8]>) {
     if say(b"persona=off") {
         crate::personality::OFF_BY_BOOT_OPTION.store(true, Ordering::Release);
     }
+    // wave15 GM: macOS programs refused (they run by default since wave 15)
+    if say(b"persona=mac-off") {
+        crate::personality::MAC_OFF_BY_BOOT_OPTION.store(true, Ordering::Release);
+    }
     crate::personality::init();
     if let Some(by) = by {
         *EMERGENCY_BY.lock() = by;

@@ -750,6 +750,10 @@ pub mod compat {
             pub fn parent_of(pid: u64) -> u64 {
                 *crate::fake::PARENTS.lock().unwrap().get(&pid).unwrap_or(&1)
             }
+            /// wave15 GM: *stub* (thread, process) of the caller.
+            pub fn current_ids() -> (u64, u64) {
+                (1, 1)
+            }
             /// wave11 GR: the threads the test put in `fake::SIGNALLED`.
             pub fn signal_pending_for(tid: u64, _pid: u64) -> bool {
                 crate::fake::SIGNALLED.lock().unwrap().contains(&tid)
@@ -1179,6 +1183,18 @@ pub mod net {
 pub mod personality {
     #[path = "../../../../src/personality/abi.rs"]
     pub mod abi;
+    // wave15 GM begin: the Mach-O loader's pure parts (src/task/macho_exec.rs is compiled here)
+    #[path = "../../../../src/personality/macho.rs"]
+    pub mod macho;
+    #[path = "../../../../src/personality/mac_abi.rs"]
+    pub mod mac_abi;
+    /// *mirror* the thread port name.
+    pub mod mach_traps {
+        pub fn thread_port(tid: u64) -> u32 {
+            (((tid & 0xFF_FFFF) as u32) << 8) | 0x07
+        }
+    }
+    // wave15 GM end
     use crate::task::TaskPersonality;
     /// *stub* A personality's system call table.
     pub struct Table;
