@@ -41,6 +41,14 @@ macro_rules! kprintln {
 }
 
 pub mod arch {
+    /// *stub* (wave15 GM) the CSPRNG: a fixed pattern on the host.
+    pub mod random {
+        pub fn fill(buf: &mut [u8]) {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+            }
+        }
+    }
     /// *stub* The timer: the fake clock.
     pub mod pit {
         use core::sync::atomic::Ordering;
@@ -1193,6 +1201,10 @@ pub mod personality {
         pub fn thread_port(tid: u64) -> u32 {
             (((tid & 0xFF_FFFF) as u32) << 8) | 0x07
         }
+    }
+    /// *stub* (review fixes) the secure-exec record.
+    pub mod macos {
+        pub fn set_secure_exec(_tgid: u64, _secure: bool) {}
     }
     // wave15 GM end
     use crate::task::TaskPersonality;
