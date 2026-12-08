@@ -500,6 +500,9 @@ pub mod glue {
         let n = crate::arch::smp::online().max(1);
         s.ncpu = n as u64;
         s.boot_time = crate::arch::rtc::now().0.saturating_sub(s.now_ns / 1_000_000_000);
+        // wave15 GD: /proc/cpuinfo's clock rate and microcode revision
+        s.tsc_khz = crate::arch::pit::tsc_khz();
+        s.ucode = crate::arch::hwsnap::ucode();
         if what & LX_INFO_SYS_CPU != 0 {
             cpu_part(&mut s, n);
         }

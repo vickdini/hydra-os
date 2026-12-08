@@ -312,6 +312,8 @@ impl CharDevice for BlockFile {
             }
             // BLKGETZONESZ, BLKGETNRZONES: not zoned
             0x8004_1284 | 0x8004_1285 => Self::put_u32(arg, 0),
+            // wave15 GD: SG_IO, HDIO_DRIVE_CMD/TASK, HDIO_GET_IDENTITY, SCSI_IOCTL_*
+            c if diag::claims(c) => diag::ioctl(self.disk, self.part, c, arg),
             _ => ENOTTY,
         }
     }
@@ -359,3 +361,222 @@ impl CharDevice for BlockFile {
         st
     }
 }
+
+// wave15 GD begin: the disk health tools' ioctls (diagnostics stick D1)
+/// `SG_IO` (SCSI commands: ATA PASS-THROUGH (12/16) sent to the disk, INQUIRY, READ
+/// CAPACITY, TEST UNIT READY, REQUEST SENSE answered here), `HDIO_DRIVE_CMD`,
+/// `HDIO_DRIVE_TASK`, `HDIO_GET_IDENTITY`, `SG_GET_VERSION_NUM`, `SCSI_IOCTL_GET_IDLUN` and
+/// `SCSI_IOCTL_GET_BUS_NUMBER`, on whole disks.
+///
+/// ATA commands need `CAP_SYS_RAWIO` (`EPERM` without it) and pass the allow list of
+/// [`crate::fs::atacmd::allowed`] (read-only and status commands; `EPERM` for others, said
+/// in the kernel log), here and again in the disk driver.
+mod diag {
+    use alloc::vec::Vec;
+
+    use super::{copy_in, copy_out, ENOTTY};
+    use crate::fs::atacmd::{self as ata, SgResult, CHECK_CONDITION};
+    use crate::fs::blockdev;
+
+    const EPERM: i64 = -1;
+    const EIO: i64 = -5;
+    const EINVAL: i64 = -22;
+    const EOPNOTSUPP: i64 = -95;
+
+    /// Whether `cmd` is one of these ioctls.
+    pub fn claims(cmd: u64) -> bool {
+        matches!(cmd, ata::SG_IO | ata::SG_GET_VERSION_NUM | ata::HDIO_DRIVE_CMD | ata::HDIO_DRIVE_TASK | ata::HDIO_GET_IDENTITY | ata::SCSI_IOCTL_GET_IDLUN | ata::SCSI_IOCTL_GET_BUS_NUMBER)
+    }
+
+    /// Whether the caller has `CAP_SYS_RAWIO`.
+    fn rawio() -> bool {
+        crate::task::with_current_task_mut(|t| t.caps.effective & (1u64 << 17) != 0).unwrap_or(false)
+    }
+
+    /// Says once per command code that a command was refused (the tool's own message may
+    /// be vague).
+    fn refused(disk: usize, tf: &ata::TaskFile) {
+        static SAID: spin::Mutex<Vec<(u8, u8)>> = spin::Mutex::new(Vec::new());
+        let key = (tf.command, tf.feature as u8);
+        let mut said = SAID.lock();
+        if said.len() < 64 && !said.contains(&key) {
+            said.push(key);
+            crate::kprintln!(
+                "[blockdev] disk {}: {} (command {:#x}, feature {:#x}) refused: only read-only and status commands pass (diagnostics D1 allow list)",
+                disk,
+                ata::name(tf),
+                tf.command,
+                tf.feature
+            );
+        }
+    }
+
+    /// One ATA command through `blockdev`, refusals said.
+    fn run(disk: usize, tf: &ata::TaskFile, data: &mut [u8]) -> Result<(ata::TaskOut, usize), (i64, Option<ata::TaskOut>)> {
+        let r = blockdev::ata_command(disk, tf, data);
+        if let Err((EPERM, _)) = r {
+            refused(disk, tf);
+        }
+        r
+    }
+
+    /// The facts the SCSI emulation shows for disk `disk`.
+    fn facts(disk: usize) -> ata::DiskFacts {
+        let d = blockdev::disk(disk);
+        ata::DiskFacts {
+            model: d.as_ref().map_or_else(alloc::string::String::new, |d| d.model.clone()),
+            serial: alloc::format!("HYDRA{}", disk),
+            revision: alloc::string::String::new(),
+            bytes: d.as_ref().map_or(0, |d| d.bytes),
+            sector_size: d.as_ref().map_or(512, |d| d.sector_size),
+            removable: d.as_ref().map_or(false, |d| d.removable),
+            ata: d.as_ref().map_or(false, |d| d.endpoint == crate::ipc::protocol::ENDPOINT_BLOCK_DEV),
+        }
+    }
+
+    pub fn ioctl(disk: usize, part: u32, cmd: u64, arg: u64) -> i64 {
+        match cmd {
+            ata::SG_GET_VERSION_NUM => copy_out(arg, &ata::SG_VERSION.to_le_bytes()).map_or_else(|e| e, |_| 0),
+            // dev_id = id | lun << 8 | channel << 16 | host << 24; host_unique_id
+            ata::SCSI_IOCTL_GET_IDLUN => {
+                let mut v = [0u8; 8];
+                v[0..4].copy_from_slice(&(((disk as u32) & 0xFF) << 24).to_le_bytes());
+                v[4..8].copy_from_slice(&(disk as u32).to_le_bytes());
+                copy_out(arg, &v).map_or_else(|e| e, |_| 0)
+            }
+            ata::SCSI_IOCTL_GET_BUS_NUMBER => copy_out(arg, &(disk as u32).to_le_bytes()).map_or_else(|e| e, |_| 0),
+            // (partitions: as Linux, these are the whole disk's)
+            _ if part != 0 => ENOTTY,
+            ata::SG_IO => sg_io(disk, arg),
+            ata::HDIO_GET_IDENTITY => {
+                let tf = ata::TaskFile { command: ata::op::IDENTIFY, ..Default::default() };
+                let mut id = [0u8; 512];
+                match run(disk, &tf, &mut id) {
+                    Ok(_) => copy_out(arg, &id).map_or_else(|e| e, |_| 0),
+                    Err((EOPNOTSUPP, _)) => ENOTTY,
+                    Err((e, _)) => e,
+                }
+            }
+            ata::HDIO_DRIVE_CMD => {
+                // (a null argument asks whether the ioctl exists)
+                if arg == 0 {
+                    return 0;
+                }
+                if !rawio() {
+                    return EPERM;
+                }
+                let Ok(a) = copy_in(arg, 4) else { return -14 };
+                let (tf, bytes) = ata::drive_cmd([a[0], a[1], a[2], a[3]]);
+                let mut buf = alloc::vec![0u8; bytes];
+                match run(disk, &tf, &mut buf) {
+                    Ok((out, n)) => {
+                        if let Err(e) = copy_out(arg, &ata::drive_cmd_reply(&out)) {
+                            return e;
+                        }
+                        if n > 0 {
+                            if let Err(e) = copy_out(arg + 4, &buf[..n]) {
+                                return e;
+                            }
+                        }
+                        0
+                    }
+                    Err((e, Some(out))) => {
+                        let _ = copy_out(arg, &ata::drive_cmd_reply(&out));
+                        e
+                    }
+                    Err((e, None)) => e,
+                }
+            }
+            ata::HDIO_DRIVE_TASK => {
+                if !rawio() {
+                    return EPERM;
+                }
+                let Ok(a) = copy_in(arg, 7) else { return -14 };
+                let tf = ata::drive_task([a[0], a[1], a[2], a[3], a[4], a[5], a[6]]);
+                // (non-data commands only)
+                if ata::allowed(&tf).map_or(false, |n| n != 0) {
+                    return EINVAL;
+                }
+                match run(disk, &tf, &mut []) {
+                    Ok((out, _)) => copy_out(arg, &ata::drive_task_reply(&out)).map_or_else(|e| e, |_| 0),
+                    Err((e, Some(out))) => {
+                        let _ = copy_out(arg, &ata::drive_task_reply(&out));
+                        e
+                    }
+                    Err((e, None)) => e,
+                }
+            }
+            _ => ENOTTY,
+        }
+    }
+
+    /// `SG_IO` with a version 3 header.
+    fn sg_io(disk: usize, arg: u64) -> i64 {
+        let Ok(raw) = copy_in(arg, ata::SG_HDR_LEN) else { return -14 };
+        let h = match ata::parse_sg_hdr(&raw) {
+            Ok(h) => h,
+            Err(e) => return e,
+        };
+        let Ok(cdb) = copy_in(h.cmdp, h.cmd_len as usize) else { return -14 };
+        let wants_data = matches!(h.dxfer_direction, ata::SG_DXFER_FROM_DEV | ata::SG_DXFER_TO_FROM_DEV) && h.dxferp != 0;
+        let room = if wants_data { (h.dxfer_len as usize).min(ata::DATA_MAX) } else { 0 };
+        let mut res = SgResult::default();
+        let mut sense: Vec<u8> = Vec::new();
+        let mut data: Vec<u8> = Vec::new();
+        let t0 = crate::arch::pit::now_ns();
+        match cdb[0] {
+            ata::ATA_16 | ata::ATA_12 => {
+                if !rawio() {
+                    return EPERM;
+                }
+                match ata::parse_sat(&cdb) {
+                    Err(e) => sense = ata::sense_of(e).to_vec(),
+                    Ok(req) => {
+                        let mut buf = alloc::vec![0u8; room];
+                        match run(disk, &req.tf, &mut buf) {
+                            Ok((out, n)) => {
+                                buf.truncate(n);
+                                data = buf;
+                                if req.ck_cond {
+                                    sense = ata::sense_ata(&out, req.tf.ext, false).to_vec();
+                                }
+                            }
+                            Err((EIO, Some(out))) => sense = ata::sense_ata(&out, req.tf.ext, true).to_vec(),
+                            Err((EPERM, _)) => return EPERM,
+                            Err((EINVAL, _)) => sense = ata::sense_of(ata::SatErr::InvalidField).to_vec(),
+                            // a USB disk: its driver does not pass ATA commands through yet
+                            Err((EOPNOTSUPP, _)) => sense = ata::sense_of(ata::SatErr::InvalidOpcode).to_vec(),
+                            Err((e, _)) => return e,
+                        }
+                    }
+                }
+            }
+            _ => match ata::scsi_emulated(&cdb, &facts(disk)) {
+                Ok(mut v) => {
+                    v.truncate(ata::alloc_len(&cdb).min(room));
+                    data = v;
+                }
+                Err(e) => sense = ata::sense_of(e).to_vec(),
+            },
+        }
+        if !data.is_empty() {
+            if let Err(e) = copy_out(h.dxferp, &data) {
+                return e;
+            }
+        }
+        if !sense.is_empty() {
+            res.status = CHECK_CONDITION;
+            let n = sense.len().min(h.mx_sb_len as usize);
+            if n > 0 && h.sbp != 0 {
+                if let Err(e) = copy_out(h.sbp, &sense[..n]) {
+                    return e;
+                }
+                res.sb_len_wr = n as u8;
+            }
+        }
+        res.resid = if wants_data { (h.dxfer_len as usize).saturating_sub(data.len()) as i32 } else { 0 };
+        res.duration_ms = ((crate::arch::pit::now_ns() - t0) / 1_000_000) as u32;
+        copy_out(arg + 64, &res.to_bytes()).map_or_else(|e| e, |_| 0)
+    }
+}
+// wave15 GD end

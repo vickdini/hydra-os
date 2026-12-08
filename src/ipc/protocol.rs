@@ -576,6 +576,22 @@ pub const MSG_BLOCK_LIST: u32 = 0x2006;
 /// Bytes per disk record of [`MSG_BLOCK_LIST`].
 pub const BLOCK_LIST_RECORD: usize = 128;
 
+// wave15 GD begin: ATA command pass-through (diagnostics stick D1)
+/// Protocol label for one ATA command sent to a disk as it is (SMART, IDENTIFY: the
+/// diagnostics tools' `SG_IO` ATA PASS-THROUGH and `HDIO_DRIVE_CMD`). `args[3]` the unit
+/// (as the other requests; the disk the unit names), `args[1]` the bytes the caller can take
+/// (a multiple of 512, at most 64 KiB). The window holds the register set at byte 0
+/// (16 bytes, `fs/atacmd.rs` `TaskFile`); data the command reads is put at byte 4096.
+/// The driver checks the command against the allow list (`atacmd::allowed`: read-only and
+/// status commands only) and answers `-EPERM` for any other.
+///
+/// Reply ([`MSG_BLOCK_REPLY`]): `args[0]` status (0; `-EIO` when the disk reported an
+/// error, its registers still written; `-EPERM`, `-EINVAL`), `args[1]` bytes read. The
+/// registers the command left are at window byte 16 (`atacmd::TaskOut`). A driver without
+/// it answers `-ENOSYS` (-38).
+pub const MSG_BLOCK_ATA: u32 = 0x2007;
+// wave15 GD end
+
 /// Well-known endpoint of the sound driver (Intel High Definition Audio) (0x26 = 38).
 pub const ENDPOINT_SOUND_DEV: u32 = 0x26;
 
@@ -2150,6 +2166,12 @@ pub struct LxSysInfo {
     pub swap_total: u64,
     /// Free swap, in KiB.
     pub swap_free: u64,
+    // wave15 GD begin: /proc/cpuinfo
+    /// The time stamp counter's rate in kHz (0: not measured yet).
+    pub tsc_khz: u64,
+    /// The boot CPU's microcode revision (`IA32_BIOS_SIGN_ID` bits 32..64; 0: unknown).
+    pub ucode: u64,
+    // wave15 GD end
 }
 
 impl Default for LxSysInfo {
@@ -2170,6 +2192,8 @@ impl Default for LxSysInfo {
             reclaimable: 0,
             swap_total: 0,
             swap_free: 0,
+            tsc_khz: 0, // wave15 GD
+            ucode: 0, // wave15 GD
         }
     }
 }

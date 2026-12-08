@@ -21,6 +21,7 @@
 //! - Hardware Interaction: None: the ZFS file server and the disk driver are Ring 3 programs.
 //! - Concurrency: Requests to the file server run it in the caller's place; descriptors are shared `Arc<Mutex<...>>`.
 
+pub mod atacmd; // wave15 GD: ATA command pass-through (allow list, SG_IO/HDIO parsing)
 pub mod blockdev;
 pub mod bootfs; // boot-volume (UEFI FAT) files, moved out of the shell (group 4)
 pub mod client;

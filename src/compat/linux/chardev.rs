@@ -265,6 +265,11 @@ pub fn open(rdev: u64, flags: u32) -> Option<Result<Arc<dyn CharDevice>, i64>> {
         return Some(crate::lx::dev_open_to(crate::ipc::protocol::LXS_VFS, rdev, flags));
     }
     // wave9 G6b-2 end
+    // wave15 GD begin: /dev/bus/usb/BBB/DDD (read-only descriptors)
+    if major == 189 {
+        return Some(super::hwinfo::usb_open(minor as u32, flags));
+    }
+    // wave15 GD end
     // wave6 G19: a major a Linux service claimed: its `open` goes to that service
     if let Some(r) = crate::lx::dev_open(rdev, flags) {
         return Some(r);
