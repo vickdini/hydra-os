@@ -622,6 +622,8 @@ pub fn check_pool() {
         return;
     }
     crate::kprintln!("[bootlog] the pool's disk was not found");
+    // wave15 GU: Hydra cannot start properly without its disk: the text shows, not the logo
+    crate::video::splash::fatal_reveal();
     if write_out("\r\n--- the log so far (the pool's disk was not found) ---\r\n", false, 10_000) {
         return;
     }
