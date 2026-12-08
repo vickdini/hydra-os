@@ -990,8 +990,9 @@ pub fn run(
     drop(c);
     // The pool runs on the RAM disk from now on, the stick below it
     server.dmu.spa.vdev.run_on(mem);
-    if mode == Mode::Full {
-        server.dmu.spa.shrink_cache();
-    }
+    // The block cache shrinks to its least: in full mode it only duplicates the RAM disk; in
+    // install mode the RAM is short (measured: 1,209 MiB free at the desktop of a 6 GiB
+    // machine with a 2,394 MiB copy and the 512 MiB cache)
+    server.dmu.spa.shrink_cache();
     Ok(stats)
 }
