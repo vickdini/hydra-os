@@ -335,6 +335,16 @@ pub fn set_current(p: TaskPersonality) {
     CURRENT_TABLE.store(table_for(p), Ordering::Relaxed);
 }
 
+/// wave15 GM: does the personality running on this CPU pass signal handler arguments in
+/// registers `sysretq` cannot load (macOS's `_sigtramp` takes `rcx` = `&siginfo`, `r8`, `r9`)?
+/// Its frames built at a system call's return then leave by `iretq`.
+#[inline]
+pub fn frame_needs_iret() -> bool {
+    let t = CURRENT_TABLE.load(Ordering::Relaxed);
+    // SAFETY: tables are statics
+    !t.is_null() && unsafe { (*t).pers } == TaskPersonality::MacOs
+}
+
 /// The frame builder of the personality running on this CPU, if it is not Linux's (the
 /// dispatch point in `compat::linux::proc::build_frame`).
 #[inline]

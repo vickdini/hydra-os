@@ -78,7 +78,8 @@ static void handler(int sig, void *info, void *uctx)
 static void __attribute__((noreturn)) tramp(void (*catcher)(int, void *, void *), long infostyle, long sig, void *info, void *uctx, long token)
 {
     catcher((int)sig, info, uctx);
-    S3(BSD(184), uctx, infostyle, token);
+    struct res r = S3(BSD(184), uctx, infostyle, token);
+    say("FAIL sigreturn came back: "); num(r.val); say(r.carry ? " (carry)\n" : "\n");
     die(99);
 }
 
@@ -167,7 +168,7 @@ void __attribute__((noreturn, used)) cstart(void)
     r = S2(BSD(37), pid, 30);
     check(!r.carry && got_sig == 30, "kill(self, SIGUSR1): handler ran with macOS's number, sigreturn came back");
     check(got_code == 0x10001 && got_pid == pid, "siginfo: SI_USER, si_pid");
-    struct { void *handler; void *tramp; u32 mask; int flags; } old;
+    struct { void *handler; u32 mask; int flags; } old; /* the out layout: struct sigaction (no sa_tramp) */
     r = S3(BSD(46), 30, 0, &old);
     check(!r.carry && old.handler == (void *)handler && (old.flags & 0x40), "sigaction: the old action");
     /* sysctlbyname("kern.ostype") */

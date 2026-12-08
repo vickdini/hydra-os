@@ -2678,6 +2678,14 @@ pub fn deliver_on_syscall_return(frame: &mut SyscallFrame, fpu: *mut FpuState, o
             if !build_frame(&mut regs, fpu_ref, sig, &act, old_mask, crate::arch::gdt::user_cs_ss(crate::arch::segments::layout_fbsd()).0) {
                 die(SIGSEGV);
             }
+            // wave15 GM: macOS's _sigtramp takes six arguments (rcx = &siginfo, r8 = &ucontext,
+            // r9 = the token): sysretq cannot load rcx, so such a frame leaves by iretq
+            if crate::personality::frame_needs_iret() {
+                crate::task::with_current_task_mut(|t| t.pers_call = None);
+                crate::task::CURRENT_SYSCALL.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+                // SAFETY: the frame builder checked the stack; rip is the program's trampoline
+                unsafe { return_to_user(&regs, fpu_ref, crate::arch::gdt::user_cs_ss(crate::arch::segments::layout_fbsd()).0) }
+            }
             frame.rip = regs.rip;
             frame.rsp = regs.rsp;
             frame.rdi = regs.rdi;
@@ -2764,6 +2772,10 @@ pub fn deliver_on_trap_return(ctx: &mut ExceptionContext, fpu: *mut FpuState) {
             ctx.rdx = regs.rdx;
             ctx.rax = regs.rax;
             ctx.rflags = regs.rflags;
+            // wave15 GM: macOS's _sigtramp also takes rcx, r8, r9 (other frames keep them)
+            ctx.rcx = regs.rcx;
+            ctx.r8 = regs.r8;
+            ctx.r9 = regs.r9;
         }
     }
 }
