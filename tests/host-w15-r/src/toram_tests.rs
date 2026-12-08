@@ -202,8 +202,10 @@ fn asked_modes_are_tighter_but_still_checked() {
 
 #[test]
 fn installer_set_fits() {
-    assert!(install_fits(Ask::Auto, 5068, 1400).is_ok());
-    assert!(install_fits(Ask::Auto, 3900, 1400).is_err());
+    // The stick of 2026-12-08: 2,523 MiB fits into a 6 GiB machine
+    assert!(install_fits(Ask::Auto, 5068, 2523).is_ok());
+    assert!(install_fits(Ask::Auto, 4800, 2523).is_err());
+    assert!(install_fits(Ask::Auto, 4800, 2523).unwrap_err().starts_with(NO_ROOM));
     assert!(install_fits(Ask::Install, 3000, 1400).is_ok());
     let e = install_fits(Ask::Install, 2900, 1400).unwrap_err();
     assert!(e.contains("1400 MiB") && e.contains("2900 MiB"), "{}", e);

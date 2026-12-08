@@ -116,11 +116,14 @@ pub const FULL_LEFT_MIB: u64 = 3072;
 pub const FULL_FORCED_LEFT_MIB: u64 = 2048;
 /// The live session's own writes (new blocks while it runs) counted into a full copy's need.
 pub const GROWTH_MIB: u64 = 512;
-/// The least RAM for copying the installer's files by itself (the install image of about
-/// 1 GiB and the metadata, about 1.4 GiB in all, beside the desktop's 1.4-2.2 GiB).
+/// The least RAM for trying to copy the installer's files by itself (whether they fit is
+/// known once they are counted: [`install_fits`]).
 pub const INSTALL_MIN_MIB: u64 = 4096;
-/// RAM left after the installer's files are copied (chosen by itself).
-pub const INSTALL_LEFT_MIB: u64 = 2560;
+/// RAM left after the installer's files are copied (chosen by itself). Measured on the stick
+/// of 2026-12-08: the set is 2,523 MiB (the install image 2,230 MiB, the metadata 121 MiB,
+/// directories and links 145 MiB, the programs 27 MiB); the desktop with Firefox needs
+/// 2,223 MiB of frames: a 6 GiB machine (5,068 MiB) keeps 2,545 MiB.
+pub const INSTALL_LEFT_MIB: u64 = 2304;
 /// RAM left after the installer's files are copied (asked for at the start menu).
 pub const INSTALL_FORCED_LEFT_MIB: u64 = 1536;
 
@@ -157,13 +160,17 @@ pub fn decide(ask: Ask, ram_mib: u64, used_mib: u64) -> (Mode, String) {
     }
 }
 
+/// The start of [`install_fits`]'s answer: the installer's files do not fit (no copy, not a
+/// failed one).
+pub const NO_ROOM: &str = "the installer's files (";
+
 /// Whether the installer's files (`set_mib`, with the metadata) fit: `Err(why)` if not.
 pub fn install_fits(ask: Ask, ram_mib: u64, set_mib: u64) -> Result<(), String> {
     let left = if ask == Ask::Install { INSTALL_FORCED_LEFT_MIB } else { INSTALL_LEFT_MIB };
     if ram_mib >= set_mib + left {
         Ok(())
     } else {
-        Err(format!("the installer's files ({} MiB) do not fit into {} MiB of RAM with {} MiB left", set_mib, ram_mib, left))
+        Err(format!("{}{} MiB) do not fit into {} MiB of RAM with {} MiB left", NO_ROOM, set_mib, ram_mib, left))
     }
 }
 
@@ -837,7 +844,7 @@ pub fn run(
     }
     // Install mode: the objects named by the paths (resolved before the copy, through the
     // pool as it is on the stick)
-    let mut wanted: BTreeSet<u64> = BTreeSet::new();
+    let mut wanted: BTreeMap<u64, String> = BTreeMap::new();
     if mode == Mode::Install {
         // (the Linux system's paths: inside its root, symbolic links resolved there)
         let top = server.root_obj();
@@ -848,7 +855,7 @@ pub fn run(
         for p in &paths {
             match crate::fs::client::resolve_in(server, root, root, p.as_bytes(), true) {
                 Ok(obj) => {
-                    wanted.insert(obj);
+                    wanted.entry(obj).or_insert_with(|| p.clone());
                 }
                 Err(e) => missing.push(format!("{} ({})", p, e)),
             }
@@ -918,34 +925,54 @@ pub fn run(
                     dirs.insert(obj, dn.parent);
                 }
             });
-            let inside = |mut o: u64| -> bool {
+            // (the wanted path an object is at or below)
+            let under = |mut o: u64| -> Option<u64> {
                 for _ in 0..256 {
-                    if wanted.contains(&o) {
-                        return true;
+                    if wanted.contains_key(&o) {
+                        return Some(o);
                     }
                     match dirs.get(&o) {
                         Some(&p) if p != o && p != 0 => o = p,
-                        _ => return false,
+                        _ => return None,
                     }
                 }
-                false
+                None
             };
             let mut roots = Vec::new();
-            let mut est = c.stats.copied;
+            let head = c.stats.copied;
+            let mut est = head;
+            let mut tree_blocks = 0;
+            let mut per: BTreeMap<u64, u64> = BTreeMap::new();
             let mut objects = 0;
             c.each_dnode(&mut |obj, dn| {
                 let kind = DnodeType::from_u8(dn.obj_type);
-                let take = matches!(kind, DnodeType::Directory | DnodeType::Symlink | DnodeType::Dataset | DnodeType::MasterNode) || wanted.contains(&obj) || inside(dn.parent);
-                if take {
+                let skeleton = matches!(kind, DnodeType::Directory | DnodeType::Symlink | DnodeType::Dataset | DnodeType::MasterNode);
+                let at = if wanted.contains_key(&obj) { Some(obj) } else { under(dn.parent) };
+                if skeleton || at.is_some() {
                     top_ptrs(dn, false, &mut roots);
                     // (leaves, and an indirect block per 64 of them)
                     let leaves = (dn.size + BS as u64 - 1) / BS as u64;
-                    est += leaves + leaves / 64;
-                    if !matches!(kind, DnodeType::Directory | DnodeType::Symlink) {
-                        objects += 1;
+                    let n = leaves + leaves / 64;
+                    est += n;
+                    match at {
+                        Some(w) if !skeleton => {
+                            *per.entry(w).or_insert(0) += n;
+                            objects += 1;
+                        }
+                        _ => tree_blocks += n,
                     }
                 }
             });
+            let mut parts: Vec<(u64, &String)> = per.iter().map(|(o, n)| (*n, &wanted[o])).collect();
+            parts.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let list: Vec<String> = parts.iter().map(|(n, p)| format!("{} {} MiB", p, n * BS as u64 >> 20)).collect();
+            crate::println!(
+                "[zfs-server] toram: the installer's set: {} MiB (metadata {} MiB, directories and links {} MiB; {})",
+                est * BS as u64 >> 20,
+                head * BS as u64 >> 20,
+                tree_blocks * BS as u64 >> 20,
+                list.join(", ")
+            );
             fits(est * BS as u64 >> 20)?;
             c.copy_trees(roots, est, r)?;
             let t1 = r.now_ms();

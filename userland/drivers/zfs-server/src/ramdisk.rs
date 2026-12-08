@@ -233,9 +233,14 @@ pub fn resume() -> Resume {
 
 /// The copy is given up: the status page says so (the pool runs from the stick).
 fn give_up(why: &str) {
-    set(TS_STATE, TORAM_ST_FELL_BACK);
+    // (the installer's files not fitting is no failure: Hydra runs from the stick as chosen)
+    let no_room = why.starts_with(toram::NO_ROOM);
+    set(TS_STATE, if no_room { TORAM_ST_OFF } else { TORAM_ST_FELL_BACK });
+    if no_room {
+        set(TS_MODE, TORAM_MODE_OFF);
+    }
     text(TS_WHY, TS_TEXT_LEN, why);
-    text(TS_LINE, TS_TEXT_LEN, &toram::line(TORAM_ST_FELL_BACK, Mode::Off, 0, 0));
+    text(TS_LINE, TS_TEXT_LEN, &toram::line(if no_room { TORAM_ST_OFF } else { TORAM_ST_FELL_BACK }, Mode::Off, 0, 0));
     bump();
 }
 
