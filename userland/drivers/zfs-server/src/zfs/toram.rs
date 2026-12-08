@@ -192,7 +192,11 @@ pub const INSTALL_PATHS: &[&str] = &[
     "/usr/sbin/blockdev",
 ];
 
-/// The list file of more paths for install mode.
+/// The Linux system's root in the pool (`admin::session::SYSTEM_ROOT`): the paths above are
+/// inside it (a pool without it, the host tests': the pool's root).
+pub const LINUX_ROOT: &str = "/ubuntu";
+
+/// The list file of more paths for install mode (inside [`LINUX_ROOT`]).
 pub const INSTALL_LIST: &str = "/opt/hydra-install/toram.list";
 
 /// The paths of a list file: one per line, `#` comments, absolute paths only.
@@ -835,14 +839,21 @@ pub fn run(
     // pool as it is on the stick)
     let mut wanted: BTreeSet<u64> = BTreeSet::new();
     if mode == Mode::Install {
-        let root = server.root_obj();
+        // (the Linux system's paths: inside its root, symbolic links resolved there)
+        let top = server.root_obj();
+        let root = crate::fs::client::resolve_at(server, top, LINUX_ROOT.as_bytes(), true).unwrap_or(top);
         let mut paths: Vec<String> = INSTALL_PATHS.iter().map(|s| String::from(*s)).collect();
         paths.extend(extra.iter().cloned());
+        let mut missing = Vec::new();
         for p in &paths {
-            if let Ok(obj) = crate::fs::client::resolve_at(server, root, p.as_bytes(), true) {
-                wanted.insert(obj);
+            match crate::fs::client::resolve_in(server, root, root, p.as_bytes(), true) {
+                Ok(obj) => {
+                    wanted.insert(obj);
+                }
+                Err(e) => missing.push(format!("{} ({})", p, e)),
             }
         }
+        crate::println!("[zfs-server] toram: {} of the installer's {} paths found (root {}){}{}", wanted.len(), paths.len(), root, if missing.is_empty() { "" } else { "; not found: " }, missing.join(", "));
     }
     let t0 = r.now_ms();
     let spa: &Spa = &server.dmu.spa;

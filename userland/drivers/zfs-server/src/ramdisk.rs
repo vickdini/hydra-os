@@ -293,10 +293,11 @@ impl toram::Report for PageReport {
     }
 }
 
-/// The extra paths of install mode (`/opt/hydra-install/toram.list` in the pool).
+/// The extra paths of install mode (`/opt/hydra-install/toram.list` in the Linux system).
 fn list_paths(server: &mut ZfsServer) -> Vec<String> {
-    let root = server.root_obj();
-    let Ok(obj) = crate::fs::client::resolve_at(server, root, toram::INSTALL_LIST.as_bytes(), true) else { return Vec::new() };
+    let top = server.root_obj();
+    let root = crate::fs::client::resolve_at(server, top, toram::LINUX_ROOT.as_bytes(), true).unwrap_or(top);
+    let Ok(obj) = crate::fs::client::resolve_in(server, root, root, toram::INSTALL_LIST.as_bytes(), true) else { return Vec::new() };
     let mut buf = alloc::vec![0u8; 64 * 1024];
     match server.read(obj, 0, &mut buf) {
         Ok(n) => toram::parse_list(&buf[..n]),

@@ -547,3 +547,28 @@ fn start_menu_letters() {
     let w = crate::fs::toram::zfs_words(true, TORAM_INSTALL.as_bytes(), 5000);
     assert_eq!(w[0], "toram=install");
 }
+
+/// The live stick's Linux system is in `/ubuntu`: the installer's paths are looked up
+/// there, absolute symbolic links resolved inside it.
+#[test]
+fn install_paths_are_inside_the_linux_root() {
+    let _g = lock();
+    let stick = Stick::new();
+    let mut s = ZfsServer::on(stick.vdev());
+    file(&mut s, "/ubuntu/opt/hydra-install", "image.zst", b"UBUNTU-INSTALLER", 4);
+    file(&mut s, "/ubuntu/usr/bin", "python3.12", b"UBUNTU-PYTHON-BIN", 2);
+    file(&mut s, "/ubuntu/usr/share/x", "other", b"UBUNTU-OTHER-FILE", 2);
+    let bin = dirs(&mut s, "/ubuntu/usr/bin");
+    s.symlink(bin, b"python3", b"/usr/bin/python3.12", 0, 0).unwrap();
+    s.sync().unwrap();
+    s.sync().unwrap();
+    drop(s);
+    let mut s = ZfsServer::on(stick.vdev());
+    let ram = Ram::new();
+    let st = run(&mut s, Mode::Install, ram.disk(false), &[], OK_FITS, &mut Log::default()).unwrap();
+    assert!(st.objects >= 2, "{:?}", st);
+    let d = s.dmu.spa.vdev.mem_disk().unwrap();
+    assert!(d.holds(stick.find(b"UBUNTU-INSTALLER").unwrap() as u64));
+    assert!(d.holds(stick.find(b"UBUNTU-PYTHON-BIN").unwrap() as u64), "the link's target");
+    assert!(!d.holds(stick.find(b"UBUNTU-OTHER-FILE").unwrap() as u64));
+}
