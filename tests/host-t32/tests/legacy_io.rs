@@ -186,7 +186,10 @@ fn reboot_pulses_reset_lines() {
     stubs::answer("zfs::sync_fails", 1);
     let r = std::panic::catch_unwind(|| power::reboot());
     assert!(r.is_err());
-    assert_eq!(hw::port_writes(), vec![(0x64, 0xFE), (0xCF9, 0x06)]);
+    // wave15 GU: the host bridge's vendor is read first (0xCF8); not Intel here: the keyboard
+    // line, the hard reset, then the full reset last (CF9 reads 0xFF on the host: its other
+    // bits are kept, SYS_RST and FULL_RST armed, then RST_CPU)
+    assert_eq!(hw::port_writes(), vec![(0xCF8, 0x8000_0000), (0x64, 0xFE), (0xCF9, 0x06), (0xCF9, 0xFB), (0xCF9, 0xFF)]);
     let log = stubs::take_log();
     assert!(log.iter().any(|l| l.contains("pool commit failed: pool gone")), "{log:?}");
     assert!(log.iter().any(|l| l.contains("Restarting")));
@@ -207,7 +210,10 @@ fn a_restart_does_not_wait_for_ever_for_a_pool_commit() {
     let r = std::panic::catch_unwind(|| power::reboot());
     stubs::task::ACTIVE.set(false);
     assert!(r.is_err());
-    assert_eq!(hw::port_writes(), vec![(0x64, 0xFE), (0xCF9, 0x06)]);
+    // wave15 GU: the host bridge's vendor is read first (0xCF8); not Intel here: the keyboard
+    // line, the hard reset, then the full reset last (CF9 reads 0xFF on the host: its other
+    // bits are kept, SYS_RST and FULL_RST armed, then RST_CPU)
+    assert_eq!(hw::port_writes(), vec![(0xCF8, 0x8000_0000), (0x64, 0xFE), (0xCF9, 0x06), (0xCF9, 0xFB), (0xCF9, 0xFF)]);
     let calls = stubs::take_calls();
     assert!(calls.contains(&"task::spawn pool-commit".to_string()), "{calls:?}");
     assert_eq!(calls.iter().filter(|c| *c == "task::sleep_ms 100").count(), 300);

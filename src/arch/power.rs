@@ -278,6 +278,10 @@ fn in_vm() -> bool {
 
 /// Busy-waits about `ms` milliseconds.
 fn spin_ms(ms: u64) {
+    // wave15 GU: host builds (unit tests): the clock does not run there
+    if cfg!(not(target_os = "uefi")) {
+        return;
+    }
     let end = crate::arch::pit::now_ns() + ms * 1_000_000;
     while crate::arch::pit::now_ns() < end {
         core::hint::spin_loop();
