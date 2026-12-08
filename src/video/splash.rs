@@ -80,6 +80,9 @@ const HOLD_MAX_TICKS: u32 = 60 * 100;
 /// Switches the screen to the console like Ctrl+Alt+F1 (set by `ipc::screen`; Esc during a
 /// hold), as a `fn()` address (0: none).
 static CONSOLE_SWITCH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Esc (or the timeout) brought the boot's text back: the next session that takes the screen
+/// is held behind the text (as behind the logo), not shown black until its first picture.
+static BOOT_TEXT: AtomicBool = AtomicBool::new(false);
 // wave15 GQ end
 
 /// Whether boot messages stay off the screen (the console checks before drawing).
@@ -93,7 +96,9 @@ pub fn is_quiet() -> bool {
 /// `SCREEN_ST_LOGO` word the service watches; it is set to 1 here. `false` (nothing held,
 /// the word stays 0): no boot logo shows (a shutdown screen is never held).
 pub fn hold_for_session(word: &'static core::sync::atomic::AtomicU32) -> bool {
-    if !is_active() || SHUTTING_DOWN.load(Ordering::Relaxed) {
+    // (after Esc at boot: the text stays as it is until the session's first picture)
+    let text = BOOT_TEXT.swap(false, Ordering::AcqRel);
+    if !(is_active() || text) || SHUTTING_DOWN.load(Ordering::Relaxed) {
         word.store(0, Ordering::SeqCst);
         return false;
     }
@@ -106,7 +111,7 @@ pub fn hold_for_session(word: &'static core::sync::atomic::AtomicU32) -> bool {
 
 /// Whether the logo is held for a desktop session (see [`hold_for_session`]).
 pub fn is_held() -> bool {
-    HOLD.load(Ordering::Acquire) && is_active()
+    HOLD.load(Ordering::Acquire)
 }
 
 /// The hold's status word.
@@ -233,6 +238,7 @@ pub fn decide() {
     SHUTTING_DOWN.store(false, Ordering::Relaxed);
     SHUTDOWN_TEXT.store(false, Ordering::Relaxed);
     HOLD.store(false, Ordering::Relaxed);
+    BOOT_TEXT.store(false, Ordering::Relaxed);
     if want && !crate::console::is_standalone_video() {
         uefi::system::with_stdout(|o| {
             let _ = o.clear();
@@ -332,11 +338,8 @@ fn show() -> bool {
 /// Timer interrupt (100 Hz, boot processor): moves the dots; asks for the text when the
 /// desktop is too long in coming.
 pub fn tick() {
-    if !ACTIVE.load(Ordering::Acquire) {
-        return;
-    }
-    let t = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-    // wave15 GQ begin: held for a session: until it asks (word 2) or the hold is too long
+    // wave15 GQ begin: held for a session (behind the logo or the boot's text): until it
+    // asks (word 2) or the hold is too long
     let held = HOLD.load(Ordering::Acquire);
     if held {
         let ht = HOLD_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -346,6 +349,10 @@ pub fn tick() {
         }
     }
     // wave15 GQ end
+    if !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let t = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
     // (wave15 GQ: not during a shutdown: the stick prompt waits as long as it takes; nor
     // while held: the desktop has the screen)
     if t == REVEAL_AFTER_TICKS && !SHUTTING_DOWN.load(Ordering::Relaxed) && !held {
@@ -441,6 +448,11 @@ pub fn end() {
     }
     super::console::reclaim_display();
     crate::console::redraw_from_scrollback();
+    // wave15 GQ: the boot's text (not a shutdown's): a session taking the screen next is
+    // held behind it
+    if WANTED.load(Ordering::Relaxed) && !SHUTTING_DOWN.load(Ordering::Relaxed) {
+        BOOT_TEXT.store(true, Ordering::Release);
+    }
 }
 
 /// Kernel panic (and wave15 GQ: a fatal CPU exception in the kernel, `arch::idt`): the

@@ -220,3 +220,32 @@ fn esc_during_a_hold_switches_like_ctrl_alt_f1() {
     k::console::redraw_from_scrollback();
     let _ = mem;
 }
+
+#[test]
+fn after_esc_at_boot_the_text_is_held_for_the_session() {
+    let _g = setup();
+    video(320, 240);
+    quiet_boot();
+    splash::start();
+    k::console::enable_standalone_video(true);
+    // Esc: the text comes back
+    assert!(splash::escape_pressed());
+    splash::poll();
+    assert!(!splash::is_active() && !vc::display_released());
+    // The session takes the screen: held behind the text until its first real picture
+    assert!(splash::hold_for_session(&WORD));
+    assert_eq!(WORD.load(Ordering::SeqCst), 1);
+    vc::release_display().unwrap();
+    assert!(splash::is_held());
+    for _ in 0..1_000 {
+        splash::tick();
+    }
+    assert!(splash::is_held());
+    WORD.store(2, Ordering::SeqCst);
+    splash::tick();
+    assert!(!splash::is_held());
+    assert_eq!(WORD.load(Ordering::SeqCst), 0);
+    // Only the first session after the Esc: a later take is not held
+    assert!(!splash::hold_for_session(&WORD));
+    vc::reclaim_display();
+}
