@@ -234,6 +234,19 @@ pub fn size_text(blocks: u64) -> String {
     }
 }
 
+/// The line under the boot logo when nothing is copied, for what was asked.
+pub fn off_line(ask: Ask) -> String {
+    String::from(match ask {
+        Ask::Off => "Hydra runs from the USB stick, as chosen at the start",
+        Ask::Full => "Too little memory to copy Hydra: it runs from the USB stick",
+        Ask::Install => "Too little memory to copy the installer: Hydra runs from the USB stick",
+        Ask::Auto => "Hydra runs from the USB stick (too little memory to copy it)",
+    })
+}
+
+/// The line under the boot logo when the installer's files do not fit ([`NO_ROOM`]).
+pub const NO_ROOM_LINE: &str = "Too little memory to copy the installer: Hydra runs from the USB stick";
+
 /// The line under the boot logo for a state (`TORAM_ST_*`) in `mode`, `done` of `total`
 /// blocks.
 pub fn line(state: u64, mode: Mode, done: u64, total: u64) -> String {

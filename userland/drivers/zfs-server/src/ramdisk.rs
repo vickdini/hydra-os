@@ -240,7 +240,7 @@ fn give_up(why: &str) {
         set(TS_MODE, TORAM_MODE_OFF);
     }
     text(TS_WHY, TS_TEXT_LEN, why);
-    text(TS_LINE, TS_TEXT_LEN, &toram::line(if no_room { TORAM_ST_OFF } else { TORAM_ST_FELL_BACK }, Mode::Off, 0, 0));
+    text(TS_LINE, TS_TEXT_LEN, &if no_room { String::from(toram::NO_ROOM_LINE) } else { toram::line(TORAM_ST_FELL_BACK, Mode::Off, 0, 0) });
     bump();
 }
 
@@ -331,6 +331,8 @@ pub fn start(server: &mut ZfsServer, args: &Args) {
     text(TS_WHY, TS_TEXT_LEN, &why);
     if mode == Mode::Off {
         set(TS_STATE, TORAM_ST_OFF);
+        text(TS_LINE, TS_TEXT_LEN, &toram::off_line(ask));
+        hydra_rt::println!("[zfs-server] toram: {}", toram::off_line(ask));
         bump();
         return;
     }

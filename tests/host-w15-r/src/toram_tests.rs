@@ -574,3 +574,13 @@ fn install_paths_are_inside_the_linux_root() {
     assert!(d.holds(stick.find(b"UBUNTU-PYTHON-BIN").unwrap() as u64), "the link's target");
     assert!(!d.holds(stick.find(b"UBUNTU-OTHER-FILE").unwrap() as u64));
 }
+
+#[test]
+fn a_line_when_nothing_is_copied() {
+    for a in [Ask::Auto, Ask::Full, Ask::Install, Ask::Off] {
+        let l = off_line(a);
+        assert!(l.contains("USB stick") && l.len() < 80, "{}", l);
+    }
+    assert!(off_line(Ask::Full).starts_with("Too little memory"));
+    assert!(NO_ROOM_LINE.len() < 80);
+}
