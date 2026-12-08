@@ -287,6 +287,11 @@ struct Disk {
     write_cache: bool,
     /// Commands that failed and were retried after a port reset (diagnostics).
     recoveries: u32,
+    /// wave15 GD: pass-through commands the disk refused (ERR); only the first few are logged
+    /// (tools try commands a disk may not have: the refusal is their answer, not a fault).
+    ata_refused: u32,
+    /// wave15 GD: a pass-through command is in `issue` (ata_raw logs its errors itself).
+    passthrough: bool,
     /// The adapter reaches 64-bit addresses (lent pages may be anywhere).
     s64a: bool,
     /// Command slots usable for queued (NCQ) reads at once; 0 without NCQ.
@@ -530,7 +535,10 @@ impl Disk {
         h.write(HBA_IS, 1 << p);
         if result.is_err() {
             let (tfd, serr) = (h.port_read(p, PX_TFD), h.port_read(p, PX_SERR));
-            println!("[ahci-driver] port {}: PxIS={:#x} PxTFD={:#x} PxSERR={:#x}", p, is, tfd, serr);
+            // wave15 GD: a pass-through command's error is logged by ata_raw
+            if !self.passthrough {
+                println!("[ahci-driver] port {}: PxIS={:#x} PxTFD={:#x} PxSERR={:#x}", p, is, tfd, serr);
+            }
         }
         result
     }
@@ -598,7 +606,9 @@ impl Disk {
             hdr.add(2).write_volatile(ct as u32);
             hdr.add(3).write_volatile((ct >> 32) as u32);
         }
+        self.passthrough = true;
         let result = self.issue();
+        self.passthrough = false;
         // (the adapter wrote the FIS area and the data behind the compiler's back: the zeros
         // stored above must not be taken for what is there now)
         fence(Ordering::SeqCst);
@@ -623,7 +633,15 @@ impl Disk {
         match result {
             Ok(()) => Ok(out),
             Err(e) => {
-                println!("[ahci-driver] port {}: {} (command {:#x}) ended with status {:#x} error {:#x}: {}", self.port, atacmd::name(tf), tf.command, out.status, out.error, e);
+                // A refusal (ERR) is the disk's answer: logged the first 4 times only
+                let refused = out.status & 0x01 != 0;
+                if !refused || self.ata_refused < 4 {
+                    let serr = self.hba.port_read(self.port, PX_SERR);
+                    println!("[ahci-driver] port {}: {} (command {:#x}) ended with status {:#x} error {:#x} (SErr {:#x}): {}", self.port, atacmd::name(tf), tf.command, out.status, out.error, serr, e);
+                }
+                if refused {
+                    self.ata_refused = self.ata_refused.saturating_add(1);
+                }
                 self.recover();
                 Err(if out.status & 0x01 != 0 { Some(out) } else { None })
             }
@@ -1050,6 +1068,8 @@ fn main(args: &[&str]) {
             lba48: false,
             write_cache: false,
             recoveries: 0,
+            ata_refused: 0, // wave15 GD
+            passthrough: false, // wave15 GD
             s64a: cap & CAP_S64A != 0,
             ncq_slots: 0,
         };
