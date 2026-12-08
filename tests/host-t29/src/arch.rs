@@ -1,6 +1,9 @@
 //! *stub* `crate::arch`: the hardware side, faked. Only `segments`' descriptor logic is the
 //! kernel's own code (`segments_real`); its CPU-loading functions are replaced here.
 
+// wave15 GD: the boot snapshot (host half: empty)
+#[path = "../../../src/arch/hwsnap.rs"]
+pub mod hwsnap;
 pub mod pit {
     pub use crate::fake::{clock_state, frequency_hz, now_ns, sleep_ms, tick_ns, ticks, uptime_ms};
 }

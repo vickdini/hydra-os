@@ -609,6 +609,15 @@ pub mod blockdev {
     pub fn disks() -> Vec<Disk> {
         DISKS.with_borrow(|d| d.iter().map(|d| d.disk.clone()).collect())
     }
+    /// wave15 GD: *stub* no ATA disks on the host (the pass-through's tests are in host-w15-d)
+    #[allow(clippy::type_complexity)]
+    pub fn ata_command(
+        _idx: usize,
+        _tf: &crate::fs::atacmd::TaskFile,
+        _data: &mut [u8],
+    ) -> Result<(crate::fs::atacmd::TaskOut, usize), (i64, Option<crate::fs::atacmd::TaskOut>)> {
+        Err((-95, None))
+    }
     pub fn disk(idx: usize) -> Option<Disk> {
         DISKS.with_borrow(|d| d.get(idx).map(|d| d.disk.clone()))
     }
