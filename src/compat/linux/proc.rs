@@ -2680,12 +2680,7 @@ pub fn deliver_on_syscall_return(frame: &mut SyscallFrame, fpu: *mut FpuState, o
             }
             // wave15 GM: macOS's _sigtramp takes six arguments (rcx = &siginfo, r8 = &ucontext,
             // r9 = the token): sysretq cannot load rcx, so such a frame leaves by iretq
-            if crate::personality::frame_needs_iret() {
-                crate::task::with_current_task_mut(|t| t.pers_call = None);
-                crate::task::CURRENT_SYSCALL.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
-                // SAFETY: the frame builder checked the stack; rip is the program's trampoline
-                unsafe { return_to_user(&regs, fpu_ref, crate::arch::gdt::user_cs_ss(crate::arch::segments::layout_fbsd()).0) }
-            }
+            crate::personality::leave_signal_frame(&regs, fpu_ref, crate::arch::gdt::user_cs_ss(crate::arch::segments::layout_fbsd()).0);
             frame.rip = regs.rip;
             frame.rsp = regs.rsp;
             frame.rdi = regs.rdi;

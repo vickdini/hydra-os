@@ -722,6 +722,8 @@ pub mod personality {
     pub fn frame_builder() -> Option<FrameFn> {
         None
     }
+    /// *stub* (wave15 GM) Host tasks are Linux tasks: their frames leave by the normal path.
+    pub fn leave_signal_frame(_: &crate::compat::linux::proc_real::UserRegs, _: &crate::arch::idt::FpuState, _: u16) {}
     /// *mirror* of the kernel's check (without its log line).
     pub fn interp_agrees(pers: crate::task::TaskPersonality, interp_head: &[u8], _interp: &str) -> bool {
         let k = abi::classify(interp_head);

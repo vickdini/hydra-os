@@ -335,14 +335,20 @@ pub fn set_current(p: TaskPersonality) {
     CURRENT_TABLE.store(table_for(p), Ordering::Relaxed);
 }
 
-/// wave15 GM: does the personality running on this CPU pass signal handler arguments in
-/// registers `sysretq` cannot load (macOS's `_sigtramp` takes `rcx` = `&siginfo`, `r8`, `r9`)?
-/// Its frames built at a system call's return then leave by `iretq`.
-#[inline]
-pub fn frame_needs_iret() -> bool {
+/// wave15 GM: a signal frame just built at a system call's return, for a personality that
+/// passes handler arguments in registers `sysretq` cannot load (macOS's `_sigtramp` takes
+/// `rcx` = `&siginfo`, `r8`, `r9`), leaves by `iretq` with all of `regs` (no return);
+/// for any other personality this returns and the system call path goes on.
+pub fn leave_signal_frame(regs: &crate::compat::linux::proc::UserRegs, fpu: &FpuState, cs: u16) {
     let t = CURRENT_TABLE.load(Ordering::Relaxed);
     // SAFETY: tables are statics
-    !t.is_null() && unsafe { (*t).pers } == TaskPersonality::MacOs
+    if t.is_null() || unsafe { (*t).pers } != TaskPersonality::MacOs {
+        return;
+    }
+    crate::task::with_current_task_mut(|t| t.pers_call = None);
+    crate::task::CURRENT_SYSCALL.store(u64::MAX, Ordering::Relaxed);
+    // SAFETY: the frame builder checked the stack; rip is the program's trampoline
+    unsafe { crate::compat::linux::proc::return_to_user(regs, fpu, cs) }
 }
 
 /// The frame builder of the personality running on this CPU, if it is not Linux's (the
