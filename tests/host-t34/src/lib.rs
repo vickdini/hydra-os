@@ -207,6 +207,11 @@ pub mod ipc {
 // ----------------------------------------------------------------------------------------
 
 pub mod arch {
+    /// wave15 GD: *stub* the boot snapshot (main.rs takes it)
+    pub mod hwsnap {
+        pub fn capture_firmware() {}
+        pub fn capture_pci() {}
+    }
     use crate::fake;
 
     /// *stub* The boot sequence's steps: each logs its name.
@@ -1384,6 +1389,10 @@ pub mod memory {
 pub mod compat {
     pub mod linux {
         use crate::fake;
+        /// wave15 GD: *stub* (main.rs reads the USB disks for sysfs)
+        pub mod hwinfo {
+            pub fn capture_usb() {}
+        }
         use core::sync::atomic::AtomicBool;
 
         /// *mirror*

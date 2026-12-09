@@ -449,3 +449,96 @@ pub fn blkpg(idx: usize, op: u32, number: u32, start: u64, len: u64) -> Result<(
     d.generation += 1;
     Ok(())
 }
+
+// wave15 GD begin: ATA commands (SMART, IDENTIFY) for the diagnostics tools
+/// Runs one ATA command on disk `idx` (an AHCI disk; USB disks: `EOPNOTSUPP` until the USB
+/// driver passes commands through) and reads up to `data.len()` bytes into `data`. The
+/// command is checked against the allow list first ([`super::atacmd::allowed`]); the driver
+/// checks again. For the disk zfs-server uses, the command goes through zfs-server (the
+/// driver's window is shared, see `via_zfs`). Returns the registers the command left and
+/// the bytes read; a command the disk refused is `Err((EIO, Some(registers)))`.
+pub fn ata_command(idx: usize, tf: &super::atacmd::TaskFile, data: &mut [u8]) -> Result<(super::atacmd::TaskOut, usize), (i64, Option<super::atacmd::TaskOut>)> {
+    use super::atacmd::{allowed, TaskOut, DATA_MAX, WIN_DATA, WIN_TF_IN, WIN_TF_OUT};
+    use super::zfs::fsproto::{FS_RAW_ATA, FS_REPLY};
+    use crate::ipc::protocol::MSG_BLOCK_ATA;
+    const EOPNOTSUPP: i64 = -95;
+    const EAGAIN: i64 = -11;
+    const ENXIO: i64 = -6;
+    const ENOSYS: i64 = -38;
+    let want = allowed(tf).map_err(|e| (e, None))?;
+    if want > data.len() || want > DATA_MAX {
+        return Err((EINVAL, None));
+    }
+    let (endpoint, unit) = {
+        let d = DISKS.lock();
+        let d = d.get(idx).ok_or((ENODEV, None))?;
+        (d.endpoint, d.unit)
+    };
+    if endpoint != ENDPOINT_BLOCK_DEV {
+        return Err((EOPNOTSUPP, None));
+    }
+    let shared = DISKS.lock().iter().any(|d| d.endpoint == endpoint && d.pool.is_some());
+    let finish = |status: i64, n: u64, w: &[u8], data: &mut [u8]| {
+        let out = TaskOut::from_bytes(&w[WIN_TF_OUT..WIN_TF_OUT + 16]).unwrap_or_default();
+        if status < 0 {
+            return Err((status, (status == EIO && out.status != 0).then_some(out)));
+        }
+        let n = (n as usize).min(want);
+        data[..n].copy_from_slice(&w[WIN_DATA..WIN_DATA + n]);
+        Ok((out, n))
+    };
+    // Through zfs-server when it may be using the driver's window
+    if service::is_online(ENDPOINT_ZFS_SERVER) {
+        let _zfs = service::hold_window(ENDPOINT_ZFS_SERVER);
+        if let Some(w) = service::window(ENDPOINT_ZFS_SERVER) {
+            // (the registers left are not cleared here: the driver clears them, and a store of
+            // ours could be taken for what is there after the call, the window being
+            // changed by another program behind the compiler's back)
+            w[WIN_TF_IN..WIN_TF_IN + 16].copy_from_slice(&tf.to_bytes());
+            let how = (endpoint as u64) << 32 | (unit & 0x7FFF_FFFF) << 1;
+            let r = service::call(ENDPOINT_ZFS_SERVER, Message::with_args(FS_RAW_ATA, [want as u64, 0, 0, how]), DISK_TIMEOUT_TICKS);
+            let (status, n) = match r {
+                Ok(m) if m.label == FS_REPLY => (m.args[0] as i64, m.args[1]),
+                _ => (EIO, 0),
+            };
+            match status {
+                ENXIO | ENOSYS => {}
+                s => {
+                    let Some(w) = service::window(ENDPOINT_ZFS_SERVER) else { return Err((ENODEV, None)) };
+                    return finish(s, n, w, data);
+                }
+            }
+        }
+    } else if shared {
+        // zfs-server restarting: its window use may still be under way
+        return Err((EAGAIN, None));
+    }
+    // The driver directly (zfs-server does not use it)
+    let r = call_raw(endpoint, MSG_BLOCK_ATA, [0, want as u64, 0, unit], |w| {
+        w[WIN_TF_IN..WIN_TF_IN + 16].copy_from_slice(&tf.to_bytes());
+    });
+    match r {
+        Ok((status, n, w)) => finish(status, n, &w, data),
+        Err(e) => Err((e, None)),
+    }
+}
+
+/// Calls block driver `endpoint` as [`call`] does, but returns the reply's status (also a
+/// negative one) and bytes with a copy of the window's first `4096 + 64 KiB` bytes.
+fn call_raw(endpoint: u32, label: u32, args: [u64; 4], with: impl FnOnce(&mut [u8])) -> Result<(i64, u64, Vec<u8>), i64> {
+    if !service::is_online(endpoint) {
+        return Err(ENODEV);
+    }
+    let _zfs = service::hold_window(ENDPOINT_ZFS_SERVER);
+    let _own = service::hold_window(endpoint);
+    let window = service::window(endpoint).ok_or(ENODEV)?;
+    with(window);
+    let r = service::call(endpoint, Message::with_args(label, args), DISK_TIMEOUT_TICKS)?;
+    if r.label != MSG_BLOCK_REPLY {
+        return Err(EIO);
+    }
+    let window = service::window(endpoint).ok_or(ENODEV)?;
+    let keep = (super::atacmd::WIN_DATA + super::atacmd::DATA_MAX).min(window.len());
+    Ok((r.args[0] as i64, r.args[1], window[..keep].to_vec()))
+}
+// wave15 GD end

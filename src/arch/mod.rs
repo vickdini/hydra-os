@@ -123,6 +123,8 @@ pub mod percpu;
 pub mod pic;
 /// 8254 Programmable Interval Timer (PIT) driver and system uptime accounting.
 pub mod pit;
+/// wave15 GD: hardware facts kept from the boot (SMBIOS, PCI, microcode) for the diagnostics tools.
+pub mod hwsnap;
 pub mod power;
 /// Kernel CSPRNG (ChaCha20) for /dev/urandom and getrandom(2).
 pub mod random;

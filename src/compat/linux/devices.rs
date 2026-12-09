@@ -1501,7 +1501,12 @@ pub fn populate(root: &str) -> Result<(), &'static str> {
     let facts = block_facts();
     let efivars = super::efivars::snapshot();
     if let Err(e) = crate::fs::zfs::with_server(|s| {
+        // wave15 GD: what a previous boot left goes first, so nothing written below
+        // (populate_tree's GPU and sound entries, block_tree's disk controllers) is removed
+        let (hw_entries, hw_stale) = super::hwinfo::entries();
+        hwinfo_stale(&mut tree, s, &hw_stale)?;
         populate_tree(&mut tree, s)?;
+        hwinfo_tree(&mut tree, s, hw_entries)?; // wave15 GD
         block_tree(&mut tree, s, 1_000_000, &facts)?;
         boot_flag_files(&mut tree, s, &facts)?;
         efivars_tree(&mut tree, s, efivars.as_deref())
@@ -1516,6 +1521,32 @@ pub fn populate(root: &str) -> Result<(), &'static str> {
     // second's sync before the login screen could start)
     Ok(())
 }
+
+// wave15 GD begin
+/// The hardware information files of [`super::hwinfo`] (DMI tables and ids, every PCI
+/// function, the USB buses and disks, `/dev/bus/usb`), after removing what a previous boot
+/// left that no longer exists.
+fn hwinfo_stale(t: &mut Tree, s: &mut ZfsServer, stale: &[super::hwinfo::Stale]) -> Result<(), i64> {
+    for st in stale {
+        remove_stale(t, s, &st.dir, &|n| n.starts_with(st.prefix.as_str()) && !st.keep.iter().any(|k| k == n))?;
+    }
+    Ok(())
+}
+
+fn hwinfo_tree(t: &mut Tree, s: &mut ZfsServer, entries: alloc::vec::Vec<super::hwinfo::Entry>) -> Result<(), i64> {
+    for e in entries {
+        match e {
+            super::hwinfo::Entry::Dir(p) => {
+                t.dir(s, &p)?;
+            }
+            super::hwinfo::Entry::File(p, c, mode) => t.file_bytes(s, &p, &c, mode)?,
+            super::hwinfo::Entry::Link(p, target) => t.link(s, &p, &target)?,
+            super::hwinfo::Entry::Node(p, rdev, mode) => t.node_mode(s, &p, rdev, 0, mode)?,
+        }
+    }
+    Ok(())
+}
+// wave15 GD end
 
 // wave8 GH begin: one udev record per device, for the database files written above and
 // for the announcements after a device service's crash (`crate::lx::hotplug`), so a device

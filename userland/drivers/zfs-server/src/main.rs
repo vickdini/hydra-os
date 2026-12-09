@@ -81,6 +81,7 @@ pub mod arch {
 
 /// Calls to the disk driver, as the kernel's `ipc` module made them.
 mod rawblock; // wave14 GR
+mod rawata; // wave15 GD
 
 pub mod ipc {
     pub use hydra_rt::protocol;
@@ -324,6 +325,11 @@ fn main(args: &[&str]) {
             let status = if vfs { -1 } else { raw_block(srv.window(), msg.args) };
             return Message::new(FS_REPLY as u64, [status as u64, 0, 0, 0]);
         }
+        // wave15 GD: the kernel's ATA command (SMART) for a disk on this server's driver
+        if msg.label as u32 == FS_RAW_ATA {
+            let (status, n) = if vfs { (-1, 0) } else { raw_ata(srv.window(), msg.args) };
+            return Message::new(FS_REPLY as u64, [status as u64, n, 0, 0]);
+        }
         // SAFETY (vfs_window): used only within this request, while vfs-server waits for it
         let (window, base, data_end, events_end): (&mut [u8], usize, usize, usize) = if vfs {
             match unsafe { vfs_window() } {
@@ -467,6 +473,22 @@ fn raw_block(kwin: &mut [u8], a: [u64; 4]) -> i64 {
     })
 }
 // wave14 GR end
+
+// wave15 GD begin
+/// [`FS_RAW_ATA`]: the kernel's ATA command, made through the disk driver's window between
+/// this server's own (see `rawata.rs`).
+fn raw_ata(kwin: &mut [u8], a: [u64; 4]) -> (i64, u64) {
+    let disk = ipc::service::disk_endpoint();
+    let dw = ipc::service::window(ipc::protocol::ENDPOINT_BLOCK_DEV);
+    rawata::serve(kwin, a, disk, dw, ipc::protocol::MSG_BLOCK_ATA, |ep, label, args| {
+        match sys::svc_call(ep, hydra_rt::Message::new(label as u64, args), 6000) {
+            Ok(r) if r.label == ipc::protocol::MSG_BLOCK_REPLY as u64 => Ok((r.args[0] as i64, r.args[1])),
+            Ok(_) => Err(rawata::EIO),
+            Err(e) => Err(e),
+        }
+    })
+}
+// wave15 GD end
 
 /// Attaches the disk driver's window and imports the pool.
 ///

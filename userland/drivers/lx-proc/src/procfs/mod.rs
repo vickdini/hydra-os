@@ -904,7 +904,7 @@ fn task(id: u64, who: Who, tid: u64) -> Result<LxTaskInfo, i64> {
 /// CPU count always).
 fn sysinfo(what: u64) -> Result<LxSysInfo, i64> {
     let mut s = LxSysInfo::default();
-    sys::lx_obj(LX_INFO_SYS, &mut s as *mut LxSysInfo as u64, what, 0)?;
+    sys::lx_obj(LX_INFO_SYS, &mut s as *mut LxSysInfo as u64, what, core::mem::size_of::<LxSysInfo>() as u64)?; // wave15 GD: our size
     Ok(s)
 }
 
@@ -1002,7 +1002,11 @@ fn make(id: u64, file: File, ipc_ns: u64) -> Result<Vec<u8>, i64> {
         }
         File::Meminfo => text::meminfo(&sysinfo(LX_INFO_SYS_MEM)?),
         File::SysvIpc(kind) => sysvipc(kind, ipc_ns)?,
-        File::Cpuinfo => text::cpuinfo(sysinfo(0)?.ncpu.max(1)),
+        File::Cpuinfo => {
+            // wave15 GD: the measured clock rate and the microcode revision from the kernel
+            let si = sysinfo(0)?;
+            text::cpuinfo_full(si.ncpu.max(1), si.tsc_khz, si.ucode, &text::host_cpuid)
+        }
         // wave11 GP begin
         File::Filesystems => procx(id, LX_PX_TEXT, 0, LX_PX_T_FILESYSTEMS, &[])?.0,
         File::Swaps => procx(id, LX_PX_TEXT, 0, LX_PX_T_SWAPS, &[])?.0,

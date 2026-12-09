@@ -36,6 +36,10 @@ macro_rules! println {
 }
 
 pub mod arch {
+    // wave15 GD begin: the boot snapshot (host half: empty unless a test sets it)
+    #[path = "../../../../src/arch/hwsnap.rs"]
+    pub mod hwsnap;
+    // wave15 GD end
     /// wave14 GV *stub*: no virtio-gpu with 3D on the host.
     pub mod virtio_gpu {
         pub fn has_virgl() -> bool {
@@ -217,6 +221,8 @@ pub mod fs {
     }
     #[path = "../../../../src/fs/gpt.rs"]
     pub mod gpt;
+    #[path = "../../../../src/fs/atacmd.rs"]
+    pub mod atacmd; // wave15 GD
 
     /// *stub* The disks (`fake::DISKS`).
     pub use crate::fake::blockdev;
@@ -347,6 +353,8 @@ pub mod compat {
         pub mod chardev;
         #[path = "../../../../../src/compat/linux/devices.rs"]
         pub mod devices;
+        #[path = "../../../../../src/compat/linux/hwinfo.rs"]
+        pub mod hwinfo; // wave15 GD
         #[path = "../../../../../src/compat/linux/udev_names.rs"]
         pub mod udev_names; // wave13 13-C
         #[path = "../../../../../src/compat/linux/drm.rs"]
