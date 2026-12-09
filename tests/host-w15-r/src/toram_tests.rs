@@ -202,7 +202,11 @@ fn asked_modes_are_tighter_but_still_checked() {
 
 #[test]
 fn installer_set_fits() {
-    // The stick of 2026-12-08: 2,523 MiB fits into a 6 GiB machine
+    // The stick of 2026-12-08 with its library list (2026-12-09): 2,968 MiB; a 6 GiB machine
+    // (5,068 MiB) runs from the stick by itself, copies when asked at the start menu
+    assert!(install_fits(Ask::Auto, 5068, 2968).is_err());
+    assert!(install_fits(Ask::Install, 5068, 2968).is_ok());
+    assert!(install_fits(Ask::Auto, 7100, 2968).is_ok(), "8 GiB");
     assert!(install_fits(Ask::Auto, 5068, 2523).is_ok());
     assert!(install_fits(Ask::Auto, 4800, 2523).is_err());
     assert!(install_fits(Ask::Auto, 4800, 2523).unwrap_err().starts_with(NO_ROOM));

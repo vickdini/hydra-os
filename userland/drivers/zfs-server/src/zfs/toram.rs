@@ -120,9 +120,11 @@ pub const GROWTH_MIB: u64 = 512;
 /// known once they are counted: [`install_fits`]).
 pub const INSTALL_MIN_MIB: u64 = 4096;
 /// RAM left after the installer's files are copied (chosen by itself). Measured on the stick
-/// of 2026-12-08: the set is 2,523 MiB (the install image 2,230 MiB, the metadata 121 MiB,
-/// directories and links 145 MiB, the programs 27 MiB); the desktop with Firefox needs
-/// 2,223 MiB of frames: a 6 GiB machine (5,068 MiB) keeps 2,545 MiB.
+/// of 2026-12-08 with toram-list.sh's list (2026-12-09, 6 GiB VM, 5,068 MiB): the set is
+/// 2,968 MiB (the install image 2,230 MiB, metadata 121, directories and links 145, the
+/// installer's programs, libraries and Python ~470); with 2,844 MiB copied the desktop left
+/// 1,166 MiB free, with Firefox on Wikipedia 392 MiB. So a 6 GiB machine (2,100 MiB left)
+/// runs from the stick by itself; the start menu's I still copies (forced margin below).
 pub const INSTALL_LEFT_MIB: u64 = 2304;
 /// RAM left after the installer's files are copied (asked for at the start menu).
 pub const INSTALL_FORCED_LEFT_MIB: u64 = 1536;
