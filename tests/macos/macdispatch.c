@@ -18,6 +18,7 @@
 #define MAXT 256
 
 static atomic_long sum;
+static atomic_int done[ITEMS + 1];
 static atomic_int nthreads;
 static pthread_t seen[MAXT];
 static pthread_mutex_t seen_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -56,6 +57,7 @@ static void work(void *ctx)
     for (int i = 0; i < 20000; i++)
         x += i;
     atomic_fetch_add(&sum, v);
+    atomic_fetch_add(&done[v], 1);
 }
 
 static long apply_hits[64];
@@ -113,7 +115,11 @@ int main(void)
     for (int i = 1; i <= 100; i++)
         dispatch_group_async_f(g, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), (void *)(intptr_t)i, work);
     r = dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 20LL * NSEC_PER_SEC));
-    check(r == 0 && atomic_load(&sum) == expected(100), "second burst", atomic_load(&sum), expected(100));
+    check(r == 0, "second burst wait", r, 0);
+    check(atomic_load(&sum) == expected(100), "second burst", atomic_load(&sum), expected(100));
+    for (int i = 1; i <= ITEMS; i++)
+        if (atomic_load(&done[i]) != (i <= 100 ? 2 : 1))
+            printf("item %d ran %d times\n", i, atomic_load(&done[i]));
     int after = atomic_load(&nthreads);
     printf("threads: %d after the first burst, %d before the second, %d after\n", first, before, after);
     check(after <= 64 + 1, "thread count within the limit", after, 64);

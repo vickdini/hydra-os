@@ -63,8 +63,11 @@ static int run_in(const char *dir, char *const argv[], char *buf, size_t len)
 	close(p[1]);
 	size_t n = 0;
 	ssize_t r;
-	while (n + 1 < len && (r = read(p[0], buf + n, len - 1 - n)) > 0)
-		n += (size_t)r;
+	char sink[512];
+	/* wave15 GO: keep draining past a full buffer, or a chatty child blocks on the pipe */
+	while ((r = n + 1 < len ? read(p[0], buf + n, len - 1 - n) : read(p[0], sink, sizeof sink)) > 0)
+		if (n + 1 < len)
+			n += (size_t)r;
 	buf[n] = 0;
 	close(p[0]);
 	int st = 0;

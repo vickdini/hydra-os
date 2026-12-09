@@ -122,17 +122,20 @@ fn request(f: &SyscallFrame, n: i32, pp: u64) -> i64 {
     if wake {
         q.wake_all();
     }
-    for _ in 0..make {
+    for i in 0..make {
         // (the request it serves is taken now: a parked worker may have taken them all)
         let Some(fl) = wqs(|m| m.get_mut(&pid).and_then(|w| w.pool.take())) else {
             wqs(|m| m.get_mut(&pid).map(|w| w.pool.unmade()));
             continue;
         };
         if let Err(e) = spawn(f, pid, &reg, fl) {
+            // this request waits for a worker; the workers not made are not counted
             wqs(|m| {
                 if let Some(w) = m.get_mut(&pid) {
                     w.pool.pending.push_front(fl);
-                    w.pool.unmade();
+                    for _ in i..make {
+                        w.pool.unmade();
+                    }
                 }
             });
             crate::kprintln!("[persona] macOS process {}: no workqueue thread ({})", pid, e);
@@ -171,8 +174,22 @@ fn spawn(f: &SyscallFrame, pid: u64, reg: &ml::Registration, fl: u32) -> Result<
 fn thread_return() -> i64 {
     let (tid, pid) = crate::compat::linux::proc::current_ids();
     let Some(reg) = super::mac_thread::registration(pid) else { return EINVAL };
-    let Some((q, base)) = wqs(|m| m.get(&pid).and_then(|w| w.pool.workers.get(&tid).map(|&b| (w.q.clone(), b)))) else {
-        return EINVAL; // not a worker
+    // A new worker can finish its first request before its maker (back from the clone)
+    // has noted it: wait for that, briefly.
+    let mut tries = 0u32;
+    let (q, base) = loop {
+        let found = wqs(|m| match m.get(&pid) {
+            None => Err(()),
+            Some(w) => Ok(w.pool.workers.get(&tid).map(|&b| (w.q.clone(), b))),
+        });
+        match found {
+            Ok(Some(x)) => break x,
+            Ok(None) if tries < 2000 => {
+                tries += 1;
+                crate::task::yield_now();
+            }
+            _ => return EINVAL, // not a worker
+        }
     };
     let deadline = crate::arch::pit::now_ns().saturating_add(IDLE_NS);
     let mut parked = false;
