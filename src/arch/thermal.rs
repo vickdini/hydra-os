@@ -13,8 +13,8 @@
 //! (CPUID.06H:EAX[0]; the package sensor: EAX[6]) and no hypervisor is present
 //! (CPUID.1:ECX[31]): a guest's MSRs mean nothing, and reading them may fault. All of that
 //! is decided once at boot ([`probe`], on the first CPU), never in the tick. TjMax's MSR is
-//! not architectural: it is read only on the models Linux's coretemp reads it on (family 6,
-//! Nehalem and later, not the old Atoms); elsewhere TjMax is taken as 100 C. (The kernel has
+//! not architectural: it is read only from Nehalem on (family 6, model 0x1A and later, not
+//! the old Atoms); elsewhere TjMax is taken as 100 C. (The kernel has
 //! no fault-safe `rdmsr`, so a #GP must not be possible: the gate is by model.)
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -55,11 +55,12 @@ const PERIOD: u32 = 100;
 const TJMAX_DEFAULT: u64 = 100;
 
 /// Whether `MSR_TEMPERATURE_TARGET` exists on this model (pure: the CPUID family and the
-/// display model): Linux's coretemp reads it on family 6 models above 0x0E except the
-/// first Atom (0x1C); the other old Atoms (0x26, 0x27, 0x35, 0x36) are left out too, as
-/// their TjMax comes from a table there. Other families: never.
+/// display model). An allow list from Nehalem (family 6, model 0x1A) on: Core 2 and older
+/// (0x0F, 0x16, 0x17, 0x1D, ...) may lack the MSR (Linux's coretemp reads it with
+/// `rdmsr_safe` there; this kernel has no fault-safe read), and so may the old Atoms (0x1C,
+/// 0x26, 0x27, 0x35, 0x36). Those, and other families, get TjMax 100 without a read.
 pub fn has_target_msr(family: u32, model: u32) -> bool {
-    family == 6 && model > 0x0E && !matches!(model, 0x1C | 0x26 | 0x27 | 0x35 | 0x36)
+    family == 6 && model >= 0x1A && !matches!(model, 0x1C | 0x26 | 0x27 | 0x35 | 0x36)
 }
 
 /// The CPUID family and display model (extended fields folded in).

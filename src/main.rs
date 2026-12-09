@@ -261,7 +261,6 @@ pub fn boot() -> ! {
     // The boot processor's per-CPU data, and the kernel lock it holds while in the kernel
     arch::boottime::mark("banner");
     arch::percpu::init_this_cpu(0);
-    arch::thermal::probe(); // wave15 GE: the CPU temperature sensors, decided once (never in the tick)
     arch::smp::bkl_enter();
 
     console::clear_screen();
@@ -291,6 +290,9 @@ pub fn boot() -> ! {
     arch::crumb::step("int3 trap returned"); // wave11 GH
     console::set_color(Color::LightGreen, Color::Black);
     println!("[+] CPU exception dispatch verified: resumed cleanly from #BP trap.");
+    // wave15 GE: the CPU temperature sensors, decided once (never in the tick), with the IDT
+    // in place (an unexpected #GP is then a reported exception, not a triple fault)
+    arch::thermal::probe();
 
     // 2. CPU State
     let cpu = arch::cpu::read_state();
