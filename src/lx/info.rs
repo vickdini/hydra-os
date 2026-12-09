@@ -296,7 +296,7 @@ pub mod glue {
         }
         match op {
             LX_INFO_TASK => task(a, b, c),
-            LX_INFO_SYS => out(a, &sys(b)),
+            LX_INFO_SYS => out_sys(a, &sys(b), c), // wave15 GD: the caller's size in c
             // (wave10 G7b-2: the environment with `LX_INFO_ARGS_ENV` in the pid word)
             LX_INFO_ARGS if b & crate::ipc::protocol::LX_INFO_ARGS_ENV != 0 => environ(a, b & 0x7FFF_FFFF, c, b >> 32),
             LX_INFO_ARGS => args(a, b & 0xFFFF_FFFF, c, b >> 32),
@@ -318,6 +318,26 @@ pub mod glue {
             Err(_) => EFAULT,
         }
     }
+
+    // wave15 GD begin
+    /// `LxSysInfo`'s size before wave 15 (`tsc_khz`, `ucode` appended): what a caller that
+    /// passes no size (0) gets, so an older program's struct is never overrun.
+    pub(crate) const SYS_INFO_V1: usize = core::mem::size_of::<LxSysInfo>() - 16;
+
+    /// The bytes of `LX_INFO_SYS` a caller of struct size `size` gets (0: an older caller).
+    pub(crate) fn sys_len(size: u64) -> usize {
+        if size == 0 { SYS_INFO_V1 } else { (size.min(core::mem::size_of::<LxSysInfo>() as u64)) as usize }
+    }
+
+    fn out_sys(ptr: u64, v: &LxSysInfo, size: u64) -> i64 {
+        // SAFETY: `LxSysInfo` is a repr(C) struct of plain integers
+        let raw = unsafe { core::slice::from_raw_parts(v as *const LxSysInfo as *const u8, core::mem::size_of::<LxSysInfo>()) };
+        match lx::vfs::copy_out(ptr, &raw[..sys_len(size)]) {
+            Ok(()) => 0,
+            Err(_) => EFAULT,
+        }
+    }
+    // wave15 GD end
 
     /// Copies at most `len` bytes of `data` to `buf`; answers `data`'s full length.
     pub(crate) fn out_bytes(buf: u64, len: u64, data: &[u8]) -> i64 {
@@ -500,6 +520,9 @@ pub mod glue {
         let n = crate::arch::smp::online().max(1);
         s.ncpu = n as u64;
         s.boot_time = crate::arch::rtc::now().0.saturating_sub(s.now_ns / 1_000_000_000);
+        // wave15 GD: /proc/cpuinfo's clock rate and microcode revision
+        s.tsc_khz = crate::arch::pit::tsc_khz();
+        s.ucode = crate::arch::hwsnap::ucode();
         if what & LX_INFO_SYS_CPU != 0 {
             cpu_part(&mut s, n);
         }

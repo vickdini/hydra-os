@@ -514,6 +514,7 @@ pub fn boot() -> ! {
     arch::boottime::mark("reading the boot files");
     arch::crumb::machine_state(); // wave11 GH
     arch::bootdisk::detect();
+    arch::hwsnap::capture_firmware(); // wave15 GD: SMBIOS tables and microcode, before the firmware is left
     arch::bootlog::prepare_file(); // wave11 GH: \logs\bootNNN.txt on the EFI partition
     arch::crumb::step_fmt(format_args!("boot log file: {}", if arch::bootlog::file_on() { "made" } else { "none" })); // wave11 GH
     let boot_files = fs::ZfsClient::read_boot_files();
@@ -564,6 +565,7 @@ static BOOT_FILES: spin::Mutex<Option<alloc::vec::Vec<fs::client::BootFile>>> = 
 fn boot_after_firmware() -> ! {
     crate::arch::boot_services::mark(4, "on the kernel's stack"); // wave11 GH
     let boot_files = BOOT_FILES.lock().take().unwrap_or_default();
+    arch::hwsnap::capture_pci(); // wave15 GD: PCI configuration and BAR sizes, before any driver starts
     if let Err(e) = crate::arch::boot_services::take_hardware_ownership() {
         console::set_color(Color::LightRed, Color::Black);
         println!("[!] Hardware takeover failed: {}", e);
@@ -580,6 +582,7 @@ fn boot_after_firmware() -> ! {
     fs::firstboot::import_into_pool(); // Group G: installer first-boot settings
     arch::boottime::mark("disks");
     fs::blockdev::scan();
+    crate::compat::linux::hwinfo::capture_usb(); // wave15 GD: the USB driver's disks for /sys/bus/usb
     // wave11 GH: the boot log's writer (the boot disk is known now), and a restart that
     // saves the log when the pool's disk never came
     arch::bootlog::start_writer();

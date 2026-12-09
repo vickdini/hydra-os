@@ -209,7 +209,7 @@ fn write(cx: &Cx, node: &Node, new: u64, newlen: u64) -> Result<(), i64> {
 /// The kernel's system facts.
 fn sysinfo(what: u64) -> Result<LxSysInfo, i64> {
     let mut s = LxSysInfo::default();
-    sys::lx_obj(LX_INFO_SYS, &mut s as *mut LxSysInfo as u64, what, 0)?;
+    sys::lx_obj(LX_INFO_SYS, &mut s as *mut LxSysInfo as u64, what, core::mem::size_of::<LxSysInfo>() as u64)?; // wave15 GD: our size
     Ok(s)
 }
 

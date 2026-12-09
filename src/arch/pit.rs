@@ -245,6 +245,18 @@ pub fn now_ns() -> u64 {
     base + (total >> 32) as u64
 }
 
+// wave15 GD begin
+/// The time stamp counter's rate in kHz, as measured for the clock (0 until measured):
+/// `/proc/cpuinfo`'s "cpu MHz".
+pub fn tsc_khz() -> u64 {
+    let (_, _, _, mult) = clock_state();
+    if mult == 0 {
+        return 0;
+    }
+    ((1_000_000u128 << 32) / mult as u128) as u64
+}
+// wave15 GD end
+
 /// Checks whether the PIT hardware timer has been activated.
 ///
 /// # Returns

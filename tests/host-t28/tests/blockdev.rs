@@ -242,6 +242,32 @@ fn rereading_the_partition_table() {
     assert_eq!(fake::DISK_OPS.with_borrow(|v| v.clone()), vec![format!("reread {d}")]);
     fake::with_disk(d, |fd| fd.fail = Some(-16));
     assert_eq!(f.ioctl(0x125F, 0), -16);
+    fake::with_disk(d, |fd| fd.fail = None);
+    // wave15 GD: CAP_SYS_ADMIN held only inside a user namespace is not enough
+    fake::IN_USERNS.set(true);
+    assert_eq!(f.ioctl(0x125F, 0), EACCES);
+    fake::IN_USERNS.set(false);
+    fake::CAPS.set(Some(0));
+}
+
+// wave15 GD: ATA pass-through needs CAP_SYS_RAWIO outside user namespaces
+#[test]
+fn ata_pass_through_needs_rawio_outside_user_namespaces() {
+    const CAP_SYS_RAWIO: u64 = 1 << 17;
+    const HDIO_DRIVE_CMD: u64 = 0x031F;
+    let d = disk();
+    let f = open(d, 0, 0);
+    // IDENTIFY (0xEC), one sector
+    let mut buf = vec![0u8; 4 + 512];
+    buf[..4].copy_from_slice(&[0xEC, 0, 0, 1]);
+    fake::CAPS.set(Some(0));
+    assert_eq!(f.ioctl(HDIO_DRIVE_CMD, p(&mut buf)), -1);
+    fake::CAPS.set(Some(CAP_SYS_RAWIO));
+    fake::IN_USERNS.set(true);
+    assert_eq!(f.ioctl(HDIO_DRIVE_CMD, p(&mut buf)), -1);
+    fake::IN_USERNS.set(false);
+    // with the capability the command reaches the disk layer (none on the host: EOPNOTSUPP)
+    assert_ne!(f.ioctl(HDIO_DRIVE_CMD, p(&mut buf)), -1);
     fake::CAPS.set(Some(0));
 }
 
