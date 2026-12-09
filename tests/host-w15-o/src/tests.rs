@@ -629,3 +629,98 @@ fn null_port_keeps_its_disposition() {
     assert_eq!(r[24 + 4 + 10], mm::MOVE_SEND);
     assert_eq!(r[24 + 4 + 11], mm::D_PORT);
 }
+
+// ----------------------------------------------------------------------
+// Workqueue rules
+// ----------------------------------------------------------------------
+
+mod workq {
+    use crate::personality::mac_layouts as ml;
+    use crate::personality::mac_workq_rules::*;
+
+    /// `pthread_priority_t` of QoS `qos` (1..6), overcommit or not.
+    fn pp(qos: u32, over: bool) -> u64 {
+        ((1u64 << (qos - 1)) << 8) | if over { 0x8000_0000 } else { 0 }
+    }
+
+    #[test]
+    fn upcall_flags_carry_the_bucket() {
+        assert_eq!(upcall_flags(pp(4, false)), FLAG_NEWSPI | FLAG_PRIO_QOS | 4);
+        assert_eq!(upcall_flags(pp(6, true)), FLAG_NEWSPI | FLAG_PRIO_QOS | 6 | FLAG_OVERCOMMIT);
+        assert_eq!(upcall_flags(0) & 0xFFF, 4); // no class: the legacy bucket
+        assert_eq!(upcall_flags(0x003F_FF00) & 0xFFF, 1);
+    }
+
+    #[test]
+    fn worker_layout_as_xnu() {
+        let base = 0x7000_0000_0000;
+        let (me, bottom, top) = worker_addrs(base);
+        assert_eq!(bottom, base + 4096);
+        assert_eq!(me, base + 4096 + 512 * 1024);
+        assert_eq!(top, me);
+        assert_eq!(worker_alloc(4096 + 8), 4096 + 512 * 1024 + 8192);
+        let reg = ml::Registration { threadstart: 0x1000, wqthread: 0x2000, pthsize: 8192, tsd_offset: 224, mach_thread_self_offset: 8, dispatch_queue_offset: 0 };
+        let s = worker_start(&reg, base, upcall_flags(pp(3, false)), 0);
+        assert_eq!((s.rip, s.rdi, s.rdx, s.rcx, s.r9, s.rsp), (0x2000, me, bottom, 0, 0, top));
+        assert_eq!(s.gs, me + 224);
+        assert_ne!(s.r8 as u32 & FLAG_TSD_BASE_SET, 0);
+        // (the pthread_s fits in the mapping)
+        assert!(me + reg.pthsize as u64 <= base + worker_alloc(reg.pthsize));
+    }
+
+    #[test]
+    fn requests_make_workers_up_to_the_limits() {
+        let mut p = Pool::default();
+        let plain = upcall_flags(pp(4, false));
+        assert_eq!(p.request(3, plain), 3);
+        assert_eq!(p.threads, 3);
+        // many more plain requests: the constrained pool's size at most
+        assert_eq!(p.request(100, plain), WQ_CONSTRAINED - 3);
+        assert_eq!(p.threads, WQ_CONSTRAINED);
+        // overcommit requests may go on, up to the process's limit
+        let over = upcall_flags(pp(4, true));
+        assert_eq!(p.request(1000, over), WQ_THREADS_MAX - WQ_CONSTRAINED);
+        assert_eq!(p.threads, WQ_THREADS_MAX);
+        assert_eq!(p.request(5, over), 0);
+        assert!(p.pending.len() <= 1024);
+    }
+
+    #[test]
+    fn parked_workers_are_used_first() {
+        let mut p = Pool::default();
+        let f = upcall_flags(pp(4, false));
+        assert_eq!(p.request(2, f), 2);
+        assert!(p.take().is_some() && p.take().is_some());
+        p.idle = 2; // both parked
+        assert_eq!(p.request(2, f), 0);
+        assert_eq!(p.request(1, f), 1);
+    }
+
+    #[test]
+    fn higher_buckets_first_then_oldest() {
+        let mut p = Pool::default();
+        p.request(1, upcall_flags(pp(2, false)));
+        p.request(1, upcall_flags(pp(5, false)) | 0x1000_0000);
+        p.request(1, upcall_flags(pp(5, false)));
+        p.request(1, upcall_flags(pp(5, true)));
+        assert_eq!(p.take().unwrap() & (0xFFF | FLAG_OVERCOMMIT), 5 | FLAG_OVERCOMMIT);
+        assert_eq!(p.take().unwrap(), upcall_flags(pp(5, false)) | 0x1000_0000);
+        assert_eq!(p.take().unwrap() & 0xFFF, 5);
+        assert_eq!(p.take().unwrap() & 0xFFF, 2);
+        assert!(p.take().is_none());
+    }
+
+    #[test]
+    fn workers_end_and_are_counted_out() {
+        let mut p = Pool::default();
+        p.request(2, upcall_flags(pp(4, false)));
+        p.workers.insert(11, 0x1000);
+        p.workers.insert(12, 0x2000);
+        p.gone(11);
+        p.gone(11);
+        assert_eq!(p.threads, 1);
+        p.unmade();
+        p.unmade();
+        assert_eq!(p.threads, 0);
+    }
+}

@@ -17,6 +17,8 @@ pub mod ipc;
 pub mod personality {
     #[path = "../../../../src/personality/mac_layouts.rs"]
     pub mod mac_layouts;
+    #[path = "../../../../src/personality/mac_workq_rules.rs"]
+    pub mod mac_workq_rules;
 }
 
 #[cfg(test)]

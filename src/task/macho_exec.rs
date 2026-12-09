@@ -285,5 +285,6 @@ pub fn load_macho_exec(exe: ElfSource, exec_path: &str, argv: &[&str], envp: &[&
     mm.args = args;
     crate::personality::macos::set_secure_exec(crate::compat::linux::proc::current_ids().1, secure);
     crate::personality::mac_thread::on_exec(crate::compat::linux::proc::current_ids().1); // wave15 GN: libpthread registers again
+    crate::personality::mac_workq::on_exit(crate::compat::linux::proc::current_ids().1); // wave15 GO: no workqueue after exec
     Ok(LinuxExecImage { mm, entry, rsp: sp, pers: crate::task::TaskPersonality::MacOs, rdi: 0 })
 }

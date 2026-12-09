@@ -317,7 +317,7 @@ pub fn call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
         L_BSDTHREAD_CREATE => ok(super::mac_thread::bsdthread_create(f, a)),
         L_BSDTHREAD_TERMINATE => Ret::of(super::mac_thread::bsdthread_terminate(a)),
         L_WORKQ_OPEN => Ret::of(super::mac_thread::workq_open()),
-        L_WORKQ_KERNRETURN => Ret::of(super::mac_thread::workq_kernreturn(a[0])),
+        L_WORKQ_KERNRETURN => Ret::of(super::mac_workq::workq_kernreturn(f, a)), // wave15 GO
         L_BSDTHREAD_CTL => Ret::of(super::mac_thread::bsdthread_ctl(a[0])),
         L_SEMWAIT => Ret::of(super::mac_thread::semwait_signal(a)),
         L_PSYNCH => super::mac_thread::psynch(f, bsd_nr(), a),

@@ -119,9 +119,55 @@ pub fn bsdthread_register(a: [u64; 6]) -> Result<i64, i64> {
             return Err(EINVAL); // another thread registered meanwhile
         }
         m.insert(pid, reg);
-        Ok(0) // no optional features
+        // wave15 GO: workqueue threads (mac_workq.rs): the features Darling's libpthread
+        // requires once any is announced, and kevent delivery (libdispatch's global queues
+        // need it announced; its kevent workqueue calls themselves are refused)
+        Ok(WQ_FEATURES)
     })
 }
+
+// wave15 GO begin: workqueue threads (mac_workq.rs)
+/// `PTHREAD_FEATURE_DISPATCHFUNC | FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE |
+/// KEVENT | QOS_DEFAULT`.
+pub const WQ_FEATURES: i64 = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x40 | 0x4000_0000;
+
+/// Process `pid`'s registration.
+pub fn registration(pid: u64) -> Option<ml::Registration> {
+    x86_64::instructions::interrupts::without_interrupts(|| REGS.lock().get(&pid).copied())
+}
+
+/// Makes a thread of the calling process that starts as `s` says (a workqueue worker): its
+/// thread id. As [`bsdthread_create`], from the creator's frame `f`.
+pub fn spawn_started(f: &SyscallFrame, s: ml::ThreadStart) -> Result<u64, i64> {
+    let (me, _) = crate::compat::linux::proc::current_ids();
+    x86_64::instructions::interrupts::without_interrupts(|| STARTS.lock().insert(me, s));
+    const CLONE: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000 | 0x4_0000;
+    let mut g = SyscallFrame {
+        r9: 0,
+        r8: 0,
+        r10: 0,
+        rdx: 0,
+        rsi: s.rsp,
+        rdi: CLONE,
+        rax: 56,
+        r15: f.r15,
+        r14: f.r14,
+        r13: f.r13,
+        r12: f.r12,
+        rbp: 0,
+        rbx: f.rbx,
+        rip: s.rip,
+        rflags: f.rflags & !(0x100 | 0x400),
+        rsp: s.rsp,
+    };
+    let tid = crate::compat::linux::dispatch_linux_syscall(&mut g);
+    x86_64::instructions::interrupts::without_interrupts(|| STARTS.lock().remove(&me));
+    if tid < 0 {
+        return Err(tid);
+    }
+    Ok(tid as u64)
+}
+// wave15 GO end
 
 /// The start of the thread the calling thread is creating, taken by the scheduler while it
 /// builds the new task (`task::scheduler::spawn_clone`): its registers with `rsi` = the new
@@ -191,18 +237,7 @@ pub fn workq_open() -> i64 {
     0
 }
 
-/// `workq_kernreturn(options, item, affinity, prio)`.
-pub fn workq_kernreturn(op: u64) -> i64 {
-    match op {
-        0x10 => 0,  // WQOPS_QUEUE_NEWSPISUPP: the new SPI is understood
-        0x80 => 0,  // WQOPS_SET_EVENT_MANAGER_PRIORITY
-        0x200 => 0, // WQOPS_SHOULD_NARROW: no
-        _ => {
-            super::macos::note_missing(368, Some(op));
-            ENOTSUP
-        }
-    }
-}
+// (wave15 GO: workq_kernreturn is mac_workq::workq_kernreturn)
 
 /// `bsdthread_ctl(cmd, arg1, arg2, arg3)`: the QoS and scheduling hints are accepted and
 /// ignored (no QoS classes in Hydra's scheduler).

@@ -538,6 +538,7 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     super::limits::on_exit(pid);
     crate::personality::fbsd_kq::on_exit(pid, status); // wave12 GFN: EVFILT_PROC NOTE_EXIT
     crate::personality::mac_thread::on_exit(pid); // wave15 GN: macOS registration, semaphores, psynch
+    crate::personality::mac_workq::on_exit(pid); // wave15 GO: macOS workqueue
     if super::admin::acct_on() {
         let (start, status) = procs.get(&pid).map_or((0, 0), |p| (p.start_time, p.exit_status.unwrap_or(0)));
         let (ticks, faults) = super::perf::own_ticks(pid);

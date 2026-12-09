@@ -2292,7 +2292,6 @@ impl Ipc {
         }
         let code = match &out {
             Out::Code(c, _) => *c,
-            Out::Port(Right::None, _) => kr::INVALID_NAME,
             Out::Port(..) => 0,
         };
         if code != 0 && code != -1 && self.refusals.len() < 64 {
