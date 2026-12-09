@@ -83,8 +83,10 @@ fn init_fills_the_default_registry() {
     init(b"");
     assert_eq!(host_of(LXS_SEC), LXS_SEC);
     assert_eq!(host_of(LXS_TEST), LXS_TEST);
+    // wave15 GO: mach-server is service 12
+    assert_eq!(host_of(crate::ipc::protocol::LXS_MACH), crate::ipc::protocol::LXS_MACH);
     // Ids without an endpoint have no host
-    assert_eq!(host_of(12), 0);
+    assert_eq!(host_of(13), 0);
     // Out of range ids
     assert_eq!(host_of(200), 0);
     assert_eq!(endpoint_of(200), 0);

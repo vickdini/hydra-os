@@ -1219,6 +1219,10 @@ pub mod personality {
         pub fn on_fork(_parent: u64, _child: u64) {}
     }
     // wave15 GN end
+    /// *stub* (wave15 GO) The macOS workqueues: none here.
+    pub mod mac_workq {
+        pub fn on_exit(_pid: u64) {}
+    }
     use crate::task::TaskPersonality;
     /// *stub* A personality's system call table.
     pub struct Table;
