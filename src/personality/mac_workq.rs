@@ -29,9 +29,10 @@
 //! dispatch sources, timers and `dispatch_main`), the event manager thread, and QoS
 //! scheduling.
 //!
-//! Locks: [`WQS`] and [`RESTART`] are leaves: nothing else is taken while either is held,
-//! and neither is taken while the scheduler's or the process table's lock is (thread
-//! creation and waits happen with both released).
+//! Locks: [`WQS`] and [`RESTART`] are leaves, taken with interrupts off: nothing else is
+//! taken while either is held (thread creation, waits and wake-ups happen with both
+//! released). [`on_exit`] may run under the scheduler's lock (the exit path), so nothing
+//! here takes the scheduler's lock while holding them.
 
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -58,8 +59,9 @@ struct Workq {
 /// Every process's workqueue (by process id).
 static WQS: Mutex<BTreeMap<u64, Workq>> = Mutex::new(BTreeMap::new());
 
-/// Registers a worker starts over with, by thread id ([`apply_restart`]).
-static RESTART: Mutex<BTreeMap<u64, ml::ThreadStart>> = Mutex::new(BTreeMap::new());
+/// Registers a worker starts over with, by thread id, with its process id
+/// ([`apply_restart`]; a process's entries go with it in [`on_exit`]).
+static RESTART: Mutex<BTreeMap<u64, (u64, ml::ThreadStart)>> = Mutex::new(BTreeMap::new());
 
 fn wqs<R>(f: impl FnOnce(&mut BTreeMap<u64, Workq>) -> R) -> R {
     x86_64::instructions::interrupts::without_interrupts(|| f(&mut WQS.lock()))
@@ -68,16 +70,21 @@ fn wqs<R>(f: impl FnOnce(&mut BTreeMap<u64, Workq>) -> R) -> R {
 /// Process `pid` ended or exec'd: its workqueue goes.
 pub fn on_exit(pid: u64) {
     let gone = wqs(|m| m.remove(&pid));
+    x86_64::instructions::interrupts::without_interrupts(|| RESTART.lock().retain(|_, e| e.0 != pid));
     if let Some(w) = gone {
-        let tids: alloc::vec::Vec<u64> = w.pool.workers.keys().copied().collect();
-        x86_64::instructions::interrupts::without_interrupts(|| {
-            let mut r = RESTART.lock();
-            for t in tids {
-                r.remove(&t);
-            }
-        });
         w.q.wake_all();
     }
+}
+
+/// Thread `tid` of process `pid` ends by itself (`bsdthread_terminate`): a worker that ends
+/// so (not through the idle exit) is one worker less; no start-over is left for its id.
+pub fn thread_gone(pid: u64, tid: u64) {
+    wqs(|m| {
+        if let Some(w) = m.get_mut(&pid) {
+            w.pool.gone(tid);
+        }
+    });
+    x86_64::instructions::interrupts::without_interrupts(|| RESTART.lock().remove(&tid));
 }
 
 /// `workq_kernreturn(options, item, affinity, prio)`.
@@ -221,12 +228,12 @@ fn thread_return() -> i64 {
         match step {
             Some(Some(fl)) => {
                 q.unregister();
-                set_restart(tid, worker_start(&reg, base, fl | FLAG_REUSE, 0));
+                set_restart(tid, pid, worker_start(&reg, base, fl | FLAG_REUSE, 0));
                 return 0;
             }
             Some(None) => {
                 q.unregister();
-                set_restart(tid, worker_start(&reg, base, FLAG_NEWSPI | FLAG_PRIO_QOS | QOS_LEGACY | FLAG_REUSE, EXIT_NKEVENT));
+                set_restart(tid, pid, worker_start(&reg, base, FLAG_NEWSPI | FLAG_PRIO_QOS | QOS_LEGACY | FLAG_REUSE, EXIT_NKEVENT));
                 return 0;
             }
             None => {}
@@ -245,15 +252,18 @@ fn thread_return() -> i64 {
     }
 }
 
-fn set_restart(tid: u64, s: ml::ThreadStart) {
-    x86_64::instructions::interrupts::without_interrupts(|| RESTART.lock().insert(tid, s));
+fn set_restart(tid: u64, pid: u64, s: ml::ThreadStart) {
+    x86_64::instructions::interrupts::without_interrupts(|| RESTART.lock().insert(tid, (pid, s)));
 }
 
 /// After a macOS call's result is in the frame: a worker given work (or told to end) leaves
 /// `workq_kernreturn` at `start_wqthread` instead (its `%gs` is already its TSD).
 pub fn apply_restart(frame: &mut SyscallFrame) {
-    let (tid, _) = crate::compat::linux::proc::current_ids();
-    let Some(s) = x86_64::instructions::interrupts::without_interrupts(|| RESTART.lock().remove(&tid)) else { return };
+    let (tid, pid) = crate::compat::linux::proc::current_ids();
+    let Some((owner, s)) = x86_64::instructions::interrupts::without_interrupts(|| RESTART.lock().remove(&tid)) else { return };
+    if owner != pid {
+        return; // (another process's, left behind: never applied to this thread)
+    }
     frame.rip = s.rip;
     frame.rsp = s.rsp;
     frame.rdi = s.rdi;

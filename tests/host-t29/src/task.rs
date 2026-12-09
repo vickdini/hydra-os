@@ -70,6 +70,10 @@ pub fn sleep_ticks(ticks: u64) {
 pub fn sleep_ms(ms: u64) {
     crate::fake::TICKS.set(crate::fake::TICKS.get() + ms);
 }
+/// *stub* (wave15 GO) The running task's personality: Linux here.
+pub fn current_personality() -> TaskPersonality {
+    TaskPersonality::Linux
+}
 pub fn yield_now() {
     crate::fake::rec("yield_now()");
 }

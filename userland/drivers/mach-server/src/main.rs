@@ -175,7 +175,7 @@ fn serve(c: &LxCall, page: *mut u8) -> Answer {
         LX_MACH_MSG_OOL => (msg_ool(&cx, &who, a), 0),
         LX_MACH_PORT => (port_trap(&cx, &who, a), 0),
         LX_MACH_SEM => sem_trap(&cx, &who, a),
-        LX_MACH_INFO => (info(&cx, a), 0),
+        LX_MACH_INFO => (info(&cx, &who, a), 0),
         _ => (ENOSYS, 0),
     }
 }
@@ -442,10 +442,14 @@ fn sem_trap(cx: &Cx, who: &Caller, a: [u64; 6]) -> Answer {
 }
 
 /// `LX_MACH_INFO`: op 0 writes the counts (7 u64: spaces, ports, sets, messages, waiting
-/// calls, set-aside messages, bytes) to `buf`; op 1 answers the caller's own names.
-fn info(cx: &Cx, a: [u64; 6]) -> i64 {
+/// calls, set-aside messages, bytes) to `buf` (root only: they are everyone's); op 1
+/// answers the caller's own names. (The kernel lets only macOS programs call.)
+fn info(cx: &Cx, who: &Caller, a: [u64; 6]) -> i64 {
     match a[0] {
         0 => {
+            if who.ids.euid != 0 {
+                return -1; // EPERM
+            }
             let k = with(|i| i.counts());
             let mut b = Vec::new();
             for v in [k.spaces as u64, k.ports as u64, k.psets as u64, k.msgs as u64, k.waiters as u64, k.staged as u64, k.bytes] {

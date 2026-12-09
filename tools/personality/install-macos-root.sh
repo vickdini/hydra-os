@@ -68,6 +68,8 @@ else
     mv "$NEW" "$TARGET" || fail "cannot put the new root in place"
     rm -rf "$TARGET.old"
 fi
+# wave15 GO: files are written into etc below: never through a link from the tarball
+for d in "$TARGET/etc" "$TARGET/dev"; do [ -L "$d" ] && fail "$d is a symbolic link"; done
 mkdir -p "$TARGET/dev" "$TARGET/tmp" "$TARGET/var/tmp" "$TARGET/etc" "$TARGET/bin"
 # The mount points the wrapper binds onto, made here by root (bubblewrap as a user cannot)
 for d in "$TARGET/home" "$TARGET/run"; do
@@ -87,6 +89,7 @@ for f in resolv.conf hosts; do
 done
 # wave15 GO begin: user and group names for ls -l, id... (libinfo's file module: root reads
 # master.passwd, the others passwd); never a password field, only "*"
+rm -f "$TARGET/etc/passwd" "$TARGET/etc/master.passwd" "$TARGET/etc/group"
 if [ -f /etc/passwd ]; then
     awk -F: 'NF>=7 {printf "%s:*:%s:%s:%s:%s:%s\n", $1, $3, $4, $5, $6, $7}' /etc/passwd > "$TARGET/etc/passwd"
     awk -F: 'NF>=7 {printf "%s:*:%s:%s::0:0:%s:%s:%s\n", $1, $3, $4, $5, $6, $7}' /etc/passwd > "$TARGET/etc/master.passwd"

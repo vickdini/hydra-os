@@ -2151,6 +2151,11 @@ pub fn fast_entry(frame: &SyscallFrame) -> Option<Fast> {
             }
         }
     }
+    // wave15 GO: mach-server's numbers take the locked path (macOS callers only, checked in
+    // `dispatch_linux_syscall`)
+    if (crate::ipc::protocol::LX_MACH_MSG..=crate::ipc::protocol::LX_MACH_MSG + 0xF).contains(&nr) {
+        return None;
+    }
     // wave7 G7-1: vfs-server's walk test call takes the locked path (its root/cwd fill)
     if nr == crate::ipc::protocol::LX_VFS_WALK_NR {
         return None;

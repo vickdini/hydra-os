@@ -58,6 +58,37 @@ pub const QUEUED_PER_SENDER: u64 = 64 << 20;
 pub const QUEUED_TOTAL: u64 = 512 << 20;
 /// The largest semaphore count.
 pub const SEM_COUNT_MAX: i64 = i32::MAX as i64;
+/// What a message costs the budgets besides its bytes: the `Msg`, its queue slot and its
+/// vectors (counted high, so the budgets bound the service's real memory).
+pub const MSG_OVERHEAD: u64 = 256;
+/// What each descriptor costs besides its out-of-line bytes (its `Item`).
+pub const DESC_OVERHEAD: u64 = 64;
+/// What each right of an out-of-line port array costs (its `Right`).
+pub const RIGHT_OVERHEAD: u64 = 16;
+/// Messages a queue holds at most, send-once ones and server-made ones included (XNU lets
+/// send-once messages past the queue limit; here they may go this far).
+pub const QUEUE_HARD: usize = 2 * QLIMIT_MAX as usize;
+/// Server-made messages (notifications, replies to task-port requests) one queue holds at
+/// most: more are dropped (their rights released).
+pub const SERVER_MSGS_PER_PORT: usize = 256;
+/// Ports (and semaphores) one process may have made that are alive.
+pub const PORTS_PER_SPACE: u32 = 16384;
+/// Ports alive in all.
+pub const PORTS_TOTAL: usize = 1 << 18;
+
+/// The budget cost of a send (its bytes and overheads).
+pub fn sent_cost(s: &Sent) -> u64 {
+    MSG_OVERHEAD
+        + (s.inline.len() + mm::HEADER) as u64
+        + s.descs.len() as u64 * DESC_OVERHEAD
+        + s.ool.iter().map(|v| v.len() as u64).sum::<u64>()
+        + s.ool_names.iter().map(|v| v.len() as u64 * (4 + RIGHT_OVERHEAD)).sum::<u64>()
+}
+
+/// The budget cost of a server-made message.
+fn server_cost(m: &Msg) -> u64 {
+    MSG_OVERHEAD + (m.inline.len() + mm::HEADER) as u64 + m.items.len() as u64 * DESC_OVERHEAD
+}
 
 /// Who is calling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -193,6 +224,10 @@ struct Port {
     sem_waiters: VecDeque<ReqId>,
     /// The entries naming it: `(space, name)`.
     holders: BTreeSet<(Tgid, u32)>,
+    /// While its receive right is in a message: the port that message was sent to.
+    transit: Option<ObjId>,
+    /// The process that made it (its count of ports).
+    maker: Tgid,
 }
 
 impl Port {
@@ -216,6 +251,8 @@ impl Port {
             sem_owner: 0,
             sem_waiters: VecDeque::new(),
             holders: BTreeSet::new(),
+            transit: None,
+            maker: 0,
         }
     }
 }
@@ -255,6 +292,8 @@ struct Space {
     special: BTreeMap<u32, ObjId>,
     sems: u32,
     queued: u64,
+    /// Ports it made that are alive.
+    ports: u32,
 }
 
 /// A send that waits for room, kept whole to be made again.
@@ -479,10 +518,15 @@ impl Ipc {
 
     /// A new port with its receive right in `t` (and a send right if `send`).
     fn make_port(&mut self, t: Tgid, kind: Kind, send: bool) -> Result<(u32, ObjId), i64> {
+        if self.ports.len() >= PORTS_TOTAL || self.spaces.get(&t).is_some_and(|s| s.ports >= PORTS_PER_SPACE) {
+            return Err(kr::RESOURCE_SHORTAGE);
+        }
         let name = self.fresh_name(t).ok_or(kr::NO_SPACE)?;
         let id = self.new_id();
         let mut p = Port::new(kind);
         p.recv = Some((t, name));
+        p.maker = t;
+        self.space(t).ports += 1;
         if send {
             p.srights = 1;
             p.mscount = 1;
@@ -566,7 +610,7 @@ impl Ipc {
         let Some(p) = self.ports.get_mut(&to) else { return };
         p.sorights = p.sorights.saturating_sub(1);
         let m = Msg { id, complex: false, dest_type: mm::MOVE_SEND_ONCE, reply: Right::None, items: Vec::new(), inline: body, sender: kernel_ids(), from: 0, cost: 0 };
-        self.enqueue(to, m);
+        self.enqueue_server(to, m);
     }
 
     /// The receive right of `p` is gone: the port dies.
@@ -574,6 +618,11 @@ impl Ipc {
         let mut work = alloc::vec![p];
         while let Some(p) = work.pop() {
             let Some(mut port) = self.ports.remove(&p) else { continue };
+            if port.maker != 0 {
+                if let Some(s) = self.spaces.get_mut(&port.maker) {
+                    s.ports = s.ports.saturating_sub(1);
+                }
+            }
             if let Some(s) = port.pset.take() {
                 if let Some(set) = self.psets.get_mut(&s) {
                     set.members.retain(|&m| m != p);
@@ -865,6 +914,7 @@ impl Ipc {
                 };
                 if let Some(port) = self.ports.get_mut(&p) {
                     port.recv = Some((t, name));
+                    port.transit = None;
                 }
                 (name, mm::PORT_RECEIVE)
             }
@@ -901,22 +951,27 @@ impl Ipc {
                 _ => return Err(kr::SEND_INVALID_DEST),
             }
         };
+        // The budgets (first: a send that waits keeps its bytes too; waiting sends count)
+        let cost = sent_cost(&s);
+        let (mine_waiting, all_waiting) = self.waiting_send_costs(c.tgid);
+        let mine = self.spaces.get(&c.tgid).map_or(0, |sp| sp.queued) + mine_waiting;
+        if mine + cost > QUEUED_PER_SENDER || self.queued_total + all_waiting + cost > QUEUED_TOTAL {
+            return Err(kr::SEND_NO_BUFFER);
+        }
         if let Some(p) = dest {
             let port = self.ports.get(&p).ok_or(kr::SEND_INVALID_DEST)?;
             if port.kind != Kind::Normal {
                 return Err(kr::SEND_INVALID_DEST);
             }
-            // (send-once rights and replies never wait: XNU's qlimit exemption)
+            // (send-once rights and replies do not wait for the queue limit, XNU's
+            // exemption, up to a hard limit)
             let so = matches!(rd, mm::MOVE_SEND_ONCE | mm::MAKE_SEND_ONCE);
+            if so && port.queue.len() >= QUEUE_HARD {
+                return Err(kr::SEND_NO_BUFFER);
+            }
             if !so && port.queue.len() >= port.qlimit as usize {
                 return Ok(Some(Box::new(s)));
             }
-        }
-        // The budgets
-        let cost = (s.inline.len() + s.descs.len() * 16 + mm::HEADER) as u64 + s.ool.iter().map(|v| v.len() as u64).sum::<u64>() + s.ool_names.iter().map(|v| v.len() as u64 * 4).sum::<u64>();
-        let mine = self.spaces.get(&c.tgid).map_or(0, |sp| sp.queued);
-        if mine + cost > QUEUED_PER_SENDER || self.queued_total + cost > QUEUED_TOTAL {
-            return Err(kr::SEND_NO_BUFFER);
         }
         // Check every right first (a name used twice must have the references for both)
         let mut uses: BTreeMap<u32, (u32, u32, u32)> = BTreeMap::new();
@@ -949,7 +1004,7 @@ impl Ipc {
                 Desc::Port { name, disp } | Desc::Guarded { name, disp, .. } => {
                     let r = check(self, &mut uses, name, disp)?;
                     if let (Right::Recv(q), Some(p)) = (r, dest) {
-                        if q == p {
+                        if self.circular(q, p) {
                             return Err(kr::SEND_INVALID_RIGHT); // (a port sent in itself)
                         }
                     }
@@ -968,7 +1023,7 @@ impl Ipc {
                     for &name in names {
                         let r = check(self, &mut uses, name, disp)?;
                         if let (Right::Recv(q), Some(p)) = (r, dest) {
-                            if q == p {
+                            if self.circular(q, p) {
                                 return Err(kr::SEND_INVALID_RIGHT);
                             }
                         }
@@ -1030,12 +1085,77 @@ impl Ipc {
         Ok(())
     }
 
-    /// Puts `m` on `p`'s queue (or straight to a waiting receiver).
-    fn enqueue(&mut self, p: ObjId, m: Msg) {
-        let Some(port) = self.ports.get_mut(&p) else {
+    /// The bytes waiting sends keep: process `t`'s, and everyone's.
+    fn waiting_send_costs(&self, t: Tgid) -> (u64, u64) {
+        let (mut mine, mut all) = (0, 0);
+        for w in self.waiters.values() {
+            if let Wait::Send(s, _) = &w.what {
+                let c = sent_cost(s);
+                all += c;
+                if w.caller.tgid == t {
+                    mine += c;
+                }
+            }
+        }
+        (mine, all)
+    }
+
+    /// Puts a server-made message `m` on `p`'s queue, within the limits for those (over
+    /// them it is dropped and its rights released); it counts against the total budget.
+    fn enqueue_server(&mut self, p: ObjId, mut m: Msg) {
+        let cost = server_cost(&m);
+        let over = match self.ports.get(&p) {
+            None => true,
+            Some(port) => port.queue.len() >= QUEUE_HARD || port.queue.iter().filter(|q| q.from == 0).count() >= SERVER_MSGS_PER_PORT,
+        };
+        if over || self.queued_total + cost > QUEUED_TOTAL {
             self.destroy_msg(m);
             return;
-        };
+        }
+        m.from = 0;
+        m.cost = cost;
+        self.queued_total += cost;
+        self.enqueue(p, m);
+    }
+
+    /// Whether sending the receive right of `q` to `p` would make a cycle: `p` is `q`, or
+    /// `p`'s receive right is (through messages) in a message on `q` (XNU's circularity
+    /// check). Such ports could never be received again.
+    fn circular(&self, q: ObjId, p: ObjId) -> bool {
+        let mut x = p;
+        for _ in 0..4096 {
+            if x == q {
+                return true;
+            }
+            match self.ports.get(&x).and_then(|port| port.transit) {
+                Some(d) => x = d,
+                None => return false,
+            }
+        }
+        true // (too deep: refused)
+    }
+
+    /// Puts `m` on `p`'s queue (or straight to a waiting receiver).
+    fn enqueue(&mut self, p: ObjId, m: Msg) {
+        if !self.ports.contains_key(&p) {
+            self.destroy_msg(m);
+            return;
+        }
+        // receive rights in it are in transit to `p`
+        let mut moved = Vec::new();
+        for it in &m.items {
+            match it {
+                Item::Port(Right::Recv(q), _, _) => moved.push(*q),
+                Item::OolPorts(rs, _) => moved.extend(rs.iter().filter_map(|r| if let Right::Recv(q) = r { Some(*q) } else { None })),
+                _ => {}
+            }
+        }
+        for q in moved {
+            if let Some(port) = self.ports.get_mut(&q) {
+                port.transit = Some(p);
+            }
+        }
+        let port = self.ports.get_mut(&p).unwrap();
         port.queue.push_back(m);
         self.feed(p);
     }
@@ -2325,11 +2445,11 @@ impl Ipc {
                     port.sorights = port.sorights.saturating_sub(1);
                 }
                 m.dest_type = mm::MOVE_SEND_ONCE;
-                self.enqueue(p, m);
+                self.enqueue_server(p, m);
             }
             Right::Send(p) => {
                 m.dest_type = mm::MOVE_SEND;
-                self.enqueue(p, m);
+                self.enqueue_server(p, m);
                 self.release_send(p);
             }
             other => {

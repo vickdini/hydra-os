@@ -2014,6 +2014,17 @@ per message, 4,096 out-of-line ports, 65,536 names per space, 64 MiB queued per 
 512 MiB in all. Each region is written to pages of its own in the receiver, so nothing else
 of the server's memory reaches a reply.
 
+**Budgets as reviewed:** a message costs its bytes plus 256 for itself, 64 per descriptor
+and 16 per out-of-line port; a send that waits for room keeps its cost on the sender's and
+the total budget while it waits, so blocked senders cannot hold more than the budget.
+Send-once messages pass the queue limit up to 2,048 per queue. Server-made messages
+(notifications, task-port replies) count against the total and at most 256 wait per
+queue; more are dropped with their rights. A receive right is refused in a message to a
+port whose own receive right is (through messages) in transit to it, so cycles cannot
+keep ports alive. A process may have made 16,384 live ports (262,144 in all). The
+private numbers 0x6720..=0x672F answer only macOS programs (ENOSYS for Linux ones), and
+`LX_MACH_INFO`'s global counts only root.
+
 **Exit** (`LX_NOTE_EXIT`) drops the space:
 - receive rights die, which turns senders' names into dead names and sends dead-name
   notifications;

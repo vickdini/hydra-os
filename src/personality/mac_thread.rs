@@ -255,6 +255,8 @@ pub fn bsdthread_terminate(a: [u64; 6]) -> i64 {
     if a[3] as u32 != 0 {
         super::mach_traps::sem_signal(a[3] as u32); // wave15 GO: mach-server's semaphores
     }
+    let (tid, pid) = crate::compat::linux::proc::current_ids(); // wave15 GO: a worker ends
+    super::mac_workq::thread_gone(pid, tid);
     linux_call(60, [0; 6])
 }
 

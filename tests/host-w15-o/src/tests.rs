@@ -630,6 +630,144 @@ fn null_port_keeps_its_disposition() {
     assert_eq!(r[24 + 4 + 11], mm::D_PORT);
 }
 
+// Review round (wave15 GO): waiting senders, overheads, server-made messages, cycles
+
+#[test]
+fn waiting_senders_count_against_the_budget() {
+    let mut ipc = Ipc::new();
+    let c = who(1);
+    let p = port_with_send(&mut ipc, &c);
+    for i in 0..QLIMIT_DEFAULT {
+        assert!(matches!(send(&mut ipc, &c, &bytes(p, mm::COPY_SEND, 0, 0, i as i32, &[], &[])), Ok(None)));
+    }
+    let ool = Desc::Ool { addr: 0, size: 8 << 20, dealloc: false, copy: 1, volatile: false };
+    let mut waiting = 0u64;
+    let mut refused = false;
+    for t in 0..64u64 {
+        let mut s = sent(&bytes(p, mm::COPY_SEND, 0, 0, 7, &[ool.clone()], &[]));
+        s.ool = vec![vec![0u8; 8 << 20]];
+        match ipc.send(&c, s) {
+            Ok(Some(full)) => {
+                ipc.wait_send(100 + t, &thread(1, 100 + t), full, false, None).unwrap();
+                waiting += 8 << 20;
+            }
+            Err(e) => {
+                assert_eq!(e, kr::SEND_NO_BUFFER);
+                refused = true;
+                break;
+            }
+            Ok(None) => panic!("the queue is full"),
+        }
+    }
+    assert!(refused, "waiting sends are bounded");
+    assert!(waiting <= QUEUED_PER_SENDER);
+    ipc.drop_space(1);
+    assert_eq!(ipc.counts(), Counts::default());
+}
+
+#[test]
+fn every_message_costs_its_overhead() {
+    let s = sent(&bytes(0x10B, mm::COPY_SEND, 0, 0, 1, &[], &[]));
+    assert!(sent_cost(&s) >= MSG_OVERHEAD);
+    // empty messages run out of budget long before memory does
+    let mut ipc = Ipc::new();
+    let c = who(1);
+    let mut sent_n = 0u64;
+    'outer: for _ in 0..PORTS_PER_SPACE {
+        let p = port_with_send(&mut ipc, &c);
+        assert_eq!(ipc.set_attributes(&c, p, 1, &[QLIMIT_MAX]), kr::SUCCESS);
+        for i in 0..QLIMIT_MAX {
+            match send(&mut ipc, &c, &bytes(p, mm::COPY_SEND, 0, 0, i as i32, &[], &[])) {
+                Ok(None) => sent_n += 1,
+                Err(e) => {
+                    assert_eq!(e, kr::SEND_NO_BUFFER);
+                    break 'outer;
+                }
+                Ok(Some(_)) => break,
+            }
+        }
+    }
+    assert!(sent_n * MSG_OVERHEAD <= QUEUED_PER_SENDER);
+    ipc.drop_space(1);
+    assert_eq!(ipc.counts(), Counts::default());
+}
+
+#[test]
+fn send_once_messages_have_a_hard_limit() {
+    let mut ipc = Ipc::new();
+    let c = who(1);
+    let p = ipc.allocate(&c, mm::RIGHT_RECEIVE).unwrap();
+    let mut n = 0;
+    loop {
+        match send(&mut ipc, &c, &bytes(p, mm::MAKE_SEND_ONCE, 0, 0, 1, &[], &[])) {
+            Ok(None) => n += 1,
+            Err(e) => {
+                assert_eq!(e, kr::SEND_NO_BUFFER);
+                break;
+            }
+            Ok(Some(_)) => panic!("send-once sends do not wait"),
+        }
+        assert!(n <= QUEUE_HARD);
+    }
+    assert_eq!(n, QUEUE_HARD);
+    ipc.drop_space(1);
+    assert_eq!(ipc.counts(), Counts::default());
+}
+
+#[test]
+fn unread_server_replies_are_capped() {
+    let mut ipc = Ipc::new();
+    let c = who(1);
+    let reply = ipc.allocate(&c, mm::RIGHT_RECEIVE).unwrap();
+    for _ in 0..(SERVER_MSGS_PER_PORT * 4) {
+        let mut inline = mm::NDR.to_vec();
+        inline.extend_from_slice(&4u32.to_le_bytes());
+        let b = bytes(mm::TASK_SELF, mm::COPY_SEND, reply, mm::MAKE_SEND_ONCE, 3409, &[], &inline);
+        assert!(matches!(send(&mut ipc, &c, &b), Ok(None)));
+    }
+    assert_eq!(ipc.counts().msgs, SERVER_MSGS_PER_PORT);
+    ipc.drop_space(1);
+    assert_eq!(ipc.counts(), Counts::default());
+}
+
+#[test]
+fn receive_right_cycles_are_refused() {
+    let mut ipc = Ipc::new();
+    let c = who(1);
+    let a = port_with_send(&mut ipc, &c);
+    let b = port_with_send(&mut ipc, &c);
+    // a port in a message to itself, and as its own reply
+    let d = Desc::Port { name: a, disp: mm::MOVE_RECEIVE };
+    assert_eq!(send(&mut ipc, &c, &bytes(a, mm::COPY_SEND, 0, 0, 1, &[d], &[])).unwrap_err(), kr::SEND_INVALID_RIGHT);
+    assert_eq!(send(&mut ipc, &c, &bytes(a, mm::COPY_SEND, a, mm::MOVE_RECEIVE, 1, &[], &[])).unwrap_err(), kr::SEND_INVALID_REPLY);
+    // a's receive right to b, then b's to a: a cycle
+    assert!(matches!(send(&mut ipc, &c, &bytes(b, mm::COPY_SEND, 0, 0, 1, &[d], &[])), Ok(None)));
+    let d2 = Desc::Port { name: b, disp: mm::MOVE_RECEIVE };
+    assert_eq!(send(&mut ipc, &c, &bytes(a, mm::COPY_SEND, 0, 0, 1, &[d2], &[])).unwrap_err(), kr::SEND_INVALID_RIGHT);
+    // received again, a is out of transit: b's receive right may go to it
+    let m = recv(&mut ipc, &c, b);
+    let a2 = u32_at(&m, 28);
+    assert_ne!(a2, 0);
+    assert!(matches!(send(&mut ipc, &c, &bytes(a, mm::COPY_SEND, 0, 0, 1, &[d2], &[])), Ok(None)));
+    ipc.drop_space(1);
+    assert_eq!(ipc.counts(), Counts::default());
+}
+
+#[test]
+fn ports_per_space_are_capped() {
+    let mut ipc = Ipc::new();
+    let c = who(1);
+    for _ in 0..PORTS_PER_SPACE {
+        ipc.allocate(&c, mm::RIGHT_RECEIVE).unwrap();
+    }
+    assert_eq!(ipc.allocate(&c, mm::RIGHT_RECEIVE).unwrap_err(), kr::RESOURCE_SHORTAGE);
+    // another process is not affected
+    assert!(ipc.allocate(&who(2), mm::RIGHT_RECEIVE).is_ok());
+    ipc.drop_space(1);
+    ipc.drop_space(2);
+    assert_eq!(ipc.counts(), Counts::default());
+}
+
 // ----------------------------------------------------------------------
 // Workqueue rules
 // ----------------------------------------------------------------------
