@@ -43,6 +43,8 @@ while [ ${#queue[@]} -gt 0 ]; do
     [ -n "$d" ] && [[ $d == /* ]] && queue+=("$d")
   done < <($OD --macho --dylibs-used "$f" 2>/dev/null | tail -n +2)
 done
+# wave15 GO: the Darling bash is /bin/sh too, as sh it keeps to POSIX
+[ -f $OUT/bin/bash ] && [ ! -e $OUT/bin/sh ] && ln -s bash $OUT/bin/sh
 echo "dylibs: $(find $OUT -name "*.dylib" | wc -l), missing: $missing"
 cd $OUT && tar --owner=0 --group=0 -czf /tmp/macos-root.tar.gz . && (cd /tmp && sha256sum macos-root.tar.gz > macos-root.tar.gz.sha256) && ls -la /tmp/macos-root.tar.gz && du -sh $OUT
 '

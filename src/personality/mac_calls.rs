@@ -51,6 +51,8 @@ ids! {
     L_BSDTHREAD_CREATE = 1066, L_BSDTHREAD_TERMINATE = 1067, L_WORKQ_OPEN = 1068,
     L_WORKQ_KERNRETURN = 1069, L_BSDTHREAD_CTL = 1070, L_SEMWAIT = 1071, L_PSYNCH = 1072,
     L_KQUEUE = 1073, L_KEVENT = 1074, L_PROC_INFO = 1075, L_ENOTSUP = 1076, L_EPERM_QUIET = 1077,
+    // wave15 GO: milestone d (ls -l): the *_extended stats, listxattr
+    L_STAT_EXT = 1100, L_LSTAT_EXT = 1101, L_FSTAT_EXT = 1102, L_LISTXATTR = 1103, L_FLISTXATTR = 1104,
 }
 
 /// The macOS rows: (macOS BSD number, handler, entry flags).
@@ -177,6 +179,53 @@ pub const ROWS3: [(u16, u16, u32); 3] = [
     (483, L_EPERM_QUIET, 0), // csrctl: System Integrity Protection "on" (dyld: no internal-only overrides)
     (427, L_ENOTSUP, 0),     // fsgetpath: no path from a file id yet
 ];
+
+// wave15 GO begin: milestone d's calls (ls -l)
+/// The calls `ls -l` makes beyond stage 1's: `stat64_extended` and friends (no ACLs: an
+/// empty security record), `listxattr` (no extended attributes are kept: none listed),
+/// `getattrlistbulk` (`ENOTSUP`: `ls` reads the directory itself).
+pub const ROWS4: [(u16, u16, u32); 6] = [
+    (341, L_STAT_EXT, 0),
+    (342, L_LSTAT_EXT, 0),
+    (343, L_FSTAT_EXT, 0),
+    (240, L_LISTXATTR, 0),
+    (241, L_FLISTXATTR, 0),
+    (461, L_ENOTSUP, 0),
+];
+
+/// `stat64_extended(path, ub, xsecurity, xsecurity_size)` and the `l`/`f` forms: the stat,
+/// and no ACL (`*xsecurity_size = 0`).
+fn stat_ext(f: &SyscallFrame, dfd: u64, path: u64, flags: u64, out: u64, size_p: u64) -> Result<i64, i64> {
+    stat(f, dfd, path, flags, out)?;
+    if size_p != 0 {
+        put(size_p, &0u64.to_le_bytes())?;
+    }
+    Ok(0)
+}
+
+/// `listxattr(path, namebuf, size, options)` / `flistxattr(fd, ...)`: the file must exist;
+/// it has no extended attributes Hydra keeps for macOS programs (`getxattr` is not served).
+fn listxattr(f: &SyscallFrame, dfd: u64, path: u64, options: u64) -> Result<i64, i64> {
+    if options & !0x3F != 0 {
+        return Err(EINVAL);
+    }
+    // XATTR_NOFOLLOW (1): the link itself
+    let flags = if path == 0 { 0x1000 } else if options & 1 != 0 { 0x100 } else { 0 };
+    let s = scratch(f, m::LINUX_STAT_LEN);
+    let e = scratch(f, m::LINUX_STAT_LEN + 16);
+    let p = if path == 0 {
+        put(e, &[0u8; 8])?;
+        e
+    } else {
+        path
+    };
+    let r = lx(262, [dfd, p, s, flags, 0, 0]);
+    if r != 0 {
+        return Err(r);
+    }
+    Ok(0)
+}
+// wave15 GO end
 
 /// The thread whose current call's result goes back as it is, without the carry flag
 /// (`ulock_*` with `ULF_NO_ERRNO`; 0: none): set by the handler, taken by [`take_raw`].
@@ -325,6 +374,13 @@ pub fn call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
         L_KEVENT => Ret::of(super::mac_kq::kevent(f, bsd_nr(), a)),
         L_PROC_INFO => Ret::of(super::mac_proc::proc_info(a)),
         L_ENOTSUP => Ret::of(ENOTSUP),
+        // wave15 GO begin
+        L_STAT_EXT => ok(stat_ext(f, CWD, a[0], 0, a[1], a[3])),
+        L_LSTAT_EXT => ok(stat_ext(f, CWD, a[0], 0x100, a[1], a[3])),
+        L_FSTAT_EXT => ok(stat_ext(f, a[0], 0, 0x1000, a[1], a[3])),
+        L_LISTXATTR => ok(listxattr(f, CWD, a[0], a[3])),
+        L_FLISTXATTR => ok(listxattr(f, a[0], 0, a[3])),
+        // wave15 GO end
         L_EPERM_QUIET => Ret::of(-1), // EPERM
         // wave15 GN end
         L_SET_CTHREAD_SELF => {

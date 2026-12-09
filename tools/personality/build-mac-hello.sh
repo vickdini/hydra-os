@@ -7,7 +7,7 @@ export R=${R:-/opt/g15mroot}
 HERE=$(cd "$(dirname "$0")" && pwd)
 bash "$HERE/g11root.sh" mount >/dev/null
 mkdir -p $R/tmp/gn-hello && cp "$HERE/../../tests/macos/"*.c $R/tmp/gn-hello/
-chroot $R /usr/bin/env -i PATH=/usr/bin:/bin EXTRA="${EXTRA:-macthreads}" bash -euc '
+chroot $R /usr/bin/env -i PATH=/usr/bin:/bin EXTRA="${EXTRA:-macthreads macipc macdispatch macsignals}" bash -euc '
   SDK=/src/darling/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
   LD=/src/darling/build-hydra/src/external/cctools-port/cctools/ld64/src/x86_64-apple-darwin20-ld
   cd /tmp/gn-hello

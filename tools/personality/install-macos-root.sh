@@ -85,6 +85,19 @@ done
 for f in resolv.conf hosts; do
     [ -f "/etc/$f" ] && { rm -f "$TARGET/etc/$f"; cp -L "/etc/$f" "$TARGET/etc/$f"; }
 done
+# wave15 GO begin: user and group names for ls -l, id... (libinfo's file module: root reads
+# master.passwd, the others passwd); never a password field, only "*"
+if [ -f /etc/passwd ]; then
+    awk -F: 'NF>=7 {printf "%s:*:%s:%s:%s:%s:%s\n", $1, $3, $4, $5, $6, $7}' /etc/passwd > "$TARGET/etc/passwd"
+    awk -F: 'NF>=7 {printf "%s:*:%s:%s::0:0:%s:%s:%s\n", $1, $3, $4, $5, $6, $7}' /etc/passwd > "$TARGET/etc/master.passwd"
+    chown root:0 "$TARGET/etc/passwd" "$TARGET/etc/master.passwd"
+    chmod 644 "$TARGET/etc/passwd"; chmod 600 "$TARGET/etc/master.passwd"
+fi
+if [ -f /etc/group ]; then
+    awk -F: 'NF>=3 {printf "%s:*:%s:%s\n", $1, $3, $4}' /etc/group > "$TARGET/etc/group"
+    chown root:0 "$TARGET/etc/group"; chmod 644 "$TARGET/etc/group"
+fi
+# wave15 GO end
 echo "set-id bits left in $TARGET: $(find "$TARGET" -xdev -type f -perm /6000 2>/dev/null | wc -l)"
 
 # The wrapper: root gets a plain chroot; any other user bubblewrap as themselves (the root
