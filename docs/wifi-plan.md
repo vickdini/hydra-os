@@ -29,7 +29,7 @@ support this chip at all.
 | Item | What we know | Still open |
 |---|---|---|
 | Adapter | TP-Link Archer T2UB Nano: Realtek **RTL8821CU**, Wi-Fi 5 (802.11ac, 1x1, 2.4 + 5 GHz, up to 433 Mbit/s) plus Bluetooth 4.2 on the same chip | the exact USB ID |
-| USB IDs | Reports differ: `0bda:c820` (Realtek's own ID, in Linux's `rtw8821cu` table) or `2357:013c` (TP-Link's ID, **not** in Linux's table) | ask the user (see below) |
+| USB IDs | **Confirmed by the user on 2026-12-09: `0bda:c820`, revision 0200** (Windows: `USB\VID_0BDA&PID_C820&REV_0200&MI_02`). This is Realtek's own ID and is in Linux's `rtw8821cu` table. `MI_02` means Wi-Fi is interface 2 of a composite device; Bluetooth uses the interfaces before it | confirmed |
 | "CD-ROM" mode | Many RTL8821CU sticks first show up as a USB CD-ROM with the Windows driver (`0bda:1a2b`) and become a Wi-Fi adapter only after a SCSI "eject" (Linux: `usb_modeswitch -KW -v 0bda -p 1a2b`) | whether this one does |
 | Linux driver | `rtw88_8821cu` (mainline since Linux 6.2), firmware `rtw88/rtw8821c_fw.bin`; the source is dual-licensed **GPL-2.0 OR BSD-3-Clause** | — |
 | NUC | i5-4250U, Intel xHCI (Hydra's usb-driver runs it, with MSI), I218-V Ethernet (Hydra's e1000 driver) | — |
