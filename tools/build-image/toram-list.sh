@@ -22,18 +22,19 @@ progs=(
 )
 # Python's own library (the modules it reads, and lib-dynload's extension modules)
 PYLIB=$(/usr/bin/python3 -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])' 2>/dev/null)
-# Directories loaded from as a whole (their files, and what those link to). Measured on the
+# Directories loaded from as a whole (their files, and what those link to): PAM's modules
+# (pkexec opens a PAM session; strace of 2026-12-09), and, measured on the
 # stick of 2026-12-08 (the files the running installer maps): the Wayland platform, the KDE
 # platform theme (KIO and the KF6 libraries), the Breeze style and Mesa's EGL (libgallium,
 # libLLVM: 180 MiB of the installer's 377 MiB)
 dirs=(
-    $PYLIB/lib-dynload
+    $PYLIB/lib-dynload $ML/security
     $QP/platforms $QP/platformthemes $QP/styles $QP/imageformats $QP/iconengines
     $QP/platforminputcontexts $QP/wayland-shell-integration
     $QP/wayland-graphics-integration-client $QP/wayland-decoration-client
 )
 # Shared objects loaded by name (dlopen: the EGL vendor library of glvnd, gbm's backends)
-loaded=($ML/libEGL_mesa.so.0 $ML/libGLX_mesa.so.0 $ML/gbm/*.so $ML/libvulkan.so.1)
+loaded=($ML/libEGL_mesa.so.0 $ML/libGLX_mesa.so.0 $ML/gbm/*.so $ML/libvulkan.so.1 $ML/libpam_misc.so.0)
 # Data read by them (named as a whole): the fonts fontconfig picks (their directories), its
 # configuration (and the files /etc/fonts/conf.d links to) and cache, keyboard layouts and
 # X11 compose tables, time zones, the C.UTF-8 locale, the live user's KDE settings and font
@@ -45,7 +46,7 @@ data=(
     /usr/share/zoneinfo /usr/share/polkit-1 /etc/polkit-1 /usr/lib/locale/C.utf8 /usr/share/locale/en
     $ML/gconv/gconv-modules.cache /usr/share/glvnd /usr/share/drirc.d /etc/xdg
     /usr/share/mime/mime.cache /usr/share/mime/globs2 /usr/share/mime/magic /usr/share/mime/aliases /usr/share/mime/subclasses
-    /home/*/.config /home/*/.cache/fontconfig
+    /home/*/.config /home/*/.cache/fontconfig /usr/lib/pam.d
     $(for f in sans-serif sans-serif:bold monospace; do fc-match -f '%{file}\n' "$f"; done 2>/dev/null | xargs -r -n1 dirname | sort -u)
 )
 
