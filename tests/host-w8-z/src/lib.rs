@@ -46,6 +46,9 @@ pub mod zfs {
     pub mod zap;
     #[path = "../../../../userland/drivers/zfs-server/src/zfs/zpl.rs"]
     pub mod zpl;
+    // wave15 GR: spa.rs runs the pool on a RAM copy
+    #[path = "../../../../userland/drivers/zfs-server/src/zfs/toram.rs"]
+    pub mod toram;
 }
 
 pub mod fs {

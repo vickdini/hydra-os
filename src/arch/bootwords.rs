@@ -184,9 +184,23 @@ pub fn menu_choice(key: char) -> Option<&'static str> {
         '8' => Some(FW_MEMORY),  // wave11 GH
         '9' => Some(RUN13_BOTH), // wave11 GH
         '0' => Some(HIGH_OFF),   // wave12 GV
+        // wave15 GR: the live stick's copy into RAM (only a live stick heeds them)
+        'm' | 'M' => Some(TORAM_FULL),
+        'i' | 'I' => Some(TORAM_INSTALL),
+        's' | 'S' => Some(TORAM_OFF),
         _ => None,
     }
 }
+
+// wave15 GR begin
+/// Start menu letter M (live stick): the whole system copied into memory, then the stick
+/// may be removed (if the RAM allows it at all; `zfs-server`'s `toram.rs`).
+pub const TORAM_FULL: &str = "toram=full";
+/// Start menu letter I (live stick): only the installer's files copied into memory.
+pub const TORAM_INSTALL: &str = "toram=install";
+/// Start menu letter S (live stick): run from the stick, nothing copied.
+pub const TORAM_OFF: &str = "toram=off";
+// wave15 GR end
 
 
 

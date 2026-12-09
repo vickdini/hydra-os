@@ -65,6 +65,15 @@ impl MemObj {
         Ok((MemObj { handle: r as u32 }, r & LX_MEM_EXISTED as u64 != 0))
     }
 
+    // wave15 GR begin
+    /// [`MemObj::kept`] for an object larger than 1 GiB (`LX_MEM_BIG`, up to 1 TiB): sparse,
+    /// a page takes memory only once touched (zfs-server's RAM disk).
+    pub fn kept_big(key: u64, size: u64) -> Result<(MemObj, bool), i64> {
+        let r = check(lx_mem(LX_MEM_ANON, size, LX_MEM_KEPT | crate::protocol::LX_MEM_BIG, key, 0))?;
+        Ok((MemObj { handle: r as u32 }, r & LX_MEM_EXISTED as u64 != 0))
+    }
+    // wave15 GR end
+
     /// The service forgets its kept object `key` (the next [`MemObj::kept`] makes a new one).
     pub fn unkeep(key: u64) -> Result<(), i64> {
         check(lx_mem(LX_MEM_UNKEEP, key, 0, 0, 0)).map(|_| ())

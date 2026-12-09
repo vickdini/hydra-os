@@ -47,6 +47,7 @@ pub mod zfs {
     pub mod spa;
     pub mod zap;
     pub mod zpl;
+    pub mod toram; // wave15 GR: the live session copied into RAM
 }
 
 /// Path resolution over the server (the kernel's `fs::client` helpers).
@@ -81,6 +82,8 @@ pub mod arch {
 
 /// Calls to the disk driver, as the kernel's `ipc` module made them.
 mod rawblock; // wave14 GR
+/// The RAM disk's memory and status page (the live session copied into RAM).
+mod ramdisk; // wave15 GR
 mod rawata; // wave15 GD
 
 pub mod ipc {
@@ -293,7 +296,9 @@ fn main(args: &[&str]) {
     }
     // disk=usb: the pool is on a USB disk (there is no ATA or SATA disk)
     let usb = args.iter().any(|a| *a == "disk=usb");
-    if let Err(e) = zfs_init(usb) {
+    // wave15 GR: toram=... ram_mib=N: a live stick (the pool may be copied into RAM)
+    let toram = ramdisk::Args::parse(args);
+    if let Err(e) = zfs_init(usb, &toram) {
         hydra_rt::println!("[zfs-server] {}", e);
         return;
     }
@@ -497,7 +502,7 @@ fn raw_ata(kwin: &mut [u8], a: [u64; 4]) -> (i64, u64) {
 ///
 /// # Errors
 /// Static error string if disk driver is unavailable.
-fn zfs_init(usb: bool) -> Result<(), &'static str> {
+fn zfs_init(usb: bool, toram: &ramdisk::Args) -> Result<(), &'static str> {
     if usb {
         ipc::service::use_disk(ipc::protocol::ENDPOINT_USB_DISK, 0);
     }
@@ -515,7 +520,51 @@ fn zfs_init(usb: bool) -> Result<(), &'static str> {
         // as the first USB disk holding a pool
         hydra_rt::println!("[zfs-server] the pool is on a USB disk");
     }
-    let server = ZfsServer::new();
+    // wave15 GR begin: on a live stick, the pool may be in RAM already (this server was
+    // restarted: never the stick then), or be copied there now (before this server registers:
+    // the kernel waits while the copy makes progress and shows it under the boot logo)
+    let server = if toram.ask.is_some() {
+        match ramdisk::resume() {
+            // (a pool in RAM that cannot be imported is given up for good: the stick, not a
+            // restart that tries the RAM disk again; wave15 GR review)
+            ramdisk::Resume::Ram(vdev) => match ZfsServer::try_on(vdev) {
+                Ok(s) => s,
+                Err(v) => {
+                    drop(v);
+                    ramdisk::import_failed();
+                    stick_or_stop()
+                }
+            },
+            ramdisk::Resume::Stick => stick_or_stop(),
+            ramdisk::Resume::Fresh => {
+                let mut s = ZfsServer::new();
+                ramdisk::start(&mut s, toram);
+                s
+            }
+        }
+    } else {
+        ZfsServer::new()
+    };
+    // wave15 GR end
     *ZFS_SERVER.lock() = Some(server);
     Ok(())
 }
+
+// wave15 GR begin (review): the stick, when the RAM disk is given up or was never used. If
+// the stick was pulled meanwhile there is no pool to import: `ZfsServer::on` would panic
+// ("not blank"), the supervisor would restart this server, and it would panic again. Say what
+// happened and wait instead (the pool in RAM is gone; the stick must come back).
+fn stick_or_stop() -> ZfsServer {
+    let vdev = zfs::spa::Vdev::open();
+    if zfs::spa::Spa::probe(&vdev) == Some(zfs::spa::DiskContents::Pool) {
+        return ZfsServer::on(vdev);
+    }
+    drop(vdev);
+    hydra_rt::println!(
+        "[zfs-server] toram: the copy in RAM cannot be used and the USB stick holding the pool is gone: put the stick back in and restart the computer (nothing was written to the stick)"
+    );
+    loop {
+        sys::sleep_ms(60_000);
+    }
+}
+// wave15 GR end

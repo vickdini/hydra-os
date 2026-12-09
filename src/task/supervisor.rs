@@ -646,6 +646,9 @@ fn zfs_args() -> Option<Vec<String>> {
         args.push(String::from("disk=usb"));
         crate::fs::zfs::POOL_ON_USB.store(true, core::sync::atomic::Ordering::Release);
     }
+    // wave15 GR: a live boot from the stick: the pool may be copied into RAM (toram=...,
+    // ram_mib=...; nothing for an installed system or the ISO)
+    args.extend(crate::fs::toram::zfs_words(crate::arch::bootdisk::live_stick(), crate::arch::bootopts::words().text(), ram >> 20));
     Some(args)
 }
 
@@ -1091,14 +1094,43 @@ pub fn supervisor_init() {
 /// `true` if service registered and is online before deadline, `false` otherwise.
 fn await_registration(endpoint: u32, id: TaskId) -> bool {
     // Generous: the file server imports the pool before it registers
-    let deadline = crate::arch::pit::ticks() + 6000;
+    let mut deadline = crate::arch::pit::ticks() + 6000;
+    // wave15 GR begin: the file server may copy a live stick's pool into RAM before it
+    // registers: woken twice a second for its progress (the line under the boot logo), and
+    // waited for as long as the copy goes on (60 s without progress: the old limit)
+    let watch = endpoint == ENDPOINT_ZFS_SERVER;
+    // wave15 GR end
     while !service::is_online(endpoint) && is_task_alive(id) && crate::arch::pit::ticks() < deadline {
-        let handed = x86_64::instructions::interrupts::without_interrupts(|| crate::task::SCHEDULER.lock().begin_handoff(id.0, deadline));
+        let until = if watch { deadline.min(crate::arch::pit::ticks() + 50) } else { deadline }; // wave15 GR
+        // wave15 GR: the poll's short waits end quietly
+        let handed = x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut sched = crate::task::SCHEDULER.lock();
+            if watch { sched.begin_handoff_quiet(id.0, until) } else { sched.begin_handoff(id.0, until) }
+        });
         if !handed {
             return false;
         }
         crate::task::yield_now();
+        // wave15 GR begin
+        if watch {
+            if let Some((line, copying)) = crate::fs::toram::poll() {
+                if !line.is_empty() {
+                    crate::video::splash::boot_line(&line);
+                }
+                if copying {
+                    deadline = deadline.max(crate::arch::pit::ticks() + 6000);
+                }
+            }
+        }
+        // wave15 GR end
     }
+    // wave15 GR begin: the outcome in the boot log, and its line under the logo
+    if watch && service::is_online(endpoint) {
+        if let Some(line) = crate::fs::toram::after_start() {
+            crate::video::splash::boot_line(&line);
+        }
+    }
+    // wave15 GR end
     service::is_online(endpoint)
 }
 
