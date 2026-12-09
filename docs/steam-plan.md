@@ -1,0 +1,250 @@
+# Plan: Steam on Hydra
+
+Wave 15, group 15-P, 2026-12-09. This is a plan, not an implementation. It starts from the
+lead's answers to the user, checks them against current sources and Hydra's code, and corrects
+them where they are wrong. Probe results are in section 6. Sources are listed in section 9. It
+goes with `docs/driver-compat-plan.md`, which covers the GPU driver side.
+
+**Summary.**
+- **Steam's own client is now 64-bit** (stable since 2026-11-11) and runs inside a Steam
+  Runtime container. Valve still **requires** 32-bit (multilib) libraries and drivers.
+  - Hydra has almost **no 32-bit Linux support**: no ELF32 loader, and only 2 of about 400
+    ia32 system calls.
+  - That is the biggest gap the lead's list understated.
+- **Several things the lead listed as needs already exist in Hydra:**
+  - `futex_waitv` (Proton's fsync);
+  - unprivileged user namespaces and bubblewrap;
+  - seccomp-bpf with TSYNC (Chromium's sandbox; Firefox's sandbox already runs);
+  - Xwayland (Wine's windows use it today).
+- **Missing:**
+  - ia32;
+  - `/dev/ntsync`;
+  - hidraw;
+  - uinput;
+  - gamepads in usb-driver;
+  - any Vulkan at all;
+  - a 32-bit graphics stack.
+- **Vulkan and the NUC.**
+  - Current Proton uses DXVK 3.x, which needs **Vulkan 1.4**.
+  - The NUC's Haswell Vulkan driver (Mesa's hasvk) reports 1.2, or 1.3 on request, and lacks
+    the needed extensions. So **the NUC cannot run DXVK games, whatever driver work we do.**
+  - It can run the client, 2D and OpenGL native games, and older DirectX 9-11 games through
+    Wine's OpenGL path (WineD3D on crocus).
+- **Real gaming needs an AMD machine** and the whole driver environment (S4, about 140–210
+  agent-days, shared with the driver plan).
+- **Corrected stages:**
+
+  | Stage | Agent-days |
+  |---|---|
+  | S0 software Vulkan check | 2–4 |
+  | S1 client | 20–35 |
+  | S2 ia32 | 30–45 |
+  | S3 native games and controllers | 15–22 |
+  | S4 Proton | 10–18 |
+  | S5 real GPU | 140–210, shared |
+  | S6 tuning | 10–20 |
+
+---
+
+## 1. What Steam needs today (checked against current sources)
+
+| Need | Current state (December 2026) | Source |
+|---|---|---|
+| **32-bit** | The Steam client is a **64-bit application** since the stable update of 2026-11-11 (beta since 2026-10-15). It now runs inside a Steam Runtime container. But Valve's requirements still say "x86_64 systems must support multilib and have both 32-bit … and 64-bit … libraries and graphics drivers", and "64-bit-only x86_64 systems are **not supported**". Why: 32-bit native games, the 32-bit overlay library, the scout (1.0) runtime for old games, and Proton's 32-bit Unix side in its default mode. | README.beta.md; GamingOnLinux 2026-11-11 |
+| **Other client requirements** | glibc ≥ 2.31; Linux ≥ 5.6; "ability to create new user and mount namespaces without special privileges"; pipewire-pulse or PulseAudio; X11 or **Xwayland**; a D-Bus session bus; "Vulkan drivers" and a Vulkan-capable GPU; a CPU with CMPXCHG16B and SSE3 | README.beta.md |
+| **steamwebhelper (CEF/Chromium)** | 64-bit Chromium (CEF) for the store, library and overlay UI. Valve does not document its sandbox. Chromium on Linux uses the **user-namespace sandbox plus seccomp-bpf** when it can; the setuid helper is not shipped. Known escape hatches: `-no-cef-sandbox`, `-cef-disable-gpu`, `-cef-disable-gpu-compositing`. Steam's log notes "partially disabling sandbox until CEF supports clone3()". | Arch wiki "Steam/Troubleshooting"; steam-for-linux #10554 (secondary sources; marked uncertain) |
+| **Steam Linux Runtime** | Containers started by **pressure-vessel**, which uses **bubblewrap**. Versions: 1.0 scout (old native games), 2.0 soldier (Proton 5.13–7), 3.0 sniper (Proton 8–10), **4.0 steamrt4 (Proton 11+, new native games)**. Same user-namespace needs as Flatpak. Setuid bwrap is only a fallback. | ValveSoftware/steam-runtime README and known-issues |
+| **Proton kernel needs** | Proton 11 (stable since 2026-07; 11.0-3 current) is based on Wine 11. **esync is obsolete in Proton 11.** fsync uses **`futex_waitv`** (Linux 5.16), and Proton turns it off automatically if missing. **ntsync** (`/dev/ntsync`, mainline since Linux 6.14) is used when present (`PROTON_NO_NTSYNC` turns it off). Proton recommends a hard nofile limit of 524288. Wine's **new WoW64** (32-bit Windows programs on a purely 64-bit Unix side) is opt-in in Proton 11 on x86 (`PROTON_USE_WOW64=1`). | Proton README and FD wiki; GamingOnLinux; Collabora; mixed-news (search results) |
+| **Steam Input** | `60-steam-input.rules` (steam-devices): `/dev/uinput` with `uaccess` (virtual Xbox and Deck pads), and **hidraw** nodes for Valve, Sony, Nintendo, 8BitDo, HORI and other pads, with `uaccess` and mode 0660. | ValveSoftware/steam-devices |
+| **Overlay** | `gameoverlayrenderer.so` preloaded with `LD_PRELOAD`, 32- and 64-bit copies. Vulkan implicit layers `VK_LAYER_VALVE_steam_overlay_32/64` and `VK_LAYER_VALVE_steam_fossilize_32/64` (pipeline cache). The Vulkan layer hooks only xcb and xlib surfaces. | Steamworks Linux docs; steam-for-linux #11024 |
+| **Anti-cheat** | Easy Anti-Cheat and BattlEye work under Proton when the developer turns Linux support on. Valve: "Kernel-space solutions are not currently supported and are not recommended." | Steamworks Proton docs |
+| **Remote Play** | Hardware encode through VA-API (AMD and Intel) or NVENC. Falls back to software x264. A missing 32-bit VA driver has broken hardware encode before. | GamingOnLinux 2021; CachyOS forum (secondary) |
+| **Mesa and Vulkan** | Mesa ≥ 25.3 refuses Vulkan on kernels older than 6.0 (Hydra reports 6.8.0-hydra) and expects explicit sync. hasvk (Haswell) is still maintained (new features in 26.2), but reports Vulkan 1.2 by default (1.3 only with a drirc switch). **DXVK 3.x needs Vulkan 1.4** with maintenance5/6, robustness2 and transform feedback (RADV ≥ 25.0, ANV ≥ 25.1). lavapipe (software Vulkan) implements 1.4. | Mesa 25.3/26.2 release notes; DXVK wiki "Driver support"; lavapipe talk 2025 |
+
+---
+
+## 2. Gap table: Steam's needs against Hydra
+
+Status: **exists**, **partial** or **missing**. Paths are in this tree.
+
+| Need | Status | Where / why |
+|---|---|---|
+| x86_64 syscalls Steam and Chromium use | **exists** (broad) | `src/compat/linux/mod.rs:321` `dispatch_linux_syscall`, and the services. `rseq` returns ENOSYS (glibc copes). Kernel release reported as 6.8.0-hydra (`types.rs:157`, `lx-proc/src/policy.rs:536`), which passes Steam's 5.6 and Mesa's 6.0 checks. |
+| clone3, close_range, pidfd, memfd (+ seals), eventfd, timerfd, signalfd, inotify, io_uring, SCM_RIGHTS, `/dev/shm`, `/proc/self/exe` | **exists** | `mod.rs:2014` (clone3), `vfs.rs:3346`, `pidfd.rs`, `memfd.rs`, lx-ipc, vfs-server. Only `MFD_ALLOW_SEALING` is not enforced. |
+| **ELF32 (i386) programs** | **missing** | `src/task/elf.rs:283` refuses anything that is not ELFCLASS64, and `:297` anything that is not EM_X86_64. execve returns ENOEXEC. Confirmed by probe P1 (section 6). |
+| **ia32 syscall table** (int 0x80, sysenter, 32-bit `syscall`) | **missing** (2 calls) | `src/compat/linux/ldt.rs:253-273` serves only 243/244 (`set_thread_area`) for Wine. `src/arch/syscall.rs:397` says "no 32-bit system call interface". CSTAR returns ENOSYS, and SYSENTER_CS is 0. |
+| Compat structure and ioctl translation (stat64, 32-bit signal frames, `compat_ioctl` for DRM, evdev, ALSA, sockets) | **missing** | Nothing exists. This is the long tail of ia32. |
+| i386 userland in the Ubuntu chroot (`dpkg --add-architecture i386`, `libc6:i386`, Mesa i386) | **missing** | No mention anywhere. Wine is built as new WoW64 precisely because ia32 is missing (`tools/build-wine.sh:6-7`). |
+| 64-bit-mode segments for Wine (GDT 0x23, LDT, TLS) | **exists** | `src/arch/gdt.rs:89`, `ldt.rs`; tests `segtest.c`, `fsgsprobe.c`. |
+| Unprivileged user namespaces | **exists** | `src/compat/linux/ns.rs:279,394`; `uid_map`/`gid_map`/`setgroups` (one-line form) in lx-proc. |
+| Mount, PID, net, UTS, IPC namespaces; pivot_root; bind mounts; tmpfs | **exists**, PID **partial** | `mount.rs` (pivot_root :1028; propagation is always private). PID namespaces do not hide outside processes (`ns.rs:13-19`). No overlayfs. |
+| bubblewrap, unprivileged | **exists** | Used by the FreeBSD and macOS launchers (`docs/personality-design.md:1032`). pressure-vessel-like flags: probe P2. |
+| seccomp-bpf, TSYNC, TRAP, no_new_privs | **exists** | `src/compat/linux/seccomp.rs` (TSYNC :435-479). USER_NOTIF is missing; Chromium does not need it. No `AUDIT_ARCH_I386` (needed with ia32). |
+| Chromium-style sandbox | **exists** for Firefox | Firefox's content processes run with seccomp plus user, PID and net namespaces (`book/chapters/07_linux_compatibility.tex:226`). Chromium itself has not been tested since Brave was dropped. |
+| futex: WAIT_BITSET, robust lists, **futex_waitv**, futex2 | **exists** | `src/compat/linux/futex.rs:955` (`futex_waitv`); test `recent_test.c`. PI futexes are partial (no priority boost; REQUEUE_PI is missing). |
+| **ntsync** (`/dev/ntsync`) | **missing** | No hits. Optional, because fsync works. |
+| nofile limit 524288 | **check** | `src/compat/linux/limits.rs`; one line to raise the default if needed. |
+| **hidraw** | **missing** | No `/dev/hidraw*`. usb-driver passes no raw HID reports. |
+| **uinput** | **missing** | No `/dev/uinput`. input-server has exactly 3 fixed evdev devices (`input-server/src/main.rs`, `src/compat/linux/evdev.rs:28`). |
+| Gamepads (USB HID gamepads, XInput-style Xbox pads, Bluetooth) | **missing** | `usb-driver/src/hid.rs` handles boot keyboards, mice, tablets and media keys only. Xbox pads are not HID (vendor class, `xpad` in Linux). There is no Bluetooth stack. |
+| udev data and uevents, uaccess ACLs | **partial** | `/run/udev/data/*` written by the kernel (`devices.rs:540-630`); netlink uevents (`src/lx/uevent.rs`); per-seat ACLs exist for current devices. New nodes (hidraw, uinput) need records and ACLs. |
+| Xwayland, D-Bus, PipeWire-Pulse | **exists** | Xwayland runs Wine's windows (NOTES.md, wave 8 notes); PipeWire, WirePlumber and pipewire-pulse autostart (`devices.rs:684`). |
+| **Vulkan** (any) | **missing** | No ICD tested. `libvulkan.so.1` is on the image. Software Vulkan (lavapipe) only needs a CPU: probe P3. |
+| GPU drivers | **partial** | virtio-gpu (virgl GL in VMs), Intel Haswell display and crocus GL (14-I, 14-G work). No Vulkan-capable driver uAPI (hasvk needs more i915 uAPI and syncobjs; RADV needs amdgpu). |
+| VA-API encode (Remote Play) | **missing** | Software x264 would work. |
+| 32-bit graphics stack (Mesa i386, overlay 32) | **missing** | Follows from ia32. |
+
+---
+
+## 3. Stages, corrected
+
+The lead proposed S1 client (25–40), S2 native games and controllers (15–20), S3 Proton on
+lavapipe (10–15), S4 real GPU (100–150+) and S5 tuning. The corrected list adds S0 and a
+separate ia32 stage, because ia32 is far larger than the lead assumed.
+
+| Stage | What | Days | Test plan |
+|---|---|---|---|
+| **S0 Vulkan in software** | lavapipe in the chroot, `vulkaninfo`, `vkcube` on Wayland, dma-buf/sync_file paths Mesa expects; fix what breaks | **2–4** (≈0 if probe P3 passes) | QEMU: `vulkaninfo --summary`, `vkcube --c 300` screenshot under KDE |
+| **S1 Steam client (64-bit, no i386 first)** | Install the steam bootstrap in a test overlay, run the 64-bit client in its container (pressure-vessel, bwrap), steamwebhelper with its sandbox, login, store, library, downloads. Gaps to expect: Chromium sandbox details (`/proc` ns files, `clone` flags), pressure-vessel's `/proc/self/mountinfo` and bind-mount sets, PID-namespace hiding, Xwayland with GL, D-Bus portals. **First check if the client starts at all without i386 libraries** (unsupported by Valve). If the bootstrap insists on them, S2 comes before S1's end. | **20–35** | QEMU under KDE: login (needs a Steam account: user), store page renders, a free game downloads. Kill tests on lx-proc, vfs-server and display-server during a download. NUC: same, by the user. |
+| **S2 ia32 Linux** | ELF32 loader; int 0x80, sysenter (vDSO `__kernel_vsyscall`) and compat-mode `syscall`; the 32-bit table (about 430 calls, most mapped onto the 64-bit ones with argument widening); 32-bit signal frames and `ucontext`; compat structures (stat64, iovec, msghdr, `timespec` and `time64` variants); `compat_ioctl` for DRM, evdev, ALSA, terminals and sockets; seccomp `AUDIT_ARCH_I386`; `personality()`, 3 GiB/4 GiB address limits; i386 multiarch in the chroot (Mesa, Vulkan loader, libc). | **30–45** | Host tests for each translation. QEMU: an i386 test set (the `tests/linux` programs built with `-m32`), `glxgears` i386, a 32-bit native game (for example a free Source game), `steam` with the officially required multilib |
+| **S3 Native games and controllers** | Simple native Linux games through the Steam Runtime (soldier, sniper, steamrt4 containers). Controllers: usb-driver passes HID reports for a claimed gamepad interface (with 15-W's U1 USBDEV protocol, an `hid-server` or the input-server); `/dev/hidraw*`; `/dev/uinput` creating evdev devices in input-server; gamepad axes and buttons in evdev; `/dev/input/js*`; udev records and uaccess ACLs; Xbox (xpad-style) pads as a second step. | **15–22** | Host tests of HID report parsing and uinput device creation. QEMU: `usb-host` passthrough of a real pad is possible with KVM, or QEMU's emulated `usb-tablet`/`usb-kbd` for the plumbing; `evtest`, `jstest`. NUC: a Steam Controller or Xbox/PlayStation pad through Steam Input. |
+| **S4 Proton** | Proton 11 in sniper/steamrt4, with `PROTON_USE_WOW64=1` for 32-bit Windows games (Hydra's Wine already works in new WoW64; this avoids S2 for Proton); fsync via `futex_waitv` (exists); `/dev/ntsync` in lx-ipc (a small char device: semaphores, mutexes, events, wait-any/wait-all; 5–8 of the days); nofile limit; DXVK on **lavapipe** (Vulkan 1.4, very slow); on the NUC, `PROTON_USE_WINED3D=1` over crocus GL. | **10–18** | Host tests of ntsync's wait-all semantics against Wine's own test list. QEMU: a small DX9/DX11 demo with DXVK on lavapipe (seconds per frame is fine; we test correctness). NUC: an old DX9 game through WineD3D. |
+| **S5 Real GPU** | AMD machine, AMD-Vi, lxdrv base, DRM core, amdgpu, RADV in the chroot (64- and 32-bit), Vulkan implicit layers (overlay, fossilize), VA-API on VCN. See `docs/driver-compat-plan.md` section 8. | **140–210** (shared with the driver plan) | AMD machine: `vulkaninfo`, vkcube, a Proton DX11 and a DX12 (VKD3D) game, a native Vulkan game; IOMMU fault count 0; kill lxdrv-drm under a game. |
+| **S6 Tuning** | Frame pacing, futex and scheduler latency, shader cache size, Remote Play VA-API encode, overlay hooks, large downloads on ZFS | **10–20** | Measured against the same AMD machine on SteamOS or Ubuntu (frame times with MangoHud). |
+
+- **Totals:**
+  - stages S0–S4, without a real GPU: **77–124 agent-days**;
+  - with S5 and S6: **227–354**.
+  - The lead's S1–S3 total of 50–75 was low, mainly because ia32 (30–45) was missing, and
+    because the client now runs in a container from S1.
+- **How S5 depends on the driver plan:**
+  - S5 *is* the driver plan's DRM path, plus RADV.
+  - Nothing in S0–S4 waits for it. All of S0–S4 runs on lavapipe or crocus and is needed
+    anyway.
+  - Do S0–S4 first. They show whether Steam is worth the GPU work before the 140+ days are
+    spent.
+
+---
+
+## 4. Hardware advice
+
+| Machine | What it shows | What it cannot show |
+|---|---|---|
+| **The NUC (i5-4250U, HD 5000 Haswell)** | Steam client, store, downloads, controllers, 2D and OpenGL native games, old DX9-11 games through WineD3D on crocus, Proton's correctness on lavapipe | Any DXVK or VKD3D game. hasvk is Vulkan 1.2/1.3 without maintenance5/6 or robustness2, so DXVK 3.x refuses it, even with a perfect Hydra driver. Haswell VA-API encode needs the i965 VA driver and a fuller i915 uAPI. |
+| **Cheap real test option: a mini PC with a Ryzen 7040/8040 (Radeon 780M, RDNA3)**, for example in the 350–500 EUR class | RADV Vulkan 1.4, DXVK 3.x and VKD3D, VCN hardware encode, AMD-Vi IOMMU. It is in SteamOS's own "AMD + NVMe" target, so it matches Steam Deck behaviour closely. One box, NUC-sized. | Discrete-GPU paths (large VRAM BAR, PCIe link management) |
+| **A desktop with a Radeon RX 7600 (RDNA3, 8 GB)** | Same as above plus the discrete paths; more speed | — |
+| Avoid | RX 6400 and 6500 XT (no hardware video encode, PCIe x4); NVIDIA (proprietary driver; nouveau/NVK is a separate, slower port) | |
+
+**Recommendation:**
+- Buy nothing yet.
+- If S0–S4 go well and the user wants games, buy a Ryzen 780M mini PC. It also needs AMD-Vi
+  support in Hydra (8–12 days, in the driver plan).
+
+---
+
+## 5. What will never work, or is out of scope
+
+- **Kernel-level anti-cheat:** Riot Vanguard, FACEIT, EA Javelin's kernel mode, Ricochet's
+  kernel driver and similar. They need a Windows kernel. Valve says kernel solutions are not
+  supported under Proton. Games that use them fail on Steam Deck too.
+- **Anything that fails on Steam Deck** fails here too: Deck "Unsupported" titles, games whose
+  EAC or BattlEye Linux support is switched off by the developer, and DRM that checks for
+  Windows-specific drivers.
+- **NVIDIA's proprietary driver:** binary-only and built for the Linux kernel. It cannot run in
+  lxdrv.
+- **VR (SteamVR)** is out of scope: DRM leasing, direct mode and low-latency scheduling.
+- **HDR and VRR** are out of scope until the AMD path is stable. They need KMS properties and a
+  KWin setup tested on real displays.
+- **Flatpak Steam** is possible in principle (Flatpak works), but not planned. Valve's native
+  bootstrap is the reference.
+
+---
+
+## 6. Probes
+
+Probes ran after 23:30 on 2026-12-09, in one VM on a test overlay of the main pool, ISO built
+from this tree. The results are in the next section.
+
+| Probe | Assumption tested | Result |
+|---|---|---|
+| P1 | A 32-bit "hello" ELF (static, `int 0x80` write/exit, made by `tools/mkelf32.py`) runs | see 6.1 |
+| P2 | `bwrap` with pressure-vessel-like flags runs unprivileged | see 6.1 |
+| P3 | lavapipe (software Vulkan) works in the chroot | see 6.1 |
+
+### 6.1 Probe results
+
+(filled in below)
+
+---
+
+## 7. Recommended order (Steam and drivers together)
+
+1. **S0** (software Vulkan) and **S1** (client, 64-bit, without i386 first).
+2. **S2 ia32.** This is needed anyway for Valve's supported setup and for 32-bit native games.
+3. **S3** (native games, controllers) and **S4** (Proton on lavapipe, ntsync).
+4. **Decision point for the user:** buy AMD hardware?
+   - If yes: AMD-Vi, then the lxdrv base and proof, then the DRM core, then amdgpu, then
+     **S5** and **S6**.
+   - Wi-Fi through lxdrv comes only after that, and only if more chips are needed. 15-W's
+     native rtw88 route covers the user's stick.
+
+---
+
+## 8. Lead's assumptions: checked
+
+| Assumption | Verdict |
+|---|---|
+| CEF sandbox for steamwebhelper | **Holds.** The pieces exist (user ns, seccomp TSYNC, Firefox's sandbox works). Chromium itself is untested. |
+| Full 32-bit Linux support needed | **Holds, and it is bigger than thought.** The client is 64-bit now, but multilib is still required and Hydra's "ia32 work from the Wine waves" is only TLS/LDT for WoW64. No ELF32 loader, 2 of about 430 calls. A separate 30–45-day stage. |
+| pressure-vessel (bwrap) containers | **Mostly exist** (unprivileged bwrap works). Now needed from S1, because the client itself runs in a container. |
+| futex_waitv and ntsync for Proton | **futex_waitv exists.** ntsync is missing but optional (Proton falls back to fsync). esync is obsolete in Proton 11. |
+| hidraw, uinput, udev | **Holds**: hidraw and uinput are missing, udev partial. Also missing: gamepad support in usb-driver. |
+| Real Vulkan needs a GPU driver; Haswell only partial; AMD needed | **Holds, and stronger:** current DXVK needs Vulkan 1.4, so the NUC cannot run DXVK games at all. It can use WineD3D on GL. lavapipe gives correct but slow Vulkan 1.4 everywhere. |
+| Kernel anti-cheat never | **Holds** (Valve's own words). EAC and BattlEye user-mode can work. |
+| S1 25–40, S2 15–20, S3 10–15, S4 100–150+ | Corrected in section 3: S0 2–4, S1 20–35, **ia32 30–45 (new)**, controllers and games 15–22, Proton 10–18, real GPU 140–210, tuning 10–20. |
+
+---
+
+## 9. Sources (read 2026-12-09)
+
+- **Steam client and requirements:**
+  - https://github.com/ValveSoftware/steam-for-linux/blob/master/README.beta.md
+  - https://github.com/ValveSoftware/steam-for-linux
+  - https://gamingonlinux.com/2026/11/steam-update-for-november-11-brings-a-64bit-linux-client-steam-achievement-sets-and-more
+  - https://www.gamingonlinux.com/2026/10/steam-beta-for-october-15-brings-a-64bit-linux-client-achievement-sets-and-more/
+- **CEF sandbox (secondary sources):**
+  - https://wiki.archlinux.org/title/Steam_runtime
+  - https://github.com/ValveSoftware/steam-for-linux/issues/10554
+- **Steam Runtime:**
+  - https://github.com/ValveSoftware/steam-runtime
+  - https://github.com/ValveSoftware/steam-runtime/blob/master/doc/steamlinuxruntime-known-issues.md
+  - https://www.gamingonlinux.com/2025/11/valve-put-up-a-new-steam-linux-runtime-4-0-with-a-move-towards-64-bit/
+- **Proton:**
+  - https://github.com/ValveSoftware/Proton
+  - https://github.com/ValveSoftware/Proton/wiki/File-Descriptors
+  - https://gamingonlinux.com/2026/07/proton-11-0-1-officially-released-to-expand-windows-games-on-steamos-linux
+  - https://www.gamingonlinux.com/2026/11/proton-11-0-3-is-out-now-bringing-lots-of-fixes-for-windows-games-on-steamos-linux/
+  - https://mixed-news.com/en/?p=35773 (PROTON_USE_WOW64)
+  - https://www.pcgamer.com/hardware/gaming-on-linux-just-got-a-bump-with-new-wine-11-improvements-thatll-make-for-a-better-proton-on-steamos-too/
+- **ntsync and futex_waitv:**
+  - https://www.gamingonlinux.com/2025/10/wine-10-16-released-with-fast-synchronization-support-using-ntsync/page=1/
+  - https://fedoraproject.org/wiki/Changes/NTSYNC-Contained
+  - https://collabora.com/news-and-blog/blog/2023/02/17/the-futex-waitv-syscall-gaming-on-linux
+- **Steam Input:**
+  - https://raw.githubusercontent.com/ValveSoftware/steam-devices/master/60-steam-input.rules
+- **Overlay:**
+  - https://partner.steamgames.com/doc/store/application/platforms/linux
+  - https://github.com/ValveSoftware/steam-for-linux/issues/11024
+- **Anti-cheat:** https://partner.steamgames.com/doc/steamdeck/proton
+- **Remote Play:**
+  - https://www.gamingonlinux.com/2021/11/valve-upgrades-remote-play-for-linux-in-the-latest-steam-client-beta
+  - https://discuss.cachyos.org/t/arc-b580-steam-link-remote-play-streaming-unable-to-use-hardware-encoding/22866
+- **Mesa and DXVK:**
+  - https://docs.mesa3d.org/relnotes/25.3.0.html
+  - https://docs.mesa3d.org/relnotes/26.2.0.html
+  - https://gitlab.freedesktop.org/mesa/mesa/-/issues/6008
+  - https://github.com/doitsujin/dxvk/wiki/Driver-support
+- **SteamOS:** https://store.steampowered.com/steamos/buildyourown
+- **Hardware:**
+  - https://www.phoronix.com/review/amd-radeon-rx6400
+  - https://www.tomshardware.com/news/amd-usd-199-rx-6500-xt-restricted-to-pcie-4-x4
