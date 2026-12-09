@@ -64,7 +64,9 @@ impl Geometry {
         if g.block_size == 0 || g.block_size % 4096 != 0 {
             return Err(EINVAL);
         }
-        if g.frame_size < TPACKET2_HDRLEN + reserve || g.frame_size % 16 != 0 {
+        // (room for the header and at least one byte of a frame at its raw-socket offset:
+        // `tp_mac` is 66 + reserve; wave15 GE review)
+        if g.frame_size < offsets(reserve, false).0 + 1 || g.frame_size % 16 != 0 {
             return Err(EINVAL);
         }
         let per = g.block_size / g.frame_size;

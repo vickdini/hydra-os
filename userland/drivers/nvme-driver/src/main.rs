@@ -140,6 +140,8 @@ struct Ctrl {
     strays: u32,
     /// Controller resets after a failure.
     resets: u32,
+    /// The controller reads all ones (surprise removal or a dead device): no more resets.
+    gone: bool,
     /// Pass-through refusals by the controller logged so far.
     refused_logged: u32,
     io_ready: bool,
@@ -160,12 +162,17 @@ impl Ctrl {
         unsafe { self.mem.add(off) }
     }
 
-    /// Waits until `CSTS.RDY` equals `want` (up to CAP.TO).
-    fn wait_ready(&self, want: bool) -> bool {
+    /// Waits until `CSTS.RDY` equals `want` (up to CAP.TO). All ones is a device that is
+    /// gone: no waiting for it (wave15 GE review).
+    fn wait_ready(&mut self, want: bool) -> bool {
         let d = Deadline::after_ms(self.to.clamp(1, 120) * 500);
         loop {
             let csts = self.read32(REG_CSTS);
-            if csts != 0xFFFF_FFFF && (csts & CSTS_RDY != 0) == want {
+            if csts == 0xFFFF_FFFF {
+                self.gone = true;
+                return false;
+            }
+            if (csts & CSTS_RDY != 0) == want {
                 return true;
             }
             if d.expired() {
@@ -259,10 +266,15 @@ impl Ctrl {
                 if self.strays <= 4 {
                     println!("[nvme-driver] stray completion (command {} queue {}, waiting for {} on {}): skipped", e.cid, e.sq_id, cid, io as u8);
                 }
+                // (a controller posting strays without end must not keep this loop going)
+                if d.expired() {
+                    return Err(Fail::NoAnswer("command timed out (stray completions only)"));
+                }
                 continue;
             }
             let csts = self.read32(REG_CSTS);
             if csts == 0xFFFF_FFFF {
+                self.gone = true;
                 return Err(Fail::NoAnswer("the controller is gone"));
             }
             if csts & CSTS_CFS != 0 {
@@ -309,7 +321,15 @@ impl Ctrl {
     }
 
     /// An admin command reading `len` bytes (at most 64 KiB) into the bounce buffer.
+    /// The buffer is cleared first: what the controller does not write must not be an
+    /// earlier command's data (a Get Features answer is copied out whole).
     fn admin(&mut self, c: &AdminCmd, len: usize) -> Result<Cqe, Fail> {
+        let len = len.min(BUF_LEN);
+        if len > 0 {
+            // SAFETY: the bounce buffer is BUF_LEN bytes at BUF_OFF of this driver's DMA memory
+            unsafe { core::ptr::write_bytes(self.at(BUF_OFF), 0, len) };
+            fence(Ordering::SeqCst);
+        }
         let (p1, p2) = if len > 0 { self.buf_prps(0, len) } else { (0, 0) };
         self.run(false, c.opcode, c.nsid, p1, p2, [c.cdw10, c.cdw11, c.cdw12, c.cdw13, c.cdw14, c.cdw15], ADMIN_TIMEOUT_MS)
     }
@@ -343,7 +363,10 @@ impl Ctrl {
     /// Resets the controller after a command got no answer, and makes the queues again.
     fn recover(&mut self) {
         self.resets += 1;
-        if self.resets > 20 {
+        if self.resets > 20 || self.gone {
+            if self.gone && self.resets == 1 {
+                println!("[nvme-driver] the controller reads all ones (removed or dead): no reset");
+            }
             return;
         }
         println!("[nvme-driver] resetting the controller (reset {})", self.resets);
@@ -581,6 +604,7 @@ fn main(args: &[&str]) {
         ns: Vec::new(),
         strays: 0,
         resets: 0,
+        gone: false,
         refused_logged: 0,
         io_ready: false,
     };

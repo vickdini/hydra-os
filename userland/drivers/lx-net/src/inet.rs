@@ -603,7 +603,8 @@ pub fn socket(cx: &Cx) -> i64 {
     // other tools) make one only for the interface ioctls; it sends and receives nothing here
     // (EOPNOTSUPP). Such a socket is `raw` without an ICMP handle.
     let ipraw = ty == SOCK_RAW && proto == 255 && domain == AF_INET;
-    if ipraw && !cx.has_cap(CAP_NET_RAW) {
+    // (root of the first user namespace, as for packet sockets)
+    if ipraw && (!cx.has_cap(CAP_NET_RAW) || cx.c.user_ns != 0) {
         return EPERM;
     }
     let (stream, icmp) = match ty {

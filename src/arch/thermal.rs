@@ -11,7 +11,11 @@
 //!
 //! Nothing is read unless the CPU is an Intel one with the digital thermal sensor
 //! (CPUID.06H:EAX[0]; the package sensor: EAX[6]) and no hypervisor is present
-//! (CPUID.1:ECX[31]): a guest's MSRs mean nothing, and reading them may fault.
+//! (CPUID.1:ECX[31]): a guest's MSRs mean nothing, and reading them may fault. All of that
+//! is decided once at boot ([`probe`], on the first CPU), never in the tick. TjMax's MSR is
+//! not architectural: it is read only on the models Linux's coretemp reads it on (family 6,
+//! Nehalem and later, not the old Atoms); elsewhere TjMax is taken as 100 C. (The kernel has
+//! no fault-safe `rdmsr`, so a #GP must not be possible: the gate is by model.)
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
@@ -44,37 +48,59 @@ static TARGET: AtomicU64 = AtomicU64::new(0);
 /// The boot log line was written.
 static TOLD: AtomicBool = AtomicBool::new(false);
 
-/// The first CPU's ticks before the decision.
-static BSP_TICKS: AtomicU32 = AtomicU32::new(0);
-
 /// Ticks between samples (100 Hz).
 const PERIOD: u32 = 100;
 
-/// Decides once whether the sensors may be read (the first CPU, at its first tick).
+/// TjMax when its MSR is not read (Linux's coretemp default).
+const TJMAX_DEFAULT: u64 = 100;
+
+/// Whether `MSR_TEMPERATURE_TARGET` exists on this model (pure: the CPUID family and the
+/// display model): Linux's coretemp reads it on family 6 models above 0x0E except the
+/// first Atom (0x1C); the other old Atoms (0x26, 0x27, 0x35, 0x36) are left out too, as
+/// their TjMax comes from a table there. Other families: never.
+pub fn has_target_msr(family: u32, model: u32) -> bool {
+    family == 6 && model > 0x0E && !matches!(model, 0x1C | 0x26 | 0x27 | 0x35 | 0x36)
+}
+
+/// The CPUID family and display model (extended fields folded in).
 #[cfg(target_os = "uefi")]
-fn decide() -> u8 {
-    let (intel, guest, leaf6, max) = {
-        let l0 = core::arch::x86_64::__cpuid(0);
-        let max = l0.eax;
-        let intel = l0.ebx == 0x756E_6547 && l0.edx == 0x4965_6E69 && l0.ecx == 0x6C65_746E;
-        let guest = core::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
-        let leaf6 = if max >= 6 { core::arch::x86_64::__cpuid(6).eax } else { 0 };
-        (intel, guest, leaf6, max)
-    };
-    let _ = max;
+fn family_model() -> (u32, u32) {
+    let a = core::arch::x86_64::__cpuid(1).eax;
+    let base = (a >> 8) & 0xF;
+    let family = if base == 0xF { base + ((a >> 20) & 0xFF) } else { base };
+    let model = if base == 6 || base == 0xF { ((a >> 4) & 0xF) | ((a >> 12) & 0xF0) } else { (a >> 4) & 0xF };
+    (family, model)
+}
+
+/// Decides once, at boot on the first CPU, whether the sensors may be read, and reads TjMax.
+#[cfg(target_os = "uefi")]
+pub fn probe() {
+    let l0 = core::arch::x86_64::__cpuid(0);
+    let intel = l0.ebx == 0x756E_6547 && l0.edx == 0x4965_6E69 && l0.ecx == 0x6C65_746E;
+    let guest = core::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
+    let leaf6 = if l0.eax >= 6 { core::arch::x86_64::__cpuid(6).eax } else { 0 };
     if !intel || guest || leaf6 & 1 == 0 {
-        return 1;
+        STATE.store(1, Ordering::Relaxed);
+        crate::kprintln!("[thermal] no CPU temperature sensors to read (not an Intel CPU with one, or under a hypervisor)");
+        return;
     }
-    if leaf6 & (1 << 6) != 0 {
-        3
+    let (family, model) = family_model();
+    let target = if has_target_msr(family, model) {
+        // SAFETY: an Intel CPU of a model that has MSR_TEMPERATURE_TARGET (see has_target_msr)
+        (unsafe { rdmsr(MSR_TEMPERATURE_TARGET) }) & 0xFFFF_FFFF
     } else {
-        2
-    }
+        TJMAX_DEFAULT << 16
+    };
+    // A zero TjMax field is no answer either
+    let target = if (target >> 16) & 0xFF == 0 { (target & !0xFF_0000) | TJMAX_DEFAULT << 16 } else { target };
+    TARGET.store(target | SAMPLED, Ordering::Relaxed);
+    STATE.store(if leaf6 & (1 << 6) != 0 { 3 } else { 2 }, Ordering::Relaxed);
+    crate::kprintln!("[thermal] CPU temperature sensors (family {:#x} model {:#x}): TjMax {} C{}", family, model, (target >> 16) & 0xFF, if leaf6 & (1 << 6) != 0 { ", package sensor" } else { "" });
 }
 
 #[cfg(not(target_os = "uefi"))]
-fn decide() -> u8 {
-    1
+pub fn probe() {
+    STATE.store(1, Ordering::Relaxed);
 }
 
 /// This CPU's core number (its APIC ID without the thread bits).
@@ -106,30 +132,14 @@ unsafe fn rdmsr(msr: u32) -> u64 {
 /// may be read).
 #[cfg(target_os = "uefi")]
 pub fn on_tick(bsp: bool) {
-    let mut st = STATE.load(Ordering::Relaxed);
-    if st == 1 {
+    // (0 until probe() ran at boot, 1 without sensors: nothing at all is read then)
+    let st = STATE.load(Ordering::Relaxed);
+    if st < 2 {
         return;
     }
     // (the first CPU's tick is the PIT's, which runs from the start of the boot, before the
     // per-CPU block is set up: its index is not read from it)
     let cpu = if bsp { 0 } else { crate::arch::percpu::cpu() };
-    if st == 0 {
-        // The first CPU decides, once the boot is well under way (5 s)
-        if !bsp || BSP_TICKS.fetch_add(1, Ordering::Relaxed) < 500 {
-            return;
-        }
-        st = decide();
-        STATE.store(st, Ordering::Relaxed);
-        if st == 1 {
-            if !TOLD.swap(true, Ordering::Relaxed) {
-                crate::kprintln!("[thermal] no CPU temperature sensors to read (not an Intel CPU with one, or under a hypervisor)");
-            }
-            return;
-        }
-        // SAFETY: the CPU has the digital thermal sensor (CPUID.06H), so these MSRs exist
-        let target = unsafe { rdmsr(MSR_TEMPERATURE_TARGET) } & 0xFFFF_FFFF;
-        TARGET.store(target | SAMPLED, Ordering::Relaxed);
-    }
     let w = WAIT[cpu].load(Ordering::Relaxed);
     if w > 0 {
         WAIT[cpu].store(w - 1, Ordering::Relaxed);
@@ -139,7 +149,8 @@ pub fn on_tick(bsp: bool) {
     if CORE_ID[cpu].load(Ordering::Relaxed) == u32::MAX {
         CORE_ID[cpu].store(core_number() & 0xFF, Ordering::Relaxed);
     }
-    // SAFETY: as above (every core of the CPU has them)
+    // SAFETY: probe() found the digital thermal sensor (CPUID.06H:EAX[0], an Intel CPU, no
+    // hypervisor): IA32_THERM_STATUS is architectural then, on every core
     let v = unsafe { rdmsr(IA32_THERM_STATUS) } & 0xFFFF_FFFF;
     CORE[cpu].store(v | SAMPLED, Ordering::Relaxed);
     if cpu == 0 && st == 3 {
@@ -148,7 +159,7 @@ pub fn on_tick(bsp: bool) {
         PACKAGE.store(p | SAMPLED, Ordering::Relaxed);
         if !TOLD.swap(true, Ordering::Relaxed) {
             let tj = (TARGET.load(Ordering::Relaxed) >> 16) & 0xFF;
-            crate::kprintln!("[thermal] CPU temperature sensors: TjMax {} C, package {} C", tj, tj.saturating_sub((p >> 16) & 0x7F));
+            crate::kprintln!("[thermal] package {} C", tj.saturating_sub((p >> 16) & 0x7F));
         }
     }
 }

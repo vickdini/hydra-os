@@ -190,6 +190,10 @@ fn ring_requests() {
     assert_eq!(Geometry::parse(&req(4096, 1, 2040, 2), 0), Err(-22));
     assert_eq!(Geometry::parse(&req(4096, 1, 48, 85), 0), Err(-22));
     assert_eq!(Geometry::parse(&req(4096, 1, 64, 64), 16), Err(-22));
+    // wave15 GE review: a frame must hold one byte at the raw tp_mac (66 + reserve)
+    assert_eq!(Geometry::parse(&req(4096, 1, 64, 64), 0), Err(-22));
+    assert!(Geometry::parse(&req(4096, 1, 80, 51), 0).unwrap().is_some());
+    assert_eq!(Geometry::parse(&req(4096, 1, 80, 51), 14), Err(-22));
     // Too much memory: ENOMEM (libpcap asks again with fewer blocks)
     assert_eq!(Geometry::parse(&req(1 << 20, 65, 2048, 65 * 512), 0), Err(-12));
     assert_eq!(Geometry::parse(&req(4096, 1, 2048, 2)[..12], 0), Err(-22));

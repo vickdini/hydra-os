@@ -549,7 +549,7 @@ fn gather(cx: &Cx, iov: u64, n: u64) -> Result<Vec<u8>, i64> {
     let mut out = Vec::new();
     for c in raw.chunks_exact(16) {
         let (base, len) = (Cx::u64_at(c, 0), Cx::u64_at(c, 8) as usize);
-        if out.len() + len > 65536 {
+        if len > 65536 - out.len() {
             return Err(EMSGSIZE);
         }
         if len > 0 {

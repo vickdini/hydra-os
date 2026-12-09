@@ -261,6 +261,7 @@ pub fn boot() -> ! {
     // The boot processor's per-CPU data, and the kernel lock it holds while in the kernel
     arch::boottime::mark("banner");
     arch::percpu::init_this_cpu(0);
+    arch::thermal::probe(); // wave15 GE: the CPU temperature sensors, decided once (never in the tick)
     arch::smp::bkl_enter();
 
     console::clear_screen();

@@ -1953,7 +1953,7 @@ fn block_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::b
     for (d, _) in facts {
         nodes.push(d.name.clone());
         for p in &d.parts {
-            nodes.push(alloc::format!("{}{}", d.name, p.number));
+            nodes.push(crate::fs::blockdev::part_name(&d.name, p.number as u32)); // wave15 GE: nvme0n1p1, not nvme0n11
         }
     }
     let minors: Vec<String> = facts.iter().enumerate().filter(|(_, (d, _))| d.nvme.is_none()).flat_map(|(i, (d, _))| {
