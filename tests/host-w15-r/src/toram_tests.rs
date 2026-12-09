@@ -217,8 +217,9 @@ fn installer_set_fits() {
 
 #[test]
 fn list_file_and_texts() {
-    let l = parse_list(b"# extra files\n/usr/bin/foo\n  /usr/lib/bar  # its library\nrelative/path\n\n/x\r\n");
-    assert_eq!(l, vec!["/usr/bin/foo", "/usr/lib/bar", "/x"]);
+    // (a `#` starts a comment only at the start of a line: inside a path it is part of it)
+    let l = parse_list(b"# extra files\n/usr/bin/foo\n  /usr/lib/bar  \nrelative/path\n\n/x\r\n/a/b#c\n  # /comment\n");
+    assert_eq!(l, vec!["/usr/bin/foo", "/usr/lib/bar", "/x", "/a/b#c"]);
     assert_eq!(size_text(1_908_414), "7.8 GB");
     assert_eq!(size_text(200), "0 MB");
     assert_eq!(size_text(100_000), "409 MB");
@@ -635,12 +636,12 @@ fn writes_past_the_budget_fail_with_enospc() {
     let used = s.dmu.spa.allocated_blocks;
     let ram = Ram::new();
     let mut disk = ram.disk(true);
-    disk.set_limit(used + 400);
+    disk.set_limit(used + 1600);
     run(&mut s, Mode::Full, disk, &[], OK_FITS, &mut Log::default()).unwrap();
     let d = dirs(&mut s, "/tmp");
     let ino = s.create(d, b"big", 0o644, 0, 0).unwrap();
     let mut res = Ok(0);
-    for i in 0..400u64 {
+    for i in 0..1600u64 {
         res = s.write(ino, i * 4096, &[7u8; 4096], None);
         if res.is_err() {
             break;
@@ -650,7 +651,7 @@ fn writes_past_the_budget_fail_with_enospc() {
     // The pool still commits what was written before, within the budget
     s.sync().unwrap();
     let disk = s.dmu.spa.vdev.mem_disk().unwrap();
-    assert!(disk.slots_used() <= used + 400);
+    assert!(disk.slots_used() <= used + 1600);
     // Deleting makes room again
     s.unlink(d, b"big").unwrap();
     for _ in 0..3 {
@@ -661,24 +662,91 @@ fn writes_past_the_budget_fail_with_enospc() {
 }
 
 #[test]
+fn metadata_changes_stop_at_the_budget_and_every_commit_fits() {
+    let _g = lock();
+    // (review: create, mkdir, symlink, rename, setattr and xattrs dirty blocks too; a mkdir
+    // loop near the margin must end in ENOSPC, never in a commit out of slots)
+    use crate::zfs::zpl::{ram_fits, RAM_META_RESERVE, RAM_WRITE_RESERVE};
+    assert!(ram_fits(100, 10, RAM_META_RESERVE, 1000));
+    assert!(!ram_fits(750, 10, RAM_META_RESERVE, 1000));
+    assert!(!ram_fits(u64::MAX, 1, 0, 10), "no wrap");
+    assert!(RAM_WRITE_RESERVE > RAM_META_RESERVE);
+    let (_stick, mut s) = stick_with_files();
+    let used = s.dmu.spa.allocated_blocks;
+    let ram = Ram::new();
+    let mut disk = ram.disk(true);
+    disk.set_limit(used + 1400);
+    run(&mut s, Mode::Full, disk, &[], OK_FITS, &mut Log::default()).unwrap();
+    let d = dirs(&mut s, "/tmp");
+    // A write stops first (it leaves the metadata reserve)...
+    let f = s.create(d, b"f", 0o644, 0, 0).unwrap();
+    assert_eq!(s.write(f, 0, &vec![1u8; 4096 * 600], None), Err(crate::zfs::fsproto::ENOSPC));
+    // ...then metadata changes, committed now and then as the server does
+    let mut stopped = false;
+    for i in 0..20_000u32 {
+        let name = format!("d{}", i);
+        match s.mkdir(d, name.as_bytes(), 0o755, 0, 0) {
+            Err(e) if e == crate::zfs::fsproto::ENOSPC => {
+                stopped = true;
+                break;
+            }
+            r => {
+                r.unwrap();
+            }
+        }
+        if i % 64 == 63 {
+            s.sync().expect("a commit within the budget");
+        }
+    }
+    assert!(stopped, "mkdir stops at the budget");
+    let more = s.symlink(d, b"l", b"/x", 0, 0);
+    assert_eq!(more, Err(crate::zfs::fsproto::ENOSPC));
+    s.sync().expect("the last commit fits");
+    // Deletes still work (they may use the last reserve), and make room again
+    s.rmdir(d, b"d0").unwrap();
+    s.unlink(d, b"f").unwrap();
+    for _ in 0..3 {
+        s.sync().unwrap();
+    }
+    s.mkdir(d, b"again", 0o755, 0, 0).unwrap();
+    s.sync().unwrap();
+    let disk = s.dmu.spa.vdev.mem_disk().unwrap();
+    assert!(disk.slots_used() <= used + 1400);
+}
+
+#[test]
 fn a_pulled_stick_fails_at_once_afterwards() {
     let _g = lock();
-    // The stick below is shorter than the disk: a read past its end fails as a pulled one
     let stick = Stick::new();
     let ram = Ram::new();
     let mut d = ram.disk(false);
+    // A stick shorter than the disk: a read past its end fails, but the stick answers, so
+    // that is the read's own error and nothing is latched (review)
     d.set_lower(Some(Box::new(unsafe { Vdev::ram_at(stick.0, BLOCKS / 2) })));
     let mut b = vec![0u8; 4096];
     d.read(10, &mut b).unwrap();
-    assert!(!d.lower_failed());
     assert!(d.read(BLOCKS / 2 + 5, &mut b).is_err());
+    assert!(!d.lower_failed(), "a past-end read is no pulled stick");
+    d.read(10, &mut b).unwrap();
+    // A stick that answers nothing (pulled): latched
+    d.set_lower(Some(Box::new(unsafe { Vdev::ram_at(stick.0, 0) })));
+    assert!(d.read(10, &mut b).is_err());
     assert!(d.lower_failed());
-    // From now on the stick is not tried again: even a block it has fails at once
+    // From now on the stick is not tried again: every read fails at once...
+    d.set_lower(Some(Box::new(unsafe { Vdev::ram_at(stick.0, BLOCKS) })));
     assert_eq!(d.read(10, &mut b), Err(LOWER_GONE));
     // ...but blocks in RAM still read
     d.write(11, &[5u8; 4096]).unwrap();
     d.read(11, &mut b).unwrap();
     assert!(b.iter().all(|&x| x == 5));
+    // ...until a recheck finds the stick back (every LOWER_RECHECK refused reads)
+    let mut refused = 1;
+    while d.read(10, &mut b) == Err(LOWER_GONE) {
+        refused += 1;
+        assert!(refused <= LOWER_RECHECK, "the stick is asked again");
+    }
+    assert!(!d.lower_failed());
+    assert_eq!(refused, LOWER_RECHECK - 1, "the LOWER_RECHECKth read asks the stick again");
 }
 
 #[test]

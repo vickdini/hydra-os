@@ -567,6 +567,16 @@ impl Dmu {
         self.dirty_data.len()
     }
 
+    /// wave15 GR: an upper bound on the blocks the open transaction group's commit
+    /// allocates: its dirty data blocks with their indirect blocks (one per 32), a block of
+    /// the dnode array and up to four levels of indirect blocks per changed object, and a
+    /// fixed share for the dnode array's own tree and the space map.
+    pub fn commit_need(&self) -> u64 {
+        let data = self.dirty_data.len() as u64;
+        let objs = (self.dirty_dnodes.len() + self.truncated.len() + self.freed_trees.len()) as u64;
+        data + data / 32 + 5 * objs + 64
+    }
+
     // wave8 GB begin
     /// Whether object `obj`'s dnode was changed in the open transaction group (the intent
     /// log's compaction asks this of objects it may drop requests of).

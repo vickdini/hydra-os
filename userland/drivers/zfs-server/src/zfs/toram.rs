@@ -217,14 +217,15 @@ pub const LINUX_ROOT: &str = "/ubuntu";
 /// The list file of more paths for install mode (inside [`LINUX_ROOT`]).
 pub const INSTALL_LIST: &str = "/opt/hydra-install/toram.list";
 
-/// The paths of a list file: one per line, `#` comments, absolute paths only.
+/// wave15 GR: the most of the list file read (it is about 270 KB); a longer one is cut there,
+/// and said.
+pub const INSTALL_LIST_MAX: usize = 8 << 20;
+
+/// The paths of a list file: one per line, lines starting with `#` are comments (a `#`
+/// inside a path is part of it; wave15 GR review), absolute paths only.
 pub fn parse_list(text: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.split(|&b| b == b'\n') {
-        let line = match line.iter().position(|&b| b == b'#') {
-            Some(i) => &line[..i],
-            None => line,
-        };
         let Ok(s) = core::str::from_utf8(line) else { continue };
         let s = s.trim();
         if s.starts_with('/') && s.len() < 1024 {
@@ -316,9 +317,22 @@ pub struct MemDisk {
     /// wave15 GR: the most slots it may hand out (the RAM less what must stay free): past
     /// it a write fails with "out of space" (ENOSPC), not the machine's memory.
     limit: u64,
-    /// wave15 GR: a read from the stick below failed (it was pulled): every later one fails
-    /// at once (EIO) instead of waiting on a device that is gone.
+    /// wave15 GR: the stick below stopped answering (a read failed and so did a read of its
+    /// first block): every later read fails at once (EIO) instead of waiting on a device that
+    /// is gone. Every [`LOWER_RECHECK`]th read meanwhile asks the stick again, and clears this
+    /// if it answers (it came back).
     lower_failed: core::cell::Cell<bool>,
+    /// wave15 GR: reads refused since the last recheck of the stick.
+    lower_refused: core::cell::Cell<u32>,
+}
+
+/// wave15 GR: reads refused at once between two checks whether the pulled stick is back.
+pub const LOWER_RECHECK: u32 = 1024;
+
+/// wave15 GR: whether the stick below still answers (its first block reads).
+fn lower_answers(l: &Vdev) -> bool {
+    let mut b = [0u8; BS];
+    l.read(0, &mut b).is_ok()
 }
 
 // SAFETY: the memory is this server's own mapping, used by the one thread holding the pool
@@ -331,7 +345,7 @@ impl MemDisk {
     /// # Safety
     /// Both stay mapped and are used by nothing else while the disk is.
     pub unsafe fn new(table: *mut u32, data: *mut u8, total: u64, full: bool) -> Self {
-        Self { table, data, total, next: 0, free: Vec::new(), full, lower: None, limit: total, lower_failed: core::cell::Cell::new(false) }
+        Self { table, data, total, next: 0, free: Vec::new(), full, lower: None, limit: total, lower_failed: core::cell::Cell::new(false), lower_refused: core::cell::Cell::new(0) }
     }
 
     /// The RAM disk a previous instance of the server left (its table filled): the free
@@ -497,10 +511,22 @@ impl MemDisk {
             }
             let part = &mut buf[i as usize * BS..j as usize * BS];
             match &self.lower {
-                Some(_) if !self.full && self.lower_failed.get() => return Err(LOWER_GONE),
                 Some(l) if !self.full => {
+                    if self.lower_failed.get() {
+                        let n = self.lower_refused.get() + 1;
+                        self.lower_refused.set(n % LOWER_RECHECK);
+                        if n < LOWER_RECHECK || !lower_answers(l) {
+                            return Err(LOWER_GONE);
+                        }
+                        self.lower_failed.set(false);
+                    }
                     if let Err(e) = l.read(block + i, part) {
-                        self.lower_failed.set(true);
+                        // Gone only if it does not answer at all (a past-end or one-off error is
+                        // that read's own)
+                        if !lower_answers(l) {
+                            self.lower_failed.set(true);
+                            self.lower_refused.set(0);
+                        }
                         return Err(e);
                     }
                 }
@@ -548,8 +574,13 @@ impl MemDisk {
         if !label.is_valid() || label.pool_guid != guid {
             return Err("the pool in RAM is not the one copied");
         }
+        // (the ring as the label says, within the ring's size and the disk; wave15 GR review)
+        let count = label.ub_count;
+        if count == 0 || count > UBERBLOCK_RING || label.ub_start.checked_add(count).map_or(true, |e| e > self.total) {
+            return Err("the pool in RAM has a damaged label");
+        }
         let mut best: Option<Uberblock> = None;
-        for slot in 0..label.ub_count {
+        for slot in 0..count {
             if self.read(label.ub_start + slot, &mut block).is_err() {
                 continue;
             }

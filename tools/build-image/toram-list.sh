@@ -10,6 +10,10 @@
 # Mesa's EGL library; plus Python's library, those plugin directories and the data they read.
 # Checked against what the running installer maps (scratch run of 2026-12-09: 195 files,
 # 377 MiB). Paths may repeat (zfs-server skips objects it has).
+#
+# It fails (exit 1, nothing printed) if Python's library cannot be found, if the list comes
+# out short or if a key entry is missing, so a broken image build does not ship a stick whose
+# install mode leaves the installer half in RAM (wave15 GR review).
 set -u
 ML=/usr/lib/x86_64-linux-gnu
 QP=$ML/qt6/plugins
@@ -22,6 +26,10 @@ progs=(
 )
 # Python's own library (the modules it reads, and lib-dynload's extension modules)
 PYLIB=$(/usr/bin/python3 -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])' 2>/dev/null)
+if [ -z "$PYLIB" ] || [ ! -d "$PYLIB" ]; then
+    echo "toram-list.sh: Python's library was not found" >&2
+    exit 1
+fi
 # Directories loaded from as a whole (their files, and what those link to): PAM's modules
 # (pkexec opens a PAM session; strace of 2026-12-09), iconv's converters (mtools converts
 # names; without them "Cannot initialize '::'" on the ESP after the pull), and, measured on
@@ -29,13 +37,13 @@ PYLIB=$(/usr/bin/python3 -c 'import sysconfig; print(sysconfig.get_paths()["stdl
 # platform theme (KIO and the KF6 libraries), the Breeze style and Mesa's EGL (libgallium,
 # libLLVM: 180 MiB of the installer's 377 MiB)
 dirs=(
-    $PYLIB/lib-dynload $ML/security $ML/gconv
-    $QP/platforms $QP/platformthemes $QP/styles $QP/imageformats $QP/iconengines
-    $QP/platforminputcontexts $QP/wayland-shell-integration
-    $QP/wayland-graphics-integration-client $QP/wayland-decoration-client
+    "$PYLIB/lib-dynload" "$ML/security" "$ML/gconv"
+    "$QP/platforms" "$QP/platformthemes" "$QP/styles" "$QP/imageformats" "$QP/iconengines"
+    "$QP/platforminputcontexts" "$QP/wayland-shell-integration"
+    "$QP/wayland-graphics-integration-client" "$QP/wayland-decoration-client"
 )
 # Shared objects loaded by name (dlopen: the EGL vendor library of glvnd, gbm's backends)
-loaded=($ML/libEGL_mesa.so.0 $ML/libGLX_mesa.so.0 $ML/gbm/*.so $ML/libvulkan.so.1 $ML/libpam_misc.so.0)
+loaded=("$ML/libEGL_mesa.so.0" "$ML/libGLX_mesa.so.0" "$ML"/gbm/*.so "$ML/libvulkan.so.1" "$ML/libpam_misc.so.0")
 # Data read by them (named as a whole): the fonts fontconfig picks (their directories), its
 # configuration (and the files /etc/fonts/conf.d links to) and cache, keyboard layouts and
 # X11 compose tables, time zones, the C.UTF-8 locale, the live user's KDE settings, font
@@ -45,14 +53,17 @@ loaded=($ML/libEGL_mesa.so.0 $ML/libGLX_mesa.so.0 $ML/gbm/*.so $ML/libvulkan.so.
 # are all in the set; a file read after the pull that is not gets EIO, and KConfig and Qt's
 # icon loader then retry forever (wave15 GR)
 data=(
-    $PYLIB /etc/fonts /usr/share/fontconfig /var/cache/fontconfig /usr/share/X11/xkb /usr/share/X11/locale
+    "$PYLIB" /etc/fonts /usr/share/fontconfig /var/cache/fontconfig /usr/share/X11/xkb /usr/share/X11/locale
     /usr/share/zoneinfo /usr/share/polkit-1 /etc/polkit-1 /usr/lib/locale/C.utf8 /usr/share/locale/en
-    $ML/gconv/gconv-modules.cache /usr/share/glvnd /usr/share/drirc.d /etc/xdg
+    "$ML/gconv/gconv-modules.cache" /usr/share/glvnd /usr/share/drirc.d /etc/xdg
     /usr/share/mime/mime.cache /usr/share/mime/globs2 /usr/share/mime/magic /usr/share/mime/aliases /usr/share/mime/subclasses
     /home/*/.config /home/*/.cache/fontconfig /home/*/.cache/mesa_shader_cache /usr/lib/pam.d
     $(for f in sans-serif sans-serif:bold monospace; do fc-match -f '%{file}\n' "$f"; done 2>/dev/null | xargs -r -n1 dirname | sort -u)
 )
 
+out=$(mktemp)
+trap 'rm -f "$out"' EXIT
+{
 # The icons the installer shows (QIcon.fromTheme: the disk page's drive icons, its refresh
 # button; the Breeze style's arrows and clear buttons), each theme's index and caches. They
 # are read, not mapped, so the measurement of 2026-12-09 missed them: after the pull the
@@ -97,4 +108,17 @@ done | sed -n 's/.*=> \(\/[^ ]*\) (0x.*/\1/p; s/^[[:space:]]*\(\/[^ ]*\) (0x.*/\
     echo "$l"
     r=$(readlink -f "$l") && [ "$r" != "$l" ] && echo "$r"
 done
+} > "$out"
+
+# The list must be whole: enough paths, and the installer's key parts in it
+n=$(sort -u "$out" | wc -l)
+missing=""
+for key in /usr/bin/python3 "$PYLIB" /usr/bin/pkexec "$ML/security" "$ML/gconv" "$QP/platforms"         libQt6Core.so libQt6Widgets.so libpam.so libEGL_mesa.so libgallium /usr/share/icons/breeze; do
+    grep -q -F -- "$key" "$out" || missing="$missing $key"
+done
+if [ "$n" -lt 2000 ] || [ -n "$missing" ]; then
+    echo "toram-list.sh: the install set is incomplete ($n paths; missing:${missing:- none})" >&2
+    exit 1
+fi
+cat "$out"
 exit 0

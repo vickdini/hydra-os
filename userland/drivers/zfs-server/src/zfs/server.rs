@@ -351,7 +351,13 @@ impl ZfsServer {
     pub fn sync(&mut self) -> Result<u64, i64> {
         self.dmu.sync().map_err(|e| {
             crate::println!("[!] OpenZFS: commit failed: {}", e);
-            -5i64
+            // wave15 GR: a RAM disk out of slots is ENOSPC, as its writes are (the budget in
+            // zpl.rs keeps a commit from getting here)
+            if e == super::toram::RAM_FULL {
+                super::zpl::ENOSPC
+            } else {
+                -5i64
+            }
         })
     }
 

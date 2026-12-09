@@ -510,10 +510,10 @@ fn zfs_init(usb: bool, toram: &ramdisk::Args) -> Result<(), &'static str> {
                 Err(v) => {
                     drop(v);
                     ramdisk::import_failed();
-                    ZfsServer::new()
+                    stick_or_stop()
                 }
             },
-            ramdisk::Resume::Stick => ZfsServer::new(),
+            ramdisk::Resume::Stick => stick_or_stop(),
             ramdisk::Resume::Fresh => {
                 let mut s = ZfsServer::new();
                 ramdisk::start(&mut s, toram);
@@ -527,3 +527,22 @@ fn zfs_init(usb: bool, toram: &ramdisk::Args) -> Result<(), &'static str> {
     *ZFS_SERVER.lock() = Some(server);
     Ok(())
 }
+
+// wave15 GR begin (review): the stick, when the RAM disk is given up or was never used. If
+// the stick was pulled meanwhile there is no pool to import: `ZfsServer::on` would panic
+// ("not blank"), the supervisor would restart this server, and it would panic again. Say what
+// happened and wait instead (the pool in RAM is gone; the stick must come back).
+fn stick_or_stop() -> ZfsServer {
+    let vdev = zfs::spa::Vdev::open();
+    if zfs::spa::Spa::probe(&vdev) == Some(zfs::spa::DiskContents::Pool) {
+        return ZfsServer::on(vdev);
+    }
+    drop(vdev);
+    hydra_rt::println!(
+        "[zfs-server] toram: the copy in RAM cannot be used and the USB stick holding the pool is gone: put the stick back in and restart the computer (nothing was written to the stick)"
+    );
+    loop {
+        sys::sleep_ms(60_000);
+    }
+}
+// wave15 GR end

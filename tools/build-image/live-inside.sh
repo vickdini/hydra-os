@@ -22,7 +22,7 @@ if [ $ok = 1 ]; then
 fi
 # wave15 GR: what the installer loads, for the live stick's install mode (copied into RAM)
 if [ $ok = 1 ]; then
-    curl -sSf --retry 3 -o /tmp/toram-list.sh "$URL/toram-list.sh" && bash /tmp/toram-list.sh > "$D/toram.list" && echo "[live] toram.list: $(wc -l < "$D/toram.list") paths" || ok=0
+    curl -sSf --retry 3 -o /tmp/toram-list.sh "$URL/toram-list.sh" && bash /tmp/toram-list.sh > "$D/toram.list" && echo "[live] toram.list: $(wc -l < "$D/toram.list") paths" || { rm -f "$D/toram.list"; ok=0; } # (it checks itself: fails if short or incomplete)
 fi
 chmod -R a+rX "$D"
 ls -la "$D"; find "$D/esp" -maxdepth 2; df -h /

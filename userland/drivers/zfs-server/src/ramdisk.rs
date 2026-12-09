@@ -105,6 +105,10 @@ fn now_ms() -> u64 {
     s * 1000 + ns as u64 / 1_000_000
 }
 
+/// wave15 GR: the most pool blocks a RAM disk is resumed for (2^36 blocks: 256 TiB of slots,
+/// far past any machine's RAM), so its sizes cannot wrap.
+const MAX_TOTAL_BLOCKS: u64 = 1 << 36;
+
 /// Bytes of the state object for `total` blocks.
 fn state_bytes(total: u64) -> u64 {
     (TS_TABLE as u64 + total * 4 + 4095) & !4095
@@ -219,6 +223,13 @@ pub fn resume() -> Resume {
     }
     let total = get(TS_TOTAL_BLOCKS);
     let full = get(TS_MODE) == TORAM_MODE_FULL;
+    // (a block count whose table and slots fit the address space, a budget within it;
+    // wave15 GR review)
+    let limit = get(TS_SLOT_LIMIT);
+    if total == 0 || total > MAX_TOTAL_BLOCKS || limit == 0 || limit > total {
+        let _ = MemObj::unkeep(TORAM_KEY_DATA);
+        return abandon("the RAM disk's status page is damaged");
+    }
     if len < state_bytes(total) {
         let _ = MemObj::unkeep(TORAM_KEY_DATA);
         return abandon("the RAM disk's table is too short");
@@ -244,10 +255,7 @@ pub fn resume() -> Resume {
             return abandon(e);
         }
     };
-    disk.set_limit(match get(TS_SLOT_LIMIT) {
-        0 => total,
-        n => n,
-    });
+    disk.set_limit(limit);
     if !full {
         // The rest of the pool is on the stick (if it is still there)
         disk.set_lower(Some(Box::new(Vdev::stick(total))));
@@ -374,7 +382,17 @@ fn list_paths(server: &mut ZfsServer) -> Vec<String> {
     let top = server.root_obj();
     let root = crate::fs::client::resolve_at(server, top, toram::LINUX_ROOT.as_bytes(), true).unwrap_or(top);
     let Ok(obj) = crate::fs::client::resolve_in(server, root, root, toram::INSTALL_LIST.as_bytes(), true) else { return Vec::new() };
-    let mut buf = alloc::vec![0u8; 512 * 1024]; // (the closure of tools/build-image/toram-list.sh)
+    // (the closure of tools/build-image/toram-list.sh: read whole, up to INSTALL_LIST_MAX)
+    let size = server.getattr(obj).map(|a| a.size).unwrap_or(0) as usize;
+    if size > toram::INSTALL_LIST_MAX {
+        hydra_rt::println!(
+            "[zfs-server] toram: {} is {} bytes; only its first {} are read",
+            toram::INSTALL_LIST,
+            size,
+            toram::INSTALL_LIST_MAX
+        );
+    }
+    let mut buf = alloc::vec![0u8; size.clamp(4096, toram::INSTALL_LIST_MAX)];
     match server.read(obj, 0, &mut buf) {
         Ok(n) => toram::parse_list(&buf[..n]),
         Err(_) => Vec::new(),
