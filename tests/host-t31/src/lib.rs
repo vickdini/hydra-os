@@ -626,6 +626,22 @@ pub mod arch {
         pub fn new_guid_id() -> Option<u64> {
             *crate::fake::NEW_GUID.lock().unwrap()
         }
+        /// wave15 GR: *stub* not a live stick
+        pub fn live_stick() -> bool {
+            false
+        }
+    }
+    /// wave15 GR: *stub* the boot words (none)
+    pub mod bootopts {
+        pub struct Words;
+        impl Words {
+            pub fn text(&self) -> &[u8] {
+                b""
+            }
+        }
+        pub fn words() -> &'static Words {
+            &Words
+        }
     }
     /// *stub*
     pub mod usb_input {
@@ -824,8 +840,27 @@ pub mod compat {
     }
 }
 
+/// wave15 GR: *stub* the boot logo's line
+pub mod video {
+    pub mod splash {
+        pub fn boot_line(_text: &str) {}
+    }
+}
+
 /// *stub* The file layer: descriptor tables, the file server client, the boot volume.
 pub mod fs {
+    /// wave15 GR: *stub* the live stick's copy into RAM (none)
+    pub mod toram {
+        pub fn zfs_words(_live_stick: bool, _words: &[u8], _ram_mib: u64) -> alloc::vec::Vec<alloc::string::String> {
+            alloc::vec::Vec::new()
+        }
+        pub fn poll() -> Option<(alloc::string::String, bool)> {
+            None
+        }
+        pub fn after_start() -> Option<alloc::string::String> {
+            None
+        }
+    }
     use alloc::sync::Arc;
     use alloc::vec::Vec;
 
@@ -1213,6 +1248,18 @@ pub mod personality {
         pub fn set_secure_exec(_tgid: u64, _secure: bool) {}
     }
     // wave15 GM end
+    // wave15 GN begin: the macOS thread start the scheduler takes (no macOS threads here)
+    #[path = "../../../../src/personality/mac_layouts.rs"]
+    pub mod mac_layouts;
+    /// *stub* no bsdthread_create pending on the host.
+    pub mod mac_thread {
+        pub fn take_start(_creator: u64, _child: u64) -> Option<(super::mac_layouts::ThreadStart, u64)> {
+            None
+        }
+        pub fn on_exec(_pid: u64) {}
+        pub fn on_fork(_parent: u64, _child: u64) {}
+    }
+    // wave15 GN end
     use crate::task::TaskPersonality;
     /// *stub* A personality's system call table.
     pub struct Table;

@@ -536,9 +536,27 @@ fn lock_target(ms: u64) -> Option<spin::MutexGuard<'static, Option<Target>>> {
     }
 }
 
+// wave15 GR begin
+/// Failed writes in a row, the stick not answering after each, before it counts as removed.
+const GONE_AFTER: u32 = 3;
+
+/// The disk the log was last written to, plus one (0: never written).
+static STICK_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// The stick the log was written to is really gone: the disk it was written to no longer
+/// answers. A lookup that failed (or never found the stick) is no removal.
+fn stick_removed() -> bool {
+    match STICK_SEEN.load(Ordering::Relaxed) {
+        0 => false,
+        n => !disk_present(n as usize - 1, &mut [0u8; 512]),
+    }
+}
+// wave15 GR end
+
 /// The writer task: every [`PERIOD_MS`], the new part of the log.
 fn writer_task() {
     let mut failures = 0;
+    let mut gone = 0; // wave15 GR: failed writes in a row with the stick not answering
     loop {
         if STOPPED.load(Ordering::Acquire) {
             crate::task::exit();
@@ -547,7 +565,24 @@ fn writer_task() {
         let end = alloc::format!("\r\n--- the log so far (Hydra was running, {} s after the start) ---\r\n", up);
         if write_out(&end, false, 60_000) {
             failures = 0;
+            gone = 0; // wave15 GR
+            STICK_SEEN.store(boot_disk().map_or(0, |i| i as u64 + 1), Ordering::Relaxed); // wave15 GR
         } else {
+            // wave15 GR begin: Hydra runs from memory and its stick was removed: the log stays
+            // in memory (`logring`), said once, and no more tries. Removed means: the stick
+            // did not answer after [`GONE_AFTER`] failed writes in a row (one failed read
+            // and write may be a moment's trouble; review)
+            if crate::fs::toram::runs_from_ram() && stick_removed() {
+                gone += 1;
+            } else {
+                gone = 0;
+            }
+            if gone >= GONE_AFTER {
+                crate::kprintln!("[bootlog] the USB stick was removed (Hydra runs from memory): the log stays in memory from now on, not written to the stick");
+                STOPPED.store(true, Ordering::Release);
+                crate::task::exit();
+            }
+            // wave15 GR end
             failures += 1;
             if failures == 3 {
                 crate::kprintln!("[bootlog] the log file could not be written 3 times; trying again every minute");
@@ -619,6 +654,11 @@ pub fn after_panic() {
 /// next start saves it. Waits for the writer first (it may still manage).
 pub fn check_pool() {
     if crate::fs::zfs::disk_info().is_some() {
+        return;
+    }
+    // wave15 GR: the whole pool runs from RAM (the stick may be gone): not a missing disk,
+    // so no text reveal and no restart
+    if crate::fs::toram::runs_from_ram() {
         return;
     }
     crate::kprintln!("[bootlog] the pool's disk was not found");

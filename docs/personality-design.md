@@ -1895,6 +1895,61 @@ large out-of-line memory, `LX_NOTE_EXIT` to mach-server, and launchd started fro
 Not chosen for stage 1: running darlingserver at all. Stage 1's programs need only the
 start-up traps; the shim answers them in the kernel and is replaced trap by trap.
 
+### 6.8 As built in wave 15 stage 2 step 1 (Group N): libSystem without Darling's emulation
+
+**Milestone (c): an ordinary dynamically linked macOS C program runs through dyld.** The
+libraries are Darling's open-source dyld and libSystem, rebuilt with `-DHYDRA=ON`
+(`tools/personality/build-darling-hydra.sh`, source changes by
+`tools/personality/darling-hydra.py`, all `#ifdef HYDRA`, so a normal Darling build of the
+same tree is unchanged):
+
+- **libsystem_kernel is XNU libsyscall's own.** `syscall_sw.h`, `custom/SYS.h` and the custom
+  stubs (and their generated copies in `gen/bsdsyscalls/`) take Apple's path: `syscall` with
+  the class in `rax`, the carry flag for errors, `rdx` for the second result. Mach traps are
+  class 1, `thread_fast_set_cthread_self` machdep 3. `mach_absolute_time` reads the commpage
+  (XNU's `wrappers/mach_absolute_time.S`). No `__linux_syscall`, no darlingserver RPC, no
+  libkqueue, no `sigexc` bridge is linked.
+- **A shim** (`darling-hydra/hydra_shim.c`, built into libsystem_kernel and dyld's static
+  copy) answers the private functions Darling's other libraries still call: dyld's system
+  configuration and sealing (none), `sigexc_setup` (nothing: the kernel delivers BSD
+  signals), `__darling_nanosleep` (XNU's `__semwait_signal` with no semaphores), libSystem's
+  libkqueue hooks (nothing), `voucher_mach_msg_*` (no vouchers), `elfcalls_get_pointer`
+  (none), the sandbox flags (never applied).
+- **The root** (`make-macos-root.sh`): dyld, libSystem.B.dylib and the closure of the
+  dylibs they load (39 dylibs, 3.2 MB gzip'd), plus test programs in `/bin`. libobjc and
+  libresolv are built as their real dylibs (libSystem links their first-pass stubs).
+  `install-macos-root.sh` puts it at the Ubuntu root's `/macos` (as `/freebsd`) with a
+  `macos` wrapper (root: chroot; users: bubblewrap as themselves); hydra-shell's `macos`
+  runs a program there. Only open-source Darling builds go in.
+
+**Kernel calls added** (all kernel-local in stage 2 step 1; pure layouts in
+`mac_layouts.rs`, host-tested in `tests/host-w15-n`):
+
+| Call | How |
+|---|---|
+| `bsdthread_register` | per process: libpthread's entry points, `PTHREAD_SIZE`, TSD offsets (XNU's checks, plus: entry points must be user addresses); the reply asks for ulock mutexes (`_PTHREAD_REG_DEFAULT_USE_ULOCK`) and announces no workqueue or QoS features |
+| `bsdthread_create` | `PTHREAD_START_CUSTOM` only; func, stack, pthread and the start entry are checked below the user end; Linux `clone(VM|FS|FILES|SIGHAND|THREAD|SYSVSEM)`, and the scheduler takes the new thread's registers (rip = `thread_start`, rdi..r9 as XNU, rsi = its port) and `%gs` base (pthread + tsd_offset) under its lock (`mac_thread::take_start`), so no register of the creator leaks into it |
+| `bsdthread_terminate` | unmaps the given stack (user range only), ends the thread |
+| `bsdthread_ctl` | QoS hints accepted, `QOS_MAX_PARALLELISM` = online CPUs |
+| `workq_open`, `workq_kernreturn` | the start-up operations (`QUEUE_NEWSPISUPP`, `SET_EVENT_MANAGER_PRIORITY`, `SHOULD_NARROW`) accepted; thread requests `ENOTSUP` (mach-server's work loops) |
+| `psynch_mutexwait/drop`, `cvwait/signal/broad/clrprepost` | wait queues keyed by (address space, address): a process cannot wait on or wake another's objects; XNU's prepost for a drop before its waiter |
+| `__semwait_signal(_nocancel)` | no semaphores: a timed sleep (`ETIMEDOUT`/`EINTR`); with semaphores `EINVAL` |
+| `kqueue`, `kevent`, `kevent64`, `kevent_qos` | FreeBSD's engine (`fbsd_kq::kevent_core`); the three macOS layouts converted per record, counts bounded (4,096), `EVFILT_USER` -10, timer units, macOS-only `EV_*` flags dropped; `MACHPORT`/`VM`/`EXCEPT` answer `ENOTSUP` records; `KEVENT_FLAG_IMMEDIATE` and `ERROR_EVENTS` only; `kevent_id` `ENOTSUP` |
+| `proc_info` | the caller's `proc_bsdinfo`, `proc_bsdshortinfo`, `proc_taskinfo`, unique ids and path; `LISTPIDS` (others by pid only); another process's details `ESRCH` |
+| `csrctl`, `fsgetpath` | `EPERM` (SIP on), `ENOTSUP` |
+
+**What stays for mach-server (6.7):** Mach IPC beyond the start-up shim, semaphores, workqueue
+threads and workloops (`kevent_id`, `KEVENT_FLAG_WORKQ`), vouchers, `EVFILT_MACHPORT`. Each is
+a table change: the BSD rows above stay; the Mach trap rows move to `R_MACH`. (The Mach
+semaphores built here, traps 33-39 and `semaphore_create`/`destroy`, are kernel wait queues
+of one process, enough for libdispatch's start-up; mach-server takes them over.)
+
+**Tests (2026-12-09):** `tests/linux/machello_test.c` (suite, as root) unpacks its own copy of
+the root and runs `hello` (dyld + libSystem) and `tests/macos/macthreads.c` (4 threads with
+mutex and condition, `nanosleep`, kqueue user/timer events and error records, `kevent64`,
+`kevent_qos`, `proc_pidinfo`/`proc_pidpath`): MACHELLO PASS. The parsers are host-tested in
+`tests/host-w15-n`.
+
 ## 7. Estimates and recommendation
 
 ### 7.1 Agent-day estimates

@@ -2380,12 +2380,14 @@ fn boot_flag_files(t: &mut Tree, s: &mut ZfsServer, facts: &[(crate::fs::blockde
     // wave11 GH: /run/hydra/nettest with the boot word nettest (hydra-live-setup then runs
     // hydra-nettest a minute after the session starts)
     let nettest = crate::arch::bootopts::say(&[b"nettest"]).then(|| b"1\n".to_vec());
-    let wanted: [(&str, Option<Vec<u8>>, u32); 4] = [
+    let wanted: [(&str, Option<Vec<u8>>, u32); 5] = [
         ("nettest", nettest, 0o644),
         ("live", info.live.then(|| b"1
 ".to_vec()), 0o644),
         ("setup.conf", info.setup_conf.clone(), 0o600),
         ("boot-disk", boot_disk.map(|n| n.into_bytes()), 0o644),
+        // wave15 GR: the live session copied into RAM (mode, state, whether the stick may go)
+        ("toram", crate::fs::toram::run_file(), 0o644),
     ];
     for (name, content, perm) in wanted {
         let path = alloc::format!("/run/hydra/{}", name);

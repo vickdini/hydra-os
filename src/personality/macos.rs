@@ -107,6 +107,13 @@ const fn entries() -> [u32; TABLE_LEN] {
         e[c::ROWS2[i].0 as usize] = local(c::ROWS2[i].1, c::ROWS2[i].2);
         i += 1;
     }
+    // wave15 GN begin
+    let mut i = 0;
+    while i < c::ROWS3.len() {
+        e[c::ROWS3[i].0 as usize] = local(c::ROWS3[i].1, c::ROWS3[i].2);
+        i += 1;
+    }
+    // wave15 GN end
     // Mach traps and machine-dependent calls (results as they are)
     let mut i = 0;
     while i < super::mach_traps::ROWS.len() {

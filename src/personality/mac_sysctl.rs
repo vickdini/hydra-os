@@ -91,6 +91,9 @@ const TREE: &[(&str, (i32, i32), V)] = &[
     ("kern.willshutdown", (0, 0), V::I32(0)),
     ("kern.num_tasks", (0, 0), V::I32(4096)),
     ("kern.num_threads", (0, 0), V::I32(16_384)),
+    // wave15 GN: libsystem_darwin's os_variant (no internal/seed flags) and libc's start-up
+    ("kern.osvariant_status", (0, 0), V::I64(0)),
+    ("hw.ephemeral_storage", (0, 0), V::I32(0)),
     ("hw.machine", (6, 1), V::S("x86_64")),
     ("hw.model", (6, 2), V::S("HydraOS1,1")),
     ("hw.ncpu", (6, 3), V::Dyn(|| ncpu().to_le_bytes().to_vec())),

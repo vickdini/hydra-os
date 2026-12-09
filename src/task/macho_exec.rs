@@ -284,5 +284,6 @@ pub fn load_macho_exec(exe: ElfSource, exec_path: &str, argv: &[&str], envp: &[&
     mm.write_bytes(sp, &block).map_err(|_| ElfError::AllocationFailed)?;
     mm.args = args;
     crate::personality::macos::set_secure_exec(crate::compat::linux::proc::current_ids().1, secure);
+    crate::personality::mac_thread::on_exec(crate::compat::linux::proc::current_ids().1); // wave15 GN: libpthread registers again
     Ok(LinuxExecImage { mm, entry, rsp: sp, pers: crate::task::TaskPersonality::MacOs, rdi: 0 })
 }

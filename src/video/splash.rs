@@ -234,6 +234,22 @@ pub fn shutdown_screen(text: &str, spin: bool) -> bool {
 }
 // wave15 GQ end
 
+// wave15 GR begin
+/// A line of text under the boot logo while it shows (the live session copied into RAM:
+/// its progress, then the outcome), the dots going on. Each line restarts the time after
+/// which the text console comes back by itself (a copy may take minutes, and moves on).
+/// Nothing when the boot shows text, or during a shutdown.
+pub fn boot_line(text: &str) {
+    if !is_active() || SHUTTING_DOWN.load(Ordering::Relaxed) {
+        return;
+    }
+    TICKS.store(0, Ordering::Relaxed);
+    if let Some(s) = SPINNER.lock().as_mut() {
+        s.set_text(text, true);
+    }
+}
+// wave15 GR end
+
 /// Whether the logo is showing.
 pub fn is_active() -> bool {
     ACTIVE.load(Ordering::Acquire)

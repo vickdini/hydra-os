@@ -193,8 +193,9 @@ pub fn fcntl_cmd(cmd: u64) -> Fcntl {
         51 | 85 => Fcntl::Fsync, // F_FULLFSYNC, F_BARRIERFSYNC
         // F_RDAHEAD 45, F_NOCACHE 48, F_RDADVISE 44, F_SETNOSIGPIPE 73, F_ADDSIGS 59,
         // F_ADDFILESIGS 61, F_ADDFILESIGS_RETURN 97, F_CHECK_LV 98, F_SETPROTECTIONCLASS 64,
-        // F_SINGLE_WRITER 76, F_GETPROTECTIONCLASS 63 (0 = none)
-        44 | 45 | 48 | 59 | 61 | 63 | 64 | 73 | 76 | 97 | 98 => Fcntl::Zero,
+        // F_SINGLE_WRITER 76, F_GETPROTECTIONCLASS 63 (0 = none); wave15 GN: F_SPECULATIVE_READ
+        // 101 (advisory, dyld)
+        44 | 45 | 48 | 59 | 61 | 63 | 64 | 73 | 76 | 97 | 98 | 101 => Fcntl::Zero,
         _ => Fcntl::Unknown,
     }
 }

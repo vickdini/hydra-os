@@ -393,6 +393,9 @@ struct Handoff {
     caller: u64,
     /// Tick after which the caller resumes without a reply.
     deadline: u64,
+    /// wave15 GR: a wait that is meant to run out (the supervisor watching a copy's
+    /// progress): its end is not reported as a timeout
+    quiet: bool,
 }
 
 impl Scheduler {
@@ -474,11 +477,26 @@ impl Scheduler {
     pub fn begin_handoff(&mut self, server: u64, deadline: u64) -> bool {
         let Some(slot) = self.handoffs.iter().position(|h| h.is_none()) else { return false };
         let caller = self.current_task_id().0;
-        self.handoffs[slot] = Some(Handoff { server, caller, deadline });
+        self.handoffs[slot] = Some(Handoff { server, caller, deadline, quiet: false });
         self.note_handoffs();
         self.block_current();
         true
     }
+
+    // wave15 GR begin
+    /// [`Self::begin_handoff`] for a wait that is meant to end at `deadline` (a poll):
+    /// its end is not reported as an expired call.
+    pub fn begin_handoff_quiet(&mut self, server: u64, deadline: u64) -> bool {
+        let Some(slot) = self.handoffs.iter().position(|h| h.is_none()) else { return false };
+        if !self.begin_handoff(server, deadline) {
+            return false;
+        }
+        if let Some(h) = self.handoffs[slot].as_mut() {
+            h.quiet = true;
+        }
+        true
+    }
+    // wave15 GR end
 
     /// Ends the innermost driver call, served by `server`, and makes its caller runnable
     /// (a server that just registered ends a wait for it to start).
@@ -1322,6 +1340,41 @@ impl Scheduler {
             child_segs.fs = 0;
             child_segs.tls_base = newtls; // wave13 GFW (FreeBSD's thr_new tls_base)
         }
+        // wave15 GN begin: a macOS thread from bsdthread_create starts at libpthread's
+        // thread_start with XNU's registers (rsi = its own port) and its TSD in %gs, none of
+        // its creator's registers
+        if parent_pers == super::tcb::TaskPersonality::MacOs {
+            if let Some((s, port)) = crate::personality::mac_thread::take_start(parent_tid, child_id.0 as u64) {
+                regs.rip = s.rip;
+                regs.rsp = s.rsp;
+                regs.rdi = s.rdi;
+                regs.rsi = port;
+                regs.rdx = s.rdx;
+                regs.rcx = s.rcx;
+                regs.r8 = s.r8;
+                regs.r9 = s.r9;
+                regs.r10 = 0;
+                regs.r11 = 0;
+                regs.rax = 0;
+                regs.rbp = 0;
+                if s.gs != 0 {
+                    // (the child's saved state only: the CPU's MSR is still the creator's)
+                    child_segs.gs = 0;
+                    child_segs.gs_base = s.gs;
+                }
+                // Its port in its TSD before it runs (XNU's copyout; the creator's address
+                // space is the current one, as for CLONE_PARENT_SETTID below)
+                if s.port_slot != 0 && crate::memory::vm::prefault_current(s.port_slot, 8, true) {
+                    unsafe { core::ptr::write_unaligned(s.port_slot as *mut u64, port) };
+                }
+            }
+            if flags & CLONE_THREAD == 0 {
+                // fork/vfork: the child keeps libpthread's registration, copied before it can
+                // run (and exec, or create a thread)
+                crate::personality::mac_thread::on_fork(parent_tgid, child_id.0 as u64);
+            }
+        }
+        // wave15 GN end
         let child_ldt = self.tasks[curr_idx].ldt.as_ref().and_then(|h| {
             if flags & CLONE_VM != 0 {
                 Some(h.clone())
@@ -1483,7 +1536,8 @@ impl Scheduler {
             // (a driver that found no device ends while the supervisor waits for it; the
             // supervisor reports it): its caller resumes without a word
             let server_alive = self.tasks.iter().any(|t| t.id.0 == h.server && t.state != TaskState::Dead);
-            if server_alive {
+            if server_alive && !h.quiet {
+                // wave15 GR: not a poll's end
                 crate::console::serial_write(&alloc::format!(
                     "[handoff] expired: server {} caller {} (cpu {})
 ",
