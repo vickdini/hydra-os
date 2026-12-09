@@ -1940,7 +1940,15 @@ same tree is unchanged):
 
 **What stays for mach-server (6.7):** Mach IPC beyond the start-up shim, semaphores, workqueue
 threads and workloops (`kevent_id`, `KEVENT_FLAG_WORKQ`), vouchers, `EVFILT_MACHPORT`. Each is
-a table change: the BSD rows above stay; the Mach trap rows move to `R_MACH`.
+a table change: the BSD rows above stay; the Mach trap rows move to `R_MACH`. (The Mach
+semaphores built here, traps 33-39 and `semaphore_create`/`destroy`, are kernel wait queues
+of one process, enough for libdispatch's start-up; mach-server takes them over.)
+
+**Tests (2026-12-09):** `tests/linux/machello_test.c` (suite, as root) unpacks its own copy of
+the root and runs `hello` (dyld + libSystem) and `tests/macos/macthreads.c` (4 threads with
+mutex and condition, `nanosleep`, kqueue user/timer events and error records, `kevent64`,
+`kevent_qos`, `proc_pidinfo`/`proc_pidpath`): MACHELLO PASS. The parsers are host-tested in
+`tests/host-w15-n`.
 
 ## 7. Estimates and recommendation
 
