@@ -185,7 +185,7 @@ pub const INSTALL_PATHS: &[&str] = &[
     "/usr/share/applications/hydra-install.desktop",
     "/usr/bin/python3",
     "/usr/lib/python3",
-    "/usr/lib/python3.12",
+    "/usr/lib/python3.14", // (the stick's Python; toram-list.sh names the one of the image it runs in)
     "/usr/bin/pkexec",
     "/usr/sbin/sfdisk",
     "/usr/sbin/mkfs.fat",

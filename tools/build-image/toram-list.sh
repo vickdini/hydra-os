@@ -5,11 +5,11 @@
 # of build-image.sh, through live-inside.sh) and prints one path per line, for
 # /opt/hydra-install/toram.list.
 #
-# The closure: `ldd` of the installer's programs, of every shared object of PyQt6 and of
-# Python's lib-dynload, and of the Qt plugins a Qt Widgets program loads (platform, theme,
-# style, image formats, icon engines, input contexts, Wayland integrations), plus those
-# plugin directories, the GL drivers and the fonts. Paths may repeat (zfs-server skips
-# objects it has).
+# The closure: `ldd` of the installer's programs, of the PyQt6 modules it imports, of
+# Python's lib-dynload, of the Qt plugins a Qt Widgets program loads on the desktop and of
+# Mesa's EGL library; plus Python's library, those plugin directories and the data they read.
+# Checked against what the running installer maps (scratch run of 2026-12-09: 195 files,
+# 377 MiB). Paths may repeat (zfs-server skips objects it has).
 set -u
 ML=/usr/lib/x86_64-linux-gnu
 QP=$ML/qt6/plugins
@@ -20,27 +20,40 @@ progs=(
     /usr/bin/lsblk /usr/sbin/blockdev /usr/bin/dbus-send /usr/bin/systemctl
     /usr/bin/bash /usr/bin/dash /usr/bin/env
 )
-# Directories loaded from as a whole (their files, and what those link to)
+# Python's own library (the modules it reads, and lib-dynload's extension modules)
+PYLIB=$(/usr/bin/python3 -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])' 2>/dev/null)
+# Directories loaded from as a whole (their files, and what those link to). Measured on the
+# stick of 2026-12-08 (the files the running installer maps): the Wayland platform, the KDE
+# platform theme (KIO and the KF6 libraries), the Breeze style and Mesa's EGL (libgallium,
+# libLLVM: 180 MiB of the installer's 377 MiB)
 dirs=(
-    /usr/lib/python3/dist-packages/PyQt6
-    /usr/lib/python3.12/lib-dynload
+    $PYLIB/lib-dynload
     $QP/platforms $QP/platformthemes $QP/styles $QP/imageformats $QP/iconengines
     $QP/platforminputcontexts $QP/wayland-shell-integration
     $QP/wayland-graphics-integration-client $QP/wayland-decoration-client
-    $QP/xcbglintegrations $QP/egldeviceintegrations
-    $ML/dri $ML/gbm
 )
-# Data loaded by those (named as a whole)
+# Shared objects loaded by name (dlopen: the EGL vendor library of glvnd, gbm's backends)
+loaded=($ML/libEGL_mesa.so.0 $ML/libGLX_mesa.so.0 $ML/gbm/*.so)
+# Data read by them (named as a whole): the fonts fontconfig picks (their directories), its
+# configuration and cache, keyboard layouts, time zones, the C.UTF-8 locale
 data=(
-    /usr/share/fonts /etc/fonts /usr/share/fontconfig /var/cache/fontconfig
-    /usr/share/X11/xkb /usr/share/zoneinfo /usr/share/polkit-1 /etc/polkit-1
-    /usr/lib/locale /usr/share/locale/en /usr/share/icons/hicolor /usr/share/icons/breeze
-    /usr/share/qt6/translations /usr/share/glvnd /usr/share/drirc.d /etc/xdg
+    $PYLIB /etc/fonts /var/cache/fontconfig /usr/share/X11/xkb /usr/share/zoneinfo
+    /usr/share/polkit-1 /etc/polkit-1 /usr/lib/locale/C.utf8 /usr/share/locale/en
+    $ML/gconv/gconv-modules.cache /usr/share/glvnd /usr/share/drirc.d /etc/xdg
+    $(for f in sans-serif sans-serif:bold monospace; do fc-match -f '%{file}\n' "$f"; done 2>/dev/null | xargs -r -n1 dirname | sort -u)
 )
 
 elfs=()
 for p in "${progs[@]}"; do
     [ -e "$p" ] && echo "$p" && elfs+=("$p")
+done
+# PyQt6: the modules the installer imports (QtCore, QtGui, QtWidgets) and sip, not all of
+# them (QtWebEngine alone would add hundreds of MiB)
+for f in /usr/lib/python3/dist-packages/PyQt6/{QtCore,QtGui,QtWidgets,sip}*.so; do
+    [ -e "$f" ] && echo "$f" && elfs+=("$f")
+done
+for f in "${loaded[@]}"; do
+    [ -e "$f" ] && echo "$f" && elfs+=("$f")
 done
 for d in "${dirs[@]}"; do
     [ -d "$d" ] || continue
