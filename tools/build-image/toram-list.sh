@@ -23,12 +23,13 @@ progs=(
 # Python's own library (the modules it reads, and lib-dynload's extension modules)
 PYLIB=$(/usr/bin/python3 -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])' 2>/dev/null)
 # Directories loaded from as a whole (their files, and what those link to): PAM's modules
-# (pkexec opens a PAM session; strace of 2026-12-09), and, measured on the
-# stick of 2026-12-08 (the files the running installer maps): the Wayland platform, the KDE
+# (pkexec opens a PAM session; strace of 2026-12-09), iconv's converters (mtools converts
+# names; without them "Cannot initialize '::'" on the ESP after the pull), and, measured on
+# the stick of 2026-12-08 (the files the running installer maps): the Wayland platform, the KDE
 # platform theme (KIO and the KF6 libraries), the Breeze style and Mesa's EGL (libgallium,
 # libLLVM: 180 MiB of the installer's 377 MiB)
 dirs=(
-    $PYLIB/lib-dynload $ML/security
+    $PYLIB/lib-dynload $ML/security $ML/gconv
     $QP/platforms $QP/platformthemes $QP/styles $QP/imageformats $QP/iconengines
     $QP/platforminputcontexts $QP/wayland-shell-integration
     $QP/wayland-graphics-integration-client $QP/wayland-decoration-client
