@@ -94,7 +94,7 @@ make
 This performs the following steps:
 1. Compiles the kernel using `cargo build --release --target x86_64-unknown-uefi`.
 2. Generates `dist/x86_64/bootx64.efi`.
-3. Creates a FAT32 disk image (`dist/x86_64/hydra.img`) containing `/EFI/BOOT/BOOTX64.EFI`.
+3. Creates a FAT disk image (`dist/x86_64/hydra.img`) containing `/EFI/BOOT/BOOTX64.EFI` and the boot files of `esp/bin`, sized from them: at least 128 MiB, always 32 MiB free or more (`BOOTIMG_MIN_MB`, `BOOTIMG_HEADROOM_MB` in the Makefile).
 4. Creates an El Torito UEFI-bootable ISO (`dist/x86_64/kernel.iso`).
 
 If you only want to compile the raw EFI binary without packaging ISOs:
