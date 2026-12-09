@@ -644,7 +644,7 @@ pub fn exception_handler(ctx: &mut ExceptionContext, fpu: *mut FpuState) {
         if let Some(mut sched) = crate::task::SCHEDULER.try_lock() {
             sched.account_tick(ctx);
         }
-        crate::arch::thermal::on_tick(); // wave15 GE: this CPU's temperature, once a second
+        crate::arch::thermal::on_tick(ctx.vector == 32); // wave15 GE: this CPU's temperature, once a second
     }
     // The kernel runs on one CPU at a time (see arch::smp); kept when returning to kernel
     // code (this CPU then runs it), released when returning to user mode. A timer tick

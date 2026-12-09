@@ -44,6 +44,9 @@ static TARGET: AtomicU64 = AtomicU64::new(0);
 /// The boot log line was written.
 static TOLD: AtomicBool = AtomicBool::new(false);
 
+/// The first CPU's ticks before the decision.
+static BSP_TICKS: AtomicU32 = AtomicU32::new(0);
+
 /// Ticks between samples (100 Hz).
 const PERIOD: u32 = 100;
 
@@ -102,15 +105,18 @@ unsafe fn rdmsr(msr: u32) -> u64 {
 /// The timer tick of the calling CPU: its sample, once a second (only when the sensors
 /// may be read).
 #[cfg(target_os = "uefi")]
-pub fn on_tick() {
+pub fn on_tick(bsp: bool) {
     let mut st = STATE.load(Ordering::Relaxed);
     if st == 1 {
         return;
     }
-    let cpu = crate::arch::percpu::cpu();
+    // (the first CPU's tick is the PIT's, which runs from the start of the boot, before the
+    // per-CPU block is set up: its index is not read from it)
+    let cpu = if bsp { 0 } else { crate::arch::percpu::cpu() };
     if st == 0 {
-        if cpu != 0 {
-            return; // (the first CPU decides)
+        // The first CPU decides, once the boot is well under way (5 s)
+        if !bsp || BSP_TICKS.fetch_add(1, Ordering::Relaxed) < 500 {
+            return;
         }
         st = decide();
         STATE.store(st, Ordering::Relaxed);
@@ -148,7 +154,7 @@ pub fn on_tick() {
 }
 
 #[cfg(not(target_os = "uefi"))]
-pub fn on_tick() {}
+pub fn on_tick(_bsp: bool) {}
 
 /// Whether the CPU temperatures can be read (`false` until the first CPU decided, under a
 /// hypervisor, or without the sensor); and the package sensor.
