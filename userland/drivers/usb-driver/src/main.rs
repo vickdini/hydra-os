@@ -40,6 +40,8 @@ extern crate alloc;
 mod hid;
 mod hub;
 mod ports; // wave15 GU
+mod ecm; // wave15 GW
+mod gw; // wave15 GW
 mod storage;
 
 use alloc::vec::Vec;
@@ -370,6 +372,10 @@ struct Xhci {
     /// Root ports lost during the first look (the settle wait waits for as many devices).
     lost_at_start: usize,
     // wave15 GU end
+    // wave15 GW begin
+    /// The proof step's bulk endpoints (`gw.rs`): slot, IN and OUT DCI.
+    gw_eps: Option<(u32, u32, u32)>,
+    // wave15 GW end
 }
 
 // wave15 GU begin
@@ -607,6 +613,7 @@ impl Xhci {
     /// Whether endpoint `dci` of `slot` is a USB disk's bulk endpoint.
     fn is_bulk(&self, slot: u32, dci: u32) -> bool {
         self.devices.iter().any(|d| d.slot == slot && d.msd.as_ref().is_some_and(|m| m.dci_in == dci || m.dci_out == dci))
+            || self.gw_eps.is_some_and(|(s, i, o)| s == slot && (dci == i || dci == o)) // wave15 GW
     }
 
     /// Waits for the next event or 10 ms: the interrupt if there is one, else a sleep.
@@ -1153,6 +1160,11 @@ impl Xhci {
         if let Some(m) = msd {
             return self.setup_storage(di, &dd, m, config_value);
         }
+        // wave15 GW begin: the proof step on QEMU's usb-net (gw.rs)
+        if (vendor, product) == (gw::VENDOR, gw::PRODUCT) && found.is_empty() {
+            return self.gw_proof(di);
+        }
+        // wave15 GW end
         if found.is_empty() {
             // wave11 GH: say so (the log then names the device, e.g. a Wi-Fi adapter Hydra
             // has no driver for yet)
@@ -1584,6 +1596,7 @@ fn main(args: &[&str]) {
         lost: Vec::new(),
         lost_at_start: 0,
         // wave15 GU end
+        gw_eps: None, // wave15 GW
     };
     println!(
         "[usb-driver] xHCI {}.{:02x} at {:#x}: {} ports, {} slots, {}-byte contexts, {}",

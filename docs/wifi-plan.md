@@ -1,0 +1,294 @@
+# Wi-Fi for Hydra: the plan (wave 15, group 15-W)
+
+Written 2026-12-09 for the lead and the user, who picks the route. This is a plan, not
+code: the only code is a small proof step in usb-driver (see "Proof step").
+
+**In short.** The NUC's adapter (TP-Link Archer T2UB Nano, a Realtek RTL8821CU) needs four
+things Hydra does not have: a way for a USB driver other than disks and keyboards to use
+the USB controller, a second network card in net-server, an 802.11 layer with a driver for
+the chip, and the Linux interfaces that `wpa_supplicant` and NetworkManager talk to. The
+recommended order is:
+
+1. **Now, no code:** a small Wi-Fi-to-Ethernet bridge (a travel router in "client" mode,
+   about 20–35 EUR) on the NUC's Ethernet port, if the NUC must be on Wi-Fi before Hydra
+   has a driver.
+2. **First code (about 9–12 agent-days): USB networking without Wi-Fi.** USB tethering from
+   an Android phone and cheap USB Ethernet adapters (CDC-ECM, CDC-NCM, RNDIS). It builds the
+   two pieces Wi-Fi needs anyway (USB device access for other drivers, a second card in
+   net-server) and is testable in QEMU.
+3. **Then (about 27–37 agent-days): route a, a native Rust driver for the RTL8821CU** with a
+   small Hydra 802.11 layer, `wpa_supplicant` from Ubuntu talking nl80211 to it, and then
+   NetworkManager with the KDE network applet.
+
+Porting Linux's Wi-Fi stack through a compatibility layer (route b) is two to three times
+the work and has stalled even at FreeBSD; FreeBSD's own `rtwn` driver (route c) does not
+support this chip at all.
+
+## 1. The hardware
+
+| Item | What we know | Still open |
+|---|---|---|
+| Adapter | TP-Link Archer T2UB Nano: Realtek **RTL8821CU**, Wi-Fi 5 (802.11ac, 1x1, 2.4 + 5 GHz, up to 433 Mbit/s) plus Bluetooth 4.2 on the same chip | the exact USB ID |
+| USB IDs | Reports differ: `0bda:c820` (Realtek's own ID, in Linux's `rtw8821cu` table) or `2357:013c` (TP-Link's ID, **not** in Linux's table) | ask the user (see below) |
+| "CD-ROM" mode | Many RTL8821CU sticks first show up as a USB CD-ROM with the Windows driver (`0bda:1a2b`) and become a Wi-Fi adapter only after a SCSI "eject" (Linux: `usb_modeswitch -KW -v 0bda -p 1a2b`) | whether this one does |
+| Linux driver | `rtw88_8821cu` (mainline since Linux 6.2), firmware `rtw88/rtw8821c_fw.bin`; the source is dual-licensed **GPL-2.0 OR BSD-3-Clause** | — |
+| NUC | i5-4250U, Intel xHCI (Hydra's usb-driver runs it, with MSI), I218-V Ethernet (Hydra's e1000 driver) | — |
+
+**The NUC logs** (`E:\hydra-nuc\logs-*`, 10 boots) never had the adapter plugged in (the
+checklist says to unplug it): they list a hub `1a40:0101`, a keyboard `045e:082c`, a
+Logitech receiver `046d:c52b` and the stick `0781:cfcb`, nothing else. So the ID must come
+from the user. The quickest way needs no Hydra run: Windows' Device Manager, the adapter,
+Properties, Details, "Hardware Ids" (`USB\VID_xxxx&PID_yyyy`). On the next NUC run with
+the adapter plugged in, Hydra's log also names it (`no Hydra driver for it; ignored`, or, in
+CD-ROM mode, a `USB disk` line with "Realtek" in the name).
+
+## 2. What Hydra has today and what is missing
+
+### 2.1 USB (userland/drivers/usb-driver)
+
+| Need | Today | Missing |
+|---|---|---|
+| Control transfers (the chip's registers: vendor request 0x05, 1/2/4 bytes; the firmware: control writes of 196 bytes, about 750 of them) | yes, one at a time, synchronous (`control_ms`); measured in QEMU: see "Proof step" | nothing for a start; a batched form later for speed |
+| Bulk OUT (frames to send, the chip's H2C commands and reserved pages; the 8821CU has 2–4 bulk OUT endpoints mapped to queues) | yes, for USB disks only (`storage.rs`); proof step: works for any device | several endpoints per device outside storage |
+| Bulk IN (received frames, aggregated by the chip into up to 32 KiB buffers) with **several transfers queued** (Linux keeps 8 in flight) | one transfer at a time, the caller waits | a queue of IN transfers that stays filled, and completions handed out as they come |
+| Interrupt IN | HID and hubs only | not used by rtw88 (it never submits one) |
+| A driver in another process using the controller | **no**: disks and HID are inside usb-driver; there is no protocol for "claim this interface, move these transfers" | the main USB gap (step U1) |
+| Hot-plug | yes (port changes, hubs) | telling the other driver |
+| CD-ROM mode switch | no; such a stick would be set up as a USB disk | an "eject" for the known Realtek IDs (small) |
+| Bandwidth | the disk path moves 120 KiB per command; the pool runs from a USB stick on the NUC | Wi-Fi 5 at 1x1 needs about 20–40 MB/s at most; the USB 2 port gives about 35–40 MB/s, so the stick is USB-limited anyway |
+
+Security note: a USB device cannot reach the host's memory by itself (only the xHCI does
+DMA, into buffers usb-driver hands it, inside usb-driver's IOMMU domain). A misbehaving
+Wi-Fi chip can only send bad data, never read or write memory: unlike a PCIe card.
+
+### 2.2 The network stack (net-server, the e1000 driver, lx-net)
+
+| Need | Today | Missing |
+|---|---|---|
+| A card driver hands frames over | e1000-driver (8254x, 82574, I217/I218/I219) answers `MSG_NET_*` on **one** endpoint (`ENDPOINT_NET_DEV` 0x22): frames in batches through its window, the interrupt forwarded to net-server. (There is no virtio-net driver; QEMU tests use e1000.) | a second card: a second endpoint (or a card list), started when the adapter appears |
+| Interfaces | net-server has one card interface `eth0` (`GLOBAL_INTERFACE`), plus loopback and veth/epair pairs per network namespace (wave 13) | several card interfaces: names (`wlan0`, `usb0`), one address set each, a default route that prefers the wired one, carrier changes |
+| DHCP | net-server's own client, for `eth0`, started when the link is up | the same per interface; later leave it to NetworkManager when it manages the interface |
+| DNS | net-server's resolver | per-interface servers (DHCP gives them) |
+| Routing netlink (`ip link/addr/route`) | dumps and changes (lx-net `rtnl.rs`) | **change notifications** to multicast groups (`RTMGRP_LINK` etc.; wpa_supplicant and NetworkManager wait for them) |
+| Interface ioctls (`SIOCGIF*`) | the kernel answers the get-only ones | none |
+| Raw frames (`AF_PACKET`) | not yet; **15-E is adding it** | wpa_supplicant's EAPOL frames (unless sent over nl80211) and NetworkManager's DHCP client use it |
+
+### 2.3 The 802.11 layer
+
+Hydra has nothing here. What a station (client) needs, and who does it on the RTL8821CU
+(the chip's firmware does more than on older chips):
+
+| Part | Who does it | Notes |
+|---|---|---|
+| Power-on, efuse (MAC address, calibration), MAC/baseband/RF set-up tables | the driver | the tables are data (about 4,000 register writes); converted mechanically from rtw88 |
+| Firmware download | the driver | 196-byte control writes, then the chip checks it and starts its MCU |
+| Scanning (switching channels, probe requests, collecting beacons) | the driver and the 802.11 layer (software scan, as rtw88 does) | passive on channels the regulatory rules say so |
+| Authentication, association, deauthentication | the 802.11 layer (frames built in software) | SAE (WPA3) authentication frames come from `wpa_supplicant` |
+| Data path: 802.11 to Ethernet frames and back (LLC/SNAP, QoS), A-MPDU receive reordering | the 802.11 layer | aggregation on transmit: the chip, told by the driver |
+| Rate control | **the chip's firmware** (rtw88 sets it up with H2C commands) | no Minstrel needed |
+| Encryption (CCMP, GCMP) | **the chip** (keys in its CAM table) | management frame protection (PMF, needed for WPA3): software BIP for group frames |
+| Power save | firmware LPS, told by the driver | later |
+| Bluetooth coexistence | firmware plus a coexistence table the driver writes (the stick's Bluetooth shares the 2.4 GHz antenna) | "Wi-Fi only" settings first; Bluetooth is a separate USB interface and out of scope |
+| Regulatory domain | see 2.5 | |
+
+### 2.4 WPA2 and WPA3
+
+`wpa_supplicant` (Ubuntu package) does all the key work in user space: PSK/SAE, the 4-way
+handshake, group key updates. The kernel side only has to carry frames and **install keys
+into the chip** (`NL80211_CMD_NEW_KEY`, then `SET_STATION` "authorized"). Hydra has no
+supplicant interface today. WPA3 (SAE) needs the "SME in user space" path
+(`NL80211_CMD_AUTHENTICATE` with SAE data, or external authentication) and PMF. Enterprise
+WPA (802.1X with certificates) works through the same supplicant later, with no extra
+kernel work.
+
+### 2.5 Regulatory domain
+
+The chip's efuse holds a country/channel plan; Linux adds `wireless-regdb`
+(`regulatory.db`, signed). Plan: start with a conservative world domain (active scans only
+on channels 1–11 and 36–48; passive elsewhere; no radar (DFS) channels for transmitting
+until a country is set; never an access point). The user's country then comes from a
+setting (`iw reg set XX`, NetworkManager, or a Hydra setting) and narrows or opens channels
+from `regulatory.db` (whose signature is checked against the key in Ubuntu's package).
+
+### 2.6 The user interface
+
+| Stage | What the user gets | Needs |
+|---|---|---|
+| 1 | Hydra shell: `wifi scan`, `wifi connect SSID` (asks the passphrase), `wifi status` | the driver and a small built-in config; the key handed to `wpa_supplicant` |
+| 2 | `wpa_supplicant` + `wpa_cli` / `iw` from the Ubuntu root | nl80211 (2.7) |
+| 3 | KDE's network applet (plasma-nm) through NetworkManager, `nmcli` | NetworkManager installed in the image, udev data for the interface, rfkill, AF_PACKET or NetworkManager's DHCP left to net-server |
+
+### 2.7 What Linux programs need from the kernel and the Linux layer
+
+| Interface | Used by | Hydra today |
+|---|---|---|
+| **nl80211 over generic netlink** (`socket(AF_NETLINK, .., NETLINK_GENERIC)`; the `nlctrl` family lookup; nl80211 commands and its multicast groups `config`, `scan`, `mlme`, `regulatory`) | wpa_supplicant, iw, NetworkManager, KDE's applet through NM | **none**: lx-net's netlink takes only `NETLINK_ROUTE` and `NETLINK_KOBJECT_UEVENT` (others: `EAFNOSUPPORT`) |
+| The nl80211 subset for a station: `GET_WIPHY`, `GET_INTERFACE`, `GET_PROTOCOL_FEATURES`, `TRIGGER_SCAN`, `GET_SCAN` (+ scan events), `AUTHENTICATE`, `ASSOCIATE`, `DEAUTHENTICATE`, `DISCONNECT`, `NEW_KEY`/`SET_KEY`/`DEL_KEY`, `SET_STATION` (authorized), `GET_STATION` (signal, rates), `REGISTER_FRAME` + `FRAME` (SAE, action frames), `SET_INTERFACE` (station mode), `GET_REG`/`REQ_SET_REG`, `SET_POWER_SAVE`, `CONTROL_PORT_FRAME` (EAPOL without AF_PACKET) | the same | none |
+| **rfkill**: `/dev/rfkill` (events, block/unblock), `/sys/class/rfkill/rfkill0/{type,soft,hard,name}` | NetworkManager, KDE (flight mode) | none |
+| **`/sys/class/net/<if>`** (`type`, `address`, `ifindex`, `flags`, `operstate`, `carrier`, `mtu`, `uevent` with `DEVTYPE=wlan`, `wireless/`, `phy80211` link) | NetworkManager (through udev), iw, KDE's System Monitor | **none**: there is no `/sys/class/net` at all (System Monitor uses netlink) |
+| **`/sys/class/ieee80211/phy0`** (`index`, `macaddress`, `name`) | iw, NetworkManager | none |
+| udev data (`/run/udev/data/n<ifindex>`) | NetworkManager decides which devices to manage from it | the kernel writes udev data for sound and input already; not for network devices |
+| **Wireless extensions** ioctls (`SIOCGIWNAME` 0x8B01, ...) | old tools (`iwconfig`); some programs use `SIOCGIWNAME` to ask "is this wireless?" | not answered (`EINVAL`); answering `SIOCGIWNAME` alone is enough |
+| rtnetlink change notifications, `IFLA_WIRELESS`, `IFLA_OPERSTATE` | wpa_supplicant, NetworkManager | dumps yes, notifications no |
+| `AF_PACKET` with `ETH_P_EAPOL` / `ETH_P_IP` | wpa_supplicant (`l2_packet`), NetworkManager's DHCP | 15-E is adding it |
+| D-Bus system bus | NetworkManager, wpa_supplicant's D-Bus API, plasma-nm | yes (polkit, SDDM use it) |
+| polkit rules for "change network settings" | plasma-nm | Hydra's polkit is there (wave 4); a rule for group `netdev` or the session user |
+
+## 3. Routes compared
+
+| Route | What | Agent-days to WPA2 + NetworkManager | Risk | Linux code reused |
+|---|---|---|---|---|
+| **a. Native ring-3 driver (recommended)** | A Rust service `wifi-rtw88` (driver logic of rtw88 for the 8821C only) + a small Hydra 802.11 station layer + an nl80211 subset in lx-net, with Ubuntu's `wpa_supplicant` and NetworkManager on top | **27–37** (after the USB and net-server steps U1, N1: +5–7) | medium: chip init is fiddly (many tables, calibration), but rtw88 is clean and readable; one chip only | rtw88 as the reference (dual GPL/BSD, so a translation is fine); its tables converted by a script; wpa_supplicant and NM unchanged |
+| b. rtw88 + mac80211 + cfg80211 C code on a Linux-compatibility shim | Compile Linux's Wi-Fi stack (about 150,000 lines of C) as a ring-3 service against a Hydra "LinuxKPI" (sk_buff, work queues, timers, RCU, locks, USB URBs, firmware loader, net_device, generic netlink) | **45–70** | high: FreeBSD's LinuxKPI has taken years and its **USB part is still unfinished** (2025: rtw88 USB builds, not confirmed working; its rtw88 still says a/b/g only). Hydra has no C driver runtime at all yet | almost everything, and nl80211 comes for free; later other chips (Intel iwlwifi, MediaTek mt76) on the same shim |
+| c. FreeBSD `rtwn` + `net80211` | Port FreeBSD's kernel driver and 802.11 stack | not possible for this chip | — | `rtwn` supports RTL8188E, 8192C, 8192E, 8812A and **8821A only, not the 8821C**; FreeBSD's own rtw88 USB is unfinished. Hydra's FreeBSD personality runs FreeBSD **programs**, not kernel drivers, so it does not help |
+| **d. USB Ethernet / phone tethering (do first)** | Class drivers for CDC-ECM, CDC-NCM and RNDIS on the new USB access, as a second card in net-server | **9–12** including U1 and N1 (the class drivers alone: 3–4) | low: open, simple specs; QEMU has a `usb-net` device (ECM and RNDIS) and the proof step already talks to it | none needed |
+| e. A Wi-Fi bridge box | A travel router (TP-Link TL-WR802N, GL.iNet Opal and the like) in client/WISP mode, cable to the NUC | **0** | none | — |
+
+Notes on d: Android phones tether over RNDIS (newer ones also NCM); iPhones use Apple's
+own protocol (not covered). Most cheap USB 3 Ethernet adapters use a Realtek RTL8153,
+which has a CDC-ECM configuration (covered); ASIX AX88179 adapters use a vendor protocol
+(not covered).
+
+Why a over b: Wi-Fi frames come from anyone in radio range, so the code that parses them
+should be small, in Rust, and in its own ring-3 process (a crash restarts it). Route a
+keeps it that way and reuses what Hydra already does well (ring-3 drivers, the Linux layer
+in services). Route b would bring about 150,000 lines of kernel C into a ring-3 process and
+a large API shim that every Linux update can break; it pays off only if many Wi-Fi chips
+are wanted. If the user later wants Intel or MediaTek cards too, b can still be done then,
+and the nl80211 work of a is not lost (programs see the same interface).
+
+## 4. Design of route a
+
+```
+ wpa_supplicant / NetworkManager / iw / plasma-nm      (Ubuntu programs)
+        | nl80211 (generic netlink), rtnetlink, AF_PACKET, /sys, /dev/rfkill
+ lx-net (genl + nl80211 relay)  linux-server (/sys/class/net, ieee80211, rfkill)
+        | MSG_WIFI_* (new endpoint)                    | MSG_NETS_* (as today)
+ wifi-rtw88 (new ring-3 service)  -- 802.3 frames -->  net-server (wlan0 next to eth0)
+   802.11 station layer, rtw8821c chip code
+        | MSG_USBDEV_* (new: claim interface, control, bulk queues)
+ usb-driver (xHCI)  --DMA-->  RTL8821CU
+```
+
+- **usb-driver** gets a small device protocol (new endpoint, `MSG_USBDEV_*`): list devices
+  with their descriptors; claim an interface (only the supervisor-approved driver may);
+  control transfers (single, and a batch of register writes for speed); bulk OUT
+  submissions; bulk IN queues that usb-driver keeps filled and whose completions it hands
+  out in batches through the client's window (like the e1000 receive batches). Hot-plug is
+  a notification. The Wi-Fi parser never runs inside usb-driver, which also serves the pool
+  disk.
+- **wifi-rtw88** is started by the supervisor when usb-driver reports a known ID (the
+  ID table of rtw8821cu plus TP-Link's), after the CD-ROM eject if needed. It reads the
+  firmware from the pool (`/lib/firmware/rtw88/rtw8821c_fw.bin`, Ubuntu's linux-firmware;
+  or embedded like the drivers) and loads it only if its SHA-256 matches a built-in list.
+- **net-server** gets a card list: each card an endpoint, a name and its own address set;
+  `wlan0` speaks the same `MSG_NET_*` frame protocol as e1000 (Ethernet frames, so
+  net-server needs no 802.11 knowledge). DHCP per card; the default route prefers a wired
+  link with carrier.
+- **lx-net** gets `NETLINK_GENERIC`: the `nlctrl` family and an `nl80211` family whose
+  messages it checks (attribute lengths, `CAP_NET_ADMIN` for changes) and relays to
+  wifi-rtw88; events go back to the sockets in the multicast groups. Key attributes are
+  wiped after use and never logged.
+- **linux-server** adds `/sys/class/net/*`, `/sys/class/ieee80211/phy0`, `/sys/class/rfkill`
+  and the udev data; `/dev/rfkill` is a small character device (block/unblock turns the
+  radio off in wifi-rtw88).
+
+### Security
+
+| Rule | How |
+|---|---|
+| Keys stay in the supplicant and the driver service | PMK/PTK/GTK are derived in wpa_supplicant; only the temporal keys go to wifi-rtw88 (through lx-net, which copies and wipes them, no logging), which writes them into the chip's key table and keeps no copy (after a driver restart the supplicant reconnects) |
+| Over-the-air frames are parsed in ring 3 | wifi-rtw88 is its own process with no DMA, no device memory and no rights beyond its USB interface and its net-server and lx-net endpoints; the parsers (information elements, frame headers, A-MPDU reorder) are safe Rust with bounds checks, unit-tested and fuzzed on the host; a crash restarts it (the 30 s ladder) |
+| Firmware is checked | SHA-256 of the blob against a list in the driver (per linux-firmware version); a mismatch refuses to load and says so. The chip cannot reach host memory over USB, so even a bad blob cannot attack the host directly (it could still misbehave on the air) |
+| Who may change Wi-Fi | nl80211 changes need `CAP_NET_ADMIN` (as on Linux); NetworkManager's polkit rules for the desktop user |
+| Regulatory limits | a world domain until a country is set; no access-point or monitor mode in the first version |
+
+## 5. Tests without the hardware
+
+| How | What it covers | Cost |
+|---|---|---|
+| **Host unit tests** (cargo, like `tests/host-w15-w`) | frame parsing and building, IE parsing, A-MPDU reordering, the nl80211 attribute checks, the efuse parser, the chip's descriptor formats; crypto against the IEEE 802.11 test vectors (PBKDF2-PSK, PRF, CCMP, BIP) where Hydra does crypto | free; most of the logic |
+| **Fuzzing** the frame parsers on the host | crash-freedom on hostile frames | free |
+| **A simulated radio** (`hwsim` mode of wifi-rtw88): the 802.11 layer against a software access point in the same test (beacons, open and WPA2 association with a fixed PSK), the frames passed in memory | the whole station layer and the nl80211 path with the real wpa_supplicant in a QEMU VM, without a chip | 2–3 agent-days, part of step W4 |
+| **QEMU `usb-net`** | the USB device protocol, net-server's second card, route d (ECM, RNDIS) | free (the proof step uses it) |
+| **USB passthrough of a real adapter** on the lead's PC: `usbipd-win` attaches it to WSL, QEMU takes it with `-device usb-host,vendorid=0x0bda,productid=0xc820` | the real chip end to end in a VM, before NUC runs | an adapter: **buy a second RTL8821CU stick** (any brand with `0bda:c820` or `0bda:c811`, about 10–15 EUR; the same Archer T2UB Nano is fine); a phone hotspot as the access point (it offers open, WPA2 and WPA3) |
+| NUC runs | the final check of each step | the user's time; one run per step |
+
+usbip adds about a millisecond to each control transfer, so the chip's set-up is slower in
+the VM (seconds), which does not matter for testing.
+
+## 6. The steps
+
+Each step ends with something the user can test on the NUC. Agent-days are for one group.
+
+| Step | What | Agent-days | Test on the NUC |
+|---|---|---|---|
+| 0 | Collect the adapter's USB ID (Windows Device Manager, or a Hydra boot with it plugged in); decide on a bridge box if Wi-Fi is needed now | 0 | the ID in the report |
+| **U1** | usb-driver device protocol (`MSG_USBDEV_*`): claim an interface, control and bulk transfers, bulk IN queues, hot-plug notes; the Realtek CD-ROM eject | 3–4 | the adapter shows up (and leaves CD-ROM mode) in the log |
+| **N1** | net-server with several cards (`eth0` + `usb0`/`wlan0`), DHCP per card, default route choice, rtnetlink link notifications | 3–4 | unchanged behaviour on Ethernet; QEMU with two cards |
+| **D1** | CDC-ECM, CDC-NCM and RNDIS class driver (route d) | 3–4 | Android USB tethering: Firefox over the phone with the Ethernet cable unplugged |
+| W1 | wifi-rtw88 bring-up: power-on, efuse (MAC), firmware download with the hash check, MAC/BB/RF tables, receive path; `wifi scan` in the Hydra shell | 6–8 | the list of networks around the NUC |
+| W2 | 802.11 station layer: open authentication, association, data path, A-MPDU reorder, `wlan0` in net-server | 5–6 | an open phone hotspot: DHCP and Firefox over Wi-Fi |
+| W3 | nl80211 in lx-net, `/sys/class/net`, `/sys/class/ieee80211`, rfkill, `SIOCGIWNAME`; `wpa_supplicant` and `iw` from Ubuntu; key install (WPA2-PSK) | 6–8 | the home network with WPA2 via `wpa_supplicant` (shell: `wifi connect`) |
+| W4 | WPA3-SAE and PMF; the simulated radio for VM tests | 3–5 | the home network with WPA3 (if the router has it) |
+| W5 | NetworkManager + plasma-nm in the image: udev data, polkit, DHCP handover; the KDE applet | 4–6 | connect from the KDE panel; reconnect after a restart |
+| W6 | Power save, roaming between access points, regulatory per country, Bluetooth coexistence settings, recovery after the driver restarts | 3–5 | a day on Wi-Fi without drop-outs |
+
+Totals: route d (U1, N1, D1) **9–12**; Wi-Fi on top (W1–W6) **27–38**; everything about
+**36–50 agent-days**. Wi-Fi without the KDE applet (to W3) is about **26–32** from today.
+
+## 7. Proof step (done in this wave)
+
+**What it proves:** that usb-driver can drive a USB network device that is neither a disk
+nor HID (a second configuration, an alternate setting, a bulk IN/OUT pair), move Ethernet
+frames both ways, and how fast its control and bulk transfers are. It does not prove
+anything about the RTL8821CU itself.
+
+**How:** `userland/drivers/usb-driver/src/gw.rs` (pure parts in `ecm.rs`, host tests in
+`tests/host-w15-w`) runs once while the device is set up, and only for vendor 0525 product
+a4a2 (QEMU's `usb-net`). The VM:
+`HYDRA_QEMU_EXTRA="-netdev user,id=un1 -device usb-net,netdev=un1,bus=xhci.0"` with
+`--usb` (QEMU's xHCI), via `scratch/quick102.sh`.
+
+**Results:** in QEMU (KVM, 2 CPUs; `usb-net` is a full-speed device with 64-byte packets), run
+`gw1` of 2026-12-09, all steps passed:
+
+| Test | Result |
+|---|---|
+| Control IN, GET_DESCRIPTOR 18 bytes, 500 times | 500 of 500, **5,692 per second** (0.18 ms each) |
+| Control OUT without data, 500 times | 500 of 500, **5,078 per second** |
+| Finding the CDC Ethernet configuration (the device's second one) | configuration 1, interfaces 0 and 1 (alternate 1), bulk IN 0x82 / OUT 0x02, MAC 52:54:00:12:34:56 |
+| DHCP DISCOVER out, OFFER in | OFFER of 10.0.2.15 from 10.0.2.2 (QEMU's user network), **6.1 ms** after the DISCOVER |
+| Bulk OUT, 196-byte frames | 5,789 per second one at a time; **16,005 per second** with 16 queued |
+| Bulk OUT, 1,514-byte frames | 9.0 MB/s one at a time; **24.9 MB/s** with 16 queued |
+
+The device was left configured; the keyboard and tablet set up after it worked as before,
+and the shell came up normally.
+
+What it means for the plan:
+- **Control transfers are fast enough.** The RTL8821CU's set-up is a few thousand
+  register accesses plus about 750 firmware writes: at about 5,000 a second (QEMU; real
+  USB 2 hardware is limited to a few thousand by the bus's 125 µs microframes) that is one
+  to two seconds, like Linux. No batching is needed for a start.
+- **Bulk transfers work for any device, and queueing matters:** with 16 transfers queued
+  instead of one at a time the rate is 2.8 times higher. The device protocol (step U1) must
+  keep several bulk transfers in flight, in both directions, rather than the disk path's
+  one at a time.
+- **Route d is mostly there:** the ECM function, the frames and the DHCP exchange worked on
+  the first try; what is missing is the plumbing (U1, N1), not the USB part.
+- Not shown: real-hardware rates (QEMU's numbers measure the software path, not the wire),
+  bulk IN rates under load, the RTL8821CU itself.
+
+## 8. Open questions for the user
+
+1. **The adapter's USB ID** (Device Manager > the adapter > Properties > Details > Hardware
+   Ids, e.g. `USB\VID_0BDA&PID_C820`). Does it first appear as a CD-ROM drive?
+2. **Is a bridge box or phone tethering acceptable** until Wi-Fi works? Which phone
+   (Android works with route d; iPhone does not)?
+3. **Which security does the home network use**: WPA2-Personal, WPA3-Personal, or mixed?
+   Any enterprise (802.1X) network to join?
+4. **Country** for the regulatory domain.
+5. **Bluetooth** of the same stick: wanted later (a separate piece of work), or not at all?
+6. **Buying a second RTL8821CU stick** (about 10–15 EUR) for the lead's PC, so most testing
+   needs no NUC runs?
+7. The route: **d first, then a** (recommended), or straight to a, or b?
