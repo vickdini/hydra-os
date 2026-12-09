@@ -468,6 +468,10 @@ thread_local! {
     pub static PCI_CONFIG: RefCell<BTreeMap<(u8, u8, u8, u8), u32>> = const { RefCell::new(BTreeMap::new()) };
 }
 
+/// wave15 GE: every function of a class (the fake has one per class).
+pub fn find_all_class(class: u8, subclass: u8) -> Vec<PciDevice> {
+    find_class(class, subclass).into_iter().collect()
+}
 pub fn find_class(class: u8, subclass: u8) -> Option<PciDevice> {
     PCI.with_borrow(|m| m.get(&(class, subclass)).copied())
 }
@@ -541,6 +545,20 @@ pub struct Disk {
     pub table: Option<(crate::fs::gpt::Kind, crate::fs::gpt::Guid)>,
     pub parts: Vec<Partition>,
     pub generation: u64,
+    /// wave15 GE: an NVMe namespace's controller facts (none on the host).
+    pub nvme: Option<NvmeFacts>,
+}
+
+/// wave15 GE: mirror of the kernel's `blockdev::NvmeFacts`.
+#[derive(Clone, Debug, Default)]
+pub struct NvmeFacts {
+    pub serial: String,
+    pub firmware: String,
+    pub nsid: u32,
+    pub cntlid: u16,
+    pub vid: u16,
+    pub wctemp: u16,
+    pub cctemp: u16,
 }
 
 impl Disk {
@@ -585,6 +603,7 @@ pub fn add_disk(name: &str, bytes: u64) -> usize {
                 table: None,
                 parts: Vec::new(),
                 generation: 0,
+                nvme: None,
             },
             data: vec![0; bytes as usize],
             fail: None,
@@ -609,6 +628,29 @@ pub mod blockdev {
             Some(d) => d.fail.map_or(Ok(()), Err),
         })
     }
+    // wave15 GE begin: *stubs* no NVMe disks on the host (tests in host-w15-e)
+    pub fn part_name(disk: &str, n: u32) -> String {
+        if disk.ends_with(|c: char| c.is_ascii_digit()) {
+            format!("{}p{}", disk, n)
+        } else {
+            format!("{}{}", disk, n)
+        }
+    }
+    pub fn ordinal(idx: usize) -> usize {
+        idx
+    }
+    pub fn by_ordinal(nvme: bool, k: usize) -> Option<usize> {
+        (!nvme && DISKS.with_borrow(|d| k < d.len())).then_some(k)
+    }
+    #[allow(clippy::type_complexity)]
+    pub fn nvme_admin(
+        _idx: usize,
+        _cmd: &crate::fs::nvmecmd::AdminCmd,
+        _data: &mut [u8],
+    ) -> Result<(crate::fs::nvmecmd::AdminOut, usize), (i64, Option<crate::fs::nvmecmd::AdminOut>)> {
+        Err((-95, None))
+    }
+    // wave15 GE end
     pub fn disks() -> Vec<Disk> {
         DISKS.with_borrow(|d| d.iter().map(|d| d.disk.clone()).collect())
     }
