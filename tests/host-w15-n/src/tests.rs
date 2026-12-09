@@ -225,12 +225,15 @@ fn listpids() {
 
 #[test]
 fn semwait_and_stack_args() {
-    assert_eq!(semwait_deadline(1, 1, 2, 5, 1000), Ok(2_000_001_005));
-    assert_eq!(semwait_deadline(1, 0, 2, 5, 1000), Ok(2_000_000_005), "absolute");
-    assert_eq!(semwait_deadline(0, 1, 2, 5, 1000), Err(EINVAL), "no timeout");
-    assert_eq!(semwait_deadline(1, 1, 0, 1_000_000_000, 0), Err(EINVAL));
-    assert_eq!(semwait_deadline(1, 1, u64::MAX, 0, 0), Err(EINVAL), "negative seconds");
-    assert_eq!(semwait_deadline(1, 1, i64::MAX as u64, 999_999_999, u64::MAX - 1), Ok(u64::MAX), "saturates");
+    assert_eq!(semwait_deadline(1, 1, 2, 5, 1000, 7), Ok(2_000_001_005));
+    // absolute: calendar time; 2 s from the realtime clock's now = 2 s from the boot clock's
+    let rt = 1_765_000_000 * 1_000_000_000u64;
+    assert_eq!(semwait_deadline(1, 0, 1_765_000_002, 5, 1000, rt), Ok(2_000_001_005), "absolute");
+    assert_eq!(semwait_deadline(1, 0, 2, 5, 1000, rt), Ok(1000), "absolute, already passed");
+    assert_eq!(semwait_deadline(0, 1, 2, 5, 1000, 0), Err(EINVAL), "no timeout");
+    assert_eq!(semwait_deadline(1, 1, 0, 1_000_000_000, 0, 0), Err(EINVAL));
+    assert_eq!(semwait_deadline(1, 1, u64::MAX, 0, 0, 0), Err(EINVAL), "negative seconds");
+    assert_eq!(semwait_deadline(1, 1, i64::MAX as u64, 999_999_999, u64::MAX - 1, 0), Ok(u64::MAX), "saturates");
     assert_eq!(stack_arg_addr(0x1000, 7), Some(0x1008));
     assert_eq!(stack_arg_addr(0x1000, 8), Some(0x1010));
     assert_eq!(stack_arg_addr(0x1000, 6), None);

@@ -61,6 +61,11 @@ pub fn interp_agrees(pers: TaskPersonality, interp_head: &[u8], _interp: &str) -
     }
 }
 
+/// *stub* (wave15 GN) The macOS thread tables: nothing kept here.
+pub mod mac_thread {
+    pub fn on_exit(_pid: u64) {}
+}
+
 /// *stub* (wave12 GFN) The kqueue hooks of `fd.rs` and `proc.rs`: no kqueues here.
 pub mod fbsd_kq {
     pub fn fork_kqueue<T>(_d: &T) -> Option<Option<T>> {

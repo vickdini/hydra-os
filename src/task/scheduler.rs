@@ -1350,6 +1350,11 @@ impl Scheduler {
                     unsafe { core::ptr::write_unaligned(s.port_slot as *mut u64, port) };
                 }
             }
+            if flags & CLONE_THREAD == 0 {
+                // fork/vfork: the child keeps libpthread's registration, copied before it can
+                // run (and exec, or create a thread)
+                crate::personality::mac_thread::on_fork(parent_tgid, child_id.0 as u64);
+            }
         }
         // wave15 GN end
         let child_ldt = self.tasks[curr_idx].ldt.as_ref().and_then(|h| {

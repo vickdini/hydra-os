@@ -1216,6 +1216,7 @@ pub mod personality {
             None
         }
         pub fn on_exec(_pid: u64) {}
+        pub fn on_fork(_parent: u64, _child: u64) {}
     }
     // wave15 GN end
     use crate::task::TaskPersonality;

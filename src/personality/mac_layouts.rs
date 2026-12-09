@@ -632,10 +632,12 @@ pub fn pid_list(pids: &[u32], room: usize) -> Vec<u8> {
 // ----------------------------------------------------------------------
 
 /// `__semwait_signal`'s wait (no semaphores: Hydra's libsystem_kernel shim sleeps with it):
-/// the deadline in boot-clock nanoseconds for `(timeout, relative, sec, nsec)` at `now`
-/// (absolute times are in Mach time, nanoseconds since boot here), or an errno: a negative or
-/// over-long `nsec` is `EINVAL`; no timeout at all is `EINVAL` too (nothing could wake it).
-pub fn semwait_deadline(timeout: u64, relative: u64, sec: u64, nsec: u64, now: u64) -> Result<u64, i64> {
+/// the deadline in boot-clock nanoseconds for `(timeout, relative, sec, nsec)` at `now` (boot
+/// clock) and `now_rt` (realtime clock, nanoseconds since 1970: an absolute time is calendar
+/// time, as XNU's `nanotime`), or an errno: a negative or over-long `nsec` is `EINVAL`; no
+/// timeout at all is `EINVAL` too (nothing could wake it). An absolute time already passed is
+/// `now`.
+pub fn semwait_deadline(timeout: u64, relative: u64, sec: u64, nsec: u64, now: u64, now_rt: u64) -> Result<u64, i64> {
     const EINVAL: i64 = -22;
     if timeout == 0 {
         return Err(EINVAL);
@@ -645,7 +647,7 @@ pub fn semwait_deadline(timeout: u64, relative: u64, sec: u64, nsec: u64, now: u
         return Err(EINVAL);
     }
     let t = (sec as u64).saturating_mul(1_000_000_000).saturating_add(nsec as u64);
-    Ok(if relative != 0 { now.saturating_add(t) } else { t })
+    Ok(now.saturating_add(if relative != 0 { t } else { t.saturating_sub(now_rt) }))
 }
 
 /// The 8th argument of an 8-argument BSD call (`psynch_cvwait`'s `nsec`, `kevent_qos`'s

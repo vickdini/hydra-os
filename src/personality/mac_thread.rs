@@ -22,11 +22,13 @@
 //!   mach-server's work loops).
 //! - **psynch** (`psynch_mutexwait`/`mutexdrop`, `cvwait`/`cvsignal`/`cvbroad`/`cvclrprepost`)
 //!   for the mutexes that ask for the kernel (`PTHREAD_MUTEX_POLICY_FAIRSHARE_NP`): a wait
-//!   queue per object of the caller's address space, with XNU's "prepost" for a drop that
-//!   comes before its waiter. Keys are private to the address space: a process cannot wait on
+//!   queue per object of the calling process, with XNU's "prepost" for a drop that
+//!   comes before its waiter. Keys are private to the process: a process cannot wait on
 //!   or wake another process's objects (process-shared psynch objects are not supported).
 //! - **`__semwait_signal`** with no semaphores (Hydra's libsystem_kernel sleeps with it):
 //!   a timed wait, `ETIMEDOUT` when the time passed, `EINTR` for a signal.
+//! - **Lifetime:** a process's registration, semaphores and psynch objects are dropped when it
+//!   ends ([`on_exit`]); objects with only a prepost are capped per process.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -54,25 +56,32 @@ fn tgid() -> u64 {
     crate::compat::linux::proc::current_ids().1
 }
 
-/// Drops the registrations of processes that are gone (called when a new one is made).
-fn sweep(m: &mut BTreeMap<u64, ml::Registration>) {
-    if m.len() > 64 {
-        m.retain(|&pid, _| crate::compat::linux::proc::process_exists(pid) && !crate::compat::linux::proc::has_exited(pid));
-    }
-}
-
 /// A new program in process `pid` (exec): it registers again.
 pub fn on_exec(pid: u64) {
-    REGS.lock().remove(&pid);
+    x86_64::instructions::interrupts::without_interrupts(|| REGS.lock().remove(&pid));
 }
 
-/// `fork`'s child keeps its parent's registration (XNU copies it with the proc).
+/// `fork`'s child keeps its parent's registration (XNU copies it with the proc). Called by
+/// the scheduler while it builds the child (`spawn_clone`, scheduler lock held), so the copy
+/// is there before the child can run, exec or create a thread; no sweep here (it would ask
+/// the process table).
 pub fn on_fork(parent: u64, child: u64) {
-    let mut m = REGS.lock();
-    if let Some(r) = m.get(&parent).copied() {
-        sweep(&mut m);
-        m.insert(child, r);
-    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut m = REGS.lock();
+        if let Some(r) = m.get(&parent).copied() {
+            m.insert(child, r);
+        }
+    });
+}
+
+/// Process `pid` ended (its last thread): its registration, semaphores and psynch objects go,
+/// so nothing of it is left in the kernel's tables.
+pub fn on_exit(pid: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        REGS.lock().remove(&pid);
+        SEMS.lock().retain(|&(p, _), _| p != pid);
+        OBJS.lock().retain(|k, _| k.space != pid && k.space != pid | SEM_SPACE);
+    });
 }
 
 /// `bsdthread_register(threadstart, wqthread, pthsize, data, data_size, dispatchqueue_offset)`.
@@ -84,18 +93,34 @@ pub fn bsdthread_register(a: [u64; 6]) -> Result<i64, i64> {
     }
     let bytes = if n > 0 { copy_in(data, n).map_err(|_| EFAULT)? } else { Vec::new() };
     let reg = ml::parse_registration(threadstart, wqthread, pthsize, &bytes, if data != 0 { data_size } else { 0 }, dq, crate::memory::vm::USER_SPACE_END)?;
-    {
-        let mut m = REGS.lock();
-        if m.contains_key(&tgid()) {
-            return Err(EINVAL); // one registration per process (XNU)
-        }
-        sweep(&mut m);
-        m.insert(tgid(), reg);
+    let pid = tgid();
+    if x86_64::instructions::interrupts::without_interrupts(|| REGS.lock().contains_key(&pid)) {
+        return Err(EINVAL); // one registration per process (XNU)
     }
+    // The reply first: a failed copy leaves the process unregistered (it may try again)
     if n > 0 {
         copy_out(data, &ml::registration_reply(&bytes, 0)).map_err(|_| EFAULT)?;
     }
-    Ok(0) // no optional features
+    let live = |p: u64| crate::compat::linux::proc::process_exists(p) && !crate::compat::linux::proc::has_exited(p);
+    // (who is alive is asked before REGS is taken: the scheduler takes REGS under its lock)
+    let gone: Vec<u64> = {
+        let keys: Vec<u64> = x86_64::instructions::interrupts::without_interrupts(|| {
+            let m = REGS.lock();
+            if m.len() > 64 { m.keys().copied().collect() } else { Vec::new() }
+        });
+        keys.into_iter().filter(|&p| !live(p)).collect()
+    };
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut m = REGS.lock();
+        for p in &gone {
+            m.remove(p);
+        }
+        if m.contains_key(&pid) {
+            return Err(EINVAL); // another thread registered meanwhile
+        }
+        m.insert(pid, reg);
+        Ok(0) // no optional features
+    })
 }
 
 /// The start of the thread the calling thread is creating, taken by the scheduler while it
@@ -107,10 +132,11 @@ pub fn take_start(creator: u64, child: u64) -> Option<(ml::ThreadStart, u64)> {
 
 /// `bsdthread_create(func, func_arg, stack, pthread, flags)`: the pthread pointer.
 pub fn bsdthread_create(f: &SyscallFrame, a: [u64; 6]) -> Result<i64, i64> {
-    let reg = REGS.lock().get(&tgid()).copied();
+    let pid = tgid();
+    let reg = x86_64::instructions::interrupts::without_interrupts(|| REGS.lock().get(&pid).copied());
     let s = ml::thread_start(reg.as_ref(), a[0], a[1], a[2], a[3], a[4], crate::memory::vm::USER_SPACE_END)?;
     let (me, _) = crate::compat::linux::proc::current_ids();
-    STARTS.lock().insert(me, s);
+    x86_64::instructions::interrupts::without_interrupts(|| STARTS.lock().insert(me, s));
     // VM FS FILES SIGHAND THREAD SYSVSEM: a thread of this process; the registers come from
     // the start above (take_start), not from this frame
     const CLONE: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000 | 0x4_0000;
@@ -134,7 +160,7 @@ pub fn bsdthread_create(f: &SyscallFrame, a: [u64; 6]) -> Result<i64, i64> {
     };
     let tid = crate::compat::linux::dispatch_linux_syscall(&mut g);
     // (taken by the scheduler; still here only when no task was made)
-    STARTS.lock().remove(&me);
+    x86_64::instructions::interrupts::without_interrupts(|| STARTS.lock().remove(&me));
     if tid < 0 {
         return Err(tid);
     }
@@ -218,7 +244,9 @@ pub fn semwait_signal(a: [u64; 6]) -> i64 {
         super::macos::note_missing(334, Some(a[0]));
         return EINVAL;
     }
-    match ml::semwait_deadline(a[2] as u32 as u64, a[3] as u32 as u64, a[4], a[5], crate::arch::pit::now_ns()) {
+    let (rs, rn) = crate::arch::rtc::now();
+    let now_rt = rs.saturating_mul(1_000_000_000).saturating_add(rn as u64);
+    match ml::semwait_deadline(a[2] as u32 as u64, a[3] as u32 as u64, a[4], a[5], crate::arch::pit::now_ns(), now_rt) {
         Ok(d) => sleep_until(d),
         Err(e) => e,
     }
@@ -238,18 +266,40 @@ struct Key {
     kind: Kind,
 }
 
-/// One psynch object: its sleepers (FIFO) and the wakes that came before their waiter.
+/// One psynch object: its sleepers (FIFO), the woken ones not yet back (with `true` when the
+/// object was destroyed under them) and the wakes that came before their waiter.
 #[derive(Default)]
 struct Obj {
     waiters: Vec<TaskId>,
-    woken: Vec<TaskId>,
+    woken: Vec<(TaskId, bool)>,
     prepost: u32,
+}
+
+impl Obj {
+    fn idle(&self) -> bool {
+        self.waiters.is_empty() && self.woken.is_empty() && self.prepost == 0
+    }
 }
 
 static OBJS: Mutex<BTreeMap<Key, Obj>> = Mutex::new(BTreeMap::new());
 
+/// The most objects one process keeps that have only a prepost (nobody waiting): a drop or
+/// signal for an object nobody waits on would otherwise make a new entry each time. Entries
+/// with sleepers are bounded by the process's threads.
+const OBJS_PER_PROCESS: usize = 4096;
+
+/// The space of a semaphore key (beside the process id of psynch keys).
+const SEM_SPACE: u64 = 1 << 63;
+
+/// A wait ended because its object went (`semaphore_destroy`, or the process's objects were
+/// dropped): `KERN_TERMINATED` for a semaphore, a spurious wake-up for psynch.
+const TERMINATED: i64 = -1000;
+
+/// The psynch key space: the process (its threads share it; the process id is dropped from
+/// the tables when the process ends, `on_exit`, so a later process with the same id starts
+/// with none).
 fn space() -> u64 {
-    crate::task::with_current_task_mut(|t| t.mm.as_ref().map_or(t.tgid, |m| alloc::sync::Arc::as_ptr(m) as u64)).unwrap_or(0)
+    tgid()
 }
 
 fn me() -> TaskId {
@@ -272,6 +322,9 @@ fn wait_on(k: Key, deadline: Option<u64>) -> i64 {
         let o = m.entry(k).or_default();
         if o.prepost > 0 {
             o.prepost -= 1;
+            if o.idle() {
+                m.remove(&k);
+            }
             return 0;
         }
         o.waiters.push(task);
@@ -279,13 +332,17 @@ fn wait_on(k: Key, deadline: Option<u64>) -> i64 {
     loop {
         {
             let mut m = OBJS.lock();
-            let o = m.entry(k).or_default();
-            if let Some(i) = o.woken.iter().position(|&t| t == task) {
-                o.woken.remove(i);
-                if o.waiters.is_empty() && o.woken.is_empty() && o.prepost == 0 {
+            // (gone, or this task no longer in it: the object was destroyed or dropped)
+            let Some(o) = m.get_mut(&k) else { return TERMINATED };
+            if let Some(i) = o.woken.iter().position(|&(t, _)| t == task) {
+                let (_, ended) = o.woken.remove(i);
+                if o.idle() {
                     m.remove(&k);
                 }
-                return 0;
+                return if ended { TERMINATED } else { 0 };
+            }
+            if !o.waiters.contains(&task) {
+                return TERMINATED;
             }
             let end = if deadline.is_some_and(|d| crate::arch::pit::now_ns() >= d) {
                 Some(ETIMEDOUT)
@@ -296,7 +353,7 @@ fn wait_on(k: Key, deadline: Option<u64>) -> i64 {
             };
             if let Some(e) = end {
                 o.waiters.retain(|&t| t != task);
-                if o.waiters.is_empty() && o.woken.is_empty() && o.prepost == 0 {
+                if o.idle() {
                     m.remove(&k);
                 }
                 return e;
@@ -309,16 +366,32 @@ fn wait_on(k: Key, deadline: Option<u64>) -> i64 {
 /// Wakes up to `n` sleepers of `k`; with nobody asleep and `prepost`, the next waiter will
 /// not sleep (XNU's prepost). Answers how many were woken.
 fn wake(k: Key, n: usize, prepost: bool) -> usize {
+    wake_as(k, n, prepost, false)
+}
+
+/// [`wake`]; `ended`: the sleepers learn that the object went (`TERMINATED`).
+fn wake_as(k: Key, n: usize, prepost: bool, ended: bool) -> usize {
     let ids: Vec<TaskId> = {
         let mut m = OBJS.lock();
+        if !m.contains_key(&k) {
+            // Nobody waits: only a prepost would be kept, within the process's budget
+            let full = || {
+                let lo = Key { space: k.space, addr: 0, kind: Kind::Mutex };
+                let hi = Key { space: k.space, addr: u64::MAX, kind: Kind::Sem };
+                m.range(lo..=hi).count() >= OBJS_PER_PROCESS
+            };
+            if !prepost || full() {
+                return 0;
+            }
+        }
         let o = m.entry(k).or_default();
         let take = o.waiters.len().min(n);
         let ids: Vec<TaskId> = o.waiters.drain(..take).collect();
-        o.woken.extend_from_slice(&ids);
+        o.woken.extend(ids.iter().map(|&t| (t, ended)));
         if ids.is_empty() && prepost {
             o.prepost = o.prepost.saturating_add(1).min(1 << 20);
         }
-        if o.waiters.is_empty() && o.woken.is_empty() && o.prepost == 0 {
+        if o.idle() {
             m.remove(&k);
         }
         ids
@@ -350,8 +423,11 @@ pub fn psynch(f: &SyscallFrame, nr: u64, a: [u64; 6]) -> Ret {
     let r = match nr {
         // psynch_mutexwait(mutex, mgen, ugen, tid, flags): blocks until a drop
         301 => match key(a[0], Kind::Mutex) {
+            // (libpthread only tells -1 from the rest: 0, so no mgen of 0xFFFFFFFF looks
+            // like an error with the carry clear)
             Ok(k) => match wait_on(k, None) {
-                0 => Ok(a[1] as u32 as i64),
+                0 => Ok(0),
+                TERMINATED => Err(EINTR), // (it waits again)
                 e => Err(e),
             },
             Err(e) => Err(e),
@@ -376,12 +452,15 @@ pub fn psynch(f: &SyscallFrame, nr: u64, a: [u64; 6]) -> Ret {
             let k = key(a[0], Kind::Cv)?;
             let sp = |n| ml::stack_arg_addr(f.rsp, n).ok_or(EFAULT).and_then(|p| copy_in(p, 8).map_err(|_| EFAULT)).map(|b| u64::from_le_bytes(b[..8].try_into().unwrap()));
             let (sec, nsec) = (sp(7)?, sp(8)?);
-            // the mutex the caller let go of for the kernel to drop (a kernel-handed mutex)
+            // the mutex the caller let go of for the kernel to drop: libpthread passes it only
+            // when its sequence words show a waiter in the kernel (`_PTHREAD_MTX_OPT_NOTIFY`,
+            // as for psynch_mutexdrop), so the prepost a missing sleeper gets is XNU's too
             if a[3] != 0 {
                 wake(key(a[3], Kind::Mutex)?, 1, true);
             }
             match wait_on(k, cv_deadline(sec, nsec)) {
                 0 => Ok(0),
+                TERMINATED => Err(EINTR), // (a spurious wake-up for libpthread)
                 e => Err(e),
             }
         })(),
@@ -409,7 +488,7 @@ const SEMS_PER_PROCESS: usize = 4096;
 
 fn sem_key(name: u32) -> Option<Key> {
     let pid = tgid();
-    SEMS.lock().contains_key(&(pid, name)).then_some(Key { space: pid | (1 << 63), addr: name as u64, kind: Kind::Sem })
+    SEMS.lock().contains_key(&(pid, name)).then_some(Key { space: pid | SEM_SPACE, addr: name as u64, kind: Kind::Sem })
 }
 
 /// `semaphore_create(task, policy, value)`: a new semaphore's port name (`name`, from the
@@ -421,17 +500,15 @@ pub fn sem_create(name: u32, value: i32) -> Option<u32> {
     }
     let pid = tgid();
     {
+        // (a process's semaphores go when it ends: on_exit)
         let mut m = SEMS.lock();
-        if m.len() > 256 {
-            m.retain(|&(p, _), _| crate::compat::linux::proc::process_exists(p) && !crate::compat::linux::proc::has_exited(p));
-        }
         if m.range((pid, 0)..=(pid, u32::MAX)).count() >= SEMS_PER_PROCESS {
             return None;
         }
         m.insert((pid, name), ());
     }
     if value > 0 {
-        let k = Key { space: pid | (1 << 63), addr: name as u64, kind: Kind::Sem };
+        let k = Key { space: pid | SEM_SPACE, addr: name as u64, kind: Kind::Sem };
         let mut o = OBJS.lock();
         o.entry(k).or_default().prepost = value as u32;
     }
@@ -439,12 +516,19 @@ pub fn sem_create(name: u32, value: i32) -> Option<u32> {
 }
 
 /// `semaphore_destroy(task, semaphore)`: false if it is not one of the caller's. Its
-/// sleepers wake (XNU answers them `KERN_TERMINATED`; here they see a plain wake).
+/// sleepers wake with `KERN_TERMINATED` (XNU); its count goes. The entry stays while woken
+/// sleepers have not yet seen that (the last one removes it).
 pub fn sem_destroy(name: u32) -> bool {
     let Some(k) = sem_key(name) else { return false };
-    wake(k, usize::MAX, false);
     SEMS.lock().remove(&(tgid(), name));
-    OBJS.lock().remove(&k);
+    wake_as(k, usize::MAX, false, true);
+    let mut m = OBJS.lock();
+    if let Some(o) = m.get_mut(&k) {
+        o.prepost = 0;
+        if o.idle() {
+            m.remove(&k);
+        }
+    }
     true
 }
 
@@ -468,6 +552,7 @@ pub fn sem_wait(name: u32, timeout_ns: Option<u64>) -> i64 {
     match wait_on(k, deadline) {
         0 => 0,
         ETIMEDOUT => 49,
+        TERMINATED => 37, // KERN_TERMINATED
         _ => 14,
     }
 }

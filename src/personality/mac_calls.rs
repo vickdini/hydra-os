@@ -279,10 +279,8 @@ pub fn call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
             f.rdx = 1;
             f.rflags &= !1;
             let r = lx_frame(f, if id == L_FORK { 57 } else { 58 });
-            if r > 0 {
-                // wave15 GN: the child keeps libpthread's registration
-                super::mac_thread::on_fork(crate::compat::linux::proc::current_ids().1, r as u64);
-            }
+            // (wave15 GN: the child's copy of libpthread's registration is made by the
+            // scheduler while it builds the child: mac_thread::on_fork)
             Ret { r, r2: Some(0) }
         }
         L_PIPE => ok({
