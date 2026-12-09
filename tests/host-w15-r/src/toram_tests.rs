@@ -584,3 +584,167 @@ fn a_line_when_nothing_is_copied() {
     assert!(off_line(Ask::Full).starts_with("Too little memory"));
     assert!(NO_ROOM_LINE.len() < 80);
 }
+
+// ------------------------------------------------------------------------------------------
+// wave15 GR review fixes
+// ------------------------------------------------------------------------------------------
+
+#[test]
+fn the_ram_disk_has_a_budget() {
+    // The budget: the RAM less what the start menu's choice must leave free
+    assert_eq!(slot_limit(Mode::Full, 13_250), (13_250 - FULL_FORCED_LEFT_MIB) * 256);
+    assert_eq!(slot_limit(Mode::Install, 5_068), (5_068 - INSTALL_FORCED_LEFT_MIB) * 256);
+    assert_eq!(slot_limit(Mode::Off, 13_250), 0);
+    assert_eq!(slot_limit(Mode::Install, 1_000), 0);
+    // A full copy chosen by `decide` always fits its budget (with the session's growth)
+    for ram in [10_000u64, 11_202, 13_250, 30_000] {
+        let (m, _) = decide(Ask::Full, ram, 7_454);
+        if m == Mode::Full {
+            assert!(slot_limit(m, ram) >= (7_454 + GROWTH_MIB) * 256, "{}", ram);
+        }
+    }
+    let ram = Ram::new();
+    let mut d = ram.disk(true);
+    d.set_limit(10);
+    assert_eq!(d.limit(), 10);
+    assert!(d.place_run(0, 11).is_none(), "a copy past the budget");
+    d.place_run(0, 8).unwrap();
+    assert_eq!(d.room(), 2);
+    d.write(100, &[1u8; 8192]).unwrap();
+    assert_eq!(d.room(), 0);
+    let e = d.write(200, &[1u8; 4096]).unwrap_err();
+    assert!(e.contains("out of space") && e.contains("RAM disk is full"), "{}", e);
+    // A freed slot is used again (the budget counts slots, which keep their pages)
+    d.discard(3);
+    assert_eq!(d.room(), 1);
+    d.write(200, &[1u8; 4096]).unwrap();
+    assert_eq!(d.slots_used(), 10);
+    // At most the disk's blocks
+    d.set_limit(u64::MAX);
+    assert_eq!(d.limit(), BLOCKS);
+}
+
+#[test]
+fn writes_past_the_budget_fail_with_enospc() {
+    let _g = lock();
+    let (_stick, mut s) = stick_with_files();
+    let used = s.dmu.spa.allocated_blocks;
+    let ram = Ram::new();
+    let mut disk = ram.disk(true);
+    disk.set_limit(used + 400);
+    run(&mut s, Mode::Full, disk, &[], OK_FITS, &mut Log::default()).unwrap();
+    let d = dirs(&mut s, "/tmp");
+    let ino = s.create(d, b"big", 0o644, 0, 0).unwrap();
+    let mut res = Ok(0);
+    for i in 0..400u64 {
+        res = s.write(ino, i * 4096, &[7u8; 4096], None);
+        if res.is_err() {
+            break;
+        }
+    }
+    assert_eq!(res, Err(crate::zfs::fsproto::ENOSPC), "a write past the RAM disk's budget");
+    // The pool still commits what was written before, within the budget
+    s.sync().unwrap();
+    let disk = s.dmu.spa.vdev.mem_disk().unwrap();
+    assert!(disk.slots_used() <= used + 400);
+    // Deleting makes room again
+    s.unlink(d, b"big").unwrap();
+    for _ in 0..3 {
+        s.sync().unwrap();
+    }
+    let ino = s.create(d, b"small", 0o644, 0, 0).unwrap();
+    s.write(ino, 0, &[8u8; 4096], None).unwrap();
+}
+
+#[test]
+fn a_pulled_stick_fails_at_once_afterwards() {
+    let _g = lock();
+    // The stick below is shorter than the disk: a read past its end fails as a pulled one
+    let stick = Stick::new();
+    let ram = Ram::new();
+    let mut d = ram.disk(false);
+    d.set_lower(Some(Box::new(unsafe { Vdev::ram_at(stick.0, BLOCKS / 2) })));
+    let mut b = vec![0u8; 4096];
+    d.read(10, &mut b).unwrap();
+    assert!(!d.lower_failed());
+    assert!(d.read(BLOCKS / 2 + 5, &mut b).is_err());
+    assert!(d.lower_failed());
+    // From now on the stick is not tried again: even a block it has fails at once
+    assert_eq!(d.read(10, &mut b), Err(LOWER_GONE));
+    // ...but blocks in RAM still read
+    d.write(11, &[5u8; 4096]).unwrap();
+    d.read(11, &mut b).unwrap();
+    assert!(b.iter().all(|&x| x == 5));
+}
+
+#[test]
+fn a_restart_checks_the_newest_uberblock() {
+    let _g = lock();
+    let (stick, mut s) = stick_with_files();
+    let guid = s.dmu.spa.label.pool_guid;
+    let ram = Ram::new();
+    run(&mut s, Mode::Full, ram.disk(true), &[], OK_FITS, &mut Log::default()).unwrap();
+    file(&mut s, "/home", "x", b"AFTER-COPY", 2);
+    s.sync().unwrap();
+    drop(s);
+    let d = ram.resume(true).unwrap();
+    d.check_resume(guid).unwrap();
+    assert!(d.check_resume(guid ^ 1).is_err(), "another pool");
+    // The newest uberblock's dnode array block damaged in RAM: refused, and the import
+    // through `try_on` fails without a panic
+    let mut blk = vec![0u8; 4096];
+    d.read(0, &mut blk).unwrap();
+    let label: crate::zfs::types::VdevLabel = unsafe { std::ptr::read_unaligned(blk.as_ptr() as *const _) };
+    let mut best: Option<crate::zfs::types::Uberblock> = None;
+    for slot in 0..label.ub_count {
+        d.read(label.ub_start + slot, &mut blk).unwrap();
+        let u: crate::zfs::types::Uberblock = unsafe { std::ptr::read_unaligned(blk.as_ptr() as *const _) };
+        if u.is_valid() && best.map_or(true, |b| u.txg > b.txg) {
+            best = Some(u);
+        }
+    }
+    let bp = best.unwrap().meta_dnode.blkptr[0];
+    let p = d.ptr(bp.block).unwrap();
+    unsafe { *p.add(7) ^= 0xFF };
+    assert!(d.check_resume(guid).is_err());
+    unsafe { *p.add(7) ^= 0xFF };
+    d.check_resume(guid).unwrap();
+    // No valid uberblock at all
+    for slot in 0..label.ub_count {
+        if let Some(p) = d.ptr(label.ub_start + slot) {
+            unsafe { *p ^= 0xFF };
+        }
+    }
+    assert!(d.check_resume(guid).is_err());
+    assert!(ZfsServer::try_on(Vdev::mem(d)).is_err(), "an import that fails gives the disk back");
+    drop(stick);
+}
+
+#[test]
+fn a_failure_asked_for_leaves_the_pool_on_the_stick() {
+    let _g = lock();
+    struct Failing(Log);
+    impl Report for Failing {
+        fn state(&mut self, s: u64, m: Mode) {
+            self.0.state(s, m)
+        }
+        fn progress(&mut self, d: u64, t: u64, h: u64) {
+            self.0.progress(d, t, h)
+        }
+        fn now_ms(&mut self) -> u64 {
+            self.0.now_ms()
+        }
+        fn test_failure(&mut self) -> Option<String> {
+            Some(String::from("asked for"))
+        }
+    }
+    let (_stick, mut s) = stick_with_files();
+    let ram = Ram::new();
+    let e = run(&mut s, Mode::Full, ram.disk(true), &[], OK_FITS, &mut Failing(Log::default())).unwrap_err();
+    assert_eq!(e, "asked for");
+    assert!(s.dmu.spa.vdev.mem_disk().is_none(), "the pool still runs on the stick");
+    assert_eq!(read_all(&mut s, "/opt/hydra-install/image.zst").unwrap(), content(b"INSTALLER-BLOCK", 12));
+    // The kernel passes the word on
+    let w = crate::fs::toram::zfs_words(true, b"toram=full toram_fail", 9000);
+    assert_eq!(w, vec!["toram=full", "ram_mib=9000", "toram_fail=1"]);
+}

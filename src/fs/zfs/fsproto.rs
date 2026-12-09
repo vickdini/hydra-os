@@ -155,6 +155,8 @@ pub const TS_READBACK: usize = 96;
 pub const TS_RAM_MIB: usize = 104;
 /// Status page word: the stick's size in 512-byte sectors.
 pub const TS_DISK_SECTORS: usize = 112;
+/// Status page word: the most slots the RAM disk may hold (its budget; 0: no limit).
+pub const TS_SLOT_LIMIT: usize = 120;
 /// Status page text (256 bytes): the line for the screen.
 pub const TS_LINE: usize = 512;
 /// Status page text (256 bytes): why this mode (or why the copy was given up).

@@ -172,7 +172,12 @@ pub fn zfs_words(live_stick: bool, words: &[u8], ram_mib: u64) -> Vec<String> {
             };
         }
     }
-    alloc::vec![alloc::format!("toram={}", ask), alloc::format!("ram_mib={}", ram_mib)]
+    let mut v = alloc::vec![alloc::format!("toram={}", ask), alloc::format!("ram_mib={}", ram_mib)];
+    // wave15 GR review: a test of a failed copy (its memory must go back)
+    if words.split(|&b| b == b' ').any(|w| w == b"toram_fail") {
+        v.push(alloc::format!("toram_fail=1"));
+    }
+    v
 }
 
 /// The status page's last change seen by [`poll`] (u64::MAX: none yet).

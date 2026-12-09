@@ -20,6 +20,10 @@ if [ $ok = 1 ]; then
     [ -n "$want" ] && [ "$want" = "$have" ] || ok=0
     tar -C "$D/esp" -xf "$D/esp.tar" --no-same-owner && rm -f "$D/esp.tar" || ok=0
 fi
+# wave15 GR: what the installer loads, for the live stick's install mode (copied into RAM)
+if [ $ok = 1 ]; then
+    curl -sSf --retry 3 -o /tmp/toram-list.sh "$URL/toram-list.sh" && bash /tmp/toram-list.sh > "$D/toram.list" && echo "[live] toram.list: $(wc -l < "$D/toram.list") paths" || ok=0
+fi
 chmod -R a+rX "$D"
 ls -la "$D"; find "$D/esp" -maxdepth 2; df -h /
 if [ $ok = 1 ]; then echo LIVE-OK; else echo LIVE-FAILED; fi

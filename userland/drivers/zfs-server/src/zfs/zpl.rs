@@ -850,6 +850,17 @@ impl ZfsServer {
                 self.notify_file(ino, crate::compat::linux::inotify::IN_ATTRIB);
             }
         }
+        // wave15 GR begin: a pool in RAM takes no more than its budget: the blocks this write
+        // may make dirty, with those already dirty, need slots at the commit (with their
+        // share of the indirect blocks, and a margin for the metadata), else ENOSPC now
+        // rather than a commit that fails later
+        if let Some(d) = self.dmu.spa.vdev.mem_disk() {
+            let dirty = self.dmu.dirty_blocks() as u64 + data.len() as u64 / 4096 + 1;
+            if dirty + dirty / 32 + 256 >= d.room() {
+                return Err(ENOSPC);
+            }
+        }
+        // wave15 GR end
         let n = self.dmu.write(ino, offset, data).map_err(io)?;
         self.touch(ino, true, true)?;
         self.notify_file(ino, crate::compat::linux::inotify::IN_MODIFY);

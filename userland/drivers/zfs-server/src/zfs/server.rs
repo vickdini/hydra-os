@@ -150,6 +150,19 @@ impl ZfsServer {
         Self::create_on(vdev)
     }
 
+    /// wave15 GR: imports the pool on `vdev` (zfs-server's RAM disk after a restart), never
+    /// creating one: `Err(vdev)` if it cannot be imported (three tries, as [`ZfsServer::on`]).
+    pub fn try_on(vdev: Vdev) -> Result<Self, Vdev> {
+        let mut vdev = vdev;
+        for _ in 0..3 {
+            match Spa::open(vdev) {
+                Ok(pool) => return Ok(Self::imported(pool)),
+                Err(v) => vdev = v,
+            }
+        }
+        Err(vdev)
+    }
+
     /// Finishes importing an opened pool.
     ///
     /// # Arguments

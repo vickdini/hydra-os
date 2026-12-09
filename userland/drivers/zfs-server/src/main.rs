@@ -503,7 +503,16 @@ fn zfs_init(usb: bool, toram: &ramdisk::Args) -> Result<(), &'static str> {
     // the kernel waits while the copy makes progress and shows it under the boot logo)
     let server = if toram.ask.is_some() {
         match ramdisk::resume() {
-            ramdisk::Resume::Ram(vdev) => ZfsServer::on(vdev),
+            // (a pool in RAM that cannot be imported is given up for good: the stick, not a
+            // restart that tries the RAM disk again; wave15 GR review)
+            ramdisk::Resume::Ram(vdev) => match ZfsServer::try_on(vdev) {
+                Ok(s) => s,
+                Err(v) => {
+                    drop(v);
+                    ramdisk::import_failed();
+                    ZfsServer::new()
+                }
+            },
             ramdisk::Resume::Stick => ZfsServer::new(),
             ramdisk::Resume::Fresh => {
                 let mut s = ZfsServer::new();

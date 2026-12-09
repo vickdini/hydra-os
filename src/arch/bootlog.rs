@@ -536,6 +536,20 @@ fn lock_target(ms: u64) -> Option<spin::MutexGuard<'static, Option<Target>>> {
     }
 }
 
+// wave15 GR begin
+/// The disk the log was last written to, plus one (0: never written).
+static STICK_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// The stick the log was written to is really gone: the disk it was written to no longer
+/// answers. A lookup that failed (or never found the stick) is no removal.
+fn stick_removed() -> bool {
+    match STICK_SEEN.load(Ordering::Relaxed) {
+        0 => false,
+        n => !disk_present(n as usize - 1, &mut [0u8; 512]),
+    }
+}
+// wave15 GR end
+
 /// The writer task: every [`PERIOD_MS`], the new part of the log.
 fn writer_task() {
     let mut failures = 0;
@@ -547,10 +561,11 @@ fn writer_task() {
         let end = alloc::format!("\r\n--- the log so far (Hydra was running, {} s after the start) ---\r\n", up);
         if write_out(&end, false, 60_000) {
             failures = 0;
+            STICK_SEEN.store(boot_disk().map_or(0, |i| i as u64 + 1), Ordering::Relaxed); // wave15 GR
         } else {
             // wave15 GR begin: Hydra runs from memory and its stick was removed: the log stays
             // in memory (`logring`), said once, and no more tries
-            if crate::fs::toram::runs_from_ram() && boot_disk().map_or(true, |idx| !disk_present(idx, &mut [0u8; 512])) {
+            if crate::fs::toram::runs_from_ram() && stick_removed() {
                 crate::kprintln!("[bootlog] the USB stick was removed (Hydra runs from memory): the log stays in memory from now on, not written to the stick");
                 STOPPED.store(true, Ordering::Release);
                 crate::task::exit();

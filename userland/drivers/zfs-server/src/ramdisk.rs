@@ -30,6 +30,9 @@ pub struct Args {
     pub ask: Option<Ask>,
     /// `ram_mib=`: the RAM the kernel counted.
     pub ram_mib: u64,
+    /// wave15 GR: `toram_fail=1` (the word `toram_fail` at the start menu): the copy fails on
+    /// purpose once done (a test of its memory going back).
+    pub fail: bool,
 }
 
 impl Args {
@@ -42,6 +45,9 @@ impl Args {
             }
             if let Some(v) = w.strip_prefix("ram_mib=").and_then(|v| v.parse().ok()) {
                 a.ram_mib = v;
+            }
+            if *w == "toram_fail=1" {
+                a.fail = true;
             }
         }
         a
@@ -82,9 +88,15 @@ fn text(off: usize, len: usize, s: &str) {
     }
 }
 
+/// The highest change count written (carried over a status page made again, so the kernel
+/// never sees the counter go back).
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// The kernel sees a change.
 fn bump() {
-    set(TS_SEQ, get(TS_SEQ).wrapping_add(1));
+    let v = get(TS_SEQ).max(SEQ.load(Ordering::Relaxed)).wrapping_add(1);
+    SEQ.store(v, Ordering::Relaxed);
+    set(TS_SEQ, v);
 }
 
 /// Milliseconds of the wall clock.
@@ -98,21 +110,49 @@ fn state_bytes(total: u64) -> u64 {
     (TS_TABLE as u64 + total * 4 + 4095) & !4095
 }
 
+/// The open handles of the two kept objects, plus one (0: none): closed by [`drop_kept`],
+/// so a given-up copy's memory really goes back (an open handle holds the object).
+static STATE_HANDLE: AtomicU64 = AtomicU64::new(0);
+static DATA_HANDLE: AtomicU64 = AtomicU64::new(0);
+/// The data object's latest mapping (address, bytes), for [`import_failed`].
+static DATA_MAP: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+
+/// The handle slot of kept object `key`.
+fn handle_of(key: u64) -> &'static AtomicU64 {
+    if key == TORAM_KEY_DATA { &DATA_HANDLE } else { &STATE_HANDLE }
+}
+
 /// Maps kept object `key` of `size` bytes (made now, or the old one when `existed`): its
-/// address and size, the handle left open (the mapping is the server's view for its life).
+/// address and size. The handle stays open (in [`handle_of`]) until [`drop_kept`].
 fn map_kept(key: u64, size: u64, big: bool) -> Result<(*mut u8, u64, bool), i64> {
     let (obj, existed) = if big { MemObj::kept_big(key, size)? } else { MemObj::kept(key, size)? };
     let pages = obj.info().map(|(p, _, _)| p).unwrap_or(0);
     let len = pages * 4096;
-    let addr = obj.map(0, len, PROT_RW)?;
-    let _ = obj.into_raw();
+    let addr = obj.map(0, len, PROT_RW)?; // (on an error `obj` drops: its handle closes)
+    if key == TORAM_KEY_DATA {
+        DATA_MAP.0.store(addr as u64, Ordering::Relaxed);
+        DATA_MAP.1.store(len, Ordering::Relaxed);
+    }
+    let old = handle_of(key).swap(obj.into_raw() as u64 + 1, Ordering::AcqRel);
+    if old != 0 {
+        // (an earlier handle of the same key: one is enough, the mappings stay)
+        drop(MemObj::from_raw((old - 1) as u32));
+    }
     Ok((addr, len, existed))
 }
 
-/// Forgets kept object `key` and its mapping at `addr` (`len` bytes): its memory goes back.
+/// Forgets kept object `key` and its mapping at `addr` (`len` bytes) and closes its handle:
+/// its memory goes back.
 fn drop_kept(key: u64, addr: *mut u8, len: u64) {
     let _ = hydra_rt::mem::unmap(addr, len);
     let _ = MemObj::unkeep(key);
+    if key == TORAM_KEY_DATA {
+        DATA_MAP.0.store(0, Ordering::Relaxed);
+    }
+    let h = handle_of(key).swap(0, Ordering::AcqRel);
+    if h != 0 {
+        drop(MemObj::from_raw((h - 1) as u32)); // (LX_MEM_CLOSE)
+    }
 }
 
 /// A fresh status page (the state object made again for `total` blocks: the block table
@@ -127,6 +167,7 @@ fn new_page(total: u64, guid: u64, ram_mib: u64) -> Result<(*mut u8, u64), i64> 
     let (addr, len, _) = map_kept(TORAM_KEY_STATE, state_bytes(total), false)?;
     PAGE.store(addr as u64, Ordering::Release);
     set(TS_MAGIC, TORAM_MAGIC);
+    set(TS_SEQ, SEQ.load(Ordering::Relaxed));
     set(TS_TOTAL_BLOCKS, total);
     set(TS_POOL_GUID, guid);
     set(TS_RAM_MIB, ram_mib);
@@ -179,48 +220,47 @@ pub fn resume() -> Resume {
     let total = get(TS_TOTAL_BLOCKS);
     let full = get(TS_MODE) == TORAM_MODE_FULL;
     if len < state_bytes(total) {
-        hydra_rt::println!("[zfs-server] toram: the RAM disk's table is too short; running from the stick");
-        give_up("the RAM disk's table is too short");
-        return Resume::Stick;
+        let _ = MemObj::unkeep(TORAM_KEY_DATA);
+        return abandon("the RAM disk's table is too short");
     }
     let data = match map_kept(TORAM_KEY_DATA, total * 4096, true) {
-        Ok((d, _, true)) => d,
-        Ok((d, l, false)) => {
+        // (wave15 GR review: the slots must cover every block the table may name)
+        Ok((d, l, true)) if l >= total * 4096 => (d, l),
+        Ok((d, l, existed)) => {
             drop_kept(TORAM_KEY_DATA, d, l);
-            give_up("the RAM disk's memory is gone");
-            return Resume::Stick;
+            return abandon(if existed { "the RAM disk's memory is shorter than its table" } else { "the RAM disk's memory is gone" });
         }
         Err(e) => {
             hydra_rt::println!("[zfs-server] toram: the RAM disk's memory cannot be mapped (error {})", e);
-            return Resume::Stick;
+            let _ = MemObj::unkeep(TORAM_KEY_DATA);
+            return abandon("the RAM disk's memory cannot be mapped");
         }
     };
-    // SAFETY: both mappings are this process's for its life
-    let disk = match unsafe { MemDisk::resume((addr as usize + TS_TABLE) as *mut u32, data, total, full) } {
+    // SAFETY: both mappings are this process's for its life (or until `drop_kept`)
+    let mut disk = match unsafe { MemDisk::resume((addr as usize + TS_TABLE) as *mut u32, data.0, total, full) } {
         Ok(d) => d,
         Err(e) => {
-            hydra_rt::println!("[zfs-server] toram: {}; running from the stick", e);
-            give_up(e);
-            return Resume::Stick;
+            drop_kept(TORAM_KEY_DATA, data.0, data.1);
+            return abandon(e);
         }
     };
-    let mut disk = disk;
+    disk.set_limit(match get(TS_SLOT_LIMIT) {
+        0 => total,
+        n => n,
+    });
     if !full {
         // The rest of the pool is on the stick (if it is still there)
         disk.set_lower(Some(Box::new(Vdev::stick(total))));
     }
-    // The label in RAM must be this pool's
-    let mut block0 = [0u8; 4096];
-    let guid_ok = disk.read(0, &mut block0).is_ok() && {
-        // SAFETY: the label is at the start of block 0
-        let l: crate::zfs::types::VdevLabel = unsafe { core::ptr::read_unaligned(block0.as_ptr() as *const _) };
-        l.is_valid() && l.pool_guid == get(TS_POOL_GUID)
-    };
-    if !guid_ok {
-        hydra_rt::println!("[zfs-server] toram: the pool in RAM is not the one copied; running from the stick");
-        give_up("the pool in RAM is not the one copied");
-        return Resume::Stick;
+    // The label in RAM must be this pool's, its newest uberblock sound
+    if let Err(e) = disk.check_resume(get(TS_POOL_GUID)) {
+        drop(disk);
+        drop_kept(TORAM_KEY_DATA, data.0, data.1);
+        return abandon(e);
     }
+    // (what it holds now, not at the copy: the byte count the kernel shows; wave15 GR review)
+    set(TS_RAM_BYTES, disk.held() * 4096);
+    bump();
     set_ram_info(full);
     hydra_rt::println!(
         "[zfs-server] toram: the pool is in RAM ({} MiB in {} blocks): restarted on it{}",
@@ -229,6 +269,31 @@ pub fn resume() -> Resume {
         if full { "" } else { ", the rest on the stick" }
     );
     Resume::Ram(Vdev::mem(disk))
+}
+
+/// wave15 GR: the pool in RAM cannot be used again (`why`): the status page says so, and
+/// this and every later start run from the stick (no copy, no retry of the RAM disk).
+fn abandon(why: &str) -> Resume {
+    let full = get(TS_MODE) == TORAM_MODE_FULL;
+    hydra_rt::println!(
+        "[zfs-server] toram: {}; the RAM disk is given up{}",
+        why,
+        if full { ": the pool can only run from the USB stick now (put it back in if it was removed)" } else { ", the pool runs from the stick" }
+    );
+    give_up(why);
+    Resume::Stick
+}
+
+/// wave15 GR: the pool in RAM passed [`resume`]'s check but could not be imported: its
+/// memory goes, and the pool runs from the stick from now on (never the RAM disk again).
+pub fn import_failed() {
+    let (a, l) = (DATA_MAP.0.load(Ordering::Relaxed), DATA_MAP.1.load(Ordering::Relaxed));
+    if a != 0 {
+        drop_kept(TORAM_KEY_DATA, a as *mut u8, l);
+    } else {
+        let _ = MemObj::unkeep(TORAM_KEY_DATA);
+    }
+    let _ = abandon("the pool in RAM cannot be imported");
 }
 
 /// The copy is given up: the status page says so (the pool runs from the stick).
@@ -264,6 +329,8 @@ struct PageReport {
     mode: Mode,
     /// Last tenth of the progress logged.
     logged: u64,
+    /// The copy fails on purpose (`toram_fail`).
+    fail: bool,
 }
 
 impl toram::Report for PageReport {
@@ -296,6 +363,10 @@ impl toram::Report for PageReport {
     fn now_ms(&mut self) -> u64 {
         now_ms()
     }
+
+    fn test_failure(&mut self) -> Option<String> {
+        self.fail.then(|| String::from("a failure asked for at the start (toram_fail)"))
+    }
 }
 
 /// The extra paths of install mode (`/opt/hydra-install/toram.list` in the Linux system).
@@ -303,7 +374,7 @@ fn list_paths(server: &mut ZfsServer) -> Vec<String> {
     let top = server.root_obj();
     let root = crate::fs::client::resolve_at(server, top, toram::LINUX_ROOT.as_bytes(), true).unwrap_or(top);
     let Ok(obj) = crate::fs::client::resolve_in(server, root, root, toram::INSTALL_LIST.as_bytes(), true) else { return Vec::new() };
-    let mut buf = alloc::vec![0u8; 64 * 1024];
+    let mut buf = alloc::vec![0u8; 512 * 1024]; // (the closure of tools/build-image/toram-list.sh)
     match server.read(obj, 0, &mut buf) {
         Ok(n) => toram::parse_list(&buf[..n]),
         Err(_) => Vec::new(),
@@ -352,9 +423,12 @@ pub fn start(server: &mut ZfsServer, args: &Args) {
         Err(e) => return fail(page, page_len, rows, guid, args, &alloc::format!("no memory for the RAM disk (error {})", e)),
     };
     // SAFETY: both mappings are this process's for its life (or until `fail` unmaps them)
-    let disk = unsafe { MemDisk::new((page as usize + TS_TABLE) as *mut u32, data, total, mode == Mode::Full) };
+    let mut disk = unsafe { MemDisk::new((page as usize + TS_TABLE) as *mut u32, data, total, mode == Mode::Full) };
+    // wave15 GR review: its budget (the RAM less what must stay free), kept for a restart
+    disk.set_limit(toram::slot_limit(mode, args.ram_mib));
+    set(TS_SLOT_LIMIT, disk.limit());
     let extra = if mode == Mode::Install { list_paths(server) } else { Vec::new() };
-    let mut rep = PageReport { state: 0, mode, logged: u64::MAX };
+    let mut rep = PageReport { state: 0, mode, logged: u64::MAX, fail: args.fail };
     let ram_mib = args.ram_mib;
     let fits = |mib: u64| toram::install_fits(ask, ram_mib, mib);
     match toram::run(server, mode, disk, &extra, &fits, &mut rep) {

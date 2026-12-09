@@ -197,6 +197,11 @@ pub const INSTALL_PATHS: &[&str] = &[
     "/usr/bin/efibootmgr",
     "/usr/bin/lsblk",
     "/usr/sbin/blockdev",
+    // wave15 GR review: data the installer reads (the libraries and plugins it loads are in
+    // the list file, made at the image build by tools/build-image/toram-list.sh)
+    "/usr/share/zoneinfo",
+    "/usr/share/X11/xkb",
+    "/usr/share/polkit-1",
 ];
 
 /// The Linux system's root in the pool (`admin::session::SYSTEM_ROOT`): the paths above are
@@ -267,6 +272,25 @@ pub fn line(state: u64, mode: Mode, done: u64, total: u64) -> String {
 // The RAM disk
 // ------------------------------------------------------------------------------------------
 
+/// wave15 GR: a write past the RAM disk's budget (the "out of space" makes it ENOSPC).
+pub const RAM_FULL: &str = "ZFS: the RAM disk is full (out of space)";
+
+/// wave15 GR: a read from the stick after an earlier one failed (it was pulled).
+pub const LOWER_GONE: &str = "ZFS: the USB stick is gone";
+
+/// wave15 GR: the most 4 KiB slots a RAM disk in `mode` may hold with `ram_mib` of RAM: the
+/// RAM less what must stay free for the system (the tighter amount the start menu allows),
+/// so the live session's writes end with "the RAM disk is full" (ENOSPC) and never take
+/// the memory the system needs. `0` for no copy.
+pub fn slot_limit(mode: Mode, ram_mib: u64) -> u64 {
+    let left = match mode {
+        Mode::Full => FULL_FORCED_LEFT_MIB,
+        Mode::Install => INSTALL_FORCED_LEFT_MIB,
+        Mode::Off => return 0,
+    };
+    ram_mib.saturating_sub(left) * 256
+}
+
 /// The RAM disk: a table of the pool's blocks over 4 KiB slots, and the stick below it.
 pub struct MemDisk {
     /// One u32 per pool block: the slot + 1, 0 = not in RAM.
@@ -283,6 +307,12 @@ pub struct MemDisk {
     full: bool,
     /// The stick, for the blocks not in RAM (install mode).
     lower: Option<Box<Vdev>>,
+    /// wave15 GR: the most slots it may hand out (the RAM less what must stay free): past
+    /// it a write fails with "out of space" (ENOSPC), not the machine's memory.
+    limit: u64,
+    /// wave15 GR: a read from the stick below failed (it was pulled): every later one fails
+    /// at once (EIO) instead of waiting on a device that is gone.
+    lower_failed: core::cell::Cell<bool>,
 }
 
 // SAFETY: the memory is this server's own mapping, used by the one thread holding the pool
@@ -295,7 +325,7 @@ impl MemDisk {
     /// # Safety
     /// Both stay mapped and are used by nothing else while the disk is.
     pub unsafe fn new(table: *mut u32, data: *mut u8, total: u64, full: bool) -> Self {
-        Self { table, data, total, next: 0, free: Vec::new(), full, lower: None }
+        Self { table, data, total, next: 0, free: Vec::new(), full, lower: None, limit: total, lower_failed: core::cell::Cell::new(false) }
     }
 
     /// The RAM disk a previous instance of the server left (its table filled): the free
@@ -338,6 +368,26 @@ impl MemDisk {
     /// Puts the stick below (install mode reads the blocks not in RAM from it).
     pub fn set_lower(&mut self, lower: Option<Box<Vdev>>) {
         self.lower = lower;
+    }
+
+    /// wave15 GR: the most slots this disk may hand out ([`slot_limit`]; at most its blocks).
+    pub fn set_limit(&mut self, slots: u64) {
+        self.limit = slots.min(self.total);
+    }
+
+    /// The most slots this disk may hand out.
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    /// Slots it may still hand out (free ones first, then new ones up to the limit).
+    pub fn room(&self) -> u64 {
+        self.total.min(self.limit).saturating_sub(self.next) + self.free.len() as u64
+    }
+
+    /// Whether a read from the stick below failed (it is taken as gone).
+    pub fn lower_failed(&self) -> bool {
+        self.lower_failed.get()
     }
 
     /// The stick below, if any.
@@ -383,7 +433,7 @@ impl MemDisk {
     /// Fresh, consecutive slots for the blocks `first..first + n`, none of them in RAM
     /// yet (the copy): their memory, `n` blocks long. `None` if they do not fit.
     pub fn place_run(&mut self, first: u64, n: u64) -> Option<*mut u8> {
-        if first + n > self.total || self.next + n > self.total || (first..first + n).any(|b| self.holds(b)) {
+        if first + n > self.total || self.next + n > self.total.min(self.limit) || (first..first + n).any(|b| self.holds(b)) {
             return None;
         }
         let s = self.next;
@@ -409,11 +459,11 @@ impl MemDisk {
         }
         let s = match self.free.pop() {
             Some(s) => s as u64,
-            None if self.next < self.total => {
+            None if self.next < self.total.min(self.limit) => {
                 self.next += 1;
                 self.next - 1
             }
-            None => return Err("ZFS: the RAM disk is full"),
+            None => return Err(RAM_FULL),
         };
         self.set_entry(block, (s + 1) as u32);
         // SAFETY: slot s < total
@@ -441,7 +491,13 @@ impl MemDisk {
             }
             let part = &mut buf[i as usize * BS..j as usize * BS];
             match &self.lower {
-                Some(l) if !self.full => l.read(block + i, part)?,
+                Some(_) if !self.full && self.lower_failed.get() => return Err(LOWER_GONE),
+                Some(l) if !self.full => {
+                    if let Err(e) = l.read(block + i, part) {
+                        self.lower_failed.set(true);
+                        return Err(e);
+                    }
+                }
                 _ => part.fill(0),
             }
             i = j;
@@ -473,6 +529,37 @@ impl MemDisk {
                 self.free.push(e - 1);
             }
         }
+    }
+
+    /// wave15 GR: a restarted server's check of the pool in RAM before importing it: the
+    /// label is this pool's (`guid`), the newest valid uberblock exists and the blocks its
+    /// dnode array starts from match their checksums. `Err(why)` else.
+    pub fn check_resume(&self, guid: u64) -> Result<(), &'static str> {
+        let mut block = vec![0u8; BS];
+        self.read(0, &mut block).map_err(|_| "the pool's label cannot be read")?;
+        // SAFETY: the label is at the start of block 0
+        let label: VdevLabel = unsafe { core::ptr::read_unaligned(block.as_ptr() as *const VdevLabel) };
+        if !label.is_valid() || label.pool_guid != guid {
+            return Err("the pool in RAM is not the one copied");
+        }
+        let mut best: Option<Uberblock> = None;
+        for slot in 0..label.ub_count {
+            if self.read(label.ub_start + slot, &mut block).is_err() {
+                continue;
+            }
+            // SAFETY: an uberblock is at the start of its block
+            let u: Uberblock = unsafe { core::ptr::read_unaligned(block.as_ptr() as *const Uberblock) };
+            if u.is_valid() && best.map_or(true, |b| u.txg > b.txg) {
+                best = Some(u);
+            }
+        }
+        let ub = best.ok_or("the pool in RAM has no valid uberblock")?;
+        for bp in ub.meta_dnode.blkptr.iter().filter(|bp| !bp.is_hole()) {
+            if bp.block >= self.total || self.read(bp.block, &mut block).is_err() || !checksum_ok(&block, bp) {
+                return Err("the newest uberblock in RAM points to a damaged block");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -554,6 +641,11 @@ pub trait Report {
     fn progress(&mut self, done: u64, total: u64, held: u64);
     /// Milliseconds since some start.
     fn now_ms(&mut self) -> u64;
+    /// wave15 GR: a failure asked for by a test (`toram_fail` at the start menu), after the
+    /// copy and its check, before the pool moves onto the RAM disk: `Some(why)`.
+    fn test_failure(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// What a successful copy did.
@@ -1000,6 +1092,9 @@ pub fn run(
         }
         Mode::Off => unreachable!(),
     };
+    if let Some(e) = r.test_failure() {
+        return Err(e);
+    }
     drop(c);
     // The pool runs on the RAM disk from now on, the stick below it
     server.dmu.spa.vdev.run_on(mem);

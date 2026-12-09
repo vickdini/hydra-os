@@ -250,10 +250,11 @@ for step in $STEPS; do
         cat "$R$WORK/pack-live.txt"
         serve "$OUT"
         cp "$HERE/live-inside.sh" "$R$OUT/live-inside.sh"
+        cp "$HERE/toram-list.sh" "$R$OUT/toram-list.sh" # wave15 GR
         vm "$WORK/live.qcow2" live.log "Powering off" 2400 --login "" \
             "linux chroot /ubuntu /usr/bin/bash -c \"curl -s http://10.0.2.2:$PORT/live-inside.sh -o /tmp/l.sh; PORT=$PORT bash /tmp/l.sh\""
         stop_serving
-        rm -f "$R$OUT/live-inside.sh"
+        rm -f "$R$OUT/live-inside.sh" "$R$OUT/toram-list.sh"
         grep -q "^LIVE-OK" "$R$OUT/live.log.txt" || die "the live pool did not get the install image (see $OUT/live.log.txt)"
         inroot "set -e; cd '$WORK'; qemu-img commit -q live.qcow2; rm -f live.qcow2"
         ;;
