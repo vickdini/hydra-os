@@ -295,11 +295,11 @@ pub fn dmi_entries(entry: &[u8], table: &[u8]) -> Vec<Entry> {
 
 /// The expansion ROM's resource `(start, size, flags)` from its register `lo` and what it
 /// read after `0xFFFFF800` was written (`mask`): `(0, 0, 0)` for none or one the firmware
-/// left unassigned.
+/// left unassigned (address 0, or the sizing pattern itself: OVMF leaves that in QEMU).
 pub fn rom_resource(lo: u32, mask: u32) -> (u64, u64, u64) {
     let m = mask & 0xFFFF_F800;
     let start = (lo & 0xFFFF_F800) as u64;
-    if m == 0 || start == 0 {
+    if m == 0 || start == 0 || start == m as u64 {
         return (0, 0, 0);
     }
     (start, (!m).wrapping_add(1) as u64, IORESOURCE_MEM | IORESOURCE_PREFETCH | IORESOURCE_READONLY)

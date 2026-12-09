@@ -207,6 +207,8 @@ fn bars() {
     assert_eq!(rom_resource(0xFEB8_0001, 0xFFFC_0001), (0xFEB8_0000, 0x40000, IORESOURCE_MEM | IORESOURCE_PREFETCH | IORESOURCE_READONLY));
     assert_eq!(rom_resource(0, 0xFFFC_0000), (0, 0, 0));
     assert_eq!(rom_resource(0xFEB8_0000, 0), (0, 0, 0));
+    // the sizing pattern left in the register (seen in QEMU with OVMF): unassigned
+    assert_eq!(rom_resource(0xFFFF_0000, 0xFFFF_0000), (0, 0, 0));
 }
 
 fn func(bus: u8, dev: u8, f: u8, vendor: u16, device: u16, class: u32, header: u8) -> PciFunc {
