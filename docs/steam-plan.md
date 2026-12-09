@@ -22,7 +22,7 @@ goes with `docs/driver-compat-plan.md`, which covers the GPU driver side.
   - hidraw;
   - uinput;
   - gamepads in usb-driver;
-  - any Vulkan at all;
+  - hardware Vulkan (software Vulkan, lavapipe 1.4, already starts: probe P3);
   - a 32-bit graphics stack.
 - **Vulkan and the NUC.**
   - Current Proton uses DXVK 3.x, which needs **Vulkan 1.4**.
@@ -36,7 +36,7 @@ goes with `docs/driver-compat-plan.md`, which covers the GPU driver side.
 
   | Stage | Agent-days |
   |---|---|
-  | S0 software Vulkan check | 2–4 |
+  | S0 software Vulkan check | 1–3 |
   | S1 client | 20–35 |
   | S2 ia32 | 30–45 |
   | S3 native games and controllers | 15–22 |
@@ -77,19 +77,19 @@ Status: **exists**, **partial** or **missing**. Paths are in this tree.
 | i386 userland in the Ubuntu chroot (`dpkg --add-architecture i386`, `libc6:i386`, Mesa i386) | **missing** | No mention anywhere. Wine is built as new WoW64 precisely because ia32 is missing (`tools/build-wine.sh:6-7`). |
 | 64-bit-mode segments for Wine (GDT 0x23, LDT, TLS) | **exists** | `src/arch/gdt.rs:89`, `ldt.rs`; tests `segtest.c`, `fsgsprobe.c`. |
 | Unprivileged user namespaces | **exists** | `src/compat/linux/ns.rs:279,394`; `uid_map`/`gid_map`/`setgroups` (one-line form) in lx-proc. |
-| Mount, PID, net, UTS, IPC namespaces; pivot_root; bind mounts; tmpfs | **exists**, PID **partial** | `mount.rs` (pivot_root :1028; propagation is always private). PID namespaces do not hide outside processes (`ns.rs:13-19`). No overlayfs. |
+| Mount, PID, net, UTS, IPC namespaces; pivot_root; bind mounts; tmpfs | **exists**, PID **partial** | `mount.rs` (pivot_root :1028; propagation is always private). PID namespaces do not hide outside processes (`ns.rs:13-19`), and the first child is not PID 1 (probe P2b). No overlayfs. |
 | bubblewrap, unprivileged | **exists** | Used by the FreeBSD and macOS launchers (`docs/personality-design.md:1032`). pressure-vessel-like flags: probe P2. |
 | seccomp-bpf, TSYNC, TRAP, no_new_privs | **exists** | `src/compat/linux/seccomp.rs` (TSYNC :435-479). USER_NOTIF is missing; Chromium does not need it. No `AUDIT_ARCH_I386` (needed with ia32). |
 | Chromium-style sandbox | **exists** for Firefox | Firefox's content processes run with seccomp plus user, PID and net namespaces (`book/chapters/07_linux_compatibility.tex:226`). Chromium itself has not been tested since Brave was dropped. |
 | futex: WAIT_BITSET, robust lists, **futex_waitv**, futex2 | **exists** | `src/compat/linux/futex.rs:955` (`futex_waitv`); test `recent_test.c`. PI futexes are partial (no priority boost; REQUEUE_PI is missing). |
 | **ntsync** (`/dev/ntsync`) | **missing** | No hits. Optional, because fsync works. |
-| nofile limit 524288 | **check** | `src/compat/linux/limits.rs`; one line to raise the default if needed. |
+| nofile limit 524288 | **missing** (hard limit 1024, probe) | `src/compat/linux/limits.rs`; a one-line default change. |
 | **hidraw** | **missing** | No `/dev/hidraw*`. usb-driver passes no raw HID reports. |
 | **uinput** | **missing** | No `/dev/uinput`. input-server has exactly 3 fixed evdev devices (`input-server/src/main.rs`, `src/compat/linux/evdev.rs:28`). |
 | Gamepads (USB HID gamepads, XInput-style Xbox pads, Bluetooth) | **missing** | `usb-driver/src/hid.rs` handles boot keyboards, mice, tablets and media keys only. Xbox pads are not HID (vendor class, `xpad` in Linux). There is no Bluetooth stack. |
 | udev data and uevents, uaccess ACLs | **partial** | `/run/udev/data/*` written by the kernel (`devices.rs:540-630`); netlink uevents (`src/lx/uevent.rs`); per-seat ACLs exist for current devices. New nodes (hidraw, uinput) need records and ACLs. |
 | Xwayland, D-Bus, PipeWire-Pulse | **exists** | Xwayland runs Wine's windows (NOTES.md, wave 8 notes); PipeWire, WirePlumber and pipewire-pulse autostart (`devices.rs:684`). |
-| **Vulkan** (any) | **missing** | No ICD tested. `libvulkan.so.1` is on the image. Software Vulkan (lavapipe) only needs a CPU: probe P3. |
+| **Vulkan** | software **exists** (in a test overlay), hardware **missing** | Probe P3: lavapipe from `mesa-vulkan-drivers` reports Vulkan 1.4.354 with DXVK 3.x's extensions. Not on the pool yet (apt in an overlay); presenting to a window untested. |
 | GPU drivers | **partial** | virtio-gpu (virgl GL in VMs), Intel Haswell display and crocus GL (14-I, 14-G work). No Vulkan-capable driver uAPI (hasvk needs more i915 uAPI and syncobjs; RADV needs amdgpu). |
 | VA-API encode (Remote Play) | **missing** | Software x264 would work. |
 | 32-bit graphics stack (Mesa i386, overlay 32) | **missing** | Follows from ia32. |
@@ -104,7 +104,7 @@ separate ia32 stage, because ia32 is far larger than the lead assumed.
 
 | Stage | What | Days | Test plan |
 |---|---|---|---|
-| **S0 Vulkan in software** | lavapipe in the chroot, `vulkaninfo`, `vkcube` on Wayland, dma-buf/sync_file paths Mesa expects; fix what breaks | **2–4** (≈0 if probe P3 passes) | QEMU: `vulkaninfo --summary`, `vkcube --c 300` screenshot under KDE |
+| **S0 Vulkan in software** | lavapipe in the chroot, `vulkaninfo`, `vkcube` on Wayland, dma-buf/sync_file paths Mesa expects; fix what breaks | **1–3** (P3 passed: `vulkaninfo` works; what is left is presenting to a window) | QEMU: `vulkaninfo --summary`, `vkcube --c 300` screenshot under KDE |
 | **S1 Steam client (64-bit, no i386 first)** | Install the steam bootstrap in a test overlay, run the 64-bit client in its container (pressure-vessel, bwrap), steamwebhelper with its sandbox, login, store, library, downloads. Gaps to expect: Chromium sandbox details (`/proc` ns files, `clone` flags), pressure-vessel's `/proc/self/mountinfo` and bind-mount sets, PID-namespace hiding, Xwayland with GL, D-Bus portals. **First check if the client starts at all without i386 libraries** (unsupported by Valve). If the bootstrap insists on them, S2 comes before S1's end. | **20–35** | QEMU under KDE: login (needs a Steam account: user), store page renders, a free game downloads. Kill tests on lx-proc, vfs-server and display-server during a download. NUC: same, by the user. |
 | **S2 ia32 Linux** | ELF32 loader; int 0x80, sysenter (vDSO `__kernel_vsyscall`) and compat-mode `syscall`; the 32-bit table (about 430 calls, most mapped onto the 64-bit ones with argument widening); 32-bit signal frames and `ucontext`; compat structures (stat64, iovec, msghdr, `timespec` and `time64` variants); `compat_ioctl` for DRM, evdev, ALSA, terminals and sockets; seccomp `AUDIT_ARCH_I386`; `personality()`, 3 GiB/4 GiB address limits; i386 multiarch in the chroot (Mesa, Vulkan loader, libc). | **30–45** | Host tests for each translation. QEMU: an i386 test set (the `tests/linux` programs built with `-m32`), `glxgears` i386, a 32-bit native game (for example a free Source game), `steam` with the officially required multilib |
 | **S3 Native games and controllers** | Simple native Linux games through the Steam Runtime (soldier, sniper, steamrt4 containers). Controllers: usb-driver passes HID reports for a claimed gamepad interface (with 15-W's U1 USBDEV protocol, an `hid-server` or the input-server); `/dev/hidraw*`; `/dev/uinput` creating evdev devices in input-server; gamepad axes and buttons in evdev; `/dev/input/js*`; udev records and uaccess ACLs; Xbox (xpad-style) pads as a second step. | **15–22** | Host tests of HID report parsing and uinput device creation. QEMU: `usb-host` passthrough of a real pad is possible with KVM, or QEMU's emulated `usb-tablet`/`usb-kbd` for the plumbing; `evtest`, `jstest`. NUC: a Steam Controller or Xbox/PlayStation pad through Steam Input. |
@@ -113,8 +113,8 @@ separate ia32 stage, because ia32 is far larger than the lead assumed.
 | **S6 Tuning** | Frame pacing, futex and scheduler latency, shader cache size, Remote Play VA-API encode, overlay hooks, large downloads on ZFS | **10–20** | Measured against the same AMD machine on SteamOS or Ubuntu (frame times with MangoHud). |
 
 - **Totals:**
-  - stages S0–S4, without a real GPU: **77–124 agent-days**;
-  - with S5 and S6: **227–354**.
+  - stages S0–S4, without a real GPU: **76–123 agent-days**;
+  - with S5 and S6: **226–353**.
   - The lead's S1–S3 total of 50–75 was low, mainly because ia32 (30–45) was missing, and
     because the client now runs in a container from S1.
 - **How S5 depends on the driver plan:**
@@ -130,7 +130,7 @@ separate ia32 stage, because ia32 is far larger than the lead assumed.
 
 | Machine | What it shows | What it cannot show |
 |---|---|---|
-| **The NUC (i5-4250U, HD 5000 Haswell)** | Steam client, store, downloads, controllers, 2D and OpenGL native games, old DX9-11 games through WineD3D on crocus, Proton's correctness on lavapipe | Any DXVK or VKD3D game. hasvk is Vulkan 1.2/1.3 without maintenance5/6 or robustness2, so DXVK 3.x refuses it, even with a perfect Hydra driver. Haswell VA-API encode needs the i965 VA driver and a fuller i915 uAPI. |
+| **The NUC (i5-4250U, HD 5000 Haswell)** | Steam client, store, downloads, controllers, 2D and OpenGL native games, old DX9-11 games through WineD3D on crocus, Proton's correctness on lavapipe | Any DXVK or VKD3D game. DXVK 3.x needs Vulkan 1.4 with maintenance5/6, robustness2 and transform feedback (DXVK wiki). hasvk reports 1.2, or 1.3 on request, and its extension list was not checked here. So current DXVK almost certainly refuses it, even with a perfect Hydra driver. An old Proton with legacy DXVK (1.10.x needs only Vulkan 1.1) might run a few games: untested, and not worth planning for. Haswell VA-API encode needs the i965 VA driver and a fuller i915 uAPI. |
 | **Cheap real test option: a mini PC with a Ryzen 7040/8040 (Radeon 780M, RDNA3)**, for example in the 350–500 EUR class | RADV Vulkan 1.4, DXVK 3.x and VKD3D, VCN hardware encode, AMD-Vi IOMMU. It is in SteamOS's own "AMD + NVMe" target, so it matches Steam Deck behaviour closely. One box, NUC-sized. | Discrete-GPU paths (large VRAM BAR, PCIe link management) |
 | **A desktop with a Radeon RX 7600 (RDNA3, 8 GB)** | Same as above plus the discrete paths; more speed | — |
 | Avoid | RX 6400 and 6500 XT (no hardware video encode, PCIe x4); NVIDIA (proprietary driver; nouveau/NVK is a separate, slower port) | |
@@ -162,18 +162,26 @@ separate ia32 stage, because ia32 is far larger than the lead assumed.
 
 ## 6. Probes
 
-Probes ran after 23:30 on 2026-12-09, in one VM on a test overlay of the main pool, ISO built
-from this tree. The results are in the next section.
+Setup:
+- Three short VM runs on 2026-12-09, about 22:55–23:10, after the lead's deploy.
+- One at a time, through `vmslot`, each on a fresh overlay of the main pool (deleted
+  afterwards).
+- ISO built from this tree (base e219e3e5), KVM, 2 CPUs.
+- Logs: `scratch/p15/os105-probe*.log` (not committed).
 
 | Probe | Assumption tested | Result |
 |---|---|---|
-| P1 | A 32-bit "hello" ELF (static, `int 0x80` write/exit, made by `tools/mkelf32.py`) runs | see 6.1 |
-| P2 | `bwrap` with pressure-vessel-like flags runs unprivileged | see 6.1 |
-| P3 | lavapipe (software Vulkan) works in the chroot | see 6.1 |
+| P1 | A 32-bit "hello" ELF runs. The ELF is static and uses `int 0x80` write and exit; `tools/mkelf32.py` makes it, and it prints `HELLO32` on WSL's Linux. | **Fails, as the code says.** `./h32: cannot execute binary file: Exec format error`, rc 126. The ELF loader refuses ELFCLASS32. Confirms that ia32 (stage S2) starts from zero. |
+| P2a | `bwrap --unshare-all --share-net --die-with-parent --new-session --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run`, run as user hydra (unprivileged) | **Works.** Inside: `uid=1000`, `uid_map` `1000 0 1`. rc 0. |
+| P2b | pressure-vessel-like layout: `--unshare-user --unshare-pid --unshare-ipc --unshare-uts`, `/usr` read-only, the `/lib`, `/lib64`, `/bin`, `/sbin` symlinks, `/etc` read-only, `--dev-bind /dev`, `--proc`, tmpfs `/run` and `/var`, `--cap-drop ALL`, `--setenv`, `--chdir` | **Works.** rc 0. But: `$$` inside was **66, not 1**, and `ps -e` saw 4 processes. PID namespaces do not give PID 1 to the first child, and do not hide outside processes (see `ns.rs:13-19`). pressure-vessel and Chromium's zygote may care. Item for S1. |
+| P3 | Software Vulkan (lavapipe) works. `apt-get install mesa-vulkan-drivers vulkan-tools` in the overlay, then `vulkaninfo`. | **Works.** Device `llvmpipe (LLVM 22.1.2, 256 bits)`, driver llvmpipe, **apiVersion 1.4.354**, with `VK_KHR_maintenance5`, `VK_KHR_maintenance6`, `VK_EXT_robustness2` and `VK_EXT_transform_feedback`. That is the list DXVK 3.x needs. Mesa accepted Hydra's kernel (6.8.0-hydra). anv logged "Unable to open device" (no Intel GPU in the VM), which is harmless. Not tested: drawing to a window (vkcube under KDE). |
+| side checks | — | `/usr/bin/Xwayland` and bubblewrap 0.11.1 are installed. The **hard nofile limit is 1024** (`ulimit -Hn`); Proton wants 524288 (S4 item, a one-line default). Kernel release 6.8.0-hydra. |
 
-### 6.1 Probe results
-
-(filled in below)
+**What this changes:**
+- S0 is mostly done already. lavapipe needs no Hydra work to *start*.
+- S0's remaining risk is presenting to a Wayland or X window (dma-buf or shm swapchain).
+- ia32 is confirmed missing.
+- PID-namespace PID 1 is a new S1 item.
 
 ---
 
@@ -201,7 +209,7 @@ from this tree. The results are in the next section.
 | hidraw, uinput, udev | **Holds**: hidraw and uinput are missing, udev partial. Also missing: gamepad support in usb-driver. |
 | Real Vulkan needs a GPU driver; Haswell only partial; AMD needed | **Holds, and stronger:** current DXVK needs Vulkan 1.4, so the NUC cannot run DXVK games at all. It can use WineD3D on GL. lavapipe gives correct but slow Vulkan 1.4 everywhere. |
 | Kernel anti-cheat never | **Holds** (Valve's own words). EAC and BattlEye user-mode can work. |
-| S1 25–40, S2 15–20, S3 10–15, S4 100–150+ | Corrected in section 3: S0 2–4, S1 20–35, **ia32 30–45 (new)**, controllers and games 15–22, Proton 10–18, real GPU 140–210, tuning 10–20. |
+| S1 25–40, S2 15–20, S3 10–15, S4 100–150+ | Corrected in section 3: S0 1–3, S1 20–35, **ia32 30–45 (new)**, controllers and games 15–22, Proton 10–18, real GPU 140–210, tuning 10–20. |
 
 ---
 

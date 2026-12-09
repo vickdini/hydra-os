@@ -337,6 +337,21 @@ The lead suggested a USB network adapter or USB audio first. **I suggest a PCI N
 
 ### 5.2 Wi-Fi: mac80211 + rtw88, compared with 15-W's route a (20–30 after 5.1)
 
+**The user's adapter** (confirmed 2026-12-09; 15-W `docs/wifi-plan.md`, commit 75e424cb):
+- It is USB `0bda:c820` rev 0200 (TP-Link Archer T2UB Nano, Realtek RTL8821CU).
+- Wi-Fi is on interface 2 (`MI_02`) of a composite device; Bluetooth is on the interfaces
+  before it.
+- The ID is in Linux's `rtw8821cu` table (`drivers/net/wireless/realtek/rtw88/rtw8821cu.c`).
+
+So both routes target the same chip family:
+- **Route a** translates rtw88's 8821C code into Rust.
+- **The lxdrv route** compiles `rtw88_core`, `rtw88_usb`, `rtw88_8821c` and `rtw88_8821cu`
+  unchanged, plus mac80211 and cfg80211.
+- Both need 15-W's U1 to claim **only interface 2**, leaving Bluetooth's interfaces unclaimed.
+- If the user later wants this stick's Bluetooth, lxdrv could also host Linux `btusb` +
+  `btrtl` on interfaces 0-1. That means a Bluetooth stack (BlueZ talks to the kernel over
+  `AF_BLUETOOTH` HCI sockets) — a separate class, not estimated here.
+
 | | 15-W route a (native Rust) | lxdrv route |
 |---|---|---|
 | Cost | 27–37 plus U1 and N1 | Base 45–65 + proof 8–12 + Wi-Fi 20–30, plus U1 and N1 |
@@ -398,7 +413,7 @@ The lead suggested a USB network adapter or USB audio first. **I suggest a PCI N
     Linux's own `virtio_gpu` driver, MIT/GPL. It makes a good first DRM-core test and can be
     compared with Hydra's native virtio-gpu (14-V).
   - NUC: i915 display and `vkcube` on hasvk;
-  - an AMD machine: `vulkaninfo`, `vkcube`, then the Steam stages (steam plan S4).
+  - an AMD machine: `vulkaninfo`, `vkcube`, then the Steam stages (steam plan S5).
 
 ---
 
@@ -442,7 +457,7 @@ The lead suggested a USB network adapter or USB audio first. **I suggest a PCI N
 
 1. **Now: no lxdrv.** Finish 15-W route a (Wi-Fi for the user's stick) with U1 and N1. Both are
    needed by lxdrv later anyway.
-2. If the user wants **real gaming** (steam plan S4): an AMD test machine, then **AMD-Vi**
+2. If the user wants **real gaming** (steam plan S5): an AMD test machine, then **AMD-Vi**
    (8–12), the **lxdrv base** (45–65), the **e1000e proof** (8–12), the **DRM core with
    Linux virtio_gpu as its first driver** (30–45), then **amdgpu** (45–75).
    - **Total about 140–210 agent-days.**
