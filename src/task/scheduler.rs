@@ -393,6 +393,9 @@ struct Handoff {
     caller: u64,
     /// Tick after which the caller resumes without a reply.
     deadline: u64,
+    /// wave15 GR: a wait that is meant to run out (the supervisor watching a copy's
+    /// progress): its end is not reported as a timeout
+    quiet: bool,
 }
 
 impl Scheduler {
@@ -474,11 +477,26 @@ impl Scheduler {
     pub fn begin_handoff(&mut self, server: u64, deadline: u64) -> bool {
         let Some(slot) = self.handoffs.iter().position(|h| h.is_none()) else { return false };
         let caller = self.current_task_id().0;
-        self.handoffs[slot] = Some(Handoff { server, caller, deadline });
+        self.handoffs[slot] = Some(Handoff { server, caller, deadline, quiet: false });
         self.note_handoffs();
         self.block_current();
         true
     }
+
+    // wave15 GR begin
+    /// [`Self::begin_handoff`] for a wait that is meant to end at `deadline` (a poll):
+    /// its end is not reported as an expired call.
+    pub fn begin_handoff_quiet(&mut self, server: u64, deadline: u64) -> bool {
+        let Some(slot) = self.handoffs.iter().position(|h| h.is_none()) else { return false };
+        if !self.begin_handoff(server, deadline) {
+            return false;
+        }
+        if let Some(h) = self.handoffs[slot].as_mut() {
+            h.quiet = true;
+        }
+        true
+    }
+    // wave15 GR end
 
     /// Ends the innermost driver call, served by `server`, and makes its caller runnable
     /// (a server that just registered ends a wait for it to start).
@@ -1518,7 +1536,8 @@ impl Scheduler {
             // (a driver that found no device ends while the supervisor waits for it; the
             // supervisor reports it): its caller resumes without a word
             let server_alive = self.tasks.iter().any(|t| t.id.0 == h.server && t.state != TaskState::Dead);
-            if server_alive {
+            if server_alive && !h.quiet {
+                // wave15 GR: not a poll's end
                 crate::console::serial_write(&alloc::format!(
                     "[handoff] expired: server {} caller {} (cpu {})
 ",

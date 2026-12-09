@@ -24,6 +24,11 @@ import shutil
 import subprocess
 import sys
 
+# wave15 GR: no Mesa shader cache. On a live stick copied into RAM for the installer only, the
+# cache in the live user's home stays on the stick; its index is mapped, so reading it after
+# the stick is pulled would kill the installer (SIGBUS). Compiling the few shaders is quick.
+os.environ.setdefault("MESA_SHADER_CACHE_DISABLE", "true")
+
 from PyQt6.QtCore import QProcess, QSize, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QIcon, QPalette, QPixmap
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QFrame, QGridLayout,

@@ -32,6 +32,7 @@ pub mod fd;
 pub mod gpt;
 pub mod pipe;
 pub mod tmem; // wave9 GM: tmpfs data in memory
+pub mod toram; // wave15 GR: the live session copied into RAM (zfs-server's status page)
 pub mod zfs;
 
 pub use client::ZfsClient;

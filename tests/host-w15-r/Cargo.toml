@@ -1,0 +1,17 @@
+[package]
+name = "hydra_hosttests_w15_r"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Host-side unit tests of the live session copied into RAM (wave 15, Group R)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+spin = "0.9"
+x86_64 = { version = "0.15", default-features = false }

@@ -113,6 +113,79 @@ pub const FS_RAW_BLOCK: u32 = 0x3124;
 /// The largest [`FS_RAW_BLOCK`] request.
 pub const RAW_MAX: usize = 128 * 1024;
 // wave14 GR end
+// wave15 GR begin: the live session copied into RAM. zfs-server keeps the RAM disk in two
+// kept memory objects (they outlive its restarts); page 0 of the first is the status page the
+// kernel reads (`lx::mem::kept_of_endpoint`) for the line under the boot logo, the boot log,
+// `/run/hydra/toram` and the stick's removal. Little-endian u64 words at the `TS_*` offsets,
+// text fields NUL-terminated.
+/// Kept object: the status page, then the block table (one u32 per pool block at
+/// [`TS_TABLE`]: the RAM slot + 1, 0 = not in RAM).
+pub const TORAM_KEY_STATE: u64 = 0x5452_414D_0001;
+/// Kept object (sparse, `LX_MEM_BIG`): the RAM slots, 4 KiB each.
+pub const TORAM_KEY_DATA: u64 = 0x5452_414D_0002;
+/// [`TS_MAGIC`]'s value: "HYTORAM1".
+pub const TORAM_MAGIC: u64 = u64::from_le_bytes(*b"HYTORAM1");
+/// Status page word: [`TORAM_MAGIC`].
+pub const TS_MAGIC: usize = 0;
+/// Status page word: the state (`TORAM_ST_*`).
+pub const TS_STATE: usize = 8;
+/// Status page word: the mode (`TORAM_MODE_*`): chosen, or running.
+pub const TS_MODE: usize = 16;
+/// Status page word: blocks copied so far.
+pub const TS_DONE: usize = 24;
+/// Status page word: blocks to copy (an estimate until the copy ends).
+pub const TS_TOTAL: usize = 32;
+/// Status page word: bumped at every change (the kernel sees progress).
+pub const TS_SEQ: usize = 40;
+/// Status page word: the pool device's blocks (the block table's length).
+pub const TS_TOTAL_BLOCKS: usize = 48;
+/// Status page word: the pool's GUID.
+pub const TS_POOL_GUID: usize = 56;
+/// Status page word: bytes of pool blocks held in RAM now.
+pub const TS_RAM_BYTES: usize = 64;
+/// Status page word: milliseconds the copy took.
+pub const TS_COPY_MS: usize = 72;
+/// Status page word: milliseconds the check took.
+pub const TS_VERIFY_MS: usize = 80;
+/// Status page word: blocks checked against their checksums.
+pub const TS_CHECKED: usize = 88;
+/// Status page word: blocks checked by reading them again from the stick.
+pub const TS_READBACK: usize = 96;
+/// Status page word: the RAM the kernel reported (MiB).
+pub const TS_RAM_MIB: usize = 104;
+/// Status page word: the stick's size in 512-byte sectors.
+pub const TS_DISK_SECTORS: usize = 112;
+/// Status page word: the most slots the RAM disk may hold (its budget; 0: no limit).
+pub const TS_SLOT_LIMIT: usize = 120;
+/// Status page text (256 bytes): the line for the screen.
+pub const TS_LINE: usize = 512;
+/// Status page text (256 bytes): why this mode (or why the copy was given up).
+pub const TS_WHY: usize = 768;
+/// Status page text (64 bytes): the stick's model.
+pub const TS_MODEL: usize = 1024;
+/// Length of the text fields [`TS_LINE`] and [`TS_WHY`].
+pub const TS_TEXT_LEN: usize = 256;
+/// Where the block table starts in the state object.
+pub const TS_TABLE: usize = 4096;
+/// State: nothing done (no live session, or not asked).
+pub const TORAM_ST_NONE: u64 = 0;
+/// State: copying.
+pub const TORAM_ST_COPYING: u64 = 1;
+/// State: checking the copy.
+pub const TORAM_ST_VERIFYING: u64 = 2;
+/// State: the pool runs from RAM ([`TS_MODE`] says how much of it is there).
+pub const TORAM_ST_ACTIVE: u64 = 3;
+/// State: the copy was given up; the pool runs from the stick ([`TS_WHY`] says why).
+pub const TORAM_ST_FELL_BACK: u64 = 4;
+/// State: no copy was chosen; the pool runs from the stick ([`TS_WHY`] says why).
+pub const TORAM_ST_OFF: u64 = 5;
+/// Mode: from the stick.
+pub const TORAM_MODE_OFF: u64 = 0;
+/// Mode: the whole pool in RAM (the stick can be removed).
+pub const TORAM_MODE_FULL: u64 = 1;
+/// Mode: the installer's files and all metadata in RAM, the rest on the stick.
+pub const TORAM_MODE_INSTALL: u64 = 2;
+// wave15 GR end
 // wave15 GD begin: an ATA command of the kernel's (SMART, IDENTIFY: `MSG_BLOCK_ATA`) for
 // a disk on the driver this server uses goes through this server too (the same window)
 /// The kernel's ATA command: `args[0]` the bytes it can take (at most 64 KiB), `args[3]`

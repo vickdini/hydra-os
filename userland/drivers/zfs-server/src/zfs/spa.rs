@@ -98,6 +98,8 @@ enum Backend {
     Driver,
     /// Memory, when there is no disk.
     Ram(*mut u8),
+    /// wave15 GR: the live stick's pool copied into RAM (`toram.rs`), the stick below it.
+    Mem(alloc::boxed::Box<super::toram::MemDisk>),
 }
 
 /// What the disk driver reported about the pool's disk (`disks`, `zpool status`).
@@ -121,6 +123,12 @@ static DISK_INFO: Mutex<Option<DiskInfo>> = Mutex::new(None);
 /// Cloned [`DiskInfo`] if a disk is attached and queried, or `None`.
 pub fn disk_info() -> Option<DiskInfo> {
     DISK_INFO.lock().clone()
+}
+
+/// wave15 GR: what `disk_info` reports from now on (the pool copied into RAM, or a restarted
+/// server's RAM copy).
+pub fn set_disk_info(info: Option<DiskInfo>) {
+    *DISK_INFO.lock() = info;
 }
 
 /// The disk driver's service window (starting the driver if it is not running).
@@ -266,7 +274,8 @@ impl Vdev {
     /// # Returns
     /// `true` if backed by `Backend::Driver`, or `false` if backed by `Backend::Ram`.
     pub fn is_hardware_backed(&self) -> bool {
-        matches!(self.backend, Backend::Driver)
+        // wave15 GR: a disk's pool copied into RAM counts as the disk (never formatted)
+        matches!(self.backend, Backend::Driver | Backend::Mem(_))
     }
 
     /// wave8 GZ: a RAM disk of `blocks` 4 KiB blocks at `base` as it is (not zeroed): the
@@ -277,6 +286,54 @@ impl Vdev {
     pub unsafe fn ram_at(base: *mut u8, blocks: u64) -> Self {
         Self { backend: Backend::Ram(base), total_blocks: blocks }
     }
+
+    // wave15 GR begin
+    /// The pool copied into RAM ([`super::toram`]) as a device (a restarted server's, or
+    /// the host tests'): its size is the RAM disk's.
+    pub fn mem(disk: super::toram::MemDisk) -> Self {
+        let total_blocks = disk.total();
+        Self { backend: Backend::Mem(alloc::boxed::Box::new(disk)), total_blocks }
+    }
+
+    /// From now on the pool runs on `disk`, this device (the stick) below it.
+    pub fn run_on(&mut self, mut disk: super::toram::MemDisk) {
+        let total_blocks = self.total_blocks;
+        let stick = core::mem::replace(self, Self { backend: Backend::Ram(core::ptr::null_mut()), total_blocks: 0 });
+        disk.set_lower(Some(alloc::boxed::Box::new(stick)));
+        *self = Self { backend: Backend::Mem(alloc::boxed::Box::new(disk)), total_blocks };
+    }
+
+    /// The disk driver's disk of `total_blocks` blocks without asking the driver (a restarted
+    /// server's stick below its RAM copy: the stick may be gone).
+    pub fn stick(total_blocks: u64) -> Self {
+        Self { backend: Backend::Driver, total_blocks }
+    }
+
+    /// The RAM disk, if the pool runs on one.
+    pub fn mem_disk(&self) -> Option<&super::toram::MemDisk> {
+        match &self.backend {
+            Backend::Mem(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Whether reading neighbours of a block in the same request pays ([`Spa::read_around`]):
+    /// a disk, or a RAM copy with the stick below for some blocks.
+    fn reads_from_disk(&self) -> bool {
+        match &self.backend {
+            Backend::Driver => true,
+            Backend::Mem(d) => !d.is_full(),
+            Backend::Ram(_) => false,
+        }
+    }
+
+    /// The pool freed `block` for good: a RAM copy gives its memory back.
+    pub fn discard(&mut self, block: u64) {
+        if let Backend::Mem(d) = &mut self.backend {
+            d.discard(block);
+        }
+    }
+    // wave15 GR end
 
     /// Reads `count` consecutive blocks starting at `block` into `buf`.
     ///
@@ -296,6 +353,7 @@ impl Vdev {
                 core::ptr::copy_nonoverlapping(base.add((block * BLOCK) as usize), buf.as_mut_ptr(), buf.len());
                 Ok(())
             },
+            Backend::Mem(d) => d.read(block, buf), // wave15 GR
             Backend::Driver => {
                 let run = service::WINDOW_SIZE;
                 for (i, chunk) in buf.chunks_mut(run).enumerate() {
@@ -399,11 +457,12 @@ impl Vdev {
         if block + count as u64 > self.total_blocks {
             return Err("ZFS: block write past end of vdev");
         }
-        match &self.backend {
+        match &mut self.backend {
             Backend::Ram(base) => unsafe {
                 core::ptr::copy_nonoverlapping(buf.as_ptr(), base.add((block * BLOCK) as usize), buf.len());
                 Ok(())
             },
+            Backend::Mem(d) => d.write(block, buf), // wave15 GR: RAM only, never the stick
             Backend::Driver => {
                 let run = service::WINDOW_SIZE;
                 for (i, chunk) in buf.chunks(run).enumerate() {
@@ -428,7 +487,7 @@ impl Vdev {
     pub fn flush(&mut self) -> Result<(), &'static str> {
         match &self.backend {
             Backend::Driver => driver_request(MSG_BLOCK_FLUSH, [0; 4], "ZFS: disk cache flush failed").map(|_| ()),
-            Backend::Ram(_) => Ok(()),
+            Backend::Ram(_) | Backend::Mem(_) => Ok(()), // wave15 GR
         }
     }
 }
@@ -557,6 +616,14 @@ impl BlockCache {
     /// Number of active cache entries.
     pub fn len(&self) -> usize {
         self.map.len()
+    }
+
+    /// wave15 GR: holds at most `capacity` blocks from now on (the least used go now).
+    pub fn shrink(&mut self, capacity: usize) {
+        self.capacity = capacity.max(1);
+        while self.map.len() > self.capacity {
+            self.evict();
+        }
     }
 
     /// Discards every cached block (forces later reads to come from the device).
@@ -865,6 +932,19 @@ impl Spa {
         self.bitmap[(block / 64) as usize] & (1 << (block % 64)) != 0
     }
 
+    // wave15 GR begin
+    /// Whether `block` is allocated (the copy into RAM takes these); `false` past the end.
+    pub fn block_used(&self, block: u64) -> bool {
+        block < self.label.total_blocks && self.is_used(block)
+    }
+
+    /// The pool runs from RAM: the block cache only duplicates it, so it shrinks to its least
+    /// size (the RAM goes to programs).
+    pub fn shrink_cache(&mut self) {
+        self.cache.shrink(CACHE_BLOCKS);
+    }
+    // wave15 GR end
+
     /// Allocates one data block, scanning the bitmap a word at a time from the cursor.
     ///
     /// # Returns
@@ -954,7 +1034,8 @@ impl Spa {
     /// # Returns
     /// Whether it read (`false`: not a disk, or the read failed; read `block` alone).
     fn read_around(&mut self, block: u64, out: &mut [u8; ZFS_BLOCK_SIZE]) -> bool {
-        if !self.vdev.is_hardware_backed() {
+        if !self.vdev.reads_from_disk() {
+            // (wave15 GR: not for a pool wholly in RAM either)
             return false;
         }
         let first = block & !(READ_AROUND as u64 - 1);
@@ -1099,6 +1180,7 @@ impl Spa {
                 self.mark(b, false);
                 self.allocated_blocks -= 1;
                 self.cache.invalidate(b);
+                self.vdev.discard(b); // wave15 GR: a RAM copy gives the block's memory back
             }
         }
         Ok(())

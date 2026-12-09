@@ -80,13 +80,37 @@ pub type ZplResult<T> = Result<T, i64>;
 /// # Returns
 /// Linux errno as a negative integer.
 fn io(e: &'static str) -> i64 {
-    crate::kprintln!("[zfs] {}", e);
+    // wave15 GR: the pulled stick of install mode (or a full RAM disk) is said once, not on
+    // every read that meets it
+    static QUIET: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    let bit = if e == super::toram::LOWER_GONE { 1 } else if e == super::toram::RAM_FULL { 2 } else { 0 };
+    if bit == 0 || QUIET.fetch_or(bit, core::sync::atomic::Ordering::Relaxed) & bit == 0 {
+        crate::kprintln!("[zfs] {}{}", e, if bit == 1 { " (programs reading files outside the installer's set get EIO; said once)" } else { "" });
+    }
     if e.contains("out of space") {
         ENOSPC
     } else {
         EIO
     }
 }
+
+// wave15 GR begin: the budget of a pool in RAM, in blocks. A write stops while this much is
+// still free for metadata changes; a metadata change (create, mkdir, symlink, link, rename,
+// setattr, xattrs) stops while the second is still free for deletes, so a full RAM disk can
+// still be cleaned up and no commit runs out of slots (`MemDisk::slot_for_write`).
+/// Blocks a write leaves free for metadata changes and deletes.
+pub const RAM_WRITE_RESERVE: u64 = 1024;
+/// Blocks a metadata change leaves free for deletes.
+pub const RAM_META_RESERVE: u64 = 256;
+/// Blocks counted for one metadata change (directory entries, the dnode, an intent-log record).
+pub const RAM_META_CHANGE: u64 = 16;
+
+/// Whether a change that makes `more` blocks dirty, with what the open transaction group's
+/// commit already needs and `reserve` kept free, fits a RAM disk of `room` free slots.
+pub fn ram_fits(need: u64, more: u64, reserve: u64, room: u64) -> bool {
+    need.saturating_add(more).saturating_add(more / 32).saturating_add(reserve) < room
+}
+// wave15 GR end
 
 
 /// Returns the current real-time clock timestamp in seconds and nanoseconds.
@@ -137,6 +161,15 @@ fn remember_name(ino: u64, dir: u64, name: &[u8]) {
 }
 
 impl ZfsServer {
+    /// wave15 GR: ENOSPC if the pool is in RAM and a change making `more` blocks dirty, with
+    /// `reserve` kept free, would not fit its budget (see [`ram_fits`]).
+    fn ram_room(&self, more: u64, reserve: u64) -> ZplResult<()> {
+        match self.dmu.spa.vdev.mem_disk() {
+            Some(d) if !ram_fits(self.dmu.commit_need(), more, reserve, d.room()) => Err(ENOSPC),
+            _ => Ok(()),
+        }
+    }
+
     /// Reports a change of `ino` to inotify: to the inode's own watches and, under its
     /// name, to its directory's watches.
     ///
@@ -339,6 +372,7 @@ impl ZfsServer {
     /// Sets extended attribute `name` of `ino` to `value`; `flags`: `XATTR_CREATE` (1, fail
     /// with `EEXIST` if present), `XATTR_REPLACE` (2, fail with `ENODATA` if absent).
     pub fn setxattr(&mut self, ino: u64, name: &[u8], value: &[u8], flags: u32) -> ZplResult<()> {
+        self.ram_room(RAM_META_CHANGE, RAM_META_RESERVE)?; // wave15 GR
         if self.dnode(ino)?.mode & S_IFMT == S_IFLNK {
             return Err(EOPNOTSUPP);
         }
@@ -375,6 +409,7 @@ impl ZfsServer {
 
     /// Removes extended attribute `name` of `ino`.
     pub fn removexattr(&mut self, ino: u64, name: &[u8]) -> ZplResult<()> {
+        self.ram_room(RAM_META_CHANGE, 0)?; // wave15 GR: deletes may use the last reserve
         let mut list = self.xattr_load(ino)?;
         let before = list.len();
         list.retain(|(n, _)| n != name);
@@ -449,6 +484,7 @@ impl ZfsServer {
     /// # Returns
     /// Newly allocated inode number on success, or an error code.
     fn make_node(&mut self, dir: u64, name: &[u8], mode: u32, uid: u32, gid: u32, rdev: u64) -> ZplResult<u64> {
+        self.ram_room(RAM_META_CHANGE, RAM_META_RESERVE)?; // wave15 GR
         if name == b"." || name == b".." {
             // Always present in a directory (`mkdir .` fails with EEXIST on Linux)
             return Err(EEXIST);
@@ -548,6 +584,7 @@ impl ZfsServer {
     /// # Returns
     /// Newly allocated symlink inode number on success, or an error code.
     pub fn symlink(&mut self, dir: u64, name: &[u8], target: &[u8], uid: u32, gid: u32) -> ZplResult<u64> {
+        self.ram_room(RAM_META_CHANGE, RAM_META_RESERVE)?; // wave15 GR
         if target.is_empty() || target.len() > 4095 {
             return Err(if target.is_empty() { ENOENT } else { ENAMETOOLONG });
         }
@@ -595,6 +632,7 @@ impl ZfsServer {
     /// # Returns
     /// `Ok(())` on success, or an error code if target is a directory or link count exceeded.
     pub fn link(&mut self, ino: u64, dir: u64, name: &[u8]) -> ZplResult<()> {
+        self.ram_room(RAM_META_CHANGE, RAM_META_RESERVE)?; // wave15 GR
         check_name(name)?;
         let mut dn = self.dnode(ino)?;
         if dn.mode & S_IFMT == S_IFDIR {
@@ -665,6 +703,7 @@ impl ZfsServer {
     /// # Returns
     /// `Ok(())` on success, or `Err(EISDIR)` if entry is a directory.
     pub fn unlink(&mut self, dir: u64, name: &[u8]) -> ZplResult<()> {
+        self.ram_room(RAM_META_CHANGE, 0)?; // wave15 GR: deletes may use the last reserve
         let ino = self.lookup(dir, name)?;
         if self.dnode(ino)?.mode & S_IFMT == S_IFDIR {
             return Err(EISDIR);
@@ -690,6 +729,7 @@ impl ZfsServer {
     /// # Returns
     /// `Ok(())` on success, or `Err(ENOTEMPTY)` if directory contains entries.
     pub fn rmdir(&mut self, dir: u64, name: &[u8]) -> ZplResult<()> {
+        self.ram_room(RAM_META_CHANGE, 0)?; // wave15 GR: deletes may use the last reserve
         if name == b"." {
             return Err(EINVAL);
         }
@@ -724,6 +764,7 @@ impl ZfsServer {
     /// # Returns
     /// `Ok(())` on success, or an error code.
     pub fn rename(&mut self, sdir: u64, sname: &[u8], ddir: u64, dname: &[u8]) -> ZplResult<()> {
+        self.ram_room(RAM_META_CHANGE, RAM_META_RESERVE)?; // wave15 GR
         check_name(dname)?;
         let ino = self.lookup(sdir, sname)?;
         let src = self.dnode(ino)?;
@@ -837,6 +878,10 @@ impl ZfsServer {
         if offset.checked_add(data.len() as u64).map_or(true, |e| e > (1u64 << 46)) {
             return Err(EFBIG);
         }
+        // wave15 GR: a pool in RAM takes no more than its budget: the blocks this write may
+        // make dirty, with what the commit already needs, else ENOSPC now rather than a
+        // commit that fails later
+        self.ram_room(data.len() as u64 / 4096 + 2, RAM_WRITE_RESERVE)?;
         if dn.flags & DNODE_FLAG_XATTR != 0 {
             self.kill_caps(ino)?;
             dn = self.dnode(ino)?;
@@ -866,6 +911,7 @@ impl ZfsServer {
     /// # Returns
     /// Updated inode [`Attr`] descriptor on success, or an error code.
     pub fn setattr(&mut self, ino: u64, set: SetAttr) -> ZplResult<Attr> {
+        self.ram_room(RAM_META_CHANGE, RAM_META_RESERVE)?; // wave15 GR
         if set.size.is_some() || set.uid.is_some() || set.gid.is_some() {
             self.kill_caps(ino)?;
         }
