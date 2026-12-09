@@ -191,3 +191,16 @@ fn sigaltstack_checks_size_flags_and_the_stack_in_use() {
     assert_eq!(old[1] as u32 & 1, 1, "SS_ONSTACK while on it");
     assert_eq!(proc::sys_sigaltstack(good.as_ptr() as u64, 0, on), EPERM);
 }
+
+// wave15 GM (review item 2): a signal frame never sends a program to a kernel or
+// non-canonical address (sysretq/iretq would fault in ring 0): the delivery kills it instead
+#[test]
+fn frame_target_must_be_a_user_address() {
+    let end = 0x0000_8000_0000_0000u64;
+    assert!(proc::frame_target_ok(0x40_1000, 0x7FFF_FFFF_E000));
+    assert!(proc::frame_target_ok(end - 1, end - 8));
+    assert!(!proc::frame_target_ok(end, 0x7FFF_FFFF_E000), "handler at the end of user space");
+    assert!(!proc::frame_target_ok(0x8000_0000_0000_1000, 0x1000), "non-canonical handler");
+    assert!(!proc::frame_target_ok(0xFFFF_8000_0000_0000, 0x1000), "kernel handler");
+    assert!(!proc::frame_target_ok(0x40_1000, u64::MAX), "kernel stack");
+}

@@ -60,8 +60,21 @@ fn exec_chooses_a_personality_or_refuses() {
     personality::init();
     assert_eq!(personality::choose(&elf(9), "/bsd/ls"), Ok(TaskPersonality::FreeBsd));
     let _ = fake::klog_take();
+    // wave15 GM: Mach-O files run as macOS programs, unless persona=mac-off
+    assert_eq!(personality::choose(&[0xCF, 0xFA, 0xED, 0xFE, 7, 0, 0, 1], "/mac/ls"), Ok(TaskPersonality::MacOs));
+    fake::FWCFG.with_borrow_mut(|m| m.insert("opt/hydra/persona".into(), b"mac-off
+".to_vec()));
+    personality::init();
     assert_eq!(personality::choose(&[0xCF, 0xFA, 0xED, 0xFE, 7, 0, 0, 1], "/mac/ls"), Err(-8));
     assert!(fake::klog_take().contains("Mach-O"));
+    assert_eq!(personality::choose(&elf(9), "/bsd/ls"), Ok(TaskPersonality::FreeBsd), "mac-off leaves FreeBSD alone");
+    fake::FWCFG.with_borrow_mut(|m| m.clear());
+    personality::MAC_OFF_BY_BOOT_OPTION.store(true, std::sync::atomic::Ordering::Release);
+    personality::init();
+    assert_eq!(personality::choose(&[0xCF, 0xFA, 0xED, 0xFE, 7, 0, 0, 1], "/mac/ls"), Err(-8));
+    personality::MAC_OFF_BY_BOOT_OPTION.store(false, std::sync::atomic::Ordering::Release);
+    personality::init();
+    let _ = fake::klog_take();
     assert_eq!(personality::choose(&elf(6), "/sol/ls"), Err(-8));
     assert!(fake::klog_take().contains("another system (OS/ABI 6)"));
     // Switched on through fw_cfg
@@ -182,7 +195,8 @@ fn indirect_and_unknown_calls() {
 
 static CUSTOM: Table = Table {
     entries: custom_entries(),
-    pers: TaskPersonality::MacOs,
+    // wave15 GM: not MacOs (its numbers carry the call class in rax since wave 15)
+    pers: TaskPersonality::Hydra,
     local: custom_local,
     errno: &abi::MACOS_ERRNO,
     nosys_signal: 0,
@@ -475,3 +489,42 @@ fn signal_frames_follow_freebsds_layout() {
     let off = (regs.rsp - alt_sp) as usize;
     assert_eq!(u32::from_le_bytes(alt[off + 16 + 840..off + 16 + 844].try_into().unwrap()), 1);
 }
+
+// wave15 GM begin: macOS's call path: the class in rax, the BSD convention, raw Mach results
+#[test]
+fn macos_calls_by_class() {
+    use hydra_hosttests_t33::personality::macos;
+    let _g = serial();
+    // write(1, buf, 5): BSD class 2, the FreeBSD front end's Linux write
+    LINUX_RESULTS.with_borrow_mut(|m| m.insert(1, 5));
+    let mut f = frame(0x200_0004, [1, 0x1000, 5, 0, 0, 0]);
+    call(&macos::TABLE, &mut f);
+    assert_eq!(LINUX_CALLS.with_borrow(|v| v.last().copied()), Some((1, [1, 0x1000, 5, 0, 0, 0])));
+    assert_eq!((f.rax, f.rflags & 1), (5, 0));
+    // An error: macOS errno, carry set
+    LINUX_RESULTS.with_borrow_mut(|m| m.insert(0, -11));
+    let mut f = frame(0x200_0003, [0; 6]);
+    call(&macos::TABLE, &mut f);
+    assert_eq!((f.rax, f.rflags & 1), (35, 1));
+    // The same number without its class is not a call
+    let mut f = frame(4, [1, 0x1000, 5, 0, 0, 0]);
+    call(&macos::TABLE, &mut f);
+    assert_eq!((f.rax, f.rflags & 1), (78, 1), "ENOSYS");
+    // syscall(2): BSD 0 takes the number (without its class) from rdi
+    LINUX_RESULTS.with_borrow_mut(|m| m.insert(102, 501));
+    let mut f = frame(0x200_0000, [24, 0, 0, 0, 0, 0]);
+    call(&macos::TABLE, &mut f);
+    assert_eq!((f.rax, f.rflags & 1), (501, 0), "getuid through syscall()");
+    // mach_task_self_trap (Mach -28): the port name as it is, the carry flag untouched
+    for cf in [0u64, 1] {
+        let mut f = frame(0x100_001C, [0; 6]);
+        f.rflags = 0x202 | cf;
+        call(&macos::TABLE, &mut f);
+        assert_eq!((f.rax, f.rflags & 1), (0x103, cf));
+    }
+    // An unknown class: ENOSYS
+    let mut f = frame(0x500_0001, [0; 6]);
+    call(&macos::TABLE, &mut f);
+    assert_eq!((f.rax, f.rflags & 1), (78, 1));
+}
+// wave15 GM end
