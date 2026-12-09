@@ -129,6 +129,8 @@ pub mod power;
 /// Kernel CSPRNG (ChaCha20) for /dev/urandom and getrandom(2).
 pub mod random;
 pub mod raw_serial;
+/// wave15 GE: CPU temperatures, sampled per CPU for the sensor files.
+pub mod thermal;
 /// The kernel image moved to the higher half at entry.
 pub mod relocate;
 /// MC146818 CMOS Real-Time Clock (RTC) wall-clock epoch initialization.

@@ -38,6 +38,7 @@ mod obj;
 #[allow(dead_code)]
 mod timeout;
 
+mod bpf; // wave15 GE: socket filters
 #[allow(dead_code)] // (cmsgs_in, xucred: lx-ipc's Unix sockets)
 mod fbsd; // wave12 GFN: FreeBSD socket layouts (LxCall::pers 2)
 mod fbsdsvc; // wave12 GFN
@@ -50,6 +51,8 @@ mod netc;
 mod netlink;
 mod rtnl; // wave13 GFX: routing netlink per network namespace
 mod netsvc;
+mod packet; // wave15 GE: AF_PACKET
+mod pktfmt; // wave15 GE
 mod socket;
 mod sockkept;
 mod sockopt;

@@ -27,6 +27,7 @@
 //! `pseudo=0` among the program's arguments sends every redirected call to the kernel.
 
 pub mod sys;
+pub mod hwmon; // wave15 GE: the CPU temperature files
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -42,6 +43,7 @@ use sys::File;
 const ENXIO: i64 = -6;
 const EACCES: i64 = -13; // wave11 GF
 const ENOENT: i64 = -2; // wave11 GF
+const ENODEV: i64 = -19; // wave15 GE
 const EPERM: i64 = -1; // wave11 GF
 const EEXIST: i64 = -17; // wave11 GF
 const O_EXCL: u64 = 0o200; // wave11 GF
@@ -235,8 +237,31 @@ fn make(file: File, tail: &[u8]) -> Result<Vec<u8>, i64> {
             hydra_rt::sys::lx_obj(LX_INFO_SYS, &mut s as *mut LxSysInfo as u64, 0, core::mem::size_of::<LxSysInfo>() as u64)?; // wave15 GD: our size
             sys::cpu_range(s.ncpu.max(1))
         }
+        // wave15 GE: from the kernel's samples (ENODEV without sensors: the kernel answers
+        // from the pool's placeholder)
+        File::Sensor(f) => hwmon::text(f, &sensor_samples()).ok_or(ENODEV)?.into_bytes(),
     })
 }
+
+// wave15 GE begin
+/// The kernel's samples of the thermal MSRs, every CPU's.
+fn sensor_samples() -> hwmon::Samples {
+    let mut s = hwmon::Samples::default();
+    s.target = hydra_rt::sys::msr_read(0x1A2, 0).unwrap_or(0);
+    s.package = hydra_rt::sys::msr_read(0x1B1, 0).ok().filter(|v| v & hwmon::SAMPLED != 0).map(|v| v & 0xFFFF_FFFF);
+    let mut info = LxSysInfo::default();
+    let n = match hydra_rt::sys::lx_obj(LX_INFO_SYS, &mut info as *mut LxSysInfo as u64, 0, core::mem::size_of::<LxSysInfo>() as u64) {
+        Ok(_) => info.ncpu.clamp(1, 64),
+        Err(_) => 1,
+    };
+    for cpu in 0..n as u32 {
+        if let Ok(v) = hydra_rt::sys::msr_read(0x19C, cpu) {
+            s.add_cpu(v);
+        }
+    }
+    s
+}
+// wave15 GE end
 
 /// `open`/`openat` of a served file, read-only: a pseudo-file object with its text.
 fn open(cx: &Cx, obj: u64, tail: &[u8], file: File) -> Option<i64> {

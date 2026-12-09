@@ -1,0 +1,13 @@
+[package]
+name = "hydra_hosttests_w15_e"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group E's host unit tests (wave 15, diagnostics stick D2): the NVMe admin allow list, pass-through parsing, queue rings, Identify parsing; zfs-server's NVMe relay; hwmon text; AF_PACKET filters and rings"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false

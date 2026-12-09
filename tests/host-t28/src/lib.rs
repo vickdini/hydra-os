@@ -36,6 +36,15 @@ macro_rules! println {
 }
 
 pub mod arch {
+    /// wave15 GE *stub*: no CPU temperature sensors on the host.
+    pub mod thermal {
+        pub fn available() -> (bool, bool) {
+            (false, false)
+        }
+        pub fn cores() -> alloc::vec::Vec<u32> {
+            alloc::vec::Vec::new()
+        }
+    }
     // wave15 GD begin: the boot snapshot (host half: empty unless a test sets it)
     #[path = "../../../../src/arch/hwsnap.rs"]
     pub mod hwsnap;
@@ -78,7 +87,7 @@ pub mod arch {
     }
     /// *stub* PCI configuration space from `fake::PCI`/`fake::PCI_CONFIG`.
     pub mod pci {
-        pub use crate::fake::{find_class, pci_read_u32, pci_read_u8, PciDevice};
+        pub use crate::fake::{find_all_class, find_class, pci_read_u32, pci_read_u8, PciDevice};
         pub const PCI_REG_REVISION: u8 = 0x08;
     }
     /// *stub* wave11 GH: no boot words.
@@ -229,6 +238,8 @@ pub mod fs {
     pub mod gpt;
     #[path = "../../../../src/fs/atacmd.rs"]
     pub mod atacmd; // wave15 GD
+    #[path = "../../../../src/fs/nvmecmd.rs"]
+    pub mod nvmecmd; // wave15 GE
 
     /// *stub* The disks (`fake::DISKS`).
     pub use crate::fake::blockdev;

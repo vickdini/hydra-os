@@ -282,11 +282,12 @@ fn set_forwarding_routes_the_moved_calls() {
     assert_eq!(entry(44), T_SERVER | T_BYFD);
     assert_eq!(entry(0), T_SERVER | T_BYFD);
     assert!(family_moved(2) && family_moved(10) && family_moved(16) && family_moved(1));
-    assert!(!family_moved(17));
+    assert!(family_moved(17) && !family_moved(31)); // (wave15 GE: AF_PACKET is lx-net's)
     assert!(!family_moved(64));
     assert_eq!(family_svc(2), LXS_NET);
     assert_eq!(family_svc(1), LXS_IPC);
-    assert_eq!(family_svc(17), 0);
+    assert_eq!(family_svc(17), LXS_NET);
+    assert_eq!(family_svc(31), 0);
     assert_eq!(route(250), Route::Server);
     assert_eq!(route(39), Route::Kernel);
     assert!(keys_forwarded());
@@ -358,7 +359,7 @@ fn by_args_and_route_query() {
     assert_eq!(by_args(240, &[0; 6]), Some(Target { svc: LXS_IPC, host: LXS_LINUX }));
     // By family
     assert_eq!(by_args(41, &[2, 1, 0, 0, 0, 0]), Some(Target { svc: LXS_NET, host: LXS_LINUX }));
-    assert_eq!(by_args(41, &[17, 1, 0, 0, 0, 0]), None);
+    assert_eq!(by_args(41, &[31, 1, 0, 0, 0, 0]), None);
     // By descriptor, or the kernel's
     assert_eq!(by_args(44, &[3; 6]), None);
     assert_eq!(by_args(39, &[0; 6]), None);
@@ -372,7 +373,8 @@ fn by_args_and_route_query() {
     assert_eq!(route_query(240, 0), LXS_IPC as i64);
     assert_eq!(route_query(41, 1), LXS_IPC as i64);
     assert_eq!(route_query(41, 2), LXS_NET as i64);
-    assert_eq!(route_query(41, 17), 0);
+    assert_eq!(route_query(41, 17), LXS_NET as i64); // (wave15 GE)
+    assert_eq!(route_query(41, 31), 0);
     assert_eq!(route_query(44, 0), 0);
     assert_eq!(route_query(39, 0), 0);
     // ... through the trap: LX_ROUTE_NR is answered by the kernel itself
@@ -427,7 +429,7 @@ fn forward_answers_the_null_call_and_unrouted_calls() {
     restart::tests::set_down(svc::host_of(LXS_NET), true);
     assert_eq!(forward(&frame(41, [2, 1, 0, 0, 0, 0])), Some(EIO));
     restart::tests::set_down(svc::host_of(LXS_NET), false);
-    assert_eq!(forward(&frame(41, [17, 1, 0, 0, 0, 0])), None);
+    assert_eq!(forward(&frame(41, [31, 1, 0, 0, 0, 0])), None);
     // A by-descriptor call on a descriptor holding no server object
     assert_eq!(forward(&frame(44, [3, 0, 0, 0, 0, 0])), None);
     assert_eq!(forward(&frame(0, [3, 0, 0, 0, 0, 0])), None);

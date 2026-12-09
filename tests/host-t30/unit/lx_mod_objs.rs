@@ -191,7 +191,7 @@ fn socket_calls_in_a_network_namespace_are_marked() {
     }
     assert_eq!(calls.lock().unwrap()[1].svc, LXS_IPC as u32);
     // A family no service has: the kernel's
-    assert!(fast_entry(&frame(41, [17, 1, 0, 0, 0, 0])).is_none());
+    assert!(fast_entry(&frame(41, [31, 1, 0, 0, 0, 0])).is_none());
 }
 
 #[test]

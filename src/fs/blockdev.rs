@@ -35,7 +35,8 @@ const ENOSPC: i64 = -28;
 
 /// The block driver endpoints, in the order their disks are named (`sda`, `sdb`, ...).
 /// A new block driver (USB storage) adds its endpoint here.
-pub const ENDPOINTS: &[u32] = &[ENDPOINT_BLOCK_DEV, crate::ipc::protocol::ENDPOINT_USB_DISK];
+/// (wave15 GE: the NVMe disks last, so that the `sdX` names and numbers stay as they were.)
+pub const ENDPOINTS: &[u32] = &[ENDPOINT_BLOCK_DEV, crate::ipc::protocol::ENDPOINT_USB_DISK, crate::ipc::protocol::ENDPOINT_NVME_DISK];
 
 /// Longest a disk request may take (60 s, as the ZFS file server allows).
 const DISK_TIMEOUT_TICKS: u64 = 6000;
@@ -80,7 +81,119 @@ pub struct Disk {
     pub parts: Vec<Partition>,
     /// Changes of the partition list (Linux `diskseq`-like; device files compare it).
     pub generation: u64,
+    /// wave15 GE: an NVMe namespace (`nvme0n1`): what its controller said.
+    pub nvme: Option<NvmeFacts>,
 }
+
+// wave15 GE begin
+/// An NVMe namespace's controller facts (from the driver's `MSG_BLOCK_GET_SIZE` answer).
+#[derive(Clone, Debug, Default)]
+pub struct NvmeFacts {
+    /// Controller serial number.
+    pub serial: String,
+    /// Firmware revision.
+    pub firmware: String,
+    /// The namespace ID.
+    pub nsid: u32,
+    /// Controller ID.
+    pub cntlid: u16,
+    /// PCI vendor ID.
+    pub vid: u16,
+    /// Warning and critical composite temperatures (kelvin, 0: not reported).
+    pub wctemp: u16,
+    /// (the critical one)
+    pub cctemp: u16,
+}
+
+/// Whether `endpoint` is the NVMe driver's.
+pub fn is_nvme(endpoint: u32) -> bool {
+    endpoint == crate::ipc::protocol::ENDPOINT_NVME_DISK
+}
+
+/// The Linux name of partition `n` of disk `disk`: `sda1`, `nvme0n1p1`.
+pub fn part_name(disk: &str, n: u32) -> String {
+    if disk.ends_with(|c: char| c.is_ascii_digit()) {
+        alloc::format!("{}p{}", disk, n)
+    } else {
+        alloc::format!("{}{}", disk, n)
+    }
+}
+
+/// The ordinal of disk `idx` among the disks of its kind (SCSI disks `sdX`, NVMe
+/// namespaces): its device numbers' base (`minor = 16 * ordinal + partition`).
+pub fn ordinal(idx: usize) -> usize {
+    let d = DISKS.lock();
+    let Some(me) = d.get(idx) else { return idx };
+    let nv = is_nvme(me.endpoint);
+    d[..idx].iter().filter(|x| is_nvme(x.endpoint) == nv).count()
+}
+
+/// The index of the `k`th disk of a kind (`nvme`: NVMe namespaces, else SCSI disks).
+pub fn by_ordinal(nvme: bool, k: usize) -> Option<usize> {
+    DISKS.lock().iter().enumerate().filter(|(_, x)| is_nvme(x.endpoint) == nvme).nth(k).map(|(i, _)| i)
+}
+
+/// Runs one NVMe admin command on the controller of disk `idx` and reads up to
+/// `data.len()` bytes into `data`. Checked against the allow list
+/// ([`super::nvmecmd::allowed`]) here and in the driver. When the pool is on that
+/// controller, the command goes through zfs-server (the driver's window is shared, see
+/// `via_zfs`). Returns the completion and the bytes read; a command the controller refused
+/// is `Err((EIO, Some(completion)))`.
+pub fn nvme_admin(idx: usize, cmd: &super::nvmecmd::AdminCmd, data: &mut [u8]) -> Result<(super::nvmecmd::AdminOut, usize), (i64, Option<super::nvmecmd::AdminOut>)> {
+    use super::nvmecmd::{allowed, AdminOut, DATA_MAX, WIN_CMD, WIN_DATA, WIN_OUT};
+    use super::zfs::fsproto::{FS_RAW_NVME, FS_REPLY};
+    use crate::ipc::protocol::MSG_BLOCK_NVME;
+    const EAGAIN: i64 = -11;
+    const ENXIO: i64 = -6;
+    const ENOSYS: i64 = -38;
+    let room = data.len().min(DATA_MAX);
+    let want = allowed(cmd, room).map_err(|e| (e, None))?.min(room);
+    let (endpoint, unit) = {
+        let d = DISKS.lock();
+        let d = d.get(idx).ok_or((ENODEV, None))?;
+        (d.endpoint, d.unit)
+    };
+    if !is_nvme(endpoint) {
+        return Err((-25, None)); // ENOTTY
+    }
+    let shared = DISKS.lock().iter().any(|d| d.endpoint == endpoint && d.pool.is_some());
+    let finish = |status: i64, n: u64, w: &[u8], data: &mut [u8]| {
+        let out = AdminOut::from_bytes(&w[WIN_OUT..WIN_OUT + 16]).unwrap_or_default();
+        if status < 0 {
+            return Err((status, (status == EIO && out.status != 0).then_some(out)));
+        }
+        let n = (n as usize).min(want);
+        data[..n].copy_from_slice(&w[WIN_DATA..WIN_DATA + n]);
+        Ok((out, n))
+    };
+    if shared {
+        if !service::is_online(ENDPOINT_ZFS_SERVER) {
+            return Err((EAGAIN, None));
+        }
+        let _zfs = service::hold_window(ENDPOINT_ZFS_SERVER);
+        if let Some(w) = service::window(ENDPOINT_ZFS_SERVER) {
+            w[WIN_CMD..WIN_CMD + 32].copy_from_slice(&cmd.to_bytes());
+            let how = (endpoint as u64) << 32 | (unit & 0x7FFF_FFFF) << 1;
+            let r = service::call(ENDPOINT_ZFS_SERVER, Message::with_args(FS_RAW_NVME, [want as u64, 0, 0, how]), DISK_TIMEOUT_TICKS);
+            let (status, n) = match r {
+                Ok(m) if m.label == FS_REPLY => (m.args[0] as i64, m.args[1]),
+                _ => (EIO, 0),
+            };
+            if !matches!(status, ENXIO | ENOSYS) {
+                let Some(w) = service::window(ENDPOINT_ZFS_SERVER) else { return Err((ENODEV, None)) };
+                return finish(status, n, w, data);
+            }
+        }
+    }
+    let r = call_raw(endpoint, MSG_BLOCK_NVME, [0, want as u64, 0, unit], |w| {
+        w[WIN_CMD..WIN_CMD + 32].copy_from_slice(&cmd.to_bytes());
+    });
+    match r {
+        Ok((status, n, w)) => finish(status, n, &w, data),
+        Err(e) => Err((e, None)),
+    }
+}
+// wave15 GE end
 
 impl Disk {
     /// Whether the byte range `start..end` overlaps the pool.
@@ -108,7 +221,7 @@ pub fn disk(idx: usize) -> Option<Disk> {
 }
 
 /// Linux name of the `n`th disk: `sda`..`sdz`, `sdaa`...
-fn disk_name(n: usize) -> String {
+pub fn disk_name(n: usize) -> String {
     let mut s = String::from("sd");
     if n >= 26 {
         s.push((b'a' + (n / 26 - 1) as u8) as char);
@@ -355,8 +468,24 @@ pub fn scan() {
                 break;
             };
             let pool = (flags & 2 != 0).then_some((pool_base * BLOCK, (pool_base + pool_blocks) * BLOCK));
+            // wave15 GE: an NVMe namespace's facts follow the description (see nvme-driver)
+            let nvme = if is_nvme(ep) {
+                call(ep, MSG_BLOCK_GET_SIZE, [0, 0, 0, unit], |_| {}, |_, w| {
+                    let t = |a: usize, b: usize| String::from(core::str::from_utf8(&w[a..b]).unwrap_or("").trim_end_matches(|c: char| c == ' ' || c == '\0'));
+                    let h = |a: usize| u16::from_le_bytes([w[a], w[a + 1]]);
+                    NvmeFacts { serial: t(64, 84), firmware: t(84, 92), nsid: u32::from_le_bytes(w[92..96].try_into().unwrap()), cntlid: h(96), vid: h(98), wctemp: h(100), cctemp: h(102) }
+                })
+                .ok()
+            } else {
+                None
+            };
+            let name = match &nvme {
+                Some(f) => alloc::format!("nvme0n{}", f.nsid),
+                None => disk_name(found.iter().filter(|d| d.nvme.is_none()).count()),
+            };
             found.push(Disk {
-                name: disk_name(found.len()),
+                nvme,
+                name,
                 endpoint: ep,
                 unit,
                 bytes: blocks * BLOCK,
@@ -413,7 +542,9 @@ pub fn reread(idx: usize) -> Result<(), i64> {
 pub fn blkpg(idx: usize, op: u32, number: u32, start: u64, len: u64) -> Result<(), i64> {
     let mut all = DISKS.lock();
     let d = all.get_mut(idx).ok_or(ENODEV)?;
-    if number == 0 || number > 15 {
+    // (wave15 GE: deleting or resizing a number past 15 is ENXIO, as for any missing one:
+    // parted deletes 1..128 before it writes a GPT)
+    if number == 0 || (number > 15 && op == 1) {
         return Err(EINVAL);
     }
     let pos = d.parts.iter().position(|p| p.number == number);

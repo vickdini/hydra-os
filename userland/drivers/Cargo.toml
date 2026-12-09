@@ -21,6 +21,8 @@ members = ["hydra-rt", "ata-driver", "ahci-driver", "e1000-driver", "net-server"
     "intel-gpu",
     # wave15 GO: the macOS Mach IPC service
     "mach-server",
+    # wave15 GE: the NVMe driver
+    "nvme-driver",
     ]
 
 [workspace.dependencies]

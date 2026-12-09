@@ -14,6 +14,8 @@ pub enum File {
     /// `/sys/firmware/efi/efivars/<Name>-<GUID>`: a UEFI variable (the file name is the
     /// tail's last component).
     Efivar,
+    /// wave15 GE: a CPU temperature file (`hwmon0`, `thermal_zone0`).
+    Sensor(super::hwmon::Sensor),
 }
 
 /// Whether `name` has the shape of an efivarfs file name: `<Name>-<GUID>` (a GUID of 36
@@ -47,7 +49,7 @@ pub fn classify(obj: u64, tail: &[u8]) -> Option<File> {
     match c.as_slice() {
         ["devices", "system", "cpu", "online" | "possible" | "present"] => Some(File::CpuRange),
         ["firmware", "efi", "efivars", name] if efivar_name(name) => Some(File::Efivar),
-        _ => None,
+        c => super::hwmon::classify(c).map(File::Sensor), // wave15 GE
     }
 }
 

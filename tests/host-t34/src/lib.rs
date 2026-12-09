@@ -326,6 +326,10 @@ pub mod arch {
     /// The boot words' real logic.
     #[path = "../../../../src/arch/bootwords.rs"]
     pub mod bootwords;
+    /// *stub* wave15 GE: the CPU temperature probe (none here).
+    pub mod thermal {
+        pub fn probe() {}
+    }
     /// *stub* The boot words: none (the tests give theirs to `discover_with`).
     pub mod bootopts {
         pub fn init() {}

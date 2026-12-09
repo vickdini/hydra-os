@@ -592,6 +592,29 @@ pub const BLOCK_LIST_RECORD: usize = 128;
 pub const MSG_BLOCK_ATA: u32 = 0x2007;
 // wave15 GD end
 
+// wave15 GE begin: the NVMe driver (diagnostics stick D2)
+/// Well-known endpoint of the NVMe disk driver (`userland/drivers/nvme-driver`, 0x36).
+/// The block protocol of the other disk drivers (`MSG_BLOCK_READ`, `_WRITE`, `_READV`,
+/// `_FLUSH`, `_GET_SIZE`; 4 KiB blocks; `args[3]` the unit: 0 the pool view, `1 + i` the
+/// controller's active namespace `i` whole), plus [`MSG_BLOCK_NVME`]. One controller (the
+/// first NVMe function on the PCI bus).
+pub const ENDPOINT_NVME_DISK: u32 = 0x36;
+
+/// Protocol label for one NVMe admin command (Identify, Get Log Page, Get Features: the
+/// diagnostics tools' `NVME_IOCTL_ADMIN_CMD`). `args[1]` the bytes the caller can take (at
+/// most 64 KiB), `args[3]` a unit of the driver (any: admin commands are the controller's).
+/// The window holds the command at byte 0 (32 bytes, `fs/nvmecmd.rs` `AdminCmd`: opcode,
+/// namespace, dwords 10..15); the driver builds the submission entry itself and checks the
+/// command against the allow list (`nvmecmd::allowed`), answering `-EPERM` for any other.
+/// Data the command reads is put at byte 4096.
+///
+/// Reply ([`MSG_BLOCK_REPLY`]): `args[0]` status (0; `-EIO` when the controller answered
+/// with an error status, `-EPERM`, `-EINVAL`), `args[1]` bytes read, `args[2]` completion
+/// dword 0, `args[3]` the NVMe status field (0 on success). The completion is also at
+/// window byte 64 (`nvmecmd::AdminOut`).
+pub const MSG_BLOCK_NVME: u32 = 0x2008;
+// wave15 GE end
+
 /// Well-known endpoint of the sound driver (Intel High Definition Audio) (0x26 = 38).
 pub const ENDPOINT_SOUND_DEV: u32 = 0x26;
 
@@ -3475,6 +3498,34 @@ pub const NETS_LINK_EPAIR: u32 = 2;
 /// See [`NETS_LINK_LO`].
 pub const NETS_LINK_VETH: u32 = 3;
 // wave13 GFX end
+// wave15 GE begin: AF_PACKET (lx-net's `packet.rs`, net-server's `packet.rs`): raw Ethernet
+// frames of the card (namespace 0 only), for tcpdump and the DHCP client tools
+/// A packet tap `[ethertype (host order; 3 every frame, 0 none until set), 0, 0, client tag |
+/// namespace << 32]` -> handle. Its readiness word is `NETS_R_IN` while frames wait.
+pub const MSG_NETS_PKT_OPEN: u32 = 0x9050;
+/// Sends one whole Ethernet frame `[handle, data offset, length]` -> length (`-ENETDOWN`
+/// without a card, `-EMSGSIZE` past 1514 bytes, `-EINVAL` under 14).
+pub const MSG_NETS_PKT_SEND: u32 = 0x9051;
+/// Takes the next frame `[handle, data offset, capacity, 1 peek]` -> `[whole length, packet
+/// type (Linux `PACKET_*`: 0 to us, 1 broadcast, 2 multicast, 3 another host's, 4 sent by
+/// us), arrival time (ns), bytes written]`; `-EAGAIN` when none waits.
+pub const MSG_NETS_PKT_RECV: u32 = 0x9052;
+/// Closes a packet tap `[handle]`.
+pub const MSG_NETS_PKT_CLOSE: u32 = 0x9053;
+/// Sets a tap's ethertype `[handle, ethertype]` (a `bind` with a protocol).
+pub const MSG_NETS_PKT_PROTO: u32 = 0x9054;
+/// A tap's counters since the last call `[handle]` -> `[frames queued, frames dropped]`
+/// (`PACKET_STATISTICS`).
+pub const MSG_NETS_PKT_STATS: u32 = 0x9055;
+/// lx-net object kind: an `AF_PACKET` socket.
+pub const LX_OBJ_KIND_PACKET: u32 = 76;
+/// Native system call `SYS_MSR_READ(msr, cpu)` (services only): the last sample of
+/// `IA32_THERM_STATUS` (0x19C, CPU `cpu`'s, its core number at bits 40..48),
+/// `IA32_PACKAGE_THERM_STATUS` (0x1B1) or `MSR_TEMPERATURE_TARGET` (0x1A2); bit 62 set once
+/// sampled. `-ENODEV` without sensors (another vendor, a hypervisor), `-EAGAIN` before the
+/// first sample, `-EINVAL` for any other MSR. (`arch::thermal`)
+pub const SYS_MSR_READ: u64 = 74;
+// wave15 GE end
 // wave13 GSA begin: the cgroup table (`compat::linux::cgroup`)
 /// `SYS_LX_OBJ` op (the file service's host only): `LX_FH_CGROUP(sub | len << 8, path,
 /// uid | gid << 32)`: control-group directory `path` (`len` bytes, below `/sys/fs/cgroup`,

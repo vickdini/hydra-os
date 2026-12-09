@@ -516,6 +516,7 @@ impl Stack {
             used[slot_of(*id)] = true;
         }
         crate::netns::mark_other_slots(&mut used); // wave13 GFX: one readiness table for all
+        crate::packet::mark_slots(&mut used); // wave15 GE: and the packet taps
         let slot = (1..NETS_SLOTS).find(|&i| !used[i]).unwrap_or(1);
         self.next_gen = (self.next_gen + 1) & 0xF_FFFF;
         if self.next_gen == 0 {
@@ -859,6 +860,11 @@ pub fn state_number(s: TcpState) -> u64 {
         TcpState::TimeWait => NETS_TCP_TIME_WAIT,
         TcpState::Closed => NETS_TCP_CLOSED,
     }
+}
+
+/// wave15 GE: a handle for a packet tap (no socket of the stack has its slot).
+pub fn alloc_handle() -> u32 {
+    STACK.lock().alloc_id()
 }
 
 /// The readiness-table slot of handle `id`.

@@ -194,6 +194,13 @@ pub const TORAM_MODE_INSTALL: u64 = 2;
 /// the driver's status, `args[1]` the bytes read. `ENXIO`: not this server's driver.
 pub const FS_RAW_ATA: u32 = 0x3125;
 // wave15 GD end
+// wave15 GE begin: an NVMe admin command of the kernel's (`MSG_BLOCK_NVME`) for the
+// controller this server uses, the same way: `args[0]` the bytes it can take, `args[3]` the
+// driver's endpoint << 32 | the unit << 1; the window holds `MSG_BLOCK_NVME`'s layout
+// (command at 0, completion at 64, data at 4096). `ENXIO`: not this server's driver.
+/// The kernel's NVMe admin command (see above).
+pub const FS_RAW_NVME: u32 = 0x3126;
+// wave15 GE end
 /// Bit position of the mount index in an [`FS_RESOLVE_MNT`] reply.
 pub const MNT_SHIFT: u32 = 48;
 

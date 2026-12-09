@@ -636,6 +636,10 @@ pub mod arch {
         pub fn words() -> &'static Words {
             &Words
         }
+        /// wave15 GE *stub*: no boot words (the NVMe driver's `nonvme`).
+        pub fn say(_words: &[&[u8]]) -> bool {
+            false
+        }
     }
     /// *stub*
     pub mod usb_input {

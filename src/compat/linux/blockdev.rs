@@ -40,9 +40,18 @@ const EIO: i64 = -5;
 /// Major number of SCSI disks.
 pub const SD_MAJOR: u64 = 8;
 
-/// Device number of partition `part` (0: the whole disk) of disk `disk`.
+// wave15 GE begin
+/// Major of NVMe namespaces and their partitions (Linux's `blkext`).
+pub const NVME_BLK_MAJOR: u64 = 259;
+/// Major of the NVMe controller character devices (`/dev/nvme0`; dynamic on Linux).
+pub const NVME_CHR_MAJOR: u64 = 241;
+// wave15 GE end
+
+/// Device number of partition `part` (0: the whole disk) of disk `disk` (wave15 GE: an
+/// NVMe namespace's under major 259; each kind numbered on its own, 16 minors a disk).
 pub fn rdev(disk: usize, part: u32) -> u64 {
-    makedev(SD_MAJOR, disk as u64 * 16 + part as u64)
+    let major = if blockdev::disk(disk).is_some_and(|d| d.nvme.is_some()) { NVME_BLK_MAJOR } else { SD_MAJOR };
+    makedev(major, blockdev::ordinal(disk) as u64 * 16 + part as u64)
 }
 
 /// An open disk or partition.
@@ -72,10 +81,11 @@ impl Drop for BlockFile {
 /// Opens block device `rdev`; `None` if it is not one of ours.
 pub fn open(rdev: u64, flags: u32) -> Option<Result<Arc<dyn CharDevice>, i64>> {
     let (major, minor) = ((rdev >> 8) & 0xFFF, (rdev & 0xFF) | ((rdev >> 12) & 0xFFF00));
-    if major != SD_MAJOR {
+    if major != SD_MAJOR && major != NVME_BLK_MAJOR {
         return None;
     }
-    let (disk, part) = ((minor / 16) as usize, (minor % 16) as u32);
+    let (k, part) = ((minor / 16) as usize, (minor % 16) as u32);
+    let Some(disk) = blockdev::by_ordinal(major == NVME_BLK_MAJOR, k) else { return Some(Err(ENXIO)) };
     let Some(d) = blockdev::disk(disk) else { return Some(Err(ENXIO)) };
     let (start, len) = if part == 0 {
         (0, d.bytes)
@@ -312,6 +322,8 @@ impl CharDevice for BlockFile {
             }
             // BLKGETZONESZ, BLKGETNRZONES: not zoned
             0x8004_1284 | 0x8004_1285 => Self::put_u32(arg, 0),
+            // wave15 GE: the NVMe ioctls (an NVMe namespace's)
+            c if crate::fs::nvmecmd::claims(c) => nvme::ioctl(self.disk, self.part, c, arg),
             // wave15 GD: SG_IO, HDIO_DRIVE_CMD/TASK, HDIO_GET_IDENTITY, SCSI_IOCTL_*
             c if diag::claims(c) => diag::ioctl(self.disk, self.part, c, arg),
             _ => ENOTTY,
@@ -333,7 +345,7 @@ impl CharDevice for BlockFile {
         if self.part == 0 {
             alloc::format!("/dev/{}", name)
         } else {
-            alloc::format!("/dev/{}{}", name, self.part)
+            alloc::format!("/dev/{}", blockdev::part_name(&name, self.part))
         }
     }
 
@@ -361,6 +373,162 @@ impl CharDevice for BlockFile {
         st
     }
 }
+
+// wave15 GE begin: NVMe (diagnostics stick D2)
+/// The NVMe ioctls: `NVME_IOCTL_ID` (a namespace's ID), `NVME_IOCTL_ADMIN_CMD` and
+/// `NVME_IOCTL_ADMIN64_CMD` (one admin command: `CAP_SYS_ADMIN` in the first user namespace,
+/// `EPERM` without it; the allow list of [`crate::fs::nvmecmd::allowed`], here and again
+/// in the driver; the return value is the NVMe status, as Linux's). I/O pass-through,
+/// resets and rescans are refused (`EPERM`). On the namespaces (`/dev/nvme0n1`, not their
+/// partitions) and on the controller (`/dev/nvme0`, [`NvmeCtrl`]).
+pub mod nvme {
+    use alloc::string::String;
+    use alloc::sync::Arc;
+
+    use super::super::chardev::{makedev, CharDevice};
+    use super::super::types::LinuxStat;
+    use super::super::vfs::{copy_in, copy_out};
+    use crate::fs::blockdev;
+    use crate::fs::nvmecmd as nv;
+    use crate::task::wait::WaitSet;
+
+    const EPERM: i64 = -1;
+    const EIO: i64 = -5;
+    const ENXIO: i64 = -6;
+    const ENOTTY: i64 = -25;
+
+    /// Whether the caller has `CAP_SYS_ADMIN` in the first user namespace.
+    fn admin() -> bool {
+        crate::task::with_current_task_mut(|t| t.caps.effective & (1u64 << 21) != 0 && !t.caps.in_userns).unwrap_or(false)
+    }
+
+    /// Says once per opcode/value that a command was refused.
+    fn refused(c: &nv::AdminCmd) {
+        static SAID: spin::Mutex<alloc::vec::Vec<(u8, u8)>> = spin::Mutex::new(alloc::vec::Vec::new());
+        let key = (c.opcode, c.cdw10 as u8);
+        let mut said = SAID.lock();
+        if said.len() < 64 && !said.contains(&key) {
+            said.push(key);
+            crate::kprintln!(
+                "[blockdev] NVMe {} (opcode {:#x}, cdw10 {:#x}) refused: only Identify, the health logs and Get Features pass (diagnostics D2 allow list)",
+                nv::name(c),
+                c.opcode,
+                c.cdw10
+            );
+        }
+    }
+
+    /// One NVMe ioctl on disk `disk` (`part` 0: the whole namespace; `ctrl`: through the
+    /// controller's device).
+    pub fn ioctl_on(disk: usize, part: u32, ctrl: bool, cmd: u64, arg: u64) -> i64 {
+        let Some(d) = blockdev::disk(disk) else { return ENXIO };
+        let Some(f) = d.nvme else { return ENOTTY };
+        match cmd {
+            nv::NVME_IOCTL_ID if ctrl => ENOTTY,
+            nv::NVME_IOCTL_ID => f.nsid as i64,
+            nv::NVME_IOCTL_ADMIN_CMD | nv::NVME_IOCTL_ADMIN64_CMD => {
+                if !admin() {
+                    return EPERM;
+                }
+                if part != 0 {
+                    return ENOTTY;
+                }
+                let wide = cmd == nv::NVME_IOCTL_ADMIN64_CMD;
+                let raw = match copy_in(arg, nv::passthru_len(wide)) {
+                    Ok(r) => r,
+                    Err(e) => return e,
+                };
+                let p = match nv::parse_passthru(&raw, wide) {
+                    Ok(p) => p,
+                    Err(e) => return e,
+                };
+                let mut buf = alloc::vec![0u8; p.data_len as usize];
+                let (out, n, status) = match blockdev::nvme_admin(disk, &p.cmd, &mut buf) {
+                    Ok((out, n)) => (out, n, 0i64),
+                    Err((EPERM, _)) => {
+                        refused(&p.cmd);
+                        return EPERM;
+                    }
+                    Err((EIO, Some(out))) => (out, 0, out.status as i64),
+                    Err((e, _)) => return e,
+                };
+                if n > 0 {
+                    if let Err(e) = copy_out(p.addr, &buf[..n]) {
+                        return e;
+                    }
+                }
+                let at = arg + nv::result_offset(wide) as u64;
+                let r = if wide { copy_out(at, &(out.result as u64).to_le_bytes()) } else { copy_out(at, &out.result.to_le_bytes()) };
+                if let Err(e) = r {
+                    return e;
+                }
+                status
+            }
+            _ => EPERM,
+        }
+    }
+
+    /// One NVMe ioctl on a namespace's block device.
+    pub fn ioctl(disk: usize, part: u32, cmd: u64, arg: u64) -> i64 {
+        ioctl_on(disk, part, false, cmd, arg)
+    }
+
+    /// `/dev/nvme0`: the controller's character device (its first namespace's disk carries
+    /// the commands; admin commands are the controller's).
+    pub struct NvmeCtrl {
+        disk: usize,
+        nonblock: core::sync::atomic::AtomicBool,
+    }
+
+    /// Opens controller `minor` (only controller 0 exists).
+    pub fn open(minor: u64, flags: u32) -> Result<Arc<dyn CharDevice>, i64> {
+        if minor != 0 {
+            return Err(ENXIO);
+        }
+        let disk = blockdev::by_ordinal(true, 0).ok_or(ENXIO)?;
+        Ok(Arc::new(NvmeCtrl { disk, nonblock: core::sync::atomic::AtomicBool::new(flags & 0o4000 != 0) }))
+    }
+
+    impl CharDevice for NvmeCtrl {
+        fn read(&self, _buf: &mut [u8]) -> i64 {
+            -22
+        }
+        fn ioctl(&self, cmd: u64, arg: u64) -> i64 {
+            if nv::claims(cmd) {
+                ioctl_on(self.disk, 0, true, cmd, arg)
+            } else {
+                ENOTTY
+            }
+        }
+        fn poll_events(&self) -> u32 {
+            0
+        }
+        fn add_wait_queues(&self, _waits: &mut WaitSet) {}
+        fn rdev(&self) -> u64 {
+            makedev(super::NVME_CHR_MAJOR, 0)
+        }
+        fn path(&self) -> String {
+            String::from("/dev/nvme0")
+        }
+        fn set_nonblock(&self, on: bool) {
+            self.nonblock.store(on, core::sync::atomic::Ordering::Relaxed);
+        }
+        fn nonblock(&self) -> bool {
+            self.nonblock.load(core::sync::atomic::Ordering::Relaxed)
+        }
+        fn stat(&self) -> LinuxStat {
+            let mut st = LinuxStat::default();
+            st.st_dev = 6;
+            st.st_ino = self.rdev() | 0x2_0000_0000;
+            st.st_mode = 0o020600;
+            st.st_nlink = 1;
+            st.st_rdev = self.rdev();
+            st.st_blksize = 4096;
+            st
+        }
+    }
+}
+// wave15 GE end
 
 // wave15 GD begin: the disk health tools' ioctls (diagnostics stick D1)
 /// `SG_IO` (SCSI commands: ATA PASS-THROUGH (12/16) sent to the disk, INQUIRY, READ

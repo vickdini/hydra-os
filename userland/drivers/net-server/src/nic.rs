@@ -100,6 +100,7 @@ pub fn send_frame(frame: &[u8]) -> Result<(), &'static str> {
     if frame.is_empty() || frame.len() > MAX_FRAME {
         return Err("Packet exceeds max transmission buffer size (2048 bytes)");
     }
+    crate::packet::tap_out(frame); // wave15 GE: AF_PACKET taps (ETH_P_ALL)
     let full = {
         let mut tx = TX.lock();
         tx.0.extend_from_slice(&(frame.len() as u16).to_le_bytes());
@@ -155,6 +156,7 @@ fn fetch() -> usize {
         if at + 2 + len > WINDOW_SIZE {
             break;
         }
+        crate::packet::tap_in(&w[at + 2..at + 2 + len]); // wave15 GE: AF_PACKET taps
         q.push(w[at + 2..at + 2 + len].to_vec());
         at += 2 + len;
         PACKETS_RX.fetch_add(1, Ordering::Relaxed);

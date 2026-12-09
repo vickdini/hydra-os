@@ -104,12 +104,23 @@ static RELAY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::n
 /// Switches the relay off once no call waits here (the main thread, after its work).
 pub fn relay_check() {
     let w = WAITERS.lock();
-    if w.is_empty() && RELAY.load(Ordering::Acquire) {
+    // (wave15 GE: kept on while packet sockets are open: their frames come as net-server's
+    // events)
+    if w.is_empty() && RELAY.load(Ordering::Acquire) && !crate::packet::any() {
         RELAY.store(false, Ordering::Release);
         let _ = sys::lx_obj(LX_OBJ_RELAY, 0, 0, 0);
     }
     drop(w);
 }
+/// wave15 GE: net-server's events reach the main thread from now on (a packet socket was
+/// made; [`relay_check`] switches the relay off once none is left).
+pub fn relay_keep() {
+    let _w = WAITERS.lock();
+    if !RELAY.swap(true, Ordering::AcqRel) {
+        let _ = sys::lx_obj(LX_OBJ_RELAY, 1, 0, 0);
+    }
+}
+
 /// Per slot: events seen (see "No lost wake-ups" above).
 static SEQ: [AtomicU32; LX_OBJ_SLOTS] = [const { AtomicU32::new(0) }; LX_OBJ_SLOTS];
 /// Slots with a local event whose waiters the main thread tries again.
@@ -125,6 +136,7 @@ fn run(cx: &Cx, prog: &mut Prog) -> Out {
     match crate::obj::kind_of(cx.c.obj as u32) {
         LX_OBJ_KIND_INET => crate::inet::call(cx, prog),
         LX_OBJ_KIND_NETLINK => crate::netlink::call(cx, prog),
+        LX_OBJ_KIND_PACKET => crate::packet::call(cx, prog), // wave15 GE
         _ => Out::Done(ENOTSOCK),
     }
 }
@@ -134,6 +146,7 @@ fn refresh(slot: u32, event: bool) {
     match crate::obj::kind_of(slot) {
         LX_OBJ_KIND_INET => crate::inet::refresh(slot, event),
         LX_OBJ_KIND_NETLINK => crate::netlink::refresh(slot),
+        LX_OBJ_KIND_PACKET => crate::packet::refresh(slot, event), // wave15 GE
         _ => {}
     }
 }
@@ -144,7 +157,8 @@ pub fn by_family(cx: &Cx) -> (i64, u64) {
     let r = match (cx.nr, cx.args[0]) {
         (41, 2 | 10) => crate::inet::socket(cx),
         (41, 16) => crate::netlink::socket(cx),
-        (53, 2 | 10 | 16) => EOPNOTSUPP,
+        (41, 17) => crate::packet::socket(cx), // wave15 GE
+        (53, 2 | 10 | 16 | 17) => EOPNOTSUPP,
         _ => EAFNOSUPPORT,
     };
     (r, 0)
@@ -389,6 +403,7 @@ pub fn poke(slot: u32) {
 pub fn notified(bits: u64) {
     if bits & NOTIFY_LX_NET_GONE != 0 {
         crate::netc::gone();
+        crate::packet::gone(); // wave15 GE
         let slots = crate::inet::all_slots();
         for &s in &slots {
             SEQ[s as usize].fetch_add(1, Ordering::AcqRel);
@@ -397,10 +412,13 @@ pub fn notified(bits: u64) {
         retry(Some(&slots));
     }
     if bits & NOTIFY_LX_NET != 0 {
-        let slots = match crate::netc::take_events() {
-            Some(handles) => crate::inet::slots_of(&handles),
+        let events = crate::netc::take_events();
+        let slots = match &events {
+            Some(handles) => crate::inet::slots_of(handles),
             None => crate::inet::all_slots(),
         };
+        // wave15 GE: packet sockets take their frames; those that got some are tried again
+        wake(&crate::packet::pump_all(events.as_deref()));
         if !slots.is_empty() {
             for &s in &slots {
                 SEQ[s as usize].fetch_add(1, Ordering::AcqRel);
@@ -413,6 +431,19 @@ pub fn notified(bits: u64) {
     if !poked.is_empty() {
         retry(Some(&poked));
     }
+}
+
+/// wave15 GE: something arrived for `slots` (the main thread): their readiness words, then
+/// their waiters.
+pub fn wake(slots: &[u32]) {
+    if slots.is_empty() {
+        return;
+    }
+    for &s in slots {
+        SEQ[s as usize].fetch_add(1, Ordering::AcqRel);
+        refresh(s, true);
+    }
+    retry(Some(slots));
 }
 
 /// A signal arrived for the caller of pending request `id`: answered at once if it is one

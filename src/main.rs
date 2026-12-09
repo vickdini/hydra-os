@@ -290,6 +290,9 @@ pub fn boot() -> ! {
     arch::crumb::step("int3 trap returned"); // wave11 GH
     console::set_color(Color::LightGreen, Color::Black);
     println!("[+] CPU exception dispatch verified: resumed cleanly from #BP trap.");
+    // wave15 GE: the CPU temperature sensors, decided once (never in the tick), with the IDT
+    // in place (an unexpected #GP is then a reported exception, not a triple fault)
+    arch::thermal::probe();
 
     // 2. CPU State
     let cpu = arch::cpu::read_state();
