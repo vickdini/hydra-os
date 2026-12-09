@@ -282,6 +282,69 @@ fn ahci_grants() -> Vec<(u64, u64)> {
     })
 }
 
+// wave15 GE begin: the NVMe driver
+/// The NVMe driver program (wave15 GE, `userland/drivers/nvme-driver`).
+static NVME_DRIVER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/drivers/x86_64-unknown-none/release/nvme-driver"));
+
+/// The first NVMe controller (PCI class 01:08, programming interface 02) and its register
+/// window (BAR 0, 64-bit).
+fn nvme_adapter() -> Option<(crate::arch::pci::PciDevice, u64)> {
+    use crate::arch::pci;
+    pci::find_all_class(0x01, 0x08).into_iter().find_map(|dev| {
+        if pci::pci_read_u8(dev.bus, dev.device, dev.function, 0x09) != 0x02 {
+            return None;
+        }
+        let bar0 = pci::bar_address(&dev, 0);
+        (bar0 != 0).then_some((dev, bar0))
+    })
+}
+
+/// NVMe driver: the register window, the boot partition, and the MSI-X vector the kernel
+/// routed to it (bus mastering and the IOMMU domain are set up here). Not started without
+/// a controller; with `nonvme` (boot word) it is left alone.
+fn nvme_args() -> Option<Vec<String>> {
+    if crate::arch::bootopts::say(&[b"nonvme"]) {
+        return None;
+    }
+    let (dev, bar0) = nvme_adapter()?;
+    crate::arch::iommu::attach(crate::ipc::protocol::ENDPOINT_NVME_DISK, "nvme_driver", &dev);
+    crate::arch::pci::enable_bus_mastering(&dev);
+    let mut args = alloc::vec![alloc::format!("bar0={:#x}", bar0), alloc::format!("dev={:02x}:{:02x}.{}", dev.bus, dev.device, dev.function)];
+    args.extend(crate::arch::bootdisk::driver_arg());
+    // The SATA/ATA driver already serves the pool: no pool view here (without a boot
+    // partition the driver would take its first namespace for the pool)
+    if has_pool_view(ENDPOINT_BLOCK_DEV) {
+        args.push(String::from("nopool"));
+    }
+    match service::msix_line(&dev) {
+        Some((line, table, addr, data)) => {
+            args.push(alloc::format!("irq={}", line));
+            args.push(alloc::format!("msix={:#x}:{:#x}:{:#x}", table, addr, data));
+        }
+        None => crate::kprintln!("[supervisor] NVMe controller {:02x}:{:02x}.{}: no MSI-X; its driver polls", dev.bus, dev.device, dev.function),
+    }
+    Some(args)
+}
+
+/// NVMe driver: the registers and doorbells (the first 8 KiB of BAR 0) and the page of its
+/// MSI-X table.
+fn nvme_grants() -> Vec<(u64, u64)> {
+    let Some((dev, bar0)) = nvme_adapter() else { return Vec::new() };
+    let mut g = alloc::vec![(bar0 & !0xFFF, 0x2000)];
+    if let Some(cap) = crate::arch::pci::find_capability(&dev, 0x11) {
+        let t = crate::arch::pci::pci_read_u32(dev.bus, dev.device, dev.function, cap + 4);
+        let base = crate::arch::pci::bar_address(&dev, (t & 7) as u8);
+        if base != 0 {
+            let page = (base + (t & !7) as u64) & !0xFFF;
+            if !(page >= bar0 && page < bar0 + 0x2000) {
+                g.push((page, 0x1000));
+            }
+        }
+    }
+    g
+}
+// wave15 GE end
+
 /// ATA driver: the primary channel's ports and, if the PCI IDE controller can bus-master,
 /// its DMA registers (bus mastering is enabled here). It exits if there is no disk. Not
 /// started when the AHCI driver already serves the disk endpoint.
@@ -637,6 +700,10 @@ fn zfs_args() -> Option<Vec<String>> {
         args.push(String::from("disk=usb"));
         crate::fs::zfs::POOL_ON_USB.store(true, core::sync::atomic::Ordering::Release);
     }
+    // wave15 GE: the pool on an NVMe disk (no ATA/SATA or USB disk has its view)
+    else if !has_pool_view(ENDPOINT_BLOCK_DEV) && has_pool_view(crate::ipc::protocol::ENDPOINT_NVME_DISK) {
+        args.push(String::from("disk=nvme"));
+    }
     Some(args)
 }
 
@@ -884,6 +951,8 @@ pub fn supervisor_init() {
         // takes the disk endpoint; the IDE driver starts only if it did not
         sup.services.push(ServiceDescriptor::new("ahci_driver", ENDPOINT_BLOCK_DEV, AHCI_DRIVER_ELF, ahci_args, ahci_grants));
         sup.services.push(ServiceDescriptor::new("ata_driver", ENDPOINT_BLOCK_DEV, ATA_DRIVER_ELF, ata_args, no_grants));
+        // wave15 GE: the NVMe disks, before the file server (the pool may be on one)
+        sup.services.push(ServiceDescriptor::new("nvme_driver", crate::ipc::protocol::ENDPOINT_NVME_DISK, NVME_DRIVER_ELF, nvme_args, nvme_grants));
         // The USB driver before the file server: the pool may be on a USB disk (the
         // driver serves the USB disks next to its input endpoint)
         sup.services.push(ServiceDescriptor::new(
@@ -897,6 +966,7 @@ pub fn supervisor_init() {
         sup.services.push(ServiceDescriptor::new("zfs_server", ENDPOINT_ZFS_SERVER, ZFS_SERVER_ELF, zfs_args, no_grants));
         service::allow_client(ENDPOINT_BLOCK_DEV, ENDPOINT_ZFS_SERVER);
         service::allow_client(crate::ipc::protocol::ENDPOINT_USB_DISK, ENDPOINT_ZFS_SERVER);
+        service::allow_client(crate::ipc::protocol::ENDPOINT_NVME_DISK, ENDPOINT_ZFS_SERVER); // wave15 GE
         sup.services.push(ServiceDescriptor::new("net_driver", ENDPOINT_NET_DEV, E1000_DRIVER_ELF, e1000_args, e1000_grants));
         // The network protocols, after the card's driver: net-server uses the driver
         // directly (its window, its interrupt as a notification) and the kernel's socket

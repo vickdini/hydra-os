@@ -35,6 +35,24 @@ pub fn how(endpoint: u32, unit: u64) -> u64 {
 /// Returns (status, bytes). The register set goes to `dw` and the registers left and the
 /// data come back; the driver checks the command against its allow list.
 pub fn serve(kwin: &mut [u8], a: [u64; 4], disk: Option<u32>, dw: Option<&mut [u8]>, label: u32, call: impl FnOnce(u32, u32, [u64; 4]) -> Result<(i64, u64), i64>) -> (i64, u64) {
+    serve_sized(kwin, a, disk, dw, label, 16, TF_OUT, call)
+}
+
+// wave15 GE begin
+/// The NVMe admin command's layout (`MSG_BLOCK_NVME`): the command's 32 bytes at 0, the
+/// completion's 16 at 64, the data at 4096.
+pub const NVME_CMD_LEN: usize = 32;
+pub const NVME_OUT: usize = 64;
+
+/// [`serve`] for a request of `cmd_len` bytes at 0 whose reply registers are 16 bytes at
+/// `out_off` (the ATA layout: 16 and 16; NVMe's: 32 and 64). `FS_RAW_NVME` uses it.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_sized(kwin: &mut [u8], a: [u64; 4], disk: Option<u32>, dw: Option<&mut [u8]>, label: u32, cmd_len: usize, out_off: usize, call: impl FnOnce(u32, u32, [u64; 4]) -> Result<(i64, u64), i64>) -> (i64, u64) {
+    let tf_out = out_off;
+    if cmd_len > tf_out || tf_out + 16 > DATA {
+        return (EINVAL, 0);
+    }
+// wave15 GE end
     let (len, endpoint, unit) = decode(a);
     if len > DATA_MAX || kwin.len() < DATA + len {
         return (EINVAL, 0);
@@ -48,10 +66,10 @@ pub fn serve(kwin: &mut [u8], a: [u64; 4], disk: Option<u32>, dw: Option<&mut [u
     }
     // (the registers left are cleared by the driver, not here: a store of ours before the
     // call could be taken for what the driver wrote behind the compiler's back)
-    dw[TF_IN..TF_IN + 16].copy_from_slice(&kwin[TF_IN..TF_IN + 16]);
+    dw[TF_IN..TF_IN + cmd_len].copy_from_slice(&kwin[TF_IN..TF_IN + cmd_len]);
     match call(endpoint, label, [0, len as u64, 0, unit]) {
         Ok((s, n)) => {
-            kwin[TF_OUT..TF_OUT + 16].copy_from_slice(&dw[TF_OUT..TF_OUT + 16]);
+            kwin[tf_out..tf_out + 16].copy_from_slice(&dw[tf_out..tf_out + 16]);
             let n = if s >= 0 { (n as usize).min(len) } else { 0 };
             kwin[DATA..DATA + n].copy_from_slice(&dw[DATA..DATA + n]);
             (s, n as u64)

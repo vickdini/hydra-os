@@ -293,6 +293,11 @@ fn main(args: &[&str]) {
     }
     // disk=usb: the pool is on a USB disk (there is no ATA or SATA disk)
     let usb = args.iter().any(|a| *a == "disk=usb");
+    // wave15 GE: disk=nvme: the pool is on an NVMe namespace
+    if args.iter().any(|a| *a == "disk=nvme") {
+        ipc::service::use_disk(ipc::protocol::ENDPOINT_NVME_DISK, 0);
+        hydra_rt::println!("[zfs-server] the pool is on an NVMe disk");
+    }
     if let Err(e) = zfs_init(usb) {
         hydra_rt::println!("[zfs-server] {}", e);
         return;
@@ -328,6 +333,11 @@ fn main(args: &[&str]) {
         // wave15 GD: the kernel's ATA command (SMART) for a disk on this server's driver
         if msg.label as u32 == FS_RAW_ATA {
             let (status, n) = if vfs { (-1, 0) } else { raw_ata(srv.window(), msg.args) };
+            return Message::new(FS_REPLY as u64, [status as u64, n, 0, 0]);
+        }
+        // wave15 GE: the kernel's NVMe admin command (SMART log) for this server's controller
+        if msg.label as u32 == FS_RAW_NVME {
+            let (status, n) = if vfs { (-1, 0) } else { raw_nvme(srv.window(), msg.args) };
             return Message::new(FS_REPLY as u64, [status as u64, n, 0, 0]);
         }
         // SAFETY (vfs_window): used only within this request, while vfs-server waits for it
@@ -489,6 +499,21 @@ fn raw_ata(kwin: &mut [u8], a: [u64; 4]) -> (i64, u64) {
     })
 }
 // wave15 GD end
+
+// wave15 GE begin
+/// [`FS_RAW_NVME`]: the kernel's NVMe admin command, made through the driver's window.
+fn raw_nvme(kwin: &mut [u8], a: [u64; 4]) -> (i64, u64) {
+    let disk = ipc::service::disk_endpoint();
+    let dw = ipc::service::window(ipc::protocol::ENDPOINT_BLOCK_DEV);
+    rawata::serve_sized(kwin, a, disk, dw, ipc::protocol::MSG_BLOCK_NVME, rawata::NVME_CMD_LEN, rawata::NVME_OUT, |ep, label, args| {
+        match sys::svc_call(ep, hydra_rt::Message::new(label as u64, args), 6000) {
+            Ok(r) if r.label == ipc::protocol::MSG_BLOCK_REPLY as u64 => Ok((r.args[0] as i64, r.args[1])),
+            Ok(_) => Err(rawata::EIO),
+            Err(e) => Err(e),
+        }
+    })
+}
+// wave15 GE end
 
 /// Attaches the disk driver's window and imports the pool.
 ///

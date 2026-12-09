@@ -813,3 +813,55 @@ pub fn icmp_readable(h: u32) -> bool {
 pub fn icmp_close(h: u32) {
     let _ = on(h, MSG_NETS_ICMP_CLOSE, [0; 4]);
 }
+
+// wave15 GE begin: AF_PACKET taps (`MSG_NETS_PKT_*`)
+/// A packet tap for ethertype `proto` (host order; 3 all, 0 none yet).
+pub fn pkt_open(proto: u16) -> Result<u32, i64> {
+    request(MSG_NETS_PKT_OPEN, [proto as u64, 0, 0, tag()]).map(|r| r[0] as u32)
+}
+
+/// Sets tap `h`'s ethertype.
+pub fn pkt_proto(h: u32, proto: u16) -> Result<(), i64> {
+    on(h, MSG_NETS_PKT_PROTO, [0, proto as u64, 0, 0]).map(|_| ())
+}
+
+/// Sends one whole Ethernet frame through tap `h`.
+pub fn pkt_send(h: u32, frame: &[u8]) -> Result<usize, i64> {
+    base().ok_or(ENETDOWN)?;
+    if frame.len() > REGION {
+        return Err(EMSGSIZE);
+    }
+    let reg = Region::take();
+    reg.bytes()[..frame.len()].copy_from_slice(frame);
+    on(h, MSG_NETS_PKT_SEND, [0, reg.off(), frame.len() as u64, 0]).map(|r| r[0] as usize)
+}
+
+/// Whether frames wait at tap `h` (its readiness word).
+pub fn pkt_readable(h: u32) -> bool {
+    word(h).is_some_and(|w| bits(w) & NETS_R_IN != 0)
+}
+
+/// The next frame of tap `h`: `(frame, packet type, arrival ns)`; `Ok(None)` when none
+/// waits.
+pub fn pkt_recv(h: u32) -> Result<Option<(Vec<u8>, u8, u64)>, i64> {
+    base().ok_or(ENETDOWN)?;
+    let reg = Region::take();
+    match on(h, MSG_NETS_PKT_RECV, [0, reg.off(), 2048, 0]) {
+        Ok(r) => {
+            let n = (r[3] as usize).min(2048);
+            Ok(Some((reg.bytes()[..n].to_vec(), r[1] as u8, r[2])))
+        }
+        Err(e) if e == -11 => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Tap `h`'s counters since the last call: `(queued, dropped)` in net-server.
+pub fn pkt_stats(h: u32) -> (u32, u32) {
+    on(h, MSG_NETS_PKT_STATS, [0; 4]).map_or((0, 0), |r| (r[1] as u32, r[2] as u32))
+}
+
+pub fn pkt_close(h: u32) {
+    let _ = on(h, MSG_NETS_PKT_CLOSE, [0; 4]);
+}
+// wave15 GE end

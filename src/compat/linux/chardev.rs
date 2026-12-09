@@ -270,6 +270,10 @@ pub fn open(rdev: u64, flags: u32) -> Option<Result<Arc<dyn CharDevice>, i64>> {
         return Some(super::hwinfo::usb_open(minor as u32, flags));
     }
     // wave15 GD end
+    // wave15 GE: /dev/nvme0, the NVMe controller (admin pass-through ioctls)
+    if major == super::blockdev::NVME_CHR_MAJOR {
+        return Some(super::blockdev::nvme::open(minor, flags));
+    }
     // wave6 G19: a major a Linux service claimed: its `open` goes to that service
     if let Some(r) = crate::lx::dev_open(rdev, flags) {
         return Some(r);

@@ -303,6 +303,12 @@ pub fn screen(op: u64, a: u64, b: u64) -> i64 {
     unsafe { syscall3(SYS_SCREEN, op, a, b) }
 }
 // wave8 GD end
+/// wave15 GE: the last sample of CPU temperature MSR `msr` (`SYS_MSR_READ`: 0x19C of CPU
+/// `cpu` with its core number at bits 40..48, 0x1B1, 0x1A2; services only).
+pub fn msr_read(msr: u32, cpu: u32) -> Result<u64, i64> {
+    check(unsafe { syscall3(crate::protocol::SYS_MSR_READ, msr as u64, cpu as u64, 0) }).map(|v| v as u64)
+}
+
 /// A service's registry operation (`SYS_LX_SVC`, wave 6: [`crate::protocol::LX_SVC_SUBSCRIBE`],
 /// `LX_SVC_CLAIM_MAJOR`, `LX_SVC_WHOAMI`, ...); returns its non-negative result.
 ///

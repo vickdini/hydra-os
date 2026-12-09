@@ -1508,6 +1508,7 @@ pub fn populate(root: &str) -> Result<(), &'static str> {
         populate_tree(&mut tree, s)?;
         hwinfo_tree(&mut tree, s, hw_entries)?; // wave15 GD
         block_tree(&mut tree, s, 1_000_000, &facts)?;
+        sensors_tree(&mut tree, s)?; // wave15 GE
         boot_flag_files(&mut tree, s, &facts)?;
         efivars_tree(&mut tree, s, efivars.as_deref())
     }) {
@@ -1521,6 +1522,64 @@ pub fn populate(root: &str) -> Result<(), &'static str> {
     // second's sync before the login screen could start)
     Ok(())
 }
+
+// wave15 GE begin
+/// The CPU temperature sensors' files (`arch::thermal`): the coretemp hwmon device
+/// `/sys/devices/platform/coretemp.0/hwmon/hwmon0` (`temp1` the package, `temp<core+2>` each
+/// core: input, label, max, crit, crit_alarm) and the `x86_pkg_temp` thermal zone. The
+/// values are linux-server's (`pseudo/hwmon.rs`, read when opened); the files here make the
+/// directories list them. Without sensors (QEMU, another vendor) what a previous boot on
+/// other hardware left goes, so `sensors` finds none.
+fn sensors_tree(t: &mut Tree, s: &mut ZfsServer) -> Result<(), i64> {
+    let (cores_on, pkg) = crate::arch::thermal::available();
+    let dev = "/sys/devices/platform/coretemp.0";
+    let hw = "/sys/devices/platform/coretemp.0/hwmon/hwmon0";
+    let zone = "/sys/devices/virtual/thermal/thermal_zone0";
+    if !cores_on {
+        remove_stale(t, s, "/sys/class/hwmon", &|n| n == "hwmon0")?;
+        remove_stale(t, s, "/sys/devices/platform", &|n| n == "coretemp.0")?;
+        remove_stale(t, s, "/sys/bus/platform/devices", &|n| n == "coretemp.0")?;
+        remove_stale(t, s, "/sys/class/thermal", &|n| n == "thermal_zone0")?;
+        remove_stale(t, s, "/sys/devices/virtual/thermal", &|n| n == "thermal_zone0")?;
+        return Ok(());
+    }
+    let mut temps: Vec<(u32, String)> = Vec::new();
+    if pkg {
+        temps.push((1, String::from("Package id 0")));
+    }
+    for c in crate::arch::thermal::cores() {
+        temps.push((c + 2, alloc::format!("Core {}", c)));
+    }
+    let wanted: Vec<String> = temps.iter().map(|(i, _)| alloc::format!("temp{}_", i)).collect();
+    remove_stale(t, s, hw, &|n| n.starts_with("temp") && !wanted.iter().any(|w| n.starts_with(w.as_str())))?;
+    t.file(s, &alloc::format!("{}/uevent", dev), "DRIVER=coretemp\nMODALIAS=platform:coretemp\n")?;
+    t.file(s, &alloc::format!("{}/modalias", dev), "platform:coretemp\n")?;
+    t.link(s, &alloc::format!("{}/subsystem", dev), "../../../bus/platform")?;
+    t.link(s, "/sys/bus/platform/devices/coretemp.0", "../../../devices/platform/coretemp.0")?;
+    t.file(s, &alloc::format!("{}/name", hw), "coretemp\n")?;
+    t.file(s, &alloc::format!("{}/uevent", hw), "")?;
+    for (i, label) in &temps {
+        t.file(s, &alloc::format!("{}/temp{}_label", hw, i), &alloc::format!("{}\n", label))?;
+        for f in ["input", "max", "crit", "crit_alarm"] {
+            t.file(s, &alloc::format!("{}/temp{}_{}", hw, i, f), "0\n")?;
+        }
+    }
+    t.link(s, &alloc::format!("{}/device", hw), "../../../coretemp.0")?;
+    t.link(s, &alloc::format!("{}/subsystem", hw), "../../../../../class/hwmon")?;
+    t.link(s, "/sys/class/hwmon/hwmon0", "../../devices/platform/coretemp.0/hwmon/hwmon0")?;
+    if pkg {
+        for (f, v) in [("type", "x86_pkg_temp\n"), ("temp", "0\n"), ("mode", "enabled\n"), ("policy", "step_wise\n"), ("available_policies", "step_wise\n"), ("uevent", "")] {
+            t.file(s, &alloc::format!("{}/{}", zone, f), v)?;
+        }
+        t.link(s, &alloc::format!("{}/subsystem", zone), "../../../../class/thermal")?;
+        t.link(s, "/sys/class/thermal/thermal_zone0", "../../devices/virtual/thermal/thermal_zone0")?;
+    } else {
+        remove_stale(t, s, "/sys/class/thermal", &|n| n == "thermal_zone0")?;
+        remove_stale(t, s, "/sys/devices/virtual/thermal", &|n| n == "thermal_zone0")?;
+    }
+    Ok(())
+}
+// wave15 GE end
 
 // wave15 GD begin
 /// The hardware information files of [`super::hwinfo`] (DMI tables and ids, every PCI
@@ -1897,9 +1956,11 @@ fn block_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::b
             nodes.push(alloc::format!("{}{}", d.name, p.number));
         }
     }
-    let minors: Vec<String> = facts.iter().enumerate().flat_map(|(i, (d, _))| {
+    let minors: Vec<String> = facts.iter().enumerate().filter(|(_, (d, _))| d.nvme.is_none()).flat_map(|(i, (d, _))| {
         core::iter::once(alloc::format!("8:{}", i * 16)).chain(d.parts.iter().map(move |p| alloc::format!("8:{}", i * 16 + p.number as usize)))
     }).collect();
+    // wave15 GE: the NVMe namespaces (`nvme0n1`, `nvme0n1p1`) and the controller
+    nvme_tree(t, s, usec, facts, disk_gid)?;
     // What no longer exists
     let is_sd = |n: &str| n.len() >= 3 && n.starts_with("sd") && n.as_bytes()[2].is_ascii_lowercase();
     remove_stale(t, s, "/dev", &|n| is_sd(n) && !nodes.iter().any(|x| x == n))?;
@@ -1916,6 +1977,9 @@ fn block_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::b
     t.dir(s, "/sys/class/block")?;
     t.dir(s, "/sys/dev/block")?;
     for (i, (d, fs)) in facts.iter().enumerate() {
+        if d.nvme.is_some() {
+            continue; // wave15 GE: nvme_tree
+        }
         let ata = alloc::format!("{}/ata{}", ctrl, i + 1);
         let host = alloc::format!("{}/host{}", ata, i);
         let target = alloc::format!("{}/target{}:0:0", host, i);
@@ -2088,6 +2152,223 @@ fn block_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::b
     }
     Ok(())
 }
+
+// wave15 GE begin
+/// The NVMe controller and its namespaces, as Linux's nvme driver shows them (what
+/// `nvme list`, `smartctl --scan`, `lsblk` and udisks read):
+/// `/sys/devices/pci0000:00/<slot>/nvme/nvme0` (the controller: `dev` 241:0, `model`,
+/// `serial`, `firmware_rev`, `transport`, `address`, `cntlid`, `state`, ...) with
+/// `nvme0nN` (block 259:16k) and its partitions `nvme0nNpM` below it; `/sys/class/nvme`,
+/// `/sys/class/nvme-subsystem/nvme-subsys0`, `/sys/block`, `/sys/class/block`,
+/// `/sys/dev/{block,char}` links; `/dev/nvme0` (root only) and the block nodes (group
+/// `disk`); udev records `b259:<minor>`. What no longer exists is removed.
+fn nvme_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::blockdev::Disk, Vec<Option<FsInfo>>)], disk_gid: u32) -> Result<(), i64> {
+    use crate::fs::blockdev::part_name;
+    let nv: Vec<(usize, &crate::fs::blockdev::Disk, &Vec<Option<FsInfo>>)> = facts.iter().enumerate().filter(|(_, (d, _))| d.nvme.is_some()).map(|(i, (d, f))| (i, d, f)).collect();
+    let mut nodes: Vec<String> = Vec::new();
+    let mut minors: Vec<String> = Vec::new();
+    for (k, (_, d, _)) in nv.iter().enumerate() {
+        nodes.push(d.name.clone());
+        minors.push(alloc::format!("259:{}", k * 16));
+        for p in &d.parts {
+            nodes.push(part_name(&d.name, p.number));
+            minors.push(alloc::format!("259:{}", k * 16 + p.number as usize));
+        }
+    }
+    let is_nvme = |n: &str| n.starts_with("nvme") && n.len() > 4 && n.as_bytes()[4].is_ascii_digit();
+    remove_stale(t, s, "/dev", &|n| is_nvme(n) && n != "nvme0" && !nodes.iter().any(|x| x == n))?;
+    remove_stale(t, s, "/sys/dev/block", &|n| n.starts_with("259:") && !minors.iter().any(|x| x == n))?;
+    remove_stale(t, s, "/run/udev/data", &|n| n.starts_with("b259:") && !minors.iter().any(|x| &x[..] == &n[1..]))?;
+    let Some((_, first, _)) = nv.first() else {
+        remove_stale(t, s, "/dev", &|n| n == "nvme0")?;
+        remove_stale(t, s, "/sys/class/nvme", &|_| true)?;
+        remove_stale(t, s, "/sys/class/nvme-subsystem", &|_| true)?;
+        return Ok(());
+    };
+    let f = first.nvme.clone().unwrap_or_default();
+    let slot = crate::arch::pci::find_all_class(0x01, 0x08)
+        .into_iter()
+        .find(|d| crate::arch::pci::pci_read_u8(d.bus, d.device, d.function, 0x09) == 0x02)
+        .map_or_else(|| String::from("0000:00:04.0"), |d| alloc::format!("0000:{:02x}:{:02x}.{}", d.bus, d.device, d.function));
+    let pci = alloc::format!("/sys/devices/pci0000:00/{}", slot);
+    let ctrl = alloc::format!("{}/nvme/nvme0", pci);
+    let crel = &ctrl["/sys/".len()..];
+    let model = if first.model.is_empty() { String::from("NVMe disk") } else { first.model.clone() };
+    let nqn = alloc::format!("nqn.2014.08.org.nvmexpress:{:04x}{:04x}{}{}", f.vid, f.vid, f.serial, model);
+    t.file(s, &alloc::format!("{}/uevent", pci), "DRIVER=nvme\n")?;
+    t.dir(s, "/sys/bus/pci/slots")?; // (libnvme looks for the slot names there; none)
+    t.link(s, &alloc::format!("{}/subsystem", pci), "../../../bus/pci")?;
+    t.file(s, &alloc::format!("{}/uevent", ctrl), "MAJOR=241\nMINOR=0\nDEVNAME=nvme0\nNVME_TRTYPE=pcie\n")?;
+    for (name, v) in [
+        ("dev", String::from("241:0\n")),
+        ("model", alloc::format!("{}\n", model)),
+        ("serial", alloc::format!("{}\n", f.serial)),
+        ("firmware_rev", alloc::format!("{}\n", f.firmware)),
+        ("transport", String::from("pcie\n")),
+        ("address", alloc::format!("{}\n", slot)),
+        ("cntlid", alloc::format!("{}\n", f.cntlid)),
+        ("state", String::from("live\n")),
+        ("numa_node", String::from("-1\n")),
+        ("subsysnqn", alloc::format!("{}\n", nqn)),
+        ("queue_count", String::from("2\n")),
+        ("sqsize", String::from("63\n")),
+        ("kato", String::from("0\n")),
+        ("cntrltype", String::from("io\n")),
+        ("dctype", String::from("none\n")),
+    ] {
+        t.file(s, &alloc::format!("{}/{}", ctrl, name), &v)?;
+    }
+    t.link(s, &alloc::format!("{}/device", ctrl), &alloc::format!("../../../{}", slot))?;
+    t.link(s, &alloc::format!("{}/subsystem", ctrl), "../../../../../class/nvme")?;
+    t.link(s, "/sys/class/nvme/nvme0", &alloc::format!("../../{}", crel))?;
+    t.link(s, "/sys/dev/char/241:0", &alloc::format!("../../{}", crel))?;
+    t.node_mode(s, "/dev/nvme0", super::chardev::makedev(super::blockdev::NVME_CHR_MAJOR, 0), 0, 0o600)?;
+    // The subsystem (one controller): libnvme lists namespaces through it
+    let subsys = "/sys/devices/virtual/nvme-subsystem/nvme-subsys0";
+    for (name, v) in [
+        ("subsysnqn", alloc::format!("{}\n", nqn)),
+        ("model", alloc::format!("{}\n", model)),
+        ("serial", alloc::format!("{}\n", f.serial)),
+        ("firmware_rev", alloc::format!("{}\n", f.firmware)),
+        ("subsystype", String::from("nvm\n")),
+        ("iopolicy", String::from("numa\n")),
+        ("uevent", String::from("NVME_SUBSYS=1\n")),
+    ] {
+        t.file(s, &alloc::format!("{}/{}", subsys, name), &v)?;
+    }
+    t.link(s, &alloc::format!("{}/nvme0", subsys), &alloc::format!("../../../../{}", crel))?;
+    t.link(s, "/sys/class/nvme-subsystem/nvme-subsys0", "../../devices/virtual/nvme-subsystem/nvme-subsys0")?;
+    let path_id = alloc::format!("pci-{}-nvme-1", slot);
+    for (k, (_, d, fs)) in nv.iter().enumerate() {
+        let nf = d.nvme.clone().unwrap_or_default();
+        let blk = alloc::format!("{}/{}", ctrl, d.name);
+        let rel = &blk["/sys/".len()..];
+        let minor = k * 16;
+        let ssz = d.sector_size;
+        t.file(s, &alloc::format!("{}/uevent", blk), &alloc::format!("MAJOR=259\nMINOR={}\nDEVNAME={}\nDEVTYPE=disk\nDISKSEQ={}\n", minor, d.name, 100 + k))?;
+        let wwid = alloc::format!("nvme.{:04x}-{}-{}-{:08x}", nf.vid, hex(&nf.serial), hex(&model), nf.nsid);
+        for (name, v) in [
+            ("dev", alloc::format!("259:{}\n", minor)),
+            ("size", alloc::format!("{}\n", d.bytes / 512)),
+            ("nsid", alloc::format!("{}\n", nf.nsid)),
+            ("wwid", alloc::format!("{}\n", wwid)),
+            ("ro", String::from("0\n")),
+            ("removable", String::from("0\n")),
+            ("range", String::from("0\n")),
+            ("ext_range", String::from("256\n")),
+            ("capability", String::from("0\n")),
+            ("hidden", String::from("0\n")),
+            ("alignment_offset", String::from("0\n")),
+            ("discard_alignment", String::from("0\n")),
+            ("diskseq", alloc::format!("{}\n", 100 + k)),
+            ("stat", String::from("       0        0        0        0        0        0        0        0        0        0        0        0        0        0        0        0        0\n")),
+            ("inflight", String::from("       0        0\n")),
+            ("queue/logical_block_size", alloc::format!("{}\n", ssz)),
+            ("queue/physical_block_size", alloc::format!("{}\n", ssz)),
+            ("queue/hw_sector_size", alloc::format!("{}\n", ssz)),
+            ("queue/minimum_io_size", alloc::format!("{}\n", ssz)),
+            ("queue/optimal_io_size", String::from("0\n")),
+            ("queue/rotational", String::from("0\n")),
+            ("queue/read_ahead_kb", String::from("128\n")),
+            ("queue/max_sectors_kb", String::from("256\n")),
+            ("queue/max_hw_sectors_kb", String::from("256\n")),
+            ("queue/discard_granularity", String::from("0\n")),
+            ("queue/discard_max_bytes", String::from("0\n")),
+            ("queue/zoned", String::from("none\n")),
+            ("queue/nr_requests", String::from("64\n")),
+            ("queue/scheduler", String::from("[none]\n")),
+            ("queue/write_cache", String::from("write back\n")),
+        ] {
+            t.file(s, &alloc::format!("{}/{}", blk, name), &v)?;
+        }
+        let up = "../".repeat(rel.split('/').count());
+        t.link(s, &alloc::format!("{}/subsystem", blk), &alloc::format!("{}class/block", up))?;
+        t.link(s, &alloc::format!("{}/device", blk), "../../nvme0")?;
+        t.link(s, &alloc::format!("/sys/block/{}", d.name), &alloc::format!("../{}", rel))?;
+        t.link(s, &alloc::format!("/sys/class/block/{}", d.name), &alloc::format!("../../{}", rel))?;
+        t.link(s, &alloc::format!("/sys/dev/block/259:{}", minor), &alloc::format!("../../{}", rel))?;
+        t.link(s, &alloc::format!("{}/{}", subsys, d.name), &alloc::format!("../../../../{}", rel))?;
+        t.block_node(s, &alloc::format!("/dev/{}", d.name), makedev(259, minor as u64), disk_gid)?;
+        let parts: Vec<String> = d.parts.iter().map(|p| part_name(&d.name, p.number)).collect();
+        remove_stale(t, s, &blk, &|n| n.starts_with(&d.name[..]) && n.len() > d.name.len() && !parts.iter().any(|x| x == n))?;
+        let ignore = if d.pool.is_some() { "E:UDISKS_IGNORE=1\nE:UDISKS_SYSTEM=1\n" } else { "" };
+        let id_model = udev_safe(&model);
+        let mut rec = alloc::format!(
+            "I:{}\nE:ID_TYPE=disk\nE:ID_MODEL={}\nE:ID_SERIAL={}_{}\nE:ID_SERIAL_SHORT={}\nE:ID_WWN={}\nE:ID_NSID={}\nE:ID_PATH={}\nE:ID_PATH_TAG={}\n{}",
+            usec,
+            id_model,
+            id_model,
+            udev_safe(&nf.serial),
+            udev_safe(&nf.serial),
+            wwid,
+            nf.nsid,
+            path_id,
+            path_id.replace([':', '.'], "_"),
+            ignore
+        );
+        if let Some((kind, guid)) = d.table {
+            match kind {
+                crate::fs::gpt::Kind::Gpt => rec.push_str(&alloc::format!("E:ID_PART_TABLE_TYPE=gpt\nE:ID_PART_TABLE_UUID={}\n", crate::fs::gpt::guid_string(&guid))),
+                crate::fs::gpt::Kind::Mbr => rec.push_str(&alloc::format!("E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID={:08x}\n", u32::from_le_bytes([guid[0], guid[1], guid[2], guid[3]]))),
+            }
+        }
+        rec.push_str("G:systemd\nQ:systemd\nV:1\n");
+        t.file(s, &alloc::format!("/run/udev/data/b259:{}", minor), &rec)?;
+        for (p, fsi) in d.parts.iter().zip(fs.iter()) {
+            let pname = part_name(&d.name, p.number);
+            let pdir = alloc::format!("{}/{}", blk, pname);
+            let prel = &pdir["/sys/".len()..];
+            let pminor = minor + p.number as usize;
+            t.file(s, &alloc::format!("{}/uevent", pdir), &alloc::format!("MAJOR=259\nMINOR={}\nDEVNAME={}\nDEVTYPE=partition\nDISKSEQ={}\nPARTN={}\n", pminor, pname, 100 + k, p.number))?;
+            for (name, v) in [
+                ("dev", alloc::format!("259:{}\n", pminor)),
+                ("partition", alloc::format!("{}\n", p.number)),
+                ("start", alloc::format!("{}\n", p.start / 512)),
+                ("size", alloc::format!("{}\n", p.len / 512)),
+                ("ro", String::from("0\n")),
+                ("alignment_offset", String::from("0\n")),
+                ("discard_alignment", String::from("0\n")),
+                ("stat", String::from("       0        0        0        0        0        0        0        0        0        0        0        0        0        0        0        0        0\n")),
+                ("inflight", String::from("       0        0\n")),
+            ] {
+                t.file(s, &alloc::format!("{}/{}", pdir, name), &v)?;
+            }
+            t.link(s, &alloc::format!("{}/subsystem", pdir), &alloc::format!("../{}class/block", up))?;
+            t.link(s, &alloc::format!("/sys/class/block/{}", pname), &alloc::format!("../../{}", prel))?;
+            t.link(s, &alloc::format!("/sys/dev/block/259:{}", pminor), &alloc::format!("../../{}", prel))?;
+            t.block_node(s, &alloc::format!("/dev/{}", pname), makedev(259, pminor as u64), disk_gid)?;
+            let mut rec = alloc::format!("I:{}\nE:ID_PATH={}-part{}\n{}", usec, path_id, p.number, ignore);
+            if let (Some(e), Some((crate::fs::gpt::Kind::Gpt, _))) = (&p.entry, d.table) {
+                rec.push_str(&alloc::format!(
+                    "E:ID_PART_ENTRY_SCHEME=gpt\nE:ID_PART_ENTRY_UUID={}\nE:ID_PART_ENTRY_TYPE={}\n",
+                    crate::fs::gpt::guid_string(&e.part_guid),
+                    crate::fs::gpt::guid_string(&e.type_guid)
+                ));
+            }
+            rec.push_str(&alloc::format!("E:ID_PART_ENTRY_NUMBER={}\nE:ID_PART_ENTRY_OFFSET={}\nE:ID_PART_ENTRY_SIZE={}\nE:ID_PART_ENTRY_DISK=259:{}\n", p.number, p.start / 512, p.len / 512, minor));
+            if let Some(fi) = fsi {
+                rec.push_str(&alloc::format!("E:ID_FS_TYPE={}\nE:ID_FS_USAGE=filesystem\nE:ID_FS_VERSION={}\n", fi.ty, fi.version));
+                if !fi.uuid.is_empty() {
+                    rec.push_str(&alloc::format!("E:ID_FS_UUID={}\nE:ID_FS_UUID_ENC={}\n", fi.uuid, fi.uuid));
+                }
+            }
+            rec.push_str("G:systemd\nQ:systemd\nV:1\n");
+            t.file(s, &alloc::format!("/run/udev/data/b259:{}", pminor), &rec)?;
+        }
+    }
+    Ok(())
+}
+
+/// `text` as hex digits (Linux's NVMe `wwid` form).
+fn hex(text: &str) -> String {
+    text.bytes().map(|b| alloc::format!("{:02x}", b)).collect()
+}
+
+/// `makedev` for the NVMe nodes.
+fn makedev(major: u64, minor: u64) -> u64 {
+    super::chardev::makedev(major, minor)
+}
+// wave15 GE end
 
 /// `/run/hydra/live` (the live session), `/run/hydra/setup.conf` (first-boot settings,
 /// readable by root only) and `/run/hydra/boot-disk` (the disk holding the pool, e.g.

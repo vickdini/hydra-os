@@ -599,7 +599,15 @@ pub fn socket(cx: &Cx) -> i64 {
     let ty = cx.args[1] as u32 & 0xf;
     let proto = cx.args[2] as u32;
     let icmp_proto = if domain == AF_INET6 { 58 } else { 1 };
+    // wave15 GE: `socket(AF_INET, SOCK_RAW, IPPROTO_RAW)` for root: busybox's udhcpc (and
+    // other tools) make one only for the interface ioctls; it sends and receives nothing here
+    // (EOPNOTSUPP). Such a socket is `raw` without an ICMP handle.
+    let ipraw = ty == SOCK_RAW && proto == 255 && domain == AF_INET;
+    if ipraw && !cx.has_cap(CAP_NET_RAW) {
+        return EPERM;
+    }
     let (stream, icmp) = match ty {
+        SOCK_RAW if ipraw => (false, None),
         SOCK_STREAM if matches!(proto, 0 | 6) => (true, None),
         SOCK_DGRAM if matches!(proto, 0 | 17) => (false, None),
         SOCK_DGRAM if proto == icmp_proto => (false, Some(false)),
@@ -633,7 +641,7 @@ pub fn socket(cx: &Cx) -> i64 {
         udp_used: false,
         v6: domain == AF_INET6,
         icmp: icmp.map(|raw| stack::icmp_open_in(ns_of(cx), raw, domain == AF_INET6)),
-        raw: icmp == Some(true),
+        raw: icmp == Some(true) || ipraw,
         rx_stamp: None,
         inode,
         rec: crate::sockkept::alloc(), // wave8 GX2
@@ -644,7 +652,7 @@ pub fn socket(cx: &Cx) -> i64 {
     if let Some(h) = sock.icmp {
         track(h, slot);
     }
-    if !stream && icmp.is_none() {
+    if !stream && icmp.is_none() && !ipraw {
         let _ = sock.udp_id(slot);
     }
     let flags = cx.args[1] as u32 & (SOCK_NONBLOCK | SOCK_CLOEXEC);
@@ -675,6 +683,13 @@ pub fn call(cx: &Cx, prog: &mut Prog) -> Out {
     let slot = cx.c.obj as u32;
     let Some(sock) = sock_of(slot) else { return Out::Done(EBADF) };
     let a = cx.args;
+    // wave15 GE: an IPPROTO_RAW socket serves its ioctls, names and options only
+    if !matches!(cx.nr, 16 | 48 | 51 | 54 | 55) && {
+        let s = sock.lock();
+        s.raw && s.icmp.is_none()
+    } {
+        return Out::Done(EOPNOTSUPP);
+    }
     let r = match cx.nr {
         42 => return connect(cx, &sock, slot, a[1], a[2], prog),
         49 => bind(cx, &sock, slot),

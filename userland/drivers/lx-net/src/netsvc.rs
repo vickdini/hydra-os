@@ -13,7 +13,7 @@ use crate::client::Cx;
 
 /// Whether `kind` is an object kind of this service.
 pub fn owns_kind(kind: u32) -> bool {
-    matches!(kind, LX_OBJ_KIND_INET | LX_OBJ_KIND_NETLINK)
+    matches!(kind, LX_OBJ_KIND_INET | LX_OBJ_KIND_NETLINK | LX_OBJ_KIND_PACKET) // (wave15 GE: AF_PACKET)
 }
 
 /// Serves forwarded call `cx` if it is one of this service's: `Some((result, flags))`.
@@ -30,6 +30,8 @@ pub fn dispatch(cx: &Cx) -> Option<(i64, u64)> {
             Ok(d) => (crate::netlink::deliver_slot(c.obj as u32, &d), 0),
             Err(e) => (e, 0),
         },
+        // wave15 GE: `mmap` of a packet socket (its receive ring)
+        9 if kind == LX_OBJ_KIND_PACKET => (crate::packet::mmap(cx), 0),
         42..=52 | 54 | 55 | 288 | 299 | 307 | 0 | 1 | 16 | 19 | 20 | 276 | LX_KCALL_REOPEN | LX_KCALL_FCNTL | LX_KCALL_PSEEK | LX_KCALL_PREAD if owns_kind(kind) => crate::socket::by_kind(cx),
         // wave12 GFN: FreeBSD's net.* sysctl names (getifaddrs, netstat -rn)
         // (FreeBSD callers only: Linux has no such calls)
@@ -48,6 +50,8 @@ pub fn closed(slot: u32, kind: u32) -> bool {
     crate::socket::closed(slot);
     if kind == LX_OBJ_KIND_INET {
         crate::inet::closed(slot);
+    } else if kind == LX_OBJ_KIND_PACKET {
+        crate::packet::closed(slot); // wave15 GE
     } else {
         crate::netlink::closed(slot);
     }
@@ -66,7 +70,13 @@ pub fn interrupted(id: u64) -> bool {
 
 /// Blocked calls whose deadline passed are answered; the earliest deadline still waiting.
 pub fn tick(now: u64) -> Option<u64> {
-    crate::socket::tick(now)
+    // wave15 GE: a packet socket's ring is looked at every tick (the program hands its frames
+    // back without a call)
+    let ring = crate::packet::tick().then_some(now + 1);
+    match (crate::socket::tick(now), ring) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// The main thread, after waking with notification bits `bits` (net-server's doorbell, or

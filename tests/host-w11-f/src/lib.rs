@@ -71,4 +71,6 @@ pub mod fuse {
 pub mod pseudo {
     #[path = "../../../../userland/drivers/linux-server/src/pseudo/sys.rs"]
     pub mod sys;
+    #[path = "../../../../userland/drivers/linux-server/src/pseudo/hwmon.rs"]
+    pub mod hwmon; // wave15 GE: sys.rs names its sensor files
 }

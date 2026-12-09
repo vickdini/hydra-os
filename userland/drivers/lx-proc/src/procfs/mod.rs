@@ -777,7 +777,7 @@ fn list(id: u64, d: Dir) -> Result<Vec<u8>, i64> {
             for n in ["asound", "net", "sys", "sysvipc"] {
                 push(n, text::DT_DIR);
             }
-            for n in ["cpuinfo", "filesystems", "loadavg", "locks", "meminfo", "mounts", "stat", "swaps", "uptime", "version"] {
+            for n in ["cpuinfo", "devices", "filesystems", "loadavg", "locks", "meminfo", "mounts", "stat", "swaps", "uptime", "version"] {
                 push(n, text::DT_REG);
             }
         }

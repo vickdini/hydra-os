@@ -499,6 +499,8 @@ pub const MOVED_FAMILIES: &[(u64, SvcId)] = &[
     (2, LXS_NET),
     (10, LXS_NET),
     (16, LXS_NET),
+    // wave15 GE: AF_PACKET (raw frames of the card: tcpdump, DHCP clients)
+    (17, LXS_NET),
     // Group 13 (step 4): AF_UNIX
     (1, LXS_IPC),
 ];

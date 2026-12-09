@@ -1,0 +1,8 @@
+[package]
+name = "nvme-driver"
+version = "0.1.0"
+edition = "2021"
+description = "Hydra NVMe disk driver (wave15 GE: admin and one I/O queue, MSI-X or polled, admin pass-through allow list)"
+
+[dependencies]
+hydra-rt = { workspace = true }

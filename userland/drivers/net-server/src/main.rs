@@ -33,6 +33,7 @@ mod iface;
 mod marks;
 mod net;
 mod nic;
+mod packet; // wave15 GE: AF_PACKET taps
 mod stack;
 // wave13 GFX: one stack per network namespace, virtual links
 mod netns;
@@ -117,6 +118,7 @@ const H_BIND: u8 = 1;
 const H_LISTEN: u8 = 2;
 const H_UDP: u8 = 3;
 const H_ICMP: u8 = 4;
+const H_PKT: u8 = 5; // wave15 GE
 
 /// Wave 5: who made each handle a client holds (`(client tag, kind)`), so that
 /// [`MSG_NETS_CLIENT_RESET`] can close a restarted client's leftovers. The kernel's
@@ -148,6 +150,7 @@ fn client_reset(tag: u64, keep: &[u32]) -> i64 {
             H_BIND => stack::tcp_unbind(h),
             H_LISTEN => stack::tcp_unlisten(h),
             H_UDP => stack::udp_close(h),
+            H_PKT => packet::close(h), // wave15 GE
             _ => stack::icmp_close(h),
         }
         disown(h);
@@ -271,6 +274,11 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
     // wave13 GFX begin: the request's network namespace
     let label = m.label as u32;
     let creates = matches!(label, MSG_NETS_TCP_CONNECT | MSG_NETS_TCP_BIND | MSG_NETS_UDP_OPEN | MSG_NETS_ICMP_OPEN);
+    // wave15 GE: the packet taps are namespace 0's (the card's); no stack is entered for them
+    if (MSG_NETS_PKT_OPEN..=MSG_NETS_PKT_STATS).contains(&label) {
+        netns::enter(0);
+        return Some(packet_request(st, label, a));
+    }
     if creates && !netns::admit((a[3] >> 32) as u32) {
         return Some(result(-105)); // ENOBUFS (review: NETS_MAX_STACKS)
     }
@@ -471,6 +479,56 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
     };
     Some(r)
 }
+
+// wave15 GE begin
+/// `MSG_NETS_PKT_*`: the packet taps of lx-net's `AF_PACKET` sockets.
+fn packet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
+    let h = a[0] as u32;
+    match label {
+        MSG_NETS_PKT_OPEN => {
+            if (a[3] >> 32) as u32 != 0 {
+                return result(-97); // EAFNOSUPPORT: only the first namespace has the card
+            }
+            let t = stack::alloc_handle();
+            packet::open(t, a[0] as u16);
+            own(t, a[3], H_PKT);
+            result(t as i64)
+        }
+        MSG_NETS_PKT_PROTO => result(if packet::set_proto(h, a[1] as u16) { 0 } else { EBADF }),
+        MSG_NETS_PKT_SEND => match st.data(a[1], a[2]) {
+            Some(d) => {
+                let d = d.to_vec();
+                result(packet::send(h, &d))
+            }
+            None => result(EINVAL),
+        },
+        MSG_NETS_PKT_RECV => match packet::recv(h, a[3] & 1 != 0) {
+            Ok(Some((frame, kind, stamp))) => {
+                let n = frame.len().min(a[2] as usize);
+                match st.data(a[1], n as u64) {
+                    Some(d) => {
+                        d.copy_from_slice(&frame[..n]);
+                        reply([frame.len() as u64, kind as u64, stamp, n as u64])
+                    }
+                    None => result(EINVAL),
+                }
+            }
+            Ok(None) => result(EAGAIN),
+            Err(e) => result(e),
+        },
+        MSG_NETS_PKT_STATS => match packet::stats(h) {
+            Some((q, d)) => reply([0, q as u64, d as u64, 0]),
+            None => result(EBADF),
+        },
+        MSG_NETS_PKT_CLOSE => {
+            packet::close(h);
+            disown(h);
+            result(0)
+        }
+        _ => result(ENOSYS),
+    }
+}
+// wave15 GE end
 
 // wave13 GFX begin: VNET requests (links, addresses, routes of the namespaces)
 /// Linux `IFF_*` bits of an interface record.
@@ -697,6 +755,7 @@ fn publish(st: &mut State) {
         words.extend(stack::readiness());
     }
     netns::enter(0);
+    words.extend(packet::readiness()); // wave15 GE: the packet taps (namespace 0's)
     netns::take_touched(); // (the visits above are not changes)
     let idle = netns::idle_handles(&visited);
     // wave10 GN: the live slots marked with the round's number (no 4 KiB array made and

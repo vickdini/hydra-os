@@ -1180,6 +1180,11 @@ fn dispatch(frame: &mut SyscallFrame, fpu: *mut crate::arch::idt::FpuState) {
             crate::ipc::screen::sys_screen(arg0, arg1, _arg2)
         }
         // wave8 GD end
+        // wave15 GE: the CPU temperature MSRs' last samples (services only)
+        crate::ipc::protocol::SYS_MSR_READ => {
+            drop(stats);
+            crate::arch::thermal::sys_msr_read(arg0, arg1)
+        }
         // wave6 G19 begin
         SYS_LX_SVC => {
             drop(stats);
