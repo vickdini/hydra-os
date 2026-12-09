@@ -573,6 +573,8 @@ pub mod task {
     pub static CURRENT_TID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     /// *stub* The running system call (task dump).
     pub static CURRENT_SYSCALL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+    /// *stub* wave15 GO: mac_workq waits for a new worker's maker with it.
+    pub fn yield_now() {}
     /// *stub*
     pub mod elf {
         pub const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];

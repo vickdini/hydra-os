@@ -307,6 +307,16 @@ pub const MOVED_STEP4: &[(u64, u32, SvcId)] = &[
 ];
 /// Hydra's private test calls: linux-server's ([`LX_NULL_NR`]) and the test service's.
 pub const MOVED_PRIV: &[(u64, u32, SvcId)] = &[(LX_NULL_NR, 0, LXS_LINUX), (LX_TEST_NR, 0, LXS_TEST), (crate::ipc::protocol::LX_TEST_CTX_NR, T_FSCTX, LXS_TEST)];
+// wave15 GO begin
+/// mach-server's calls (the macOS personality's Mach traps, `personality::mach_traps`).
+pub const MOVED_PRIV_MACH: &[(u64, u32, SvcId)] = &[
+    (crate::ipc::protocol::LX_MACH_MSG, 0, crate::ipc::protocol::LXS_MACH),
+    (crate::ipc::protocol::LX_MACH_MSG_OOL, 0, crate::ipc::protocol::LXS_MACH),
+    (crate::ipc::protocol::LX_MACH_PORT, 0, crate::ipc::protocol::LXS_MACH),
+    (crate::ipc::protocol::LX_MACH_SEM, 0, crate::ipc::protocol::LXS_MACH),
+    (crate::ipc::protocol::LX_MACH_INFO, 0, crate::ipc::protocol::LXS_MACH),
+];
+// wave15 GO end
 // wave7 G7-1 begin
 /// vfs-server's private numbers: its walk test call (the caller's context; the root and
 /// working directory filled by [`vfs_ctx`] until Group 7-2's fill covers them).
@@ -593,7 +603,7 @@ pub fn set_forwarding() {
         TABLE[nr as usize].store(ent(bits, s), Ordering::Release);
     }
     // wave10 G8-1 end
-    for &(nr, bits, s) in MOVED_PRIV.iter().chain(MOVED_PRIV_VFS) {
+    for &(nr, bits, s) in MOVED_PRIV.iter().chain(MOVED_PRIV_VFS).chain(MOVED_PRIV_MACH) {
         // (wave7 G7-1: + vfs-server's)
         PRIV[(nr - PRIV_BASE) as usize].store(ent(bits, s), Ordering::Release);
     }
@@ -2140,6 +2150,11 @@ pub fn fast_entry(frame: &SyscallFrame) -> Option<Fast> {
                 return None;
             }
         }
+    }
+    // wave15 GO: mach-server's numbers take the locked path (macOS callers only, checked in
+    // `dispatch_linux_syscall`)
+    if (crate::ipc::protocol::LX_MACH_MSG..=crate::ipc::protocol::LX_MACH_MSG + 0xF).contains(&nr) {
+        return None;
     }
     // wave7 G7-1: vfs-server's walk test call takes the locked path (its root/cwd fill)
     if nr == crate::ipc::protocol::LX_VFS_WALK_NR {

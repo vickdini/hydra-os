@@ -119,6 +119,13 @@ fn inner(a: [u64; 6]) -> Result<i64, i64> {
                     copy_out(buf, &b).map_err(|_| EFAULT)?;
                     Ok(0)
                 }
+                // wave15 GO: the file mapped at `arg` (dyld finds its own path so)
+                pflavor::REGIONPATH => {
+                    let mm = crate::compat::linux::mm::current_mm().ok_or(ESRCH)?;
+                    let found = mm.lock().find_vma(arg).map(|v| (v.start, v.end, v.name.clone()));
+                    let (start, end, name) = found.ok_or(EINVAL)?;
+                    give(buf, size, &ml::regionpath(start, end, name.as_deref().map(|n| n.as_bytes())))
+                }
                 _ => {
                     super::macos::note_missing(336, Some(flavor | (call << 32)));
                     Err(ENOTSUP)

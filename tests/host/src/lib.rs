@@ -712,6 +712,11 @@ pub mod personality {
     pub mod mac_thread {
         pub fn on_exit(_pid: u64) {}
     }
+    /// *stub* (wave15 GO) The macOS workqueues: none here.
+    pub mod mac_workq {
+        pub fn on_exit(_pid: u64) {}
+        pub fn thread_gone(_pid: u64, _tid: u64) {}
+    }
     pub mod fbsd_jail {
         pub fn sees(_caller: u64, _pid: u64) -> bool {
             true

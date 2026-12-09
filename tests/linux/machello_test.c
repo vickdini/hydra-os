@@ -4,6 +4,11 @@
  *   /bin/hello one two   -> "hello from macOS libSystem (argc=3, pid=N)", status 0
  *   /bin/macthreads      -> "macthreads: PASS", status 0 (threads, psynch/ulock, nanosleep,
  *                           kqueue in the three kevent layouts, proc_info)
+ * wave15 GO adds (mach-server, workqueues, signals, milestone d):
+ *   /bin/macipc          -> "MACIPC PASS" (ports, rights, messages, notifications, semaphores)
+ *   /bin/macdispatch     -> "MACDISPATCH PASS" (libdispatch's global queues on workqueue threads)
+ *   /bin/macsignals      -> "MACSIGNALS PASS" (SIGALRM/SIGINT/SIGUSR1 to the right thread)
+ *   /bin/sh -c 'ls -l /; echo hi', echo, cat, env (Darling's bash, file_cmds, text_cmds)
  * Built by tools/personality/build-machello.sh into esp/bin/machello.elf. Prints
  * "MACHELLO PASS" or "FAIL: ..." lines; exit status 0 only on PASS. */
 #define _GNU_SOURCE
@@ -58,8 +63,11 @@ static int run_in(const char *dir, char *const argv[], char *buf, size_t len)
 	close(p[1]);
 	size_t n = 0;
 	ssize_t r;
-	while (n + 1 < len && (r = read(p[0], buf + n, len - 1 - n)) > 0)
-		n += (size_t)r;
+	char sink[512];
+	/* wave15 GO: keep draining past a full buffer, or a chatty child blocks on the pipe */
+	while ((r = n + 1 < len ? read(p[0], buf + n, len - 1 - n) : read(p[0], sink, sizeof sink)) > 0)
+		if (n + 1 < len)
+			n += (size_t)r;
 	buf[n] = 0;
 	close(p[0]);
 	int st = 0;
@@ -111,6 +119,25 @@ int main(int argc, char **argv)
 		FAIL("macthreads: status %#x", st);
 	if (!strstr(out, "macthreads: PASS"))
 		FAIL("macthreads: no PASS");
+
+	// wave15 GO begin
+	struct { char *argv[5]; const char *want[3]; } more[] = {
+		{ { "/bin/macipc", NULL }, { "MACIPC PASS" } },
+		{ { "/bin/macdispatch", NULL }, { "MACDISPATCH PASS" } },
+		{ { "/bin/macsignals", NULL }, { "MACSIGNALS PASS" } },
+		{ { "/bin/sh", "-c", "ls -l /; echo hi", NULL }, { "drwxr-xr-x", " bin\n", "\nhi\n" } },
+		{ { "/bin/sh", "-c", "/bin/echo abc > /tmp/f; /bin/cat /tmp/f; /bin/env -i A=1 /bin/env", NULL }, { "abc\n", "A=1\n" } },
+	};
+	for (size_t i = 0; i < sizeof more / sizeof more[0]; i++) {
+		st = run_in(root, more[i].argv, out, sizeof out);
+		printf("--- %s%s%s (status %#x)\n%s", more[i].argv[0], more[i].argv[1] ? " " : "", more[i].argv[1] ? more[i].argv[1] : "", st, out);
+		if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
+			FAIL("%s: status %#x", more[i].argv[0], st);
+		for (int k = 0; k < 3 && more[i].want[k]; k++)
+			if (!strstr(out, more[i].want[k]))
+				FAIL("%s: no \"%s\"", more[i].argv[0], more[i].want[k]);
+	}
+	// wave15 GO end
 
 	snprintf(cmd, sizeof cmd, "rm -rf '%s'", base);
 	if (system(cmd) != 0)

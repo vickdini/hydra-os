@@ -484,6 +484,7 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     // wave10 G7b-1: an approval lx-proc left for this thread goes with it
     crate::lx::proc::clear_approval(tid);
     crate::lx::magic::forget_thread(tid); // wave13 GKW: its magic-link marks and kept texts
+    crate::personality::mac_workq::thread_gone(pid, tid); // wave15 GO: a workqueue worker ends
     let mut procs = PROCS.lock();
     let (ppid, now_zombie) = match procs.get_mut(&pid) {
         Some(p) => {
@@ -658,6 +659,7 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     // let go: mac_thread's tables never nest with it)
     drop(procs);
     crate::personality::mac_thread::on_exit(pid);
+    crate::personality::mac_workq::on_exit(pid); // wave15 GO: macOS workqueue (a leaf lock, no table held)
 }
 
 /// Whether process `pid` is the init of its PID namespace (`clone(CLONE_PARENT)` is

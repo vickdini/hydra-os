@@ -493,7 +493,7 @@ pub fn attach(endpoint: u32) -> Result<u64, i64> {
 }
 
 /// The services, one per system endpoint.
-static SERVICES: [Service; 19] = [
+static SERVICES: [Service; 20] = [
     Service::new(ENDPOINT_ZFS_SERVER),
     Service::new(ENDPOINT_BLOCK_DEV),
     Service::new(ENDPOINT_NET_DEV),
@@ -524,6 +524,8 @@ static SERVICES: [Service; 19] = [
     // wave8 GS end
     // wave14 GV: the virtio-gpu driver
     Service::new(crate::ipc::protocol::ENDPOINT_GPU_DEV),
+    // wave15 GO: mach-server (Mach IPC)
+    Service::new(crate::ipc::protocol::ENDPOINT_MACH_SERVER),
 ];
 
 /// The service whose server takes `svc`'s requests (itself, or its primary).

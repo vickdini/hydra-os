@@ -1950,6 +1950,134 @@ mutex and condition, `nanosleep`, kqueue user/timer events and error records, `k
 `kevent_qos`, `proc_pidinfo`/`proc_pidpath`): MACHELLO PASS. The parsers are host-tested in
 `tests/host-w15-n`.
 
+### 6.9 As built in wave 15 stage 2 step 2 (Group O): mach-server, workqueue threads, milestone (d)
+
+**Mach IPC runs in a ring-3 service, but not darlingserver: a Rust svcrt service
+(`userland/drivers/mach-server`).** 6.7 chose darlingserver as a FreeBSD-personality program.
+Step 2 built a smaller server in Rust instead. The reasons:
+- Darlingserver needs the native escape, page grants and a launchd that are not built yet.
+- The service runtime (svcrt) already gives worker pools, pending answers
+  (`LX_REPLY_PENDING`/`lx_complete`), caller-memory copies, the FORK/EXEC/EXIT
+  notifications, restart classes and the trap table's routing, for any service.
+- A Rust rights table can be host-tested whole (`tests/host-w15-o`).
+
+The gap to darlingserver is what XNU's `osfmk` does beyond the list below: vouchers,
+`mach_msg2`, importance, `mk_timer`, port-destroyed notifications, kernel-object rights in
+messages, `EVFILT_MACHPORT`, a bootstrap server (launchd). Moving to darlingserver later is
+still a server swap behind the same kernel route.
+
+**The route.** The Mach traps keep their table rows. The kernel answers its own objects
+(`host_info`, `host_page_size`, clocks, `task_info`, thread ports: MIG replies built in
+`mach_traps.rs`). Everything else forwards, with a Hydra-private Linux number, to service
+`LXS_MACH` (12, endpoint `0x34`, `RestartClass::FailObjects`):
+
+| Number | What |
+|---|---|
+| `LX_MACH_MSG 0x6720` | `mach_msg` (send, receive, both, timeouts) |
+| `LX_MACH_MSG_OOL 0x6721` | the receive again with the address the kernel mapped for out-of-line regions |
+| `LX_MACH_PORT 0x6722` | traps 16-26, 40-42, 50, 76, 77 (`mach_port_*`, `mach_reply_port`, guards, `request_notification`) |
+| `LX_MACH_SEM 0x6723` | traps 33-39 (semaphore signal, wait, timedwait, wait_signal) |
+| `LX_MACH_INFO 0x6724` | counts for tests and logs |
+
+The kernel keeps only the parts that need the caller's address space:
+- Before a send, it unmaps the sender's out-of-line regions that were marked `deallocate`.
+- When the server answers `STAGE | pages`, it maps that many pages in the receiver and calls
+  `LX_MACH_MSG_OOL` with the address; base 0 means give up.
+- `RCV_READY` makes it re-issue a receive-only call.
+- It turns interrupted waits into `MACH_*_INTERRUPTED` codes.
+
+The server reads and writes caller memory only through the checked `Cx` copies.
+
+**The server.** Its tables (`ipc.rs`) are pure and host-tested: spaces, ports, port sets,
+entries, queues, waiters and staged messages.
+- **Names are per task**, `n << 8 | 0x0B`. They never collide with the fixed kernel names
+  (task 0x103, host 0x203, clocks, thread ports `tid << 8 | 7`).
+- **Every call checks the right it needs in the caller's own space.** A process only gets a
+  right it made or was sent. A send checks every right first (a name used twice must hold
+  both references) and only then takes them, so a refused send changes nothing.
+- **Rights:** receive, send (user references), send-once and dead names, as in XNU.
+  `srights`/`sorights`/`mscount` are counted as in XNU, giving no-senders, send-once and
+  dead-name notifications. Port sets are supported.
+- **Messages:** simple and complex (port, out-of-line memory, out-of-line ports and guarded
+  port descriptors), `MACH_RCV_LARGE`, trailers up to 68 bytes (seqno, sender, audit with
+  the pid, context), queue limits (5, `MACH_PORT_LIMITS_INFO` up to 1,024), send and receive
+  timeouts, and waiting senders.
+- **Task-port MIG requests** are served: the `mach_port_*` subsystem (3201-3234),
+  `task_get/set_special_port` (the bootstrap port is inherited across fork) and
+  `semaphore_create/destroy`.
+- **Semaphores are server ports of the creating process.** They are limited to 4,096 per
+  process. Waiters see `KERN_TERMINATED` on destroy. `bsdthread_terminate`'s semaphore is
+  signalled through the server.
+
+**Bounds:** at most 64 KiB inline, 256 descriptors, 16 MiB per out-of-line region and 32 MiB
+per message, 4,096 out-of-line ports, 65,536 names per space, 64 MiB queued per sender and
+512 MiB in all. Each region is written to pages of its own in the receiver, so nothing else
+of the server's memory reaches a reply.
+
+**Budgets as reviewed:** a message costs its bytes plus 256 for itself, 64 per descriptor
+and 16 per out-of-line port; a send that waits for room keeps its cost on the sender's and
+the total budget while it waits, so blocked senders cannot hold more than the budget.
+Send-once messages pass the queue limit up to 2,048 per queue. Server-made messages
+(notifications, task-port replies): at most 256 wait per queue; more are dropped with their
+rights. A receive right is refused in a message to a
+port whose own receive right is (through messages) in transit to it, so cycles cannot
+keep ports alive. A process may have made 16,384 live ports, one user's processes 65,536
+(262,144 in all, the last 16,384 for root). A user's processes may queue 256 MiB, and the
+last 64 MiB of the total are root's. Server-made messages count against the receiving
+port owner's budgets, so one process's ports cannot take the others' room. The
+private numbers 0x6720..=0x672F answer only macOS programs (ENOSYS for Linux ones), and
+`LX_MACH_INFO`'s global counts only root.
+
+**Exit** (`LX_NOTE_EXIT`) drops the space:
+- receive rights die, which turns senders' names into dead names and sends dead-name
+  notifications;
+- send rights are released (no-senders);
+- the process's semaphores go (their waiters are woken);
+- its waiting calls and staged messages go.
+
+Exec drops a staged message of the calling thread. Fork gives the child an empty space plus
+the special ports.
+
+**Workqueue threads** (`mac_workq.rs`, rules in `mac_workq_rules.rs`) stay in the kernel,
+because they are threads.
+- `bsdthread_register` now announces the features Darling's libpthread requires once any is
+  announced, plus `PTHREAD_FEATURE_KEVENT`. Without that flag libdispatch's root queues
+  crash.
+- `WQOPS_QUEUE_REQTHREADS` queues requests with their QoS bucket (a hint). New workers are
+  made as XNU lays them out: a guard page, 512 KiB of stack, the `pthread_s` at the top,
+  `%gs` set, starting at `start_wqthread` with XNU's registers.
+- Limits: 16 workers for plain requests, 64 per process.
+- `WQOPS_THREAD_RETURN` parks a worker. A new request restarts it at `start_wqthread` with
+  `WQ_FLAG_THREAD_REUSE`; after 5 s idle it is restarted to end (`WORKQ_EXIT_THREAD_NKEVENT`).
+- A signal for a parked worker is delivered and the call is restarted.
+- The workqueue goes at exit and exec.
+- Not built: kevent and workloop workers, the event manager, `KEVENT_FLAG_WORKQ`. Dispatch
+  sources, timers, `dispatch_after` and `dispatch_main` still crash.
+
+**Milestone (d):** `macos /bin/sh -c 'ls -l /; echo hi'` works with Darling's bash (also
+`/bin/sh`, POSIX mode), ls, cat, echo and env in the root. `install-macos-root.sh` writes
+`/etc/passwd`, `/etc/master.passwd` (mode 600) and `/etc/group` from the system's files,
+with every password field `*`. Added calls: `stat64_extended` (no ACL), `listxattr`
+(nothing is listed) and `getattrlistbulk` (`ENOTSUP`, ls reads the directory itself).
+`mach_vm_map` with `VM_FLAGS_ANYWHERE` now honours the address hint, as XNU does; without
+it, libmalloc's entropic range loop ran about 500,000 times. dyld's start-up
+`proc_regionfilename` (`PROC_PIDREGIONPATH`, the "command 0x20000001f" line) is answered from
+the mapping's file.
+
+**Tests:**
+- `tests/macos/macipc.c`: ports and rights, timeouts, complex messages with 64 KiB out of
+  line, port sets, a waiting receiver, qlimit, dead-name and no-senders notifications,
+  semaphores, the bootstrap port across fork, a child's message and its dead-name
+  notification, guessed names. MACIPC PASS, as root and as a user.
+- `tests/macos/macdispatch.c`: 400 `dispatch_group_async_f` over five QoS classes,
+  `dispatch_apply_f`, `dispatch_group_notify_f`, and a second burst on reused workers.
+- `tests/macos/macsignals.c`: process-directed SIGALRM and SIGINT, and `pthread_kill`
+  SIGUSR1, each to the one thread that leaves it unblocked; the ucontext's rip, r12 and r13
+  are checked, and again after `sigreturn`.
+- `machello_test.c` runs all of these and the milestone (d) commands.
+- `tests/host-w15-o` covers the parser, the trailer, the rights table, notifications, exit
+  cleanup, semaphores, budgets, staging, the workqueue pool and the region-path record.
+
 ## 7. Estimates and recommendation
 
 ### 7.1 Agent-day estimates

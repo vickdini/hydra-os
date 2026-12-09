@@ -27,7 +27,7 @@
 //!   or wake another process's objects (process-shared psynch objects are not supported).
 //! - **`__semwait_signal`** with no semaphores (Hydra's libsystem_kernel sleeps with it):
 //!   a timed wait, `ETIMEDOUT` when the time passed, `EINTR` for a signal.
-//! - **Lifetime:** a process's registration, semaphores and psynch objects are dropped when it
+//! - **Lifetime:** a process's registration and psynch objects are dropped when it
 //!   ends ([`on_exit`]); objects with only a prepost are capped per process.
 
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -46,12 +46,14 @@ const EINTR: i64 = -4;
 const ENOTSUP: i64 = -95;
 const ETIMEDOUT: i64 = -110;
 
-// Locking: REGS, STARTS, OBJS, SEMS and USERS are leaves. Each is taken only with interrupts
+// Locking: REGS, STARTS, OBJS and USERS are leaves. Each is taken only with interrupts
 // off (`lk`), and nothing else is called while one is held: no SCHEDULER, no PROCS, no copy
 // to or from user memory. The scheduler takes REGS and STARTS while it builds a task, and the
 // process table's exit path (`on_exit`) takes them all under the scheduler lock, so a holder
 // that took another lock, or that was preempted while holding one, could deadlock. Ids,
-// signal state and times are read before a table is taken. (Nesting: OBJS -> SEMS only.)
+// signal state and times are read before a table is taken. (No nesting.)
+// wave15 GO: Mach semaphores are mach-server's (userland/drivers/mach-server); the
+// in-kernel ones of stage 1 are gone.
 
 /// Runs `f` with interrupts off (every lock of this file is taken in it).
 fn lk<R>(f: impl FnOnce() -> R) -> R {
@@ -64,7 +66,7 @@ static REGS: Mutex<BTreeMap<u64, ml::Registration>> = Mutex::new(BTreeMap::new()
 /// Start registers waiting for the thread their creator is making (by creator thread id).
 static STARTS: Mutex<BTreeMap<u64, ml::ThreadStart>> = Mutex::new(BTreeMap::new());
 
-/// The processes that have something in REGS, SEMS or OBJS: `on_exit` and `on_exec` of any
+/// The processes that have something in REGS or OBJS: `on_exit` and `on_exec` of any
 /// other process (every Linux one) answer at once.
 static USERS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
@@ -83,27 +85,18 @@ fn purge(pid: u64) {
     }
     lk(|| REGS.lock().remove(&pid));
     lk(|| {
-        let mut m = SEMS.lock();
-        let names: Vec<(u64, u32)> = m.range((pid, 0)..=(pid, u32::MAX)).map(|(&k, _)| k).collect();
-        for n in names {
-            m.remove(&n);
-        }
-    });
-    lk(|| {
         let mut m = OBJS.lock();
-        for space in [pid, pid | SEM_SPACE] {
-            let lo = Key { space, addr: 0, kind: Kind::Mutex };
-            let hi = Key { space, addr: u64::MAX, kind: Kind::Sem };
-            let keys: Vec<Key> = m.range(lo..=hi).map(|(&k, _)| k).collect();
-            for k in keys {
-                m.remove(&k);
-            }
+        let lo = Key { space: pid, addr: 0, kind: Kind::Mutex };
+        let hi = Key { space: pid, addr: u64::MAX, kind: Kind::Sem };
+        let keys: Vec<Key> = m.range(lo..=hi).map(|(&k, _)| k).collect();
+        for k in keys {
+            m.remove(&k);
         }
     });
 }
 
 /// A new program in process `pid` (exec, its other threads gone): it registers again, and
-/// the old image's semaphores and psynch objects go.
+/// the old image's psynch objects go.
 pub fn on_exec(pid: u64) {
     purge(pid);
 }
@@ -121,7 +114,7 @@ pub fn on_fork(parent: u64, child: u64) {
 }
 
 /// Process `pid` ended (its last thread; called after the process table is let go): its
-/// registration, semaphores and psynch objects go, so nothing of it is left in the tables
+/// registration and psynch objects go, so nothing of it is left in the tables
 /// (and a later process with the same id starts with none).
 pub fn on_exit(pid: u64) {
     purge(pid);
@@ -151,9 +144,55 @@ pub fn bsdthread_register(a: [u64; 6]) -> Result<i64, i64> {
             return Err(EINVAL); // another thread registered meanwhile
         }
         m.insert(pid, reg);
-        Ok(0) // no optional features
+        // wave15 GO: workqueue threads (mac_workq.rs): the features Darling's libpthread
+        // requires once any is announced, and kevent delivery (libdispatch's global queues
+        // need it announced; its kevent workqueue calls themselves are refused)
+        Ok(WQ_FEATURES)
     })
 }
+
+// wave15 GO begin: workqueue threads (mac_workq.rs)
+/// `PTHREAD_FEATURE_DISPATCHFUNC | FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE |
+/// KEVENT | QOS_DEFAULT`.
+pub const WQ_FEATURES: i64 = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x40 | 0x4000_0000;
+
+/// Process `pid`'s registration.
+pub fn registration(pid: u64) -> Option<ml::Registration> {
+    x86_64::instructions::interrupts::without_interrupts(|| REGS.lock().get(&pid).copied())
+}
+
+/// Makes a thread of the calling process that starts as `s` says (a workqueue worker): its
+/// thread id. As [`bsdthread_create`], from the creator's frame `f`.
+pub fn spawn_started(f: &SyscallFrame, s: ml::ThreadStart) -> Result<u64, i64> {
+    let (me, _) = crate::compat::linux::proc::current_ids();
+    x86_64::instructions::interrupts::without_interrupts(|| STARTS.lock().insert(me, s));
+    const CLONE: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000 | 0x4_0000;
+    let mut g = SyscallFrame {
+        r9: 0,
+        r8: 0,
+        r10: 0,
+        rdx: 0,
+        rsi: s.rsp,
+        rdi: CLONE,
+        rax: 56,
+        r15: f.r15,
+        r14: f.r14,
+        r13: f.r13,
+        r12: f.r12,
+        rbp: 0,
+        rbx: f.rbx,
+        rip: s.rip,
+        rflags: f.rflags & !(0x100 | 0x400),
+        rsp: s.rsp,
+    };
+    let tid = crate::compat::linux::dispatch_linux_syscall(&mut g);
+    x86_64::instructions::interrupts::without_interrupts(|| STARTS.lock().remove(&me));
+    if tid < 0 {
+        return Err(tid);
+    }
+    Ok(tid as u64)
+}
+// wave15 GO end
 
 /// The start of the thread the calling thread is creating, taken by the scheduler while it
 /// builds the new task (`task::scheduler::spawn_clone`): its registers with `rsi` = the new
@@ -214,7 +253,7 @@ pub fn bsdthread_terminate(a: [u64; 6]) -> i64 {
     }
     // (after the stack is gone, as XNU: its owner may reuse it)
     if a[3] as u32 != 0 {
-        sem_signal(a[3] as u32, false);
+        super::mach_traps::sem_signal(a[3] as u32); // wave15 GO: mach-server's semaphores
     }
     linux_call(60, [0; 6])
 }
@@ -224,18 +263,7 @@ pub fn workq_open() -> i64 {
     0
 }
 
-/// `workq_kernreturn(options, item, affinity, prio)`.
-pub fn workq_kernreturn(op: u64) -> i64 {
-    match op {
-        0x10 => 0,  // WQOPS_QUEUE_NEWSPISUPP: the new SPI is understood
-        0x80 => 0,  // WQOPS_SET_EVENT_MANAGER_PRIORITY
-        0x200 => 0, // WQOPS_SHOULD_NARROW: no
-        _ => {
-            super::macos::note_missing(368, Some(op));
-            ENOTSUP
-        }
-    }
-}
+// (wave15 GO: workq_kernreturn is mac_workq::workq_kernreturn)
 
 /// `bsdthread_ctl(cmd, arg1, arg2, arg3)`: the QoS and scheduling hints are accepted and
 /// ignored (no QoS classes in Hydra's scheduler).
@@ -321,15 +349,9 @@ static OBJS: Mutex<BTreeMap<Key, Obj>> = Mutex::new(BTreeMap::new());
 /// with sleepers are bounded by the process's threads.
 const OBJS_PER_PROCESS: usize = 4096;
 
-/// The space of a semaphore key (beside the process id of psynch keys).
-const SEM_SPACE: u64 = 1 << 63;
-
-/// A wait ended because its object went (`semaphore_destroy`, or the process's objects were
-/// dropped): `KERN_TERMINATED` for a semaphore, a spurious wake-up for psynch.
+/// A wait ended because its object went (the process's objects were dropped): a spurious
+/// wake-up for psynch.
 const TERMINATED: i64 = -1000;
-
-/// A semaphore that is not (or no longer) one of the caller's: `KERN_INVALID_ARGUMENT`.
-const NO_SEM: i64 = -1001;
 
 fn me() -> TaskId {
     crate::task::SCHEDULER.lock().current_task_id()
@@ -342,17 +364,6 @@ fn key(addr: u64, kind: Kind) -> Result<Key, i64> {
         return Err(EINVAL);
     }
     Ok(Key { space: tgid(), addr, kind })
-}
-
-/// A semaphore's key and its (process, name) in SEMS.
-fn sem_key(name: u32) -> (Key, (u64, u32)) {
-    let pid = tgid();
-    (Key { space: pid | SEM_SPACE, addr: name as u64, kind: Kind::Sem }, (pid, name))
-}
-
-/// Whether semaphore `s` exists (taken inside the OBJS section: OBJS -> SEMS).
-fn sem_ok(s: Option<(u64, u32)>) -> bool {
-    s.is_none_or(|s| SEMS.lock().contains_key(&s))
 }
 
 /// Where this waiter stands (OBJS held): `Some(result)` once woken (0, or `TERMINATED` when
@@ -373,16 +384,12 @@ fn woken_result(m: &mut BTreeMap<Key, Obj>, k: &Key, task: TaskId) -> Option<i64
 }
 
 /// Waits on `k` unless a prepost is there: 0 when woken (or a prepost was taken),
-/// `ETIMEDOUT`, `EINTR`, `TERMINATED`; `NO_SEM` when `sem` (checked in the same OBJS section
-/// as the waiter is queued, so a destroy cannot fall between) is not there.
-fn wait_on(k: Key, deadline: Option<u64>, sem: Option<(u64, u32)>) -> i64 {
+/// `ETIMEDOUT`, `EINTR`, `TERMINATED`.
+fn wait_on(k: Key, deadline: Option<u64>) -> i64 {
     let task = me();
-    mark(k.space & !SEM_SPACE);
+    mark(k.space);
     let first = lk(|| {
         let mut m = OBJS.lock();
-        if !sem_ok(sem) {
-            return Some(NO_SEM);
-        }
         let o = m.entry(k).or_default();
         if o.prepost > 0 {
             o.prepost -= 1;
@@ -432,18 +439,15 @@ fn wait_on(k: Key, deadline: Option<u64>, sem: Option<(u64, u32)>) -> i64 {
 /// Wakes up to `n` sleepers of `k`; with nobody asleep and `prepost`, the next waiter will
 /// not sleep (XNU's prepost). Answers how many were woken.
 fn wake(k: Key, n: usize, prepost: bool) -> usize {
-    wake_as(k, n, prepost, false, None).unwrap_or(0)
+    wake_as(k, n, prepost, false).unwrap_or(0)
 }
 
 /// [`wake`]; `destroy`: every sleeper learns that the object went (`TERMINATED`) and its
-/// count goes; `sem`: checked in the same OBJS section (`None` when it is not there).
-fn wake_as(k: Key, n: usize, prepost: bool, destroy: bool, sem: Option<(u64, u32)>) -> Option<usize> {
-    mark(k.space & !SEM_SPACE);
+/// count goes.
+fn wake_as(k: Key, n: usize, prepost: bool, destroy: bool) -> Option<usize> {
+    mark(k.space);
     let ids: Vec<TaskId> = lk(|| {
         let mut m = OBJS.lock();
-        if !sem_ok(sem) {
-            return None;
-        }
         if !m.contains_key(&k) {
             // Nobody waits: only a prepost would be kept, within the process's budget
             let lo = Key { space: k.space, addr: 0, kind: Kind::Mutex };
@@ -495,7 +499,7 @@ pub fn psynch(f: &SyscallFrame, nr: u64, a: [u64; 6]) -> Ret {
         // psynch_mutexwait(mutex, mgen, ugen, tid, flags): blocks until a drop
         301 => match key(a[0], Kind::Mutex) {
             // (0, so no mgen of 0xFFFFFFFF looks like an error with the carry clear)
-            Ok(k) => match wait_on(k, None, None) {
+            Ok(k) => match wait_on(k, None) {
                 0 => Ok(0),
                 TERMINATED => Err(EINTR), // (it waits again)
                 e => Err(e),
@@ -528,7 +532,7 @@ pub fn psynch(f: &SyscallFrame, nr: u64, a: [u64; 6]) -> Ret {
             if a[3] != 0 {
                 wake(key(a[3], Kind::Mutex)?, 1, true);
             }
-            match wait_on(k, cv_deadline(sec, nsec), None) {
+            match wait_on(k, cv_deadline(sec, nsec)) {
                 0 => Ok(0),
                 TERMINATED => Err(EINTR), // (a spurious wake-up for libpthread)
                 e => Err(e),
@@ -542,97 +546,4 @@ pub fn psynch(f: &SyscallFrame, nr: u64, a: [u64; 6]) -> Ret {
         Ok(v) => v,
         Err(e) => e,
     })
-}
-
-// ----------------------------------------------------------------------
-// Mach semaphores (semaphore_create/destroy, the semaphore traps)
-// ----------------------------------------------------------------------
-
-/// The semaphores each process made: (process id, port name). A name is valid only in the
-/// process that made it (XNU: a right in its task), so no process can signal or wait on
-/// another's.
-static SEMS: Mutex<BTreeMap<(u64, u32), ()>> = Mutex::new(BTreeMap::new());
-
-/// The most semaphores one process keeps.
-const SEMS_PER_PROCESS: usize = 4096;
-
-/// `semaphore_create(task, policy, value)`: a new semaphore's port name (`name`, from the
-/// trap layer's name space) with `value` waits it lets through; `None` for a bad value or
-/// too many.
-pub fn sem_create(name: u32, value: i32) -> Option<u32> {
-    if value < 0 {
-        return None;
-    }
-    let (k, s) = sem_key(name);
-    mark(s.0);
-    // (count first, then the name: a wait sees the semaphore only with its count)
-    lk(|| {
-        if SEMS.lock().range((s.0, 0)..=(s.0, u32::MAX)).count() >= SEMS_PER_PROCESS {
-            return None;
-        }
-        let mut m = OBJS.lock();
-        if value > 0 {
-            m.entry(k).or_default().prepost = value as u32;
-        }
-        SEMS.lock().insert(s, ());
-        Some(name)
-    })
-}
-
-/// `semaphore_destroy(task, semaphore)`: false if it is not one of the caller's. Its
-/// sleepers wake with `KERN_TERMINATED` (XNU); its count goes. The entry stays while woken
-/// sleepers have not yet seen that (the last one removes it).
-pub fn sem_destroy(name: u32) -> bool {
-    let (k, s) = sem_key(name);
-    // (the name goes in the same OBJS section as the sleepers are woken: a wait queued
-    // before is woken, one after finds no semaphore)
-    let ids: Option<Vec<TaskId>> = lk(|| {
-        let mut m = OBJS.lock();
-        SEMS.lock().remove(&s)?;
-        let ids = match m.get_mut(&k) {
-            Some(o) => {
-                let ids: Vec<TaskId> = o.waiters.drain(..).collect();
-                o.woken.extend(ids.iter().map(|&t| (t, true)));
-                o.prepost = 0;
-                if o.idle() {
-                    m.remove(&k);
-                }
-                ids
-            }
-            None => Vec::new(),
-        };
-        Some(ids)
-    });
-    let Some(ids) = ids else { return false };
-    if !ids.is_empty() {
-        let mut sc = crate::task::SCHEDULER.lock();
-        for id in &ids {
-            sc.wake_task(id.0);
-        }
-    }
-    true
-}
-
-/// `semaphore_signal(_all)`: `KERN_SUCCESS` or `KERN_INVALID_ARGUMENT` (4).
-pub fn sem_signal(name: u32, all: bool) -> i64 {
-    let (k, s) = sem_key(name);
-    match wake_as(k, if all { usize::MAX } else { 1 }, !all, false, Some(s)) {
-        Some(_) => 0,
-        None => 4,
-    }
-}
-
-/// `semaphore_wait` / `semaphore_timedwait` (`timeout_ns` relative): `KERN_SUCCESS`,
-/// `KERN_OPERATION_TIMED_OUT` (49), `KERN_ABORTED` (14) for a signal, `KERN_TERMINATED` (37)
-/// when it was destroyed, or `KERN_INVALID_ARGUMENT` (4).
-pub fn sem_wait(name: u32, timeout_ns: Option<u64>) -> i64 {
-    let (k, s) = sem_key(name);
-    let deadline = timeout_ns.map(|t| crate::arch::pit::now_ns().saturating_add(t));
-    match wait_on(k, deadline, Some(s)) {
-        0 => 0,
-        ETIMEDOUT => 49,
-        TERMINATED => 37,
-        NO_SEM => 4,
-        _ => 14,
-    }
 }

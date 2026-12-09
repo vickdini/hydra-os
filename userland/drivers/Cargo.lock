@@ -152,6 +152,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mach-server"
+version = "0.1.0"
+dependencies = [
+ "hydra-rt",
+ "spin",
+]
+
+[[package]]
 name = "net-server"
 version = "0.1.0"
 dependencies = [

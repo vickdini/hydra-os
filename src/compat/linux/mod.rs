@@ -338,6 +338,15 @@ pub fn dispatch_linux_syscall(frame: &mut SyscallFrame) -> i64 {
         return r;
     }
     let _ = (num, arg0, arg1, arg2, arg3, arg4, arg5);
+    // wave15 GO begin: mach-server's private numbers serve macOS programs only (their Mach
+    // traps reach it through `linux_call`); a Linux process gets ENOSYS
+    if (crate::ipc::protocol::LX_MACH_MSG..=crate::ipc::protocol::LX_MACH_MSG + 0xF).contains(&num)
+        && crate::task::current_personality() != crate::task::TaskPersonality::MacOs
+    {
+        prof::syscall(num, t0);
+        return -38;
+    }
+    // wave15 GO end
     // Calls moved to the ring-3 Linux server (wave 3: the forwarding table, `crate::lx`)
     let r = match crate::lx::forward(frame) {
         Some(r) => r,

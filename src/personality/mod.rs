@@ -86,7 +86,10 @@ pub mod mac_proc; // wave15 GN
 pub mod mac_names;
 pub mod mac_sysctl;
 pub mod mac_thread; // wave15 GN
+pub mod mac_workq; // wave15 GO: workqueue threads
+pub mod mac_workq_rules; // wave15 GO: its pure part
 pub mod mach_traps;
+pub mod mach_msg; // wave15 GO: Mach message layouts (shared with mach-server)
 pub mod macho;
 pub mod macos;
 // wave15 GM end
@@ -546,6 +549,11 @@ pub fn syscall(frame: &mut SyscallFrame, fpu: *mut FpuState, t: &'static Table) 
             frame.rax = ret.r as u64;
         } else {
             encode(t, &mut frame.rax, &mut frame.rflags, &mut frame.rdx, ret.r, ret.r2);
+        }
+        // wave15 GO: a workqueue worker given work (or told to end) starts over at
+        // libpthread's start_wqthread instead of returning
+        if mac && ret.r == 0 && mac_workq::restart_pending() {
+            mac_workq::apply_restart(frame);
         }
         crate::task::with_current_task_mut(|t| t.pers_call = Some([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], rip]));
         let orig = if linux_nr != u64::MAX { linux_nr } else { raw[0] };

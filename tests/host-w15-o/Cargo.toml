@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w15_o"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group O's host unit tests (wave 15): the Mach message parser (src/personality/mach_msg.rs), mach-server's rights tables (userland/drivers/mach-server/src/ipc.rs) and the proc_regionfilename record"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

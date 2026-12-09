@@ -464,6 +464,8 @@ pub mod pflavor {
     pub const PATHINFO: u64 = 11;
     pub const T_SHORTBSDINFO: u64 = 13;
     pub const UNIQIDENTIFIERINFO: u64 = 17;
+    /// wave15 GO: `PROC_PIDREGIONPATH` (dyld asks for its own file at start).
+    pub const REGIONPATH: u64 = 31;
 }
 
 /// `sizeof(struct proc_bsdinfo)`.
@@ -659,3 +661,21 @@ pub fn stack_arg_addr(rsp: u64, n: u64) -> Option<u64> {
     }
     rsp.checked_add(8 + 8 * (n - 7))
 }
+
+// wave15 GO begin
+/// `sizeof(struct proc_regionpath)`: address, length, `MAXPATHLEN` bytes of path.
+pub const REGIONPATH_LEN: usize = 16 + 1024;
+
+/// `struct proc_regionpath` of the mapping `[start, end)` backed by file `path` (the path
+/// cut to `MAXPATHLEN - 1` bytes, NUL-terminated; none for anonymous memory).
+pub fn regionpath(start: u64, end: u64, path: Option<&[u8]>) -> Vec<u8> {
+    let mut r = alloc::vec![0u8; REGIONPATH_LEN];
+    r[0..8].copy_from_slice(&start.to_le_bytes());
+    r[8..16].copy_from_slice(&end.saturating_sub(start).to_le_bytes());
+    if let Some(p) = path {
+        let n = p.len().min(1023);
+        r[16..16 + n].copy_from_slice(&p[..n]);
+    }
+    r
+}
+// wave15 GO end

@@ -1602,10 +1602,14 @@ pub const LXS_TTY: SvcId = 9;
 pub const LXS_SEC: SvcId = 10;
 /// The test service (`userland/drivers/svc-test`).
 pub const LXS_TEST: SvcId = 11;
+// wave15 GO begin: mach-server (macOS Mach IPC)
+/// mach-server: Mach ports, messages and semaphores (`userland/drivers/mach-server`).
+pub const LXS_MACH: SvcId = 12;
+// wave15 GO end
 /// Size of the registry.
 pub const LXS_MAX: usize = 16;
 /// The services' names (boot words `lx.<name>=kernel|linux`, logs).
-pub const LXS_NAMES: [&str; LXS_MAX] = ["kernel", "linux", "vfs", "net", "ipc", "proc", "display", "input", "sound", "tty", "sec", "test", "s12", "s13", "s14", "s15"];
+pub const LXS_NAMES: [&str; LXS_MAX] = ["kernel", "linux", "vfs", "net", "ipc", "proc", "display", "input", "sound", "tty", "sec", "test", "mach", "s13", "s14", "s15"];
 
 /// Endpoint of vfs-server (wave 7).
 pub const ENDPOINT_VFS_SERVER: u32 = 0x2D;
@@ -1619,6 +1623,21 @@ pub const ENDPOINT_LX_PROC: u32 = 0x30;
 pub const ENDPOINT_LX_SEC: u32 = 0x31;
 /// Endpoint of the test service.
 pub const ENDPOINT_SVC_TEST: u32 = 0x32;
+// wave15 GO begin
+/// Endpoint of mach-server (wave 15: macOS Mach IPC).
+pub const ENDPOINT_MACH_SERVER: u32 = 0x34;
+/// mach-server's calls (Hydra-private numbers 0x6720..=0x672F, routed to [`LXS_MACH`]; the
+/// layouts are in `userland/drivers/mach-server/src/main.rs`): `mach_msg`.
+pub const LX_MACH_MSG: u64 = 0x6720;
+/// mach-server: the receive of a set-aside message into out-of-line memory the kernel mapped.
+pub const LX_MACH_MSG_OOL: u64 = 0x6721;
+/// mach-server: the port-right traps (`args[0]` = the trap number).
+pub const LX_MACH_PORT: u64 = 0x6722;
+/// mach-server: the semaphore traps (`args[0]` = the trap number).
+pub const LX_MACH_SEM: u64 = 0x6723;
+/// mach-server: counts for tests.
+pub const LX_MACH_INFO: u64 = 0x6724;
+// wave15 GO end
 
 /// Request ids: bits 56..63 hold the id of the table (the serving process's host id).
 pub const LX_REQ_SVC_SHIFT: u32 = 56;
