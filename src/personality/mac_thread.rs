@@ -86,13 +86,11 @@ fn purge(pid: u64) {
     lk(|| REGS.lock().remove(&pid));
     lk(|| {
         let mut m = OBJS.lock();
-        for space in [pid] {
-            let lo = Key { space, addr: 0, kind: Kind::Mutex };
-            let hi = Key { space, addr: u64::MAX, kind: Kind::Sem };
-            let keys: Vec<Key> = m.range(lo..=hi).map(|(&k, _)| k).collect();
-            for k in keys {
-                m.remove(&k);
-            }
+        let lo = Key { space: pid, addr: 0, kind: Kind::Mutex };
+        let hi = Key { space: pid, addr: u64::MAX, kind: Kind::Sem };
+        let keys: Vec<Key> = m.range(lo..=hi).map(|(&k, _)| k).collect();
+        for k in keys {
+            m.remove(&k);
         }
     });
 }
