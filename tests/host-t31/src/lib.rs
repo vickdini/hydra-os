@@ -1222,6 +1222,7 @@ pub mod personality {
     /// *stub* (wave15 GO) The macOS workqueues: none here.
     pub mod mac_workq {
         pub fn on_exit(_pid: u64) {}
+        pub fn thread_gone(_pid: u64, _tid: u64) {}
     }
     use crate::task::TaskPersonality;
     /// *stub* A personality's system call table.

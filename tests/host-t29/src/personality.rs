@@ -69,6 +69,7 @@ pub mod mac_thread {
 /// *stub* (wave15 GO) The macOS workqueues: none here.
 pub mod mac_workq {
     pub fn on_exit(_pid: u64) {}
+    pub fn thread_gone(_pid: u64, _tid: u64) {}
 }
 
 /// *stub* (wave12 GFN) The kqueue hooks of `fd.rs` and `proc.rs`: no kqueues here.

@@ -54,6 +54,9 @@ struct Workq {
     pool: Pool,
     /// Parked workers wait here.
     q: Arc<WaitQueue>,
+    /// Threads that ended while workers were being made (a new worker can end before its
+    /// maker notes it): such a worker is not noted.
+    early_gone: alloc::vec::Vec<u64>,
 }
 
 /// Every process's workqueue (by process id).
@@ -76,15 +79,26 @@ pub fn on_exit(pid: u64) {
     }
 }
 
-/// Thread `tid` of process `pid` ends by itself (`bsdthread_terminate`): a worker that ends
-/// so (not through the idle exit) is one worker less; no start-over is left for its id.
+/// Thread `tid` of process `pid` ended, however (`bsdthread_terminate`, a signal, the
+/// thread-exit path): a worker that ends so (not through the idle exit) is one worker less;
+/// no start-over is left for its id. Leaf locks only: may run under the scheduler's lock.
 pub fn thread_gone(pid: u64, tid: u64) {
     wqs(|m| {
         if let Some(w) = m.get_mut(&pid) {
-            w.pool.gone(tid);
+            if w.pool.workers.contains_key(&tid) {
+                w.pool.gone(tid);
+            } else if (w.pool.threads as usize) > w.pool.workers.len() && w.early_gone.len() < 64 {
+                // (workers are being made: this may be one not noted yet)
+                w.early_gone.push(tid);
+            }
         }
     });
-    x86_64::instructions::interrupts::without_interrupts(|| RESTART.lock().remove(&tid));
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut r = RESTART.lock();
+        if !r.is_empty() {
+            r.remove(&tid);
+        }
+    });
 }
 
 /// `workq_kernreturn(options, item, affinity, prio)`.
@@ -122,7 +136,7 @@ fn request(f: &SyscallFrame, n: i32, pp: u64) -> i64 {
     }
     let flags = upcall_flags(pp);
     let (make, q, wake) = wqs(|m| {
-        let w = m.entry(pid).or_insert_with(|| Workq { pool: Pool::default(), q: WaitQueue::new_shared() });
+        let w = m.entry(pid).or_insert_with(|| Workq { pool: Pool::default(), q: WaitQueue::new_shared(), early_gone: alloc::vec::Vec::new() });
         let make = w.pool.request(n as u32, flags);
         (make, w.q.clone(), w.pool.idle > 0)
     });
@@ -166,7 +180,20 @@ fn spawn(f: &SyscallFrame, pid: u64, reg: &ml::Registration, fl: u32) -> Result<
     let s = worker_start(reg, base, fl, 0);
     match super::mac_thread::spawn_started(f, s) {
         Ok(tid) => {
-            wqs(|m| m.get_mut(&pid).map(|w| w.pool.workers.insert(tid, base)));
+            wqs(|m| {
+                if let Some(w) = m.get_mut(&pid) {
+                    if let Some(i) = w.early_gone.iter().position(|&t| t == tid) {
+                        // it ended already: not a worker any more
+                        w.early_gone.swap_remove(i);
+                        w.pool.unmade();
+                    } else {
+                        w.pool.workers.insert(tid, base);
+                    }
+                    if w.pool.threads as usize == w.pool.workers.len() {
+                        w.early_gone.clear();
+                    }
+                }
+            });
             Ok(())
         }
         Err(e) => {

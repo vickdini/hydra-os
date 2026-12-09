@@ -768,6 +768,60 @@ fn ports_per_space_are_capped() {
     assert_eq!(ipc.counts(), Counts::default());
 }
 
+#[test]
+fn server_messages_count_against_the_port_owner() {
+    let mut ipc = Ipc::new();
+    let (a, b) = (who(1), who(2));
+    ipc.note_uid(1, 501);
+    ipc.note_uid(2, 502);
+    let reply = ipc.allocate(&a, mm::RIGHT_RECEIVE).unwrap();
+    for _ in 0..10 {
+        let mut inline = mm::NDR.to_vec();
+        inline.extend_from_slice(&4u32.to_le_bytes());
+        let m = bytes(mm::TASK_SELF, mm::COPY_SEND, reply, mm::MAKE_SEND_ONCE, 3409, &[], &inline);
+        assert!(matches!(send(&mut ipc, &a, &m), Ok(None)));
+    }
+    let (mine, user) = ipc.queued_of(1, 501);
+    assert!(mine >= 10 * MSG_OVERHEAD && user == mine);
+    assert_eq!(ipc.queued_of(2, 502), (0, 0));
+    for _ in 0..10 {
+        recv(&mut ipc, &a, reply);
+    }
+    assert_eq!(ipc.queued_of(1, 501), (0, 0));
+    let _ = b;
+    ipc.drop_space(1);
+    ipc.drop_space(2);
+    assert_eq!(ipc.counts(), Counts::default());
+}
+
+#[test]
+fn ports_per_user_are_capped_root_keeps_room() {
+    let mut ipc = Ipc::new();
+    let per = (PORTS_PER_UID / PORTS_PER_SPACE) as u64;
+    for t in 1..=per + 1 {
+        ipc.note_uid(t, 501);
+    }
+    for t in 1..=per {
+        for _ in 0..PORTS_PER_SPACE {
+            ipc.allocate(&who(t), mm::RIGHT_RECEIVE).unwrap();
+        }
+    }
+    // the same user in another process: no more
+    assert_eq!(ipc.allocate(&who(per + 1), mm::RIGHT_RECEIVE).unwrap_err(), kr::RESOURCE_SHORTAGE);
+    // another user and root still can
+    ipc.note_uid(100, 502);
+    assert!(ipc.allocate(&who(100), mm::RIGHT_RECEIVE).is_ok());
+    ipc.note_uid(101, 0);
+    assert!(ipc.allocate(&who(101), mm::RIGHT_RECEIVE).is_ok());
+    // ports going give the room back
+    ipc.drop_space(1);
+    assert!(ipc.allocate(&who(per + 1), mm::RIGHT_RECEIVE).is_ok());
+    for t in (2..=per + 1).chain([100, 101]) {
+        ipc.drop_space(t);
+    }
+    assert_eq!(ipc.counts(), Counts::default());
+}
+
 // ----------------------------------------------------------------------
 // Workqueue rules
 // ----------------------------------------------------------------------

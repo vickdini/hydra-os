@@ -69,7 +69,9 @@ else
     rm -rf "$TARGET.old"
 fi
 # wave15 GO: files are written into etc below: never through a link from the tarball
-for d in "$TARGET/etc" "$TARGET/dev"; do [ -L "$d" ] && fail "$d is a symbolic link"; done
+for d in "$TARGET/etc" "$TARGET/dev" "$TARGET/var" "$TARGET/var/tmp" "$TARGET/tmp" "$TARGET/bin"; do
+    [ -L "$d" ] && fail "$d is a symbolic link"
+done
 mkdir -p "$TARGET/dev" "$TARGET/tmp" "$TARGET/var/tmp" "$TARGET/etc" "$TARGET/bin"
 # The mount points the wrapper binds onto, made here by root (bubblewrap as a user cannot)
 for d in "$TARGET/home" "$TARGET/run"; do

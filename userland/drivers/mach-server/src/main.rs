@@ -169,6 +169,7 @@ fn serve(c: &LxCall, page: *mut u8) -> Answer {
     svcrt::notes::drain_to(c.note_seq);
     let cx = Cx::from_call(c, page);
     let who = caller_of(c);
+    with(|i| i.note_uid(who.tgid, who.ids.euid)); // (budgets by user)
     let a = c.args;
     match c.nr {
         LX_MACH_MSG => msg(&cx, &who, a),

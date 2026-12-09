@@ -75,6 +75,18 @@ pub const SERVER_MSGS_PER_PORT: usize = 256;
 pub const PORTS_PER_SPACE: u32 = 16384;
 /// Ports alive in all.
 pub const PORTS_TOTAL: usize = 1 << 18;
+/// Bytes of messages the processes of one user (effective uid) may have queued (root: no
+/// such limit).
+pub const QUEUED_PER_UID: u64 = 4 * QUEUED_PER_SENDER;
+/// Of [`QUEUED_TOTAL`], what only root may use.
+pub const QUEUED_ROOT_RESERVE: u64 = 64 << 20;
+/// Ports (semaphores included) the processes of one user may have made that are alive
+/// (root: no such limit).
+pub const PORTS_PER_UID: u32 = 4 * PORTS_PER_SPACE;
+/// Of [`PORTS_TOTAL`], what only root may use.
+pub const PORTS_ROOT_RESERVE: usize = PORTS_PER_SPACE as usize;
+/// The uid of a space not seen yet (counted as an ordinary user).
+pub const UID_UNKNOWN: u32 = u32::MAX;
 
 /// The budget cost of a send (its bytes and overheads).
 pub fn sent_cost(s: &Sent) -> u64 {
@@ -154,10 +166,15 @@ pub struct Msg {
     pub inline: Vec<u8>,
     /// The sender's ids.
     pub sender: SenderIds,
-    /// The sending process (for its byte budget; 0: the server itself).
+    /// The process whose budget it counts against (its sender; for a server-made message
+    /// the owner of the port it went to; 0: none).
     pub from: Tgid,
+    /// The user whose budget it counts against.
+    pub uid: u32,
     /// Bytes counted against the budgets.
     pub cost: u64,
+    /// A server-made message: the port whose count of those it is in (0: a sent one).
+    pub sport: ObjId,
 }
 
 impl Msg {
@@ -228,6 +245,10 @@ struct Port {
     transit: Option<ObjId>,
     /// The process that made it (its count of ports).
     maker: Tgid,
+    /// The user whose count of ports it is in.
+    uid: Option<u32>,
+    /// Server-made messages for it not yet received or dropped.
+    smsgs: usize,
 }
 
 impl Port {
@@ -253,6 +274,8 @@ impl Port {
             holders: BTreeSet::new(),
             transit: None,
             maker: 0,
+            uid: None,
+            smsgs: 0,
         }
     }
 }
@@ -294,6 +317,8 @@ struct Space {
     queued: u64,
     /// Ports it made that are alive.
     ports: u32,
+    /// Its effective uid as last seen ([`Ipc::note_uid`]).
+    uid: u32,
 }
 
 /// A send that waits for room, kept whole to be made again.
@@ -387,6 +412,10 @@ pub struct Ipc {
     staged: BTreeMap<(Tgid, u64), Staged>,
     effects: Vec<Effect>,
     queued_total: u64,
+    /// Bytes queued (and kept by waiting sends) by user.
+    uid_queued: BTreeMap<u32, u64>,
+    /// Live ports made by user.
+    uid_ports: BTreeMap<u32, u32>,
     /// Task-port requests that failed or gave no right: `(process, id, first word, code)`,
     /// for the log ([`Ipc::take_refusals`]).
     refusals: Vec<(Tgid, i32, u32, i64)>,
@@ -444,6 +473,11 @@ impl Ipc {
         }
     }
 
+    /// Bytes counted against process `t`'s budget, and against user `uid`'s.
+    pub fn queued_of(&self, t: Tgid, uid: u32) -> (u64, u64) {
+        (self.spaces.get(&t).map_or(0, |s| s.queued), self.uid_queued.get(&uid).copied().unwrap_or(0))
+    }
+
     /// Names in process `t`'s space.
     pub fn names_of(&self, t: Tgid) -> usize {
         self.spaces.get(&t).map_or(0, |s| s.names.len())
@@ -456,7 +490,7 @@ impl Ipc {
     }
 
     fn space(&mut self, t: Tgid) -> &mut Space {
-        self.spaces.entry(t).or_insert_with(|| Space { next: 0x10, ..Default::default() })
+        self.spaces.entry(t).or_insert_with(|| Space { next: 0x10, uid: UID_UNKNOWN, ..Default::default() })
     }
 
     /// A fresh name in space `t` (`None` when it is full).
@@ -518,15 +552,18 @@ impl Ipc {
 
     /// A new port with its receive right in `t` (and a send right if `send`).
     fn make_port(&mut self, t: Tgid, kind: Kind, send: bool) -> Result<(u32, ObjId), i64> {
-        if self.ports.len() >= PORTS_TOTAL || self.spaces.get(&t).is_some_and(|s| s.ports >= PORTS_PER_SPACE) {
+        if self.spaces.get(&t).is_some_and(|s| s.ports >= PORTS_PER_SPACE) {
             return Err(kr::RESOURCE_SHORTAGE);
         }
+        let uid = self.port_room(t).ok_or(kr::RESOURCE_SHORTAGE)?;
         let name = self.fresh_name(t).ok_or(kr::NO_SPACE)?;
         let id = self.new_id();
         let mut p = Port::new(kind);
         p.recv = Some((t, name));
         p.maker = t;
+        p.uid = Some(uid);
         self.space(t).ports += 1;
+        *self.uid_ports.entry(uid).or_default() += 1;
         if send {
             p.srights = 1;
             p.mscount = 1;
@@ -596,12 +633,73 @@ impl Ipc {
     }
 
     fn uncount(&mut self, m: &Msg) {
-        self.queued_total = self.queued_total.saturating_sub(m.cost);
-        if m.from != 0 {
-            if let Some(s) = self.spaces.get_mut(&m.from) {
-                s.queued = s.queued.saturating_sub(m.cost);
+        self.uncharge(m.from, m.uid, m.cost);
+        if m.sport != 0 {
+            if let Some(p) = self.ports.get_mut(&m.sport) {
+                p.smsgs = p.smsgs.saturating_sub(1);
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Budgets
+    // ------------------------------------------------------------------
+
+    /// Process `t`'s effective uid is `uid` (each call: a process's uid may change).
+    pub fn note_uid(&mut self, t: Tgid, uid: u32) {
+        self.space(t).uid = uid;
+    }
+
+    fn space_uid(&self, t: Tgid) -> u32 {
+        self.spaces.get(&t).map_or(UID_UNKNOWN, |s| s.uid)
+    }
+
+    /// Whether `cost` more bytes fit the budgets of process `t` and user `uid`.
+    fn fits(&self, t: Tgid, uid: u32, cost: u64) -> bool {
+        let mine = self.spaces.get(&t).map_or(0, |s| s.queued);
+        let theirs = self.uid_queued.get(&uid).copied().unwrap_or(0);
+        let cap = if uid == 0 { QUEUED_TOTAL } else { QUEUED_TOTAL - QUEUED_ROOT_RESERVE };
+        mine + cost <= QUEUED_PER_SENDER && (uid == 0 || theirs + cost <= QUEUED_PER_UID) && self.queued_total + cost <= cap
+    }
+
+    fn charge(&mut self, t: Tgid, uid: u32, cost: u64) {
+        self.queued_total += cost;
+        if t != 0 {
+            self.space(t).queued += cost;
+        }
+        *self.uid_queued.entry(uid).or_default() += cost;
+    }
+
+    fn uncharge(&mut self, t: Tgid, uid: u32, cost: u64) {
+        self.queued_total = self.queued_total.saturating_sub(cost);
+        if t != 0 {
+            if let Some(s) = self.spaces.get_mut(&t) {
+                s.queued = s.queued.saturating_sub(cost);
+            }
+        }
+        if let Some(q) = self.uid_queued.get_mut(&uid) {
+            *q = q.saturating_sub(cost);
+            if *q == 0 {
+                self.uid_queued.remove(&uid);
+            }
+        }
+    }
+
+    /// Whether process `t` may make one more port: `Some(its uid)`, counted from then on.
+    fn port_room(&self, t: Tgid) -> Option<u32> {
+        let uid = self.space_uid(t);
+        let cap = if uid == 0 { PORTS_TOTAL } else { PORTS_TOTAL - PORTS_ROOT_RESERVE };
+        let theirs = self.uid_ports.get(&uid).copied().unwrap_or(0);
+        (self.ports.len() < cap && (uid == 0 || theirs < PORTS_PER_UID)).then_some(uid)
+    }
+
+    /// A waiting call leaves the table (a waiting send gives its bytes back).
+    fn take_waiter(&mut self, id: ReqId) -> Option<Waiter> {
+        let w = self.waiters.remove(&id)?;
+        if let Wait::Send(s, _) = &w.what {
+            self.uncharge(w.caller.tgid, w.caller.ids.euid, sent_cost(s));
+        }
+        Some(w)
     }
 
     /// A kernel notification (`id`, body after the header) sent to the send-once right of
@@ -609,7 +707,7 @@ impl Ipc {
     fn notify(&mut self, to: ObjId, id: i32, body: Vec<u8>) {
         let Some(p) = self.ports.get_mut(&to) else { return };
         p.sorights = p.sorights.saturating_sub(1);
-        let m = Msg { id, complex: false, dest_type: mm::MOVE_SEND_ONCE, reply: Right::None, items: Vec::new(), inline: body, sender: kernel_ids(), from: 0, cost: 0 };
+        let m = Msg { id, complex: false, dest_type: mm::MOVE_SEND_ONCE, reply: Right::None, items: Vec::new(), inline: body, sender: kernel_ids(), from: 0, uid: 0, cost: 0, sport: 0 };
         self.enqueue_server(to, m);
     }
 
@@ -623,6 +721,14 @@ impl Ipc {
                     s.ports = s.ports.saturating_sub(1);
                 }
             }
+            if let Some(u) = port.uid {
+                if let Some(n) = self.uid_ports.get_mut(&u) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        self.uid_ports.remove(&u);
+                    }
+                }
+            }
             if let Some(s) = port.pset.take() {
                 if let Some(set) = self.psets.get_mut(&s) {
                     set.members.retain(|&m| m != p);
@@ -630,12 +736,12 @@ impl Ipc {
             }
             for id in port.rcv_waiters.drain(..).chain(port.sem_waiters.drain(..)) {
                 let r = if port.kind == Kind::Sem { kr::TERMINATED } else { kr::RCV_PORT_DIED };
-                if self.waiters.remove(&id).is_some() {
+                if self.take_waiter(id).is_some() {
                     self.done(id, r);
                 }
             }
             for id in port.snd_waiters.drain(..) {
-                if self.waiters.remove(&id).is_some() {
+                if self.take_waiter(id).is_some() {
                     self.done(id, kr::SEND_INVALID_DEST);
                 }
             }
@@ -716,7 +822,7 @@ impl Ipc {
             }
         }
         for id in set.waiters {
-            if self.waiters.remove(&id).is_some() {
+            if self.take_waiter(id).is_some() {
                 self.done(id, kr::RCV_PORT_DIED);
             }
         }
@@ -829,7 +935,7 @@ impl Ipc {
                     }
                 }
                 for id in ids {
-                    if self.waiters.remove(&id).is_some() {
+                    if self.take_waiter(id).is_some() {
                         self.done(id, kr::RCV_PORT_CHANGED);
                     }
                 }
@@ -951,11 +1057,9 @@ impl Ipc {
                 _ => return Err(kr::SEND_INVALID_DEST),
             }
         };
-        // The budgets (first: a send that waits keeps its bytes too; waiting sends count)
+        // The budgets (first: a send that waits keeps its bytes too, counted while it waits)
         let cost = sent_cost(&s);
-        let (mine_waiting, all_waiting) = self.waiting_send_costs(c.tgid);
-        let mine = self.spaces.get(&c.tgid).map_or(0, |sp| sp.queued) + mine_waiting;
-        if mine + cost > QUEUED_PER_SENDER || self.queued_total + all_waiting + cost > QUEUED_TOTAL {
+        if !self.fits(c.tgid, c.ids.euid, cost) {
             return Err(kr::SEND_NO_BUFFER);
         }
         if let Some(p) = dest {
@@ -1049,9 +1153,8 @@ impl Ipc {
                 }
             });
         }
-        let m = Msg { id: h.id, complex: h.complex(), dest_type: mm::received_type(rd), reply, items, inline: s.inline, sender: c.ids, from: c.tgid, cost };
-        self.queued_total += cost;
-        self.space(c.tgid).queued += cost;
+        let m = Msg { id: h.id, complex: h.complex(), dest_type: mm::received_type(rd), reply, items, inline: s.inline, sender: c.ids, from: c.tgid, uid: c.ids.euid, cost, sport: 0 };
+        self.charge(c.tgid, c.ids.euid, cost);
         match dest_right {
             None => {
                 // the task port's requests: answered here
@@ -1081,40 +1184,33 @@ impl Ipc {
         };
         let port = self.ports.get_mut(&p).ok_or(kr::SEND_INVALID_DEST)?;
         port.snd_waiters.push_back(id);
+        self.charge(c.tgid, c.ids.euid, sent_cost(&s));
         self.waiters.insert(id, Waiter { caller: *c, deadline, what: Wait::Send(s, then_rcv), obj: p });
         Ok(())
     }
 
-    /// The bytes waiting sends keep: process `t`'s, and everyone's.
-    fn waiting_send_costs(&self, t: Tgid) -> (u64, u64) {
-        let (mut mine, mut all) = (0, 0);
-        for w in self.waiters.values() {
-            if let Wait::Send(s, _) = &w.what {
-                let c = sent_cost(s);
-                all += c;
-                if w.caller.tgid == t {
-                    mine += c;
-                }
-            }
-        }
-        (mine, all)
-    }
-
     /// Puts a server-made message `m` on `p`'s queue, within the limits for those (over
-    /// them it is dropped and its rights released); it counts against the total budget.
+    /// them it is dropped and its rights released). It counts against the budgets of the
+    /// port's receiver (or its maker while the receive right travels): one process's ports
+    /// cannot take the others' room.
     fn enqueue_server(&mut self, p: ObjId, mut m: Msg) {
         let cost = server_cost(&m);
-        let over = match self.ports.get(&p) {
-            None => true,
-            Some(port) => port.queue.len() >= QUEUE_HARD || port.queue.iter().filter(|q| q.from == 0).count() >= SERVER_MSGS_PER_PORT,
+        let Some(port) = self.ports.get(&p) else {
+            self.destroy_msg(m);
+            return;
         };
-        if over || self.queued_total + cost > QUEUED_TOTAL {
+        let owner = port.recv.map_or(port.maker, |r| r.0);
+        let uid = self.space_uid(owner);
+        if port.queue.len() >= QUEUE_HARD || port.smsgs >= SERVER_MSGS_PER_PORT || owner == 0 || !self.fits(owner, uid, cost) {
             self.destroy_msg(m);
             return;
         }
-        m.from = 0;
+        m.from = owner;
+        m.uid = uid;
         m.cost = cost;
-        self.queued_total += cost;
+        m.sport = p;
+        self.ports.get_mut(&p).unwrap().smsgs += 1;
+        self.charge(owner, uid, cost);
         self.enqueue(p, m);
     }
 
@@ -1174,7 +1270,7 @@ impl Ipc {
                     None => return,
                 },
             };
-            let Some(w) = self.waiters.remove(&id) else { continue };
+            let Some(w) = self.take_waiter(id) else { continue };
             let Wait::Recv(rcv_name) = w.what else { continue };
             let port = self.ports.get_mut(&p).unwrap();
             let m = port.queue.pop_front().unwrap();
@@ -1197,7 +1293,7 @@ impl Ipc {
                 return;
             }
             let Some(id) = port.snd_waiters.pop_front() else { return };
-            let Some(w) = self.waiters.remove(&id) else { continue };
+            let Some(w) = self.take_waiter(id) else { continue };
             let Wait::Send(s, then_rcv) = w.what else { continue };
             let r = match self.send(&w.caller, *s) {
                 Ok(None) => {
@@ -1459,7 +1555,7 @@ impl Ipc {
     pub fn expire(&mut self, now: u64) {
         let due: Vec<ReqId> = self.waiters.iter().filter(|(_, w)| w.deadline.is_some_and(|d| d <= now)).map(|(&id, _)| id).collect();
         for id in due {
-            let w = self.waiters.remove(&id).unwrap();
+            let w = self.take_waiter(id).unwrap();
             self.unlink(id, &w);
             let r = match w.what {
                 Wait::Recv(_) => kr::RCV_TIMED_OUT,
@@ -1477,7 +1573,7 @@ impl Ipc {
 
     /// A signal came for waiting call `id`: it ends (interrupted).
     pub fn interrupt(&mut self, id: ReqId) {
-        if let Some(w) = self.waiters.remove(&id) {
+        if let Some(w) = self.take_waiter(id) {
             self.unlink(id, &w);
             let r = match w.what {
                 Wait::Recv(_) => kr::RCV_INTERRUPTED,
@@ -1498,7 +1594,7 @@ impl Ipc {
     pub fn drop_space(&mut self, t: Tgid) {
         let ids: Vec<ReqId> = self.waiters.iter().filter(|(_, w)| w.caller.tgid == t).map(|(&id, _)| id).collect();
         for id in ids {
-            let w = self.waiters.remove(&id).unwrap();
+            let w = self.take_waiter(id).unwrap();
             self.unlink(id, &w);
         }
         let keys: Vec<(Tgid, u64)> = self.staged.keys().filter(|k| k.0 == t).copied().collect();
@@ -1550,6 +1646,8 @@ impl Ipc {
             return;
         }
         self.drop_space(child);
+        let uid = self.space_uid(parent);
+        self.space(child).uid = uid;
         for (k, p) in sp {
             if let Some(port) = self.ports.get_mut(&p) {
                 port.srights += 1;
@@ -1949,7 +2047,7 @@ impl Ipc {
             None => return,
         };
         for id in ids {
-            if self.waiters.remove(&id).is_some() {
+            if self.take_waiter(id).is_some() {
                 self.done(id, kr::RCV_PORT_CHANGED);
             }
         }
@@ -2207,8 +2305,11 @@ impl Ipc {
         if self.space(c.tgid).sems >= SEMS_MAX {
             return Err(kr::RESOURCE_SHORTAGE);
         }
+        let uid = self.port_room(c.tgid).ok_or(kr::RESOURCE_SHORTAGE)?;
+        *self.uid_ports.entry(uid).or_default() += 1;
         let id = self.new_id();
         let mut p = Port::new(Kind::Sem);
+        p.uid = Some(uid);
         p.sem = value as i64;
         p.sem_owner = c.tgid;
         p.srights = 1;
@@ -2240,7 +2341,7 @@ impl Ipc {
                 }
                 return kr::SUCCESS;
             };
-            if self.waiters.remove(&id).is_some() {
+            if self.take_waiter(id).is_some() {
                 self.done(id, kr::SUCCESS);
                 if !all {
                     return kr::SUCCESS;
@@ -2422,7 +2523,7 @@ impl Ipc {
             // (-1: a fixed kernel-object name, sent as a plain port descriptor)
             Out::Code(-1, name) => {
                 let n = u32::from_le_bytes(name[..4].try_into().unwrap());
-                Msg { id: rid, complex: true, dest_type: 0, reply: Right::None, items: alloc::vec![Item::Name(n, mm::MOVE_SEND)], inline: Vec::new(), sender: kernel_ids(), from: 0, cost: 0 }
+                Msg { id: rid, complex: true, dest_type: 0, reply: Right::None, items: alloc::vec![Item::Name(n, mm::MOVE_SEND)], inline: Vec::new(), sender: kernel_ids(), from: 0, uid: 0, cost: 0, sport: 0 }
             }
             Out::Code(code, words) => {
                 let mut inline = mm::NDR.to_vec();
@@ -2430,9 +2531,9 @@ impl Ipc {
                 if code == 0 {
                     inline.extend_from_slice(&words);
                 }
-                Msg { id: rid, complex: false, dest_type: 0, reply: Right::None, items: Vec::new(), inline, sender: kernel_ids(), from: 0, cost: 0 }
+                Msg { id: rid, complex: false, dest_type: 0, reply: Right::None, items: Vec::new(), inline, sender: kernel_ids(), from: 0, uid: 0, cost: 0, sport: 0 }
             }
-            Out::Port(r, ty) => Msg { id: rid, complex: true, dest_type: 0, reply: Right::None, items: alloc::vec![Item::Port(r, None, ty)], inline: Vec::new(), sender: kernel_ids(), from: 0, cost: 0 },
+            Out::Port(r, ty) => Msg { id: rid, complex: true, dest_type: 0, reply: Right::None, items: alloc::vec![Item::Port(r, None, ty)], inline: Vec::new(), sender: kernel_ids(), from: 0, uid: 0, cost: 0, sport: 0 },
         };
         self.reply_to(reply, rm);
     }
