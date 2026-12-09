@@ -41,12 +41,6 @@ macro_rules! kprintln {
 }
 
 pub mod arch {
-    /// wave15 GE *stub*: no boot words (the NVMe driver's `nonvme`).
-    pub mod bootopts {
-        pub fn say(_words: &[&[u8]]) -> bool {
-            false
-        }
-    }
     /// *stub* (wave15 GM) the CSPRNG: a fixed pattern on the host.
     pub mod random {
         pub fn fill(buf: &mut [u8]) {
@@ -641,6 +635,10 @@ pub mod arch {
         }
         pub fn words() -> &'static Words {
             &Words
+        }
+        /// wave15 GE *stub*: no boot words (the NVMe driver's `nonvme`).
+        pub fn say(_words: &[&[u8]]) -> bool {
+            false
         }
     }
     /// *stub*
