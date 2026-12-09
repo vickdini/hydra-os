@@ -19,7 +19,8 @@ for t in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-ranlib llvm-stri
     [ -n "$v" ] && ln -sf "/usr/bin/$t-15" "$R/usr/local/bin/$t"
 done
 step=${1:-build}
-TARGETS="src/external/dyld/dyld src/external/libsystem/libSystem.B.dylib"
+# (libobjc and libresolv: libSystem links their first-pass stubs; dyld loads the real ones)
+TARGETS="src/external/dyld/dyld src/external/libsystem/libSystem.B.dylib src/external/objc4/runtime/libobjc.A.dylib src/external/libresolv/libresolv.9.dylib"
 if [ $# -gt 0 ] && [ "$step" != build ] && [ "$step" != configure ]; then TARGETS="$*"; step=build; fi
 chroot "$R" /usr/bin/env -i HOME=/root PATH=/usr/local/bin:/usr/bin:/bin bash -euc "
   cd /src/darling && mkdir -p build-hydra && cd build-hydra

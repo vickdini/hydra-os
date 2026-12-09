@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w15_n"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group N's host unit tests (wave 15): the macOS personality's stage 2 layouts (src/personality/mac_layouts.rs): libpthread's registration and thread start, the kevent layouts, proc_info records, psynch/semwait helpers"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

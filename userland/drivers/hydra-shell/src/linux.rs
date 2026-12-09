@@ -133,6 +133,41 @@ pub fn freebsd(sh: &mut Shell, args: &[&str]) {
     foreground(sh, RUN_CHROOT, &words, false);
 }
 
+// wave15 GN begin: the macOS root (tools/personality/install-macos-root.sh)
+/// `macos PROGRAM [ARGS]`: a macOS program (Mach-O, run by Darling's dyld built for Hydra) in
+/// the macOS root, as `freebsd` does for FreeBSD's.
+pub fn macos(sh: &mut Shell, args: &[&str]) {
+    let root = if exists("/macos/usr/lib/dyld") {
+        "/macos"
+    } else if exists("/ubuntu/macos/usr/lib/dyld") {
+        "/ubuntu/macos"
+    } else {
+        color(LIGHT_RED);
+        println!("[!] macos: no macOS root (/macos or /ubuntu/macos); install it with tools/personality/install-macos-root.sh");
+        color(WHITE);
+        sh.status = 1;
+        return;
+    };
+    let Some(first) = args.first().copied() else {
+        println!("usage: macos <program> [args]");
+        sh.status = 2;
+        return;
+    };
+    let mut prog = alloc::string::String::from(first);
+    if !prog.contains('/') {
+        for d in ["/bin", "/usr/bin", "/usr/local/bin"] {
+            if exists(&alloc::format!("{}{}/{}", root, d, prog)) {
+                prog = alloc::format!("{}/{}", d, prog);
+                break;
+            }
+        }
+    }
+    let mut words: Vec<&str> = alloc::vec![root, prog.as_str()];
+    words.extend_from_slice(args.get(1..).unwrap_or(&[]));
+    foreground(sh, RUN_CHROOT, &words, false);
+}
+// wave15 GN end
+
 /// `linux status`.
 fn status() {
     let s: LinuxStats = match admin_rec(ADMIN_LINUX_STATUS, [0; 4], &[]) {

@@ -595,13 +595,36 @@ pub fn kevent(kqfd: u64, changes: u64, nchanges: u64, events: u64, nevents: u64,
         None
     };
 
-    // 1. The change list. Errors (and EV_RECEIPT) go to the event list while it has room.
-    let mut out: Vec<Kevent> = Vec::new();
-    if nchanges > 0 {
-        let raw = match copy_in(changes, nchanges * KEVENT_SIZE) {
+    // wave15 GN begin: the work is kevent_core's (macOS's kevent calls use it too)
+    let raw = if nchanges > 0 {
+        match copy_in(changes, nchanges * KEVENT_SIZE) {
             Ok(b) => b,
             Err(_) => return EFAULT,
-        };
+        }
+    } else {
+        Vec::new()
+    };
+    match kevent_core(&kq, &raw, nevents, deadline, scratch, false, &super::abi::FREEBSD_ERRNO) {
+        Ok(list) => write_events(events, &list),
+        Err(e) => e,
+    }
+}
+
+/// The kqueue of descriptor `fd` of the caller (`EBADF` if it is none).
+pub fn kqueue_of(fd: u64) -> Result<Arc<Kqueue>, i64> {
+    kqueue_at(fd)
+}
+
+/// `kevent`'s work on kqueue `kq`: applies the change list `raw` (FreeBSD records), then
+/// collects up to `nevents` events, waiting until `deadline` (boot-clock nanoseconds; `None`:
+/// no limit). Errors of changes become `EV_ERROR` events (their `data` in `errnos`' numbers)
+/// while there is room, else the call fails with the error. `errors_only`
+/// (macOS's `KEVENT_FLAG_ERROR_EVENTS`): only the change list's error events, no collection.
+pub fn kevent_core(kq: &Arc<Kqueue>, raw: &[u8], nevents: usize, deadline: Option<u64>, scratch: u64, errors_only: bool, errnos: &[u8; 134]) -> Result<Vec<Kevent>, i64> {
+    let kq = kq.clone();
+    // 1. The change list. Errors (and EV_RECEIPT) go to the event list while it has room.
+    let mut out: Vec<Kevent> = Vec::new();
+    if !raw.is_empty() {
         let (_, tgid) = crate::compat::linux::proc::current_ids();
         let (secs, nanos) = crate::arch::rtc::now();
         for chunk in raw.chunks_exact(KEVENT_SIZE) {
@@ -641,9 +664,9 @@ pub fn kevent(kqfd: u64, changes: u64, nchanges: u64, events: u64, nevents: u64,
                 }
                 Err(e) => {
                     if out.len() < nevents {
-                        out.push(error_event(&c, super::abi::bsd_errno(&super::abi::FREEBSD_ERRNO, (-e) as u64) as i64));
+                        out.push(error_event(&c, super::abi::bsd_errno(errnos, (-e) as u64) as i64));
                     } else {
-                        return e;
+                        return Err(e);
                     }
                 }
             }
@@ -652,8 +675,8 @@ pub fn kevent(kqfd: u64, changes: u64, nchanges: u64, events: u64, nevents: u64,
         // wave13 FC: new vnode knotes take their node's state now and get their notices
         refresh_vnodes(&kq);
     }
-    if !out.is_empty() || nevents == 0 {
-        return write_events(events, &out);
+    if !out.is_empty() || nevents == 0 || errors_only {
+        return Ok(out);
     }
 
     // 2. Wait for events, as epoll_wait does
@@ -679,16 +702,16 @@ pub fn kevent(kqfd: u64, changes: u64, nchanges: u64, events: u64, nevents: u64,
         waits.register();
         let ready = collect(&kq, nevents, scratch);
         if !ready.is_empty() {
-            return write_events(events, &ready);
+            return Ok(ready);
         }
         let now = crate::arch::pit::now_ns();
         if deadline.is_some_and(|d| now >= d) {
-            return 0;
+            return Ok(Vec::new());
         }
         // (wave13 FC: a signal delivery would only discard, such as a child's SIGCHLD
         // without a handler, does not end the wait: FreeBSD never makes it pending)
         if crate::compat::linux::proc::signal_pending() && crate::compat::linux::proc::deliverable_pending() {
-            return EINTR;
+            return Err(EINTR);
         }
         let (next, poll) = {
             let c = kq.core.lock();
@@ -703,6 +726,7 @@ pub fn kevent(kqfd: u64, changes: u64, nchanges: u64, events: u64, nevents: u64,
         waits.wait_ns(until);
     }
 }
+// wave15 GN end
 
 /// The kqueue's change queue and the wait queues of every descriptor it watches.
 fn wait_set(kq: &Arc<Kqueue>) -> WaitSet {

@@ -203,12 +203,7 @@ fn is_self(t: u64) -> bool {
     t as u32 == TASK_SELF
 }
 
-/// `bsdthread_register(threadstart, wqthread, flags, stack_addr_hint, targetconc_ptr,
-/// dispatchqueue_offset, ...)`: libpthread tells where its threads start; stage 1 keeps
-/// nothing (no `bsdthread_create` yet) and reports no optional features.
-pub fn bsdthread_register(_a: [u64; 6]) -> Result<i64, i64> {
-    Ok(0)
-}
+// (bsdthread_register: wave15 GN moved it to mac_thread, stage 2)
 
 /// A Mach trap.
 pub fn call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {

@@ -319,6 +319,8 @@ pub static COMMANDS: &[Command] = &[
     cmd("linux", &["linux64", "lx"], "linux [status|test|run <path> [args]|chroot <dir> <program> [args]|plasma [dir] [nologin]|trace on [name]|off|prof ...]", "The Linux layer: programs, diagnostics, the desktop", linux::linux),
     // wave12 FK: the FreeBSD root
     cmd("freebsd", &["fbsd"], "freebsd [program [args]]", "Run a FreeBSD program in the FreeBSD root (/freebsd or /ubuntu/freebsd; a bare name is looked up in its bin directories; none: /bin/sh)", linux::freebsd),
+    // wave15 GN: the macOS root
+    cmd("macos", &["mac"], "macos <program> [args]", "Run a macOS program in the macOS root (/macos or /ubuntu/macos; a bare name is looked up in its bin directories)", linux::macos),
     // Power and fault tests
     cmd("shutdown", &["poweroff"], "shutdown", "Power off", system::shutdown),
     cmd("reboot", &["restart"], "reboot", "Restart the computer", system::reboot),

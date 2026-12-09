@@ -1207,6 +1207,17 @@ pub mod personality {
         pub fn set_secure_exec(_tgid: u64, _secure: bool) {}
     }
     // wave15 GM end
+    // wave15 GN begin: the macOS thread start the scheduler takes (no macOS threads here)
+    #[path = "../../../../src/personality/mac_layouts.rs"]
+    pub mod mac_layouts;
+    /// *stub* no bsdthread_create pending on the host.
+    pub mod mac_thread {
+        pub fn take_start(_creator: u64, _child: u64) -> Option<(super::mac_layouts::ThreadStart, u64)> {
+            None
+        }
+        pub fn on_exec(_pid: u64) {}
+    }
+    // wave15 GN end
     use crate::task::TaskPersonality;
     /// *stub* A personality's system call table.
     pub struct Table;

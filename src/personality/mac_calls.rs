@@ -47,6 +47,10 @@ ids! {
     L_ENOSYS_QUIET = 1056, L_EINVAL_QUIET = 1057, L_SET_CTHREAD_SELF = 1058, L_PTRACE = 1059,
     L_GETTID = 1060, L_KILL = 1061, L_PTHREAD_KILL = 1062, L_ACCESS = 1063, L_TRUNCATE = 1064,
     L_ISSETUGID = 1065, // wave15 GM review: sticky secure exec
+    // wave15 GN: stage 2 step 1 (mac_thread, mac_kq, mac_proc)
+    L_BSDTHREAD_CREATE = 1066, L_BSDTHREAD_TERMINATE = 1067, L_WORKQ_OPEN = 1068,
+    L_WORKQ_KERNRETURN = 1069, L_BSDTHREAD_CTL = 1070, L_SEMWAIT = 1071, L_PSYNCH = 1072,
+    L_KQUEUE = 1073, L_KEVENT = 1074, L_PROC_INFO = 1075, L_ENOTSUP = 1076, L_EPERM_QUIET = 1077,
 }
 
 /// The macOS rows: (macOS BSD number, handler, entry flags).
@@ -136,7 +140,7 @@ pub const ROWS: [(u16, u16, u32); 82] = [
 ];
 
 /// The other rows (kept apart so [`ROWS`] stays one sorted list per area).
-pub const ROWS2: [(u16, u16, u32); 7] = [
+pub const ROWS2: [(u16, u16, u32); 25] = [
     (327, L_ISSETUGID, 0),
     (33, L_ACCESS, 0),
     (200, L_TRUNCATE, 0),
@@ -144,6 +148,34 @@ pub const ROWS2: [(u16, u16, u32); 7] = [
     (553, L_MKFIFOAT, 0),
     (554, L_MKNODAT, 0),
     (529, L_ZERO, 0), // os_fault_with_payload: a report, nothing to do
+    // wave15 GN begin: threads, workqueues, psynch, kqueue, proc_info
+    (301, L_PSYNCH, 0), // psynch_mutexwait
+    (302, L_PSYNCH, 0), // psynch_mutexdrop
+    (303, L_PSYNCH, 0), // psynch_cvbroad
+    (304, L_PSYNCH, 0), // psynch_cvsignal
+    (305, L_PSYNCH, 0), // psynch_cvwait
+    (312, L_PSYNCH, 0), // psynch_cvclrprepost
+    (334, L_SEMWAIT, 0),
+    (423, L_SEMWAIT, 0), // __semwait_signal_nocancel
+    (336, L_PROC_INFO, 0),
+    (360, L_BSDTHREAD_CREATE, 0),
+    (361, L_BSDTHREAD_TERMINATE, 0),
+    (362, L_KQUEUE, 0),
+    (363, L_KEVENT, 0),
+    (369, L_KEVENT, 0), // kevent64
+    (374, L_KEVENT, 0), // kevent_qos
+    (375, L_ENOTSUP, 0), // kevent_id: workloops (mach-server)
+    (367, L_WORKQ_OPEN, 0),
+    (368, L_WORKQ_KERNRETURN, 0),
+    // (478 bsdthread_ctl: see ROWS3)
+    // wave15 GN end
+];
+
+/// wave15 GN: more rows (kept apart from [`ROWS2`]'s count).
+pub const ROWS3: [(u16, u16, u32); 3] = [
+    (478, L_BSDTHREAD_CTL, 0),
+    (483, L_EPERM_QUIET, 0), // csrctl: System Integrity Protection "on" (dyld: no internal-only overrides)
+    (427, L_ENOTSUP, 0),     // fsgetpath: no path from a file id yet
 ];
 
 /// The thread whose current call's result goes back as it is, without the carry flag
@@ -184,6 +216,12 @@ fn ok(r: Result<i64, i64>) -> Ret {
 fn lx_frame(f: &mut SyscallFrame, nr: u64) -> i64 {
     f.rax = nr;
     crate::compat::linux::dispatch_linux_syscall(f)
+}
+
+/// wave15 GN: the BSD number of the call being handled (also through `syscall(0, nr, ...)`;
+/// read before the handler sleeps, under the kernel lock).
+fn bsd_nr() -> u64 {
+    crate::task::CURRENT_SYSCALL.load(core::sync::atomic::Ordering::Relaxed) & 0xFFFF
 }
 
 /// A kernel-local macOS call.
@@ -241,6 +279,10 @@ pub fn call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
             f.rdx = 1;
             f.rflags &= !1;
             let r = lx_frame(f, if id == L_FORK { 57 } else { 58 });
+            if r > 0 {
+                // wave15 GN: the child keeps libpthread's registration
+                super::mac_thread::on_fork(crate::compat::linux::proc::current_ids().1, r as u64);
+            }
             Ret { r, r2: Some(0) }
         }
         L_PIPE => ok({
@@ -272,7 +314,21 @@ pub fn call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
             put(a[1], &(lx(108, [0; 6]) as u32).to_le_bytes())?;
             Ok(0)
         })()),
-        L_BSDTHREAD_REGISTER => ok(super::mach_traps::bsdthread_register(a)),
+        L_BSDTHREAD_REGISTER => ok(super::mac_thread::bsdthread_register(a)), // wave15 GN
+        // wave15 GN begin: stage 2 step 1
+        L_BSDTHREAD_CREATE => ok(super::mac_thread::bsdthread_create(f, a)),
+        L_BSDTHREAD_TERMINATE => Ret::of(super::mac_thread::bsdthread_terminate(a)),
+        L_WORKQ_OPEN => Ret::of(super::mac_thread::workq_open()),
+        L_WORKQ_KERNRETURN => Ret::of(super::mac_thread::workq_kernreturn(a[0])),
+        L_BSDTHREAD_CTL => Ret::of(super::mac_thread::bsdthread_ctl(a[0])),
+        L_SEMWAIT => Ret::of(super::mac_thread::semwait_signal(a)),
+        L_PSYNCH => super::mac_thread::psynch(f, bsd_nr(), a),
+        L_KQUEUE => Ret::of(super::mac_kq::kqueue()),
+        L_KEVENT => Ret::of(super::mac_kq::kevent(f, bsd_nr(), a)),
+        L_PROC_INFO => Ret::of(super::mac_proc::proc_info(a)),
+        L_ENOTSUP => Ret::of(ENOTSUP),
+        L_EPERM_QUIET => Ret::of(-1), // EPERM
+        // wave15 GN end
         L_SET_CTHREAD_SELF => {
             // machdep 3: the thread's %gs base (TLS); XNU answers with the selector it uses
             let r = lx(158, [0x1001, a[0], 0, 0, 0, 0]); // arch_prctl(ARCH_SET_GS)
