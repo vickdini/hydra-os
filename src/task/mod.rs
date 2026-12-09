@@ -27,6 +27,9 @@
 pub mod elf;
 /// Demand-paged Linux `execve` process image builder.
 pub mod exec;
+// wave15 GM begin: the Mach-O loader (macOS programs)
+pub mod macho_exec;
+// wave15 GM end
 /// Preemptive round-robin task scheduler.
 pub mod scheduler;
 /// Task Control Block (TCB), register state, and task metadata definitions.

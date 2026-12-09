@@ -1,0 +1,13 @@
+[package]
+name = "hydra_hosttests_w15_u"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group U's host unit tests (wave 15): usb-driver's root port decisions (ports.rs: warm resets, lost devices, the settle wait, USB 3 ports) and the restart's reset order (arch/acpi_s5.rs)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false

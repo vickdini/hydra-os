@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w15_m"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group M's host unit tests (wave 15): the macOS personality's pure files: the Mach-O parser (src/personality/macho.rs), the call classes, results and layouts (mac_abi.rs), the call names (mac_names.rs)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

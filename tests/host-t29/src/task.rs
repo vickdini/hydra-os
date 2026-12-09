@@ -7,6 +7,15 @@ pub static CURRENT_TID: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 pub mod elf;
 #[path = "../../../src/task/exec.rs"]
 pub mod exec;
+/// wave15 GM: *stub* the Mach-O loader (never reached here: this crate's `choose` refuses
+/// Mach-O files).
+pub mod macho_exec {
+    use super::elf::ElfError;
+    use super::exec::{ElfSource, ExecCreds, LinuxExecImage};
+    pub fn load_macho_exec(_exe: ElfSource, _path: &str, _argv: &[&str], _envp: &[&str], _creds: ExecCreds, _read: &dyn Fn(&str) -> Option<ElfSource>) -> Result<LinuxExecImage, ElfError> {
+        Err(ElfError::UnsupportedType)
+    }
+}
 
 pub mod scheduler {
     pub const DEFAULT_STACK_SIZE: usize = 65536;

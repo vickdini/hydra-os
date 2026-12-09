@@ -49,8 +49,10 @@ static void __attribute__((noreturn)) die(int code)
     for (;;) sys3(BSD(SYS_exit), code, 0, 0);
 }
 
-void start(void) __asm__("start");
-void __attribute__((noreturn)) start(void)
+/* The entry: the kernel starts the thread with rsp at argc, 16-byte aligned (XNU's
+ * LC_UNIXTHREAD layout); a C function expects rsp = 8 mod 16, as after a call. */
+__asm__(".globl start\nstart:\n\tmov %rsp, %rdi\n\tand $-16, %rsp\n\tcall _cstart\n\thlt\n");
+void __attribute__((noreturn, used)) cstart(void)
 {
     const char msg[] = "rawmac: write ok\n";
     struct res r = sys3(BSD(SYS_write), 1, (long)msg, sizeof msg - 1);

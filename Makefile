@@ -4,6 +4,12 @@ DIST_DIR := dist/x86_64
 IMG := $(DIST_DIR)/hydra.img
 STORAGE_IMG := $(DIST_DIR)/storage.img
 ISO := $(DIST_DIR)/kernel.iso
+# wave15 GB begin: the boot image's size (MiB): what goes on it (kernel, README, esp/bin) plus
+# 1/16 for the file system plus BOOTIMG_HEADROOM_MB, and never under BOOTIMG_MIN_MB. 40 MiB
+# fixed was full at 31 MB of esp/bin (wave 15). Override: make build BOOTIMG_MIN_MB=256
+BOOTIMG_MIN_MB ?= 128
+BOOTIMG_HEADROOM_MB ?= 32
+# wave15 GB end
 
 .PHONY: all build clean rootfs-media userland
 
@@ -47,13 +53,28 @@ build: $(EFI_BIN) $(LOGIND) $(SOCKACT) $(ACCHECK) $(SYSUSER)
 		dd if=/dev/zero of=$(STORAGE_IMG) bs=1M count=32; \
 	fi
 	cp $(EFI_BIN) $(DIST_DIR)/bootx64.efi
-	# Create FAT EFI disk image (40MB: 32MB had only ~60KB left with esp/bin; El Torito boot image size)
-	dd if=/dev/zero of=$(IMG) bs=1M count=40
-	mkfs.vfat $(IMG)
+	# wave15 GB begin: the FAT EFI boot image (the ISO's El Torito image), sized from its
+	# contents (see BOOTIMG_MIN_MB). El Torito's 16-bit load size cannot name an image over
+	# 32 MiB: xorriso writes 0 there (as for the 40 MiB image before), and UEFI firmware (OVMF)
+	# then reads the image up to the end of the CD; the FAT inside says its own size. (The ISO
+	# has no GPT: -isohybrid-gpt-basdat does nothing without an isohybrid MBR.)
+	@[ -f esp/readme.txt ] || { echo "ERROR: esp/readme.txt is missing (copy it from another tree's esp/)"; exit 1; }
+	@need=$$(du -cm --apparent-size $(DIST_DIR)/bootx64.efi esp/readme.txt esp/bin | tail -1 | cut -f1); \
+	mb=$$((need + need / 16 + $(BOOTIMG_HEADROOM_MB))); \
+	[ $$mb -ge $(BOOTIMG_MIN_MB) ] || mb=$(BOOTIMG_MIN_MB); \
+	echo "boot image: $$mb MiB for $$need MiB of files"; \
+	rm -f $(IMG); \
+	dd if=/dev/zero of=$(IMG) bs=1M count=$$mb status=none && mkfs.vfat $(IMG) >/dev/null
 	mmd -i $(IMG) ::/EFI ::/EFI/BOOT ::/bin ::/apps
-	mcopy -i $(IMG) $(DIST_DIR)/bootx64.efi ::/EFI/BOOT/BOOTX64.EFI
-	mcopy -i $(IMG) esp/readme.txt ::/README.TXT
-	mcopy -i $(IMG) esp/bin/* ::/bin/
+	@full() { echo "ERROR: the boot image $(IMG) is full ($$1)."; \
+		echo "  Make it bigger: make build BOOTIMG_HEADROOM_MB=64 (or BOOTIMG_MIN_MB=256), or move"; \
+		echo "  test programs out of esp/bin. See BOOTIMG_MIN_MB in the Makefile."; exit 1; }; \
+	mcopy -i $(IMG) $(DIST_DIR)/bootx64.efi ::/EFI/BOOT/BOOTX64.EFI || full "the kernel"; \
+	mcopy -i $(IMG) esp/readme.txt ::/README.TXT || full "README.TXT"; \
+	mcopy -i $(IMG) esp/bin/* ::/bin/ || full "esp/bin"; \
+	free=$$(mdir -i $(IMG) :: | sed -n 's/^ *\([0-9 ]*\) bytes free.*/\1/p' | tr -d ' '); \
+	echo "boot image: $$(( $${free:-0} >> 20 )) MiB free"
+	# wave15 GB end
 	# Create bootable UEFI ISO with El Torito EFI boot catalog
 	rm -rf $(DIST_DIR)/iso_root
 	mkdir -p $(DIST_DIR)/iso_root/EFI/BOOT $(DIST_DIR)/iso_root/bin $(DIST_DIR)/iso_root/apps

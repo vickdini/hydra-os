@@ -929,6 +929,12 @@ pub mod linux_stubs {
     /// *stub*
     pub mod ptrace {
         pub use crate::fake::seccomp_stop;
+        /// *stub* (wave15 GM) No tracers on the host.
+        pub fn is_traced(_tid: u64) -> bool {
+            false
+        }
+        /// *stub* (wave15 GM)
+        pub fn sigreturn_exit<F>(_frame: &mut F, _fpu: *mut crate::arch::idt::FpuState) {}
     }
 
     /// *stub* Namespaces.

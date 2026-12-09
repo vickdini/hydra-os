@@ -378,6 +378,14 @@ pub mod console {
     }
 }
 
+// wave15 GU begin: lx::desktop reveals the console when lx-ipc does not come back
+pub mod video {
+    pub mod splash {
+        pub fn fatal_reveal() {}
+    }
+}
+// wave15 GU end
+
 pub mod admin {
     pub mod linux {
         pub fn plasma(_root: &str, _nologin: bool) {
