@@ -142,7 +142,8 @@ pub fn bsdthread_create(f: &SyscallFrame, a: [u64; 6]) -> Result<i64, i64> {
 }
 
 /// `bsdthread_terminate(stackaddr, size, kthport, sem)`: frees the thread's stack (when it
-/// is given; libpthread passes its own allocation) and ends the thread.
+/// is given; libpthread passes its own allocation), signals `sem` (a Mach semaphore of the
+/// process, for a custom stack's owner), and ends the thread.
 pub fn bsdthread_terminate(a: [u64; 6]) -> i64 {
     let (addr, size) = (a[0], a[1]);
     if addr != 0 && size != 0 {
@@ -151,6 +152,10 @@ pub fn bsdthread_terminate(a: [u64; 6]) -> i64 {
                 linux_call(11, [p, n, 0, 0, 0, 0]);
             }
         }
+    }
+    // (after the stack is gone, as XNU: its owner may reuse it)
+    if a[3] as u32 != 0 {
+        sem_signal(a[3] as u32, false);
     }
     linux_call(60, [0; 6])
 }
