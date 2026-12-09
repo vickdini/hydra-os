@@ -40,8 +40,26 @@ data=(
     $PYLIB /etc/fonts /var/cache/fontconfig /usr/share/X11/xkb /usr/share/zoneinfo
     /usr/share/polkit-1 /etc/polkit-1 /usr/lib/locale/C.utf8 /usr/share/locale/en
     $ML/gconv/gconv-modules.cache /usr/share/glvnd /usr/share/drirc.d /etc/xdg
+    /usr/share/mime/mime.cache /usr/share/mime/globs2 /usr/share/mime/magic /usr/share/mime/aliases /usr/share/mime/subclasses
     $(for f in sans-serif sans-serif:bold monospace; do fc-match -f '%{file}\n' "$f"; done 2>/dev/null | xargs -r -n1 dirname | sort -u)
 )
+
+# The icons the installer shows (QIcon.fromTheme: the disk page's drive icons, its refresh
+# button; the Breeze style's arrows and clear buttons), each theme's index and caches. They
+# are read, not mapped, so the measurement of 2026-12-09 missed them: after the pull the
+# installer spun on the disk page with drive-harddisk.svg open (wave15 GR)
+for t in /usr/share/icons/breeze /usr/share/icons/breeze-dark /usr/share/icons/hicolor /usr/share/icons/default; do
+    [ -d "$t" ] || continue
+    for f in "$t"/index.theme "$t"/icon-theme.cache "$t"/*.rcc; do [ -e "$f" ] && echo "$f"; done
+    find "$t" \( -name 'drive-*' -o -name 'media-*' -o -name 'view-refresh*' -o -name 'edit-clear*' \
+        -o -name 'go-next*' -o -name 'go-previous*' -o -name 'go-up*' -o -name 'go-down*' -o -name 'dialog-*' \
+        -o -name 'window-close*' -o -name 'emblem-*' -o -name 'arrow-*' -o -name 'help-*' \
+        -o -name 'system-*' -o -name 'computer*' -o -name 'edit-find*' -o -name 'process-*' \) 2>/dev/null |
+    while IFS= read -r f; do
+        echo "$f"
+        r=$(readlink -f "$f") && [ "$r" != "$f" ] && echo "$r"
+    done
+done
 
 elfs=()
 for p in "${progs[@]}"; do
