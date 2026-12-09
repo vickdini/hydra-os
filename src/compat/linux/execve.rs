@@ -310,10 +310,12 @@ fn load(lv: Level, abs_path: String, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], via_s
         crate::kprintln!("[exec] {}: a seccomp filter is installed: refused, ENOEXEC", abs_path);
         return Err(ENOEXEC);
     }
-    if crate::task::elf::ElfBinary::parse(data).is_err() {
+    // wave15 GM: (a Mach-O program is checked by its own loader below)
+    let macos = pers == crate::task::TaskPersonality::MacOs;
+    if !macos && crate::task::elf::ElfBinary::parse(data).is_err() {
         return Err(ENOEXEC);
     }
-    if !crate::task::exec::is_vm_loadable(data) {
+    if !macos && !crate::task::exec::is_vm_loadable(data) {
         return Err(ENOEXEC);
     }
 
@@ -351,21 +353,21 @@ fn load(lv: Level, abs_path: String, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], via_s
     let envp_s: Vec<String> = envp.iter().map(|e| lossy(e)).collect();
     let argv_r: Vec<&str> = argv_s.iter().map(|s| s.as_str()).collect();
     let envp_r: Vec<&str> = envp_s.iter().map(|s| s.as_str()).collect();
-    let image = match crate::task::exec::load_linux_exec(
-        lv.source,
-        pers,
-        &abs_path,
-        &argv_r,
-        &envp_r,
-        crate::task::exec::ExecCreds {
-            uid: c.uid,
-            gid: c.gid,
-            euid: if via_script { c.euid } else { lv.set_uid.unwrap_or(c.euid) },
-            egid: if via_script { c.egid } else { lv.set_gid.unwrap_or(c.egid) },
-            secure: (lv.caps_secure || lv.file_caps.is_some_and(|(p, _)| p != 0)) && c.euid != 0,
-        },
-        &read_in_root,
-    ) {
+    let creds = crate::task::exec::ExecCreds {
+        uid: c.uid,
+        gid: c.gid,
+        euid: if via_script { c.euid } else { lv.set_uid.unwrap_or(c.euid) },
+        egid: if via_script { c.egid } else { lv.set_gid.unwrap_or(c.egid) },
+        secure: (lv.caps_secure || lv.file_caps.is_some_and(|(p, _)| p != 0)) && c.euid != 0,
+    };
+    // wave15 GM begin: a Mach-O program: the kernel's Mach-O loader
+    let loaded = if macos {
+        crate::task::macho_exec::load_macho_exec(lv.source, &abs_path, &argv_r, &envp_r, creds, &read_in_root)
+    } else {
+        crate::task::exec::load_linux_exec(lv.source, pers, &abs_path, &argv_r, &envp_r, creds, &read_in_root)
+    };
+    // wave15 GM end
+    let image = match loaded {
         Ok(img) => img,
         Err(crate::task::elf::ElfError::InterpreterNotFound) => return Err(if interp_refused.get() { EACCES } else { ENOENT }),
         Err(crate::task::elf::ElfError::AllocationFailed) => return Err(ENOMEM),

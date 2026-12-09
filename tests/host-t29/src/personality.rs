@@ -38,6 +38,8 @@ pub type FrameFn = fn(
 pub fn frame_builder() -> Option<FrameFn> {
     None
 }
+/// *stub* (wave15 GM) Host tasks are Linux tasks: their frames leave by the normal path.
+pub fn leave_signal_frame(_: &crate::compat::linux::proc::UserRegs, _: &crate::arch::idt::FpuState, _: u16) {}
 /// *mirror* of the kernel's choice (FreeBSD binaries run as FreeBSD; macOS not served).
 pub fn choose(head: &[u8], _path: &str) -> Result<TaskPersonality, i64> {
     match abi::classify(head) {
@@ -57,6 +59,11 @@ pub fn interp_agrees(pers: TaskPersonality, interp_head: &[u8], _interp: &str) -
         TaskPersonality::FreeBsd => k == abi::Kind::FreeBsd,
         _ => k == abi::Kind::Linux,
     }
+}
+
+/// *stub* (wave15 GN) The macOS thread tables: nothing kept here.
+pub mod mac_thread {
+    pub fn on_exit(_pid: u64) {}
 }
 
 /// *stub* (wave12 GFN) The kqueue hooks of `fd.rs` and `proc.rs`: no kqueues here.

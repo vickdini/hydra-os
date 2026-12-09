@@ -186,6 +186,14 @@ pub const TORAM_MODE_FULL: u64 = 1;
 /// Mode: the installer's files and all metadata in RAM, the rest on the stick.
 pub const TORAM_MODE_INSTALL: u64 = 2;
 // wave15 GR end
+// wave15 GD begin: an ATA command of the kernel's (SMART, IDENTIFY: `MSG_BLOCK_ATA`) for
+// a disk on the driver this server uses goes through this server too (the same window)
+/// The kernel's ATA command: `args[0]` the bytes it can take (at most 64 KiB), `args[3]`
+/// the driver's endpoint << 32 | the unit << 1. The window holds `MSG_BLOCK_ATA`'s layout
+/// (register set at 0, the registers left at 16, data at 4096); the reply's `args[0]` is
+/// the driver's status, `args[1]` the bytes read. `ENXIO`: not this server's driver.
+pub const FS_RAW_ATA: u32 = 0x3125;
+// wave15 GD end
 /// Bit position of the mount index in an [`FS_RESOLVE_MNT`] reply.
 pub const MNT_SHIFT: u32 = 48;
 

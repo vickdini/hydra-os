@@ -708,6 +708,10 @@ pub mod personality {
     pub fn on_close(_fd: usize, _id: usize) {}
     }
     /// *stub* wave13 GFX: jails (none on the host).
+    /// *stub* (wave15 GN) The macOS thread tables: nothing kept here.
+    pub mod mac_thread {
+        pub fn on_exit(_pid: u64) {}
+    }
     pub mod fbsd_jail {
         pub fn sees(_caller: u64, _pid: u64) -> bool {
             true
@@ -722,6 +726,8 @@ pub mod personality {
     pub fn frame_builder() -> Option<FrameFn> {
         None
     }
+    /// *stub* (wave15 GM) Host tasks are Linux tasks: their frames leave by the normal path.
+    pub fn leave_signal_frame(_: &crate::compat::linux::proc_real::UserRegs, _: &crate::arch::idt::FpuState, _: u16) {}
     /// *mirror* of the kernel's check (without its log line).
     pub fn interp_agrees(pers: crate::task::TaskPersonality, interp_head: &[u8], _interp: &str) -> bool {
         let k = abi::classify(interp_head);

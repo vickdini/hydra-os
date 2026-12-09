@@ -41,6 +41,14 @@ macro_rules! kprintln {
 }
 
 pub mod arch {
+    /// *stub* (wave15 GM) the CSPRNG: a fixed pattern on the host.
+    pub mod random {
+        pub fn fill(buf: &mut [u8]) {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+            }
+        }
+    }
     /// *stub* The timer: the fake clock.
     pub mod pit {
         use core::sync::atomic::Ordering;
@@ -766,6 +774,10 @@ pub mod compat {
             pub fn parent_of(pid: u64) -> u64 {
                 *crate::fake::PARENTS.lock().unwrap().get(&pid).unwrap_or(&1)
             }
+            /// wave15 GM: *stub* (thread, process) of the caller.
+            pub fn current_ids() -> (u64, u64) {
+                (1, 1)
+            }
             /// wave11 GR: the threads the test put in `fake::SIGNALLED`.
             pub fn signal_pending_for(tid: u64, _pid: u64) -> bool {
                 crate::fake::SIGNALLED.lock().unwrap().contains(&tid)
@@ -1214,6 +1226,34 @@ pub mod net {
 pub mod personality {
     #[path = "../../../../src/personality/abi.rs"]
     pub mod abi;
+    // wave15 GM begin: the Mach-O loader's pure parts (src/task/macho_exec.rs is compiled here)
+    #[path = "../../../../src/personality/macho.rs"]
+    pub mod macho;
+    #[path = "../../../../src/personality/mac_abi.rs"]
+    pub mod mac_abi;
+    /// *mirror* the thread port name.
+    pub mod mach_traps {
+        pub fn thread_port(tid: u64) -> u32 {
+            (((tid & 0xFF_FFFF) as u32) << 8) | 0x07
+        }
+    }
+    /// *stub* (review fixes) the secure-exec record.
+    pub mod macos {
+        pub fn set_secure_exec(_tgid: u64, _secure: bool) {}
+    }
+    // wave15 GM end
+    // wave15 GN begin: the macOS thread start the scheduler takes (no macOS threads here)
+    #[path = "../../../../src/personality/mac_layouts.rs"]
+    pub mod mac_layouts;
+    /// *stub* no bsdthread_create pending on the host.
+    pub mod mac_thread {
+        pub fn take_start(_creator: u64, _child: u64) -> Option<(super::mac_layouts::ThreadStart, u64)> {
+            None
+        }
+        pub fn on_exec(_pid: u64) {}
+        pub fn on_fork(_parent: u64, _child: u64) {}
+    }
+    // wave15 GN end
     use crate::task::TaskPersonality;
     /// *stub* A personality's system call table.
     pub struct Table;

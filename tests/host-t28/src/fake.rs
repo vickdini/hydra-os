@@ -67,6 +67,8 @@ thread_local! {
     pub static CPU_TIMES: Cell<(u64, u64, u64, u64)> = const { Cell::new((0, 0, 0, 0)) };
     /// Effective capabilities of the current task (`None`: no task).
     pub static CAPS: Cell<Option<u64>> = const { Cell::new(Some(0)) };
+    /// wave15 GD: the current task's capabilities hold only inside a user namespace.
+    pub static IN_USERNS: Cell<bool> = const { Cell::new(false) };
     /// Personality and priority of the current task (seen through the scheduler).
     pub static TASK_SCHED: Cell<(crate::task::TaskPersonality, crate::task::TaskPriority)> =
         const { Cell::new((crate::task::TaskPersonality::Linux, crate::task::TaskPriority::Normal)) };
@@ -113,7 +115,7 @@ pub fn clear_on_wait() {
 pub fn with_current_task_mut<R>(f: impl FnOnce(&mut Task) -> R) -> Option<R> {
     let caps = CAPS.get()?;
     let (personality, priority) = TASK_SCHED.get();
-    let mut t = Task { caps: Caps { effective: caps }, id: TaskId(IDS.get().0), personality, priority };
+    let mut t = Task { caps: Caps { effective: caps, in_userns: IN_USERNS.get() }, id: TaskId(IDS.get().0), personality, priority };
     let r = f(&mut t);
     CAPS.set(Some(t.caps.effective));
     TASK_SCHED.set((t.personality, t.priority));
@@ -122,6 +124,7 @@ pub fn with_current_task_mut<R>(f: impl FnOnce(&mut Task) -> R) -> Option<R> {
 
 pub struct Caps {
     pub effective: u64,
+    pub in_userns: bool, // wave15 GD
 }
 
 /// The parts of the kernel's `Task` the code under test reads.
@@ -608,6 +611,15 @@ pub mod blockdev {
     }
     pub fn disks() -> Vec<Disk> {
         DISKS.with_borrow(|d| d.iter().map(|d| d.disk.clone()).collect())
+    }
+    /// wave15 GD: *stub* no ATA disks on the host (the pass-through's tests are in host-w15-d)
+    #[allow(clippy::type_complexity)]
+    pub fn ata_command(
+        _idx: usize,
+        _tf: &crate::fs::atacmd::TaskFile,
+        _data: &mut [u8],
+    ) -> Result<(crate::fs::atacmd::TaskOut, usize), (i64, Option<crate::fs::atacmd::TaskOut>)> {
+        Err((-95, None))
     }
     pub fn disk(idx: usize) -> Option<Disk> {
         DISKS.with_borrow(|d| d.get(idx).map(|d| d.disk.clone()))

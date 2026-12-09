@@ -297,6 +297,10 @@ pub mod linux_host {
         pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             crate::fake::opt("chardev::dispatch", num)
         }
+        /// wave15 GD: the kernel's `dev_t` encoding (hwinfo.rs's USB nodes)
+        pub const fn makedev(major: u64, minor: u64) -> u64 {
+            ((major & 0xFFF) << 8) | (minor & 0xFF) | ((minor & !0xFF) << 12)
+        }
         use alloc::string::String;
         use alloc::sync::Arc;
 

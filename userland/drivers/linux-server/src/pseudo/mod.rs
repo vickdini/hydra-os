@@ -232,7 +232,7 @@ fn make(file: File, tail: &[u8]) -> Result<Vec<u8>, i64> {
         }
         File::CpuRange => {
             let mut s = LxSysInfo::default();
-            hydra_rt::sys::lx_obj(LX_INFO_SYS, &mut s as *mut LxSysInfo as u64, 0, 0)?;
+            hydra_rt::sys::lx_obj(LX_INFO_SYS, &mut s as *mut LxSysInfo as u64, 0, core::mem::size_of::<LxSysInfo>() as u64)?; // wave15 GD: our size
             sys::cpu_range(s.ncpu.max(1))
         }
     })

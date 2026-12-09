@@ -154,17 +154,169 @@ pub fn meminfo(s: &LxSysInfo) -> Vec<u8> {
     text.into_bytes()
 }
 
-/// `/proc/cpuinfo` for `n` CPUs.
+// wave15 GD begin: a complete /proc/cpuinfo (diagnostics stick D1: inxi, lshw, hwinfo)
+/// `/proc/cpuinfo` for `n` CPUs, from this CPU's CPUID (all CPUs of a machine are alike).
+#[allow(dead_code)] // (the host tests)
 pub fn cpuinfo(n: u64) -> Vec<u8> {
+    cpuinfo_full(n, 0, 0, &host_cpuid)
+}
+
+/// CPUID `leaf`/`sub` on this CPU (ring 3 may run it).
+pub fn host_cpuid(leaf: u32, sub: u32) -> [u32; 4] {
+    // SAFETY: CPUID exists on every x86_64 CPU (older compilers want the block)
+    #[allow(unused_unsafe)]
+    let r = unsafe { core::arch::x86_64::__cpuid_count(leaf, sub) };
+    [r.eax, r.ebx, r.ecx, r.edx]
+}
+
+/// Linux's names of the CPUID feature bits, in its flag order: (leaf, sub-leaf, register
+/// (0 eax .. 3 edx), names by bit).
+const FLAG_WORDS: &[(u32, u32, usize, &[(u32, &str)])] = &[
+    (1, 0, 3, &[(0, "fpu"), (1, "vme"), (2, "de"), (3, "pse"), (4, "tsc"), (5, "msr"), (6, "pae"), (7, "mce"), (8, "cx8"), (9, "apic"), (11, "sep"), (12, "mtrr"), (13, "pge"), (14, "mca"), (15, "cmov"), (16, "pat"), (17, "pse36"), (18, "pn"), (19, "clflush"), (21, "dts"), (22, "acpi"), (23, "mmx"), (24, "fxsr"), (25, "sse"), (26, "sse2"), (27, "ss"), (28, "ht"), (29, "tm"), (30, "ia64"), (31, "pbe")]),
+    (0x8000_0001, 0, 3, &[(11, "syscall"), (19, "mp"), (20, "nx"), (22, "mmxext"), (25, "fxsr_opt"), (26, "pdpe1gb"), (27, "rdtscp"), (29, "lm"), (30, "3dnowext"), (31, "3dnow")]),
+    (1, 0, 2, &[(0, "pni"), (1, "pclmulqdq"), (2, "dtes64"), (3, "monitor"), (4, "ds_cpl"), (5, "vmx"), (6, "smx"), (7, "est"), (8, "tm2"), (9, "ssse3"), (10, "cid"), (11, "sdbg"), (12, "fma"), (13, "cx16"), (14, "xtpr"), (15, "pdcm"), (17, "pcid"), (18, "dca"), (19, "sse4_1"), (20, "sse4_2"), (21, "x2apic"), (22, "movbe"), (23, "popcnt"), (24, "tsc_deadline_timer"), (25, "aes"), (26, "xsave"), (28, "avx"), (29, "f16c"), (30, "rdrand"), (31, "hypervisor")]),
+    (0x8000_0001, 0, 2, &[(0, "lahf_lm"), (1, "cmp_legacy"), (2, "svm"), (3, "extapic"), (4, "cr8_legacy"), (5, "abm"), (6, "sse4a"), (7, "misalignsse"), (8, "3dnowprefetch"), (9, "osvw"), (10, "ibs"), (11, "xop"), (12, "skinit"), (13, "wdt"), (15, "lwp"), (16, "fma4"), (17, "tce"), (19, "nodeid_msr"), (21, "tbm"), (22, "topoext"), (23, "perfctr_core"), (24, "perfctr_nb"), (26, "bpext"), (27, "ptsc"), (28, "perfctr_llc"), (29, "mwaitx")]),
+    (7, 0, 1, &[(0, "fsgsbase"), (1, "tsc_adjust"), (2, "sgx"), (3, "bmi1"), (4, "hle"), (5, "avx2"), (7, "smep"), (8, "bmi2"), (9, "erms"), (10, "invpcid"), (11, "rtm"), (12, "cqm"), (14, "mpx"), (15, "rdt_a"), (16, "avx512f"), (17, "avx512dq"), (18, "rdseed"), (19, "adx"), (20, "smap"), (21, "avx512ifma"), (23, "clflushopt"), (24, "clwb"), (25, "intel_pt"), (26, "avx512pf"), (27, "avx512er"), (28, "avx512cd"), (29, "sha_ni"), (30, "avx512bw"), (31, "avx512vl")]),
+    (0xD, 1, 0, &[(0, "xsaveopt"), (1, "xsavec"), (2, "xgetbv1"), (3, "xsaves")]),
+    (7, 0, 2, &[(1, "avx512vbmi"), (2, "umip"), (3, "pku"), (4, "ospke"), (5, "waitpkg"), (6, "avx512_vbmi2"), (8, "gfni"), (9, "vaes"), (10, "vpclmulqdq"), (11, "avx512_vnni"), (12, "avx512_bitalg"), (14, "avx512_vpopcntdq"), (16, "la57"), (22, "rdpid"), (25, "cldemote"), (27, "movdiri"), (28, "movdir64b")]),
+    (7, 0, 3, &[(2, "avx512_4vnniw"), (3, "avx512_4fmaps"), (4, "fsrm"), (8, "avx512_vp2intersect"), (10, "md_clear"), (14, "serialize"), (16, "tsxldtrk"), (18, "pconfig"), (20, "ibt"), (22, "amx_bf16"), (23, "avx512_fp16"), (24, "amx_tile"), (25, "amx_int8"), (28, "flush_l1d"), (29, "arch_capabilities")]),
+];
+
+/// The flags line's names for the CPUID answers `cpuid` gives (leaves above the highest
+/// basic or extended leaf count as zero).
+pub fn cpu_flags(cpuid: &dyn Fn(u32, u32) -> [u32; 4]) -> Vec<&'static str> {
+    let max = cpuid(0, 0)[0];
+    let max_ext = cpuid(0x8000_0000, 0)[0];
+    let q = |leaf: u32, sub: u32| -> [u32; 4] {
+        let ok = if leaf >= 0x8000_0000 { leaf <= max_ext && max_ext >= 0x8000_0000 } else { leaf <= max };
+        if ok { cpuid(leaf, sub) } else { [0; 4] }
+    };
+    let mut out = Vec::new();
+    for &(leaf, sub, reg, names) in FLAG_WORDS {
+        let v = q(leaf, sub)[reg];
+        for &(bit, name) in names {
+            if v & (1 << bit) != 0 {
+                out.push(name);
+            }
+            // (Linux's synthetic flags in the right places)
+            if leaf == 1 && reg == 3 && bit == 31 {
+                if q(0x8000_0007, 0)[3] & (1 << 8) != 0 {
+                    out.push("constant_tsc");
+                }
+                if q(0xA, 0)[0] & 0xFF != 0 {
+                    out.push("arch_perfmon");
+                }
+                if q(0xB, 0)[1] != 0 {
+                    out.push("xtopology");
+                }
+                if q(0x8000_0007, 0)[3] & (1 << 8) != 0 {
+                    out.push("nonstop_tsc");
+                }
+                out.push("cpuid");
+            }
+        }
+    }
+    out
+}
+
+/// `/proc/cpuinfo` for `n` CPUs: `tsc_khz` the time stamp counter's rate (0: from the
+/// brand string or CPUID leaf 0x16), `ucode` the microcode revision, `cpuid` the CPUID
+/// instruction (the host tests give a fake one).
+pub fn cpuinfo_full(n: u64, tsc_khz: u64, ucode: u64, cpuid: &dyn Fn(u32, u32) -> [u32; 4]) -> Vec<u8> {
+    let l0 = cpuid(0, 0);
+    let max = l0[0];
+    let max_ext = cpuid(0x8000_0000, 0)[0];
+    let q = |leaf: u32, sub: u32| -> [u32; 4] {
+        let ok = if leaf >= 0x8000_0000 { leaf <= max_ext && max_ext >= 0x8000_0000 } else { leaf <= max };
+        if ok { cpuid(leaf, sub) } else { [0; 4] }
+    };
+    let mut vendor = Vec::new();
+    for r in [l0[1], l0[3], l0[2]] {
+        vendor.extend_from_slice(&r.to_le_bytes());
+    }
+    let vendor = String::from_utf8_lossy(&vendor).into_owned();
+    let l1 = q(1, 0);
+    let base_family = (l1[0] >> 8) & 0xF;
+    let family = if base_family == 0xF { base_family + ((l1[0] >> 20) & 0xFF) } else { base_family };
+    let model = if base_family == 6 || base_family == 0xF { ((l1[0] >> 4) & 0xF) | ((l1[0] >> 12) & 0xF0) } else { (l1[0] >> 4) & 0xF };
+    let stepping = l1[0] & 0xF;
+    let mut brand = Vec::new();
+    for leaf in 0x8000_0002..=0x8000_0004u32 {
+        for r in q(leaf, 0) {
+            brand.extend_from_slice(&r.to_le_bytes());
+        }
+    }
+    let brand = String::from_utf8_lossy(&brand).trim_matches(|c: char| c == '\0' || c == ' ').replace("  ", " ");
+    let brand = if brand.is_empty() { String::from("x86_64 CPU") } else { brand };
+    // The rate: measured, else CPUID 0x16 (base MHz), else the brand string's "@ 1.30GHz"
+    let mut khz = tsc_khz;
+    if khz == 0 {
+        khz = q(0x16, 0)[0] as u64 * 1000;
+    }
+    if khz == 0 {
+        if let Some(at) = brand.rfind("@ ") {
+            let t = brand[at + 2..].trim();
+            if let Some(g) = t.strip_suffix("GHz") {
+                let mut parts = g.split('.');
+                let whole: u64 = parts.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                let frac = parts.next().unwrap_or("0");
+                let frac_khz: u64 = alloc::format!("{:0<6}", frac).get(..6).and_then(|f| f.parse().ok()).unwrap_or(0);
+                khz = whole * 1_000_000 + frac_khz;
+            }
+        }
+    }
+    // The largest cache of CPUID leaf 4 (Intel) or 0x80000006 (L2, AMD)
+    let mut cache_kb = 0u64;
+    if vendor == "GenuineIntel" {
+        for sub in 0..16 {
+            let c = q(4, sub);
+            if c[0] & 0x1F == 0 {
+                break;
+            }
+            let size = ((c[1] >> 22) as u64 + 1) * (((c[1] >> 12) & 0x3FF) as u64 + 1) * ((c[1] & 0xFFF) as u64 + 1) * (c[2] as u64 + 1);
+            cache_kb = cache_kb.max(size / 1024);
+        }
+    }
+    if cache_kb == 0 {
+        cache_kb = (q(0x8000_0006, 0)[2] >> 16) as u64;
+    }
+    // Threads per core (CPUID 0xB level 0), to number the cores
+    let smt = match q(0xB, 0)[1] & 0xFFFF {
+        0 => 1,
+        t => t as u64,
+    }
+    .min(n.max(1));
+    let cores = (n / smt).max(1);
+    let flags = cpu_flags(cpuid).join(" ");
+    let clflush = ((l1[1] >> 8) & 0xFF) * 8;
+    let a = q(0x8000_0008, 0)[0];
+    let (phys, virt) = if a == 0 { (36, 48) } else { (a & 0xFF, (a >> 8) & 0xFF) };
     let mut text = String::new();
     for i in 0..n {
+        let _ = write!(text, "processor\t: {i}\nvendor_id\t: {vendor}\ncpu family\t: {family}\nmodel\t\t: {model}\nmodel name\t: {brand}\nstepping\t: {stepping}\n");
+        if ucode != 0 {
+            let _ = write!(text, "microcode\t: {:#x}\n", ucode);
+        }
+        if khz != 0 {
+            let _ = write!(text, "cpu MHz\t\t: {}.{:03}\n", khz / 1000, khz % 1000);
+        }
+        if cache_kb != 0 {
+            let _ = write!(text, "cache size\t: {} KB\n", cache_kb);
+        }
         let _ = write!(
             text,
-            "processor\t: {i}\nvendor_id\t: GenuineIntel\ncpu family\t: 6\nmodel\t\t: 1\nmodel name\t: x86_64 Hydra Virtual CPU\nphysical id\t: 0\nsiblings\t: {n}\ncore id\t\t: {i}\ncpu cores\t: {n}\napicid\t\t: {i}\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss syscall nx lm\n\n"
+            "physical id\t: 0\nsiblings\t: {n}\ncore id\t\t: {}\ncpu cores\t: {cores}\napicid\t\t: {i}\ninitial apicid\t: {i}\nfpu\t\t: yes\nfpu_exception\t: yes\ncpuid level\t: {max}\nwp\t\t: yes\nflags\t\t: {flags}\nbugs\t\t:\n",
+            i / smt
         );
+        if khz != 0 {
+            let bogo = khz * 2;
+            let _ = write!(text, "bogomips\t: {}.{:02}\n", bogo / 1000, (bogo % 1000) / 10);
+        }
+        let _ = write!(text, "clflush size\t: {clflush}\ncache_alignment\t: {}\naddress sizes\t: {phys} bits physical, {virt} bits virtual\npower management:\n\n", clflush.max(64));
     }
     text.into_bytes()
 }
+// wave15 GD end
 
 // wave10 G7b-2 begin
 /// The resource limits (`RLIMIT_*` order).

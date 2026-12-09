@@ -76,6 +76,20 @@ pub mod fbsd_svc_xlat;
 pub mod fbsd_xlat;
 pub mod freebsd;
 pub mod umtx;
+// wave15 GM begin: the macOS personality (stage 1): Mach-O files, the table, Mach traps
+pub mod mac_abi;
+pub mod mac_attr;
+pub mod mac_calls;
+pub mod mac_kq; // wave15 GN
+pub mod mac_layouts; // wave15 GN
+pub mod mac_proc; // wave15 GN
+pub mod mac_names;
+pub mod mac_sysctl;
+pub mod mac_thread; // wave15 GN
+pub mod mach_traps;
+pub mod macho;
+pub mod macos;
+// wave15 GM end
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -106,6 +120,12 @@ pub const MODE_FULL: u8 = 0;
 pub const MODE_STUB: u8 = 1;
 /// FreeBSD programs are refused (`persona=off`).
 pub const MODE_OFF: u8 = 2;
+// wave15 GM begin: macOS programs can be refused again (`persona=mac-off`, fw_cfg or boot word)
+/// The boot entry asked to refuse macOS programs (`persona=mac-off`).
+pub static MAC_OFF_BY_BOOT_OPTION: AtomicBool = AtomicBool::new(false);
+/// macOS programs are refused.
+static MAC_OFF: AtomicBool = AtomicBool::new(false);
+// wave15 GM end
 
 /// Reads the FreeBSD switch (fw_cfg `opt/hydra/persona` or the boot option word, see
 /// [`STUB_BY_BOOT_OPTION`], [`OFF_BY_BOOT_OPTION`]); called once at boot.
@@ -120,6 +140,13 @@ pub fn init() {
         MODE_FULL
     };
     MODE.store(mode, Ordering::Release);
+    // wave15 GM begin
+    let mac_off = fw.is_some_and(|v| v.windows(7).any(|w| w == b"mac-off")) || MAC_OFF_BY_BOOT_OPTION.load(Ordering::Acquire);
+    MAC_OFF.store(mac_off, Ordering::Release);
+    if mac_off {
+        crate::kprintln!("[persona] macOS programs are refused (persona=mac-off)");
+    }
+    // wave15 GM end
     match mode {
         MODE_STUB => crate::kprintln!("[persona] FreeBSD programs start with the stub table (test switch persona=fbsd-stub)"),
         MODE_OFF => crate::kprintln!("[persona] FreeBSD programs are refused (persona=off)"),
@@ -178,8 +205,10 @@ pub fn choose(head: &[u8], path: &str) -> Result<TaskPersonality, i64> {
             crate::kprintln!("[exec] {}: a FreeBSD program (ELF OS/ABI {}): refused, ENOEXEC (persona=off)", path, head[7]);
             Err(ENOEXEC)
         }
+        // wave15 GM: macOS programs run (the Mach-O loader refuses what it cannot load)
+        abi::Kind::MachO if !MAC_OFF.load(Ordering::Relaxed) => Ok(TaskPersonality::MacOs),
         abi::Kind::MachO => {
-            crate::kprintln!("[exec] {}: a Mach-O (macOS) program: refused, ENOEXEC (no macOS front end yet)", path);
+            crate::kprintln!("[exec] {}: a Mach-O (macOS) program: refused, ENOEXEC (persona=mac-off)", path);
             Err(ENOEXEC)
         }
         abi::Kind::OtherOs(b) => {
@@ -300,6 +329,7 @@ pub fn table_for(p: TaskPersonality) -> *mut Table {
     match p {
         TaskPersonality::FreeBsd if freebsd_stub() => &freebsd::STUB_TABLE as *const Table as *mut Table,
         TaskPersonality::FreeBsd => &freebsd::TABLE as *const Table as *mut Table,
+        TaskPersonality::MacOs => &macos::TABLE as *const Table as *mut Table, // wave15 GM
         _ => core::ptr::null_mut(),
     }
 }
@@ -307,6 +337,22 @@ pub fn table_for(p: TaskPersonality) -> *mut Table {
 /// Sets this CPU's table for a task of personality `p` that runs here now (`execve`).
 pub fn set_current(p: TaskPersonality) {
     CURRENT_TABLE.store(table_for(p), Ordering::Relaxed);
+}
+
+/// wave15 GM: a signal frame just built at a system call's return, for a personality that
+/// passes handler arguments in registers `sysretq` cannot load (macOS's `_sigtramp` takes
+/// `rcx` = `&siginfo`, `r8`, `r9`), leaves by `iretq` with all of `regs` (no return);
+/// for any other personality this returns and the system call path goes on.
+pub fn leave_signal_frame(regs: &crate::compat::linux::proc::UserRegs, fpu: &FpuState, cs: u16) {
+    let t = CURRENT_TABLE.load(Ordering::Relaxed);
+    // SAFETY: tables are statics
+    if t.is_null() || unsafe { (*t).pers } != TaskPersonality::MacOs {
+        return;
+    }
+    crate::task::with_current_task_mut(|t| t.pers_call = None);
+    crate::task::CURRENT_SYSCALL.store(u64::MAX, Ordering::Relaxed);
+    // SAFETY: the frame builder checked the stack; rip is the program's trampoline
+    unsafe { crate::compat::linux::proc::return_to_user(regs, fpu, cs) }
 }
 
 /// The frame builder of the personality running on this CPU, if it is not Linux's (the
@@ -409,6 +455,13 @@ pub fn syscall(frame: &mut SyscallFrame, fpu: *mut FpuState, t: &'static Table) 
     let raw = [frame.rax, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9];
     let rip = frame.rip;
     let mut nr = frame.rax;
+    // wave15 GM begin: macOS: the class in rax's top byte picks the BSD, Mach or machdep part
+    // of the one table (an unknown class or number: R_NOSYS)
+    let mac = t.pers == TaskPersonality::MacOs;
+    if mac {
+        nr = mac_abi::decode(frame.rax).unwrap_or(u64::MAX);
+    }
+    // wave15 GM end
     let mut e = t.entry(nr);
     if e & F_INDIRECT != 0 {
         // syscall(nr, a0..a4) / __syscall(nr, ...): the arguments move down by one (a sixth
@@ -440,12 +493,12 @@ pub fn syscall(frame: &mut SyscallFrame, fpu: *mut FpuState, t: &'static Table) 
         }
         R_KERNEL => (t.local)(arg, frame, args),
         R_ENOSYS => {
-            note_missing(nr, None);
+            if mac { macos::note_missing(nr, None) } else { note_missing(nr, None) } // wave15 GM
             Ret::of(ENOSYS)
         }
         R_SERVER | R_MACH => Ret::of(ENOSYS),
         _ => {
-            note_missing(nr, None);
+            if mac { macos::note_missing(nr, (nr >= TABLE_LEN as u64).then_some(frame.rax)) } else { note_missing(nr, None) } // wave15 GM
             // Unknown: ENOSYS, and the personality's signal (FreeBSD's nosys sends SIGSYS)
             if t.nosys_signal != 0 {
                 let (tid, pid) = crate::compat::linux::proc::current_ids();
@@ -468,7 +521,8 @@ pub fn syscall(frame: &mut SyscallFrame, fpu: *mut FpuState, t: &'static Table) 
     // arguments, internal result)
     if crate::compat::linux::TRACE_SYSCALLS.load(Ordering::Relaxed) && crate::compat::linux::trace_matches_current() {
         let (tid, _) = crate::compat::linux::proc::current_ids();
-        crate::kprintln!("[ftrace] {} {}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}) = {}", tid, fbsd_xlat::name(nr).unwrap_or("?"), args[0], args[1], args[2], args[3], args[4], ret.r);
+        let name = if mac { macos::trace_name(nr) } else { fbsd_xlat::name(nr).unwrap_or("?") }; // wave15 GM
+        crate::kprintln!("[ftrace] {} {}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}) = {}", tid, name, args[0], args[1], args[2], args[3], args[4], ret.r);
     }
     // wave12 GFN end
     if linux_nr != u64::MAX && crate::compat::linux::changes_identity(linux_nr) {
@@ -484,7 +538,11 @@ pub fn syscall(frame: &mut SyscallFrame, fpu: *mut FpuState, t: &'static Table) 
         // the result; a restart code stays internal until the delivery decided
         [frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9] = [raw[1], raw[2], raw[3], raw[4], raw[5], raw[6]];
         let restart = restart_code(ret.r);
+        // wave15 GM: a Mach trap's kern_return_t (or a ULF_NO_ERRNO result) goes back as it is
+        let raw_result = mac && (e & macos::F_RAW != 0 || mac_calls::take_raw());
         if restart {
+            frame.rax = ret.r as u64;
+        } else if raw_result {
             frame.rax = ret.r as u64;
         } else {
             encode(t, &mut frame.rax, &mut frame.rflags, &mut frame.rdx, ret.r, ret.r2);

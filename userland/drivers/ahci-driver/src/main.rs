@@ -19,7 +19,10 @@
 //! - `MSG_BLOCK_READV [runs]`: up to 32 runs `[block, count, offset]` from the table at
 //!   `BLOCK_READV_TABLE` in the window (see the kernel's `ipc/protocol.rs`);
 //! - `MSG_BLOCK_FLUSH`: flush the disk's write cache (FLUSH CACHE EXT);
-//! - `MSG_BLOCK_GET_SIZE`: reply `[0, blocks, lba48, dma]`, the model (40 bytes) in the window.
+//! - `MSG_BLOCK_GET_SIZE`: reply `[0, blocks, lba48, dma]`, the model (40 bytes) in the window;
+//! - `MSG_BLOCK_ATA [0, bytes, 0, unit]` (wave15 GD): one ATA command from the taskfile at
+//!   window offset 0 (`fs/atacmd.rs`), only if its allow list passes it (else `EPERM`); the
+//!   result registers at 16, the data read (if any) at 4096; reply `[status, bytes]`.
 //!
 //! Replies are `MSG_BLOCK_REPLY [status (0 or -errno), blocks transferred]`.
 //!
@@ -43,6 +46,11 @@ use hydra_rt::protocol::{
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
 
 mod iostat;
+// wave15 GD begin: ATA command pass-through (MSG_BLOCK_ATA) and its allow list
+#[path = "../../../../src/fs/atacmd.rs"]
+mod atacmd;
+use hydra_rt::protocol::MSG_BLOCK_ATA;
+// wave15 GD end
 
 hydra_rt::entry!(main);
 
@@ -150,6 +158,9 @@ const _: () = assert!(PRDT_OFF + MAX_PRDS * 16 <= CT_OFF + CT_SLOT);
 
 /// Command time limit. Flushing a large write cache on a real disk can take seconds.
 const COMMAND_TIMEOUT_MS: u64 = 30_000;
+/// wave15 GD: longest a pass-through command (`MSG_BLOCK_ATA`) may take: the allowed ones
+/// are reads of a few sectors or status queries.
+const PASSTHROUGH_TIMEOUT_MS: u64 = 10_000;
 
 const EIO: i64 = -5;
 const EINVAL: i64 = -22;
@@ -279,6 +290,11 @@ struct Disk {
     write_cache: bool,
     /// Commands that failed and were retried after a port reset (diagnostics).
     recoveries: u32,
+    /// wave15 GD: pass-through commands the disk refused (ERR); only the first few are logged
+    /// (tools try commands a disk may not have: the refusal is their answer, not a fault).
+    ata_refused: u32,
+    /// wave15 GD: a pass-through command is in `issue` (ata_raw logs its errors itself).
+    passthrough: bool,
     /// The adapter reaches 64-bit addresses (lent pages may be anywhere).
     s64a: bool,
     /// Command slots usable for queued (NCQ) reads at once; 0 without NCQ.
@@ -484,7 +500,9 @@ impl Disk {
         // The descriptors in memory before the adapter is told to fetch them
         fence(Ordering::SeqCst);
         h.port_write(p, PX_CI, 1);
-        let d = Deadline::after_ms(COMMAND_TIMEOUT_MS);
+        // (wave15 GD: a pass-through command gets less time than its callers wait for the
+        // answer (60 s in the kernel and in zfs-server), recovery included)
+        let d = Deadline::after_ms(if self.passthrough { PASSTHROUGH_TIMEOUT_MS } else { COMMAND_TIMEOUT_MS });
         let mut spins = 0u32;
         let result = loop {
             let is = h.port_read(p, PX_IS);
@@ -522,7 +540,10 @@ impl Disk {
         h.write(HBA_IS, 1 << p);
         if result.is_err() {
             let (tfd, serr) = (h.port_read(p, PX_TFD), h.port_read(p, PX_SERR));
-            println!("[ahci-driver] port {}: PxIS={:#x} PxTFD={:#x} PxSERR={:#x}", p, is, tfd, serr);
+            // wave15 GD: a pass-through command's error is logged by ata_raw
+            if !self.passthrough {
+                println!("[ahci-driver] port {}: PxIS={:#x} PxTFD={:#x} PxSERR={:#x}", p, is, tfd, serr);
+            }
         }
         result
     }
@@ -540,6 +561,104 @@ impl Disk {
             }
         }
     }
+
+    // wave15 GD begin
+    /// Runs one ATA command as the caller gave it (already checked against the allow
+    /// list), reading `bytes` bytes into the bounce buffer, no retry. `Ok`: the registers
+    /// it left; `Err(Some(..))`: the disk reported an error (its registers); `Err(None)`: no
+    /// answer (the port was recovered).
+    fn ata_raw(&mut self, tf: &atacmd::TaskFile, bytes: usize) -> Result<atacmd::TaskOut, Option<atacmd::TaskOut>> {
+        if bytes > atacmd::DATA_MAX || bytes % 2 != 0 {
+            return Err(None);
+        }
+        unsafe {
+            // The received-FIS area cleared: what arrives belongs to this command
+            core::ptr::write_bytes(self.at(FB_OFF), 0, 0x100);
+            let fis = self.at(CT_OFF);
+            core::ptr::write_bytes(fis, 0, 0x80);
+            let f = core::slice::from_raw_parts_mut(fis, 20);
+            f[0] = FIS_TYPE_REG_H2D;
+            f[1] = 0x80; // C: a command
+            f[2] = tf.command;
+            f[3] = tf.feature as u8;
+            f[4] = tf.lba as u8;
+            f[5] = (tf.lba >> 8) as u8;
+            f[6] = (tf.lba >> 16) as u8;
+            // LBA mode bit and (28-bit) LBA bits 24..28; the obsolete bits and DEV clear
+            f[7] = tf.device & 0x4F;
+            if tf.ext {
+                f[8] = (tf.lba >> 24) as u8;
+                f[9] = (tf.lba >> 32) as u8;
+                f[10] = (tf.lba >> 40) as u8;
+                f[11] = (tf.feature >> 8) as u8;
+                f[13] = (tf.count >> 8) as u8;
+            }
+            f[12] = tf.count as u8;
+            let mut prds = 0u32;
+            if bytes > 0 {
+                let prdt = self.at(CT_OFF + 0x80) as *mut u32;
+                let a = self.mem_phys + BUF_OFF as u64;
+                prdt.write_volatile(a as u32);
+                prdt.add(1).write_volatile((a >> 32) as u32);
+                prdt.add(2).write_volatile(0);
+                prdt.add(3).write_volatile((bytes - 1) as u32);
+                prds = 1;
+            }
+            let hdr = self.at(CLB_OFF) as *mut u32;
+            hdr.write_volatile(5 | (prds << 16));
+            hdr.add(1).write_volatile(0);
+            let ct = self.mem_phys + CT_OFF as u64;
+            hdr.add(2).write_volatile(ct as u32);
+            hdr.add(3).write_volatile((ct >> 32) as u32);
+        }
+        self.passthrough = true;
+        let result = self.issue();
+        self.passthrough = false;
+        // (the adapter wrote the FIS area and the data behind the compiler's back: the zeros
+        // stored above must not be taken for what is there now)
+        fence(Ordering::SeqCst);
+        let tfd = self.hba.port_read(self.port, PX_TFD);
+        // The registers: a device-to-host register FIS (type 0x34 at 0x40) or, after a PIO
+        // data-in command, the PIO setup FIS (0x5F at 0x20); status and error from PxTFD
+        let rfis = |off: usize| {
+            let mut f = [0u8; 20];
+            for (i, b) in f.iter_mut().enumerate() {
+                *b = unsafe { core::ptr::read_volatile(self.at(FB_OFF + off + i)) };
+            }
+            f
+        };
+        let r = if rfis(0x40)[0] == 0x34 { rfis(0x40) } else { rfis(0x20) };
+        let out = atacmd::TaskOut {
+            status: tfd as u8,
+            error: (tfd >> 8) as u8,
+            count: r[12] as u16 | (r[13] as u16) << 8,
+            lba: r[4] as u64 | (r[5] as u64) << 8 | (r[6] as u64) << 16 | (r[8] as u64) << 24 | (r[9] as u64) << 32 | (r[10] as u64) << 40,
+            device: r[7],
+        };
+        match result {
+            Ok(()) => Ok(out),
+            Err(e) => {
+                // A refusal (ERR) is the disk's answer: logged the first 4 times only
+                let refused = out.status & 0x01 != 0;
+                if !refused || self.ata_refused < 4 {
+                    let serr = self.hba.port_read(self.port, PX_SERR);
+                    println!("[ahci-driver] port {}: {} (command {:#x}) ended with status {:#x} error {:#x} (SErr {:#x}): {}", self.port, atacmd::name(tf), tf.command, out.status, out.error, serr, e);
+                }
+                if refused {
+                    self.ata_refused = self.ata_refused.saturating_add(1);
+                }
+                // A plain refusal (ERR, the disk idle again, no link error): only the engine
+                // restart AHCI requires after a task file error (PxCMD.ST off and on), no
+                // port reset; anything else (time-out, BSY/DRQ stuck, link error) recovers
+                let idle = self.hba.port_read(self.port, PX_TFD) & (TFD_BSY | TFD_DRQ) == 0;
+                if !(refused && idle && e == "the disk reported an error" && self.start().is_ok()) {
+                    self.recover();
+                }
+                Err(if out.status & 0x01 != 0 { Some(out) } else { None })
+            }
+        }
+    }
+    // wave15 GD end
 
     /// Reads the disk's IDENTIFY DEVICE data and learns its size and features.
     fn identify(&mut self) -> Result<(), &'static str> {
@@ -960,6 +1079,8 @@ fn main(args: &[&str]) {
             lba48: false,
             write_cache: false,
             recoveries: 0,
+            ata_refused: 0, // wave15 GD
+            passthrough: false, // wave15 GD
             s64a: cap & CAP_S64A != 0,
             ncq_slots: 0,
         };
@@ -1115,6 +1236,41 @@ fn main(args: &[&str]) {
             units.describe(unit, w, set.0[d].sector_size as u32, false);
             Message::new(MSG_BLOCK_REPLY as u64, [0, blocks, set.0[d].lba48 as u64, 1])
         }
+        // wave15 GD begin: one ATA command, checked against the allow list here (the kernel
+        // checks too, but this driver is what reaches the disk)
+        MSG_BLOCK_ATA => {
+            let d = match units.disk_of(msg.args[3], &set) {
+                Ok(d) => d,
+                Err(e) => return reply(e, 0),
+            };
+            let w = srv.window();
+            let Some(tf) = atacmd::TaskFile::from_bytes(&w[atacmd::WIN_TF_IN..atacmd::WIN_TF_IN + 16]) else { return reply(EINVAL, 0) };
+            let bytes = match atacmd::allowed(&tf) {
+                Ok(b) => b,
+                Err(e) => {
+                    println!("[ahci-driver] refused {} (command {:#x}, feature {:#x}): not on the allow list", atacmd::name(&tf), tf.command, tf.feature);
+                    return reply(e, 0);
+                }
+            };
+            if bytes > msg.args[1] as usize {
+                return reply(EINVAL, 0);
+            }
+            w[atacmd::WIN_TF_OUT..atacmd::WIN_TF_OUT + 16].fill(0);
+            match set.0[d].ata_raw(&tf, bytes) {
+                Ok(out) => {
+                    let src = unsafe { core::slice::from_raw_parts(set.0[d].at(BUF_OFF) as *const u8, bytes) };
+                    w[atacmd::WIN_DATA..atacmd::WIN_DATA + bytes].copy_from_slice(src);
+                    w[atacmd::WIN_TF_OUT..atacmd::WIN_TF_OUT + 16].copy_from_slice(&out.to_bytes());
+                    reply(0, bytes as u64)
+                }
+                Err(Some(out)) => {
+                    w[atacmd::WIN_TF_OUT..atacmd::WIN_TF_OUT + 16].copy_from_slice(&out.to_bytes());
+                    reply(EIO, 0)
+                }
+                Err(None) => reply(EIO, 0),
+            }
+        }
+        // wave15 GD end
         _ => reply(-38, 0),
     })
 }

@@ -1,0 +1,16 @@
+[package]
+name = "hydra_hosttests_w15_d"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group D's host unit tests (wave 15, diagnostics stick D1): the ATA command allow list, SG_IO/SAT/HDIO parsing and sense data, zfs-server's ATA relay, SMBIOS/DMI parsing, the PCI and USB sysfs files"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+spin = "0.9"

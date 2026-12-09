@@ -13,8 +13,11 @@
  *   flag, positive errno, rdx, FreeBSD numbers, signal numbers and frame), a number that is
  *   no FreeBSD call ends the program with SIGSYS, and a FreeBSD program can exec a Linux one.
  * - boot option persona=off: FreeBSD programs are refused with ENOEXEC.
- * Mach-O files and ELF files of other systems are refused with ENOEXEC in both; Linux
- * programs (OS/ABI 0 and 3) run.
+ * ELF files of other systems are refused with ENOEXEC in both; Linux programs (OS/ABI 0
+ * and 3) run.
+ * wave15 GM: Mach-O files run as macOS programs (the built-in rawmac prints RAWMAC-DONE),
+ * unless the second argument is "mac-off" (boot option persona=mac-off: ENOEXEC); a
+ * malformed Mach-O file is refused with ENOEXEC in every mode, never run as Linux.
  * Prints "PERSONA-DONE mode=... fails=N"; exit status 0 when nothing failed.
  */
 #define _GNU_SOURCE
@@ -141,15 +144,29 @@ int main(int argc, char **argv)
     CHECK(st == (0x10000 | ENOEXEC), "Solaris-marked ELF refused with ENOEXEC: %s", desc(st, b));
     st = run(patched_true(2), targv, NULL);
     CHECK(st == (0x10000 | ENOEXEC), "NetBSD-marked ELF refused with ENOEXEC: %s", desc(st, b));
-    /* Mach-O: ENOEXEC in both modes */
-    snprintf(path, sizeof path, "/tmp/persona_rawmac");
+    /* wave15 GM begin: Mach-O */
     {
+        static const unsigned char bare[] = { 0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1, 3, 0, 0, 0, 2, 0, 0, 0 };
+        int mac_off = argc > 2 && !strcmp(argv[2], "mac-off");
+        snprintf(path, sizeof path, "/tmp/persona_badmac");
         int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        write(fd, bare, sizeof bare);
+        close(fd);
+        st = run(path, rawargv, NULL);
+        CHECK(st == (0x10000 | ENOEXEC), "malformed Mach-O (a bare header) refused with ENOEXEC: %s", desc(st, b));
+        snprintf(path, sizeof path, "/tmp/persona_rawmac");
+        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
         write(fd, rawmac, rawmac_len);
         close(fd);
+        st = run(path, rawargv, "/tmp/persona_rawmac.out");
+        if (mac_off || rawmac_len <= 16)
+            CHECK(st == (0x10000 | ENOEXEC), "Mach-O refused with ENOEXEC (%s): %s", mac_off ? "persona=mac-off" : "no rawmac built in", desc(st, b));
+        else {
+            CHECK(st == 0 && file_has("/tmp/persona_rawmac.out", "RAWMAC-DONE"), "macOS rawmac: BSD and Mach calls by class, carry flag, macOS errno: %s", desc(st, b));
+            system("cat /tmp/persona_rawmac.out");
+        }
     }
-    st = run(path, rawargv, NULL);
-    CHECK(st == (0x10000 | ENOEXEC), "Mach-O refused with ENOEXEC: %s", desc(st, b));
+    /* wave15 GM end */
     /* A Linux program marked FreeBSD (OS/ABI 9): ENOEXEC in both modes (by default as a
      * FreeBSD program; with the stub table because its interpreter is Linux's ld.so) */
     st = run(patched_true(9), targv, NULL);

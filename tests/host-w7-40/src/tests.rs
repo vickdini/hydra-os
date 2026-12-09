@@ -158,7 +158,7 @@ fn split_who_and_check_len() {
 fn info_structs_have_stable_layouts() {
     assert_eq!(core::mem::size_of::<LxMapEntry>(), 32);
     assert_eq!(core::mem::size_of::<LxTaskInfo>(), 18 * 8 + 6 * 4 + 8 + 8 + LX_INFO_NS * 8 + 16 + 8); // (wave13 GFX: + jail, pad)
-    assert_eq!(core::mem::size_of::<LxSysInfo>(), 8 * (2 + 3 * LX_INFO_CPUS + 3 + 11));
+    assert_eq!(core::mem::size_of::<LxSysInfo>(), 8 * (2 + 3 * LX_INFO_CPUS + 3 + 11 + 2)); // (wave15 GD: + tsc_khz, ucode)
 }
 
 #[test]
@@ -846,3 +846,55 @@ fn may_read_applies_the_commoncap_test() {
     // its own process always
     assert!(may_read(true, false, (1000, 1000), 0, all(0), all(0), false, other));
 }
+
+// wave15 GD begin
+/// A fake CPUID: an i5-4250U (family 6 model 0x45 stepping 1), 2 cores with 2 threads each.
+fn fake_cpuid(leaf: u32, sub: u32) -> [u32; 4] {
+    let brand = b"Intel(R) Core(TM) i5-4250U CPU @ 1.30GHz\0\0\0\0\0\0\0\0";
+    let word = |i: usize| u32::from_le_bytes([brand[i], brand[i + 1], brand[i + 2], brand[i + 3]]);
+    let part = |k: usize| [word(k * 16), word(k * 16 + 4), word(k * 16 + 8), word(k * 16 + 12)];
+    match (leaf, sub) {
+        (0, _) => [0xD, u32::from_le_bytes(*b"Genu"), u32::from_le_bytes(*b"ntel"), u32::from_le_bytes(*b"ineI")],
+        (1, _) => [0x0004_0651, 0x0001_0800, (1 << 0) | (1 << 19) | (1 << 20), (1 << 0) | (1 << 4) | (1 << 25) | (1 << 26)],
+        // L1d 32K, L3 3M (12-way, 64-byte lines, 4096 sets)
+        (4, 0) => [0x121, (7 << 22) | 63, 63, 0],
+        (4, 1) => [0x163, (11 << 22) | 63, 4095, 0],
+        (4, _) => [0; 4],
+        (0xB, 0) => [1, 2, 0x100, 0],
+        (0x8000_0000, _) => [0x8000_0008, 0, 0, 0],
+        (0x8000_0002, _) => part(0),
+        (0x8000_0003, _) => part(1),
+        (0x8000_0004, _) => part(2),
+        (0x8000_0008, _) => [0x3027, 0, 0, 0],
+        _ => [0; 4],
+    }
+}
+
+#[test]
+fn cpuinfo_from_cpuid() {
+    let t = alloc::string::String::from_utf8(text::cpuinfo_full(4, 1_895_610, 0x26, &fake_cpuid)).unwrap();
+    assert_eq!(t.matches("processor\t:").count(), 4);
+    assert!(t.contains("vendor_id\t: GenuineIntel\n"));
+    assert!(t.contains("cpu family\t: 6\nmodel\t\t: 69\nmodel name\t: Intel(R) Core(TM) i5-4250U CPU @ 1.30GHz\nstepping\t: 1\n"));
+    assert!(t.contains("microcode\t: 0x26\n"));
+    assert!(t.contains("cpu MHz\t\t: 1895.610\n"));
+    assert!(t.contains("cache size\t: 3072 KB\n"));
+    assert!(t.contains("siblings\t: 4\ncore id\t\t: 1\ncpu cores\t: 2\n"));
+    assert!(t.contains("cpuid level\t: 13\n"));
+    let flags = t.lines().find(|l| l.starts_with("flags")).unwrap();
+    for f in ["fpu", "tsc", "sse", "sse2", "pni", "sse4_1", "sse4_2"] {
+        assert!(flags.split_whitespace().any(|w| w == f), "{} missing from {}", f, flags);
+    }
+    assert!(t.contains("clflush size\t: 64\n"));
+    assert!(t.contains("address sizes\t: 39 bits physical, 48 bits virtual\n"));
+    assert!(t.contains("bogomips\t: 3791.22\n"));
+    // no measured rate: the brand string's "@ 1.30GHz"
+    let t = alloc::string::String::from_utf8(text::cpuinfo_full(1, 0, 0, &fake_cpuid)).unwrap();
+    assert!(t.contains("cpu MHz\t\t: 1300.000\n"), "{}", t);
+    assert!(!t.contains("microcode"));
+    // nothing known: a plain name
+    let t = alloc::string::String::from_utf8(text::cpuinfo_full(1, 0, 0, &|_, _| [0; 4])).unwrap();
+    assert!(t.contains("model name\t: x86_64 CPU\n"));
+    assert!(!t.contains("cpu MHz"));
+}
+// wave15 GD end

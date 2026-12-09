@@ -44,6 +44,33 @@ Hydra runs Linux programs but is not a Linux kernel. The rescue programs themsel
 
 **Wine is no help here.** CPU-Z, HWiNFO and CrystalDiskInfo load their own Windows kernel drivers to reach the hardware, so they cannot run under Wine. The Linux tools above cover the same ground.
 
+## Full tool catalogue (the user's request, 2026-12-09)
+
+The user asked that the stick carry **the programs of Hiren's BootCD PE, or similar or more modern ones**. D3 installs this whole list, not only the core set above. Each category on the stick should be at least as complete as Hiren's.
+
+| Hiren's category | Hiren's programs (examples) | Hydra Live programs |
+|---|---|---|
+| Antivirus | ESET Online Scanner, Malwarebytes, Kaspersky tools | **ClamAV + ClamTk** (signatures updated at boot when online), **rkhunter, chkrootkit** for Linux disks |
+| Backup and imaging | Macrium Reflect, AOMEI Backupper, Acronis | **Clonezilla** (partclone), **fsarchiver**, ddrescue/dd, **rsync**, **rclone** (cloud), a simple "image this disk" helper |
+| Boot and BCD repair | BootIce, EasyBCD, bootrec | **efibootmgr**, **os-prober**, **ms-sys** (MBR writing), **Boot-Repair**-style helper, rEFInd as a fallback boot menu |
+| Disk health and testing | CrystalDiskInfo, HD Sentinel, HD Tune, Victoria, HDDScan | **smartctl + GSmartControl**, **nvme-cli**, **hdparm**, **badblocks**, **f3** (fake-capacity USB sticks), **KDiskMark**, **fio** |
+| Partitions | AOMEI Partition Assistant, MiniTool, Macrium | **GParted**, **KDE Partition Manager**, parted, gdisk/sgdisk, **fsck** for every filesystem, **ntfsfix** |
+| Data recovery | Recuva, DMDE, PhotoRec/TestDisk | **TestDisk, PhotoRec**, **ddrescue + ddrescueview**, **foremost**, **scalpel**, **ext4magic/extundelete**, **ntfsundelete**, **R-Linux** (free version) |
+| Hardware information | CPU-Z, GPU-Z, HWiNFO, Speccy, AIDA64 | **hardinfo2**, **CPU-X**, **inxi**, **lshw-gtk**, **hwinfo**, dmidecode, lspci/lsusb, **glxinfo/vulkaninfo**, KDE Info Center, the Hydra hardware report |
+| Stress and benchmarks | Prime95, OCCT, FurMark, MemTest86 | **Memtest86+** (boot entry), **memtester**, **stress-ng**, **s-tui**, **glmark2/vkmark**, **sysbench**, **7-Zip benchmark** |
+| Network | PuTTY, WinSCP, TeamViewer, AnyDesk, NetBScanner | **openssh**, **FileZilla**, **Remmina** (RDP/VNC), **RustDesk** (if it runs), **nmap + Zenmap**, **mtr**, **iperf3**, **Wireshark/tcpdump**, **speedtest-cli**, ethtool |
+| Passwords and accounts | NTPWEdit, Windows Login Unlocker | **chntpw** (reset or unlock local Windows accounts), **hivex/reged** (offline registry) |
+| Encryption | BitLocker tools | **dislocker** (BitLocker, with the user's recovery key), **cryptsetup** (LUKS), **VeraCrypt** |
+| Windows repair and offline registry | Dism++, Autoruns, registry editors, ProduKey | **hivex/reged**, **RegRipper**-style read-only reports, offline startup-entry list (a small helper over hivex), driver and service list from the offline registry |
+| Secure wipe | disk wipers | **nwipe**, **shred**, ATA secure erase (hdparm), **nvme sanitize/format**, **blkdiscard** |
+| Cleanup | CCleaner | **BleachBit** |
+| Making boot sticks | Rufus | **WoeUSB-ng** (Windows install sticks), **Popsicle**/dd (Linux images), **Ventoy** installer |
+| Files and everyday tools | file manager, 7-Zip, Notepad++, browsers, PDF reader | **Dolphin**, **Ark + 7-Zip (p7zip)**, **Kate**, **Firefox**, **Okular**, **Gwenview**, **Konsole**, **Midnight Commander** |
+
+**Windows portable tools under Wine (optional, D3 test):** Hiren's also carries small Windows programs that need no kernel driver, for example NirSoft tools, 7-Zip and Notepad++. Many could run under Hydra's Wine against an offline Windows disk. Ship only the ones whose licence allows redistribution (NirSoft and 7-Zip do, Sysinternals does not). List the rest with a "download" button instead.
+
+**Size:** this catalogue grows the stick by about 2–2.5 GB more than the core set (about 9–10 GB for the whole image). Keep Clonezilla, Wireshark and the GUI tools; leave out anything that duplicates a tool already listed.
+
 ## The user's view
 
 - **Diagnostics launcher** on the desktop, with categories: Hardware, Disks, Memory, Recovery, Windows repair, Network.

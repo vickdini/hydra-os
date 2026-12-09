@@ -69,6 +69,8 @@ scripts: [personality-freebsd-syscalls.md](personality-freebsd-syscalls.md),
   different stack top (the commpage sits inside Hydra's default stack area), a 4 GiB
   `__PAGEZERO` floor, TLS in `%gs`, and system call classes in `rax`. No dyld shared cache:
   Darling's frameworks are separate files and dyld loads them one by one.
+  **Wave 15 stage 1 built it** (6.6) and decided mach-server's runtime: darlingserver as a
+  FreeBSD-personality program behind the native escape (6.7).
 - **Estimates (section 7):** wave 5 hook 3–4 agent-days (confirmed); wave 10 core split
   **6–8** (was 5–7); wave 11 FreeBSD **21–28** (was 15–25; best split in two); wave 12
   macOS command-line programs **35–55**, with GUI programs a later wave on top.
@@ -1772,6 +1774,181 @@ calls (the numbers collide). If a server is ever built as a FreeBSD program (mac
 option 2 of 5.4), it needs them. Proposal: for FreeBSD and macOS tables, `rax` values with
 bit 30 set are native Hydra calls (`rax & 0xFFFF`), allowed only for tasks registered as a
 service. Wave 5 reserves the bit (returns `ENOSYS` for it) so nothing else uses it.
+
+### 6.6 As built in wave 15 stage 1 (Group M), and where it differs
+
+**Exec.** `abi::classify` already knew the Mach-O magic; `choose` now gives
+`TaskPersonality::MacOs` (the fw_cfg or boot word `persona=mac-off` refuses Mach-O files
+again). `execve`'s `load()` sends a macOS program to `src/task/macho_exec.rs` and never to
+the ELF loader: anything the Mach-O loader refuses is `ENOEXEC` with one log line saying why.
+- **Parser** (`src/personality/macho.rs`, pure, host-tested and fuzzed): fat files (the
+  x86_64 slice; arm64-only is refused), `LC_SEGMENT_64`, `LC_MAIN`, `LC_UNIXTHREAD` (the
+  x86_64 thread state only), `LC_LOAD_DYLINKER`; every offset and size is checked against
+  the slice, segments must be page-aligned, inside the user half, not overlapping, at most
+  64 of them spanning at most 64 GiB, with exactly one entry inside an executable segment.
+  An `MH_EXECUTE` needs a `__PAGEZERO` of at least 4 GiB with nothing below it (XNU's hard
+  page zero); `LC_MAIN` needs a dynamic linker. The fuzz test found one real bug before the
+  first boot (a `continue` that skipped the load-command advance).
+- **Loader:** `__PAGEZERO` reserves the user slots below 4 GiB (`PROT_NONE`), PIE programs
+  slide to `0x1000_0000_0000`, dyld (an `MH_DYLINKER`, always slid) goes where a span
+  reservation finds room, the main stack ends at `0x7FF7_FFFF_F000` (8 MiB, or `LC_MAIN`'s
+  size up to 512 MiB), the commpage at `0x7FFF_FFE0_0000` is a read-only page built at exec
+  (signature, version 13, CPU capabilities from CPUID, CPU counts, memory size, page shifts,
+  and the nanotime data from the kernel's clock: `mach_absolute_time` reads nanoseconds,
+  timebase 1/1). The stack holds the main header's address (with dyld), `argc`, `argv`,
+  `envp` and `apple[]` (`executable_path`, `ptr_munge`, `main_stack`, `stack_guard`,
+  `malloc_entropy`, `th_port`).
+- **Non-PIE programs at 4 GiB** (macOS's default image base for static programs) need the
+  1 GiB slot 4, which is the kernel's on the 4 GiB test VMs (6.4): the loader refuses them
+  with `ENOEXEC` and a log line. The test programs are linked with a 16 TiB page zero
+  (`-pagezero_size 0x100000000000`); every PIE program and dylib is unaffected. Moving the
+  kernel's low slots away (Wine's open item too) removes the limit.
+
+**Calls.** One table of 1,024 entries per personality, as FreeBSD's: macOS's index is
+decoded from `rax` (`mac_abi::decode`): class 2 (BSD) at 0–639, class 1 (Mach traps) at
+640–767, class 3 (machdep) at 768–783; any other class or number is `ENOSYS` (and `SIGSYS`,
+as XNU's `nosys`). BSD results use the carry flag with macOS errno numbers (FreeBSD's map
+already was macOS's for the numbers both have) and `rdx` for `pipe`, `fork`/`vfork` (the
+child sees `rdx = 1`); Mach results are written raw (`F_RAW` entries; the carry flag is
+left alone), as is `ulock_wait`'s `ULF_NO_ERRNO`.
+- **F calls** (166 numbers that are FreeBSD's call of the same name and layout) reuse
+  FreeBSD's entries when they are bridged to Linux or kernel-local and need no FreeBSD
+  layout (`macos::FROM_FREEBSD`, 91 of them, checked against the table at compile time).
+- **T calls** translated in the kernel for stage 1 (`mac_calls.rs`: 65 handlers for 82 BSD numbers): open
+  flags and the `*at` family (`AT_FDCWD` is -2 on macOS), `fcntl` (incl. `F_GETPATH`,
+  `F_FULLFSYNC`, the code-signing commands as no-ops), `stat64`/`fstat64`/`lstat64`/
+  `fstatat64`, `statfs64`, `getdirentries64`, `getattrlist`/`fgetattrlist`/`getattrlistat`
+  (the common, directory and file attributes libc and Foundation ask for), `mmap` flags
+  (`MAP_ANON`'s tag in the descriptor), `madvise`, `msync`, `sigaction` with `sa_tramp`,
+  `sigprocmask`/`sigpending`/`sigsuspend`/`sigwait`, the signal frame and `sigreturn`
+  (XNU's `sendsig` layout: `ucontext64`, `__siginfo`, `mcontext64` with FXSAVE; the
+  trampoline gets handler, infostyle, signal, siginfo, ucontext and a token in rdi, rsi, rdx,
+  rcx, r8, r9; `sysretq` cannot load rcx, so a macOS frame built at a system call's return
+  leaves by `iretq`: `personality::leave_signal_frame`), `setitimer`,
+  `select`, `utimes` (32-bit `tv_usec`), terminal `ioctl`s (macOS `termios` with 64-bit
+  flags), `sysctl`/`sysctlbyname` (a tree of the names libSystem, dyld and the base tools
+  read: `kern.osrelease` 20.6.0, `kern.osproductversion` 11.7.10, `hw.*`, `machdep.cpu.*`,
+  `name2oid`), `ulock_wait/wake` on futexes, `csops` (every program "valid", nothing
+  enforced), `shared_region_check_np` (no shared cache: dyld loads files, 6.2),
+  `thread_selfid`, `bsdthread_register`, `__pthread_kill`, `abort_with_payload`,
+  `getentropy`, `gethostuuid`. These layouts move into the services with the rest of the
+  macOS front end in stage 2 (decision 39's rule: layouts belong to the owning service);
+  today the services see a macOS caller as Linux.
+- **machdep 3** (`thread_fast_set_cthread_self`) sets the thread's `%gs` base
+  (`ARCH_SET_GS`, Wine's per-thread GS) and returns XNU's selector.
+
+**Mach traps** (`mach_traps.rs`, stage 1's kernel shim, 41 trap numbers): `mach_task_self`, `host_self`,
+`thread_self` (`tid << 8 | 7`), `mach_reply_port`, the port right traps answered as success,
+`mach_vm_allocate/map/deallocate/protect` as anonymous memory, `mach_timebase_info` (1/1),
+`mach_wait_until`, `clock_sleep`, `swtch_pri`/`thread_switch`, and `mach_msg` for the kernel
+MIG requests libSystem's start-up sends (`host_info`, `host_page_size`, `task_info`); others
+get `MIG_BAD_ID` with one log line per message id, a receive with nothing queued times out.
+The class-1 entries are ordinary table entries: switching them to route `R_MACH`
+(mach-server) is a table change.
+
+**Review fixes (wave 15 stage 1, before the merge).** `sigreturn` clears MXCSR's reserved
+bits (FXRSTOR would fault in ring 0); `sigaction` refuses a handler or `sa_tramp` at or above
+the end of user space (EINVAL), and for every personality a signal frame whose handler or
+stack is not a user address kills the program with SIGSEGV (`proc::frame_target_ok`) instead
+of leaving by `sysretq`/`iretq` to it. The commpage does **not** advertise AVX, AVX2, FMA or
+F16C yet: the frame carries FXSAVE's 512 bytes only (no `x86_avx_state64`), so libSystem
+takes its SSE paths until stage 2 adds the AVX frame flavour. `apple[]`'s `ptr_munge`,
+`stack_guard` and `malloc_entropy` and the `sigreturn` token key come from the kernel's
+CSPRNG. A secure exec (set-ID or file capabilities) makes `issetugid` answer 1 for the
+process and drops `DYLD_*` from the environment. The commpage is ordinary private memory of
+each process (read-only, written at exec; XNU shares one page): its time fields are those
+of exec time plus the TSC, which is all `mach_absolute_time` reads. The loader reads the
+first 64 KiB of a file to parse it: a universal (fat) file whose x86_64 slice or load
+commands lie past that is refused with ENOEXEC (stage 2: read the slice's own head).
+
+### 6.7 mach-server: the decision (wave 15)
+
+**Decision: option 2 of 5.4, darlingserver as a FreeBSD-personality program, reached
+through the native escape (6.5); stage 1's kernel shim stays only for the traps that need
+no server.**
+
+Reasons:
+1. **It is the only option that reuses XNU's own Mach IPC.** Ports, rights, port sets,
+   messages with out-of-line memory and port descriptors, notifications, semaphores,
+   `mk_timer` and the MIG kernel interfaces are tens of thousands of lines in darlingserver
+   (XNU's `osfmk` code driven by microthreads). Darling's own history (an in-kernel
+   reimplementation abandoned for this design) says a rewrite (option 3) is the expensive
+   path; the shim in stage 1 shows how little of it is cheap.
+2. **FreeBSD's C runtime exists on Hydra now** (waves 12–13: libc, libc++, libthr, kqueue
+   in `/freebsd`, Wine runs on it). Option 1 (a C runtime for native servers) would rebuild
+   that for one server.
+3. **darlingserver's Linux parts map onto FreeBSD one for one:** epoll → kqueue (the core's
+   wait sets), eventfd → `EVFILT_USER`, timerfd → `EVFILT_TIMER`, signalfd → `EVFILT_SIGNAL`,
+   pidfd → `procdesc`/`EVFILT_PROC`, memfd → `shm_open(SHM_ANON)`; `process_vm_readv` and
+   ptrace become Hydra's client-memory primitives and `task_regs` through the escape.
+4. **The kernel side stays small and Rust:** the class-1 entries route `R_MACH` to a server
+   endpoint (proposal `0x2A`) with its own worker pool, exactly as the Linux and FreeBSD
+   calls reach their services; blocking receives answer `PENDING` and complete later
+   (wave 4's `SYS_LX_COMPLETE`).
+
+What stage 2 must build for it: the native escape for registered services (bit 30 of `rax`
+in FreeBSD's table, `rax & 0xFFFF` = the native call; refused for anything not registered),
+the `R_MACH` route with copy-in of the message header and small bodies, page grants for
+large out-of-line memory, `LX_NOTE_EXIT` to mach-server, and launchd started from the
+`/macos` root by the admin interface.
+
+Not chosen for stage 1: running darlingserver at all. Stage 1's programs need only the
+start-up traps; the shim answers them in the kernel and is replaced trap by trap.
+
+### 6.8 As built in wave 15 stage 2 step 1 (Group N): libSystem without Darling's emulation
+
+**Milestone (c): an ordinary dynamically linked macOS C program runs through dyld.** The
+libraries are Darling's open-source dyld and libSystem, rebuilt with `-DHYDRA=ON`
+(`tools/personality/build-darling-hydra.sh`, source changes by
+`tools/personality/darling-hydra.py`, all `#ifdef HYDRA`, so a normal Darling build of the
+same tree is unchanged):
+
+- **libsystem_kernel is XNU libsyscall's own.** `syscall_sw.h`, `custom/SYS.h` and the custom
+  stubs (and their generated copies in `gen/bsdsyscalls/`) take Apple's path: `syscall` with
+  the class in `rax`, the carry flag for errors, `rdx` for the second result. Mach traps are
+  class 1, `thread_fast_set_cthread_self` machdep 3. `mach_absolute_time` reads the commpage
+  (XNU's `wrappers/mach_absolute_time.S`). No `__linux_syscall`, no darlingserver RPC, no
+  libkqueue, no `sigexc` bridge is linked.
+- **A shim** (`darling-hydra/hydra_shim.c`, built into libsystem_kernel and dyld's static
+  copy) answers the private functions Darling's other libraries still call: dyld's system
+  configuration and sealing (none), `sigexc_setup` (nothing: the kernel delivers BSD
+  signals), `__darling_nanosleep` (XNU's `__semwait_signal` with no semaphores), libSystem's
+  libkqueue hooks (nothing), `voucher_mach_msg_*` (no vouchers), `elfcalls_get_pointer`
+  (none), the sandbox flags (never applied).
+- **The root** (`make-macos-root.sh`): dyld, libSystem.B.dylib and the closure of the
+  dylibs they load (39 dylibs, 3.2 MB gzip'd), plus test programs in `/bin`. libobjc and
+  libresolv are built as their real dylibs (libSystem links their first-pass stubs).
+  `install-macos-root.sh` puts it at the Ubuntu root's `/macos` (as `/freebsd`) with a
+  `macos` wrapper (root: chroot; users: bubblewrap as themselves); hydra-shell's `macos`
+  runs a program there. Only open-source Darling builds go in.
+
+**Kernel calls added** (all kernel-local in stage 2 step 1; pure layouts in
+`mac_layouts.rs`, host-tested in `tests/host-w15-n`):
+
+| Call | How |
+|---|---|
+| `bsdthread_register` | per process: libpthread's entry points, `PTHREAD_SIZE`, TSD offsets (XNU's checks, plus: entry points must be user addresses); the reply asks for ulock mutexes (`_PTHREAD_REG_DEFAULT_USE_ULOCK`) and announces no workqueue or QoS features |
+| `bsdthread_create` | `PTHREAD_START_CUSTOM` only; func, stack, pthread and the start entry are checked below the user end; Linux `clone(VM|FS|FILES|SIGHAND|THREAD|SYSVSEM)`, and the scheduler takes the new thread's registers (rip = `thread_start`, rdi..r9 as XNU, rsi = its port) and `%gs` base (pthread + tsd_offset) under its lock (`mac_thread::take_start`), so no register of the creator leaks into it |
+| `bsdthread_terminate` | unmaps the given stack (user range only), ends the thread |
+| `bsdthread_ctl` | QoS hints accepted, `QOS_MAX_PARALLELISM` = online CPUs |
+| `workq_open`, `workq_kernreturn` | the start-up operations (`QUEUE_NEWSPISUPP`, `SET_EVENT_MANAGER_PRIORITY`, `SHOULD_NARROW`) accepted; thread requests `ENOTSUP` (mach-server's work loops) |
+| `psynch_mutexwait/drop`, `cvwait/signal/broad/clrprepost` | wait queues keyed by (address space, address): a process cannot wait on or wake another's objects; XNU's prepost for a drop before its waiter |
+| `__semwait_signal(_nocancel)` | no semaphores: a timed sleep (`ETIMEDOUT`/`EINTR`); with semaphores `EINVAL` |
+| `kqueue`, `kevent`, `kevent64`, `kevent_qos` | FreeBSD's engine (`fbsd_kq::kevent_core`); the three macOS layouts converted per record, counts bounded (4,096), `EVFILT_USER` -10, timer units, macOS-only `EV_*` flags dropped; `MACHPORT`/`VM`/`EXCEPT` answer `ENOTSUP` records; `KEVENT_FLAG_IMMEDIATE` and `ERROR_EVENTS` only; `kevent_id` `ENOTSUP` |
+| `proc_info` | the caller's `proc_bsdinfo`, `proc_bsdshortinfo`, `proc_taskinfo`, unique ids and path; `LISTPIDS` (others by pid only); another process's details `ESRCH` |
+| `csrctl`, `fsgetpath` | `EPERM` (SIP on), `ENOTSUP` |
+
+**What stays for mach-server (6.7):** Mach IPC beyond the start-up shim, semaphores, workqueue
+threads and workloops (`kevent_id`, `KEVENT_FLAG_WORKQ`), vouchers, `EVFILT_MACHPORT`. Each is
+a table change: the BSD rows above stay; the Mach trap rows move to `R_MACH`. (The Mach
+semaphores built here, traps 33-39 and `semaphore_create`/`destroy`, are kernel wait queues
+of one process, enough for libdispatch's start-up; mach-server takes them over.)
+
+**Tests (2026-12-09):** `tests/linux/machello_test.c` (suite, as root) unpacks its own copy of
+the root and runs `hello` (dyld + libSystem) and `tests/macos/macthreads.c` (4 threads with
+mutex and condition, `nanosleep`, kqueue user/timer events and error records, `kevent64`,
+`kevent_qos`, `proc_pidinfo`/`proc_pidpath`): MACHELLO PASS. The parsers are host-tested in
+`tests/host-w15-n`.
 
 ## 7. Estimates and recommendation
 
