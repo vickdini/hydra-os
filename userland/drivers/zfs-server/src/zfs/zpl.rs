@@ -80,7 +80,13 @@ pub type ZplResult<T> = Result<T, i64>;
 /// # Returns
 /// Linux errno as a negative integer.
 fn io(e: &'static str) -> i64 {
-    crate::kprintln!("[zfs] {}", e);
+    // wave15 GR: the pulled stick of install mode (or a full RAM disk) is said once, not on
+    // every read that meets it
+    static QUIET: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+    let bit = if e == super::toram::LOWER_GONE { 1 } else if e == super::toram::RAM_FULL { 2 } else { 0 };
+    if bit == 0 || QUIET.fetch_or(bit, core::sync::atomic::Ordering::Relaxed) & bit == 0 {
+        crate::kprintln!("[zfs] {}{}", e, if bit == 1 { " (programs reading files outside the installer's set get EIO; said once)" } else { "" });
+    }
     if e.contains("out of space") {
         ENOSPC
     } else {

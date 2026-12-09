@@ -204,6 +204,10 @@ pub const INSTALL_PATHS: &[&str] = &[
     "/usr/share/zoneinfo",
     "/usr/share/X11/xkb",
     "/usr/share/polkit-1",
+    // the device tree the kernel writes into the pool at each start (lsblk and the helper
+    // read /sys; a pulled stick must not empty the installer's disk list) and /etc
+    "/sys",
+    "/etc",
 ];
 
 /// The Linux system's root in the pool (`admin::session::SYSTEM_ROOT`): the paths above are
