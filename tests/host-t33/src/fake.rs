@@ -818,6 +818,20 @@ pub mod linux_stubs {
         pub fn process_exists(pid: u64) -> bool {
             PROCS.lock().contains_key(&pid)
         }
+        // wave15 GN begin: what mac_thread/mac_proc ask (the fake has no parents or zombies)
+        pub fn has_exited(_pid: u64) -> bool {
+            false
+        }
+        pub fn getppid() -> i64 {
+            1
+        }
+        pub fn parent_of(_pid: u64) -> u64 {
+            1
+        }
+        pub fn visible_pids() -> Vec<u64> {
+            PROCS.lock().keys().copied().collect()
+        }
+        // wave15 GN end
         pub fn post_with_info(pid: u64, sig: u32, code: i32, spid: u32, suid: u32, value: u64) -> bool {
             crate::fake::POSTED.with_borrow_mut(|v| v.push((pid, sig, code, spid, suid, value)));
             process_exists(pid)

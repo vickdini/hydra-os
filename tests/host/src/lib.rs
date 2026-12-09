@@ -708,6 +708,10 @@ pub mod personality {
     pub fn on_close(_fd: usize, _id: usize) {}
     }
     /// *stub* wave13 GFX: jails (none on the host).
+    /// *stub* (wave15 GN) The macOS thread tables: nothing kept here.
+    pub mod mac_thread {
+        pub fn on_exit(_pid: u64) {}
+    }
     pub mod fbsd_jail {
         pub fn sees(_caller: u64, _pid: u64) -> bool {
             true

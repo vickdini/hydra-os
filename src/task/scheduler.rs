@@ -1322,6 +1322,41 @@ impl Scheduler {
             child_segs.fs = 0;
             child_segs.tls_base = newtls; // wave13 GFW (FreeBSD's thr_new tls_base)
         }
+        // wave15 GN begin: a macOS thread from bsdthread_create starts at libpthread's
+        // thread_start with XNU's registers (rsi = its own port) and its TSD in %gs, none of
+        // its creator's registers
+        if parent_pers == super::tcb::TaskPersonality::MacOs {
+            if let Some((s, port)) = crate::personality::mac_thread::take_start(parent_tid, child_id.0 as u64) {
+                regs.rip = s.rip;
+                regs.rsp = s.rsp;
+                regs.rdi = s.rdi;
+                regs.rsi = port;
+                regs.rdx = s.rdx;
+                regs.rcx = s.rcx;
+                regs.r8 = s.r8;
+                regs.r9 = s.r9;
+                regs.r10 = 0;
+                regs.r11 = 0;
+                regs.rax = 0;
+                regs.rbp = 0;
+                if s.gs != 0 {
+                    // (the child's saved state only: the CPU's MSR is still the creator's)
+                    child_segs.gs = 0;
+                    child_segs.gs_base = s.gs;
+                }
+                // Its port in its TSD before it runs (XNU's copyout; the creator's address
+                // space is the current one, as for CLONE_PARENT_SETTID below)
+                if s.port_slot != 0 && crate::memory::vm::prefault_current(s.port_slot, 8, true) {
+                    unsafe { core::ptr::write_unaligned(s.port_slot as *mut u64, port) };
+                }
+            }
+            if flags & CLONE_THREAD == 0 {
+                // fork/vfork: the child keeps libpthread's registration, copied before it can
+                // run (and exec, or create a thread)
+                crate::personality::mac_thread::on_fork(parent_tgid, child_id.0 as u64);
+            }
+        }
+        // wave15 GN end
         let child_ldt = self.tasks[curr_idx].ldt.as_ref().and_then(|h| {
             if flags & CLONE_VM != 0 {
                 Some(h.clone())

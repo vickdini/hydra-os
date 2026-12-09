@@ -654,6 +654,10 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     if autoreap {
         procs.remove(&pid);
     }
+    // wave15 GN: macOS registration, semaphores, psynch objects (after the process table is
+    // let go: mac_thread's tables never nest with it)
+    drop(procs);
+    crate::personality::mac_thread::on_exit(pid);
 }
 
 /// Whether process `pid` is the init of its PID namespace (`clone(CLONE_PARENT)` is

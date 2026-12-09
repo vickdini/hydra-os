@@ -80,8 +80,12 @@ pub mod umtx;
 pub mod mac_abi;
 pub mod mac_attr;
 pub mod mac_calls;
+pub mod mac_kq; // wave15 GN
+pub mod mac_layouts; // wave15 GN
+pub mod mac_proc; // wave15 GN
 pub mod mac_names;
 pub mod mac_sysctl;
+pub mod mac_thread; // wave15 GN
 pub mod mach_traps;
 pub mod macho;
 pub mod macos;
