@@ -188,7 +188,8 @@ static int ls_line_ok(const char *out, const char *path, const char *name)
     struct tm tm;
     gmtime_r(&sb.st_mtime, &tm);
     time_t now = time(NULL);
-    if (sb.st_mtime > now - 180 * 86400 && sb.st_mtime < now + 180 * 86400)
+    /* FreeBSD ls(1): SIXMONTHS = (365 / 2) * 86400 (182 days), recent if ftime + SIXMONTHS > now && ftime < now + SIXMONTHS */
+    if (sb.st_mtime + (365 / 2) * 86400 > now && sb.st_mtime < now + (365 / 2) * 86400)
         strftime(tbuf, sizeof tbuf, "%b %e %H:%M", &tm);
     else
         strftime(tbuf, sizeof tbuf, "%b %e %Y", &tm);
