@@ -81,6 +81,8 @@ static INPUT_SERVER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR
 // wave6 G19 begin
 /// The test service (wave 6: a second Linux service, `userland/drivers/svc-test`).
 static SVC_TEST_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/drivers/x86_64-unknown-none/release/svc-test"));
+// wave15 GO: mach-server (macOS Mach IPC, `userland/drivers/mach-server`)
+static MACH_SERVER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/drivers/x86_64-unknown-none/release/mach-server"));
 // wave6 G19 end
 // wave8 GT begin
 /// tty-server (wave 8: the terminals, `userland/drivers/tty-server`).
@@ -411,6 +413,13 @@ fn display_server_args() -> Option<Vec<String>> {
 fn svc_test_args() -> Option<Vec<String>> {
     Some(alloc::vec![String::from("workers=2")])
 }
+
+// wave15 GO begin
+/// mach-server: always started (four workers; its waiting calls hold none).
+fn mach_server_args() -> Option<Vec<String>> {
+    Some(alloc::vec![String::from("workers=4")])
+}
+// wave15 GO end
 // wave6 G19 end
 
 // wave8 GT begin
@@ -1011,6 +1020,17 @@ pub fn supervisor_init() {
         ));
         service::set_signal_hook(crate::ipc::protocol::ENDPOINT_SVC_TEST, crate::lx::on_signal_for::<{ crate::ipc::protocol::ENDPOINT_SVC_TEST }>);
         // wave6 G19 end
+        // wave15 GO begin: mach-server (macOS Mach IPC): it keeps nothing, so a restart fails
+        // its calls in flight and the rights programs held (FailObjects); new calls wait for it
+        sup.services.push(
+            ServiceDescriptor::new("mach_server", crate::ipc::protocol::ENDPOINT_MACH_SERVER, MACH_SERVER_ELF, mach_server_args, no_grants).linux_service(
+                crate::ipc::protocol::LXS_MACH,
+                crate::lx::restart::RestartClass::FailObjects,
+                "mach",
+            ),
+        );
+        service::set_signal_hook(crate::ipc::protocol::ENDPOINT_MACH_SERVER, crate::lx::on_signal_for::<{ crate::ipc::protocol::ENDPOINT_MACH_SERVER }>);
+        // wave15 GO end
         // wave8 GI begin: the input service (`/dev/input/event*`, fed by the kernel's raw input
         // ring): Transparent, so programs' event-device descriptors survive one crash
         sup.services.push(

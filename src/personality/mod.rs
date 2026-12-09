@@ -87,6 +87,7 @@ pub mod mac_names;
 pub mod mac_sysctl;
 pub mod mac_thread; // wave15 GN
 pub mod mach_traps;
+pub mod mach_msg; // wave15 GO: Mach message layouts (shared with mach-server)
 pub mod macho;
 pub mod macos;
 // wave15 GM end

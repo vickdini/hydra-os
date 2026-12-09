@@ -22,9 +22,17 @@
 //!   given, else `MACH_RCV_INTERRUPTED`: real queues are mach-server's.
 //! - **Port rights**: accepted and counted, not kept (stage 2).
 //! - **Time**: the timebase is 1/1 (nanoseconds, as the commpage says); `mach_wait_until` sleeps.
+//!
+//! **Stage 2 step 2 (wave15 GO): mach-server.** Port rights, port sets, messages between
+//! ports, notifications, the task port's port and special-port requests and the semaphores
+//! are mach-server's (`userland/drivers/mach-server`, design 6.9): the trap entries below
+//! forward them (`LX_MACH_*`, Hydra-private numbers routed to service `LXS_MACH`) and only
+//! translate the answers. What stays here: the fixed self names, virtual memory, time,
+//! yields, `pid_for_task`, and the kernel objects' requests that need kernel data
+//! (`host_info`, `host_page_size`, `host_get_clock_service`, `task_info`, `clock_get_time`)
+//! when they come as a send with the receive of the reply (MIG's form).
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::{linux_call, Ret};
 use crate::arch::syscall::SyscallFrame;
@@ -81,49 +89,53 @@ ids! {
     // wave15 GN: Mach semaphores (mac_thread)
     L_SEM_SIGNAL = 1224, L_SEM_SIGNAL_ALL = 1225, L_SEM_WAIT = 1226, L_SEM_WAIT_SIGNAL = 1227,
     L_SEM_TIMEDWAIT = 1228, L_SEM_TIMEDWAIT_SIGNAL = 1229,
+    // wave15 GO: forwarded to mach-server
+    L_PORT_FWD = 1230, L_SEM_FWD = 1231,
 }
 
 /// The traps: (number, handler).
-pub const ROWS: [(u16, u16); 41] = [
+pub const ROWS: [(u16, u16); 42] = [
     (10, L_VM_ALLOCATE),
     (12, L_VM_DEALLOCATE),
     (14, L_VM_PROTECT),
     (15, L_VM_MAP),
-    (16, L_PORT_ALLOCATE),
-    (17, L_PORT_OK),   // _kernelrpc_mach_port_destroy
-    (18, L_PORT_OK),   // _kernelrpc_mach_port_deallocate
-    (19, L_PORT_OK),   // _kernelrpc_mach_port_mod_refs
-    (20, L_PORT_OK),   // _kernelrpc_mach_port_move_member
-    (21, L_PORT_OK),   // _kernelrpc_mach_port_insert_right
-    (22, L_PORT_OK),   // _kernelrpc_mach_port_insert_member
-    (23, L_PORT_OK),   // _kernelrpc_mach_port_extract_member
-    (24, L_PORT_CONSTRUCT),
-    (25, L_PORT_OK),   // _kernelrpc_mach_port_destruct
-    (26, L_REPLY_PORT),
+    // wave15 GO: the port-right traps go to mach-server
+    (16, L_PORT_FWD),  // _kernelrpc_mach_port_allocate
+    (17, L_PORT_FWD),  // _kernelrpc_mach_port_destroy
+    (18, L_PORT_FWD),  // _kernelrpc_mach_port_deallocate
+    (19, L_PORT_FWD),  // _kernelrpc_mach_port_mod_refs
+    (20, L_PORT_FWD),  // _kernelrpc_mach_port_move_member
+    (21, L_PORT_FWD),  // _kernelrpc_mach_port_insert_right
+    (22, L_PORT_FWD),  // _kernelrpc_mach_port_insert_member
+    (23, L_PORT_FWD),  // _kernelrpc_mach_port_extract_member
+    (24, L_PORT_FWD),  // _kernelrpc_mach_port_construct
+    (25, L_PORT_FWD),  // _kernelrpc_mach_port_destruct
+    (26, L_PORT_FWD),  // mach_reply_port
     (27, L_THREAD_SELF),
     (28, L_TASK_SELF),
     (29, L_HOST_SELF),
     (31, L_MSG),
     (32, L_MSG),       // mach_msg_overwrite_trap
-    (33, L_SEM_SIGNAL),     // semaphore_signal_trap (wave15 GN: real semaphores)
-    (34, L_SEM_SIGNAL_ALL), // semaphore_signal_all_trap
-    (35, L_SEM_SIGNAL),     // semaphore_signal_thread_trap (any one waiter)
-    (36, L_SEM_WAIT),       // semaphore_wait_trap
-    (37, L_SEM_WAIT_SIGNAL), // semaphore_wait_signal_trap
-    (38, L_SEM_TIMEDWAIT),  // semaphore_timedwait_trap
-    (39, L_SEM_TIMEDWAIT_SIGNAL), // semaphore_timedwait_signal_trap
-    (40, L_ATTRIBUTES), // _kernelrpc_mach_port_get_attributes_trap
-    (41, L_PORT_OK),   // _kernelrpc_mach_port_guard_trap
-    (42, L_PORT_OK),   // _kernelrpc_mach_port_unguard_trap
+    (33, L_SEM_FWD),   // semaphore_signal_trap (wave15 GO: mach-server's semaphores)
+    (34, L_SEM_FWD),   // semaphore_signal_all_trap
+    (35, L_SEM_FWD),   // semaphore_signal_thread_trap (any one waiter)
+    (36, L_SEM_FWD),   // semaphore_wait_trap
+    (37, L_SEM_FWD),   // semaphore_wait_signal_trap
+    (38, L_SEM_FWD),   // semaphore_timedwait_trap
+    (39, L_SEM_FWD),   // semaphore_timedwait_signal_trap
+    (40, L_PORT_FWD),  // _kernelrpc_mach_port_get_attributes_trap
+    (41, L_PORT_FWD),  // _kernelrpc_mach_port_guard_trap
+    (42, L_PORT_FWD),  // _kernelrpc_mach_port_unguard_trap
     (45, L_TASK_FOR_PID),
     (46, L_PID_FOR_TASK),
     (47, L_MSG2),
-    (50, L_REPLY_PORT), // thread_get_special_reply_port
+    (50, L_PORT_FWD),  // thread_get_special_reply_port
     (59, L_YIELD),     // swtch_pri
     (60, L_YIELD),     // swtch
     (61, L_YIELD),     // syscall_thread_switch
     (62, L_CLOCK_SLEEP),
-    (76, L_PORT_TYPE),
+    (76, L_PORT_FWD),  // _kernelrpc_mach_port_type_trap
+    (77, L_PORT_FWD),  // _kernelrpc_mach_port_request_notification_trap
     (89, L_TIMEBASE),
     (90, L_WAIT_UNTIL),
 ];
@@ -185,14 +197,6 @@ pub fn thread_port_tid(name: u64) -> Option<u64> {
     }
 }
 
-/// Receive rights handed out so far (names `n << 8 | 0x0B`, system-wide unique).
-static NEXT_PORT: AtomicU32 = AtomicU32::new(1);
-
-fn new_port() -> u32 {
-    let n = NEXT_PORT.fetch_add(1, Ordering::Relaxed) & 0xFF_FFFF;
-    (n << 8) | 0x0B
-}
-
 fn lx(nr: u64, a: [u64; 6]) -> i64 {
     linux_call(nr, a)
 }
@@ -218,53 +222,11 @@ pub fn call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
         L_TASK_SELF => TASK_SELF as i64,
         L_HOST_SELF => HOST_SELF as i64,
         L_THREAD_SELF => thread_port(crate::compat::linux::proc::current_ids().0) as i64,
-        L_REPLY_PORT => new_port() as i64,
+        // wave15 GO begin: mach-server's
+        L_PORT_FWD => port_fwd(f, a),
+        L_SEM_FWD => sem_fwd(f, a),
+        // wave15 GO end
         L_NULL_PORT => 0,
-        L_PORT_ALLOCATE => {
-            // (target, right, name*)
-            if !is_self(a[0]) {
-                KERN_INVALID_ARGUMENT
-            } else if put32(a[2], new_port()) {
-                KERN_SUCCESS
-            } else {
-                KERN_INVALID_ADDRESS
-            }
-        }
-        L_PORT_CONSTRUCT => {
-            // (target, options*, context, name*)
-            if !is_self(a[0]) {
-                KERN_INVALID_ARGUMENT
-            } else if put32(a[3], new_port()) {
-                KERN_SUCCESS
-            } else {
-                KERN_INVALID_ADDRESS
-            }
-        }
-        L_PORT_OK => KERN_SUCCESS,
-        L_PORT_TYPE => {
-            // (target, name, type*): a receive right (MACH_PORT_TYPE_RECEIVE)
-            if put32(a[2], 0x2_0000) {
-                KERN_SUCCESS
-            } else {
-                KERN_INVALID_ADDRESS
-            }
-        }
-        L_ATTRIBUTES => KERN_FAILURE,
-        L_SEM_OK => KERN_SUCCESS,
-        // wave15 GN begin: Mach semaphores (the names semaphore_create gave this process)
-        L_SEM_SIGNAL => super::mac_thread::sem_signal(a[0] as u32, false),
-        L_SEM_SIGNAL_ALL => super::mac_thread::sem_signal(a[0] as u32, true),
-        L_SEM_WAIT => super::mac_thread::sem_wait(a[0] as u32, None),
-        L_SEM_WAIT_SIGNAL => match super::mac_thread::sem_signal(a[1] as u32, false) {
-            KERN_SUCCESS => super::mac_thread::sem_wait(a[0] as u32, None),
-            e => e,
-        },
-        L_SEM_TIMEDWAIT => super::mac_thread::sem_wait(a[0] as u32, Some((a[1] as u32 as u64).saturating_mul(1_000_000_000).saturating_add((a[2] as u32 as u64).min(999_999_999)))),
-        L_SEM_TIMEDWAIT_SIGNAL => match super::mac_thread::sem_signal(a[1] as u32, false) {
-            KERN_SUCCESS => super::mac_thread::sem_wait(a[0] as u32, Some((a[2] as u32 as u64).saturating_mul(1_000_000_000).saturating_add((a[3] as u32 as u64).min(999_999_999)))),
-            e => e,
-        },
-        // wave15 GN end
         L_VM_ALLOCATE => vm_allocate(a[0], a[1], a[2], a[3]),
         L_VM_MAP => vm_map(a[0], a[1], a[2], a[3], a[4], a[5]),
         L_VM_DEALLOCATE => {
@@ -363,7 +325,20 @@ fn vm_map(target: u64, addrp: u64, size: u64, mask: u64, flags: u64, prot: u64) 
     let anywhere = flags & 1 != 0;
     let align = (mask | 0xFFF).saturating_add(1);
     const PRIVATE_ANON: u64 = 0x02 | 0x20;
-    let addr = if !anywhere {
+    // wave15 GO: VM_FLAGS_ANYWHERE searches from the hint (XNU); libmalloc's entropic range
+    // depends on it (without, its region loop runs ~500k times shrinking the range)
+    let hinted = if anywhere && want != 0 {
+        let at = want.checked_add(align - 1).map(|a| a & !(align - 1));
+        at.and_then(|at| {
+            let r = lx(9, [at, size, prot & 7, PRIVATE_ANON | 0x10_0000, u64::MAX, 0]);
+            (r >= 0 && r as u64 == at).then_some(at)
+        })
+    } else {
+        None
+    };
+    let addr = if let Some(a) = hinted {
+        a
+    } else if !anywhere {
         // MAP_FIXED_NOREPLACE: XNU fails rather than replacing a mapping
         let r = lx(9, [want, size, prot & 7, PRIVATE_ANON | 0x10_0000, u64::MAX, 0]);
         if r < 0 {
@@ -438,8 +413,6 @@ fn wait_until(f: &SyscallFrame, deadline: u64) -> i64 {
 const MACH_SEND_MSG: u64 = 1;
 /// `MACH_RCV_MSG`.
 const MACH_RCV_MSG: u64 = 2;
-/// `MACH_RCV_TIMEOUT`.
-const MACH_RCV_TIMEOUT: u64 = 0x100;
 
 /// A message header (`mach_msg_header_t`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -547,36 +520,8 @@ pub fn kernel_rpc(dest: u32, id: i32, body: &[u8], ncpu: u32, memsize: u64, pid:
             }
             _ => r.extend_from_slice(&(KERN_INVALID_ARGUMENT as u32).to_le_bytes()),
         },
-        // task_get_special_port(task, which) -> a send right: TASK_KERNEL_PORT 1 and
-        // TASK_NAME_PORT 3 the task, TASK_HOST_PORT 2 the host; the bootstrap port (4) and
-        // the rest MACH_PORT_NULL (no launchd before mach-server)
-        (TASK_SELF, 3409) => {
-            let name = match rd(8) {
-                1 | 3 => TASK_SELF,
-                2 => HOST_SELF,
-                _ => 0,
-            };
-            r.clear();
-            r.extend_from_slice(&1u32.to_le_bytes());
-            r.extend_from_slice(&name.to_le_bytes());
-            r.extend_from_slice(&[0, 0, 0, 0, 0, 0, 17, 0]);
-        }
-        // semaphore_create(task, policy, value) -> a send right (complex reply, as above)
-        (TASK_SELF, 3418) => match super::mac_thread::sem_create(new_port(), rd(12) as i32) {
-            Some(name) => {
-                r.clear();
-                r.extend_from_slice(&1u32.to_le_bytes());
-                r.extend_from_slice(&name.to_le_bytes());
-                r.extend_from_slice(&[0, 0, 0, 0, 0, 0, 17, 0]);
-            }
-            None => r.extend_from_slice(&(KERN_INVALID_ARGUMENT as u32).to_le_bytes()),
-        },
-        // semaphore_destroy(task, semaphore): a complex request (descriptor count, the
-        // semaphore's port descriptor) -> RetCode
-        (TASK_SELF, 3419) => {
-            let ok = rd(0) == 1 && super::mac_thread::sem_destroy(rd(4));
-            r.extend_from_slice(&(if ok { 0 } else { KERN_INVALID_ARGUMENT as u32 }).to_le_bytes());
-        }
+        // (wave15 GO: task_get_special_port, semaphore_create/destroy and the port requests
+        // to the task port are mach-server's: `mach_msg::server_task_request`)
         // clock_get_time(clock) -> (RetCode, mach_timespec_t {u32 sec, i32 nsec})
         (CLOCK_SYSTEM | CLOCK_CALENDAR, 1000) => {
             let ns = if dest == CLOCK_SYSTEM {
@@ -600,26 +545,154 @@ pub fn kernel_rpc(dest: u32, id: i32, body: &[u8], ncpu: u32, memsize: u64, pid:
 /// wave15 GN: whether the kernel's reply to `(dest, id)` carries descriptors
 /// (`MACH_MSGH_BITS_COMPLEX`): `host_get_clock_service`'s port.
 fn reply_complex(dest: u32, id: i32, body: &[u8]) -> bool {
-    ((dest == HOST_SELF && id == 206) || (dest == TASK_SELF && (id == 3418 || id == 3409))) && body.len() == 16
+    dest == HOST_SELF && id == 206 && body.len() == 16
 }
 
-/// The trailer a receiver asked for (`MACH_RCV_TRAILER_ELEMENTS(n)` in the option's bits
-/// 24-27): its size.
+/// The trailer a receiver asked for: its size (wave15 GO: `mach_msg::trailer_size`, XNU's
+/// `REQUESTED_TRAILER_SIZE`).
 pub fn trailer_size(option: u64) -> usize {
-    match (option >> 24) & 0xF {
-        0 => 8,
-        1 => 12,
-        2 => 20,
-        3 => 36,
-        4 => 44,
-        5 | 6 => 52,
-        _ => 68,
+    super::mach_msg::trailer_size(option)
+}
+
+/// Whether a message to `dest` with id `id` is the kernel's to answer (a kernel object
+/// whose request needs kernel data), not mach-server's.
+pub fn kernel_object(dest: u32, id: i32) -> bool {
+    match dest {
+        TASK_SELF => !super::mach_msg::server_task_request(id),
+        HOST_SELF | CLOCK_SYSTEM | CLOCK_CALENDAR => true,
+        d => thread_port_tid(d as u64).is_some(),
     }
 }
 
 /// `mach_msg_trap(msg, option, send_size, rcv_size, rcv_name, timeout, notify)`.
 fn mach_msg(f: &SyscallFrame, a: [u64; 6]) -> i64 {
     let [msg, option, send_size, rcv_size, rcv_name, timeout] = super::mac_abi::mach_msg_args(a);
+    if option & MACH_SEND_MSG != 0 {
+        if send_size < 24 || send_size % 4 != 0 {
+            return 0x1000_0008; // MACH_SEND_MSG_TOO_SMALL
+        }
+        let Ok(hb) = copy_in(msg, 24) else { return 0x1000_0002 }; // MACH_SEND_INVALID_DATA
+        let Some(h) = Header::parse(&hb) else { return MACH_SEND_INVALID_HEADER };
+        if kernel_object(h.remote, h.id) {
+            return kernel_msg(f, [msg, option, send_size, rcv_size, rcv_name, timeout]);
+        }
+    }
+    msg_fwd([msg, option, send_size, rcv_size, rcv_name, timeout])
+}
+
+/// wave15 GO: a message for mach-server: the send, the receive, out-of-line regions mapped
+/// for the receiver, and the sender's regions given up after the send (`deallocate`).
+fn msg_fwd(a: [u64; 6]) -> i64 {
+    use super::mach_msg as mm;
+    let [msg, mut option, send_size, rcv_size, rcv_name, timeout] = a;
+    // The sender's regions to give up once sent: read before the call (a combined receive
+    // overwrites the buffer)
+    let mut dealloc: Vec<(u64, u64)> = Vec::new();
+    if option & MACH_SEND_MSG != 0 && send_size as usize <= mm::MSG_MAX {
+        let want = (send_size as usize).min(mm::HEADER + 4 + 16 * mm::DESC_MAX);
+        if let Ok(b) = copy_in(msg, want) {
+            if let Some(h) = mm::Header::parse(&b) {
+                if h.complex() {
+                    let mut padded = b.clone();
+                    padded.resize(send_size as usize & !3, 0);
+                    if let Ok((_, body)) = mm::parse(&padded) {
+                        for d in body.descs {
+                            match d {
+                                mm::Desc::Ool { addr, size, dealloc: true, .. } if size > 0 => dealloc.push((addr, size as u64)),
+                                mm::Desc::OolPorts { addr, count, dealloc: true, .. } if count > 0 => dealloc.push((addr, count as u64 * 4)),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut sent = false;
+    let mut r = lx(crate::ipc::protocol::LX_MACH_MSG, [msg, option, send_size, rcv_size, rcv_name, timeout]);
+    loop {
+        if option & MACH_SEND_MSG != 0 && !sent && r >= 0 && !(0x1000_0000..0x1000_4000).contains(&r) {
+            sent = true;
+            for &(addr, size) in &dealloc {
+                if let Some((p, n)) = super::mac_abi::page_span(addr, size) {
+                    lx(11, [p, n, 0, 0, 0, 0]);
+                }
+            }
+        }
+        if r < 0 {
+            // the service could not answer (a signal, a restart): Mach's codes for it
+            let interrupted = matches!(r, -4 | -512 | -513 | -514 | -516);
+            return match (option & MACH_SEND_MSG != 0 && !sent, interrupted) {
+                (true, true) => 0x1000_0007,  // MACH_SEND_INTERRUPTED
+                (true, false) => 0x1000_0003, // MACH_SEND_INVALID_DEST
+                (false, true) => MACH_RCV_INTERRUPTED,
+                (false, false) => 0x1000_4009, // MACH_RCV_PORT_DIED
+            };
+        }
+        if r == mm::next::RCV_READY || r == mm::next::SEND_DONE {
+            option &= !MACH_SEND_MSG;
+            if option & MACH_RCV_MSG == 0 {
+                return KERN_SUCCESS;
+            }
+            r = lx(crate::ipc::protocol::LX_MACH_MSG, [msg, option, 0, rcv_size, rcv_name, timeout]);
+            continue;
+        }
+        if r > 0 && r & mm::next::STAGE == mm::next::STAGE {
+            // out-of-line regions: map them in this process, then take the message
+            let pages = (r & mm::next::STAGE_PAGES) as u64;
+            let len = pages * 4096;
+            const PRIVATE_ANON: u64 = 0x02 | 0x20;
+            let base = lx(9, [0, len, 3, PRIVATE_ANON, u64::MAX, 0]);
+            let base = if base < 0 { 0 } else { base as u64 };
+            let r2 = lx(crate::ipc::protocol::LX_MACH_MSG_OOL, [msg, option & !MACH_SEND_MSG, rcv_size, rcv_name, base, if base == 0 { 0 } else { len }]);
+            if r2 != KERN_SUCCESS && base != 0 {
+                lx(11, [base, len, 0, 0, 0, 0]);
+            }
+            return if r2 < 0 { 0x1000_4008 } else { r2 };
+        }
+        return r;
+    }
+}
+
+/// wave15 GO: a port-right trap for mach-server (the trap number from `rax`); the 7-argument
+/// `mach_port_request_notification` is packed into six.
+fn port_fwd(f: &SyscallFrame, a: [u64; 6]) -> i64 {
+    let trap = super::mac_abi::decode(f.rax).map_or(0, |i| i - super::mac_abi::MACH_BASE);
+    let args = if trap == 77 {
+        // (task, name, msgid, sync, notify, notifyPoly, previous*): previous on the stack
+        let prev = super::mac_layouts::stack_arg_addr(f.rsp, 7).and_then(|p| copy_in(p, 8).ok()).map(|b| u64::from_le_bytes(b[..8].try_into().unwrap()));
+        let Some(prev) = prev else { return KERN_INVALID_ADDRESS };
+        [trap, (a[0] & 0xFFFF_FFFF) | a[1] << 32, (a[2] & 0xFFFF_FFFF) | a[3] << 32, (a[4] & 0xFFFF_FFFF) | (a[5] & 0xFF) << 32, prev, 0]
+    } else {
+        [trap, a[0], a[1], a[2], a[3], a[4]]
+    };
+    let r = lx(crate::ipc::protocol::LX_MACH_PORT, args);
+    if r < 0 {
+        KERN_FAILURE
+    } else {
+        r
+    }
+}
+
+/// wave15 GO: a semaphore trap for mach-server.
+fn sem_fwd(f: &SyscallFrame, a: [u64; 6]) -> i64 {
+    let trap = super::mac_abi::decode(f.rax).map_or(0, |i| i - super::mac_abi::MACH_BASE);
+    match lx(crate::ipc::protocol::LX_MACH_SEM, [trap, a[0], a[1], a[2], a[3], a[4]]) {
+        -4 | -512 | -513 | -514 | -516 => 14, // KERN_ABORTED
+        r if r < 0 => KERN_FAILURE,
+        r => r,
+    }
+}
+
+/// wave15 GO: signals Mach semaphore `name` of the calling process (`bsdthread_terminate`).
+pub fn sem_signal(name: u32) {
+    lx(crate::ipc::protocol::LX_MACH_SEM, [33, name as u64, 0, 0, 0, 0]);
+}
+
+/// A message to a kernel object (stage 1's answers): the reply goes straight to the
+/// caller's receive of it.
+fn kernel_msg(f: &SyscallFrame, a: [u64; 6]) -> i64 {
+    let [msg, option, send_size, rcv_size, rcv_name, timeout] = a;
     let mut reply: Option<(Header, Vec<u8>)> = None;
     if option & MACH_SEND_MSG != 0 {
         if send_size < 24 || send_size > 64 * 1024 || send_size % 4 != 0 {
@@ -628,11 +701,6 @@ fn mach_msg(f: &SyscallFrame, a: [u64; 6]) -> i64 {
         let Ok(b) = copy_in(msg, send_size as usize) else { return MACH_SEND_INVALID_HEADER };
         let Some(h) = Header::parse(&b) else { return MACH_SEND_INVALID_HEADER };
         let dest = h.remote;
-        let is_kobj = dest == TASK_SELF || dest == HOST_SELF || dest == CLOCK_SYSTEM || dest == CLOCK_CALENDAR || thread_port_tid(dest as u64).is_some(); // wave15 GN: clocks
-        if !is_kobj {
-            log_msg("send", dest, h.id);
-            return MACH_SEND_INVALID_DEST;
-        }
         let ncpu = crate::arch::smp::online() as u32;
         let memsize = crate::memory::frame_allocator::FRAME_ALLOCATOR.lock().total_usable_memory();
         let pid = crate::compat::linux::proc::current_ids().1 as u32;
@@ -655,39 +723,32 @@ fn mach_msg(f: &SyscallFrame, a: [u64; 6]) -> i64 {
     }
     if option & MACH_RCV_MSG != 0 {
         match reply {
-            Some((rh, body)) => {
+            Some((rh, body)) if rh.local == rcv_name as u32 => {
                 let tsize = trailer_size(option);
                 let need = rh.size as usize;
-                if (rcv_size as usize) < need {
+                if (rcv_size as usize) < need + tsize {
                     return MACH_RCV_TOO_LARGE;
                 }
                 let mut out = Vec::with_capacity(need + tsize);
                 out.extend_from_slice(&rh.bytes());
                 out.extend_from_slice(&body);
-                // mach_msg_trailer: type 0, size; the rest zero (sequence 0, sender: root)
-                let room = (rcv_size as usize).saturating_sub(need).min(tsize);
-                if room >= 8 {
-                    let mut t = alloc::vec![0u8; room];
-                    t[4..8].copy_from_slice(&(tsize as u32).to_le_bytes());
-                    out.extend_from_slice(&t);
-                }
+                let ids = super::mach_msg::SenderIds::default();
+                out.extend_from_slice(&super::mach_msg::trailer(tsize, 0, &ids, 0));
                 if copy_out(msg, &out).is_err() {
                     return 0x1000_4008; // MACH_RCV_INVALID_DATA
                 }
             }
-            None => {
-                // Nothing will ever arrive (no queues in stage 1)
-                log_msg("receive", rcv_name as u32, 0);
-                if option & MACH_RCV_TIMEOUT != 0 {
-                    if timeout > 0 {
-                        sleep_ns(f, (timeout as u64).saturating_mul(1_000_000));
-                    }
-                    return MACH_RCV_TIMED_OUT;
+            _ => {
+                // (the reply went to the caller's buffer only in MIG's form; another receive
+                // is mach-server's)
+                if reply.is_some() {
+                    log_msg("reply to another port", rcv_name as u32, 0);
                 }
-                return MACH_RCV_INTERRUPTED;
+                return msg_fwd([msg, option & !MACH_SEND_MSG, 0, rcv_size, rcv_name, timeout]);
             }
         }
     }
+    let _ = f;
     KERN_SUCCESS
 }
 
@@ -703,5 +764,5 @@ fn log_msg(what: &str, port: u32, id: i32) {
         s.push(k);
     }
     let prog = crate::task::with_current_task_mut(|t| alloc::string::String::from(t.exe_path())).unwrap_or_default();
-    crate::kprintln!("[persona] macOS {}: mach_msg {} port {:#x} id {}: not served in stage 1", prog, what, port, id);
+    crate::kprintln!("[persona] macOS {}: mach_msg {} port {:#x} id {}: not served by the kernel", prog, what, port, id);
 }

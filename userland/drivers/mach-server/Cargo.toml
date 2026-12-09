@@ -1,0 +1,9 @@
+[package]
+name = "mach-server"
+version = "0.1.0"
+edition = "2021"
+description = "Hydra mach-server: Mach ports, messages and semaphores for macOS programs (wave 15)"
+
+[dependencies]
+hydra-rt = { workspace = true }
+spin = { workspace = true }

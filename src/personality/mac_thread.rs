@@ -181,7 +181,7 @@ pub fn bsdthread_terminate(a: [u64; 6]) -> i64 {
     }
     // (after the stack is gone, as XNU: its owner may reuse it)
     if a[3] as u32 != 0 {
-        sem_signal(a[3] as u32, false);
+        super::mach_traps::sem_signal(a[3] as u32); // wave15 GO: mach-server's semaphores
     }
     linux_call(60, [0; 6])
 }
