@@ -37,16 +37,18 @@ dirs=(
 loaded=($ML/libEGL_mesa.so.0 $ML/libGLX_mesa.so.0 $ML/gbm/*.so $ML/libvulkan.so.1 $ML/libpam_misc.so.0)
 # Data read by them (named as a whole): the fonts fontconfig picks (their directories), its
 # configuration (and the files /etc/fonts/conf.d links to) and cache, keyboard layouts and
-# X11 compose tables, time zones, the C.UTF-8 locale, the live user's KDE settings and font
-# cache. The files the installer opens (strace -f, walked to its summary page, scratch run
-# of 2026-12-09) are all in the set; a file read after the pull that is not gets EIO, and
-# KConfig and Qt's icon loader then retry forever (wave15 GR)
+# X11 compose tables, time zones, the C.UTF-8 locale, the live user's KDE settings, font
+# cache and Mesa shader cache (its index is mapped: SIGBUS in Mesa's disk$0 thread after the
+# pull, in the installer and plasmashell, 2026-12-09). The files the installer opens
+# (strace -f, walked to its summary page; pkexec and the helper, scratch runs of 2026-12-09)
+# are all in the set; a file read after the pull that is not gets EIO, and KConfig and Qt's
+# icon loader then retry forever (wave15 GR)
 data=(
     $PYLIB /etc/fonts /usr/share/fontconfig /var/cache/fontconfig /usr/share/X11/xkb /usr/share/X11/locale
     /usr/share/zoneinfo /usr/share/polkit-1 /etc/polkit-1 /usr/lib/locale/C.utf8 /usr/share/locale/en
     $ML/gconv/gconv-modules.cache /usr/share/glvnd /usr/share/drirc.d /etc/xdg
     /usr/share/mime/mime.cache /usr/share/mime/globs2 /usr/share/mime/magic /usr/share/mime/aliases /usr/share/mime/subclasses
-    /home/*/.config /home/*/.cache/fontconfig /usr/lib/pam.d
+    /home/*/.config /home/*/.cache/fontconfig /home/*/.cache/mesa_shader_cache /usr/lib/pam.d
     $(for f in sans-serif sans-serif:bold monospace; do fc-match -f '%{file}\n' "$f"; done 2>/dev/null | xargs -r -n1 dirname | sort -u)
 )
 
