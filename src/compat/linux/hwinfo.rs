@@ -293,6 +293,18 @@ pub fn dmi_entries(entry: &[u8], table: &[u8]) -> Vec<Entry> {
 // PCI
 // ---------------------------------------------------------------------------------------
 
+/// The expansion ROM's resource `(start, size, flags)` from its register `lo` and what it
+/// read after `0xFFFFF800` was written (`mask`): `(0, 0, 0)` for none or one the firmware
+/// left unassigned.
+pub fn rom_resource(lo: u32, mask: u32) -> (u64, u64, u64) {
+    let m = mask & 0xFFFF_F800;
+    let start = (lo & 0xFFFF_F800) as u64;
+    if m == 0 || start == 0 {
+        return (0, 0, 0);
+    }
+    (start, (!m).wrapping_add(1) as u64, IORESOURCE_MEM | IORESOURCE_PREFETCH | IORESOURCE_READONLY)
+}
+
 /// A base address register's resource `(start, size, flags)` from its value (`lo`, and
 /// `hi` for a 64-bit one) and what it read after all ones were written (`lo_mask`,
 /// `hi_mask`): `(0, 0, 0)` for none or one the firmware left unassigned.
@@ -332,7 +344,7 @@ pub fn resource_text(res: &[(u64, u64, u64); 7]) -> String {
     let mut s = String::new();
     for i in 0..13 {
         let (start, size, flags) = if i < 7 { res[i] } else { (0, 0, 0) };
-        let end = if size == 0 { 0 } else { start + size - 1 };
+        let end = if size == 0 { 0 } else { start.saturating_add(size - 1) };
         let flags = if i == 6 && size != 0 { flags | IORESOURCE_READONLY } else { flags };
         s.push_str(&format!("0x{:016x} 0x{:016x} 0x{:016x}\n", start, end, flags));
     }
@@ -404,7 +416,9 @@ pub fn pci_entries(funcs: &[PciFunc]) -> Vec<Entry> {
         ] {
             out.push(file(format!("{}/{}", dir, n), v.into_bytes(), 0o444));
         }
-        out.push(file(format!("{}/config", dir), c.clone(), 0o644));
+        // root only, as the whole 256 bytes (Linux gives others the first 64; one file here
+        // cannot answer by reader: lspci as a user reads vendor/device/class files instead)
+        out.push(file(format!("{}/config", dir), c.clone(), 0o400));
         if !owned_elsewhere(class) {
             let drv = pci_driver(class, vendor, device);
             let mut ue = String::new();
@@ -433,6 +447,10 @@ pub fn pci_entries(funcs: &[PciFunc]) -> Vec<Entry> {
 /// What a previous boot left of PCI functions that are gone (another machine: a stick
 /// moved from one PC to another).
 pub fn pci_stale(funcs: &[PciFunc]) -> Vec<Stale> {
+    // No snapshot (no PCI found, or none taken): remove nothing
+    if funcs.is_empty() {
+        return Vec::new();
+    }
     let keep: Vec<String> = funcs.iter().map(slot).collect();
     alloc::vec![
         Stale { dir: String::from("/sys/bus/pci/devices"), prefix: String::from("0000:"), keep: keep.clone() },
@@ -805,10 +823,10 @@ impl super::chardev::CharDevice for UsbNode {
             2 => self.data.len() as i64,
             _ => return Some(-22),
         };
-        if base + offset < 0 {
-            return Some(-22);
+        match base.checked_add(offset) {
+            Some(p) if p >= 0 => *pos = p as u64,
+            _ => return Some(-22),
         }
-        *pos = (base + offset) as u64;
         Some(*pos as i64)
     }
 

@@ -83,6 +83,51 @@ fn smart_needs_its_signature_and_logs_their_bounds() {
     assert_eq!(allowed(&tf(op::READ_LOG_EXT, 0, 0x0101, 0)), Ok(512));
 }
 
+// wave15 GD review
+#[test]
+fn logs_with_effects_and_long_verifies_refused() {
+    let ext = |mut t: TaskFile| {
+        t.ext = true;
+        t
+    };
+    // the NCQ error log and the SCT logs, in every read form
+    for log in [0x10u64, 0xE0, 0xE1] {
+        assert_eq!(allowed(&tf(op::READ_LOG_EXT, 0, 1, log)), Err(EPERM), "log {:#x}", log);
+        assert_eq!(allowed(&ext(tf(op::READ_LOG_DMA_EXT, 0, 1, log))), Err(EPERM), "log {:#x}", log);
+        assert_eq!(allowed(&tf(op::SMART, smart::READ_LOG as u16, 1, SIG | log)), Err(EPERM), "log {:#x}", log);
+    }
+    // the others still pass (directory, summary error, self-test, identify data)
+    for log in [0x00u64, 0x01, 0x04, 0x06, 0x07, 0x30] {
+        assert_eq!(allowed(&ext(tf(op::READ_LOG_EXT, 0, 1, log))), Ok(512), "log {:#x}", log);
+    }
+    // READ VERIFY: at most 256 sectors
+    assert_eq!(allowed(&ext(tf(op::READ_VERIFY_EXT, 0, 256, 0))), Ok(0));
+    assert_eq!(allowed(&ext(tf(op::READ_VERIFY_EXT, 0, 257, 0))), Err(EPERM));
+    assert_eq!(allowed(&ext(tf(op::READ_VERIFY_EXT, 0, 0, 0))), Err(EPERM)); // 0 = 65,536
+    assert_eq!(allowed(&tf(op::READ_VERIFY, 0, 0, 0)), Ok(0)); // 0 = 256
+    // the 48-bit form only for the EXT commands
+    for c in [op::IDENTIFY, op::SMART, op::CHECK_POWER_MODE, op::READ_NATIVE_MAX, op::FLUSH_CACHE, op::READ_VERIFY, op::DEVICE_CONFIGURATION] {
+        let mut t = ext(tf(c, if c == op::DEVICE_CONFIGURATION { 0xC2 } else { smart::READ_DATA as u16 }, 1, SIG));
+        assert_eq!(allowed(&t), Err(EPERM), "command {:#x}", c);
+        t.ext = false;
+        assert!(allowed(&t).is_ok(), "command {:#x}", c);
+    }
+    for c in [op::READ_NATIVE_MAX_EXT, op::FLUSH_CACHE_EXT] {
+        assert_eq!(allowed(&ext(tf(c, 0, 0, 0))), Ok(0));
+    }
+}
+
+#[test]
+fn sat_transfer_length_from_the_cdb() {
+    // T_LENGTH in the count field, in sectors: 1 sector = 512 bytes
+    let c = ata16(4, 0x0E, false, op::IDENTIFY, 0, 1, 0);
+    let r = parse_sat(&c).unwrap();
+    assert_eq!(sat_cdb_bytes(&c, &r.tf), Some(512));
+    // in bytes (BYTE_BLOCK clear)
+    let c = ata16(4, 0x0A, false, op::IDENTIFY, 0, 200, 0);
+    assert_eq!(sat_cdb_bytes(&c, &parse_sat(&c).unwrap().tf), Some(200));
+}
+
 #[test]
 fn register_sets_round_trip() {
     let t = TaskFile { command: 0x2F, feature: 0x1234, count: 0xBEEF, lba: 0xAABB_CCDD_EEFF, device: 0x40, ext: true };

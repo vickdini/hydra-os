@@ -99,12 +99,14 @@ pub fn capture_firmware() {
     } else {
         crate::kprintln!("[hwsnap] the firmware gave no SMBIOS tables");
     }
-    // IA32_BIOS_SIGN_ID (0x8B): write 0, CPUID 1, read; the revision is the high half
-    // SAFETY: architectural MSR on every Intel CPU since the P6; AMD reads 0 or its own patch
-    // level there (MSR 0x8B exists on both)
+    // IA32_BIOS_SIGN_ID (0x8B): write 0, CPUID 1, read; the revision is the high half.
+    // Real Intel CPUs only: under a hypervisor (CPUID.1:ECX[31]) the write may fault, and
+    // the guest's value means nothing anyway.
+    // SAFETY: architectural MSR on every Intel CPU since the P6
     unsafe {
         let intel = core::arch::x86_64::__cpuid(0).ebx == 0x756E_6547; // "Genu"
-        if intel {
+        let guest = core::arch::x86_64::__cpuid(1).ecx & (1 << 31) != 0;
+        if intel && !guest {
             x86_64::registers::model_specific::Msr::new(0x8B).write(0);
             let _ = core::arch::x86_64::__cpuid(1);
             UCODE.store(x86_64::registers::model_specific::Msr::new(0x8B).read() >> 32, Ordering::Relaxed);
@@ -120,9 +122,11 @@ pub fn capture_firmware() {}
 /// is left and before the drivers start: a BAR is sized with the device's decoding off.
 #[cfg(target_os = "uefi")]
 pub fn capture_pci() {
-    use super::pci::{pci_read_u16, pci_read_u32, pci_read_u8, pci_write_u16, pci_write_u32};
+    use super::pci::{pci_read_u16, pci_read_u32, pci_read_u8, pci_write_u32};
     let mut found = Vec::new();
-    for bus in 0..=31u8 {
+    // Every bus (a flat list: bridges are not followed, so a function's sysfs path is always
+    // /sys/devices/pci0000:00/<slot>; the real topology is for D2)
+    for bus in 0..=255u8 {
         for dev in 0..32u8 {
             if matches!(pci_read_u16(bus, dev, 0, 0), 0xFFFF | 0x0000) {
                 continue;
@@ -145,7 +149,8 @@ pub fn capture_pci() {
                 let mut res = [(0u64, 0u64, 0u64); 7];
                 let cmd = pci_read_u16(bus, dev, func, 0x04);
                 // Decoding off while the BARs are sized (no other code runs meanwhile)
-                pci_write_u16(bus, dev, func, 0x04, cmd & !0x3);
+                // (32-bit writes with 0 in the status half: its bits are write-1-to-clear)
+                pci_write_u32(bus, dev, func, 0x04, (cmd & !0x3) as u32);
                 let mut i = 0;
                 while i < nbars {
                     let off = 0x10 + 4 * i as u8;
@@ -165,7 +170,20 @@ pub fn capture_pci() {
                     res[i] = crate::compat::linux::hwinfo::bar_resource(lo, hi, lo_mask, hi_mask, is64);
                     i += if is64 { 2 } else { 1 };
                 }
-                pci_write_u16(bus, dev, func, 0x04, cmd);
+                // The expansion ROM (0x30, or 0x38 on a bridge), enable bit kept off
+                let rom_off = match header {
+                    0 => Some(0x30u8),
+                    1 => Some(0x38),
+                    _ => None,
+                };
+                if let Some(off) = rom_off {
+                    let lo = pci_read_u32(bus, dev, func, off);
+                    pci_write_u32(bus, dev, func, off, 0xFFFF_F800);
+                    let mask = pci_read_u32(bus, dev, func, off);
+                    pci_write_u32(bus, dev, func, off, lo);
+                    res[6] = crate::compat::linux::hwinfo::rom_resource(lo, mask);
+                }
+                pci_write_u32(bus, dev, func, 0x04, cmd as u32);
                 found.push(PciFunc { bus, dev, func, config, res });
             }
         }

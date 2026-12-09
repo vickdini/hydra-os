@@ -222,6 +222,10 @@ fn log_bytes(n: usize) -> Result<usize, i64> {
 /// writes what the disk already holds in its cache; READ VERIFY reads without moving data.
 pub fn allowed(tf: &TaskFile) -> Result<usize, i64> {
     let lba48_count = tf.count as usize;
+    // The 48-bit form only for the EXT commands
+    if tf.ext && !is_ext(tf.command) {
+        return Err(EPERM);
+    }
     match tf.command {
         op::IDENTIFY | op::IDENTIFY_PACKET => Ok(512),
         op::SMART => {
@@ -230,6 +234,7 @@ pub fn allowed(tf: &TaskFile) -> Result<usize, i64> {
             }
             match tf.feature as u8 {
                 smart::READ_DATA | smart::READ_THRESHOLDS => Ok(512),
+                smart::READ_LOG if log_refused((tf.lba & 0xFF) as u8) => Err(EPERM),
                 smart::READ_LOG => log_bytes(count8(tf)),
                 smart::RETURN_STATUS => Ok(0),
                 _ => Err(EPERM),
@@ -237,13 +242,29 @@ pub fn allowed(tf: &TaskFile) -> Result<usize, i64> {
         }
         // DEVICE CONFIGURATION IDENTIFY only (0xC2); SET/FREEZE/RESTORE change the disk
         op::DEVICE_CONFIGURATION if tf.feature as u8 == 0xC2 => Ok(512),
+        op::READ_LOG_EXT | op::READ_LOG_DMA_EXT if log_refused((tf.lba & 0xFF) as u8) => Err(EPERM),
         op::READ_LOG_EXT | op::READ_LOG_DMA_EXT => log_bytes(if tf.ext { lba48_count } else { count8(tf) }),
         op::CHECK_POWER_MODE | op::CHECK_POWER_MODE_OLD => Ok(0),
         op::READ_NATIVE_MAX | op::READ_NATIVE_MAX_EXT => Ok(0),
         op::FLUSH_CACHE | op::FLUSH_CACHE_EXT => Ok(0),
-        op::READ_VERIFY | op::READ_VERIFY_EXT => Ok(0),
+        // At most 256 sectors (the 28-bit form's 0 means 256; the 48-bit form's 0, 65,536)
+        op::READ_VERIFY => Ok(0),
+        op::READ_VERIFY_EXT if !tf.ext || (1..=256).contains(&lba48_count) => Ok(0),
+        op::READ_VERIFY_EXT => Err(EPERM),
         _ => Err(EPERM),
     }
+}
+
+/// The commands with a 48-bit (EXT) form.
+fn is_ext(command: u8) -> bool {
+    matches!(command, op::READ_LOG_EXT | op::READ_LOG_DMA_EXT | op::READ_NATIVE_MAX_EXT | op::FLUSH_CACHE_EXT | op::READ_VERIFY_EXT)
+}
+
+/// Logs a read of which has effects: the NCQ command error log (0x10: reading it ends
+/// the disk's error state) and the SCT command/status and data transfer logs (0xE0, 0xE1:
+/// the SCT interface that D3 opens behind the warning prompts).
+pub fn log_refused(log: u8) -> bool {
+    matches!(log, 0x10 | 0xE0 | 0xE1)
 }
 
 /// A short name of a command, for log lines.

@@ -1,6 +1,6 @@
 //! SMBIOS/DMI parsing, the PCI and USB sysfs files, `/dev/bus/usb` reads.
 
-use crate::arch::hwsnap::{self, PciFunc, IORESOURCE_IO, IORESOURCE_MEM, IORESOURCE_MEM_64, IORESOURCE_PREFETCH};
+use crate::arch::hwsnap::{self, PciFunc, IORESOURCE_IO, IORESOURCE_MEM, IORESOURCE_MEM_64, IORESOURCE_PREFETCH, IORESOURCE_READONLY};
 #[allow(unused_imports)]
 use crate::compat::linux::chardev::CharDevice;
 use crate::compat::linux::hwinfo::*;
@@ -199,6 +199,14 @@ fn bars() {
     assert_eq!(l[1], "0x0000000000000000 0x0000000000000000 0x0000000000000000");
     assert_eq!(l[2], "0x000000000000c040 0x000000000000c05f 0x0000000000000100");
     assert_eq!(l[6], "0x00000000feb80000 0x00000000febbffff 0x0000000000004200");
+    // (wave15 GD review) a resource running past the top is cut, never wraps
+    let r = resource_text(&[(u64::MAX - 1, 0x10, IORESOURCE_MEM), (0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)]);
+    assert!(r.starts_with("0xfffffffffffffffe 0xffffffffffffffff "));
+    // the expansion ROM: 256 KiB at 0xfeb80000, unassigned, absent
+    assert_eq!(rom_resource(0xFEB8_0000, 0xFFFC_0000), (0xFEB8_0000, 0x40000, IORESOURCE_MEM | IORESOURCE_PREFETCH | IORESOURCE_READONLY));
+    assert_eq!(rom_resource(0xFEB8_0001, 0xFFFC_0001), (0xFEB8_0000, 0x40000, IORESOURCE_MEM | IORESOURCE_PREFETCH | IORESOURCE_READONLY));
+    assert_eq!(rom_resource(0, 0xFFFC_0000), (0, 0, 0));
+    assert_eq!(rom_resource(0xFEB8_0000, 0), (0, 0, 0));
 }
 
 fn func(bus: u8, dev: u8, f: u8, vendor: u16, device: u16, class: u32, header: u8) -> PciFunc {
@@ -260,10 +268,12 @@ fn pci_files() {
     assert!(e.contains(&Entry::Link(String::from("/sys/bus/pci/devices/0000:00:1c.0"), String::from("../../../devices/pci0000:00/0000:00:1c.0"))));
     // a bridge has no subsystem ids
     assert_eq!(f["/sys/devices/pci0000:00/0000:00:1c.0/subsystem_vendor"], b"0x0000\n");
-    // nothing but config is writable
+    // nothing but uevent is writable; config is root's alone (wave15 GD review)
     for x in &e {
         if let Entry::File(p, _, m) = x {
-            if !p.ends_with("/config") && !p.ends_with("/uevent") {
+            if p.ends_with("/config") {
+                assert_eq!(*m, 0o400, "{}", p);
+            } else if !p.ends_with("/uevent") {
                 assert_eq!(m & 0o222, 0, "{}", p);
             }
         }
@@ -272,6 +282,8 @@ fn pci_files() {
     assert_eq!(st[0].dir, "/sys/bus/pci/devices");
     assert_eq!(st[0].keep.len(), 6);
     assert_eq!(st[1].prefix, "0000:");
+    // no snapshot: nothing is stale (devices.rs's GPU and disk controller entries stay)
+    assert!(pci_stale(&[]).is_empty());
     // a short config space is skipped
     let mut short = func(1, 0, 0, 1, 2, 0x020000, 0);
     short.config.truncate(16);
@@ -395,6 +407,7 @@ fn gathered_entries_and_usb_nodes() {
     assert_eq!(a[1], 2);
     assert_eq!(n.pread(&mut a, 1000), Some(0));
     assert_eq!(n.seek(-1, 0), Some(-22));
+    assert_eq!(n.seek(i64::MAX, 2), Some(-22)); // (wave15 GD review: no overflow)
     assert_eq!(n.write(b"x"), -1);
     assert_eq!(n.path(), "/dev/bus/usb/001/002");
     assert_eq!(n.stat().st_mode, 0o020644);

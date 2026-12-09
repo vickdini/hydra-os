@@ -99,9 +99,9 @@ pub fn open(rdev: u64, flags: u32) -> Option<Result<Arc<dyn CharDevice>, i64>> {
     })))
 }
 
-/// Whether the caller has `CAP_SYS_ADMIN`.
+/// Whether the caller has `CAP_SYS_ADMIN` (in the first user namespace: wave15 GD).
 fn admin() -> bool {
-    crate::task::with_current_task_mut(|t| t.caps.effective & (1u64 << 21) != 0).unwrap_or(false)
+    crate::task::with_current_task_mut(|t| t.caps.effective & (1u64 << 21) != 0 && !t.caps.in_userns).unwrap_or(false)
 }
 
 impl BlockFile {
@@ -388,9 +388,10 @@ mod diag {
         matches!(cmd, ata::SG_IO | ata::SG_GET_VERSION_NUM | ata::HDIO_DRIVE_CMD | ata::HDIO_DRIVE_TASK | ata::HDIO_GET_IDENTITY | ata::SCSI_IOCTL_GET_IDLUN | ata::SCSI_IOCTL_GET_BUS_NUMBER)
     }
 
-    /// Whether the caller has `CAP_SYS_RAWIO`.
+    /// Whether the caller has `CAP_SYS_RAWIO` in the first user namespace (capabilities
+    /// held only inside a user namespace do not reach hardware).
     fn rawio() -> bool {
-        crate::task::with_current_task_mut(|t| t.caps.effective & (1u64 << 17) != 0).unwrap_or(false)
+        crate::task::with_current_task_mut(|t| t.caps.effective & (1u64 << 17) != 0 && !t.caps.in_userns).unwrap_or(false)
     }
 
     /// Says once per command code that a command was refused (the tool's own message may
@@ -531,6 +532,10 @@ mod diag {
                 }
                 match ata::parse_sat(&cdb) {
                     Err(e) => sense = ata::sense_of(e).to_vec(),
+                    // (wave15 GD review) the CDB's transfer length must fit the caller's buffer
+                    Ok(req) if ata::sat_cdb_bytes(&cdb, &req.tf).is_some_and(|n| n > room) => {
+                        sense = ata::sense_of(ata::SatErr::InvalidField).to_vec()
+                    }
                     Ok(req) => {
                         let mut buf = alloc::vec![0u8; room];
                         match run(disk, &req.tf, &mut buf) {

@@ -158,6 +158,9 @@ const _: () = assert!(PRDT_OFF + MAX_PRDS * 16 <= CT_OFF + CT_SLOT);
 
 /// Command time limit. Flushing a large write cache on a real disk can take seconds.
 const COMMAND_TIMEOUT_MS: u64 = 30_000;
+/// wave15 GD: longest a pass-through command (`MSG_BLOCK_ATA`) may take: the allowed ones
+/// are reads of a few sectors or status queries.
+const PASSTHROUGH_TIMEOUT_MS: u64 = 10_000;
 
 const EIO: i64 = -5;
 const EINVAL: i64 = -22;
@@ -497,7 +500,9 @@ impl Disk {
         // The descriptors in memory before the adapter is told to fetch them
         fence(Ordering::SeqCst);
         h.port_write(p, PX_CI, 1);
-        let d = Deadline::after_ms(COMMAND_TIMEOUT_MS);
+        // (wave15 GD: a pass-through command gets less time than its callers wait for the
+        // answer (60 s in the kernel and in zfs-server), recovery included)
+        let d = Deadline::after_ms(if self.passthrough { PASSTHROUGH_TIMEOUT_MS } else { COMMAND_TIMEOUT_MS });
         let mut spins = 0u32;
         let result = loop {
             let is = h.port_read(p, PX_IS);
@@ -642,7 +647,13 @@ impl Disk {
                 if refused {
                     self.ata_refused = self.ata_refused.saturating_add(1);
                 }
-                self.recover();
+                // A plain refusal (ERR, the disk idle again, no link error): only the engine
+                // restart AHCI requires after a task file error (PxCMD.ST off and on), no
+                // port reset; anything else (time-out, BSY/DRQ stuck, link error) recovers
+                let idle = self.hba.port_read(self.port, PX_TFD) & (TFD_BSY | TFD_DRQ) == 0;
+                if !(refused && idle && e == "the disk reported an error" && self.start().is_ok()) {
+                    self.recover();
+                }
                 Err(if out.status & 0x01 != 0 { Some(out) } else { None })
             }
         }

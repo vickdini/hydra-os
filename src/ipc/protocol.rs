@@ -2039,7 +2039,9 @@ pub const LX_PSEUDO_DEV_SYS: u64 = 23;
 pub const LX_INFO_TASK: u64 = 56;
 /// `SYS_LX_OBJ` operation: `(*out, what)`: fills an [`LxSysInfo`]; the memory fields only
 /// with [`LX_INFO_SYS_MEM`] in `what` (they cost a walk of the page cache), the CPU times,
-/// load and task counts only with [`LX_INFO_SYS_CPU`].
+/// load and task counts only with [`LX_INFO_SYS_CPU`]. (wave15 GD) `(*out, what, size)`:
+/// `size` is the caller's `size_of::<LxSysInfo>()`; at most that much is written, and 0
+/// (an older caller) gets the layout before `tsc_khz`/`ucode` were appended.
 pub const LX_INFO_SYS: u64 = 57;
 /// See [`LX_INFO_SYS`].
 pub const LX_INFO_SYS_MEM: u64 = 1;
