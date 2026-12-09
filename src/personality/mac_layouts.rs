@@ -142,6 +142,10 @@ pub struct ThreadStart {
     pub r9: u64,
     /// The `%gs` base: `pthread + tsd_offset` (0: none set).
     pub gs: u64,
+    /// Where the kernel writes the new thread's port before it runs (the TSD slot
+    /// `pthread + tsd_offset + mach_thread_self_offset`, 8 bytes; 0: none), as XNU does:
+    /// libpthread's `_pthread_start` checks it.
+    pub port_slot: u64,
 }
 
 /// `bsdthread_create(func, func_arg, stack, pthread, flags)`: the new thread's start, or an
@@ -170,8 +174,16 @@ pub fn thread_start(reg: Option<&Registration>, func: u64, arg: u64, stack: u64,
     } else {
         0
     };
+    let port_slot = if gs != 0 && reg.mach_thread_self_offset != 0 {
+        match gs.checked_add(reg.mach_thread_self_offset as u64) {
+            Some(p) if p.checked_add(8).is_some_and(|e| e <= user_end) => p,
+            _ => return Err(EINVAL),
+        }
+    } else {
+        0
+    };
     let out_flags = (flags & !PTHREAD_START_SUSPENDED) | if gs != 0 { PTHREAD_START_TSD_BASE_SET } else { 0 };
-    Ok(ThreadStart { rip: reg.threadstart, rsp: stack, rdi: pthread, rdx: func, rcx: arg, r8: stack, r9: out_flags as u64, gs })
+    Ok(ThreadStart { rip: reg.threadstart, rsp: stack, rdi: pthread, rdx: func, rcx: arg, r8: stack, r9: out_flags as u64, gs, port_slot })
 }
 
 // ----------------------------------------------------------------------

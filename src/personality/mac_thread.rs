@@ -223,6 +223,7 @@ pub fn semwait_signal(a: [u64; 6]) -> i64 {
 enum Kind {
     Mutex,
     Cv,
+    Sem,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -387,4 +388,81 @@ pub fn psynch(f: &SyscallFrame, nr: u64, a: [u64; 6]) -> Ret {
         Ok(v) => v,
         Err(e) => e,
     })
+}
+
+// ----------------------------------------------------------------------
+// Mach semaphores (semaphore_create/destroy, the semaphore traps)
+// ----------------------------------------------------------------------
+
+/// The semaphores each process made: (process id, port name). A name is valid only in the
+/// process that made it (XNU: a right in its task), so no process can signal or wait on
+/// another's.
+static SEMS: Mutex<BTreeMap<(u64, u32), ()>> = Mutex::new(BTreeMap::new());
+
+/// The most semaphores one process keeps.
+const SEMS_PER_PROCESS: usize = 4096;
+
+fn sem_key(name: u32) -> Option<Key> {
+    let pid = tgid();
+    SEMS.lock().contains_key(&(pid, name)).then_some(Key { space: pid | (1 << 63), addr: name as u64, kind: Kind::Sem })
+}
+
+/// `semaphore_create(task, policy, value)`: a new semaphore's port name (`name`, from the
+/// trap layer's name space) with `value` waits it lets through; `None` for a bad value or
+/// too many.
+pub fn sem_create(name: u32, value: i32) -> Option<u32> {
+    if value < 0 {
+        return None;
+    }
+    let pid = tgid();
+    {
+        let mut m = SEMS.lock();
+        if m.len() > 256 {
+            m.retain(|&(p, _), _| crate::compat::linux::proc::process_exists(p) && !crate::compat::linux::proc::has_exited(p));
+        }
+        if m.range((pid, 0)..=(pid, u32::MAX)).count() >= SEMS_PER_PROCESS {
+            return None;
+        }
+        m.insert((pid, name), ());
+    }
+    if value > 0 {
+        let k = Key { space: pid | (1 << 63), addr: name as u64, kind: Kind::Sem };
+        let mut o = OBJS.lock();
+        o.entry(k).or_default().prepost = value as u32;
+    }
+    Some(name)
+}
+
+/// `semaphore_destroy(task, semaphore)`: false if it is not one of the caller's. Its
+/// sleepers wake (XNU answers them `KERN_TERMINATED`; here they see a plain wake).
+pub fn sem_destroy(name: u32) -> bool {
+    let Some(k) = sem_key(name) else { return false };
+    wake(k, usize::MAX, false);
+    SEMS.lock().remove(&(tgid(), name));
+    OBJS.lock().remove(&k);
+    true
+}
+
+/// `semaphore_signal(_all)`: `KERN_SUCCESS` or `KERN_INVALID_ARGUMENT` (4).
+pub fn sem_signal(name: u32, all: bool) -> i64 {
+    match sem_key(name) {
+        Some(k) => {
+            wake(k, if all { usize::MAX } else { 1 }, !all);
+            0
+        }
+        None => 4,
+    }
+}
+
+/// `semaphore_wait` / `semaphore_timedwait` (`timeout_ns` relative): `KERN_SUCCESS`,
+/// `KERN_OPERATION_TIMED_OUT` (49), `KERN_ABORTED` (14) for a signal, or
+/// `KERN_INVALID_ARGUMENT` (4).
+pub fn sem_wait(name: u32, timeout_ns: Option<u64>) -> i64 {
+    let Some(k) = sem_key(name) else { return 4 };
+    let deadline = timeout_ns.map(|t| crate::arch::pit::now_ns().saturating_add(t));
+    match wait_on(k, deadline) {
+        0 => 0,
+        ETIMEDOUT => 49,
+        _ => 14,
+    }
 }

@@ -90,6 +90,14 @@ fn thread_start_registers() {
     assert_eq!((s.rdi, s.rdx, s.rcx), (0x7000_1000, 0x1_0000_8000, 0xABCD));
     assert_eq!(s.gs, 0x7000_10E0);
     assert_eq!(s.r9, f | PTHREAD_START_TSD_BASE_SET as u64);
+    assert_eq!(s.port_slot, 0, "no MACH_THREAD_SELF slot registered");
+    // With the slot: the kernel writes the port at pthread + tsd + slot before the thread runs
+    let reg2 = Registration { mach_thread_self_offset: 0x18, ..reg };
+    let s = thread_start(Some(&reg2), 0x1_0000_8000, 0, 0x7000_0000, 0x7000_1000, f, END).unwrap();
+    assert_eq!(s.port_slot, 0x7000_10F8);
+    // ... and never outside user space
+    let reg3 = Registration { tsd_offset: 0xE0, mach_thread_self_offset: 0x18, ..reg };
+    assert_eq!(thread_start(Some(&reg3), 0x1000, 0, 0x7000_0000, END - 0xF0, f, END), Err(-22));
 }
 
 #[test]

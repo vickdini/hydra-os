@@ -69,6 +69,12 @@ else
     rm -rf "$TARGET.old"
 fi
 mkdir -p "$TARGET/dev" "$TARGET/tmp" "$TARGET/var/tmp" "$TARGET/etc" "$TARGET/bin"
+# The mount points the wrapper binds onto, made here by root (bubblewrap as a user cannot)
+for d in "$TARGET/home" "$TARGET/run"; do
+    [ -L "$d" ] && rm -f "$d"
+    [ -d "$d" ] || mkdir "$d"
+    chown -h root:0 "$d"; chmod 755 "$d"
+done
 for d in "$TARGET/tmp" "$TARGET/var/tmp"; do
     [ -L "$d" ] && fail "$d is a symbolic link"
     chown -h root:0 "$d"; chmod 1777 "$d"
@@ -106,9 +112,23 @@ if [ ! -x /usr/bin/bwrap ]; then
     echo "macos: needs bubblewrap (/usr/bin/bwrap) to run as a user" >&2
     exit 126
 fi
+U=$(id -u); G=$(id -g)
+N=$(id -un 2>/dev/null || echo "$U")
+# The home directory: the caller's own, at its own path (under a fresh /home); else /tmp of
+# the root (as the FreeBSD wrapper does)
 H=${HOME:-/tmp}
-exec /usr/bin/bwrap --bind "$R" / --dev-bind /dev /dev --bind /tmp /tmp \
-    --bind-try "$H" "$H" --chdir "$(pwd 2>/dev/null || echo /)" --die-with-parent -- "$@"
+BH=""
+case "$H" in
+*" "*) H=/tmp ;;
+/home/*) if [ -d "$H" ] && [ ! -L "$H" ] && [ ! -L "$R/home" ] && [ "$(stat -c %u "$H")" = "$U" ]; then BH=1; else H=/tmp; fi ;;
+*) H=/tmp ;;
+esac
+case "$H" in *[!A-Za-z0-9/._\ -]*) echo "macos: unexpected characters in the home directory's path" >&2; exit 126 ;; esac
+# (no env(1) in the macOS root: bubblewrap sets the environment)
+set -- --clearenv --setenv HOME "$H" --setenv USER "$N" --setenv LOGNAME "$N"     --setenv PATH /bin:/usr/bin:/usr/local/bin --chdir / --die-with-parent -- "$@"
+[ -n "$BH" ] && set -- --tmpfs /home --bind "$H" "$H" "$@"
+# (the root bound as /: no set-id file in it, and bubblewrap sets no_new_privs)
+exec /usr/bin/bwrap --unshare-user --uid "$U" --gid "$G" --dev-bind "$R" / "$@"
 EOF
 sed -i "s#@TARGET@#$TARGET#" /usr/local/bin/macos
 chmod 755 /usr/local/bin/macos

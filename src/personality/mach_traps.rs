@@ -34,6 +34,10 @@ use crate::compat::linux::vfs::{copy_in, copy_out};
 pub const TASK_SELF: u32 = 0x103;
 /// The host port's name.
 pub const HOST_SELF: u32 = 0x203;
+/// wave15 GN: the system clock's port (`host_get_clock_service(SYSTEM_CLOCK)`): uptime.
+pub const CLOCK_SYSTEM: u32 = 0x303;
+/// wave15 GN: the calendar clock's port (`CALENDAR_CLOCK`): the time of day.
+pub const CLOCK_CALENDAR: u32 = 0x403;
 
 /// `KERN_SUCCESS`.
 pub const KERN_SUCCESS: i64 = 0;
@@ -74,6 +78,9 @@ ids! {
     L_MSG = 1212, L_MSG2 = 1213, L_SEM_OK = 1214, L_TIMEBASE = 1215, L_WAIT_UNTIL = 1216,
     L_YIELD = 1217, L_PID_FOR_TASK = 1218, L_FAILURE = 1219, L_ATTRIBUTES = 1220,
     L_TASK_FOR_PID = 1221, L_NULL_PORT = 1222, L_CLOCK_SLEEP = 1223,
+    // wave15 GN: Mach semaphores (mac_thread)
+    L_SEM_SIGNAL = 1224, L_SEM_SIGNAL_ALL = 1225, L_SEM_WAIT = 1226, L_SEM_WAIT_SIGNAL = 1227,
+    L_SEM_TIMEDWAIT = 1228, L_SEM_TIMEDWAIT_SIGNAL = 1229,
 }
 
 /// The traps: (number, handler).
@@ -98,13 +105,13 @@ pub const ROWS: [(u16, u16); 41] = [
     (29, L_HOST_SELF),
     (31, L_MSG),
     (32, L_MSG),       // mach_msg_overwrite_trap
-    (33, L_SEM_OK),    // semaphore_signal_trap
-    (34, L_SEM_OK),    // semaphore_signal_all_trap
-    (35, L_SEM_OK),    // semaphore_signal_thread_trap
-    (36, L_SEM_OK),    // semaphore_wait_trap
-    (37, L_SEM_OK),    // semaphore_wait_signal_trap
-    (38, L_SEM_OK),    // semaphore_timedwait_trap
-    (39, L_SEM_OK),    // semaphore_timedwait_signal_trap
+    (33, L_SEM_SIGNAL),     // semaphore_signal_trap (wave15 GN: real semaphores)
+    (34, L_SEM_SIGNAL_ALL), // semaphore_signal_all_trap
+    (35, L_SEM_SIGNAL),     // semaphore_signal_thread_trap (any one waiter)
+    (36, L_SEM_WAIT),       // semaphore_wait_trap
+    (37, L_SEM_WAIT_SIGNAL), // semaphore_wait_signal_trap
+    (38, L_SEM_TIMEDWAIT),  // semaphore_timedwait_trap
+    (39, L_SEM_TIMEDWAIT_SIGNAL), // semaphore_timedwait_signal_trap
     (40, L_ATTRIBUTES), // _kernelrpc_mach_port_get_attributes_trap
     (41, L_PORT_OK),   // _kernelrpc_mach_port_guard_trap
     (42, L_PORT_OK),   // _kernelrpc_mach_port_unguard_trap
@@ -244,6 +251,20 @@ pub fn call(id: u16, f: &mut SyscallFrame, a: [u64; 6]) -> Ret {
         }
         L_ATTRIBUTES => KERN_FAILURE,
         L_SEM_OK => KERN_SUCCESS,
+        // wave15 GN begin: Mach semaphores (the names semaphore_create gave this process)
+        L_SEM_SIGNAL => super::mac_thread::sem_signal(a[0] as u32, false),
+        L_SEM_SIGNAL_ALL => super::mac_thread::sem_signal(a[0] as u32, true),
+        L_SEM_WAIT => super::mac_thread::sem_wait(a[0] as u32, None),
+        L_SEM_WAIT_SIGNAL => match super::mac_thread::sem_signal(a[1] as u32, false) {
+            KERN_SUCCESS => super::mac_thread::sem_wait(a[0] as u32, None),
+            e => e,
+        },
+        L_SEM_TIMEDWAIT => super::mac_thread::sem_wait(a[0] as u32, Some((a[1] as u32 as u64).saturating_mul(1_000_000_000).saturating_add((a[2] as u32 as u64).min(999_999_999)))),
+        L_SEM_TIMEDWAIT_SIGNAL => match super::mac_thread::sem_signal(a[1] as u32, false) {
+            KERN_SUCCESS => super::mac_thread::sem_wait(a[0] as u32, Some((a[2] as u32 as u64).saturating_mul(1_000_000_000).saturating_add((a[3] as u32 as u64).min(999_999_999)))),
+            e => e,
+        },
+        // wave15 GN end
         L_VM_ALLOCATE => vm_allocate(a[0], a[1], a[2], a[3]),
         L_VM_MAP => vm_map(a[0], a[1], a[2], a[3], a[4], a[5]),
         L_VM_DEALLOCATE => {
@@ -513,11 +534,73 @@ pub fn kernel_rpc(dest: u32, id: i32, body: &[u8], ncpu: u32, memsize: u64, pid:
             }
             let _ = pid;
         }
+        // wave15 GN begin: libc's start-up (_init_clock_port) and clock_get_time
+        // host_get_clock_service(host, clock_id) -> a send right to the clock (a complex
+        // reply: descriptor count, mach_msg_port_descriptor_t {name, pad1, pad2, disposition
+        // MACH_MSG_TYPE_PORT_SEND 17, type MACH_MSG_PORT_DESCRIPTOR 0}; no NDR or return code)
+        (HOST_SELF, 206) => match rd(8) {
+            0 | 1 => {
+                r.clear();
+                r.extend_from_slice(&1u32.to_le_bytes());
+                r.extend_from_slice(&(if rd(8) == 0 { CLOCK_SYSTEM } else { CLOCK_CALENDAR }).to_le_bytes());
+                r.extend_from_slice(&[0, 0, 0, 0, 0, 0, 17, 0]);
+            }
+            _ => r.extend_from_slice(&(KERN_INVALID_ARGUMENT as u32).to_le_bytes()),
+        },
+        // task_get_special_port(task, which) -> a send right: TASK_KERNEL_PORT 1 and
+        // TASK_NAME_PORT 3 the task, TASK_HOST_PORT 2 the host; the bootstrap port (4) and
+        // the rest MACH_PORT_NULL (no launchd before mach-server)
+        (TASK_SELF, 3409) => {
+            let name = match rd(8) {
+                1 | 3 => TASK_SELF,
+                2 => HOST_SELF,
+                _ => 0,
+            };
+            r.clear();
+            r.extend_from_slice(&1u32.to_le_bytes());
+            r.extend_from_slice(&name.to_le_bytes());
+            r.extend_from_slice(&[0, 0, 0, 0, 0, 0, 17, 0]);
+        }
+        // semaphore_create(task, policy, value) -> a send right (complex reply, as above)
+        (TASK_SELF, 3418) => match super::mac_thread::sem_create(new_port(), rd(12) as i32) {
+            Some(name) => {
+                r.clear();
+                r.extend_from_slice(&1u32.to_le_bytes());
+                r.extend_from_slice(&name.to_le_bytes());
+                r.extend_from_slice(&[0, 0, 0, 0, 0, 0, 17, 0]);
+            }
+            None => r.extend_from_slice(&(KERN_INVALID_ARGUMENT as u32).to_le_bytes()),
+        },
+        // semaphore_destroy(task, semaphore): a complex request (descriptor count, the
+        // semaphore's port descriptor) -> RetCode
+        (TASK_SELF, 3419) => {
+            let ok = rd(0) == 1 && super::mac_thread::sem_destroy(rd(4));
+            r.extend_from_slice(&(if ok { 0 } else { KERN_INVALID_ARGUMENT as u32 }).to_le_bytes());
+        }
+        // clock_get_time(clock) -> (RetCode, mach_timespec_t {u32 sec, i32 nsec})
+        (CLOCK_SYSTEM | CLOCK_CALENDAR, 1000) => {
+            let ns = if dest == CLOCK_SYSTEM {
+                crate::arch::pit::now_ns()
+            } else {
+                let (s, n) = crate::arch::rtc::now();
+                s.saturating_mul(1_000_000_000).saturating_add(n as u64)
+            };
+            r.extend_from_slice(&0u32.to_le_bytes());
+            r.extend_from_slice(&((ns / 1_000_000_000) as u32).to_le_bytes());
+            r.extend_from_slice(&((ns % 1_000_000_000) as u32).to_le_bytes());
+        }
+        // wave15 GN end
         _ => {
             r.extend_from_slice(&(MIG_BAD_ID as u32).to_le_bytes());
         }
     }
     r
+}
+
+/// wave15 GN: whether the kernel's reply to `(dest, id)` carries descriptors
+/// (`MACH_MSGH_BITS_COMPLEX`): `host_get_clock_service`'s port.
+fn reply_complex(dest: u32, id: i32, body: &[u8]) -> bool {
+    ((dest == HOST_SELF && id == 206) || (dest == TASK_SELF && (id == 3418 || id == 3409))) && body.len() == 16
 }
 
 /// The trailer a receiver asked for (`MACH_RCV_TRAILER_ELEMENTS(n)` in the option's bits
@@ -545,7 +628,7 @@ fn mach_msg(f: &SyscallFrame, a: [u64; 6]) -> i64 {
         let Ok(b) = copy_in(msg, send_size as usize) else { return MACH_SEND_INVALID_HEADER };
         let Some(h) = Header::parse(&b) else { return MACH_SEND_INVALID_HEADER };
         let dest = h.remote;
-        let is_kobj = dest == TASK_SELF || dest == HOST_SELF || thread_port_tid(dest as u64).is_some();
+        let is_kobj = dest == TASK_SELF || dest == HOST_SELF || dest == CLOCK_SYSTEM || dest == CLOCK_CALENDAR || thread_port_tid(dest as u64).is_some(); // wave15 GN: clocks
         if !is_kobj {
             log_msg("send", dest, h.id);
             return MACH_SEND_INVALID_DEST;
@@ -559,7 +642,8 @@ fn mach_msg(f: &SyscallFrame, a: [u64; 6]) -> i64 {
         }
         if h.local != 0 {
             let rh = Header {
-                bits: 0x12 << 8, // local: MACH_MSG_TYPE_MOVE_SEND_ONCE (as received)
+                // local: MACH_MSG_TYPE_MOVE_SEND_ONCE (as received); wave15 GN: complex replies
+                bits: (0x12 << 8) | if reply_complex(dest, h.id, &body) { 0x8000_0000 } else { 0 },
                 size: 24 + body.len() as u32,
                 remote: 0,
                 local: h.local,

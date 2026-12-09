@@ -1344,6 +1344,11 @@ impl Scheduler {
                     child_segs.gs = 0;
                     child_segs.gs_base = s.gs;
                 }
+                // Its port in its TSD before it runs (XNU's copyout; the creator's address
+                // space is the current one, as for CLONE_PARENT_SETTID below)
+                if s.port_slot != 0 && crate::memory::vm::prefault_current(s.port_slot, 8, true) {
+                    unsafe { core::ptr::write_unaligned(s.port_slot as *mut u64, port) };
+                }
             }
         }
         // wave15 GN end

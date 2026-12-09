@@ -11,6 +11,7 @@ export R=${R:-/opt/g15mroot}
 HERE=$(cd "$(dirname "$0")" && pwd)
 bash "$HERE/g11root.sh" mount >/dev/null
 OUT=/tmp/macos-root
+[ $# -gt 0 ] && rm -rf $R/tmp/macos-progs
 for p in "$@"; do mkdir -p $R/tmp/macos-progs && cp "$p" $R/tmp/macos-progs/; done
 chroot $R /usr/bin/env -i PATH=/usr/lib/llvm-15/bin:/usr/bin:/bin OUT=$OUT bash -euo pipefail -c '
 B=/src/darling/build-hydra

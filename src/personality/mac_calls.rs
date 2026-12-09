@@ -697,6 +697,17 @@ fn ioctl(f: &SyscallFrame, fdn: u64, cmd: u64, arg: u64) -> Result<i64, i64> {
         0x2000_6601 => Ok(lx(72, [fdn, 2, 1, 0, 0, 0])),        // FIOCLEX
         0x2000_6602 => Ok(lx(72, [fdn, 2, 0, 0, 0, 0])),        // FIONCLEX
         0x4004_7473 => Err(ENOTTY),                             // TIOCGETD
+        // wave15 GN: FIODTYPE (libc's stdio): D_TTY 3 for a terminal (TCGETS works), else
+        // ENOTTY as for a file
+        0x4004_667A => {
+            let s = scratch(f, 64);
+            let r = lx(16, [fdn, 0x5401, s, 0, 0, 0]);
+            if r != 0 {
+                return Err(ENOTTY);
+            }
+            put(arg, &3u32.to_le_bytes())?;
+            Ok(0)
+        }
         _ => {
             super::macos::note_missing(54, Some(cmd));
             Err(ENOTTY)

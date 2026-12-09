@@ -62,11 +62,6 @@ pub fn spawn_in_root(root: &str, argv: &[&str], uid: u32, gid: u32) -> Result<cr
         return crate::task::spawn_linux_chroot(root, argv[0], argv, uid, gid);
     }
     // wave12 FK end
-    // wave15 GN: the macOS root (hydra-shell's `macos`) likewise: no Linux device tree; its
-    // /dev nodes come from install-macos-root.sh
-    if crate::fs::ZfsClient::file_stat(&alloc::format!("{}/usr/lib/dyld", root.trim_end_matches('/'))).is_ok() {
-        return crate::task::spawn_linux_chroot(root, argv[0], argv, uid, gid);
-    }
     if let Err(e) = crate::compat::linux::devices::populate(root) {
         crate::println!("[!] linux chroot: device files: {}", e);
     }

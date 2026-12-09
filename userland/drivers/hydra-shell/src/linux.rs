@@ -135,35 +135,26 @@ pub fn freebsd(sh: &mut Shell, args: &[&str]) {
 
 // wave15 GN begin: the macOS root (tools/personality/install-macos-root.sh)
 /// `macos PROGRAM [ARGS]`: a macOS program (Mach-O, run by Darling's dyld built for Hydra) in
-/// the macOS root, as `freebsd` does for FreeBSD's.
+/// the macOS root (the Ubuntu root's /macos), through the Ubuntu side's `macos` wrapper:
+/// root gets a chroot, any other user bubblewrap as themselves (the kernel starts only ELF
+/// programs directly; a Mach-O one is started by an exec from Linux).
 pub fn macos(sh: &mut Shell, args: &[&str]) {
-    let root = if exists("/macos/usr/lib/dyld") {
-        "/macos"
-    } else if exists("/ubuntu/macos/usr/lib/dyld") {
-        "/ubuntu/macos"
-    } else {
+    const WRAPPER: &str = "/usr/local/bin/macos";
+    if !exists("/ubuntu/macos/usr/lib/dyld") || !exists(&alloc::format!("/ubuntu{}", WRAPPER)) {
         color(LIGHT_RED);
-        println!("[!] macos: no macOS root (/macos or /ubuntu/macos); install it with tools/personality/install-macos-root.sh");
+        println!("[!] macos: no macOS root (/ubuntu/macos); install it with tools/personality/install-macos-root.sh");
         color(WHITE);
         sh.status = 1;
         return;
-    };
-    let Some(first) = args.first().copied() else {
+    }
+    if args.is_empty() {
         println!("usage: macos <program> [args]");
         sh.status = 2;
         return;
-    };
-    let mut prog = alloc::string::String::from(first);
-    if !prog.contains('/') {
-        for d in ["/bin", "/usr/bin", "/usr/local/bin"] {
-            if exists(&alloc::format!("{}{}/{}", root, d, prog)) {
-                prog = alloc::format!("{}/{}", d, prog);
-                break;
-            }
-        }
     }
-    let mut words: Vec<&str> = alloc::vec![root, prog.as_str()];
-    words.extend_from_slice(args.get(1..).unwrap_or(&[]));
+    // (the wrapper is a shell script: the kernel starts its interpreter)
+    let mut words: Vec<&str> = alloc::vec!["/ubuntu", "/bin/sh", WRAPPER];
+    words.extend_from_slice(args);
     foreground(sh, RUN_CHROOT, &words, false);
 }
 // wave15 GN end
