@@ -60,6 +60,8 @@ fn clone_into_new_namespaces() {
     let _g = setup();
     user_proc(710, 1000);
     spawn_as(711, 710, 1000, 1000);
+    // (wave16 GS: spawn_clone starts the new PID namespace before the child runs)
+    on_spawn(711, 711, 710, CLONE_NEWPID);
     after_clone(711, CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWCGROUP);
     let n = ns_of(711);
     assert!(n.user.is_some() && n.net != 0 && n.pid != 0 && n.mnt != 0 && n.uts != 0 && n.ipc != 0 && n.cgroup != 0);
@@ -70,8 +72,9 @@ fn clone_into_new_namespaces() {
     run(711);
     assert_eq!(pid_to_caller(711), 1);
     assert_eq!(pid_from_caller(1), 711);
-    assert_eq!(pid_to_caller(710), 710);
-    assert_eq!(pid_from_caller(5), 5);
+    // (wave16 GS: the parent is outside: 0; a number no task has: nothing)
+    assert_eq!(pid_to_caller(710), 0);
+    assert_eq!(pid_from_caller(5), crate::lx::proc::pidview::NO_PID);
     assert!(net_isolated());
     assert_eq!(ipc_ns(), n.ipc);
     // A thread or a clone without namespace flags changes nothing
@@ -330,7 +333,8 @@ fn setns_user_and_pid_namespaces() {
     run(772);
     open_ns(3, "770", "pid");
     caps(772, CAP_SYS_ADMIN);
-    assert_eq!(sys_setns(3, 0), EINVAL);
+    // (wave16 GS: 770 is not even a name inside: no such process)
+    assert_eq!(sys_setns(3, 0), -3);
     // Another user's namespace: EPERM
     user_proc(774, 2000);
     assert_eq!(sys_unshare(CLONE_NEWUSER), 0);

@@ -30,8 +30,11 @@ use spin::Mutex;
 use crate::fs::pipe::PipeBuffer;
 use crate::fs::ZfsClient;
 
-/// Highest number of file descriptors a process may hold (`1024`, matching Linux default `RLIMIT_NOFILE`).
-pub const MAX_FDS: usize = 1024;
+/// Highest number of file descriptors a process may hold: Linux's `fs.nr_open` (1048576), the
+/// ceiling of `RLIMIT_NOFILE` (wave16 GS: was 1024; the default limits are 1024 soft and
+/// 524288 hard, as systemd sets them, so Proton and Steam may raise the soft one). The table
+/// grows only as far as the descriptors in use.
+pub const MAX_FDS: usize = 1 << 20;
 
 /// Bitmask extracting the read/write access mode from `open(2)` flags (`0o3`).
 pub const O_ACCMODE: u32 = 0o3;
@@ -1172,6 +1175,13 @@ impl FdTable {
         self.cap_clear(fd); // wave13 GFX
         core::mem::replace(&mut self.fds[fd], desc)
     }
+
+    // wave16 GS begin
+    /// How many slots the table has now: every open descriptor is below it.
+    pub fn slots(&self) -> usize {
+        self.fds.len()
+    }
+    // wave16 GS end
 
     /// Queries the close-on-exec (`FD_CLOEXEC`) flag for descriptor `fd`.
     ///

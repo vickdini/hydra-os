@@ -2174,6 +2174,15 @@ pub struct LxTaskInfo {
     /// Its network namespace (0: the first one; the id net-server's stacks go by).
     pub net_ns: u32,
     // wave13 GFX end
+    // wave16 GS begin
+    /// How many of `ns_tgids`/`ns_tids` are used (0: an older kernel, read `ns_inits`).
+    pub ns_ids_n: u64,
+    /// The process's number in each PID namespace it is in, from the caller's down to its
+    /// own (`NStgid`).
+    pub ns_tgids: [u64; LX_INFO_NS + 1],
+    /// The same for the thread (`NSpid`).
+    pub ns_tids: [u64; LX_INFO_NS + 1],
+    // wave16 GS end
 }
 
 /// What [`LX_INFO_SYS`] tells about the system.

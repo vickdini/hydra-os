@@ -218,21 +218,86 @@ pub fn pid_ns_init(pid: u64) -> Option<u64> {
     PROCS.lock().get(&pid).and_then(|p| p.ns.pid_inits.last().copied())
 }
 
-/// A system-wide id as a process whose PID namespace's init is `init` sees it.
+// wave16 GS begin: every task in a PID namespace has a number of its own there
+// (`pidview.rs`): the init 1, the others 2, 3, ...
+#[path = "pidview.rs"]
+pub mod pidview;
+
+/// The numbers of the tasks in PID namespaces below the first (a leaf lock: nothing is
+/// taken while it is held).
+pub static PID_VIEWS: spin::Mutex<pidview::PidSpaces> = spin::Mutex::new(pidview::PidSpaces::new());
+
+/// How many PID namespaces have tasks (0: every id is system-wide, no lookup needed).
+pub static PID_VIEWS_ACTIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// A system-wide id as a process whose PID namespace's init is `init` sees it (0: not in
+/// that namespace).
 pub fn pid_to_view(id: u64, init: Option<u64>) -> u64 {
     match init {
-        Some(i) if i == id => 1,
-        _ => id,
+        None => id,
+        Some(_) => PID_VIEWS.lock().to_view(id, init),
     }
 }
 
-/// An id named by a process whose PID namespace's init is `init`, as a system-wide id.
+/// An id named by a process whose PID namespace's init is `init`, as a system-wide id
+/// ([`pidview::NO_PID`]: no task has that number there).
 pub fn pid_from_view(id: u64, init: Option<u64>) -> u64 {
     match init {
-        Some(i) if id == 1 => i,
-        _ => id,
+        None => id,
+        Some(_) => PID_VIEWS.lock().from_view(id, init),
     }
 }
+
+/// Task `id`'s number in its own PID namespace (`id` in the first).
+pub fn pid_view_own(id: u64) -> u64 {
+    if PID_VIEWS_ACTIVE.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+        return id;
+    }
+    PID_VIEWS.lock().own(id)
+}
+
+/// Gives task `id` its numbers in the PID namespaces `inits` (outermost first), pruning
+/// the table now and then with the tasks `procs` still has (processes, their threads, and
+/// the process groups and sessions still in use). The caller holds the process table.
+pub fn pid_view_add(id: u64, inits: &[u64], procs: &alloc::collections::BTreeMap<u64, alloc::boxed::Box<crate::compat::linux::proc::Process>>) {
+    if inits.is_empty() {
+        return;
+    }
+    let mut v = PID_VIEWS.lock();
+    if v.add(id, inits) {
+        let mut alive = alloc::collections::BTreeSet::new();
+        for p in procs.values() {
+            alive.insert(p.pid);
+            alive.insert(p.pgid);
+            alive.insert(p.sid);
+            alive.extend(p.thread_ids());
+        }
+        alive.insert(id);
+        v.prune(|s| alive.contains(&s));
+    }
+    PID_VIEWS_ACTIVE.store(v.namespaces(), core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Task `id`'s number in each PID namespace it is in, from the one whose init is
+/// `caller_init` (`None`: the first) down to its own (`NStgid`/`NSpid`); `inits` are the
+/// inits of its namespaces below the first, outermost first. A caller's namespace that is
+/// not among them: from the first.
+pub fn pid_view_chain(id: u64, inits: &[u64], caller_init: Option<u64>) -> Vec<u64> {
+    let from = match caller_init {
+        None => 0,
+        Some(c) => inits.iter().position(|&i| i == c).map_or(0, |k| k + 1),
+    };
+    let v = PID_VIEWS.lock();
+    let mut out = Vec::new();
+    if from == 0 {
+        out.push(id);
+    }
+    for &i in &inits[from.saturating_sub(1)..] {
+        out.push(v.to_view(id, Some(i)));
+    }
+    out
+}
+// wave16 GS end
 
 // ----------------------------------------------------------------------
 // Resource limits

@@ -38,28 +38,53 @@ pub const CAP_SYS_PTRACE: u64 = 1 << 19;
 pub fn resolve_pid(who: u64, caller_tgid: u64, init: Option<u64>) -> u64 {
     match (who, init) {
         (0, _) => caller_tgid,
-        (1, Some(i)) => i,
-        (w, _) => w,
+        (w, None) => w,
+        (w, i) => view_from(w, i),
     }
 }
 
 /// A system-wide ID as a caller whose PID namespace's init is `init` sees it.
 pub fn to_caller(id: u64, init: Option<u64>) -> u64 {
     match init {
+        None => id,
+        i => view_to(id, i),
+    }
+}
+
+// wave16 GS begin: every task in a PID namespace has its own number there (the kernel's
+// table, `lx::proc::pidview`); the host build keeps the init-only numbering
+#[cfg(target_os = "uefi")]
+use crate::lx::proc::{pid_from_view as view_from, pid_to_view as view_to};
+#[cfg(not(target_os = "uefi"))]
+fn view_from(id: u64, init: Option<u64>) -> u64 {
+    match init {
+        Some(i) if id == 1 => i,
+        _ => id,
+    }
+}
+#[cfg(not(target_os = "uefi"))]
+fn view_to(id: u64, init: Option<u64>) -> u64 {
+    match init {
         Some(i) if i == id => 1,
         _ => id,
     }
 }
+// wave16 GS end
 
 // wave11 GP begin: callers in a PID namespace of their own
 /// Whether process `pid` (in the PID namespaces whose inits are `inits`) is there for a
 /// caller whose PID namespace's init is `init` and who named it `who` (0: itself): in the
 /// first namespace every process is; in another one only its init and the processes below
-/// it, and the init only by the number 1 (as `/proc/1`), not by its system-wide ID.
+/// it (wave16 GS: `who` was translated already, by [`resolve_pid`]).
 pub fn in_view(pid: u64, inits: &[u64], init: Option<u64>, who: u64) -> bool {
     match init {
         None => true,
-        Some(i) => (pid == i || inits.contains(&i)) && !(who == i && i != 1),
+        // (wave16 GS: `who` is always the caller's own number now, translated by
+        // `resolve_pid`: a system-wide id never names a task here)
+        Some(i) => {
+            let _ = who;
+            pid == i || inits.contains(&i)
+        }
     }
 }
 
@@ -509,6 +534,13 @@ pub mod glue {
         i.ns_depth = inits.len().min(LX_INFO_NS) as u64;
         for (k, v) in inits.iter().take(LX_INFO_NS).enumerate() {
             i.ns_inits[k] = *v;
+        }
+        // wave16 GS: its numbers from the caller's PID namespace down
+        let (tg, td) = (crate::lx::proc::pid_view_chain(pid, &inits, init), crate::lx::proc::pid_view_chain(tid, &inits, init));
+        i.ns_ids_n = tg.len().min(LX_INFO_NS + 1) as u64;
+        for k in 0..i.ns_ids_n as usize {
+            i.ns_tgids[k] = tg[k];
+            i.ns_tids[k] = td.get(k).copied().unwrap_or(0);
         }
         Some(i)
     }

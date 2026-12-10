@@ -65,6 +65,15 @@ pub fn statm(i: &LxTaskInfo) -> Vec<u8> {
 
 /// `id` in each PID namespace the process is in, outermost first (`NStgid`, `NSpid`).
 fn ns_ids(i: &LxTaskInfo, id: u64) -> String {
+    // wave16 GS: the kernel's numbers from the reader's PID namespace down
+    if i.ns_ids_n > 0 {
+        let list = if id == i.pid { &i.ns_tgids } else { &i.ns_tids };
+        let mut s = String::new();
+        for (k, v) in list[..(i.ns_ids_n as usize).min(list.len())].iter().enumerate() {
+            let _ = write!(s, "{}{}", if k == 0 { "" } else { "\t" }, v);
+        }
+        return s;
+    }
     let mut s = alloc::format!("{}", id);
     for init in &i.ns_inits[..(i.ns_depth as usize).min(i.ns_inits.len())] {
         let _ = write!(s, "\t{}", if *init == id { 1 } else { id });

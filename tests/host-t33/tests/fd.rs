@@ -442,9 +442,12 @@ fn server_object_bits() {
     assert!(!t.srv_bits().get().unwrap().maybe(s as u64));
     // Above SRV_LOW one flag covers all (never cleared)
     let mut big = FdTable::empty();
-    assert!(big.set_fd(SRV_LOW + 5, Some(dev(true, 0))).is_none() || true);
-    // MAX_FDS == SRV_LOW: such numbers are refused by set_fd; check the flag stays clear
-    assert!(big.srv_bits().get().map_or(true, |b| !b.maybe((SRV_LOW + 5) as u64)));
+    assert!(big.set_fd(SRV_LOW + 5, Some(dev(true, 0))).is_none());
+    // wave16 GS: MAX_FDS is 2^20 now: a server object above SRV_LOW sets the one flag, which
+    // answers "maybe" for every high number
+    assert!(big.srv_bits().get().unwrap().maybe((SRV_LOW + 5) as u64));
+    assert!(big.srv_bits().get().unwrap().maybe((SRV_LOW + 900) as u64));
+    assert!(big.slots() >= SRV_LOW + 6);
 }
 
 #[test]

@@ -133,7 +133,7 @@ mod glue {
                 let Some(fds) = crate::task::SCHEDULER.lock().with_process(pid, |t| t.fds.clone()) else { return ESRCH };
                 let list: Vec<u64> = {
                     let t = fds.lock();
-                    (0..crate::fs::MAX_FDS).filter(|&i| t.get(i).is_some()).map(|i| i as u64).collect()
+                    (0..t.slots()).filter(|&i| t.get(i).is_some()).map(|i| i as u64).collect()
                 };
                 out_bytes(buf, cap, &u32_list(&list))
             }

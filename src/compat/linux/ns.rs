@@ -10,13 +10,13 @@
 //! - **Network namespaces** (wave13 GFX): each has a TCP/IP stack of its own in net-server
 //!   (its loopback, sockets, ports, the `veth`/`epair` links it is given): a new one reaches
 //!   nothing else until a link joins it to another (`docs/personality-design.md` 4.13).
-//! - **PID namespaces**: the first process in a new one (its init) sees itself, and is
-//!   seen by the processes in the namespace, as PID 1 (`getpid`, `gettid` of its main
-//!   thread, `kill`/`tgkill`/`wait4` targets), its parent as 0, and its namespace dies
-//!   with it (every other member gets `SIGKILL`). Other processes keep their system-wide
-//!   IDs, and processes outside the namespace are not hidden from it: Chromium's
-//!   sandboxed processes cannot see them anyway (an empty root, seccomp filters on
-//!   `kill`).
+//! - **PID namespaces**: the first process in a new one (its init) is PID 1 there, and
+//!   every later task in it (process or thread) gets the next number of that namespace,
+//!   and of each namespace above it (wave16 GS, `lx::proc::pidview`): `getpid`, `gettid`,
+//!   `clone`'s result and tid words, `wait4`/`waitid`, `kill`/`tgkill`, `si_pid`, process
+//!   groups and `/proc` all use them. A process outside the namespace is 0 there (the
+//!   init's parent) and is not in its `/proc`; the namespace dies with its init (every
+//!   other member gets `SIGKILL`).
 //! - **Mount, IPC, UTS and cgroup namespaces**: accepted and tracked, but they do not
 //!   isolate anything yet.
 //!
@@ -304,17 +304,14 @@ pub fn after_clone(child: u64, flags: u64) {
     let parent = current_ns();
     let parent_mnt = parent.mnt;
     let mut child_mnt = 0;
-    // (the child starts with the parent's namespaces: the plan is made from those)
-    let mut plan = plan_new(&parent, flags, false);
+    // (the child starts with the parent's namespaces: the plan is made from those;
+    // wave16 GS: its new PID namespace was made before it could run, by `on_spawn`)
+    let mut plan = plan_new(&parent, flags & !CLONE_NEWPID, false);
     if let Some(u) = user.clone() {
         plan.insert(0, NsChange::User(Some(u)));
     }
     if let Some(p) = super::proc::PROCS.lock().get_mut(&child) {
         mech::ns_apply(&mut p.ns, &plan);
-        if flags & CLONE_NEWPID != 0 {
-            p.ns.pid_inits.push(child);
-            PID_NS_INIT.lock().insert(p.ns.pid, p.ns.pid_inits.clone());
-        }
         child_mnt = p.ns.mnt;
         // wave7 G7-3: posted with the process table held, so it is ordered with every
         // "gone" note (all are posted under this lock)
@@ -334,6 +331,40 @@ pub fn after_clone(child: u64, flags: u64) {
         crate::task::SCHEDULER.lock().with_task_mut(id, |t| t.caps.enter_userns());
     }
 }
+
+// wave16 GS begin
+/// Gives a task `clone` just made its numbers in the PID namespaces it is in (called by
+/// `spawn_clone` with the scheduler held, after its process entry exists and before it can
+/// run): a new process asked to start a PID namespace becomes its init (1) first.
+///
+/// # Arguments
+/// * `child` - The new task's system-wide id.
+/// * `tgid` - Its process (`child` for a new process).
+/// * `creator` - The process that called `clone`.
+/// * `flags` - `clone` flags.
+///
+/// # Returns
+/// The child as the creator's PID namespace shows it (`CLONE_PARENT_SETTID`, the return
+/// value) and as its own shows it (`CLONE_CHILD_SETTID`).
+pub fn on_spawn(child: u64, tgid: u64, creator: u64, flags: u64) -> (u64, u64) {
+    let mut procs = super::proc::PROCS.lock();
+    if flags & CLONE_NEWPID != 0 && flags & CLONE_THREAD == 0 {
+        if let Some(p) = procs.get_mut(&child) {
+            p.ns.pid = mech::ns_new_id();
+            p.ns.pid_inits.push(child);
+            PID_NS_INIT.lock().insert(p.ns.pid, p.ns.pid_inits.clone());
+        }
+    }
+    let inits = procs.get(&tgid).map(|p| p.ns.pid_inits.clone()).unwrap_or_default();
+    if inits.is_empty() {
+        return (child, child);
+    }
+    mech::pid_view_add(child, &inits, &procs);
+    let theirs = procs.get(&creator).and_then(|p| p.ns.pid_inits.last().copied());
+    drop(procs);
+    (mech::pid_to_view(child, theirs), mech::pid_view_own(child))
+}
+// wave16 GS end
 
 /// Gives `ns` fresh namespaces of the non-user types in `flags`. With `unshare`, a new
 /// PID namespace is for the caller's children only.

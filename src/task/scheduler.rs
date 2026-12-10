@@ -1388,19 +1388,9 @@ impl Scheduler {
 
         let clear_child_tid = if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 };
 
-        let tid_bytes = (child_id.0 as i32).to_le_bytes();
-        if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 && crate::memory::vm::prefault_current(ptid, 4, true) {
-            unsafe { *(ptid as *mut i32) = child_id.0 as i32 };
-        }
-        if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
-            if flags & CLONE_VM != 0 {
-                if crate::memory::vm::prefault_current(ctid, 4, true) {
-                    unsafe { *(ctid as *mut i32) = child_id.0 as i32 };
-                }
-            } else if let Some(mm) = parent_mm.as_ref() {
-                let _ = mm.lock().write_bytes(ctid, &tid_bytes);
-            }
-        }
+        // wave16 GS: CLONE_PARENT_SETTID and CLONE_CHILD_SETTID are written once the child
+        // has its numbers in its PID namespaces (below, before it can run)
+        let child_mm_ref = parent_mm.clone();
 
         let kernel_stack = alloc::vec![0u8; DEFAULT_STACK_SIZE].into_boxed_slice();
 
@@ -1476,6 +1466,22 @@ impl Scheduler {
             let ppid = if flags & CLONE_PARENT != 0 { crate::compat::linux::proc::parent_of(parent_tgid) } else { parent_tgid };
             crate::compat::linux::proc::register_process(child_tgid, ppid, child_id.0, Some(parent_tgid));
         }
+        // wave16 GS begin: its numbers in the PID namespaces it is in, then the tid words
+        // (the creator's view where the creator reads it, the child's own in the child's)
+        let (seen_by_creator, own) = crate::compat::linux::ns::on_spawn(child_id.0, child_tgid, parent_tgid, flags);
+        if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 && crate::memory::vm::prefault_current(ptid, 4, true) {
+            unsafe { *(ptid as *mut i32) = seen_by_creator as i32 };
+        }
+        if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
+            if flags & CLONE_VM != 0 {
+                if crate::memory::vm::prefault_current(ctid, 4, true) {
+                    unsafe { *(ctid as *mut i32) = own as i32 };
+                }
+            } else if let Some(mm) = child_mm_ref.as_ref() {
+                let _ = mm.lock().write_bytes(ctid, &(own as i32).to_le_bytes());
+            }
+        }
+        // wave16 GS end
         Ok(child_id)
     }
 
@@ -2732,7 +2738,7 @@ impl Scheduler {
         let robust = self.tasks[idx].robust_list;
         if robust != 0 && own_space {
             let space = crate::compat::linux::futex::key_for_task(&self.tasks[idx], 0).space;
-            let tid = self.tasks[idx].id.0 as u32 & 0x3FFF_FFFF;
+            let tid = crate::lx::proc::pid_view_own(self.tasks[idx].id.0) as u32 & 0x3FFF_FFFF; // wave16 GS: its own number
             for id in crate::compat::linux::futex::exit_robust_list(robust, tid, space) {
                 self.wake_task(id.0);
             }

@@ -754,6 +754,14 @@ pub fn forward(frame: &SyscallFrame) -> Option<i64> {
         return None;
     }
     // wave10 G8-1 end
+    // wave16 GS begin: lx-proc's process-group calls name processes system-wide; a caller
+    // in a PID namespace of its own names them (and reads the answers) in its namespace
+    if matches!(nr, 109 | 112 | 121 | 124) && proc::PID_VIEWS_ACTIVE.load(Ordering::Relaxed) != 0 {
+        if let Some(init) = proc::pid_ns_init(crate::compat::linux::proc::current_ids().1) {
+            return pgrp_in_pid_ns(frame, nr, e, init);
+        }
+    }
+    // wave16 GS end
     let r = forward_svc(frame, nr, e)?;
     if r == fileh::LX_TO_KERNEL {
         return None;
@@ -761,6 +769,35 @@ pub fn forward(frame: &SyscallFrame) -> Option<i64> {
     proc_answered(nr);
     Some(r)
 }
+
+// wave16 GS begin
+/// [`forward`] of `setpgid`, `setsid`, `getpgid` and `getsid` for a caller in PID namespace
+/// `init`: the ids it names become system-wide ones for lx-proc, and the ids lx-proc
+/// answers become the caller's numbers again (a redirect to the kernel runs the caller's
+/// own frame: the kernel translates itself).
+fn pgrp_in_pid_ns(frame: &SyscallFrame, nr: u64, e: u32, init: u64) -> Option<i64> {
+    // SAFETY: SyscallFrame is plain register data (repr(C), no references)
+    let mut f: SyscallFrame = unsafe { core::ptr::read(frame) };
+    let from = |v: u64| {
+        let v = v as u32 as u64;
+        if v == 0 { 0 } else { proc::pid_from_view(v, Some(init)) }
+    };
+    match nr {
+        109 => {
+            f.rdi = from(f.rdi);
+            f.rsi = from(f.rsi);
+        }
+        121 | 124 => f.rdi = from(f.rdi),
+        _ => {}
+    }
+    let r = forward_svc(&f, nr, e)?;
+    if r == fileh::LX_TO_KERNEL {
+        return None;
+    }
+    proc_answered(nr);
+    Some(if r > 0 && nr != 109 { proc::pid_to_view(r as u64, Some(init)) as i64 } else { r })
+}
+// wave16 GS end
 
 /// [`forward`] for the calls of every other service.
 #[inline]

@@ -58,7 +58,7 @@ fn defaults_follow_ubuntu() {
     let _g = setup();
     proc_(500, 0);
     assert_eq!(get(RLIMIT_STACK), (8 << 20, INF));
-    assert_eq!(get(RLIMIT_NOFILE), (1024, 1024));
+    assert_eq!(get(RLIMIT_NOFILE), (1024, 524288), "wave16 GS: systemd's hard limit");
     assert_eq!(get(RLIMIT_NPROC), (15_000, 15_000));
     assert_eq!(get(RLIMIT_NICE), (0, 0));
     assert_eq!(get(0), (INF, INF), "RLIMIT_CPU unlimited");

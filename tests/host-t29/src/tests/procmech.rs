@@ -187,12 +187,24 @@ fn tree_and_pid_view() {
     crate::compat::linux::proc::PROCS.lock().get_mut(&7031).unwrap().ns.pid_inits = vec![7031];
     assert_eq!(mech::pid_ns_init(7031), Some(7031));
     assert_eq!(mech::task_tree(7031).unwrap().pid_inits, vec![7031]);
+    // wave16 GS: the namespace's tasks get numbers of their own (1 for the init, 2 for
+    // its thread); a task outside is 0 there, a free number names nothing
+    {
+        let procs = crate::compat::linux::proc::PROCS.lock();
+        mech::pid_view_add(7031, &[7031], &procs);
+        mech::pid_view_add(7032, &[7031], &procs);
+    }
     assert_eq!(mech::pid_to_view(7031, Some(7031)), 1);
-    assert_eq!(mech::pid_to_view(7030, Some(7031)), 7030);
+    assert_eq!(mech::pid_to_view(7032, Some(7031)), 2);
+    assert_eq!(mech::pid_view_own(7032), 2);
+    assert_eq!(mech::pid_to_view(7030, Some(7031)), 0);
     assert_eq!(mech::pid_to_view(7031, None), 7031);
     assert_eq!(mech::pid_from_view(1, Some(7031)), 7031);
-    assert_eq!(mech::pid_from_view(5, Some(7031)), 5);
+    assert_eq!(mech::pid_from_view(2, Some(7031)), 7032);
+    assert_eq!(mech::pid_from_view(5, Some(7031)), mech::pidview::NO_PID);
     assert_eq!(mech::pid_from_view(1, None), 1);
+    assert_eq!(mech::pid_view_chain(7032, &[7031], None), vec![7032, 2]);
+    assert_eq!(mech::pid_view_chain(7032, &[7031], Some(7031)), vec![2]);
 }
 
 // ---------------------------------------------------------------- limits

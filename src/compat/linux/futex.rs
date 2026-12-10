@@ -496,7 +496,8 @@ fn user_cmpxchg(uaddr: u64, old: u32, new: u32) -> Result<u32, i64> {
 fn lock_pi(uaddr: u64, deadline: Option<u64>, private: bool, try_only: bool) -> i64 {
     let key = key_for(uaddr, private);
     let (tid, _) = super::proc::current_ids();
-    let tid = tid as u32 & FUTEX_TID_MASK;
+    // wave16 GS: the lock word holds the owner's number in its PID namespace
+    let tid = crate::lx::proc::pid_view_own(tid) as u32 & FUTEX_TID_MASK;
     let me = crate::task::SCHEDULER.lock().current_task_id();
     loop {
         {
@@ -508,7 +509,7 @@ fn lock_pi(uaddr: u64, deadline: Option<u64>, private: bool, try_only: bool) -> 
             let owner = v & FUTEX_TID_MASK;
             // An owner that does not exist: Linux answers ESRCH (a robust mutex's dying owner
             // released it through its robust list, see exit_robust_list)
-            if owner != 0 && owner != tid && !crate::task::is_task_alive(TaskId(owner as u64)) {
+            if owner != 0 && owner != tid && !crate::task::is_task_alive(TaskId(super::ns::pid_from_caller(owner as u64))) {
                 fq.remove(me, key);
                 return ESRCH;
             }
@@ -658,7 +659,7 @@ pub fn exit_robust_list(head: u64, tid: u32, space: u64) -> Vec<TaskId> {
 pub fn exit_robust_list_current() {
     let Some((head, tid)) = crate::task::with_current_task_mut(|t| (t.robust_list, t.id.0)) else { return };
     if head != 0 {
-        let ids = exit_robust_list(head, tid as u32 & FUTEX_TID_MASK, current_space());
+        let ids = exit_robust_list(head, crate::lx::proc::pid_view_own(tid) as u32 & FUTEX_TID_MASK, current_space()); // wave16 GS
         wake_ids(&ids);
     }
 }
@@ -677,7 +678,7 @@ pub fn exit_robust_list_current() {
 fn unlock_pi(uaddr: u64, private: bool) -> i64 {
     let key = key_for(uaddr, private);
     let (tid, _) = super::proc::current_ids();
-    let tid = tid as u32 & FUTEX_TID_MASK;
+    let tid = crate::lx::proc::pid_view_own(tid) as u32 & FUTEX_TID_MASK; // wave16 GS
     let ids = {
         let mut fq = bucket(&key).lock();
         loop {

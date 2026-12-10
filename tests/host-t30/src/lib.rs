@@ -161,6 +161,17 @@ pub mod host {
     /// tested in host-t29): the call context from the fake process table.
     pub mod lx_proc {
         pub use crate::compat::linux::proc::PROCS;
+        // wave16 GS: *stub* PID namespace numbering (none on the host)
+        pub static PID_VIEWS_ACTIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        pub fn pid_ns_init(_pid: u64) -> Option<u64> {
+            None
+        }
+        pub fn pid_from_view(id: u64, _init: Option<u64>) -> u64 {
+            id
+        }
+        pub fn pid_to_view(id: u64, _init: Option<u64>) -> u64 {
+            id
+        }
         /// *stub* wave10 G7b-1: lx-proc's approval marks (none on the host).
         pub fn clear_approval(_tid: u64) {}
         /// *stub* wave10 G8-1: a tracing call's verdict carried by lx-proc's redirect (dropped).

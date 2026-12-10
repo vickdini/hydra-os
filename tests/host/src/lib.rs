@@ -772,6 +772,22 @@ pub mod lx {
     }
     pub mod proc {
         use crate::compat::linux::proc_real::PROCS;
+    // wave16 GS: *stub* PID namespace numbering (the first namespace only on the host)
+    pub static PID_VIEWS_ACTIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    pub fn pid_to_view(id: u64, init: Option<u64>) -> u64 {
+        match init {
+            Some(i) if i == id => 1,
+            _ => id,
+        }
+    }
+    pub fn pid_view_own(id: u64) -> u64 {
+        id
+    }
+    pub fn pid_view_chain(id: u64, inits: &[u64], _caller: Option<u64>) -> alloc::vec::Vec<u64> {
+        let mut v = alloc::vec![id];
+        v.extend(inits.iter().map(|&i| if i == id { 1 } else { id }));
+        v
+    }
         use alloc::vec::Vec;
         #[path = "../../../../../src/lx/proc_rules.rs"]
         pub mod rules;

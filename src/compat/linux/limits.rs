@@ -2,7 +2,7 @@
 //!
 //! - **Resource limits** (`getrlimit`, `setrlimit`, `prlimit64`) are kept per process,
 //!   inherited by children and kept across `execve`. Raising a hard limit needs
-//!   `CAP_SYS_RESOURCE`; `RLIMIT_NOFILE` cannot pass the descriptor table's size (1024).
+//!   `CAP_SYS_RESOURCE`; `RLIMIT_NOFILE` cannot pass `fs.nr_open` (1048576; defaults 1024/524288).
 //!   Enforced: `RLIMIT_NOFILE` (descriptor allocation, `EMFILE`), `RLIMIT_NPROC` (fork,
 //!   `EAGAIN`), `RLIMIT_FSIZE` (writes: `EFBIG` and `SIGXFSZ`), `RLIMIT_MEMLOCK` (`mlock`).
 //! - **Priorities**: `setpriority`/`getpriority` (nice), `sched_setscheduler`, `setparam`,
@@ -42,6 +42,8 @@ const RLIMIT_MEMLOCK: usize = 8;
 const RLIMIT_SIGPENDING: usize = 11;
 const RLIMIT_MSGQUEUE: usize = 12;
 const RLIMIT_NICE: usize = 13;
+/// wave16 GS: the default hard `RLIMIT_NOFILE` (systemd's since v240).
+pub const NOFILE_HARD: u64 = 524_288;
 const RLIMIT_RTPRIO: usize = 14;
 
 /// Ubuntu's defaults (`RLIMIT_NOFILE` capped by the descriptor table).
@@ -50,7 +52,8 @@ fn defaults() -> [(u64, u64); NLIMITS] {
     l[RLIMIT_STACK] = (8 << 20, RLIM_INFINITY);
     l[RLIMIT_CORE] = (0, RLIM_INFINITY);
     l[RLIMIT_NPROC] = (15_000, 15_000);
-    l[RLIMIT_NOFILE] = (1024, crate::fs::MAX_FDS as u64);
+    // wave16 GS: soft 1024, hard 524288 (systemd's default since v240; Proton asks for it)
+    l[RLIMIT_NOFILE] = (1024, NOFILE_HARD);
     l[RLIMIT_MEMLOCK] = (8 << 20, 8 << 20);
     l[RLIMIT_SIGPENDING] = (15_000, 15_000);
     l[RLIMIT_MSGQUEUE] = (819_200, 819_200);
@@ -294,7 +297,7 @@ fn prio_targets(which: u64, who: u64) -> Result<Vec<u64>, i64> {
         }
         // PRIO_PGRP: every thread of the group's processes
         1 => {
-            let pgid = if who == 0 { super::proc::getpgid(0) as u64 } else { super::ns::pid_from_caller(who) };
+            let pgid = if who == 0 { crate::lx::proc::task_pgrp(super::proc::current_ids().1).map_or(0, |p| p.pgid) } else { super::ns::pid_from_caller(who) }; // wave16 GS: the system-wide id
             let tids: Vec<u64> = super::proc::group_members(pgid).iter().flat_map(|&p| super::proc::thread_ids_of(p)).filter(|&t| crate::personality::fbsd_jail::sees_id(t)).collect();
             if tids.is_empty() { Err(ESRCH) } else { Ok(tids) }
         }
