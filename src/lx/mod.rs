@@ -1407,7 +1407,7 @@ fn call_ident_src(x: &'static Host, mut c: LxCall, groups: bool, kb: Option<&cop
         c.sgid = t.sgid;
         // (review: keeping the network capabilities `call` added through the caller's user
         // namespace, `LX_OBJ_FLAGS_NSCAPS`: a traced or seccomp-filtered caller takes this path)
-        let ns_caps = if c.obj_flags & LX_OBJ_FLAGS_NSCAPS != 0 { c.caps & crate::compat::linux::ns::NET_CAPS } else { 0 };
+        let ns_caps = if c.obj_flags & LX_OBJ_FLAGS_NSCAPS != 0 { c.caps & crate::ipc::protocol::LX_NET_CAPS } else { 0 };
         c.caps = (if t.caps.in_userns { 0 } else { t.caps.effective }) | ns_caps;
         t.id.0
     });

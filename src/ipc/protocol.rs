@@ -1465,6 +1465,10 @@ pub const LX_OBJ_FLAGS_NETNS: u64 = 1 << 61;
 /// socket or links.
 pub const LX_OBJ_FLAGS_NSCAPS: u64 = 1 << 58;
 
+/// The network capabilities: `CAP_NET_BIND_SERVICE`, `CAP_NET_BROADCAST`, `CAP_NET_ADMIN`,
+/// `CAP_NET_RAW` (what [`LX_OBJ_FLAGS_NSCAPS`] scopes).
+pub const LX_NET_CAPS: u64 = (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13);
+
 /// Capabilities `caps` of a socket call (with `obj_flags`) from network namespace
 /// `own_ns`, over namespace `ns` (a socket's, or the target of a link change): without the
 /// network ones when they hold only over the caller's own namespace
@@ -1473,10 +1477,8 @@ pub const LX_OBJ_FLAGS_NSCAPS: u64 = 1 << 58;
 /// made is refused too (the service knows only the caller's own namespace, not who made
 /// another; bubblewrap, Flatpak and Chromium use one).
 pub const fn nscaps_over(caps: u64, obj_flags: u64, own_ns: u32, ns: u32) -> u64 {
-    // CAP_NET_BIND_SERVICE, CAP_NET_BROADCAST, CAP_NET_ADMIN, CAP_NET_RAW
-    const NET_CAPS: u64 = (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13);
     if obj_flags & LX_OBJ_FLAGS_NSCAPS != 0 && ns != own_ns {
-        caps & !NET_CAPS
+        caps & !LX_NET_CAPS
     } else {
         caps
     }
