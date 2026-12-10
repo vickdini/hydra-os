@@ -3135,17 +3135,21 @@ fn matches(child: &Process, me: u64, my_pgid: u64, sel: i64) -> bool {
 /// * `options` - Wait option flags (`WNOHANG`, `WUNTRACED`, `WCONTINUED`, `WNOWAIT`).
 ///
 /// # Returns
-/// `Ok(Some((pid, status)))` if child found, `Ok(None)` if matching children exist but none exited,
+/// `Ok(Some((pid, status)))` if child found (wave16 GS: `pid` as the caller's PID namespace shows it), `Ok(None)` if matching children exist but none exited,
 /// or `Err(-ECHILD)` if no matching children exist.
 fn reap(sel: i64, options: u64) -> Result<Option<(u64, i32)>, i64> {
     let keep = options & WNOWAIT != 0;
     let (_, me) = current_ids();
     let mut procs = PROCS.lock();
     let my_pgid = procs.get(&me).map_or(me, |p| p.pgid);
+    // wave16 GS: the answer's id as the caller's PID namespace shows it, found before the
+    // process table is let go (a reaped child's number could be pruned after)
+    let my_init = procs.get(&me).and_then(|p| p.ns.pid_inits.last().copied());
+    let view = |pid: u64| crate::lx::proc::pid_to_view(pid, my_init);
     let mut any = false;
     // Stops and exits of threads the caller traces
     if let Some(r) = super::ptrace::wait_report(me, sel, keep) {
-        return Ok(Some(r));
+        return Ok(Some((view(r.0), r.1)));
     }
     // (pid, status, kind): 0 = exited (reap), 1 = stopped, 2 = continued
     let mut found = None;
@@ -3190,7 +3194,7 @@ fn reap(sel: i64, options: u64) -> Result<Option<(u64, i32)>, i64> {
             }
         }
     }
-    Ok(found.map(|(pid, status, _)| (pid, status)))
+    Ok(found.map(|(pid, status, _)| (view(pid), status)))
 }
 
 /// Encodes an exit status the way `wait` reports it.
@@ -3251,7 +3255,7 @@ pub fn sys_wait4(pid: i64, status_ptr: u64, options: u64, _rusage: u64) -> i64 {
             if status_ptr != 0 && !write_bytes(status_ptr, &status.to_le_bytes()) {
                 return EFAULT;
             }
-            super::ns::pid_to_caller(pid) as i64
+            pid as i64 // wave16 GS: (as the caller's PID namespace shows it: `reap`)
         }
         Ok(None) => 0,
         Err(e) => e,
@@ -3301,7 +3305,7 @@ pub fn sys_waitid(idtype: u64, id: u64, infop: u64, options: u64) -> i64 {
                     (2, status & 0x7f)
                 };
                 info[8..12].copy_from_slice(&(code as i32).to_le_bytes());
-                info[16..20].copy_from_slice(&(super::ns::pid_to_caller(pid) as i32).to_le_bytes()); // wave16 GS
+                info[16..20].copy_from_slice(&(pid as i32).to_le_bytes()); // wave16 GS: (translated by `reap`)
                 info[24..28].copy_from_slice(&value.to_le_bytes());
                 if !write_bytes(infop, &info) {
                     return EFAULT;

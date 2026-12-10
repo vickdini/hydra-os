@@ -607,7 +607,7 @@ fn semctl(cx: &Cx) -> i64 {
             };
             match cmd {
                 GETVAL => s.val as i64,
-                GETPID => s.pid as i64,
+                GETPID => crate::pid_seen(cx, s.pid as u32) as i64, // wave16 GS
                 GETNCNT => s.ncnt as i64,
                 _ => s.zcnt as i64,
             }
@@ -931,8 +931,9 @@ fn msgctl(cx: &Cx) -> i64 {
             put(&mut b, 72, q.bytes);
             put(&mut b, 80, q.msgs.len() as u64);
             put(&mut b, 88, q.qbytes);
-            b[96..100].copy_from_slice(&q.lspid.to_le_bytes());
-            b[100..104].copy_from_slice(&q.lrpid.to_le_bytes());
+            // wave16 GS: as the caller's PID namespace shows them
+            b[96..100].copy_from_slice(&crate::pid_seen(cx, q.lspid).to_le_bytes());
+            b[100..104].copy_from_slice(&crate::pid_seen(cx, q.lrpid).to_le_bytes());
             drop(guard);
             if ds_out(cx, Ds::Msg, buf, &b).is_err() {
                 return EFAULT;
@@ -1150,7 +1151,10 @@ fn shmctl(cx: &Cx) -> i64 {
             }
             let mut k = [LxShmStat { id: id as i64, ..LxShmStat::default() }];
             kernel_stats(&mut k);
-            let b = sysvtext::shmid_ds(&shm_view(id, s, &k[0]), s.perm.seq);
+            let mut view = shm_view(id, s, &k[0]);
+            // wave16 GS: as the caller's PID namespace shows them
+            (view.cpid, view.lpid) = (crate::pid_seen(cx, view.cpid), crate::pid_seen(cx, view.lpid));
+            let b = sysvtext::shmid_ds(&view, s.perm.seq);
             drop(guard);
             if ds_out(cx, Ds::Shm, buf, &b).is_err() {
                 return EFAULT;

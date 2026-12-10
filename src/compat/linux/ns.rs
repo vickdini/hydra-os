@@ -599,19 +599,30 @@ fn note_net_owner(net: u64, user: Option<Arc<UserNs>>) {
 /// capabilities there when that user namespace, or one above it, made the network namespace
 /// (bubblewrap's `--unshare-net` sets up its loopback so). 0 otherwise.
 pub fn net_caps_in_own(net: u64, user: Option<&Arc<UserNs>>, effective: u64, in_userns: bool) -> u64 {
+    net_caps_in(net, user, effective, in_userns, true).unwrap_or(0)
+}
+
+/// [`net_caps_in_own`] without waiting for the owners' table (`None`: another holder has
+/// it), for the lock-free call path.
+pub fn net_caps_in_own_try(net: u64, user: Option<&Arc<UserNs>>, effective: u64, in_userns: bool) -> Option<u64> {
+    net_caps_in(net, user, effective, in_userns, false)
+}
+
+fn net_caps_in(net: u64, user: Option<&Arc<UserNs>>, effective: u64, in_userns: bool, wait: bool) -> Option<u64> {
     if !in_userns || net == 0 || effective & NET_CAPS == 0 {
-        return 0;
+        return Some(0);
     }
-    let Some(me) = user else { return 0 };
-    let Some(owner) = NET_OWNER.lock().get(&net).cloned() else { return 0 };
+    let Some(me) = user else { return Some(0) };
+    let owner = if wait { NET_OWNER.lock().get(&net).cloned() } else { NET_OWNER.try_lock()?.get(&net).cloned() };
+    let Some(owner) = owner else { return Some(0) };
     let mut cur = Some(owner);
     while let Some(u) = cur {
         if u.id == me.id {
-            return effective & NET_CAPS;
+            return Some(effective & NET_CAPS);
         }
         cur = u.parent.clone();
     }
-    0
+    Some(0)
 }
 
 /// [`net_caps_in_own`] of the calling thread.

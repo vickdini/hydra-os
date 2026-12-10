@@ -411,6 +411,21 @@ pub fn ns_of(cx: &Cx) -> u32 {
     cx.c.net_ns
 }
 
+// wave16 GS begin
+/// The caller's capabilities over network namespace `ns`: the network ones it holds only
+/// through its user namespace ([`LX_OBJ_FLAGS_NSCAPS`]) count over its own namespace only
+/// (Linux's `ns_capable(net->user_ns, ...)`): not on a socket made in, or passed from,
+/// another namespace.
+pub fn caps_over(cx: &Cx, ns: u32) -> u64 {
+    nscaps_over(cx.c.caps, cx.c.obj_flags, cx.c.net_ns, ns)
+}
+
+/// Whether the caller holds capability `cap` over network namespace `ns` ([`caps_over`]).
+pub fn cap_over(cx: &Cx, cap: u32, ns: u32) -> bool {
+    caps_over(cx, ns) & (1 << cap) != 0
+}
+// wave16 GS end
+
 /// Parses a `struct sockaddr_in`/`sockaddr_in6` at `(ptr, len)`; `Ok(None)` for `AF_UNSPEC`.
 fn read_sockaddr(cx: &Cx, ptr: u64, len: u64, v6: bool) -> Result<Option<([u8; 4], u16)>, i64> {
     if len < 2 {
@@ -948,11 +963,11 @@ fn connect(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, addr: u64, len: u64, pro
 /// `bind(addr, len)`.
 fn bind(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32) -> i64 {
     let a = cx.args;
-    let v6 = sock.lock().v6;
+    let (v6, sns) = { let s = sock.lock(); (s.v6, s.ns) }; // wave16 GS: (and its namespace)
     if v6 && a[2] >= 4 {
         if let Ok(h) = cx.copy_in(a[1], 4) {
             let port = u16::from_be_bytes([h[2], h[3]]);
-            if port != 0 && port < 1024 && !cx.has_cap(CAP_NET_BIND_SERVICE) {
+            if port != 0 && port < 1024 && !cap_over(cx, CAP_NET_BIND_SERVICE, sns) { // wave16 GS
                 return EACCES;
             }
         }
@@ -984,7 +999,7 @@ fn bind(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32) -> i64 {
             if ip != [0; 4] && !stack::is_local_in(s.ns, ip) {
                 return EADDRNOTAVAIL;
             }
-            if port != 0 && port < 1024 && !cx.has_cap(CAP_NET_BIND_SERVICE) {
+            if port != 0 && port < 1024 && !cap_over(cx, CAP_NET_BIND_SERVICE, s.ns) { // wave16 GS
                 return EACCES;
             }
             if s.stream {
@@ -1536,7 +1551,8 @@ fn setsockopt(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
     if val.is_empty() && a[3] == 0 && a[4] != 0 {
         return EFAULT;
     }
-    s.opts.set(a[1] as u32, a[2] as u32, &val, stream, v6, cx.c.caps)
+    let caps = caps_over(cx, s.ns); // wave16 GS
+    s.opts.set(a[1] as u32, a[2] as u32, &val, stream, v6, caps)
 }
 
 /// `getsockopt(level, optname, optval, optlen*)`.

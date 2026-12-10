@@ -256,6 +256,29 @@ pub fn pid_view_own(id: u64) -> u64 {
     PID_VIEWS.lock().own(id)
 }
 
+/// wave16 GS: a forwarded call's [`crate::ipc::protocol::LxCall::vtgid`] for process
+/// `id`: its own number, flagged with [`crate::ipc::protocol::LX_VTGID_PIDNS`] when it is
+/// in a PID namespace below the first.
+pub fn pid_view_call(id: u64) -> u64 {
+    if PID_VIEWS_ACTIVE.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+        return id;
+    }
+    call_word(&PID_VIEWS.lock(), id)
+}
+
+/// [`pid_view_call`] without waiting for the table (`None`: another holder has it), for
+/// the lock-free path.
+pub fn pid_view_call_try(id: u64) -> Option<u64> {
+    if PID_VIEWS_ACTIVE.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+        return Some(id);
+    }
+    PID_VIEWS.try_lock().map(|v| call_word(&v, id))
+}
+
+fn call_word(v: &pidview::PidSpaces, id: u64) -> u64 {
+    v.own_in_ns(id).map_or(id, |l| l | crate::ipc::protocol::LX_VTGID_PIDNS)
+}
+
 /// Gives task `id` its numbers in the PID namespaces `inits` (outermost first), pruning
 /// the table now and then with the tasks `procs` still has (processes, their threads, and
 /// the process groups and sessions still in use). The caller holds the process table.

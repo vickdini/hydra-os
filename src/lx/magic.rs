@@ -470,8 +470,15 @@ fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<F
         }
         // wave16 GS: a /proc directory a handle keeps by the system-wide number is walked by the
         // caller's number of that process (lx-proc reads /proc numbers in the reader's PID view)
-        Obj::Named(name, ctx, _) => {
-            let name = super::magic_rules::proc_path_in_view(&name, crate::compat::linux::ns::pid_to_caller);
+        Obj::Named(name, ctx, desc) => {
+            // (a process the caller cannot see is not walked by its system-wide number, which
+            // may be another process's in the caller's view: the open file itself, or ENOENT)
+            let Some(name) = super::magic_rules::proc_path_in_view(&name, crate::compat::linux::ns::pid_to_caller) else {
+                return match desc {
+                    Some(d) if rest.is_empty() => Ok(Follow::Answer(anon(c, d, pid))),
+                    _ => Err(ENOENT),
+                };
+            };
             (magic_text(Some(&name), false, rest), ctx, String::new(), None)
         }
         Obj::Anon(desc) => {

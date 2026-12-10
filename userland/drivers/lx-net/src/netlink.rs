@@ -211,7 +211,7 @@ pub fn socket(cx: &Cx) -> i64 {
         Err(e) => return e,
     };
     let rec = crate::sockkept::alloc(); // wave8 GX2
-    let nl = Arc::new(Nl { route, port: AtomicU32::new(own_pid(cx)), groups: AtomicU32::new(0), replies: YLock::new(VecDeque::new()), slot, rec, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false) });
+    let nl = Arc::new(Nl { route, port: AtomicU32::new(auto_port(cx, slot)), groups: AtomicU32::new(0), replies: YLock::new(VecDeque::new()), slot, rec, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false) });
     nl.persist();
     SOCKS.lock().insert(slot, nl);
     crate::obj::set_ready(slot, 0x4, 0);
@@ -377,7 +377,7 @@ pub fn call(cx: &Cx, _prog: &mut Prog) -> Out {
             if port != 0 {
                 s.port.store(port, Ordering::Relaxed);
             } else if !s.route {
-                s.port.store(own_pid(cx), Ordering::Relaxed);
+                s.port.store(auto_port(cx, s.slot), Ordering::Relaxed);
             }
             s.groups.store(u32::from_le_bytes(addr[8..12].try_into().unwrap()), Ordering::Relaxed);
             0
@@ -516,6 +516,30 @@ pub fn call(cx: &Cx, _prog: &mut Prog) -> Out {
 /// The port a socket binds to by itself: the caller's process number as it sees it (its
 /// `getpid`, the number in its PID namespace; bubblewrap checks replies against it).
 fn own_pid(cx: &Cx) -> u32 {
-    (if cx.c.vtgid != 0 { cx.c.vtgid } else { cx.c.tgid }) as u32
+    cx.c.own_pid() as u32
+}
+
+/// The port an autobound socket gets: [`own_pid`] when no other socket has it, otherwise
+/// the next of Linux's "rover" ports (-4097, -4098, ...: a process's second socket, or a
+/// process of another PID namespace with the same number); socket `slot` itself does not
+/// count.
+fn auto_port(cx: &Cx, slot: u32) -> u32 {
+    static ROVER: AtomicU32 = AtomicU32::new(-4097i32 as u32);
+    let socks = SOCKS.lock();
+    let taken = |p: u32| socks.iter().any(|(&k, n)| k != slot && n.port.load(Ordering::Relaxed) == p);
+    let mine = own_pid(cx);
+    if !taken(mine) {
+        return mine;
+    }
+    loop {
+        let p = ROVER.fetch_sub(1, Ordering::Relaxed);
+        if p < 0x8000_0000 {
+            ROVER.store(-4097i32 as u32, Ordering::Relaxed);
+            continue;
+        }
+        if !taken(p) {
+            return p;
+        }
+    }
 }
 // wave16 GS end

@@ -73,14 +73,16 @@ pub fn proc_pid_in(path: &str) -> Option<(u64, core::ops::Range<usize>)> {
 }
 
 /// `path` with its `/proc/<pid>` number replaced by `view` (the caller's number of the same
-/// process); unchanged when it names no process or `view` is 0 (not visible to the caller).
-pub fn proc_path_in_view(path: &str, view: impl FnOnce(u64) -> u64) -> alloc::string::String {
+/// process); unchanged when it names no process; `None` when `view` is 0 (the process is
+/// not visible to the caller).
+pub fn proc_path_in_view(path: &str, view: impl FnOnce(u64) -> u64) -> Option<alloc::string::String> {
     match proc_pid_in(path) {
+        // (review: never the system-wide number, which may be another process's in the view)
         Some((pid, r)) => match view(pid) {
-            0 => alloc::string::String::from(path),
-            v => alloc::format!("{}{}{}", &path[..r.start], v, &path[r.end..]),
+            0 => None,
+            v => Some(alloc::format!("{}{}{}", &path[..r.start], v, &path[r.end..])),
         },
-        None => alloc::string::String::from(path),
+        None => Some(alloc::string::String::from(path)),
     }
 }
 // wave16 GS end

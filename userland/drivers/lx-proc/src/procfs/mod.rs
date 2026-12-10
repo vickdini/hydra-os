@@ -671,8 +671,10 @@ fn readlink(cx: &Cx, target: Target) -> Option<i64> {
 fn own_ids(cx: &Cx) -> (u64, u64) {
     // wave16 GS: the kernel's own number of the caller (its getpid): in a PID namespace it
     // differs from the system-wide one, also on calls that carry no namespace ids
-    if cx.c.vtgid != 0 && cx.c.vtgid != cx.c.tgid {
-        return (cx.c.vtgid, cx.c.tid);
+    // (and its thread as that namespace numbers it: `/proc/thread-self`)
+    if cx.c.in_pid_ns() {
+        let tid = hydra_rt::sys::lx_obj(LX_INFO_PIDVIEW, cx.id, cx.c.tid, 0).map_or(cx.c.tid, |v| v as u64);
+        return (cx.c.own_pid(), tid);
     }
     if cx.c.pid_ns == 0 {
         return (cx.c.tgid, cx.c.tid);

@@ -3352,9 +3352,8 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             } else {
                 let last = last.min(crate::fs::MAX_FDS - 1);
                 crate::task::with_current_fds_mut(|fds| {
-                    // wave16 GS: only the slots the table has (it can be 2^20 long)
-                    let last = last.min(fds.slots().saturating_sub(1));
-                    for fd in first..=last {
+                    // wave16 GS: only the open descriptors (the table can be 2^20 long)
+                    for fd in fds.open_fds().into_iter().filter(|&fd| (first..=last).contains(&fd)) {
                         if flags & 4 != 0 {
                             if fds.get(fd).is_some() {
                                 fds.set_cloexec(fd, true);

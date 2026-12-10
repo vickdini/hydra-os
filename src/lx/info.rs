@@ -334,6 +334,21 @@ pub mod glue {
         }
     }
 
+    // wave16 GS begin
+    /// `LX_INFO_PIDVIEW`: system-wide id `pid` as request `id`'s caller sees it (0: outside
+    /// its PID namespace), for the services that report other processes' ids.
+    pub fn pid_view(h: crate::ipc::protocol::SvcId, id: u64, pid: u64) -> i64 {
+        use crate::ipc::protocol::{LXS_IPC, LXS_NET};
+        if ![LXS_LINUX, LXS_PROC, LXS_IPC, LXS_NET].iter().any(|&s| h == crate::lx::svc::host_of(s)) {
+            return EPERM;
+        }
+        match caller(id) {
+            Ok(c) => view_to(pid, c.init) as i64,
+            Err(e) => e,
+        }
+    }
+    // wave16 GS end
+
     /// Copies plain struct `v` to linux-server's `ptr`.
     pub(crate) fn out<T: Copy>(ptr: u64, v: &T) -> i64 {
         // SAFETY: `T` is a repr(C) struct of plain integers
@@ -720,6 +735,11 @@ pub mod glue {
 
     /// The operations (none, on the host).
     pub fn ctl(_h: crate::ipc::protocol::SvcId, _op: u64, _a: u64, _b: u64, _c: u64) -> i64 {
+        super::err::EINVAL
+    }
+
+    /// wave16 GS: `LX_INFO_PIDVIEW` (not there, on the host).
+    pub fn pid_view(_h: crate::ipc::protocol::SvcId, _id: u64, _pid: u64) -> i64 {
         super::err::EINVAL
     }
 }

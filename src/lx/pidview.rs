@@ -138,6 +138,12 @@ impl PidSpaces {
         self.added >= PRUNE_EVERY
     }
 
+    /// wave16 GS: task `sys`'s number in its own namespace when that is below the first
+    /// (`None`: it is in the first).
+    pub fn own_in_ns(&self, sys: u64) -> Option<u64> {
+        self.own.get(&sys).copied()
+    }
+
     /// Task `sys`'s number in its own namespace (`sys` itself in the first one).
     pub fn own(&self, sys: u64) -> u64 {
         self.own.get(&sys).copied().unwrap_or(sys)

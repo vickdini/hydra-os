@@ -1457,6 +1457,10 @@ pub(crate) fn dispatch_checked(frame: &mut SyscallFrame) -> i64 {
                 Some(ns) => ns.div_ceil(1_000_000).min(i32::MAX as u64) as i64,
             };
 
+            // wave16 GS: as Linux, no more entries than RLIMIT_NOFILE allows descriptors
+            if nfds > limits::nofile() {
+                return -EINVAL;
+            }
             if nfds > 0 && !user_ok(arg0, (nfds as u64).saturating_mul(8), true) {
                 return -EFAULT;
             }

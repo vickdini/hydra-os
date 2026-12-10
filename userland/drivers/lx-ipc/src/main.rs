@@ -72,6 +72,18 @@ hydra_rt::entry!(main);
 /// This program's name (log lines of the shared files).
 pub const NAME: &str = "lx-ipc";
 
+// wave16 GS begin
+/// System-wide process id `pid` (what this service keeps) as caller `cx` sees it: the
+/// same for a caller of the first PID namespace, its number there for one below it (0: the
+/// process is outside the caller's namespace), as Linux reports peers' and IPC objects' pids.
+pub fn pid_seen(cx: &Cx, pid: u32) -> u32 {
+    if pid == 0 || !cx.c.in_pid_ns() {
+        return pid;
+    }
+    sys::lx_obj(LX_INFO_PIDVIEW, cx.id, pid as u64, 0).map_or(0, |v| v as u32)
+}
+// wave16 GS end
+
 const ENOSYS: i64 = -38;
 
 fn main(args: &[&str]) {

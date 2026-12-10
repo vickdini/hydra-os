@@ -683,6 +683,10 @@ pub fn obj_ctl(op: u64, a: u64, b: u64, c: u64) -> i64 {
         return crate::compat::linux::efivars::set_for(a, b, c);
     }
     // wave11 GF end
+    // wave16 GS: a process id as a request's caller sees it (op 88)
+    if op == crate::ipc::protocol::LX_INFO_PIDVIEW {
+        return super::info::glue::pid_view(h, a, b);
+    }
     // wave7 G7-4: the info primitives (`info`, ops 56..=61)
     if super::info::glue::is_info(op) {
         return super::info::glue::ctl(h, op, a, b, c);

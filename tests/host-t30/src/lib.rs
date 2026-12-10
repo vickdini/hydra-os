@@ -175,6 +175,13 @@ pub mod host {
         pub fn pid_view_own(id: u64) -> u64 {
             id
         }
+        // wave16 GS: *stub* a call's own process number (the system-wide one)
+        pub fn pid_view_call(id: u64) -> u64 {
+            id
+        }
+        pub fn pid_view_call_try(id: u64) -> Option<u64> {
+            Some(id)
+        }
         /// *stub* wave10 G7b-1: lx-proc's approval marks (none on the host).
         pub fn clear_approval(_tid: u64) {}
         /// *stub* wave10 G8-1: a tracing call's verdict carried by lx-proc's redirect (dropped).
@@ -1156,6 +1163,9 @@ pub mod compat {
             }
             pub fn net_caps_in_own<T>(_net: u64, _user: Option<&T>, _effective: u64, _in_userns: bool) -> u64 {
                 0
+            }
+            pub fn net_caps_in_own_try<T>(_net: u64, _user: Option<&T>, _effective: u64, _in_userns: bool) -> Option<u64> {
+                Some(0)
             }
             pub fn net_id() -> u64 {
                 if net_isolated() { 4026532300 } else { 0 }

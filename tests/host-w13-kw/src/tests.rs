@@ -244,11 +244,11 @@ fn proc_pid_in_finds_the_process_number() {
 
 #[test]
 fn proc_path_in_view_renumbers_or_keeps() {
-    assert_eq!(proc_path_in_view("/proc/58/fd", |p| if p == 58 { 1 } else { 0 }), "/proc/1/fd");
-    assert_eq!(proc_path_in_view("/proc/58", |_| 1234), "/proc/1234");
-    // not visible: unchanged (the walk then says ENOENT)
-    assert_eq!(proc_path_in_view("/proc/58/fd", |_| 0), "/proc/58/fd");
-    assert_eq!(proc_path_in_view("/proc/self/fd", |_| 1), "/proc/self/fd");
-    assert_eq!(proc_path_in_view("/dev/tty1", |_| 1), "/dev/tty1");
+    assert_eq!(proc_path_in_view("/proc/58/fd", |p| if p == 58 { 1 } else { 0 }).as_deref(), Some("/proc/1/fd"));
+    assert_eq!(proc_path_in_view("/proc/58", |_| 1234).as_deref(), Some("/proc/1234"));
+    // not visible: none (review: a process outside the view is never named by its system-wide number)
+    assert_eq!(proc_path_in_view("/proc/58/fd", |_| 0), None);
+    assert_eq!(proc_path_in_view("/proc/self/fd", |_| 1).as_deref(), Some("/proc/self/fd"));
+    assert_eq!(proc_path_in_view("/dev/tty1", |_| 1).as_deref(), Some("/dev/tty1"));
 }
 // wave16 GS end
