@@ -161,6 +161,8 @@ pub fn spawn_as(pid: u64, ppid: u64, uid: u32, gid: u32) {
     fake::add_task(Task::new(pid, pid).with_ids(uid, gid));
     let inherit = linux::proc::PROCS.lock().contains_key(&ppid).then_some(ppid);
     linux::proc::register_process(pid, ppid, pid, inherit);
+    // wave16 GS: its numbers in its PID namespaces, as spawn_clone gives them
+    linux::ns::on_spawn(pid, pid, ppid, 0);
 }
 
 /// Adds thread `tid` to process `pid` (kernel table and scheduler).
@@ -168,6 +170,7 @@ pub fn add_thread(pid: u64, tid: u64) {
     let (uid, gid) = fake::task(pid, |t| (t.uid, t.gid)).unwrap_or((0, 0));
     fake::add_task(Task::new(tid, pid).with_ids(uid, gid));
     linux::proc::register_thread(pid, tid, pid);
+    linux::ns::on_spawn(tid, pid, pid, 0x0001_0000); // wave16 GS
 }
 
 /// Makes thread `tid` the running one.

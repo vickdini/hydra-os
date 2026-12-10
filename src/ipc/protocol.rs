@@ -1053,7 +1053,47 @@ pub struct LxCall {
     /// this id); 0: the caller is not landlocked. Ids are never reused.
     pub ll_dom: u64,
     // wave9 G6b-3 end
+    // wave16 GS begin: the caller's own process number (what its getpid says: the number in
+    // its PID namespace; equal to `tgid` outside one). Appended. 0: not filled (use `tgid`).
+    /// The calling process as it numbers itself ([`LxCall::tgid`] in its PID namespace),
+    /// with [`LX_VTGID_PIDNS`] when that is a namespace below the first: read it with
+    /// [`LxCall::own_pid`] and [`LxCall::in_pid_ns`].
+    pub vtgid: u64,
+    // wave16 GS end
 }
+
+// wave16 GS begin
+/// [`LxCall::vtgid`] bit: the caller is in a PID namespace below the first (the ids it
+/// names and reads are not system-wide: [`LX_INFO_PIDVIEW`] shows a system-wide one to it).
+pub const LX_VTGID_PIDNS: u64 = 1 << 63;
+
+/// `SYS_LX_OBJ(LX_INFO_PIDVIEW, request id, pid, 0)`: system-wide process or thread id
+/// `pid` as the request's caller's PID namespace shows it (0: it is outside that
+/// namespace), for the services that report other processes' ids (lx-ipc's
+/// `SO_PEERCRED`, `SCM_CREDENTIALS` and `IPC_STAT` pids, lx-proc's `/proc/thread-self`).
+/// Only linux-server's, lx-proc's, lx-ipc's and lx-net's hosts may ask. With
+/// [`LX_PIDVIEW_OF_PROCESS`] in the first word, the rest of it is a process (a delegated
+/// call's reader: `/proc/sysvipc`) instead of a request id.
+pub const LX_INFO_PIDVIEW: u64 = 88;
+/// [`LX_INFO_PIDVIEW`]'s first word names process `word & !LX_PIDVIEW_OF_PROCESS`.
+pub const LX_PIDVIEW_OF_PROCESS: u64 = 1 << 63;
+
+impl LxCall {
+    /// The caller's own process number ([`LxCall::vtgid`] without its flag; `tgid` when
+    /// not filled).
+    pub fn own_pid(&self) -> u64 {
+        match self.vtgid & !LX_VTGID_PIDNS {
+            0 => self.tgid,
+            v => v,
+        }
+    }
+
+    /// Whether the caller is in a PID namespace below the first ([`LX_VTGID_PIDNS`]).
+    pub fn in_pid_ns(&self) -> bool {
+        self.vtgid & LX_VTGID_PIDNS != 0
+    }
+}
+// wave16 GS end
 
 impl LxCall {
     /// A call with every field zero.
@@ -1112,6 +1152,7 @@ impl LxCall {
         // wave7 G7-2 end
         mnt_gen: 0, // wave7 G7-7
         ll_dom: 0,  // wave9 G6b-3
+        vtgid: 0,   // wave16 GS
     };
 }
 
@@ -1279,7 +1320,8 @@ pub const LX_PROC_KEYS_TEXT_MAX: usize = 0xF000;
 // and the kernel wakes the waiters.
 
 /// [`LxCall::obj_flags`] bit: `obj` is the object of the descriptor `args[1]` points to (its
-/// number in bits 32..62), not of `args[0]`.
+/// number in bits 32..61, `& 0x3FFF_FFFF`; descriptors stay below 2^20, clear of the flag
+/// bits 58..61), not of `args[0]`.
 pub const LX_OBJ_FLAGS_AT1: u64 = 1 << 63;
 
 /// Number of server-object slots of one service (wave 6, Group 19: was 2048; Wine used half).
@@ -1517,6 +1559,32 @@ pub const LX_OBJ_KIND_NETLINK: u32 = 8;
 /// is in a network namespace of its own (it sees only loopback). Never set together with
 /// [`LX_OBJ_FLAGS_AT1`].
 pub const LX_OBJ_FLAGS_NETNS: u64 = 1 << 61;
+// wave16 GS begin
+/// [`LxCall::obj_flags`] bit of a socket call: the network capabilities in
+/// [`LxCall::caps`] hold only over the caller's own network namespace
+/// ([`LxCall::net_ns`], which its user namespace made), not over another namespace's
+/// socket or links.
+pub const LX_OBJ_FLAGS_NSCAPS: u64 = 1 << 58;
+
+/// The network capabilities: `CAP_NET_BIND_SERVICE`, `CAP_NET_BROADCAST`, `CAP_NET_ADMIN`,
+/// `CAP_NET_RAW` (what [`LX_OBJ_FLAGS_NSCAPS`] scopes).
+pub const LX_NET_CAPS: u64 = (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13);
+
+/// Capabilities `caps` of a socket call (with `obj_flags`) from network namespace
+/// `own_ns`, over namespace `ns` (a socket's, or the target of a link change): without the
+/// network ones when they hold only over the caller's own namespace
+/// ([`LX_OBJ_FLAGS_NSCAPS`]) and `ns` is another (Linux's `ns_capable(net->user_ns, ...)`).
+/// Stricter than Linux in one case: a second network namespace that the same user namespace
+/// made is refused too (the service knows only the caller's own namespace, not who made
+/// another; bubblewrap, Flatpak and Chromium use one).
+pub const fn nscaps_over(caps: u64, obj_flags: u64, own_ns: u32, ns: u32) -> u64 {
+    if obj_flags & LX_OBJ_FLAGS_NSCAPS != 0 && ns != own_ns {
+        caps & !LX_NET_CAPS
+    } else {
+        caps
+    }
+}
+// wave16 GS end
 /// `SYS_LX_OBJ` operation: `(request id, port, access)`: Landlock's check of a TCP `bind`
 /// (access 1) or `connect` (2) to `port` for the request's caller: 0 or `-EACCES`.
 pub const LX_OBJ_NETCHECK: u64 = 16;
@@ -2275,6 +2343,15 @@ pub struct LxTaskInfo {
     /// Its network namespace (0: the first one; the id net-server's stacks go by).
     pub net_ns: u32,
     // wave13 GFX end
+    // wave16 GS begin
+    /// How many of `ns_tgids`/`ns_tids` are used (0: an older kernel, read `ns_inits`).
+    pub ns_ids_n: u64,
+    /// The process's number in each PID namespace it is in, from the caller's down to its
+    /// own (`NStgid`).
+    pub ns_tgids: [u64; LX_INFO_NS + 1],
+    /// The same for the thread (`NSpid`).
+    pub ns_tids: [u64; LX_INFO_NS + 1],
+    // wave16 GS end
 }
 
 /// What [`LX_INFO_SYS`] tells about the system.

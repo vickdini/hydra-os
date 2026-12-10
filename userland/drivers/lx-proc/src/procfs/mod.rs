@@ -116,7 +116,7 @@ pub fn is_other_call(nr: u64) -> bool {
 /// `chdir` into `/proc` (a directory: the working directory is that `/proc` directory, which
 /// the kernel keeps by its path; relative calls from it come here) or through a magic link.
 fn chdir(cx: &Cx, target: Target, plen: usize) -> Answer {
-    let me = own_ids(cx).0;
+    let me = own_pid(cx);
     let d = match target {
         Target::Link(who, l) if !matches!(l, Link::Ns(_)) => return follow(cx, who, l, plen),
         Target::SelfLink(false) => Dir::Pid(Who::Pid(me)),
@@ -129,7 +129,10 @@ fn chdir(cx: &Cx, target: Target, plen: usize) -> Answer {
             Dir::Ns(Who::Caller) => Dir::Ns(Who::Pid(me)),
             d => d,
         },
-        Target::SelfLink(true) => Dir::Thread(Who::Pid(me), own_ids(cx).1),
+        Target::SelfLink(true) => match own_tid(cx) {
+            Ok(t) => Dir::Thread(Who::Pid(me), t),
+            Err(e) => return done(e),
+        },
         Target::Missing | Target::Kernel => return done(ENOENT),
         _ => return done(ENOTDIR),
     };
@@ -648,8 +651,12 @@ fn readlink(cx: &Cx, target: Target) -> Option<i64> {
     let t = match target {
         Target::SelfLink(thread) => {
             // (the IDs as the caller's PID namespace shows them)
-            let (pid, tid) = own_ids(cx);
+            let pid = own_pid(cx);
             if thread {
+                let tid = match own_tid(cx) {
+                    Ok(t) => t,
+                    Err(e) => return Some(e),
+                };
                 alloc::format!("{}/task/{}", pid, tid).into_bytes()
             } else {
                 alloc::format!("{}", pid).into_bytes()
@@ -667,14 +674,32 @@ fn readlink(cx: &Cx, target: Target) -> Option<i64> {
 }
 
 // wave11 GP begin
-/// The caller's process and thread IDs as its PID namespace shows them.
-fn own_ids(cx: &Cx) -> (u64, u64) {
+/// The caller's process ID as its PID namespace shows it.
+fn own_pid(cx: &Cx) -> u64 {
+    // wave16 GS: the kernel's own number of the caller (its getpid): in a PID namespace it
+    // differs from the system-wide one, also on calls that carry no namespace ids
+    if cx.c.in_pid_ns() {
+        return cx.c.own_pid();
+    }
     if cx.c.pid_ns == 0 {
-        return (cx.c.tgid, cx.c.tid);
+        return cx.c.tgid;
     }
     match task(cx.id, Who::Caller, LX_INFO_TASK_NOMEM >> 32) {
-        Ok(i) => (i.pid, cx.c.tid),
-        Err(_) => (cx.c.tgid, cx.c.tid),
+        Ok(i) => i.pid,
+        Err(_) => cx.c.tgid,
+    }
+}
+
+/// wave16 GS: the caller's thread ID as its PID namespace shows it (`/proc/thread-self`);
+/// an error rather than the system-wide ID when the kernel cannot tell (review).
+fn own_tid(cx: &Cx) -> Result<u64, i64> {
+    if !cx.c.in_pid_ns() && cx.c.pid_ns == 0 {
+        return Ok(cx.c.tid);
+    }
+    match hydra_rt::sys::lx_obj(LX_INFO_PIDVIEW, cx.id, cx.c.tid, 0) {
+        Ok(0) => Err(ESRCH),
+        Ok(v) => Ok(v),
+        Err(e) => Err(e),
     }
 }
 
@@ -1075,7 +1100,14 @@ fn open(cx: &Cx, obj: u64, tail: &[u8], target: Target) -> Option<i64> {
         if flags & O_NOFOLLOW != 0 {
             return Some(-40);
         }
-        let d = if thread { Dir::Thread(Who::Caller, own_ids(cx).1) } else { Dir::Pid(Who::Caller) };
+        let d = if thread {
+            match own_tid(cx) {
+                Ok(t) => Dir::Thread(Who::Caller, t),
+                Err(e) => return Some(e),
+            }
+        } else {
+            Dir::Pid(Who::Caller)
+        };
         return open_dir(cx, obj, tail, d, flags);
     }
     // (wave13 GKW: every open under /proc is answered here)
@@ -1157,7 +1189,7 @@ fn open(cx: &Cx, obj: u64, tail: &[u8], target: Target) -> Option<i64> {
     let mp = mount_shown(cx);
     let mut shown = alloc::format!("{}/", mp);
     shown.push_str(&alloc::string::String::from_utf8_lossy(tail));
-    let me = own_ids(cx).0;
+    let me = own_pid(cx);
     let named = match file {
         File::Pid { who: Who::Caller, tid, file: f } => {
             file = File::Pid { who: Who::Pid(me), tid, file: f };
@@ -1207,7 +1239,7 @@ fn open_dir(cx: &Cx, obj: u64, tail: &[u8], d: Dir, flags: u64) -> Option<i64> {
         return Some(-21); // EISDIR
     }
     // The process (its start time pins it) and its ids; the caller's own by its ID
-    let me = own_ids(cx).0;
+    let me = own_pid(cx);
     let resolve = |w: Who| match w {
         Who::Caller => Who::Pid(me),
         p => p,

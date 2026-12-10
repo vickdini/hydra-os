@@ -666,7 +666,8 @@ fn build_control(cx: &Cx, ptr: u64, cap: usize, fds: Vec<u64>, cred: Option<Ucre
             out.resize(align8(out.len()), 0);
         }
     }
-    if let Some(c) = cred {
+    if let Some(mut c) = cred {
+        c.pid = crate::pid_seen(cx, c.pid); // wave16 GS: as the reader's PID namespace shows it
         if out.len() + 28 <= cap {
             out.extend_from_slice(&28u64.to_le_bytes());
             out.extend_from_slice(&(SOL_SOCKET as i32).to_le_bytes());
@@ -1503,7 +1504,7 @@ fn sockopt_get(cx: &Cx, sid: u64) -> i64 {
             State::Unconnected => None,
         };
         let Some(c) = cred else { return ENOTCONN };
-        let x = crate::fbsd::xucred(c.uid, &[c.gid], c.pid);
+        let x = crate::fbsd::xucred(c.uid, &[c.gid], crate::pid_seen(cx, c.pid)); // wave16 GS
         let r: Result<i64, i64> = (|| {
             let cap = u32::from_le_bytes(cx.copy_in(len_ptr, 4)?[..4].try_into().unwrap()) as usize;
             cx.copy_out_any(val, &x[..x.len().min(cap)])?;
@@ -1537,8 +1538,9 @@ fn sockopt_get(cx: &Cx, sid: u64) -> i64 {
             16 => int(s.passcred as u32),                     // SO_PASSCRED
             17 => match &s.state {
                 // SO_PEERCRED
-                State::Connected { peer_cred, .. } => peer_cred.bytes().to_vec(),
-                State::Listening { cred, .. } => cred.bytes().to_vec(),
+                // (wave16 GS: the pid as the reader's PID namespace shows it)
+                State::Connected { peer_cred, .. } => Ucred { pid: crate::pid_seen(cx, peer_cred.pid), ..*peer_cred }.bytes().to_vec(),
+                State::Listening { cred, .. } => Ucred { pid: crate::pid_seen(cx, cred.pid), ..*cred }.bytes().to_vec(),
                 State::Unconnected => Ucred { pid: 0, uid: u32::MAX, gid: u32::MAX }.bytes().to_vec(),
             },
             77 => {

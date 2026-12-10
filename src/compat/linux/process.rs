@@ -305,7 +305,13 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
         // PID namespace: 1 is the namespace's init
         NR_KILL => {
             let pid = a[0] as i32 as i64;
-            super::proc::sys_kill(if pid > 0 { super::ns::pid_from_caller(pid as u64) as i64 } else { pid }, a[1])
+            // wave16 GS: a process group (-pgid) as the caller's PID namespace names it too
+            let pid = match pid {
+                p if p > 0 => super::ns::pid_from_caller(p as u64) as i64,
+                p if p < -1 => -(super::ns::pid_from_caller((-p) as u64) as i64),
+                p => p,
+            };
+            super::proc::sys_kill(pid, a[1])
         }
         NR_TKILL => super::proc::sys_tkill(super::ns::pid_from_caller(a[0] as u32 as u64), a[1]),
         NR_TGKILL => super::proc::sys_tgkill(super::ns::pid_from_caller(a[0] as u32 as u64), super::ns::pid_from_caller(a[1] as u32 as u64), a[2]),

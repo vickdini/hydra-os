@@ -38,28 +38,53 @@ pub const CAP_SYS_PTRACE: u64 = 1 << 19;
 pub fn resolve_pid(who: u64, caller_tgid: u64, init: Option<u64>) -> u64 {
     match (who, init) {
         (0, _) => caller_tgid,
-        (1, Some(i)) => i,
-        (w, _) => w,
+        (w, None) => w,
+        (w, i) => view_from(w, i),
     }
 }
 
 /// A system-wide ID as a caller whose PID namespace's init is `init` sees it.
 pub fn to_caller(id: u64, init: Option<u64>) -> u64 {
     match init {
+        None => id,
+        i => view_to(id, i),
+    }
+}
+
+// wave16 GS begin: every task in a PID namespace has its own number there (the kernel's
+// table, `lx::proc::pidview`); the host build keeps the init-only numbering
+#[cfg(target_os = "uefi")]
+use crate::lx::proc::{pid_from_view as view_from, pid_to_view as view_to};
+#[cfg(not(target_os = "uefi"))]
+fn view_from(id: u64, init: Option<u64>) -> u64 {
+    match init {
+        Some(i) if id == 1 => i,
+        _ => id,
+    }
+}
+#[cfg(not(target_os = "uefi"))]
+fn view_to(id: u64, init: Option<u64>) -> u64 {
+    match init {
         Some(i) if i == id => 1,
         _ => id,
     }
 }
+// wave16 GS end
 
 // wave11 GP begin: callers in a PID namespace of their own
 /// Whether process `pid` (in the PID namespaces whose inits are `inits`) is there for a
 /// caller whose PID namespace's init is `init` and who named it `who` (0: itself): in the
 /// first namespace every process is; in another one only its init and the processes below
-/// it, and the init only by the number 1 (as `/proc/1`), not by its system-wide ID.
+/// it (wave16 GS: `who` was translated already, by [`resolve_pid`]).
 pub fn in_view(pid: u64, inits: &[u64], init: Option<u64>, who: u64) -> bool {
     match init {
         None => true,
-        Some(i) => (pid == i || inits.contains(&i)) && !(who == i && i != 1),
+        // (wave16 GS: `who` is always the caller's own number now, translated by
+        // `resolve_pid`: a system-wide id never names a task here)
+        Some(i) => {
+            let _ = who;
+            pid == i || inits.contains(&i)
+        }
     }
 }
 
@@ -309,6 +334,25 @@ pub mod glue {
         }
     }
 
+    // wave16 GS begin
+    /// `LX_INFO_PIDVIEW`: system-wide id `pid` as request `id`'s caller sees it (0: outside
+    /// its PID namespace), for the services that report other processes' ids.
+    pub fn pid_view(h: crate::ipc::protocol::SvcId, id: u64, pid: u64) -> i64 {
+        use crate::ipc::protocol::{LXS_IPC, LXS_NET};
+        if ![LXS_LINUX, LXS_PROC, LXS_IPC, LXS_NET].iter().any(|&s| h == crate::lx::svc::host_of(s)) {
+            return EPERM;
+        }
+        if id & crate::ipc::protocol::LX_PIDVIEW_OF_PROCESS != 0 {
+            let tgid = id & !crate::ipc::protocol::LX_PIDVIEW_OF_PROCESS;
+            return view_to(pid, crate::lx::proc::pid_ns_init(tgid)) as i64;
+        }
+        match caller(id) {
+            Ok(c) => view_to(pid, c.init) as i64,
+            Err(e) => e,
+        }
+    }
+    // wave16 GS end
+
     /// Copies plain struct `v` to linux-server's `ptr`.
     pub(crate) fn out<T: Copy>(ptr: u64, v: &T) -> i64 {
         // SAFETY: `T` is a repr(C) struct of plain integers
@@ -510,6 +554,13 @@ pub mod glue {
         for (k, v) in inits.iter().take(LX_INFO_NS).enumerate() {
             i.ns_inits[k] = *v;
         }
+        // wave16 GS: its numbers from the caller's PID namespace down
+        let (tg, td) = (crate::lx::proc::pid_view_chain(pid, &inits, init), crate::lx::proc::pid_view_chain(tid, &inits, init));
+        i.ns_ids_n = tg.len().min(LX_INFO_NS + 1) as u64;
+        for k in 0..i.ns_ids_n as usize {
+            i.ns_tgids[k] = tg[k];
+            i.ns_tids[k] = td.get(k).copied().unwrap_or(0);
+        }
         Some(i)
     }
 
@@ -688,6 +739,11 @@ pub mod glue {
 
     /// The operations (none, on the host).
     pub fn ctl(_h: crate::ipc::protocol::SvcId, _op: u64, _a: u64, _b: u64, _c: u64) -> i64 {
+        super::err::EINVAL
+    }
+
+    /// wave16 GS: `LX_INFO_PIDVIEW` (not there, on the host).
+    pub fn pid_view(_h: crate::ipc::protocol::SvcId, _id: u64, _pid: u64) -> i64 {
         super::err::EINVAL
     }
 }

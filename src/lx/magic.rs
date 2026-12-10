@@ -222,8 +222,9 @@ pub fn forget_thread(tid: u64) {
 enum Obj {
     /// A node: inode, mount, directory?, shown path, `(namespace, root, root mount)` it lives in.
     Node(u64, usize, bool, String, (u64, u64, usize)),
-    /// Named by an absolute path in `(namespace, root, root mount)`.
-    Named(String, (u64, u64, usize)),
+    /// Named by an absolute path in `(namespace, root, root mount)`; wave16 GS: and the
+    /// descriptor, for a link to an open file (its `stat` is answered from the file).
+    Named(String, (u64, u64, usize), Option<FileDescriptor>),
     /// No node (a pipe, memfd, socket, ...): the descriptor.
     Anon(FileDescriptor),
 }
@@ -242,6 +243,19 @@ fn walkable(ino: u64) -> bool {
     crate::lx::fileh::served_ino(ino)
 }
 
+// wave16 GS begin
+/// An object named by `path`: a `/proc/<pid>` path of a process the caller cannot see (a
+/// handle another PID namespace opened, inherited: Chromium's zygote finds its browser's
+/// `/proc/<pid>/fd` open) is answered from the descriptor itself, as Linux follows the open
+/// file and does not walk its name again.
+fn named(path: String, ctx: (u64, u64, usize), desc: &FileDescriptor) -> Obj {
+    match super::magic_rules::proc_pid_in(&path) {
+        Some((pid, _)) if crate::compat::linux::ns::pid_to_caller(pid) == 0 => Obj::Anon(desc.clone()),
+        _ => Obj::Named(path, ctx, Some(desc.clone())),
+    }
+}
+// wave16 GS end
+
 /// What link `obj` of process `pid` names.
 fn object(pid: u64, obj: u64) -> Result<Obj, i64> {
     let ctx = ctx_of(pid).ok_or(ESRCH)?;
@@ -250,22 +264,27 @@ fn object(pid: u64, obj: u64) -> Result<Obj, i64> {
         LX_MAGIC_FD => {
             let desc = fds.lock().get((obj >> 8) as usize).cloned().ok_or(ENOENT)?;
             match desc {
-                FileDescriptor::Vnode(f) => {
+                FileDescriptor::Vnode(ref f) => {
                     let f = f.lock();
                     let ctx = f.foreign.unwrap_or(ctx);
                     if walkable(f.ino) && !crate::lx::fileh::pseudo_path(&f.path) {
                         Ok(Obj::Node(f.ino, f.mnt, f.is_dir, f.path.clone(), ctx))
                     } else {
-                        Ok(Obj::Named(f.path.clone(), ctx))
+                        let path = f.path.clone();
+                        drop(f);
+                        Ok(named(path, ctx, &desc))
                     }
                 }
-                FileDescriptor::File { path, shown, .. } => Ok(Obj::Named(shown.unwrap_or(path), ctx)),
+                FileDescriptor::File { ref path, ref shown, .. } => {
+                    let path = shown.clone().unwrap_or_else(|| path.clone());
+                    Ok(named(path, ctx, &desc))
+                }
                 FileDescriptor::Device(ref d) => {
                     let p = d.path();
                     let sock = d.as_server().is_some_and(|o| matches!(o.kind(), crate::ipc::protocol::LX_OBJ_KIND_UNIX | crate::ipc::protocol::LX_OBJ_KIND_INET | crate::ipc::protocol::LX_OBJ_KIND_NETLINK | crate::ipc::protocol::LX_OBJ_KIND_PACKET /* wave15 GE */));
                     // (a /proc snapshot too: lx-proc opens its file again)
                     if p.starts_with('/') && !sock {
-                        Ok(Obj::Named(p, ctx))
+                        Ok(named(p, ctx, &desc))
                     } else {
                         Ok(Obj::Anon(desc))
                     }
@@ -278,7 +297,7 @@ fn object(pid: u64, obj: u64) -> Result<Obj, i64> {
             if walkable(t.cwd_ino) && !crate::lx::fileh::pseudo_path(&t.cwd_path) {
                 Ok(Obj::Node(t.cwd_ino, t.cwd_mnt, true, t.cwd_path.clone(), ctx))
             } else {
-                Ok(Obj::Named(t.cwd_path.clone(), ctx))
+                Ok(Obj::Named(t.cwd_path.clone(), ctx, None))
             }
         }
         LX_MAGIC_ROOT => {
@@ -299,7 +318,7 @@ fn object(pid: u64, obj: u64) -> Result<Obj, i64> {
             if !exe.starts_with('/') {
                 return Err(ENOENT);
             }
-            Ok(Obj::Named(exe, ctx))
+            Ok(Obj::Named(exe, ctx, None))
         }
         _ => Err(EINVAL),
     }
@@ -429,7 +448,12 @@ fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<F
             _ => return Err(EINVAL),
         } as u32;
         let name = crate::ipc::protocol::LX_PX_NS_NAMES.get((obj >> 8) as usize).ok_or(EINVAL)?;
-        let path = alloc::format!("/proc/{}/ns/{}", crate::compat::linux::ns::pid_to_caller(pid), name);
+        // (review: a process the caller cannot see has no number to name it by)
+        let shown = crate::compat::linux::ns::pid_to_caller(pid);
+        if shown == 0 {
+            return Err(ENOENT);
+        }
+        let path = alloc::format!("/proc/{}/ns/{}", shown, name);
         let d = FileDescriptor::File { path, cursor: crate::fs::FileCursor::new(0), readable: true, writable: false, append: false, shown: None };
         return Ok(Follow::Answer(crate::compat::linux::vfs::install(d, flags).map_or_else(|e| e, |fd| fd as i64)));
     }
@@ -442,7 +466,26 @@ fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<F
         // rules see the file's place, as for any open; a directory is checked from itself)
         Obj::Node(_, _, false, shown, ctx) if c.ll_dom != 0 && shown.starts_with('/') => (magic_text(Some(&shown), false, rest), ctx, String::new(), None),
         Obj::Node(ino, mnt, is_dir, shown, ctx) => (magic_text(None, is_dir, rest), ctx, shown, Some((ino, mnt, is_dir))),
-        Obj::Named(name, ctx) => (magic_text(Some(&name), false, rest), ctx, String::new(), None),
+        // wave16 GS: `stat` of the open file itself (no path below the link) is
+        // answered from the descriptor, as Linux does: its name may not lead to it from the
+        // process's root any more (Chromium's zygote chroots to /proc/self/fdinfo/, then
+        // checks every descriptor it holds)
+        Obj::Named(_, _, Some(desc)) if rest.is_empty() && matches!(c.nr, 4 | 262 | 332) => {
+            return Ok(Follow::Answer(anon(c, desc, pid)));
+        }
+        // wave16 GS: a /proc directory a handle keeps by the system-wide number is walked by the
+        // caller's number of that process (lx-proc reads /proc numbers in the reader's PID view)
+        Obj::Named(name, ctx, desc) => {
+            // (a process the caller cannot see is not walked by its system-wide number, which
+            // may be another process's in the caller's view: the open file itself, or ENOENT)
+            let Some(name) = super::magic_rules::proc_path_in_view(&name, crate::compat::linux::ns::pid_to_caller) else {
+                return match desc {
+                    Some(d) if rest.is_empty() => Ok(Follow::Answer(anon(c, d, pid))),
+                    _ => Err(ENOENT),
+                };
+            };
+            (magic_text(Some(&name), false, rest), ctx, String::new(), None)
+        }
         Obj::Anon(desc) => {
             if !rest.is_empty() {
                 return Err(ENOTDIR);

@@ -1461,6 +1461,10 @@ pub(crate) fn dispatch_checked(frame: &mut SyscallFrame) -> i64 {
                 Some(ns) => ns.div_ceil(1_000_000).min(i32::MAX as u64) as i64,
             };
 
+            // wave16 GS: as Linux, no more entries than RLIMIT_NOFILE allows descriptors
+            if nfds > limits::nofile() {
+                return -EINVAL;
+            }
             if nfds > 0 && !user_ok(arg0, (nfds as u64).saturating_mul(8), true) {
                 return -EFAULT;
             }
@@ -1976,7 +1980,12 @@ fn sys_clone3(frame: &mut SyscallFrame, args_ptr: u64, size: u64) -> i64 {
     if child > 0 && flags & CLONE_CLEAR_SIGHAND != 0 {
         proc::reset_handlers(child as u64);
     }
-    child
+    // wave16 GS: the child as the caller's PID namespace shows it
+    if child > 0 {
+        ns::pid_to_caller(child as u64) as i64
+    } else {
+        child
+    }
 }
 
 /// Dispatches frame-dependent process lifecycle and signal system calls.
@@ -2028,7 +2037,11 @@ fn dispatch_process_calls(frame: &mut SyscallFrame, num: u64, a: [u64; 6]) -> Op
             if pidfd_ptr.is_some() && args[0] & CLONE_PARENT_SETTID != 0 {
                 return Some(-EINVAL);
             }
-            do_clone(frame, args, pidfd_ptr)
+            // wave16 GS: the child as the caller's PID namespace shows it
+            match do_clone(frame, args, pidfd_ptr) {
+                c if c > 0 => ns::pid_to_caller(c as u64) as i64,
+                e => e,
+            }
         }
         435 => sys_clone3(frame, a[0], a[1]),
         60 => {

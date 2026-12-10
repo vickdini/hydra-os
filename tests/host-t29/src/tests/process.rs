@@ -255,7 +255,7 @@ fn scheduling_calls_go_to_limits() {
     // rlimits, mlock, ioprio
     let mut lim = [0u64; 2];
     assert_eq!(call(97, [7, mptr(&mut lim), 0, 0, 0, 0]), 0);
-    assert_eq!(lim, [1024, 1024]);
+    assert_eq!(lim, [1024, 524288]); // wave16 GS
     assert_eq!(call(152, [0; 6]), 0, "munlockall");
     assert_eq!(call(252, [1, 0, 0, 0, 0, 0]), 4, "ioprio_get");
 }

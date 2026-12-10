@@ -70,7 +70,8 @@ struct Nl {
     saved: AtomicU64,
     /// `saved` holds a written value (not a separate bit of it: groups use all 32 bits).
     written: core::sync::atomic::AtomicBool,
-    /// wave16 GN: the network namespace it was made in (change notices are namespace 0's).
+    /// wave16 GN: the network namespace it was made in (change notices are namespace 0's;
+    /// kept across lx-net restarts). wave16 GS: autobind ports are per protocol and namespace.
     ns: u32,
 }
 
@@ -213,7 +214,7 @@ pub fn socket(cx: &Cx) -> i64 {
         Err(e) => return e,
     };
     let rec = crate::sockkept::alloc(); // wave8 GX2
-    let nl = Arc::new(Nl { route, port: AtomicU32::new(cx.c.tgid as u32), groups: AtomicU32::new(0), replies: YLock::new(VecDeque::new()), slot, rec, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false), ns: cx.c.net_ns });
+    let nl = Arc::new(Nl { route, port: AtomicU32::new(auto_port(cx, slot, route, cx.c.net_ns)), groups: AtomicU32::new(0), replies: YLock::new(VecDeque::new()), slot, rec, ns: cx.c.net_ns, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false) });
     nl.persist();
     SOCKS.lock().insert(slot, nl);
     crate::obj::set_ready(slot, 0x4, 0);
@@ -379,7 +380,7 @@ pub fn call(cx: &Cx, _prog: &mut Prog) -> Out {
             if port != 0 {
                 s.port.store(port, Ordering::Relaxed);
             } else if !s.route {
-                s.port.store(cx.c.tgid as u32, Ordering::Relaxed);
+                s.port.store(auto_port(cx, s.slot, s.route, s.ns), Ordering::Relaxed);
             }
             s.groups.store(u32::from_le_bytes(addr[8..12].try_into().unwrap()), Ordering::Relaxed);
             if s.route && s.groups.load(Ordering::Relaxed) & NOTICE_GROUPS != 0 {
@@ -637,3 +638,34 @@ pub fn iface_changes() -> usize {
     reached
 }
 // wave16 GN end
+// wave16 GS begin
+/// The port a socket binds to by itself: the caller's process number as it sees it (its
+/// `getpid`, the number in its PID namespace; bubblewrap checks replies against it).
+fn own_pid(cx: &Cx) -> u32 {
+    cx.c.own_pid() as u32
+}
+
+/// The port an autobound socket gets: [`own_pid`] when no other socket has it, otherwise
+/// the next of Linux's "rover" ports (-4097, -4098, ...: a process's second socket, or a
+/// process of another PID namespace with the same number); socket `slot` itself does not
+/// count, nor sockets of another protocol (`route`) or network namespace (`ns`), as Linux.
+fn auto_port(cx: &Cx, slot: u32, route: bool, ns: u32) -> u32 {
+    static ROVER: AtomicU32 = AtomicU32::new(-4097i32 as u32);
+    let socks = SOCKS.lock();
+    let taken = |p: u32| socks.iter().any(|(&k, n)| k != slot && n.route == route && n.ns == ns && n.port.load(Ordering::Relaxed) == p);
+    let mine = own_pid(cx);
+    if !taken(mine) {
+        return mine;
+    }
+    loop {
+        let p = ROVER.fetch_sub(1, Ordering::Relaxed);
+        if p < 0x8000_0000 {
+            ROVER.store(-4097i32 as u32, Ordering::Relaxed);
+            continue;
+        }
+        if !taken(p) {
+            return p;
+        }
+    }
+}
+// wave16 GS end

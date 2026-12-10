@@ -786,6 +786,10 @@ pub mod fd {
     }
 
     impl Fds {
+        /// wave16 GS: as the kernel's (whole 64-slot chunks up to the highest open descriptor).
+        pub fn slots(&self) -> usize {
+            self.open.keys().next_back().map_or(0, |&k| (k + 64) / 64 * 64)
+        }
         pub fn alloc_fd(&mut self, d: FileDescriptor) -> Result<usize, &'static str> {
             let fd = (3..self.limit).find(|n| !self.open.contains_key(n)).ok_or("Too many open files")?;
             self.open.insert(fd, (d, false));

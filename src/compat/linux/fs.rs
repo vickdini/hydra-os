@@ -266,14 +266,13 @@ pub fn proc_pid_file_text(rest: &str) -> Option<alloc::vec::Vec<u8>> {
             // The fields tools read: name, ids, parent (login managers walk it to a session)
             let (ppid, inits) = super::proc::PROCS.lock().get(&pid).map_or((0, alloc::vec::Vec::new()), |p| (p.ppid, p.ns.pid_inits.clone()));
             let (nnp, seccomp_mode) = super::seccomp::status_of(pid);
-            // NStgid/NSpid: the ID in each PID namespace the process is in, outermost first
-            // (only the init of a namespace is renumbered, to 1)
+            // NStgid/NSpid: the ID in each PID namespace the process is in, from the reader's
+            // down to its own (wave16 GS: every task has a number in each)
+            let reader_init = crate::lx::proc::pid_ns_init(super::proc::current_ids().1);
             let ns_ids = |id: u64| {
-                let mut s = alloc::format!("{}", id);
-                for init in &inits {
-                    s.push_str(&alloc::format!("\t{}", if *init == id { 1 } else { id }));
-                }
-                s
+                let chain = crate::lx::proc::pid_view_chain(id, &inits, reader_init);
+                let parts: alloc::vec::Vec<alloc::string::String> = chain.iter().map(|v| alloc::format!("{}", v)).collect();
+                parts.join("\t")
             };
             let (nstgid, nspid) = (ns_ids(pid), ns_ids(tid));
             let tracer = match super::ptrace::tracer_of(pid) {

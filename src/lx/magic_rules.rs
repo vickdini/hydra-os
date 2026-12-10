@@ -57,6 +57,36 @@ pub fn magic_text(name: Option<&str>, is_dir: bool, rest: &[u8]) -> Vec<u8> {
     }
 }
 
+// wave16 GS begin: a /proc path a handle keeps names its process by the system-wide number
+/// The process number in a `/proc/<pid>` path a handle keeps (the system-wide number) and the
+/// byte range it takes: `/proc/58/fd` gives `(58, 6..8)`. `None`: not such a path.
+pub fn proc_pid_in(path: &str) -> Option<(u64, core::ops::Range<usize>)> {
+    let rest = path.strip_prefix("/proc/")?;
+    let n = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if n == 0 || n > 10 || (n > 1 && rest.starts_with('0')) {
+        return None;
+    }
+    if !matches!(rest.as_bytes().get(n), None | Some(b'/')) {
+        return None;
+    }
+    Some((rest[..n].parse().ok()?, 6..6 + n))
+}
+
+/// `path` with its `/proc/<pid>` number replaced by `view` (the caller's number of the same
+/// process); unchanged when it names no process; `None` when `view` is 0 (the process is
+/// not visible to the caller).
+pub fn proc_path_in_view(path: &str, view: impl FnOnce(u64) -> u64) -> Option<alloc::string::String> {
+    match proc_pid_in(path) {
+        // (review: never the system-wide number, which may be another process's in the view)
+        Some((pid, r)) => match view(pid) {
+            0 => None,
+            v => Some(alloc::format!("{}{}{}", &path[..r.start], v, &path[r.end..])),
+        },
+        None => Some(alloc::string::String::from(path)),
+    }
+}
+// wave16 GS end
+
 /// The answer a call `nr` (with access mode `acc` for an open) gets from an object without a
 /// node in the file system when nothing below the link is named: `Some(errno)` when the
 /// kernel answers with an error at once, `None` when the object answers (re-open, `fstat`, ...).

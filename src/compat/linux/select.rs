@@ -81,10 +81,13 @@ fn is_set(set: &Option<Vec<u64>>, fd: usize) -> bool {
 ///
 /// Total number of ready descriptors across all sets, `0` on timeout, or negative Linux errno on error.
 fn do_select(nfds: u64, rp: u64, wp: u64, ep: u64, timeout_ns: Option<u64>) -> i64 {
-    if nfds > crate::fs::MAX_FDS as u64 {
+    // wave16 GS: as Linux, a negative count is EINVAL and a large one goes no further than
+    // the table's slots, at least 64 (Linux's `max_fds`: no descriptor is above them; the
+    // sets past them are not read)
+    if (nfds as i32) < 0 {
         return EINVAL;
     }
-    let nfds = nfds as usize;
+    let nfds = (nfds as u32 as usize).min(crate::task::with_current_fds_mut(|fds| fds.slots()).max(64));
     let words = (nfds + 63) / 64;
     let (r, w, e) = match (read_set(rp, words), read_set(wp, words), read_set(ep, words)) {
         (Ok(r), Ok(w), Ok(e)) => (r, w, e),
@@ -92,12 +95,12 @@ fn do_select(nfds: u64, rp: u64, wp: u64, ep: u64, timeout_ns: Option<u64>) -> i
     };
     let deadline = timeout_ns.map(|ns| crate::arch::pit::now_ns().saturating_add(ns));
     let mut waits = crate::task::wait::WaitSet::new();
+    // wave16 GS: the descriptors asked about, found once (each wakeup tests only them)
+    let asked: Vec<usize> = (0..nfds).filter(|&fd| is_set(&r, fd) || is_set(&w, fd) || is_set(&e, fd)).collect();
     crate::task::with_current_fds_mut(|fds| {
-        for fd in 0..nfds {
-            if is_set(&r, fd) || is_set(&w, fd) || is_set(&e, fd) {
-                if let Some(d) = fds.get(fd) {
-                    fds.add_wait_queues_for(d, &mut waits);
-                }
+        for &fd in &asked {
+            if let Some(d) = fds.get(fd) {
+                fds.add_wait_queues_for(d, &mut waits);
             }
         }
     });
@@ -109,11 +112,8 @@ fn do_select(nfds: u64, rp: u64, wp: u64, ep: u64, timeout_ns: Option<u64>) -> i
         let mut count = 0i64;
         let mut bad = false;
         crate::task::with_current_fds_mut(|fds| {
-            for fd in 0..nfds {
-                let (wr, ww, we) = (is_set(&r, fd), is_set(&w, fd), is_set(&e, fd));
-                if !(wr || ww || we) {
-                    continue;
-                }
+            for &fd in &asked {
+                let (wr, ww, _we) = (is_set(&r, fd), is_set(&w, fd), is_set(&e, fd));
                 let ev = match fds.get(fd) {
                     Some(d) => fds.readiness(d),
                     None => {

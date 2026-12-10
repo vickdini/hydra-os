@@ -161,6 +161,27 @@ pub mod host {
     /// tested in host-t29): the call context from the fake process table.
     pub mod lx_proc {
         pub use crate::compat::linux::proc::PROCS;
+        // wave16 GS: *stub* PID namespace numbering (none on the host)
+        pub static PID_VIEWS_ACTIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        pub fn pid_ns_init(_pid: u64) -> Option<u64> {
+            None
+        }
+        pub fn pid_from_view(id: u64, _init: Option<u64>) -> u64 {
+            id
+        }
+        pub fn pid_to_view(id: u64, _init: Option<u64>) -> u64 {
+            id
+        }
+        pub fn pid_view_own(id: u64) -> u64 {
+            id
+        }
+        // wave16 GS: *stub* a call's own process number (the system-wide one)
+        pub fn pid_view_call(id: u64) -> u64 {
+            id
+        }
+        pub fn pid_view_call_try(id: u64) -> Option<u64> {
+            Some(id)
+        }
         /// *stub* wave10 G7b-1: lx-proc's approval marks (none on the host).
         pub fn clear_approval(_tid: u64) {}
         /// *stub* wave10 G8-1: a tracing call's verdict carried by lx-proc's redirect (dropped).
@@ -1136,6 +1157,16 @@ pub mod compat {
                 crate::fake::NET_ISOLATED.load(core::sync::atomic::Ordering::Acquire)
             }
             /// wave13 GFX: the namespace id (a fixed one when "isolated").
+            // wave16 GS: *stub* network capabilities through an own user namespace (none)
+            pub fn net_caps_current() -> u64 {
+                0
+            }
+            pub fn net_caps_in_own<T>(_net: u64, _user: Option<&T>, _effective: u64, _in_userns: bool) -> u64 {
+                0
+            }
+            pub fn net_caps_in_own_try<T>(_net: u64, _user: Option<&T>, _effective: u64, _in_userns: bool) -> Option<u64> {
+                Some(0)
+            }
             pub fn net_id() -> u64 {
                 if net_isolated() { 4026532300 } else { 0 }
             }

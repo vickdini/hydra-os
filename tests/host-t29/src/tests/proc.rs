@@ -124,7 +124,7 @@ fn getppid_and_visible_pids_respect_pid_namespaces() {
     run(3032);
     assert_eq!(getppid(), 0);
     assert!(is_pid_ns_init(3032));
-    assert_eq!(visible_pids(), vec![1, 3033]);
+    assert_eq!(visible_pids(), vec![1, 2], "wave16 GS: 3033 is 2 in the namespace");
     run(3033);
     assert_eq!(getppid(), 1, "its parent, the init, is 1 in the namespace");
     fake::switch_to(0);

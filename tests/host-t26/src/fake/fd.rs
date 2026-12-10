@@ -103,6 +103,10 @@ impl Default for FdTable {
 }
 
 impl FdTable {
+    /// wave16 GS: as the kernel's.
+    pub fn slots(&self) -> usize {
+        self.fds.len()
+    }
     pub fn new() -> Self {
         FdTable { fds: Vec::new(), cloexec: Vec::new(), cwd_ino: 0, cwd_path: String::from("/"), umask: 0o022, root_ino: 0, root_mnt: 0, cwd_mnt: 0 }
     }

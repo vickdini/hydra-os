@@ -97,7 +97,7 @@ pub fn ioctl(cx: &Cx, ns: u32, cmd: u32, arg: u64) -> i64 {
         Err(_) => return EFAULT,
     };
     let setting = !matches!(cmd, SIOCGIFFLAGS | SIOCGIFINDEX | SIOCGIFADDR | SIOCGIFNETMASK | SIOCGIFMTU);
-    if setting && !cx.has_cap(CAP_NET_ADMIN) {
+    if setting && !crate::inet::cap_over(cx, CAP_NET_ADMIN, ns) { // wave16 GS
         return EPERM;
     }
     let name = name_of(&b);

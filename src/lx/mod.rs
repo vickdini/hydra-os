@@ -184,7 +184,7 @@ use spin::Mutex;
 use crate::arch::syscall::SyscallFrame;
 use crate::ipc::protocol::{
     lx_req_svc, LxCall, LxCopy, SvcId, LXS_IPC, LXS_LINUX, LXS_NET, LXS_SEC, LXS_TEST, LX_CALL_INTERRUPTED, LX_COPY_OFF, LX_CTL_ATTACH, LX_CTL_OBJAREA, LX_CTL_ONLINE, LX_CTL_WAKE,
-    LX_DATA_OFF, LX_DATA_SIZE, LX_GROUPS, LX_NOTES, LX_NOTES_ENTRY_OFF, LX_NOTES_OFF, LX_NOTE_INTERRUPT, LX_NULL_NR, LX_OBJ_FLAGS_AT1, LX_OBJ_FLAGS_NETNS, LX_OBJ_NONE,
+    LX_DATA_OFF, LX_DATA_SIZE, LX_GROUPS, LX_NOTES, LX_NOTES_ENTRY_OFF, LX_NOTES_OFF, LX_NOTE_INTERRUPT, LX_NULL_NR, LX_OBJ_FLAGS_AT1, LX_OBJ_FLAGS_NETNS, LX_OBJ_FLAGS_NSCAPS, LX_OBJ_NONE,
     LX_REDIRECTED, LX_REDIR_MAX, LX_REPLY_NONE, LX_REPLY_PENDING, LX_REPLY_REDIRECT, LX_REQ_SVC_SHIFT, LX_TEST_NR, NOTIFY_LX_NOTES,
 };
 use crate::ipc::service::ContiguousFrames;
@@ -235,7 +235,7 @@ pub const T_IPC: u32 = 4;
 pub const T_UMASK: u32 = 8;
 /// Entry bit (Group 9): the u32 that `args[1]` points to is a descriptor (bpf's attribute
 /// block starts with one for the map element commands): its server object's slot goes in
-/// [`LxCall::obj`], and `obj_flags` gets [`LX_OBJ_FLAGS_AT1`] and the descriptor in bits 32..62
+/// [`LxCall::obj`], and `obj_flags` gets [`LX_OBJ_FLAGS_AT1`] and the descriptor in bits 32..61
 /// (the server uses it only when its own reading of the attribute names the same one).
 pub const T_FDAT1: u32 = 16;
 /// Entry bit (Group 12): `socket`/`socketpair`: the service is the family's ([`FAMILY_SVC`]).
@@ -754,6 +754,14 @@ pub fn forward(frame: &SyscallFrame) -> Option<i64> {
         return None;
     }
     // wave10 G8-1 end
+    // wave16 GS begin: lx-proc's process-group calls name processes system-wide; a caller
+    // in a PID namespace of its own names them (and reads the answers) in its namespace
+    if matches!(nr, 109 | 112 | 121 | 124) && proc::PID_VIEWS_ACTIVE.load(Ordering::Relaxed) != 0 {
+        if let Some(init) = proc::pid_ns_init(crate::compat::linux::proc::current_ids().1) {
+            return pgrp_in_pid_ns(frame, nr, e, init);
+        }
+    }
+    // wave16 GS end
     let r = forward_svc(frame, nr, e)?;
     if r == fileh::LX_TO_KERNEL {
         return None;
@@ -761,6 +769,35 @@ pub fn forward(frame: &SyscallFrame) -> Option<i64> {
     proc_answered(nr);
     Some(r)
 }
+
+// wave16 GS begin
+/// [`forward`] of `setpgid`, `setsid`, `getpgid` and `getsid` for a caller in PID namespace
+/// `init`: the ids it names become system-wide ones for lx-proc, and the ids lx-proc
+/// answers become the caller's numbers again (a redirect to the kernel runs the caller's
+/// own frame: the kernel translates itself).
+fn pgrp_in_pid_ns(frame: &SyscallFrame, nr: u64, e: u32, init: u64) -> Option<i64> {
+    // SAFETY: SyscallFrame is plain register data (repr(C), no references)
+    let mut f: SyscallFrame = unsafe { core::ptr::read(frame) };
+    let from = |v: u64| {
+        let v = v as u32 as u64;
+        if v == 0 { 0 } else { proc::pid_from_view(v, Some(init)) }
+    };
+    match nr {
+        109 => {
+            f.rdi = from(f.rdi);
+            f.rsi = from(f.rsi);
+        }
+        121 | 124 => f.rdi = from(f.rdi),
+        _ => {}
+    }
+    let r = forward_svc(&f, nr, e)?;
+    if r == fileh::LX_TO_KERNEL {
+        return None;
+    }
+    proc_answered(nr);
+    Some(if r > 0 && nr != 109 { proc::pid_to_view(r as u64, Some(init)) as i64 } else { r })
+}
+// wave16 GS end
 
 /// [`forward`] for the calls of every other service.
 #[inline]
@@ -1270,6 +1307,12 @@ fn call(frame: &SyscallFrame, s: SvcId, byfd: Option<HeldObj>) -> i64 {
         c.net_ns = net as u32;
         if net != 0 && bits & (T_FAMILY | T_BYFD) != 0 {
             c.obj_flags |= LX_OBJ_FLAGS_NETNS;
+            // wave16 GS: (see `fast_entry`)
+            let nc = crate::compat::linux::ns::net_caps_current();
+            if nc != 0 {
+                c.caps |= nc;
+                c.obj_flags |= LX_OBJ_FLAGS_NSCAPS;
+            }
         }
     }
     // wave13 GFX end
@@ -1362,7 +1405,10 @@ fn call_ident_src(x: &'static Host, mut c: LxCall, groups: bool, kb: Option<&cop
         c.gid = t.gid;
         c.egid = t.egid;
         c.sgid = t.sgid;
-        c.caps = if t.caps.in_userns { 0 } else { t.caps.effective };
+        // (review: keeping the network capabilities `call` added through the caller's user
+        // namespace, `LX_OBJ_FLAGS_NSCAPS`: a traced or seccomp-filtered caller takes this path)
+        let ns_caps = if c.obj_flags & LX_OBJ_FLAGS_NSCAPS != 0 { c.caps & crate::ipc::protocol::LX_NET_CAPS } else { 0 };
+        c.caps = (if t.caps.in_userns { 0 } else { t.caps.effective }) | ns_caps;
         t.id.0
     });
     drop(sched);
@@ -1770,6 +1816,10 @@ fn reclaim(s: &mut svc::Lx) -> Option<usize> {
 /// object)` when the answer is [`LX_REDIRECTED`].
 #[allow(clippy::too_many_arguments)]
 fn call_and_wait(x: &'static Host, me: u64, my_idx: usize, mut c: LxCall, copies: copy::Src<'_>, nobkl: bool, kout: Option<&mut [u8]>, redir: &mut (u64, u64)) -> i64 {
+    // wave16 GS: the caller's own process number (netlink's port, what getpid says)
+    if c.vtgid == 0 {
+        c.vtgid = proc::pid_view_call(c.tgid);
+    }
     // wave6 G22 begin: a page of a pointer argument not there yet is faulted in with the
     // table's lock let go, and the call placed again (a page that faults again at once, or
     // that cannot be faulted in, is a bad pointer)
@@ -2045,6 +2095,12 @@ struct Ident {
     /// The process's network namespace (wave13 GFX: the id, 0 the first; unshare and
     /// setns bump the identity epoch).
     net: u64,
+    /// wave16 GS: the network capabilities it holds over that namespace through its user
+    /// namespace (`ns::net_caps_in_own`), added to a network call's capabilities.
+    net_caps: u64,
+    /// wave16 GS: its process's number in its own PID namespace, flagged
+    /// (`proc::pid_view_call`).
+    vtgid: u64,
 }
 
 /// Per CPU, used only by that CPU with interrupts off.
@@ -2052,7 +2108,7 @@ struct IdentCache([UnsafeCell<Ident>; crate::arch::smp::MAX_CPUS]);
 // SAFETY: each CPU touches only its own entry, with interrupts off
 unsafe impl Sync for IdentCache {}
 static IDENT: IdentCache = IdentCache(
-    [const { UnsafeCell::new(Ident { epoch: 0, tid: 0, tgid: 0, ids: [0; 6], caps: 0, ngroups: 0, groups: [0; LX_GROUPS], ipc_ns: 0, net: 0 }) }; crate::arch::smp::MAX_CPUS],
+    [const { UnsafeCell::new(Ident { epoch: 0, tid: 0, tgid: 0, ids: [0; 6], caps: 0, ngroups: 0, groups: [0; LX_GROUPS], ipc_ns: 0, net: 0, net_caps: 0, vtgid: 0 }) }; crate::arch::smp::MAX_CPUS],
 );
 
 // wave6 G20 begin
@@ -2082,13 +2138,15 @@ fn ident() -> Option<Ident> {
     }
     let found = crate::task::SCHEDULER.lock().current_task_mut(|t| {
         let ok = t.personality == crate::task::TaskPersonality::Linux && t.seccomp.mode == 0;
-        (ok, t.id.0, t.tgid, [t.uid, t.euid, t.suid, t.gid, t.egid, t.sgid], if t.caps.in_userns { 0 } else { t.caps.effective })
+        (ok, t.id.0, t.tgid, [t.uid, t.euid, t.suid, t.gid, t.egid, t.sgid], if t.caps.in_userns { 0 } else { t.caps.effective }, (t.caps.effective, t.caps.in_userns))
     })?;
-    let (ok, tid, tgid, ids, caps) = found;
+    let (ok, tid, tgid, ids, caps, raw_caps) = found;
     if !ok || crate::compat::linux::ptrace::is_traced(tid) {
         return None;
     }
-    let mut n = Ident { epoch, tid, tgid, ids, caps, ngroups: 0, groups: [0; LX_GROUPS], ipc_ns: 0, net: 0 };
+    // wave16 GS: (a lock another holder has: the ordinary path, as for the process table)
+    let vtgid = proc::pid_view_call_try(tgid)?;
+    let mut n = Ident { epoch, tid, tgid, ids, caps, ngroups: 0, groups: [0; LX_GROUPS], ipc_ns: 0, net: 0, net_caps: 0, vtgid };
     // (never waiting for the process table: see `fast_entry`)
     let procs = crate::compat::linux::proc::PROCS.try_lock()?;
     if let Some(p) = procs.get(&tgid) {
@@ -2097,6 +2155,11 @@ fn ident() -> Option<Ident> {
         n.ngroups = k as u64;
         n.ipc_ns = p.ns.ipc;
         n.net = p.ns.net; // wave13 GFX: the id (its stack in net-server)
+        // wave16 GS (never waiting for the owners' table either)
+        match crate::compat::linux::ns::net_caps_in_own_try(p.ns.net, p.ns.user.as_ref(), raw_caps.0, raw_caps.1) {
+            Some(nc) => n.net_caps = nc,
+            None => return None,
+        }
     }
     drop(procs);
     *e = n;
@@ -2221,6 +2284,7 @@ pub fn fast_entry(frame: &SyscallFrame) -> Option<Fast> {
     c.args = [frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9];
     c.tid = id.tid;
     c.tgid = id.tgid;
+    c.vtgid = id.vtgid; // wave16 GS
     [c.uid, c.euid, c.suid, c.gid, c.egid, c.sgid] = id.ids;
     c.caps = id.caps;
     c.svc = s as u32;
@@ -2241,6 +2305,12 @@ pub fn fast_entry(frame: &SyscallFrame) -> Option<Fast> {
         c.net_ns = id.net as u32; // wave13 GFX
         if id.net != 0 {
             c.obj_flags |= LX_OBJ_FLAGS_NETNS;
+            // wave16 GS: capabilities over the caller's own namespace only (lx-net checks
+            // a socket of another namespace without them)
+            if id.net_caps != 0 {
+                c.caps |= id.net_caps;
+                c.obj_flags |= LX_OBJ_FLAGS_NSCAPS;
+            }
         }
     }
     if bits & T_IPC != 0 {

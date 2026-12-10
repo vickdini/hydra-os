@@ -155,6 +155,19 @@ pub mod obj {
 /// tested in host-t29): the tree from the fake process table.
 pub mod proc {
     use crate::compat::linux::proc::PROCS;
+    // wave16 GS: *stub* PID namespace numbering (the first namespace only on the host)
+    pub static PID_VIEWS_ACTIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    pub fn pid_view_own(id: u64) -> u64 {
+        id
+    }
+    pub fn pid_view_chain(id: u64, inits: &[u64], _caller: Option<u64>) -> alloc::vec::Vec<u64> {
+        let mut v = alloc::vec![id];
+        v.extend(inits.iter().map(|&i| if i == id { 1 } else { id }));
+        v
+    }
+    pub fn pid_ns_init(pid: u64) -> Option<u64> {
+        PROCS.lock().get(&pid).and_then(|p| p.ns.pid_inits.last().copied())
+    }
     /// *stub* wave10 G7b-1: no PR_SET_NAME names on the host: the executable's.
     pub fn comm_or_exe(_tid: u64, exe: &str) -> [u8; 16] {
         let mut out = [0u8; 16];

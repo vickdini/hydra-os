@@ -30,6 +30,7 @@ pub mod firstboot; // Group G: installer first-boot settings
 pub mod cursor; // wave7 G7-7: the shared offset of by-path descriptors
 pub mod fat32; // wave11 GH: the boot log file's clusters
 pub mod fd;
+pub mod fdslots; // wave16 GS: the descriptor table's chunked slots
 pub mod gpt;
 pub mod pipe;
 pub mod tmem; // wave9 GM: tmpfs data in memory

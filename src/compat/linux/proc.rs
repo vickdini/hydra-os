@@ -815,7 +815,8 @@ pub fn getppid() -> i64 {
 pub fn getpgid(target: u64) -> i64 {
     let (_, pid) = current_ids();
     let target = if target == 0 { pid } else { target };
-    crate::lx::proc::task_pgrp(target).map_or(ESRCH, |p| p.pgid as i64)
+    // wave16 GS: as the caller's PID namespace shows it
+    crate::lx::proc::task_pgrp(target).map_or(ESRCH, |p| super::ns::pid_to_caller(p.pgid) as i64)
 }
 
 /// Thread IDs of process `pid` (just `pid` itself if the process has no thread records).
@@ -1170,7 +1171,7 @@ fn set_sender(p: &mut Process, tid: Option<u64>, sig: u32, sender: SigSender) ->
 /// real-time signal into its place, pending again.
 fn take_sender(p: &mut Process, tid: u64, sig: u32) -> SigSender {
     let own = p.threads.get_mut(&tid).and_then(|t| t.senders.0.as_mut()).map(|s| core::mem::take(&mut s[sig as usize]));
-    let (sender, slot) = match own {
+    let (mut sender, slot) = match own {
         Some(s) if s.pid != 0 || s.code != 0 => (s, Some(tid)),
         _ => (core::mem::take(&mut p.senders[sig as usize]), None),
     };
@@ -1189,6 +1190,15 @@ fn take_sender(p: &mut Process, tid: u64, sig: u32) -> SigSender {
             }
         }
     }
+    // wave16 GS begin: the sending process as the receiver's PID namespace shows it (0 when
+    // it is outside, as Linux), for the codes the kernel fills in itself: SI_USER, SI_TKILL
+    // and a child's CLD_* (sigqueue's si_pid is the sender's own word)
+    if sender.pid != 0 && (sender.code == 0 || sender.code == -6 || (sig == SIGCHLD && (1..=6).contains(&sender.code))) {
+        if let Some(&init) = p.ns.pid_inits.last() {
+            sender.pid = crate::lx::proc::pid_to_view(sender.pid as u64, Some(init)) as u32;
+        }
+    }
+    // wave16 GS end
     sender
 }
 
@@ -1279,7 +1289,11 @@ pub fn sys_kill(pid: i64, sig: u64) -> i64 {
                 procs.values().filter(|p| p.pgid == pgid && !p.zombie).map(|p| p.pid).collect()
             }
             // Every process but init and the caller (kill(2))
-            -1 => procs.keys().copied().filter(|&p| p != me && p > 1).collect(),
+            // (wave16 GS: in a PID namespace, its members but its init)
+            -1 => match procs.get(&me).and_then(|p| p.ns.pid_inits.last().copied()) {
+                None => procs.keys().copied().filter(|&p| p != me && p > 1).collect(),
+                Some(init) => procs.values().filter(|q| q.pid != me && q.pid != init && q.ns.pid_inits.contains(&init)).map(|q| q.pid).collect(),
+            },
             p => procs.values().filter(|q| q.pgid == (-p) as u64 && !q.zombie).map(|q| q.pid).collect(),
         }
     };
@@ -3188,17 +3202,21 @@ fn matches(child: &Process, me: u64, my_pgid: u64, sel: i64) -> bool {
 /// * `options` - Wait option flags (`WNOHANG`, `WUNTRACED`, `WCONTINUED`, `WNOWAIT`).
 ///
 /// # Returns
-/// `Ok(Some((pid, status)))` if child found, `Ok(None)` if matching children exist but none exited,
+/// `Ok(Some((pid, status)))` if child found (wave16 GS: `pid` as the caller's PID namespace shows it), `Ok(None)` if matching children exist but none exited,
 /// or `Err(-ECHILD)` if no matching children exist.
 fn reap(sel: i64, options: u64) -> Result<Option<(u64, i32)>, i64> {
     let keep = options & WNOWAIT != 0;
     let (_, me) = current_ids();
     let mut procs = PROCS.lock();
     let my_pgid = procs.get(&me).map_or(me, |p| p.pgid);
+    // wave16 GS: the answer's id as the caller's PID namespace shows it, found before the
+    // process table is let go (a reaped child's number could be pruned after)
+    let my_init = procs.get(&me).and_then(|p| p.ns.pid_inits.last().copied());
+    let view = |pid: u64| crate::lx::proc::pid_to_view(pid, my_init);
     let mut any = false;
     // Stops and exits of threads the caller traces
     if let Some(r) = super::ptrace::wait_report(me, sel, keep) {
-        return Ok(Some(r));
+        return Ok(Some((view(r.0), r.1)));
     }
     // (pid, status, kind): 0 = exited (reap), 1 = stopped, 2 = continued
     let mut found = None;
@@ -3243,7 +3261,7 @@ fn reap(sel: i64, options: u64) -> Result<Option<(u64, i32)>, i64> {
             }
         }
     }
-    Ok(found.map(|(pid, status, _)| (pid, status)))
+    Ok(found.map(|(pid, status, _)| (view(pid), status)))
 }
 
 /// Encodes an exit status the way `wait` reports it.
@@ -3295,13 +3313,16 @@ fn wait_loop(sel: i64, options: u64) -> Result<Option<(u64, i32)>, i64> {
 /// # Returns
 /// Process ID of the child on success, `0` if `WNOHANG` and no change, or a negative Linux error code.
 pub fn sys_wait4(pid: i64, status_ptr: u64, options: u64, _rusage: u64) -> i64 {
+    // wave16 GS: a process group as the caller's PID namespace names it (a process the
+    // caller translated already)
+    let pid = if pid < -1 { -(super::ns::pid_from_caller((-pid) as u64) as i64) } else { pid };
     // wait4 always reports exits (Linux adds WEXITED)
     match wait_loop(pid, options | WEXITED) {
         Ok(Some((pid, status))) => {
             if status_ptr != 0 && !write_bytes(status_ptr, &status.to_le_bytes()) {
                 return EFAULT;
             }
-            pid as i64
+            pid as i64 // wave16 GS: (as the caller's PID namespace shows it: `reap`)
         }
         Ok(None) => 0,
         Err(e) => e,
@@ -3321,8 +3342,10 @@ pub fn sys_wait4(pid: i64, status_ptr: u64, options: u64, _rusage: u64) -> i64 {
 pub fn sys_waitid(idtype: u64, id: u64, infop: u64, options: u64) -> i64 {
     let sel = match idtype {
         0 => -1,               // P_ALL
-        1 => id as i64,        // P_PID
-        2 => -(id as i64),     // P_PGID
+        // wave16 GS: as the caller's PID namespace names them
+        1 => super::ns::pid_from_caller(id as u32 as u64) as i64, // P_PID
+        2 if id as u32 == 0 => 0,                                  // P_PGID 0: the caller's group
+        2 => -(super::ns::pid_from_caller(id as u32 as u64) as i64), // P_PGID
         3 => match super::pidfd::pid_of(id) {
             // P_PIDFD
             Ok(pid) => pid as i64,
@@ -3349,7 +3372,7 @@ pub fn sys_waitid(idtype: u64, id: u64, infop: u64, options: u64) -> i64 {
                     (2, status & 0x7f)
                 };
                 info[8..12].copy_from_slice(&(code as i32).to_le_bytes());
-                info[16..20].copy_from_slice(&(pid as i32).to_le_bytes());
+                info[16..20].copy_from_slice(&(pid as i32).to_le_bytes()); // wave16 GS: (translated by `reap`)
                 info[24..28].copy_from_slice(&value.to_le_bytes());
                 if !write_bytes(infop, &info) {
                     return EFAULT;

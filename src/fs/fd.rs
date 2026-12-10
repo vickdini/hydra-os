@@ -30,8 +30,11 @@ use spin::Mutex;
 use crate::fs::pipe::PipeBuffer;
 use crate::fs::ZfsClient;
 
-/// Highest number of file descriptors a process may hold (`1024`, matching Linux default `RLIMIT_NOFILE`).
-pub const MAX_FDS: usize = 1024;
+/// Highest number of file descriptors a process may hold: Linux's `fs.nr_open` (1048576), the
+/// ceiling of `RLIMIT_NOFILE` (wave16 GS: was 1024; the default limits are 1024 soft and
+/// 524288 hard, as systemd sets them, so Proton and Steam may raise the soft one). The table
+/// grows only as far as the descriptors in use.
+pub const MAX_FDS: usize = 1 << 20;
 
 /// Bitmask extracting the read/write access mode from `open(2)` flags (`0o3`).
 pub const O_ACCMODE: u32 = 0o3;
@@ -738,10 +741,9 @@ pub type SharedFdTable = Arc<Mutex<FdTable>>;
 /// thread sharing the table exits.
 #[derive(Clone)]
 pub struct FdTable {
-    /// Sparse vector of open descriptors indexed by file descriptor number (`0..MAX_FDS`).
-    fds: Vec<Option<FileDescriptor>>,
-    /// Per-descriptor close-on-exec (`FD_CLOEXEC`) flag array parallel to `fds`.
-    cloexec: Vec<bool>,
+    /// Open descriptors indexed by file descriptor number (`0..MAX_FDS`), with their
+    /// close-on-exec (`FD_CLOEXEC`) flags (wave16 GS: in chunks made when used).
+    fds: super::fdslots::Slots<FileDescriptor>,
     /// Current working directory ZFS inode number (`0` denotes the filesystem root).
     pub cwd_ino: u64,
     /// Normalized current working directory path string returned by `getcwd(2)`.
@@ -877,8 +879,7 @@ impl FdTable {
     /// An empty [`FdTable`] with `umask = 0o022` and root working directory.
     pub const fn empty() -> Self {
         Self {
-            fds: Vec::new(),
-            cloexec: Vec::new(),
+            fds: super::fdslots::Slots::new(),
             cwd_ino: 0,
             cwd_path: String::new(),
             umask: 0o022,
@@ -891,30 +892,17 @@ impl FdTable {
         }
     }
 
-    /// Grows `fds` and `cloexec` vectors if necessary so index `fd` is valid.
-    ///
-    /// # Arguments
-    ///
-    /// * `fd` - Desired file descriptor capacity index.
-    fn ensure(&mut self, fd: usize) {
-        if self.fds.len() <= fd {
-            self.fds.resize(fd + 1, None);
-            self.cloexec.resize(fd + 1, false);
-        }
-    }
-
     /// Populates standard streams (`0` = `ConsoleIn`, `1` = `ConsoleOut`, `2` = `ConsoleErr`)
     /// and sets `cwd_path = "/"` if they are not already initialized.
     pub fn init_default(&mut self) {
-        self.ensure(2);
-        if self.fds[0].is_none() {
-            self.fds[0] = Some(FileDescriptor::ConsoleIn);
+        if self.fds.get(0).is_none() {
+            self.fds.set(0, Some(FileDescriptor::ConsoleIn));
         }
-        if self.fds[1].is_none() {
-            self.fds[1] = Some(FileDescriptor::ConsoleOut);
+        if self.fds.get(1).is_none() {
+            self.fds.set(1, Some(FileDescriptor::ConsoleOut));
         }
-        if self.fds[2].is_none() {
-            self.fds[2] = Some(FileDescriptor::ConsoleErr);
+        if self.fds.get(2).is_none() {
+            self.fds.set(2, Some(FileDescriptor::ConsoleErr));
         }
         if self.cwd_path.is_empty() {
             self.cwd_path = String::from("/");
@@ -950,17 +938,14 @@ impl FdTable {
     /// * `Err("Process file descriptor table is full (EMFILE)")` - No free slot exists in `min..MAX_FDS`.
     pub fn alloc_fd_from(&mut self, desc: FileDescriptor, min: usize) -> Result<usize, &'static str> {
         let limit = crate::compat::linux::limits::nofile();
-        let free = (min..limit).find(|&i| self.fds.get(i).map_or(true, |d| d.is_none()));
-        match free {
-            Some(i) => {
-                self.ensure(i);
-                self.srv.note(i, Some(&desc));
-                self.fds[i] = Some(desc);
-                self.cloexec[i] = false;
+        // wave16 GS: the lowest free slot from the table's hint and bitmaps
+        match self.fds.alloc(min, limit, desc) {
+            Ok(i) => {
+                self.srv.note(i, self.fds.get(i));
                 self.cap_clear(i); // wave13 GFX
                 Ok(i)
             }
-            None => Err("Process file descriptor table is full (EMFILE)"),
+            Err(_) => Err("Process file descriptor table is full (EMFILE)"),
         }
     }
 
@@ -1134,7 +1119,7 @@ impl FdTable {
     ///
     /// `Some(&FileDescriptor)` if `fd` is within bounds and open, or `None` otherwise.
     pub fn get(&self, fd: usize) -> Option<&FileDescriptor> {
-        self.fds.get(fd).and_then(|d| d.as_ref())
+        self.fds.get(fd)
     }
 
     /// Retrieves a mutable reference to the `FileDescriptor` at index `fd`.
@@ -1147,7 +1132,7 @@ impl FdTable {
     ///
     /// `Some(&mut FileDescriptor)` if `fd` is within bounds and open, or `None` otherwise.
     pub fn get_mut(&mut self, fd: usize) -> Option<&mut FileDescriptor> {
-        self.fds.get_mut(fd).and_then(|d| d.as_mut())
+        self.fds.get_mut(fd)
     }
 
     /// Replaces the descriptor at `fd` with `desc`, returning whatever descriptor was previously stored there.
@@ -1166,12 +1151,22 @@ impl FdTable {
         if fd >= MAX_FDS {
             return None;
         }
-        self.ensure(fd);
-        self.cloexec[fd] = false;
         self.srv.note(fd, desc.as_ref());
         self.cap_clear(fd); // wave13 GFX
-        core::mem::replace(&mut self.fds[fd], desc)
+        self.fds.set(fd, desc)
     }
+
+    // wave16 GS begin
+    /// One past the highest slot that may hold a descriptor (every open one is below it).
+    pub fn slots(&self) -> usize {
+        self.fds.len()
+    }
+
+    /// The open descriptors' numbers, lowest first.
+    pub fn open_fds(&self) -> Vec<usize> {
+        self.fds.indices()
+    }
+    // wave16 GS end
 
     /// Queries the close-on-exec (`FD_CLOEXEC`) flag for descriptor `fd`.
     ///
@@ -1183,7 +1178,7 @@ impl FdTable {
     ///
     /// `true` if `FD_CLOEXEC` is set on `fd`, `false` otherwise.
     pub fn cloexec(&self, fd: usize) -> bool {
-        self.cloexec.get(fd).copied().unwrap_or(false)
+        self.fds.cloexec(fd)
     }
 
     /// Sets or clears the close-on-exec (`FD_CLOEXEC`) flag for descriptor `fd`.
@@ -1193,9 +1188,7 @@ impl FdTable {
     /// * `fd` - File descriptor index.
     /// * `on` - `true` to close `fd` on `execve`, `false` to preserve it across `execve`.
     pub fn set_cloexec(&mut self, fd: usize, on: bool) {
-        if fd < self.cloexec.len() {
-            self.cloexec[fd] = on;
-        }
+        self.fds.set_cloexec(fd, on);
     }
 
     /// Closes the file descriptor at index `fd` and decrements pipe/socket endpoint counts as needed.
@@ -1219,11 +1212,10 @@ impl FdTable {
     /// file go), not when a dead process's table is torn down (that process's locks went
     /// with it, and the caller is someone else).
     fn close_as(&mut self, fd: usize, by_owner: bool) -> Result<(), &'static str> {
-        let desc = match self.fds.get_mut(fd).and_then(|d| d.take()) {
+        let desc = match self.fds.take(fd) {
             Some(d) => d,
             None => return Err("File descriptor not open (EBADF)"),
         };
-        self.cloexec[fd] = false;
         self.srv.note(fd, None);
         self.cap_clear(fd); // wave13 GFX
         crate::personality::fbsd_cap::on_fd_close(&desc); // wave13 GFX: procdesc's last close
@@ -1279,10 +1271,8 @@ impl FdTable {
             _ => {}
         }
         let _ = self.close(newfd);
-        self.ensure(newfd);
         self.srv.note(newfd, Some(&desc));
-        self.fds[newfd] = Some(desc);
-        self.cloexec[newfd] = false;
+        self.fds.set(newfd, Some(desc));
         self.cap_copy(oldfd, newfd); // wave13 GFX
         Ok(newfd)
     }
@@ -1296,7 +1286,7 @@ impl FdTable {
     ///
     /// An independent [`FdTable`] sharing the underlying open file descriptions.
     pub fn fork_copy(&self) -> Self {
-        for desc in self.fds.iter().flatten() {
+        for (_, desc) in self.fds.iter() {
             match desc {
                 FileDescriptor::PipeRead(pipe) => pipe.lock().add_reader(),
                 FileDescriptor::PipeWrite(pipe) => pipe.lock().add_writer(),
@@ -1306,12 +1296,16 @@ impl FdTable {
         // wave12 GFN begin: a FreeBSD kqueue is not inherited by fork's child (a
         // KQUEUE_CPONFORK one is copied)
         let mut child = self.clone();
-        for fd in 0..child.fds.len() {
-            match child.fds[fd].as_ref().and_then(crate::personality::fbsd_kq::fork_kqueue) {
+        for fd in child.fds.indices() {
+            match child.fds.get(fd).and_then(crate::personality::fbsd_kq::fork_kqueue) {
                 Some(None) => {
                     let _ = child.close_as(fd, false);
                 }
-                Some(Some(copy)) => child.fds[fd] = Some(copy),
+                Some(Some(copy)) => {
+                    if let Some(d) = child.fds.get_mut(fd) {
+                        *d = copy;
+                    }
+                }
                 None => {}
             }
         }
@@ -1321,7 +1315,7 @@ impl FdTable {
 
     /// Closes every open descriptor in the table (invoked during process termination).
     pub fn close_all(&mut self) {
-        for fd in 0..self.fds.len() {
+        for fd in self.fds.indices() {
             let _ = self.close_as(fd, false);
         }
     }
@@ -1337,7 +1331,7 @@ impl FdTable {
 
     /// Closes all descriptors marked with `FD_CLOEXEC` during an `execve(2)` transition.
     pub fn close_on_exec(&mut self) {
-        for fd in 0..self.fds.len() {
+        for fd in self.fds.indices() {
             if self.cloexec(fd) {
                 let _ = self.close(fd);
             }
@@ -1399,7 +1393,7 @@ impl FdTable {
     /// Whether some descriptor is an open directory (FreeBSD's jail_attach and chroot refuse
     /// then: such a descriptor would reach outside the new root; the cwd is not one).
     pub fn holds_dir(&self) -> bool {
-        self.fds.iter().flatten().any(|d| d.is_directory())
+        self.fds.iter().any(|(_, d)| d.is_directory())
     }
 
     /// Sets descriptor `fd`'s rights (all rights: the entry goes).

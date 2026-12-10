@@ -694,6 +694,12 @@ pub mod console {
 
 pub mod compat {
     pub mod linux {
+        /// *stub* wave16 GS: a new task's numbers in its PID namespaces (none on the host).
+        pub mod ns {
+            pub fn on_spawn(child: u64, _tgid: u64, _creator: u64, _flags: u64) -> (u64, u64) {
+                (child, child)
+            }
+        }
         use core::sync::atomic::Ordering;
         #[path = "../../../../../src/compat/linux/types.rs"]
         pub mod types;
@@ -1069,6 +1075,12 @@ pub mod ipc {
 
 /// *stub* The Linux server's kernel side (`src/lx`).
 pub mod lx {
+    /// *stub* wave16 GS: PID namespace numbering (none on the host).
+    pub mod proc {
+        pub fn pid_view_own(id: u64) -> u64 {
+            id
+        }
+    }
     #[path = "../../../../src/lx/restart_policy.rs"]
     pub mod restart_policy;
     pub fn init() {

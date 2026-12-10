@@ -302,7 +302,7 @@ pub fn answer(cx: &Cx, ns: u32, port: u32, msg: &[u8], reply: &mut Vec<u8>) {
     }
     let e = match ty {
         RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR | RTM_NEWROUTE | RTM_DELROUTE => {
-            if !cx.has_cap(CAP_NET_ADMIN) {
+            if !crate::inet::cap_over(cx, CAP_NET_ADMIN, ns) { // wave16 GS
                 EPERM
             } else {
                 change(cx, ns, ty, flags, body)
@@ -341,6 +341,9 @@ fn change(cx: &Cx, ns: u32, ty: u16, flags: u16, body: &[u8]) -> i32 {
             let kind = find(&a, IFLA_LINKINFO).and_then(|li| find(&attrs(li), IFLA_INFO_KIND).map(cstr));
             let target_ns = match find(&a, IFLA_NET_NS_PID).and_then(u32_of) {
                 Some(pid) => match ns_of_pid(cx, pid) {
+                    // wave16 GS: CAP_NET_ADMIN over the target namespace too (Linux: over
+                    // its owner), not only over the one the request came from
+                    Some(n) if !crate::inet::cap_over(cx, CAP_NET_ADMIN, n) => return EPERM,
                     Some(n) => Some(n),
                     None => return -3, // ESRCH
                 },
@@ -365,6 +368,8 @@ fn change(cx: &Cx, ns: u32, ty: u16, flags: u16, body: &[u8]) -> i32 {
                         peer_name = find(&pa, IFLA_IFNAME).map(cstr).unwrap_or_default();
                         if let Some(pid) = find(&pa, IFLA_NET_NS_PID).and_then(u32_of) {
                             match ns_of_pid(cx, pid) {
+                                // wave16 GS: (as for the first end's namespace)
+                                Some(n) if !crate::inet::cap_over(cx, CAP_NET_ADMIN, n) => return EPERM,
                                 Some(n) => peer_ns = n,
                                 None => return -3,
                             }
