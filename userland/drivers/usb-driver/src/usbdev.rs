@@ -115,7 +115,13 @@ pub struct UsbDevState {
 
 impl UsbDevState {
     pub fn new(epoch: u64) -> Self {
-        Self { window: core::ptr::null_mut(), next_handle: 1, seq: 0, epoch, events: Vec::new(), lost_before: 0 }
+        // The sequence numbers start somewhere of their own per instance (from the epoch, below
+        // 2^30 so a new client asking "after 0" still sees them all): a client that missed
+        // the restart sees the number move in `MSG_USBDEV_POLL` and looks at the events,
+        // which tell it the epoch changed (a restarted driver's numbers starting at 0 again
+        // could match the old ones)
+        let seq = ((epoch >> 12) as u32 & 0x3FFF_FFFF) | 0x100;
+        Self { window: core::ptr::null_mut(), next_handle: 1, seq, epoch, events: Vec::new(), lost_before: 0 }
     }
 }
 
