@@ -952,6 +952,11 @@ pub struct LxCall {
     /// this id); 0: the caller is not landlocked. Ids are never reused.
     pub ll_dom: u64,
     // wave9 G6b-3 end
+    // wave16 GS begin: the caller's own process number (what its getpid says: the number in
+    // its PID namespace; equal to `tgid` outside one). Appended. 0: not filled (use `tgid`).
+    /// The calling process as it numbers itself ([`LxCall::tgid`] in its PID namespace).
+    pub vtgid: u64,
+    // wave16 GS end
 }
 
 impl LxCall {
@@ -1011,6 +1016,7 @@ impl LxCall {
         // wave7 G7-2 end
         mnt_gen: 0, // wave7 G7-7
         ll_dom: 0,  // wave9 G6b-3
+        vtgid: 0,   // wave16 GS
     };
 }
 

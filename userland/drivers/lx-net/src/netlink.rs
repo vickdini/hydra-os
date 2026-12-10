@@ -211,7 +211,7 @@ pub fn socket(cx: &Cx) -> i64 {
         Err(e) => return e,
     };
     let rec = crate::sockkept::alloc(); // wave8 GX2
-    let nl = Arc::new(Nl { route, port: AtomicU32::new(cx.c.tgid as u32), groups: AtomicU32::new(0), replies: YLock::new(VecDeque::new()), slot, rec, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false) });
+    let nl = Arc::new(Nl { route, port: AtomicU32::new(own_pid(cx)), groups: AtomicU32::new(0), replies: YLock::new(VecDeque::new()), slot, rec, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false) });
     nl.persist();
     SOCKS.lock().insert(slot, nl);
     crate::obj::set_ready(slot, 0x4, 0);
@@ -377,7 +377,7 @@ pub fn call(cx: &Cx, _prog: &mut Prog) -> Out {
             if port != 0 {
                 s.port.store(port, Ordering::Relaxed);
             } else if !s.route {
-                s.port.store(cx.c.tgid as u32, Ordering::Relaxed);
+                s.port.store(own_pid(cx), Ordering::Relaxed);
             }
             s.groups.store(u32::from_le_bytes(addr[8..12].try_into().unwrap()), Ordering::Relaxed);
             0
@@ -511,3 +511,11 @@ pub fn call(cx: &Cx, _prog: &mut Prog) -> Out {
     };
     Out::Done(r)
 }
+
+// wave16 GS begin
+/// The port a socket binds to by itself: the caller's process number as it sees it (its
+/// `getpid`, the number in its PID namespace; bubblewrap checks replies against it).
+fn own_pid(cx: &Cx) -> u32 {
+    (if cx.c.vtgid != 0 { cx.c.vtgid } else { cx.c.tgid }) as u32
+}
+// wave16 GS end

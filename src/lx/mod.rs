@@ -1307,6 +1307,7 @@ fn call(frame: &SyscallFrame, s: SvcId, byfd: Option<HeldObj>) -> i64 {
         c.net_ns = net as u32;
         if net != 0 && bits & (T_FAMILY | T_BYFD) != 0 {
             c.obj_flags |= LX_OBJ_FLAGS_NETNS;
+            c.caps |= crate::compat::linux::ns::net_caps_current(); // wave16 GS
         }
     }
     // wave13 GFX end
@@ -1807,6 +1808,10 @@ fn reclaim(s: &mut svc::Lx) -> Option<usize> {
 /// object)` when the answer is [`LX_REDIRECTED`].
 #[allow(clippy::too_many_arguments)]
 fn call_and_wait(x: &'static Host, me: u64, my_idx: usize, mut c: LxCall, copies: copy::Src<'_>, nobkl: bool, kout: Option<&mut [u8]>, redir: &mut (u64, u64)) -> i64 {
+    // wave16 GS: the caller's own process number (netlink's port, what getpid says)
+    if c.vtgid == 0 {
+        c.vtgid = proc::pid_view_own(c.tgid);
+    }
     // wave6 G22 begin: a page of a pointer argument not there yet is faulted in with the
     // table's lock let go, and the call placed again (a page that faults again at once, or
     // that cannot be faulted in, is a bad pointer)
@@ -2082,6 +2087,9 @@ struct Ident {
     /// The process's network namespace (wave13 GFX: the id, 0 the first; unshare and
     /// setns bump the identity epoch).
     net: u64,
+    /// wave16 GS: the network capabilities it holds over that namespace through its user
+    /// namespace (`ns::net_caps_in_own`), added to a network call's capabilities.
+    net_caps: u64,
 }
 
 /// Per CPU, used only by that CPU with interrupts off.
@@ -2089,7 +2097,7 @@ struct IdentCache([UnsafeCell<Ident>; crate::arch::smp::MAX_CPUS]);
 // SAFETY: each CPU touches only its own entry, with interrupts off
 unsafe impl Sync for IdentCache {}
 static IDENT: IdentCache = IdentCache(
-    [const { UnsafeCell::new(Ident { epoch: 0, tid: 0, tgid: 0, ids: [0; 6], caps: 0, ngroups: 0, groups: [0; LX_GROUPS], ipc_ns: 0, net: 0 }) }; crate::arch::smp::MAX_CPUS],
+    [const { UnsafeCell::new(Ident { epoch: 0, tid: 0, tgid: 0, ids: [0; 6], caps: 0, ngroups: 0, groups: [0; LX_GROUPS], ipc_ns: 0, net: 0, net_caps: 0 }) }; crate::arch::smp::MAX_CPUS],
 );
 
 // wave6 G20 begin
@@ -2119,13 +2127,13 @@ fn ident() -> Option<Ident> {
     }
     let found = crate::task::SCHEDULER.lock().current_task_mut(|t| {
         let ok = t.personality == crate::task::TaskPersonality::Linux && t.seccomp.mode == 0;
-        (ok, t.id.0, t.tgid, [t.uid, t.euid, t.suid, t.gid, t.egid, t.sgid], if t.caps.in_userns { 0 } else { t.caps.effective })
+        (ok, t.id.0, t.tgid, [t.uid, t.euid, t.suid, t.gid, t.egid, t.sgid], if t.caps.in_userns { 0 } else { t.caps.effective }, (t.caps.effective, t.caps.in_userns))
     })?;
-    let (ok, tid, tgid, ids, caps) = found;
+    let (ok, tid, tgid, ids, caps, raw_caps) = found;
     if !ok || crate::compat::linux::ptrace::is_traced(tid) {
         return None;
     }
-    let mut n = Ident { epoch, tid, tgid, ids, caps, ngroups: 0, groups: [0; LX_GROUPS], ipc_ns: 0, net: 0 };
+    let mut n = Ident { epoch, tid, tgid, ids, caps, ngroups: 0, groups: [0; LX_GROUPS], ipc_ns: 0, net: 0, net_caps: 0 };
     // (never waiting for the process table: see `fast_entry`)
     let procs = crate::compat::linux::proc::PROCS.try_lock()?;
     if let Some(p) = procs.get(&tgid) {
@@ -2134,6 +2142,7 @@ fn ident() -> Option<Ident> {
         n.ngroups = k as u64;
         n.ipc_ns = p.ns.ipc;
         n.net = p.ns.net; // wave13 GFX: the id (its stack in net-server)
+        n.net_caps = crate::compat::linux::ns::net_caps_in_own(p.ns.net, p.ns.user.as_ref(), raw_caps.0, raw_caps.1); // wave16 GS
     }
     drop(procs);
     *e = n;
@@ -2258,6 +2267,7 @@ pub fn fast_entry(frame: &SyscallFrame) -> Option<Fast> {
     c.args = [frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9];
     c.tid = id.tid;
     c.tgid = id.tgid;
+    c.vtgid = proc::pid_view_own(id.tgid); // wave16 GS
     [c.uid, c.euid, c.suid, c.gid, c.egid, c.sgid] = id.ids;
     c.caps = id.caps;
     c.svc = s as u32;
@@ -2278,6 +2288,7 @@ pub fn fast_entry(frame: &SyscallFrame) -> Option<Fast> {
         c.net_ns = id.net as u32; // wave13 GFX
         if id.net != 0 {
             c.obj_flags |= LX_OBJ_FLAGS_NETNS;
+            c.caps |= id.net_caps; // wave16 GS
         }
     }
     if bits & T_IPC != 0 {

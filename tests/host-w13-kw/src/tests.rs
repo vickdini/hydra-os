@@ -227,3 +227,28 @@ mod mounts {
         assert!(t.get(5).is_none());
     }
 }
+
+// wave16 GS begin: a kept /proc path walked by the caller's PID view
+#[test]
+fn proc_pid_in_finds_the_process_number() {
+    assert_eq!(proc_pid_in("/proc/58/fd"), Some((58, 6..8)));
+    assert_eq!(proc_pid_in("/proc/58"), Some((58, 6..8)));
+    assert_eq!(proc_pid_in("/proc/7/task/9/fd"), Some((7, 6..7)));
+    assert_eq!(proc_pid_in("/proc/self/fd"), None);
+    assert_eq!(proc_pid_in("/proc/058/fd"), None);
+    assert_eq!(proc_pid_in("/proc/58x/fd"), None);
+    assert_eq!(proc_pid_in("/proc/"), None);
+    assert_eq!(proc_pid_in("/tmp/58"), None);
+    assert_eq!(proc_pid_in("/proc/99999999999/fd"), None);
+}
+
+#[test]
+fn proc_path_in_view_renumbers_or_keeps() {
+    assert_eq!(proc_path_in_view("/proc/58/fd", |p| if p == 58 { 1 } else { 0 }), "/proc/1/fd");
+    assert_eq!(proc_path_in_view("/proc/58", |_| 1234), "/proc/1234");
+    // not visible: unchanged (the walk then says ENOENT)
+    assert_eq!(proc_path_in_view("/proc/58/fd", |_| 0), "/proc/58/fd");
+    assert_eq!(proc_path_in_view("/proc/self/fd", |_| 1), "/proc/self/fd");
+    assert_eq!(proc_path_in_view("/dev/tty1", |_| 1), "/dev/tty1");
+}
+// wave16 GS end

@@ -172,6 +172,9 @@ pub mod host {
         pub fn pid_to_view(id: u64, _init: Option<u64>) -> u64 {
             id
         }
+        pub fn pid_view_own(id: u64) -> u64 {
+            id
+        }
         /// *stub* wave10 G7b-1: lx-proc's approval marks (none on the host).
         pub fn clear_approval(_tid: u64) {}
         /// *stub* wave10 G8-1: a tracing call's verdict carried by lx-proc's redirect (dropped).
@@ -1147,6 +1150,13 @@ pub mod compat {
                 crate::fake::NET_ISOLATED.load(core::sync::atomic::Ordering::Acquire)
             }
             /// wave13 GFX: the namespace id (a fixed one when "isolated").
+            // wave16 GS: *stub* network capabilities through an own user namespace (none)
+            pub fn net_caps_current() -> u64 {
+                0
+            }
+            pub fn net_caps_in_own<T>(_net: u64, _user: Option<&T>, _effective: u64, _in_userns: bool) -> u64 {
+                0
+            }
             pub fn net_id() -> u64 {
                 if net_isolated() { 4026532300 } else { 0 }
             }

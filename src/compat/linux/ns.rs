@@ -313,6 +313,9 @@ pub fn after_clone(child: u64, flags: u64) {
     if let Some(p) = super::proc::PROCS.lock().get_mut(&child) {
         mech::ns_apply(&mut p.ns, &plan);
         child_mnt = p.ns.mnt;
+        if flags & CLONE_NEWNET != 0 {
+            note_net_owner(p.ns.net, p.ns.user.clone()); // wave16 GS
+        }
         // wave7 G7-3: posted with the process table held, so it is ordered with every
         // "gone" note (all are posted under this lock)
         if flags & CLONE_NEWNS != 0 {
@@ -443,6 +446,8 @@ pub fn sys_unshare(flags: u64) -> i64 {
     let new_mnt = mech::ns_set(pid, &plan).map_or(0, |ids| ids.mnt);
     if ns_flags & CLONE_NEWNET != 0 {
         net_maybe_gone(old_net); // wave13 GFX
+        let me = current_ns();
+        note_net_owner(me.net, me.user.clone()); // wave16 GS
     }
     // wave7 G7-3: vfs-server copies the table; the old namespace may be empty now (both
     // posted with the process table held: ordered with every other namespace note)
@@ -566,9 +571,59 @@ pub fn net_maybe_gone(ns: u64) {
     }
     let empty = !super::proc::PROCS.lock().values().any(|p| !p.zombie && p.ns.net == ns);
     if empty && !crate::personality::fbsd_jail::holds_net(ns) {
+        NET_OWNER.lock().remove(&ns); // wave16 GS
         note_netns_gone(ns);
     }
 }
+
+// wave16 GS begin: capabilities in a network namespace a user namespace owns
+/// The user namespace that owns each network namespace made inside one (Linux: the creator's
+/// user namespace, the new one for `CLONE_NEWUSER | CLONE_NEWNET`); a namespace made in the
+/// initial user namespace is not listed.
+static NET_OWNER: Mutex<alloc::collections::BTreeMap<u64, Arc<UserNs>>> = Mutex::new(alloc::collections::BTreeMap::new());
+
+/// The network capabilities (`CAP_NET_BIND_SERVICE`, `CAP_NET_BROADCAST`, `CAP_NET_ADMIN`,
+/// `CAP_NET_RAW`).
+pub const NET_CAPS: u64 = (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13);
+
+/// Notes that network namespace `net` was made by a process in user namespace `user`.
+fn note_net_owner(net: u64, user: Option<Arc<UserNs>>) {
+    if let (true, Some(u)) = (net != 0, user) {
+        NET_OWNER.lock().insert(net, u);
+    }
+}
+
+/// The network capabilities a process holds over its own network namespace `net` through its
+/// user namespace `user` (Linux's `ns_capable(net->user_ns, ...)`): a process whose
+/// capabilities hold only inside its user namespace (`in_userns`) has its effective network
+/// capabilities there when that user namespace, or one above it, made the network namespace
+/// (bubblewrap's `--unshare-net` sets up its loopback so). 0 otherwise.
+pub fn net_caps_in_own(net: u64, user: Option<&Arc<UserNs>>, effective: u64, in_userns: bool) -> u64 {
+    if !in_userns || net == 0 || effective & NET_CAPS == 0 {
+        return 0;
+    }
+    let Some(me) = user else { return 0 };
+    let Some(owner) = NET_OWNER.lock().get(&net).cloned() else { return 0 };
+    let mut cur = Some(owner);
+    while let Some(u) = cur {
+        if u.id == me.id {
+            return effective & NET_CAPS;
+        }
+        cur = u.parent.clone();
+    }
+    0
+}
+
+/// [`net_caps_in_own`] of the calling thread.
+pub fn net_caps_current() -> u64 {
+    let Some((effective, in_userns)) = crate::task::with_current_task_mut(|t| (t.caps.effective, t.caps.in_userns)) else { return 0 };
+    if !in_userns {
+        return 0;
+    }
+    let ns = current_ns();
+    net_caps_in_own(ns.net, ns.user.as_ref(), effective, in_userns)
+}
+// wave16 GS end
 
 /// Tells lx-net that network namespace `ns` is gone.
 pub fn note_netns_gone(ns: u64) {
