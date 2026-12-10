@@ -83,6 +83,9 @@ struct St {
     prefer: Option<Kind>,
     /// Something for net-server (frames, the adapter or its link changed).
     tell: bool,
+    /// Polls left at the short interval after traffic (QEMU's xHCI needs the doorbell rung
+    /// again for each frame; real controllers raise an interrupt).
+    busy: u32,
     next_scan: u64,
     rx_dropped: u64,
     tx_dropped: u64,
@@ -359,6 +362,7 @@ impl St {
             Err(_) => return,
         };
         let (records, seq) = (r[0] as usize, r[2] as u32);
+        self.busy = if records > 0 || r[3] != 0 { 50 } else { self.busy.saturating_sub(1) };
         let w = self.usb();
         let mut at = 0usize;
         let had = self.rx.len();
@@ -592,6 +596,7 @@ fn main(args: &[&str]) {
         tx: VecDeque::new(),
         prefer,
         tell: false,
+        busy: 0,
         next_scan: 0,
         rx_dropped: 0,
         tx_dropped: 0,
@@ -608,7 +613,7 @@ fn main(args: &[&str]) {
     loop {
         // With an adapter: the controller's interrupt (forwarded) or 50 ms; without: slow
         // looks for one (and at each interrupt, at most every IDLE_SCAN_TICKS)
-        let timeout = if st.ad.is_some() { 5 } else { IDLE_SCAN_TICKS * 5 };
+        let timeout = if st.ad.is_none() { IDLE_SCAN_TICKS * 5 } else if st.busy > 0 { 1 } else { 5 };
         match sys::svc_recv_notify(ENDPOINT_USB_NET, timeout) {
             Ok((0, _)) => {
                 if st.ad.is_some() {

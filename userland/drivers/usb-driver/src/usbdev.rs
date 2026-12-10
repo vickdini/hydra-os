@@ -56,8 +56,11 @@ pub struct InQueue {
     bufs: Dma,
     /// The TRB each buffer is queued with (0: not queued).
     trbs: [u64; IN_DEPTH_MAX],
-    /// Finished and not yet collected: `(bytes, status)`.
-    done: [Option<(u32, u8)>; IN_DEPTH_MAX],
+    /// Finished and not yet collected: `(bytes, status, completion number)`.
+    done: [Option<(u32, u8, u64)>; IN_DEPTH_MAX],
+    /// Completions so far: buffers are handed out in the order they finished (the ring
+    /// order), not by buffer number, which differs once buffers were queued again.
+    finished: u64,
 }
 
 /// The OUT buffers of an endpoint.
@@ -187,7 +190,8 @@ impl Xhci {
             if let Some(b) = q.trbs[..q.depth].iter().position(|&t| t == trb && t != 0) {
                 q.trbs[b] = 0;
                 let len = if ok { (q.size as u32).saturating_sub(residual) } else { 0 };
-                q.done[b] = Some((len, if ok { 0 } else if code == CC_STALL { 2 } else { 1 }));
+                q.finished += 1;
+                q.done[b] = Some((len, if ok { 0 } else if code == CC_STALL { 2 } else { 1 }, q.finished));
             }
         }
         if let Some(o) = ep.out.as_mut() {
@@ -548,7 +552,7 @@ impl Xhci {
         let size = udesc::pow2_buffer(size.max(ep.mps as usize));
         let Ok(mem) = Dma::alloc((depth + 1) * size / PAGE + 1) else { return ENOMEM };
         let skew = (size - (mem.phys as usize % size)) % size;
-        ep.inq = Some(InQueue { size, depth, bufs: mem.at(skew), trbs: [0; IN_DEPTH_MAX], done: [None; IN_DEPTH_MAX] });
+        ep.inq = Some(InQueue { size, depth, bufs: mem.at(skew), trbs: [0; IN_DEPTH_MAX], done: [None; IN_DEPTH_MAX], finished: 0 });
         self.requeue_in(di, ci, ei);
         0
     }
@@ -603,6 +607,9 @@ impl Xhci {
     }
 
     fn usbdev_poll(&mut self, w: &mut [u8], off: u64, cap: u64, owner: u32) -> Message {
+        // Completions the controller has posted but the interrupt loop has not taken yet (the
+        // client may run before usb-driver on the forwarded interrupt)
+        self.drain_events();
         self.recover_halted();
         let (start, end) = (off as usize, (off as usize).saturating_add(cap as usize).min(w.len()));
         let mut at = start;
@@ -620,8 +627,18 @@ impl Xhci {
                     let addr = ep.addr;
                     let Some(q) = ep.inq.as_mut() else { continue };
                     let mut taken = false;
+                    let mut order: [(u64, usize); IN_DEPTH_MAX] = [(u64::MAX, 0); IN_DEPTH_MAX];
                     for b in 0..q.depth {
-                        let Some((len, status)) = q.done[b] else { continue };
+                        if let Some(d) = q.done[b] {
+                            order[b] = (d.2, b);
+                        }
+                    }
+                    order[..q.depth].sort_unstable();
+                    for &(n, b) in &order[..q.depth] {
+                        if n == u64::MAX {
+                            break;
+                        }
+                        let Some((len, status, _)) = q.done[b] else { continue };
                         let len = (len as usize).min(q.size);
                         if udesc::next_record(at, len) > end {
                             break;
@@ -635,6 +652,13 @@ impl Xhci {
                     }
                     if taken {
                         self.requeue_in(di, ci, ei);
+                    } else if q.trbs[..q.depth].iter().any(|&t| t != 0) {
+                        // Transfers still waiting: ring the endpoint again. Real controllers
+                        // retry a device's NAKs by themselves; QEMU's xHCI retries a bulk
+                        // endpoint only when its doorbell rings (its usb-net never wakes it),
+                        // so without this a frame waits for the next completion elsewhere.
+                        let (slot, dci) = (self.devices[di].slot, self.devices[di].claims[ci].eps[ei].dci);
+                        self.ring_doorbell(slot, dci);
                     }
                 }
             }
