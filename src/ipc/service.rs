@@ -1098,13 +1098,12 @@ fn call_once_with(endpoint: u32, request: Message, timeout_ticks: u64, mode: Cal
     let owner = slot_owner(svc);
     // wave16 GN begin: the USB device protocol takes only the clients the supervisor allowed,
     // and learns which one calls (claims are per client)
+    // (a caller that is no service, a kernel task, has no endpoint to own claims: refused)
     if endpoint == crate::ipc::protocol::ENDPOINT_USB_DEV {
-        if let Some(caller) = my_service {
-            if !usbdev_caller_allowed(&svc.clients.lock(), caller) {
-                return Err(EPERM);
-            }
+        match my_service {
+            Some(caller) if usbdev_caller_allowed(&svc.clients.lock(), caller) => request.args[3] = usbdev_stamp(request.args[3], caller),
+            _ => return Err(EPERM),
         }
-        request.args[3] = usbdev_stamp(request.args[3], my_service.unwrap_or(0));
     }
     // wave16 GN end
     // A server calling its own service would wait for itself

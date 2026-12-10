@@ -79,7 +79,7 @@ struct Nl {
 // in the middle of a dump loses the rest of its answer).
 impl Nl {
     fn image(&self) -> Vec<u8> {
-        crate::sockkept::NlRec { route: self.route, port: self.port.load(Ordering::Relaxed), groups: self.groups.load(Ordering::Relaxed) }.encode()
+        crate::sockkept::NlRec { route: self.route, port: self.port.load(Ordering::Relaxed), groups: self.groups.load(Ordering::Relaxed), ns: self.ns }.encode()
     }
 
     /// Writes the kept record if port or groups changed since the last write.
@@ -98,9 +98,9 @@ impl Nl {
     }
 }
 
-/// `(route, port, groups)` of netlink record bytes `d`.
-fn parse_kept(d: &[u8]) -> Option<(bool, u32, u32)> {
-    crate::sockkept::NlRec::decode(d).map(|r| (r.route, r.port, r.groups))
+/// `(route, port, groups, namespace)` of netlink record bytes `d`.
+fn parse_kept(d: &[u8]) -> Option<(bool, u32, u32, u32)> {
+    crate::sockkept::NlRec::decode(d).map(|r| (r.route, r.port, r.groups, r.ns))
 }
 
 /// Whether record bytes `d` make a netlink socket.
@@ -110,11 +110,11 @@ pub fn kept_ok(d: &[u8]) -> bool {
 
 /// A restarted lx-net takes back the netlink socket in slot `slot` from record `rec`.
 pub fn restore(slot: u32, rec: u32) -> bool {
-    let Some((route, port, groups)) = crate::sockkept::get(rec).as_deref().and_then(parse_kept) else { return false };
+    let Some((route, port, groups, ns)) = crate::sockkept::get(rec).as_deref().and_then(parse_kept) else { return false };
     if !crate::obj::reserve(slot, LX_OBJ_KIND_NETLINK) {
         return false;
     }
-    let nl = Nl { route, port: AtomicU32::new(port), groups: AtomicU32::new(groups), replies: YLock::new(VecDeque::new()), slot, rec, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false), ns: 0 };
+    let nl = Nl { route, port: AtomicU32::new(port), groups: AtomicU32::new(groups), replies: YLock::new(VecDeque::new()), slot, rec, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false), ns };
     nl.persist();
     SOCKS.lock().insert(slot, Arc::new(nl));
     refresh(slot);

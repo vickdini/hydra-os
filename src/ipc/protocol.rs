@@ -411,7 +411,8 @@ pub const MSG_NETS_LIST: u32 = 0x9030;
 /// Bytes per record of [`MSG_NETS_LIST`].
 pub const NETS_LIST_RECORD: usize = 64;
 /// Run DHCP again (deferred reply, a queued call): `[0, lease address]` once it is bound,
-/// or an error.
+/// or an error. wave16 GN: `args[0]` the card's interface index (0: the first card without
+/// an address, else the default route's card).
 pub const MSG_NETS_DHCP: u32 = 0x9031;
 /// Look a name up (DNS A record) `[offset, length]` (the name in the data area) (deferred
 /// reply, a queued call) -> `[0, address]`.
@@ -698,8 +699,11 @@ pub const MSG_USBDEV_REPLY: u32 = 0xB1FF;
 /// CDC-NCM and RNDIS adapters (USB Ethernet, phone tethering) as net-server's `usb0`. It
 /// speaks the network driver protocol of [`ENDPOINT_NET_DEV`] (`MSG_NET_GET_MAC`,
 /// `MSG_NET_GET_STATUS`, `MSG_NET_RECEIVE`, `MSG_NET_TRANSMIT_BATCH`) with frames in its
-/// window; `MSG_NET_GET_STATUS` also says whether an adapter is there (`args[2]` bit 0) and
-/// which protocol it speaks (`args[2] >> 8`: 1 ECM, 2 NCM, 3 RNDIS). It rings its doorbell
+/// window. `MSG_NET_GET_STATUS` `args[2]` (and `MSG_NET_RECEIVE`'s reply `args[2]`) is its
+/// status word: bit 0 an adapter is there, bits 8..15 its protocol (1 ECM, 2 NCM, 3 RNDIS),
+/// bits 16..31 a count of state changes (adapter, link: a batch with another word makes
+/// net-server ask for the status), bits 32..63 the adapter's generation (another adapter, or
+/// the same after usb-driver restarted; the same after a restart of usbnet-driver). It rings its doorbell
 /// (`SYS_SVC_SIGNAL`) when frames arrived or the adapter came, went or changed its link;
 /// the kernel hook passes that on to net-server as [`NOTIFY_NIC2`].
 pub const ENDPOINT_USB_NET: u32 = 0x38;

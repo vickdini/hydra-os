@@ -84,11 +84,21 @@ pub fn unwrap(d: &[u8]) -> Vec<(usize, usize)> {
     v
 }
 
-/// One block carrying `frame` (one datagram), its datagram placed as the device wants it
-/// (`wNdpOutDivisor`, `wNdpOutPayloadRemainder`); appended to `out`.
-pub fn wrap(frame: &[u8], seq: u16, p: &Params, out: &mut Vec<u8>) {
+/// The pointer table's alignment the device asks for (`wNdpOutAlignment`): a power of two
+/// from 4 to 512; anything else counts as 4.
+pub fn ndp_align(p: &Params) -> usize {
+    let a = p.out_align as usize;
+    if a.is_power_of_two() && (4..=512).contains(&a) { a } else { 4 }
+}
+
+/// One block carrying `frame` (one datagram), its pointer table aligned as the device wants
+/// (`wNdpOutAlignment`) and its datagram placed as it wants (`wNdpOutDivisor`,
+/// `wNdpOutPayloadRemainder`); appended to `out`. `false` (nothing appended): the block would
+/// be larger than the device takes (`dwNtbOutMaxSize`, when it gives one of at least 2048).
+pub fn wrap(frame: &[u8], seq: u16, p: &Params, out: &mut Vec<u8>) -> bool {
     let base = out.len();
-    let ndp = NTH16_LEN; // (4-aligned)
+    let align = ndp_align(p);
+    let ndp = NTH16_LEN.div_ceil(align) * align;
     let ndp_len = 16; // header + one entry + the terminating zero entry
     let div = (p.out_divisor as usize).clamp(1, 512);
     let rem = (p.out_remainder as usize) % div;
@@ -97,6 +107,10 @@ pub fn wrap(frame: &[u8], seq: u16, p: &Params, out: &mut Vec<u8>) {
         data += 1;
     }
     let total = data + frame.len();
+    let max = if p.out_max >= 2048 { (p.out_max as usize).min(u16::MAX as usize) } else { u16::MAX as usize };
+    if total > max {
+        return false;
+    }
     out.resize(base + total, 0);
     let b = &mut out[base..];
     b[0..4].copy_from_slice(&NTH16_SIG.to_le_bytes());
@@ -109,5 +123,6 @@ pub fn wrap(frame: &[u8], seq: u16, p: &Params, out: &mut Vec<u8>) {
     b[ndp + 8..ndp + 10].copy_from_slice(&(data as u16).to_le_bytes());
     b[ndp + 10..ndp + 12].copy_from_slice(&(frame.len() as u16).to_le_bytes());
     b[data..data + frame.len()].copy_from_slice(frame);
+    true
 }
 // wave16 GN end

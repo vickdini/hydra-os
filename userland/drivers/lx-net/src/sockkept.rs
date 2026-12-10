@@ -307,6 +307,9 @@ pub struct NlRec {
     pub route: bool,
     pub port: u32,
     pub groups: u32,
+    /// wave16 GN: the network namespace it was made in (records written before have none:
+    /// namespace 0).
+    pub ns: u32,
 }
 
 impl NlRec {
@@ -315,6 +318,7 @@ impl NlRec {
         let mut b = alloc::vec![KIND_NETLINK, self.route as u8];
         b.extend_from_slice(&self.port.to_le_bytes());
         b.extend_from_slice(&self.groups.to_le_bytes());
+        b.extend_from_slice(&self.ns.to_le_bytes()); // wave16 GN
         b
     }
 
@@ -324,6 +328,9 @@ impl NlRec {
         if r.u8()? != KIND_NETLINK {
             return None;
         }
-        Some(Self { route: r.u8()? != 0, port: r.u32()?, groups: r.u32()? })
+        let (route, port, groups) = (r.u8()? != 0, r.u32()?, r.u32()?);
+        // wave16 GN: the namespace, if the record has one (an older record ends here)
+        let ns = if r.rest().is_empty() { 0 } else { r.u32()? };
+        Some(Self { route, port, groups, ns })
     }
 }

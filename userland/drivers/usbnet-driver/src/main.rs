@@ -31,6 +31,7 @@ mod rndis;
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use hydra_rt::protocol::*;
 use hydra_rt::{println, sys, Message, WINDOW_SIZE};
@@ -41,7 +42,6 @@ hydra_rt::entry!(main);
 
 const EIO: i64 = -5;
 const ENODEV: i64 = -19;
-const EINVAL: i64 = -22;
 const ENOSYS: i64 = -38;
 
 /// Received frames kept for net-server (beyond: dropped and counted).
@@ -56,6 +56,11 @@ const IN_BIG: u32 = 16384;
 const MAX_FRAME: usize = 1514;
 /// Ticks between looks for new devices while there is no adapter.
 const IDLE_SCAN_TICKS: u64 = 20;
+/// Set-up attempts of one device before it is left alone (a transient failure, such as a
+/// phone still switching to tethering, gets another chance).
+const SETUP_TRIES: u8 = 3;
+/// Ticks before a failed set-up is tried again (times the attempts so far).
+const RETRY_TICKS: u64 = 100;
 
 /// The adapter in use.
 struct Adapter {
@@ -78,6 +83,15 @@ struct St {
     ad: Option<Adapter>,
     /// Devices looked at that are no network adapter (not looked at again).
     ignored: Vec<u32>,
+    /// Devices whose set-up failed: handle, attempts so far, and the tick from which it is
+    /// tried again (up to [`SETUP_TRIES`] attempts, [`RETRY_TICKS`] times the attempts apart).
+    failed: Vec<(u32, u8, u64)>,
+    /// A call to usb-driver went unanswered: it may still be working in the shared window,
+    /// which is not touched again until a later call was answered ([`St::settle`]).
+    stale: Cell<bool>,
+    /// State changes (the adapter, its link) told to net-server: `MSG_NET_GET_STATUS` and
+    /// `MSG_NET_RECEIVE` carry them in their status word.
+    changes: u16,
     rx: VecDeque<Vec<u8>>,
     tx: VecDeque<Vec<u8>>,
     prefer: Option<Kind>,
@@ -97,8 +111,45 @@ fn reply(a: [u64; 4]) -> Message {
 }
 
 impl St {
+    /// usb-driver's window (once no call that timed out may still be using it).
     fn usb(&self) -> &'static mut [u8] {
+        self.settle();
         unsafe { core::slice::from_raw_parts_mut(self.usb, WINDOW_SIZE) }
+    }
+
+    /// After a call that timed out: usb-driver serves one request at a time, so once a
+    /// later call is answered the timed-out one is over (an empty `MSG_USBDEV_LIST`, which
+    /// writes nothing, is that call).
+    fn settle(&self) {
+        for _ in 0..10 {
+            if !self.stale.get() {
+                return;
+            }
+            if sys::svc_call(ENDPOINT_USB_DEV, Message::new(MSG_USBDEV_LIST as u64, [0, 0, 0, 0]), 300).is_ok() {
+                self.stale.set(false);
+            }
+        }
+    }
+
+    /// The status word net-server reads (see `MSG_NET_GET_STATUS`): bit 0 an adapter is
+    /// there, bits 8..15 its protocol, bits 16..31 the state changes, bits 32..63 the
+    /// adapter's generation (from usb-driver's epoch and the device's handle: the same after
+    /// a restart of this driver, another for another device or after usb-driver restarted).
+    fn status_word(&self) -> u64 {
+        let base = (self.changes as u64) << 16;
+        match self.ad.as_ref() {
+            Some(a) => {
+                let gen = ((self.epoch as u32) ^ (self.epoch >> 32) as u32 ^ a.handle.wrapping_mul(0x9E37_79B9)) | 1;
+                base | 1 | (a.f.kind as u64) << 8 | (gen as u64) << 32
+            }
+            None => base,
+        }
+    }
+
+    /// Something net-server must look at changed (the adapter or its link).
+    fn changed(&mut self) {
+        self.changes = self.changes.wrapping_add(1);
+        self.tell = true;
     }
 
     fn win(&self) -> &'static mut [u8] {
@@ -107,11 +158,19 @@ impl St {
 
     /// A call to usb-driver: the reply's words, or a negative errno.
     fn call(&self, label: u32, args: [u64; 4]) -> Result<[u64; 4], i64> {
+        self.settle();
+        if self.stale.get() {
+            return Err(EIO);
+        }
         match sys::svc_call(ENDPOINT_USB_DEV, Message::new(label as u64, args), 300) {
             Ok(r) if r.label == MSG_USBDEV_REPLY as u64 && (r.args[0] as i64) >= 0 => Ok(r.args),
             Ok(r) if r.label == MSG_USBDEV_REPLY as u64 => Err(r.args[0] as i64),
             Ok(_) => Err(EIO),
-            Err(e) => Err(e),
+            Err(e) => {
+                // (not answered: usb-driver may have taken it and still use the window)
+                self.stale.set(true);
+                Err(e)
+            }
         }
     }
 
@@ -130,10 +189,16 @@ impl St {
     /// Takes the hot-plug events since the last look: an adapter that went is dropped; new
     /// devices are looked at.
     fn scan(&mut self) {
-        let mut added = false;
+        // (devices are looked at again when one was added, the adapter went (another may be
+        // there), events were lost, or a set-up may be tried again)
+        let now = sys::uptime_ticks();
+        let mut added = self.failed.iter().any(|x| x.1 < SETUP_TRIES && now >= x.2);
         loop {
             let Ok(r) = self.call(MSG_USBDEV_EVENTS, [self.seq as u64, 0, 64, 0]) else { return };
             let (n, last, epoch) = (r[0] as usize, r[1] as u32, r[2]);
+            if r[3] != 0 {
+                added = true; // events lost: what is there is looked at
+            }
             if epoch != self.epoch {
                 // usb-driver restarted: its handles and numbers start anew
                 if self.epoch != 0 {
@@ -142,6 +207,7 @@ impl St {
                 self.epoch = epoch;
                 self.drop_adapter("the USB driver restarted");
                 self.ignored.clear();
+                self.failed.clear();
                 self.seq = 0;
                 added = true;
                 if n == 0 {
@@ -157,7 +223,14 @@ impl St {
                 let h = u32::from_le_bytes([e[8], e[9], e[10], e[11]]);
                 match kind {
                     USBDEV_EV_ADD => added = true,
-                    USBDEV_EV_REMOVE if self.ad.as_ref().is_some_and(|a| a.handle == h) => self.drop_adapter("unplugged"),
+                    USBDEV_EV_REMOVE if self.ad.as_ref().is_some_and(|a| a.handle == h) => {
+                        self.drop_adapter("unplugged");
+                        added = true; // another adapter may be there
+                    }
+                    USBDEV_EV_REMOVE => {
+                        self.ignored.retain(|&x| x != h);
+                        self.failed.retain(|x| x.0 != h);
+                    }
                     _ => {}
                 }
             }
@@ -177,7 +250,7 @@ impl St {
             println!("[usbnet] usb0 ({} adapter {:02x?}) gone: {}", a.f.kind.name(), a.mac, why);
             self.rx.clear();
             self.tx.clear();
-            self.tell = true;
+            self.changed();
         }
     }
 
@@ -190,7 +263,9 @@ impl St {
             let rec = &self.usb()[i * USBDEV_RECORD..(i + 1) * USBDEV_RECORD];
             let h = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
             let flags = rec[15];
-            if h != 0 && flags & (USBDEV_F_INTERNAL | USBDEV_F_CLAIMED) == 0 && !self.ignored.contains(&h) {
+            let now = sys::uptime_ticks();
+            let given_up = self.failed.iter().any(|&(x, n, at)| x == h && (n >= SETUP_TRIES || now < at));
+            if h != 0 && flags & (USBDEV_F_INTERNAL | USBDEV_F_CLAIMED) == 0 && !self.ignored.contains(&h) && !given_up {
                 free.push((h, u16::from_le_bytes([rec[4], rec[5]]), u16::from_le_bytes([rec[6], rec[7]]), rec[14]));
             }
         }
@@ -215,13 +290,33 @@ impl St {
                             if a.link { "up" } else { "down" }
                         );
                         self.ad = Some(a);
-                        self.tell = true;
+                        self.failed.retain(|x| x.0 != h);
+                        self.changed();
                     }
                     Err(e) => {
-                        println!("[usbnet] {:04x}:{:04x}: {} set-up failed: {}", v, p, f.kind.name(), e);
                         let _ = self.call(MSG_USBDEV_RELEASE, [h as u64, f.comm_iface as u64, 0, 0]);
                         let _ = self.call(MSG_USBDEV_RELEASE, [h as u64, f.data_iface as u64, 0, 0]);
-                        self.ignored.push(h);
+                        let now = sys::uptime_ticks();
+                        let tries = match self.failed.iter_mut().find(|x| x.0 == h) {
+                            Some(x) => {
+                                x.1 = x.1.saturating_add(1);
+                                x.2 = now + RETRY_TICKS * x.1 as u64;
+                                x.1
+                            }
+                            None => {
+                                self.failed.push((h, 1, now + RETRY_TICKS));
+                                1
+                            }
+                        };
+                        println!(
+                            "[usbnet] {:04x}:{:04x}: {} set-up failed: {} (attempt {} of {})",
+                            v,
+                            p,
+                            f.kind.name(),
+                            e,
+                            tries,
+                            SETUP_TRIES
+                        );
                     }
                 },
                 None => self.ignored.push(h),
@@ -348,7 +443,7 @@ impl St {
         if a.link != link {
             a.link = link;
             println!("[usbnet] usb0: link {}", if link { "up" } else { "down" });
-            self.tell = true;
+            self.changed();
         }
     }
 
@@ -410,6 +505,7 @@ impl St {
                         if a.link != link {
                             a.link = link;
                             println!("[usbnet] usb0: link {}", if link { "up" } else { "down" });
+                            self.changes = self.changes.wrapping_add(1);
                             self.tell = true;
                         }
                     }
@@ -460,7 +556,10 @@ impl St {
             Kind::Rndis => rndis::wrap(frame, &mut t),
             Kind::Ncm => {
                 let p = a.ncm.unwrap_or(ncm::Params { in_max: 2048, out_max: 2048, out_divisor: 4, out_remainder: 0, out_align: 4, out_max_datagrams: 1 });
-                ncm::wrap(frame, a.tx_seq, &p, &mut t);
+                if !ncm::wrap(frame, a.tx_seq, &p, &mut t) {
+                    self.tx_dropped += 1; // larger than the device takes
+                    return;
+                }
                 a.tx_seq = a.tx_seq.wrapping_add(1);
             }
         }
@@ -518,8 +617,8 @@ impl St {
                 reply([0, u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]) as u64, u16::from_le_bytes([mac[4], mac[5]]) as u64, 0])
             }
             MSG_NET_GET_STATUS => {
-                let (present, link, kind) = self.ad.as_ref().map_or((false, false, 0), |a| (true, a.link, a.f.kind as u64));
-                reply([0, (present && link) as u64, present as u64 | kind << 8, self.rx_dropped | self.tx_dropped << 32])
+                let link = self.ad.as_ref().is_some_and(|a| a.link);
+                reply([0, link as u64, self.status_word(), self.rx_dropped | self.tx_dropped << 32])
             }
             MSG_NET_RECEIVE => {
                 if self.rx.is_empty() {
@@ -537,27 +636,33 @@ impl St {
                     n += 1;
                     self.rx.pop_front();
                 }
-                reply([0, n, 0, 0])
+                reply([0, n, self.status_word(), 0])
             }
             MSG_NET_TRANSMIT_BATCH => {
                 if self.ad.is_none() {
                     return reply([ENODEV as u64, 0, 0, 0]);
                 }
+                // A frame of a bad length is skipped (counted as dropped), the others go; the
+                // batch ends where a length runs past the window
                 let count = m.args[0] as usize;
                 let w = self.win();
                 let (mut at, mut sent) = (0usize, 0u64);
                 for _ in 0..count {
                     if at + 2 > WINDOW_SIZE {
-                        return reply([EINVAL as u64, sent, 0, 0]);
+                        break;
                     }
                     let len = u16::from_le_bytes([w[at], w[at + 1]]) as usize;
-                    if len < 14 || len > MAX_FRAME + 4 || at + 2 + len > WINDOW_SIZE {
-                        return reply([EINVAL as u64, sent, 0, 0]);
+                    if at + 2 + len > WINDOW_SIZE {
+                        break;
                     }
-                    let frame = w[at + 2..at + 2 + len].to_vec();
-                    self.queue_frame(&frame);
+                    if (14..=MAX_FRAME + 4).contains(&len) {
+                        let frame = w[at + 2..at + 2 + len].to_vec();
+                        self.queue_frame(&frame);
+                        sent += 1;
+                    } else {
+                        self.tx_dropped += 1;
+                    }
                     at += 2 + len;
-                    sent += 1;
                 }
                 self.flush();
                 reply([0, sent, 0, 0])
@@ -595,6 +700,9 @@ fn main(args: &[&str]) {
         seq: 0,
         ad: None,
         ignored: Vec::new(),
+        failed: Vec::new(),
+        stale: Cell::new(false),
+        changes: 0,
         rx: VecDeque::new(),
         tx: VecDeque::new(),
         prefer,

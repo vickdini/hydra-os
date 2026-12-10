@@ -210,4 +210,12 @@ pub fn hex_bytes(s: &str) -> Vec<u8> {
     let d = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
     s.as_bytes().chunks_exact(2).map(|p| d(p[0]) << 4 | d(p[1])).collect()
 }
+
+/// `(off, off + len)`, if that fits in a window of `size` bytes (a client's offset is not
+/// trusted to be small: no overflow, no wrap).
+pub fn span(off: u64, len: usize, size: usize) -> Option<(usize, usize)> {
+    let off = usize::try_from(off).ok()?;
+    let end = off.checked_add(len)?;
+    (end <= size).then_some((off, end))
+}
 // wave16 GN end

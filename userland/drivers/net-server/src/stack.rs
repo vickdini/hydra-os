@@ -418,7 +418,8 @@ fn send_ip(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8]) {
         return;
     }
     // wave16 GN: through the card the route picks
-    let c = crate::iface::route(dst);
+    // (a source address of one card keeps the packet on that card: `route::route_from`)
+    let c = crate::iface::route_from(src, dst);
     let _ = crate::iface::iface(c).lock().send_ipv4(dst, proto, payload);
 }
 
@@ -920,7 +921,7 @@ fn handle_frame(c: usize, raw: &[u8]) {
     match frame.ethertype {
         EtherType::Arp => {
             if let Some(arp) = ArpPacket::parse(frame.payload) {
-                ARP_TABLE.lock().insert(arp.sender_ip, arp.sender_mac);
+                ARP_TABLE.lock().insert_on(c, arp.sender_ip, arp.sender_mac);
                 if arp.opcode == 1 && arp.target_ip == my_ip && my_ip != [0, 0, 0, 0] {
                     let mut reply = [0u8; 28];
                     let mac = nic::mac_address(c);

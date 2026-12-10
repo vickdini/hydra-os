@@ -177,7 +177,7 @@ impl Interface {
         };
 
         // 1. Check ARP cache table
-        if let Some(mac) = ARP_TABLE.lock().lookup(next_hop_ip) {
+        if let Some(mac) = ARP_TABLE.lock().lookup_on(self.card, next_hop_ip) {
             return Ok(mac);
         }
 
@@ -208,7 +208,7 @@ impl Interface {
                     if frame.ethertype == EtherType::Arp {
                         if let Some(arp) = ArpPacket::parse(frame.payload) {
                             if arp.opcode == 2 && arp.sender_ip == next_hop_ip {
-                                ARP_TABLE.lock().insert(arp.sender_ip, arp.sender_mac);
+                                ARP_TABLE.lock().insert_on(self.card, arp.sender_ip, arp.sender_mac);
                                 return Ok(arp.sender_mac);
                             }
                         }
@@ -285,6 +285,11 @@ pub fn views() -> [crate::route::CardView; nic::CARDS] {
 /// The card a packet to `dst` leaves by (namespace 0): `eth0` when no card has an address.
 pub fn route(dst: [u8; 4]) -> usize {
     crate::route::route(&views(), dst).unwrap_or(nic::ETH0)
+}
+
+/// The card a packet from `src` to `dst` leaves by (namespace 0; see `route::route_from`).
+pub fn route_from(src: [u8; 4], dst: [u8; 4]) -> usize {
+    crate::route::route_from(&views(), src, dst).unwrap_or(nic::ETH0)
 }
 
 /// The card the default route goes through, if any card has an address.

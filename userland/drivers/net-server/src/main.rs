@@ -67,6 +67,9 @@ const TIMER_TICKS: u64 = 5;
 /// Ticks between link checks and polls of an idle card (also the fallback when its
 /// interrupt does not work).
 const IDLE_TICKS: u64 = 50;
+/// wave16 GN: ticks between status requests to `usb0`'s driver while it has an adapter
+/// (its doorbell and each received batch tell changes at once; this is the safety net).
+const USB_CHECK_TICKS: u64 = 500;
 /// Ticks between DHCP attempts while the interface has no address.
 const DHCP_RETRY_TICKS: u64 = 3000;
 
@@ -125,8 +128,12 @@ struct State {
     link: bool,
     /// Next poll of the card without an interrupt.
     next_poll: u64,
-    /// wave16 GN: next check of the cards that come and go.
+    /// wave16 GN: next look at the cards that come and go (DHCP retries, the default
+    /// route), and next status request to `usb0`'s driver while it has an adapter (without
+    /// one it is asked only when its doorbell rings: `usb_check`).
+    next_cards: u64,
     next_link_usb: u64,
+    usb_check: bool,
     /// wave16 GN: `IFACE_SEQ` at the last doorbell, the default route's card last logged.
     seq_rung: u64,
     default: Option<usize>,
@@ -468,7 +475,13 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
         // wave8 GX2 end
         MSG_NETS_LIST => result(list(st, a[0], a[1], a[2])),
         MSG_NETS_DHCP => {
-            let c = primary(); // wave16 GN
+            // wave16 GN: the card asked for (`a[0]`: its interface index), else the first card
+            // without an address, else the default route's
+            let c = match nic::card_of_index(a[0] as u32) {
+                Some(c) => c,
+                None if a[0] != 0 => return Some(result(ENODEV)),
+                None => crate::route::dhcp_card(&iface::views(), primary()),
+            };
             if !nic::is_present(c) {
                 return Some(result(ENODEV));
             }
@@ -483,11 +496,12 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
             if !stack::is_up() {
                 return Some(result(ENETUNREACH));
             }
-            // wave16 GN: the default route's card's server (else eth0's)
-            let dns = match iface(primary()).lock().dns_server() {
-                [0, 0, 0, 0] => GLOBAL_INTERFACE.lock().dns_server(),
-                d => d,
-            };
+            // wave16 GN: the default route's card's server (else eth0's). Each value is read
+            // in a statement of its own: a lock guard in a `match` head lives through the
+            // arms, and with one card `iface(primary())` is `GLOBAL_INTERFACE` itself
+            let first = iface(primary()).lock().dns_server();
+            let wired = GLOBAL_INTERFACE.lock().dns_server();
+            let dns = crate::route::dns_choice(first, wired);
             st.next_tx = st.next_tx.wrapping_add(0x3D11);
             let lookup = match Lookup::new(name, st.next_tx, dns, sys::uptime_ticks()) {
                 Ok(l) => l,
@@ -949,9 +963,17 @@ fn background(st: &mut State, poll_nic: [bool; CARDS]) {
         }
     }
     // wave16 GN: the adapters that come and go
-    if now >= st.next_link_usb {
-        st.next_link_usb = now + IDLE_TICKS;
-        cards_check(st, now);
+    // (asked only when its doorbell rang without an adapter, a batch said its state changed,
+    // or now and then while it has one: a system with only eth0 never waits on usbnet)
+    let ask = core::mem::take(&mut st.usb_check)
+        || nic::recheck_wanted(USB0)
+        || (now >= st.next_link_usb && (nic::is_present(USB0) || nic::failing(USB0)));
+    if ask || now >= st.next_cards {
+        st.next_cards = now + IDLE_TICKS;
+        if ask {
+            st.next_link_usb = now + if nic::failing(USB0) { IDLE_TICKS } else { USB_CHECK_TICKS };
+        }
+        cards_check(st, now, ask);
     }
     // DNS answers
     let mut i = 0;
@@ -999,9 +1021,9 @@ fn background(st: &mut State, poll_nic: [bool; CARDS]) {
 /// Checks the cards whose adapter may come and go (`usb0`): a new adapter gets its MAC
 /// and DHCP; a gone one loses its address. Then the default route's card, logged when it
 /// moved.
-fn cards_check(st: &mut State, now: u64) {
+fn cards_check(st: &mut State, now: u64, ask: bool) {
     for c in (ETH0 + 1)..CARDS {
-        match nic::refresh(c) {
+        match if ask { nic::refresh(c) } else { nic::Change::Nothing } {
             nic::Change::Came => {
                 let m = nic::mac_address(c);
                 iface(c).lock().set_mac(m);
@@ -1017,6 +1039,7 @@ fn cards_check(st: &mut State, now: u64) {
             nic::Change::Went => {
                 println!("[net-server] {}: adapter gone", nic::NAMES[c]);
                 iface(c).lock().clear();
+                crate::net::arp::ARP_TABLE.lock().forget_card(c);
                 *DHCP[c].lock() = DhcpClient::new();
                 *DHCP_SERVER[c].lock() = [0; 4];
                 IFACE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -1051,7 +1074,7 @@ fn wait_ticks(st: &State) -> u64 {
     if stack::timers_armed() || dhcp_busy() || !st.lookups.is_empty() {
         return TIMER_TICKS;
     }
-    if nic::any_present() || nic::attached(USB0) {
+    if nic::any_present() || nic::failing(USB0) {
         return IDLE_TICKS;
     }
     0
@@ -1096,7 +1119,9 @@ fn main(args: &[&str]) {
         next_poll: 0,
         seq_rung: 0,
         default: None,
+        next_cards: 0,
         next_link_usb: 0,
+        usb_check: false,
     };
     // The status area of a previous instance (the window outlives it) is cleared first
     st.window()[NETS_STATUS_OFF..].fill(0);
@@ -1107,7 +1132,7 @@ fn main(args: &[&str]) {
         st.next_dhcp[ETH0] = sys::uptime_ticks() + DHCP_RETRY_TICKS;
         dhcp_start(ETH0);
     }
-    cards_check(&mut st, sys::uptime_ticks()); // wave16 GN: usb0's adapter, if there
+    cards_check(&mut st, sys::uptime_ticks(), true); // wave16 GN: usb0's adapter, if there
     st.seq_rung = IFACE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
     publish(&mut st);
     // Last: clients trust the area from now on
@@ -1139,7 +1164,7 @@ fn main(args: &[&str]) {
                     st.next_poll = now + IDLE_TICKS;
                 }
                 if m.args[0] & NOTIFY_NIC2 != 0 && !nic::is_present(USB0) {
-                    st.next_link_usb = 0; // an adapter came: check now
+                    st.usb_check = true; // an adapter came: ask now
                 }
                 let mut p = [due; CARDS];
                 p[ETH0] |= m.args[0] & NOTIFY_IRQ != 0;

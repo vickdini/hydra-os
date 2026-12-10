@@ -588,3 +588,76 @@ fn routes_by_subnet_then_default() {
     assert_eq!(route::route(&[eth, usb_same], [10, 0, 2, 3]), Some(0));
     assert_eq!(route::route(&[route::CardView::default(); 2], [1, 1, 1, 1]), None);
 }
+
+// ---------------------------------------------------------------------------------------
+// Review round 1 (wave 16): source routing, DNS and DHCP choice, NCM alignment and size,
+// window spans
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_cards_own_source_keeps_the_packet_on_that_card() {
+    let eth = card(true, [10, 0, 2, 15], [10, 0, 2, 2]);
+    let usb = card(true, [10, 0, 3, 15], [10, 0, 3, 2]);
+    let off_link = [93, 184, 216, 34];
+    // By destination: the default card (eth0)
+    assert_eq!(route::route(&[eth, usb], off_link), Some(0));
+    // A reply from usb0's address goes out usb0, eth0's out eth0
+    assert_eq!(route::route_from(&[eth, usb], [10, 0, 3, 15], off_link), Some(1));
+    assert_eq!(route::route_from(&[eth, usb], [10, 0, 2, 15], off_link), Some(0));
+    // No source, or one that is no card's: by destination
+    assert_eq!(route::route_from(&[eth, usb], [0; 4], off_link), Some(0));
+    assert_eq!(route::route_from(&[eth, usb], [127, 0, 0, 1], [10, 0, 3, 9]), Some(1));
+    // A card that went (no address) does not keep it
+    let gone = route::CardView { present: false, ..usb };
+    assert_eq!(route::route_from(&[eth, gone], [10, 0, 3, 15], off_link), Some(0));
+}
+
+#[test]
+fn dns_and_dhcp_choices() {
+    assert_eq!(route::dns_choice([10, 0, 3, 3], [10, 0, 2, 3]), [10, 0, 3, 3]);
+    assert_eq!(route::dns_choice([0; 4], [10, 0, 2, 3]), [10, 0, 2, 3]);
+    let eth = card(true, [10, 0, 2, 15], [10, 0, 2, 2]);
+    let usb_new = card(true, [0; 4], [0; 4]);
+    let none = route::CardView::default();
+    // The card without an address first, else the default route's card
+    assert_eq!(route::dhcp_card(&[eth, usb_new], 0), 1);
+    assert_eq!(route::dhcp_card(&[eth, none], 0), 0);
+    assert_eq!(route::dhcp_card(&[card(true, [0; 4], [0; 4]), usb_new], 1), 0);
+}
+
+#[test]
+fn ncm_blocks_honour_alignment_and_size() {
+    let f = vec![0x5A; 1514];
+    for align in [4u16, 8, 16, 64, 0, 3, 1024] {
+        let p = ncm::Params { out_align: align, ..params(4, 0) };
+        let mut b = Vec::new();
+        assert!(ncm::wrap(&f, 1, &p, &mut b));
+        let ndp = u16::from_le_bytes([b[10], b[11]]) as usize;
+        assert_eq!(ndp % ncm::ndp_align(&p), 0, "align {}", align);
+        assert!(ndp >= ncm::NTH16_LEN);
+        let got = ncm::unwrap(&b);
+        assert_eq!(got.len(), 1);
+        assert_eq!(&b[got[0].0..got[0].0 + got[0].1], &f[..]);
+    }
+    assert_eq!(ncm::ndp_align(&ncm::Params { out_align: 3, ..params(4, 0) }), 4);
+    // A block larger than the device's dwNtbOutMaxSize is not made
+    let small = ncm::Params { out_max: 2048, ..params(4, 0) };
+    let mut b = vec![1, 2];
+    assert!(ncm::wrap(&f, 1, &small, &mut b));
+    let before = b.len();
+    assert!(!ncm::wrap(&vec![0; 2040], 1, &small, &mut b));
+    assert_eq!(b.len(), before, "nothing appended");
+    // A tiny (bogus) maximum is ignored
+    assert!(ncm::wrap(&f, 1, &ncm::Params { out_max: 100, ..params(4, 0) }, &mut Vec::new()));
+}
+
+#[test]
+fn window_spans_never_wrap() {
+    assert_eq!(udesc::span(0, 16, 64), Some((0, 16)));
+    assert_eq!(udesc::span(48, 16, 64), Some((48, 64)));
+    assert_eq!(udesc::span(49, 16, 64), None);
+    assert_eq!(udesc::span(u64::MAX, 16, 64), None);
+    assert_eq!(udesc::span(u64::MAX - 8, 16, 64), None);
+    assert_eq!(udesc::span(8, usize::MAX, 64), None);
+    assert_eq!(udesc::span(64, 0, 64), Some((64, 64)));
+}

@@ -334,7 +334,15 @@ timer while it has an adapter.
 - DMA goes only through usb-driver's existing buffers (its IOMMU domain under `--iommu`).
   IN and OUT buffers are power-of-two sized and aligned, so no TRB crosses 64 KiB.
 - A stalled endpoint is recovered by usb-driver (Reset Endpoint, Set TR Dequeue,
-  `CLEAR_FEATURE(ENDPOINT_HALT)`), and the queue is restarted.
+  `CLEAR_FEATURE(ENDPOINT_HALT)`), and the queue is restarted: one endpoint per poll, with
+  short deadlines, since usb-driver serves keyboard input and disks in the same thread.
+  Plugged and unplugged devices are handled for `MSG_USBDEV_EVENTS` (and for input
+  requests), not for every request.
+- The kernel cannot take DMA memory back, so the rings and buffers of a released claim (a
+  release, a failed claim, an unplugged device) go to a pool that later claims take from:
+  replugging an adapter does not use up DMA memory.
+- A client whose call timed out does not touch the shared window again until a later call
+  was answered (usb-driver serves one request at a time, so the old one is over then).
 
 **Realtek CD-ROM eject.** A Realtek Wi-Fi stick that first shows up as a "driver CD"
 (0bda:1a2b RTL8821CU/RTL8811CU, 0bda:a192 RTL8192FU) gets usb_modeswitch's `StandardEject`.
@@ -349,13 +357,21 @@ this.
   `ENDPOINT_USB_NET`); `wlan0` goes in the same table (`nic.rs`: `ENDPOINTS`, `INDEX`,
   `NAMES`). Each card has its own driver window, MAC, counters, interface (`iface.rs`) and
   DHCP client.
-- **usb0 comes and goes.** net-server checks it every 0.5 s and when the driver's doorbell
-  rings. A new adapter gets its MAC and DHCP; a gone one loses its address and routes.
+- **usb0 comes and goes.** net-server asks usbnet-driver for its status when its doorbell
+  rings without an adapter, when a received batch carries another status word (state
+  changes, adapter generation), and every 5 s while there is an adapter; a system with only
+  `eth0` never waits on usbnet-driver. Three unanswered status requests in a row count as
+  "adapter gone" (one or two keep the lease). A new adapter gets its MAC and DHCP; a gone
+  one loses its address, routes and ARP entries (the ARP cache is per card: two LANs may
+  use the same addresses). An adapter replaced between two checks (another generation)
+  goes and comes again.
 - **Default route** (`route.rs`, host-tested): the first card in priority order (wired,
   USB, later Wi-Fi) that has an address, carrier and a gateway, then one with an address
   and carrier, then one with an address. A destination in a card's own subnet leaves by
-  that card. The status page (and so `/proc/net/*`, the kernel's interface view) shows
-  the default route's card.
+  that card; a packet whose source address is one card's (a bound socket, a reply) leaves
+  by that card. The status page (and so `/proc/net/*`, the kernel's interface view) shows
+  the default route's card. `MSG_NETS_DHCP` takes a card (`args[0]`, 0: the first card
+  without an address).
 - **rtnetlink.** When interfaces change, net-server rings its doorbell with bit 2. lx-net
   then compares links, addresses and routes, and sends `RTM_NEWLINK`/`DELLINK`,
   `NEWADDR`/`DELADDR` and `NEWROUTE`/`DELROUTE` to namespace-0 routing sockets that joined
@@ -380,6 +396,9 @@ this.
   whether an adapter is there and which protocol it speaks.
 - **Hostile devices.** RNDIS data offsets and NCM tables are bounds-checked: at most 32
   NDPs and no datagram outside the block. Random and mutated input is in
-  `tests/host-w16-n`.
+  `tests/host-w16-n`. Outgoing NCM blocks honour the device's `wNdpOutAlignment` and
+  `dwNtbOutMaxSize`.
+- **Retries.** A device whose set-up failed is tried again (3 attempts, 1 s and 2 s
+  apart); after an unplug, or when events were lost, the devices are looked at again.
 
 The proof step's `gw.rs` (section 7) is gone from usb-driver; its pure part `ecm.rs` and its tests stay in `tests/host-w15-w`.

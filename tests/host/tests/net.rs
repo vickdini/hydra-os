@@ -153,6 +153,20 @@ fn arp_cache_insert_lookup_update() {
     assert_eq!(cache.lookup(IP_A), Some(MAC_B), "existing entry is updated in place");
 }
 
+// wave16 GN: two LANs behind two cards may use the same addresses (both gateways 192.168.1.1)
+#[test]
+fn arp_cache_is_per_card() {
+    let mut cache = ArpCache::new();
+    cache.insert_on(0, IP_A, MAC_A);
+    cache.insert_on(1, IP_A, MAC_B);
+    assert_eq!(cache.lookup_on(0, IP_A), Some(MAC_A));
+    assert_eq!(cache.lookup_on(1, IP_A), Some(MAC_B));
+    assert_eq!(cache.lookup(IP_A), Some(MAC_A), "the old calls are card 0's");
+    cache.forget_card(1);
+    assert_eq!(cache.lookup_on(1, IP_A), None);
+    assert_eq!(cache.lookup_on(0, IP_A), Some(MAC_A));
+}
+
 #[test]
 fn arp_cache_full_overwrites_first_slot() {
     let mut cache = ArpCache::new();

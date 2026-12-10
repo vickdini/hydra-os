@@ -175,6 +175,8 @@ const ARP_CACHE_CAPACITY: usize = 16;
 /// Internal cache slot associating an IPv4 address with a resolved 48-bit MAC address.
 #[derive(Clone, Copy)]
 struct ArpEntry {
+    /// wave16 GN: the card it was learnt on (two LANs may use the same addresses).
+    card: u8,
     /// Resolved 4-byte IPv4 address.
     ip: [u8; 4],
     /// Associated 6-byte Ethernet MAC address.
@@ -209,10 +211,16 @@ impl ArpCache {
     /// - `ip`: 4-byte IPv4 address.
     /// - `mac`: Associated 6-byte hardware MAC address.
     pub fn insert(&mut self, ip: [u8; 4], mac: [u8; 6]) {
+        self.insert_on(0, ip, mac);
+    }
+
+    /// wave16 GN: [`ArpCache::insert`] for the card numbered `card` (entries are per card).
+    pub fn insert_on(&mut self, card: usize, ip: [u8; 4], mac: [u8; 6]) {
+        let card = card as u8;
         // If entry already exists, update it
         for entry in self.entries.iter_mut() {
             if let Some(ref mut e) = entry {
-                if e.ip == ip {
+                if e.card == card && e.ip == ip {
                     e.mac = mac;
                     return;
                 }
@@ -221,12 +229,26 @@ impl ArpCache {
         // Otherwise, insert in first free slot
         for entry in self.entries.iter_mut() {
             if entry.is_none() {
-                *entry = Some(ArpEntry { ip, mac });
+                *entry = Some(ArpEntry { card, ip, mac });
                 return;
             }
         }
         // Cache full: overwrite slot 0
-        self.entries[0] = Some(ArpEntry { ip, mac });
+        self.entries[0] = Some(ArpEntry { card, ip, mac });
+    }
+
+    /// wave16 GN: [`ArpCache::lookup`] on the card numbered `card`.
+    pub fn lookup_on(&self, card: usize, ip: [u8; 4]) -> Option<[u8; 6]> {
+        self.entries.iter().flatten().find(|e| e.card as usize == card && e.ip == ip).map(|e| e.mac)
+    }
+
+    /// wave16 GN: forgets what was learnt on card `card` (its adapter went).
+    pub fn forget_card(&mut self, card: usize) {
+        for entry in self.entries.iter_mut() {
+            if entry.is_some_and(|e| e.card as usize == card) {
+                *entry = None;
+            }
+        }
     }
 
     /// Looks up the hardware MAC address associated with `ip`.
@@ -237,14 +259,7 @@ impl ArpCache {
     /// # Returns
     /// `Some([u8; 6])` if the IPv4 address is present in the cache, or `None` on a cache miss.
     pub fn lookup(&self, ip: [u8; 4]) -> Option<[u8; 6]> {
-        for entry in self.entries.iter() {
-            if let Some(ref e) = entry {
-                if e.ip == ip {
-                    return Some(e.mac);
-                }
-            }
-        }
-        None
+        self.lookup_on(0, ip)
     }
 
     /// The resolved `(ip, mac)` mappings (for `/proc/net/arp`).

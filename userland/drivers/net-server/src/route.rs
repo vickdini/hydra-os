@@ -41,3 +41,27 @@ pub fn default_card(cards: &[CardView]) -> Option<usize> {
 pub fn route(cards: &[CardView], dst: [u8; 4]) -> Option<usize> {
     cards.iter().position(|c| c.link && c.holds(dst)).or_else(|| cards.iter().position(|c| c.holds(dst))).or_else(|| default_card(cards))
 }
+
+/// The card a packet from `src` to `dst` leaves by: a source address that is one card's
+/// (a socket bound to it, or answering what came in on it) keeps the packet on that card,
+/// as Linux's source-based choice for bound sockets does (the gateway behind another card
+/// would drop a packet with a foreign source); else [`route`].
+pub fn route_from(cards: &[CardView], src: [u8; 4], dst: [u8; 4]) -> Option<usize> {
+    if src != [0; 4] {
+        if let Some(c) = cards.iter().position(|c| c.up() && c.ip == src) {
+            return Some(c);
+        }
+    }
+    route(cards, dst)
+}
+
+/// The DNS server to ask: the primary card's, else (none there) the wired card's.
+pub fn dns_choice(primary: [u8; 4], wired: [u8; 4]) -> [u8; 4] {
+    if primary == [0; 4] { wired } else { primary }
+}
+
+/// The card a DHCP request without a card goes to: the first card (priority order) that is
+/// present without an address, else `primary`.
+pub fn dhcp_card(cards: &[CardView], primary: usize) -> usize {
+    cards.iter().position(|c| c.present && c.ip == [0; 4]).unwrap_or(primary)
+}

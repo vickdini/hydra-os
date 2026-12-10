@@ -177,7 +177,7 @@ fn a_wrong_or_short_record_is_refused() {
         assert!(InetRec::decode(&b[..n]).is_none(), "cut at {}", n);
     }
     // A netlink record is not an Internet one, and the other way round
-    let nl = NlRec { route: true, port: 7, groups: 1 }.encode();
+    let nl = NlRec { route: true, port: 7, groups: 1, ns: 0 }.encode();
     assert!(InetRec::decode(&nl).is_none());
     assert!(NlRec::decode(&b).is_none());
     assert!(NlRec::decode(&[]).is_none());
@@ -185,12 +185,22 @@ fn a_wrong_or_short_record_is_refused() {
 
 #[test]
 fn a_netlink_record_round_trips() {
-    for r in [NlRec { route: true, port: 4242, groups: 0 }, NlRec { route: false, port: 0, groups: 0x8000_0001 }] {
+    for r in [NlRec { route: true, port: 4242, groups: 0, ns: 0 }, NlRec { route: false, port: 0, groups: 0x8000_0001, ns: 3 }] {
         let b = r.encode();
         assert_eq!(b[0], sk::KIND_NETLINK);
         assert_eq!(NlRec::decode(&b), Some(r));
         assert!(NlRec::decode(&b[..b.len() - 1]).is_none());
     }
+}
+
+// wave16 GN: a record written before the namespace was kept (10 bytes) is namespace 0's;
+// the namespace comes back after a restart
+#[test]
+fn a_netlink_record_keeps_its_namespace() {
+    let r = NlRec { route: true, port: 9, groups: 0x41, ns: 7 };
+    assert_eq!(NlRec::decode(&r.encode()).unwrap().ns, 7);
+    let old = &r.encode()[..10];
+    assert_eq!(NlRec::decode(old), Some(NlRec { route: true, port: 9, groups: 0x41, ns: 0 }));
 }
 
 #[test]

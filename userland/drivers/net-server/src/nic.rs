@@ -15,7 +15,7 @@
 //! interior mutability.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 
 use hydra_rt::protocol::{
@@ -59,6 +59,31 @@ static TX: [Mutex<(Vec<u8>, usize)>; CARDS] = [const { Mutex::new((Vec::new(), 0
 /// Frames received and not yet handed to the stack ([`receive_one`], used while ARP waits).
 static RX_QUEUE: [Mutex<Vec<Vec<u8>>>; CARDS] = [const { Mutex::new(Vec::new()) }; CARDS];
 
+// wave16 GN begin: the adapter's state as its driver counts it
+/// The driver's status word at the last check (`MSG_NET_GET_STATUS` `args[2]`: bit 0 an
+/// adapter is there, bits 16..31 a count of state changes (adapter, link), bits 32..63 the
+/// adapter's generation, which moves when an adapter comes or goes: a different one with the
+/// adapter still there means it was replaced between two checks).
+static WORD: [AtomicU64; CARDS] = [const { AtomicU64::new(0) }; CARDS];
+/// Status requests in a row the driver did not answer.
+static FAILS: [AtomicU32; CARDS] = [const { AtomicU32::new(0) }; CARDS];
+/// A received batch carried another status word (`MSG_NET_RECEIVE` `args[2]`): check now.
+static RECHECK: [AtomicBool; CARDS] = [const { AtomicBool::new(false) }; CARDS];
+/// Unanswered status requests in a row after which the adapter counts as gone (a driver
+/// that is busy or restarting misses one or two: its adapter and lease stay).
+pub const FAIL_LIMIT: u32 = 3;
+
+/// Whether card `c`'s state should be asked for now (a received batch said it changed).
+pub fn recheck_wanted(c: usize) -> bool {
+    RECHECK[c].swap(false, Ordering::AcqRel)
+}
+
+/// Whether card `c`'s last status request went unanswered.
+pub fn failing(c: usize) -> bool {
+    FAILS[c].load(Ordering::Acquire) != 0
+}
+// wave16 GN end
+
 /// Traffic counters per card: packets received, bytes received, packets sent, bytes sent;
 /// receive requests made and frames they returned.
 pub static PACKETS_RX: [AtomicU64; CARDS] = [const { AtomicU64::new(0) }; CARDS];
@@ -70,7 +95,13 @@ pub static RECV_FRAMES: [AtomicU64; CARDS] = [const { AtomicU64::new(0) }; CARDS
 
 /// Calls card `c`'s driver.
 fn request(c: usize, label: u32, args: [u64; 4]) -> Result<Message, &'static str> {
-    match sys::svc_call(ENDPOINTS[c], Message::new(label as u64, args), 0) {
+    request_within(c, label, args, 0)
+}
+
+/// [`request`] with a deadline (`ticks`, 0: none); wave16 GN: for status requests, which
+/// use no window.
+fn request_within(c: usize, label: u32, args: [u64; 4], ticks: u64) -> Result<Message, &'static str> {
+    match sys::svc_call(ENDPOINTS[c], Message::new(label as u64, args), ticks) {
         Ok(r) if r.label == MSG_NET_REPLY as u64 && (r.args[0] as i64) >= 0 => Ok(r),
         Ok(_) => Err("the network driver reported an error"),
         Err(_) => Err("the network driver is not running"),
@@ -131,17 +162,36 @@ pub enum Change {
 }
 
 /// Asks card `c`'s driver whether its adapter is there (`usb0`: `MSG_NET_GET_STATUS`
-/// `args[2]` bit 0) and its link; returns what changed. A driver that does not answer counts
-/// as no adapter.
+/// `args[2]` bit 0) and its link; returns what changed. A driver that does not answer keeps
+/// the state it had until [`FAIL_LIMIT`] requests in a row went unanswered (then: no
+/// adapter). An adapter replaced between two checks (the generation moved) goes, and comes
+/// again at the next check (wanted at once: [`recheck_wanted`]).
 pub fn refresh(c: usize) -> Change {
     if !attached(c) {
         return Change::Nothing;
     }
-    let (present, link) = match request(c, MSG_NET_GET_STATUS, [0; 4]) {
-        Ok(r) => (r.args[2] & 1 != 0, r.args[1] != 0),
-        Err(_) => (false, false),
-    };
     let was = is_present(c);
+    let (present, link) = match request_within(c, MSG_NET_GET_STATUS, [0; 4], 100) {
+        Ok(r) => {
+            FAILS[c].store(0, Ordering::Release);
+            let old = WORD[c].swap(r.args[2], Ordering::AcqRel);
+            let present = r.args[2] & 1 != 0;
+            if was && present && r.args[2] >> 32 != old >> 32 {
+                RECHECK[c].store(true, Ordering::Release);
+                (false, false)
+            } else {
+                (present, r.args[1] != 0)
+            }
+        }
+        Err(_) => {
+            let f = FAILS[c].fetch_add(1, Ordering::AcqRel) + 1;
+            if f < FAIL_LIMIT || !was {
+                return Change::Nothing;
+            }
+            FAILS[c].store(0, Ordering::Release);
+            (false, false)
+        }
+    };
     LINK[c].store(present && link, Ordering::Release);
     match (was, present) {
         (false, true) => {
@@ -253,6 +303,10 @@ fn fetch(c: usize) -> usize {
     flush(c); // the window is about to be overwritten
     let Ok(r) = request(c, MSG_NET_RECEIVE, [0; 4]) else { return 0 };
     let count = r.args[1] as usize;
+    // wave16 GN: an adapter that comes and goes sends its status word with each batch
+    if c != ETH0 && r.args[2] != WORD[c].load(Ordering::Acquire) {
+        RECHECK[c].store(true, Ordering::Release);
+    }
     RECV_CALLS[c].fetch_add(1, Ordering::Relaxed);
     RECV_FRAMES[c].fetch_add(count as u64, Ordering::Relaxed);
     let Some(w) = window(c) else { return 0 };

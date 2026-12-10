@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 use hydra_rt::protocol::*;
 use hydra_rt::{println, Message, WINDOW_SIZE};
 
-use crate::udesc::{self, Setup};
+use crate::udesc::{self, span, Setup};
 use crate::{Dma, Ring, Xhci, CC_SHORT_PACKET, CC_STALL, CC_SUCCESS, DEV_CTL_BUF, DEV_IN_CTX, PAGE, TRB_CONFIGURE_EP, TRB_IOC, TRB_ISP, TRB_NORMAL};
 
 const EPERM: i64 = -1;
@@ -54,6 +54,9 @@ pub struct InQueue {
     size: usize,
     depth: usize,
     bufs: Dma,
+    /// The allocation `bufs` lies in, and its pages (given back on release: [`DmaPool`]).
+    base: Dma,
+    pages: usize,
     /// The TRB each buffer is queued with (0: not queued).
     trbs: [u64; IN_DEPTH_MAX],
     /// Finished and not yet collected: `(bytes, status, completion number)`.
@@ -66,6 +69,8 @@ pub struct InQueue {
 /// The OUT buffers of an endpoint.
 pub struct OutSlots {
     bufs: Dma,
+    base: Dma,
+    pages: usize,
     /// The TRB each slot is in flight with (0: free).
     trbs: [u64; OUT_SLOTS],
 }
@@ -101,6 +106,42 @@ pub struct Claim {
 /// A plug or unplug event: `(seq, kind, handle, vendor, product)`.
 pub type Event = (u32, u32, u32, u16, u16);
 
+/// DMA memory of released claims, kept for the next ones (the kernel has no call to give
+/// DMA memory back): rings, IN and OUT buffers of a replugged adapter or a restarted client
+/// come from here instead of new pages. `(allocation, pages)`.
+pub struct DmaPool(Vec<(Dma, usize)>);
+
+impl DmaPool {
+    /// `pages` zeroed pages: a kept block of that size, else a new one.
+    fn take(&mut self, pages: usize) -> Result<Dma, &'static str> {
+        match self.0.iter().position(|b| b.1 == pages) {
+            Some(i) => {
+                let (d, n) = self.0.swap_remove(i);
+                unsafe { core::ptr::write_bytes(d.virt, 0, n * PAGE) };
+                Ok(d)
+            }
+            None => Dma::alloc(pages),
+        }
+    }
+
+    fn give(&mut self, d: Dma, pages: usize) {
+        self.0.push((d, pages));
+    }
+
+    /// Keeps a claim's memory (its endpoints must no longer be in the controller's use).
+    fn give_claim(&mut self, c: Claim) {
+        for e in c.eps {
+            self.give(e.ring.mem, 1);
+            if let Some(q) = e.inq {
+                self.give(q.base, q.pages);
+            }
+            if let Some(o) = e.out {
+                self.give(o.base, o.pages);
+            }
+        }
+    }
+}
+
 /// The protocol's state in the driver.
 pub struct UsbDevState {
     /// The window of `ENDPOINT_USB_DEV` (null: not registered).
@@ -111,6 +152,8 @@ pub struct UsbDevState {
     pub events: Vec<Event>,
     /// Events dropped from the front (a client that asks for older ones is told).
     pub lost_before: u32,
+    /// Memory of released claims.
+    pub pool: DmaPool,
 }
 
 impl UsbDevState {
@@ -121,7 +164,7 @@ impl UsbDevState {
         // which tell it the epoch changed (a restarted driver's numbers starting at 0 again
         // could match the old ones)
         let seq = ((epoch >> 12) as u32 & 0x3FFF_FFFF) | 0x100;
-        Self { window: core::ptr::null_mut(), next_handle: 1, seq, epoch, events: Vec::new(), lost_before: 0 }
+        Self { window: core::ptr::null_mut(), next_handle: 1, seq, epoch, events: Vec::new(), lost_before: 0, pool: DmaPool(Vec::new()) }
     }
 }
 
@@ -144,7 +187,8 @@ impl Xhci {
         self.usbdev_event(USBDEV_EV_ADD, h, v, p);
     }
 
-    /// Device `di` goes away (its claims with it).
+    /// Device `di` goes away (its claims with it; their memory is kept for later claims:
+    /// the slot is disabled right after, so the controller no longer uses it).
     pub(crate) fn usbdev_removed(&mut self, di: usize) {
         let d = &self.devices[di];
         if d.handle != 0 {
@@ -153,6 +197,9 @@ impl Xhci {
                 println!("[usb-driver] {}: device {:04x}:{:04x} with claimed interfaces removed", self.loc(di), v, p);
             }
             self.usbdev_event(USBDEV_EV_REMOVE, h, v, p);
+        }
+        for c in core::mem::take(&mut self.devices[di].claims) {
+            self.udev.pool.give_claim(c);
         }
     }
 
@@ -224,7 +271,15 @@ impl Xhci {
         let w = unsafe { core::slice::from_raw_parts_mut(self.udev.window, WINDOW_SIZE) };
         let a = msg.args;
         let caller = (a[3] >> USBDEV_CALLER_SHIFT) as u32;
-        self.housekeeping();
+        // Plugged and unplugged devices are handled (which may take a second or two: a new
+        // device's set-up) only when a client asks for the events, which it does after the
+        // sequence number moved or now and then while it has no adapter; the frequent
+        // requests only take the controller's events (the input requests do the rest)
+        if msg.label as u32 == MSG_USBDEV_EVENTS {
+            self.housekeeping();
+        } else {
+            self.drain_events();
+        }
         let r = match msg.label as u32 {
             MSG_USBDEV_LIST => result(self.usbdev_list(w, a[0], a[1])),
             MSG_USBDEV_EVENTS => self.usbdev_events(w, a[0] as u32, a[1], a[2]),
@@ -244,11 +299,11 @@ impl Xhci {
     }
 
     fn usbdev_list(&self, w: &mut [u8], off: u64, cap: u64) -> i64 {
-        let n = (cap as usize).min(self.devices.len());
-        let (off, end) = (off as usize, off as usize + n * USBDEV_RECORD);
-        if end > w.len() {
+        let n = (cap.min(self.devices.len() as u64)) as usize;
+        if span(off, n * USBDEV_RECORD, w.len()).is_none() {
             return EINVAL;
         }
+        let off = off as usize;
         for (i, d) in self.devices.iter().take(n).enumerate() {
             let r = &mut w[off + i * USBDEV_RECORD..off + (i + 1) * USBDEV_RECORD];
             r.fill(0);
@@ -270,12 +325,9 @@ impl Xhci {
     }
 
     fn usbdev_events(&self, w: &mut [u8], after: u32, off: u64, cap: u64) -> Message {
-        let off = off as usize;
         let newer: Vec<&Event> = self.udev.events.iter().filter(|e| e.0.wrapping_sub(after) as i32 > 0).collect();
-        let n = newer.len().min(cap as usize);
-        if off + n * USBDEV_EVENT_RECORD > w.len() {
-            return result(EINVAL);
-        }
+        let n = (cap.min(newer.len() as u64)) as usize;
+        let Some((off, _)) = span(off, n * USBDEV_EVENT_RECORD, w.len()) else { return result(EINVAL) };
         for (i, e) in newer.iter().take(n).enumerate() {
             let r = &mut w[off + i * USBDEV_EVENT_RECORD..off + (i + 1) * USBDEV_EVENT_RECORD];
             r[0..4].copy_from_slice(&e.0.to_le_bytes());
@@ -293,10 +345,7 @@ impl Xhci {
     /// GET_DESCRIPTOR of `ty << 8 | index` into the window.
     fn usbdev_descriptor(&mut self, w: &mut [u8], h: u32, ti: u16, off: u64) -> i64 {
         let Some(di) = self.dev_of_handle(h) else { return ENODEV };
-        let off = off as usize;
-        if off + udesc::CONTROL_MAX > w.len() {
-            return EINVAL;
-        }
+        let Some((off, _)) = span(off, udesc::CONTROL_MAX, w.len()) else { return EINVAL };
         let (ty, index) = ((ti >> 8) as u8, ti as u8);
         let lang = if ty == 3 && index != 0 { 0x0409 } else { 0 };
         let len = match ty {
@@ -364,9 +413,14 @@ impl Xhci {
             self.devices[di].cur_config = value;
         }
         // The endpoints' rings
-        let mut eps = Vec::new();
+        let mut eps: Vec<Ep> = Vec::new();
         for e in &info.eps {
-            let Ok(mem) = Dma::alloc(1) else { return ENOMEM };
+            let Ok(mem) = self.udev.pool.take(1) else {
+                for ep in eps {
+                    self.udev.pool.give(ep.ring.mem, 1);
+                }
+                return ENOMEM;
+            };
             eps.push(Ep { addr: e.addr, dci: udesc::dci_of(e.addr), kind: e.kind, mps: e.mps.max(8), ring: Ring::new(mem), inq: None, out: None, halted: None, tx_done: 0, tx_failed: 0 });
         }
         let slot = self.devices[di].slot;
@@ -397,7 +451,10 @@ impl Xhci {
         let input = self.devices[di].mem.phys + DEV_IN_CTX as u64;
         if let Err(e) = self.command(input, TRB_CONFIGURE_EP << 10 | slot << 24, 1000) {
             println!("[usb-driver] {}: claim of interface {}: {}", self.loc(di), iface, e);
-            self.devices[di].claims.pop();
+            // (the endpoints were not added: their rings were never the controller's)
+            if let Some(c) = self.devices[di].claims.pop() {
+                self.udev.pool.give_claim(c);
+            }
             return EIO;
         }
         if info.has_alternates && self.control(di, 0x01, 11, alt as u16, iface as u16, 0).is_err() {
@@ -444,9 +501,14 @@ impl Xhci {
             self.write_slot_ctx(di, max);
             let input = self.devices[di].mem.phys + DEV_IN_CTX as u64;
             let slot = self.devices[di].slot;
-            let _ = self.command(input, TRB_CONFIGURE_EP << 10 | slot << 24, 1000);
+            if self.command(input, TRB_CONFIGURE_EP << 10 | slot << 24, 1000).is_err() {
+                // The controller may still use the endpoints: their memory is not reused
+                return 0;
+            }
         }
-        // (its DMA memory stays allocated, as a detached device's: there is no call to free it)
+        // Its memory goes to the pool for the next claims (the kernel cannot take DMA memory
+        // back)
+        self.udev.pool.give_claim(claim);
         0
     }
 
@@ -467,10 +529,8 @@ impl Xhci {
         if ifaces.is_empty() || !udesc::control_allowed(&s, &ifaces, &eps) {
             return EPERM;
         }
-        let (off, len) = (off as usize, s.len as usize);
-        if off + len > w.len() {
-            return EINVAL;
-        }
+        let len = s.len as usize;
+        let Some((off, _)) = span(off, len, w.len()) else { return EINVAL };
         let input = s.req_type & 0x80 != 0;
         if !input && len > 0 {
             self.devices[di].mem.bytes_mut(DEV_CTL_BUF, len).copy_from_slice(&w[off..off + len]);
@@ -512,10 +572,11 @@ impl Xhci {
             let ep = &mut self.devices[di].claims[ci].eps[ei];
             if ep.out.is_none() {
                 let size = udesc::pow2_buffer(USBDEV_OUT_MAX);
-                let Ok(mem) = Dma::alloc((OUT_SLOTS + 1) * size / PAGE) else { return ENOMEM };
+                let pages = (OUT_SLOTS + 1) * size / PAGE;
+                let Ok(mem) = self.udev.pool.take(pages) else { return ENOMEM };
                 // (aligned to the buffer size: no buffer crosses a 64 KiB boundary)
                 let skew = (size - (mem.phys as usize % size)) % size;
-                ep.out = Some(OutSlots { bufs: mem.at(skew), trbs: [0; OUT_SLOTS] });
+                ep.out = Some(OutSlots { bufs: mem.at(skew), base: mem, pages, trbs: [0; OUT_SLOTS] });
             }
         }
         let entries = udesc::out_entries(&w[..WINDOW_SIZE], count, USBDEV_OUT_MAX);
@@ -551,14 +612,15 @@ impl Xhci {
         if addr & 0x80 == 0 || size == 0 || size > USBDEV_IN_MAX || depth == 0 || depth > IN_DEPTH_MAX {
             return EINVAL;
         }
-        let ep = &mut self.devices[di].claims[ci].eps[ei];
-        if ep.inq.is_some() {
+        if self.devices[di].claims[ci].eps[ei].inq.is_some() {
             return EBUSY; // (claim the interface again to start afresh)
         }
-        let size = udesc::pow2_buffer(size.max(ep.mps as usize));
-        let Ok(mem) = Dma::alloc((depth + 1) * size / PAGE + 1) else { return ENOMEM };
+        let size = udesc::pow2_buffer(size.max(self.devices[di].claims[ci].eps[ei].mps as usize));
+        let pages = (depth + 1) * size / PAGE + 1;
+        let Ok(mem) = self.udev.pool.take(pages) else { return ENOMEM };
         let skew = (size - (mem.phys as usize % size)) % size;
-        ep.inq = Some(InQueue { size, depth, bufs: mem.at(skew), trbs: [0; IN_DEPTH_MAX], done: [None; IN_DEPTH_MAX], finished: 0 });
+        let ep = &mut self.devices[di].claims[ci].eps[ei];
+        ep.inq = Some(InQueue { size, depth, bufs: mem.at(skew), base: mem, pages, trbs: [0; IN_DEPTH_MAX], done: [None; IN_DEPTH_MAX], finished: 0 });
         self.requeue_in(di, ci, ei);
         0
     }
@@ -585,6 +647,8 @@ impl Xhci {
     /// Brings back the endpoints whose transfers failed: Reset Endpoint and its dequeue
     /// pointer past what was queued, the device's halt cleared after a stall, the IN queue
     /// queued again and the OUT transfers in flight counted as failed.
+    /// At most one endpoint per call, with short deadlines: this runs inside a client's
+    /// poll, in the one thread that also serves keyboard input and disks.
     fn recover_halted(&mut self) {
         for di in 0..self.devices.len() {
             for ci in 0..self.devices[di].claims.len() {
@@ -594,7 +658,7 @@ impl Xhci {
                     self.stop_endpoint(di, dci);
                     self.recover_endpoint(di, dci);
                     if code == CC_STALL {
-                        let _ = self.control(di, 0x02, 1, 0, addr as u16, 0); // CLEAR_FEATURE(ENDPOINT_HALT)
+                        let _ = self.control_ms(di, 0x02, 1, 0, addr as u16, 0, 100); // CLEAR_FEATURE(ENDPOINT_HALT)
                     }
                     let ep = &mut self.devices[di].claims[ci].eps[ei];
                     ep.halted = None;
@@ -607,6 +671,7 @@ impl Xhci {
                         ep.tx_failed = ep.tx_failed.saturating_add(lost);
                     }
                     self.requeue_in(di, ci, ei);
+                    return; // (the next one at the next poll)
                 }
             }
         }
