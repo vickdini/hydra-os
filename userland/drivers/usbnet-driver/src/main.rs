@@ -272,7 +272,7 @@ impl St {
                     rndis::Reply::Init { status: 0, .. } => {}
                     _ => return Err("RNDIS initialisation refused"),
                 }
-                if let rndis::Reply::Query { status: 0, info, .. } = self.rndis(&mut a, rndis::query(0, rndis::OID_802_3_PERMANENT_ADDRESS))? {
+                if let rndis::Reply::Query { status: 0, info, .. } = self.rndis(&mut a, rndis::query(0, rndis::OID_802_3_PERMANENT_ADDRESS, 48))? {
                     if info.len() >= 6 {
                         a.mac.copy_from_slice(&info[..6]);
                     }
@@ -281,7 +281,7 @@ impl St {
                     rndis::Reply::Done { status: 0, .. } => {}
                     _ => return Err("the RNDIS packet filter was refused"),
                 }
-                if let Ok(rndis::Reply::Query { status: 0, info, .. }) = self.rndis(&mut a, rndis::query(0, rndis::OID_GEN_MEDIA_CONNECT_STATUS)) {
+                if let Ok(rndis::Reply::Query { status: 0, info, .. }) = self.rndis(&mut a, rndis::query(0, rndis::OID_GEN_MEDIA_CONNECT_STATUS, 4)) {
                     a.link = info.get(..4).is_some_and(|b| b == [0, 0, 0, 0]);
                 }
             }
@@ -306,7 +306,10 @@ impl St {
         }
         let (h, comm) = (a.handle, a.f.comm_iface as u16);
         self.usb()[..msg.len()].copy_from_slice(&msg);
-        self.control(h, 0x21, 0x00, 0, comm, msg.len() as u16).map_err(|_| "SEND_ENCAPSULATED_COMMAND failed")?;
+        if let Err(e) = self.control(h, 0x21, 0x00, 0, comm, msg.len() as u16) {
+            println!("[usbnet] RNDIS: SEND_ENCAPSULATED_COMMAND (interface {}, {} bytes) failed: error {}", comm, msg.len(), e);
+            return Err("SEND_ENCAPSULATED_COMMAND failed");
+        }
         for _ in 0..200 {
             match self.control(h, 0xA1, 0x01, 0, comm, 1025) {
                 Ok(n) if n >= 8 => {

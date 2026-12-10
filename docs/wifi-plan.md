@@ -292,3 +292,94 @@ What it means for the plan:
 6. **Buying a second RTL8821CU stick** (about 10–15 EUR) for the lead's PC, so most testing
    needs no NUC runs?
 7. The route: **d first, then a** (recommended), or straight to a, or b?
+
+## 9. USB devices for other drivers, and USB networking (wave 16, steps U1, N1, D1)
+
+### 9.1 The USB device protocol (`MSG_USBDEV_*`, endpoint 0x37)
+
+usb-driver keeps the controller, the hubs, HID, disks and the device addresses. Every
+device it has no driver for is offered to other services through endpoint
+`ENDPOINT_USB_DEV` (0x37), served by usb-driver next to its input endpoint. The full
+argument layouts are in `src/ipc/protocol.rs` (labels 0xB101 to 0xB109, reply 0xB1FF).
+
+| Label | What |
+|---|---|
+| `MSG_USBDEV_LIST` | every device: handle, IDs, class, speed, port, configurations, flags (internal, claimed), the claim's owner |
+| `MSG_USBDEV_EVENTS` | hot-plug events after a sequence number (add, remove), plus usb-driver's epoch: a new epoch means usb-driver restarted and every handle is void |
+| `MSG_USBDEV_DESCRIPTOR` | device, configuration or string descriptor (at most 4096 bytes) |
+| `MSG_USBDEV_CLAIM` | claim interface + alternate setting in a configuration: the first claim selects the configuration; the interface's endpoints are set up on the controller |
+| `MSG_USBDEV_RELEASE` | release one interface, or (handle 0) every claim of the caller (a restarted driver starts with this) |
+| `MSG_USBDEV_CONTROL` | a control transfer on a device the caller has a claim on |
+| `MSG_USBDEV_BULK_OUT` | a batch of bulk OUT transfers (16 slots of 16 KiB per endpoint, queued on the controller) |
+| `MSG_USBDEV_IN_START` | keep `depth` (at most 16) IN transfers of `size` bytes (at most 32 KiB) queued on a bulk or interrupt IN endpoint |
+| `MSG_USBDEV_POLL` | finished IN transfers (records in the window), finished/failed OUT counts, the event sequence |
+
+Wake-ups: the supervisor forwards the xHCI interrupt (usb-driver's endpoint) to each
+client (`forward_irq`), so a client polls when transfers finished; it also polls on a short
+timer while it has an adapter.
+
+**Security.**
+- Only services the supervisor allowed (`allow_client(ENDPOINT_USB_DEV, …)`, today only the
+  USB network driver) may call the endpoint. The kernel refuses everyone else with `EPERM`
+  and writes the caller's endpoint into `args[3]` bits 32..63, so usb-driver knows who
+  owns each claim without trusting the caller.
+- Claims are exclusive: an interface claimed by one service answers `EBUSY` to the others.
+  Devices usb-driver drives itself (hubs, HID, disks) answer `EPERM`.
+- Control requests are filtered (`udesc::control_allowed`). `SET_ADDRESS`,
+  `SET_CONFIGURATION`, `SET_FEATURE`, `SET_INTERFACE` and anything to another client's
+  interface or endpoint are refused. Data stages are limited to 4096 bytes.
+- Every descriptor walk is bounded: zero lengths and lengths past the end stop it, and at
+  most 30 endpoints are taken. Every window offset and length from a client is checked.
+  Every length a device reports is clamped to the buffer the transfer had.
+- DMA goes only through usb-driver's existing buffers (its IOMMU domain under `--iommu`).
+  IN and OUT buffers are power-of-two sized and aligned, so no TRB crosses 64 KiB.
+- A stalled endpoint is recovered by usb-driver (Reset Endpoint, Set TR Dequeue,
+  `CLEAR_FEATURE(ENDPOINT_HALT)`), and the queue is restarted.
+
+**Realtek CD-ROM eject.** A Realtek Wi-Fi stick that first shows up as a "driver CD"
+(0bda:1a2b RTL8821CU/RTL8811CU, 0bda:a192 RTL8192FU) gets usb_modeswitch's `StandardEject`.
+That is four Bulk-Only commands: PREVENT ALLOW MEDIUM REMOVAL and START STOP UNIT (eject),
+to LUN 0 and then LUN 1, each followed by reading its 13-byte status. The stick then comes
+back as its Wi-Fi function. The user's 0bda:c820 is already in Wi-Fi mode and does not need
+this.
+
+### 9.2 net-server with several cards (N1)
+
+- **Cards.** net-server knows `eth0` (index 2, the e1000 driver) and `usb0` (index 3,
+  `ENDPOINT_USB_NET`); `wlan0` goes in the same table (`nic.rs`: `ENDPOINTS`, `INDEX`,
+  `NAMES`). Each card has its own driver window, MAC, counters, interface (`iface.rs`) and
+  DHCP client.
+- **usb0 comes and goes.** net-server checks it every 0.5 s and when the driver's doorbell
+  rings. A new adapter gets its MAC and DHCP; a gone one loses its address and routes.
+- **Default route** (`route.rs`, host-tested): the first card in priority order (wired,
+  USB, later Wi-Fi) that has an address, carrier and a gateway, then one with an address
+  and carrier, then one with an address. A destination in a card's own subnet leaves by
+  that card. The status page (and so `/proc/net/*`, the kernel's interface view) shows
+  the default route's card.
+- **rtnetlink.** When interfaces change, net-server rings its doorbell with bit 2. lx-net
+  then compares links, addresses and routes, and sends `RTM_NEWLINK`/`DELLINK`,
+  `NEWADDR`/`DELADDR` and `NEWROUTE`/`DELROUTE` to namespace-0 routing sockets that joined
+  the groups (`ip monitor`, NetworkManager).
+- **AF_PACKET per interface.** Every frame carries its interface index. A socket bound to
+  `usb0` (`bind`, `SO_BINDTODEVICE`) sees only that card's frames and sends on it. Index 0
+  sends on the default route's card.
+- **One card: no change.** Without usb-driver or with `nousbnet`, net-server runs exactly
+  as before (std suite unchanged).
+
+### 9.3 The USB network class driver (D1, `userland/drivers/usbnet-driver`)
+
+- **Protocols.** CDC-ECM, CDC-NCM (NTB16) and RNDIS. It reads every configuration and
+  picks NCM, then ECM, then RNDIS (as Linux does). The fw_cfg file `opt/hydra/usbnet`
+  (`ecm`, `ncm`, `rndis`) prefers one.
+- **Bring-up.** It claims the communication and data interfaces (the data interface's
+  bulk alternate) and reads the MAC: the `iMACAddress` string, or RNDIS
+  `OID_802_3_PERMANENT_ADDRESS`. It sets the packet filter and keeps 8 bulk IN transfers
+  of 16 to 32 KiB queued, plus 2 on the notification endpoint.
+- **Interface to net-server.** It speaks the network driver protocol of the e1000 driver
+  (`MSG_NET_*`), so net-server treats it like any card. `MSG_NET_GET_STATUS` also says
+  whether an adapter is there and which protocol it speaks.
+- **Hostile devices.** RNDIS data offsets and NCM tables are bounds-checked: at most 32
+  NDPs and no datagram outside the block. Random and mutated input is in
+  `tests/host-w16-n`.
+
+The proof step's `gw.rs` (section 7) is gone from usb-driver; its pure part `ecm.rs` and its tests stay in `tests/host-w15-w`.

@@ -48,12 +48,15 @@ pub fn init(id: u32, max_transfer: u32) -> Vec<u8> {
     v
 }
 
-/// `REMOTE_NDIS_QUERY_MSG` of `oid` (no input buffer).
-pub fn query(id: u32, oid: u32) -> Vec<u8> {
+/// `REMOTE_NDIS_QUERY_MSG` of `oid` with an input buffer of `in_len` zero bytes (as Linux
+/// sends: 48 for the MAC address, 4 for a counter; devices, QEMU's among them, refuse a query
+/// whose buffer offset points at or past its end).
+pub fn query(id: u32, oid: u32, in_len: u32) -> Vec<u8> {
     let mut v = Vec::new();
-    for x in [MSG_QUERY, 28, id, oid, 0, 20, 0] {
+    for x in [MSG_QUERY, 28 + in_len, id, oid, in_len, 20, 0] {
         put(&mut v, x);
     }
+    v.resize(28 + in_len as usize, 0);
     v
 }
 

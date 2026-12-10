@@ -333,10 +333,14 @@ fn u32s(v: &[u32]) -> Vec<u8> {
 
 #[test]
 fn rndis_requests_carry_their_length() {
-    for m in [rndis::init(1, 16384), rndis::query(2, rndis::OID_802_3_PERMANENT_ADDRESS), rndis::set_u32(3, rndis::OID_GEN_CURRENT_PACKET_FILTER, rndis::FILTER_DEFAULT), rndis::keepalive_cmplt(4)] {
+    for m in [rndis::init(1, 16384), rndis::query(2, rndis::OID_802_3_PERMANENT_ADDRESS, 48), rndis::set_u32(3, rndis::OID_GEN_CURRENT_PACKET_FILTER, rndis::FILTER_DEFAULT), rndis::keepalive_cmplt(4)] {
         let len = u32::from_le_bytes(m[4..8].try_into().unwrap()) as usize;
         assert_eq!(len, m.len());
     }
+    // A query's input buffer lies inside the message (QEMU stalls one whose offset is at its end)
+    let q = rndis::query(5, rndis::OID_GEN_MEDIA_CONNECT_STATUS, 4);
+    let (n, off) = (u32::from_le_bytes(q[16..20].try_into().unwrap()) as usize, u32::from_le_bytes(q[20..24].try_into().unwrap()) as usize);
+    assert!(n > 0 && 8 + off < q.len() && 8 + off + n <= q.len());
     let s = rndis::set_u32(3, rndis::OID_GEN_CURRENT_PACKET_FILTER, 0x0D);
     // The buffer offset (20) counts from byte 8: the value sits at 28
     assert_eq!(&s[28..32], &0x0Du32.to_le_bytes());
