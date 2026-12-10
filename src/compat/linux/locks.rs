@@ -181,6 +181,48 @@ fn file_of(fd: i32) -> Result<(u64, usize, bool, bool), i64> {
     Ok((g.ino, &*g as *const crate::fs::fd::OpenFile as usize, g.readable(), g.writable()))
 }
 
+// wave16 GD begin (review 16-D 8): locks on block and character devices. ntfs-3g,
+// partclone and ntfsfix lock /dev/sdXN before using it; two writers of one partition must
+// not both get the lock. A device's locks live under a made-up inode number (the device
+// number with bit 62 set), so they conflict across processes as on a file; POSIX locks go
+// when the process closes a descriptor of the device, flock/OFD locks when the last
+// descriptor of that open goes (`device_closed`). Other descriptors (pipes, sockets) keep
+// the old answers.
+const DEV_INO: u64 = 1 << 62;
+
+/// The made-up inode number of device `rdev`'s locks.
+pub fn dev_ino(rdev: u64) -> u64 {
+    DEV_INO | (rdev & (DEV_INO - 1))
+}
+
+/// A device descriptor: `(lock inode, identity of the open, readable, writable)`.
+fn dev_of(fd: i32) -> Option<(u64, usize, bool, bool)> {
+    crate::task::with_current_fds_mut(|fds| match fds.get(fd as usize) {
+        Some(crate::fs::FileDescriptor::Device(d)) => {
+            let rdev = d.rdev();
+            (rdev != 0).then(|| (dev_ino(rdev), alloc::sync::Arc::as_ptr(d) as *const () as usize, true, true))
+        }
+        _ => None,
+    })
+}
+
+/// A descriptor of device `d` closed by its owner.
+pub fn device_closed(d: &alloc::sync::Arc<dyn super::chardev::CharDevice>) {
+    if !ANY.load(Ordering::Relaxed) {
+        return;
+    }
+    let rdev = d.rdev();
+    if rdev == 0 {
+        return;
+    }
+    closed(dev_ino(rdev));
+    // (the caller still holds this descriptor's reference: 1 = no other descriptor shares the open)
+    if alloc::sync::Arc::strong_count(d) == 1 {
+        release_file(alloc::sync::Arc::as_ptr(d) as *const () as usize);
+    }
+}
+// wave16 GD end
+
 /// `flock(fd, operation)`.
 pub fn flock(fd: u64, op: u64) -> i64 {
     const LOCK_SH: u64 = 1;
@@ -193,9 +235,9 @@ pub fn flock(fd: u64, op: u64) -> i64 {
         return EINVAL;
     }
     // Locks on other kinds of descriptor (pipes, sockets) have nobody to conflict with
-    let (ino, id) = match file_of(fd) {
-        Ok((ino, id, _, _)) => (ino, id),
-        Err(_) => {
+    let (ino, id) = match file_of(fd).ok().or_else(|| dev_of(fd)) {
+        Some((ino, id, _, _)) => (ino, id),
+        None => {
             let open = crate::task::with_current_fds_mut(|fds| fds.get(fd as usize).is_some());
             return if open { 0 } else { EBADF };
         }
@@ -237,28 +279,11 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64, ofd: bool) -> i64 {
     const F_UNLCK: i16 = 2;
     let (ino, id, readable, writable) = match file_of(fd as i32) {
         Ok(v) => v,
-        // wave16 GD begin: other open descriptors (block and character devices: ntfs-3g,
-        // partclone and ntfsfix lock /dev/sdXN before using it) have nobody to conflict with,
-        // as for flock: F_GETLK answers "unlocked", F_SETLK(W) succeeds
-        Err(e) => {
-            let open = crate::task::with_current_fds_mut(|fds| fds.get(fd as usize).is_some_and(|d| !matches!(d, crate::fs::FileDescriptor::Vnode(_))));
-            if !open {
-                return e;
-            }
-            let Ok(mut raw) = copy_in(arg, 32) else { return EFAULT };
-            let kind = i16::from_le_bytes([raw[0], raw[1]]);
-            if !matches!(kind, F_RDLCK | F_WRLCK | F_UNLCK) || (ofd && raw[24..28] != [0; 4]) {
-                return EINVAL;
-            }
-            if matches!(cmd, 5 | 36) {
-                if kind == F_UNLCK {
-                    return EINVAL;
-                }
-                raw[0..2].copy_from_slice(&F_UNLCK.to_le_bytes());
-                return copy_out(arg, &raw).map_or(EFAULT, |_| 0);
-            }
-            return 0;
-        } // wave16 GD end
+        // wave16 GD: block and character devices have their own lock table entries
+        Err(e) => match dev_of(fd as i32) {
+            Some(v) => v,
+            None => return e,
+        },
     };
     // struct flock { short l_type; short l_whence; off_t l_start; off_t l_len; pid_t l_pid; }
     let raw = match copy_in(arg, 32) {
@@ -283,6 +308,7 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64, ofd: bool) -> i64 {
             Some(crate::fs::FileDescriptor::Vnode(f)) => f.lock().offset as i64,
             _ => 0,
         }),
+        2 if ino & DEV_INO != 0 => 0, // wave16 GD: a device's end is not known here
         2 => match crate::fs::ZfsClient::getattr(ino) {
             Ok(a) => a.size as i64,
             Err(e) => return e,

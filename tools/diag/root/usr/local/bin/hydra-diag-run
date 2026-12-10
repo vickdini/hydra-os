@@ -34,7 +34,18 @@ case $MODE in
     part) DEV=$(hd_pick_part "$TOOL: which partition? ($ACTION)") || { hd_say "Cancelled: nothing was changed."; exit 1; } ;;
 esac
 [ -n "$DEV" ] || hd_die "no disk named"
+# wave16 GD begin (review 16-D 5): the disk is named by its device name; what that name stands
+# for is noted before the question and checked again after it, so a disk swapped meanwhile
+# (unplugged, another stick in) is not the one changed
+ids() { if [ "$DEV" = all ]; then for d in $(hd_disks); do echo "$d $(hd_ident "$d")"; done; else hd_ident "$DEV"; fi; }
+BEFORE=$(ids)
 hydra-diag-confirm --action "$ACTION" --tool "$TOOL" "${STRICT[@]}" "$DEV" || exit 1
+if [ "$(ids)" != "$BEFORE" ]; then
+    hd_info "${TOOL}: the disks changed while you were asked (a disk was plugged in or out). Nothing was changed; start again."
+    echo "REFUSED (disks changed)" >&2
+    exit 1
+fi
+# wave16 GD end
 ARGS=()
 for a in "$@"; do
     if [ "$DEV" != all ]; then a=${a//\{\}//dev/$DEV}; fi

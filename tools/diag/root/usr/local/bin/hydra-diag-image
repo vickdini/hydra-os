@@ -23,5 +23,19 @@ if [ -z "$OUTF" ]; then
     [ -d "$dir" ] || hd_die "no such folder"
     OUTF=$dir/$SRC-$(date +%Y%m%d).img
 fi
+# wave16 GD begin (review 16-D 17): the image goes into a file on another disk: not onto a
+# device, not onto the disk being read, not onto Hydra's own system (its pool)
+[ -e "/sys/class/block/$SRC" ] || hd_die "no such disk or partition: $SRC"
+[ -b "$OUTF" ] || [ -c "$OUTF" ] && hd_die "$OUTF is a device: the image goes into a file (to copy onto a disk use --restore)"
+odir=$(dirname -- "$OUTF")
+[ -d "$odir" ] || hd_die "no such folder: $odir"
+osrc=$(df --output=source -- "$odir" 2>/dev/null | tail -1)
+case $osrc in
+    /dev/*) od=$(hd_parent "$(basename "$(realpath "$osrc")")")
+            [ "$od" = "$(hd_parent "$SRC")" ] && hd_die "$odir is on the disk being imaged ($od): choose a folder on another disk"
+            hd_is_system "$od" && hd_die "$odir is on Hydra's own system disk: open another disk for writing and choose a folder there" ;;
+    *) hd_die "$odir is not on an opened disk (it is on $osrc): open the target disk for writing and choose a folder there" ;;
+esac
+# wave16 GD end
 echo "Imaging /dev/$SRC ($(hd_desc "$SRC")) -> $OUTF"
 ddrescue -n "/dev/$SRC" "$OUTF" "$OUTF.map" && ddrescue -r2 "/dev/$SRC" "$OUTF" "$OUTF.map"

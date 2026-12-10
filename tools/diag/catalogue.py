@@ -76,13 +76,13 @@ TOOLS = [
     ("health", "kdiskmark", "KDiskMark", "Disk speed test", "gui", "kdiskmark", "kdiskmark"),
     ("health", "fio", "fio", "Flexible disk speed tests (shell)", "term", "bash -c 'fio --help | head; exec bash'", "speedometer"),
     # Partitions
-    ("partitions", "gparted", "GParted", "Partition editor (asks first, names the disks)", "guard", "--all --action 'change, move or delete partitions' -- /usr/libexec/gpartedbin", "gparted"),
+    ("partitions", "gparted", "GParted", "Partition editor for one disk (asks first, names it)", "guard", "--pick-disk --action 'change, move or delete partitions' -- /usr/libexec/gpartedbin {}", "gparted"),
     ("partitions", "parted", "Partition list (parted -l)", "Every disk's partition table", "root", "parted -l", "partitionmanager"),
     ("partitions", "gdisk", "gdisk / sgdisk", "GPT partition tool (asks first)", "guard", "--pick-disk --root --action 'change the GPT partition table' -- gdisk {}", "partitionmanager"),
     ("partitions", "fsck", "Check a file system", "Read-only check first; repair only after asking", "term", "hydra-diag-fsck", "tools-check-spelling"),
     ("partitions", "ntfsfix", "Fix NTFS (ntfsfix)", "Repairs common NTFS faults (asks first)", "guard", "--pick-part --root --action 'repair NTFS faults' -- ntfsfix {}", "drive-harddisk"),
     # Recovery
-    ("recovery", "testdisk", "TestDisk", "Finds lost partitions, repairs boot sectors (asks first: it can write)", "guard", "--all --root --action 'search and rewrite partition tables and boot sectors' -- testdisk", "edit-undo"),
+    ("recovery", "testdisk", "TestDisk", "Finds lost partitions, repairs boot sectors (asks first: it can write)", "guard", "--pick-disk --root --action 'search and rewrite partition tables and boot sectors' -- testdisk {}", "edit-undo"),
     ("recovery", "photorec", "PhotoRec", "Recovers deleted files (only reads the source disk)", "root", "photorec", "edit-undo"),
     ("recovery", "ddrescueview", "ddrescueview", "Shows a ddrescue map", "gui", "ddrescueview", "image-x-generic"),
     ("recovery", "foremost", "foremost", "File carving (shell)", "root", "bash -c 'foremost -h; exec bash'", "edit-undo"),

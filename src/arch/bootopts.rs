@@ -241,6 +241,9 @@ fn menu(wait: u32) -> Option<&'static str> {
             // wave16 GD begin: T starts Memtest86+; back here only if it could not start
             if words == bootwords::MEMTEST {
                 if memtest {
+                    // (review 16-D 9: the firmware's 5-minute watchdog off before the test starts;
+                    // Memtest86+ leaves boot services early, but not every version does)
+                    let _ = uefi::boot::set_watchdog_timer(0, 0x10000, None);
                     run_memtest();
                 } else {
                     out("\r\n  There is no memory test on this disk.   ");

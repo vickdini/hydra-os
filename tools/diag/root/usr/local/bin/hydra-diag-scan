@@ -6,7 +6,7 @@
 DEV=${1#/dev/}
 [ -n "$DEV" ] || DEV=$(hd_pick_part "Which partition should be scanned?") || exit 1
 HD_NO_OPEN=1 hydra-diag-mount "$DEV" || exit 1
-LOGF=/var/tmp/clamscan-$DEV-$(date +%Y%m%d-%H%M).log
+LOGF=$(mktemp --suffix=.log "/var/tmp/clamscan-$DEV-$(date +%Y%m%d-%H%M)-XXXXXX") || hd_die "no log file"   # wave16 GD (review 16-D 12): a new file only
 echo "Updating signatures (if online)..."; timeout 300 freshclam --quiet 2>/dev/null
 echo "Scanning $HD_MEDIA/$DEV (read-only); log: $LOGF"
 clamscan -r -i --cross-fs=yes --log="$LOGF" "$HD_MEDIA/$DEV"

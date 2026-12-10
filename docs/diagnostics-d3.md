@@ -42,6 +42,30 @@ also asks to type the disk's name. In a terminal the user types `yes` (or the di
 Anything else, Cancel, no answer or end of input refuses (status 1) and the tool is not started.
 Hydra's own system disk is always refused. `hydra-diag-run` wraps a tool with it.
 
+Hardening after review round 1:
+
+- What a drive reports (model, serial) is cut to plain printable characters (letters, digits,
+  space and `._:/+()#,=-`) before it is shown, put in a window or written into a report; the
+  Full checkup passes it to its commands only as variables.
+- The system disk test fails closed: a device that is not a plain disk (loop, device-mapper,
+  ZFS volume), one without a readable udev record, one with a partition mounted at `/` or
+  `/boot`, or one with a partition labelled with the name of the pool `/` comes from, counts
+  as Hydra's own.
+- `hydra-diag-run` notes each disk's device number, size and serial before the question and
+  compares them just before the tool starts: a disk swapped meanwhile stops it.
+- GParted and TestDisk are started for the one disk chosen. Clonezilla still sees every disk
+  (it picks its own source and target): the prompt names Hydra's own disk and the user must
+  type `YES`.
+- The file system check refuses a partition that is open (mounted or held); a repair needs
+  the name typed. The image tool refuses a device as target, a folder on the disk being
+  imaged and one on Hydra's own system. The Windows password reset keeps its SAM copy in a
+  root-only folder (`/var/lib/hydra-diag/sam-backup`), stops if the copy fails or the SAM file
+  is a link, and the boot order repair takes only a four-hex-digit entry that exists.
+- Root writes no file under a fixed name in `/var/tmp` (the checkup report is a new file
+  only; virus scan logs and the installer's work folder come from `mktemp`).
+- `tools/diag/test-diag.sh` tests the helpers in any Linux (WSL): cleaning, the fail-closed
+  system disk test, the installer's hash refusals.
+
 ## Foreign disks
 
 `hydra-diag-mount` mounts under `/media/hydra-diag/NAME`, read-only; `--rw` asks first and
@@ -138,15 +162,27 @@ and, for wipes, a second window where the disk's name must be typed.
 
 - `fuse` and `fuseblk` in `/proc/filesystems`; `fuseblk` mounts (ntfs-3g picks fuseblk).
 - FUSE protocol 7.18 with `FUSE_IOCTL_DIR` (libfuse 3 reads it only from 7.18; fuse2fs stops without it).
-- `fcntl` locks on device files succeed (no lock is kept): ntfs-3g, partclone and ntfsfix lock `/dev/sdXN`.
+- `fcntl` and `flock` locks on block and character devices: ntfs-3g, partclone and ntfsfix lock `/dev/sdXN`. Each device has its own entry in the lock table (by device number), released when the descriptor closes; two programs cannot both hold a write lock on one partition.
 - `/proc/partitions` (fsarchiver, inxi, some partitioners).
 
 ## Deploy
 
 1. `tools/diag/make-payload.sh` writes `scratch/hydra-diag-files.tar.gz` (+ `.sha256`).
 2. Serve it and `tools/diag/install-diag-tools.sh` over HTTP; in the pool's Ubuntu root, as root:
-   `bash install-diag-tools.sh http://HOST/hydra-diag-files.tar.gz [SHA256]`. It ends with
-   `HYDRA-DIAG-TOOLS OK (+N MiB)` or `PARTIAL: ...`; running it again only fixes what is missing.
+   `bash install-diag-tools.sh http://HOST/hydra-diag-files.tar.gz SHA256`, where SHA256 is the
+   hash from `hydra-diag-files.tar.gz.sha256` (64 hex digits, given on the command line; a local
+   `.sha256` file or an https URL of one also works). Without the hash, or with one fetched over
+   plain http, it installs nothing. It ends with `HYDRA-DIAG-TOOLS OK (+N MiB)` or
+   `PARTIAL: ...`; running it again only fixes what is missing.
+   `PARTIAL: checksum:offlineregistryview ...` (or another NirSoft tool) is expected from time to
+   time: NirSoft publishes new versions under the same unversioned URL, so the pinned hash goes
+   stale. The tool is then left out (never installed unchecked); update its line in
+   `downloads.txt` with the new hash after checking the file.
    First run about 35 minutes in QEMU; about 1.6 GB added to the root (ClamAV signatures included).
 3. The stick build (`build-image.sh`) fetches Memtest86+ itself (needs `curl` and `dpkg-deb`;
-   `MEMTEST=0` leaves it out).
+   `MEMTEST=0` leaves it out). If the pinned URL is gone upstream, the build warns and goes on
+   without it; letter T then says there is no memory test on the disk.
+4. Network use: `freshclam` (ClamAV's signature update) runs once after every login when
+   online (autostart `hydra-diag-freshclam`) and again when the virus scan starts, so the stick
+   contacts ClamAV's mirrors at each login. Remove `/etc/xdg/autostart/hydra-diag-freshclam.desktop`
+   to stop that.

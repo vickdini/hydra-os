@@ -12,10 +12,20 @@ MNT=$HD_MEDIA/$DEV-rw
 mkdir -p "$MNT"
 ntfs-3g -o rw "/dev/$DEV" "$MNT" || { rmdir "$MNT"; hd_die "could not open /dev/$DEV for writing (Windows not fully shut down? Restart Windows, then shut down with Shift held)"; }
 SAM=$(ls "$MNT"/[Ww]indows/[Ss]ystem32/[Cc]onfig/SAM 2>/dev/null | head -1)
-if [ -z "$SAM" ]; then fusermount -u "$MNT"; rmdir "$MNT"; hd_die "no Windows\\System32\\config\\SAM on /dev/$DEV"; fi
-cp "$SAM" "/var/tmp/SAM-backup-$DEV-$(date +%Y%m%d-%H%M%S)"
-echo "A copy of the SAM file was kept in /var/tmp. chntpw starts now:"
+# wave16 GD begin (review 16-D 10): the SAM file must be a plain file inside the opened
+# partition (no link out of it), and its copy must be made before chntpw changes it
+closemnt() { sync; fusermount -u "$MNT" && rmdir "$MNT"; }
+if [ -z "$SAM" ]; then closemnt; hd_die "no Windows\\System32\\config\\SAM on /dev/$DEV"; fi
+real=$(realpath -e "$SAM" 2>/dev/null)
+case $real in "$MNT"/*) ;; *) closemnt; hd_die "the SAM file is not inside /dev/$DEV: refused" ;; esac
+if [ -L "$SAM" ] || [ ! -f "$real" ]; then closemnt; hd_die "the SAM file is a link or not a plain file: refused"; fi
+SAM=$real
+umask 077
+mkdir -p -m 700 /var/lib/hydra-diag/sam-backup || { closemnt; hd_die "no folder for the SAM copy"; }
+BK=$(mktemp "/var/lib/hydra-diag/sam-backup/SAM-$DEV-$(date +%Y%m%d-%H%M%S)-XXXXXX") || { closemnt; hd_die "no SAM copy file"; }
+if ! cp -- "$SAM" "$BK" || ! cmp -s -- "$SAM" "$BK"; then closemnt; hd_die "the SAM file could not be copied: nothing was changed"; fi
+echo "A copy of the SAM file is in $BK. chntpw starts now:"
+# wave16 GD end
 chntpw -i "$SAM"
-sync
-fusermount -u "$MNT" && rmdir "$MNT"
+closemnt
 echo "Done; the partition is closed."

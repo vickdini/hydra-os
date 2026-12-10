@@ -23,10 +23,21 @@ case $c in
     1) p=$(hd_pick_part "Which EFI partition holds \\EFI\\Microsoft\\Boot\\bootmgfw.efi?") || exit 1
        d=$(hd_parent "$p"); n=$(cat /sys/class/block/$p/partition)
        hydra-diag-run --disk "$d" --action "add a firmware boot entry (Windows Boot Manager on partition $n)" -- efibootmgr -c -d "/dev/$d" -p "$n" -L "Windows Boot Manager" -l '\EFI\Microsoft\Boot\bootmgfw.efi' ;;
-    2) printf 'Entry number to put first (e.g. 0001): '; read -r e
-       [ -n "$e" ] || exit 1
+    2) # wave16 GD begin (review 16-D 11): a four-digit hex entry that exists; the order is
+       # built here (no sed on what was typed); the safety prompt asks for "yes"
+       printf 'Entry number to put first (e.g. 0001): '; read -r e
+       [[ $e =~ ^[0-9A-Fa-f]{4}$ ]] || hd_die "an entry number is four hex digits (0001)"
+       e=${e^^}
+       efibootmgr | grep -qiE "^Boot$e[* ]" || hd_die "there is no boot entry Boot$e"
        cur=$(efibootmgr | sed -n 's/^BootOrder: //p')
-       printf 'New order %s. Type yes to set it: ' "$e,${cur//$e,/}"; read -r y; [ "$y" = yes ] && efibootmgr -o "$e,$(echo "$cur" | sed "s/$e,\?//; s/,$//")" ;;
+       order=$e
+       IFS=, read -ra old <<< "$cur"
+       for o in "${old[@]}"; do [[ ${o^^} =~ ^[0-9A-F]{4}$ ]] && [ "${o^^}" != "$e" ] && order="$order,${o^^}"; done
+       echo "Current order: $cur"
+       echo "New order:     $order"
+       hd_yes "Put Boot$e first in the boot order (new order $order)?" || exit 1
+       efibootmgr -o "$order" ;;
+       # wave16 GD end
     3) hydra-diag-run --strict --pick-disk --action "overwrite the boot code in the first sector (the partition table is kept)" -- install-mbr {} ;;
     4) hydra-diag-run --pick-part --action "repair NTFS faults and schedule a Windows disk check" -- ntfsfix {} ;;
 esac

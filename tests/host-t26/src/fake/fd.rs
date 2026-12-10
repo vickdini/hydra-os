@@ -170,6 +170,8 @@ impl FdTable {
                 let ino = f.lock().ino;
                 lx::locks::closed(ino);
             }
+            // wave16 GD: mirror of the kernel's close of a device descriptor
+            FileDescriptor::Device(d) => lx::locks::device_closed(&d),
             _ => {}
         }
         Ok(())

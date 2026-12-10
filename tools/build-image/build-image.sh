@@ -139,7 +139,8 @@ esp_tree() {
     log_files "$d/logs"
     # wave16 GD: Memtest86+ (start menu letter T), pinned and checked; MEMTEST=0 leaves it out
     if [ "${MEMTEST:-1}" = 1 ]; then
-        bash "$TREE/tools/diag/fetch-memtest.sh" "$d" "$R$WORK/memtest-cache" || die "Memtest86+ download failed (MEMTEST=0 builds without it)"
+        bash "$TREE/tools/diag/fetch-memtest.sh" "$d" "$R$WORK/memtest-cache" \
+            || echo "build-image: WARNING: Memtest86+ could not be fetched (the URL may be gone upstream): this image has no memory test (start menu letter T says so)" >&2   # wave16 GD (review 16-D 16)
     fi
     return 0
 }

@@ -2,6 +2,8 @@
 # Plain bash; works in a terminal and, where a desktop runs, with kdialog windows.
 
 HD_MEDIA=${HD_MEDIA:-/media/hydra-diag}
+HD_UDEV=${HD_UDEV:-/run/udev/data}   # (the tests point these elsewhere)
+HD_SYSBLOCK=${HD_SYSBLOCK:-/sys/block}
 
 hd_gui() {
     # A desktop to show windows on (and kdialog), unless HD_TEXT=1 asks for the terminal
@@ -43,7 +45,7 @@ hd_become_root() {
 # The whole disk a block device belongs to: sdb1 -> sdb, nvme0n1p2 -> nvme0n1, sdb -> sdb
 hd_parent() {
     local n=${1#/dev/}
-    if [ -e "/sys/block/$n" ]; then echo "$n"; return; fi
+    if [ -e "$HD_SYSBLOCK/$n" ]; then echo "$n"; return; fi
     local p
     p=$(lsblk -dno PKNAME "/dev/$n" 2>/dev/null | head -1)
     if [ -n "$p" ]; then echo "$p"; return; fi
@@ -56,7 +58,7 @@ hd_parent() {
 # The disks (names without /dev): SATA/USB (sd*), NVMe namespaces, SD cards, virtio
 hd_disks() {
     local b n
-    for b in /sys/block/*; do
+    for b in "$HD_SYSBLOCK"/*; do
         n=${b##*/}
         case $n in sd*|nvme*n*|mmcblk[0-9]|mmcblk[0-9][0-9]|vd*|hd*) echo "$n" ;; esac
     done
@@ -83,12 +85,20 @@ hd_size_bytes() {
     echo $((s * 512))
 }
 
+# wave16 GD begin (review 16-D 1, 6): text a drive reports (model, serial) is shown in
+# prompts and windows and written into reports: only plain printable characters are kept (no
+# quotes, $, backquotes, backslashes, < > & for kdialog's rich text, or control characters)
+hd_clean() {
+    printf '%s' "$1" | LC_ALL=C tr -cd 'A-Za-z0-9 ._:/+()#,=-' | cut -c1-64 | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+# wave16 GD end
+
 hd_model() {
     local d m
     d=$(hd_parent "$1")
-    m=$(cat "/sys/block/$d/device/model" 2>/dev/null)
+    m=$(cat "$HD_SYSBLOCK/$d/device/model" 2>/dev/null)
     [ -z "$m" ] && m=$(lsblk -dno MODEL "/dev/$d" 2>/dev/null)
-    echo "$m" | sed 's/[[:space:]]*$//'
+    hd_clean "$m"; echo
 }
 
 # The drive's serial number as the drive reports it (SMART/identify; NVMe from sysfs).
@@ -96,14 +106,15 @@ hd_model() {
 hd_serial() {
     local d s
     d=$(hd_parent "$1")
-    s=$(cat "/sys/block/$d/device/serial" 2>/dev/null)
+    s=$(cat "$HD_SYSBLOCK/$d/device/serial" 2>/dev/null)
     if [ -z "$s" ] && command -v smartctl >/dev/null 2>&1; then
         s=$(hd_root smartctl -i "/dev/$d" 2>/dev/null | sed -n 's/^Serial [Nn]umber:[[:space:]]*//p' | head -1)
     fi
     if [ -z "$s" ] && command -v hdparm >/dev/null 2>&1; then
         s=$(hd_root hdparm -I "/dev/$d" 2>/dev/null | sed -n 's/^[[:space:]]*Serial Number:[[:space:]]*//p' | head -1)
     fi
-    echo "${s:-unknown}" | sed 's/[[:space:]]*$//'
+    s=$(hd_clean "$s")
+    echo "${s:-unknown}"
 }
 
 # How the disk is attached: "USB", "NVMe", "SATA"
@@ -116,13 +127,52 @@ hd_bus() {
     case $t in sata|ata) echo SATA ;; nvme) echo NVMe ;; "") echo SATA ;; *) echo "$t" | tr a-z A-Z ;; esac
 }
 
-# Whether the disk holds the running Hydra system (its pool): Hydra refuses writes there anyway
+# Whether the disk holds the running Hydra system (its pool): tools must leave it alone.
+# wave16 GD begin (review 16-D 4): fails closed: a device that is not a plain disk (loop,
+# device-mapper, ZFS volume ...), one without a readable udev record, or one with a partition
+# that belongs to the pool of / counts as the system disk.
 hd_is_system() {
-    local d mm
+    local d mm f pool p lab
     d=$(hd_parent "$1")
-    mm=$(cat "/sys/block/$d/dev" 2>/dev/null)
-    [ -n "$mm" ] && grep -qs 'UDISKS_SYSTEM=1' "/run/udev/data/b$mm"
+    case $d in sd*|nvme*n*|mmcblk*|vd*|hd*) ;; *) return 0 ;; esac
+    mm=$(cat "$HD_SYSBLOCK/$d/dev" 2>/dev/null)
+    [ -n "$mm" ] || return 0
+    f=$HD_UDEV/b$mm
+    [ -r "$f" ] || return 0
+    grep -qs 'UDISKS_SYSTEM=1' "$f" && return 0
+    # The pool / comes from ("hydrapool/ROOT/..."): a partition labelled with its name
+    pool=$(awk '$2 == "/" { print $1; exit }' /proc/mounts 2>/dev/null)
+    pool=${pool%%/*}
+    case $pool in ""|/dev*|rootfs|overlay|none) pool="" ;; esac
+    for p in "$d" $(cd "$HD_SYSBLOCK/$d" 2>/dev/null && ls -d "$d"* 2>/dev/null); do
+        # a partition of the disk mounted at / or /boot*
+        awk -v dev="/dev/$p" '$1 == dev && ($2 == "/" || $2 ~ /^\/boot/) { f = 1 } END { exit !f }' /proc/mounts 2>/dev/null && return 0
+        [ -n "$pool" ] || continue
+        lab=$(hd_root blkid -o value -s LABEL "/dev/$p" 2>/dev/null | head -1)
+        [ "$lab" = "$pool" ] && return 0
+    done
+    return 1
 }
+
+# What identifies the disk itself, not its name: device number, size and serial. Taken when
+# the user is asked and compared again just before the tool starts (review 16-D 5).
+hd_ident() {
+    local n=${1#/dev/}
+    printf '%s %s %s\n' "$(cat "/sys/class/block/$n/dev" 2>/dev/null)" "$(hd_size_bytes "$n")" "$(hd_serial "$n")"
+}
+# wave16 GD end
+
+# wave16 GD begin (review 16-D 7): whether a partition (or disk) is in use: mounted (by its
+# name or its device number), or held by another device (a pool, device-mapper)
+hd_in_use() {
+    local n=${1#/dev/} mm
+    awk -v dev="/dev/$n" '$1 == dev { f = 1 } END { exit !f }' /proc/mounts 2>/dev/null && return 0
+    mm=$(cat "/sys/class/block/$n/dev" 2>/dev/null)
+    [ -n "$mm" ] && awk -v mm="$mm" '$3 == mm { f = 1 } END { exit !f }' /proc/self/mountinfo 2>/dev/null && return 0
+    [ -n "$(ls -A "/sys/class/block/$n/holders" 2>/dev/null)" ] && return 0
+    return 1
+}
+# wave16 GD end
 
 # One line naming a disk or partition for a warning: model, size, serial, bus, device
 hd_desc() {
@@ -183,4 +233,17 @@ hd_pick_part() {
 
 hd_info() {
     if hd_gui; then kdialog --title "Hydra diagnostics" --msgbox "$1" 2>/dev/null; else hd_say "$1"; fi
+}
+
+# wave16 GD: asks a yes/no question about a change that is not a disk's (the boot order);
+# status 0 only for "Continue" or a typed "yes"
+hd_yes() {
+    if hd_gui; then
+        kdialog --title "Hydra diagnostics: are you sure?" --warningcontinuecancel "$1" --continue-label "Continue" 2>/dev/null
+        return
+    fi
+    local a
+    printf '%s\nType yes and press Enter to go on (anything else stops): ' "$1" >&2
+    read -r a || return 1
+    [ "$a" = yes ]
 }

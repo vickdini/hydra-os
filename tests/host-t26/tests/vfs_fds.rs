@@ -84,6 +84,30 @@ fn fcntl_record_locks_go_to_locks() {
     assert_eq!(sys(72, &[fd, 37, fl]), EAGAIN);
 }
 
+// wave16 GD begin (review 16-D 8): locks on a block device are kept per device and go with
+// the descriptor (two writers of /dev/sdb1 no longer both get the lock).
+#[test]
+fn fcntl_locks_on_devices() {
+    let _e = setup();
+    let rdev = lx::chardev::makedev(8, 17);
+    let a: Arc<dyn lx::chardev::CharDevice> = Arc::new(lx::chardev::TestDev::new("/dev/sdb1", rdev));
+    let b: Arc<dyn lx::chardev::CharDevice> = Arc::new(lx::chardev::TestDev::new("/dev/sdb1", rdev));
+    let fa = install(FileDescriptor::Device(a)) as u64;
+    let fb = install(FileDescriptor::Device(b)) as u64;
+    let fl = buf(32);
+    write(fl, &[1u8, 0, 0, 0]); // F_WRLCK, SEEK_SET, start 0, len 0
+    assert_eq!(sys(72, &[fa, 37, fl]), 0); // F_OFD_SETLK
+    assert_eq!(sys(72, &[fb, 37, fl]), EAGAIN);
+    // Closing the holder frees the device
+    task::with_current_fds_mut(|f| f.close(fa as usize)).unwrap();
+    assert_eq!(sys(72, &[fb, 37, fl]), 0);
+    // A device without a number is still refused as before
+    let z: Arc<dyn lx::chardev::CharDevice> = Arc::new(lx::chardev::TestDev::new("/dev/x", 0));
+    let fz = install(FileDescriptor::Device(z)) as u64;
+    assert!(sys(72, &[fz, 37, fl]) < 0);
+}
+// wave16 GD end
+
 #[test]
 fn close_range_call() {
     let _e = setup();

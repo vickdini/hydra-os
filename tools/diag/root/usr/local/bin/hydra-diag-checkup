@@ -29,8 +29,15 @@ if [ -z "$OUT" ]; then
 fi
 STAMP=$(date +%Y-%m-%d-%H%M)
 BASE=$OUT/hydra-checkup-$STAMP
+# wave16 GD begin (review 16-D 12): root writes the report into a folder others may write
+# to (/var/tmp): new files only (noclobber: never through a link someone left there)
+n=1
+while [ -e "$BASE.txt" ] || [ -L "$BASE.txt" ] || [ -e "$BASE.html" ] || [ -L "$BASE.html" ]; do
+    BASE=$OUT/hydra-checkup-$STAMP-$n; n=$((n + 1))
+done
 TXT=$BASE.txt HTML=$BASE.html
-: > "$TXT"
+( set -C; : > "$TXT" && : > "$HTML" ) || hd_die "cannot create the report in $OUT"
+# wave16 GD end
 SUMMARY=()   # "STATE|what|detail"
 sec_n=0
 SECTIONS=$(mktemp -d)
@@ -58,12 +65,14 @@ note OK "Memory" "${mem_total} MiB usable"
 # Disks
 for d in $(hd_disks); do
     desc=$(hd_desc "$d")
+    # wave16 GD (review 16-D 1): the drive's text reaches the commands as variables, never
+    # as part of the command line
+    export HD_DESC=$desc HD_D=$d HD_CTL=${d%n*}
     if [[ $d == nvme* ]]; then
-        ctl=${d%n*}
-        section "Disk $d: NVMe health" "echo '$desc'; smartctl -a /dev/$d; echo; nvme smart-log /dev/$ctl"
+        section "Disk $d: NVMe health" 'printf "%s\n" "$HD_DESC"; smartctl -a "/dev/$HD_D"; echo; nvme smart-log "/dev/$HD_CTL"'
         f=$SECTIONS/$(printf '%03d' $sec_n).out
     else
-        section "Disk $d: SMART" "echo '$desc'; smartctl -x /dev/$d || smartctl -a /dev/$d"
+        section "Disk $d: SMART" 'printf "%s\n" "$HD_DESC"; smartctl -x "/dev/$HD_D" || smartctl -a "/dev/$HD_D"'
         f=$SECTIONS/$(printf '%03d' $sec_n).out
     fi
     if grep -qE "overall-health self-assessment test result: PASSED|SMART Health Status: OK" "$f"; then
@@ -131,7 +140,7 @@ note INFO "Error messages" "$nerr lines with error/warning words since start (se
     echo
     for s in "${SUMMARY[@]}"; do IFS='|' read -r st w dt <<< "$s"; printf '%-5s %-22s %s\n' "$st" "$w" "$dt"; done
     cat "$TXT"
-} > "$TXT.new" && mv "$TXT.new" "$TXT"
+} > "$SECTIONS/txt.new" && cat "$SECTIONS/txt.new" > "$TXT"   # wave16 GD: (no fixed temp name beside the report)
 
 esc() { sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
 {
