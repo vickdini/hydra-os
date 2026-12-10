@@ -15,8 +15,29 @@ hd_die() { hd_say "hydra-diag: $*"; exit 1; }
 # Runs a command as root (sudo asks in the terminal when needed)
 hd_root() {
     if [ "$(id -u)" = 0 ]; then "$@"
-    elif [ -t 0 ] || (: < /dev/tty) 2>/dev/null; then sudo "$@"
+    elif [ -t 0 ]; then sudo "$@"
     else sudo -n "$@" 2>/dev/null; fi   # no terminal to ask in: only when no password is needed
+}
+
+# Re-runs the script ("$0" "$@" as arguments) as root, unless it is root already. In a
+# terminal sudo asks; without one (started from the menu) a KDE password window asks, for
+# sudo. Not pkexec: Hydra's session has no polkit agent, and pkexec's own text agent would
+# ask on the console (Hydra opens /dev/tty without a controlling terminal). Cancelled or
+# three wrong passwords: exits with status 1.
+hd_become_root() {
+    [ "$(id -u)" = 0 ] && return 0
+    if [ -t 0 ]; then exec sudo -E "$@"; fi
+    hd_gui || return 0
+    local try pw
+    for try in 1 2 3; do
+        pw=$(kdialog --title "Hydra diagnostics" --password "This needs the administrator's password (your own password).") || { hd_say "Cancelled: nothing was changed."; exit 1; }
+        if printf '%s\n' "$pw" | sudo -S -p '' -v 2>/dev/null; then
+            printf '%s\n' "$pw" | sudo -S -p '' -E "$@"
+            exit $?
+        fi
+        kdialog --title "Hydra diagnostics" --sorry "Wrong password." 2>/dev/null
+    done
+    exit 1
 }
 
 # The whole disk a block device belongs to: sdb1 -> sdb, nvme0n1p2 -> nvme0n1, sdb -> sdb

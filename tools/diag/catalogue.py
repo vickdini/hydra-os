@@ -67,7 +67,7 @@ TOOLS = [
     ("boot", "osprober", "Find installed systems", "os-prober: Windows, Linux and other systems on the disks", "root", "os-prober", "computer"),
     ("boot", "refind", "Install rEFInd onto a disk", "rEFInd boot menu onto a PC's EFI partition (asks first)", "guard", "--pick-part --root --action 'install the rEFInd boot menu into this EFI partition' -- refind-install --usedefault {}", "system-reboot"),
     # Disk health
-    ("health", "gsmartcontrol", "GSmartControl", "Disk health (SMART) with a window", "gui", "gsmartcontrol-root", "gsmartcontrol"),
+    ("health", "gsmartcontrol", "GSmartControl", "Disk health (SMART) with a window", "gui", "hydra-diag-asroot gsmartcontrol", "gsmartcontrol"),
     ("health", "smartctl", "SMART report of every disk", "smartctl -a for each disk", "root", "bash -c 'for d in $(lsblk -dnpo NAME); do echo \"=== $d\"; smartctl -a $d; done'", "drive-harddisk"),
     ("health", "nvme", "NVMe health", "nvme list and smart-log of each NVMe drive", "root", "bash -c 'nvme list; for c in /dev/nvme[0-9]; do [ -e $c ] && nvme smart-log $c; done'", "drive-harddisk"),
     ("health", "hdparm", "Drive details (hdparm -I)", "Identify data of each SATA drive", "root", "bash -c 'for d in /dev/sd?; do echo \"=== $d\"; hdparm -I $d; done'", "drive-harddisk"),
@@ -76,8 +76,7 @@ TOOLS = [
     ("health", "kdiskmark", "KDiskMark", "Disk speed test", "gui", "kdiskmark", "kdiskmark"),
     ("health", "fio", "fio", "Flexible disk speed tests (shell)", "term", "bash -c 'fio --help | head; exec bash'", "speedometer"),
     # Partitions
-    ("partitions", "gparted", "GParted", "Partition editor (asks first, names the disks)", "guard", "--all --action 'change, move or delete partitions' -- gparted", "gparted"),
-    ("partitions", "partitionmanager", "KDE Partition Manager", "Partition editor (asks first, names the disks)", "guard", "--all --action 'change, move or delete partitions' -- partitionmanager", "partitionmanager"),
+    ("partitions", "gparted", "GParted", "Partition editor (asks first, names the disks)", "guard", "--all --action 'change, move or delete partitions' -- /usr/libexec/gpartedbin", "gparted"),
     ("partitions", "parted", "Partition list (parted -l)", "Every disk's partition table", "root", "parted -l", "partitionmanager"),
     ("partitions", "gdisk", "gdisk / sgdisk", "GPT partition tool (asks first)", "guard", "--pick-disk --root --action 'change the GPT partition table' -- gdisk {}", "partitionmanager"),
     ("partitions", "fsck", "Check a file system", "Read-only check first; repair only after asking", "term", "hydra-diag-fsck", "tools-check-spelling"),
@@ -114,7 +113,7 @@ TOOLS = [
     ("network", "nettest", "Network test", "Addresses, gateway, internet, name lookup, speed", "term", "bash -c 'ip -br addr; ip route; ping -c 3 1.1.1.1; getent hosts example.com; speedtest-cli --simple'", "network-wired"),
     ("network", "zenmap", "Zenmap (nmap)", "Network scanner with a window", "gui", "zenmap", "zenmap"),
     ("network", "nmap", "nmap", "Network scanner (shell)", "root", "bash -c 'export NMAP_UNPRIVILEGED=1; echo \"nmap uses connect scans here (-sT): Hydra has no raw IP sockets yet\"; nmap --help | head -20; exec bash'", "network-wired"),
-    ("network", "wireshark", "Wireshark", "Packet capture and analysis", "gui", "pkexec env DISPLAY=$DISPLAY WAYLAND_DISPLAY=$WAYLAND_DISPLAY XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR wireshark", "org.wireshark.Wireshark"),
+    ("network", "wireshark", "Wireshark", "Packet capture and analysis", "gui", "hydra-diag-asroot wireshark", "org.wireshark.Wireshark"),
     ("network", "tcpdump", "tcpdump", "Captures 50 packets on the first network card", "root", "tcpdump -c 50 -n", "network-wired"),
     ("network", "mtr", "mtr", "Route and packet loss to a host", "term", "bash -c 'mtr 1.1.1.1 || { echo \"mtr needs raw ICMP sockets, which Hydra lacks; ping instead:\"; ping -c 10 1.1.1.1; }'", "network-wired"),
     ("network", "iperf3", "iperf3", "Network throughput (shell)", "term", "bash -c 'iperf3 --help | head; exec bash'", "network-wired"),
@@ -182,7 +181,8 @@ def exec_line(kind, cmd, name):
         return f"{T} '{name}' sudo {cmd}"
     if kind == "guard":
         # a text tool behind the prompt runs in Konsole (the prompt then asks in it too)
-        gui_tools = ("gparted", "partitionmanager", "clonezilla-gui")
+        # (gpartedbin: the gparted wrapper stops at its systemd/udisks steps on Hydra)
+        gui_tools = ("/usr/libexec/gpartedbin", "partitionmanager", "clonezilla-gui")
         last = cmd.split(" -- ", 1)[1].split()[0]
         if last in gui_tools:
             return f"{R} {cmd}"

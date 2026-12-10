@@ -10,7 +10,7 @@ stick and makes them usable.
 |---|---|
 | Install script run at deploy (packages + pinned downloads + Hydra's helper files) | `tools/diag/install-diag-tools.sh`, `packages.txt`, `downloads.txt`, payload from `tools/diag/make-payload.sh` |
 | Memtest86+ 8.00 (EFI, GPL-2.0) as start menu letter **T** | `src/arch/bootopts.rs`, `src/arch/bootwords.rs`, `tools/diag/fetch-memtest.sh`, `tools/build-image/build-image.sh` (`esp_tree`) |
-| "Diagnostics & Rescue" menu: 18 folders, 109 launchers | `tools/diag/catalogue.py` (generates the `.desktop`, `.directory` and `.menu` files) |
+| "Diagnostics & Rescue" menu: 18 folders, 108 launchers + one folder view | `tools/diag/catalogue.py` (generates the `.desktop`, `.directory` and `.menu` files) |
 | Safety prompt | `hydra-diag-confirm`, `hydra-diag-run` |
 | Foreign disks (read-only by default) | `hydra-diag-mount` |
 | Full checkup report | `hydra-diag-checkup` |
@@ -59,7 +59,7 @@ Hydra and its output was checked; GUI tools were started under KDE where noted.
 
 | Category | Tool | Status |
 |---|---|---|
-| Checkup | Full checkup (`hydra-diag-checkup`) | works: text + HTML report, copy to a USB stick (save flow), SMART of every disk, memory, sensors, battery, network, stress, memtester, boot errors |
+| Checkup | Full checkup (`hydra-diag-checkup`) | works: text + HTML report (saving to a USB stick is offered; not tried with a stick), SMART of every disk, memory, sensors, battery, network, stress, memtester, boot errors |
 | Checkup | Memtest86+ 8.00 (start menu T) | works (QEMU/OVMF; not tried on real hardware) |
 | Checkup | memtester | works |
 | Foreign disks | NTFS (ntfs-3g, SATA and NVMe) | works, read-only by default; `--rw` after the prompt (written file read back) |
@@ -77,33 +77,62 @@ Hydra and its output was checked; GUI tools were started under KDE where noted.
 | Boot | os-prober | works (device-mapper warnings) |
 | Boot | rEFInd, grub-efi, mbr, wimtools | installed; `boot-repair` and `ms-sys` are not in Ubuntu 26.04 (replaced by `hydra-diag-bootrepair`) |
 | Disk health | smartctl (SATA, NVMe), nvme-cli, hdparm -I, badblocks | works (QEMU's disk rejects READ LOG EXT, harmless) |
-| Disk health | GSmartControl, KDiskMark, f3, fio | installed |
+| Disk health | GSmartControl (`hydra-diag-asroot`), f3, fio | installed |
+| Disk health | KDiskMark | installed; its cache-drop helper needs a polkit agent (not tested) |
 | Partitions | parted, gdisk, fdisk, e2fsck, fsck.fat, ntfsfix | works |
-| Partitions | GParted, KDE Partition Manager | installed (GUI) |
+| Partitions | GParted | works from the menu (password window, prompt, then GParted; started as `gpartedbin`, the `gparted` wrapper stops at its systemd/udisks steps) |
+| Partitions | KDE Partition Manager | missing: needs a polkit agent (KAuth), which Hydra's session lacks; refuses to run as root. Replaced by GParted (launcher removed) |
 | Recovery | TestDisk, PhotoRec, foremost, The Sleuth Kit | works |
 | Recovery | scalpel, ext4magic, extundelete, ntfsundelete, safecopy, ddrescueview | installed |
 | Hardware | inxi, lshw, hwinfo, dmidecode, lspci, cpu-x | works (cpu-x: no board data in QEMU, which has no DMI type 2) |
 | Hardware | sensors | works; no sensors in a VM |
 | Hardware | HardInfo2 | works with limits: its report takes over 2 minutes |
-| Hardware | vulkaninfo (lavapipe), glxinfo | works (needs the desktop for glxinfo) |
+| Hardware | vulkaninfo (lavapipe), glxinfo | works (glxinfo under KDE: llvmpipe) |
 | Stress | stress-ng, sysbench, 7-Zip benchmark | works (stress-ng warns that `/sys/devices/system/cpu/cpuN` is missing) |
-| Stress | s-tui, glmark2, vkmark | installed |
+| Stress | glmark2 | works under KDE (llvmpipe) |
+| Stress | s-tui, vkmark | installed |
 | Network | ip, ping, tcpdump, tshark, speedtest-cli, curl | works |
 | Network | nmap | works with limits: connect scans only (`NMAP_UNPRIVILEGED=1` in the launcher); Hydra has no raw IP sockets |
 | Network | mtr | missing: needs raw ICMP sockets; the launcher falls back to ping |
 | Network | ethtool | missing: Hydra does not answer `SIOCETHTOOL`; the launcher shows `ip -s link` |
-| Network | Wireshark, Zenmap, FileZilla, Remmina, RustDesk 1.5.5, ssh, iperf3 | installed (GUI not tested) |
+| Network | Wireshark (as root through `hydra-diag-asroot`), Zenmap, FileZilla, Remmina, RustDesk 1.5.5, ssh, iperf3 | installed (GUI not tested) |
 | Passwords | chntpw (behind the prompt), hivexsh, reged | works (help output; no Windows test disk) |
 | Encryption | VeraCrypt 1.26.31, cryptsetup | installed (VeraCrypt volumes need device mapper: not usable) |
 | Windows | Offline Windows report, RegRipper | works (no Windows install to read; error path checked) |
 | Wipe | nwipe, blkdiscard (behind the prompt) | works (blkdiscard on NVMe) |
-| Wipe | shred | replaced by GNU `gnushred`: Ubuntu's Rust `shred` refuses devices ("Not a file") |
+| Wipe | shred | replaced by GNU `gnushred` (works on a partition): Ubuntu's Rust `shred` refuses devices ("Not a file") |
 | Cleanup | BleachBit, ncdu | works |
-| Sticks | Ventoy 1.1.19, WoeUSB 5.2.4, ISO Image Writer, `hydra-diag-writeimage` | installed (no stick written) |
+| Sticks | Ventoy 1.1.19, WoeUSB 5.2.4, `hydra-diag-writeimage` | installed (no stick written) |
+| Sticks | KDE ISO Image Writer | installed; writes through a polkit helper, so it probably fails without a polkit agent (not tested) |
 | Files | Dolphin, Ark, Kate, Okular, Gwenview, Konsole, mc, 7z, htop/btop | works |
-| Windows tools (Wine) | NirSoft OfflineRegistryView, FullEventLogView, BlueScreenView, WinPrefetchView; 7-Zip for Windows | downloaded (licences allow passing them on) |
+| Windows tools (Wine) | NirSoft BlueScreenView | works under Wine in KDE |
+| Windows tools (Wine) | NirSoft OfflineRegistryView, FullEventLogView, WinPrefetchView; 7-Zip for Windows | downloaded (licences allow passing them on), not started |
 | Windows tools | ProduKey, R-Linux and others | listed with download links in `windows-tools.html` (ProduKey blocked by Windows Defender, R-Linux licence not checked) |
 | Missing in Ubuntu 26.04 | ms-sys, boot-repair, hfsfuse, hddtemp, nvtop, apfs-fuse | not available; VeraCrypt and WoeUSB come as pinned downloads |
+
+## The menu under KDE
+
+Kickoff shows "Diagnostics & Rescue" as one category; Plasma 6's Kickoff lists the tools of
+its subfolders as one flat, alphabetical list (with each tool's description). The 18 folders
+are there for the other menus and for Dolphin: the first entry, "Diagnostics & Rescue by
+category", opens `applications:/HydraDiag/` in Dolphin, one folder per category. The
+`.desktop` files are executable so Dolphin starts them without asking.
+
+Tools that change disks become root once at the start (sudo in a terminal; from the menu a
+KDE password window for sudo, `hd_become_root`), then show the prompt: a warning window with Continue/Cancel
+and, for wipes, a second window where the disk's name must be typed.
+
+## Hydra issues found (not fixed here)
+
+- No polkit authentication agent runs in the KDE session: `pkexec` and KAuth programs (KDE
+  Partition Manager, ISO Image Writer, KDiskMark's helper, `gsmartcontrol-root`, Discover's
+  privileged steps) cannot ask for the password. The diagnostics use sudo with a kdialog
+  password window instead.
+- `/dev/tty` opens the console for a process without a controlling terminal while no Linux
+  session holds the console (`console_is_ctty` with `attached == 0`); Linux gives ENXIO. sudo
+  and pkexec's text agent then ask on the Hydra console, invisible under KDE.
+- udev's `ID_SERIAL_SHORT` for SATA disks is made up (`HYDRA0`, `HYDRA1`), not the drive's
+  serial; lsblk and udisks show it. The prompt reads the real one with smartctl/hdparm.
 
 ## Hydra fixes made for the tools
 

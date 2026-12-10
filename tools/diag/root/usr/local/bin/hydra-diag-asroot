@@ -1,0 +1,8 @@
+#!/bin/bash
+# hydra-diag-asroot COMMAND [ARGS...]: runs a program as root, asking for the password in a
+# terminal (sudo) or, from the menu, in a KDE window (see hd_become_root).
+. /usr/local/lib/hydra-diag/lib.sh
+[ $# -gt 0 ] || hd_die "usage: hydra-diag-asroot COMMAND [ARGS...]"
+[ "$(id -u)" = 0 ] && exec "$@"
+hd_become_root "$0" "$@"
+hd_die "no terminal or desktop to ask for the password in"
