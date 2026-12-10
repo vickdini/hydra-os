@@ -164,7 +164,9 @@ fn sysfs_and_ustat() {
     assert_eq!(admin::dispatch(139, [3, 0, 0, 0, 0, 0]), admin::FS_TYPES.len() as i64);
     assert_eq!(admin::dispatch(139, [4, 0, 0, 0, 0, 0]), -22);
     let t = admin::filesystems_text();
-    assert!(t.starts_with("nodev\tsysfs\n") && t.ends_with("\tzfs\n"));
+    assert!(t.starts_with("nodev\tsysfs\n") && t.contains("\tzfs\n"));
+    // wave16 GD: FUSE types after zfs (ntfs-3g reads them)
+    assert!(t.ends_with("nodev\tfuse\n\tfuseblk\n"));
     // ustat of the pool's device (8:1)
     let mut u = [0u8; 32];
     assert_eq!(admin::dispatch(136, [(8 << 8) | 1, u.as_mut_ptr() as u64, 0, 0, 0, 0]), 0);

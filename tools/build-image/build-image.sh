@@ -31,7 +31,8 @@
 #
 # Needs: the kernel and boot files built in the tree (cargo build --release, make build), the
 # QEMU root /opt/u2604 (qemu, OVMF, python3, zstd) and, in WSL itself, gcc, sfdisk, mtools,
-# dosfstools, xorriso. Work files: /opt/u2604/root/pool/f-work, results: /opt/u2604/root/pool/f-out
+# dosfstools, xorriso, curl and dpkg-deb (wave16 GD: Memtest86+ for the start menu, see
+# tools/diag/fetch-memtest.sh; MEMTEST=0 leaves it out). Work files: /opt/u2604/root/pool/f-work, results: /opt/u2604/root/pool/f-out
 # (WORK, OUT override; paths as seen inside /opt/u2604). TREE: the source tree (default: the
 # one this script is in). PORT: the web server the VMs fetch from (default 8731).
 set -euo pipefail
@@ -136,6 +137,10 @@ esp_tree() {
     mkdir -p "$d/hydra"
     printf '# Hydra start menu: shown at every start; entry 1 starts after this many seconds.\r\ntimeout=3\r\n' > "$d/hydra/menu"
     log_files "$d/logs"
+    # wave16 GD: Memtest86+ (start menu letter T), pinned and checked; MEMTEST=0 leaves it out
+    if [ "${MEMTEST:-1}" = 1 ]; then
+        bash "$TREE/tools/diag/fetch-memtest.sh" "$d" "$R$WORK/memtest-cache" || die "Memtest86+ download failed (MEMTEST=0 builds without it)"
+    fi
     return 0
 }
 

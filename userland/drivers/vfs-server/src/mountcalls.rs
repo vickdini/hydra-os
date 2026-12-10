@@ -190,7 +190,7 @@ fn ns0_mount(cx: &Cx, admin: bool) -> Result<i64, i64> {
     let c = &cx.c;
     let a = cx.args;
     let fstype = if a[2] != 0 { cx.user_cstr(a[2])? } else { alloc::vec::Vec::new() };
-    let fuse = fstype == b"fuse" || fstype.starts_with(b"fuse.");
+    let fuse = core::str::from_utf8(&fstype).is_ok_and(ktab::is_fuse_type); // wave16 GD: also fuseblk
     if !fuse || a[3] & MS_REMOUNT_BIND_MOVE != 0 || !admin {
         return Err(EPERM);
     }

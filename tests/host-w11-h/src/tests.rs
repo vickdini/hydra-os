@@ -384,6 +384,12 @@ fn menu_file_and_keys() {
     assert!(RUN13_BOTH.contains("fwidt=on") && RUN13_BOTH.contains("fwmem=new"));
     // wave12 GV: entry 0 = high=off; safe mode includes it
     assert_eq!(menu_choice('0'), Some(HIGH_OFF));
+    // wave16 GD: letter T = the memory test (not a boot word: the menu starts Memtest86+)
+    assert_eq!(menu_choice('t'), Some(MEMTEST));
+    assert_eq!(menu_choice('T'), Some(MEMTEST));
+    assert!(MEMTEST_PATH.starts_with("\\EFI\\") && MEMTEST_PATH.len() < 64 && MEMTEST_PATH.ends_with(".efi"));
+    let mut m = Menu::new(5);
+    assert_eq!(m.step(Some(MenuKey::Char('t'))), Some(MEMTEST));
     assert!(HIGH_OFF.contains("high=off") && SAFE.contains("high=off") && SAFE_CONSOLE.contains("high=off"));
     assert!(ONLY_CPUS1.contains("cpus=1") && !ONLY_CPUS1.contains("pcid") && !ONLY_CPUS1.contains("iommu"));
     assert!(ONLY_NOPCID.contains("pcid=off") && !ONLY_NOPCID.contains("cpus") && !ONLY_NOPCID.contains("iommu"));

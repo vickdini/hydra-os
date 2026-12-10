@@ -130,6 +130,41 @@ fn read_small(path: &str, buf: &mut [u8]) -> Option<usize> {
     Some(n)
 }
 
+// wave16 GD begin
+#[cfg(target_os = "uefi")]
+/// Starts Memtest86+ ([`bootwords::MEMTEST_PATH`]) through the firmware's LoadImage and
+/// StartImage. It takes the machine over and restarts it when the user leaves it; this
+/// returns only if the program could not be read or started (with a line on the screen).
+fn run_memtest() {
+    use uefi::boot::{AllocateType, LoadImageSource, MemoryType};
+    let pages = bootwords::MEMTEST_MAX / 4096;
+    let Ok(buf) = uefi::boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages) else {
+        out("\r\n  The memory test could not start (no memory for it).   ");
+        return;
+    };
+    // SAFETY: `pages` pages the firmware just gave us, identity-mapped, ours until freed below.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf.as_ptr(), bootwords::MEMTEST_MAX) };
+    match read_small(bootwords::MEMTEST_PATH, slice) {
+        Some(n) if n > 0 && n < bootwords::MEMTEST_MAX => {
+            out("\r\n\r\n  Starting the memory test (Memtest86+)...\r\n");
+            match uefi::boot::load_image(uefi::boot::image_handle(), LoadImageSource::FromBuffer { buffer: &slice[..n], file_path: None }) {
+                Ok(h) => {
+                    let r = uefi::boot::start_image(h);
+                    let _ = uefi::boot::unload_image(h);
+                    if r.is_err() {
+                        out("\r\n  The memory test stopped with an error.   ");
+                    }
+                }
+                Err(_) => out("\r\n  The memory test file is damaged (the firmware refused it).   "),
+            }
+        }
+        _ => out("\r\n  The memory test file could not be read.   "),
+    }
+    // SAFETY: the pages allocated above; the image (if any) was copied by LoadImage.
+    let _ = unsafe { uefi::boot::free_pages(buf, pages) };
+}
+// wave16 GD end
+
 #[cfg(target_os = "uefi")]
 /// Writes `s` on the firmware's text screen.
 fn out(s: &str) {
@@ -166,7 +201,18 @@ fn menu(wait: u32) -> Option<&'static str> {
         out("    I  Copy only the installer into memory\r\n");
         out("    S  Run from the USB stick (copy nothing into memory)\r\n\r\n");
     }
-    let keys = if live { "0 to 9, M, I or S" } else { "0 to 9" };
+    // wave16 GD begin: the memory test, when the boot volume has it (the diagnostics stick)
+    let memtest = read_small(bootwords::MEMTEST_PATH, &mut [0u8; 16]).is_some();
+    if memtest {
+        out("    T  Memory test (Memtest86+): runs instead of Hydra; restart to leave it\r\n\r\n");
+    }
+    let keys = match (live, memtest) {
+        (true, true) => "0 to 9, M, I, S or T",
+        (true, false) => "0 to 9, M, I or S",
+        (false, true) => "0 to 9 or T",
+        (false, false) => "0 to 9",
+    };
+    // wave16 GD end
     // wave15 GR end
     if wait == 0 {
         return None;
@@ -192,6 +238,20 @@ fn menu(wait: u32) -> Option<&'static str> {
             Key::Special(_) => MenuKey::Special,
         });
         if let Some(words) = m.step(key) {
+            // wave16 GD begin: T starts Memtest86+; back here only if it could not start
+            if words == bootwords::MEMTEST {
+                if memtest {
+                    run_memtest();
+                } else {
+                    out("\r\n  There is no memory test on this disk.   ");
+                }
+                m.counting = false;
+                m.idle = 0;
+                was_counting = false;
+                let _ = uefi::boot::set_watchdog_timer(0, 0x10000, None);
+                continue;
+            }
+            // wave16 GD end
             out("\r\n\r\n");
             if !words.is_empty() {
                 out("  Starting with: ");

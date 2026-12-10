@@ -682,7 +682,9 @@ pub fn ns0_forget(root: u64) -> bool {
 }
 // wave10 GV2 end
 
-/// Whether `fstype` is a FUSE file system type (`fuse`, `fuse.<name>`).
+/// Whether `fstype` is a FUSE file system type (`fuse`, `fuse.<name>`; wave16 GD: also
+/// `fuseblk`, `fuseblk.<name>`: ntfs-3g and fuse2fs on a block device, which they open
+/// themselves).
 pub fn is_fuse_type(fstype: &str) -> bool {
-    fstype == "fuse" || fstype.starts_with("fuse.")
+    fstype == "fuse" || fstype.starts_with("fuse.") || fstype == "fuseblk" || fstype.starts_with("fuseblk.") // wave16 GD
 }
