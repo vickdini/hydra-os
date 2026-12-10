@@ -91,7 +91,9 @@ fn paths_normalize_and_rebase_as_the_kernel() {
 fn small_rules() {
     assert!(is_fuse_type("fuse"));
     assert!(is_fuse_type("fuse.sshfs"));
-    assert!(!is_fuse_type("fuseblk"));
+    // wave16 GD: fuseblk (ntfs-3g, fuse2fs on a block device) is FUSE too
+    assert!(is_fuse_type("fuseblk") && is_fuse_type("fuseblk.ntfs"));
+    assert!(!is_fuse_type("fusectl") && !is_fuse_type("fuseblkx"));
     assert_eq!(serves_of("proc"), Some("/proc"));
     assert_eq!(serves_of("cgroup"), Some("/sys/fs/cgroup"));
     assert_eq!(serves_of("mqueue"), None);

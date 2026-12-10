@@ -396,6 +396,36 @@ int main(void) {
     check(stat(mnt, &st) == 0 && st.st_ino == under.st_ino && st.st_dev == under.st_dev, "the directory below shows again");
     rmdir(mnt);
 
+    // wave16 GD: /proc/filesystems lists fuse and fuseblk (ntfs-3g chooses by it), and a
+    // fuseblk mount (ntfs-3g, fuse2fs on a block device) works like a fuse one
+    FILE *pf = fopen("/proc/filesystems", "r");
+    int has_fuse = 0, has_blk = 0;
+    while (pf && fgets(buf, sizeof buf, pf)) {
+        has_fuse |= !strcmp(buf, "nodev\tfuse\n");
+        has_blk |= !strcmp(buf, "\tfuseblk\n");
+    }
+    if (pf) fclose(pf);
+    check(has_fuse && has_blk, "/proc/filesystems: nodev fuse and fuseblk");
+    mkdir(mnt, 0755);
+    fd = open("/dev/fuse", O_RDWR);
+    snprintf(opts, sizeof opts, "fd=%d,rootmode=40000,user_id=0,group_id=0,blksize=4096", fd);
+    m = mount("/dev/fakeblk", mnt, "fuseblk", MS_NOSUID | MS_NODEV, opts);
+    check(fd >= 0 && m == 0, "mount fuseblk");
+    if (m == 0) {
+        daemon = fork();
+        if (daemon == 0) serve();
+        close(fd);
+        check(read_file("/tmp/fusetest.mnt/hello", buf, sizeof buf) == 11, "read through the fuseblk mount");
+        mf = fopen("/proc/mounts", "r");
+        listed = 0;
+        while (mf && fgets(buf, sizeof buf, mf)) listed |= strstr(buf, "/dev/fakeblk /tmp/fusetest.mnt fuseblk") != NULL;
+        if (mf) fclose(mf);
+        check(listed, "/proc/mounts lists the fuseblk mount");
+        check(umount2(mnt, 0) == 0, "umount fuseblk");
+        waitpid(daemon, &status, 0);
+    }
+    rmdir(mnt);
+
     printf(fails ? "FUSE TEST FAILED (%d)\n" : "FUSE TEST PASSED\n", fails);
     return fails != 0;
 }
