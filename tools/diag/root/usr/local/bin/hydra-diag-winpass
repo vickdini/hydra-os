@@ -1,0 +1,21 @@
+#!/bin/bash
+# hydra-diag-winpass: resets or unlocks a local Windows account with chntpw, on an offline
+# Windows disk. Asks first (safety prompt, the disk must be typed), then opens the Windows
+# partition for writing, runs chntpw's menu on its SAM file and closes the partition again.
+# Windows must have been shut down fully (no Fast Startup / hibernation), or ntfs-3g refuses.
+. /usr/local/lib/hydra-diag/lib.sh
+[ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
+DEV=${1#/dev/}
+[ -n "$DEV" ] || DEV=$(hd_pick_part "Which partition holds Windows (for the password reset)?") || exit 1
+hydra-diag-confirm --strict --tool "Windows password reset (chntpw)" --action "change Windows account passwords in the registry of this Windows installation" "$DEV" || exit 1
+MNT=$HD_MEDIA/$DEV-rw
+mkdir -p "$MNT"
+ntfs-3g -o rw "/dev/$DEV" "$MNT" || { rmdir "$MNT"; hd_die "could not open /dev/$DEV for writing (Windows not fully shut down? Restart Windows, then shut down with Shift held)"; }
+SAM=$(ls "$MNT"/[Ww]indows/[Ss]ystem32/[Cc]onfig/SAM 2>/dev/null | head -1)
+if [ -z "$SAM" ]; then fusermount -u "$MNT"; rmdir "$MNT"; hd_die "no Windows\\System32\\config\\SAM on /dev/$DEV"; fi
+cp "$SAM" "/var/tmp/SAM-backup-$DEV-$(date +%Y%m%d-%H%M%S)"
+echo "A copy of the SAM file was kept in /var/tmp. chntpw starts now:"
+chntpw -i "$SAM"
+sync
+fusermount -u "$MNT" && rmdir "$MNT"
+echo "Done; the partition is closed."

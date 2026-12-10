@@ -1,0 +1,21 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Windows tools for the diagnostics stick</title>
+<style>body{font-family:sans-serif;margin:2em;max-width:60em}td,th{border:1px solid #bbb;padding:.3em .6em}table{border-collapse:collapse}</style></head><body>
+<h1>Windows tools</h1>
+<p>Hydra runs Windows programs with Wine. The stick carries only tools whose licences allow passing them on
+(NirSoft freeware, 7-Zip): see <b>Diagnostics &amp; Rescue &gt; Windows tools (Wine)</b>.
+The tools below may not be put on the stick by us; download them yourself (they then run with
+<code>wine FILE.exe</code>, from Dolphin with a double click).
+Tools that load their own Windows kernel drivers (CPU-Z, HWiNFO, CrystalDiskInfo's SMART, GPU-Z, AIDA64,
+Victoria, HD Tune) do not work under Wine at all: use the Linux tools of the same folder instead.</p>
+<table><tr><th>Tool</th><th>What for</th><th>Under Wine</th><th>Download</th></tr>
+<tr><td>Sysinternals Autoruns</td><td>Startup entries of an offline Windows (File &gt; Analyze Offline System)</td><td>not tested</td><td><a href="https://learn.microsoft.com/sysinternals/downloads/autoruns">learn.microsoft.com</a></td></tr>
+<tr><td>Sysinternals Suite</td><td>Many small tools (licence forbids redistribution)</td><td>most need a live Windows</td><td><a href="https://learn.microsoft.com/sysinternals/downloads/sysinternals-suite">learn.microsoft.com</a></td></tr>
+<tr><td>ProduKey (NirSoft)</td><td>Windows product key of an offline Windows</td><td>not tested (Windows Defender flags the download)</td><td><a href="https://www.nirsoft.net/utils/product_cd_key_viewer.html">nirsoft.net</a></td></tr>
+<tr><td>NirLauncher (NirSoft)</td><td>All 200+ NirSoft tools</td><td>many work</td><td><a href="https://launcher.nirsoft.net/">launcher.nirsoft.net</a></td></tr>
+<tr><td>Notepad++</td><td>Text editor (Kate is on the stick)</td><td>works upstream</td><td><a href="https://notepad-plus-plus.org/downloads/">notepad-plus-plus.org</a></td></tr>
+<tr><td>R-Linux / R-Studio</td><td>Data recovery (free R-Linux for Linux too; licence not checked for passing on)</td><td>Linux version</td><td><a href="https://www.r-studio.com/free-linux-recovery/Download.shtml">r-studio.com</a></td></tr>
+<tr><td>DMDE</td><td>Disk editor and data recovery (free edition, Linux build exists)</td><td>Linux version</td><td><a href="https://dmde.com/download.html">dmde.com</a></td></tr>
+<tr><td>Macrium Reflect, AOMEI Backupper, Acronis</td><td>Imaging (Clonezilla and ddrescue are on the stick)</td><td>no (drivers)</td><td>vendors' sites</td></tr>
+<tr><td>Malwarebytes, ESET Online Scanner, Kaspersky tools</td><td>Malware scans (ClamAV is on the stick)</td><td>no (drivers / live Windows)</td><td>vendors' sites</td></tr>
+<tr><td>Dism++, BootIce, EasyBCD</td><td>Windows image and boot editing</td><td>need a live Windows</td><td>vendors' sites</td></tr>
+</table></body></html>

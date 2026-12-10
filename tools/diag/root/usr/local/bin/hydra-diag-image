@@ -1,0 +1,27 @@
+#!/bin/bash
+# hydra-diag-image: "image this disk": copies a disk or partition into an image file on another
+# disk with GNU ddrescue (reads bad disks carefully, keeps a map so it can resume), or writes
+# an image back (--restore, behind the strict safety prompt).
+#
+#   hydra-diag-image [SOURCE_DEVICE] [TARGET_FILE]
+#   hydra-diag-image --restore IMAGE_FILE [TARGET_DEVICE]
+. /usr/local/lib/hydra-diag/lib.sh
+[ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
+if [ "${1:-}" = --restore ]; then
+    IMG=${2:?image file}; DEV=${3#/dev/}
+    [ -n "$DEV" ] || DEV=$(hd_pick_disk "Write the image onto which disk?") || exit 1
+    hydra-diag-confirm --strict --tool "Restore an image" --action "overwrite the whole disk with the image $(basename "$IMG")" "$DEV" || exit 1
+    exec ddrescue -f "$IMG" "/dev/$DEV" "$IMG.restore.map"
+fi
+SRC=${1#/dev/}
+[ -n "$SRC" ] || SRC=$(for d in $(hd_disks) $(hd_parts); do echo "$d|$(hd_desc "$d")"; done | hd_pick "Which disk or partition should be imaged (it is only read)?") || exit 1
+OUTF=${2:-}
+if [ -z "$OUTF" ]; then
+    echo "Open the target disk for writing first (Diagnostics & Rescue > Open a disk (write)); open now:"
+    grep -oE " $HD_MEDIA/[^ ]+" /proc/mounts | sed 's/^ /  /'
+    printf 'Folder for the image: '; read -r dir
+    [ -d "$dir" ] || hd_die "no such folder"
+    OUTF=$dir/$SRC-$(date +%Y%m%d).img
+fi
+echo "Imaging /dev/$SRC ($(hd_desc "$SRC")) -> $OUTF"
+ddrescue -n "/dev/$SRC" "$OUTF" "$OUTF.map" && ddrescue -r2 "/dev/$SRC" "$OUTF" "$OUTF.map"

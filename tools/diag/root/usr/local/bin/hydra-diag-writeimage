@@ -1,0 +1,14 @@
+#!/bin/bash
+# hydra-diag-writeimage: writes a Linux (or other) boot image (.iso, .img) onto a USB stick, like
+# Popsicle or Rufus' dd mode. The stick is erased: strict safety prompt first.
+. /usr/local/lib/hydra-diag/lib.sh
+[ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
+IMG=${1:-}
+if [ -z "$IMG" ]; then
+    if hd_gui; then IMG=$(kdialog --getopenfilename "$HOME" "*.iso *.img|Disk images" 2>/dev/null); else printf 'Image file: '; read -r IMG; fi
+fi
+[ -f "$IMG" ] || hd_die "no image file"
+DEV=${2#/dev/}
+[ -n "$DEV" ] || DEV=$(for d in $(hd_disks); do [ "$(hd_bus "$d")" = USB ] && echo "$d|$(hd_desc "$d")"; done | hd_pick "Write $(basename "$IMG") onto which USB stick?") || exit 1
+hydra-diag-confirm --strict --tool "Write a boot image" --action "erase the whole stick and write $(basename "$IMG") onto it" "$DEV" || exit 1
+pv "$IMG" | dd of="/dev/$DEV" bs=4M oflag=sync status=none && sync && echo "Done: $(basename "$IMG") written to /dev/$DEV."

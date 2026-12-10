@@ -1,0 +1,3 @@
+# Hydra diagnostics stick (16-D): the signature update after login runs without a password
+# (only this exact command; freshclam drops to the clamav user itself)
+%sudo ALL=(root) NOPASSWD: /usr/bin/freshclam --quiet

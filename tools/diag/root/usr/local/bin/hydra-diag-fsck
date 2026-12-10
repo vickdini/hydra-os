@@ -1,0 +1,25 @@
+#!/bin/bash
+# hydra-diag-fsck: checks a file system read-only first; repairs only after the safety prompt.
+. /usr/local/lib/hydra-diag/lib.sh
+[ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
+DEV=${1#/dev/}
+[ -n "$DEV" ] || DEV=$(hd_pick_part "Which partition should be checked?") || exit 1
+FS=$(hd_fstype "$DEV")
+case $FS in
+    ntfs) check=(ntfsfix -n "/dev/$DEV"); fix=(ntfsfix "/dev/$DEV") ;;
+    ext2|ext3|ext4) check=(e2fsck -f -n "/dev/$DEV"); fix=(e2fsck -f -y "/dev/$DEV") ;;
+    vfat) check=(fsck.fat -n "/dev/$DEV"); fix=(fsck.fat -a "/dev/$DEV") ;;
+    exfat) check=(fsck.exfat -n "/dev/$DEV"); fix=(fsck.exfat -y "/dev/$DEV") ;;
+    hfsplus) check=(fsck.hfsplus -n "/dev/$DEV"); fix=(fsck.hfsplus -y "/dev/$DEV") ;;
+    btrfs) check=(btrfs check --readonly "/dev/$DEV"); fix=(btrfs check --repair "/dev/$DEV") ;;
+    xfs) check=(xfs_repair -n "/dev/$DEV"); fix=(xfs_repair "/dev/$DEV") ;;
+    *) hd_die "no checker for '$FS' on /dev/$DEV" ;;
+esac
+echo "Checking /dev/$DEV ($FS), read-only: ${check[*]}"
+"${check[@]}"
+rc=$?
+echo "check status $rc"
+printf 'Repair it now? (y/N): '; read -r a
+[ "$a" = y ] || exit $rc
+hydra-diag-confirm --tool "fsck" --action "repair the $FS file system" "$DEV" || exit 1
+"${fix[@]}"

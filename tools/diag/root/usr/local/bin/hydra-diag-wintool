@@ -1,0 +1,7 @@
+#!/bin/bash
+# hydra-diag-wintool PATH: starts a Windows tool of /opt/hydra-diag/wintools under Wine
+# (NirSoft freeware and 7-Zip, whose licences allow passing them on). The tool runs in the
+# user's Wine prefix; offline Windows disks are reached through Wine's Z: drive (/media/hydra-diag).
+T=/opt/hydra-diag/wintools/$1
+[ -f "$T" ] || { kdialog --sorry "Not installed: $T" 2>/dev/null || echo "Not installed: $T"; exit 1; }
+cd "$(dirname "$T")" && exec wine "$T"

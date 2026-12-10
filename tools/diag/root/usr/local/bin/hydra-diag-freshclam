@@ -1,0 +1,6 @@
+#!/bin/bash
+# hydra-diag-freshclam: updates the ClamAV signatures once after login when online (autostart;
+# allowed without a password by /etc/sudoers.d/hydra-diag for exactly this command).
+sleep 60
+ip route 2>/dev/null | grep -q '^default' || exit 0
+exec sudo -n /usr/bin/freshclam --quiet

@@ -1,0 +1,32 @@
+#!/bin/bash
+# hydra-diag-bootrepair: Boot-Repair-style helper. Shows what can start on this PC (os-prober,
+# the firmware's boot entries, the EFI partitions) and offers repairs, each behind the
+# safety prompt: a firmware boot entry for Windows, the boot order, a standard MBR boot code.
+. /usr/local/lib/hydra-diag/lib.sh
+[ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
+echo "== Systems found (os-prober)"; os-prober 2>/dev/null || echo "(none found)"
+echo; echo "== Firmware boot entries (efibootmgr)"; efibootmgr -v 2>&1
+echo; echo "== EFI partitions"
+for p in $(hd_parts); do
+    t=$(hd_root blkid -o value -s PART_ENTRY_TYPE "/dev/$p" 2>/dev/null)
+    [ "$t" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b ] && echo "  /dev/$p  $(hd_desc "$p")"
+done
+[ "${1:-}" = --list ] && exit 0
+echo
+echo "Repairs:"
+echo "  1) add a firmware boot entry for Windows Boot Manager"
+echo "  2) put an entry first in the boot order"
+echo "  3) write a standard MBR boot code (old BIOS PCs; install-mbr)"
+echo "  4) repair an NTFS partition's common faults (ntfsfix)"
+printf 'Choice (Enter quits): '; read -r c
+case $c in
+    1) p=$(hd_pick_part "Which EFI partition holds \\EFI\\Microsoft\\Boot\\bootmgfw.efi?") || exit 1
+       d=$(hd_parent "$p"); n=$(cat /sys/class/block/$p/partition)
+       hydra-diag-run --disk "$d" --action "add a firmware boot entry (Windows Boot Manager on partition $n)" -- efibootmgr -c -d "/dev/$d" -p "$n" -L "Windows Boot Manager" -l '\EFI\Microsoft\Boot\bootmgfw.efi' ;;
+    2) printf 'Entry number to put first (e.g. 0001): '; read -r e
+       [ -n "$e" ] || exit 1
+       cur=$(efibootmgr | sed -n 's/^BootOrder: //p')
+       printf 'New order %s. Type yes to set it: ' "$e,${cur//$e,/}"; read -r y; [ "$y" = yes ] && efibootmgr -o "$e,$(echo "$cur" | sed "s/$e,\?//; s/,$//")" ;;
+    3) hydra-diag-run --strict --pick-disk --action "overwrite the boot code in the first sector (the partition table is kept)" -- install-mbr {} ;;
+    4) hydra-diag-run --pick-part --action "repair NTFS faults and schedule a Windows disk check" -- ntfsfix {} ;;
+esac
