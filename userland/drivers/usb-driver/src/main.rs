@@ -749,18 +749,30 @@ impl Xhci {
     /// Stops an endpoint with a transfer still pending (one that timed out), so its
     /// dequeue pointer can be moved.
     fn stop_endpoint(&mut self, di: usize, dci: u32) {
-        let slot = self.devices[di].slot;
-        let _ = self.command_code(0, TRB_STOP_EP << 10 | dci << 16 | slot << 24, 1000);
+        self.stop_endpoint_ms(di, dci, 1000);
     }
+
+    // wave16 GN begin: the same with a deadline of `ms` (the device protocol's recovery runs
+    // inside a client's poll and keeps them short)
+    pub(crate) fn stop_endpoint_ms(&mut self, di: usize, dci: u32, ms: u64) {
+        let slot = self.devices[di].slot;
+        let _ = self.command_code(0, TRB_STOP_EP << 10 | dci << 16 | slot << 24, ms);
+    }
+    // wave16 GN end
 
     /// Brings a halted (or stopped) endpoint back: Reset Endpoint, then its dequeue
     /// pointer moved past whatever was left on the ring. Returns whether the endpoint was
     /// halted (Reset Endpoint succeeded).
     fn recover_endpoint(&mut self, di: usize, dci: u32) -> bool {
+        self.recover_endpoint_ms(di, dci, 1000) // wave16 GN
+    }
+
+    /// wave16 GN: [`Xhci::recover_endpoint`] with a deadline of `ms` per command.
+    pub(crate) fn recover_endpoint_ms(&mut self, di: usize, dci: u32, ms: u64) -> bool {
         let slot = self.devices[di].slot;
-        let halted = matches!(self.command_code(0, TRB_RESET_EP << 10 | dci << 16 | slot << 24, 1000), Ok((CC_SUCCESS, _)));
+        let halted = matches!(self.command_code(0, TRB_RESET_EP << 10 | dci << 16 | slot << 24, ms), Ok((CC_SUCCESS, _)));
         let Some(deq) = self.ring_of(di, dci).map(|r| r.dequeue_pointer()) else { return halted };
-        let _ = self.command_code(deq, TRB_SET_TR_DEQUEUE << 10 | dci << 16 | slot << 24, 1000);
+        let _ = self.command_code(deq, TRB_SET_TR_DEQUEUE << 10 | dci << 16 | slot << 24, ms);
         halted
     }
 
@@ -1464,7 +1476,10 @@ impl Xhci {
         }
         self.bulk_done.retain(|x| x.slot != d.slot);
         self.hub_changes.retain(|&s| s != d.slot);
-        let _ = self.command(0, TRB_DISABLE_SLOT << 10 | d.slot << 24, 1000);
+        // wave16 GN: the claims' memory is reused only once the slot is disabled (the
+        // controller no longer touches it); a command that never finished leaves it unused
+        let disabled = matches!(self.command_code(0, TRB_DISABLE_SLOT << 10 | d.slot << 24, 1000), Ok((CC_SUCCESS, _)));
+        self.usbdev_detached(d.claims, disabled);
         self.mem.w64(MEM_DCBAA + d.slot as usize * 8, 0);
         // Its DMA memory stays allocated (there is no call to free it); a few pages
         // per unplug

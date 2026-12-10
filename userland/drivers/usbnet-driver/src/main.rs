@@ -43,6 +43,7 @@ hydra_rt::entry!(main);
 const EIO: i64 = -5;
 const ENODEV: i64 = -19;
 const ENOSYS: i64 = -38;
+const ETIMEDOUT: i64 = -110;
 
 /// Received frames kept for net-server (beyond: dropped and counted).
 const RX_MAX: usize = 1024;
@@ -89,6 +90,8 @@ struct St {
     /// A call to usb-driver went unanswered: it may still be working in the shared window,
     /// which is not touched again until a later call was answered ([`St::settle`]).
     stale: Cell<bool>,
+    /// Hot-plug events wait (seen in a poll): looked at in the main loop.
+    scan_wanted: bool,
     /// State changes (the adapter, its link) told to net-server: `MSG_NET_GET_STATUS` and
     /// `MSG_NET_RECEIVE` carry them in their status word.
     changes: u16,
@@ -121,12 +124,15 @@ impl St {
     /// later call is answered the timed-out one is over (an empty `MSG_USBDEV_LIST`, which
     /// writes nothing, is that call).
     fn settle(&self) {
-        for _ in 0..10 {
+        for i in 0..5u64 {
             if !self.stale.get() {
                 return;
             }
-            if sys::svc_call(ENDPOINT_USB_DEV, Message::new(MSG_USBDEV_LIST as u64, [0, 0, 0, 0]), 300).is_ok() {
-                self.stale.set(false);
+            match sys::svc_call(ENDPOINT_USB_DEV, Message::new(MSG_USBDEV_LIST as u64, [0, 0, 0, 0]), 100) {
+                Ok(_) => self.stale.set(false),
+                Err(ETIMEDOUT) => sys::sleep_ms(20 << i), // (busy: a little longer each time)
+                // (not running: a restarted usb-driver has a new window; its epoch tells)
+                Err(_) => self.stale.set(false),
             }
         }
     }
@@ -139,8 +145,8 @@ impl St {
         let base = (self.changes as u64) << 16;
         match self.ad.as_ref() {
             Some(a) => {
-                let gen = ((self.epoch as u32) ^ (self.epoch >> 32) as u32 ^ a.handle.wrapping_mul(0x9E37_79B9)) | 1;
-                base | 1 | (a.f.kind as u64) << 8 | (gen as u64) << 32
+                let generation = ((self.epoch as u32) ^ (self.epoch >> 32) as u32 ^ a.handle.wrapping_mul(0x9E37_79B9)) | 1;
+                base | 1 | (a.f.kind as u64) << 8 | (generation as u64) << 32
             }
             None => base,
         }
@@ -167,8 +173,10 @@ impl St {
             Ok(r) if r.label == MSG_USBDEV_REPLY as u64 => Err(r.args[0] as i64),
             Ok(_) => Err(EIO),
             Err(e) => {
-                // (not answered: usb-driver may have taken it and still use the window)
-                self.stale.set(true);
+                // (not answered in time: usb-driver may have taken it and still use the window)
+                if e == ETIMEDOUT {
+                    self.stale.set(true);
+                }
                 Err(e)
             }
         }
@@ -198,6 +206,12 @@ impl St {
             let (n, last, epoch) = (r[0] as usize, r[1] as u32, r[2]);
             if r[3] != 0 {
                 added = true; // events lost: what is there is looked at
+                // (a lost REMOVE: the adapter's handle may be gone)
+                if let Some(h) = self.ad.as_ref().map(|a| a.handle) {
+                    if self.listed(h) == Some(false) {
+                        self.drop_adapter("unplugged (events were lost)");
+                    }
+                }
             }
             if epoch != self.epoch {
                 // usb-driver restarted: its handles and numbers start anew
@@ -254,6 +268,31 @@ impl St {
         }
     }
 
+    /// Whether device `h` is in usb-driver's list (`None`: the list could not be read).
+    fn listed(&self, h: u32) -> Option<bool> {
+        let r = self.call(MSG_USBDEV_LIST, [0, (WINDOW_SIZE / USBDEV_RECORD) as u64, 0, 0]).ok()?;
+        let n = (r[0] as usize).min(WINDOW_SIZE / USBDEV_RECORD);
+        let w = self.usb();
+        Some((0..n).any(|i| u32::from_le_bytes([w[i * USBDEV_RECORD], w[i * USBDEV_RECORD + 1], w[i * USBDEV_RECORD + 2], w[i * USBDEV_RECORD + 3]]) == h))
+    }
+
+    /// A set-up of device `h` failed: tried again later, up to [`SETUP_TRIES`] attempts;
+    /// returns the attempts so far.
+    fn note_failure(&mut self, h: u32) -> u8 {
+        let now = sys::uptime_ticks();
+        match self.failed.iter_mut().find(|x| x.0 == h) {
+            Some(x) => {
+                x.1 = x.1.saturating_add(1);
+                x.2 = now + RETRY_TICKS * x.1 as u64;
+                x.1
+            }
+            None => {
+                self.failed.push((h, 1, now + RETRY_TICKS));
+                1
+            }
+        }
+    }
+
     /// Looks at the devices nobody drives for a network adapter.
     fn look(&mut self) {
         let Ok(r) = self.call(MSG_USBDEV_LIST, [0, (WINDOW_SIZE / USBDEV_RECORD) as u64, 0, 0]) else { return };
@@ -274,7 +313,12 @@ impl St {
                 break;
             }
             match self.probe(h, configs) {
-                Some(f) => match self.setup(h, f) {
+                Err(()) => {
+                    // (a descriptor could not be read: not "no adapter", tried again)
+                    let tries = self.note_failure(h);
+                    println!("[usbnet] {:04x}:{:04x}: descriptors not readable (attempt {} of {})", v, p, tries, SETUP_TRIES);
+                }
+                Ok(Some(f)) => match self.setup(h, f) {
                     Ok(a) => {
                         println!(
                             "[usbnet] usb0: {:04x}:{:04x} as {} (configuration {}, interfaces {}+{}, bulk IN {:#x} OUT {:#x}), MAC {:02x?}, link {}",
@@ -296,18 +340,7 @@ impl St {
                     Err(e) => {
                         let _ = self.call(MSG_USBDEV_RELEASE, [h as u64, f.comm_iface as u64, 0, 0]);
                         let _ = self.call(MSG_USBDEV_RELEASE, [h as u64, f.data_iface as u64, 0, 0]);
-                        let now = sys::uptime_ticks();
-                        let tries = match self.failed.iter_mut().find(|x| x.0 == h) {
-                            Some(x) => {
-                                x.1 = x.1.saturating_add(1);
-                                x.2 = now + RETRY_TICKS * x.1 as u64;
-                                x.1
-                            }
-                            None => {
-                                self.failed.push((h, 1, now + RETRY_TICKS));
-                                1
-                            }
-                        };
+                        let tries = self.note_failure(h);
                         println!(
                             "[usbnet] {:04x}:{:04x}: {} set-up failed: {} (attempt {} of {})",
                             v,
@@ -319,20 +352,21 @@ impl St {
                         );
                     }
                 },
-                None => self.ignored.push(h),
+                Ok(None) => self.ignored.push(h),
             }
         }
     }
 
     /// The network function of device `h` (of its configurations).
-    fn probe(&mut self, h: u32, configs: u8) -> Option<NetFunc> {
+    /// `Err`: a configuration descriptor could not be read (tried again later); `Ok(None)`:
+    /// the device has no network function.
+    fn probe(&mut self, h: u32, configs: u8) -> Result<Option<NetFunc>, ()> {
         let mut found = Vec::new();
         for i in 0..configs.clamp(1, 4) {
-            if let Some(c) = self.descriptor(h, 2, i) {
-                found.extend(class::find_functions(&c));
-            }
+            let c = self.descriptor(h, 2, i).ok_or(())?;
+            found.extend(class::find_functions(&c));
         }
-        class::choose(&found, self.prefer)
+        Ok(class::choose(&found, self.prefer))
     }
 
     fn setup(&mut self, h: u32, f: NetFunc) -> Result<Adapter, &'static str> {
@@ -522,7 +556,9 @@ impl St {
             self.rndis_drain();
         }
         if seq != self.seq {
-            self.scan();
+            // (in the main loop, after the answer: a new device's set-up takes a while and
+            // must not hold up net-server's request)
+            self.scan_wanted = true;
         }
         self.flush();
     }
@@ -564,7 +600,7 @@ impl St {
             }
         }
         // A transfer that fills its last packet exactly would need a zero-length packet to
-        // end it: one byte more instead (as Linux's usbnet)
+        // end it: one byte more instead (as Linux's usbnet; `ncm::wrap` leaves room for it)
         if t.len() % a.f.mps_out as usize == 0 {
             t.push(0);
         }
@@ -702,6 +738,7 @@ fn main(args: &[&str]) {
         ignored: Vec::new(),
         failed: Vec::new(),
         stale: Cell::new(false),
+        scan_wanted: false,
         changes: 0,
         rx: VecDeque::new(),
         tx: VecDeque::new(),
@@ -742,6 +779,10 @@ fn main(args: &[&str]) {
                 let _ = sys::svc_reply(ENDPOINT_USB_NET, id, &r);
             }
             Err(_) => sys::sleep_ms(10),
+        }
+        // Hot-plug events seen in a poll: after the answer, never inside a request
+        if core::mem::take(&mut st.scan_wanted) {
+            st.scan();
         }
         if st.tell {
             st.tell = false;

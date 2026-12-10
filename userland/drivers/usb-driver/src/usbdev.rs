@@ -106,6 +106,9 @@ pub struct Claim {
 /// A plug or unplug event: `(seq, kind, handle, vendor, product)`.
 pub type Event = (u32, u32, u32, u16, u16);
 
+/// Most blocks [`DmaPool`] keeps.
+const POOL_MAX: usize = 64;
+
 /// DMA memory of released claims, kept for the next ones (the kernel has no call to give
 /// DMA memory back): rings, IN and OUT buffers of a replugged adapter or a restarted client
 /// come from here instead of new pages. `(allocation, pages)`.
@@ -124,8 +127,12 @@ impl DmaPool {
         }
     }
 
+    /// Keeps a block (beyond [`POOL_MAX`] blocks it is left unused: a pool that grew that far
+    /// is not what replugs need).
     fn give(&mut self, d: Dma, pages: usize) {
-        self.0.push((d, pages));
+        if self.0.len() < POOL_MAX {
+            self.0.push((d, pages));
+        }
     }
 
     /// Keeps a claim's memory (its endpoints must no longer be in the controller's use).
@@ -187,8 +194,7 @@ impl Xhci {
         self.usbdev_event(USBDEV_EV_ADD, h, v, p);
     }
 
-    /// Device `di` goes away (its claims with it; their memory is kept for later claims:
-    /// the slot is disabled right after, so the controller no longer uses it).
+    /// Device `di` goes away (its claims with it: [`Xhci::usbdev_detached`]).
     pub(crate) fn usbdev_removed(&mut self, di: usize) {
         let d = &self.devices[di];
         if d.handle != 0 {
@@ -198,8 +204,16 @@ impl Xhci {
             }
             self.usbdev_event(USBDEV_EV_REMOVE, h, v, p);
         }
-        for c in core::mem::take(&mut self.devices[di].claims) {
-            self.udev.pool.give_claim(c);
+    }
+
+    /// The claims of a device that was detached: their memory goes to the pool only if its
+    /// slot was disabled (`disabled`); otherwise the controller might still write there, and
+    /// it stays unused.
+    pub(crate) fn usbdev_detached(&mut self, claims: Vec<Claim>, disabled: bool) {
+        if disabled {
+            for c in claims {
+                self.udev.pool.give_claim(c);
+            }
         }
     }
 
@@ -449,11 +463,16 @@ impl Xhci {
         let max = self.max_dci(di);
         self.write_slot_ctx(di, max);
         let input = self.devices[di].mem.phys + DEV_IN_CTX as u64;
-        if let Err(e) = self.command(input, TRB_CONFIGURE_EP << 10 | slot << 24, 1000) {
-            println!("[usb-driver] {}: claim of interface {}: {}", self.loc(di), iface, e);
-            // (the endpoints were not added: their rings were never the controller's)
+        let done = self.command_code(input, TRB_CONFIGURE_EP << 10 | slot << 24, 1000);
+        if !matches!(done, Ok((CC_SUCCESS, _))) {
+            println!("[usb-driver] {}: claim of interface {}: {:?}", self.loc(di), iface, done);
+            // Refused: the endpoints were not added, their rings were never the controller's
+            // and go to the pool; a command that never finished may still add them, so then
+            // the memory stays unused
             if let Some(c) = self.devices[di].claims.pop() {
-                self.udev.pool.give_claim(c);
+                if done.is_ok() {
+                    self.udev.pool.give_claim(c);
+                }
             }
             return EIO;
         }
@@ -501,7 +520,7 @@ impl Xhci {
             self.write_slot_ctx(di, max);
             let input = self.devices[di].mem.phys + DEV_IN_CTX as u64;
             let slot = self.devices[di].slot;
-            if self.command(input, TRB_CONFIGURE_EP << 10 | slot << 24, 1000).is_err() {
+            if !matches!(self.command_code(input, TRB_CONFIGURE_EP << 10 | slot << 24, 1000), Ok((CC_SUCCESS, _))) {
                 // The controller may still use the endpoints: their memory is not reused
                 return 0;
             }
@@ -655,8 +674,8 @@ impl Xhci {
                 for ei in 0..self.devices[di].claims[ci].eps.len() {
                     let Some(code) = self.devices[di].claims[ci].eps[ei].halted else { continue };
                     let (dci, addr) = (self.devices[di].claims[ci].eps[ei].dci, self.devices[di].claims[ci].eps[ei].addr);
-                    self.stop_endpoint(di, dci);
-                    self.recover_endpoint(di, dci);
+                    self.stop_endpoint_ms(di, dci, 100);
+                    self.recover_endpoint_ms(di, dci, 100);
                     if code == CC_STALL {
                         let _ = self.control_ms(di, 0x02, 1, 0, addr as u16, 0, 100); // CLEAR_FEATURE(ENDPOINT_HALT)
                     }

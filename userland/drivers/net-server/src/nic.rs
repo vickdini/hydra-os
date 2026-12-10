@@ -69,6 +69,12 @@ static WORD: [AtomicU64; CARDS] = [const { AtomicU64::new(0) }; CARDS];
 static FAILS: [AtomicU32; CARDS] = [const { AtomicU32::new(0) }; CARDS];
 /// A received batch carried another status word (`MSG_NET_RECEIVE` `args[2]`): check now.
 static RECHECK: [AtomicBool; CARDS] = [const { AtomicBool::new(false) }; CARDS];
+/// A request that uses the window went unanswered in time: the driver may still be working
+/// there, so the window is not used until a later request was answered ([`window_ready`]).
+static STALE: [AtomicBool; CARDS] = [const { AtomicBool::new(false) }; CARDS];
+/// Deadline of the window requests of a card that comes and goes (ticks): net-server never
+/// waits long on a USB adapter's driver (the wired card's requests have none, as before).
+const USB_DEADLINE: u64 = 100;
 /// Unanswered status requests in a row after which the adapter counts as gone (a driver
 /// that is busy or restarting misses one or two: its adapter and lease stay).
 pub const FAIL_LIMIT: u32 = 3;
@@ -107,6 +113,42 @@ fn request_within(c: usize, label: u32, args: [u64; 4], ticks: u64) -> Result<Me
         Err(_) => Err("the network driver is not running"),
     }
 }
+
+// wave16 GN begin
+/// Whether card `c`'s window may be used: after a request that timed out, a status request
+/// (which uses no window) must be answered first. The driver serves one request at a time,
+/// so the old one is over then.
+fn window_ready(c: usize) -> bool {
+    if !STALE[c].load(Ordering::Acquire) {
+        return true;
+    }
+    match sys::svc_call(ENDPOINTS[c], Message::new(MSG_NET_GET_STATUS as u64, [0; 4]), 20) {
+        Ok(_) => {
+            STALE[c].store(false, Ordering::Release);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// A request that uses card `c`'s window: the wired card's as before, an adapter's with a
+/// deadline (a timeout marks the window stale).
+fn window_request(c: usize, label: u32, args: [u64; 4]) -> Result<Message, &'static str> {
+    if c == ETH0 {
+        return request(c, label, args);
+    }
+    match sys::svc_call(ENDPOINTS[c], Message::new(label as u64, args), USB_DEADLINE) {
+        Ok(r) if r.label == MSG_NET_REPLY as u64 && (r.args[0] as i64) >= 0 => Ok(r),
+        Ok(_) => Err("the network driver reported an error"),
+        Err(e) => {
+            if e == -110 {
+                STALE[c].store(true, Ordering::Release); // ETIMEDOUT
+            }
+            Err("the network driver did not answer")
+        }
+    }
+}
+// wave16 GN end
 
 /// Card `c`'s driver's window.
 fn window(c: usize) -> Option<&'static mut [u8]> {
@@ -198,6 +240,8 @@ pub fn refresh(c: usize) -> Change {
             if learn_mac(c).is_ok() {
                 Change::Came
             } else {
+                // (asked again at the next check, which comes soon while this counts)
+                FAILS[c].store(1, Ordering::Release);
                 Change::Nothing
             }
         }
@@ -283,8 +327,11 @@ pub fn flush(c: usize) {
         (core::mem::take(&mut tx.0), count)
     };
     let Some(w) = window(c) else { return };
+    if !window_ready(c) {
+        return; // (the driver is busy: the frames are dropped, as by a full ring)
+    }
     w[..bytes.len()].copy_from_slice(&bytes);
-    let sent = match request(c, MSG_NET_TRANSMIT_BATCH, [count as u64, 0, 0, 0]) {
+    let sent = match window_request(c, MSG_NET_TRANSMIT_BATCH, [count as u64, 0, 0, 0]) {
         Ok(r) => r.args[1] as usize,
         Err(_) => 0,
     };
@@ -301,7 +348,10 @@ pub fn flush(c: usize) {
 /// Fetches a batch of received frames from card `c`'s driver into its queue.
 fn fetch(c: usize) -> usize {
     flush(c); // the window is about to be overwritten
-    let Ok(r) = request(c, MSG_NET_RECEIVE, [0; 4]) else { return 0 };
+    if !window_ready(c) {
+        return 0;
+    }
+    let Ok(r) = window_request(c, MSG_NET_RECEIVE, [0; 4]) else { return 0 };
     let count = r.args[1] as usize;
     // wave16 GN: an adapter that comes and goes sends its status word with each batch
     if c != ETH0 && r.args[2] != WORD[c].load(Ordering::Acquire) {

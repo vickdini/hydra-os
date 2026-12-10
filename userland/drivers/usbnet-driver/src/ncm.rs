@@ -107,7 +107,9 @@ pub fn wrap(frame: &[u8], seq: u16, p: &Params, out: &mut Vec<u8>) -> bool {
         data += 1;
     }
     let total = data + frame.len();
-    let max = if p.out_max >= 2048 { (p.out_max as usize).min(u16::MAX as usize) } else { u16::MAX as usize };
+    // (one byte less: the caller may add one so that the transfer does not end on a full
+    // packet)
+    let max = if p.out_max >= 2048 { (p.out_max as usize).min(u16::MAX as usize) } else { u16::MAX as usize } - 1;
     if total > max {
         return false;
     }

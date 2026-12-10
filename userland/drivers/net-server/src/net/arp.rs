@@ -233,8 +233,15 @@ impl ArpCache {
                 return;
             }
         }
-        // Cache full: overwrite slot 0
-        self.entries[0] = Some(ArpEntry { card, ip, mac });
+        // Cache full: an entry of the card with the most entries goes (one LAN's flood does
+        // not push out another card's gateway); with one card, slot 0 as before
+        let mut count = [0usize; 256];
+        for e in self.entries.iter().flatten() {
+            count[e.card as usize] += 1;
+        }
+        let most = (0..256).max_by_key(|&c| (count[c], c == card as usize)).unwrap_or(0);
+        let victim = self.entries.iter().position(|e| e.is_some_and(|e| e.card as usize == most)).unwrap_or(0);
+        self.entries[victim] = Some(ArpEntry { card, ip, mac });
     }
 
     /// wave16 GN: [`ArpCache::lookup`] on the card numbered `card`.
@@ -260,6 +267,11 @@ impl ArpCache {
     /// `Some([u8; 6])` if the IPv4 address is present in the cache, or `None` on a cache miss.
     pub fn lookup(&self, ip: [u8; 4]) -> Option<[u8; 6]> {
         self.lookup_on(0, ip)
+    }
+
+    /// wave16 GN: the resolved `(card, ip, mac)` mappings (for `/proc/net/arp`'s device).
+    pub fn entries_on(&self) -> alloc::vec::Vec<(usize, [u8; 4], [u8; 6])> {
+        self.entries.iter().flatten().map(|e| (e.card as usize, e.ip, e.mac)).collect()
     }
 
     /// The resolved `(ip, mac)` mappings (for `/proc/net/arp`).

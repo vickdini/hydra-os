@@ -396,9 +396,10 @@ pub fn counters() -> [((u64, u64), (u64, u64)); 2] {
     [((i.lo[0], i.lo[1]), (i.lo[0], i.lo[1])), ((i.eth[1], i.eth[0]), (i.eth[3], i.eth[2]))]
 }
 
-/// The ARP cache: `(address, MAC)`.
-pub fn arp_entries() -> Vec<([u8; 4], [u8; 6])> {
-    list(3).into_iter().map(|r| (ip_of(r[0]), { let m = r[1].to_le_bytes(); [m[0], m[1], m[2], m[3], m[4], m[5]] })).collect()
+/// The ARP cache: `(address, MAC, device)` (wave16 GN: the device each was learnt on).
+pub fn arp_entries_dev() -> Vec<([u8; 4], [u8; 6], &'static str)> {
+    let dev = |i: u64| if i == crate::ipc::protocol::NETS_USB0_INDEX as u64 { "usb0" } else { "eth0" };
+    list(3).into_iter().map(|r| (ip_of(r[0]), { let m = r[1].to_le_bytes(); [m[0], m[1], m[2], m[3], m[4], m[5]] }, dev(r[2]))).collect()
 }
 
 /// Table `kind` of `MSG_NETS_LIST`, as records of words.

@@ -167,6 +167,24 @@ fn arp_cache_is_per_card() {
     assert_eq!(cache.lookup_on(0, IP_A), Some(MAC_A));
 }
 
+// wave16 GN: a full cache gives up an entry of the card with the most; the other card's
+// entries (its gateway) stay, and /proc/net/arp learns each entry's card
+#[test]
+fn arp_cache_eviction_is_fair_per_card() {
+    let mut cache = ArpCache::new();
+    cache.insert_on(0, [10, 0, 2, 2], MAC_A);
+    for i in 0..40u8 {
+        cache.insert_on(1, [10, 0, 3, i], [i; 6]);
+    }
+    assert_eq!(cache.lookup_on(0, [10, 0, 2, 2]), Some(MAC_A), "eth0's gateway stays");
+    assert_eq!(cache.lookup_on(1, [10, 0, 3, 39]), Some([39; 6]));
+    assert_eq!(cache.entries_on().iter().filter(|e| e.0 == 1).count(), 15);
+    // The other way round: eth0 entries push out usb0's (it has the most)
+    cache.insert_on(0, [10, 0, 2, 3], MAC_B);
+    assert_eq!(cache.lookup_on(0, [10, 0, 2, 3]), Some(MAC_B));
+    assert_eq!(cache.entries_on().iter().filter(|e| e.0 == 0).count(), 2);
+}
+
 #[test]
 fn arp_cache_full_overwrites_first_slot() {
     let mut cache = ArpCache::new();

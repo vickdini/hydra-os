@@ -1208,6 +1208,10 @@ pub mod net {
     pub fn arp_entries() -> Vec<([u8; 4], [u8; 6])> {
         with(|n| n.arp.clone())
     }
+    // wave16 GN: with the device (the fake has eth0 only)
+    pub fn arp_entries_dev() -> Vec<([u8; 4], [u8; 6], &'static str)> {
+        with(|n| n.arp.iter().map(|&(i, m)| (i, m, "eth0")).collect())
+    }
 
     // TCP
 

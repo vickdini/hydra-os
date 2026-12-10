@@ -788,10 +788,11 @@ fn list(st: &State, kind: u64, off: u64, cap: u64) -> i64 {
             }
         }
         3 => {
-            for (ip, mac) in crate::net::arp::ARP_TABLE.lock().entries() {
+            // (wave16 GN: the third word is the card's interface index)
+            for (c, ip, mac) in crate::net::arp::ARP_TABLE.lock().entries_on() {
                 let mut m = [0u8; 8];
                 m[..6].copy_from_slice(&mac);
-                recs.push([addr(ip), u64::from_le_bytes(m), 0, 0, 0, 0]);
+                recs.push([addr(ip), u64::from_le_bytes(m), nic::INDEX.get(c).copied().unwrap_or(2) as u64, 0, 0, 0]);
             }
         }
         _ => return EINVAL,

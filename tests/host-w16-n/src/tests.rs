@@ -647,6 +647,13 @@ fn ncm_blocks_honour_alignment_and_size() {
     let before = b.len();
     assert!(!ncm::wrap(&vec![0; 2040], 1, &small, &mut b));
     assert_eq!(b.len(), before, "nothing appended");
+    // One byte is left for the pad the caller may add: a block of exactly dwNtbOutMaxSize is
+    // not made
+    let mut probe = Vec::new();
+    assert!(ncm::wrap(&[0; 100], 1, &small, &mut probe));
+    let overhead = probe.len() - 100;
+    assert!(!ncm::wrap(&vec![0; 2048 - overhead], 1, &small, &mut Vec::new()));
+    assert!(ncm::wrap(&vec![0; 2047 - overhead], 1, &small, &mut Vec::new()));
     // A tiny (bogus) maximum is ignored
     assert!(ncm::wrap(&f, 1, &ncm::Params { out_max: 100, ..params(4, 0) }, &mut Vec::new()));
 }
