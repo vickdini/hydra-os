@@ -14,7 +14,9 @@ hd_die() { hd_say "hydra-diag: $*"; exit 1; }
 
 # Runs a command as root (sudo asks in the terminal when needed)
 hd_root() {
-    if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi
+    if [ "$(id -u)" = 0 ]; then "$@"
+    elif [ -t 0 ] || (: < /dev/tty) 2>/dev/null; then sudo "$@"
+    else sudo -n "$@" 2>/dev/null; fi   # no terminal to ask in: only when no password is needed
 }
 
 # The whole disk a block device belongs to: sdb1 -> sdb, nvme0n1p2 -> nvme0n1, sdb -> sdb

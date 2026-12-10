@@ -13,6 +13,7 @@ python3 "$HERE/catalogue.py" "$S/root"
 find "$S/root" -type d -exec chmod 755 {} +
 find "$S/root" -type f -exec chmod 644 {} +
 chmod 755 "$S"/root/usr/local/bin/*
+chmod 755 "$S"/root/usr/share/applications/hydra-diag-*.desktop   # Dolphin (applications:/) starts them without asking
 chmod 440 "$S/root/etc/sudoers.d/hydra-diag"
 mkdir -p "$OUT"
 tar --owner=0 --group=0 -czf "$OUT/hydra-diag-files.tar.gz" -C "$S" .

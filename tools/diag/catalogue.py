@@ -30,9 +30,9 @@ CATS = [
     ("windows", "Windows repair and registry", "preferences-system-windows"),
     ("wipe", "Secure wipe", "edit-delete-shred"),
     ("cleanup", "Cleanup", "edit-clear-all"),
-    ("sticks", "Making boot sticks", "media-removable"),
+    ("sticks", "Making boot sticks", "drive-removable-media-usb"),
     ("files", "Files and everyday tools", "system-file-manager"),
-    ("wintools", "Windows tools (Wine)", "wine"),
+    ("wintools", "Windows tools (Wine)", "application-x-ms-dos-executable"),
 ]
 
 T = "hydra-diag-term"
@@ -72,7 +72,7 @@ TOOLS = [
     ("health", "nvme", "NVMe health", "nvme list and smart-log of each NVMe drive", "root", "bash -c 'nvme list; for c in /dev/nvme[0-9]; do [ -e $c ] && nvme smart-log $c; done'", "drive-harddisk"),
     ("health", "hdparm", "Drive details (hdparm -I)", "Identify data of each SATA drive", "root", "bash -c 'for d in /dev/sd?; do echo \"=== $d\"; hdparm -I $d; done'", "drive-harddisk"),
     ("health", "badblocks", "Surface scan (badblocks, read-only)", "Reads every block of a disk and lists the unreadable ones", "term", "bash -c 'd=$(. /usr/local/lib/hydra-diag/lib.sh; hd_pick_disk \"Scan which disk (read-only)?\") && sudo badblocks -sv /dev/$d'", "drive-harddisk"),
-    ("health", "f3", "Check a USB stick's real size (f3)", "f3probe finds fake-capacity sticks (destructive test: asks first)", "guard", "--pick-disk --strict --root --action 'test the stick by writing over it (all data on it is lost)' -- f3probe --destructive --time-ops {}", "media-removable"),
+    ("health", "f3", "Check a USB stick's real size (f3)", "f3probe finds fake-capacity sticks (destructive test: asks first)", "guard", "--pick-disk --strict --root --action 'test the stick by writing over it (all data on it is lost)' -- f3probe --destructive --time-ops {}", "drive-removable-media-usb"),
     ("health", "kdiskmark", "KDiskMark", "Disk speed test", "gui", "kdiskmark", "kdiskmark"),
     ("health", "fio", "fio", "Flexible disk speed tests (shell)", "term", "bash -c 'fio --help | head; exec bash'", "speedometer"),
     # Partitions
@@ -113,13 +113,13 @@ TOOLS = [
     # Network
     ("network", "nettest", "Network test", "Addresses, gateway, internet, name lookup, speed", "term", "bash -c 'ip -br addr; ip route; ping -c 3 1.1.1.1; getent hosts example.com; speedtest-cli --simple'", "network-wired"),
     ("network", "zenmap", "Zenmap (nmap)", "Network scanner with a window", "gui", "zenmap", "zenmap"),
-    ("network", "nmap", "nmap", "Network scanner (shell)", "root", "bash -c 'nmap --help | head -20; exec bash'", "network-wired"),
+    ("network", "nmap", "nmap", "Network scanner (shell)", "root", "bash -c 'export NMAP_UNPRIVILEGED=1; echo \"nmap uses connect scans here (-sT): Hydra has no raw IP sockets yet\"; nmap --help | head -20; exec bash'", "network-wired"),
     ("network", "wireshark", "Wireshark", "Packet capture and analysis", "gui", "pkexec env DISPLAY=$DISPLAY WAYLAND_DISPLAY=$WAYLAND_DISPLAY XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR wireshark", "org.wireshark.Wireshark"),
     ("network", "tcpdump", "tcpdump", "Captures 50 packets on the first network card", "root", "tcpdump -c 50 -n", "network-wired"),
-    ("network", "mtr", "mtr", "Route and packet loss to a host", "term", "mtr 1.1.1.1", "network-wired"),
+    ("network", "mtr", "mtr", "Route and packet loss to a host", "term", "bash -c 'mtr 1.1.1.1 || { echo \"mtr needs raw ICMP sockets, which Hydra lacks; ping instead:\"; ping -c 10 1.1.1.1; }'", "network-wired"),
     ("network", "iperf3", "iperf3", "Network throughput (shell)", "term", "bash -c 'iperf3 --help | head; exec bash'", "network-wired"),
     ("network", "speedtest", "Internet speed (speedtest-cli)", "Download and upload speed", "term", "speedtest-cli", "network-wired"),
-    ("network", "ethtool", "Network card details (ethtool)", "Link speed and statistics", "term", "bash -c 'for i in $(ls /sys/class/net | grep -v lo); do ethtool $i; ethtool -S $i; done'", "network-wired"),
+    ("network", "ethtool", "Network card details (ethtool)", "Link speed and statistics", "term", "bash -c 'for i in $(ls /sys/class/net | grep -v lo); do ethtool $i || echo \"(Hydra does not answer ethtool queries yet; the counters:)\"; ip -s link show $i; done'", "network-wired"),
     ("network", "ssh", "SSH (OpenSSH client)", "Remote shell (shell)", "term", "bash", "utilities-terminal"),
     ("network", "filezilla", "FileZilla", "FTP and SFTP file transfer", "gui", "filezilla", "filezilla"),
     ("network", "remmina", "Remmina", "Remote desktop (RDP, VNC)", "gui", "remmina", "org.remmina.Remmina"),
@@ -140,16 +140,16 @@ TOOLS = [
     ("windows", "reged", "Registry editor (reged, asks first)", "Edit an offline Windows registry", "guard", "--pick-part --strict --root --action 'edit the Windows registry of this installation' -- hydra-diag-winpass {}", "preferences-system-windows"),
     # Wipe
     ("wipe", "nwipe", "nwipe (disk wiper)", "Erases whole disks (asks first, disk name must be typed)", "guard", "--pick-disk --strict --root --action 'ERASE EVERYTHING on the disk for good' -- nwipe {}", "edit-delete-shred"),
-    ("wipe", "shred", "shred a disk", "Overwrites a disk 3 times (asks first, disk name must be typed)", "guard", "--pick-disk --strict --root --action 'ERASE EVERYTHING on the disk for good (3 overwrites)' -- shred -v -n 3 {}", "edit-delete-shred"),
+    ("wipe", "shred", "shred a disk", "Overwrites a disk 3 times (asks first, disk name must be typed)", "guard", "--pick-disk --strict --root --action 'ERASE EVERYTHING on the disk for good (3 overwrites)' -- gnushred -v -n 3 {}", "edit-delete-shred"),
     ("wipe", "blkdiscard", "TRIM a whole SSD (blkdiscard)", "Discards every block of an SSD (asks first)", "guard", "--pick-disk --strict --root --action 'discard (erase) every block of the SSD' -- blkdiscard -v {}", "edit-delete-shred"),
     # Cleanup
     ("cleanup", "bleachbit", "BleachBit", "Frees space, removes caches and traces", "gui", "bleachbit", "bleachbit"),
     ("cleanup", "ncdu", "Disk usage (ncdu)", "What takes the space", "term", "ncdu /", "baobab"),
     # Sticks
-    ("sticks", "writeimage", "Write a boot image to a USB stick", "Linux or other .iso/.img onto a stick (dd; asks first)", "term", "hydra-diag-writeimage", "media-removable"),
+    ("sticks", "writeimage", "Write a boot image to a USB stick", "Linux or other .iso/.img onto a stick (dd; asks first)", "term", "hydra-diag-writeimage", "drive-removable-media-usb"),
     ("sticks", "isoimagewriter", "KDE ISO Image Writer", "Writes .iso images to USB sticks", "gui", "isoimagewriter", "org.kde.isoimagewriter"),
-    ("sticks", "woeusb", "WoeUSB (Windows install stick)", "A Windows installation stick from a Windows ISO (asks first)", "term", "bash -c 'read -rp \"Windows ISO file: \" iso && hydra-diag-run --pick-disk --strict --root --action \"erase the stick and make a Windows installation stick\" -- woeusb --device \"$iso\" {}'", "media-removable"),
-    ("sticks", "ventoy", "Ventoy", "A stick that boots many ISO files (asks first)", "term", "hydra-diag-run --pick-disk --strict --root --action 'erase the stick and install Ventoy' -- /opt/ventoy/Ventoy2Disk.sh -i {}", "media-removable"),
+    ("sticks", "woeusb", "WoeUSB (Windows install stick)", "A Windows installation stick from a Windows ISO (asks first)", "term", "bash -c 'read -rp \"Windows ISO file: \" iso && hydra-diag-run --pick-disk --strict --root --action \"erase the stick and make a Windows installation stick\" -- woeusb --device \"$iso\" {}'", "drive-removable-media-usb"),
+    ("sticks", "ventoy", "Ventoy", "A stick that boots many ISO files (asks first)", "term", "hydra-diag-run --pick-disk --strict --root --action 'erase the stick and install Ventoy' -- /opt/ventoy/Ventoy2Disk.sh -i {}", "drive-removable-media-usb"),
     # Files
     ("files", "dolphin", "Dolphin", "File manager", "gui", "dolphin", "system-file-manager"),
     ("files", "ark", "Ark", "Archives (zip, 7z, rar...)", "gui", "ark", "ark"),
@@ -161,10 +161,10 @@ TOOLS = [
     ("files", "mc", "Midnight Commander", "Two-panel file manager in the terminal", "term", "mc", "mc"),
     ("files", "htop", "htop / btop", "Processes and load", "term", "btop", "utilities-system-monitor"),
     # Windows tools under Wine (NirSoft freeware, 7-Zip: redistribution allowed)
-    ("wintools", "offlineregistryview", "OfflineRegistryView (NirSoft)", "Browse an offline Windows registry", "wine", "offlineregistryview/OfflineRegistryView.exe", "wine"),
-    ("wintools", "fulleventlogview", "FullEventLogView (NirSoft)", "Windows event logs (.evtx) of an offline Windows", "wine", "fulleventlogview/FullEventLogView.exe", "wine"),
-    ("wintools", "bluescreenview", "BlueScreenView (NirSoft)", "Crash dumps (blue screens) of an offline Windows", "wine", "bluescreenview/BlueScreenView.exe", "wine"),
-    ("wintools", "winprefetchview", "WinPrefetchView (NirSoft)", "Programs a Windows ran recently (Prefetch)", "wine", "winprefetchview/WinPrefetchView.exe", "wine"),
+    ("wintools", "offlineregistryview", "OfflineRegistryView (NirSoft)", "Browse an offline Windows registry", "wine", "offlineregistryview/OfflineRegistryView.exe", "application-x-ms-dos-executable"),
+    ("wintools", "fulleventlogview", "FullEventLogView (NirSoft)", "Windows event logs (.evtx) of an offline Windows", "wine", "fulleventlogview/FullEventLogView.exe", "application-x-ms-dos-executable"),
+    ("wintools", "bluescreenview", "BlueScreenView (NirSoft)", "Crash dumps (blue screens) of an offline Windows", "wine", "bluescreenview/BlueScreenView.exe", "application-x-ms-dos-executable"),
+    ("wintools", "winprefetchview", "WinPrefetchView (NirSoft)", "Programs a Windows ran recently (Prefetch)", "wine", "winprefetchview/WinPrefetchView.exe", "application-x-ms-dos-executable"),
     ("wintools", "wintools-list", "More Windows tools (download list)", "Tools that may not be shipped: links to download them", "gui", "xdg-open /usr/share/hydra-diag/windows-tools.html", "help-browser"),
 ]
 
@@ -203,7 +203,8 @@ def write(root):
     menu = ['<!DOCTYPE Menu PUBLIC "-//freedesktop//DTD Menu 1.0//EN" "http://www.freedesktop.org/standards/menu-spec/1.0/menu.dtd">',
             "<!-- Hydra diagnostics stick (16-D): generated by tools/diag/catalogue.py -->",
             "<Menu>", "  <Name>Applications</Name>", "  <Menu>", "    <Name>HydraDiag</Name>",
-            "    <Directory>hydra-diag.directory</Directory>", "    <Layout>"]
+            "    <Directory>hydra-diag.directory</Directory>",
+            "    <Include><Filename>hydra-diag-browse.desktop</Filename></Include>", "    <Layout>", "      <Filename>hydra-diag-browse.desktop</Filename>"]
     for c, _, _ in CATS:
         menu.append(f"      <Menuname>HydraDiag-{c}</Menuname>")
     menu.append("    </Layout>")
@@ -224,6 +225,11 @@ def write(root):
             f.write("[Desktop Entry]\nType=Application\n")
             f.write(f"Name={name}\nComment={comment}\nExec={esc(exec_line(kind, cmd, name))}\nIcon={icon}\n")
             f.write(f"Categories=X-HydraDiag-{cat};\nTerminal=false\nNoDisplay=false\n")
+    # Kickoff shows a folder's subfolders as one flat list: this opens the folders in Dolphin
+    with open(os.path.join(apps, "hydra-diag-browse.desktop"), "w") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=Diagnostics & Rescue by category\n"
+                "Comment=The tools sorted into their folders (Dolphin)\nExec=dolphin applications:/HydraDiag/\n"
+                "Icon=folder-open\nTerminal=false\n")
     # the desktop shortcut to the checkup (the live session's desktop copies it)
     return len(TOOLS)
 

@@ -7,28 +7,30 @@
 #   --action  what the tool does, as it reads after "This will" ("erase every byte of the disk")
 #   --strict  the user must type the device name (sdb), not only press "Continue":
 #             for wiping, overwriting a disk and Windows password changes
-#   DEVICE    /dev/sdb, sdb1, nvme0n1 ...; "all" names every disk
+#   DEVICE    /dev/sdb, sdb1, nvme0n1 ...; "all" names every disk but Hydra's own
 #
 # Exit status 0 = confirmed; 1 = refused, cancelled, no answer (end of input) or no terminal
 # or window to ask in; 2 = usage. Hydra's own system disk is always refused.
 . /usr/local/lib/hydra-diag/lib.sh
-ACTION="" STRICT=0 TOOL="" DEVS=()
+ACTION="" STRICT=0 TOOL="" DEVS=() OWN=""
 while [ $# -gt 0 ]; do
     case $1 in
         --action) ACTION=$2; shift 2 ;;
         --strict) STRICT=1; shift ;;
         --tool) TOOL=$2; shift 2 ;;
         -h|--help) sed -n '2,15p' "$0"; exit 2 ;;
-        all) for d in $(hd_disks); do DEVS+=("$d"); done; shift ;;
+        all) # every disk but Hydra's own (the tool is told to leave that one alone)
+             for d in $(hd_disks); do if hd_is_system "$d"; then OWN="$OWN $d"; else DEVS+=("$d"); fi; done; shift ;;
         *) DEVS+=("${1#/dev/}"); shift ;;
     esac
 done
+if [ ${#DEVS[@]} -eq 0 ] && [ -n "$OWN" ]; then hd_info "There is no disk here besides Hydra's own system disk."; echo "REFUSED (no other disk)" >&2; exit 1; fi
 [ -n "$ACTION" ] && [ ${#DEVS[@]} -gt 0 ] || { hd_say "usage: hydra-diag-confirm --action TEXT [--strict] DEVICE..."; exit 2; }
-LINES="" SYS=""
+DLIST="" SYS=""
 for d in "${DEVS[@]}"; do
     [ -e "/sys/class/block/$d" ] || { hd_say "hydra-diag-confirm: no such disk or partition: $d"; exit 1; }
     hd_is_system "$d" && SYS="$SYS $d"
-    LINES="$LINES  - $(hd_desc "$d")
+    DLIST="$DLIST  - $(hd_desc "$d")
 "
 done
 WHO=${TOOL:+$TOOL: }
@@ -41,9 +43,12 @@ if [ ${#DEVS[@]} -eq 1 ]; then TARGET=${DEVS[0]}; else TARGET=YES; fi
 MSG="WARNING - ${WHO}this can change or destroy data.
 
 This will $ACTION on:
-$LINES
+$DLIST
 Data on it may be lost for good. Make sure you have chosen the right disk:
 check the model, size and serial number above."
+[ -n "$OWN" ] && MSG="$MSG
+
+Do not change Hydra's own system disk (${OWN# }): Hydra is running from it."
 if hd_gui; then
     kdialog --title "Hydra diagnostics: are you sure?" --warningcontinuecancel "$MSG" --continue-label "Continue" 2>/dev/null || { echo "REFUSED (cancelled)" >&2; exit 1; }
     if [ $STRICT = 1 ]; then

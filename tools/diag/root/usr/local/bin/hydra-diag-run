@@ -5,9 +5,22 @@
 #   hydra-diag-run --action TEXT [--strict] [--root] [--tool NAME]
 #                  (--disk DEV | --pick-disk | --pick-part | --all) -- COMMAND [ARGS...]
 #
-# "{}" in the command becomes the chosen device (/dev/sdb). --root runs it through sudo.
+# "{}" in the command becomes the chosen device (/dev/sdb). The command runs as root
+# (--root is kept for compatibility).
 # Refused or cancelled: the command is not started and the status is 1.
 . /usr/local/lib/hydra-diag/lib.sh
+# Become root once, before the questions: the prompt needs the drives' own serial numbers
+# (SMART/identify, root only), and one password is asked instead of one per sudo. In a
+# terminal: sudo; from the menu without one: pkexec (KDE's password window), keeping the
+# desktop's variables so the prompt windows can open.
+if [ "$(id -u)" != 0 ]; then
+    if [ -t 0 ] || (: < /dev/tty) 2>/dev/null; then
+        exec sudo -E "$0" "$@"
+    elif command -v pkexec >/dev/null 2>&1; then
+        exec pkexec env DISPLAY="${DISPLAY:-}" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
+            XAUTHORITY="${XAUTHORITY:-}" HOME=/root SUDO_USER="$(id -un)" "$0" "$@"
+    fi
+fi
 ACTION="" STRICT=() ROOT=0 TOOL="" DEV="" MODE=""
 while [ $# -gt 0 ]; do
     case $1 in

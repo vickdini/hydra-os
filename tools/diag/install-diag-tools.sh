@@ -137,7 +137,7 @@ apt-get clean
 
 # 5. the report
 AFTER=$(used_kib)
-for c in smartctl nvme gparted testdisk photorec ddrescue clamscan chntpw dislocker-fuse ntfs-3g nwipe stress-ng memtester inxi nmap wireshark bleachbit woeusb veracrypt rustdesk; do
+for c in smartctl nvme gparted testdisk photorec ddrescue clamscan chntpw dislocker-fuse ntfs-3g nwipe stress-ng memtester inxi nmap wireshark bleachbit woeusb veracrypt rustdesk fuse2fs gnushred; do
     command -v "$c" >/dev/null 2>&1 || { [ -x "/usr/local/bin/$c" ] || FAILED+=("missing:$c"); }
 done
 [ -x /opt/ventoy/Ventoy2Disk.sh ] || FAILED+=("missing:ventoy")
