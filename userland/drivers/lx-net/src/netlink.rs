@@ -67,6 +67,9 @@ struct Nl {
     /// wave8 GX2: its kept record (`crate::sockkept`; 0: not kept) and the `(port, groups)`
     /// last written there.
     rec: u32,
+    /// wave16 GS: the network namespace it was made in (ports are per protocol and
+    /// namespace, as Linux's; 0 for one a restarted lx-net took back: not kept)
+    ns: u32,
     saved: AtomicU64,
     /// `saved` holds a written value (not a separate bit of it: groups use all 32 bits).
     written: core::sync::atomic::AtomicBool,
@@ -112,7 +115,7 @@ pub fn restore(slot: u32, rec: u32) -> bool {
     if !crate::obj::reserve(slot, LX_OBJ_KIND_NETLINK) {
         return false;
     }
-    let nl = Nl { route, port: AtomicU32::new(port), groups: AtomicU32::new(groups), replies: YLock::new(VecDeque::new()), slot, rec, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false) };
+    let nl = Nl { route, port: AtomicU32::new(port), groups: AtomicU32::new(groups), replies: YLock::new(VecDeque::new()), slot, rec, ns: 0, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false) };
     nl.persist();
     SOCKS.lock().insert(slot, Arc::new(nl));
     refresh(slot);
@@ -211,7 +214,7 @@ pub fn socket(cx: &Cx) -> i64 {
         Err(e) => return e,
     };
     let rec = crate::sockkept::alloc(); // wave8 GX2
-    let nl = Arc::new(Nl { route, port: AtomicU32::new(auto_port(cx, slot)), groups: AtomicU32::new(0), replies: YLock::new(VecDeque::new()), slot, rec, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false) });
+    let nl = Arc::new(Nl { route, port: AtomicU32::new(auto_port(cx, slot, route, cx.c.net_ns)), groups: AtomicU32::new(0), replies: YLock::new(VecDeque::new()), slot, rec, ns: cx.c.net_ns, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false) });
     nl.persist();
     SOCKS.lock().insert(slot, nl);
     crate::obj::set_ready(slot, 0x4, 0);
@@ -377,7 +380,7 @@ pub fn call(cx: &Cx, _prog: &mut Prog) -> Out {
             if port != 0 {
                 s.port.store(port, Ordering::Relaxed);
             } else if !s.route {
-                s.port.store(auto_port(cx, s.slot), Ordering::Relaxed);
+                s.port.store(auto_port(cx, s.slot, s.route, s.ns), Ordering::Relaxed);
             }
             s.groups.store(u32::from_le_bytes(addr[8..12].try_into().unwrap()), Ordering::Relaxed);
             0
@@ -522,11 +525,11 @@ fn own_pid(cx: &Cx) -> u32 {
 /// The port an autobound socket gets: [`own_pid`] when no other socket has it, otherwise
 /// the next of Linux's "rover" ports (-4097, -4098, ...: a process's second socket, or a
 /// process of another PID namespace with the same number); socket `slot` itself does not
-/// count.
-fn auto_port(cx: &Cx, slot: u32) -> u32 {
+/// count, nor sockets of another protocol (`route`) or network namespace (`ns`), as Linux.
+fn auto_port(cx: &Cx, slot: u32, route: bool, ns: u32) -> u32 {
     static ROVER: AtomicU32 = AtomicU32::new(-4097i32 as u32);
     let socks = SOCKS.lock();
-    let taken = |p: u32| socks.iter().any(|(&k, n)| k != slot && n.port.load(Ordering::Relaxed) == p);
+    let taken = |p: u32| socks.iter().any(|(&k, n)| k != slot && n.route == route && n.ns == ns && n.port.load(Ordering::Relaxed) == p);
     let mine = own_pid(cx);
     if !taken(mine) {
         return mine;

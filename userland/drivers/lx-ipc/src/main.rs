@@ -82,6 +82,14 @@ pub fn pid_seen(cx: &Cx, pid: u32) -> u32 {
     }
     sys::lx_obj(LX_INFO_PIDVIEW, cx.id, pid as u64, 0).map_or(0, |v| v as u32)
 }
+
+/// [`pid_seen`] for process `reader` (a delegated call's reader).
+pub fn pid_seen_by(reader: u64, pid: u32) -> u32 {
+    if pid == 0 {
+        return 0;
+    }
+    sys::lx_obj(LX_INFO_PIDVIEW, reader | LX_PIDVIEW_OF_PROCESS, pid as u64, 0).map_or(0, |v| v as u32)
+}
 // wave16 GS end
 
 const ENOSYS: i64 = -38;

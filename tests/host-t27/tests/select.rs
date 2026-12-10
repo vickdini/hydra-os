@@ -59,7 +59,9 @@ fn hang_up_and_errors_count_as_ready() {
 fn argument_errors() {
     fake::reset();
     let mut r = set(&[3]);
-    assert_eq!(sys_select([1025, mptr(&mut r), 0, 0, 0, 0]), EINVAL);
+    // (wave16 GS: a negative count is EINVAL; a large one is clamped to the table, as Linux)
+    assert_eq!(sys_select([-1i64 as u64, mptr(&mut r), 0, 0, 0, 0]), EINVAL);
+    assert_eq!(sys_select([1025, mptr(&mut r), 0, 0, 0, 0]), EBADF, "clamped: fd 3 is not open");
     assert_eq!(sys_select([4, mptr(&mut r), 0, 0, 0, 0]), EBADF, "fd 3 is not open");
     fake::bad_ptr(mptr(&mut r), 8);
     assert_eq!(sys_select([4, mptr(&mut r), 0, 0, 0, 0]), EFAULT);

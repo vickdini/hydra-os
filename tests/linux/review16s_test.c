@@ -7,6 +7,11 @@
 //  2. a socket made before unshare(USER|NET) cannot bind a port below 1024; one made after can
 //  3. dup2 to the top of the hard RLIMIT_NOFILE, fork, close; poll with nfds above the
 //     limit is EINVAL; select with a huge nfds still answers
+//  5. (round 2) the same as 1/2 under a seccomp filter (the kernel's ordinary call path):
+//     lo comes up, a low port binds, SO_MARK (CAP_NET_ADMIN) is set, in its own namespace
+//  6. (round 2) netlink ports are per protocol: a routing and a uevent socket both get the
+//     pid, a second routing socket another port
+//  7. (round 2) /proc/sysvipc/shm shows the creator as the reader's PID namespace numbers it
 //  4. in a PID namespace: wait4 answers the child's number there, SO_PEERCRED and
 //     SCM_CREDENTIALS show the peer's number there, /proc/thread-self is pid/task/tid there
 #define _GNU_SOURCE
@@ -24,7 +29,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/ipc.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/shm.h>
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -172,6 +182,62 @@ static int net_child(void) {
     return fails;
 }
 
+// ---- 5: under a seccomp filter (allow everything), in a child ----
+static int seccomp_child(void) {
+    struct sock_filter f[] = {BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};
+    struct sock_fprog prog = {1, f};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) {
+        printf("FAIL seccomp_install: %d\n", errno);
+        return 1;
+    }
+    int r = enter_userns(CLONE_NEWNET);
+    if (r) {
+        printf("FAIL seccomp_unshare: %d\n", r);
+        return 1;
+    }
+    int rt = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    char buf[256] = {0};
+    struct nlmsghdr *h = (struct nlmsghdr *)buf;
+    h->nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+    h->nlmsg_type = RTM_NEWLINK;
+    h->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    struct ifinfomsg *ifi = NLMSG_DATA(h);
+    ifi->ifi_family = AF_UNSPEC;
+    ifi->ifi_index = if_nametoindex("lo");
+    ifi->ifi_flags = IFF_UP;
+    ifi->ifi_change = IFF_UP;
+    r = rtnl_ask(rt, h);
+    CHECK("seccomp_netns_lo_up", r == 0, "lo up: %d", r);
+    int s2 = socket(AF_INET, SOCK_STREAM, 0);
+    r = bind_port(s2, 81);
+    CHECK("seccomp_netns_bind_low_port", r == 0, "bind :81: %d", r);
+    int mark = 7;
+    r = setsockopt(s2, SOL_SOCKET, SO_MARK, &mark, sizeof mark);
+    CHECK("seccomp_netns_so_mark", r == 0, "SO_MARK: %d errno %d", r, errno);
+    return fails;
+}
+
+// ---- 6 ----
+static unsigned nl_port(int proto) {
+    int s = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, proto);
+    struct sockaddr_nl a = {.nl_family = AF_NETLINK};
+    if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) != 0)
+        return 0;
+    socklen_t l = sizeof a;
+    getsockname(s, (struct sockaddr *)&a, &l);
+    return a.nl_pid;
+}
+
+static void netlink_ports(void) {
+    unsigned me = getpid();
+    unsigned r1 = nl_port(NETLINK_ROUTE);
+    unsigned u1 = nl_port(NETLINK_KOBJECT_UEVENT);
+    unsigned r2 = nl_port(NETLINK_ROUTE);
+    CHECK("netlink_route_port_is_pid", r1 == me, "route port %u, pid %u", r1, me);
+    CHECK("netlink_uevent_port_is_pid", u1 == me, "uevent port %u, pid %u", u1, me);
+    CHECK("netlink_second_route_port_other", r2 != 0 && r2 != me, "second route port %u", r2);
+}
+
 // ---- 3 ----
 static void fd_checks(void) {
     struct rlimit rl;
@@ -260,6 +326,23 @@ static int pidns_child(void) {
     snprintf(want, sizeof want, "%d/task/%ld", getpid(), (long)syscall(SYS_gettid));
     int n = readlink("/proc/thread-self", got, sizeof got - 1);
     CHECK("pidns_thread_self", n > 0 && strcmp(got, want) == 0, "readlink %s, want %s", n > 0 ? got : "(none)", want);
+    // 7: /proc/sysvipc/shm's cpid as this namespace numbers the creator (this init: 1)
+    int id = shmget(IPC_PRIVATE, 4096, 0600 | IPC_CREAT);
+    int cpid = -1;
+    FILE *f = fopen("/proc/sysvipc/shm", "r");
+    if (f) {
+        char line[512];
+        while (fgets(line, sizeof line, f)) {
+            int key, shmid, perms, cp;
+            unsigned long size;
+            if (sscanf(line, "%d %d %o %lu %d", &key, &shmid, &perms, &size, &cp) == 5 && shmid == id)
+                cpid = cp;
+        }
+        fclose(f);
+    }
+    CHECK("pidns_sysvipc_shm_cpid", cpid == getpid(), "shm %d cpid %d, pid %d", id, cpid, getpid());
+    if (id >= 0)
+        shmctl(id, IPC_RMID, NULL);
     return fails;
 }
 
@@ -272,6 +355,13 @@ int main(void) {
     waitpid(c, &st, 0);
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
         fails++;
+    c = fork();
+    if (c == 0)
+        _exit(seccomp_child());
+    waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
+        fails++;
+    netlink_ports();
     fd_checks();
     // a PID namespace with /proc of its own (and a user namespace for root's rights there)
     c = fork();

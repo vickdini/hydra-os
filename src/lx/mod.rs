@@ -184,7 +184,7 @@ use spin::Mutex;
 use crate::arch::syscall::SyscallFrame;
 use crate::ipc::protocol::{
     lx_req_svc, LxCall, LxCopy, SvcId, LXS_IPC, LXS_LINUX, LXS_NET, LXS_SEC, LXS_TEST, LX_CALL_INTERRUPTED, LX_COPY_OFF, LX_CTL_ATTACH, LX_CTL_OBJAREA, LX_CTL_ONLINE, LX_CTL_WAKE,
-    LX_DATA_OFF, LX_DATA_SIZE, LX_GROUPS, LX_NOTES, LX_NOTES_ENTRY_OFF, LX_NOTES_OFF, LX_NOTE_INTERRUPT, LX_NULL_NR, LX_OBJ_FLAGS_AT1, LX_OBJ_FLAGS_NETNS, LX_OBJ_NONE,
+    LX_DATA_OFF, LX_DATA_SIZE, LX_GROUPS, LX_NOTES, LX_NOTES_ENTRY_OFF, LX_NOTES_OFF, LX_NOTE_INTERRUPT, LX_NULL_NR, LX_OBJ_FLAGS_AT1, LX_OBJ_FLAGS_NETNS, LX_OBJ_FLAGS_NSCAPS, LX_OBJ_NONE,
     LX_REDIRECTED, LX_REDIR_MAX, LX_REPLY_NONE, LX_REPLY_PENDING, LX_REPLY_REDIRECT, LX_REQ_SVC_SHIFT, LX_TEST_NR, NOTIFY_LX_NOTES,
 };
 use crate::ipc::service::ContiguousFrames;
@@ -235,7 +235,7 @@ pub const T_IPC: u32 = 4;
 pub const T_UMASK: u32 = 8;
 /// Entry bit (Group 9): the u32 that `args[1]` points to is a descriptor (bpf's attribute
 /// block starts with one for the map element commands): its server object's slot goes in
-/// [`LxCall::obj`], and `obj_flags` gets [`LX_OBJ_FLAGS_AT1`] and the descriptor in bits 32..62
+/// [`LxCall::obj`], and `obj_flags` gets [`LX_OBJ_FLAGS_AT1`] and the descriptor in bits 32..61
 /// (the server uses it only when its own reading of the attribute names the same one).
 pub const T_FDAT1: u32 = 16;
 /// Entry bit (Group 12): `socket`/`socketpair`: the service is the family's ([`FAMILY_SVC`]).
@@ -1311,7 +1311,7 @@ fn call(frame: &SyscallFrame, s: SvcId, byfd: Option<HeldObj>) -> i64 {
             let nc = crate::compat::linux::ns::net_caps_current();
             if nc != 0 {
                 c.caps |= nc;
-                c.obj_flags |= crate::ipc::protocol::LX_OBJ_FLAGS_NSCAPS;
+                c.obj_flags |= LX_OBJ_FLAGS_NSCAPS;
             }
         }
     }
@@ -1405,7 +1405,10 @@ fn call_ident_src(x: &'static Host, mut c: LxCall, groups: bool, kb: Option<&cop
         c.gid = t.gid;
         c.egid = t.egid;
         c.sgid = t.sgid;
-        c.caps = if t.caps.in_userns { 0 } else { t.caps.effective };
+        // (review: keeping the network capabilities `call` added through the caller's user
+        // namespace, `LX_OBJ_FLAGS_NSCAPS`: a traced or seccomp-filtered caller takes this path)
+        let ns_caps = if c.obj_flags & LX_OBJ_FLAGS_NSCAPS != 0 { c.caps & crate::compat::linux::ns::NET_CAPS } else { 0 };
+        c.caps = (if t.caps.in_userns { 0 } else { t.caps.effective }) | ns_caps;
         t.id.0
     });
     drop(sched);
@@ -2306,7 +2309,7 @@ pub fn fast_entry(frame: &SyscallFrame) -> Option<Fast> {
             // a socket of another namespace without them)
             if id.net_caps != 0 {
                 c.caps |= id.net_caps;
-                c.obj_flags |= crate::ipc::protocol::LX_OBJ_FLAGS_NSCAPS;
+                c.obj_flags |= LX_OBJ_FLAGS_NSCAPS;
             }
         }
     }

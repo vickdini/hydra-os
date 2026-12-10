@@ -448,7 +448,12 @@ fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<F
             _ => return Err(EINVAL),
         } as u32;
         let name = crate::ipc::protocol::LX_PX_NS_NAMES.get((obj >> 8) as usize).ok_or(EINVAL)?;
-        let path = alloc::format!("/proc/{}/ns/{}", crate::compat::linux::ns::pid_to_caller(pid), name);
+        // (review: a process the caller cannot see has no number to name it by)
+        let shown = crate::compat::linux::ns::pid_to_caller(pid);
+        if shown == 0 {
+            return Err(ENOENT);
+        }
+        let path = alloc::format!("/proc/{}/ns/{}", shown, name);
         let d = FileDescriptor::File { path, cursor: crate::fs::FileCursor::new(0), readable: true, writable: false, append: false, shown: None };
         return Ok(Follow::Answer(crate::compat::linux::vfs::install(d, flags).map_or_else(|e| e, |fd| fd as i64)));
     }

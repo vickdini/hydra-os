@@ -970,8 +970,12 @@ pub const LX_VTGID_PIDNS: u64 = 1 << 63;
 /// `pid` as the request's caller's PID namespace shows it (0: it is outside that
 /// namespace), for the services that report other processes' ids (lx-ipc's
 /// `SO_PEERCRED`, `SCM_CREDENTIALS` and `IPC_STAT` pids, lx-proc's `/proc/thread-self`).
-/// Only linux-server's, lx-proc's, lx-ipc's and lx-net's hosts may ask.
+/// Only linux-server's, lx-proc's, lx-ipc's and lx-net's hosts may ask. With
+/// [`LX_PIDVIEW_OF_PROCESS`] in the first word, the rest of it is a process (a delegated
+/// call's reader: `/proc/sysvipc`) instead of a request id.
 pub const LX_INFO_PIDVIEW: u64 = 88;
+/// [`LX_INFO_PIDVIEW`]'s first word names process `word & !LX_PIDVIEW_OF_PROCESS`.
+pub const LX_PIDVIEW_OF_PROCESS: u64 = 1 << 63;
 
 impl LxCall {
     /// The caller's own process number ([`LxCall::vtgid`] without its flag; `tgid` when
@@ -1215,7 +1219,8 @@ pub const LX_PROC_KEYS_TEXT_MAX: usize = 0xF000;
 // and the kernel wakes the waiters.
 
 /// [`LxCall::obj_flags`] bit: `obj` is the object of the descriptor `args[1]` points to (its
-/// number in bits 32..62), not of `args[0]`.
+/// number in bits 32..61, `& 0x3FFF_FFFF`; descriptors stay below 2^20, clear of the flag
+/// bits 58..61), not of `args[0]`.
 pub const LX_OBJ_FLAGS_AT1: u64 = 1 << 63;
 
 /// Number of server-object slots of one service (wave 6, Group 19: was 2048; Wine used half).
@@ -1464,6 +1469,9 @@ pub const LX_OBJ_FLAGS_NSCAPS: u64 = 1 << 58;
 /// `own_ns`, over namespace `ns` (a socket's, or the target of a link change): without the
 /// network ones when they hold only over the caller's own namespace
 /// ([`LX_OBJ_FLAGS_NSCAPS`]) and `ns` is another (Linux's `ns_capable(net->user_ns, ...)`).
+/// Stricter than Linux in one case: a second network namespace that the same user namespace
+/// made is refused too (the service knows only the caller's own namespace, not who made
+/// another; bubblewrap, Flatpak and Chromium use one).
 pub const fn nscaps_over(caps: u64, obj_flags: u64, own_ns: u32, ns: u32) -> u64 {
     // CAP_NET_BIND_SERVICE, CAP_NET_BROADCAST, CAP_NET_ADMIN, CAP_NET_RAW
     const NET_CAPS: u64 = (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13);

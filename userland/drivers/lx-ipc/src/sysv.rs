@@ -1279,7 +1279,7 @@ fn shm_unkeep_strays(known: &BTreeMap<i32, (u64, Shm)>) {
 }
 
 /// The lines of `/proc/sysvipc/<kind>` (0 shm, 1 sem, 2 msg) of IPC namespace `ns`.
-pub fn proc_lines(kind: u64, ns: u64) -> Vec<alloc::string::String> {
+pub fn proc_lines(kind: u64, ns: u64, seen: &dyn Fn(u32) -> u32) -> Vec<alloc::string::String> {
     let mut v = alloc::vec![alloc::string::String::from(sysvtext::header(kind))];
     let ipc = IPC.lock();
     match kind {
@@ -1288,7 +1288,10 @@ pub fn proc_lines(kind: u64, ns: u64) -> Vec<alloc::string::String> {
             let mut k: Vec<LxShmStat> = mine.iter().map(|(id, _)| LxShmStat { id: *id as i64, ..LxShmStat::default() }).collect();
             kernel_stats(&mut k);
             for ((id, s), k) in mine.iter().zip(&k) {
-                v.push(sysvtext::shm_line(&shm_view(*id, s, k), 0));
+                let mut view = shm_view(*id, s, k);
+                // wave16 GS: as the reader's PID namespace shows them
+                (view.cpid, view.lpid) = (seen(view.cpid), seen(view.lpid));
+                v.push(sysvtext::shm_line(&view, 0));
             }
         }
         1 => {
@@ -1298,7 +1301,7 @@ pub fn proc_lines(kind: u64, ns: u64) -> Vec<alloc::string::String> {
         }
         _ => {
             for (id, (_, q)) in ipc.msg.iter().filter(|(_, (n, _))| *n == ns) {
-                v.push(sysvtext::msg_line(&ids_of(&q.perm, *id), q.bytes, q.msgs.len() as u64, q.lspid, q.lrpid, q.stime, q.rtime, q.ctime));
+                v.push(sysvtext::msg_line(&ids_of(&q.perm, *id), q.bytes, q.msgs.len() as u64, seen(q.lspid), seen(q.lrpid), q.stime, q.rtime, q.ctime));
             }
         }
     }
@@ -1328,7 +1331,10 @@ pub fn dcall(cx: &Cx) -> i64 {
             } else {
                 ns
             };
-            let (text, next) = sysvtext::chunk(&proc_lines(kind, ns), cursor as usize, a.output_cap - 8);
+            // wave16 GS: the pids as the reader (the delegated call's process) sees them
+            let reader = cx.c.tgid;
+            let seen = |pid: u32| crate::pid_seen_by(reader, pid);
+            let (text, next) = sysvtext::chunk(&proc_lines(kind, ns, &seen), cursor as usize, a.output_cap - 8);
             let mut out = (next as u64).to_le_bytes().to_vec();
             out.extend_from_slice(&text);
             cx.copy_out_any(a.output, &out).map_or_else(|e| e, |()| out.len() as i64)

@@ -1504,7 +1504,7 @@ fn sockopt_get(cx: &Cx, sid: u64) -> i64 {
             State::Unconnected => None,
         };
         let Some(c) = cred else { return ENOTCONN };
-        let x = crate::fbsd::xucred(c.uid, &[c.gid], c.pid);
+        let x = crate::fbsd::xucred(c.uid, &[c.gid], crate::pid_seen(cx, c.pid)); // wave16 GS
         let r: Result<i64, i64> = (|| {
             let cap = u32::from_le_bytes(cx.copy_in(len_ptr, 4)?[..4].try_into().unwrap()) as usize;
             cx.copy_out_any(val, &x[..x.len().min(cap)])?;

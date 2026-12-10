@@ -342,6 +342,10 @@ pub mod glue {
         if ![LXS_LINUX, LXS_PROC, LXS_IPC, LXS_NET].iter().any(|&s| h == crate::lx::svc::host_of(s)) {
             return EPERM;
         }
+        if id & crate::ipc::protocol::LX_PIDVIEW_OF_PROCESS != 0 {
+            let tgid = id & !crate::ipc::protocol::LX_PIDVIEW_OF_PROCESS;
+            return view_to(pid, crate::lx::proc::pid_ns_init(tgid)) as i64;
+        }
         match caller(id) {
             Ok(c) => view_to(pid, c.init) as i64,
             Err(e) => e,
