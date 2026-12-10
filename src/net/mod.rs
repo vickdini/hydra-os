@@ -59,7 +59,7 @@ pub fn init() {
     crate::println!(
         "[+] Network Subsystem: {} Online (MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, Link: {}), protocols in net-server",
         // wave16 GN: the card net-server reports may be the USB adapter
-        if crate::ipc::service::is_online(crate::ipc::protocol::ENDPOINT_NET_DEV) { "Intel E1000" } else { "USB network adapter" },
+        if !crate::ipc::service::is_online(crate::ipc::protocol::ENDPOINT_NET_DEV) && crate::ipc::service::is_online(crate::ipc::protocol::ENDPOINT_USB_NET) { "USB network adapter" } else { "Intel E1000" },
         m[0], m[1], m[2], m[3], m[4], m[5],
         if i.link { "UP" } else { "NEGOTIATING" }
     );
