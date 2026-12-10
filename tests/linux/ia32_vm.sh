@@ -32,12 +32,12 @@ L=/tmp/r32/lib/i386-linux-gnu:/tmp/r32/usr/lib/i386-linux-gnu
 # bash then runs 64-bit programs too)
 B32=/tmp/r32/usr/bin/bash
 [ -x $B32 ] || B32=/tmp/r32/bin/bash
-file -L $B32 2>/dev/null | cut -c1-80
+echo "$B32 ELF class $(od -An -tx1 -j4 -N1 $B32) (01 = 32-bit)"
 LS=/tmp/r32/usr/bin/ls
 [ -x $LS ] || LS=/tmp/r32/bin/ls
 [ -x $LS ] || LS=/bin/ls
-OUT=$(LD_LIBRARY_PATH=$L timeout 60 $B32 -c 'echo "bash $BASH_VERSION $(uname -m)"; s=0; for i in $(seq 1 100); do s=$((s+i)); done; echo sum=$s; f() { echo "in f $1"; }; f x; trap "echo trapped" USR1; kill -USR1 $$; (exit 3); echo sub=$?; echo pipe | tr a-z A-Z; n=$('$LS' -1 / | wc -l); echo lsn=$n; '$LS' -la /tmp/r32 | head -3' 2>&1)
+OUT=$(LD_LIBRARY_PATH=$L timeout 60 $B32 -c 'echo "bash $BASH_VERSION $(uname -m) class$(od -An -tx1 -j4 -N1 /proc/$$/exe)"; s=0; for i in $(seq 1 100); do s=$((s+i)); done; echo sum=$s; f() { echo "in f $1"; }; f x; trap "echo trapped" USR1; kill -USR1 $$; (exit 3); echo sub=$?; echo pipe | tr a-z A-Z; n=$('$LS' -1 / | wc -l); echo lsn=$n; '$LS' -la /tmp/r32 | head -3' 2>&1)
 echo "$OUT"
-echo "$OUT" | grep -q "sum=5050" && echo "$OUT" | grep -q "trapped" && echo "$OUT" | grep -q "sub=3" && echo "$OUT" | grep -q PIPE && echo "$OUT" | grep -q "lsn=[1-9]" || FAILS="$FAILS bash32"
+echo "$OUT" | grep -q "sum=5050" && echo "$OUT" | grep -q "trapped" && echo "$OUT" | grep -q "sub=3" && echo "$OUT" | grep -q PIPE && echo "$OUT" | grep -q "lsn=[1-9]" && echo "$OUT" | grep -q "class 01" || FAILS="$FAILS bash32"
 cd /tmp
 if [ -z "$FAILS" ]; then echo "IA32VM PASS"; else echo "IA32VM FAIL$FAILS"; fi
