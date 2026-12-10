@@ -238,6 +238,11 @@ pub const FS_TYPES: &[(&str, bool)] = &[
     ("configfs", true),
     ("fusectl", true),
     ("zfs", false),
+    // wave16 GD begin: FUSE (ntfs-3g picks `fuseblk` for a block device only when listed,
+    // and plain `fuse` when only that is; both mount through the FUSE client)
+    ("fuse", true),
+    ("fuseblk", false),
+    // wave16 GD end
 ];
 
 /// `/proc/filesystems`.

@@ -592,3 +592,41 @@ fn an_epoll_descriptor_is_ready_only_when_epoll_wait_would_report() {
     assert_eq!(t.readiness(&epd), 0x1);
 }
 // wave11 GD end
+
+// wave16 GD begin (review 16-D N1): a device descriptor closed by its owner drops its locks
+// (`device_closed`); one closed at the process's end (`close_all`) still releases the open's
+// flock/OFD locks (`device_released`)
+struct NumDev;
+impl CharDevice for NumDev {
+    fn read(&self, _buf: &mut [u8]) -> i64 {
+        0
+    }
+    fn poll_events(&self) -> u32 {
+        0
+    }
+    fn add_wait_queues(&self, _waits: &mut WaitSet) {}
+    fn rdev(&self) -> u64 {
+        0x811
+    }
+    fn path(&self) -> String {
+        "/dev/sdb1".into()
+    }
+    fn set_nonblock(&self, _on: bool) {}
+    fn nonblock(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn device_descriptors_release_locks_at_close_and_at_exit() {
+    setup();
+    let mut t = FdTable::new_default();
+    let fd = t.alloc_fd(FileDescriptor::Device(Arc::new(NumDev))).unwrap();
+    t.close(fd).unwrap();
+    assert!(LOCKS.with_borrow(|v| v.contains(&("device_closed", 0x811))));
+    LOCKS.with_borrow_mut(|v| v.clear());
+    t.alloc_fd(FileDescriptor::Device(Arc::new(NumDev))).unwrap();
+    t.close_all();
+    assert!(LOCKS.with_borrow(|v| v.contains(&("device_released", 0x811))), "close_all releases too");
+}
+// wave16 GD end

@@ -1,0 +1,141 @@
+#!/bin/bash
+# hydra-diag-mount: opens a partition of another disk (Windows, Mac, Linux, USB sticks),
+# READ-ONLY unless --rw is given (then only after the safety prompt).
+#
+#   hydra-diag-mount [--rw] [DEVICE]     pick a partition (or name it), mount it under
+#                                        /media/hydra-diag/NAME and show the folder
+#   hydra-diag-mount --list              the partitions and what is on them
+#   hydra-diag-mount --unmount [DEVICE|all]
+#
+# How: NTFS through ntfs-3g, BitLocker through dislocker (asks for the recovery key; the
+# unlocked volume then through ntfs-3g), exFAT through exfat-fuse, ext2/3/4 through fuse2fs,
+# FAT through fusefat, ISO 9660 through fuseiso, squashfs through squashfuse: all FUSE
+# programs, Hydra's FUSE client serves them. HFS+ (Mac): no FUSE driver in Ubuntu, so the
+# hfsplus tools (hpmount, hpls, hpcopy) open it in a terminal instead. LVM and Linux RAID
+# members are listed (pvs/lvs, mdadm --examine), not opened: Hydra has no device mapper or
+# md driver yet. LUKS: the header is shown (cryptsetup luksDump), opening needs the device
+# mapper too.
+. /usr/local/lib/hydra-diag/lib.sh
+RW=0 DEV="" OP=mount
+while [ $# -gt 0 ]; do
+    case $1 in
+        --rw) RW=1; shift ;;
+        --list) OP=list; shift ;;
+        --unmount|-u) OP=unmount; shift ;;
+        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        *) DEV=${1#/dev/}; shift ;;
+    esac
+done
+[ "$(id -u)" = 0 ] || exec sudo -E "$0" $([ $RW = 1 ] && echo --rw) $([ $OP = list ] && echo --list) $([ $OP = unmount ] && echo --unmount) $DEV
+USER_ID=${SUDO_UID:-1000}; GROUP_ID=${SUDO_GID:-1000}
+
+if [ $OP = list ]; then
+    printf '%-12s %-12s %-10s %s\n' DEVICE TYPE SIZE DISK
+    for p in $(hd_parts); do
+        printf '%-12s %-12s %-10s %s\n' "$p" "$(hd_fstype "$p")" "$(hd_human "$(hd_size_bytes "$p")")" "$(hd_desc "$(hd_parent "$p")")"
+    done
+    grep -E " $HD_MEDIA/" /proc/mounts | sed 's/^/mounted: /'
+    exit 0
+fi
+
+if [ $OP = unmount ]; then
+    for m in $(grep -oE " $HD_MEDIA/[^ ]+" /proc/mounts | tr -d ' ' | sort -r); do
+        n=${m##*/}
+        if [ -z "$DEV" ] || [ "$DEV" = all ] || [ "$n" = "$DEV" ] || [ "$n" = "$DEV-rw" ] || [ "$n" = ".bitlocker-$DEV" ]; then
+            fusermount -u "$m" 2>/dev/null || umount "$m" && echo "unmounted $m" && rmdir "$m" 2>/dev/null
+        fi
+    done
+    exit 0
+fi
+
+if [ -z "$DEV" ]; then
+    DEV=$(hd_pick_part "Which partition should be opened$( [ $RW = 1 ] && echo ' for WRITING' || echo ' (read-only)')?") || { hd_say "Cancelled."; exit 1; }
+fi
+[ -e "/dev/$DEV" ] || hd_die "no such partition: /dev/$DEV"
+hd_is_system "$DEV" && hd_die "$DEV is on Hydra's own system disk; it is already in use."
+FS=$(hd_fstype "$DEV")
+MNT=$HD_MEDIA/$DEV
+[ $RW = 1 ] && MNT=$MNT-rw
+if grep -qs " $MNT " /proc/mounts; then echo "already open: $MNT"; exit 0; fi
+if [ $RW = 1 ]; then
+    hydra-diag-confirm --action "open the partition for writing (files on it can then be changed or deleted)" --tool "Open a disk" "$DEV" || exit 1
+fi
+# A partition is open once at most: drivers such as ntfs-3g open it exclusively.
+OTHER=$HD_MEDIA/$DEV; [ $RW = 0 ] && OTHER=$OTHER-rw
+if grep -qs " $OTHER " /proc/mounts; then
+    if [ $RW = 0 ]; then echo "already open for writing: $OTHER"; exit 0; fi
+    { fusermount -u "$OTHER" 2>/dev/null || umount "$OTHER"; } || hd_die "close the files open in $OTHER first"
+    rmdir "$OTHER" 2>/dev/null
+    echo "closed the read-only view $OTHER"
+fi
+RO=ro; [ $RW = 1 ] && RO=rw
+mkdir -p "$MNT"
+OWN="uid=$USER_ID,gid=$GROUP_ID,allow_other"
+rc=0
+case $FS in
+    ntfs)
+        ntfs-3g -o "$RO,$OWN,windows_names" "/dev/$DEV" "$MNT" || rc=$? ;;
+    BitLocker)
+        command -v dislocker-fuse >/dev/null || hd_die "dislocker is not installed"
+        BL=$HD_MEDIA/.bitlocker-$DEV
+        mkdir -p "$BL"
+        if ! [ -e "$BL/dislocker-file" ]; then
+            if hd_gui; then
+                KEY=$(kdialog --title "BitLocker" --password "/dev/$DEV is locked with BitLocker. Type its 48-digit recovery key (with or without the dashes):" 2>/dev/null) || { rmdir "$MNT"; exit 1; }
+            else
+                printf 'BitLocker: type the 48-digit recovery key of /dev/%s: ' "$DEV" >&2
+                read -r KEY < /dev/tty || read -r KEY || { rmdir "$MNT"; exit 1; }
+            fi
+            KEY=$(echo "$KEY" | tr -cd '0-9')
+            [ ${#KEY} = 48 ] || { rmdir "$MNT"; hd_die "a recovery key has 48 digits (got ${#KEY})"; }
+            KEY=$(echo "$KEY" | sed 's/\(......\)/\1-/g; s/-$//')
+            dislocker-fuse -V "/dev/$DEV" -p"$KEY" $([ $RW = 0 ] && echo -r) -- "$BL" || { rmdir "$MNT"; hd_die "dislocker could not unlock /dev/$DEV (wrong key?)"; }
+        fi
+        ntfs-3g -o "$RO,$OWN,windows_names" "$BL/dislocker-file" "$MNT" || rc=$? ;;
+    exfat)
+        mount.exfat-fuse -o "$RO,$OWN" "/dev/$DEV" "$MNT" 2>/dev/null || exfat-fuse -o "$RO,$OWN" "/dev/$DEV" "$MNT" || rc=$? ;;
+    ext2|ext3|ext4)
+        fuse2fs -o "$RO,allow_other" "/dev/$DEV" "$MNT" || rc=$? ;;
+    vfat|fat|msdos)
+        fusefat -o "$RO,$OWN" "/dev/$DEV" "$MNT" || rc=$? ;;
+    iso9660|udf)
+        fuseiso "/dev/$DEV" "$MNT" -o allow_other || rc=$? ;;
+    squashfs)
+        squashfuse -o allow_other "/dev/$DEV" "$MNT" || rc=$? ;;
+    hfsplus|hfs)
+        rmdir "$MNT"
+        echo "/dev/$DEV is a Mac (HFS+) partition. Hydra opens it with the hfsplus tools (read-only):"
+        echo "  hpmount -r /dev/$DEV    then  hpls, hpcd DIR, hpcopy -r FILE .    and  hpumount"
+        hpmount -r "/dev/$DEV" && hpls -l
+        exit 0 ;;
+    crypto_LUKS)
+        rmdir "$MNT"
+        cryptsetup luksDump "/dev/$DEV"
+        echo "This is a LUKS encrypted partition. Opening it needs the device mapper, which Hydra does not have yet."
+        exit 1 ;;
+    LVM2_member)
+        rmdir "$MNT"
+        pvs "/dev/$DEV" 2>&1; vgs 2>&1; lvs -o +seg_pe_ranges 2>&1
+        echo "This is an LVM member. Hydra lists its volumes but cannot open them yet (no device mapper)."
+        exit 1 ;;
+    linux_raid_member)
+        rmdir "$MNT"
+        mdadm --examine "/dev/$DEV"
+        echo "This is a Linux RAID member. Hydra shows the RAID details but cannot assemble it yet (no md driver)."
+        exit 1 ;;
+    zfs_member)
+        rmdir "$MNT"; hd_die "/dev/$DEV is part of a ZFS pool (another Hydra or Linux system): not opened." ;;
+    "")
+        rmdir "$MNT"; hd_die "no known file system on /dev/$DEV" ;;
+    *)
+        rmdir "$MNT"; hd_die "the file system $FS on /dev/$DEV is not supported here" ;;
+esac
+if [ $rc != 0 ]; then
+    rmdir "$MNT" 2>/dev/null
+    hd_die "could not open /dev/$DEV ($FS), status $rc"
+fi
+echo "opened /dev/$DEV ($FS, $( [ $RW = 1 ] && echo 'read-write' || echo 'read-only')) at $MNT"
+if hd_gui && [ -n "${SUDO_USER:-}" ] && [ "${HD_NO_OPEN:-0}" != 1 ]; then
+    sudo -u "$SUDO_USER" -E xdg-open "$MNT" >/dev/null 2>&1 &
+fi
+exit 0

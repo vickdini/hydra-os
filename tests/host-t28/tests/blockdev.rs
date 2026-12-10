@@ -340,3 +340,17 @@ fn closing_a_written_device_rewrites_the_udev_records() {
     drop(open(d, 1, 0));
     assert_eq!(fake::with_fs(|fs| fs.ops.get("write").copied().unwrap_or(0)), n);
 }
+
+// wave16 GD: /proc/partitions
+#[test]
+fn proc_partitions_text() {
+    let t = blockdev::format_partitions(&[(8, 0, 4 * MIB, "sda".into()), (8, 1, 2 * MIB, "sda1".into()), (259, 0, 1 << 30, "nvme0n1".into())]);
+    assert!(t.starts_with("major minor  #blocks  name\n\n"));
+    assert!(t.contains("   8       0       4096 sda\n"));
+    assert!(t.contains("   8       1       2048 sda1\n"));
+    assert!(t.ends_with(" 259       0    1048576 nvme0n1\n"));
+    let d = disk();
+    let full = blockdev::partitions_text();
+    let name = fake::with_disk(d, |x| x.disk.name.clone());
+    assert!(full.contains(&format!(" {}\n", name)) && full.contains(&format!(" {}1\n", name)), "{full}");
+}

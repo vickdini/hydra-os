@@ -1,0 +1,23 @@
+#!/bin/bash
+# hydra-diag-writeimage: writes a Linux (or other) boot image (.iso, .img) onto a USB stick, like
+# Popsicle or Rufus' dd mode. The stick is erased: strict safety prompt first.
+. /usr/local/lib/hydra-diag/lib.sh
+[ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
+IMG=${1:-}
+if [ -z "$IMG" ]; then
+    if hd_gui; then IMG=$(kdialog --getopenfilename "$HOME" "*.iso *.img|Disk images" 2>/dev/null); else printf 'Image file: '; read -r IMG; fi
+fi
+[ -f "$IMG" ] || hd_die "no image file"
+# wave16 GD begin (review 16-D N3, N6, 17): the file's name only as plain text in windows;
+# the stick must be a whole disk, not open, not the disk the image is on; the safety prompt
+# rechecks the disk's identity; open again just before writing: refused
+NAME=$(hd_clean "$(basename -- "$IMG")"); NAME=${NAME:-the image}
+DEV=${2#/dev/}
+[ -n "$DEV" ] || DEV=$(for d in $(hd_disks); do [ "$(hd_bus "$d")" = USB ] && echo "$d|$(hd_desc "$d")"; done | hd_pick "Write $NAME onto which USB stick?") || exit 1
+[ -e "$HD_SYSBLOCK/$DEV" ] || hd_die "$DEV is not a whole disk"
+[ "$(hd_disk_of "$IMG")" = "$DEV" ] && hd_die "the image is on $DEV itself: copy it to another disk first"
+hd_any_in_use "$DEV" && hd_die "$DEV is open (a partition is mounted or in use): close it first (Close opened disks)"
+hydra-diag-confirm --strict --tool "Write a boot image" --action "erase the whole stick and write $NAME onto it" "$DEV" || exit 1
+hd_any_in_use "$DEV" && hd_die "$DEV was opened meanwhile: nothing was changed"
+# wave16 GD end
+pv "$IMG" | dd of="/dev/$DEV" bs=4M oflag=sync status=none && sync && echo "Done: $NAME written to /dev/$DEV."

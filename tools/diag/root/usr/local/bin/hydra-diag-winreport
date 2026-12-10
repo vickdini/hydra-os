@@ -1,0 +1,71 @@
+#!/bin/bash
+# hydra-diag-winreport: a read-only report on an offline Windows installation (another disk
+# of this PC): version, accounts, programs started at logon, services and drivers that start
+# automatically, from its registry files (hivex; RegRipper too when installed). Nothing on
+# the Windows disk is changed: it is opened read-only.
+#
+#   hydra-diag-winreport [PARTITION | --dir MOUNTED_WINDOWS_ROOT] [--out FILE]
+. /usr/local/lib/hydra-diag/lib.sh
+DIR="" DEV="" OUTF=""
+while [ $# -gt 0 ]; do
+    case $1 in --dir) DIR=$2; shift 2 ;; --out) OUTF=$2; shift 2 ;; *) DEV=${1#/dev/}; shift ;; esac
+done
+if [ -z "$DIR" ]; then
+    [ -n "$DEV" ] || DEV=$(hd_pick_part "Which partition holds Windows?") || exit 1
+    HD_NO_OPEN=1 hydra-diag-mount "$DEV" >&2 || exit 1
+    DIR=$HD_MEDIA/$DEV
+fi
+CFG=$(ls -d "$DIR"/[Ww]indows/[Ss]ystem32/[Cc]onfig 2>/dev/null | head -1)
+[ -n "$CFG" ] || hd_die "no Windows\\System32\\config under $DIR"
+hive() { ls "$CFG"/$1 2>/dev/null | grep -i "/$1$" | head -1; }
+SOFT=$(hive SOFTWARE); SYS=$(hive SYSTEM); SAM=$(hive SAM)
+# (review 16-D N8: a new file only, never an existing one or a link)
+if [ -n "$OUTF" ]; then
+    ( set -C; : > "$OUTF" ) 2>/dev/null || hd_die "$OUTF exists already (or cannot be made): name a new file"
+else
+    OUTF=$(hd_newfile "${HOME:-/var/tmp}/windows-report-$(date +%Y%m%d-%H%M)" .txt) || hd_die "cannot create the report"
+fi
+get() { hivexget "$1" "$2" "$3" 2>/dev/null | tr -d '\r'; }
+{
+echo "Offline Windows report for $DIR ($(date))"
+echo
+echo "== Windows version"
+for v in ProductName DisplayVersion CurrentBuild EditionID RegisteredOwner InstallDate; do
+    printf '%-16s %s\n' "$v" "$(get "$SOFT" '\Microsoft\Windows NT\CurrentVersion' "$v")"
+done
+echo
+echo "== Computer name"
+cs=$(get "$SYS" '\Select' Current); cs=$(printf '%03d' "${cs:-1}")
+get "$SYS" "\\ControlSet$cs\\Control\\ComputerName\\ComputerName" ComputerName
+echo
+echo "== Local accounts (SAM, read only)"
+[ -n "$SAM" ] && chntpw -l "$SAM" 2>/dev/null | sed -n '/RID/,$p'
+echo
+echo "== Programs started at logon (all users)"
+for k in '\Microsoft\Windows\CurrentVersion\Run' '\Microsoft\Windows\CurrentVersion\RunOnce' '\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'; do
+    echo "[HKLM$k]"; get "$SOFT" "$k" | sed 's/^/  /'
+done
+echo "[Winlogon]"; for v in Shell Userinit; do echo "  $v = $(get "$SOFT" '\Microsoft\Windows NT\CurrentVersion\Winlogon' $v)"; done
+echo
+echo "== Programs started at logon (each user)"
+for u in "$DIR"/[Uu]sers/*/; do
+    nt=$(ls "$u" 2>/dev/null | grep -ix ntuser.dat | head -1)
+    [ -n "$nt" ] || continue
+    echo "[$(basename "$u")]"
+    get "$u$nt" '\Software\Microsoft\Windows\CurrentVersion\Run' | sed 's/^/  /'
+done
+echo
+echo "== Services and drivers that start with Windows (Start = 0 boot, 1 system, 2 automatic)"
+hivexregedit --export "$SYS" "\\ControlSet$cs\\Services" 2>/dev/null | tr -d '\r' | awk '
+    /^\[/ { if (name != "" && start ~ /dword:0000000[012]/) printf "%-40s start=%s %s\n", name, substr(start,7)+0, img; n = split($0, p, "\\"); name = (n == 4 ? p[4] : ""); sub(/\]$/, "", name); start = ""; img = ""; if (n != 4) name = "" ; next }
+    /^"Start"=/ { start = substr($0, 9) }
+    /^"ImagePath"=/ { img = substr($0, 13) }
+    END { if (name != "" && start ~ /dword:0000000[012]/) printf "%-40s start=%s %s\n", name, substr(start,7)+0, img }' | head -400
+if command -v regripper >/dev/null 2>&1 || command -v rip.pl >/dev/null 2>&1; then
+    RR=$(command -v regripper || command -v rip.pl)
+    echo; echo "== RegRipper (SOFTWARE: run, uninstall)"
+    for p in run uninstall; do "$RR" -r "$SOFT" -p $p 2>/dev/null | head -150; done
+fi
+} | hd_noctl > "$OUTF"   # (review 16-D N4: registry values without control characters)
+echo "Report written: $OUTF"
+cat "$OUTF"

@@ -106,6 +106,9 @@ pub mod chardev {
         fn poll_events(&self) -> u32;
         fn add_wait_queues(&self, waits: &mut WaitSet);
         fn rdev(&self) -> u64;
+        fn lock_access(&self) -> (bool, bool) {
+            (true, true)
+        }
         fn path(&self) -> String;
         fn set_nonblock(&self, on: bool);
         fn nonblock(&self) -> bool;
@@ -166,6 +169,8 @@ pub mod chardev {
         pub fsync_result: Option<i64>,
         pub seek_result: Option<i64>,
         pub ioctls: Mutex<Vec<(u64, u64)>>,
+        /// (readable, writable) for record locks (wave16 GD)
+        pub access: (bool, bool),
     }
 
     impl TestDev {
@@ -181,6 +186,7 @@ pub mod chardev {
                 fsync_result: None,
                 seek_result: None,
                 ioctls: Mutex::new(Vec::new()),
+                access: (true, true),
             }
         }
         /// A linux-server object of `kind` (in slot `slot`).
@@ -214,6 +220,9 @@ pub mod chardev {
         fn add_wait_queues(&self, _waits: &mut WaitSet) {}
         fn rdev(&self) -> u64 {
             self.rdev
+        }
+        fn lock_access(&self) -> (bool, bool) {
+            self.access
         }
         fn path(&self) -> String {
             self.name.clone()

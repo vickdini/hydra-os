@@ -54,6 +54,34 @@ pub fn rdev(disk: usize, part: u32) -> u64 {
     makedev(major, blockdev::ordinal(disk) as u64 * 16 + part as u64)
 }
 
+// wave16 GD begin
+/// `/proc/partitions` from `(major, minor, size in bytes, name)` rows: Linux's layout
+/// (`major minor  #blocks  name`, 1 KiB blocks).
+pub fn format_partitions(rows: &[(u64, u64, u64, String)]) -> String {
+    let mut s = String::from("major minor  #blocks  name\n\n");
+    for (major, minor, bytes, name) in rows {
+        s.push_str(&alloc::format!("{:4} {:7} {:10} {}\n", major, minor, bytes / 1024, name));
+    }
+    s
+}
+
+/// `/proc/partitions`: every disk, then its partitions.
+pub fn partitions_text() -> String {
+    let mut rows = alloc::vec::Vec::new();
+    for (i, d) in blockdev::disks().iter().enumerate() {
+        let dev = rdev(i, 0);
+        let (major, minor) = ((dev >> 8) & 0xfff, (dev & 0xff) | ((dev >> 12) & 0xfff00));
+        rows.push((major, minor, d.bytes, d.name.clone()));
+        for p in &d.parts {
+            if p.number < 16 {
+                rows.push((major, minor + p.number as u64, p.len, blockdev::part_name(&d.name, p.number)));
+            }
+        }
+    }
+    format_partitions(&rows)
+}
+// wave16 GD end
+
 /// An open disk or partition.
 pub struct BlockFile {
     disk: usize,
@@ -180,6 +208,10 @@ impl BlockFile {
 }
 
 impl CharDevice for BlockFile {
+    // wave16 GD: the open's access mode, for record locks
+    fn lock_access(&self) -> (bool, bool) {
+        (self.read, self.write)
+    }
     fn read(&self, buf: &mut [u8]) -> i64 {
         let at = *self.pos.lock();
         let r = self.pread(buf, at).unwrap_or(EIO);

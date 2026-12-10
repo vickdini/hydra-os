@@ -1,0 +1,44 @@
+#!/bin/bash
+# hydra-diag-bootrepair: Boot-Repair-style helper. Shows what can start on this PC (os-prober,
+# the firmware's boot entries, the EFI partitions) and offers repairs, each behind the
+# safety prompt: a firmware boot entry for Windows, the boot order, a standard MBR boot code.
+. /usr/local/lib/hydra-diag/lib.sh
+[ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
+# (review 16-D N4: what other systems' disks hold is shown without control characters)
+echo "== Systems found (os-prober)"; { os-prober 2>/dev/null || echo "(none found)"; } | hd_noctl
+echo; echo "== Firmware boot entries (efibootmgr)"; efibootmgr -v 2>&1 | hd_noctl
+echo; echo "== EFI partitions"
+for p in $(hd_parts); do
+    t=$(hd_root blkid -o value -s PART_ENTRY_TYPE "/dev/$p" 2>/dev/null)
+    [ "$t" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b ] && echo "  /dev/$p  $(hd_desc "$p")"
+done
+[ "${1:-}" = --list ] && exit 0
+echo
+echo "Repairs:"
+echo "  1) add a firmware boot entry for Windows Boot Manager"
+echo "  2) put an entry first in the boot order"
+echo "  3) write a standard MBR boot code (old BIOS PCs; install-mbr)"
+echo "  4) repair an NTFS partition's common faults (ntfsfix)"
+printf 'Choice (Enter quits): '; read -r c
+case $c in
+    1) p=$(hd_pick_part "Which EFI partition holds \\EFI\\Microsoft\\Boot\\bootmgfw.efi?") || exit 1
+       d=$(hd_parent "$p"); n=$(cat /sys/class/block/$p/partition)
+       hydra-diag-run --disk "$d" --action "add a firmware boot entry (Windows Boot Manager on partition $n)" -- efibootmgr -c -d "/dev/$d" -p "$n" -L "Windows Boot Manager" -l '\EFI\Microsoft\Boot\bootmgfw.efi' ;;
+    2) # wave16 GD begin (review 16-D 11): a four-digit hex entry that exists; the order is
+       # built here (no sed on what was typed); the safety prompt asks for "yes"
+       printf 'Entry number to put first (e.g. 0001): '; read -r e
+       [[ $e =~ ^[0-9A-Fa-f]{4}$ ]] || hd_die "an entry number is four hex digits (0001)"
+       e=${e^^}
+       efibootmgr | grep -qiE "^Boot$e[* ]" || hd_die "there is no boot entry Boot$e"
+       cur=$(efibootmgr | sed -n 's/^BootOrder: //p')
+       order=$e
+       IFS=, read -ra old <<< "$cur"
+       for o in "${old[@]}"; do [[ ${o^^} =~ ^[0-9A-F]{4}$ ]] && [ "${o^^}" != "$e" ] && order="$order,${o^^}"; done
+       echo "Current order: $cur"
+       echo "New order:     $order"
+       hd_yes "Put Boot$e first in the boot order (new order $order)?" || exit 1
+       efibootmgr -o "$order" ;;
+       # wave16 GD end
+    3) hydra-diag-run --strict --pick-disk --action "overwrite the boot code in the first sector (the partition table is kept)" -- install-mbr {} ;;
+    4) hydra-diag-run --pick-part --action "repair NTFS faults and schedule a Windows disk check" -- ntfsfix {} ;;
+esac

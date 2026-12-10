@@ -1,0 +1,55 @@
+#!/bin/bash
+# hydra-diag-run: starts a tool that can change disks only after the safety prompt
+# (hydra-diag-confirm) named the disk(s) and the user confirmed.
+#
+#   hydra-diag-run --action TEXT [--strict] [--root] [--tool NAME]
+#                  (--disk DEV | --pick-disk | --pick-part | --all) -- COMMAND [ARGS...]
+#
+# "{}" in the command becomes the chosen device (/dev/sdb), "{name}" its name (sdb). The command runs as root
+# (--root is kept for compatibility).
+# Refused or cancelled: the command is not started and the status is 1.
+. /usr/local/lib/hydra-diag/lib.sh
+# Become root once, before the questions: the prompt needs the drives' own serial numbers
+# (SMART/identify, root only), and one password is asked instead of one per sudo.
+hd_become_root "$0" "$@"
+ACTION="" STRICT=() ROOT=0 TOOL="" DEV="" MODE=""
+while [ $# -gt 0 ]; do
+    case $1 in
+        --action) ACTION=$2; shift 2 ;;
+        --strict) STRICT=(--strict); shift ;;
+        --root) ROOT=1; shift ;;
+        --tool) TOOL=$2; shift 2 ;;
+        --disk) DEV=${2#/dev/}; shift 2 ;;
+        --pick-disk) MODE=disk; shift ;;
+        --pick-part) MODE=part; shift ;;
+        --all) DEV=all; shift ;;
+        --) shift; break ;;
+        *) hd_die "unknown option $1" ;;
+    esac
+done
+[ $# -gt 0 ] && [ -n "$ACTION" ] || hd_die "usage: hydra-diag-run --action TEXT (--disk DEV|--pick-disk|--pick-part|--all) -- COMMAND..."
+TOOL=${TOOL:-$(basename "$1")}
+case $MODE in
+    disk) DEV=$(hd_pick_disk "$TOOL: which disk? ($ACTION)") || { hd_say "Cancelled: nothing was changed."; exit 1; } ;;
+    part) DEV=$(hd_pick_part "$TOOL: which partition? ($ACTION)") || { hd_say "Cancelled: nothing was changed."; exit 1; } ;;
+esac
+[ -n "$DEV" ] || hd_die "no disk named"
+# wave16 GD begin (review 16-D 5): the disk is named by its device name; what that name stands
+# for is noted before the question and checked again after it, so a disk swapped meanwhile
+# (unplugged, another stick in) is not the one changed
+ids() { if [ "$DEV" = all ]; then for d in $(hd_disks); do echo "$d $(hd_ident "$d")"; done; else hd_ident "$DEV"; fi; }
+BEFORE=$(ids)
+hydra-diag-confirm --action "$ACTION" --tool "$TOOL" "${STRICT[@]}" "$DEV" || exit 1
+if [ "$(ids)" != "$BEFORE" ]; then
+    hd_info "${TOOL}: the disks changed while you were asked (a disk was plugged in or out). Nothing was changed; start again."
+    echo "REFUSED (disks changed)" >&2
+    exit 1
+fi
+# wave16 GD end
+ARGS=()
+for a in "$@"; do
+    if [ "$DEV" != all ]; then a=${a//\{name\}/$DEV}; a=${a//\{\}//dev/$DEV}; fi
+    ARGS+=("$a")
+done
+if [ $ROOT = 1 ] && [ "$(id -u)" != 0 ]; then exec sudo "${ARGS[@]}"; fi
+exec "${ARGS[@]}"

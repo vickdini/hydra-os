@@ -505,7 +505,7 @@ fn size_of(f: File) -> u64 {
     match f {
         File::Static(t) => t.len() as u64,
         // (wave11 GP: the files added in wave 11 say 0, as Linux's `/proc`)
-        File::Filesystems | File::Swaps | File::Locks | File::BootId | File::Uuid | File::Asound(_) | File::FdInfo { .. } => 0,
+        File::Filesystems | File::Swaps | File::Partitions | File::Locks | File::BootId | File::Uuid | File::Asound(_) | File::FdInfo { .. } => 0,
         File::Pid { file: PidFile::Auxv | PidFile::Cgroup | PidFile::Mountinfo | PidFile::Mounts | PidFile::UidMap | PidFile::GidMap | PidFile::Setgroups | PidFile::OomScoreAdj | PidFile::OomScore | PidFile::Io, .. } => 0,
         _ => GEN_SIZE,
     }
@@ -802,7 +802,7 @@ fn list(id: u64, d: Dir) -> Result<Vec<u8>, i64> {
             for n in ["asound", "net", "sys", "sysvipc"] {
                 push(n, text::DT_DIR);
             }
-            for n in ["cpuinfo", "devices", "filesystems", "loadavg", "locks", "meminfo", "mounts", "stat", "swaps", "uptime", "version"] {
+            for n in ["cpuinfo", "devices", "filesystems", "loadavg", "locks", "meminfo", "mounts", "partitions", "stat", "swaps", "uptime", "version"] {
                 push(n, text::DT_REG);
             }
         }
@@ -1035,6 +1035,7 @@ fn make(id: u64, file: File, ipc_ns: u64) -> Result<Vec<u8>, i64> {
         // wave11 GP begin
         File::Filesystems => procx(id, LX_PX_TEXT, 0, LX_PX_T_FILESYSTEMS, &[])?.0,
         File::Swaps => procx(id, LX_PX_TEXT, 0, LX_PX_T_SWAPS, &[])?.0,
+        File::Partitions => procx(id, LX_PX_TEXT, 0, LX_PX_T_PARTITIONS, &[])?.0, // wave16 GD
         File::Locks => procx(id, LX_PX_TEXT, 0, LX_PX_T_LOCKS, &[])?.0,
         File::BootId => procx(id, LX_PX_TEXT, 0, LX_PX_T_BOOTID, &[])?.0,
         File::Uuid => procx(id, LX_PX_TEXT, 0, LX_PX_T_UUID, &[])?.0,

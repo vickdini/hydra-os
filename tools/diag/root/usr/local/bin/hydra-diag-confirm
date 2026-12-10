@@ -1,0 +1,97 @@
+#!/bin/bash
+# hydra-diag-confirm: the safety prompt of the diagnostics stick. Names each disk the action
+# can change (model, size, serial, bus, device) and goes on only after the user confirms.
+#
+#   hydra-diag-confirm --action TEXT [--strict] [--tool NAME] DEVICE...
+#
+#   --action  what the tool does, as it reads after "This will" ("erase every byte of the disk")
+#   --strict  the user must type the device name (sdb), not only press "Continue":
+#             for wiping, overwriting a disk and Windows password changes
+#   DEVICE    /dev/sdb, sdb1, nvme0n1 ...; "all" names every disk (always strict) and is
+#             refused when Hydra's own system disk is among them (the tool could reach it)
+# The disks are identified (device number, size, serial ...) before the question and again
+# after the answer: a disk swapped meanwhile refuses (status 1).
+#
+# Exit status 0 = confirmed; 1 = refused, cancelled, no answer (end of input) or no terminal
+# or window to ask in; 2 = usage. Hydra's own system disk is always refused.
+. /usr/local/lib/hydra-diag/lib.sh
+ACTION="" STRICT=0 TOOL="" DEVS=() OWN=""
+while [ $# -gt 0 ]; do
+    case $1 in
+        --action) ACTION=$2; shift 2 ;;
+        --strict) STRICT=1; shift ;;
+        --tool) TOOL=$2; shift 2 ;;
+        -h|--help) sed -n '2,15p' "$0"; exit 2 ;;
+        all) # every disk (refused below when Hydra's own is among them); the
+             # tool itself may reach every disk, so the name must be typed (review 16-D 3)
+             STRICT=1
+             for d in $(hd_disks); do if hd_is_system "$d"; then OWN="$OWN $d"; else DEVS+=("$d"); fi; done; shift ;;
+        *) DEVS+=("${1#/dev/}"); shift ;;
+    esac
+done
+if [ -n "$OWN" ]; then
+    # (review 16-D round 2, item 3: a tool given every disk would reach Hydra's own)
+    hd_info "${TOOL:+$TOOL: }refused: this tool would reach every disk, also Hydra's own system disk (${OWN# }). Choose one disk instead."
+    echo "REFUSED (all disks include the system disk)" >&2
+    exit 1
+fi
+[ -n "$ACTION" ] && [ ${#DEVS[@]} -gt 0 ] || { hd_say "usage: hydra-diag-confirm --action TEXT [--strict] DEVICE..."; exit 2; }
+DLIST="" SYS=""
+for d in "${DEVS[@]}"; do
+    [ -e "/sys/class/block/$d" ] || { hd_say "hydra-diag-confirm: no such disk or partition: $d"; exit 1; }
+    hd_is_system "$d" && SYS="$SYS $d"
+    DLIST="$DLIST  - $(hd_desc "$d")
+"
+done
+WHO=${TOOL:+$TOOL: }
+if [ -n "$SYS" ]; then
+    hd_info "${WHO}refused: ${SYS# } is the disk Hydra itself is running from. Hydra does not let tools change it."
+    echo "REFUSED (system disk)" >&2
+    exit 1
+fi
+if [ ${#DEVS[@]} -eq 1 ]; then TARGET=${DEVS[0]}; else TARGET=YES; fi
+# wave16 GD (review 16-D N3): what the names stand for now; checked again after the answer
+ids() { local d; for d in "${DEVS[@]}"; do echo "$d $(hd_ident "$d")"; done; }
+IDS=$(ids)
+confirmed() {
+    if [ "$(ids)" != "$IDS" ]; then
+        hd_info "${WHO}the disks changed while you were asked (a disk was plugged in or out). Nothing was changed; start again."
+        echo "REFUSED (disks changed)" >&2
+        exit 1
+    fi
+    echo "CONFIRMED" >&2
+    exit 0
+}
+MSG="WARNING - ${WHO}this can change or destroy data.
+
+This will $ACTION on:
+$DLIST
+Data on it may be lost for good. Make sure you have chosen the right disk:
+check the model, size and serial number above."
+if hd_gui; then
+    kdialog --title "Hydra diagnostics: are you sure?" --warningcontinuecancel "$MSG" --continue-label "Continue" 2>/dev/null || { echo "REFUSED (cancelled)" >&2; exit 1; }
+    if [ $STRICT = 1 ]; then
+        ans=$(kdialog --title "Hydra diagnostics: confirm" --inputbox "To go on, type the name of the disk exactly: $TARGET" "" 2>/dev/null) || { echo "REFUSED (cancelled)" >&2; exit 1; }
+        [ "$ans" = "$TARGET" ] || { kdialog --title "Hydra diagnostics" --sorry "The name did not match. Nothing was changed." 2>/dev/null; echo "REFUSED (name did not match)" >&2; exit 1; }
+    fi
+    confirmed
+fi
+# Text: the answer comes from the terminal (or stdin when there is none, for scripts/tests)
+IN=/dev/stdin
+if [ "${HD_STDIN:-0}" != 1 ] && [ ! -t 0 ] && (: < /dev/tty) 2>/dev/null; then IN=/dev/tty; fi
+printf '\n%s\n\n' "$MSG" >&2
+if [ $STRICT = 1 ] || [ "$TARGET" = YES ]; then
+    printf 'To go on, type %s and press Enter (anything else stops): ' "$TARGET" >&2
+    want=$TARGET
+else
+    printf 'To go on, type yes and press Enter (anything else stops): ' >&2
+    want=yes
+fi
+if ! read -r ans < "$IN"; then
+    echo >&2; echo "REFUSED (no answer)" >&2; exit 1
+fi
+if [ "$ans" = "$want" ]; then
+    confirmed
+fi
+echo "REFUSED: nothing was changed." >&2
+exit 1

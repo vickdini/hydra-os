@@ -188,6 +188,7 @@ pub fn menu_choice(key: char) -> Option<&'static str> {
         'm' | 'M' => Some(TORAM_FULL),
         'i' | 'I' => Some(TORAM_INSTALL),
         's' | 'S' => Some(TORAM_OFF),
+        't' | 'T' => Some(MEMTEST), // wave16 GD
         _ => None,
     }
 }
@@ -201,6 +202,17 @@ pub const TORAM_INSTALL: &str = "toram=install";
 /// Start menu letter S (live stick): run from the stick, nothing copied.
 pub const TORAM_OFF: &str = "toram=off";
 // wave15 GR end
+
+// wave16 GD begin
+/// Start menu letter T: the memory test. Not a boot word: the start menu starts the
+/// Memtest86+ program at [`MEMTEST_PATH`] instead of Hydra (offered only when the boot
+/// volume has it: the diagnostics stick; `tools/build-image`).
+pub const MEMTEST: &str = "memtest";
+/// Where the boot volume keeps Memtest86+ (its EFI build, GPL-2.0).
+pub const MEMTEST_PATH: &str = "\\EFI\\memtest\\memtest86+x64.efi";
+/// The largest Memtest86+ file the start menu loads (the 8.00 EFI build is ~150 KiB).
+pub const MEMTEST_MAX: usize = 4 << 20;
+// wave16 GD end
 
 
 

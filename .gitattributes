@@ -7,3 +7,4 @@ userland/hydra-apps/* text eol=lf
 userland/hydra-live/* text eol=lf
 userland/hydra-install/* text eol=lf
 userland/hydra-install/*.png binary
+tools/diag/** text eol=lf

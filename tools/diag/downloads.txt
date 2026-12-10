@@ -1,0 +1,13 @@
+# Hydra diagnostics stick (16-D): pinned downloads (not in Ubuntu's archive).
+# NAME KIND SHA256 URL     KIND: deb (apt-get install ./file), ventoy (tarball -> /opt/ventoy),
+# script (-> /usr/local/bin/NAME), wintool (zip/exe -> /opt/hydra-diag/wintools/NAME, run with Wine).
+# A checksum mismatch skips that item (reported at the end); it is never installed unchecked.
+rustdesk deb 351ad84e10042e061170287ef5332c9fd8d2c8a41596441ea1fefbc452f4f26f https://github.com/rustdesk/rustdesk/releases/download/1.5.5/rustdesk-1.5.5-x86_64.deb
+veracrypt deb 54a8f210d3e698f3928973c58743308ca451a8d4909daea592077124927f1c50 https://github.com/veracrypt/VeraCrypt/releases/download/VeraCrypt_1.26.31/veracrypt-1.26.31-Ubuntu-26.04-amd64.deb
+ventoy ventoy 7eaa775fc5ecaef75ee81b5f0e98c976560db8e1d4032190ea8d70144da1e4a9 https://github.com/ventoy/Ventoy/releases/download/v1.1.19/ventoy-1.1.19-linux.tar.gz
+woeusb script 0b9e502313c6461346cc4d150459b2e1341d30f9ffda005e160829ad9d5bfffc https://github.com/WoeUSB/WoeUSB/releases/download/v5.2.4/woeusb-5.2.4.bash
+offlineregistryview wintool 7c336d12f7479cc68a2bf2a4f47ae00c858daa9cf300c56440b06c0293241ac1 https://www.nirsoft.net/utils/offlineregistryview-x64.zip
+fulleventlogview wintool dd67610f19a4fffe77460f55ebb318523cc8bcbcb8fc3d462ee0dffab4ba1d95 https://www.nirsoft.net/utils/fulleventlogview-x64.zip
+bluescreenview wintool df57d4c9418dd2771035f2f7b70952caeb20d2269af683a0ab0665125c821479 https://www.nirsoft.net/utils/bluescreenview-x64.zip
+winprefetchview wintool a266a6750ab1b3078168b9b306befa9ad5a3069340e87fe0de609f417f0f1f18 https://www.nirsoft.net/utils/winprefetchview-x64.zip
+7zip-windows wintool 9b697f65ecc2d9b0152f5ee96d72dde522a7827690349d9307935dacf40f42ec https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.exe

@@ -181,6 +181,60 @@ fn file_of(fd: i32) -> Result<(u64, usize, bool, bool), i64> {
     Ok((g.ino, &*g as *const crate::fs::fd::OpenFile as usize, g.readable(), g.writable()))
 }
 
+// wave16 GD begin (review 16-D 8): locks on block and character devices. ntfs-3g,
+// partclone and ntfsfix lock /dev/sdXN before using it; two writers of one partition must
+// not both get the lock. A device's locks live under a made-up inode number (the device
+// number with bit 62 set), so they conflict across processes as on a file; POSIX locks go
+// when the process closes a descriptor of the device, flock/OFD locks when the last
+// descriptor of that open goes (`device_closed`). Other descriptors (pipes, sockets) keep
+// the old answers.
+const DEV_INO: u64 = 1 << 62;
+
+/// The made-up inode number of device `rdev`'s locks.
+pub fn dev_ino(rdev: u64) -> u64 {
+    DEV_INO | (rdev & (DEV_INO - 1))
+}
+
+/// A device descriptor: `(lock inode, identity of the open, readable, writable)`.
+fn dev_of(fd: i32) -> Option<(u64, usize, bool, bool)> {
+    crate::task::with_current_fds_mut(|fds| match fds.get(fd as usize) {
+        Some(crate::fs::FileDescriptor::Device(d)) => {
+            let rdev = d.rdev();
+            let (r, w) = d.lock_access();
+            (rdev != 0).then(|| (dev_ino(rdev), alloc::sync::Arc::as_ptr(d) as *const () as usize, r, w))
+        }
+        _ => None,
+    })
+}
+
+/// A descriptor of device `d` closed by its owner.
+pub fn device_closed(d: &alloc::sync::Arc<dyn super::chardev::CharDevice>) {
+    if !ANY.load(Ordering::Relaxed) {
+        return;
+    }
+    let rdev = d.rdev();
+    if rdev == 0 {
+        return;
+    }
+    closed(dev_ino(rdev));
+    device_released(d);
+}
+
+/// A descriptor of device `d` went away, by its owner or not (the process ended: `close_all`):
+/// the open's flock and OFD locks go with its last descriptor (review 16-D N1; an ntfs-3g that
+/// was killed no longer leaves its partition locked, and a new open at the same address does
+/// not find its locks).
+pub fn device_released(d: &alloc::sync::Arc<dyn super::chardev::CharDevice>) {
+    if !ANY.load(Ordering::Relaxed) || d.rdev() == 0 {
+        return;
+    }
+    // (the caller still holds this descriptor's reference: 1 = no other descriptor shares the open)
+    if alloc::sync::Arc::strong_count(d) == 1 {
+        release_file(alloc::sync::Arc::as_ptr(d) as *const () as usize);
+    }
+}
+// wave16 GD end
+
 /// `flock(fd, operation)`.
 pub fn flock(fd: u64, op: u64) -> i64 {
     const LOCK_SH: u64 = 1;
@@ -193,9 +247,9 @@ pub fn flock(fd: u64, op: u64) -> i64 {
         return EINVAL;
     }
     // Locks on other kinds of descriptor (pipes, sockets) have nobody to conflict with
-    let (ino, id) = match file_of(fd) {
-        Ok((ino, id, _, _)) => (ino, id),
-        Err(_) => {
+    let (ino, id) = match file_of(fd).ok().or_else(|| dev_of(fd)) {
+        Some((ino, id, _, _)) => (ino, id),
+        None => {
             let open = crate::task::with_current_fds_mut(|fds| fds.get(fd as usize).is_some());
             return if open { 0 } else { EBADF };
         }
@@ -237,7 +291,11 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64, ofd: bool) -> i64 {
     const F_UNLCK: i16 = 2;
     let (ino, id, readable, writable) = match file_of(fd as i32) {
         Ok(v) => v,
-        Err(e) => return e,
+        // wave16 GD: block and character devices have their own lock table entries
+        Err(e) => match dev_of(fd as i32) {
+            Some(v) => v,
+            None => return e,
+        },
     };
     // struct flock { short l_type; short l_whence; off_t l_start; off_t l_len; pid_t l_pid; }
     let raw = match copy_in(arg, 32) {
@@ -262,6 +320,7 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64, ofd: bool) -> i64 {
             Some(crate::fs::FileDescriptor::Vnode(f)) => f.lock().offset as i64,
             _ => 0,
         }),
+        2 if ino & DEV_INO != 0 => 0, // wave16 GD: a device's end is not known here
         2 => match crate::fs::ZfsClient::getattr(ino) {
             Ok(a) => a.size as i64,
             Err(e) => return e,

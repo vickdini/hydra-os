@@ -1,0 +1,186 @@
+#!/bin/bash
+# hydra-diag-checkup: the "Full checkup" of the diagnostics stick. One run checks the disks
+# (SMART, NVMe health), temperatures, memory, battery, network, the hardware list and the
+# last errors, and writes one report (HTML and plain text) the user can save to a USB stick.
+#
+#   hydra-diag-checkup [--out DIR] [--quick] [--save-to DIR] [--no-open]
+#
+#   --out DIR      where the report goes (default: the user's home, or /var/tmp)
+#   --quick        skip the short stress and memory tests (about 1 minute less)
+#   --save-to DIR  also copy the report there (a USB stick's folder)
+# Nothing is written to any disk except the report. Ends with "CHECKUP-DONE <path>".
+. /usr/local/lib/hydra-diag/lib.sh
+OUT="" QUICK=0 SAVE="" OPEN=1
+ARGS=("$@")
+while [ $# -gt 0 ]; do
+    case $1 in
+        --out) OUT=$2; shift 2 ;;
+        --quick) QUICK=1; shift ;;
+        --save-to) SAVE=$2; shift 2 ;;
+        --no-open) OPEN=0; shift ;;
+        *) hd_die "unknown option $1" ;;
+    esac
+done
+[ "$(id -u)" = 0 ] || exec sudo -E "$0" "${ARGS[@]}"
+if [ -z "$OUT" ]; then
+    h=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
+    OUT=${h:-/var/tmp}
+    [ -w "$OUT" ] || OUT=/var/tmp
+fi
+STAMP=$(date +%Y-%m-%d-%H%M)
+BASE=$OUT/hydra-checkup-$STAMP
+# wave16 GD begin (review 16-D 12): root writes the report into a folder others may write
+# to (/var/tmp): new files only (noclobber: never through a link someone left there)
+# (review 16-D N8: another checkup in the same minute takes the next suffix)
+n=0
+while :; do
+    TXT=$(hd_newfile "$BASE$([ $n -gt 0 ] && echo "-h$n")" .txt) || hd_die "cannot create the report in $OUT"
+    HTML=${TXT%.txt}.html
+    ( set -C; : > "$HTML" ) 2>/dev/null && break
+    rm -f "$TXT"; n=$((n + 1))
+    [ $n -lt 20 ] || hd_die "cannot create the report in $OUT"
+done
+# wave16 GD end
+SUMMARY=()   # "STATE|what|detail"
+sec_n=0
+SECTIONS=$(mktemp -d)
+
+note() { SUMMARY+=("$1|$2|$3"); }
+# section TITLE COMMAND...: runs the command (with a time limit), its output into the report
+section() {
+    local title=$1; shift
+    sec_n=$((sec_n + 1))
+    local f=$SECTIONS/$(printf '%03d' $sec_n)
+    echo "$title" > "$f.title"
+    echo "== $title" >&2
+    { timeout 300 bash -c "$*" 2>&1 || echo "(status $?)"; } | hd_noctl > "$f.out"   # (review 16-D N4: no control characters, \r included)
+    { printf '\n==== %s ====\n' "$title"; cat "$f.out"; } >> "$TXT"
+}
+
+section "System" 'echo "Report made $(date) on $(hostname)"; uname -a; cat /etc/os-release | head -2; uptime; [ -f /run/hydra/toram ] && echo "Live session: $(cat /run/hydra/toram)"; true'
+section "Computer (DMI)" 'dmidecode -t system -t baseboard -t bios | grep -E "^\S|Manufacturer|Product Name|Version|Serial Number|Release Date|SKU" '
+section "Hardware overview (inxi)" 'inxi -Fxz -c0 2>/dev/null || inxi -F -c0'
+section "Processor" 'lscpu'
+section "Memory" 'free -m; echo; dmidecode -t memory | grep -E "^\s+(Size|Type|Speed|Manufacturer|Part Number|Locator):" | grep -v "No Module" | paste - - - - - - 2>/dev/null; true'
+mem_total=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+note OK "Memory" "${mem_total} MiB usable"
+
+# Disks
+for d in $(hd_disks); do
+    desc=$(hd_desc "$d")
+    # wave16 GD (review 16-D 1): the drive's text reaches the commands as variables, never
+    # as part of the command line
+    export HD_DESC=$desc HD_D=$d HD_CTL=${d%n*}
+    if [[ $d == nvme* ]]; then
+        section "Disk $d: NVMe health" 'printf "%s\n" "$HD_DESC"; smartctl -a "/dev/$HD_D"; echo; nvme smart-log "/dev/$HD_CTL"'
+        f=$SECTIONS/$(printf '%03d' $sec_n).out
+    else
+        section "Disk $d: SMART" 'printf "%s\n" "$HD_DESC"; smartctl -x "/dev/$HD_D" || smartctl -a "/dev/$HD_D"'
+        f=$SECTIONS/$(printf '%03d' $sec_n).out
+    fi
+    if grep -qE "overall-health self-assessment test result: PASSED|SMART Health Status: OK" "$f"; then
+        realloc=$(awk '/Reallocated_Sector_Ct|Current_Pending_Sector|Offline_Uncorrectable/ && $NF+0 > 0 {print $2"="$NF}' "$f" | tr '\n' ' ')
+        mediaerr=$(awk -F: '/Media and Data Integrity Errors/ {gsub(/ /,"",$2); if ($2+0 > 0) print "media errors="$2}' "$f")
+        if [ -n "$realloc$mediaerr" ]; then note WARN "Disk $d" "health PASSED but $realloc$mediaerr: back up this disk"; else note OK "Disk $d" "$desc: health PASSED"; fi
+    elif grep -qE "test result: FAILED|FAILING_NOW" "$f"; then
+        note FAIL "Disk $d" "$desc: SMART says the disk is FAILING - back up now"
+    else
+        note INFO "Disk $d" "$desc: no SMART health answer (USB adapter or virtual disk?)"
+    fi
+done
+section "Disks and partitions" 'lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,MODEL 2>/dev/null; echo; parted -l 2>/dev/null | grep -vE "^$"'
+
+# Temperatures
+section "Temperatures and fans" 'sensors 2>&1; for z in /sys/class/thermal/thermal_zone*; do [ -e $z/temp ] && echo "$(cat $z/type): $(( $(cat $z/temp) / 1000 )) C"; done; true'
+f=$SECTIONS/$(printf '%03d' $sec_n).out
+hot=$(grep -oE '\+[0-9]+(\.[0-9])?°C' "$f" | tr -d '+°C' | sort -n | tail -1)
+if [ -z "$hot" ]; then note INFO "Temperatures" "no temperature sensors found (virtual machine?)"
+elif [ "${hot%.*}" -ge 90 ]; then note FAIL "Temperatures" "highest ${hot} C: too hot (fan, dust, thermal paste?)"
+elif [ "${hot%.*}" -ge 80 ]; then note WARN "Temperatures" "highest ${hot} C: warm"
+else note OK "Temperatures" "highest ${hot} C"; fi
+
+# Battery
+section "Battery and power" 'upower -d 2>/dev/null | grep -vE "^\s*$" ; for b in /sys/class/power_supply/*; do [ -e $b/type ] && echo "$(basename $b): $(cat $b/type) $(cat $b/status 2>/dev/null) $(cat $b/capacity 2>/dev/null)%"; done; true'
+if ls /sys/class/power_supply/*/capacity >/dev/null 2>&1; then
+    for b in /sys/class/power_supply/BAT*; do
+        [ -e "$b/energy_full" ] && [ -e "$b/energy_full_design" ] && wear=$(( 100 * $(cat $b/energy_full) / $(cat $b/energy_full_design) )) && \
+            note "$([ $wear -lt 60 ] && echo WARN || echo OK)" "Battery ${b##*/}" "holds ${wear}% of its design capacity"
+    done
+else
+    note INFO "Battery" "no battery (desktop PC or virtual machine)"
+fi
+
+# Network
+section "Network" 'ip -br addr; echo; ip route; echo; for i in $(ls /sys/class/net | grep -v lo); do ethtool $i 2>/dev/null | grep -E "Speed|Duplex|Link detected"; done; echo; gw=$(ip route | awk "/default/ {print \$3; exit}"); [ -n "$gw" ] && ping -c 3 -W 2 $gw; ping -c 3 -W 3 1.1.1.1; getent hosts example.com'
+f=$SECTIONS/$(printf '%03d' $sec_n).out
+if grep -q "93\.\|example.com" "$f" && grep -q " 0% packet loss" "$f"; then note OK "Network" "connected; internet and name lookup work"
+elif grep -q " 0% packet loss" "$f"; then note WARN "Network" "local network works, but internet or name lookup does not"
+else note WARN "Network" "no network connection"; fi
+
+section "PCI devices" 'lspci -nn'
+section "USB devices" 'lsusb; echo; lsusb -t'
+section "Graphics" 'inxi -Gxx -c0 2>/dev/null; glxinfo -B 2>/dev/null | head -20; true'
+
+if [ $QUICK = 0 ]; then
+    n=$(nproc)
+    section "Short stress test (stress-ng, 30 s on $n CPUs)" "sensors 2>/dev/null | grep -E 'Package|Core' ; stress-ng --cpu $n --cpu-method all --timeout 30s --metrics-brief; echo 'after:'; sensors 2>/dev/null | grep -E 'Package|Core'; true"
+    f=$SECTIONS/$(printf '%03d' $sec_n).out
+    if grep -qE "successful run completed|passed: [0-9]+" "$f" && ! grep -qE "failed: [1-9]" "$f"; then note OK "CPU stress test" "30 s on $n CPUs without errors"; else note WARN "CPU stress test" "did not complete cleanly (see the report)"; fi
+    section "Quick memory test (memtester, 128 MiB, 1 pass)" 'timeout 240 memtester 128M 1'
+    f=$SECTIONS/$(printf '%03d' $sec_n).out
+    if grep -qi "FAILURE" "$f"; then note FAIL "Memory test" "memtester found errors: run the full test (Memtest86+, start menu letter T)"
+    elif grep -q "Done" "$f"; then note OK "Memory test" "128 MiB tested, no errors (the full test is Memtest86+, start menu letter T)"
+    else note INFO "Memory test" "did not finish (see the report)"; fi
+fi
+
+section "Last errors (kernel messages)" 'dmesg 2>/dev/null | grep -iE "error|fail|warn|fault|timeout" | tail -60; true'
+nerr=$(wc -l < "$SECTIONS/$(printf '%03d' $sec_n).out")
+note INFO "Error messages" "$nerr lines with error/warning words since start (see the report)"
+
+# The summary at the top of the text, and the HTML page
+{
+    echo "HYDRA FULL CHECKUP $(date)"
+    echo
+    for s in "${SUMMARY[@]}"; do IFS='|' read -r st w dt <<< "$s"; printf '%-5s %-22s %s\n' "$st" "$w" "$dt"; done
+    cat "$TXT"
+} > "$SECTIONS/txt.new" && cat "$SECTIONS/txt.new" > "$TXT"   # wave16 GD: (no fixed temp name beside the report)
+
+esc() { sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
+{
+    cat <<EOH
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Hydra full checkup $STAMP</title>
+<style>body{font-family:sans-serif;margin:2em;max-width:70em}table{border-collapse:collapse}td,th{border:1px solid #bbb;padding:.3em .6em;text-align:left}
+.OK{background:#d8f5d8}.WARN{background:#fff1c2}.FAIL{background:#ffd0d0}.INFO{background:#e8eef8}pre{background:#f4f4f4;padding:.6em;overflow-x:auto;font-size:90%}
+summary{font-weight:bold;cursor:pointer;margin-top:.6em}</style></head><body>
+<h1>Hydra full checkup</h1><p>$(date) &mdash; $(hostname | esc). Report files: $(basename "$HTML") and $(basename "$TXT").</p>
+<table><tr><th>State</th><th>Check</th><th>Result</th></tr>
+EOH
+    for s in "${SUMMARY[@]}"; do IFS='|' read -r st w dt <<< "$s"; printf '<tr class="%s"><td>%s</td><td>%s</td><td>%s</td></tr>\n' "$st" "$st" "$(echo "$w" | esc)" "$(echo "$dt" | esc)"; done
+    echo "</table><h2>Details</h2>"
+    for t in "$SECTIONS"/*.title; do
+        printf '<details><summary>%s</summary><pre>%s</pre></details>\n' "$(esc < "$t")" "$(esc < "${t%.title}.out")"
+    done
+    echo "</body></html>"
+} > "$HTML"
+rm -rf "$SECTIONS"
+[ -n "${SUDO_UID:-}" ] && chown "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$TXT" "$HTML" 2>/dev/null
+echo
+for s in "${SUMMARY[@]}"; do IFS='|' read -r st w dt <<< "$s"; printf '%-5s %-22s %s\n' "$st" "$w" "$dt"; done
+if [ -n "$SAVE" ]; then
+    cp "$TXT" "$HTML" "$SAVE"/ && echo "copied to $SAVE"
+elif hd_gui && [ $OPEN = 1 ]; then
+    if kdialog --title "Full checkup" --yesno "The report is ready:
+$HTML
+
+Save a copy to another USB stick or disk?" 2>/dev/null; then
+        # (a stick not opened for writing yet: open one, with the safety prompt)
+        if ! grep -qE " $HD_MEDIA/[^ ]+-rw " /proc/mounts; then
+            p=$(for q in $(hd_parts); do [ "$(hd_bus "$q")" = USB ] && ! hd_is_system "$q" && echo "$q|$(hd_fstype "$q") - $(hd_desc "$q")"; done | hd_pick "Which USB stick should get the report?")
+            [ -n "$p" ] && HD_NO_OPEN=1 hydra-diag-mount --rw "$p"
+        fi
+        dir=$(kdialog --title "Where should the report go?" --getexistingdirectory "$HD_MEDIA" 2>/dev/null)
+        [ -n "$dir" ] && cp "$TXT" "$HTML" "$dir"/ && kdialog --msgbox "Saved in $dir" 2>/dev/null
+    fi
+    [ -n "${SUDO_USER:-}" ] && sudo -u "$SUDO_USER" -E xdg-open "$HTML" >/dev/null 2>&1 &
+fi
+echo "CHECKUP-DONE $HTML"

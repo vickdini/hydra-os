@@ -84,7 +84,7 @@ pub struct Done {
 
 /// Whether `fs` is a FUSE type (the kernel's: it is the FUSE client).
 pub fn is_fuse_type(fs: &str) -> bool {
-    fs == "fuse" || fs.starts_with("fuse.")
+    fs == "fuse" || fs.starts_with("fuse.") || fs == "fuseblk" || fs.starts_with("fuseblk.") // wave16 GD: fuseblk (ntfs-3g)
 }
 
 /// Normalizes an absolute path lexically (`.`, `..`, repeated `/`), as the kernel does.

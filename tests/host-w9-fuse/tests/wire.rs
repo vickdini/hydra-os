@@ -44,6 +44,9 @@ fn init_reply_needs_protocol_7_and_clamps_max_write() {
     assert_eq!(init_reply(0, &six), None);
     assert_eq!(init_reply(0, &[]), None);
     assert_eq!(u32_at(&init_args(), 0), 7);
+    // wave16 GD: 7.18 with FUSE_IOCTL_DIR, which fuse2fs needs
+    assert_eq!(u32_at(&init_args(), 4), 18);
+    assert_ne!(u32_at(&init_args(), 12) & (1 << 11), 0);
 }
 
 #[test]

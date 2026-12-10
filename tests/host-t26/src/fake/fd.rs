@@ -174,9 +174,23 @@ impl FdTable {
                 let ino = f.lock().ino;
                 lx::locks::closed(ino);
             }
+            // wave16 GD: mirror of the kernel's close of a device descriptor
+            FileDescriptor::Device(d) => lx::locks::device_closed(&d),
             _ => {}
         }
         Ok(())
+    }
+
+    /// wave16 GD: mirror of the kernel's `close_all` (the process ended: `close_as(fd, false)`):
+    /// a device's flock/OFD locks go with its last descriptor (`device_released`)
+    pub fn close_all(&mut self) {
+        for fd in 0..self.fds.len() {
+            if let Some(d) = self.fds[fd].take() {
+                if let FileDescriptor::Device(d) = d {
+                    lx::locks::device_released(&d);
+                }
+            }
+        }
     }
 
     pub fn dup2(&mut self, oldfd: usize, newfd: usize) -> Result<usize, &'static str> {

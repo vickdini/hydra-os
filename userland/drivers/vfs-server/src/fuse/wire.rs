@@ -36,10 +36,13 @@ pub const RELEASEDIR: u32 = 29;
 pub const CREATE: u32 = 35;
 pub const INTERRUPT: u32 = 36;
 
-/// Protocol minor version offered.
-pub const MINOR: u32 = 14;
+/// Protocol minor version offered. wave16 GD: 18, so that libfuse 3 sees FUSE_IOCTL_DIR
+/// (it only reads that flag from 7.18 on); fuse2fs asks for it and stops when it is missing.
+pub const MINOR: u32 = 18;
 const FUSE_ATOMIC_O_TRUNC: u32 = 1 << 3;
 const FUSE_BIG_WRITES: u32 = 1 << 5;
+/// Directories may take ioctls; Hydra never sends FUSE_IOCTL, so offering it changes nothing.
+const FUSE_IOCTL_DIR: u32 = 1 << 11; // wave16 GD
 
 pub const IN_HEADER: usize = 40;
 pub const OUT_HEADER: usize = 16;
@@ -116,7 +119,7 @@ pub fn unique_of(m: &[u8]) -> u64 {
 
 /// `INIT`'s arguments: version, readahead, flags.
 pub fn init_args() -> Vec<u8> {
-    le(&[7, MINOR as u64, 128 * 1024, (FUSE_ATOMIC_O_TRUNC | FUSE_BIG_WRITES) as u64], &[4, 4, 4, 4])
+    le(&[7, MINOR as u64, 128 * 1024, (FUSE_ATOMIC_O_TRUNC | FUSE_BIG_WRITES | FUSE_IOCTL_DIR) as u64], &[4, 4, 4, 4])
 }
 
 /// The daemon's `INIT` reply: `Some(max_write)` when it speaks protocol 7.

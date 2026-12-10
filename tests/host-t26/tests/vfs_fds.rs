@@ -84,6 +84,62 @@ fn fcntl_record_locks_go_to_locks() {
     assert_eq!(sys(72, &[fd, 37, fl]), EAGAIN);
 }
 
+// wave16 GD begin (review 16-D 8): locks on a block device are kept per device and go with
+// the descriptor (two writers of /dev/sdb1 no longer both get the lock).
+#[test]
+fn fcntl_locks_on_devices() {
+    let _e = setup();
+    let rdev = lx::chardev::makedev(8, 17);
+    let a: Arc<dyn lx::chardev::CharDevice> = Arc::new(lx::chardev::TestDev::new("/dev/sdb1", rdev));
+    let b: Arc<dyn lx::chardev::CharDevice> = Arc::new(lx::chardev::TestDev::new("/dev/sdb1", rdev));
+    let fa = install(FileDescriptor::Device(a)) as u64;
+    let fb = install(FileDescriptor::Device(b)) as u64;
+    let fl = buf(32);
+    write(fl, &[1u8, 0, 0, 0]); // F_WRLCK, SEEK_SET, start 0, len 0
+    assert_eq!(sys(72, &[fa, 37, fl]), 0); // F_OFD_SETLK
+    assert_eq!(sys(72, &[fb, 37, fl]), EAGAIN);
+    // Closing the holder frees the device
+    task::with_current_fds_mut(|f| f.close(fa as usize)).unwrap();
+    assert_eq!(sys(72, &[fb, 37, fl]), 0);
+    // A device without a number is still refused as before
+    let z: Arc<dyn lx::chardev::CharDevice> = Arc::new(lx::chardev::TestDev::new("/dev/x", 0));
+    let fz = install(FileDescriptor::Device(z)) as u64;
+    assert!(sys(72, &[fz, 37, fl]) < 0);
+}
+
+// (review 16-D N1) a read-only open of a device cannot take a write lock (EBADF, as on Linux);
+// a process that ends (close_all, not close) leaves no flock or OFD lock behind
+#[test]
+fn device_locks_follow_access_and_go_at_exit() {
+    let _e = setup();
+    let rdev = lx::chardev::makedev(8, 18);
+    let mut ro = lx::chardev::TestDev::new("/dev/sdb2", rdev);
+    ro.access = (true, false);
+    let ro: Arc<dyn lx::chardev::CharDevice> = Arc::new(ro);
+    let fro = install(FileDescriptor::Device(ro)) as u64;
+    let fl = buf(32);
+    write(fl, &[1u8, 0, 0, 0]); // F_WRLCK
+    assert_eq!(sys(72, &[fro, 37, fl]), EBADF);
+    write(fl, &[0u8, 0, 0, 0]); // F_RDLCK
+    assert_eq!(sys(72, &[fro, 37, fl]), 0);
+    write(fl, &[2u8, 0, 0, 0]); // F_UNLCK
+    assert_eq!(sys(72, &[fro, 37, fl]), 0);
+    // flock LOCK_EX by one open, then the process ends
+    let a: Arc<dyn lx::chardev::CharDevice> = Arc::new(lx::chardev::TestDev::new("/dev/sdb2", rdev));
+    let fa = install(FileDescriptor::Device(a)) as u64;
+    assert_eq!(lx::locks::flock(fa, 2 | 4), 0);
+    let b: Arc<dyn lx::chardev::CharDevice> = Arc::new(lx::chardev::TestDev::new("/dev/sdb2", rdev));
+    let held = b.clone();
+    let fb0 = install(FileDescriptor::Device(b.clone())) as u64;
+    assert_eq!(lx::locks::flock(fb0, 2 | 4), EAGAIN, "another open is refused while it lives");
+    task::with_current_fds_mut(|f| f.close_all());
+    // another open (a new process's) gets it now
+    let fb = install(FileDescriptor::Device(held)) as u64;
+    drop(b);
+    assert_eq!(lx::locks::flock(fb, 2 | 4), 0);
+}
+// wave16 GD end
+
 #[test]
 fn close_range_call() {
     let _e = setup();

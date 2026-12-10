@@ -1,0 +1,40 @@
+#!/bin/bash
+# hydra-diag-winpass: resets or unlocks a local Windows account with chntpw, on an offline
+# Windows disk. Asks first (safety prompt, the disk must be typed), then opens the Windows
+# partition for writing, runs chntpw's menu on its SAM file and closes the partition again.
+# Windows must have been shut down fully (no Fast Startup / hibernation), or ntfs-3g refuses.
+. /usr/local/lib/hydra-diag/lib.sh
+[ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
+DEV=${1#/dev/}
+[ -n "$DEV" ] || DEV=$(hd_pick_part "Which partition holds Windows (for the password reset)?") || exit 1
+hydra-diag-confirm --strict --tool "Windows password reset (chntpw)" --action "change Windows account passwords in the registry of this Windows installation" "$DEV" || exit 1
+hd_in_use "$DEV" && hd_die "/dev/$DEV is open: close it first (Close opened disks)"
+MNT=$HD_MEDIA/$DEV-rw
+mkdir -p "$MNT"
+ntfs-3g -o rw "/dev/$DEV" "$MNT" || { rmdir "$MNT"; hd_die "could not open /dev/$DEV for writing (Windows not fully shut down? Restart Windows, then shut down with Shift held)"; }
+SAM=$(ls "$MNT"/[Ww]indows/[Ss]ystem32/[Cc]onfig/SAM 2>/dev/null | head -1)
+# wave16 GD begin (review 16-D 10): the SAM file must be a plain file inside the opened
+# partition (no link out of it), and its copy must be made before chntpw changes it
+closemnt() { sync; fusermount -u "$MNT" && rmdir "$MNT"; }
+if [ -z "$SAM" ]; then closemnt; hd_die "no Windows\\System32\\config\\SAM on /dev/$DEV"; fi
+real=$(realpath -e "$SAM" 2>/dev/null)
+case $real in "$MNT"/*) ;; *) closemnt; hd_die "the SAM file is not inside /dev/$DEV: refused" ;; esac
+if [ -L "$SAM" ] || [ ! -f "$real" ]; then closemnt; hd_die "the SAM file is a link or not a plain file: refused"; fi
+SAM=$real
+# (review 16-D N7: the other hives chntpw may touch, the same rules)
+for h in SYSTEM SECURITY; do
+    f=$(ls "$MNT"/[Ww]indows/[Ss]ystem32/[Cc]onfig/$h 2>/dev/null | head -1)
+    [ -n "$f" ] || continue
+    r=$(realpath -e "$f" 2>/dev/null)
+    case $r in "$MNT"/*) ;; *) closemnt; hd_die "the $h file is not inside /dev/$DEV: refused" ;; esac
+    if [ -L "$f" ] || [ ! -f "$r" ]; then closemnt; hd_die "the $h file is a link or not a plain file: refused"; fi
+done
+umask 077
+mkdir -p -m 700 /var/lib/hydra-diag/sam-backup || { closemnt; hd_die "no folder for the SAM copy"; }
+BK=$(mktemp "/var/lib/hydra-diag/sam-backup/SAM-$DEV-$(date +%Y%m%d-%H%M%S)-XXXXXX") || { closemnt; hd_die "no SAM copy file"; }
+if ! cp -- "$SAM" "$BK" || ! cmp -s -- "$SAM" "$BK"; then closemnt; hd_die "the SAM file could not be copied: nothing was changed"; fi
+echo "A copy of the SAM file is in $BK. chntpw starts now:"
+# wave16 GD end
+chntpw -i "$SAM"
+closemnt
+echo "Done; the partition is closed."

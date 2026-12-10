@@ -1,0 +1,16 @@
+#!/bin/bash
+# hydra-diag-term TITLE COMMAND [ARGS...]: runs a text tool of the diagnostics menu in its own
+# Konsole window, which stays open (press Enter to close) so its output can be read.
+# Without a desktop it just runs the command here.
+. /usr/local/lib/hydra-diag/lib.sh
+TITLE=$1; shift
+if [ "${HD_IN_TERM:-0}" = 1 ] || ! hd_gui || ! command -v konsole >/dev/null; then
+    "$@"
+    rc=$?
+    if [ "${HD_IN_TERM:-0}" = 1 ]; then
+        printf '\n[%s finished, status %s] Press Enter to close this window.' "$TITLE" "$rc"
+        read -r _
+    fi
+    exit $rc
+fi
+exec konsole --separate -p tabtitle="$TITLE" -e env HD_IN_TERM=1 HD_TEXT=1 "$0" "$TITLE" "$@"

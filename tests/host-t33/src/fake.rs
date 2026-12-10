@@ -1324,6 +1324,15 @@ pub mod linux_stubs {
             LOCKS.with_borrow_mut(|v| v.push(("closed", ino)));
         }
         pub fn process_exited(_pid: u64) {}
+        // wave16 GD: a device descriptor closed (recorded by its device number)
+        pub fn device_closed(d: &alloc::sync::Arc<dyn super::chardev::CharDevice>) {
+            let rdev = d.rdev();
+            LOCKS.with_borrow_mut(|v| v.push(("device_closed", rdev)));
+        }
+        pub fn device_released(d: &alloc::sync::Arc<dyn super::chardev::CharDevice>) {
+            let rdev = d.rdev();
+            LOCKS.with_borrow_mut(|v| v.push(("device_released", rdev)));
+        }
     }
 
     /// *stub* Resource limits.
