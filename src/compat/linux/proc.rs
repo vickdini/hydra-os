@@ -1289,7 +1289,11 @@ pub fn sys_kill(pid: i64, sig: u64) -> i64 {
                 procs.values().filter(|p| p.pgid == pgid && !p.zombie).map(|p| p.pid).collect()
             }
             // Every process but init and the caller (kill(2))
-            -1 => procs.keys().copied().filter(|&p| p != me && p > 1).collect(),
+            // (wave16 GS: in a PID namespace, its members but its init)
+            -1 => match procs.get(&me).and_then(|p| p.ns.pid_inits.last().copied()) {
+                None => procs.keys().copied().filter(|&p| p != me && p > 1).collect(),
+                Some(init) => procs.values().filter(|q| q.pid != me && q.pid != init && q.ns.pid_inits.contains(&init)).map(|q| q.pid).collect(),
+            },
             p => procs.values().filter(|q| q.pgid == (-p) as u64 && !q.zombie).map(|q| q.pid).collect(),
         }
     };
