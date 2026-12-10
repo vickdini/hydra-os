@@ -541,6 +541,19 @@ pub fn ioctl64(cmd: u32) -> Option<u32> {
         // Sockets: FIOSETOWN, SIOCSPGRP, FIOGETOWN, SIOCGPGRP, SIOCATMARK (ints); not
         // SIOCGSTAMP (a timeval) or the ifreq ones
         0x89 => matches!(cmd, 0x8901..=0x8905).then_some(cmd),
+        // Block devices: the int/u64/range ones are the same (BLKROSET/ROGET, RRPART,
+        // FLSBUF, SSZGET, DISCARD, IOMIN, IOOPT, ALIGNOFF, PBSZGET, DISCARDZEROES,
+        // SECDISCARD, ROTATIONAL, ZEROOUT, GETZONESZ, GETNRZONES); the size_t-numbered
+        // BLKBSZGET (an int) and BLKGETSIZE64 (a u64) map to the 64-bit numbers. Not
+        // BLKGETSIZE (a long), HDIO_GETGEO or BLKPG (pointers).
+        0x12 => match cmd {
+            0x125D | 0x125E | 0x125F | 0x1261 | 0x1268 | 0x1277..=0x127F | 0x8004_1284 | 0x8004_1285 => Some(cmd),
+            0x8004_1270 => Some(0x8008_1270),
+            0x8004_1272 => Some(0x8008_1272),
+            _ => None,
+        },
+        // perf_event: PERF_EVENT_IOC_ENABLE/DISABLE/RESET (an int flag)
+        0x24 => matches!(cmd, 0x2400 | 0x2401 | 0x2403).then_some(cmd),
         _ => None,
     }
 }

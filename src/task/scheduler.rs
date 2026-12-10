@@ -2733,6 +2733,7 @@ impl Scheduler {
             if self.cur[crate::arch::percpu::cpu()] == idx {
                 self.tasks[idx].state = TaskState::Dead;
                 self.tasks[idx].timeslice_remaining = 0;
+                self.queue_scratch(idx); // wave16 GI
             }
             return;
         }
@@ -2790,12 +2791,12 @@ impl Scheduler {
         }
 
         // wave16 GI: a 32-bit thread's scratch area goes with it (a vfork child that exits
-        // after a failed exec, a killed thread), unmapped after the scheduler lock is released
-        let scratch = core::mem::take(&mut self.tasks[idx].ia32.scratch);
-        if scratch != 0 {
-            if let Some(mm) = self.tasks[idx].mm.clone() {
-                self.pending_scratch.push((mm, scratch));
-            }
+        // after a failed exec, a killed thread), unmapped after the scheduler lock is released.
+        // Still running on another CPU (in the middle of a call that may use it), it keeps
+        // the area until it leaves the kernel ([`Self::bury_current`]); `retired` stops it
+        // from mapping another meanwhile (`compat::linux::ia32::scratch_base`).
+        if !elsewhere {
+            self.queue_scratch(idx);
         }
         // The last thread using the descriptor table has its descriptors closed, after the
         // scheduler lock is released (see `task::close_retired`)
@@ -2821,9 +2822,22 @@ impl Scheduler {
             if t.retired {
                 t.state = TaskState::Dead;
                 t.timeslice_remaining = 0;
+                self.queue_scratch(self.cur[cpu]); // wave16 GI
             }
         }
     }
+
+    // wave16 GI begin
+    /// Queues task `idx`'s i386 scratch area for unmapping ([`crate::task::close_retired`]).
+    fn queue_scratch(&mut self, idx: usize) {
+        let scratch = core::mem::take(&mut self.tasks[idx].ia32.scratch);
+        if scratch != 0 {
+            if let Some(mm) = self.tasks[idx].mm.clone() {
+                self.pending_scratch.push((mm, scratch));
+            }
+        }
+    }
+    // wave16 GI end
 
     /// Marks the currently running task as Dead and zeroes its timeslice.
     pub fn terminate_current(&mut self) {

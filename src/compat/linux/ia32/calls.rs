@@ -803,7 +803,7 @@ fn sockopt(c: &mut Call, set: bool, a: [u32; 5]) -> i64 {
     let mcast = level == IPPROTO_IP || level == IPPROTO_IPV6;
     if mcast && opt == MCAST_MSFILTER {
         // group_filter: not translated yet
-        super::report(0x2_0000 + opt, "socket option MCAST_MSFILTER is not translated yet: ENOPROTOOPT");
+        super::note(super::NOTE_MSFILTER, "socket option MCAST_MSFILTER is not translated yet: ENOPROTOOPT");
         return ENOPROTOOPT;
     }
     if set && mcast && (MCAST_JOIN_GROUP..=MCAST_LEAVE_SOURCE_GROUP).contains(&opt) {
@@ -876,29 +876,43 @@ fn recvmsg(c: &mut Call, fd: u32, msg: u64, flags: u32) -> i64 {
     if r < 0 {
         return r;
     }
-    let h = t!(read(hp, xlat::MSGHDR64_SIZE));
-    let mut out = t!(read(msg, xlat::MSGHDR32_SIZE));
-    wr32(&mut out, 4, rd32(&h, 8));
-    let mut mflags = rd32(&h, 48);
-    let got = xlat::rd64(&h, 40) as usize;
-    if ctl != 0 {
-        let b = t!(read(ctl, got.min(ctl_len)));
-        let (v, cut, drop) = xlat::cmsg64_to32(&b, f[5] as usize);
-        // Descriptors received in messages the program's buffer cannot hold: closed, not
-        // left in its table where nothing refers to them
-        for fd in drop {
+    // The call succeeded: descriptors it received are in the table now. Those of messages
+    // the program's buffer cannot hold are closed at once; if the program's buffers cannot
+    // be written after all, the ones it was to get are closed too (nothing refers to them)
+    let close = |c: &Call, fds: &[i32]| {
+        for &fd in fds {
             c.sys(3, [fd as i64 as u64, 0, 0, 0, 0, 0]);
         }
-        t!(write(f[4] as u64, &v));
-        wr32(&mut out, 20, v.len() as u32);
+    };
+    let h = t!(read(hp, xlat::MSGHDR64_SIZE));
+    let mut mflags = rd32(&h, 48);
+    let got = xlat::rd64(&h, 40) as usize;
+    let (v, kept) = if ctl != 0 {
+        let b = t!(read(ctl, got.min(ctl_len)));
+        let (v, cut, drop) = xlat::cmsg64_to32(&b, f[5] as usize);
+        close(c, &drop);
         if cut {
             mflags |= MSG_CTRUNC;
         }
+        let kept = xlat::rights_of32(&v);
+        (v, kept)
     } else {
-        wr32(&mut out, 20, 0);
+        (Vec::new(), Vec::new())
+    };
+    let res = (|| -> Result<(), i64> {
+        let mut out = read(msg, xlat::MSGHDR32_SIZE)?;
+        wr32(&mut out, 4, rd32(&h, 8));
+        wr32(&mut out, 20, v.len() as u32);
+        wr32(&mut out, 24, mflags);
+        if ctl != 0 {
+            write(f[4] as u64, &v)?;
+        }
+        write(msg, &out)
+    })();
+    if let Err(e) = res {
+        close(c, &kept);
+        return e;
     }
-    wr32(&mut out, 24, mflags);
-    t!(write(msg, &out));
     r
 }
 

@@ -758,6 +758,25 @@ static int ptchild(void) {
     return code;
 }
 
+/* ptsig: handlers set up, then traced (PTRACE_ATTACH) with PTRACE_SYSCALL by ia32_ptrace, which
+ * sends SIGUSR1 (plain handler: sigreturn 119) and SIGUSR2 (SA_SIGINFO: rt_sigreturn 173).
+ * Both handlers must return; then getpid as ptchild (42 refused, 43 ran and was seen). */
+static volatile int ptsig_got;
+static void ptsig_plain(int s) { (void)s; ptsig_got|= 1; }
+static void ptsig_info(int s, siginfo_t *i, void *u) { (void)s; (void)i; (void)u; ptsig_got |= 2; }
+static int ptsig(void) {
+    struct sigaction a = {0}, b = {0};
+    a.sa_handler = ptsig_plain;
+    sigaction(SIGUSR1, &a, NULL);
+    b.sa_sigaction = ptsig_info;
+    b.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR2, &b, NULL);
+    write(1, "R", 1);
+    while (ptsig_got != 3)
+        ;
+    return ptchild();
+}
+
 static void t_dynamic(int is_static) {
     if (!is_static)
         return;
@@ -790,6 +809,8 @@ int main(int argc, char **argv) {
     }
     if (argc >= 2 && strcmp(argv[1], "ptchild") == 0)
         return ptchild();
+    if (argc >= 2 && strcmp(argv[1], "ptsig") == 0)
+        return ptsig();
     setvbuf(stdout, NULL, _IONBF, 0);
     ssize_t l = readlink("/proc/self/exe", self, sizeof self - 1);
     if (l <= 0)

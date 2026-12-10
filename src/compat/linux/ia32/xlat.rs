@@ -718,3 +718,21 @@ pub fn group_req32_to64(b: &[u8]) -> Vec<u8> {
     o.extend_from_slice(&b[4..]);
     o
 }
+
+/// The descriptors in the `SCM_RIGHTS` messages of i386 control data `b` (what
+/// [`cmsg64_to32`] kept for the program).
+pub fn rights_of32(b: &[u8]) -> Vec<i32> {
+    let mut o = Vec::new();
+    let mut p = 0;
+    while p + 12 <= b.len() {
+        let len = rd32(b, p) as usize;
+        if len < 12 || p + len > b.len() {
+            break;
+        }
+        if rd32(b, p + 4) == 1 && rd32(b, p + 8) == 1 {
+            o.extend(b[p + 12..p + len].chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+        }
+        p += align(len, 4);
+    }
+    o
+}

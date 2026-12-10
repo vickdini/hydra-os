@@ -262,7 +262,9 @@ fn map(obj: &Arc<MemObject>, ep: u32, key: u64, id: i32, addr: u64, flags: u64, 
         }
     };
     let o: Arc<dyn MappedObject> = obj.clone();
-    let at = match m.mmap(addr, len, prot, true, fixed, noreplace, Backing::Object { obj: o, pgoff: 0 }) {
+    // wave16 GI: a 32-bit program's fixed attach must stay in its window (Linux: EINVAL)
+    let res = if fixed && m.outside32(addr, len) { Err(EINVAL) } else { m.mmap(addr, len, prot, true, fixed, noreplace, Backing::Object { obj: o, pgoff: 0 }) };
+    let at = match res {
         Ok(a) => {
             // Read permission was all that was checked: mprotect may not add write
             // (Linux: no VM_MAYWRITE, EACCES)

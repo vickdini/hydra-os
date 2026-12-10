@@ -48,6 +48,19 @@ pub fn is_current() -> bool {
     crate::task::with_current_task_mut(|t| t.ia32.on).unwrap_or(false)
 }
 
+/// Other things logged once (bits of [`NOTED`]): not call numbers, so they never hide one.
+pub(super) const NOTE_PTRACE: u32 = 0;
+pub(super) const NOTE_MSFILTER: u32 = 1;
+static NOTED: AtomicU64 = AtomicU64::new(0);
+
+/// Logs `what` once per `bit` (a `NOTE_*`).
+pub(super) fn note(bit: u32, what: &str) {
+    if NOTED.fetch_or(1 << bit, Ordering::Relaxed) & (1 << bit) == 0 {
+        let exe = crate::task::with_current_task_mut(|t| alloc::string::String::from(t.exe_path())).unwrap_or_default();
+        crate::kprintln!("[ia32] {}: {}", exe, what);
+    }
+}
+
 /// Logs once per number that a 32-bit program called something not implemented.
 fn report(nr: u32, what: &str) {
     let (w, b) = ((nr as usize / 64) % 8, nr % 64);
@@ -174,9 +187,14 @@ pub fn write(addr: u64, data: &[u8]) -> Result<(), i64> {
 /// The calling thread's scratch area, mapped on first use: anonymous, read-write, above
 /// 4 GiB (where 32-bit code cannot reach and its `mmap` never places anything).
 fn scratch_base() -> Result<u64, i64> {
-    let have = crate::task::with_current_task_mut(|t| t.ia32.scratch).unwrap_or(0);
+    let (have, retired) = crate::task::with_current_task_mut(|t| (t.ia32.scratch, t.retired)).unwrap_or((0, true));
     if have != 0 {
         return Ok(have);
+    }
+    // A thread being torn down (another's exit_group) maps nothing new: the area would
+    // outlive it (its own is unmapped when it leaves the kernel)
+    if retired {
+        return Err(ENOMEM);
     }
     let mm = super::mm::current_mm().ok_or(EFAULT)?;
     let addr = {
@@ -220,9 +238,10 @@ pub fn int80(ctx: &mut ExceptionContext, fpu: *mut FpuState) {
         super::seccomp::Verdict::Return(r) => r,
         // A tracer that asked for system-call stops would not see this call (32-bit
         // programs have none yet): refused, so a PTRACE_SYSCALL sandbox cannot be left by
-        // running an i386 program. Only exit/exit_group go through.
-        super::seccomp::Verdict::Allow if !matches!(nr, 1 | 252) && super::ptrace::syscall_traced() => {
-            report(0x2_0000, "while traced with PTRACE_SYSCALL: 32-bit calls are refused (ENOSYS) until ptrace supports them");
+        // running an i386 program. Only exit/exit_group and sigreturn/rt_sigreturn (a handler
+        // must be able to return; they run no call of their own) go through.
+        super::seccomp::Verdict::Allow if !matches!(nr, 1 | 252 | 119 | 173) && super::ptrace::syscall_traced() => {
+            note(NOTE_PTRACE, "traced with PTRACE_SYSCALL: 32-bit calls are refused (ENOSYS) until ptrace supports them");
             ENOSYS
         }
         super::seccomp::Verdict::Allow => dispatch(&mut call),

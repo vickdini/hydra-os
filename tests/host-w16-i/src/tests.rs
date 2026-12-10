@@ -908,3 +908,45 @@ fn ioctl_allowlist() {
     assert_eq!(table::ioctl64(0xC010_6400), None);
     assert_eq!(table::ioctl64(0x8018_4502), None);
 }
+
+// ---- wave 16 review round 2 ----
+
+#[test]
+fn ioctl_allowlist_block_and_perf() {
+    // Same layout on both ABIs
+    for cmd in [0x125Du32, 0x125E, 0x125F, 0x1261, 0x1268, 0x1277, 0x1278, 0x1279, 0x127A, 0x127B, 0x127C, 0x127D, 0x127E, 0x127F, 0x8004_1284, 0x8004_1285] {
+        assert_eq!(table::ioctl64(cmd), Some(cmd), "{cmd:#x}");
+    }
+    // size_t-numbered: the 64-bit numbers
+    assert_eq!(table::ioctl64(0x8004_1272), Some(0x8008_1272)); // BLKGETSIZE64
+    assert_eq!(table::ioctl64(0x8004_1270), Some(0x8008_1270)); // BLKBSZGET
+    // A long or pointers: refused
+    assert_eq!(table::ioctl64(0x1260), None); // BLKGETSIZE
+    assert_eq!(table::ioctl64(0x1269), None); // BLKPG
+    assert_eq!(table::ioctl64(0x0301), None); // HDIO_GETGEO
+    // perf_event: ENABLE, DISABLE, RESET only
+    for cmd in [0x2400u32, 0x2401, 0x2403] {
+        assert_eq!(table::ioctl64(cmd), Some(cmd));
+    }
+    assert_eq!(table::ioctl64(0x2402), None); // REFRESH
+    assert_eq!(table::ioctl64(0x8008_2407), None); // ID (a u64 pointer, 64-bit number)
+}
+
+#[test]
+fn rights_kept_for_the_program() {
+    let fds = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let cred = fds(&[100, 1000, 1000]);
+    let b = [cmsg32(1, 1, &fds(&[3, 4])), cmsg32(1, 2, &cred), cmsg32(1, 1, &fds(&[9]))].concat();
+    assert_eq!(rights_of32(&b), vec![3, 4, 9]);
+    assert!(rights_of32(&cmsg32(1, 2, &cred)).is_empty());
+    // What cmsg64_to32 keeps is what rights_of32 finds: with the cut ones, every descriptor
+    let b64 = cmsg32_to64(&[cmsg32(1, 1, &fds(&[3, 4, 5])), cmsg32(1, 1, &fds(&[6]))].concat()).unwrap();
+    let (v, _, drop) = cmsg64_to32(&b64, 20);
+    let mut all = rights_of32(&v);
+    all.extend(drop);
+    assert_eq!(all, vec![3, 4, 5, 6]);
+    // A truncated header ends the walk
+    let mut bad = cmsg32(1, 1, &fds(&[7]));
+    wr32(&mut bad, 0, 400);
+    assert!(rights_of32(&bad).is_empty());
+}

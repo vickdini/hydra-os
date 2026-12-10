@@ -97,7 +97,7 @@ ABAC, Landlock and seccomp see the same 64-bit calls as for 64-bit programs.
   4 GiB is never the program's to unmap or remap. ioctls pass only from an allowlist
   (`table::ioctl64`).
 - **Structures that differ** are converted through a **scratch area** the kernel maps
-  per thread *above 4 GiB* (64 KiB, on first use; a 32-bit program cannot address it,
+  per thread *above 4 GiB* (256 KiB, `tcb::IA32_SCRATCH_SIZE`, on first use; a 32-bit program cannot address it,
   and its own `mmap` never lands there). A translator reads the 32-bit input structure,
   writes its 64-bit form into the scratch area, runs the 64-bit call on the scratch
   address (forwarded to a service like any call: the service reads the caller's memory
@@ -180,7 +180,7 @@ allows i386 `read` (3), `write` (4), `exit` (1) and `sigreturn` (119), as Linux'
 
 **Ptrace (part 1: fail closed).** `int $0x80` makes no system-call stops yet. A thread
 traced with `PTRACE_SYSCALL` (`ptrace::syscall_traced`) gets `-ENOSYS` for every 32-bit
-call but `exit`/`exit_group`, logged once, so a tracer's system-call sandbox cannot be
+call but `exit`/`exit_group` and `sigreturn`/`rt_sigreturn` (a handler must return), logged once, so a tracer's system-call sandbox cannot be
 left by exec'ing an i386 program (the `execve` itself is a 64-bit call the tracer sees).
 Part 2 adds the entry and exit stops with 32-bit registers.
 
