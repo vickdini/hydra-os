@@ -70,6 +70,8 @@ struct Nl {
     saved: AtomicU64,
     /// `saved` holds a written value (not a separate bit of it: groups use all 32 bits).
     written: core::sync::atomic::AtomicBool,
+    /// wave16 GN: the network namespace it was made in (change notices are namespace 0's).
+    ns: u32,
 }
 
 // wave8 GX2 begin: the kept record of a netlink socket (lx-net's Transparent restart):
@@ -77,7 +79,7 @@ struct Nl {
 // in the middle of a dump loses the rest of its answer).
 impl Nl {
     fn image(&self) -> Vec<u8> {
-        crate::sockkept::NlRec { route: self.route, port: self.port.load(Ordering::Relaxed), groups: self.groups.load(Ordering::Relaxed) }.encode()
+        crate::sockkept::NlRec { route: self.route, port: self.port.load(Ordering::Relaxed), groups: self.groups.load(Ordering::Relaxed), ns: self.ns }.encode()
     }
 
     /// Writes the kept record if port or groups changed since the last write.
@@ -96,9 +98,9 @@ impl Nl {
     }
 }
 
-/// `(route, port, groups)` of netlink record bytes `d`.
-fn parse_kept(d: &[u8]) -> Option<(bool, u32, u32)> {
-    crate::sockkept::NlRec::decode(d).map(|r| (r.route, r.port, r.groups))
+/// `(route, port, groups, namespace)` of netlink record bytes `d`.
+fn parse_kept(d: &[u8]) -> Option<(bool, u32, u32, u32)> {
+    crate::sockkept::NlRec::decode(d).map(|r| (r.route, r.port, r.groups, r.ns))
 }
 
 /// Whether record bytes `d` make a netlink socket.
@@ -108,11 +110,11 @@ pub fn kept_ok(d: &[u8]) -> bool {
 
 /// A restarted lx-net takes back the netlink socket in slot `slot` from record `rec`.
 pub fn restore(slot: u32, rec: u32) -> bool {
-    let Some((route, port, groups)) = crate::sockkept::get(rec).as_deref().and_then(parse_kept) else { return false };
+    let Some((route, port, groups, ns)) = crate::sockkept::get(rec).as_deref().and_then(parse_kept) else { return false };
     if !crate::obj::reserve(slot, LX_OBJ_KIND_NETLINK) {
         return false;
     }
-    let nl = Nl { route, port: AtomicU32::new(port), groups: AtomicU32::new(groups), replies: YLock::new(VecDeque::new()), slot, rec, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false) };
+    let nl = Nl { route, port: AtomicU32::new(port), groups: AtomicU32::new(groups), replies: YLock::new(VecDeque::new()), slot, rec, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false), ns };
     nl.persist();
     SOCKS.lock().insert(slot, Arc::new(nl));
     refresh(slot);
@@ -211,7 +213,7 @@ pub fn socket(cx: &Cx) -> i64 {
         Err(e) => return e,
     };
     let rec = crate::sockkept::alloc(); // wave8 GX2
-    let nl = Arc::new(Nl { route, port: AtomicU32::new(cx.c.tgid as u32), groups: AtomicU32::new(0), replies: YLock::new(VecDeque::new()), slot, rec, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false) });
+    let nl = Arc::new(Nl { route, port: AtomicU32::new(cx.c.tgid as u32), groups: AtomicU32::new(0), replies: YLock::new(VecDeque::new()), slot, rec, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false), ns: cx.c.net_ns });
     nl.persist();
     SOCKS.lock().insert(slot, nl);
     crate::obj::set_ready(slot, 0x4, 0);
@@ -380,6 +382,9 @@ pub fn call(cx: &Cx, _prog: &mut Prog) -> Out {
                 s.port.store(cx.c.tgid as u32, Ordering::Relaxed);
             }
             s.groups.store(u32::from_le_bytes(addr[8..12].try_into().unwrap()), Ordering::Relaxed);
+            if s.route && s.groups.load(Ordering::Relaxed) & NOTICE_GROUPS != 0 {
+                baseline(); // wave16 GN: changes from now on are announced
+            }
             0
         }
         51 => put_addr(cx, a[1], a[2], &s.sockaddr()),
@@ -511,3 +516,124 @@ pub fn call(cx: &Cx, _prog: &mut Prog) -> Out {
     };
     Out::Done(r)
 }
+
+// wave16 GN begin: rtnetlink change notices (namespace 0's cards)
+/// `RTM_DELLINK`, `RTM_DELADDR`, `RTM_DELROUTE`.
+const RTM_DELLINK: u16 = 17;
+const RTM_DELADDR: u16 = 21;
+const RTM_DELROUTE: u16 = 25;
+/// Multicast groups (`RTNLGRP_*`): links, IPv4 addresses, IPv4 routes.
+const GRP_LINK: u32 = 1;
+const GRP_IPV4_IFADDR: u32 = 5;
+const GRP_IPV4_ROUTE: u32 = 7;
+/// Their `nl_groups` bits (`RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE`).
+const NOTICE_GROUPS: u32 = 1 << (GRP_LINK - 1) | 1 << (GRP_IPV4_IFADDR - 1) | 1 << (GRP_IPV4_ROUTE - 1);
+/// Most notices waiting on one routing socket (the oldest dropped first).
+const NOTICE_MAX: usize = 256;
+
+/// What the last notice round saw: net-server's change count, then the links (index,
+/// flags, name, MAC, body), the address bodies and the route bodies.
+struct Seen {
+    seq: u64,
+    links: Vec<(u32, u32, alloc::string::String, [u8; 6], Vec<u8>)>,
+    addrs: Vec<Vec<u8>>,
+    routes: Vec<Vec<u8>>,
+}
+
+static SEEN: YLock<Option<Seen>> = YLock::new(None);
+
+fn look() -> Seen {
+    let seq = crate::netc::iface_seq();
+    let links = crate::netc::iflist(0).iter().map(|i| (i.index, i.flags, i.name.clone(), i.mac, crate::rtnl::link_body(i))).collect();
+    Seen { seq, links, addrs: crate::rtnl::addr_bodies(0, AF_INET), routes: crate::rtnl::route_bodies(0) }
+}
+
+/// Notes the interfaces as they are now, if not yet noted.
+fn baseline() {
+    let mut seen = SEEN.lock();
+    if seen.is_none() {
+        *seen = Some(look());
+    }
+}
+
+/// The changes between `old` and `new` as `(group, message)`s.
+fn notices(old: &Seen, new: &Seen) -> Vec<(u32, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut msg = |g: u32, ty: u16, body: &[u8]| {
+        let mut m = Vec::new();
+        crate::rtnl::message(&mut m, ty, 0, 0, 0, body);
+        out.push((g, m));
+    };
+    // Addresses and routes gone first, then links gone, new or changed, then new addresses
+    // and routes (the order `ip monitor` shows on Linux)
+    for a in old.addrs.iter().filter(|a| !new.addrs.contains(a)) {
+        msg(GRP_IPV4_IFADDR, RTM_DELADDR, a);
+    }
+    for r in old.routes.iter().filter(|r| !new.routes.contains(r)) {
+        msg(GRP_IPV4_ROUTE, RTM_DELROUTE, r);
+    }
+    for l in old.links.iter().filter(|l| !new.links.iter().any(|n| n.0 == l.0)) {
+        msg(GRP_LINK, RTM_DELLINK, &l.4);
+    }
+    for l in &new.links {
+        let changed = match old.links.iter().find(|o| o.0 == l.0) {
+            Some(o) => o.1 != l.1 || o.2 != l.2 || o.3 != l.3,
+            None => true,
+        };
+        if changed {
+            msg(GRP_LINK, RTM_NEWLINK, &l.4);
+        }
+    }
+    for a in new.addrs.iter().filter(|a| !old.addrs.contains(a)) {
+        msg(GRP_IPV4_IFADDR, RTM_NEWADDR, a);
+    }
+    for r in new.routes.iter().filter(|r| !old.routes.contains(r)) {
+        msg(GRP_IPV4_ROUTE, RTM_NEWROUTE, r);
+    }
+    out
+}
+
+/// net-server rang (the main thread): when its interfaces changed, the routing sockets of
+/// namespace 0 that joined the link, address or route groups get `RTM_NEW*`/`RTM_DEL*`
+/// notices; returns how many sockets got one. Nothing is looked at before a socket joined
+/// one of those groups ([`baseline`]).
+pub fn iface_changes() -> usize {
+    let seq = crate::netc::iface_seq();
+    let old = {
+        let mut seen = SEEN.lock();
+        if !seen.as_ref().is_some_and(|s| s.seq != seq) {
+            return 0;
+        }
+        seen.take()
+    };
+    let Some(old) = old else { return 0 };
+    let new = look();
+    let msgs = notices(&old, &new);
+    *SEEN.lock() = Some(new);
+    let socks: Vec<Arc<Nl>> = SOCKS.lock().values().filter(|s| s.route && s.ns == 0 && s.groups.load(Ordering::Relaxed) & NOTICE_GROUPS != 0).cloned().collect();
+    let mut reached = 0;
+    for s in socks {
+        let groups = s.groups.load(Ordering::Relaxed);
+        let mut any = false;
+        {
+            let mut q = s.replies.lock();
+            for (g, m) in &msgs {
+                if groups & (1 << (g - 1)) == 0 {
+                    continue;
+                }
+                if q.len() >= NOTICE_MAX {
+                    q.pop_front();
+                }
+                q.push_back((*g, m.clone()));
+                any = true;
+            }
+        }
+        if any {
+            reached += 1;
+            refresh(s.slot);
+            crate::socket::poke(s.slot);
+        }
+    }
+    reached
+}
+// wave16 GN end

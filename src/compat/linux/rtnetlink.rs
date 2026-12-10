@@ -128,11 +128,12 @@ pub fn proc_net_text(file: &str) -> Option<String> {
         "arp" => {
             let mut out = String::from("IP address       HW type     Flags       HW address            Mask     Device\n");
             if eth.is_some() {
-                for (ip, m) in crate::net::client::arp_entries() {
+                // (wave16 GN: with the device each was learnt on)
+                for (ip, m, dev) in crate::net::client::arp_entries_dev() {
                     let ip = alloc::format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
                     let mac = alloc::format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5]);
                     // ATF_COM: complete
-                    out.push_str(&alloc::format!("{:<16} 0x{:<10x}0x{:<10x}{:<17}     *        {}\n", ip, 1, 2, mac, "eth0"));
+                    out.push_str(&alloc::format!("{:<16} 0x{:<10x}0x{:<10x}{:<17}     *        {}\n", ip, 1, 2, mac, dev));
                 }
             }
             Some(out)

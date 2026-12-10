@@ -291,6 +291,72 @@ impl Xhci {
         ep.w32(16, 3072); // average TRB length (xHCI 4.14.1.1: bulk)
     }
 
+    // wave16 GN begin
+    /// A Wi-Fi stick in its "CD-ROM" mode (`udesc::modeswitch`): the eject `usb_modeswitch -K`
+    /// sends (`udesc::EJECT_CBWS`, each followed by reading its status), so it leaves and
+    /// comes back as the network adapter. It never becomes a USB disk here.
+    pub(crate) fn eject_cdrom(&mut self, di: usize, m: MsdIf, config_value: u8) -> Result<(), &'static str> {
+        let rings = Dma::alloc(2)?;
+        let cmd = Dma::alloc(1)?;
+        let (dci_in, dci_out) = ((m.ep_in as u32 & 0xF) * 2 + 1, (m.ep_out as u32 & 0xF) * 2);
+        let ctx_in = 3 << 1 | 6 << 3 | (m.burst_in as u32) << 8 | (m.mps_in as u32) << 16;
+        let ctx_out = 3 << 1 | 2 << 3 | (m.burst_out as u32) << 8 | (m.mps_out as u32) << 16;
+        self.devices[di].msd = Some(Msd {
+            iface: m.iface,
+            ep_in: m.ep_in,
+            ep_out: m.ep_out,
+            dci_in,
+            dci_out,
+            ring_in: Ring::new(rings),
+            ring_out: Ring::new(rings.at(PAGE)),
+            ctx_in,
+            ctx_out,
+            cmd,
+            buf: cmd,
+            tag: 0,
+            disk: MAX_DISKS, // (no disk number: never in `disks`)
+            generation: 0,
+            sector_size: 512,
+            sectors: 0,
+            ready: false,
+            removable: true,
+            write_protected: true,
+            model: [b' '; 40],
+            serial: [b' '; 32],
+        });
+        let slot = self.devices[di].slot;
+        self.clear_in_ctx(di);
+        self.in_ctx(di, 0).w32(4, 1 | 1 << dci_in | 1 << dci_out);
+        self.write_slot_ctx(di, self.max_dci(di));
+        self.write_bulk_ctx(di, dci_in);
+        self.write_bulk_ctx(di, dci_out);
+        let input = self.devices[di].mem.phys + DEV_IN_CTX as u64;
+        self.command(input, TRB_CONFIGURE_EP << 10 | slot << 24, 1000)?;
+        self.control(di, 0x00, 9, config_value as u16, 0, 0)?;
+        let (v, p) = (self.devices[di].vendor, self.devices[di].product);
+        println!("[usb-driver] {}: device {:04x}:{:04x} is a Wi-Fi adapter in its CD-ROM mode: ejecting it (usb_modeswitch StandardEject)", self.loc(di), v, p);
+        for (i, msg) in crate::udesc::EJECT_CBWS.iter().enumerate() {
+            let bytes = crate::udesc::hex_bytes(msg);
+            cmd.bytes_mut(0, bytes.len()).copy_from_slice(&bytes);
+            let trbs = self.bulk_queue(di, dci_out, cmd.phys, bytes.len());
+            if let Err(code) = self.bulk_wait(di, dci_out, &trbs, 1000) {
+                // (a device that switched at once is gone: that is the goal)
+                println!("[usb-driver] {}: eject message {}: completion code {}", self.loc(di), i + 1, code);
+                break;
+            }
+            let trbs = self.bulk_queue(di, dci_in, cmd.phys + 64, 13);
+            if let Err(code) = self.bulk_wait(di, dci_in, &trbs, 1000) {
+                if code == CC_STALL {
+                    self.clear_halt(di, dci_in);
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+    // wave16 GN end
+
     /// Resets the host side of bulk endpoint `dci` (its data toggle or sequence number)
     /// when it is not halted: the endpoint is dropped and added again (Linux
     /// `xhci_endpoint_reset`).

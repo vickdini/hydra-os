@@ -40,12 +40,15 @@ extern crate alloc;
 mod hid;
 mod hub;
 mod ports; // wave15 GU
+mod udesc; // wave16 GN
+mod usbdev; // wave16 GN
 mod storage;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
 
 use hydra_rt::protocol::{ENDPOINT_INPUT_DEV, ENDPOINT_USB_DISK, INPUT_READ_LEDS, MSG_BLOCK_REPLY, MSG_INPUT_READ, MSG_INPUT_REPLY};
+use hydra_rt::protocol::ENDPOINT_USB_DEV; // wave16 GN
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
 
 hydra_rt::entry!(main);
@@ -297,6 +300,20 @@ struct Device {
     /// Vendor and product IDs.
     vendor: u16,
     product: u16,
+    // wave16 GN begin: the USB device protocol (`usbdev.rs`)
+    /// Its handle there (0: not set up yet).
+    handle: u32,
+    /// Driven here (hub, HID, disk): not claimable.
+    internal: bool,
+    /// The configuration set (0: none), how many the device has, class/subclass/protocol,
+    /// bcdDevice.
+    cur_config: u8,
+    num_configs: u8,
+    dclass: [u8; 3],
+    bcd: u16,
+    /// Interfaces other drivers claimed.
+    claims: Vec<usbdev::Claim>,
+    // wave16 GN end
 }
 
 const DEV_OUT_CTX: usize = 0;
@@ -370,6 +387,8 @@ struct Xhci {
     /// Root ports lost during the first look (the settle wait waits for as many devices).
     lost_at_start: usize,
     // wave15 GU end
+    /// wave16 GN: the USB device protocol's state (`usbdev.rs`).
+    udev: usbdev::UsbDevState,
 }
 
 // wave15 GU begin
@@ -576,6 +595,8 @@ impl Xhci {
                     let x = XferDone { slot, dci, trb: param, code, residual: status & 0xFF_FFFF };
                     if dci == 1 {
                         self.xfer_done = Some(x);
+                    } else if self.is_usbdev_ep(slot, dci) {
+                        self.usbdev_xfer(slot, dci, param, code, status & 0xFF_FFFF); // wave16 GN
                     } else if self.is_bulk(slot, dci) {
                         // Kept short: a disk waits for one transfer at a time
                         if self.bulk_done.len() >= 64 {
@@ -719,24 +740,39 @@ impl Xhci {
                 return Some(&m.ring_out);
             }
         }
+        if let Some(r) = self.usbdev_ring(di, dci) {
+            return Some(r); // wave16 GN
+        }
         d.hids.iter().find(|h| h.dci == dci).map(|h| &h.ring)
     }
 
     /// Stops an endpoint with a transfer still pending (one that timed out), so its
     /// dequeue pointer can be moved.
     fn stop_endpoint(&mut self, di: usize, dci: u32) {
-        let slot = self.devices[di].slot;
-        let _ = self.command_code(0, TRB_STOP_EP << 10 | dci << 16 | slot << 24, 1000);
+        self.stop_endpoint_ms(di, dci, 1000);
     }
+
+    // wave16 GN begin: the same with a deadline of `ms` (the device protocol's recovery runs
+    // inside a client's poll and keeps them short)
+    pub(crate) fn stop_endpoint_ms(&mut self, di: usize, dci: u32, ms: u64) {
+        let slot = self.devices[di].slot;
+        let _ = self.command_code(0, TRB_STOP_EP << 10 | dci << 16 | slot << 24, ms);
+    }
+    // wave16 GN end
 
     /// Brings a halted (or stopped) endpoint back: Reset Endpoint, then its dequeue
     /// pointer moved past whatever was left on the ring. Returns whether the endpoint was
     /// halted (Reset Endpoint succeeded).
     fn recover_endpoint(&mut self, di: usize, dci: u32) -> bool {
+        self.recover_endpoint_ms(di, dci, 1000) // wave16 GN
+    }
+
+    /// wave16 GN: [`Xhci::recover_endpoint`] with a deadline of `ms` per command.
+    pub(crate) fn recover_endpoint_ms(&mut self, di: usize, dci: u32, ms: u64) -> bool {
         let slot = self.devices[di].slot;
-        let halted = matches!(self.command_code(0, TRB_RESET_EP << 10 | dci << 16 | slot << 24, 1000), Ok((CC_SUCCESS, _)));
+        let halted = matches!(self.command_code(0, TRB_RESET_EP << 10 | dci << 16 | slot << 24, ms), Ok((CC_SUCCESS, _)));
         let Some(deq) = self.ring_of(di, dci).map(|r| r.dequeue_pointer()) else { return halted };
-        let _ = self.command_code(deq, TRB_SET_TR_DEQUEUE << 10 | dci << 16 | slot << 24, 1000);
+        let _ = self.command_code(deq, TRB_SET_TR_DEQUEUE << 10 | dci << 16 | slot << 24, ms);
         halted
     }
 
@@ -1011,11 +1047,24 @@ impl Xhci {
             msd: None,
             vendor: 0,
             product: 0,
+            // wave16 GN begin
+            handle: 0,
+            internal: false,
+            cur_config: 0,
+            num_configs: 0,
+            dclass: [0; 3],
+            bcd: 0,
+            claims: Vec::new(),
+            // wave16 GN end
         });
         let di = self.devices.len() - 1;
         if let Err(e) = self.setup_device(di) {
             self.detach(di);
             return Err(e);
+        }
+        // wave16 GN: other drivers learn of it (the device may have left during setup)
+        if let Some(di) = self.dev_of_slot(slot) {
+            self.usbdev_added(di);
         }
         Ok(())
     }
@@ -1059,7 +1108,7 @@ impl Xhci {
         if let Some(s) = d.msd.as_ref() {
             m = m.max(s.dci_in).max(s.dci_out);
         }
-        m
+        m.max(self.usbdev_max_dci(di)) // wave16 GN
     }
 
     /// Reads a string descriptor (English) as ASCII into `out`; returns its length.
@@ -1119,6 +1168,11 @@ impl Xhci {
         let (vendor, product) = (u16::from_le_bytes([dd[8], dd[9]]), u16::from_le_bytes([dd[10], dd[11]]));
         self.devices[di].vendor = vendor;
         self.devices[di].product = product;
+        // wave16 GN begin
+        self.devices[di].dclass = [dd[4], dd[5], dd[6]];
+        self.devices[di].bcd = u16::from_le_bytes([dd[12], dd[13]]);
+        self.devices[di].num_configs = dd[17];
+        // wave16 GN end
         let class = dd[4];
         // The first configuration
         self.control(di, 0x80, 6, 0x0200, 0, 9)?;
@@ -1147,16 +1201,27 @@ impl Xhci {
             }
         );
         let config_value = conf.get(5).copied().unwrap_or(1);
+        // wave16 GN: a hub, a disk or HID devices are driven here; the rest is offered to
+        // other drivers (`usbdev.rs`)
+        self.devices[di].internal = class == 9 || msd.is_some() || !found.is_empty();
         if class == 9 {
             return self.setup_hub(di, &dd, &conf, config_value);
         }
+        // wave16 GN begin: a Wi-Fi stick in its "CD-ROM" mode: ejected, it comes back as the
+        // network adapter
+        if msd.is_some() && udesc::modeswitch(vendor, product) {
+            if let Some(m) = msd {
+                return self.eject_cdrom(di, m, config_value);
+            }
+        }
+        // wave16 GN end
         if let Some(m) = msd {
             return self.setup_storage(di, &dd, m, config_value);
         }
         if found.is_empty() {
             // wave11 GH: say so (the log then names the device, e.g. a Wi-Fi adapter Hydra
-            // has no driver for yet)
-            println!("[usb-driver] {}: device {:04x}:{:04x}: no Hydra driver for it; ignored", self.loc(di), vendor, product);
+            // has no driver for yet); wave16 GN: other drivers may claim it
+            println!("[usb-driver] {}: device {:04x}:{:04x}: no Hydra driver for it; offered to other drivers", self.loc(di), vendor, product);
             return Ok(());
         }
         self.control(di, 0x00, 9, config_value as u16, 0, 0)?;
@@ -1399,6 +1464,7 @@ impl Xhci {
 
     /// Forgets device `di` and frees its slot.
     fn detach(&mut self, di: usize) {
+        self.usbdev_removed(di); // wave16 GN
         let d = self.devices.remove(di);
         if d.msd.is_some() {
             self.disk_generation = self.disk_generation.wrapping_add(1);
@@ -1410,7 +1476,10 @@ impl Xhci {
         }
         self.bulk_done.retain(|x| x.slot != d.slot);
         self.hub_changes.retain(|&s| s != d.slot);
-        let _ = self.command(0, TRB_DISABLE_SLOT << 10 | d.slot << 24, 1000);
+        // wave16 GN: the claims' memory is reused only once the slot is disabled (the
+        // controller no longer touches it); a command that never finished leaves it unused
+        let disabled = matches!(self.command_code(0, TRB_DISABLE_SLOT << 10 | d.slot << 24, 1000), Ok((CC_SUCCESS, _)));
+        self.usbdev_detached(d.claims, disabled);
         self.mem.w64(MEM_DCBAA + d.slot as usize * 8, 0);
         // Its DMA memory stays allocated (there is no call to free it); a few pages
         // per unplug
@@ -1584,6 +1653,8 @@ fn main(args: &[&str]) {
         lost: Vec::new(),
         lost_at_start: 0,
         // wave15 GU end
+        // wave16 GN: the epoch tells clients a restarted driver's handles apart
+        udev: usbdev::UsbDevState::new(unsafe { core::arch::x86_64::_rdtsc() } | 1),
     };
     println!(
         "[usb-driver] xHCI {}.{:02x} at {:#x}: {} ports, {} slots, {}-byte contexts, {}",
@@ -1627,6 +1698,12 @@ fn main(args: &[&str]) {
             None
         }
     };
+    // wave16 GN: the USB device protocol (other drivers' devices), before the input
+    // endpoint too (the supervisor starts usbnet-driver once that is registered)
+    match sys::svc_register(ENDPOINT_USB_DEV) {
+        Ok(w) => hc.udev.window = w as *mut u8,
+        Err(e) => println!("[usb-driver] cannot register on endpoint {:#x}: error {}; no USB device protocol", ENDPOINT_USB_DEV, e),
+    }
     let mut server = match Server::register(ENDPOINT_INPUT_DEV) {
         Ok(s) => s,
         Err(e) => {
@@ -1663,6 +1740,10 @@ fn main(args: &[&str]) {
                 let _ = sys::irq_ack(irq);
             }
             return reply;
+        }
+        // wave16 GN: the USB device protocol
+        if (0xB101..=0xB1FE).contains(&label) {
+            return hc.usbdev_request(&msg);
         }
         Message::new(MSG_INPUT_REPLY as u64, [(-38i64) as u64, 0, 0, 0])
     })

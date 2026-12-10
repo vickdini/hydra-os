@@ -1,0 +1,8 @@
+[package]
+name = "usbnet-driver"
+version = "0.1.0"
+edition = "2021"
+description = "Hydra USB network class driver (CDC-ECM, CDC-NCM, RNDIS) on usb-driver's device protocol"
+
+[dependencies]
+hydra-rt = { workspace = true }

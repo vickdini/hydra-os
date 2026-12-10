@@ -411,7 +411,8 @@ pub const MSG_NETS_LIST: u32 = 0x9030;
 /// Bytes per record of [`MSG_NETS_LIST`].
 pub const NETS_LIST_RECORD: usize = 64;
 /// Run DHCP again (deferred reply, a queued call): `[0, lease address]` once it is bound,
-/// or an error.
+/// or an error. wave16 GN: `args[0]` the card's interface index (0: the first card without
+/// an address, else the default route's card).
 pub const MSG_NETS_DHCP: u32 = 0x9031;
 /// Look a name up (DNS A record) `[offset, length]` (the name in the data area) (deferred
 /// reply, a queued call) -> `[0, address]`.
@@ -614,6 +615,106 @@ pub const ENDPOINT_NVME_DISK: u32 = 0x36;
 /// window byte 64 (`nvmecmd::AdminOut`).
 pub const MSG_BLOCK_NVME: u32 = 0x2008;
 // wave15 GE end
+// wave16 GN begin: the USB device protocol (step U1 of docs/wifi-plan.md) and the USB
+// network class driver (step D1)
+/// Well-known endpoint of the USB device protocol (`MSG_USBDEV_*`, 0x37): drivers in other
+/// processes use USB devices that usb-driver has no driver of its own for (network
+/// adapters, later Wi-Fi). Served by usb-driver next to [`ENDPOINT_INPUT_DEV`] (one call
+/// slot). Only clients the supervisor allowed (`service::allow_client`) may call it; the
+/// kernel refuses the others (`-EPERM`) and writes the caller's endpoint into bits 32..63 of
+/// `args[3]` ([`USBDEV_CALLER_SHIFT`]), so usb-driver knows who owns a claim. Data travels
+/// in this endpoint's window at the offsets the requests name. Every reply is
+/// [`MSG_USBDEV_REPLY`], `args[0]` a result or a negative errno.
+pub const ENDPOINT_USB_DEV: u32 = 0x37;
+/// Where the kernel puts the calling service's endpoint in `args[3]` of a `MSG_USBDEV_*`.
+pub const USBDEV_CALLER_SHIFT: u32 = 32;
+/// The devices `[offset, capacity]` -> count (all of them; at most `capacity` records of
+/// [`USBDEV_RECORD`] bytes written): `handle u32, vendor u16, product u16, class u8, subclass
+/// u8, protocol u8, speed u8, root port u8, tier u8, configurations u8, flags u8
+/// ([`USBDEV_F_INTERNAL`], [`USBDEV_F_CLAIMED`]), route u32, configuration value u8 (0: not
+/// configured), pad[3], bcdDevice u16, pad[2], claim owner u32 (endpoint), pad to 32`.
+pub const MSG_USBDEV_LIST: u32 = 0xB101;
+/// Bytes per [`MSG_USBDEV_LIST`] record.
+pub const USBDEV_RECORD: usize = 32;
+/// [`MSG_USBDEV_LIST`] flag: usb-driver drives this device itself (hub, HID, disk): not
+/// claimable.
+pub const USBDEV_F_INTERNAL: u8 = 1;
+/// [`MSG_USBDEV_LIST`] flag: an interface of it is claimed.
+pub const USBDEV_F_CLAIMED: u8 = 2;
+/// Hot-plug events after sequence number `[after, offset, capacity]` -> `[count, last
+/// sequence, driver epoch, events lost]`; records of [`USBDEV_EVENT_RECORD`] bytes: `seq u32,
+/// kind u32 ([`USBDEV_EV_ADD`], [`USBDEV_EV_REMOVE`]), handle u32, vendor u16, product u16`.
+/// The epoch changes when usb-driver restarts (its handles and sequence numbers start anew).
+pub const MSG_USBDEV_EVENTS: u32 = 0xB102;
+/// Bytes per [`MSG_USBDEV_EVENTS`] record.
+pub const USBDEV_EVENT_RECORD: usize = 16;
+/// Event kind: a device was set up.
+pub const USBDEV_EV_ADD: u32 = 1;
+/// Event kind: a device went away (its claims went with it).
+pub const USBDEV_EV_REMOVE: u32 = 2;
+/// A descriptor of device `[handle, type << 8 | index, offset]` (`GET_DESCRIPTOR`, at most
+/// 4096 bytes: the device descriptor, a whole configuration, a string in language 0x0409)
+/// -> bytes written.
+pub const MSG_USBDEV_DESCRIPTOR: u32 = 0xB103;
+/// Claims interface `[handle, configuration value, interface | alternate << 8]`: the first
+/// claim of a device selects the configuration (`SET_CONFIGURATION`); the interface's
+/// endpoints in that alternate setting are set up on the controller (`SET_INTERFACE` when the
+/// interface has alternates). `-EBUSY`: claimed by another client, or the device is in
+/// another configuration; `-EPERM`: usb-driver drives the device itself; `-ENODEV`: no such
+/// handle (unplugged). A client claiming its own interface again starts it afresh.
+pub const MSG_USBDEV_CLAIM: u32 = 0xB104;
+/// Releases interface `[handle, interface]` (or every claim of the caller with `handle` 0).
+pub const MSG_USBDEV_RELEASE: u32 = 0xB105;
+/// A control transfer on device `[handle, setup packet (8 bytes, little-endian u64), data
+/// offset]` -> bytes moved (IN data written at the offset, OUT data read from it; at most
+/// 4096). Only on a device with a claimed interface; `SET_ADDRESS`, `SET_CONFIGURATION` and
+/// requests to another client's interface or endpoint are refused (`-EPERM`).
+pub const MSG_USBDEV_CONTROL: u32 = 0xB106;
+/// Bulk OUT transfers `[handle, endpoint address, count]`: the window holds `count` entries
+/// at 0, each `u32 length` then the bytes, the next entry at the next multiple of 4; at most
+/// [`USBDEV_OUT_MAX`] bytes each. -> transfers accepted (queued on the controller; fewer
+/// than `count` when its queue is full: send the rest later). Completions are counted in
+/// [`MSG_USBDEV_POLL`].
+pub const MSG_USBDEV_BULK_OUT: u32 = 0xB107;
+/// Largest bulk OUT transfer.
+pub const USBDEV_OUT_MAX: usize = 16384;
+/// Starts a queue of IN transfers on a bulk or interrupt IN endpoint `[handle, endpoint
+/// address, size | depth << 32]`: `depth` (at most 16) transfers of `size` bytes (at most
+/// [`USBDEV_IN_MAX`]) are kept queued; finished ones come out through [`MSG_USBDEV_POLL`] and
+/// are queued again.
+pub const MSG_USBDEV_IN_START: u32 = 0xB108;
+/// Largest IN transfer of an IN queue.
+pub const USBDEV_IN_MAX: usize = 32768;
+/// Finished IN transfers of the caller's claims `[offset, capacity]` -> `[records, bytes,
+/// event sequence, OUT transfers finished since the last poll]`: records at the offset,
+/// each `handle u32, endpoint u8, status u8 (0 done, 1 error, 2 stall), pad u16, length u32`
+/// then the bytes, the next at the next multiple of 4. Also runs usb-driver's housekeeping
+/// (plugged and unplugged devices). `args[3]` of the reply's low half also counts OUT
+/// transfers that failed (bits 32..63).
+pub const MSG_USBDEV_POLL: u32 = 0xB109;
+/// The protocol's reply.
+pub const MSG_USBDEV_REPLY: u32 = 0xB1FF;
+
+/// Well-known endpoint of the USB network class driver (`usbnet-driver`, 0x38): CDC-ECM,
+/// CDC-NCM and RNDIS adapters (USB Ethernet, phone tethering) as net-server's `usb0`. It
+/// speaks the network driver protocol of [`ENDPOINT_NET_DEV`] (`MSG_NET_GET_MAC`,
+/// `MSG_NET_GET_STATUS`, `MSG_NET_RECEIVE`, `MSG_NET_TRANSMIT_BATCH`) with frames in its
+/// window. `MSG_NET_GET_STATUS` `args[2]` (and `MSG_NET_RECEIVE`'s reply `args[2]`) is its
+/// status word: bit 0 an adapter is there, bits 8..15 its protocol (1 ECM, 2 NCM, 3 RNDIS),
+/// bits 16..31 a count of state changes (adapter, link: a batch with another word makes
+/// net-server ask for the status), bits 32..63 the adapter's generation (another adapter, or
+/// the same after usb-driver restarted; the same after a restart of usbnet-driver). It rings its doorbell
+/// (`SYS_SVC_SIGNAL`) when frames arrived or the adapter came, went or changed its link;
+/// the kernel hook passes that on to net-server as [`NOTIFY_NIC2`].
+pub const ENDPOINT_USB_NET: u32 = 0x38;
+/// Notification bit for net-server: the USB network driver has frames or news for it.
+pub const NOTIFY_NIC2: u64 = 32;
+/// net-server's doorbell bit (`SYS_SVC_SIGNAL` argument): its interfaces changed (a card came
+/// or went, a link, an address); the kernel hook tells lx-net (routing netlink notifications).
+pub const NETS_SIGNAL_IFACE: u64 = 2;
+/// net-server's interface index of the USB network card (`usb0`; `eth0` is 2).
+pub const NETS_USB0_INDEX: u32 = 3;
+// wave16 GN end
 
 /// Well-known endpoint of the sound driver (Intel High Definition Audio) (0x26 = 38).
 pub const ENDPOINT_SOUND_DEV: u32 = 0x26;

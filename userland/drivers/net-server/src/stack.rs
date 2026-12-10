@@ -328,7 +328,9 @@ fn local_ip() -> [u8; 4] {
 ///
 /// `true` if interface is initialized and configured with an IP, `false` otherwise.
 pub fn is_up() -> bool {
-    nic::is_present() && local_ip() != [0, 0, 0, 0]
+    (nic::is_present(nic::ETH0) && local_ip() != [0, 0, 0, 0])
+        // wave16 GN: or another card (namespace 0)
+        || (crate::netns::cur() == 0 && (1..nic::CARDS).any(|c| nic::is_present(c) && crate::iface::iface(c).lock().ip() != [0; 4]))
 }
 
 // wave13 GFX begin: one stack per network namespace (`netns.rs` swaps them in)
@@ -415,8 +417,10 @@ fn send_ip(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8]) {
     if crate::netns::link_send(src, dst, proto, payload) || crate::netns::cur() != 0 {
         return;
     }
-    let mut iface = GLOBAL_INTERFACE.lock();
-    let _ = iface.send_ipv4(dst, proto, payload);
+    // wave16 GN: through the card the route picks
+    // (a source address of one card keeps the packet on that card: `route::route_from`)
+    let c = crate::iface::route_from(src, dst);
+    let _ = crate::iface::iface(c).lock().send_ipv4(dst, proto, payload);
 }
 
 /// Loopback traffic `[bytes, packets]` for `/proc/net/dev` (sent and received alike; the
@@ -460,8 +464,9 @@ pub fn is_v6(ip: [u8; 4]) -> bool {
 pub fn is_local(ip: [u8; 4]) -> bool {
     ip[0] == 127
         || ip == V6_LOOPBACK
-        || (ip == V6_LINKLOCAL && nic::is_present() && crate::netns::cur() == 0)
+        || (ip == V6_LINKLOCAL && nic::any_present() && crate::netns::cur() == 0)
         || (ip != [0, 0, 0, 0] && ip == GLOBAL_INTERFACE.lock().ip())
+        || (ip != [0, 0, 0, 0] && crate::netns::cur() == 0 && ip == crate::iface::USB_IFACE.lock().ip()) // wave16 GN
         || crate::netns::is_link_addr(ip) // wave13 GFX
 }
 
@@ -474,7 +479,9 @@ fn source_for(dst: [u8; 4]) -> [u8; 4] {
         [127, 0, 0, 1]
     } else {
         // wave13 GFX: the address of the virtual link it leaves by
-        crate::netns::link_source(dst).unwrap_or_else(local_ip)
+        // wave16 GN: else the address of the card the route picks
+        crate::netns::link_source(dst)
+            .unwrap_or_else(|| if crate::netns::cur() == 0 { crate::iface::iface(crate::iface::route(dst)).lock().ip() } else { local_ip() })
     }
 }
 
@@ -809,8 +816,8 @@ pub fn poll_loopback() -> bool {
 ///
 /// # Returns
 /// The number of frames taken (the driver may have more: call again while it is not 0).
-pub fn poll_nic() -> usize {
-    nic::receive_frames(|frame| handle_frame(frame))
+pub fn poll_nic(c: usize) -> usize {
+    nic::receive_frames(c, |frame| handle_frame(c, frame))
 }
 
 /// Runs the TCP retransmission timers and forgets closed connections nobody holds.
@@ -904,23 +911,24 @@ pub fn readiness() -> Vec<(u32, u64)> {
 ///
 /// # Arguments
 /// * `raw` - Raw Ethernet frame bytes received from the network device.
-fn handle_frame(raw: &[u8]) {
+fn handle_frame(c: usize, raw: &[u8]) {
     let frame = match EthernetFrame::parse(raw) {
         Some(f) => f,
         None => return,
     };
-    let my_ip = local_ip();
+    // wave16 GN: card `c`'s address
+    let my_ip = if c == nic::ETH0 { local_ip() } else { crate::iface::iface(c).lock().ip() };
     match frame.ethertype {
         EtherType::Arp => {
             if let Some(arp) = ArpPacket::parse(frame.payload) {
-                ARP_TABLE.lock().insert(arp.sender_ip, arp.sender_mac);
+                ARP_TABLE.lock().insert_on(c, arp.sender_ip, arp.sender_mac);
                 if arp.opcode == 1 && arp.target_ip == my_ip && my_ip != [0, 0, 0, 0] {
                     let mut reply = [0u8; 28];
-                    let mac = nic::mac_address();
+                    let mac = nic::mac_address(c);
                     if ArpPacket::new_reply(mac, my_ip, arp.sender_mac, arp.sender_ip).serialize(&mut reply).is_ok() {
                         let mut eth = [0u8; 64];
                         if let Ok(n) = EthernetFrame::serialize(arp.sender_mac, mac, EtherType::Arp, &reply, &mut eth) {
-                            let _ = nic::send_frame(&eth[..n]);
+                            let _ = nic::send_frame(c, &eth[..n]);
                         }
                     }
                 }
@@ -932,7 +940,7 @@ fn handle_frame(raw: &[u8]) {
                 if ip.protocol == IpProtocol::Udp {
                     if let Some(udp) = crate::net::udp::UdpPacket::parse(ip.payload) {
                         if udp.dst_port == crate::net::dhcp::DHCP_CLIENT_PORT {
-                            crate::dhcp_input(udp.payload);
+                            crate::dhcp_input(c, udp.payload);
                             return;
                         }
                     }

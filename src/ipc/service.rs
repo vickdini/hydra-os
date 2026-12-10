@@ -492,8 +492,22 @@ pub fn attach(endpoint: u32) -> Result<u64, i64> {
     map_into_current(window, WINDOW_PAGES)
 }
 
+// wave16 GN begin
+/// Whether service `caller` may call the USB device protocol: only the clients the
+/// supervisor allowed.
+pub fn usbdev_caller_allowed(clients: &[u32], caller: u32) -> bool {
+    clients.contains(&caller)
+}
+
+/// `args[3]` of a `MSG_USBDEV_*` request with the caller's endpoint in its high half (what
+/// the caller put there is overwritten: it cannot claim to be another client).
+pub fn usbdev_stamp(arg3: u64, caller: u32) -> u64 {
+    (arg3 & 0xFFFF_FFFF) | (caller as u64) << crate::ipc::protocol::USBDEV_CALLER_SHIFT
+}
+// wave16 GN end
+
 /// The services, one per system endpoint.
-static SERVICES: [Service; 21] = [
+static SERVICES: [Service; 23] = [
     Service::new(ENDPOINT_ZFS_SERVER),
     Service::new(ENDPOINT_BLOCK_DEV),
     Service::new(ENDPOINT_NET_DEV),
@@ -528,6 +542,11 @@ static SERVICES: [Service; 21] = [
     Service::new(crate::ipc::protocol::ENDPOINT_MACH_SERVER),
     // wave15 GE: the NVMe driver
     Service::new(crate::ipc::protocol::ENDPOINT_NVME_DISK),
+    // wave16 GN begin: the USB device protocol (served by the USB driver) and the USB
+    // network class driver
+    Service::with_primary(crate::ipc::protocol::ENDPOINT_USB_DEV, crate::ipc::protocol::ENDPOINT_INPUT_DEV),
+    Service::new(crate::ipc::protocol::ENDPOINT_USB_NET),
+    // wave16 GN end
 ];
 
 /// The service whose server takes `svc`'s requests (itself, or its primary).
@@ -1064,6 +1083,8 @@ pub fn call_once_mode(endpoint: u32, request: Message, timeout_ticks: u64, mode:
 
 /// One call: queues the request, waits as `mode` says, takes the reply.
 fn call_once_with(endpoint: u32, request: Message, timeout_ticks: u64, mode: CallMode, grant: Option<&GrantSpec>) -> Result<Message, i64> {
+    #[allow(unused_mut)]
+    let mut request = request;
     let svc = service(endpoint).ok_or(ENODEV)?;
     let server = svc.server.load(Ordering::Acquire);
     if server == 0 || !crate::task::is_active() {
@@ -1075,6 +1096,16 @@ fn call_once_with(endpoint: u32, request: Message, timeout_ticks: u64, mode: Cal
         (s.current_task_id().0, idx, s.current_task_mut(|t| t.service).flatten())
     };
     let owner = slot_owner(svc);
+    // wave16 GN begin: the USB device protocol takes only the clients the supervisor allowed,
+    // and learns which one calls (claims are per client)
+    // (a caller that is no service, a kernel task, has no endpoint to own claims: refused)
+    if endpoint == crate::ipc::protocol::ENDPOINT_USB_DEV {
+        match my_service {
+            Some(caller) if usbdev_caller_allowed(&svc.clients.lock(), caller) => request.args[3] = usbdev_stamp(request.args[3], caller),
+            _ => return Err(EPERM),
+        }
+    }
+    // wave16 GN end
     // A server calling its own service would wait for itself
     if me == server || my_service.is_some_and(|s| s == owner.endpoint) {
         return Err(EDEADLK);

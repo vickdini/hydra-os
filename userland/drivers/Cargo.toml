@@ -23,6 +23,8 @@ members = ["hydra-rt", "ata-driver", "ahci-driver", "e1000-driver", "net-server"
     "mach-server",
     # wave15 GE: the NVMe driver
     "nvme-driver",
+    # wave16 GN: the USB network class driver
+    "usbnet-driver",
     ]
 
 [workspace.dependencies]

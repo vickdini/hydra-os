@@ -1,0 +1,13 @@
+[package]
+name = "hydra_hosttests_w15_w"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group W's host unit tests (wave 15): the proof step's pure pieces in usb-driver (ecm.rs: finding a CDC Ethernet function, the MAC string, the DHCP DISCOVER and OFFER)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false

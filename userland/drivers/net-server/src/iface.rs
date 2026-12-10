@@ -26,6 +26,8 @@ pub struct Interface {
     gateway: [u8; 4],
     /// Configured recursive DNS server IPv4 address.
     dns_server: [u8; 4],
+    /// wave16 GN: the card it is (`nic::ETH0`, `nic::USB0`).
+    card: usize,
 }
 
 impl Interface {
@@ -40,7 +42,25 @@ impl Interface {
             subnet_mask: [255, 255, 255, 0],
             gateway: [0, 0, 0, 0],
             dns_server: [0, 0, 0, 0],
+            card: nic::ETH0,
         }
+    }
+
+    /// wave16 GN: a new interface of card `c`.
+    pub const fn of_card(c: usize) -> Self {
+        let mut i = Self::new();
+        i.card = c;
+        i
+    }
+
+    /// wave16 GN: forgets the address, gateway and DNS server (the adapter went).
+    pub fn clear(&mut self) {
+        *self = Self::of_card(self.card);
+    }
+
+    /// wave16 GN: what routing needs of it.
+    pub fn view(&self) -> crate::route::CardView {
+        crate::route::CardView { present: nic::is_present(self.card), link: nic::link(self.card), ip: self.ip, mask: self.subnet_mask, gateway: self.gateway }
     }
 
     /// Returns the currently assigned 4-byte IPv4 address of this interface.
@@ -157,12 +177,12 @@ impl Interface {
         };
 
         // 1. Check ARP cache table
-        if let Some(mac) = ARP_TABLE.lock().lookup(next_hop_ip) {
+        if let Some(mac) = ARP_TABLE.lock().lookup_on(self.card, next_hop_ip) {
             return Ok(mac);
         }
 
         // 2. Broadcast ARP Request (frames queued before it go out first)
-        nic::flush();
+        nic::flush(self.card);
         let mut arp_buf = [0u8; 28];
         let arp_req = ArpPacket::new_request(self.mac, self.ip, next_hop_ip);
         arp_req.serialize(&mut arp_buf)?;
@@ -176,19 +196,19 @@ impl Interface {
             &mut eth_buf,
         )?;
 
-        nic::send_frame(&eth_buf[..eth_len])?;
-        nic::flush();
+        nic::send_frame(self.card, &eth_buf[..eth_len])?;
+        nic::flush(self.card);
 
         // 3. Poll for incoming ARP Reply (frames that arrive meanwhile and are not the reply
         // are dropped, as in the kernel's stack: their senders retransmit)
         let mut rx_frame = [0u8; 1518];
         for _ in 0..1500 {
-            if let Some(len) = nic::receive_one(&mut rx_frame) {
+            if let Some(len) = nic::receive_one(self.card, &mut rx_frame) {
                 if let Some(frame) = EthernetFrame::parse(&rx_frame[..len]) {
                     if frame.ethertype == EtherType::Arp {
                         if let Some(arp) = ArpPacket::parse(frame.payload) {
                             if arp.opcode == 2 && arp.sender_ip == next_hop_ip {
-                                ARP_TABLE.lock().insert(arp.sender_ip, arp.sender_mac);
+                                ARP_TABLE.lock().insert_on(self.card, arp.sender_ip, arp.sender_mac);
                                 return Ok(arp.sender_mac);
                             }
                         }
@@ -236,10 +256,44 @@ impl Interface {
             &mut eth_buf,
         )?;
 
-        nic::send_frame(&eth_buf[..eth_len])
+        nic::send_frame(self.card, &eth_buf[..eth_len])
     }
 }
 
 /// Global spinlock-protected network interface singleton.
 pub static GLOBAL_INTERFACE: Mutex<Interface> = Mutex::new(Interface::new());
 
+
+// wave16 GN begin: the other cards' interfaces (namespace 0 only)
+/// `usb0`'s interface (`GLOBAL_INTERFACE` is `eth0`'s in namespace 0).
+pub static USB_IFACE: Mutex<Interface> = Mutex::new(Interface::of_card(nic::USB0));
+
+/// Card `c`'s interface (namespace 0; `GLOBAL_INTERFACE` is the current namespace's).
+pub fn iface(c: usize) -> &'static Mutex<Interface> {
+    if c == nic::USB0 {
+        &USB_IFACE
+    } else {
+        &GLOBAL_INTERFACE
+    }
+}
+
+/// Every card's routing view, in priority order.
+pub fn views() -> [crate::route::CardView; nic::CARDS] {
+    core::array::from_fn(|c| iface(c).lock().view())
+}
+
+/// The card a packet to `dst` leaves by (namespace 0): `eth0` when no card has an address.
+pub fn route(dst: [u8; 4]) -> usize {
+    crate::route::route(&views(), dst).unwrap_or(nic::ETH0)
+}
+
+/// The card a packet from `src` to `dst` leaves by (namespace 0; see `route::route_from`).
+pub fn route_from(src: [u8; 4], dst: [u8; 4]) -> usize {
+    crate::route::route_from(&views(), src, dst).unwrap_or(nic::ETH0)
+}
+
+/// The card the default route goes through, if any card has an address.
+pub fn default_card() -> Option<usize> {
+    crate::route::default_card(&views())
+}
+// wave16 GN end

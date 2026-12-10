@@ -215,7 +215,9 @@ pub fn on_signal(arg: u64) {
     // linux-server, net-server's other client (wave 5), takes the ring itself: it is told
     // (wave8 GX2 begin: the network service's process, lx-net or linux-server with
     // `lx.net=linux`; wave8 GX2 end)
-    if crate::lx::svc::online(LXS_NET) && crate::lx::family_moved(2) && (arg == service::SIGNAL_GONE || crate::lx::relay_wanted()) {
+    // wave16 GN: also when the interfaces changed (lx-net sends routing netlink notices)
+    let iface = arg != service::SIGNAL_GONE && arg & NETS_SIGNAL_IFACE != 0;
+    if crate::lx::svc::online(LXS_NET) && crate::lx::family_moved(2) && (arg == service::SIGNAL_GONE || iface || crate::lx::relay_wanted()) {
         service::notify(crate::lx::svc::endpoint_of(LXS_NET), if arg == service::SIGNAL_GONE { NOTIFY_LX_NET_GONE } else { NOTIFY_LX_NET });
     }
     if arg == service::SIGNAL_GONE {
@@ -245,6 +247,14 @@ pub fn on_signal(arg: u64) {
         q.wake_all();
     }
 }
+
+// wave16 GN begin
+/// The USB network driver's doorbell hook: frames arrived or its adapter changed (or the
+/// driver went away): net-server is told ([`NOTIFY_NIC2`]) and asks it.
+pub fn on_usbnet_signal(_arg: u64) {
+    service::notify(ENDPOINT_NET_SERVER, NOTIFY_NIC2);
+}
+// wave16 GN end
 
 /// Wakes every socket's waiters.
 fn wake_all() {
@@ -386,9 +396,10 @@ pub fn counters() -> [((u64, u64), (u64, u64)); 2] {
     [((i.lo[0], i.lo[1]), (i.lo[0], i.lo[1])), ((i.eth[1], i.eth[0]), (i.eth[3], i.eth[2]))]
 }
 
-/// The ARP cache: `(address, MAC)`.
-pub fn arp_entries() -> Vec<([u8; 4], [u8; 6])> {
-    list(3).into_iter().map(|r| (ip_of(r[0]), { let m = r[1].to_le_bytes(); [m[0], m[1], m[2], m[3], m[4], m[5]] })).collect()
+/// The ARP cache: `(address, MAC, device)` (wave16 GN: the device each was learnt on).
+pub fn arp_entries_dev() -> Vec<([u8; 4], [u8; 6], &'static str)> {
+    let dev = |i: u64| if i == crate::ipc::protocol::NETS_USB0_INDEX as u64 { "usb0" } else { "eth0" };
+    list(3).into_iter().map(|r| (ip_of(r[0]), { let m = r[1].to_le_bytes(); [m[0], m[1], m[2], m[3], m[4], m[5]] }, dev(r[2]))).collect()
 }
 
 /// Table `kind` of `MSG_NETS_LIST`, as records of words.
