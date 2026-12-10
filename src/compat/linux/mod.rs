@@ -125,6 +125,10 @@ pub mod vfs;
 pub mod xfer;
 /// wave13 G13C: per-process I/O counters (`/proc/<pid>/io`)
 pub mod ioacct;
+// wave16 GI begin: 32-bit (i386) programs
+#[cfg(target_os = "uefi")]
+pub mod ia32;
+// wave16 GI end
 /// wave13 G13C: udev's name encoding for the device records
 pub mod udev_names;
 // A host test build (not the UEFI target) supplies these modules itself: the real files it
@@ -2005,8 +2009,14 @@ fn dispatch_process_calls(frame: &mut SyscallFrame, num: u64, a: [u64; 6]) -> Op
             proc::sys_wait4(pid, a[1], a[2], a[3])
         }
         247 => proc::sys_waitid(a[0], a[1], a[2], a[3]),
-        59 => execve::sys_execve(frame, fpu, -100, a[0], a[1], a[2], 0),
-        322 => execve::sys_execve(frame, fpu, a[0] as i32 as i64, a[1], a[2], a[3], a[4]),
+        59 => {
+            let r = execve::sys_execve(frame, fpu, -100, a[0], a[1], a[2], 0);
+            exec_done(frame, fpu, r)
+        }
+        322 => {
+            let r = execve::sys_execve(frame, fpu, a[0] as i32 as i64, a[1], a[2], a[3], a[4]);
+            exec_done(frame, fpu, r)
+        }
         56 | 57 | 58 => {
             let args = match num {
                 56 => [a[0], a[1], a[2], a[3], a[4]],
@@ -2036,6 +2046,39 @@ fn dispatch_process_calls(frame: &mut SyscallFrame, num: u64, a: [u64; 6]) -> Op
         _ => return None,
     })
 }
+
+// wave16 GI begin
+/// After `execve` from 64-bit code (`r`: its result): a 32-bit program now in place starts
+/// in 32-bit code, which `sysretq` cannot reach, so the return is by `iretq` with the
+/// 32-bit code segment. (A 32-bit caller's `int $0x80` returns by `iretq` already.)
+fn exec_done(frame: &mut SyscallFrame, fpu: *mut crate::arch::idt::FpuState, r: i64) -> i64 {
+    #[cfg(target_os = "uefi")]
+    if r == 0 && !fpu.is_null() {
+        let (on, in_call) = crate::task::with_current_task_mut(|t| (t.ia32.on, t.ia32.in_call)).unwrap_or((false, false));
+        if on && !in_call {
+            ident_changed();
+            let regs = proc::UserRegs { rip: frame.rip & 0xFFFF_FFFF, rsp: frame.rsp & 0xFFFF_FFFF, rflags: 0x202, ..Default::default() };
+            // SAFETY: the new program's entry and stack (below 4 GiB), a clean FPU
+            unsafe { proc::return_to_user(&regs, &*fpu, crate::arch::gdt::USER32_CS) }
+        }
+    }
+    let _ = (frame, fpu);
+    r
+}
+
+/// The kernel side of a 32-bit program's call (`ia32`): the 64-bit call `frame` as the
+/// program's own would run after seccomp (forwarded to its service, or answered here).
+#[cfg(target_os = "uefi")]
+pub(crate) fn dispatch_unfiltered(frame: &mut SyscallFrame) -> i64 {
+    let num = frame.rax;
+    let r = match crate::lx::forward(frame) {
+        Some(r) => r,
+        None => dispatch_checked(frame),
+    };
+    ioacct::syscall_done(num, r);
+    r
+}
+// wave16 GI end
 
 /// Makes system call `num` with `args` on behalf of the calling program, as if it had made
 /// it itself (same descriptor table, same user memory, same blocking), without seccomp.

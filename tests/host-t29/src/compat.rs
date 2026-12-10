@@ -18,6 +18,18 @@ pub mod linux_host {
     pub mod futex;
     #[path = "../../../../../src/compat/linux/ldt.rs"]
     pub mod ldt;
+    /// wave16 GI: *stub* the 32-bit program path (`src/compat/linux/ia32`, kernel only): no
+    /// task here runs a 32-bit program.
+    pub mod ia32 {
+        pub fn is_current() -> bool {
+            false
+        }
+        pub mod signal {
+            pub fn build(_regs: &mut crate::compat::linux::proc::UserRegs, _fpu: &crate::arch::idt::FpuState, _sig: u32, _act: &crate::compat::linux::proc::SigAction, _old_mask: u64) -> bool {
+                false
+            }
+        }
+    }
     #[path = "../../../../../src/compat/linux/limits.rs"]
     pub mod limits;
     #[path = "../../../../../src/compat/linux/mm.rs"]

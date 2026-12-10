@@ -27,6 +27,9 @@
 pub mod elf;
 /// Demand-paged Linux `execve` process image builder.
 pub mod exec;
+// wave16 GI begin: 32-bit (i386) programs
+pub mod elf32;
+// wave16 GI end
 // wave15 GM begin: the Mach-O loader (macOS programs)
 pub mod macho_exec;
 // wave15 GM end
@@ -611,6 +614,11 @@ pub fn close_retired() {
     let tables = SCHEDULER.lock().take_pending_close();
     for mut fds in tables {
         fds.close_all();
+    }
+    // wave16 GI: the i386 scratch areas of exited threads
+    let areas = SCHEDULER.lock().take_pending_scratch();
+    for (mm, a) in areas {
+        mm.lock().unmap(a, a + tcb::IA32_SCRATCH_SIZE);
     }
 }
 

@@ -59,6 +59,13 @@ pub mod memory;
 pub mod compat {
     pub mod linux {
         pub use crate::stubs::linux::*;
+        /// wave16 GI: *stub* the 32-bit program path (kernel only): no task here runs one.
+        pub mod ia32 {
+            pub fn is_current() -> bool {
+                false
+            }
+            pub fn int80(_ctx: &mut crate::arch::idt::ExceptionContext, _fpu: *mut crate::arch::idt::FpuState) {}
+        }
     }
 }
 

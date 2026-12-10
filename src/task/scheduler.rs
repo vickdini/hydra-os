@@ -285,6 +285,8 @@ pub struct Scheduler {
     /// Descriptor tables of exited tasks, to close without the scheduler lock (closing a
     /// socket or a file talks to a driver process, which needs the scheduler).
     pending_close: Vec<crate::fs::FdTable>,
+    // wave16 GI: i386 scratch areas of exited threads, unmapped without the scheduler lock
+    pending_scratch: Vec<(alloc::sync::Arc<spin::Mutex<crate::memory::vm::Mm>>, u64)>,
 }
 
 /// Nesting limit of driver calls (kernel -> file server -> disk driver needs 2).
@@ -413,6 +415,7 @@ impl Scheduler {
             handoffs: [None; MAX_HANDOFFS],
             resume_first: None,
             pending_close: Vec::new(),
+            pending_scratch: Vec::new(), // wave16 GI
         }
     }
 
@@ -424,6 +427,13 @@ impl Scheduler {
     pub fn take_pending_close(&mut self) -> Vec<crate::fs::FdTable> {
         core::mem::take(&mut self.pending_close)
     }
+
+    // wave16 GI begin
+    /// Takes the i386 scratch areas of exited threads, for [`crate::task::close_retired`].
+    pub fn take_pending_scratch(&mut self) -> Vec<(alloc::sync::Arc<spin::Mutex<crate::memory::vm::Mm>>, u64)> {
+        core::mem::take(&mut self.pending_scratch)
+    }
+    // wave16 GI end
 
     /// Takes the current task's descriptor table if no other thread shares it (it is
     /// about to exit and closes it itself, before it is retired).
@@ -777,6 +787,7 @@ impl Scheduler {
             syscall_nr: u64::MAX,
             syscall_args: [0; 2],
             pers_call: None,
+            ia32: Default::default(), // wave16 GI
             syscall_fpu: 0,
             event_wait: false,
             woken: false,
@@ -891,6 +902,7 @@ impl Scheduler {
             syscall_nr: u64::MAX,
             syscall_args: [0; 2],
             pers_call: None,
+            ia32: Default::default(), // wave16 GI
             syscall_fpu: 0,
             event_wait: false,
             woken: false,
@@ -991,6 +1003,7 @@ impl Scheduler {
             syscall_nr: u64::MAX,
             syscall_args: [0; 2],
             pers_call: None,
+            ia32: Default::default(), // wave16 GI
             syscall_fpu: 0,
             event_wait: false,
             woken: false,
@@ -1094,6 +1107,7 @@ impl Scheduler {
             syscall_nr: u64::MAX,
             syscall_args: [0; 2],
             pers_call: None,
+            ia32: Default::default(), // wave16 GI
             syscall_fpu: 0,
             event_wait: false,
             woken: false,
@@ -1218,6 +1232,7 @@ impl Scheduler {
             syscall_nr: u64::MAX,
             syscall_args: [0; 2],
             pers_call: None,
+            ia32: Default::default(), // wave16 GI
             syscall_fpu: 0,
             event_wait: false,
             woken: false,
@@ -1375,6 +1390,31 @@ impl Scheduler {
             }
         }
         // wave15 GN end
+        // wave16 GI begin: a 32-bit program's child resumes in 32-bit code after its
+        // `int $0x80` with the registers the program had there (the frame holds the 64-bit
+        // call's widened arguments), and a CLONE_SETTLS descriptor in its TLS entries
+        let parent_ia32 = self.tasks[curr_idx].ia32;
+        let child_ia32 = crate::task::tcb::Ia32State {
+            on: parent_ia32.on,
+            // (fork copies the scratch area with the address space; a thread maps its own)
+            scratch: if flags & CLONE_VM != 0 { 0 } else { parent_ia32.scratch },
+            ..Default::default()
+        };
+        if parent_ia32.on {
+            regs.cs = crate::arch::gdt::USER32_CS as u64;
+            regs.ss = crate::arch::gdt::USER_DS as u64;
+            [regs.rbx, regs.rcx, regs.rdx, regs.rsi, regs.rdi, regs.rbp] = parent_ia32.regs;
+            regs.rip &= 0xFFFF_FFFF;
+            regs.rsp &= 0xFFFF_FFFF;
+            [regs.r8, regs.r9, regs.r10, regs.r11, regs.r12, regs.r13, regs.r14, regs.r15] = [0; 8];
+            if let Some((idx, desc)) = parent_ia32.clone_tls {
+                let i = idx as usize;
+                if (crate::arch::gdt::TLS_ENTRY_MIN..crate::arch::gdt::TLS_ENTRY_MIN + crate::arch::gdt::TLS_ENTRIES).contains(&i) {
+                    child_segs.tls[i - crate::arch::gdt::TLS_ENTRY_MIN] = desc;
+                }
+            }
+        }
+        // wave16 GI end
         let child_ldt = self.tasks[curr_idx].ldt.as_ref().and_then(|h| {
             if flags & CLONE_VM != 0 {
                 Some(h.clone())
@@ -1454,6 +1494,7 @@ impl Scheduler {
             syscall_nr: u64::MAX,
             syscall_args: [0; 2],
             pers_call: None,
+            ia32: child_ia32, // wave16 GI
             syscall_fpu: 0,
             event_wait: false,
             woken: false,
@@ -2692,6 +2733,7 @@ impl Scheduler {
             if self.cur[crate::arch::percpu::cpu()] == idx {
                 self.tasks[idx].state = TaskState::Dead;
                 self.tasks[idx].timeslice_remaining = 0;
+                self.queue_scratch(idx); // wave16 GI
             }
             return;
         }
@@ -2748,6 +2790,14 @@ impl Scheduler {
             }
         }
 
+        // wave16 GI: a 32-bit thread's scratch area goes with it (a vfork child that exits
+        // after a failed exec, a killed thread), unmapped after the scheduler lock is released.
+        // Still running on another CPU (in the middle of a call that may use it), it keeps
+        // the area until it leaves the kernel ([`Self::bury_current`]); `retired` stops it
+        // from mapping another meanwhile (`compat::linux::ia32::scratch_base`).
+        if !elsewhere {
+            self.queue_scratch(idx);
+        }
         // The last thread using the descriptor table has its descriptors closed, after the
         // scheduler lock is released (see `task::close_retired`)
         let fds = core::mem::replace(&mut self.tasks[idx].fds, crate::fs::FdTable::empty().into_shared());
@@ -2772,9 +2822,22 @@ impl Scheduler {
             if t.retired {
                 t.state = TaskState::Dead;
                 t.timeslice_remaining = 0;
+                self.queue_scratch(self.cur[cpu]); // wave16 GI
             }
         }
     }
+
+    // wave16 GI begin
+    /// Queues task `idx`'s i386 scratch area for unmapping ([`crate::task::close_retired`]).
+    fn queue_scratch(&mut self, idx: usize) {
+        let scratch = core::mem::take(&mut self.tasks[idx].ia32.scratch);
+        if scratch != 0 {
+            if let Some(mm) = self.tasks[idx].mm.clone() {
+                self.pending_scratch.push((mm, scratch));
+            }
+        }
+    }
+    // wave16 GI end
 
     /// Marks the currently running task as Dead and zeroes its timeslice.
     pub fn terminate_current(&mut self) {

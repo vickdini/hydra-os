@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w16_i"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group I's host unit tests (wave 16): 32-bit (i386) programs: the call table and argument widening (ia32/table.rs), the structure translations (ia32/xlat.rs), the i386 signal frames (ia32/frame.rs), the ELF32 parser and initial stack (task/elf32.rs), and seccomp's i386 data"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

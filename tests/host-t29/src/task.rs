@@ -24,6 +24,27 @@ pub mod scheduler {
 pub use crate::fake::wait;
 pub mod tcb {
     pub use crate::fake::{Caps, Task, TaskId, TaskPriority, TaskState};
+    /// wave16 GI: *mirror* of `src/task/tcb.rs`'s 32-bit program state.
+    #[derive(Clone, Copy, Default, Debug, PartialEq)]
+    pub struct Ia32State {
+        pub on: bool,
+        pub in_call: bool,
+        pub regs: [u64; 6],
+        pub clone_tls: Option<(u8, u64)>,
+        pub scratch: u64,
+    }
+}
+/// wave16 GI: the ELF32 parser (the kernel's own) and a *stub* of its loader (kernel only).
+pub mod elf32 {
+    #[path = "../../../../../src/task/elf32.rs"]
+    mod real;
+    pub use real::*;
+    use super::elf;
+    use elf::ElfError;
+    use super::exec::{ElfSource, ExecCreds, LinuxExecImage};
+    pub fn load_ia32_exec(_exe: ElfSource, _path: &str, _argv: &[&str], _envp: &[&str], _creds: ExecCreds, _read: &dyn Fn(&str) -> Option<ElfSource>) -> Result<LinuxExecImage, ElfError> {
+        Err(ElfError::UnsupportedType)
+    }
 }
 /// *mirror* of `src/task/tcb.rs`'s personalities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
