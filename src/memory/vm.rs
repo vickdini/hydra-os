@@ -743,6 +743,12 @@ impl Mm {
     }
 
     // wave16 GI begin
+    /// Whether `[addr, addr + len)` leaves a 32-bit program's window (`limit32`): such calls
+    /// fail (the kernel's scratch area above 4 GiB is not the program's to touch).
+    pub fn outside32(&self, addr: u64, len: u64) -> bool {
+        self.limit32 && addr.saturating_add(page_up(len.min(USER_SPACE_END))) > low_user_end()
+    }
+
     /// The 64-bit placement (top-down from [`MMAP_TOP`] in the main user area), whatever the
     /// address space: also the kernel's own mappings above 4 GiB in a 32-bit program's
     /// (the translation scratch area of `compat::linux::ia32`).
@@ -1338,7 +1344,7 @@ impl Mm {
                 return Ok(old);
             }
             // Grow in place when the area ends here and the space after it is free
-            if old + old_len == vma.end && is_user_range(old, new_len) && !self.overlaps(vma.end, old + new_len) {
+            if old + old_len == vma.end && is_user_range(old, new_len) && !self.overlaps(vma.end, old + new_len) && !self.outside32(old, new_len) {
                 self.vmas.get_mut(&vma.start).unwrap().end = old + new_len;
                 return Ok(old);
             }
@@ -1349,7 +1355,7 @@ impl Mm {
 
         let dest = match fixed_to {
             Some(d) => {
-                if d & (PAGE_SIZE - 1) != 0 || !is_user_range(d, new_len) {
+                if d & (PAGE_SIZE - 1) != 0 || !is_user_range(d, new_len) || self.outside32(d, new_len) {
                     return Err(-EINVAL);
                 }
                 // A destination overlapping the source is EINVAL, as Linux: unmapping it

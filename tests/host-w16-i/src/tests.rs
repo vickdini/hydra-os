@@ -297,12 +297,12 @@ fn cmsg_round_trip() {
     let second = 32; // CMSG_ALIGN(28) on x86_64
     assert_eq!(rd64(&b64, second), 16 + 12);
     assert_eq!(rd32(&b64, second + 12), 2);
-    let (back, cut) = cmsg64_to32(&b64, 1024);
-    assert!(!cut);
+    let (back, cut, drop) = cmsg64_to32(&b64, 1024);
+    assert!(!cut && drop.is_empty());
     assert_eq!(back, b32);
-    // A buffer with room for the first message only: cut
-    let (part, cut) = cmsg64_to32(&b64, 24);
-    assert!(cut);
+    // A buffer with room for the first message only: cut (no descriptors lost)
+    let (part, cut, drop) = cmsg64_to32(&b64, 24);
+    assert!(cut && drop.is_empty());
     assert_eq!(part, cmsg32(1, 1, &fds));
     // Malformed: a length past the buffer, or below the header
     let mut bad = cmsg32(1, 1, &fds);
@@ -628,6 +628,13 @@ fn frame_refusals_and_alt_stack() {
     let out = build(&i).unwrap();
     assert!(out.regs.esp < 0x1000_8000);
     assert_eq!(rd32(&out.writes[1].1, RT_UC + 12), SS_ONSTACK);
+    // An alternate stack whose top is past 4 GiB: no frame (its pointers would be cut)
+    let mut i = input(&fpu, SA_SIGINFO | SA_RESTORER | SA_ONSTACK);
+    i.alt = (0xFFFF_0000, 0x20000);
+    assert!(build(&i).is_none());
+    // ending exactly at 4 GiB is fine
+    i.alt = (0xFFFF_0000, 0x10000);
+    assert!(build(&i).is_some());
 }
 
 #[test]
@@ -650,6 +657,11 @@ fn sigcontext_round_trip_and_eflags() {
     assert_eq!(e.eflags & 0x3000, 0, "IOPL");
     assert_eq!(e.eflags & 0x2_0000, 0, "VM");
     assert_eq!(e.eflags & 0x200, 0x200, "IF stays on");
+    assert_eq!(e.eflags & 0x4000, 0, "NT");
+    assert_eq!(e.eflags & 0x20_0000, 0, "ID");
+    assert_eq!(FIX_EFLAGS, 0x50DD5, "Linux's FIX_EFLAGS");
+    // the flags user code may set come back
+    assert_eq!(e.eflags & 0x50DD5, 0x50DD5);
     assert_eq!((e.cs, e.ss), (0x23, 0x2b));
 }
 
@@ -820,4 +832,79 @@ fn elf32_stack() {
     for &(_, v) in &aux[2..5] {
         assert!(v as u64 >= st.sp && (v as u64) < top);
     }
+}
+
+// ---- wave 16 review round 1 ----
+
+#[test]
+fn cmsg_cut_rights_are_returned_for_closing() {
+    let fds = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let b32 = [cmsg32(1, 1, &fds(&[3, 4, 5])), cmsg32(1, 1, &fds(&[6, 7]))].concat();
+    let b64 = cmsg32_to64(&b32).unwrap();
+    // Room for the first message only: the second's descriptors are to be closed
+    let (v, cut, drop) = cmsg64_to32(&b64, 24);
+    assert!(cut);
+    assert_eq!(v, cmsg32(1, 1, &fds(&[3, 4, 5])));
+    assert_eq!(drop, vec![6, 7]);
+    // Room for two descriptors of the first: they stay (as Linux), the rest close
+    let (v, cut, drop) = cmsg64_to32(&b64, 20);
+    assert!(cut);
+    assert_eq!(v, cmsg32(1, 1, &fds(&[3, 4])));
+    assert_eq!(drop, vec![5, 6, 7]);
+    // No room for a header: everything closes, nothing is written
+    let (v, cut, drop) = cmsg64_to32(&b64, 8);
+    assert!(cut && v.is_empty());
+    assert_eq!(drop, vec![3, 4, 5, 6, 7]);
+    // A cut message that is not SCM_RIGHTS carries no descriptors
+    let cred = fds(&[100, 1000, 1000]);
+    let b64 = cmsg32_to64(&[cmsg32(1, 2, &cred), cmsg32(1, 1, &fds(&[9]))].concat()).unwrap();
+    let (v, cut, drop) = cmsg64_to32(&b64, 16);
+    assert!(cut);
+    assert_eq!(drop, vec![9]);
+    assert!(v.len() <= 16);
+}
+
+#[test]
+fn group_req_layouts() {
+    let mut g = vec![0u8; GROUP_REQ32_SIZE];
+    wr32(&mut g, 0, 7); // interface
+    wr16(&mut g, 4, 2); // AF_INET
+    g[8..12].copy_from_slice(&[224, 0, 0, 251]);
+    let o = group_req32_to64(&g);
+    assert_eq!(o.len(), 136);
+    assert_eq!(rd32(&o, 0), 7);
+    assert_eq!(rd32(&o, 4), 0);
+    assert_eq!(rd16(&o, 8), 2);
+    assert_eq!(&o[12..16], &[224, 0, 0, 251]);
+    let mut s = vec![0u8; GROUP_SOURCE_REQ32_SIZE];
+    wr16(&mut s, 132, 2);
+    s[136..140].copy_from_slice(&[10, 0, 0, 1]);
+    let o = group_req32_to64(&s);
+    assert_eq!(o.len(), 264);
+    assert_eq!(rd16(&o, 136), 2);
+    assert_eq!(&o[140..144], &[10, 0, 0, 1]);
+}
+
+#[test]
+fn ioctl_allowlist() {
+    // Terminals pass unchanged
+    for cmd in [0x5401u32, 0x5413, 0x541B, 0x5421, 0x8004_5430, 0x4004_5431, 0x5451, 0x545D] {
+        assert_eq!(table::ioctl64(cmd), Some(cmd), "{cmd:#x}");
+    }
+    // serial_struct holds a pointer: refused
+    for cmd in [0x541Eu32, 0x541F, 0x5458, 0x545A, 0x545B] {
+        assert_eq!(table::ioctl64(cmd), None, "{cmd:#x}");
+    }
+    // FS_IOC32_GETFLAGS/SETFLAGS map to the 64-bit numbers; other 'f' ones are refused
+    assert_eq!(table::ioctl64(0x8004_6601), Some(0x8008_6601));
+    assert_eq!(table::ioctl64(0x4004_6602), Some(0x4008_6602));
+    assert_eq!(table::ioctl64(0xC020_660B), None); // FS_IOC_FIEMAP
+    assert_eq!(table::ioctl64(0x8008_6601), None); // the 64-bit number from 32-bit code
+    // Sockets: the int ones only
+    assert_eq!(table::ioctl64(0x8903), Some(0x8903));
+    assert_eq!(table::ioctl64(0x8906), None); // SIOCGSTAMP
+    assert_eq!(table::ioctl64(0x8915), None); // SIOCGIFADDR (ifreq)
+    // Anything else (DRM, evdev, ALSA): not yet
+    assert_eq!(table::ioctl64(0xC010_6400), None);
+    assert_eq!(table::ioctl64(0x8018_4502), None);
 }

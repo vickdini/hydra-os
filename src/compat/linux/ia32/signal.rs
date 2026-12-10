@@ -52,6 +52,11 @@ pub fn build(regs: &mut UserRegs, fpu: &FpuState, sig: u32, act: &SigAction, old
     };
     let (info64, (err, trapno, cr2)) = proc::take_siginfo_ia32(sig);
     let (alt_sp, alt_size, _) = proc::alt_stack();
+    // An alternate stack set from 64-bit code above 4 GiB is no stack for 32-bit code
+    // (SA_ONSTACK)
+    if act.flags & 0x0800_0000 != 0 && alt_size != 0 && alt_sp.saturating_add(alt_size) > 0x1_0000_0000 {
+        return false;
+    }
     let xstate = crate::arch::idt::use_xsave();
     let input = FrameIn {
         regs: r,

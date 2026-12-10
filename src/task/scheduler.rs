@@ -285,6 +285,8 @@ pub struct Scheduler {
     /// Descriptor tables of exited tasks, to close without the scheduler lock (closing a
     /// socket or a file talks to a driver process, which needs the scheduler).
     pending_close: Vec<crate::fs::FdTable>,
+    // wave16 GI: i386 scratch areas of exited threads, unmapped without the scheduler lock
+    pending_scratch: Vec<(alloc::sync::Arc<spin::Mutex<crate::memory::vm::Mm>>, u64)>,
 }
 
 /// Nesting limit of driver calls (kernel -> file server -> disk driver needs 2).
@@ -413,6 +415,7 @@ impl Scheduler {
             handoffs: [None; MAX_HANDOFFS],
             resume_first: None,
             pending_close: Vec::new(),
+            pending_scratch: Vec::new(), // wave16 GI
         }
     }
 
@@ -424,6 +427,13 @@ impl Scheduler {
     pub fn take_pending_close(&mut self) -> Vec<crate::fs::FdTable> {
         core::mem::take(&mut self.pending_close)
     }
+
+    // wave16 GI begin
+    /// Takes the i386 scratch areas of exited threads, for [`crate::task::close_retired`].
+    pub fn take_pending_scratch(&mut self) -> Vec<(alloc::sync::Arc<spin::Mutex<crate::memory::vm::Mm>>, u64)> {
+        core::mem::take(&mut self.pending_scratch)
+    }
+    // wave16 GI end
 
     /// Takes the current task's descriptor table if no other thread shares it (it is
     /// about to exit and closes it itself, before it is retired).
@@ -2779,6 +2789,14 @@ impl Scheduler {
             }
         }
 
+        // wave16 GI: a 32-bit thread's scratch area goes with it (a vfork child that exits
+        // after a failed exec, a killed thread), unmapped after the scheduler lock is released
+        let scratch = core::mem::take(&mut self.tasks[idx].ia32.scratch);
+        if scratch != 0 {
+            if let Some(mm) = self.tasks[idx].mm.clone() {
+                self.pending_scratch.push((mm, scratch));
+            }
+        }
         // The last thread using the descriptor table has its descriptors closed, after the
         // scheduler lock is released (see `task::close_retired`)
         let fds = core::mem::replace(&mut self.tasks[idx].fds, crate::fs::FdTable::empty().into_shared());

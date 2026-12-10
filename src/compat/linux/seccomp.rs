@@ -377,7 +377,8 @@ fn check_with(frame: &mut SyscallFrame, after_trace: bool) -> Verdict {
 // wave16 GI begin
 /// [`check`] for a 32-bit program's `int $0x80` call: the filters see the i386 number,
 /// `AUDIT_ARCH_I386` and the 32-bit arguments (as Linux's `populate_seccomp_data` for a
-/// compat call); strict mode allows i386 `read`, `write`, `exit` and both `sigreturn`s.
+/// compat call); strict mode allows i386 `read`, `write`, `exit` and `sigreturn` (Linux's
+/// `mode1_syscalls_32`: not `rt_sigreturn`).
 /// Ptrace's seccomp stops are part 2: a `TRACE` action fails the call with `ENOSYS`.
 pub fn check_ia32(nr: u32, a: [u32; 6], ip: u32) -> Verdict {
     if !ANY_FILTER.load(Ordering::Relaxed) {
@@ -389,7 +390,7 @@ pub fn check_ia32(nr: u32, a: [u32; 6], ip: u32) -> Verdict {
         _ => return Verdict::Allow,
     };
     if mode == 1 {
-        if !matches!(nr, 3 | 4 | 1 | 119 | 173) {
+        if !matches!(nr, 3 | 4 | 1 | 119) {
             crate::compat::linux::proc::die_by_signal(9);
         }
         return Verdict::Allow;

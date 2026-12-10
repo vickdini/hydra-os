@@ -38,7 +38,7 @@ const EFAULT: i64 = -14;
 const ENOMEM: i64 = -12;
 
 /// Size of a thread's scratch area.
-pub const SCRATCH_SIZE: u64 = 256 * 1024;
+pub const SCRATCH_SIZE: u64 = crate::task::tcb::IA32_SCRATCH_SIZE;
 
 /// i386 numbers already reported as not implemented (one line each).
 static REPORTED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
@@ -154,11 +154,17 @@ pub fn read(addr: u64, len: usize) -> Result<alloc::vec::Vec<u8>, i64> {
     if len == 0 {
         return Ok(alloc::vec::Vec::new());
     }
+    // Every translator copies into or out of the scratch area: nothing larger is ever
+    // needed, and a length from the program must not size a kernel buffer unbounded
+    if len as u64 > SCRATCH_SIZE {
+        return Err(ENOMEM);
+    }
     super::vfs::copy_in(addr, len)
 }
 
 /// Writes `data` into the program's memory.
 pub fn write(addr: u64, data: &[u8]) -> Result<(), i64> {
+    debug_assert!(data.len() as u64 <= SCRATCH_SIZE);
     if data.is_empty() {
         return Ok(());
     }
@@ -212,11 +218,17 @@ pub fn int80(ctx: &mut ExceptionContext, fpu: *mut FpuState) {
     let mut call = Call { ctx, fpu, nr, a, used: 0, base: 0, regs_set: false };
     let r = match super::seccomp::check_ia32(nr, a, ip) {
         super::seccomp::Verdict::Return(r) => r,
+        // A tracer that asked for system-call stops would not see this call (32-bit
+        // programs have none yet): refused, so a PTRACE_SYSCALL sandbox cannot be left by
+        // running an i386 program. Only exit/exit_group go through.
+        super::seccomp::Verdict::Allow if !matches!(nr, 1 | 252) && super::ptrace::syscall_traced() => {
+            report(0x2_0000, "while traced with PTRACE_SYSCALL: 32-bit calls are refused (ENOSYS) until ptrace supports them");
+            ENOSYS
+        }
         super::seccomp::Verdict::Allow => dispatch(&mut call),
     };
-    // ERESTART_RESTARTBLOCK would rerun the number as a 64-bit `restart_syscall`: restart
-    // the same i386 call instead (sleeps start over with their full time)
-    let r = if r == -516 { -512 } else { r };
+    // ERESTART_RESTARTBLOCK (-516) stays: with a handler the call fails with EINTR (as
+    // Linux), without one it restarts as the same i386 call (proc::trap_deliver)
     let regs_set = call.regs_set;
     let ctx = call.ctx;
     if tracing {

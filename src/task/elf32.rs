@@ -314,7 +314,7 @@ mod loader {
         }
         for ph in &segs {
             let prot = prot_of(ph);
-            let seg_start = bias + ph.p_vaddr;
+            let seg_start = bias.wrapping_add(ph.p_vaddr);
             let map_start = seg_start & !(PAGE_SIZE - 1);
             let file_end = seg_start + ph.p_filesz;
             let mem_end = (seg_start + ph.p_memsz + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
@@ -334,15 +334,21 @@ mod loader {
                 mm.mmap(anon_start, mem_end - anon_start, prot, false, true, false, Backing::Anon).map_err(|_| ElfError::AllocationFailed)?;
             }
         }
-        let mut phdr = elf.phdrs.iter().find(|p| p.p_type == PT_PHDR).map_or(0, |p| bias + p.p_vaddr);
+        let mut phdr = elf.phdrs.iter().find(|p| p.p_type == PT_PHDR).map_or(0, |p| bias.wrapping_add(p.p_vaddr));
         if phdr == 0 {
             for ph in &segs {
                 if elf.phoff >= ph.p_offset && elf.phoff < ph.p_offset + ph.p_filesz {
-                    phdr = bias + ph.p_vaddr + (elf.phoff - ph.p_offset);
+                    phdr = bias.wrapping_add(ph.p_vaddr + (elf.phoff - ph.p_offset));
                 }
             }
         }
-        Ok(Mapped { bias, entry: bias.wrapping_add(elf.entry), phdr, end: bias + max })
+        // The entry must be a 32-bit address (an iretq to 32-bit code with a higher rip faults in
+        // the kernel)
+        let entry = bias.wrapping_add(elf.entry);
+        if entry >= crate::memory::vm::low_user_end() {
+            return Err(ElfError::SegmentOutOfBounds);
+        }
+        Ok(Mapped { bias, entry, phdr, end: bias.wrapping_add(max) })
     }
 
     /// Loads the i386 program `exe` (and its interpreter, read through `read_file`) into a

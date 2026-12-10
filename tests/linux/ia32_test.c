@@ -7,7 +7,8 @@
  * Each part prints "ok <part>" or "FAIL <part>: why"; the last line is "IA32 PASS n" or
  * "IA32 FAIL n". Parts: hello, files, bigfile, dirs, locks, threads, tls, signals, restart,
  * altstack, fpu, segv, mask, fork, exec64, exec32, vfork, mmap, socketpair, scm, poll,
- * time, limits, sysv, ioctl, enosys.
+ * time, limits, sysv, ioctl, enosys, review.
+ *   ia32_test ptchild   (under tests/linux/ia32_ptrace.c: exits 42 if int $0x80 is refused)
  *   ia32_test child32 X   (exec32's child) prints "child32 X" and exits 42
  * The static build also runs the dynamic one (part "dynamic") when ia32d.elf is in the
  * current directory and the root has the i386 loader (/lib/ld-linux.so.2); otherwise it
@@ -647,6 +648,116 @@ static void t_enosys(void) {
     OK("enosys");
 }
 
+/* Wave 16 review round 1: bounds, the window, descriptors of cut messages, EINTR */
+static int count_fds(void) {
+    int n = 0;
+    DIR *d = opendir("/proc/self/fd");
+    if (!d)
+        return -1;
+    while (readdir64(d)) /* (64-bit inodes: /proc's on Hydra do not fit the old readdir) */
+        n++;
+    closedir(d);
+    return n;
+}
+
+static void t_review(void) {
+    /* PR_GET_TID_ADDRESS writes a 32-bit pointer, not 8 bytes */
+    static int tidw;
+    struct { uint32_t p, guard; } s = {0, 0xdeadbeef};
+    syscall(SYS_set_tid_address, &tidw);
+    errno = 0;
+    if (syscall(SYS_prctl, 40, &s.p, 0, 0, 0) == 0)
+        CHECK("review", s.p == (uint32_t)(uintptr_t)&tidw, "PR_GET_TID_ADDRESS %#x", s.p);
+    /* (Linux itself writes 8 bytes here for a 32-bit caller; Hydra writes the 4 of the slot) */
+    else
+        printf("skip PR_GET_TID_ADDRESS (errno %d)\n", errno);
+    /* Memory calls past 4 GiB fail */
+    errno = 0;
+    CHECK("review", syscall(SYS_munmap, 0xFFFFF000u, 0x2000) == -1 && errno == EINVAL, "munmap past 4 GiB");
+    CHECK("review", mmap((void *)0xFFFF0000u, 0x20000, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED, "MAP_FIXED past 4 GiB");
+    void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK("review", p != MAP_FAILED, "mmap");
+    CHECK("review", mremap(p, 4096, 8192, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)0xFFFFF000u) == MAP_FAILED, "mremap past 4 GiB");
+    munmap(p, 4096);
+    /* A message over msgmax: EINVAL before any copy */
+    int q = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
+    static char big[100000 + 4];
+    errno = 0;
+    CHECK("review", msgsnd(q, big, 100000, IPC_NOWAIT) == -1 && errno == EINVAL, "msgsnd over msgmax");
+    msgctl(q, IPC_RMID, NULL);
+    /* Control data over optmem_max: ENOMEM (Linux's compat path) */
+    int sv[2];
+    CHECK("review", socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0, "socketpair");
+    static char ctl[200000];
+    struct cmsghdr *ch = (struct cmsghdr *)ctl;
+    ch->cmsg_len = sizeof ctl;
+    ch->cmsg_level = SOL_SOCKET;
+    ch->cmsg_type = 99;
+    char c = 'x';
+    struct iovec io = {&c, 1};
+    struct msghdr m = {0};
+    m.msg_iov = &io;
+    m.msg_iovlen = 1;
+    m.msg_control = ctl;
+    m.msg_controllen = sizeof ctl;
+    errno = 0;
+    CHECK("review", sendmsg(sv[0], &m, 0) == -1 && errno == ENOMEM, "sendmsg control over optmem_max");
+    /* SCM_RIGHTS with three descriptors into room for one: one arrives, none leak */
+    union { char b[CMSG_SPACE(3 * sizeof(int))]; struct cmsghdr h; } u3;
+    memset(&u3, 0, sizeof u3);
+    m.msg_control = u3.b;
+    m.msg_controllen = sizeof u3.b;
+    ch = CMSG_FIRSTHDR(&m);
+    ch->cmsg_len = CMSG_LEN(3 * sizeof(int));
+    ch->cmsg_level = SOL_SOCKET;
+    ch->cmsg_type = SCM_RIGHTS;
+    int fds3[3] = {0, 1, 2};
+    memcpy(CMSG_DATA(ch), fds3, sizeof fds3);
+    CHECK("review", sendmsg(sv[0], &m, 0) == 1, "sendmsg SCM_RIGHTS");
+    int before = count_fds();
+    union { char b[CMSG_SPACE(sizeof(int))]; struct cmsghdr h; } u1;
+    memset(&u1, 0, sizeof u1);
+    m.msg_control = u1.b;
+    m.msg_controllen = sizeof u1.b;
+    m.msg_flags = 0;
+    CHECK("review", recvmsg(sv[1], &m, 0) == 1, "recvmsg");
+    int after = count_fds();
+    ch = CMSG_FIRSTHDR(&m);
+    CHECK("review", (m.msg_flags & MSG_CTRUNC) && ch && ch->cmsg_type == SCM_RIGHTS, "MSG_CTRUNC flags %#x", m.msg_flags);
+    int got;
+    memcpy(&got, CMSG_DATA(ch), sizeof got);
+    CHECK("review", after == before + 1, "descriptors: %d before, %d after (cut ones must close)", before, after);
+    close(got);
+    close(sv[0]);
+    close(sv[1]);
+    /* nanosleep interrupted by a handler: EINTR even with SA_RESTART */
+    struct sigaction sa = {0};
+    sa.sa_handler = on_alarm;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGALRM, &sa, NULL);
+    struct itimerval it = {{0, 0}, {0, 200000}};
+    struct timespec t0, t1, two = {2, 0};
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    setitimer(ITIMER_REAL, &it, NULL);
+    errno = 0;
+    int r = nanosleep(&two, NULL);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double el = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
+    signal(SIGALRM, SIG_DFL);
+    CHECK("review", r == -1 && errno == EINTR && el < 1.5, "nanosleep under SA_RESTART: r %d after %.2f s", r, el);
+    OK("review");
+}
+
+/* ptchild: run by tests/linux/ia32_ptrace.c under PTRACE_SYSCALL. getpid by int $0x80: 42
+ * when refused (ENOSYS, Hydra part 1), 43 when it ran (the tracer must then have seen it) */
+static int ptchild(void) {
+    int r;
+    __asm__ volatile("int $0x80" : "=a"(r) : "a"(20) : "memory");
+    int code = r == -ENOSYS ? 42 : r > 0 ? 43 : 44;
+    __asm__ volatile("int $0x80" : : "a"(1), "b"(code) : "memory");
+    return code;
+}
+
 static void t_dynamic(int is_static) {
     if (!is_static)
         return;
@@ -677,6 +788,8 @@ int main(int argc, char **argv) {
         printf("child32 %s\n", argv[2]);
         return 42;
     }
+    if (argc >= 2 && strcmp(argv[1], "ptchild") == 0)
+        return ptchild();
     setvbuf(stdout, NULL, _IONBF, 0);
     ssize_t l = readlink("/proc/self/exe", self, sizeof self - 1);
     if (l <= 0)
@@ -708,6 +821,7 @@ int main(int argc, char **argv) {
     t_sysv();
     t_ioctl();
     t_enosys();
+    t_review();
 #ifdef IA32_STATIC
     t_dynamic(1);
 #endif

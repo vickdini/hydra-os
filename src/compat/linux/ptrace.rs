@@ -199,6 +199,14 @@ pub fn is_traced(tid: u64) -> bool {
     active() && TRACEES.lock().get(&tid).is_some_and(|t| !t.exited)
 }
 
+// wave16 GI begin
+/// Whether the calling thread is traced with system-call stops (`PTRACE_SYSCALL`): a
+/// 32-bit `int $0x80` call has no stops yet (wave 16 part 1), so it is refused.
+pub fn syscall_traced() -> bool {
+    active() && TRACEES.lock().get(&current_tid()).is_some_and(|t| !t.exited && t.syscall_stops)
+}
+// wave16 GI end
+
 /// The tracer of process `tgid`'s main thread, or 0 (`TracerPid`).
 pub fn tracer_of(tgid: u64) -> u64 {
     if !active() {

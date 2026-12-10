@@ -56,6 +56,12 @@ the `syscall` path's slow half. The fast lock-free path (`lx::fast_entry`) is ne
 for 32-bit calls; 64-bit calls do not change at all (budget: `lx_null` and `getpgrp`
 measured against the base).
 
+The choice between the two is the task's (`ia32::is_current`), not the code segment of the
+`int $0x80`: a 32-bit task that far-jumps to 64-bit code (`cs 0x33`) and executes
+`int $0x80` there still gets the i386 table. That is Linux's rule too (`int $0x80` is
+always the i386 ABI, whatever the mode), and the arguments are read as 32-bit registers
+either way; the 64-bit task case keeps the Wine path above.
+
 `execve` switches modes: a 32-bit program's `int $0x80` returns with `iretq`, so the
 trap sets `cs`/`ss` from the new image (`0x23` or `0x33`). A 64-bit `syscall` that
 starts a 32-bit program cannot leave by `sysretq` (it always returns to 64-bit code):
@@ -81,6 +87,15 @@ ABAC, Landlock and seccomp see the same 64-bit calls as for 64-bit programs.
   `u32` and widens each per its kind; no upper half of a register ever reaches a 64-bit
   path. Every pointer is therefore a 32-bit address, checked by the 64-bit path as any
   user pointer.
+- **Lengths are bounded before any copy.** A translator never reads or writes more than the
+  scratch area (256 KiB, `ia32::read`); `sendmsg` control data over `optmem_max` (20480)
+  is `-ENOMEM` (Linux's compat path) and a System V message over `msgmax` (8192) `-EINVAL`, as Linux; an
+  `SCM_RIGHTS` message that does not fit the program's control buffer keeps the whole
+  descriptors that fit and closes the rest (`MSG_CTRUNC`). Memory calls stay in the
+  program's window: `MAP_FIXED`, `munmap`, `mprotect` and `mremap` (in place or
+  `MREMAP_FIXED`) beyond `low_user_end` fail (`Mm::outside32`), so the scratch area above
+  4 GiB is never the program's to unmap or remap. ioctls pass only from an allowlist
+  (`table::ioctl64`).
 - **Structures that differ** are converted through a **scratch area** the kernel maps
   per thread *above 4 GiB* (64 KiB, on first use; a 32-bit program cannot address it,
   and its own `mmap` never lands there). A translator reads the 32-bit input structure,
@@ -136,10 +151,12 @@ layout (sizes and offsets per ABI, selected by `pers`).
   (`arch::segments::loadable`), restore the FPU state and the mask, and deliver a signal
   deliverable now.
 - **Restarts.** `int $0x80` is two bytes, like `syscall`: an interrupted call restarts at
-  `eip - 2` with `eax` = the 32-bit number. `-ERESTART_RESTARTBLOCK` is turned into
-  `-ERESTARTSYS` for a 32-bit call (the sleep starts over with its full time): the restart
-  block would rerun the number as a 64-bit `restart_syscall`. i386 `restart_syscall` (0)
-  itself returns `ENOSYS`.
+  `eip - 2` with `eax` = the 32-bit number. `-ERESTART_RESTARTBLOCK` (nanosleep,
+  clock_nanosleep, poll) stays apart from `-ERESTARTSYS`, as on Linux: when a handler runs
+  the call fails with `EINTR` whatever `SA_RESTART` says; with no handler (a stop, an
+  ignored signal) it restarts as the same i386 call, with its full time (Linux restarts
+  with the time left through `restart_syscall`; i386 `restart_syscall` (0) itself returns
+  `ENOSYS` in part 1).
 - **`siginfo`** is converted to `compat_siginfo` (32-bit pointers and `si_value`);
   `SIGSYS` from seccomp names `AUDIT_ARCH_I386` and the 32-bit number.
 
@@ -157,8 +174,15 @@ A 32-bit call is filtered before translation with Linux's data: `nr` = the i386 
 `arch` = `AUDIT_ARCH_I386` (`0x40000003`), `instruction_pointer` = `eip`, `args` = the six
 32-bit argument registers (zero-extended). The 64-bit call the translator makes is not
 filtered again (it is the kernel acting for the program). `SECCOMP_RET_TRACE` returns
-`-ENOSYS` for 32-bit calls in part 1 (no 32-bit ptrace). Strict mode allows i386 `read`
-(3), `write` (4), `exit` (1) and `sigreturn` (119) / `rt_sigreturn` (173).
+`-ENOSYS` for 32-bit calls in part 1 (no 32-bit ptrace: the call is not made). Strict mode
+allows i386 `read` (3), `write` (4), `exit` (1) and `sigreturn` (119), as Linux's
+`mode1_syscalls_32` (not `rt_sigreturn`).
+
+**Ptrace (part 1: fail closed).** `int $0x80` makes no system-call stops yet. A thread
+traced with `PTRACE_SYSCALL` (`ptrace::syscall_traced`) gets `-ENOSYS` for every 32-bit
+call but `exit`/`exit_group`, logged once, so a tracer's system-call sandbox cannot be
+left by exec'ing an i386 program (the `execve` itself is a 64-bit call the tracer sees).
+Part 2 adds the entry and exit stops with 32-bit registers.
 
 ## 7. Part 1 and part 2
 

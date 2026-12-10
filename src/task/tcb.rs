@@ -311,6 +311,9 @@ pub struct Ia32State {
     /// The thread's translation scratch area above 4 GiB (0: none yet).
     pub scratch: u64,
 }
+
+/// Size of a thread's i386 translation scratch area (`Ia32State::scratch`).
+pub const IA32_SCRATCH_SIZE: u64 = 256 * 1024;
 // wave16 GI end
 
 /// Task Control Block (TCB) representing a thread of execution in Hydra Microkernel.

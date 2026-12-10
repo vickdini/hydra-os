@@ -615,6 +615,11 @@ pub fn close_retired() {
     for mut fds in tables {
         fds.close_all();
     }
+    // wave16 GI: the i386 scratch areas of exited threads
+    let areas = SCHEDULER.lock().take_pending_scratch();
+    for (mm, a) in areas {
+        mm.lock().unmap(a, a + tcb::IA32_SCRATCH_SIZE);
+    }
 }
 
 /// Returns true if a task with the given ID is still active (not Dead).

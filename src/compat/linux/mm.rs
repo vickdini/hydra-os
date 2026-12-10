@@ -748,6 +748,10 @@ pub fn sys_mmap(mm: &Mutex<Mm>, addr: u64, len: u64, prot: u64, flags: u64, fd: 
         None
     };
     let mut m = mm.lock();
+    // wave16 GI: a 32-bit program's fixed mapping must stay in its window
+    if (fixed || noreplace) && m.outside32(addr, len) {
+        return -ENOMEM;
+    }
     // MAP_32BIT: below 2 GiB, unless the hint is free (Linux tries the hint first). JITs
     // and Wine put what 32-bit code reaches here. Linux's window is [1 GiB, 2 GiB); Hydra's
     // is its low user window [LOW_USER_START, vm::low_user_end()).
@@ -802,7 +806,13 @@ pub fn sys_munmap(mm: &Mutex<Mm>, addr: u64, len: u64) -> i64 {
         return -EINVAL;
     }
     let end = (addr + len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-    mm.lock().unmap(addr, end);
+    let mut m = mm.lock();
+    // wave16 GI: a 32-bit program's range must stay in its window
+    if m.outside32(addr, len) {
+        return -EINVAL;
+    }
+    m.unmap(addr, end);
+    drop(m);
     crate::lx::shm::after_unmap(addr, end); // wave10 G8-2: System V attachments unmapped
     0
 }
@@ -820,7 +830,12 @@ pub fn sys_munmap(mm: &Mutex<Mm>, addr: u64, len: u64) -> i64 {
 ///
 /// `0` on success, or a negative Linux errno on error.
 pub fn sys_mprotect(mm: &Mutex<Mm>, addr: u64, len: u64, prot: u64) -> i64 {
-    match mm.lock().mprotect(addr, len, prot as u32) {
+    let mut m = mm.lock();
+    // wave16 GI: a 32-bit program's range must stay in its window
+    if m.outside32(addr, len) {
+        return -ENOMEM;
+    }
+    match m.mprotect(addr, len, prot as u32) {
         Ok(()) => 0,
         Err(e) => e,
     }

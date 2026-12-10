@@ -12,6 +12,7 @@ use super::xlat::{self, rd32, wr32};
 use super::{read, write, Call};
 
 const EINVAL: i64 = -22;
+const ENOMEM: i64 = -12;
 const ENOSYS: i64 = -38;
 const ENOTTY: i64 = -25;
 const EFAULT: i64 = -14;
@@ -20,6 +21,10 @@ const EOVERFLOW: i64 = -75;
 const AT_FDCWD: u64 = -100i64 as u64;
 /// Most `iovec`s in one call (`UIO_MAXIOV`).
 const IOV_MAX: u32 = 1024;
+/// Linux's `net.core.optmem_max` default: the most control data `sendmsg` takes.
+pub const OPTMEM_MAX: usize = 20480;
+/// Linux's `msgmax` default: the largest System V message.
+pub const MSGMAX: usize = 8192;
 
 /// `Ok(v)` or return the error from the translator.
 macro_rules! t {
@@ -496,21 +501,41 @@ pub(super) fn run(c: &mut Call, x: Xc) -> i64 {
         }
         Xc::Seccomp => {
             // SECCOMP_SET_MODE_FILTER: a 32-bit struct sock_fprog
-            if c.a[0] == 1 {
+            let r = if c.a[0] == 1 {
                 let p = t!(copy_ptr(c, c.u(2), 8, |b| xlat::sock_fprog32_to64(b).to_vec()));
                 c.sys(317, [1, c.u(1), p, 0, 0, 0])
             } else {
                 c.sys(317, [c.u(0), c.u(1), c.u(2), 0, 0, 0])
+            };
+            // (a filter turns the identity fast path off: as the 64-bit call's dispatch)
+            if super::super::changes_identity_of(317, c.u(0)) {
+                super::super::ident_changed();
             }
+            r
         }
         Xc::Prctl => {
-            // PR_SET_SECCOMP with SECCOMP_MODE_FILTER: a 32-bit struct sock_fprog
-            if c.a[0] == 22 && c.a[1] == 2 {
+            const PR_SET_SECCOMP: u32 = 22;
+            const PR_GET_TID_ADDRESS: u32 = 40;
+            let r = if c.a[0] == PR_SET_SECCOMP && c.a[1] == 2 {
+                // SECCOMP_MODE_FILTER: a 32-bit struct sock_fprog
                 let p = t!(copy_ptr(c, c.u(2), 8, |b| xlat::sock_fprog32_to64(b).to_vec()));
                 c.sys(157, [22, 2, p, 0, 0, 0])
+            } else if c.a[0] == PR_GET_TID_ADDRESS {
+                // The 64-bit call writes a pointer (8 bytes): the program's slot holds 4
+                let s = t!(c.scratch(8));
+                let r = c.sys(157, [40, s, 0, 0, 0, 0]);
+                if r == 0 {
+                    let v = xlat::rd64(&t!(read(s, 8)), 0);
+                    t!(write(c.u(1), &(v as u32).to_le_bytes()));
+                }
+                r
             } else {
                 c.sys(157, [c.s(0), c.u(1), c.u(2), c.u(3), c.u(4), 0])
+            };
+            if super::super::changes_identity_of(157, c.s(0)) {
+                super::super::ident_changed();
             }
+            r
         }
         Xc::Getsockopt => sockopt(c, false, [c.a[0], c.a[1], c.a[2], c.a[3], c.a[4]]),
         Xc::Setsockopt => sockopt(c, true, [c.a[0], c.a[1], c.a[2], c.a[3], c.a[4]]),
@@ -623,10 +648,9 @@ fn execve(c: &mut Call, x: Xc) -> i64 {
 /// (`-ENOTTY`, logged once): a 64-bit layout must not be applied to a 32-bit buffer.
 fn ioctl(c: &mut Call) -> i64 {
     let cmd = c.a[1];
-    if ioctl_same(cmd) {
-        return c.sys(16, [c.s(0), c.u(1), c.u(2), 0, 0, 0]);
+    if let Some(cmd64) = super::table::ioctl64(cmd) {
+        return c.sys(16, [c.s(0), cmd64 as u64, c.u(2), 0, 0, 0]);
     }
-    super::report(0x1_0000 + (cmd & 0xFFFF), "");
     let exe = crate::task::with_current_task_mut(|t| alloc::string::String::from(t.exe_path())).unwrap_or_default();
     static LOGGED: spin::Mutex<Vec<u32>> = spin::Mutex::new(Vec::new());
     let mut l = LOGGED.lock();
@@ -635,23 +659,6 @@ fn ioctl(c: &mut Call) -> i64 {
         crate::kprintln!("[ia32] {}: ioctl {:#x} is not translated for 32-bit programs yet: ENOTTY", exe, cmd);
     }
     ENOTTY
-}
-
-/// Whether ioctl `cmd`'s argument has the same layout for i386 and x86_64 callers.
-pub fn ioctl_same(cmd: u32) -> bool {
-    let ty = (cmd >> 8) & 0xFF;
-    let size = (cmd >> 16) & 0x3FFF;
-    match ty {
-        // Terminals ('T': termios, winsize, ints) and FIONBIO/FIONREAD/FIOCLEX/FIOASYNC
-        0x54 => true,
-        // FS_IOC_* with an int ('f' 1/2 with size 4: the 32-bit numbers)
-        0x66 => size == 4,
-        // Sockets: SIOCGSTAMP and the ifreq ones differ; FIOSETOWN, SIOCSPGRP, SIOCATMARK,
-        // SIOCGPGRP take an int
-        0x89 => matches!(cmd, 0x8901..=0x8905),
-        // ALSA's PCM state ioctls without structures ('A' with no size)
-        _ => false,
-    }
 }
 
 /// `fcntl` (`f64`: `fcntl64`): locks convert between the 32-bit `flock`/`flock64` and the
@@ -783,9 +790,32 @@ fn sockopt(c: &mut Call, set: bool, a: [u32; 5]) -> i64 {
     const SO_RCVTIMEO_OLD: u32 = 20;
     const SO_SNDTIMEO_OLD: u32 = 21;
     const SO_ATTACH_FILTER: u32 = 26;
+    const SO_ATTACH_REUSEPORT_CBPF: u32 = 51;
+    const IPPROTO_IP: u32 = 0;
+    const IPPROTO_IPV6: u32 = 41;
+    const MCAST_JOIN_GROUP: u32 = 42;
+    const MCAST_LEAVE_SOURCE_GROUP: u32 = 47;
+    const MCAST_MSFILTER: u32 = 48;
+    const ENOPROTOOPT: i64 = -92;
     let (fd, level, opt, val, len) = (a[0] as i32 as i64 as u64, a[1], a[2], a[3] as u64, a[4]);
     let tv = level == SOL_SOCKET && (opt == SO_RCVTIMEO_OLD || opt == SO_SNDTIMEO_OLD);
-    let filt = level == SOL_SOCKET && opt == SO_ATTACH_FILTER;
+    let filt = level == SOL_SOCKET && (opt == SO_ATTACH_FILTER || opt == SO_ATTACH_REUSEPORT_CBPF);
+    let mcast = level == IPPROTO_IP || level == IPPROTO_IPV6;
+    if mcast && opt == MCAST_MSFILTER {
+        // group_filter: not translated yet
+        super::report(0x2_0000 + opt, "socket option MCAST_MSFILTER is not translated yet: ENOPROTOOPT");
+        return ENOPROTOOPT;
+    }
+    if set && mcast && (MCAST_JOIN_GROUP..=MCAST_LEAVE_SOURCE_GROUP).contains(&opt) {
+        // group_req / group_source_req: the sockaddr_storages are 8-byte aligned on x86_64
+        let n = if matches!(opt, 42 | 45) { xlat::GROUP_REQ32_SIZE } else { xlat::GROUP_SOURCE_REQ32_SIZE };
+        if (len as usize) < n {
+            return EINVAL;
+        }
+        let v = xlat::group_req32_to64(&t!(read(val, n)));
+        let s = t!(c.put(&v));
+        return c.sys(54, [fd, level as u64, opt as u64, s, v.len() as u64, 0]);
+    }
     if set {
         if tv && val != 0 {
             let s = t!(ts_in(c, val));
@@ -815,6 +845,11 @@ fn sendmsg(c: &mut Call, fd: u32, msg: u64, flags: u32) -> i64 {
     let f = xlat::msghdr32_fields(&t!(read(msg, xlat::MSGHDR32_SIZE)));
     let iov = t!(iov_in(c, f[2] as u64, f[3]));
     let ctl = if f[4] != 0 && f[5] != 0 {
+        // Linux (compat): control data that needs more than `optmem_max` is `-ENOMEM`
+        // (its `sock_kmalloc` fails), before anything is copied
+        if f[5] as usize > OPTMEM_MAX {
+            return ENOMEM;
+        }
         let b = t!(read(f[4] as u64, f[5] as usize));
         let v = t!(xlat::cmsg32_to64(&b));
         (t!(c.put(&v)), v.len() as u64)
@@ -848,7 +883,12 @@ fn recvmsg(c: &mut Call, fd: u32, msg: u64, flags: u32) -> i64 {
     let got = xlat::rd64(&h, 40) as usize;
     if ctl != 0 {
         let b = t!(read(ctl, got.min(ctl_len)));
-        let (v, cut) = xlat::cmsg64_to32(&b, f[5] as usize);
+        let (v, cut, drop) = xlat::cmsg64_to32(&b, f[5] as usize);
+        // Descriptors received in messages the program's buffer cannot hold: closed, not
+        // left in its table where nothing refers to them
+        for fd in drop {
+            c.sys(3, [fd as i64 as u64, 0, 0, 0, 0, 0]);
+        }
         t!(write(f[4] as u64, &v));
         wr32(&mut out, 20, v.len() as u32);
         if cut {
@@ -989,6 +1029,10 @@ fn shmctl(c: &mut Call, id: u32, cmd: u32, buf: u64) -> i64 {
 
 /// `msgsnd`: `struct msgbuf`'s `long mtype` grows to 64 bits.
 fn msgsnd(c: &mut Call, id: u32, msgp: u64, sz: u32, flg: u32) -> i64 {
+    // Linux: a message larger than `msgmax` is `-EINVAL` (before anything is copied)
+    if sz as usize > MSGMAX {
+        return EINVAL;
+    }
     let b = t!(read(msgp, 4 + sz as usize));
     let mut v = Vec::with_capacity(8 + sz as usize);
     v.extend_from_slice(&(rd32(&b, 0) as i32 as i64).to_le_bytes());
@@ -999,6 +1043,11 @@ fn msgsnd(c: &mut Call, id: u32, msgp: u64, sz: u32, flg: u32) -> i64 {
 
 /// `msgrcv`: into a 64-bit `msgbuf` in scratch, then `mtype` and the text back.
 fn msgrcv(c: &mut Call, id: u32, msgp: u64, sz: u32, typ: u32, flg: u32) -> i64 {
+    if (sz as i32) < 0 {
+        return EINVAL;
+    }
+    // No message is larger than `msgmax`: a bigger buffer needs no more scratch
+    let sz = sz.min(MSGMAX as u32);
     let s = t!(c.scratch(8 + sz as usize));
     let r = c.sys(70, [id as i32 as i64 as u64, s, sz as u64, typ as i32 as i64 as u64, flg as i32 as i64 as u64, 0]);
     if r < 0 {

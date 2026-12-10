@@ -49,9 +49,9 @@ pub const SA_RESTORER: u64 = 0x0400_0000;
 pub const SS_ONSTACK: u32 = 1;
 /// `SS_DISABLE`.
 pub const SS_DISABLE: u32 = 2;
-/// Flags user code may change through `sigreturn` (Linux's `FIX_EFLAGS` for the
-/// arithmetic flags, TF, DF, OF, RF, AC, ID).
-pub const FIX_EFLAGS: u32 = 0x0025_4DD5;
+/// Flags user code may change through `sigreturn`: Linux's `FIX_EFLAGS` (the arithmetic
+/// flags, TF, DF, OF, AC and RF; not NT, ID or IOPL).
+pub const FIX_EFLAGS: u32 = 0x0005_0DD5;
 /// i386 `__NR_sigreturn`.
 pub const NR_SIGRETURN: u32 = 119;
 /// i386 `__NR_rt_sigreturn`.
@@ -230,6 +230,10 @@ pub fn build(i: &FrameIn) -> Option<FrameOut> {
     let mut sp = i.regs.esp as u64;
     if i.flags & SA_ONSTACK != 0 && alt_size != 0 && !on_alt {
         sp = alt_sp as u64 + alt_size as u64;
+    }
+    // (the top of a stack must be a 32-bit address: the frame's pointers are)
+    if sp > 0x1_0000_0000 {
+        return None;
     }
     let area = fpu_area(i.fpu, i.xstate, i.xcr0);
     let image_len = (area.len() - FREGS_SIZE) as u64;

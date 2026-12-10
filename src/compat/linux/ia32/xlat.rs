@@ -355,11 +355,17 @@ pub fn cmsg32_to64(b: &[u8]) -> Result<Vec<u8>, i64> {
 }
 
 /// x86_64 control messages -> i386 ones, at most `cap` bytes (what does not fit is cut,
-/// `MSG_CTRUNC` is then the caller's to set: the second value says whether it was).
-pub fn cmsg64_to32(b: &[u8], cap: usize) -> (Vec<u8>, bool) {
+/// `MSG_CTRUNC` is then the caller's to set: the second value says whether it was). The
+/// third value: the descriptors of cut `SCM_RIGHTS` messages, already installed by the
+/// 64-bit call, which the caller closes (as Linux's compat path, an `SCM_RIGHTS` message
+/// that does not fit keeps as many whole descriptors as fit).
+pub fn cmsg64_to32(b: &[u8], cap: usize) -> (Vec<u8>, bool, Vec<i32>) {
     let mut o = Vec::new();
     let mut p = 0;
     let mut cut = false;
+    let mut drop = Vec::new();
+    let rights = |p: usize| rd32(b, p + 8) == 1 && rd32(b, p + 12) == 1;
+    let fds = |d: &[u8]| d.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<i32>>();
     while p + 16 <= b.len() {
         let len = rd64(b, p) as usize;
         if len < 16 || p + len > b.len() {
@@ -367,9 +373,20 @@ pub fn cmsg64_to32(b: &[u8], cap: usize) -> (Vec<u8>, bool) {
         }
         let data = &b[p + 16..p + len];
         let need = 12 + data.len();
-        if o.len() + need > cap {
+        if cut || o.len() + need > cap {
+            if rights(p) {
+                let room = if cut { 0 } else { cap.saturating_sub(o.len() + 12) / 4 };
+                let all = fds(data);
+                if room > 0 {
+                    o.extend_from_slice(&((12 + room * 4) as u32).to_le_bytes());
+                    o.extend_from_slice(&b[p + 8..p + 16]);
+                    o.extend_from_slice(&data[..room * 4]);
+                }
+                drop.extend_from_slice(&all[room.min(all.len())..]);
+            }
             cut = true;
-            break;
+            p += align(len, 8);
+            continue;
         }
         let start = o.len();
         o.extend_from_slice(&(need as u32).to_le_bytes());
@@ -380,7 +397,7 @@ pub fn cmsg64_to32(b: &[u8], cap: usize) -> (Vec<u8>, bool) {
         }
         p += align(len, 8);
     }
-    (o, cut)
+    (o, cut, drop)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -680,5 +697,24 @@ pub fn sock_fprog32_to64(b: &[u8]) -> [u8; 16] {
     let mut o = [0u8; 16];
     wr16(&mut o, 0, rd16(b, 0));
     wr64(&mut o, 8, rd32(b, 4) as u64);
+    o
+}
+
+// ---------------------------------------------------------------------------------------
+// Multicast group requests (wave 16 review)
+// ---------------------------------------------------------------------------------------
+
+/// i386 `struct group_req` (`u32 gr_interface`, `sockaddr_storage gr_group` at 4).
+pub const GROUP_REQ32_SIZE: usize = 132;
+/// i386 `struct group_source_req` (interface, group at 4, source at 132).
+pub const GROUP_SOURCE_REQ32_SIZE: usize = 260;
+
+/// i386 `group_req`/`group_source_req` -> x86_64 (the `sockaddr_storage`s 8-byte aligned:
+/// four bytes of padding after the interface; 136 or 264 bytes).
+pub fn group_req32_to64(b: &[u8]) -> Vec<u8> {
+    let mut o = Vec::with_capacity(b.len() + 4);
+    o.extend_from_slice(&b[0..4]);
+    o.extend_from_slice(&[0; 4]);
+    o.extend_from_slice(&b[4..]);
     o
 }

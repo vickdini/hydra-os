@@ -1,10 +1,10 @@
 #!/bin/bash
 # ia32_vm.sh (wave 16, group 16-I): the 32-bit checks inside the Ubuntu root of a test
 # overlay, as root: the static test, the i386 install (tools/personality/install-i386.sh),
-# the test again with the dynamic part, then Ubuntu's own i386 bash and ls, unpacked from
+# the test again with the dynamic part, a PTRACE_SYSCALL tracer over it, then Ubuntu's own i386 bash and ls, unpacked from
 # their packages into /tmp/r32 (never installed: the amd64 ones stay).
 #   (esp/bin carries this file as ia32vm.chk and install-i386.sh as i386inst.chk: the boot
-#   import takes ELF and .chk files) cp /bin/{ia32s.elf,ia32d.elf,i386inst.chk,ia32vm.chk} /ubuntu/tmp/
+#   import takes ELF and .chk files) cp /bin/{ia32s.elf,ia32d.elf,ia32pt.elf,i386inst.chk,ia32vm.chk} /ubuntu/tmp/
 #   linux chroot /ubuntu /usr/bin/bash -c 'echo hydra | sudo -S bash /tmp/ia32vm.chk'
 # Prints "IA32VM PASS" or "IA32VM FAIL <what>" last.
 cd /tmp || exit 1
@@ -21,6 +21,13 @@ echo "== static + dynamic"
 timeout 300 ./ia32s > ia32s2.out 2>&1; rc=$?
 grep -a -E "FAIL|dynamic|IA32" ia32s2.out || tail -5 ia32s2.out
 [ $rc = 0 ] && grep -q "ok dynamic" ia32s2.out || FAILS="$FAILS dynamic"
+echo "== ptrace (a 64-bit PTRACE_SYSCALL tracer running the 32-bit test)"
+if [ -f ia32pt.elf ]; then
+    cat ia32pt.elf > ia32pt && chmod 755 ia32pt
+    timeout 120 ./ia32pt ./ia32s || FAILS="$FAILS ptrace"
+else
+    echo "skip ptrace (no ia32pt.elf)"
+fi
 echo "== i386 bash and ls"
 rm -rf /tmp/r32 /tmp/r32deb && mkdir -p /tmp/r32 /tmp/r32deb && cd /tmp/r32deb || exit 1
 for p in bash libtinfo6 coreutils libselinux1 libpcre2-8-0 libacl1 libattr1; do

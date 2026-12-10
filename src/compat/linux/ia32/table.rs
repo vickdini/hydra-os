@@ -517,3 +517,30 @@ pub fn widen_all(spec: &str, a: [u32; 6]) -> [u64; 6] {
 
 /// Number of i386 call numbers looked at (one past the highest in the table).
 pub const NR_MAX: u32 = 463;
+
+/// The 64-bit command for a 32-bit program's ioctl `cmd`, when its argument has the same
+/// layout on both ABIs (an allowlist, as Linux's compat ioctl lists); `None`: not
+/// translated yet (`-ENOTTY`).
+pub fn ioctl64(cmd: u32) -> Option<u32> {
+    let ty = (cmd >> 8) & 0xFF;
+    let nr = cmd & 0xFF;
+    match ty {
+        // Terminals: termios/termios2/winsize/ints/pids and FIONREAD, FIONBIO, FIOCLEX,
+        // FIONCLEX, FIOASYNC, FIOQSIZE. Not TIOCGSERIAL/TIOCSSERIAL (0x1E/0x1F: a pointer in
+        // serial_struct), TIOCSERGSTRUCT (0x58) or TIOCSERGETMULTI/SETMULTI (0x5A/0x5B).
+        0x54 => match nr {
+            0x01..=0x1D | 0x20..=0x43 | 0x50..=0x57 | 0x59 | 0x5C | 0x5D | 0x60 => Some(cmd),
+            _ => None,
+        },
+        // FS_IOC32_GETFLAGS/SETFLAGS (an int on both: the 64-bit numbers say long)
+        0x66 => match cmd {
+            0x8004_6601 => Some(0x8008_6601),
+            0x4004_6602 => Some(0x4008_6602),
+            _ => None,
+        },
+        // Sockets: FIOSETOWN, SIOCSPGRP, FIOGETOWN, SIOCGPGRP, SIOCATMARK (ints); not
+        // SIOCGSTAMP (a timeval) or the ifreq ones
+        0x89 => matches!(cmd, 0x8901..=0x8905).then_some(cmd),
+        _ => None,
+    }
+}
