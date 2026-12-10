@@ -88,7 +88,9 @@ mkdir -p /opt/hydra-diag/wintools "$W/dl"
 while read -r name kind sha url; do
     case $name in ''|'#'*) continue ;; esac
     done_mark=$STATE/dl-$name-$sha
-    [ -f "$done_mark" ] && continue
+    if [ -f "$done_mark" ]; then
+        [ "$kind" != ventoy ] || [ -x /opt/ventoy/Ventoy2Disk.sh ] && continue
+    fi
     f=$W/dl/${url##*/}
     if ! { [ -f "$f" ] && echo "$sha  $f" | sha256sum -c --status; }; then
         rm -f "$f"
@@ -98,7 +100,12 @@ while read -r name kind sha url; do
     ok=1
     case $kind in
         deb) $APT "$f" >> "$LOG" 2>&1 || ok=0 ;;
-        ventoy) rm -rf /opt/ventoy && mkdir -p /opt/ventoy && tar -xzf "$f" -C /opt/ventoy --strip-components=1 --no-same-owner || ok=0 ;;
+        ventoy)
+            # (the tarball holds one folder, ventoy-VERSION, sometimes under "./")
+            rm -rf /opt/ventoy "$W/vt" && mkdir -p "$W/vt" && tar -xzf "$f" -C "$W/vt" --no-same-owner || ok=0
+            vd=$(dirname "$(find "$W/vt" -maxdepth 3 -name Ventoy2Disk.sh | head -1)")
+            [ -x "$vd/Ventoy2Disk.sh" ] && mv "$vd" /opt/ventoy || ok=0
+            rm -rf "$W/vt" ;;
         script) install -m 755 "$f" "/usr/local/bin/$name" || ok=0 ;;
         wintool)
             d=/opt/hydra-diag/wintools/$name
