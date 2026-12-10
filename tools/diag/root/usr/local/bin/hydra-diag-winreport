@@ -19,7 +19,12 @@ CFG=$(ls -d "$DIR"/[Ww]indows/[Ss]ystem32/[Cc]onfig 2>/dev/null | head -1)
 [ -n "$CFG" ] || hd_die "no Windows\\System32\\config under $DIR"
 hive() { ls "$CFG"/$1 2>/dev/null | grep -i "/$1$" | head -1; }
 SOFT=$(hive SOFTWARE); SYS=$(hive SYSTEM); SAM=$(hive SAM)
-OUTF=${OUTF:-${HOME:-/var/tmp}/windows-report-$(date +%Y%m%d-%H%M).txt}
+# (review 16-D N8: a new file only, never an existing one or a link)
+if [ -n "$OUTF" ]; then
+    ( set -C; : > "$OUTF" ) 2>/dev/null || hd_die "$OUTF exists already (or cannot be made): name a new file"
+else
+    OUTF=$(hd_newfile "${HOME:-/var/tmp}/windows-report-$(date +%Y%m%d-%H%M)" .txt) || hd_die "cannot create the report"
+fi
 get() { hivexget "$1" "$2" "$3" 2>/dev/null | tr -d '\r'; }
 {
 echo "Offline Windows report for $DIR ($(date))"
@@ -61,6 +66,6 @@ if command -v regripper >/dev/null 2>&1 || command -v rip.pl >/dev/null 2>&1; th
     echo; echo "== RegRipper (SOFTWARE: run, uninstall)"
     for p in run uninstall; do "$RR" -r "$SOFT" -p $p 2>/dev/null | head -150; done
 fi
-} > "$OUTF"
+} | hd_noctl > "$OUTF"   # (review 16-D N4: registry values without control characters)
 echo "Report written: $OUTF"
 cat "$OUTF"

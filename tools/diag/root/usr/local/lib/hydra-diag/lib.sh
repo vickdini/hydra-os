@@ -89,7 +89,22 @@ hd_size_bytes() {
 # prompts and windows and written into reports: only plain printable characters are kept (no
 # quotes, $, backquotes, backslashes, < > & for kdialog's rich text, or control characters)
 hd_clean() {
-    printf '%s' "$1" | LC_ALL=C tr -cd 'A-Za-z0-9 ._:/+()#,=-' | cut -c1-64 | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+    # (review 16-D N6: no leading "-", which a program could read as an option)
+    printf '%s' "$1" | LC_ALL=C tr -cd 'A-Za-z0-9 ._:/+()#,=-' | cut -c1-64 | sed 's/^[[:space:]-]*//; s/[[:space:]]*$//'
+}
+# Output of other programs shown or written into a report (os-prober, efibootmgr, lsblk
+# labels, registry values): control characters removed, tabs and new lines kept (review N4)
+hd_noctl() { LC_ALL=C tr -d '\000-\010\013-\037\177'; }
+# A new file PREFIX[-N]SUFFIX created here (noclobber: never an existing file or a link left
+# in a shared folder); prints its path (review 16-D N8)
+hd_newfile() {
+    local p=$1 x=$2 n=0 f
+    while [ $n -lt 100 ]; do
+        f=$p$([ $n -gt 0 ] && echo "-$n")$x
+        if ( set -C; : > "$f" ) 2>/dev/null; then echo "$f"; return 0; fi
+        n=$((n + 1))
+    done
+    return 1
 }
 # wave16 GD end
 
@@ -154,11 +169,17 @@ hd_is_system() {
     return 1
 }
 
-# What identifies the disk itself, not its name: device number, size and serial. Taken when
-# the user is asked and compared again just before the tool starts (review 16-D 5).
+# What identifies the disk itself, not its name: device numbers (of it and its disk), size and
+# serial; a disk without a serial adds its partition table's ID and a hash of its first 4 KiB.
+# Taken when the user is asked and compared again before the tool starts (review 16-D 5, N3).
 hd_ident() {
-    local n=${1#/dev/}
-    printf '%s %s %s\n' "$(cat "/sys/class/block/$n/dev" 2>/dev/null)" "$(hd_size_bytes "$n")" "$(hd_serial "$n")"
+    local n=${1#/dev/} d s x=""
+    d=$(hd_parent "$n")
+    s=$(hd_serial "$d")
+    if [ "$s" = unknown ]; then
+        x=" $(hd_root blkid -p -o value -s PTUUID "/dev/$d" 2>/dev/null | head -1) $(hd_root dd if="/dev/$d" bs=4096 count=1 2>/dev/null | sha256sum | cut -c1-16)"
+    fi
+    printf '%s %s %s %s%s\n' "$(cat "/sys/class/block/$n/dev" 2>/dev/null)" "$(cat "/sys/class/block/$d/dev" 2>/dev/null)" "$(hd_size_bytes "$n")" "$s" "$x"
 }
 # wave16 GD end
 
@@ -171,6 +192,20 @@ hd_in_use() {
     [ -n "$mm" ] && awk -v mm="$mm" '$3 == mm { f = 1 } END { exit !f }' /proc/self/mountinfo 2>/dev/null && return 0
     [ -n "$(ls -A "/sys/class/block/$n/holders" 2>/dev/null)" ] && return 0
     return 1
+}
+# Whether a disk or any of its partitions is in use (before writing over the whole disk)
+hd_any_in_use() {
+    local d p
+    d=$(hd_parent "$1")
+    hd_in_use "$d" && return 0
+    for p in $(cd "/sys/class/block/$d" 2>/dev/null && ls -d "$d"* 2>/dev/null); do hd_in_use "$p" && return 0; done
+    return 1
+}
+# The disk (name) holding a file or folder, if it is on a disk's partition (not the pool)
+hd_disk_of() {
+    local src
+    src=$(df --output=source -- "$1" 2>/dev/null | tail -1)
+    case $src in /dev/*) hd_parent "$(basename "$(realpath "$src")")" ;; *) return 1 ;; esac
 }
 # wave16 GD end
 

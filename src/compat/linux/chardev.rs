@@ -89,6 +89,14 @@ pub trait CharDevice: Send + Sync {
     /// 64-bit device number.
     fn rdev(&self) -> u64;
 
+    // wave16 GD begin (review 16-D N1)
+    /// Whether the open may read and write, for record locks (`F_RDLCK` needs read, `F_WRLCK`
+    /// write access; `EBADF` otherwise). Devices that do not track it count as both.
+    fn lock_access(&self) -> (bool, bool) {
+        (true, true)
+    }
+    // wave16 GD end
+
     /// Returns the filesystem path of the device node.
     ///
     /// # Returns

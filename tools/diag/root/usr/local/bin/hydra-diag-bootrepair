@@ -4,8 +4,9 @@
 # safety prompt: a firmware boot entry for Windows, the boot order, a standard MBR boot code.
 . /usr/local/lib/hydra-diag/lib.sh
 [ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
-echo "== Systems found (os-prober)"; os-prober 2>/dev/null || echo "(none found)"
-echo; echo "== Firmware boot entries (efibootmgr)"; efibootmgr -v 2>&1
+# (review 16-D N4: what other systems' disks hold is shown without control characters)
+echo "== Systems found (os-prober)"; { os-prober 2>/dev/null || echo "(none found)"; } | hd_noctl
+echo; echo "== Firmware boot entries (efibootmgr)"; efibootmgr -v 2>&1 | hd_noctl
 echo; echo "== EFI partitions"
 for p in $(hd_parts); do
     t=$(hd_root blkid -o value -s PART_ENTRY_TYPE "/dev/$p" 2>/dev/null)

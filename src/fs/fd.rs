@@ -1242,7 +1242,14 @@ impl FdTable {
                 crate::compat::linux::locks::closed(ino);
             }
             // wave16 GD: a device's locks (ntfs-3g's on /dev/sdXN) go as a file's do
-            FileDescriptor::Device(d) if by_owner => crate::compat::linux::locks::device_closed(&d),
+            // (and at the process's end, review 16-D N1: its flock and OFD locks still go)
+            FileDescriptor::Device(d) => {
+                if by_owner {
+                    crate::compat::linux::locks::device_closed(&d)
+                } else {
+                    crate::compat::linux::locks::device_released(&d)
+                }
+            }
             _ => {}
         }
         Ok(())

@@ -54,7 +54,10 @@ TOOLS = [
     ("antivirus", "rkhunter", "Rootkit Hunter", "Looks for rootkits on this system (rkhunter --check)", "root", "rkhunter --check --sk", "security-medium"),
     ("antivirus", "chkrootkit", "chkrootkit", "Looks for rootkits (also on a mounted Linux disk: chkrootkit -r DIR)", "root", "chkrootkit", "security-medium"),
     # Backup
-    ("backup", "clonezilla", "Clonezilla", "Disk and partition images and clones (partclone)", "guard", "--all --root --action 'clone or restore disks and partitions (Clonezilla can overwrite a disk)' -- clonezilla", "drive-harddisk"),
+    # (review 16-D 3: Clonezilla's own menu reaches every disk, Hydra's too: it is started for
+    # the one disk chosen, to save it as an image or to restore an image onto it)
+    ("backup", "clonezilla-save", "Clonezilla: save a disk as an image", "Image of one disk into /home/partimag (partclone; open the target disk for writing there first)", "guard", "--pick-disk --root --action 'read this disk into the Clonezilla image hydra-image in /home/partimag (the disk itself is only read)' -- ocs-sr -q2 -c -j2 -z1p -i 4096 -sfsck -senc -p true savedisk hydra-image {name}", "drive-harddisk"),
+    ("backup", "clonezilla-restore", "Clonezilla: restore an image onto a disk", "Writes the image hydra-image from /home/partimag onto one disk (asks first)", "guard", "--pick-disk --strict --root --action 'overwrite the whole disk with the Clonezilla image hydra-image' -- ocs-sr -g auto -e1 auto -e2 -c -r -j2 -p true restoredisk hydra-image {name}", "drive-harddisk"),
     ("backup", "image", "Image this disk", "Copies a disk into an image file with GNU ddrescue (resumable)", "term", "hydra-diag-image", "document-save"),
     ("backup", "restore", "Restore a disk image", "Writes an image file back onto a disk (asks first)", "term", "bash -c 'read -rp \"Image file: \" f && hydra-diag-image --restore \"$f\"'", "document-revert"),
     ("backup", "fsarchiver", "FSArchiver", "File system archives (fsarchiver savefs/restfs)", "root", "bash -c 'fsarchiver --help; exec bash'", "package-x-generic"),

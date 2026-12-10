@@ -200,7 +200,8 @@ fn dev_of(fd: i32) -> Option<(u64, usize, bool, bool)> {
     crate::task::with_current_fds_mut(|fds| match fds.get(fd as usize) {
         Some(crate::fs::FileDescriptor::Device(d)) => {
             let rdev = d.rdev();
-            (rdev != 0).then(|| (dev_ino(rdev), alloc::sync::Arc::as_ptr(d) as *const () as usize, true, true))
+            let (r, w) = d.lock_access();
+            (rdev != 0).then(|| (dev_ino(rdev), alloc::sync::Arc::as_ptr(d) as *const () as usize, r, w))
         }
         _ => None,
     })
@@ -216,6 +217,17 @@ pub fn device_closed(d: &alloc::sync::Arc<dyn super::chardev::CharDevice>) {
         return;
     }
     closed(dev_ino(rdev));
+    device_released(d);
+}
+
+/// A descriptor of device `d` went away, by its owner or not (the process ended: `close_all`):
+/// the open's flock and OFD locks go with its last descriptor (review 16-D N1; an ntfs-3g that
+/// was killed no longer leaves its partition locked, and a new open at the same address does
+/// not find its locks).
+pub fn device_released(d: &alloc::sync::Arc<dyn super::chardev::CharDevice>) {
+    if !ANY.load(Ordering::Relaxed) || d.rdev() == 0 {
+        return;
+    }
     // (the caller still holds this descriptor's reference: 1 = no other descriptor shares the open)
     if alloc::sync::Arc::strong_count(d) == 1 {
         release_file(alloc::sync::Arc::as_ptr(d) as *const () as usize);

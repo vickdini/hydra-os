@@ -49,6 +49,18 @@ check "the drive's text runs nothing" test ! -e "$T/pwned" -a ! -e "$T/pwned2"
 bash -c "echo '$evil'" > /dev/null 2>&1
 check "(the old checkup line would have run it)" test -e "$T/pwned"
 
+# round 2, N6: no leading "-" (an option for kdialog or another program)
+check "a leading - is removed" test "$(hd_clean '--help me')" = "help me"
+# N4: control characters out of other programs' output, tabs and new lines kept
+out=$(printf 'a\tb\e[2Jc\rd\n' | hd_noctl)
+check "control characters removed (tab, new line kept)" test "$out" = "$(printf 'a\tb[2Jcd')"
+# N8: new files only; a second one in the same minute gets a suffix; a link is never written through
+f1=$(hd_newfile "$T/rep" .txt) && f2=$(hd_newfile "$T/rep" .txt)
+check "a second report gets its own file" test "$f1" = "$T/rep.txt" -a "$f2" = "$T/rep-1.txt"
+ln -s "$T/victim" "$T/lnk.txt"
+f3=$(hd_newfile "$T/lnk" .txt)
+check "a link left there is not written through" test "$f3" = "$T/lnk-1.txt" -a ! -e "$T/victim"
+
 # 4: the system disk check fails closed
 check "no udev record: counted as the system disk" hd_is_system sdz
 echo "E:ID_SERIAL=x" > "$HD_UDEV/b8:250"
@@ -65,8 +77,10 @@ INST=$HERE/install-diag-tools.sh
 echo payload > "$T/p.tar.gz"
 out=$(bash "$INST" "$T/p.tar.gz" 2>&1)
 check "installer: no hash, nothing installed" grep -q "FAILED (no payload checksum)" <<< "$out"
-out=$(bash "$INST" "$T/p.tar.gz" http://example.invalid/p.sha256 2>&1)
-check "installer: hash over plain http refused" grep -q "FAILED (payload checksum over http)" <<< "$out"
+for h in http://example.invalid/p.sha256 https://example.invalid/p.sha256 "$T/p.sha256" abc; do
+    out=$(bash "$INST" "$T/p.tar.gz" "$h" 2>&1)
+    check "installer: '$h' as the hash refused" grep -q "FAILED (payload checksum not a hash)" <<< "$out"
+done
 if [ "$(id -u)" = 0 ]; then
     out=$(HD_DIAG_STATE=$T/state bash "$INST" "$T/p.tar.gz" "$(printf '0%.0s' {1..64})" 2>&1)
     check "installer: a wrong hash stops before apt" grep -q "FAILED (payload checksum)" <<< "$out"

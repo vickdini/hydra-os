@@ -1329,6 +1329,10 @@ pub mod linux_stubs {
             let rdev = d.rdev();
             LOCKS.with_borrow_mut(|v| v.push(("device_closed", rdev)));
         }
+        pub fn device_released(d: &alloc::sync::Arc<dyn super::chardev::CharDevice>) {
+            let rdev = d.rdev();
+            LOCKS.with_borrow_mut(|v| v.push(("device_released", rdev)));
+        }
     }
 
     /// *stub* Resource limits.

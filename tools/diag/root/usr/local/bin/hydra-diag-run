@@ -5,7 +5,7 @@
 #   hydra-diag-run --action TEXT [--strict] [--root] [--tool NAME]
 #                  (--disk DEV | --pick-disk | --pick-part | --all) -- COMMAND [ARGS...]
 #
-# "{}" in the command becomes the chosen device (/dev/sdb). The command runs as root
+# "{}" in the command becomes the chosen device (/dev/sdb), "{name}" its name (sdb). The command runs as root
 # (--root is kept for compatibility).
 # Refused or cancelled: the command is not started and the status is 1.
 . /usr/local/lib/hydra-diag/lib.sh
@@ -48,7 +48,7 @@ fi
 # wave16 GD end
 ARGS=()
 for a in "$@"; do
-    if [ "$DEV" != all ]; then a=${a//\{\}//dev/$DEV}; fi
+    if [ "$DEV" != all ]; then a=${a//\{name\}/$DEV}; a=${a//\{\}//dev/$DEV}; fi
     ARGS+=("$a")
 done
 if [ $ROOT = 1 ] && [ "$(id -u)" != 0 ]; then exec sudo "${ARGS[@]}"; fi

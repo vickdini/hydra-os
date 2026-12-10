@@ -208,6 +208,10 @@ impl BlockFile {
 }
 
 impl CharDevice for BlockFile {
+    // wave16 GD: the open's access mode, for record locks
+    fn lock_access(&self) -> (bool, bool) {
+        (self.read, self.write)
+    }
     fn read(&self, buf: &mut [u8]) -> i64 {
         let at = *self.pos.lock();
         let r = self.pread(buf, at).unwrap_or(EIO);

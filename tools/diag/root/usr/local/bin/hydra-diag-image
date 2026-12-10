@@ -9,8 +9,17 @@
 [ "$(id -u)" = 0 ] || exec sudo -E "$0" "$@"
 if [ "${1:-}" = --restore ]; then
     IMG=${2:?image file}; DEV=${3#/dev/}
-    [ -n "$DEV" ] || DEV=$(hd_pick_disk "Write the image onto which disk?") || exit 1
-    hydra-diag-confirm --strict --tool "Restore an image" --action "overwrite the whole disk with the image $(basename "$IMG")" "$DEV" || exit 1
+    # wave16 GD begin (review 16-D N3, N6, 17): a plain image file, not on the target disk;
+    # the target a whole disk that is not open; the prompt rechecks its identity
+    [ -f "$IMG" ] && [ ! -L "$IMG" ] || hd_die "$IMG is not an image file"
+    NAME=$(hd_clean "$(basename -- "$IMG")"); NAME=${NAME:-the image}
+    [ -n "$DEV" ] || DEV=$(hd_pick_disk "Write $NAME onto which disk?") || exit 1
+    [ -e "$HD_SYSBLOCK/$DEV" ] || hd_die "$DEV is not a whole disk"
+    [ "$(hd_disk_of "$IMG")" = "$DEV" ] && hd_die "the image is on $DEV itself"
+    hd_any_in_use "$DEV" && hd_die "$DEV is open (a partition is mounted or in use): close it first"
+    hydra-diag-confirm --strict --tool "Restore an image" --action "overwrite the whole disk with the image $NAME" "$DEV" || exit 1
+    hd_any_in_use "$DEV" && hd_die "$DEV was opened meanwhile: nothing was changed"
+    # wave16 GD end
     exec ddrescue -f "$IMG" "/dev/$DEV" "$IMG.restore.map"
 fi
 SRC=${1#/dev/}

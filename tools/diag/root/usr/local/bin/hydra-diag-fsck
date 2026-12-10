@@ -6,6 +6,8 @@ DEV=${1#/dev/}
 [ -n "$DEV" ] || DEV=$(hd_pick_part "Which partition should be checked?") || exit 1
 # wave16 GD (review 16-D 7): never check or repair an open file system
 [ -e "/sys/class/block/$DEV" ] || hd_die "no such partition: $DEV"
+# (review 16-D N5: Hydra's own disk is never checked here)
+hd_is_system "$DEV" && hd_die "$DEV is on Hydra's own system disk: refused"
 if hd_in_use "$DEV"; then
     hd_die "/dev/$DEV is open (mounted or in use): close it first (Close opened disks), then check it"
 fi
@@ -29,4 +31,6 @@ printf 'Repair it now? (y/N): '; read -r a
 # a repair rewrites the file system: the name must be typed; opened meanwhile: refused
 hydra-diag-confirm --strict --tool "fsck" --action "repair the $FS file system (the repair can delete damaged files)" "$DEV" || exit 1
 hd_in_use "$DEV" && hd_die "/dev/$DEV was opened meanwhile: nothing was changed"
+# (review 16-D N3: the repair was chosen for the file system found before the question)
+[ "$(hd_fstype "$DEV")" = "$FS" ] || hd_die "/dev/$DEV changed meanwhile (no longer $FS): nothing was changed"
 "${fix[@]}"

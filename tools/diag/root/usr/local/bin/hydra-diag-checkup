@@ -31,12 +31,15 @@ STAMP=$(date +%Y-%m-%d-%H%M)
 BASE=$OUT/hydra-checkup-$STAMP
 # wave16 GD begin (review 16-D 12): root writes the report into a folder others may write
 # to (/var/tmp): new files only (noclobber: never through a link someone left there)
-n=1
-while [ -e "$BASE.txt" ] || [ -L "$BASE.txt" ] || [ -e "$BASE.html" ] || [ -L "$BASE.html" ]; do
-    BASE=$OUT/hydra-checkup-$STAMP-$n; n=$((n + 1))
+# (review 16-D N8: another checkup in the same minute takes the next suffix)
+n=0
+while :; do
+    TXT=$(hd_newfile "$BASE$([ $n -gt 0 ] && echo "-h$n")" .txt) || hd_die "cannot create the report in $OUT"
+    HTML=${TXT%.txt}.html
+    ( set -C; : > "$HTML" ) 2>/dev/null && break
+    rm -f "$TXT"; n=$((n + 1))
+    [ $n -lt 20 ] || hd_die "cannot create the report in $OUT"
 done
-TXT=$BASE.txt HTML=$BASE.html
-( set -C; : > "$TXT" && : > "$HTML" ) || hd_die "cannot create the report in $OUT"
 # wave16 GD end
 SUMMARY=()   # "STATE|what|detail"
 sec_n=0
@@ -50,7 +53,7 @@ section() {
     local f=$SECTIONS/$(printf '%03d' $sec_n)
     echo "$title" > "$f.title"
     echo "== $title" >&2
-    { timeout 300 bash -c "$*" 2>&1 || echo "(status $?)"; } | tr -d '\r' > "$f.out"
+    { timeout 300 bash -c "$*" 2>&1 || echo "(status $?)"; } | hd_noctl > "$f.out"   # (review 16-D N4: no control characters, \r included)
     { printf '\n==== %s ====\n' "$title"; cat "$f.out"; } >> "$TXT"
 }
 

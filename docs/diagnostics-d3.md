@@ -51,18 +51,25 @@ Hardening after review round 1:
   ZFS volume), one without a readable udev record, one with a partition mounted at `/` or
   `/boot`, or one with a partition labelled with the name of the pool `/` comes from, counts
   as Hydra's own.
-- `hydra-diag-run` notes each disk's device number, size and serial before the question and
-  compares them just before the tool starts: a disk swapped meanwhile stops it.
-- GParted and TestDisk are started for the one disk chosen. Clonezilla still sees every disk
-  (it picks its own source and target): the prompt names Hydra's own disk and the user must
-  type `YES`.
-- The file system check refuses a partition that is open (mounted or held); a repair needs
-  the name typed. The image tool refuses a device as target, a folder on the disk being
+- `hydra-diag-confirm` notes each disk's device numbers, size and serial (a disk without a
+  serial: also its partition table ID and a hash of its first 4 KiB) before the question and
+  compares them after the answer; `hydra-diag-run` also from the disk's choice to the start.
+  A disk swapped meanwhile refuses. Every caller (writing an image, restoring one, the
+  password reset, opening for writing, the file system repair) goes through it.
+- GParted and TestDisk are started for the one disk chosen. Clonezilla is started (`ocs-sr`)
+  for one disk too: "save a disk as an image" and "restore an image onto a disk" (strict).
+  "all" as the device is refused whenever Hydra's own system disk is among the disks.
+- The file system check refuses Hydra's own disk and a partition that is open (mounted or
+  held); a repair needs the name typed and is refused if the file system changed meanwhile.
+  Writing a boot image or restoring an image refuses a target that is open or holds the image. The image tool refuses a device as target, a folder on the disk being
   imaged and one on Hydra's own system. The Windows password reset keeps its SAM copy in a
   root-only folder (`/var/lib/hydra-diag/sam-backup`), stops if the copy fails or the SAM file
   is a link, and the boot order repair takes only a four-hex-digit entry that exists.
-- Root writes no file under a fixed name in `/var/tmp` (the checkup report is a new file
-  only; virus scan logs and the installer's work folder come from `mktemp`).
+- Root writes no file under a fixed name in `/var/tmp` (the checkup and Windows reports are
+  new files only, a second one the same minute gets a suffix; virus scan logs and the
+  installer's work folder come from `mktemp`). Other programs' output in reports and on the
+  screen (os-prober, efibootmgr, lsblk labels, registry values) has its control characters
+  removed.
 - `tools/diag/test-diag.sh` tests the helpers in any Linux (WSL): cleaning, the fail-closed
   system disk test, the installer's hash refusals.
 
@@ -162,7 +169,7 @@ and, for wipes, a second window where the disk's name must be typed.
 
 - `fuse` and `fuseblk` in `/proc/filesystems`; `fuseblk` mounts (ntfs-3g picks fuseblk).
 - FUSE protocol 7.18 with `FUSE_IOCTL_DIR` (libfuse 3 reads it only from 7.18; fuse2fs stops without it).
-- `fcntl` and `flock` locks on block and character devices: ntfs-3g, partclone and ntfsfix lock `/dev/sdXN`. Each device has its own entry in the lock table (by device number), released when the descriptor closes; two programs cannot both hold a write lock on one partition.
+- `fcntl` and `flock` locks on block and character devices: ntfs-3g, partclone and ntfsfix lock `/dev/sdXN`. Each device has its own entry in the lock table (by device number); flock and OFD locks go with the open's last descriptor, also when the process ends (a killed ntfs-3g leaves nothing locked); a read-only open cannot take a write lock (`EBADF`). Two programs cannot both hold a write lock on one partition.
 - `/proc/partitions` (fsarchiver, inxi, some partitioners).
 
 ## Deploy
@@ -170,9 +177,8 @@ and, for wipes, a second window where the disk's name must be typed.
 1. `tools/diag/make-payload.sh` writes `scratch/hydra-diag-files.tar.gz` (+ `.sha256`).
 2. Serve it and `tools/diag/install-diag-tools.sh` over HTTP; in the pool's Ubuntu root, as root:
    `bash install-diag-tools.sh http://HOST/hydra-diag-files.tar.gz SHA256`, where SHA256 is the
-   hash from `hydra-diag-files.tar.gz.sha256` (64 hex digits, given on the command line; a local
-   `.sha256` file or an https URL of one also works). Without the hash, or with one fetched over
-   plain http, it installs nothing. It ends with `HYDRA-DIAG-TOOLS OK (+N MiB)` or
+   hash from `hydra-diag-files.tar.gz.sha256` (the 64 hex digits themselves, on the command
+   line; no file or URL, since a fetched hash could be redirected). Without it nothing is installed. It ends with `HYDRA-DIAG-TOOLS OK (+N MiB)` or
    `PARTIAL: ...`; running it again only fixes what is missing.
    `PARTIAL: checksum:offlineregistryview ...` (or another NirSoft tool) is expected from time to
    time: NirSoft publishes new versions under the same unversioned URL, so the pinned hash goes

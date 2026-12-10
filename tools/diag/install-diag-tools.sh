@@ -6,9 +6,8 @@
 #   bash install-diag-tools.sh PAYLOAD SHA256
 #
 # PAYLOAD is hydra-diag-files.tar.gz (tools/diag/make-payload.sh), a local path or an http(s)
-# URL. SHA256 is required: the payload's hash itself (64 hex digits; the deploy passes the one
-# make-payload.sh wrote), or a local .sha256 file, or an https URL of one. Without it, or with
-# a plain-http hash for the payload, nothing is installed.
+# URL. SHA256 is required: the payload's hash itself, 64 hex digits (the deploy passes the one
+# make-payload.sh wrote into hydra-diag-files.tar.gz.sha256). Without it nothing is installed.
 #
 # What it does, each step safe to run again:
 #   1. the payload: the package list, the pinned downloads list and the files (the
@@ -27,12 +26,15 @@ PAYLOAD=${1:?usage: install-diag-tools.sh PAYLOAD SHA256}
 SUMS=${2:-}
 # wave16 GD begin (review 16-D 2, 12): the payload's hash is required; root works in a new
 # private folder (no fixed name in /var/tmp)
-case $SUMS in
-    "") echo "install-diag-tools: the payload's SHA-256 is required (second argument: the hash, or its .sha256 file)"
-        echo "HYDRA-DIAG-TOOLS FAILED (no payload checksum)"; exit 1 ;;
-    http://*) echo "install-diag-tools: a hash fetched over plain http proves nothing: give the hash itself"
-        echo "HYDRA-DIAG-TOOLS FAILED (payload checksum over http)"; exit 1 ;;
-esac
+# (review 16-D N2: only the hash itself, never one fetched: a fetch can be redirected)
+if [ -z "$SUMS" ]; then
+    echo "install-diag-tools: the payload's SHA-256 is required (second argument: 64 hex digits)"
+    echo "HYDRA-DIAG-TOOLS FAILED (no payload checksum)"; exit 1
+fi
+if ! [[ $SUMS =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "install-diag-tools: the second argument must be the SHA-256 itself (64 hex digits), not a file or URL"
+    echo "HYDRA-DIAG-TOOLS FAILED (payload checksum not a hash)"; exit 1
+fi
 [ "$(id -u)" = 0 ] || { echo "install-diag-tools: run as root"; exit 1; }
 umask 022
 W=$(mktemp -d /var/tmp/hydra-diag-install.XXXXXX) || { echo "HYDRA-DIAG-TOOLS FAILED (work folder)"; exit 1; }
@@ -58,14 +60,7 @@ fetch() { # SRC DEST
 
 # 1. the payload
 fetch "$PAYLOAD" "$W/payload.tar.gz" || { say "cannot fetch $PAYLOAD"; echo "HYDRA-DIAG-TOOLS FAILED (payload)"; exit 1; }
-if [[ $SUMS =~ ^[0-9a-fA-F]{64}$ ]]; then
-    want=${SUMS,,}
-elif fetch "$SUMS" "$W/payload.sha256" 2>/dev/null; then
-    want=$(cut -c1-64 "$W/payload.sha256" | tr A-F a-f)
-else
-    say "cannot fetch the checksum $SUMS"; echo "HYDRA-DIAG-TOOLS FAILED (payload checksum)"; exit 1
-fi
-[[ $want =~ ^[0-9a-f]{64}$ ]] || { say "not a SHA-256: $want"; echo "HYDRA-DIAG-TOOLS FAILED (payload checksum)"; exit 1; }
+want=${SUMS,,}
 have=$(sha256sum "$W/payload.tar.gz" | cut -c1-64)
 [ "$want" = "$have" ] || { say "payload checksum mismatch ($have, want $want)"; echo "HYDRA-DIAG-TOOLS FAILED (payload checksum)"; exit 1; }
 say "payload checksum OK"
@@ -126,8 +121,9 @@ while read -r name kind sha url <&3; do
             # (the tarball holds one folder, ventoy-VERSION, sometimes under "./"; the old
             # /opt/ventoy goes only once the new one is unpacked and complete)
             rm -rf "$W/vt" && mkdir -p "$W/vt" && tar -xzf "$f" -C "$W/vt" --no-same-owner || ok=0
-            vd=$(dirname "$(find "$W/vt" -maxdepth 3 -name Ventoy2Disk.sh | head -1)")
-            if [ $ok = 1 ] && [ -x "$vd/Ventoy2Disk.sh" ]; then
+            vs=$(find "$W/vt" -maxdepth 3 -name Ventoy2Disk.sh | head -1)
+            vd=""; [ -n "$vs" ] && vd=$(dirname "$vs")   # (review 16-D N9: nothing found: no folder)
+            if [ $ok = 1 ] && [ -n "$vd" ] && [ -x "$vd/Ventoy2Disk.sh" ]; then
                 rm -rf /opt/ventoy.new && mv "$vd" /opt/ventoy.new && rm -rf /opt/ventoy && mv /opt/ventoy.new /opt/ventoy || ok=0
             else
                 ok=0
