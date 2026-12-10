@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 static int fails;
+static int execd; // the exec'd child (see main)
 
 static void ok(int c, const char *what) {
     printf("%s %s\n", c ? "ok  " : "FAIL", what);
@@ -49,6 +50,25 @@ static void open_kinds(void) {
     if (open("/dev/null", O_RDWR) < 0) perror("null");
 }
 
+// Chromium's credentials.cc ChrootToSafeEmptyDir: a helper sharing the file system context
+// (CLONE_FS) chroots to /proc/self/fdinfo/; the caller's root changes with it.
+static int chroot_helper(void *a) {
+    (void)a;
+    if (chroot("/proc/self/fdinfo/") != 0 || chdir("/") != 0) _exit(1);
+    _exit(0);
+}
+
+static int chroot_to_fdinfo(void) {
+    static char st[64 * 1024];
+    pid_t p = clone(chroot_helper, st + sizeof st, CLONE_FS | SIGCHLD, NULL);
+    if (p < 0) return -1;
+    int s = 0;
+    if (waitpid(p, &s, 0) != p) return -1;
+    return WIFEXITED(s) && WEXITSTATUS(s) == 0 ? 0 : -1;
+}
+
+static int walk_fds(const char *who, int proc_fd, int self_fd);
+
 // proc_util.cc's walk; returns the number of entries that did not stat.
 static int walk(const char *who) {
     char m[160];
@@ -63,7 +83,24 @@ static int walk(const char *who) {
     char lk[64];
     ssize_t n = readlinkat(proc_fd, "self", lk, sizeof lk - 1);
     if (n > 0) { lk[n] = 0; printf("     %s: /proc/self -> %s (getpid %d)\n", who, lk, getpid()); }
-    DIR *d = fdopendir(dup(self_fd));
+    int bad = walk_fds(who, proc_fd, self_fd);
+    if (strcmp(who, "inside") == 0 && !execd) {
+        // then as the zygote does: chroot away, and walk again through the same descriptors
+        char m2[160];
+        int r = chroot_to_fdinfo();
+        snprintf(m2, sizeof m2, "%s: chroot to /proc/self/fdinfo/ by a CLONE_FS helper", who);
+        ok(r == 0, m2);
+        if (r == 0) bad += walk_fds("inside, chrooted", proc_fd, self_fd);
+    }
+    return bad;
+}
+
+static int walk_fds(const char *who, int proc_fd, int self_fd) {
+    char m[160];
+    (void)proc_fd;
+    int dd = dup(self_fd);
+    lseek(dd, 0, SEEK_SET);
+    DIR *d = fdopendir(dd);
     int bad = 0, seen = 0;
     struct dirent *de;
     while (d && (de = readdir(d))) {
@@ -88,8 +125,15 @@ static int walk(const char *who) {
     return bad;
 }
 
+static char self_exe[256];
+
 static int child(void *arg) {
-    (void)arg;
+    // the second run execs itself first, as Chromium's zygote is exec'd after its clone
+    if (arg) {
+        execl(self_exe, self_exe, "--inside", (char *)NULL);
+        perror("execl");
+        return 1;
+    }
     char m[64];
     snprintf(m, sizeof m, "inside: getpid is 1 (%d)", getpid());
     ok(getpid() == 1, m);
@@ -98,8 +142,16 @@ static int child(void *arg) {
     return fails ? 1 : 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "--inside")) {
+        execd = 1; // (no ID maps were written: execve dropped the namespace's capabilities)
+        int r = child(NULL);
+        printf("%s\n", r ? "EXEC'D CHILD FAILED" : "exec'd child ok");
+        return r;
+    }
+    ssize_t n = readlink("/proc/self/exe", self_exe, sizeof self_exe - 1);
+    if (n > 0) self_exe[n] = 0;
     open_kinds();
     walk("outside");
     static char stack[256 * 1024];
@@ -109,6 +161,13 @@ int main(void) {
         int st = 0;
         waitpid(pid, &st, 0);
         ok(WIFEXITED(st) && WEXITSTATUS(st) == 0, "inside checks");
+    }
+    pid = clone(child, stack + sizeof stack, CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | SIGCHLD, (void *)1);
+    ok(pid > 0, "clone + execve(NEWUSER|NEWPID|NEWNET)");
+    if (pid > 0) {
+        int st = 0;
+        waitpid(pid, &st, 0);
+        ok(WIFEXITED(st) && WEXITSTATUS(st) == 0, "inside checks after execve");
     }
     puts(fails ? "PROCFD NS TEST FAILED" : "PROCFD NS TEST PASSED");
     return fails ? 1 : 0;

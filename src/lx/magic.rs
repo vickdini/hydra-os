@@ -222,8 +222,9 @@ pub fn forget_thread(tid: u64) {
 enum Obj {
     /// A node: inode, mount, directory?, shown path, `(namespace, root, root mount)` it lives in.
     Node(u64, usize, bool, String, (u64, u64, usize)),
-    /// Named by an absolute path in `(namespace, root, root mount)`.
-    Named(String, (u64, u64, usize)),
+    /// Named by an absolute path in `(namespace, root, root mount)`; wave16 GS: and the
+    /// descriptor, for a link to an open file (its `stat` is answered from the file).
+    Named(String, (u64, u64, usize), Option<FileDescriptor>),
     /// No node (a pipe, memfd, socket, ...): the descriptor.
     Anon(FileDescriptor),
 }
@@ -250,7 +251,7 @@ fn walkable(ino: u64) -> bool {
 fn named(path: String, ctx: (u64, u64, usize), desc: &FileDescriptor) -> Obj {
     match super::magic_rules::proc_pid_in(&path) {
         Some((pid, _)) if crate::compat::linux::ns::pid_to_caller(pid) == 0 => Obj::Anon(desc.clone()),
-        _ => Obj::Named(path, ctx),
+        _ => Obj::Named(path, ctx, Some(desc.clone())),
     }
 }
 // wave16 GS end
@@ -296,7 +297,7 @@ fn object(pid: u64, obj: u64) -> Result<Obj, i64> {
             if walkable(t.cwd_ino) && !crate::lx::fileh::pseudo_path(&t.cwd_path) {
                 Ok(Obj::Node(t.cwd_ino, t.cwd_mnt, true, t.cwd_path.clone(), ctx))
             } else {
-                Ok(Obj::Named(t.cwd_path.clone(), ctx))
+                Ok(Obj::Named(t.cwd_path.clone(), ctx, None))
             }
         }
         LX_MAGIC_ROOT => {
@@ -317,7 +318,7 @@ fn object(pid: u64, obj: u64) -> Result<Obj, i64> {
             if !exe.starts_with('/') {
                 return Err(ENOENT);
             }
-            Ok(Obj::Named(exe, ctx))
+            Ok(Obj::Named(exe, ctx, None))
         }
         _ => Err(EINVAL),
     }
@@ -460,9 +461,16 @@ fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<F
         // rules see the file's place, as for any open; a directory is checked from itself)
         Obj::Node(_, _, false, shown, ctx) if c.ll_dom != 0 && shown.starts_with('/') => (magic_text(Some(&shown), false, rest), ctx, String::new(), None),
         Obj::Node(ino, mnt, is_dir, shown, ctx) => (magic_text(None, is_dir, rest), ctx, shown, Some((ino, mnt, is_dir))),
+        // wave16 GS: `stat` of the open file itself (no path below the link) is
+        // answered from the descriptor, as Linux does: its name may not lead to it from the
+        // process's root any more (Chromium's zygote chroots to /proc/self/fdinfo/, then
+        // checks every descriptor it holds)
+        Obj::Named(_, _, Some(desc)) if rest.is_empty() && matches!(c.nr, 4 | 262 | 332) => {
+            return Ok(Follow::Answer(anon(c, desc, pid)));
+        }
         // wave16 GS: a /proc directory a handle keeps by the system-wide number is walked by the
         // caller's number of that process (lx-proc reads /proc numbers in the reader's PID view)
-        Obj::Named(name, ctx) => {
+        Obj::Named(name, ctx, _) => {
             let name = super::magic_rules::proc_path_in_view(&name, crate::compat::linux::ns::pid_to_caller);
             (magic_text(Some(&name), false, rest), ctx, String::new(), None)
         }

@@ -669,6 +669,11 @@ fn readlink(cx: &Cx, target: Target) -> Option<i64> {
 // wave11 GP begin
 /// The caller's process and thread IDs as its PID namespace shows them.
 fn own_ids(cx: &Cx) -> (u64, u64) {
+    // wave16 GS: the kernel's own number of the caller (its getpid): in a PID namespace it
+    // differs from the system-wide one, also on calls that carry no namespace ids
+    if cx.c.vtgid != 0 && cx.c.vtgid != cx.c.tgid {
+        return (cx.c.vtgid, cx.c.tid);
+    }
     if cx.c.pid_ns == 0 {
         return (cx.c.tgid, cx.c.tid);
     }
