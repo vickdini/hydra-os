@@ -998,6 +998,12 @@ fn kill_or_signal(ctx: &mut ExceptionContext, sig: u32) {
 /// * `ctx` - CPU exception register context.
 fn dispatch_exception(ctx: &mut ExceptionContext) {
     match ctx.vector {
+        // wave16 GI begin: a 32-bit program's system call
+        INT80_VECTOR if (ctx.cs & 3) == 3 && crate::compat::linux::ia32::is_current() => {
+            crate::compat::linux::ia32::int80(ctx, CURRENT_TRAP_FPU.load(Ordering::Acquire));
+            crate::arch::segments::sanitize_frame(&mut ctx.cs, &mut ctx.ss, &mut ctx.rip);
+        }
+        // wave16 GI end
         INT80_VECTOR if (ctx.cs & 3) == 3 && crate::task::current_personality() == crate::task::TaskPersonality::Linux => {
             ctx.rax = crate::compat::linux::ldt::int80(ctx.rax, ctx.rbx) as u64;
             // The call may have deleted the descriptor the caller's ss names

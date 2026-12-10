@@ -282,6 +282,9 @@ pub mod arch {
         // wave13 merge fix: FW's FreeBSD layout (mirror of src/arch/gdt.rs)
         pub const FBSD_UDATA: u16 = 0x3b;
         pub const FBSD_UCODE: u16 = 0x43;
+        // wave16 GI: the TLS entries (a 32-bit program's clone sets one in the child)
+        pub const TLS_ENTRY_MIN: usize = 12;
+        pub const TLS_ENTRIES: usize = 3;
         pub const fn user_cs_ss(fbsd: bool) -> (u16, u16) {
             if fbsd { (FBSD_UCODE, FBSD_UDATA) } else { (USER_CS, USER_DS) }
         }

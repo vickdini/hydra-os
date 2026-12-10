@@ -129,6 +129,19 @@ pub const STACK_SIZE: u64 = 8 * 1024 * 1024;
 /// Top of the top-down mmap area, leaving a 1 GiB gap below the stack.
 pub const MMAP_TOP: u64 = STACK_TOP - STACK_SIZE - 0x4000_0000;
 
+// wave16 GI begin
+/// Top of a 32-bit program's stack: the end of the low window (its 4 GiB are what the
+/// kernel leaves of the first 4 GiB: `[LOW_USER_START, low_user_end())`).
+pub fn stack_top32() -> u64 {
+    low_user_end() - PAGE_SIZE
+}
+
+/// Top of a 32-bit program's top-down mmap area: below its 8 MiB stack and a 64 MiB gap.
+pub fn mmap_top32() -> u64 {
+    stack_top32() - STACK_SIZE - 0x400_0000
+}
+// wave16 GI end
+
 /// Page may be read (`PROT_READ`).
 pub const PROT_READ: u32 = 0x1;
 /// Page may be written (`PROT_WRITE`).
@@ -287,6 +300,11 @@ pub struct Mm {
     /// the arguments there, as the program may have rewritten them (Wine shows the Windows
     /// program's path; setproctitle).
     pub args: (u64, u64, u64),
+    // wave16 GI begin
+    /// A 32-bit (i386) program's address space: `mmap` without a usable hint (and `mremap`)
+    /// place below [`mmap_top32`], and hints past the low window are not taken.
+    pub limit32: bool,
+    // wave16 GI end
 }
 
 /// The address space of the task currently running on the CPU (null for kernel tasks).
@@ -549,6 +567,7 @@ impl Mm {
             brk: 0,
             auxv: Vec::new(),
             args: (0, 0, 0),
+            limit32: false, // wave16 GI
         })
     }
 
@@ -583,6 +602,7 @@ impl Mm {
         child.brk = self.brk;
         child.auxv = self.auxv.clone();
         child.args = self.args;
+        child.limit32 = self.limit32; // wave16 GI
         let areas: Vec<(u64, u64, bool)> = self.vmas.values().map(|v| (v.start, v.end, v.shared)).collect();
         for (start, end, shared) in areas {
             let mut addr = start;
@@ -715,6 +735,19 @@ impl Mm {
     }
 
     fn find_free(&self, len: u64) -> Option<u64> {
+        // wave16 GI: a 32-bit program's mappings stay below its stack in the low window
+        if self.limit32 {
+            return self.find_free_in(len, LOW_USER_START, mmap_top32());
+        }
+        self.find_free_high(len)
+    }
+
+    // wave16 GI begin
+    /// The 64-bit placement (top-down from [`MMAP_TOP`] in the main user area), whatever the
+    /// address space: also the kernel's own mappings above 4 GiB in a 32-bit program's
+    /// (the translation scratch area of `compat::linux::ia32`).
+    pub fn find_free_high(&self, len: u64) -> Option<u64> {
+        let len = page_up(len);
         let mut top = MMAP_TOP;
         for (_, v) in self.vmas.range(..MMAP_TOP).rev() {
             if v.end <= top && top - v.end >= len {
@@ -728,6 +761,7 @@ impl Mm {
             None
         }
     }
+    // wave16 GI end
 
     /// Walks the page tables to the leaf entry for `addr`, optionally creating tables.
     ///
@@ -919,7 +953,9 @@ impl Mm {
             addr
         } else {
             let hint = page_down(addr);
-            if hint != 0 && is_user_range(hint, len) && !self.overlaps(hint, hint + len) {
+            // (wave16 GI: a 32-bit program's hint must leave the mapping in its window)
+            let hint_ok = !self.limit32 || hint.checked_add(len).map_or(false, |e| e <= low_user_end());
+            if hint != 0 && hint_ok && is_user_range(hint, len) && !self.overlaps(hint, hint + len) {
                 hint
             } else {
                 self.find_free(len).ok_or(-ENOMEM)?

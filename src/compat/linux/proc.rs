@@ -2417,7 +2417,10 @@ fn build_frame(regs: &mut UserRegs, fpu: &FpuState, sig: u32, act: &SigAction, o
     // panic), so such a frame is refused and the caller kills the program with SIGSEGV
     // (every personality: Linux, FreeBSD, macOS)
     // The personality hook (wave 5): a FreeBSD or macOS program gets its own system's frame
-    let built = if let Some(other) = crate::personality::frame_builder() {
+    // wave16 GI: a 32-bit program gets i386 frames
+    let built = if super::ia32::is_current() {
+        super::ia32::signal::build(regs, fpu, sig, act, old_mask)
+    } else if let Some(other) = crate::personality::frame_builder() {
         other(regs, fpu, sig, act, old_mask, cs)
     } else {
         build_frame_linux(regs, fpu, sig, act, old_mask, cs)
@@ -2547,6 +2550,21 @@ pub fn take_siginfo(sig: u32) -> ([u8; 128], (u64, u64, u64)) {
     (b, (sender.err, sender.trapno, sender.cr2))
 }
 // wave12 CT end
+
+// wave16 GI begin
+/// [`take_siginfo`] for an i386 frame: the whole `siginfo_t` (a seccomp `SIGSYS` names the
+/// i386 call and `AUDIT_ARCH_I386`), still in the x86_64 layout.
+pub fn take_siginfo_ia32(sig: u32) -> ([u8; 128], (u64, u64, u64)) {
+    let (tid, pid) = current_ids();
+    let s = PROCS.lock().get_mut(&pid).map(|p| take_sender(p, tid, sig)).unwrap_or_default();
+    let mut f = siginfo_of(sig, &s);
+    f[4..8].copy_from_slice(&s.errno.to_le_bytes());
+    if sig == SIGSYS && s.code == SYS_SECCOMP {
+        f[28..32].copy_from_slice(&super::seccomp::AUDIT_ARCH_I386.to_le_bytes());
+    }
+    (f, (s.err, s.trapno, s.cr2))
+}
+// wave16 GI end
 
 /// The calling thread's alternate signal stack: base, size, and whether it is enabled (for
 /// the other personalities' frame builders, `crate::personality`).
@@ -2705,6 +2723,11 @@ pub fn deliver_on_syscall_return(frame: &mut SyscallFrame, fpu: *mut FpuState, o
             // wave15 GM: macOS's _sigtramp takes six arguments (rcx = &siginfo, r8 = &ucontext,
             // r9 = the token): sysretq cannot load rcx, so such a frame leaves by iretq
             crate::personality::leave_signal_frame(&regs, fpu_ref, crate::arch::gdt::user_cs_ss(crate::arch::segments::layout_fbsd()).0);
+            // wave16 GI: a 32-bit program's handler (after a 64-bit call made from 64-bit
+            // code it jumped to) runs as 32-bit code: sysretq cannot go there
+            if super::ia32::is_current() {
+                unsafe { return_to_user(&regs, fpu_ref, crate::arch::gdt::USER32_CS) }
+            }
             frame.rip = regs.rip;
             frame.rsp = regs.rsp;
             frame.rdi = regs.rdi;
@@ -2723,12 +2746,37 @@ pub fn deliver_on_syscall_return(frame: &mut SyscallFrame, fpu: *mut FpuState, o
 /// * `ctx` - Exception register context.
 /// * `fpu` - Pointer to thread's saved FPU state.
 pub fn deliver_on_trap_return(ctx: &mut ExceptionContext, fpu: *mut FpuState) {
+    trap_deliver(ctx, fpu, None)
+}
+
+// wave16 GI begin
+/// [`deliver_on_trap_return`] after a 32-bit program's `int $0x80` call `nr` (`u64::MAX`:
+/// none to restart): an interrupted call (`-ERESTARTSYS` in `rax`) restarts at `eip - 2`
+/// when no handler runs or the handler has `SA_RESTART`, and fails with `EINTR` otherwise.
+pub fn deliver_on_int80_return(ctx: &mut ExceptionContext, fpu: *mut FpuState, nr: u64) {
+    trap_deliver(ctx, fpu, if nr == u64::MAX { None } else { Some(nr) })
+}
+
+/// Whether the call in `ctx` was interrupted for a signal (`restart`: an `int $0x80` call).
+fn interrupted(ctx: &ExceptionContext, restart: Option<u64>) -> Option<u64> {
+    let nr = restart?;
+    (ctx.rax as i64 == ERESTARTSYS || ctx.rax as i64 == ERESTART_RESTARTBLOCK).then_some(nr)
+}
+// wave16 GI end
+
+/// The body of [`deliver_on_trap_return`] (wave16 GI: with the `int $0x80` call to restart).
+fn trap_deliver(ctx: &mut ExceptionContext, fpu: *mut FpuState, restart: Option<u64>) {
     if (ctx.cs & 3) != 3 || fpu.is_null() {
         return;
     }
     let (_, pid) = current_ids();
     let stopped = PROCS.try_lock().map_or(false, |p| p.get(&pid).map_or(false, |p| p.stopped));
     if !stopped && !signal_pending() && !super::ptrace::interrupt_pending() {
+        // wave16 GI: nothing to deliver after all (taken by another thread): restart
+        if let Some(nr) = interrupted(ctx, restart) {
+            ctx.rip -= 2;
+            ctx.rax = nr;
+        }
         return;
     }
     let action = loop {
@@ -2752,9 +2800,25 @@ pub fn deliver_on_trap_return(ctx: &mut ExceptionContext, fpu: *mut FpuState) {
     };
     match action {
         Action::Stop(_) | Action::Trace(..) => unreachable!(),
-        Action::None => {}
+        Action::None => {
+            // wave16 GI: an interrupted int $0x80 call whose signal needed no handler
+            if let Some(nr) = interrupted(ctx, restart) {
+                ctx.rip -= 2;
+                ctx.rax = nr;
+            }
+        }
         Action::Terminate(sig) => die(sig),
         Action::Handler(sig, act, old_mask) => {
+            // wave16 GI begin: an interrupted int $0x80 call
+            if let Some(nr) = interrupted(ctx, restart) {
+                if ctx.rax as i64 == ERESTARTSYS && act.flags & SA_RESTART != 0 {
+                    ctx.rip -= 2;
+                    ctx.rax = nr;
+                } else {
+                    ctx.rax = EINTR as u64;
+                }
+            }
+            // wave16 GI end
             let mut regs = UserRegs {
                 r8: ctx.r8,
                 r9: ctx.r9,
@@ -2782,6 +2846,8 @@ pub fn deliver_on_trap_return(ctx: &mut ExceptionContext, fpu: *mut FpuState) {
             // The handler runs as 64-bit code, whatever was interrupted (wave13 GFW: in the
             // layout of this CPU's task: FreeBSD's 0x43/0x3b for a FreeBSD program)
             let (ucs, uss) = crate::arch::gdt::user_cs_ss(crate::arch::segments::layout_fbsd());
+            // wave16 GI: a 32-bit program's handler is 32-bit code
+            let (ucs, uss) = if super::ia32::is_current() { (crate::arch::gdt::USER32_CS, crate::arch::gdt::USER_DS) } else { (ucs, uss) };
             ctx.cs = ucs as u64;
             ctx.ss = uss as u64;
             ctx.rip = regs.rip;
@@ -2983,7 +3049,8 @@ pub(crate) fn restore_sigframe(frame: &SyscallFrame) -> (UserRegs, FpuState, u16
                 if !build_frame(&mut regs, &fpu, sig, &act, old_mask, cs) {
                     die(SIGSEGV);
                 }
-                cs = crate::arch::gdt::USER_CS; // the handler runs as 64-bit code
+                // the handler runs as 64-bit code (wave16 GI: a 32-bit program's as 32-bit code)
+                cs = if super::ia32::is_current() { crate::arch::gdt::USER32_CS } else { crate::arch::gdt::USER_CS };
             }
             Action::Terminate(sig) => die(sig),
             Action::Stop(sig) => stop_current(sig),

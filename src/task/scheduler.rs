@@ -777,6 +777,7 @@ impl Scheduler {
             syscall_nr: u64::MAX,
             syscall_args: [0; 2],
             pers_call: None,
+            ia32: Default::default(), // wave16 GI
             syscall_fpu: 0,
             event_wait: false,
             woken: false,
@@ -891,6 +892,7 @@ impl Scheduler {
             syscall_nr: u64::MAX,
             syscall_args: [0; 2],
             pers_call: None,
+            ia32: Default::default(), // wave16 GI
             syscall_fpu: 0,
             event_wait: false,
             woken: false,
@@ -991,6 +993,7 @@ impl Scheduler {
             syscall_nr: u64::MAX,
             syscall_args: [0; 2],
             pers_call: None,
+            ia32: Default::default(), // wave16 GI
             syscall_fpu: 0,
             event_wait: false,
             woken: false,
@@ -1094,6 +1097,7 @@ impl Scheduler {
             syscall_nr: u64::MAX,
             syscall_args: [0; 2],
             pers_call: None,
+            ia32: Default::default(), // wave16 GI
             syscall_fpu: 0,
             event_wait: false,
             woken: false,
@@ -1218,6 +1222,7 @@ impl Scheduler {
             syscall_nr: u64::MAX,
             syscall_args: [0; 2],
             pers_call: None,
+            ia32: Default::default(), // wave16 GI
             syscall_fpu: 0,
             event_wait: false,
             woken: false,
@@ -1375,6 +1380,31 @@ impl Scheduler {
             }
         }
         // wave15 GN end
+        // wave16 GI begin: a 32-bit program's child resumes in 32-bit code after its
+        // `int $0x80` with the registers the program had there (the frame holds the 64-bit
+        // call's widened arguments), and a CLONE_SETTLS descriptor in its TLS entries
+        let parent_ia32 = self.tasks[curr_idx].ia32;
+        let child_ia32 = crate::task::tcb::Ia32State {
+            on: parent_ia32.on,
+            // (fork copies the scratch area with the address space; a thread maps its own)
+            scratch: if flags & CLONE_VM != 0 { 0 } else { parent_ia32.scratch },
+            ..Default::default()
+        };
+        if parent_ia32.on {
+            regs.cs = crate::arch::gdt::USER32_CS as u64;
+            regs.ss = crate::arch::gdt::USER_DS as u64;
+            [regs.rbx, regs.rcx, regs.rdx, regs.rsi, regs.rdi, regs.rbp] = parent_ia32.regs;
+            regs.rip &= 0xFFFF_FFFF;
+            regs.rsp &= 0xFFFF_FFFF;
+            [regs.r8, regs.r9, regs.r10, regs.r11, regs.r12, regs.r13, regs.r14, regs.r15] = [0; 8];
+            if let Some((idx, desc)) = parent_ia32.clone_tls {
+                let i = idx as usize;
+                if (crate::arch::gdt::TLS_ENTRY_MIN..crate::arch::gdt::TLS_ENTRY_MIN + crate::arch::gdt::TLS_ENTRIES).contains(&i) {
+                    child_segs.tls[i - crate::arch::gdt::TLS_ENTRY_MIN] = desc;
+                }
+            }
+        }
+        // wave16 GI end
         let child_ldt = self.tasks[curr_idx].ldt.as_ref().and_then(|h| {
             if flags & CLONE_VM != 0 {
                 Some(h.clone())
@@ -1454,6 +1484,7 @@ impl Scheduler {
             syscall_nr: u64::MAX,
             syscall_args: [0; 2],
             pers_call: None,
+            ia32: child_ia32, // wave16 GI
             syscall_fpu: 0,
             event_wait: false,
             woken: false,

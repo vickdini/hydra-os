@@ -20,6 +20,10 @@ use crate::arch::syscall::SyscallFrame;
 
 /// `AUDIT_ARCH_X86_64`: the `arch` field of `seccomp_data` for 64-bit calls.
 pub const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+// wave16 GI begin
+/// `AUDIT_ARCH_I386`: the `arch` field of `seccomp_data` for a 32-bit program's calls.
+pub const AUDIT_ARCH_I386: u32 = 0x4000_0003;
+// wave16 GI end
 
 /// `seccomp(2)` operation: strict mode (only `read`, `write`, `exit`, `rt_sigreturn`).
 const SECCOMP_SET_MODE_STRICT: u64 = 0;
@@ -369,6 +373,71 @@ fn check_with(frame: &mut SyscallFrame, after_trace: bool) -> Verdict {
         }
     }
 }
+
+// wave16 GI begin
+/// [`check`] for a 32-bit program's `int $0x80` call: the filters see the i386 number,
+/// `AUDIT_ARCH_I386` and the 32-bit arguments (as Linux's `populate_seccomp_data` for a
+/// compat call); strict mode allows i386 `read`, `write`, `exit` and both `sigreturn`s.
+/// Ptrace's seccomp stops are part 2: a `TRACE` action fails the call with `ENOSYS`.
+pub fn check_ia32(nr: u32, a: [u32; 6], ip: u32) -> Verdict {
+    if !ANY_FILTER.load(Ordering::Relaxed) {
+        return Verdict::Allow;
+    }
+    let state = crate::task::with_current_task_mut(|t| (t.seccomp.mode, t.seccomp.filter.clone()));
+    let (mode, filter) = match state {
+        Some((m, f)) if m != 0 => (m, f),
+        _ => return Verdict::Allow,
+    };
+    if mode == 1 {
+        if !matches!(nr, 3 | 4 | 1 | 119 | 173) {
+            crate::compat::linux::proc::die_by_signal(9);
+        }
+        return Verdict::Allow;
+    }
+    let data = ia32_data(nr, a, ip);
+    let mut best = RET_ALLOW;
+    let mut log = false;
+    let mut f = filter.as_deref();
+    while let Some(cur) = f {
+        let r = run(&cur.prog, &data);
+        if precedence(r) < precedence(best) {
+            best = r;
+            log = cur.log;
+        }
+        f = cur.prev.as_deref();
+    }
+    if log && best & RET_ACTION_FULL != RET_ALLOW {
+        crate::kprintln!("[seccomp] i386 syscall {} action {:#x}", nr, best);
+    }
+    let data = (best & RET_DATA) as i64;
+    match best & RET_ACTION_FULL {
+        RET_ALLOW | RET_LOG => Verdict::Allow,
+        RET_ERRNO => Verdict::Return(-data.min(4095)),
+        RET_TRAP => {
+            crate::compat::linux::proc::force_seccomp_sigsys(nr as i32, ip as u64, data as i32);
+            Verdict::Return(nr as i64)
+        }
+        RET_TRACE | RET_USER_NOTIF => Verdict::Return(ENOSYS),
+        _ => {
+            crate::kprintln!("[seccomp] killed on i386 syscall {}", nr);
+            crate::compat::linux::proc::die_by_signal(31);
+        }
+    }
+}
+
+/// `struct seccomp_data` for an i386 call: the number, `AUDIT_ARCH_I386`, the 32-bit
+/// instruction pointer and the arguments zero-extended (as Linux fills it for a compat task).
+pub fn ia32_data(nr: u32, a: [u32; 6], ip: u32) -> [u32; 16] {
+    let mut data = [0u32; 16];
+    data[0] = nr;
+    data[1] = AUDIT_ARCH_I386;
+    data[2] = ip;
+    for (i, v) in a.iter().enumerate() {
+        data[4 + i * 2] = *v;
+    }
+    data
+}
+// wave16 GI end
 
 /// Copies a `struct sock_fprog` program in from user memory.
 fn read_prog(uargs: u64) -> Result<Vec<Insn>, i64> {

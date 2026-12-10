@@ -294,6 +294,24 @@ impl TaskPersonality {
         }
     }
 }
+// wave16 GI begin
+/// The state of a task running a 32-bit (i386) Linux program (`docs/ia32-design.md`).
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Ia32State {
+    /// The task runs a 32-bit program (set by `execve`, inherited by clones).
+    pub on: bool,
+    /// A 32-bit call (`int $0x80`) is being served: the exec loader reads 32-bit `argv`
+    /// arrays, and an `execve` returns through the trap rather than `sysretq`.
+    pub in_call: bool,
+    /// `ebx, ecx, edx, esi, edi, ebp` at the `int $0x80` of a `clone`/`fork`/`vfork`: the
+    /// child starts with them (the 64-bit call's frame holds the widened arguments).
+    pub regs: [u64; 6],
+    /// `clone(CLONE_SETTLS)`: the TLS descriptor the child gets, `(GDT entry, descriptor)`.
+    pub clone_tls: Option<(u8, u64)>,
+    /// The thread's translation scratch area above 4 GiB (0: none yet).
+    pub scratch: u64,
+}
+// wave16 GI end
 
 /// Task Control Block (TCB) representing a thread of execution in Hydra Microkernel.
 pub struct Task {
@@ -391,6 +409,10 @@ pub struct Task {
     /// the address after the `syscall` (`crate::personality`: a signal frame built meanwhile
     /// saves the context in the personality's convention).
     pub pers_call: Option<[u64; 8]>,
+    // wave16 GI begin
+    /// A 32-bit (i386) program's state (`compat::linux::ia32`); off for every other task.
+    pub ia32: Ia32State,
+    // wave16 GI end
     /// FPU save area of the system call the task is in while switched out (see
     /// [`crate::arch::syscall::SYSCALL_FPU`]), on its own kernel stack.
     pub syscall_fpu: u64,
@@ -486,6 +508,7 @@ impl Task {
             syscall_nr: u64::MAX,
             syscall_args: [0; 2],
             pers_call: None,
+            ia32: Default::default(), // wave16 GI
             syscall_fpu: 0,
             event_wait: false,
             woken: false,

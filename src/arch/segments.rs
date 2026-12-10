@@ -618,6 +618,30 @@ fn refresh(sel: u16) {
     }
 }
 
+// wave16 GI begin
+/// Loads data selectors for the current thread's return to user mode (a 32-bit program's
+/// `sigreturn`, or its handler's `ds`/`es`): each one the CPU would refuse becomes null.
+/// The thread's saved copy is read back from the CPU at its next switch. Interrupts off.
+pub fn set_current_selectors(ds: u16, es: u16, fs: u16, gs: u16) {
+    let checked = |sel: u16| if loadable(sel) { sel } else { 0 };
+    let (ds, es, fs, gs) = (checked(ds), checked(es), checked(fs), checked(gs));
+    unsafe {
+        if read_ds() != ds {
+            load_ds(ds);
+        }
+        if read_es() != es {
+            load_es(es);
+        }
+        if read_fs() != fs {
+            load_fs(fs);
+        }
+        if read_gs() != gs {
+            load_gs(gs);
+        }
+    }
+}
+// wave16 GI end
+
 /// Sets TLS entry `idx` (12-14) of the current thread to `desc` (0: none) and refreshes
 /// the CPU: its GDT entry, and any segment register using it. Interrupts off.
 pub fn set_current_tls(s: &mut UserSegs, idx: usize, desc: u64) {

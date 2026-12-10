@@ -277,6 +277,8 @@ pub struct Task {
     pub fs_base: u64,
     pub segs: crate::arch::segments::UserSegs,
     pub ldt: Option<crate::arch::segments::SharedLdt>,
+    /// wave16 GI: the 32-bit program state.
+    pub ia32: crate::task::tcb::Ia32State,
     pub debugregs: [u64; 8],
     pub brk: u64,
     pub clear_child_tid: u64,
@@ -316,6 +318,7 @@ impl Task {
             fs_base: 0,
             segs: Default::default(),
             ldt: None,
+            ia32: Default::default(), // wave16 GI
             debugregs: [0; 8],
             brk: 0,
             clear_child_tid: 0,

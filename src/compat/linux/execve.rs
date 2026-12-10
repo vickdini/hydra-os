@@ -126,12 +126,14 @@ fn read_string_array(ptr: u64, total: &mut usize) -> Result<Vec<Vec<u8>>, i64> {
     if ptr == 0 {
         return Ok(out);
     }
+    // wave16 GI: a 32-bit program's arrays hold 32-bit pointers
+    let w: u64 = if crate::task::with_current_task_mut(|t| t.ia32.in_call).unwrap_or(false) { 4 } else { 8 };
     for i in 0.. {
-        let slot = ptr + i * 8;
-        if !crate::memory::vm::prefault_current(slot, 8, false) {
+        let slot = ptr + i * w;
+        if !crate::memory::vm::prefault_current(slot, w, false) {
             return Err(EFAULT);
         }
-        let p = unsafe { *(slot as *const u64) };
+        let p = if w == 4 { unsafe { core::ptr::read_unaligned(slot as *const u32) as u64 } } else { unsafe { *(slot as *const u64) } };
         if p == 0 {
             break;
         }
@@ -312,10 +314,16 @@ fn load(lv: Level, abs_path: String, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], via_s
     }
     // wave15 GM: (a Mach-O program is checked by its own loader below)
     let macos = pers == crate::task::TaskPersonality::MacOs;
-    if !macos && crate::task::elf::ElfBinary::parse(data).is_err() {
+    // wave16 GI begin: a 32-bit (i386) Linux program: the ELF32 loader
+    let ia32 = pers == crate::task::TaskPersonality::Linux && crate::task::elf32::is_elf32_i386(data);
+    if ia32 && !crate::task::elf32::is_loadable(data) {
         return Err(ENOEXEC);
     }
-    if !macos && !crate::task::exec::is_vm_loadable(data) {
+    // wave16 GI end
+    if !macos && !ia32 && crate::task::elf::ElfBinary::parse(data).is_err() {
+        return Err(ENOEXEC);
+    }
+    if !macos && !ia32 && !crate::task::exec::is_vm_loadable(data) {
         return Err(ENOEXEC);
     }
 
@@ -363,6 +371,8 @@ fn load(lv: Level, abs_path: String, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], via_s
     // wave15 GM begin: a Mach-O program: the kernel's Mach-O loader
     let loaded = if macos {
         crate::task::macho_exec::load_macho_exec(lv.source, &abs_path, &argv_r, &envp_r, creds, &read_in_root)
+    } else if ia32 {
+        crate::task::elf32::load_ia32_exec(lv.source, &abs_path, &argv_r, &envp_r, creds, &read_in_root) // wave16 GI
     } else {
         crate::task::exec::load_linux_exec(lv.source, pers, &abs_path, &argv_r, &envp_r, creds, &read_in_root)
     };
@@ -542,6 +552,7 @@ fn front_kernel(dirfd: i64, mut path: Vec<u8>, mut argv: Vec<Vec<u8>>, envp: &[V
 /// The point of no return: the new image `r` replaces the caller's (`task_exec`'s commit).
 fn commit(frame: &mut SyscallFrame, fpu: *mut FpuState, r: Ready) -> i64 {
     let Ready { image, abs_path, argv, set_uid, set_gid, file_caps, via_script, exe_ino } = r;
+    let ia32 = image.mm.limit32; // wave16 GI: a 32-bit program
     // wave13 GKW: the program's object, for /proc/<pid>/exe followed (lx::magic)
     crate::lx::magic::note_exe(super::proc::current_ids().1, exe_ino);
     // wave10 G8-1 begin: Linux's cred_guard_mutex: a thread that became traced after its
@@ -584,11 +595,19 @@ fn commit(frame: &mut SyscallFrame, fpu: *mut FpuState, r: Ready) -> i64 {
                 t.segs.ds = crate::arch::gdt::FBSD_UDATA;
                 t.segs.es = crate::arch::gdt::FBSD_UDATA;
             }
+            // wave16 GI begin: a 32-bit program runs with ds = es = the user data segment
+            // (Linux's start_thread_ia32; a null ds faults in compatibility mode)
+            t.ia32 = crate::task::tcb::Ia32State { on: ia32, in_call: t.ia32.in_call, ..Default::default() };
+            if ia32 {
+                t.segs.ds = crate::arch::gdt::USER_DS;
+                t.segs.es = crate::arch::gdt::USER_DS;
+            }
+            // wave16 GI end
             let segs = t.segs;
             x86_64::instructions::interrupts::without_interrupts(|| {
                 crate::arch::segments::set_layout(fbsd);
                 crate::arch::segments::reset_current();
-                if fbsd {
+                if fbsd || ia32 {
                     crate::arch::segments::load(&segs, 0, None);
                 }
             });
