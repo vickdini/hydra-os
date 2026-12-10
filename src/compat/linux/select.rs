@@ -84,9 +84,9 @@ fn do_select(nfds: u64, rp: u64, wp: u64, ep: u64, timeout_ns: Option<u64>) -> i
     if nfds > crate::fs::MAX_FDS as u64 {
         return EINVAL;
     }
-    // wave16 GS: as Linux, no further than the table's slots (no descriptor is above them;
-    // the sets past them are not read)
-    let nfds = (nfds as usize).min(crate::task::with_current_fds_mut(|fds| fds.slots()));
+    // wave16 GS: as Linux, no further than the table's slots, at least 64 (Linux's
+    // `max_fds`: no descriptor is above them; the sets past them are not read)
+    let nfds = (nfds as usize).min(crate::task::with_current_fds_mut(|fds| fds.slots()).max(64));
     let words = (nfds + 63) / 64;
     let (r, w, e) = match (read_set(rp, words), read_set(wp, words), read_set(ep, words)) {
         (Ok(r), Ok(w), Ok(e)) => (r, w, e),
