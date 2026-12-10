@@ -7,9 +7,9 @@ boot: efibootmgr os-prober refind mbr grub-efi-amd64-bin grub-pc-bin wimtools
 diskhealth: smartmontools gsmartcontrol nvme-cli hdparm e2fsprogs f3 kdiskmark fio
 partitions: gparted partitionmanager parted gdisk dosfstools ntfs-3g exfatprogs hfsprogs btrfs-progs xfsprogs fuse2fs
 recovery: testdisk foremost scalpel ext4magic extundelete sleuthkit ddrescueview safecopy
-hardware: hardinfo2 cpu-x inxi lshw lshw-gtk hwinfo dmidecode pciutils usbutils mesa-utils vulkan-tools kinfocenter lm-sensors upower acpi
+hardware: mesa-vulkan-drivers hardinfo2 cpu-x inxi lshw lshw-gtk hwinfo dmidecode pciutils usbutils mesa-utils vulkan-tools kinfocenter lm-sensors upower acpi
 stress: memtester stress-ng s-tui glmark2-wayland glmark2-x11 vkmark sysbench 7zip
-network: openssh-client filezilla remmina remmina-plugin-rdp remmina-plugin-vnc nmap zenmap mtr iperf3 wireshark tshark tcpdump speedtest-cli ethtool iw
+network: iproute2 iputils-ping traceroute openssh-client filezilla remmina remmina-plugin-rdp remmina-plugin-vnc nmap zenmap mtr iperf3 wireshark tshark tcpdump speedtest-cli ethtool iw
 passwords: chntpw libhivex-bin
 encryption: dislocker cryptsetup exfat-fuse hfsplus fusefat fuseiso squashfuse lvm2 mdadm
 winrepair: regripper

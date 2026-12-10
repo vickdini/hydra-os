@@ -84,6 +84,8 @@ pub enum File {
     Filesystems,
     /// wave11 GP: `/proc/swaps`.
     Swaps,
+    /// wave16 GD: `/proc/partitions`.
+    Partitions,
     /// wave11 GP: `/proc/locks`.
     Locks,
     /// wave11 GP: `/proc/sys/kernel/random/boot_id` (one per boot).
@@ -165,6 +167,8 @@ const PID_FILES: [PidFile; 18] = [
 ];
 /// wave11 GP: the code of `fdinfo/<fd>` (`[FDINFO_CODE, process, fd, start]`).
 const FDINFO_CODE: u64 = 48;
+/// wave16 GD: the code of `/proc/partitions` (the one free between fdinfo and net).
+const PARTITIONS_CODE: u64 = 49;
 /// wave13 GKW: the first code of the `net/` tables (`NET_CODE + index`).
 const NET_CODE: u64 = 50;
 /// wave11 GP: the first directory code (`DIR_BASE + kind`, `[code, process, thread, start]`).
@@ -197,6 +201,7 @@ pub fn ident(file: File, start: u64) -> [u64; 4] {
         // wave13 GKW
         File::Keys => code(SYS_BASE + 5),
         File::MaxUserNs => code(SYS_BASE + 6),
+        File::Partitions => code(PARTITIONS_CODE), // wave16 GD
         File::Net(i) => code(NET_CODE + i as u64),
         File::FdInfo { who, fd } => [FDINFO_CODE, pid_of(who), fd, start],
         // wave11 GP end
@@ -230,6 +235,7 @@ pub fn of_ident(id: [u64; 4]) -> Option<(File, u64)> {
         // wave13 GKW
         c if c == SYS_BASE + 5 => File::Keys,
         c if c == SYS_BASE + 6 => File::MaxUserNs,
+        PARTITIONS_CODE => File::Partitions, // wave16 GD
         c if (NET_CODE..NET_CODE + LX_PX_NET_NAMES.len() as u64).contains(&c) => File::Net((c - NET_CODE) as u8),
         FDINFO_CODE => {
             if id[1] == 0 || id[1] > i32::MAX as u64 || id[2] > i32::MAX as u64 {
@@ -671,6 +677,7 @@ pub fn classify(obj: u64, tail: &[u8]) -> Target {
         // wave11 GP begin
         ["filesystems"] => file(File::Filesystems),
         ["swaps"] => file(File::Swaps),
+        ["partitions"] => file(File::Partitions), // wave16 GD
         ["locks"] => file(File::Locks),
         ["mounts"] => file(File::Pid { who: Who::Caller, tid: 0, file: PidFile::Mounts }),
         ["sysvipc"] => Target::Dir(Dir::SysvIpc),

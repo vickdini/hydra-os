@@ -50,6 +50,7 @@ mod glue {
     use crate::ipc::protocol::{
         LxProcxIo, LX_PX_NET_NAMES, LX_PX_NS_NAMES, LX_PX_T_ASOUND, LX_PX_T_BOOTID, LX_PX_T_FILESYSTEMS, LX_PX_T_LOCKS, LX_PX_T_MOUNTINFO, LX_PX_T_MOUNTS, LX_PX_T_SWAPS, LX_PX_T_UUID,
     };
+    use crate::ipc::protocol::LX_PX_T_PARTITIONS; // wave16 GD
     use crate::lx::info::glue::{caller, is_service, out_bytes, target_caps, visible, Caller};
     use crate::lx::info::{may_read, resolve_pid, to_caller, u32_list};
 
@@ -272,6 +273,7 @@ mod glue {
                 let text = match x.arg {
                     LX_PX_T_FILESYSTEMS => lx::admin::filesystems_text(),
                     LX_PX_T_SWAPS => lx::admin::swaps_text(),
+                    LX_PX_T_PARTITIONS => lx::blockdev::partitions_text(), // wave16 GD
                     LX_PX_T_LOCKS => lx::locks::proc_locks_view(|p| to_caller(p, c.init)),
                     LX_PX_T_BOOTID => lx::fs::uuid_text(true),
                     LX_PX_T_UUID => lx::fs::uuid_text(false),

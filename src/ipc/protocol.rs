@@ -2982,6 +2982,11 @@ pub const LX_PX_T_ASOUND: u64 = 7;
 pub const LX_PX_T_BOOTID: u64 = 8;
 /// `LX_PX_TEXT`: `/proc/sys/kernel/random/uuid` (a new one each time).
 pub const LX_PX_T_UUID: u64 = 9;
+// wave16 GD begin
+/// `LX_PX_TEXT`: `/proc/partitions` (the disks and partitions, as fdisk, inxi and
+/// fsarchiver read them).
+pub const LX_PX_T_PARTITIONS: u64 = 10;
+// wave16 GD end
 /// `LX_PX_TEXT`: `/proc/net/<table>` (`LX_PX_T_NET + index` in `LX_PX_NET_NAMES`).
 pub const LX_PX_T_NET: u64 = 16;
 /// The `/proc/net` tables, in `LX_PX_T_NET`'s order.

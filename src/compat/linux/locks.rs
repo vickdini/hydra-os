@@ -237,7 +237,28 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64, ofd: bool) -> i64 {
     const F_UNLCK: i16 = 2;
     let (ino, id, readable, writable) = match file_of(fd as i32) {
         Ok(v) => v,
-        Err(e) => return e,
+        // wave16 GD begin: other open descriptors (block and character devices: ntfs-3g,
+        // partclone and ntfsfix lock /dev/sdXN before using it) have nobody to conflict with,
+        // as for flock: F_GETLK answers "unlocked", F_SETLK(W) succeeds
+        Err(e) => {
+            let open = crate::task::with_current_fds_mut(|fds| fds.get(fd as usize).is_some_and(|d| !matches!(d, crate::fs::FileDescriptor::Vnode(_))));
+            if !open {
+                return e;
+            }
+            let Ok(mut raw) = copy_in(arg, 32) else { return EFAULT };
+            let kind = i16::from_le_bytes([raw[0], raw[1]]);
+            if !matches!(kind, F_RDLCK | F_WRLCK | F_UNLCK) || (ofd && raw[24..28] != [0; 4]) {
+                return EINVAL;
+            }
+            if matches!(cmd, 5 | 36) {
+                if kind == F_UNLCK {
+                    return EINVAL;
+                }
+                raw[0..2].copy_from_slice(&F_UNLCK.to_le_bytes());
+                return copy_out(arg, &raw).map_or(EFAULT, |_| 0);
+            }
+            return 0;
+        } // wave16 GD end
     };
     // struct flock { short l_type; short l_whence; off_t l_start; off_t l_len; pid_t l_pid; }
     let raw = match copy_in(arg, 32) {
