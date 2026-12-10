@@ -1,0 +1,13 @@
+[package]
+name = "hydra_hosttests_w16_n"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group N's host unit tests (wave 16): usb-driver's device protocol checks (udesc.rs), the USB network class driver's parsers (class.rs, rndis.rs, ncm.rs) against hostile input, and net-server's route choice (route.rs)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false

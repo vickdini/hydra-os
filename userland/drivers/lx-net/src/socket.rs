@@ -419,6 +419,7 @@ pub fn notified(bits: u64) {
         };
         // wave15 GE: packet sockets take their frames; those that got some are tried again
         wake(&crate::packet::pump_all(events.as_deref()));
+        crate::netlink::iface_changes(); // wave16 GN: rtnetlink change notices
         if !slots.is_empty() {
             for &s in &slots {
                 SEQ[s as usize].fetch_add(1, Ordering::AcqRel);

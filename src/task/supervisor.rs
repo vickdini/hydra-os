@@ -284,6 +284,28 @@ fn ahci_grants() -> Vec<(u64, u64)> {
     })
 }
 
+// wave16 GN begin: the USB network class driver
+/// The USB network class driver (CDC-ECM, CDC-NCM, RNDIS; `userland/drivers/usbnet-driver`).
+static USBNET_DRIVER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/drivers/x86_64-unknown-none/release/usbnet-driver"));
+
+/// usbnet-driver: started when the USB driver runs (it waits for an adapter there); not with
+/// the boot word `nousbnet`. QEMU's `opt/hydra/usbnet` (`rndis`, `ecm`) picks the protocol of
+/// an adapter that offers several (tests).
+fn usbnet_args() -> Option<Vec<String>> {
+    if crate::arch::bootopts::say(&[b"nousbnet"]) || !service::is_online(crate::ipc::protocol::ENDPOINT_INPUT_DEV) {
+        return None;
+    }
+    let mut args = Vec::new();
+    let mut cfg = [0u8; 16];
+    if let Some(n) = crate::arch::fwcfg::read_file_into("opt/hydra/usbnet", &mut cfg) {
+        if let Ok(v) = core::str::from_utf8(&cfg[..n]) {
+            args.push(alloc::format!("prefer={}", v.trim()));
+        }
+    }
+    Some(args)
+}
+// wave16 GN end
+
 // wave15 GE begin: the NVMe driver
 /// The NVMe driver program (wave15 GE, `userland/drivers/nvme-driver`).
 static NVME_DRIVER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/drivers/x86_64-unknown-none/release/nvme-driver"));
@@ -401,6 +423,10 @@ fn net_server_args() -> Option<Vec<String>> {
     let mut args = Vec::new();
     if service::is_online(ENDPOINT_NET_DEV) {
         args.push(String::from("nic=1"));
+    }
+    // wave16 GN: the USB network driver (usb0, when an adapter is plugged in)
+    if service::is_online(crate::ipc::protocol::ENDPOINT_USB_NET) {
+        args.push(String::from("usbnet=1"));
     }
     Some(args)
 }
@@ -980,6 +1006,14 @@ pub fn supervisor_init() {
         service::allow_client(crate::ipc::protocol::ENDPOINT_USB_DISK, ENDPOINT_ZFS_SERVER);
         service::allow_client(crate::ipc::protocol::ENDPOINT_NVME_DISK, ENDPOINT_ZFS_SERVER); // wave15 GE
         sup.services.push(ServiceDescriptor::new("net_driver", ENDPOINT_NET_DEV, E1000_DRIVER_ELF, e1000_args, e1000_grants));
+        // wave16 GN begin: the USB network class driver: the USB device protocol's only client
+        // (the USB driver's interrupt wakes it), and net-server's second card
+        sup.services.push(ServiceDescriptor::new("usbnet_driver", crate::ipc::protocol::ENDPOINT_USB_NET, USBNET_DRIVER_ELF, usbnet_args, no_grants));
+        service::allow_client(crate::ipc::protocol::ENDPOINT_USB_DEV, crate::ipc::protocol::ENDPOINT_USB_NET);
+        service::forward_irq(crate::ipc::protocol::ENDPOINT_INPUT_DEV, crate::ipc::protocol::ENDPOINT_USB_NET);
+        service::allow_client(crate::ipc::protocol::ENDPOINT_USB_NET, ENDPOINT_NET_SERVER);
+        service::set_signal_hook(crate::ipc::protocol::ENDPOINT_USB_NET, crate::net::client::on_usbnet_signal);
+        // wave16 GN end
         // The network protocols, after the card's driver: net-server uses the driver
         // directly (its window, its interrupt as a notification) and the kernel's socket
         // layer is net-server's client (woken through the doorbell hook)

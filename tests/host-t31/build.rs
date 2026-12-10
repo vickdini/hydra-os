@@ -30,6 +30,7 @@ const DRIVERS: &[&str] = &[
     "intel-gpu", // wave14 GI
     "mach-server", // wave15 GO
     "nvme-driver", // wave15 GE
+    "usbnet-driver", // wave16 GN
 ];
 
 fn stand_in() -> Vec<u8> {

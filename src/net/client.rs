@@ -215,7 +215,9 @@ pub fn on_signal(arg: u64) {
     // linux-server, net-server's other client (wave 5), takes the ring itself: it is told
     // (wave8 GX2 begin: the network service's process, lx-net or linux-server with
     // `lx.net=linux`; wave8 GX2 end)
-    if crate::lx::svc::online(LXS_NET) && crate::lx::family_moved(2) && (arg == service::SIGNAL_GONE || crate::lx::relay_wanted()) {
+    // wave16 GN: also when the interfaces changed (lx-net sends routing netlink notices)
+    let iface = arg != service::SIGNAL_GONE && arg & NETS_SIGNAL_IFACE != 0;
+    if crate::lx::svc::online(LXS_NET) && crate::lx::family_moved(2) && (arg == service::SIGNAL_GONE || iface || crate::lx::relay_wanted()) {
         service::notify(crate::lx::svc::endpoint_of(LXS_NET), if arg == service::SIGNAL_GONE { NOTIFY_LX_NET_GONE } else { NOTIFY_LX_NET });
     }
     if arg == service::SIGNAL_GONE {
@@ -245,6 +247,14 @@ pub fn on_signal(arg: u64) {
         q.wake_all();
     }
 }
+
+// wave16 GN begin
+/// The USB network driver's doorbell hook: frames arrived or its adapter changed (or the
+/// driver went away): net-server is told ([`NOTIFY_NIC2`]) and asks it.
+pub fn on_usbnet_signal(_arg: u64) {
+    service::notify(ENDPOINT_NET_SERVER, NOTIFY_NIC2);
+}
+// wave16 GN end
 
 /// Wakes every socket's waiters.
 fn wake_all() {

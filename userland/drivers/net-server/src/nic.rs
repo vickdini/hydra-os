@@ -1,11 +1,15 @@
-//! # net-server: the network card, through its driver
+//! # net-server: the network cards, through their drivers
 //!
-//! net-server calls `e1000-driver` directly (server to server, [`ENDPOINT_NET_DEV`]) and
-//! maps its window (the supervisor allows it): frames go into the window and come back
-//! out of it, never through the kernel. Received frames come in batches
-//! (`MSG_NET_RECEIVE`, after the driver's interrupt was forwarded here); frames to send are
-//! queued and go in batches too (`MSG_NET_TRANSMIT_BATCH`, [`flush`]): the main loop
-//! flushes after each request and each round of received frames, before answering.
+//! net-server calls each card's driver directly (server to server) and maps its window (the
+//! supervisor allows it): frames go into the window and come back out of it, never through
+//! the kernel. Received frames come in batches (`MSG_NET_RECEIVE`, after the driver's
+//! interrupt or doorbell was forwarded here); frames to send are queued and go in batches
+//! too (`MSG_NET_TRANSMIT_BATCH`, [`flush`]): the main loop flushes after each request and
+//! each round of received frames, before answering.
+//!
+//! wave16 GN: several cards, each with its driver's endpoint ([`ENDPOINTS`]): `eth0` (the
+//! e1000 driver, [`ETH0`]) and `usb0` (the USB network class driver, [`USB0`], whose
+//! adapter may come and go: [`refresh`]). Everything here takes the card's number.
 //!
 //! Single-threaded (the main loop): the statics need no locking beyond [`spin::Mutex`]'s
 //! interior mutability.
@@ -19,105 +23,208 @@ use hydra_rt::protocol::{
 };
 use hydra_rt::{sys, Message, WINDOW_SIZE};
 
+// wave16 GN begin: the cards
+/// The wired card (the e1000 driver).
+pub const ETH0: usize = 0;
+/// The USB network adapter (usbnet-driver).
+pub const USB0: usize = 1;
+/// Cards net-server knows (later `wlan0`).
+pub const CARDS: usize = 2;
+/// Each card's driver endpoint.
+pub const ENDPOINTS: [u32; CARDS] = [ENDPOINT_NET_DEV, hydra_rt::protocol::ENDPOINT_USB_NET];
+/// Each card's interface index (`lo` is 1).
+pub const INDEX: [u32; CARDS] = [2, hydra_rt::protocol::NETS_USB0_INDEX];
+/// Each card's interface name.
+pub const NAMES: [&str; CARDS] = ["eth0", "usb0"];
+
+/// The card of interface index `index` (`None`: not a card).
+pub fn card_of_index(index: u32) -> Option<usize> {
+    INDEX.iter().position(|&i| i == index)
+}
+// wave16 GN end
+
 /// Largest frame the adapter moves.
 const MAX_FRAME: usize = 2048;
 /// Frames queued before [`send_frame`] flushes by itself.
 const BATCH_FRAMES: usize = 96;
 
-static PRESENT: AtomicBool = AtomicBool::new(false);
+static PRESENT: [AtomicBool; CARDS] = [const { AtomicBool::new(false) }; CARDS];
+/// wave16 GN: carrier, as the last link check saw it.
+static LINK: [AtomicBool; CARDS] = [const { AtomicBool::new(false) }; CARDS];
 /// The driver's window, mapped here (0: none).
-static WINDOW: AtomicU64 = AtomicU64::new(0);
-static MAC: Mutex<[u8; 6]> = Mutex::new([0; 6]);
+static WINDOW: [AtomicU64; CARDS] = [const { AtomicU64::new(0) }; CARDS];
+static MAC: [Mutex<[u8; 6]>; CARDS] = [const { Mutex::new([0; 6]) }; CARDS];
 /// Frames waiting to be sent, laid out as the batch request wants them.
-static TX: Mutex<(Vec<u8>, usize)> = Mutex::new((Vec::new(), 0));
+static TX: [Mutex<(Vec<u8>, usize)>; CARDS] = [const { Mutex::new((Vec::new(), 0)) }; CARDS];
 /// Frames received and not yet handed to the stack ([`receive_one`], used while ARP waits).
-static RX_QUEUE: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static RX_QUEUE: [Mutex<Vec<Vec<u8>>>; CARDS] = [const { Mutex::new(Vec::new()) }; CARDS];
 
-/// Traffic counters: packets received, bytes received, packets sent, bytes sent; receive
-/// requests made and frames they returned.
-pub static PACKETS_RX: AtomicU64 = AtomicU64::new(0);
-pub static BYTES_RX: AtomicU64 = AtomicU64::new(0);
-pub static PACKETS_TX: AtomicU64 = AtomicU64::new(0);
-pub static BYTES_TX: AtomicU64 = AtomicU64::new(0);
-pub static RECV_CALLS: AtomicU64 = AtomicU64::new(0);
-pub static RECV_FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Traffic counters per card: packets received, bytes received, packets sent, bytes sent;
+/// receive requests made and frames they returned.
+pub static PACKETS_RX: [AtomicU64; CARDS] = [const { AtomicU64::new(0) }; CARDS];
+pub static BYTES_RX: [AtomicU64; CARDS] = [const { AtomicU64::new(0) }; CARDS];
+pub static PACKETS_TX: [AtomicU64; CARDS] = [const { AtomicU64::new(0) }; CARDS];
+pub static BYTES_TX: [AtomicU64; CARDS] = [const { AtomicU64::new(0) }; CARDS];
+pub static RECV_CALLS: [AtomicU64; CARDS] = [const { AtomicU64::new(0) }; CARDS];
+pub static RECV_FRAMES: [AtomicU64; CARDS] = [const { AtomicU64::new(0) }; CARDS];
 
-/// Calls the driver.
-fn request(label: u32, args: [u64; 4]) -> Result<Message, &'static str> {
-    match sys::svc_call(ENDPOINT_NET_DEV, Message::new(label as u64, args), 0) {
+/// Calls card `c`'s driver.
+fn request(c: usize, label: u32, args: [u64; 4]) -> Result<Message, &'static str> {
+    match sys::svc_call(ENDPOINTS[c], Message::new(label as u64, args), 0) {
         Ok(r) if r.label == MSG_NET_REPLY as u64 && (r.args[0] as i64) >= 0 => Ok(r),
         Ok(_) => Err("the network driver reported an error"),
         Err(_) => Err("the network driver is not running"),
     }
 }
 
-/// The driver's window.
-fn window() -> Option<&'static mut [u8]> {
-    let w = WINDOW.load(Ordering::Acquire);
+/// Card `c`'s driver's window.
+fn window(c: usize) -> Option<&'static mut [u8]> {
+    let w = WINDOW[c].load(Ordering::Acquire);
     (w != 0).then(|| unsafe { core::slice::from_raw_parts_mut(w as *mut u8, WINDOW_SIZE) })
 }
 
-/// Maps the driver's window and learns the MAC address.
+/// Maps card `c`'s driver's window (once).
 ///
 /// # Errors
 /// If the driver does not run or refuses.
-pub fn init() -> Result<(), &'static str> {
-    if WINDOW.load(Ordering::Acquire) == 0 {
-        let w = sys::svc_attach(ENDPOINT_NET_DEV).map_err(|_| "cannot map the network driver's window")?;
-        WINDOW.store(w, Ordering::Release);
+pub fn attach(c: usize) -> Result<(), &'static str> {
+    if WINDOW[c].load(Ordering::Acquire) == 0 {
+        let w = sys::svc_attach(ENDPOINTS[c]).map_err(|_| "cannot map the network driver's window")?;
+        WINDOW[c].store(w, Ordering::Release);
     }
-    let r = request(MSG_NET_GET_MAC, [0; 4])?;
-    let lo = (r.args[1] as u32).to_le_bytes();
-    let hi = (r.args[2] as u16).to_le_bytes();
-    *MAC.lock() = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1]];
-    PRESENT.store(true, Ordering::Release);
     Ok(())
 }
 
-/// Whether the card and its driver are up.
-pub fn is_present() -> bool {
-    PRESENT.load(Ordering::Acquire)
+/// Whether card `c`'s driver was attached (it may get an adapter later: `usb0`).
+pub fn attached(c: usize) -> bool {
+    WINDOW[c].load(Ordering::Acquire) != 0
 }
 
-/// The card's MAC address (zeros without one).
-pub fn mac_address() -> [u8; 6] {
-    *MAC.lock()
+/// Learns card `c`'s MAC address and marks it present.
+fn learn_mac(c: usize) -> Result<(), &'static str> {
+    let r = request(c, MSG_NET_GET_MAC, [0; 4])?;
+    let lo = (r.args[1] as u32).to_le_bytes();
+    let hi = (r.args[2] as u16).to_le_bytes();
+    *MAC[c].lock() = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1]];
+    PRESENT[c].store(true, Ordering::Release);
+    Ok(())
 }
 
-/// Whether the card has a carrier link (asks the driver).
-pub fn is_link_up() -> bool {
-    is_present() && request(MSG_NET_GET_STATUS, [0; 4]).map_or(false, |r| r.args[1] != 0)
+/// Maps card `c`'s driver's window and learns the MAC address (a card that is always there).
+///
+/// # Errors
+/// If the driver does not run or refuses.
+pub fn init(c: usize) -> Result<(), &'static str> {
+    attach(c)?;
+    learn_mac(c)
 }
 
-/// Queues a frame to send ([`flush`] sends the queue).
+// wave16 GN begin
+/// What [`refresh`] saw change.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Change {
+    Nothing,
+    /// The adapter came (its MAC learnt).
+    Came,
+    /// The adapter went.
+    Went,
+}
+
+/// Asks card `c`'s driver whether its adapter is there (`usb0`: `MSG_NET_GET_STATUS`
+/// `args[2]` bit 0) and its link; returns what changed. A driver that does not answer counts
+/// as no adapter.
+pub fn refresh(c: usize) -> Change {
+    if !attached(c) {
+        return Change::Nothing;
+    }
+    let (present, link) = match request(c, MSG_NET_GET_STATUS, [0; 4]) {
+        Ok(r) => (r.args[2] & 1 != 0, r.args[1] != 0),
+        Err(_) => (false, false),
+    };
+    let was = is_present(c);
+    LINK[c].store(present && link, Ordering::Release);
+    match (was, present) {
+        (false, true) => {
+            if learn_mac(c).is_ok() {
+                Change::Came
+            } else {
+                Change::Nothing
+            }
+        }
+        (true, false) => {
+            PRESENT[c].store(false, Ordering::Release);
+            RX_QUEUE[c].lock().clear();
+            *TX[c].lock() = (Vec::new(), 0);
+            Change::Went
+        }
+        _ => Change::Nothing,
+    }
+}
+
+/// Whether any card is up.
+pub fn any_present() -> bool {
+    (0..CARDS).any(is_present)
+}
+
+/// Carrier of card `c` at the last check.
+pub fn link(c: usize) -> bool {
+    LINK[c].load(Ordering::Acquire)
+}
+// wave16 GN end
+
+/// Whether card `c` and its driver are up.
+pub fn is_present(c: usize) -> bool {
+    PRESENT[c].load(Ordering::Acquire)
+}
+
+/// Card `c`'s MAC address (zeros without one).
+pub fn mac_address(c: usize) -> [u8; 6] {
+    *MAC[c].lock()
+}
+
+/// Whether card `c` has a carrier link (asks the driver).
+pub fn is_link_up(c: usize) -> bool {
+    let up = is_present(c) && request(c, MSG_NET_GET_STATUS, [0; 4]).map_or(false, |r| r.args[1] != 0);
+    LINK[c].store(up, Ordering::Release);
+    up
+}
+
+/// Queues a frame to send on card `c` ([`flush`] sends the queue).
 ///
 /// # Errors
 /// If there is no card or the frame is too long.
-pub fn send_frame(frame: &[u8]) -> Result<(), &'static str> {
-    if !is_present() {
+pub fn send_frame(c: usize, frame: &[u8]) -> Result<(), &'static str> {
+    if !is_present(c) {
         return Err("no network card");
     }
     if frame.is_empty() || frame.len() > MAX_FRAME {
         return Err("Packet exceeds max transmission buffer size (2048 bytes)");
     }
-    crate::packet::tap_out(frame); // wave15 GE: AF_PACKET taps (ETH_P_ALL)
+    crate::packet::tap_out(c, frame); // wave15 GE: AF_PACKET taps (ETH_P_ALL)
     let full = {
-        let mut tx = TX.lock();
+        let mut tx = TX[c].lock();
         tx.0.extend_from_slice(&(frame.len() as u16).to_le_bytes());
         tx.0.extend_from_slice(frame);
         tx.1 += 1;
         tx.1 >= BATCH_FRAMES || tx.0.len() + 2 + MAX_FRAME > WINDOW_SIZE
     };
     if full {
-        flush();
+        flush(c);
     }
     Ok(())
 }
 
-/// Sends the queued frames in one request to the driver.
-pub fn flush() {
+/// wave16 GN: sends every card's queued frames.
+pub fn flush_all() {
+    for c in 0..CARDS {
+        flush(c);
+    }
+}
+
+/// Sends card `c`'s queued frames in one request to its driver.
+pub fn flush(c: usize) {
     let (bytes, count) = {
-        let mut tx = TX.lock();
+        let mut tx = TX[c].lock();
         if tx.1 == 0 {
             return;
         }
@@ -125,72 +232,75 @@ pub fn flush() {
         tx.1 = 0;
         (core::mem::take(&mut tx.0), count)
     };
-    let Some(w) = window() else { return };
+    let Some(w) = window(c) else { return };
     w[..bytes.len()].copy_from_slice(&bytes);
-    let sent = match request(MSG_NET_TRANSMIT_BATCH, [count as u64, 0, 0, 0]) {
+    let sent = match request(c, MSG_NET_TRANSMIT_BATCH, [count as u64, 0, 0, 0]) {
         Ok(r) => r.args[1] as usize,
         Err(_) => 0,
     };
-    PACKETS_TX.fetch_add(sent as u64, Ordering::Relaxed);
-    BYTES_TX.fetch_add((bytes.len() - 2 * count) as u64, Ordering::Relaxed);
+    PACKETS_TX[c].fetch_add(sent as u64, Ordering::Relaxed);
+    BYTES_TX[c].fetch_add((bytes.len() - 2 * count) as u64, Ordering::Relaxed);
     // Reuse the buffer
-    let mut tx = TX.lock();
+    let mut tx = TX[c].lock();
     if tx.0.is_empty() {
         tx.0 = bytes;
         tx.0.clear();
     }
 }
 
-/// Fetches a batch of received frames from the driver into [`RX_QUEUE`].
-fn fetch() -> usize {
-    flush(); // the window is about to be overwritten
-    let Ok(r) = request(MSG_NET_RECEIVE, [0; 4]) else { return 0 };
+/// Fetches a batch of received frames from card `c`'s driver into its queue.
+fn fetch(c: usize) -> usize {
+    flush(c); // the window is about to be overwritten
+    let Ok(r) = request(c, MSG_NET_RECEIVE, [0; 4]) else { return 0 };
     let count = r.args[1] as usize;
-    RECV_CALLS.fetch_add(1, Ordering::Relaxed);
-    RECV_FRAMES.fetch_add(count as u64, Ordering::Relaxed);
-    let Some(w) = window() else { return 0 };
-    let mut q = RX_QUEUE.lock();
+    RECV_CALLS[c].fetch_add(1, Ordering::Relaxed);
+    RECV_FRAMES[c].fetch_add(count as u64, Ordering::Relaxed);
+    let Some(w) = window(c) else { return 0 };
+    let mut q = RX_QUEUE[c].lock();
     let mut at = 0;
     for _ in 0..count {
+        if at + 2 > WINDOW_SIZE {
+            break;
+        }
         let len = u16::from_le_bytes([w[at], w[at + 1]]) as usize;
         if at + 2 + len > WINDOW_SIZE {
             break;
         }
-        crate::packet::tap_in(&w[at + 2..at + 2 + len]); // wave15 GE: AF_PACKET taps
+        crate::packet::tap_in(c, &w[at + 2..at + 2 + len]); // wave15 GE: AF_PACKET taps
         q.push(w[at + 2..at + 2 + len].to_vec());
         at += 2 + len;
-        PACKETS_RX.fetch_add(1, Ordering::Relaxed);
-        BYTES_RX.fetch_add(len as u64, Ordering::Relaxed);
+        PACKETS_RX[c].fetch_add(1, Ordering::Relaxed);
+        BYTES_RX[c].fetch_add(len as u64, Ordering::Relaxed);
     }
     count
 }
 
-/// Hands every frame the driver has (one batch) to `handle`; returns how many. The frames
-/// are copied out of the window first: `handle` may send (and so flush) meanwhile.
-pub fn receive_frames(mut handle: impl FnMut(&[u8])) -> usize {
-    if !is_present() {
+/// Hands every frame card `c`'s driver has (one batch) to `handle`; returns how many. The
+/// frames are copied out of the window first: `handle` may send (and so flush) meanwhile.
+pub fn receive_frames(c: usize, mut handle: impl FnMut(&[u8])) -> usize {
+    if !is_present(c) {
         return 0;
     }
-    if RX_QUEUE.lock().is_empty() {
-        fetch();
+    if RX_QUEUE[c].lock().is_empty() {
+        fetch(c);
     }
-    let frames = core::mem::take(&mut *RX_QUEUE.lock());
+    let frames = core::mem::take(&mut *RX_QUEUE[c].lock());
     for f in &frames {
         handle(f);
     }
     frames.len()
 }
 
-/// Takes the next received frame into `out` (fetching a batch when none waits): for the
-/// ARP wait, which polls.
-pub fn receive_one(out: &mut [u8]) -> Option<usize> {
-    if !is_present() {
+/// Takes the next frame card `c` received into `out` (fetching a batch when none waits): for
+/// the ARP wait, which polls.
+pub fn receive_one(c: usize, out: &mut [u8]) -> Option<usize> {
+    if !is_present(c) {
         return None;
     }
-    if RX_QUEUE.lock().is_empty() {
-        fetch();
+    if RX_QUEUE[c].lock().is_empty() {
+        fetch(c);
     }
-    let mut q = RX_QUEUE.lock();
+    let mut q = RX_QUEUE[c].lock();
     if q.is_empty() {
         return None;
     }

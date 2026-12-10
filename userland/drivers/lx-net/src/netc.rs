@@ -53,6 +53,13 @@ pub fn epoch() -> u64 {
     status(NETS_ST_EPOCH)
 }
 
+// wave16 GN begin
+/// net-server's interface change count (`NETS_ST_IFACE_SEQ`).
+pub fn iface_seq() -> u64 {
+    status(NETS_ST_IFACE_SEQ)
+}
+// wave16 GN end
+
 /// The current net-server instance count (see [`GEN`]).
 pub fn gen() -> u64 {
     GEN.load(Ordering::Acquire)
@@ -826,14 +833,15 @@ pub fn pkt_proto(h: u32, proto: u16) -> Result<(), i64> {
 }
 
 /// Sends one whole Ethernet frame through tap `h`.
-pub fn pkt_send(h: u32, frame: &[u8]) -> Result<usize, i64> {
+pub fn pkt_send(h: u32, ifindex: i32, frame: &[u8]) -> Result<usize, i64> {
     base().ok_or(ENETDOWN)?;
     if frame.len() > REGION {
         return Err(EMSGSIZE);
     }
     let reg = Region::take();
     reg.bytes()[..frame.len()].copy_from_slice(frame);
-    on(h, MSG_NETS_PKT_SEND, [0, reg.off(), frame.len() as u64, 0]).map(|r| r[0] as usize)
+    // wave16 GN: a[3]: the interface (0: the default route's card)
+    on(h, MSG_NETS_PKT_SEND, [0, reg.off(), frame.len() as u64, ifindex.max(0) as u64]).map(|r| r[0] as usize)
 }
 
 /// Whether frames wait at tap `h` (its readiness word).
@@ -841,15 +849,21 @@ pub fn pkt_readable(h: u32) -> bool {
     word(h).is_some_and(|w| bits(w) & NETS_R_IN != 0)
 }
 
-/// The next frame of tap `h`: `(frame, packet type, arrival ns)`; `Ok(None)` when none
-/// waits.
-pub fn pkt_recv(h: u32) -> Result<Option<(Vec<u8>, u8, u64)>, i64> {
+/// The next frame of tap `h`: `(frame, packet type, arrival ns, interface index)`;
+/// `Ok(None)` when none waits.
+pub fn pkt_recv(h: u32) -> Result<Option<(Vec<u8>, u8, u64, i32)>, i64> {
     base().ok_or(ENETDOWN)?;
     let reg = Region::take();
     match on(h, MSG_NETS_PKT_RECV, [0, reg.off(), 2048, 0]) {
         Ok(r) => {
             let n = (r[3] as usize).min(2048);
-            Ok(Some((reg.bytes()[..n].to_vec(), r[1] as u8, r[2])))
+            // wave16 GN: args[1] = packet type | interface index << 8 (0 from an older
+            // net-server: eth0)
+            let ifindex = match (r[1] >> 8) as u32 {
+                0 => 2,
+                i => i as i32,
+            };
+            Ok(Some((reg.bytes()[..n].to_vec(), r[1] as u8, r[2], ifindex)))
         }
         Err(e) if e == -11 => Ok(None),
         Err(e) => Err(e),

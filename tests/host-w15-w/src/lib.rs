@@ -2,7 +2,7 @@
 //! compiled from its own source. Tests in `tests.rs`.
 #![allow(dead_code)]
 
-#[path = "../../../userland/drivers/usb-driver/src/ecm.rs"]
+// wave16 GN: the proof step left usb-driver (U1 replaced it); its pure pieces stay here
 pub mod ecm;
 
 #[cfg(test)]

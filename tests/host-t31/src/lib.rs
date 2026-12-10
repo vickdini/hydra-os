@@ -642,6 +642,12 @@ pub mod arch {
         }
     }
     /// *stub*
+    // wave16 GN: QEMU's fw_cfg files (none on the host)
+    pub mod fwcfg {
+        pub fn read_file_into(_name: &str, _buf: &mut [u8]) -> Option<usize> {
+            None
+        }
+    }
     pub mod usb_input {
         pub fn start() {
             crate::fake::STARTS.lock().unwrap().push("usb_input");
@@ -1223,6 +1229,7 @@ pub mod net {
     }
     pub mod client {
         pub fn on_signal(_arg: u64) {}
+        pub fn on_usbnet_signal(_arg: u64) {} // wave16 GN
     }
 }
 

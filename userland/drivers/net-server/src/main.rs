@@ -34,6 +34,7 @@ mod marks;
 mod net;
 mod nic;
 mod packet; // wave15 GE: AF_PACKET taps
+mod route; // wave16 GN: which card a packet leaves by
 mod stack;
 // wave13 GFX: one stack per network namespace, virtual links
 mod netns;
@@ -45,7 +46,8 @@ use spin::Mutex;
 use hydra_rt::protocol::*;
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
 
-use crate::iface::GLOBAL_INTERFACE;
+use crate::iface::{iface, GLOBAL_INTERFACE};
+use crate::nic::{CARDS, ETH0, USB0};
 use crate::net::dhcp::{DhcpClient, DhcpState};
 use crate::net::dns::{Lookup, LookupTimer};
 
@@ -68,10 +70,23 @@ const IDLE_TICKS: u64 = 50;
 /// Ticks between DHCP attempts while the interface has no address.
 const DHCP_RETRY_TICKS: u64 = 3000;
 
-/// The DHCP client (frames reach it from the stack, [`dhcp_input`]).
-static DHCP: Mutex<DhcpClient> = Mutex::new(DhcpClient::new());
-/// The DHCP server of the lease.
-static DHCP_SERVER: Mutex<[u8; 4]> = Mutex::new([0; 4]);
+/// The DHCP client of each card (frames reach it from the stack, [`dhcp_input`]).
+static DHCP: [Mutex<DhcpClient>; CARDS] = [const { Mutex::new(DhcpClient::new()) }; CARDS];
+/// The DHCP server of each card's lease.
+static DHCP_SERVER: [Mutex<[u8; 4]>; CARDS] = [const { Mutex::new([0; 4]) }; CARDS];
+
+// wave16 GN begin
+/// The card the status area describes and DHCP and DNS requests use: the default route's,
+/// else the first card there, else `eth0`.
+fn primary() -> usize {
+    iface::default_card().or_else(|| (0..CARDS).find(|&c| nic::is_present(c))).unwrap_or(ETH0)
+}
+
+/// Whether any card's DHCP client is busy.
+fn dhcp_busy() -> bool {
+    DHCP.iter().any(|d| d.lock().busy())
+}
+// wave16 GN end
 
 /// A DNS lookup waiting for its answer.
 struct PendingLookup {
@@ -94,10 +109,10 @@ struct State {
     live: marks::Marks,
     /// Events written so far.
     event_head: u64,
-    /// Requests waiting for DHCP to finish.
-    dhcp_waiters: Vec<u64>,
-    /// Next automatic DHCP attempt while unconfigured.
-    next_dhcp: u64,
+    /// Requests waiting for DHCP to finish (wave16 GN: with their card).
+    dhcp_waiters: Vec<(u64, usize)>,
+    /// Next automatic DHCP attempt while unconfigured, per card.
+    next_dhcp: [u64; CARDS],
     /// DNS lookups in flight.
     lookups: Vec<PendingLookup>,
     /// Next DNS transaction ID.
@@ -106,10 +121,15 @@ struct State {
     next_timer: u64,
     /// Next link check.
     next_link: u64,
-    /// Carrier link seen at the last check.
+    /// Carrier link seen at the last check (`eth0`).
     link: bool,
     /// Next poll of the card without an interrupt.
     next_poll: u64,
+    /// wave16 GN: next check of the cards that come and go.
+    next_link_usb: u64,
+    /// wave16 GN: `IFACE_SEQ` at the last doorbell, the default route's card last logged.
+    seq_rung: u64,
+    default: Option<usize>,
 }
 
 /// Kinds of handle, for [`OWNERS`].
@@ -212,43 +232,47 @@ fn result(r: i64) -> Message {
     reply([r as u64, 0, 0, 0])
 }
 
-/// Sends a DHCP message: UDP 68 -> 67, from 0.0.0.0 to the broadcast address.
-fn dhcp_send(payload: &[u8]) {
+/// Sends a DHCP message on card `c`: UDP 68 -> 67, from 0.0.0.0 to the broadcast address.
+fn dhcp_send(c: usize, payload: &[u8]) {
     use crate::net::ethernet::{EtherType, EthernetFrame};
     use crate::net::ipv4::{IpProtocol, Ipv4Packet};
     use crate::net::udp::UdpPacket;
     if payload.is_empty() {
         return;
     }
-    let mac = nic::mac_address();
+    let mac = nic::mac_address(c);
     let mut udp = [0u8; 600];
     let mut ip = [0u8; 650];
     let mut eth = [0u8; 700];
     let Ok(u) = UdpPacket::serialize(net::dhcp::DHCP_CLIENT_PORT, net::dhcp::DHCP_SERVER_PORT, payload, &mut udp) else { return };
     let Ok(i) = Ipv4Packet::serialize([0; 4], [255; 4], IpProtocol::Udp, &udp[..u], &mut ip) else { return };
     let Ok(e) = EthernetFrame::serialize(EthernetFrame::BROADCAST_MAC, mac, EtherType::Ipv4, &ip[..i], &mut eth) else { return };
-    let _ = nic::send_frame(&eth[..e]);
+    let _ = nic::send_frame(c, &eth[..e]);
 }
 
-/// A DHCP message arrived (UDP port 68): the client takes it; a lease configures the
-/// interface.
-pub fn dhcp_input(payload: &[u8]) {
-    let mut dhcp = DHCP.lock();
+/// A DHCP message arrived on card `c` (UDP port 68): its client takes it; a lease
+/// configures the interface.
+pub fn dhcp_input(c: usize, payload: &[u8]) {
+    let mut dhcp = DHCP[c].lock();
     let was = dhcp.state;
     let out = dhcp.input(payload, sys::uptime_ticks());
     let now = dhcp.state;
     drop(dhcp);
     if let Some(req) = out {
-        dhcp_send(&req);
+        dhcp_send(c, &req);
     }
     if let (false, DhcpState::Bound(lease)) = (matches!(was, DhcpState::Bound(_)), now) {
-        let mut iface = GLOBAL_INTERFACE.lock();
+        let mut iface = iface::iface(c).lock();
         iface.set_ip(lease.ip);
         iface.set_subnet_mask(lease.subnet_mask);
         iface.set_gateway(lease.router);
         iface.set_dns_server(lease.dns_server);
-        *DHCP_SERVER.lock() = lease.server_ip;
+        drop(iface);
+        *DHCP_SERVER[c].lock() = lease.server_ip;
         IFACE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if c != ETH0 {
+            println!("[net-server] {}: DHCP lease", nic::NAMES[c]); // wave16 GN
+        }
         println!(
             "[net-server] DHCP lease {}.{}.{}.{} (gateway {}.{}.{}.{}, DNS {}.{}.{}.{})",
             lease.ip[0], lease.ip[1], lease.ip[2], lease.ip[3],
@@ -258,13 +282,13 @@ pub fn dhcp_input(payload: &[u8]) {
     }
 }
 
-/// Starts a DHCP exchange.
-fn dhcp_start() {
-    let mac = nic::mac_address();
+/// Starts a DHCP exchange on card `c`.
+fn dhcp_start(c: usize) {
+    let mac = nic::mac_address(c);
     let xid = (sys::uptime_ticks() as u32).wrapping_mul(2_654_435_761) ^ u32::from_le_bytes([mac[2], mac[3], mac[4], mac[5]]);
-    let msg = DHCP.lock().start(mac, xid, sys::uptime_ticks());
-    dhcp_send(&msg);
-    nic::flush();
+    let msg = DHCP[c].lock().start(mac, xid, sys::uptime_ticks());
+    dhcp_send(c, &msg);
+    nic::flush(c);
 }
 
 /// Handles request `id`; `None` when the answer comes later (DHCP, DNS).
@@ -444,13 +468,14 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
         // wave8 GX2 end
         MSG_NETS_LIST => result(list(st, a[0], a[1], a[2])),
         MSG_NETS_DHCP => {
-            if !nic::is_present() {
+            let c = primary(); // wave16 GN
+            if !nic::is_present(c) {
                 return Some(result(ENODEV));
             }
-            if !DHCP.lock().busy() {
-                dhcp_start();
+            if !DHCP[c].lock().busy() {
+                dhcp_start(c);
             }
-            st.dhcp_waiters.push(id);
+            st.dhcp_waiters.push((id, c));
             return None;
         }
         MSG_NETS_RESOLVE => {
@@ -458,7 +483,11 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
             if !stack::is_up() {
                 return Some(result(ENETUNREACH));
             }
-            let dns = GLOBAL_INTERFACE.lock().dns_server();
+            // wave16 GN: the default route's card's server (else eth0's)
+            let dns = match iface(primary()).lock().dns_server() {
+                [0, 0, 0, 0] => GLOBAL_INTERFACE.lock().dns_server(),
+                d => d,
+            };
             st.next_tx = st.next_tx.wrapping_add(0x3D11);
             let lookup = match Lookup::new(name, st.next_tx, dns, sys::uptime_ticks()) {
                 Ok(l) => l,
@@ -498,17 +527,18 @@ fn packet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
         MSG_NETS_PKT_SEND => match st.data(a[1], a[2]) {
             Some(d) => {
                 let d = d.to_vec();
-                result(packet::send(h, &d))
+                result(packet::send(h, a[3] as u32, &d)) // wave16 GN: a[3]: interface index (0: default)
             }
             None => result(EINVAL),
         },
         MSG_NETS_PKT_RECV => match packet::recv(h, a[3] & 1 != 0) {
-            Ok(Some((frame, kind, stamp))) => {
+            Ok(Some((frame, kind, stamp, ifindex))) => {
                 let n = frame.len().min(a[2] as usize);
                 match st.data(a[1], n as u64) {
                     Some(d) => {
                         d.copy_from_slice(&frame[..n]);
-                        reply([frame.len() as u64, kind as u64, stamp, n as u64])
+                        // wave16 GN: args[1] = packet type | interface index << 8
+                        reply([frame.len() as u64, kind as u64 | (ifindex as u64) << 8, stamp, n as u64])
                     }
                     None => result(EINVAL),
                 }
@@ -583,7 +613,7 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
             let mut recs: Vec<[u8; NETS_IF_RECORD]> = Vec::new();
             let (lo_bytes, lo_packets) = if ns == 0 { stack::lo_counters() } else { (0, 0) };
             recs.push(if_record(1, IFF_UP | IFF_LOOPBACK | IFF_RUNNING, 65536, 0, "lo", [0; 6], NETS_LINK_LO, &[([127, 0, 0, 1], 8)], (lo_bytes, lo_packets), (lo_bytes, lo_packets), ns));
-            if ns == 0 && nic::is_present() {
+            if ns == 0 && nic::is_present(ETH0) {
                 let (ip, mask) = {
                     let i = GLOBAL_INTERFACE.lock();
                     (i.ip(), i.subnet_mask())
@@ -591,7 +621,21 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
                 use core::sync::atomic::Ordering::Relaxed;
                 let addrs: Vec<([u8; 4], u8)> = if ip != [0; 4] { alloc::vec![(ip, prefix_of(mask))] } else { Vec::new() };
                 let up = if st.link { IFF_RUNNING } else { 0 };
-                recs.push(if_record(2, IFF_UP | IFF_BROADCAST | IFF_MULTICAST | up, 1500, 0, "eth0", nic::mac_address(), NETS_LINK_ETH, &addrs, (nic::BYTES_RX.load(Relaxed), nic::PACKETS_RX.load(Relaxed)), (nic::BYTES_TX.load(Relaxed), nic::PACKETS_TX.load(Relaxed)), 0));
+                recs.push(if_record(2, IFF_UP | IFF_BROADCAST | IFF_MULTICAST | up, 1500, 0, "eth0", nic::mac_address(ETH0), NETS_LINK_ETH, &addrs, (nic::BYTES_RX[ETH0].load(Relaxed), nic::PACKETS_RX[ETH0].load(Relaxed)), (nic::BYTES_TX[ETH0].load(Relaxed), nic::PACKETS_TX[ETH0].load(Relaxed)), 0));
+            }
+            // wave16 GN: the other cards
+            for c in (ETH0 + 1)..CARDS {
+                if ns != 0 || !nic::is_present(c) {
+                    continue;
+                }
+                let (ip, mask) = {
+                    let i = iface(c).lock();
+                    (i.ip(), i.subnet_mask())
+                };
+                use core::sync::atomic::Ordering::Relaxed;
+                let addrs: Vec<([u8; 4], u8)> = if ip != [0; 4] { alloc::vec![(ip, prefix_of(mask))] } else { Vec::new() };
+                let up = if nic::link(c) { IFF_RUNNING } else { 0 };
+                recs.push(if_record(nic::INDEX[c], IFF_UP | IFF_BROADCAST | IFF_MULTICAST | up, 1500, 0, nic::NAMES[c], nic::mac_address(c), NETS_LINK_ETH, &addrs, (nic::BYTES_RX[c].load(Relaxed), nic::PACKETS_RX[c].load(Relaxed)), (nic::BYTES_TX[c].load(Relaxed), nic::PACKETS_TX[c].load(Relaxed)), 0));
             }
             let net = netns::NET.lock();
             for l in net.in_ns(ns) {
@@ -615,16 +659,23 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
         MSG_NETS_ROUTES => {
             let mut recs: Vec<([u8; 4], [u8; 4], u32, u8, u8)> = Vec::new();
             if ns == 0 {
-                let (ip, mask, gw) = {
-                    let i = GLOBAL_INTERFACE.lock();
-                    (i.ip(), i.subnet_mask(), i.gateway())
-                };
-                if ip != [0; 4] {
-                    if gw != [0; 4] {
-                        recs.push(([0; 4], gw, 2, 0, 2));
+                // wave16 GN: the default route through the default card, then each card's subnet
+                let default = iface::default_card();
+                for c in 0..CARDS {
+                    if !nic::is_present(c) {
+                        continue;
                     }
-                    let net = (u32::from_be_bytes(ip) & u32::from_be_bytes(mask)).to_be_bytes();
-                    recs.push((net, [0; 4], 2, prefix_of(mask), 3));
+                    let (ip, mask, gw) = {
+                        let i = iface(c).lock();
+                        (i.ip(), i.subnet_mask(), i.gateway())
+                    };
+                    if ip != [0; 4] {
+                        if gw != [0; 4] && default == Some(c) {
+                            recs.push(([0; 4], gw, nic::INDEX[c], 0, 2));
+                        }
+                        let net = (u32::from_be_bytes(ip) & u32::from_be_bytes(mask)).to_be_bytes();
+                        recs.push((net, [0; 4], nic::INDEX[c], prefix_of(mask), 3));
+                    }
                 }
             }
             let net = netns::NET.lock();
@@ -788,52 +839,65 @@ fn publish(st: &mut State) {
     }
     st.published_slots = slots;
     // The interface
+    // wave16 GN: the primary card's (eth0 on a single-card system)
+    let c = primary();
     let (ip, mask, gw, dns) = {
-        let i = GLOBAL_INTERFACE.lock();
+        let i = iface(c).lock();
         (i.ip(), i.subnet_mask(), i.gateway(), i.dns_server())
     };
-    let busy = DHCP.lock().busy();
-    let flags = if nic::is_present() { NETS_F_NIC } else { 0 }
-        | if st.link { NETS_F_LINK } else { 0 }
+    let busy = DHCP[c].lock().busy();
+    let link = if c == ETH0 { st.link } else { nic::link(c) };
+    let flags = if nic::any_present() { NETS_F_NIC } else { 0 }
+        | if link { NETS_F_LINK } else { 0 }
         | if ip != [0; 4] { NETS_F_CONFIGURED } else { 0 }
         | if busy { NETS_F_DHCP_BUSY } else { 0 };
     st.status(NETS_ST_IP, addr(ip));
     st.status(NETS_ST_MASK, addr(mask));
     st.status(NETS_ST_GATEWAY, addr(gw));
     st.status(NETS_ST_DNS, addr(dns));
-    st.status(NETS_ST_DHCP_SERVER, addr(*DHCP_SERVER.lock()));
+    st.status(NETS_ST_DHCP_SERVER, addr(*DHCP_SERVER[c].lock()));
+    let m = nic::mac_address(c);
+    st.status(NETS_ST_MAC, u64::from_le_bytes([m[0], m[1], m[2], m[3], m[4], m[5], 0, 0]));
     st.status(NETS_ST_FLAGS, flags);
     use core::sync::atomic::Ordering::Relaxed;
-    st.status(NETS_ST_ETH_COUNTERS, nic::PACKETS_RX.load(Relaxed));
-    st.status(NETS_ST_ETH_COUNTERS + 1, nic::BYTES_RX.load(Relaxed));
-    st.status(NETS_ST_ETH_COUNTERS + 2, nic::PACKETS_TX.load(Relaxed));
-    st.status(NETS_ST_ETH_COUNTERS + 3, nic::BYTES_TX.load(Relaxed));
+    st.status(NETS_ST_ETH_COUNTERS, nic::PACKETS_RX[c].load(Relaxed));
+    st.status(NETS_ST_ETH_COUNTERS + 1, nic::BYTES_RX[c].load(Relaxed));
+    st.status(NETS_ST_ETH_COUNTERS + 2, nic::PACKETS_TX[c].load(Relaxed));
+    st.status(NETS_ST_ETH_COUNTERS + 3, nic::BYTES_TX[c].load(Relaxed));
     let (lo_bytes, lo_packets) = stack::lo_counters();
     st.status(NETS_ST_LO_COUNTERS, lo_bytes);
     st.status(NETS_ST_LO_COUNTERS + 1, lo_packets);
-    st.status(NETS_ST_RX_CALLS, nic::RECV_CALLS.load(Relaxed));
-    st.status(NETS_ST_RX_CALLS + 1, nic::RECV_FRAMES.load(Relaxed));
-    st.status(NETS_ST_IFACE_SEQ, IFACE_SEQ.load(Relaxed));
+    st.status(NETS_ST_RX_CALLS, nic::RECV_CALLS[c].load(Relaxed));
+    st.status(NETS_ST_RX_CALLS + 1, nic::RECV_FRAMES[c].load(Relaxed));
+    let seq = IFACE_SEQ.load(Relaxed);
+    st.status(NETS_ST_IFACE_SEQ, seq);
+    // wave16 GN: interfaces changed: the doorbell's bit says so (lx-net sends rtnetlink notices)
+    let iface_bit = if seq != st.seq_rung { NETS_SIGNAL_IFACE } else { 0 };
+    st.seq_rung = seq;
     if st.event_head != before {
         // The ring entries are written; now the head, then the doorbell
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         st.status(NETS_ST_EVENT_HEAD, st.event_head);
-        sys::svc_signal(ENDPOINT_NET_SERVER, 0);
+        sys::svc_signal(ENDPOINT_NET_SERVER, iface_bit);
+    } else if iface_bit != 0 {
+        sys::svc_signal(ENDPOINT_NET_SERVER, iface_bit);
     }
 }
 
 /// Work besides requests: received frames (after an interrupt or on `poll_nic`), loopback,
 /// timers, DHCP and DNS progress.
-fn background(st: &mut State, poll_nic: bool) {
+fn background(st: &mut State, poll_nic: [bool; CARDS]) {
     netns::enter(0); // wave13 GFX: the card, DHCP and DNS are namespace 0's
     let now = sys::uptime_ticks();
-    if poll_nic && nic::is_present() {
-        // Until the driver has nothing more (each round is one request to it)
-        for _ in 0..32 {
-            if stack::poll_nic() == 0 {
-                break;
+    for c in 0..CARDS {
+        if poll_nic[c] && nic::is_present(c) {
+            // Until the driver has nothing more (each round is one request to it)
+            for _ in 0..32 {
+                if stack::poll_nic(c) == 0 {
+                    break;
+                }
+                nic::flush(c);
             }
-            nic::flush();
         }
     }
     // wave13 GFX: loopback, virtual links and closed connections in every namespace
@@ -852,8 +916,11 @@ fn background(st: &mut State, poll_nic: bool) {
         st.next_timer = now + TIMER_TICKS;
         netns::each_busy(|_| stack::run_timers());
         netns::reap(); // wave13 GFX: gone namespaces whose connections are done
-        if let Some(msg) = DHCP.lock().timer(now) {
-            dhcp_send(&msg);
+        for c in 0..CARDS {
+            let msg = DHCP[c].lock().timer(now);
+            if let Some(msg) = msg {
+                dhcp_send(c, &msg);
+            }
         }
         let mut i = 0;
         while i < st.lookups.len() {
@@ -872,14 +939,19 @@ fn background(st: &mut State, poll_nic: bool) {
             }
         }
     }
-    if now >= st.next_link && nic::is_present() {
+    if now >= st.next_link && nic::is_present(ETH0) {
         st.next_link = now + IDLE_TICKS;
-        st.link = nic::is_link_up();
+        st.link = nic::is_link_up(ETH0);
         // No address: try DHCP again now and then
-        if GLOBAL_INTERFACE.lock().ip() == [0; 4] && !DHCP.lock().busy() && now >= st.next_dhcp && st.link {
-            st.next_dhcp = now + DHCP_RETRY_TICKS;
-            dhcp_start();
+        if GLOBAL_INTERFACE.lock().ip() == [0; 4] && !DHCP[ETH0].lock().busy() && now >= st.next_dhcp[ETH0] && st.link {
+            st.next_dhcp[ETH0] = now + DHCP_RETRY_TICKS;
+            dhcp_start(ETH0);
         }
+    }
+    // wave16 GN: the adapters that come and go
+    if now >= st.next_link_usb {
+        st.next_link_usb = now + IDLE_TICKS;
+        cards_check(st, now);
     }
     // DNS answers
     let mut i = 0;
@@ -905,28 +977,81 @@ fn background(st: &mut State, poll_nic: bool) {
         }
     }
     // DHCP finished: its waiters
-    let state = DHCP.lock().state;
-    if !matches!(state, DhcpState::Selecting | DhcpState::Requesting) {
-        for w in core::mem::take(&mut st.dhcp_waiters) {
-            let msg = match state {
-                DhcpState::Bound(l) => reply([0, addr(l.ip), 0, 0]),
-                _ => result(ETIMEDOUT),
-            };
-            let _ = sys::svc_reply(ENDPOINT_NET_SERVER, w, &msg);
+    let mut i = 0;
+    while i < st.dhcp_waiters.len() {
+        let (w, c) = st.dhcp_waiters[i];
+        let state = DHCP[c].lock().state;
+        if matches!(state, DhcpState::Selecting | DhcpState::Requesting) {
+            i += 1;
+            continue;
+        }
+        st.dhcp_waiters.remove(i);
+        let msg = match state {
+            DhcpState::Bound(l) => reply([0, addr(l.ip), 0, 0]),
+            _ => result(ETIMEDOUT),
+        };
+        let _ = sys::svc_reply(ENDPOINT_NET_SERVER, w, &msg);
+    }
+    nic::flush_all();
+}
+
+// wave16 GN begin: cards that come and go
+/// Checks the cards whose adapter may come and go (`usb0`): a new adapter gets its MAC
+/// and DHCP; a gone one loses its address. Then the default route's card, logged when it
+/// moved.
+fn cards_check(st: &mut State, now: u64) {
+    for c in (ETH0 + 1)..CARDS {
+        match nic::refresh(c) {
+            nic::Change::Came => {
+                let m = nic::mac_address(c);
+                iface(c).lock().set_mac(m);
+                println!(
+                    "[net-server] {}: adapter up, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}; DHCP",
+                    nic::NAMES[c], m[0], m[1], m[2], m[3], m[4], m[5]
+                );
+                IFACE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                *DHCP[c].lock() = DhcpClient::new();
+                st.next_dhcp[c] = now + DHCP_RETRY_TICKS;
+                dhcp_start(c);
+            }
+            nic::Change::Went => {
+                println!("[net-server] {}: adapter gone", nic::NAMES[c]);
+                iface(c).lock().clear();
+                *DHCP[c].lock() = DhcpClient::new();
+                *DHCP_SERVER[c].lock() = [0; 4];
+                IFACE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+            nic::Change::Nothing => {
+                if nic::is_present(c) && nic::link(c) && iface(c).lock().ip() == [0; 4] && !DHCP[c].lock().busy() && now >= st.next_dhcp[c] {
+                    st.next_dhcp[c] = now + DHCP_RETRY_TICKS;
+                    dhcp_start(c);
+                }
+            }
         }
     }
-    nic::flush();
+    let default = iface::default_card();
+    if default != st.default {
+        if st.default.is_some() || default != Some(ETH0) {
+            match default {
+                Some(c) => println!("[net-server] default route now via {}", nic::NAMES[c]),
+                None => println!("[net-server] no default route"),
+            }
+            IFACE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        st.default = default;
+    }
 }
+// wave16 GN end
 
 /// How long the loop may wait for a request or notification (ticks; 0: forever).
 fn wait_ticks(st: &State) -> u64 {
     if stack::loopback_pending() || netns::others_busy() {
         return 1;
     }
-    if stack::timers_armed() || DHCP.lock().busy() || !st.lookups.is_empty() {
+    if stack::timers_armed() || dhcp_busy() || !st.lookups.is_empty() {
         return TIMER_TICKS;
     }
-    if nic::is_present() {
+    if nic::any_present() || nic::attached(USB0) {
         return IDLE_TICKS;
     }
     0
@@ -936,9 +1061,15 @@ fn wait_ticks(st: &State) -> u64 {
 fn main(args: &[&str]) {
     stack::seed_generations(sys::uptime_ticks() as u32);
     if args.iter().any(|a| *a == "nic=1") {
-        match nic::init() {
-            Ok(()) => GLOBAL_INTERFACE.lock().set_mac(nic::mac_address()),
+        match nic::init(ETH0) {
+            Ok(()) => GLOBAL_INTERFACE.lock().set_mac(nic::mac_address(ETH0)),
             Err(e) => println!("[net-server] network card unavailable: {}", e),
+        }
+    }
+    // wave16 GN: the USB network class driver runs: its adapter may come later
+    if args.iter().any(|a| *a == "usbnet=1") {
+        if let Err(e) = nic::attach(USB0) {
+            println!("[net-server] usb0: {}", e);
         }
     }
     let mut server = match Server::register(ENDPOINT_NET_SERVER) {
@@ -956,23 +1087,28 @@ fn main(args: &[&str]) {
         live: marks::Marks::new(NETS_SLOTS),
         event_head: 0,
         dhcp_waiters: Vec::new(),
-        next_dhcp: 0,
+        next_dhcp: [0; CARDS],
         lookups: Vec::new(),
         next_tx: sys::uptime_ticks() as u16,
         next_timer: 0,
         next_link: 0,
         link: false,
         next_poll: 0,
+        seq_rung: 0,
+        default: None,
+        next_link_usb: 0,
     };
     // The status area of a previous instance (the window outlives it) is cleared first
     st.window()[NETS_STATUS_OFF..].fill(0);
-    let m = nic::mac_address();
+    let m = nic::mac_address(ETH0);
     st.status(NETS_ST_MAC, u64::from_le_bytes([m[0], m[1], m[2], m[3], m[4], m[5], 0, 0]));
-    if nic::is_present() {
-        st.link = nic::is_link_up();
-        st.next_dhcp = sys::uptime_ticks() + DHCP_RETRY_TICKS;
-        dhcp_start();
+    if nic::is_present(ETH0) {
+        st.link = nic::is_link_up(ETH0);
+        st.next_dhcp[ETH0] = sys::uptime_ticks() + DHCP_RETRY_TICKS;
+        dhcp_start(ETH0);
     }
+    cards_check(&mut st, sys::uptime_ticks()); // wave16 GN: usb0's adapter, if there
+    st.seq_rung = IFACE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
     publish(&mut st);
     // Last: clients trust the area from now on
     st.status(NETS_ST_MAGIC, NETS_MAGIC);
@@ -982,7 +1118,7 @@ fn main(args: &[&str]) {
     println!(
         "[net-server] serving endpoint {:#x}: {}",
         ENDPOINT_NET_SERVER,
-        if nic::is_present() { "network card and loopback" } else { "loopback only (no network card)" }
+        if nic::is_present(ETH0) { "network card and loopback" } else if nic::any_present() { "USB network adapter and loopback" } else { "loopback only (no network card)" }
     );
     // wave6 G20: an answer not given yet: it goes with the next wait, in one system call
     // (`svccall::reply_recv`), so a caller on the kernel's direct path gets the CPU back
@@ -995,16 +1131,20 @@ fn main(args: &[&str]) {
         };
         let poll_nic = match got {
             // The card's interrupt, or the timeout (then the card is polled only now and
-            // then: its interrupt may not work)
+            // then: its interrupt may not work); wave16 GN: usb0's doorbell
             Ok((0, m)) => {
                 let now = sys::uptime_ticks();
                 let due = now >= st.next_poll;
-                if m.args[0] & NOTIFY_IRQ != 0 || due {
+                if due {
                     st.next_poll = now + IDLE_TICKS;
-                    true
-                } else {
-                    false
                 }
+                if m.args[0] & NOTIFY_NIC2 != 0 && !nic::is_present(USB0) {
+                    st.next_link_usb = 0; // an adapter came: check now
+                }
+                let mut p = [due; CARDS];
+                p[ETH0] |= m.args[0] & NOTIFY_IRQ != 0;
+                p[USB0] |= m.args[0] & NOTIFY_NIC2 != 0;
+                p
             }
             Ok((id, m)) => {
                 if m.label == MSG_SUPERVISOR_PING as u64 {
@@ -1013,7 +1153,7 @@ fn main(args: &[&str]) {
                 }
                 if let Some(r) = handle(&mut st, id, &m) {
                     // Frames it caused go out, and its readiness is visible, before the answer
-                    nic::flush();
+                    nic::flush_all();
                     publish(&mut st);
                     // wave6 G20: loopback frames to deliver: the answer first, the caller
                     // goes on at once and this server stays ready for its round (which may
@@ -1022,13 +1162,13 @@ fn main(args: &[&str]) {
                     if stack::loopback_pending() {
                         let _ = hydra_rt::svccall::reply_yield(ENDPOINT_NET_SERVER, id, &r);
                     } else {
-                        background(&mut st, false);
+                        background(&mut st, [false; CARDS]);
                         publish(&mut st);
                         answer = Some((id, r));
                         continue;
                     }
                 }
-                false
+                [false; CARDS]
             }
             Err(_) => continue,
         };

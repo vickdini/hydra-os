@@ -63,6 +63,26 @@ const SOL_PACKET: u64 = 263;
 const PACKET_AUXDATA: u32 = 8;
 /// The card's interface index (`rtnetlink`'s `eth0`); 1 is the loopback.
 const ETH0: i32 = 2;
+/// wave16 GN: the USB network adapter's (`usb0`).
+const USB0: i32 = NETS_USB0_INDEX as i32;
+
+// wave16 GN begin
+/// Whether interface `ifindex` may be bound to: any (0), the loopback, `eth0` (as before),
+/// or a card namespace 0 has now.
+fn known(ifindex: i32) -> bool {
+    matches!(ifindex, 0 | 1 | ETH0) || (ifindex > 0 && crate::netc::iflist(0).iter().any(|i| i.index == ifindex as u32))
+}
+
+/// The MAC address of interface `ifindex` (0: net-server's primary card's).
+fn mac_of(ifindex: i32) -> [u8; 6] {
+    if ifindex > 1 {
+        if let Some(i) = crate::netc::iflist(0).iter().find(|i| i.index == ifindex as u32) {
+            return i.mac;
+        }
+    }
+    crate::netc::iface().mac
+}
+// wave16 GN end
 /// Frames a socket without a ring keeps.
 const QUEUE_MAX: usize = 512;
 /// Frames one pump takes from net-server at most.
@@ -104,6 +124,8 @@ struct Queued {
     stamp: u64,
     src: [u8; 6],
     proto: u16,
+    /// wave16 GN: the interface it came by.
+    ifindex: i32,
 }
 
 /// One packet socket.
@@ -263,7 +285,7 @@ fn pump(s: &mut Pk) -> bool {
     let mut got = false;
     for _ in 0..PUMP_MAX {
         match crate::netc::pkt_recv(h) {
-            Ok(Some((frame, kind, stamp))) => got |= store(s, &frame, kind, stamp),
+            Ok(Some((frame, kind, stamp, ifindex))) => got |= store(s, &frame, kind, stamp, ifindex),
             _ => break,
         }
     }
@@ -271,14 +293,15 @@ fn pump(s: &mut Pk) -> bool {
 }
 
 /// Runs the filter on `frame` and stores it (ring or queue): `true` if stored.
-fn store(s: &mut Pk, frame: &[u8], kind: u8, stamp: u64) -> bool {
-    if frame.len() < 14 || s.ifindex == 1 {
+fn store(s: &mut Pk, frame: &[u8], kind: u8, stamp: u64, ifindex: i32) -> bool {
+    // wave16 GN: a socket bound to an interface takes only its frames
+    if frame.len() < 14 || s.ifindex == 1 || (s.ifindex != 0 && s.ifindex != ifindex) {
         return false;
     }
     let start = if s.dgram { 14 } else { 0 };
     let proto = u16::from_be_bytes([frame[12], frame[13]]);
     let keep = match &s.filter {
-        Some(f) => bpf::run(f, &bpf::Frame { bytes: frame, start, proto, pkttype: kind, ifindex: ETH0 as u32 }) as usize,
+        Some(f) => bpf::run(f, &bpf::Frame { bytes: frame, start, proto, pkttype: kind, ifindex: ifindex as u32 }) as usize,
         None => usize::MAX,
     };
     if keep == 0 {
@@ -300,7 +323,7 @@ fn store(s: &mut Pk, frame: &[u8], kind: u8, stamp: u64) -> bool {
         let at = r.geo.frame_at(i);
         let room = r.geo.frame_size.saturating_sub(mac);
         let n = snap.min(room);
-        let sll = pktfmt::sockaddr_ll(proto, ETH0, kind, &src);
+        let sll = pktfmt::sockaddr_ll(proto, ifindex, kind, &src);
         let status = pktfmt::TP_STATUS_USER | if s.losing { pktfmt::TP_STATUS_LOSING } else { 0 } | if n < data.len() { pktfmt::TP_STATUS_COPY } else { 0 };
         let hdr = pktfmt::tp2_header(0, data.len() as u32, n as u32, mac as u16, net as u16, stamp);
         // SAFETY: frame `i` (header, address, `n` bytes at `mac`) lies in the mapping: `mac
@@ -320,7 +343,7 @@ fn store(s: &mut Pk, frame: &[u8], kind: u8, stamp: u64) -> bool {
             s.drops = s.drops.saturating_add(1);
             return false;
         }
-        s.queue.push_back(Queued { data: data[..snap].to_vec(), whole: data.len(), kind, stamp, src, proto });
+        s.queue.push_back(Queued { data: data[..snap].to_vec(), whole: data.len(), kind, stamp, src, proto, ifindex });
     }
     s.packets = s.packets.saturating_add(1);
     true
@@ -376,7 +399,7 @@ pub fn call(cx: &Cx, prog: &mut Prog) -> Out {
         49 => bind(cx, &sock, a[1], a[2]),
         51 => {
             let s = sock.lock();
-            let mac = crate::netc::iface().mac;
+            let mac = mac_of(s.ifindex); // wave16 GN
             let sll = pktfmt::sockaddr_ll(s.proto, s.ifindex, 0, &mac);
             drop(s);
             put_addr(cx, a[1], a[2], &sll)
@@ -439,7 +462,7 @@ pub fn call(cx: &Cx, prog: &mut Prog) -> Out {
                         return Out::Done(EFAULT);
                     }
                     if cx.nr == 45 {
-                        let sll = pktfmt::sockaddr_ll(q.proto, ETH0, q.kind, &q.src);
+                        let sll = pktfmt::sockaddr_ll(q.proto, q.ifindex, q.kind, &q.src);
                         let r = put_addr(cx, a[4], a[5], &sll[..18]);
                         if r != 0 {
                             return Out::Done(r);
@@ -477,7 +500,7 @@ fn take(cx: &Cx, sock: &Arc<YLock<Pk>>, flags: u64, _prog: &mut Prog) -> Result<
     }
     pump(&mut s);
     let q = if flags & MSG_PEEK != 0 {
-        s.queue.front().map(|q| Queued { data: q.data.clone(), whole: q.whole, kind: q.kind, stamp: q.stamp, src: q.src, proto: q.proto })
+        s.queue.front().map(|q| Queued { data: q.data.clone(), whole: q.whole, kind: q.kind, stamp: q.stamp, src: q.src, proto: q.proto, ifindex: q.ifindex })
     } else {
         s.queue.pop_front()
     };
@@ -509,7 +532,7 @@ fn recvmsg(cx: &Cx, sock: &Arc<YLock<Pk>>, prog: &mut Prog) -> Out {
     let name = Cx::u64_at(&msg, 0);
     let nlen = u32::from_le_bytes(msg[8..12].try_into().unwrap()) as usize;
     if name != 0 {
-        let sll = pktfmt::sockaddr_ll(q.proto, ETH0, q.kind, &q.src);
+        let sll = pktfmt::sockaddr_ll(q.proto, q.ifindex, q.kind, &q.src);
         let _ = cx.copy_out_any(name, &sll[..nlen.min(18)]);
         msg[8..12].copy_from_slice(&18u32.to_le_bytes());
     }
@@ -602,7 +625,7 @@ fn bind(cx: &Cx, sock: &Arc<YLock<Pk>>, addr: u64, len: u64) -> i64 {
         Ok(v) => v,
         Err(e) => return e,
     };
-    if !matches!(ifindex, 0 | 1 | ETH0) {
+    if !known(ifindex) {
         return ENODEV;
     }
     let mut s = sock.lock();
@@ -633,7 +656,7 @@ fn send(sock: &Arc<YLock<Pk>>, data: &[u8], dest: Option<&[u8]>) -> i64 {
     if ifindex == 1 {
         return ENETDOWN;
     }
-    if !matches!(ifindex, 0 | ETH0) {
+    if ifindex != 0 && !known(ifindex) {
         return ENODEV;
     }
     let frame = if s.dgram {
@@ -641,7 +664,7 @@ fn send(sock: &Arc<YLock<Pk>>, data: &[u8], dest: Option<&[u8]>) -> i64 {
         let proto = if proto != 0 { proto } else { s.proto };
         let mut f = Vec::with_capacity(14 + data.len());
         f.extend_from_slice(&addr[..6]);
-        f.extend_from_slice(&crate::netc::iface().mac);
+        f.extend_from_slice(&mac_of(ifindex));
         f.extend_from_slice(&proto.to_be_bytes());
         f.extend_from_slice(data);
         f
@@ -649,7 +672,7 @@ fn send(sock: &Arc<YLock<Pk>>, data: &[u8], dest: Option<&[u8]>) -> i64 {
         data.to_vec()
     };
     drop(s);
-    match crate::netc::pkt_send(h, &frame) {
+    match crate::netc::pkt_send(h, ifindex, &frame) {
         Ok(_) => data.len() as i64,
         Err(e) => e,
     }
@@ -787,6 +810,7 @@ fn setsockopt(cx: &Cx, sock: &Arc<YLock<Pk>>) -> i64 {
             s.ifindex = match &b[..end] {
                 b"" => 0,
                 b"eth0" => ETH0,
+                b"usb0" if known(USB0) => USB0, // wave16 GN
                 b"lo" => 1,
                 _ => return ENODEV,
             };

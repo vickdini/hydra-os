@@ -7,7 +7,8 @@
 //! type and arrival time. A tap's readiness word says whether frames wait; lx-net takes them
 //! one by one, runs the socket's filter and fills its ring.
 //!
-//! Only namespace 0's card is tapped (the virtual links are not). A queue holds at most
+//! wave16 GN: every card of namespace 0 is tapped; each frame carries its interface index.
+//! Only namespace 0's cards are tapped (the virtual links are not). A queue holds at most
 //! [`MAX_FRAMES`] frames or [`MAX_BYTES`] bytes; past that, frames are dropped and counted
 //! (`PACKET_STATISTICS`).
 
@@ -35,8 +36,8 @@ const MAX_BYTES: usize = 2 << 20;
 struct Tap {
     /// The ethertype taken (host order; [`ETH_P_ALL`]: all; 0: none).
     proto: u16,
-    /// `(frame, packet type, arrival ns)`.
-    queue: VecDeque<(Vec<u8>, u8, u64)>,
+    /// `(frame, packet type, arrival ns, interface index)` (wave16 GN: the index).
+    queue: VecDeque<(Vec<u8>, u8, u64, u32)>,
     /// Bytes queued.
     bytes: usize,
     /// Frames queued and dropped since the last [`stats`].
@@ -95,13 +96,13 @@ pub fn readiness() -> Vec<(u32, u64)> {
 }
 
 /// The packet type of a received frame by its destination address.
-fn kind_of(frame: &[u8]) -> u8 {
+fn kind_of(c: usize, frame: &[u8]) -> u8 {
     let dst = &frame[..6];
     if dst == [0xFF; 6] {
         PACKET_BROADCAST
     } else if dst[0] & 1 != 0 {
         PACKET_MULTICAST
-    } else if dst == crate::nic::mac_address() {
+    } else if dst == crate::nic::mac_address(c) {
         PACKET_HOST
     } else {
         PACKET_OTHERHOST
@@ -114,7 +115,7 @@ fn now_ns() -> u64 {
 }
 
 /// Copies `frame` to the taps that take it.
-fn tap(frame: &[u8], kind: u8, skip: u32) {
+fn tap(c: usize, frame: &[u8], kind: u8, skip: u32) {
     if frame.len() < 14 {
         return;
     }
@@ -135,28 +136,43 @@ fn tap(frame: &[u8], kind: u8, skip: u32) {
         }
         t.bytes += frame.len();
         t.queued = t.queued.saturating_add(1);
-        t.queue.push_back((frame.to_vec(), kind, stamp));
+        t.queue.push_back((frame.to_vec(), kind, stamp, crate::nic::INDEX[c]));
     }
 }
 
-/// A frame the card received.
-pub fn tap_in(frame: &[u8]) {
+/// A frame card `c` received.
+pub fn tap_in(c: usize, frame: &[u8]) {
     if frame.len() >= 14 {
-        tap(frame, kind_of(frame), 0);
+        tap(c, frame, kind_of(c, frame), 0);
     }
 }
 
-/// A frame about to be sent.
-pub fn tap_out(frame: &[u8]) {
-    tap(frame, PACKET_OUTGOING, SENDING.load(Ordering::Relaxed));
+/// A frame about to be sent on card `c`.
+pub fn tap_out(c: usize, frame: &[u8]) {
+    tap(c, frame, PACKET_OUTGOING, SENDING.load(Ordering::Relaxed));
 }
 
-/// Sends `frame` for tap `h`: its length, or a negative errno.
-pub fn send(h: u32, frame: &[u8]) -> i64 {
+/// wave16 GN: the card a tap sends on: interface index `ifindex`, or (0) the card the
+/// default route goes through (the first card when none has an address).
+pub fn card_for(ifindex: u32) -> Option<usize> {
+    if ifindex == 0 {
+        return Some(crate::iface::default_card().unwrap_or(if crate::nic::is_present(crate::nic::ETH0) {
+            crate::nic::ETH0
+        } else {
+            (0..crate::nic::CARDS).find(|&c| crate::nic::is_present(c)).unwrap_or(crate::nic::ETH0)
+        }));
+    }
+    crate::nic::card_of_index(ifindex)
+}
+
+/// Sends `frame` for tap `h` on interface `ifindex` (0: see [`card_for`]): its length, or
+/// a negative errno.
+pub fn send(h: u32, ifindex: u32, frame: &[u8]) -> i64 {
     if !exists(h) {
         return -9; // EBADF
     }
-    if !crate::nic::is_present() {
+    let Some(c) = card_for(ifindex) else { return -19 }; // ENODEV
+    if !crate::nic::is_present(c) {
         return -100; // ENETDOWN
     }
     if frame.len() < 14 {
@@ -166,9 +182,9 @@ pub fn send(h: u32, frame: &[u8]) -> i64 {
         return -90; // EMSGSIZE
     }
     SENDING.store(h, Ordering::Relaxed);
-    let r = crate::nic::send_frame(frame);
+    let r = crate::nic::send_frame(c, frame);
     SENDING.store(0, Ordering::Relaxed);
-    crate::nic::flush();
+    crate::nic::flush(c);
     match r {
         Ok(()) => frame.len() as i64,
         Err(_) => -105, // ENOBUFS
@@ -176,7 +192,7 @@ pub fn send(h: u32, frame: &[u8]) -> i64 {
 }
 
 /// The next frame of tap `h` (`peek`: left queued): `Ok(None)` when none waits.
-pub fn recv(h: u32, peek: bool) -> Result<Option<(Vec<u8>, u8, u64)>, i64> {
+pub fn recv(h: u32, peek: bool) -> Result<Option<(Vec<u8>, u8, u64, u32)>, i64> {
     let mut taps = TAPS.lock();
     let t = taps.get_mut(&h).ok_or(-9i64)?;
     if peek {
