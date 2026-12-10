@@ -60,6 +60,14 @@ if grep -qs " $MNT " /proc/mounts; then echo "already open: $MNT"; exit 0; fi
 if [ $RW = 1 ]; then
     hydra-diag-confirm --action "open the partition for writing (files on it can then be changed or deleted)" --tool "Open a disk" "$DEV" || exit 1
 fi
+# A partition is open once at most: drivers such as ntfs-3g open it exclusively.
+OTHER=$HD_MEDIA/$DEV; [ $RW = 0 ] && OTHER=$OTHER-rw
+if grep -qs " $OTHER " /proc/mounts; then
+    if [ $RW = 0 ]; then echo "already open for writing: $OTHER"; exit 0; fi
+    { fusermount -u "$OTHER" 2>/dev/null || umount "$OTHER"; } || hd_die "close the files open in $OTHER first"
+    rmdir "$OTHER" 2>/dev/null
+    echo "closed the read-only view $OTHER"
+fi
 RO=ro; [ $RW = 1 ] && RO=rw
 mkdir -p "$MNT"
 OWN="uid=$USER_ID,gid=$GROUP_ID,allow_other"
