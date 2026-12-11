@@ -1423,10 +1423,46 @@ fn watchdog_task() {
         // Descriptors of processes that died without a system call to close them (a fault)
         crate::task::close_retired();
         supervisor_tick();
+        note_health(); // wave16 GR
         // DMA the IOMMU blocked since the last look
         crate::arch::iommu::poll_faults();
     }
 }
+
+// wave16 GR begin: what the hardware watchdog's feeder (`arch::trial`) asks
+/// The services the system cannot run without (the file server and the Linux layer): one
+/// that is dead, faulted, being restarted or not answering its heartbeats counts against
+/// the system's health.
+const CORE_SERVICES: [&str; 7] = ["zfs_server", "vfs_server", "linux_server", "lx_proc", "lx_sec", "lx_ipc", "lx_net"];
+/// Uptime (ms) at the end of the last sweep (0: none yet).
+static LAST_SWEEP_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Uptime (ms) since which a core service has been unwell without a break (0: all well).
+static CORE_BAD_SINCE_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Records the sweep's end and whether every core service was well in it.
+fn note_health() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let now = crate::arch::pit::uptime_ms().max(1);
+    let bad = SUPERVISOR.lock().services.iter().filter(|s| CORE_SERVICES.contains(&s.name)).any(|s| match s.state {
+        ServiceState::Running => s.task_id.is_none_or(|id| !is_task_alive(id)) || s.unanswered_pings >= 2,
+        ServiceState::Restarting | ServiceState::Faulted => true,
+        ServiceState::Stopped => false,
+    });
+    if !bad {
+        CORE_BAD_SINCE_MS.store(0, Relaxed);
+    } else if CORE_BAD_SINCE_MS.load(Relaxed) == 0 {
+        CORE_BAD_SINCE_MS.store(now, Relaxed);
+    }
+    LAST_SWEEP_MS.store(now, Relaxed);
+}
+
+/// The supervisor's health for the hardware watchdog: (uptime ms of the last sweep, 0 when
+/// none ran yet; uptime ms since which a core service is unwell, 0 when all are well).
+pub fn health() -> (u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (LAST_SWEEP_MS.load(Relaxed), CORE_BAD_SINCE_MS.load(Relaxed))
+}
+// wave16 GR end
 
 /// Telemetry of all services.
 ///

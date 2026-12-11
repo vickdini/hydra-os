@@ -1072,3 +1072,23 @@ extern "C" fn ap_main(cpu: u64) -> ! {
         x86_64::instructions::hlt();
     }
 }
+
+// wave16 GR begin: the trial boot's test hang (`testhang=S`, `arch::trial`)
+/// Set before every other CPU gets the NMI that stops it ([`hang_all`]).
+pub static HANG_ALL: AtomicBool = AtomicBool::new(false);
+
+/// Stops every CPU with interrupts off for good: the others through an NMI (their handler
+/// sees [`HANG_ALL`] and halts with interrupts off), then this one. Only NMIs and resets
+/// end it: the hardware watchdog's test.
+pub fn hang_all() -> ! {
+    x86_64::instructions::interrupts::disable();
+    HANG_ALL.store(true, Ordering::SeqCst);
+    if online() > 1 {
+        // All CPUs but this one (shorthand 11), delivery mode NMI (100)
+        write_icr(0, (3 << 18) | (4 << 8));
+    }
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+// wave16 GR end
