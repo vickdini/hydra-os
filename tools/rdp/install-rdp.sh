@@ -8,7 +8,9 @@
 # PAYLOAD is hydra-rdp-files.tar.gz (tools/rdp/make-payload.sh), a local path or an http(s)
 # URL; SHA256 is its hash (64 hex digits). Nothing is turned on: nothing listens until someone
 # runs `sudo hydra-rdp on USER` on the machine. Each step is safe to run again.
-#   1. apt: krdp (KRdp with FreeRDP's server library), openssl (the TLS certificate)
+#   1. apt: krdp (KRdp with FreeRDP's server library), openssl (the TLS certificate); then
+#      Hydra's build of krdp from the payload (6.6.4-0ubuntu1hydra1: keyboard and mouse
+#      through libei, so keys arrive in order), held so an update does not replace it
 #   2. the payload's files into /: hydra-rdp (/usr/local/sbin), hydra-rdp-session and
 #      hydra-rdp-gate (/usr/local/libexec), /etc/xdg/autostart/hydra-rdp.desktop,
 #      /etc/xdg/plasma-workspace/env/hydra-rdp.sh
@@ -49,6 +51,15 @@ GOT=$(sha256sum "$W/p.tgz" | cut -d' ' -f1)
 mkdir "$W/x"
 tar -xzf "$W/p.tgz" -C "$W/x" || fail "unpacking the payload"
 [ -f "$W/x/root/usr/local/sbin/hydra-rdp" ] || fail "the payload has no hydra-rdp"
+DEB=$(ls "$W"/x/pkgs/krdp_*hydra*_amd64.deb 2>/dev/null | head -1)
+[ -n "$DEB" ] || fail "the payload has no krdp package"
+DEBV=$(dpkg-deb -f "$DEB" Version)
+if [ "$(dpkg-query -W -f '${Version}' krdp 2>/dev/null)" != "$DEBV" ]; then
+    apt-mark unhold krdp >/dev/null 2>&1
+    apt-get install -y -q --no-install-recommends --allow-downgrades "$DEB" > "$W/apt2.log" 2>&1 || { tail -5 "$W/apt2.log"; fail "installing $DEBV"; }
+fi
+[ "$(dpkg-query -W -f '${Version}' krdp 2>/dev/null)" = "$DEBV" ] || fail "krdp $DEBV is not installed"
+apt-mark hold krdp >/dev/null || fail "apt-mark hold krdp"
 # (enabled, user and port are hydra-rdp on's: never in the payload)
 cp -a "$W/x/root/." /
 chmod 755 /usr/local/sbin/hydra-rdp /usr/local/libexec/hydra-rdp-session /usr/local/libexec/hydra-rdp-gate
@@ -60,6 +71,9 @@ chmod 755 /etc/hydra /etc/hydra/rdp
 mkdir -p /usr/local/share/applications
 printf '[Desktop Entry]\n# Written by install-rdp.sh: Hydra turns remote desktop on with hydra-rdp\nType=Application\nName=Remote Desktop\nHidden=true\nNoDisplay=true\n' > /usr/local/share/applications/kcm_krdpserver.desktop
 
-echo "install-rdp: installed; remote desktop is OFF until someone runs: sudo hydra-rdp on USER"
-[ -f /etc/hydra/rdp/enabled ] && echo "install-rdp: (it was already on here for $(cat /etc/hydra/rdp/user 2>/dev/null))"
+if [ -f /etc/hydra/rdp/enabled ]; then
+    echo "install-rdp: installed; remote desktop stays ON for $(cat /etc/hydra/rdp/user 2>/dev/null) (it was on before)"
+else
+    echo "install-rdp: installed; remote desktop is OFF until someone runs: sudo hydra-rdp on USER"
+fi
 echo "HYDRA-RDP OK"
