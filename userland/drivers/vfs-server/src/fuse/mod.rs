@@ -417,7 +417,12 @@ fn write_next(c: &Conn, mut op: Op, nodeid: u64, fh: u64) -> Step {
         }
     }
     *part = n;
-    let a = rw_args(fh, *off + *d as u64, n);
+    let mut a = rw_args(fh, *off + *d as u64, n);
+    // wave16 GM begin: fuse_write_in.flags = the handle's open flags, as Linux sends them
+    // (fusefatfs refuses a WRITE whose flags say O_RDONLY); a write handle is opened
+    // O_RDWR or O_WRONLY (Want::Write), both writable, so O_RDWR
+    a[32..36].copy_from_slice(&2u32.to_le_bytes());
+    // wave16 GM end
     Step::Send { opcode: WRITE, nodeid, args: alloc::vec![a, data], op }
 }
 
