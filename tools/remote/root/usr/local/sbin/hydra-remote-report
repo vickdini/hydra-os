@@ -1,0 +1,50 @@
+#!/bin/bash
+# hydra-remote-report: one text report of the machine's state, for the lead over ssh
+# (wave 16, group 16-R). Read-only; run it with sudo for the parts only root may read.
+#
+#   hydra-remote-report [LINES]     LINES: how much of the logs (default 40)
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+N=${1:-40}
+case "$N" in ''|*[!0-9]*) echo "usage: hydra-remote-report [LINES]" >&2; exit 2 ;; esac
+sec() { printf '\n== %s ==\n' "$1"; }
+cmd() { "$@" 2>&1 || true; }
+
+echo "Hydra remote report, $(date -u '+%F %T') UTC, host $(hostname)"
+sec "kernel"
+cmd uname -a
+echo "image: $(cat /run/hydra/boot-image 2>/dev/null || echo unknown)"
+up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null); echo "uptime: ${up:-?} s"
+command -v efibootmgr >/dev/null && cmd efibootmgr | grep -E '^Boot(Current|Next|Order)|Hydra'
+sec "trial and watchdog"
+command -v hydra-watchdog >/dev/null && cmd hydra-watchdog status
+[ -r /var/lib/hydra-trial/history ] && tail -n 5 /var/lib/hydra-trial/history
+sec "memory"
+cmd free -m
+sec "disks"
+cmd df -h -x tmpfs -x devtmpfs
+[ -r /proc/partitions ] && cat /proc/partitions
+sec "network"
+cmd ip -brief addr
+cmd ip route
+sec "listening sockets"
+cmd ss -ltnu
+sec "service restarts and faults (kernel log)"
+if dmesg >/dev/null 2>&1; then
+    dmesg | grep -aiE 'supervisor|restart|fault|panic|watchdog|\[trial\]' | tail -n "$N"
+else
+    echo "(dmesg not readable: run with sudo)"
+fi
+sec "processes (most CPU)"
+cmd ps -eo pid,user,pcpu,rss,etime,comm --sort=-pcpu | head -n 25
+sec "sshd"
+[ -r /var/log/hydra-remote.log ] && tail -n 10 /var/log/hydra-remote.log
+[ -r /var/log/hydra-sshd.log ] && tail -n 10 /var/log/hydra-sshd.log
+sec "kernel log (last $N lines)"
+if dmesg >/dev/null 2>&1; then dmesg | tail -n "$N"; else echo "(dmesg not readable: run with sudo)"; fi
+sec "last boot log files"
+if command -v hydra-trial >/dev/null && [ "$(id -u)" = 0 ]; then
+    hydra-trial log "$N" 2>&1 | tail -n "$((N + 2))"
+else
+    echo "(sudo hydra-remote-report for the EFI partition's boot logs)"
+fi

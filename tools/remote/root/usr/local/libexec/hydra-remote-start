@@ -1,0 +1,82 @@
+#!/bin/sh
+# Hydra remote access (wave 16, group 16-R): run as root at every boot (hydra-session before
+# the login screen; the kernel on console-only boots), and again after the Linux layer
+# restarted. Safe to run any number of times.
+#   - the SSH server, when remote access was enabled (add-lab-key: /etc/hydra/remote/enabled);
+#   - on a trial boot (hydra-trial), the sign of life the kernel waits for:
+#     /run/hydra/trial-ok once sshd answers or the login screen runs.
+[ "$(id -u)" = 0 ] || exit 0
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+CONF=/etc/hydra/remote/sshd_config
+LOG=/var/log/hydra-remote.log
+mkdir -p /run/hydra
+# The kernel writes its files here (following links): root-only, always
+chown root:root /run/hydra; chmod 755 /run/hydra
+say() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+
+# The trial boot's watcher: once per boot, in the background
+trial_watch() {
+    grep -qs '^trial=1' /run/hydra/watchdog || return 0
+    [ -e /run/hydra/trial-watch ] && return 0
+    : > /run/hydra/trial-watch
+    # Which kernel this trial boot started: the one installed last (hydra-trial promote
+    # promotes only that one)
+    sed -n 's/^sha256=/sha256=/p' /var/lib/hydra-trial/current > /run/hydra/trial-booted 2>/dev/null
+    # Look until the kernel's own limit (trialwait, up to 86400 s) and a minute more: after
+    # it the kernel stops feeding anyway
+    lim=$(sed -n 's/^trialwait=\([0-9][0-9]*\)$/\1/p' /run/hydra/watchdog)
+    lim=$(( (${lim:-600} + 60) / 2 ))
+    (
+        i=0
+        while [ $i -lt $lim ]; do
+            if [ -e /run/hydra/trial-ok ]; then exit 0; fi
+            why=""
+            if sshd_running && sshd_listening; then why="sshd"; fi
+            if [ -z "$why" ] && pgrep "^sddm-greeter" >/dev/null 2>&1; then why="login screen"; fi
+            if [ -n "$why" ]; then
+                echo "$why" > /run/hydra/trial-ok
+                say "trial boot up ($why)"
+                mkdir -p /var/lib/hydra-trial
+                printf '%s trial up (%s) %s\n' "$(date -u '+%F %T')" "$why" "$(cat /run/hydra/boot-image 2>/dev/null)" >> /var/lib/hydra-trial/history
+                exit 0
+            fi
+            sleep 2
+            i=$((i + 1))
+        done
+    ) </dev/null >/dev/null 2>&1 &
+}
+
+# Whether our sshd runs: /run is kept in the pool across restarts, so the pid file may be an
+# earlier boot's, and its number another program's now
+sshd_running() {
+    p=$(cat /run/hydra/sshd.pid 2>/dev/null)
+    [ -n "$p" ] && [ "$(cat "/proc/$p/comm" 2>/dev/null)" = sshd ]
+}
+
+# Whether something listens on TCP port 22 (/proc/net/tcp and tcp6: local port 0016, state 0A)
+sshd_listening() {
+    awk 'NR > 1 && $4 == "0A" && $2 ~ /:0016$/ { f = 1 } END { exit !f }' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+
+start_sshd() {
+    [ -f /etc/hydra/remote/enabled ] || return 0
+    [ -x /usr/sbin/sshd ] || { say "sshd is not installed (install-remote.sh)"; return 0; }
+    sshd_running && return 0
+    # Privilege separation's empty directory, and this machine's own host keys
+    mkdir -p /run/sshd
+    chmod 755 /run/sshd
+    chown root:root /run/sshd
+    # Only the host key sshd uses (ed25519: quick; -A would also make an RSA key, slowly,
+    # before the login screen), and only when it is missing
+    [ -s /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key >/dev/null 2>&1
+    if ! /usr/sbin/sshd -t -f "$CONF" >> "$LOG" 2>&1; then
+        say "sshd: the configuration does not check out: not started"
+        return 0
+    fi
+    /usr/sbin/sshd -f "$CONF" -E /var/log/hydra-sshd.log
+    say "sshd started (rc $?)"
+}
+
+start_sshd
+trial_watch
+exit 0

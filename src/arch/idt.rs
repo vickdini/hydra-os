@@ -618,6 +618,14 @@ pub fn exception_handler(ctx: &mut ExceptionContext, fpu: *mut FpuState) {
         }
     }
     if ctx.vector == 2 {
+        // wave16 GR begin: the trial boot's test hang stops this CPU with interrupts off
+        if crate::arch::smp::HANG_ALL.load(Ordering::SeqCst) {
+            x86_64::instructions::interrupts::disable();
+            loop {
+                x86_64::instructions::hlt();
+            }
+        }
+        // wave16 GR end
         let cpu = crate::arch::percpu::cpu().min(crate::arch::smp::MAX_CPUS - 1);
         NMI_AT[cpu][0].store(ctx.rip, Ordering::Relaxed);
         NMI_AT[cpu][1].store(ctx.cs, Ordering::Relaxed);

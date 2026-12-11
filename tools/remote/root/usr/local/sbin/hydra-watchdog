@@ -1,0 +1,43 @@
+#!/bin/sh
+# hydra-watchdog: the chipset watchdog on normal boots (wave 16, group 16-R).
+#
+#   hydra-watchdog on       armed on every boot (from within 30 s on this one)
+#   hydra-watchdog off      armed only on trial boots (hydra-trial); the default
+#   hydra-watchdog status   the setting and what the kernel reports
+#
+# The setting is /etc/hydra/watchdog in the pool ("on" or "off"); the kernel reads it at
+# boot and every 30 s. The boot words watchdog=on|off override it. On a trial boot the
+# watchdog is always armed. While armed, the kernel feeds it only while the system is
+# healthy (the supervisor sweeps, the core services answer); a hang resets the machine
+# after about watchdogtime seconds (60 by default). See docs/remote-access.md.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+SETTING=/etc/hydra/watchdog
+STATUS=/run/hydra/watchdog
+
+show() {
+    s=$(tr -d ' \n' 2>/dev/null < "$SETTING")
+    echo "setting: ${s:-off (no $SETTING)}"
+    if [ -r "$STATUS" ]; then
+        sed -n 's/^found=1$/chipset watchdog: found/p; s/^found=0$/chipset watchdog: none on this machine/p
+                s/^armed=1$/armed: yes/p; s/^armed=0$/armed: no/p; s/^timeout=\([1-9][0-9]*\)/reset after: \1 s without feeding/p
+                s/^trial=1$/this is a trial boot/p; s/^feeding=\(.*\)/feeding: \1/p
+                s/^last_reset=watchdog$/last reset: by the watchdog/p; s/^last_reset=other$/last reset: not by the watchdog/p
+                s/^resets_in_row=\([1-9][0-9]*\)$/watchdog resets in a row on normal boots: \1/p
+                s/^auto_off=1$/TURNED OFF by the kernel at this boot: too many watchdog resets in a row on normal boots (a core service that stays unwell?); hydra-watchdog on arms it again/p' "$STATUS"
+    else
+        echo "kernel status: none ($STATUS missing; an older kernel?)"
+    fi
+}
+
+case "${1:-status}" in
+    on|off)
+        [ "$(id -u)" = 0 ] || { echo "hydra-watchdog: root only (sudo hydra-watchdog $1)" >&2; exit 1; }
+        mkdir -p /etc/hydra
+        tmp=$(mktemp /etc/hydra/.watchdog.XXXXXX) || exit 1
+        if echo "$1" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$SETTING"; then :; else rm -f "$tmp"; exit 1; fi
+        sync
+        echo "hydra-watchdog: $1 (the kernel takes it within 30 s)"
+        ;;
+    status) show ;;
+    *) echo "usage: hydra-watchdog on|off|status" >&2; exit 2 ;;
+esac

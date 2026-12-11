@@ -346,6 +346,7 @@ fn acpi_reset() {
 /// A warm restart (the memory, and the boot log in it, stays).
 pub fn hard_reset() -> ! {
     x86_64::instructions::interrupts::disable();
+    crate::arch::trial::before_hard_reset(); // wave16 GR: an armed watchdog stays armed, reloaded long
     acpi_reset();
     unsafe {
         use x86_64::instructions::port::Port;
@@ -370,6 +371,7 @@ pub fn power_off() -> ! {
     crate::arch::bootlog::at_power("powered off"); // wave11 GH
     remove_stick_prompt(false); // wave8 GB
     crate::kprintln!("[power] Powering off.");
+    crate::arch::trial::before_reset(true); // wave16 GR: the hardware watchdog stops
     acpi_power_off(); // wave11 GH
     // The firmware's shutdown (with the kernel's tables: the firmware's memory is not
     // mapped in a program's address space). On real hardware before the ports below: they
@@ -420,6 +422,7 @@ pub fn reboot() -> ! {
     let intel = crate::arch::pci::pci_read_u32(0, 0, 0, 0) & 0xFFFF == 0x8086;
     let steps = super::acpi_s5::restart_steps(reset, intel);
     crate::kprintln!("[power] Restarting ({:?} first).", steps[0]);
+    crate::arch::trial::before_reset(false); // wave16 GR: an orderly restart stops the watchdog (the feeder's own one keeps it armed)
     x86_64::instructions::interrupts::disable();
     for step in steps {
         use super::acpi_s5::ResetStep;

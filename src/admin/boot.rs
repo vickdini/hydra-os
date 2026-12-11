@@ -120,6 +120,7 @@ fn start_desktop(emergency: bool) {
         set_color(Color::LightCyan, Color::Black);
         crate::println!("[*] Hydra shell (the desktop was not started; type 'linux plasma' to start it)");
         set_color(Color::White, Color::Black);
+        start_remote(); // wave16 GR
     } else {
         set_color(Color::LightCyan, Color::Black);
         crate::println!("[*] Starting KDE Plasma (the Hydra shell is on Ctrl+Alt+F1)");
@@ -131,6 +132,20 @@ fn start_desktop(emergency: bool) {
         }
     }
 }
+
+// wave16 GR begin: remote access on a boot without the desktop (hydra-session runs it otherwise)
+/// Starts `/usr/local/libexec/hydra-remote-start` (the SSH server when remote access was
+/// enabled, the trial boot's sign of life) as root in the background, when it is installed.
+fn start_remote() {
+    const HOOK: &str = "/usr/local/libexec/hydra-remote-start";
+    if crate::fs::ZfsClient::resolve(0, alloc::format!("/ubuntu{}", HOOK).as_bytes(), true).is_err() {
+        return;
+    }
+    if let Err(e) = super::linux::spawn_in_root("/ubuntu", &["/bin/sh", HOOK], 0, 0) {
+        crate::kprintln!("[remote] {} not started: {}", HOOK, e);
+    }
+}
+// wave16 GR end
 
 // wave11 GK: (wave11 GH's desktop wait for the Linux services is gone: a call made before
 // a service is online waits for its first start, `lx::restart::first_start`)

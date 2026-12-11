@@ -484,6 +484,14 @@ pub mod compat {
             }
         }
 
+        /// *stub* wave16 GR: the screen device (1:250).
+        pub mod screen {
+            /// *stub* Recognisable errno: -1012.
+            pub fn open(_flags: u32) -> Result<alloc::sync::Arc<dyn super::chardev::CharDevice>, i64> {
+                Err(-1012)
+            }
+        }
+
         /// *stub* Netlink sockets.
         pub mod netlink {
             /// *stub* Recognisable result: 4141.

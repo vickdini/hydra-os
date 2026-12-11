@@ -135,6 +135,32 @@ fn snapshot() -> Option<(Vec<u8>, Header)> {
     Some((logring::render(r), logring::header(r)))
 }
 
+// wave16 GR begin: the network log's reads, and a write right now
+/// The log's bytes from stream position `pos` (at most `max`), under the lock: `(bytes,
+/// next position, bytes skipped)` (see `netlog::bytes_from`); `None` without a log.
+pub fn read_since(pos: u64, max: usize) -> Option<(Vec<u8>, u64, u64)> {
+    let at = REGION.load(Ordering::Acquire);
+    if at == 0 {
+        return None;
+    }
+    let _g = LOCK.lock();
+    let r = unsafe { region(at) };
+    let h = logring::header(r);
+    Some(crate::arch::netlog::bytes_from(r, &h, pos, max))
+}
+
+/// Writes the new part of the log into its file now (a kernel task; at most 5 s), as the
+/// writer task does every [`PERIOD_MS`]: before a test hang.
+pub fn write_now() {
+    if !file_on() || STOPPED.load(Ordering::Acquire) {
+        return;
+    }
+    let up = crate::arch::pit::now_ns() / 1_000_000_000;
+    let end = alloc::format!("\r\n--- the log so far (Hydra was running, {} s after the start) ---\r\n", up);
+    let _ = write_out(&end, false, 5_000);
+}
+// wave16 GR end
+
 /// Sets flags in this boot's header.
 fn set_flags(flags: u32) {
     let at = REGION.load(Ordering::Acquire);
@@ -645,6 +671,7 @@ pub fn after_panic() {
     let mut line = crate::console::FixedBuf::new();
     let _ = core::fmt::Write::write_fmt(&mut line, format_args!("\n[!] Take a photo of this screen. Hydra restarts in {} s to save its log on the EFI partition (\\logs).\n", PANIC_WAIT_S));
     crate::console::print_raw(line.as_str());
+    crate::arch::trial::before_hard_reset(); // wave16 GR: an armed watchdog waits through the pause
     wait_s(PANIC_WAIT_S);
     crate::arch::power::hard_reset();
 }

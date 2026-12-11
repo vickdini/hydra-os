@@ -477,6 +477,9 @@ impl Options {
             (SOL_SOCKET, SO_PEERCRED) => alloc::vec![0; 12],
             (SOL_SOCKET, SO_PEERNAME) => return Err(ENOTCONN),
             (IPPROTO_IP, IP_TTL) => i(64),
+            // wave16 GR: no IP options set: an empty value, as Linux (sshd refuses a connection
+            // whose IP_OPTIONS has bytes)
+            (IPPROTO_IP, 4) => Vec::new(),
             (IPPROTO_IPV6, IPV6_UNICAST_HOPS) => i(64),
             (IPPROTO_IPV6, IPV6_MULTICAST_HOPS | IPV6_MULTICAST_LOOP) => i(1),
             (IPPROTO_IPV6, IPV6_MTU) => {

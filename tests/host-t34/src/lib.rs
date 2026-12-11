@@ -212,6 +212,12 @@ pub mod arch {
         pub fn capture_firmware() {}
         pub fn capture_pci() {}
     }
+    /// wave16 GR: *stub* trial boots and the watchdog (main.rs calls them)
+    pub mod trial {
+        pub fn early() {}
+        pub fn after_firmware() {}
+        pub fn after_pool() {}
+    }
     use crate::fake;
 
     /// *stub* The boot sequence's steps: each logs its name.

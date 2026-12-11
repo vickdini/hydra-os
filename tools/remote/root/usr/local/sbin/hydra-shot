@@ -1,0 +1,42 @@
+#!/bin/bash
+# hydra-shot FILE.png: a picture of the screen, from an ssh session (wave 16, group 16-R).
+#
+# Reads Hydra's screen device (character device 1:250: the framebuffer the console, the
+# login screen and the Plasma session are drawn into, as a PPM), through a node made in a
+# private directory, and writes it as a PNG (Python's zlib, no packages). Works on the login
+# screen, in a session and on the text console. Root only (sudo): the kernel allows the
+# device to CAP_SYS_ADMIN only. The file belongs to the caller (SUDO_USER).
+#
+# (spectacle in the session was tried first: on Hydra it hangs in its GPU setup.)
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+die() { echo "hydra-shot: $*" >&2; exit 1; }
+[ $# = 1 ] || { echo "usage: hydra-shot FILE.png" >&2; exit 2; }
+[ "$(id -u)" = 0 ] || die "root only (sudo hydra-shot FILE.png)"
+out=$1
+case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
+tmp=$(mktemp -d /tmp/hydra-shot.XXXXXX) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+chmod 700 "$tmp"
+mknod -m 600 "$tmp/screen" c 1 250 || die "could not make the device node"
+cat "$tmp/screen" > "$tmp/shot.ppm" 2>"$tmp/err" || die "the screen device did not open ($(cat "$tmp/err")): a kernel without it?"
+python3 - "$tmp/shot.ppm" "$tmp/shot.png" <<'PY' || die "could not convert the picture"
+import struct, sys, zlib
+data = open(sys.argv[1], "rb").read()
+# P6\n<w> <h>\n255\n<RGB...>
+parts = data.split(b"\n", 3)
+assert parts[0] == b"P6" and parts[2] == b"255"
+w, h = (int(x) for x in parts[1].split())
+pix = parts[3]
+assert len(pix) == w * h * 3
+raw = b"".join(b"\0" + pix[y * w * 3:(y + 1) * w * 3] for y in range(h))
+def chunk(kind, body):
+    return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) \
+    + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
+open(sys.argv[2], "wb").write(png)
+print("%dx%d" % (w, h))
+PY
+cp "$tmp/shot.png" "$out" || exit 1
+[ -n "${SUDO_USER:-}" ] && chown "$SUDO_USER" "$out"
+echo "hydra-shot: $out ($(stat -c %s "$out") bytes)"

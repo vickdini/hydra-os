@@ -517,6 +517,7 @@ pub fn boot() -> ! {
     arch::boottime::mark("reading the boot files");
     arch::crumb::machine_state(); // wave11 GH
     arch::bootdisk::detect();
+    arch::trial::early(); // wave16 GR: trial boot words, the loaded image's path
     arch::hwsnap::capture_firmware(); // wave15 GD: SMBIOS tables and microcode, before the firmware is left
     arch::bootlog::prepare_file(); // wave11 GH: \logs\bootNNN.txt on the EFI partition
     arch::crumb::step_fmt(format_args!("boot log file: {}", if arch::bootlog::file_on() { "made" } else { "none" })); // wave11 GH
@@ -569,6 +570,7 @@ fn boot_after_firmware() -> ! {
     crate::arch::boot_services::mark(4, "on the kernel's stack"); // wave11 GH
     let boot_files = BOOT_FILES.lock().take().unwrap_or_default();
     arch::hwsnap::capture_pci(); // wave15 GD: PCI configuration and BAR sizes, before any driver starts
+    arch::trial::after_firmware(); // wave16 GR: the hardware watchdog (armed on trial boots), the network log
     if let Err(e) = crate::arch::boot_services::take_hardware_ownership() {
         console::set_color(Color::LightRed, Color::Black);
         println!("[!] Hardware takeover failed: {}", e);
@@ -583,6 +585,7 @@ fn boot_after_firmware() -> ! {
     arch::boottime::mark("importing the boot files");
     fs::ZfsClient::import_boot_files(boot_files);
     fs::firstboot::import_into_pool(); // Group G: installer first-boot settings
+    arch::trial::after_pool(); // wave16 GR: /run/hydra/boot-image, /etc/hydra/watchdog
     arch::boottime::mark("disks");
     fs::blockdev::scan();
     crate::compat::linux::hwinfo::capture_usb(); // wave15 GD: the USB driver's disks for /sys/bus/usb

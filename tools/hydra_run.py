@@ -229,6 +229,10 @@ def main():
     ap.add_argument("--disk-bus", default="ide", choices=["ide", "ahci"],
                     help="how the pool disk is attached: the IDE controller (ata-driver) or an AHCI SATA adapter (ahci-driver)")
     ap.add_argument("--nic", default="e1000", choices=["e1000", "e1000e", "none"], help="network adapter model")
+    # wave16 GR begin: SSH tests from the VM host (QEMU user networking's port forwards)
+    ap.add_argument("--hostfwd", action="append", default=[], metavar="RULE", help="wave16 GR: a QEMU user-network port forward, e.g. tcp:127.0.0.1:2222-:22 (repeatable)")
+    ap.add_argument("--usernet", default="", metavar="OPTS", help="wave16 GR: more QEMU user-network options, e.g. net=192.0.2.0/24,host=192.0.2.2")
+    # wave16 GR end
     ap.add_argument("--usb", action="store_true", help="add an xHCI controller with a USB keyboard and tablet")
     ap.add_argument("--shared-host", action="store_true",
                     help="only refuse to start when another QEMU uses the same disk image (other VMs on other images may run)")
@@ -352,10 +356,12 @@ def main():
         args += ["-drive", f"file={a.disk},format={disk_format},if=ide,index=0,media=disk"]
     if a.nic == "none":
         args += ["-nic", "none"]
-    elif a.nic != "e1000" or a.machine == "q35":
+    elif a.nic != "e1000" or a.machine == "q35" or a.hostfwd or a.usernet:
         # QEMU's default for the pc machine is an e1000 with user networking (q35's is
         # an e1000e, so the model is named there)
-        args += ["-nic", f"user,model={a.nic}"]
+        # wave16 GR: port forwards and user-network options name the card too
+        extra = "".join(",hostfwd=" + r for r in a.hostfwd) + ("," + a.usernet if a.usernet else "")
+        args += ["-nic", f"user,model={a.nic}{extra}"]
     if a.usb:
         args += ["-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0", "-device", "usb-tablet,bus=xhci.0"]
     # HYDRA_ISO: another boot ISO (the live-session test ISO of tools/build-image, or a copy

@@ -147,4 +147,12 @@ pub mod igfx_probe;
 pub mod igfx;
 // wave14 GV: the virtio-gpu adapter (capabilities for its ring-3 driver, the console's reset)
 pub mod virtio_gpu;
+// wave16 GR begin: remote access to the NUC
+/// The chipset's TCO hardware watchdog (Intel ICH/PCH).
+pub mod tco;
+/// Trial boots and the watchdog's feeding.
+pub mod trial;
+/// The boot log over the network (UDP).
+pub mod netlog;
+// wave16 GR end
 

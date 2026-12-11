@@ -482,6 +482,31 @@ pub fn tcp_close(id: u32) {
 // UDP
 // ----------------------------------------------------------------------
 
+// wave16 GR begin: the kernel's own datagrams (the network log, `arch::netlog`)
+/// Opens a UDP socket of the kernel on an ephemeral port (network namespace 0).
+pub fn udp_open() -> Result<u32, i64> {
+    let r = request(MSG_NETS_UDP_OPEN, [0, 0, 0, 0])?;
+    Ok(track(r[0] as u32))
+}
+
+/// Sends datagram `data` (at most the server's window) from socket `id` to `ip:port`.
+pub fn udp_send(id: u32, ip: [u8; 4], port: u16, data: &[u8]) -> Result<usize, i64> {
+    if data.len() > CHUNK {
+        return Err(-90); // EMSGSIZE
+    }
+    with_window(|w| {
+        w[..data.len()].copy_from_slice(data);
+        Ok(on(id, ENETDOWN, MSG_NETS_UDP_SEND, [0, addr(ip) << 16 | port as u64, 0, data.len() as u64])?[0] as usize)
+    })
+}
+
+/// Closes UDP socket `id`.
+pub fn udp_close(id: u32) {
+    let _ = on(id, ENETDOWN, MSG_NETS_UDP_CLOSE, [0; 4]);
+    untrack(id);
+}
+// wave16 GR end
+
 // ----------------------------------------------------------------------
 // ICMP sockets
 // ----------------------------------------------------------------------
