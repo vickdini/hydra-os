@@ -30,6 +30,42 @@ pub const PRC: u32 = 1 << 21;
 /// PORTSC: Warm Port Reset (USB 3 ports only; write 1).
 pub const WPR: u32 = 1 << 31;
 
+// wave16 GM begin
+/// PORTSC: Port Link State Change.
+pub const PLC: u32 = 1 << 22;
+/// PORTSC: Cold Attach Status (USB 3 ports): far-end terminations were seen while the port
+/// was disconnected and it could not move on to Enabled; software must warm-reset it (Linux
+/// reports such a port as being in Compliance mode, which its hub driver warm-resets).
+pub const CAS: u32 = 1 << 24;
+/// PORTSC: every change bit (CSC, PEC, WRC, OCC, PRC, PLC, CEC; write 1 to clear).
+pub const CHANGES: u32 = 0x00FE_0000;
+/// How often a root port whose device cannot be set up is tried again by the periodic look
+/// (until its device leaves).
+pub const MAX_ATTACH_TRIES: u8 = 3;
+/// The periodic look at the root ports (normal operation): a missed Port Status Change Event
+/// (a change bit that was still set, so no 0 -> 1 transition raised one) costs at most this.
+pub const POLL_MS: u64 = 1000;
+/// A USB 3 port stuck in Inactive/Compliance whose warm resets are spent gets one more at
+/// most this often (and at once when its status changes: a device was plugged in).
+pub const WARM_REFILL_MS: u64 = 30_000;
+
+/// Whether the periodic look should handle root port status `sc` (as if a Port Status
+/// Change Event had come): a change bit is set (its event may never have come), the
+/// connection disagrees with what the driver knows (`known`: a device is set up there), or
+/// an empty USB 3 port is stuck and may still be warm-reset. A port with a device that failed
+/// its setup `failures` times is left alone until it changes.
+pub fn poll_wants(sc: u32, usb3: bool, known: bool, warm_left: bool, failures: u8) -> bool {
+    if sc & CHANGES != 0 {
+        return true;
+    }
+    let present = sc & CCS != 0;
+    if present != known {
+        return !present || failures < MAX_ATTACH_TRIES;
+    }
+    !known && warm_left && needs_warm_reset(sc, usb3)
+}
+// wave16 GM end
+
 /// Link states (PORTSC.PLS) that matter here.
 #[allow(dead_code)] // (named in the host tests)
 pub const PLS_DISABLED: u32 = 4;
@@ -79,7 +115,7 @@ pub fn link_name(pls: u32) -> &'static str {
 /// Polling (training) and Disabled (no power, or SuperSpeed off there) are never stuck.
 /// Only powered ports.
 pub fn needs_warm_reset(sc: u32, usb3: bool) -> bool {
-    usb3 && sc & PP != 0 && matches!(link_state(sc), PLS_INACTIVE | PLS_COMPLIANCE)
+    usb3 && sc & PP != 0 && (matches!(link_state(sc), PLS_INACTIVE | PLS_COMPLIANCE) || sc & CAS != 0) // wave16 GM: CAS
 }
 
 /// What to do with a root port, from its status.
