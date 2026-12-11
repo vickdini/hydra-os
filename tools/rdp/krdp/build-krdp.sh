@@ -26,6 +26,11 @@ python3 "$HERE/apply.py" krdp-6.6.4
 cd krdp-6.6.4
 # (-b: binary only, the backport needs no source package; -d: build-dep was installed above)
 DEB_BUILD_OPTIONS="nocheck parallel=$(nproc)" dpkg-buildpackage -b -uc -us -d > ../build.log 2>&1 || { tail -40 ../build.log; exit 1; }
+# Unit test of the backport (mapToRegion) against the library just built
+O=$(ls -d obj-*)
+g++ -std=c++20 -fPIC -o ../test_eiconnection "$HERE/test_eiconnection.cpp" -Isrc -I"$O/src" \
+    $(pkg-config --cflags Qt6Core) -L"$O/bin" -lKRdp $(pkg-config --libs Qt6Core)
+QT_QPA_PLATFORM=offscreen LD_LIBRARY_PATH="$O/bin" ../test_eiconnection
 cd ..
 ls -la ./*.deb
 cp krdp_6.6.4-0ubuntu1hydra1_amd64.deb "$OUT/"
