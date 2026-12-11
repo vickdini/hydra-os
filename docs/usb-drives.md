@@ -1,0 +1,122 @@
+# USB drives (wave 16, group 16-M)
+
+What happens between plugging a USB stick into the NUC and seeing it in Dolphin, and what
+"Safely remove" does. Code: `userland/drivers/usb-driver` (ports, mass storage),
+`src/fs/blockdev.rs` (disks that come and go), `src/compat/linux/{devices,hwinfo,blockdev,fsprobe}.rs`
+(the Linux view), `src/lx/hotplug.rs` (uevents), `tools/usbdrives/install-usb-drives.sh`
+(mount helpers in the Ubuntu root).
+
+## 1. Hot-plug in usb-driver
+
+xHCI reports a port change with a Port Status Change Event only when one of the change
+bits of PORTSC (CSC, PEC, WRC, OCC, PRC, PLC, CEC) goes from 0 to 1. A change bit left
+set (for example by firmware, or by a reset the driver did not finish) silences the
+port for good. On the NUC (xHCI 8086:9c31) a stick in a front USB 3 port produced no
+event at all. usb-driver now:
+
+- looks at every root port once a second after start-up (`poll_ports`), not only on an
+  event: a port whose change bits are set, whose connection differs from what the driver
+  knows, or that is stuck in a link state needing a warm reset is handled as if an event
+  had come (`ports::poll_wants`, host-tested). The log says
+  `status ... changed without an event; looking at it` when this finds something;
+- treats CAS (cold attach status, bit 24) and the Inactive/Compliance link states as
+  "warm reset needed" (USB 3 ports), as Linux does;
+- refills the warm-reset allowance of a port after a new connect change (at most once
+  every 5 s) and once every 30 s, so a port whose first attempts failed is tried again
+  (3 attach attempts per connection, then it waits for the next change);
+- logs one line per distinct port status after start-up
+  (`[usb-driver] port N (USB 3): status 0x...: connected, enabled, link U0, speed 4`) and
+  the status of every port at `ready:` (`ports (s: USB 3): 1s:0x202a0 ...`), so a NUC log
+  shows what the hardware said even when nothing attached.
+
+USB 2 and USB 3 halves of a physical port are separate xHCI ports (Supported Protocol
+capability); routing of the Intel ports to xHCI (XUSB2PR/USB3_PSSEN) is done by the
+supervisor before usb-driver starts.
+
+A disk's generation (a counter usb-driver raises whenever a mass-storage disk appears or
+goes) rides in the input reply the kernel polls anyway (`MSG_INPUT_REPLY` args[3] =
+1 + generation; 0 from an older driver). No new numbers.
+
+## 2. Disks that come and go in the kernel
+
+`fs::blockdev` used to scan disks once at boot. Now a changed generation starts the
+`usb-disks` task, which reads `MSG_BLOCK_LIST`, compares it with the known USB disks
+(`usb_diff`) and marks pulled disks `gone` / adds new ones (`usb_rescan`). A disk keeps its
+slot and gets a never-reused `id` (also the Linux `diskseq`); open descriptors of a pulled
+disk check `alive(idx, id)` and answer EIO, so a stick plugged in later in the same slot
+is never written through an old descriptor. SCSI names are taken by number (sda, sdb, ...
+sdz, sdaa): a new disk gets the first free name, and minors follow the name (sdb = 8:16).
+
+## 3. The Linux view
+
+On each change the task rewrites, in one pass, the sysfs tree of the USB devices
+(`hwinfo::usb_part`) and the block tree (`devices::block_tree`), and announces kernel and
+udev messages (`lx::hotplug::announce_now`: `remove` for what went, then `add`):
+
+- `/sys/devices/pci0000:00/<xhci>/usb2/2-3/2-3:1.0/host1/target1:0:0/1:0:0:0/block/sdb/sdb1`,
+  `removable` = 1, `size`, `device/{vendor,model,rev}` (SCSI INQUIRY), `events` =
+  media_change, `capability`;
+- `/run/udev/data/b8:16`: `ID_BUS=usb`, `ID_USB_DRIVER=usb-storage`, `ID_USB_INTERFACES=:080650:`,
+  `ID_VENDOR/MODEL/REVISION(_ENC/_ID)`, `ID_SERIAL(_SHORT)`, `ID_PATH(_TAG)`, and per
+  partition `ID_PART_ENTRY_*` and `ID_FS_TYPE/VERSION/UUID/LABEL(_ENC)`;
+- file systems are recognised by `fsprobe.rs`: FAT12/16/32 (label from the root folder's
+  volume entry, as blkid), NTFS (label from `$Volume`, MFT record 3, with update-sequence
+  fixups), exFAT (label entry 0x83). A stick without a partition table is probed as a
+  whole;
+- `/sys/bus/usb/devices` and `/dev/bus/usb` (lsusb) follow the same pass.
+
+Closing a written block device sends `MSG_BLOCK_FLUSH` (SCSI SYNCHRONIZE CACHE) and a
+`change` uevent, as Linux's close of a written disk does (udisks re-reads the device).
+
+## 4. Mounting: udisks2, polkit, FUSE
+
+Hydra has no FAT, exFAT or NTFS code in the kernel; all three are FUSE daemons from
+Ubuntu's packages, started by mount(8) helpers that `tools/usbdrives/install-usb-drives.sh`
+writes into the Ubuntu root (idempotent, last line `HYDRA-USB-DRIVES OK`):
+
+| udisks type | helper | daemon | mount type |
+|---|---|---|---|
+| vfat | `/usr/sbin/mount.vfat` | `fusefatfs` (package fusefat 0.3, ChaN's FatFs) | `fuse.vfat`, source `/dev/sdXN` |
+| exfat | `/usr/sbin/mount.exfat` | `mount.exfat-fuse` (exfat-fuse 1.4) | `fuseblk` |
+| ntfs | `mount.ntfs` (package) | `ntfs-3g` | `fuseblk` |
+
+`/etc/udisks2/mount_options.conf` sets `ntfs_drivers=ntfs` (udisks would try the kernel's
+ntfs3 first). The vfat and exfat helpers keep the owner and masks udisks asks for
+(`uid=`, `gid=`, `umask/dmask/fmask`, `ro`, `nosuid,nodev`) and drop the kernel driver's
+options the daemons refuse (`shortname`, `utf8`, `iocharset`, `flush`, `errors`). The
+source of every mount is the device node, so udisks finds its mount (`MountPoints`) and
+Dolphin shows the stick as mounted.
+
+**Why fusefatfs for FAT.** The candidates in Ubuntu were fusefatfs (fusefat package) and
+nothing else that writes; a native FAT service would be faster but is a project of its
+own. fusefatfs is a thin FUSE front of FatFs, the FAT code used in most embedded devices
+for 15 years (well tested against Windows' view of FAT32 and exFAT); it writes clusters
+in large runs straight to the device. Its write support is marked "experimental" because
+of the FUSE glue, not FatFs: FatFs writes the FAT and the directory entry at every close
+and `fsync`, so a stick pulled after a file was closed is consistent. What it lacks
+compared with Linux's vfat: no `flush` behaviour beyond that, codepage 850 short names,
+no timestamps finer than FAT's 2 s. Speed and checks are in the test log of the 16-M
+report (1 GiB written, `fsck.vfat -n` clean, every byte compared).
+
+**Safely remove.** Hydra's FUSE does not send DESTROY at unmount (Linux sends it for
+fuseblk and waits for the answer), so a bare `umount` returns before ntfs-3g/fusefatfs/
+exfat-fuse have written their last metadata. The install script adds `umount.fuseblk`
+and `umount.fuse.vfat` (both `/usr/sbin/hydra-usb-umount`): they unmount, then wait (at
+most 120 s) until the daemon serving that mount point has exited. The daemon's last
+close of `/dev/sdXN` sends SYNCHRONIZE CACHE. udisks' unmount (and so Dolphin's "Safely
+remove") returns only after that.
+
+**Polkit.** udisks' own policy (`org.freedesktop.UDisks2.policy`) lets the user of the
+active local session mount, unmount, eject and power off removable drives without a
+password (`allow_active` = yes); hydra-logind provides the session, and Hydra's own rules
+(`60-hydra-access.rules`, `60-hydra-install.rules`) do not touch udisks actions. The
+install script checks this and adds no rule; other users and inactive or remote sessions
+still need an administrator's password (`auth_admin`).
+
+## 5. Limits
+
+- One LUN per stick; card readers with several slots show the first.
+- No UAS (USB Attached SCSI): sticks speaking only UAS are not seen (rare; most do BOT too).
+- Power-off of the drive after unmount (udisks `PowerOff`) is not done: Hydra has no
+  `/sys/.../remove` for USB devices yet, so udisks does not offer it and Dolphin only
+  unmounts. Pulling the stick after "Safely remove" is safe (data flushed).
