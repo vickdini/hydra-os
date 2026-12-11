@@ -12,7 +12,7 @@ import shutil
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "6.6.4-0ubuntu1hydra1"
+VERSION = "6.6.4-0ubuntu1hydra2"
 
 
 def edit(path, pairs):
@@ -92,6 +92,11 @@ def main():
          "            });\n"
          "        } else {\n            qCWarning(KRDP) << \"Could not open pipewire remote\";\n"),
     ])
+    # Windows' client may send the user name as DOMAIN\\user or .\\user (KRdp 6.8, d6b12bf5)
+    edit(os.path.join(src, "src", "RdpConnection.cpp"), [
+        ("    const QString username = QString::fromLatin1(freerdp_settings_get_string(settings, FreeRDP_Username));\n",
+         "    const QString username = QString::fromLatin1(freerdp_settings_get_string(settings, FreeRDP_Username)).section(QLatin1Char('\\\\'), -1);\n"),
+    ])
     edit(os.path.join(src, "debian", "control"), [
         ("Build-Depends: ", "Build-Depends: libei-dev (>= 1.5),\n               "),
     ])
@@ -100,7 +105,8 @@ def main():
     entry = (f"krdp ({VERSION}) resolute; urgency=medium\n\n"
              "  * Hydra OS: input through libei (backport of upstream 28d5ddb3 \"Port to libei\n"
              "    for input\" to 6.6 and libei 1.5): xdg-desktop-portal reorders the\n"
-             "    NotifyKeyboardKeycode calls under load (keys typed out of order).\n\n"
+             "    NotifyKeyboardKeycode calls under load (keys typed out of order).\n"
+             "  * Strip a DOMAIN\\ or .\\ prefix from the user name (upstream d6b12bf5).\n\n"
              " -- Hydra OS <hydra@localhost>  Fri, 11 Dec 2026 20:00:00 +0100\n\n")
     with open(os.path.join(src, "debian", "changelog"), "w", encoding="utf-8") as f:
         f.write(entry + old)

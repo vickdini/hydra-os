@@ -42,6 +42,15 @@ fi
 
 exec 9>"$XDG_RUNTIME_DIR/hydra-rdp.lock"
 flock -n 9 || exit 0
+# Left over from an earlier session of this user (a logout that did not stop them): they would
+# hold the ports
+# (a krdpserver whose compositor went away may wait for it forever and ignore SIGTERM)
+for sig in TERM KILL; do
+    pkill -"$sig" -u "$ME" -x krdpserver 2>/dev/null || break
+    pkill -"$sig" -u "$ME" -f '^/usr/bin/python3 /usr/local/libexec/hydra-rdp-gate' 2>/dev/null
+    sleep 2
+done
+pkill -KILL -u "$ME" -f '^/usr/bin/python3 /usr/local/libexec/hydra-rdp-gate' 2>/dev/null
 perm SetPermission true remote-desktop org.kde.krdp-server "['yes']"
 perm DeletePermission remote-desktop ""
 perm DeletePermission remote-desktop org.kde.krdpserver
@@ -66,6 +75,9 @@ fi
 stop_all() {
     [ -n "${GATE:-}" ] && kill "$GATE" 2>/dev/null
     [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null
+    sleep 2
+    [ -n "${GATE:-}" ] && kill -KILL "$GATE" 2>/dev/null
+    [ -n "${SRV:-}" ] && kill -KILL "$SRV" 2>/dev/null
     exit 0
 }
 trap stop_all TERM INT HUP
@@ -78,7 +90,8 @@ while [ -f "$CONF/enabled" ] && [ "$(cat "$CONF/user" 2>/dev/null)" = "$ME" ]; d
     # The session is gone (KWin's socket): stop
     [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] || break
     if [ -z "$GATE" ] || ! kill -0 "$GATE" 2>/dev/null; then
-        /usr/local/libexec/hydra-rdp-gate --listen "$PORT" --to "$INNER" &
+        # (9>&-: the children must not hold the lock after this script ends)
+        /usr/local/libexec/hydra-rdp-gate --listen "$PORT" --to "$INNER" 9>&- &
         GATE=$!
     fi
     if [ -z "$SRV" ] || ! kill -0 "$SRV" 2>/dev/null; then
@@ -95,7 +108,7 @@ while [ -f "$CONF/enabled" ] && [ "$(cat "$CONF/user" 2>/dev/null)" = "$ME" ]; d
         # (back off when it keeps failing: 2 s, 4 s ... at most a minute)
         d=$(( fails < 5 ? 1 << fails : 60 ))
         [ "$fails" -gt 0 ] && sleep "$((d > 60 ? 60 : d))"
-        krdpserver --address 127.0.0.1 --port "$INNER" --certificate "$CRT" --certificate-key "$KEY" &
+        krdpserver --address 127.0.0.1 --port "$INNER" --certificate "$CRT" --certificate-key "$KEY" 9>&- &
         SRV=$!
         started=$SECONDS
         log "krdpserver started (pid $SRV)"

@@ -9,7 +9,7 @@
 # URL; SHA256 is its hash (64 hex digits). Nothing is turned on: nothing listens until someone
 # runs `sudo hydra-rdp on USER` on the machine. Each step is safe to run again.
 #   1. apt: krdp (KRdp with FreeRDP's server library), openssl (the TLS certificate); then
-#      Hydra's build of krdp from the payload (6.6.4-0ubuntu1hydra1: keyboard and mouse
+#      Hydra's build of krdp from the payload (6.6.4-0ubuntu1hydra2: keyboard and mouse
 #      through libei, so keys arrive in order), held so an update does not replace it
 #   2. the payload's files into /: hydra-rdp (/usr/local/sbin), hydra-rdp-session and
 #      hydra-rdp-gate (/usr/local/libexec), /etc/xdg/autostart/hydra-rdp.desktop,
@@ -62,7 +62,7 @@ fi
 apt-mark hold krdp >/dev/null || fail "apt-mark hold krdp"
 # (enabled, user and port are hydra-rdp on's: never in the payload)
 cp -a "$W/x/root/." /
-chmod 755 /usr/local/sbin/hydra-rdp /usr/local/libexec/hydra-rdp-session /usr/local/libexec/hydra-rdp-gate
+chmod 755 /usr/local/sbin/hydra-rdp /usr/local/libexec/hydra-rdp-session /usr/local/libexec/hydra-rdp-gate /etc/xdg/plasma-workspace/shutdown/hydra-rdp-stop.sh
 python3 -c 'import ast,sys; ast.parse(open("/usr/local/libexec/hydra-rdp-gate").read())' || fail "hydra-rdp-gate does not parse"
 mkdir -p /etc/hydra/rdp
 chmod 755 /etc/hydra /etc/hydra/rdp

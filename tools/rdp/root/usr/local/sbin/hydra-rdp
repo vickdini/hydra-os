@@ -40,9 +40,15 @@ fingerprint() {
 }
 
 stop_user() {
-    pkill -u "$1" -f '^/bin/bash /usr/local/libexec/hydra-rdp-session' 2>/dev/null
-    pkill -u "$1" -x krdpserver 2>/dev/null
-    pkill -u "$1" -f '^/usr/bin/python3 /usr/local/libexec/hydra-rdp-gate' 2>/dev/null
+    local sig
+    # (TERM, then KILL: a krdpserver whose compositor went away ignores TERM)
+    for sig in TERM KILL; do
+        pkill -"$sig" -u "$1" -f '^/bin/bash /usr/local/libexec/hydra-rdp-session' 2>/dev/null
+        pkill -"$sig" -u "$1" -x krdpserver 2>/dev/null
+        pkill -"$sig" -u "$1" -f '^/usr/bin/python3 /usr/local/libexec/hydra-rdp-gate' 2>/dev/null
+        pgrep -u "$1" -x krdpserver >/dev/null || pgrep -u "$1" -f '^/usr/bin/python3 /usr/local/libexec/hydra-rdp-gate' >/dev/null || break
+        sleep 2
+    done
     true
 }
 

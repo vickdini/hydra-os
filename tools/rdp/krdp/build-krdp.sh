@@ -5,7 +5,7 @@
 #   bash build-krdp.sh WORK_DIR [OUT_DIR]
 #
 # Installs krdp's build dependencies (apt-get build-dep), builds with dpkg-buildpackage and
-# copies krdp_6.6.4-0ubuntu1hydra1_amd64.deb to OUT_DIR (default WORK_DIR). The build
+# copies krdp_6.6.4-0ubuntu1hydra2_amd64.deb to OUT_DIR (default WORK_DIR). The build
 # dependencies newly installed are listed in WORK_DIR/build-deps.new (remove them afterwards
 # with: apt-get purge $(cat WORK_DIR/build-deps.new)).
 set -euo pipefail
@@ -33,5 +33,5 @@ g++ -std=c++20 -fPIC -o ../test_eiconnection "$HERE/test_eiconnection.cpp" -Isrc
 QT_QPA_PLATFORM=offscreen LD_LIBRARY_PATH="$O/bin" ../test_eiconnection
 cd ..
 ls -la ./*.deb
-cp krdp_6.6.4-0ubuntu1hydra1_amd64.deb "$OUT/"
-sha256sum "$OUT/krdp_6.6.4-0ubuntu1hydra1_amd64.deb"
+cp krdp_6.6.4-0ubuntu1hydra2_amd64.deb "$OUT/"
+sha256sum "$OUT/krdp_6.6.4-0ubuntu1hydra2_amd64.deb"
