@@ -101,12 +101,35 @@ pub fn init() {
         }
         if let Some(n) = read_small("\\hydra\\menu", &mut buf) {
             let wait = bootwords::menu_timeout(&buf[..n], 5);
-            if let Some(extra) = menu(wait) {
-                w.add_text(extra);
+            // A hidden menu (installed disks) shows only when a key is pressed while Hydra
+            // starts; the logo comes straight away otherwise
+            let show = !bootwords::menu_hidden(&buf[..n]) || key_within(bootwords::HIDDEN_MENU_KEY_MS);
+            if show {
+                if let Some(extra) = menu(wait) {
+                    w.add_text(extra);
+                }
             }
         }
         w
     });
+}
+
+#[cfg(target_os = "uefi")]
+/// Whether a key arrives within `ms` milliseconds (a key pressed before, still waiting in
+/// the firmware's buffer, counts too): the way to open a hidden start menu.
+fn key_within(ms: u64) -> bool {
+    let mut left = ms;
+    loop {
+        if uefi::system::with_stdin(|i| i.read_key().ok().flatten()).is_some() {
+            return true;
+        }
+        if left == 0 {
+            return false;
+        }
+        let step = left.min(20);
+        uefi::boot::stall(core::time::Duration::from_millis(step));
+        left -= step;
+    }
 }
 
 #[cfg(target_os = "uefi")]

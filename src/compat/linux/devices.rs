@@ -1053,6 +1053,14 @@ X-KDE-autostart-phase=2
             &alloc::format!("{}/contents/layouts/org.kde.plasma.desktop-layout.js", LNF),
             include_str!("../../../userland/hydra-desktop/look-and-feel/contents/layouts/org.kde.plasma.desktop-layout.js"),
         )?;
+        // The splash after login: Hydra's boot picture (logo and ring of dots) instead of KDE's
+        t.file(s, &alloc::format!("{}/contents/splash/Splash.qml", LNF), include_str!("../../../userland/hydra-desktop/look-and-feel/contents/splash/Splash.qml"))?;
+        t.file_bytes(
+            s,
+            &alloc::format!("{}/contents/splash/images/hydra-logo.png", LNF),
+            include_bytes!("../../../userland/hydra-desktop/look-and-feel/contents/splash/images/hydra-logo.png"),
+            0o644,
+        )?;
         for (name, content) in [
             ("kdeglobals", include_str!("../../../userland/hydra-desktop/xdg/kdeglobals")),
             ("dolphinrc", include_str!("../../../userland/hydra-desktop/xdg/dolphinrc")),
