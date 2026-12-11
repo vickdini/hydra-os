@@ -358,6 +358,21 @@ mod hw {
         FEEDS.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// The last reload before a panic's or a failed trial's restart: the longest start value
+    /// ([`MAX_TICKS`], about 20 minutes to the reset), so the wait and the reset steps stay
+    /// covered while a kernel that halts or re-arms the timer early has all the time it
+    /// needs. Only when armed. Safe with interrupts off (port writes only).
+    pub fn reload_long() {
+        let tco = TCOBASE.load(Ordering::Acquire);
+        if tco == 0 || !armed() {
+            return;
+        }
+        outw(tco + TCO_TMR, tmr_value(inw(tco + TCO_TMR), MAX_TICKS));
+        TICKS.store(MAX_TICKS, Ordering::Relaxed);
+        outw(tco + TCO_RLD, 1);
+        outw(tco + TCO1_STS, STS1_TIMEOUT);
+    }
+
     /// Stops the timer and puts `NO_REBOOT` and the SMI enable back as they were (an orderly
     /// power-off or restart, or `hydra-watchdog off`). Safe with interrupts off.
     pub fn disarm() {

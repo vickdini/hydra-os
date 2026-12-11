@@ -133,3 +133,37 @@ fn status_file() {
     assert!(s.contains("feeding=the supervisor's sweeps stopped\n"));
     assert!(s.contains("last_reset=other\n") && s.contains("logto=-\n"));
 }
+
+#[test]
+fn reason_codes_round_trip() {
+    for r in [None, Some(Reason::BootTooLong), Some(Reason::SweepsStopped), Some(Reason::CoreServices), Some(Reason::TrialNotUp)] {
+        assert_eq!(Reason::from_code(Reason::code(r)), r);
+    }
+    assert_eq!(Reason::code(None), 0);
+    assert_eq!(Reason::from_code(99), None);
+}
+
+#[test]
+fn history_file() {
+    assert_eq!(History::parse(b""), History { prev_trial: None, resets: 0 });
+    assert_eq!(History::parse(History::text(false, 2).as_bytes()), History { prev_trial: Some(false), resets: 2 });
+    assert_eq!(History::parse(History::text(true, 0).as_bytes()), History { prev_trial: Some(true), resets: 0 });
+    assert_eq!(History::parse(b"kind=normal\r\nresets=x\r\n"), History { prev_trial: Some(false), resets: 0 });
+}
+
+#[test]
+fn watchdog_reset_streak() {
+    let normal = |n| History { prev_trial: Some(false), resets: n };
+    let trial = |n| History { prev_trial: Some(true), resets: n };
+    // A watchdog reset that ended a normal boot counts; three in a row reach the limit
+    assert_eq!(reset_streak(normal(0), false, true), 1);
+    assert_eq!(reset_streak(normal(RESETS_TO_OFF - 1), false, true), RESETS_TO_OFF);
+    // Any other start clears it
+    assert_eq!(reset_streak(normal(2), false, false), 0);
+    // A trial's watchdog reset (the fallback) does not count, nor does an unknown last boot
+    assert_eq!(reset_streak(trial(2), false, true), 2);
+    assert_eq!(reset_streak(History { prev_trial: None, resets: 1 }, false, true), 1);
+    // Trial boots leave it as it is
+    assert_eq!(reset_streak(normal(2), true, true), 2);
+    assert_eq!(reset_streak(normal(2), true, false), 2);
+}

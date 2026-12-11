@@ -671,6 +671,7 @@ pub fn after_panic() {
     let mut line = crate::console::FixedBuf::new();
     let _ = core::fmt::Write::write_fmt(&mut line, format_args!("\n[!] Take a photo of this screen. Hydra restarts in {} s to save its log on the EFI partition (\\logs).\n", PANIC_WAIT_S));
     crate::console::print_raw(line.as_str());
+    crate::arch::trial::before_hard_reset(); // wave16 GR: an armed watchdog waits through the pause
     wait_s(PANIC_WAIT_S);
     crate::arch::power::hard_reset();
 }

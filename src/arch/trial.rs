@@ -159,6 +159,28 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// As a number for an atomic (0 is "none").
+    pub fn code(r: Option<Reason>) -> u8 {
+        match r {
+            None => 0,
+            Some(Reason::BootTooLong) => 1,
+            Some(Reason::SweepsStopped) => 2,
+            Some(Reason::CoreServices) => 3,
+            Some(Reason::TrialNotUp) => 4,
+        }
+    }
+
+    /// From [`Reason::code`] (unknown numbers: none).
+    pub fn from_code(c: u8) -> Option<Reason> {
+        match c {
+            1 => Some(Reason::BootTooLong),
+            2 => Some(Reason::SweepsStopped),
+            3 => Some(Reason::CoreServices),
+            4 => Some(Reason::TrialNotUp),
+            _ => None,
+        }
+    }
+
     /// For the log.
     pub fn text(self) -> &'static str {
         match self {
@@ -231,6 +253,58 @@ pub fn status_text(found: bool, armed: bool, timeout_s: u64, c: &Config, up: boo
     )
 }
 
+/// Watchdog resets in a row on normal boots after which the kernel sets
+/// `/etc/hydra/watchdog` to `off` (a machine that cannot stay healthy, for example a core
+/// service that stays faulted, would otherwise be reset forever).
+pub const RESETS_TO_OFF: u32 = 3;
+
+/// `/run/hydra/boot-history` (in the pool: it outlives restarts): the last boot's kind and
+/// the watchdog resets in a row of normal boots so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct History {
+    /// The last boot was a trial boot (`None`: not known).
+    pub prev_trial: Option<bool>,
+    /// Watchdog resets in a row, each ending a normal boot.
+    pub resets: u32,
+}
+
+impl History {
+    /// From the file's `kind=trial|normal` and `resets=N` lines.
+    pub fn parse(text: &[u8]) -> Self {
+        let mut h = History::default();
+        for line in text.split(|&c| c == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line == b"kind=trial" {
+                h.prev_trial = Some(true);
+            } else if line == b"kind=normal" {
+                h.prev_trial = Some(false);
+            } else if let Some(n) = line.strip_prefix(b"resets=") {
+                h.resets = core::str::from_utf8(n).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+            }
+        }
+        h
+    }
+
+    /// The file's text for this boot.
+    pub fn text(trial: bool, resets: u32) -> alloc::string::String {
+        alloc::format!("kind={}\nresets={}\n", if trial { "trial" } else { "normal" }, resets)
+    }
+}
+
+/// The watchdog resets in a row of normal boots, counted at this boot's start: one more when
+/// a watchdog reset ended a normal boot; unchanged when it ended a trial boot (or one of
+/// unknown kind), and on trial boots; 0 after any other start.
+pub fn reset_streak(h: History, trial: bool, watchdog_reset: bool) -> u32 {
+    if trial {
+        return h.resets;
+    }
+    match (watchdog_reset, h.prev_trial) {
+        (false, _) => 0,
+        (true, Some(false)) => h.resets.saturating_add(1),
+        (true, _) => h.resets,
+    }
+}
+
 #[cfg(target_os = "uefi")]
 pub use hw::*;
 
@@ -238,7 +312,7 @@ pub use hw::*;
 mod hw {
     use super::*;
     use crate::arch::tco;
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
     use spin::{Mutex, Once};
 
     /// The boot words' configuration (decided before `ExitBootServices`).
@@ -320,10 +394,18 @@ mod hw {
     /// `/ubuntu/run/hydra` is a root-owned directory nobody else may write (checked by
     /// `after_pool`): only then does the kernel write files there.
     static RUN_OK: AtomicBool = AtomicBool::new(false);
-    /// Why the feeder stopped feeding (for the status file), and whether the status file is
-    /// to be written again.
-    static STOPPED: Mutex<Option<Reason>> = Mutex::new(None);
+    /// Why the feeder stopped feeding (for the status file; [`Reason::code`]: an atomic, not
+    /// a lock the high-priority feeder could spin on while a normal task holds it), and
+    /// whether the status file is to be written again.
+    static STOPPED: AtomicU8 = AtomicU8::new(0);
     static STATUS_DIRTY: AtomicBool = AtomicBool::new(false);
+    /// Watchdog resets in a row of normal boots (as counted at this boot's start), and
+    /// whether this boot set `/etc/hydra/watchdog` to `off` because of them.
+    static RESETS_IN_ROW: AtomicU32 = AtomicU32::new(0);
+    static AUTO_OFF: AtomicBool = AtomicBool::new(false);
+    /// The feeder's own restart (a trial that did not come up): the watchdog stays armed
+    /// through it ([`before_reset`]).
+    static KEEP_ARMED: AtomicBool = AtomicBool::new(false);
 
     /// Whether `path` (not followed if a link) is a directory owned by root that neither
     /// its group nor others may write.
@@ -354,11 +436,48 @@ mod hw {
         } else {
             crate::kprintln!("[trial] {} is not a root-only directory: no status files written there, and a trial cannot be seen as up", run);
         }
-        let pool = read_setting();
+        let mut pool = read_setting();
+        if ok {
+            pool = count_resets(&run, pool);
+        }
         *POOL_SETTING.lock() = pool;
         apply_setting(pool);
         write_status();
         AFTER_POOL.store(true, Ordering::Release);
+    }
+
+    /// `/run/hydra/boot-history`: counts the watchdog resets in a row of normal boots and,
+    /// at [`RESETS_TO_OFF`], sets the pool's setting `on` to `off` (written only into a
+    /// root-only `/etc/hydra`). Returns the setting to use now.
+    fn count_resets(run: &str, pool: Option<bool>) -> Option<bool> {
+        let c = config();
+        let path = alloc::format!("{}/boot-history", run);
+        let mut buf = [0u8; 128];
+        let old = crate::fs::ZfsClient::read_file_by_path(&path, &mut buf).map(|n| History::parse(&buf[..n])).unwrap_or_default();
+        let mut streak = reset_streak(old, c.trial, tco::last_reset_was_watchdog());
+        let mut pool_now = pool;
+        if !c.trial && streak >= RESETS_TO_OFF {
+            if c.watchdog == Some(true) {
+                crate::kprintln!("[watchdog] {} watchdog resets in a row on normal boots; the boot word watchdog=on keeps it on", streak);
+            } else if pool == Some(true) {
+                let dir = alloc::format!("{}/etc/hydra", ROOT);
+                if root_only_dir(&alloc::format!("{}/etc", ROOT)) && root_only_dir(&dir)
+                    && crate::fs::ZfsClient::write_file_by_path_batch(&alloc::format!("{}/watchdog", dir), b"off\n").is_ok()
+                {
+                    crate::kprintln!("[watchdog] {} watchdog resets in a row on normal boots: /etc/hydra/watchdog set to off (hydra-watchdog on arms it again)", streak);
+                    AUTO_OFF.store(true, Ordering::Release);
+                    pool_now = Some(false);
+                    streak = 0;
+                } else {
+                    crate::kprintln!("[watchdog] {} watchdog resets in a row on normal boots, but /etc/hydra/watchdog could not be set to off", streak);
+                }
+            }
+        }
+        RESETS_IN_ROW.store(streak, Ordering::Relaxed);
+        let _ = crate::fs::ZfsClient::write_file_by_path_batch(&path, History::text(c.trial, streak).as_bytes());
+        // On disk before a hang can reset the machine again
+        let _ = crate::fs::ZfsClient::sync();
+        pool_now
     }
 
     /// Arms or disarms for the pool's setting (not on trial boots, nor against a boot word).
@@ -383,8 +502,9 @@ mod hw {
             return;
         }
         let c = config();
-        let stopped = *STOPPED.lock();
-        let text = status_text(tco::present(), tco::armed(), tco::timeout_s(), &c, UP.load(Ordering::Relaxed), stopped, tco::last_reset_was_watchdog(), tco::FEEDS.load(Ordering::Relaxed));
+        let stopped = Reason::from_code(STOPPED.load(Ordering::Acquire));
+        let mut text = status_text(tco::present(), tco::armed(), tco::timeout_s(), &c, UP.load(Ordering::Relaxed), stopped, tco::last_reset_was_watchdog(), tco::FEEDS.load(Ordering::Relaxed));
+        text.push_str(&alloc::format!("resets_in_row={}\nauto_off={}\n", RESETS_IN_ROW.load(Ordering::Relaxed), AUTO_OFF.load(Ordering::Acquire) as u8));
         let _ = crate::fs::ZfsClient::write_file_by_path_batch(&alloc::format!("{}/run/hydra/watchdog", ROOT), text.as_bytes());
     }
 
@@ -428,7 +548,7 @@ mod hw {
                     // not come up: that one falls back)
                     if let Some(r) = stopped.filter(|&r| r != Reason::TrialNotUp) {
                         stopped = None;
-                        *STOPPED.lock() = None;
+                        STOPPED.store(0, Ordering::Release);
                         STATUS_DIRTY.store(true, Ordering::Release);
                         crate::kprintln!("[watchdog] healthy again after: {}; fed again", r.text());
                     }
@@ -440,7 +560,7 @@ mod hw {
                     if stopped.is_none() {
                         stopped = Some(r);
                         stopped_at = now;
-                        *STOPPED.lock() = Some(r);
+                        STOPPED.store(Reason::code(Some(r)), Ordering::Release);
                         STATUS_DIRTY.store(true, Ordering::Release);
                         if tco::armed() {
                             crate::kprintln!("[watchdog] no longer fed: {}; the chipset resets the machine within {} s", r.text(), tco::timeout_s());
@@ -450,9 +570,11 @@ mod hw {
                     }
                     // A trial that did not come up on a machine without an armed watchdog
                     // (or where it did not reset in time): an orderly restart, to the
-                    // good kernel of BootOrder (the watchdog stays armed through it)
+                    // good kernel of BootOrder (the watchdog stays armed through it, with a
+                    // long reload: the restart's own steps are covered)
                     if c.trial && stopped == Some(Reason::TrialNotUp) && (!tco::armed() || now.saturating_sub(stopped_at) > (tco::timeout_s() + 60) * 1000) {
                         crate::kprintln!("[trial] restarting to the good kernel");
+                        KEEP_ARMED.store(true, Ordering::Release);
                         crate::arch::power::reboot();
                     }
                 }
@@ -496,19 +618,33 @@ mod hw {
         }
     }
 
-    /// Before an orderly power-off (`power_off`) or restart. A power-off stops the watchdog;
-    /// a restart keeps it armed, reloaded once: if the restart itself hangs (the pool's
-    /// commit, a reset method that does nothing) the chipset still resets the machine, and
-    /// the next start (the firmware, then Hydra's own `probe`) halts or re-arms it.
+    /// Before a power-off (`power_off`) or a restart through `power::reboot`. Orderly ones
+    /// (`reboot`, `hydra-trial reboot`, the desktop's restart) stop the watchdog and put
+    /// `NO_REBOOT` back: whether the timer survives the chipset's reset is not known for
+    /// every chipset, and a kernel without this driver (an older one, a stick) or a long
+    /// stay in the firmware's menus must not be reset. The feeder's own restart (a trial
+    /// that did not come up) keeps it armed with a long reload ([`tco::reload_long`]), so a
+    /// restart that hangs still ends in a reset to the good kernel (this build's: it halts
+    /// or re-arms the timer right after `ExitBootServices`).
     pub fn before_reset(power_off: bool) {
-        if power_off {
-            tco::disarm();
+        if !power_off && KEEP_ARMED.load(Ordering::Acquire) {
+            tco::reload_long();
         } else {
-            tco::feed();
+            tco::disarm();
         }
+    }
+
+    /// Before a panic's restart (and the boot log's own restart): the watchdog stays armed
+    /// with a long reload, so the wait and the reset steps are covered.
+    pub fn before_hard_reset() {
+        tco::reload_long();
     }
 }
 
 /// Host builds (unit tests): nothing to stop.
 #[cfg(not(target_os = "uefi"))]
 pub fn before_reset(_power_off: bool) {}
+
+/// Host builds (unit tests): nothing to reload.
+#[cfg(not(target_os = "uefi"))]
+pub fn before_hard_reset() {}

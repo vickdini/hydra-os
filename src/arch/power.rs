@@ -346,6 +346,7 @@ fn acpi_reset() {
 /// A warm restart (the memory, and the boot log in it, stays).
 pub fn hard_reset() -> ! {
     x86_64::instructions::interrupts::disable();
+    crate::arch::trial::before_hard_reset(); // wave16 GR: an armed watchdog stays armed, reloaded long
     acpi_reset();
     unsafe {
         use x86_64::instructions::port::Port;
@@ -421,7 +422,7 @@ pub fn reboot() -> ! {
     let intel = crate::arch::pci::pci_read_u32(0, 0, 0, 0) & 0xFFFF == 0x8086;
     let steps = super::acpi_s5::restart_steps(reset, intel);
     crate::kprintln!("[power] Restarting ({:?} first).", steps[0]);
-    crate::arch::trial::before_reset(false); // wave16 GR: the watchdog stays armed (reloaded) through the restart
+    crate::arch::trial::before_reset(false); // wave16 GR: an orderly restart stops the watchdog (the feeder's own one keeps it armed)
     x86_64::instructions::interrupts::disable();
     for step in steps {
         use super::acpi_s5::ResetStep;
