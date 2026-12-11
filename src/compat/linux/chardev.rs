@@ -291,6 +291,7 @@ pub fn open(rdev: u64, flags: u32) -> Option<Result<Arc<dyn CharDevice>, i64>> {
     match major {
         226 | 116 => Some(Err(ENODEV)),
         1 if minor == 11 => Some(super::admin::kmsg_open(flags)),
+        1 if minor == 250 => Some(super::screen::open(flags)), // wave16 GR: hydra-shot
         _ => None,
     }
 }
