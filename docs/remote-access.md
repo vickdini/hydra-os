@@ -103,11 +103,18 @@ sudo hydra-trial log [N]
   - Whether the last trial reached sshd or the login screen.
   - After a fallback: which `\logs\bootNNN.txt` holds the trial boot's log, and its
     `[watchdog]`, `[trial]` and panic lines.
-- **promote:** only from a running trial boot, and never automatic.
-  - Keeps the current `hydra.efi` as `\EFI\hydra\previous.efi`, with its own entry
-    "Hydra previous" (not in BootOrder; choose it in the firmware's boot menu).
-  - Copies `trial.efi` to `\EFI\hydra\hydra.efi` and `\EFI\BOOT\BOOTX64.EFI`, and reads both
-    back.
+- **promote:** only from a running trial boot that came up (`up=1`), and never automatic.
+  - Only the kernel this boot started: at a trial boot's start `hydra-remote-start` keeps
+    the installed kernel's SHA-256 in `/run/hydra/trial-booted`. If `trial.efi` was replaced
+    since (`install` of another kernel during the trial), promote refuses.
+  - Order, so that an interruption never leaves no good kernel:
+    1. the current `hydra.efi` becomes `\EFI\hydra\previous.efi`;
+    2. its entry "Hydra previous" is made (not in BootOrder; choose it in the firmware's boot
+       menu);
+    3. `\EFI\hydra\hydra.efi`, then `\EFI\BOOT\BOOTX64.EFI`, are replaced.
+  - Each file is written under a `.NEW` name, read back and compared, then renamed over
+    the old one (the old one is renamed away to `.OLD` first, then deleted). The only
+    window without `hydra.efi` is between two renames of one directory entry.
   - Removes the trial entry.
 - **cancel:** removes BootNext and the trial entry.
 - **log:** shows the newest trial boot's log file from the EFI partition.
@@ -156,8 +163,10 @@ On a normal boot the kernel ignores these words.
   - Reload, clear the status bits, clear TCO_HLT.
   - It refuses when the firmware locked the timer halted (`TCO_LOCK` with `TCO_HLT`).
 - **Feeding:** a write to `TCO_RLD`.
-- **Disarming:** before an orderly restart or power-off. The timer is halted and GCS and
-  SMI_EN are put back as found.
+- **Disarming:** before an orderly power-off, and at `hydra-watchdog off`. The timer is
+  halted and GCS and SMI_EN are put back as found. An orderly **restart** keeps it armed
+  (reloaded once): if the restart itself hangs, the chipset still resets the machine. The
+  next start halts or re-arms it.
 - **On a normal boot** where the firmware left the timer running (QEMU, some BIOSes), it is
   halted.
 - **The boot log** says whether it was found, whether it is armed, and the last reset cause.
@@ -180,8 +189,16 @@ only if all of these hold (`trial::decide`):
   and lx_net;
 - on a trial boot: it is up, or less than `trialwait` has passed.
 
-Once it stops feeding, it never starts again in that boot. A hang with interrupts off
-everywhere stops it as well.
+For the supervisor and core-service reasons, feeding resumes when the system is healthy
+again before the reset came (the log says `healthy again`). A trial that did not come up is
+never fed again. A hang with interrupts off everywhere stops the feeding as well.
+
+The feeding task does no file-server calls, so a stalled pool cannot starve it. A second
+task, `watchdog-io`, does the file work: it looks for `trial-ok`, reads the setting and
+writes the status file. It looks for `trial-ok` only after the boot removed the previous
+boot's marker (`after_pool`), so an old marker never counts. The kernel writes its files in
+`/run/hydra` only when `/run` and `/run/hydra` are root-owned directories that nobody else
+can write.
 
 ## The UDP boot log
 
@@ -201,7 +218,10 @@ no packages).
 
 - It writes one file per boot, `LOGS/<UTC time>-<boot id>.log`.
 - Gaps show as `[logcollect: N lines lost]`.
-- `--from NET` accepts only datagrams from that address or network.
+- By default it accepts datagrams only from the private and loopback networks. `--from NET`
+  (may repeat) names the accepted sources instead.
+- At most `--max-boots` (100) files are made per run, so made-up boot ids cannot fill the
+  disk.
 
 Panics are best effort. The panic handler sends nothing itself: it runs with interrupts off,
 and the network card is driven by ring-3 programs. In the QEMU test the test panic's text
@@ -261,6 +281,24 @@ lab key.
 
 **What listens:** only sshd on port 22. The UDP log is outgoing only, and only when a trial
 asks for it. No other network service was added.
+
+sshd listens on all addresses (no `ListenAddress`). The machine's address comes from DHCP
+and changes, and a fixed `ListenAddress` would make sshd fail to start when it does. A
+connection from a public address still reaches the key exchange, then is refused for every
+account (`AllowUsers` with private sources, plus `Match Address ... DenyUsers *`). Behind a
+home router's NAT, no public address can reach port 22 unless someone forwards it.
+
+**The EFI partition and the kernel's log writer.** `hydra-trial` writes the EFI partition
+with mtools while Hydra runs, and the kernel's boot log writer writes `\logs` at the same
+time. This is safe:
+- The kernel never changes the FAT or a directory. It only rewrites the data clusters of the
+  pre-sized `\logs\bootNNN.txt` it found at boot.
+- `hydra-trial` never writes `\logs`.
+- The kernel's disk writes are 4 KiB read-modify-write blocks. The installer's and the
+  stick's 512 MiB FAT32 has 4 KiB clusters and a data area aligned to 4 KiB, on a
+  partition aligned to 1 MiB (checked with mkfs.fat), so every block holds one cluster of
+  one file.
+- `hydra-trial` reads back everything it writes.
 
 **What the network sees:**
 

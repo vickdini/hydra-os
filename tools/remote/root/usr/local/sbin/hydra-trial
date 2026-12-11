@@ -86,7 +86,7 @@ cmd_install() {
             --log-to) logto=${2:-}; shift 2 ;;
             --wait) wait=${2:-}; shift 2 ;;
             --watchdog-time) wdtime=${2:-}; shift 2 ;;
-            --test) case ${2:-} in hang=[0-9]*|panic=[0-9]*) tests="$tests test${2}";; noup) tests="$tests testnoup";; *) die "--test hang=S, panic=S or noup";; esac; shift 2 ;;
+            --test) if [[ ${2:-} =~ ^(hang|panic)=[0-9]{1,5}$ ]]; then tests="$tests test${2}"; elif [ "${2:-}" = noup ]; then tests="$tests testnoup"; else die "--test hang=S, panic=S or noup"; fi; shift 2 ;;
             -*) die "unknown option $1" ;;
             *) k=$1; shift ;;
         esac
@@ -125,10 +125,11 @@ PY
     [ -n "$n" ] || die "the entry \"Hydra trial\" was not found after creating it"
     efibootmgr -q -n "$n" >/dev/null || die "could not set BootNext"
     [ "$(boot_next)" = "$n" ] || die "BootNext did not stick"
-    local sum
-    sum=$(sha256sum "$k" | cut -c1-16)
+    local sum full
+    full=$(sha256sum "$k" | cut -d' ' -f1)
+    sum=${full:0:16}
     mkdir -p "$STATE"
-    printf 'entry=%s\nsha=%s\nwords=%s\ninstalled=%s\n' "$n" "$sum" "$words" "$(date -u '+%F %T')" > "$STATE/current"
+    printf 'entry=%s\nsha=%s\nsha256=%s\nwords=%s\ninstalled=%s\n' "$n" "$sum" "$full" "$words" "$(date -u '+%F %T')" > "$STATE/current"
     note "install $sum entry Boot$n words: $words"
     echo "hydra-trial: $k -> $TRIAL_PATH ($size bytes, sha256 $sum...)"
     echo "hydra-trial: entry Boot$n \"Hydra trial\" ($words), BootNext=$n (once; BootOrder unchanged: $(efibootmgr | sed -n 's/^BootOrder: //p'))"
@@ -231,28 +232,57 @@ cmd_log() {
     rm -f "$t"
 }
 
+# Puts file $1 at ESP path $2 (::/DIR/NAME) without a moment where $2 is missing or half
+# written: written as NAME's .NEW twin, read back, then renamed over (the old one renamed
+# away first, then deleted). Returns 1 when the new copy does not read back right.
+esp_replace() {
+    local src=$1 dst=$2 dir name base new old t
+    dir=${dst%/*}; name=${dst##*/}; base=${name%.*}
+    new="$dir/$base.NEW"; old="$dir/$base.OLD"
+    t=$(mktemp)
+    mdel -i "$IMG" "$new" >/dev/null 2>&1
+    if ! { esp_put "$src" "$new" && esp_get "$new" "$t" && cmp -s "$src" "$t"; }; then
+        rm -f "$t"; mdel -i "$IMG" "$new" >/dev/null 2>&1; return 1
+    fi
+    rm -f "$t"
+    mdel -i "$IMG" "$old" >/dev/null 2>&1
+    if mdir -b -i "$IMG" "$dst" >/dev/null 2>&1; then
+        mren -i "$IMG" "$dst" "$old" || return 1
+    fi
+    if ! mren -i "$IMG" "$new" "$dst"; then
+        mren -i "$IMG" "$old" "$dst"; return 1
+    fi
+    mdel -i "$IMG" "$old" >/dev/null 2>&1
+    return 0
+}
+
 cmd_promote() {
     esp
     { [ "$(running_image | tr 'A-Z' 'a-z')" = "$(printf '%s' "$TRIAL_PATH" | tr 'A-Z' 'a-z')" ] && is_trial_boot; } \
         || die "the running kernel is not the trial kernel ($(running_image)): promote only from a trial boot"
-    local t
+    grep -qs '^up=1' /run/hydra/watchdog || die "this trial boot has not come up (sshd or the login screen): not promoted"
+    local booted t sum
+    # The kernel this trial boot started (hydra-remote-start keeps the installed one's sum
+    # when the trial boot starts): a trial installed since then is not the one tried
+    booted=$(sed -n 's/^sha256=//p' /run/hydra/trial-booted 2>/dev/null)
+    [ -n "$booted" ] || die "which kernel this trial boot started is not known (/run/hydra/trial-booted): not promoted"
     t=$(mktemp -d)
     esp_get ::/EFI/hydra/trial.efi "$t/trial.efi" || { rm -rf "$t"; die "no \\EFI\\hydra\\trial.efi"; }
+    sum=$(sha256sum "$t/trial.efi" | cut -d' ' -f1)
+    [ "$sum" = "$booted" ] || { rm -rf "$t"; die "\\EFI\\hydra\\trial.efi (${sum:0:16}...) is not the kernel this trial boot started (${booted:0:16}...): another trial was installed since; not promoted"; }
     esp_get ::/EFI/hydra/hydra.efi "$t/good.efi" || { rm -rf "$t"; die "no \\EFI\\hydra\\hydra.efi"; }
-    esp_put "$t/good.efi" ::/EFI/hydra/previous.efi || { rm -rf "$t"; die "could not keep the previous kernel"; }
-    esp_put "$t/trial.efi" ::/EFI/hydra/hydra.efi || { rm -rf "$t"; die "could not write \\EFI\\hydra\\hydra.efi"; }
-    if ! { esp_get ::/EFI/hydra/hydra.efi "$t/back" && cmp -s "$t/trial.efi" "$t/back"; }; then
-        esp_put "$t/good.efi" ::/EFI/hydra/hydra.efi; rm -rf "$t"; die "the new \\EFI\\hydra\\hydra.efi read back different: the old one is back"
-    fi
-    # The firmware's fallback path holds the same kernel as the "Hydra" entry
-    if mdir -b -i "$IMG" ::/EFI/BOOT/BOOTX64.EFI >/dev/null 2>&1; then
-        esp_put "$t/trial.efi" ::/EFI/BOOT/BOOTX64.EFI || echo "hydra-trial: warning: \\EFI\\BOOT\\BOOTX64.EFI not updated"
-    fi
+    # 1. The good kernel kept, with its own entry, before anything else changes
+    esp_replace "$t/good.efi" ::/EFI/hydra/previous.efi || { rm -rf "$t"; die "could not keep the previous kernel (nothing changed)"; }
     local p n
     p=$(make_entry "Hydra previous" "$PREV_PATH")
+    # 2. The tried kernel becomes the default one, then the firmware's fallback path
+    esp_replace "$t/trial.efi" ::/EFI/hydra/hydra.efi || { rm -rf "$t"; die "could not write \\EFI\\hydra\\hydra.efi (the old one is still there; previous.efi too)"; }
+    if mdir -b -i "$IMG" ::/EFI/BOOT/BOOTX64.EFI >/dev/null 2>&1; then
+        esp_replace "$t/trial.efi" ::/EFI/BOOT/BOOTX64.EFI || echo "hydra-trial: warning: \\EFI\\BOOT\\BOOTX64.EFI not updated (it still holds the previous kernel)"
+    fi
     n=$(entry_of "Hydra trial")
     [ -n "$n" ] && efibootmgr -q -b "$n" -B >/dev/null
-    note "promote $(sha256sum "$t/trial.efi" | cut -c1-16) (previous kept as Boot$p)"
+    note "promote ${sum:0:16} (previous kept as Boot$p)"
     rm -rf "$t"
     echo "hydra-trial: the trial kernel is now \\EFI\\hydra\\hydra.efi (the \"Hydra\" entry); the previous one is \\EFI\\hydra\\previous.efi (entry Boot$p \"Hydra previous\", in the firmware's boot menu)"
     echo "HYDRA-TRIAL PROMOTED"

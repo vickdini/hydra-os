@@ -12,7 +12,9 @@ The boot id is random per boot. Every boot gets its own file DIR/<UTC start>-<bo
 a gap in the sequence numbers is written as "[logcollect: N lines lost]", a line that comes
 again is dropped. DIR/latest.log.name holds the newest boot's file name (a name, not a
 link, so it works on Windows drives too). Datagrams that are not in this form, or that come
-from an address not in --from (when given), are counted and dropped.
+from an address not in --from, are counted and dropped. --from defaults to the private and
+loopback networks (10/8, 172.16/12, 192.168/16, 169.254/16, 127/8); at most --max-boots new
+files are made per run (100), so a flood of made-up boot ids cannot fill the disk.
 
 The log is plain text on the network: run the collector only on a network you trust.
 """
@@ -27,6 +29,7 @@ import sys
 
 FRAME = re.compile(rb"^HYDRA-LOG ([0-9a-f]{8}) ([0-9]{1,12}) (.*)$", re.S)
 MAX_BOOTS_OPEN = 32
+PRIVATE = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8", "fc00::/7", "fe80::/10", "::1/128"]
 
 
 class Boot:
@@ -55,10 +58,12 @@ def main():
     ap.add_argument("--port", type=int, default=5514, help="UDP port (default 5514)")
     ap.add_argument("--dir", default="hydra-logs", help="where the files go (default ./hydra-logs)")
     ap.add_argument("--from", dest="sources", action="append", default=[],
-                    help="only from this address or network (may repeat)")
+                    help="only from this address or network (may repeat; default: private and loopback networks)")
+    ap.add_argument("--max-boots", type=int, default=100, help="at most this many boot files per run (default 100)")
     ap.add_argument("--quiet", action="store_true", help="no line per new boot on stdout")
     a = ap.parse_args()
-    nets = [ipaddress.ip_network(s, strict=False) for s in a.sources]
+    nets = [ipaddress.ip_network(s, strict=False) for s in (a.sources or PRIVATE)]
+    made = 0
     os.makedirs(a.dir, exist_ok=True)
     fam = socket.AF_INET6 if ":" in a.bind else socket.AF_INET
     sock = socket.socket(fam, socket.SOCK_DGRAM)
@@ -72,7 +77,7 @@ def main():
     try:
         while True:
             data, src = sock.recvfrom(65535)
-            if nets and not any(ipaddress.ip_address(src[0]) in n for n in nets):
+            if not any(ipaddress.ip_address(src[0]) in n for n in nets if n.version == ipaddress.ip_address(src[0]).version):
                 dropped += 1
                 continue
             m = FRAME.match(data)
@@ -83,6 +88,10 @@ def main():
             seq = int(m.group(2))
             b = boots.get(bid)
             if b is None:
+                if made >= a.max_boots:
+                    dropped += 1
+                    continue
+                made += 1
                 if len(boots) >= MAX_BOOTS_OPEN:
                     old = min(boots, key=lambda k: boots[k].lines)
                     boots.pop(old).file.close()

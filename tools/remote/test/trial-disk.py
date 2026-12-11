@@ -4,7 +4,8 @@
     trial-disk.py POOL DISK KERNEL.efi BINDIR [ESP_MIB]
 
 Makes DISK, a new qcow2 file (no backing file), with the layout tools/build-image/hydra-install
-gives a disk: a GPT with partition 1, an EFI partition of ESP_MIB (160) MiB at 1 MiB
+gives a disk: a GPT with partition 1, an EFI partition of ESP_MIB (512, as installed: 4 KiB
+clusters) MiB at 1 MiB
 (\\EFI\\BOOT\\BOOTX64.EFI and \\EFI\\hydra\\hydra.efi = KERNEL.efi, \\bin = BINDIR's files, \\logs
 = 4 boot log files) and partition 2, the Hydra pool, a copy of POOL (a whole-disk pool image,
 only read; only its allocated data is copied, through a raw view at the partition's offset).
@@ -38,7 +39,7 @@ def run(*a):
 
 def main():
     pool, disk, kernel, bindir = sys.argv[1:5]
-    esp_mib = int(sys.argv[5]) if len(sys.argv) > 5 else 160
+    esp_mib = int(sys.argv[5]) if len(sys.argv) > 5 else 512
     work = os.path.dirname(os.path.abspath(disk))
     import json
     out = subprocess.run(["qemu-img", "info", "--output=json", pool], check=True, capture_output=True, text=True).stdout

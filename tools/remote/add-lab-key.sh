@@ -104,7 +104,7 @@ chown root:root "$DIR" "$KEYS"
 install -m 644 -o root -g root "$T" "$KEYS/$ACCT"
 [ -f "$DIR/sshd_config" ] || die "$DIR/sshd_config is missing (install-remote.sh not run?)"
 : > "$DIR/enabled"
-ssh-keygen -A >/dev/null 2>&1
+[ -s /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key >/dev/null 2>&1
 /usr/local/libexec/hydra-remote-start
 sleep 1
 if sshd_pid >/dev/null; then

@@ -10,6 +10,8 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 CONF=/etc/hydra/remote/sshd_config
 LOG=/var/log/hydra-remote.log
 mkdir -p /run/hydra
+# The kernel writes its files here (following links): root-only, always
+chown root:root /run/hydra; chmod 755 /run/hydra
 say() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 
 # The trial boot's watcher: once per boot, in the background
@@ -17,6 +19,9 @@ trial_watch() {
     grep -qs '^trial=1' /run/hydra/watchdog || return 0
     [ -e /run/hydra/trial-watch ] && return 0
     : > /run/hydra/trial-watch
+    # Which kernel this trial boot started: the one installed last (hydra-trial promote
+    # promotes only that one)
+    sed -n 's/^sha256=/sha256=/p' /var/lib/hydra-trial/current > /run/hydra/trial-booted 2>/dev/null
     (
         i=0
         while [ $i -lt 1800 ]; do
@@ -57,7 +62,9 @@ start_sshd() {
     mkdir -p /run/sshd
     chmod 755 /run/sshd
     chown root:root /run/sshd
-    ssh-keygen -A >/dev/null 2>&1
+    # Only the host key sshd uses (ed25519: quick; -A would also make an RSA key, slowly,
+    # before the login screen), and only when it is missing
+    [ -s /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key >/dev/null 2>&1
     if ! /usr/sbin/sshd -t -f "$CONF" >> "$LOG" 2>&1; then
         say "sshd: the configuration does not check out: not started"
         return 0
