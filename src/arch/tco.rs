@@ -336,6 +336,10 @@ mod hw {
         if now & CNT_HALT != 0 {
             crate::kprintln!("[watchdog] not armed: the timer stayed halted (TCO1_CNT {:#06x})", now);
             gcs_write(gcs);
+            // and the firmware's TCO SMI back as it was
+            if smi & SMI_TCO_EN != 0 {
+                outl(pm + SMI_EN, inl(pm + SMI_EN) | SMI_TCO_EN);
+            }
             return false;
         }
         ARMED.store(true, Ordering::Release);

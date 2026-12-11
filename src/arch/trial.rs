@@ -314,20 +314,51 @@ mod hw {
         setting(&buf[..n])
     }
 
+    /// `after_pool` finished: from now on a `trial-ok` is this boot's (the old one is gone
+    /// and Linux programs, which make it, start only after it).
+    static AFTER_POOL: AtomicBool = AtomicBool::new(false);
+    /// `/ubuntu/run/hydra` is a root-owned directory nobody else may write (checked by
+    /// `after_pool`): only then does the kernel write files there.
+    static RUN_OK: AtomicBool = AtomicBool::new(false);
+    /// Why the feeder stopped feeding (for the status file), and whether the status file is
+    /// to be written again.
+    static STOPPED: Mutex<Option<Reason>> = Mutex::new(None);
+    static STATUS_DIRTY: AtomicBool = AtomicBool::new(false);
+
+    /// Whether `path` (not followed if a link) is a directory owned by root that neither
+    /// its group nor others may write.
+    fn root_only_dir(path: &str) -> bool {
+        match crate::fs::ZfsClient::resolve(0, path.as_bytes(), false).and_then(crate::fs::ZfsClient::getattr) {
+            Ok(a) => a.mode & 0o170000 == 0o040000 && a.uid == 0 && a.mode & 0o022 == 0,
+            Err(_) => false,
+        }
+    }
+
     /// After the file server is up, before any Linux program: a stale `trial-ok` of an
     /// earlier boot goes, the image path is written, and the pool's setting is read.
     pub fn after_pool() {
-        let _ = crate::fs::ZfsClient::create_dir_all(&alloc::format!("{}/run/hydra", ROOT));
-        // /run is in the pool here (it outlives a restart): this boot's markers start afresh
-        // (trial-ok: the trial came up; trial-watch: hydra-remote-start's watcher runs)
-        let _ = crate::fs::ZfsClient::remove_file(&alloc::format!("{}/run/hydra/trial-ok", ROOT));
-        let _ = crate::fs::ZfsClient::remove_file(&alloc::format!("{}/run/hydra/trial-watch", ROOT));
-        let img = IMAGE.lock().clone();
-        let _ = crate::fs::ZfsClient::write_file_by_path_batch(&alloc::format!("{}/run/hydra/boot-image", ROOT), alloc::format!("{}\n", img).as_bytes());
+        let run = alloc::format!("{}/run/hydra", ROOT);
+        let _ = crate::fs::ZfsClient::create_dir_all(&run);
+        // The files below are written following links: only into a directory that only
+        // root can change (/run and /run/hydra both)
+        let ok = root_only_dir(&alloc::format!("{}/run", ROOT)) && root_only_dir(&run);
+        RUN_OK.store(ok, Ordering::Release);
+        if ok {
+            // /run is in the pool here (it outlives a restart): this boot's markers start
+            // afresh (trial-ok: the trial came up; trial-watch: hydra-remote-start's watcher)
+            let _ = crate::fs::ZfsClient::remove_file(&alloc::format!("{}/trial-ok", run));
+            let _ = crate::fs::ZfsClient::remove_file(&alloc::format!("{}/trial-watch", run));
+            let _ = crate::fs::ZfsClient::remove_file(&alloc::format!("{}/trial-booted", run));
+            let img = IMAGE.lock().clone();
+            let _ = crate::fs::ZfsClient::write_file_by_path_batch(&alloc::format!("{}/boot-image", run), alloc::format!("{}\n", img).as_bytes());
+        } else {
+            crate::kprintln!("[trial] {} is not a root-only directory: no status files written there, and a trial cannot be seen as up", run);
+        }
         let pool = read_setting();
         *POOL_SETTING.lock() = pool;
         apply_setting(pool);
-        write_status(None);
+        write_status();
+        AFTER_POOL.store(true, Ordering::Release);
     }
 
     /// Arms or disarms for the pool's setting (not on trial boots, nor against a boot word).
@@ -347,24 +378,33 @@ mod hw {
     }
 
     /// `/run/hydra/watchdog`.
-    fn write_status(stopped: Option<Reason>) {
+    fn write_status() {
+        if !RUN_OK.load(Ordering::Acquire) {
+            return;
+        }
         let c = config();
+        let stopped = *STOPPED.lock();
         let text = status_text(tco::present(), tco::armed(), tco::timeout_s(), &c, UP.load(Ordering::Relaxed), stopped, tco::last_reset_was_watchdog(), tco::FEEDS.load(Ordering::Relaxed));
         let _ = crate::fs::ZfsClient::write_file_by_path_batch(&alloc::format!("{}/run/hydra/watchdog", ROOT), text.as_bytes());
     }
 
-    /// Whether root made `/run/hydra/trial-ok`.
+    /// Whether root made `/run/hydra/trial-ok` (this boot's: only after [`after_pool`]).
     fn trial_ok() -> bool {
+        if !AFTER_POOL.load(Ordering::Acquire) || !RUN_OK.load(Ordering::Acquire) {
+            return false;
+        }
         let path = alloc::format!("{}/run/hydra/trial-ok", ROOT);
         crate::fs::ZfsClient::resolve(0, path.as_bytes(), false).and_then(crate::fs::ZfsClient::getattr).is_ok_and(|a| a.uid == 0)
     }
 
-    /// The feeder task (see the module's text).
+    /// The feeder task (see the module's text). It never waits for the file server (a
+    /// stalled pool must not cost a healthy machine its reset grace): the file work is
+    /// [`io_task`]'s.
     fn feeder() {
         let c = config();
+        crate::task::spawn("watchdog-io", io_task, crate::task::TaskPriority::Normal);
         let mut stopped: Option<Reason> = None;
         let mut stopped_at = 0u64;
-        let mut last_setting_look = 0u64;
         let tests_due = c.test_panic_s.is_some() || c.test_hang_s.is_some();
         loop {
             crate::task::sleep_ms(FEED_PERIOD_MS);
@@ -381,47 +421,37 @@ mod hw {
                     crate::arch::smp::hang_all();
                 }
             }
-            // The trial's sign of life
-            if c.trial && !UP.load(Ordering::Relaxed) && !c.test_noup && (crate::fs::ZfsClient::root_ino() != 0) && trial_ok() {
-                UP.store(true, Ordering::Relaxed);
-                crate::kprintln!("[trial] the trial boot is up (sshd or the login screen) after {} s", now / 1000);
-                write_status(stopped);
-            }
-            // hydra-watchdog on|off, looked at every 30 s; while armed, the status file's
-            // feed count is brought up to date every 30 s too (a small file in /run)
-            if now.saturating_sub(last_setting_look) >= 30_000 && (crate::fs::ZfsClient::root_ino() != 0) {
-                last_setting_look = now;
-                let mut changed = false;
-                if !c.trial {
-                    let pool = read_setting();
-                    changed = { let mut p = POOL_SETTING.lock(); let ch = *p != pool; *p = pool; ch };
-                    if changed {
-                        apply_setting(pool);
-                    }
-                }
-                if changed || tco::armed() {
-                    write_status(stopped);
-                }
-            }
             let (sweep, bad) = crate::task::supervisor::health();
             match decide(now, sweep, bad, &c, UP.load(Ordering::Relaxed)) {
-                Ok(()) if stopped.is_none() => tco::feed(),
-                Ok(()) => {}
+                Ok(()) => {
+                    // Healthy again after a passing trouble (never after a trial that did
+                    // not come up: that one falls back)
+                    if let Some(r) = stopped.filter(|&r| r != Reason::TrialNotUp) {
+                        stopped = None;
+                        *STOPPED.lock() = None;
+                        STATUS_DIRTY.store(true, Ordering::Release);
+                        crate::kprintln!("[watchdog] healthy again after: {}; fed again", r.text());
+                    }
+                    if stopped.is_none() {
+                        tco::feed();
+                    }
+                }
                 Err(r) => {
                     if stopped.is_none() {
                         stopped = Some(r);
                         stopped_at = now;
+                        *STOPPED.lock() = Some(r);
+                        STATUS_DIRTY.store(true, Ordering::Release);
                         if tco::armed() {
                             crate::kprintln!("[watchdog] no longer fed: {}; the chipset resets the machine within {} s", r.text(), tco::timeout_s());
                         } else {
                             crate::kprintln!("[watchdog] unhealthy: {} (no watchdog armed)", r.text());
                         }
-                        write_status(stopped);
                     }
                     // A trial that did not come up on a machine without an armed watchdog
                     // (or where it did not reset in time): an orderly restart, to the
-                    // good kernel of BootOrder
-                    if c.trial && r == Reason::TrialNotUp && (!tco::armed() || now.saturating_sub(stopped_at) > (tco::timeout_s() + 60) * 1000) {
+                    // good kernel of BootOrder (the watchdog stays armed through it)
+                    if c.trial && stopped == Some(Reason::TrialNotUp) && (!tco::armed() || now.saturating_sub(stopped_at) > (tco::timeout_s() + 60) * 1000) {
                         crate::kprintln!("[trial] restarting to the good kernel");
                         crate::arch::power::reboot();
                     }
@@ -430,12 +460,55 @@ mod hw {
         }
     }
 
-    /// Before an orderly power-off or restart: the watchdog stops.
-    pub fn before_reset() {
-        tco::disarm();
+    /// The feeder's file work: the trial's sign of life, `hydra-watchdog on|off` (every
+    /// 30 s), the status file (on changes, and every 30 s while armed).
+    fn io_task() {
+        let c = config();
+        let mut last_look = 0u64;
+        loop {
+            crate::task::sleep_ms(FEED_PERIOD_MS);
+            if !AFTER_POOL.load(Ordering::Acquire) {
+                continue;
+            }
+            let now = crate::arch::pit::uptime_ms();
+            if c.trial && !UP.load(Ordering::Relaxed) && !c.test_noup && trial_ok() {
+                UP.store(true, Ordering::Relaxed);
+                crate::kprintln!("[trial] the trial boot is up (sshd or the login screen) after {} s", now / 1000);
+                STATUS_DIRTY.store(true, Ordering::Release);
+            }
+            if now.saturating_sub(last_look) >= 30_000 {
+                last_look = now;
+                if !c.trial {
+                    let pool = read_setting();
+                    let changed = { let mut p = POOL_SETTING.lock(); let ch = *p != pool; *p = pool; ch };
+                    if changed {
+                        apply_setting(pool);
+                        STATUS_DIRTY.store(true, Ordering::Release);
+                    }
+                }
+                if tco::armed() {
+                    STATUS_DIRTY.store(true, Ordering::Release);
+                }
+            }
+            if STATUS_DIRTY.swap(false, Ordering::AcqRel) {
+                write_status();
+            }
+        }
+    }
+
+    /// Before an orderly power-off (`power_off`) or restart. A power-off stops the watchdog;
+    /// a restart keeps it armed, reloaded once: if the restart itself hangs (the pool's
+    /// commit, a reset method that does nothing) the chipset still resets the machine, and
+    /// the next start (the firmware, then Hydra's own `probe`) halts or re-arms it.
+    pub fn before_reset(power_off: bool) {
+        if power_off {
+            tco::disarm();
+        } else {
+            tco::feed();
+        }
     }
 }
 
 /// Host builds (unit tests): nothing to stop.
 #[cfg(not(target_os = "uefi"))]
-pub fn before_reset() {}
+pub fn before_reset(_power_off: bool) {}
