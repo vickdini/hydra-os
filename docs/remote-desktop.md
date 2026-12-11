@@ -8,9 +8,9 @@ or mouse of its own.
 
 ```
  Windows PC                      Hydra computer (one user's KDE session)
- mstsc ── TLS ──> :3389  hydra-rdp-gate ──> 127.0.0.1:3390  krdpserver ──portal──> KWin
+ mstsc ── TLS ──> :3389  hydra-rdp-gate ──> 127.0.0.1:RANDOM krdpserver ──portal──> KWin
                          (private addresses   (KRdp 6.6, TLS,       │  screencast (PipeWire,
-                          only, rate limit)    user's password)     │  OpenGL compositing)
+                          only, limits)        user's password)     │  OpenGL compositing)
                                                                     └─ input (libei / EIS)
 ```
 
@@ -19,22 +19,30 @@ or mouse of its own.
   answered by xdg-desktop-portal-kde), which gives a PipeWire stream of the screen and an input
   channel (libei/EIS). It encodes H.264 (AVC420, x264 in software) and sends it over RDP's
   graphics pipeline. The clipboard (text) is shared both ways.
-* **Hydra's KRdp package** (`krdp 6.6.4-0ubuntu1hydra2`, built by `tools/rdp/krdp/`): Ubuntu's
+* **Hydra's KRdp package** (`krdp 6.6.4-0ubuntu1hydra3`, built by `tools/rdp/krdp/`): Ubuntu's
   6.6.4 sends keys and mouse through the portal's `Notify*` D-Bus calls, and xdg-desktop-portal
   handles each call in a thread of its own, so under load keys arrived out of order
   ("RDP-INPUT-OK" became "rDP_INP-uOTK"). KRdp 6.8 moved to libei for this reason; Hydra's
   package backports that to 6.6.4 and libei 1.5 (falling back to the portal calls if EIS is
   not offered), plus 6.8's removal of a `DOMAIN\` prefix from the user name that Windows may
   send. `install-rdp.sh` installs it and holds it (`apt-mark hold krdp`), so an Ubuntu update
-  does not bring the old one back; drop the hold once Ubuntu ships KRdp 6.8 or later.
-* **KRdp listens only on 127.0.0.1.** In front of it `hydra-rdp-gate` (a small Python relay)
-  listens on port 3389 and lets through only connections from private addresses:
-  10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 (link-local), loopback, and the
-  IPv6 equivalents fc00::/7 and fe80::/10. Anything else is closed at once and logged. It also
-  allows at most 20 new connections a minute per address (password guessing).
+  does not bring the old one back; drop the hold once Ubuntu ships KRdp 6.8 or later. **The
+  hold also keeps Ubuntu's security updates of krdp away**: whoever maintains the computer
+  should watch for krdp security notices and rebuild the package (`tools/rdp/krdp/`) on top
+  of a fixed Ubuntu version.
+* **KRdp listens only on 127.0.0.1**, on a port picked at random each time it starts (another
+  user of the same computer cannot take it in advance; if someone holds it anyway, KRdp
+  cannot listen, ends, and the next start picks another). In front of it `hydra-rdp-gate` (a
+  small Python relay) listens on port 3389 and lets through only connections from private
+  addresses: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 (link-local),
+  loopback, and the IPv6 equivalents fc00::/7 and fe80::/10. Anything else is closed at once
+  and logged. Per address (an IPv6 address counts by its /64 network) it allows at most 20
+  new connections a minute and 4 at the same time; a client that sends nothing within 45 s
+  is dropped before KRdp sees it, and TCP keepalive notices clients that vanished.
 * **Login:** the RDP user name and password are the desktop user's own (KRdp's "system user"
-  mode, checked with PAM). Only the user who owns the shared desktop can log in, and there
-  is no guest access.
+  mode, checked with PAM). Only the user who owns the shared desktop can log in: KRdp
+  compares the user name with the desktop's owner before it asks PAM, so another account's
+  correct password is refused (tested). There is no guest access.
 * **TLS:** always on. `hydra-rdp on` makes a self-signed certificate (RSA 3072, 10 years) for
   this computer, kept in `~USER/.local/share/hydra-rdp/` (key readable by the user only). KRdp
   does not do NLA (CredSSP); TLS carries the login.
@@ -83,8 +91,8 @@ through systemd, which Hydra does not have, and could make it listen on all addr
 
 ```
 # once, as root in an Ubuntu 26.04 root with deb-src lines (installs krdp's build deps):
-bash tools/rdp/krdp/build-krdp.sh WORK_DIR OUT_DIR   # -> krdp_6.6.4-0ubuntu1hydra2_amd64.deb
-KRDP_DEB=OUT_DIR/krdp_6.6.4-0ubuntu1hydra2_amd64.deb bash tools/rdp/make-payload.sh [PAYLOAD_DIR]
+bash tools/rdp/krdp/build-krdp.sh WORK_DIR OUT_DIR   # -> krdp_6.6.4-0ubuntu1hydra3_amd64.deb
+KRDP_DEB=OUT_DIR/krdp_6.6.4-0ubuntu1hydra3_amd64.deb bash tools/rdp/make-payload.sh [PAYLOAD_DIR]
                                          # -> hydra-rdp-files.tar.gz + .sha256 (default scratch/)
 ```
 
@@ -149,7 +157,8 @@ sudo hydra-rdp off
 ```
 
 Port 3389 closes at once, the server stops, a connected client is dropped and KRdp's advance
-permission is taken back. At the next login the desktop draws as before. `hydra-rdp status` shows whether it is on and whether anything listens.
+permission is taken back. Autologin, if it was on, goes too (with the screen locker settings
+as they were before). At the next login the desktop draws as before. `hydra-rdp status` shows whether it is on and whether anything listens.
 To remove it completely, also `sudo apt-mark unhold krdp; sudo apt remove krdp` and delete `/usr/local/sbin/hydra-rdp`,
 `/usr/local/libexec/hydra-rdp-*`, `/etc/xdg/autostart/hydra-rdp.desktop`,
 `/etc/xdg/plasma-workspace/env/hydra-rdp.sh`,
@@ -161,7 +170,10 @@ To remove it completely, also `sudo apt-mark unhold krdp; sudo apt remove krdp` 
 With no one at the computer, no one logs in at the SDDM screen, so there is no desktop to
 share. `sudo hydra-rdp autologin on` makes SDDM log the RDP user in at boot and lock the
 screen at once (`kscreenlockerrc` LockOnStart): whoever connects, or sits at the screen,
-needs the password to unlock. `sudo hydra-rdp autologin off` undoes it.
+needs the password to unlock. `sudo hydra-rdp autologin off` undoes it: the SDDM setting goes
+and the screen locker's LockOnStart and Autolock are put back as they were (saved in
+`/etc/hydra/rdp/autologin-saved`). `autologin on` refuses an account without a password;
+`hydra-rdp off`, and `hydra-rdp on` for another user, turn autologin off as well.
 
 This changes how the computer starts, so it is not turned on by the installer, and it is for
 the owner to decide. While the desktop is locked, the remote user sees the lock screen and
@@ -177,9 +189,17 @@ the computer (or restart it and log in) before connecting.
 | Password | PAM login of the desktop's own user; accounts without a password are refused by `hydra-rdp on` |
 | No guest | one account, the desktop owner; KRdp's extra users list is cleared |
 | TLS | always; per-computer certificate; fingerprint shown by `hydra-rdp status` |
-| Password guessing | 20 new connections a minute per address; PAM's own delay |
+| Password guessing | 20 new connections a minute and 4 open at once per address (IPv6 per /64); silent clients dropped after 45 s; PAM's own delay |
 | Remote control without asking | only KRdp's app ID is allowed in advance, only while RDP is on |
 | Turning it off | `sudo hydra-rdp off` |
+
+**Do not forward port 3389 (or the port you chose) on your router to the Hydra computer.**
+The gate refuses public addresses, but a router that forwards with address translation can
+make outside connections look as if they came from inside (from the router's own private
+address). To reach the desktop from outside your home, use a VPN into your network instead.
+
+Other users of the same Hydra computer can reach KRdp's inner port on 127.0.0.1 without the
+gate's limits; they still need the owner's password, and TLS applies.
 
 Not covered: someone on the same private network who knows the password can connect, and
 the self-signed certificate must be checked by hand the first time. Remote desktop also
@@ -200,7 +220,8 @@ cores, or a working GPU driver for KWin, does better.
 
 ## Testing (developers)
 
-`python tools/rdp/test/test_gate.py` (address rules, rate limit, relay);
+`python tools/rdp/test/test_gate.py` (address rules, address keys, rate and connection
+limits, first-bytes timeout, keepalive, relay);
 `tools/rdp/krdp/build-krdp.sh` runs `test_eiconnection.cpp` (coordinate mapping). In QEMU: the
 guest's port 3389 forwarded to the host, FreeRDP 3 built with H.264 (Ubuntu's `xfreerdp3` has
 no H.264 and KRdp needs it): `xfreerdp /v:HOST:PORT /u:USER /p:PASS /sec:tls /gfx:AVC420`.

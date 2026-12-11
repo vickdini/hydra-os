@@ -12,7 +12,7 @@ import shutil
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "6.6.4-0ubuntu1hydra2"
+VERSION = "6.6.4-0ubuntu1hydra3"
 
 
 def edit(path, pairs):
@@ -51,6 +51,9 @@ def main():
          "    // Hydra: input through libei when the portal offers it (events stay in order)\n"
          "    QString mappingId;\n"
          "    std::unique_ptr<EiConnection> eiConnection;\n"
+         "    // (while ConnectToEIS is pending, input waits: a key pressed through the portal and\n"
+         "    // released through libei would stay down)\n"
+         "    bool eisPending = false;\n"
          "};"),
         # Keys still down are released through libei; the portal calls only without it
         ("    // Make sure to clear any modifier keys that were pressed when the session closed, otherwise\n",
@@ -64,6 +67,9 @@ def main():
          "        }\n"),
         ("        return;\n    }\n\n    switch (event->type()) {\n",
          "        return;\n    }\n\n"
+         "    if (d->eisPending) {\n"
+         "        return;\n"
+         "    }\n"
          "    if (d->eiConnection && d->eiConnection->sendEvent(event, size(), QSizeF(logicalSize()), d->mappingId)) {\n"
          "        return;\n"
          "    }\n\n"
@@ -74,9 +80,11 @@ def main():
         ("            setStarted(true);\n        } else {\n            qCWarning(KRDP) << \"Could not open pipewire remote\";\n",
          "            setStarted(true);\n\n"
          "            // Hydra: input through libei; without it, the portal's Notify calls as before\n"
+         "            d->eisPending = true;\n"
          "            auto eisWatcher = new QDBusPendingCallWatcher(d->remoteInterface->ConnectToEIS(d->sessionPath, QVariantMap{}), this);\n"
          "            connect(eisWatcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *eisWatcher) {\n"
          "                eisWatcher->deleteLater();\n"
+         "                d->eisPending = false;\n"
          "                const QDBusPendingReply<QDBusUnixFileDescriptor> eisReply = *eisWatcher;\n"
          "                if (eisReply.isError()) {\n"
          "                    qCWarning(KRDP) << \"No libei input, using the portal's calls:\" << eisReply.error().message();\n"
@@ -87,7 +95,8 @@ def main():
          "                    qCWarning(KRDP) << \"No libei input, using the portal's calls\";\n"
          "                    return;\n"
          "                }\n"
-         "                connect(connection.get(), &EiConnection::error, this, &PortalSession::error);\n"
+         "                // (queued: whoever handles the error may delete this session)\n"
+         "                connect(connection.get(), &EiConnection::error, this, &PortalSession::error, Qt::QueuedConnection);\n"
          "                d->eiConnection = std::move(connection);\n"
          "            });\n"
          "        } else {\n            qCWarning(KRDP) << \"Could not open pipewire remote\";\n"),
@@ -96,6 +105,31 @@ def main():
     edit(os.path.join(src, "src", "RdpConnection.cpp"), [
         ("    const QString username = QString::fromLatin1(freerdp_settings_get_string(settings, FreeRDP_Username));\n",
          "    const QString username = QString::fromLatin1(freerdp_settings_get_string(settings, FreeRDP_Username)).section(QLatin1Char('\\\\'), -1);\n"),
+    ])
+    # Only the owner of the desktop may log in with a password (KRdp's own check, which must be
+    # there), PAM is told the user name at the start and must still name the same user at the
+    # end, and its handle is freed (KRdp 6.6 never calls pam_end)
+    edit(os.path.join(src, "src", "RdpConnection.cpp"), [
+        ("#include <security/pam_appl.h>\n", "#include <security/pam_appl.h>\n\n#include <QScopeGuard>\n"),
+        ("    pam_status = pam_start(\"login\", 0, &info.pamc, &info.handle);\n",
+         "    pam_status = pam_start(\"login\", info.appdata.user.constData(), &info.pamc, &info.handle);\n"),
+        ("        qWarning() << \"pam_start failure:\" << pam_strerror(info.handle, pam_status);\n        return -1;\n    }\n",
+         "        qWarning() << \"pam_start failure:\" << pam_strerror(info.handle, pam_status);\n        return -1;\n    }\n"
+         "    auto pamEnd = qScopeGuard([&info, &pam_status] {\n"
+         "        pam_end(info.handle, pam_status);\n"
+         "    });\n"),
+        ("    return 1;\n}\n\n/**\n * FreeRDP callback for the capabilities event.",
+         "    const void *pamUser = nullptr;\n"
+         "    if (pam_get_item(info.handle, PAM_USER, &pamUser) != PAM_SUCCESS || !pamUser\n"
+         "        || QByteArray(static_cast<const char *>(pamUser)) != info.appdata.user) {\n"
+         "        qWarning() << \"PAM authenticated another user than\" << user;\n"
+         "        pam_status = PAM_AUTH_ERR;\n"
+         "        return -1;\n"
+         "    }\n\n"
+         "    return 1;\n}\n\n/**\n * FreeRDP callback for the capabilities event."),
+        ("        if (username == KUser().loginName() && pamAuthenticate(username, password) >= 0) {\n",
+         "        // (Hydra: the owner of this desktop only; another account's password does not do)\n"
+         "        if (!username.isEmpty() && username == KUser().loginName() && pamAuthenticate(username, password) >= 0) {\n"),
     ])
     edit(os.path.join(src, "debian", "control"), [
         ("Build-Depends: ", "Build-Depends: libei-dev (>= 1.5),\n               "),
@@ -106,7 +140,9 @@ def main():
              "  * Hydra OS: input through libei (backport of upstream 28d5ddb3 \"Port to libei\n"
              "    for input\" to 6.6 and libei 1.5): xdg-desktop-portal reorders the\n"
              "    NotifyKeyboardKeycode calls under load (keys typed out of order).\n"
-             "  * Strip a DOMAIN\\ or .\\ prefix from the user name (upstream d6b12bf5).\n\n"
+             "  * Strip a DOMAIN\\ or .\\ prefix from the user name (upstream d6b12bf5).\n"
+             "  * PAM: the user name given to pam_start and checked again after\n"
+             "    authentication; pam_end.\n\n"
              " -- Hydra OS <hydra@localhost>  Fri, 11 Dec 2026 20:00:00 +0100\n\n")
     with open(os.path.join(src, "debian", "changelog"), "w", encoding="utf-8") as f:
         f.write(entry + old)

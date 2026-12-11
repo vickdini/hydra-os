@@ -62,6 +62,7 @@ private:
     EiDevice *findDevice(int capability) const;
     EiDevice *findDeviceForMapping(const QString &mappingId, QRectF *region) const;
     void releasePressedKeys();
+    void forgetPressed(struct ei_device *device);
 
     std::unique_ptr<QSocketNotifier> m_eisNotifier;
     struct ei *m_ei = nullptr;
@@ -69,6 +70,7 @@ private:
     std::set<int> m_pressedKeys;
     std::set<int> m_pressedButtons;
     uint32_t m_sequence = 0;
+    bool m_disconnected = false;
 };
 
 }

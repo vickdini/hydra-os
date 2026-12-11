@@ -14,6 +14,7 @@
 
 #include <libei.h>
 #include <linux/input.h>
+#include <unistd.h>
 
 #include "krdp_logging.h"
 
@@ -81,12 +82,16 @@ EiConnection::EiConnection(int fd, QObject *parent)
     m_ei = ei_new_sender(this);
     if (!m_ei) {
         qCWarning(KRDP) << "Could not create libei sender context";
+        ::close(fd);
         return;
     }
 
     ei_configure_name(m_ei, "krdp");
     if (const auto rc = ei_setup_backend_fd(m_ei, fd); rc != 0) {
+        // (libei 1.5 closes the fd only once it was added to its event loop; this failure is
+        // the adding itself, so the fd is still ours)
         qCWarning(KRDP) << "Could not set up libei backend:" << rc;
+        ::close(fd);
         m_ei = ei_unref(m_ei);
         return;
     }
@@ -102,8 +107,11 @@ EiConnection::~EiConnection()
         return;
     }
 
-    // Keys and buttons still down when the client goes would stay down in the desktop
+    // Keys and buttons still down when the client goes would stay down in the desktop. (libei
+    // writes each frame to the socket at once; only when the socket is full does it queue, and
+    // the dispatch below gives a queued rest one more chance before the disconnect.)
     releasePressedKeys();
+    ei_dispatch(m_ei);
 
     m_devices.clear();
     ei_disconnect(m_ei);
@@ -115,7 +123,7 @@ EiConnection::~EiConnection()
 
 bool EiConnection::isValid() const
 {
-    return m_ei;
+    return m_ei && !m_disconnected;
 }
 
 EiDevice *EiConnection::findDevice(int capability) const
@@ -158,6 +166,9 @@ bool EiConnection::sendEvent(const std::shared_ptr<QEvent> &event, const QSize &
     if (!m_ei) {
         return false;
     }
+    if (m_disconnected) {
+        return true; // (the session ends: nothing goes anywhere else either)
+    }
 
     switch (event->type()) {
     case QEvent::MouseButtonPress:
@@ -185,7 +196,9 @@ bool EiConnection::sendEvent(const std::shared_ptr<QEvent> &event, const QSize &
         }
         const bool press = me->type() == QEvent::MouseButtonPress;
         if (press) {
-            m_pressedButtons.insert(button);
+            if (!m_pressedButtons.insert(button).second) {
+                return true; // (already down)
+            }
         } else if (!m_pressedButtons.erase(button)) {
             return true; // (a release without its press: the compositor would complain)
         }
@@ -243,7 +256,11 @@ bool EiConnection::sendEvent(const std::shared_ptr<QEvent> &event, const QSize &
         }
         const bool press = event->type() == QEvent::KeyPress;
         if (press) {
-            m_pressedKeys.insert(keycode);
+            // The client's autorepeat sends more presses of a key held down: the desktop
+            // repeats a held key itself, so one press is enough
+            if (!m_pressedKeys.insert(keycode).second) {
+                return true;
+            }
         } else if (!m_pressedKeys.erase(keycode)) {
             return true;
         }
@@ -284,6 +301,16 @@ void EiConnection::releasePressedKeys()
     }
 }
 
+void EiConnection::forgetPressed(struct ei_device *device)
+{
+    if (ei_device_has_capability(device, EI_DEVICE_CAP_KEYBOARD)) {
+        m_pressedKeys.clear();
+    }
+    if (ei_device_has_capability(device, EI_DEVICE_CAP_BUTTON)) {
+        m_pressedButtons.clear();
+    }
+}
+
 void EiConnection::processEisEvents()
 {
     while (auto event = ei_get_event(m_ei)) {
@@ -299,7 +326,15 @@ void EiConnection::processEisEvents()
             break;
         case EI_EVENT_DISCONNECT:
             qCWarning(KRDP) << "Portal EIS connection disconnected";
-            Q_EMIT error();
+            // Not emitted here: a receiver that deletes this object would pull it away under
+            // this loop. The notifier stops; the signal comes from the event loop.
+            if (!m_disconnected) {
+                m_disconnected = true;
+                if (m_eisNotifier) {
+                    m_eisNotifier->setEnabled(false);
+                }
+                QMetaObject::invokeMethod(this, &EiConnection::error, Qt::QueuedConnection);
+            }
             break;
         case EI_EVENT_SEAT_ADDED:
             ei_seat_bind_capabilities(ei_event_get_seat(event),
@@ -314,6 +349,7 @@ void EiConnection::processEisEvents()
             qCDebug(KRDP) << "libei device" << ei_device_get_name(device) << "regions" << m_devices.back()->regions().size();
             break;
         case EI_EVENT_DEVICE_REMOVED:
+            forgetPressed(device);
             std::erase_if(m_devices, [device](const auto &d) {
                 return d->device() == device;
             });
@@ -327,6 +363,9 @@ void EiConnection::processEisEvents()
             }
             break;
         case EI_EVENT_DEVICE_PAUSED:
+            // The compositor releases what was held on a paused device; a later release from
+            // the client must not go out again unpaired
+            forgetPressed(device);
             for (const auto &d : m_devices) {
                 if (d->device() == device) {
                     d->emulating = false;
@@ -341,7 +380,7 @@ void EiConnection::processEisEvents()
 
 void EiConnection::onEisReadyRead()
 {
-    if (!m_ei) {
+    if (!m_ei || m_disconnected) {
         return;
     }
 
