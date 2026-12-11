@@ -172,6 +172,12 @@ while True:
     echo $! > /run/hydra/syslog.pid
 fi
 
+# wave16 GR: remote access (the SSH server when add-lab-key enabled it; on a trial boot, the
+# sign of life the kernel waits for). Nothing happens when it is not installed or enabled.
+if [ "$(id -u)" = 0 ] && [ -x /usr/local/libexec/hydra-remote-start ]; then
+    /usr/local/libexec/hydra-remote-start </dev/null >/dev/null 2>&1
+fi
+
 if [ "$dm" = 1 ]; then
     # The live session's user and desktop, when Hydra runs from its USB stick (nothing
     # happens otherwise)

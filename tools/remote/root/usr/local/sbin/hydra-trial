@@ -1,0 +1,279 @@
+#!/bin/bash
+# hydra-trial: boot a test kernel once, back to the good one by itself (wave 16, group 16-R).
+#
+#   hydra-trial install [--log-to HOST:PORT] [--wait S] [--watchdog-time S]
+#                       [--test hang=S|panic=S|noup] KERNEL.efi
+#   hydra-trial reboot      restart now: the next start runs the trial kernel, once
+#   hydra-trial status      the running kernel, the watchdog, the last trial and its log
+#   hydra-trial promote     the running trial kernel becomes the good one (never automatic)
+#   hydra-trial cancel      no trial at the next start (BootNext and the entry go)
+#   hydra-trial log [N]     the last trial boot's log file from the EFI partition (N lines)
+#
+# How: the kernel goes to \EFI\hydra\trial.efi on the EFI partition; a boot entry
+# "Hydra trial" (not in BootOrder) starts it with the boot words "trial trialwait=S ..."; the
+# firmware's BootNext points at it. The firmware clears BootNext when it uses it, so any
+# later restart (the watchdog's, a panic's, the power button) starts BootOrder's good kernel.
+# The kernel arms the chipset watchdog on a trial boot and stops feeding it when the trial
+# hangs or does not reach sshd or the login screen within --wait seconds (default 600).
+# See docs/remote-access.md. Root only.
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export MTOOLS_SKIP_CHECK=1 LC_ALL=C
+STATE=/var/lib/hydra-trial
+LOGF=$STATE/history
+TRIAL_PATH='\EFI\hydra\trial.efi'
+PREV_PATH='\EFI\hydra\previous.efi'
+ESP_TYPE=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+die() { echo "hydra-trial: $*" >&2; exit 1; }
+note() { mkdir -p "$STATE"; echo "$(date -u '+%F %T') $*" >> "$LOGF"; }
+[ "$(id -u)" = 0 ] || die "root only (sudo hydra-trial ...)"
+for c in efibootmgr mcopy mdir sfdisk python3; do command -v $c >/dev/null || die "$c is missing (install-remote.sh)"; done
+
+# The EFI partition Hydra started from: the disk holding the pool (/run/hydra/boot-disk), its
+# partition of the EFI type. Prints "DISK PARTNUM START_BYTES"
+find_esp() {
+    local disk
+    disk=$(cat /run/hydra/boot-disk 2>/dev/null)
+    [ -n "$disk" ] || die "the boot disk is unknown (/run/hydra/boot-disk): Hydra was not started from a disk"
+    [ -b "/dev/$disk" ] || die "no /dev/$disk"
+    sfdisk -J "/dev/$disk" 2>/dev/null | python3 -c '
+import json, sys
+t = json.load(sys.stdin)["partitiontable"]
+sec = t.get("sectorsize", 512)
+for p in t.get("partitions", []):
+    if p.get("type", "").lower() == sys.argv[1]:
+        node = p["node"]
+        num = node[len(node.rstrip("0123456789")):]
+        print(sys.argv[2], num, p["start"] * sec)
+        break
+' "$ESP_TYPE" "/dev/$disk"
+}
+ESP_DISK=; ESP_NUM=; ESP_START=; IMG=
+esp() {
+    [ -n "$IMG" ] && return 0
+    local r
+    r=$(find_esp)
+    [ -n "$r" ] || die "no EFI partition on the boot disk"
+    read -r ESP_DISK ESP_NUM ESP_START <<< "$r"
+    IMG="$ESP_DISK@@$ESP_START"
+    mdir -b -i "$IMG" ::/EFI/hydra/hydra.efi >/dev/null 2>&1 || die "the EFI partition ($ESP_DISK partition $ESP_NUM) has no \\EFI\\hydra\\hydra.efi: not an installed Hydra"
+}
+esp_get() { mcopy -n -i "$IMG" "$1" "$2" 2>/dev/null; }
+esp_put() { mcopy -o -i "$IMG" "$1" "$2"; }
+free_bytes() { local b; b=$(mdir -i "$IMG" ::/ 2>/dev/null | sed -n 's/^[[:space:]]*\([0-9][0-9 ]*\) bytes free.*/\1/p' | tr -d ' '); [ -n "$b" ] && echo $((10#$b)); }
+
+# Boot entries: "NNNN" of the entry labelled $1 (exactly)
+entry_of() { efibootmgr 2>/dev/null | sed -n "s/^Boot\([0-9A-Fa-f]\{4\}\)\*\{0,1\} $1\(\t.*\| .*\|\)$/\1/p" | head -1; }
+boot_next() { efibootmgr 2>/dev/null | sed -n 's/^BootNext: //p'; }
+boot_current() { efibootmgr 2>/dev/null | sed -n 's/^BootCurrent: //p'; }
+running_image() { cat /run/hydra/boot-image 2>/dev/null; }
+is_trial_boot() { grep -qs '^trial=1' /run/hydra/watchdog; }
+make_entry() { # LABEL PATH [WORDS]: a fresh entry not in BootOrder; prints its number
+    local old
+    while old=$(entry_of "$1"); [ -n "$old" ]; do efibootmgr -q -b "$old" -B >/dev/null || die "could not remove the old entry $old"; done
+    if [ -n "${3:-}" ]; then
+        efibootmgr -q -C -d "$ESP_DISK" -p "$ESP_NUM" -L "$1" -l "$2" -u "$3" >/dev/null || die "efibootmgr could not create the entry \"$1\""
+    else
+        efibootmgr -q -C -d "$ESP_DISK" -p "$ESP_NUM" -L "$1" -l "$2" >/dev/null || die "efibootmgr could not create the entry \"$1\""
+    fi
+    entry_of "$1"
+}
+
+cmd_install() {
+    local logto="" wait=600 wdtime=60 tests="" k=""
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --log-to) logto=${2:-}; shift 2 ;;
+            --wait) wait=${2:-}; shift 2 ;;
+            --watchdog-time) wdtime=${2:-}; shift 2 ;;
+            --test) case ${2:-} in hang=[0-9]*|panic=[0-9]*) tests="$tests test${2}";; noup) tests="$tests testnoup";; *) die "--test hang=S, panic=S or noup";; esac; shift 2 ;;
+            -*) die "unknown option $1" ;;
+            *) k=$1; shift ;;
+        esac
+    done
+    [ -n "$k" ] || die "usage: hydra-trial install [--log-to HOST:PORT] [--wait S] KERNEL.efi"
+    [ -f "$k" ] || die "no file $k"
+    [[ $wait =~ ^[0-9]+$ ]] && [ "$wait" -ge 60 ] && [ "$wait" -le 86400 ] || die "--wait: seconds, 60 to 86400"
+    [[ $wdtime =~ ^[0-9]+$ ]] && [ "$wdtime" -ge 10 ] && [ "$wdtime" -le 1200 ] || die "--watchdog-time: seconds, 10 to 1200"
+    if [ -n "$logto" ]; then
+        [[ $logto =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3}):([0-9]{1,5})$ ]] || die "--log-to: an IPv4 address and a port, A.B.C.D:PORT"
+        for i in 1 2 3 4; do [ "${BASH_REMATCH[$i]}" -le 255 ] || die "--log-to: bad address"; done
+        [ "${BASH_REMATCH[5]}" -ge 1 ] && [ "${BASH_REMATCH[5]}" -le 65535 ] || die "--log-to: bad port"
+    fi
+    # A PE image (MZ, then PE\0\0 where e_lfanew points) for x86-64 (machine 0x8664)
+    python3 - "$k" <<'PY' || die "$k is not an x86-64 EFI program"
+import struct, sys
+b = open(sys.argv[1], "rb").read(4096)
+assert b[:2] == b"MZ"
+o = struct.unpack_from("<I", b, 0x3C)[0]
+assert b[o:o + 4] == b"PE\0\0" and struct.unpack_from("<H", b, o + 4)[0] == 0x8664
+PY
+    esp
+    local size free old=0 t
+    size=$(stat -c %s "$k")
+    free=$(free_bytes)
+    t=$(mktemp -d)
+    # (the old trial.efi's room counts as free)
+    esp_get ::/EFI/hydra/trial.efi "$t/old" && old=$(stat -c %s "$t/old")
+    if [ -n "$free" ] && [ $((free + old)) -lt $((size + 1048576)) ]; then rm -rf "$t"; die "the EFI partition has $((free / 1048576)) MiB free: not enough for $((size / 1048576)) MiB"; fi
+    esp_put "$k" ::/EFI/hydra/trial.efi || { rm -rf "$t"; die "could not write \\EFI\\hydra\\trial.efi"; }
+    if ! { esp_get ::/EFI/hydra/trial.efi "$t/back" && cmp -s "$k" "$t/back"; }; then rm -rf "$t"; die "\\EFI\\hydra\\trial.efi reads back different"; fi
+    rm -rf "$t"
+    local words="trial trialwait=$wait watchdogtime=$wdtime${logto:+ logto=$logto}$tests"
+    local n
+    n=$(make_entry "Hydra trial" "$TRIAL_PATH" "$words")
+    [ -n "$n" ] || die "the entry \"Hydra trial\" was not found after creating it"
+    efibootmgr -q -n "$n" >/dev/null || die "could not set BootNext"
+    [ "$(boot_next)" = "$n" ] || die "BootNext did not stick"
+    local sum
+    sum=$(sha256sum "$k" | cut -c1-16)
+    mkdir -p "$STATE"
+    printf 'entry=%s\nsha=%s\nwords=%s\ninstalled=%s\n' "$n" "$sum" "$words" "$(date -u '+%F %T')" > "$STATE/current"
+    note "install $sum entry Boot$n words: $words"
+    echo "hydra-trial: $k -> $TRIAL_PATH ($size bytes, sha256 $sum...)"
+    echo "hydra-trial: entry Boot$n \"Hydra trial\" ($words), BootNext=$n (once; BootOrder unchanged: $(efibootmgr | sed -n 's/^BootOrder: //p'))"
+    echo "hydra-trial: now: hydra-trial reboot"
+    echo "HYDRA-TRIAL INSTALLED"
+}
+
+cmd_reboot() {
+    esp
+    local n
+    n=$(entry_of "Hydra trial")
+    [ -n "$n" ] || die "no trial installed (hydra-trial install KERNEL.efi)"
+    if [ "$(boot_next)" != "$n" ]; then
+        { efibootmgr -q -n "$n" >/dev/null && [ "$(boot_next)" = "$n" ]; } || die "could not set BootNext to the trial entry $n"
+        echo "hydra-trial: BootNext set again to Boot$n"
+    fi
+    echo "hydra-trial: the pool: Hydra's pool has no snapshot rollback a Linux program can use;"
+    echo "  the trial kernel boots this same pool. If it damages files, restore them from a backup,"
+    echo "  or check the pool from the Hydra shell of the good kernel (Ctrl+Alt+F1: zfs verify,"
+    echo "  zfs fsck /) - see docs/remote-access.md, \"What a bad trial kernel can still break\"."
+    note "reboot into the trial (Boot$n)"
+    sync
+    echo "hydra-trial: restarting now into the trial kernel (once)"
+    echo "HYDRA-TRIAL REBOOTING"
+    sleep 1
+    reboot -f 2>/dev/null
+}
+
+# The boot log files on the EFI partition: "START FILE" lines, newest first
+log_files() {
+    local t f s
+    t=$(mktemp -d)
+    for f in $(mdir -b -i "$IMG" ::/logs 2>/dev/null | grep -i 'boot[0-9]*\.txt$'); do
+        f=${f##*/}
+        mcopy -n -i "$IMG" "::/logs/$f" "$t/x" 2>/dev/null || continue
+        s=$(head -c 64 "$t/x" | sed -n 's/^Hydra start \([0-9]*\).*/\1/p')
+        [ -n "$s" ] && echo "$s $f"
+    done | sort -rn
+    rm -rf "$t"
+}
+# The newest trial boot's log file (by its "[trial] trial boot" line): prints FILE, saves it in $1
+last_trial_log() {
+    local s f
+    while read -r s f; do
+        mcopy -n -i "$IMG" "::/logs/$f" "$1" 2>/dev/null || continue
+        if grep -aq '\[trial\] trial boot' "$1"; then echo "$f"; return 0; fi
+    done < <(log_files | head -8)
+    return 1
+}
+
+cmd_status() {
+    local img n cur
+    img=$(running_image)
+    cur=$(boot_current)
+    echo "running kernel: ${img:-unknown} (BootCurrent ${cur:-?})$(is_trial_boot && echo ', a TRIAL boot')"
+    echo "kernel version: $(uname -v 2>/dev/null)"
+    if [ -f /run/hydra/watchdog ]; then
+        local found armed
+        found=$(sed -n 's/^found=//p' /run/hydra/watchdog)
+        armed=$(sed -n 's/^armed=//p' /run/hydra/watchdog)
+        echo "watchdog: $([ "$found" = 1 ] && echo found || echo none), $([ "$armed" = 1 ] && echo "armed ($(sed -n 's/^timeout=//p' /run/hydra/watchdog) s)" || echo off), feeding: $(sed -n 's/^feeding=//p' /run/hydra/watchdog), last reset: $(sed -n 's/^last_reset=//p' /run/hydra/watchdog)"
+        is_trial_boot && echo "trial: up=$(sed -n 's/^up=//p' /run/hydra/watchdog) (1: sshd or the login screen came up), wait $(sed -n 's/^trialwait=//p' /run/hydra/watchdog) s"
+    fi
+    esp
+    n=$(entry_of "Hydra trial")
+    echo "trial entry: $([ -n "$n" ] && echo "Boot$n" || echo none); BootNext: $(boot_next | grep . || echo none); BootOrder: $(efibootmgr | sed -n 's/^BootOrder: //p')"
+    [ -f "$STATE/current" ] && echo "installed trial: $(sed -n 's/^sha=//p' "$STATE/current")... at $(sed -n 's/^installed=//p' "$STATE/current") UTC"
+    # The last trial: was it up? (its boot wrote "trial up" into the history when it was)
+    if [ -f "$LOGF" ]; then
+        local last_reboot last_up
+        last_reboot=$(grep -n ' reboot into the trial' "$LOGF" | tail -1 | cut -d: -f1)
+        last_up=$(grep -n ' trial up ' "$LOGF" | tail -1 | cut -d: -f1)
+        if [ -n "$last_reboot" ]; then
+            if [ -n "$last_up" ] && [ "$last_up" -gt "$last_reboot" ]; then
+                echo "last trial: REACHED sshd or the login screen ($(sed -n "${last_up}p" "$LOGF"))"
+            elif is_trial_boot; then
+                echo "last trial: this boot (not up yet)"
+            else
+                echo "last trial: did NOT come up (the good kernel runs again: watchdog reset, panic restart or the trial's own restart)"
+            fi
+        fi
+    fi
+    local t f
+    t=$(mktemp)
+    if f=$(last_trial_log "$t"); then
+        echo "last trial boot's log: \\logs\\$f on the EFI partition (hydra-trial log)"
+        grep -a -E '\[watchdog\] (armed|no longer fed|not armed)|\[trial\] (the trial boot is up|restarting|testhang)|KERNEL PANIC' "$t" | head -4 | tr -d '\r' | sed 's/^/  /'
+    fi
+    rm -f "$t"
+    echo "HYDRA-TRIAL STATUS"
+}
+
+cmd_log() {
+    esp
+    local t f
+    t=$(mktemp)
+    f=$(last_trial_log "$t") || { rm -f "$t"; die "no trial boot's log among the newest log files"; }
+    echo "== \\logs\\$f"
+    tr -d '\r' < "$t" | grep -av '^$' | tail -n "${1:-80}"
+    rm -f "$t"
+}
+
+cmd_promote() {
+    esp
+    { [ "$(running_image | tr 'A-Z' 'a-z')" = "$(printf '%s' "$TRIAL_PATH" | tr 'A-Z' 'a-z')" ] && is_trial_boot; } \
+        || die "the running kernel is not the trial kernel ($(running_image)): promote only from a trial boot"
+    local t
+    t=$(mktemp -d)
+    esp_get ::/EFI/hydra/trial.efi "$t/trial.efi" || { rm -rf "$t"; die "no \\EFI\\hydra\\trial.efi"; }
+    esp_get ::/EFI/hydra/hydra.efi "$t/good.efi" || { rm -rf "$t"; die "no \\EFI\\hydra\\hydra.efi"; }
+    esp_put "$t/good.efi" ::/EFI/hydra/previous.efi || { rm -rf "$t"; die "could not keep the previous kernel"; }
+    esp_put "$t/trial.efi" ::/EFI/hydra/hydra.efi || { rm -rf "$t"; die "could not write \\EFI\\hydra\\hydra.efi"; }
+    if ! { esp_get ::/EFI/hydra/hydra.efi "$t/back" && cmp -s "$t/trial.efi" "$t/back"; }; then
+        esp_put "$t/good.efi" ::/EFI/hydra/hydra.efi; rm -rf "$t"; die "the new \\EFI\\hydra\\hydra.efi read back different: the old one is back"
+    fi
+    # The firmware's fallback path holds the same kernel as the "Hydra" entry
+    if mdir -b -i "$IMG" ::/EFI/BOOT/BOOTX64.EFI >/dev/null 2>&1; then
+        esp_put "$t/trial.efi" ::/EFI/BOOT/BOOTX64.EFI || echo "hydra-trial: warning: \\EFI\\BOOT\\BOOTX64.EFI not updated"
+    fi
+    local p n
+    p=$(make_entry "Hydra previous" "$PREV_PATH")
+    n=$(entry_of "Hydra trial")
+    [ -n "$n" ] && efibootmgr -q -b "$n" -B >/dev/null
+    note "promote $(sha256sum "$t/trial.efi" | cut -c1-16) (previous kept as Boot$p)"
+    rm -rf "$t"
+    echo "hydra-trial: the trial kernel is now \\EFI\\hydra\\hydra.efi (the \"Hydra\" entry); the previous one is \\EFI\\hydra\\previous.efi (entry Boot$p \"Hydra previous\", in the firmware's boot menu)"
+    echo "HYDRA-TRIAL PROMOTED"
+}
+
+cmd_cancel() {
+    esp
+    local n
+    n=$(entry_of "Hydra trial")
+    if [ -n "$n" ] && [ "$(boot_next)" = "$n" ]; then efibootmgr -q -N >/dev/null; fi
+    [ -n "$n" ] && efibootmgr -q -b "$n" -B >/dev/null
+    note "cancel"
+    echo "hydra-trial: no trial at the next start"
+}
+
+case ${1:-} in
+    install) shift; cmd_install "$@" ;;
+    reboot) cmd_reboot ;;
+    status) cmd_status ;;
+    promote) cmd_promote ;;
+    cancel) cmd_cancel ;;
+    log) shift; cmd_log "${1:-80}" ;;
+    *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

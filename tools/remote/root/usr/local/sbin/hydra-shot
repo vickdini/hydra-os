@@ -1,0 +1,48 @@
+#!/bin/bash
+# hydra-shot FILE.png: a picture of the screen, from an ssh session (wave 16, group 16-R).
+#
+# It finds the running Plasma session (kwin_wayland and its user), takes that session's
+# environment (WAYLAND_DISPLAY, XDG_RUNTIME_DIR, the D-Bus address) from /proc, and runs
+# spectacle in it as the session's user (spectacle is allowed to ask KWin for the screen).
+# The login screen (sddm) has no session to ask: then it says so. Root only (sudo), since it
+# runs a program as another user; the file belongs to the caller (SUDO_USER).
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+die() { echo "hydra-shot: $*" >&2; exit 1; }
+[ $# = 1 ] || { echo "usage: hydra-shot FILE.png" >&2; exit 2; }
+[ "$(id -u)" = 0 ] || die "root only (sudo hydra-shot FILE.png)"
+out=$1
+case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
+command -v spectacle >/dev/null || die "spectacle is not installed (apt install kde-spectacle)"
+
+# The newest kwin_wayland that belongs to a user session (not sddm's greeter)
+pid=
+for p in $(pgrep -x kwin_wayland 2>/dev/null); do
+    u=$(stat -c %U "/proc/$p" 2>/dev/null) || continue
+    [ "$u" = sddm ] || [ "$u" = root ] && continue
+    pid=$p; user=$u
+done
+if [ -z "$pid" ]; then
+    pgrep "^sddm-greeter" >/dev/null \
+        && die "the login screen is showing (no Plasma session to take the picture from)"
+    die "no Plasma session is running"
+fi
+envof() { tr '\0' '\n' < "/proc/$pid/environ" | sed -n "s/^$1=//p" | head -1; }
+wd=$(envof WAYLAND_DISPLAY); rd=$(envof XDG_RUNTIME_DIR); bus=$(envof DBUS_SESSION_BUS_ADDRESS); disp=$(envof DISPLAY)
+[ -n "$rd" ] || die "the session of $user has no XDG_RUNTIME_DIR"
+[ -n "$wd" ] || wd=wayland-0
+[ -n "$bus" ] || bus="unix:path=$rd/bus"
+
+tmp=$(mktemp -d /tmp/hydra-shot.XXXXXX) || exit 1
+chown "$user" "$tmp"
+trap 'rm -rf "$tmp"' EXIT
+uid=$(id -u "$user")
+timeout 60 setpriv --reuid="$uid" --regid="$(id -g "$user")" --init-groups \
+    env -i HOME="$(getent passwd "$user" | cut -d: -f6)" USER="$user" PATH="$PATH" \
+        XDG_RUNTIME_DIR="$rd" WAYLAND_DISPLAY="$wd" DBUS_SESSION_BUS_ADDRESS="$bus" ${disp:+DISPLAY="$disp"} \
+        QT_QPA_PLATFORM=wayland XDG_SESSION_TYPE=wayland \
+    spectacle --background --nonotify --fullscreen --output "$tmp/shot.png" >/dev/null 2>&1
+[ -s "$tmp/shot.png" ] || die "spectacle made no picture (session of $user, $rd/$wd)"
+cp "$tmp/shot.png" "$out" || exit 1
+[ -n "${SUDO_USER:-}" ] && chown "$SUDO_USER" "$out"
+echo "hydra-shot: $out ($(stat -c %s "$out") bytes, session of $user)"

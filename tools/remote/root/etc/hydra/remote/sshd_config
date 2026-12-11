@@ -1,0 +1,63 @@
+# Hydra remote access (wave 16, group 16-R): the SSH server's own configuration.
+# sshd runs with this file only (/usr/sbin/sshd -f /etc/hydra/remote/sshd_config), started by
+# /usr/local/libexec/hydra-remote-start when /etc/hydra/remote/enabled exists (add-lab-key).
+# Ubuntu's /etc/ssh/sshd_config is not used. See docs/remote-access.md.
+
+Port 22
+AddressFamily any
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKeyAlgorithms ssh-ed25519
+PidFile /run/hydra/sshd.pid
+
+# Keys only, one account, never root
+PermitRootLogin no
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+HostbasedAuthentication no
+GSSAPIAuthentication no
+UsePAM no
+# The keys are root's file: the account cannot add any
+AuthorizedKeysFile /etc/hydra/remote/authorized_keys/%u
+StrictModes yes
+MaxAuthTries 3
+LoginGraceTime 30
+PermitUserEnvironment no
+
+# Only from private addresses: RFC 1918, link-local, loopback (and IPv6 unique-local)
+AllowUsers hydra-lab@10.0.0.0/8 hydra-lab@172.16.0.0/12 hydra-lab@192.168.0.0/16 hydra-lab@169.254.0.0/16 hydra-lab@127.0.0.0/8 hydra-lab@::1 hydra-lab@fe80::/10 hydra-lab@fc00::/7
+
+# No forwarding of any kind, no tunnels, no X11
+DisableForwarding yes
+AllowTcpForwarding no
+AllowStreamLocalForwarding no
+AllowAgentForwarding no
+X11Forwarding no
+PermitTunnel no
+GatewayPorts no
+PermitListen none
+PermitOpen none
+
+# Modern algorithms only (an ssh-audit run passes without failures)
+KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes128-ctr
+MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com
+PubkeyAcceptedAlgorithms ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+
+# Enough for 20 logins at once
+MaxStartups 40:30:80
+MaxSessions 20
+ClientAliveInterval 30
+ClientAliveCountMax 4
+PrintMotd no
+PrintLastLog yes
+Banner none
+LogLevel VERBOSE
+
+Subsystem sftp internal-sftp
+
+# Belt and braces: anything from another address is refused even if AllowUsers changed
+Match Address *,!10.0.0.0/8,!172.16.0.0/12,!192.168.0.0/16,!169.254.0.0/16,!127.0.0.0/8,!::1,!fe80::/10,!fc00::/7
+    DenyUsers *
