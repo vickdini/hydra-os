@@ -1,0 +1,10 @@
+[Desktop Entry]
+# Written by Hydra's install-rdp.sh (wave16 GV): remote desktop in the session of the user it is
+# on for (does nothing otherwise; sudo hydra-rdp on|off)
+Type=Application
+Name=Hydra remote desktop
+Exec=/usr/local/libexec/hydra-rdp-session
+TryExec=/usr/local/libexec/hydra-rdp-session
+NoDisplay=true
+OnlyShowIn=KDE;
+X-KDE-autostart-phase=2

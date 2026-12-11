@@ -1,0 +1,253 @@
+#!/usr/bin/python3
+"""hydra-rdp-gate: the only door to Hydra's remote desktop (wave 16, group 16-V).
+
+KRdp (krdpserver) listens on 127.0.0.1 only. This relay listens on the RDP port (3389) of
+every address and passes a connection on to KRdp only when it comes from a private address
+(home and office networks: 10/8, 172.16/12, 192.168/16, link-local, loopback, IPv6 ULA and
+link-local; the same list as the SSH server of 16-R). Every other connection is closed at once
+and logged. Besides that, per address (IPv4-mapped IPv6 counts as its IPv4 address, IPv6 by
+its /64 network): at most RATE new connections a minute, at most MAXCONN passed on to KRdp at
+the same time, and at most MAXPENDING more that have not sent anything yet (a password
+guesser on the network is slowed down; KRdp itself checks the password through PAM). A client
+that sends nothing within FIRST seconds is dropped before KRdp sees it, one that stops reading
+for a minute is dropped too, and relayed connections use TCP keepalive so dead peers do not
+hold a slot for ever. (All hosts of one IPv6 /64 share these limits; IPv4 hosts each have
+their own.)
+
+    hydra-rdp-gate [--listen PORT] [--to PORT] [--rate N] [--max-conn N] [--max-pending N]
+                   [--first SECONDS]
+
+Runs in the user's desktop session, started by hydra-rdp-session. Logs to stderr. Exits with
+status 3 when the port is taken (another program, maybe another user's, listens on it).
+"""
+import argparse
+import asyncio
+import errno
+import ipaddress
+import socket
+import sys
+import time
+
+PRIVATE = [ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8",
+    "::1/128", "fe80::/10", "fc00::/7")]
+
+
+def allowed(addr):
+    """Whether a peer address (text, IPv4 or IPv6, maybe IPv4-mapped or with a zone) may connect."""
+    try:
+        ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return any(ip.version == n.version and ip in n for n in PRIVATE)
+
+
+def key(addr):
+    """The address the limits count against: IPv4-mapped IPv6 as IPv4, other IPv6 by its /64."""
+    try:
+        ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    except ValueError:
+        return addr
+    if ip.version == 6:
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
+
+
+class Rate:
+    """At most `limit` new connections per address in any `window` seconds, and at most
+    `max_conn` open at the same time (`enter`/`leave` around a relayed connection)."""
+
+    def __init__(self, limit, window=60.0, clock=time.monotonic, max_conn=4, max_pending=8):
+        self.limit, self.window, self.clock = limit, window, clock
+        self.max_conn, self.max_pending = max_conn, max_pending
+        self.seen = {}
+        self.active = {}
+        self.pending = {}
+
+    @staticmethod
+    def _enter(table, addr, cap):
+        n = table.get(addr, 0)
+        if n >= cap:
+            return False
+        table[addr] = n + 1
+        return True
+
+    @staticmethod
+    def _leave(table, addr):
+        n = table.get(addr, 0) - 1
+        if n > 0:
+            table[addr] = n
+        else:
+            table.pop(addr, None)
+
+    def enter(self, addr):
+        """A connection passed on to KRdp (at most max_conn per address)."""
+        return self._enter(self.active, addr, self.max_conn)
+
+    def leave(self, addr):
+        self._leave(self.active, addr)
+
+    def enter_pending(self, addr):
+        """A connection that has not sent its first bytes yet (at most max_pending)."""
+        return self._enter(self.pending, addr, self.max_pending)
+
+    def leave_pending(self, addr):
+        self._leave(self.pending, addr)
+
+    def ok(self, addr):
+        now = self.clock()
+        times = [t for t in self.seen.get(addr, []) if now - t < self.window]
+        if len(times) >= self.limit:
+            self.seen[addr] = times
+            return False
+        times.append(now)
+        self.seen[addr] = times
+        if len(self.seen) > 4096:  # forget quiet addresses
+            self.seen = {a: ts for a, ts in self.seen.items() if ts and now - ts[-1] < self.window}
+        return True
+
+
+def log(msg):
+    print("hydra-rdp-gate: " + msg, file=sys.stderr, flush=True)
+
+
+async def pipe(reader, writer):
+    try:
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            writer.write(data)
+            # (a peer that stops reading for a minute is given up)
+            await asyncio.wait_for(writer.drain(), DRAIN_TIMEOUT)
+    except (ConnectionError, OSError, asyncio.TimeoutError):
+        pass
+    finally:
+        try:
+            if writer.can_write_eof():
+                writer.write_eof()
+        except (OSError, RuntimeError):
+            pass
+
+
+DRAIN_TIMEOUT = 60.0
+
+
+def keepalive(sock):
+    """TCP keepalive: a peer that vanished without a FIN is noticed after about 3 minutes."""
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for opt, val in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 20), ("TCP_KEEPCNT", 5)):
+            if hasattr(socket, opt):
+                sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), val)
+    except OSError:
+        pass
+
+
+async def serve(to_port, rate, reader, writer, first=20.0):
+    peer = writer.get_extra_info("peername") or ("?", 0)
+    addr = str(peer[0])
+    if not allowed(addr):
+        log(f"refused {addr}: not a private address")
+        writer.close()
+        return
+    k = key(addr)
+    if not rate.ok(k):
+        log(f"refused {addr}: more than {rate.limit} connections a minute")
+        writer.close()
+        return
+    if not rate.enter_pending(k):
+        log(f"refused {addr}: already {rate.max_pending} connections waiting")
+        writer.close()
+        return
+    sock = writer.get_extra_info("socket")
+    keepalive(sock)
+    try:
+        try:
+            data = await asyncio.wait_for(reader.read(65536), first)
+        except (asyncio.TimeoutError, ConnectionError, OSError):
+            data = b""
+    finally:
+        rate.leave_pending(k)
+    if not data:
+        log(f"{addr}: nothing sent within {first:g} s, closed")
+        writer.close()
+        return
+    if not rate.enter(k):
+        log(f"refused {addr}: already {rate.max_conn} connections open")
+        writer.close()
+        return
+    try:
+        await relay(to_port, addr, reader, writer, data)
+    finally:
+        rate.leave(k)
+
+
+async def relay(to_port, addr, reader, writer, data):
+    sock = writer.get_extra_info("socket")
+    try:
+        ur, uw = await asyncio.open_connection("127.0.0.1", to_port)
+    except OSError as e:
+        log(f"{addr}: the remote desktop server does not answer ({e})")
+        writer.close()
+        return
+    for s in (sock, uw.get_extra_info("socket")):
+        if s is not None:
+            try:
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+    log(f"connection from {addr}")
+    uw.write(data)
+    # When one side ends, the other gets a few seconds to finish, then both are closed (RDP
+    # needs no half-open connections, and a peer whose end was lost would hold a slot)
+    tasks = [asyncio.ensure_future(pipe(reader, uw)), asyncio.ensure_future(pipe(ur, writer))]
+    _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    if pending:
+        _, pending = await asyncio.wait(pending, timeout=5)
+    for t in pending:
+        t.cancel()
+    for w in (uw, writer):
+        w.close()
+    log(f"{addr} disconnected")
+
+
+async def main(argv):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--listen", type=int, default=3389)
+    ap.add_argument("--to", type=int, default=3390)
+    ap.add_argument("--rate", type=int, default=20)
+    ap.add_argument("--max-conn", type=int, default=4)
+    ap.add_argument("--max-pending", type=int, default=8)
+    ap.add_argument("--first", type=float, default=20.0)
+    a = ap.parse_args(argv)
+    rate = Rate(a.rate, max_conn=a.max_conn, max_pending=a.max_pending)
+    servers = []
+    # IPv4 and IPv6 sockets of their own (Hydra's IPv6 sockets need not take IPv4 too). The
+    # port taken by someone else is an error on either: they would get the connections. A
+    # computer without IPv6 goes on with IPv4.
+    for host in ("0.0.0.0", "::"):
+        try:
+            servers.append(await asyncio.start_server(lambda r, w: serve(a.to, rate, r, w, a.first), host, a.listen, reuse_address=True))
+        except OSError as e:
+            log(f"cannot listen on [{host}]:{a.listen}: {e}")
+            if e.errno == errno.EADDRINUSE:
+                log(f"port {a.listen} is in use by another program")
+                return 3
+            if host == "0.0.0.0":
+                return 1
+    if not servers:
+        return 1
+    log(f"listening on port {a.listen}, passing private addresses on to 127.0.0.1:{a.to}")
+    await asyncio.gather(*(s.serve_forever() for s in servers))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main(sys.argv[1:])))

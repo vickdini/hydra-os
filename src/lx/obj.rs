@@ -385,6 +385,13 @@ impl CharDevice for ServerObject {
 
     // wave7 G7-4 begin: `lseek` and `pread64` on a pseudo file go to its server
     fn seek(&self, offset: i64, whence: u32) -> Option<i64> {
+        // wave16 GV begin: a DMA-BUF answers `lseek(fd, 0, SEEK_END)` with its size and
+        // `lseek(fd, 0, SEEK_SET)` with 0, as Linux's `dma_buf_llseek` (Mesa's llvmpipe sizes
+        // a buffer it imports so before it maps it: KWin's screen-sharing buffers)
+        if self.kind == crate::ipc::protocol::LX_OBJ_KIND_DMABUF {
+            return Some(dmabuf_seek(self.word().map_or(0, |w| w.2), offset, whence));
+        }
+        // wave16 GV end
         if self.kind != crate::ipc::protocol::LX_OBJ_KIND_PSEUDO {
             return None;
         }
@@ -1270,6 +1277,18 @@ fn later_task() {
         }
     }
 }
+
+// wave16 GV begin
+/// `lseek` on a DMA-BUF of `size` bytes (Linux `dma_buf_llseek`): only offset 0 from the
+/// start or the end; anything else is `EINVAL`.
+pub fn dmabuf_seek(size: u64, offset: i64, whence: u32) -> i64 {
+    match (whence, offset) {
+        (0, 0) => 0,
+        (2, 0) => size as i64,
+        _ => -22,
+    }
+}
+// wave16 GV end
 
 // Host tests (test wave, Group 30): tests/host-t30 compiles this file with them
 #[cfg(test)]

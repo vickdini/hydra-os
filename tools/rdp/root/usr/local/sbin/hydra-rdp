@@ -1,0 +1,299 @@
+#!/bin/bash
+# hydra-rdp: turns Hydra's remote desktop on and off (wave 16, group 16-V; docs/remote-desktop.md).
+#
+#   sudo hydra-rdp on [USER] [--port N]   remote desktop for USER's desktop (default: the user
+#                                         who ran sudo); takes effect at USER's next login
+#   sudo hydra-rdp off                    nothing listens any more; back to normal at next login
+#   hydra-rdp status                      on or off, for whom, listening, the certificate's
+#                                         fingerprint (compare it with what Windows shows)
+#   sudo hydra-rdp autologin on|off       start USER's desktop at boot, locked (asks no one:
+#                                         only with the owner's OK; see the docs)
+#
+# Windows' Remote Desktop Connection (mstsc) then connects to this computer's address with
+# USER's own user name and password. Only computers on private networks may connect (home or
+# office: 10.x, 172.16-31.x, 192.168.x, link-local).
+set -u
+CONF=/etc/hydra/rdp
+fail() { echo "hydra-rdp: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" = 0 ] || fail "run it with sudo"; }
+home_of() { getent passwd "$1" | cut -d: -f6; }
+
+# The running desktop session of USER: its environment (for starting programs in it), one
+# NAME=value a line
+session_env() {
+    local p
+    p=$(pgrep -u "$1" -x plasmashell | head -1)
+    [ -n "$p" ] || return 1
+    tr '\0' '\n' < "/proc/$p/environ" | grep -E '^(WAYLAND_DISPLAY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|DISPLAY|XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP|KDE_FULL_SESSION|XAUTHORITY|HOME|USER|LOGNAME|PATH|XDG_SESSION_ID|LANG)='
+}
+
+# Runs a command as USER in USER's running desktop session (the session's environment)
+in_session() {
+    local u=$1 envs
+    shift
+    mapfile -t envs < <(session_env "$u") || return 1
+    [ ${#envs[@]} -gt 0 ] || return 1
+    sudo -u "$u" env "${envs[@]}" "$@"
+}
+
+addresses() {
+    ip -o -4 addr show 2>/dev/null | awk '$2 != "lo" {split($4, a, "/"); print a[1]}'
+}
+
+# Runs a command as USER (when root; otherwise as whoever runs it), at most 5 s: files in
+# USER's folders are USER's to make links or FIFOs of
+as_user() {
+    local u=$1
+    shift
+    if [ "$(id -u)" = 0 ]; then
+        timeout 5 sudo -u "$u" "$@"
+    else
+        timeout 5 "$@"
+    fi
+}
+
+# What USER's hydra-rdp-session says it does: "listening PORT", "starting", "failed: ...",
+# "stopped" (one short line)
+rdp_state() {
+    local f=/run/user/$(id -u "$1")/hydra-rdp.state
+    [ -f "$f" ] && [ ! -L "$f" ] || return 0
+    as_user "$1" head -c 200 "$f" 2>/dev/null | head -1
+}
+
+# The gate of USER runs and says it listens (Hydra has no sock_diag, so no ss; connecting to
+# the port to find out would count against the gate's rate limit)
+listening() {
+    local u=$1 port=$2
+    pgrep -u "$u" -f '^/usr/bin/python3 /usr/local/libexec/hydra-rdp-gate' >/dev/null || return 1
+    [ "$(rdp_state "$u")" = "listening $port" ]
+}
+
+# The SHA-256 fingerprint of USER's certificate (read as USER)
+fingerprint() {
+    local f=$2
+    [ -f "$f" ] && [ ! -L "$f" ] || return 0
+    as_user "$1" openssl x509 -noout -fingerprint -sha256 -in "$f" 2>/dev/null | sed 's/^.*=//'
+}
+
+session_running() { pgrep -u "$1" -f '^/bin/bash /usr/local/libexec/hydra-rdp-session' >/dev/null; }
+
+stop_user() {
+    local sig i
+    # The session script first (its TERM trap stops krdpserver and the gate and takes the
+    # advance permission back), then whatever is left: TERM, then KILL (a krdpserver whose
+    # compositor went away ignores TERM). Waits until all are gone, so that a new start right
+    # after finds the lock and the ports free.
+    for sig in TERM KILL; do
+        pkill -"$sig" -u "$1" -f '^/bin/bash /usr/local/libexec/hydra-rdp-session' 2>/dev/null
+        for i in $(seq 10); do session_running "$1" || break; sleep 0.5; done
+        pkill -"$sig" -u "$1" -x krdpserver 2>/dev/null
+        pkill -"$sig" -u "$1" -f '^/usr/bin/python3 /usr/local/libexec/hydra-rdp-gate' 2>/dev/null
+        for i in 1 2 3 4; do
+            session_running "$1" || pgrep -u "$1" -x krdpserver >/dev/null ||
+                pgrep -u "$1" -f '^/usr/bin/python3 /usr/local/libexec/hydra-rdp-gate' >/dev/null || return 0
+            sleep 0.5
+        done
+    done
+    true
+}
+
+# Takes back USER's advance permission for KRdp at once when USER's desktop runs (otherwise
+# hydra-rdp-session does it at USER's next login)
+revoke() {
+    in_session "$1" gdbus call --session --dest org.freedesktop.impl.portal.PermissionStore \
+        --object-path /org/freedesktop/impl/portal/PermissionStore \
+        --method org.freedesktop.impl.portal.PermissionStore.DeletePermission \
+        kde-authorized remote-desktop org.kde.krdp-server >/dev/null 2>&1
+    true
+}
+
+AUTOLOGIN=/etc/sddm.conf.d/zz-hydra-rdp-autologin.conf
+SAVED=$CONF/autologin-saved
+
+# Autologin off: SDDM's file goes, and USER's screen locker settings are put back as they were
+# before autologin on (a key autologin on found unset is deleted again)
+autologin_off() {
+    local u=$1 h line k v
+    rm -f "$AUTOLOGIN"
+    h=$(home_of "$u")
+    if [ -n "$u" ] && [ -f "$SAVED" ] && [ "$(sed -n 's/^user=//p' "$SAVED")" = "$u" ]; then
+        while IFS= read -r line; do
+            k=${line%%=*}
+            v=${line#*=}
+            case $k in LockOnStart|Autolock) ;; *) continue ;; esac
+            if [ "$v" = "<unset>" ]; then
+                sudo -u "$u" HOME="$h" kwriteconfig6 --file kscreenlockerrc --group Daemon --key "$k" --delete
+            else
+                sudo -u "$u" HOME="$h" kwriteconfig6 --file kscreenlockerrc --group Daemon --key "$k" --type bool "$v"
+            fi
+        done < "$SAVED"
+    fi
+    rm -f "$SAVED"
+}
+
+has_password() { [ "$(passwd -S "$1" 2>/dev/null | awk '{print $2}')" = P ]; }
+
+cmd=${1:-status}
+case $cmd in
+on)
+    need_root
+    shift
+    U=${SUDO_USER:-}
+    PORT=3389
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --port) PORT=${2:-}; shift 2 ;;
+            -*) fail "unknown option $1" ;;
+            *) U=$1; shift ;;
+        esac
+    done
+    [ -n "$U" ] && [ "$U" != root ] || fail "name the user whose desktop to share: sudo hydra-rdp on USER"
+    uid=$(id -u "$U" 2>/dev/null) || fail "no user $U"
+    [ "$uid" -ge 1000 ] || fail "$U is a system account"
+    [[ $PORT =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65000 ] || fail "the port must be a number from 1024 to 65000"
+    command -v krdpserver >/dev/null 2>&1 || fail "KRdp is not installed (install-rdp.sh)"
+    # A password is needed: an account without one cannot be reached
+    has_password "$U" || fail "$U has no password: set one first (passwd $U)"
+    H=$(home_of "$U")
+    [ -d "$H" ] || fail "$U has no home folder"
+    G=$(id -gn "$U")
+    # Remote desktop for someone else before: that user's server stops, and the advance
+    # permission and the autologin made for them go
+    OLD=$(cat "$CONF/user" 2>/dev/null)
+    if [ -n "$OLD" ] && [ "$OLD" != "$U" ]; then
+        rm -f "$CONF/enabled"
+        stop_user "$OLD"
+        revoke "$OLD"
+        if [ -f "$AUTOLOGIN" ] || [ -f "$SAVED" ]; then
+            autologin_off "$OLD"
+            echo "(autologin for $OLD is off; turn it on again for $U with: sudo hydra-rdp autologin on)"
+        fi
+    fi
+    # The TLS certificate (KRdp has no way to make one): this computer's own, kept. Made by the
+    # user, in the user's own folder (root does nothing there that a link could redirect)
+    D=$H/.local/share/hydra-rdp
+    sudo -u "$U" HOME="$H" sh -c '
+        umask 077
+        d=$1
+        mkdir -p "$d" && chmod 700 "$d" || exit 1
+        if [ ! -s "$d/rdp.crt" ] || [ ! -s "$d/rdp.key" ]; then
+            rm -f "$d/rdp.key" "$d/rdp.crt"
+            openssl req -x509 -newkey rsa:3072 -sha256 -days 3650 -nodes \
+                -keyout "$d/rdp.key" -out "$d/rdp.crt" -subj "/CN=$2 remote desktop" >/dev/null 2>&1 || exit 1
+        fi
+        chmod 600 "$d/rdp.key" && chmod 644 "$d/rdp.crt"
+    ' hydra-rdp "$D" "$(hostname)" || fail "could not make the TLS certificate in $D"
+    install -d -m 755 "$CONF"
+    # (a server that runs is restarted below with the new settings: a new port, say)
+    stop_user "$U"
+    echo "$U" > "$CONF/user"
+    echo "$PORT" > "$CONF/port"
+    touch "$CONF/enabled"
+    echo "Remote desktop is ON for $U (port $PORT)."
+    echo "  Windows: Remote Desktop Connection (mstsc) to one of: $(addresses | sed "s/\$/:$PORT/" | tr '\n' ' ')"
+    echo "  user name $U and $U's password; the certificate's SHA-256 fingerprint:"
+    echo "  $(fingerprint "$U" "$D/rdp.crt")"
+    if session_env "$U" >/dev/null; then
+        k=$(pgrep -u "$U" -x kwin_wayland | head -1)
+        if [ -n "$k" ] && ! tr '\0' '\n' < "/proc/$k/environ" | grep -qx 'KWIN_COMPOSE=Q'; then
+            # The desktop already draws with OpenGL: share it now, and wait until it listens
+            in_session "$U" /usr/local/libexec/hydra-rdp-session </dev/null >/dev/null 2>&1
+            for i in $(seq 30); do
+                listening "$U" "$PORT" && break
+                case $(rdp_state "$U") in failed*) break ;; esac
+                sleep 1
+            done
+            if listening "$U" "$PORT"; then
+                echo "  $U's desktop is running and can be reached now."
+            else
+                st=$(rdp_state "$U")
+                echo "  $U's desktop is running, but remote desktop did not start${st:+ ($st)}: see /run/user/$(id -u "$U")/hydra-rdp.log" >&2
+                exit 1
+            fi
+        else
+            echo "  $U's desktop is running: it can be reached after $U logs out and in again (or after a restart)."
+            echo "  (The desktop must start with remote desktop on: it then draws with OpenGL, which screen sharing needs.)"
+        fi
+    else
+        echo "  It can be reached while $U is logged in."
+    fi
+    ;;
+off)
+    need_root
+    U=$(cat "$CONF/user" 2>/dev/null)
+    rm -f "$CONF/enabled"
+    if [ -n "$U" ]; then
+        stop_user "$U"
+        # KRdp's advance permission to share the screen and use the input devices goes too (a
+        # running desktop at once; otherwise hydra-rdp-session takes it back at the next login)
+        revoke "$U"
+        # Autologin was for remote desktop: it goes too, and the screen locker is as before
+        if [ -f "$AUTOLOGIN" ] || [ -f "$SAVED" ]; then autologin_off "$U"; echo "autologin: OFF"; fi
+    fi
+    echo "Remote desktop is OFF: nothing listens. (The desktop draws as before from the next login.)"
+    ;;
+status)
+    U=$(cat "$CONF/user" 2>/dev/null)
+    PORT=$(cat "$CONF/port" 2>/dev/null || echo 3389)
+    if [ -f "$CONF/enabled" ]; then
+        echo "remote desktop: ON for $U, port $PORT"
+    else
+        echo "remote desktop: OFF"
+    fi
+    if [ -n "$U" ]; then
+        H=$(home_of "$U")
+        fp=$(fingerprint "$U" "$H/.local/share/hydra-rdp/rdp.crt")
+        [ -n "$fp" ] && echo "certificate SHA-256: $fp"
+        if pgrep -u "$U" -x krdpserver >/dev/null; then echo "server: running"; else echo "server: not running (it runs while $U is logged in)"; fi
+        if listening "$U" "$PORT"; then
+            echo "port $PORT: listening"
+        else
+            st=$(rdp_state "$U")
+            case $st in failed*) echo "port $PORT: closed: $st" ;; *) echo "port $PORT: closed" ;; esac
+        fi
+        if pgrep -u "$U" -x kwin_wayland >/dev/null && ! pgrep -u "$U" -x pipewire >/dev/null; then
+            echo "pipewire: not running: the screen cannot be shared until $U logs out and in again"
+        fi
+        [ -f "$AUTOLOGIN" ] && echo "autologin: on ($U's desktop starts locked at boot)"
+    fi
+    echo "addresses: $(addresses | tr '\n' ' ')"
+    ;;
+autologin)
+    need_root
+    U=$(cat "$CONF/user" 2>/dev/null)
+    case ${2:-} in
+    on)
+        [ -f "$CONF/enabled" ] && [ -n "$U" ] || fail "turn remote desktop on first (sudo hydra-rdp on USER)"
+        has_password "$U" || fail "$U has no password: set one first (passwd $U)"
+        H=$(home_of "$U")
+        # What the screen locker had before (autologin off puts it back), unless already saved
+        if [ ! -f "$SAVED" ] || [ "$(sed -n 's/^user=//p' "$SAVED")" != "$U" ]; then
+            {
+                echo "user=$U"
+                for k in LockOnStart Autolock; do
+                    v=$(sudo -u "$U" HOME="$H" kreadconfig6 --file kscreenlockerrc --group Daemon --key "$k" --default '<unset>' 2>/dev/null)
+                    echo "$k=${v:-<unset>}"
+                done
+            } > "$SAVED.tmp" && chmod 600 "$SAVED.tmp" && mv -f "$SAVED.tmp" "$SAVED"
+        fi
+        # The desktop starts at boot and locks at once: whoever is at the screen, or connects,
+        # needs the password
+        install -d -m 755 /etc/sddm.conf.d
+        printf '# Written by hydra-rdp autologin on: %s'"'"'s desktop starts at boot, locked (remote desktop)\n[Autologin]\nUser=%s\nSession=plasma\nRelogin=false\n' "$U" "$U" > "$AUTOLOGIN"
+        sudo -u "$U" HOME="$H" mkdir -p "$H/.config"
+        sudo -u "$U" HOME="$H" kwriteconfig6 --file kscreenlockerrc --group Daemon --key LockOnStart --type bool true
+        sudo -u "$U" HOME="$H" kwriteconfig6 --file kscreenlockerrc --group Daemon --key Autolock --type bool true
+        echo "autologin: ON: $U's desktop starts at boot and locks at once."
+        ;;
+    off)
+        autologin_off "$U"
+        echo "autologin: OFF"
+        ;;
+    *) fail "hydra-rdp autologin on|off" ;;
+    esac
+    ;;
+*)
+    sed -n '3,12p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

@@ -1,0 +1,29 @@
+#!/bin/sh
+# Written by Hydra (wave16 GV): starts the user's PipeWire unless it already runs.
+#
+# There is no systemd user manager on Hydra, so nothing socket-activates PipeWire. KWin
+# connects to it once, when it starts, for screen sharing (screen casts, remote desktop); a
+# PipeWire started later by the session's autostart is never seen, and every screen cast then
+# fails. So a Plasma session starts it before KWin (plasma-workspace/env/hydra-pipewire.sh
+# runs this with --wait); the autostart entry runs it again as a fallback and does nothing when
+# PipeWire is up.
+#
+#   hydra-pipewire-start [--wait]   --wait: until PipeWire's socket answers (5 s at most)
+command -v pipewire >/dev/null 2>&1 || exit 0
+[ -n "$XDG_RUNTIME_DIR" ] && [ -d "$XDG_RUNTIME_DIR" ] || exit 0
+uid=$(id -u)
+if ! pgrep -u "$uid" -x pipewire >/dev/null 2>&1; then
+    # A socket left by a PipeWire that ended with an earlier session would look ready
+    rm -f "$XDG_RUNTIME_DIR/pipewire-0" "$XDG_RUNTIME_DIR/pipewire-0-manager"
+    # (every descriptor away from the caller: startplasma reads the environment scripts'
+    # output until it ends)
+    pipewire </dev/null >/dev/null 2>&1 &
+fi
+if [ "$1" = "--wait" ]; then
+    n=0
+    while [ $n -lt 50 ] && ! [ -S "$XDG_RUNTIME_DIR/pipewire-0" ]; do
+        sleep 0.1
+        n=$((n + 1))
+    done
+fi
+exit 0

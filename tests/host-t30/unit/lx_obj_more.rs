@@ -87,6 +87,34 @@ fn an_object_reads_its_readiness_word() {
     assert_eq!(o.slot(), None);
 }
 
+// wave16 GV begin
+#[test]
+fn a_dmabuf_seeks_to_its_size_and_back() {
+    let sim = world();
+    let s = start(&sim, LXS_TEST, 300, 1, true, obj_handler());
+    let d = dev_at(test_call_args(LX_TEST_OBJ, [11, LX_OBJ_KIND_DMABUF as u64, 0, 0, 0]));
+    set_word(s.x, 11, 0x0005, 0, 1280 * 800 * 4);
+    assert_eq!(d.seek(0, 2), Some(1280 * 800 * 4));
+    assert_eq!(d.seek(0, 0), Some(0));
+    assert_eq!(d.seek(0, 1), Some(-22));
+    assert_eq!(d.seek(4096, 0), Some(-22));
+    assert_eq!(d.seek(-1, 2), Some(-22));
+    // Other objects than DMA-BUFs and pseudo files have no position
+    let p = dev_at(new_obj(12, LX_OBJ_KIND_SVCTEST));
+    assert_eq!(p.seek(0, 2), None);
+}
+
+#[test]
+fn dmabuf_seek_follows_linux() {
+    assert_eq!(dmabuf_seek(4096, 0, 0), 0);
+    assert_eq!(dmabuf_seek(4096, 0, 2), 4096);
+    assert_eq!(dmabuf_seek(0, 0, 2), 0);
+    for (off, wh) in [(0, 1), (1, 0), (-4096, 2), (0, 3), (0, 4)] {
+        assert_eq!(dmabuf_seek(4096, off, wh), -22);
+    }
+}
+// wave16 GV end
+
 #[test]
 fn the_last_reference_tells_the_service_once() {
     let sim = world();
