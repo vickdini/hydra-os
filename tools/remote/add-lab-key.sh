@@ -22,6 +22,7 @@ ACCT=hydra-lab
 DIR=/etc/hydra/remote
 KEYS=$DIR/authorized_keys
 SUDOERS=/etc/sudoers.d/hydra-lab
+SDDM_HIDE=/etc/sddm.conf.d/hydra-lab.conf
 die() { echo "add-lab-key: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "run as root (sudo add-lab-key ...)"
 [ $# = 1 ] || die "usage: add-lab-key PUBKEY_FILE | - | --remove"
@@ -40,6 +41,7 @@ if [ "$1" = --remove ]; then
     if getent passwd "$ACCT" >/dev/null; then
         userdel -r "$ACCT" 2>/dev/null || userdel "$ACCT"
     fi
+    rm -f "$SDDM_HIDE" "/var/lib/AccountsService/users/$ACCT"
     echo "add-lab-key: removed (account, key, sudoers file); the SSH server is stopped"
     echo "ADD-LAB-KEY REMOVED"
     exit 0
@@ -68,8 +70,14 @@ if [ "$TYPE" = ssh-rsa ] && [ "$BITS" -lt 3072 ]; then die "an RSA key needs 307
 
 # 2. The account
 if ! getent passwd "$ACCT" >/dev/null; then
-    useradd -m -s /bin/bash -c "Hydra lab (remote tests)" "$ACCT" || die "useradd failed"
+    # A system account (its number below 1000): login screens do not list it
+    useradd --system -m -s /bin/bash -c "Hydra lab (remote tests)" "$ACCT" || die "useradd failed"
 fi
+# Not on the login screen (also for an account made before as an ordinary one)
+mkdir -p /etc/sddm.conf.d /var/lib/AccountsService/users
+printf '# add-lab-key: the remote test account is not offered on the login screen\n[Users]\nHideUsers=%s\n' "$ACCT" > "$SDDM_HIDE"
+printf '[User]\nSystemAccount=true\n' > "/var/lib/AccountsService/users/$ACCT"
+chmod 644 "$SDDM_HIDE"; chmod 600 "/var/lib/AccountsService/users/$ACCT"
 # No password at all ("*": nothing typed can match), but not locked ("!"): sshd refuses
 # locked accounts even for keys
 usermod -p '*' "$ACCT" || die "usermod failed"
