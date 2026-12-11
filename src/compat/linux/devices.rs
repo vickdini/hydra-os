@@ -1818,46 +1818,33 @@ context.properties = {{
 /// The root the device tree was last written into (for [`refresh_block_tree`]).
 static LINUX_ROOT: spin::Mutex<Option<String>> = spin::Mutex::new(None);
 
-/// A file system found at the start of a partition (what `blkid` would report).
-#[derive(Clone)]
-struct FsInfo {
-    ty: &'static str,
-    version: &'static str,
-    uuid: String,
-    label: String,
-}
+// wave16 GM: the file system probes (FAT, NTFS, exFAT with their labels) live in `fsprobe`
+use super::fsprobe::FsInfo;
 
-/// Recognizes a FAT file system from its boot sector.
-fn probe_fs(sector: &[u8]) -> Option<FsInfo> {
-    if sector.len() < 512 || sector[510] != 0x55 || sector[511] != 0xAA {
-        return None;
-    }
-    let text = |a: usize, n: usize| String::from(core::str::from_utf8(&sector[a..a + n]).unwrap_or("").trim_end());
-    let (version, id_at, label_at) = if &sector[82..87] == b"FAT32" {
-        ("FAT32", 0x43, 0x47)
-    } else if &sector[54..59] == b"FAT16" {
-        ("FAT16", 0x27, 0x2B)
-    } else if &sector[54..59] == b"FAT12" {
-        ("FAT12", 0x27, 0x2B)
-    } else {
-        return None;
-    };
-    let id = u32::from_le_bytes(sector[id_at..id_at + 4].try_into().unwrap());
-    let mut label = text(label_at, 11);
-    if label == "NO NAME" {
-        label.clear();
-    }
-    Some(FsInfo { ty: "vfat", version, uuid: alloc::format!("{:04X}-{:04X}", id >> 16, id & 0xFFFF), label })
+/// What is on partition `start..start+len` of disk `i` (`fsprobe::probe`), reads bounded
+/// to the partition.
+fn probe_part(i: usize, start: u64, len: u64) -> Option<FsInfo> {
+    let mut read = |off: u64, buf: &mut [u8]| off + buf.len() as u64 <= len && crate::fs::blockdev::read_at(i, start + off, buf).is_ok_and(|n| n == buf.len());
+    super::fsprobe::probe(&mut read)
 }
 
 /// The disks and what is on their partitions (read before the tree is written: the disk
-/// reads must not happen inside a file server session).
+/// reads must not happen inside a file server session). wave16 GM: unplugged disks keep
+/// their place (no reads); a disk without a partition table gets its whole-disk file system
+/// (a "superfloppy" stick) as its only entry.
 fn block_facts() -> Vec<(crate::fs::blockdev::Disk, Vec<Option<FsInfo>>)> {
     let disks = crate::fs::blockdev::disks();
     disks
         .into_iter()
         .enumerate()
         .map(|(i, d)| {
+            if d.gone {
+                return (d, Vec::new());
+            }
+            if d.parts.is_empty() && d.table.is_none() && d.pool.is_none() && d.nvme.is_none() {
+                let f = probe_part(i, 0, d.bytes);
+                return (d, alloc::vec![f]);
+            }
             let fs = d
                 .parts
                 .iter()
@@ -1865,11 +1852,7 @@ fn block_facts() -> Vec<(crate::fs::blockdev::Disk, Vec<Option<FsInfo>>)> {
                     if d.touches_pool(p.start, p.start + p.len) {
                         return Some(FsInfo { ty: "zfs_member", version: "5000", uuid: String::new(), label: String::from("hydrapool") });
                     }
-                    let mut sector = [0u8; 512];
-                    match crate::fs::blockdev::read_at(i, p.start, &mut sector) {
-                        Ok(512) => probe_fs(&sector),
-                        _ => None,
-                    }
+                    probe_part(i, p.start, p.len)
                 })
                 .collect();
             (d, fs)
@@ -1938,27 +1921,218 @@ fn remove_stale(t: &mut Tree, s: &mut ZfsServer, path: &str, stale: &dyn Fn(&str
     Ok(())
 }
 
-/// Writes the block devices: for disk `i` named `sdX` the SCSI device
-/// `/sys/devices/pci0000:00/<controller>/ata<i+1>/host<i>/target<i>:0:0/<i>:0:0:0` with
+// wave16 GM begin
+/// One block device node as sysfs and udev show it (a disk or a partition).
+pub struct BlockNode {
+    /// Below `/sys` (`/devices/.../block/sdb/sdb1`).
+    pub devpath: String,
+    /// `sdb1`.
+    pub name: String,
+    /// Minor number (major 8).
+    pub minor: u32,
+    /// `disk` or `partition`.
+    pub devtype: &'static str,
+    /// The `uevent` file's text.
+    pub uevent: String,
+    /// The udev database text (`/run/udev/data/b8:<minor>`).
+    pub db: String,
+}
+
+impl BlockNode {
+    /// The uevent record (properties from the udev database text).
+    pub fn record(&self) -> crate::lx::uevent::DevRecord {
+        let mut usec = 0;
+        let mut props = Vec::new();
+        for l in self.db.lines() {
+            if let Some(v) = l.strip_prefix("I:") {
+                usec = v.parse().unwrap_or(0);
+            } else if let Some((k, v)) = l.strip_prefix("E:").and_then(|kv| kv.split_once('=')) {
+                props.push((String::from(k), String::from(v)));
+            }
+        }
+        // (the kernel's own uevent keys besides MAJOR/MINOR/DEVNAME/DEVTYPE: DISKSEQ, PARTN, PARTNAME)
+        let mut kernel = Vec::new();
+        for l in self.uevent.lines() {
+            if let Some((k, v)) = l.split_once('=') {
+                if !matches!(k, "MAJOR" | "MINOR" | "DEVNAME" | "DEVTYPE") {
+                    kernel.push((String::from(k), String::from(v)));
+                }
+            }
+        }
+        kernel.extend(props);
+        crate::lx::uevent::DevRecord {
+            devpath: self.devpath.clone(),
+            subsystem: "block",
+            devtype: Some(self.devtype),
+            node: Some((self.name.clone(), 8, self.minor)),
+            props: kernel,
+            tags: alloc::vec!["systemd"],
+            usec,
+        }
+    }
+}
+
+/// Where SCSI disk `d` (number `k`, its name's) sits and the udev properties of its bus: the
+/// SCSI device directory (absolute), the `ID_PATH`, and the udev lines naming the drive. A
+/// USB disk sits below its USB interface (`ID_BUS=usb`, what udisks takes for a removable
+/// USB drive); the others below the disk controller as ATA disks.
+fn sd_place(k: usize, d: &crate::fs::blockdev::Disk, ctrl_slot: &str) -> (String, String, String, Option<String>) {
+    let usb = (d.endpoint == crate::ipc::protocol::ENDPOINT_USB_DISK).then(|| super::hwinfo::usb_disk_place((d.unit - 1) as u32)).flatten();
+    let model = if d.model.is_empty() { "Disk" } else { &d.model };
+    if let Some((iface, slot, u)) = usb {
+        let dev = alloc::format!("{}/host{}/target{}:0:0/{}:0:0:0", iface, k, k, k);
+        let path_id = super::hwinfo::usb_id_path(&slot, &u);
+        let vendor = if u.inq_vendor.is_empty() { String::from("USB") } else { udev_safe(&u.inq_vendor) };
+        let product = if u.inq_product.is_empty() { udev_safe(model) } else { udev_safe(&u.inq_product) };
+        let serial = if u.serial.is_empty() { alloc::format!("{:04x}{:04x}{}", u.vid, u.pid, k) } else { udev_safe(&u.serial) };
+        let rec = alloc::format!(
+            "E:ID_BUS=usb\nE:ID_TYPE=disk\nE:ID_VENDOR={v}\nE:ID_VENDOR_ENC={ve}\nE:ID_VENDOR_ID={vid:04x}\nE:ID_MODEL={p}\nE:ID_MODEL_ENC={pe}\nE:ID_MODEL_ID={pid:04x}\nE:ID_REVISION={rev}\nE:ID_SERIAL={v}_{p}_{s}-0:0\nE:ID_SERIAL_SHORT={s}\nE:ID_INSTANCE=0:0\nE:ID_USB_VENDOR={v}\nE:ID_USB_VENDOR_ID={vid:04x}\nE:ID_USB_MODEL={p}\nE:ID_USB_MODEL_ID={pid:04x}\nE:ID_USB_SERIAL={v}_{p}_{s}-0:0\nE:ID_USB_SERIAL_SHORT={s}\nE:ID_USB_REVISION={rev}\nE:ID_USB_TYPE=disk\nE:ID_USB_INSTANCE=0:0\nE:ID_USB_INTERFACES=:080650:\nE:ID_USB_INTERFACE_NUM={ifn:02x}\nE:ID_USB_DRIVER=usb-storage\nE:ID_PATH={path}\nE:ID_PATH_TAG={tag}\n",
+            v = vendor,
+            ve = super::udev_names::encode(&u.inq_vendor),
+            vid = u.vid,
+            p = product,
+            pe = super::udev_names::encode(&u.inq_product),
+            pid = u.pid,
+            rev = udev_safe(&u.inq_rev),
+            s = serial,
+            ifn = u.iface,
+            path = path_id,
+            tag = path_id.replace([':', '.'], "_"),
+        );
+        let attrs = alloc::format!("{:<8}\n|{:<16}\n|{:<4}\n", u.inq_vendor, u.inq_product, u.inq_rev);
+        return (dev, path_id, rec, Some(attrs));
+    }
+    let ctrl = alloc::format!("/sys/devices/pci0000:00/{}", ctrl_slot);
+    let dev = alloc::format!("{}/ata{}/host{}/target{}:0:0/{}:0:0:0", ctrl, k + 1, k, k, k);
+    let id_model = udev_safe(model);
+    let path_id = alloc::format!("pci-{}-ata-{}", ctrl_slot, k + 1);
+    let rec = alloc::format!(
+        "E:ID_ATA=1\nE:ID_TYPE=disk\nE:ID_BUS=ata\nE:ID_MODEL={}\nE:ID_SERIAL={}_HYDRA{}\nE:ID_SERIAL_SHORT=HYDRA{}\nE:ID_PATH={}\nE:ID_PATH_TAG={}\n",
+        id_model,
+        id_model,
+        k,
+        k,
+        path_id,
+        path_id.replace([':', '.'], "_")
+    );
+    (dev, path_id, rec, None)
+}
+
+/// The block nodes of SCSI disk `d` (its partitions' file systems `fs`): the disk, then
+/// each partition. `ctrl_slot` is the disk controller's PCI slot.
+pub fn sd_nodes(d: &crate::fs::blockdev::Disk, fs: &[Option<FsInfo>], usec: u64, ctrl_slot: &str) -> Vec<BlockNode> {
+    let k = crate::fs::blockdev::sd_index(&d.name).unwrap_or(0);
+    let (dev, path_id, bus_rec, _) = sd_place(k, d, ctrl_slot);
+    let blk = alloc::format!("{}/block/{}", dev, d.name);
+    let minor = (k * 16) as u32;
+    let ignore = if d.pool.is_some() { "E:UDISKS_IGNORE=1\nE:UDISKS_SYSTEM=1\n" } else { "" };
+    let mut rec = alloc::format!("I:{}\n{}{}", usec, bus_rec, ignore);
+    if let Some((kind, guid)) = d.table {
+        match kind {
+            crate::fs::gpt::Kind::Gpt => rec.push_str(&alloc::format!("E:ID_PART_TABLE_TYPE=gpt\nE:ID_PART_TABLE_UUID={}\n", crate::fs::gpt::guid_string(&guid))),
+            crate::fs::gpt::Kind::Mbr => rec.push_str(&alloc::format!("E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID={:08x}\n", u32::from_le_bytes([guid[0], guid[1], guid[2], guid[3]]))),
+        }
+    } else if let Some(Some(f)) = fs.first().filter(|_| d.parts.is_empty()) {
+        // (a file system on the whole disk, no partition table: a "superfloppy" stick)
+        push_fs(&mut rec, f);
+    }
+    rec.push_str("G:systemd\nQ:systemd\nV:1\n");
+    let mut out = alloc::vec![BlockNode {
+        devpath: String::from(&blk["/sys".len()..]),
+        name: d.name.clone(),
+        minor,
+        devtype: "disk",
+        uevent: alloc::format!("MAJOR=8\nMINOR={}\nDEVNAME={}\nDEVTYPE=disk\nDISKSEQ={}\n", minor, d.name, d.id),
+        db: rec,
+    }];
+    for (p, f) in d.parts.iter().zip(fs.iter()) {
+        let pname = alloc::format!("{}{}", d.name, p.number);
+        let pminor = minor + p.number;
+        let label = p.entry.as_ref().map_or(String::new(), |e| e.name.clone());
+        let mut ue = alloc::format!("MAJOR=8\nMINOR={}\nDEVNAME={}\nDEVTYPE=partition\nDISKSEQ={}\nPARTN={}\n", pminor, pname, d.id, p.number);
+        if !label.is_empty() {
+            ue.push_str(&alloc::format!("PARTNAME={}\n", label));
+        }
+        let mut rec = alloc::format!("I:{}\n{}E:ID_PATH={}-part{}\n{}", usec, bus_rec.lines().filter(|l| !l.starts_with("E:ID_PATH")).map(|l| alloc::format!("{}\n", l)).collect::<String>(), path_id, p.number, ignore);
+        if let (Some(e), Some((kind, _))) = (&p.entry, d.table) {
+            if kind == crate::fs::gpt::Kind::Gpt {
+                rec.push_str(&alloc::format!(
+                    "E:ID_PART_ENTRY_SCHEME=gpt\nE:ID_PART_ENTRY_UUID={}\nE:ID_PART_ENTRY_TYPE={}\n",
+                    crate::fs::gpt::guid_string(&e.part_guid),
+                    crate::fs::gpt::guid_string(&e.type_guid)
+                ));
+                // wave13 G13C: encoded as udev's blkid builtin does (UDisks decodes it), and
+                // left out when it is only a partitioning tool's default name for the type
+                // and the file system has no label: Solid then names the volume by the
+                // drive ("<size> Internal Drive (<model>)"), not "Basic data partition"
+                let label_set = f.as_ref().is_some_and(|f| !f.label.is_empty());
+                if !e.name.is_empty() && (label_set || !super::udev_names::generic_part_name(&e.name)) {
+                    rec.push_str(&alloc::format!("E:ID_PART_ENTRY_NAME={}\n", super::udev_names::encode(&e.name)));
+                }
+            } else {
+                rec.push_str(&alloc::format!("E:ID_PART_ENTRY_SCHEME=dos\nE:ID_PART_ENTRY_TYPE=0x{:x}\n", e.mbr_type));
+            }
+        }
+        rec.push_str(&alloc::format!(
+            "E:ID_PART_ENTRY_NUMBER={}\nE:ID_PART_ENTRY_OFFSET={}\nE:ID_PART_ENTRY_SIZE={}\nE:ID_PART_ENTRY_DISK=8:{}\n",
+            p.number,
+            p.start / 512,
+            p.len / 512,
+            minor
+        ));
+        if let Some(f) = f {
+            push_fs(&mut rec, f);
+        }
+        rec.push_str("G:systemd\nQ:systemd\nV:1\n");
+        out.push(BlockNode { devpath: alloc::format!("{}/{}", &blk["/sys".len()..], pname), name: pname, minor: pminor, devtype: "partition", uevent: ue, db: rec });
+    }
+    out
+}
+
+/// The `ID_FS_*` lines of a file system.
+fn push_fs(rec: &mut String, f: &FsInfo) {
+    rec.push_str(&alloc::format!("E:ID_FS_TYPE={}\nE:ID_FS_USAGE=filesystem\nE:ID_FS_VERSION={}\n", f.ty, f.version));
+    if !f.uuid.is_empty() {
+        rec.push_str(&alloc::format!("E:ID_FS_UUID={}\nE:ID_FS_UUID_ENC={}\n", f.uuid, f.uuid));
+    }
+    if !f.label.is_empty() {
+        // (wave13 G13C: the _ENC form encoded as udev's, not the raw label)
+        rec.push_str(&alloc::format!("E:ID_FS_LABEL={}\nE:ID_FS_LABEL_ENC={}\n", udev_safe(&f.label), super::udev_names::encode(&f.label)));
+    }
+}
+// wave16 GM end
+
+/// Writes the block devices: for SCSI disk `sdX` (number `k`, from its name) the SCSI
+/// device `/sys/devices/pci0000:00/<controller>/ata<k+1>/host<k>/target<k>:0:0/<k>:0:0:0`
+/// (wave16 GM: a USB disk's below its USB interface, `.../usbB/B-P/B-P:1.I/host<k>/...`) with
 /// `block/sdX` (and `block/sdX/sdXN` for its partitions) below it, the `/sys/block`,
 /// `/sys/class/block` and `/sys/dev/block` links, the `/dev` nodes (group `disk`) and the
-/// udev records `/run/udev/data/b8:<minor>`. What a previous boot or partition table
-/// left that no longer exists is removed.
+/// udev records `/run/udev/data/b8:<minor>`. What a previous boot, a partition table or an
+/// unplugged disk left that no longer exists is removed.
 fn block_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::blockdev::Disk, Vec<Option<FsInfo>>)]) -> Result<(), i64> {
+    use crate::fs::blockdev::sd_index;
     let disk_gid = group_id(s, t.root, "disk", 6);
     let slot = disk_controller_slot();
     let ctrl = alloc::format!("/sys/devices/pci0000:00/{}", slot);
-    let names: Vec<String> = facts.iter().map(|(d, _)| d.name.clone()).collect();
+    let live = |d: &crate::fs::blockdev::Disk| !d.gone;
+    let names: Vec<String> = facts.iter().filter(|(d, _)| live(d)).map(|(d, _)| d.name.clone()).collect();
     let mut nodes: Vec<String> = Vec::new();
-    for (d, _) in facts {
+    for (d, _) in facts.iter().filter(|(d, _)| live(d)) {
         nodes.push(d.name.clone());
         for p in &d.parts {
             nodes.push(crate::fs::blockdev::part_name(&d.name, p.number as u32)); // wave15 GE: nvme0n1p1, not nvme0n11
         }
     }
-    let minors: Vec<String> = facts.iter().enumerate().filter(|(_, (d, _))| d.nvme.is_none()).flat_map(|(i, (d, _))| {
-        core::iter::once(alloc::format!("8:{}", i * 16)).chain(d.parts.iter().map(move |p| alloc::format!("8:{}", i * 16 + p.number as usize)))
+    let minors: Vec<String> = facts.iter().filter(|(d, _)| live(d) && d.nvme.is_none()).flat_map(|(d, _)| {
+        let k = sd_index(&d.name).unwrap_or(0);
+        core::iter::once(alloc::format!("8:{}", k * 16)).chain(d.parts.iter().map(move |p| alloc::format!("8:{}", k * 16 + p.number as usize)))
     }).collect();
+    // ATA places in use (the USB disks are below their USB interfaces)
+    let atas: Vec<String> = facts
+        .iter()
+        .filter(|(d, _)| live(d) && d.nvme.is_none() && d.endpoint != crate::ipc::protocol::ENDPOINT_USB_DISK)
+        .map(|(d, _)| alloc::format!("ata{}", sd_index(&d.name).unwrap_or(0) + 1))
+        .collect();
     // wave15 GE: the NVMe namespaces (`nvme0n1`, `nvme0n1p1`) and the controller
     nvme_tree(t, s, usec, facts, disk_gid)?;
     // What no longer exists
@@ -1968,34 +2142,45 @@ fn block_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::b
     remove_stale(t, s, "/sys/class/block", &|n| !nodes.iter().any(|x| x == n))?;
     remove_stale(t, s, "/sys/dev/block", &|n| n.starts_with("8:") && !minors.iter().any(|x| x == n))?;
     remove_stale(t, s, "/run/udev/data", &|n| n.starts_with("b8:") && !minors.iter().any(|x| &x[..] == &n[1..]))?;
-    remove_stale(t, s, &ctrl, &|n| n.starts_with("ata") && n[3..].parse::<usize>().map_or(false, |k| k == 0 || k > facts.len()))?;
+    remove_stale(t, s, &ctrl, &|n| n.starts_with("ata") && n[3..].parse::<usize>().is_ok() && !atas.iter().any(|x| x == n))?;
 
-    if !facts.is_empty() {
+    if !atas.is_empty() {
         t.file(s, &alloc::format!("{}/uevent", ctrl), "DRIVER=ahci\n")?;
         t.link(s, &alloc::format!("{}/subsystem", ctrl), "../../../bus/pci")?;
     }
     t.dir(s, "/sys/class/block")?;
     t.dir(s, "/sys/dev/block")?;
-    for (i, (d, fs)) in facts.iter().enumerate() {
-        if d.nvme.is_some() {
-            continue; // wave15 GE: nvme_tree
+    for (d, fs) in facts.iter() {
+        if d.nvme.is_some() || d.gone {
+            continue; // wave15 GE: nvme_tree; wave16 GM: unplugged
         }
-        let ata = alloc::format!("{}/ata{}", ctrl, i + 1);
-        let host = alloc::format!("{}/host{}", ata, i);
-        let target = alloc::format!("{}/target{}:0:0", host, i);
-        let dev = alloc::format!("{}/{}:0:0:0", target, i);
+        let k = sd_index(&d.name).unwrap_or(0);
+        let (dev, _, _, usb_attrs) = sd_place(k, d, &slot);
+        let host = String::from(dev.rsplitn(3, '/').nth(2).unwrap_or(""));
+        let target = String::from(dev.rsplitn(2, '/').nth(1).unwrap_or(""));
         let blk = alloc::format!("{}/block/{}", dev, d.name);
         let rel = &blk["/sys/".len()..];
-        t.file(s, &alloc::format!("{}/uevent", ata), "")?;
+        if usb_attrs.is_none() {
+            t.file(s, &alloc::format!("{}/uevent", host.rsplitn(2, '/').nth(1).unwrap_or("")), "")?;
+        }
         t.file(s, &alloc::format!("{}/uevent", host), "DEVTYPE=scsi_host\n")?;
         t.file(s, &alloc::format!("{}/uevent", target), "DEVTYPE=scsi_target\n")?;
         t.file(s, &alloc::format!("{}/uevent", dev), "DEVTYPE=scsi_device\nDRIVER=sd\nMODALIAS=scsi:t-0x00\n")?;
-        t.link(s, &alloc::format!("{}/subsystem", dev), "../../../../../../../bus/scsi")?;
+        let up_dev = "../".repeat(dev["/sys/".len()..].split('/').count());
+        t.link(s, &alloc::format!("{}/subsystem", dev), &alloc::format!("{}bus/scsi", up_dev))?;
         let model = if d.model.is_empty() { "Disk" } else { &d.model };
+        let (vendor, product, rev) = match &usb_attrs {
+            // wave16 GM: a USB disk's INQUIRY fields (udisks names the drive by them)
+            Some(a) => {
+                let mut it = a.split('|');
+                (String::from(it.next().unwrap_or("")), String::from(it.next().unwrap_or("")), String::from(it.next().unwrap_or("")))
+            }
+            None => (String::from("ATA     \n"), alloc::format!("{}\n", model), String::from("1.0\n")),
+        };
         for (f, v) in [
-            ("model", alloc::format!("{}\n", model)),
-            ("vendor", String::from("ATA     \n")),
-            ("rev", String::from("1.0\n")),
+            ("model", product),
+            ("vendor", vendor),
+            ("rev", rev),
             ("type", String::from("0\n")),
             ("state", String::from("running\n")),
             ("device_blocked", String::from("0\n")),
@@ -2003,10 +2188,11 @@ fn block_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::b
         ] {
             t.file(s, &alloc::format!("{}/{}", dev, f), &v)?;
         }
-        let minor = i * 16;
+        let views = sd_nodes(d, fs, usec, &slot);
+        let minor = views[0].minor;
         let sectors = d.bytes / 512;
         let ssz = d.sector_size;
-        t.file(s, &alloc::format!("{}/uevent", blk), &alloc::format!("MAJOR=8\nMINOR={}\nDEVNAME={}\nDEVTYPE=disk\nDISKSEQ={}\n", minor, d.name, i + 1))?;
+        t.file(s, &alloc::format!("{}/uevent", blk), &views[0].uevent)?;
         for (f, v) in [
             ("dev", alloc::format!("8:{}\n", minor)),
             ("size", alloc::format!("{}\n", sectors)),
@@ -2014,12 +2200,12 @@ fn block_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::b
             ("removable", alloc::format!("{}\n", d.removable as u8)),
             ("range", String::from("16\n")),
             ("ext_range", String::from("256\n")),
-            ("capability", String::from("0\n")),
+            ("capability", String::from(if d.removable { "1\n" } else { "0\n" })),
             ("hidden", String::from("0\n")),
             ("alignment_offset", String::from("0\n")),
             ("discard_alignment", String::from("0\n")),
-            ("diskseq", alloc::format!("{}\n", i + 1)),
-            ("events", String::from("\n")),
+            ("diskseq", alloc::format!("{}\n", d.id)),
+            ("events", String::from(if d.removable { "media_change\n" } else { "\n" })),
             ("events_async", String::from("\n")),
             ("events_poll_msecs", String::from("-1\n")),
             ("stat", String::from("       0        0        0        0        0        0        0        0        0        0        0        0        0        0        0        0        0\n")),
@@ -2031,8 +2217,8 @@ fn block_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::b
             ("queue/optimal_io_size", String::from("0\n")),
             ("queue/rotational", String::from("0\n")),
             ("queue/read_ahead_kb", String::from("128\n")),
-            ("queue/max_sectors_kb", String::from("256\n")),
-            ("queue/max_hw_sectors_kb", String::from("256\n")),
+            ("queue/max_sectors_kb", String::from(if usb_attrs.is_some() { "120\n" } else { "256\n" })),
+            ("queue/max_hw_sectors_kb", String::from(if usb_attrs.is_some() { "120\n" } else { "256\n" })),
             ("queue/discard_granularity", String::from("0\n")),
             ("queue/discard_max_bytes", String::from("0\n")),
             ("queue/discard_zeroes_data", String::from("0\n")),
@@ -2047,53 +2233,22 @@ fn block_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::b
         }
         let up = "../".repeat(rel.split('/').count());
         t.link(s, &alloc::format!("{}/subsystem", blk), &alloc::format!("{}class/block", up))?;
-        t.link(s, &alloc::format!("{}/device", blk), &alloc::format!("../../../{}:0:0:0", i))?;
+        t.link(s, &alloc::format!("{}/device", blk), &alloc::format!("../../../{}:0:0:0", k))?;
         t.link(s, &alloc::format!("/sys/block/{}", d.name), &alloc::format!("../{}", rel))?;
         t.link(s, &alloc::format!("/sys/class/block/{}", d.name), &alloc::format!("../../{}", rel))?;
         t.link(s, &alloc::format!("/sys/dev/block/8:{}", minor), &alloc::format!("../../{}", rel))?;
-        t.block_node(s, &alloc::format!("/dev/{}", d.name), super::blockdev::rdev(i, 0), disk_gid)?;
+        let idx = crate::fs::blockdev::by_ordinal(false, k).unwrap_or(k);
+        t.block_node(s, &alloc::format!("/dev/{}", d.name), super::blockdev::rdev(idx, 0), disk_gid)?;
         // Partitions of the table no longer there
         let parts: Vec<String> = d.parts.iter().map(|p| alloc::format!("{}{}", d.name, p.number)).collect();
         remove_stale(t, s, &blk, &|n| is_sd(n) && !parts.iter().any(|x| x == n))?;
-        let ignore = if d.pool.is_some() { "E:UDISKS_IGNORE=1\nE:UDISKS_SYSTEM=1\n" } else { "" };
-        let id_model = udev_safe(model);
-        let path_id = alloc::format!("pci-{}-ata-{}", slot, i + 1);
-        let mut rec = alloc::format!(
-            "I:{}\nE:ID_ATA=1\nE:ID_TYPE=disk\nE:ID_BUS=ata\nE:ID_MODEL={}\nE:ID_SERIAL={}_HYDRA{}\nE:ID_SERIAL_SHORT=HYDRA{}\nE:ID_PATH={}\nE:ID_PATH_TAG={}\n{}",
-            usec,
-            id_model,
-            id_model,
-            i,
-            i,
-            path_id,
-            path_id.replace([':', '.'], "_"),
-            ignore
-        );
-        if let Some((kind, guid)) = d.table {
-            match kind {
-                crate::fs::gpt::Kind::Gpt => rec.push_str(&alloc::format!("E:ID_PART_TABLE_TYPE=gpt\nE:ID_PART_TABLE_UUID={}\n", crate::fs::gpt::guid_string(&guid))),
-                crate::fs::gpt::Kind::Mbr => rec.push_str(&alloc::format!(
-                    "E:ID_PART_TABLE_TYPE=dos\nE:ID_PART_TABLE_UUID={:08x}\n",
-                    u32::from_le_bytes([guid[0], guid[1], guid[2], guid[3]])
-                )),
-            }
-        }
-        rec.push_str("G:systemd\nQ:systemd\nV:1\n");
-        t.file(s, &alloc::format!("/run/udev/data/b8:{}", minor), &rec)?;
-
-        for (p, fs) in d.parts.iter().zip(fs.iter()) {
-            let pname = alloc::format!("{}{}", d.name, p.number);
-            let pdir = alloc::format!("{}/{}", blk, pname);
+        t.file(s, &alloc::format!("/run/udev/data/b8:{}", minor), &views[0].db)?;
+        for (p, v) in d.parts.iter().zip(views.iter().skip(1)) {
+            let pdir = alloc::format!("/sys{}", v.devpath);
             let prel = &pdir["/sys/".len()..];
-            let pminor = minor + p.number as usize;
-            let label = p.entry.as_ref().map_or(String::new(), |e| e.name.clone());
-            let mut ue = alloc::format!("MAJOR=8\nMINOR={}\nDEVNAME={}\nDEVTYPE=partition\nDISKSEQ={}\nPARTN={}\n", pminor, pname, i + 1, p.number);
-            if !label.is_empty() {
-                ue.push_str(&alloc::format!("PARTNAME={}\n", label));
-            }
-            t.file(s, &alloc::format!("{}/uevent", pdir), &ue)?;
-            for (f, v) in [
-                ("dev", alloc::format!("8:{}\n", pminor)),
+            t.file(s, &alloc::format!("{}/uevent", pdir), &v.uevent)?;
+            for (f, val) in [
+                ("dev", alloc::format!("8:{}\n", v.minor)),
                 ("partition", alloc::format!("{}\n", p.number)),
                 ("start", alloc::format!("{}\n", p.start / 512)),
                 ("size", alloc::format!("{}\n", p.len / 512)),
@@ -2103,51 +2258,13 @@ fn block_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::b
                 ("stat", String::from("       0        0        0        0        0        0        0        0        0        0        0        0        0        0        0        0        0\n")),
                 ("inflight", String::from("       0        0\n")),
             ] {
-                t.file(s, &alloc::format!("{}/{}", pdir, f), &v)?;
+                t.file(s, &alloc::format!("{}/{}", pdir, f), &val)?;
             }
             t.link(s, &alloc::format!("{}/subsystem", pdir), &alloc::format!("../{}class/block", up))?;
-            t.link(s, &alloc::format!("/sys/class/block/{}", pname), &alloc::format!("../../{}", prel))?;
-            t.link(s, &alloc::format!("/sys/dev/block/8:{}", pminor), &alloc::format!("../../{}", prel))?;
-            t.block_node(s, &alloc::format!("/dev/{}", pname), super::blockdev::rdev(i, p.number), disk_gid)?;
-            let mut rec = alloc::format!("I:{}\nE:ID_PATH={}-part{}\n{}", usec, path_id, p.number, ignore);
-            if let (Some(e), Some((kind, _))) = (&p.entry, d.table) {
-                if kind == crate::fs::gpt::Kind::Gpt {
-                    rec.push_str(&alloc::format!(
-                        "E:ID_PART_ENTRY_SCHEME=gpt\nE:ID_PART_ENTRY_UUID={}\nE:ID_PART_ENTRY_TYPE={}\n",
-                        crate::fs::gpt::guid_string(&e.part_guid),
-                        crate::fs::gpt::guid_string(&e.type_guid)
-                    ));
-                    // wave13 G13C: encoded as udev's blkid builtin does (UDisks decodes it), and
-                    // left out when it is only a partitioning tool's default name for the type
-                    // and the file system has no label: Solid then names the volume by the
-                    // drive ("<size> Internal Drive (<model>)"), not "Basic data partition"
-                    let label_set = fs.as_ref().is_some_and(|f| !f.label.is_empty());
-                    if !e.name.is_empty() && (label_set || !super::udev_names::generic_part_name(&e.name)) {
-                        rec.push_str(&alloc::format!("E:ID_PART_ENTRY_NAME={}\n", super::udev_names::encode(&e.name)));
-                    }
-                } else {
-                    rec.push_str(&alloc::format!("E:ID_PART_ENTRY_SCHEME=dos\nE:ID_PART_ENTRY_TYPE=0x{:x}\n", e.mbr_type));
-                }
-            }
-            rec.push_str(&alloc::format!(
-                "E:ID_PART_ENTRY_NUMBER={}\nE:ID_PART_ENTRY_OFFSET={}\nE:ID_PART_ENTRY_SIZE={}\nE:ID_PART_ENTRY_DISK=8:{}\n",
-                p.number,
-                p.start / 512,
-                p.len / 512,
-                minor
-            ));
-            if let Some(f) = fs {
-                rec.push_str(&alloc::format!("E:ID_FS_TYPE={}\nE:ID_FS_USAGE=filesystem\nE:ID_FS_VERSION={}\n", f.ty, f.version));
-                if !f.uuid.is_empty() {
-                    rec.push_str(&alloc::format!("E:ID_FS_UUID={}\nE:ID_FS_UUID_ENC={}\n", f.uuid, f.uuid));
-                }
-                if !f.label.is_empty() {
-                    // (wave13 G13C: the _ENC form encoded as udev's, not the raw label)
-                    rec.push_str(&alloc::format!("E:ID_FS_LABEL={}\nE:ID_FS_LABEL_ENC={}\n", udev_safe(&f.label), super::udev_names::encode(&f.label)));
-                }
-            }
-            rec.push_str("G:systemd\nQ:systemd\nV:1\n");
-            t.file(s, &alloc::format!("/run/udev/data/b8:{}", pminor), &rec)?;
+            t.link(s, &alloc::format!("/sys/class/block/{}", v.name), &alloc::format!("../../{}", prel))?;
+            t.link(s, &alloc::format!("/sys/dev/block/8:{}", v.minor), &alloc::format!("../../{}", prel))?;
+            t.block_node(s, &alloc::format!("/dev/{}", v.name), super::blockdev::rdev(idx, p.number), disk_gid)?;
+            t.file(s, &alloc::format!("/run/udev/data/b8:{}", v.minor), &v.db)?;
         }
     }
     Ok(())
@@ -2375,7 +2492,7 @@ fn makedev(major: u64, minor: u64) -> u64 {
 /// `sda`): from the boot volume, see [`crate::arch::bootdisk`]. Absent when not so.
 fn boot_flag_files(t: &mut Tree, s: &mut ZfsServer, facts: &[(crate::fs::blockdev::Disk, Vec<Option<FsInfo>>)]) -> Result<(), i64> {
     let info = crate::arch::bootdisk::info();
-    let boot_disk = facts.iter().find(|(d, _)| d.pool.is_some()).map(|(d, _)| alloc::format!("{}
+    let boot_disk = facts.iter().find(|(d, _)| d.pool.is_some() && !d.gone).map(|(d, _)| alloc::format!("{}
 ", d.name));
     // wave11 GH: /run/hydra/nettest with the boot word nettest (hydra-live-setup then runs
     // hydra-nettest a minute after the session starts)
@@ -2441,3 +2558,137 @@ pub fn refresh_block_tree() {
         crate::kprintln!("[devices] rewriting the block devices failed at {}: errno {}", tree.at, -e);
     }
 }
+
+// wave16 GM begin
+/// The block nodes of disk `idx` (none for an NVMe namespace), from `facts`.
+fn nodes_of(facts: &[(crate::fs::blockdev::Disk, Vec<Option<FsInfo>>)], idx: usize, usec: u64) -> Vec<BlockNode> {
+    match facts.get(idx) {
+        Some((d, fs)) if d.nvme.is_none() => sd_nodes(d, fs, usec, &disk_controller_slot()),
+        _ => Vec::new(),
+    }
+}
+
+/// USB disks plugged in or pulled out (the USB driver's disk generation changed): the disk
+/// list is made again (`fs::blockdev::usb_rescan`), the USB and block parts of the device
+/// tree rewritten, and "remove" (the pulled disks, partitions first) and "add" (the new
+/// ones, the disk first) announced, as udev would after the kernel's events: udisks then
+/// shows or drops the drive.
+pub fn usb_hotplug() {
+    let usec = crate::arch::pit::ticks() * 10_000;
+    // The pulled disks' records while their USB places are still known
+    let before = block_facts();
+    let Some((added, removed)) = crate::fs::blockdev::usb_rescan() else { return };
+    if added.is_empty() && removed.is_empty() {
+        return;
+    }
+    let mut gone = Vec::new();
+    for &i in &removed {
+        let mut n: Vec<_> = before.get(i).filter(|(d, _)| d.nvme.is_none()).map(|(d, fs)| {
+            let mut d = d.clone();
+            d.gone = false;
+            sd_nodes(&d, fs, usec, &disk_controller_slot())
+        }).unwrap_or_default();
+        n.reverse();
+        gone.extend(n.iter().map(|b| b.record()));
+    }
+    super::hwinfo::capture_usb();
+    let facts = block_facts();
+    if let Some(root) = LINUX_ROOT.lock().clone() {
+        if let Ok(root_ino) = crate::fs::ZfsClient::resolve(0, root.as_bytes(), true) {
+            let mut tree = Tree { root: root_ino, changed: false, at: String::new() };
+            let (usb, usb_stale) = super::hwinfo::usb_part();
+            if let Err(e) = crate::fs::zfs::with_server(|s| {
+                hwinfo_stale(&mut tree, s, &usb_stale)?;
+                hwinfo_tree(&mut tree, s, usb)?;
+                block_tree(&mut tree, s, usec, &facts)
+            }) {
+                crate::kprintln!("[devices] rewriting the USB disks failed at {}: errno {}", tree.at, -e);
+            }
+        }
+    }
+    let mut new = Vec::new();
+    for &i in &added {
+        new.extend(nodes_of(&facts, i, usec).iter().map(|b| b.record()));
+    }
+    crate::lx::hotplug::announce_now("remove", &gone);
+    crate::lx::hotplug::announce_now("add", &new);
+}
+
+/// A writer closed disk `idx` (partition `part`, 0: the whole disk): "change" for it, as
+/// udev's `watch` rule sends on Linux, so udisks reads the new file system or table.
+pub fn announce_change(idx: usize, part: u32) {
+    let Some(d) = crate::fs::blockdev::disk(idx) else { return };
+    if d.gone || d.nvme.is_some() || LINUX_ROOT.lock().is_none() {
+        return;
+    }
+    let facts = block_facts();
+    let usec = crate::arch::pit::ticks() * 10_000;
+    let nodes = nodes_of(&facts, idx, usec);
+    let recs: Vec<_> = nodes.iter().filter(|b| part == 0 || b.name == crate::fs::blockdev::part_name(&d.name, part)).map(|b| b.record()).collect();
+    if !recs.is_empty() {
+        let recs = recs.clone();
+        // (from a task of its own: the closing program does not wait for the network service)
+        CHANGES.lock().push(recs);
+        if !CHANGE_TASK.swap(true, core::sync::atomic::Ordering::AcqRel) {
+            crate::task::spawn("uevent-change", change_task, crate::task::TaskPriority::Normal);
+        }
+    }
+}
+
+static CHANGES: spin::Mutex<Vec<Vec<crate::lx::uevent::DevRecord>>> = spin::Mutex::new(Vec::new());
+static CHANGE_TASK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn change_task() {
+    loop {
+        let next = CHANGES.lock().pop();
+        match next {
+            Some(r) => {
+                crate::lx::hotplug::announce_now("change", &r);
+            }
+            None => {
+                CHANGE_TASK.store(false, core::sync::atomic::Ordering::Release);
+                if CHANGES.lock().is_empty() || CHANGE_TASK.swap(true, core::sync::atomic::Ordering::AcqRel) {
+                    break;
+                }
+            }
+        }
+    }
+    crate::task::exit();
+}
+
+/// A rescan is wanted (the USB driver's disk generation changed).
+static USB_PENDING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static USB_TASK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The USB input task's reply word (`MSG_INPUT_REPLY` args[3]: 1 + the USB driver's disk
+/// generation; 0 from a driver without it): a change since the disk list was made starts
+/// the hot-plug task ([`usb_hotplug`]).
+pub fn usb_generation(word: u64) {
+    use core::sync::atomic::Ordering;
+    let seen = crate::fs::blockdev::USB_GEN_SEEN.load(Ordering::Relaxed);
+    if word == 0 || seen == u64::MAX || word - 1 == seen {
+        return;
+    }
+    USB_PENDING.store(true, Ordering::Release);
+    if !USB_TASK.swap(true, Ordering::AcqRel) {
+        crate::task::spawn("usb-disks", usb_task, crate::task::TaskPriority::Normal);
+    }
+}
+
+fn usb_task() {
+    use core::sync::atomic::Ordering;
+    loop {
+        // (a moment for the driver to finish with several disks plugged in together)
+        crate::task::sleep_ms(200);
+        USB_PENDING.store(false, Ordering::Release);
+        usb_hotplug();
+        if !USB_PENDING.load(Ordering::Acquire) {
+            USB_TASK.store(false, Ordering::Release);
+            if !USB_PENDING.load(Ordering::Acquire) || USB_TASK.swap(true, Ordering::AcqRel) {
+                break;
+            }
+        }
+    }
+    crate::task::exit();
+}
+// wave16 GM end

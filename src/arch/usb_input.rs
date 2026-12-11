@@ -68,6 +68,7 @@ fn input_task() {
             let leds = crate::ipc::protocol::INPUT_READ_LEDS | crate::arch::keyboard::shown_leds() as u64;
             match service::call_queued(ENDPOINT_INPUT_DEV, Message::with_args(MSG_INPUT_READ, [leds, 0, 0, 0]), service::CALL_TIMEOUT_TICKS) {
                 Ok(r) if r.label == MSG_INPUT_REPLY && (r.args[0] as i64) >= 0 => {
+                    crate::compat::linux::devices::usb_generation(r.args[3]); // wave16 GM: USB disks plugged in or out
                     if let Some(w) = service::window(ENDPOINT_INPUT_DEV) {
                         let n = (r.args[1] as usize).min(w.len() / 8);
                         records.extend_from_slice(&w[..n * 8]);

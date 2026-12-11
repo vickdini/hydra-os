@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w16_m"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group M's host unit tests (wave 16): the file system probes of USB sticks (FAT, NTFS, exFAT labels and serials) and usb-driver's periodic root port look (stale change bits, Cold Attach Status, warm reset refills)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
