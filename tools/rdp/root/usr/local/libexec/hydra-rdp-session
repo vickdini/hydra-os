@@ -109,13 +109,25 @@ started=0
 gstarted=0
 log "starting (port $PORT, user $ME)"
 state "starting"
+KLOG=$XDG_RUNTIME_DIR/hydra-rdp-krdp.log
+# Stops the gate (nothing may be passed on to a port that is not, or no longer, KRdp's)
+stop_gate() {
+    [ -n "$GATE" ] || return 0
+    stop_pids "$GATE"
+    wait "$GATE" 2>/dev/null
+    GATE=""
+}
 while [ -f "$CONF/enabled" ] && [ "$(cat "$CONF/user" 2>/dev/null)" = "$ME" ]; do
     # The session is gone (KWin's socket): stop
     [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] || break
     if [ -z "$SRV" ] || ! kill -0 "$SRV" 2>/dev/null; then
+        # KRdp's port is free again from now on: someone else could take it, so the gate
+        # stops at once, before any waiting
+        stop_gate
         if [ -n "$SRV" ]; then
             wait "$SRV" 2>/dev/null
             log "krdpserver ended (status $?)"
+            SRV=""
             state "starting"
             if [ $((SECONDS - started)) -gt 300 ]; then fails=1; else fails=$((fails + 1)); fi
         fi
@@ -128,28 +140,45 @@ while [ -f "$CONF/enabled" ] && [ "$(cat "$CONF/user" 2>/dev/null)" = "$ME" ]; d
         # ends at once, and the next start picks another
         INNER=$(( 20000 + (RANDOM * 32768 + RANDOM) % 40000 ))
         [ "$INNER" = "$PORT" ] && INNER=$((INNER + 1))
-        # (9>&-: the children must not hold the lock after this script ends)
-        krdpserver --address 127.0.0.1 --port "$INNER" --certificate "$CRT" --certificate-key "$KEY" 9>&- &
+        # (9>&-: the children must not hold the lock after this script ends; its output goes
+        # to a file of its own, where its "Listening" line is looked for after line $kl)
+        kl=$(cat "$KLOG" 2>/dev/null | wc -l)
+        echo "--- $(date '+%F %T') krdpserver on 127.0.0.1:$INNER" >> "$KLOG"
+        krdpserver --address 127.0.0.1 --port "$INNER" --certificate "$CRT" --certificate-key "$KEY" >>"$KLOG" 2>&1 9>&- &
         SRV=$!
         started=$SECONDS
         log "krdpserver started (pid $SRV, 127.0.0.1:$INNER)"
-        # It ends within a moment when it cannot listen
-        nap 3
-        kill -0 "$SRV" 2>/dev/null || continue
+        # The gate passes connections on only once KRdp itself says it listens on that port
+        # (then the port is KRdp's: no one else can hold it while it does). Hydra has no
+        # /proc/net/tcp to check it from outside.
+        ok=""
+        for i in $(seq 20); do
+            kill -0 "$SRV" 2>/dev/null || break
+            if tail -n +$((kl + 1)) "$KLOG" 2>/dev/null | grep -q "Listening for connections on .*127\.0\.0\.1.* $INNER\$"; then ok=1; break; fi
+            nap 0.5
+        done
+        if [ -z "$ok" ]; then
+            log "krdpserver did not listen on 127.0.0.1:$INNER"
+            stop_pids "$SRV"
+            continue
+        fi
     fi
     if [ -n "$GATE" ] && [ "$GATE_TO" != "$INNER" ]; then
-        stop_pids "$GATE"
-        wait "$GATE" 2>/dev/null
-        GATE=""
+        stop_gate
         gfails=0
     fi
     if [ -z "$GATE" ] || ! kill -0 "$GATE" 2>/dev/null; then
         if [ -n "$GATE" ]; then
             wait "$GATE" 2>/dev/null
-            log "gate ended (status $?)"
+            st=$?
+            log "gate ended (status $st)"
+            GATE=""
             if [ $((SECONDS - gstarted)) -gt 300 ]; then gfails=1; else gfails=$((gfails + 1)); fi
-            state "starting"
+            # (status 3: the port is taken, e.g. by another user's program: shown by
+            # hydra-rdp on and status)
+            if [ "$st" = 3 ]; then state "failed: port $PORT is in use by another program"; else state "starting"; fi
             backoff "$gfails"
+            continue
         fi
         /usr/local/libexec/hydra-rdp-gate --listen "$PORT" --to "$INNER" 9>&- &
         GATE=$!

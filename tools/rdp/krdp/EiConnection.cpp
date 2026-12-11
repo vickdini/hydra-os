@@ -114,6 +114,8 @@ EiConnection::~EiConnection()
     ei_dispatch(m_ei);
 
     m_devices.clear();
+    // (the notifier watches libei's fd: gone before libei closes it)
+    m_eisNotifier.reset();
     ei_disconnect(m_ei);
     while (auto event = ei_get_event(m_ei)) {
         ei_event_unref(event);

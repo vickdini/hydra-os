@@ -19,7 +19,7 @@ or mouse of its own.
   answered by xdg-desktop-portal-kde), which gives a PipeWire stream of the screen and an input
   channel (libei/EIS). It encodes H.264 (AVC420, x264 in software) and sends it over RDP's
   graphics pipeline. The clipboard (text) is shared both ways.
-* **Hydra's KRdp package** (`krdp 6.6.4-0ubuntu1hydra3`, built by `tools/rdp/krdp/`): Ubuntu's
+* **Hydra's KRdp package** (`krdp 6.6.4-0ubuntu1hydra4`, built by `tools/rdp/krdp/`): Ubuntu's
   6.6.4 sends keys and mouse through the portal's `Notify*` D-Bus calls, and xdg-desktop-portal
   handles each call in a thread of its own, so under load keys arrived out of order
   ("RDP-INPUT-OK" became "rDP_INP-uOTK"). KRdp 6.8 moved to libei for this reason; Hydra's
@@ -32,13 +32,21 @@ or mouse of its own.
   of a fixed Ubuntu version.
 * **KRdp listens only on 127.0.0.1**, on a port picked at random each time it starts (another
   user of the same computer cannot take it in advance; if someone holds it anyway, KRdp
-  cannot listen, ends, and the next start picks another). In front of it `hydra-rdp-gate` (a
+  cannot listen, ends, and the next start picks another). The gate passes connections on
+  only after KRdp has said it listens on that port, and stops the moment KRdp ends, so
+  nothing is ever forwarded to a port someone else might have taken. In front of it `hydra-rdp-gate` (a
   small Python relay) listens on port 3389 and lets through only connections from private
   addresses: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 (link-local),
   loopback, and the IPv6 equivalents fc00::/7 and fe80::/10. Anything else is closed at once
-  and logged. Per address (an IPv6 address counts by its /64 network) it allows at most 20
-  new connections a minute and 4 at the same time; a client that sends nothing within 45 s
-  is dropped before KRdp sees it, and TCP keepalive notices clients that vanished.
+  and logged. Per address it allows at most 20 new connections a minute, 4 passed on to KRdp
+  at the same time and 8 more that have not sent anything yet; a client that sends nothing
+  within 20 s is dropped before KRdp sees it, one that stops reading for a minute is dropped,
+  and TCP keepalive notices clients that vanished. An IPv6 address counts by its /64
+  network (one host can take many addresses there), so all IPv6 computers of one home
+  network share these limits and one of them could use them up for the others; IPv4
+  addresses each count alone. If port 3389 is already taken by another program (for
+  example another user's), the gate does not start: `hydra-rdp on` and `hydra-rdp status`
+  say "port 3389 is in use by another program".
 * **Login:** the RDP user name and password are the desktop user's own (KRdp's "system user"
   mode, checked with PAM). Only the user who owns the shared desktop can log in: KRdp
   compares the user name with the desktop's owner before it asks PAM, so another account's
@@ -73,7 +81,7 @@ or mouse of its own.
 | File | What it does |
 |---|---|
 | `/usr/local/sbin/hydra-rdp` | `on`, `off`, `status`, `autologin on/off` (run with sudo) |
-| `/usr/local/libexec/hydra-rdp-session` | started at login by `/etc/xdg/autostart/hydra-rdp.desktop`: when RDP is on for this user, keeps the gate and krdpserver running; log in `$XDG_RUNTIME_DIR/hydra-rdp.log` |
+| `/usr/local/libexec/hydra-rdp-session` | started at login by `/etc/xdg/autostart/hydra-rdp.desktop`: when RDP is on for this user, keeps the gate and krdpserver running; log in `$XDG_RUNTIME_DIR/hydra-rdp.log`, krdpserver's own output in `$XDG_RUNTIME_DIR/hydra-rdp-krdp.log` |
 | `/usr/local/libexec/hydra-rdp-gate` | the private-address relay on port 3389 |
 | `/etc/xdg/plasma-workspace/env/hydra-rdp.sh` | OpenGL compositing for the RDP user's sessions |
 | `/etc/xdg/plasma-workspace/shutdown/hydra-rdp-stop.sh` | stops the server and gate at logout |
@@ -91,8 +99,8 @@ through systemd, which Hydra does not have, and could make it listen on all addr
 
 ```
 # once, as root in an Ubuntu 26.04 root with deb-src lines (installs krdp's build deps):
-bash tools/rdp/krdp/build-krdp.sh WORK_DIR OUT_DIR   # -> krdp_6.6.4-0ubuntu1hydra3_amd64.deb
-KRDP_DEB=OUT_DIR/krdp_6.6.4-0ubuntu1hydra3_amd64.deb bash tools/rdp/make-payload.sh [PAYLOAD_DIR]
+bash tools/rdp/krdp/build-krdp.sh WORK_DIR OUT_DIR   # -> krdp_6.6.4-0ubuntu1hydra4_amd64.deb
+KRDP_DEB=OUT_DIR/krdp_6.6.4-0ubuntu1hydra4_amd64.deb bash tools/rdp/make-payload.sh [PAYLOAD_DIR]
                                          # -> hydra-rdp-files.tar.gz + .sha256 (default scratch/)
 ```
 
@@ -189,7 +197,7 @@ the computer (or restart it and log in) before connecting.
 | Password | PAM login of the desktop's own user; accounts without a password are refused by `hydra-rdp on` |
 | No guest | one account, the desktop owner; KRdp's extra users list is cleared |
 | TLS | always; per-computer certificate; fingerprint shown by `hydra-rdp status` |
-| Password guessing | 20 new connections a minute and 4 open at once per address (IPv6 per /64); silent clients dropped after 45 s; PAM's own delay |
+| Password guessing | 20 new connections a minute, 4 passed on and 8 waiting at once per address (IPv6 per /64); silent clients dropped after 20 s; PAM's own delay |
 | Remote control without asking | only KRdp's app ID is allowed in advance, only while RDP is on |
 | Turning it off | `sudo hydra-rdp off` |
 

@@ -77,6 +77,15 @@ class Concurrent(unittest.TestCase):
         r.leave("b")
         self.assertEqual(r.active, {})
 
+    def test_pending_counted_apart(self):
+        r = gate.Rate(100, max_conn=1, max_pending=2)
+        self.assertEqual([r.enter_pending("a"), r.enter_pending("a"), r.enter_pending("a")], [True, True, False])
+        self.assertTrue(r.enter("a"))  # (slots of connections passed on are separate)
+        r.leave_pending("a")
+        r.leave_pending("a")
+        r.leave("a")
+        self.assertEqual((r.active, r.pending), ({}, {}))
+
 
 async def read_closed(r):
     """What a closed connection reads: b"" (a reset, when the gate closed it with our bytes unread, counts as b"")."""
@@ -242,6 +251,44 @@ class Relay(unittest.TestCase):
             return d, active
 
         self.assertEqual(asyncio.run(run()), (b"", {}))
+
+    def test_silent_clients_do_not_take_the_relayed_slots(self):
+        async def run():
+            async def echo(r, w):
+                d = await r.read(65536)
+                w.write(d)
+                await w.drain()
+                w.close()
+
+            back = await asyncio.start_server(echo, "127.0.0.1", 0)
+            rate = gate.Rate(50, max_conn=1, max_pending=3)
+            front = await asyncio.start_server(
+                lambda r, w: gate.serve(back.sockets[0].getsockname()[1], rate, r, w, first=5), "127.0.0.1", 0)
+            port = front.sockets[0].getsockname()[1]
+            silent = [await asyncio.open_connection("127.0.0.1", port) for _ in range(2)]
+            await asyncio.sleep(0.2)
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(b"hi")
+            got = await asyncio.wait_for(r.read(10), 5)
+            w.close()
+            for _, sw in silent:
+                sw.close()
+            front.close()
+            back.close()
+            return got
+
+        self.assertEqual(asyncio.run(run()), b"hi")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux bind semantics (the gate runs on Linux)")
+    def test_port_taken_exits_3(self):
+        async def run():
+            taken = await asyncio.start_server(lambda r, w: w.close(), "0.0.0.0", 0)
+            port = taken.sockets[0].getsockname()[1]
+            rc = await gate.main(["--listen", str(port), "--to", str(free_port())])
+            taken.close()
+            return rc
+
+        self.assertEqual(asyncio.run(run()), 3)
 
     def test_keepalive_is_set(self):
         s = socket.socket()

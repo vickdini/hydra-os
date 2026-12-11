@@ -12,7 +12,7 @@ import shutil
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION = "6.6.4-0ubuntu1hydra3"
+VERSION = "6.6.4-0ubuntu1hydra4"
 
 
 def edit(path, pairs):
@@ -51,9 +51,11 @@ def main():
          "    // Hydra: input through libei when the portal offers it (events stay in order)\n"
          "    QString mappingId;\n"
          "    std::unique_ptr<EiConnection> eiConnection;\n"
-         "    // (while ConnectToEIS is pending, input waits: a key pressed through the portal and\n"
-         "    // released through libei would stay down)\n"
+         "    // (while ConnectToEIS is pending, input is dropped: a key pressed through the portal\n"
+         "    // and released through libei would stay down)\n"
          "    bool eisPending = false;\n"
+         "    // (the session has ended: a late ConnectToEIS reply is not used)\n"
+         "    bool closed = false;\n"
          "};"),
         # Keys still down are released through libei; the portal calls only without it
         ("    // Make sure to clear any modifier keys that were pressed when the session closed, otherwise\n",
@@ -81,10 +83,17 @@ def main():
          "            setStarted(true);\n\n"
          "            // Hydra: input through libei; without it, the portal's Notify calls as before\n"
          "            d->eisPending = true;\n"
+         "            connect(this, &PortalSession::error, this, [this] {\n"
+         "                d->closed = true;\n"
+         "                d->eisPending = false;\n"
+         "            });\n"
          "            auto eisWatcher = new QDBusPendingCallWatcher(d->remoteInterface->ConnectToEIS(d->sessionPath, QVariantMap{}), this);\n"
          "            connect(eisWatcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *eisWatcher) {\n"
          "                eisWatcher->deleteLater();\n"
          "                d->eisPending = false;\n"
+         "                if (d->closed) {\n"
+         "                    return;\n"
+         "                }\n"
          "                const QDBusPendingReply<QDBusUnixFileDescriptor> eisReply = *eisWatcher;\n"
          "                if (eisReply.isError()) {\n"
          "                    qCWarning(KRDP) << \"No libei input, using the portal's calls:\" << eisReply.error().message();\n"
@@ -109,6 +118,12 @@ def main():
     # Only the owner of the desktop may log in with a password (KRdp's own check, which must be
     # there), PAM is told the user name at the start and must still name the same user at the
     # end, and its handle is freed (KRdp 6.6 never calls pam_end)
+    edit(os.path.join(src, "src", "PortalSession.cpp"), [
+        ("void PortalSession::onSessionClosed()\n{\n",
+         "void PortalSession::onSessionClosed()\n{\n"
+         "    d->closed = true;\n"
+         "    d->eisPending = false;\n"),
+    ])
     edit(os.path.join(src, "src", "RdpConnection.cpp"), [
         ("#include <security/pam_appl.h>\n", "#include <security/pam_appl.h>\n\n#include <QScopeGuard>\n"),
         ("    pam_status = pam_start(\"login\", 0, &info.pamc, &info.handle);\n",
@@ -142,7 +157,8 @@ def main():
              "    NotifyKeyboardKeycode calls under load (keys typed out of order).\n"
              "  * Strip a DOMAIN\\ or .\\ prefix from the user name (upstream d6b12bf5).\n"
              "  * PAM: the user name given to pam_start and checked again after\n"
-             "    authentication; pam_end.\n\n"
+             "    authentication; pam_end.\n"
+             "  * A ConnectToEIS reply after the session ended is not used.\n\n"
              " -- Hydra OS <hydra@localhost>  Fri, 11 Dec 2026 20:00:00 +0100\n\n")
     with open(os.path.join(src, "debian", "changelog"), "w", encoding="utf-8") as f:
         f.write(entry + old)
