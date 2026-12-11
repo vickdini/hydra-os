@@ -9,3 +9,4 @@ userland/hydra-install/* text eol=lf
 userland/hydra-install/*.png binary
 tools/diag/** text eol=lf
 tools/remote/** text eol=lf
+tools/rdp/** text eol=lf

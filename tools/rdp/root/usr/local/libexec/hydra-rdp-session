@@ -1,0 +1,102 @@
+#!/bin/bash
+# hydra-rdp-session: Hydra's remote desktop in a user's Plasma session (wave 16, group 16-V).
+# Started by the session's autostart (/etc/xdg/autostart/hydra-rdp.desktop) and by
+# `hydra-rdp on` for a session that already runs. Does nothing unless remote desktop is on for
+# this user (/etc/hydra/rdp/user names them; `sudo hydra-rdp on` writes it).
+#
+# There is no systemd user manager on Hydra, which starts and restarts krdpserver elsewhere:
+# this script does it. It runs
+#   - hydra-rdp-gate on port 3389 (only private addresses, rate limit), and
+#   - krdpserver on 127.0.0.1:3390 with the user's own password (PAM) and the TLS
+#     certificate made by hydra-rdp on,
+# and starts either again when it ends (after 2 s, then longer when it keeps failing), until
+# remote desktop is turned off or the session ends. One copy per user (a lock).
+#
+#   hydra-rdp-session [--foreground]
+set -u
+CONF=/etc/hydra/rdp
+ME=$(id -un)
+[ -f "$CONF/enabled" ] || exit 0
+[ "$(cat "$CONF/user" 2>/dev/null)" = "$ME" ] || exit 0
+[ -n "${XDG_RUNTIME_DIR:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ] || exit 0
+command -v krdpserver >/dev/null 2>&1 || exit 0
+
+if [ "${1:-}" != "--foreground" ]; then
+    setsid "$0" --foreground </dev/null >>"$XDG_RUNTIME_DIR/hydra-rdp.log" 2>&1 &
+    exit 0
+fi
+
+exec 9>"$XDG_RUNTIME_DIR/hydra-rdp.lock"
+flock -n 9 || exit 0
+log() { echo "$(date '+%F %T') hydra-rdp-session: $*"; }
+DATA=$HOME/.local/share/hydra-rdp
+CRT=$DATA/rdp.crt
+KEY=$DATA/rdp.key
+PORT=$(cat "$CONF/port" 2>/dev/null || echo 3389)
+[[ $PORT =~ ^[0-9]+$ ]] || PORT=3389
+INNER=$(( PORT == 3390 ? 3391 : 3390 ))
+
+# KRdp's own settings: the user's password through PAM ("system user"), no users of its own
+# (no second password, no guest), the session shared (the local screen shows the same)
+cfg=$HOME/.config/krdpserverrc
+mkdir -p "$HOME/.config"
+if command -v kwriteconfig6 >/dev/null 2>&1; then
+    kwriteconfig6 --file krdpserverrc --group General --key SystemUserEnabled --type bool true
+    kwriteconfig6 --file krdpserverrc --group General --key Users --delete
+fi
+
+# The portal asks the person at the screen before it lets a program see the screen and use the
+# input devices. Nobody may be there: KRdp is allowed in advance (what System Settings' page
+# does), for the app IDs the portal may give it
+allow() {
+    gdbus call --session --dest org.freedesktop.impl.portal.PermissionStore \
+        --object-path /org/freedesktop/impl/portal/PermissionStore \
+        --method org.freedesktop.impl.portal.PermissionStore.SetPermission \
+        kde-authorized true remote-desktop "$1" "['yes']" >/dev/null 2>&1
+}
+for id in org.kde.krdpserver org.kde.krdp-server ""; do allow "$id"; done
+
+stop_all() {
+    [ -n "${GATE:-}" ] && kill "$GATE" 2>/dev/null
+    [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null
+    exit 0
+}
+trap stop_all TERM INT HUP
+
+GATE=""
+SRV=""
+fails=0
+log "starting (port $PORT, user $ME)"
+while [ -f "$CONF/enabled" ] && [ "$(cat "$CONF/user" 2>/dev/null)" = "$ME" ]; do
+    # The session is gone (KWin's socket): stop
+    [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] || break
+    if [ -z "$GATE" ] || ! kill -0 "$GATE" 2>/dev/null; then
+        /usr/local/libexec/hydra-rdp-gate --listen "$PORT" --to "$INNER" &
+        GATE=$!
+    fi
+    if [ -z "$SRV" ] || ! kill -0 "$SRV" 2>/dev/null; then
+        if [ -n "$SRV" ]; then
+            wait "$SRV" 2>/dev/null
+            log "krdpserver ended (status $?)"
+            fails=$((fails + 1))
+        fi
+        if [ ! -r "$CRT" ] || [ ! -r "$KEY" ]; then
+            log "no TLS certificate in $DATA (run: sudo hydra-rdp on)"
+            break
+        fi
+        # (back off when it keeps failing: 2 s, 4 s ... at most a minute)
+        d=$(( fails < 5 ? 1 << fails : 60 ))
+        [ "$fails" -gt 0 ] && sleep "$((d > 60 ? 60 : d))"
+        krdpserver --address 127.0.0.1 --port "$INNER" --certificate "$CRT" --certificate-key "$KEY" &
+        SRV=$!
+        log "krdpserver started (pid $SRV)"
+    fi
+    # (a long quiet run resets the back-off)
+    sleep 2
+    if [ "$fails" -gt 0 ] && kill -0 "$SRV" 2>/dev/null; then
+        start=${start:-$SECONDS}
+        [ $((SECONDS - start)) -gt 300 ] && { fails=0; unset start; }
+    fi
+done
+log "stopping"
+stop_all

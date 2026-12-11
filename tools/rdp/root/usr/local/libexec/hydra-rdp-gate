@@ -1,0 +1,130 @@
+#!/usr/bin/python3
+"""hydra-rdp-gate: the only door to Hydra's remote desktop (wave 16, group 16-V).
+
+KRdp (krdpserver) listens on 127.0.0.1 only. This relay listens on the RDP port (3389) of
+every address and passes a connection on to KRdp only when it comes from a private address
+(home and office networks: 10/8, 172.16/12, 192.168/16, link-local, loopback, IPv6 ULA and
+link-local; the same list as the SSH server of 16-R). Every other connection is closed at once
+and logged. Besides that, at most RATE new connections a minute per address (a password
+guesser on the network is slowed down; KRdp itself checks the password through PAM).
+
+    hydra-rdp-gate [--listen PORT] [--to PORT] [--rate N]
+
+Runs in the user's desktop session, started by hydra-rdp-session. Logs to stderr.
+"""
+import argparse
+import asyncio
+import ipaddress
+import socket
+import sys
+import time
+
+PRIVATE = [ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8",
+    "::1/128", "fe80::/10", "fc00::/7")]
+
+
+def allowed(addr):
+    """Whether a peer address (text, IPv4 or IPv6, maybe IPv4-mapped or with a zone) may connect."""
+    try:
+        ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return any(ip.version == n.version and ip in n for n in PRIVATE)
+
+
+class Rate:
+    """At most `limit` new connections per address in any `window` seconds."""
+
+    def __init__(self, limit, window=60.0, clock=time.monotonic):
+        self.limit, self.window, self.clock = limit, window, clock
+        self.seen = {}
+
+    def ok(self, addr):
+        now = self.clock()
+        times = [t for t in self.seen.get(addr, []) if now - t < self.window]
+        if len(times) >= self.limit:
+            self.seen[addr] = times
+            return False
+        times.append(now)
+        self.seen[addr] = times
+        if len(self.seen) > 4096:  # forget quiet addresses
+            self.seen = {a: ts for a, ts in self.seen.items() if ts and now - ts[-1] < self.window}
+        return True
+
+
+def log(msg):
+    print("hydra-rdp-gate: " + msg, file=sys.stderr, flush=True)
+
+
+async def pipe(reader, writer):
+    try:
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+    except (ConnectionError, OSError):
+        pass
+    finally:
+        try:
+            if writer.can_write_eof():
+                writer.write_eof()
+        except (OSError, RuntimeError):
+            pass
+
+
+async def serve(to_port, rate, reader, writer):
+    peer = writer.get_extra_info("peername") or ("?", 0)
+    addr = str(peer[0])
+    if not allowed(addr):
+        log(f"refused {addr}: not a private address")
+        writer.close()
+        return
+    if not rate.ok(addr):
+        log(f"refused {addr}: more than {rate.limit} connections a minute")
+        writer.close()
+        return
+    try:
+        ur, uw = await asyncio.open_connection("127.0.0.1", to_port)
+    except OSError as e:
+        log(f"{addr}: the remote desktop server does not answer ({e})")
+        writer.close()
+        return
+    sock = writer.get_extra_info("socket")
+    for s in (sock, uw.get_extra_info("socket")):
+        if s is not None:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    log(f"connection from {addr}")
+    await asyncio.gather(pipe(reader, uw), pipe(ur, writer))
+    for w in (uw, writer):
+        w.close()
+    log(f"{addr} disconnected")
+
+
+async def main(argv):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--listen", type=int, default=3389)
+    ap.add_argument("--to", type=int, default=3390)
+    ap.add_argument("--rate", type=int, default=20)
+    a = ap.parse_args(argv)
+    rate = Rate(a.rate)
+    servers = []
+    # IPv4 and IPv6 sockets of their own (Hydra's IPv6 sockets need not take IPv4 too)
+    for host in ("0.0.0.0", "::"):
+        try:
+            servers.append(await asyncio.start_server(lambda r, w: serve(a.to, rate, r, w), host, a.listen, reuse_address=True))
+        except OSError as e:
+            log(f"cannot listen on [{host}]:{a.listen}: {e}")
+    if not servers:
+        return 1
+    log(f"listening on port {a.listen}, passing private addresses on to 127.0.0.1:{a.to}")
+    await asyncio.gather(*(s.serve_forever() for s in servers))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main(sys.argv[1:])))

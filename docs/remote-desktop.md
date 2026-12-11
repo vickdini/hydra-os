@@ -1,0 +1,171 @@
+# Remote desktop (RDP) into Hydra's KDE desktop
+
+Wave 16, group 16-V. The goal: you sit at a Windows PC, open **Remote Desktop Connection**
+(`mstsc`), and use the KDE desktop of a Hydra computer (the NUC) that has no screen, keyboard
+or mouse of its own.
+
+## How it works
+
+```
+ Windows PC                      Hydra computer (one user's KDE session)
+ mstsc ── TLS ──> :3389  hydra-rdp-gate ──> 127.0.0.1:3390  krdpserver ──portal──> KWin
+                         (private addresses   (KRdp 6.6, TLS,       │  screencast (PipeWire,
+                          only, rate limit)    user's password)     │  OpenGL compositing)
+                                                                    └─ input (libei / EIS)
+```
+
+* **KRdp** (`krdpserver`, Plasma's own RDP server, Ubuntu package `krdp`) runs inside the
+  user's desktop session. It asks KWin for the screen through the XDG desktop portal
+  (`org.freedesktop.portal.RemoteDesktop`, answered by xdg-desktop-portal-kde), which gives a
+  PipeWire stream of the screen and an input channel (libei). It encodes H.264 (AVC420) and
+  sends it over RDP's graphics pipeline.
+* **KRdp listens only on 127.0.0.1.** In front of it `hydra-rdp-gate` (a small Python relay)
+  listens on port 3389 and lets through only connections from private addresses:
+  10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 (link-local), loopback, and the
+  IPv6 equivalents fc00::/7 and fe80::/10. Anything else is closed at once and logged. It also
+  allows at most 20 new connections a minute per address (password guessing).
+* **Login:** the RDP user name and password are the desktop user's own (KRdp's "system user"
+  mode, checked with PAM). Only the user who owns the shared desktop can log in, and there
+  is no guest access.
+* **TLS:** always on. `hydra-rdp on` makes a self-signed certificate (RSA 3072, 10 years) for
+  this computer, kept in `~USER/.local/share/hydra-rdp/` (key readable by the user only). KRdp
+  does not do NLA (CredSSP); TLS carries the login.
+* **Nothing listens until you turn it on.** The files are installed but inactive while
+  `/etc/hydra/rdp/enabled` is missing. `hydra-rdp off` stops everything at once.
+* **Screen sharing on Hydra** needed three things, now part of the system:
+  1. PipeWire starts before KWin (`/etc/xdg/plasma-workspace/env/hydra-pipewire.sh`, written
+     by the kernel at boot; `src/compat/linux/devices.rs`). KWin connects to PipeWire only
+     once, at start-up.
+  2. KWin must composite with OpenGL (Mesa llvmpipe, or crocus/iris on Intel graphics) for
+     screencasts. Hydra normally sets `KWIN_COMPOSE=Q` (QPainter, cheaper on the CPU). When
+     remote desktop is on for this user, `/etc/xdg/plasma-workspace/env/hydra-rdp.sh` clears
+     it, so that user's sessions draw with OpenGL. Other users and sessions are unchanged.
+  3. DMA-BUF objects answer `lseek(fd, 0, SEEK_END)` with their size, as Linux does
+     (`src/lx/obj.rs`). Mesa uses it when it imports a screen buffer.
+* **Screen without a monitor:** Hydra's display server always offers one connected output at
+  the firmware framebuffer's mode, so KWin has a screen to share even with no monitor plugged
+  in. (On the NUC this depends on the firmware setting up a framebuffer without a monitor;
+  see "Open points".)
+
+### Files
+
+| File | What it does |
+|---|---|
+| `/usr/local/sbin/hydra-rdp` | `on`, `off`, `status`, `autologin on/off` (run with sudo) |
+| `/usr/local/libexec/hydra-rdp-session` | started at login by `/etc/xdg/autostart/hydra-rdp.desktop`: when RDP is on for this user, keeps the gate and krdpserver running; log in `$XDG_RUNTIME_DIR/hydra-rdp.log` |
+| `/usr/local/libexec/hydra-rdp-gate` | the private-address relay on port 3389 |
+| `/etc/xdg/plasma-workspace/env/hydra-rdp.sh` | OpenGL compositing for the RDP user's sessions |
+| `/etc/hydra/rdp/{enabled,user,port}` | the settings (`enabled` present = on) |
+| `~USER/.local/share/hydra-rdp/rdp.{crt,key}` | this computer's RDP certificate |
+| `~USER/.config/krdpserverrc` | KRdp's own settings (system user login on) |
+
+The KRdp settings page (System Settings > Remote Desktop) is hidden: it would start KRdp
+through systemd, which Hydra does not have, and could make it listen on all addresses.
+
+## Installing
+
+`tools/rdp/` in the source tree. On a build machine:
+
+```
+bash tools/rdp/make-payload.sh [OUT_DIR]   # -> OUT_DIR/hydra-rdp-files.tar.gz + .sha256 (default scratch/)
+```
+
+Copy the payload, its `.sha256` and `install-rdp.sh` to the Hydra computer, then:
+
+```
+sudo bash install-rdp.sh hydra-rdp-files.tar.gz hydra-rdp-files.tar.gz.sha256
+```
+
+It installs `krdp` (with `openssl`, `iproute2`, `libglib2.0-bin`) from APT, checks the
+payload's hash, copies the files and ends with `HYDRA-RDP OK`. Nothing is turned on.
+
+## Using it
+
+### Turn it on (once)
+
+On the Hydra computer, as the user whose desktop you want (in Konsole, or over ssh):
+
+```
+sudo hydra-rdp on            # or: sudo hydra-rdp on USER  [--port N]
+```
+
+It prints the addresses to connect to and the certificate's SHA-256 fingerprint. The user
+needs a password (`passwd`). **Log out and in again** (or restart): the desktop must start with
+remote desktop on.
+
+The user must be logged in for the desktop to be reachable: RDP shares a running desktop,
+it does not log anyone in. For a computer without a screen, see "Autologin" below.
+
+### Connect from Windows
+
+1. Start **Remote Desktop Connection** (Start menu, or `Win+R`, `mstsc`).
+2. Computer: the Hydra computer's address, for example `192.168.1.50` (add `:PORT` if you
+   chose another port). Click **Connect**.
+3. User name: the Hydra user name, password: that user's password. (If Windows suggests
+   `PC\name` or a Microsoft account, choose "More choices" > "Use a different account".)
+4. Windows warns that "the identity of the remote computer cannot be verified". Click
+   **View certificate** and compare the SHA-256 fingerprint with the one
+   `hydra-rdp status` prints on the Hydra computer. If they match, tick "Don't ask me again
+   for connections to this computer" and click **Yes**.
+5. The first time, the Hydra desktop may show "Remote Control: allow …?" and wait for an
+   answer. `hydra-rdp-session` grants this ahead of time for KRdp, so it should not appear.
+   If it does, it has to be accepted on the Hydra screen once.
+
+KRdp does not offer NLA (Network Level Authentication), so Windows asks for the password
+after the connection is made, inside the TLS channel; mstsc does this by itself. Only if your
+Windows is set by policy to require NLA for outgoing connections does mstsc refuse; then save
+the connection as a `.rdp` file and add the line `enablecredsspsupport:i:0`.
+
+### Disconnect
+
+Close the Remote Desktop window (or Start > Disconnect in mstsc's top bar). The desktop keeps
+running on the Hydra computer, so you can connect again later and find it as you left it.
+
+### Turn it off
+
+```
+sudo hydra-rdp off
+```
+
+Port 3389 closes at once and the server stops. At the next login the desktop draws with
+QPainter again. `hydra-rdp status` shows whether it is on and whether anything listens.
+To remove it completely, also `sudo apt remove krdp` and delete `/usr/local/sbin/hydra-rdp`,
+`/usr/local/libexec/hydra-rdp-*`, `/etc/xdg/autostart/hydra-rdp.desktop`,
+`/etc/xdg/plasma-workspace/env/hydra-rdp.sh` and `/etc/hydra/rdp`.
+
+### Autologin (computer without a screen)
+
+With no one at the computer, no one logs in at the SDDM screen, so there is no desktop to
+share. `sudo hydra-rdp autologin on` makes SDDM log the RDP user in at boot and lock the
+screen at once (`kscreenlockerrc` LockOnStart): whoever connects, or sits at the screen,
+needs the password to unlock. `sudo hydra-rdp autologin off` undoes it.
+
+This changes how the computer starts, so it is not turned on by the installer.
+
+## Security summary
+
+| Requirement | How |
+|---|---|
+| Off until turned on | inactive without `/etc/hydra/rdp/enabled`; KRdp's own autostart (systemd) unused |
+| Private networks only | KRdp bound to 127.0.0.1; the gate checks every source address |
+| Password | PAM login of the desktop's own user; accounts without a password are refused by `hydra-rdp on` |
+| No guest | one account, the desktop owner; KRdp's extra users list is cleared |
+| TLS | always; per-computer certificate; fingerprint shown by `hydra-rdp status` |
+| Password guessing | 20 new connections a minute per address; PAM's own delay |
+| Turning it off | `sudo hydra-rdp off` |
+
+Not covered: someone on the same private network who knows the password can connect, and
+the self-signed certificate must be checked by hand the first time. Remote desktop also
+shows the session to the remote user, and while connected, what happens on the Hydra
+screen is visible there too (it is the same desktop).
+
+## Testing (developers)
+
+`python tools/rdp/test/test_gate.py` (address rules, rate limit, relay). In QEMU: the guest's
+port 3389 forwarded to the host, FreeRDP 3 built with H.264 (Ubuntu's `xfreerdp3` has no
+H.264 and KRdp needs it): `xfreerdp /v:HOST:PORT /u:USER /p:PASS /sec:tls /gfx:AVC420`.
+
+## Open points
+
+See the 16-V report: NUC check without a monitor, Intel GL (crocus) instead of llvmpipe,
+NLA, a CA-signed certificate.
