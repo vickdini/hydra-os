@@ -91,7 +91,7 @@ KRDP_DEB=OUT_DIR/krdp_6.6.4-0ubuntu1hydra2_amd64.deb bash tools/rdp/make-payload
 Copy the payload, its `.sha256` and `install-rdp.sh` to the Hydra computer, then:
 
 ```
-sudo bash install-rdp.sh hydra-rdp-files.tar.gz hydra-rdp-files.tar.gz.sha256
+sudo bash install-rdp.sh hydra-rdp-files.tar.gz "$(cut -d' ' -f1 hydra-rdp-files.tar.gz.sha256)"
 ```
 
 It installs `krdp` and its dependencies (with `openssl`, `iproute2`, `libglib2.0-bin`) from
