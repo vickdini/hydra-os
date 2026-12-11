@@ -682,7 +682,9 @@ V:1
     }
     // The audio/video server, started by systemd user units on a real system: autostart
     // entries start it with the session (TryExec skips them when PipeWire is missing)
-    for (name, exec, phase) in [("pipewire", "pipewire", 0), ("wireplumber", "wireplumber", 1), ("pipewire-pulse", "pipewire-pulse", 1)] {
+    // wave16 GV begin: PipeWire itself through hydra-pipewire-start (which does nothing when
+    // it runs already: a Plasma session starts it before KWin, below)
+    for (name, exec, phase) in [("pipewire", "/usr/libexec/hydra-pipewire-start", 0), ("wireplumber", "wireplumber", 1), ("pipewire-pulse", "pipewire-pulse", 1)] {
         t.file(
             s,
             &alloc::format!("/etc/xdg/autostart/hydra-{}.desktop", name),
@@ -696,10 +698,17 @@ TryExec={}
 NoDisplay=true
 X-KDE-autostart-phase={}
 ",
-                name, exec, exec, phase
+                name, exec, name, phase
             ),
         )?;
     }
+    // KWin connects to PipeWire once, when it starts, for screen sharing (screen casts, remote
+    // desktop): startplasma's environment scripts start PipeWire before KWin, and the session's
+    // end stops it again (docs/remote-desktop.md)
+    t.file_bytes(s, "/usr/libexec/hydra-pipewire-start", include_bytes!("../../../userland/hydra-desktop/env/hydra-pipewire-start"), 0o755)?;
+    t.file(s, "/etc/xdg/plasma-workspace/env/hydra-pipewire.sh", include_str!("../../../userland/hydra-desktop/env/hydra-pipewire.sh"))?;
+    t.file_bytes(s, "/etc/xdg/plasma-workspace/shutdown/hydra-pipewire-stop.sh", include_bytes!("../../../userland/hydra-desktop/env/hydra-pipewire-stop.sh"), 0o755)?;
+    // wave16 GV end
     // wave13 G13C: System Monitor's statistics daemon from the start of the session, kept
     // running. Started on demand (D-Bus activation), its network plugin has no interfaces
     // for the first half second: its netlink backend (Hydra has no NetworkManager) skips

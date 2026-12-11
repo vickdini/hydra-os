@@ -108,7 +108,15 @@ fn a_bare_root_gets_the_device_tree() {
     assert_eq!(fs_node(&path("/var/lib/sddm")).unwrap().uid, 101);
     assert_eq!(fs_node(&path("/run/sddm")).unwrap().mode & 0o7777, 0o755);
     // Session helpers, network files, power helpers
-    assert!(text("/etc/xdg/autostart/hydra-pipewire.desktop").contains("Exec=pipewire\n"));
+    // wave16 GV: PipeWire through its starter (before KWin from startplasma's environment
+    // scripts, the autostart entry as the fallback), stopped at the session's end
+    let pw = text("/etc/xdg/autostart/hydra-pipewire.desktop");
+    assert!(pw.contains("Exec=/usr/libexec/hydra-pipewire-start\n") && pw.contains("TryExec=pipewire\n"), "{pw}");
+    assert!(text("/etc/xdg/autostart/hydra-pipewire-pulse.desktop").contains("Exec=pipewire-pulse\nTryExec=pipewire-pulse\n"));
+    assert_eq!(fs_node(&path("/usr/libexec/hydra-pipewire-start")).unwrap().mode & 0o777, 0o755);
+    assert!(text("/usr/libexec/hydra-pipewire-start").starts_with("#!/bin/sh\n"));
+    assert!(text("/etc/xdg/plasma-workspace/env/hydra-pipewire.sh").contains("/usr/libexec/hydra-pipewire-start --wait"));
+    assert_eq!(fs_node(&path("/etc/xdg/plasma-workspace/shutdown/hydra-pipewire-stop.sh")).unwrap().mode & 0o777, 0o755);
     assert!(text("/etc/xdg/autostart/hydra-wireplumber.desktop").contains("X-KDE-autostart-phase=1\n"));
     assert!(text("/etc/xdg/startkderc").contains("systemdBoot=false"));
     assert_eq!(fs_node(&path("/usr/libexec/hydra-session")).unwrap().mode & 0o777, 0o755);
