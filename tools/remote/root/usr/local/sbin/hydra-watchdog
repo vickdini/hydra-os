@@ -21,7 +21,9 @@ show() {
         sed -n 's/^found=1$/chipset watchdog: found/p; s/^found=0$/chipset watchdog: none on this machine/p
                 s/^armed=1$/armed: yes/p; s/^armed=0$/armed: no/p; s/^timeout=\([1-9][0-9]*\)/reset after: \1 s without feeding/p
                 s/^trial=1$/this is a trial boot/p; s/^feeding=\(.*\)/feeding: \1/p
-                s/^last_reset=watchdog$/last reset: by the watchdog/p; s/^last_reset=other$/last reset: not by the watchdog/p' "$STATUS"
+                s/^last_reset=watchdog$/last reset: by the watchdog/p; s/^last_reset=other$/last reset: not by the watchdog/p
+                s/^resets_in_row=\([1-9][0-9]*\)$/watchdog resets in a row on normal boots: \1/p
+                s/^auto_off=1$/TURNED OFF by the kernel at this boot: too many watchdog resets in a row on normal boots (a core service that stays unwell?); hydra-watchdog on arms it again/p' "$STATUS"
     else
         echo "kernel status: none ($STATUS missing; an older kernel?)"
     fi

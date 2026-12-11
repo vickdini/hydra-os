@@ -115,7 +115,19 @@ sudo hydra-trial log [N]
   - Each file is written under a `.NEW` name, read back and compared, then renamed over
     the old one (the old one is renamed away to `.OLD` first, then deleted). The only
     window without `hydra.efi` is between two renames of one directory entry.
-  - Removes the trial entry.
+  - **After an interruption:** every `hydra-trial` command first tidies the EFI partition.
+    A `hydra.efi`, `previous.efi` or `BOOTX64.EFI` that is missing while its `.OLD` is
+    there gets the `.OLD` back (the state before that step). Leftover `.NEW` and `.OLD`
+    files are deleted. Promote can then simply run again. Meanwhile the firmware still
+    starts `\EFI\BOOT\BOOTX64.EFI`, which is replaced last.
+  - **Run twice:** when `hydra.efi` already is this trial kernel, it says "already
+    promoted" and changes nothing, so `previous.efi` keeps the kernel from before.
+  - It stops if the "Hydra previous" entry cannot be made (`hydra.efi` not yet changed).
+  - Removes the trial entry, then runs `sync`.
+- **install** also ends with `sync`. Hydra's Linux layer has no page cache for `/dev/sdX`:
+  each of mtools' writes (`-i /dev/sdX@@OFFSET`) reaches the disk driver before it
+  returns. `sync` (`NR_SYNC`: the pool's commit plus `blockdev::flush_all`, the disks'
+  cache flush) then empties the disk's own write cache.
 - **cancel:** removes BootNext and the trial entry.
 - **log:** shows the newest trial boot's log file from the EFI partition.
 
@@ -163,12 +175,39 @@ On a normal boot the kernel ignores these words.
   - Reload, clear the status bits, clear TCO_HLT.
   - It refuses when the firmware locked the timer halted (`TCO_LOCK` with `TCO_HLT`).
 - **Feeding:** a write to `TCO_RLD`.
-- **Disarming:** before an orderly power-off, and at `hydra-watchdog off`. The timer is
-  halted and GCS and SMI_EN are put back as found. An orderly **restart** keeps it armed
-  (reloaded once): if the restart itself hangs, the chipset still resets the machine. The
-  next start halts or re-arms it.
+- **Disarming:** the timer is halted and GCS (NO_REBOOT) and SMI_EN are put back as found.
+  This happens:
+  - before every orderly power-off;
+  - before every orderly restart: `reboot`, `hydra-trial reboot`, the desktop's restart,
+    a restart after `promote`;
+  - at `hydra-watchdog off`.
+- **Restarts that leave it running:** only these two, each with a long last reload (the
+  largest start value, about 20 minutes to the reset):
+  - a kernel panic's restart, and the boot log's own restart;
+  - a trial that did not come up and restarts itself.
+
+  These cover a restart that hangs: the chipset still resets the machine. The next start
+  normally runs the good kernel, which is from this build. It halts or re-arms the timer
+  right after `ExitBootServices`, before any driver starts (`trial::after_firmware`).
+- **Risk with older kernels.** Does the timer keep running through the chipset's reset on
+  the NUC's Lynx Point-LP? That is not verified; QEMU's ICH9 resets it. If it does keep
+  running, then after one of the two restarts above the reset can still come within about
+  20 minutes. It hits anything without this driver: an older `previous.efi`, a stick, or
+  a long stay in the firmware's menus. Orderly restarts and power-offs never leave it
+  running. Powering off (not restarting) always clears it.
 - **On a normal boot** where the firmware left the timer running (QEMU, some BIOSes), it is
   halted.
+- **A machine that cannot stay healthy:** after 3 watchdog resets in a row, each ending a
+  normal boot, the kernel sets `/etc/hydra/watchdog` to `off` at the next start.
+  - Example: `hydra-watchdog on` with a core service that stays faulted, such as `lx_net`
+    with no supported network card. Without this the machine would be reset forever.
+  - The boot log says `[watchdog] 3 watchdog resets in a row on normal boots:
+    /etc/hydra/watchdog set to off`.
+  - `hydra-watchdog status`, and so `hydra-remote-report`, shows "TURNED OFF by the
+    kernel".
+  - The count is kept in `/run/hydra/boot-history`. A trial's fallback reset does not
+    count, and any start without a watchdog reset clears it. The boot word `watchdog=on`
+    keeps it on.
 - **The boot log** says whether it was found, whether it is armed, and the last reset cause.
   The cause comes from `TCO2_STS.SECOND_TO`, which survives the reset:
   - `[watchdog] TCO watchdog found (LPC 8086:9c43, TCOBASE ..., RCBA ...); the last restart was not a watchdog reset`
@@ -222,6 +261,9 @@ no packages).
   (may repeat) names the accepted sources instead.
 - At most `--max-boots` (100) files are made per run, so made-up boot ids cannot fill the
   disk.
+- It trusts the LAN. A machine there can still flood one boot's file with lines, or take
+  the 100 files with made-up boot ids. This is accepted: the collector runs only while a
+  trial is watched, and the files are only read.
 
 Panics are best effort. The panic handler sends nothing itself: it runs with interrupts off,
 and the network card is driven by ring-3 programs. In the QEMU test the test panic's text
@@ -381,3 +423,18 @@ See the wave 16 report.
    restart on its own within about 3 minutes and come back on the good kernel. If it does
    not, the firmware locked the watchdog. The boot log says so, and remote trials must then
    wait for the user.
+6. Does the timer survive the chipset's reset? Check this with the user watching:
+   1. After a forced-hang trial (step 5), shut down from the desktop's menu.
+   2. Start the NUC from a live stick of an older build, or one without the driver.
+   3. Leave it more than 2 minutes in the firmware's boot menu, or at the stick's desktop.
+
+   It must not reset by itself. If it does, write it down: an orderly shutdown failed to
+   stop the timer.
+
+   Then try a panic trial (`-t panic=60`). When the panic screen's restart comes, open the
+   firmware's boot menu (F10) and stay there for 25 minutes.
+   - A reset about 20 minutes after the panic: the timer survives the chipset's reset on
+     this chipset, as allowed for above.
+   - No reset: it does not.
+
+   Write the answer down in this section.

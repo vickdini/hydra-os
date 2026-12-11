@@ -56,10 +56,28 @@ esp() {
     [ -n "$r" ] || die "no EFI partition on the boot disk"
     read -r ESP_DISK ESP_NUM ESP_START <<< "$r"
     IMG="$ESP_DISK@@$ESP_START"
+    esp_recover
     mdir -b -i "$IMG" ::/EFI/hydra/hydra.efi >/dev/null 2>&1 || die "the EFI partition ($ESP_DISK partition $ESP_NUM) has no \\EFI\\hydra\\hydra.efi: not an installed Hydra"
 }
 esp_get() { mcopy -n -i "$IMG" "$1" "$2" 2>/dev/null; }
 esp_put() { mcopy -o -i "$IMG" "$1" "$2"; }
+esp_has() { mdir -b -i "$IMG" "$1" >/dev/null 2>&1; }
+# What an interrupted esp_replace (below) left: NAME gone but NAME.OLD there (stopped between
+# the two renames) -> NAME.OLD back as NAME (the state before; a promote can run again);
+# then any NAME.NEW (maybe half written) and NAME.OLD go
+esp_recover() {
+    local f dir base ext did=0
+    for f in ::/EFI/hydra/hydra.efi ::/EFI/hydra/previous.efi ::/EFI/BOOT/BOOTX64.EFI; do
+        dir=${f%/*}; base=${f##*/}; ext=${base##*.}; base=${base%.*}
+        if ! esp_has "$f" && esp_has "$dir/$base.OLD"; then
+            mren -i "$IMG" "$dir/$base.OLD" "$f" && echo "hydra-trial: $dir/$base.$ext was missing (an interrupted promote): the earlier one put back" >&2
+            did=1
+        fi
+        esp_has "$dir/$base.NEW" && { mdel -i "$IMG" "$dir/$base.NEW" >/dev/null 2>&1; did=1; }
+        esp_has "$dir/$base.OLD" && { mdel -i "$IMG" "$dir/$base.OLD" >/dev/null 2>&1; did=1; }
+    done
+    [ $did = 0 ] || sync
+}
 free_bytes() { local b; b=$(mdir -i "$IMG" ::/ 2>/dev/null | sed -n 's/^[[:space:]]*\([0-9][0-9 ]*\) bytes free.*/\1/p' | tr -d ' '); [ -n "$b" ] && echo $((10#$b)); }
 
 # Boot entries: "NNNN" of the entry labelled $1 (exactly)
@@ -131,6 +149,7 @@ PY
     mkdir -p "$STATE"
     printf 'entry=%s\nsha=%s\nsha256=%s\nwords=%s\ninstalled=%s\n' "$n" "$sum" "$full" "$words" "$(date -u '+%F %T')" > "$STATE/current"
     note "install $sum entry Boot$n words: $words"
+    sync
     echo "hydra-trial: $k -> $TRIAL_PATH ($size bytes, sha256 $sum...)"
     echo "hydra-trial: entry Boot$n \"Hydra trial\" ($words), BootNext=$n (once; BootOrder unchanged: $(efibootmgr | sed -n 's/^BootOrder: //p'))"
     echo "hydra-trial: now: hydra-trial reboot"
@@ -271,10 +290,18 @@ cmd_promote() {
     sum=$(sha256sum "$t/trial.efi" | cut -d' ' -f1)
     [ "$sum" = "$booted" ] || { rm -rf "$t"; die "\\EFI\\hydra\\trial.efi (${sum:0:16}...) is not the kernel this trial boot started (${booted:0:16}...): another trial was installed since; not promoted"; }
     esp_get ::/EFI/hydra/hydra.efi "$t/good.efi" || { rm -rf "$t"; die "no \\EFI\\hydra\\hydra.efi"; }
+    # Promoted already (a second run): previous.efi must keep the kernel before this one
+    if cmp -s "$t/good.efi" "$t/trial.efi"; then
+        rm -rf "$t"
+        echo "hydra-trial: already promoted: \\EFI\\hydra\\hydra.efi is this trial kernel (${sum:0:16}...); nothing changed"
+        echo "HYDRA-TRIAL PROMOTED"
+        return 0
+    fi
     # 1. The good kernel kept, with its own entry, before anything else changes
     esp_replace "$t/good.efi" ::/EFI/hydra/previous.efi || { rm -rf "$t"; die "could not keep the previous kernel (nothing changed)"; }
     local p n
     p=$(make_entry "Hydra previous" "$PREV_PATH")
+    [ -n "$p" ] || { rm -rf "$t"; sync; die "the entry \"Hydra previous\" could not be made (previous.efi is there; hydra.efi not changed)"; }
     # 2. The tried kernel becomes the default one, then the firmware's fallback path
     esp_replace "$t/trial.efi" ::/EFI/hydra/hydra.efi || { rm -rf "$t"; die "could not write \\EFI\\hydra\\hydra.efi (the old one is still there; previous.efi too)"; }
     if mdir -b -i "$IMG" ::/EFI/BOOT/BOOTX64.EFI >/dev/null 2>&1; then
@@ -284,6 +311,9 @@ cmd_promote() {
     [ -n "$n" ] && efibootmgr -q -b "$n" -B >/dev/null
     note "promote ${sum:0:16} (previous kept as Boot$p)"
     rm -rf "$t"
+    # The EFI partition is written through /dev/sdX (no page cache in Hydra's Linux layer):
+    # sync flushes the disk's own write cache too
+    sync
     echo "hydra-trial: the trial kernel is now \\EFI\\hydra\\hydra.efi (the \"Hydra\" entry); the previous one is \\EFI\\hydra\\previous.efi (entry Boot$p \"Hydra previous\", in the firmware's boot menu)"
     echo "HYDRA-TRIAL PROMOTED"
 }
