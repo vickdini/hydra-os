@@ -1101,6 +1101,10 @@ X-KDE-autostart-phase=2
             "/etc/xdg/plasma-workspace/env/hydra-windows-shortcuts.sh",
             include_str!("../../../userland/hydra-desktop/env/hydra-windows-shortcuts.sh"),
         )?;
+        // wave16 GT: the panels opaque (a hovered taskbar icon got a green fringe on a
+        // translucent panel under software compositing; the script explains), for desktops
+        // made before the layout above set it
+        t.file(s, "/etc/xdg/plasma-workspace/env/hydra-panel-opaque.sh", include_str!("../../../userland/hydra-desktop/env/hydra-panel-opaque.sh"))?;
         // Discover had Windows' "App Store" names; Hydra Apps has them now (Discover cannot
         // install Ubuntu's packages on Hydra): Hydra's copy of Discover's entry goes
         if let (Some(dir), Some(ino)) = (

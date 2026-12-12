@@ -283,6 +283,7 @@ fn optional_programs_get_their_files() {
     assert!(exists("/usr/share/plasma/look-and-feel/org.hydra.windows.desktop/contents/defaults"));
     assert!(exists("/etc/xdg/kdeglobals") && exists("/etc/xdg/dolphinrc"));
     assert!(exists("/etc/xdg/plasma-workspace/env/hydra-windows-shortcuts.sh"));
+    assert!(text("/etc/xdg/plasma-workspace/env/hydra-panel-opaque.sh").contains("panelOpacity"));
     let dolphin = text("/usr/local/share/applications/org.kde.dolphin.desktop");
     assert_eq!(
         dolphin,
