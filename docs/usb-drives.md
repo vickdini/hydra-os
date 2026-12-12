@@ -47,6 +47,17 @@ disk check `alive(idx, id)` and answer EIO, so a stick plugged in later in the s
 is never written through an old descriptor. SCSI names are taken by number (sda, sdb, ...
 sdz, sdaa): a new disk gets the first free name, and minors follow the name (sdb = 8:16).
 
+**A restart of usb-driver** (crash, `service kill usb_driver`) must not look like the stick
+being pulled: a mounted stick would lose its file system mid-copy. usb-driver gives each
+disk a generation that names the stick where it is (`storage::disk_identity`: FNV-1a of
+root port, route string, vendor/product ID and serial), so the restarted driver lists the
+same stick with the same generation, possibly under another number. `usb_rebind` pairs such
+a "gone" and "new" entry (same generation, same size) and the kernel keeps the disk: its
+name, `id` and open descriptors stay, only its number changes. A request that failed
+because the driver went away (`with_target` in `read_at`/`write_at`/`flush`) waits for the
+new driver and the next rescan (at most 15 s) and is sent again; the program sees a delay,
+not an error. A stick really pulled meanwhile fails with ENODEV.
+
 ## 3. The Linux view
 
 On each change the task rewrites, in one pass, the sysfs tree of the USB devices

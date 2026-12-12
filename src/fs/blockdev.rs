@@ -401,10 +401,58 @@ fn target(idx: usize) -> Result<(u32, u64, u64), i64> {
     Ok((d.endpoint, d.unit, d.bytes))
 }
 
+// wave16 GM begin
+/// Runs `f` with disk `idx`'s endpoint and unit. A USB disk's request that failed because
+/// the USB driver went away (killed, restarting) is not lost: it waits (at most 15 s) for
+/// the new driver and the kernel's next look at the disks ([`usb_rescan`], which keeps the
+/// same stick: [`usb_rebind`]), then runs again with the disk's number then. A disk pulled
+/// out meanwhile fails (`ENODEV`).
+fn with_target<R>(idx: usize, mut f: impl FnMut(u32, u64) -> Result<R, i64>) -> Result<R, i64> {
+    use core::sync::atomic::Ordering;
+    let (ep, mut unit, _) = target(idx)?;
+    if ep != crate::ipc::protocol::ENDPOINT_USB_DISK {
+        return f(ep, unit);
+    }
+    let hz = crate::arch::pit::frequency_hz().max(1);
+    let deadline = crate::arch::pit::ticks() + 15 * hz;
+    loop {
+        let server = service::server_of(ep);
+        let scans = USB_RESCANS.load(Ordering::Acquire);
+        let e = match f(ep, unit) {
+            Ok(r) => return Ok(r),
+            Err(e) => e,
+        };
+        if service::is_online(ep) && service::server_of(ep) == server {
+            return Err(e); // (the disk's own error)
+        }
+        // The driver is gone or another one answers: wait for it and for a look at the
+        // disks (3 s online without one: its disk list did not change, go on)
+        let mut online_since = None;
+        loop {
+            let now = crate::arch::pit::ticks();
+            if now >= deadline {
+                return Err(e);
+            }
+            crate::task::sleep_ms(100);
+            if !service::is_online(ep) {
+                online_since = None;
+                continue;
+            }
+            let since = *online_since.get_or_insert(now);
+            if USB_RESCANS.load(Ordering::Acquire) != scans || now - since >= 3 * hz {
+                break;
+            }
+        }
+        unit = target(idx)?.1;
+        crate::kprintln!("[disks] USB disk request again after the driver's restart (disk {})", idx);
+    }
+}
+// wave16 GM end
+
 /// Reads `buf.len()` bytes of disk `idx` at byte `offset` (any alignment); returns the
 /// bytes read (fewer at the end of the disk).
 pub fn read_at(idx: usize, offset: u64, buf: &mut [u8]) -> Result<usize, i64> {
-    let (ep, unit, bytes) = target(idx)?;
+    let (_, _, bytes) = target(idx)?;
     if offset >= bytes {
         return Ok(0);
     }
@@ -417,12 +465,12 @@ pub fn read_at(idx: usize, offset: u64, buf: &mut [u8]) -> Result<usize, i64> {
         // Aligned middle part straight into the caller's buffer, a window at a time
         if skip == 0 && len - done >= BLOCK as usize {
             let n = ((len - done) / BLOCK as usize * BLOCK as usize).min(service::WINDOW_SIZE);
-            read_blocks(ep, unit, first, &mut buf[done..done + n])?;
+            with_target(idx, |ep, unit| read_blocks(ep, unit, first, &mut buf[done..done + n]))?;
             done += n;
             continue;
         }
         let mut tmp = [0u8; BLOCK as usize];
-        read_blocks(ep, unit, first, &mut tmp)?;
+        with_target(idx, |ep, unit| read_blocks(ep, unit, first, &mut tmp))?;
         let n = (BLOCK as usize - skip).min(len - done);
         buf[done..done + n].copy_from_slice(&tmp[skip..skip + n]);
         done += n;
@@ -433,7 +481,7 @@ pub fn read_at(idx: usize, offset: u64, buf: &mut [u8]) -> Result<usize, i64> {
 /// Writes `data` to disk `idx` at byte `offset` (any alignment; partial blocks are read
 /// first). Writes touching the pool are refused (`EBUSY`).
 pub fn write_at(idx: usize, offset: u64, data: &[u8]) -> Result<usize, i64> {
-    let (ep, unit, bytes) = target(idx)?;
+    let (_, _, bytes) = target(idx)?;
     if offset >= bytes {
         return if data.is_empty() { Ok(0) } else { Err(ENOSPC) };
     }
@@ -448,15 +496,17 @@ pub fn write_at(idx: usize, offset: u64, data: &[u8]) -> Result<usize, i64> {
         let skip = (pos % BLOCK) as usize;
         if skip == 0 && len - done >= BLOCK as usize {
             let n = ((len - done) / BLOCK as usize * BLOCK as usize).min(service::WINDOW_SIZE);
-            write_blocks(ep, unit, first, &data[done..done + n])?;
+            with_target(idx, |ep, unit| write_blocks(ep, unit, first, &data[done..done + n]))?;
             done += n;
             continue;
         }
-        let mut tmp = [0u8; BLOCK as usize];
-        read_blocks(ep, unit, first, &mut tmp)?;
         let n = (BLOCK as usize - skip).min(len - done);
-        tmp[skip..skip + n].copy_from_slice(&data[done..done + n]);
-        write_blocks(ep, unit, first, &tmp)?;
+        with_target(idx, |ep, unit| {
+            let mut tmp = [0u8; BLOCK as usize];
+            read_blocks(ep, unit, first, &mut tmp)?;
+            tmp[skip..skip + n].copy_from_slice(&data[done..done + n]);
+            write_blocks(ep, unit, first, &tmp)
+        })?;
         done += n;
     }
     Ok(done)
@@ -476,8 +526,7 @@ pub fn zero_range(idx: usize, offset: u64, len: u64) -> Result<(), i64> {
 
 /// Empties the write cache of disk `idx`.
 pub fn flush(idx: usize) -> Result<(), i64> {
-    let (ep, unit, _) = target(idx)?;
-    call(ep, MSG_BLOCK_FLUSH, [0, 0, 0, unit], |_| {}, |_, _| ())
+    with_target(idx, |ep, unit| call(ep, MSG_BLOCK_FLUSH, [0, 0, 0, unit], |_| {}, |_, _| ())) // wave16 GM: a restarted USB driver
 }
 
 /// Empties the write cache of every disk but the pool's (the file server flushes that
@@ -647,6 +696,23 @@ pub fn usb_diff(known: &[(u64, u32)], list: &[UsbListed]) -> (Vec<usize>, Vec<us
     (gone, new)
 }
 
+/// Of [`usb_diff`]'s answer (`gone` into `known`, `new` into `list`): the pairs that are one
+/// disk under a new number, `(gone index, new index)`: the same generation (a generation
+/// names one stick in one place), each used once.
+pub fn usb_rebind(known: &[(u64, u32)], list: &[UsbListed], gone: &[usize], new: &[usize]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for &g in gone {
+        if let Some(&n) = new.iter().find(|&&n| list[n].generation == known[g].1 && !out.iter().any(|p| p.1 == n)) {
+            out.push((g, n));
+        }
+    }
+    out
+}
+
+/// Rescans done ([`usb_rescan`] finished): a USB disk request that failed while the USB
+/// driver restarted waits for the next one.
+pub static USB_RESCANS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// The USB disks plugged in or pulled out since the list was last made: those gone are
 /// marked so (their open device files fail from now on), the new ones get the lowest free
 /// `sdX` name and their partition table read. Returns the indexes `(added, removed)`, or
@@ -656,7 +722,24 @@ pub fn usb_rescan() -> Option<(Vec<usize>, Vec<usize>)> {
     let (gen, list) = usb_list().ok()?;
     let known: Vec<(usize, u64, u32)> = DISKS.lock().iter().enumerate().filter(|(_, d)| d.endpoint == ENDPOINT_USB_DISK && !d.gone).map(|(i, d)| (i, d.unit, d.usb_gen)).collect();
     let pairs: Vec<(u64, u32)> = known.iter().map(|k| (k.1, k.2)).collect();
-    let (gone, new) = usb_diff(&pairs, &list);
+    let (mut gone, mut new) = usb_diff(&pairs, &list);
+    // The USB driver restarted (or numbered the disks anew): a disk listed under another
+    // number with the same generation (the stick in the same place: the driver's
+    // `disk_identity`) and the same size is the same disk: it keeps its name and its open
+    // files, only its number changes
+    {
+        let mut all = DISKS.lock();
+        let pairs = usb_rebind(&pairs, &list, &gone, &new);
+        for &(g, n) in &pairs {
+            let idx = known[g].0;
+            if all[idx].bytes == list[n].blocks * BLOCK {
+                crate::kprintln!("[disks] {}: '{}' is USB disk {} now (was {}): kept", all[idx].name, all[idx].model, list[n].disk, all[idx].unit - 1);
+                all[idx].unit = list[n].disk as u64 + 1;
+                gone.retain(|&x| x != g);
+                new.retain(|&x| x != n);
+            }
+        }
+    }
     let mut removed = Vec::new();
     {
         let mut all = DISKS.lock();
@@ -711,6 +794,7 @@ pub fn usb_rescan() -> Option<(Vec<usize>, Vec<usize>)> {
         added.push(idx);
     }
     USB_GEN_SEEN.store(gen, core::sync::atomic::Ordering::Relaxed);
+    USB_RESCANS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     for &i in &removed {
         if let Some(d) = disk(i) {
             crate::kprintln!("[disks] {}: '{}' removed (USB disk {})", d.name, d.model, d.unit - 1);
