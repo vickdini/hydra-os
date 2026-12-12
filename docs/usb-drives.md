@@ -47,16 +47,33 @@ disk check `alive(idx, id)` and answer EIO, so a stick plugged in later in the s
 is never written through an old descriptor. SCSI names are taken by number (sda, sdb, ...
 sdz, sdaa): a new disk gets the first free name, and minors follow the name (sdb = 8:16).
 
-**A restart of usb-driver** (crash, `service kill usb_driver`) must not look like the stick
-being pulled: a mounted stick would lose its file system mid-copy. usb-driver gives each
-disk a generation that names the stick where it is (`storage::disk_identity`: FNV-1a of
-root port, route string, vendor/product ID and serial), so the restarted driver lists the
-same stick with the same generation, possibly under another number. `usb_rebind` pairs such
-a "gone" and "new" entry (same generation, same size) and the kernel keeps the disk: its
-name, `id` and open descriptors stay, only its number changes. A request that failed
-because the driver went away (`with_target` in `read_at`/`write_at`/`flush`) waits for the
-new driver and the next rescan (at most 15 s) and is sent again; the program sees a delay,
-not an error. A stick really pulled meanwhile fails with ENODEV.
+**A restart of usb-driver** (crash, `service kill usb_driver`) must neither look like the
+stick being pulled (a mounted stick would lose its file system mid-copy) nor send a block
+to the wrong stick (the restarted driver may number the sticks differently). So:
+
+- Every request names the disk it means: the unit word (`args[3]`, `args[1]` of
+  `MSG_BLOCK_READV`) carries the disk's generation in its high 32 bits
+  (`fs::usblist::unit_word`, usb-driver's `identity::split_unit`). usb-driver answers
+  ENODEV when the number holds a disk of another generation; 0 (the ZFS file server, older
+  kernels) means any.
+- usb-driver's generation (`identity.rs`) is *strong* (bit 31 set) only for a stick with a
+  real serial number (at least 4 printable characters, not one character repeated): FNV-1a
+  of root port, route string, vendor/product ID and serial, the same after a restart. A
+  stick without one (none, blank, zeros: often the same on every stick of a make) gets a
+  fresh *weak* generation at every attach (time stamp counter): after a restart it is a
+  new disk.
+- The kernel notes which task served the USB endpoint when it last made its disk list
+  (`USB_SERVER`). Another one answering (`usb_restarted`) means a restart: no USB disk
+  request goes out, new or again, until the hot-plug task has made the list again with the
+  new driver (`with_target`, at most 15 s; `devices::usb_generation` and `with_target` ask
+  for that rescan even when the driver's list generation looks unchanged).
+- The rescan keeps a disk under its new number only when `usb_rebind` pairs it (same
+  strong generation) and its size and model are the same (`usblist::same_disk`, from the
+  new number's `MSG_BLOCK_GET_SIZE`); its name, `id` and open descriptors stay. Any other
+  disk is gone (its descriptors fail with ENODEV) and the listed one is new.
+
+So a copy to a stick with a serial number survives a restart with a delay, not an error;
+a stick without one is dropped and plugged in again (its mount fails, as when pulled).
 
 ## 3. The Linux view
 
@@ -76,8 +93,11 @@ udev messages (`lx::hotplug::announce_now`: `remove` for what went, then `add`):
   whole;
 - `/sys/bus/usb/devices` and `/dev/bus/usb` (lsusb) follow the same pass.
 
-Closing a written block device sends `MSG_BLOCK_FLUSH` (SCSI SYNCHRONIZE CACHE) and a
-`change` uevent, as Linux's close of a written disk does (udisks re-reads the device).
+Closing a written block device sends `MSG_BLOCK_FLUSH` (SCSI SYNCHRONIZE CACHE; not
+waiting for a restarting USB driver) and a `change` uevent, as Linux's close of a written
+disk does (udisks re-reads the device). The records and the event come from the change
+task (`devices::written_closed`, one per device however often it was closed), so the close
+does not wait for the disks' file systems to be read.
 
 Two more Linux behaviours udisks depends on:
 
@@ -85,11 +105,14 @@ Two more Linux behaviours udisks depends on:
   into the partition's `/sys/devices/.../uevent` and waits (20 s) for an event carrying
   that `SYNTH_UUID`. The sysfs files are pool files, so the text used to overwrite
   `MAJOR=`/`MINOR=`; libudev then no longer found the partition by its number and udisks'
-  cleanup unmounted the stick as "no longer exists". vfs-server now leaves write-only
-  opens of `/sys/devices/.../uevent` to the kernel (`devices::uevent_file`), which parses
-  `ACTION [UUID [KEY=VALUE ...]]` as `kobject_synth_uevent` does and announces the event
-  with `SYNTH_UUID`/`SYNTH_ARG_*` for block devices; the file is left alone (other
-  devices: the write is taken, nothing is sent). `udevadm trigger` takes the same path.
+  cleanup unmounted the stick as "no longer exists". vfs-server now leaves every
+  write-only open of a path whose last component is `uevent` to the kernel
+  (`rules::uevent_write`, whatever the path's form); the kernel joins and normalises it
+  and, for `/sys/devices/.../uevent`, opens `devices::uevent_file`, which parses
+  `ACTION [UUID [KEY=VALUE ...]]` as `kobject_synth_uevent` does (no control characters)
+  and announces the event with `SYNTH_UUID`/`SYNTH_ARG_*` for block devices; the file is
+  left alone (other devices: the write is taken, nothing is sent; at most 64 events wait,
+  then EAGAIN). `udevadm trigger` takes the same path.
 - **Mount table events.** udisks (and libmount's monitor) reread `/proc/self/mountinfo`
   only when a poll on it reports `POLLPRI | POLLERR`. Every mount table change
   (`mount::bump`) now counts `MOUNT_EVENTS`; a mountinfo/mounts descriptor reports it once

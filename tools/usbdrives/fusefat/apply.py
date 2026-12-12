@@ -105,20 +105,27 @@ sub("\tfres = f_read(&fp, buf, size, &br);\n\tif (fres != FR_OK) goto err;\n",
 sub("\tfres = f_write(&fp, buf, size, &bw);\n\tif (fres != FR_OK) goto err;\n",
     "\tfres = f_write(&fp, buf, size, &bw);\n\tif (fres != FR_OK) goto err;\n\thint_save(&fp, fffpath);\n")
 
+def insert_in(fn, anchor, text):
+    """Inserts text before anchor inside function fn's body (up to the next top-level
+    definition); fails when fn or the anchor in it is missing (another fusefat version)."""
+    global s
+    i = s.find(f"static int {fn}(")
+    if i < 0:
+        sys.exit(f"apply.py: function {fn} not found")
+    end = s.find("\nstatic ", i + 1)
+    end = len(s) if end < 0 else end
+    j = s.find(anchor, i, end)
+    if j < 0:
+        sys.exit(f"apply.py: {anchor!r} not found in {fn}")
+    s = s[:j] + text + s[j:]
+
 # open (may truncate), create, truncate, unlink: this path's hint goes
 for fn in ("fff_open", "fff_create", "fff_truncate"):
-    i = s.index(f"static int {fn}(")
-    j = s.index("\tFIL fp;\n", i)
-    s = s[:j] + "\thint_drop(fffpath);\n" + s[j:]
-i = s.index("static int fff_unlink(")
-j = s.index("\tFRESULT fres = f_unlink(fffpath);\n", i)
-s = s[:j] + "\thint_drop(fffpath);\n" + s[j:]
+    insert_in(fn, "\tFIL fp;\n", "\thint_drop(fffpath);\n")
+insert_in("fff_unlink", "\tFRESULT fres = f_unlink(fffpath);\n", "\thint_drop(fffpath);\n")
 # rmdir and rename move or remove whole subtrees: every hint goes
-for fn, call in (("fff_rmdir", "\tFRESULT fres = f_unlink(fffpath);\n"),
-                 ("fff_rename", "\tFRESULT fres = f_rename(")):
-    i = s.index(f"static int {fn}(")
-    j = s.index(call, i)
-    s = s[:j] + "\thint_drop_all();\n" + s[j:]
+insert_in("fff_rmdir", "\tFRESULT fres = f_unlink(fffpath);\n", "\thint_drop_all();\n")
+insert_in("fff_rename", "\tFRESULT fres = f_rename(", "\thint_drop_all();\n")
 
 with open(p, "w", encoding="utf-8", newline="") as f:
     f.write(s)

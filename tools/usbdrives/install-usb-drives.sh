@@ -71,11 +71,17 @@ esac
 [ -x /usr/sbin/mount.exfat-fuse ] || fail "/usr/sbin/mount.exfat-fuse missing"
 [ -x /usr/bin/ntfs-3g ] || fail "/usr/bin/ntfs-3g missing"
 
-put() { # PATH MODE: writes stdin to PATH when it differs
+put() { # PATH MODE: writes stdin to PATH when it differs (the mode set either way)
     local t; t=$(mktemp) || fail "mktemp"
     cat > "$t"
-    if cmp -s "$t" "$1"; then rm -f "$t"; return; fi
-    install -D -m "$2" "$t" "$1" && rm -f "$t" && say "wrote $1"
+    if cmp -s "$t" "$1"; then
+        rm -f "$t"
+        chmod "$2" "$1" || fail "chmod $2 $1"
+        return
+    fi
+    install -D -m "$2" "$t" "$1" || { rm -f "$t"; fail "install $1"; }
+    rm -f "$t"
+    say "wrote $1"
 }
 
 # --- the mount helpers -------------------------------------------------------------------
@@ -131,9 +137,12 @@ hydra_opts "$OPTS"
 # when only that is given), like the Linux vfat driver
 M=${UMASK:-${FMASK:-022}}
 W=rw+; [ "$MODE" = ro ] && W=ro
+# (fusefatfs' libfuse refuses relatime, the default anyway; exfat-fuse takes it)
+FLAGS=${FLAGS//,relatime/}
 # blkdev: a fuseblk mount (as ntfs-3g and exfat-fuse make), which Hydra lists with the
-# device's numbers in mountinfo, so udisks (and Dolphin) see the stick as mounted
-exec /usr/bin/fusefatfs -o "$W,allow_other,blkdev,uid=$U,gid=$G,umask=$M,fsname=$SPEC,subtype=vfat$FLAGS" "$SPEC" "$DIR"
+# device's numbers in mountinfo, so udisks (and Dolphin) see the stick as mounted.
+# (a comma in the device's name escaped for FUSE's option list)
+exec /usr/bin/fusefatfs -o "$W,allow_other,blkdev,uid=$U,gid=$G,umask=$M,fsname=${SPEC//,/\\,},subtype=vfat$FLAGS" "$SPEC" "$DIR"
 EOF
 
 put /usr/sbin/mount.exfat 0755 <<'EOF'
@@ -200,6 +209,7 @@ EOF
 
 # --- polkit: nothing to add (check only) ----------------------------------------------------
 POL=/usr/share/polkit-1/actions/org.freedesktop.UDisks2.policy
+command -v python3 >/dev/null || fail "python3 missing (it checks udisks' polkit policy)"
 if [ -f $POL ] && python3 - "$POL" <<'EOF'
 import sys, xml.etree.ElementTree as E
 want = {"org.freedesktop.udisks2.filesystem-mount", "org.freedesktop.udisks2.eject-media",
