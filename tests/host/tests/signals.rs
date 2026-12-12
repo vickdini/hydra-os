@@ -204,3 +204,31 @@ fn frame_target_must_be_a_user_address() {
     assert!(!proc::frame_target_ok(0xFFFF_8000_0000_0000, 0x1000), "kernel handler");
     assert!(!proc::frame_target_ok(0x40_1000, u64::MAX), "kernel stack");
 }
+
+// wave16 GK begin
+/// A signal check that finds the process table busy (another CPU holds it) says "none" but
+/// makes the caller's next event wait return at once, so a blocking call (pause, a poll)
+/// checks again: before, a signal posted just then was lost for good when its wakeup had
+/// already ended the previous wait (a SIGKILL to a child in pause() hung cgdeleg).
+#[test]
+fn a_busy_process_table_makes_the_next_wait_check_again() {
+    be(9601, 1000, 1000);
+    // (other tests' threads use the table too: a check that could be made asks for no
+    // recheck, seen within a few tries)
+    let free_check_quiet = (0..1000).any(|_| {
+        let before = fake::RECHECKS.get();
+        !proc::signal_pending() && fake::RECHECKS.get() == before
+    });
+    assert!(free_check_quiet, "a check that could be made asks for no recheck");
+    let before = fake::RECHECKS.get();
+    {
+        let _busy = proc::PROCS.lock();
+        assert!(!proc::signal_pending());
+        assert!(!proc::pending_for(9601, u64::MAX));
+    }
+    assert_eq!(fake::RECHECKS.get(), before + 2);
+    // With the table free again the posted signal is seen
+    proc::post_process(9601, SIGUSR1 as u32);
+    assert!((0..1000).any(|_| proc::signal_pending()));
+}
+// wave16 GK end

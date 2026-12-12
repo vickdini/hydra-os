@@ -368,6 +368,12 @@ fn menu_file_and_keys() {
     assert_eq!(menu_timeout(b"# menu\r\n Timeout = 8 \r\n", 5), 8);
     assert_eq!(menu_timeout(b"timeout=600", 5), 60);
     assert_eq!(menu_timeout(b"timeout=x", 5), 5);
+    assert!(!menu_hidden(b""));
+    assert!(!menu_hidden(b"timeout=3\r\n"));
+    assert!(menu_hidden(b"# installed disk\r\ntimeout=3\r\nhidden=1\r\n"));
+    assert!(menu_hidden(b" Hidden = Yes "));
+    assert!(!menu_hidden(b"hidden=0"));
+    assert_eq!(menu_timeout(b"timeout=3\r\nhidden=1\r\n", 5), 3);
     assert_eq!(menu_choice('1'), Some(""));
     assert_eq!(menu_choice('\r'), Some(""));
     assert_eq!(menu_choice('2'), Some(SAFE));

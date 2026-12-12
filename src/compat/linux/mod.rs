@@ -426,6 +426,32 @@ pub(crate) fn dispatch_checked(frame: &mut SyscallFrame) -> i64 {
     let arg3 = frame.r10;
     let arg4 = frame.r8;
     let arg5 = frame.r9;
+    // wave16 GK begin: ppoll's signal mask (arg3, `sigsetsize` arg4), in force during the
+    // wait only, as pselect6's: a signal it lets through ends the wait with EINTR and its
+    // handler runs under it (`ppoll(NULL, 0, NULL, &mask)` waits as `sigsuspend`). The call
+    // itself runs as a ppoll without a mask.
+    if num == SYS_PPOLL && arg3 != 0 {
+        if arg4 != 8 {
+            return -EINVAL;
+        }
+        if !user_ok(arg3, 8, false) {
+            return -EFAULT;
+        }
+        // SAFETY: the 8 bytes were just made present
+        let mask = unsafe { *(arg3 as *const u64) };
+        let old = proc::temp_mask(mask);
+        frame.r10 = 0;
+        let r = dispatch_checked(frame);
+        frame.r10 = arg3;
+        if let Some(old) = old {
+            proc::end_temp_mask(old);
+            if r == proc::ERESTARTSYS {
+                return -EINTR;
+            }
+        }
+        return r;
+    }
+    // wave16 GK end
     match num {
         317 => return seccomp::sys_seccomp(arg0, arg1, arg2),
         101 => return ptrace::sys_ptrace(arg0, arg1, arg2, arg3),
@@ -1485,8 +1511,16 @@ pub(crate) fn dispatch_checked(frame: &mut SyscallFrame) -> i64 {
                     crate::task::wait::wait_ns(Some(d));
                 }
                 if deadline.is_none() {
-                    crate::task::wait::wait_ns(None);
-                    return if proc::signal_pending() { -EINTR } else { 0 };
+                    // wave16 GK: until a signal delivery acts on (a busy process table
+                    // answers "no" and the next wait returns at once: not a reason to
+                    // return 0; an ignored signal is dropped and the wait goes on, as on
+                    // Linux). ppoll's mask is in force here (below).
+                    loop {
+                        if proc::deliverable_pending() {
+                            return -EINTR;
+                        }
+                        crate::task::wait::wait_ns(None);
+                    }
                 }
                 return 0;
             }

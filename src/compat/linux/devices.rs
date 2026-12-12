@@ -682,7 +682,9 @@ V:1
     }
     // The audio/video server, started by systemd user units on a real system: autostart
     // entries start it with the session (TryExec skips them when PipeWire is missing)
-    for (name, exec, phase) in [("pipewire", "pipewire", 0), ("wireplumber", "wireplumber", 1), ("pipewire-pulse", "pipewire-pulse", 1)] {
+    // wave16 GV begin: PipeWire itself through hydra-pipewire-start (which does nothing when
+    // it runs already: a Plasma session starts it before KWin, below)
+    for (name, exec, phase) in [("pipewire", "/usr/libexec/hydra-pipewire-start", 0), ("wireplumber", "wireplumber", 1), ("pipewire-pulse", "pipewire-pulse", 1)] {
         t.file(
             s,
             &alloc::format!("/etc/xdg/autostart/hydra-{}.desktop", name),
@@ -696,10 +698,17 @@ TryExec={}
 NoDisplay=true
 X-KDE-autostart-phase={}
 ",
-                name, exec, exec, phase
+                name, exec, name, phase
             ),
         )?;
     }
+    // KWin connects to PipeWire once, when it starts, for screen sharing (screen casts, remote
+    // desktop): startplasma's environment scripts start PipeWire before KWin, and the session's
+    // end stops it again (docs/remote-desktop.md)
+    t.file_bytes(s, "/usr/libexec/hydra-pipewire-start", include_bytes!("../../../userland/hydra-desktop/env/hydra-pipewire-start"), 0o755)?;
+    t.file(s, "/etc/xdg/plasma-workspace/env/hydra-pipewire.sh", include_str!("../../../userland/hydra-desktop/env/hydra-pipewire.sh"))?;
+    t.file_bytes(s, "/etc/xdg/plasma-workspace/shutdown/hydra-pipewire-stop.sh", include_bytes!("../../../userland/hydra-desktop/env/hydra-pipewire-stop.sh"), 0o755)?;
+    // wave16 GV end
     // wave13 G13C: System Monitor's statistics daemon from the start of the session, kept
     // running. Started on demand (D-Bus activation), its network plugin has no interfaces
     // for the first half second: its netlink backend (Hydra has no NetworkManager) skips
@@ -1053,6 +1062,14 @@ X-KDE-autostart-phase=2
             &alloc::format!("{}/contents/layouts/org.kde.plasma.desktop-layout.js", LNF),
             include_str!("../../../userland/hydra-desktop/look-and-feel/contents/layouts/org.kde.plasma.desktop-layout.js"),
         )?;
+        // The splash after login: Hydra's boot picture (logo and ring of dots) instead of KDE's
+        t.file(s, &alloc::format!("{}/contents/splash/Splash.qml", LNF), include_str!("../../../userland/hydra-desktop/look-and-feel/contents/splash/Splash.qml"))?;
+        t.file_bytes(
+            s,
+            &alloc::format!("{}/contents/splash/images/hydra-logo.png", LNF),
+            include_bytes!("../../../userland/hydra-desktop/look-and-feel/contents/splash/images/hydra-logo.png"),
+            0o644,
+        )?;
         for (name, content) in [
             ("kdeglobals", include_str!("../../../userland/hydra-desktop/xdg/kdeglobals")),
             ("dolphinrc", include_str!("../../../userland/hydra-desktop/xdg/dolphinrc")),
@@ -1084,6 +1101,10 @@ X-KDE-autostart-phase=2
             "/etc/xdg/plasma-workspace/env/hydra-windows-shortcuts.sh",
             include_str!("../../../userland/hydra-desktop/env/hydra-windows-shortcuts.sh"),
         )?;
+        // wave16 GT: the panels opaque (a hovered taskbar icon got a green fringe on a
+        // translucent panel under software compositing; the script explains), for desktops
+        // made before the layout above set it
+        t.file(s, "/etc/xdg/plasma-workspace/env/hydra-panel-opaque.sh", include_str!("../../../userland/hydra-desktop/env/hydra-panel-opaque.sh"))?;
         // Discover had Windows' "App Store" names; Hydra Apps has them now (Discover cannot
         // install Ubuntu's packages on Hydra): Hydra's copy of Discover's entry goes
         if let (Some(dir), Some(ino)) = (

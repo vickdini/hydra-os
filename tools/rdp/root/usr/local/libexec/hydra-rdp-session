@@ -1,0 +1,193 @@
+#!/bin/bash
+# hydra-rdp-session: Hydra's remote desktop in a user's Plasma session (wave 16, group 16-V).
+# Started by the session's autostart (/etc/xdg/autostart/hydra-rdp.desktop) and by
+# `hydra-rdp on` for a session that already runs. Does nothing unless remote desktop is on for
+# this user (/etc/hydra/rdp/user names them; `sudo hydra-rdp on` writes it).
+#
+# There is no systemd user manager on Hydra, which starts and restarts krdpserver elsewhere:
+# this script does it. It runs
+#   - krdpserver on 127.0.0.1, on a port picked at random at every start (another local user
+#     cannot guess it in advance and take it), with the user's own password (PAM) and the TLS
+#     certificate made by hydra-rdp on, and
+#   - hydra-rdp-gate on port 3389 (only private addresses, rate and connection limits), which
+#     passes connections on to it,
+# and starts either again when it ends (after 2 s, then longer when it keeps failing), until
+# remote desktop is turned off or the session ends. One copy per user (a lock). Its state
+# ("listening PORT" or "starting") is in $XDG_RUNTIME_DIR/hydra-rdp.state for hydra-rdp status.
+#
+#   hydra-rdp-session [--foreground]
+set -u
+CONF=/etc/hydra/rdp
+ME=$(id -un)
+# The portal asks the person at the screen before it lets a program see the screen and use the
+# input devices. Nobody may be there: KRdp is allowed in advance (what System Settings' page
+# does), under the app ID it registers with the portal (org.kde.krdp-server: install-rdp.sh
+# adds the desktop file that lets the registration succeed). An empty app ID, which every
+# program without one would share, is never allowed (and removed if an older version did)
+perm() {
+    gdbus call --session --dest org.freedesktop.impl.portal.PermissionStore \
+        --object-path /org/freedesktop/impl/portal/PermissionStore \
+        --method "org.freedesktop.impl.portal.PermissionStore.$1" kde-authorized "${@:2}" >/dev/null 2>&1
+}
+
+if [ ! -f "$CONF/enabled" ] || [ "$(cat "$CONF/user" 2>/dev/null)" != "$ME" ]; then
+    # Off for this user: take back the advance permission of an earlier `hydra-rdp on`
+    [ -d "$HOME/.local/share/hydra-rdp" ] && perm DeletePermission remote-desktop org.kde.krdp-server
+    exit 0
+fi
+[ -n "${XDG_RUNTIME_DIR:-}" ] && [ -n "${WAYLAND_DISPLAY:-}" ] || exit 0
+command -v krdpserver >/dev/null 2>&1 || exit 0
+
+if [ "${1:-}" != "--foreground" ]; then
+    setsid "$0" --foreground </dev/null >>"$XDG_RUNTIME_DIR/hydra-rdp.log" 2>&1 &
+    exit 0
+fi
+
+exec 9>"$XDG_RUNTIME_DIR/hydra-rdp.lock"
+# (a copy that is just stopping, e.g. hydra-rdp off then on, gets a few seconds to go)
+flock -w 10 9 || { echo "hydra-rdp-session: another copy runs"; exit 0; }
+log() { echo "$(date '+%F %T') hydra-rdp-session: $*"; }
+STATE=$XDG_RUNTIME_DIR/hydra-rdp.state
+state() { echo "$*" > "$STATE.tmp" && mv -f "$STATE.tmp" "$STATE"; }
+# Sleep without holding up the TERM trap (bash runs a trap only between commands, and `wait`
+# returns at once on a signal) and without the lock (9>&-)
+nap() { sleep "$1" 9>&- & wait $!; }
+# TERM, up to 3 s to end, then KILL (a krdpserver whose compositor went away ignores TERM)
+stop_pids() {
+    local p i
+    [ $# -gt 0 ] || return 0
+    kill "$@" 2>/dev/null
+    for i in 1 2 3 4 5 6; do
+        for p in "$@"; do kill -0 "$p" 2>/dev/null && break; p=""; done
+        [ -z "$p" ] && return 0
+        sleep 0.5
+    done
+    kill -KILL "$@" 2>/dev/null
+    true
+}
+# Left over from an earlier session of this user (a logout that did not stop them): they would
+# hold the ports
+stop_pids $(pgrep -u "$ME" -x krdpserver) $(pgrep -u "$ME" -f '^/usr/bin/python3 /usr/local/libexec/hydra-rdp-gate')
+perm SetPermission true remote-desktop org.kde.krdp-server "['yes']"
+perm DeletePermission remote-desktop ""
+perm DeletePermission remote-desktop org.kde.krdpserver
+DATA=$HOME/.local/share/hydra-rdp
+CRT=$DATA/rdp.crt
+KEY=$DATA/rdp.key
+PORT=$(cat "$CONF/port" 2>/dev/null || echo 3389)
+[[ $PORT =~ ^[0-9]+$ ]] || PORT=3389
+
+# KRdp's own settings: the user's password through PAM ("system user"), no users of its own
+# (no second password, no guest), the session shared (the local screen shows the same)
+mkdir -p "$HOME/.config"
+if command -v kwriteconfig6 >/dev/null 2>&1; then
+    kwriteconfig6 --file krdpserverrc --group General --key SystemUserEnabled --type bool true
+    kwriteconfig6 --file krdpserverrc --group General --key Users --delete
+fi
+
+GATE=""
+SRV=""
+INNER=""
+GATE_TO=""
+stop_all() {
+    trap '' TERM INT HUP
+    state "stopped"
+    stop_pids $GATE $SRV
+    # The advance permission ends with the server (granted again at the next start)
+    perm DeletePermission remote-desktop org.kde.krdp-server
+    log "stopped"
+    exit 0
+}
+trap stop_all TERM INT HUP
+
+# (back off when it keeps failing: 2 s, 4 s ... at most a minute; a run of more than 5 minutes
+# starts over)
+backoff() { local f=$1; [ "$f" -gt 0 ] || return 0; nap $(( f < 5 ? 1 << f : 60 )); }
+fails=0
+gfails=0
+started=0
+gstarted=0
+log "starting (port $PORT, user $ME)"
+state "starting"
+KLOG=$XDG_RUNTIME_DIR/hydra-rdp-krdp.log
+# Stops the gate (nothing may be passed on to a port that is not, or no longer, KRdp's)
+stop_gate() {
+    [ -n "$GATE" ] || return 0
+    stop_pids "$GATE"
+    wait "$GATE" 2>/dev/null
+    GATE=""
+}
+while [ -f "$CONF/enabled" ] && [ "$(cat "$CONF/user" 2>/dev/null)" = "$ME" ]; do
+    # The session is gone (KWin's socket): stop
+    [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] || break
+    if [ -z "$SRV" ] || ! kill -0 "$SRV" 2>/dev/null; then
+        # KRdp's port is free again from now on: someone else could take it, so the gate
+        # stops at once, before any waiting
+        stop_gate
+        if [ -n "$SRV" ]; then
+            wait "$SRV" 2>/dev/null
+            log "krdpserver ended (status $?)"
+            SRV=""
+            state "starting"
+            if [ $((SECONDS - started)) -gt 300 ]; then fails=1; else fails=$((fails + 1)); fi
+        fi
+        if [ ! -r "$CRT" ] || [ ! -r "$KEY" ]; then
+            log "no TLS certificate in $DATA (run: sudo hydra-rdp on)"
+            break
+        fi
+        backoff "$fails"
+        # A new random port every start: if someone else holds it, krdpserver cannot listen,
+        # ends at once, and the next start picks another
+        INNER=$(( 20000 + (RANDOM * 32768 + RANDOM) % 40000 ))
+        [ "$INNER" = "$PORT" ] && INNER=$((INNER + 1))
+        # (9>&-: the children must not hold the lock after this script ends; its output goes
+        # to a file of its own, where its "Listening" line is looked for after line $kl)
+        kl=$(cat "$KLOG" 2>/dev/null | wc -l)
+        echo "--- $(date '+%F %T') krdpserver on 127.0.0.1:$INNER" >> "$KLOG"
+        krdpserver --address 127.0.0.1 --port "$INNER" --certificate "$CRT" --certificate-key "$KEY" >>"$KLOG" 2>&1 9>&- &
+        SRV=$!
+        started=$SECONDS
+        log "krdpserver started (pid $SRV, 127.0.0.1:$INNER)"
+        # The gate passes connections on only once KRdp itself says it listens on that port
+        # (then the port is KRdp's: no one else can hold it while it does). Hydra has no
+        # /proc/net/tcp to check it from outside.
+        ok=""
+        for i in $(seq 20); do
+            kill -0 "$SRV" 2>/dev/null || break
+            if tail -n +$((kl + 1)) "$KLOG" 2>/dev/null | grep -q "Listening for connections on .*127\.0\.0\.1.* $INNER\$"; then ok=1; break; fi
+            nap 0.5
+        done
+        if [ -z "$ok" ]; then
+            log "krdpserver did not listen on 127.0.0.1:$INNER"
+            stop_pids "$SRV"
+            continue
+        fi
+    fi
+    if [ -n "$GATE" ] && [ "$GATE_TO" != "$INNER" ]; then
+        stop_gate
+        gfails=0
+    fi
+    if [ -z "$GATE" ] || ! kill -0 "$GATE" 2>/dev/null; then
+        if [ -n "$GATE" ]; then
+            wait "$GATE" 2>/dev/null
+            st=$?
+            log "gate ended (status $st)"
+            GATE=""
+            if [ $((SECONDS - gstarted)) -gt 300 ]; then gfails=1; else gfails=$((gfails + 1)); fi
+            # (status 3: the port is taken, e.g. by another user's program: shown by
+            # hydra-rdp on and status)
+            if [ "$st" = 3 ]; then state "failed: port $PORT is in use by another program"; else state "starting"; fi
+            backoff "$gfails"
+            continue
+        fi
+        /usr/local/libexec/hydra-rdp-gate --listen "$PORT" --to "$INNER" 9>&- &
+        GATE=$!
+        GATE_TO=$INNER
+        gstarted=$SECONDS
+        nap 1
+        kill -0 "$GATE" 2>/dev/null && state "listening $PORT"
+    fi
+    nap 2
+done
+log "stopping"
+stop_all

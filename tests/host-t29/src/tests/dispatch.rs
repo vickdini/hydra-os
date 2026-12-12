@@ -528,8 +528,40 @@ fn poll_and_epoll() {
     fake::step(|| {});
     assert_eq!(sc(7, [0, 0, 1000, 0, 0, 0]), -4, "the signal is still pending");
     linux::proc::PROCS.lock().get_mut(&5090).unwrap().pending = 0;
+    // wave16 GK: an infinite sleep woken without a signal sleeps again (as on Linux)
     fake::step(|| {});
-    assert_eq!(sc(7, [0, 0, -1i64 as u64, 0, 0, 0]), 0, "an infinite sleep woken without a signal");
+    fake::step(|| {
+        linux::proc::post_process(5090, 10);
+    });
+    assert_eq!(sc(7, [0, 0, -1i64 as u64, 0, 0, 0]), -4, "an infinite sleep woken without a signal");
+    linux::proc::PROCS.lock().get_mut(&5090).unwrap().pending = 0;
+    // wave16 GK: ppoll's mask is in force during the wait: SIGUSR1, blocked by the program,
+    // let through by the mask, ends an infinite wait; the program's mask comes back after
+    let mask_now = || {
+        let mut m = 0u64;
+        assert_eq!(sc(14, [0, 0, mptr(&mut m), 8, 0, 0]), 0); // rt_sigprocmask(SIG_BLOCK, NULL, &m)
+        m
+    };
+    linux::proc::set_current_mask(1 << 9);
+    let open = 0u64;
+    fake::step(|| {
+        linux::proc::post_process(5090, 10);
+    });
+    assert_eq!(sc(271, [0, 0, 0, ptr(&open), 8, 0]), -4, "ppoll(NULL, 0, NULL, &mask)");
+    assert_eq!(mask_now(), 1 << 9);
+    assert_eq!(sc(271, [0, 0, 0, ptr(&open), 4, 0]), EINVAL, "sigsetsize");
+    // Without a mask, the program's own: the blocked SIGUSR1 does not end it, SIGUSR2 does
+    linux::proc::PROCS.lock().get_mut(&5090).unwrap().pending = 0;
+    fake::step(|| {
+        linux::proc::post_process(5090, 10);
+    });
+    fake::step(|| {
+        linux::proc::post_process(5090, 12);
+    });
+    assert_eq!(sc(271, [0, 0, 0, 0, 0, 0]), -4);
+    assert_eq!(linux::proc::PROCS.lock().get(&5090).unwrap().pending, (1 << 9) | (1 << 11), "both still pending");
+    linux::proc::PROCS.lock().get_mut(&5090).unwrap().pending = 0;
+    linux::proc::set_current_mask(0);
     assert_eq!(sc(7, [0, 3, 0, 0, 0, 0]), EFAULT);
     // epoll
     let ep = sc(291, [0x80000, 0, 0, 0, 0, 0]);

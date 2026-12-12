@@ -156,6 +156,29 @@ pub fn menu_timeout(file: &[u8], default: u32) -> u32 {
     default
 }
 
+/// Whether the start menu is hidden (a line `hidden=1` or `hidden=yes` in `\hydra\menu`,
+/// as an installed disk has): it then shows only when a key is pressed while Hydra starts.
+pub fn menu_hidden(file: &[u8]) -> bool {
+    for line in file.split(|&b| b == b'\n') {
+        let mut buf = [0u8; 32];
+        let mut n = 0;
+        for &b in line.iter().filter(|b| !b.is_ascii_whitespace()) {
+            if n == buf.len() {
+                break;
+            }
+            buf[n] = b.to_ascii_lowercase();
+            n += 1;
+        }
+        if let Some(v) = buf[..n].strip_prefix(b"hidden=") {
+            return v == b"1" || v == b"yes" || v == b"on" || v == b"true";
+        }
+    }
+    false
+}
+
+/// How long a hidden start menu waits for a key before Hydra starts without it (ms).
+pub const HIDDEN_MENU_KEY_MS: u64 = 1000;
+
 // wave11 GH begin: NUC bisect. Since run 13 the default is the run-10 start (Hydra's own
 // interrupt gates while the firmware runs, the firmware's free memory taken at once): runs
 // 11-13 hung on the NUC in the first boot-file read with the newer ways, entry 9 booted

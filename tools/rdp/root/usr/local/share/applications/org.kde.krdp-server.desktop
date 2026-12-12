@@ -1,0 +1,8 @@
+[Desktop Entry]
+# Hydra remote desktop (tools/rdp): lets KRdp register with the XDG desktop portal under its
+# own app ID, so that only KRdp, not every program, is allowed remote control in advance
+Type=Application
+Name=KRdp server
+Exec=/usr/bin/krdpserver
+NoDisplay=true
+X-KDE-Wayland-Interfaces=org_kde_kwin_fake_input,zkde_screencast_unstable_v1

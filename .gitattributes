@@ -3,9 +3,11 @@ userland/hydra-logind/hydra-session text eol=lf
 *.patch text eol=lf
 userland/hydra-wine/* text eol=lf
 userland/hydra-desktop/** text eol=lf
+userland/hydra-desktop/**/*.png binary
 userland/hydra-apps/* text eol=lf
 userland/hydra-live/* text eol=lf
 userland/hydra-install/* text eol=lf
 userland/hydra-install/*.png binary
 tools/diag/** text eol=lf
 tools/remote/** text eol=lf
+tools/rdp/** text eol=lf

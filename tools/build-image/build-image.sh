@@ -135,7 +135,9 @@ esp_tree() {
     # wave11 GH: the start menu (normal / safe mode / safe mode, console), shown briefly
     # on an installed system; the stick waits longer (see the stick steps)
     mkdir -p "$d/hydra"
-    printf '# Hydra start menu: shown at every start; entry 1 starts after this many seconds.\r\ntimeout=3\r\n' > "$d/hydra/menu"
+    # (hidden on an installed disk: the logo comes at once; a key pressed while Hydra starts
+    # shows the menu)
+    printf '# Hydra start menu: hidden (hidden=1): press a key (Esc, space) while Hydra starts to show it.\r\n# Entry 1 then starts after this many seconds. hidden=0 shows it at every start.\r\ntimeout=3\r\nhidden=1\r\n' > "$d/hydra/menu"
     log_files "$d/logs"
     # wave16 GD: Memtest86+ (start menu letter T), pinned and checked; MEMTEST=0 leaves it out
     if [ "${MEMTEST:-1}" = 1 ]; then

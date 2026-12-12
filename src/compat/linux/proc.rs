@@ -1960,7 +1960,10 @@ static SUSPEND_RESTORE: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 pub fn pending_for(pid: u64, mask: u64) -> bool {
     let procs = match PROCS.try_lock() {
         Some(p) => p,
-        None => return false,
+        None => {
+            crate::task::wait::recheck_current(); // wave16 GK: as in signal_pending
+            return false;
+        }
     };
     procs.get(&pid).map_or(false, |p| {
         let threads = p.threads.values().fold(0, |acc, t| acc | t.pending);
@@ -2180,7 +2183,13 @@ pub fn signal_pending() -> bool {
     let (tid, pid) = current_ids();
     let procs = match PROCS.try_lock() {
         Some(p) => p,
-        None => return false,
+        None => {
+            // wave16 GK: not known now (another CPU holds the table): "no", and the next
+            // event wait does not sleep, so the caller asks again (a signal posted just
+            // before, whose wakeup the previous wait took, is not lost)
+            crate::task::wait::recheck_current();
+            return false;
+        }
     };
     match procs.get(&pid) {
         Some(p) => {
@@ -2292,7 +2301,10 @@ fn dequeue() -> Action {
     let (tid, pid) = current_ids();
     let mut procs = match PROCS.try_lock() {
         Some(p) => p,
-        None => return Action::None,
+        None => {
+            crate::task::wait::recheck_current(); // wave16 GK: as in signal_pending
+            return Action::None;
+        }
     };
     let p = match procs.get_mut(&pid) {
         Some(p) => p,
