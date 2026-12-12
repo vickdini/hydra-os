@@ -21,10 +21,13 @@ SRC=${SRC:-fusefat}
 VER=$(apt-cache show fusefat | sed -n 's/^Version: //p' | head -1)
 [ -n "$VER" ] || { echo "build-fusefat: apt knows no fusefat"; exit 1; }
 # deb-src (deb822 sources: add "deb-src" to the Types of the Ubuntu entries)
-if ! grep -rqs 'deb-src' /etc/apt/sources.list /etc/apt/sources.list.d/; then
+if ! grep -rqsE '^Types:.*deb-src|^deb-src ' /etc/apt/sources.list /etc/apt/sources.list.d/; then
     for f in /etc/apt/sources.list.d/*.sources; do
         [ -f "$f" ] && sed -i 's/^Types: deb$/Types: deb deb-src/' "$f"
     done
+    if [ -f /etc/apt/sources.list ]; then
+        sed -n 's/^deb \(.*\)/deb-src \1/p' /etc/apt/sources.list > /etc/apt/sources.list.d/hydra-src.list
+    fi
     apt-get update -qq
 fi
 apt-get build-dep -y -q "$SRC=$VER" > build-deps.log 2>&1 || { tail -20 build-deps.log; exit 1; }
