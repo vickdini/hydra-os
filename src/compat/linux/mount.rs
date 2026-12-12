@@ -2044,8 +2044,20 @@ fn vfs_mounts(t: &MountNs) -> Option<Vec<VfsMount>> {
     }).collect()
 }
 
+// wave16 GM begin
+/// Every change of any mount table (`bump`): `/proc/*/mountinfo` and `mounts` descriptors
+/// report `POLLPRI | POLLERR` once it moved past what they last saw, as Linux's do (udisks2
+/// and libmount's monitor reread the table only then).
+pub static MOUNT_EVENTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+// wave16 GM end
+
 /// Namespace `ns` changed (0: the initial namespace's FUSE mounts): its generation moves on.
 pub fn bump(ns: u64) {
+    // wave16 GM begin: watchers of mountinfo hear of it
+    MOUNT_EVENTS.fetch_add(1, Ordering::AcqRel);
+    #[cfg(target_os = "uefi")]
+    crate::lx::procsnap::glue::mounts_changed();
+    // wave16 GM end
     if ns == 0 {
         // (never backwards, whatever order concurrent bumps finish in)
         let gen = MNT_GEN.fetch_add(1, Ordering::AcqRel) + 1;
