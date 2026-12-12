@@ -57,6 +57,11 @@ pub fn set_handler(endpoint: u32, h: Handler) {
     OFFLINE.with_borrow_mut(|v| v.retain(|&e| e != endpoint));
 }
 
+/// wave16 GM: takes this thread's handler of `endpoint` (to wrap it).
+pub fn take_handler(endpoint: u32) -> Option<Handler> {
+    HANDLERS.with_borrow_mut(|m| m.remove(&endpoint))
+}
+
 /// Removes this thread's handler of `endpoint`.
 pub fn clear_handler(endpoint: u32) {
     HANDLERS.with_borrow_mut(|m| m.remove(&endpoint));

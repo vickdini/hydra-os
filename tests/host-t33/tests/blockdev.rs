@@ -407,6 +407,7 @@ fn usb_driver(sticks: Vec<Stick>) -> (Rc<RefCell<Vec<Stick>>>, Log) {
                 return reply(-19, 0);
             }
             match m.label {
+                MSG_BLOCK_GET_SIZE if s.model == "NO SIZE" => reply(-5, 0),
                 MSG_BLOCK_GET_SIZE => {
                     w[..64].fill(0);
                     w[..s.model.len()].copy_from_slice(s.model.as_bytes());
@@ -541,6 +542,93 @@ fn a_strong_generation_with_another_size_or_model_is_another_disk() {
     assert!(all[0].gone);
     assert_eq!((all[1].name.as_str(), all[1].unit, all[1].model.as_str()), ("sda", 4, "OTHER"));
     rescan_mode(false);
+}
+
+// review 2: a disk whose size never comes is looked at a few times, then left out
+#[test]
+fn a_disk_without_a_size_is_left_out_after_three_looks() {
+    let _g = serial();
+    rescan_mode(false);
+    fakefs::set_offline(ENDPOINT_BLOCK_DEV, true);
+    let (sticks, _log) = usb_driver(vec![stick(0, 0x8000_00A1, "STICK A", 0xAA)]);
+    blockdev::scan();
+    sticks.borrow_mut().push(stick(1, 0x8000_00C3, "NO SIZE", 0));
+    let seen = blockdev::USB_GEN_SEEN.load(std::sync::atomic::Ordering::Acquire);
+    // the list generation of the fake is always 7: make it look changed
+    blockdev::USB_GEN_SEEN.store(6, std::sync::atomic::Ordering::Release);
+    for k in 1..=3 {
+        assert_eq!(blockdev::usb_rescan(), Some((vec![], vec![])));
+        let now = blockdev::USB_GEN_SEEN.load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(now == 7, k == 3, "look {k}: seen {now}");
+    }
+    assert!(fake::klog_take().contains("[disks] USB disk 1: no size after 3 tries: left out"));
+    assert_eq!(blockdev::disks().len(), 1);
+    let _ = seen;
+}
+
+// review 2: a stick with the same serial (generation), size and model but another
+// partition table is another disk
+#[test]
+fn a_cloned_serial_with_another_table_is_another_disk() {
+    let _g = serial();
+    rescan_mode(true);
+    fakefs::set_offline(ENDPOINT_BLOCK_DEV, true);
+    let mut a = stick(0, 0x8000_00A1, "STICK A", 0);
+    a.data = vec![0u8; 8 << 20];
+    put_gpt(&mut a.data);
+    let (sticks, _log) = usb_driver(vec![a]);
+    blockdev::scan();
+    assert!(blockdev::disk(0).unwrap().table.is_some());
+    {
+        let mut s = sticks.borrow_mut();
+        s[0].disk = 2;
+        s[0].data[512 + 56] ^= 0xFF; // another disk GUID (the header checksum made again)
+        let hc = gpt::crc32(&{
+            let mut h = s[0].data[512..604].to_vec();
+            h[16..20].fill(0);
+            h
+        });
+        s[0].data[528..532].copy_from_slice(&hc.to_le_bytes());
+    }
+    fakefs::set_server(ENDPOINT_USB_DISK, 2);
+    let mut b = [0u8; 4096];
+    assert_eq!(blockdev::read_at(0, 0, &mut b), Err(-19));
+    let all = blockdev::disks();
+    assert!(all[0].gone);
+    assert_eq!((all[1].name.as_str(), all[1].unit, all[1].table.is_some()), ("sda", 3, true));
+    rescan_mode(false);
+}
+
+// review 2: the rescan reads a new stick's table even if the driver restarts meanwhile
+// (no wait for a rescan only this task could run)
+#[test]
+fn a_new_sticks_table_is_read_during_a_restart() {
+    let _g = serial();
+    rescan_mode(false);
+    fakefs::set_offline(ENDPOINT_BLOCK_DEV, true);
+    let (sticks, _log) = usb_driver(vec![]);
+    blockdev::scan();
+    let mut a = stick(0, 0x8000_00A1, "STICK A", 0);
+    a.data = vec![0u8; 8 << 20];
+    put_gpt(&mut a.data);
+    sticks.borrow_mut().push(a);
+    // the driver "restarts" while the rescan reads (its server changes at the first read)
+    let inner = fakefs::take_handler(ENDPOINT_USB_DISK).unwrap();
+    let inner = RefCell::new(inner);
+    fakefs::set_handler(
+        ENDPOINT_USB_DISK,
+        Box::new(move |m: &Message, w: &mut [u8]| {
+            if m.label == MSG_BLOCK_READ {
+                fakefs::set_server(ENDPOINT_USB_DISK, 5);
+            }
+            (inner.borrow_mut())(m, w)
+        }),
+    );
+    let t0 = fake::TICKS.get();
+    let (added, _) = blockdev::usb_rescan().unwrap();
+    assert_eq!(added, vec![0]);
+    assert_eq!(blockdev::disk(0).unwrap().parts.len(), 2, "the table was read");
+    assert!(fake::TICKS.get() - t0 < 1000, "no wait");
 }
 // wave16 GM end
 

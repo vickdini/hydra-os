@@ -886,6 +886,9 @@ pub mod task {
 
 pub mod fs {
     use crate::fake;
+    /// wave16 GM: the USB disk list logic (real: the USB disk tool sends generations).
+    #[path = "../../../../src/fs/usblist.rs"]
+    pub mod usblist;
     use alloc::string::String;
     use alloc::sync::Arc;
     use alloc::vec::Vec;

@@ -77,6 +77,32 @@ pub fn same_disk(bytes: u64, model: &str, new_bytes: u64, new_model: &str) -> bo
     bytes != 0 && bytes == new_bytes && model == new_model
 }
 
+/// Looks at one listed disk that failed (its `MSG_BLOCK_GET_SIZE` did not answer) before it
+/// is left out until the list changes: the list generation is then taken as seen, so the
+/// hot-plug task does not look again and again.
+pub const DESCRIBE_TRIES: u32 = 3;
+
+/// Counts a failed look at listed disk `disk` of `generation` in `fails` (`(disk,
+/// generation, tries)`); `true` once it failed [`DESCRIBE_TRIES`] times (give up).
+pub fn note_failure(fails: &mut Vec<(u32, u32, u32)>, disk: u32, generation: u32) -> bool {
+    let n = match fails.iter_mut().find(|f| f.0 == disk && f.1 == generation) {
+        Some(f) => {
+            f.2 = f.2.saturating_add(1);
+            f.2
+        }
+        None => {
+            fails.push((disk, generation, 1));
+            1
+        }
+    };
+    n >= DESCRIBE_TRIES
+}
+
+/// Drops the failure counts of disks no longer listed (`list`), and of one that answered.
+pub fn forget_failures(fails: &mut Vec<(u32, u32, u32)>, list: &[UsbListed], answered: Option<(u32, u32)>) {
+    fails.retain(|f| list.iter().any(|r| r.disk == f.0 && r.generation == f.1) && answered != Some((f.0, f.1)));
+}
+
 /// The unit word of a request for USB disk `unit` meant to reach the disk of generation
 /// `generation` (0: any).
 pub fn unit_word(unit: u64, generation: u32) -> u64 {

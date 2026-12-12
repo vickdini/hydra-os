@@ -156,11 +156,11 @@ pub fn usbdisk(args: &[u64; 4]) -> Result<(), Failure> {
                 crate::println!("usbdisk: the running pool is on a USB disk; not writing to USB disks");
                 return Ok(());
             }
-            test(args[1], args[2])
+            test(usb_word(args[1]), args[2])
         }
         USBDISK_SPEED => {
             let write = args[3] != 0;
-            let (ep, disk) = if args[1] == u64::MAX { (ENDPOINT_BLOCK_DEV, 0) } else { (ENDPOINT_USB_DISK, args[1]) };
+            let (ep, disk) = if args[1] == u64::MAX { (ENDPOINT_BLOCK_DEV, 0) } else { (ENDPOINT_USB_DISK, usb_word(args[1])) };
             if write && (ep == ENDPOINT_BLOCK_DEV || POOL_ON_USB.load(Ordering::Acquire)) {
                 crate::println!("usbdisk: not writing to the disk of the running pool");
                 return Ok(());
@@ -175,6 +175,25 @@ pub fn usbdisk(args: &[u64; 4]) -> Result<(), Failure> {
 // ---------------------------------------------------------------------------
 // The USB disk tool (moved from the kernel shell's usbdisk command)
 // ---------------------------------------------------------------------------
+
+// wave16 GM begin
+/// The unit word for USB unit `unit` (`1 + disk number`; 0: the pool view): with the disk's
+/// generation from the driver's list, so a stick replaced meanwhile (or a driver restart
+/// renumbering them) is refused (`ENODEV`), never tested or written in its place.
+fn usb_word(unit: u64) -> u64 {
+    if unit == 0 || unit > u32::MAX as u64 {
+        return unit;
+    }
+    let _w = service::hold_window(ENDPOINT_USB_DISK);
+    let Ok(r) = service::call(ENDPOINT_USB_DISK, Message::with_args(MSG_BLOCK_LIST, [0; 4]), 6000) else { return unit };
+    if r.label != MSG_BLOCK_REPLY || r.args[0] != 0 {
+        return unit;
+    }
+    let Some(w) = service::window(ENDPOINT_USB_DISK) else { return unit };
+    let n = (r.args[1] as usize).min(w.len() / BLOCK_LIST_RECORD);
+    crate::fs::usblist::parse_usb_list(w, n, BLOCK_LIST_RECORD).iter().find(|d| d.disk as u64 + 1 == unit).map_or(unit, |d| crate::fs::usblist::unit_word(unit, d.generation))
+}
+// wave16 GM end
 
 /// Blocks per request (the window holds 64).
 const CHUNK: u64 = 64;
@@ -292,11 +311,11 @@ fn test(disk: u64, count: u64) {
     let ep = ENDPOINT_USB_DISK;
     let total = match size(ep, disk) {
         Ok(t) => t,
-        Err(e) => return crate::println!("usbdisk: disk {}: error {}", disk, e),
+        Err(e) => return crate::println!("usbdisk: disk {}: error {}", disk & 0xFFFF_FFFF, e),
     };
     // Three places of at least one block each (a smaller disk made `clamp` panic)
     if total < 3 {
-        return crate::println!("usbdisk: disk {}: too small for the test ({} blocks)", disk, total);
+        return crate::println!("usbdisk: disk {}: too small for the test ({} blocks)", disk & 0xFFFF_FFFF, total);
     }
     let count = count.clamp(1, total / 3);
     let mut saved = alloc::vec![0u8; (count * 4096) as usize];
@@ -339,7 +358,7 @@ fn test(disk: u64, count: u64) {
     let secs = (crate::arch::pit::ticks() - t0) as f64 / 100.0;
     crate::println!(
         "usbdisk test disk {}: {} blocks x 3 places x 2 patterns written, read back and restored in {:.1} s: {}",
-        disk,
+        disk & 0xFFFF_FFFF,
         count,
         secs,
         if bad == 0 { alloc::string::String::from("OK, all data matched") } else { alloc::format!("FAILED, {} bytes differ", bad) }

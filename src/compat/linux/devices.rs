@@ -1868,7 +1868,9 @@ fn block_facts() -> Vec<(crate::fs::blockdev::Disk, Vec<Option<FsInfo>>)> {
             // (review: a USB disk while the USB driver restarted is not read: its reads wait
             // for the rescan, which may be this task's own next step; its records go without
             // the file system's)
-            if d.endpoint == crate::ipc::protocol::ENDPOINT_USB_DISK && crate::fs::blockdev::usb_restarted() {
+            // (review 2: nor while the driver is away: each read would wait 15 s)
+            let usb = crate::ipc::protocol::ENDPOINT_USB_DISK;
+            if d.endpoint == usb && (crate::fs::blockdev::usb_restarted() || !crate::ipc::service::is_online(usb)) {
                 let n = if d.parts.is_empty() && d.table.is_none() { 1 } else { d.parts.len() };
                 return (d, alloc::vec![None; n]);
             }
@@ -2607,18 +2609,18 @@ fn nodes_of(facts: &[(crate::fs::blockdev::Disk, Vec<Option<FsInfo>>)], idx: usi
 /// shows or drops the drive.
 pub fn usb_hotplug() {
     let usec = crate::arch::pit::ticks() * 10_000;
-    // The pulled disks' records while their USB places are still known
-    let before = block_facts();
     let Some((added, removed)) = crate::fs::blockdev::usb_rescan() else { return };
     if added.is_empty() && removed.is_empty() {
         return;
     }
+    // The pulled disks' records while their USB places are still known (review 2: no
+    // reads: the entries keep their partitions; a "remove" needs no file system facts)
     let mut gone = Vec::new();
     for &i in &removed {
-        let mut n: Vec<_> = before.get(i).filter(|(d, _)| d.nvme.is_none()).map(|(d, fs)| {
-            let mut d = d.clone();
+        let mut n: Vec<_> = crate::fs::blockdev::disk(i).filter(|d| d.nvme.is_none()).map(|mut d| {
             d.gone = false;
-            sd_nodes(&d, fs, usec, &disk_controller_slot())
+            let fs = alloc::vec![None; d.parts.len().max(1)];
+            sd_nodes(&d, &fs, usec, &disk_controller_slot())
         }).unwrap_or_default();
         n.reverse();
         gone.extend(n.iter().map(|b| b.record()));
@@ -2662,9 +2664,24 @@ pub fn written_closed(idx: usize, part: u32) {
     start_change_task();
 }
 
+/// Disk `idx` (still the disk `id`) could not empty its write cache now (its USB driver
+/// restarting): the change task does it once the driver is back (review 2: SYNCHRONIZE
+/// CACHE is not dropped).
+pub fn flush_later(idx: usize, id: u64) {
+    {
+        let mut f = FLUSHES.lock();
+        if !f.contains(&(idx, id)) {
+            f.push((idx, id));
+        }
+    }
+    start_change_task();
+}
+
 /// Devices closed after writing, waiting for the change task: (disk, partition), each once
 /// (so at most one per device).
 static CLOSED: spin::Mutex<Vec<(usize, u32)>> = spin::Mutex::new(Vec::new());
+/// Flushes left to the change task: (disk, id), each once.
+static FLUSHES: spin::Mutex<Vec<(usize, u64)>> = spin::Mutex::new(Vec::new());
 
 /// Synthetic uevents waiting at most (a writer of `uevent` files faster than the network
 /// service is told `EAGAIN`).
@@ -2713,6 +2730,14 @@ fn start_change_task() {
 /// then "change" for each), then the queued announcements, until nothing waits.
 pub fn run_changes() {
     loop {
+        let flushes = core::mem::take(&mut *FLUSHES.lock());
+        for (idx, id) in flushes {
+            if crate::fs::blockdev::alive(idx, id) {
+                if let Err(e) = crate::fs::blockdev::flush(idx) {
+                    crate::kprintln!("[devices] disk {}: write cache flush after the driver's restart failed: errno {}", idx, -e);
+                }
+            }
+        }
         let closed = core::mem::take(&mut *CLOSED.lock());
         if !closed.is_empty() {
             refresh_block_tree();
@@ -2739,7 +2764,7 @@ fn change_task() {
     loop {
         run_changes();
         CHANGE_TASK.store(false, Ordering::Release);
-        if (CHANGES.lock().is_empty() && CLOSED.lock().is_empty()) || CHANGE_TASK.swap(true, Ordering::AcqRel) {
+        if (CHANGES.lock().is_empty() && CLOSED.lock().is_empty() && FLUSHES.lock().is_empty()) || CHANGE_TASK.swap(true, Ordering::AcqRel) {
             break;
         }
     }
@@ -2859,8 +2884,10 @@ pub fn usb_rescan_soon() {
 fn usb_task() {
     use core::sync::atomic::Ordering;
     loop {
-        // (a moment for the driver to finish with several disks plugged in together)
-        crate::task::sleep_ms(200);
+        // (a moment for the driver to finish with several disks plugged in together; review
+        // 2: longer after looks that left a disk to look at again, up to 3.2 s)
+        let n = crate::fs::blockdev::USB_INCOMPLETE.load(Ordering::Relaxed).min(4);
+        crate::task::sleep_ms(200 << n);
         USB_PENDING.store(false, Ordering::Release);
         usb_hotplug();
         if !USB_PENDING.load(Ordering::Acquire) {

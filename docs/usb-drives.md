@@ -75,6 +75,14 @@ to the wrong stick (the restarted driver may number the sticks differently). So:
 So a copy to a stick with a serial number survives a restart with a delay, not an error;
 a stick without one is dropped and plugged in again (its mount fails, as when pulled).
 
+The rescan also compares the partition table and disk GUID before keeping a disk (sticks
+with a cloned serial), reads new disks' tables through their unit word without waiting
+(the rescanning task never waits for itself), and gives up on a listed disk whose
+`MSG_BLOCK_GET_SIZE` fails three times (then the list generation counts as seen; the
+hot-plug task backs off between incomplete looks). A flush that finds the driver
+restarting (a device file's close, `sync`) is left to the change task, which waits for it.
+The `usbdisk` admin tool sends the disk's generation too.
+
 ## 3. The Linux view
 
 On each change the task rewrites, in one pass, the sysfs tree of the USB devices

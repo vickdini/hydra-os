@@ -110,8 +110,8 @@ impl Drop for BlockFile {
             // emptied: SYNCHRONIZE CACHE on a USB disk) when the writer closes it, e.g. a FUSE
             // file system unmounted; not waiting for a USB driver that restarts. The
             // records and the "change" event come from the change task.
-            if blockdev::alive(self.disk, self.id) {
-                let _ = blockdev::flush_nowait(self.disk);
+            if blockdev::alive(self.disk, self.id) && blockdev::flush_nowait(self.disk) == Err(-11) {
+                super::devices::flush_later(self.disk, self.id); // (review 2: done once it is back)
             }
             super::devices::written_closed(self.disk, self.part); // wave16 GM
         }

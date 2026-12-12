@@ -648,6 +648,7 @@ pub mod blockdev {
     }
     // wave16 GM begin: mirrors (no USB disks on the host)
     pub static USB_GEN_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+    pub static USB_INCOMPLETE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     pub fn sd_index(name: &str) -> Option<usize> {
         let b = name.strip_prefix("sd")?.as_bytes();
         match b {

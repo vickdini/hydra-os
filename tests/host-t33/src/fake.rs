@@ -1383,6 +1383,7 @@ pub mod linux_stubs {
             /// Whether an asked rescan runs at once (as the hot-plug task would soon).
             pub static RESCAN_RUNS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         }
+        pub fn flush_later(_idx: usize, _id: u64) {}
         pub fn usb_rescan_soon() {
             RESCANS_ASKED.set(RESCANS_ASKED.get() + 1);
             if RESCAN_RUNS.get() {

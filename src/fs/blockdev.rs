@@ -29,6 +29,7 @@ pub const BLOCK: u64 = 4096;
 
 const EIO: i64 = -5;
 const EBUSY: i64 = -16;
+const EAGAIN: i64 = -11; // wave16 GM
 const ENODEV: i64 = -19;
 const EINVAL: i64 = -22;
 const ENOSPC: i64 = -28;
@@ -410,10 +411,23 @@ fn target(idx: usize) -> Result<(u32, u64, u64), i64> {
 /// stick it can tell for sure under its new number: [`usb_rebind`]); a request that failed
 /// because the driver went away waits for that too (at most 15 s), then runs again with the
 /// disk's number then. A disk pulled out or not recognised again fails (`ENODEV`).
-fn with_target<R>(idx: usize, mut f: impl FnMut(u32, u64) -> Result<R, i64>) -> Result<R, i64> {
+fn with_target<R>(idx: usize, f: impl FnMut(u32, u64) -> Result<R, i64>) -> Result<R, i64> {
+    with_target_in(idx, true, f)
+}
+
+/// [`with_target`]; `wait` false: no waiting for the driver or a rescan (one try, `EAGAIN`
+/// while the USB driver is away or restarted).
+fn with_target_in<R>(idx: usize, wait: bool, mut f: impl FnMut(u32, u64) -> Result<R, i64>) -> Result<R, i64> {
     let (ep, unit, _) = target(idx)?;
     if ep != crate::ipc::protocol::ENDPOINT_USB_DISK {
         return f(ep, unit);
+    }
+    if !wait {
+        if !service::is_online(ep) || usb_restarted() {
+            return Err(EAGAIN);
+        }
+        let g = DISKS.lock().get(idx).map_or(0, |d| d.usb_gen);
+        return f(ep, super::usblist::unit_word(unit, g));
     }
     let hz = crate::arch::pit::frequency_hz().max(1);
     let deadline = crate::arch::pit::ticks() + 15 * hz;
@@ -540,25 +554,20 @@ pub fn flush(idx: usize) -> Result<(), i64> {
 /// [`flush`] without waiting for a USB driver that went away or restarted (`EAGAIN` then):
 /// for a device file's close.
 pub fn flush_nowait(idx: usize) -> Result<(), i64> {
-    let (ep, unit, _) = target(idx)?;
-    if ep == crate::ipc::protocol::ENDPOINT_USB_DISK {
-        if !service::is_online(ep) || usb_restarted() {
-            return Err(-11);
-        }
-        let g = DISKS.lock().get(idx).map_or(0, |d| d.usb_gen);
-        return call(ep, MSG_BLOCK_FLUSH, [0, 0, 0, super::usblist::unit_word(unit, g)], |_| {}, |_, _| ());
-    }
-    call(ep, MSG_BLOCK_FLUSH, [0, 0, 0, unit], |_| {}, |_, _| ())
+    with_target_in(idx, false, |ep, unit| call(ep, MSG_BLOCK_FLUSH, [0, 0, 0, unit], |_| {}, |_, _| ()))
 }
 // wave16 GM end
 
 /// Empties the write cache of every disk but the pool's (the file server flushes that
-/// one at its commits).
+/// one at its commits). wave16 GM: not waiting for a USB driver that restarts: such a
+/// disk's flush is left to the change task (`devices::flush_later`), which waits.
 pub fn flush_all() {
     let n = DISKS.lock().len();
     for i in 0..n {
-        if disk(i).map_or(false, |d| d.pool.is_none()) {
-            let _ = flush(i);
+        if disk(i).map_or(false, |d| d.pool.is_none() && !d.gone) && flush_nowait(i) == Err(EAGAIN) {
+            if let Some(d) = disk(i) {
+                crate::compat::linux::devices::flush_later(i, d.id);
+            }
         }
     }
 }
@@ -712,6 +721,31 @@ fn describe(ep: u32, word: u64) -> Result<(u64, String, u32, u32, u64, u64), i64
     })
 }
 
+/// Failed looks at listed USB disks: `(disk, generation, tries)` ([`super::usblist::note_failure`]).
+static USB_FAILS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+
+/// Rescans in a row that left a listed disk to look at again (the hot-plug task waits
+/// longer before the next).
+pub static USB_INCOMPLETE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The partition table of a USB disk read through its unit word `word` (the generation
+/// in it: never another disk's) without [`with_target`]'s waits: the rescan's own reads.
+fn table_of_word(word: u64, bytes: u64) -> Option<gpt::Table> {
+    let ep = crate::ipc::protocol::ENDPOINT_USB_DISK;
+    let mut read = |off: u64, buf: &mut [u8]| {
+        let Some(end) = off.checked_add(buf.len() as u64).filter(|&e| e <= bytes) else { return false };
+        let first = off / BLOCK;
+        let mut tmp = alloc::vec![0u8; ((end.div_ceil(BLOCK) - first) * BLOCK) as usize];
+        if read_blocks(ep, word, first, &mut tmp).is_err() {
+            return false;
+        }
+        let skip = (off - first * BLOCK) as usize;
+        buf.copy_from_slice(&tmp[skip..skip + buf.len()]);
+        true
+    };
+    gpt::read_table(&mut read, bytes)
+}
+
 /// Rescans done ([`usb_rescan`] finished).
 pub static USB_RESCANS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -725,6 +759,7 @@ pub fn usb_rescan() -> Option<(Vec<usize>, Vec<usize>)> {
     use core::sync::atomic::Ordering;
     let server = service::server_of(ENDPOINT_USB_DISK);
     let (gen, list) = usb_list().ok()?;
+    super::usblist::forget_failures(&mut USB_FAILS.lock(), &list, None);
     let known: Vec<(usize, u64, u32)> = DISKS.lock().iter().enumerate().filter(|(_, d)| d.endpoint == ENDPOINT_USB_DISK && !d.gone).map(|(i, d)| (i, d.unit, d.usb_gen)).collect();
     let pairs: Vec<(u64, u32)> = known.iter().map(|k| (k.1, k.2)).collect();
     let (mut gone, mut new) = usb_diff(&pairs, &list);
@@ -735,9 +770,13 @@ pub fn usb_rescan() -> Option<(Vec<usize>, Vec<usize>)> {
     for (g, n) in usb_rebind(&pairs, &list, &gone, &new) {
         let idx = known[g].0;
         let r = list[n];
-        let Ok((blocks, model, ..)) = describe(ENDPOINT_USB_DISK, super::usblist::unit_word(r.disk as u64 + 1, r.generation)) else { continue };
+        let word = super::usblist::unit_word(r.disk as u64 + 1, r.generation);
+        let Ok((blocks, model, ..)) = describe(ENDPOINT_USB_DISK, word) else { continue };
+        // (review 2: and the same partition table and disk GUID: sticks with a cloned
+        // serial are not kept as one)
+        let t = table_of_word(word, blocks * BLOCK).map(|t| (t.kind, t.disk_guid));
         let mut all = DISKS.lock();
-        if super::usblist::same_disk(all[idx].bytes, &all[idx].model, blocks * BLOCK, &model) {
+        if super::usblist::same_disk(all[idx].bytes, &all[idx].model, blocks * BLOCK, &model) && all[idx].table == t {
             crate::kprintln!("[disks] {}: '{}' is USB disk {} now (was {}): kept", all[idx].name, all[idx].model, r.disk, all[idx].unit - 1);
             all[idx].unit = r.disk as u64 + 1;
             gone.retain(|&x| x != g);
@@ -765,10 +804,18 @@ pub fn usb_rescan() -> Option<(Vec<usize>, Vec<usize>)> {
     for n in new {
         let r = list[n];
         let unit = r.disk as u64 + 1;
-        let Ok((blocks, model, sector, flags, pool_base, pool_blocks)) = describe(ENDPOINT_USB_DISK, super::usblist::unit_word(unit, r.generation)) else {
-            complete = false; // (looked at again at the next change)
+        let word = super::usblist::unit_word(unit, r.generation);
+        let Ok((blocks, model, sector, flags, pool_base, pool_blocks)) = describe(ENDPOINT_USB_DISK, word) else {
+            // (looked at again at the next look; after DESCRIBE_TRIES failures left out
+            // until the list changes: review 2, no endless looks)
+            if super::usblist::note_failure(&mut USB_FAILS.lock(), r.disk, r.generation) {
+                crate::kprintln!("[disks] USB disk {}: no size after {} tries: left out", r.disk, super::usblist::DESCRIBE_TRIES);
+            } else {
+                complete = false;
+            }
             continue;
         };
+        super::usblist::forget_failures(&mut USB_FAILS.lock(), &list, Some((r.disk, r.generation)));
         let idx = {
             let mut all = DISKS.lock();
             let taken: Vec<String> = all.iter().filter(|d| !d.gone && d.nvme.is_none()).map(|d| d.name.clone()).collect();
@@ -791,8 +838,9 @@ pub fn usb_rescan() -> Option<(Vec<usize>, Vec<usize>)> {
             });
             all.len() - 1
         };
-        let bytes = blocks * BLOCK;
-        let t = read_table(idx, bytes);
+        // (review 2: through the unit word, not `read_at`: a restart of the driver now
+        // must not make this task wait for the rescan only it can run)
+        let t = table_of_word(word, blocks * BLOCK);
         {
             let mut all = DISKS.lock();
             all[idx].table = t.as_ref().map(|t| (t.kind, t.disk_guid));
@@ -801,9 +849,12 @@ pub fn usb_rescan() -> Option<(Vec<usize>, Vec<usize>)> {
         added.push(idx);
     }
     // (a disk that did not answer: the list generation stays unseen, so the next look
-    // tries it again)
+    // tries it again, a little later each time)
     if complete {
         USB_GEN_SEEN.store(gen, Ordering::Release);
+        USB_INCOMPLETE.store(0, Ordering::Relaxed);
+    } else {
+        USB_INCOMPLETE.fetch_add(1, Ordering::Relaxed);
     }
     USB_RESCANS.fetch_add(1, Ordering::AcqRel);
     for &i in &removed {

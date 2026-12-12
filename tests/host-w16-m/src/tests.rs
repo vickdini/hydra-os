@@ -375,3 +375,18 @@ fn huge_ntfs_and_exfat_offsets_give_no_label() {
     let f = fsprobe::probe(&mut reader(&img)).unwrap();
     assert_eq!((f.ty, f.label.as_str()), ("exfat", ""));
 }
+
+#[test]
+fn failed_looks_are_counted_per_disk_and_generation() {
+    let mut f = Vec::new();
+    assert!(!usblist::note_failure(&mut f, 1, 0x8000_0001));
+    assert!(!usblist::note_failure(&mut f, 1, 0x8000_0001));
+    assert!(!usblist::note_failure(&mut f, 2, 0x8000_0001), "another disk counts alone");
+    assert!(usblist::note_failure(&mut f, 1, 0x8000_0001), "the third failure gives up");
+    // a disk that answered, or is no longer listed, starts again
+    usblist::forget_failures(&mut f, &[listed(1, 0x8000_0001)], Some((1, 0x8000_0001)));
+    assert!(f.is_empty());
+    assert!(!usblist::note_failure(&mut f, 1, 0x8000_0001));
+    usblist::forget_failures(&mut f, &[listed(1, 0x8000_0002)], None);
+    assert!(f.is_empty(), "another generation under the number");
+}
