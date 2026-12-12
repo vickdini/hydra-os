@@ -304,6 +304,10 @@ pub mod task {
     pub use crate::fake::wait;
     /// *stub*
     pub use crate::fake::{sleep_ms, spawn, with_current_fds_mut, with_current_task_mut, Task, TaskId, SCHEDULER};
+    /// *stub* wave16 GM: the hot-plug tasks end (never spawned here)
+    pub fn exit() -> ! {
+        panic!("task::exit on the host")
+    }
 }
 
 /// *stub* The ring-3 Linux server's hooks.
@@ -311,6 +315,16 @@ pub mod lx {
     // wave8 GH: the device records' type (`devices.rs`)
     #[path = "../../../../src/lx/uevent.rs"]
     pub mod uevent;
+    /// *stub* wave16 GM: block device announcements (recorded)
+    pub mod hotplug {
+        thread_local! {
+            pub static ANNOUNCED: core::cell::RefCell<Vec<(String, Vec<super::uevent::DevRecord>)>> = const { core::cell::RefCell::new(Vec::new()) };
+        }
+        pub fn announce_now(action: &str, recs: &[super::uevent::DevRecord]) -> usize {
+            ANNOUNCED.with_borrow_mut(|a| a.push((String::from(action), recs.to_vec())));
+            0
+        }
+    }
     /// *stub* wave8 GT: `crate::lx::console` (the terminals are never tty-server's here, so
     /// the in-kernel copies run; the rest is never reached).
     pub mod console {
@@ -372,6 +386,8 @@ pub mod compat {
         pub mod devices;
         #[path = "../../../../../src/compat/linux/hwinfo.rs"]
         pub mod hwinfo; // wave15 GD
+        #[path = "../../../../../src/compat/linux/fsprobe.rs"]
+        pub mod fsprobe; // wave16 GM
         #[path = "../../../../../src/compat/linux/udev_names.rs"]
         pub mod udev_names; // wave13 13-C
         #[path = "../../../../../src/compat/linux/drm.rs"]

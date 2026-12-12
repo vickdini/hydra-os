@@ -306,6 +306,31 @@ fn usb_write_test_restores_the_data() {
     assert!(fake::take_out().contains("100 blocks x 3 places"));
 }
 
+// wave16 GM: review 2: the tool names the disk's generation, not "any"
+#[test]
+fn usb_tool_requests_carry_the_generation() {
+    let _g = setup();
+    block_driver(ENDPOINT_USB_DISK, 30);
+    let inner = RefCell::new(fake::with(|s| s.handler.take()).unwrap());
+    fake::with(|s| {
+        s.handler = Some(Box::new(move |e, m, k| {
+            if m.label == k::ipc::protocol::MSG_BLOCK_LIST {
+                let w = k::ipc::service::window(e).unwrap();
+                w[..BLOCK_LIST_RECORD].fill(0);
+                w[0..4].copy_from_slice(&0u32.to_le_bytes());
+                w[4..8].copy_from_slice(&0x8000_0042u32.to_le_bytes());
+                return Ok(k::ipc::Message::with_args(MSG_BLOCK_REPLY, [0, 1, 1, 0]));
+            }
+            (inner.borrow_mut())(e, m, k)
+        }))
+    });
+    storage::usbdisk(&[USBDISK_TEST, 1, 2, 0]).must();
+    assert!(fake::take_out().contains("usbdisk test disk 1: 2 blocks"));
+    storage::usbdisk(&[USBDISK_SPEED, 1, 1, 0]).must();
+    let words: Vec<u64> = fake::with(|s| s.calls.iter().filter(|c| matches!(c.1, MSG_BLOCK_READ | MSG_BLOCK_WRITE | MSG_BLOCK_GET_SIZE)).map(|c| c.2[3]).collect());
+    assert!(!words.is_empty() && words.iter().all(|&w| w == 0x8000_0042u64 << 32 | 1), "{:x?}", words);
+}
+
 #[test]
 fn usb_write_test_reports_bad_disks() {
     let _g = setup();

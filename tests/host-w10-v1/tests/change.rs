@@ -208,6 +208,20 @@ fn which_opens_are_served() {
     assert!(creat_dir_flags(O_CREAT | O_DIRECTORY | O_WRONLY));
 }
 
+// wave16 GM: review round 1: every form of a uevent path written goes to the kernel
+#[test]
+fn uevent_writes_are_the_kernels() {
+    for p in [&b"/sys/devices/pci0000:00/0000:00:14.0/usb2/2-3/2-3:1.0/host0/target0:0:0/0:0:0:0/block/sda/sda1/uevent"[..], b"uevent", b"./uevent", b"sda1/uevent/", b"//sys//devices//x//uevent", b"/sys/block/sda/../../devices/x/uevent", b"/sys/class/block/sda1/uevent"] {
+        assert!(uevent_write(p, O_WRONLY), "{:?}", core::str::from_utf8(p));
+        assert!(uevent_write(p, O_WRONLY | O_CREAT | O_TRUNC));
+        assert!(!uevent_write(p, 0), "reads stay");
+        assert!(!uevent_write(p, 2), "O_RDWR stays");
+    }
+    for p in [&b"/sys/devices/x/uevent2"[..], b"/home/u/uevents", b"/"] {
+        assert!(!uevent_write(p, O_WRONLY));
+    }
+}
+
 #[test]
 fn labels_and_acl_names() {
     assert_eq!(ACCESS, b"system.posix_acl_access");

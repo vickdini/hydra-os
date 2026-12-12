@@ -249,7 +249,15 @@ impl Xhci {
         let mut serial = [b' '; 32];
         self.string_descriptor(di, dd[16], &mut serial);
         self.disk_generation = self.disk_generation.wrapping_add(1);
-        let generation = self.disk_generation;
+        // wave16 GM: the disk's generation (`identity`): with a real serial number it names
+        // the stick where it is (port, route, vendor, product, serial), so after a restart of
+        // this driver the same stick in the same place gets the same one again and the
+        // kernel keeps its disk; without one it is new each time
+        let generation = {
+            let (port, route) = (self.devices[di].port, self.devices[di].route);
+            let seed = unsafe { core::arch::x86_64::_rdtsc() } ^ (self.disk_generation as u64) << 48;
+            crate::identity::disk_generation(port, route, &dd[8..12], &serial, seed)
+        };
         {
             let s = self.msd_mut(di);
             s.serial = serial;
@@ -834,11 +842,17 @@ impl Xhci {
             let n = self.list_disks(window);
             return Message::new(MSG_BLOCK_REPLY as u64, [0, n as u64, self.disk_generation as u64, 0]);
         }
-        let unit = if label == MSG_BLOCK_READV { msg.args[1] } else { msg.args[3] };
+        // wave16 GM: the generation of the disk meant rides in the unit word's high half
+        let (unit, want) = crate::identity::split_unit(if label == MSG_BLOCK_READV { msg.args[1] } else { msg.args[3] });
         // The disk behind the unit, present (the pool's disk not replaced)
         let disk = if unit == 0 { self.pool_disk() } else { Some((unit - 1) as usize).filter(|&d| d < MAX_DISKS && self.disk_dev(d).is_some()) };
         let Some(disk) = disk else { return reply(ENODEV, 0) };
         let di = self.disk_dev(disk).unwrap();
+        // wave16 GM: another disk under that number now (this driver restarted, the stick
+        // was replaced): never its blocks
+        if unit != 0 && want != 0 && self.msd(di).generation != want {
+            return reply(ENODEV, 0);
+        }
         if !self.msd(di).ready && matches!(label, MSG_BLOCK_GET_SIZE | MSG_BLOCK_READ | MSG_BLOCK_WRITE | MSG_BLOCK_READV) {
             // A card put in since, or a disk slow to start
             self.probe_medium(di, 1000);

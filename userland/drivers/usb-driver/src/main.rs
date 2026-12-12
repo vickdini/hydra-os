@@ -39,6 +39,7 @@ extern crate alloc;
 
 mod hid;
 mod hub;
+mod identity; // wave16 GM
 mod ports; // wave15 GU
 mod udesc; // wave16 GN
 mod usbdev; // wave16 GN
@@ -389,6 +390,20 @@ struct Xhci {
     // wave15 GU end
     /// wave16 GN: the USB device protocol's state (`usbdev.rs`).
     udev: usbdev::UsbDevState,
+    // wave16 GM begin
+    /// Serving requests (start-up is over): port changes are logged, the ports are looked at
+    /// periodically.
+    ready: bool,
+    /// When the root ports are looked at next ([`Xhci::poll_ports`]).
+    port_poll: Deadline,
+    /// Failed setups of the device on each root port (index: port; cleared when it leaves).
+    attach_fail: [u8; 256],
+    /// Uptime tick from which each root port may get a warm reset again once its own are
+    /// spent (see `ports::WARM_REFILL_MS`).
+    warm_next: [u64; 256],
+    /// The PORTSC value last logged for each root port.
+    logged_sc: [u32; 256],
+    // wave16 GM end
 }
 
 // wave15 GU begin
@@ -996,6 +1011,78 @@ impl Xhci {
         }
     }
 
+    // wave16 GM begin
+    /// A root port's status change being handled (`known`: a device is set up there): logged
+    /// in normal operation (once per distinct status: the NUC's front USB 3 port, 2026-12-11,
+    /// showed nothing at all for a stick), its failure count cleared when the device left,
+    /// and a USB 3 port whose warm resets are spent gets one more when something happened on
+    /// it (a connection, a link or cold-attach change), at most once per 5 s.
+    fn note_port_change(&mut self, port: u32, sc: u32, known: bool) {
+        let i = port as usize & 0xFF;
+        if sc & PORT_CCS == 0 {
+            self.attach_fail[i] = 0;
+        }
+        let now = sys::uptime_ticks();
+        if self.ready && self.warm_left[i] == 0 && sc & (ports::CSC | ports::PLC | ports::CAS) != 0 && now >= self.warm_next[i].saturating_sub(ports::WARM_REFILL_MS / 10 - 500) {
+            self.warm_left[i] = 1;
+            self.warm_next[i] = now + ports::WARM_REFILL_MS / 10;
+        }
+        if self.ready && self.logged_sc[i] != sc {
+            self.logged_sc[i] = sc;
+            println!(
+                "[usb-driver] port {}{}: status {:#010x}: {}, {}, link {}, speed {}{}",
+                port,
+                if self.is_usb3(port) { " (USB 3)" } else { " (USB 2)" },
+                sc,
+                if sc & PORT_CCS != 0 { "connected" } else { "nothing connected" },
+                if sc & PORT_PED != 0 { "enabled" } else { "disabled" },
+                ports::link_name(ports::link_state(sc)),
+                (sc >> 10) & 0xF,
+                if known { ", device set up" } else { "" }
+            );
+        }
+    }
+
+    /// Normal operation, at most every `ports::POLL_MS`: every root port whose status asks
+    /// for it (`ports::poll_wants`) is handled as if its Port Status Change Event had come. An
+    /// event is raised only when a change bit goes from 0 to 1, so a change bit left set (by
+    /// the firmware, the EHCI hand-over, a change during start-up) silences a port for good;
+    /// a missed event or interrupt costs at most a second here. A stuck USB 3 port whose warm
+    /// resets are spent gets one more every `ports::WARM_REFILL_MS`.
+    fn poll_ports(&mut self) {
+        if !self.port_poll.expired() {
+            return;
+        }
+        self.port_poll = Deadline::after_ms(ports::POLL_MS);
+        let now = sys::uptime_ticks();
+        for port in 1..=self.max_ports {
+            let sc = self.portsc(port);
+            if sc == u32::MAX {
+                return; // (the controller is gone: housekeeping's status check ends the driver)
+            }
+            let i = port as usize & 0xFF;
+            let usb3 = self.is_usb3(port);
+            let known = self.devices.iter().any(|d| d.port == port && d.depth == 0);
+            if sc & PORT_CCS == 0 {
+                self.attach_fail[i] = 0;
+            }
+            if !known && self.warm_left[i] == 0 && ports::needs_warm_reset(sc, usb3) && now >= self.warm_next[i] {
+                self.warm_left[i] = 1;
+                self.warm_next[i] = now + ports::WARM_REFILL_MS / 10;
+            }
+            if ports::poll_wants(sc, usb3, known, self.warm_left[i] > 0, self.attach_fail[i]) && !self.port_changes.contains(&port) {
+                if self.logged_sc[i] != sc {
+                    println!("[usb-driver] port {}: status {:#010x} changed without an event; looking at it", port, sc);
+                }
+                self.port_changes.push(port);
+            }
+        }
+        if !self.port_changes.is_empty() {
+            self.handle_port_changes();
+        }
+    }
+    // wave16 GM end
+
     /// Normal operation: lost root ports whose device is connected again are set up again
     /// (at most [`LOST_TRIES`] times, until their deadline).
     /// Every retry counts, whatever its setup's result, so a port that keeps failing holds
@@ -1513,6 +1600,7 @@ impl Xhci {
             let sc = self.portsc(port);
             self.set_portsc(port, (sc & !PORT_WRITE_ZERO) | (sc & PORT_CHANGES));
             let known = self.devices.iter().any(|d| d.port == port && d.depth == 0);
+            self.note_port_change(port, sc, known); // wave16 GM
             // wave15 GU: the decision in `ports::decide` (a connect change with the port
             // disabled while a device is known: it was replaced; forget the old one first;
             // a USB 3 port that reports only a link change into Inactive or Compliance gets
@@ -1524,8 +1612,14 @@ impl Xhci {
                     if known {
                         self.detach_tree(port, 0, 0);
                     }
-                    if let Err(e) = self.attach(port) {
-                        println!("[usb-driver] port {}: {}", port, e);
+                    // wave16 GM: failures counted (the periodic look stops retrying)
+                    let i = port as usize & 0xFF;
+                    match self.attach(port) {
+                        Ok(()) => self.attach_fail[i] = 0,
+                        Err(e) => {
+                            self.attach_fail[i] = self.attach_fail[i].saturating_add(1);
+                            println!("[usb-driver] port {}: {}", port, e);
+                        }
                     }
                 }
                 ports::Action::WarmReset => self.recover_port(port, sc),
@@ -1561,6 +1655,10 @@ impl Xhci {
         // wave15 GU: ports that lost their device during setup are looked at again
         if !self.lost.is_empty() {
             self.retry_lost();
+        }
+        // wave16 GM: root ports whose change raised no event
+        if self.ready {
+            self.poll_ports();
         }
         if !self.port_changes.is_empty() || !self.hub_changes.is_empty() {
             self.handle_port_changes();
@@ -1655,6 +1753,13 @@ fn main(args: &[&str]) {
         // wave15 GU end
         // wave16 GN: the epoch tells clients a restarted driver's handles apart
         udev: usbdev::UsbDevState::new(unsafe { core::arch::x86_64::_rdtsc() } | 1),
+        // wave16 GM begin
+        ready: false,
+        port_poll: Deadline(0),
+        attach_fail: [0; 256],
+        warm_next: [0; 256],
+        logged_sc: [0; 256],
+        // wave16 GM end
     };
     println!(
         "[usb-driver] xHCI {}.{:02x} at {:#x}: {} ports, {} slots, {}-byte contexts, {}",
@@ -1712,6 +1817,19 @@ fn main(args: &[&str]) {
         }
     };
     println!("[usb-driver] ready: {} device(s), {} disk(s)", hc.devices.len(), hc.disks.iter().filter(|&&s| s != 0).count());
+    // wave16 GM begin: normal operation; the ports' status as start-up left it, for the log
+    // (a port whose change bits stayed set raises no events: the periodic look takes it)
+    hc.ready = true;
+    {
+        let mut line = alloc::string::String::new();
+        for port in 1..=hc.max_ports {
+            let sc = hc.portsc(port);
+            hc.logged_sc[port as usize & 0xFF] = sc;
+            let _ = core::fmt::Write::write_fmt(&mut line, format_args!(" {}{}:{:#x}", port, if hc.is_usb3(port) { "s" } else { "" }, sc));
+        }
+        println!("[usb-driver] ports (s: USB 3):{}", line);
+    }
+    // wave16 GM end
     server.serve(|srv, msg| {
         let label = msg.label as u32;
         if label == MSG_INPUT_READ {
@@ -1728,7 +1846,9 @@ fn main(args: &[&str]) {
             for (i, r) in hc.out.drain(..n).enumerate() {
                 w[i * 8..i * 8 + 8].copy_from_slice(&r);
             }
-            return Message::new(MSG_INPUT_REPLY as u64, [0, n as u64, hc.devices.len() as u64, 0]);
+            // wave16 GM: args[3] = 1 + the disk generation: the kernel looks at the USB disks
+            // again when it changes (a disk plugged in or pulled out)
+            return Message::new(MSG_INPUT_REPLY as u64, [0, n as u64, hc.devices.len() as u64, 1 + hc.disk_generation as u64]);
         }
         if (0x2000..0x2010).contains(&label) {
             let Some(w) = disk_window else {

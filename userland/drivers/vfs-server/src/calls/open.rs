@@ -88,6 +88,12 @@ fn open_or_fifo(cx: &Cx, fifo: &mut u64) -> Result<i64, i64> {
         return Err(rules::EINVAL);
     }
     let path = ctxt::path(cx, path_ptr, false)?;
+    // wave16 GM: a device's uevent file opened for writing is the kernel's: what is written
+    // asks for an event (udisks' synthetic uevents, `udevadm trigger`), the file stays
+    // (decided there on the joined path: `rules::uevent_write`)
+    if rules::uevent_write(&path, flags) {
+        return Err(KERNEL);
+    }
     // (wave10 GV1: a path too long for a handle is the kernel's: decided before anything is
     // made or truncated here)
     if path.len() > crate::proto::LX_FH_PATH_MAX {

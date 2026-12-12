@@ -547,6 +547,10 @@ pub struct Disk {
     pub generation: u64,
     /// wave15 GE: an NVMe namespace's controller facts (none on the host).
     pub nvme: Option<NvmeFacts>,
+    /// wave16 GM: mirrors of the kernel's (unique id, unplugged, USB list generation).
+    pub id: u64,
+    pub gone: bool,
+    pub usb_gen: u32,
 }
 
 /// wave15 GE: mirror of the kernel's `blockdev::NvmeFacts`.
@@ -604,6 +608,9 @@ pub fn add_disk(name: &str, bytes: u64) -> usize {
                 parts: Vec::new(),
                 generation: 0,
                 nvme: None,
+                id: d.len() as u64 + 1,
+                gone: false,
+                usb_gen: 0,
             },
             data: vec![0; bytes as usize],
             fail: None,
@@ -639,6 +646,29 @@ pub mod blockdev {
     pub fn ordinal(idx: usize) -> usize {
         idx
     }
+    // wave16 GM begin: mirrors (no USB disks on the host)
+    pub static USB_GEN_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+    pub static USB_INCOMPLETE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    pub fn sd_index(name: &str) -> Option<usize> {
+        let b = name.strip_prefix("sd")?.as_bytes();
+        match b {
+            [a] if a.is_ascii_lowercase() => Some((a - b'a') as usize),
+            _ => None,
+        }
+    }
+    pub fn alive(idx: usize, id: u64) -> bool {
+        DISKS.with_borrow(|d| d.get(idx).is_some_and(|x| x.disk.id == id && !x.disk.gone))
+    }
+    pub fn usb_rescan() -> Option<(Vec<usize>, Vec<usize>)> {
+        None
+    }
+    pub fn usb_restarted() -> bool {
+        false
+    }
+    pub fn flush_nowait(idx: usize) -> Result<(), i64> {
+        flush(idx)
+    }
+    // wave16 GM end
     pub fn by_ordinal(nvme: bool, k: usize) -> Option<usize> {
         (!nvme && DISKS.with_borrow(|d| k < d.len())).then_some(k)
     }

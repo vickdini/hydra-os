@@ -92,6 +92,8 @@ impl DevRecord {
             v.push((String::from("MINOR"), alloc::format!("{}", minor)));
             v.push((String::from("DEVNAME"), name.clone()));
         }
+        // wave16 GM: a synthetic event's keys (a write to the `uevent` file) are the kernel's
+        v.extend(self.props.iter().filter(|(k, _)| k.starts_with("SYNTH_")).cloned());
         v
     }
 }
@@ -120,7 +122,8 @@ pub fn udev_message(action: &str, d: &DevRecord, seqnum: u64) -> Vec<u8> {
     }
     push_prop(&mut props, "SEQNUM", &alloc::format!("{}", seqnum));
     push_prop(&mut props, "USEC_INITIALIZED", &alloc::format!("{}", d.usec));
-    for (k, v) in &d.props {
+    for (k, v) in d.props.iter().filter(|(k, _)| !k.starts_with("SYNTH_")) {
+        // (wave16 GM: SYNTH_ keys came with the kernel's)
         push_prop(&mut props, k, v);
     }
     if !d.tags.is_empty() {
@@ -258,3 +261,43 @@ pub fn properties(m: &[u8]) -> Vec<(&str, &str)> {
         .filter_map(|kv| kv.split_once('='))
         .collect()
 }
+
+// wave16 GM begin
+/// The actions a `uevent` file takes (Linux's `kobject_action_type`).
+const ACTIONS: [&str; 8] = ["add", "remove", "change", "move", "online", "offline", "bind", "unbind"];
+
+/// What a write to a device's `uevent` file asks (Linux's `kobject_synth_uevent`): text
+/// `ACTION [UUID [KEY=VALUE ...]]` gives the action and the event's extra properties
+/// (`SYNTH_UUID`, `SYNTH_ARG_<KEY>`); `None` for text Linux refuses (`EINVAL`).
+pub fn parse_synth(text: &[u8]) -> Option<(&'static str, Vec<(String, String)>)> {
+    let t = core::str::from_utf8(text).ok()?.trim_end_matches(['\n', '\0']);
+    // (review: no control character or NUL inside: a value goes into the event's
+    // properties, one per line or NUL-terminated)
+    if t.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let mut words = t.split(' ').filter(|w| !w.is_empty());
+    let a = words.next()?;
+    let action = *ACTIONS.iter().find(|x| **x == a)?;
+    let mut props = Vec::new();
+    match words.next() {
+        Some(uuid) => {
+            let b = uuid.as_bytes();
+            let ok = b.len() == 36 && b.iter().enumerate().all(|(i, &c)| if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() });
+            if !ok {
+                return None;
+            }
+            props.push((String::from("SYNTH_UUID"), String::from(uuid)));
+            for kv in words {
+                let (k, v) = kv.split_once('=')?;
+                if k.is_empty() || !k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                    return None;
+                }
+                props.push((alloc::format!("SYNTH_ARG_{}", k), String::from(v)));
+            }
+        }
+        None => props.push((String::from("SYNTH_UUID"), String::from("0"))),
+    }
+    Some((action, props))
+}
+// wave16 GM end

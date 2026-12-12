@@ -66,6 +66,10 @@ pub mod compat {
             }
             pub fn int80(_ctx: &mut crate::arch::idt::ExceptionContext, _fpu: *mut crate::arch::idt::FpuState) {}
         }
+        /// wave16 GM: *stub* the USB disk hot-plug trigger (the USB input task's reply word)
+        pub mod devices {
+            pub fn usb_generation(_word: u64) {}
+        }
     }
 }
 

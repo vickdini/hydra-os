@@ -623,8 +623,11 @@ pub mod task {
     pub fn spawn(name: &str, _entry: fn(), _prio: TaskPriority) {
         crate::fake::SPAWNED.with_borrow_mut(|v| v.push(name.into()));
     }
+    /// *stub* wave16 GM: the fake clock moves too (1 tick per ms), so waits with a
+    /// deadline end.
     pub fn sleep_ms(ms: u64) {
-        crate::fake::sleep_ms(ms)
+        crate::fake::sleep_ms(ms);
+        crate::fake::TICKS.set(crate::fake::TICKS.get() + ms);
     }
     /// *stub* The fake clock moves instead.
     pub fn sleep_ticks(ticks: u64) {

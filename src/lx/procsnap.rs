@@ -132,6 +132,14 @@ pub fn may_charge(total: usize, mine: usize, n: usize) -> bool {
     total.checked_add(n).is_some_and(|t| t <= TOTAL_CAP) && mine.checked_add(n).is_some_and(|m| m <= USER_CAP)
 }
 
+// wave16 GM begin
+/// Whether the `/proc` file shown as `name` is a mount table (`.../mountinfo`, `.../mounts`,
+/// `/proc/mounts`): its descriptors report mount table changes (POLLPRI | POLLERR).
+pub fn is_mount_table(name: &str) -> bool {
+    name.ends_with("/mountinfo") || name.ends_with("/mounts")
+}
+// wave16 GM end
+
 /// The kernel's side: the descriptor, the install and the remake.
 #[cfg(target_os = "uefi")]
 pub mod glue {
@@ -200,6 +208,21 @@ pub mod glue {
         stale: bool,
     }
 
+    // wave16 GM begin
+    /// Woken at every mount table change (`compat::linux::mount::bump`): pollers of
+    /// `/proc/*/mountinfo` and `mounts`.
+    static MOUNTS_WQ: crate::task::wait::WaitQueue = crate::task::wait::WaitQueue::new();
+
+    /// A mount table changed: wakes the pollers of mountinfo/mounts descriptors.
+    pub fn mounts_changed() {
+        MOUNTS_WQ.wake_all();
+    }
+
+    fn mount_events() -> u64 {
+        crate::compat::linux::mount::MOUNT_EVENTS.load(Ordering::Acquire)
+    }
+    // wave16 GM end
+
     /// An open `/proc` file served by lx-proc: its text, kept by the kernel.
     pub struct ProcSnap {
         inner: Mutex<Text>,
@@ -219,6 +242,9 @@ pub mod glue {
         acc: u32,
         /// wave13 GKW: the kernel's mechanism its writes go to (`LX_PSNAP_W_*`; 0: none).
         wkind: u32,
+        /// wave16 GM: a `mountinfo`/`mounts` file: the mount events (`MOUNT_EVENTS`) it has
+        /// seen (at open, and when it is read again from the start); `None` for other files.
+        mounts_seen: Option<core::sync::atomic::AtomicU64>,
     }
 
     impl ProcSnap {
@@ -395,6 +421,13 @@ pub mod glue {
             if self.is_dir() {
                 return Some(EISDIR); // wave11 GP
             }
+            // wave16 GM: mountinfo/mounts read again from the start: the change is seen
+            if let Some(s) = &self.mounts_seen {
+                let t = self.inner.lock();
+                if t.pos == 0 || t.stale {
+                    s.store(mount_events(), Ordering::Release);
+                }
+            }
             if let Err(e) = self.refresh() {
                 return Some(e);
             }
@@ -421,14 +454,26 @@ pub mod glue {
         fn poll_events(&self) -> u32 {
             // wave11 GP: readable; writable only when opened for writing (as the kernel's
             // own `/proc` files: a watcher of `mountinfo` must not see it ready for writing)
-            if self.acc == O_RDONLY {
-                0x1 | 0x40
-            } else {
-                READY
+            let base = if self.acc == O_RDONLY { 0x1 | 0x40 } else { READY };
+            // wave16 GM: a mount table changed since this mountinfo/mounts last reported it:
+            // POLLPRI | POLLERR, once, as Linux's (`mounts_poll` takes the event it reports:
+            // a watcher that rereads through a new descriptor, as udisksd and glib do, must
+            // not be woken again and again; edge-triggered epoll goes by `edges`)
+            match &self.mounts_seen {
+                Some(s) => {
+                    let now = mount_events();
+                    if s.swap(now, Ordering::AcqRel) != now { base | 0x2 | 0x8 } else { base }
+                }
+                None => base,
             }
         }
 
-        fn add_wait_queues(&self, _waits: &mut WaitSet) {}
+        fn add_wait_queues(&self, waits: &mut WaitSet) {
+            // wave16 GM: mountinfo/mounts wake at mount table changes
+            if self.mounts_seen.is_some() {
+                waits.add(crate::task::wait::QueueRef::Static(&MOUNTS_WQ));
+            }
+        }
 
         fn rdev(&self) -> u64 {
             0
@@ -455,7 +500,8 @@ pub mod glue {
             // (always ready, as a file: an edge-triggered watch fires once, as the epoll code
             // treats the kernel's own files; level-triggered, a watcher of `mountinfo` - the
             // SDDM greeter's - spun and starved the compositor)
-            Some(0)
+            // wave16 GM: mountinfo/mounts: a new edge at every mount table change
+            Some(if self.mounts_seen.is_some() { mount_events() } else { 0 })
         }
 
         fn proc_ident(&self) -> Option<([u64; 4], u32, String)> {
@@ -526,6 +572,10 @@ pub mod glue {
             }
             if self.is_dir() {
                 return Some(EISDIR); // wave11 GP
+            }
+            // wave16 GM: mountinfo/mounts read again from the start: the change is seen
+            if let (Some(s), 0) = (&self.mounts_seen, offset) {
+                s.store(mount_events(), Ordering::Release);
             }
             // (at 0: fresh text for this read only; the open's own text and position stay)
             let chunk = if offset == 0 && self.ident[0] != 0 {
@@ -675,6 +725,8 @@ pub mod glue {
             nonblock: AtomicBool::new(d.flags & O_NONBLOCK != 0),
             acc: d.flags & 3,
             wkind: (d.flags >> crate::ipc::protocol::LX_PSNAP_W_SHIFT) & 7, // wave13 GKW
+            // wave16 GM
+            mounts_seen: is_mount_table(&String::from_utf8_lossy(&d.name[..d.name_len as usize])).then(|| core::sync::atomic::AtomicU64::new(mount_events())),
         });
         let dev: Arc<dyn CharDevice> = snap;
         let r = {

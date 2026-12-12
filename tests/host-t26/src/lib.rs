@@ -127,6 +127,16 @@ pub mod fs {
         pub fn flush_all() {
             crate::fake::count("blockdev_flush");
         }
+        // wave16 GM: the kernel's SCSI disk numbering (sda = 0, sdz = 25, sdaa = 26)
+        pub fn sd_index(name: &str) -> Option<usize> {
+            let b = name.strip_prefix("sd")?.as_bytes();
+            let l = |c: u8| c.is_ascii_lowercase().then(|| (c - b'a') as usize);
+            match b {
+                [a] => l(*a),
+                [a, b2] => Some((l(*a)? + 1) * 26 + l(*b2)?),
+                _ => None,
+            }
+        }
     }
 
     pub mod zfs {

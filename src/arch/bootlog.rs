@@ -447,7 +447,8 @@ pub fn start_writer() {
 /// partition's first byte and length.
 fn boot_partition() -> Option<(usize, u64, u64)> {
     let guid = crate::arch::bootdisk::info().boot_part?;
-    crate::fs::blockdev::disks().iter().enumerate().find_map(|(idx, d)| {
+    // (wave16 GM: not a disk pulled out: the stick plugged in again is another entry)
+    crate::fs::blockdev::disks().iter().enumerate().filter(|(_, d)| !d.gone).find_map(|(idx, d)| {
         let p = d.parts.iter().find(|p| p.entry.as_ref().is_some_and(|e| e.part_guid == guid))?;
         Some((idx, p.start, p.len))
     })

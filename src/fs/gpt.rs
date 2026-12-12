@@ -185,7 +185,9 @@ pub fn read_table(read: &mut dyn FnMut(u64, &mut [u8]) -> bool, disk_bytes: u64)
         }
         let bytes = (count * esize).div_ceil(512) * 512;
         let mut ent = alloc::vec![0u8; bytes];
-        if entries_lba * sector + bytes as u64 > disk_bytes || !read(entries_lba * sector, &mut ent) {
+        // (wave16 GM: checked: the header's numbers are the disk's, any value)
+        let Some(at) = entries_lba.checked_mul(sector) else { continue };
+        if at.checked_add(bytes as u64).map_or(true, |end| end > disk_bytes) || !read(at, &mut ent) {
             continue;
         }
         if crc32(&ent[..count * esize]) != le32(h, 88) {
@@ -207,14 +209,18 @@ pub fn read_table(read: &mut dyn FnMut(u64, &mut [u8]) -> bool, disk_bytes: u64)
             if last_lba < first_lba {
                 continue;
             }
+            // wave16 GM: an entry whose bytes do not fit 64 bits is no partition
+            let (Some(start), Some(len)) = (first_lba.checked_mul(sector), (last_lba - first_lba).checked_add(1).and_then(|n| n.checked_mul(sector))) else { continue };
             let units: Vec<u16> = e[56..128].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
             parts.push(Part {
                 number: i as u32 + 1,
-                start: first_lba * sector,
-                len: (last_lba - first_lba + 1) * sector,
+                start,
+                len,
                 type_guid,
                 part_guid,
-                name: String::from_utf16_lossy(&units),
+                // wave16 GM: no control characters (the name goes into uevent and udev
+                // database lines: a newline would add properties of its own)
+                name: String::from_utf16_lossy(&units).chars().filter(|c| !c.is_control()).collect(),
                 mbr_type: 0,
             });
         }

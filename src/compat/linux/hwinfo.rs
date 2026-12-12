@@ -483,6 +483,16 @@ pub struct UsbDisk {
     pub serial: String,
     /// Interface number.
     pub iface: u8,
+    // wave16 GM begin
+    /// The USB driver's disk number (the block unit is `1 + disk`).
+    pub disk: u32,
+    /// INQUIRY's vendor (8), product (16) and revision (4) fields, trimmed.
+    pub inq_vendor: String,
+    /// (INQUIRY product)
+    pub inq_product: String,
+    /// (INQUIRY revision)
+    pub inq_rev: String,
+    // wave16 GM end
 }
 
 /// The records of a `MSG_BLOCK_LIST` reply (`n` records in `w`).
@@ -502,6 +512,12 @@ pub fn parse_block_list(w: &[u8], n: usize) -> Vec<UsbDisk> {
                 model: text(&r[32..72]),
                 serial: text(&r[72..104]),
                 iface: r[104],
+                // wave16 GM begin
+                disk: u32::from_le_bytes(r[0..4].try_into().ok()?),
+                inq_vendor: text(&r[32..40]),
+                inq_product: text(&r[41..57]),
+                inq_rev: text(&r[58..62]),
+                // wave16 GM end
             })
         })
         .collect()
@@ -756,6 +772,44 @@ pub fn capture_usb() {}
 pub fn set_usb_disks(d: Vec<UsbDisk>) {
     *USB_DISKS.lock() = d;
 }
+
+// wave16 GM begin
+/// The xHCI controllers' PCI slots (the USB driver drives the first).
+fn xhci_slots() -> Vec<String> {
+    crate::arch::hwsnap::pci().iter().filter(|f| f.config.len() >= 12 && f.config[0x0B] == 0x0C && f.config[0x0A] == 0x03 && f.config[0x09] == 0x30).map(slot).collect()
+}
+
+/// The USB part alone (after a disk was plugged in or pulled out): the files to write and
+/// what to remove first.
+pub fn usb_part() -> (Vec<Entry>, Vec<Stale>) {
+    let disks: Vec<(usize, UsbDisk)> = USB_DISKS.lock().iter().cloned().map(|d| (0, d)).collect();
+    let (usb, nodes, stale) = usb_entries(&xhci_slots(), &disks);
+    *USB_NODES.lock() = nodes;
+    (usb, stale)
+}
+
+/// Where USB disk `disk` (the driver's number) sits in sysfs: its USB interface directory
+/// (`/sys/devices/pci0000:00/<slot>/usb2/2-3/2-3:1.0`), the controller's slot, and the disk's
+/// USB facts. `None` when the driver did not list it.
+pub fn usb_disk_place(disk: u32) -> Option<(String, String, UsbDisk)> {
+    let d = USB_DISKS.lock().iter().find(|d| d.disk == disk).cloned()?;
+    let slot = xhci_slots().into_iter().next()?;
+    Some((usb_iface_dir(&slot, &d), slot, d))
+}
+
+/// The USB interface directory of disk `d` on the controller in PCI slot `slot` (index 0),
+/// as [`usb_entries`] writes it.
+pub fn usb_iface_dir(slot: &str, d: &UsbDisk) -> String {
+    let bus = if d.speed >= 4 { 2 } else { 1 };
+    let name = format!("{}-{}", bus, usb_devpath(d));
+    format!("/sys/devices/pci0000:00/{}/usb{}/{}/{}:1.{}", slot, bus, name, name, d.iface)
+}
+
+/// udev's `ID_PATH` of a USB disk (`pci-0000:00:14.0-usb-0:3:1.0-scsi-0:0:0:0`).
+pub fn usb_id_path(slot: &str, d: &UsbDisk) -> String {
+    format!("pci-{}-usb-0:{}:1.{}-scsi-0:0:0:0", slot, usb_devpath(d), d.iface)
+}
+// wave16 GM end
 
 /// Everything to write (DMI, PCI, USB) and what to remove first.
 pub fn entries() -> (Vec<Entry>, Vec<Stale>) {

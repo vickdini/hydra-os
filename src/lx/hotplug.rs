@@ -207,3 +207,20 @@ fn deliver(msgs: &[(u32, Vec<u8>)]) -> usize {
     }
     reached
 }
+
+// wave16 GM begin
+/// Announces `recs` (`action`: "add", "remove" or "change") now, from the caller's own
+/// task (a kernel task: block devices plugged in or pulled out, `compat::linux::devices`).
+/// Returns how many sockets got the messages.
+pub fn announce_now(action: &str, recs: &[DevRecord]) -> usize {
+    if recs.is_empty() {
+        return 0;
+    }
+    let mut seq = SEQNUM.fetch_add(recs.len() as u64, Ordering::Relaxed);
+    let msgs = uevent::announce(action, recs, &mut seq);
+    ANNOUNCED.fetch_add(1, Ordering::Relaxed);
+    let reached = deliver(&msgs);
+    crate::kprintln!("[hotplug] block devices: \"{}\" announced for {} ({} messages, {} sockets)", action, recs.iter().map(|r| r.sysname()).collect::<alloc::vec::Vec<_>>().join(" "), msgs.len(), reached);
+    reached
+}
+// wave16 GM end

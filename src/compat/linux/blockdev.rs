@@ -69,6 +69,9 @@ pub fn format_partitions(rows: &[(u64, u64, u64, String)]) -> String {
 pub fn partitions_text() -> String {
     let mut rows = alloc::vec::Vec::new();
     for (i, d) in blockdev::disks().iter().enumerate() {
+        if d.gone {
+            continue; // wave16 GM
+        }
         let dev = rdev(i, 0);
         let (major, minor) = ((dev >> 8) & 0xfff, (dev & 0xff) | ((dev >> 12) & 0xfff00));
         rows.push((major, minor, d.bytes, d.name.clone()));
@@ -85,6 +88,8 @@ pub fn partitions_text() -> String {
 /// An open disk or partition.
 pub struct BlockFile {
     disk: usize,
+    /// wave16 GM: the disk's id when opened (a disk pulled out fails its device files).
+    id: u64,
     part: u32,
     /// The partition's first byte on the disk and its length (the whole disk: 0, size).
     start: u64,
@@ -101,7 +106,14 @@ pub struct BlockFile {
 impl Drop for BlockFile {
     fn drop(&mut self) {
         if self.dirty.load(core::sync::atomic::Ordering::Relaxed) {
-            super::devices::refresh_block_tree();
+            // wave16 GM: what was written reaches the medium (the disk's write cache is
+            // emptied: SYNCHRONIZE CACHE on a USB disk) when the writer closes it, e.g. a FUSE
+            // file system unmounted; not waiting for a USB driver that restarts. The
+            // records and the "change" event come from the change task.
+            if blockdev::alive(self.disk, self.id) && blockdev::flush_nowait(self.disk) == Err(-11) {
+                super::devices::flush_later(self.disk, self.id); // (review 2: done once it is back)
+            }
+            super::devices::written_closed(self.disk, self.part); // wave16 GM
         }
     }
 }
@@ -126,6 +138,7 @@ pub fn open(rdev: u64, flags: u32) -> Option<Result<Arc<dyn CharDevice>, i64>> {
     let acc = flags & 3;
     Some(Ok(Arc::new(BlockFile {
         disk,
+        id: d.id, // wave16 GM
         part,
         start,
         len,
@@ -234,6 +247,9 @@ impl CharDevice for BlockFile {
         if !self.read {
             return Some(EBADF);
         }
+        if !blockdev::alive(self.disk, self.id) {
+            return Some(EIO); // wave16 GM: pulled out
+        }
         if offset >= self.len || buf.is_empty() {
             return Some(0);
         }
@@ -247,6 +263,9 @@ impl CharDevice for BlockFile {
     fn pwrite(&self, data: &[u8], offset: u64) -> Option<i64> {
         if !self.write {
             return Some(EBADF);
+        }
+        if !blockdev::alive(self.disk, self.id) {
+            return Some(EIO); // wave16 GM: pulled out
         }
         if data.is_empty() {
             return Some(0);
@@ -294,6 +313,9 @@ impl CharDevice for BlockFile {
     }
 
     fn ioctl(&self, cmd: u64, arg: u64) -> i64 {
+        if !blockdev::alive(self.disk, self.id) {
+            return EIO; // wave16 GM: pulled out
+        }
         let ssz = blockdev::disk(self.disk).map_or(512, |d| d.sector_size);
         match cmd {
             // BLKGETSIZE64
@@ -315,7 +337,7 @@ impl CharDevice for BlockFile {
             0x127C => Self::put_u32(arg, 0),
             0x127E => copy_out(arg, &0u16.to_le_bytes()).map_or_else(|e| e, |_| 0),
             // BLKGETDISKSEQ (u64)
-            0x8008_1280 => Self::put_u64(arg, self.disk as u64 + 1),
+            0x8008_1280 => Self::put_u64(arg, self.id), // wave16 GM: unique per plug-in
             // BLKRASET/BLKFRASET: accepted; BLKRAGET/BLKFRAGET: 256 sectors
             0x1262 | 0x1264 => 0,
             0x1263 | 0x1265 => Self::put_u64(arg, 256),
@@ -390,6 +412,9 @@ impl CharDevice for BlockFile {
     }
 
     fn fsync(&self) -> Option<i64> {
+        if !blockdev::alive(self.disk, self.id) {
+            return Some(EIO); // wave16 GM: pulled out
+        }
         Some(blockdev::flush(self.disk).map_or_else(|e| e, |_| 0))
     }
 

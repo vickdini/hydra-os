@@ -1153,7 +1153,10 @@ impl MountTables {
                 p if p & MS_UNBINDABLE != 0 => String::from(" unbindable"),
                 _ => String::new(), // private, or a slave with no master (nothing propagates)
             };
-            out.push_str(&format!("{} {} 0:{} {} {} {}{} - {} {} {}\n", m.id, parent, m.dev, escape(&m.fs_root), escape(&m.path), mount_opts(m.flags), prop, m.fstype, escape(&m.source), super_opts(m)));
+            // wave16 GM begin: a fuseblk mount names its block device, as Linux's does
+            let devs = fuseblk_dev(&m.fstype, &m.source).map_or_else(|| format!("0:{}", m.dev), |(a, b)| format!("{a}:{b}"));
+            out.push_str(&format!("{} {} {} {} {} {}{} - {} {} {}\n", m.id, parent, devs, escape(&m.fs_root), escape(&m.path), mount_opts(m.flags), prop, m.fstype, escape(&m.source), super_opts(m)));
+            // wave16 GM end
         }
         Some(out)
     }
@@ -1928,3 +1931,32 @@ pub fn unseal(magic: u32, version: u32, b: &[u8]) -> Result<&[u8], i64> {
     }
     Ok(body)
 }
+
+// wave16 GM begin
+/// The device numbers of a `fuseblk` mount's source (`/dev/sdXN`: major 8, minor = disk
+/// index * 16 + partition, as Hydra names SCSI disks): Linux's mountinfo shows a fuseblk
+/// mount with its block device's numbers, and udisks2 finds a stick's mount (ntfs-3g,
+/// fusefatfs, exfat-fuse) only through them. `None` for other mounts and sources.
+pub fn fuseblk_dev(fstype: &str, source: &str) -> Option<(u32, u32)> {
+    if fstype != "fuseblk" && !fstype.starts_with("fuseblk.") {
+        return None;
+    }
+    let name = source.strip_prefix("/dev/sd")?;
+    let letters = name.bytes().take_while(|b| b.is_ascii_lowercase()).count();
+    let (l, digits) = name.split_at(letters);
+    if l.is_empty() || l.len() > 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // sda..sdz = 0..25, sdaa.. = 26.. (Linux's sd naming)
+    let mut index: u32 = 0;
+    for b in l.bytes() {
+        index = index * 26 + u32::from(b - b'a') + 1;
+    }
+    index -= 1;
+    let part: u32 = if digits.is_empty() { 0 } else { digits.parse().ok()? };
+    if part > 15 || index > 255 {
+        return None;
+    }
+    Some((8, index * 16 + part))
+}
+// wave16 GM end

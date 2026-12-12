@@ -1374,6 +1374,23 @@ pub mod linux_stubs {
 
     /// *stub* FUSE: an object number with bit 62 set is a FUSE file; every call is
     /// recorded and answers a fixed value.
+    /// *stub* wave16 GM: the USB hot-plug task (`fs::blockdev` asks it for a look after a
+    /// restart of the USB driver).
+    pub mod devices {
+        thread_local! {
+            /// Rescans asked for ([`usb_rescan_soon`]).
+            pub static RESCANS_ASKED: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+            /// Whether an asked rescan runs at once (as the hot-plug task would soon).
+            pub static RESCAN_RUNS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        }
+        pub fn flush_later(_idx: usize, _id: u64) {}
+        pub fn usb_rescan_soon() {
+            RESCANS_ASKED.set(RESCANS_ASKED.get() + 1);
+            if RESCAN_RUNS.get() {
+                let _ = crate::fs::blockdev::usb_rescan();
+            }
+        }
+    }
     pub mod fuse {
         use super::*;
         use crate::fs::zfs::fsproto::{Attr, ReaddirEntry, SetAttr};

@@ -29,6 +29,7 @@ pub mod cgroup_rules;
 pub mod devices;
 /// wave15 GD: DMI, PCI and USB information in sysfs, `/dev/bus/usb` (diagnostics stick D1).
 pub mod hwinfo;
+pub mod fsprobe; // wave16 GM
 #[cfg(target_os = "uefi")]
 pub mod drm;
 #[cfg(target_os = "uefi")]

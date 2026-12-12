@@ -330,8 +330,8 @@ fn block_list_records() {
 #[test]
 fn usb_tree() {
     let disks = vec![
-        (0, UsbDisk { root_port: 3, tier: 0, speed: 4, route: 0, vid: 0x0781, pid: 0x5567, model: String::from("SanDisk Cruzer"), serial: String::from("4C53"), iface: 0 }),
-        (0, UsbDisk { root_port: 1, tier: 2, speed: 3, route: 0x21, vid: 0x46F4, pid: 1, model: String::from("QEMU HARDDISK"), serial: String::new(), iface: 0 }),
+        (0, UsbDisk { root_port: 3, tier: 0, speed: 4, route: 0, vid: 0x0781, pid: 0x5567, model: String::from("SanDisk Cruzer"), serial: String::from("4C53"), iface: 0, ..Default::default() }),
+        (0, UsbDisk { root_port: 1, tier: 2, speed: 3, route: 0x21, vid: 0x46F4, pid: 1, model: String::from("QEMU HARDDISK"), serial: String::new(), iface: 0, ..Default::default() }),
     ];
     let (e, nodes, stale) = usb_entries(&[String::from("0000:00:04.0")], &disks);
     let f = files(&e);
@@ -386,7 +386,7 @@ fn usb_tree() {
 fn gathered_entries_and_usb_nodes() {
     let _g = GLOBAL.lock().unwrap();
     hwsnap::set_for_tests(Some((sm3_entry(0x1000, 10), table())), vec![func(0, 4, 0, 0x1B36, 0x000D, 0x0C0330, 0)], 0x26);
-    set_usb_disks(vec![UsbDisk { root_port: 2, tier: 0, speed: 3, route: 0, vid: 0x0781, pid: 0x5567, model: String::from("SanDisk Cruzer"), serial: String::new(), iface: 0 }]);
+    set_usb_disks(vec![UsbDisk { root_port: 2, tier: 0, speed: 3, route: 0, vid: 0x0781, pid: 0x5567, model: String::from("SanDisk Cruzer"), serial: String::new(), iface: 0, ..Default::default() }]);
     let (e, stale) = entries();
     let f = files(&e);
     assert!(f.contains_key("/sys/firmware/dmi/tables/DMI"));
