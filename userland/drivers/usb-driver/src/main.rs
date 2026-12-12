@@ -39,6 +39,7 @@ extern crate alloc;
 
 mod hid;
 mod hub;
+mod identity; // wave16 GM
 mod ports; // wave15 GU
 mod udesc; // wave16 GN
 mod usbdev; // wave16 GN
