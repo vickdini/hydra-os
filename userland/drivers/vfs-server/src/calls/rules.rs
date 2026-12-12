@@ -65,6 +65,17 @@ pub fn creat_dir_flags(flags: u32) -> bool {
     flags & O_TMPFILE_MASK == 0 && flags & O_CREAT != 0 && flags & O_DIRECTORY != 0
 }
 
+// wave16 GM begin
+/// Whether an open is the kernel's because it may be a device's `uevent` file opened for
+/// writing (udisks' synthetic uevents, `udevadm trigger`): write-only, its last component
+/// `uevent`, whatever the path's form (relative, `..`, doubled slashes): the kernel joins
+/// and normalises the path and decides (its own `/sys/devices/.../uevent` check; any other
+/// file it opens as usual).
+pub fn uevent_write(path: &[u8], flags: u32) -> bool {
+    flags & 3 == O_WRONLY && path.split(|&c| c == b'/').filter(|c| !c.is_empty()).last() == Some(&b"uevent"[..])
+}
+// wave16 GM end
+
 // wave10 GV1 begin
 /// `EINVAL`.
 pub const EINVAL: i64 = -22;
