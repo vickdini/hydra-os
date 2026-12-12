@@ -73,6 +73,20 @@ pub fn wake_process_deferred(tgid: u64) {
     flush();
 }
 
+// wave16 GK begin
+/// The calling task's next event wait returns at once instead of sleeping (its caller then
+/// checks its condition again), without taking the scheduler lock. For a check that could
+/// not be made because a lock was busy (`compat::linux::proc::signal_pending`): a wakeup
+/// that arrived just before it was taken by the task's previous wait, so sleeping now
+/// could sleep for ever (a `SIGKILL` to a child in `pause()` was lost this way: cgdeleg
+/// timed out in the IOMMU suite now and then).
+pub fn recheck_current() {
+    if let Some(id) = crate::task::with_current_task_mut(|t| t.id.0) {
+        defer_wake(id);
+    }
+}
+// wave16 GK end
+
 /// True if wakeups are waiting for the scheduler (the idle loop then reschedules).
 ///
 /// # Returns

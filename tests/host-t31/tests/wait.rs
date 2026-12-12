@@ -193,3 +193,18 @@ fn a_process_wake_unblocks_every_thread() {
     wait::wake_process_deferred(p);
     assert_eq!(state(t1), Some(TaskState::Ready));
 }
+
+// wave16 GK begin
+#[test]
+fn a_recheck_makes_the_next_event_wait_return_at_once() {
+    let _w = booted();
+    with(0, |t| t.state = TaskState::Running);
+    // a condition that could not be checked (a busy lock): the next wait does not sleep
+    wait::recheck_current();
+    assert!(!task::SCHEDULER.lock().event_wait_current(None));
+    assert_eq!(state(0), Some(TaskState::Running));
+    // only once
+    assert!(task::SCHEDULER.lock().event_wait_current(None));
+    assert_eq!(state(0), Some(TaskState::Blocked));
+}
+// wave16 GK end
