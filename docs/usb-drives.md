@@ -80,23 +80,33 @@ writes into the Ubuntu root (idempotent, last line `HYDRA-USB-DRIVES OK`):
 | exfat | `/usr/sbin/mount.exfat` | `mount.exfat-fuse` (exfat-fuse 1.4) | `fuseblk` |
 | ntfs | `mount.ntfs` (package) | `ntfs-3g` | `fuseblk` |
 
-`/etc/udisks2/mount_options.conf` sets `ntfs_drivers=ntfs` (udisks would try the kernel's
+The install script takes Hydra's fusefat build (`--deb`, see below) and fails while
+Ubuntu's build is installed. `/etc/udisks2/mount_options.conf` sets `ntfs_drivers=ntfs` (udisks would try the kernel's
 ntfs3 first). The vfat and exfat helpers keep the owner and masks udisks asks for
 (`uid=`, `gid=`, `umask/dmask/fmask`, `ro`, `nosuid,nodev`) and drop the kernel driver's
 options the daemons refuse (`shortname`, `utf8`, `iocharset`, `flush`, `errors`). The
 source of every mount is the device node, so udisks finds its mount (`MountPoints`) and
 Dolphin shows the stick as mounted.
 
-**Why fusefatfs for FAT.** The candidates in Ubuntu were fusefatfs (fusefat package) and
-nothing else that writes; a native FAT service would be faster but is a project of its
-own. fusefatfs is a thin FUSE front of FatFs, the FAT code used in most embedded devices
-for 15 years (well tested against Windows' view of FAT32 and exFAT); it writes clusters
-in large runs straight to the device. Its write support is marked "experimental" because
-of the FUSE glue, not FatFs: FatFs writes the FAT and the directory entry at every close
-and `fsync`, so a stick pulled after a file was closed is consistent. What it lacks
-compared with Linux's vfat: no `flush` behaviour beyond that, codepage 850 short names,
-no timestamps finer than FAT's 2 s. Speed and checks are in the test log of the 16-M
-report (1 GiB written, `fsck.vfat -n` clean, every byte compared).
+**Why fusefatfs for FAT.** The only FAT driver in Ubuntu that writes is fusefatfs
+(package fusefat); a native FAT service would be faster but is a project of its own.
+fusefatfs is a thin FUSE front of ChaN's FatFs, the FAT code of most embedded devices
+for 15 years. It is conservative: every FUSE request opens the file, seeks, reads or
+writes, syncs (FAT and directory entry) and closes it again under one lock, so a stick
+pulled at any moment after a write request was answered is consistent. Its write
+support is marked "experimental" because of that FUSE glue, not FatFs. What it lacks
+compared with Linux's vfat: codepage 850 short names, timestamps no finer than FAT's 2 s.
+
+**Hydra's build of fusefat.** The open-per-request model has a cost Ubuntu's build pays
+in full: each seek walks the cluster chain from the file's first cluster, so reading or
+writing a file is quadratic in its size (a 200 MB read through a USB stick had not
+finished after 20 minutes). `tools/usbdrives/fusefat/apply.py` keeps the model and
+remembers, per path, where the last transfer ended (position, cluster, first cluster);
+the next request at or after that point starts FatFs's seek from that cluster. A hint is
+used only if the file's first cluster still matches and the position is inside the file,
+and hints are dropped at open, create, truncate and unlink of the path and all at rename
+and rmdir. `build-fusefat.sh` rebuilds Ubuntu's package with it (version `...hydra1`);
+`install-usb-drives.sh --deb DEB SHA256` installs and holds it.
 
 **Safely remove.** Hydra's FUSE does not send DESTROY at unmount (Linux sends it for
 fuseblk and waits for the answer), so a bare `umount` returns before ntfs-3g/fusefatfs/
