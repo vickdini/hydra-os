@@ -2647,24 +2647,33 @@ pub fn announce_change(idx: usize, part: u32) {
     let nodes = nodes_of(&facts, idx, usec);
     let recs: Vec<_> = nodes.iter().filter(|b| part == 0 || b.name == crate::fs::blockdev::part_name(&d.name, part)).map(|b| b.record()).collect();
     if !recs.is_empty() {
-        let recs = recs.clone();
         // (from a task of its own: the closing program does not wait for the network service)
-        CHANGES.lock().push(recs);
-        if !CHANGE_TASK.swap(true, core::sync::atomic::Ordering::AcqRel) {
-            crate::task::spawn("uevent-change", change_task, crate::task::TaskPriority::Normal);
-        }
+        queue_announce("change", recs);
     }
 }
 
-static CHANGES: spin::Mutex<Vec<Vec<crate::lx::uevent::DevRecord>>> = spin::Mutex::new(Vec::new());
+/// Announcements waiting for the change task, oldest first: (action, records).
+static CHANGES: spin::Mutex<Vec<(&'static str, Vec<crate::lx::uevent::DevRecord>)>> = spin::Mutex::new(Vec::new());
 static CHANGE_TASK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Queues an `action` announcement of `recs` for the change task (the caller does not wait
+/// for the network service).
+fn queue_announce(action: &'static str, recs: Vec<crate::lx::uevent::DevRecord>) {
+    CHANGES.lock().push((action, recs));
+    if !CHANGE_TASK.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        crate::task::spawn("uevent-change", change_task, crate::task::TaskPriority::Normal);
+    }
+}
 
 fn change_task() {
     loop {
-        let next = CHANGES.lock().pop();
+        let next = {
+            let mut q = CHANGES.lock();
+            if q.is_empty() { None } else { Some(q.remove(0)) }
+        };
         match next {
-            Some(r) => {
-                crate::lx::hotplug::announce_now("change", &r);
+            Some((action, r)) => {
+                crate::lx::hotplug::announce_now(action, &r);
             }
             None => {
                 CHANGE_TASK.store(false, core::sync::atomic::Ordering::Release);
@@ -2675,6 +2684,88 @@ fn change_task() {
         }
     }
     crate::task::exit();
+}
+
+/// A device's `uevent` file in `/sys` opened write-only: what is written asks for an event
+/// (udisks' synthetic uevents, `udevadm trigger`), as on Linux, and the file's text stays.
+/// Block devices announce it; for the others the write is taken and nothing happens.
+/// (udisks writes `change <UUID> UDISKSSERIAL=0` after each mount and waits for the event:
+/// written into the file, the device's `MAJOR=`/`MINOR=` were lost and udisks took the
+/// mounted stick for gone.)
+struct UeventFile {
+    /// Below `/sys` (`/devices/.../block/sdb/sdb1`).
+    devpath: String,
+}
+
+/// Opens `abs` (`/sys/.../uevent`, an existing file) for writing: the caller needs
+/// `CAP_DAC_OVERRIDE` (the file is root's, mode 0644).
+pub fn uevent_file(abs: &str) -> Result<alloc::sync::Arc<dyn super::chardev::CharDevice>, i64> {
+    let may = crate::task::with_current_task_mut(|t| t.caps.effective & (1 << 1) != 0 && !t.caps.in_userns).unwrap_or(false);
+    if !may {
+        return Err(-13);
+    }
+    let devpath = abs.strip_prefix("/sys").and_then(|p| p.strip_suffix("/uevent")).unwrap_or("");
+    Ok(alloc::sync::Arc::new(UeventFile { devpath: String::from(devpath) }))
+}
+
+impl super::chardev::CharDevice for UeventFile {
+    fn read(&self, _buf: &mut [u8]) -> i64 {
+        -9 // (EBADF: write-only)
+    }
+
+    fn write(&self, data: &[u8]) -> i64 {
+        let Some((action, extra)) = crate::lx::uevent::parse_synth(data) else { return -22 };
+        let facts = block_facts();
+        let usec = crate::arch::pit::ticks() * 10_000;
+        let mut recs = Vec::new();
+        for i in 0..facts.len() {
+            if facts[i].0.gone {
+                continue;
+            }
+            for b in nodes_of(&facts, i, usec) {
+                if b.devpath == self.devpath {
+                    let mut r = b.record();
+                    r.props.extend(extra.iter().cloned());
+                    recs.push(r);
+                }
+            }
+        }
+        if !recs.is_empty() {
+            queue_announce(action, recs);
+        }
+        data.len() as i64
+    }
+
+    fn poll_events(&self) -> u32 {
+        0x4
+    }
+
+    fn add_wait_queues(&self, _waits: &mut crate::task::wait::WaitSet) {}
+
+    fn rdev(&self) -> u64 {
+        0
+    }
+
+    fn path(&self) -> String {
+        alloc::format!("/sys{}/uevent", self.devpath)
+    }
+
+    fn set_nonblock(&self, _on: bool) {}
+
+    fn nonblock(&self) -> bool {
+        false
+    }
+
+    fn stat(&self) -> super::types::LinuxStat {
+        let mut st = super::types::LinuxStat::default();
+        st.st_dev = 0x17; // (sysfs, 0:23)
+        st.st_ino = 0x5359_5300 ^ (self.devpath.len() as u64) << 32;
+        st.st_mode = 0o100644;
+        st.st_nlink = 1;
+        st.st_size = 4096;
+        st.st_blksize = 4096;
+        st
+    }
 }
 
 /// A rescan is wanted (the USB driver's disk generation changed).

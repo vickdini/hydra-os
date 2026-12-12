@@ -194,3 +194,28 @@ fn properties_of_garbage() {
     // a short "libudev" prefix is read as a kernel message
     assert!(properties(b"libudev\0X=1\0").contains(&("X", "1")));
 }
+
+// wave16 GM begin
+#[test]
+fn synthetic_uevent_text() {
+    let (a, p) = parse_synth(b"change 550d46cb-74b3-4d42-a708-6e0064617085 UDISKSSERIAL=0").unwrap();
+    assert_eq!(a, "change");
+    assert_eq!(p, vec![(s("SYNTH_UUID"), s("550d46cb-74b3-4d42-a708-6e0064617085")), (s("SYNTH_ARG_UDISKSSERIAL"), s("0"))]);
+    // udevadm trigger: the action alone (and a newline)
+    assert_eq!(parse_synth(b"add\n").unwrap(), ("add", vec![(s("SYNTH_UUID"), s("0"))]));
+    assert!(parse_synth(b"frobnicate").is_none());
+    assert!(parse_synth(b"").is_none());
+    assert!(parse_synth(b"change not-a-uuid").is_none());
+    assert!(parse_synth(b"change 550d46cb-74b3-4d42-a708-6e0064617085 NOEQUALS").is_none());
+}
+
+#[test]
+fn synthetic_keys_in_both_messages_once() {
+    let mut d = card();
+    d.props.push((s("SYNTH_UUID"), s("550d46cb-74b3-4d42-a708-6e0064617085")));
+    let k = kernel_message("change", &d, 7);
+    assert!(properties(&k).contains(&("SYNTH_UUID", "550d46cb-74b3-4d42-a708-6e0064617085")));
+    let u = udev_message("change", &d, 7);
+    assert_eq!(properties(&u).iter().filter(|(k, _)| *k == "SYNTH_UUID").count(), 1);
+}
+// wave16 GM end
