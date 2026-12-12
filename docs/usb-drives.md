@@ -68,6 +68,24 @@ udev messages (`lx::hotplug::announce_now`: `remove` for what went, then `add`):
 Closing a written block device sends `MSG_BLOCK_FLUSH` (SCSI SYNCHRONIZE CACHE) and a
 `change` uevent, as Linux's close of a written disk does (udisks re-reads the device).
 
+Two more Linux behaviours udisks depends on:
+
+- **Synthetic uevents.** After every mount udisks writes `change <UUID> UDISKSSERIAL=0`
+  into the partition's `/sys/devices/.../uevent` and waits (20 s) for an event carrying
+  that `SYNTH_UUID`. The sysfs files are pool files, so the text used to overwrite
+  `MAJOR=`/`MINOR=`; libudev then no longer found the partition by its number and udisks'
+  cleanup unmounted the stick as "no longer exists". vfs-server now leaves write-only
+  opens of `/sys/devices/.../uevent` to the kernel (`devices::uevent_file`), which parses
+  `ACTION [UUID [KEY=VALUE ...]]` as `kobject_synth_uevent` does and announces the event
+  with `SYNTH_UUID`/`SYNTH_ARG_*` for block devices; the file is left alone (other
+  devices: the write is taken, nothing is sent). `udevadm trigger` takes the same path.
+- **Mount table events.** udisks (and libmount's monitor) reread `/proc/self/mountinfo`
+  only when a poll on it reports `POLLPRI | POLLERR`. Every mount table change
+  (`mount::bump`) now counts `MOUNT_EVENTS`; a mountinfo/mounts descriptor reports it once
+  per change (the poll that reports it takes it, as Linux's `mounts_poll`) and is woken by
+  it; edge-triggered epoll gets a new edge. FUSE mounts show the block device's number
+  (`8:17`) and source `/dev/sdb1` in mountinfo, so udisks matches them to the drive.
+
 ## 4. Mounting: udisks2, polkit, FUSE
 
 Hydra has no FAT, exFAT or NTFS code in the kernel; all three are FUSE daemons from
@@ -76,7 +94,7 @@ writes into the Ubuntu root (idempotent, last line `HYDRA-USB-DRIVES OK`):
 
 | udisks type | helper | daemon | mount type |
 |---|---|---|---|
-| vfat | `/usr/sbin/mount.vfat` | `fusefatfs` (package fusefat 0.3, ChaN's FatFs) | `fuse.vfat`, source `/dev/sdXN` |
+| vfat | `/usr/sbin/mount.vfat` | `fusefatfs` (package fusefat 0.3, ChaN's FatFs) | `fuseblk.vfat`, source `/dev/sdXN` |
 | exfat | `/usr/sbin/mount.exfat` | `mount.exfat-fuse` (exfat-fuse 1.4) | `fuseblk` |
 | ntfs | `mount.ntfs` (package) | `ntfs-3g` | `fuseblk` |
 
@@ -86,7 +104,10 @@ ntfs3 first). The vfat and exfat helpers keep the owner and masks udisks asks fo
 (`uid=`, `gid=`, `umask/dmask/fmask`, `ro`, `nosuid,nodev`) and drop the kernel driver's
 options the daemons refuse (`shortname`, `utf8`, `iocharset`, `flush`, `errors`). The
 source of every mount is the device node, so udisks finds its mount (`MountPoints`) and
-Dolphin shows the stick as mounted.
+Dolphin shows the stick as mounted. The mount point is udisks 2.10's: `/run/media/USER/LABEL`
+(Ubuntu 26.04's udisks moved removable media from `/media` to `/run/media`), a directory
+owned by the user with the user's uid/gid on the files; `/run/media/USER` itself is root's
+with an ACL for the user, as udisks makes it.
 
 **Why fusefatfs for FAT.** The only FAT driver in Ubuntu that writes is fusefatfs
 (package fusefat); a native FAT service would be faster but is a project of its own.
@@ -111,7 +132,7 @@ and rmdir. `build-fusefat.sh` rebuilds Ubuntu's package with it (version `...hyd
 **Safely remove.** Hydra's FUSE does not send DESTROY at unmount (Linux sends it for
 fuseblk and waits for the answer), so a bare `umount` returns before ntfs-3g/fusefatfs/
 exfat-fuse have written their last metadata. The install script adds `umount.fuseblk`
-and `umount.fuse.vfat` (both `/usr/sbin/hydra-usb-umount`): they unmount, then wait (at
+and `umount.fuseblk.vfat` (both `/usr/sbin/hydra-usb-umount`): they unmount, then wait (at
 most 120 s) until the daemon serving that mount point has exited. The daemon's last
 close of `/dev/sdXN` sends SYNCHRONIZE CACHE. udisks' unmount (and so Dolphin's "Safely
 remove") returns only after that.

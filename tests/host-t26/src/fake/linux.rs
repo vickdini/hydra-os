@@ -1096,6 +1096,11 @@ pub mod devices {
     pub fn refresh_efivars() {
         crate::fake::count("refresh_efivars");
     }
+    // wave16 GM: a device's uevent file opened for writing (a test device named by the path)
+    pub fn uevent_file(abs: &str) -> Result<alloc::sync::Arc<dyn super::chardev::CharDevice>, i64> {
+        crate::fake::count("uevent_file");
+        Ok(alloc::sync::Arc::new(super::chardev::TestDev::new(abs, 0)))
+    }
 }
 
 pub mod mqueue {}

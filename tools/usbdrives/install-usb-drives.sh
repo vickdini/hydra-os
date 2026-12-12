@@ -17,7 +17,7 @@
 #   vfat  -> /usr/sbin/mount.vfat  -> fusefatfs (package fusefat; ChaN's FatFs)
 #   exfat -> /usr/sbin/mount.exfat -> mount.exfat-fuse (package exfat-fuse)
 #   ntfs  -> mount.ntfs -> ntfs-3g (package ntfs-3g); udisks is told to use "ntfs", not ntfs3
-# and umount helpers (umount.fuseblk, umount.fuse.vfat) that wait until the daemon has
+# and umount helpers (umount.fuseblk, umount.fuseblk.vfat) that wait until the daemon has
 # written everything and closed the device, so "Safely remove" returns only when the stick
 # may be pulled. Polkit: udisks' own policy already lets the user of the active local
 # session mount and unmount removable drives without a password; nothing is loosened.
@@ -153,7 +153,7 @@ EOF
 put /usr/sbin/hydra-usb-umount 0755 <<'EOF'
 #!/bin/bash
 # Hydra (16-M): umount helper for FUSE file systems on block devices (umount.fuseblk,
-# umount.fuse.vfat). Hydra's FUSE does not send DESTROY at unmount, so umount alone returns
+# umount.fuseblk.vfat). Hydra's FUSE does not send DESTROY at unmount, so umount alone returns
 # before the daemon (ntfs-3g, exfat-fuse, fusefatfs) has written its last metadata and
 # closed the device. This unmounts, then waits (at most 120 s) until every daemon serving
 # DIR has exited; closing the device sends SYNCHRONIZE CACHE to the stick. Exit 0 only
