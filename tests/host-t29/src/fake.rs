@@ -675,6 +675,9 @@ pub fn with_current_fds_mut<R>(f: impl FnOnce(&mut FdTable) -> R) -> R {
 pub mod wait {
     use super::*;
 
+    /// wave16 GK: *stub* of `task::wait::recheck_current`.
+    pub fn recheck_current() {}
+
     /// Records wake-ups; never actually sleeps.
     #[derive(Default, Debug)]
     pub struct WaitQueue;

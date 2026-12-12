@@ -1533,6 +1533,9 @@ pub mod task {
         use alloc::sync::Arc;
         use alloc::vec::Vec;
 
+        /// wave16 GK: *stub* of `task::wait::recheck_current`.
+        pub fn recheck_current() {}
+
         /// *mirror* of `task/wait.rs`'s queue: registered tasks are woken (deferred) by
         /// `wake_all`.
         pub struct WaitQueue {

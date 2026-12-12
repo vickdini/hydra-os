@@ -528,8 +528,13 @@ fn poll_and_epoll() {
     fake::step(|| {});
     assert_eq!(sc(7, [0, 0, 1000, 0, 0, 0]), -4, "the signal is still pending");
     linux::proc::PROCS.lock().get_mut(&5090).unwrap().pending = 0;
+    // wave16 GK: an infinite sleep woken without a signal sleeps again (as on Linux)
     fake::step(|| {});
-    assert_eq!(sc(7, [0, 0, -1i64 as u64, 0, 0, 0]), 0, "an infinite sleep woken without a signal");
+    fake::step(|| {
+        linux::proc::post_process(5090, 10);
+    });
+    assert_eq!(sc(7, [0, 0, -1i64 as u64, 0, 0, 0]), -4, "an infinite sleep woken without a signal");
+    linux::proc::PROCS.lock().get_mut(&5090).unwrap().pending = 0;
     assert_eq!(sc(7, [0, 3, 0, 0, 0, 0]), EFAULT);
     // epoll
     let ep = sc(291, [0x80000, 0, 0, 0, 0, 0]);

@@ -21,6 +21,8 @@ thread_local! {
     pub static SIGNAL_PENDING: Cell<bool> = const { Cell::new(false) };
     /// Number of `WaitQueue::wake_all` calls.
     pub static WAKES: Cell<usize> = const { Cell::new(0) };
+    /// wave16 GK: number of `wait::recheck_current` calls.
+    pub static RECHECKS: Cell<usize> = const { Cell::new(0) };
     /// Files visible through `ZfsClient` (path -> contents). Writes land here too.
     pub static ZFS_FILES: RefCell<BTreeMap<String, Vec<u8>>> = RefCell::new(BTreeMap::new());
     /// Directories created through `ZfsClient::create_dir_all`, in call order.
@@ -465,6 +467,11 @@ pub mod wait {
     /// Wakes process `tgid` once the scheduler lock is released (counted on the host).
     pub fn wake_process_deferred(_tgid: u64) {
         WAKES.set(WAKES.get() + 1);
+    }
+
+    /// wave16 GK: *stub* of `task::wait::recheck_current`: counted in [`RECHECKS`].
+    pub fn recheck_current() {
+        RECHECKS.set(RECHECKS.get() + 1);
     }
 
     /// Free-function form of [`WaitSet::wait`]: also reports blocking as a panic.

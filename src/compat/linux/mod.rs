@@ -1484,8 +1484,14 @@ pub(crate) fn dispatch_checked(frame: &mut SyscallFrame) -> i64 {
                     crate::task::wait::wait_ns(Some(d));
                 }
                 if deadline.is_none() {
-                    crate::task::wait::wait_ns(None);
-                    return if proc::signal_pending() { -EINTR } else { 0 };
+                    // wave16 GK: until a signal (a busy process table answers "no" and
+                    // the next wait returns at once: not a reason to return 0)
+                    loop {
+                        if proc::signal_pending() {
+                            return -EINTR;
+                        }
+                        crate::task::wait::wait_ns(None);
+                    }
                 }
                 return 0;
             }
