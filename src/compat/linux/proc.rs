@@ -2301,7 +2301,10 @@ fn dequeue() -> Action {
     let (tid, pid) = current_ids();
     let mut procs = match PROCS.try_lock() {
         Some(p) => p,
-        None => return Action::None,
+        None => {
+            crate::task::wait::recheck_current(); // wave16 GK: as in signal_pending
+            return Action::None;
+        }
     };
     let p = match procs.get_mut(&pid) {
         Some(p) => p,
