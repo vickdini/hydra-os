@@ -1046,3 +1046,20 @@ fn review_decode_checks() {
     behind[0..4].copy_from_slice(&100u32.to_le_bytes());
     assert_eq!(MountTables::decode(&seal(0x4d4e_5433, 2, &behind)), Err(EINVAL));
 }
+
+// wave16 GM begin: a fuseblk mount shows its block device's numbers in mountinfo
+#[test]
+fn fuseblk_mount_names_its_block_device() {
+    use crate::mtab::fuseblk_dev;
+    assert_eq!(fuseblk_dev("fuseblk", "/dev/sdb1"), Some((8, 17)));
+    assert_eq!(fuseblk_dev("fuseblk.vfat", "/dev/sda"), Some((8, 0)));
+    assert_eq!(fuseblk_dev("fuseblk", "/dev/sdz15"), Some((8, 25 * 16 + 15)));
+    assert_eq!(fuseblk_dev("fuseblk", "/dev/sdaa2"), Some((8, 26 * 16 + 2)));
+    assert_eq!(fuseblk_dev("fuseblk", "/dev/sdb16"), None);
+    assert_eq!(fuseblk_dev("fuse.vfat", "/dev/sdb1"), None);
+    assert_eq!(fuseblk_dev("fuseblk", "/dev/nvme0n1p1"), None);
+    assert_eq!(fuseblk_dev("fuseblk", "/dev/sdB1"), None);
+    assert_eq!(fuseblk_dev("fuseblk", "/dev/sd1"), None);
+    assert_eq!(fuseblk_dev("fuseblk", "/dev/sdb1x"), None);
+}
+// wave16 GM end

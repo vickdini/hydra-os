@@ -131,7 +131,9 @@ hydra_opts "$OPTS"
 # when only that is given), like the Linux vfat driver
 M=${UMASK:-${FMASK:-022}}
 W=rw+; [ "$MODE" = ro ] && W=ro
-exec /usr/bin/fusefatfs -o "$W,allow_other,uid=$U,gid=$G,umask=$M,fsname=$SPEC,subtype=vfat$FLAGS" "$SPEC" "$DIR"
+# blkdev: a fuseblk mount (as ntfs-3g and exfat-fuse make), which Hydra lists with the
+# device's numbers in mountinfo, so udisks (and Dolphin) see the stick as mounted
+exec /usr/bin/fusefatfs -o "$W,allow_other,blkdev,uid=$U,gid=$G,umask=$M,fsname=$SPEC,subtype=vfat$FLAGS" "$SPEC" "$DIR"
 EOF
 
 put /usr/sbin/mount.exfat 0755 <<'EOF'
@@ -185,6 +187,7 @@ exit 16
 EOF
 ln -sf hydra-usb-umount /usr/sbin/umount.fuseblk
 ln -sf hydra-usb-umount /usr/sbin/umount.fuse.vfat
+ln -sf hydra-usb-umount /usr/sbin/umount.fuseblk.vfat
 
 # --- udisks: which driver for which file system --------------------------------------------
 # ntfs3 (the kernel driver udisks prefers) does not exist on Hydra: use ntfs-3g (mount -t ntfs)

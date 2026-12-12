@@ -72,3 +72,17 @@ fn mount_takes_only_vfs_servers_dev_fuse() {
     assert!(!fuse::ns0_any());
     assert!(fuse::is_fuse_type("fuse") && fuse::is_fuse_type("fuse.sshfs") && !fuse::is_fuse_type("fusectl"));
 }
+
+// wave16 GM begin: a fuseblk mount shows its block device's numbers in mountinfo
+#[test]
+fn fuseblk_mount_names_its_block_device() {
+    use hydra_hosttests_t26::compat::linux::fuse::fuseblk_dev;
+    assert_eq!(fuseblk_dev("fuseblk", "/dev/sdb1"), Some((8, 17)));
+    assert_eq!(fuseblk_dev("fuseblk.vfat", "/dev/sdc"), Some((8, 32)));
+    assert_eq!(fuseblk_dev("fuseblk", "/dev/sdaa2"), Some((8, 26 * 16 + 2)));
+    assert_eq!(fuseblk_dev("fuseblk", "/dev/sdb16"), None);
+    assert_eq!(fuseblk_dev("fuse.vfat", "/dev/sdb1"), None);
+    assert_eq!(fuseblk_dev("fuseblk", "/dev/nvme0n1p1"), None);
+    assert_eq!(fuseblk_dev("fuseblk", "sdb1"), None);
+}
+// wave16 GM end

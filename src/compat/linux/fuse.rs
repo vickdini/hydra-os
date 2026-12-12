@@ -141,12 +141,32 @@ pub fn ns0_mounts_text() -> String {
     out
 }
 
+// wave16 GM begin
+/// The device numbers Linux's mountinfo shows for a `fuseblk` mount: its block device's
+/// (`/dev/sdXN`: 8, disk index * 16 + partition, as Hydra numbers SCSI disks). udisks2 finds
+/// the mount of a USB stick (ntfs-3g, fusefatfs, exfat-fuse) only through them. `None` for
+/// other mounts and sources.
+pub fn fuseblk_dev(fstype: &str, source: &str) -> Option<(u32, u32)> {
+    if fstype != "fuseblk" && !fstype.starts_with("fuseblk.") {
+        return None;
+    }
+    let n = source.strip_prefix("/dev/")?;
+    let cut = n.find(|c: char| c.is_ascii_digit()).unwrap_or(n.len());
+    let (disk, part) = n.split_at(cut);
+    let index = crate::fs::blockdev::sd_index(disk)? as u32;
+    let part: u32 = if part.is_empty() { 0 } else { part.parse().ok()? };
+    (part <= 15 && index <= 255).then_some((8, index * 16 + part))
+}
+// wave16 GM end
+
 /// `/proc/self/mountinfo` lines of the initial namespace's FUSE mounts.
 pub fn ns0_mountinfo_text() -> String {
     let mut out = String::new();
     for (i, m) in NS0.lock().iter().enumerate() {
         let id = 4000 + i;
-        out.push_str(&alloc::format!("{} 2069 0:{} / {} {} - {} {} {}\n", id, 60 + split(m.root).0 as u32, m.path, m.opts.split(',').take(4).collect::<Vec<_>>().join(","), m.fstype, m.source, m.opts));
+        // wave16 GM: a fuseblk mount names its block device (udisks finds a stick's mount by it)
+        let devs = fuseblk_dev(&m.fstype, &m.source).map_or_else(|| alloc::format!("0:{}", 60 + split(m.root).0 as u32), |(a, b)| alloc::format!("{a}:{b}"));
+        out.push_str(&alloc::format!("{} 2069 {} / {} {} - {} {} {}\n", id, devs, m.path, m.opts.split(',').take(4).collect::<Vec<_>>().join(","), m.fstype, m.source, m.opts));
     }
     out
 }

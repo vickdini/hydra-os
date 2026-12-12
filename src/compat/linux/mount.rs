@@ -1107,7 +1107,9 @@ pub fn mountinfo(pid: u64) -> Option<String> {
             }
         }
         let prop = if m.propagation & MS_SHARED != 0 { alloc::format!(" shared:{}", m.id) } else { String::new() };
-        out.push_str(&alloc::format!("{} {} 0:{} / {} {}{} - {} {} {}\n", m.id, parent, m.id, m.path, opts, prop, m.fstype, m.source, if m.flags & MS_RDONLY != 0 { "ro" } else { "rw" }));
+        // wave16 GM: a fuseblk mount names its block device
+        let devs = super::fuse::fuseblk_dev(&m.fstype, &m.source).map_or_else(|| alloc::format!("0:{}", m.id), |(a, b)| alloc::format!("{a}:{b}"));
+        out.push_str(&alloc::format!("{} {} {} / {} {}{} - {} {} {}\n", m.id, parent, devs, m.path, opts, prop, m.fstype, m.source, if m.flags & MS_RDONLY != 0 { "ro" } else { "rw" }));
     }
     Some(out)
 }
