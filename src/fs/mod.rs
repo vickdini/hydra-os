@@ -34,6 +34,7 @@ pub mod fdslots; // wave16 GS: the descriptor table's chunked slots
 pub mod gpt;
 pub mod pipe;
 pub mod tmem; // wave9 GM: tmpfs data in memory
+pub mod usblist; // wave16 GM: the USB driver's disk list (pure logic)
 pub mod toram; // wave15 GR: the live session copied into RAM (zfs-server's status page)
 pub mod zfs;
 

@@ -108,12 +108,12 @@ impl Drop for BlockFile {
         if self.dirty.load(core::sync::atomic::Ordering::Relaxed) {
             // wave16 GM: what was written reaches the medium (the disk's write cache is
             // emptied: SYNCHRONIZE CACHE on a USB disk) when the writer closes it, e.g. a FUSE
-            // file system unmounted
+            // file system unmounted; not waiting for a USB driver that restarts. The
+            // records and the "change" event come from the change task.
             if blockdev::alive(self.disk, self.id) {
-                let _ = blockdev::flush(self.disk);
+                let _ = blockdev::flush_nowait(self.disk);
             }
-            super::devices::refresh_block_tree();
-            super::devices::announce_change(self.disk, self.part); // wave16 GM
+            super::devices::written_closed(self.disk, self.part); // wave16 GM
         }
     }
 }

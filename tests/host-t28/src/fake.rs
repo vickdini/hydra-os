@@ -661,6 +661,12 @@ pub mod blockdev {
     pub fn usb_rescan() -> Option<(Vec<usize>, Vec<usize>)> {
         None
     }
+    pub fn usb_restarted() -> bool {
+        false
+    }
+    pub fn flush_nowait(idx: usize) -> Result<(), i64> {
+        flush(idx)
+    }
     // wave16 GM end
     pub fn by_ordinal(nvme: bool, k: usize) -> Option<usize> {
         (!nvme && DISKS.with_borrow(|d| k < d.len())).then_some(k)

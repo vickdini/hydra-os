@@ -153,7 +153,8 @@ fn ntfs_label(s: &[u8], read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Option<
     }
     let mft = u64::from_le_bytes(s[0x30..0x38].try_into().unwrap()).checked_mul(cluster)?;
     let mut r = alloc::vec![0u8; rec as usize];
-    if !read(mft + 3 * rec, &mut r) {
+    // (wave16 GM: checked, the boot sector's numbers are any)
+    if !read(mft.checked_add(3 * rec)?, &mut r) {
         return None;
     }
     ntfs_volume_name(&mut r, le16(s, 0x0B) as usize)
@@ -216,7 +217,9 @@ fn exfat_label(s: &[u8], read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Option
     let heap = le32(s, 0x58) << bps_shift;
     let root = le32(s, 0x60).checked_sub(2)?;
     let mut d = [0u8; 4096];
-    if !read(heap + (root << (bps_shift + spc_shift)), &mut d) {
+    // (wave16 GM: checked, the boot sector's numbers are any)
+    let at = root.checked_mul(1u64 << (bps_shift + spc_shift)).and_then(|r| r.checked_add(heap))?;
+    if !read(at, &mut d) {
         return None;
     }
     exfat_dir_label(&d)

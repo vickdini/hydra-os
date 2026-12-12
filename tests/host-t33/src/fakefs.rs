@@ -42,6 +42,13 @@ thread_local! {
     pub static HELD: RefCell<BTreeMap<u32, i32>> = RefCell::new(BTreeMap::new());
     /// Calls made, per thread: (endpoint, label, args).
     pub static CALLS: RefCell<Vec<(u32, u32, [u64; 4])>> = const { RefCell::new(Vec::new()) };
+    /// wave16 GM: the task serving each endpoint (`service::server_of`; default 1).
+    static SERVERS: RefCell<BTreeMap<u32, u64>> = RefCell::new(BTreeMap::new());
+}
+
+/// wave16 GM: another task serves `endpoint` now (a restarted driver).
+pub fn set_server(endpoint: u32, task: u64) {
+    SERVERS.with_borrow_mut(|m| m.insert(endpoint, task));
 }
 
 /// Installs `h` as this thread's handler of `endpoint` (online).
@@ -84,6 +91,15 @@ pub mod service {
 
     pub fn is_online(endpoint: u32) -> bool {
         has_handler(endpoint) && !OFFLINE.with_borrow(|v| v.contains(&endpoint))
+    }
+
+    /// wave16 GM: the serving task (0: offline).
+    pub fn server_of(endpoint: u32) -> u64 {
+        if is_online(endpoint) {
+            SERVERS.with_borrow(|m| m.get(&endpoint).copied().unwrap_or(1))
+        } else {
+            0
+        }
     }
 
     pub fn window(endpoint: u32) -> Option<&'static mut [u8]> {

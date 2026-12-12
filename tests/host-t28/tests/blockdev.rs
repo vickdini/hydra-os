@@ -331,6 +331,10 @@ fn closing_a_written_device_rewrites_the_udev_records() {
     let before = fake::fs_text("/linux/run/udev/data/b8:1");
     assert!(!before.contains("ID_FS_TYPE"), "{before}");
     drop(f);
+    // (wave16 GM: from the change task, the close does not wait for it)
+    assert!(fake::spawned("uevent-change") > 0);
+    assert!(!fake::fs_text("/linux/run/udev/data/b8:1").contains("ID_FS_TYPE"));
+    hydra_hosttests_t28::compat::linux::devices::run_changes();
     let after = fake::fs_text("/linux/run/udev/data/b8:1");
     assert!(after.contains("E:ID_FS_TYPE=vfat\n"), "{after}");
     assert!(after.contains("E:ID_FS_UUID=1234-ABCD\n"), "{after}");

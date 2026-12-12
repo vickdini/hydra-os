@@ -366,3 +366,239 @@ fn guid_text_and_odd_tables() {
     g[530] ^= 0xFF;
     assert_eq!(rd(&g).unwrap().kind, Kind::Mbr);
 }
+
+// wave16 GM begin: review round 1, wrong-disk I/O after a restart of the USB driver
+
+/// A USB stick as usb-driver serves it: its number, generation, model and data.
+struct Stick {
+    disk: u32,
+    generation: u32,
+    model: &'static str,
+    data: Vec<u8>,
+}
+
+/// A fake usb-driver: `MSG_BLOCK_LIST`, and block requests whose unit word carries the
+/// generation the kernel means (refused with `ENODEV` when another stick is there).
+fn usb_driver(sticks: Vec<Stick>) -> (Rc<RefCell<Vec<Stick>>>, Log) {
+    use hydra_hosttests_t33::ipc::protocol::{BLOCK_LIST_RECORD, MSG_BLOCK_LIST};
+    let sticks = Rc::new(RefCell::new(sticks));
+    let log: Log = Rc::new(RefCell::new(Vec::new()));
+    let (s2, l2) = (sticks.clone(), log.clone());
+    fakefs::set_handler(
+        ENDPOINT_USB_DISK,
+        Box::new(move |m: &Message, w: &mut [u8]| {
+            l2.borrow_mut().push((ENDPOINT_USB_DISK, m.label, m.args));
+            let mut sticks = s2.borrow_mut();
+            let reply = |s: i64, v: u64| Ok(Message::with_args(MSG_BLOCK_REPLY, [s as u64, v, 0, 0]));
+            if m.label == MSG_BLOCK_LIST {
+                for (i, s) in sticks.iter().enumerate() {
+                    let r = &mut w[i * BLOCK_LIST_RECORD..(i + 1) * BLOCK_LIST_RECORD];
+                    r.fill(0);
+                    r[0..4].copy_from_slice(&s.disk.to_le_bytes());
+                    r[4..8].copy_from_slice(&s.generation.to_le_bytes());
+                    r[8..16].copy_from_slice(&(s.data.len() as u64 / BLOCK).to_le_bytes());
+                    r[23] = 1 | 4;
+                }
+                return Ok(Message::with_args(MSG_BLOCK_REPLY, [0, sticks.len() as u64, 7, 0]));
+            }
+            let (unit, want) = (m.args[3] & 0xFFFF_FFFF, (m.args[3] >> 32) as u32);
+            let Some(s) = sticks.iter_mut().find(|s| s.disk as u64 + 1 == unit) else { return reply(-19, 0) };
+            if want != 0 && want != s.generation {
+                return reply(-19, 0);
+            }
+            match m.label {
+                MSG_BLOCK_GET_SIZE => {
+                    w[..64].fill(0);
+                    w[..s.model.len()].copy_from_slice(s.model.as_bytes());
+                    w[44..48].copy_from_slice(&1u32.to_le_bytes());
+                    reply(0, s.data.len() as u64 / BLOCK)
+                }
+                MSG_BLOCK_READ | MSG_BLOCK_WRITE => {
+                    let (at, n) = (m.args[0] as usize * BLOCK as usize, m.args[1] as usize * BLOCK as usize);
+                    if m.label == MSG_BLOCK_READ {
+                        w[..n].copy_from_slice(&s.data[at..at + n]);
+                    } else {
+                        s.data[at..at + n].copy_from_slice(&w[..n]);
+                    }
+                    reply(0, m.args[1])
+                }
+                _ => reply(0, 0),
+            }
+        }),
+    );
+    (sticks, log)
+}
+
+fn stick(disk: u32, generation: u32, model: &'static str, fill: u8) -> Stick {
+    Stick { disk, generation, model, data: vec![fill; 1 << 20] }
+}
+
+fn rescan_mode(runs: bool) {
+    use hydra_hosttests_t33::compat::linux::devices::{RESCANS_ASKED, RESCAN_RUNS};
+    RESCAN_RUNS.set(runs);
+    RESCANS_ASKED.set(0);
+}
+
+#[test]
+fn usb_requests_carry_the_disks_generation() {
+    let _g = serial();
+    rescan_mode(false);
+    fakefs::set_offline(ENDPOINT_BLOCK_DEV, true);
+    let (_s, log) = usb_driver(vec![stick(0, 0x8000_00A1, "STICK A", 0xAA), stick(1, 0x0000_0B02, "STICK B", 0xBB)]);
+    blockdev::scan();
+    let all = blockdev::disks();
+    assert_eq!(all.iter().map(|d| (d.name.as_str(), d.unit, d.usb_gen)).collect::<Vec<_>>(), vec![("sda", 1, 0x8000_00A1), ("sdb", 2, 0x0B02)]);
+    log.borrow_mut().clear();
+    let mut b = [0u8; 512];
+    assert_eq!(blockdev::read_at(1, 4096, &mut b), Ok(512));
+    assert!(b.iter().all(|&x| x == 0xBB));
+    let reads: Vec<u64> = log.borrow().iter().filter(|r| r.1 == MSG_BLOCK_READ).map(|r| r.2[3]).collect();
+    assert_eq!(reads, vec![0x0B02u64 << 32 | 2]);
+    assert!(blockdev::flush(0).is_ok());
+    assert_eq!(log.borrow().last().unwrap().2[3], 0x8000_00A1u64 << 32 | 1);
+    rescan_mode(false);
+}
+
+#[test]
+fn no_usb_request_before_the_list_is_made_again_after_a_restart() {
+    let _g = serial();
+    rescan_mode(false);
+    fakefs::set_offline(ENDPOINT_BLOCK_DEV, true);
+    let (sticks, log) = usb_driver(vec![stick(0, 0x8000_00A1, "STICK A", 0xAA), stick(1, 0x8000_00B2, "STICK B", 0xBB)]);
+    blockdev::scan();
+    // The driver restarts and numbers the sticks the other way round; its list generation
+    // counts as before (no change to see there)
+    {
+        let mut s = sticks.borrow_mut();
+        s[0].disk = 1;
+        s[1].disk = 0;
+    }
+    fakefs::set_server(ENDPOINT_USB_DISK, 2);
+    assert!(blockdev::usb_restarted());
+    log.borrow_mut().clear();
+    // Nobody makes the list: the request waits, then fails, and never reached the driver
+    let mut b = [0u8; 4096];
+    assert_eq!(blockdev::read_at(0, 0, &mut b), Err(-19));
+    assert!(log.borrow().iter().all(|r| r.1 != MSG_BLOCK_READ && r.1 != MSG_BLOCK_WRITE));
+    assert!(hydra_hosttests_t33::compat::linux::devices::RESCANS_ASKED.get() > 0);
+    // The hot-plug task makes it: both sticks keep their names under their new numbers
+    rescan_mode(true);
+    assert_eq!(blockdev::write_at(0, 0, &[0x5A; 4096]), Ok(4096));
+    assert!(!blockdev::usb_restarted());
+    let all = blockdev::disks();
+    assert_eq!(all.iter().map(|d| (d.name.as_str(), d.unit, d.gone)).collect::<Vec<_>>(), vec![("sda", 2, false), ("sdb", 1, false)]);
+    assert_eq!(sticks.borrow()[0].data[..4096], [0x5A; 4096]);
+    assert!(sticks.borrow()[1].data.iter().all(|&x| x == 0xBB), "stick B untouched");
+    assert!(fake::klog_take().contains("[disks] sda: 'STICK A' is USB disk 1 now (was 0): kept"));
+    rescan_mode(false);
+}
+
+#[test]
+fn a_stick_without_a_serial_is_new_after_a_restart() {
+    let _g = serial();
+    rescan_mode(true);
+    fakefs::set_offline(ENDPOINT_BLOCK_DEV, true);
+    let (sticks, _log) = usb_driver(vec![stick(0, 0x0000_1234, "NO SERIAL", 0x11), stick(1, 0x8000_00B2, "STICK B", 0xBB)]);
+    blockdev::scan();
+    // The restarted driver: the weak stick gets a new generation, the strong one moved to
+    // number 0, and another stick of the strong one's generation but another model at 2
+    {
+        let mut s = sticks.borrow_mut();
+        s[0].generation = 0x0000_7777;
+        s[0].disk = 1;
+        s[1].disk = 0;
+    }
+    fakefs::set_server(ENDPOINT_USB_DISK, 2);
+    let mut b = [0u8; 4096];
+    // the weak one is gone: its requests fail, never served by whatever is at its number
+    assert_eq!(blockdev::read_at(0, 0, &mut b), Err(-19));
+    let all = blockdev::disks();
+    assert!(all[0].gone);
+    assert_eq!((all[1].name.as_str(), all[1].unit, all[1].gone), ("sdb", 1, false));
+    // and it is there again as a new disk with the lowest free name
+    assert_eq!((all[2].name.as_str(), all[2].unit, all[2].usb_gen, all[2].gone), ("sda", 2, 0x7777, false));
+    assert_eq!(blockdev::read_at(1, 0, &mut b), Ok(4096));
+    assert!(b.iter().all(|&x| x == 0xBB));
+    rescan_mode(false);
+}
+
+#[test]
+fn a_strong_generation_with_another_size_or_model_is_another_disk() {
+    let _g = serial();
+    rescan_mode(true);
+    fakefs::set_offline(ENDPOINT_BLOCK_DEV, true);
+    let (sticks, _log) = usb_driver(vec![stick(0, 0x8000_00A1, "STICK A", 0xAA)]);
+    blockdev::scan();
+    {
+        let mut s = sticks.borrow_mut();
+        s[0].disk = 3;
+        s[0].model = "OTHER";
+    }
+    fakefs::set_server(ENDPOINT_USB_DISK, 2);
+    let mut b = [0u8; 4096];
+    assert_eq!(blockdev::read_at(0, 0, &mut b), Err(-19));
+    let all = blockdev::disks();
+    assert!(all[0].gone);
+    assert_eq!((all[1].name.as_str(), all[1].unit, all[1].model.as_str()), ("sda", 4, "OTHER"));
+    rescan_mode(false);
+}
+// wave16 GM end
+
+// wave16 GM begin: review round 1, partition names and numbers from the disk
+#[test]
+fn gpt_names_lose_control_characters_and_huge_entries_are_skipped() {
+    let mut d = vec![0u8; 8 << 20];
+    let mut ent = vec![0u8; 128 * 128];
+    let mut put = |i: usize, first: u64, last: u64, name: &str| {
+        let e = &mut ent[i * 128..(i + 1) * 128];
+        e[0..16].copy_from_slice(&ESP_TYPE);
+        e[16..32].copy_from_slice(&[i as u8 + 1; 16]);
+        e[32..40].copy_from_slice(&first.to_le_bytes());
+        e[40..48].copy_from_slice(&last.to_le_bytes());
+        for (k, c) in name.encode_utf16().enumerate() {
+            e[56 + 2 * k..58 + 2 * k].copy_from_slice(&c.to_le_bytes());
+        }
+    };
+    put(0, 2048, 4095, "Data\nPARTN=9\r\tX\u{7f}");
+    put(1, u64::MAX / 256, u64::MAX / 256 + 10, "huge");
+    put(2, 0, u64::MAX, "everything");
+    d[1024..1024 + ent.len()].copy_from_slice(&ent);
+    let ecrc = crc32(&ent);
+    let h = &mut d[512..512 + 92];
+    h[0..8].copy_from_slice(b"EFI PART");
+    h[12..16].copy_from_slice(&92u32.to_le_bytes());
+    h[72..80].copy_from_slice(&2u64.to_le_bytes());
+    h[80..84].copy_from_slice(&128u32.to_le_bytes());
+    h[84..88].copy_from_slice(&128u32.to_le_bytes());
+    h[88..92].copy_from_slice(&ecrc.to_le_bytes());
+    let hc = crc32(&d[512..604]);
+    d[528..532].copy_from_slice(&hc.to_le_bytes());
+    let len = d.len() as u64;
+    let mut rd = |off: u64, buf: &mut [u8]| {
+        let o = off as usize;
+        o.checked_add(buf.len()).is_some_and(|e| e <= d.len()) && {
+            buf.copy_from_slice(&d[o..o + buf.len()]);
+            true
+        }
+    };
+    let t = gpt::read_table(&mut rd, len).unwrap();
+    assert_eq!(t.parts.iter().map(|p| (p.number, p.name.as_str())).collect::<Vec<_>>(), vec![(1, "DataPARTN=9X")]);
+    // a header whose entry array lies past 2^64 bytes: no table, no overflow
+    let mut d2 = vec![0u8; 8 << 20];
+    d2[512..520].copy_from_slice(b"EFI PART");
+    d2[524..528].copy_from_slice(&92u32.to_le_bytes());
+    d2[584..592].copy_from_slice(&(u64::MAX / 512).to_le_bytes());
+    d2[592..596].copy_from_slice(&128u32.to_le_bytes());
+    d2[596..600].copy_from_slice(&128u32.to_le_bytes());
+    let hc = crc32(&d2[512..604]);
+    d2[528..532].copy_from_slice(&hc.to_le_bytes());
+    let mut rd2 = |off: u64, buf: &mut [u8]| {
+        let o = off as usize;
+        o.checked_add(buf.len()).is_some_and(|e| e <= d2.len()) && {
+            buf.copy_from_slice(&d2[o..o + buf.len()]);
+            true
+        }
+    };
+    assert!(gpt::read_table(&mut rd2, 8 << 20).is_none());
+}
+// wave16 GM end

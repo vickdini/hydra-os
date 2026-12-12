@@ -1845,7 +1845,10 @@ use super::fsprobe::FsInfo;
 /// What is on partition `start..start+len` of disk `i` (`fsprobe::probe`), reads bounded
 /// to the partition.
 fn probe_part(i: usize, start: u64, len: u64) -> Option<FsInfo> {
-    let mut read = |off: u64, buf: &mut [u8]| off + buf.len() as u64 <= len && crate::fs::blockdev::read_at(i, start + off, buf).is_ok_and(|n| n == buf.len());
+    // (wave16 GM: checked, the probes take offsets from the volume's own numbers)
+    let mut read = |off: u64, buf: &mut [u8]| {
+        off.checked_add(buf.len() as u64).is_some_and(|end| end <= len) && start.checked_add(off).is_some_and(|at| crate::fs::blockdev::read_at(i, at, buf).is_ok_and(|n| n == buf.len()))
+    };
     super::fsprobe::probe(&mut read)
 }
 
@@ -1861,6 +1864,13 @@ fn block_facts() -> Vec<(crate::fs::blockdev::Disk, Vec<Option<FsInfo>>)> {
         .map(|(i, d)| {
             if d.gone {
                 return (d, Vec::new());
+            }
+            // (review: a USB disk while the USB driver restarted is not read: its reads wait
+            // for the rescan, which may be this task's own next step; its records go without
+            // the file system's)
+            if d.endpoint == crate::ipc::protocol::ENDPOINT_USB_DISK && crate::fs::blockdev::usb_restarted() {
+                let n = if d.parts.is_empty() && d.table.is_none() { 1 } else { d.parts.len() };
+                return (d, alloc::vec![None; n]);
             }
             if d.parts.is_empty() && d.table.is_none() && d.pool.is_none() && d.nvme.is_none() {
                 let f = probe_part(i, 0, d.bytes);
@@ -2072,7 +2082,8 @@ pub fn sd_nodes(d: &crate::fs::blockdev::Disk, fs: &[Option<FsInfo>], usec: u64,
         let label = p.entry.as_ref().map_or(String::new(), |e| e.name.clone());
         let mut ue = alloc::format!("MAJOR=8\nMINOR={}\nDEVNAME={}\nDEVTYPE=partition\nDISKSEQ={}\nPARTN={}\n", pminor, pname, d.id, p.number);
         if !label.is_empty() {
-            ue.push_str(&alloc::format!("PARTNAME={}\n", label));
+            // (wave16 GM: never a line break or other control character, whatever the table)
+            ue.push_str(&alloc::format!("PARTNAME={}\n", label.chars().filter(|c| !c.is_control()).collect::<String>()));
         }
         let mut rec = alloc::format!("I:{}\n{}E:ID_PATH={}-part{}\n{}", usec, bus_rec.lines().filter(|l| !l.starts_with("E:ID_PATH")).map(|l| alloc::format!("{}\n", l)).collect::<String>(), path_id, p.number, ignore);
         if let (Some(e), Some((kind, _))) = (&p.entry, d.table) {
@@ -2635,9 +2646,32 @@ pub fn usb_hotplug() {
     crate::lx::hotplug::announce_now("add", &new);
 }
 
-/// A writer closed disk `idx` (partition `part`, 0: the whole disk): "change" for it, as
-/// udev's `watch` rule sends on Linux, so udisks reads the new file system or table.
-pub fn announce_change(idx: usize, part: u32) {
+/// A writer closed disk `idx` (partition `part`, 0: the whole disk): the change task
+/// rewrites the block devices' records and announces "change" for it, as udev's `watch`
+/// rule does on Linux, so udisks reads the new file system or table. The closing program
+/// does not wait (review: reading every disk's file systems, or a USB driver restarting,
+/// could hold its close for seconds); closes of one device before the task runs make one
+/// announcement.
+pub fn written_closed(idx: usize, part: u32) {
+    {
+        let mut c = CLOSED.lock();
+        if !c.contains(&(idx, part)) {
+            c.push((idx, part));
+        }
+    }
+    start_change_task();
+}
+
+/// Devices closed after writing, waiting for the change task: (disk, partition), each once
+/// (so at most one per device).
+static CLOSED: spin::Mutex<Vec<(usize, u32)>> = spin::Mutex::new(Vec::new());
+
+/// Synthetic uevents waiting at most (a writer of `uevent` files faster than the network
+/// service is told `EAGAIN`).
+const CHANGES_MAX: usize = 64;
+
+/// "change" for disk `idx` (partition `part`, 0: the whole disk), from the change task.
+fn announce_change(idx: usize, part: u32) {
     let Some(d) = crate::fs::blockdev::disk(idx) else { return };
     if d.gone || d.nvme.is_some() || LINUX_ROOT.lock().is_none() {
         return;
@@ -2647,8 +2681,7 @@ pub fn announce_change(idx: usize, part: u32) {
     let nodes = nodes_of(&facts, idx, usec);
     let recs: Vec<_> = nodes.iter().filter(|b| part == 0 || b.name == crate::fs::blockdev::part_name(&d.name, part)).map(|b| b.record()).collect();
     if !recs.is_empty() {
-        // (from a task of its own: the closing program does not wait for the network service)
-        queue_announce("change", recs);
+        crate::lx::hotplug::announce_now("change", &recs);
     }
 }
 
@@ -2657,16 +2690,37 @@ static CHANGES: spin::Mutex<Vec<(&'static str, Vec<crate::lx::uevent::DevRecord>
 static CHANGE_TASK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Queues an `action` announcement of `recs` for the change task (the caller does not wait
-/// for the network service).
-fn queue_announce(action: &'static str, recs: Vec<crate::lx::uevent::DevRecord>) {
-    CHANGES.lock().push((action, recs));
+/// for the network service); `false` when [`CHANGES_MAX`] wait already.
+fn queue_announce(action: &'static str, recs: Vec<crate::lx::uevent::DevRecord>) -> bool {
+    {
+        let mut q = CHANGES.lock();
+        if q.len() >= CHANGES_MAX {
+            return false;
+        }
+        q.push((action, recs));
+    }
+    start_change_task();
+    true
+}
+
+fn start_change_task() {
     if !CHANGE_TASK.swap(true, core::sync::atomic::Ordering::AcqRel) {
         crate::task::spawn("uevent-change", change_task, crate::task::TaskPriority::Normal);
     }
 }
 
-fn change_task() {
+/// What the change task does: devices closed after writing (their records rewritten once,
+/// then "change" for each), then the queued announcements, until nothing waits.
+pub fn run_changes() {
     loop {
+        let closed = core::mem::take(&mut *CLOSED.lock());
+        if !closed.is_empty() {
+            refresh_block_tree();
+            for (idx, part) in closed {
+                announce_change(idx, part);
+            }
+            continue;
+        }
         let next = {
             let mut q = CHANGES.lock();
             if q.is_empty() { None } else { Some(q.remove(0)) }
@@ -2675,12 +2729,18 @@ fn change_task() {
             Some((action, r)) => {
                 crate::lx::hotplug::announce_now(action, &r);
             }
-            None => {
-                CHANGE_TASK.store(false, core::sync::atomic::Ordering::Release);
-                if CHANGES.lock().is_empty() || CHANGE_TASK.swap(true, core::sync::atomic::Ordering::AcqRel) {
-                    break;
-                }
-            }
+            None => break,
+        }
+    }
+}
+
+fn change_task() {
+    use core::sync::atomic::Ordering;
+    loop {
+        run_changes();
+        CHANGE_TASK.store(false, Ordering::Release);
+        if (CHANGES.lock().is_empty() && CLOSED.lock().is_empty()) || CHANGE_TASK.swap(true, Ordering::AcqRel) {
+            break;
         }
     }
     crate::task::exit();
@@ -2730,8 +2790,8 @@ impl super::chardev::CharDevice for UeventFile {
                 }
             }
         }
-        if !recs.is_empty() {
-            queue_announce(action, recs);
+        if !recs.is_empty() && !queue_announce(action, recs) {
+            return -11; // (EAGAIN: too many waiting)
         }
         data.len() as i64
     }
@@ -2778,9 +2838,18 @@ static USB_TASK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool
 pub fn usb_generation(word: u64) {
     use core::sync::atomic::Ordering;
     let seen = crate::fs::blockdev::USB_GEN_SEEN.load(Ordering::Relaxed);
-    if word == 0 || seen == u64::MAX || word - 1 == seen {
+    // (a restarted driver may count from where the old one was: it is looked at anyway)
+    if seen == u64::MAX || ((word == 0 || word - 1 == seen) && !crate::fs::blockdev::usb_restarted()) {
         return;
     }
+    usb_rescan_soon();
+}
+
+/// Has the hot-plug task make the USB disk list again soon ([`usb_hotplug`]): the USB
+/// driver's disks changed, or it restarted (`fs::blockdev::usb_restarted`; its disk
+/// requests wait for this).
+pub fn usb_rescan_soon() {
+    use core::sync::atomic::Ordering;
     USB_PENDING.store(true, Ordering::Release);
     if !USB_TASK.swap(true, Ordering::AcqRel) {
         crate::task::spawn("usb-disks", usb_task, crate::task::TaskPriority::Normal);

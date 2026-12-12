@@ -4,7 +4,7 @@ use crate::ports::{self, Action};
 /// A partition image in memory; the reader `fsprobe::probe` takes.
 fn reader(img: &[u8]) -> impl FnMut(u64, &mut [u8]) -> bool + '_ {
     move |off, buf| {
-        let (a, b) = (off as usize, off as usize + buf.len());
+        let (a, Some(b)) = (off as usize, (off as usize).checked_add(buf.len())) else { return false };
         if b > img.len() {
             return false;
         }
@@ -256,4 +256,122 @@ fn the_constants_hold_together() {
     assert_eq!(ports::CHANGES & (ports::CSC | ports::PLC | ports::PRC | ports::WRC), ports::CSC | ports::PLC | ports::PRC | ports::WRC);
     assert_eq!(ports::CHANGES & ports::CAS, 0);
     assert!(ports::WARM_REFILL_MS >= 5 * ports::POLL_MS);
+}
+
+// Review round 1: a USB disk's identity after a restart of the driver
+
+use crate::identity;
+use crate::usblist::{self, UsbListed};
+
+#[test]
+fn only_real_serials_are_strong() {
+    for weak in [&b""[..], b"                ", b"\0\0\0\0", b"0000000000", b"000000000000    ", b"AAAA", b"abc", b"  12 ", b"????????", b"12\x0134"] {
+        assert!(!identity::strong_serial(weak), "{:?}", weak);
+    }
+    for strong in [&b"4C530001230512115345    "[..], b"AA11", b"0123456789AB", b"  S/N 01  "] {
+        assert!(identity::strong_serial(strong), "{:?}", strong);
+    }
+}
+
+#[test]
+fn strong_and_weak_generations() {
+    let ids = [0x81, 0x07, 0x81, 0x55];
+    let a = identity::disk_generation(3, 0, &ids, b"4C530001230512115345    ", 1);
+    // the same stick in the same place: the same generation, whatever the seed and padding
+    assert_eq!(a, identity::disk_generation(3, 0, &ids, b"4C530001230512115345\0\0\0\0", 99));
+    assert!(a & identity::STRONG != 0);
+    // another port, another serial: another one
+    assert_ne!(a, identity::disk_generation(4, 0, &ids, b"4C530001230512115345    ", 1));
+    assert_ne!(a, identity::disk_generation(3, 0, &ids, b"4C530001230512115346    ", 1));
+    // no usable serial: weak, new with every seed, never 0
+    let w: Vec<u32> = (0..1000u64).map(|s| identity::disk_generation(3, 0, &ids, b"000000000000", s << 20 | 7)).collect();
+    assert!(w.iter().all(|&g| g != 0 && g & identity::STRONG == 0));
+    let mut d = w.clone();
+    d.sort();
+    d.dedup();
+    assert!(d.len() > 990, "weak generations repeat: {}", d.len());
+    assert!(identity::weak_generation(0) != 0);
+}
+
+#[test]
+fn unit_words_carry_the_generation() {
+    let g = 0x8123_4567;
+    let w = usblist::unit_word(3, g);
+    assert_eq!(identity::split_unit(w), (3, g));
+    // what the ZFS file server and older kernels send: any disk under the number
+    assert_eq!(identity::split_unit(5), (5, 0));
+    assert_eq!(usblist::unit_word(5, 0), 5);
+}
+
+fn listed(disk: u32, generation: u32) -> UsbListed {
+    UsbListed { disk, generation, blocks: 1000, ready: true }
+}
+
+#[test]
+fn a_restart_keeps_only_strong_disks() {
+    let (sa, sb) = (0x8000_1111, 0x8000_2222);
+    // the kernel knew two sticks with serials as units 1 and 2; the restarted driver
+    // numbered them the other way round
+    let known = [(1, sa), (2, sb)];
+    let list = [listed(0, sb), listed(1, sa)];
+    let (gone, new) = usblist::usb_diff(&known, &list);
+    assert_eq!((gone.clone(), new.clone()), (vec![0, 1], vec![0, 1]));
+    assert_eq!(usblist::usb_rebind(&known, &list, &gone, &new), vec![(0, 1), (1, 0)]);
+    // weak generations never pair, even when equal
+    let known = [(1, 0x1234), (2, 0x1234)];
+    let list = [listed(1, 0x1234), listed(0, 0x1234)];
+    let (gone, new) = usblist::usb_diff(&known, &list);
+    assert!(usblist::usb_rebind(&known, &list, &gone, &new).is_empty());
+    // one listed disk is used once
+    let known = [(1, sa), (3, sa)];
+    let list = [listed(4, sa)];
+    let (gone, new) = usblist::usb_diff(&known, &list);
+    assert_eq!(usblist::usb_rebind(&known, &list, &gone, &new), vec![(0, 0)]);
+    // a disk without a medium is not there
+    let list = [UsbListed { ready: false, ..listed(0, sa) }];
+    let (gone, new) = usblist::usb_diff(&[(1, sa)], &list);
+    assert_eq!((gone, new), (vec![0], vec![]));
+}
+
+#[test]
+fn same_disk_needs_size_and_model() {
+    assert!(usblist::same_disk(1 << 30, "SanDisk Cruzer", 1 << 30, "SanDisk Cruzer"));
+    assert!(!usblist::same_disk(1 << 30, "SanDisk Cruzer", 2 << 30, "SanDisk Cruzer"));
+    assert!(!usblist::same_disk(1 << 30, "SanDisk Cruzer", 1 << 30, "Kingston"));
+    assert!(!usblist::same_disk(0, "", 0, ""));
+}
+
+#[test]
+fn list_records_parse() {
+    let mut w = vec![0u8; 3 * 128];
+    w[0..4].copy_from_slice(&2u32.to_le_bytes());
+    w[4..8].copy_from_slice(&0x8000_0001u32.to_le_bytes());
+    w[8..16].copy_from_slice(&77u64.to_le_bytes());
+    w[23] = 4;
+    let l = usblist::parse_usb_list(&w, 1, 128);
+    assert_eq!(l, vec![UsbListed { disk: 2, generation: 0x8000_0001, blocks: 77, ready: true }]);
+    // more records than the window holds: only the whole ones
+    assert_eq!(usblist::parse_usb_list(&w[..200], 3, 128).len(), 1);
+}
+
+// Review round 1: boot sector numbers that do not fit 64 bits give no label (no overflow)
+
+#[test]
+fn huge_ntfs_and_exfat_offsets_give_no_label() {
+    let mut img = ntfs("X", true);
+    // the MFT at the last cluster a u64 can count: its record 3 is past 2^64
+    let last = u64::MAX / 4096;
+    img[0x30..0x38].copy_from_slice(&last.to_le_bytes());
+    let f = fsprobe::probe(&mut reader(&img)).unwrap();
+    assert_eq!((f.ty, f.label.as_str()), ("ntfs", ""));
+    // exFAT: root cluster 2^32 - 1 with 4096-byte sectors, 2^25 per cluster
+    let mut img = vec![0u8; 4096];
+    let s = &mut img[..512];
+    s[3..11].copy_from_slice(b"EXFAT   ");
+    put32(s, 0x58, u32::MAX);
+    put32(s, 0x60, u32::MAX);
+    s[0x6C] = 12;
+    s[0x6D] = 25;
+    let f = fsprobe::probe(&mut reader(&img)).unwrap();
+    assert_eq!((f.ty, f.label.as_str()), ("exfat", ""));
 }

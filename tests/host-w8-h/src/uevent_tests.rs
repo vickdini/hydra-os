@@ -207,6 +207,13 @@ fn synthetic_uevent_text() {
     assert!(parse_synth(b"").is_none());
     assert!(parse_synth(b"change not-a-uuid").is_none());
     assert!(parse_synth(b"change 550d46cb-74b3-4d42-a708-6e0064617085 NOEQUALS").is_none());
+    // (review round 1: no control characters or NUL inside a value: they would add
+    // properties of their own)
+    for bad in [&b"change 550d46cb-74b3-4d42-a708-6e0064617085 A=x\nDEVNAME=sdz"[..], b"change 550d46cb-74b3-4d42-a708-6e0064617085 A=x\0B=y", b"change 550d46cb-74b3-4d42-a708-6e0064617085 A=x\tB", b"change 550d46cb-74b3-4d42-a708-6e0064617085 A=\x1b[0m", b"add\n\nremove"] {
+        assert!(parse_synth(bad).is_none(), "{:?}", bad);
+    }
+    // (trailing newlines and NULs are the end of the text, as before)
+    assert!(parse_synth(b"change 550d46cb-74b3-4d42-a708-6e0064617085 A=x\n\0").is_some());
 }
 
 #[test]

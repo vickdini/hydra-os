@@ -271,6 +271,11 @@ const ACTIONS: [&str; 8] = ["add", "remove", "change", "move", "online", "offlin
 /// (`SYNTH_UUID`, `SYNTH_ARG_<KEY>`); `None` for text Linux refuses (`EINVAL`).
 pub fn parse_synth(text: &[u8]) -> Option<(&'static str, Vec<(String, String)>)> {
     let t = core::str::from_utf8(text).ok()?.trim_end_matches(['\n', '\0']);
+    // (review: no control character or NUL inside: a value goes into the event's
+    // properties, one per line or NUL-terminated)
+    if t.chars().any(|c| c.is_control()) {
+        return None;
+    }
     let mut words = t.split(' ').filter(|w| !w.is_empty());
     let a = words.next()?;
     let action = *ACTIONS.iter().find(|x| **x == a)?;
