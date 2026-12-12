@@ -3,8 +3,14 @@
 # udisksctl) mount USB sticks with FAT, exFAT and NTFS. Run as root inside Hydra's Ubuntu
 # chroot; safe to run again. The last line is HYDRA-USB-DRIVES OK (or FAILED with the reason).
 #
-#   bash install-usb-drives.sh            (online: installs missing packages)
-#   bash install-usb-drives.sh --offline  (no apt; fails if a package is missing)
+#   bash install-usb-drives.sh [--offline] [--deb FUSEFAT_DEB SHA256]
+#
+#   --offline  no apt; fails if a package is missing
+#   --deb      Hydra's build of fusefat (tools/usbdrives/fusefat/build-fusefat.sh), checked
+#              against SHA256 (64 hex digits), installed and held. Needed once: Ubuntu's
+#              fusefatfs seeks from the start of a file on every request, so a 1 GiB file
+#              takes hours; Hydra's build (version ...hydra1) is linear. Without it (and
+#              without it installed already) the script ends FAILED.
 #
 # Hydra has no FAT, exFAT or NTFS code in its kernel: all three run as FUSE daemons
 # (docs/usb-drives.md):
@@ -19,9 +25,22 @@ set -u
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C
 [ "$(id -u)" = 0 ] || { echo "install-usb-drives: run as root"; echo "HYDRA-USB-DRIVES FAILED (not root)"; exit 1; }
 umask 022
-OFFLINE=0; [ "${1:-}" = --offline ] && OFFLINE=1
 say() { echo "[usb-drives] $*"; }
 fail() { echo "HYDRA-USB-DRIVES FAILED ($*)"; exit 1; }
+OFFLINE=0 DEB= DEBSUM=
+while [ $# -gt 0 ]; do
+    case $1 in
+        --offline) OFFLINE=1 ;;
+        --deb) DEB=${2:-}; DEBSUM=${3:-}; shift 2 ;;
+        *) fail "unknown argument $1" ;;
+    esac
+    shift
+done
+if [ -n "$DEB" ]; then
+    [ -f "$DEB" ] || fail "$DEB not found"
+    [[ $DEBSUM =~ ^[0-9a-fA-F]{64}$ ]] || fail "--deb needs the package's SHA-256 (64 hex digits)"
+    [ "$(sha256sum "$DEB" | cut -d' ' -f1)" = "${DEBSUM,,}" ] || fail "$DEB: SHA-256 differs"
+fi
 
 PKGS="udisks2 fuse3 fusefat exfat-fuse ntfs-3g dosfstools exfatprogs"
 MISSING=
@@ -35,6 +54,19 @@ if [ -n "$MISSING" ]; then
     # shellcheck disable=SC2086
     apt-get install -y -qq --no-install-recommends $MISSING || fail "apt-get install$MISSING"
 fi
+# Hydra's fusefat (seek hints), held so an update does not replace it
+if [ -n "$DEB" ]; then
+    NEWV=$(dpkg-deb -f "$DEB" Version)
+    if [ "$(dpkg-query -W -f='${Version}' fusefat 2>/dev/null)" != "$NEWV" ]; then
+        apt-mark unhold fusefat >/dev/null 2>&1
+        dpkg -i "$DEB" >/dev/null || fail "dpkg -i $DEB"
+        say "installed fusefat $NEWV"
+    fi
+fi
+case $(dpkg-query -W -f='${Version}' fusefat 2>/dev/null) in
+    *hydra*) apt-mark hold fusefat >/dev/null || fail "apt-mark hold fusefat" ;;
+    *) fail "fusefat is Ubuntu's build (large files take hours): pass --deb with Hydra's build" ;;
+esac
 [ -x /usr/bin/fusefatfs ] || fail "/usr/bin/fusefatfs missing"
 [ -x /usr/sbin/mount.exfat-fuse ] || fail "/usr/sbin/mount.exfat-fuse missing"
 [ -x /usr/bin/ntfs-3g ] || fail "/usr/bin/ntfs-3g missing"
