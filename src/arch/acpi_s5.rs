@@ -200,11 +200,43 @@ pub fn quiesce_command(header: u8, class: u8, cmd: u16) -> Option<u16> {
     (cmd & PCI_COMMAND_MASTER != 0).then_some(cmd & !PCI_COMMAND_MASTER)
 }
 
-/// How many times [`crate::arch::power`]'s busy wait of `ms` milliseconds may read the I/O
-/// delay port (about a microsecond each) when the clock does not move: the bound on the wait
-/// when the time stamp counter's rate is not known (a restart before it was measured), so
-/// that no reset step can wait for ever with interrupts off.
+/// How many times in a row [`crate::arch::power`]'s busy wait of `ms` milliseconds may read
+/// the I/O delay port (about a microsecond each) while the clock does not move: the bound on
+/// the wait when the time stamp counter's rate is not known (a restart before it was
+/// measured, `pit::now_ns` then stands still), so that no reset step can wait for ever with
+/// interrupts off.
 pub fn spin_bound(ms: u64) -> u64 {
     ms.saturating_mul(2000).max(1)
+}
+
+/// The reset path's busy wait (review 1): the clock ends it; reads of the delay port count
+/// against [`spin_bound`] only while the clock stands still (a running clock starts the count
+/// again), so fast port reads on real hardware cannot cut a wait short.
+pub struct SpinWait {
+    end: u64,
+    last: u64,
+    still: u64,
+    bound: u64,
+}
+
+impl SpinWait {
+    /// A wait of `ms` milliseconds from the clock's time `now_ns`.
+    pub fn new(now_ns: u64, ms: u64) -> Self {
+        SpinWait { end: now_ns.saturating_add(ms.saturating_mul(1_000_000)), last: now_ns, still: 0, bound: spin_bound(ms) }
+    }
+
+    /// With the clock's time now: whether to wait (read the delay port) once more.
+    pub fn more(&mut self, now_ns: u64) -> bool {
+        if now_ns >= self.end {
+            return false;
+        }
+        if now_ns != self.last {
+            self.last = now_ns;
+            self.still = 0;
+            return true;
+        }
+        self.still += 1;
+        self.still <= self.bound
+    }
 }
 // wave16 GP end

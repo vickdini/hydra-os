@@ -621,6 +621,7 @@ pub fn exception_handler(ctx: &mut ExceptionContext, fpu: *mut FpuState) {
         // wave16 GR begin: the trial boot's test hang stops this CPU with interrupts off
         if crate::arch::smp::HANG_ALL.load(Ordering::SeqCst) {
             x86_64::instructions::interrupts::disable();
+            crate::arch::smp::HANG_HALTED.fetch_add(1, Ordering::SeqCst); // wave16 GP: the restart's stop_others
             loop {
                 x86_64::instructions::hlt();
             }

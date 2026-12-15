@@ -217,4 +217,32 @@ fn reset_waits_are_bounded_without_a_clock() {
     assert_eq!(spin_bound(0), 1);
     assert_eq!(spin_bound(u64::MAX), u64::MAX);
 }
+
+#[test]
+fn reset_waits_count_only_while_the_clock_stands_still() {
+    use crate::acpi_s5::SpinWait;
+    // A clock that stands still: exactly spin_bound(ms) more reads, then the end
+    let mut w = SpinWait::new(5, 2);
+    let mut reads = 0u64;
+    while w.more(5) {
+        reads += 1;
+    }
+    assert_eq!(reads, 4000);
+    // A running clock: however many reads it takes (fast port reads, a clock that moves
+    // only now and then), the wait lasts until the clock says 1 ms has passed
+    let mut w = SpinWait::new(0, 1);
+    let mut t = 0u64;
+    let mut reads = 0u64;
+    while w.more(t) {
+        reads += 1;
+        if reads % 1500 == 0 {
+            t += 100_000; // the clock moves every 1,500 reads (more than spin_bound(1))
+        }
+    }
+    assert_eq!(t, 1_000_000);
+    assert!(reads >= 15_000);
+    // No wait at all for 0 ms; no overflow near the end of time
+    assert!(!SpinWait::new(7, 0).more(7));
+    assert!(SpinWait::new(u64::MAX - 1, 10).more(u64::MAX - 2));
+}
 // wave16 GP end

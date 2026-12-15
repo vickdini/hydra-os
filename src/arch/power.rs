@@ -287,14 +287,12 @@ fn spin_ms(ms: u64) {
     if cfg!(not(target_os = "uefi")) {
         return;
     }
-    let end = crate::arch::pit::now_ns() + ms * 1_000_000;
-    let mut left = super::acpi_s5::spin_bound(ms);
-    while crate::arch::pit::now_ns() < end && left > 0 {
+    let mut wait = super::acpi_s5::SpinWait::new(crate::arch::pit::now_ns(), ms);
+    while wait.more(crate::arch::pit::now_ns()) {
         // SAFETY: port 0x80 (POST codes) is the usual I/O delay; reading it has no effect
         unsafe {
             let _ = x86_64::instructions::port::Port::<u8>::new(0x80).read();
         }
-        left -= 1;
     }
 }
 
@@ -307,7 +305,9 @@ fn spin_ms(ms: u64) {
 fn quiesce_dma() -> usize {
     use crate::arch::pci::{pci_read_u16, pci_read_u8, pci_write_u16};
     let mut stopped = 0;
-    for bus in 0..=31u8 {
+    // (review 1: every bus number, not only the 0..=31 the drivers' scans look at: a bridge
+    // may put a controller behind a higher one; an absent bus reads 0xFFFF, 8,192 reads in all)
+    for bus in 0..=255u8 {
         for dev in 0..32u8 {
             if matches!(pci_read_u16(bus, dev, 0, 0), 0xFFFF | 0x0000) {
                 continue;
@@ -398,10 +398,10 @@ fn acpi_power_off() {
     spin_ms(1000);
 }
 
-/// The FADT's reset register, if it has an I/O or memory one.
-fn acpi_reset() {
-    let Some((f, _)) = *ACPI.lock() else { return };
-    let Some((space, addr, value)) = f.reset else { return };
+/// The FADT's reset register, if it has an I/O or memory one (read by the caller: review 1,
+/// the restart takes it before the other CPUs stop, one of which could hold `ACPI`'s lock).
+fn acpi_reset(reset: Option<(u8, u64, u8)>) {
+    let Some((space, addr, value)) = reset else { return };
     unsafe {
         match space {
             1 => x86_64::instructions::port::Port::<u8>::new(addr as u16).write(value),
@@ -422,7 +422,8 @@ fn acpi_reset() {
 pub fn hard_reset() -> ! {
     x86_64::instructions::interrupts::disable();
     crate::arch::trial::before_hard_reset(); // wave16 GR: an armed watchdog stays armed, reloaded long
-    acpi_reset();
+    // (a panic may come with the lock held: then without the reset register)
+    acpi_reset(ACPI.try_lock().and_then(|g| (*g).and_then(|(f, _)| f.reset)));
     unsafe {
         use x86_64::instructions::port::Port;
         Port::<u8>::new(0xCF9).write(0x02);
@@ -498,16 +499,19 @@ pub fn reboot() -> ! {
     crate::kprintln!("[power] Restarting ({:?} first).", steps[0]);
     crate::arch::trial::before_reset(false); // wave16 GR: an orderly restart stops the watchdog (the feeder's own one keeps it armed)
     x86_64::instructions::interrupts::disable();
-    // wave16 GP: no controller goes on writing into memory through the restart
+    // wave16 GP: no controller goes on writing into memory through the restart. The other
+    // CPUs stop first (review 1): the configuration ports have no lock, and a driver's restart
+    // on another CPU could use them in between. From here on output is lock-free only (a
+    // stopped CPU may hold the console's lock).
+    use core::fmt::Write as _;
+    let (halted, others) = crate::arch::smp::stop_others();
     let stopped = quiesce_dma();
-    if stopped > 0 {
-        crate::kprintln!("[power] bus mastering stopped on {} PCI functions", stopped);
-    }
+    let _ = writeln!(crate::console::SerialOnly, "[power] other CPUs stopped: {}/{}; bus mastering stopped on {} PCI functions", halted, others, stopped);
     for step in steps {
         use super::acpi_s5::ResetStep;
         use x86_64::instructions::port::Port;
         match step {
-            ResetStep::AcpiRegister => acpi_reset(), // wave11 GH
+            ResetStep::AcpiRegister => acpi_reset(reset), // wave11 GH
             ResetStep::FullCf9 => unsafe {
                 let mut p: Port<u8> = Port::new(0xCF9);
                 let (arm, go) = super::acpi_s5::cf9_full_reset(p.read());
@@ -532,6 +536,6 @@ pub fn reboot() -> ! {
 
     // wave16 GP: then a triple fault, which cannot hang (the firmware's ResetSystem, used
     // here before, runs the firmware's code with no time limit)
-    crate::kprintln!("[power] the reset ports did not restart the machine: triple fault");
+    let _ = writeln!(crate::console::SerialOnly, "[power] the reset ports did not restart the machine: triple fault");
     triple_fault();
 }

@@ -1092,3 +1092,33 @@ pub fn hang_all() -> ! {
     }
 }
 // wave16 GR end
+
+// wave16 GP begin (review 1)
+/// How many CPUs the [`HANG_ALL`] NMI has stopped (the NMI handler counts itself in).
+pub static HANG_HALTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Before a restart: every other CPU stops for good with interrupts off (the [`HANG_ALL`]
+/// NMI), so this one alone touches the PCI configuration ports (0xCF8/0xCFC, which have no
+/// lock) and the controllers. Waits at most about 100 ms for them; returns how many stopped
+/// and how many were asked. A stopped CPU may hold a lock for ever: after this only
+/// lock-free output (`console::SerialOnly`).
+pub fn stop_others() -> (usize, usize) {
+    let others = online().saturating_sub(1);
+    if others == 0 {
+        return (0, 0);
+    }
+    HANG_ALL.store(true, Ordering::SeqCst);
+    // All CPUs but this one (shorthand 11), delivery mode NMI (100)
+    write_icr(0, (3 << 18) | (4 << 8));
+    for _ in 0..100_000 {
+        if HANG_HALTED.load(Ordering::SeqCst) >= others {
+            break;
+        }
+        // SAFETY: port 0x80 (POST codes) is the usual I/O delay (about a microsecond)
+        unsafe {
+            let _ = x86_64::instructions::port::Port::<u8>::new(0x80).read();
+        }
+    }
+    (HANG_HALTED.load(Ordering::SeqCst), others)
+}
+// wave16 GP end
