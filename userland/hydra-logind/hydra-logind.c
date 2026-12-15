@@ -1388,12 +1388,15 @@ static int add_session(unsigned uid, pid_t leader, const char *service, const ch
      * (and XDG_SEAT) from its caller, the desktop's, took the seat the same way and the
      * desktop's restart then needed a password. So a seat session is a graphical one or one on
      * a virtual terminal (ttyN), even with seat0 named. Background classes ("background",
-     * "background-light") never. */
+     * "background-light") never. Review 1: SDDM's own sessions (PAM services sddm,
+     * sddm-greeter, sddm-autologin; greeter or user class) are the seat's even if no session
+     * type reached PAM (they get "wayland" here today). */
     int graphical = !strcmp(se->type, "wayland") || !strcmp(se->type, "x11") || !strcmp(se->type, "mir");
     const char *vt_tty = !strncmp(tty, "/dev/", 5) ? tty + 5 : tty;
     int on_vt = !strncmp(vt_tty, "tty", 3) && vt_tty[3] >= '1' && vt_tty[3] <= '9';
+    int from_sddm = !strncmp(service, "sddm", 4) && (!strcmp(se->klass, "greeter") || !strcmp(se->klass, "user"));
     se->on_seat = !remote && strncmp(se->klass, "background", 10) != 0 && (!strcmp(seat, "seat0") || !*seat) &&
-                  (graphical || on_vt);
+                  (graphical || on_vt || from_sddm);
     se->vtnr = se->on_seat ? (vtnr ? vtnr : 2) : 0;
     se->timestamp = now_usec();
 

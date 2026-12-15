@@ -808,7 +808,11 @@ fi
     // computer may restart with other users logged in (KDE asks only after its desktop has
     // ended); KDE's portal backend is not restarted after the compositor has ended
     t.file_bytes(s, "/usr/libexec/hydra-power", include_bytes!("../../../userland/hydra-logind/hydra-power"), 0o755)?;
-    t.file(s, "/etc/polkit-1/rules.d/70-hydra-power.rules", include_str!("../../../userland/hydra-logind/70-hydra-power.rules"))?;
+    match HYDRA_POWER_RULE {
+        Some(rule) => t.file(s, "/etc/polkit-1/rules.d/70-hydra-power.rules", rule)?,
+        // (dropped: the copy an earlier boot wrote goes too)
+        None => remove_stale(t, s, "/etc/polkit-1/rules.d", &|n| n == "70-hydra-power.rules")?,
+    }
     t.file_bytes(s, "/usr/libexec/hydra-portal-kde", include_bytes!("../../../userland/hydra-logind/hydra-portal-kde"), 0o755)?;
     t.file(
         s,
@@ -1949,6 +1953,17 @@ fn remove_stale(t: &mut Tree, s: &mut ZfsServer, path: &str, stale: &dyn Fn(&str
     }
     Ok(())
 }
+
+// wave16 GP begin
+/// The polkit rule that lets the local administrator restart or power off while other users
+/// are logged in (`userland/hydra-logind/70-hydra-power.rules`), a relaxation of Ubuntu's
+/// policy awaiting the owner's decision (review 1). To drop it: `None` here (the kernel then
+/// removes the copy from the pool at the next boot), delete the rules file and the line in
+/// tests/host-t28/tests/devices.rs that looks for it; nothing else
+/// uses it (the multiple-sessions action then asks for the password, or logind ends the
+/// session when there is no one to ask, see hydra-logind's after_refusal).
+const HYDRA_POWER_RULE: Option<&str> = Some(include_str!("../../../userland/hydra-logind/70-hydra-power.rules"));
+// wave16 GP end
 
 // wave16 GM begin
 /// One block device node as sysfs and udev show it (a disk or a partition).
