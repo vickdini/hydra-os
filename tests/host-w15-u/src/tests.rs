@@ -189,3 +189,32 @@ fn cf9_full_reset_values() {
     assert_eq!(cf9_full_reset(0x06), (0x0A, 0x0E));
     assert_eq!(cf9_full_reset(0xF1), (0xFB, 0xFF));
 }
+
+// wave16 GP begin
+#[test]
+fn restart_stops_bus_masters_but_not_bridges_or_the_display() {
+    use crate::acpi_s5::{quiesce_command, PCI_COMMAND_MASTER};
+    // an xHCI controller (0x0C), AHCI (0x01), a network adapter (0x02): mastering off, the rest kept
+    assert_eq!(quiesce_command(0x00, 0x0C, 0x0406), Some(0x0402));
+    assert_eq!(quiesce_command(0x80, 0x01, 0x0007), Some(0x0003));
+    assert_eq!(quiesce_command(0x00, 0x02, 0x0006), Some(0x0002));
+    // already off: nothing to write
+    assert_eq!(quiesce_command(0x00, 0x02, 0x0002), None);
+    // bridges (class 6, or a bridge header) and the display stay
+    assert_eq!(quiesce_command(0x00, 0x06, 0x0007), None);
+    assert_eq!(quiesce_command(0x01, 0x0C, 0x0007), None);
+    assert_eq!(quiesce_command(0x81, 0x06, 0x0007), None);
+    assert_eq!(quiesce_command(0x00, 0x03, 0x0007), None);
+    // no device (all ones)
+    assert_eq!(quiesce_command(0x7F, 0xFF, 0xFFFF), None);
+    assert_eq!(PCI_COMMAND_MASTER, 4);
+}
+
+#[test]
+fn reset_waits_are_bounded_without_a_clock() {
+    use crate::acpi_s5::spin_bound;
+    assert_eq!(spin_bound(500), 1_000_000);
+    assert_eq!(spin_bound(0), 1);
+    assert_eq!(spin_bound(u64::MAX), u64::MAX);
+}
+// wave16 GP end

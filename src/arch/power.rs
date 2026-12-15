@@ -277,16 +277,91 @@ fn in_vm() -> bool {
 }
 
 /// Busy-waits about `ms` milliseconds.
+///
+/// wave16 GP: bounded also without a clock: with interrupts off the time comes only from
+/// the time stamp counter, and before its rate is measured the clock stands still; then
+/// reads of the I/O delay port (about a microsecond each, `acpi_s5::spin_bound`) end the
+/// wait, so a reset step never waits for ever.
 fn spin_ms(ms: u64) {
     // wave15 GU: host builds (unit tests): the clock does not run there
     if cfg!(not(target_os = "uefi")) {
         return;
     }
     let end = crate::arch::pit::now_ns() + ms * 1_000_000;
-    while crate::arch::pit::now_ns() < end {
-        core::hint::spin_loop();
+    let mut left = super::acpi_s5::spin_bound(ms);
+    while crate::arch::pit::now_ns() < end && left > 0 {
+        // SAFETY: port 0x80 (POST codes) is the usual I/O delay; reading it has no effect
+        unsafe {
+            let _ = x86_64::instructions::port::Port::<u8>::new(0x80).read();
+        }
+        left -= 1;
     }
 }
+
+// wave16 GP begin
+/// Before a restart: every PCI function but bridges and the display stops bus mastering
+/// (`acpi_s5::quiesce_command`), so no controller a ring-3 driver left running (xHCI, AHCI,
+/// the network adapter) writes into memory while the firmware starts again. Returns how
+/// many were stopped.
+#[cfg(target_os = "uefi")]
+fn quiesce_dma() -> usize {
+    use crate::arch::pci::{pci_read_u16, pci_read_u8, pci_write_u16};
+    let mut stopped = 0;
+    for bus in 0..=31u8 {
+        for dev in 0..32u8 {
+            if matches!(pci_read_u16(bus, dev, 0, 0), 0xFFFF | 0x0000) {
+                continue;
+            }
+            let functions = if pci_read_u8(bus, dev, 0, 0x0E) & 0x80 != 0 { 8 } else { 1 };
+            for func in 0..functions {
+                if matches!(pci_read_u16(bus, dev, func, 0), 0xFFFF | 0x0000) {
+                    continue;
+                }
+                let (header, class, cmd) = (pci_read_u8(bus, dev, func, 0x0E), pci_read_u8(bus, dev, func, 0x0B), pci_read_u16(bus, dev, func, 0x04));
+                if let Some(v) = super::acpi_s5::quiesce_command(header, class, cmd) {
+                    pci_write_u16(bus, dev, func, 0x04, v);
+                    stopped += 1;
+                }
+            }
+        }
+    }
+    stopped
+}
+
+/// Host builds (unit tests): no PCI bus.
+#[cfg(not(target_os = "uefi"))]
+fn quiesce_dma() -> usize {
+    0
+}
+
+/// The last way to restart, after the chipset's and the firmware's: a triple fault (an
+/// empty interrupt table, then an exception), which every x86 machine answers with a reset.
+/// Unlike the firmware's ResetSystem, which runs the firmware's own code and could hang, it
+/// cannot leave the machine stopped (a hang there needed the power button; the NUC's
+/// watchdog is locked off by its firmware).
+#[cfg(target_os = "uefi")]
+fn triple_fault() -> ! {
+    use x86_64::instructions::tables::lidt;
+    use x86_64::structures::DescriptorTablePointer;
+    use x86_64::VirtAddr;
+    let empty = DescriptorTablePointer { limit: 0, base: VirtAddr::new(0) };
+    // SAFETY: interrupts are off; the next exception finds no handler, which faults again
+    // twice: the processor shuts down and the chipset resets the machine
+    unsafe {
+        lidt(&empty);
+        core::arch::asm!("int3", options(nomem, nostack));
+    }
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+/// Host builds (unit tests): stops the test here.
+#[cfg(not(target_os = "uefi"))]
+fn triple_fault() -> ! {
+    panic!("triple fault");
+}
+// wave16 GP end
 
 /// ACPI soft-off (S5) through the FADT's PM1 control registers, switching the firmware to
 /// ACPI mode first if it is not. Returns if the machine is still on.
@@ -357,8 +432,7 @@ pub fn hard_reset() -> ! {
         Port::<u8>::new(0x64).write(0xFE);
         spin_ms(500);
     }
-    crate::memory::paging::load_kernel_tables_for_good();
-    uefi::runtime::reset(ResetType::WARM, Status::SUCCESS, None);
+    triple_fault(); // wave16 GP (was the firmware's ResetSystem, which has no time limit)
 }
 // wave11 GH end
 
@@ -424,6 +498,11 @@ pub fn reboot() -> ! {
     crate::kprintln!("[power] Restarting ({:?} first).", steps[0]);
     crate::arch::trial::before_reset(false); // wave16 GR: an orderly restart stops the watchdog (the feeder's own one keeps it armed)
     x86_64::instructions::interrupts::disable();
+    // wave16 GP: no controller goes on writing into memory through the restart
+    let stopped = quiesce_dma();
+    if stopped > 0 {
+        crate::kprintln!("[power] bus mastering stopped on {} PCI functions", stopped);
+    }
     for step in steps {
         use super::acpi_s5::ResetStep;
         use x86_64::instructions::port::Port;
@@ -451,7 +530,8 @@ pub fn reboot() -> ! {
     }
     // wave15 GU end
 
-    // 3. Fallback to UEFI cold reset (see power_off)
-    crate::memory::paging::load_kernel_tables_for_good();
-    uefi::runtime::reset(ResetType::COLD, Status::SUCCESS, None);
+    // wave16 GP: then a triple fault, which cannot hang (the firmware's ResetSystem, used
+    // here before, runs the firmware's code with no time limit)
+    crate::kprintln!("[power] the reset ports did not restart the machine: triple fault");
+    triple_fault();
 }

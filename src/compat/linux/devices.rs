@@ -803,6 +803,19 @@ fi
     // ---- The login manager and the script that starts a graphical session ----
     t.file(s, "/usr/share/dbus-1/system.d/org.freedesktop.login1.conf", include_str!("../../../userland/hydra-logind/org.freedesktop.login1.conf"))?;
     t.file_bytes(s, "/usr/libexec/hydra-session", include_bytes!("../../../userland/hydra-logind/hydra-session"), 0o755)?;
+    // wave16 GP begin: reboot/poweroff/halt/shutdown/systemctl's power verbs through
+    // hydra-logind (hydra-session points the commands here); the administrator at the
+    // computer may restart with other users logged in (KDE asks only after its desktop has
+    // ended); KDE's portal backend is not restarted after the compositor has ended
+    t.file_bytes(s, "/usr/libexec/hydra-power", include_bytes!("../../../userland/hydra-logind/hydra-power"), 0o755)?;
+    t.file(s, "/etc/polkit-1/rules.d/70-hydra-power.rules", include_str!("../../../userland/hydra-logind/70-hydra-power.rules"))?;
+    t.file_bytes(s, "/usr/libexec/hydra-portal-kde", include_bytes!("../../../userland/hydra-logind/hydra-portal-kde"), 0o755)?;
+    t.file(
+        s,
+        "/usr/local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.kde.service",
+        include_str!("../../../userland/hydra-logind/org.freedesktop.impl.portal.desktop.kde.service"),
+    )?;
+    // wave16 GP end
     if let Some(logind) = boot_binary(s, "/bin/hydra-logind.elf") {
         t.file_bytes(s, "/usr/libexec/hydra-logind", &logind, 0o755)?;
     }
@@ -856,30 +869,13 @@ fi
     )?;
 
     // Reboot / poweroff helpers for environments without systemd
-    t.file_bytes(
-        s,
-        "/usr/local/bin/reboot",
-        b"#!/bin/sh\nexec /sbin/reboot -f \"$@\"\n",
-        0o755,
-    )?;
-    t.file_bytes(
-        s,
-        "/usr/local/bin/poweroff",
-        b"#!/bin/sh\nexec /sbin/poweroff -f \"$@\"\n",
-        0o755,
-    )?;
-    t.file_bytes(
-        s,
-        "/usr/local/bin/shutdown",
-        b"#!/bin/sh\nexec /sbin/poweroff -f \"$@\"\n",
-        0o755,
-    )?;
-    t.file_bytes(
-        s,
-        "/usr/local/bin/restart",
-        b"#!/bin/sh\nexec /sbin/reboot -f \"$@\"\n",
-        0o755,
-    )?;
+    // wave16 GP: a clean restart or power-off through hydra-logind (hydra-power), no longer
+    // the reboot system call at once (-f); `restart` is `reboot`. systemctl's power verbs go
+    // there too (this directory comes before /usr/bin in PATH, also in sudo's)
+    for (name, as_name) in [("reboot", "reboot"), ("poweroff", "poweroff"), ("shutdown", "shutdown"), ("restart", "reboot"), ("systemctl", "systemctl")] {
+        let script = alloc::format!("#!/bin/sh\nHYDRA_POWER_AS={} exec /usr/libexec/hydra-power \"$@\"\n", as_name);
+        t.file_bytes(s, &alloc::format!("/usr/local/bin/{}", name), script.as_bytes(), 0o755)?;
+    }
 
     // Firefox (Mozilla's APT repo, /usr/lib/firefox): native Wayland and its own sandbox need
     // no wrapper. Policies turn off what a fresh profile shows first (an onboarding dialog

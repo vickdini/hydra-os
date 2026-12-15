@@ -35,6 +35,28 @@ if [ "$(id -u)" = 0 ]; then
     fi
 fi
 
+# wave16 GP: reboot, poweroff, halt and shutdown are systemctl, which does nothing without
+# systemd ("System has not been booted with systemd"): they go to hydra-power instead, which
+# asks hydra-logind as the desktop does (the package's links are moved aside with dpkg-divert,
+# so upgrades keep this; the kernel's /usr/local/bin/reboot and friends go there too). Without
+# hydra-power (an older system) the links go back.
+if [ "$(id -u)" = 0 ]; then
+    for n in reboot poweroff halt shutdown; do
+        f=/usr/sbin/$n
+        if [ -x /usr/libexec/hydra-power ]; then
+            if [ "$(readlink "$f")" != /usr/libexec/hydra-power ]; then
+                if ! [ -e "$f.hydra-real" ] && ! [ -L "$f.hydra-real" ]; then
+                    dpkg-divert --quiet --local --rename --divert "$f.hydra-real" --add "$f"
+                fi
+                ln -sfn /usr/libexec/hydra-power "$f"
+            fi
+        elif [ "$(readlink "$f")" = /usr/libexec/hydra-power ]; then
+            rm -f "$f"
+            dpkg-divert --quiet --local --rename --remove "$f"
+        fi
+    done
+fi
+
 # ---- Group G (installer): the first start of a newly installed computer applies the
 # settings given in the installer (account, computer name, time zone, keyboard, language)
 # before the login screen shows; and the computer name is set at every start ----

@@ -124,7 +124,15 @@ fn a_bare_root_gets_the_device_tree() {
     assert!(!exists("/usr/libexec/hydra-logind"), "no binary on the boot volume");
     assert!(text("/etc/resolv.conf").contains("nameserver 10.0.2.3\n"));
     assert!(text("/etc/hosts").contains("127.0.1.1\thydra\n"));
-    assert_eq!(text("/usr/local/bin/reboot"), "#!/bin/sh\nexec /sbin/reboot -f \"$@\"\n");
+    // wave16 GP: the power commands go through hydra-power (hydra-logind), not reboot -f
+    assert_eq!(text("/usr/local/bin/reboot"), "#!/bin/sh\nHYDRA_POWER_AS=reboot exec /usr/libexec/hydra-power \"$@\"\n");
+    assert_eq!(text("/usr/local/bin/restart"), "#!/bin/sh\nHYDRA_POWER_AS=reboot exec /usr/libexec/hydra-power \"$@\"\n");
+    assert!(text("/usr/local/bin/systemctl").contains("HYDRA_POWER_AS=systemctl exec /usr/libexec/hydra-power"));
+    assert_eq!(fs_node(&path("/usr/libexec/hydra-power")).unwrap().mode & 0o777, 0o755);
+    assert!(text("/usr/libexec/hydra-power").starts_with("#!/bin/bash\n"));
+    assert!(text("/etc/polkit-1/rules.d/70-hydra-power.rules").contains("reboot-multiple-sessions"));
+    assert_eq!(fs_node(&path("/usr/libexec/hydra-portal-kde")).unwrap().mode & 0o777, 0o755);
+    assert!(text("/usr/local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.kde.service").contains("Exec=/usr/libexec/hydra-portal-kde\n"));
     assert!(exists("/usr/bin/hydra-net-check") && exists("/usr/bin/hydra-power-check"));
     assert!(exists("/usr/libexec/hydra-firstboot"));
     assert_eq!(fs_node(&path("/dev/shm")).unwrap().mode & 0o7777, 0o1777);

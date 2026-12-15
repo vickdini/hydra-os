@@ -177,3 +177,34 @@ pub fn cf9_full_reset(cur: u8) -> (u8, u8) {
     (base | 0x0A, base | 0x0E)
 }
 // wave15 GU end
+
+// wave16 GP begin
+/// The PCI command register's Bus Master Enable bit.
+pub const PCI_COMMAND_MASTER: u16 = 1 << 2;
+
+/// Before a restart: the new value of a PCI function's command register `cmd` so that it
+/// stops reading and writing memory on its own (bus mastering off), or `None` to leave it.
+/// `header` is its header type (bit 7, multi-function, ignored), `class` its base class.
+///
+/// The ring-3 drivers have no shutdown step of their own (Linux's drivers halt their
+/// controllers at a restart). A controller left running keeps writing its rings and buffers
+/// into memory while the firmware starts again, and with a reset that does not reach it (the
+/// keyboard controller's line, a warm reset) into memory the firmware or the next kernel
+/// already uses. Bridges stay as they are (the path to everything behind them, the
+/// firmware's too), and so does the display (it only reads the picture: the shutdown screen
+/// stays until the reset).
+pub fn quiesce_command(header: u8, class: u8, cmd: u16) -> Option<u16> {
+    if header & 0x7F != 0 || class == 0x06 || class == 0x03 || cmd == 0xFFFF {
+        return None;
+    }
+    (cmd & PCI_COMMAND_MASTER != 0).then_some(cmd & !PCI_COMMAND_MASTER)
+}
+
+/// How many times [`crate::arch::power`]'s busy wait of `ms` milliseconds may read the I/O
+/// delay port (about a microsecond each) when the clock does not move: the bound on the wait
+/// when the time stamp counter's rate is not known (a restart before it was measured), so
+/// that no reset step can wait for ever with interrupts off.
+pub fn spin_bound(ms: u64) -> u64 {
+    ms.saturating_mul(2000).max(1)
+}
+// wave16 GP end

@@ -1,0 +1,16 @@
+#!/bin/sh
+# hydra-portal-kde (wave 16, group 16-P): starts KDE's desktop portal backend
+# (xdg-desktop-portal-kde) for D-Bus activation, only while this user's compositor runs.
+#
+# The backend is a Wayland client that aborts (SIGABRT, a core dump) when it cannot reach the
+# compositor. After KWin has ended at a logout, programs that still ask the portal made the
+# session bus start it again and again (the NUC, 2026-12-15: three aborts in 10 s). Elsewhere
+# systemd's user manager stops the portal with the session. hydra-session's activation file
+# (/usr/local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.kde.service, ahead of
+# the package's) runs this instead.
+real=/usr/lib/x86_64-linux-gnu/libexec/xdg-desktop-portal-kde
+if ! pgrep -u "$(id -u)" -x kwin_wayland >/dev/null 2>&1; then
+    echo "hydra-portal-kde: no compositor runs (the desktop has ended): the portal backend does not start" >&2
+    exit 1
+fi
+exec "$real" "$@"
