@@ -209,6 +209,15 @@ pub fn spin_bound(ms: u64) -> u64 {
     ms.saturating_mul(2000).max(1)
 }
 
+/// Whether a CPU taking an NMI while `smp::HANG_ALL` is set (`hang_all`) stops for good
+/// (review 2): every CPU but the one restarting the machine (`restart_cpu`; none for the
+/// trial's test hang, `usize::MAX`). The restarting CPU goes on after an NMI of its own (a
+/// bus error during the PCI sweep, the chipset's watchdog, QEMU's `nmi`), so that it still
+/// resets the machine: a machine without a watchdog would otherwise stay stopped.
+pub fn nmi_stops_cpu(hang_all: bool, restart_cpu: usize, me: usize) -> bool {
+    hang_all && me != restart_cpu
+}
+
 /// The reset path's busy wait (review 1): the clock ends it; reads of the delay port count
 /// against [`spin_bound`] only while the clock stands still (a running clock starts the count
 /// again), so fast port reads on real hardware cannot cut a wait short.

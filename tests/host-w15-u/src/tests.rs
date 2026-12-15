@@ -219,6 +219,20 @@ fn reset_waits_are_bounded_without_a_clock() {
 }
 
 #[test]
+fn an_nmi_stops_every_cpu_but_the_restarting_one() {
+    use crate::acpi_s5::nmi_stops_cpu;
+    // The restart (CPU 2 restarting): the others stop, CPU 2 goes on to reset the machine
+    assert!(nmi_stops_cpu(true, 2, 0));
+    assert!(nmi_stops_cpu(true, 2, 3));
+    assert!(!nmi_stops_cpu(true, 2, 2));
+    // The trial's test hang (no restarting CPU): every CPU stops
+    assert!(nmi_stops_cpu(true, usize::MAX, 0));
+    // No HANG_ALL: an NMI stops nobody (the task dump)
+    assert!(!nmi_stops_cpu(false, 2, 0));
+    assert!(!nmi_stops_cpu(false, usize::MAX, 1));
+}
+
+#[test]
 fn reset_waits_count_only_while_the_clock_stands_still() {
     use crate::acpi_s5::SpinWait;
     // A clock that stands still: exactly spin_bound(ms) more reads, then the end

@@ -287,8 +287,11 @@ fn spin_ms(ms: u64) {
     if cfg!(not(target_os = "uefi")) {
         return;
     }
-    let mut wait = super::acpi_s5::SpinWait::new(crate::arch::pit::now_ns(), ms);
-    while wait.more(crate::arch::pit::now_ns()) {
+    // (review 2: the bounded clock read; after stop_others a CPU stopped while moving the
+    // clock on would make now_ns wait for ever; no answer counts as a clock standing still)
+    let now = || crate::arch::pit::now_ns_bounded().unwrap_or(0);
+    let mut wait = super::acpi_s5::SpinWait::new(now(), ms);
+    while wait.more(now()) {
         // SAFETY: port 0x80 (POST codes) is the usual I/O delay; reading it has no effect
         unsafe {
             let _ = x86_64::instructions::port::Port::<u8>::new(0x80).read();

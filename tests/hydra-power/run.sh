@@ -42,12 +42,14 @@ rc=$(DBUS_RC=1 DBUS_OUT="Error org.freedesktop.DBus.Error.NoReply: Did not recei
 check noreply-fallback 'grep -q "^systemctl -f" "$T/calls"'
 # 2. Root waits 25 s at most; a user 130 s (the password dialog)
 rc=$(hp reboot)
-check root-short-wait '[ "$rc" = 0 ] && grep -q "reply-timeout=25000 .*Manager.Reboot boolean:true" "$T/calls" && ! grep -q "^systemctl" "$T/calls"'
+check root-short-wait '[ "$rc" = 0 ] && grep -q "reply-timeout=25000 .*Manager.Reboot boolean:false" "$T/calls" && ! grep -q "^systemctl" "$T/calls"'
 rc=$(FAKE_UID=1000 hp poweroff)
-check user-long-wait '[ "$rc" = 0 ] && grep -q "reply-timeout=130000 .*Manager.PowerOff" "$T/calls"'
-# 3. Refusals are not forced, for root neither
+check user-long-wait '[ "$rc" = 0 ] && grep -q "reply-timeout=130000 .*Manager.PowerOff boolean:true" "$T/calls"'
+# 3. Refusals are not forced, for root neither; "try sudo" only for others
 rc=$(DBUS_RC=1 DBUS_OUT="Error org.freedesktop.DBus.Error.AccessDenied: Permission denied" hp reboot)
-check denied-not-forced '[ "$rc" = 1 ] && ! grep -q "^systemctl" "$T/calls" && grep -q "try sudo" "$T/out"'
+check denied-not-forced '[ "$rc" = 1 ] && ! grep -q "^systemctl" "$T/calls" && ! grep -q "try sudo" "$T/out"'
+rc=$(FAKE_UID=1000 DBUS_RC=1 DBUS_OUT="Error org.freedesktop.DBus.Error.AccessDenied: Permission denied" hp reboot)
+check denied-user-hint '[ "$rc" = 1 ] && ! grep -q "^systemctl" "$T/calls" && grep -q "try sudo" "$T/out"'
 rc=$(DBUS_RC=1 DBUS_OUT="Error org.freedesktop.DBus.Error.InteractiveAuthorizationRequired: Interactive authentication required." hp reboot)
 check interactive-not-forced '[ "$rc" = 1 ] && ! grep -q "^systemctl" "$T/calls"'
 # 4. A user without logind: told, not forced

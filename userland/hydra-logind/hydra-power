@@ -155,10 +155,12 @@ halt) method=Halt ;;
 esac
 # (root: polkit says yes at once, so a short wait; others may be typing a password into
 # the desktop's authentication dialog, which logind waits up to 120 s for)
+# Root asks without interaction (review 2): polkit answers at once, so logind's own wait is
+# as short as this one's and no late "yes" from logind meets the -f below
 uid=$(id -u)
-if [ "$uid" = 0 ]; then wait_ms=25000; else wait_ms=130000; fi
+if [ "$uid" = 0 ]; then wait_ms=25000 interactive=false; else wait_ms=130000 interactive=true; fi
 out=$(dbus-send --system --print-reply --reply-timeout=$wait_ms --dest=org.freedesktop.login1 /org/freedesktop/login1 \
-    "org.freedesktop.login1.Manager.$method" boolean:true 2>&1)
+    "org.freedesktop.login1.Manager.$method" boolean:$interactive 2>&1)
 rc=$?
 if [ $rc = 0 ]; then
     exit 0
@@ -166,7 +168,7 @@ fi
 case $out in
 *AccessDenied* | *"Not authorized"* | *NotAuthorized* | *InteractiveAuthorizationRequired*)
     echo "$name: ${out#Error }" >&2
-    echo "$name: not allowed for this user: try sudo $name" >&2
+    [ "$uid" = 0 ] || echo "$name: not allowed for this user: try sudo $name" >&2
     exit 1
     ;;
 esac

@@ -619,7 +619,12 @@ pub fn exception_handler(ctx: &mut ExceptionContext, fpu: *mut FpuState) {
     }
     if ctx.vector == 2 {
         // wave16 GR begin: the trial boot's test hang stops this CPU with interrupts off
-        if crate::arch::smp::HANG_ALL.load(Ordering::SeqCst) {
+        let hang_all = crate::arch::smp::HANG_ALL.load(Ordering::SeqCst);
+        // wave16 GP (review 2): the CPU restarting the machine goes on (its restart is the way out)
+        if hang_all && !crate::arch::acpi_s5::nmi_stops_cpu(true, crate::arch::smp::RESTART_CPU.load(Ordering::SeqCst), crate::arch::percpu::cpu()) {
+            return;
+        }
+        if hang_all {
             x86_64::instructions::interrupts::disable();
             crate::arch::smp::HANG_HALTED.fetch_add(1, Ordering::SeqCst); // wave16 GP: the restart's stop_others
             loop {
