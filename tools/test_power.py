@@ -1,12 +1,21 @@
 """Shut down and restart, end to end, under QEMU.
 
-Usage: python tools/test_power.py [--disk scratch/suite.qcow2] [--smp 4] [cases...]
+Usage: python tools/test_power.py [--disk scratch/suite.qcow2] [--pool POOL] [--smp 4] [cases...]
+Also under Linux with KVM (e.g. in WSL's QEMU root: --pool /root/pool/hydrapool.qcow2 --disk
+/root/pool/NAME.qcow2, HYDRA_ISO for another boot ISO): qemu-img then comes from PATH.
 
 Cases (all by default):
   kde-poweroff  SDDM login, tests/linux/sessionbus_test.c from the console as the desktop
                 user, then plasma-shutdown's logoutAndShutdown (what the Shut Down button of
                 KDE's logout dialog calls): logind must power the machine off
   kde-reboot    the same with logoutAndReboot
+  kde-reboot-other   kde-reboot while root has a second login session (su -l in the
+                background): logind needs the "-multiple-sessions" reboot action, which
+                70-hydra-power.rules grants the local administrator (wave 16 16-P: polkit
+                refused it silently and plasma-shutdown waited forever on a black screen)
+  cmd-reboot, cmd-poweroff   `sudo /sbin/reboot` and `sudo systemctl poweroff` without -f in
+                the desktop session: hydra-power asks logind (before 16-P systemctl said
+                "System has not been booted with systemd" and nothing happened)
   shell-poweroff, shell-reboot   the Hydra shell's `shutdown` and `reboot`
 
 A case passes when the pool is committed, the kernel announces the power-off or restart
@@ -22,7 +31,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-QEMU_IMG = r"C:\Program Files\qemu\qemu-img.exe"
+QEMU_IMG = r"C:\Program Files\qemu\qemu-img.exe" if os.name == "nt" else "qemu-img"
 POOL = os.path.join(ROOT, "dist", "x86_64", "hydrapool.qcow2")
 
 # SDDM login (the greeter needs ~100 s; a key first shows its form), then the console
@@ -35,20 +44,42 @@ def kde(member):
     return LOGIN + ["cp /bin/sessionbus.elf /ubuntu/tmp/sessionbus.elf", "~2", run, "~30", "!sendkey ctrl-alt-f2"]
 
 
+def kde_other(member):
+    # root's own login session (pam_systemd of su; without a tty it would be "background-light",
+    # which does not count), alive while the desktop asks to restart
+    other = "linux chroot /ubuntu /usr/bin/bash -c 'echo hydra | sudo -S -b env XDG_SESSION_CLASS=user su -l root -c \"sleep 900\"; sleep 3; loginctl list-sessions'"
+    k = kde(member)
+    return k[:len(LOGIN)] + [other, "~5"] + k[len(LOGIN):]
+
+
+def cmd(line):
+    return LOGIN + [f"linux chroot /ubuntu /usr/bin/bash -c 'echo hydra | sudo -S {line}'", "~60"]
+
+
+KDE = ["--no-cancel", "--login", "", "--wait", "240"]
+
+
 CASES = {
-    "kde-poweroff": (["--no-cancel", "--login", "", "--wait", "240"], kde("logoutAndShutdown"), "[power] Powering off."),
-    "kde-reboot": (["--no-cancel", "--login", "", "--wait", "240"], kde("logoutAndReboot"), "[power] Restarting."),
+    "kde-poweroff": (KDE, kde("logoutAndShutdown"), "[power] Powering off."),
+    # (the kernel names the first reset method: "[power] Restarting (FullCf9 first).")
+    "kde-reboot": (KDE, kde("logoutAndReboot"), "[power] Restarting ("),
+    "kde-reboot-other": (KDE, kde_other("logoutAndReboot"), "[power] Restarting ("),
+    "cmd-reboot": (KDE, cmd("/sbin/reboot"), "[power] Restarting ("),
+    "cmd-poweroff": (KDE, cmd("systemctl poweroff"), "[power] Powering off."),
     "shell-poweroff": (["--wait", "60"], ["shutdown"], "[power] Powering off."),
-    "shell-reboot": (["--wait", "60"], ["reboot"], "[power] Restarting."),
+    "shell-reboot": (["--wait", "60"], ["reboot"], "[power] Restarting ("),
 }
 
 
-def run_case(name, disk, smp):
+def run_case(name, disk, smp, extra=()):
     opts, cmds, announce = CASES[name]
-    log = os.path.join(ROOT, "scratch", f"power_{name}.log")
+    log = os.path.join(os.environ.get("POWER_OUT") or os.path.join(ROOT, "scratch"), f"power_{name}.log")  # POWER_OUT: e.g. off a 9p mount
     out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "hydra_run.py"), "--smp", str(smp), "--disk", disk,
-                          "--log", log, "--until", "KERNEL PANIC|CPU EXCEPTION", *opts, *cmds],
+                          "--log", log, "--until", "KERNEL PANIC|CPU EXCEPTION", *extra, *opts, *cmds],
                          capture_output=True, text=True, errors="replace").stdout
+    if not os.path.exists(log):
+        print(f"FAIL {name}: hydra_run wrote no log; its output:\n{out}")
+        return False
     with open(log, "rb") as f:
         serial = f.read().decode("utf-8", errors="replace")
     checks = [("pool committed", "[power] Committing the pool..." in serial),
@@ -56,22 +87,29 @@ def run_case(name, disk, smp):
               ("QEMU exited on its own", "QEMU exited on its own with status 0" in out)]
     if name.startswith("kde"):
         checks.insert(0, ("session bus test", "SESSIONBUS TEST PASSED" in serial))
+    if name.startswith(("kde", "cmd")):
+        # logind's own line (the desktop's or sudo's request went through logind and polkit)
+        checks.insert(0, ("logind authorized", "power: authorized" in serial))
     ok = all(c for _, c in checks)
     print(f"{'PASS' if ok else 'FAIL'} {name}: " + ", ".join(f"{w} {'yes' if c else 'NO'}" for w, c in checks) + f"  (log {log})")
     return ok
 
 
 def main():
+    global POOL
     ap = argparse.ArgumentParser()
+    ap.add_argument("--pool", default=POOL, help="the pool the overlay is made on (never booted itself)")
     ap.add_argument("--disk", default=os.path.join(ROOT, "scratch", "suite.qcow2"))
     ap.add_argument("--smp", type=int, default=4)
+    ap.add_argument("--shared-host", action="store_true", help="hydra_run's: other VMs on other overlays may run (vmslot)")
     ap.add_argument("cases", nargs="*", default=list(CASES))
     a = ap.parse_args()
+    POOL = a.pool
     if os.path.abspath(a.disk) == os.path.abspath(POOL):
         sys.exit("test_power: use an overlay of the pool, not the pool itself")
     if not os.path.exists(a.disk):
         subprocess.run([QEMU_IMG, "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", POOL, a.disk], check=True)
-    failed = [c for c in a.cases if not run_case(c, a.disk, a.smp)]
+    failed = [c for c in a.cases if not run_case(c, a.disk, a.smp, ["--shared-host"] if a.shared_host else [])]
     print(f"{len(a.cases) - len(failed)}/{len(a.cases)} power cases passed")
     sys.exit(1 if failed else 0)
 

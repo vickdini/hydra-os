@@ -1383,10 +1383,17 @@ static int add_session(unsigned uid, pid_t leader, const char *service, const ch
     se->remote = remote;
     /* wave16 GP: without a seat named, only a session on a virtual terminal or a graphical one
      * is the seat's (as pam_systemd assigns seat0 only for those): `su -l` in a terminal (a
-     * pseudo-terminal, no seat) took the seat over and made the desktop's session inactive */
+     * pseudo-terminal, no seat) took the seat over and made the desktop's session inactive.
+     * A VT number alone is not enough either: `su -l` without any terminal inherits XDG_VTNR
+     * (and XDG_SEAT) from its caller, the desktop's, took the seat the same way and the
+     * desktop's restart then needed a password. So a seat session is a graphical one or one on
+     * a virtual terminal (ttyN), even with seat0 named. Background classes ("background",
+     * "background-light") never. */
     int graphical = !strcmp(se->type, "wayland") || !strcmp(se->type, "x11") || !strcmp(se->type, "mir");
-    se->on_seat = !remote && strcmp(se->klass, "background") != 0 &&
-                  (!strcmp(seat, "seat0") || (!*seat && strncmp(tty, "pts/", 4) != 0 && (vtnr > 0 || graphical)));
+    const char *vt_tty = !strncmp(tty, "/dev/", 5) ? tty + 5 : tty;
+    int on_vt = !strncmp(vt_tty, "tty", 3) && vt_tty[3] >= '1' && vt_tty[3] <= '9';
+    se->on_seat = !remote && strncmp(se->klass, "background", 10) != 0 && (!strcmp(seat, "seat0") || !*seat) &&
+                  (graphical || on_vt);
     se->vtnr = se->on_seat ? (vtnr ? vtnr : 2) : 0;
     se->timestamp = now_usec();
 
@@ -1404,7 +1411,8 @@ static int add_session(unsigned uid, pid_t leader, const char *service, const ch
         dbus_message_append_args(sig, DBUS_TYPE_UINT32, &u, DBUS_TYPE_OBJECT_PATH, &up, DBUS_TYPE_INVALID);
         emit(sig);
     }
-    logmsg("session %s for %s (uid %u, %s, %s, vt %u)", se->id, se->user, uid, se->klass, se->type, se->vtnr);
+    logmsg("session %s for %s (uid %u, %s, %s, vt %u, asked seat '%s' vt %u tty '%s'%s)", se->id, se->user, uid, se->klass, se->type, se->vtnr,
+           seat, vtnr, tty, se->on_seat ? ", on the seat" : "");
     place_in_scope(s, leader);
     attach_access(se, leader);
     save_state();
