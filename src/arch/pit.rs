@@ -236,7 +236,11 @@ static FIRST_TICK: AtomicU64 = AtomicU64::new(0);
 /// backwards). Ticks are derived from it ([`ticks`]), so timeouts in ticks and this clock
 /// agree; the vDSO computes it the same way in user mode.
 pub fn now_ns() -> u64 {
-    let (base, frac, base_tsc, mult) = clock_state();
+    ns_at(clock_state())
+}
+
+/// The clock's time from its state ([`clock_state`]).
+fn ns_at((base, frac, base_tsc, mult): (u64, u64, u64, u64)) -> u64 {
     if mult == 0 {
         return base;
     }
@@ -244,6 +248,27 @@ pub fn now_ns() -> u64 {
     let total = tsc.saturating_sub(base_tsc) as u128 * mult as u128 + frac as u128;
     base + (total >> 32) as u64
 }
+
+// wave16 GP begin (review 2)
+/// [`now_ns`] for the restart after the other CPUs stopped (`smp::stop_others`): a CPU
+/// stopped in the middle of moving the clock on leaves its sequence odd for ever, and
+/// [`clock_state`] would wait for it without end. None after 1,000 tries (the caller then
+/// treats the clock as standing still).
+pub fn now_ns_bounded() -> Option<u64> {
+    for _ in 0..1000 {
+        let s = CLOCK_SEQ.load(Ordering::Acquire);
+        if s & 1 != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let v = (BASE_NS.load(Ordering::Relaxed), BASE_FRAC.load(Ordering::Relaxed), BASE_TSC.load(Ordering::Relaxed), MULT.load(Ordering::Relaxed));
+        if CLOCK_SEQ.load(Ordering::Acquire) == s {
+            return Some(ns_at(v));
+        }
+    }
+    None
+}
+// wave16 GP end
 
 // wave15 GD begin
 /// The time stamp counter's rate in kHz, as measured for the clock (0 until measured):

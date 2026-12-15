@@ -706,6 +706,23 @@ static unsigned long long monotonic_usec(void) {
     return (unsigned long long)ts.tv_sec * 1000000ull + ts.tv_nsec / 1000;
 }
 
+/* wave16 GP: removes the plain files in state directory `dir` (nothing below it). */
+static void clear_state_dir(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d)
+        return;
+    struct dirent *e;
+    char f[300];
+    while ((e = readdir(d)))
+        if (e->d_name[0] != '.') {
+            snprintf(f, sizeof f, "%s/%s", dir, e->d_name);
+            struct stat st;
+            if (lstat(f, &st) == 0 && !S_ISDIR(st.st_mode))
+                unlink(f);
+        }
+    closedir(d);
+}
+
 /* Rewrites the files of every session and user, and seat0's. */
 static void save_state(void) {
     char path[128], b[2048];
@@ -894,6 +911,15 @@ static int cg_populated(const char *dir) {
     char f[600], line[64];
     snprintf(f, sizeof f, "%s/cgroup.events", dir);
     int fd = open(f, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    /* wave16 GP: no interface files at all: a directory the kernel's table of groups does not
+     * have (left by an earlier boot: the pool keeps directories, the table starts empty), so
+     * no process can be in it. It was kept for ever before, and a group of the same name
+     * made again in this boot (session-1.scope, user@UID.service: autologin's every boot)
+     * then stayed a plain directory: the session bus could not be moved into the user's
+     * slice, polkit saw KDE's plasma-shutdown outside any session, and Restart needed an
+     * administrator's password that nothing could ask for (the NUC, 2026-12-15) */
+    if (fd < 0 && errno == ENOENT)
+        return 0;
     FILE *e = fd >= 0 ? fdopen(fd, "r") : NULL;
     if (!e) {
         if (fd >= 0)
@@ -1355,7 +1381,22 @@ static int add_session(unsigned uid, pid_t leader, const char *service, const ch
     snprintf(se->remote_user, sizeof se->remote_user, "%s", remote_user);
     snprintf(se->remote_host, sizeof se->remote_host, "%s", remote_host);
     se->remote = remote;
-    se->on_seat = !remote && (!*seat || !strcmp(seat, "seat0")) && strcmp(se->klass, "background") != 0;
+    /* wave16 GP: without a seat named, only a session on a virtual terminal or a graphical one
+     * is the seat's (as pam_systemd assigns seat0 only for those): `su -l` in a terminal (a
+     * pseudo-terminal, no seat) took the seat over and made the desktop's session inactive.
+     * A VT number alone is not enough either: `su -l` without any terminal inherits XDG_VTNR
+     * (and XDG_SEAT) from its caller, the desktop's, took the seat the same way and the
+     * desktop's restart then needed a password. So a seat session is a graphical one or one on
+     * a virtual terminal (ttyN), even with seat0 named. Background classes ("background",
+     * "background-light") never. Review 1: SDDM's own sessions (PAM services sddm,
+     * sddm-greeter, sddm-autologin; greeter or user class) are the seat's even if no session
+     * type reached PAM (they get "wayland" here today). */
+    int graphical = !strcmp(se->type, "wayland") || !strcmp(se->type, "x11") || !strcmp(se->type, "mir");
+    const char *vt_tty = !strncmp(tty, "/dev/", 5) ? tty + 5 : tty;
+    int on_vt = !strncmp(vt_tty, "tty", 3) && vt_tty[3] >= '1' && vt_tty[3] <= '9';
+    int from_sddm = !strncmp(service, "sddm", 4) && (!strcmp(se->klass, "greeter") || !strcmp(se->klass, "user"));
+    se->on_seat = !remote && strncmp(se->klass, "background", 10) != 0 && (!strcmp(seat, "seat0") || !*seat) &&
+                  (graphical || on_vt || from_sddm);
     se->vtnr = se->on_seat ? (vtnr ? vtnr : 2) : 0;
     se->timestamp = now_usec();
 
@@ -1373,7 +1414,8 @@ static int add_session(unsigned uid, pid_t leader, const char *service, const ch
         dbus_message_append_args(sig, DBUS_TYPE_UINT32, &u, DBUS_TYPE_OBJECT_PATH, &up, DBUS_TYPE_INVALID);
         emit(sig);
     }
-    logmsg("session %s for %s (uid %u, %s, %s, vt %u)", se->id, se->user, uid, se->klass, se->type, se->vtnr);
+    logmsg("session %s for %s (uid %u, %s, %s, vt %u, asked seat '%s' vt %u tty '%s'%s)", se->id, se->user, uid, se->klass, se->type, se->vtnr,
+           seat, vtnr, tty, se->on_seat ? ", on the seat" : "");
     place_in_scope(s, leader);
     attach_access(se, leader);
     save_state();
@@ -1757,6 +1799,16 @@ static DBusMessage *create_session(DBusMessage *m) {
 
 #define POLKIT_NAME "org.freedesktop.PolicyKit1"
 
+/* wave16 GP: whether session `se` of another user makes a power action a
+ * "-multiple-sessions" one: a login session of class user* whose leader still runs. */
+static int other_counts(const struct session *se) {
+    if (strncmp(se->klass, "user", 4) != 0)
+        return 0;
+    if (se->leader > 1 && kill(se->leader, 0) < 0 && errno == ESRCH)
+        return 0;
+    return 1;
+}
+
 /* polkit action for `what` ("power-off", "reboot", "halt") requested by the sender of `m`. */
 static void power_action(DBusMessage *m, const char *what, char *out, size_t len) {
     pid_t pid = 0;
@@ -1765,7 +1817,10 @@ static void power_action(DBusMessage *m, const char *what, char *out, size_t len
     int creds_rc = sender_creds(m, &pid, &uid);
     if (creds_rc == 0) {
         for (int i = 0; i < MAX_SESSIONS; i++) {
-            if (sessions[i].used && sessions[i].uid != uid && strcmp(sessions[i].klass, "greeter") != 0) {
+            /* wave16 GP: as systemd-logind (have_multiple_sessions): only other users' login
+             * sessions count ("user", "user-early", ...), not the greeter's nor "background"
+             * ones (su, cron), and not one whose leader is gone */
+            if (sessions[i].used && sessions[i].uid != uid && other_counts(&sessions[i])) {
                 others = 1;
                 logmsg("power_action: other active session [%d] id=%s uid=%u klass=%s (caller uid=%u)",
                        i, sessions[i].id, sessions[i].uid, sessions[i].klass, uid);
@@ -1995,6 +2050,35 @@ static void run_timeouts(void) {
     }
 }
 
+/* wave16 GP: a power request from KDE's logout (plasma-shutdown) that polkit refused or did
+ * not answer. Plasma asks only after its desktop has ended, so no password dialog can come any
+ * more, and plasma-shutdown then waits for ever: the screen stays on the text console (the
+ * NUC, 2026-12-15). The caller's desktop session ends instead, and the display manager shows
+ * the login screen again. Other callers just get the error. */
+static void after_refusal(const struct power_request *pr) {
+    if (!pr->creds_ok || pr->pid <= 1)
+        return;
+    char p[64], comm[32] = "";
+    snprintf(p, sizeof p, "/proc/%d/comm", (int)pr->pid);
+    FILE *f = fopen(p, "re");
+    if (!f)
+        return;
+    if (!fgets(comm, sizeof comm, f))
+        comm[0] = 0;
+    fclose(f);
+    comm[strcspn(comm, "\n")] = 0;
+    if (strcmp(comm, "plasma-shutdown") != 0)
+        return;
+    for (int i = 0; i < MAX_SESSIONS; i++)
+        if (sessions[i].used && sessions[i].uid == pr->uid && sessions[i].on_seat && !strcmp(sessions[i].klass, "user") &&
+            sessions[i].leader > 1) {
+            logmsg("power: refused after the desktop ended: ending session %s (leader %d), the login screen comes back",
+                   sessions[i].id, (int)sessions[i].leader);
+            kill(sessions[i].leader, SIGTERM);
+        }
+    kill(pr->pid, SIGTERM);
+}
+
 /* polkit has decided on a PowerOff/Reboot/Halt request. */
 static void power_decided(DBusPendingCall *pc, void *data) {
     struct power_request *pr = data;
@@ -2018,6 +2102,9 @@ static void power_decided(DBusPendingCall *pc, void *data) {
     }
     if (r)
         dbus_message_unref(r);
+    /* wave16 GP: the decision in the log (a silent refusal left KDE's Restart hanging) */
+    logmsg("power: %s for uid %u (pid %d)%s", ok ? "authorized" : no_answer ? "no answer from polkit" : "refused by polkit", pr->uid,
+           (int)pr->pid, !ok && challenge ? " (it needs a password, and nothing can ask for one now)" : "");
     DBusMessage *reply = ok         ? dbus_message_new_method_return(pr->call)
                          : no_answer ? error(pr->call, DBUS_ERROR_FAILED, "polkit did not answer")
                                      : error(pr->call, DBUS_ERROR_ACCESS_DENIED, "Not authorized to shut down the system");
@@ -2025,6 +2112,8 @@ static void power_decided(DBusPendingCall *pc, void *data) {
     dbus_message_unref(reply);
     dbus_message_unref(pr->call);
     int how = pr->how;
+    if (!ok)
+        after_refusal(pr);
     free(pr);
     if (ok)
         shut_down(how);
@@ -2559,6 +2648,12 @@ int main(int argc, char **argv) {
     }
 
     /* A desktop started without a display manager: session 1, for --uid, active */
+    /* wave16 GP: the session, user and seat files of an earlier boot go (Linux's /run is a
+     * fresh tmpfs; Hydra's keeps them): sd-login readers such as polkit took a stale session
+     * of the user for theirs */
+    clear_state_dir(STATE_DIR "/sessions");
+    clear_state_dir(STATE_DIR "/users");
+    clear_state_dir(STATE_DIR "/seats");
     if (initial_uid >= 0) {
         int s = add_session((unsigned)initial_uid, 0, "hydra", "wayland", "user", "KDE", "seat0", 2, "tty2", "", 0, "", "");
         char runtime[64];

@@ -177,3 +177,75 @@ pub fn cf9_full_reset(cur: u8) -> (u8, u8) {
     (base | 0x0A, base | 0x0E)
 }
 // wave15 GU end
+
+// wave16 GP begin
+/// The PCI command register's Bus Master Enable bit.
+pub const PCI_COMMAND_MASTER: u16 = 1 << 2;
+
+/// Before a restart: the new value of a PCI function's command register `cmd` so that it
+/// stops reading and writing memory on its own (bus mastering off), or `None` to leave it.
+/// `header` is its header type (bit 7, multi-function, ignored), `class` its base class.
+///
+/// The ring-3 drivers have no shutdown step of their own (Linux's drivers halt their
+/// controllers at a restart). A controller left running keeps writing its rings and buffers
+/// into memory while the firmware starts again, and with a reset that does not reach it (the
+/// keyboard controller's line, a warm reset) into memory the firmware or the next kernel
+/// already uses. Bridges stay as they are (the path to everything behind them, the
+/// firmware's too), and so does the display (it only reads the picture: the shutdown screen
+/// stays until the reset).
+pub fn quiesce_command(header: u8, class: u8, cmd: u16) -> Option<u16> {
+    if header & 0x7F != 0 || class == 0x06 || class == 0x03 || cmd == 0xFFFF {
+        return None;
+    }
+    (cmd & PCI_COMMAND_MASTER != 0).then_some(cmd & !PCI_COMMAND_MASTER)
+}
+
+/// How many times in a row [`crate::arch::power`]'s busy wait of `ms` milliseconds may read
+/// the I/O delay port (about a microsecond each) while the clock does not move: the bound on
+/// the wait when the time stamp counter's rate is not known (a restart before it was
+/// measured, `pit::now_ns` then stands still), so that no reset step can wait for ever with
+/// interrupts off.
+pub fn spin_bound(ms: u64) -> u64 {
+    ms.saturating_mul(2000).max(1)
+}
+
+/// Whether a CPU taking an NMI while `smp::HANG_ALL` is set (`hang_all`) stops for good
+/// (review 2): every CPU but the one restarting the machine (`restart_cpu`; none for the
+/// trial's test hang, `usize::MAX`). The restarting CPU goes on after an NMI of its own (a
+/// bus error during the PCI sweep, the chipset's watchdog, QEMU's `nmi`), so that it still
+/// resets the machine: a machine without a watchdog would otherwise stay stopped.
+pub fn nmi_stops_cpu(hang_all: bool, restart_cpu: usize, me: usize) -> bool {
+    hang_all && me != restart_cpu
+}
+
+/// The reset path's busy wait (review 1): the clock ends it; reads of the delay port count
+/// against [`spin_bound`] only while the clock stands still (a running clock starts the count
+/// again), so fast port reads on real hardware cannot cut a wait short.
+pub struct SpinWait {
+    end: u64,
+    last: u64,
+    still: u64,
+    bound: u64,
+}
+
+impl SpinWait {
+    /// A wait of `ms` milliseconds from the clock's time `now_ns`.
+    pub fn new(now_ns: u64, ms: u64) -> Self {
+        SpinWait { end: now_ns.saturating_add(ms.saturating_mul(1_000_000)), last: now_ns, still: 0, bound: spin_bound(ms) }
+    }
+
+    /// With the clock's time now: whether to wait (read the delay port) once more.
+    pub fn more(&mut self, now_ns: u64) -> bool {
+        if now_ns >= self.end {
+            return false;
+        }
+        if now_ns != self.last {
+            self.last = now_ns;
+            self.still = 0;
+            return true;
+        }
+        self.still += 1;
+        self.still <= self.bound
+    }
+}
+// wave16 GP end

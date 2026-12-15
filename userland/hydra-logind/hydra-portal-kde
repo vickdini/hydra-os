@@ -1,0 +1,35 @@
+#!/bin/sh
+# hydra-portal-kde (wave 16, group 16-P): starts KDE's desktop portal backend
+# (xdg-desktop-portal-kde) for D-Bus activation, only while this user's compositor runs.
+#
+# The backend is a Wayland client that aborts (SIGABRT, a core dump) when it cannot reach the
+# compositor. After KWin has ended at a logout, programs that still ask the portal made the
+# session bus start it again and again (the NUC, 2026-12-15: three aborts in 10 s). Elsewhere
+# systemd's user manager stops the portal with the session. hydra-session's activation file
+# (/usr/local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.kde.service, ahead of
+# the package's) runs this instead.
+#
+# The backend: where Ubuntu puts it, else Debian's or another place, else the package's own
+# activation file's Exec= (review 1: not one fixed path)
+real=""
+for c in /usr/lib/x86_64-linux-gnu/libexec/xdg-desktop-portal-kde /usr/libexec/xdg-desktop-portal-kde \
+    /usr/lib/libexec/xdg-desktop-portal-kde; do
+    [ -x "$c" ] && { real=$c; break; }
+done
+if [ -z "$real" ]; then
+    # (the program only: the package's file names no arguments)
+    e=$(sed -n 's/^Exec=\([^ ]*\).*/\1/p' /usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.kde.service 2>/dev/null | head -n 1)
+    case $e in
+    "" | *hydra-portal-kde*) ;;
+    *) [ -x "$e" ] && real=$e ;;
+    esac
+fi
+if [ -z "$real" ]; then
+    echo "hydra-portal-kde: xdg-desktop-portal-kde is not installed" >&2
+    exit 1
+fi
+if ! pgrep -u "$(id -u)" -x kwin_wayland >/dev/null 2>&1; then
+    echo "hydra-portal-kde: no compositor runs (the desktop has ended): the portal backend does not start" >&2
+    exit 1
+fi
+exec "$real" "$@"

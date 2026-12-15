@@ -11,3 +11,7 @@ userland/hydra-install/*.png binary
 tools/diag/** text eol=lf
 tools/remote/** text eol=lf
 tools/rdp/** text eol=lf
+userland/hydra-logind/hydra-power text eol=lf
+userland/hydra-logind/hydra-portal-kde text eol=lf
+userland/hydra-logind/*.rules text eol=lf
+userland/hydra-logind/*.service text eol=lf

@@ -1092,3 +1092,49 @@ pub fn hang_all() -> ! {
     }
 }
 // wave16 GR end
+
+// wave16 GP begin (review 1)
+/// How many CPUs the [`HANG_ALL`] NMI has stopped (the NMI handler counts itself in).
+pub static HANG_HALTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Before a restart: every other CPU stops for good with interrupts off (the [`HANG_ALL`]
+/// NMI), so this one alone touches the PCI configuration ports (0xCF8/0xCFC, which have no
+/// lock) and the controllers. Waits at most about 100 ms for them; returns how many stopped
+/// and how many were asked. A stopped CPU may hold a lock for ever: after this only
+/// lock-free output (`console::SerialOnly`).
+pub fn stop_others() -> (usize, usize) {
+    let others = online().saturating_sub(1);
+    if others == 0 {
+        return (0, 0);
+    }
+    // (review 2: first, so that an NMI of this CPU's own does not stop it too)
+    RESTART_CPU.store(super::percpu::cpu(), Ordering::SeqCst);
+    HANG_ALL.store(true, Ordering::SeqCst);
+    // All CPUs but this one (shorthand 11), delivery mode NMI (100)
+    write_icr(0, (3 << 18) | (4 << 8));
+    // At most 100 ms by the clock (review 2: in a VM every port read may exit to the host);
+    // port reads bound it only while the clock stands still
+    let now = || super::pit::now_ns_bounded().unwrap_or(0);
+    let mut wait = super::acpi_s5::SpinWait::new(now(), 100);
+    let mut last = 0;
+    while HANG_HALTED.load(Ordering::SeqCst) < others {
+        let t = now();
+        if !wait.more(t) {
+            break;
+        }
+        if t == last {
+            // SAFETY: port 0x80 (POST codes) is the usual I/O delay (about a microsecond)
+            unsafe {
+                let _ = x86_64::instructions::port::Port::<u8>::new(0x80).read();
+            }
+        } else {
+            core::hint::spin_loop();
+        }
+        last = t;
+    }
+    (HANG_HALTED.load(Ordering::SeqCst), others)
+}
+
+/// The CPU restarting the machine ([`stop_others`]), which an NMI does not stop.
+pub static RESTART_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+// wave16 GP end

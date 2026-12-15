@@ -189,3 +189,74 @@ fn cf9_full_reset_values() {
     assert_eq!(cf9_full_reset(0x06), (0x0A, 0x0E));
     assert_eq!(cf9_full_reset(0xF1), (0xFB, 0xFF));
 }
+
+// wave16 GP begin
+#[test]
+fn restart_stops_bus_masters_but_not_bridges_or_the_display() {
+    use crate::acpi_s5::{quiesce_command, PCI_COMMAND_MASTER};
+    // an xHCI controller (0x0C), AHCI (0x01), a network adapter (0x02): mastering off, the rest kept
+    assert_eq!(quiesce_command(0x00, 0x0C, 0x0406), Some(0x0402));
+    assert_eq!(quiesce_command(0x80, 0x01, 0x0007), Some(0x0003));
+    assert_eq!(quiesce_command(0x00, 0x02, 0x0006), Some(0x0002));
+    // already off: nothing to write
+    assert_eq!(quiesce_command(0x00, 0x02, 0x0002), None);
+    // bridges (class 6, or a bridge header) and the display stay
+    assert_eq!(quiesce_command(0x00, 0x06, 0x0007), None);
+    assert_eq!(quiesce_command(0x01, 0x0C, 0x0007), None);
+    assert_eq!(quiesce_command(0x81, 0x06, 0x0007), None);
+    assert_eq!(quiesce_command(0x00, 0x03, 0x0007), None);
+    // no device (all ones)
+    assert_eq!(quiesce_command(0x7F, 0xFF, 0xFFFF), None);
+    assert_eq!(PCI_COMMAND_MASTER, 4);
+}
+
+#[test]
+fn reset_waits_are_bounded_without_a_clock() {
+    use crate::acpi_s5::spin_bound;
+    assert_eq!(spin_bound(500), 1_000_000);
+    assert_eq!(spin_bound(0), 1);
+    assert_eq!(spin_bound(u64::MAX), u64::MAX);
+}
+
+#[test]
+fn an_nmi_stops_every_cpu_but_the_restarting_one() {
+    use crate::acpi_s5::nmi_stops_cpu;
+    // The restart (CPU 2 restarting): the others stop, CPU 2 goes on to reset the machine
+    assert!(nmi_stops_cpu(true, 2, 0));
+    assert!(nmi_stops_cpu(true, 2, 3));
+    assert!(!nmi_stops_cpu(true, 2, 2));
+    // The trial's test hang (no restarting CPU): every CPU stops
+    assert!(nmi_stops_cpu(true, usize::MAX, 0));
+    // No HANG_ALL: an NMI stops nobody (the task dump)
+    assert!(!nmi_stops_cpu(false, 2, 0));
+    assert!(!nmi_stops_cpu(false, usize::MAX, 1));
+}
+
+#[test]
+fn reset_waits_count_only_while_the_clock_stands_still() {
+    use crate::acpi_s5::SpinWait;
+    // A clock that stands still: exactly spin_bound(ms) more reads, then the end
+    let mut w = SpinWait::new(5, 2);
+    let mut reads = 0u64;
+    while w.more(5) {
+        reads += 1;
+    }
+    assert_eq!(reads, 4000);
+    // A running clock: however many reads it takes (fast port reads, a clock that moves
+    // only now and then), the wait lasts until the clock says 1 ms has passed
+    let mut w = SpinWait::new(0, 1);
+    let mut t = 0u64;
+    let mut reads = 0u64;
+    while w.more(t) {
+        reads += 1;
+        if reads % 1500 == 0 {
+            t += 100_000; // the clock moves every 1,500 reads (more than spin_bound(1))
+        }
+    }
+    assert_eq!(t, 1_000_000);
+    assert!(reads >= 15_000);
+    // No wait at all for 0 ms; no overflow near the end of time
+    assert!(!SpinWait::new(7, 0).more(7));
+    assert!(SpinWait::new(u64::MAX - 1, 10).more(u64::MAX - 2));
+}
+// wave16 GP end

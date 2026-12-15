@@ -1,0 +1,185 @@
+#!/bin/bash
+# hydra-power: reboot, poweroff, halt, shutdown and systemctl's power verbs on Hydra (wave 16,
+# group 16-P).
+#
+# Ubuntu's reboot, poweroff, halt and shutdown are links to systemctl, which talks to systemd.
+# Hydra has no systemd (no /run/systemd/system): systemctl then says "System has not been
+# booted with systemd" and does nothing, so `sudo reboot` did nothing; only `reboot -f` (the
+# reboot system call at once) worked. hydra-session points /usr/sbin/{reboot,poweroff,halt,
+# shutdown} here, and the kernel's /usr/local/bin/{reboot,poweroff,shutdown,restart,systemctl}
+# run it. A restart or power-off then goes the way the
+# desktop's goes: hydra-logind's Reboot/PowerOff/Halt (polkit decides who may), which ends
+# every program, writes the disks out and has the kernel commit the pool and restart (or
+# power off), with Hydra's shutdown screen.
+#
+#   reboot | poweroff | halt [-p] [--no-wall] [-f]
+#   shutdown [-r|-h|-P|-H] [now|+MIN|HH:MM] [message]    shutdown -c (cancels)
+#   systemctl reboot|poweroff|halt [-f] [-i] [--no-wall] [--no-block]
+#
+# -f (force) is the reboot system call at once, as before (systemctl's own halt_now, after a
+# sync). Without hydra-logind (no desktop started), the same. Everything else (other systemctl
+# verbs, --help, -w) goes to systemctl unchanged.
+REAL=/usr/bin/systemctl
+# (the name it was started as: its link's, or HYDRA_POWER_AS from /usr/local/bin's scripts)
+name=${HYDRA_POWER_AS:-${0##*/}}
+unset HYDRA_POWER_AS
+real() { exec -a "$1" "$REAL" "${@:2}"; }
+
+# A shutdown planned with a time is a process group of its own (setsid: bash and its sleep);
+# /run/hydra/shutdown.pid names it. Ends it, the sleep too; false when none is planned.
+PLANNED=/run/hydra/shutdown.pid
+cancel_planned() {
+    local p
+    p=$(cat "$PLANNED" 2>/dev/null)
+    rm -f "$PLANNED"
+    [[ $p =~ ^[0-9]+$ ]] || return 1
+    # (only if that number is still the planned shutdown: not a process that got it since)
+    grep -qa hydra-power-planned "/proc/$p/cmdline" 2>/dev/null || return 1
+    kill -TERM -- "-$p" 2>/dev/null
+}
+
+# Real systemd (a container or another init): nothing to do here
+if [ -d /run/systemd/system ]; then
+    real "$name" "$@"
+fi
+
+# What is asked: verb (reboot, poweroff, halt), force, delay (shutdown's time)
+verb=""
+force=0
+when=now
+case $name in
+reboot | poweroff | halt)
+    verb=$name
+    for a in "$@"; do
+        case $a in
+        -f | --force | -ff) force=1 ;;
+        -p | --poweroff) [ "$name" = halt ] && verb=poweroff ;;
+        --reboot) verb=reboot ;;
+        --halt) verb=halt ;;
+        --no-wall | -n | --no-sync | -d | --no-wtmp | -q | --quiet) ;;
+        *) real "$name" "$@" ;; # --help, -w and the rest: systemctl's own answer
+        esac
+    done
+    ;;
+shutdown)
+    verb=poweroff
+    args=()
+    for a in "$@"; do
+        case $a in
+        -r | --reboot) verb=reboot ;;
+        -h | -P | --poweroff) verb=poweroff ;;
+        -H | --halt) verb=halt ;;
+        --no-wall | -f | -F) ;; # (-f/-F: old fsck hints, ignored as systemd does)
+        -c)
+            # Cancel a shutdown planned with a time
+            if cancel_planned; then
+                echo "Shutdown cancelled."
+                exit 0
+            fi
+            echo "No shutdown is planned." >&2
+            exit 1
+            ;;
+        -*) real "$name" "$@" ;;
+        *) args+=("$a") ;;
+        esac
+    done
+    # (as systemd: no time means in a minute)
+    if [ ${#args[@]} = 0 ]; then
+        echo "shutdown: no time given: in 1 minute, as systemd does (\"shutdown now\" acts at once; cancel with shutdown -c)" >&2
+    fi
+    when=${args[0]:-+1}
+    ;;
+systemctl)
+    # The first word that is not an option is the verb
+    v=""
+    for a in "$@"; do
+        case $a in
+        -f | --force | -ff) force=1 ;;
+        -i | --ignore-inhibitors | --no-wall | --no-block | --no-ask-password | -q | --quiet | --check-inhibitors=*) ;;
+        -*) real systemctl "$@" ;;
+        *)
+            if [ -z "$v" ]; then v=$a; else real systemctl "$@"; fi
+            ;;
+        esac
+    done
+    case $v in
+    reboot | poweroff | halt) verb=$v ;;
+    *) real systemctl "$@" ;;
+    esac
+    ;;
+*)
+    real "$name" "$@"
+    ;;
+esac
+
+# shutdown with a time: wait for it (in the background; shutdown -c ends the wait)
+if [ "$when" != now ] && [ "$when" != "+0" ]; then
+    # (only digits reach the arithmetic: "+1+a[$(cmd)]" would run cmd there)
+    if [[ $when =~ ^\+([0-9]{1,6})$ ]]; then
+        secs=$((10#${BASH_REMATCH[1]} * 60))
+    elif [[ $when =~ ^([01]?[0-9]|2[0-3]):([0-5][0-9])$ ]]; then
+        t=$(date -d "$when" +%s 2>/dev/null) || { echo "shutdown: bad time: $when" >&2; exit 1; }
+        now=$(date +%s)
+        [ "$t" -lt "$now" ] && t=$((t + 86400))
+        secs=$((t - now))
+    else
+        echo "shutdown: bad time: $when (now, +MINUTES or HH:MM)" >&2
+        exit 1
+    fi
+    [ "$(id -u)" = 0 ] || { echo "shutdown: a planned shutdown needs root (sudo)" >&2; exit 1; }
+    mkdir -p /run/hydra
+    # A new time replaces the one planned before (as systemd's shutdown does)
+    cancel_planned && echo "The shutdown planned before is replaced."
+    # (its own process group: setsid makes bash its leader, so $$ there names the group;
+    # "hydra-power-planned" in its command line marks it for shutdown -c)
+    setsid bash -c 'echo $$ > "$3"; sleep "$1" && rm -f "$3" && HYDRA_POWER_AS="$2" exec /usr/libexec/hydra-power # hydra-power-planned' \
+        _ "$secs" "$verb" "$PLANNED" </dev/null >/dev/null 2>&1 &
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ -s "$PLANNED" ] && break
+        sleep 0.1
+    done
+    echo "Shutdown ($verb) planned in $(((secs + 59) / 60)) min; cancel with: shutdown -c"
+    exit 0
+fi
+
+# Force: the reboot system call at once (systemctl's halt_now syncs first)
+if [ "$force" = 1 ]; then
+    real "$verb" -f
+fi
+
+# hydra-logind: Reboot/PowerOff/Halt(interactive), as systemctl does with systemd-logind
+case $verb in
+reboot) method=Reboot ;;
+poweroff) method=PowerOff ;;
+halt) method=Halt ;;
+esac
+# (root: polkit says yes at once, so a short wait; others may be typing a password into
+# the desktop's authentication dialog, which logind waits up to 120 s for)
+# Root asks without interaction (review 2): polkit answers at once, so logind's own wait is
+# as short as this one's and no late "yes" from logind meets the -f below
+uid=$(id -u)
+if [ "$uid" = 0 ]; then wait_ms=25000 interactive=false; else wait_ms=130000 interactive=true; fi
+out=$(dbus-send --system --print-reply --reply-timeout=$wait_ms --dest=org.freedesktop.login1 /org/freedesktop/login1 \
+    "org.freedesktop.login1.Manager.$method" boolean:$interactive 2>&1)
+rc=$?
+if [ $rc = 0 ]; then
+    exit 0
+fi
+case $out in
+*AccessDenied* | *"Not authorized"* | *NotAuthorized* | *InteractiveAuthorizationRequired*)
+    echo "$name: ${out#Error }" >&2
+    [ "$uid" = 0 ] || echo "$name: not allowed for this user: try sudo $name" >&2
+    exit 1
+    ;;
+esac
+# Anything else (review 1): no logind at all (no desktop started: ServiceUnknown,
+# NameHasNoOwner), an activation that failed (Spawn.ChildExited, "Activation via systemd
+# failed"), no system bus, no answer in time. Root's restart must not fail on that: as -f,
+# after a sync (the old helpers' way)
+echo "$name: logind did not do it (${out#Error })" >&2
+if [ "$uid" = 0 ]; then
+    echo "$name: going on without logind: sync, then the $verb at once" >&2
+    sync
+    real "$verb" -f
+fi
+exit 1
