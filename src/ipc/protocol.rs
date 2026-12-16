@@ -1072,9 +1072,10 @@ pub const LX_VTGID_VIEW: u64 = 1 << 63;
 /// `pid` as the request's caller sees it (wave17 G17-A: the process view's outward rule:
 /// its view ID, 0 when it is outside the caller's view, its PID namespace or its jail),
 /// for the services that report other processes' ids (lx-ipc's `SO_PEERCRED`,
-/// `SCM_CREDENTIALS` and `IPC_STAT` pids, lx-proc's `/proc/thread-self`). Services keep
-/// system-wide IDs and ask at reply time; they never translate themselves.
-/// Only linux-server's, lx-proc's, lx-ipc's and lx-net's hosts may ask. With
+/// `SCM_CREDENTIALS` and `IPC_STAT` pids, lx-proc's `/proc/thread-self`, vfs-server's FUSE
+/// request pids as the mounter sees them). Services keep system-wide IDs and ask at reply
+/// time; they never translate themselves.
+/// Only linux-server's, lx-proc's, lx-ipc's, lx-net's and vfs-server's hosts may ask. With
 /// [`LX_PIDVIEW_OF_PROCESS`] in the first word, the rest of it is a process (a delegated
 /// call's reader: `/proc/sysvipc`) instead of a request id.
 pub const LX_INFO_PIDVIEW: u64 = 88;

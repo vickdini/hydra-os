@@ -287,8 +287,9 @@ pub mod glue {
     /// reply time: the answer depends on the reader). wave17 G17-A: the process view's
     /// outward rule: its view ID, 0 outside its view (its PID namespace or its jail).
     pub fn pid_view(h: crate::ipc::protocol::SvcId, id: u64, pid: u64) -> i64 {
-        use crate::ipc::protocol::{LXS_IPC, LXS_NET};
-        if ![LXS_LINUX, LXS_PROC, LXS_IPC, LXS_NET].iter().any(|&s| h == crate::lx::svc::host_of(s)) {
+        use crate::ipc::protocol::{LXS_IPC, LXS_NET, LXS_VFS};
+        // (wave17 G17-A: vfs-server's for FUSE requests' pids, as the mounter sees them)
+        if ![LXS_LINUX, LXS_PROC, LXS_IPC, LXS_NET, LXS_VFS].iter().any(|&s| h == crate::lx::svc::host_of(s)) {
             return EPERM;
         }
         let view = if id & crate::ipc::protocol::LX_PIDVIEW_OF_PROCESS != 0 {

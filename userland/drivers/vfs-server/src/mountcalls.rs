@@ -228,8 +228,7 @@ fn ns0_mount(cx: &Cx, admin: bool) -> Result<i64, i64> {
     if fstype.len() > LX_NS0FUSE_NAME_MAX || source.len() > LX_NS0FUSE_NAME_MAX {
         return Err(EINVAL);
     }
-    let who = crate::fuse::wire::Who { uid: c.euid, gid: c.egid, pid: c.tgid as u32 };
-    let conn = crate::fuse::mount_conn(v as u32, (uid, gid, other), who)?;
+    let conn = crate::fuse::mount_conn(v as u32, (uid, gid, other), c)?;
     let root = crate::fuse::wire::ino(conn, 1);
     let mut m = LxNs0Fuse {
         req: c.id,
@@ -564,8 +563,7 @@ fn ns_fuse_mount(cx: &Cx, t: &mut MntTable, who: &Ctx, fstype: &str) -> Result<i
         return Err(EINVAL);
     }
     let source = opt_str(cx, a[0]).unwrap_or_else(|| String::from(fstype));
-    let fw = crate::fuse::wire::Who { uid: c.euid, gid: c.egid, pid: c.tgid as u32 };
-    let conn = crate::fuse::mount_conn(v as u32, (uid, gid, other), fw)?;
+    let conn = crate::fuse::mount_conn(v as u32, (uid, gid, other), c)?;
     t.push(mntrec::MntRec {
         id: 0,
         parent: target.mnt,

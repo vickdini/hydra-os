@@ -117,6 +117,12 @@ struct Conn {
     /// wave11 GF: program calls whose walk reached the mount before the daemon answered INIT
     /// (they run again after it).
     init_waits: Vec<LxCall>,
+    /// wave17 G17-A: the mounting process (system-wide ID) when its process view is not the
+    /// host's: a request's pid is the requester as that view shows it ([`LX_INFO_PIDVIEW`]:
+    /// its number in the mounter's PID namespace, 0 outside it). `None`: the system-wide ID
+    /// is what the mounter sees. (Not kept over a restart of this service: a connection
+    /// taken over shows system-wide IDs.)
+    viewer: Option<u64>,
 }
 
 impl Conn {
@@ -142,6 +148,7 @@ impl Conn {
             link_shots: BTreeMap::new(),
             statfs_shot: None,
             init_waits: Vec::new(),
+            viewer: None,
         }
     }
 
@@ -575,6 +582,12 @@ fn on_reply(c: &mut Conn, mut op: Op, err: i32, body: Vec<u8>) -> Step {
 
 /// Queues a request and hands it to a waiting reader if there is one.
 fn send(c: &mut Conn, opcode: u32, nodeid: u64, who: Who, args: &[&[u8]], wait: Wait, fin: &mut Vec<Finish>) -> u64 {
+    // wave17 G17-A: the requester as the mounter sees it (services keep system-wide IDs and
+    // ask the kernel's process view; they never translate)
+    let who = match c.viewer {
+        Some(m) if who.pid != 0 => Who { pid: seen_by(m, who.pid as u64), ..who },
+        _ => who,
+    };
     let unique = c.next_unique;
     c.next_unique += 2;
     c.queue.push_back(request(opcode, unique, nodeid, who, args));
@@ -584,6 +597,16 @@ fn send(c: &mut Conn, opcode: u32, nodeid: u64, who: Who, args: &[&[u8]], wait: 
     }
     feed(c, fin);
     unique
+}
+
+/// wave17 G17-A: system-wide ID `pid` as process `viewer` sees it (0: outside its view, or
+/// the kernel cannot tell).
+fn seen_by(viewer: u64, pid: u64) -> u32 {
+    use crate::proto::{LX_INFO_PIDVIEW, LX_PIDVIEW_OF_PROCESS};
+    match sys::lx_obj(LX_INFO_PIDVIEW, LX_PIDVIEW_OF_PROCESS | viewer, pid, 0) {
+        Ok(v) => v as u32,
+        Err(_) => 0,
+    }
 }
 
 /// Gives queued requests to waiting readers.
@@ -680,7 +703,7 @@ fn answer_now(cx: &Cx, r: i64, out: &[u8]) -> Answer {
 // wave10 GV2 begin: mount(2)/umount2 of the initial namespace decided here (`mountcalls`)
 /// Mounts the connection of `/dev/fuse` object `slot` for owner `(uid, gid, allow_other)`:
 /// its number (INIT goes to the daemon).
-fn mount_locked(st: &mut State, slot: u32, owner: (u32, u32, bool), who: Who, fin: &mut Vec<Finish>) -> Result<u16, i64> {
+fn mount_locked(st: &mut State, slot: u32, owner: (u32, u32, bool), who: Who, viewer: Option<u64>, fin: &mut Vec<Finish>) -> Result<u16, i64> {
     let &conn = st.devs.get(&slot).ok_or(EBADF)?;
     let c = st.conns.get_mut(&conn).ok_or(EBADF)?;
     if c.mounted || c.aborted {
@@ -688,6 +711,7 @@ fn mount_locked(st: &mut State, slot: u32, owner: (u32, u32, bool), who: Who, fi
     }
     c.owner = owner;
     c.mounted = true;
+    c.viewer = viewer;
     let init = init_args();
     send(c, INIT, 0, who, &[&init], Wait::Init, fin);
     save_conn(c);
@@ -702,10 +726,10 @@ fn abort_locked(st: &mut State, conn: u16, fin: &mut Vec<Finish>) {
     }
 }
 
-/// [`mount_locked`] for a `mount(2)` decided here.
-pub fn mount_conn(slot: u32, owner: (u32, u32, bool), who: Who) -> Result<u16, i64> {
+/// [`mount_locked`] for a `mount(2)` decided here, by call `c`.
+pub fn mount_conn(slot: u32, owner: (u32, u32, bool), c: &LxCall) -> Result<u16, i64> {
     let mut fin = Vec::new();
-    let r = mount_locked(&mut ST.lock(), slot, owner, who, &mut fin);
+    let r = mount_locked(&mut ST.lock(), slot, owner, Who::of(c), viewer_of(c), &mut fin);
     finish_all(fin);
     r
 }
@@ -718,6 +742,20 @@ pub fn abort_conn(conn: u16) {
 }
 // wave10 GV2 end
 
+/// wave17 G17-A: the mounter to ask about requesters ([`Conn::viewer`]): call `c`'s process
+/// when its view is not the host's.
+fn viewer_of(c: &LxCall) -> Option<u64> {
+    c.in_own_view().then_some(c.tgid)
+}
+
+impl Who {
+    /// The requester of call `c`: its effective ids and its system-wide process ID (a
+    /// request shows it as the mounter sees it: [`send`]).
+    fn of(c: &LxCall) -> Who {
+        Who { uid: c.euid, gid: c.egid, pid: c.tgid as u32 }
+    }
+}
+
 /// `LX_KCALL_FUSE`.
 pub fn kcall(cx: &Cx) -> Answer {
     let mut fin = Vec::new();
@@ -728,10 +766,10 @@ pub fn kcall(cx: &Cx) -> Answer {
 
 fn kcall_locked(cx: &Cx, fin: &mut Vec<Finish>) -> Answer {
     let a = cx.args;
-    let who = Who { uid: cx.c.euid, gid: cx.c.egid, pid: cx.c.tgid as u32 };
+    let who = Who::of(&cx.c);
     let mut st = ST.lock();
     match a[0] {
-        FUSE_OP_MOUNT => return (mount_locked(&mut st, a[1] as u32, (a[2] as u32, (a[2] >> 32) as u32, a[3] != 0), who, fin).map_or_else(|e| e, |c| c as i64), 0),
+        FUSE_OP_MOUNT => return (mount_locked(&mut st, a[1] as u32, (a[2] as u32, (a[2] >> 32) as u32, a[3] != 0), who, viewer_of(&cx.c), fin).map_or_else(|e| e, |c| c as i64), 0),
         FUSE_OP_ABORT => {
             abort_locked(&mut st, a[1] as u16, fin);
             return (0, 0);
@@ -1390,7 +1428,7 @@ pub fn wait_miss(e: i64, call: &LxCall) -> bool {
     if !rerunnable(call.nr) {
         return false;
     }
-    let who = Who { uid: call.euid, gid: call.egid, pid: call.tgid as u32 };
+    let who = Who::of(call);
     let mut fin = Vec::new();
     {
         let mut st = ST.lock();
@@ -1824,7 +1862,7 @@ pub fn start(call: &LxCall, node: u64, req: Req, then: Then) -> Result<i64, i64>
     if !resendable {
         let _ = sys::lx_obj(LX_OBJ_PARTIAL, call.id, EIO as u64, 0);
     }
-    let who = Who { uid: call.euid, gid: call.egid, pid: call.tgid as u32 };
+    let who = Who::of(call);
     let mut fin = Vec::new();
     let now = (|| -> Result<Option<(i64, Vec<u8>, Option<Then>)>, i64> {
         let mut st = ST.lock();
