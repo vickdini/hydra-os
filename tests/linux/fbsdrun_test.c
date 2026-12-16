@@ -568,8 +568,43 @@ int main(int argc, char **argv)
         run(jc, out, sizeof out, 30);
         char pid[16];
         snprintf(pid, sizeof pid, "%d", (int)getpid());
-        char *je[] = { "/usr/sbin/jexec", "fxesc", "/tmp/fxescape", pid, hex[0] ? hex : "00", NULL };
+        /* (wave17 G17-A review 2: this process's group's cgroup.procs, opened here and read in
+         * the jail as descriptor 8: the text is made at the read, for the reader) */
+        char grp[300] = "/";
+        FILE *cf = fopen("/proc/self/cgroup", "r");
+        if (cf) {
+            char line[340];
+            while (fgets(line, sizeof line, cf))
+                if (!strncmp(line, "0::", 3)) {
+                    line[strcspn(line, "\n")] = 0;
+                    snprintf(grp, sizeof grp, "%s", line + 3);
+                }
+            fclose(cf);
+        }
+        char cgp[400];
+        snprintf(cgp, sizeof cgp, "/sys/fs/cgroup%s/cgroup.procs", strcmp(grp, "/") ? grp : "");
+        int cgfd = open(cgp, O_RDONLY);
+        int cgm = cgfd >= 0;
+        if (cgm && cgfd != 8) {
+            dup2(cgfd, 8);
+            close(cgfd);
+        }
+        if (!cgm)
+            check("fxescape: open this group's cgroup.procs", 0, -1, cgp);
+        char *je[] = { "/usr/sbin/jexec", "fxesc", "/tmp/fxescape", pid, hex[0] ? hex : "00", cgm ? "8" : NULL, NULL };
+        /* (wave17 G17-A review: a pidfd of this process, opened outside the jail, goes in
+         * as descriptor 9) */
+        int pfd = syscall(434, getpid(), 0);
+        if (pfd >= 0 && pfd != 9) {
+            dup2(pfd, 9);
+            close(pfd);
+        } else if (pfd == 9) {
+            fcntl(9, F_SETFD, 0);
+        }
         st = run(je, out, sizeof out, 60);
+        close(9);
+        if (cgm)
+            close(8);
         check("fxescape (a jailed root stays in its jail)", st == 0 && strstr(out, "FXESCAPE-DONE fails=0"), st, out);
         char *jr[] = { "/usr/sbin/jail", "-r", "fxesc", NULL };
         run(jr, out, sizeof out, 30);

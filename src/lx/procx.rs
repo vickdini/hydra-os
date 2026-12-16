@@ -51,8 +51,8 @@ mod glue {
         LxProcxIo, LX_PX_NET_NAMES, LX_PX_NS_NAMES, LX_PX_T_ASOUND, LX_PX_T_BOOTID, LX_PX_T_FILESYSTEMS, LX_PX_T_LOCKS, LX_PX_T_MOUNTINFO, LX_PX_T_MOUNTS, LX_PX_T_SWAPS, LX_PX_T_UUID,
     };
     use crate::ipc::protocol::LX_PX_T_PARTITIONS; // wave16 GD
-    use crate::lx::info::glue::{caller, is_service, out_bytes, target_caps, visible, Caller};
-    use crate::lx::info::{may_read, resolve_pid, to_caller, u32_list};
+    use crate::lx::info::glue::{caller, is_service, out_bytes, target_caps, Caller};
+    use crate::lx::info::{may_read, u32_list};
 
     const ESRCH: i64 = -3;
     const EFAULT: i64 = -14;
@@ -104,14 +104,17 @@ mod glue {
     }
 
     fn run(c: &Caller, what: u64, x: &mut LxProcxIo) -> i64 {
-        let pid = resolve_pid(x.pid, c.tgid, c.init);
+        // wave17 G17-A: the process as the caller names it (inward; 0: itself); one outside
+        // its view (its PID namespace, its jail) is not there
+        let named = if x.pid == 0 { Some(c.tgid) } else { c.view.inward_with(|| lx::proc::PROCS.lock(), x.pid) };
+        let pid = named.unwrap_or(crate::lx::procview::NO_PID);
         // (pid 1 is the kernel's on Hydra: its control group is the root's `init.scope`, as
         // the kernel copy answered; libsystemd reads it)
-        if what == LX_PX_CGROUP && pid == 1 && c.init.is_none() && lx::proc::PROCS.lock().get(&1).is_none() {
+        if what == LX_PX_CGROUP && pid == 1 && c.view.init().is_none() && lx::proc::PROCS.lock().get(&1).is_none() {
             return out_bytes(x.buf, x.cap, b"/init.scope");
         }
         if per_process(what) {
-            if pid > u32::MAX as u64 || is_service(pid) != Some(false) || !visible(pid, c.init, x.pid) || !crate::personality::fbsd_jail::sees(c.tgid, pid) {
+            if named.is_none() || pid > u32::MAX as u64 || is_service(pid) != Some(false) {
                 return ESRCH;
             }
             // (`exe` and `root` stay readable by everyone, as the kernel's copy had them:
@@ -171,13 +174,8 @@ mod glue {
                 x.out[4] = match pidfd {
                     // (-1 once the process has exited, as Linux reports it)
                     // (review 11-P 7: a process outside the reader's PID namespace shows as 0)
-                    Some(p) if crate::task::SCHEDULER.lock().with_process(p, |_| ()).is_some() => {
-                        if visible(p, c.init, 0) || p == c.tgid {
-                            to_caller(p, c.init) + 1
-                        } else {
-                            1
-                        }
-                    }
+                    // (wave17 G17-A: outward: 0 outside the reader's view)
+                    Some(p) if crate::task::SCHEDULER.lock().with_process(p, |_| ()).is_some() => c.view.outward_with(|| lx::proc::PROCS.lock(), p) + 1,
                     Some(_) => u64::MAX,
                     None => 0,
                 };
@@ -218,29 +216,20 @@ mod glue {
                 0
             }
             LX_PX_TASKS => {
-                let list: Vec<u64> = lx::proc::thread_ids_of(pid).into_iter().map(|t| to_caller(t, c.init)).collect();
+                let threads = lx::proc::thread_ids_of(pid);
+                let list: Vec<u64> = {
+                    let procs = lx::proc::PROCS.lock();
+                    threads.into_iter().map(|t| c.view.outward(&*procs, t)).filter(|&t| t != 0).collect()
+                };
                 if list.is_empty() {
                     return ESRCH;
                 }
                 out_bytes(buf, cap, &u32_list(&list))
             }
             LX_PX_PIDS => {
-                // (the processes of the caller's PID namespace, zombies too, by its IDs)
-                // wave13 GFX: a jailed caller lists its jail's processes (and those below)
-                let jails = crate::personality::fbsd_jail::view_of(c.tgid);
-                let mut list: Vec<u64> = {
-                    let procs = lx::proc::PROCS.lock();
-                    procs
-                        .values()
-                        .filter(|p| match c.init {
-                            None => true,
-                            Some(i) => p.pid == i || p.ns.pid_inits.contains(&i),
-                        })
-                        .filter(|p| jails.as_ref().map_or(true, |v| v.contains(&p.ns.jail)))
-                        .map(|p| to_caller(p.pid, c.init))
-                        .collect()
-                };
-                list.sort_unstable();
+                // (the processes of the caller's view, zombies too, by its IDs: its PID
+                // namespace's; a jailed caller's, its jail's and those below)
+                let list = c.view.list(&*lx::proc::PROCS.lock());
                 out_bytes(buf, cap, &u32_list(&list))
             }
             LX_PX_IDMAP => {
@@ -274,11 +263,11 @@ mod glue {
                     LX_PX_T_FILESYSTEMS => lx::admin::filesystems_text(),
                     LX_PX_T_SWAPS => lx::admin::swaps_text(),
                     LX_PX_T_PARTITIONS => lx::blockdev::partitions_text(), // wave16 GD
-                    LX_PX_T_LOCKS => lx::locks::proc_locks_view(|p| to_caller(p, c.init)),
+                    LX_PX_T_LOCKS => lx::locks::proc_locks_view(c.view),
                     LX_PX_T_BOOTID => lx::fs::uuid_text(true),
                     LX_PX_T_UUID => lx::fs::uuid_text(false),
                     LX_PX_T_MOUNTINFO | LX_PX_T_MOUNTS => {
-                        if pid > u32::MAX as u64 || is_service(pid) != Some(false) || !visible(pid, c.init, x.pid) || !crate::personality::fbsd_jail::sees(c.tgid, pid) {
+                        if named.is_none() || pid > u32::MAX as u64 || is_service(pid) != Some(false) {
                             return ESRCH;
                         }
                         if x.arg == LX_PX_T_MOUNTINFO {

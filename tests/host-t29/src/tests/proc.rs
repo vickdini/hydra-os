@@ -131,6 +131,27 @@ fn getppid_and_visible_pids_respect_pid_namespaces() {
     assert_eq!(getppid(), 1, "no process: 1");
 }
 
+/// wave17 G17-A bug (a): the process list (`/proc`'s, the macOS `kern.proc` list through
+/// `visible_pids`) of a jailed caller holds its jail's processes only.
+#[test]
+fn visible_pids_of_a_jailed_caller_are_its_jails() {
+    let _g = setup();
+    spawn(3040, 0);
+    spawn(3041, 3040);
+    spawn(3042, 3041);
+    crate::lx::procview_kernel::note_jail();
+    for p in [3041, 3042] {
+        with_proc(p, |p| p.ns.jail = 7);
+    }
+    run(3041);
+    assert_eq!(visible_pids(), vec![3041, 3042], "the jail's processes only");
+    run(3040);
+    assert_eq!(visible_pids(), vec![3040, 3041, 3042], "the host sees the jail");
+    for p in [3041, 3042] {
+        with_proc(p, |p| p.ns.jail = 0);
+    }
+}
+
 #[test]
 fn cpu_times_include_exited_threads_and_children() {
     let _g = setup();

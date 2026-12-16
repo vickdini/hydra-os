@@ -1829,7 +1829,8 @@ pub(crate) fn magic_fd_target(abs: &str) -> Option<(u64, usize, String)> {
 fn own_fd_number(abs: &str) -> Option<i32> {
     let (who, fd) = abs.strip_prefix("/dev/fd/").map(|n| ("self", n)).or_else(|| abs.strip_prefix("/proc/")?.split_once("/fd/"))?;
     let (_, pid) = super::proc::current_ids();
-    if who != "self" && who != "thread-self" && who.parse::<u64>().ok().map(super::ns::pid_from_caller) != Some(pid) {
+    // (wave17 G17-A: the caller's own view ID)
+    if who != "self" && who != "thread-self" && who.parse::<u64>().ok() != Some(crate::lx::procview_kernel::own_number(pid)) {
         return None;
     }
     let fd: i32 = fd.trim_end_matches('/').parse().ok()?;
@@ -1847,7 +1848,8 @@ pub(crate) fn fd_link(abs: &str) -> Option<String> {
     let rest = abs.strip_prefix("/proc/")?;
     let (who, fd) = rest.split_once("/fd/")?;
     let (_, pid) = super::proc::current_ids();
-    if who != "self" && who.parse::<u64>().ok().map(super::ns::pid_from_caller) != Some(pid) {
+    // (wave17 G17-A: the caller's own view ID)
+    if who != "self" && who.parse::<u64>().ok() != Some(crate::lx::procview_kernel::own_number(pid)) {
         return None;
     }
     let fd: usize = fd.parse().ok()?;

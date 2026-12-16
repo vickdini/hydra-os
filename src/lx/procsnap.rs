@@ -191,8 +191,8 @@ pub mod glue {
         pub egid: u32,
         /// Its effective capabilities (0 in a user namespace of its own).
         pub caps: u64,
-        /// Its PID namespace's init (`None`: the first namespace).
-        pub init: Option<u64>,
+        /// wave17 G17-A: its process view (PID namespace and jail).
+        pub view: crate::lx::procview::ProcView,
         /// It is in a user namespace of its own.
         pub in_userns: bool,
         /// Its IPC namespace (`/proc/sysvipc`).
@@ -253,7 +253,14 @@ pub mod glue {
         /// mechanism checks, for the process the snapshot names (as its opener named it).
         fn mech_write(&self, data: &[u8]) -> i64 {
             use crate::ipc::protocol::{LX_PSNAP_W_GIDMAP, LX_PSNAP_W_MAXUSERNS, LX_PSNAP_W_OOMADJ, LX_PSNAP_W_SETGROUPS, LX_PSNAP_W_UIDMAP};
-            let pid = crate::lx::info::resolve_pid(self.ident[1], self.opener.tgid, self.opener.init);
+            // (wave17 G17-A: as the opener named it: inward; one outside its view, none)
+            let pid = match self.ident[1] {
+                0 => self.opener.tgid,
+                who => match self.opener.view.inward_with(|| crate::compat::linux::proc::PROCS.lock(), who) {
+                    Some(p) => p,
+                    None => return -3, // ESRCH
+                },
+            };
             // (review: the process the file was opened for, not another under its ID)
             let start = crate::compat::linux::proc::PROCS.lock().get(&pid).filter(|p| !p.zombie).map_or(0, |p| p.start_time);
             if self.ident[3] != 0 && start != self.ident[3] {
@@ -698,9 +705,11 @@ pub mod glue {
         let (tgid, euid, egid, caps, in_userns) = crate::task::SCHEDULER
             .lock()
             .with_task_mut(TaskId(client), |t| (t.tgid, t.euid, t.egid, if t.caps.in_userns { 0 } else { t.caps.effective }, t.caps.in_userns))?;
-        let init = crate::lx::proc::pid_ns_init(tgid);
-        let ipc_ns = crate::compat::linux::proc::PROCS.lock().get(&tgid).map_or(0, |p| p.ns.ipc);
-        Some(Opener { tgid, euid, egid, caps, init, in_userns, ipc_ns })
+        let (view, ipc_ns) = {
+            let procs = crate::compat::linux::proc::PROCS.lock();
+            (crate::lx::procview::ProcView::of(&*procs, tgid), procs.get(&tgid).map_or(0, |p| p.ns.ipc))
+        };
+        Some(Opener { tgid, euid, egid, caps, view, in_userns, ipc_ns })
     }
 
     /// Installs a snapshot descriptor with `text` in thread `client`'s table.

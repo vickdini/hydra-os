@@ -21,6 +21,7 @@ use super::proc as mech;
 use super::ptrace_rules::{self as rules, Facts, Target, Who};
 use crate::ipc::protocol::LxProcIo;
 use crate::task::TaskId;
+use crate::lx::procview::ProcView;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use crate::compat::linux::proc::{Process, PROCS};
@@ -120,8 +121,10 @@ fn target_ex(id: u64, process: bool, me: u64, euid: u32, wait: bool, traceme: bo
     };
     let Some((tid, tgid, uid, gid, service, perm, eff)) = got else { return Ok(None) };
     let same = tgid == me;
-    // wave13 GFX (review): a process outside the caller's jail is not there
-    if !same && !procs(wait, |p| crate::personality::fbsd_jail::sees_in(p, me, tgid))? {
+    // wave13 GFX (review), wave17 G17-A: a process outside the caller's view (its jail,
+    // its PID namespace) is not there. Not for TRACEME: the tracer is the caller's parent,
+    // which Linux never hides for it (may_traceme decides)
+    if !same && !traceme && !procs(wait, |p| ProcView::of(p, me).sees(p, tgid))? {
         return Ok(None);
     }
     let (within, same_ns, owned) = if same {
@@ -142,9 +145,9 @@ fn thread_tgid(tid: u64) -> Option<u64> {
 }
 
 
-/// `process_vm_*`'s process: `pid` as caller process `me` names it (0: itself; a thread
-/// id: its process).
-fn vm_target(pid: u64, me: u64, init: Option<u64>, wait: bool) -> Result<u64, Miss> {
+/// `process_vm_*`'s process: `pid` as caller process `me` with view `view` names it (0:
+/// itself; a thread id: its process; wave17 G17-A: inward, one outside the view: `ESRCH`).
+fn vm_target(pid: u64, me: u64, view: ProcView, wait: bool) -> Result<u64, Miss> {
     let pid = pid as i32;
     if pid < 0 {
         return Err(Miss::Err(ESRCH));
@@ -152,13 +155,15 @@ fn vm_target(pid: u64, me: u64, init: Option<u64>, wait: bool) -> Result<u64, Mi
     if pid == 0 {
         return Ok(me);
     }
-    let sys = mech::pid_from_view(pid as u64, init);
+    let sys = inward(view, pid as u64, wait)?;
     let sys = if procs(wait, |p| p.get(&sys).map_or(true, |p| p.zombie))? { thread_tgid(sys).ok_or(Miss::Err(ESRCH))? } else { sys };
-    // wave13 GFX (review): not outside the caller's jail
-    if !procs(wait, |p| crate::personality::fbsd_jail::sees_in(p, me, sys))? {
-        return Err(Miss::Err(ESRCH));
-    }
     Ok(sys)
+}
+
+/// wave17 G17-A: view ID `id` the caller (view `view`) gave, as a system-wide ID; `ESRCH`
+/// when it names nothing in its view.
+fn inward(view: ProcView, id: u64, wait: bool) -> Result<u64, Miss> {
+    procs(wait, |p| view.inward(p, id))?.ok_or(Miss::Err(ESRCH))
 }
 
 /// The facts of call `nr` with arguments `a` made by thread `client`, as the kernel's code
@@ -183,14 +188,14 @@ pub fn gather_fast(nr: u64, a: &[u64; 6], client: u64, extra: u32) -> Option<Fac
 
 fn gather_in(nr: u64, a: &[u64; 6], client: u64, extra: u32, wait: bool) -> Result<Facts, Miss> {
     let (who, me) = who_of(client).ok_or(ESRCH)?;
-    let init = procs(wait, |p| p.get(&me).and_then(|p| p.ns.pid_inits.last().copied()))?;
+    let view = procs(wait, |p| ProcView::of(p, me))?; // wave17 G17-A
     let mut f = Facts { nr, who, ..Facts::default() };
     match nr {
         rules::NR_PTRACE => {
             f.kind = rules::ptrace_kind(a[0]);
             match f.kind {
                 rules::K_ATTACH | rules::K_SEIZE => {
-                    let tid = mech::pid_from_view(a[1] as i32 as i64 as u64, init);
+                    let tid = inward(view, a[1] as i32 as i64 as u64, wait)?;
                     f.t[0] = Some(target(tid, false, me, who.uid[1], wait)?.ok_or(ESRCH)?);
                     if f.kind == rules::K_SEIZE {
                         f.extra = a[3] as u32;
@@ -210,7 +215,7 @@ fn gather_in(nr: u64, a: &[u64; 6], client: u64, extra: u32, wait: bool) -> Resu
                 0 => rules::PERF_PID_SELF,
                 -1 => rules::PERF_PID_CPU,
                 p if p > 0 => {
-                    let sys = mech::pid_from_view(p as u64, init);
+                    let sys = procs(wait, |q| view.inward(q, p as u64))?.unwrap_or(crate::lx::procview::NO_PID);
                     f.t[0] = match procs(wait, |p| crate::compat::linux::proc::tgid_in(p, sys))? {
                         Some(g) => target(g, true, me, who.uid[1], wait)?,
                         None => None,
@@ -222,7 +227,7 @@ fn gather_in(nr: u64, a: &[u64; 6], client: u64, extra: u32, wait: bool) -> Resu
             f.extra = (extra & rules::PERF_KERNEL) | class << rules::PERF_PID_SHIFT;
         }
         rules::NR_PROCESS_VM_READV | rules::NR_PROCESS_VM_WRITEV => {
-            let pid = vm_target(a[0], me, init, wait)?;
+            let pid = vm_target(a[0], me, view, wait)?;
             f.t[0] = Some(target(pid, true, me, who.uid[1], wait)?.ok_or(ESRCH)?);
         }
         rules::NR_KCMP => {
@@ -231,7 +236,7 @@ fn gather_in(nr: u64, a: &[u64; 6], client: u64, extra: u32, wait: bool) -> Resu
                 if p <= 0 {
                     return Err(Miss::Err(ESRCH));
                 }
-                let tid = mech::pid_from_view(p as u64, init);
+                let tid = inward(view, p as u64, wait)?;
                 f.t[i] = Some(target(tid, false, me, who.uid[1], wait)?.ok_or(ESRCH)?);
             }
         }

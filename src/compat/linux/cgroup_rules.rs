@@ -18,7 +18,8 @@
 //!   `cgroup_procs_write_permission` once did, that the process's real or saved uid is the
 //!   writer's effective uid ([`may_move`]). "Privileged" (any group, any process) is root of
 //!   the initial user namespace outside any jail ([`super::cgroup`] decides it).
-//! - **Who sees which process** in `cgroup.procs`: its PID namespace ([`pid_visible`]).
+//! - **Who sees which process** in `cgroup.procs`: the caller's process view
+//!   (`lx::procview`, wave 17).
 //! - **`populated`** in `cgroup.events`: the group or a group below it has a live process
 //!   ([`populated`]).
 
@@ -198,15 +199,6 @@ pub fn may_move(groups: &Groups, privileged: bool, euid: u32, target: (u32, u32)
         return Err(EACCES);
     }
     Ok(())
-}
-
-/// Whether a caller whose PID namespace's init is `caller_init` (`None`: the initial one)
-/// sees process `pid`, which is in the PID namespaces whose inits are `target_inits`.
-pub fn pid_visible(caller_init: Option<u64>, pid: u64, target_inits: &[u64]) -> bool {
-    match caller_init {
-        None => true,
-        Some(i) => pid == i || target_inits.contains(&i),
-    }
 }
 
 /// The process ID a write to `cgroup.procs` names (`"0"`: the writer; surrounding white

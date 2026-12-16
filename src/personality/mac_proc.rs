@@ -68,14 +68,23 @@ fn inner(a: [u64; 6]) -> Result<i64, i64> {
         pcall::LISTPIDS => {
             // (type, typeinfo) = (pid, flavor) here, as libproc passes them
             let mine = my_facts();
+            // (the list holds view IDs: the caller is there by its own number)
+            let own = crate::lx::procview_kernel::own_number(me);
+            // (wave17 G17-A review L4: a listed process's parent as the caller numbers it)
+            let view = crate::lx::procview::ProcView::current();
+            let parent_in_view = |p: u64| -> u64 {
+                let procs = crate::compat::linux::proc::PROCS.lock();
+                let parent = view.inward(&*procs, p).and_then(|s| procs.get(&s)).map_or(0, |q| q.ppid);
+                view.outward(&*procs, parent)
+            };
             let pids: Vec<u32> = crate::compat::linux::proc::visible_pids()
                 .into_iter()
                 .filter(|&p| {
-                    if p == me {
+                    if p == own {
                         ml::listpids_match(pid, flavor, &mine).unwrap_or(false)
                     } else {
                         // others: by pid only, for the types that need no credentials
-                        pid == ml::ptype::ALL_PIDS || (pid == ml::ptype::PPID_ONLY && crate::compat::linux::proc::parent_of(p) == flavor as u32 as u64)
+                        pid == ml::ptype::ALL_PIDS || (pid == ml::ptype::PPID_ONLY && parent_in_view(p) == flavor as u32 as u64)
                     }
                 })
                 .map(|p| p as u32)
@@ -92,8 +101,9 @@ fn inner(a: [u64; 6]) -> Result<i64, i64> {
             Ok(b.len() as i64)
         }
         pcall::PIDINFO => {
+            // (a view ID: the caller by its own number; wave17 G17-A review L4)
             let target = pid as u32 as u64;
-            if target != me && target != 0 {
+            if target != crate::lx::procview_kernel::own_number(me) && target != 0 {
                 return Err(ESRCH);
             }
             let _ = arg;

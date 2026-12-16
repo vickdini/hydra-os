@@ -2780,7 +2780,7 @@ impl Scheduler {
         let robust = self.tasks[idx].robust_list;
         if robust != 0 && own_space {
             let space = crate::compat::linux::futex::key_for_task(&self.tasks[idx], 0).space;
-            let tid = crate::lx::proc::pid_view_own(self.tasks[idx].id.0) as u32 & 0x3FFF_FFFF; // wave16 GS: its own number
+            let tid = crate::lx::procview_kernel::own_number(self.tasks[idx].id.0) as u32 & 0x3FFF_FFFF; // wave16 GS: its own number
             for id in crate::compat::linux::futex::exit_robust_list(robust, tid, space) {
                 self.wake_task(id.0);
             }

@@ -12,6 +12,12 @@ pub mod personality {
     pub mod fbsd_jail_rules;
 }
 
+/// wave17 G17-A: the process view's core (the jail rule "can this jail see that one").
+pub mod lx {
+    #[path = "../../../../src/lx/procview.rs"]
+    pub mod procview;
+}
+
 /// net-server's virtual links and routes (VNET).
 #[path = "../../../userland/drivers/net-server/src/vnet.rs"]
 pub mod vnet;

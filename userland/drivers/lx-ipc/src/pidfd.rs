@@ -79,6 +79,16 @@ pub fn open(cx: &Cx) -> (i64, u64) {
     if flags & !PIDFD_NONBLOCK != 0 || pid as i64 <= 0 {
         return (EINVAL, 0);
     }
+    // wave17 G17-A review: pidfd_open's pid is the caller's view ID (the kernel's
+    // `LX_KCALL_PIDFD` passes a system-wide one): the kernel's process view names it
+    let pid = if cx.nr == 434 {
+        match sys::lx_obj(LX_OBJ_PROC, pid, LX_OBJ_PROC_NAMED | cx.id, 0) {
+            Ok(v) => v >> 2,
+            Err(e) => return (e, 0),
+        }
+    } else {
+        pid
+    };
     (open_for(cx, pid, flags), 0)
 }
 

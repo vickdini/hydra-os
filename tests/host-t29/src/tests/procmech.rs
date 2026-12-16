@@ -5,6 +5,8 @@
 use super::common::*;
 use crate::compat::linux::ns::Ns;
 use crate::lx::proc::{self as mech, rules, Creds, NsChange, NsIds, NsKind, Pgrp, Tree};
+use crate::lx::procview::ProcView;
+use crate::lx::procview_kernel::{number_task, own_number};
 
 const EPERM: i64 = -1;
 const ESRCH: i64 = -3;
@@ -172,7 +174,7 @@ fn pgrp_signal_posts_to_live_members() {
     assert_eq!(mech::pgrp_signal(4242, None, 12), 0);
 }
 
-// ---------------------------------------------------------------- tree and PID view
+// ---------------------------------------------------------------- tree and process view
 
 #[test]
 fn tree_and_pid_view() {
@@ -183,28 +185,33 @@ fn tree_and_pid_view() {
     let t = mech::task_tree(7031).expect("tree");
     assert_eq!(t, Tree { ppid: 7030, pgid: 7030, sid: 7030, threads: 2, start: t.start, zombie: false, pid_inits: vec![] });
     assert!(mech::task_tree(4242).is_none());
-    assert_eq!(mech::pid_ns_init(7031), None, "the first namespace");
     crate::compat::linux::proc::PROCS.lock().get_mut(&7031).unwrap().ns.pid_inits = vec![7031];
-    assert_eq!(mech::pid_ns_init(7031), Some(7031));
     assert_eq!(mech::task_tree(7031).unwrap().pid_inits, vec![7031]);
-    // wave16 GS: the namespace's tasks get numbers of their own (1 for the init, 2 for
-    // its thread); a task outside is 0 there, a free number names nothing
+    // wave16 GS, wave17 G17-A: through the process view's kernel adapter on the real
+    // table: the namespace's tasks get numbers of their own (1 for the init, 2 for its
+    // thread); a task outside is 0 there, a free number names nothing
     {
         let procs = crate::compat::linux::proc::PROCS.lock();
-        mech::pid_view_add(7031, &[7031], &procs);
-        mech::pid_view_add(7032, &[7031], &procs);
+        number_task(7031, &[7031], &procs);
+        number_task(7032, &[7031], &procs);
     }
-    assert_eq!(mech::pid_to_view(7031, Some(7031)), 1);
-    assert_eq!(mech::pid_to_view(7032, Some(7031)), 2);
-    assert_eq!(mech::pid_view_own(7032), 2);
-    assert_eq!(mech::pid_to_view(7030, Some(7031)), 0);
-    assert_eq!(mech::pid_to_view(7031, None), 7031);
-    assert_eq!(mech::pid_from_view(1, Some(7031)), 7031);
-    assert_eq!(mech::pid_from_view(2, Some(7031)), 7032);
-    assert_eq!(mech::pid_from_view(5, Some(7031)), mech::pidview::NO_PID);
-    assert_eq!(mech::pid_from_view(1, None), 1);
-    assert_eq!(mech::pid_view_chain(7032, &[7031], None), vec![7032, 2]);
-    assert_eq!(mech::pid_view_chain(7032, &[7031], Some(7031)), vec![2]);
+    assert_eq!(own_number(7032), 2);
+    let procs = crate::compat::linux::proc::PROCS.lock();
+    let inside = ProcView::of(&*procs, 7031);
+    assert_eq!(inside, ProcView::new(Some(7031), 0));
+    assert_eq!(ProcView::of(&*procs, 7032), inside, "a thread has its process's view");
+    assert_eq!(inside.outward(&*procs, 7031), 1);
+    assert_eq!(inside.outward(&*procs, 7032), 2);
+    assert_eq!(inside.outward(&*procs, 7030), 0);
+    assert_eq!(ProcView::HOST.outward(&*procs, 7031), 7031);
+    assert_eq!(inside.inward(&*procs, 1), Some(7031));
+    assert_eq!(inside.inward(&*procs, 2), Some(7032));
+    assert_eq!(inside.inward(&*procs, 5), None);
+    assert_eq!(ProcView::HOST.inward(&*procs, 1), Some(1));
+    let outside = ProcView::of(&*procs, 7030);
+    assert!(outside.is_host());
+    assert_eq!(outside.chain(&*procs, 7032), vec![7032, 2]);
+    assert_eq!(inside.chain(&*procs, 7032), vec![2]);
 }
 
 // ---------------------------------------------------------------- limits

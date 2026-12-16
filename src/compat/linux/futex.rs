@@ -497,9 +497,27 @@ fn lock_pi(uaddr: u64, deadline: Option<u64>, private: bool, try_only: bool) -> 
     let key = key_for(uaddr, private);
     let (tid, _) = super::proc::current_ids();
     // wave16 GS: the lock word holds the owner's number in its PID namespace
-    let tid = crate::lx::proc::pid_view_own(tid) as u32 & FUTEX_TID_MASK;
+    let tid = crate::lx::procview_kernel::own_number(tid) as u32 & FUTEX_TID_MASK;
     let me = crate::task::SCHEDULER.lock().current_task_id();
+    // wave17 G17-A: the owner word is a view ID (inward)
+    let view = crate::lx::procview::ProcView::current();
     loop {
+        // wave17 G17-A review: whether the word's owner lives, found before the bucket lock
+        // (neither the process table nor the scheduler is taken under it); the word is read
+        // again under the lock and a changed owner starts over
+        let seen = match read_word(uaddr) {
+            Ok(v) => v & FUTEX_TID_MASK,
+            Err(e) => return e,
+        };
+        let seen_alive = if seen == 0 || seen == tid {
+            true
+        } else {
+            let sys = {
+                let procs = super::proc::PROCS.lock();
+                view.inward(&*procs, seen as u64)
+            };
+            sys.is_some_and(|o| crate::task::is_task_alive(TaskId(o)))
+        };
         {
             let mut fq = bucket(&key).lock();
             let v = match read_word(uaddr) {
@@ -507,9 +525,12 @@ fn lock_pi(uaddr: u64, deadline: Option<u64>, private: bool, try_only: bool) -> 
                 Err(e) => return e,
             };
             let owner = v & FUTEX_TID_MASK;
+            if owner != seen {
+                continue;
+            }
             // An owner that does not exist: Linux answers ESRCH (a robust mutex's dying owner
             // released it through its robust list, see exit_robust_list)
-            if owner != 0 && owner != tid && !crate::task::is_task_alive(TaskId(super::ns::pid_from_caller(owner as u64))) {
+            if owner != 0 && owner != tid && !seen_alive {
                 fq.remove(me, key);
                 return ESRCH;
             }
@@ -659,7 +680,7 @@ pub fn exit_robust_list(head: u64, tid: u32, space: u64) -> Vec<TaskId> {
 pub fn exit_robust_list_current() {
     let Some((head, tid)) = crate::task::with_current_task_mut(|t| (t.robust_list, t.id.0)) else { return };
     if head != 0 {
-        let ids = exit_robust_list(head, crate::lx::proc::pid_view_own(tid) as u32 & FUTEX_TID_MASK, current_space()); // wave16 GS
+        let ids = exit_robust_list(head, crate::lx::procview_kernel::own_number(tid) as u32 & FUTEX_TID_MASK, current_space()); // wave16 GS
         wake_ids(&ids);
     }
 }
@@ -678,7 +699,7 @@ pub fn exit_robust_list_current() {
 fn unlock_pi(uaddr: u64, private: bool) -> i64 {
     let key = key_for(uaddr, private);
     let (tid, _) = super::proc::current_ids();
-    let tid = crate::lx::proc::pid_view_own(tid) as u32 & FUTEX_TID_MASK; // wave16 GS
+    let tid = crate::lx::procview_kernel::own_number(tid) as u32 & FUTEX_TID_MASK; // wave16 GS
     let ids = {
         let mut fq = bucket(&key).lock();
         loop {

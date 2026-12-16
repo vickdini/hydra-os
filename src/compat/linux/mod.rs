@@ -255,8 +255,9 @@ fn ident_answers() -> Option<[u64; 8]> {
         return None;
     }
     let answers = [
-        ns::pid_to_caller(tgid),
-        ns::pid_to_caller(tid),
+        // (wave17 G17-A: the task's own view IDs: its numbers in its own PID namespace)
+        crate::lx::procview_kernel::own_number(tgid),
+        crate::lx::procview_kernel::own_number(tid),
         proc::getppid() as u64,
         ns::id_for_caller(ids[0], false) as u64,
         ns::id_for_caller(ids[1], true) as u64,
@@ -1131,12 +1132,12 @@ pub(crate) fn dispatch_checked(frame: &mut SyscallFrame) -> i64 {
 
         SYS_GETPID => {
             let tgid = crate::task::with_current_task_mut(|t| t.tgid).unwrap_or(0);
-            ns::pid_to_caller(tgid) as i64
+            crate::lx::procview_kernel::own_number(tgid) as i64 // wave17 G17-A
         }
 
         SYS_GETTID => {
             let tid = crate::task::SCHEDULER.lock().current_task_id().0;
-            ns::pid_to_caller(tid) as i64
+            crate::lx::procview_kernel::own_number(tid) as i64 // wave17 G17-A
         }
 
         SYS_CLONE => {
@@ -2018,12 +2019,19 @@ fn sys_clone3(frame: &mut SyscallFrame, args_ptr: u64, size: u64) -> i64 {
     if child > 0 && flags & CLONE_CLEAR_SIGHAND != 0 {
         proc::reset_handlers(child as u64);
     }
-    // wave16 GS: the child as the caller's PID namespace shows it
+    // wave16 GS: the child as the caller's view shows it (wave17 G17-A: outward)
     if child > 0 {
-        ns::pid_to_caller(child as u64) as i64
+        child_seen(child as u64)
     } else {
         child
     }
+}
+
+/// wave17 G17-A: a new child's (or thread's) ID as the calling parent's view shows it
+/// (outward): its number in the parent's PID namespace.
+fn child_seen(child: u64) -> i64 {
+    let view = crate::lx::procview::ProcView::current();
+    view.outward_with(|| proc::PROCS.lock(), child) as i64
 }
 
 /// Dispatches frame-dependent process lifecycle and signal system calls.
@@ -2051,9 +2059,8 @@ fn dispatch_process_calls(frame: &mut SyscallFrame, num: u64, a: [u64; 6]) -> Op
         130 => proc::sys_rt_sigsuspend(a[0], a[1]),
         131 => proc::sys_sigaltstack(a[0], a[1], frame.rsp),
         61 => {
-            let pid = a[0] as i32 as i64;
-            let pid = if pid > 0 { ns::pid_from_caller(pid as u64) as i64 } else { pid };
-            proc::sys_wait4(pid, a[1], a[2], a[3])
+            // (wave17 G17-A: the selector as the caller names it; sys_wait4 asks the view)
+            proc::sys_wait4(a[0] as i32 as i64, a[1], a[2], a[3])
         }
         247 => proc::sys_waitid(a[0], a[1], a[2], a[3]),
         59 => {
@@ -2075,9 +2082,9 @@ fn dispatch_process_calls(frame: &mut SyscallFrame, num: u64, a: [u64; 6]) -> Op
             if pidfd_ptr.is_some() && args[0] & CLONE_PARENT_SETTID != 0 {
                 return Some(-EINVAL);
             }
-            // wave16 GS: the child as the caller's PID namespace shows it
+            // wave16 GS: the child as the caller's view shows it (wave17 G17-A: outward)
             match do_clone(frame, args, pidfd_ptr) {
-                c if c > 0 => ns::pid_to_caller(c as u64) as i64,
+                c if c > 0 => child_seen(c as u64),
                 e => e,
             }
         }

@@ -340,9 +340,6 @@ pub mod proc {
     pub fn thread_ids_of(pid: u64) -> Vec<u64> {
         PROCS.lock().get(&pid).map(|p| p.threads.clone()).unwrap_or_default()
     }
-    pub fn visible_pids() -> Vec<u64> {
-        PROCS.lock().values().filter(|p| !p.zombie).map(|p| p.pid).collect()
-    }
     pub fn oom_file_text(pid: u64, file: &str) -> Option<alloc::string::String> {
         let adj = PROCS.lock().get(&pid)?.oom_adj;
         Some(match file {
@@ -373,12 +370,6 @@ pub mod ns {
     pub struct Ns {
         pub mnt: u64,
         pub pid_inits: Vec<u64>,
-    }
-    pub fn pid_from_caller(id: u64) -> u64 {
-        id
-    }
-    pub fn pid_to_caller(id: u64) -> u64 {
-        id
     }
     pub fn is_ns_file(rest: &str) -> bool {
         let Some((who, file)) = rest.split_once('/') else { return false };

@@ -1,10 +1,11 @@
 //! `src/compat/linux/ns.rs`: user, PID, network, mount, IPC, UTS and cgroup namespaces
-//! (clone/unshare/setns rules, ID maps, the /proc files, PID translation).
+//! (clone/unshare/setns rules, ID maps, the /proc files, the process view they give).
 
 use super::common::*;
 use crate::compat::linux::ns::{self, *};
 use crate::fs::FileDescriptor;
 use crate::task::with_current_fds_mut;
+use crate::lx::procview::{ProcView, NO_PID};
 use alloc::sync::Arc;
 
 const EPERM: i64 = -1;
@@ -34,6 +35,17 @@ fn caps(pid: u64, c: u64) {
 
 fn ns_of(pid: u64) -> ns::Ns {
     linux::proc::PROCS.lock().get(&pid).unwrap().ns.clone()
+}
+
+/// wave17 G17-A: system-wide ID `sys` as the running process sees it (the process view's
+/// outward rule: 0 outside its view).
+fn shown(sys: u64) -> u64 {
+    ProcView::current().outward(&*linux::proc::PROCS.lock(), sys)
+}
+
+/// wave17 G17-A: the task the running process names `id` (inward; `NO_PID`: none).
+fn named(id: u64) -> u64 {
+    ProcView::current().inward(&*linux::proc::PROCS.lock(), id).unwrap_or(NO_PID)
 }
 
 /// Opens `/proc/<who>/ns/<kind>` as a descriptor of the current process.
@@ -70,11 +82,12 @@ fn clone_into_new_namespaces() {
     assert_eq!(fake::task(711, |t| (t.caps.in_userns, t.caps.effective)), Some((true, (1 << 41) - 1)));
     // The child sees itself as PID 1, its parent as is
     run(711);
-    assert_eq!(pid_to_caller(711), 1);
-    assert_eq!(pid_from_caller(1), 711);
+    assert_eq!(shown(711), 1);
+    assert_eq!(named(1), 711);
     // (wave16 GS: the parent is outside: 0; a number no task has: nothing)
-    assert_eq!(pid_to_caller(710), 0);
-    assert_eq!(pid_from_caller(5), crate::lx::proc::pidview::NO_PID);
+    assert_eq!(shown(710), 0);
+    assert_eq!(named(5), NO_PID);
+    assert_eq!(named(710), NO_PID, "a system-wide ID is no name inside");
     assert!(net_isolated());
     assert_eq!(ipc_ns(), n.ipc);
     // A thread or a clone without namespace flags changes nothing
@@ -85,7 +98,8 @@ fn clone_into_new_namespaces() {
     // In the parent: nothing changed
     run(710);
     assert!(!net_isolated());
-    assert_eq!(pid_to_caller(711), 711);
+    assert_eq!(shown(711), 711);
+    assert_eq!(named(711), 711);
 }
 
 #[test]
@@ -99,7 +113,10 @@ fn unshare_rules() {
     add_thread(720, 721);
     assert_eq!(sys_unshare(CLONE_NEWUSER), EINVAL, "two threads");
     remove_thread(720, 721);
+    let epoch = linux::ident_epoch();
     assert_eq!(sys_unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS), 0);
+    // wave17 G17-A: the identity caches (which hold the process view) are refreshed
+    assert!(linux::ident_epoch() > epoch, "unshare(CLONE_NEWPID) bumps the identity epoch");
     let n = ns_of(720);
     assert!(n.user.is_some() && n.net != 0 && n.mnt != 0 && n.uts != 0);
     assert_eq!(n.pid, 0, "a new PID namespace is for the children");
@@ -121,7 +138,7 @@ fn unshare_rules() {
     assert_eq!(check_fork(), Err(ENOMEM));
     run(723);
     assert_eq!(check_fork(), Err(ENOMEM));
-    assert_eq!(pid_from_caller(1), 722);
+    assert_eq!(named(1), 722);
 }
 
 fn remove_thread(pid: u64, tid: u64) {
@@ -324,7 +341,10 @@ fn setns_user_and_pid_namespaces() {
     assert_eq!(sys_setns(3, CLONE_NEWUSER), EINVAL, "already in it");
     // PID namespace: for children, only one below ours
     open_ns(4, "772", "pid");
+    let epoch = linux::ident_epoch();
     assert_eq!(sys_setns(4, 0), 0);
+    // wave17 G17-A: the identity caches (which hold the process view) are refreshed
+    assert!(linux::ident_epoch() > epoch, "setns to a PID namespace bumps the identity epoch");
     assert_eq!(ns_of(770).pid_for_children, Some(ns_of(772).pid));
     open_ns(5, "770", "pid");
     assert_eq!(sys_setns(5, 0), 0, "our own PID namespace: children stay in it");

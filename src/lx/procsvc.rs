@@ -146,8 +146,13 @@ fn run(client: u64, tgid: u64, sub: u64, x: &mut LxProcIo) -> i64 {
             }
         }
         LXP_PID_GET => {
-            let sys = mech::pid_from_view(a[0], mech::pid_ns_init(tgid));
-            match crate::compat::linux::proc::tgid_of(sys).filter(|&p| crate::personality::fbsd_jail::sees(tgid, p)) {
+            // (wave17 G17-A: inward for the requester: one outside its view, ESRCH)
+            let found = {
+                let procs = crate::compat::linux::proc::PROCS.lock();
+                let view = crate::lx::procview::ProcView::of(&*procs, tgid);
+                view.inward(&*procs, a[0]).and_then(|sys| crate::compat::linux::proc::tgid_in(&procs, sys))
+            };
+            match found {
                 Some(p) => {
                     x.a[0] = p;
                     0

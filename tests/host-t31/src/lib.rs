@@ -1075,12 +1075,11 @@ pub mod ipc {
 
 /// *stub* The Linux server's kernel side (`src/lx`).
 pub mod lx {
-    /// *stub* wave16 GS: PID namespace numbering (none on the host).
-    pub mod proc {
-        pub fn pid_view_own(id: u64) -> u64 {
-            id
-        }
-    }
+    /// wave17 G17-A: the process view's core, and the host stand-in for its kernel adapter.
+    #[path = "../../../../src/lx/procview.rs"]
+    pub mod procview;
+    #[path = "../../../host-w17-a/src/host_adapter.rs"]
+    pub mod procview_kernel;
     #[path = "../../../../src/lx/restart_policy.rs"]
     pub mod restart_policy;
     pub fn init() {

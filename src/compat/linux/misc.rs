@@ -107,9 +107,13 @@ fn personality(persona: u64) -> i64 {
 
 /// `sched_rr_get_interval(2)`: the scheduler's time slice.
 fn sched_rr_get_interval(pid: u64, ts: u64) -> i64 {
-    let pid = super::ns::pid_from_caller(pid);
-    if pid != 0 && !super::proc::process_exists(pid) {
-        return ESRCH;
+    // wave17 G17-A: inward (one outside the caller's view: ESRCH)
+    if pid != 0 {
+        let view = crate::lx::procview::ProcView::current();
+        let procs = super::proc::PROCS.lock();
+        if !view.inward(&*procs, pid).is_some_and(|p| procs.contains_key(&p)) {
+            return ESRCH;
+        }
     }
     let ns = crate::task::scheduler::DEFAULT_TIMESLICE_TICKS as u64 * 1_000_000_000 / crate::arch::pit::frequency_hz().max(1);
     let mut b = [0u8; 16];

@@ -235,7 +235,7 @@ pub fn link(cx: &Cx) -> Result<i64, i64> {
 }
 
 /// The open file `path` names when it is the caller's own `/proc/self/fd/N` (or
-/// `thread-self`, or its process id) followed: its handle (a pool object in the initial
+/// `thread-self`, or its own process number) followed: its handle (a pool object in the initial
 /// namespace), or `None` for any other path. A descriptor that is no such handle: the
 /// kernel's.
 fn proc_fd_link(cx: &Cx, path: &[u8], follow: bool) -> Result<Option<Node>, i64> {
@@ -246,7 +246,8 @@ fn proc_fd_link(cx: &Cx, path: &[u8], follow: bool) -> Result<Option<Node>, i64>
     let Some(i) = rest.iter().position(|&b| b == b'/') else { return Ok(None) };
     let (who, tail) = (&rest[..i], &rest[i + 1..]);
     let Some(num) = tail.strip_prefix(b"fd/") else { return Ok(None) };
-    let own = who == b"self" || who == b"thread-self" || core::str::from_utf8(who).ok().and_then(|w| w.parse::<u64>().ok()) == Some(cx.c.tgid);
+    // (wave17 G17-A: its own number in its process view, not its system-wide ID)
+    let own = cx.c.names_self(who);
     let Some(fd) = core::str::from_utf8(num).ok().and_then(|n| n.parse::<u32>().ok()) else { return Ok(None) };
     if !own {
         return Ok(None);

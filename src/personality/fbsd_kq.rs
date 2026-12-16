@@ -647,8 +647,9 @@ pub fn kevent_core(kq: &Arc<Kqueue>, raw: &[u8], nevents: usize, deadline: Optio
                 if !kq.watches_procs.swap(true, Ordering::Relaxed) {
                     PROC_WATCH.fetch_add(1, Ordering::Relaxed);
                 }
-                // (wave13 GFX: not a process outside the caller's jail)
-                t.proc_exists = proc_state(c.ident).0 && super::fbsd_jail::sees_id(c.ident);
+                // (wave13 GFX, wave17 G17-A: not a process outside the caller's view)
+                let view = crate::lx::procview::ProcView::current();
+                t.proc_exists = proc_state(c.ident).0 && view.sees(&*crate::compat::linux::proc::PROCS.lock(), c.ident);
             }
             let r = if c.filter == filt::SIGNAL && sig == 0 {
                 Err(EINVAL)

@@ -14,5 +14,6 @@ mod other;
 mod proc;
 mod process;
 mod procmech;
+mod procview; // wave17 G17-A review: the process view's kernel adapter
 mod ptrace;
 mod trace; // wave10 G8-1

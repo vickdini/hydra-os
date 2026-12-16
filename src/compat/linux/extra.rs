@@ -18,6 +18,7 @@ use spin::Mutex;
 
 use super::vfs::{copy_in, copy_out};
 use crate::fs::FileDescriptor;
+use crate::lx::procview::ProcView;
 
 const EPERM: i64 = -1;
 const ESRCH: i64 = -3;
@@ -396,8 +397,14 @@ fn target_pid(pid: u64) -> Result<u64, i64> {
     if pid == 0 {
         return Ok(super::proc::current_ids().1);
     }
-    let sys = super::ns::pid_from_caller(pid as u64);
-    if super::proc::PROCS.lock().get(&sys).map_or(true, |p| p.zombie) {
+    // wave17 G17-A: inward (one outside the caller's view: ESRCH)
+    let view = ProcView::current();
+    let (sys, gone) = {
+        let procs = super::proc::PROCS.lock();
+        let sys = view.inward(&*procs, pid as u64).ok_or(ESRCH)?;
+        (sys, procs.get(&sys).map_or(true, |p| p.zombie))
+    };
+    if gone {
         // Maybe a thread ID: its process
         return with_thread(sys, |t| t.tgid).ok_or(ESRCH);
     }
@@ -824,13 +831,14 @@ fn kcmp(pid1: u64, pid2: u64, kind: u64, idx1: u64, idx2: u64) -> i64 {
     if kind > KCMP_EPOLL_TFD {
         return EINVAL;
     }
-    // Thread IDs are allowed: their tasks are looked up directly
+    // Thread IDs are allowed: their tasks are looked up directly (wave17 G17-A: inward)
+    let view = ProcView::current();
     let resolve = |p: u64| -> Result<u64, i64> {
         let p = p as i32;
         if p <= 0 {
             return Err(ESRCH);
         }
-        Ok(super::ns::pid_from_caller(p as u64))
+        view.inward_with(|| super::proc::PROCS.lock(), p as u64).ok_or(ESRCH)
     };
     let (a, b) = match (resolve(pid1), resolve(pid2)) {
         (Ok(a), Ok(b)) => (a, b),
@@ -912,8 +920,10 @@ fn sched_target(pid: u64) -> Result<u64, i64> {
     if pid == 0 {
         return Ok(super::proc::current_ids().0);
     }
-    let tid = super::ns::pid_from_caller(pid as u64);
-    if with_thread(tid, |_| ()).is_none() || !crate::personality::fbsd_jail::sees_id(tid) {
+    // wave17 G17-A: inward (one outside the caller's view: ESRCH)
+    let view = ProcView::current();
+    let tid = view.inward_with(|| super::proc::PROCS.lock(), pid as u64).ok_or(ESRCH)?;
+    if with_thread(tid, |_| ()).is_none() {
         return Err(ESRCH);
     }
     Ok(tid)

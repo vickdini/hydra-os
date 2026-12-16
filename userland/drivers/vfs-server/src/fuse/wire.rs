@@ -408,10 +408,12 @@ pub struct ConnRec {
     pub owner: (u32, u32, bool),
     pub max_write: u32,
     pub next_unique: u64,
+    /// wave17 G17-A review: the mounter's process view as one word (0: the host's).
+    pub view: u64,
 }
 
 /// Bytes of a [`ConnRec`].
-pub const CONN_REC: usize = 32;
+pub const CONN_REC: usize = 40;
 
 impl ConnRec {
     pub fn encode(&self) -> [u8; CONN_REC] {
@@ -423,6 +425,7 @@ impl ConnRec {
         b[12..16].copy_from_slice(&self.owner.1.to_le_bytes());
         b[16..20].copy_from_slice(&self.max_write.to_le_bytes());
         b[24..32].copy_from_slice(&self.next_unique.to_le_bytes());
+        b[32..40].copy_from_slice(&self.view.to_le_bytes());
         b
     }
 
@@ -444,6 +447,7 @@ impl ConnRec {
             owner: (u32_at(b, 8), u32_at(b, 12), b[2] & 4 != 0),
             max_write: u32_at(b, 16).clamp(4096, 128 * 1024),
             next_unique: u64_at(b, 24),
+            view: u64_at(b, 32),
         })
     }
 }

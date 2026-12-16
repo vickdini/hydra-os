@@ -664,6 +664,9 @@ fn readlink(cx: &Cx, target: Target) -> Option<i64> {
         }
         Target::Link(who, l) => match link_text(cx.id, who, l) {
             Ok(t) => t,
+            // (wave17 G17-A: a process that is not there, or outside the caller's view: its
+            // directory is missing, as for every other call under it)
+            Err(ESRCH) => return Some(ENOENT),
             Err(e) => return Some(e),
         },
         Target::File(_) | Target::Dir(_) | Target::Mem(_) => return Some(EINVAL),
@@ -678,7 +681,7 @@ fn readlink(cx: &Cx, target: Target) -> Option<i64> {
 fn own_pid(cx: &Cx) -> u64 {
     // wave16 GS: the kernel's own number of the caller (its getpid): in a PID namespace it
     // differs from the system-wide one, also on calls that carry no namespace ids
-    if cx.c.in_pid_ns() {
+    if cx.c.in_own_view() {
         return cx.c.own_pid();
     }
     if cx.c.pid_ns == 0 {
@@ -693,7 +696,7 @@ fn own_pid(cx: &Cx) -> u64 {
 /// wave16 GS: the caller's thread ID as its PID namespace shows it (`/proc/thread-self`);
 /// an error rather than the system-wide ID when the kernel cannot tell (review).
 fn own_tid(cx: &Cx) -> Result<u64, i64> {
-    if !cx.c.in_pid_ns() && cx.c.pid_ns == 0 {
+    if !cx.c.in_own_view() && cx.c.pid_ns == 0 {
         return Ok(cx.c.tid);
     }
     match hydra_rt::sys::lx_obj(LX_INFO_PIDVIEW, cx.id, cx.c.tid, 0) {
