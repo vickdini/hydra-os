@@ -117,11 +117,12 @@ struct Conn {
     /// wave11 GF: program calls whose walk reached the mount before the daemon answered INIT
     /// (they run again after it).
     init_waits: Vec<LxCall>,
-    /// wave17 G17-A: the mounting process (system-wide ID) when its process view is not the
-    /// host's: a request's pid is the requester as that view shows it ([`LX_INFO_PIDVIEW`]:
-    /// its number in the mounter's PID namespace, 0 outside it). `None`: the system-wide ID
-    /// is what the mounter sees. (Not kept over a restart of this service: a connection
-    /// taken over shows system-wide IDs.)
+    /// wave17 G17-A: the mounter's process view (as one word, [`pidview_word`]) when it is
+    /// not the host's, recorded at mount time: a request's pid is the requester as that
+    /// view shows it ([`LX_INFO_PIDVIEW`]: its number in the mounter's PID namespace, 0
+    /// outside it), also after the mounter exited (`fusermount3` does) and over a restart
+    /// of this service (kept in [`ConnRec::view`]). `None`: the host's view (the
+    /// system-wide ID, no call).
     viewer: Option<u64>,
 }
 
@@ -585,7 +586,7 @@ fn send(c: &mut Conn, opcode: u32, nodeid: u64, who: Who, args: &[&[u8]], wait: 
     // wave17 G17-A: the requester as the mounter sees it (services keep system-wide IDs and
     // ask the kernel's process view; they never translate)
     let who = match c.viewer {
-        Some(m) if who.pid != 0 => Who { pid: seen_by(m, who.pid as u64), ..who },
+        Some(v) if who.pid != 0 => Who { pid: seen_in(v, who.pid as u64), ..who },
         _ => who,
     };
     let unique = c.next_unique;
@@ -599,11 +600,11 @@ fn send(c: &mut Conn, opcode: u32, nodeid: u64, who: Who, args: &[&[u8]], wait: 
     unique
 }
 
-/// wave17 G17-A: system-wide ID `pid` as process `viewer` sees it (0: outside its view, or
-/// the kernel cannot tell).
-fn seen_by(viewer: u64, pid: u64) -> u32 {
-    use crate::proto::{LX_INFO_PIDVIEW, LX_PIDVIEW_OF_PROCESS};
-    match sys::lx_obj(LX_INFO_PIDVIEW, LX_PIDVIEW_OF_PROCESS | viewer, pid, 0) {
+/// wave17 G17-A: system-wide ID `pid` as process view `view` (a [`pidview_word`]) shows it
+/// (0: outside its PID namespace, or the kernel cannot tell).
+fn seen_in(view: u64, pid: u64) -> u32 {
+    use crate::proto::{LX_INFO_PIDVIEW, LX_PIDVIEW_IN_VIEW};
+    match sys::lx_obj(LX_INFO_PIDVIEW, LX_PIDVIEW_IN_VIEW | view, pid, 0) {
         Ok(v) => v as u32,
         Err(_) => 0,
     }
@@ -729,7 +730,8 @@ fn abort_locked(st: &mut State, conn: u16, fin: &mut Vec<Finish>) {
 /// [`mount_locked`] for a `mount(2)` decided here, by call `c`.
 pub fn mount_conn(slot: u32, owner: (u32, u32, bool), c: &LxCall) -> Result<u16, i64> {
     let mut fin = Vec::new();
-    let r = mount_locked(&mut ST.lock(), slot, owner, Who::of(c), viewer_of(c), &mut fin);
+    let viewer = viewer_of(c);
+    let r = mount_locked(&mut ST.lock(), slot, owner, Who::of(c), viewer, &mut fin);
     finish_all(fin);
     r
 }
@@ -742,10 +744,20 @@ pub fn abort_conn(conn: u16) {
 }
 // wave10 GV2 end
 
-/// wave17 G17-A: the mounter to ask about requesters ([`Conn::viewer`]): call `c`'s process
-/// when its view is not the host's.
+/// wave17 G17-A: the view to show requesters in ([`Conn::viewer`]): call `c`'s caller's
+/// process view when it is not the host's (asked of the kernel at mount time, before the
+/// bucket of connections is locked).
 fn viewer_of(c: &LxCall) -> Option<u64> {
-    c.in_own_view().then_some(c.tgid)
+    if !c.in_own_view() {
+        return None;
+    }
+    use crate::proto::{LX_INFO_PIDVIEW, LX_PIDVIEW_GET_VIEW};
+    match sys::lx_obj(LX_INFO_PIDVIEW, LX_PIDVIEW_GET_VIEW | c.id, 0, 0) {
+        Ok(0) => None,
+        Ok(v) => Some(v),
+        // (the kernel cannot tell: shown as outside, never as system-wide IDs)
+        Err(_) => Some(crate::proto::pidview_word(crate::proto::LX_PIDVIEW_NOBODY, 0)),
+    }
 }
 
 impl Who {
@@ -767,9 +779,11 @@ pub fn kcall(cx: &Cx) -> Answer {
 fn kcall_locked(cx: &Cx, fin: &mut Vec<Finish>) -> Answer {
     let a = cx.args;
     let who = Who::of(&cx.c);
+    // (the mounter's view, asked of the kernel before the state is locked)
+    let viewer = if a[0] == FUSE_OP_MOUNT { viewer_of(&cx.c) } else { None };
     let mut st = ST.lock();
     match a[0] {
-        FUSE_OP_MOUNT => return (mount_locked(&mut st, a[1] as u32, (a[2] as u32, (a[2] >> 32) as u32, a[3] != 0), who, viewer_of(&cx.c), fin).map_or_else(|e| e, |c| c as i64), 0),
+        FUSE_OP_MOUNT => return (mount_locked(&mut st, a[1] as u32, (a[2] as u32, (a[2] >> 32) as u32, a[3] != 0), who, viewer, fin).map_or_else(|e| e, |c| c as i64), 0),
         FUSE_OP_ABORT => {
             abort_locked(&mut st, a[1] as u16, fin);
             return (0, 0);
@@ -1575,13 +1589,13 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// The kept-state area (`LX_SVC_KEPT`): record 0 holds the instance number, records
 /// 1.. a [`ConnRec`] each.
 static KEPT: YLock<Option<hydra_rt::kept::Kept>> = YLock::new(None);
-const KEPT_LAYOUT: u32 = 0x6B02_0001;
+const KEPT_LAYOUT: u32 = 0x6B02_0002; // (wave17 G17-A review: ConnRec::view)
 const KEPT_RECS: usize = 65;
 
 /// Writes connection `c`'s record (a free one, or its own).
 fn save_conn(c: &Conn) {
     let Some(&slot) = c.devs.first() else { return };
-    let r = ConnRec { conn: c.id, slot, mounted: c.mounted, initialized: c.initialized, owner: c.owner, max_write: c.max_write, next_unique: c.next_unique };
+    let r = ConnRec { conn: c.id, slot, mounted: c.mounted, initialized: c.initialized, owner: c.owner, max_write: c.max_write, next_unique: c.next_unique, view: c.viewer.unwrap_or(0) };
     let mut g = KEPT.lock();
     let Some(k) = g.as_mut() else { return };
     let mut free = None;
@@ -1696,6 +1710,7 @@ pub fn restart_init() -> (usize, usize) {
         c.initialized = r.initialized;
         c.owner = r.owner;
         c.max_write = r.max_write;
+        c.viewer = (r.view != 0).then_some(r.view); // wave17 G17-A review
         // (replies to the old instance's requests find nothing)
         c.next_unique = (r.next_unique + (1 << 33)) & !1;
         c.set_ready();

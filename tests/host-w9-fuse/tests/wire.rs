@@ -188,7 +188,7 @@ fn nodes_with_a_base_refuse_older_numbers() {
 
 #[test]
 fn conn_records_round_trip() {
-    let r = ConnRec { conn: 0x8005, slot: 17, mounted: true, initialized: true, owner: (1000, 1001, true), max_write: 65536, next_unique: 1234 };
+    let r = ConnRec { conn: 0x8005, slot: 17, mounted: true, initialized: true, owner: (1000, 1001, true), max_write: 65536, next_unique: 1234, view: 7 << 32 | 105 };
     assert_eq!(ConnRec::decode(&r.encode()), Some(r));
     let r2 = ConnRec { mounted: false, initialized: false, owner: (0, 0, false), ..r };
     assert_eq!(ConnRec::decode(&r2.encode()), Some(r2));
