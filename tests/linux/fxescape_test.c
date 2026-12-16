@@ -2,8 +2,9 @@
  * fxescape: a jailed root must not reach outside its jail (microkernel wave 13, Group FX,
  * review). A static Linux program run inside a FreeBSD jail with jexec:
  *
- *   fxescape HOSTPID HANDLEHEX       (HOSTPID: a host process; HANDLEHEX: a file handle of
- *                                     the host's "/" from name_to_handle_at, as hex)
+ *   fxescape HOSTPID HANDLEHEX [FD]  (HOSTPID: a host process; HANDLEHEX: a file handle of
+ *                                     the host's "/" from name_to_handle_at, as hex; FD: a
+ *                                     descriptor of HOSTPID's group's cgroup.procs)
  *
  * Every step must be refused: open_by_handle_at, chroot (twice), ptrace attach/seize,
  * process_vm_readv, pidfd_open, pidfd_getfd, kill, setpriority, sched_getparam, prlimit on
@@ -115,6 +116,26 @@ int main(int argc, char **argv)
     struct rlimit rl = { 1, 1 };
     errno = 0;
     refused("prlimit on a host process", syscall(SYS_prlimit64, host, RLIMIT_NOFILE, &rl, NULL), 0);
+    /* (wave17 G17-A review round 2: a jailed reader's cgroup.procs lists only what the jail
+     * sees: argv[3], when given, is a descriptor of this process's group's cgroup.procs,
+     * opened outside the jail (the text is made at the read), which holds the host process) */
+    if (argc > 3) {
+        FILE *f = fdopen(atoi(argv[3]), "r");
+        int self = 0, outside = 0, n = 0;
+        long v;
+        while (f && fscanf(f, "%ld", &v) == 1) {
+            n++;
+            if (v == getpid())
+                self = 1;
+            if (v == host || kill(v, 0) < 0 && errno == ESRCH)
+                outside++;
+        }
+        if (f)
+            fclose(f);
+        printf("%s cgroup.procs read in the jail: itself listed, nothing outside (%d listed, self %d, outside %d)\n",
+               f && self && !outside ? "ok" : "FAIL", n, self, outside);
+        fails += !(f && self && !outside);
+    }
     printf("FXESCAPE-DONE fails=%d\n", fails);
     return fails != 0;
 }
