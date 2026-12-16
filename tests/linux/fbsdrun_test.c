@@ -569,7 +569,15 @@ int main(int argc, char **argv)
         char pid[16];
         snprintf(pid, sizeof pid, "%d", (int)getpid());
         char *je[] = { "/usr/sbin/jexec", "fxesc", "/tmp/fxescape", pid, hex[0] ? hex : "00", NULL };
+        /* (wave17 G17-A review: a pidfd of this process, opened outside the jail, goes in
+         * as descriptor 9) */
+        int pfd = syscall(434, getpid(), 0);
+        if (pfd >= 0) {
+            dup2(pfd, 9);
+            close(pfd);
+        }
         st = run(je, out, sizeof out, 60);
+        close(9);
         check("fxescape (a jailed root stays in its jail)", st == 0 && strstr(out, "FXESCAPE-DONE fails=0"), st, out);
         char *jr[] = { "/usr/sbin/jail", "-r", "fxesc", NULL };
         run(jr, out, sizeof out, 30);

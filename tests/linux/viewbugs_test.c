@@ -1,8 +1,11 @@
 // Process view (wave 17 G17-A) bugs seen from a PID namespace:
 //  (b) a FUSE request's pid is the requester as the mounter's PID namespace numbers it
-//      (0 when it is outside that namespace), not its system-wide ID;
+//      (0 when it is outside that namespace), not its system-wide ID, also once the
+//      process that mounted has exited (fusermount3);
 //  (c) /proc/<n>/fd/N and /proc/<n>/fd/N/... name the caller's own descriptors when <n> is
-//      its own number in its namespace, and not when <n> is its system-wide ID.
+//      its own number in its namespace, and not when <n> is its system-wide ID;
+//  (h) (review H1) pidfd_open takes the caller's view: a process outside its namespace is
+//      ESRCH, and pidfd_open(1) names the namespace's init.
 // Run as root. Build: gcc -O1 -w -static -o viewbugs viewbugs_test.c
 #define _GNU_SOURCE
 #include <errno.h>
@@ -13,7 +16,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -153,7 +158,13 @@ static void mounter(int up, int down) {
     fd = open("/dev/fuse", O_RDWR);
     char opts[128];
     snprintf(opts, sizeof opts, "fd=%d,rootmode=40000,user_id=0,group_id=0", fd);
-    if (fd < 0 || mount("viewbugs", "/tmp/viewbugs.mnt", "fuse.viewbugs", MS_NOSUID | MS_NODEV, opts)) {
+    // (review M2: a helper mounts and exits before any request, as fusermount3 does: the
+    // pids stay those of the mounter's view)
+    pid_t mk = fd < 0 ? -1 : fork();
+    if (mk == 0) _exit(mount("viewbugs", "/tmp/viewbugs.mnt", "fuse.viewbugs", MS_NOSUID | MS_NODEV, opts) ? 1 : 0);
+    int ms = -1;
+    if (mk > 0) waitpid(mk, &ms, 0);
+    if (fd < 0 || !WIFEXITED(ms) || WEXITSTATUS(ms) != 0) {
         write(up, &r, sizeof r);
         _exit(9);
     }
@@ -179,8 +190,60 @@ static void mounter(int up, int down) {
     _exit(0);
 }
 
+static volatile sig_atomic_t got_usr1;
+static void on_usr1(int s) { got_usr1 = 1; }
+
+// (h) in a namespace of its own: bit 1 pidfd_open(outside) not ESRCH, 2 pidfd_open(1)
+// failed, 4 its fdinfo's Pid is not 1, 8 the init got no signal through it
+static int pidfd_in_ns(pid_t outside) {
+    pid_t x = fork();
+    if (x == 0) {
+        if (unshare(CLONE_NEWPID)) _exit(64);
+        pid_t i = fork();
+        if (i == 0) {
+            // the namespace's init: a handler for SIGUSR1, its child asks
+            signal(SIGUSR1, on_usr1);
+            pid_t c = fork();
+            if (c == 0) {
+                int r = 0;
+                errno = 0;
+                long o = syscall(SYS_pidfd_open, outside, 0);
+                if (!(o < 0 && errno == ESRCH)) r |= 1;
+                long f = syscall(SYS_pidfd_open, 1, 0);
+                if (f < 0) _exit(r | 2 | 4 | 8);
+                char path[64], buf[512];
+                snprintf(path, sizeof path, "/proc/self/fdinfo/%ld", f);
+                int d = open(path, O_RDONLY);
+                ssize_t n = d < 0 ? -1 : read(d, buf, sizeof buf - 1);
+                buf[n > 0 ? n : 0] = 0;
+                if (!strstr(buf, "Pid:\t1\n")) r |= 4;
+                if (syscall(SYS_pidfd_send_signal, f, SIGUSR1, NULL, 0)) r |= 8;
+                _exit(r);
+            }
+            int st;
+            waitpid(c, &st, 0);
+            int r = WIFEXITED(st) ? WEXITSTATUS(st) : 32;
+            for (int k = 0; k < 200 && !got_usr1 && !(r & 8); k++) usleep(10000);
+            if (!got_usr1) r |= 8;
+            _exit(r);
+        }
+        int st;
+        waitpid(i, &st, 0);
+        _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 32);
+    }
+    int st;
+    waitpid(x, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 32;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    int h = pidfd_in_ns(getpid());
+    check(h < 16 && !(h & 1), "(h) pidfd_open of a process outside the caller's PID namespace: ESRCH");
+    check(h < 16 && !(h & 2), "(h) pidfd_open(1) in a PID namespace");
+    check(h < 16 && !(h & 4), "(h) ... its fdinfo says Pid 1");
+    check(h < 16 && !(h & 8), "(h) ... a signal through it reaches the namespace's init");
+    if (h) printf("     (pidfd_in_ns: %d)\n", h);
     mkdir("/tmp/viewbugs.mnt", 0755);
     if (unshare(CLONE_NEWPID)) {
         check(0, "unshare(CLONE_NEWPID)");
@@ -200,8 +263,8 @@ int main(void) {
     check(!(r & 8), "(c) /proc/<system-wide ID>/fd/<dir>/name inside the namespace: ENOENT");
     check(!(r & 16), "(c) readlink /proc/1/exe in the namespace");
     check(!(r & 32), "(c) readlink /proc/<system-wide ID>/exe inside the namespace: ENOENT");
-    check(!(r & 64), "(b) FUSE request pid of the mounter (init of its namespace): 1");
-    check(!(r & 128), "(b) FUSE request pid of the mounter's child: its number in the namespace");
+    check(!(r & 64), "(b) FUSE request pid of the daemon's parent (init of its namespace): 1");
+    check(!(r & 128), "(b) FUSE request pid of a child in the namespace: its number there");
     long s = seen_pid();
     check(s == 0, "(b) FUSE request pid of a process outside the mounter's namespace: 0");
     if (s != 0) printf("     (it saw %ld; this process is %d)\n", s, getpid());
