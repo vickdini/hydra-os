@@ -321,7 +321,13 @@ pub fn call_ended() {
     // w17-e: urgent work held back gets its turn before new callers come in
     let urgent = URGENT_DEFERRED.load(core::sync::atomic::Ordering::Acquire);
     if urgent != 0 && !handoff_active() && !crate::ipc::service::window_held_by_other(u64::MAX) && URGENT_DEFERRED.swap(0, core::sync::atomic::Ordering::AcqRel) != 0 {
-        URGENT_GRACE_UNTIL.store(crate::arch::pit::now_ns() + URGENT_GRACE_NS, core::sync::atomic::Ordering::Release);
+        // (review 1, M1: a new grace only after a pause since the last one ended, so that
+        // urgent tasks' own chains of calls cannot keep the others waiting; the kick always)
+        let now = crate::arch::pit::now_ns();
+        let last = URGENT_GRACE_LAST_END.load(core::sync::atomic::Ordering::Acquire);
+        if grace_may_arm(now, last) && URGENT_GRACE_LAST_END.compare_exchange(last, now + URGENT_GRACE_NS, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Relaxed).is_ok() {
+            URGENT_GRACE_UNTIL.store(now + URGENT_GRACE_NS, core::sync::atomic::Ordering::Release);
+        }
         crate::arch::smp::kick_urgent(urgent);
     }
     if CALL_DEFERRED.swap(false, core::sync::atomic::Ordering::AcqRel) {
@@ -348,6 +354,58 @@ static URGENT_DEFERRED: core::sync::atomic::AtomicU8 = core::sync::atomic::Atomi
 static URGENT_GRACE_UNTIL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// The longest such grace: enough for a kicked CPU to switch to the urgent task.
 pub const URGENT_GRACE_NS: u64 = 2_000_000;
+/// When (ns) the last grace was to end (0: none yet); the next one starts no earlier than
+/// `URGENT_GRACE_COOLDOWN_NS` after it (review 1, M1).
+static URGENT_GRACE_LAST_END: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The pause between two graces: the others lose at most 2 ms in 10 (20 %).
+pub const URGENT_GRACE_COOLDOWN_NS: u64 = 8_000_000;
+
+/// Whether a grace may start at `now`, the last one having been set to end at `last_end`
+/// (0: none yet). Pure: the host tests check it.
+pub fn grace_may_arm(now: u64, last_end: u64) -> bool {
+    last_end == 0 || now >= last_end.saturating_add(URGENT_GRACE_COOLDOWN_NS)
+}
+
+/// Whether a grace runs at `now`; one that ran out is ended (review 1, M2: so that kernel
+/// entries go back to the cheap check, and waiters stop yielding).
+pub fn grace_active(now: u64) -> bool {
+    let until = URGENT_GRACE_UNTIL.load(core::sync::atomic::Ordering::Acquire);
+    if until == 0 {
+        return false;
+    }
+    if now >= until {
+        let _ = URGENT_GRACE_UNTIL.compare_exchange(until, 0, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+/// When the current grace ends (0: none). For the host tests.
+pub fn grace_until() -> u64 {
+    URGENT_GRACE_UNTIL.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Notes that the exclusion held back an urgent task of priority `prio` (`can_run`).
+pub fn note_urgent_deferred(prio: u8) {
+    URGENT_DEFERRED.fetch_max(prio, core::sync::atomic::Ordering::AcqRel);
+}
+
+/// An urgent task of priority `prio` was switched in: what [`note_urgent_deferred`] noted
+/// for it is done (review 1, L2), unless a more urgent one waits.
+pub fn urgent_switched_in(prio: u8) {
+    let d = URGENT_DEFERRED.load(core::sync::atomic::Ordering::Acquire);
+    if d != 0 && prio >= d {
+        let _ = URGENT_DEFERRED.compare_exchange(d, 0, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Clears the grace state (host tests).
+#[doc(hidden)]
+pub fn grace_reset() {
+    URGENT_DEFERRED.store(0, core::sync::atomic::Ordering::Release);
+    URGENT_GRACE_UNTIL.store(0, core::sync::atomic::Ordering::Release);
+    URGENT_GRACE_LAST_END.store(0, core::sync::atomic::Ordering::Release);
+}
 /// Kernel entries that waited for urgent tasks (diagnostics).
 pub static URGENT_GRACE_WAITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -414,11 +472,28 @@ pub fn handoff_active() -> bool {
 /// locks while its server runs: with one CPU nothing else runs meanwhile; with several,
 /// a task on another CPU entering the kernel then waits (without the kernel lock, so the
 /// server can reply) until the call is over. The call's server and caller go on.
+///
+/// For a true kernel entry (the task holds no kernel locks) use
+/// [`wait_out_handoff_entry`], which also lets urgent tasks go first (w17-e); this one,
+/// called again in the middle of a system call (where locks may be held), does not.
 pub fn wait_out_handoff() {
+    wait_out(false)
+}
+
+/// [`wait_out_handoff`] at a true kernel entry (system call, fault or `int 0x80` from user
+/// mode): no kernel lock is held, so the task may also wait during a grace for urgent tasks
+/// (w17-e, review 1 L1).
+pub fn wait_out_handoff_entry() {
+    wait_out(true)
+}
+
+fn wait_out(entry: bool) {
     // Also while another task holds a service window: its call's reply is still to be
     // read out of it (with one CPU the caller always runs first after a call)
-    // (w17-e: also while urgent tasks the last call held back are let go first)
-    if !handoff_active() && !crate::ipc::service::window_held_by_other(u64::MAX) && URGENT_GRACE_UNTIL.load(core::sync::atomic::Ordering::Acquire) == 0 {
+    // (w17-e: also, at a true entry, while urgent tasks the last call held back are let go
+    // first; a grace that ran out is ended here)
+    let grace_set = entry && URGENT_GRACE_UNTIL.load(core::sync::atomic::Ordering::Acquire) != 0 && grace_active(crate::arch::pit::now_ns());
+    if !handoff_active() && !crate::ipc::service::window_held_by_other(u64::MAX) && !grace_set {
         return;
     }
     let (me, prio, posix) = {
@@ -431,7 +506,7 @@ pub fn wait_out_handoff() {
         if !handoff_active() && !crate::ipc::service::window_held_by_other(me) {
             // w17-e: urgent tasks first (this task holds no kernel locks yet)
             // (not one holding a window: the urgent tasks would wait for it in turn)
-            let g = grace_waits(prio, posix) && !crate::ipc::service::holds_window(me);
+            let g = entry && grace_waits(prio, posix) && !crate::ipc::service::holds_window(me);
             if g && !graced {
                 graced = true;
                 URGENT_GRACE_WAITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -459,7 +534,7 @@ pub fn wait_out_handoff() {
                 // Resumed here after a switch, the CPU holds the lock: not while waiting
                 crate::arch::smp::bkl_exit();
                 // w17-e: during a grace this CPU may be the one an urgent task needs
-                if URGENT_GRACE_UNTIL.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+                if entry && URGENT_GRACE_UNTIL.load(core::sync::atomic::Ordering::Relaxed) != 0 && grace_active(crate::arch::pit::now_ns()) {
                     super::yield_now();
                     crate::arch::smp::bkl_exit();
                     continue;
@@ -1952,6 +2027,11 @@ impl Scheduler {
         // kernel): with frequent switches nearly all user time showed as system time
         self.cur[crate::arch::percpu::cpu()] = next_idx;
         CURRENT_IDX.store(next_idx as u64, core::sync::atomic::Ordering::Relaxed);
+        // w17-e (review 1, L2): an urgent task held back runs now, by whatever route
+        let n = &self.tasks[next_idx];
+        if is_urgent(n.priority, n.personality.is_posix()) {
+            urgent_switched_in(n.priority as u8);
+        }
         // Whether the task left can be resumed by a CPU without the kernel lock, and that
         // this CPU is on its stack until the trap epilogue (arch::percpu::leaving_elsewhere)
         self.tasks[curr_idx].nobkl_wait = BLOCK_NOBKL.swap(0, core::sync::atomic::Ordering::Relaxed) != 0;
@@ -2344,7 +2424,7 @@ impl Scheduler {
             CALL_DEFERRED.store(true, core::sync::atomic::Ordering::Relaxed);
             // w17-e: an urgent one gets its turn when the exclusion ends (`call_ended`)
             if is_urgent(t.priority, t.personality.is_posix()) {
-                URGENT_DEFERRED.fetch_max(t.priority as u8, core::sync::atomic::Ordering::AcqRel);
+                note_urgent_deferred(t.priority as u8);
             }
             return false;
         }

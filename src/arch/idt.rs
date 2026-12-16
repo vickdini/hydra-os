@@ -684,7 +684,7 @@ pub fn exception_handler(ctx: &mut ExceptionContext, fpu: *mut FpuState) {
         // The task may wait, and resume on another CPU: the faulting address (CR2) is
         // taken now and put back for the handler
         let cr2 = x86_64::registers::control::Cr2::read_raw();
-        crate::task::scheduler::wait_out_handoff();
+        crate::task::scheduler::wait_out_handoff_entry();
         unsafe { write_cr2(cr2) };
     }
     let prev_fpu = CURRENT_TRAP_FPU.swap(fpu, Ordering::AcqRel);

@@ -77,6 +77,14 @@ left as is.
   wait while an urgent task ran could deadlock. The caller of a call that just ended also
   still runs first, because it holds its locks.
 
+- Bounds (review 1): a new grace starts no earlier than 8 ms after the last one's end, so
+  urgent tasks' own chains of calls cost the others at most about 20 % of the time (the
+  urgent kick still comes); a grace that ran out is ended at the next look, so kernel
+  entries go back to the cheap check; only true kernel entries (`wait_out_handoff_entry`:
+  system call, fault and `int 0x80` from user mode) wait during a grace, not the waits in
+  the middle of a system call, where locks may be held; and the note that an urgent task was
+  held back is cleared when that task is switched in by any route.
+
 This bounds a freeze to the calls already under way, plus the window waiters that entered
 earlier. It cannot shorten the calls themselves.
 

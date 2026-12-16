@@ -525,7 +525,7 @@ pub fn syscall_dispatch(frame: &mut SyscallFrame, fpu: *mut crate::arch::idt::Fp
     // mode (the syscall may block and resume on another CPU, which holds it then)
     crate::arch::smp::bkl_enter();
     SYSCALL_ENTRIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    crate::task::scheduler::wait_out_handoff();
+    crate::task::scheduler::wait_out_handoff_entry();
     let nr = frame.rax;
     let arg0 = frame.rdi; // wave10 G8-1: (ptrace's request: see `changes_identity_of`)
     dispatch(frame, fpu);

@@ -806,6 +806,68 @@ fn the_end_of_a_driver_call_kicks_a_cpu_for_the_urgent_task_it_held_back() {
     scheduler::call_ended();
     assert!(fake::KICK_PRIOS.lock().unwrap().is_empty());
 }
+#[test]
+fn a_grace_runs_out_and_the_next_one_waits_for_the_cooldown() {
+    let _w = booted();
+    scheduler::grace_reset();
+    let ms = 1_000_000u64;
+    let rt = TaskPriority::Realtime as u8;
+    // The pure rule: a pause of URGENT_GRACE_COOLDOWN_NS after the last grace's end
+    assert!(scheduler::grace_may_arm(5, 0), "no grace yet");
+    assert!(!scheduler::grace_may_arm(10 * ms, 9 * ms));
+    assert!(scheduler::grace_may_arm(9 * ms + scheduler::URGENT_GRACE_COOLDOWN_NS, 9 * ms));
+    // The exclusion held back an urgent task and ends: a grace starts, a CPU is kicked
+    fake::NOW_NS.store(1000 * ms, Ordering::SeqCst);
+    scheduler::note_urgent_deferred(rt);
+    fake::KICK_PRIOS.lock().unwrap().clear();
+    scheduler::call_ended();
+    assert!(fake::KICK_PRIOS.lock().unwrap().contains(&rt));
+    assert_eq!(scheduler::grace_until(), 1000 * ms + scheduler::URGENT_GRACE_NS);
+    assert!(scheduler::grace_active(1001 * ms));
+    // (M2) once run out, the next look ends it: kernel entries go back to the cheap check
+    assert!(!scheduler::grace_active(1002 * ms));
+    assert_eq!(scheduler::grace_until(), 0);
+    // (M1) within the cooldown: the kick, but no new grace
+    fake::NOW_NS.store(1005 * ms, Ordering::SeqCst);
+    scheduler::note_urgent_deferred(rt);
+    fake::KICK_PRIOS.lock().unwrap().clear();
+    scheduler::call_ended();
+    assert!(fake::KICK_PRIOS.lock().unwrap().contains(&rt), "the kick still comes");
+    assert_eq!(scheduler::grace_until(), 0, "no grace within the cooldown");
+    // After it (the last grace ended at 1002 ms): a new one
+    fake::NOW_NS.store(1002 * ms + scheduler::URGENT_GRACE_COOLDOWN_NS, Ordering::SeqCst);
+    scheduler::note_urgent_deferred(rt);
+    scheduler::call_ended();
+    assert_eq!(scheduler::grace_until(), 1002 * ms + scheduler::URGENT_GRACE_COOLDOWN_NS + scheduler::URGENT_GRACE_NS);
+    // (L2) the held-back task switched in by another route: nothing left to kick for
+    scheduler::grace_reset();
+    scheduler::note_urgent_deferred(rt);
+    scheduler::urgent_switched_in(rt);
+    fake::KICK_PRIOS.lock().unwrap().clear();
+    scheduler::call_ended();
+    assert!(fake::KICK_PRIOS.lock().unwrap().is_empty());
+    // ...but a less urgent one switched in leaves a Realtime one noted
+    scheduler::note_urgent_deferred(rt);
+    scheduler::urgent_switched_in(TaskPriority::High as u8);
+    scheduler::call_ended();
+    assert!(fake::KICK_PRIOS.lock().unwrap().contains(&rt));
+    scheduler::grace_reset();
+    fake::NOW_NS.store(0, Ordering::SeqCst);
+}
+
+#[test]
+fn switching_in_the_held_back_urgent_task_clears_its_note() {
+    let _w = booted();
+    scheduler::grace_reset();
+    let input = spawn("input", TaskPriority::Realtime);
+    scheduler::note_urgent_deferred(TaskPriority::Realtime as u8);
+    assert_eq!(yield_on(0), input);
+    fake::KICK_PRIOS.lock().unwrap().clear();
+    scheduler::call_ended();
+    assert!(fake::KICK_PRIOS.lock().unwrap().is_empty(), "it ran: no stale kick or grace");
+    assert_eq!(scheduler::grace_until(), 0);
+}
+
 // w17-e end
 
 #[test]
