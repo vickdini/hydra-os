@@ -941,10 +941,10 @@ pub fn mem_node(path: &str, shown: Option<&str>) -> Option<u64> {
     if major != 1 {
         return None;
     }
-    // The name the caller opened when it is a /dev name, else the device's own (a name that
-    // no longer leads there, `/proc/self/fd/N`). One walk, nothing read: `fstat` checks the
-    // node is still this device (one getattr there).
-    let name = shown.filter(|s| s.starts_with("/dev/")).unwrap_or(path);
+    // The name the caller opened when it is a memory device's /dev name, else the device's
+    // own (`/proc/self/fd/N`, `/dev/fd/N`: names that do not lead there). One walk, nothing
+    // read: `fstat` checks the node is still this device (one getattr there).
+    let name = shown.filter(|s| s.starts_with("/dev/") && named_device(s).is_some_and(|d| d.0 == 1)).unwrap_or(path);
     if !name.starts_with("/dev/") {
         return None;
     }

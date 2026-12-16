@@ -285,6 +285,10 @@ fn memory_device_descriptor_is_its_node() {
     // (`/proc/self/fd/N`): the device's own node
     let fd = vfs::open_device((1 << 8) | 3, false, O_WRONLY as u32, "/proc/self/fd/3").unwrap();
     assert_eq!(fstat(fd as i64).unwrap().st_ino, null);
+    memfs::mkdir_p("/dev/fd");
+    memfs::mklink("/dev/fd/3", "/proc/self/fd/3");
+    let fd = vfs::open_device((1 << 8) | 3, false, O_WRONLY as u32, "/dev/fd/3").unwrap();
+    assert_eq!(fstat(fd as i64).unwrap().st_ino, null);
     // The node is the one found when it was opened, not looked up again by name (a
     // descriptor passed to a process whose /dev is another one)
     let kept = open("/dev/null", O_WRONLY);
