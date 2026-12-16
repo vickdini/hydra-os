@@ -16,14 +16,233 @@
 # are dropped at open, create, truncate and unlink of the path, and all of them at rename
 # and rmdir (paths move), so a hint never describes another chain.
 #
-#   python3 apply.py SOURCE_DIR      (patches SOURCE_DIR/fusefatfs.c in place, once)
+# Hydra (17-B): diskio.c batches the disk I/O. FatFs reads and writes a file's data one
+# cluster (4 KiB on most sticks) at a time and its FAT and directory one 512-byte sector at a
+# time; through a USB stick every such request is a command of its own (and a sector smaller
+# than the kernel's 4 KiB block is a read-modify-write there). The patch puts a layer between
+# FatFs and the device (the original functions renamed raw_disk_*):
+#  - contiguous writes are gathered (up to 1 MiB) and written as one; the gathered run goes
+#    out before any write elsewhere, before a read that overlaps it, at FatFs's CTRL_SYNC
+#    (every fusefat operation that changes something ends with one) and at exit;
+#  - a data read that continues the previous one reads 512 KiB ahead;
+#  - sector reads and writes smaller than 4 KiB go through a small cache of 4 KiB blocks, so
+#    the FAT and directory sectors are read once and written as whole blocks.
+# Every cached copy (and the gathered run) is updated by the writes, so reads see the newest
+# data; the device is written in the original order (a run is written out before anything
+# after it; a write into the gathered run changes data not written yet).
+#
+#   python3 apply.py SOURCE_DIR      (patches SOURCE_DIR/fusefatfs.c and diskio.c in place, once)
 import sys, pathlib
+
+DISKIO_MARK = "/* Hydra 17-B: batched disk I/O */"
+DISKIO = DISKIO_MARK + r"""
+#include <string.h>
+#include <stdlib.h>
+#define HY_SS FF_MIN_SS
+#define HY_BLK (4096 / HY_SS)      /* sectors in the kernel's 4 KiB block */
+#define HY_NBLK 64                  /* cached blocks (metadata) */
+#define HY_RA (512 * 1024 / HY_SS)  /* read-ahead, sectors */
+#define HY_WB (1024 * 1024 / HY_SS) /* write gathering, sectors */
+
+static BYTE hy_wbuf[HY_WB * HY_SS], hy_rbuf[HY_RA * HY_SS];
+static LBA_t hy_wsec, hy_rsec, hy_rnext;
+static UINT hy_wcnt, hy_rcnt;
+static BYTE hy_wdrv, hy_rdrv, hy_atexit;
+static struct hy_blk {
+	int valid;
+	BYTE drv;
+	LBA_t sec;
+	BYTE d[HY_BLK * HY_SS];
+} hy_blks[HY_NBLK];
+static unsigned int hy_bnext;
+
+static int hy_overlap(LBA_t a, UINT an, LBA_t b, UINT bn) {
+	return a < b + bn && b < a + an;
+}
+
+/* writes the gathered run out */
+static DRESULT hy_flush(void) {
+	if (hy_wcnt == 0)
+		return RES_OK;
+	UINT n = hy_wcnt;
+	hy_wcnt = 0;
+	return raw_disk_write(hy_wdrv, hy_wbuf, hy_wsec, n);
+}
+
+static void hy_exit(void) {
+	hy_flush();
+}
+
+/* the gathered run out if it overlaps sectors [sec, sec + cnt) of drv */
+static DRESULT hy_flush_over(BYTE drv, LBA_t sec, UINT cnt) {
+	if (hy_wcnt && hy_wdrv == drv && hy_overlap(hy_wsec, hy_wcnt, sec, cnt))
+		return hy_flush();
+	return RES_OK;
+}
+
+/* the cached copies of sectors [sec, sec + cnt) get buff's data (the gathered run too:
+   returns 1 when it holds all of them, nothing more to write then) */
+static int hy_note(BYTE drv, const BYTE *buff, LBA_t sec, UINT cnt) {
+	int held = 0;
+	if (hy_wcnt && hy_wdrv == drv && hy_overlap(hy_wsec, hy_wcnt, sec, cnt)) {
+		LBA_t a = sec > hy_wsec ? sec : hy_wsec;
+		LBA_t e = sec + cnt < hy_wsec + hy_wcnt ? sec + cnt : hy_wsec + hy_wcnt;
+		memcpy(hy_wbuf + (a - hy_wsec) * HY_SS, buff + (a - sec) * HY_SS, (e - a) * HY_SS);
+		held = a == sec && e == sec + cnt;
+	}
+	if (hy_rcnt && hy_rdrv == drv && hy_overlap(hy_rsec, hy_rcnt, sec, cnt)) {
+		LBA_t a = sec > hy_rsec ? sec : hy_rsec;
+		LBA_t e = sec + cnt < hy_rsec + hy_rcnt ? sec + cnt : hy_rsec + hy_rcnt;
+		memcpy(hy_rbuf + (a - hy_rsec) * HY_SS, buff + (a - sec) * HY_SS, (e - a) * HY_SS);
+	}
+	for (int i = 0; i < HY_NBLK; i++) {
+		struct hy_blk *b = &hy_blks[i];
+		if (b->valid && b->drv == drv && hy_overlap(b->sec, HY_BLK, sec, cnt)) {
+			LBA_t a = sec > b->sec ? sec : b->sec;
+			LBA_t e = sec + cnt < b->sec + HY_BLK ? sec + cnt : b->sec + HY_BLK;
+			memcpy(b->d + (a - b->sec) * HY_SS, buff + (a - sec) * HY_SS, (e - a) * HY_SS);
+		}
+	}
+	return held;
+}
+
+/* adds sectors [sec, sec + cnt) to the gathered run (written out first when not contiguous) */
+static DRESULT hy_gather(BYTE drv, const BYTE *buff, LBA_t sec, UINT cnt) {
+	if (hy_wcnt && (hy_wdrv != drv || sec != hy_wsec + hy_wcnt || hy_wcnt + cnt > HY_WB)) {
+		DRESULT r = hy_flush();
+		if (r != RES_OK)
+			return r;
+	}
+	if (cnt >= HY_WB)
+		return raw_disk_write(drv, buff, sec, cnt);
+	if (!hy_atexit) {
+		hy_atexit = 1;
+		atexit(hy_exit);
+	}
+	if (hy_wcnt == 0) {
+		hy_wdrv = drv;
+		hy_wsec = sec;
+	}
+	memcpy(hy_wbuf + hy_wcnt * HY_SS, buff, cnt * HY_SS);
+	hy_wcnt += cnt;
+	return RES_OK;
+}
+
+/* the cached 4 KiB block holding sector sec (read when missing), or NULL */
+static struct hy_blk *hy_block(BYTE drv, LBA_t sec) {
+	LBA_t base = sec - sec % HY_BLK;
+	for (int i = 0; i < HY_NBLK; i++)
+		if (hy_blks[i].valid && hy_blks[i].drv == drv && hy_blks[i].sec == base)
+			return &hy_blks[i];
+	if (hy_flush_over(drv, base, HY_BLK) != RES_OK)
+		return NULL;
+	struct hy_blk *b = &hy_blks[hy_bnext++ % HY_NBLK];
+	b->valid = 0;
+	if (raw_disk_read(drv, b->d, base, HY_BLK) != RES_OK)
+		return NULL;
+	b->valid = 1;
+	b->drv = drv;
+	b->sec = base;
+	return b;
+}
+
+static int hy_small(LBA_t sec, UINT cnt) {
+	return cnt < HY_BLK && sec / HY_BLK == (sec + cnt - 1) / HY_BLK;
+}
+
+DRESULT disk_read(BYTE pdrv, BYTE *buff, LBA_t sector, UINT count) {
+	if (count == 0)
+		return RES_OK;
+	if (hy_small(sector, count)) {
+		struct hy_blk *b = hy_block(pdrv, sector);
+		if (b) {
+			memcpy(buff, b->d + (sector - b->sec) * HY_SS, count * HY_SS);
+			return RES_OK;
+		}
+	} else if (hy_rcnt && hy_rdrv == pdrv && sector >= hy_rsec && sector + count <= hy_rsec + hy_rcnt) {
+		memcpy(buff, hy_rbuf + (sector - hy_rsec) * HY_SS, count * HY_SS);
+		hy_rnext = sector + count;
+		return RES_OK;
+	} else if (hy_rdrv == pdrv && sector == hy_rnext && count < HY_RA) {
+		hy_rnext = sector + count;
+		hy_rcnt = 0;
+		if (hy_flush_over(pdrv, sector, HY_RA) == RES_OK && raw_disk_read(pdrv, hy_rbuf, sector, HY_RA) == RES_OK) {
+			hy_rsec = sector;
+			hy_rcnt = HY_RA;
+			memcpy(buff, hy_rbuf, count * HY_SS);
+			return RES_OK;
+		}
+		/* (past the device's end: read just what was asked) */
+	} else {
+		hy_rdrv = pdrv;
+		hy_rnext = sector + count;
+	}
+	DRESULT r = hy_flush_over(pdrv, sector, count);
+	if (r != RES_OK)
+		return r;
+	return raw_disk_read(pdrv, buff, sector, count);
+}
+
+#if FF_FS_READONLY == 0
+DRESULT disk_write(BYTE pdrv, const BYTE *buff, LBA_t sector, UINT count) {
+	struct fftab *drv = fftab_get(pdrv);
+	if (!drv)
+		return RES_PARERR;
+	if (drv->flags & FFFF_RDONLY)
+		return RES_WRPRT;
+	if (count == 0)
+		return RES_OK;
+	if (hy_note(pdrv, buff, sector, count))
+		return RES_OK;
+	if (hy_small(sector, count)) {
+		/* the whole block: no read-modify-write in the kernel */
+		struct hy_blk *b = hy_block(pdrv, sector);
+		if (b) {
+			memcpy(b->d + (sector - b->sec) * HY_SS, buff, count * HY_SS);
+			return hy_gather(pdrv, b->d, b->sec, HY_BLK);
+		}
+	}
+	return hy_gather(pdrv, buff, sector, count);
+}
+#endif
+
+DRESULT disk_ioctl(BYTE pdrv, BYTE cmd, void *buff) {
+	if (cmd == CTRL_SYNC) {
+		DRESULT r = hy_flush();
+		if (r != RES_OK)
+			return r;
+	}
+	return raw_disk_ioctl(pdrv, cmd, buff);
+}
+"""
+
+
+def patch_diskio(path):
+    d = path.read_text(encoding="utf-8")
+    if DISKIO_MARK in d:
+        return False
+    for fn in ("disk_read", "disk_write", "disk_ioctl"):
+        old = f"DRESULT {fn} ("
+        if d.count(old) != 1:
+            sys.exit(f"apply.py: expected 1 x {old!r} in diskio.c, found {d.count(old)}")
+        d = d.replace(old, f"static DRESULT raw_{fn} (")
+    i = d.find("DWORD get_fattime")
+    if i < 0:
+        sys.exit("apply.py: get_fattime not found in diskio.c")
+    d = d[:i] + DISKIO + "\n" + d[i:]
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(d)
+    return True
+
+
+if patch_diskio(pathlib.Path(sys.argv[1]) / "diskio.c"):
+    print("apply.py: diskio.c patched (batched disk I/O)")
 
 p = pathlib.Path(sys.argv[1]) / "fusefatfs.c"
 s = p.read_text(encoding="utf-8")
 MARK = "/* Hydra 16-M: seek hints */"
 if MARK in s:
-    print("apply.py: already patched")
+    print("apply.py: fusefatfs.c already patched")
     sys.exit(0)
 
 def sub(old, new, count=1):
