@@ -643,6 +643,13 @@ pub fn window(endpoint: u32) -> Option<&'static mut [u8]> {
 static WINDOW_HOLDERS: Mutex<alloc::collections::BTreeMap<u32, (u64, u32, bool)>> = Mutex::new(alloc::collections::BTreeMap::new());
 /// Windows held by holders that are not quiet (a lock-free check for [`window_held_by_other`]).
 static WINDOWS_HELD: AtomicU32 = AtomicU32::new(0);
+/// wave17 GB: tasks holding windows that wait (spinning, preemptible, outside the kernel
+/// lock) for a window a quiet holder has: their windows hold no other task back meanwhile.
+/// The quiet holder (a USB disk's queued call) needs its driver and itself to run in the
+/// kernel to finish; held back by the waiter's windows, neither did: the kernel's change task
+/// (file server window, reading the disks) against a program writing to the stick, and a
+/// FUSE daemon's last flush at its exit, stalled the system (2026-12-16).
+static WINDOW_WAITERS: Mutex<alloc::vec::Vec<u64>> = Mutex::new(alloc::vec::Vec::new());
 
 /// Runs `f` on the window holders with interrupts off: the lock is taken where interrupts
 /// may be on (waiting loops), and an interrupt handler waiting for the kernel lock while
@@ -675,19 +682,32 @@ pub fn hold_window_queued(endpoint: u32) -> WindowGuard {
 fn hold_window_as(endpoint: u32, quiet: bool) -> WindowGuard {
     let me = crate::task::SCHEDULER.lock().current_task_id().0;
     loop {
-        let taken = holders(|h| match h.get_mut(&endpoint) {
-            None => {
-                h.insert(endpoint, (me, 1, quiet));
-                if !quiet {
-                    WINDOWS_HELD.fetch_add(1, Ordering::AcqRel);
+        let taken = holders(|h| {
+            let taken = match h.get_mut(&endpoint) {
+                None => {
+                    h.insert(endpoint, (me, 1, quiet));
+                    if !quiet {
+                        WINDOWS_HELD.fetch_add(1, Ordering::AcqRel);
+                    }
+                    true
                 }
-                true
+                Some((t, d, _)) if *t == me => {
+                    *d += 1;
+                    true
+                }
+                Some(_) => false,
+            };
+            // wave17 GB: waiting for a quiet holder: this task's windows do not hold others back
+            let mut w = WINDOW_WAITERS.lock();
+            let waiting = !taken && !quiet && h.get(&endpoint).is_some_and(|(_, _, q)| *q);
+            match (waiting, w.iter().position(|&t| t == me)) {
+                (true, None) => w.push(me),
+                (false, Some(i)) => {
+                    w.swap_remove(i);
+                }
+                _ => {}
             }
-            Some((t, d, _)) if *t == me => {
-                *d += 1;
-                true
-            }
-            Some(_) => false,
+            taken
         });
         if taken {
             return WindowGuard { endpoint };
@@ -696,9 +716,17 @@ fn hold_window_as(endpoint: u32, quiet: bool) -> WindowGuard {
         crate::task::preemptible(|| {
             let was = x86_64::instructions::interrupts::are_enabled();
             x86_64::instructions::interrupts::enable();
-            while holders(|h| h.contains_key(&endpoint)) {
+            // wave17 GB: a quiet holder (a USB disk's queued call) is a task that must run to
+            // let go: the CPU is given up for it. Spinning, the waiter kept the CPU the holder
+            // was waiting for until the timer took it away: about 200 ms per USB disk request
+            // of a program while the kernel's change task waited (raw writes at 1.3 MiB/s)
+            loop {
+                match holders(|h| h.get(&endpoint).map(|&(_, _, q)| q)) {
+                    None => break,
+                    Some(true) => crate::task::yield_now(),
+                    Some(false) => core::hint::spin_loop(),
+                }
                 crate::arch::smp::bkl_exit();
-                core::hint::spin_loop();
             }
             if !was {
                 x86_64::instructions::interrupts::disable();
@@ -729,7 +757,11 @@ impl Drop for WindowGuard {
 /// Whether a task other than `task` holds a service window (its call, or its reading of
 /// the reply, is in progress).
 pub fn window_held_by_other(task: u64) -> bool {
-    WINDOWS_HELD.load(Ordering::Acquire) > 0 && holders(|h| h.values().any(|(t, _, quiet)| *t != task && !*quiet))
+    WINDOWS_HELD.load(Ordering::Acquire) > 0
+        && holders(|h| {
+            let w = WINDOW_WAITERS.lock(); // wave17 GB
+            h.values().any(|(t, _, quiet)| *t != task && !*quiet && !w.contains(t))
+        })
 }
 
 /// Releases the service windows task `id` holds (it ended in the middle of a call: it never
@@ -741,6 +773,7 @@ pub fn release_windows(id: u64) {
         if gone > 0 {
             WINDOWS_HELD.fetch_sub(gone as u32, Ordering::AcqRel);
         }
+        WINDOW_WAITERS.lock().retain(|&t| t != id); // wave17 GB
     })
 }
 

@@ -351,6 +351,21 @@ fn call_queued<R>(endpoint: u32, label: u32, args: [u64; 4], with: impl FnOnce(&
     let window = service::window(endpoint).ok_or(ENODEV)?;
     Ok(after(&r, window))
 }
+/// The file server's window and driver `endpoint`'s for a hand-off call. A driver whose disk
+/// holds no pool: its own first. A [`queued_io`] caller may hold it quietly for a slow USB
+/// command; waiting for it while holding the file server's window (which stops other tasks'
+/// kernel entries, the driver's too) deadlocked: the driver could not answer (fusefatfs's
+/// last flush at exit against fatbench's raw write, run 2026-12-16). With a pool on the disk
+/// zfs-server takes the file server's window first, so that order stays.
+fn hold_windows(endpoint: u32) -> (service::WindowGuard, service::WindowGuard) {
+    if DISKS.lock().iter().any(|d| d.endpoint == endpoint && d.pool.is_some()) {
+        let zfs = service::hold_window(ENDPOINT_ZFS_SERVER);
+        (zfs, service::hold_window(endpoint))
+    } else {
+        let own = service::hold_window(endpoint);
+        (own, service::hold_window(ENDPOINT_ZFS_SERVER))
+    }
+}
 // wave17 GB end
 
 /// Calls block driver `endpoint` with the file server's window and its own held; `with`
@@ -362,8 +377,7 @@ fn call<R>(endpoint: u32, label: u32, args: [u64; 4], with: impl FnOnce(&mut [u8
     if queued_now(endpoint) {
         return call_queued(endpoint, label, args, with, after); // wave17 GB
     }
-    let _zfs = service::hold_window(ENDPOINT_ZFS_SERVER);
-    let _own = service::hold_window(endpoint);
+    let _held = hold_windows(endpoint); // wave17 GB
     let window = service::window(endpoint).ok_or(ENODEV)?;
     with(window);
     let r = service::call(endpoint, Message::with_args(label, args), DISK_TIMEOUT_TICKS)?;
@@ -1084,8 +1098,7 @@ fn call_raw(endpoint: u32, label: u32, args: [u64; 4], with: impl FnOnce(&mut [u
     if !service::is_online(endpoint) {
         return Err(ENODEV);
     }
-    let _zfs = service::hold_window(ENDPOINT_ZFS_SERVER);
-    let _own = service::hold_window(endpoint);
+    let _held = hold_windows(endpoint); // wave17 GB
     let window = service::window(endpoint).ok_or(ENODEV)?;
     with(window);
     let r = service::call(endpoint, Message::with_args(label, args), DISK_TIMEOUT_TICKS)?;
