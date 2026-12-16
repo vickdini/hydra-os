@@ -68,10 +68,12 @@ fn inner(a: [u64; 6]) -> Result<i64, i64> {
         pcall::LISTPIDS => {
             // (type, typeinfo) = (pid, flavor) here, as libproc passes them
             let mine = my_facts();
+            // (the list holds view IDs: the caller is there by its own number)
+            let own = crate::lx::procview_kernel::own_number(me);
             let pids: Vec<u32> = crate::compat::linux::proc::visible_pids()
                 .into_iter()
                 .filter(|&p| {
-                    if p == me {
+                    if p == own {
                         ml::listpids_match(pid, flavor, &mine).unwrap_or(false)
                     } else {
                         // others: by pid only, for the types that need no credentials

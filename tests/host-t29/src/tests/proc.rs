@@ -134,7 +134,6 @@ fn getppid_and_visible_pids_respect_pid_namespaces() {
 /// wave17 G17-A bug (a): the process list (`/proc`'s, the macOS `kern.proc` list through
 /// `visible_pids`) of a jailed caller holds its jail's processes only.
 #[test]
-#[ignore = "BUG a (wave17 G17-A): visible_pids filters by PID namespace but not by jail"]
 fn visible_pids_of_a_jailed_caller_are_its_jails() {
     let _g = setup();
     spawn(3040, 0);

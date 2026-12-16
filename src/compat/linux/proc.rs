@@ -728,11 +728,12 @@ pub fn sys_getgroups(size: u64, list: u64) -> i64 {
     groups.len() as i64
 }
 
-/// The processes the caller sees in `/proc`, by the IDs it knows them by: those in its PID
-/// namespace (zombies included, as on Linux), or all from the initial namespace.
+/// The processes the caller sees (`/proc`, the macOS process list), by their view IDs:
+/// those of its process view, its PID namespace and its jail (zombies included, as on
+/// Linux).
 pub fn visible_pids() -> Vec<u64> {
     let view = ProcView::current();
-    ProcView::new(view.init(), 0).list(&*PROCS.lock())
+    view.list(&*PROCS.lock())
 }
 
 /// The calling process's supplementary groups.
