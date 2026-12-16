@@ -76,11 +76,13 @@ pub fn doom(ns: u32) {
         return;
     }
     DOOMED.lock().insert(ns);
-    reap();
+    reap(); // (MSG_NETS_NS_GONE counts as a change itself)
 }
 
-/// Drops the gone namespaces whose stacks are empty (closed connections forgotten first).
-pub fn reap() {
+/// Drops the gone namespaces whose stacks are empty (closed connections forgotten first);
+/// whether one went (wave17 GF: its links went or moved to namespace 0, a change to notify).
+pub fn reap() -> bool {
+    let mut any = false;
     let doomed: Vec<u32> = DOOMED.lock().iter().copied().collect();
     for ns in doomed {
         let empty = if PARKED.lock().contains_key(&ns) || cur() == ns {
@@ -96,8 +98,10 @@ pub fn reap() {
             DOOMED.lock().remove(&ns);
             NET.lock().ns_gone(ns);
             drop_ns(ns);
+            any = true;
         }
     }
+    any
 }
 
 /// Namespace `ns`'s stack and its handles go.

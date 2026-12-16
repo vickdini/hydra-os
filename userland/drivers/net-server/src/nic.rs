@@ -276,11 +276,17 @@ pub fn mac_address(c: usize) -> [u8; 6] {
     *MAC[c].lock()
 }
 
-/// Whether card `c` has a carrier link (asks the driver).
+/// Whether card `c` has a carrier link (asks the driver; no answer: no carrier).
 pub fn is_link_up(c: usize) -> bool {
-    let up = is_present(c) && request(c, MSG_NET_GET_STATUS, [0; 4]).map_or(false, |r| r.args[1] != 0);
+    link_status(c).unwrap_or(false)
+}
+
+/// wave17 GF: card `c`'s carrier as its driver answers (`None`: no answer, the carrier
+/// seen before stays, as [`refresh`] does: one lost poll is no link flap).
+pub fn link_status(c: usize) -> Option<bool> {
+    let up = if is_present(c) { request(c, MSG_NET_GET_STATUS, [0; 4]).ok()?.args[1] != 0 } else { false };
     LINK[c].store(up, Ordering::Release);
-    up
+    Some(up)
 }
 
 /// Queues a frame to send on card `c` ([`flush`] sends the queue).
