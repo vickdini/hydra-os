@@ -54,3 +54,11 @@ pub mod zfs {
 pub mod rawblock;
 #[cfg(test)]
 mod rawblock_tests;
+/// w17-d: display-server's pointer latency log (kms.rs records to it); a no-op here.
+pub mod latlog {
+    pub const CURSOR: u64 = 1;
+    pub const FLIP: u64 = 2;
+    pub const COPIED: u64 = 3;
+    pub const IMAGE: u64 = 4;
+    pub fn push(_t: u64, _kind: u64, _a: i64, _b: i64) {}
+}
