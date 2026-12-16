@@ -664,6 +664,9 @@ fn readlink(cx: &Cx, target: Target) -> Option<i64> {
         }
         Target::Link(who, l) => match link_text(cx.id, who, l) {
             Ok(t) => t,
+            // (wave17 G17-A: a process that is not there, or outside the caller's view: its
+            // directory is missing, as for every other call under it)
+            Err(ESRCH) => return Some(ENOENT),
             Err(e) => return Some(e),
         },
         Target::File(_) | Target::Dir(_) | Target::Mem(_) => return Some(EINVAL),

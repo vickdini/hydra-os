@@ -12,7 +12,17 @@ pub mod lx {
     pub mod procview;
 }
 
+/// The kernel/service protocol: what a forwarded call tells a service of its caller's
+/// view (`LxCall::own_pid`, `in_own_view`, `names_self`).
+pub mod ipc {
+    #[path = "../../../../src/ipc/protocol.rs"]
+    #[allow(clippy::all, missing_docs)]
+    pub mod protocol;
+}
+
 #[cfg(test)]
 mod world;
+#[cfg(test)]
+mod seam_tests;
 #[cfg(test)]
 mod view_tests;

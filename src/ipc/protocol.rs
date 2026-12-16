@@ -1097,6 +1097,24 @@ impl LxCall {
     pub fn in_own_view(&self) -> bool {
         self.vtgid & LX_VTGID_VIEW != 0
     }
+
+    /// wave17 G17-A: whether `/proc/<who>` names the caller's own process: `self`,
+    /// `thread-self`, or its own number ([`LxCall::own_pid`]: its view ID, as its `getpid`
+    /// says; a decimal without leading zeros). Never its system-wide ID when that differs:
+    /// inside a PID namespace that number is another process, or none. A call from a PID
+    /// namespace that does not carry its own number names itself by `self` only.
+    pub fn names_self(&self, who: &[u8]) -> bool {
+        if who == b"self" || who == b"thread-self" {
+            return true;
+        }
+        if who.is_empty() || who.len() > 10 || who[0] == b'0' || !who.iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        if self.pid_ns != 0 && !self.in_own_view() {
+            return false;
+        }
+        core::str::from_utf8(who).ok().and_then(|s| s.parse::<u64>().ok()) == Some(self.own_pid())
+    }
 }
 // wave16 GS end
 

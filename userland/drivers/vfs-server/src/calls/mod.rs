@@ -197,8 +197,8 @@ fn self_link(cx: &Cx, tail: u32) -> Option<(u64, u32)> {
             break;
         }
     }
-    let own = |w: &[u8]| w == b"self" || w == b"thread-self" || (cx.c.pid_ns == 0 && core::str::from_utf8(w).ok().and_then(|s| s.parse::<u64>().ok()) == Some(cx.c.tgid) && w[0] != b'0');
-    if comps.is_empty() || !own(comps[0].0) || comps.len() < 2 {
+    // (wave17 G17-A: its own number in its process view, not its system-wide ID)
+    if comps.is_empty() || !cx.c.names_self(comps[0].0) || comps.len() < 2 {
         return None;
     }
     let (kind, fd, end) = match comps[1].0 {
