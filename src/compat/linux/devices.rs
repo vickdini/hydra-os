@@ -707,8 +707,10 @@ X-KDE-autostart-phase={}
     // end stops it again (docs/remote-desktop.md)
     t.file_bytes(s, "/usr/libexec/hydra-pipewire-start", include_bytes!("../../../userland/hydra-desktop/env/hydra-pipewire-start"), 0o755)?;
     t.file(s, "/etc/xdg/plasma-workspace/env/hydra-pipewire.sh", include_str!("../../../userland/hydra-desktop/env/hydra-pipewire.sh"))?;
-    // wave17 GB: file views follow changes on USB sticks (see the script)
-    t.file(s, "/etc/xdg/plasma-workspace/env/hydra-dirwatch.sh", include_str!("../../../userland/hydra-desktop/env/hydra-dirwatch.sh"))?;
+    // wave17 GB (review 1): no session-wide KDIRWATCH_NFSMETHOD any more (a stick's FUSE
+    // mount shows its block device, so KDE watches it with inotify as a local disk): the
+    // file earlier systems got goes
+    remove_stale(t, s, "/etc/xdg/plasma-workspace/env", &|n| n == "hydra-dirwatch.sh")?;
     t.file_bytes(s, "/etc/xdg/plasma-workspace/shutdown/hydra-pipewire-stop.sh", include_bytes!("../../../userland/hydra-desktop/env/hydra-pipewire-stop.sh"), 0o755)?;
     // wave16 GV end
     // wave13 G13C: System Monitor's statistics daemon from the start of the session, kept
@@ -1846,10 +1848,12 @@ use super::fsprobe::FsInfo;
 
 /// What is on partition `start..start+len` of disk `i` (`fsprobe::probe`), reads bounded
 /// to the partition.
+/// wave17 GB (review 1): a USB stick's reads are queued calls (callers hold no kernel lock:
+/// the change task, a `uevent` write, the boot's tree): no hand-off waits for a slow stick.
 fn probe_part(i: usize, start: u64, len: u64) -> Option<FsInfo> {
     // (wave16 GM: checked, the probes take offsets from the volume's own numbers)
     let mut read = |off: u64, buf: &mut [u8]| {
-        off.checked_add(buf.len() as u64).is_some_and(|end| end <= len) && start.checked_add(off).is_some_and(|at| crate::fs::blockdev::read_at(i, at, buf).is_ok_and(|n| n == buf.len()))
+        off.checked_add(buf.len() as u64).is_some_and(|end| end <= len) && start.checked_add(off).is_some_and(|at| crate::fs::blockdev::queued_io(|| crate::fs::blockdev::read_at(i, at, buf)).is_ok_and(|n| n == buf.len()))
     };
     super::fsprobe::probe(&mut read)
 }

@@ -314,13 +314,20 @@ pub fn queued_io<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Whether the current task's request to `endpoint` may be a queued call.
-fn queued_now(endpoint: u32) -> bool {
-    if endpoint != crate::ipc::protocol::ENDPOINT_USB_DISK || QUEUED_IO.lock().is_empty() {
+/// Whether a disk of driver `endpoint` holds the pool (zfs-server then uses the driver's
+/// window too). Asked once per request (review 1: the answer may change in the middle).
+fn pool_on(endpoint: u32) -> bool {
+    DISKS.lock().iter().any(|d| d.endpoint == endpoint && d.pool.is_some())
+}
+
+/// Whether the current task's request to `endpoint` (`pooled`: [`pool_on`]) may be a queued
+/// call.
+fn queued_now(endpoint: u32, pooled: bool) -> bool {
+    if endpoint != crate::ipc::protocol::ENDPOINT_USB_DISK || pooled || QUEUED_IO.lock().is_empty() {
         return false;
     }
     let me = crate::task::SCHEDULER.lock().current_task_id().0;
-    QUEUED_IO.lock().contains(&me) && !DISKS.lock().iter().any(|d| d.endpoint == endpoint && d.pool.is_some())
+    QUEUED_IO.lock().contains(&me)
 }
 
 /// [`call`] as a queued call: the driver's window held quietly (other kernel code goes on),
@@ -351,19 +358,19 @@ fn call_queued<R>(endpoint: u32, label: u32, args: [u64; 4], with: impl FnOnce(&
     let window = service::window(endpoint).ok_or(ENODEV)?;
     Ok(after(&r, window))
 }
-/// The file server's window and driver `endpoint`'s for a hand-off call. A driver whose disk
-/// holds no pool: its own first. A [`queued_io`] caller may hold it quietly for a slow USB
-/// command; waiting for it while holding the file server's window (which stops other tasks'
-/// kernel entries, the driver's too) deadlocked: the driver could not answer (fusefatfs's
-/// last flush at exit against fatbench's raw write, run 2026-12-16). With a pool on the disk
-/// zfs-server takes the file server's window first, so that order stays.
-fn hold_windows(endpoint: u32) -> (service::WindowGuard, service::WindowGuard) {
-    if DISKS.lock().iter().any(|d| d.endpoint == endpoint && d.pool.is_some()) {
+/// The windows a hand-off call to driver `endpoint` takes (`pooled`: [`pool_on`]). With the
+/// pool on one of its disks: the file server's, then the driver's (zfs-server fills the
+/// driver's window for the pool's requests). Otherwise only the driver's: the file server
+/// does not use it, and holding the file server's window while a slow stick works stopped
+/// every file request meanwhile (review 1); before that, taking it first and then waiting
+/// for the driver's (held by a queued caller for seconds) deadlocked: the driver could not
+/// answer (fusefatfs's last flush at exit against fatbench's raw write, 2026-12-16).
+fn hold_windows(endpoint: u32, pooled: bool) -> (service::WindowGuard, Option<service::WindowGuard>) {
+    if pooled {
         let zfs = service::hold_window(ENDPOINT_ZFS_SERVER);
-        (zfs, service::hold_window(endpoint))
+        (zfs, Some(service::hold_window(endpoint)))
     } else {
-        let own = service::hold_window(endpoint);
-        (own, service::hold_window(ENDPOINT_ZFS_SERVER))
+        (service::hold_window(endpoint), None)
     }
 }
 // wave17 GB end
@@ -374,10 +381,11 @@ fn call<R>(endpoint: u32, label: u32, args: [u64; 4], with: impl FnOnce(&mut [u8
     if !service::is_online(endpoint) {
         return Err(ENODEV);
     }
-    if queued_now(endpoint) {
+    let pooled = pool_on(endpoint); // (once: review 1)
+    if queued_now(endpoint, pooled) {
         return call_queued(endpoint, label, args, with, after); // wave17 GB
     }
-    let _held = hold_windows(endpoint); // wave17 GB
+    let _held = hold_windows(endpoint, pooled); // wave17 GB
     let window = service::window(endpoint).ok_or(ENODEV)?;
     with(window);
     let r = service::call(endpoint, Message::with_args(label, args), DISK_TIMEOUT_TICKS)?;
@@ -1098,7 +1106,7 @@ fn call_raw(endpoint: u32, label: u32, args: [u64; 4], with: impl FnOnce(&mut [u
     if !service::is_online(endpoint) {
         return Err(ENODEV);
     }
-    let _held = hold_windows(endpoint); // wave17 GB
+    let _held = hold_windows(endpoint, pool_on(endpoint)); // wave17 GB
     let window = service::window(endpoint).ok_or(ENODEV)?;
     with(window);
     let r = service::call(endpoint, Message::with_args(label, args), DISK_TIMEOUT_TICKS)?;

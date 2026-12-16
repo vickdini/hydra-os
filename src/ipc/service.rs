@@ -643,13 +643,15 @@ pub fn window(endpoint: u32) -> Option<&'static mut [u8]> {
 static WINDOW_HOLDERS: Mutex<alloc::collections::BTreeMap<u32, (u64, u32, bool)>> = Mutex::new(alloc::collections::BTreeMap::new());
 /// Windows held by holders that are not quiet (a lock-free check for [`window_held_by_other`]).
 static WINDOWS_HELD: AtomicU32 = AtomicU32::new(0);
-/// wave17 GB: tasks holding windows that wait (spinning, preemptible, outside the kernel
-/// lock) for a window a quiet holder has: their windows hold no other task back meanwhile.
+/// wave17 GB: tasks that wait (preemptible, outside the kernel lock) for a window another
+/// task has: their own windows hold no other task back meanwhile.
 /// The quiet holder (a USB disk's queued call) needs its driver and itself to run in the
 /// kernel to finish; held back by the waiter's windows, neither did: the kernel's change task
 /// (file server window, reading the disks) against a program writing to the stick, and a
 /// FUSE daemon's last flush at its exit, stalled the system (2026-12-16).
 static WINDOW_WAITERS: Mutex<alloc::vec::Vec<u64>> = Mutex::new(alloc::vec::Vec::new());
+/// wave17 GB: by endpoint, the task that waits longest for its window (it takes it next).
+static WINDOW_WANTED: Mutex<alloc::collections::BTreeMap<u32, u64>> = Mutex::new(alloc::collections::BTreeMap::new());
 
 /// Runs `f` on the window holders with interrupts off: the lock is taken where interrupts
 /// may be on (waiting loops), and an interrupt handler waiting for the kernel lock while
@@ -683,26 +685,37 @@ fn hold_window_as(endpoint: u32, quiet: bool) -> WindowGuard {
     let me = crate::task::SCHEDULER.lock().current_task_id().0;
     loop {
         let taken = holders(|h| {
+            // wave17 GB: the first task that found the window taken has it next (a queued
+            // caller writing a stick takes the window again between its requests: a hand-off
+            // caller waiting for it could wait for a whole copy)
+            let mut wanted = WINDOW_WANTED.lock();
+            let turn = wanted.get(&endpoint).map_or(true, |&t| t == me);
             let taken = match h.get_mut(&endpoint) {
-                None => {
+                Some((t, d, _)) if *t == me => {
+                    *d += 1;
+                    true
+                }
+                None if turn => {
                     h.insert(endpoint, (me, 1, quiet));
                     if !quiet {
                         WINDOWS_HELD.fetch_add(1, Ordering::AcqRel);
                     }
                     true
                 }
-                Some((t, d, _)) if *t == me => {
-                    *d += 1;
-                    true
-                }
-                Some(_) => false,
+                _ => false,
             };
-            // wave17 GB: waiting for a quiet holder: this task's windows do not hold others back
+            if taken {
+                if wanted.get(&endpoint) == Some(&me) {
+                    wanted.remove(&endpoint);
+                }
+            } else {
+                wanted.entry(endpoint).or_insert(me);
+            }
+            // wave17 GB: a waiting task's windows hold no other task back meanwhile
             let mut w = WINDOW_WAITERS.lock();
-            let waiting = !taken && !quiet && h.get(&endpoint).is_some_and(|(_, _, q)| *q);
-            match (waiting, w.iter().position(|&t| t == me)) {
-                (true, None) => w.push(me),
-                (false, Some(i)) => {
+            match (taken, w.iter().position(|&t| t == me)) {
+                (false, None) => w.push(me),
+                (true, Some(i)) => {
                     w.swap_remove(i);
                 }
                 _ => {}
@@ -717,14 +730,27 @@ fn hold_window_as(endpoint: u32, quiet: bool) -> WindowGuard {
             let was = x86_64::instructions::interrupts::are_enabled();
             x86_64::instructions::interrupts::enable();
             // wave17 GB: a quiet holder (a USB disk's queued call) is a task that must run to
-            // let go: the CPU is given up for it. Spinning, the waiter kept the CPU the holder
-            // was waiting for until the timer took it away: about 200 ms per USB disk request
-            // of a program while the kernel's change task waited (raw writes at 1.3 MiB/s)
+            // let go, for as long as a stick's command takes: the CPU is given up for it, a
+            // while by yielding, then by sleeping a tick at a time. Spinning, the waiter kept
+            // the CPU the holder was waiting for until the timer took it away: about 200 ms
+            // per request of a program writing a stick while the kernel's change task waited
+            let mut looks = 0u32;
             loop {
-                match holders(|h| h.get(&endpoint).map(|&(_, _, q)| q)) {
-                    None => break,
-                    Some(true) => crate::task::yield_now(),
+                let (holder, turn) = holders(|h| {
+                    let wanted = WINDOW_WANTED.lock();
+                    (h.get(&endpoint).map(|&(_, _, q)| q), wanted.get(&endpoint).map_or(true, |&t| t == me))
+                });
+                match holder {
+                    None if turn => break,
                     Some(false) => core::hint::spin_loop(),
+                    _ => {
+                        looks += 1;
+                        if looks < 1024 {
+                            crate::task::yield_now();
+                        } else {
+                            crate::task::sleep_ms(1);
+                        }
+                    }
                 }
                 crate::arch::smp::bkl_exit();
             }
@@ -774,6 +800,7 @@ pub fn release_windows(id: u64) {
             WINDOWS_HELD.fetch_sub(gone as u32, Ordering::AcqRel);
         }
         WINDOW_WAITERS.lock().retain(|&t| t != id); // wave17 GB
+        WINDOW_WANTED.lock().retain(|_, t| *t != id);
     })
 }
 
@@ -1901,10 +1928,11 @@ pub fn recv_with(endpoint: u32, flags: u64) -> Result<(u64, Message), i64> {
 /// G20, [`reply_recv`]) that gets the CPU when this thread parks, or is woken the ordinary
 /// way as soon as this thread has something else to do.
 fn recv_back(svc: &'static Service, flags: u64, mut back: Option<Back>) -> Result<(u64, Message), i64> {
-    use crate::ipc::protocol::{MSG_SVC_NOTIFY, RECV_NOTIFY};
+    use crate::ipc::protocol::{MSG_SVC_NOTIFY, RECV_NOTIFY, RECV_POLL};
     let notifications = flags & RECV_NOTIFY != 0;
-    let timeout = flags & !RECV_NOTIFY;
-    let deadline = (notifications && timeout != 0).then(|| crate::arch::pit::ticks() + timeout);
+    let timeout = flags & !(RECV_NOTIFY | RECV_POLL);
+    // (wave17 GB, review 1: `RECV_POLL`: a deadline that has passed)
+    let deadline = if notifications && flags & RECV_POLL != 0 { Some(0) } else { (notifications && timeout != 0).then(|| crate::arch::pit::ticks() + timeout) };
     let notification = |bits: u64| Ok((0, Message::with_args(MSG_SVC_NOTIFY, [bits, 0, 0, 0])));
     loop {
         svc.recv_wq.register();

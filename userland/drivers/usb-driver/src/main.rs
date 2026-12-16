@@ -58,7 +58,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
 
 use hydra_rt::protocol::{ENDPOINT_INPUT_DEV, ENDPOINT_USB_DISK, INPUT_READ_LEDS, MSG_BLOCK_REPLY, MSG_INPUT_READ, MSG_INPUT_REPLY};
-use hydra_rt::protocol::{MSG_SUPERVISOR_PING, MSG_SUPERVISOR_PONG}; // wave17 GB
+use hydra_rt::protocol::{MSG_SUPERVISOR_PING, MSG_SUPERVISOR_PONG, RECV_POLL}; // wave17 GB
 use hydra_rt::protocol::ENDPOINT_USB_DEV; // wave16 GN
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
 use alloc::collections::VecDeque; // wave17 GB
@@ -693,11 +693,20 @@ impl Xhci {
     fn pump(&mut self) {
         // The line is unmasked first: its next interrupt ends the receive below (an event the
         // caller has not seen yet raised one before, whose notification is still pending)
-        if let Some(irq) = self.irq {
-            let _ = sys::irq_ack(irq);
-        }
-        let Ok((id, msg)) = sys::svc_recv_notify(ENDPOINT_INPUT_DEV, 1) else { return };
+        // (review 1: without an interrupt only a look: the event ring is looked at again
+        // after a yield, not after a whole tick of 10 ms)
+        let wait = match self.irq {
+            Some(irq) => {
+                let _ = sys::irq_ack(irq);
+                1
+            }
+            None => RECV_POLL,
+        };
+        let Ok((id, msg)) = sys::svc_recv_notify(ENDPOINT_INPUT_DEV, wait) else { return };
         if id == 0 {
+            if self.irq.is_none() {
+                sys::yield_now();
+            }
             return; // the interrupt, or 10 ms
         }
         self.pumping = true;
@@ -726,6 +735,10 @@ impl Xhci {
         while !d.expired() {
             self.drain_events();
             self.pump();
+            // (without an interrupt the pump only looks: a wait that sleeps, not spins)
+            if self.irq.is_none() {
+                sys::sleep_ms(1);
+            }
         }
     }
 
@@ -1935,6 +1948,12 @@ fn main(args: &[&str]) {
     hc.input_window = server.window().as_mut_ptr();
     hc.serving = true;
     loop {
+        // (review 1: ports that changed while a disk command waited, whose input requests
+        // were answered without looking at them: handled before the next request, not only
+        // at the next input request this loop takes itself)
+        if !hc.port_changes.is_empty() || !hc.hub_changes.is_empty() {
+            hc.housekeeping();
+        }
         let (id, msg) = match hc.deferred.pop_front() {
             Some(r) => r,
             None => match sys::svc_recv(ENDPOINT_INPUT_DEV) {

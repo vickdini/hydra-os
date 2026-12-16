@@ -1694,6 +1694,10 @@ pub const RECV_REPLY: u64 = 1 << 61;
 /// caller gets the CPU at once and the server stays ready to go on with work it has right
 /// away (net-server's loopback frames), on another CPU or after the caller.
 pub const RECV_YIELD: u64 = 1 << 60;
+/// wave17 GB (review 1): `SYS_SVC_RECV` flag next to [`RECV_NOTIFY`]: do not wait (a request
+/// or raised bits if there are some, else ID 0 with no bits at once): usb-driver without
+/// an interrupt looks for input requests between looks at its event ring.
+pub const RECV_POLL: u64 = 1 << 59;
 /// The `nr` of a direct call between services (`SYS_SVC_DCALL`) in the callee's `LxCall`:
 /// `args = [op, in, out, in_len, out_cap, from_svc]` (`lx::dcall`).
 pub const LX_DCALL_NR: u64 = 0x6800;
@@ -2613,7 +2617,8 @@ pub struct LxMntRec {
     pub flags: u32,
     /// The mount it is on (1-based; 0: none).
     pub parent: u32,
-    /// Reserved (0).
+    /// wave17 GB: a `fuseblk` mount's block device as `stat` encodes it (0: none; was
+    /// reserved).
     pub pad: u32,
     /// The directory it covers (an object of `parent`).
     pub mountpoint: u64,
