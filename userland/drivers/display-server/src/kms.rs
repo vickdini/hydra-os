@@ -1369,6 +1369,7 @@ impl Kms {
             return true;
         }
         self.dirty = None;
+        crate::latlog::push(self.screen.now_ns(), crate::latlog::COPIED, (self.dirty_ns / 1000) as i64, 0); // w17-d
         self.stats.presents += 1;
         self.stats.copy_ns += self.dirty_ns;
         self.stats.copy_max_ns = self.stats.copy_max_ns.max(self.dirty_ns);
@@ -1989,6 +1990,8 @@ impl Kms {
                     self.file(id)?.last_cursor = (x, y);
                     self.cursor = (x, y);
                 }
+                // w17-d: the pointer latency log
+                crate::latlog::push(self.screen.now_ns(), if flags & 2 != 0 { crate::latlog::CURSOR } else { crate::latlog::IMAGE }, self.cursor.0 as i64, self.cursor.1 as i64);
                 self.update_cursor();
                 Ok(0)
             }
@@ -2151,6 +2154,7 @@ impl Kms {
                 self.file(id)?.last_scanout = Some(fb.clone());
                 self.scanout = Some(fb);
                 self.stats.flips += 1;
+                crate::latlog::push(self.screen.now_ns(), crate::latlog::FLIP, 0, 0); // w17-d
                 // wave11 GD: copied by the screen thread (the caller kicks it); completed at
                 // the first blank after the copy. A flip without the event flag asks for no
                 // completion: it returns at once too and its picture goes out with the bands

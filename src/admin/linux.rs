@@ -267,6 +267,8 @@ pub fn prof(args: &[u64; 4], name: &str) -> bool {
         PROF_SAMPLE => {
             // *: every task
             let id = if name == "*" { Some(u64::MAX) } else { crate::task::SCHEDULER.lock().task_named(name).map(|t| t.0) };
+            // w17-d: or a task number (Linux threads are all named linux_app)
+            let id = id.or_else(|| name.parse::<u64>().ok().filter(|&n| n != 0));
             match id {
                 Some(id) => {
                     prof::sample_start(id, args[1] != 0);

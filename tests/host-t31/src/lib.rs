@@ -729,6 +729,11 @@ pub mod compat {
                 note("sample", task)
             }
             pub fn slow(_nr: u64, _r: i64, _a0: u64, _a1: u64, _a2: u64, _t0: u64) {}
+            // w17-d: the watched task's state ring
+            pub fn watched() -> u64 {
+                0
+            }
+            pub fn watch_state(_state: u64, _server: u64) {}
             pub fn wake_requested(id: u64) {
                 note("wake_requested", id)
             }

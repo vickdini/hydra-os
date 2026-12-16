@@ -2436,6 +2436,18 @@ impl Scheduler {
         if crate::arch::percpu::cpu() == 0 {
             self.update_load();
             self.decay_recent();
+            // w17-d: the watched task's state (linux prof sample <tid>)
+            let w = crate::compat::linux::prof::watched();
+            if w != 0 {
+                let st = self.tasks.iter().find(|t| t.id.0 == w).map_or(0, |t| match t.state {
+                    TaskState::Running => 1,
+                    TaskState::Ready => 2,
+                    TaskState::Blocked => 3,
+                    TaskState::Sleeping { .. } => 4,
+                    TaskState::Dead => 0,
+                });
+                crate::compat::linux::prof::watch_state(st, self.handoff_top().map_or(0, |h| h.server));
+            }
         }
     }
 
