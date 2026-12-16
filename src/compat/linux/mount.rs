@@ -621,7 +621,7 @@ pub fn is_local_mountpoint(ino: u64) -> bool {
     }
     let id = current_ns_id();
     if id == 0 {
-        return super::fuse::ns0_is_mountpoint(ino) || fixed_mountpoints().contains(&ino);
+        return super::fuse::ns0_is_mountpoint(ino) || is_fixed_mountpoint(ino);
     }
     let Some(t) = table(id) else { return false };
     let t = t.lock();
@@ -641,11 +641,21 @@ pub fn fuse_blk_dev(conn: u16) -> u64 {
     0
 }
 
-/// The pool directories of the initial namespace's fixed mounts (looked up once: the
-/// layout never changes, and none of them can go).
-fn fixed_mountpoints() -> &'static [u64; 6] {
-    static FIXED: spin::Once<[u64; 6]> = spin::Once::new();
-    FIXED.call_once(|| ["/proc", "/sys", "/sys/fs/cgroup", "/dev", "/dev/pts", "/run"].map(|p| ZfsClient::lookup(p).map_or(0, |r| r.0)))
+/// Whether `ino` is the pool directory of one of the initial namespace's fixed mounts
+/// (each looked up until found, then kept: the layout never changes, and none of them can
+/// go; review 2: a lookup that failed early, before the tree was there, is tried again).
+fn is_fixed_mountpoint(ino: u64) -> bool {
+    use core::sync::atomic::AtomicU64;
+    const PATHS: [&str; 6] = ["/proc", "/sys", "/sys/fs/cgroup", "/dev", "/dev/pts", "/run"];
+    static FIXED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    PATHS.iter().zip(FIXED.iter()).any(|(p, f)| {
+        let mut v = f.load(Ordering::Relaxed);
+        if v == 0 {
+            v = ZfsClient::lookup(p).map_or(0, |r| r.0);
+            f.store(v, Ordering::Relaxed);
+        }
+        v != 0 && v == ino
+    })
 }
 // wave17 GB end
 

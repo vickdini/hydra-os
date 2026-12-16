@@ -205,8 +205,12 @@ pub fn ns0_mountpoint(ino: u64) -> Option<u64> {
 pub fn dev(ino: u64) -> u64 {
     // wave17 GB: a stick's FUSE mount (`fuseblk`) shows its block device, as on Linux
     let c = split(ino).0;
-    let blk = NS0.lock().iter().find(|m| split(m.root).0 == c).map_or(0, |m| blk_dev(&m.fstype, &m.source));
-    let blk = if blk != 0 { blk } else { super::mount::fuse_blk_dev(c) };
+    // (review 2: a mount of the initial namespace, fuseblk or not, needs no look at the
+    // other namespaces' tables: a portal's or sshfs's stat stays cheap)
+    let blk = match NS0.lock().iter().find(|m| split(m.root).0 == c) {
+        Some(m) => blk_dev(&m.fstype, &m.source),
+        None => super::mount::fuse_blk_dev(c),
+    };
     if blk != 0 {
         return blk;
     }
@@ -439,10 +443,11 @@ pub fn readlink(ino: u64) -> Result<Vec<u8>, i64> {
 // with its name, for one on its directory, as Linux's VFS does. Before, a file copied to a
 // USB stick showed in Dolphin with size 0 and never changed.
 
-/// `(ino, directory, name, until ms)` of files events were posted for lately (the
-/// directory is asked of vfs-server once a second per file, not for every write).
+/// `(ino, directory and name, until ms)` of files events were posted for lately (the
+/// directory is asked of vfs-server once a second per file, not for every write; review 2:
+/// `None`, an unlinked file's, is kept as well).
 #[cfg(target_os = "uefi")]
-static NAMES: Mutex<Vec<(u64, u64, Vec<u8>, u64)>> = Mutex::new(Vec::new());
+static NAMES: Mutex<Vec<(u64, Option<(u64, alloc::sync::Arc<[u8]>)>, u64)>> = Mutex::new(Vec::new());
 
 /// Posts inotify event `mask` for FUSE inode `ino` (and its directory), when vfs-server
 /// serves inotify and someone watches.
@@ -460,21 +465,21 @@ fn changed_live(ino: u64, mask: u32) {
     }
     crate::lx::notifyfwd::zfs_event(ino, mask, 0, b"");
     let now = crate::arch::pit::uptime_ms();
-    let known = x86_64::instructions::interrupts::without_interrupts(|| NAMES.lock().iter().find(|e| e.0 == ino && e.3 > now).map(|e| (e.1, e.2.clone())));
-    let Some((dir, name)) = known.or_else(|| {
-        let (dir, name) = name_of(ino)?;
+    // (the name shared, not copied: an `Arc`)
+    let known = x86_64::instructions::interrupts::without_interrupts(|| NAMES.lock().iter().find(|e| e.0 == ino && e.2 > now).map(|e| e.1.clone()));
+    let entry = known.unwrap_or_else(|| {
+        let found = name_of(ino).map(|(dir, name)| (dir, alloc::sync::Arc::<[u8]>::from(name)));
         x86_64::instructions::interrupts::without_interrupts(|| {
             let mut v = NAMES.lock();
-            v.retain(|e| e.0 != ino && e.3 > now);
+            v.retain(|e| e.0 != ino && e.2 > now);
             if v.len() >= 32 {
                 v.remove(0);
             }
-            v.push((ino, dir, name.clone(), now + 1000));
+            v.push((ino, found.clone(), now + 1000));
         });
-        Some((dir, name))
-    }) else {
-        return;
-    };
+        found
+    });
+    let Some((dir, name)) = entry else { return };
     crate::lx::notifyfwd::zfs_event(dir, mask, 0, &name);
 }
 
