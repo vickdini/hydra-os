@@ -1808,6 +1808,7 @@ fn open_path(path: &str, flags: u64) -> i64 {
             writable: true,
             append: false,
             shown: None,
+            node: 0,
         };
         return crate::task::with_current_fds_mut(|fds| {
             fds.alloc_fd(desc).map(|fd| fd as i64).unwrap_or(-EMFILE)
@@ -1834,6 +1835,7 @@ fn open_path(path: &str, flags: u64) -> i64 {
         writable,
         append,
         shown: None,
+        node: 0,
     };
 
     crate::task::with_current_fds_mut(|fds| {

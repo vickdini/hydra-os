@@ -68,6 +68,12 @@ if [ "$(id -u)" = 0 ]; then
         fi
     done
     [ -s /etc/hostname ] && hostname -F /etc/hostname 2>/dev/null
+    # wave17 17-C: the locales the system and its people are set to exist (generated offline
+    # when missing, else those settings use C.UTF-8 until they can be); one stat when nothing
+    # changed, and never more than a minute before the login screen
+    if [ -x /usr/libexec/hydra-locale-ensure ]; then
+        timeout 60 /usr/libexec/hydra-locale-ensure >/dev/null 2>&1
+    fi
 fi
 # ---- end Group G ----
 

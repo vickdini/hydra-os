@@ -79,7 +79,7 @@ fn ends(p: &Arc<Mutex<PipeBuffer>>) -> (usize, usize) {
 }
 
 fn file(path: &str, readable: bool, writable: bool, append: bool) -> FileDescriptor {
-    FileDescriptor::File { path: path.into(), cursor: hydra_hosttests_t33::fs::FileCursor::new(0), readable, writable, append, shown: None }
+    FileDescriptor::File { path: path.into(), cursor: hydra_hosttests_t33::fs::FileCursor::new(0), readable, writable, append, shown: None, node: 0 }
 }
 
 // ---------------------------------------------------------------- open files

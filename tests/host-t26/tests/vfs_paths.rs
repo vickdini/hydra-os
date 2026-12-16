@@ -259,3 +259,52 @@ fn chroot_peers_moves_the_clone_fs_group() {
     assert_eq!(task::with_other(320, |t| t.fds.lock().root_ino).unwrap(), 88);
     assert_eq!(task::with_other(322, |t| t.fds.lock().root_ino).unwrap(), 77);
 }
+
+// wave17 17-C: a memory device's descriptor is its device node: fstat reports what stat of
+// the path does (device and inode), as on Linux. bash's noclobber check (`set -C; echo x >
+// /dev/null`) compares the two and refused the redirection while fstat gave the by-name
+// numbers (device 1, inode 1, the same for every memory device).
+#[test]
+fn memory_device_descriptor_is_its_node() {
+    let _e = setup();
+    memfs::mkdir_p("/dev");
+    let null = memfs::mknode("/dev/null", 0o020666, (1 << 8) | 3);
+    let zero = memfs::mknode("/dev/zero", 0o020666, (1 << 8) | 5);
+    let st = stat("/dev/null").unwrap();
+    assert_eq!((st.st_dev, st.st_ino, st.st_rdev), (0x0801, null, (1 << 8) | 3));
+    for flags in [O_RDONLY, O_WRONLY, O_RDWR, O_WRONLY | 0o100 | 0o1000] {
+        let fd = open("/dev/null", flags);
+        assert!(fd >= 0);
+        let f = fstat(fd).unwrap();
+        assert_eq!((f.st_dev, f.st_ino, f.st_rdev, f.st_mode), (st.st_dev, st.st_ino, st.st_rdev, 0o020666), "flags {flags:o}");
+        assert_eq!(fstatat(fd as u64, "", 0x1000).unwrap().st_ino, null);
+    }
+    let fd = open("/dev/zero", O_RDONLY);
+    assert_eq!(fstat(fd).unwrap().st_ino, zero);
+    // Opened by number (vfs-server walked the node) under a name that leads elsewhere
+    // (`/proc/self/fd/N`): the device's own node
+    let fd = vfs::open_device((1 << 8) | 3, false, O_WRONLY as u32, "/proc/self/fd/3").unwrap();
+    assert_eq!(fstat(fd as i64).unwrap().st_ino, null);
+    memfs::mkdir_p("/dev/fd");
+    memfs::mklink("/dev/fd/3", "/proc/self/fd/3");
+    let fd = vfs::open_device((1 << 8) | 3, false, O_WRONLY as u32, "/dev/fd/3").unwrap();
+    assert_eq!(fstat(fd as i64).unwrap().st_ino, null);
+    // The node is the one found when it was opened, not looked up again by name (a
+    // descriptor passed to a process whose /dev is another one)
+    let kept = open("/dev/null", O_WRONLY);
+    let kept_dev = vfs::open_device((1 << 8) | 3, false, O_WRONLY as u32, "/dev/null").unwrap();
+    let dev = memfs::lookup("/dev").unwrap();
+    memfs::with(|m| m.unlink(dev, b"null")).unwrap();
+    let null2 = memfs::mknode("/dev/null", 0o020666, (1 << 8) | 3);
+    assert_ne!(null2, null);
+    assert_eq!(stat("/dev/null").unwrap().st_ino, null2);
+    assert_eq!(fstat(kept).unwrap().st_ino, null);
+    assert_eq!(fstat(kept_dev as i64).unwrap().st_ino, null);
+    assert_eq!(fstat(open("/dev/null", O_RDONLY)).unwrap().st_ino, null2);
+    // No node of that device there: the by-name stat, still a character device 1:3
+    let other = memfs::mknode("/dev/full", 0o100644, 0);
+    let fd = open("/dev/full", O_WRONLY);
+    let f = fstat(fd).unwrap();
+    assert_ne!(f.st_ino, other);
+    assert_eq!((f.st_mode & 0o170000, f.st_rdev), (0o020000, (1 << 8) | 7));
+}

@@ -717,7 +717,7 @@ pub mod fs {
     /// *stub* The descriptor variants the native system calls make.
     #[derive(Clone)]
     pub enum FileDescriptor {
-        File { path: String, cursor: FileCursor, readable: bool, writable: bool, append: bool, shown: Option<u64> },
+        File { path: String, cursor: FileCursor, readable: bool, writable: bool, append: bool, shown: Option<u64>, node: u64 },
         PipeRead(Arc<PipeBuffer>),
         PipeWrite(Arc<PipeBuffer>),
         /// A test descriptor: writes collect here, reads give these bytes; `fail` makes both fail.

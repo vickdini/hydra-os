@@ -869,7 +869,8 @@ fn stat_at(dirfd: i64, path_ptr: u64, flags: u64) -> Result<super::types::LinuxS
     // (wave13 GKW: /proc and its magic links are lx-proc's: only the files served by name
     // that stay the kernel's, the cgroup files, are stat'ed here)
     if is_pseudo(&abs) {
-        return Ok(pseudo_stat(&abs));
+        // (wave17 17-C: a memory device's node, as fstat of its descriptor reports it)
+        return Ok(mem_node_stat(&abs, None, 0));
     }
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     let ino = resolve(base, &path, follow)?;
@@ -900,7 +901,10 @@ pub fn fstat_desc(desc: Option<FileDescriptor>) -> Option<Result<super::types::L
             let ino = f.lock().ino;
             Some(ZfsClient::getattr(ino).map(|a| fill_stat(&a)))
         }
-        Some(FileDescriptor::File { path, .. }) if is_pseudo(&path) => Some(Ok(pseudo_stat(&path))),
+        // wave17 17-C: a memory device (/dev/null, ...) reports its device node, as stat does
+        Some(FileDescriptor::File { path, shown, node, .. }) if is_pseudo(&path) => {
+            Some(Ok(mem_node_stat(&path, shown.as_deref(), node)))
+        }
         Some(FileDescriptor::Device(d)) => Some(Ok(d.stat())),
         Some(FileDescriptor::ConsoleIn) | Some(FileDescriptor::ConsoleOut) | Some(FileDescriptor::ConsoleErr) => {
             Some(Ok(console_stat()))
@@ -921,6 +925,55 @@ pub fn fstat_desc(desc: Option<FileDescriptor>) -> Option<Result<super::types::L
         _ => None,
     }
 }
+
+// wave17 17-C begin
+/// The node a memory device descriptor (`/dev/null`, `/dev/zero`, `/dev/full`,
+/// `/dev/random`, `/dev/urandom`: served by name, `path`) is opened through: the node named
+/// `shown` (the caller's path, when it differs) or `path`, looked up for the caller (its
+/// root and directory) when it opens it, so the descriptor keeps it wherever it goes (passed
+/// to a process in another root or namespace). On Linux `fstat` of such a descriptor
+/// reports the node's inode, the one `stat` of the path reports (vfs-server's walk of the
+/// pool node); bash's noclobber check (`set -C; echo > /dev/null`) compares the two (device
+/// and inode) and refused the redirection with "cannot overwrite existing file" while they
+/// differed. `None`: no node of the same device there; the by-name stat then.
+pub fn mem_node(path: &str, shown: Option<&str>) -> Option<u64> {
+    let (major, _) = named_device(path)?;
+    if major != 1 {
+        return None;
+    }
+    // The name the caller opened when it is a memory device's /dev name, else the device's
+    // own (`/proc/self/fd/N`, `/dev/fd/N`: names that do not lead there). One walk, nothing
+    // read: `fstat` checks the node is still this device (one getattr there).
+    let name = shown.filter(|s| s.starts_with("/dev/") && named_device(s).is_some_and(|d| d.0 == 1)).unwrap_or(path);
+    if !name.starts_with("/dev/") {
+        return None;
+    }
+    let (base, _) = base_dir(AT_FDCWD, name.as_bytes()).ok()?;
+    resolve(base, name.as_bytes(), true).ok()
+}
+
+/// The attributes of node `ino` when it is still the character device of memory device
+/// `minor` (`/dev/random` and `/dev/urandom` are one device here, served as `/dev/urandom`).
+fn mem_node_attr(ino: u64, minor: u32) -> Option<Attr> {
+    let same = |m: u32| m == minor || (matches!(m, 8 | 9) && matches!(minor, 8 | 9));
+    let attr = ZfsClient::getattr(ino).ok()?;
+    if attr.mode & S_IFMT != S_IFCHR || dev_major(attr.rdev) != 1 || !same(dev_minor(attr.rdev)) {
+        return None;
+    }
+    Some(attr)
+}
+
+/// The stat of memory device `path`: its node `node` (recorded when it was opened; 0: none
+/// was found then, looked up by name `shown`/`path` now), or the by-name stat.
+fn mem_node_stat(path: &str, shown: Option<&str>, node: u64) -> super::types::LinuxStat {
+    let ino = if node != 0 { Some(node) } else { mem_node(path, shown) };
+    let minor = named_device(path).map(|d| d.1);
+    match (ino, minor) {
+        (Some(ino), Some(minor)) => mem_node_attr(ino, minor).map(|a| fill_stat(&a)).unwrap_or_else(|| pseudo_stat(path)),
+        _ => pseudo_stat(path),
+    }
+}
+// wave17 17-C end
 
 /// Stat for a kernel object without a filesystem inode: owned by the caller, with the
 /// object's address as a stable inode number (shared by dup'd descriptors, as on Linux).
@@ -1031,6 +1084,8 @@ pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize
             super::cgroup::open_check(&group, kind, wants_write)?;
         }
         let abs_shown = abs.clone();
+        // wave17 17-C: a memory device keeps the node it was opened through
+        let node = mem_node(&abs, Some(raw.as_str())).unwrap_or(0);
         return install(
             FileDescriptor::File {
                 path: abs,
@@ -1039,6 +1094,7 @@ pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize
                 writable: acc != O_RDONLY,
                 append: false,
                 shown: Some(raw).filter(|r| *r != abs_shown),
+                node,
             },
             flags,
         );
@@ -1171,6 +1227,8 @@ pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize
                 writable: acc != O_RDONLY,
                 append: false,
                 shown: None,
+                // wave17 17-C: the node it was opened through
+                node: ino,
             },
             flags,
         );
@@ -1248,8 +1306,11 @@ pub fn open_device(rdev: u64, block: bool, flags: u32, shown: &str) -> Result<us
         return Ok(fd);
     }
     let dev = mem_device_path(rdev).ok_or(ENXIO)?;
+    // wave17 17-C: the node it is opened through, found for the caller now (vfs-server's
+    // walk: the same node)
+    let node = mem_node(dev, Some(shown)).unwrap_or(0);
     install(
-        FileDescriptor::File { path: String::from(dev), cursor: crate::fs::FileCursor::new(0), readable: acc != O_WRONLY, writable: acc != O_RDONLY, append: false, shown: Some(String::from(shown)).filter(|s| s != dev) },
+        FileDescriptor::File { path: String::from(dev), cursor: crate::fs::FileCursor::new(0), readable: acc != O_WRONLY, writable: acc != O_RDONLY, append: false, shown: Some(String::from(shown)).filter(|s| s != dev), node },
         flags,
     )
 }

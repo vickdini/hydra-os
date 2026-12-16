@@ -1,0 +1,359 @@
+#!/bin/sh
+# Written by Hydra (wave 17, 17-C): makes sure the locales this system is set to exist, without
+# the network. Installed as /usr/libexec/hydra-locale-ensure.
+#
+#   hydra-locale-ensure [--check] [LOCALE...]
+#
+# The locales asked for: the LOCALE arguments, LANG and LC_* of /etc/default/locale and
+# /etc/locale.conf, and LANG/LC_* of each person's Plasma settings (~/.config/plasma-localerc,
+# [Formats]). A missing one is generated from the locale sources of the `locales` package
+# (/usr/share/i18n, offline) with localedef, and listed in /etc/locale.gen (and Ubuntu's
+# /var/lib/locales/supported.d) so later runs of locale-gen (an upgrade of `locales`) keep it.
+# A locale only a person's own settings name is made only when Ubuntu lists it as supported
+# (/usr/share/i18n/SUPPORTED), at most 4 new ones a run (the rest at the next run).
+#
+# Without the sources (an Ubuntu base without `locales`: the install images up to wave 17) it
+# cannot be made: each setting naming it is switched to C.UTF-8, which always exists, so
+# programs stop warning ("setlocale: LC_ALL: cannot change locale (en_US.UTF-8)", Konsole), and
+# noted in /var/lib/hydra/locale-fallback; a later run that can make it (the package installed)
+# makes it and puts those settings back, unless someone changed the file in between (then the
+# note is dropped and the file left as it is).
+#
+# Root writes only root's files (/etc, the locale archive, root's own Plasma settings, the
+# state in /var/lib/hydra, temporary files in /run). A person's plasma-localerc is read and
+# written as that person (setpriv), never through a symbolic link, and only when it belongs
+# to the owner of the home directory.
+#
+# Idempotent and quick when nothing is missing (hydra-session runs it at every start, before
+# the login screen; hydra-firstboot after it applied the installer's language). One run at a
+# time (/run/hydra-locale.lock). --check only reports (exit 1: something is missing). Log:
+# /var/log/hydra-locale.log (a state is logged once, not at every start; kept below 64 KiB).
+# The last line says LOCALE-OK, LOCALE-FALLBACK (settings on C.UTF-8) or LOCALE-MISSING
+# (--check).
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+umask 022
+check=0
+[ "$1" = "--check" ] && { check=1; shift; }
+log=/var/log/hydra-locale.log
+state=/var/lib/hydra/locale-fallback
+seen=/var/lib/hydra/locale-logged
+stampf=/var/lib/hydra/locale-stamp
+TAB=$(printf '\t')
+root=0; [ "$(id -u)" = 0 ] && root=1
+[ $root = 1 ] || check=1
+
+# What a run depends on, in one stat: the settings files (a home or a person's file that
+# appears, changes or is replaced), the state, the locale archive, the package database,
+# this script, and the arguments
+stamp() {
+    printf 'args %s\n' "$*"
+    stat -c '%n %s %y %z %i %f %u %g' /etc/default/locale /etc/locale.conf /home \
+        /root/.config/plasma-localerc /home/*/.config/plasma-localerc "$state" \
+        /usr/lib/locale/locale-archive /var/lib/dpkg/status "$0" 2>/dev/null
+    return 0   # (files that do not exist are left out)
+}
+if [ $check = 0 ] && [ -f "$stampf" ]; then
+    # Nothing changed since the last full run: its answer (at every start: one stat)
+    now=$(stamp "$@")
+    { IFS= read -r last; old=; while IFS= read -r l; do old="${old:+$old
+}$l"; done; } < "$stampf"
+    # (only a stamp that has the package database in it: stat worked)
+    case $now in *"/var/lib/dpkg/status "*) ;; *) now=none ;; esac
+    if [ "$now" = "$old" ] && [ -n "$last" ]; then
+        echo "$last"
+        exit 0
+    fi
+fi
+
+if [ $check = 0 ]; then
+    # One run at a time (hydra-session and hydra-firstboot may overlap); a run that waited
+    # too long leaves the work to the next one
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>/run/hydra-locale.lock || exit 0
+        if ! flock -w 20 9; then
+            echo "$(date '+%Y-%m-%d %H:%M:%S') another run holds /run/hydra-locale.lock: skipped" >> "$log" 2>/dev/null
+            echo "hydra-locale: busy (another run): skipped"
+            exit 0
+        fi
+    fi
+    tmpd=$(mktemp -d /run/hydra-locale.XXXXXX) || exit 1
+    # The log: kept small (the newest half)
+    if [ -f "$log" ] && [ ! -L "$log" ] && [ "$(wc -c < "$log")" -gt 65536 ]; then
+        tail -c 32768 "$log" > "$tmpd/log" && cat "$tmpd/log" > "$log"
+    fi
+else
+    tmpd=$(mktemp -d "${TMPDIR:-/tmp}/hydra-locale.XXXXXX") || exit 1
+fi
+trap 'rm -rf "$tmpd"' EXIT
+trap 'exit 1' INT TERM HUP
+
+say() {
+    echo "hydra-locale: $*"
+    [ $check = 1 ] || echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$log" 2>/dev/null
+}
+# A state seen at every start: logged once, until a run without it
+note() {
+    echo "hydra-locale: $*"
+    [ $check = 1 ] && return
+    echo "$*" >> "$tmpd/seen"
+    grep -qxF -- "$*" "$seen" 2>/dev/null || echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$log" 2>/dev/null
+}
+
+# en_US.UTF-8 -> en_US.utf8, C.UTF-8 -> C.utf8 (the names `locale -a` lists), modifiers kept
+key() {
+    case $1 in
+        *.*)
+            b=${1%%.*}; cs=${1#*.}; mod=
+            case $cs in *@*) mod=@${cs#*@}; cs=${cs%%@*} ;; esac
+            printf '%s.%s%s' "$b" "$(printf '%s' "$cs" | tr 'A-Z' 'a-z' | tr -d -- '-')" "$mod" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+present=$(locale -a 2>/dev/null)
+have() {
+    case $1 in C|POSIX|C.UTF-8|C.utf8) return 0 ;; esac
+    printf '%s\n' "$present" | grep -qxF "$(key "$1")"
+}
+# A value safe to use in names and sed expressions
+valid() {
+    case $1 in ''|*[!A-Za-z0-9_.@-]*) return 1 ;; esac
+    return 0
+}
+
+# --- A person's files: read and written as their owner, never through a link ---
+# "uid gid" of plasma-localerc $1 when it may be used: a regular file (not a link) of the
+# owner of the home directory (/root: root's); nothing otherwise
+owner() {
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    case $1 in
+        /root/*) h=/root ;;
+        /home/*) h=${1#/home/}; h=/home/${h%%/*} ;;
+        *) return 1 ;;
+    esac
+    [ -L "$h" ] && return 1
+    hu=$(stat -c %u "$h" 2>/dev/null) || return 1
+    set -- $(stat -c '%u %g %s' "$1" 2>/dev/null)
+    [ -n "$1" ] && [ "$1" = "$hu" ] || return 1
+    # (a settings file is small: a huge one is not read, by root or anyone, at every start)
+    [ "${3:-0}" -le 262144 ] || return 1
+    if [ "$h" = /root ]; then [ "$1" = 0 ] || return 1; else [ "$1" != 0 ] || return 1; fi
+    echo "$1 $2"
+}
+# Runs "$@" as uid $1 gid $2 (root's own files, and --check: as is), for at most 10 s
+as() {
+    u=$1; g=$2; shift 2
+    if [ $root = 0 ] || [ "$u" = 0 ]; then timeout 10 "$@"; return; fi
+    command -v setpriv >/dev/null 2>&1 || return 1
+    timeout 10 setpriv --reuid="$u" --regid="$g" --clear-groups -- "$@"
+}
+# The contents of a person's file $1 (uid $2 gid $3), opened without following a link, at
+# most 320 KiB (owner() let it be at most 256)
+readf() {
+    as "$2" "$3" dd if="$1" iflag=nofollow bs=65536 count=5 status=none 2>/dev/null
+}
+# Replaces a person's file $1 (uid $2 gid $3) with standard input, opened without following a link
+writef() {
+    as "$2" "$3" dd of="$1" oflag=nofollow bs=65536 status=none 2>/dev/null
+}
+
+# A file's fingerprint: its contents and modification time
+print_fp() {
+    case $1 in
+        */plasma-localerc) o=$(owner "$1") || return 1; c=$(readf "$1" $o | cksum) ;;
+        *) c=$(cksum < "$1") ;;
+    esac
+    printf '%s/%s' "$(printf '%s' "$c" | tr ' ' '-')" "$(stat -c %Y "$1" 2>/dev/null)"
+}
+
+# The settings and their values: "file<TAB>key<TAB>value<TAB>kind" lines (kind: sys for the
+# system's, user for a person's)
+settings() {
+    for f in /etc/default/locale /etc/locale.conf; do
+        [ -f "$f" ] || continue
+        # (Ubuntu's /etc/locale.conf is a link to /etc/default/locale)
+        [ "$f" = /etc/locale.conf ] && [ "$(readlink -f "$f")" = "$(readlink -f /etc/default/locale)" ] && continue
+        sed -n -E 's/^[[:space:]]*(export[[:space:]]+)?(LANG|LC_[A-Z_]+)=["'\'']?([^"'\'' ]*)["'\'']?[[:space:]]*$/\2 \3/p' "$f" |
+            while read -r k v; do [ "$k" = LC_ALL ] && [ -z "$v" ] && continue; printf '%s\t%s\t%s\tsys\n' "$f" "$k" "$v"; done
+    done
+    for f in /root/.config/plasma-localerc /home/*/.config/plasma-localerc; do
+        o=$(owner "$f") || continue
+        # [Formats] only ([Translations] holds LANGUAGE, a list of languages)
+        readf "$f" $o | awk -F= -v f="$f" '/^\[/{s=$0; next} s=="[Formats]" && ($1=="LANG" || $1 ~ /^LC_[A-Z_]+$/) && $2!="" {print f "\t" $1 "\t" $2 "\tuser"}'
+    done
+}
+# The current value of key $2 in file $1 (as this run found it)
+cur_value() {
+    awk -F"$TAB" -v f="$1" -v k="$2" '$1==f && $2==k {print $3; exit}' "$tmpd/settings"
+}
+
+# Whether Ubuntu lists locale $1 as supported
+supported() {
+    [ -f /usr/share/i18n/SUPPORTED ] || return 1
+    # (one pass: the names normalized as key does)
+    awk -v w="$(key "$1")" '
+        $2 == "UTF-8" {
+            n = $1; i = index(n, ".")
+            if (i) { b = substr(n, 1, i - 1); cs = substr(n, i + 1); m = ""; j = index(cs, "@")
+                     if (j) { m = substr(cs, j); cs = substr(cs, 1, j - 1) }
+                     cs = tolower(cs); gsub(/-/, "", cs); n = b "." cs m }
+            if (n == w) { found = 1; exit }
+        }
+        END { exit !found }' /usr/share/i18n/SUPPORTED
+}
+
+# Lists "$1 UTF-8" in /etc/locale.gen once: an active line kept, else the commented one made
+# active, else a new line
+gen_list() {
+    f=/etc/locale.gen
+    [ -f "$f" ] || return 0
+    awk -v n="$1" '
+        function name(l,  t, w) { t = l; sub(/^[#[:space:]]+/, "", t); split(t, w, /[[:space:]]+/); return (w[1] == n && w[2] == "UTF-8") }
+        { lines[++c] = $0; if (name($0) && $0 !~ /^[[:space:]]*#/) { if (active) c--; active = 1 } }
+        END {
+            if (!active) for (i = 1; i <= c; i++) if (name(lines[i])) { lines[i] = n " UTF-8"; active = 1; break }
+            for (i = 1; i <= c; i++) print lines[i]
+            if (!active) print n " UTF-8"
+        }' "$f" > "$tmpd/gen" || return 1
+    cmp -s "$tmpd/gen" "$f" || cat "$tmpd/gen" > "$f"
+}
+
+# Generates locale $1 (NAME.UTF-8); 0 if it exists afterwards
+generate() {
+    base=${1%%.*}; base=${base%%@*}
+    mod=; case $1 in *@*) mod=@${1#*@} ;; esac
+    case $(key "$1") in *.utf8|*.utf8@*) ;; *) note "not generated: $1 (only UTF-8 locales are)"; return 1 ;; esac
+    src=/usr/share/i18n/locales/$base$mod
+    if ! command -v localedef >/dev/null 2>&1 || ! [ -f "$src" ] || ! [ -e /usr/share/i18n/charmaps/UTF-8.gz -o -e /usr/share/i18n/charmaps/UTF-8 ]; then
+        note "cannot generate $1: no locale sources ($src; the locales package is not installed)"
+        return 1
+    fi
+    name=$base.UTF-8$mod
+    # Kept by later runs of locale-gen
+    gen_list "$name"
+    if [ -d /var/lib/locales/supported.d ] && ! cat /var/lib/locales/supported.d/* 2>/dev/null | awk '{print $1}' | grep -qxF "$name"; then
+        echo "$name UTF-8" >> /var/lib/locales/supported.d/hydra
+    fi
+    timeout 120 localedef -c -i "$base$mod" -f UTF-8 "$name" >> "$log" 2>&1
+    present=$(locale -a 2>/dev/null)
+    if have "$1"; then say "generated $name"; return 0; fi
+    say "ERROR: localedef did not make $name"
+    return 1
+}
+
+# Sets key $2 of settings file $1 to $3
+set_value() {
+    case $1 in
+        */plasma-localerc)
+            o=$(owner "$1") || return 1
+            readf "$1" $o | awk -F= -v k="$2" -v v="$3" 'BEGIN{OFS="="} /^\[/{s=$0} s=="[Formats]" && $1==k {print k, v; next} {print}' > "$tmpd/rc" || return 1
+            [ -s "$tmpd/rc" ] || return 1
+            writef "$1" $o < "$tmpd/rc" ;;
+        *) sed -i --follow-symlinks -E "s/^([[:space:]]*(export[[:space:]]+)?$2=).*/\1$3/" "$1" ;;
+    esac
+}
+
+# --- The locales asked for: "locale<TAB>kind" ---
+# (state lines: file, key, the value it had, the value written, the file's fingerprint after)
+settings > "$tmpd/settings"
+{
+    for a in "$@"; do printf '%s\tsys\n' "$a"; done
+    cut -f3,4 "$tmpd/settings"
+    [ -f "$state" ] && awk -F"$TAB" '{print $3 "\t" ($1 ~ /plasma-localerc$/ ? "user" : "sys")}' "$state"
+} | sort -u > "$tmpd/want"
+missing=
+newuser=0
+pending=0
+# (no globbing of the values: they come from people's files)
+set -f
+for l in $(cut -f1 "$tmpd/want" | sort -u); do
+    valid "$l" || continue
+    have "$l" && continue
+    if [ $check = 1 ]; then missing="$missing $l"; continue; fi
+    # One the system's settings (or the installer) name: always; one only a person's settings
+    # name: a supported one, at most 4 a run
+    if ! grep -qxF "$l${TAB}sys" "$tmpd/want"; then
+        if ! supported "$l"; then
+            note "not generated: $l (a person's setting; not in /usr/share/i18n/SUPPORTED)"
+            missing="$missing $l"; continue
+        fi
+        if [ $newuser -ge 4 ]; then missing="$missing $l"; pending=1; continue; fi
+        newuser=$((newuser + 1))
+    fi
+    generate "$l" || missing="$missing $l"
+done
+set +f
+if [ $check = 1 ]; then
+    [ -z "$missing" ] && { echo LOCALE-OK; exit 0; }
+    echo "hydra-locale: missing:$missing"
+    echo LOCALE-MISSING
+    exit 1
+fi
+
+# --- Settings Hydra switched to C.UTF-8 earlier ---
+# Put back when the locale exists now and the file is as Hydra left it; the note dropped when
+# someone changed the file since (their choice stands)
+mkdir -p "${state%/*}"
+: > "$tmpd/keep"
+: > "$tmpd/back"
+if [ -s "$state" ]; then
+    # (decided on the files as they are before any is changed)
+    while IFS="$TAB" read -r f k v w fp; do
+        # (a note of the first 17-C version: file, key, value; C.UTF-8 written, no fingerprint)
+        legacy=0
+        [ -z "$w" ] && [ -z "$fp" ] && { w=C.UTF-8; legacy=1; }
+        valid "$v" && valid "$w" || continue
+        if { [ $legacy = 0 ] && [ "$(print_fp "$f")" != "$fp" ]; } || [ "$(cur_value "$f" "$k")" != "$w" ]; then
+            say "$f: $k changed since Hydra set it to $w: left as it is"
+        elif have "$v"; then
+            printf '%s\t%s\t%s\n' "$f" "$k" "$v" >> "$tmpd/back"
+        else
+            printf '%s\t%s\t%s\t%s\n' "$f" "$k" "$v" "$w" >> "$tmpd/keep"
+        fi
+    done < "$state"
+    while IFS="$TAB" read -r f k v; do
+        set_value "$f" "$k" "$v" && say "$f: $k=$v again"
+    done < "$tmpd/back"
+fi
+
+# --- Settings naming a locale that could not be made: C.UTF-8 instead, noted for later ---
+if [ -n "$missing" ]; then
+    settings > "$tmpd/settings"
+    while IFS="$TAB" read -r f k v kind; do
+        valid "$v" || continue
+        have "$v" && continue
+        set_value "$f" "$k" C.UTF-8 || continue
+        printf '%s\t%s\t%s\t%s\n' "$f" "$k" "$v" C.UTF-8 >> "$tmpd/keep"
+        say "$f: $k=$v does not exist: C.UTF-8 until it can be made"
+    done < "$tmpd/settings"
+fi
+# The state: each note with its file's fingerprint now (written next to it, then renamed)
+: > "$tmpd/state"
+while IFS="$TAB" read -r f k v w; do
+    printf '%s\t%s\t%s\t%s\t%s\n' "$f" "$k" "$v" "$w" "$(print_fp "$f")" >> "$tmpd/state"
+done < "$tmpd/keep"
+fell=0
+if [ -s "$tmpd/state" ]; then
+    fell=1
+    if ! cmp -s "$tmpd/state" "$state"; then
+        cat "$tmpd/state" > "$state.new" && mv -f "$state.new" "$state"
+    fi
+    note "on C.UTF-8 until their locale can be made: $(cut -f2,3 "$state" | tr "$TAB\n" '= ')"
+else
+    rm -f "$state"
+fi
+# The messages logged once
+if [ -s "$tmpd/seen" ]; then
+    cmp -s "$tmpd/seen" "$seen" || { cat "$tmpd/seen" > "$seen.new" && mv -f "$seen.new" "$seen"; }
+else
+    rm -f "$seen"
+fi
+[ $fell = 1 ] && result=LOCALE-FALLBACK || result=LOCALE-OK
+# The stamp of this run (none while locales wait for a later run: that run must not be skipped)
+if [ $pending = 0 ] && stamp "$@" > "$tmpd/stamp" && grep -q "^/var/lib/dpkg/status " "$tmpd/stamp"; then
+    { echo "$result"; cat "$tmpd/stamp"; } > "$stampf.new" && mv -f "$stampf.new" "$stampf"
+else
+    rm -f "$stampf"
+fi
+echo "$result"
+exit 0

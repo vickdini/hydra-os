@@ -189,6 +189,9 @@ pub enum FileDescriptor {
         /// The path it was opened by, when that differs from `path` (a by-name file reached
         /// through a mount elsewhere): what `/proc/self/fd/N` shows.
         shown: Option<String>,
+        /// The node it was opened through (a memory device's `/dev/null`), resolved when it
+        /// was opened: what `fstat` answers from; 0 none (17-C).
+        node: u64,
     },
 }
 

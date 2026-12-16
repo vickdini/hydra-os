@@ -196,12 +196,14 @@ for step in $STEPS; do
         ;;
     clean)
         inroot "set -e; cd '$WORK'; rm -f clean.qcow2 clean.raw; qemu-img create -q -f qcow2 -F qcow2 -b $WORK/base.qcow2 clean.qcow2"
-        serve "$CTREE/tools/build-image"
+        # (wave17 17-C: the whole tree: clean-inside.sh also installs the tree's first-start and
+        # locale scripts, HYDRA_TREE_URL)
+        serve "$CTREE"
         # First the pool's own check of /run (runtime files only; it repairs damaged directories
         # there: the main pool had one in /run/user/101 on 2026-11-16)
         vm "$WORK/clean.qcow2" clean.log "Powering off" 1500 --login hydra:hydra --prompt '/bin$ ' \
             "zfs fsck /ubuntu/run repair" \
-            "linux chroot /ubuntu /usr/bin/bash -c \"echo hydra | sudo -S bash -c 'curl -s http://10.0.2.2:$PORT/clean-inside.sh -o /tmp/c.sh; bash /tmp/c.sh'\""
+            "linux chroot /ubuntu /usr/bin/bash -c \"echo hydra | sudo -S bash -c 'curl -s http://10.0.2.2:$PORT/tools/build-image/clean-inside.sh -o /tmp/c.sh; HYDRA_TREE_URL=http://10.0.2.2:$PORT bash /tmp/c.sh'\""
         stop_serving
         grep -q "^CLEAN-OK" "$R$OUT/clean.log.txt" || die "cleaning failed (see $OUT/clean.log.txt)"
         grep -a "^\[clean\]" "$R$OUT/clean.log.txt" || true

@@ -115,15 +115,6 @@ say "keyboard $kb${kbv:+ ($kbv)}"
 
 # ---- Language and formats ----
 case "$lang" in ''|*[!A-Za-z0-9_.@-]*) lang=en_US.UTF-8 ;; esac
-if ! locale -a 2>/dev/null | sed 's/utf8/UTF-8/' | grep -qx "$lang"; then
-    if [ -f /etc/locale.gen ] && command -v locale-gen >/dev/null 2>&1; then
-        sed -i "s/^# *\($lang .*\)/\1/" /etc/locale.gen
-        grep -q "^$lang " /etc/locale.gen || echo "$lang UTF-8" >> /etc/locale.gen
-        locale-gen >&3 2>&1 || say "ERROR: locale-gen failed"
-    elif command -v locale-gen >/dev/null 2>&1; then
-        locale-gen "$lang" >&3 2>&1 || say "ERROR: locale-gen $lang failed"
-    fi
-fi
 short=${lang%%_*}; short=${short%%.*}
 printf 'LANG=%s\n' "$lang" > /etc/default/locale
 [ "$short" = en ] || printf 'LANGUAGE=%s\n' "$short:en" >> /etc/default/locale
@@ -132,6 +123,32 @@ if [ -n "$home" ] && [ -d "$home" ]; then
     chown -R "$user:" "$home/.config"
 fi
 say "language $lang"
+# wave17 17-C: the locale itself, generated offline from the image's locale sources (before,
+# locale-gen was skipped without a word when the image had no `locales` package, and every
+# terminal warned "setlocale: LC_ALL: cannot change locale (en_US.UTF-8)"); one that cannot
+# be made leaves the settings on C.UTF-8 until it can (hydra-locale-ensure, also at every start)
+# (whether locale $1 exists, named as `locale -a` lists it: en_US.UTF-8 -> en_US.utf8,
+# sr_RS.UTF-8@latin -> sr_RS.utf8@latin; C, C.UTF-8 and POSIX always)
+locale_present() {
+    case $1 in C|POSIX|C.UTF-8|C.utf8) return 0 ;; esac
+    n=$1
+    case $1 in
+        *.*) cs=${1#*.}; m=; case $cs in *@*) m=@${cs#*@}; cs=${cs%%@*} ;; esac
+             n=${1%%.*}.$(printf '%s' "$cs" | tr 'A-Z' 'a-z' | tr -d -- '-')$m ;;
+    esac
+    locale -a 2>/dev/null | grep -qxF "$n"
+}
+if [ -x /usr/libexec/hydra-locale-ensure ]; then
+    timeout 60 /usr/libexec/hydra-locale-ensure "$lang" >&3 2>&1
+    locale_present "$lang" || say "ERROR: locale $lang could not be generated: C.UTF-8 used"
+elif ! locale_present "$lang"; then
+    lbase=${lang%%.*}; lbase=${lbase%%@*}; lmod=; case $lang in *@*) lmod=@${lang#*@} ;; esac
+    if command -v localedef >/dev/null 2>&1 && [ -f "/usr/share/i18n/locales/$lbase$lmod" ]; then
+        [ -f /etc/locale.gen ] && ! grep -qxF "$lbase.UTF-8$lmod UTF-8" /etc/locale.gen && echo "$lbase.UTF-8$lmod UTF-8" >> /etc/locale.gen
+        localedef -c -i "$lbase$lmod" -f UTF-8 "$lbase.UTF-8$lmod" >&3 2>&1
+    fi
+    locale_present "$lang" || say "ERROR: locale $lang could not be generated (no locale sources)"
+fi
 # Plasma's translations come in Ubuntu's language packs: fetched once the network is up (in
 # the background, the login screen does not wait; English needs none)
 if [ "$short" != en ] && command -v apt-get >/dev/null 2>&1; then
@@ -143,6 +160,8 @@ if [ "$short" != en ] && command -v apt-get >/dev/null 2>&1; then
         DEBIAN_FRONTEND=noninteractive nice apt-get -y -q -o DPkg::Lock::Timeout=900 --no-install-recommends \
             install "language-pack-$short" "language-pack-kde-$short" >>"$log" 2>&1 \
             && echo "$(date '+%Y-%m-%d %H:%M:%S') language packs for $short installed" >>"$log"
+        # (wave17 17-C: their locale-gen run rebuilds the locale archive from the lists: still there?)
+        [ -x /usr/libexec/hydra-locale-ensure ] && timeout 300 /usr/libexec/hydra-locale-ensure >>"$log" 2>&1
     ) </dev/null >/dev/null 2>&1 &
 fi
 
