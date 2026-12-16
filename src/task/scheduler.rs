@@ -318,10 +318,82 @@ pub static CURRENT_IDX: crate::arch::percpu::PerCpuU64 = crate::arch::percpu::Pe
 
 /// A driver call ended, or its caller read the reply: tasks it held back may run now.
 pub fn call_ended() {
+    // w17-e: urgent work held back gets its turn before new callers come in
+    let urgent = URGENT_DEFERRED.load(core::sync::atomic::Ordering::Acquire);
+    if urgent != 0 && !handoff_active() && !crate::ipc::service::window_held_by_other(u64::MAX) && URGENT_DEFERRED.swap(0, core::sync::atomic::Ordering::AcqRel) != 0 {
+        URGENT_GRACE_UNTIL.store(crate::arch::pit::now_ns() + URGENT_GRACE_NS, core::sync::atomic::Ordering::Release);
+        crate::arch::smp::kick_urgent(urgent);
+    }
     if CALL_DEFERRED.swap(false, core::sync::atomic::Ordering::AcqRel) {
         crate::arch::smp::kick_idle();
     }
 }
+
+// w17-e begin: urgent work first when a driver call's exclusion ends (pointer lag, step 1)
+//
+// While a driver call is in progress (or its caller still holds the service window), no
+// other task resumes in kernel mode and no other task enters the kernel (`can_run`,
+// `wait_out_handoff`). The input and display services and the compositor's threads (High
+// and Realtime) were held back that way for whole chains of file-system calls: as soon as
+// one call ended, the next caller, waiting at its kernel entry on another CPU, went in and
+// started the next call before the kicked CPU could pick the urgent task (0.3-1 s freezes
+// of the pointer while Firefox started, 17-D). Now, when the exclusion ends and it held
+// back such a task, tasks of lower priority wait at their kernel entry (where they hold no
+// kernel locks) for up to `URGENT_GRACE_NS`, or until no held-back urgent task is ready.
+
+/// The highest priority (`TaskPriority as u8`) of a High or Realtime task the exclusion
+/// held back since it last ended (0: none).
+static URGENT_DEFERRED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// Until when (ns) kernel entries of lower priority let urgent tasks go first (0: no grace).
+static URGENT_GRACE_UNTIL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The longest such grace: enough for a kicked CPU to switch to the urgent task.
+pub const URGENT_GRACE_NS: u64 = 2_000_000;
+/// Kernel entries that waited for urgent tasks (diagnostics).
+pub static URGENT_GRACE_WAITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Whether a task is urgent here: the input and display services (Realtime) and Linux
+/// threads of a real-time policy (High: the compositor's, the sound server's). Hydra's other
+/// services are High too, but busy ones (the network's) would make every grace run out.
+/// Pure: the host tests check it.
+pub fn is_urgent(prio: TaskPriority, posix: bool) -> bool {
+    prio == TaskPriority::Realtime || (prio == TaskPriority::High && posix)
+}
+
+/// Whether a task (priority `prio`, a Linux one: `posix`) entering the kernel at time `now`
+/// waits for urgent tasks: a Linux task that is not urgent, while a grace runs (until
+/// `until`, 0: none) and an urgent task held back is still to run (`urgent_waiting`).
+/// Hydra's services do not wait (the file and disk servers among them: their entries are
+/// short and the next calls need them). Pure: the host tests check it.
+pub fn grace_holds_back(prio: TaskPriority, posix: bool, now: u64, until: u64, urgent_waiting: bool) -> bool {
+    posix && !is_urgent(prio, posix) && until != 0 && now < until && urgent_waiting
+}
+
+/// Whether `t` is an urgent task the exclusion holds back: ready, urgent, in kernel mode
+/// or a Hydra service (see `can_run`).
+fn urgent_held(t: &crate::task::Task) -> bool {
+    t.state == TaskState::Ready && is_urgent(t.priority, t.personality.is_posix()) && (t.regs.cs & 3 == 0 || !t.personality.is_posix())
+}
+
+/// Whether the calling task (priority `prio`, `posix`) waits at its kernel entry for urgent
+/// tasks held back by the last driver call (see above). Ends the grace once none is left.
+fn grace_waits(prio: TaskPriority, posix: bool) -> bool {
+    let until = URGENT_GRACE_UNTIL.load(core::sync::atomic::Ordering::Acquire);
+    if until == 0 || !posix || is_urgent(prio, posix) {
+        return false;
+    }
+    let now = crate::arch::pit::now_ns();
+    // (the scheduler lock busy: assumed still waiting, until the grace ends)
+    let waiting = now < until
+        && x86_64::instructions::interrupts::without_interrupts(|| {
+            SCHEDULER.try_lock().map_or(true, |s| s.tasks.iter().enumerate().any(|(i, t)| urgent_held(t) && !s.running_anywhere(i)))
+        });
+    if !grace_holds_back(prio, posix, now, until, waiting) {
+        let _ = URGENT_GRACE_UNTIL.compare_exchange(until, 0, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+// w17-e end
 
 /// Whether a driver call is in progress (mirrors [`Scheduler::handoffs`] for lock-free
 /// checks): its caller may hold kernel locks.
@@ -345,14 +417,26 @@ pub fn handoff_active() -> bool {
 pub fn wait_out_handoff() {
     // Also while another task holds a service window: its call's reply is still to be
     // read out of it (with one CPU the caller always runs first after a call)
-    if !handoff_active() && !crate::ipc::service::window_held_by_other(u64::MAX) {
+    // (w17-e: also while urgent tasks the last call held back are let go first)
+    if !handoff_active() && !crate::ipc::service::window_held_by_other(u64::MAX) && URGENT_GRACE_UNTIL.load(core::sync::atomic::Ordering::Acquire) == 0 {
         return;
     }
-    let me = SCHEDULER.lock().current_task_id().0;
+    let (me, prio, posix) = {
+        let s = SCHEDULER.lock();
+        (s.current_task_id().0, s.current_task_priority(), s.current_personality().is_posix())
+    };
+    let mut graced = false;
     // Whether this task must wait (`None`: not known now, the scheduler lock is busy)
-    let blocked = || -> Option<bool> {
+    let mut blocked = || -> Option<bool> {
         if !handoff_active() && !crate::ipc::service::window_held_by_other(me) {
-            return Some(false);
+            // w17-e: urgent tasks first (this task holds no kernel locks yet)
+            // (not one holding a window: the urgent tasks would wait for it in turn)
+            let g = grace_waits(prio, posix) && !crate::ipc::service::holds_window(me);
+            if g && !graced {
+                graced = true;
+                URGENT_GRACE_WAITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+            return Some(g);
         }
         // (with interrupts off while the scheduler lock is held: see service::holders)
         let in_call = x86_64::instructions::interrupts::without_interrupts(|| {
@@ -374,6 +458,12 @@ pub fn wait_out_handoff() {
             while blocked().unwrap_or(true) {
                 // Resumed here after a switch, the CPU holds the lock: not while waiting
                 crate::arch::smp::bkl_exit();
+                // w17-e: during a grace this CPU may be the one an urgent task needs
+                if URGENT_GRACE_UNTIL.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+                    super::yield_now();
+                    crate::arch::smp::bkl_exit();
+                    continue;
+                }
                 for _ in 0..64 {
                     core::hint::spin_loop();
                 }
@@ -2252,6 +2342,10 @@ impl Scheduler {
             // meanwhile (entering it, they wait: `wait_out_handoff`); Hydra's driver and
             // service tasks do not (their calls rely on the server running alone)
             CALL_DEFERRED.store(true, core::sync::atomic::Ordering::Relaxed);
+            // w17-e: an urgent one gets its turn when the exclusion ends (`call_ended`)
+            if is_urgent(t.priority, t.personality.is_posix()) {
+                URGENT_DEFERRED.fetch_max(t.priority as u8, core::sync::atomic::Ordering::AcqRel);
+            }
             return false;
         }
         // Threads of one process run on several CPUs at once (TLB shootdowns keep them
@@ -2937,6 +3031,15 @@ impl Scheduler {
             self.tasks[self.cur[crate::arch::percpu::cpu()]].id
         } else {
             TaskId(0)
+        }
+    }
+
+    /// w17-e: the running task's priority (`Normal` before multitasking).
+    pub fn current_task_priority(&self) -> TaskPriority {
+        if self.initialized && self.cur[crate::arch::percpu::cpu()] < self.tasks.len() {
+            self.tasks[self.cur[crate::arch::percpu::cpu()]].priority
+        } else {
+            TaskPriority::Normal
         }
     }
 

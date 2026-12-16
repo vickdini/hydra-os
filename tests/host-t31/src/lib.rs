@@ -226,6 +226,11 @@ pub mod arch {
             fake::KICK_IDLE.fetch_add(1, Ordering::SeqCst);
             fake::KICK_PRIOS.lock().unwrap().push(prio);
         }
+        // w17-e: the urgent kick at the end of a driver call's exclusion
+        pub fn kick_urgent(prio: u8) {
+            fake::KICK_IDLE.fetch_add(1, Ordering::SeqCst);
+            fake::KICK_PRIOS.lock().unwrap().push(prio);
+        }
         pub fn set_cur_prio(_p: u8, _recent: u32) {}
         pub fn serve_tlb() {
             fake::SERVE_TLB.fetch_add(1, Ordering::SeqCst);

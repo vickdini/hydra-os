@@ -765,6 +765,49 @@ fn during_a_driver_call_only_its_server_runs_and_its_caller_runs_first_after_it(
     assert_eq!(yield_on(0), 0, "the caller resumes first");
 }
 
+// w17-e begin
+#[test]
+fn urgent_tasks_and_the_grace_rules() {
+    use TaskPriority::*;
+    // The input and display services (Realtime) and Linux real-time threads (High)
+    assert!(scheduler::is_urgent(Realtime, false));
+    assert!(scheduler::is_urgent(High, true));
+    assert!(!scheduler::is_urgent(High, false), "other Hydra services: the busy network one would void every grace");
+    assert!(!scheduler::is_urgent(Normal, true));
+    // A grace holds back the others only while it runs and an urgent task still waits
+    assert!(scheduler::grace_holds_back(Normal, true, 10, 20, true));
+    assert!(!scheduler::grace_holds_back(High, false, 10, 20, true), "Hydra's services never wait");
+    assert!(scheduler::grace_holds_back(Low, true, 10, 20, true));
+    assert!(!scheduler::grace_holds_back(Normal, true, 20, 20, true), "ran out");
+    assert!(!scheduler::grace_holds_back(Normal, true, 10, 0, true), "no grace");
+    assert!(!scheduler::grace_holds_back(Normal, true, 10, 20, false), "nothing urgent left");
+    assert!(!scheduler::grace_holds_back(High, true, 10, 20, true), "urgent tasks never wait for each other");
+    assert!(!scheduler::grace_holds_back(Realtime, false, 10, 20, true));
+}
+
+#[test]
+fn the_end_of_a_driver_call_kicks_a_cpu_for_the_urgent_task_it_held_back() {
+    let _w = booted();
+    let input = spawn("input", TaskPriority::Realtime);
+    let server = spawn("driver", TaskPriority::Normal);
+    assert!(begin_call(server, fake::ticks() + 100));
+    assert_eq!(yield_on(0), server);
+    block(server);
+    // The urgent service (kernel mode) is held back while the server waits
+    assert_ne!(yield_on(0), input);
+    task::unblock_task(TaskId(server));
+    assert_eq!(yield_on(0), server);
+    fake::KICK_PRIOS.lock().unwrap().clear();
+    SCHEDULER.lock().end_handoff(server);
+    assert!(fake::KICK_PRIOS.lock().unwrap().contains(&(TaskPriority::Realtime as u8)), "the urgent kick");
+    // Once: the next end of a call held nothing urgent back
+    fake::KICK_PRIOS.lock().unwrap().clear();
+    assert_eq!(yield_on(0), 0, "the caller still resumes first");
+    scheduler::call_ended();
+    assert!(fake::KICK_PRIOS.lock().unwrap().is_empty());
+}
+// w17-e end
+
 #[test]
 fn a_linux_program_in_user_mode_runs_during_a_driver_call_unless_the_server_is_ready() {
     let _w = booted();
