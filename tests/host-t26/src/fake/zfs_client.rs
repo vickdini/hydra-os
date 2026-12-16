@@ -9,6 +9,11 @@ use crate::fs::zfs::fsproto::{Attr, ReaddirEntry, SetAttr};
 pub struct ZfsClient;
 
 impl ZfsClient {
+    /// wave17 GB (review 1): the pool path lookup (`mount::fixed_mountpoints`).
+    pub fn lookup(path: &str) -> Result<(u64, u8), &'static str> {
+        Self::resolve(0, path.as_bytes(), true).map(|i| (i, 0)).map_err(|_| "not found")
+    }
+
     pub fn resolve(base: u64, path: &[u8], follow_last: bool) -> Result<u64, i64> {
         with_server(|s| {
             let base = if base == 0 { s.root_obj() } else { base };

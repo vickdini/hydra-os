@@ -371,7 +371,7 @@ fn mnttab(ns: u64, buf: u64, cap: u64) -> i64 {
     // SAFETY: plain integers (repr C, no padding holes left uninitialized: all fields set)
     bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(&head as *const LxMntHead as *const u8, core::mem::size_of::<LxMntHead>()) });
     for m in &mounts[..n] {
-        let r = LxMntRec { kind: m.kind, flags: m.flags, parent: m.parent, pad: 0, mountpoint: m.mountpoint, root: m.root };
+        let r = LxMntRec { kind: m.kind, flags: m.flags, parent: m.parent, pad: m.dev, mountpoint: m.mountpoint, root: m.root }; // (wave17 GB: pad = a stick's device)
         // SAFETY: as above
         bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(&r as *const LxMntRec as *const u8, core::mem::size_of::<LxMntRec>()) });
     }

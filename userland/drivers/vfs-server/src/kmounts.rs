@@ -93,6 +93,13 @@ impl View {
         false
     }
 
+    /// wave17 GB: the block device (as `stat` encodes it) of the `fuseblk` mount FUSE inode
+    /// `ino` lies in (the kernel's record says it).
+    pub fn fuse_blk_dev(&self, ino: u64) -> Option<u32> {
+        let (conn, _) = crate::fuse::wire::split(ino)?;
+        self.recs.iter().find(|r| r.kind == LX_MNT_FUSE && r.pad != 0 && crate::fuse::wire::split(r.root).is_some_and(|(k, _)| k == conn)).map(|r| r.pad)
+    }
+
     // wave11 GF begin
     /// The mount of FUSE inode `ino` in the initial namespace's table (the first FUSE mount of
     /// its connection): for a node the kernel names without its mount.

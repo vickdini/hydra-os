@@ -464,6 +464,8 @@ pub fn serve(cx: &Cx) -> Option<Answer> {
     };
     // (a walk vfs-server does not make itself: never for these calls, see `add_watch`)
     Some(match r {
+        // (wave17 GB, review 1: the walk asked a FUSE daemon: the call runs again from its answer)
+        Err(WAITS) => (0, crate::proto::LX_REPLY_PENDING),
         // (a path vfs-server does not walk itself: no instance of the kernel's to send it to)
         Err(e) if not_walked(e) => (EINVAL, 0),
         Ok(v) | Err(v) => (v, 0),
@@ -536,8 +538,11 @@ fn fan_init(cx: &Cx) -> Result<i64, i64> {
     }
 }
 
+/// wave17 GB (review 1): [`add_watch`] waits for a FUSE daemon's answer (see `serve`).
+const WAITS: i64 = i64::MIN + 0x5741;
+
 /// Whether `e` is an answer for a walk vfs-server leaves to another server (`/proc`,
-/// `/sys`, FUSE, a root outside the pool): the watch then names a stand-in inode.
+/// `/sys`, a root outside the pool): the watch then names a stand-in inode.
 fn not_walked(e: i64) -> bool {
     e == KERNEL || e < -4095
 }
@@ -574,7 +579,12 @@ fn add_watch(cx: &Cx) -> Result<i64, i64> {
     });
     let (ino, is_dir) = match found {
         Ok(v) => v,
-        Err(e) if not_walked(e) => (stand_in_ino(&path), true),
+        // wave17 GB (review 1): a FUSE mount's file: the walk asks the daemon what it does not
+        // know yet and the call runs again (`crate::rerun`): the watch names the FUSE inode, so
+        // writes and attribute changes reach it (and its directory's watch) whatever path,
+        // descriptor or namespace it was made through
+        Err(e) if crate::fuse::is_miss(e) && crate::fuse::wait_miss(e, &cx.c) => return Err(WAITS),
+        Err(e) if not_walked(e) => (stand_in_ino(cx.c.mnt_ns as u32, &path), true),
         Err(e) => return Err(e),
     };
     with(|st| {

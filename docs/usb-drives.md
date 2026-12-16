@@ -210,13 +210,20 @@ for it: the mouse froze for as long as 13.8 s during a copy. Two changes:
   `service::call_queued_uninterruptible`): the system goes on while the stick works.
   Before, they were hand-offs holding the file server's window: every other CPU's kernel
   entries waited for the stick. Not for a disk holding the pool (zfs-server shares the
-  window then). A hand-off to a pool-less disk takes the driver's window before the file
-  server's (`blockdev::hold_windows`), and a task that holds windows while it waits for one
-  a queued caller holds does not hold other tasks back meanwhile
-  (`service::WINDOW_WAITERS`): the queued caller and the driver must run to finish. Before,
-  a FUSE daemon's last flush at exit, or the kernel's change task (file server's window
-  held, reading the disks after a writer closed one), against a program writing to the
-  stick stalled the system (no progress at all, or about 1 MiB/s).
+  window then). A hand-off to a pool-less disk takes only the driver's window, never the
+  file server's (`blockdev::hold_windows`, decided once per call), and the kernel's
+  partition probe reads a stick with queued calls too: a slow stick holds no file I/O
+  back. A task that holds windows while it waits for another task's window does not hold
+  other tasks back meanwhile (`service::WINDOW_WAITERS`, looked at again whenever the
+  holder changes): the holder and its driver must run to finish. Waiters queue: the task
+  waiting longest takes the window next (`WINDOW_WANTED`), so a program streaming queued
+  writes cannot starve a hand-off caller; a waiter yields 1024 times, then sleeps a tick
+  between looks. Before, a FUSE daemon's last flush at exit, or the kernel's change task
+  (file server's window held, reading the disks after a writer closed one), against a
+  program writing to the stick stalled the system (no progress at all, or about 1 MiB/s).
+- Without a routed interrupt the pump only looks for requests (`RECV_POLL`) and yields,
+  instead of a 10 ms tick; port changes it sees while a disk command waits are handled
+  before the next request.
 
 Test: `tools/usbdrives/usb-stall-test.sh` (KDE desktop, tablet moved every 20 ms by QEMU,
 `tests/linux/usblat.c` measures the gaps between pointer events while it reads and writes
@@ -230,7 +237,16 @@ patch) batches in `diskio.c`: contiguous writes gathered up to 1 MiB, 512 KiB re
 for sequential reads, a 64-block cache for sector-sized FAT and directory accesses.
 Host test `tools/usbdrives/fusefat/diskio-test.sh` (orig vs patched FatFs on 256 MiB and
 2 GiB FAT32 images, fsck.fat and mcopy compare): device reads 4001 -> 89, writes
-2927 -> 778 for the 2 GiB image. VM numbers: FAT_NUMBERS.
+2927 -> 778 for the 2 GiB image. VM numbers (64 MiB, desktop VM): writing 2.3-2.6 ->
+13.1-14.4 MiB/s, reading 3.6-3.8 -> 81-82 MiB/s, small files 19 -> 85-87 written and
+31-34 -> 930-980 read per second.
+
+hydra3 (review 1): a write the device refuses is not lost silently: the caches are
+dropped and every later write, `CTRL_SYNC` and `disk_status` report the error (the drive
+shows write-protected) until the stick is mounted again; reads go on. fusefatfs runs every
+FatFs call under its one mutex, so the batching layer needs no lock of its own. The
+gathered writes are flushed when fusefatfs ends (`fff_destroy`, also after `SIGTERM`).
+`diskio-test.sh` also runs a failing-device case.
 
 **Folder views refresh.** udev events, UDisks2 signals and `/proc/self/mountinfo` POLLPRI
 already worked (Dolphin's Places panel followed plug, unplug, mount, unmount). Missing were
@@ -238,15 +254,34 @@ inotify events for changes *inside* a FUSE mount (vfs-server did not raise any f
 paths): Dolphin's view of a stick never showed new, deleted or renamed files. vfs-server
 now queues `IN_CREATE`, `IN_DELETE`, `IN_DELETE_SELF`, `IN_MOVED_FROM/TO` (one cookie),
 `IN_MOVE_SELF` at the FUSE request and sends them when the daemon answers OK
-(`notify::fuse_started/fuse_done`). Not yet: `IN_MODIFY`/`IN_CLOSE_WRITE` for FUSE files,
-`IN_UNMOUNT`. KDE's KDirWatch does not use inotify on FUSE (and network) mounts: it polls
-the folder's time every 5 s, which a FAT folder does not change. The Plasma session sets
-`KDIRWATCH_NFSMETHOD=INotify` (`/etc/xdg/plasma-workspace/env/hydra-dirwatch.sh`, written
-by the kernel at boot like the other desktop files); KF6 reads only that environment
-variable (no config key). Trade-off: a network mount (sshfs) is no longer polled either.
+(`notify::fuse_started/fuse_done`). Review 1: a watch on a FUSE path walks into the
+mount (asking the daemon when needed) and names the FUSE inode, whatever path, directory
+descriptor or namespace it was made through; the kernel's writes, attribute changes and
+closes of written FUSE files raise `IN_MODIFY`, `IN_ATTRIB`, `IN_CLOSE_WRITE` for the
+file's watch and its directory's (`fuse::changed`), and vfs-server's own attribute
+changes (chmod, utimensat, truncate, `O_TRUNC`) for the file's watch. Not yet:
+`IN_UNMOUNT`.
 
-**rmdir of a mount point** (also `unlink`, `unlinkat(AT_REMOVEDIR)`): `EBUSY` while
-mounted in the caller's namespace (`mount::is_local_mountpoint`), as Linux. Before, rmdir
+KDE's KDirWatch watches with inotify unless `KFileSystemType` (KF6 6.24) calls the
+folder's file system `Nfs`, which it polls every 5 s (a FAT folder's time never changes,
+so the view never refreshed). For a FUSE mount (`statfs` type `FUSE_SUPER_MAGIC`) it asks
+udev for the block device `st_dev` names: none means a network file system under FUSE
+(sshfs) and polling; one means a local disk, typed by its `ID_FS_TYPE`. On Linux a stick's
+`fuseblk` files have the block device's number as `st_dev`; Hydra gave every FUSE
+connection a device `0:(60 + connection)`. Now a `fuseblk` mount from `/dev/sdXN` shows
+that device (8:N) in `stat`, `statx` and `fstat` (kernel: `fuse::dev`, the mount tables'
+`VfsMount::dev`, sent to vfs-server in `LxMntRec::pad`; vfs-server: `calls/stat.rs`
+`blk_dev`), as `/proc/self/mountinfo` already did. KDE then uses inotify for sticks, and
+still polls FUSE mounts without a block device (sshfs; a FAT image mounted with `fusefat`
+from a file). The session-wide `KDIRWATCH_NFSMETHOD=INotify` of the first version is gone
+(the kernel deletes `/etc/xdg/plasma-workspace/env/hydra-dirwatch.sh` at boot). Checked:
+udisks2 mount, unmount and power-off, `df`, `findmnt`, `mountpoint`, Dolphin's Places
+entry.
+
+**rmdir of a mount point** (also `unlink`, `unlinkat(AT_REMOVEDIR)`, and `rename` of or
+over one): `EBUSY` while mounted in the caller's namespace (`mount::is_local_mountpoint`:
+the namespace's table, or the initial namespace's FUSE mounts and fixed layout), as Linux.
+`umount -l` frees it at once. Before, rmdir
 removed the directory under the mount, which then could not be unmounted (udisks'
 unmount failed with "Unknown error").
 

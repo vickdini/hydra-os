@@ -1997,6 +1997,14 @@ fn rename_at(olddir: i64, oldp: u64, newdir: i64, newp: u64, flags: u64) -> i64 
                 return Err(EACCES);
             }
         }
+        // wave17 GB (review 1): a mount point is not moved, and nothing replaces one (EBUSY)
+        for (d, n) in [(sdir, &sname), (ddir, &dname)] {
+            if let Ok(v) = zfs(|s| s.lookup(d, n)) {
+                if super::mount::is_local_mountpoint(v) {
+                    return Err(EBUSY);
+                }
+            }
+        }
         // The sticky bit protects the entry moved away and the one it would replace
         if let Ok(src) = zfs(|s| s.lookup(sdir, &sname)) {
             if sticky_denied(sdir, src, c.euid)? {

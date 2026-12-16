@@ -76,7 +76,10 @@ fn set_on(c: &LxCall, who: &Ctx, n: Node, a: &Attr, set: SetAttr) -> Result<i64,
     set.mode = crate::fuse::wire::setid_mode(a.mode, a.is_dir(), set.mode, set.size.is_some(), set.kill_suid, who.cap(CAP_FSETID), who.uid == 0 || who.in_group(a.gid));
     let what = LX_FHC_ATTR | if set.size.is_some() { LX_FHC_TRUNC } else { 0 };
     let size = set.size.unwrap_or(0);
-    crate::fuse::start(c, n.ino, crate::fuse::Req::Setattr(set), then_tell(crate::fuse::How::Zero, n.ino, what, size))
+    // (wave17 GB, review 1: IN_MODIFY / IN_ATTRIB for a watch on the file)
+    let mask = setattr_mask(set.size.is_some(), set.mode.is_some() || set.uid.is_some() || set.gid.is_some() || set.atime.is_some() || set.mtime.is_some(), a.is_dir());
+    let ev = if mask == 0 { Vec::new() } else { alloc::vec![(n.ino, mask, 0, Vec::new())] };
+    start_ev(c, n.ino, crate::fuse::Req::Setattr(set), then_tell(crate::fuse::How::Zero, n.ino, what, size), ev)
 }
 
 /// A [`crate::fuse::Then`] telling the kernel's caches `what` about `ino` after a success.
@@ -107,6 +110,16 @@ const IN_DELETE_SELF: u32 = 0x400;
 const IN_MOVE_SELF: u32 = 0x800;
 const IN_ISDIR: u32 = 0x4000_0000;
 
+const IN_MODIFY: u32 = 0x2;
+const IN_ATTRIB: u32 = 0x4;
+
+/// The inotify mask of an attribute change: `IN_MODIFY` for a new size, `IN_ATTRIB` for
+/// the others (as Linux's `fsnotify_change`).
+pub(super) fn setattr_mask(size: bool, other: bool, dir: bool) -> u32 {
+    let m = if size { IN_MODIFY } else { 0 } | if other { IN_ATTRIB } else { 0 };
+    if m != 0 && dir { m | IN_ISDIR } else { m }
+}
+
 /// The directory part of absolute path `path` (`None`: a relative one).
 fn dir_part(path: &[u8]) -> Option<&[u8]> {
     let mut end = path.len();
@@ -123,14 +136,14 @@ fn dir_part(path: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// Event `mask` (`cookie`) for `name` in directory `dir`, changed through `path` (the
-/// caller's path of the entry): for a watch on the directory's inode and, `path` being
-/// absolute, for one made on the directory's path (vfs-server does not walk into a FUSE
-/// mount for a watch: such a watch names a stand-in inode of its path, `notify::logic::stand_in_ino`).
-pub(super) fn fuse_ev(path: &[u8], dir: u64, mask: u32, cookie: u32, name: &[u8]) -> Vec<crate::notify::FuseEvent> {
+/// Event `mask` (`cookie`) for `name` in directory `dir`, changed by call `c` through `path`
+/// (the caller's path of the entry): for a watch on the directory's inode and, `path` being
+/// absolute, for one made on the directory's path in the caller's namespace (a watch whose
+/// walk could not ask the daemon names a stand-in inode of its path, `notify::logic::stand_in_ino`).
+pub(super) fn fuse_ev(c: &LxCall, path: &[u8], dir: u64, mask: u32, cookie: u32, name: &[u8]) -> Vec<crate::notify::FuseEvent> {
     let mut v = alloc::vec![(dir, mask, cookie, name.to_vec())];
     if let Some(d) = dir_part(path) {
-        v.push((crate::notify::logic::stand_in_ino(d), mask, cookie, name.to_vec()));
+        v.push((crate::notify::logic::stand_in_ino(c.mnt_ns as u32, d), mask, cookie, name.to_vec()));
     }
     v
 }
@@ -143,10 +156,21 @@ pub(super) fn fuse_names_ev(c: &LxCall, dir: Node, req: crate::fuse::Req, ev: Ve
             return Err(EEXIST);
         }
     }
+    start_ev(c, dir.ino, req, then_tell(crate::fuse::How::Zero, 0, LX_FHC_NAMES | LX_FHC_ALL_ATTRS, 0), ev)
+}
+
+/// [`crate::fuse::start`] of change `req` with its inotify events `ev` (sent when the daemon
+/// says yes; review 1: forgotten when the change ends without the daemon).
+pub(super) fn start_ev(c: &LxCall, node: u64, req: crate::fuse::Req, then: crate::fuse::Then, ev: Vec<crate::notify::FuseEvent>) -> Result<i64, i64> {
     if let Ok(who) = ctxt::caller(c) {
         crate::notify::fuse_started(c.id, &who, ev);
     }
-    crate::fuse::start(c, dir.ino, req, then_tell(crate::fuse::How::Zero, 0, LX_FHC_NAMES | LX_FHC_ALL_ATTRS, 0))
+    let r = crate::fuse::start(c, node, req, then);
+    if r != Err(crate::fuse::STARTED) {
+        // (answered at once: its events went out with the answer, or there are none)
+        crate::notify::fuse_done(c.id, false);
+    }
+    r
 }
 // wave17 GB end
 // wave11 GF end
@@ -470,7 +494,7 @@ pub fn mkdir(cx: &Cx) -> Result<i64, i64> {
     // wave11 GF: in a FUSE mount: the daemon's MKDIR (the umask applied here)
     if ctxt::is_fuse(p.dir) {
         let perm = mode as u32 & 0o7777 & !(c.umask as u32);
-        let ev = fuse_ev(&path, p.dir.ino, IN_CREATE | IN_ISDIR, 0, &p.name); // wave17 GB
+        let ev = fuse_ev(c, &path, p.dir.ino, IN_CREATE | IN_ISDIR, 0, &p.name); // wave17 GB
         return fuse_names_ev(c, p.dir, crate::fuse::Req::Mkdir { name: p.name, perm }, ev);
     }
     // wave10 GV1: a default ACL and the labels are inherited here
@@ -590,7 +614,7 @@ pub fn symlink(cx: &Cx) -> Result<i64, i64> {
     }
     // wave11 GF: in a FUSE mount: the daemon's SYMLINK
     if ctxt::is_fuse(p.dir) {
-        let ev = fuse_ev(&path, p.dir.ino, IN_CREATE, 0, &p.name); // wave17 GB
+        let ev = fuse_ev(c, &path, p.dir.ino, IN_CREATE, 0, &p.name); // wave17 GB
         return fuse_names_ev(c, p.dir, crate::fuse::Req::Symlink { name: p.name, to: target }, ev);
     }
     let r = zfs::request(FS_SYMLINK, |w| {
@@ -663,7 +687,7 @@ pub fn unlink(cx: &Cx) -> Result<i64, i64> {
             return Err(-21); // EISDIR
         }
         // (wave17 GB: a removed directory's own watch goes too)
-        let mut ev = fuse_ev(&path, p.dir.ino, if rmdir { IN_DELETE | IN_ISDIR } else { IN_DELETE }, 0, &p.name);
+        let mut ev = fuse_ev(c, &path, p.dir.ino, if rmdir { IN_DELETE | IN_ISDIR } else { IN_DELETE }, 0, &p.name);
         if rmdir {
             ev.push((v.ino, IN_DELETE_SELF, 0, Vec::new()));
             if path.first() == Some(&b'/') {
@@ -671,7 +695,7 @@ pub fn unlink(cx: &Cx) -> Result<i64, i64> {
                 while end > 1 && path[end - 1] == b'/' {
                     end -= 1;
                 }
-                ev.push((crate::notify::logic::stand_in_ino(&path[..end]), IN_DELETE_SELF, 0, Vec::new()));
+                ev.push((crate::notify::logic::stand_in_ino(c.mnt_ns as u32, &path[..end]), IN_DELETE_SELF, 0, Vec::new()));
             }
         }
         let req = if rmdir { crate::fuse::Req::Rmdir { name: p.name } } else { crate::fuse::Req::Unlink { name: p.name } };
@@ -835,8 +859,8 @@ pub fn rename(cx: &Cx) -> Result<i64, i64> {
         // wave17 GB: the pair of moves (one cookie) and the moved object's own event
         let isdir = if sdir { IN_ISDIR } else { 0 };
         let cookie = crate::notify::fuse_cookie();
-        let mut ev = fuse_ev(&op, src.dir.ino, IN_MOVED_FROM | isdir, cookie, &src.name);
-        ev.extend(fuse_ev(&np, dst.dir.ino, IN_MOVED_TO | isdir, cookie, &dst.name));
+        let mut ev = fuse_ev(c, &op, src.dir.ino, IN_MOVED_FROM | isdir, cookie, &src.name);
+        ev.extend(fuse_ev(c, &np, dst.dir.ino, IN_MOVED_TO | isdir, cookie, &dst.name));
         ev.push((s.ino, IN_MOVE_SELF, 0, Vec::new()));
         return fuse_names_ev(c, src.dir, crate::fuse::Req::Rename { sname: src.name, ddir: dst.dir.ino, dname: dst.name }, ev);
     }

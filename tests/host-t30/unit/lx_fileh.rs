@@ -265,9 +265,9 @@ fn the_service_gets_a_copy_of_a_mount_table() {
     let _sim = world();
     let h = svc::host_of(LXS_VFS);
     let mounts = alloc::vec![
-        VfsMount { kind: 1, flags: 0, parent: 0, mountpoint: 0, root: 34 },
+        VfsMount { kind: 1, flags: 0, parent: 0, mountpoint: 0, root: 34, dev: 0 },
         VfsMount::default(),
-        VfsMount { kind: 2, flags: 1, parent: 1, mountpoint: 40, root: 77 },
+        VfsMount { kind: 2, flags: 1, parent: 1, mountpoint: 40, root: 77, dev: 0x811 },
     ];
     crate::fake::MNT_TABLES.lock().push((7, 21, 1, mounts));
     let hl = core::mem::size_of::<LxMntHead>();
@@ -279,7 +279,7 @@ fn the_service_gets_a_copy_of_a_mount_table() {
     let rec = |i: usize| -> LxMntRec { unsafe { core::ptr::read_unaligned(buf.as_ptr().add(hl + i * rl) as *const LxMntRec) } };
     assert_eq!(rec(0), LxMntRec { kind: 1, flags: 0, parent: 0, pad: 0, mountpoint: 0, root: 34 });
     assert_eq!(rec(1), LxMntRec::default());
-    assert_eq!(rec(2), LxMntRec { kind: 2, flags: 1, parent: 1, pad: 0, mountpoint: 40, root: 77 });
+    assert_eq!(rec(2), LxMntRec { kind: 2, flags: 1, parent: 1, pad: 0x811, mountpoint: 40, root: 77 });
     // Less room: the head says how many there are, only `cap` records written
     let mut small = alloc::vec![0xAAu8; hl + rl + 4];
     assert_eq!(ctl(h, LX_FH_MNTTAB, 7, small.as_mut_ptr() as u64, 1), 3);

@@ -136,10 +136,8 @@ fn open_or_fifo(cx: &Cx, fifo: &mut u64) -> Result<i64, i64> {
                     let again = (flags & O_EXCL == 0).then(|| alloc::boxed::Box::new(*c));
                     let then = crate::fuse::Then { how: crate::fuse::How::Fd { desc: d, dir: dir.ino, name: name.clone(), again }, tell: None };
                     // wave17 GB: IN_CREATE once the daemon made it
-                    if let Ok(who) = super::ctxt::caller(c) {
-                        crate::notify::fuse_started(c.id, &who, super::change::fuse_ev(&path, dir.ino, 0x100, 0, &name));
-                    }
-                    return crate::fuse::start(c, dir.ino, crate::fuse::Req::Create { name, perm }, then);
+                    let ev = super::change::fuse_ev(c, &path, dir.ino, 0x100, 0, &name);
+                    return super::change::start_ev(c, dir.ino, crate::fuse::Req::Create { name, perm }, then, ev);
                 }
             },
             Err(e) => return Err(e),
@@ -246,7 +244,9 @@ fn open_or_fifo(cx: &Cx, fifo: &mut u64) -> Result<i64, i64> {
         let mode = crate::fuse::wire::setid_mode(attr.mode, false, None, true, false, who.cap(4), who.uid == 0 || who.in_group(attr.gid));
         let set = crate::fs::fsproto::SetAttr { size: Some(0), mode, ..Default::default() };
         let then = crate::fuse::Then { how: crate::fuse::How::Install { desc: d }, tell: Some((n.ino, crate::proto::LX_FHC_ATTR | crate::proto::LX_FHC_TRUNC, 0)) };
-        return crate::fuse::start(c, n.ino, crate::fuse::Req::Setattr(set), then);
+        // (wave17 GB, review 1: IN_MODIFY for a watch on the file)
+        let ev = alloc::vec![(n.ino, super::change::setattr_mask(true, mode.is_some(), false), 0, alloc::vec::Vec::new())];
+        return super::change::start_ev(c, n.ino, crate::fuse::Req::Setattr(set), then, ev);
     }
     // wave9 G6b-2: a FUSE file: the open counts here (the daemon's handles live while it is open)
     let fuse = crate::fuse::local_open_ref(n.ino);

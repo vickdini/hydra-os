@@ -387,7 +387,7 @@ fn kept_records_roundtrip() {
         KRec::InGroup { slot: 3, uid: 1000 },
         KRec::FanGroup { slot: 4, flags: FAN_REPORT_FID | FAN_CLOEXEC, f_flags: 0o2, unprivileged: true, owner: 77, uid: 1001 },
         KRec::InWatch { slot: 3, wd: 12, ino: 1 << 40, mask: IN_MODIFY | IN_ONESHOT },
-        KRec::InWatch { slot: 3, wd: -1, ino: stand_in_ino(b"/proc/x"), mask: 1 },
+        KRec::InWatch { slot: 3, wd: -1, ino: stand_in_ino(0, b"/proc/x"), mask: 1 },
         KRec::FanMark { slot: 4, kind: MarkKind::Inode, ino: 9, mark: Mark { mask: FAN_OPEN, ignore: FAN_ACCESS } },
         KRec::FanMark { slot: 4, kind: MarkKind::Mount, ino: 0, mark: Mark { mask: FAN_OPEN, ignore: 0 } },
         KRec::FanMark { slot: 4, kind: MarkKind::Filesystem, ino: 0, mark: Mark { mask: 1, ignore: 2 } },
@@ -402,8 +402,22 @@ fn kept_records_roundtrip() {
     let mut bad = KRec::FanMark { slot: 1, kind: MarkKind::Inode, ino: 1, mark: Mark::default() }.encode();
     bad[1] = 9;
     assert_eq!(KRec::decode(&bad), None);
-    assert_ne!(stand_in_ino(b"/a"), stand_in_ino(b"/b"));
-    assert!(stand_in_ino(b"/a") >> 63 == 1);
+    assert_ne!(stand_in_ino(0, b"/a"), stand_in_ino(0, b"/b"));
+    assert!(stand_in_ino(0, b"/a") >> 63 == 1);
+}
+
+/// wave17 GB (review 1): one stand-in per lexical path and namespace.
+#[test]
+fn stand_ins_fold_the_path_and_keep_namespaces_apart() {
+    let s = |p: &[u8]| stand_in_ino(0, p);
+    assert_eq!(s(b"/media/x/d"), s(b"/media/x/d/"));
+    assert_eq!(s(b"/media/x/d"), s(b"//media/./x//d"));
+    assert_eq!(s(b"/media/x/d"), s(b"/media/y/../x/d"));
+    assert_eq!(s(b"/"), s(b"/.."));
+    assert_eq!(s(b"/"), s(b"//"));
+    assert_ne!(s(b"/media/x"), s(b"/media/x/d"));
+    assert_ne!(s(b"d"), s(b"/d"));
+    assert_ne!(stand_in_ino(0, b"/media/x"), stand_in_ino(3, b"/media/x"));
 }
 
 #[test]

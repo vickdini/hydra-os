@@ -1271,6 +1271,7 @@ pub mod compat {
                 pub parent: u32,
                 pub mountpoint: u64,
                 pub root: u64,
+                pub dev: u32,
             }
             /// *stub* wave10 GV1: mount 7 of namespace 5 is tmpfs 3.
             pub fn tmpfs_of(ns: u64, mnt: usize) -> Option<u32> {

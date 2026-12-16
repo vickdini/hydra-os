@@ -683,7 +683,8 @@ impl ZfsServer {
     pub fn setattr(&mut self, ino: u64, mut set: SetAttr) -> Result<Attr, i64> {
         if fuse::is_fuse(ino) {
             self.window = None;
-            return fuse::setattr(ino, set);
+            // (wave17 GB, review 1: its inotify events)
+            return fuse::setattr(ino, set).inspect(|a| fuse::set_changed(ino, &set, a));
         }
         // A truncation by a caller without CAP_FSETID drops the set-ID bits, as a write does
         if let (Some(_), None, Some(groups)) = (set.size, set.mode, if set.size.is_some() { kill_suid() } else { None }) {
@@ -782,7 +783,8 @@ impl ZfsServer {
     pub fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize, i64> {
         if fuse::is_fuse(ino) {
             self.window = None;
-            return fuse::write(ino, offset, data);
+            // (wave17 GB, review 1: IN_MODIFY)
+            return fuse::write(ino, offset, data).inspect(|&n| if n > 0 { fuse::changed(ino, 0x2) });
         }
         // wave9 GM: an in-memory tmpfs file (vfs-server asks the kernel for its size and
         // times, so no change note)
@@ -1316,6 +1318,7 @@ impl ZfsServer {
     pub fn notify_file(&mut self, ino: u64, mask: u32) {
         if fuse::is_fuse(ino) {
             self.window = None;
+            fuse::changed(ino, mask); // wave17 GB (review 1): IN_CLOSE_WRITE
             return;
         }
         let _ = self.request(FS_NOTIFY, |w| {

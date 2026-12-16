@@ -44,15 +44,34 @@ pub fn stat(cx: &Cx) -> Result<i64, i64> {
     if x {
         let mut b = enc::statx(&attr);
         crate::fuse::fix_stat(&attr, &mut b, true); // wave9 G6b-2
+        blk_dev(c, &attr, &mut b, true); // wave17 GB
         enc::fix_console_stat(&attr, &mut b, true); // wave10 GV2
         cx.copy_out(out, &b)?;
     } else {
         let mut b = enc::stat(&attr);
         crate::fuse::fix_stat(&attr, &mut b, false); // wave9 G6b-2
+        blk_dev(c, &attr, &mut b, false); // wave17 GB
         enc::fix_console_stat(&attr, &mut b, false); // wave10 GV2
         super::fbsd::out_stat(cx, out, &b)?; // wave12 GFS: FreeBSD's layout for a FreeBSD caller
     }
     Ok(0)
+}
+
+/// wave17 GB: a file of a stick's FUSE mount (`fuseblk`) shows the block device as its
+/// device, as on Linux (KDE asks udev about it to tell a stick from a network mount and
+/// then watches it with inotify).
+fn blk_dev(c: &crate::proto::LxCall, attr: &crate::fs::fsproto::Attr, b: &mut [u8], statx: bool) {
+    if crate::fuse::wire::split(attr.ino).is_none() {
+        return;
+    }
+    let Some(dev) = ctxt::walker(c).ok().and_then(|w| w.view.fuse_blk_dev(attr.ino)) else { return };
+    if statx {
+        let (major, minor) = ((dev >> 8) & 0xFFF, (dev & 0xFF) | ((dev >> 12) & 0xF_FF00));
+        b[136..140].copy_from_slice(&major.to_le_bytes());
+        b[140..144].copy_from_slice(&minor.to_le_bytes());
+    } else {
+        b[0..8].copy_from_slice(&(dev as u64).to_le_bytes());
+    }
 }
 
 /// `access(path, mode)`, `faccessat(dirfd, path, mode)`, `faccessat2(dirfd, path, mode,

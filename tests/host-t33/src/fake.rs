@@ -1395,6 +1395,10 @@ pub mod linux_stubs {
         use super::*;
         use crate::fs::zfs::fsproto::{Attr, ReaddirEntry, SetAttr};
 
+        // wave17 GB (review 1): inotify events of FUSE changes (none here)
+        pub fn changed(_ino: u64, _mask: u32) {}
+        pub fn set_changed(_ino: u64, _set: &SetAttr, _attr: &Attr) {}
+
         pub enum Walk {
             Done(u64, usize),
             Out(u64, usize, alloc::vec::Vec<u8>),

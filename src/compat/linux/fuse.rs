@@ -59,6 +59,11 @@ pub fn is_fuse(ino: u64) -> bool {
     ino >> 62 == 1
 }
 
+/// wave17 GB: the connection of FUSE inode `ino`.
+pub fn conn_of(ino: u64) -> u16 {
+    split(ino).0
+}
+
 fn split(ino: u64) -> (u16, u64) {
     (((ino & !FUSE_BIT) >> CONN_SHIFT) as u16, ino & LOCAL_MASK)
 }
@@ -93,6 +98,12 @@ static NS0: Mutex<Vec<Ns0Mount>> = Mutex::new(Vec::new());
 /// `(mountpoint, root, parent mount 0)`.
 pub fn ns0_list() -> Vec<(u64, u64, usize)> {
     NS0.lock().iter().map(|m| (m.mountpoint, m.root, 0)).collect()
+}
+
+/// wave17 GB (review 1): whether `ino` is the mount point of one of the initial
+/// namespace's FUSE mounts.
+pub fn ns0_is_mountpoint(ino: u64) -> bool {
+    NS0.lock().iter().any(|m| m.mountpoint == ino)
 }
 
 /// Whether the initial namespace has FUSE mounts.
@@ -159,6 +170,12 @@ pub fn fuseblk_dev(fstype: &str, source: &str) -> Option<(u32, u32)> {
 }
 // wave16 GM end
 
+/// wave17 GB: the device number (as `stat` encodes it) of the block device a `fuseblk`
+/// mount of type `fstype` from `source` reads (0: not one).
+pub fn blk_dev(fstype: &str, source: &str) -> u64 {
+    fuseblk_dev(fstype, source).map_or(0, |(a, b)| super::chardev::makedev(a as u64, b as u64))
+}
+
 /// `/proc/self/mountinfo` lines of the initial namespace's FUSE mounts.
 pub fn ns0_mountinfo_text() -> String {
     let mut out = String::new();
@@ -186,7 +203,14 @@ pub fn ns0_mountpoint(ino: u64) -> Option<u64> {
 
 /// Device number `stat` reports for a FUSE file.
 pub fn dev(ino: u64) -> u64 {
-    super::chardev::makedev(0, 60 + split(ino).0 as u64)
+    // wave17 GB: a stick's FUSE mount (`fuseblk`) shows its block device, as on Linux
+    let c = split(ino).0;
+    let blk = NS0.lock().iter().find(|m| split(m.root).0 == c).map_or(0, |m| blk_dev(&m.fstype, &m.source));
+    let blk = if blk != 0 { blk } else { super::mount::fuse_blk_dev(c) };
+    if blk != 0 {
+        return blk;
+    }
+    super::chardev::makedev(0, 60 + c as u64)
 }
 
 /// The inode number the daemon gave `ino`.
@@ -406,6 +430,66 @@ pub fn readlink(ino: u64) -> Result<Vec<u8>, i64> {
     remote(ino)?;
     super::fuse_svc::readlink(ino) // wave9 G6b-2
 }
+
+// wave17 GB (review 1) begin: inotify events of the kernel's changes to FUSE files
+//
+// The daemon's file system makes no events, and vfs-server sees only the name changes it
+// decides itself: the kernel's writes, attribute changes and closes of written files post
+// theirs here (`IN_MODIFY`, `IN_ATTRIB`, `IN_CLOSE_WRITE`), for a watch on the file and,
+// with its name, for one on its directory, as Linux's VFS does. Before, a file copied to a
+// USB stick showed in Dolphin with size 0 and never changed.
+
+/// `(ino, directory, name, until ms)` of files events were posted for lately (the
+/// directory is asked of vfs-server once a second per file, not for every write).
+#[cfg(target_os = "uefi")]
+static NAMES: Mutex<Vec<(u64, u64, Vec<u8>, u64)>> = Mutex::new(Vec::new());
+
+/// Posts inotify event `mask` for FUSE inode `ino` (and its directory), when vfs-server
+/// serves inotify and someone watches.
+pub fn changed(ino: u64, mask: u32) {
+    #[cfg(target_os = "uefi")]
+    changed_live(ino, mask);
+    #[cfg(not(target_os = "uefi"))]
+    let _ = (ino, mask);
+}
+
+#[cfg(target_os = "uefi")]
+fn changed_live(ino: u64, mask: u32) {
+    if !is_fuse(ino) || !crate::lx::notifyfwd::want_close_write() {
+        return;
+    }
+    crate::lx::notifyfwd::zfs_event(ino, mask, 0, b"");
+    let now = crate::arch::pit::uptime_ms();
+    let known = x86_64::instructions::interrupts::without_interrupts(|| NAMES.lock().iter().find(|e| e.0 == ino && e.3 > now).map(|e| (e.1, e.2.clone())));
+    let Some((dir, name)) = known.or_else(|| {
+        let (dir, name) = name_of(ino)?;
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut v = NAMES.lock();
+            v.retain(|e| e.0 != ino && e.3 > now);
+            if v.len() >= 32 {
+                v.remove(0);
+            }
+            v.push((ino, dir, name.clone(), now + 1000));
+        });
+        Some((dir, name))
+    }) else {
+        return;
+    };
+    crate::lx::notifyfwd::zfs_event(dir, mask, 0, &name);
+}
+
+/// [`changed`] for attribute change `set` of `ino` (`attr`: the new attributes).
+pub fn set_changed(ino: u64, set: &SetAttr, attr: &Attr) {
+    const IN_MODIFY: u32 = 0x2;
+    const IN_ATTRIB: u32 = 0x4;
+    const IN_ISDIR: u32 = 0x4000_0000;
+    let other = set.mode.is_some() || set.uid.is_some() || set.gid.is_some() || set.atime.is_some() || set.mtime.is_some();
+    let m = if set.size.is_some() { IN_MODIFY } else { 0 } | if other { IN_ATTRIB } else { 0 };
+    if m != 0 {
+        changed(ino, if attr.mode & 0o170000 == 0o040000 { m | IN_ISDIR } else { m });
+    }
+}
+// wave17 GB (review 1) end
 
 /// Reads `ino` at `offset` into `buf`.
 pub fn read(ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, i64> {
