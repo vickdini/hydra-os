@@ -285,6 +285,18 @@ fn memory_device_descriptor_is_its_node() {
     // (`/proc/self/fd/N`): the device's own node
     let fd = vfs::open_device((1 << 8) | 3, false, O_WRONLY as u32, "/proc/self/fd/3").unwrap();
     assert_eq!(fstat(fd as i64).unwrap().st_ino, null);
+    // The node is the one found when it was opened, not looked up again by name (a
+    // descriptor passed to a process whose /dev is another one)
+    let kept = open("/dev/null", O_WRONLY);
+    let kept_dev = vfs::open_device((1 << 8) | 3, false, O_WRONLY as u32, "/dev/null").unwrap();
+    let dev = memfs::lookup("/dev").unwrap();
+    memfs::with(|m| m.unlink(dev, b"null")).unwrap();
+    let null2 = memfs::mknode("/dev/null", 0o020666, (1 << 8) | 3);
+    assert_ne!(null2, null);
+    assert_eq!(stat("/dev/null").unwrap().st_ino, null2);
+    assert_eq!(fstat(kept).unwrap().st_ino, null);
+    assert_eq!(fstat(kept_dev as i64).unwrap().st_ino, null);
+    assert_eq!(fstat(open("/dev/null", O_RDONLY)).unwrap().st_ino, null2);
     // No node of that device there: the by-name stat, still a character device 1:3
     let other = memfs::mknode("/dev/full", 0o100644, 0);
     let fd = open("/dev/full", O_WRONLY);

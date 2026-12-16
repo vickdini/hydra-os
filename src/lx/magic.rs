@@ -454,7 +454,7 @@ fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<F
             return Err(ENOENT);
         }
         let path = alloc::format!("/proc/{}/ns/{}", shown, name);
-        let d = FileDescriptor::File { path, cursor: crate::fs::FileCursor::new(0), readable: true, writable: false, append: false, shown: None };
+        let d = FileDescriptor::File { path, cursor: crate::fs::FileCursor::new(0), readable: true, writable: false, append: false, shown: None, node: 0 };
         return Ok(Follow::Answer(crate::compat::linux::vfs::install(d, flags).map_or_else(|e| e, |fd| fd as i64)));
     }
     let Some(pi) = path_arg(c.nr) else { return Err(EINVAL) };

@@ -748,6 +748,7 @@ fn dispatch(frame: &mut SyscallFrame, fpu: *mut crate::arch::idt::FpuState) {
                         writable,
                         append,
                         shown: None,
+                        node: 0,
                     };
 
                     crate::task::with_current_fds_mut(|fds| {

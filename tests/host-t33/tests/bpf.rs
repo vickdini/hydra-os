@@ -60,7 +60,7 @@ fn u32s(v: &[u32]) -> Vec<u8> {
 /// A descriptor for cgroup directory `rel` (below /sys/fs/cgroup).
 fn cgroup_fd(rel: &str) -> u32 {
     let path = format!("/sys/fs/cgroup{rel}");
-    fake::fds_mut(|t| t.alloc_fd(FileDescriptor::File { path, cursor: hydra_hosttests_t33::fs::FileCursor::new(0), readable: true, writable: false, append: false, shown: None }).unwrap()) as u32
+    fake::fds_mut(|t| t.alloc_fd(FileDescriptor::File { path, cursor: hydra_hosttests_t33::fs::FileCursor::new(0), readable: true, writable: false, append: false, shown: None, node: 0 }).unwrap()) as u32
 }
 
 

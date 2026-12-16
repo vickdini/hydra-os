@@ -76,13 +76,13 @@ pub enum FileDescriptor {
     TimerFd(Arc<FakeObj>),
     Inotify(Arc<FakeObj>),
     Device(Arc<dyn crate::compat::linux::chardev::CharDevice>),
-    File { path: String, cursor: FileCursor, readable: bool, writable: bool, append: bool, shown: Option<String> },
+    File { path: String, cursor: FileCursor, readable: bool, writable: bool, append: bool, shown: Option<String>, node: u64 },
 }
 
 impl FileDescriptor {
     /// A plain path-addressed file.
     pub fn file(path: &str) -> FileDescriptor {
-        FileDescriptor::File { path: path.into(), cursor: FileCursor::new(0), readable: true, writable: true, append: false, shown: None }
+        FileDescriptor::File { path: path.into(), cursor: FileCursor::new(0), readable: true, writable: true, append: false, shown: None, node: 0 }
     }
 
     /// *mirror* of the kernel's identity of the open file description.

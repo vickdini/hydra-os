@@ -72,13 +72,13 @@ pub enum FileDescriptor {
     MemFd { memfd: Arc<Mutex<lx::memfd::MemFd>>, flags: u32 },
     Vnode(Arc<Mutex<OpenFile>>),
     Device(Arc<dyn lx::chardev::CharDevice>),
-    File { path: String, cursor: crate::fs::FileCursor, readable: bool, writable: bool, append: bool, shown: Option<String> },
+    File { path: String, cursor: crate::fs::FileCursor, readable: bool, writable: bool, append: bool, shown: Option<String>, node: u64 },
 }
 
 impl FileDescriptor {
     /// A by-name file (test helper).
     pub fn file(path: &str) -> Self {
-        FileDescriptor::File { path: String::from(path), cursor: crate::fs::FileCursor::new(0), readable: true, writable: true, append: false, shown: None }
+        FileDescriptor::File { path: String::from(path), cursor: crate::fs::FileCursor::new(0), readable: true, writable: true, append: false, shown: None, node: 0 }
     }
 }
 
