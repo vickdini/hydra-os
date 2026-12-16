@@ -1,0 +1,156 @@
+# The driver-call exclusion and the tasks it lets through
+
+Wave 17, group 17-E (pointer lag while Firefox starts). This note records what the
+scheduler's hand-off exclusion protects, the lock audit behind it, the change that lets
+the desktop's urgent tasks go first when it ends (step 1), and why letting them run
+through it (step 2) is not safe yet.
+
+## 1. The exclusion
+
+A hand-off call (`ipc::service::call`, `CallMode::Handoff`) blocks its caller while only
+the server runs. The caller may hold kernel locks while it waits. So, while any hand-off is
+in progress, or any task holds a service window that is not quiet (`service::hold_window`,
+from writing a request until the reply is read):
+
+- `Scheduler::can_run`: no task resumes in kernel mode, and no Hydra service task runs at
+  all, unless it takes part in the call (`handoff_participant`);
+- `scheduler::wait_out_handoff`: system calls and user-mode faults of other tasks wait at
+  their kernel entry (outside the kernel lock, interrupts on);
+- Linux programs in user mode keep running (they hold no kernel locks).
+
+The danger it prevents: the kernel runs under one lock (`arch::smp::bkl_enter`). Most kernel
+locks are spin locks taken with a plain `lock()`. If a second task took a lock that a
+blocked caller holds, it would spin while holding the kernel lock. The server's reply
+(`SYS_SVC_REPLY`, the disk interrupt's wake-up) needs the kernel lock, so the machine would
+hang. A second thread faulting in the same address space would also fail outright:
+`vm::fault_lock` returns `None`, which is a panic.
+
+The cost (17-D, `tools/ptrlat`): a file-system call lasts as long as its disk request
+(median 20 ms, up to about 100 ms). The callers chain, so the input service, the display
+service and the compositor's threads were held back for 0.3-1 s at a time while Firefox
+started. During those freezes the CPUs were idle.
+
+## 2. Audit: locks held across file-system and disk calls
+
+These are the locks a task may hold while it is blocked in a hand-off to the file server
+(`fs::zfs::ZfsServer::request`, `with_server`, `ZfsClient`) or to a disk driver
+(`fs::blockdev`). The list comes from a code read on 2026-12-16 (w17-e). Locks that are
+only taken and released between requests are not listed: `ATTRS`, name and link caches,
+`OPEN_REFS`, ABAC and ACL caches, the mount tables, `blockdev::DISKS`. The mount code and
+`msync` already call the server outside their locks. No call is made under the scheduler
+lock.
+
+| Lock | Held across the call by | Who else can take it |
+|---|---|---|
+| A process's `Mutex<Mm>` | page faults (`vm::handle_current_fault` → `fault_lock` → `get_page` → `read_uncached`); unmapping the last `MapHandle` of a dirty file (write-back in `Drop`); `mmap` `MAP_FIXED` replace, `mremap` | threads of the same process (faults use `try_lock`, then panic); `unmap_past` (truncation) locks every process's `Mm`, but only while it holds the file server's window |
+| The descriptor table (`task.fds`) | close, dup2, close_range and close-on-exec dropping the last `OpenFile` (release, close-write events); `fileh` installs | threads of the process; services lock their clients' tables: `lx::obj::install`, `fileh` installs, vfs-server (see section 4) |
+| An open file description (`Arc<Mutex<OpenFile>>`) | `read`/`write`/`lseek` on a pool file (`fs/fd.rs`) | processes that share it: fork, dup, descriptors passed over a socket |
+| `mm::INODE_OBJECTS` (global) | `inode_object` around `ZfsClient::open_ref` | **anyone** reading, mapping or executing a pool file. **Fixed (w17-e):** `open_ref` now runs outside the table's lock |
+| A file's page list (`InodeObject.pages`) | `get_page` holds it across `alloc_user_frame`. When memory is low, that runs `cache_shrink`, whose victims release their files through the server | anyone faulting or reading the same file (shared libraries) |
+| Locks of any caller of `alloc_user_frame` | the same low-memory path (memfd, anonymous objects, `Mm` in anonymous faults, screen `INNER` at the first init) | depends on the lock |
+| Service windows (`WINDOW_HOLDERS`) | from the first request of a client until it is done | waiters give up the kernel lock and spin, yield or sleep (safe) |
+
+Calls to disk drivers from `fs::blockdev` hold only service windows. `compat/linux/blockdev`
+and `devices` hold no lock across them.
+
+Two cycles exist today, independent of this change. They involve tasks of any priority.
+(1) Task A holds `INODE_OBJECTS` in `inode_object` and waits for the window, while task B
+holds the window in a write and plain-locks `INODE_OBJECTS` in `cache_written` or
+`cache_truncated`. The `inode_object` fix (w17-e) removes this one. (2) Task A holds an `Mm` in a fault and
+waits for the window, while B holds the window in a truncation and locks every `Mm` in
+`unmap_past`. This one needs a file that is mapped and truncated at the same moment. It is
+left as is.
+
+## 3. Step 1: urgent tasks first when the exclusion ends
+
+`scheduler::call_ended`, `wait_out_handoff`, `smp::kick_urgent`.
+
+- An urgent task is the input or display service (Realtime) or a Linux thread with a
+  real-time policy (High: KWin's main and libinput threads, PipeWire). The other Hydra
+  services are High too, but busy ones such as the network's would void every grace.
+- When the exclusion really ends (no hand-off, no window held) after holding back an urgent
+  task, a grace of up to 2 ms starts and a CPU is kicked at once. The kick is not deferred
+  to the end of the system call, and it preempts a CPU if none is idle.
+- During the grace, Linux tasks that are not urgent wait at their kernel entry, yielding
+  their CPU, until no held-back urgent task is ready. They hold no kernel locks there.
+- Window waiters inside the kernel are not held back. They may hold locks, so making them
+  wait while an urgent task ran could deadlock. The caller of a call that just ended also
+  still runs first, because it holds its locks.
+
+This bounds a freeze to the calls already under way, plus the window waiters that entered
+earlier. It cannot shorten the calls themselves.
+
+## 4. Step 2 (not done): let urgent tasks run past file-system calls
+
+### What was tried
+
+An exemption in `can_run` and `wait_out_handoff`. An urgent task could resume and enter the
+kernel during other tasks' calls when:
+
+- every hand-off in progress was to the file server or a disk driver;
+- every window held was such a service's;
+- none of the callers or holders belonged to the urgent task's process;
+- no low-memory release was in progress;
+- `INODE_OBJECTS` was no longer held across `open_ref` (the fix that was kept, see below).
+
+### Why it is unsafe
+
+The first test VM (KDE, Firefox not even started yet) hung at the SDDM greeter. Both CPUs
+were stuck with interrupts off:
+
+- CPU 1 was in `lx::obj::install` (a Linux service putting a new descriptor into a client's
+  table). It held the kernel lock and spun on the client's `FdTable` lock (`fds.lock()`,
+  `Arc<Mutex<FdTable>>` at offset 0x10).
+- CPU 0 waited in `bkl_enter`.
+
+The table's owner was an urgent task (the greeter's compositor). The exemption had let it
+into the kernel during another task's file-system call. It closed a descriptor
+(`with_current_fds_mut`, so the table was locked), and the last close released a pool file.
+That needed the file server's window, which the other caller held, so it waited outside the
+kernel lock **while still holding its table**. When the window came free, a Linux service
+got in first, found the table locked and spun under the kernel lock. The compositor could
+then never take the kernel lock back.
+
+Two facts break the exemption's premise:
+
+1. **Process locks are not private to the process.** Services lock their clients'
+   descriptor tables: `lx::obj::install`, `lx::fileh` installs, vfs-server. The display
+   service, which is itself urgent, puts DRM/dmabuf descriptors into the compositor's
+   table. So "not my process" does not mean "not my locks".
+2. **Any task that waits for a window may be holding locks.** It waits outside the kernel
+   lock. When the window comes free, whoever enters the kernel first can contend for those
+   locks. Today the exclusion makes that a narrow race (see below). The exemption turned it
+   into the normal case, because urgent tasks now ran into windows that were held.
+
+The same race exists today without step 2. Task W holds a lock (descriptor table, `Mm`)
+and waits for a window held by task H. H lets go, and before W takes the kernel lock again,
+a third task that waited at its kernel entry gets in and plain-locks W's lock. Both waiters
+spin for the same event, so the window is short, but it is there.
+
+### What a real fix needs
+
+Any one of these is larger than this group's scope:
+
+- **Locks that wait without the kernel lock.** For the locks a blocked caller may hold
+  (`Mm`, `FdTable`, `OpenFile`, a file's page list), contenders would give up the kernel
+  lock and yield instead of spinning. The window waiters would then also stop being a
+  hazard. With that in place, the exclusion could shrink to the window itself.
+- **No locks held while waiting for the disk.** The page fault path would read the file
+  page without holding the `Mm` (as Linux drops `mmap_lock` and retries the fault after
+  the I/O), and the close and release paths would drop the descriptor table before calling
+  the server. The rest of the audit table would need the same treatment.
+- **Window waiters counted as holders.** Other tasks would stay out until the waiter has
+  had its turn. This closes the race above, but on its own it does not let the urgent tasks
+  through.
+
+### Kept from step 2
+
+`mm::inode_object` now calls `open_ref` outside the global `INODE_OBJECTS` lock, and
+re-checks the table afterwards. This removes cycle (1) of section 2, a deadlock that can
+happen today. Everything else was reverted.
+
+## 5. Measurements
+
+See the 17-E report (wave 17) for the before/after tables (idle, Firefox start, page loads,
+scrolling), the KDE start time and disk throughput. The test VMs have 2 CPUs: the chroot's
+QEMU gatekeeper caps `-smp` at 2, as it did for 17-D's measurements.

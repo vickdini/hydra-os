@@ -241,12 +241,20 @@ impl Drop for InodeObject {
 ///
 /// An `Arc<InodeObject>` referencing the inode's page-cache mapping.
 pub fn inode_object(ino: u64) -> Arc<InodeObject> {
-    let mut map = INODE_OBJECTS.lock();
-    if let Some(obj) = map.get(&ino).and_then(Weak::upgrade) {
+    if let Some(obj) = INODE_OBJECTS.lock().get(&ino).and_then(Weak::upgrade) {
         return obj;
     }
     // A mapping keeps the inode alive after unlink, like an open descriptor
+    // (w17-e: taken outside the table's lock: it may wait for the file server's window and
+    // call it, and every task reading or mapping a file takes the table)
     ZfsClient::open_ref(ino);
+    let mut map = INODE_OBJECTS.lock();
+    if let Some(obj) = map.get(&ino).and_then(Weak::upgrade) {
+        // Made by another task meanwhile: its reference is the one kept
+        drop(map);
+        ZfsClient::release(ino);
+        return obj;
+    }
     let obj = Arc::new(InodeObject {
         ino,
         pages: Mutex::new(BTreeMap::new()),
