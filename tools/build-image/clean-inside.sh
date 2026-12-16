@@ -22,6 +22,39 @@ if [ -n "$PKGS" ]; then
 fi
 for c in zstd sgdisk sfdisk mkfs.vfat mcopy efibootmgr; do command -v "$c" >/dev/null || say "WARNING: $c missing"; done
 
+# 0b. wave17 17-C: the locales. Ubuntu's base system has only C.UTF-8; the installer sets the
+#     language chosen there (en_US.UTF-8 by default) and hydra-firstboot generates it from the
+#     sources of the `locales` package (/usr/share/i18n), offline. Without them every terminal
+#     of an installed system warned "setlocale: LC_ALL: cannot change locale (en_US.UTF-8)".
+#     en_US.UTF-8 is generated here already (also what Plasma falls back to). The tree's
+#     first-start scripts go into the image with it (build-image.sh serves the tree).
+if [ -n "${HYDRA_TREE_URL:-}" ]; then
+    for f in userland/hydra-install/hydra-locale-ensure=/usr/libexec/hydra-locale-ensure \
+             userland/hydra-install/hydra-firstboot=/usr/libexec/hydra-firstboot \
+             userland/hydra-logind/hydra-session=/usr/libexec/hydra-session; do
+        if curl -sSf -o "${f#*=}.new" "$HYDRA_TREE_URL/${f%%=*}"; then
+            chmod 755 "${f#*=}.new" && mv -f "${f#*=}.new" "${f#*=}" && say "installed ${f#*=}"
+        else
+            rm -f "${f#*=}.new"; say "WARNING: could not fetch ${f%%=*}"
+        fi
+    done
+fi
+dpkg-query -W -f='${db:Status-Status}' locales 2>/dev/null | grep -qx installed || {
+    say "installing: locales"
+    [ -n "$PKGS" ] || apt-get update -q >/dev/null 2>&1
+    apt-get install -y -q --no-install-recommends locales >/dev/null 2>&1 || say "WARNING: could not install locales"
+}
+if [ -f /usr/share/i18n/locales/en_US ]; then
+    if [ -f /etc/locale.gen ]; then
+        sed -i 's/^# *\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen
+        grep -q '^en_US.UTF-8 UTF-8' /etc/locale.gen || echo 'en_US.UTF-8 UTF-8' >> /etc/locale.gen
+    fi
+    locale -a | grep -qx en_US.utf8 || localedef -c -i en_US -f UTF-8 en_US.UTF-8
+fi
+locale -a | grep -qx en_US.utf8 && say "locales: $(locale -a | tr '\n' ' ')" || say "WARNING: en_US.UTF-8 missing"
+command -v localedef >/dev/null && [ -f /usr/share/i18n/charmaps/UTF-8.gz ] || say "WARNING: no locale sources: installed systems keep C.UTF-8"
+[ -x /usr/libexec/hydra-locale-ensure ] || say "WARNING: /usr/libexec/hydra-locale-ensure missing (deploy userland/hydra-install/hydra-locale-ensure)"
+
 # 1. People's accounts (uid 1000-59999) and their homes, mail, cron jobs, access-control
 #    records, AccountsService records
 USERS=$(awk -F: '$3 >= 1000 && $3 < 60000 {print $1}' /etc/passwd)

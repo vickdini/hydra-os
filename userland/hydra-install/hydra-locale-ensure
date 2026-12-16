@@ -1,0 +1,151 @@
+#!/bin/sh
+# Written by Hydra (wave 17, 17-C): makes sure the locales this system is set to exist, without
+# the network. Installed as /usr/libexec/hydra-locale-ensure.
+#
+#   hydra-locale-ensure [--check] [LOCALE...]
+#
+# The locales asked for: the LOCALE arguments, LANG and LC_* of /etc/default/locale and
+# /etc/locale.conf, and LANG/LC_* of each person's Plasma settings (~/.config/plasma-localerc,
+# [Formats]). A missing one is generated from the locale sources of the `locales` package
+# (/usr/share/i18n, offline) with localedef, and listed in /etc/locale.gen (and Ubuntu's
+# /var/lib/locales/supported.d) so later runs of locale-gen (an upgrade of `locales`) keep it.
+#
+# Without the sources (an Ubuntu base without `locales`: the install images up to wave 17) it
+# cannot be made: each setting naming it is switched to C.UTF-8, which always exists, so
+# programs stop warning ("setlocale: LC_ALL: cannot change locale (en_US.UTF-8)", Konsole), and
+# noted in /var/lib/hydra/locale-fallback; a later run that can make it (the package installed)
+# makes it and puts those settings back, unless someone changed them in between.
+#
+# Idempotent and quick when nothing is missing (hydra-session runs it at every start, before
+# the login screen; hydra-firstboot after it applied the installer's language). --check only
+# reports (exit 1: something is missing). Log: /var/log/hydra-locale.log. The last line says
+# LOCALE-OK, LOCALE-FALLBACK (settings switched to C.UTF-8) or LOCALE-MISSING (--check).
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+check=0
+[ "$1" = "--check" ] && { check=1; shift; }
+log=/var/log/hydra-locale.log
+state=/var/lib/hydra/locale-fallback
+[ "$(id -u)" = 0 ] || check=1
+say() {
+    echo "hydra-locale: $*"
+    [ $check = 1 ] || echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$log" 2>/dev/null
+}
+
+# en_US.UTF-8 -> en_US.utf8 (the name `locale -a` lists), modifiers kept
+key() {
+    case $1 in
+        *.*)
+            b=${1%%.*}; cs=${1#*.}; mod=
+            case $cs in *@*) mod=@${cs#*@}; cs=${cs%%@*} ;; esac
+            printf '%s.%s%s' "$b" "$(printf '%s' "$cs" | tr 'A-Z' 'a-z' | tr -d -- '-')" "$mod" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+present=$(locale -a 2>/dev/null)
+have() {
+    case $1 in C|POSIX|C.UTF-8|C.utf8) return 0 ;; esac
+    printf '%s\n' "$present" | grep -qxF "$(key "$1")"
+}
+
+# The settings files and the values in them: "file key value" lines
+settings() {
+    for f in /etc/default/locale /etc/locale.conf; do
+        [ -f "$f" ] || continue
+        # (Ubuntu's /etc/locale.conf is a link to /etc/default/locale)
+        [ "$f" = /etc/locale.conf ] && [ "$(readlink -f "$f")" = "$(readlink -f /etc/default/locale)" ] && continue
+        sed -n -E 's/^[[:space:]]*(export[[:space:]]+)?(LANG|LC_[A-Z_]+)=["'\'']?([^"'\'' ]*)["'\'']?[[:space:]]*$/\2 \3/p' "$f" |
+            while read -r k v; do [ "$k" = LC_ALL ] && [ -z "$v" ] && continue; echo "$f $k $v"; done
+    done
+    for f in /root/.config/plasma-localerc /home/*/.config/plasma-localerc; do
+        [ -f "$f" ] || continue
+        # [Formats] only ([Translations] holds LANGUAGE, a list of languages)
+        awk -F= '/^\[/{s=$0; next} s=="[Formats]" && ($1=="LANG" || $1 ~ /^LC_[A-Z_]+$/) && $2!="" {print FILENAME" "$1" "$2}' "$f"
+    done
+}
+
+# Generates locale $1 (NAME.UTF-8) from the sources; 0 if it exists afterwards
+generate() {
+    loc=$1
+    base=${1%%.*}; base=${base%%@*}
+    mod=; case $1 in *@*) mod=@${1#*@} ;; esac
+    case $(key "$1") in *.utf8|*.utf8@*) ;; *) say "not generated: $1 (only UTF-8 locales are)"; return 1 ;; esac
+    src=/usr/share/i18n/locales/$base$mod
+    if ! command -v localedef >/dev/null 2>&1 || ! [ -f "$src" ] || ! [ -e /usr/share/i18n/charmaps/UTF-8.gz -o -e /usr/share/i18n/charmaps/UTF-8 ]; then
+        say "cannot generate $1: no locale sources ($src; the locales package is not installed)"
+        return 1
+    fi
+    name=$base.UTF-8$mod
+    # Kept by later runs of locale-gen
+    if [ -f /etc/locale.gen ]; then
+        if grep -q "^[#[:space:]]*$name UTF-8" /etc/locale.gen; then
+            sed -i "s/^[#[:space:]]*\($name UTF-8\)/\1/" /etc/locale.gen
+        else
+            echo "$name UTF-8" >> /etc/locale.gen
+        fi
+    fi
+    if [ -d /var/lib/locales/supported.d ] && ! cat /var/lib/locales/supported.d/* 2>/dev/null | grep -q "^$name UTF-8"; then
+        echo "$name UTF-8" >> /var/lib/locales/supported.d/hydra
+    fi
+    localedef -c -i "$base$mod" -f UTF-8 "$name" >> "$log" 2>&1
+    present=$(locale -a 2>/dev/null)
+    if have "$1"; then say "generated $name"; return 0; fi
+    say "ERROR: localedef did not make $name"
+    return 1
+}
+
+# Sets key $2 of settings file $1 to $3
+set_value() {
+    case $1 in
+        */plasma-localerc)
+            awk -F= -v k="$2" -v v="$3" 'BEGIN{OFS="="} /^\[/{s=$0} s=="[Formats]" && $1==k {print k, v; next} {print}' "$1" > "$1.hydra-new" &&
+                cat "$1.hydra-new" > "$1"; rm -f "$1.hydra-new" ;;
+        *) sed -i --follow-symlinks -E "s/^([[:space:]]*(export[[:space:]]+)?$2=).*/\1$3/" "$1" ;;
+    esac
+}
+
+wanted=$(for a in "$@"; do echo "$a"; done; settings | cut -d' ' -f3; [ -f "$state" ] && cut -f3 "$state")
+missing=
+for l in $(printf '%s\n' "$wanted" | grep . | sort -u); do
+    case $l in *[!A-Za-z0-9_.@-]*) continue ;; esac
+    have "$l" && continue
+    if [ $check = 1 ]; then missing="$missing $l"; continue; fi
+    generate "$l" || missing="$missing $l"
+done
+if [ $check = 1 ]; then
+    [ -z "$missing" ] && { echo LOCALE-OK; exit 0; }
+    echo "hydra-locale: missing:$missing"
+    echo LOCALE-MISSING
+    exit 1
+fi
+
+# Settings switched to C.UTF-8 earlier whose locale exists now: put back (unless changed since)
+if [ -s "$state" ]; then
+    keep=$(mktemp)
+    while IFS="$(printf '\t')" read -r f k v; do
+        cur=$(settings | awk -v f="$f" -v k="$k" '$1==f && $2==k {print $3; exit}')
+        if have "$v" && [ "$cur" = C.UTF-8 ]; then
+            set_value "$f" "$k" "$v"
+            say "$f: $k=$v again"
+        elif ! have "$v" && [ "$cur" = C.UTF-8 ]; then
+            printf '%s\t%s\t%s\n' "$f" "$k" "$v" >> "$keep"
+        fi
+    done < "$state"
+    cat "$keep" > "$state"; rm -f "$keep"
+    [ -s "$state" ] || rm -f "$state"
+fi
+
+# Settings naming a locale that could not be made: C.UTF-8 instead, noted for later
+fell=0
+if [ -n "$missing" ]; then
+    settings | while read -r f k v; do
+        have "$v" && continue
+        mkdir -p "${state%/*}"
+        printf '%s\t%s\t%s\n' "$f" "$k" "$v" >> "$state"
+        set_value "$f" "$k" C.UTF-8
+        say "$f: $k=$v does not exist: C.UTF-8 until it can be made"
+    done
+    fell=1
+fi
+[ $fell = 1 ] && echo LOCALE-FALLBACK || echo LOCALE-OK
+exit 0

@@ -24,5 +24,7 @@ echo "== files owned by uid 1000-59999 (expected: none)"; find / $P \( -uid +999
 echo "== histories, Wine prefixes, browser profiles, thumbnails (expected: none)"
 find / $P \( -name '.bash_history' -o -name '.python_history' -o -name '.lesshst' -o -name '.wine' -o -name '.mozilla' -o -name 'places.sqlite' -o -name 'Cookies' -o -name 'thumbnails' -o -name '.viminfo' -o -name '.sudo_as_admin_successful' \) -print 2>/dev/null | head -30
 echo "== installer tools"; for c in zstd sgdisk sfdisk mkfs.vfat mcopy efibootmgr; do printf '%s: %s\n' $c "$(command -v $c)"; done
+echo "== locales (wave17 17-C; expected: en_US.utf8 among them, sources and hydra-locale-ensure present)"
+locale -a | tr '\n' ' '; echo; ls -d /usr/share/i18n/locales/en_US /usr/libexec/hydra-locale-ensure 2>&1
 echo "== size"; df -h / | tail -1
 echo VERIFY-DONE
