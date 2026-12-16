@@ -651,9 +651,33 @@ static WINDOWS_HELD: AtomicU32 = AtomicU32::new(0);
 /// (file server window, reading the disks) against a program writing to the stick, and a
 /// FUSE daemon's last flush at its exit, stalled the system (2026-12-16).
 static WINDOW_WAITERS: Mutex<alloc::vec::Vec<u64>> = Mutex::new(alloc::vec::Vec::new());
-/// wave17 GB: by endpoint, the task that waits longest for its window: a queued caller
-/// (quiet) does not take the window before it (hand-off callers do).
-static WINDOW_WANTED: Mutex<alloc::collections::BTreeMap<u32, u64>> = Mutex::new(alloc::collections::BTreeMap::new());
+/// wave17 GB: by endpoint, the task that waits longest for its window and when it last
+/// looked (ns): a queued caller (quiet) does not take the window before it (hand-off callers
+/// do), unless it has not looked for [`TURN_LAPSE_NS`].
+static WINDOW_WANTED: Mutex<alloc::collections::BTreeMap<u32, (u64, u64)>> = Mutex::new(alloc::collections::BTreeMap::new());
+/// wave17 GB (review 2): how long the next waiter in line may not look before a queued caller
+/// takes a free window anyway: one not running (preempted, or between its looks) would leave
+/// the window idle.
+const TURN_LAPSE_NS: u64 = 1_000_000;
+
+/// Whether `me` may take `endpoint`'s free window now (a queued caller: `quiet`), and `me`'s
+/// place in line kept (first in line when the window is taken by another: `in_line`).
+fn turn(wanted: &mut alloc::collections::BTreeMap<u32, (u64, u64)>, endpoint: u32, me: u64, quiet: bool, in_line: bool) -> bool {
+    let now = crate::arch::pit::now_ns();
+    match wanted.get_mut(&endpoint) {
+        Some((t, seen)) if *t == me => {
+            *seen = now;
+            true
+        }
+        Some((_, seen)) => !quiet || now.saturating_sub(*seen) > TURN_LAPSE_NS,
+        None => {
+            if in_line {
+                wanted.insert(endpoint, (me, now));
+            }
+            true
+        }
+    }
+}
 
 /// Runs `f` on the window holders with interrupts off: the lock is taken where interrupts
 /// may be on (waiting loops), and an interrupt handler waiting for the kernel lock while
@@ -706,7 +730,8 @@ fn hold_window_as(endpoint: u32, quiet: bool) -> WindowGuard {
             // them queue too left windows idle while the next in line was not running, and
             // the desktop's pointer stalled for a second)
             let mut wanted = WINDOW_WANTED.lock();
-            let turn = !quiet || wanted.get(&endpoint).map_or(true, |&t| t == me);
+            let held = h.get(&endpoint).is_some_and(|&(t, _, _)| t != me);
+            let turn = turn(&mut wanted, endpoint, me, quiet, held);
             let taken = match h.get_mut(&endpoint) {
                 Some((t, d, _)) if *t == me => {
                     *d += 1;
@@ -722,11 +747,9 @@ fn hold_window_as(endpoint: u32, quiet: bool) -> WindowGuard {
                 _ => false,
             };
             if taken {
-                if wanted.get(&endpoint) == Some(&me) {
+                if wanted.get(&endpoint).is_some_and(|&(t, _)| t == me) {
                     wanted.remove(&endpoint);
                 }
-            } else {
-                wanted.entry(endpoint).or_insert(me);
             }
             // wave17 GB: while it waits for a quiet holder, a task's windows hold no other
             // task back (the holder and its driver must run to let go)
@@ -756,10 +779,8 @@ fn hold_window_as(endpoint: u32, quiet: bool) -> WindowGuard {
                     // (review 2: the next waiter in line takes the free slot: the first
                     // waiter's taking the window emptied it, and a queued caller could take
                     // the window again before a second waiter, for a whole copy)
-                    if holder.is_some() {
-                        wanted.entry(endpoint).or_insert(me);
-                    }
-                    (holder, !quiet || wanted.get(&endpoint).map_or(true, |&t| t == me))
+                    let turn = turn(&mut wanted, endpoint, me, quiet, holder.is_some());
+                    (holder, turn)
                 });
                 match holder {
                     None if turn => break,
@@ -767,9 +788,7 @@ fn hold_window_as(endpoint: u32, quiet: bool) -> WindowGuard {
                     _ => {
                         looks += 1;
                         // (review 2: a precise sleep of 250 us, not a tick of 10 ms: the
-                        // longest waiter asleep for a tick kept a free window idle, and a
-                        // queued writer waiting for its turn, after each of a stick's long
-                        // commands: raw writes 86-91 -> 63-70 MiB/s)
+                        // next waiter in line asleep for a tick kept a free window idle)
                         if looks < 1024 {
                             crate::task::yield_now();
                         } else {
@@ -825,7 +844,7 @@ pub fn release_windows(id: u64) {
             WINDOWS_HELD.fetch_sub(gone as u32, Ordering::AcqRel);
         }
         WINDOW_WAITERS.lock().retain(|&t| t != id); // wave17 GB
-        WINDOW_WANTED.lock().retain(|_, t| *t != id);
+        WINDOW_WANTED.lock().retain(|_, (t, _)| *t != id);
     })
 }
 

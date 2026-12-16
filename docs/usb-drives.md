@@ -220,7 +220,7 @@ for it: the mouse froze for as long as 13.8 s during a copy. Two changes:
   streaming queued writes cannot starve a hand-off caller (hand-off callers take a free
   window at once, as before: queueing them too left windows idle while the next in line
   was not running, and the pointer stalled for a second); a waiter yields 1024 times, then sleeps 250 us
-  between looks (a tick of 10 ms there cost raw writes a quarter of their speed). Before, a FUSE daemon's last flush at exit, or the kernel's change task
+  between looks (a tick of 10 ms left a free window idle); one in line that has not looked for 1 ms (not running) loses its turn to a queued caller. Before, a FUSE daemon's last flush at exit, or the kernel's change task
   (file server's window held, reading the disks after a writer closed one), against a
   program writing to the stick stalled the system (no progress at all, or about 1 MiB/s).
 - Without a routed interrupt the pump only looks for requests (`RECV_POLL`) and yields,
