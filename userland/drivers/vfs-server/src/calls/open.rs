@@ -135,6 +135,10 @@ fn open_or_fifo(cx: &Cx, fifo: &mut u64) -> Result<i64, i64> {
                     let d = rules::handle_desc(c, 0, dir.mnt, false, flags, &path, dirfd)?;
                     let again = (flags & O_EXCL == 0).then(|| alloc::boxed::Box::new(*c));
                     let then = crate::fuse::Then { how: crate::fuse::How::Fd { desc: d, dir: dir.ino, name: name.clone(), again }, tell: None };
+                    // wave17 GB: IN_CREATE once the daemon made it
+                    if let Ok(who) = super::ctxt::caller(c) {
+                        crate::notify::fuse_started(c.id, &who, super::change::fuse_ev(&path, dir.ino, 0x100, 0, &name));
+                    }
                     return crate::fuse::start(c, dir.ino, crate::fuse::Req::Create { name, perm }, then);
                 }
             },

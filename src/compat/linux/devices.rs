@@ -707,6 +707,8 @@ X-KDE-autostart-phase={}
     // end stops it again (docs/remote-desktop.md)
     t.file_bytes(s, "/usr/libexec/hydra-pipewire-start", include_bytes!("../../../userland/hydra-desktop/env/hydra-pipewire-start"), 0o755)?;
     t.file(s, "/etc/xdg/plasma-workspace/env/hydra-pipewire.sh", include_str!("../../../userland/hydra-desktop/env/hydra-pipewire.sh"))?;
+    // wave17 GB: file views follow changes on USB sticks (see the script)
+    t.file(s, "/etc/xdg/plasma-workspace/env/hydra-dirwatch.sh", include_str!("../../../userland/hydra-desktop/env/hydra-dirwatch.sh"))?;
     t.file_bytes(s, "/etc/xdg/plasma-workspace/shutdown/hydra-pipewire-stop.sh", include_bytes!("../../../userland/hydra-desktop/env/hydra-pipewire-stop.sh"), 0o755)?;
     // wave16 GV end
     // wave13 G13C: System Monitor's statistics daemon from the start of the session, kept

@@ -1900,6 +1900,7 @@ fn count_open(c: &mut Conn, how: &How, out: &[u8]) {
 /// The program's answer to change `id` from the reply (`r`, `out`), with what follows it
 /// (the handle, the caches); `None`: the call was run again instead.
 fn then_result(id: u64, r: i64, out: &[u8], t: Then) -> Option<i64> {
+    crate::notify::fuse_done(id, r >= 0); // wave17 GB: the change's inotify events
     if r < 0 {
         if let (How::Fd { again: Some(call), .. }, -17) = (&t.how, r) {
             // (review 12: a daemon that says EEXIST to CREATE and ENOENT to LOOKUP: EIO after

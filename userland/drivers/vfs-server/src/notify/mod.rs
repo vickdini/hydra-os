@@ -1176,3 +1176,51 @@ pub fn counts() -> (usize, usize, usize, usize, u64, u64) {
     });
     (a, b, c, d, EVENTS.load(Ordering::Relaxed), QUESTIONS.load(Ordering::Relaxed))
 }
+
+// wave17 GB begin: the events of changes in FUSE mounts
+//
+// A name change in a FUSE mount (create, mkdir, unlink, rmdir, rename, ...) is the daemon's:
+// no zfs-server reply carries its events. The call notes them when it sends the operation
+// ([`fuse_started`]); the daemon's answer queues them on success ([`fuse_done`], from the
+// FUSE engine's answer), as Linux's VFS does after the file system said yes. Before, a
+// directory of a USB stick watched by Dolphin (KDirWatch, inotify) never heard of a file
+// copied there or deleted.
+
+/// One event of a FUSE change: inode (a directory for named events), mask, cookie, name.
+pub type FuseEvent = (u64, u32, u32, Vec<u8>);
+
+/// Changes sent to a daemon and not answered yet: call id -> (pid, tid, events).
+static FUSE_PENDING: YLock<BTreeMap<u64, (u32, u32, Vec<FuseEvent>)>> = YLock::new(BTreeMap::new());
+/// The next rename cookie of FUSE changes (high values: zfs-server's are small).
+static FUSE_COOKIE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x8000_0000);
+
+/// A rename cookie for a FUSE rename's pair of events.
+pub fn fuse_cookie() -> u32 {
+    FUSE_COOKIE.fetch_add(1, Ordering::Relaxed) | 0x8000_0000
+}
+
+/// Call `id` (made by `who`) sent a change to a daemon: `events` are queued when it succeeds.
+pub fn fuse_started(id: u64, who: &Ctx, events: Vec<FuseEvent>) {
+    if events.is_empty() || !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let mut p = FUSE_PENDING.lock();
+    // (answers that never come: an aborted connection; at most 256 kept)
+    while p.len() >= 256 {
+        let Some(&k) = p.keys().next() else { break };
+        p.remove(&k);
+    }
+    p.insert(id, (who.pid, who.tid, events));
+}
+
+/// The daemon answered call `id`'s change (`ok`: it succeeded): its events go out.
+pub fn fuse_done(id: u64, ok: bool) {
+    let Some((pid, tid, events)) = FUSE_PENDING.lock().remove(&id) else { return };
+    if !ok || !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    for (ino, mask, cookie, name) in &events {
+        dispatch(Src::Zfs { ino: *ino, mask: *mask, cookie: *cookie, name }, pid, tid);
+    }
+}
+// wave17 GB end
