@@ -608,6 +608,24 @@ fn served_source_in(dirfd: i64, path: &[u8]) -> Option<String> {
     super::vfs::served_by_name(&abs).then_some(abs)
 }
 
+// wave17 GB begin
+/// Whether directory `ino` is a mount point in the caller's mount namespace: `rmdir` and
+/// `unlink` of it fail with `EBUSY`, as Linux's `is_local_mountpoint` (before, the pool's
+/// directory went and the mount stayed on a name nobody could unmount any more).
+pub fn is_local_mountpoint(ino: u64) -> bool {
+    if ino == 0 {
+        return false;
+    }
+    let id = current_ns_id();
+    if id == 0 {
+        return super::fuse::ns0_list_flags().iter().any(|&(mountpoint, _, _)| mountpoint == ino);
+    }
+    let Some(t) = table(id) else { return false };
+    let t = t.lock();
+    t.mounts.iter().flatten().any(|m| m.parent != 0 && m.mountpoint == ino)
+}
+// wave17 GB end
+
 /// Whether `raw` (a path as the caller wrote it) is the mount point of a named mount: the
 /// mounted object is there itself, so it is not a link even when it shows a `/proc` link.
 pub fn is_named_mountpoint(raw: &str) -> bool {

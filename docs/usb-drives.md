@@ -193,3 +193,63 @@ still need an administrator's password (`auth_admin`).
 - Power-off of the drive after unmount (udisks `PowerOff`) is not done: Hydra has no
   `/sys/.../remove` for USB devices yet, so udisks does not offer it and Dolphin only
   unmounts. Pulling the stick after "Safely remove" is safe (data flushed).
+
+## 6. Wave 17 (group 17-B): input, speed, events
+
+**USB input does not wait for the stick.** usb-driver serves one request at a time. A disk
+command on a slow stick takes up to seconds (a flush, a 64 KiB write at 150 kB/s); before,
+the driver slept in that command and the kernel's USB input task (mouse, keyboard) waited
+for it: the mouse froze for as long as 13.8 s during a copy. Two changes:
+
+- usb-driver's *request pump*: while it waits for a disk command it still receives
+  requests and answers the input ones (reports, pings) at once; other requests wait for the
+  disk command to end (`storage.rs`, `main.rs`). The controller's interrupt also wakes the
+  driver's own receive (`service::irq_raised`, `IRQ_TO_OWN_SERVER`).
+- The kernel's block requests to a USB disk from Linux programs (read, write, fsync of
+  `/dev/sdX`, what fusefatfs and mkfs do) are *queued calls* (`blockdev::queued_io`,
+  `service::call_queued_uninterruptible`): the system goes on while the stick works.
+  Before, they were hand-offs holding the file server's window: every other CPU's kernel
+  entries waited for the stick. Not for a disk holding the pool (zfs-server shares the
+  window then). A hand-off to a pool-less disk takes the driver's window before the file
+  server's (`blockdev::hold_windows`), and a task that holds windows while it waits for one
+  a queued caller holds does not hold other tasks back meanwhile
+  (`service::WINDOW_WAITERS`): the queued caller and the driver must run to finish. Before,
+  a FUSE daemon's last flush at exit, or the kernel's change task (file server's window
+  held, reading the disks after a writer closed one), against a program writing to the
+  stick stalled the system (no progress at all, or about 1 MiB/s).
+
+Test: `tools/usbdrives/usb-stall-test.sh` (KDE desktop, tablet moved every 20 ms by QEMU,
+`tests/linux/usblat.c` measures the gaps between pointer events while it reads and writes
+the stick). Throttled stick 2 MB/s read, 150 kB/s write: before max gap 1.6 s reading,
+13.8 s writing; after 40 ms and 41 ms, none over 100 ms.
+
+**FAT speed.** fusefat (FatFs) asks the device for one cluster (4 KiB) or one 512-byte
+sector at a time; each is a USB command (and a 512-byte write a read-modify-write of a
+4 KiB kernel block: two). The hydra2 package (`tools/usbdrives/fusefat/apply.py`, DISKIO
+patch) batches in `diskio.c`: contiguous writes gathered up to 1 MiB, 512 KiB read-ahead
+for sequential reads, a 64-block cache for sector-sized FAT and directory accesses.
+Host test `tools/usbdrives/fusefat/diskio-test.sh` (orig vs patched FatFs on 256 MiB and
+2 GiB FAT32 images, fsck.fat and mcopy compare): device reads 4001 -> 89, writes
+2927 -> 778 for the 2 GiB image. VM numbers: FAT_NUMBERS.
+
+**Folder views refresh.** udev events, UDisks2 signals and `/proc/self/mountinfo` POLLPRI
+already worked (Dolphin's Places panel followed plug, unplug, mount, unmount). Missing were
+inotify events for changes *inside* a FUSE mount (vfs-server did not raise any for FUSE
+paths): Dolphin's view of a stick never showed new, deleted or renamed files. vfs-server
+now queues `IN_CREATE`, `IN_DELETE`, `IN_DELETE_SELF`, `IN_MOVED_FROM/TO` (one cookie),
+`IN_MOVE_SELF` at the FUSE request and sends them when the daemon answers OK
+(`notify::fuse_started/fuse_done`). Not yet: `IN_MODIFY`/`IN_CLOSE_WRITE` for FUSE files,
+`IN_UNMOUNT`. KDE's KDirWatch does not use inotify on FUSE (and network) mounts: it polls
+the folder's time every 5 s, which a FAT folder does not change. The Plasma session sets
+`KDIRWATCH_NFSMETHOD=INotify` (`/etc/xdg/plasma-workspace/env/hydra-dirwatch.sh`, written
+by the kernel at boot like the other desktop files); KF6 reads only that environment
+variable (no config key). Trade-off: a network mount (sshfs) is no longer polled either.
+
+**rmdir of a mount point** (also `unlink`, `unlinkat(AT_REMOVEDIR)`): `EBUSY` while
+mounted in the caller's namespace (`mount::is_local_mountpoint`), as Linux. Before, rmdir
+removed the directory under the mount, which then could not be unmounted (udisks'
+unmount failed with "Unknown error").
+
+**lsblk TRAN.** `/sys/class/scsi_host/hostN/proc_name` (`usb-storage`; `ahci` for an
+AHCI controller, `ata_piix` for IDE) and `/sys/bus/scsi/devices/H:C:T:L` links: lsblk
+shows `usb` for sticks and `sata`/`ata` for the other disks.

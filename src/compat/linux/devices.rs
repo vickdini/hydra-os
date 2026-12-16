@@ -2149,6 +2149,19 @@ fn push_fs(rec: &mut String, f: &FsInfo) {
 }
 // wave16 GM end
 
+/// wave17 GB: the `proc_name` of a SCSI disk's host (`/sys/class/scsi_host/hostN/proc_name`):
+/// `usb-storage` for a USB disk; for the others the disk controller's driver as Linux names it
+/// (`ahci` when there is an AHCI controller, as on the NUC, else `ata_piix`, the IDE one).
+fn scsi_proc_name(usb: bool) -> &'static str {
+    if usb {
+        "usb-storage\n"
+    } else if crate::arch::pci::find_class(0x01, 0x06).is_some() {
+        "ahci\n"
+    } else {
+        "ata_piix\n"
+    }
+}
+
 /// Writes the block devices: for SCSI disk `sdX` (number `k`, from its name) the SCSI
 /// device `/sys/devices/pci0000:00/<controller>/ata<k+1>/host<k>/target<k>:0:0/<k>:0:0:0`
 /// (wave16 GM: a USB disk's below its USB interface, `.../usbB/B-P/B-P:1.I/host<k>/...`) with
@@ -2190,6 +2203,10 @@ fn block_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::b
     remove_stale(t, s, "/sys/dev/block", &|n| n.starts_with("8:") && !minors.iter().any(|x| x == n))?;
     remove_stale(t, s, "/run/udev/data", &|n| n.starts_with("b8:") && !minors.iter().any(|x| &x[..] == &n[1..]))?;
     remove_stale(t, s, &ctrl, &|n| n.starts_with("ata") && n[3..].parse::<usize>().is_ok() && !atas.iter().any(|x| x == n))?;
+    // wave17 GB: the SCSI bus and host class links of the live SCSI disks (lsblk's TRAN)
+    let hosts: Vec<usize> = facts.iter().filter(|(d, _)| live(d) && d.nvme.is_none()).map(|(d, _)| sd_index(&d.name).unwrap_or(0)).collect();
+    remove_stale(t, s, "/sys/bus/scsi/devices", &|n| !hosts.iter().any(|k| n == alloc::format!("{}:0:0:0", k)))?;
+    remove_stale(t, s, "/sys/class/scsi_host", &|n| !hosts.iter().any(|k| n == alloc::format!("host{}", k)))?;
 
     if !atas.is_empty() {
         t.file(s, &alloc::format!("{}/uevent", ctrl), "DRIVER=ahci\n")?;
@@ -2212,6 +2229,13 @@ fn block_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::b
         }
         t.file(s, &alloc::format!("{}/uevent", host), "DEVTYPE=scsi_host\n")?;
         t.file(s, &alloc::format!("{}/uevent", target), "DEVTYPE=scsi_target\n")?;
+        // wave17 GB: lsblk's TRAN column: "usb" when the SCSI device's path under
+        // /sys/bus/scsi/devices goes through a USB device, "sata"/"ata" from the host's
+        // proc_name (/sys/class/scsi_host), as util-linux's sysfs_blkdev_scsi_* read them
+        let proc_name = scsi_proc_name(usb_attrs.is_some());
+        t.file(s, &alloc::format!("{}/proc_name", host), proc_name)?;
+        t.link(s, &alloc::format!("/sys/bus/scsi/devices/{}:0:0:0", k), &alloc::format!("../../../{}", &dev["/sys/".len()..]))?;
+        t.link(s, &alloc::format!("/sys/class/scsi_host/host{}", k), &alloc::format!("../../{}", &host["/sys/".len()..]))?;
         t.file(s, &alloc::format!("{}/uevent", dev), "DEVTYPE=scsi_device\nDRIVER=sd\nMODALIAS=scsi:t-0x00\n")?;
         let up_dev = "../".repeat(dev["/sys/".len()..].split('/').count());
         t.link(s, &alloc::format!("{}/subsystem", dev), &alloc::format!("{}bus/scsi", up_dev))?;
