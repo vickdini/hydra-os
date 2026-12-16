@@ -39,6 +39,7 @@ use spin::Mutex;
 
 use crate::arch::idt::{ExceptionContext, FpuState};
 use crate::arch::syscall::SyscallFrame;
+use crate::lx::procview::ProcView;
 use crate::memory::vm::prefault_current;
 
 /// Total number of supported POSIX and real-time signals (`1..=64`).
@@ -565,7 +566,9 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     super::sysv::forget_process(pid, true);
     // The init of a PID namespace takes the namespace with it
     if procs.get(&pid).is_some_and(|p| p.ns.pid_inits.last() == Some(&pid)) {
-        let members: Vec<u64> = procs.values().filter(|q| q.pid != pid && !q.zombie && q.ns.pid_inits.contains(&pid)).map(|q| q.pid).collect();
+        // (wave17 G17-A: the processes the namespace's view holds)
+        let ns = ProcView::new(Some(pid), 0);
+        let members: Vec<u64> = procs.values().filter(|q| q.pid != pid && !q.zombie && ns.sees(&*procs, q.pid)).map(|q| q.pid).collect();
         for m in members {
             if let Some(q) = procs.get_mut(&m) {
                 q.pending |= bit(SIGKILL);
@@ -728,23 +731,8 @@ pub fn sys_getgroups(size: u64, list: u64) -> i64 {
 /// The processes the caller sees in `/proc`, by the IDs it knows them by: those in its PID
 /// namespace (zombies included, as on Linux), or all from the initial namespace.
 pub fn visible_pids() -> Vec<u64> {
-    let (_, me) = current_ids();
-    let procs = PROCS.lock();
-    let init = procs.get(&me).and_then(|p| p.ns.pid_inits.last().copied());
-    let mut out: Vec<u64> = procs
-        .values()
-        .filter(|p| match init {
-            None => true,
-            Some(i) => p.pid == i || p.ns.pid_inits.contains(&i),
-        })
-        .map(|p| p.pid)
-        .collect();
-    drop(procs);
-    for p in out.iter_mut() {
-        *p = super::ns::pid_to_caller(*p);
-    }
-    out.sort_unstable();
-    out
+    let view = ProcView::current();
+    ProcView::new(view.init(), 0).list(&*PROCS.lock())
 }
 
 /// The calling process's supplementary groups.
@@ -788,21 +776,13 @@ pub fn process_count() -> usize {
 /// # Returns
 /// Parent process ID as `i64`.
 pub fn getppid() -> i64 {
+    let view = ProcView::current();
     let (_, pid) = current_ids();
-    let ppid = {
-        let procs = PROCS.lock();
-        let Some(me) = procs.get(&pid) else { return 1 };
-        let mine = &me.ns.pid_inits;
-        // A parent outside the caller's PID namespace (the init's, or one left behind by
-        // setns or unshare) is not visible in it
-        let visible = mine.last() != Some(&pid)
-            && procs.get(&me.ppid).map_or(mine.is_empty(), |p| p.ns.pid_inits.starts_with(mine));
-        if !visible {
-            return 0;
-        }
-        me.ppid
-    };
-    super::ns::pid_to_caller(ppid) as i64
+    let procs = PROCS.lock();
+    let Some(me) = procs.get(&pid) else { return 1 };
+    // wave17 G17-A: outward: a parent outside the caller's view (the init's, one left
+    // behind by setns or unshare, one outside its jail) is 0
+    view.outward(&*procs, me.ppid) as i64
 }
 
 /// Returns the process group ID of `target` (or the caller when `target == 0`).
@@ -813,10 +793,15 @@ pub fn getppid() -> i64 {
 /// # Returns
 /// Process group ID on success, or negative error code (`-ESRCH`).
 pub fn getpgid(target: u64) -> i64 {
+    let view = ProcView::current();
     let (_, pid) = current_ids();
-    let target = if target == 0 { pid } else { target };
-    // wave16 GS: as the caller's PID namespace shows it
-    crate::lx::proc::task_pgrp(target).map_or(ESRCH, |p| super::ns::pid_to_caller(p.pgid) as i64)
+    let procs = PROCS.lock();
+    // wave17 G17-A: inward for the process named, outward for its group
+    let target = if target == 0 { Some(pid) } else { view.inward(&*procs, target) };
+    match target.and_then(|t| procs.get(&t)) {
+        Some(p) => view.outward(&*procs, p.pgid) as i64,
+        None => ESRCH,
+    }
 }
 
 /// Thread IDs of process `pid` (just `pid` itself if the process has no thread records).
@@ -1166,12 +1151,27 @@ fn set_sender(p: &mut Process, tid: Option<u64>, sig: u32, sender: SigSender) ->
     true
 }
 
-/// Takes the sender of `sig` being delivered to thread `tid` of process `p` (the thread's
+/// Takes the sender of `sig` being delivered to thread `tid` of process `pid` (the thread's
 /// own record first, then the process's), and moves the next queued instance of a
-/// real-time signal into its place, pending again.
-fn take_sender(p: &mut Process, tid: u64, sig: u32) -> SigSender {
+/// real-time signal into its place, pending again. wave17 G17-A: the sender's ID is
+/// outward for the receiver (its view ID there, 0 outside its view), asked of the table
+/// the caller holds.
+fn take_sender(procs: &mut BTreeMap<u64, alloc::boxed::Box<Process>>, pid: u64, tid: u64, sig: u32) -> SigSender {
+    let Some(p) = procs.get_mut(&pid) else { return SigSender::default() };
+    let mut sender = take_sender_raw(p, tid, sig);
+    // wave16 GS: for the codes the kernel fills in itself: SI_USER, SI_TKILL and a child's
+    // CLD_* (sigqueue's si_pid is the sender's own word)
+    if sender.pid != 0 && (sender.code == 0 || sender.code == -6 || (sig == SIGCHLD && (1..=6).contains(&sender.code))) {
+        let view = ProcView::of(&*procs, pid);
+        sender.pid = view.outward(&*procs, sender.pid as u64) as u32;
+    }
+    sender
+}
+
+/// [`take_sender`] on the process record, the sender's system-wide ID.
+fn take_sender_raw(p: &mut Process, tid: u64, sig: u32) -> SigSender {
     let own = p.threads.get_mut(&tid).and_then(|t| t.senders.0.as_mut()).map(|s| core::mem::take(&mut s[sig as usize]));
-    let (mut sender, slot) = match own {
+    let (sender, slot) = match own {
         Some(s) if s.pid != 0 || s.code != 0 => (s, Some(tid)),
         _ => (core::mem::take(&mut p.senders[sig as usize]), None),
     };
@@ -1190,15 +1190,6 @@ fn take_sender(p: &mut Process, tid: u64, sig: u32) -> SigSender {
             }
         }
     }
-    // wave16 GS begin: the sending process as the receiver's PID namespace shows it (0 when
-    // it is outside, as Linux), for the codes the kernel fills in itself: SI_USER, SI_TKILL
-    // and a child's CLD_* (sigqueue's si_pid is the sender's own word)
-    if sender.pid != 0 && (sender.code == 0 || sender.code == -6 || (sig == SIGCHLD && (1..=6).contains(&sender.code))) {
-        if let Some(&init) = p.ns.pid_inits.last() {
-            sender.pid = crate::lx::proc::pid_to_view(sender.pid as u64, Some(init)) as u32;
-        }
-    }
-    // wave16 GS end
     sender
 }
 
@@ -1260,18 +1251,25 @@ pub fn sys_kill(pid: i64, sig: u64) -> i64 {
         return EINVAL;
     }
     let sig = sig as u32;
+    // wave17 G17-A: the IDs are the caller's view IDs (inward; one outside its view, a PID
+    // namespace's or a jail's, names nothing: ESRCH); groups and kill(-1) reach only the
+    // processes it sees
+    let view = ProcView::current();
     let (_, me) = current_ids();
     let caller = Caller::current();
     // One process: it may be a zombie (signalling one succeeds and does nothing)
     if pid > 0 {
-        let t = pid as u64;
+        let found = {
+            let procs = PROCS.lock();
+            view.inward(&*procs, pid as u64).map(|t| (t, procs.contains_key(&t)))
+        };
+        let Some((t, exists)) = found else { return ESRCH };
         // The system's driver processes are not Linux processes to signal (as kernel
         // threads are not on Linux)
         if is_system_service(t) {
             return EPERM;
         }
-        // (wave13 GFX review: a process outside the caller's jail is not there: ESRCH)
-        if !process_exists(t) || !crate::personality::fbsd_jail::sees(me, t) {
+        if !exists {
             return ESRCH;
         }
         if !caller.may_signal(t, sig) {
@@ -1283,18 +1281,23 @@ pub fn sys_kill(pid: i64, sig: u64) -> i64 {
     }
     let targets: Vec<u64> = {
         let procs = PROCS.lock();
+        let seen = |t: u64| view.sees(&*procs, t);
         match pid {
             0 => {
                 let pgid = procs.get(&me).map_or(me, |p| p.pgid);
-                procs.values().filter(|p| p.pgid == pgid && !p.zombie).map(|p| p.pid).collect()
+                procs.values().filter(|p| p.pgid == pgid && !p.zombie && seen(p.pid)).map(|p| p.pid).collect()
             }
-            // Every process but init and the caller (kill(2))
-            // (wave16 GS: in a PID namespace, its members but its init)
-            -1 => match procs.get(&me).and_then(|p| p.ns.pid_inits.last().copied()) {
-                None => procs.keys().copied().filter(|&p| p != me && p > 1).collect(),
-                Some(init) => procs.values().filter(|q| q.pid != me && q.pid != init && q.ns.pid_inits.contains(&init)).map(|q| q.pid).collect(),
+            // Every process but init and the caller (kill(2)); in a PID namespace, its
+            // members but its init
+            -1 => match view.init() {
+                None => procs.keys().copied().filter(|&p| p != me && p > 1 && seen(p)).collect(),
+                Some(init) => procs.keys().copied().filter(|&p| p != me && p != init && seen(p)).collect(),
             },
-            p => procs.values().filter(|q| q.pgid == (-p) as u64 && !q.zombie).map(|q| q.pid).collect(),
+            p if p < -1 => match view.inward(&*procs, (-p) as u64) {
+                Some(g) => procs.values().filter(|q| q.pgid == g && !q.zombie && seen(q.pid)).map(|q| q.pid).collect(),
+                None => Vec::new(),
+            },
+            _ => Vec::new(),
         }
     };
     // kill(-1) passes over the driver processes
@@ -1350,11 +1353,9 @@ impl Caller {
     /// process whose real or saved uid is the caller's real or effective uid; any process
     /// with `CAP_KILL`; and, with `SIGCONT`, any process of its session. Signal 0 is
     /// checked too.
+    /// (wave17 G17-A: whether the caller sees `target` at all is the process view's
+    /// question, asked first: `ESRCH`)
     fn may_signal(&self, target: u64, sig: u32) -> bool {
-        // wave13 GFX: a jailed process signals only the processes it sees
-        if !crate::personality::fbsd_jail::sees(self.tgid, target) {
-            return false;
-        }
         if target == self.tgid || self.cap_kill {
             return true;
         }
@@ -1377,8 +1378,8 @@ impl Caller {
 /// Sends signal `sig` to thread `tid` in thread group `pid`.
 ///
 /// # Arguments
-/// * `pid` - Target process (thread group) ID.
-/// * `tid` - Target thread ID.
+/// * `pid` - Target process (thread group), as the caller names it (its view ID).
+/// * `tid` - Target thread, as the caller names it.
 /// * `sig` - Signal number to send.
 ///
 /// # Returns
@@ -1388,6 +1389,18 @@ pub fn sys_tgkill(pid: u64, tid: u64, sig: u64) -> i64 {
     if sig as usize > NSIG || pid as i32 <= 0 || tid as i32 <= 0 {
         return EINVAL;
     }
+    // wave17 G17-A: inward, both
+    let view = ProcView::current();
+    let ids = {
+        let procs = PROCS.lock();
+        view.inward(&*procs, pid).zip(view.inward(&*procs, tid))
+    };
+    let Some((pid, tid)) = ids else { return ESRCH };
+    tgkill_sys(pid, tid, sig)
+}
+
+/// [`sys_tgkill`] with system-wide IDs.
+fn tgkill_sys(pid: u64, tid: u64, sig: u64) -> i64 {
     if is_system_service(pid) {
         return EPERM;
     }
@@ -1409,7 +1422,7 @@ pub fn sys_tgkill(pid: u64, tid: u64, sig: u64) -> i64 {
 /// Sends signal `sig` to thread `tid`.
 ///
 /// # Arguments
-/// * `tid` - Target thread ID.
+/// * `tid` - Target thread ID, as the caller names it (its view ID).
 /// * `sig` - Signal number to send.
 ///
 /// # Returns
@@ -1418,9 +1431,13 @@ pub fn sys_tkill(tid: u64, sig: u64) -> i64 {
     if tid as i32 <= 0 {
         return EINVAL;
     }
-    let pid = PROCS.lock().values().find(|p| p.threads.contains_key(&tid)).map(|p| p.pid);
-    match pid {
-        Some(pid) => sys_tgkill(pid, tid, sig),
+    let view = ProcView::current();
+    let found = {
+        let procs = PROCS.lock();
+        view.inward(&*procs, tid).and_then(|t| procs.values().find(|p| p.threads.contains_key(&t)).map(|p| (p.pid, t)))
+    };
+    match found {
+        Some((pid, tid)) => tgkill_sys(pid, tid, sig),
         None => ESRCH,
     }
 }
@@ -1841,8 +1858,19 @@ pub fn sys_rt_sigqueueinfo(pid: u64, tid: Option<u64>, sig: u64, info_ptr: u64) 
     if sig as usize > NSIG {
         return EINVAL;
     }
-    let pid = super::ns::pid_from_caller(pid);
-    let tid = tid.map(super::ns::pid_from_caller);
+    // wave17 G17-A: inward (one outside the caller's view: ESRCH)
+    let view = ProcView::current();
+    let ids = {
+        let procs = PROCS.lock();
+        let pid = view.inward(&*procs, pid as u32 as u64);
+        let tid = tid.map(|t| view.inward(&*procs, t as u32 as u64));
+        match (pid, tid) {
+            (Some(p), None) => Some((p, None)),
+            (Some(p), Some(Some(t))) => Some((p, Some(t))),
+            _ => None,
+        }
+    };
+    let Some((pid, tid)) = ids else { return ESRCH };
     let Some(raw) = read_u64s::<4>(info_ptr) else { return EFAULT };
     let code = (raw[1] & 0xffff_ffff) as u32 as i32;
     let (_, me) = current_ids();
@@ -2049,7 +2077,7 @@ pub fn take_signal_info_of(tid: u64, pid: u64, mask: u64) -> Option<TakenSignal>
     } else {
         return None;
     };
-    let s = take_sender(p, tid, sig);
+    let s = take_sender(&mut procs, pid, tid, sig);
     Some(TakenSignal { signo: sig, code: s.code, pid: s.pid, uid: s.uid, value: s.value })
 }
 
@@ -2521,7 +2549,7 @@ fn build_frame_linux(regs: &mut UserRegs, fpu: &FpuState, sig: u32, act: &SigAct
     put(&mut f, 8 + 296, old_mask);
     // siginfo: si_signo, si_errno, si_code, then si_pid and si_uid (for kill/tkill/tgkill)
     // The thread's own record (tgkill) first, then the process's (kill)
-    let sender = PROCS.lock().get_mut(&pid).map(|p| take_sender(p, tid, sig)).unwrap_or_default();
+    let sender = take_sender(&mut PROCS.lock(), pid, tid, sig);
     put(&mut f, mc + 152, sender.err);
     put(&mut f, mc + 160, sender.trapno);
     put(&mut f, mc + 176, sender.cr2);
@@ -2562,7 +2590,7 @@ fn build_frame_linux(regs: &mut UserRegs, fpu: &FpuState, sig: u32, act: &SigAct
 /// `(err, trapno, cr2)`: for `crate::personality`'s frame builders, which translate it.
 pub fn take_siginfo(sig: u32) -> ([u8; 128], (u64, u64, u64)) {
     let (tid, pid) = current_ids();
-    let sender = PROCS.lock().get_mut(&pid).map(|p| take_sender(p, tid, sig)).unwrap_or_default();
+    let sender = take_sender(&mut PROCS.lock(), pid, tid, sig);
     let mut b = [0u8; 128];
     b[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
     b[4..8].copy_from_slice(&sender.errno.to_le_bytes());
@@ -2582,7 +2610,7 @@ pub fn take_siginfo(sig: u32) -> ([u8; 128], (u64, u64, u64)) {
 /// i386 call and `AUDIT_ARCH_I386`), still in the x86_64 layout.
 pub fn take_siginfo_ia32(sig: u32) -> ([u8; 128], (u64, u64, u64)) {
     let (tid, pid) = current_ids();
-    let s = PROCS.lock().get_mut(&pid).map(|p| take_sender(p, tid, sig)).unwrap_or_default();
+    let s = take_sender(&mut PROCS.lock(), pid, tid, sig);
     let mut f = siginfo_of(sig, &s);
     f[4..8].copy_from_slice(&s.errno.to_le_bytes());
     if sig == SIGSYS && s.code == SYS_SECCOMP {
@@ -3221,14 +3249,14 @@ fn reap(sel: i64, options: u64) -> Result<Option<(u64, i32)>, i64> {
     let (_, me) = current_ids();
     let mut procs = PROCS.lock();
     let my_pgid = procs.get(&me).map_or(me, |p| p.pgid);
-    // wave16 GS: the answer's id as the caller's PID namespace shows it, found before the
+    // wave16 GS: the answer's id as the caller's view shows it (outward), found before the
     // process table is let go (a reaped child's number could be pruned after)
-    let my_init = procs.get(&me).and_then(|p| p.ns.pid_inits.last().copied());
-    let view = |pid: u64| crate::lx::proc::pid_to_view(pid, my_init);
+    let my_view = ProcView::of(&*procs, me);
+    let view = |procs: &BTreeMap<u64, alloc::boxed::Box<Process>>, pid: u64| my_view.outward(procs, pid);
     let mut any = false;
     // Stops and exits of threads the caller traces
     if let Some(r) = super::ptrace::wait_report(me, sel, keep) {
-        return Ok(Some((view(r.0), r.1)));
+        return Ok(Some((view(&procs, r.0), r.1)));
     }
     // (pid, status, kind): 0 = exited (reap), 1 = stopped, 2 = continued
     let mut found = None;
@@ -3256,6 +3284,8 @@ fn reap(sel: i64, options: u64) -> Result<Option<(u64, i32)>, i64> {
     if !any && !super::ptrace::has_tracee(me, sel) {
         return Err(ECHILD);
     }
+    // (the child's view ID before it leaves the table)
+    let shown = found.map(|(pid, _, _)| view(&procs, pid));
     if let Some((pid, _, kind)) = found {
         if !keep {
             match kind {
@@ -3273,7 +3303,7 @@ fn reap(sel: i64, options: u64) -> Result<Option<(u64, i32)>, i64> {
             }
         }
     }
-    Ok(found.map(|(pid, status, _)| (view(pid), status)))
+    Ok(found.map(|(_, status, _)| (shown.unwrap_or(0), status)))
 }
 
 /// Encodes an exit status the way `wait` reports it.
@@ -3325,9 +3355,9 @@ fn wait_loop(sel: i64, options: u64) -> Result<Option<(u64, i32)>, i64> {
 /// # Returns
 /// Process ID of the child on success, `0` if `WNOHANG` and no change, or a negative Linux error code.
 pub fn sys_wait4(pid: i64, status_ptr: u64, options: u64, _rusage: u64) -> i64 {
-    // wave16 GS: a process group as the caller's PID namespace names it (a process the
-    // caller translated already)
-    let pid = if pid < -1 { -(super::ns::pid_from_caller((-pid) as u64) as i64) } else { pid };
+    // wave17 G17-A: a child or process group as the caller names it (inward; one outside
+    // its view is no child of it: ECHILD, as Linux's wait4 answers for an unknown pid)
+    let pid = if pid > 0 || pid < -1 { wait_target(pid) } else { pid };
     // wait4 always reports exits (Linux adds WEXITED)
     match wait_loop(pid, options | WEXITED) {
         Ok(Some((pid, status))) => {
@@ -3339,6 +3369,15 @@ pub fn sys_wait4(pid: i64, status_ptr: u64, options: u64, _rusage: u64) -> i64 {
         Ok(None) => 0,
         Err(e) => e,
     }
+}
+
+/// wave17 G17-A: a `wait` selector the caller gave (a child `pid` > 0, a group `-pgid`) with
+/// system-wide IDs (inward); one outside the caller's view selects nothing
+/// ([`crate::lx::procview::NO_PID`]: the wait answers `ECHILD`).
+fn wait_target(sel: i64) -> i64 {
+    let view = ProcView::current();
+    let id = view.inward(&*PROCS.lock(), sel.unsigned_abs()).unwrap_or(crate::lx::procview::NO_PID) as i64;
+    if sel < 0 { -id } else { id }
 }
 
 /// Waits for a child process state change and populates a `siginfo_t`.
@@ -3354,10 +3393,10 @@ pub fn sys_wait4(pid: i64, status_ptr: u64, options: u64, _rusage: u64) -> i64 {
 pub fn sys_waitid(idtype: u64, id: u64, infop: u64, options: u64) -> i64 {
     let sel = match idtype {
         0 => -1,               // P_ALL
-        // wave16 GS: as the caller's PID namespace names them
-        1 => super::ns::pid_from_caller(id as u32 as u64) as i64, // P_PID
-        2 if id as u32 == 0 => 0,                                  // P_PGID 0: the caller's group
-        2 => -(super::ns::pid_from_caller(id as u32 as u64) as i64), // P_PGID
+        // wave17 G17-A: as the caller names them (inward)
+        1 => wait_target(id as u32 as i32 as i64), // P_PID
+        2 if id as u32 == 0 => 0,                  // P_PGID 0: the caller's group
+        2 => wait_target(-(id as u32 as i32 as i64)), // P_PGID
         3 => match super::pidfd::pid_of(id) {
             // P_PIDFD
             Ok(pid) => pid as i64,

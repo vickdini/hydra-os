@@ -53,6 +53,11 @@ pub mod task {
 }
 
 pub mod lx {
+    /// wave17 G17-A: the process view's core, and the host stand-in for its kernel adapter.
+    #[path = "../../../../src/lx/procview.rs"]
+    pub mod procview;
+    #[path = "../../../host-w17-a/src/host_adapter.rs"]
+    pub mod procview_kernel;
     pub use crate::fake::lx::*;
     // wave13 GKW: *stub* the file service's lookup for the kernel's own path calls
     // (name_to_handle_at, quotactl): no service on the host

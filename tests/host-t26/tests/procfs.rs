@@ -172,12 +172,14 @@ fn pid_files() {
     let st = pid_text("self/status").unwrap();
     assert!(st.starts_with("Name:\ta-very-long-pro\nState:\tR (running)\nTgid:\t100\nPid:\t100\nPPid:\t1\nTracerPid:\t42\n"));
     assert!(st.contains("Uid:\t5\t6\t0\t6\n"));
-    assert!(st.contains("NStgid:\t100\t1\n"));
+    // (the host stand-in of the process view has no PID namespace: NStgid is the one ID;
+    // nested chains are tested in tests/host-w17-a)
+    assert!(st.contains("NStgid:\t100\n"));
     assert!(st.contains("VmLck:\t12 kB\n"));
     assert!(st.contains("NoNewPrivs:\t1\nSeccomp:\t2\n"));
     // A thread's own status
     let t = pid_text("100/task/104/status").unwrap();
-    assert!(t.contains("Pid:\t104\n") && t.contains("NSpid:\t104\t104\n"));
+    assert!(t.contains("Pid:\t104\n") && t.contains("NSpid:\t104\n"));
     assert!(pid_text("100/task/105/status").is_none());
     assert!(pid_text("100/task/x/status").is_none());
     assert!(pid_text("100/task/104").is_none());

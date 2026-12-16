@@ -12,9 +12,9 @@
 //!   nothing else until a link joins it to another (`docs/personality-design.md` 4.13).
 //! - **PID namespaces**: the first process in a new one (its init) is PID 1 there, and
 //!   every later task in it (process or thread) gets the next number of that namespace,
-//!   and of each namespace above it (wave16 GS, `lx::proc::pidview`): `getpid`, `gettid`,
-//!   `clone`'s result and tid words, `wait4`/`waitid`, `kill`/`tgkill`, `si_pid`, process
-//!   groups and `/proc` all use them. A process outside the namespace is 0 there (the
+//!   and of each namespace above it (wave16 GS; wave17 G17-A: the process view,
+//!   `lx::procview`): `getpid`, `gettid`, `clone`'s result and tid words,
+//!   `wait4`/`waitid`, `kill`/`tgkill`, `si_pid`, process groups and `/proc` all use them. A process outside the namespace is 0 there (the
 //!   init's parent) and is not in its `/proc`; the namespace dies with its init (every
 //!   other member gets `SIGKILL`).
 //! - **Mount, IPC, UTS and cgroup namespaces**: accepted and tracked, but they do not
@@ -362,10 +362,11 @@ pub fn on_spawn(child: u64, tgid: u64, creator: u64, flags: u64) -> (u64, u64) {
     if inits.is_empty() {
         return (child, child);
     }
-    mech::pid_view_add(child, &inits, &procs);
-    let theirs = procs.get(&creator).and_then(|p| p.ns.pid_inits.last().copied());
+    crate::lx::procview_kernel::number_task(child, &inits, &procs);
+    // (wave17 G17-A: outward for the creator)
+    let theirs = crate::lx::procview::ProcView::of(&*procs, creator).outward(&*procs, child);
     drop(procs);
-    (mech::pid_to_view(child, theirs), mech::pid_view_own(child))
+    (theirs, crate::lx::procview_kernel::own_number(child))
 }
 // wave16 GS end
 
@@ -444,6 +445,11 @@ pub fn sys_unshare(flags: u64) -> i64 {
         plan.insert(0, NsChange::User(Some(u)));
     }
     let new_mnt = mech::ns_set(pid, &plan).map_or(0, |ids| ids.mnt);
+    // wave17 G17-A: the cached process views (the identity cache) are stale after a PID
+    // namespace change, for the caller's children (bumped after the change: a refill sees it)
+    if ns_flags & CLONE_NEWPID != 0 {
+        super::ident_changed();
+    }
     if ns_flags & CLONE_NEWNET != 0 {
         net_maybe_gone(old_net); // wave13 GFX
         let me = current_ns();
@@ -466,33 +472,6 @@ pub fn sys_unshare(flags: u64) -> i64 {
         crate::task::with_current_task_mut(|t| t.caps.enter_userns());
     }
     0
-}
-
-/// System PID of the init process of the caller's PID namespace (`None`: the initial one).
-fn caller_pid_init() -> Option<u64> {
-    mech::pid_ns_init(super::proc::current_ids().1)
-}
-
-/// A system-wide process or thread ID as the caller's PID namespace shows it.
-///
-/// # Arguments
-/// * `id` - System-wide ID.
-///
-/// # Returns
-/// 1 for the init of the caller's namespace, otherwise `id`.
-pub fn pid_to_caller(id: u64) -> u64 {
-    mech::pid_to_view(id, caller_pid_init())
-}
-
-/// A process or thread ID given by the caller, as a system-wide ID.
-///
-/// # Arguments
-/// * `id` - ID in the caller's PID namespace.
-///
-/// # Returns
-/// The init's system PID for 1 inside a namespace, otherwise `id`.
-pub fn pid_from_caller(id: u64) -> u64 {
-    mech::pid_from_view(id, caller_pid_init())
 }
 
 /// Maps a system ID into user namespace `ns` (through every namespace above it).
@@ -659,7 +638,11 @@ fn split(rest: &str) -> Option<(u64, &str)> {
     let (who, file) = rest.split_once('/')?;
     let pid = match who {
         "self" | "thread-self" => super::proc::current_ids().1,
-        n => super::ns::pid_from_caller(n.parse().ok()?),
+        // (wave17 G17-A: inward: one outside the caller's view is no process: ESRCH)
+        n => {
+            let view = crate::lx::procview::ProcView::current();
+            view.inward(&*super::proc::PROCS.lock(), n.parse().ok()?).unwrap_or(crate::lx::procview::NO_PID)
+        }
     };
     Some((pid, file))
 }
@@ -1048,6 +1031,11 @@ pub fn sys_setns(fd: u64, nstype: u64) -> i64 {
         }
     }
     mech::ns_set(me, &plan);
+    // wave17 G17-A: the cached process views (the identity cache) are stale after a PID
+    // namespace change (bumped after the change: a refill sees it)
+    if kinds & CLONE_NEWPID != 0 {
+        super::ident_changed();
+    }
     // wave7 G7-3: the namespace left may be empty now
     if kinds & CLONE_NEWNS != 0 && theirs.mnt != mine.mnt {
         mntns_left(mine.mnt);

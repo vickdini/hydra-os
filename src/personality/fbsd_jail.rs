@@ -14,8 +14,9 @@
 //! - **its own root**: `jail_attach` runs `chroot(path)` and `chdir("/")` as the caller (the
 //!   path as the caller's root sees it);
 //! - **its own process view**: a jailed process sees only the processes of its jail and the
-//!   jails below it ([`sees`], used by `lx::info`/`lx::procx` and the signal check), so `ps`
-//!   inside shows only the jail; process ids are not renumbered (as on FreeBSD);
+//!   jails below it (the process view, `lx::procview`, wave 17: every lookup of a process by
+//!   ID and every listing asks it), so `ps` inside shows only the jail; process ids are not
+//!   renumbered (as on FreeBSD);
 //! - **its own host and domain names** (a UTS namespace) and **SysV IPC** (an IPC namespace);
 //! - with `vnet`, **its own network stack** (a network namespace: net-server's stack instance);
 //! - **limits on its root**: the capability bound of [`super::fbsd_jail_rules::jailed_bound`]
@@ -39,7 +40,7 @@ const EFAULT: i64 = -14;
 const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
 
-/// Set once a jail exists: until then [`sees`] costs one relaxed load.
+/// Set once a process joined a jail.
 pub static USED: AtomicBool = AtomicBool::new(false);
 
 /// Directory descriptors in flight over `SCM_RIGHTS` (lx-ipc's kept tokens) and the jail of
@@ -184,57 +185,13 @@ pub fn holds_net(ns: u64) -> bool {
     USED.load(Ordering::Relaxed) && ns != 0 && with_table(|t| t.jails.values().any(|j| j.net == ns))
 }
 
-/// Whether a process of jail `caller_jail` sees a process of jail `target_jail`.
-pub fn jail_sees(caller_jail: u32, target_jail: u32) -> bool {
-    caller_jail == 0 || with_table(|t| t.within(target_jail, caller_jail))
-}
-
-/// Whether the calling process sees thread or process `id` (review: every target lookup:
-/// ptrace, process_vm_*, priorities, scheduling, limits, kqueue's `EVFILT_PROC`).
-pub fn sees_id(id: u64) -> bool {
-    if !USED.load(Ordering::Relaxed) {
-        return true;
+/// The jail jail `j` was made in (0: the host, or no such jail): the process view's jail
+/// rule walks it (`lx::procview::jail_within`; a leaf lock, taken under the process table).
+pub fn parent_of(j: u32) -> u32 {
+    if j == 0 {
+        return 0;
     }
-    let (_, me) = crate::compat::linux::proc::current_ids();
-    let pid = crate::compat::linux::proc::tgid_of(id).unwrap_or(id);
-    sees(me, pid)
-}
-
-/// [`sees`] with the process table already in hand (`procs`): for callers that hold it or
-/// must not wait for it.
-pub fn sees_in(procs: &alloc::collections::BTreeMap<u64, alloc::boxed::Box<crate::compat::linux::proc::Process>>, caller: u64, pid: u64) -> bool {
-    if !USED.load(Ordering::Relaxed) || caller == pid {
-        return true;
-    }
-    let cj = procs.get(&caller).map_or(0, |p| p.ns.jail);
-    let tj = procs.get(&pid).map_or(0, |p| p.ns.jail);
-    cj == 0 || jail_sees(cj, tj)
-}
-
-/// Whether process `caller` (a process id) sees process `pid` (the jail rule of `ps`,
-/// `/proc`, `kill`). One relaxed load while no jail exists.
-pub fn sees(caller: u64, pid: u64) -> bool {
-    if !USED.load(Ordering::Relaxed) || caller == pid {
-        return true;
-    }
-    let (cj, tj) = {
-        let procs = crate::compat::linux::proc::PROCS.lock();
-        (procs.get(&caller).map_or(0, |p| p.ns.jail), procs.get(&pid).map_or(0, |p| p.ns.jail))
-    };
-    jail_sees(cj, tj)
-}
-
-/// The jails whose processes process `caller` sees (`None`: every process; it is not
-/// jailed), for listings made with the process table locked.
-pub fn view_of(caller: u64) -> Option<Vec<u32>> {
-    if !USED.load(Ordering::Relaxed) {
-        return None;
-    }
-    let me = jail_of(caller);
-    if me == 0 {
-        return None;
-    }
-    Some(with_table(|t| t.jails.keys().copied().filter(|&k| t.within(k, me)).collect()))
+    with_table(|t| t.jails.get(&j).map_or(0, |x| x.parent))
 }
 
 /// The caller may manage jails: root with `CAP_SYS_ADMIN` outside a user namespace, or
@@ -473,6 +430,9 @@ fn attach(f: &mut SyscallFrame, jid: i64) -> i64 {
     }
     let _ = crate::compat::linux::vfs::copy_out(s, b"/\0");
     let _ = super::linux_call(80, [s, 0, 0, 0, 0, 0]);
+    // wave17 G17-A: views can differ by jail from now on (before the change: a caller that
+    // reads the flag afterwards finds the process jailed)
+    crate::lx::procview_kernel::note_jail();
     if let Some(proc_) = crate::compat::linux::proc::PROCS.lock().get_mut(&pid) {
         proc_.ns.jail = j.jid;
         proc_.ns.uts = j.uts;
@@ -487,6 +447,7 @@ fn attach(f: &mut SyscallFrame, jid: i64) -> i64 {
         crate::task::SCHEDULER.lock().with_task_mut(crate::task::TaskId(tid), |t| t.caps.limit_bound(bound));
     }
     crate::task::with_current_task_mut(|t| t.caps.limit_bound(bound));
+    // (the cached process views, the identity cache, are stale: bumped after the change)
     crate::compat::linux::ident_changed();
     USED.store(true, Ordering::Relaxed);
     0

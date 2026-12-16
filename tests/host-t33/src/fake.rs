@@ -877,6 +877,10 @@ pub mod linux_stubs {
         pub fn tgid_of(tid: u64) -> Option<u64> {
             TGIDS.with_borrow(|m| m.get(&tid).copied())
         }
+        /// wave17 G17-A: [`tgid_of`] with the table held.
+        pub fn tgid_in<T>(_procs: &T, tid: u64) -> Option<u64> {
+            tgid_of(tid)
+        }
         pub fn set_action(sig: u32, new: Option<SigAction>) -> Result<SigAction, i64> {
             if sig == 0 || sig > 64 {
                 return Err(-22);

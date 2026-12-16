@@ -139,7 +139,10 @@ fn get_robust_list(pid: i32, head_ptr: u64, len_ptr: u64) -> i64 {
     } else if pid < 0 {
         return ESRCH;
     } else {
-        let id = crate::task::TaskId(super::ns::pid_from_caller(pid as u64));
+        // wave17 G17-A: inward (one outside the caller's view: ESRCH)
+        let view = crate::lx::procview::ProcView::current();
+        let Some(sys) = view.inward(&*super::proc::PROCS.lock(), pid as u64) else { return ESRCH };
+        let id = crate::task::TaskId(sys);
         let found = crate::task::SCHEDULER.lock().with_task_mut(id, |t| {
             let same_ids = [t.uid, t.euid, t.suid] == [my_uid; 3] && [t.gid, t.egid, t.sgid] == [my_gid; 3];
             (t.robust_list, t.tgid == my_tgid || id == my_id || ptrace_cap || same_ids)
@@ -303,18 +306,10 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
         NR_GETPGRP => super::proc::getpgid(0),
         // pid_t arguments are 32-bit: sign-extend from the low half of the register
         // PID namespace: 1 is the namespace's init
-        NR_KILL => {
-            let pid = a[0] as i32 as i64;
-            // wave16 GS: a process group (-pgid) as the caller's PID namespace names it too
-            let pid = match pid {
-                p if p > 0 => super::ns::pid_from_caller(p as u64) as i64,
-                p if p < -1 => -(super::ns::pid_from_caller((-p) as u64) as i64),
-                p => p,
-            };
-            super::proc::sys_kill(pid, a[1])
-        }
-        NR_TKILL => super::proc::sys_tkill(super::ns::pid_from_caller(a[0] as u32 as u64), a[1]),
-        NR_TGKILL => super::proc::sys_tgkill(super::ns::pid_from_caller(a[0] as u32 as u64), super::ns::pid_from_caller(a[1] as u32 as u64), a[2]),
+        // (wave17 G17-A: the IDs as the caller names them: the calls ask the process view)
+        NR_KILL => super::proc::sys_kill(a[0] as i32 as i64, a[1]),
+        NR_TKILL => super::proc::sys_tkill(a[0] as u32 as u64, a[1]),
+        NR_TGKILL => super::proc::sys_tgkill(a[0] as u32 as u64, a[1] as u32 as u64, a[2]),
         NR_SCHED_GETAFFINITY => {
             // Every CPU online, in a mask sized as the kernel's cpumask (8 bytes)
             if (a[1] as usize) < 8 {

@@ -435,8 +435,10 @@ pub fn sys_perf_event_open(attr: u64, pid: u64, cpu: u64, group_fd: u64, flags: 
         }
         0 => Some(super::proc::current_ids().1),
         p if p > 0 => {
-            let sys = super::ns::pid_from_caller(p as u64);
-            let Some(tgid) = super::proc::tgid_of(sys) else { return ESRCH };
+            // wave17 G17-A: inward (one outside the caller's view: ESRCH)
+            let view = crate::lx::procview::ProcView::current();
+            let procs = super::proc::PROCS.lock();
+            let Some(tgid) = view.inward(&*procs, p as u64).and_then(|sys| super::proc::tgid_in(&procs, sys)) else { return ESRCH };
             Some(tgid)
         }
         _ => return ESRCH,

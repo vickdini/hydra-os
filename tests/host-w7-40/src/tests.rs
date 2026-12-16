@@ -10,23 +10,6 @@ use crate::pseudo::text;
 // ---------------------------------------------------------------- info.rs
 
 #[test]
-fn resolve_pid_names_the_caller_and_the_namespace_init() {
-    assert_eq!(resolve_pid(0, 42, None), 42);
-    assert_eq!(resolve_pid(7, 42, None), 7);
-    assert_eq!(resolve_pid(1, 42, None), 1);
-    assert_eq!(resolve_pid(1, 42, Some(300)), 300);
-    assert_eq!(resolve_pid(0, 42, Some(300)), 42);
-    assert_eq!(resolve_pid(5, 42, Some(300)), 5);
-}
-
-#[test]
-fn to_caller_renumbers_only_the_init() {
-    assert_eq!(to_caller(300, Some(300)), 1);
-    assert_eq!(to_caller(301, Some(300)), 301);
-    assert_eq!(to_caller(300, None), 300);
-}
-
-#[test]
 fn may_see_follows_the_ptrace_read_rule() {
     let all = |x: u32| (x, x, x);
     // itself, always (even a service)
@@ -481,19 +464,8 @@ fn wave11_texts() {
 
 #[test]
 fn info_wave11_views() {
-    use crate::lx::info::{in_view, u32_list};
-    // the first namespace sees everyone, by any number
-    assert!(in_view(300, &[], None, 300));
-    // a namespace whose init is 300: the init (as 1, or as itself: 0) and those below it
-    assert!(in_view(300, &[], Some(300), 1));
-    assert!(in_view(300, &[], Some(300), 0));
-    // (wave16 GS: a name is translated before, by resolve_pid: what reaches in_view is the task)
-    assert!(in_view(300, &[], Some(300), 300));
-    assert!(in_view(301, &[300], Some(300), 301));
-    assert!(!in_view(200, &[], Some(300), 200));
-    assert!(!in_view(400, &[350], Some(300), 400));
-    // an init that is 1 itself
-    assert!(in_view(1, &[], Some(1), 1));
+    // (wave17 G17-A: who is in view is the process view's, tested in tests/host-w17-a)
+    use crate::lx::info::u32_list;
     assert_eq!(u32_list(&[1, 0x1_0000_0001, 7]), [1, 0, 0, 0, 255, 255, 255, 255, 7, 0, 0, 0]);
 }
 

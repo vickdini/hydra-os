@@ -89,6 +89,10 @@ pub mod lx;
 /// (`#[cfg(not(target_os = "uefi"))]` branches): the yield and direct-switch vectors and the
 /// user-copy routines.
 pub mod host {
+    /// *stub* wave17 G17-A: the process view's kernel adapter (`crate::lx::procview_kernel`
+    /// on the host): every caller has the host view.
+    #[path = "../../../host-w17-a/src/host_adapter.rs"]
+    pub mod procview_kernel;
     // wave10 G8-2 begin
     /// *stub* `crate::lx::shm` (System V shared memory's attachments, `src/lx/shm.rs`; its
     /// table is tested in host-w10-82): the `SYS_LX_OBJ` op answers ENOSYS.

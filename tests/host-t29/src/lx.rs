@@ -100,6 +100,16 @@ pub mod fileh {
 // wave9 G7a: the kernel's process-identity primitives, compiled for real
 #[path = "../../../src/lx/proc.rs"]
 pub mod proc;
+/// wave17 G17-A: the process view: its core and its kernel adapter, both real (the
+/// process table here is the real one).
+#[path = "../../../src/lx/procview.rs"]
+pub mod procview;
+#[path = "../../../src/lx/procview_kernel.rs"]
+pub mod procview_kernel;
+/// *stub* No per-CPU identity cache on the host: the view is computed from the table.
+pub(crate) fn cached_view() -> Option<procview::ProcView> {
+    None
+}
 // wave10 G8-1: the tracing calls' rule and the kernel's half of their decisions (real)
 #[path = "../../../src/lx/ptrace_rules.rs"]
 pub mod ptrace_rules;

@@ -14,11 +14,12 @@
 //! | `LX_INFO_PIDS (buf, n)` | the process IDs |
 //! | `LX_INFO_EFIVAR (name, name_len \| len << 32, buf)` | a UEFI variable (attributes, then data) |
 //!
-//! Process IDs are named as the request's caller sees them (its PID namespace: only the
-//! init of a namespace is renumbered, to 1, as in `compat::linux::ns`); 0 is the caller.
+//! Process IDs are the request's caller's view IDs (wave17 G17-A: its process view,
+//! `lx::procview`: inward for the IDs it names, a process outside its view is `ESRCH`;
+//! outward for the IDs shown, 0 outside its view); 0 is the caller.
 //!
-//! The decisions and encodings above the kernel's data (PID translation, the `ptrace` read
-//! rule, the map records, `comm`, the `cmdline` rule) are plain functions, host-tested in
+//! The decisions and encodings above the kernel's data (the `ptrace` read rule, the map
+//! records, `comm`, the `cmdline` rule) are plain functions, host-tested in
 //! `tests/host-w7-40`; the gathering from the kernel's tables is in [`glue`] (kernel only).
 
 use alloc::vec::Vec;
@@ -33,61 +34,7 @@ const EINVAL: i64 = -22;
 /// `CAP_SYS_PTRACE`.
 pub const CAP_SYS_PTRACE: u64 = 1 << 19;
 
-/// A process ID as caller names it (`who`; 0: the caller `caller_tgid`), as a system-wide
-/// ID. `init`: the init of the caller's PID namespace (`None`: the first namespace).
-pub fn resolve_pid(who: u64, caller_tgid: u64, init: Option<u64>) -> u64 {
-    match (who, init) {
-        (0, _) => caller_tgid,
-        (w, None) => w,
-        (w, i) => view_from(w, i),
-    }
-}
-
-/// A system-wide ID as a caller whose PID namespace's init is `init` sees it.
-pub fn to_caller(id: u64, init: Option<u64>) -> u64 {
-    match init {
-        None => id,
-        i => view_to(id, i),
-    }
-}
-
-// wave16 GS begin: every task in a PID namespace has its own number there (the kernel's
-// table, `lx::proc::pidview`); the host build keeps the init-only numbering
-#[cfg(target_os = "uefi")]
-use crate::lx::proc::{pid_from_view as view_from, pid_to_view as view_to};
-#[cfg(not(target_os = "uefi"))]
-fn view_from(id: u64, init: Option<u64>) -> u64 {
-    match init {
-        Some(i) if id == 1 => i,
-        _ => id,
-    }
-}
-#[cfg(not(target_os = "uefi"))]
-fn view_to(id: u64, init: Option<u64>) -> u64 {
-    match init {
-        Some(i) if i == id => 1,
-        _ => id,
-    }
-}
-// wave16 GS end
-
-// wave11 GP begin: callers in a PID namespace of their own
-/// Whether process `pid` (in the PID namespaces whose inits are `inits`) is there for a
-/// caller whose PID namespace's init is `init` and who named it `who` (0: itself): in the
-/// first namespace every process is; in another one only its init and the processes below
-/// it (wave16 GS: `who` was translated already, by [`resolve_pid`]).
-pub fn in_view(pid: u64, inits: &[u64], init: Option<u64>, who: u64) -> bool {
-    match init {
-        None => true,
-        // (wave16 GS: `who` is always the caller's own number now, translated by
-        // `resolve_pid`: a system-wide id never names a task here)
-        Some(i) => {
-            let _ = who;
-            pid == i || inits.contains(&i)
-        }
-    }
-}
-
+// wave11 GP begin
 /// A list of IDs as `u32`s (little-endian), the `LX_PX_FDS`/`TASKS`/`PIDS` answers.
 pub fn u32_list(ids: &[u64]) -> Vec<u8> {
     let mut v = Vec::with_capacity(ids.len() * 4);
@@ -165,9 +112,8 @@ pub fn may_read(same: bool, target_service: bool, caller: (u32, u32), caller_cap
 /// in the first; `in_userns`: it is in a user namespace of its own) about a target (a
 /// service's process or not): never about a service (`ESRCH`: services are not Linux
 /// processes). wave11 GP: callers in a PID or user namespace of their own are answered too
-/// (lx-proc serves their `/proc`): the IDs are translated ([`to_caller`], the user
-/// namespace's map) and processes outside the caller's PID namespace are not there
-/// ([`in_view`]).
+/// (lx-proc serves their `/proc`): the IDs go through the caller's process view and the
+/// user namespace's map, and processes outside its view are not there.
 pub fn may_query(_init: Option<u64>, _in_userns: bool, target_service: bool) -> Result<(), i64> {
     if target_service {
         return Err(ESRCH);
@@ -297,6 +243,7 @@ pub mod glue {
 
     use super::*;
     use crate::compat::linux as lx;
+    use crate::lx::procview::ProcView;
     use crate::ipc::protocol::{
         LxSysInfo, LxTaskInfo, LX_INFO_ARGS, LX_INFO_CPUS, LX_INFO_EFIVAR, LX_INFO_MAPS, LX_INFO_NS, LX_INFO_PIDS, LX_INFO_SYS, LX_INFO_SYS_CPU, LX_INFO_SYS_MEM, LX_INFO_TASK,
         LX_INFO_TASK_NOMEM, LXS_LINUX, LXS_PROC,
@@ -335,21 +282,24 @@ pub mod glue {
     }
 
     // wave16 GS begin
-    /// `LX_INFO_PIDVIEW`: system-wide id `pid` as request `id`'s caller sees it (0: outside
-    /// its PID namespace), for the services that report other processes' ids.
+    /// `LX_INFO_PIDVIEW`: system-wide ID `pid` as request `id`'s caller sees it, for the
+    /// services that report other processes' IDs (they keep system-wide IDs and ask at
+    /// reply time: the answer depends on the reader). wave17 G17-A: the process view's
+    /// outward rule: its view ID, 0 outside its view (its PID namespace or its jail).
     pub fn pid_view(h: crate::ipc::protocol::SvcId, id: u64, pid: u64) -> i64 {
         use crate::ipc::protocol::{LXS_IPC, LXS_NET};
         if ![LXS_LINUX, LXS_PROC, LXS_IPC, LXS_NET].iter().any(|&s| h == crate::lx::svc::host_of(s)) {
             return EPERM;
         }
-        if id & crate::ipc::protocol::LX_PIDVIEW_OF_PROCESS != 0 {
-            let tgid = id & !crate::ipc::protocol::LX_PIDVIEW_OF_PROCESS;
-            return view_to(pid, crate::lx::proc::pid_ns_init(tgid)) as i64;
-        }
-        match caller(id) {
-            Ok(c) => view_to(pid, c.init) as i64,
-            Err(e) => e,
-        }
+        let view = if id & crate::ipc::protocol::LX_PIDVIEW_OF_PROCESS != 0 {
+            crate::lx::procview_kernel::view_of_process(id & !crate::ipc::protocol::LX_PIDVIEW_OF_PROCESS)
+        } else {
+            match caller(id) {
+                Ok(c) => c.view,
+                Err(e) => return e,
+            }
+        };
+        view.outward(&*lx::proc::PROCS.lock(), pid) as i64
     }
     // wave16 GS end
 
@@ -400,18 +350,17 @@ pub mod glue {
         // wave10 G7b-2: a `/proc` snapshot being made again answers with the rights of the
         // process that opened it (as Linux checks at open), not the reader's
         if let Some(o) = crate::lx::procsnap::glue::opener_of(client) {
-            may_query(o.init, o.in_userns, false)?;
-            return Ok(Caller { tgid: o.tgid, euid: o.euid, egid: o.egid, caps: o.caps, init: o.init, in_userns: o.in_userns });
+            may_query(o.view.init(), o.in_userns, false)?;
+            return Ok(Caller { tgid: o.tgid, euid: o.euid, egid: o.egid, caps: o.caps, view: o.view, in_userns: o.in_userns });
         }
         let (tgid, euid, egid, caps, in_userns) = crate::task::SCHEDULER
             .lock()
             .with_task_mut(TaskId(client), |t| (t.tgid, t.euid, t.egid, if t.caps.in_userns { 0 } else { t.caps.effective }, t.caps.in_userns))
             .ok_or(ESRCH)?;
-        // wave9 G7a: the PID view through the process-identity primitive
-        let init = crate::lx::proc::pid_ns_init(tgid);
-        // (only callers of the first namespaces: their IDs need no translation)
-        may_query(init, in_userns, false)?;
-        Ok(Caller { tgid, euid, egid, caps, init, in_userns })
+        // wave17 G17-A: the caller's process view
+        let view = crate::lx::procview_kernel::view_of_process(tgid);
+        may_query(view.init(), in_userns, false)?;
+        Ok(Caller { tgid, euid, egid, caps, view, in_userns })
     }
 
     // wave10 G8-1 begin
@@ -433,7 +382,8 @@ pub mod glue {
         pub(crate) euid: u32,
         pub(crate) egid: u32,
         pub(crate) caps: u64,
-        pub(crate) init: Option<u64>,
+        /// wave17 G17-A: its process view (its PID namespace and jail).
+        pub(crate) view: ProcView,
         /// wave11 GP: in a user namespace of its own (IDs shown through its map).
         pub(crate) in_userns: bool,
     }
@@ -443,31 +393,34 @@ pub mod glue {
         crate::task::SCHEDULER.lock().with_process(pid, |t| t.service.is_some())
     }
 
+    /// wave17 G17-A: process `who` as caller `c` names it (inward; 0: the caller itself) as
+    /// a system-wide ID; one outside its view is not there (`ESRCH`).
+    pub(crate) fn target(c: &Caller, who: u64) -> Result<u64, i64> {
+        if who == 0 {
+            return Ok(c.tgid);
+        }
+        c.view.inward(&*lx::proc::PROCS.lock(), who).ok_or(ESRCH)
+    }
+
     /// `LX_INFO_TASK`.
     fn task(id: u64, who: u64, ptr: u64) -> i64 {
         let c = match caller(id) {
             Ok(c) => c,
             Err(e) => return e,
         };
-        let (ctgid, init) = (c.tgid, c.init);
+        let ctgid = c.tgid;
         let (p, t) = split_who(who & !LX_INFO_TASK_NOMEM);
-        let pid = resolve_pid(p, ctgid, init);
-        let tid = if t == 0 { pid } else { resolve_pid(t, ctgid, init) };
-        if let Err(e) = may_query(init, false, is_service(pid).unwrap_or(false)) {
+        // wave11 GP, wave17 G17-A: a process outside the caller's view is not there
+        let (pid, tid) = match (target(&c, p), if t == 0 { Ok(0) } else { target(&c, t) }) {
+            (Ok(pid), Ok(0)) => (pid, pid),
+            (Ok(pid), Ok(tid)) => (pid, tid),
+            (Err(e), _) | (_, Err(e)) => return e,
+        };
+        if let Err(e) = may_query(c.view.init(), false, is_service(pid).unwrap_or(false)) {
             return e;
         }
-        // wave11 GP: a process outside the caller's PID namespace is not there
-        if !visible(pid, init, p) || !crate::personality::fbsd_jail::sees(ctgid, pid) {
-            return ESRCH;
-        }
-        match fill_task(pid, tid, init, who & LX_INFO_TASK_NOMEM == 0).map(|i| if t != 0 { thread_view(i, tid) } else { i }) {
+        match fill_task(pid, tid, c.view, who & LX_INFO_TASK_NOMEM == 0).map(|i| if t != 0 { thread_view(i, tid) } else { i }) {
             Some(mut info) => {
-                // wave11 GP: the tree and the ids as the caller's namespaces show them
-                if init.is_some() {
-                    for v in [&mut info.ppid, &mut info.pgid, &mut info.sid] {
-                        *v = to_caller(*v, init);
-                    }
-                }
                 if c.in_userns {
                     for (k, v) in info.ids.iter_mut().enumerate() {
                         *v = lx::ns::id_seen_by(ctgid, *v, k >= 3);
@@ -479,17 +432,6 @@ pub mod glue {
         }
     }
 
-    // wave11 GP begin
-    /// Whether process `pid`, named `who` by a caller whose PID namespace's init is `init`,
-    /// is there for it ([`in_view`]).
-    pub(crate) fn visible(pid: u64, init: Option<u64>, who: u64) -> bool {
-        if init.is_none() {
-            return true;
-        }
-        let inits = lx::proc::PROCS.lock().get(&pid).map(|p| p.ns.pid_inits.clone()).unwrap_or_default();
-        in_view(pid, &inits, init, who)
-    }
-    // wave11 GP end
 
     // wave11 GD begin
     /// `/proc/<pid>/task/<tid>/stat`: the thread's own state and CPU time, not its
@@ -507,9 +449,9 @@ pub mod glue {
     }
     // wave11 GD end
 
-    /// The facts of process `pid`, thread `tid`, for a caller whose namespace's init is
-    /// `init` (the kernel's `/proc/<pid>/{stat,status,statm}` sources).
-    fn fill_task(pid: u64, tid: u64, init: Option<u64>, mem: bool) -> Option<LxTaskInfo> {
+    /// The facts of process `pid`, thread `tid`, for a caller with process view `view` (the
+    /// kernel's `/proc/<pid>/{stat,status,statm}` sources): the IDs outward.
+    fn fill_task(pid: u64, tid: u64, view: ProcView, mem: bool) -> Option<LxTaskInfo> {
         if tid != pid && !lx::proc::thread_ids_of(pid).contains(&tid) {
             return None;
         }
@@ -518,15 +460,21 @@ pub mod glue {
             .with_process(pid, |t| (alloc::string::String::from(t.exe_path()), [t.uid, t.euid, t.suid, t.gid, t.egid, t.sgid], t.mm.clone()))?;
         // (wave10 G7b-1: the thread's PR_SET_NAME name when it has one)
         let comm = crate::lx::proc::comm_of(tid).unwrap_or_else(|| comm_of(&exe));
-        let mut i = LxTaskInfo { pid: to_caller(pid, init), tid: to_caller(tid, init), ids, comm, ..Default::default() };
+        let mut i = LxTaskInfo { ids, comm, ..Default::default() };
         i.jail = crate::personality::fbsd_jail::jail_of(pid); // wave13 GFX
         i.net_ns = crate::compat::linux::proc::PROCS.lock().get(&pid).map_or(0, |p| p.ns.net as u32);
         // wave9 G7a: the tree through the process-identity primitive
         let crate::lx::proc::Tree { ppid, pgid, sid, threads, start, zombie, pid_inits: inits } =
             crate::lx::proc::task_tree(pid).unwrap_or(crate::lx::proc::Tree { ppid: 0, pgid: pid, sid: pid, threads: 1, start: 0, zombie: false, pid_inits: Vec::new() });
-        i.ppid = ppid;
-        i.pgid = pgid;
-        i.sid = sid;
+        // wave11 GP, wave17 G17-A: the IDs as the caller's view shows them (outward), with
+        // its numbers from the caller's PID namespace down (wave16 GS)
+        let tracer = lx::ptrace::tracer_of(pid);
+        let (tg, td) = {
+            let procs = lx::proc::PROCS.lock();
+            let out = |id: u64| view.outward(&*procs, id);
+            (i.pid, i.tid, i.ppid, i.pgid, i.sid, i.tracer) = (out(pid), out(tid), out(ppid), out(pgid), out(sid), out(tracer));
+            (view.chain(&*procs, pid), view.chain(&*procs, tid))
+        };
         i.threads = threads;
         i.start = start;
         i.state = if zombie {
@@ -546,16 +494,10 @@ pub mod glue {
         let (nnp, mode) = lx::seccomp::status_of(pid);
         i.nnp = nnp as u32;
         i.seccomp = mode as u32;
-        i.tracer = match lx::ptrace::tracer_of(pid) {
-            0 => 0,
-            t => to_caller(t, init),
-        };
         i.ns_depth = inits.len().min(LX_INFO_NS) as u64;
         for (k, v) in inits.iter().take(LX_INFO_NS).enumerate() {
             i.ns_inits[k] = *v;
         }
-        // wave16 GS: its numbers from the caller's PID namespace down
-        let (tg, td) = (crate::lx::proc::pid_view_chain(pid, &inits, init), crate::lx::proc::pid_view_chain(tid, &inits, init));
         i.ns_ids_n = tg.len().min(LX_INFO_NS + 1) as u64;
         for k in 0..i.ns_ids_n as usize {
             i.ns_tgids[k] = tg[k];
@@ -615,14 +557,16 @@ pub mod glue {
 
     /// `LX_INFO_ARGS`.
     fn args(id: u64, who: u64, buf: u64, len: u64) -> i64 {
-        let Caller { tgid: ctgid, init, .. } = match caller(id) {
+        let c = match caller(id) {
             Ok(c) => c,
             Err(e) => return e,
         };
-        let pid = resolve_pid(who, ctgid, init);
-        if !visible(pid, init, who) || !crate::personality::fbsd_jail::sees(ctgid, pid) {
-            return ESRCH; // wave11 GP
-        }
+        let init = c.view.init();
+        // wave11 GP, wave17 G17-A: one outside the caller's view is not there
+        let pid = match target(&c, who) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         let Some((fallback, service)) = crate::task::SCHEDULER.lock().with_process(pid, |t| (t.cmdline.clone(), t.service.is_some())) else { return ESRCH };
         if let Err(e) = may_query(init, false, service) {
             return e;
@@ -635,14 +579,17 @@ pub mod glue {
     /// `LX_INFO_ARGS` with `LX_INFO_ARGS_ENV`: the environment (`/proc/<pid>/environ`), under
     /// the `ptrace` read rule as the maps (Linux: `PTRACE_MODE_READ_FSCREDS`).
     fn environ(id: u64, who: u64, buf: u64, len: u64) -> i64 {
-        let Caller { tgid: ctgid, euid, egid, caps, init, .. } = match caller(id) {
+        let c = match caller(id) {
             Ok(c) => c,
             Err(e) => return e,
         };
-        let pid = resolve_pid(who, ctgid, init);
-        if !visible(pid, init, who) || !crate::personality::fbsd_jail::sees(ctgid, pid) {
-            return ESRCH; // wave11 GP
-        }
+        let Caller { tgid: ctgid, euid, egid, caps, .. } = c;
+        let init = c.view.init();
+        // wave11 GP, wave17 G17-A: one outside the caller's view is not there
+        let pid = match target(&c, who) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         // (wave10 G8-1: + the target's permitted capabilities)
         let Some((uids, gids, service, perm)) =
             crate::task::SCHEDULER.lock().with_process(pid, |t| ((t.uid, t.euid, t.suid), (t.gid, t.egid, t.sgid), t.service.is_some(), t.caps.permitted))
@@ -662,15 +609,18 @@ pub mod glue {
 
     /// `LX_INFO_MAPS`.
     fn maps(id: u64, who: u64, buf: u64, len: u64) -> i64 {
-        let Caller { tgid: ctgid, euid, egid, caps, init, .. } = match caller(id) {
+        let c = match caller(id) {
             Ok(c) => c,
             Err(e) => return e,
         };
+        let Caller { tgid: ctgid, euid, egid, caps, .. } = c;
+        let init = c.view.init();
         let Ok(cap) = check_len(len) else { return EINVAL };
-        let pid = resolve_pid(who, ctgid, init);
-        if !visible(pid, init, who) || !crate::personality::fbsd_jail::sees(ctgid, pid) {
-            return ESRCH; // wave11 GP
-        }
+        // wave11 GP, wave17 G17-A: one outside the caller's view is not there
+        let pid = match target(&c, who) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         // (wave10 G8-1: + the target's permitted capabilities)
         let Some((uids, gids, service, mm, perm)) = crate::task::SCHEDULER
             .lock()

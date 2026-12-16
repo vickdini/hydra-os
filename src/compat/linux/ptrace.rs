@@ -603,7 +603,7 @@ pub fn on_clone(frame: &mut SyscallFrame, child_tgid: u64, child: u64, flags: u6
     if report {
         let fpu = crate::arch::syscall::SYSCALL_FPU.load(Ordering::Acquire);
         let orig = frame.rax;
-        let child_ns = super::ns::pid_to_caller(child);
+        let child_ns = crate::lx::procview::ProcView::current().outward(&*super::proc::PROCS.lock(), child); // wave17 G17-A: outward
         event_stop(frame, fpu, orig, ev, child_ns);
         frame.rax = orig;
     }
@@ -631,7 +631,8 @@ pub fn on_vfork_done(frame: &mut SyscallFrame, child: u64) {
     }
     let fpu = crate::arch::syscall::SYSCALL_FPU.load(Ordering::Acquire);
     let orig = frame.rax;
-    event_stop(frame, fpu, orig, EV_VFORK_DONE, super::ns::pid_to_caller(child));
+    let child_ns = crate::lx::procview::ProcView::current().outward(&*super::proc::PROCS.lock(), child); // wave17 G17-A: outward
+    event_stop(frame, fpu, orig, EV_VFORK_DONE, child_ns);
     frame.rax = orig;
 }
 
@@ -949,7 +950,7 @@ impl super::chardev::CharDevice for ProcMem {
         0
     }
     fn path(&self) -> alloc::string::String {
-        alloc::format!("/proc/{}/mem", super::ns::pid_to_caller(self.pid))
+        alloc::format!("/proc/{}/mem", crate::lx::procview::ProcView::current().outward(&*super::proc::PROCS.lock(), self.pid)) // wave17 G17-A: outward
     }
     fn set_nonblock(&self, _on: bool) {}
     fn nonblock(&self) -> bool {
@@ -997,8 +998,13 @@ pub fn sys_ptrace(req: u64, pid: u64, addr: u64, data: u64) -> i64 {
             if req == SEIZE && (addr != 0 || data & !O_ALL != 0) {
                 return if addr != 0 { EIO } else { EINVAL };
             }
-            let tid = super::ns::pid_from_caller(pid as i32 as i64 as u64);
-            let Some(tgid) = super::proc::tgid_of(tid) else { return ESRCH };
+            // wave17 G17-A: inward (one outside the caller's view: ESRCH)
+            let view = crate::lx::procview::ProcView::current();
+            let found = {
+                let procs = super::proc::PROCS.lock();
+                view.inward(&*procs, pid as i32 as i64 as u64).and_then(|t| super::proc::tgid_in(&procs, t).map(|g| (t, g)))
+            };
+            let Some((tid, tgid)) = found else { return ESRCH };
             // wave10 G8-1: one's own process, the ptrace access rule, seized options (lx-proc's
             // verdict, or the rule here: `lx::trace`)
             if let Err(e) = crate::lx::trace::check(101, &[req, pid, addr, data, 0, 0], 0) {
@@ -1020,7 +1026,9 @@ pub fn sys_ptrace(req: u64, pid: u64, addr: u64, data: u64) -> i64 {
         }
         _ => {}
     }
-    let tid = super::ns::pid_from_caller(pid as i32 as i64 as u64);
+    // wave17 G17-A: inward (one outside the caller's view: ESRCH)
+    let view = crate::lx::procview::ProcView::current();
+    let Some(tid) = view.inward(&*super::proc::PROCS.lock(), pid as i32 as i64 as u64) else { return ESRCH };
     let mut tr = TRACEES.lock();
     let Some(t) = tr.get_mut(&tid).filter(|t| t.tracer == me && !t.exited) else { return ESRCH };
     match req {

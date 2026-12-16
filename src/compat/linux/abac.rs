@@ -738,7 +738,16 @@ pub fn prctl(a: [u64; 6]) -> i64 {
             if !is_admin() {
                 return EPERM;
             }
-            let pid = if a[2] == 0 { super::proc::current_ids().1 } else { super::ns::pid_from_caller(a[2]) };
+            // (wave17 G17-A: inward; one outside the caller's view: ESRCH)
+            let pid = if a[2] == 0 {
+                super::proc::current_ids().1
+            } else {
+                let view = crate::lx::procview::ProcView::current();
+                match view.inward(&*super::proc::PROCS.lock(), a[2]) {
+                    Some(p) => p,
+                    None => return ESRCH,
+                }
+            };
             let text = match read_user(a[3], a[4]) {
                 Ok(t) => t,
                 Err(e) => return e,
@@ -760,7 +769,15 @@ pub fn prctl(a: [u64; 6]) -> i64 {
         }
         cmd::GET_SUBJECT => {
             let me = super::proc::current_ids().1;
-            let pid = if a[2] == 0 { me } else { super::ns::pid_from_caller(a[2]) };
+            let pid = if a[2] == 0 {
+                me
+            } else {
+                let view = crate::lx::procview::ProcView::current();
+                match view.inward(&*super::proc::PROCS.lock(), a[2]) {
+                    Some(p) => p,
+                    None => return ESRCH,
+                }
+            };
             if pid != me && !is_admin() {
                 return EPERM;
             }

@@ -157,18 +157,6 @@ fn nothing_outside_the_subtree() {
 }
 
 #[test]
-fn who_sees_which_process() {
-    assert!(pid_visible(None, 5, &[]));
-    assert!(pid_visible(None, 5, &[40]));
-    // inside the PID namespace whose init is 40: itself and its members
-    assert!(pid_visible(Some(40), 40, &[]));
-    assert!(pid_visible(Some(40), 41, &[40]));
-    assert!(pid_visible(Some(40), 51, &[40, 50]));
-    assert!(!pid_visible(Some(40), 5, &[]));
-    assert!(!pid_visible(Some(50), 41, &[40]));
-}
-
-#[test]
 fn populated_groups() {
     let groups = ["", "/a/b", "/c"];
     assert!(populated("/a", groups.iter().copied()));

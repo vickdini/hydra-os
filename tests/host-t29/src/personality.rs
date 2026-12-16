@@ -5,16 +5,10 @@ pub mod abi;
 
 use crate::task::TaskPersonality;
 
-/// *stub* wave13 GFX: jails (no jail on the host: every process sees every other).
+/// *stub* wave13 GFX: jails (wave17 G17-A: every jail is a child of the host's).
 pub mod fbsd_jail {
-    pub fn sees(_caller: u64, _pid: u64) -> bool {
-        true
-    }
-    pub fn sees_id(_id: u64) -> bool {
-        true
-    }
-    pub fn sees_in<T>(_procs: &T, _caller: u64, _pid: u64) -> bool {
-        true
+    pub fn parent_of(_j: u32) -> u32 {
+        0
     }
     pub fn holds_net(_ns: u64) -> bool {
         false

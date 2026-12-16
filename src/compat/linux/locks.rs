@@ -355,8 +355,12 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64, ofd: bool) -> i64 {
                 out[8..16].copy_from_slice(&(l.start as i64).to_le_bytes());
                 let len = if l.end == u64::MAX { 0 } else { (l.end - l.start + 1) as i64 };
                 out[16..24].copy_from_slice(&len.to_le_bytes());
+                // (wave17 G17-A: the owner outward: 0 outside the caller's view)
                 let shown = match l.owner {
-                    Owner::Posix(p) => super::ns::pid_to_caller(p) as i32,
+                    Owner::Posix(p) => {
+                        let view = crate::lx::procview::ProcView::current();
+                        view.outward(&*super::proc::PROCS.lock(), p) as i32
+                    }
                     _ => -1,
                 };
                 out[24..28].copy_from_slice(&shown.to_le_bytes());
@@ -394,18 +398,21 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64, ofd: bool) -> i64 {
 
 /// `/proc/locks`.
 pub fn proc_locks() -> String {
-    proc_locks_view(super::ns::pid_to_caller)
+    proc_locks_view(crate::lx::procview::ProcView::current())
 }
 
-/// wave11 GP (review 11-P 5): [`proc_locks`] with process IDs as `view` shows them (lx-proc
-/// asks for its reader's PID namespace, not for its own).
-pub fn proc_locks_view(view: impl Fn(u64) -> u64) -> String {
+/// wave11 GP (review 11-P 5): [`proc_locks`] with process IDs as process view `view` shows
+/// them (outward; lx-proc asks for its reader's view, not for its own). The locks are
+/// copied first: the process table is never taken under the lock table.
+pub fn proc_locks_view(view: crate::lx::procview::ProcView) -> String {
+    let locks: Vec<Lock> = LOCKS.lock().clone();
+    let procs = super::proc::PROCS.lock();
     let mut s = String::new();
-    for (i, l) in LOCKS.lock().iter().enumerate() {
+    for (i, l) in locks.iter().enumerate() {
         let (class, pid) = match l.owner {
-            Owner::Posix(_) => ("POSIX ", view(l.pid) as i64),
+            Owner::Posix(_) => ("POSIX ", view.outward(&*procs, l.pid) as i64),
             Owner::Ofd(_) => ("OFDLCK", -1),
-            Owner::Flock(_) => ("FLOCK ", view(l.pid) as i64),
+            Owner::Flock(_) => ("FLOCK ", view.outward(&*procs, l.pid) as i64),
         };
         let end = if l.end == u64::MAX { String::from("EOF") } else { alloc::format!("{}", l.end) };
         s.push_str(&alloc::format!("{}: {} ADVISORY  {} {} 08:01:{} {} {}\n", i + 1, class, if l.write { "WRITE" } else { "READ " }, pid, l.ino, l.start, end));

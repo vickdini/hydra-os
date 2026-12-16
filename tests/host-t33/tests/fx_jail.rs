@@ -1,13 +1,13 @@
 //! wave13 GFX: the jail calls' kernel glue (`src/personality/fbsd_jail.rs`): the `iovec`s of
 //! `jail_set`/`jail_get` (names, values, errmsg, value lengths written back), root only,
 //! attach (chroot + chdir through the Linux calls, the process's jail and namespaces, the
-//! capability bound), the process view rule, remove (SIGKILL to the jail's processes),
+//! capability bound, the identity epoch), remove (SIGKILL to the jail's processes),
 //! `modfind`.
 
 use std::sync::Mutex;
 
 use hydra_hosttests_t33::arch::syscall::SyscallFrame;
-use hydra_hosttests_t33::compat::linux::LINUX_CALLS;
+use hydra_hosttests_t33::compat::linux::{IDENT_CHANGES, LINUX_CALLS};
 use hydra_hosttests_t33::fake::UTS_SET;
 use hydra_hosttests_t33::fake;
 use hydra_hosttests_t33::personality::fbsd_jail::{self as jail, *};
@@ -124,7 +124,11 @@ fn attach_moves_the_process() {
     let jid = call(L_JAIL_SET, [iov.ptr(), iov.n(), 1, 0, 0, 0]);
     assert!(jid > 0);
     LINUX_CALLS.with_borrow_mut(|v| v.clear());
+    let changes = IDENT_CHANGES.get();
     assert_eq!(call(L_JAIL_ATTACH, [jid as u64, 0, 0, 0, 0, 0]), 0);
+    // wave17 G17-A: joining a jail changes the caller's process view: the identity caches
+    // (which hold it) are refreshed
+    assert!(IDENT_CHANGES.get() > changes, "attach bumps the identity epoch");
     let calls: Vec<u64> = LINUX_CALLS.with_borrow(|v| v.iter().map(|c| c.0).collect());
     assert_eq!(calls, vec![161, 80], "chroot, then chdir");
     let p = fake::PROCS.lock();
@@ -135,12 +139,7 @@ fn attach_moves_the_process() {
     assert_eq!(fake::CAPS.get().unwrap() & (1 << 21), 0, "CAP_SYS_ADMIN dropped by the bound");
     assert_ne!(fake::CAPS.get().unwrap() & (1 << 12), 0, "a vnet jail keeps CAP_NET_ADMIN");
     assert_eq!(vnet_of(jid as u32), Some(fake::PROCS.lock().get(&1).unwrap().ns.net));
-    // the process view: a jailed caller sees its jail only
-    assert!(sees(1, 1));
-    assert!(!sees(1, 2), "pid 2 is on the host");
-    assert!(sees(2, 1), "the host sees the jail");
-    assert_eq!(view_of(1), Some(vec![jid as u32]));
-    assert_eq!(view_of(2), None);
+    // (the process view a jail gives: tests/host-w17-a)
     // attaching to an unknown jail
     fake::CAPS.set(Some(u64::MAX));
     assert_eq!(call(L_JAIL_ATTACH, [999, 0, 0, 0, 0, 0]), -22);

@@ -493,16 +493,8 @@ pub mod compat {
                     self.clone()
                 }
             }
-            /// No PID namespaces on the host.
-            pub fn pid_from_caller(id: u64) -> u64 {
-                id
-            }
             pub fn ipc_ns() -> u64 {
                 crate::fake::IPC_NS.get()
-            }
-            /// No PID namespaces on the host: ids are shown as they are.
-            pub fn pid_to_caller(id: u64) -> u64 {
-                id
             }
         }
 
@@ -730,9 +722,6 @@ pub mod personality {
         pub fn thread_gone(_pid: u64, _tid: u64) {}
     }
     pub mod fbsd_jail {
-        pub fn sees(_caller: u64, _pid: u64) -> bool {
-            true
-        }
         pub fn holds_net(_ns: u64) -> bool {
             false
         }
@@ -758,6 +747,11 @@ pub mod personality {
 /// *stub* The forwarding to the ring-3 Linux server (wave 3, `src/lx`): the process
 /// events it is told about go nowhere on the host.
 pub mod lx {
+    /// wave17 G17-A: the process view's core, and the host stand-in for its kernel adapter.
+    #[path = "../../../../src/lx/procview.rs"]
+    pub mod procview;
+    #[path = "../../../host-w17-a/src/host_adapter.rs"]
+    pub mod procview_kernel;
     // wave10 G8-2 begin: *stub* System V shared memory in lx-ipc (`src/lx/shm.rs`, its table
     // tested in host-w10-82): never active on the host (the in-kernel copy answers)
     pub mod shm {
@@ -784,22 +778,6 @@ pub mod lx {
     }
     pub mod proc {
         use crate::compat::linux::proc_real::PROCS;
-    // wave16 GS: *stub* PID namespace numbering (the first namespace only on the host)
-    pub static PID_VIEWS_ACTIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-    pub fn pid_to_view(id: u64, init: Option<u64>) -> u64 {
-        match init {
-            Some(i) if i == id => 1,
-            _ => id,
-        }
-    }
-    pub fn pid_view_own(id: u64) -> u64 {
-        id
-    }
-    pub fn pid_view_chain(id: u64, inits: &[u64], _caller: Option<u64>) -> alloc::vec::Vec<u64> {
-        let mut v = alloc::vec![id];
-        v.extend(inits.iter().map(|&i| if i == id { 1 } else { id }));
-        v
-    }
         use alloc::vec::Vec;
         #[path = "../../../../../src/lx/proc_rules.rs"]
         pub mod rules;

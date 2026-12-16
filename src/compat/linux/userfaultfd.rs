@@ -147,6 +147,8 @@ impl CharDevice for UffdDev {
             return EINVAL;
         }
         let u = &self.0;
+        // wave17 G17-A: the faulting threads outward for the reader
+        let view = crate::lx::procview::ProcView::current();
         let mut waits = WaitSet::new();
         waits.add(QueueRef::Shared(u.msgs_wq.clone()));
         loop {
@@ -166,7 +168,7 @@ impl CharDevice for UffdDev {
                         m[8..16].copy_from_slice(&(if write { UFFD_PAGEFAULT_FLAG_WRITE } else { 0 }).to_le_bytes());
                         m[16..24].copy_from_slice(&page.to_le_bytes());
                         if st.features & UFFD_FEATURE_THREAD_ID != 0 {
-                            m[24..28].copy_from_slice(&(super::ns::pid_to_caller(tid) as u32).to_le_bytes());
+                            m[24..28].copy_from_slice(&(view.outward(&*super::proc::PROCS.lock(), tid) as u32).to_le_bytes());
                         }
                         n += 32;
                     }

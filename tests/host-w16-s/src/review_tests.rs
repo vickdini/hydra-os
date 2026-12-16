@@ -1,7 +1,6 @@
 //! Review round 1 of w16-s: the fixes' rules.
 
 use crate::fdslots::{Slots, CHUNK};
-use crate::pidview::PidSpaces;
 use crate::protocol::*;
 
 const CAP_NET_BIND_SERVICE: u64 = 1 << 10;
@@ -39,28 +38,16 @@ fn own_pid_and_pid_ns_flag() {
     let mut c = LxCall::EMPTY;
     c.tgid = 700;
     // not filled: the system-wide id
-    assert_eq!((c.own_pid(), c.in_pid_ns()), (700, false));
+    assert_eq!((c.own_pid(), c.in_own_view()), (700, false));
     // first namespace: the same, no flag
     c.vtgid = 700;
-    assert_eq!((c.own_pid(), c.in_pid_ns()), (700, false));
+    assert_eq!((c.own_pid(), c.in_own_view()), (700, false));
     // in a namespace: its number there, flagged
-    c.vtgid = 2 | LX_VTGID_PIDNS;
-    assert_eq!((c.own_pid(), c.in_pid_ns()), (2, true));
+    c.vtgid = 2 | LX_VTGID_VIEW;
+    assert_eq!((c.own_pid(), c.in_own_view()), (2, true));
     // its init
-    c.vtgid = 1 | LX_VTGID_PIDNS;
-    assert_eq!((c.own_pid(), c.in_pid_ns()), (1, true));
-}
-
-#[test]
-fn own_in_ns_tells_namespace_members() {
-    let mut v = PidSpaces::new();
-    v.add(500, &[500]);
-    v.add(501, &[500]);
-    assert_eq!(v.own_in_ns(500), Some(1));
-    assert_eq!(v.own_in_ns(501), Some(2));
-    // a process of the first namespace
-    assert_eq!(v.own_in_ns(42), None);
-    assert_eq!(v.own(42), 42);
+    c.vtgid = 1 | LX_VTGID_VIEW;
+    assert_eq!((c.own_pid(), c.in_own_view()), (1, true));
 }
 
 // ---- finding 3: the descriptor table's chunked slots ----

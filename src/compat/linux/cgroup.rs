@@ -14,6 +14,8 @@
 
 use alloc::string::String;
 
+use crate::lx::procview::ProcView;
+
 pub use super::cgroup_rules::Kind;
 use super::cgroup_rules::{self as rules, Groups};
 
@@ -72,16 +74,6 @@ fn host_ns<T>(_p: &T) -> bool {
     true
 }
 
-/// The jail rule: whether process `me` sees process `pid`.
-#[cfg(target_os = "uefi")]
-fn jail_sees(procs: &alloc::collections::BTreeMap<u64, alloc::boxed::Box<super::proc::Process>>, me: u64, pid: u64) -> bool {
-    crate::personality::fbsd_jail::sees_in(procs, me, pid)
-}
-#[cfg(not(target_os = "uefi"))]
-fn jail_sees<T>(_procs: &T, _me: u64, _pid: u64) -> bool {
-    true
-}
-
 /// Whether the caller may open file `kind` of group `group` (`write`: for writing): `ENOENT`
 /// for a group that is gone, `EACCES` when the file is read-only or the caller is neither
 /// privileged nor its owner.
@@ -95,23 +87,17 @@ pub fn open_check(group: &str, kind: Kind, write: bool) -> Result<(), i64> {
     Ok(())
 }
 
-/// The process IDs in group `group` that the caller sees (its PID namespace and jail), as
-/// it numbers them, one per line.
+/// The process IDs in group `group` that the caller sees (its process view: PID namespace
+/// and jail), as it numbers them (outward), one per line.
 fn procs_text(group: &str) -> String {
-    let (_, me) = super::proc::current_ids();
-    let mut ids = alloc::vec::Vec::new();
-    {
-        let procs = super::proc::PROCS.lock();
-        let init = procs.get(&me).and_then(|p| p.ns.pid_inits.last().copied());
-        for p in procs.values().filter(|p| !p.zombie && p.cgroup.as_deref().unwrap_or("") == group) {
-            if rules::pid_visible(init, p.pid, &p.ns.pid_inits) && jail_sees(&procs, me, p.pid) {
-                ids.push(p.pid);
-            }
-        }
-    }
+    let view = ProcView::current();
     let mut text = String::new();
-    for pid in ids {
-        text.push_str(&alloc::format!("{}\n", super::ns::pid_to_caller(pid)));
+    let procs = super::proc::PROCS.lock();
+    for p in procs.values().filter(|p| !p.zombie && p.cgroup.as_deref().unwrap_or("") == group) {
+        match view.outward(&*procs, p.pid) {
+            0 => {}
+            id => text.push_str(&alloc::format!("{}\n", id)),
+        }
     }
     text
 }
@@ -136,8 +122,8 @@ pub fn text(group: &str, kind: Kind) -> String {
 pub fn write(group: &str, kind: Kind, buf: &[u8]) -> Result<usize, i64> {
     match kind {
         Kind::Procs => {
+            // (wave17 G17-A: the writer's view ID: `move_process` asks the view)
             let pid = rules::parse_pid(buf)?;
-            let pid = if pid == 0 { super::proc::current_ids().1 } else { super::ns::pid_from_caller(pid) };
             move_process(pid, group)?;
             Ok(buf.len())
         }
@@ -147,20 +133,18 @@ pub fn write(group: &str, kind: Kind, buf: &[u8]) -> Result<usize, i64> {
     }
 }
 
-/// Moves process `pid` (system-wide ID) into group `to`, under the delegation rules; a
-/// process the caller does not see is `ESRCH`.
-pub fn move_process(pid: u64, to: &str) -> Result<(), i64> {
+/// Moves process `id` (as the caller names it: its view ID; 0 the caller) into group `to`,
+/// under the delegation rules; a process outside the caller's view is `ESRCH`.
+pub fn move_process(id: u64, to: &str) -> Result<(), i64> {
     let euid = super::vfs::creds().euid;
     let privileged = privileged();
-    let target = crate::task::SCHEDULER.lock().with_process(pid, |t| (t.uid, t.suid)).ok_or(rules::ESRCH)?;
+    let view = ProcView::current();
     let (_, me) = super::proc::current_ids();
+    let pid = if id == 0 { me } else { view.inward(&*super::proc::PROCS.lock(), id).ok_or(rules::ESRCH)? };
+    let target = crate::task::SCHEDULER.lock().with_process(pid, |t| (t.uid, t.suid)).ok_or(rules::ESRCH)?;
     let mut procs = super::proc::PROCS.lock();
-    let init = procs.get(&me).and_then(|p| p.ns.pid_inits.last().copied());
-    let seen = match procs.get(&pid) {
-        Some(p) if !p.zombie => rules::pid_visible(init, pid, &p.ns.pid_inits),
-        _ => false,
-    };
-    if !seen || !jail_sees(&procs, me, pid) {
+    // (the table may have changed since: the process asked again, under this hold)
+    if !procs.get(&pid).is_some_and(|p| !p.zombie) || !view.sees(&*procs, pid) {
         return Err(rules::ESRCH);
     }
     let p = procs.get_mut(&pid).ok_or(rules::ESRCH)?;

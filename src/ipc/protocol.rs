@@ -1056,21 +1056,24 @@ pub struct LxCall {
     // wave16 GS begin: the caller's own process number (what its getpid says: the number in
     // its PID namespace; equal to `tgid` outside one). Appended. 0: not filled (use `tgid`).
     /// The calling process as it numbers itself ([`LxCall::tgid`] in its PID namespace),
-    /// with [`LX_VTGID_PIDNS`] when that is a namespace below the first: read it with
-    /// [`LxCall::own_pid`] and [`LxCall::in_pid_ns`].
+    /// with [`LX_VTGID_VIEW`] when its process view is not the host's (a PID namespace below
+    /// the first, or a jail): read it with [`LxCall::own_pid`] and [`LxCall::in_own_view`].
     pub vtgid: u64,
     // wave16 GS end
 }
 
 // wave16 GS begin
-/// [`LxCall::vtgid`] bit: the caller is in a PID namespace below the first (the ids it
-/// names and reads are not system-wide: [`LX_INFO_PIDVIEW`] shows a system-wide one to it).
-pub const LX_VTGID_PIDNS: u64 = 1 << 63;
+/// [`LxCall::vtgid`] bit: the caller's process view is not the host's (wave17 G17-A: a PID
+/// namespace below the first, or a jail): the IDs it names and reads are not simply
+/// system-wide ones, and [`LX_INFO_PIDVIEW`] shows a system-wide one to it.
+pub const LX_VTGID_VIEW: u64 = 1 << 63;
 
 /// `SYS_LX_OBJ(LX_INFO_PIDVIEW, request id, pid, 0)`: system-wide process or thread id
-/// `pid` as the request's caller's PID namespace shows it (0: it is outside that
-/// namespace), for the services that report other processes' ids (lx-ipc's
-/// `SO_PEERCRED`, `SCM_CREDENTIALS` and `IPC_STAT` pids, lx-proc's `/proc/thread-self`).
+/// `pid` as the request's caller sees it (wave17 G17-A: the process view's outward rule:
+/// its view ID, 0 when it is outside the caller's view, its PID namespace or its jail),
+/// for the services that report other processes' ids (lx-ipc's `SO_PEERCRED`,
+/// `SCM_CREDENTIALS` and `IPC_STAT` pids, lx-proc's `/proc/thread-self`). Services keep
+/// system-wide IDs and ask at reply time; they never translate themselves.
 /// Only linux-server's, lx-proc's, lx-ipc's and lx-net's hosts may ask. With
 /// [`LX_PIDVIEW_OF_PROCESS`] in the first word, the rest of it is a process (a delegated
 /// call's reader: `/proc/sysvipc`) instead of a request id.
@@ -1082,15 +1085,16 @@ impl LxCall {
     /// The caller's own process number ([`LxCall::vtgid`] without its flag; `tgid` when
     /// not filled).
     pub fn own_pid(&self) -> u64 {
-        match self.vtgid & !LX_VTGID_PIDNS {
+        match self.vtgid & !LX_VTGID_VIEW {
             0 => self.tgid,
             v => v,
         }
     }
 
-    /// Whether the caller is in a PID namespace below the first ([`LX_VTGID_PIDNS`]).
-    pub fn in_pid_ns(&self) -> bool {
-        self.vtgid & LX_VTGID_PIDNS != 0
+    /// Whether the caller's process view is not the host's ([`LX_VTGID_VIEW`]: a PID
+    /// namespace below the first, or a jail).
+    pub fn in_own_view(&self) -> bool {
+        self.vtgid & LX_VTGID_VIEW != 0
     }
 }
 // wave16 GS end

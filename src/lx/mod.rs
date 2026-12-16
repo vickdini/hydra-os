@@ -98,6 +98,15 @@ pub mod proc;
 #[cfg(not(target_os = "uefi"))]
 pub use crate::host::lx_proc as proc;
 // wave9 G7a end
+// wave17 G17-A begin: the process view (which processes a caller sees, by which numbers):
+// the pure core and its kernel adapter (the host build of the forwarding core,
+// tests/host-t30, brings its own adapter)
+pub mod procview;
+#[cfg(target_os = "uefi")]
+pub mod procview_kernel;
+#[cfg(not(target_os = "uefi"))]
+pub use crate::host::procview_kernel;
+// wave17 G17-A end
 // wave10 G8-1 begin: the tracing calls' rule (pure; also lx-proc's) and the kernel's half
 // of their decisions
 pub mod ptrace_rules;
@@ -755,10 +764,12 @@ pub fn forward(frame: &SyscallFrame) -> Option<i64> {
     }
     // wave10 G8-1 end
     // wave16 GS begin: lx-proc's process-group calls name processes system-wide; a caller
-    // in a PID namespace of its own names them (and reads the answers) in its namespace
-    if matches!(nr, 109 | 112 | 121 | 124) && proc::PID_VIEWS_ACTIVE.load(Ordering::Relaxed) != 0 {
-        if let Some(init) = proc::pid_ns_init(crate::compat::linux::proc::current_ids().1) {
-            return pgrp_in_pid_ns(frame, nr, e, init);
+    // whose process view is not the host's (a PID namespace of its own, a jail) names them
+    // (and reads the answers) in its view (wave17 G17-A: through the process view)
+    if matches!(nr, 109 | 112 | 121 | 124) {
+        let view = procview::ProcView::current();
+        if !view.is_host() {
+            return pgrp_in_view(frame, nr, e, view);
         }
     }
     // wave16 GS end
@@ -771,31 +782,36 @@ pub fn forward(frame: &SyscallFrame) -> Option<i64> {
 }
 
 // wave16 GS begin
-/// [`forward`] of `setpgid`, `setsid`, `getpgid` and `getsid` for a caller in PID namespace
-/// `init`: the ids it names become system-wide ones for lx-proc, and the ids lx-proc
-/// answers become the caller's numbers again (a redirect to the kernel runs the caller's
-/// own frame: the kernel translates itself).
-fn pgrp_in_pid_ns(frame: &SyscallFrame, nr: u64, e: u32, init: u64) -> Option<i64> {
+/// [`forward`] of `setpgid`, `setsid`, `getpgid` and `getsid` for a caller with process
+/// view `view`: the IDs it names become system-wide ones for lx-proc (inward: one outside
+/// its view names no process, `ESRCH`), and the IDs lx-proc answers become the caller's
+/// view IDs again (outward). A redirect to the kernel runs the caller's own frame: the
+/// kernel asks the view itself.
+fn pgrp_in_view(frame: &SyscallFrame, nr: u64, e: u32, view: procview::ProcView) -> Option<i64> {
     // SAFETY: SyscallFrame is plain register data (repr(C), no references)
     let mut f: SyscallFrame = unsafe { core::ptr::read(frame) };
-    let from = |v: u64| {
-        let v = v as u32 as u64;
-        if v == 0 { 0 } else { proc::pid_from_view(v, Some(init)) }
-    };
-    match nr {
-        109 => {
-            f.rdi = from(f.rdi);
-            f.rsi = from(f.rsi);
+    {
+        let procs = crate::compat::linux::proc::PROCS.lock();
+        let from = |v: u64| {
+            let v = v as u32 as u64;
+            // (0 and negative IDs are lx-proc's to refuse)
+            if v == 0 || v > i32::MAX as u64 { v } else { view.inward(&*procs, v).unwrap_or(procview::NO_PID) }
+        };
+        match nr {
+            109 => {
+                f.rdi = from(f.rdi);
+                f.rsi = from(f.rsi);
+            }
+            121 | 124 => f.rdi = from(f.rdi),
+            _ => {}
         }
-        121 | 124 => f.rdi = from(f.rdi),
-        _ => {}
     }
     let r = forward_svc(&f, nr, e)?;
     if r == fileh::LX_TO_KERNEL {
         return None;
     }
     proc_answered(nr);
-    Some(if r > 0 && nr != 109 { proc::pid_to_view(r as u64, Some(init)) as i64 } else { r })
+    Some(if r > 0 && nr != 109 { view.outward(&*crate::compat::linux::proc::PROCS.lock(), r as u64) as i64 } else { r })
 }
 // wave16 GS end
 
@@ -1818,7 +1834,9 @@ fn reclaim(s: &mut svc::Lx) -> Option<usize> {
 fn call_and_wait(x: &'static Host, me: u64, my_idx: usize, mut c: LxCall, copies: copy::Src<'_>, nobkl: bool, kout: Option<&mut [u8]>, redir: &mut (u64, u64)) -> i64 {
     // wave16 GS: the caller's own process number (netlink's port, what getpid says)
     if c.vtgid == 0 {
-        c.vtgid = proc::pid_view_call(c.tgid);
+        // (wave17 G17-A: the caller's view, then its own number)
+        let view = procview_kernel::view_of_process(c.tgid);
+        c.vtgid = procview_kernel::call_word(view, c.tgid, true).unwrap_or(c.tgid);
     }
     // wave6 G22 begin: a page of a pointer argument not there yet is faulted in with the
     // table's lock let go, and the call placed again (a page that faults again at once, or
@@ -2099,8 +2117,11 @@ struct Ident {
     /// namespace (`ns::net_caps_in_own`), added to a network call's capabilities.
     net_caps: u64,
     /// wave16 GS: its process's number in its own PID namespace, flagged
-    /// (`proc::pid_view_call`).
+    /// (`procview_kernel::call_word`).
     vtgid: u64,
+    /// wave17 G17-A: its process's view (the init of its PID namespace and its jail):
+    /// `unshare`/`setns` of a PID namespace and joining a jail bump the identity epoch.
+    view: procview::ProcView,
 }
 
 /// Per CPU, used only by that CPU with interrupts off.
@@ -2108,7 +2129,7 @@ struct IdentCache([UnsafeCell<Ident>; crate::arch::smp::MAX_CPUS]);
 // SAFETY: each CPU touches only its own entry, with interrupts off
 unsafe impl Sync for IdentCache {}
 static IDENT: IdentCache = IdentCache(
-    [const { UnsafeCell::new(Ident { epoch: 0, tid: 0, tgid: 0, ids: [0; 6], caps: 0, ngroups: 0, groups: [0; LX_GROUPS], ipc_ns: 0, net: 0, net_caps: 0, vtgid: 0 }) }; crate::arch::smp::MAX_CPUS],
+    [const { UnsafeCell::new(Ident { epoch: 0, tid: 0, tgid: 0, ids: [0; 6], caps: 0, ngroups: 0, groups: [0; LX_GROUPS], ipc_ns: 0, net: 0, net_caps: 0, vtgid: 0, view: procview::ProcView::HOST }) }; crate::arch::smp::MAX_CPUS],
 );
 
 // wave6 G20 begin
@@ -2123,6 +2144,16 @@ fn ident_of(tid: u64) -> Option<Ident> {
     })
 }
 // wave6 G20 end
+
+// wave17 G17-A begin
+/// The calling thread's process view from this CPU's identity cache (filling it when it is
+/// stale); `None` for a thread the cache does not serve (see [`ident`]) or when a table it
+/// reads is busy. Never with the process table held by this CPU (it is only tried, but
+/// the caller would then compute the view with it).
+pub(crate) fn cached_view() -> Option<procview::ProcView> {
+    x86_64::instructions::interrupts::without_interrupts(|| ident().map(|e| e.view))
+}
+// wave17 G17-A end
 
 /// The calling thread's identity for a forwarded call, from this CPU's cache when nothing
 /// changed since it was filled; `None` for a thread the lock-free path does not serve (not
@@ -2144,11 +2175,13 @@ fn ident() -> Option<Ident> {
     if !ok || crate::compat::linux::ptrace::is_traced(tid) {
         return None;
     }
-    // wave16 GS: (a lock another holder has: the ordinary path, as for the process table)
-    let vtgid = proc::pid_view_call_try(tgid)?;
-    let mut n = Ident { epoch, tid, tgid, ids, caps, ngroups: 0, groups: [0; LX_GROUPS], ipc_ns: 0, net: 0, net_caps: 0, vtgid };
+    let mut n = Ident { epoch, tid, tgid, ids, caps, ngroups: 0, groups: [0; LX_GROUPS], ipc_ns: 0, net: 0, net_caps: 0, vtgid: tgid, view: procview::ProcView::HOST };
     // (never waiting for the process table: see `fast_entry`)
     let procs = crate::compat::linux::proc::PROCS.try_lock()?;
+    // wave17 G17-A: the process's view, and its own number flagged when that view is not
+    // the host's (a numbering table another holder has: the ordinary path)
+    n.view = procview::ProcView::of(&*procs, tgid);
+    n.vtgid = procview_kernel::call_word(n.view, tgid, false)?;
     if let Some(p) = procs.get(&tgid) {
         let k = p.groups.len().min(LX_GROUPS);
         n.groups[..k].copy_from_slice(&p.groups[..k]);

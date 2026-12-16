@@ -240,8 +240,10 @@ pub fn rlimit(num: u64, a: [u64; 6]) -> i64 {
             let target = match a[0] as i32 {
                 0 => me,
                 p if p > 0 => {
-                    let sys = super::ns::pid_from_caller(p as u64);
-                    match super::proc::tgid_of(sys) {
+                    // wave17 G17-A: inward (one outside the caller's view: ESRCH)
+                    let view = crate::lx::procview::ProcView::current();
+                    let procs = super::proc::PROCS.lock();
+                    match view.inward(&*procs, p as u64).and_then(|sys| super::proc::tgid_in(&procs, sys)) {
                         Some(t) => t,
                         None => return ESRCH,
                     }
@@ -285,27 +287,36 @@ pub fn rlimit(num: u64, a: [u64; 6]) -> i64 {
 /// The threads `setpriority`/`getpriority` (`which`, `who`) name.
 fn prio_targets(which: u64, who: u64) -> Result<Vec<u64>, i64> {
     let (tid, pid) = super::proc::current_ids();
+    // wave17 G17-A: the IDs as the caller names them (inward), the threads it sees
+    let view = crate::lx::procview::ProcView::current();
+    let seen = |mut tids: Vec<u64>| {
+        let procs = super::proc::PROCS.lock();
+        tids.retain(|&t| view.sees(&*procs, t));
+        tids
+    };
     match which {
         // PRIO_PROCESS: a thread (0: the caller)
         0 => {
             if who == 0 {
                 Ok(alloc::vec![tid])
             } else {
-                let t = super::ns::pid_from_caller(who);
-                if super::proc::tgid_of(t).is_some() && crate::personality::fbsd_jail::sees_id(t) { Ok(alloc::vec![t]) } else { Err(ESRCH) }
+                let procs = super::proc::PROCS.lock();
+                match view.inward(&*procs, who) {
+                    Some(t) if super::proc::tgid_in(&procs, t).is_some() => Ok(alloc::vec![t]),
+                    _ => Err(ESRCH),
+                }
             }
         }
         // PRIO_PGRP: every thread of the group's processes
         1 => {
-            let pgid = if who == 0 { crate::lx::proc::task_pgrp(super::proc::current_ids().1).map_or(0, |p| p.pgid) } else { super::ns::pid_from_caller(who) }; // wave16 GS: the system-wide id
-            let tids: Vec<u64> = super::proc::group_members(pgid).iter().flat_map(|&p| super::proc::thread_ids_of(p)).filter(|&t| crate::personality::fbsd_jail::sees_id(t)).collect();
+            let pgid = if who == 0 { crate::lx::proc::task_pgrp(pid).map_or(0, |p| p.pgid) } else { view.inward(&*super::proc::PROCS.lock(), who).ok_or(ESRCH)? };
+            let tids = seen(super::proc::group_members(pgid).iter().flat_map(|&p| super::proc::thread_ids_of(p)).collect());
             if tids.is_empty() { Err(ESRCH) } else { Ok(tids) }
         }
         // PRIO_USER: every thread of the user's processes
         2 => {
             let uid = if who == 0 { crate::task::with_current_task_mut(|t| t.uid).unwrap_or(0) } else { who as u32 };
-            let tids: Vec<u64> = user_tasks(uid, false).into_iter().filter(|&t| crate::personality::fbsd_jail::sees_id(t)).collect();
-            let _ = pid;
+            let tids = seen(user_tasks(uid, false));
             if tids.is_empty() { Err(ESRCH) } else { Ok(tids) }
         }
         _ => Err(EINVAL),
@@ -410,9 +421,13 @@ fn target_tid(pid: u64) -> Result<u64, i64> {
     match pid as i32 {
         0 => Ok(super::proc::current_ids().0),
         p if p > 0 => {
-            let t = super::ns::pid_from_caller(p as u64);
-            // (wave13 GFX: not outside the caller's jail)
-            if super::proc::tgid_of(t).is_some() && crate::personality::fbsd_jail::sees_id(t) { Ok(t) } else { Err(ESRCH) }
+            // wave17 G17-A: inward (one outside the caller's view: ESRCH)
+            let view = crate::lx::procview::ProcView::current();
+            let procs = super::proc::PROCS.lock();
+            match view.inward(&*procs, p as u64) {
+                Some(t) if super::proc::tgid_in(&procs, t).is_some() => Ok(t),
+                _ => Err(ESRCH),
+            }
         }
         _ => Err(EINVAL),
     }

@@ -227,36 +227,16 @@ pub struct SetDone {
 }
 
 impl Table {
-    /// Whether a caller in jail `caller` (0: the host) may see jail `j`: the host sees
-    /// every jail, a jailed process the jails below its own.
+    /// Whether a caller in jail `caller` (0: the host) may see jail `j` (`jls`, `jail_get`,
+    /// `jail_attach`): the host sees every jail, a jailed process the jails below its own.
     pub fn visible(&self, caller: u32, j: &Jail) -> bool {
-        if caller == 0 {
-            return true;
-        }
-        let mut p = j.parent;
-        while p != 0 {
-            if p == caller {
-                return true;
-            }
-            p = self.jails.get(&p).map_or(0, |x| x.parent);
-        }
-        false
+        caller == 0 || (j.jid != caller && self.within(j.jid, caller))
     }
 
-    /// Whether jail `inner` is `outer` or lies below it (processes of `inner` are visible to
-    /// processes of `outer`).
+    /// Whether jail `inner` is `outer` or lies below it: the process view's jail rule
+    /// (`lx::procview::jail_within`, wave 17) on this table.
     pub fn within(&self, inner: u32, outer: u32) -> bool {
-        if outer == 0 || inner == outer {
-            return true;
-        }
-        let mut p = inner;
-        while p != 0 {
-            p = self.jails.get(&p).map_or(0, |x| x.parent);
-            if p == outer {
-                return true;
-            }
-        }
-        false
+        crate::lx::procview::jail_within(inner, outer, |j| self.jails.get(&j).map_or(0, |x| x.parent))
     }
 
     /// The jail a request names (`jid` > 0, else `name`), as the caller sees jails.
@@ -582,7 +562,8 @@ impl Table {
 /// (a second `chroot` inside the jail is the classic way out; FreeBSD guards it with
 /// `fd_jdir`, Hydra's descriptor table has no such fence yet). `CAP_SYS_PTRACE`,
 /// `CAP_SYS_NICE` and `CAP_SYS_RESOURCE` stay (FreeBSD's jailed root may debug and renice its
-/// own processes): every target lookup refuses processes outside the jail (`fbsd_jail::sees`).
+/// own processes): every target lookup refuses processes outside the jail (the process view,
+/// `lx::procview`).
 pub fn jailed_bound(j: &Jail) -> u64 {
     let has = |a: &str| j.allow.iter().any(|x| x == a);
     let mut drop: u64 = 0;

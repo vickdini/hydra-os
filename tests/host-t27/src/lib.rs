@@ -126,13 +126,6 @@ pub mod compat {
             pub fn net_isolated() -> bool {
                 crate::fake::NET_ISOLATED.get()
             }
-            /// No PID namespaces on the host.
-            pub fn pid_to_caller(id: u64) -> u64 {
-                id
-            }
-            pub fn pid_from_caller(id: u64) -> u64 {
-                id
-            }
         }
 
         /// *stub* Landlock's port rules: ports in [`crate::fake::LANDLOCK_DENY`] are refused.
@@ -292,6 +285,11 @@ pub mod fs {
 
 /// *stub* The forwarding to the ring-3 Linux server.
 pub mod lx {
+    /// wave17 G17-A: the process view's core, and the host stand-in for its kernel adapter.
+    #[path = "../../../../src/lx/procview.rs"]
+    pub mod procview;
+    #[path = "../../../host-w17-a/src/host_adapter.rs"]
+    pub mod procview_kernel;
     /// *stub* Forwarded calls on server objects: recorded, answered with [`crate::fake::LX_RESULT`].
     pub fn call_obj(nr: u64, args: [u64; 6], _dev: &alloc::sync::Arc<dyn crate::compat::linux::chardev::CharDevice>) -> i64 {
         crate::fake::LX_CALLS.with_borrow_mut(|v| v.push((nr, args, None)));

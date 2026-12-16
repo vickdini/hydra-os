@@ -382,6 +382,11 @@ pub mod pkg;
 
 /// *stub* The forwarding to the ring-3 Linux server.
 pub mod lx {
+    /// wave17 G17-A: the process view's core, and the host stand-in for its kernel adapter.
+    #[path = "../../../../src/lx/procview.rs"]
+    pub mod procview;
+    #[path = "../../../host-w17-a/src/host_adapter.rs"]
+    pub mod procview_kernel;
     pub fn note(_kind: u64, _a: u64, _b: u64, _c: u64) {}
     // wave13 FC begin: *stub* the calls on service objects kqueue's notices make (no
     // services on the host: ENOSYS, kevent polls as before)
