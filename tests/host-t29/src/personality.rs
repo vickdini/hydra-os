@@ -5,10 +5,18 @@ pub mod abi;
 
 use crate::task::TaskPersonality;
 
-/// *stub* wave13 GFX: jails (wave17 G17-A: every jail is a child of the host's).
+/// *stub* wave13 GFX: jails (wave17 G17-A: a child of the host's unless a test says
+/// otherwise with [`fbsd_jail::set_parent`]).
 pub mod fbsd_jail {
-    pub fn parent_of(_j: u32) -> u32 {
-        0
+    static PARENTS: spin::Mutex<alloc::vec::Vec<(u32, u32)>> = spin::Mutex::new(alloc::vec::Vec::new());
+    /// wave17 G17-A review: jail `j` is made inside jail `parent` (0: the host).
+    pub fn set_parent(j: u32, parent: u32) {
+        let mut t = PARENTS.lock();
+        t.retain(|&(x, _)| x != j);
+        t.push((j, parent));
+    }
+    pub fn parent_of(j: u32) -> u32 {
+        PARENTS.lock().iter().find(|&&(x, _)| x == j).map_or(0, |&(_, p)| p)
     }
     pub fn holds_net(_ns: u64) -> bool {
         false
