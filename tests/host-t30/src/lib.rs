@@ -1484,6 +1484,10 @@ pub mod task {
     pub fn sleep_ms(ms: u64) {
         crate::world::NOW_NS.fetch_add(ms * 1_000_000, Ordering::AcqRel);
     }
+    /// The clock moves to `deadline_ns` (wave17 GB).
+    pub fn sleep_until_ns(deadline_ns: u64) {
+        crate::world::NOW_NS.fetch_max(deadline_ns, Ordering::AcqRel);
+    }
     pub fn exit() -> ! {
         panic!("task::exit")
     }

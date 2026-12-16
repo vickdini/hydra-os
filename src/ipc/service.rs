@@ -743,16 +743,22 @@ fn hold_window_as(endpoint: u32, quiet: bool) -> WindowGuard {
             x86_64::instructions::interrupts::enable();
             // wave17 GB: a quiet holder (a USB disk's queued call) is a task that must run to
             // let go, for as long as a stick's command takes: the CPU is given up for it, a
-            // while by yielding, then by sleeping a tick at a time. Spinning, the waiter kept
+            // while by yielding, then by sleeping 250 us at a time. Spinning, the waiter kept
             // the CPU the holder was waiting for until the timer took it away: about 200 ms
             // per request of a program writing a stick while the kernel's change task waited
             let mut looks = 0u32;
             loop {
                 let (holder, turn) = holders(|h| {
-                    let wanted = WINDOW_WANTED.lock();
+                    let mut wanted = WINDOW_WANTED.lock();
                     let holder = h.get(&endpoint).map(|&(_, _, q)| q);
                     // (review 1: looked at again whenever the holder changes)
                     waiter(me, holder == Some(true));
+                    // (review 2: the next waiter in line takes the free slot: the first
+                    // waiter's taking the window emptied it, and a queued caller could take
+                    // the window again before a second waiter, for a whole copy)
+                    if holder.is_some() {
+                        wanted.entry(endpoint).or_insert(me);
+                    }
                     (holder, !quiet || wanted.get(&endpoint).map_or(true, |&t| t == me))
                 });
                 match holder {
@@ -760,10 +766,14 @@ fn hold_window_as(endpoint: u32, quiet: bool) -> WindowGuard {
                     Some(false) => core::hint::spin_loop(),
                     _ => {
                         looks += 1;
+                        // (review 2: a precise sleep of 250 us, not a tick of 10 ms: the
+                        // longest waiter asleep for a tick kept a free window idle, and a
+                        // queued writer waiting for its turn, after each of a stick's long
+                        // commands: raw writes 86-91 -> 63-70 MiB/s)
                         if looks < 1024 {
                             crate::task::yield_now();
                         } else {
-                            crate::task::sleep_ms(1);
+                            crate::task::sleep_until_ns(crate::arch::pit::now_ns() + 250_000);
                         }
                     }
                 }

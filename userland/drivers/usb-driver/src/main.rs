@@ -732,11 +732,15 @@ impl Xhci {
             return;
         }
         let d = Deadline::after_ms(ms);
+        let mut looks = 0u32;
         while !d.expired() {
             self.drain_events();
             self.pump();
-            // (without an interrupt the pump only looks: a wait that sleeps, not spins)
-            if self.irq.is_none() {
+            // (without an interrupt the pump only looks, and yields: a wait that sleeps, not
+            // spins; review 2: as the kernel's window wait, yielding first, and a tick of
+            // 10 ms at a time only after a while)
+            looks += 1;
+            if self.irq.is_none() && looks > 256 {
                 sys::sleep_ms(1);
             }
         }
