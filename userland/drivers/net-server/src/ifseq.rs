@@ -11,7 +11,13 @@
 //! links, addresses, routes or namespaces count now (a failed one too: it is rare, and a
 //! spurious notice round finds nothing to send).
 //!
+//! The other changes that move the count: a lease, a card that came or went, the default
+//! route's card, a carrier change ([`moved`] on the last carrier seen) and a gone namespace's
+//! links reaped later.
+//!
 //! Pure logic (host-tested in `tests/host-w17-f`).
+
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use hydra_rt::protocol::{MSG_NETS_IFLIST, MSG_NETS_NS_GONE, MSG_NETS_ROUTES};
 
@@ -20,4 +26,20 @@ use hydra_rt::protocol::{MSG_NETS_IFLIST, MSG_NETS_NS_GONE, MSG_NETS_ROUTES};
 /// `MSG_NETS_ROUTES`) only read; labels outside the range are not vnet requests.
 pub fn changes_interfaces(label: u32) -> bool {
     (MSG_NETS_IFLIST..=MSG_NETS_NS_GONE).contains(&label) && !matches!(label, MSG_NETS_IFLIST | MSG_NETS_ROUTES)
+}
+
+/// vnet request `label` was served: moves the change count `seq` when it may have changed
+/// the interfaces ([`changes_interfaces`]).
+pub fn served(label: u32, seq: &AtomicU64) {
+    if changes_interfaces(label) {
+        seq.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Notes `now` in `seen`; whether it differs from what was there (a carrier that went up or
+/// down, a change count not yet rung).
+pub fn moved<T: PartialEq + Copy>(seen: &mut T, now: T) -> bool {
+    let m = *seen != now;
+    *seen = now;
+    m
 }

@@ -1,5 +1,7 @@
 use crate::protocol::*;
-use crate::ifseq::changes_interfaces;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use crate::ifseq::{changes_interfaces, moved, served};
 
 /// The loop of 17-D's idle desktop: lx-net's notice round reads the lists; a read moving
 /// the count rings lx-net again.
@@ -27,25 +29,42 @@ fn only_vnet_labels() {
     assert!(!changes_interfaces(0));
 }
 
-/// A model of the doorbell loop: lx-net answers each iface ring with a notice round of
-/// one IFLIST per look (links, addresses, routes) and a ROUTES read; net-server rings
-/// again when the count moved. With reads not counting, one change gives one round.
+/// `served` moves the count for changes only.
+#[test]
+fn served_counts_changes_only() {
+    let seq = AtomicU64::new(0);
+    served(MSG_NETS_IFLIST, &seq);
+    served(MSG_NETS_ROUTES, &seq);
+    assert_eq!(seq.load(Relaxed), 0);
+    served(MSG_NETS_LINK_SET, &seq);
+    served(MSG_NETS_ADDR, &seq);
+    assert_eq!(seq.load(Relaxed), 2);
+}
+
+/// `moved`: a carrier going down and up again is two changes; the same value is none.
+#[test]
+fn moved_reports_each_change() {
+    let mut link = true;
+    assert!(!moved(&mut link, true));
+    assert!(moved(&mut link, false));
+    assert!(!moved(&mut link, false));
+    assert!(moved(&mut link, true));
+    assert!(link);
+}
+
+/// The doorbell loop with net-server's real pieces (`served` for each request, `moved` for
+/// publish's ring decision); only lx-net's notice round is modelled: the lists it reads
+/// (`netlink::look`: three IFLIST, one ROUTES). One change gives one round, then quiet.
 #[test]
 fn one_change_one_round() {
-    let mut seq = 0u64;
+    let seq = AtomicU64::new(0);
     let mut rung = 0u64;
-    let serve = |label: u32, seq: &mut u64| {
-        if changes_interfaces(label) {
-            *seq += 1;
-        }
-    };
-    serve(MSG_NETS_ADDR, &mut seq); // a change (DHCP, `ip addr add`)
+    served(MSG_NETS_ADDR, &seq); // a change (DHCP, `ip addr add`)
     let mut rounds = 0;
-    while seq != rung && rounds < 100 {
-        rung = seq;
+    while moved(&mut rung, seq.load(Relaxed)) && rounds < 100 {
         rounds += 1;
         for l in [MSG_NETS_IFLIST, MSG_NETS_IFLIST, MSG_NETS_IFLIST, MSG_NETS_ROUTES] {
-            serve(l, &mut seq);
+            served(l, &seq);
         }
     }
     assert_eq!(rounds, 1);

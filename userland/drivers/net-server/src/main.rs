@@ -138,6 +138,8 @@ struct State {
     /// wave16 GN: `IFACE_SEQ` at the last doorbell, the default route's card last logged.
     seq_rung: u64,
     default: Option<usize>,
+    /// wave17 GF: carrier seen at the last look, per card other than `eth0` (`link`).
+    carrier: [bool; CARDS],
 }
 
 /// Kinds of handle, for [`OWNERS`].
@@ -189,6 +191,12 @@ fn client_reset(tag: u64, keep: &[u32]) -> i64 {
 
 /// Interface changes (leases), for `NETS_ST_IFACE_SEQ`.
 static IFACE_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// wave17 GF: an interface, address or route changed (`IFACE_SEQ`: the next publish rings
+/// lx-net, which sends the rtnetlink notices).
+fn iface_changed() {
+    IFACE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
 
 impl State {
     /// The window as bytes.
@@ -765,9 +773,7 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
         _ => ENOSYS,
     };
     // wave17 GF: only changes move the count (lx-net's own list reads rang it again: a loop)
-    if ifseq::changes_interfaces(label) {
-        IFACE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    }
+    ifseq::served(label, &IFACE_SEQ);
     result(r)
 }
 // wave13 GFX end
@@ -891,8 +897,7 @@ fn publish(st: &mut State) {
     let seq = IFACE_SEQ.load(Relaxed);
     st.status(NETS_ST_IFACE_SEQ, seq);
     // wave16 GN: interfaces changed: the doorbell's bit says so (lx-net sends rtnetlink notices)
-    let iface_bit = if seq != st.seq_rung { NETS_SIGNAL_IFACE } else { 0 };
-    st.seq_rung = seq;
+    let iface_bit = if ifseq::moved(&mut st.seq_rung, seq) { NETS_SIGNAL_IFACE } else { 0 };
     if st.event_head != before {
         // The ring entries are written; now the head, then the doorbell
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
@@ -934,7 +939,11 @@ fn background(st: &mut State, poll_nic: [bool; CARDS]) {
     if now >= st.next_timer {
         st.next_timer = now + TIMER_TICKS;
         netns::each_busy(|_| stack::run_timers());
-        netns::reap(); // wave13 GFX: gone namespaces whose connections are done
+        // wave13 GFX: gone namespaces whose connections are done (wave17 GF: their links
+        // went or moved to namespace 0: a change)
+        if netns::reap() {
+            iface_changed();
+        }
         for c in 0..CARDS {
             let msg = DHCP[c].lock().timer(now);
             if let Some(msg) = msg {
@@ -960,7 +969,10 @@ fn background(st: &mut State, poll_nic: [bool; CARDS]) {
     }
     if now >= st.next_link && nic::is_present(ETH0) {
         st.next_link = now + IDLE_TICKS;
-        st.link = nic::is_link_up(ETH0);
+        // wave17 GF: a carrier change is a link change (IFF_RUNNING, rtnetlink RTM_NEWLINK)
+        if ifseq::moved(&mut st.link, nic::is_link_up(ETH0)) {
+            iface_changed();
+        }
         // No address: try DHCP again now and then
         if GLOBAL_INTERFACE.lock().ip() == [0; 4] && !DHCP[ETH0].lock().busy() && now >= st.next_dhcp[ETH0] && st.link {
             st.next_dhcp[ETH0] = now + DHCP_RETRY_TICKS;
@@ -1057,6 +1069,12 @@ fn cards_check(st: &mut State, now: u64, ask: bool) {
             }
         }
     }
+    // wave17 GF: carrier changes of the other cards (IFF_RUNNING)
+    for c in (ETH0 + 1)..CARDS {
+        if ifseq::moved(&mut st.carrier[c], nic::is_present(c) && nic::link(c)) {
+            iface_changed();
+        }
+    }
     let default = iface::default_card();
     if default != st.default {
         if st.default.is_some() || default != Some(ETH0) {
@@ -1123,6 +1141,7 @@ fn main(args: &[&str]) {
         link: false,
         next_poll: 0,
         seq_rung: 0,
+        carrier: [false; CARDS],
         default: None,
         next_cards: 0,
         next_link_usb: 0,
