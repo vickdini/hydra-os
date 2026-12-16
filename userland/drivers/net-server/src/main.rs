@@ -30,6 +30,7 @@
 extern crate alloc;
 
 mod iface;
+mod ifseq; // wave17 GF: which interface requests count as a change
 mod marks;
 mod net;
 mod nic;
@@ -763,7 +764,10 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
         }
         _ => ENOSYS,
     };
-    IFACE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // wave17 GF: only changes move the count (lx-net's own list reads rang it again: a loop)
+    if ifseq::changes_interfaces(label) {
+        IFACE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
     result(r)
 }
 // wave13 GFX end

@@ -1,0 +1,13 @@
+[package]
+name = "hydra_hosttests_w17_f"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group F's host unit tests (wave 17): which of net-server's interface requests move NETS_ST_IFACE_SEQ (ifseq.rs): the list reads must not, or lx-net's rtnetlink notice round rings itself forever"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
