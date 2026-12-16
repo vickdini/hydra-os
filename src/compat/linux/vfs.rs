@@ -869,7 +869,8 @@ fn stat_at(dirfd: i64, path_ptr: u64, flags: u64) -> Result<super::types::LinuxS
     // (wave13 GKW: /proc and its magic links are lx-proc's: only the files served by name
     // that stay the kernel's, the cgroup files, are stat'ed here)
     if is_pseudo(&abs) {
-        return Ok(pseudo_stat(&abs));
+        // (wave17 17-C: a memory device's node, as fstat of its descriptor reports it)
+        return Ok(mem_node_stat(&abs, None).unwrap_or_else(|| pseudo_stat(&abs)));
     }
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     let ino = resolve(base, &path, follow)?;
@@ -900,7 +901,10 @@ pub fn fstat_desc(desc: Option<FileDescriptor>) -> Option<Result<super::types::L
             let ino = f.lock().ino;
             Some(ZfsClient::getattr(ino).map(|a| fill_stat(&a)))
         }
-        Some(FileDescriptor::File { path, .. }) if is_pseudo(&path) => Some(Ok(pseudo_stat(&path))),
+        // wave17 17-C: a memory device (/dev/null, ...) reports its device node, as stat does
+        Some(FileDescriptor::File { path, shown, .. }) if is_pseudo(&path) => {
+            Some(Ok(mem_node_stat(&path, shown.as_deref()).unwrap_or_else(|| pseudo_stat(&path))))
+        }
         Some(FileDescriptor::Device(d)) => Some(Ok(d.stat())),
         Some(FileDescriptor::ConsoleIn) | Some(FileDescriptor::ConsoleOut) | Some(FileDescriptor::ConsoleErr) => {
             Some(Ok(console_stat()))
@@ -921,6 +925,38 @@ pub fn fstat_desc(desc: Option<FileDescriptor>) -> Option<Result<super::types::L
         _ => None,
     }
 }
+
+// wave17 17-C begin
+/// The stat of the device node a memory device descriptor (`/dev/null`, `/dev/zero`,
+/// `/dev/full`, `/dev/random`, `/dev/urandom`: served by name, `path`) was opened through:
+/// the node named `shown` (the caller's path, when it differs) or `path`, looked up for the
+/// caller. On Linux `fstat` of such a descriptor reports the node's inode, the one `stat`
+/// of the path reports (vfs-server's walk of the pool node); bash's noclobber check
+/// (`set -C; echo > /dev/null`) compares the two (device and inode) and refused the
+/// redirection with "cannot overwrite existing file" while they differed. `None`: no such
+/// node of the same device there (the caller's file system changed, another process's
+/// descriptor); the by-name stat then.
+fn mem_node_stat(path: &str, shown: Option<&str>) -> Option<super::types::LinuxStat> {
+    let (major, minor) = named_device(path)?;
+    if major != 1 {
+        return None;
+    }
+    // (/dev/random and /dev/urandom are one device here, served as /dev/urandom)
+    let same = |m: u32| m == minor || (matches!(m, 8 | 9) && matches!(minor, 8 | 9));
+    // (the name shown may be one that no longer leads there, `/proc/self/fd/N`: then the
+    // device's own name)
+    let node_of = |name: &str| -> Option<super::types::LinuxStat> {
+        let (base, _) = base_dir(AT_FDCWD, name.as_bytes()).ok()?;
+        let ino = resolve(base, name.as_bytes(), true).ok()?;
+        let attr = ZfsClient::getattr(ino).ok()?;
+        if attr.mode & S_IFMT != S_IFCHR || dev_major(attr.rdev) != 1 || !same(dev_minor(attr.rdev)) {
+            return None;
+        }
+        Some(fill_stat(&attr))
+    };
+    shown.filter(|s| s.starts_with("/dev/")).and_then(node_of).or_else(|| node_of(path))
+}
+// wave17 17-C end
 
 /// Stat for a kernel object without a filesystem inode: owned by the caller, with the
 /// object's address as a stable inode number (shared by dup'd descriptors, as on Linux).
