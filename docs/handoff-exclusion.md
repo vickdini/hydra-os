@@ -151,6 +151,26 @@ happen today. Everything else was reverted.
 
 ## 5. Measurements
 
-See the 17-E report (wave 17) for the before/after tables (idle, Firefox start, page loads,
-scrolling), the KDE start time and disk throughput. The test VMs have 2 CPUs: the chroot's
-QEMU gatekeeper caps `-smp` at 2, as it did for 17-D's measurements.
+KVM, 2 CPUs (the chroot's QEMU gatekeeper caps `-smp` at 2, as it did for 17-D's
+measurements), 1920x1080, overlay of the main pool, 17-D's tools (`tools/ptrlat`,
+`tests/linux/ptrrec.c`). "base" = w17-b + 17-D's diagnostics; "step 1" = step 1 + the
+`inode_object` fix (048153e9). Pointer report -> cursor on screen, ms, p50 / p90 / p99 / max
+(ranges over the runs); "freezes" = gaps of more than 100 ms between cursor position changes
+(ptrlat's "cursor freezes ... over 100 ms").
+
+| phase | base (3 runs) | step 1 (2 runs) |
+|---|---|---|
+| idle 30 s | 2.3-2.5 / 8-9 / 16-18 / 52-134; 0-1 freezes | 2.0-2.2 / 7.7-8.3 / 14-16 / 32-41; 0 |
+| Firefox first start 60 s | 8.2-8.4 / 78-90 / 361-457 / 953-1019; 73-92 freezes | 6.5-6.7 / 62-66 / 364-373 / 955-965; 52-59 |
+| page loads 40 s | 1.8-2.4 / 16 / 25-28 / 68-69; 0 | 1.8-2.2 / 16-18 / 27-53 / 81-83; 0 |
+| scrolling 30 s | 2.1-2.5 / 18-19 / 52 / 60-62; 0 | 2.0-2.2 / 18 / 53 / 58-70; 0 |
+| Firefox warm restart 60 s | 2.3-3.6 / 17-26 / 140-294 / 269-566; 10-13 | 2.8-2.9 / 18-19 / 174-206 / 453-492; 9 |
+
+Step 1 helps the Firefox start somewhat (about 30 % fewer freezes over 100 ms, p90 down by a
+fifth) but not the longest stalls: the window passes from one waiting caller to the next
+without a gap, so the grace rarely starts (section 3), and those waiters cannot be held back
+safely (section 4). Disk throughput in the console (1 GiB write + sync / read back / cold read
+of libLLVM, MiB/s): base 37 / 42 / 32, step 1 40 / 44 / 42 (within noise).
+
+KDE start (password Enter to a settled desktop, `tools/lxbench/kde.sh`; the first run of
+each is after the other ISO, colder host cache): base 70.1 s / 42.3 s, step 1 58.2 s / 41.5 s.
