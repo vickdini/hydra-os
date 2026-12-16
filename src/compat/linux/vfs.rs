@@ -937,18 +937,19 @@ pub fn fstat_desc(desc: Option<FileDescriptor>) -> Option<Result<super::types::L
 /// and inode) and refused the redirection with "cannot overwrite existing file" while they
 /// differed. `None`: no node of the same device there; the by-name stat then.
 pub fn mem_node(path: &str, shown: Option<&str>) -> Option<u64> {
-    let (major, minor) = named_device(path)?;
+    let (major, _) = named_device(path)?;
     if major != 1 {
         return None;
     }
-    // (the name shown may be one that no longer leads there, `/proc/self/fd/N`: then the
-    // device's own name)
-    let node_of = |name: &str| -> Option<u64> {
-        let (base, _) = base_dir(AT_FDCWD, name.as_bytes()).ok()?;
-        let ino = resolve(base, name.as_bytes(), true).ok()?;
-        mem_node_attr(ino, minor).map(|_| ino)
-    };
-    shown.filter(|s| s.starts_with("/dev/")).and_then(node_of).or_else(|| node_of(path))
+    // The name the caller opened when it is a /dev name, else the device's own (a name that
+    // no longer leads there, `/proc/self/fd/N`). One walk, nothing read: `fstat` checks the
+    // node is still this device (one getattr there).
+    let name = shown.filter(|s| s.starts_with("/dev/")).unwrap_or(path);
+    if !name.starts_with("/dev/") {
+        return None;
+    }
+    let (base, _) = base_dir(AT_FDCWD, name.as_bytes()).ok()?;
+    resolve(base, name.as_bytes(), true).ok()
 }
 
 /// The attributes of node `ino` when it is still the character device of memory device

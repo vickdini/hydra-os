@@ -38,14 +38,44 @@ check=0
 log=/var/log/hydra-locale.log
 state=/var/lib/hydra/locale-fallback
 seen=/var/lib/hydra/locale-logged
+stampf=/var/lib/hydra/locale-stamp
 TAB=$(printf '\t')
 root=0; [ "$(id -u)" = 0 ] && root=1
 [ $root = 1 ] || check=1
 
+# What a run depends on, in one stat: the settings files (a home or a person's file that
+# appears, changes or is replaced), the state, the locale archive, the package database,
+# this script, and the arguments
+stamp() {
+    printf 'args %s\n' "$*"
+    stat -c '%n %s %y %z %i %f %u %g' /etc/default/locale /etc/locale.conf /home \
+        /root/.config/plasma-localerc /home/*/.config/plasma-localerc "$state" \
+        /usr/lib/locale/locale-archive /var/lib/dpkg/status "$0" 2>/dev/null
+    return 0   # (files that do not exist are left out)
+}
+if [ $check = 0 ] && [ -f "$stampf" ]; then
+    # Nothing changed since the last full run: its answer (at every start: one stat)
+    now=$(stamp "$@")
+    { IFS= read -r last; old=; while IFS= read -r l; do old="${old:+$old
+}$l"; done; } < "$stampf"
+    # (only a stamp that has the package database in it: stat worked)
+    case $now in *"/var/lib/dpkg/status "*) ;; *) now=none ;; esac
+    if [ "$now" = "$old" ] && [ -n "$last" ]; then
+        echo "$last"
+        exit 0
+    fi
+fi
+
 if [ $check = 0 ]; then
-    # One run at a time (hydra-session and hydra-firstboot may overlap)
+    # One run at a time (hydra-session and hydra-firstboot may overlap); a run that waited
+    # too long leaves the work to the next one
     if command -v flock >/dev/null 2>&1; then
-        exec 9>/run/hydra-locale.lock && flock -w 120 9
+        exec 9>/run/hydra-locale.lock || exit 0
+        if ! flock -w 20 9; then
+            echo "$(date '+%Y-%m-%d %H:%M:%S') another run holds /run/hydra-locale.lock: skipped" >> "$log" 2>/dev/null
+            echo "hydra-locale: busy (another run): skipped"
+            exit 0
+        fi
     fi
     tmpd=$(mktemp -d /run/hydra-locale.XXXXXX) || exit 1
     # The log: kept small (the newest half)
@@ -103,25 +133,28 @@ owner() {
     esac
     [ -L "$h" ] && return 1
     hu=$(stat -c %u "$h" 2>/dev/null) || return 1
-    set -- $(stat -c '%u %g' "$1" 2>/dev/null)
+    set -- $(stat -c '%u %g %s' "$1" 2>/dev/null)
     [ -n "$1" ] && [ "$1" = "$hu" ] || return 1
+    # (a settings file is small: a huge one is not read, by root or anyone, at every start)
+    [ "${3:-0}" -le 262144 ] || return 1
     if [ "$h" = /root ]; then [ "$1" = 0 ] || return 1; else [ "$1" != 0 ] || return 1; fi
     echo "$1 $2"
 }
-# Runs "$@" as uid $1 gid $2 (root's own files, and --check: as is)
+# Runs "$@" as uid $1 gid $2 (root's own files, and --check: as is), for at most 10 s
 as() {
     u=$1; g=$2; shift 2
-    if [ $root = 0 ] || [ "$u" = 0 ]; then "$@"; return; fi
+    if [ $root = 0 ] || [ "$u" = 0 ]; then timeout 10 "$@"; return; fi
     command -v setpriv >/dev/null 2>&1 || return 1
-    setpriv --reuid="$u" --regid="$g" --clear-groups -- "$@"
+    timeout 10 setpriv --reuid="$u" --regid="$g" --clear-groups -- "$@"
 }
-# The contents of a person's file $1 (uid $2 gid $3), opened without following a link
+# The contents of a person's file $1 (uid $2 gid $3), opened without following a link, at
+# most 320 KiB (owner() let it be at most 256)
 readf() {
-    as "$2" "$3" dd if="$1" iflag=nofollow status=none 2>/dev/null
+    as "$2" "$3" dd if="$1" iflag=nofollow bs=65536 count=5 status=none 2>/dev/null
 }
 # Replaces a person's file $1 (uid $2 gid $3) with standard input, opened without following a link
 writef() {
-    as "$2" "$3" dd of="$1" oflag=nofollow status=none 2>/dev/null
+    as "$2" "$3" dd of="$1" oflag=nofollow bs=65536 status=none 2>/dev/null
 }
 
 # A file's fingerprint: its contents and modification time
@@ -149,9 +182,9 @@ settings() {
         readf "$f" $o | awk -F= -v f="$f" '/^\[/{s=$0; next} s=="[Formats]" && ($1=="LANG" || $1 ~ /^LC_[A-Z_]+$/) && $2!="" {print f "\t" $1 "\t" $2 "\tuser"}'
     done
 }
-# The current value of key $2 in file $1
+# The current value of key $2 in file $1 (as this run found it)
 cur_value() {
-    settings | awk -F"$TAB" -v f="$1" -v k="$2" '$1==f && $2==k {print $3; exit}'
+    awk -F"$TAB" -v f="$1" -v k="$2" '$1==f && $2==k {print $3; exit}' "$tmpd/settings"
 }
 
 # Whether Ubuntu lists locale $1 as supported
@@ -201,7 +234,7 @@ generate() {
     if [ -d /var/lib/locales/supported.d ] && ! cat /var/lib/locales/supported.d/* 2>/dev/null | awk '{print $1}' | grep -qxF "$name"; then
         echo "$name UTF-8" >> /var/lib/locales/supported.d/hydra
     fi
-    localedef -c -i "$base$mod" -f UTF-8 "$name" >> "$log" 2>&1
+    timeout 120 localedef -c -i "$base$mod" -f UTF-8 "$name" >> "$log" 2>&1
     present=$(locale -a 2>/dev/null)
     if have "$1"; then say "generated $name"; return 0; fi
     say "ERROR: localedef did not make $name"
@@ -230,6 +263,9 @@ settings > "$tmpd/settings"
 } | sort -u > "$tmpd/want"
 missing=
 newuser=0
+pending=0
+# (no globbing of the values: they come from people's files)
+set -f
 for l in $(cut -f1 "$tmpd/want" | sort -u); do
     valid "$l" || continue
     have "$l" && continue
@@ -241,11 +277,12 @@ for l in $(cut -f1 "$tmpd/want" | sort -u); do
             note "not generated: $l (a person's setting; not in /usr/share/i18n/SUPPORTED)"
             missing="$missing $l"; continue
         fi
-        if [ $newuser -ge 4 ]; then missing="$missing $l"; continue; fi
+        if [ $newuser -ge 4 ]; then missing="$missing $l"; pending=1; continue; fi
         newuser=$((newuser + 1))
     fi
     generate "$l" || missing="$missing $l"
 done
+set +f
 if [ $check = 1 ]; then
     [ -z "$missing" ] && { echo LOCALE-OK; exit 0; }
     echo "hydra-locale: missing:$missing"
@@ -262,8 +299,11 @@ mkdir -p "${state%/*}"
 if [ -s "$state" ]; then
     # (decided on the files as they are before any is changed)
     while IFS="$TAB" read -r f k v w fp; do
+        # (a note of the first 17-C version: file, key, value; C.UTF-8 written, no fingerprint)
+        legacy=0
+        [ -z "$w" ] && [ -z "$fp" ] && { w=C.UTF-8; legacy=1; }
         valid "$v" && valid "$w" || continue
-        if [ "$(print_fp "$f")" != "$fp" ] || [ "$(cur_value "$f" "$k")" != "$w" ]; then
+        if { [ $legacy = 0 ] && [ "$(print_fp "$f")" != "$fp" ]; } || [ "$(cur_value "$f" "$k")" != "$w" ]; then
             say "$f: $k changed since Hydra set it to $w: left as it is"
         elif have "$v"; then
             printf '%s\t%s\t%s\n' "$f" "$k" "$v" >> "$tmpd/back"
@@ -308,5 +348,12 @@ if [ -s "$tmpd/seen" ]; then
 else
     rm -f "$seen"
 fi
-[ $fell = 1 ] && echo LOCALE-FALLBACK || echo LOCALE-OK
+[ $fell = 1 ] && result=LOCALE-FALLBACK || result=LOCALE-OK
+# The stamp of this run (none while locales wait for a later run: that run must not be skipped)
+if [ $pending = 0 ] && stamp "$@" > "$tmpd/stamp" && grep -q "^/var/lib/dpkg/status " "$tmpd/stamp"; then
+    { echo "$result"; cat "$tmpd/stamp"; } > "$stampf.new" && mv -f "$stampf.new" "$stampf"
+else
+    rm -f "$stampf"
+fi
+echo "$result"
 exit 0

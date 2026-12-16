@@ -139,7 +139,7 @@ locale_present() {
     locale -a 2>/dev/null | grep -qxF "$n"
 }
 if [ -x /usr/libexec/hydra-locale-ensure ]; then
-    /usr/libexec/hydra-locale-ensure "$lang" >&3 2>&1
+    timeout 60 /usr/libexec/hydra-locale-ensure "$lang" >&3 2>&1
     locale_present "$lang" || say "ERROR: locale $lang could not be generated: C.UTF-8 used"
 elif ! locale_present "$lang"; then
     lbase=${lang%%.*}; lbase=${lbase%%@*}; lmod=; case $lang in *@*) lmod=@${lang#*@} ;; esac
@@ -161,7 +161,7 @@ if [ "$short" != en ] && command -v apt-get >/dev/null 2>&1; then
             install "language-pack-$short" "language-pack-kde-$short" >>"$log" 2>&1 \
             && echo "$(date '+%Y-%m-%d %H:%M:%S') language packs for $short installed" >>"$log"
         # (wave17 17-C: their locale-gen run rebuilds the locale archive from the lists: still there?)
-        [ -x /usr/libexec/hydra-locale-ensure ] && /usr/libexec/hydra-locale-ensure >>"$log" 2>&1
+        [ -x /usr/libexec/hydra-locale-ensure ] && timeout 300 /usr/libexec/hydra-locale-ensure >>"$log" 2>&1
     ) </dev/null >/dev/null 2>&1 &
 fi
 
