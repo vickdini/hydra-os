@@ -285,7 +285,7 @@ pub fn dhcp_input(c: usize, payload: &[u8]) {
         iface.set_dns_server(lease.dns_server);
         drop(iface);
         *DHCP_SERVER[c].lock() = lease.server_ip;
-        IFACE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        iface_changed();
         if c != ETH0 {
             println!("[net-server] {}: DHCP lease", nic::NAMES[c]); // wave16 GN
         }
@@ -739,7 +739,7 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
                 _ => return result(EINVAL),
             };
             let r = netns::NET.lock().add_pair_at(kind, ns, &na, peer_ns, &nb, a[3] as u32);
-            IFACE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            iface_changed();
             return match r {
                 Ok((ia, ib)) => reply([0, ia as u64, ib as u64, 0]),
                 Err(e) => result(e),
@@ -970,7 +970,7 @@ fn background(st: &mut State, poll_nic: [bool; CARDS]) {
     if now >= st.next_link && nic::is_present(ETH0) {
         st.next_link = now + IDLE_TICKS;
         // wave17 GF: a carrier change is a link change (IFF_RUNNING, rtnetlink RTM_NEWLINK)
-        if ifseq::moved(&mut st.link, nic::is_link_up(ETH0)) {
+        if ifseq::carrier_moved(&mut st.link, nic::link_status(ETH0)) {
             iface_changed();
         }
         // No address: try DHCP again now and then
@@ -1048,7 +1048,7 @@ fn cards_check(st: &mut State, now: u64, ask: bool) {
                     "[net-server] {}: adapter up, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}; DHCP",
                     nic::NAMES[c], m[0], m[1], m[2], m[3], m[4], m[5]
                 );
-                IFACE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                iface_changed();
                 *DHCP[c].lock() = DhcpClient::new();
                 st.next_dhcp[c] = now + DHCP_RETRY_TICKS;
                 dhcp_start(c);
@@ -1059,7 +1059,7 @@ fn cards_check(st: &mut State, now: u64, ask: bool) {
                 crate::net::arp::ARP_TABLE.lock().forget_card(c);
                 *DHCP[c].lock() = DhcpClient::new();
                 *DHCP_SERVER[c].lock() = [0; 4];
-                IFACE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                iface_changed();
             }
             nic::Change::Nothing => {
                 if nic::is_present(c) && nic::link(c) && iface(c).lock().ip() == [0; 4] && !DHCP[c].lock().busy() && now >= st.next_dhcp[c] {
@@ -1070,10 +1070,10 @@ fn cards_check(st: &mut State, now: u64, ask: bool) {
         }
     }
     // wave17 GF: carrier changes of the other cards (IFF_RUNNING)
-    for c in (ETH0 + 1)..CARDS {
-        if ifseq::moved(&mut st.carrier[c], nic::is_present(c) && nic::link(c)) {
-            iface_changed();
-        }
+    // (eth0's is `st.link`; the others' as refresh() last saw them: a lost poll keeps it)
+    let now_carrier: [Option<bool>; CARDS] = core::array::from_fn(|c| (c > ETH0).then(|| nic::is_present(c) && nic::link(c)));
+    if ifseq::carriers_moved(&mut st.carrier, now_carrier) {
+        iface_changed();
     }
     let default = iface::default_card();
     if default != st.default {
@@ -1082,7 +1082,7 @@ fn cards_check(st: &mut State, now: u64, ask: bool) {
                 Some(c) => println!("[net-server] default route now via {}", nic::NAMES[c]),
                 None => println!("[net-server] no default route"),
             }
-            IFACE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            iface_changed();
         }
         st.default = default;
     }

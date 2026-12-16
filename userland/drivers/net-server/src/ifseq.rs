@@ -36,6 +36,25 @@ pub fn served(label: u32, seq: &AtomicU64) {
     }
 }
 
+/// wave17 GF: a carrier answer `answer` for the carrier last seen `seen`: whether it
+/// changed. No answer (`None`: the driver did not reply) keeps the old value, so one lost
+/// poll does not flap the link (two spurious `RTM_NEWLINK`s).
+pub fn carrier_moved(seen: &mut bool, answer: Option<bool>) -> bool {
+    match answer {
+        Some(up) => moved(seen, up),
+        None => false,
+    }
+}
+
+/// [`carrier_moved`] for each card; whether any changed.
+pub fn carriers_moved<const N: usize>(seen: &mut [bool; N], now: [Option<bool>; N]) -> bool {
+    let mut any = false;
+    for (s, a) in seen.iter_mut().zip(now) {
+        any |= carrier_moved(s, a);
+    }
+    any
+}
+
 /// Notes `now` in `seen`; whether it differs from what was there (a carrier that went up or
 /// down, a change count not yet rung).
 pub fn moved<T: PartialEq + Copy>(seen: &mut T, now: T) -> bool {

@@ -1,7 +1,7 @@
 use crate::protocol::*;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use crate::ifseq::{changes_interfaces, moved, served};
+use crate::ifseq::{carrier_moved, carriers_moved, changes_interfaces, moved, served};
 
 /// The loop of 17-D's idle desktop: lx-net's notice round reads the lists; a read moving
 /// the count rings lx-net again.
@@ -68,4 +68,32 @@ fn one_change_one_round() {
         }
     }
     assert_eq!(rounds, 1);
+}
+
+/// A carrier answer changes the carrier seen; no answer (the driver did not reply) keeps it:
+/// one lost poll is no down/up flap.
+#[test]
+fn carrier_no_answer_keeps_old() {
+    let mut link = true;
+    assert!(!carrier_moved(&mut link, None));
+    assert!(link);
+    assert!(!carrier_moved(&mut link, Some(true)));
+    assert!(carrier_moved(&mut link, Some(false)));
+    assert!(!carrier_moved(&mut link, None));
+    assert!(!link);
+    assert!(carrier_moved(&mut link, Some(true)));
+}
+
+/// Per card: slots without an answer (eth0's, tracked apart; a lost poll) keep their value;
+/// any answered change is reported once.
+#[test]
+fn carriers_per_card() {
+    let mut seen = [false, true, false];
+    assert!(!carriers_moved(&mut seen, [None, None, None]));
+    assert!(!carriers_moved(&mut seen, [None, Some(true), Some(false)]));
+    assert!(carriers_moved(&mut seen, [None, None, Some(true)]));
+    assert_eq!(seen, [false, true, true]);
+    assert!(!carriers_moved(&mut seen, [Some(false), Some(true), Some(true)]));
+    assert!(carriers_moved(&mut seen, [None, Some(false), None]));
+    assert_eq!(seen, [false, false, true]);
 }
