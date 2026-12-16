@@ -895,12 +895,41 @@ impl KRec {
 
 /// An inode of a watch made on a path the server does not walk itself (a pseudo file
 /// system, a FUSE mount): a stand-in no event names, kept apart from pool inodes by its
-/// top bit; one per path.
-pub fn stand_in_ino(path: &[u8]) -> u64 {
+/// top bit; one per path of mount namespace `ns`.
+///
+/// wave17 GB (review 1): an absolute path counts as its lexical form (`//`, `.` and `..`
+/// folded, no trailing `/`), so `/media/x/../x/d/` and `/media/x/d` are one watch; the
+/// namespace is part of it, so a change made through one namespace's path does not reach a
+/// watch on the same path in another (a FUSE file's watch names its FUSE inode instead).
+pub fn stand_in_ino(ns: u32, path: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in path {
+    let mut put = |b: u8| {
         h ^= b as u64;
         h = h.wrapping_mul(0x100_0000_01b3);
+    };
+    for b in ns.to_le_bytes() {
+        put(b);
+    }
+    if path.first() == Some(&b'/') {
+        let mut parts: Vec<&[u8]> = Vec::new();
+        for p in path.split(|&b| b == b'/') {
+            match p {
+                b"" | b"." => {}
+                b".." => {
+                    parts.pop();
+                }
+                p => parts.push(p),
+            }
+        }
+        if parts.is_empty() {
+            put(b'/');
+        }
+        for p in parts {
+            put(b'/');
+            p.iter().for_each(|&b| put(b));
+        }
+    } else {
+        path.iter().for_each(|&b| put(b));
     }
     h | 1 << 63
 }

@@ -127,7 +127,7 @@ impl Xhci {
         for p in 1..=ports {
             let _ = self.control(di, 0x23, 3, PORT_POWER, p as u16, 0);
         }
-        sys::sleep_ms(power_on_ms.max(100) as u64);
+        self.nap(power_on_ms.max(100) as u64); // wave17 GB: input goes on meanwhile
         self.start_interrupt_eps(di);
         for p in 1..=ports {
             self.hub_port(slot, p);
@@ -191,7 +191,7 @@ impl Xhci {
             return;
         }
         // Debounce, then reset the port
-        sys::sleep_ms(100);
+        self.nap(100); // wave17 GB
         let Some(di) = self.dev_of_slot(hub_slot) else { return };
         match self.hub_port_status(di, port) {
             Some(st) if st & ST_CONNECTION != 0 => {}

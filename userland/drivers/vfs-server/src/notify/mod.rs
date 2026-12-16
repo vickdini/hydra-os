@@ -464,6 +464,8 @@ pub fn serve(cx: &Cx) -> Option<Answer> {
     };
     // (a walk vfs-server does not make itself: never for these calls, see `add_watch`)
     Some(match r {
+        // (wave17 GB, review 1: the walk asked a FUSE daemon: the call runs again from its answer)
+        Err(WAITS) => (0, crate::proto::LX_REPLY_PENDING),
         // (a path vfs-server does not walk itself: no instance of the kernel's to send it to)
         Err(e) if not_walked(e) => (EINVAL, 0),
         Ok(v) | Err(v) => (v, 0),
@@ -536,8 +538,11 @@ fn fan_init(cx: &Cx) -> Result<i64, i64> {
     }
 }
 
+/// wave17 GB (review 1): [`add_watch`] waits for a FUSE daemon's answer (see `serve`).
+const WAITS: i64 = i64::MIN + 0x5741;
+
 /// Whether `e` is an answer for a walk vfs-server leaves to another server (`/proc`,
-/// `/sys`, FUSE, a root outside the pool): the watch then names a stand-in inode.
+/// `/sys`, a root outside the pool): the watch then names a stand-in inode.
 fn not_walked(e: i64) -> bool {
     e == KERNEL || e < -4095
 }
@@ -574,7 +579,12 @@ fn add_watch(cx: &Cx) -> Result<i64, i64> {
     });
     let (ino, is_dir) = match found {
         Ok(v) => v,
-        Err(e) if not_walked(e) => (stand_in_ino(&path), true),
+        // wave17 GB (review 1): a FUSE mount's file: the walk asks the daemon what it does not
+        // know yet and the call runs again (`crate::rerun`): the watch names the FUSE inode, so
+        // writes and attribute changes reach it (and its directory's watch) whatever path,
+        // descriptor or namespace it was made through
+        Err(e) if crate::fuse::is_miss(e) && crate::fuse::wait_miss(e, &cx.c) => return Err(WAITS),
+        Err(e) if not_walked(e) => (stand_in_ino(cx.c.mnt_ns as u32, &path), true),
         Err(e) => return Err(e),
     };
     with(|st| {
@@ -1176,3 +1186,51 @@ pub fn counts() -> (usize, usize, usize, usize, u64, u64) {
     });
     (a, b, c, d, EVENTS.load(Ordering::Relaxed), QUESTIONS.load(Ordering::Relaxed))
 }
+
+// wave17 GB begin: the events of changes in FUSE mounts
+//
+// A name change in a FUSE mount (create, mkdir, unlink, rmdir, rename, ...) is the daemon's:
+// no zfs-server reply carries its events. The call notes them when it sends the operation
+// ([`fuse_started`]); the daemon's answer queues them on success ([`fuse_done`], from the
+// FUSE engine's answer), as Linux's VFS does after the file system said yes. Before, a
+// directory of a USB stick watched by Dolphin (KDirWatch, inotify) never heard of a file
+// copied there or deleted.
+
+/// One event of a FUSE change: inode (a directory for named events), mask, cookie, name.
+pub type FuseEvent = (u64, u32, u32, Vec<u8>);
+
+/// Changes sent to a daemon and not answered yet: call id -> (pid, tid, events).
+static FUSE_PENDING: YLock<BTreeMap<u64, (u32, u32, Vec<FuseEvent>)>> = YLock::new(BTreeMap::new());
+/// The next rename cookie of FUSE changes (high values: zfs-server's are small).
+static FUSE_COOKIE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0x8000_0000);
+
+/// A rename cookie for a FUSE rename's pair of events.
+pub fn fuse_cookie() -> u32 {
+    FUSE_COOKIE.fetch_add(1, Ordering::Relaxed) | 0x8000_0000
+}
+
+/// Call `id` (made by `who`) sent a change to a daemon: `events` are queued when it succeeds.
+pub fn fuse_started(id: u64, who: &Ctx, events: Vec<FuseEvent>) {
+    if events.is_empty() || !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let mut p = FUSE_PENDING.lock();
+    // (answers that never come: an aborted connection; at most 256 kept)
+    while p.len() >= 256 {
+        let Some(&k) = p.keys().next() else { break };
+        p.remove(&k);
+    }
+    p.insert(id, (who.pid, who.tid, events));
+}
+
+/// The daemon answered call `id`'s change (`ok`: it succeeded): its events go out.
+pub fn fuse_done(id: u64, ok: bool) {
+    let Some((pid, tid, events)) = FUSE_PENDING.lock().remove(&id) else { return };
+    if !ok || !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    for (ino, mask, cookie, name) in &events {
+        dispatch(Src::Zfs { ino: *ino, mask: *mask, cookie: *cookie, name }, pid, tid);
+    }
+}
+// wave17 GB end

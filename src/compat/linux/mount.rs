@@ -608,6 +608,57 @@ fn served_source_in(dirfd: i64, path: &[u8]) -> Option<String> {
     super::vfs::served_by_name(&abs).then_some(abs)
 }
 
+// wave17 GB begin
+/// Whether directory `ino` is a mount point in the caller's mount namespace: `rmdir`,
+/// `unlink` and `rename` of it (or over it) fail with `EBUSY`, as Linux's
+/// `is_local_mountpoint` (before, the pool's directory went and the mount stayed on a name
+/// nobody could unmount any more). The initial namespace's mounts are its FUSE mounts and
+/// the fixed layout's (`/proc`, `/sys`, `/sys/fs/cgroup`, `/dev`, `/dev/pts`, `/run`); a
+/// mount that went (also `umount -l`: its record goes at once) leaves its directory free.
+pub fn is_local_mountpoint(ino: u64) -> bool {
+    if ino == 0 {
+        return false;
+    }
+    let id = current_ns_id();
+    if id == 0 {
+        return super::fuse::ns0_is_mountpoint(ino) || is_fixed_mountpoint(ino);
+    }
+    let Some(t) = table(id) else { return false };
+    let t = t.lock();
+    t.mounts.iter().flatten().any(|m| m.parent != 0 && m.mountpoint == ino)
+}
+
+/// wave17 GB: the block device (as `stat` encodes it) of FUSE connection `conn` mounted as
+/// `fuseblk` in some namespace other than the initial one (0: none).
+pub fn fuse_blk_dev(conn: u16) -> u64 {
+    let tables: Vec<Arc<Mutex<MountNs>>> = NAMESPACES.lock().values().cloned().collect();
+    for t in tables {
+        let t = t.lock();
+        if let Some(m) = t.mounts.iter().flatten().find(|m| super::fuse::is_fuse(m.root) && super::fuse::conn_of(m.root) == conn) {
+            return super::fuse::blk_dev(&m.fstype, &m.source);
+        }
+    }
+    0
+}
+
+/// Whether `ino` is the pool directory of one of the initial namespace's fixed mounts
+/// (each looked up until found, then kept: the layout never changes, and none of them can
+/// go; review 2: a lookup that failed early, before the tree was there, is tried again).
+fn is_fixed_mountpoint(ino: u64) -> bool {
+    use core::sync::atomic::AtomicU64;
+    const PATHS: [&str; 6] = ["/proc", "/sys", "/sys/fs/cgroup", "/dev", "/dev/pts", "/run"];
+    static FIXED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    PATHS.iter().zip(FIXED.iter()).any(|(p, f)| {
+        let mut v = f.load(Ordering::Relaxed);
+        if v == 0 {
+            v = ZfsClient::lookup(p).map_or(0, |r| r.0);
+            f.store(v, Ordering::Relaxed);
+        }
+        v != 0 && v == ino
+    })
+}
+// wave17 GB end
+
 /// Whether `raw` (a path as the caller wrote it) is the mount point of a named mount: the
 /// mounted object is there itself, so it is not a link even when it shows a `/proc` link.
 pub fn is_named_mountpoint(raw: &str) -> bool {
@@ -1981,6 +2032,10 @@ pub struct VfsMount {
     pub mountpoint: u64,
     /// Its root object.
     pub root: u64,
+    /// wave17 GB: a FUSE mount of a block device (`fuseblk`): the device's number as
+    /// `stat` shows it (0: none). Linux's fuseblk files have the block device's `st_dev`;
+    /// KDE (`KFileSystemType`) looks it up in udev to tell a stick from a network mount.
+    pub dev: u32,
 }
 
 /// Whether named mount `m` is served somewhere else than where it is (what [`canonical`]
@@ -2033,7 +2088,8 @@ fn vfs_mount(m: &Mount) -> Option<VfsMount> {
         Kind::Tree { tmpfs: Some(_) } => VFS_TMPFS,
         Kind::Tree { tmpfs: None } => VFS_TREE,
     };
-    Some(VfsMount { kind, flags, parent: m.parent as u32, mountpoint: m.mountpoint, root })
+    let dev = super::fuse::blk_dev(&m.fstype, &m.source) as u32; // wave17 GB
+    Some(VfsMount { kind, flags, parent: m.parent as u32, mountpoint: m.mountpoint, root, dev })
 }
 
 /// The file service's view of table `t`; `None` when it cannot walk it.
@@ -2109,8 +2165,9 @@ pub fn vfs_table(ns: u64) -> Result<(u64, u32, Vec<VfsMount>), i64> {
     if ns == 0 {
         let gen = NS0_GEN.load(Ordering::Acquire);
         // (wave10 GV2, review 1: with their flags: nodev for device opens there)
-        let list = super::fuse::ns0_list_flags();
-        let mounts = list.iter().map(|&(mountpoint, root, flags)| VfsMount { kind: if super::fuse_svc::is_remote(root) { crate::ipc::protocol::LX_MNT_FUSE } else { VFS_KERNEL }, flags: flags as u32, parent: 0, mountpoint, root }).collect();
+        // (wave17 GB: and a stick's block device)
+        let list = super::fuse::ns0_snapshot();
+        let mounts = list.iter().map(|m| VfsMount { kind: if super::fuse_svc::is_remote(m.root) { crate::ipc::protocol::LX_MNT_FUSE } else { VFS_KERNEL }, flags: m.flags as u32, parent: 0, mountpoint: m.mountpoint, root: m.root, dev: super::fuse::blk_dev(&m.fstype, &m.source) as u32 }).collect();
         return Ok((gen, 0, mounts));
     }
     let gen = GENS.lock().get(&ns).map(|g| g.0).ok_or(ESRCH)?;

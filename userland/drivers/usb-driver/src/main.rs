@@ -13,8 +13,8 @@
 //! The supervisor starts it with `mmio=<phys> len=<bytes>` and, when the kernel routed the
 //! controller's message-signalled interrupt (MSI) to it, `irq=<line>`.
 //!
-//! One process owns the controller, so it serves two endpoints that share one call slot
-//! (the kernel lets one request at a time reach this driver):
+//! One process owns the controller, so it serves its endpoints through one request queue
+//! (the kernel queues the requests of all of them on the input endpoint):
 //! - [`ENDPOINT_INPUT_DEV`]: `MSG_INPUT_READ` services the controller's event ring
 //!   (finished interrupt transfers carry HID reports and hub status changes; port changes
 //!   plug devices in and out) and returns the input since the last request as 8-byte
@@ -23,6 +23,15 @@
 //! - [`ENDPOINT_USB_DISK`]: the block protocol of the disk drivers (`MSG_BLOCK_*`, 4 KiB
 //!   blocks, data in that endpoint's window), with `args[3]` naming the USB disk (0, 1,
 //!   ...); `MSG_BLOCK_LIST` describes the disks present (see the protocol).
+//!
+//! wave17 GB: input never waits for a disk. A USB stick may take seconds for a command (a
+//! slow write, a cache flush, a transfer that times out and is recovered); while this driver
+//! waits for the controller ([`Xhci::pause`], [`Xhci::nap`]) it also takes the requests that
+//! arrive ([`Xhci::pump`]): input requests and the supervisor's heartbeat are answered at
+//! once (the HID reports go on arriving through the event ring meanwhile), the others (a
+//! disk request, the USB device protocol's) wait until the current request is done
+//! ([`Xhci::deferred`]). The kernel wakes this driver's receive on its interrupt
+//! (`NOTIFY_IRQ`), so a wait for the controller is as short as with `irq_wait`.
 //!
 //! Keyboard lights (wave 12, CK): the kernel's state comes with each `MSG_INPUT_READ`
 //! (`args[0]`, [`INPUT_READ_LEDS`]); every boot keyboard whose lights show something else
@@ -49,8 +58,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{fence, Ordering};
 
 use hydra_rt::protocol::{ENDPOINT_INPUT_DEV, ENDPOINT_USB_DISK, INPUT_READ_LEDS, MSG_BLOCK_REPLY, MSG_INPUT_READ, MSG_INPUT_REPLY};
+use hydra_rt::protocol::{MSG_SUPERVISOR_PING, MSG_SUPERVISOR_PONG, RECV_POLL}; // wave17 GB
 use hydra_rt::protocol::ENDPOINT_USB_DEV; // wave16 GN
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
+use alloc::collections::VecDeque; // wave17 GB
 
 hydra_rt::entry!(main);
 
@@ -404,6 +415,21 @@ struct Xhci {
     /// The PORTSC value last logged for each root port.
     logged_sc: [u32; 256],
     // wave16 GM end
+    // wave17 GB begin: requests taken while waiting (see the module documentation)
+    /// Serving (the endpoints are registered): waits take requests too.
+    serving: bool,
+    /// Handling a request taken during a wait (its own waits do not take more).
+    pumping: bool,
+    /// Requests taken during a wait that are served after the current one, in order.
+    deferred: VecDeque<(u64, Message)>,
+    /// The input endpoint's window (the records of an input request).
+    input_window: *mut u8,
+    /// Keyboard lights asked for by an input request answered during a wait (sent with the
+    /// next input request served normally: a SET_REPORT needs the control endpoint).
+    leds_pending: Option<u8>,
+    /// Input requests answered during waits (for the log).
+    pumped: u64,
+    // wave17 GB end
 }
 
 // wave15 GU begin
@@ -646,7 +672,12 @@ impl Xhci {
     }
 
     /// Waits for the next event or 10 ms: the interrupt if there is one, else a sleep.
-    fn pause(&self) {
+    /// wave17 GB: while serving, requests that arrive meanwhile are taken ([`Xhci::pump`]).
+    fn pause(&mut self) {
+        if self.serving && !self.pumping {
+            self.pump();
+            return;
+        }
         match self.irq {
             Some(irq) => {
                 let _ = sys::irq_wait(irq, 1);
@@ -654,6 +685,85 @@ impl Xhci {
             None => sys::sleep_ms(1),
         }
     }
+
+    // wave17 GB begin
+    /// [`Xhci::pause`] while serving: waits at most 10 ms for the controller's interrupt (the
+    /// kernel raises `NOTIFY_IRQ` for this driver's receive) or a request. An input request
+    /// or a heartbeat is answered at once; any other request waits in [`Xhci::deferred`].
+    fn pump(&mut self) {
+        // The line is unmasked first: its next interrupt ends the receive below (an event the
+        // caller has not seen yet raised one before, whose notification is still pending)
+        // (review 1: without an interrupt only a look: the event ring is looked at again
+        // after a yield, not after a whole tick of 10 ms)
+        let wait = match self.irq {
+            Some(irq) => {
+                let _ = sys::irq_ack(irq);
+                1
+            }
+            None => RECV_POLL,
+        };
+        let Ok((id, msg)) = sys::svc_recv_notify(ENDPOINT_INPUT_DEV, wait) else { return };
+        if id == 0 {
+            if self.irq.is_none() {
+                sys::yield_now();
+            }
+            return; // the interrupt, or 10 ms
+        }
+        self.pumping = true;
+        let label = msg.label as u32;
+        if label == MSG_SUPERVISOR_PING {
+            let _ = sys::svc_reply(ENDPOINT_INPUT_DEV, id, &Message::new(MSG_SUPERVISOR_PONG as u64, [msg.args[0], 1, 0, 0]));
+        } else if label == MSG_INPUT_READ {
+            // The reports that came since the caller last looked
+            self.drain_events();
+            let reply = self.input_reply(&msg);
+            let _ = sys::svc_reply(ENDPOINT_INPUT_DEV, id, &reply);
+            self.pumped += 1;
+        } else {
+            self.deferred.push_back((id, msg));
+        }
+        self.pumping = false;
+    }
+
+    /// Waits `ms` milliseconds; while serving, input requests are answered meanwhile.
+    fn nap(&mut self, ms: u64) {
+        if !self.serving || self.pumping {
+            sys::sleep_ms(ms);
+            return;
+        }
+        let d = Deadline::after_ms(ms);
+        let mut looks = 0u32;
+        while !d.expired() {
+            self.drain_events();
+            self.pump();
+            // (without an interrupt the pump only looks, and yields: a wait that sleeps, not
+            // spins; review 2: as the kernel's window wait, yielding first, and a tick of
+            // 10 ms at a time only after a while)
+            looks += 1;
+            if self.irq.is_none() && looks > 256 {
+                sys::sleep_ms(1);
+            }
+        }
+    }
+
+    /// The answer to an input request: the records collected since the last one (into the
+    /// input window). Keyboard lights it asks for are noted ([`Xhci::leds_pending`]).
+    fn input_reply(&mut self, msg: &Message) -> Message {
+        if msg.args[0] & INPUT_READ_LEDS != 0 {
+            self.leds_pending = Some(msg.args[0] as u8 & 7);
+        }
+        let n = self.out.len().min(WINDOW_SIZE / 8);
+        if !self.input_window.is_null() {
+            let w = unsafe { core::slice::from_raw_parts_mut(self.input_window, WINDOW_SIZE) };
+            for (i, r) in self.out.drain(..n).enumerate() {
+                w[i * 8..i * 8 + 8].copy_from_slice(&r);
+            }
+        }
+        // wave16 GM: args[3] = 1 + the disk generation: the kernel looks at the USB disks
+        // again when it changes (a disk plugged in or pulled out)
+        Message::new(MSG_INPUT_REPLY as u64, [0, n as u64, self.devices.len() as u64, 1 + self.disk_generation as u64])
+    }
+    // wave17 GB end
 
     /// Issues a command and waits for its completion; returns the slot it reports.
     fn command(&mut self, param: u64, control: u32, ms: u64) -> Result<u32, &'static str> {
@@ -816,7 +926,7 @@ impl Xhci {
             return Ok(());
         }
         // Debounce: the connection must last 100 ms (USB 2.0 7.1.7.3)
-        sys::sleep_ms(100);
+        self.nap(100); // wave17 GB: input goes on meanwhile
         if self.portsc(port) & PORT_CCS == 0 {
             self.note_lost(port); // wave15 GU
             return Err("disconnected again");
@@ -828,7 +938,7 @@ impl Xhci {
         let mut enabled = false;
         for (i, wait) in [0u64, 50, 200].into_iter().enumerate() {
             if wait > 0 {
-                sys::sleep_ms(wait);
+                self.nap(wait); // wave17 GB
             }
             if self.portsc(port) & PORT_CCS == 0 {
                 // wave15 GU: kept: a USB 3 device that fell back to USB 2 leaves its USB 2
@@ -1760,6 +1870,14 @@ fn main(args: &[&str]) {
         warm_next: [0; 256],
         logged_sc: [0; 256],
         // wave16 GM end
+        // wave17 GB begin
+        serving: false,
+        pumping: false,
+        deferred: VecDeque::new(),
+        input_window: core::ptr::null_mut(),
+        leds_pending: None,
+        pumped: 0,
+        // wave17 GB end
     };
     println!(
         "[usb-driver] xHCI {}.{:02x} at {:#x}: {} ports, {} slots, {}-byte contexts, {}",
@@ -1830,41 +1948,59 @@ fn main(args: &[&str]) {
         println!("[usb-driver] ports (s: USB 3):{}", line);
     }
     // wave16 GM end
-    server.serve(|srv, msg| {
-        let label = msg.label as u32;
-        if label == MSG_INPUT_READ {
+    // wave17 GB begin: the request loop (requests taken during a wait come first, in order)
+    hc.input_window = server.window().as_mut_ptr();
+    hc.serving = true;
+    loop {
+        // (review 1: ports that changed while a disk command waited, whose input requests
+        // were answered without looking at them: handled before the next request, not only
+        // at the next input request this loop takes itself)
+        if !hc.port_changes.is_empty() || !hc.hub_changes.is_empty() {
             hc.housekeeping();
-            // wave12 CK: the keyboard lights the kernel keeps
+        }
+        let (id, msg) = match hc.deferred.pop_front() {
+            Some(r) => r,
+            None => match sys::svc_recv(ENDPOINT_INPUT_DEV) {
+                Ok(r) => r,
+                Err(_) => continue,
+            },
+        };
+        let label = msg.label as u32;
+        let reply = if label == MSG_SUPERVISOR_PING {
+            Message::new(MSG_SUPERVISOR_PONG as u64, [msg.args[0], 1, 0, 0])
+        } else if label == MSG_INPUT_READ {
+            hc.housekeeping();
+            // wave12 CK: the keyboard lights the kernel keeps (also those asked for by an
+            // input request answered during a wait)
             if msg.args[0] & INPUT_READ_LEDS != 0 {
-                hc.set_leds(msg.args[0] as u8 & 7);
+                hc.leds_pending = Some(msg.args[0] as u8 & 7);
+            }
+            if let Some(leds) = hc.leds_pending.take() {
+                hc.set_leds(leds);
             }
             if let Some(irq) = hc.irq {
                 let _ = sys::irq_ack(irq);
             }
-            let n = hc.out.len().min(WINDOW_SIZE / 8);
-            let w = srv.window();
-            for (i, r) in hc.out.drain(..n).enumerate() {
-                w[i * 8..i * 8 + 8].copy_from_slice(&r);
+            hc.input_reply(&msg)
+        } else if (0x2000..0x2010).contains(&label) {
+            match disk_window {
+                None => Message::new(MSG_BLOCK_REPLY as u64, [(-19i64) as u64, 0, 0, 0]),
+                Some(w) => {
+                    let window = unsafe { core::slice::from_raw_parts_mut(w, WINDOW_SIZE) };
+                    let reply = hc.block_request(&msg, window);
+                    if let Some(irq) = hc.irq {
+                        let _ = sys::irq_ack(irq);
+                    }
+                    reply
+                }
             }
-            // wave16 GM: args[3] = 1 + the disk generation: the kernel looks at the USB disks
-            // again when it changes (a disk plugged in or pulled out)
-            return Message::new(MSG_INPUT_REPLY as u64, [0, n as u64, hc.devices.len() as u64, 1 + hc.disk_generation as u64]);
-        }
-        if (0x2000..0x2010).contains(&label) {
-            let Some(w) = disk_window else {
-                return Message::new(MSG_BLOCK_REPLY as u64, [(-19i64) as u64, 0, 0, 0]);
-            };
-            let window = unsafe { core::slice::from_raw_parts_mut(w, WINDOW_SIZE) };
-            let reply = hc.block_request(msg, window);
-            if let Some(irq) = hc.irq {
-                let _ = sys::irq_ack(irq);
-            }
-            return reply;
-        }
-        // wave16 GN: the USB device protocol
-        if (0xB101..=0xB1FE).contains(&label) {
-            return hc.usbdev_request(&msg);
-        }
-        Message::new(MSG_INPUT_REPLY as u64, [(-38i64) as u64, 0, 0, 0])
-    })
+        } else if (0xB101..=0xB1FE).contains(&label) {
+            // wave16 GN: the USB device protocol
+            hc.usbdev_request(&msg)
+        } else {
+            Message::new(MSG_INPUT_REPLY as u64, [(-38i64) as u64, 0, 0, 0])
+        };
+        let _ = sys::svc_reply(ENDPOINT_INPUT_DEV, id, &reply);
+    }
+    // wave17 GB end
 }

@@ -130,6 +130,21 @@ pub mod service {
         WindowGuard(endpoint)
     }
 
+    /// wave17 GB: a quiet hold (queued calls) is a hold like any other here.
+    pub fn hold_window_queued(endpoint: u32) -> WindowGuard {
+        hold_window(endpoint)
+    }
+
+    /// wave17 GB: a queued call is answered like a hand-off here.
+    pub fn call_queued_uninterruptible(endpoint: u32, request: Message, timeout_ticks: u64) -> Result<Message, i64> {
+        call(endpoint, request, timeout_ticks)
+    }
+
+    /// wave17 GB: nothing is ever abandoned here (calls are answered at once).
+    pub fn abandoned_by(_endpoint: u32, _caller: u64) -> bool {
+        false
+    }
+
     pub fn call(endpoint: u32, request: Message, _timeout_ticks: u64) -> Result<Message, i64> {
         CALLS.with_borrow_mut(|v| v.push((endpoint, request.label, [request.args[0], request.args[1], request.args[2], request.args[3]])));
         if !is_online(endpoint) {

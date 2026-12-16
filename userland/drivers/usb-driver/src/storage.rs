@@ -24,7 +24,7 @@ use hydra_rt::protocol::{
 use hydra_rt::blockunits::{self, DiskSet, PoolView, Units};
 use hydra_rt::Message;
 
-use crate::{println, sys, Deadline, Dma, Ring, Xhci, CC_SHORT_PACKET, CC_STALL, CC_SUCCESS, DEV_IN_CTX, PAGE, TRB_CH, TRB_CONFIGURE_EP, TRB_IOC, TRB_ISP, TRB_NORMAL};
+use crate::{println, Deadline, Dma, Ring, Xhci, CC_SHORT_PACKET, CC_STALL, CC_SUCCESS, DEV_IN_CTX, PAGE, TRB_CH, TRB_CONFIGURE_EP, TRB_IOC, TRB_ISP, TRB_NORMAL};
 
 /// Block 0 of a pool written to a whole disk starts with this (`VDEV_LABEL_MAGIC`).
 const POOL_LABEL_MAGIC: [u8; 8] = *b"HYDRAZF2";
@@ -267,7 +267,7 @@ impl Xhci {
         self.disks[disk] = slot;
         // Some sticks answer SCSI commands only a moment after being configured (Linux
         // waits a second before its first one)
-        sys::sleep_ms(100);
+        self.nap(100); // wave17 GB: input goes on meanwhile
         self.identify(di)?;
         self.probe_medium(di, 3000);
         let s = self.msd(di);
@@ -586,7 +586,7 @@ impl Xhci {
                 }
                 Err(e) => {
                     println!("[usb-driver] {}: INQUIRY failed: {}", self.loc(di), e);
-                    sys::sleep_ms(500);
+                    self.nap(500); // wave17 GB
                 }
             }
         }
@@ -639,7 +639,7 @@ impl Xhci {
                 println!("[usb-driver] {}: the medium does not become ready", self.loc(di));
                 return;
             }
-            sys::sleep_ms(100);
+            self.nap(100); // wave17 GB
         }
         let mut cap = None;
         for _ in 0..3 {
@@ -650,7 +650,7 @@ impl Xhci {
                 }
                 Err(e) => println!("[usb-driver] {}: READ CAPACITY: {}", self.loc(di), e),
             }
-            sys::sleep_ms(50);
+            self.nap(50); // wave17 GB
         }
         let Some((sectors, sector_size)) = cap else { return };
         if sector_size < 512 || sector_size > 4096 || 4096 % sector_size != 0 {
@@ -713,7 +713,7 @@ impl Xhci {
                     }
                 }
                 Err(ScsiError::Sense(UNIT_ATTENTION, ..)) if tries < 5 => {}
-                Err(ScsiError::Sense(NOT_READY, asc, _)) if asc != 0x3A && tries < 20 => sys::sleep_ms(100),
+                Err(ScsiError::Sense(NOT_READY, asc, _)) if asc != 0x3A && tries < 20 => self.nap(100), // wave17 GB
                 Err(ScsiError::Transport(e)) if tries < 3 && e != "the device is gone" => {}
                 Err(ScsiError::Sense(MEDIUM_ERROR, ..)) if tries < 2 => {}
                 Err(e) => return Err(e),

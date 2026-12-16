@@ -259,12 +259,14 @@ pub fn release(ino: u64) {
 
 /// The directory `ino` was found in and its name there (`None` for a root).
 pub fn name_of(ino: u64) -> Option<(u64, Vec<u8>)> {
-    let mut out = alloc::vec![0u8; 8 + 256];
+    // (wave17 GB, review 2: room for any name a daemon gives, a FAT name's 255 UTF-16
+    // characters as UTF-8 too; a longer answer is no name, not a cut one)
+    let mut out = alloc::vec![0u8; 8 + 4096];
     let n = op(FUSE_OP_NAME_OF, [ino, 0, 0, 0, 0], &[], &mut out).ok()? as usize;
-    if n < 8 {
+    if n < 8 || n > out.len() {
         return None;
     }
-    Some((u64_at(&out, 0), out[8..n.min(out.len())].to_vec()))
+    Some((u64_at(&out, 0), out[8..n].to_vec()))
 }
 
 /// The directory `ino` was found in (a root: itself).

@@ -254,7 +254,9 @@ impl CharDevice for BlockFile {
             return Some(0);
         }
         let n = (buf.len() as u64).min(self.len - offset) as usize;
-        Some(match blockdev::read_at(self.disk, self.start + offset, &mut buf[..n]) {
+        // wave17 GB: a program's read holds no kernel lock: a USB disk's requests are queued
+        // calls (the system goes on while a slow stick works)
+        Some(match blockdev::queued_io(|| blockdev::read_at(self.disk, self.start + offset, &mut buf[..n])) {
             Ok(n) => n as i64,
             Err(e) => e,
         })
@@ -274,7 +276,8 @@ impl CharDevice for BlockFile {
             return Some(-28); // ENOSPC
         }
         let n = (data.len() as u64).min(self.len - offset) as usize;
-        Some(match blockdev::write_at(self.disk, self.start + offset, &data[..n]) {
+        // wave17 GB: as in `pread`
+        Some(match blockdev::queued_io(|| blockdev::write_at(self.disk, self.start + offset, &data[..n])) {
             Ok(n) => {
                 self.dirty.store(true, core::sync::atomic::Ordering::Relaxed);
                 n as i64
@@ -415,7 +418,7 @@ impl CharDevice for BlockFile {
         if !blockdev::alive(self.disk, self.id) {
             return Some(EIO); // wave16 GM: pulled out
         }
-        Some(blockdev::flush(self.disk).map_or_else(|e| e, |_| 0))
+        Some(blockdev::queued_io(|| blockdev::flush(self.disk)).map_or_else(|e| e, |_| 0)) // wave17 GB: as in `pread`
     }
 
     fn stat(&self) -> LinuxStat {

@@ -94,6 +94,7 @@ const EAGAIN: i64 = -11;
 const EACCES: i64 = -13;
 const EFAULT: i64 = -14;
 const EEXIST: i64 = -17;
+const EBUSY: i64 = -16; // wave17 GB
 const ENOTDIR: i64 = -20;
 const EISDIR: i64 = -21;
 const EINVAL: i64 = -22;
@@ -2059,6 +2060,14 @@ fn rename_at(olddir: i64, oldp: u64, newdir: i64, newp: u64, flags: u64) -> i64 
                 return Err(EACCES);
             }
         }
+        // wave17 GB (review 1): a mount point is not moved, and nothing replaces one (EBUSY)
+        for (d, n) in [(sdir, &sname), (ddir, &dname)] {
+            if let Ok(v) = zfs(|s| s.lookup(d, n)) {
+                if super::mount::is_local_mountpoint(v) {
+                    return Err(EBUSY);
+                }
+            }
+        }
         // The sticky bit protects the entry moved away and the one it would replace
         if let Ok(src) = zfs(|s| s.lookup(sdir, &sname)) {
             if sticky_denied(sdir, src, c.euid)? {
@@ -3153,6 +3162,10 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
                 let right = if rmdir { super::landlock::REMOVE_DIR } else { super::landlock::REMOVE_FILE };
                 super::landlock::check_dir(dir, right)?;
                 if let Ok(victim) = zfs(|s| s.lookup(dir, name)) {
+                    // wave17 GB: a mount point stays (Linux: EBUSY)
+                    if super::mount::is_local_mountpoint(victim) {
+                        return Err(EBUSY);
+                    }
                     if sticky_denied(dir, victim, c.euid)? {
                         return Err(EPERM);
                     }

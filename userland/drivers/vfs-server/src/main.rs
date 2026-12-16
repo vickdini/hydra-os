@@ -226,7 +226,9 @@ fn main(args: &[&str]) {
 pub fn rerun(call: &LxCall) {
     let cx = Cx::from_call(call, core::ptr::null_mut());
     // (wave11 GF: the mount calls wait for a FUSE daemon too)
-    let (r, flags) = calls::serve(&cx).or_else(|| mountcalls::serve(&cx)).unwrap_or((ENOSYS, 0));
+    // (wave17 GB, review 1: and inotify_add_watch on a FUSE file, `notify::add_watch`)
+    let watch = || if call.nr == 254 { notify::serve(&cx).inspect(|_| svcrt::objs::flush()) } else { None };
+    let (r, flags) = watch().or_else(|| calls::serve(&cx)).or_else(|| mountcalls::serve(&cx)).unwrap_or((ENOSYS, 0));
     if flags & LX_REPLY_PENDING != 0 {
         return;
     }

@@ -1257,7 +1257,7 @@ pub fn rerunnable(nr: u64) -> bool {
     matches!(nr, 4 | 6 | 262 | 332 | 21 | 269 | 439 | 89 | 267 | 2 | 257 | 137)
         || matches!(nr, 138 | 85 | 80 | 81 | 90 | 268 | 452 | 91 | 92 | 94 | 260 | 93 | 76 | 77 | 280 | 132 | 235 | 261 | 83 | 258 | 133 | 259 | 88 | 266 | 87 | 84 | 263 | 82 | 264 | 316 | 86 | 265 | 188..=199)
         // (and the mount calls: bind mounts of FUSE directories, flatpak's documents)
-        || matches!(nr, 155 | 161 | 165 | 166)
+        || matches!(nr, 155 | 161 | 165 | 166 | 254) // (wave17 GB: and inotify_add_watch: its watch names the FUSE inode)
 }
 
 /// For the pool's back end: a FUSE node is never its (the kernel answers).
@@ -1953,6 +1953,7 @@ fn count_open(c: &mut Conn, how: &How, out: &[u8]) {
 /// The program's answer to change `id` from the reply (`r`, `out`), with what follows it
 /// (the handle, the caches); `None`: the call was run again instead.
 fn then_result(id: u64, r: i64, out: &[u8], t: Then) -> Option<i64> {
+    crate::notify::fuse_done(id, r >= 0); // wave17 GB: the change's inotify events
     if r < 0 {
         if let (How::Fd { again: Some(call), .. }, -17) = (&t.how, r) {
             // (review 12: a daemon that says EEXIST to CREATE and ENOENT to LOOKUP: EIO after

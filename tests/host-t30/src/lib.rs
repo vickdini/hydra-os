@@ -1254,6 +1254,7 @@ pub mod compat {
                 pub parent: u32,
                 pub mountpoint: u64,
                 pub root: u64,
+                pub dev: u32,
             }
             /// *stub* wave10 GV1: mount 7 of namespace 5 is tmpfs 3.
             pub fn tmpfs_of(ns: u64, mnt: usize) -> Option<u32> {
@@ -1465,6 +1466,10 @@ pub mod task {
     /// The clock moves instead.
     pub fn sleep_ms(ms: u64) {
         crate::world::NOW_NS.fetch_add(ms * 1_000_000, Ordering::AcqRel);
+    }
+    /// The clock moves to `deadline_ns` (wave17 GB).
+    pub fn sleep_until_ns(deadline_ns: u64) {
+        crate::world::NOW_NS.fetch_max(deadline_ns, Ordering::AcqRel);
     }
     pub fn exit() -> ! {
         panic!("task::exit")
