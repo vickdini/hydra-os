@@ -213,11 +213,13 @@ for it: the mouse froze for as long as 13.8 s during a copy. Two changes:
   window then). A hand-off to a pool-less disk takes only the driver's window, never the
   file server's (`blockdev::hold_windows`, decided once per call), and the kernel's
   partition probe reads a stick with queued calls too: a slow stick holds no file I/O
-  back. A task that holds windows while it waits for another task's window does not hold
-  other tasks back meanwhile (`service::WINDOW_WAITERS`, looked at again whenever the
-  holder changes): the holder and its driver must run to finish. Waiters queue: the task
-  waiting longest takes the window next (`WINDOW_WANTED`), so a program streaming queued
-  writes cannot starve a hand-off caller; a waiter yields 1024 times, then sleeps a tick
+  back. A task that holds windows while it waits for a window a queued caller holds does
+  not hold other tasks back meanwhile (`service::WINDOW_WAITERS`, looked at again whenever
+  the holder changes): the holder and its driver must run to finish. A queued caller does
+  not take a window before the task waiting longest for it (`WINDOW_WANTED`), so a program
+  streaming queued writes cannot starve a hand-off caller (hand-off callers take a free
+  window at once, as before: queueing them too left windows idle while the next in line
+  was not running, and the pointer stalled for a second); a waiter yields 1024 times, then sleeps a tick
   between looks. Before, a FUSE daemon's last flush at exit, or the kernel's change task
   (file server's window held, reading the disks after a writer closed one), against a
   program writing to the stick stalled the system (no progress at all, or about 1 MiB/s).

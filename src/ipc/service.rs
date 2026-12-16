@@ -643,14 +643,16 @@ pub fn window(endpoint: u32) -> Option<&'static mut [u8]> {
 static WINDOW_HOLDERS: Mutex<alloc::collections::BTreeMap<u32, (u64, u32, bool)>> = Mutex::new(alloc::collections::BTreeMap::new());
 /// Windows held by holders that are not quiet (a lock-free check for [`window_held_by_other`]).
 static WINDOWS_HELD: AtomicU32 = AtomicU32::new(0);
-/// wave17 GB: tasks that wait (preemptible, outside the kernel lock) for a window another
-/// task has: their own windows hold no other task back meanwhile.
+/// wave17 GB: tasks that wait (preemptible, outside the kernel lock) for a window a quiet
+/// holder has: their own windows hold no other task back meanwhile (looked at again on each
+/// holder change).
 /// The quiet holder (a USB disk's queued call) needs its driver and itself to run in the
 /// kernel to finish; held back by the waiter's windows, neither did: the kernel's change task
 /// (file server window, reading the disks) against a program writing to the stick, and a
 /// FUSE daemon's last flush at its exit, stalled the system (2026-12-16).
 static WINDOW_WAITERS: Mutex<alloc::vec::Vec<u64>> = Mutex::new(alloc::vec::Vec::new());
-/// wave17 GB: by endpoint, the task that waits longest for its window (it takes it next).
+/// wave17 GB: by endpoint, the task that waits longest for its window: a queued caller
+/// (quiet) does not take the window before it (hand-off callers do).
 static WINDOW_WANTED: Mutex<alloc::collections::BTreeMap<u32, u64>> = Mutex::new(alloc::collections::BTreeMap::new());
 
 /// Runs `f` on the window holders with interrupts off: the lock is taken where interrupts
@@ -681,15 +683,30 @@ pub fn hold_window_queued(endpoint: u32) -> WindowGuard {
     hold_window_as(endpoint, true)
 }
 
+/// Task `me` is in [`WINDOW_WAITERS`] (`on`) or not (callers hold the holders' lock).
+fn waiter(me: u64, on: bool) {
+    let mut w = WINDOW_WAITERS.lock();
+    match (on, w.iter().position(|&t| t == me)) {
+        (true, None) => w.push(me),
+        (false, Some(i)) => {
+            w.swap_remove(i);
+        }
+        _ => {}
+    }
+}
+
 fn hold_window_as(endpoint: u32, quiet: bool) -> WindowGuard {
     let me = crate::task::SCHEDULER.lock().current_task_id().0;
     loop {
         let taken = holders(|h| {
-            // wave17 GB: the first task that found the window taken has it next (a queued
-            // caller writing a stick takes the window again between its requests: a hand-off
-            // caller waiting for it could wait for a whole copy)
+            // wave17 GB: a queued caller lets the first task that found the window taken
+            // have it first (a queued caller writing a stick takes the window again between
+            // its requests: a hand-off caller waiting for it could wait for a whole copy);
+            // hand-off callers take a free window as before (review 1, second pass: making
+            // them queue too left windows idle while the next in line was not running, and
+            // the desktop's pointer stalled for a second)
             let mut wanted = WINDOW_WANTED.lock();
-            let turn = wanted.get(&endpoint).map_or(true, |&t| t == me);
+            let turn = !quiet || wanted.get(&endpoint).map_or(true, |&t| t == me);
             let taken = match h.get_mut(&endpoint) {
                 Some((t, d, _)) if *t == me => {
                     *d += 1;
@@ -711,15 +728,10 @@ fn hold_window_as(endpoint: u32, quiet: bool) -> WindowGuard {
             } else {
                 wanted.entry(endpoint).or_insert(me);
             }
-            // wave17 GB: a waiting task's windows hold no other task back meanwhile
-            let mut w = WINDOW_WAITERS.lock();
-            match (taken, w.iter().position(|&t| t == me)) {
-                (false, None) => w.push(me),
-                (true, Some(i)) => {
-                    w.swap_remove(i);
-                }
-                _ => {}
-            }
+            // wave17 GB: while it waits for a quiet holder, a task's windows hold no other
+            // task back (the holder and its driver must run to let go)
+            let quiet_holder = !taken && h.get(&endpoint).is_some_and(|&(_, _, q)| q);
+            waiter(me, quiet_holder);
             taken
         });
         if taken {
@@ -738,7 +750,10 @@ fn hold_window_as(endpoint: u32, quiet: bool) -> WindowGuard {
             loop {
                 let (holder, turn) = holders(|h| {
                     let wanted = WINDOW_WANTED.lock();
-                    (h.get(&endpoint).map(|&(_, _, q)| q), wanted.get(&endpoint).map_or(true, |&t| t == me))
+                    let holder = h.get(&endpoint).map(|&(_, _, q)| q);
+                    // (review 1: looked at again whenever the holder changes)
+                    waiter(me, holder == Some(true));
+                    (holder, !quiet || wanted.get(&endpoint).map_or(true, |&t| t == me))
                 });
                 match holder {
                     None if turn => break,
