@@ -94,6 +94,10 @@ fn procs_text(group: &str) -> String {
     let mut text = String::new();
     let procs = super::proc::PROCS.lock();
     for p in procs.values().filter(|p| !p.zombie && p.cgroup.as_deref().unwrap_or("") == group) {
+        // (seen, then numbered: a jail hides processes, not the numbers it shows)
+        if !view.sees(&*procs, p.pid) {
+            continue;
+        }
         match view.outward(&*procs, p.pid) {
             0 => {}
             id => text.push_str(&alloc::format!("{}\n", id)),

@@ -110,6 +110,10 @@ pub mod procview_kernel;
 pub(crate) fn cached_view() -> Option<procview::ProcView> {
     None
 }
+/// *stub* wave17 G17-A review: no identity cache on the host.
+pub(crate) fn cached_tgid() -> Option<u64> {
+    None
+}
 // wave10 G8-1: the tracing calls' rule and the kernel's half of their decisions (real)
 #[path = "../../../src/lx/ptrace_rules.rs"]
 pub mod ptrace_rules;

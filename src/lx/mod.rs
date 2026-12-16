@@ -2161,6 +2161,20 @@ fn ident_of(tid: u64) -> Option<Ident> {
 pub(crate) fn cached_view() -> Option<procview::ProcView> {
     x86_64::instructions::interrupts::without_interrupts(|| ident().map(|e| e.view))
 }
+
+/// The calling thread's process ID from this CPU's identity cache only (never filling it,
+/// no lock: callers may hold the scheduler); `None` when the cache does not hold it.
+/// (wave17 G17-A review: `limits::nofile`)
+pub(crate) fn cached_tgid() -> Option<u64> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let cpu = crate::arch::percpu::cpu().min(crate::arch::smp::MAX_CPUS - 1);
+        let epoch = crate::compat::linux::ident_epoch();
+        let tid = crate::task::CURRENT_TID.load(Ordering::Acquire);
+        // SAFETY: this CPU's own entry, interrupts off
+        let e = unsafe { &*IDENT.0[cpu].get() };
+        (tid != 0 && e.tid == tid && e.epoch == epoch).then_some(e.tgid)
+    })
+}
 // wave17 G17-A end
 
 /// The calling thread's identity for a forwarded call, from this CPU's cache when nothing

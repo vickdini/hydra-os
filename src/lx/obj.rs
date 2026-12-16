@@ -899,7 +899,12 @@ pub fn obj_ctl(op: u64, a: u64, b: u64, c: u64) -> i64 {
             // wave17 G17-A review: pidfd_open names the process by its view ID: inward
             let named = b & LX_OBJ_PROC_NAMED != 0;
             let a = if named {
-                let Some(client) = crate::lx::client_of(b & !LX_OBJ_PROC_NAMED) else { return ESRCH };
+                // (the asking service's own request only)
+                let req = b & !LX_OBJ_PROC_NAMED;
+                if crate::ipc::protocol::lx_req_svc(req) != h {
+                    return ESRCH;
+                }
+                let Some(client) = crate::lx::client_of(req) else { return ESRCH };
                 let Some(tgid) = crate::task::SCHEDULER.lock().with_task_mut(crate::task::TaskId(client), |t| t.tgid) else { return ESRCH };
                 let view = crate::lx::procview_kernel::view_of_process(tgid);
                 if a == 0 || a > i32::MAX as u64 {

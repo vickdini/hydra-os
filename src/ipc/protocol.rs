@@ -1093,7 +1093,9 @@ pub const LX_PIDVIEW_IN_VIEW: u64 = 1 << 61;
 /// A process view as one word: the init of its PID namespace (a system-wide ID, below
 /// 2^32) and its jail (below 2^29) above it; 0: the host's view.
 pub const fn pidview_word(init: u64, jail: u32) -> u64 {
-    (init & 0xFFFF_FFFF) | ((jail as u64 & 0x1FFF_FFFF) << 32)
+    // (an init past 32 bits is not aliased onto another: the view of nobody instead)
+    let init = if init > 0xFFFF_FFFF { LX_PIDVIEW_NOBODY } else { init };
+    init | ((jail as u64 & 0x1FFF_FFFF) << 32)
 }
 
 /// An init no task is ([`pidview_word`]): a view in which nothing has a number (every pid

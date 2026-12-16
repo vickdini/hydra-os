@@ -146,10 +146,28 @@ fn current_pid() -> Option<u64> {
     s.current_task_mut(|t| t.tgid)
 }
 
+/// `f` of the calling process's limits (`Ok(None)`: it has none), found without waiting
+/// for the scheduler (callers may hold it): by the running thread's ID (a process's first
+/// thread), else this CPU's identity cache, else the scheduler if free. `Err`: none of
+/// them could tell (another thread, a cold cache and a busy scheduler at once).
+/// (wave17 G17-A review: a busy scheduler no longer lifts a process's `RLIMIT_NOFILE`)
+fn with_own<R>(f: impl Fn(&Proc) -> R) -> Result<Option<R>, ()> {
+    let tid = crate::task::CURRENT_TID.load(core::sync::atomic::Ordering::Acquire);
+    if tid != 0 {
+        if let Some(p) = PROCS.lock().get(&tid) {
+            return Ok(Some(f(p)));
+        }
+    }
+    let pid = crate::lx::cached_tgid().or_else(current_pid).ok_or(())?;
+    Ok(PROCS.lock().get(&pid).map(f))
+}
+
 /// The calling process's soft `RLIMIT_NOFILE` (descriptors below it may be allocated).
 pub fn nofile() -> usize {
-    let Some(pid) = current_pid() else { return crate::fs::MAX_FDS };
-    PROCS.lock().get(&pid).map_or(1024, |p| p.limits[RLIMIT_NOFILE].0.min(crate::fs::MAX_FDS as u64) as usize)
+    match with_own(|p| p.limits[RLIMIT_NOFILE].0.min(crate::fs::MAX_FDS as u64) as usize) {
+        Ok(n) => n.unwrap_or(1024),
+        Err(()) => crate::fs::MAX_FDS,
+    }
 }
 
 /// The calling process's soft `RLIMIT_FSIZE` (`u64::MAX`: none).

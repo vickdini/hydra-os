@@ -297,7 +297,12 @@ pub mod glue {
             crate::lx::procview_kernel::view_of_process(id & !LX_PIDVIEW_OF_PROCESS)
         } else if id & LX_PIDVIEW_GET_VIEW != 0 {
             // (wave17 G17-A review: the caller's view itself, as one word)
-            let Some(client) = crate::lx::client_of(id & !LX_PIDVIEW_GET_VIEW) else { return ESRCH };
+            // (the asking service's own request only)
+            let req = id & !LX_PIDVIEW_GET_VIEW;
+            if crate::ipc::protocol::lx_req_svc(req) != h {
+                return ESRCH;
+            }
+            let Some(client) = crate::lx::client_of(req) else { return ESRCH };
             let Some(tgid) = crate::task::SCHEDULER.lock().with_task_mut(TaskId(client), |t| t.tgid) else { return ESRCH };
             let v = crate::lx::procview_kernel::view_of_process(tgid);
             return pidview_word(v.init().unwrap_or(0), v.jail()) as i64;
