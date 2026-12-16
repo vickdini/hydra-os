@@ -488,7 +488,19 @@ def esp_read(img_spec, path):
 
 
 def boot_entry(disk):
-    """Adds the UEFI boot entry "Hydra" first in the boot order. Returns a NOTE text or None."""
+    """Adds the UEFI boot entry "Hydra" first in the boot order. Returns a NOTE text or None.
+    Never fails the installation: the disk is written and checked by now (wave17 17-C: an I/O
+    error reading /sys/firmware/efi/efivars, the stick taken out, ended it with a traceback)."""
+    try:
+        return _boot_entry(disk)
+    except OSError as e:
+        log("boot entry: %s" % e)
+        return ("The computer's start-up list could not be changed (%s); Hydra will start through the "
+                "standard start-up path of the disk. If the computer does not start Hydra, choose this disk "
+                "in its boot menu." % (e.strerror or e))
+
+
+def _boot_entry(disk):
     if not os.path.isdir("/sys/firmware/efi/efivars") or not os.listdir("/sys/firmware/efi/efivars"):
         return ("The computer's start-up list could not be changed from here; Hydra will start through the "
                 "standard start-up path of the disk. If the computer does not start Hydra, choose this disk in its boot menu.")

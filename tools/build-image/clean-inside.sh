@@ -44,7 +44,9 @@ dpkg-query -W -f='${db:Status-Status}' locales 2>/dev/null | grep -qx installed 
     [ -n "$PKGS" ] || apt-get update -q >/dev/null 2>&1
     apt-get install -y -q --no-install-recommends locales >/dev/null 2>&1 || say "WARNING: could not install locales"
 }
-if [ -f /usr/share/i18n/locales/en_US ]; then
+if [ -x /usr/libexec/hydra-locale-ensure ]; then
+    /usr/libexec/hydra-locale-ensure en_US.UTF-8 | sed 's/^/[clean] /'
+elif [ -f /usr/share/i18n/locales/en_US ]; then
     if [ -f /etc/locale.gen ]; then
         sed -i 's/^# *\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen
         grep -q '^en_US.UTF-8 UTF-8' /etc/locale.gen || echo 'en_US.UTF-8 UTF-8' >> /etc/locale.gen

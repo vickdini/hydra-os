@@ -51,10 +51,20 @@ done
 if dpkg-query -W -f='${db:Status-Status}' locales 2>/dev/null | grep -qx installed; then
     say "locales package: installed"
 elif [ -n "$deb" ]; then
-    if dpkg -i "$deb"; then say "locales package installed from $deb"; else say "WARNING: dpkg -i $deb failed"; fi
+    # (only the package this system's C library belongs with: locales, for all architectures,
+    # the version of libc-bin)
+    libc=$(dpkg-query -W -f='${Version}' libc-bin 2>/dev/null)
+    pkg=$(dpkg-deb -f "$deb" Package 2>/dev/null); arch=$(dpkg-deb -f "$deb" Architecture 2>/dev/null)
+    ver=$(dpkg-deb -f "$deb" Version 2>/dev/null)
+    if [ ! -f "$deb" ] || [ "$pkg" != locales ] || [ "$arch" != all ] || [ -z "$libc" ] || [ "$ver" != "$libc" ]; then
+        say "ERROR: $deb is not the locales package for this system (it is: ${pkg:-?} ${ver:-?} ${arch:-?}; needed: locales ${libc:-?} all)"
+        exit 1
+    fi
+    if dpkg -i "$deb"; then say "locales package $ver installed from $deb"; else say "WARNING: dpkg -i $deb failed"; fi
 elif [ $online = 1 ]; then
-    apt-get -q update >/dev/null 2>&1
-    apt-get install -y -q --no-install-recommends locales >/dev/null 2>&1 && say "locales package installed (apt)" || say "WARNING: apt-get install locales failed"
+    apt-get -q update 2>&1 | grep -E '^(E|W|Err):' | sed 's/^/[locale-repair] apt-get update: /'
+    out=$(apt-get install -y -q --no-install-recommends locales 2>&1) && say "locales package installed (apt)" ||
+        { say "WARNING: apt-get install locales failed:"; printf '%s\n' "$out" | tail -5 | sed 's/^/[locale-repair]   /'; }
 else
     say "locales package missing and neither --deb nor --online: the settings will use C.UTF-8"
 fi
