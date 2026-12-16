@@ -696,6 +696,10 @@ pub mod blockdev {
     pub fn disk(idx: usize) -> Option<Disk> {
         DISKS.with_borrow(|d| d.get(idx).map(|d| d.disk.clone()))
     }
+    /// wave17 GB: the kernel's queued-call scope for a program's block I/O (here: just runs it).
+    pub fn queued_io<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
     pub fn read_at(idx: usize, offset: u64, buf: &mut [u8]) -> Result<usize, i64> {
         fail(idx)?;
         DISKS.with_borrow(|d| {

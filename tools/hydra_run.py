@@ -455,8 +455,9 @@ def main():
                 pointer(qmp, c[1:], a.screen)
                 continue
             if c.startswith("%"):
-                # "%f12", "%esc": a single named key (QEMU qcode)
-                qmp.cmd("send-key", {"keys": [{"type": "qcode", "data": c[1:]}]})
+                # "%f12", "%esc": a named key (QEMU qcode); "%ctrl-alt-f1": keys pressed
+                # together (17-B: as the control steps do)
+                qmp.cmd("send-key", {"keys": [{"type": "qcode", "data": k} for k in c[1:].split("-")]})
             elif len(c) == 2 and c[0] == "^" and c[1].isalpha():
                 # Ctrl+letter, e.g. ^C, ^Z, ^D
                 qmp.cmd("send-key", {"keys": [{"type": "qcode", "data": "ctrl"}, {"type": "qcode", "data": c[1].lower()}]})

@@ -1020,6 +1020,28 @@ pub fn call_mode(endpoint: u32, request: Message, timeout_ticks: u64, mode: Call
 /// [`call_mode`], lending `grant` (pages of the caller, see [`Grant`]) to the server for
 /// the request.
 pub fn call_with(endpoint: u32, request: Message, timeout_ticks: u64, mode: CallMode, grant: Option<&GrantSpec>) -> Result<Message, i64> {
+    call_with_opts(endpoint, request, timeout_ticks, mode, grant, true)
+}
+
+// wave17 GB begin
+/// [`call_queued`] that a signal does not end: the caller waits for the reply (or the
+/// deadline, or the server's end) as a Linux task waits for its disk (`D` state). For
+/// requests whose window the server may still be using: a caller that gave up early would
+/// let the next caller fill the window under the server's feet (a USB disk write whose data
+/// is copied out of the window block by block).
+pub fn call_queued_uninterruptible(endpoint: u32, request: Message, timeout_ticks: u64) -> Result<Message, i64> {
+    call_with_opts(endpoint, request, timeout_ticks, CallMode::Queued, None, false)
+}
+
+/// Whether a request that task `caller` made on `endpoint` is still with its server (it
+/// gave up waiting, the request was abandoned, and the server has not answered it yet).
+pub fn abandoned_by(endpoint: u32, caller: u64) -> bool {
+    requests(|t| t.iter().any(|r| r.state != ReqState::Free && r.abandoned && r.endpoint == endpoint && r.caller == caller))
+}
+// wave17 GB end
+
+/// [`call_with`]; `interruptible`: a pending signal ends a queued call's wait (`EINTR`).
+fn call_with_opts(endpoint: u32, request: Message, timeout_ticks: u64, mode: CallMode, grant: Option<&GrantSpec>, interruptible: bool) -> Result<Message, i64> {
     let svc = service(endpoint).ok_or(ENODEV)?;
     if !crate::task::is_active() {
         return Err(ENODEV);
@@ -1028,12 +1050,12 @@ pub fn call_with(endpoint: u32, request: Message, timeout_ticks: u64, mode: Call
         return Err(ENODEV);
     }
     let t0 = crate::compat::linux::prof::start();
-    let r = match call_once_with(endpoint, request, timeout_ticks, mode, grant) {
+    let r = match call_once_opts(endpoint, request, timeout_ticks, mode, grant, interruptible) {
         // The server died (or hung and was found dead at the deadline): once more, with
         // its successor
         Err(ESRCH) | Err(ETIMEDOUT) if !server_alive(svc) => {
             if crate::task::supervisor::revive(endpoint) {
-                match call_once_with(endpoint, request, timeout_ticks, mode, grant) {
+                match call_once_opts(endpoint, request, timeout_ticks, mode, grant, interruptible) {
                     Err(ESRCH) => Err(EIO),
                     r => r,
                 }
@@ -1083,6 +1105,11 @@ pub fn call_once_mode(endpoint: u32, request: Message, timeout_ticks: u64, mode:
 
 /// One call: queues the request, waits as `mode` says, takes the reply.
 fn call_once_with(endpoint: u32, request: Message, timeout_ticks: u64, mode: CallMode, grant: Option<&GrantSpec>) -> Result<Message, i64> {
+    call_once_opts(endpoint, request, timeout_ticks, mode, grant, true)
+}
+
+/// [`call_once_with`]; `interruptible` as in [`call_with_opts`] (wave17 GB).
+fn call_once_opts(endpoint: u32, request: Message, timeout_ticks: u64, mode: CallMode, grant: Option<&GrantSpec>, interruptible: bool) -> Result<Message, i64> {
     #[allow(unused_mut)]
     let mut request = request;
     let svc = service(endpoint).ok_or(ENODEV)?;
@@ -1184,7 +1211,7 @@ fn call_once_with(endpoint: u32, request: Message, timeout_ticks: u64, mode: Cal
                 if now >= deadline || !crate::task::is_task_alive(crate::task::TaskId(server)) {
                     break;
                 }
-                if crate::compat::linux::proc::signal_pending() {
+                if interruptible && crate::compat::linux::proc::signal_pending() {
                     interrupted = true;
                     break;
                 }
@@ -2245,6 +2272,8 @@ pub fn irq_register(irq: u64) -> Result<(), i64> {
 ///
 /// *Guaranteed to never panic under normal execution.*
 pub fn irq_raised(irq: u8) -> bool {
+    /// wave17 GB: services whose interrupt also raises `NOTIFY_IRQ` for their own server.
+    const IRQ_TO_OWN_SERVER: &[u32] = &[crate::ipc::protocol::ENDPOINT_INPUT_DEV];
     let owner = IRQ_OWNER.get(irq as usize).map_or(0, |o| o.load(Ordering::Acquire));
     if owner == 0 {
         return false;
@@ -2257,6 +2286,12 @@ pub fn irq_raised(irq: u8) -> bool {
     if !notify.is_null() {
         IRQ_NOTIFIED[irq as usize].fetch_add(1, Ordering::Relaxed);
         unsafe { (*notify).wake_all() };
+    }
+    // wave17 GB: the driver's own receive is woken too (usb-driver waits for its controller
+    // and for requests in one receive while a disk command is in progress)
+    let own = IRQ_SERVICE[irq as usize].load(Ordering::Acquire);
+    if IRQ_TO_OWN_SERVER.contains(&own) {
+        self::notify(own, crate::ipc::protocol::NOTIFY_IRQ);
     }
     // Another server reacts to this driver's interrupts (net-server to the network card's)
     let fwd = service(IRQ_SERVICE[irq as usize].load(Ordering::Acquire)).map_or(0, |s| s.irq_forward.load(Ordering::Acquire));

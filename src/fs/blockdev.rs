@@ -285,11 +285,82 @@ pub fn disk_name(n: usize) -> String {
     s
 }
 
+// wave17 GB begin: USB disk requests that do not stall the system
+//
+// A request to a block driver is a hand-off ([`service::call`]): only the driver runs until it
+// answers, and every other CPU's kernel entries wait, as the caller may hold kernel locks. A
+// disk answers in microseconds to milliseconds; a USB stick may take hundreds of milliseconds
+// per command and seconds for a flush, and a copy to it sends them back to back: the whole
+// system stalled with it (the USB input task, a kernel task, did not run: the mouse froze).
+// A Linux program's read, write or flush of a block device holds no kernel lock (its device
+// calls run outside the descriptor table's lock): those requests to the USB driver are
+// queued calls ([`service::call_queued_uninterruptible`]) when made inside [`queued_io`],
+// unless the pool is on a USB disk (the file server then uses the same window under the
+// kernel's hold of its own window, see the module documentation).
+
+/// Tasks inside [`queued_io`].
+static QUEUED_IO: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Runs `f` (a block device read, write or flush for a Linux program, holding no kernel
+/// lock) with its USB disk requests made as queued calls.
+pub fn queued_io<R>(f: impl FnOnce() -> R) -> R {
+    let me = crate::task::SCHEDULER.lock().current_task_id().0;
+    QUEUED_IO.lock().push(me);
+    let r = f();
+    let mut q = QUEUED_IO.lock();
+    if let Some(i) = q.iter().rposition(|&t| t == me) {
+        q.swap_remove(i);
+    }
+    r
+}
+
+/// Whether the current task's request to `endpoint` may be a queued call.
+fn queued_now(endpoint: u32) -> bool {
+    if endpoint != crate::ipc::protocol::ENDPOINT_USB_DISK || QUEUED_IO.lock().is_empty() {
+        return false;
+    }
+    let me = crate::task::SCHEDULER.lock().current_task_id().0;
+    QUEUED_IO.lock().contains(&me) && !DISKS.lock().iter().any(|d| d.endpoint == endpoint && d.pool.is_some())
+}
+
+/// [`call`] as a queued call: the driver's window held quietly (other kernel code goes on),
+/// the call not ended by a signal. If it ends without an answer (the deadline) the window
+/// stays held until the driver is done with the request (it may still copy data out of the
+/// window), or gone (at most twice the deadline).
+fn call_queued<R>(endpoint: u32, label: u32, args: [u64; 4], with: impl FnOnce(&mut [u8]), after: impl FnOnce(&Message, &[u8]) -> R) -> Result<R, i64> {
+    let _own = service::hold_window_queued(endpoint);
+    let window = service::window(endpoint).ok_or(ENODEV)?;
+    with(window);
+    let r = service::call_queued_uninterruptible(endpoint, Message::with_args(label, args), DISK_TIMEOUT_TICKS);
+    if r.is_err() {
+        // (bounded: a driver that answers nothing for minutes is restarted by the supervisor,
+        // which ends its requests)
+        let me = crate::task::SCHEDULER.lock().current_task_id().0;
+        let end = crate::arch::pit::ticks() + 2 * DISK_TIMEOUT_TICKS;
+        while service::abandoned_by(endpoint, me) && crate::arch::pit::ticks() < end {
+            crate::task::sleep_ms(10);
+        }
+    }
+    let r = r?;
+    if r.label != MSG_BLOCK_REPLY {
+        return Err(EIO);
+    }
+    if (r.args[0] as i64) < 0 {
+        return Err(r.args[0] as i64);
+    }
+    let window = service::window(endpoint).ok_or(ENODEV)?;
+    Ok(after(&r, window))
+}
+// wave17 GB end
+
 /// Calls block driver `endpoint` with the file server's window and its own held; `with`
 /// fills the window before the call, `after` reads it afterwards.
 fn call<R>(endpoint: u32, label: u32, args: [u64; 4], with: impl FnOnce(&mut [u8]), after: impl FnOnce(&Message, &[u8]) -> R) -> Result<R, i64> {
     if !service::is_online(endpoint) {
         return Err(ENODEV);
+    }
+    if queued_now(endpoint) {
+        return call_queued(endpoint, label, args, with, after); // wave17 GB
     }
     let _zfs = service::hold_window(ENDPOINT_ZFS_SERVER);
     let _own = service::hold_window(endpoint);
