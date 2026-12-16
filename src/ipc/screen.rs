@@ -36,7 +36,7 @@ use x86_64::PhysAddr;
 
 use crate::ipc::protocol::{
     ScreenInfo, ENDPOINT_DISPLAY_DEV, SCREEN_CONSOLE, SCREEN_GIVE, SCREEN_HIDDEN, SCREEN_INFO, SCREEN_KICK, SCREEN_MAP, SCREEN_NOW, SCREEN_PANIC, SCREEN_REFRESH_MHZ, SCREEN_SHOWN,
-    SCREEN_ST_COPYING, SCREEN_ST_GEN, SCREEN_ST_LOGO, SCREEN_ST_STATE, SCREEN_TAKE, SCREEN_WAIT,
+    SCREEN_ST_COPYING, SCREEN_ST_DEBUG, SCREEN_ST_GEN, SCREEN_ST_LOGO, SCREEN_ST_STATE, SCREEN_TAKE, SCREEN_WAIT,
 };
 use crate::memory::vm::{Backing, MappedObject, Mm, PAGE_SIZE};
 use crate::task::wait::WaitQueue;
@@ -56,6 +56,17 @@ static STATE: AtomicU32 = AtomicU32::new(SCREEN_CONSOLE);
 static GEN: AtomicU64 = AtomicU64::new(1);
 /// The display service mapped the screen at least once this boot (its hooks are in).
 static SERVICE: AtomicBool = AtomicBool::new(false);
+/// The display service's diagnostics (`SCREEN_DEBUG_*` bits, status word
+/// [`SCREEN_ST_DEBUG`]); off by default (w17-e).
+static DEBUG: AtomicU32 = AtomicU32::new(0);
+
+/// Sets the display service's diagnostics (`SCREEN_DEBUG_*` bits); it sees them in its
+/// status page.
+pub fn set_debug(bits: u32) {
+    DEBUG.store(bits, Ordering::Release);
+    status_set(SCREEN_ST_DEBUG, bits);
+}
+
 /// The service's screen thread asked to stop waiting ([`SCREEN_KICK`]).
 static KICKED: AtomicBool = AtomicBool::new(false);
 /// Its waiters.
@@ -435,6 +446,7 @@ fn pages_init() -> Result<(), i64> {
     STATUS_VIRT.store(crate::memory::frame_allocator::phys_to_virt(s) as u64, Ordering::Release);
     status_set(SCREEN_ST_STATE, STATE.load(Ordering::Acquire));
     status_set(SCREEN_ST_GEN, GEN.load(Ordering::Acquire) as u32);
+    status_set(SCREEN_ST_DEBUG, DEBUG.load(Ordering::Acquire));
     SINK_FRAME.store(k, Ordering::Release);
     STATUS_FRAME.store(s, Ordering::Release);
     Ok(())

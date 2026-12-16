@@ -8,6 +8,8 @@ NAME=$1; SECS=$2; shift 2; LOGN=${LOGN:-ptr1}
 echo "PHASE $NAME $(date +%T)"
 [ -n "$PRE" ] && $C "%ctrl" "%alt" "$PRE" "~4" >/dev/null
 [ -n "$PRE2" ] && $C "$PRE2" "~4" >/dev/null
+# (w17-e: the display service records its log only when switched on; off by default)
+$C "%ctrl" "%alt" "linux prof ptrlat on" "~2" >/dev/null
 $C "%ctrl" "%alt" "linux chroot /ubuntu /usr/bin/bash -c 'cd /var/tmp;cat ptrrec.elf>ptrrec;chmod 755 ptrrec;echo PHASE-$NAME;echo hydra|sudo -S setsid ./ptrrec $((SECS+2)) 5 >/var/tmp/pr.out 2>&1 &'" "~3" "%ctrl-alt-f2" "~4" >/dev/null
 cp $TREE/tools/ptrlat/ptrmove.py $D/tree/tools/; (chroot $R python3 /tmp/os119ptr/tree/tools/ptrmove.py /tmp/os119ptr/qmp.sock $SECS 16 > $D/move-$NAME.txt 2>&1 &)
 for s in "$@"; do

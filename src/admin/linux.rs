@@ -282,6 +282,10 @@ pub fn prof(args: &[u64; 4], name: &str) -> bool {
         }
         PROF_SAMPLE_STOP => prof::sample_start(0, false),
         PROF_SAMPLE_SHOW => prof::sample_show(args[1] as usize),
+        PROF_PTRLAT => {
+            crate::ipc::screen::set_debug(if args[1] != 0 { crate::ipc::protocol::SCREEN_DEBUG_PTRLAT } else { 0 });
+            crate::println!("[+] pointer latency log {}", if args[1] != 0 { "on" } else { "off" });
+        }
         _ => return false,
     }
     true

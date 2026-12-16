@@ -46,7 +46,7 @@ else
 # write phase writes the stick from 600 MiB on (behind the few files of the FAT)
 START="linux chroot /ubuntu /usr/bin/bash -c 'cd /var/tmp;cat usblat.elf>usblat;chmod 755 usblat;echo hydra|sudo -S setsid ./usblat 30 abs all /dev/sdb 600 20 >/var/tmp/usblat.out 2>&1 &sleep 3;echo USBLAT-GO'"
 SHOW="linux chroot /ubuntu /usr/bin/bash -c 'cat /var/tmp/usblat.out;echo USBLAT-END;echo hydra|sudo -S /sbin/poweroff -f'"
-chroot $R /usr/local/bin/vmslot /bin/bash -c "$RUN --no-cancel --wait 120 --until 'Powering off|CPU EXCEPTION|KERNEL PANIC' '~150' '%shift' '~2' '@hydra' '%ret' '~90' '%ctrl-alt-f1' '~4' '@hydra' '~2' '@hydra' '~4' '@cp /bin/usblat.elf /ubuntu/var/tmp/usblat.elf' '~3' \"@$START\" '~6' '%ctrl-alt-f2' '~125' '%ctrl-alt-f1' '~40' \"@$SHOW\" > /tmp/$TAG/harness.txt 2>&1"
+chroot $R /usr/local/bin/vmslot /bin/bash -c "$RUN --no-cancel --wait 120 --until 'Powering off|CPU EXCEPTION|KERNEL PANIC' '~150' '%shift' '~2' '@hydra' '%ret' '~90' '%ctrl-alt-f1' '~4' '@hydra' '~2' '@hydra' '~4' '@cp /bin/usblat.elf /ubuntu/var/tmp/usblat.elf' '~3' \"@$START\" '~6' '%ctrl-alt-f2' '~125' '%ctrl-alt-f1' '~4' \"@$SHOW\" > /tmp/$TAG/harness.txt 2>&1"
 fi
 sleep 2
 rm -f $R/root/pool/$TAG.qcow2 $S

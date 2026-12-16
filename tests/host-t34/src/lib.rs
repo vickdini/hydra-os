@@ -53,6 +53,10 @@ pub mod compress;
 pub mod capability;
 
 pub mod ipc {
+    /// *stub* The display service's screen (w17-e: `linux prof ptrlat`).
+    pub mod screen {
+        pub fn set_debug(_bits: u32) {}
+    }
     #[path = "../../../../src/ipc/message.rs"]
     pub mod message;
     #[path = "../../../../src/ipc/protocol.rs"]

@@ -345,6 +345,9 @@ fn main(args: &[&str]) {
         svcrt::notes::drain_all();
         objs::flush();
         // w17-d: the pointer latency log, printed when the console comes in front
+        // (w17-e: only when switched on, `linux prof ptrlat on`)
+        let debug = if STATUS.load(Ordering::Acquire) != 0 { status_word(SCREEN_ST_DEBUG).load(Ordering::Relaxed) } else { 0 };
+        latlog::ON.store(debug & SCREEN_DEBUG_PTRLAT != 0, Ordering::Relaxed);
         let hidden = KMS.lock().as_ref().is_some_and(|k| k.hidden());
         if hidden && !was_hidden {
             latlog::dump();

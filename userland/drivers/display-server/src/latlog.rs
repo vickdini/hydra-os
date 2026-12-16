@@ -7,12 +7,19 @@
 //! measurement; `tools/ptrlat/ptrlat.py` matches the cursor moves with the moves a host
 //! script sent through QEMU and gives the pointer's latency.
 //!
+//! Off by default (w17-e): nothing is recorded or printed until the kernel sets
+//! `SCREEN_DEBUG_PTRLAT` in the status page (`linux prof ptrlat on` in the Hydra shell);
+//! the main loop copies that bit into [`ON`].
+//!
 //! Lines: `[ptrlat] B n` (a block of n records follows), then `[ptrlat] ` followed by
 //! records `K,t,a,b;` (K: `C` cursor move to `a,b`; `F` flip; `P` copy done, `a` = copy
 //! microseconds; `I` cursor image; t: microseconds since the previous record, the first of a
 //! block absolute), `[ptrlat] E` at the end.
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+/// Recording is on (w17-e: off by default).
+pub static ON: AtomicBool = AtomicBool::new(false);
 
 /// Records kept (a ring: older ones are overwritten).
 const N: usize = 32768;
@@ -29,6 +36,9 @@ pub const IMAGE: u64 = 4;
 
 /// Records event `kind` at `t` nanoseconds with values `a`, `b` (28 bits each, signed).
 pub fn push(t: u64, kind: u64, a: i64, b: i64) {
+    if !ON.load(Ordering::Relaxed) {
+        return;
+    }
     let i = HEAD.fetch_add(1, Ordering::AcqRel) % N;
     let m = (1u64 << 28) - 1;
     V[i].store(kind << 56 | ((a as u64) & m) << 28 | ((b as u64) & m), Ordering::Relaxed);

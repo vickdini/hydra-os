@@ -2781,6 +2781,12 @@ pub const SCREEN_ST_GEN: usize = 2;
 /// kernel's 0 (the logo's dots have stopped). 0: nothing held.
 pub const SCREEN_ST_LOGO: usize = 3;
 // wave15 GQ end
+/// Status page word (w17-e): diagnostics the display service should run, `SCREEN_DEBUG_*`
+/// bits, written by the kernel (`linux prof ptrlat on|off`). 0 (the default): none.
+pub const SCREEN_ST_DEBUG: usize = 4;
+/// [`SCREEN_ST_DEBUG`] bit: record the pointer latency log (17-D's `[ptrlat]` lines,
+/// `tools/ptrlat`) and print it when the console comes in front.
+pub const SCREEN_DEBUG_PTRLAT: u32 = 1;
 
 /// The refresh rate the firmware framebuffer is driven at (an emulated vertical blank), in
 /// millihertz.

@@ -197,7 +197,7 @@ fn status() {
 }
 
 /// `linux prof on | off | reset | show [N] | tune defer on|off | tune poll <us> | waits <ms> |
-/// waits show | sample <task> [all] | sample stop | sample show [N]`.
+/// waits show | sample <task> [all] | sample stop | sample show [N] | ptrlat on|off`.
 fn prof(args: &[&str]) {
     let num = |i: usize, d: u64| args.get(i).and_then(|a| a.parse::<u64>().ok()).unwrap_or(d);
     let mut name: &str = "";
@@ -213,6 +213,7 @@ fn prof(args: &[&str]) {
             },
             _ => [PROF_TUNE, 2, 0, 0],
         },
+        "ptrlat" => [PROF_PTRLAT, (args.get(1).copied() == Some("on")) as u64, 0, 0],
         "waits" if args.get(1).copied() == Some("show") => [PROF_WAITS_SHOW, 0, 0, 0],
         "waits" => [PROF_WAITS, num(1, 0), 0, 0],
         "sample" => match args.get(1).copied() {
