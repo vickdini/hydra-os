@@ -78,12 +78,13 @@ int main(int argc, char **argv)
     refused("process_vm_readv of a host process", syscall(SYS_process_vm_readv, host, &l, 1, &rmt, 1, 0), ESRCH);
     errno = 0;
     long pfd = syscall(SYS_pidfd_open, host, 0);
+    int pfd_errno = errno;
     if (pfd >= 0) {
         errno = 0;
         refused("pidfd_getfd from a host process", syscall(438, pfd, 0, 0), 0);
     }
     /* (wave17 G17-A review H1: a jail hides the process from pidfd_open too) */
-    errno = 0;
+    errno = pfd_errno;
     refused("pidfd_open of a host process (ESRCH)", pfd, ESRCH);
     /* a pidfd of the host process opened before entering the jail (fbsdrun passes it as fd 9) */
     if (fcntl(9, F_GETFD) >= 0) {
