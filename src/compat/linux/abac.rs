@@ -743,7 +743,7 @@ pub fn prctl(a: [u64; 6]) -> i64 {
                 super::proc::current_ids().1
             } else {
                 let view = crate::lx::procview::ProcView::current();
-                match view.inward(&*super::proc::PROCS.lock(), a[2]) {
+                match view.inward_with(|| super::proc::PROCS.lock(), a[2]) {
                     Some(p) => p,
                     None => return ESRCH,
                 }
@@ -773,7 +773,7 @@ pub fn prctl(a: [u64; 6]) -> i64 {
                 me
             } else {
                 let view = crate::lx::procview::ProcView::current();
-                match view.inward(&*super::proc::PROCS.lock(), a[2]) {
+                match view.inward_with(|| super::proc::PROCS.lock(), a[2]) {
                     Some(p) => p,
                     None => return ESRCH,
                 }

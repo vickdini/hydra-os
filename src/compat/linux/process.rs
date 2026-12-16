@@ -141,7 +141,7 @@ fn get_robust_list(pid: i32, head_ptr: u64, len_ptr: u64) -> i64 {
     } else {
         // wave17 G17-A: inward (one outside the caller's view: ESRCH)
         let view = crate::lx::procview::ProcView::current();
-        let Some(sys) = view.inward(&*super::proc::PROCS.lock(), pid as u64) else { return ESRCH };
+        let Some(sys) = view.inward_with(|| super::proc::PROCS.lock(), pid as u64) else { return ESRCH };
         let id = crate::task::TaskId(sys);
         let found = crate::task::SCHEDULER.lock().with_task_mut(id, |t| {
             let same_ids = [t.uid, t.euid, t.suid] == [my_uid; 3] && [t.gid, t.egid, t.sgid] == [my_gid; 3];

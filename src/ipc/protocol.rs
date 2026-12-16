@@ -1070,7 +1070,7 @@ pub const LX_VTGID_VIEW: u64 = 1 << 63;
 
 /// `SYS_LX_OBJ(LX_INFO_PIDVIEW, request id, pid, 0)`: system-wide process or thread id
 /// `pid` as the request's caller sees it (wave17 G17-A: the process view's outward rule:
-/// its view ID, 0 when it is outside the caller's view, its PID namespace or its jail),
+/// its view ID, 0 when it is outside the caller's PID namespace; a jail does not hide it),
 /// for the services that report other processes' ids (lx-ipc's `SO_PEERCRED`,
 /// `SCM_CREDENTIALS` and `IPC_STAT` pids, lx-proc's `/proc/thread-self`, vfs-server's FUSE
 /// request pids as the mounter sees them). Services keep system-wide IDs and ask at reply
@@ -1081,6 +1081,29 @@ pub const LX_VTGID_VIEW: u64 = 1 << 63;
 pub const LX_INFO_PIDVIEW: u64 = 88;
 /// [`LX_INFO_PIDVIEW`]'s first word names process `word & !LX_PIDVIEW_OF_PROCESS`.
 pub const LX_PIDVIEW_OF_PROCESS: u64 = 1 << 63;
+/// wave17 G17-A review: [`LX_INFO_PIDVIEW`]'s first word is `flag | req`: the answer is
+/// request `req`'s caller's process view as one word ([`pidview_word`]; 0: the host's),
+/// for a service that must answer for a view later than its process lives (vfs-server's
+/// FUSE mounter: `fusermount3` exits right after the mount). The second word is unused.
+pub const LX_PIDVIEW_GET_VIEW: u64 = 1 << 62;
+/// wave17 G17-A review: [`LX_INFO_PIDVIEW`]'s first word is `flag | view word` (as
+/// [`LX_PIDVIEW_GET_VIEW`] gave it): `pid` as that view shows it (outward).
+pub const LX_PIDVIEW_IN_VIEW: u64 = 1 << 61;
+
+/// A process view as one word: the init of its PID namespace (a system-wide ID, below
+/// 2^32) and its jail (below 2^29) above it; 0: the host's view.
+pub const fn pidview_word(init: u64, jail: u32) -> u64 {
+    (init & 0xFFFF_FFFF) | ((jail as u64 & 0x1FFF_FFFF) << 32)
+}
+
+/// An init no task is ([`pidview_word`]): a view in which nothing has a number (every pid
+/// shown as 0).
+pub const LX_PIDVIEW_NOBODY: u64 = 0x3FFF_FFFF;
+
+/// [`pidview_word`]'s parts: `(init, jail)`.
+pub const fn pidview_parts(word: u64) -> (u64, u32) {
+    (word & 0xFFFF_FFFF, ((word >> 32) & 0x1FFF_FFFF) as u32)
+}
 
 impl LxCall {
     /// The caller's own process number ([`LxCall::vtgid`] without its flag; `tgid` when
@@ -1497,7 +1520,12 @@ pub const LX_OBJ_DROP: u64 = 11;
 pub const LX_OBJ_REFS: u64 = 12;
 /// `SYS_LX_OBJ` operation: `(pid)`: 1 if Linux process `pid` runs, 2 if it has exited (a
 /// zombie), `-ESRCH` if there is none (pidfd).
+/// wave17 G17-A review: `(id, LX_OBJ_PROC_NAMED | req)`: `id` as request `req`'s caller
+/// names it (`pidfd_open`: its process view's inward rule; one outside its view, `-ESRCH`);
+/// the answer is then `sys << 2 | state` (the system-wide ID and 1 or 2 as above).
 pub const LX_OBJ_PROC: u64 = 13;
+/// [`LX_OBJ_PROC`]'s second word: the first is a view ID of request `word & !flag`'s caller.
+pub const LX_OBJ_PROC_NAMED: u64 = 1 << 63;
 /// `SYS_LX_OBJ` operation: `(slot, mask)`: the signals signalfd `slot` takes (the kernel
 /// answers `poll` on it from the process's pending signals).
 pub const LX_OBJ_SIGMASK: u64 = 14;

@@ -564,6 +564,7 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     super::ptimer::forget_process(pid);
     super::aio::forget_process(pid);
     super::sysv::forget_process(pid, true);
+    let ns_inner = procs.get(&pid).and_then(|p| p.ns.pid_inits.last().copied()); // wave17 G17-A review
     // The init of a PID namespace takes the namespace with it
     if procs.get(&pid).is_some_and(|p| p.ns.pid_inits.last() == Some(&pid)) {
         // (wave17 G17-A: the processes the namespace's view holds)
@@ -658,6 +659,10 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     if autoreap {
         procs.remove(&pid);
     }
+    // (wave17 G17-A review: reaped at once, the last of a PID namespace frees its numbers)
+    if !procs.contains_key(&pid) {
+        crate::lx::procview_kernel::note_gone(&procs, ns_inner);
+    }
     // wave15 GN: macOS registration, semaphores, psynch objects (after the process table is
     // let go: mac_thread's tables never nest with it)
     drop(procs);
@@ -681,7 +686,11 @@ pub fn is_pid_ns_init(pid: u64) -> bool {
 pub fn take_status(pid: u64) -> Option<i32> {
     let mut procs = PROCS.lock();
     match procs.get(&pid) {
-        Some(p) if p.zombie => procs.remove(&pid).and_then(|p| p.exit_status),
+        Some(p) if p.zombie => {
+            let p = procs.remove(&pid)?;
+            crate::lx::procview_kernel::note_gone(&procs, p.ns.pid_inits.last().copied()); // wave17 G17-A review
+            p.exit_status
+        }
         _ => None,
     }
 }
@@ -1294,7 +1303,9 @@ pub fn sys_kill(pid: i64, sig: u64) -> i64 {
                 None => procs.keys().copied().filter(|&p| p != me && p > 1 && seen(p)).collect(),
                 Some(init) => procs.keys().copied().filter(|&p| p != me && p != init && seen(p)).collect(),
             },
-            p if p < -1 => match view.inward(&*procs, (-p) as u64) {
+            // (a process group: numbered by the PID namespace, not hidden by a jail; its
+            // members the caller sees get the signal, as FreeBSD's killpg)
+            p if p < -1 => match view.inward_ns(&*procs, (-p) as u64) {
                 Some(g) => procs.values().filter(|q| q.pgid == g && !q.zombie && seen(q.pid)).map(|q| q.pid).collect(),
                 None => Vec::new(),
             },
@@ -3297,6 +3308,8 @@ fn reap(sel: i64, options: u64) -> Result<Option<(u64, i32)>, i64> {
                             p.child_ticks.0 += c.dead_ticks.0 + c.child_ticks.0;
                             p.child_ticks.1 += c.dead_ticks.1 + c.child_ticks.1;
                         }
+                        // (wave17 G17-A review: the last of a PID namespace frees its numbers)
+                        crate::lx::procview_kernel::note_gone(&procs, c.ns.pid_inits.last().copied());
                     }
                 }
                 1 => procs.get_mut(&pid).unwrap().stop_reported = true,
@@ -3373,11 +3386,17 @@ pub fn sys_wait4(pid: i64, status_ptr: u64, options: u64, _rusage: u64) -> i64 {
 }
 
 /// wave17 G17-A: a `wait` selector the caller gave (a child `pid` > 0, a group `-pgid`) with
-/// system-wide IDs (inward); one outside the caller's view selects nothing
-/// ([`crate::lx::procview::NO_PID`]: the wait answers `ECHILD`).
+/// system-wide IDs, through the caller's PID namespace (one outside it selects nothing,
+/// [`crate::lx::procview::NO_PID`]: the wait answers `ECHILD`). Not hidden by a jail
+/// (review M4): the caller's own children are always its to wait for (wait selects only
+/// them), and a group is the jail's to hide member by member.
 fn wait_target(sel: i64) -> i64 {
     let view = ProcView::current();
-    let id = view.inward(&*PROCS.lock(), sel.unsigned_abs()).unwrap_or(crate::lx::procview::NO_PID) as i64;
+    let id = {
+        let procs = PROCS.lock();
+        view.inward_ns(&*procs, sel.unsigned_abs())
+    };
+    let id = id.unwrap_or(crate::lx::procview::NO_PID) as i64;
     if sel < 0 { -id } else { id }
 }
 
@@ -3395,7 +3414,10 @@ pub fn sys_waitid(idtype: u64, id: u64, infop: u64, options: u64) -> i64 {
     let sel = match idtype {
         0 => -1,               // P_ALL
         // wave17 G17-A: as the caller names them (inward)
+        // (review L1: as Linux, P_PID needs a positive ID and P_PGID a non-negative one)
+        1 if id as u32 as i32 <= 0 => return EINVAL,
         1 => wait_target(id as u32 as i32 as i64), // P_PID
+        2 if (id as u32 as i32) < 0 => return EINVAL,
         2 if id as u32 == 0 => 0,                  // P_PGID 0: the caller's group
         2 => wait_target(-(id as u32 as i32 as i64)), // P_PGID
         3 => match super::pidfd::pid_of(id) {

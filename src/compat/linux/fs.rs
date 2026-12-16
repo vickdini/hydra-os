@@ -216,13 +216,13 @@ pub fn proc_pid_file_text(rest: &str) -> Option<alloc::vec::Vec<u8>> {
     let view = crate::lx::procview::ProcView::current();
     let pid = match who {
         "self" | "thread-self" => super::proc::current_ids().1,
-        n => view.inward(&*super::proc::PROCS.lock(), n.parse().ok()?)?,
+        n => view.inward_with(|| super::proc::PROCS.lock(), n.parse().ok()?)?,
     };
     // task/<tid>/<file>: a thread's own status, stat or comm
     let (file, tid) = match file.strip_prefix("task/") {
         Some(r) => {
             let (t, f) = r.split_once('/')?;
-            let t: u64 = view.inward(&*super::proc::PROCS.lock(), t.parse().ok()?)?;
+            let t: u64 = view.inward_with(|| super::proc::PROCS.lock(), t.parse().ok()?)?;
             if !super::proc::thread_ids_of(pid).contains(&t) {
                 return None;
             }
@@ -510,7 +510,7 @@ impl PseudoFile {
                         super::proc::current_ids().1
                     } else {
                         let view = crate::lx::procview::ProcView::current();
-                        who.parse().ok().and_then(|n| view.inward(&*super::proc::PROCS.lock(), n)).unwrap_or(0)
+                        who.parse().ok().and_then(|n| view.inward_with(|| super::proc::PROCS.lock(), n)).unwrap_or(0)
                     };
                     if let Some(ino) = super::ns::ns_ino_of(pid, kind) {
                         statbuf.st_ino = ino;
@@ -606,7 +606,7 @@ pub fn proc_link(path: &str) -> Option<alloc::string::String> {
             let (pid, entry) = path.strip_prefix("/proc/")?.split_once('/')?;
             // (wave17 G17-A: inward; one outside the caller's view is not there)
             let view = crate::lx::procview::ProcView::current();
-            let pid: u64 = view.inward(&*super::proc::PROCS.lock(), pid.parse().ok()?)?;
+            let pid: u64 = view.inward_with(|| super::proc::PROCS.lock(), pid.parse().ok()?)?;
             match entry {
                 // Opened and walked through in that process's root (see vfs::resolve);
                 // readlink shows "/" (readlink_at)

@@ -48,7 +48,8 @@ impl World for Table {
         if let Some(p) = self.get(&id) {
             return Some(place_of(p));
         }
-        // (a thread: its live process)
+        // (a thread: its live process. A zombie process has no threads left, as on Linux,
+        // where a zombie's thread IDs name nothing (ESRCH): only its own ID, above, names it)
         crate::compat::linux::proc::tgid_in(self, id).and_then(|g| self.get(&g)).map(|p| place_of(p))
     }
 
@@ -70,8 +71,10 @@ impl World for Table {
 impl ProcView {
     /// The calling process's view: [`ProcView::HOST`] at the cost of one flag check while
     /// the system has no PID namespace and no jail; else from this CPU's identity cache.
-    /// **Never call it with the process table held** (a cache miss reads it): a caller that
-    /// holds it asks [`ProcView::of`] with its process ID.
+    /// **Never call it with the process table or the scheduler held** (a cache miss reads
+    /// the identity cache and the table): a caller that holds the table asks
+    /// [`ProcView::of`] with its process ID. (No debug check: on several CPUs "the lock is
+    /// taken" does not say by whom, and the spin lock records no owner.)
     pub fn current() -> ProcView {
         if ACTIVE.load(Ordering::Acquire) == 0 {
             return ProcView::HOST;
@@ -110,19 +113,38 @@ pub fn number_task(id: u64, inits: &[u64], procs: &Table) {
     // (before the task can run and ask: its view is not the host's)
     ACTIVE.fetch_or(ACTIVE_NS, Ordering::AcqRel);
     if v.add(id, inits) {
-        let mut alive = alloc::collections::BTreeSet::new();
-        for p in procs.values() {
-            alive.insert(p.pid);
-            alive.insert(p.pgid);
-            alive.insert(p.sid);
-            alive.extend(p.thread_ids());
-        }
-        alive.insert(id);
-        v.prune(|s| alive.contains(&s));
-        if v.namespaces() == 0 {
-            ACTIVE.fetch_and(!ACTIVE_NS, Ordering::AcqRel);
-        }
+        prune(&mut v, procs, Some(id));
     }
+}
+
+/// Drops the numbers of the tasks `procs` no longer has (and `keep`'s stay): processes,
+/// their threads, and the process groups and sessions still in use count as alive. With
+/// no namespace left, [`ACTIVE_NS`] goes: callers have the host view's fast path again.
+fn prune(v: &mut PidSpaces, procs: &Table, keep: Option<u64>) {
+    let mut alive = alloc::collections::BTreeSet::new();
+    for p in procs.values() {
+        alive.insert(p.pid);
+        alive.insert(p.pgid);
+        alive.insert(p.sid);
+        alive.extend(p.thread_ids());
+    }
+    alive.extend(keep);
+    v.prune(|s| alive.contains(&s));
+    if v.namespaces() == 0 {
+        ACTIVE.fetch_and(!ACTIVE_NS, Ordering::AcqRel);
+    }
+}
+
+/// A process of the PID namespace whose init is `init` left the process table (reaped):
+/// once the init itself is gone too, the numbering table is pruned now rather than at the
+/// next numbering, so that [`ACTIVE_NS`] can go with the last namespace (a numbering
+/// always keeps its own task's namespace). The caller holds the process table.
+pub fn note_gone(procs: &Table, init: Option<u64>) {
+    let Some(init) = init else { return };
+    if ACTIVE.load(Ordering::Acquire) & ACTIVE_NS == 0 || procs.contains_key(&init) {
+        return;
+    }
+    prune(&mut PID_VIEWS.lock(), procs, None);
 }
 
 /// Task `id`'s view ID in its own PID namespace (`id` in the first): what its own

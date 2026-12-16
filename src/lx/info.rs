@@ -285,22 +285,32 @@ pub mod glue {
     /// `LX_INFO_PIDVIEW`: system-wide ID `pid` as request `id`'s caller sees it, for the
     /// services that report other processes' IDs (they keep system-wide IDs and ask at
     /// reply time: the answer depends on the reader). wave17 G17-A: the process view's
-    /// outward rule: its view ID, 0 outside its view (its PID namespace or its jail).
+    /// outward rule: its view ID, 0 outside its PID namespace (a jail does not hide it).
     pub fn pid_view(h: crate::ipc::protocol::SvcId, id: u64, pid: u64) -> i64 {
         use crate::ipc::protocol::{LXS_IPC, LXS_NET, LXS_VFS};
         // (wave17 G17-A: vfs-server's for FUSE requests' pids, as the mounter sees them)
         if ![LXS_LINUX, LXS_PROC, LXS_IPC, LXS_NET, LXS_VFS].iter().any(|&s| h == crate::lx::svc::host_of(s)) {
             return EPERM;
         }
-        let view = if id & crate::ipc::protocol::LX_PIDVIEW_OF_PROCESS != 0 {
-            crate::lx::procview_kernel::view_of_process(id & !crate::ipc::protocol::LX_PIDVIEW_OF_PROCESS)
+        use crate::ipc::protocol::{pidview_parts, pidview_word, LX_PIDVIEW_GET_VIEW, LX_PIDVIEW_IN_VIEW, LX_PIDVIEW_OF_PROCESS};
+        let view = if id & LX_PIDVIEW_OF_PROCESS != 0 {
+            crate::lx::procview_kernel::view_of_process(id & !LX_PIDVIEW_OF_PROCESS)
+        } else if id & LX_PIDVIEW_GET_VIEW != 0 {
+            // (wave17 G17-A review: the caller's view itself, as one word)
+            let Some(client) = crate::lx::client_of(id & !LX_PIDVIEW_GET_VIEW) else { return ESRCH };
+            let Some(tgid) = crate::task::SCHEDULER.lock().with_task_mut(TaskId(client), |t| t.tgid) else { return ESRCH };
+            let v = crate::lx::procview_kernel::view_of_process(tgid);
+            return pidview_word(v.init().unwrap_or(0), v.jail()) as i64;
+        } else if id & LX_PIDVIEW_IN_VIEW != 0 {
+            let (init, jail) = pidview_parts(id & !LX_PIDVIEW_IN_VIEW);
+            crate::lx::procview::ProcView::new((init != 0).then_some(init), jail)
         } else {
             match caller(id) {
                 Ok(c) => c.view,
                 Err(e) => return e,
             }
         };
-        view.outward(&*lx::proc::PROCS.lock(), pid) as i64
+        view.outward_with(|| lx::proc::PROCS.lock(), pid) as i64
     }
     // wave16 GS end
 
@@ -400,7 +410,7 @@ pub mod glue {
         if who == 0 {
             return Ok(c.tgid);
         }
-        c.view.inward(&*lx::proc::PROCS.lock(), who).ok_or(ESRCH)
+        c.view.inward_with(|| lx::proc::PROCS.lock(), who).ok_or(ESRCH)
     }
 
     /// `LX_INFO_TASK`.

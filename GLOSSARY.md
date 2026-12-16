@@ -23,8 +23,10 @@ names a concept.
 
 **Outward / inward**
 : The process view's two return rules. Outward: an ID shown to the caller (ppid, sender,
-  owner), 0 outside its view. Inward: an ID the caller gave (kill, wait4, `/proc/<n>`),
-  not found outside its view, so the call answers `ESRCH`.
+  owner), 0 outside its PID namespace (a jail does not hide the numbers it shows, as on
+  FreeBSD: a jailed process's parent outside the jail keeps its number). Inward: an ID
+  the caller gave (kill, wait4, pidfd_open, `/proc/<n>`), not found outside its view
+  (namespace and jail), so the call answers `ESRCH`.
   *Avoid:* "to_view"/"from_view", "translate" without saying which way.
 
 **PID namespace**
@@ -34,6 +36,6 @@ names a concept.
 
 **Jail**
 : A FreeBSD jail: its processes see those of the jail and of the jails below it, by their
-  system-wide IDs. Jail management is `personality/fbsd_jail.rs`; which jail sees which is
+  system-wide IDs; others are hidden from lookups and lists, not from the IDs shown. Jail management is `personality/fbsd_jail.rs`; which jail sees which is
   the process view's rule.
   *Avoid:* "container", "sandbox".

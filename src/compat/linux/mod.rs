@@ -2031,7 +2031,7 @@ fn sys_clone3(frame: &mut SyscallFrame, args_ptr: u64, size: u64) -> i64 {
 /// (outward): its number in the parent's PID namespace.
 fn child_seen(child: u64) -> i64 {
     let view = crate::lx::procview::ProcView::current();
-    view.outward(&*proc::PROCS.lock(), child) as i64
+    view.outward_with(|| proc::PROCS.lock(), child) as i64
 }
 
 /// Dispatches frame-dependent process lifecycle and signal system calls.

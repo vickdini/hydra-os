@@ -47,6 +47,9 @@ pub fn note_jail() {}
 /// *stub* No numbering table.
 pub fn number_task<T>(_id: u64, _inits: &[u64], _procs: &T) {}
 
+/// *stub* No numbering table.
+pub fn note_gone<T>(_procs: &T, _init: Option<u64>) {}
+
 /// *stub* Its system-wide ID.
 pub fn own_number(id: u64) -> u64 {
     id

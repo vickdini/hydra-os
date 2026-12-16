@@ -641,7 +641,7 @@ fn split(rest: &str) -> Option<(u64, &str)> {
         // (wave17 G17-A: inward: one outside the caller's view is no process: ESRCH)
         n => {
             let view = crate::lx::procview::ProcView::current();
-            view.inward(&*super::proc::PROCS.lock(), n.parse().ok()?).unwrap_or(crate::lx::procview::NO_PID)
+            view.inward_with(|| super::proc::PROCS.lock(), n.parse().ok()?).unwrap_or(crate::lx::procview::NO_PID)
         }
     };
     Some((pid, file))

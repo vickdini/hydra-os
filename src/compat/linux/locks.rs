@@ -359,7 +359,7 @@ pub fn fcntl(fd: u64, cmd: u64, arg: u64, ofd: bool) -> i64 {
                 let shown = match l.owner {
                     Owner::Posix(p) => {
                         let view = crate::lx::procview::ProcView::current();
-                        view.outward(&*super::proc::PROCS.lock(), p) as i32
+                        view.outward_with(|| super::proc::PROCS.lock(), p) as i32
                     }
                     _ => -1,
                 };

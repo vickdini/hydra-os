@@ -140,7 +140,7 @@ pub fn move_process(id: u64, to: &str) -> Result<(), i64> {
     let privileged = privileged();
     let view = ProcView::current();
     let (_, me) = super::proc::current_ids();
-    let pid = if id == 0 { me } else { view.inward(&*super::proc::PROCS.lock(), id).ok_or(rules::ESRCH)? };
+    let pid = if id == 0 { me } else { view.inward_with(|| super::proc::PROCS.lock(), id).ok_or(rules::ESRCH)? };
     let target = crate::task::SCHEDULER.lock().with_process(pid, |t| (t.uid, t.suid)).ok_or(rules::ESRCH)?;
     let mut procs = super::proc::PROCS.lock();
     // (the table may have changed since: the process asked again, under this hold)

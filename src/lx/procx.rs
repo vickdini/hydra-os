@@ -106,7 +106,7 @@ mod glue {
     fn run(c: &Caller, what: u64, x: &mut LxProcxIo) -> i64 {
         // wave17 G17-A: the process as the caller names it (inward; 0: itself); one outside
         // its view (its PID namespace, its jail) is not there
-        let named = if x.pid == 0 { Some(c.tgid) } else { c.view.inward(&*lx::proc::PROCS.lock(), x.pid) };
+        let named = if x.pid == 0 { Some(c.tgid) } else { c.view.inward_with(|| lx::proc::PROCS.lock(), x.pid) };
         let pid = named.unwrap_or(crate::lx::procview::NO_PID);
         // (pid 1 is the kernel's on Hydra: its control group is the root's `init.scope`, as
         // the kernel copy answered; libsystemd reads it)
@@ -175,7 +175,7 @@ mod glue {
                     // (-1 once the process has exited, as Linux reports it)
                     // (review 11-P 7: a process outside the reader's PID namespace shows as 0)
                     // (wave17 G17-A: outward: 0 outside the reader's view)
-                    Some(p) if crate::task::SCHEDULER.lock().with_process(p, |_| ()).is_some() => c.view.outward(&*lx::proc::PROCS.lock(), p) + 1,
+                    Some(p) if crate::task::SCHEDULER.lock().with_process(p, |_| ()).is_some() => c.view.outward_with(|| lx::proc::PROCS.lock(), p) + 1,
                     Some(_) => u64::MAX,
                     None => 0,
                 };

@@ -251,7 +251,7 @@ fn walkable(ino: u64) -> bool {
 fn named(path: String, ctx: (u64, u64, usize), desc: &FileDescriptor) -> Obj {
     match super::magic_rules::proc_pid_in(&path) {
         // (wave17 G17-A: outward: 0 outside the caller's view)
-        Some((pid, _)) if crate::lx::procview::ProcView::current().outward(&*crate::compat::linux::proc::PROCS.lock(), pid) == 0 => Obj::Anon(desc.clone()),
+        Some((pid, _)) if crate::lx::procview::ProcView::current().outward_with(|| crate::compat::linux::proc::PROCS.lock(), pid) == 0 => Obj::Anon(desc.clone()),
         _ => Obj::Named(path, ctx, Some(desc.clone())),
     }
 }
@@ -450,7 +450,7 @@ fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<F
         } as u32;
         let name = crate::ipc::protocol::LX_PX_NS_NAMES.get((obj >> 8) as usize).ok_or(EINVAL)?;
         // (review: a process the caller cannot see has no number to name it by)
-        let shown = crate::lx::procview::ProcView::current().outward(&*crate::compat::linux::proc::PROCS.lock(), pid); // wave17 G17-A: outward
+        let shown = crate::lx::procview::ProcView::current().outward_with(|| crate::compat::linux::proc::PROCS.lock(), pid); // wave17 G17-A: outward
         if shown == 0 {
             return Err(ENOENT);
         }
@@ -481,7 +481,7 @@ fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<F
             // may be another process's in the caller's view: the open file itself, or ENOENT)
             // (wave17 G17-A: outward)
             let view = crate::lx::procview::ProcView::current();
-            let shown = super::magic_rules::proc_path_in_view(&name, |p| view.outward(&*crate::compat::linux::proc::PROCS.lock(), p));
+            let shown = super::magic_rules::proc_path_in_view(&name, |p| view.outward_with(|| crate::compat::linux::proc::PROCS.lock(), p));
             let Some(name) = shown else {
                 return match desc {
                     Some(d) if rest.is_empty() => Ok(Follow::Answer(anon(c, d, pid))),

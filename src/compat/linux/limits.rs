@@ -309,7 +309,16 @@ fn prio_targets(which: u64, who: u64) -> Result<Vec<u64>, i64> {
         }
         // PRIO_PGRP: every thread of the group's processes
         1 => {
-            let pgid = if who == 0 { crate::lx::proc::task_pgrp(pid).map_or(0, |p| p.pgid) } else { view.inward(&*super::proc::PROCS.lock(), who).ok_or(ESRCH)? };
+            // (a group: through the PID namespace; its members the caller sees, below)
+            let pgid = if who == 0 {
+                crate::lx::proc::task_pgrp(pid).map_or(0, |p| p.pgid)
+            } else {
+                let g = {
+                    let procs = super::proc::PROCS.lock();
+                    view.inward_ns(&*procs, who)
+                };
+                g.ok_or(ESRCH)?
+            };
             let tids = seen(super::proc::group_members(pgid).iter().flat_map(|&p| super::proc::thread_ids_of(p)).collect());
             if tids.is_empty() { Err(ESRCH) } else { Ok(tids) }
         }

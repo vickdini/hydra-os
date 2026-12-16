@@ -157,7 +157,11 @@ fn jails_hide_the_processes_outside() {
     assert!(!j1.sees(&s, 22) && !j1.sees(&s, 23) && !j1.sees(&s, 1));
     assert!(!j2.sees(&s, 20), "a parent jail is invisible from below");
     assert_eq!(j1.outward(&s, 21), 21);
-    assert_eq!(j1.outward(&s, 23), 0);
+    // (review M1: a jail hides from listings and lookups, not from the numbers shown: a
+    // jexec'd shell's parent and process group outside the jail keep their IDs)
+    assert_eq!(j1.outward(&s, 23), 23);
+    assert_eq!(j1.outward(&s, 1), 1);
+    assert_eq!(j1.inward_ns(&s, 23), Some(23), "a process group's ID is not hidden");
     assert_eq!(j1.inward(&s, 21), Some(21));
     assert_eq!(j1.inward(&s, 22), None);
     assert_eq!(j2.inward(&s, 20), None);
@@ -170,7 +174,7 @@ fn jails_hide_the_processes_outside() {
     // a thread of a process outside the jail is outside too
     s.thread(23, 24);
     assert_eq!(j1.inward(&s, 24), None);
-    assert_eq!(j1.outward(&s, 24), 0);
+    assert_eq!(j1.outward(&s, 24), 24);
     // a gone task is not hidden by a jail (it shows nothing of another jail)
     assert_eq!(j1.inward(&s, 999), Some(999));
 }
@@ -186,8 +190,11 @@ fn a_jail_inside_a_pid_namespace() {
     assert_eq!(jailed, ProcView::new(Some(100), 7));
     // numbers of the namespace, members of the jail only
     assert_eq!(jailed.outward(&s, 107), 4);
-    assert_eq!(jailed.outward(&s, 105), 0, "in the namespace, outside the jail");
-    assert_eq!(jailed.outward(&s, 100), 0, "the namespace's init is outside the jail");
+    assert_eq!(jailed.outward(&s, 105), 2, "in the namespace, outside the jail: its number");
+    assert_eq!(jailed.outward(&s, 100), 1, "the namespace's init, outside the jail");
+    assert_eq!(jailed.outward(&s, 1), 0, "outside the namespace");
+    assert_eq!(jailed.inward_ns(&s, 2), Some(105));
+    assert_eq!(jailed.inward_ns(&s, 9), None);
     assert_eq!(jailed.inward(&s, 4), Some(107));
     assert_eq!(jailed.inward(&s, 2), None);
     assert_eq!(jailed.inward(&s, 1), None);

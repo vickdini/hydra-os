@@ -215,7 +215,7 @@ fn create(clockid: u64, sevp: u64, idp: u64) -> i64 {
             h if h == SIGEV_THREAD_ID || h == (SIGEV_SIGNAL | SIGEV_THREAD_ID) => {
                 // wave17 G17-A: inward (a thread of the caller's own process)
                 let view = crate::lx::procview::ProcView::current();
-                let t = view.inward(&*super::proc::PROCS.lock(), thread as u32 as u64).unwrap_or(crate::lx::procview::NO_PID);
+                let t = view.inward_with(|| super::proc::PROCS.lock(), thread as u32 as u64).unwrap_or(crate::lx::procview::NO_PID);
                 if !valid_sig || !super::proc::thread_ids_of(pid).contains(&t) {
                     return EINVAL;
                 }

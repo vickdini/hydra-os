@@ -792,17 +792,25 @@ fn pgrp_in_view(frame: &SyscallFrame, nr: u64, e: u32, view: procview::ProcView)
     let mut f: SyscallFrame = unsafe { core::ptr::read(frame) };
     {
         let procs = crate::compat::linux::proc::PROCS.lock();
-        let from = |v: u64| {
+        // (a process: inward; a process group, setpgid's second ID: through the PID
+        // namespace only, a jail does not hide a group, review M1)
+        let from = |v: u64, group: bool| {
             let v = v as u32 as u64;
             // (0 and negative IDs are lx-proc's to refuse)
-            if v == 0 || v > i32::MAX as u64 { v } else { view.inward(&*procs, v).unwrap_or(procview::NO_PID) }
+            if v == 0 || v > i32::MAX as u64 {
+                v
+            } else if group {
+                view.inward_ns(&*procs, v).unwrap_or(procview::NO_PID)
+            } else {
+                view.inward(&*procs, v).unwrap_or(procview::NO_PID)
+            }
         };
         match nr {
             109 => {
-                f.rdi = from(f.rdi);
-                f.rsi = from(f.rsi);
+                f.rdi = from(f.rdi, false);
+                f.rsi = from(f.rsi, true);
             }
-            121 | 124 => f.rdi = from(f.rdi),
+            121 | 124 => f.rdi = from(f.rdi, false),
             _ => {}
         }
     }
@@ -811,7 +819,7 @@ fn pgrp_in_view(frame: &SyscallFrame, nr: u64, e: u32, view: procview::ProcView)
         return None;
     }
     proc_answered(nr);
-    Some(if r > 0 && nr != 109 { view.outward(&*crate::compat::linux::proc::PROCS.lock(), r as u64) as i64 } else { r })
+    Some(if r > 0 && nr != 109 { view.outward_with(|| crate::compat::linux::proc::PROCS.lock(), r as u64) as i64 } else { r })
 }
 // wave16 GS end
 

@@ -13,7 +13,8 @@
 //! - a caller's **process view** ([`ProcView`]) is two words: the system-wide ID of the init
 //!   of its innermost PID namespace (none: the first) and its FreeBSD **jail** (0: none). A
 //!   jailed process sees its jail's processes and those of the jails below it; jails do not
-//!   renumber.
+//!   renumber, and (as FreeBSD's) hide processes only from listings and from the IDs a
+//!   caller gives, never the numbers it is shown (its parent, its process group).
 //!
 //! The view answers visibility and numbering only. Permission rules (the ptrace read rule,
 //! signal credentials) stay with their owners: callers ask the view first (not there:
@@ -21,10 +22,12 @@
 //!
 //! **Return rules** (Linux's), one function each so that no call site has to choose:
 //! - [`ProcView::outward`]: an ID shown to the caller (ppid, a message's sender, a lock's
-//!   owner, `si_pid`): **0** when the process is outside the caller's view;
+//!   owner, `si_pid`): **0** when the process is outside the caller's PID namespace (a
+//!   jail shows the real number);
 //! - [`ProcView::inward`]: an ID the caller gave (kill, wait4, `/proc/<n>`, setpgid, ptrace,
 //!   `sched_*`, prlimit, pidfd_open): **`None`** when it names nothing in the caller's view,
-//!   so the call answers `ESRCH`.
+//!   so the call answers `ESRCH`; [`ProcView::inward_ns`] for the IDs a jail does not hide
+//!   (process groups and sessions, the caller's own children in `wait`).
 //!
 //! This file is the pure core (host-tested in `tests/host-w17-a`): the PID-space tables
 //! ([`PidSpaces`], from wave 16 group S's `pidview.rs`), the namespace visibility check and
@@ -122,18 +125,32 @@ impl ProcView {
     }
 
     /// Outward: system-wide ID `sys` shown to the caller (a parent, a sender, an owner):
-    /// its view ID, **0** when the task is outside the caller's view (and for 0).
+    /// its view ID, **0** when the task is outside the caller's PID namespace (and for 0).
+    /// A jail does not hide it (FreeBSD shows a jailed process its parent and process group
+    /// outside the jail by their numbers): with no PID namespace, `sys` itself, without a
+    /// lookup.
     pub fn outward<W: World>(&self, w: &W, sys: u64) -> u64 {
-        if self.is_host() || sys == 0 {
-            return sys;
-        }
-        if !self.sees(w, sys) {
-            return 0;
-        }
         match self.init() {
+            _ if sys == 0 => 0,
             None => sys,
             Some(i) => w.with_spaces(|s| s.number_in(sys, i).unwrap_or(0)),
         }
+    }
+
+    /// Whether the caller needs the process table for [`ProcView::outward`]: only in a PID
+    /// namespace below the first (else the answer is the question).
+    pub fn outward_needs_table(&self) -> bool {
+        self.init != 0
+    }
+
+    /// [`ProcView::outward`] with the table fetched only when the answer needs it (`table`
+    /// gives it, a lock guard for instance): the host's and a jail's view take no lock.
+    pub fn outward_with<W: World, G: core::ops::Deref<Target = W>>(&self, table: impl FnOnce() -> G, sys: u64) -> u64 {
+        if !self.outward_needs_table() || sys == 0 {
+            return sys;
+        }
+        let t = table();
+        self.outward(&*t, sys)
     }
 
     /// Inward: view ID `id` the caller gave (a process or thread it names) as a
@@ -163,11 +180,40 @@ impl ProcView {
         Some(sys)
     }
 
+    /// [`ProcView::inward`] with the table fetched only when the answer needs it: the
+    /// host's view takes no lock (the call's own lookup then finds the task or not).
+    pub fn inward_with<W: World, G: core::ops::Deref<Target = W>>(&self, table: impl FnOnce() -> G, id: u64) -> Option<u64> {
+        if id == 0 || id > i32::MAX as u64 {
+            return None;
+        }
+        if self.is_host() {
+            return Some(id);
+        }
+        let t = table();
+        self.inward(&*t, id)
+    }
+
+    /// Inward through the PID namespace only: view ID `id` as a system-wide ID, `None` when
+    /// it names nothing in the caller's PID namespace; a jail does not hide it. For the
+    /// IDs a jail does not hide: a process group or session (FreeBSD's `killpg` reaches the
+    /// members the caller sees, whatever its leader's jail), and the caller's own children
+    /// (`wait`: a child is always the caller's to wait for, even if its jail went away).
+    pub fn inward_ns<W: World>(&self, w: &W, id: u64) -> Option<u64> {
+        if id == 0 || id > i32::MAX as u64 {
+            return None;
+        }
+        match self.init() {
+            None => Some(id),
+            Some(i) => w.with_spaces(|s| s.task_named(id, i)),
+        }
+    }
+
     /// Task `sys`'s view IDs from the caller's PID namespace down to the task's own
     /// (`/proc/<pid>/status`'s `NStgid`/`NSpid`): from the first namespace when the
-    /// caller's is not among the task's; empty for a task the caller does not see.
+    /// caller's is not among the task's; empty for a task outside the caller's PID
+    /// namespace (as [`ProcView::outward`], a jail does not hide numbers).
     pub fn chain<W: World>(&self, w: &W, sys: u64) -> Vec<u64> {
-        if !self.sees(w, sys) {
+        if sys == 0 || self.outward(w, sys) == 0 {
             return Vec::new();
         }
         let inits: Vec<u64> = w.place(sys).map(|p| p.inits.to_vec()).unwrap_or_default();

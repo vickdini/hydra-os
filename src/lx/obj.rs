@@ -895,14 +895,32 @@ pub fn obj_ctl(op: u64, a: u64, b: u64, c: u64) -> i64 {
             }
         }
         crate::ipc::protocol::LX_OBJ_PROC => {
+            use crate::ipc::protocol::LX_OBJ_PROC_NAMED;
+            // wave17 G17-A review: pidfd_open names the process by its view ID: inward
+            let named = b & LX_OBJ_PROC_NAMED != 0;
+            let a = if named {
+                let Some(client) = crate::lx::client_of(b & !LX_OBJ_PROC_NAMED) else { return ESRCH };
+                let Some(tgid) = crate::task::SCHEDULER.lock().with_task_mut(crate::task::TaskId(client), |t| t.tgid) else { return ESRCH };
+                let view = crate::lx::procview_kernel::view_of_process(tgid);
+                if a == 0 || a > i32::MAX as u64 {
+                    return ESRCH;
+                }
+                match view.inward_with(|| crate::compat::linux::proc::PROCS.lock(), a) {
+                    Some(sys) => sys,
+                    None => return ESRCH,
+                }
+            } else {
+                a
+            };
             if !crate::compat::linux::proc::process_exists(a) {
                 return ESRCH;
             }
             // (locked: the server's pidfd must not take an exited process for a running one)
-            if crate::compat::linux::proc::has_exited_locked(a) {
-                2
+            let state = if crate::compat::linux::proc::has_exited_locked(a) { 2 } else { 1 };
+            if named {
+                ((a << 2) | state) as i64
             } else {
-                1
+                state as i64
             }
         }
         LX_OBJ_TAKE => take(x, a, b, c),

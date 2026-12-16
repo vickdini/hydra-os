@@ -168,7 +168,7 @@ impl CharDevice for UffdDev {
                         m[8..16].copy_from_slice(&(if write { UFFD_PAGEFAULT_FLAG_WRITE } else { 0 }).to_le_bytes());
                         m[16..24].copy_from_slice(&page.to_le_bytes());
                         if st.features & UFFD_FEATURE_THREAD_ID != 0 {
-                            m[24..28].copy_from_slice(&(view.outward(&*super::proc::PROCS.lock(), tid) as u32).to_le_bytes());
+                            m[24..28].copy_from_slice(&(view.outward_with(|| super::proc::PROCS.lock(), tid) as u32).to_le_bytes());
                         }
                         n += 32;
                     }

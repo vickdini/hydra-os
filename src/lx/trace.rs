@@ -122,8 +122,9 @@ fn target_ex(id: u64, process: bool, me: u64, euid: u32, wait: bool, traceme: bo
     let Some((tid, tgid, uid, gid, service, perm, eff)) = got else { return Ok(None) };
     let same = tgid == me;
     // wave13 GFX (review), wave17 G17-A: a process outside the caller's view (its jail,
-    // its PID namespace) is not there
-    if !same && !procs(wait, |p| ProcView::of(p, me).sees(p, tgid))? {
+    // its PID namespace) is not there. Not for TRACEME: the tracer is the caller's parent,
+    // which Linux never hides for it (may_traceme decides)
+    if !same && !traceme && !procs(wait, |p| ProcView::of(p, me).sees(p, tgid))? {
         return Ok(None);
     }
     let (within, same_ns, owned) = if same {

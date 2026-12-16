@@ -838,7 +838,7 @@ fn kcmp(pid1: u64, pid2: u64, kind: u64, idx1: u64, idx2: u64) -> i64 {
         if p <= 0 {
             return Err(ESRCH);
         }
-        view.inward(&*super::proc::PROCS.lock(), p as u64).ok_or(ESRCH)
+        view.inward_with(|| super::proc::PROCS.lock(), p as u64).ok_or(ESRCH)
     };
     let (a, b) = match (resolve(pid1), resolve(pid2)) {
         (Ok(a), Ok(b)) => (a, b),
@@ -922,7 +922,7 @@ fn sched_target(pid: u64) -> Result<u64, i64> {
     }
     // wave17 G17-A: inward (one outside the caller's view: ESRCH)
     let view = ProcView::current();
-    let tid = view.inward(&*super::proc::PROCS.lock(), pid as u64).ok_or(ESRCH)?;
+    let tid = view.inward_with(|| super::proc::PROCS.lock(), pid as u64).ok_or(ESRCH)?;
     if with_thread(tid, |_| ()).is_none() {
         return Err(ESRCH);
     }

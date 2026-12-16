@@ -256,7 +256,7 @@ pub mod glue {
             // (wave17 G17-A: as the opener named it: inward; one outside its view, none)
             let pid = match self.ident[1] {
                 0 => self.opener.tgid,
-                who => match self.opener.view.inward(&*crate::compat::linux::proc::PROCS.lock(), who) {
+                who => match self.opener.view.inward_with(|| crate::compat::linux::proc::PROCS.lock(), who) {
                     Some(p) => p,
                     None => return -3, // ESRCH
                 },

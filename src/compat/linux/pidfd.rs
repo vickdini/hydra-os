@@ -69,6 +69,13 @@ pub fn sys_pidfd_send_signal(fd: u64, sig: u64, _info: u64, flags: u64) -> i64 {
     if super::proc::has_exited(pid) {
         return ESRCH;
     }
+    // wave17 G17-A review: as kill(2), the process view first (a pidfd opened before the
+    // caller entered a jail or a PID namespace names a process it no longer sees: ESRCH),
+    // then the permission rule
+    let view = crate::lx::procview::ProcView::current();
+    if !view.sees(&*super::proc::PROCS.lock(), pid) {
+        return ESRCH;
+    }
     // Linux: the same permission check as kill(2)
     if !super::proc::may_signal(pid, sig as u32) {
         return EPERM;
