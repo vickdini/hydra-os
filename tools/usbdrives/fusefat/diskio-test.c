@@ -4,7 +4,11 @@
  * Built and run by diskio-test.sh against fusefat's source, patched and unpatched:
  *   diskio-test IMAGE      (an empty FAT32 file system; leaves big.bin, s00..s49 and d/ in it)
  * Prints "DISKIO reads N (small S) writes N (small S) bytes-read N bytes-written N" and
- * "DISKIO OK" or "DISKIO FAIL ...". */
+ * "DISKIO OK" or "DISKIO FAIL ...".
+ *   diskio-test IMAGE fail (patched build, an image the first run left): the device's writes
+ *   fail for a while; the write must fail, the next ones too (also once the device works
+ *   again: the error is kept until the next mount), the files already there still read
+ *   right. Prints "DISKIO FAILTEST OK" or "DISKIO FAIL ...". */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +18,7 @@
 #include "fftable.h"
 
 static long n_rd, n_wr, n_rd_small, n_wr_small, b_rd, b_wr;
+static int fail_writes;
 ssize_t __real_pread(int fd, void *buf, size_t n, off_t off);
 ssize_t __real_pwrite(int fd, const void *buf, size_t n, off_t off);
 ssize_t __wrap_pread(int fd, void *buf, size_t n, off_t off) {
@@ -22,6 +27,7 @@ ssize_t __wrap_pread(int fd, void *buf, size_t n, off_t off) {
 }
 ssize_t __wrap_pwrite(int fd, const void *buf, size_t n, off_t off) {
 	n_wr++; b_wr += n; if (n < 4096) n_wr_small++;
+	if (fail_writes) return -1;
 	return __real_pwrite(fd, buf, n, off);
 }
 
@@ -56,6 +62,15 @@ int main(int argc, char **argv) {
 	if (argc < 2) { fprintf(stderr, "usage: diskio-test IMAGE\n"); return 2; }
 	FATFS *fs = &fftab_get(fftab_new(argv[1], 0))->fs;
 	if (f_mount(fs, "", 1) != FR_OK) { printf("DISKIO FAIL mount\n"); return 1; }
+	if (argc > 2 && !strcmp(argv[2], "fail")) {
+		fail_writes = 1;
+		if (!wreq("new1.bin", 0, 200000)) { printf("DISKIO FAIL a write to a failing device succeeded\n"); return 1; }
+		fail_writes = 0;
+		if (!wreq("new2.bin", 0, 1000)) { printf("DISKIO FAIL a write after a failed one succeeded\n"); return 1; }
+		if (rreq("big.bin", 0, 128 * 1024) || rreq("s01", 0, 5300)) { printf("DISKIO FAIL reading after a failed write\n"); return 1; }
+		printf("DISKIO FAILTEST OK\n");
+		return 0;
+	}
 	const long big = 8L << 20, chunk = 128 * 1024;
 	char name[32];
 	for (long off = 0; off < big; off += chunk)

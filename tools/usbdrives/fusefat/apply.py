@@ -29,7 +29,13 @@
 #    the FAT and directory sectors are read once and written as whole blocks.
 # Every cached copy (and the gathered run) is updated by the writes, so reads see the newest
 # data; the device is written in the original order (a run is written out before anything
-# after it; a write into the gathered run changes data not written yet).
+# after it; a write into the gathered run changes data not written yet). A failed write is
+# kept: CTRL_SYNC and every later write return it and disk_status says write-protected until
+# the next mount, and the caches are dropped (review 1: before, the error went to whichever
+# call flushed and the caches kept serving data the device never got). FatFs calls are
+# serialized: fusefatfs holds one mutex (fff_mutex) around every operation. What is still
+# gathered at the end is written by fff_destroy (after fuse_main returns, also on SIGTERM)
+# before the drive's entry is freed (an atexit flush found it gone).
 #
 #   python3 apply.py SOURCE_DIR      (patches SOURCE_DIR/fusefatfs.c and diskio.c in place, once)
 import sys, pathlib
@@ -38,6 +44,9 @@ DISKIO_MARK = "/* Hydra 17-B: batched disk I/O */"
 DISKIO = DISKIO_MARK + r"""
 #include <string.h>
 #include <stdlib.h>
+#if FF_MAX_SS != FF_MIN_SS
+#error "Hydra's batched disk I/O assumes one sector size (FF_MAX_SS == FF_MIN_SS)"
+#endif
 #define HY_SS FF_MIN_SS
 #define HY_BLK (4096 / HY_SS)      /* sectors in the kernel's 4 KiB block */
 #define HY_NBLK 64                  /* cached blocks (metadata) */
@@ -55,18 +64,37 @@ static struct hy_blk {
 	BYTE d[HY_BLK * HY_SS];
 } hy_blks[HY_NBLK];
 static unsigned int hy_bnext;
+/* a failed write: kept and returned from then on (CTRL_SYNC, every write; disk_status says
+   write-protected), the caches dropped (they held data that is not on the device) */
+static DRESULT hy_err;
 
 static int hy_overlap(LBA_t a, UINT an, LBA_t b, UINT bn) {
 	return a < b + bn && b < a + an;
 }
 
+/* a write to the device; a failure is kept (hy_err) and every cached copy dropped */
+static DRESULT hy_write(BYTE drv, const BYTE *buff, LBA_t sec, UINT cnt) {
+	DRESULT r = raw_disk_write(drv, buff, sec, cnt);
+	if (r != RES_OK) {
+		hy_err = r;
+		hy_wcnt = 0;
+		hy_rcnt = 0;
+		for (int i = 0; i < HY_NBLK; i++)
+			hy_blks[i].valid = 0;
+		fprintf(stderr, "fusefatfs: writing the device failed (sector %lu): no more writes until it is mounted again\n", (unsigned long)sec);
+	}
+	return r;
+}
+
 /* writes the gathered run out */
 static DRESULT hy_flush(void) {
+	if (hy_err)
+		return hy_err;
 	if (hy_wcnt == 0)
 		return RES_OK;
 	UINT n = hy_wcnt;
 	hy_wcnt = 0;
-	return raw_disk_write(hy_wdrv, hy_wbuf, hy_wsec, n);
+	return hy_write(hy_wdrv, hy_wbuf, hy_wsec, n);
 }
 
 static void hy_exit(void) {
@@ -114,7 +142,7 @@ static DRESULT hy_gather(BYTE drv, const BYTE *buff, LBA_t sec, UINT cnt) {
 			return r;
 	}
 	if (cnt >= HY_WB)
-		return raw_disk_write(drv, buff, sec, cnt);
+		return hy_write(drv, buff, sec, cnt);
 	if (!hy_atexit) {
 		hy_atexit = 1;
 		atexit(hy_exit);
@@ -130,6 +158,8 @@ static DRESULT hy_gather(BYTE drv, const BYTE *buff, LBA_t sec, UINT cnt) {
 
 /* the cached 4 KiB block holding sector sec (read when missing), or NULL */
 static struct hy_blk *hy_block(BYTE drv, LBA_t sec) {
+	if (hy_err)
+		return NULL;
 	LBA_t base = sec - sec % HY_BLK;
 	for (int i = 0; i < HY_NBLK; i++)
 		if (hy_blks[i].valid && hy_blks[i].drv == drv && hy_blks[i].sec == base)
@@ -190,6 +220,15 @@ DRESULT disk_write(BYTE pdrv, const BYTE *buff, LBA_t sector, UINT count) {
 		return RES_PARERR;
 	if (drv->flags & FFFF_RDONLY)
 		return RES_WRPRT;
+	if (hy_err) {
+		/* FatFs's sector window can never be written now: it forgets it (read again
+		   when needed), or every later window move would try again and fail, reads too */
+		if (buff == drv->fs.win) {
+			drv->fs.wflag = 0;
+			drv->fs.winsect = (LBA_t)0 - 1;
+		}
+		return hy_err;
+	}
 	if (count == 0)
 		return RES_OK;
 	if (hy_note(pdrv, buff, sector, count))
@@ -206,6 +245,10 @@ DRESULT disk_write(BYTE pdrv, const BYTE *buff, LBA_t sector, UINT count) {
 }
 #endif
 
+DSTATUS disk_status(BYTE pdrv) {
+	return raw_disk_status(pdrv) | (hy_err ? STA_PROTECT : 0);
+}
+
 DRESULT disk_ioctl(BYTE pdrv, BYTE cmd, void *buff) {
 	if (cmd == CTRL_SYNC) {
 		DRESULT r = hy_flush();
@@ -221,11 +264,11 @@ def patch_diskio(path):
     d = path.read_text(encoding="utf-8")
     if DISKIO_MARK in d:
         return False
-    for fn in ("disk_read", "disk_write", "disk_ioctl"):
-        old = f"DRESULT {fn} ("
+    for ty, fn in (("DSTATUS", "disk_status"), ("DRESULT", "disk_read"), ("DRESULT", "disk_write"), ("DRESULT", "disk_ioctl")):
+        old = f"{ty} {fn} ("
         if d.count(old) != 1:
             sys.exit(f"apply.py: expected 1 x {old!r} in diskio.c, found {d.count(old)}")
-        d = d.replace(old, f"static DRESULT raw_{fn} (")
+        d = d.replace(old, f"static {ty} raw_{fn} (")
     i = d.find("DWORD get_fattime")
     if i < 0:
         sys.exit("apply.py: get_fattime not found in diskio.c")
@@ -237,6 +280,20 @@ def patch_diskio(path):
 
 if patch_diskio(pathlib.Path(sys.argv[1]) / "diskio.c"):
     print("apply.py: diskio.c patched (batched disk I/O)")
+
+# 17-B review 1: what diskio.c still gathers is written before the drive's entry goes
+DESTROY_MARK = "/* Hydra 17-B: flush at the end */"
+pd = pathlib.Path(sys.argv[1]) / "fusefatfs.c"
+sd = pd.read_text(encoding="utf-8")
+if DESTROY_MARK not in sd:
+    old_d = "static void fff_destroy(struct fftab *ffentry) {\n"
+    if sd.count(old_d) != 1:
+        sys.exit(f"apply.py: expected 1 x {old_d!r} in fusefatfs.c")
+    sd = sd.replace("#include <fftable.h>\n", "#include <fftable.h>\n#include <diskio.h>\n", 1)
+    sd = sd.replace(old_d, old_d + "\t" + DESTROY_MARK + "\n\tif (disk_ioctl(ffentry->index, CTRL_SYNC, NULL) != RES_OK)\n\t\tfprintf(stderr, \"fusefatfs: the last writes did not reach the device\\n\");\n")
+    with open(pd, "w", encoding="utf-8", newline="") as f:
+        f.write(sd)
+    print("apply.py: fusefatfs.c patched (flush at the end)")
 
 p = pathlib.Path(sys.argv[1]) / "fusefatfs.c"
 s = p.read_text(encoding="utf-8")
