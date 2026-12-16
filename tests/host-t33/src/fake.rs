@@ -961,12 +961,6 @@ pub mod linux_stubs {
         pub fn net_maybe_gone(ns: u64) {
             crate::fake::NETNS_GONE.with_borrow_mut(|v| v.push(ns));
         }
-        pub fn pid_from_caller(id: u64) -> u64 {
-            id
-        }
-        pub fn pid_to_caller(id: u64) -> u64 {
-            id
-        }
         pub fn ipc_ns() -> u64 {
             crate::fake::IPC_NS.get()
         }

@@ -1080,12 +1080,6 @@ pub mod lx {
     pub mod procview;
     #[path = "../../../host-w17-a/src/host_adapter.rs"]
     pub mod procview_kernel;
-    /// *stub* wave16 GS: PID namespace numbering (none on the host).
-    pub mod proc {
-        pub fn pid_view_own(id: u64) -> u64 {
-            id
-        }
-    }
     #[path = "../../../../src/lx/restart_policy.rs"]
     pub mod restart_policy;
     pub fn init() {
