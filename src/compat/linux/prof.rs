@@ -107,6 +107,57 @@ static SAMPLE_AT: AtomicU64 = AtomicU64::new(0);
 static SAMPLE_RIP: [AtomicU64; SAMPLES] = [const { AtomicU64::new(0) }; SAMPLES];
 // wave8 GP: the sampled task of each entry (`*` samples every task: `show` groups by both)
 static SAMPLE_TID: [AtomicU64; SAMPLES] = [const { AtomicU64::new(0) }; SAMPLES];
+// w17-d begin: when each sample was taken, and the watched task's state at each tick of CPU 0
+// (1 running, 2 ready, 3 blocked, 4 sleeping, 0 gone), for `linux prof sample show 0`
+static SAMPLE_T: [AtomicU64; SAMPLES] = [const { AtomicU64::new(0) }; SAMPLES];
+static WATCH_AT: AtomicU64 = AtomicU64::new(0);
+static WATCH_T: [AtomicU64; SAMPLES] = [const { AtomicU64::new(0) }; SAMPLES];
+
+/// The task whose state is recorded (the last one named by number or name; `*` keeps it).
+static WATCH_TASK: AtomicU64 = AtomicU64::new(0);
+
+/// Records the watched task's state (`state`, see above) and the server of the driver call
+/// in progress (`server`, 0: none) at a tick of CPU 0.
+pub fn watch_state(state: u64, server: u64) {
+    let i = WATCH_AT.fetch_add(1, Relaxed) as usize % SAMPLES;
+    WATCH_T[i].store(crate::arch::pit::now_ns() / 1000 << 20 | (server & 0xFFFF) << 4 | state, Relaxed);
+}
+
+/// The task watched by [`watch_state`] (0: none).
+pub fn watched() -> u64 {
+    WATCH_TASK.load(Relaxed)
+}
+
+/// Prints every sample (`t_us,tid,rip;` 32 to a line) and the watched task's states
+/// (`t_us,state;`), for lining them up with other time-stamped logs.
+fn sample_dump() {
+    let n = (SAMPLE_AT.load(Relaxed) as usize).min(SAMPLES);
+    let start = if (SAMPLE_AT.load(Relaxed) as usize) > SAMPLES { SAMPLE_AT.load(Relaxed) as usize % SAMPLES } else { 0 };
+    crate::println!("[smp] B {}", n);
+    let mut line = alloc::string::String::new();
+    for k in 0..n {
+        let i = (start + k) % SAMPLES;
+        let _ = core::fmt::Write::write_fmt(&mut line, format_args!("{},{},{:x};", SAMPLE_T[i].load(Relaxed) / 1000, SAMPLE_TID[i].load(Relaxed), SAMPLE_RIP[i].load(Relaxed)));
+        if k % 32 == 31 || k + 1 == n {
+            crate::println!("[smp] {}", line);
+            line.clear();
+        }
+    }
+    crate::println!("[smp] E");
+    let w = WATCH_AT.load(Relaxed) as usize;
+    let (n, start) = (w.min(SAMPLES), if w > SAMPLES { w % SAMPLES } else { 0 });
+    crate::println!("[sst] B {}", n);
+    for k in 0..n {
+        let v = WATCH_T[(start + k) % SAMPLES].load(Relaxed);
+        let _ = core::fmt::Write::write_fmt(&mut line, format_args!("{},{},{};", v >> 20, v & 15, v >> 4 & 0xFFFF));
+        if k % 48 == 47 || k + 1 == n {
+            crate::println!("[sst] {}", line);
+            line.clear();
+        }
+    }
+    crate::println!("[sst] E");
+}
+// w17-d end
 
 /// Records a tick that interrupted task `task` at `rip` (in user mode, or in either mode
 /// when kernel ticks are sampled too).
@@ -118,6 +169,7 @@ pub fn sample(task: u64, rip: u64, cs: u64) {
         let i = SAMPLE_AT.fetch_add(1, Relaxed) as usize % SAMPLES;
         SAMPLE_RIP[i].store(rip, Relaxed);
         SAMPLE_TID[i].store(task, Relaxed); // wave8 GP
+        SAMPLE_T[i].store(crate::arch::pit::now_ns(), Relaxed); // w17-d
     }
 }
 
@@ -125,12 +177,22 @@ pub fn sample(task: u64, rip: u64, cs: u64) {
 /// clearing earlier samples.
 pub fn sample_start(task: u64, kernel: bool) {
     SAMPLE_AT.store(0, Relaxed);
+    // w17-d: a named task is also watched (its state at each tick); `*` keeps the watch
+    if task != u64::MAX {
+        WATCH_AT.store(0, Relaxed);
+        WATCH_TASK.store(task, Relaxed);
+    }
     SAMPLE_KERNEL.store(kernel, Relaxed);
     SAMPLE_TASK.store(task, Relaxed);
 }
 
 /// Prints the sampled instruction pointers, most frequent first (`top` of them).
 pub fn sample_show(top: usize) {
+    // w17-d: 0 prints the raw samples
+    if top == 0 {
+        sample_dump();
+        return;
+    }
     let n = (SAMPLE_AT.load(Relaxed) as usize).min(SAMPLES);
     // wave8 GP: grouped by (task, rip); the task's name printed with it
     let mut rips: alloc::vec::Vec<(u64, u64)> = (0..n).map(|i| (SAMPLE_TID[i].load(Relaxed), SAMPLE_RIP[i].load(Relaxed))).collect();

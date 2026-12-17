@@ -589,6 +589,7 @@ pub mod task {
         pub const DEFAULT_STACK_SIZE: usize = 65536;
         pub static MAX_KSTACK_USE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
         pub fn wait_out_handoff() {}
+        pub fn wait_out_handoff_entry() {}
     }
     /// *stub*
     pub mod supervisor {

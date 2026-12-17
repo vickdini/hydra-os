@@ -450,7 +450,7 @@ pub fn linux_call(nr: u64, args: [u64; 6]) -> i64 {
 pub fn syscall(frame: &mut SyscallFrame, fpu: *mut FpuState, t: &'static Table) {
     crate::arch::smp::bkl_enter();
     crate::arch::syscall::SYSCALL_ENTRIES.fetch_add(1, Ordering::Relaxed);
-    crate::task::scheduler::wait_out_handoff();
+    crate::task::scheduler::wait_out_handoff_entry();
     crate::arch::syscall::SYSCALL_FPU.store(fpu, Ordering::Release);
     crate::arch::syscall::reap_retired();
     x86_64::instructions::interrupts::enable();

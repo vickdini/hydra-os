@@ -34,6 +34,7 @@ mod fbsd;
 // wave14 GV: the virtio-gpu driver as the screen's device
 mod gpu;
 mod kms;
+mod latlog; // w17-d
 mod native;
 // wave14 GV: the virtio-gpu commands (the 3D ones are built here, run by the driver)
 #[path = "../../virtio-gpu/src/cmd.rs"]
@@ -335,6 +336,7 @@ fn main(args: &[&str]) {
     println!("[display] serving /dev/dri/card0: {}x{} (stride {}, {}), {} Hz{}", info.width, info.height, info.stride, if info.bgr != 0 { "BGR" } else { "RGB" }, info.refresh_mhz / 1000, if GPU.load(Ordering::Acquire) { ", through virtio-gpu" } else { "" });
     let mut last_report = sys::uptime_ticks();
     let mut last = kms::Stats::default();
+    let mut was_hidden = false; // w17-d
     loop {
         match svc.recv(100) {
             Event::Request(id, _) => svc.reply(id, &Message::new(MSG_LX_REPLY as u64, [ENOSYS as u64, 0, 0, 0])),
@@ -342,6 +344,15 @@ fn main(args: &[&str]) {
         }
         svcrt::notes::drain_all();
         objs::flush();
+        // w17-d: the pointer latency log, printed when the console comes in front
+        // (w17-e: only when switched on, `linux prof ptrlat on`)
+        let debug = if STATUS.load(Ordering::Acquire) != 0 { status_word(SCREEN_ST_DEBUG).load(Ordering::Relaxed) } else { 0 };
+        latlog::ON.store(debug & SCREEN_DEBUG_PTRLAT != 0, Ordering::Relaxed);
+        let hidden = KMS.lock().as_ref().is_some_and(|k| k.hidden());
+        if hidden && !was_hidden {
+            latlog::dump();
+        }
+        was_hidden = hidden;
         let now = sys::uptime_ticks();
         if now >= last_report + REPORT_TICKS {
             last_report = now;

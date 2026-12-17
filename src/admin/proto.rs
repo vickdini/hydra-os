@@ -311,6 +311,8 @@ pub const PROF_SAMPLE: u64 = 7;
 pub const PROF_SAMPLE_STOP: u64 = 8;
 /// Show the top `args[1]` samples.
 pub const PROF_SAMPLE_SHOW: u64 = 9;
+/// The display service's pointer latency log (w17-e): `args[1]` 1 on, 0 off (the default).
+pub const PROF_PTRLAT: u64 = 10;
 
 // errno values the interface returns (negated)
 /// Not an authorized admin console.

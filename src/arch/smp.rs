@@ -446,6 +446,14 @@ pub fn kick_for(prio: u8, recent: u32) {
     kick_now_for(prio, recent);
 }
 
+/// w17-e: as [`kick_for`] for a task of priority `prio` that a driver call held back, now,
+/// never deferred to the end of the calling CPU's system call (by then the next call may
+/// hold the urgent task back again: `scheduler::call_ended`).
+pub fn kick_urgent(prio: u8) {
+    RUNNABLE_GEN.fetch_add(1, Ordering::SeqCst);
+    kick_now_for(prio, 0);
+}
+
 /// Wakes a halted CPU, else asks the CPU that runs the least urgent work to preempt it
 /// (see [`kick_for`]).
 fn kick_now_for(prio: u8, recent: u32) {

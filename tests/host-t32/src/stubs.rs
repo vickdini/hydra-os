@@ -470,6 +470,9 @@ pub mod task {
         pub fn wait_out_handoff() {
             rec!("sched::wait_out_handoff");
         }
+        pub fn wait_out_handoff_entry() {
+            rec!("sched::wait_out_handoff");
+        }
         pub fn reap_dead_tasks() {
             rec!("sched::reap_dead_tasks");
         }
