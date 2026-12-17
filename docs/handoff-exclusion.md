@@ -174,6 +174,10 @@ measurements), 1920x1080, overlay of the main pool, 17-D's tools (`tools/ptrlat`
 | scrolling 30 s | 2.1-2.5 / 18-19 / 52 / 60-62; 0 | 2.0-2.2 / 18 / 53 / 58-70; 0 |
 | Firefox warm restart 60 s | 2.3-3.6 / 17-26 / 140-294 / 269-566; 10-13 | 2.8-2.9 / 18-19 / 174-206 / 453-492; 9 |
 
+After review 1 (cooldown, expiry, entries only; 3 runs), Firefox first start: 6.2-7.5 /
+60-86 / 289-425 / 753-950, 48 / 51 / 73 freezes (one run at the base level); the other
+phases as before.
+
 Step 1 helps the Firefox start somewhat (about 30 % fewer freezes over 100 ms, p90 down by a
 fifth) but not the longest stalls: the window passes from one waiting caller to the next
 without a gap, so the grace rarely starts (section 3), and those waiters cannot be held back
