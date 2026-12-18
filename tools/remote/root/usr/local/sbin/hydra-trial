@@ -2,7 +2,7 @@
 # hydra-trial: boot a test kernel once, back to the good one by itself (wave 16, group 16-R).
 #
 #   hydra-trial install [--log-to HOST:PORT] [--wait S] [--watchdog-time S]
-#                       [--test hang=S|panic=S|noup] KERNEL.efi
+#                       [--test hang=S|panic=S|noup|gop=disconnect|gop=noretry|gop=none] KERNEL.efi
 #   hydra-trial reboot      restart now: the next start runs the trial kernel, once
 #   hydra-trial status      the running kernel, the watchdog, the last trial and its log
 #   hydra-trial promote     the running trial kernel becomes the good one (never automatic)
@@ -104,7 +104,8 @@ cmd_install() {
             --log-to) logto=${2:-}; shift 2 ;;
             --wait) wait=${2:-}; shift 2 ;;
             --watchdog-time) wdtime=${2:-}; shift 2 ;;
-            --test) if [[ ${2:-} =~ ^(hang|panic)=[0-9]{1,5}$ ]]; then tests="$tests test${2}"; elif [ "${2:-}" = noup ]; then tests="$tests testnoup"; else die "--test hang=S, panic=S or noup"; fi; shift 2 ;;
+            # (w18-c: gop=disconnect|noretry|none: the screen search's test words, passed as they are)
+            --test) if [[ ${2:-} =~ ^(hang|panic)=[0-9]{1,5}$ ]]; then tests="$tests test${2}"; elif [ "${2:-}" = noup ]; then tests="$tests testnoup"; elif [[ ${2:-} =~ ^gop=(disconnect|noretry|none)$ ]]; then tests="$tests ${2}"; else die "--test hang=S, panic=S, noup or gop=disconnect|noretry|none"; fi; shift 2 ;;
             -*) die "unknown option $1" ;;
             *) k=$1; shift ;;
         esac

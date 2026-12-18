@@ -115,7 +115,13 @@ fn start_desktop(emergency: bool) {
     let key = crate::console::read_key().is_some();
     let asked = crate::arch::fwcfg::read_file("opt/hydra/boot").is_some_and(|v| v.starts_with(b"shell") || v.starts_with(b"emergency"))
         || crate::arch::bootopts::say(&[b"nodesktop"]); // wave11 GH: start menu entry 3
-    if key || asked || emergency {
+    // w18-c (review 1): a start without a screen starts no desktop (display-server is not
+    // running, so SDDM and KWin could only fail); sshd starts as on a console boot
+    let headless = crate::arch::boot_services::headless();
+    if headless {
+        crate::kprintln!("[boot] no screen: the desktop (SDDM, KDE) is not started; remote access starts as on a console boot");
+    }
+    if key || asked || emergency || headless {
         crate::video::splash::end();
         set_color(Color::LightCyan, Color::Black);
         crate::println!("[*] Hydra shell (the desktop was not started; type 'linux plasma' to start it)");

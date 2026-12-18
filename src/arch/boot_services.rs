@@ -204,12 +204,12 @@ pub fn kernel_low_ranges_fw(
 /// # Returns
 ///
 /// * `Ok(HardwareTakeoverStats)` - Summary of active selectors, `CR3`, and memory map entries.
-/// * `Err(&'static str)` - If takeover was already performed or the GOP framebuffer is unavailable.
+/// * `Err(&'static str)` - If takeover was already performed (w18-c: no framebuffer is no error:
+///   the start goes on without a screen, [`headless`]).
 ///
 /// # Errors
 ///
 /// - Returns `Err("Hardware takeover (ExitBootServices) has already been executed.")` on duplicate invocation.
-/// - Returns `Err("Hardware GOP framebuffer driver not available.")` if video initialization failed.
 // wave11 GH begin
 /// The firmware's final memory map, from [`leave_firmware`] to [`take_hardware_ownership`]
 /// (handed over between two stacks: see `main::boot`).
@@ -217,6 +217,14 @@ struct FinalMap(uefi::mem::memory_map::MemoryMapOwned);
 // (only the boot processor touches it, once, before anything else runs)
 unsafe impl Send for FinalMap {}
 static FINAL_MAP: Mutex<Option<FinalMap>> = Mutex::new(None);
+
+/// w18-c: the start found no framebuffer and runs without a screen.
+static HEADLESS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether this start runs without a screen (no GOP framebuffer was found).
+pub fn headless() -> bool {
+    HEADLESS.load(core::sync::atomic::Ordering::Acquire)
+}
 
 /// The first half of the takeover (steps 1 to 3): the console on the framebuffer, the
 /// ACPI tables read, and `ExitBootServices`. Runs on the firmware's stack: firmware code
@@ -226,9 +234,14 @@ pub fn leave_firmware() -> Result<(), &'static str> {
     if *TAKEOVER_DONE.lock() || FINAL_MAP.lock().is_some() {
         return Err("Hardware takeover (ExitBootServices) has already been executed.");
     }
-    // 1. Ensure GOP Linear Framebuffer driver is initialized
+    // 1. No framebuffer (w18-c): the start goes on without a screen (headless), the console
+    // on the serial port and in the boot log only. Before wave 18 this returned an error
+    // and the firmware was never left: no driver started, the ZFS file server answered
+    // error -5 (NUC trial starts, 2026-12-18), or the boot log's first firmware call from
+    // the kernel's own stack stopped the machine
     if crate::video::get_video_info().is_none() {
-        return Err("Hardware GOP framebuffer driver not available.");
+        crate::arch::crumb::step("takeover: no framebuffer: a start without a screen (serial console and boot log only)");
+        HEADLESS.store(true, core::sync::atomic::Ordering::Release);
     }
 
     // 2. Route all console printing to VideoConsole

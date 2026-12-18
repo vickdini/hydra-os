@@ -450,7 +450,8 @@ pub fn boot() -> ! {
         Ok(info) => framebuffer_online(&info),
         Err(e) => {
             console::set_color(Color::Yellow, Color::Black);
-            println!("[-] GOP not available: {} (fallback to UEFI text console)", e);
+            // w18-c: the start goes on without a screen (serial console, boot log, SSH)
+            println!("[-] GOP not available: {} (no screen: a headless start; the console on the serial port and in the boot log)", e);
         }
     }
 
@@ -574,6 +575,11 @@ fn boot_after_firmware() -> ! {
     if let Err(e) = crate::arch::boot_services::take_hardware_ownership() {
         console::set_color(Color::LightRed, Color::Black);
         println!("[!] Hardware takeover failed: {}", e);
+    }
+    video::gop::report_connect(); // w18-c: how the screen was found, and the retry's time
+    if arch::boot_services::headless() {
+        video::splash::no_screen(); // review 1: no splashd, no logo at shutdown
+        crate::kprintln!("[boot] no screen: this start runs headless (no framebuffer console; the display service and the Intel display driver stay off; the pool, the network and sshd come up as usual)");
     }
     video::splash::start_task(); // wave15 GQ: Esc on the logo, from the keyboard interrupt on
 

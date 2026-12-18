@@ -1,0 +1,13 @@
+[package]
+name = "hydra_hosttests_w18_c"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 18-C's host unit tests (wave 18): finding the screen the firmware did not connect (video/gop_connect.rs) and the restart's reset order (arch/acpi_s5.rs)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false

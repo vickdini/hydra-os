@@ -297,6 +297,10 @@ pub mod arch {
         pub fn leave_firmware() -> Result<(), &'static str> {
             Ok(())
         }
+        /// *stub* w18-c: a start without a screen.
+        pub fn headless() -> bool {
+            false
+        }
         pub fn take_hardware_ownership() -> Result<(), &'static str> {
             crate::fake::log("take_hardware_ownership");
             crate::fake::with(|s| s.takeover_fail).map_or(Ok(()), Err)
@@ -391,6 +395,10 @@ pub mod arch {
         }
         pub fn is_active() -> bool {
             true
+        }
+        /// *stub* w18-c: the clock's rate is not known here.
+        pub fn clock_state() -> (u64, u64, u64, u64) {
+            (0, 0, 0, 0)
         }
     }
     /// *stub* QEMU fw_cfg files.
