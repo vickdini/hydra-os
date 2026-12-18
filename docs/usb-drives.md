@@ -355,9 +355,16 @@ events of a folder made by another process in the stick's root, the pointer mean
 | plug test, driver fix only | 0 | 3 (about 6 s) | max 4984 ms |
 | plug test after (driver + kernel) | 0 | 0 | 20.0 / 24.4 / 280 ms, none over 1 s |
 | no sticks (control) | 0 | 0 | max 107 ms |
+| plug test, final kernel (3 runs) | 0 | 0 | max 718, 2124, 294 ms; control 156 ms |
 | copy test after (two runs) | 0 | 0 | 19.8 / 55.3 / 267 ms; 19.9 / 49.2 / 200 ms |
 
 Copy test: 1 GiB written at 8.8 and 9.4 MiB/s, read at 32 and 27 MiB/s (QEMU's usb-storage on xHCI),
 compared equal; mount 0.5-0.6 s, unmount 0.8 s; a folder made in the stick's root by another
 process is seen by inotify after 9-10 ms (Dolphin watches folders through KDirWatch on inotify; Dolphin itself was not driven in the test), its removal
 after 6 ms. An earlier copy run (before `sync()` was queued) had two late sweeps (10.5 and 5.3 s).
+
+A hand-off call that takes 500 ms or more is logged (`[service] hand-off call to 0xNN (label
+0xNNNN) by task N took M ms`). In the plug runs only the pool's calls showed up (zfs-server 0x20,
+ata-driver 0x21, 0.5-1 s, while another group's VM loaded the host's disk), none to a USB driver;
+the one gap over 1 s in the final runs (2.1 s, during a set-up) came with a 1.76 s stall of the
+display service's cursor (a system-wide stop); that run had no hand-off log yet, so its cause is not known.
