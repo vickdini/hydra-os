@@ -49,6 +49,7 @@ extern crate alloc;
 mod hid;
 mod hub;
 mod identity; // wave16 GM
+mod nest; // wave18 GB
 mod ports; // wave15 GU
 mod udesc; // wave16 GN
 mod usbdev; // wave16 GN
@@ -151,16 +152,24 @@ const MAX_DEVICES: usize = 32;
 const PAGE: usize = 4096;
 /// wave12 CK: how long a keyboard has to take its lights (SET_REPORT, in an input request).
 const SET_REPORT_MS: u64 = 150;
+/// wave18 GB: the longest wait for a request between looks at the controller (ticks of 10 ms).
+const IDLE_TICKS: u64 = 50;
 
-/// A time limit in milliseconds, measured with the 100 Hz uptime clock.
-struct Deadline(u64);
+/// wave18 GB: ticks spent serving requests nested in waits ([`Xhci::serve_nested`]), in all.
+static NESTED_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A time limit in milliseconds, measured with the 100 Hz uptime clock. wave18 GB: time spent
+/// on nested requests while it runs does not count (review 1 M1: a command or transfer of the
+/// waiting work timed out because a nested request took seconds).
+struct Deadline(u64, u64);
 
 impl Deadline {
     fn after_ms(ms: u64) -> Self {
-        Self(sys::uptime_ticks() + ms.div_ceil(10) + 1)
+        Self(sys::uptime_ticks() + ms.div_ceil(10) + 1, NESTED_TICKS.load(core::sync::atomic::Ordering::Relaxed))
     }
     fn expired(&self) -> bool {
-        sys::uptime_ticks() >= self.0
+        let nested = NESTED_TICKS.load(core::sync::atomic::Ordering::Relaxed).saturating_sub(self.1);
+        sys::uptime_ticks() >= self.0 + nested
     }
 }
 
@@ -369,8 +378,15 @@ struct Xhci {
     ev_deq: usize,
     ev_cycle: bool,
     devices: Vec<Device>,
-    cmd_done: Option<CmdDone>,
-    xfer_done: Option<XferDone>,
+    /// wave18 GB: finished commands not yet looked at (a nested request's commands finish
+    /// while the work it is nested in waits for its own: each waits for its TRB).
+    cmds_done: Vec<CmdDone>,
+    /// wave18 GB: the commands being waited for (a nested request's command inside another's
+    /// wait): completions of any other command are stale (review 1 L1: one that timed out
+    /// could match a later command at the same TRB once the command ring wrapped).
+    cmd_waits: Vec<u64>,
+    /// wave18 GB: finished transfers on default (control) endpoints, of any slot.
+    ep0_done: Vec<XferDone>,
     /// Finished bulk transfers (USB disks) not yet looked at.
     bulk_done: Vec<XferDone>,
     /// Root ports with a status change to look at.
@@ -418,10 +434,22 @@ struct Xhci {
     // wave17 GB begin: requests taken while waiting (see the module documentation)
     /// Serving (the endpoints are registered): waits take requests too.
     serving: bool,
-    /// Handling a request taken during a wait (its own waits do not take more).
+    /// Answering an input request or a heartbeat taken during a wait (no waits in it).
     pumping: bool,
     /// Requests taken during a wait that are served after the current one, in order.
     deferred: VecDeque<(u64, Message)>,
+    // wave18 GB begin: requests served inside waits (`nest.rs`)
+    /// What the driver is doing (what its waits are part of).
+    work: nest::Work,
+    /// The device slot that work uses (0: none).
+    busy_slot: u32,
+    /// Serving a request inside a wait (its own waits answer only input and heartbeats).
+    nested: bool,
+    /// The disk endpoint's window.
+    disk_window: Option<*mut u8>,
+    /// Requests served inside waits (for the log).
+    nested_served: u64,
+    // wave18 GB end
     /// The input endpoint's window (the records of an input request).
     input_window: *mut u8,
     /// Keyboard lights asked for by an input request answered during a wait (sent with the
@@ -430,6 +458,9 @@ struct Xhci {
     /// Input requests answered during waits (for the log).
     pumped: u64,
     // wave17 GB end
+    /// wave18 GB: test word `slowsetup=MS` (QEMU's `opt/hydra/usb-test`): a USB disk set up
+    /// after start-up waits this long before its first SCSI command, as a stick slow to answer.
+    test_setup_ms: u64,
 }
 
 // wave15 GU begin
@@ -630,17 +661,28 @@ impl Xhci {
             let code = status >> 24;
             let slot = control >> 24;
             match (control >> 10) & 0x3F {
-                TRB_EV_COMMAND => self.cmd_done = Some(CmdDone { trb: param, code, slot }),
+                TRB_EV_COMMAND => {
+                    // (wave18 GB: kept until their command's wait takes them; the oldest of a
+                    // command that timed out goes)
+                    if self.cmds_done.len() >= 32 {
+                        self.cmds_done.remove(0);
+                    }
+                    self.cmds_done.push(CmdDone { trb: param, code, slot });
+                }
                 TRB_EV_TRANSFER => {
                     let dci = (control >> 16) & 0x1F;
                     let x = XferDone { slot, dci, trb: param, code, residual: status & 0xFF_FFFF };
                     if dci == 1 {
-                        self.xfer_done = Some(x);
+                        if self.ep0_done.len() >= 64 {
+                            self.ep0_done.remove(0);
+                        }
+                        self.ep0_done.push(x); // wave18 GB
                     } else if self.is_usbdev_ep(slot, dci) {
                         self.usbdev_xfer(slot, dci, param, code, status & 0xFF_FFFF); // wave16 GN
                     } else if self.is_bulk(slot, dci) {
-                        // Kept short: a disk waits for one transfer at a time
-                        if self.bulk_done.len() >= 64 {
+                        // Kept short: a disk waits for one transfer at a time (wave18 GB: two
+                        // disks may wait at once, one of them nested)
+                        if self.bulk_done.len() >= 256 {
                             self.bulk_done.remove(0);
                         }
                         self.bulk_done.push(x);
@@ -691,6 +733,16 @@ impl Xhci {
     /// kernel raises `NOTIFY_IRQ` for this driver's receive) or a request. An input request
     /// or a heartbeat is answered at once; any other request waits in [`Xhci::deferred`].
     fn pump(&mut self) {
+        // wave18 GB: a request kept earlier that may be served inside this wait now (the work
+        // that held it back is over, and this one does not hold it back)
+        if !self.nested {
+            if let Some(i) = self.deferred.iter().position(|(_, m)| self.take_of(m) == nest::Take::Nested) {
+                if let Some((id, msg)) = self.deferred.remove(i) {
+                    self.serve_nested(id, msg);
+                    return;
+                }
+            }
+        }
         // The line is unmasked first: its next interrupt ends the receive below (an event the
         // caller has not seen yet raised one before, whose notification is still pending)
         // (review 1: without an interrupt only a look: the event ring is looked at again
@@ -709,21 +761,121 @@ impl Xhci {
             }
             return; // the interrupt, or 10 ms
         }
-        self.pumping = true;
         let label = msg.label as u32;
-        if label == MSG_SUPERVISOR_PING {
-            let _ = sys::svc_reply(ENDPOINT_INPUT_DEV, id, &Message::new(MSG_SUPERVISOR_PONG as u64, [msg.args[0], 1, 0, 0]));
-        } else if label == MSG_INPUT_READ {
-            // The reports that came since the caller last looked
-            self.drain_events();
-            let reply = self.input_reply(&msg);
-            let _ = sys::svc_reply(ENDPOINT_INPUT_DEV, id, &reply);
-            self.pumped += 1;
-        } else {
-            self.deferred.push_back((id, msg));
+        match self.take_of(&msg) {
+            nest::Take::Now => {
+                self.pumping = true;
+                if label == MSG_SUPERVISOR_PING {
+                    let _ = sys::svc_reply(ENDPOINT_INPUT_DEV, id, &Message::new(MSG_SUPERVISOR_PONG as u64, [msg.args[0], 1, 0, 0]));
+                } else {
+                    // The reports that came since the caller last looked
+                    self.drain_events();
+                    let reply = self.input_reply(&msg);
+                    let _ = sys::svc_reply(ENDPOINT_INPUT_DEV, id, &reply);
+                    self.pumped += 1;
+                }
+                self.pumping = false;
+            }
+            nest::Take::Nested => self.serve_nested(id, msg), // wave18 GB
+            nest::Take::Later => self.deferred.push_back((id, msg)),
         }
-        self.pumping = false;
     }
+
+    // wave18 GB begin: requests served inside waits (`nest.rs`)
+    /// What a wait does with request `msg` now.
+    fn take_of(&self, msg: &Message) -> nest::Take {
+        let class = nest::class(msg.label as u32, MSG_INPUT_READ, MSG_SUPERVISOR_PING);
+        let target = self.target_slot(msg);
+        let hub = target.is_some_and(|s| self.dev_of_slot(s).is_some_and(|di| self.devices[di].hub.is_some()));
+        nest::take(self.work, self.nested, class, nest::conflicts(self.busy_slot, target, hub))
+    }
+
+    /// The device slot request `msg` is for: `None` when it names none (a list, the events, a
+    /// poll of the caller's claims), `Some(0)` when the device it names is not there.
+    fn target_slot(&self, msg: &Message) -> Option<u32> {
+        let label = msg.label as u32;
+        match nest::class(label, MSG_INPUT_READ, MSG_SUPERVISOR_PING) {
+            nest::Class::Disk => {
+                if label == hydra_rt::protocol::MSG_BLOCK_LIST {
+                    return None;
+                }
+                let word = if label == hydra_rt::protocol::MSG_BLOCK_READV { msg.args[1] } else { msg.args[3] };
+                let (unit, _) = identity::split_unit(word);
+                let disk = if unit == 0 { self.pool_disk() } else { Some((unit - 1) as usize) };
+                Some(disk.and_then(|d| self.disks.get(d).copied()).unwrap_or(0))
+            }
+            nest::Class::UsbDev => self.usbdev_target(msg),
+            _ => None,
+        }
+    }
+
+    /// Serves `msg` inside the current wait, then goes back to it.
+    fn serve_nested(&mut self, id: u64, msg: Message) {
+        self.nested = true;
+        self.nested_served += 1;
+        let t0 = sys::uptime_ticks();
+        self.serve(id, msg);
+        // (the waiting work's deadlines are moved on by as long: review 1 M1)
+        NESTED_TICKS.fetch_add(sys::uptime_ticks().saturating_sub(t0), core::sync::atomic::Ordering::Relaxed);
+        self.nested = false;
+    }
+
+    /// Serves one request (input, heartbeat, disk, USB device protocol) and replies. The
+    /// driver's own work (port changes, set-ups) is not done here but between requests
+    /// ([`Xhci::background`]): a request never waits for another device's set-up.
+    fn serve(&mut self, id: u64, msg: Message) {
+        let label = msg.label as u32;
+        let class = nest::class(label, MSG_INPUT_READ, MSG_SUPERVISOR_PING);
+        let before = (self.work, self.busy_slot);
+        self.work = nest::Work::Request(class);
+        self.busy_slot = self.target_slot(&msg).unwrap_or(0);
+        let reply = match class {
+            nest::Class::Heartbeat => Message::new(MSG_SUPERVISOR_PONG as u64, [msg.args[0], 1, 0, 0]),
+            nest::Class::Input => {
+                self.drain_events();
+                // wave12 CK: the keyboard lights the kernel keeps (also those asked for by an
+                // input request answered during a wait)
+                if msg.args[0] & INPUT_READ_LEDS != 0 {
+                    self.leds_pending = Some(msg.args[0] as u8 & 7);
+                }
+                if let Some(leds) = self.leds_pending.take() {
+                    self.set_leds(leds);
+                }
+                if let Some(irq) = self.irq {
+                    let _ = sys::irq_ack(irq);
+                }
+                self.input_reply(&msg)
+            }
+            nest::Class::Disk => match self.disk_window {
+                None => Message::new(MSG_BLOCK_REPLY as u64, [(-19i64) as u64, 0, 0, 0]),
+                Some(w) => {
+                    let window = unsafe { core::slice::from_raw_parts_mut(w, WINDOW_SIZE) };
+                    let reply = self.block_request(&msg, window);
+                    if let Some(irq) = self.irq {
+                        let _ = sys::irq_ack(irq);
+                    }
+                    reply
+                }
+            },
+            // wave16 GN: the USB device protocol
+            nest::Class::UsbDev => self.usbdev_request(&msg),
+            nest::Class::Other => Message::new(MSG_INPUT_REPLY as u64, [(-38i64) as u64, 0, 0, 0]),
+        };
+        (self.work, self.busy_slot) = before;
+        let _ = sys::svc_reply(ENDPOINT_INPUT_DEV, id, &reply);
+    }
+
+    /// The driver's own work between requests: the controller's state, plugged and unplugged
+    /// devices (a set-up may take seconds: requests that arrive meanwhile are served inside
+    /// its waits), failed interrupt endpoints restarted.
+    fn background(&mut self) {
+        let before = (self.work, self.busy_slot);
+        self.work = nest::Work::Background;
+        self.busy_slot = 0;
+        self.housekeeping();
+        (self.work, self.busy_slot) = before;
+    }
+    // wave18 GB end
 
     /// Waits `ms` milliseconds; while serving, input requests are answered meanwhile.
     fn nap(&mut self, ms: u64) {
@@ -779,13 +931,28 @@ impl Xhci {
 
     /// Issues a command and waits for its completion; returns its completion code and slot.
     fn command_code(&mut self, param: u64, control: u32, ms: u64) -> Result<(u32, u32), &'static str> {
+        // wave18 GB: completions no wait is for are stale (review 1 L1)
+        let waits = core::mem::take(&mut self.cmd_waits);
+        self.cmds_done.retain(|c| waits.contains(&c.trb));
+        self.cmd_waits = waits;
         let trb = self.cmd.push(param, 0, control);
-        self.cmd_done = None;
+        self.cmd_waits.push(trb);
+        let r = self.command_wait(trb, ms);
+        if let Some(i) = self.cmd_waits.iter().rposition(|&t| t == trb) {
+            self.cmd_waits.remove(i);
+        }
+        r
+    }
+
+    /// The wait of [`Xhci::command_code`] for the command at `trb`.
+    fn command_wait(&mut self, trb: u64, ms: u64) -> Result<(u32, u32), &'static str> {
         self.ring_doorbell(0, 0);
         let d = Deadline::after_ms(ms);
         loop {
             self.drain_events();
-            if let Some(c) = self.cmd_done.filter(|c| c.trb == trb) {
+            // (wave18 GB: by its TRB: a nested request's commands finish in between)
+            if let Some(i) = self.cmds_done.iter().position(|c| c.trb == trb) {
+                let c = self.cmds_done.remove(i);
                 return Ok((c.code, c.slot));
             }
             if rd(self.op, OP_USBSTS) & STS_HSE != 0 {
@@ -822,14 +989,16 @@ impl Xhci {
         // The status stage goes the other way (IN when there is no data stage)
         let status_in = len == 0 || !input;
         let trb = ep0.push(0, 0, TRB_STATUS << 10 | TRB_IOC | (status_in as u32) << 16);
-        self.xfer_done = None;
+        // (wave18 GB: this slot's completions only: another device's control transfer, nested
+        // in this one's wait, finishes in between)
+        self.ep0_done.retain(|x| x.slot != slot);
         self.ring_doorbell(slot, 1);
         let d = Deadline::after_ms(ms);
         let mut residual = 0;
         loop {
             self.drain_events();
-            if let Some(x) = self.xfer_done.filter(|x| x.slot == slot) {
-                self.xfer_done = None;
+            while let Some(i) = self.ep0_done.iter().position(|x| x.slot == slot) {
+                let x = self.ep0_done.remove(i);
                 match x.code {
                     CC_SUCCESS if x.trb == trb => return Ok(len as usize - residual as usize),
                     // A short data stage: the status stage completes after it
@@ -903,7 +1072,7 @@ impl Xhci {
 
     /// Resets root port `port` (USB 2 ports need it to be enabled; USB 3 ones enable
     /// themselves when the link trains, and a reset does no harm).
-    fn reset_port(&self, port: u32) -> bool {
+    fn reset_port(&mut self, port: u32) -> bool {
         let sc = self.portsc(port);
         self.set_portsc(port, (sc & !PORT_WRITE_ZERO) | PORT_PR);
         let d = Deadline::after_ms(500);
@@ -911,12 +1080,12 @@ impl Xhci {
             if d.expired() {
                 return false;
             }
-            sys::sleep_ms(1);
+            self.pause(); // wave18 GB: requests are taken meanwhile
         }
         let sc = self.portsc(port);
         self.set_portsc(port, (sc & !PORT_WRITE_ZERO) | (sc & PORT_CHANGES));
         // Reset recovery time (USB 2.0 7.1.7.5: 10 ms) before the first request
-        sys::sleep_ms(10);
+        self.nap(10);
         self.portsc(port) & PORT_PED != 0
     }
 
@@ -1011,16 +1180,16 @@ impl Xhci {
             if d.expired() {
                 break;
             }
-            sys::sleep_ms(1);
+            self.pause(); // wave18 GB
         }
         // (the device may take a moment to connect after the link trains)
         let d = Deadline::after_ms(150);
         while self.portsc(port) & PORT_CCS == 0 && !d.expired() {
-            sys::sleep_ms(5);
+            self.pause(); // wave18 GB
         }
         let sc = self.portsc(port);
         self.set_portsc(port, (sc & !PORT_WRITE_ZERO) | (sc & PORT_CHANGES));
-        sys::sleep_ms(10);
+        self.nap(10);
         let sc = self.portsc(port);
         sc & PORT_CCS != 0 && sc & PORT_PED != 0
     }
@@ -1255,7 +1424,24 @@ impl Xhci {
             // wave16 GN end
         });
         let di = self.devices.len() - 1;
-        if let Err(e) = self.setup_device(di) {
+        // wave18 GB: requests served inside the set-up's waits are never for this device; a
+        // long set-up is logged with what was served meanwhile
+        let busy = core::mem::replace(&mut self.busy_slot, slot);
+        let (t0, served, pumped) = (sys::uptime_ticks(), self.nested_served, self.pumped);
+        let r = self.setup_device(di);
+        self.busy_slot = busy;
+        let ms = sys::uptime_ticks().saturating_sub(t0) * 10;
+        if ms >= 2000 {
+            println!(
+                "[usb-driver] slot {}: the set-up took {} ms ({}); meanwhile {} input requests and {} disk or device requests were answered",
+                slot,
+                ms,
+                if r.is_ok() { "done" } else { "failed" },
+                self.pumped - pumped,
+                self.nested_served - served
+            );
+        }
+        if let Err(e) = r {
             self.detach(di);
             return Err(e);
         }
@@ -1663,9 +1849,11 @@ impl Xhci {
     fn detach(&mut self, di: usize) {
         self.usbdev_removed(di); // wave16 GN
         let d = self.devices.remove(di);
-        if d.msd.is_some() {
+        // (wave18 GB: only a disk the kernel could see: one whose set-up failed never was)
+        if d.msd.is_some() && self.disks.contains(&d.slot) {
             self.disk_generation = self.disk_generation.wrapping_add(1);
         }
+        self.ep0_done.retain(|x| x.slot != d.slot);
         for disk in self.disks.iter_mut() {
             if *disk == d.slot {
                 *disk = 0;
@@ -1743,8 +1931,9 @@ impl Xhci {
         }
     }
 
-    /// Everything a request from the kernel starts with: events taken, plugged and
-    /// unplugged devices handled, failed interrupt endpoints restarted.
+    /// The driver's own work (wave18 GB: between requests, [`Xhci::background`]; before, every
+    /// request from the kernel started with it): events taken, plugged and unplugged devices
+    /// handled, failed interrupt endpoints restarted.
     fn housekeeping(&mut self) {
         // wave11 GG (NUC run 8): a controller that hit a host system error (a DMA the
         // IOMMU refused, a bus error) or an internal error has halted: nothing comes in any
@@ -1845,8 +2034,9 @@ fn main(args: &[&str]) {
         ev_deq: 0,
         ev_cycle: true,
         devices: Vec::new(),
-        cmd_done: None,
-        xfer_done: None,
+        cmds_done: Vec::new(),
+        cmd_waits: Vec::new(),
+        ep0_done: Vec::new(),
         bulk_done: Vec::new(),
         port_changes: Vec::new(),
         hub_changes: Vec::new(),
@@ -1865,7 +2055,7 @@ fn main(args: &[&str]) {
         udev: usbdev::UsbDevState::new(unsafe { core::arch::x86_64::_rdtsc() } | 1),
         // wave16 GM begin
         ready: false,
-        port_poll: Deadline(0),
+        port_poll: Deadline(0, 0),
         attach_fail: [0; 256],
         warm_next: [0; 256],
         logged_sc: [0; 256],
@@ -1874,10 +2064,16 @@ fn main(args: &[&str]) {
         serving: false,
         pumping: false,
         deferred: VecDeque::new(),
+        work: nest::Work::Background,
+        busy_slot: 0,
+        nested: false,
+        disk_window: None,
+        nested_served: 0,
         input_window: core::ptr::null_mut(),
         leds_pending: None,
         pumped: 0,
         // wave17 GB end
+        test_setup_ms: arg(args, "slowsetup").unwrap_or(0),
     };
     println!(
         "[usb-driver] xHCI {}.{:02x} at {:#x}: {} ports, {} slots, {}-byte contexts, {}",
@@ -1914,7 +2110,7 @@ fn main(args: &[&str]) {
     hc.choose_pool(args);
     // The disk endpoint first: once the input endpoint is registered the supervisor
     // starts the services that may use the disks
-    let disk_window = match sys::svc_register(ENDPOINT_USB_DISK) {
+    hc.disk_window = match sys::svc_register(ENDPOINT_USB_DISK) {
         Ok(w) => Some(w as *mut u8),
         Err(e) => {
             println!("[usb-driver] cannot register on endpoint {:#x}: error {}; no USB disks", ENDPOINT_USB_DISK, e);
@@ -1951,56 +2147,24 @@ fn main(args: &[&str]) {
     // wave17 GB begin: the request loop (requests taken during a wait come first, in order)
     hc.input_window = server.window().as_mut_ptr();
     hc.serving = true;
+    // wave18 GB: the driver's own work runs between requests, not inside them; the receive
+    // ends at the controller's interrupt too (a port change is handled at once) and at least
+    // every half second (the ports' periodic look)
     loop {
-        // (review 1: ports that changed while a disk command waited, whose input requests
-        // were answered without looking at them: handled before the next request, not only
-        // at the next input request this loop takes itself)
-        if !hc.port_changes.is_empty() || !hc.hub_changes.is_empty() {
-            hc.housekeeping();
-        }
+        hc.background();
         let (id, msg) = match hc.deferred.pop_front() {
             Some(r) => r,
-            None => match sys::svc_recv(ENDPOINT_INPUT_DEV) {
-                Ok(r) => r,
-                Err(_) => continue,
-            },
-        };
-        let label = msg.label as u32;
-        let reply = if label == MSG_SUPERVISOR_PING {
-            Message::new(MSG_SUPERVISOR_PONG as u64, [msg.args[0], 1, 0, 0])
-        } else if label == MSG_INPUT_READ {
-            hc.housekeeping();
-            // wave12 CK: the keyboard lights the kernel keeps (also those asked for by an
-            // input request answered during a wait)
-            if msg.args[0] & INPUT_READ_LEDS != 0 {
-                hc.leds_pending = Some(msg.args[0] as u8 & 7);
-            }
-            if let Some(leds) = hc.leds_pending.take() {
-                hc.set_leds(leds);
-            }
-            if let Some(irq) = hc.irq {
-                let _ = sys::irq_ack(irq);
-            }
-            hc.input_reply(&msg)
-        } else if (0x2000..0x2010).contains(&label) {
-            match disk_window {
-                None => Message::new(MSG_BLOCK_REPLY as u64, [(-19i64) as u64, 0, 0, 0]),
-                Some(w) => {
-                    let window = unsafe { core::slice::from_raw_parts_mut(w, WINDOW_SIZE) };
-                    let reply = hc.block_request(&msg, window);
-                    if let Some(irq) = hc.irq {
-                        let _ = sys::irq_ack(irq);
-                    }
-                    reply
+            None => {
+                if let Some(irq) = hc.irq {
+                    let _ = sys::irq_ack(irq);
+                }
+                match sys::svc_recv_notify(ENDPOINT_INPUT_DEV, IDLE_TICKS) {
+                    Ok((0, _)) | Err(_) => continue,
+                    Ok(r) => r,
                 }
             }
-        } else if (0xB101..=0xB1FE).contains(&label) {
-            // wave16 GN: the USB device protocol
-            hc.usbdev_request(&msg)
-        } else {
-            Message::new(MSG_INPUT_REPLY as u64, [(-38i64) as u64, 0, 0, 0])
         };
-        let _ = sys::svc_reply(ENDPOINT_INPUT_DEV, id, &reply);
+        hc.serve(id, msg);
     }
     // wave17 GB end
 }

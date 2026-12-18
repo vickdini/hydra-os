@@ -588,6 +588,13 @@ fn usb_args() -> Option<Vec<String>> {
     } else {
         crate::kprintln!("[supervisor] xHCI controller: no MSI; its driver polls");
     }
+    // wave18 GB: test words for the driver from QEMU only (`-fw_cfg
+    // name=opt/hydra/usb-test,string=slowsetup=20000`: every USB disk set up after start-up
+    // takes 20 s longer, as a stick slow to answer its first commands)
+    let mut t = [0u8; 64];
+    if let Some(n) = crate::arch::fwcfg::read_file_into("opt/hydra/usb-test", &mut t) {
+        args.extend(core::str::from_utf8(&t[..n]).unwrap_or("").split_whitespace().map(String::from));
+    }
     Some(args)
 }
 
@@ -1439,6 +1446,10 @@ static LAST_SWEEP_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 /// Uptime (ms) since which a core service has been unwell without a break (0: all well).
 static CORE_BAD_SINCE_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// wave18 GB: a gap between two sweeps' ends that is logged (a sweep sleeps a second, then
+/// pings every service, each at most a second).
+const SWEEP_LATE_MS: u64 = 5000;
+
 /// Records the sweep's end and whether every core service was well in it.
 fn note_health() {
     use core::sync::atomic::Ordering::Relaxed;
@@ -1452,6 +1463,12 @@ fn note_health() {
         CORE_BAD_SINCE_MS.store(0, Relaxed);
     } else if CORE_BAD_SINCE_MS.load(Relaxed) == 0 {
         CORE_BAD_SINCE_MS.store(now, Relaxed);
+    }
+    // wave18 GB: a sweep far behind its second (the watchdog task did not run, or a heartbeat
+    // waited): said at once, not only after the hardware watchdog's 15 s
+    let last = LAST_SWEEP_MS.load(Relaxed);
+    if last != 0 && now.saturating_sub(last) > SWEEP_LATE_MS {
+        crate::kprintln!("[supervisor] sweep {} ms after the last (every 1000 ms expected)", now - last);
     }
     LAST_SWEEP_MS.store(now, Relaxed);
 }

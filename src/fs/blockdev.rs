@@ -801,6 +801,16 @@ fn usb_list() -> Result<(u64, Vec<UsbListed>), i64> {
     })
 }
 
+/// wave18 GB: the USB driver's disk list as its records (`compat::linux::hwinfo::capture_usb`),
+/// made like the rescan's (a queued call inside [`queued_io`]: the hot-plug task's).
+pub fn usb_list_records() -> Result<Vec<u8>, i64> {
+    call(crate::ipc::protocol::ENDPOINT_USB_DISK, crate::ipc::protocol::MSG_BLOCK_LIST, [0; 4], |_| {}, |r, w| {
+        let rec = crate::ipc::protocol::BLOCK_LIST_RECORD;
+        let n = (r.args[1] as usize).min(w.len() / rec);
+        w[..n * rec].to_vec()
+    })
+}
+
 /// A disk's `MSG_BLOCK_GET_SIZE` answer: blocks, model, sector size, flags, pool base and
 /// blocks.
 fn describe(ep: u32, word: u64) -> Result<(u64, String, u32, u32, u64, u64), i64> {

@@ -226,6 +226,17 @@ impl Xhci {
         self.udev.events.push((self.udev.seq, kind, handle, v, p));
     }
 
+    /// wave18 GB: the device slot a request is for (`nest.rs`): `None` for the requests that
+    /// name no device (the list, the events, a poll of the caller's claims, a release of all
+    /// of them), `Some(0)` for a handle that is not there.
+    pub(crate) fn usbdev_target(&self, msg: &Message) -> Option<u32> {
+        match msg.label as u32 {
+            MSG_USBDEV_LIST | MSG_USBDEV_EVENTS | MSG_USBDEV_POLL => None,
+            MSG_USBDEV_RELEASE if msg.args[0] == 0 => None,
+            _ => Some(self.dev_of_handle(msg.args[0] as u32).map_or(0, |di| self.devices[di].slot)),
+        }
+    }
+
     fn dev_of_handle(&self, h: u32) -> Option<usize> {
         if h == 0 {
             return None;
@@ -285,15 +296,11 @@ impl Xhci {
         let w = unsafe { core::slice::from_raw_parts_mut(self.udev.window, WINDOW_SIZE) };
         let a = msg.args;
         let caller = (a[3] >> USBDEV_CALLER_SHIFT) as u32;
-        // Plugged and unplugged devices are handled (which may take a second or two: a new
-        // device's set-up) only when a client asks for the events, which it does after the
-        // sequence number moved or now and then while it has no adapter; the frequent
-        // requests only take the controller's events (the input requests do the rest)
-        if msg.label as u32 == MSG_USBDEV_EVENTS {
-            self.housekeeping();
-        } else {
-            self.drain_events();
-        }
+        // Only the controller's events: plugged and unplugged devices are handled between
+        // requests (wave18 GB: a client asking for the events no longer waits for a new
+        // device's set-up, which took about 30 s for a stick on the NUC; the events it asks for
+        // come once the set-up is done)
+        self.drain_events();
         let r = match msg.label as u32 {
             MSG_USBDEV_LIST => result(self.usbdev_list(w, a[0], a[1])),
             MSG_USBDEV_EVENTS => self.usbdev_events(w, a[0] as u32, a[1], a[2]),
@@ -313,12 +320,14 @@ impl Xhci {
     }
 
     fn usbdev_list(&self, w: &mut [u8], off: u64, cap: u64) -> i64 {
-        let n = (cap.min(self.devices.len() as u64)) as usize;
+        // wave18 GB: a device still being set up (no handle yet) is not listed (review 1 M2)
+        let ready: Vec<&crate::Device> = self.devices.iter().filter(|d| d.handle != 0).collect();
+        let n = (cap.min(ready.len() as u64)) as usize;
         if span(off, n * USBDEV_RECORD, w.len()).is_none() {
             return EINVAL;
         }
         let off = off as usize;
-        for (i, d) in self.devices.iter().take(n).enumerate() {
+        for (i, d) in ready.iter().take(n).enumerate() {
             let r = &mut w[off + i * USBDEV_RECORD..off + (i + 1) * USBDEV_RECORD];
             r.fill(0);
             r[0..4].copy_from_slice(&d.handle.to_le_bytes());
@@ -335,7 +344,7 @@ impl Xhci {
             r[24..26].copy_from_slice(&d.bcd.to_le_bytes());
             r[28..32].copy_from_slice(&d.claims.first().map_or(0, |c| c.owner).to_le_bytes());
         }
-        self.devices.len() as i64
+        ready.len() as i64
     }
 
     fn usbdev_events(&self, w: &mut [u8], after: u32, off: u64, cap: u64) -> Message {

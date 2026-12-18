@@ -5,7 +5,7 @@
 //! endpoint reporting a bitmap of the ports that changed) tells when to look again.
 
 use crate::{Dma, HidIf, HidKind, Ring, Xhci, DEV_CTL_BUF, DEV_IN_CTX, REPORTS_QUEUED, TRB_CONFIGURE_EP};
-use crate::{println, sys, Deadline};
+use crate::{println, Deadline};
 
 /// Port features (USB 2.0 table 11-17, USB 3.2 table 10-9).
 const PORT_RESET: u16 = 4;
@@ -145,7 +145,9 @@ impl Xhci {
         if self.portsc(port) & crate::PORT_CCS == 0 {
             return true;
         }
-        if depth == 0 || !self.hub_changes.contains(&parent) {
+        // (wave18 GB: not from a request served inside a wait: the hub's control endpoint may
+        // be the waiting work's; the transfer's deadline ends such a wait anyway)
+        if depth == 0 || self.nested || !self.hub_changes.contains(&parent) {
             return false;
         }
         match self.dev_of_slot(parent) {
@@ -202,7 +204,7 @@ impl Xhci {
         }
         let d = Deadline::after_ms(800);
         let st = loop {
-            sys::sleep_ms(10);
+            self.nap(10); // wave18 GB: requests are taken meanwhile
             match self.hub_port_status(di, port) {
                 Some(st) if st & CH_RESET != 0 && st & ST_RESET == 0 => break Some(st),
                 Some(st) if st & ST_CONNECTION == 0 => break None,
@@ -223,7 +225,7 @@ impl Xhci {
             return;
         }
         // Reset recovery (USB 2.0 7.1.7.5)
-        sys::sleep_ms(10);
+        self.nap(10); // wave18 GB
         let hub = &self.devices[di];
         let superspeed = hub.hub.as_ref().is_some_and(|h| h.superspeed);
         let speed = if superspeed {
