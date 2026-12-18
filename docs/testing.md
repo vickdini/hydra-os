@@ -64,3 +64,12 @@ The regression suite boots the ISO in QEMU (KVM in WSL) on an overlay of the poo
 the C test programs of `tests/linux/` inside the Ubuntu chroot: `scratch/suite_kvm.sh 2`
 (85 tests), `scratch/suite_q35.sh 2 iommu "--iommu"` (with VT-d), `scratch/suite_loop.sh
 TREE N` (N runs, with a task dump if a run stalls). The harness is `tools/hydra_run.py`.
+
+Login sessions (wave 18, 18-A): `python tools/test_session.py [autolock shutdown logout login]`
+boots the NUC's setup (SDDM autologin with a locked start, control-group directories left by
+an earlier boot) on a pool overlay and checks, from the Hydra console, that the desktop's
+processes are in their session's scope (`/proc/N/cgroup`, `cgroup.procs`), that the polkit KDE
+agent runs and a `pkexec` from the desktop gets its password dialog (the test types the
+password), and that KDE's Restart, Shut Down and Log Out finish; `login` does the same after a
+normal SDDM login. The guest side is `tools/session/session_check.sh`, served to the guest over
+QEMU's user network. About 25 minutes for all four cases.

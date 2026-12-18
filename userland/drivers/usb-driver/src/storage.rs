@@ -183,6 +183,11 @@ fn be32(b: &[u8]) -> u32 {
     u32::from_be_bytes(b[..4].try_into().unwrap())
 }
 
+/// wave18 GB: the wait between a disk's configuration and its first SCSI command (Linux's
+/// usb-storage `delay_use`, 1 s), after start-up; at start-up 100 ms (a boot from a stick must
+/// not wait long; the disks found then are set up before anything else runs).
+const SETTLE_MS: u64 = 1000;
+
 impl Xhci {
     fn msd(&self, di: usize) -> &Msd {
         self.devices[di].msd.as_ref().unwrap()
@@ -199,7 +204,9 @@ impl Xhci {
         // A free number, the ones after the last given first: a stick plugged in after another
         // was pulled does not take over its number (and the kernel's name for it) at once
         let last = self.disk_generation as usize;
-        let Some(disk) = (0..MAX_DISKS).map(|k| (last + k) % MAX_DISKS).find(|&d| self.disks[d] == 0) else { return Err("too many USB disks") };
+        if !self.disks.contains(&0) {
+            return Err("too many USB disks");
+        }
         let rings = Dma::alloc(2)?;
         let cmd = Dma::alloc(1)?;
         let buf = Dma::alloc(DATA_PAGES)?;
@@ -220,7 +227,7 @@ impl Xhci {
             cmd,
             buf,
             tag: 0,
-            disk,
+            disk: MAX_DISKS, // (wave18 GB: given once set up)
             generation: 0,
             sector_size: 512,
             sectors: 0,
@@ -248,6 +255,23 @@ impl Xhci {
         };
         let mut serial = [b' '; 32];
         self.string_descriptor(di, dd[16], &mut serial);
+        self.msd_mut(di).serial = serial;
+        // Some sticks answer SCSI commands only a moment after being configured: Linux waits a
+        // second before its first one (usb-storage `delay_use`); wave18 GB: so does this
+        // driver now (the NUC's stick of 2026-12-18 failed its first set-up, which came 100 ms
+        // after; everything else is served meanwhile)
+        self.nap(if self.ready { SETTLE_MS } else { 100 });
+        // wave18 GB: the test word `slowsetup` (a stick that takes long to answer)
+        if self.ready && self.test_setup_ms > 0 {
+            println!("[usb-driver] {}: test: the set-up waits {} ms (slowsetup)", self.loc(di), self.test_setup_ms);
+            self.nap(self.test_setup_ms);
+        }
+        self.identify(di)?;
+        self.probe_medium(di, 3000);
+        // wave18 GB: only now is the disk listed and its generation counted: the kernel, which
+        // looks at the disks when the count changes, sees it set up (before, it asked while the
+        // stick still took its first commands and got its list only after them)
+        let Some(disk) = (0..MAX_DISKS).map(|k| (last + k) % MAX_DISKS).find(|&d| self.disks[d] == 0) else { return Err("too many USB disks") };
         self.disk_generation = self.disk_generation.wrapping_add(1);
         // wave16 GM: the disk's generation (`identity`): with a real serial number it names
         // the stick where it is (port, route, vendor, product, serial), so after a restart of
@@ -260,16 +284,10 @@ impl Xhci {
         };
         {
             let s = self.msd_mut(di);
-            s.serial = serial;
             s.disk = disk;
             s.generation = generation;
         }
         self.disks[disk] = slot;
-        // Some sticks answer SCSI commands only a moment after being configured (Linux
-        // waits a second before its first one)
-        self.nap(100); // wave17 GB: input goes on meanwhile
-        self.identify(di)?;
-        self.probe_medium(di, 3000);
         let s = self.msd(di);
         println!(
             "[usb-driver] {}: USB disk {}: '{}', {} MiB, {}-byte sectors{}{}{}, {} LUN(s), serial '{}'",
@@ -781,7 +799,7 @@ impl Xhci {
 
     /// The USB disk number of the pool view, if the pool view is still on the disk it was
     /// chosen on (a disk plugged in under the same number later is another one).
-    fn pool_disk(&self) -> Option<usize> {
+    pub(crate) fn pool_disk(&self) -> Option<usize> {
         let v = self.units.pool?;
         let di = self.disk_dev(v.disk)?;
         (self.msd(di).generation == self.pool_generation).then_some(v.disk)
@@ -835,8 +853,9 @@ impl Xhci {
     /// whole (see `hydra_rt::blockunits`).
     pub(crate) fn block_request(&mut self, msg: &Message, window: &mut [u8]) -> Message {
         let reply = |status: i64, value: u64| Message::new(MSG_BLOCK_REPLY as u64, [status as u64, value, 0, 0]);
-        // Unplugged and new disks first
-        self.housekeeping();
+        // (wave18 GB: unplugged and new disks are handled between requests, not here: a disk
+        // request, such as the kernel's disk list, never waits for a new stick's set-up)
+        self.drain_events();
         let label = msg.label as u32;
         if label == MSG_BLOCK_LIST {
             let n = self.list_disks(window);

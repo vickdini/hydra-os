@@ -745,22 +745,12 @@ static USB_DISKS: spin::Mutex<Vec<UsbDisk>> = spin::Mutex::new(Vec::new());
 static USB_NODES: spin::Mutex<Vec<(u32, Vec<u8>)>> = spin::Mutex::new(Vec::new());
 
 /// Asks the USB driver for its disks (`MSG_BLOCK_LIST`), at boot right after the disk
-/// scan (whose requests to the driver this one joins).
+/// scan (whose requests to the driver this one joins), and in the hot-plug task (wave18 GB:
+/// there a queued call, as the task's other requests, `fs::blockdev::usb_list_records`).
 #[cfg(target_os = "uefi")]
 pub fn capture_usb() {
-    use crate::ipc::protocol::{ENDPOINT_USB_DISK, MSG_BLOCK_LIST, MSG_BLOCK_REPLY};
-    use crate::ipc::{service, Message};
-    if !service::is_online(ENDPOINT_USB_DISK) {
-        return;
-    }
-    let _w = service::hold_window(ENDPOINT_USB_DISK);
-    if let Ok(r) = service::call(ENDPOINT_USB_DISK, Message::with_args(MSG_BLOCK_LIST, [0; 4]), 6000) {
-        if r.label == MSG_BLOCK_REPLY && (r.args[0] as i64) >= 0 {
-            if let Some(w) = service::window(ENDPOINT_USB_DISK) {
-                let n = (r.args[1] as usize).min(w.len() / crate::ipc::protocol::BLOCK_LIST_RECORD);
-                *USB_DISKS.lock() = parse_block_list(w, n);
-            }
-        }
+    if let Ok(recs) = crate::fs::blockdev::usb_list_records() {
+        *USB_DISKS.lock() = parse_block_list(&recs, recs.len() / crate::ipc::protocol::BLOCK_LIST_RECORD);
     }
 }
 

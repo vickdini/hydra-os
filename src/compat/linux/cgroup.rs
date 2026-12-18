@@ -238,6 +238,58 @@ pub fn svc_ctl(h: crate::ipc::protocol::SvcId, a: u64, b: u64, c: u64) -> i64 {
     }
 }
 
+// wave18 G18-A begin
+/// The cgroup trees (their top's object number) swept of stale group directories in this
+/// boot, or being swept ([`sweep_begin`]): `(top, done)`.
+static SWEPT: spin::Mutex<alloc::vec::Vec<(u64, bool)>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Whether the cgroup tree whose top is object `top` is to be swept now of the group
+/// directories an earlier boot left (`devices::populate`): true once per tree and boot, at its
+/// first population, before anything of that root runs; the caller sweeps and then calls
+/// [`sweep_end`]. A caller that comes while another sweeps the tree waits until that sweep is
+/// over (review 1: otherwise it could return and start a process whose new group the running
+/// sweep then removed). The pool keeps directories across boots while this table starts
+/// empty, and a directory the table does not know has no interface files: `mkdir` of it again
+/// answers `EEXIST` and never makes the group, so on the NUC (an older hydra-logind that never
+/// pruned such directories) every login's scope stayed a plain directory and every process
+/// stayed in the root group (no session for polkit). Linux's cgroup2 starts empty at every
+/// boot; so does Hydra's, now, whatever user space does.
+pub fn sweep_begin(top: u64) -> bool {
+    loop {
+        {
+            let mut swept = SWEPT.lock();
+            match swept.iter().find(|e| e.0 == top) {
+                Some(&(_, true)) => return false,
+                Some(&(_, false)) => {}
+                None => {
+                    swept.push((top, false));
+                    return true;
+                }
+            }
+        }
+        crate::task::yield_now();
+    }
+}
+
+/// The sweep [`sweep_begin`] started for tree `top` is over: `done` (the tree is swept for
+/// this boot), or not (the next population tries again).
+pub fn sweep_end(top: u64, done: bool) {
+    let mut swept = SWEPT.lock();
+    if done {
+        if let Some(e) = swept.iter_mut().find(|e| e.0 == top) {
+            e.1 = true;
+        }
+    } else {
+        swept.retain(|e| e.0 != top);
+    }
+}
+
+/// Whether group `g` (`/a/b` below `/sys/fs/cgroup`) is in the table.
+pub fn known(g: &str) -> bool {
+    rules::exists(&GROUPS.lock(), g)
+}
+// wave18 G18-A end
+
 /// Records group `g` as made by `ids` (host tests and the kernel's own callers).
 pub fn made(g: &str, ids: (u32, u32)) -> Result<(), i64> {
     rules::made(&mut GROUPS.lock(), g, ids)

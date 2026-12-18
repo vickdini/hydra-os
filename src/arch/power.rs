@@ -425,6 +425,7 @@ fn acpi_reset(reset: Option<(u8, u64, u8)>) {
 pub fn hard_reset() -> ! {
     x86_64::instructions::interrupts::disable();
     crate::arch::trial::before_hard_reset(); // wave16 GR: an armed watchdog stays armed, reloaded long
+    crate::arch::igfx::render_stop(); // w18-c: lock-free; nothing without Hydra's render engine
     // (a panic may come with the lock held: then without the reset register)
     acpi_reset(ACPI.try_lock().and_then(|g| (*g).and_then(|(f, _)| f.reset)));
     unsafe {
@@ -496,6 +497,17 @@ pub fn reboot() -> ! {
     // wave15 GU begin: a full reset with a power cycle first on Intel chipsets whose reset
     // register is port 0xCF9 (`acpi_s5::restart_steps`): the firmware then starts as from
     // power-off (the NUC's warm restart left the stick on EHCI)
+    // w18-c (checked again after the NUC's start without a screen): on an Intel PCH the
+    // reset control register 0xCF9 starts the reset its SYS_RST (bit 1: hard, PLTRST#) and
+    // FULL_RST (bit 3) bits select when RST_CPU (bit 2) goes from 0 to 1; with FULL_RST the PCH
+    // also drives SLP_S3#/S4#/S5# low for 3 to 5 s, a power cycle that resets the CPU's
+    // graphics with everything else (8-series / Lynx Point datasheet, RST_CNT). The NUC's FADT
+    // RESET_REG is that port with 0x06 (hard, no power cycle), so 0x0E comes first there, as
+    // Linux's default (cold) CF9 reboot writes it. The display needs no shutdown of its own
+    // for that (Linux's i915 turns pipes off at reboot mainly for eDP panel power sequencing,
+    // which an external HDMI/DP monitor does not have); only its render engine, which
+    // writes memory, is stopped below. `hard_reset` stays warm on purpose (the boot log in
+    // memory survives it).
     let reset = ACPI.lock().and_then(|(f, _)| f.reset);
     let intel = crate::arch::pci::pci_read_u32(0, 0, 0, 0) & 0xFFFF == 0x8086;
     let steps = super::acpi_s5::restart_steps(reset, intel);
@@ -508,6 +520,10 @@ pub fn reboot() -> ! {
     // stopped CPU may hold the console's lock).
     use core::fmt::Write as _;
     let (halted, others) = crate::arch::smp::stop_others();
+    // w18-c: the Intel render engine first, when Hydra's driver started it (the display only
+    // reads; the render engine writes, and quiesce_dma leaves the display device on; review
+    // 1: before the sweep, while its registers still answer)
+    crate::arch::igfx::render_stop();
     let stopped = quiesce_dma();
     let _ = writeln!(crate::console::SerialOnly, "[power] other CPUs stopped: {}/{}; bus mastering stopped on {} PCI functions", halted, others, stopped);
     for step in steps {

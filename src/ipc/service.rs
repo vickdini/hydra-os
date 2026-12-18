@@ -1311,6 +1311,7 @@ fn call_once_opts(endpoint: u32, request: Message, timeout_ticks: u64, mode: Cal
         }
     }
     // wave16 GN end
+    let label = request.label; // wave18 GB: for the slow hand-off note
     // A server calling its own service would wait for itself
     if me == server || my_service.is_some_and(|s| s == owner.endpoint) {
         return Err(EDEADLK);
@@ -1371,6 +1372,7 @@ fn call_once_opts(endpoint: u32, request: Message, timeout_ticks: u64, mode: Cal
                 // withdrawn below as an unanswered queued request
                 crate::kprintln!("[service] call to {:#x}: no handoff slot", endpoint);
             } else {
+                let t0 = crate::arch::pit::ticks(); // wave18 GB
                 crate::task::yield_now();
                 // w18-d: resumed while the call is still on the scheduler's stack (a stray
                 // wakeup: a wait queue the task was left on by an earlier wait): blocked
@@ -1395,6 +1397,7 @@ fn call_once_opts(endpoint: u32, request: Message, timeout_ticks: u64, mode: Cal
                 }) {
                     crate::task::yield_now();
                 }
+                note_slow_handoff(endpoint, me, label, t0); // wave18 GB
             }
         }
         // wave6 G20: back from the direct switch with the answer (the usual case): no wait
@@ -1468,6 +1471,18 @@ fn call_once_opts(endpoint: u32, request: Message, timeout_ticks: u64, mode: Cal
         r => r,
     }
 }
+
+// wave18 GB begin
+/// Logs a hand-off call that held the system for 500 ms or more (every other kernel task and
+/// Hydra service waited meanwhile): which driver, which request, from which task.
+fn note_slow_handoff(endpoint: u32, me: u64, label: u32, t0: u64) {
+    let hz = crate::arch::pit::frequency_hz().max(1);
+    let ms = crate::arch::pit::ticks().saturating_sub(t0) * 1000 / hz;
+    if ms >= 500 {
+        crate::kprintln!("[service] hand-off call to {:#x} (label {:#x}) by task {} took {} ms", endpoint, label, me, ms);
+    }
+}
+// wave18 GB end
 
 // ----------------------------------------------------------------------
 // The direct path (wave 6, Group 20)

@@ -28,6 +28,8 @@ pub mod font;
 pub mod framebuffer;
 /// UEFI Graphics Output Protocol (GOP) discovery and hardware mode query.
 pub mod gop;
+/// w18-c: finding the screen the firmware did not connect (plain logic).
+pub mod gop_connect;
 /// The Hydra logo shown during boot instead of the boot messages.
 pub mod splash;
 
