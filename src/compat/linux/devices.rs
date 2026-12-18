@@ -480,8 +480,21 @@ fn populate_tree(t: &mut Tree, s: &mut ZfsServer) -> Result<(), i64> {
     let cg = t.dir(s, super::fs::CGROUP_ROOT)?;
     #[cfg(target_os = "uefi")]
     super::cgroup::set_root_ino(cg);
+    // wave18 G18-A: the group directories an earlier boot left go (once per tree and boot:
+    // the kernel's table of groups starts empty, and a directory it does not know is no group)
+    #[cfg(target_os = "uefi")]
+    if super::cgroup::sweep_begin(cg) {
+        // (review 1: marked swept only once done; a sweep that could not list a directory is
+        // tried again at the next population)
+        let mut complete = true;
+        let swept = sweep_stale_groups(t, s, cg, "", 0, &super::cgroup::known, &mut complete);
+        super::cgroup::sweep_end(cg, complete);
+        if swept > 0 {
+            crate::kprintln!("[cgroup] {} group directories of an earlier boot removed", swept);
+        }
+    }
     #[cfg(not(target_os = "uefi"))]
-    let _ = cg;
+    sweep_stale_groups(t, s, cg, "", 0, &|_| false, &mut true);
     t.link(s, "/sys/class/drm/card0", &alloc::format!("../../devices/pci0000:00/{}/drm/card0", v.slot))?;
     t.link(s, "/sys/dev/char/226:0", &alloc::format!("../../devices/pci0000:00/{}/drm/card0", v.slot))?;
     t.node(s, "/dev/dri/card0", super::chardev::makedev(226, 0), video)?;
@@ -1077,6 +1090,7 @@ X-KDE-autostart-phase=2
         for (name, content) in [
             ("kdeglobals", include_str!("../../../userland/hydra-desktop/xdg/kdeglobals")),
             ("dolphinrc", include_str!("../../../userland/hydra-desktop/xdg/dolphinrc")),
+            ("klaunchrc", include_str!("../../../userland/hydra-desktop/xdg/klaunchrc")), // wave18 G18-A
         ] {
             t.default_file(s, &alloc::format!("/etc/xdg/{}", name), content, &[])?;
         }
@@ -1935,6 +1949,52 @@ fn remove_all(t: &mut Tree, s: &mut ZfsServer, dir: u64, name: &str) -> Result<(
     }
     s.rmdir(dir, name.as_bytes())
 }
+
+// wave18 G18-A begin
+/// Removes the group directories below cgroup directory `dir` (group path `group`, `""` for
+/// the top) that the kernel's table does not have (`known`): what an earlier boot left in the
+/// pool (directories only; other entries are left alone, vfs-server makes none). A known group
+/// is kept and searched below (16 levels at most, as vfs-server's group paths). The number of
+/// group directories removed; one that cannot be removed is left for hydra-logind's sweep.
+/// `complete` becomes false when a directory could not be listed.
+fn sweep_stale_groups(t: &mut Tree, s: &mut ZfsServer, dir: u64, group: &str, depth: u32, known: &dyn Fn(&str) -> bool, complete: &mut bool) -> usize {
+    if depth > 16 {
+        return 0;
+    }
+    let mut dirs = Vec::new();
+    let mut cookie = 0;
+    loop {
+        let Ok(entries) = s.readdir(dir, cookie, 64) else {
+            *complete = false;
+            break;
+        };
+        let Some(last) = entries.last() else { break };
+        cookie = last.next_cookie;
+        for e in &entries {
+            // (DT_UNKNOWN: the type asked)
+            let is_dir = e.dtype == DT_DIR || (e.dtype == 0 && s.getattr(e.ino).is_ok_and(|a| a.mode & S_IFMT == 0o040000));
+            if e.name != b"." && e.name != b".." && is_dir {
+                if let Ok(n) = core::str::from_utf8(&e.name) {
+                    dirs.push((String::from(n), e.ino));
+                }
+            }
+        }
+    }
+    let mut removed = 0;
+    for (name, ino) in dirs {
+        let g = alloc::format!("{}/{}", group, name);
+        if known(&g) {
+            removed += sweep_stale_groups(t, s, ino, &g, depth + 1, known, complete);
+        } else if remove_all(t, s, dir, &name).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// `DT_DIR`: a directory entry's type.
+const DT_DIR: u8 = 4;
+// wave18 G18-A end
 
 /// Removes the entries of directory `path` that `stale` picks.
 fn remove_stale(t: &mut Tree, s: &mut ZfsServer, path: &str, stale: &dyn Fn(&str) -> bool) -> Result<(), i64> {

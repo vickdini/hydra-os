@@ -91,7 +91,7 @@ fn the_boot_sequence_in_order() {
         "[+] Hydra Autonomous PML4 Root Initialized at PhysAddr 0x200000",
         "[+] Dynamic Page Mapping: Page 0x700000000000 -> Frame 0x102000",
         "    - Dynamic Unmap & TLB Invalidation: PASSED",
-        "[-] GOP not available: Failed to find GraphicsOutput protocol handle (fallback to UEFI text console)",
+        "[-] GOP not available: Failed to find GraphicsOutput protocol handle (no screen: a headless start; the console on the serial port and in the boot log)",
         "    - Slot 0: CapType::AddressSpace with Rights::ALL",
         "    - Slot 1: CapType::Endpoint (id=1) with READ|WRITE|CALL",
         "[+] IPC Message queued on Endpoint #1: label=0x1001, args=[42, 1337, 0, 0]",

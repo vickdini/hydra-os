@@ -175,6 +175,13 @@ pub fn shutdown_wanted() -> bool {
     WANTED.load(Ordering::Relaxed) && !SHUTDOWN_TEXT.load(Ordering::Relaxed) && !super::console::panicked()
 }
 
+/// w18-c (review 1): a start without a screen: no logo, no `splashd`, and a shutdown shows
+/// no logo either (nothing to draw on).
+pub fn no_screen() {
+    WANTED.store(false, Ordering::Relaxed);
+    QUIET.store(false, Ordering::Relaxed);
+}
+
 /// Starts `splashd`, which shows the text console when Esc is pressed or the desktop is
 /// too long in coming (the keyboard and timer interrupts only ask; the screen is switched in
 /// a task, where the console's locks may be waited for). Once the scheduler runs.
