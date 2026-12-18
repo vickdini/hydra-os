@@ -760,6 +760,10 @@ pub mod task {
     /// *stub*
     pub mod scheduler {
         pub const DEFAULT_TIMESLICE_TICKS: u32 = 2;
+        // w18-d: *stub* the switches of `linux prof ioexempt`
+        pub static IO_EXEMPT_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+        pub static IO_EXEMPT_ALL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        pub static IO_EXEMPT_SERVICES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
         pub struct LoadedImage;
         pub fn load_linux_image(_src: super::exec::ElfSource, path: &str, _args: &[&str], _uid: u32, _gid: u32, _x: Option<u64>) -> Result<LoadedImage, &'static str> {
             crate::fake::log(format!("load_image {}", path));

@@ -443,10 +443,10 @@ pub fn cache_truncated(ino: u64, size: u64) {
         if defer_zap() {
             PENDING_ZAPS.lock().push((ino, size));
             // (the truncating task waits for it at its own system call's end: review 1, M3)
-            // (only a Linux task that is not a service: one that comes to a system call's end
+            // (only a task that comes to a system call's end
             // where it may run them)
             let me = crate::task::CURRENT_TID.load(Ordering::Relaxed);
-            if plain_linux_task() {
+            if ends_system_calls() {
                 let mut owed = ZAPS_OWED.lock();
                 if !owed.contains(&me) {
                     owed.push(me);
@@ -486,15 +486,15 @@ fn defer_zap() -> bool {
     false
 }
 
-/// Whether the running task is a Linux task that is not a service (it comes to a system
-/// call's end where it may run the queued unmappings).
+/// Whether the running task comes to a system call's end where it runs the queued
+/// unmappings: a Linux task or a service (vfs-server's `LX_FH_CHANGED`), not a kernel task.
 #[cfg(target_os = "uefi")]
-fn plain_linux_task() -> bool {
-    crate::task::with_current_task_mut(|t| t.personality.is_posix() && t.service.is_none()).unwrap_or(false)
+fn ends_system_calls() -> bool {
+    crate::task::with_current_task_mut(|t| t.personality.is_posix() || t.service.is_some()).unwrap_or(false)
 }
 
 #[cfg(not(target_os = "uefi"))]
-fn plain_linux_task() -> bool {
+fn ends_system_calls() -> bool {
     false
 }
 

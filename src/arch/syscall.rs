@@ -565,35 +565,33 @@ fn take_pending_interrupt() {
     x86_64::instructions::interrupts::disable();
 }
 
-/// w18-d: whether the running task may do work deferred to a system call's end (open file
-/// releases, a truncation's unmapping): not a service (the file server or a disk driver
-/// could be calling itself, and a service may serve a task that holds an address space the
-/// unmapping locks: review 1, H1), nor a task taking part in a driver call.
-fn may_run_deferred() -> bool {
-    if crate::task::current_service().is_some() {
+/// w18-d: whether the running task takes part in a driver call (serves one or waits in
+/// one): it must not do work deferred to a system call's end, which may lock what that
+/// call's caller holds (`unmap_past` locks every address space: review 1, H1).
+fn in_driver_call() -> bool {
+    if !crate::task::scheduler::handoff_active() {
         return false;
     }
-    if crate::task::scheduler::handoff_active() {
-        let me = crate::task::CURRENT_TID.load(core::sync::atomic::Ordering::Relaxed);
-        if x86_64::instructions::interrupts::without_interrupts(|| crate::task::SCHEDULER.lock().in_handoff(me)) {
-            return false;
-        }
-    }
-    true
+    let me = crate::task::CURRENT_TID.load(core::sync::atomic::Ordering::Relaxed);
+    x86_64::instructions::interrupts::without_interrupts(|| crate::task::SCHEDULER.lock().in_handoff(me))
 }
 
-/// w18-d: does the work deferred to a system call's end, with no lock held: the queued
-/// unmappings of truncations (`mm::run_pending_zaps`), then the open-file releases
-/// (`fs::fd::run_released`). An urgent task (input, display, real-time Linux threads) does
-/// only its own releases, so it never pays for other processes' (review 1, M1).
+/// w18-d: does the work deferred to a system call's end, with no lock held, outside driver
+/// calls:
+/// - the queued unmappings of truncations (`mm::run_pending_zaps`), also in a service (a
+///   truncation vfs-server reports, `LX_FH_CHANGED`, is unmapped before its reply lets the
+///   truncating client go on: review 1, M3);
+/// - the open-file releases (`fs::fd::run_released`), not in a service (the file server or
+///   a disk driver could be calling itself); an urgent task (input, display, real-time
+///   Linux threads) does only its own, so it never pays for other processes' (M1).
 fn run_deferred() {
-    if !may_run_deferred() {
+    if in_driver_call() {
         return;
     }
     if crate::compat::linux::mm::zaps_pending() {
         crate::compat::linux::mm::run_pending_zaps();
     }
-    if crate::fs::fd::releases_pending() {
+    if crate::fs::fd::releases_pending() && crate::task::current_service().is_none() {
         let me = crate::task::CURRENT_TID.load(core::sync::atomic::Ordering::Relaxed);
         let urgent = crate::task::scheduler::current_is_urgent();
         crate::fs::fd::run_released(urgent.then_some(me));

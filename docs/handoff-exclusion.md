@@ -229,13 +229,16 @@ each is after the other ISO, colder host cache): base 70.1 s / 42.3 s, step 1 58
 
 ### Review 1 corrections
 
-- **Where deferred work runs** (H1, M1, M3, L3). The queued truncation unmappings and file
-  releases run at a system call's end only in a task that is not a service and takes no
-  part in a driver call (`arch::syscall::may_run_deferred`): `unmap_past` locks every
-  address space, and a service may be serving a task that holds one. A truncating Linux task
-  does not return to user mode before its own unmapping is done, by itself or by the task
-  that took the queue (`mm::ZAPS_OWED`, `ZAP_RUN`). An urgent task releases only its own
-  files. After `close_retired` the releases of exited processes run at once.
+- **Where deferred work runs** (H1, M1, M3, L3). Work deferred to a system call's end runs
+  only in a task that takes no part in a driver call (`arch::syscall::run_deferred`):
+  `unmap_past` locks every address space, and the caller of a driver call may hold one.
+  The queued truncation unmappings also run in services: a truncation vfs-server reports
+  (`LX_FH_CHANGED`) is unmapped at the end of that system call, before its reply lets the
+  client go on (the suite's `vfschange` saw stale pages when only Linux tasks did it). A
+  truncating task does not return before its own unmapping is done, by itself or by the
+  task that took the queue (`mm::ZAPS_OWED`, `ZAP_RUN`). File releases do not run in
+  services; an urgent task releases only its own files. After `close_retired` the releases
+  of exited processes run at once.
 - **No address space or descriptor table locked under the scheduler's lock** (H2). A clone
   makes the child's table and address space before taking it (`scheduler::clone_prepare`);
   the `CLONE_PARENT_SETTID` / `CLONE_CHILD_SETTID` writes into the creator's address space
