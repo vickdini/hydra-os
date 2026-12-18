@@ -3286,7 +3286,9 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
         // none: EINVAL) and report a failed write-back (EIO); syncfs takes any open one
         NR_SYNC => {
             let _ = ZfsClient::sync();
-            crate::fs::blockdev::flush_all();
+            // wave18 GB: sync() holds no kernel lock: a USB disk's flush (seconds after a big
+            // copy) is a queued call, not a hand-off that stops the system meanwhile
+            crate::fs::blockdev::queued_io(crate::fs::blockdev::flush_all);
             0
         }
         NR_FSYNC | NR_FDATASYNC | NR_SYNCFS => {

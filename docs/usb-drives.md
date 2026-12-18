@@ -290,3 +290,74 @@ unmount failed with "Unknown error").
 **lsblk TRAN.** `/sys/class/scsi_host/hostN/proc_name` (`usb-storage`; `ahci` for an
 AHCI controller, `ata_piix` for IDE) and `/sys/bus/scsi/devices/H:C:T:L` links: lsblk
 shows `usb` for sticks and `sata`/`ata` for the other disks.
+
+## 7. Wave 18 (group 18-B): a slow stick no longer stops the system
+
+**The NUC's hang (2026-12-18).** A stick (090c:1000 Silicon Motion, an MBR partition holding a
+DOS-partitioned image without a file system) plugged into the NUC froze the desktop for about
+30 s; the log showed `[service] call to 0x38/0x37/0x25 ... no reply` and "the supervisor's
+sweeps stopped". The stick came up as "USB disk 2": its first set-up had failed (each attempt
+counts the disk generation twice) after about 20 s of unanswered SCSI commands, the second
+worked. Three things made a slow set-up stop everything:
+
+1. usb-driver set new devices up *inside* requests (every input, disk and USB device protocol
+   request began with `housekeeping`), and its waits answered only input requests and
+   heartbeats (wave 17). The input request that found the port change waited for the whole
+   set-up (`0x25 ... no reply`); usbnet-driver's requests to the USB device protocol (`0x37`)
+   waited and timed out, and net-server's calls to usbnet-driver (`0x38`) with them.
+2. The disk generation was counted when the set-up *began*, so the kernel's hot-plug task
+   asked for the disk list while the stick still failed its first commands; the driver kept
+   that request until the set-up ended.
+3. The hot-plug task's requests (the disk list, a new disk's size and partition table, the
+   USB list for sysfs) were hand-offs: until the driver answered, no other kernel task and
+   no Hydra service ran (the scheduler's driver-call exclusion): the USB input task, the
+   display service and the supervisor's sweeps stood still for as long as the set-up lasted.
+
+**What changed.**
+- usb-driver does its own work (port changes, set-ups, removals, failed endpoints) *between*
+  requests (`Xhci::background`), never inside one; a request no longer waits for another
+  device's set-up. Its receive ends at the controller's interrupt and every 500 ms.
+- A wait serves a disk or USB device protocol request *inside* it (`nest.rs`, host-tested in
+  `tests/host-w18-b`) when it cannot disturb the waiting work: another window than the
+  waiting request's, not the device the work uses, not a hub, one at a time. Everything such a
+  request may touch on the controller is keyed by its own device (command completions by TRB,
+  control completions by slot, bulk ones by slot and endpoint), and only the driver's own work
+  adds or removes devices. So a slow set-up, or a slow command on one stick, no longer holds
+  the other devices' requests.
+- A disk is listed, and the disk generation counted, only once it is set up (INQUIRY,
+  capacity); a failed set-up counts nothing. Before the first SCSI command a new stick gets
+  1 s (Linux's usb-storage `delay_use`; 100 ms at start-up).
+- Port resets and hub port resets wait with the request pump (`pause`, `nap`) instead of
+  sleeping.
+- A set-up that takes 2 s or more is logged with what was answered meanwhile
+  (`[usb-driver] slot N: the set-up took M ms (done|failed); meanwhile ...`).
+- The kernel's hot-plug task makes its USB requests as queued calls (`fs::blockdev::queued_io`
+  around `usb_hotplug`; `hwinfo::capture_usb` through `blockdev::usb_list_records`).
+- The supervisor logs a sweep that ends more than 5 s after the last
+  (`[supervisor] sweep N ms after the last`), at once rather than after the watchdog feeder's
+  15 s.
+
+**Tests.** `tools/usbdrives/usb-plug-test.sh` (KDE desktop; the NUC's stick with reads
+throttled to 64 kB/s and a FAT32 stick plugged in and out through QMP while the tablet moves;
+QEMU's `opt/hydra/usb-test` fw_cfg word `slowsetup=20000` makes every set-up 20 s slower, as
+the NUC's stick); `NOPLUG=1` is the same run without sticks. `tools/usbdrives/usb-copy-test.sh`
+(a 1 GiB file through udisks2 and fusefat to a FAT32 stick, read back and compared, the inotify
+events of a folder made by another process in the stick's root, the pointer meanwhile).
+- `sync()` and the change task's write-cache flush (after a driver restart) also make their
+  USB disk requests as queued calls. The flush when the last writer closes a USB disk
+  (`BlockFile::drop`) is still a hand-off: it runs under the descriptor table's lock.
+
+**Numbers (QEMU KVM, 2 vCPUs, KDE, tablet moved every 20 ms).**
+
+| run | no-reply calls | late sweeps | pointer gaps p50 / p99 / max |
+|---|---|---|---|
+| plug test before (slowsetup=20000) | 11 and 13 | 8 and 6 (up to 21 s) | max 20449 ms, 5 gaps over 1 s |
+| plug test, driver fix only | 0 | 3 (about 6 s) | max 4984 ms |
+| plug test after (driver + kernel) | 0 | 0 | 20.0 / 24.4 / 280 ms, none over 1 s |
+| no sticks (control) | 0 | 0 | max 107 ms |
+| copy test after (two runs) | 0 | 0 | 19.8 / 55.3 / 267 ms; 19.9 / 49.2 / 200 ms |
+
+Copy test: 1 GiB written at 8.8 and 9.4 MiB/s, read at 32 and 27 MiB/s (QEMU's usb-storage on xHCI),
+compared equal; mount 0.5-0.6 s, unmount 0.8 s; a folder made in the stick's root by another
+process is seen by inotify after 9-10 ms (Dolphin watches folders through KDirWatch on inotify; Dolphin itself was not driven in the test), its removal
+after 6 ms. An earlier copy run (before `sync()` was queued) had two late sweeps (10.5 and 5.3 s).

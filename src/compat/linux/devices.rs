@@ -2774,7 +2774,8 @@ pub fn run_changes() {
         let flushes = core::mem::take(&mut *FLUSHES.lock());
         for (idx, id) in flushes {
             if crate::fs::blockdev::alive(idx, id) {
-                if let Err(e) = crate::fs::blockdev::flush(idx) {
+                // wave18 GB: a kernel task holding no lock: queued, not a hand-off
+                if let Err(e) = crate::fs::blockdev::queued_io(|| crate::fs::blockdev::flush(idx)) {
                     crate::kprintln!("[devices] disk {}: write cache flush after the driver's restart failed: errno {}", idx, -e);
                 }
             }

@@ -33,7 +33,7 @@ mkfs.vfat -F 32 -n HYDRACOPY $L >/dev/null; losetup -d $L
 chroot $R qemu-img create -q -f qcow2 -F qcow2 -b /root/pool/hydrapool.qcow2 /root/pool/$TAG.qcow2
 USB="-qmp unix:/tmp/$TAG/qmp.sock,server,nowait -device qemu-xhci,id=xhci -device usb-tablet,bus=xhci.0,id=utab -drive if=none,id=stk,format=raw,file=/tmp/$TAG/stick.img -device usb-storage,bus=xhci.0,drive=stk,id=stick,removable=on,serial=HYDRACOPY1"
 RUN="cd $TREE && HYDRA_ISO=/tmp/$TAG/kernel.iso HYDRA_QEMU_EXTRA='$USB' timeout 1500 python3 tools/hydra_run.py --accel kvm --smp 2 --shared-host --disk /root/pool/$TAG.qcow2 --log /tmp/$TAG/vm.log"
-(chroot $R python3 $TREE/tools/usbdrives/usbmove.py /tmp/$TAG/qmp.sock 230 20 /tmp/$TAG/vm.log USBLAT-GO > $D/move.txt 2>&1 &)
+(chroot $R python3 $TREE/tools/usbdrives/usbmove.py /tmp/$TAG/qmp.sock 175 20 /tmp/$TAG/vm.log USBLAT-GO > $D/move.txt 2>&1 &)
 # usbcopy: the source first, the copy 40 s after its start; usblat: 20 s to get back to the
 # desktop, then 160 s
 START="linux chroot /ubuntu /usr/bin/bash -c 'cd /var/tmp;cat usblat.elf>usblat;cat usbcopy.elf>usbcopy;chmod 755 usblat usbcopy;echo hydra|sudo -S setsid ./usbcopy /dev/sdb1 $MIB 40 >/var/tmp/usbcopy.out 2>&1 &sleep 1;echo hydra|sudo -S setsid ./usblat 160 abs idle none 0 20 >/var/tmp/usblat.out 2>&1 &sleep 3;echo USBLAT-GO'"
