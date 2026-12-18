@@ -65,6 +65,10 @@ check)
         "/user.slice/user-$UID_.slice/$SCOPE" | "/user.slice/user-$UID_.slice/user@$UID_.service/"*) ok cgroup-plasmashell "$p $g" ;;
         *) bad cgroup-plasmashell "pid '$p' in '$g'" ;;
     esac
+    # The taskbar's launch entry lasts until the window shows (KDE's 5 s ended it before a
+    # slow start's window appeared on Hydra: the entry went and came back)
+    t=$(HOME=$(getent passwd "$U" | cut -d: -f6) kreadconfig6 --file klaunchrc --group TaskbarButtonSettings --key Timeout --default 5 2>/dev/null)
+    [ "${t:-5}" -ge 30 ] 2>/dev/null && ok launch-feedback "Timeout=$t" || bad launch-feedback "Timeout=${t:-?} (KDE's 5 s)"
     a=$(pgrep -u "$U" -f 'polkit-kde-authentication-agent-1' | head -1)
     [ -n "$a" ] && ok polkit-agent "$a $(cg "$a")" || bad polkit-agent "not running"
     ;;

@@ -13,7 +13,9 @@ tools/session/session_check.sh (served to the guest over QEMU's user network):
 
   autolock   the desktop's processes are in session-N.scope (startplasma, KWin, ksmserver;
              plasmashell in the session or in its app scope under user@UID.service, not 0::/),
-             the scope's cgroup.procs lists them, the polkit KDE agent runs; the screen is
+             the scope's cgroup.procs lists them, the polkit KDE agent runs, the taskbar's
+             launch feedback lasts 30 s (klaunchrc; KDE's 5 s ended it before a slow
+             program's window appeared, and the entry went and came back); the screen is
              unlocked, `pkexec` started from plasmashell's group as the user (a program from
              the menu, as gparted) waits for the password, the test types it into the agent's
              dialog and pkexec runs its command as root; then KDE's Restart (plasma-shutdown's
@@ -140,7 +142,7 @@ def main():
             results.append(("restarted", "[power] Restarting (" in serial))
             results.append(("QEMU exited on its own", "QEMU exited on its own with status 0" in out))
             want = ["session-file", "scope-files", "cgroup-kwin_wayland", "cgroup-plasmashell", "polkit-agent",
-                    "pkexec-waits", "pkexec-ran", "restart-asked"]
+                    "launch-feedback", "pkexec-waits", "pkexec-ran", "restart-asked"]
         else:
             ended = re.search(r"hydra-logind: session \d+ \(" + USER + r"\) ended", serial)
             greeter = re.search(r"hydra-logind: session \d+ for sddm \(uid \d+, greeter", serial)

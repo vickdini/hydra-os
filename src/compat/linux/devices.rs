@@ -1086,6 +1086,7 @@ X-KDE-autostart-phase=2
         for (name, content) in [
             ("kdeglobals", include_str!("../../../userland/hydra-desktop/xdg/kdeglobals")),
             ("dolphinrc", include_str!("../../../userland/hydra-desktop/xdg/dolphinrc")),
+            ("klaunchrc", include_str!("../../../userland/hydra-desktop/xdg/klaunchrc")), // wave18 G18-A
         ] {
             t.default_file(s, &alloc::format!("/etc/xdg/{}", name), content, &[])?;
         }
