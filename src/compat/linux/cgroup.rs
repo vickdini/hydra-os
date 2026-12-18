@@ -238,6 +238,34 @@ pub fn svc_ctl(h: crate::ipc::protocol::SvcId, a: u64, b: u64, c: u64) -> i64 {
     }
 }
 
+// wave18 G18-A begin
+/// The cgroup trees (their top's object number) already swept of stale group directories in
+/// this boot ([`sweep_due`]).
+static SWEPT: spin::Mutex<alloc::vec::Vec<u64>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+/// Whether the cgroup tree whose top is object `top` is to be swept of the group directories
+/// an earlier boot left (`devices::populate`): true once per tree and boot, at its first
+/// population, before anything of that root runs. The pool keeps directories across boots
+/// while this table starts empty, and a directory the table does not know has no interface
+/// files: `mkdir` of it again answers `EEXIST` and never makes the group, so on the NUC
+/// (an older hydra-logind that never pruned such directories) every login's scope stayed a
+/// plain directory and every process stayed in the root group (no session for polkit).
+/// Linux's cgroup2 starts empty at every boot; so does Hydra's, now, whatever user space does.
+pub fn sweep_due(top: u64) -> bool {
+    let mut swept = SWEPT.lock();
+    if swept.contains(&top) {
+        return false;
+    }
+    swept.push(top);
+    true
+}
+
+/// Whether group `g` (`/a/b` below `/sys/fs/cgroup`) is in the table.
+pub fn known(g: &str) -> bool {
+    rules::exists(&GROUPS.lock(), g)
+}
+// wave18 G18-A end
+
 /// Records group `g` as made by `ids` (host tests and the kernel's own callers).
 pub fn made(g: &str, ids: (u32, u32)) -> Result<(), i64> {
     rules::made(&mut GROUPS.lock(), g, ids)
