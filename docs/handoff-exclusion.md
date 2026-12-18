@@ -186,3 +186,61 @@ of libLLVM, MiB/s): base 37 / 42 / 32, step 1 40 / 44 / 42 (within noise).
 
 KDE start (password Enter to a settled desktop, `tools/lxbench/kde.sh`; the first run of
 each is after the other ISO, colder host cache): base 70.1 s / 42.3 s, step 1 58.2 s / 41.5 s.
+
+## 6. Wave 18 (18-D): the lock rework, and who runs during disk calls
+
+### What changed
+
+- **Locks that wait without the kernel lock** (`sync::YieldLock`). The address space
+  (`Mm`), descriptor table (`FdTable`), open file description (`OpenFile`) and a mapped
+  file's page list (`InodeObject.pages`) use it. A waiter spins briefly (4096 tries), then
+  gives up the BKL and yields (after 256 yields, sleeps 100 us at a time) until the lock is
+  free. `fault_lock` waits for another thread's `Mm` the same way (it still panics on the
+  task's own). Counters: `linux prof waits show` prints them.
+- **No `Mm` held across file reads in faults.** `Mm::page_to_read` names the file page a
+  fault needs; `vm::read_ahead_unlocked` reads it without the lock (into the file's cache),
+  then the fault runs under the lock as before. Up to 3 tries, like Linux dropping
+  `mmap_lock` and retrying. `prefault` does the same.
+- **No descriptor table held across the last close's server call.** `OpenFile::drop` (Linux
+  tasks) queues the release (`fs::fd::Released`: close events, `notify_close_write`, the
+  file server's release) and the system call does it on its way out
+  (`arch::syscall::release_closed_files`), with no lock held, like Linux's deferred
+  `fput`. A block device's cache flush at its last close is queued the same way
+  (`fs::fd::after_close`) and goes as a queued call (18-B's `blockdev::queued_io`).
+- **Cycle 2 removed.** Truncation no longer unmaps the pages past the new end while it holds
+  the file server's window: `cache_truncated` queues the unmap for the end of the system
+  call (`mm::run_pending_zaps`).
+- **Window waiters count as holders.** A task spinning for a service window that is not the
+  file server's or a disk's (`ipc::service::SPIN_WAITERS`) holds back kernel entries the way
+  a holder does, so nobody takes its locks from under it.
+- **Who runs during file-system and disk calls** (`Scheduler::io_exempt`). While every call
+  in progress is to the file server or a disk driver (`Handoff.io`), every window another
+  task holds is theirs, and no low-memory release runs: the urgent tasks (input, display,
+  real-time Linux threads such as KWin's main thread) and Hydra's services may run in
+  kernel mode. Other Linux tasks still wait. `IO_EXEMPT_ON` turns it off;
+  `IO_EXEMPT_ALL` lets every Linux task through (worse, see below).
+- **Stray wakeups of hand-off callers.** A caller woken while its call is still on the
+  scheduler's stack (an old wait-queue registration) blocks again. Before, it went on and
+  left the call on the stack until its two-minute deadline, holding everyone back; the
+  first suite run with deferred releases hung that way in `machello`
+  (`[service] call to 0x20 ... no reply`, then `[handoff] expired`). Such wakeups are
+  logged (`[handoff] stray wakeup`), and a hand-off that has lasted 30 s dumps the tasks.
+
+### What the measurements showed
+
+KWin's main thread is High (its `CAP_SYS_NICE` file capability works; `ps` shows `TS`
+because Hydra's `/proc` does not report the policy). The variants, Firefox first start
+(phase 1 of `scratch/d/diag.sh`, one run each, cursor freezes over 100 ms / report to cursor
+p90):
+
+| variant | freezes > 100 ms | p90 ms |
+|---|---|---|
+| base (204e581c) | 73-75 | 72-76 |
+| every Linux task runs during disk calls | 105-114 | 131-167 |
+| only the urgent tasks | 71-73 | 62-69 |
+| the urgent tasks and Hydra's services (kept) | 3 | 9.9 |
+
+Letting every Linux task through made the cursor worse: Firefox's threads then compete with
+the compositor for the CPUs and the kernel lock. Letting only KWin through changed nothing:
+its calls (sockets, epoll, the display device) are served by Hydra's Linux services, which
+the exclusion still held back. With the services running, the freezes are gone.

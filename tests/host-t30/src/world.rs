@@ -334,6 +334,11 @@ impl World {
         }
     }
 
+    /// w18-d: whether `caller` waits in a call still in progress.
+    pub fn waits_in_handoff(&self, caller: u64) -> bool {
+        self.handoffs.iter().any(|h| h.caller == caller)
+    }
+
     pub fn in_handoff(&self, id: u64) -> bool {
         self.handoffs.iter().any(|h| h.server == id || h.caller == id)
     }

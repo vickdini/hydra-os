@@ -1388,6 +1388,8 @@ pub mod task {
 
     /// The running thread (`percpu` in the kernel; one CPU here).
     pub static CURRENT_TID: AtomicU64 = AtomicU64::new(0);
+    /// w18-d: the system call in progress (`u64::MAX`: none); diagnostics only here.
+    pub static CURRENT_SYSCALL: AtomicU64 = AtomicU64::new(u64::MAX);
     pub static SCHEDULER: Scheduler = Scheduler;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
