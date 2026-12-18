@@ -66,7 +66,9 @@ pub fn framebuffer_phys() -> Option<(u64, u64)> {
 pub fn init_gop() -> Result<VideoModeInfo, &'static str> {
     // wave11 GH: the output that drives a display with a real framebuffer, not just the
     // first handle (EDK2's console splitter offers one without a framebuffer)
-    let handle = match crate::arch::crumb::pick_gop() {
+    // w18-c: and when there is none, the display controllers connected first (the NUC's
+    // fast boot leaves them without their GOP driver: `gop_connect`)
+    let handle = match find_screen() {
         Some(h) => h,
         None => uefi::boot::get_handle_for_protocol::<GraphicsOutput>().map_err(|_| "Failed to find GraphicsOutput protocol handle")?,
     };
@@ -87,10 +89,122 @@ pub fn init_gop() -> Result<VideoModeInfo, &'static str> {
     let mode_info = gop.current_mode_info();
     let (width, height) = mode_info.resolution();
     let mut fb = gop.frame_buffer();
+    // w18-c: never a framebuffer at 0 (an output without one: EDK2's console splitter with
+    // nothing behind it): the start goes on without a screen instead
+    if fb.as_mut_ptr().is_null() || fb.size() == 0 || width == 0 || height == 0 {
+        return Err("the only GraphicsOutput handle has no framebuffer");
+    }
     let info = mode_info_for(fb.as_mut_ptr(), fb.size(), width, height, mode_info.stride(), mode_info.pixel_format());
     install(info);
     Ok(info)
 }
+
+// w18-c begin
+/// How the screen was found ([`find_screen`]), reported once the clock is known.
+static REPORT: spin::Mutex<Option<super::gop_connect::ConnectReport>> = spin::Mutex::new(None);
+
+/// EFI_PCI_IO_PROTOCOL, as far as `Pci.Read` (the uefi crate has no wrapper for it).
+#[repr(C)]
+#[uefi::proto::unsafe_protocol("4cf5b200-68b8-4ca5-9eec-b23e3f50029a")]
+struct PciIo {
+    /// PollMem, PollIo, Mem.Read, Mem.Write, Io.Read, Io.Write.
+    _before: [usize; 6],
+    /// Pci.Read(This, Width, Offset, Count, Buffer).
+    pci_read: unsafe extern "efiapi" fn(*mut PciIo, u32, u32, usize, *mut core::ffi::c_void) -> uefi::Status,
+}
+
+/// The firmware's handles of PCI functions of the display class.
+fn display_controllers() -> alloc::vec::Vec<uefi::Handle> {
+    let mut out = alloc::vec::Vec::new();
+    let Ok(handles) = uefi::boot::locate_handle_buffer(uefi::boot::SearchType::from_proto::<PciIo>()) else {
+        return out;
+    };
+    for &h in handles.iter() {
+        let params = uefi::boot::OpenProtocolParams { handle: h, agent: uefi::boot::image_handle(), controller: None };
+        let Ok(mut pci) = (unsafe { uefi::boot::open_protocol::<PciIo>(params, uefi::boot::OpenProtocolAttributes::GetProtocol) }) else {
+            continue;
+        };
+        let mut class_rev: u32 = 0;
+        let p: *mut PciIo = &mut *pci;
+        // SAFETY: the firmware's PciIo instance; width 2 = EfiPciIoWidthUint32, one dword
+        let st = unsafe { ((*p).pci_read)(p, 2, 0x08, 1, &mut class_rev as *mut u32 as *mut core::ffi::c_void) };
+        if st.is_success() && super::gop_connect::is_display_class(class_rev) {
+            out.push(h);
+        }
+    }
+    out
+}
+
+/// Connects every driver to `handles` (recursive: the GOP sits on a child handle).
+/// Returns how many connects succeeded.
+fn connect(handles: &[uefi::Handle]) -> u32 {
+    handles.iter().filter(|&&h| uefi::boot::connect_controller(h, &[], None, true).is_ok()).count() as u32
+}
+
+/// The output to use ([`crate::arch::crumb::pick_gop`]); when the firmware offers none with
+/// a framebuffer, the display controllers are connected and it looks again, then all
+/// handles. The QEMU fw_cfg file `opt/hydra/gop` or the boot word `gop=...`
+/// (`disconnect`, `noretry`, `none`) take the firmware's GOP away on purpose (tests).
+fn find_screen() -> Option<uefi::Handle> {
+    use super::gop_connect::{ConnectReport, GopTest};
+    let mut buf = [0u8; 16];
+    let fw = crate::arch::fwcfg::read_file_into("opt/hydra/gop", &mut buf).map(|n| &buf[..n]);
+    let test = GopTest::from(fw, |w| crate::arch::bootopts::say(&[w]));
+    let mut report = ConnectReport::default();
+    if test.disconnect {
+        for h in display_controllers() {
+            if uefi::boot::disconnect_controller(h, None, None).is_ok() {
+                report.disconnected += 1;
+            }
+        }
+        crate::arch::crumb::step_fmt(format_args!("GOP test: {} display controller(s) disconnected", report.disconnected));
+    }
+    if let Some(h) = crate::arch::crumb::pick_gop() {
+        report.first_look = true;
+        *REPORT.lock() = Some(report);
+        return Some(h);
+    }
+    if test.no_retry {
+        crate::arch::crumb::step("GOP: none, and the test word says no retry");
+        *REPORT.lock() = Some(report);
+        return None;
+    }
+    crate::arch::boottime::mark("GOP retry: connecting the display controllers");
+    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+    let displays = display_controllers();
+    report.displays = displays.len() as u32;
+    report.displays_ok = connect(&displays);
+    crate::arch::crumb::step_fmt(format_args!("GOP retry: ConnectController on {} display controller(s), {} ok", report.displays, report.displays_ok));
+    let mut found = crate::arch::crumb::pick_gop();
+    if found.is_some() {
+        report.found = Some(1);
+    } else if let Ok(all) = uefi::boot::locate_handle_buffer(uefi::boot::SearchType::AllHandles) {
+        // EDK2's "connect all": every handle (slower: also the disks', the network's and
+        // USB's drivers)
+        crate::arch::boottime::mark("GOP retry: connecting all handles");
+        let all: alloc::vec::Vec<uefi::Handle> = all.iter().copied().collect();
+        let ok = connect(&all);
+        report.all_handles = Some((all.len() as u32, ok));
+        crate::arch::crumb::step_fmt(format_args!("GOP retry: ConnectController on all {} handles, {} ok", all.len(), ok));
+        found = crate::arch::crumb::pick_gop();
+        if found.is_some() {
+            report.found = Some(2);
+        }
+    }
+    report.cycles = unsafe { core::arch::x86_64::_rdtsc() } - t0;
+    crate::arch::boottime::mark("GOP retry done");
+    *REPORT.lock() = Some(report);
+    found
+}
+
+/// The boot log's line on how the screen was found (after the clock's calibration).
+pub fn report_connect() {
+    let Some(r) = *REPORT.lock() else { return };
+    let (_, _, _, mult) = crate::arch::pit::clock_state();
+    let ms = (r.retried() && mult != 0).then(|| ((r.cycles as u128 * mult as u128) >> 32) as u64 / 1_000_000);
+    crate::kprintln!("{}", r.line(ms));
+}
+// w18-c end
 
 /// The mode parameters of a framebuffer at `base_ptr` (`size` bytes) of `width`x`height`
 /// pixels, `stride` pixels per line, in `pixel_format`.

@@ -198,6 +198,9 @@ def gpu_args(a):
     """The display adapter and display backend for --gpu (std: unchanged from before wave 14)."""
     if a.gpu == "std":
         return ["-vga", "std", "-display", "none"]
+    # w18-c: no display adapter at all: the firmware offers no GOP (a headless start)
+    if a.gpu == "none":
+        return ["-vga", "none", "-display", "none"]
     # Under --iommu the device's DMA goes through the IOMMU (VIRTIO_F_ACCESS_PLATFORM)
     props = ",iommu_platform=on,disable-legacy=on" if a.iommu else ""
     if a.gpu == "virtio":
@@ -260,9 +263,13 @@ def main():
     ap.add_argument("--restart", action="append", default=[], metavar="NAME=CLASS", help="restart class of Linux service NAME (linux, sec, test, ...): transparent, failobjects or endlinux")
     ap.add_argument("--lx", default=None, help="wave 6: per-service switch-back words for fw_cfg opt/hydra/lx, joined by '+', e.g. 'sec=kernel+ipc=kernel' or 'test=linux'")
     # wave14 GV begin
-    ap.add_argument("--gpu", default="std", choices=["std", "virtio", "virgl"],
+    ap.add_argument("--gpu", default="std", choices=["std", "virtio", "virgl", "none"],
                     help="wave14 GV: display adapter: std (-vga std, the firmware framebuffer), virtio (virtio-vga, 2D) or virgl (virtio-vga-gl with virglrenderer on egl-headless)")
     # wave14 GV end
+    # w18-c: the screen search's test (fw_cfg opt/hydra/gop): disconnect (the display's GOP
+    # driver taken away before the first look; the retry must find it), noretry, none
+    ap.add_argument("--gop", default=None, choices=["disconnect", "noretry", "none"],
+                    help="w18-c: take the firmware's GOP away (disconnect: the kernel's ConnectController retry finds it again; none: a start without a screen)")
     ap.add_argument("commands", nargs="*")
     a = ap.parse_args()
     if a.iommu:
@@ -336,6 +343,8 @@ def main():
         args += ["-fw_cfg", "name=opt/hydra/high,string=" + a.high]
     if a.pcid_off:
         args += ["-fw_cfg", "name=opt/hydra/pcid,string=off"]
+    if a.gop:
+        args += ["-fw_cfg", "name=opt/hydra/gop,string=" + a.gop]
     if a.global_off:
         args += ["-fw_cfg", "name=opt/hydra/pge,string=off"]
     if a.lx_kernel:

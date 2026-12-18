@@ -206,6 +206,11 @@ mod machine {
         if !crate::arch::igfx_probe::present() {
             return None;
         }
+        // w18-c: a start without a screen (no GOP framebuffer): display-server does not run,
+        // so neither does its GPU driver (it takes over the firmware's picture, and there is none)
+        if crate::video::gop::framebuffer_phys().is_none() {
+            return None;
+        }
         let dev = pci::find_all_class(0x03, 0x00).into_iter().find(|d| d.bus == 0 && d.device == 2 && d.function == 0 && d.vendor_id == 0x8086)?;
         if !haswell_display(dev.device_id) {
             crate::kprintln!("[igfx] display {:04x} is not a Haswell display: the driver does not start", dev.device_id);

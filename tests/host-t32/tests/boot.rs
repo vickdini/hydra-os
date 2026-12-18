@@ -157,16 +157,15 @@ fn slot2_for_programs() {
     assert!(r.contains(&(2 << 30, 4 << 30)) && r.contains(&(0xbfae_d000, 0xbfb6_d000)), "{r:x?}");
 }
 
+// w18-c: `takeover_needs_the_framebuffer` removed: a start without a framebuffer is no
+// longer refused (it goes on headless, `boot_services::headless`), so the takeover runs on
+// into ExitBootServices, firmware code the host cannot run (UNTESTABLE.md). The headless
+// start is tested in QEMU with `tools/hydra_run.py --gpu none` (docs/remote-access.md).
 #[test]
-fn takeover_needs_the_framebuffer() {
+fn not_headless_before_the_takeover() {
     let _g = serial();
     assert!(!boot_services::is_hardware_takeover_complete());
-    match boot_services::take_hardware_ownership() {
-        Err(e) => assert_eq!(e, "Hardware GOP framebuffer driver not available."),
-        Ok(_) => panic!(),
-    }
-    assert!(!boot_services::is_hardware_takeover_complete());
-    assert!(stubs::take_calls().is_empty(), "nothing done");
+    assert!(!boot_services::headless());
 }
 
 #[test]
