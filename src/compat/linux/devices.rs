@@ -2930,7 +2930,12 @@ fn usb_task() {
         let n = crate::fs::blockdev::USB_INCOMPLETE.load(Ordering::Relaxed).min(4);
         crate::task::sleep_ms(200 << n);
         USB_PENDING.store(false, Ordering::Release);
-        usb_hotplug();
+        // wave18 GB: this task holds no kernel lock: its requests to the USB driver (the disk
+        // list, a new disk's size and partition table) are queued calls. As hand-offs they
+        // stopped every other kernel task and Hydra service until the driver answered: on the
+        // NUC (2026-12-18) the driver answered the list only after a slow stick's 30 s set-up,
+        // and the input task, the desktop and the supervisor's sweeps stood still meanwhile.
+        crate::fs::blockdev::queued_io(usb_hotplug);
         if !USB_PENDING.load(Ordering::Acquire) {
             USB_TASK.store(false, Ordering::Release);
             if !USB_PENDING.load(Ordering::Acquire) || USB_TASK.swap(true, Ordering::AcqRel) {
