@@ -10,7 +10,10 @@
 //!
 //! [`crate::video::gop`] does that when the first look finds no usable output: first
 //! `ConnectController(handle, NULL, NULL, recursive)` on the PCI functions of the display
-//! class (base class 0x03), then, if there is still none, on every handle. This file holds
+//! class (base class 0x03); when the firmware has none (its PCI bus driver did not
+//! enumerate), first the PCI root bridges without recursion. Never on other devices (review
+//! 1: a firmware USB, disk or network driver would set up a controller that Hydra's own
+//! driver takes over later). This file holds
 //! what can be tested on the host: which PCI functions count, the test words that take the
 //! firmware's GOP away on purpose, and the report line.
 
@@ -48,6 +51,12 @@ impl GopTest {
     }
 }
 
+/// Whether the boot words' text (`text`: words separated by white space) has `word` as a
+/// whole word, any case (review 1: not as part of another word, as `nogop=none`).
+pub fn has_word(text: &[u8], word: &[u8]) -> bool {
+    !word.is_empty() && text.split(|c| c.is_ascii_whitespace() || *c == 0).any(|w| w.eq_ignore_ascii_case(word))
+}
+
 fn trim(s: &[u8]) -> &[u8] {
     let end = s.iter().rposition(|c| !c.is_ascii_whitespace() && *c != 0).map_or(0, |i| i + 1);
     let start = s[..end].iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(end);
@@ -65,11 +74,13 @@ pub struct ConnectReport {
     pub displays: u32,
     /// Of those, the connects the firmware answered with success.
     pub displays_ok: u32,
-    /// Whether the second step (every handle) ran, and how many handles it connected.
-    pub all_handles: Option<(u32, u32)>,
-    /// Whether a usable output was found in the end, and in which step (1: displays, 2:
-    /// all handles; 0: the first look).
-    pub found: Option<u8>,
+    /// No display-class function at first: the PCI root bridges connected (not
+    /// recursive): how many, and how many connects succeeded.
+    pub bridges: Option<(u32, u32)>,
+    /// A test word said no retry.
+    pub no_retry: bool,
+    /// Whether the retry found a usable output.
+    pub found: bool,
     /// Time stamp counter cycles the retry took (0: no retry).
     pub cycles: u64,
 }
@@ -77,7 +88,7 @@ pub struct ConnectReport {
 impl ConnectReport {
     /// Whether the retry ran at all.
     pub fn retried(&self) -> bool {
-        !self.first_look
+        !self.first_look && !self.no_retry
     }
 
     /// The boot log's line (`ms`: the retry's duration, when the clock's rate is known).
@@ -90,15 +101,15 @@ impl ConnectReport {
         if self.disconnected > 0 {
             s += &format!(" ({} display controller(s) disconnected by the test word)", self.disconnected);
         }
-        s += &format!("; ConnectController on {} display controller(s) ({} ok)", self.displays, self.displays_ok);
-        if let Some((all, ok)) = self.all_handles {
-            s += &format!(", then on all {} handles ({} ok)", all, ok);
+        if self.no_retry {
+            s += "; no retry (test word gop=noretry or gop=none): headless start (no framebuffer console)";
+            return s;
         }
-        s += match self.found {
-            Some(0) | Some(1) => "; screen found",
-            Some(_) => "; screen found after connecting all handles",
-            None => "; still no screen: headless start (no framebuffer console)",
-        };
+        if let Some((n, ok)) = self.bridges {
+            s += &format!("; no display-class PCI function: {} PCI root bridge(s) connected ({} ok)", n, ok);
+        }
+        s += &format!("; ConnectController on {} display controller(s) ({} ok)", self.displays, self.displays_ok);
+        s += if self.found { "; screen found" } else { "; still no screen: headless start (no framebuffer console)" };
         if let Some(ms) = ms {
             s += &format!("; took {} ms", ms);
         }

@@ -44,23 +44,43 @@ fn report_lines() {
     assert_eq!(first.line(Some(5)), "[gop] the firmware had connected the screen (no retry)");
 
     // The NUC's case as expected: one display controller, connected, the screen found
-    let nuc = ConnectReport { displays: 1, displays_ok: 1, found: Some(1), cycles: 1, ..Default::default() };
+    let nuc = ConnectReport { displays: 1, displays_ok: 1, found: true, cycles: 1, ..Default::default() };
     assert!(nuc.retried());
     assert_eq!(nuc.line(Some(42)), "[gop] no screen at first look; ConnectController on 1 display controller(s) (1 ok); screen found; took 42 ms");
 
     // The QEMU test: disconnected first, found again
-    let t = ConnectReport { disconnected: 1, displays: 1, displays_ok: 1, found: Some(1), ..Default::default() };
+    let t = ConnectReport { disconnected: 1, displays: 1, displays_ok: 1, found: true, ..Default::default() };
     assert!(t.line(None).starts_with("[gop] no screen at first look (1 display controller(s) disconnected by the test word); ConnectController on 1"));
     assert!(!t.line(None).contains("took"));
 
-    // No display at all (QEMU -vga none): both steps, headless
-    let h = ConnectReport { displays: 0, all_handles: Some((120, 37)), found: None, ..Default::default() };
+    // No display at all (QEMU -vga none): the root bridges (bus driver only), still none
+    let h = ConnectReport { bridges: Some((1, 1)), ..Default::default() };
     assert_eq!(
         h.line(Some(3)),
-        "[gop] no screen at first look; ConnectController on 0 display controller(s) (0 ok), then on all 120 handles (37 ok); still no screen: headless start (no framebuffer console); took 3 ms"
+        "[gop] no screen at first look; no display-class PCI function: 1 PCI root bridge(s) connected (1 ok); ConnectController on 0 display controller(s) (0 ok); still no screen: headless start (no framebuffer console); took 3 ms"
     );
-    let h2 = ConnectReport { displays: 1, displays_ok: 0, all_handles: Some((90, 80)), found: Some(2), ..Default::default() };
-    assert!(h2.line(None).ends_with("; screen found after connecting all handles"));
+
+    // Review 1 (L3): no retry is said as such, with no count and no time
+    let n = ConnectReport { no_retry: true, disconnected: 1, ..Default::default() };
+    assert!(!n.retried());
+    assert_eq!(
+        n.line(Some(0)),
+        "[gop] no screen at first look (1 display controller(s) disconnected by the test word); no retry (test word gop=noretry or gop=none): headless start (no framebuffer console)"
+    );
+}
+
+#[test]
+fn whole_boot_words_only() {
+    let text = b"trial trialwait=600 nogop=none gop=disconnectx gop=noretry";
+    assert!(has_word(text, b"gop=noretry"));
+    assert!(has_word(b"GOP=None", b"gop=none"));
+    // Not inside another word (review 1, L7: bootwords::has is a substring match)
+    assert!(!has_word(text, b"gop=none"));
+    assert!(!has_word(text, b"gop=disconnect"));
+    assert!(!has_word(text, b""));
+    assert!(has_word(b"x\tgop=none\ny", b"gop=none") == has_word(b"x gop=none y", b"gop=none"));
+    let words = |w: &[u8]| has_word(text, w);
+    assert_eq!(GopTest::from(None, words), GopTest { disconnect: false, no_retry: true });
 }
 
 #[test]

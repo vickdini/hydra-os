@@ -142,14 +142,18 @@ fn connect(handles: &[uefi::Handle]) -> u32 {
 }
 
 /// The output to use ([`crate::arch::crumb::pick_gop`]); when the firmware offers none with
-/// a framebuffer, the display controllers are connected and it looks again, then all
-/// handles. The QEMU fw_cfg file `opt/hydra/gop` or the boot word `gop=...`
+/// a framebuffer, the display controllers are connected and it looks again. When the
+/// firmware has no PCI function of the display class at all (its PCI bus driver did not
+/// enumerate), the PCI root bridges are connected without recursion (only the bus driver:
+/// it makes the functions' handles, no device driver starts), then the display controllers
+/// as before. Review 1: never a connect on any other device (a firmware USB, disk or network
+/// driver would set up a controller Hydra's own driver takes over later). The QEMU fw_cfg file `opt/hydra/gop` or the boot word `gop=...`
 /// (`disconnect`, `noretry`, `none`) take the firmware's GOP away on purpose (tests).
 fn find_screen() -> Option<uefi::Handle> {
     use super::gop_connect::{ConnectReport, GopTest};
     let mut buf = [0u8; 16];
     let fw = crate::arch::fwcfg::read_file_into("opt/hydra/gop", &mut buf).map(|n| &buf[..n]);
-    let test = GopTest::from(fw, |w| crate::arch::bootopts::say(&[w]));
+    let test = GopTest::from(fw, |w| super::gop_connect::has_word(crate::arch::bootopts::words().text(), w));
     let mut report = ConnectReport::default();
     if test.disconnect {
         for h in display_controllers() {
@@ -166,30 +170,28 @@ fn find_screen() -> Option<uefi::Handle> {
     }
     if test.no_retry {
         crate::arch::crumb::step("GOP: none, and the test word says no retry");
+        report.no_retry = true;
         *REPORT.lock() = Some(report);
         return None;
     }
     crate::arch::boottime::mark("GOP retry: connecting the display controllers");
     let t0 = unsafe { core::arch::x86_64::_rdtsc() };
-    let displays = display_controllers();
+    let mut displays = display_controllers();
+    if displays.is_empty() {
+        // The PCI bus driver only (not recursive): the functions' PciIo handles
+        if let Ok(bridges) = uefi::boot::locate_handle_buffer(uefi::boot::SearchType::from_proto::<uefi::proto::pci::root_bridge::PciRootBridgeIo>()) {
+            let ok = bridges.iter().filter(|&&h| uefi::boot::connect_controller(h, &[], None, false).is_ok()).count() as u32;
+            report.bridges = Some((bridges.len() as u32, ok));
+            crate::arch::crumb::step_fmt(format_args!("GOP retry: no display-class PCI function; {} PCI root bridge(s) connected ({} ok)", bridges.len(), ok));
+            displays = display_controllers();
+        }
+    }
     report.displays = displays.len() as u32;
     report.displays_ok = connect(&displays);
     crate::arch::crumb::step_fmt(format_args!("GOP retry: ConnectController on {} display controller(s), {} ok", report.displays, report.displays_ok));
-    let mut found = crate::arch::crumb::pick_gop();
+    let found = crate::arch::crumb::pick_gop();
     if found.is_some() {
-        report.found = Some(1);
-    } else if let Ok(all) = uefi::boot::locate_handle_buffer(uefi::boot::SearchType::AllHandles) {
-        // EDK2's "connect all": every handle (slower: also the disks', the network's and
-        // USB's drivers)
-        crate::arch::boottime::mark("GOP retry: connecting all handles");
-        let all: alloc::vec::Vec<uefi::Handle> = all.iter().copied().collect();
-        let ok = connect(&all);
-        report.all_handles = Some((all.len() as u32, ok));
-        crate::arch::crumb::step_fmt(format_args!("GOP retry: ConnectController on all {} handles, {} ok", all.len(), ok));
-        found = crate::arch::crumb::pick_gop();
-        if found.is_some() {
-            report.found = Some(2);
-        }
+        report.found = true;
     }
     report.cycles = unsafe { core::arch::x86_64::_rdtsc() } - t0;
     crate::arch::boottime::mark("GOP retry done");

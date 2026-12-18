@@ -578,6 +578,7 @@ fn boot_after_firmware() -> ! {
     }
     video::gop::report_connect(); // w18-c: how the screen was found, and the retry's time
     if arch::boot_services::headless() {
+        video::splash::no_screen(); // review 1: no splashd, no logo at shutdown
         crate::kprintln!("[boot] no screen: this start runs headless (no framebuffer console; the display service and the Intel display driver stay off; the pool, the network and sshd come up as usual)");
     }
     video::splash::start_task(); // wave15 GQ: Esc on the logo, from the keyboard interrupt on

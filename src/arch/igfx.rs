@@ -163,13 +163,16 @@ pub fn render_stop() {
     let w = |off: u32, v: u32| unsafe { ((base + off as u64) as *mut u32).write_volatile(v) };
     // SAFETY: inside the MMIO window (below 4 GiB, in the direct map)
     let r = |off: u32| unsafe { ((base + off as u64) as *const u32).read_volatile() };
-    if r(0x203C) & 1 == 0 {
-        return; // the ring never ran
+    // (w18-c review 1: all ones: the device does not answer (powered down, D3, gone): there
+    // is nothing to stop, and the reset poll below would only read all ones until its bound)
+    let ctl = r(0x203C);
+    if ctl == 0xFFFF_FFFF || ctl & 1 == 0 {
+        return; // the ring never ran, or the device is off
     }
     w(0x209C, 1 << 24 | 1 << 8); // MI_MODE: stop the ring
     w(0x941C, 1 << 1); // GDRST: render
     let mut n = 0u32;
-    while r(0x941C) & 2 != 0 && n < 5_000_000 {
+    while matches!(r(0x941C), v if v != 0xFFFF_FFFF && v & 2 != 0) && n < 5_000_000 {
         core::hint::spin_loop();
         n += 1;
     }

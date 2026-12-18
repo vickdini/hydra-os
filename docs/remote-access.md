@@ -400,13 +400,17 @@ Now:
 
 - **Retry.** When the first look finds no output with a framebuffer, the kernel calls
   `ConnectController(handle, NULL, NULL, recursive)` on every PCI function of the display
-  class (base class 0x03), then looks again; if there is still none, on every handle (as
-  EDK2's "connect all"). The boot log says what was connected and how long it took:
+  class (base class 0x03), then looks again. If the firmware has no display-class function at
+  all (its PCI bus driver did not enumerate), it first connects the PCI root bridges without
+  recursion (the bus driver only). It never connects any other device: a firmware USB, disk
+  or network driver would set up a controller that Hydra's own driver takes over later
+  (review 1). The boot log says what was connected and how long it took:
   `[gop] no screen at first look; ConnectController on 1 display controller(s) (1 ok);
   screen found; took N ms`, or `[gop] the firmware had connected the screen (no retry)`.
 - **Headless.** With still no screen the start goes on without one: no framebuffer console
   (the console goes to the serial port and the boot log), display-server and the Intel
-  display driver do not start, and the pool, the network, sshd and the trial's watchdog
+  display driver do not start, neither does the desktop (SDDM, KDE: the console boot's
+  path, with remote access), and the pool, the network, sshd and the trial's watchdog
   feeding come up as usual. The boot log says `[boot] no screen: this start runs headless`.
 - **Test words** (any boot; QEMU: `tools/hydra_run.py --gop VALUE`, fw_cfg `opt/hydra/gop`):
   `gop=disconnect` disconnects the display controllers' drivers before the first look (the
@@ -417,8 +421,7 @@ Now:
   `nuc-push.sh -t gop=disconnect HOST KERNEL.efi`) starts the trial with the word.
 - **Tests (QEMU, 2026-12-18):** `--gpu none`: the std suite 107/110 (the 3 others need
   `/dev/dri/card0`: drmtest, gpu2d, fbsdrun's drm part), the network tests pass, and with a
-  test key sshd answers 26 s after QEMU starts (retry: 0 display controllers, all ~190 handles
-  connected in 0.8 to 1.6 s, still none). `--gop disconnect`: the retry finds the screen in
+  test key sshd answers 26 s after QEMU starts (retry: no display controller, still none). `--gop disconnect`: the retry finds the screen in
   104 ms and the desktop's display service serves it as usual. A normal start: `[gop] the
   firmware had connected the screen (no retry)`, nothing else changes. Host tests:
   `tests/host-w18-c`.

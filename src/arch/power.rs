@@ -520,10 +520,11 @@ pub fn reboot() -> ! {
     // stopped CPU may hold the console's lock).
     use core::fmt::Write as _;
     let (halted, others) = crate::arch::smp::stop_others();
-    let stopped = quiesce_dma();
-    // w18-c: the Intel render engine too, when Hydra's driver started it (the display only
-    // reads; the render engine writes, and quiesce_dma leaves the display device on)
+    // w18-c: the Intel render engine first, when Hydra's driver started it (the display only
+    // reads; the render engine writes, and quiesce_dma leaves the display device on; review
+    // 1: before the sweep, while its registers still answer)
     crate::arch::igfx::render_stop();
+    let stopped = quiesce_dma();
     let _ = writeln!(crate::console::SerialOnly, "[power] other CPUs stopped: {}/{}; bus mastering stopped on {} PCI functions", halted, others, stopped);
     for step in steps {
         use super::acpi_s5::ResetStep;
