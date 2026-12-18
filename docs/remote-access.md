@@ -413,6 +413,15 @@ Now:
   retry must find the screen again), `gop=noretry` skips the retry, `gop=none` does both
   (a start with no screen on a machine that has one). `tools/hydra_run.py --gpu none` gives
   QEMU no display adapter at all.
+- **On a trial:** `hydra-trial install --test gop=disconnect KERNEL.efi` (or
+  `nuc-push.sh -t gop=disconnect HOST KERNEL.efi`) starts the trial with the word.
+- **Tests (QEMU, 2026-12-18):** `--gpu none`: the std suite 107/110 (the 3 others need
+  `/dev/dri/card0`: drmtest, gpu2d, fbsdrun's drm part), the network tests pass, and with a
+  test key sshd answers 26 s after QEMU starts (retry: 0 display controllers, all ~190 handles
+  connected in 0.8 to 1.6 s, still none). `--gop disconnect`: the retry finds the screen in
+  104 ms and the desktop's display service serves it as usual. A normal start: `[gop] the
+  firmware had connected the screen (no retry)`, nothing else changes. Host tests:
+  `tests/host-w18-c`.
 
 Reading the NUC's next log: a retry that connected the display controller (`1 ok`) but
 still found no screen means the GOP driver found no display (the KVM switch on another
