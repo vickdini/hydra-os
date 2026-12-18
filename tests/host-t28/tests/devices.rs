@@ -158,6 +158,23 @@ fn a_bare_root_gets_the_device_tree() {
     second_run_writes_nothing();
 }
 
+// wave18 G18-A
+#[test]
+fn group_directories_of_an_earlier_boot_go() {
+    // The pool keeps directories; the kernel's table of groups starts empty at boot, so a
+    // group directory left by an earlier boot is no group (no interface files): it goes, with
+    // the groups below it, at the boot's first population (the host build's table is empty)
+    root();
+    fake::fs_mkdir_p(&path("/sys/fs/cgroup/user.slice/user-1000.slice/session-1.scope"));
+    fake::fs_mkdir_p(&path("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice"));
+    fake::fs_mkdir_p(&path("/sys/fs/cgroup/init.scope"));
+    populate();
+    assert!(exists("/sys/fs/cgroup"));
+    assert!(!exists("/sys/fs/cgroup/user.slice"));
+    assert!(!exists("/sys/fs/cgroup/init.scope"));
+    second_run_writes_nothing();
+}
+
 #[test]
 fn a_real_display_adapter_and_groups() {
     root();
@@ -290,6 +307,7 @@ fn optional_programs_get_their_files() {
     assert!(exists("/etc/xdg/autostart/hydra-wine-setup.desktop"));
     assert!(exists("/usr/share/plasma/look-and-feel/org.hydra.windows.desktop/contents/defaults"));
     assert!(exists("/etc/xdg/kdeglobals") && exists("/etc/xdg/dolphinrc"));
+    assert!(text("/etc/xdg/klaunchrc").contains("[TaskbarButtonSettings]\nTimeout=30\n")); // wave18 G18-A
     assert!(exists("/etc/xdg/plasma-workspace/env/hydra-windows-shortcuts.sh"));
     assert!(text("/etc/xdg/plasma-workspace/env/hydra-panel-opaque.sh").contains("panelOpacity"));
     let dolphin = text("/usr/local/share/applications/org.kde.dolphin.desktop");

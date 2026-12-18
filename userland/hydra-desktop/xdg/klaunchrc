@@ -1,0 +1,9 @@
+# Written by Hydra: launch feedback for every user (a user's own settings override them).
+# The taskbar's "starting" entry and the busy cursor last until the program's window appears,
+# up to 30 s (KDE's 5 s ended them before a slower start such as Firefox's showed its window:
+# the entry went away and came back; wave 18, group 18-A)
+[TaskbarButtonSettings]
+Timeout=30
+
+[BusyCursorSettings]
+Timeout=30
