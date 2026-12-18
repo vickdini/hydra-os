@@ -68,7 +68,7 @@ def serve():
 def phase(port, name, then=""):
     """The console command that runs one phase of session_check.sh as the desktop user."""
     return (f"linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:{port}/session_check.sh -o /tmp/sc.sh; "
-            f"bash /tmp/sc.sh {name} {USER} {PASSWORD} 2>&1{then}'")
+            f"SC_PW={PASSWORD} bash /tmp/sc.sh {name} {USER} 2>&1{then}'")
 
 
 def steps(port, case):

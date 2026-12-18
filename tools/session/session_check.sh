@@ -1,11 +1,13 @@
 #!/bin/bash
-# session_check.sh PHASE [USER [PASSWORD]]: the guest side of tools/test_session.py (wave 18,
+# session_check.sh PHASE [USER]: the guest side of tools/test_session.py (wave 18,
 # group 18-A), run from the Hydra console as the desktop user (`linux chroot /ubuntu`),
 # fetched over QEMU's user network. Each phase prints "CHECK <name> ok|FAIL <why>" lines and
 # ends with "PHASE-<phase>-DONE".
-# On a real machine over ssh (an administrator with sudo; PASSWORD only for sudo -S):
-#   ssh HOST 'bash -s -- check vick x' < tools/session/session_check.sh
-#   ssh HOST 'sudo -u vick bash -s -- restart vick x' < tools/session/session_check.sh
+# Steps that need root use sudo: passwordless sudo when the account has it (the NUC's lab
+# account, hydra-lab), otherwise the password in the environment variable SC_PW (the QEMU
+# test's throwaway account), never on a command line. On a real machine over ssh:
+#   ssh HOST 'bash -s -- check vick' < tools/session/session_check.sh
+#   ssh HOST 'sudo -u vick bash -s -- restart vick' < tools/session/session_check.sh
 #
 #   setup      (shell boot) remote desktop on + autologin on (the desktop starts at boot,
 #              locked: the NUC's setup), and group directories as an earlier boot leaves them
@@ -23,8 +25,13 @@
 #   shutdown   KDE's Shut Down (logoutAndShutdown)
 #   logout     KDE's Log Out (logout), as the logout dialog's button
 U=${2:-hydra}
-PW=${3:-hydra}
-root() { echo "$PW" | sudo -S -p '' "$@" 2>/dev/null; }
+root() {
+    if sudo -n true 2>/dev/null; then
+        sudo -n "$@" 2>/dev/null
+    else
+        printf '%s\n' "${SC_PW:-}" | sudo -S -p '' "$@" 2>/dev/null
+    fi
+}
 ok() { echo "CHECK $1 ok${2:+ ($2)}"; }
 bad() { echo "CHECK $1 FAIL $2"; }
 cg() { cat "/proc/$1/cgroup" 2>/dev/null | sed -n 's/^0:://p'; }
@@ -87,13 +94,15 @@ pkexec)
     G=/sys/fs/cgroup$(cg "$p")
     mapfile -t E < <(session_env)
     # (root puts the shell into plasmashell's group; the user's pkexec is born there)
-    root bash -c "echo \$\$ > '$G/cgroup.procs' && exec sudo -u '$U' env ${E[*]} pkexec --disable-internal-agent /bin/sh -c 'echo PKEXEC-RAN uid=\$(id -u)'" > /tmp/pk.out 2>&1 &
+    Q=$(printf '%q ' "${E[@]}")
+    root bash -c "echo \$\$ > $(printf %q "$G/cgroup.procs") && exec sudo -u $(printf %q "$U") env $Q pkexec --disable-internal-agent /bin/sh -c 'echo PKEXEC-RAN uid=\$(id -u)'" > /tmp/pk.out 2>&1 &
     sleep 3
     if pgrep -u 0 -x pkexec >/dev/null || pgrep -x pkexec >/dev/null; then ok pkexec-waits "for the password"; else bad pkexec-waits "$(cat /tmp/pk.out)"; fi
     ;;
 pkresult)
     for i in $(seq 20); do grep -q PKEXEC-RAN /tmp/pk.out 2>/dev/null && break; sleep 1; done
     grep -q "PKEXEC-RAN uid=0" /tmp/pk.out && ok pkexec-ran "$(cat /tmp/pk.out)" || bad pkexec-ran "$(cat /tmp/pk.out 2>/dev/null)"
+    rm -f /tmp/pk.out
     ;;
 restart | shutdown | logout)
     m=logoutAndReboot
@@ -105,4 +114,6 @@ restart | shutdown | logout)
         ok "$1-asked" || bad "$1-asked" "dbus-send failed"
     ;;
 esac
+# (the copy the QEMU test fetched goes; the pkexec phase's output stays for pkresult)
+[ "$0" = /tmp/sc.sh ] && rm -f /tmp/sc.sh
 echo "PHASE-$1""-DONE"

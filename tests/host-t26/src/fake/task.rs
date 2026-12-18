@@ -326,3 +326,8 @@ pub mod wait {
         block(deadline);
     }
 }
+
+/// *stub* wave18 G18-A: `task::yield_now` (cgroup's sweep wait): the host thread yields.
+pub fn yield_now() {
+    std::thread::yield_now();
+}

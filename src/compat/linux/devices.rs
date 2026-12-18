@@ -483,14 +483,18 @@ fn populate_tree(t: &mut Tree, s: &mut ZfsServer) -> Result<(), i64> {
     // wave18 G18-A: the group directories an earlier boot left go (once per tree and boot:
     // the kernel's table of groups starts empty, and a directory it does not know is no group)
     #[cfg(target_os = "uefi")]
-    if super::cgroup::sweep_due(cg) {
-        let swept = sweep_stale_groups(t, s, cg, "", 0, &super::cgroup::known);
+    if super::cgroup::sweep_begin(cg) {
+        // (review 1: marked swept only once done; a sweep that could not list a directory is
+        // tried again at the next population)
+        let mut complete = true;
+        let swept = sweep_stale_groups(t, s, cg, "", 0, &super::cgroup::known, &mut complete);
+        super::cgroup::sweep_end(cg, complete);
         if swept > 0 {
             crate::kprintln!("[cgroup] {} group directories of an earlier boot removed", swept);
         }
     }
     #[cfg(not(target_os = "uefi"))]
-    sweep_stale_groups(t, s, cg, "", 0, &|_| false);
+    sweep_stale_groups(t, s, cg, "", 0, &|_| false, &mut true);
     t.link(s, "/sys/class/drm/card0", &alloc::format!("../../devices/pci0000:00/{}/drm/card0", v.slot))?;
     t.link(s, "/sys/dev/char/226:0", &alloc::format!("../../devices/pci0000:00/{}/drm/card0", v.slot))?;
     t.node(s, "/dev/dri/card0", super::chardev::makedev(226, 0), video)?;
@@ -1952,14 +1956,18 @@ fn remove_all(t: &mut Tree, s: &mut ZfsServer, dir: u64, name: &str) -> Result<(
 /// pool (directories only; other entries are left alone, vfs-server makes none). A known group
 /// is kept and searched below (16 levels at most, as vfs-server's group paths). The number of
 /// group directories removed; one that cannot be removed is left for hydra-logind's sweep.
-fn sweep_stale_groups(t: &mut Tree, s: &mut ZfsServer, dir: u64, group: &str, depth: u32, known: &dyn Fn(&str) -> bool) -> usize {
+/// `complete` becomes false when a directory could not be listed.
+fn sweep_stale_groups(t: &mut Tree, s: &mut ZfsServer, dir: u64, group: &str, depth: u32, known: &dyn Fn(&str) -> bool, complete: &mut bool) -> usize {
     if depth > 16 {
         return 0;
     }
     let mut dirs = Vec::new();
     let mut cookie = 0;
     loop {
-        let Ok(entries) = s.readdir(dir, cookie, 64) else { break };
+        let Ok(entries) = s.readdir(dir, cookie, 64) else {
+            *complete = false;
+            break;
+        };
         let Some(last) = entries.last() else { break };
         cookie = last.next_cookie;
         for e in &entries {
@@ -1976,7 +1984,7 @@ fn sweep_stale_groups(t: &mut Tree, s: &mut ZfsServer, dir: u64, group: &str, de
     for (name, ino) in dirs {
         let g = alloc::format!("{}/{}", group, name);
         if known(&g) {
-            removed += sweep_stale_groups(t, s, ino, &g, depth + 1, known);
+            removed += sweep_stale_groups(t, s, ino, &g, depth + 1, known, complete);
         } else if remove_all(t, s, dir, &name).is_ok() {
             removed += 1;
         }

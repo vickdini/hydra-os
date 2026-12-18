@@ -262,3 +262,27 @@ fn proc_links() {
     assert!(pfs::proc_link("/etc").is_none());
     assert!(pfs::proc_link("/proc/version").is_none());
 }
+
+// wave18 G18-A review 1: a tree's stale-group sweep runs once per boot, marked done only when
+// it ends; a second caller waits while it runs, and a sweep that did not finish is redone
+#[test]
+fn cgroup_sweep_once_and_waited_for() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    const TOP: u64 = 0x18a0_0001;
+    assert!(lx::cgroup::sweep_begin(TOP));
+    lx::cgroup::sweep_end(TOP, false); // not finished: the next population sweeps again
+    assert!(lx::cgroup::sweep_begin(TOP));
+    let ended = Arc::new(AtomicBool::new(false));
+    let e2 = ended.clone();
+    let waiter = std::thread::spawn(move || {
+        let again = lx::cgroup::sweep_begin(TOP);
+        (again, e2.load(Ordering::SeqCst))
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    ended.store(true, Ordering::SeqCst);
+    lx::cgroup::sweep_end(TOP, true);
+    // (the waiter returned only after the sweep ended, and does not sweep again)
+    assert_eq!(waiter.join().unwrap(), (false, true));
+    assert!(!lx::cgroup::sweep_begin(TOP));
+}
