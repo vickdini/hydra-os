@@ -320,12 +320,14 @@ impl Xhci {
     }
 
     fn usbdev_list(&self, w: &mut [u8], off: u64, cap: u64) -> i64 {
-        let n = (cap.min(self.devices.len() as u64)) as usize;
+        // wave18 GB: a device still being set up (no handle yet) is not listed (review 1 M2)
+        let ready: Vec<&crate::Device> = self.devices.iter().filter(|d| d.handle != 0).collect();
+        let n = (cap.min(ready.len() as u64)) as usize;
         if span(off, n * USBDEV_RECORD, w.len()).is_none() {
             return EINVAL;
         }
         let off = off as usize;
-        for (i, d) in self.devices.iter().take(n).enumerate() {
+        for (i, d) in ready.iter().take(n).enumerate() {
             let r = &mut w[off + i * USBDEV_RECORD..off + (i + 1) * USBDEV_RECORD];
             r.fill(0);
             r[0..4].copy_from_slice(&d.handle.to_le_bytes());
@@ -342,7 +344,7 @@ impl Xhci {
             r[24..26].copy_from_slice(&d.bcd.to_le_bytes());
             r[28..32].copy_from_slice(&d.claims.first().map_or(0, |c| c.owner).to_le_bytes());
         }
-        self.devices.len() as i64
+        ready.len() as i64
     }
 
     fn usbdev_events(&self, w: &mut [u8], after: u32, off: u64, cap: u64) -> Message {

@@ -155,15 +155,21 @@ const SET_REPORT_MS: u64 = 150;
 /// wave18 GB: the longest wait for a request between looks at the controller (ticks of 10 ms).
 const IDLE_TICKS: u64 = 50;
 
-/// A time limit in milliseconds, measured with the 100 Hz uptime clock.
-struct Deadline(u64);
+/// wave18 GB: ticks spent serving requests nested in waits ([`Xhci::serve_nested`]), in all.
+static NESTED_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A time limit in milliseconds, measured with the 100 Hz uptime clock. wave18 GB: time spent
+/// on nested requests while it runs does not count (review 1 M1: a command or transfer of the
+/// waiting work timed out because a nested request took seconds).
+struct Deadline(u64, u64);
 
 impl Deadline {
     fn after_ms(ms: u64) -> Self {
-        Self(sys::uptime_ticks() + ms.div_ceil(10) + 1)
+        Self(sys::uptime_ticks() + ms.div_ceil(10) + 1, NESTED_TICKS.load(core::sync::atomic::Ordering::Relaxed))
     }
     fn expired(&self) -> bool {
-        sys::uptime_ticks() >= self.0
+        let nested = NESTED_TICKS.load(core::sync::atomic::Ordering::Relaxed).saturating_sub(self.1);
+        sys::uptime_ticks() >= self.0 + nested
     }
 }
 
@@ -375,6 +381,10 @@ struct Xhci {
     /// wave18 GB: finished commands not yet looked at (a nested request's commands finish
     /// while the work it is nested in waits for its own: each waits for its TRB).
     cmds_done: Vec<CmdDone>,
+    /// wave18 GB: the commands being waited for (a nested request's command inside another's
+    /// wait): completions of any other command are stale (review 1 L1: one that timed out
+    /// could match a later command at the same TRB once the command ring wrapped).
+    cmd_waits: Vec<u64>,
     /// wave18 GB: finished transfers on default (control) endpoints, of any slot.
     ep0_done: Vec<XferDone>,
     /// Finished bulk transfers (USB disks) not yet looked at.
@@ -803,7 +813,10 @@ impl Xhci {
     fn serve_nested(&mut self, id: u64, msg: Message) {
         self.nested = true;
         self.nested_served += 1;
+        let t0 = sys::uptime_ticks();
         self.serve(id, msg);
+        // (the waiting work's deadlines are moved on by as long: review 1 M1)
+        NESTED_TICKS.fetch_add(sys::uptime_ticks().saturating_sub(t0), core::sync::atomic::Ordering::Relaxed);
         self.nested = false;
     }
 
@@ -918,7 +931,21 @@ impl Xhci {
 
     /// Issues a command and waits for its completion; returns its completion code and slot.
     fn command_code(&mut self, param: u64, control: u32, ms: u64) -> Result<(u32, u32), &'static str> {
+        // wave18 GB: completions no wait is for are stale (review 1 L1)
+        let waits = core::mem::take(&mut self.cmd_waits);
+        self.cmds_done.retain(|c| waits.contains(&c.trb));
+        self.cmd_waits = waits;
         let trb = self.cmd.push(param, 0, control);
+        self.cmd_waits.push(trb);
+        let r = self.command_wait(trb, ms);
+        if let Some(i) = self.cmd_waits.iter().rposition(|&t| t == trb) {
+            self.cmd_waits.remove(i);
+        }
+        r
+    }
+
+    /// The wait of [`Xhci::command_code`] for the command at `trb`.
+    fn command_wait(&mut self, trb: u64, ms: u64) -> Result<(u32, u32), &'static str> {
         self.ring_doorbell(0, 0);
         let d = Deadline::after_ms(ms);
         loop {
@@ -2008,6 +2035,7 @@ fn main(args: &[&str]) {
         ev_cycle: true,
         devices: Vec::new(),
         cmds_done: Vec::new(),
+        cmd_waits: Vec::new(),
         ep0_done: Vec::new(),
         bulk_done: Vec::new(),
         port_changes: Vec::new(),
@@ -2027,7 +2055,7 @@ fn main(args: &[&str]) {
         udev: usbdev::UsbDevState::new(unsafe { core::arch::x86_64::_rdtsc() } | 1),
         // wave16 GM begin
         ready: false,
-        port_poll: Deadline(0),
+        port_poll: Deadline(0, 0),
         attach_fail: [0; 256],
         warm_next: [0; 256],
         logged_sc: [0; 256],
