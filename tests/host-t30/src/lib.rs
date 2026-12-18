@@ -410,6 +410,10 @@ pub mod net {
 }
 
 pub mod sync {
+    // w18-d: the kernel's lock whose waiters give up the kernel lock
+    #[path = "../../../../src/sync/ylock.rs"]
+    pub mod ylock;
+    pub use ylock::{YieldGuard, YieldLock};
     use crate::task::TaskId;
     use alloc::collections::VecDeque;
 
@@ -534,8 +538,8 @@ pub mod memory {
             pub fn new() -> Self {
                 Self { maps: Vec::new(), next: 0x7000_0000_0000, mmap_err: None, uffd: Vec::new() }
             }
-            pub fn shared() -> Arc<spin::Mutex<Mm>> {
-                Arc::new(spin::Mutex::new(Mm::new()))
+            pub fn shared() -> Arc<crate::sync::YieldLock<Mm>> {
+                Arc::new(crate::sync::YieldLock::new(Mm::new()))
             }
             #[allow(clippy::too_many_arguments)]
             pub fn mmap(&mut self, addr: u64, len: u64, prot: u32, shared: bool, fixed: bool, _x: bool, backing: Backing) -> Result<u64, i64> {
@@ -678,9 +682,9 @@ pub mod fs {
     }
     impl Vnode {
         /// *stub* `OpenFile::new` (the open reference is recorded).
-        pub fn new(ino: u64, flags: u32, path: String) -> Arc<spin::Mutex<Self>> {
+        pub fn new(ino: u64, flags: u32, path: String) -> Arc<crate::sync::YieldLock<Self>> {
             crate::fake::rec(|r| r.open_refs.push(ino));
-            Arc::new(spin::Mutex::new(Self { path, ino, flags, ..Self::default() }))
+            Arc::new(crate::sync::YieldLock::new(Self { path, ino, flags, ..Self::default() }))
         }
     }
     /// *stub* `fs/fd.rs`: the open file type.
@@ -710,7 +714,7 @@ pub mod fs {
         Device(Arc<dyn crate::compat::linux::chardev::CharDevice>),
         PipeRead(Arc<spin::Mutex<Pipe>>),
         PipeWrite(Arc<spin::Mutex<Pipe>>),
-        Vnode(Arc<spin::Mutex<Vnode>>),
+        Vnode(Arc<crate::sync::YieldLock<Vnode>>),
         File { path: String, readable: bool, writable: bool },
     }
     impl FileDescriptor {
@@ -766,7 +770,7 @@ pub mod fs {
         pub cwd_mnt: usize,
         pub cwd_path: String,
     }
-    pub type SharedFdTable = Arc<spin::Mutex<FdTable>>;
+    pub type SharedFdTable = Arc<crate::sync::YieldLock<FdTable>>;
 
     impl FdTable {
         pub fn new() -> Self {
@@ -1357,7 +1361,7 @@ pub mod compat {
             pub fn cache_truncated(ino: u64, size: u64) {
                 crate::fake::rec(|r| r.fs_truncated.push((ino, size)));
             }
-            pub fn sys_munmap(_mm: &spin::Mutex<crate::memory::vm::Mm>, addr: u64, len: u64) -> i64 {
+            pub fn sys_munmap(_mm: &crate::sync::YieldLock<crate::memory::vm::Mm>, addr: u64, len: u64) -> i64 {
                 crate::fake::rec(|r| r.munmaps.push((addr, len)));
                 0
             }

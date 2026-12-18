@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 /// Gives the current task an address space (the bounce buffers are mapped in it).
 fn with_mm() {
-    let mm = Arc::new(spin::Mutex::new(hydra_hosttests_t26::memory::vm::Mm::default()));
+    let mm = Arc::new(hydra_hosttests_t26::sync::YieldLock::new(hydra_hosttests_t26::memory::vm::Mm::default()));
     task::current(|t| t.mm = Some(mm));
 }
 

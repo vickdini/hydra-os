@@ -34,9 +34,9 @@ pub struct OpenFile {
 }
 
 impl OpenFile {
-    pub fn new(ino: u64, flags: u32, path: String) -> Arc<Mutex<Self>> {
+    pub fn new(ino: u64, flags: u32, path: String) -> Arc<crate::sync::YieldLock<Self>> {
         ZfsClient::open_ref(ino);
-        Arc::new(Mutex::new(Self { ino, offset: 0, flags, path, mnt: 0, foreign: None, no_truncate: false, nonotify: false, fan_dir: 0, is_dir: false }))
+        Arc::new(crate::sync::YieldLock::new(Self { ino, offset: 0, flags, path, mnt: 0, foreign: None, no_truncate: false, nonotify: false, fan_dir: 0, is_dir: false }))
     }
 
     pub fn fan(&self, _mask: u64) {
@@ -70,7 +70,7 @@ pub enum FileDescriptor {
     PipeWrite(Arc<Mutex<PipeBuffer>>),
     Epoll(Arc<Mutex<lx::epoll::EpollInstance>>),
     MemFd { memfd: Arc<Mutex<lx::memfd::MemFd>>, flags: u32 },
-    Vnode(Arc<Mutex<OpenFile>>),
+    Vnode(Arc<crate::sync::YieldLock<OpenFile>>),
     Device(Arc<dyn lx::chardev::CharDevice>),
     File { path: String, cursor: crate::fs::FileCursor, readable: bool, writable: bool, append: bool, shown: Option<String>, node: u64 },
 }
@@ -82,7 +82,7 @@ impl FileDescriptor {
     }
 }
 
-pub type SharedFdTable = Arc<Mutex<FdTable>>;
+pub type SharedFdTable = Arc<crate::sync::YieldLock<FdTable>>;
 
 /// *mirror* A process's descriptor table.
 pub struct FdTable {

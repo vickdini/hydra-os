@@ -106,7 +106,7 @@ pub fn install(d: FileDescriptor) -> i64 {
 }
 
 /// The open file description behind `fd`.
-pub fn vnode(fd: i64) -> std::sync::Arc<spin::Mutex<crate::fs::fd::OpenFile>> {
+pub fn vnode(fd: i64) -> std::sync::Arc<crate::sync::YieldLock<crate::fs::fd::OpenFile>> {
     match desc(fd) {
         Some(FileDescriptor::Vnode(f)) => f,
         _ => panic!("fd {} is not a pool file", fd),

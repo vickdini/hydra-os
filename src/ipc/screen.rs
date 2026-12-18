@@ -92,7 +92,7 @@ static SWITCHES: AtomicU64 = AtomicU64::new(0);
 /// The transitions and the service's mapping, serialized.
 struct Inner {
     /// The service's address space and the framebuffer part of its mapping `[start, end)`.
-    mapping: Option<(Arc<Mutex<Mm>>, u64, u64)>,
+    mapping: Option<(Arc<crate::sync::YieldLock<Mm>>, u64, u64)>,
 }
 
 static INNER: Mutex<Inner> = Mutex::new(Inner { mapping: None });

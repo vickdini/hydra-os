@@ -144,7 +144,7 @@ pub struct Task {
     pub egid: u32,
     pub suid: u32,
     pub sgid: u32,
-    pub mm: Option<Arc<spin::Mutex<crate::memory::vm::Mm>>>,
+    pub mm: Option<Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>>,
     pub seccomp: crate::compat::linux::seccomp::State,
     pub id: TaskId,
     pub tgid: u64,
@@ -215,7 +215,7 @@ thread_local! {
     /// Timer ticks reported by `pit::ticks()`.
     pub static TICKS: Cell<u64> = const { Cell::new(1_000) };
     /// The current task's address space.
-    pub static TASK_MM: RefCell<Option<Arc<spin::Mutex<crate::memory::vm::Mm>>>> = const { RefCell::new(None) };
+    pub static TASK_MM: RefCell<Option<Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>>> = const { RefCell::new(None) };
     pub static EXE: RefCell<Option<String>> = const { RefCell::new(None) };
     pub static FS_BASE: Cell<u64> = const { Cell::new(0) };
     pub static PERS_CALL: Cell<Option<[u64; 8]>> = const { Cell::new(None) };
@@ -1083,7 +1083,7 @@ pub mod linux_stubs {
     /// *stub* The page cache: reads go to the file server, other calls are recorded.
     pub mod mm {
         use super::*;
-        pub fn current_mm() -> Option<Arc<spin::Mutex<crate::memory::vm::Mm>>> {
+        pub fn current_mm() -> Option<Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>> {
             crate::fake::TASK_MM.with_borrow(|m| m.clone())
         }
         pub fn cached_read(ino: u64, offset: u64, buf: &mut [u8]) -> Result<usize, i64> {

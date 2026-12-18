@@ -14,7 +14,7 @@
 //! ## Key Types & Interfaces
 //! - `FileDescriptor`: Tagged union representing every openable kernel I/O object.
 //! - [`OpenFile`]: Shared file description (`ino`, `offset`, `flags`, `path`) across `dup`/`fork`.
-//! - [`FdTable`] & [`SharedFdTable`]: Per-process descriptor table and thread-shared `Arc<Mutex<FdTable>>`.
+//! - [`FdTable`] & [`SharedFdTable`]: Per-process descriptor table and thread-shared `Arc<crate::sync::YieldLock<FdTable>>`.
 //! - [`MAX_FDS`]: Per-process file descriptor limit (`1024`, matching Linux `RLIMIT_NOFILE`).
 //!
 //! ## Hardware & Dependency Context
@@ -52,7 +52,7 @@ pub const O_PATH: u32 = 0o10000000;
 /// Shared open file description for a ZFS inode (`struct file` in Linux VFS).
 ///
 /// # Concurrency & Thread Safety
-/// Wrapped in `Arc<Mutex<OpenFile>>` inside [`FileDescriptor::Vnode`]. Duplicated descriptors
+/// Wrapped in `Arc<crate::sync::YieldLock<OpenFile>>` inside [`FileDescriptor::Vnode`]. Duplicated descriptors
 /// (`dup`, `dup2`, `fork`) share the same [`OpenFile`] instance so that offset updates and
 /// status flag changes (`O_APPEND`, `O_NONBLOCK`) are immediately visible across all aliases.
 ///
@@ -95,10 +95,10 @@ impl OpenFile {
     ///
     /// # Returns
     ///
-    /// A reference-counted `Arc<Mutex<OpenFile>>` initialized at byte offset `0`.
-    pub fn new(ino: u64, flags: u32, path: String) -> Arc<Mutex<Self>> {
+    /// A reference-counted `Arc<crate::sync::YieldLock<OpenFile>>` initialized at byte offset `0`.
+    pub fn new(ino: u64, flags: u32, path: String) -> Arc<crate::sync::YieldLock<Self>> {
         ZfsClient::open_ref(ino);
-        Arc::new(Mutex::new(Self { ino, offset: 0, flags, path, mnt: 0, foreign: None, no_truncate: false, nonotify: false, fan_dir: 0, is_dir: false }))
+        Arc::new(crate::sync::YieldLock::new(Self { ino, offset: 0, flags, path, mnt: 0, foreign: None, no_truncate: false, nonotify: false, fan_dir: 0, is_dir: false }))
     }
 
     /// Reports a file event (`FAN_ACCESS`, `FAN_MODIFY`, `FAN_CLOSE_*`) to fanotify.
@@ -135,13 +135,92 @@ impl Drop for OpenFile {
     fn drop(&mut self) {
         // Its flock and open file description locks go with it
         crate::compat::linux::locks::release_file(self as *const OpenFile as usize);
-        self.fan(if self.writable() { crate::compat::linux::fanotify::FAN_CLOSE_WRITE } else { crate::compat::linux::fanotify::FAN_CLOSE_NOWRITE });
-        if self.writable() {
+        let mask = if self.writable() { crate::compat::linux::fanotify::FAN_CLOSE_WRITE } else { crate::compat::linux::fanotify::FAN_CLOSE_NOWRITE };
+        // (the same test as `fan`)
+        let fan = (crate::lx::notifyfwd::want_fan() && !self.nonotify && self.flags & O_PATH == 0)
+            .then(|| (self.fan_dir, core::mem::take(&mut self.path), self.is_dir));
+        let job = Released { ino: self.ino, writable: self.writable(), mask, fan };
+        // w18-d: the file server is told after the locks are released (see `Released`)
+        if defer_release() {
+            RELEASED.lock().push(job);
+            RELEASED_ANY.store(true, core::sync::atomic::Ordering::Release);
+        } else {
+            job.run();
+        }
+    }
+}
+
+// w18-d begin: the last close tells the file server after the caller's locks are released
+//
+// The last reference of an open file description often goes while the descriptor table
+// that held it is locked (close, dup2, close_range, close-on-exec), or a client's table
+// that a service changes. Its release is a file-server request (and a close event for
+// fanotify), which waits for the disk: the table stayed locked meanwhile, and every thread
+// of the process (and services installing descriptors into it) waited too. As Linux defers
+// `fput`'s work to the return to user mode (`task_work`), the release is queued and done at
+// the end of the system call (or by the next one that ends), with no lock held.
+
+/// What a dropped open file description still has to tell the file server.
+struct Released {
+    ino: u64,
+    writable: bool,
+    /// `FAN_CLOSE_WRITE` or `FAN_CLOSE_NOWRITE`.
+    mask: u64,
+    /// For fanotify (when it wanted the event): `(directory, path, is a directory)`.
+    fan: Option<(u64, String, bool)>,
+}
+
+impl Released {
+    fn run(self) {
+        if let Some((dir, path, is_dir)) = &self.fan {
+            crate::lx::notifyfwd::file_event(self.ino, *dir, path, self.mask, *is_dir);
+        }
+        if self.writable {
             ZfsClient::notify_close_write(self.ino);
         }
         ZfsClient::release(self.ino);
     }
 }
+
+/// Releases waiting for [`run_released`].
+static RELEASED: Mutex<Vec<Released>> = Mutex::new(Vec::new());
+/// Whether [`RELEASED`] may hold any (a lock-free check at every system call's end).
+static RELEASED_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Releases deferred so far (diagnostics).
+pub static RELEASES_DEFERRED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Whether a dropped description's release waits for [`run_released`]: in the kernel proper,
+/// once tasks run (the boot's own closes, and the host tests, release at once).
+#[cfg(target_os = "uefi")]
+fn defer_release() -> bool {
+    let on = crate::task::is_active() && crate::console::is_hardware_mode();
+    if on {
+        RELEASES_DEFERRED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    on
+}
+
+#[cfg(not(target_os = "uefi"))]
+fn defer_release() -> bool {
+    false
+}
+
+/// Whether releases wait to be done.
+pub fn releases_pending() -> bool {
+    RELEASED_ANY.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Does the deferred releases. Call with no lock held, from a task that may call the file
+/// server (not the file server or a disk driver itself, nor a task serving a driver call).
+pub fn run_released() {
+    while RELEASED_ANY.swap(false, core::sync::atomic::Ordering::AcqRel) {
+        let jobs = core::mem::take(&mut *RELEASED.lock());
+        for j in jobs {
+            j.run();
+        }
+    }
+}
+// w18-d end
 
 /// Polymorphic kernel handle representing an open file descriptor slot in an [`FdTable`].
 ///
@@ -170,7 +249,7 @@ pub enum FileDescriptor {
         flags: u32,
     },
     /// Open ZFS inode managed through the Linux VFS layer (`openat`).
-    Vnode(Arc<Mutex<OpenFile>>),
+    Vnode(Arc<crate::sync::YieldLock<OpenFile>>),
     /// Character device driven by a kernel driver (DRM, evdev) or a netlink socket.
     Device(Arc<dyn crate::compat::linux::chardev::CharDevice>),
     /// Path-addressed file handle used for synthetic pseudo-files (`/dev`, `/proc`) and native opens.
@@ -728,13 +807,13 @@ impl FileDescriptor {
     }
 }
 
-/// Thread-shared file descriptor table (`Arc<Mutex<FdTable>>`) used by threads created with `CLONE_FILES`.
-pub type SharedFdTable = Arc<Mutex<FdTable>>;
+/// Thread-shared file descriptor table (`Arc<crate::sync::YieldLock<FdTable>>`) used by threads created with `CLONE_FILES`.
+pub type SharedFdTable = Arc<crate::sync::YieldLock<FdTable>>;
 
 /// Per-process File Descriptor Table and filesystem context (working directory, `umask`, and `chroot`).
 ///
 /// # Concurrency & Thread Safety
-/// Wrapped in [`SharedFdTable`] (`Arc<Mutex<FdTable>>`) on each task so threads sharing
+/// Wrapped in [`SharedFdTable`] (`Arc<crate::sync::YieldLock<FdTable>>`) on each task so threads sharing
 /// `CLONE_FILES` observe descriptor allocations and closures atomically.
 ///
 /// # Lifetime & Cleanup
@@ -1332,13 +1411,13 @@ impl FdTable {
         }
     }
 
-    /// Wraps this [`FdTable`] in an `Arc<Mutex<FdTable>>` ([`SharedFdTable`]) for thread sharing.
+    /// Wraps this [`FdTable`] in an `Arc<crate::sync::YieldLock<FdTable>>` ([`SharedFdTable`]) for thread sharing.
     ///
     /// # Returns
     ///
     /// A reference-counted [`SharedFdTable`].
     pub fn into_shared(self) -> SharedFdTable {
-        Arc::new(Mutex::new(self))
+        Arc::new(crate::sync::YieldLock::new(self))
     }
 
     /// Closes all descriptors marked with `FD_CLOEXEC` during an `execve(2)` transition.

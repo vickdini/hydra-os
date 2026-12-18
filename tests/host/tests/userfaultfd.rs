@@ -84,13 +84,13 @@ fn open(features: u64) -> Arc<dyn CharDevice> {
 
 /// Exclusive frame pool, an address space with `pages` anonymous pages at A,
 /// installed as the current task's; leak check afterwards.
-fn with_space(pages: u64, f: impl FnOnce(&Arc<Mutex<Mm>>)) {
+fn with_space(pages: u64, f: impl FnOnce(&Arc<hydra_hosttests::sync::YieldLock<Mm>>)) {
     let _g = common::serial();
     common::global_frames();
     fake::reset();
     let before = FRAME_ALLOCATOR.lock().allocated_memory();
     {
-        let mm = Arc::new(Mutex::new(Mm::new().unwrap()));
+        let mm = Arc::new(hydra_hosttests::sync::YieldLock::new(Mm::new().unwrap()));
         mm.lock().mmap(A, pages * P, RW, false, true, false, Backing::Anon).unwrap();
         fake::TASK_MM.with_borrow_mut(|m| *m = Some(mm.clone()));
         f(&mm);
@@ -109,7 +109,7 @@ fn fault(id: u64, page: u64, write: bool) -> bool {
     matches!(catch_unwind(AssertUnwindSafe(|| wait_fault(id, page, write, false))), Err(_))
 }
 
-fn uffd_id(mm: &Arc<Mutex<Mm>>, addr: u64) -> u64 {
+fn uffd_id(mm: &Arc<hydra_hosttests::sync::YieldLock<Mm>>, addr: u64) -> u64 {
     mm.lock().find_vma(addr).unwrap().uffd
 }
 

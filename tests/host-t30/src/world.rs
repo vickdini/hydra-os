@@ -72,7 +72,7 @@ pub struct Task {
     pub seccomp: Seccomp,
     pub personality: TaskPersonality,
     pub service: Option<u32>,
-    pub mm: Option<Arc<spin::Mutex<Mm>>>,
+    pub mm: Option<Arc<crate::sync::YieldLock<Mm>>>,
     pub fds: SharedFdTable,
 }
 
@@ -98,7 +98,7 @@ impl Task {
             personality: TaskPersonality::Linux,
             service: None,
             mm: None,
-            fds: Arc::new(spin::Mutex::new(crate::fs::FdTable::new())),
+            fds: Arc::new(crate::sync::YieldLock::new(crate::fs::FdTable::new())),
         }
     }
 

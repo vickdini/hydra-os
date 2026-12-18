@@ -894,7 +894,7 @@ pub mod fs {
         /// Descriptors open (a count is enough here).
         pub open: usize,
     }
-    pub type SharedFdTable = Arc<spin::Mutex<FdTable>>;
+    pub type SharedFdTable = Arc<crate::sync::YieldLock<FdTable>>;
     impl FdTable {
         pub const fn empty() -> Self {
             Self { root_ino: 0, cwd_ino: 0, open: 0 }
@@ -908,7 +908,7 @@ pub mod fs {
             }
         }
         pub fn into_shared(self) -> SharedFdTable {
-            Arc::new(spin::Mutex::new(self))
+            Arc::new(crate::sync::YieldLock::new(self))
         }
         pub fn fork_copy(&self) -> Self {
             Self { root_ino: self.root_ino, cwd_ino: self.cwd_ino, open: self.open }

@@ -388,7 +388,7 @@ pub struct Task {
     pub fds: crate::fs::SharedFdTable,
     /// Private address space (Linux processes loaded through the VM subsystem). Threads of
     /// one process share it. `None` for kernel tasks and legacy tasks in the kernel space.
-    pub mm: Option<alloc::sync::Arc<spin::Mutex<crate::memory::vm::Mm>>>,
+    pub mm: Option<alloc::sync::Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>>,
     /// Path of the executable image (`/proc/self/exe`), for Linux processes.
     pub exe: Option<alloc::sync::Arc<str>>,
     /// Arguments of the running program, each `NUL`-terminated (`/proc/<pid>/cmdline`).

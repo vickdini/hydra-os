@@ -26,7 +26,6 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use spin::Mutex;
 
 use super::vfs::{base_dir, creds, join_path, may_access, proc_root, resolve, user_cstr};
 use crate::arch::idt::FpuState;
@@ -568,7 +567,7 @@ fn commit(frame: &mut SyscallFrame, fpu: *mut FpuState, r: Ready) -> i64 {
     // futex_exec_release), while it is still mapped
     super::futex::exit_robust_list_current();
     let (_, pid) = super::proc::current_ids();
-    let new_mm = Arc::new(Mutex::new(image.mm));
+    let new_mm = Arc::new(crate::sync::YieldLock::new(image.mm));
     let cr3 = new_mm.lock().cr3();
     let exe: Arc<str> = Arc::from(abs_path.as_str());
     let cmdline = crate::task::Task::join_cmdline(argv.iter().map(|a| a.as_slice()));

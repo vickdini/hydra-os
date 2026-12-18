@@ -781,7 +781,7 @@ fn process_vm(pid: u64, liov: u64, lcnt: u64, riov: u64, rcnt: u64, flags: u64, 
 }
 
 /// Reads (`data` = None) or writes `n` bytes at `addr` of address space `mm`, within one page.
-pub(super) fn remote_copy(mm: &Arc<Mutex<crate::memory::vm::Mm>>, addr: u64, data: Option<&[u8]>, n: u64) -> Option<Vec<u8>> {
+pub(super) fn remote_copy(mm: &Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>, addr: u64, data: Option<&[u8]>, n: u64) -> Option<Vec<u8>> {
     if addr >= 0x0000_8000_0000_0000 || addr.checked_add(n)? > 0x0000_8000_0000_0000 {
         return None;
     }
@@ -879,7 +879,7 @@ fn kcmp(pid1: u64, pid2: u64, kind: u64, idx1: u64, idx2: u64) -> i64 {
             }
         }
         KCMP_VM => {
-            let p = |m: &Option<Arc<Mutex<crate::memory::vm::Mm>>>| m.as_ref().map_or(0, |m| Arc::as_ptr(m) as *const u8 as usize);
+            let p = |m: &Option<Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>>| m.as_ref().map_or(0, |m| Arc::as_ptr(m) as *const u8 as usize);
             order(p(&ma), p(&mb))
         }
         // Root and working directory live in the descriptor table here

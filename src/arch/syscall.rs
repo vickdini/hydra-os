@@ -529,6 +529,14 @@ pub fn syscall_dispatch(frame: &mut SyscallFrame, fpu: *mut crate::arch::idt::Fp
     let nr = frame.rax;
     let arg0 = frame.rdi; // wave10 G8-1: (ptrace's request: see `changes_identity_of`)
     dispatch(frame, fpu);
+    // w18-d: files whose last reference went during the call (or another's) are released
+    // now, with no lock held
+    if crate::fs::fd::releases_pending() {
+        release_closed_files();
+    }
+    if crate::compat::linux::mm::zaps_pending() {
+        crate::compat::linux::mm::run_pending_zaps();
+    }
     if crate::compat::linux::changes_identity_of(nr, arg0) {
         crate::compat::linux::ident_changed();
     }
@@ -560,12 +568,34 @@ fn take_pending_interrupt() {
     x86_64::instructions::interrupts::disable();
 }
 
+/// w18-d: does the deferred releases of open files (`crate::fs::fd::run_released`) at a
+/// system call's end, where no lock is held; not in a service (the file server or a disk
+/// driver could be calling itself) nor in a task taking part in a driver call.
+fn release_closed_files() {
+    if crate::task::current_service().is_some() {
+        return;
+    }
+    if crate::task::scheduler::handoff_active() {
+        let me = crate::task::CURRENT_TID.load(core::sync::atomic::Ordering::Relaxed);
+        if x86_64::instructions::interrupts::without_interrupts(|| crate::task::SCHEDULER.lock().in_handoff(me)) {
+            return;
+        }
+    }
+    crate::fs::fd::run_released();
+}
+
 /// Releases what exited processes held: no locks are held at syscall entry, except while
 /// a driver serves a call (its caller may hold the file system's lock, which releasing
 /// file mappings takes). Not in driver processes either: releasing files calls the file
 /// server, which may be the caller itself (ordinary processes do it soon enough). Under the
 /// kernel lock, at the start of a call.
 pub(crate) fn reap_retired() {
+    if crate::fs::fd::releases_pending() {
+        release_closed_files(); // w18-d
+    }
+    if crate::compat::linux::mm::zaps_pending() {
+        crate::compat::linux::mm::run_pending_zaps(); // w18-d
+    }
     if !crate::task::scheduler::handoff_active() && crate::task::current_service().is_none() {
         crate::task::close_retired();
         // Process accounting records of processes that ended

@@ -286,7 +286,7 @@ pub struct Scheduler {
     /// socket or a file talks to a driver process, which needs the scheduler).
     pending_close: Vec<crate::fs::FdTable>,
     // wave16 GI: i386 scratch areas of exited threads, unmapped without the scheduler lock
-    pending_scratch: Vec<(alloc::sync::Arc<spin::Mutex<crate::memory::vm::Mm>>, u64)>,
+    pending_scratch: Vec<(alloc::sync::Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>, u64)>,
 }
 
 /// Nesting limit of driver calls (kernel -> file server -> disk driver needs 2).
@@ -595,7 +595,7 @@ impl Scheduler {
 
     // wave16 GI begin
     /// Takes the i386 scratch areas of exited threads, for [`crate::task::close_retired`].
-    pub fn take_pending_scratch(&mut self) -> Vec<(alloc::sync::Arc<spin::Mutex<crate::memory::vm::Mm>>, u64)> {
+    pub fn take_pending_scratch(&mut self) -> Vec<(alloc::sync::Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>, u64)> {
         core::mem::take(&mut self.pending_scratch)
     }
     // wave16 GI end
@@ -715,6 +715,11 @@ impl Scheduler {
             self.resume_caller(h.caller);
             call_ended();
         }
+    }
+
+    /// w18-d: whether task `caller` waits in a driver call still in progress.
+    pub fn waits_in_handoff(&self, caller: u64) -> bool {
+        self.handoffs.iter().flatten().any(|h| h.caller == caller)
     }
 
     /// Whether task `id` serves or waits in a driver call's hand-off (its calls are then
@@ -1331,7 +1336,7 @@ impl Scheduler {
         let id = TaskId(self.next_id);
         self.next_id += 1;
 
-        let mm = alloc::sync::Arc::new(Mutex::new(image.mm));
+        let mm = alloc::sync::Arc::new(crate::sync::YieldLock::new(image.mm));
         let mut regs = TaskRegisters::empty();
         regs.rip = image.entry;
         regs.rsp = image.rsp;
@@ -1470,7 +1475,7 @@ impl Scheduler {
             parent.mm.clone()
         } else {
             match parent.mm.as_ref() {
-                Some(mm) => Some(alloc::sync::Arc::new(Mutex::new(mm.lock().fork()?))),
+                Some(mm) => Some(alloc::sync::Arc::new(crate::sync::YieldLock::new(mm.lock().fork()?))),
                 None => parent.mm.clone(),
             }
         };
@@ -1732,6 +1737,15 @@ impl Scheduler {
         // Any entry, not only the top one (calls to different servers are on the stack at
         // once with several CPUs); one whose server waits in a nested call above it ends
         // only after that call (its server is busy on its behalf)
+        // w18-d: a call that has lasted 30 s (a disk request takes at most about a second)
+        // dumps the tasks once, while the waits that keep it going are still there
+        if let Some(h) = self.handoffs.iter().flatten().find(|h| !h.quiet && h.deadline > 3000 && current_ticks + 9000 >= h.deadline && current_ticks + 8990 < h.deadline) {
+            static SLOW_DUMPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            if SLOW_DUMPED.swap(h.deadline, core::sync::atomic::Ordering::Relaxed) != h.deadline {
+                crate::console::serial_write(&alloc::format!("[handoff] slow call: server {} caller {}, the tasks:\n", h.server, h.caller));
+                self.dump_tasks();
+            }
+        }
         loop {
             let expired = (0..self.handoffs.len()).rev().find(|&i| {
                 let Some(h) = self.handoffs[i] else { return false };

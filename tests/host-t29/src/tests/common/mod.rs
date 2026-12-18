@@ -141,7 +141,7 @@ pub fn setup() -> std::sync::MutexGuard<'static, ()> {
 /// touched (never pass an address inside user space: the host would dereference it).
 pub fn with_current_mm(f: impl FnOnce()) {
     global_frames();
-    let mm = std::sync::Arc::new(spin::Mutex::new(crate::memory::vm::Mm::new().unwrap()));
+    let mm = std::sync::Arc::new(crate::sync::YieldLock::new(crate::memory::vm::Mm::new().unwrap()));
     crate::memory::vm::set_current_mm(Some(&mm));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     crate::memory::vm::set_current_mm(None);

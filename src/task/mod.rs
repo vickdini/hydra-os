@@ -669,7 +669,7 @@ pub fn get_task_snapshots() -> Vec<TaskSnapshot> {
 }
 
 /// Fallback file descriptor table used before the multitasking scheduler is initialized.
-static FALLBACK_FDS: spin::Mutex<crate::fs::FdTable> = spin::Mutex::new(crate::fs::FdTable::empty());
+static FALLBACK_FDS: crate::sync::YieldLock<crate::fs::FdTable> = crate::sync::YieldLock::new(crate::fs::FdTable::empty());
 
 /// Executes a closure with mutable access to the active task's file descriptor table.
 /// Falls back to a global default table if multitasking is not yet initialized.

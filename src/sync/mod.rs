@@ -36,9 +36,12 @@ pub mod mutex;
 pub mod semaphore;
 /// FIFO task wait-queue for suspending and waking blocked threads.
 pub mod wait_queue;
+/// w18-d: spin lock whose waiters give up the kernel lock (`Mm`, `FdTable`, `OpenFile`).
+pub mod ylock;
 
 pub use channel::Channel;
 pub use condvar::CondVar;
 pub use mutex::{Mutex, MutexGuard};
 pub use semaphore::Semaphore;
 pub use wait_queue::WaitQueue;
+pub use ylock::{YieldGuard, YieldLock};

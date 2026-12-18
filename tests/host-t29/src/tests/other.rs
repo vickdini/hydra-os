@@ -19,7 +19,7 @@ fn memory_calls_go_to_the_address_space() {
     global_frames();
     spawn(6000, 0);
     run(6000);
-    let mm = Arc::new(spin::Mutex::new(Mm::new().unwrap()));
+    let mm = Arc::new(crate::sync::YieldLock::new(Mm::new().unwrap()));
     fake::task(6000, |t| t.mm = Some(mm.clone()));
     let before = lx::LINUX_STATS.lock().memory_calls;
     let a = sc(9, [0, 3 * PAGE_SIZE, 3, 0x22, -1i64 as u64, 0]);

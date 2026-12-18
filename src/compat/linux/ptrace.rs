@@ -724,7 +724,7 @@ pub fn has_tracee(me: u64, sel: i64) -> bool {
 // Tracee memory
 // ----------------------------------------------------------------------
 
-fn tracee_mm(tgid: u64) -> Result<alloc::sync::Arc<Mutex<crate::memory::vm::Mm>>, i64> {
+fn tracee_mm(tgid: u64) -> Result<alloc::sync::Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>, i64> {
     crate::task::SCHEDULER.lock().with_process(tgid, |t| t.mm.clone()).flatten().ok_or(ESRCH)
 }
 
@@ -844,7 +844,7 @@ pub fn seccomp_stop(frame: &mut SyscallFrame, data: u16) -> Option<Result<(), i6
 /// trace the process (so a set-user-ID program's memory stays out of reach).
 pub struct ProcMem {
     pid: u64,
-    mm: Mutex<alloc::sync::Arc<Mutex<crate::memory::vm::Mm>>>,
+    mm: Mutex<alloc::sync::Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>>,
     pos: Mutex<u64>,
     read: bool,
     write: bool,

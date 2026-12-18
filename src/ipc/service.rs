@@ -1212,6 +1212,9 @@ fn call_once_with(endpoint: u32, request: Message, timeout_ticks: u64, mode: Cal
     call_once_opts(endpoint, request, timeout_ticks, mode, grant, true)
 }
 
+/// w18-d: hand-off callers resumed before their call ended (blocked again), diagnostics.
+pub static STRAY_WAKES: AtomicU64 = AtomicU64::new(0);
+
 /// [`call_once_with`]; `interruptible` as in [`call_with_opts`] (wave17 GB).
 fn call_once_opts(endpoint: u32, request: Message, timeout_ticks: u64, mode: CallMode, grant: Option<&GrantSpec>, interruptible: bool) -> Result<Message, i64> {
     #[allow(unused_mut)]
@@ -1298,6 +1301,29 @@ fn call_once_opts(endpoint: u32, request: Message, timeout_ticks: u64, mode: Cal
                 crate::kprintln!("[service] call to {:#x}: no handoff slot", endpoint);
             } else {
                 crate::task::yield_now();
+                // w18-d: resumed while the call is still on the scheduler's stack (a stray
+                // wakeup: a wait queue the task was left on by an earlier wait): blocked
+                // again until the call ends. Going on left the call on the stack until its
+                // deadline, holding every other task back for two minutes (seen in the
+                // suite once files were released at the end of system calls)
+                while x86_64::instructions::interrupts::without_interrupts(|| {
+                    let mut s = crate::task::SCHEDULER.lock();
+                    let waits = s.waits_in_handoff(me) && crate::arch::pit::ticks() < deadline;
+                    if waits {
+                        if STRAY_WAKES.fetch_add(1, Ordering::Relaxed) < 8 {
+                            crate::console::serial_write(&alloc::format!(
+                                "[handoff] stray wakeup of caller {} (call to {:#x}, system call {:#x})\n",
+                                me,
+                                endpoint,
+                                crate::task::CURRENT_SYSCALL.load(Ordering::Relaxed)
+                            ));
+                        }
+                        s.block_current();
+                    }
+                    waits
+                }) {
+                    crate::task::yield_now();
+                }
             }
         }
         // wave6 G20: back from the direct switch with the answer (the usual case): no wait

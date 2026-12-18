@@ -933,7 +933,7 @@ pub mod extra {
         if DENY.with_borrow(|d| d.contains(&pid)) { Err(-1) } else { Ok(()) }
     }
     /// Another process's memory is host memory here.
-    pub fn remote_copy(_mm: &Arc<Mutex<Mm>>, addr: u64, _data: Option<&[u8]>, n: u64) -> Option<Vec<u8>> {
+    pub fn remote_copy(_mm: &Arc<crate::sync::YieldLock<Mm>>, addr: u64, _data: Option<&[u8]>, n: u64) -> Option<Vec<u8>> {
         if addr < crate::memory::vm::BAD_BELOW {
             return None;
         }
@@ -984,14 +984,14 @@ pub mod mm {
         UNMAPS.with_borrow_mut(|m| m.clear());
         MMAP_FAILS.set(0);
     }
-    pub fn current_mm() -> Option<Arc<Mutex<Mm>>> {
+    pub fn current_mm() -> Option<Arc<crate::sync::YieldLock<Mm>>> {
         crate::task::with_current_task_mut(|t| t.mm.clone()).flatten()
     }
     pub fn cache_pages() -> (usize, usize) {
         (10, 4)
     }
     /// Anonymous memory: a zeroed host allocation.
-    pub fn sys_mmap(_mm: &Mutex<Mm>, _addr: u64, len: u64, _prot: u64, _flags: u64, _fd: i64, _offset: u64) -> i64 {
+    pub fn sys_mmap(_mm: &crate::sync::YieldLock<Mm>, _addr: u64, len: u64, _prot: u64, _flags: u64, _fd: i64, _offset: u64) -> i64 {
         if MMAP_FAILS.get() != 0 {
             return MMAP_FAILS.get();
         }
@@ -999,7 +999,7 @@ pub mod mm {
         MAPS.with_borrow_mut(|m| m.push((a, len)));
         a as i64
     }
-    pub fn sys_munmap(_mm: &Mutex<Mm>, addr: u64, len: u64) -> i64 {
+    pub fn sys_munmap(_mm: &crate::sync::YieldLock<Mm>, addr: u64, len: u64) -> i64 {
         UNMAPS.with_borrow_mut(|m| m.push((addr, len)));
         0
     }

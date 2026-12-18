@@ -579,9 +579,9 @@ fn kill_detach_exits_and_tracer_exit() {
 }
 
 /// Gives process `pid` an address space with `n` pages at `base` filled with `fill`.
-fn give_mm(pid: u64, base: u64, n: u64) -> Arc<spin::Mutex<Mm>> {
+fn give_mm(pid: u64, base: u64, n: u64) -> Arc<crate::sync::YieldLock<Mm>> {
     global_frames();
-    let mm = Arc::new(spin::Mutex::new(Mm::new().unwrap()));
+    let mm = Arc::new(crate::sync::YieldLock::new(Mm::new().unwrap()));
     assert_eq!(linux::mm::sys_mmap(&mm, base, n * 4096, 3, 0x32, -1, 0) as u64, base);
     fake::task(pid, |t| t.mm = Some(mm.clone()));
     mm

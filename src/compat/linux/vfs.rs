@@ -520,8 +520,8 @@ pub(crate) fn base_dir(dirfd: i64, path: &[u8]) -> Result<(u64, String), i64> {
 /// * `fd` - File descriptor index.
 ///
 /// # Returns
-/// `Some(Arc<Mutex<OpenFile>>)` if descriptor is a VFS node, `None` otherwise.
-fn fd_vnode(fd: i32) -> Option<Arc<Mutex<OpenFile>>> {
+/// `Some(Arc<crate::sync::YieldLock<OpenFile>>)` if descriptor is a VFS node, `None` otherwise.
+fn fd_vnode(fd: i32) -> Option<Arc<crate::sync::YieldLock<OpenFile>>> {
     if fd < 0 {
         return None;
     }

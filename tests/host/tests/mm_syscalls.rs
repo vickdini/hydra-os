@@ -36,13 +36,13 @@ fn used() -> u64 {
 }
 
 /// Fresh address space and fakes; checks for leaked frames afterwards.
-fn with_mm(f: impl FnOnce(&Mutex<Mm>)) {
+fn with_mm(f: impl FnOnce(&hydra_hosttests::sync::YieldLock<Mm>)) {
     let _g = common::serial();
     common::global_frames();
     fake::reset();
     let before = used();
     {
-        let mm = Mutex::new(Mm::new().unwrap());
+        let mm = hydra_hosttests::sync::YieldLock::new(Mm::new().unwrap());
         f(&mm);
         fake::FDS.with_borrow_mut(|f| f.open.clear()); // drop descriptors before the pool check
     }
@@ -51,7 +51,7 @@ fn with_mm(f: impl FnOnce(&Mutex<Mm>)) {
     assert_eq!(used(), before, "frames leaked");
 }
 
-fn peek(mm: &Mutex<Mm>, addr: u64, len: usize) -> Vec<u8> {
+fn peek(mm: &hydra_hosttests::sync::YieldLock<Mm>, addr: u64, len: usize) -> Vec<u8> {
     let mut m = mm.lock();
     m.prefault(addr, len as u64, false).unwrap();
     (0..len as u64).map(|i| unsafe { *(m.translate(addr + i).unwrap().as_u64() as *const u8) }).collect()
@@ -164,7 +164,7 @@ fn mapping_a_zfs_file() {
 }
 
 /// Writes `data` at `addr` as a program would: a write fault, then the store.
-fn poke(mm: &Mutex<Mm>, addr: u64, data: &[u8]) {
+fn poke(mm: &hydra_hosttests::sync::YieldLock<Mm>, addr: u64, data: &[u8]) {
     let mut m = mm.lock();
     m.prefault(addr, data.len() as u64, true).unwrap();
     for (i, b) in data.iter().enumerate() {
@@ -375,7 +375,7 @@ fn inode_source_for_exec() {
 fn current_mm_comes_from_the_task() {
     with_mm(|_| {
         assert!(current_mm().is_none());
-        let mm = Arc::new(Mutex::new(Mm::new().unwrap()));
+        let mm = Arc::new(hydra_hosttests::sync::YieldLock::new(Mm::new().unwrap()));
         fake::TASK_MM.with_borrow_mut(|m| *m = Some(mm.clone()));
         assert!(Arc::ptr_eq(&current_mm().unwrap(), &mm));
         fake::TASK_MM.with_borrow_mut(|m| *m = None);
@@ -460,7 +460,7 @@ fn madvise_range_checks_follow_linux() {
 fn madvise_cannot_touch_kernel_memory() {
     let _g = common::serial();
     common::global_frames();
-    let mm = Mutex::new(Mm::new().unwrap());
+    let mm = hydra_hosttests::sync::YieldLock::new(Mm::new().unwrap());
     // Build a stand-in for the shared kernel half: PML4[256] -> PDPT -> PD -> PT -> one page,
     // mapped at 0xffff_8000_0000_0000 like the kernel's own mappings (no USER bit).
     let (pdpt, pd, pt, page) = {
@@ -511,7 +511,7 @@ fn map_32bit_uses_the_first_2_gib_when_the_kernel_leaves_slot_1() {
     let _l = common::LowLayout::kernel_at(&[(2 << 30, 5 << 30)]);
     let before = used();
     {
-        let mm = Mutex::new(Mm::new().unwrap());
+        let mm = hydra_hosttests::sync::YieldLock::new(Mm::new().unwrap());
         let a = sys_mmap(&mm, 0, P, RW, ANON_PRIVATE | MAP_32BIT, -1, 0) as u64;
         assert_eq!(a, (2 << 30) - P, "the top of the [64 KiB, 2 GiB) window");
         mm.lock().write_bytes(a, b"x").unwrap();

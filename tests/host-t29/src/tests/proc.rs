@@ -934,7 +934,7 @@ fn unhandled_faults_kill_with_a_report() {
     sys_rt_sigprocmask(0, ptr(&m), 0, 8);
     set(SIGSEGV, action(0x40_1000, 0, 0));
     global_frames();
-    let mm = std::sync::Arc::new(spin::Mutex::new(crate::memory::vm::Mm::new().unwrap()));
+    let mm = std::sync::Arc::new(crate::sync::YieldLock::new(crate::memory::vm::Mm::new().unwrap()));
     fake::task(3346, |t| t.mm = Some(mm.clone()));
     let mut ctx = ExceptionContext { cs: 0x2b, rsp: 0x1000, rip: 0x2000, vector: 14, ..Default::default() };
     with_current_mm(|| panics_with("task::exit_group", || force_fault_signal(&mut ctx, &mut fpu, SIGSEGV)));

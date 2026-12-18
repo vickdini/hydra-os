@@ -1039,3 +1039,10 @@ pub mod video {
 /// wave6 G21: hydra-rt's kept-state format (plain `core`).
 #[path = "../../../userland/drivers/hydra-rt/src/kept.rs"]
 pub mod kept;
+
+// w18-d: the kernel's lock whose waiters give up the kernel lock (Mm, FdTable, OpenFile)
+pub mod sync {
+    #[path = "../../../../src/sync/ylock.rs"]
+    pub mod ylock;
+    pub use ylock::{YieldGuard, YieldLock};
+}

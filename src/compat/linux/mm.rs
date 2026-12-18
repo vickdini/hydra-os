@@ -78,7 +78,8 @@ fn budget_pages() -> usize {
 /// mapping goes (Wine passes data between mappings of one section this way).
 pub struct InodeObject {
     ino: u64,
-    pages: Mutex<BTreeMap<u64, PhysFrame<Size4KiB>>>,
+    // (w18-d: waiters give up the kernel lock: `get_page` holds it across allocations)
+    pages: crate::sync::YieldLock<BTreeMap<u64, PhysFrame<Size4KiB>>>,
     /// Counts writes and truncations of the file: a page read from the pool while one
     /// happened may hold the old data, and is read again.
     wgen: AtomicU64,
@@ -134,6 +135,10 @@ impl MappedObject for InodeObject {
     /// truncation unmaps the cut pages there too, and `text_busy` finds the program.
     fn inode(&self) -> Option<u64> {
         Some(self.ino)
+    }
+
+    fn page_cached(&self, pgoff: u64) -> bool {
+        self.pages.lock().contains_key(&pgoff)
     }
 
     fn get_page(&self, pgoff: u64) -> Option<PhysFrame<Size4KiB>> {
@@ -257,7 +262,7 @@ pub fn inode_object(ino: u64) -> Arc<InodeObject> {
     }
     let obj = Arc::new(InodeObject {
         ino,
-        pages: Mutex::new(BTreeMap::new()),
+        pages: crate::sync::YieldLock::new(BTreeMap::new()),
         wgen: AtomicU64::new(0),
         maps: AtomicUsize::new(0),
         retained: core::sync::atomic::AtomicBool::new(false),
@@ -434,9 +439,57 @@ pub fn cache_truncated(ino: u64, size: u64) {
     // wave10 GV1: mappings of the cut pages go (the next touch faults); only pages the cache
     // held can be mapped, so nothing to do when none was cut or nothing maps the file
     if any_cut && obj.maps.load(Ordering::Acquire) > 0 {
-        unmap_past(ino, size);
+        // w18-d: after the call, with no lock held (see `PENDING_ZAPS`)
+        if defer_zap() {
+            PENDING_ZAPS.lock().push((ino, size));
+            ZAPS_ANY.store(true, Ordering::Release);
+        } else {
+            unmap_past(ino, size);
+        }
     }
 }
+
+// w18-d begin: a truncation's unmapping waits for the end of the system call
+//
+// A truncation made through the file server runs `cache_truncated` while its caller still
+// holds the server's window, and `unmap_past` locks every address space. A page fault that
+// held its address space while it waited for that window (for the file's page) made a cycle
+// (docs/handoff-exclusion.md, section 2, cycle 2). Faults now read without the lock, but other
+// holders of an address space may still call the file server (the last unmapping of a
+// written file writes it back). The unmapping is done when the system call ends, before the
+// truncating process returns to user mode, with no lock held (any task's system call end
+// does it).
+
+/// Truncations `(inode, new size)` whose mappings are still to be cut.
+static PENDING_ZAPS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Whether [`PENDING_ZAPS`] may hold any.
+static ZAPS_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "uefi")]
+fn defer_zap() -> bool {
+    crate::task::is_active()
+}
+
+#[cfg(not(target_os = "uefi"))]
+fn defer_zap() -> bool {
+    false
+}
+
+/// Whether truncations wait for [`run_pending_zaps`].
+pub fn zaps_pending() -> bool {
+    ZAPS_ANY.load(Ordering::Acquire)
+}
+
+/// Cuts the mappings of the truncations made meanwhile. Call with no lock held.
+pub fn run_pending_zaps() {
+    while ZAPS_ANY.swap(false, Ordering::AcqRel) {
+        let zaps = core::mem::take(&mut *PENDING_ZAPS.lock());
+        for (ino, size) in zaps {
+            unmap_past(ino, size);
+        }
+    }
+}
+// w18-d end
 
 // wave10 GV1 begin
 /// A truncation of file `ino` to `size` (the page cache's or an in-memory tmpfs file's):
@@ -445,7 +498,7 @@ pub fn cache_truncated(ino: u64, size: u64) {
 pub fn unmap_past(ino: u64, size: u64) {
     let first = size.div_ceil(PAGE_SIZE);
     // (the address spaces are taken under the scheduler's lock and changed after it)
-    let mut spaces: Vec<Arc<Mutex<Mm>>> = Vec::new();
+    let mut spaces: Vec<Arc<crate::sync::YieldLock<Mm>>> = Vec::new();
     crate::task::SCHEDULER.lock().for_each_task_mut(|t| {
         if let Some(m) = &t.mm {
             if !spaces.iter().any(|s| Arc::ptr_eq(s, m)) {
@@ -460,7 +513,7 @@ pub fn unmap_past(ino: u64, size: u64) {
 /// Whether file `ino` runs as some process's program (`ETXTBSY` for opening it for writing
 /// or truncating it, as on Linux; vfs-server asks: `LX_TMEM_TEXT_BUSY`).
 pub fn text_busy(ino: u64) -> bool {
-    let mut spaces: Vec<(Arc<Mutex<Mm>>, alloc::sync::Arc<str>)> = Vec::new();
+    let mut spaces: Vec<(Arc<crate::sync::YieldLock<Mm>>, alloc::sync::Arc<str>)> = Vec::new();
     crate::task::SCHEDULER.lock().for_each_task_mut(|t| {
         if let (Some(m), Some(e)) = (&t.mm, &t.exe) {
             if !spaces.iter().any(|s| Arc::ptr_eq(&s.0, m)) {
@@ -482,6 +535,15 @@ pub fn cache_pages() -> (usize, usize) {
         r.iter().filter(|o| Arc::strong_count(o) == 1).map(|o| o.pages.try_lock().map_or(0, |p| p.len())).sum()
     });
     (total, reclaimable.min(total))
+}
+
+/// w18-d: low-memory releases under way ([`cache_shrink`]): their callers may hold any
+/// lock an allocation is made under, so file-system calls hold everyone back meanwhile.
+static SHRINKING: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a low-memory release is under way.
+pub fn shrinking() -> bool {
+    SHRINKING.load(Ordering::Acquire) > 0
 }
 
 /// Memory is short: lets go of the least recently used files only the cache keeps until
@@ -516,7 +578,11 @@ pub fn cache_shrink(want: usize) {
         });
         victims
     };
-    drop(victims);
+    if !victims.is_empty() {
+        SHRINKING.fetch_add(1, Ordering::AcqRel);
+        drop(victims);
+        SHRINKING.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Lets go of every cached file nothing maps (Linux's `drop_caches`); what shared mappings
@@ -544,6 +610,10 @@ impl MapHandle {
 impl MappedObject for MapHandle {
     fn get_page(&self, pgoff: u64) -> Option<PhysFrame<Size4KiB>> {
         self.0.get_page(pgoff)
+    }
+
+    fn page_cached(&self, pgoff: u64) -> bool {
+        self.0.page_cached(pgoff) // w18-d
     }
 
     fn inode(&self) -> Option<u64> {
@@ -623,8 +693,8 @@ fn file_object(ino: u64) -> Arc<dyn MappedObject> {
 ///
 /// # Returns
 ///
-/// `Some(Arc<Mutex<Mm>>)` if the current task has an active memory manager, or `None`.
-pub fn current_mm() -> Option<Arc<Mutex<Mm>>> {
+/// `Some(Arc<crate::sync::YieldLock<Mm>>)` if the current task has an active memory manager, or `None`.
+pub fn current_mm() -> Option<Arc<crate::sync::YieldLock<Mm>>> {
     crate::task::with_current_task_mut(|t| t.mm.clone()).flatten()
 }
 
@@ -705,7 +775,7 @@ fn fd_object(fd: usize, pgoff: u64, args: &[u64; 6]) -> Result<(Arc<dyn MappedOb
 /// # Returns
 ///
 /// Starting virtual address of the mapped range on success, or a negative Linux errno on error.
-pub fn sys_mmap(mm: &Mutex<Mm>, addr: u64, len: u64, prot: u64, flags: u64, fd: i64, offset: u64) -> i64 {
+pub fn sys_mmap(mm: &crate::sync::YieldLock<Mm>, addr: u64, len: u64, prot: u64, flags: u64, fd: i64, offset: u64) -> i64 {
     let fd = fd as i32;
     if len == 0 || offset & (PAGE_SIZE - 1) != 0 {
         return -EINVAL;
@@ -809,7 +879,7 @@ pub fn sys_mmap(mm: &Mutex<Mm>, addr: u64, len: u64, prot: u64, flags: u64, fd: 
 /// # Returns
 ///
 /// `0` on success, or a negative Linux errno on error.
-pub fn sys_munmap(mm: &Mutex<Mm>, addr: u64, len: u64) -> i64 {
+pub fn sys_munmap(mm: &crate::sync::YieldLock<Mm>, addr: u64, len: u64) -> i64 {
     if addr & (PAGE_SIZE - 1) != 0 || len == 0 || !crate::memory::vm::is_user_range(addr, len) {
         return -EINVAL;
     }
@@ -837,7 +907,7 @@ pub fn sys_munmap(mm: &Mutex<Mm>, addr: u64, len: u64) -> i64 {
 /// # Returns
 ///
 /// `0` on success, or a negative Linux errno on error.
-pub fn sys_mprotect(mm: &Mutex<Mm>, addr: u64, len: u64, prot: u64) -> i64 {
+pub fn sys_mprotect(mm: &crate::sync::YieldLock<Mm>, addr: u64, len: u64, prot: u64) -> i64 {
     let mut m = mm.lock();
     // wave16 GI: a 32-bit program's range must stay in its window
     if m.outside32(addr, len) {
@@ -859,7 +929,7 @@ pub fn sys_mprotect(mm: &Mutex<Mm>, addr: u64, len: u64, prot: u64) -> i64 {
 /// # Returns
 ///
 /// Updated process break address.
-pub fn sys_brk(mm: &Mutex<Mm>, new_brk: u64) -> i64 {
+pub fn sys_brk(mm: &crate::sync::YieldLock<Mm>, new_brk: u64) -> i64 {
     mm.lock().set_brk(new_brk) as i64
 }
 
@@ -877,7 +947,7 @@ pub fn sys_brk(mm: &Mutex<Mm>, new_brk: u64) -> i64 {
 /// # Returns
 ///
 /// Starting virtual address of the remapped region, or a negative Linux errno on error.
-pub fn sys_mremap(mm: &Mutex<Mm>, old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> i64 {
+pub fn sys_mremap(mm: &crate::sync::YieldLock<Mm>, old: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> i64 {
     if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED) != 0 {
         return -EINVAL;
     }
@@ -915,7 +985,7 @@ pub fn sys_mremap(mm: &Mutex<Mm>, old: u64, old_len: u64, new_len: u64, flags: u
 /// # Returns
 ///
 /// `0` on success, or a negative Linux errno on error.
-pub fn sys_madvise(mm: &Mutex<Mm>, addr: u64, len: u64, advice: u64) -> i64 {
+pub fn sys_madvise(mm: &crate::sync::YieldLock<Mm>, addr: u64, len: u64, advice: u64) -> i64 {
     // As Linux: the length rounds up to pages; a range that wraps is EINVAL, an empty one
     // does nothing, and one with unmapped parts (kernel addresses have no mappings at all)
     // is ENOMEM after the advice applies to the mapped parts.
@@ -949,7 +1019,7 @@ pub fn sys_madvise(mm: &Mutex<Mm>, addr: u64, len: u64, advice: u64) -> i64 {
 ///
 /// `0`, `-EINVAL` for an unaligned address or bad flags, `-ENOMEM` if part of the range
 /// is unmapped (after syncing the mapped parts), as Linux.
-pub fn sys_msync(mm: &Mutex<Mm>, addr: u64, len: u64, flags: u64) -> i64 {
+pub fn sys_msync(mm: &crate::sync::YieldLock<Mm>, addr: u64, len: u64, flags: u64) -> i64 {
     const MS_ASYNC: u64 = 1;
     const MS_INVALIDATE: u64 = 2;
     const MS_SYNC: u64 = 4;
@@ -1005,7 +1075,7 @@ pub fn sys_msync(mm: &Mutex<Mm>, addr: u64, len: u64, flags: u64) -> i64 {
 /// # Returns
 ///
 /// `0` on success, or a negative Linux errno on error.
-pub fn sys_mincore(mm: &Mutex<Mm>, addr: u64, len: u64, vec: u64) -> i64 {
+pub fn sys_mincore(mm: &crate::sync::YieldLock<Mm>, addr: u64, len: u64, vec: u64) -> i64 {
     if addr & (PAGE_SIZE - 1) != 0 {
         return -EINVAL;
     }

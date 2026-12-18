@@ -648,3 +648,10 @@ pub mod task {
     pub fn leave_retired() {}
     pub use crate::fake::{is_task_alive, with_current_fds_mut, with_current_task_mut, Task, TaskId, SCHEDULER};
 }
+
+// w18-d: the kernel's lock whose waiters give up the kernel lock (Mm, FdTable, OpenFile)
+pub mod sync {
+    #[path = "../../../../src/sync/ylock.rs"]
+    pub mod ylock;
+    pub use ylock::{YieldGuard, YieldLock};
+}

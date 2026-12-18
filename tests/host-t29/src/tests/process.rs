@@ -359,7 +359,7 @@ fn prctl_options() {
     assert_eq!(call(157, [0x4155_5856, 0, 0, 0, 0, 0]), 0, "no address space: empty");
     assert!(current_auxv().is_empty());
     global_frames();
-    let mm = std::sync::Arc::new(spin::Mutex::new(crate::memory::vm::Mm::new().unwrap()));
+    let mm = std::sync::Arc::new(crate::sync::YieldLock::new(crate::memory::vm::Mm::new().unwrap()));
     mm.lock().auxv = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
     fake::task(980, |t| t.mm = Some(mm.clone()));
     let mut buf = [0u8; 4];
