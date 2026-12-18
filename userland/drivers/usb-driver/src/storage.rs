@@ -268,6 +268,11 @@ impl Xhci {
         // Some sticks answer SCSI commands only a moment after being configured (Linux
         // waits a second before its first one)
         self.nap(100); // wave17 GB: input goes on meanwhile
+        // wave18 GB: the test word `slowsetup` (a stick that takes long to answer)
+        if self.ready && self.test_setup_ms > 0 {
+            println!("[usb-driver] {}: test: the set-up waits {} ms (slowsetup)", self.loc(di), self.test_setup_ms);
+            self.nap(self.test_setup_ms);
+        }
         self.identify(di)?;
         self.probe_medium(di, 3000);
         let s = self.msd(di);

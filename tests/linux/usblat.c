@@ -8,7 +8,8 @@
  * root; default device name "abs": the first device with an absolute X axis). With read or write,
  * a child process reads or writes DEVICE (1 MiB at a time, from OFFSET_MiB on, the same 256 MiB
  * over and over) while the gaps are measured; "all" measures idle, read and write one after
- * the other (SECONDS each), after DELAY seconds. Input reaches the event devices only while
+ * the other (SECONDS each), after DELAY seconds (one mode: also after DELAY; idle takes a DEVICE
+ * and OFFSET it does not use, e.g. "idle none 0 20"). Input reaches the event devices only while
  * the desktop owns the screen: run it in the background from the console, then switch back.
  * Prints: "USBLAT MODE reports N gaps_ms p50 X p90 X p99 X max X over100 N over1000 N" and, with a
  * load, "USBLOAD MODE N MiB in S s: X MiB/s".
@@ -110,8 +111,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     fflush(stdout);
-    if (strcmp(mode, "all"))
+    if (strcmp(mode, "all")) {
+        if (argc > 6) sleep(atoi(argv[6])); /* wave18 GB: the DELAY for one mode too */
         return measure(fd, secs, mode, argc, argv);
+    }
     if (argc > 6) sleep(atoi(argv[6]));
     int rc = 0;
     const char *modes[] = {"idle", "read", "write"};

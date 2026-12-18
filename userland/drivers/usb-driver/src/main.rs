@@ -430,6 +430,9 @@ struct Xhci {
     /// Input requests answered during waits (for the log).
     pumped: u64,
     // wave17 GB end
+    /// wave18 GB: test word `slowsetup=MS` (QEMU's `opt/hydra/usb-test`): a USB disk set up
+    /// after start-up waits this long before its first SCSI command, as a stick slow to answer.
+    test_setup_ms: u64,
 }
 
 // wave15 GU begin
@@ -1878,6 +1881,7 @@ fn main(args: &[&str]) {
         leds_pending: None,
         pumped: 0,
         // wave17 GB end
+        test_setup_ms: arg(args, "slowsetup").unwrap_or(0),
     };
     println!(
         "[usb-driver] xHCI {}.{:02x} at {:#x}: {} ports, {} slots, {}-byte contexts, {}",
