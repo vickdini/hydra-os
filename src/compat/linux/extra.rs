@@ -1116,6 +1116,11 @@ fn apply_priority(tid: u64, a: &SchedAttr) {
             t.priority = p;
         }
     });
+    // w18-d: which Linux threads run ahead of the others (diagnostics, the first few)
+    static SHOWN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if p == TaskPriority::High && SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 16 {
+        crate::kprintln!("[sched] thread {}: high priority (policy {}, nice {})", tid, a.policy, a.nice);
+    }
 }
 
 /// Sets thread `tid`'s scheduler priority from its recorded attributes again (after a

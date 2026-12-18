@@ -456,6 +456,12 @@ fn grace_waits(prio: TaskPriority, posix: bool) -> bool {
 /// w18-d: whether file-system and disk calls let Linux tasks and urgent services run
 /// ([`Scheduler::io_exempt`]); off: the exclusion as before (a switch for tests).
 pub static IO_EXEMPT_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// w18-d: [`IO_EXEMPT_ON`] lets every Linux task run (on) or only the urgent ones
+/// ([`is_urgent`]: input, display, real-time Linux threads; off).
+pub static IO_EXEMPT_ALL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// w18-d: [`IO_EXEMPT_ON`] lets Hydra's services run too (the Linux services the
+/// compositor's calls go through: sockets, epoll, the display device).
+pub static IO_EXEMPT_SERVICES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 /// Whether a driver call is in progress (mirrors [`Scheduler::handoffs`] for lock-free
 /// checks): its caller may hold kernel locks.
@@ -784,7 +790,12 @@ impl Scheduler {
     fn io_exempt(&self, idx: usize) -> bool {
         let t = &self.tasks[idx];
         IO_EXEMPT_ON.load(core::sync::atomic::Ordering::Relaxed)
-            && (t.personality.is_posix() || t.priority == TaskPriority::Realtime)
+            && (if IO_EXEMPT_ALL.load(core::sync::atomic::Ordering::Relaxed) {
+                t.personality.is_posix() || t.priority == TaskPriority::Realtime
+            } else {
+                is_urgent(t.priority, t.personality.is_posix())
+                    || (IO_EXEMPT_SERVICES.load(core::sync::atomic::Ordering::Relaxed) && t.service.is_some() && !t.personality.is_posix())
+            })
             && self.handoffs.iter().flatten().all(|h| h.io)
             && !crate::compat::linux::mm::shrinking()
             && !crate::ipc::service::nonio_window_held_by_other(t.id.0)

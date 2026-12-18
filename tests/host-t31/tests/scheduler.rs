@@ -1051,6 +1051,23 @@ fn file_system_and_disk_calls_hold_back_no_urgent_service() {
 }
 
 #[test]
+fn file_system_calls_let_the_hydra_services_run() {
+    let _w = booted();
+    let svc = spawn("lx-ipc", TaskPriority::High);
+    with(svc, |t| t.service = Some(0x31));
+    let fs = spawn("zfs-server", TaskPriority::Normal);
+    with(fs, |t| t.service = Some(0x20));
+    assert!(begin_call(fs, fake::ticks() + 100));
+    assert_eq!(yield_on(0), fs);
+    block(fs);
+    // a Hydra service (the Linux services the compositor's calls go through) runs
+    assert_eq!(yield_on(0), svc);
+    block(svc);
+    task::unblock_task(TaskId(fs));
+    SCHEDULER.lock().end_handoff(fs);
+}
+
+#[test]
 fn other_driver_calls_still_hold_back_the_urgent_services() {
     let _w = booted();
     let input = spawn("input", TaskPriority::Realtime);

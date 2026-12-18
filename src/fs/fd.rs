@@ -218,6 +218,25 @@ pub fn run_released() {
         for j in jobs {
             j.run();
         }
+        let later = core::mem::take(&mut *LATER.lock());
+        for f in later {
+            f();
+        }
+    }
+}
+
+/// Other work of a last close that calls a driver (a block device's cache flush, 18-B),
+/// done like the releases.
+static LATER: Mutex<Vec<alloc::boxed::Box<dyn FnOnce() + Send>>> = Mutex::new(Vec::new());
+
+/// Runs `f`, the driver call of a last close, after the caller's locks are released (at the
+/// end of the system call, as the file releases), or at once where those run at once.
+pub fn after_close(f: alloc::boxed::Box<dyn FnOnce() + Send>) {
+    if defer_release() {
+        LATER.lock().push(f);
+        RELEASED_ANY.store(true, core::sync::atomic::Ordering::Release);
+    } else {
+        f();
     }
 }
 // w18-d end

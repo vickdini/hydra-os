@@ -283,6 +283,19 @@ pub fn slow_show() {
     let mut v = core::mem::take(&mut *SLOWS.lock());
     v.sort_unstable_by_key(|s| s.t0);
     crate::println!("[wait] {} slow calls", v.len());
+    // w18-d: how often the locks and hand-offs of the lock rework were contended
+    #[cfg(target_os = "uefi")]
+    {
+        use core::sync::atomic::Ordering::Relaxed;
+        crate::println!(
+            "[wait] yield locks: {} contended, {} waited outside the kernel lock; {} file pages read without the Mm lock; {} file releases deferred; {} stray hand-off wakeups",
+            crate::sync::ylock::CONTENDED.load(Relaxed),
+            crate::sync::ylock::WAITED.load(Relaxed),
+            crate::memory::vm::UNLOCKED_READS.load(Relaxed),
+            crate::fs::fd::RELEASES_DEFERRED.load(Relaxed),
+            crate::ipc::service::STRAY_WAKES.load(Relaxed)
+        );
+    }
     for s in v {
         let ms = s.t0 / 1_000_000;
         let len = s.exe.iter().position(|&b| b == 0).unwrap_or(24);
