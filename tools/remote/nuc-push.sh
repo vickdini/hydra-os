@@ -12,7 +12,8 @@
 # Make it the default afterwards with: nuc-run.sh HOST sudo hydra-trial promote
 #
 #   -l LOGHOST:PORT  the trial kernel sends its boot log there (run logcollect.py there)
-#   -t TEST          hydra-trial's --test (hang=S, panic=S, noup): a deliberate failure
+#   -t TEST          hydra-trial's --test (hang=S, panic=S, noup): a deliberate failure;
+#                    w18-c: gop=disconnect|noretry|none: the screen search's test words
 #   -n               install only, no restart
 # KEY / KNOWN_HOSTS as for nuc-run.sh.
 set -u
@@ -26,7 +27,7 @@ while getopts "p:k:K:l:w:t:n" o; do
     esac
 done
 shift $((OPTIND - 1))
-[ $# = 2 ] || { sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# = 2 ] || { sed -n '3,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 HOST=$1; K=$2
 [ -r "$K" ] || { echo "nuc-push: no file $K" >&2; exit 2; }
 run() { "$HERE/nuc-run.sh" "${RUNOPTS[@]}" "$HOST" "$@"; }
@@ -69,8 +70,8 @@ while :; do
     sleep 10
 done
 echo "nuc-push: $HOST is back"
-if [ -n "$TEST" ]; then
-    # A deliberate failure: wait until the good kernel runs again
+if [ -n "$TEST" ] && [ "${TEST#gop=}" = "$TEST" ]; then
+    # A deliberate failure (w18-c: not the gop= words: that trial should come up): wait until the good kernel runs again
     echo "nuc-push: test $TEST: waiting for the fallback to the good kernel"
     while :; do
         IMG=$(run "cat /run/hydra/boot-image" 2>/dev/null)
