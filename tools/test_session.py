@@ -1,30 +1,34 @@
-"""Login sessions, polkit and KDE's Restart/Log Out, end to end, under QEMU (wave 18, 18-A).
+"""Login sessions, polkit and KDE's Restart/Shut Down/Log Out, end to end, under QEMU (wave 18, 18-A).
 
 Usage: python tools/test_session.py [--disk scratch/session.qcow2] [--pool POOL] [--smp 2]
-                                    [--shared-host] [cases...]
+                                    [--fresh] [--shared-host] [cases...]
 Also under Linux with KVM (in WSL's QEMU root: --pool /root/pool/hydrapool.qcow2 --disk
 /root/pool/NAME.qcow2; HYDRA_ISO for another boot ISO), as tools/test_power.py.
 
 The NUC's setup: remote desktop and SDDM autologin on (`hydra-rdp on`, `hydra-rdp autologin
-on`: the desktop starts at boot and locks at once), and the control-group directories an
-earlier boot left in the pool. A first boot (the Hydra shell) sets that up and commits it;
-each case then boots into the desktop and checks, from the Hydra console, with
-tools/session/session_check.sh (served to the guest over QEMU's user network):
+on`: the desktop starts at boot and locks at once), and control-group directories an earlier
+boot left in the pool. A setup boot (the Hydra shell) makes that and commits it; each case then
+boots into the desktop and checks, from the Hydra console, with tools/session/session_check.sh
+(served to the guest over QEMU's user network). Checked in every case: the desktop's processes
+are in session-N.scope (startplasma, KWin, ksmserver; plasmashell in the session or in its app
+scope under user@UID.service, not 0::/), the scope's cgroup.procs lists them, logind's session
+file names the scope, the polkit KDE agent runs, and the taskbar's launch feedback lasts 30 s
+(klaunchrc; KDE's 5 s ended it before a slow program's window appeared: the entry went and came
+back). Then:
 
-  autolock   the desktop's processes are in session-N.scope (startplasma, KWin, ksmserver;
-             plasmashell in the session or in its app scope under user@UID.service, not 0::/),
-             the scope's cgroup.procs lists them, the polkit KDE agent runs, the taskbar's
-             launch feedback lasts 30 s (klaunchrc; KDE's 5 s ended it before a slow
-             program's window appeared, and the entry went and came back); the screen is
-             unlocked, `pkexec` started from plasmashell's group as the user (a program from
-             the menu, as gparted) waits for the password, the test types it into the agent's
-             dialog and pkexec runs its command as root; then KDE's Restart (plasma-shutdown's
-             logoutAndReboot) restarts the machine (QEMU exits on its own, -no-reboot)
-  logout     the same checks, then KDE's Log Out: logind ends the session and SDDM's greeter
+  autolock   autologin, locked start: the screen is unlocked; `pkexec` started as the user from
+             plasmashell's group (as a program from the menu, e.g. gparted) waits for the
+             password, the test types it into the agent's dialog and pkexec runs its command as
+             root; then KDE's Restart (plasma-shutdown's logoutAndReboot): the machine restarts
+             (QEMU exits on its own: -no-reboot)
+  shutdown   autologin, locked start: KDE's Shut Down (logoutAndShutdown): the machine powers off
+  logout     autologin, locked start: KDE's Log Out: logind ends the session and SDDM's greeter
              takes the seat (autologin's Relogin=false)
+  login      autologin off, a normal login at SDDM's greeter: pkexec as in autolock, then Restart
 
-Each case takes 4-6 minutes (plus ~2 for the setup boot). Exit status 0 when every case passed.
-The disk must be an overlay of the pool (made when missing; --fresh: made again).
+Each case takes 4-6 minutes, plus ~2 for each setup boot (one per change of autologin on/off).
+Exit status 0 when every case passed. The disk must be an overlay of the pool (made when
+missing; --fresh: made again).
 """
 import argparse
 import functools
@@ -39,6 +43,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QEMU_IMG = r"C:\Program Files\qemu\qemu-img.exe" if os.name == "nt" else "qemu-img"
 POOL = os.path.join(ROOT, "dist", "x86_64", "hydrapool.qcow2")
 USER, PASSWORD = "hydra", "hydra"
+FAULT = "KERNEL PANIC|CPU EXCEPTION"
+
+# case: (autologin, what the case does after the checks)
+CASES = {
+    "autolock": (True, "restart"),
+    "shutdown": (True, "shutdown"),
+    "logout": (True, "logout"),
+    "login": (False, "restart"),
+}
 
 
 def serve():
@@ -52,26 +65,28 @@ def serve():
     return srv.server_address[1]
 
 
-def phase(port, name):
+def phase(port, name, then=""):
     """The console command that runs one phase of session_check.sh as the desktop user."""
     return (f"linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:{port}/session_check.sh -o /tmp/sc.sh; "
-            f"bash /tmp/sc.sh {name} {USER} {PASSWORD} 2>&1'")
-
-
-def console_login():
-    return ["!sendkey ctrl-alt-f1", "~4", USER, "~2", PASSWORD, "~3"]
+            f"bash /tmp/sc.sh {name} {USER} {PASSWORD} 2>&1{then}'")
 
 
 def steps(port, case):
-    s = ["~150"]                                    # autologin, KWin, Plasma, the lock screen
-    s += ["%ret", "~2", "@" + PASSWORD, "%ret", "~6"]   # unlock (the screen locked at the start)
-    s += console_login()
+    autologin, action = CASES[case]
+    if autologin:
+        s = ["~150"]                                        # autologin, KWin, Plasma, the lock screen
+        s += ["%ret", "~2", "@" + PASSWORD, "%ret", "~6"]   # unlock (it locked at the start)
+    else:
+        s = ["~100", "%ret", "~3", "@" + PASSWORD, "%ret", "~120"]  # SDDM's greeter (the user preselected)
+    s += ["!sendkey ctrl-alt-f1", "~4", USER, "~2", PASSWORD, "~3"]  # the Hydra console
     s += [phase(port, "check"), "~25"]
-    if case == "autolock":
+    if action == "restart":
         s += [phase(port, "pkexec"), "~12"]
         s += ["!sendkey ctrl-alt-f2", "~8", "@" + PASSWORD, "%ret", "~10", "!sendkey ctrl-alt-f1", "~3"]
         s += [phase(port, "pkresult"), "~25"]
         s += [phase(port, "restart")]
+    elif action == "shutdown":
+        s += [phase(port, "shutdown")]
     else:
         s += [phase(port, "logout"), "~60", phase(port, "nothing")]
     return s
@@ -93,6 +108,17 @@ def checks_of(serial):
     return [(m.group(1), m.group(2) == "ok", m.group(0)) for m in re.finditer(r"(?m)^CHECK (\S+) (ok|FAIL)\b.*$", serial)]
 
 
+def setup(common, port, out, autologin):
+    """The setup boot, committed (poweroff -f after sync: the kernel commits the pool)."""
+    log = os.path.join(out, f"session_setup_{'auto' if autologin else 'login'}.log")
+    cmd = phase(port, "setup" if autologin else "setup-login", f"; sync; echo {PASSWORD} | sudo -S /sbin/poweroff -f")
+    _, serial = run(common + ["--wait", "300", "--until", r"\[power\] Powering off|" + FAULT, cmd], log)
+    if "[power] Powering off" not in serial:
+        sys.exit(f"FAIL setup: the setup boot did not power off (log {log})")
+    m = re.search(r"groups: [0-9]+", serial)
+    print(f"setup ({'autologin' if autologin else 'normal login'}) done ({m.group(0) if m else 'no group count'})")
+
+
 def main():
     global POOL
     ap = argparse.ArgumentParser()
@@ -102,11 +128,14 @@ def main():
     ap.add_argument("--fresh", action="store_true", help="make the overlay again")
     ap.add_argument("--shared-host", action="store_true", help="hydra_run's: other VMs on other overlays may run (vmslot)")
     ap.add_argument("--out", default=os.environ.get("SESSION_OUT") or os.path.join(ROOT, "scratch"), help="where the logs go")
-    ap.add_argument("cases", nargs="*", default=["autolock", "logout"])
+    ap.add_argument("cases", nargs="*", default=list(CASES))
     a = ap.parse_args()
     POOL = a.pool
     if os.path.abspath(a.disk) == os.path.abspath(POOL):
         sys.exit("test_session: use an overlay of the pool, not the pool itself")
+    for c in a.cases:
+        if c not in CASES:
+            sys.exit(f"test_session: no case {c} (cases: {', '.join(CASES)})")
     if a.fresh and os.path.exists(a.disk):
         os.remove(a.disk)
     if not os.path.exists(a.disk):
@@ -114,43 +143,41 @@ def main():
     port = serve()
     common = ["--smp", str(a.smp), "--disk", a.disk] + (["--shared-host"] if a.shared_host else [])
 
-    # The setup, committed (poweroff -f after sync: the kernel commits the pool)
-    log = os.path.join(a.out, "session_setup.log")
-    _, serial = run(common + ["--wait", "300", "--until", r"\[power\] Powering off|KERNEL PANIC|CPU EXCEPTION",
-                              phase(port, "setup").replace(" 2>&1'", " 2>&1; sync; echo " + PASSWORD + " | sudo -S /sbin/poweroff -f'")], log)
-    if "[power] Powering off" not in serial:
-        sys.exit(f"FAIL setup: the setup boot did not power off (log {log})")
-    print(f"setup done ({re.search(r'groups: [0-9]+', serial).group(0) if 'groups:' in serial else 'no group count'})")
-
     failed = []
+    mode = None
     for case in a.cases:
+        autologin, action = CASES[case]
+        if mode != autologin:
+            setup(common, port, a.out, autologin)
+            mode = autologin
         log = os.path.join(a.out, f"session_{case}.log")
-        if case == "autolock":
-            until = r"\[power\] Restarting \(|KERNEL PANIC|CPU EXCEPTION"
-            wait = "600"
-        else:
-            until = r"\nPHASE-nothing-DONE|KERNEL PANIC|CPU EXCEPTION"
-            wait = "560"
-        out, serial = run(common + ["--no-cancel", "--login=", "--wait", wait, "--until", until, *steps(port, case)], log)
+        until = {"restart": r"\[power\] Restarting \(", "shutdown": r"\[power\] Powering off\.",
+                 "logout": r"\nPHASE-nothing-DONE"}[action] + "|" + FAULT
+        out, serial = run(common + ["--no-cancel", "--login=", "--wait", "600", "--until", until, *steps(port, case)], log)
         got = checks_of(serial)
         results = [(n, o) for n, o, _ in got]
         for _, o, text in got:
             if not o:
                 print("  " + text)
-        if case == "autolock":
-            asked = re.search(r"ASKING logoutAndReboot at ([0-9.]+)", serial)
+        want = ["session-file", "scope-files", "cgroup-startplasma-wayland", "cgroup-kwin_wayland", "cgroup-plasmashell",
+                "polkit-agent", "launch-feedback"]
+        if action == "restart":
             results.append(("restarted", "[power] Restarting (" in serial))
             results.append(("QEMU exited on its own", "QEMU exited on its own with status 0" in out))
-            want = ["session-file", "scope-files", "cgroup-kwin_wayland", "cgroup-plasmashell", "polkit-agent",
-                    "launch-feedback", "pkexec-waits", "pkexec-ran", "restart-asked"]
+            want += ["pkexec-waits", "pkexec-ran", "restart-asked"]
+        elif action == "shutdown":
+            results.append(("powered off", "[power] Powering off." in serial))
+            results.append(("QEMU exited on its own", "QEMU exited on its own with status 0" in out))
+            want += ["shutdown-asked"]
         else:
             ended = re.search(r"hydra-logind: session \d+ \(" + USER + r"\) ended", serial)
             greeter = re.search(r"hydra-logind: session \d+ for sddm \(uid \d+, greeter", serial)
             results.append(("session ended", bool(ended)))
             results.append(("greeter started", bool(greeter)))
-            want = ["session-file", "scope-files", "cgroup-kwin_wayland", "cgroup-plasmashell", "polkit-agent", "logout-asked"]
+            want += ["logout-asked"]
         names = [n for n, _ in results]
         results += [(w + " (missing)", False) for w in want if w not in names]
+        results.append(("no kernel fault", not re.search(FAULT, serial)))
         ok = all(o for _, o in results)
         if not ok:
             failed.append(case)

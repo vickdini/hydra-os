@@ -6,6 +6,7 @@
 #
 #   setup      (shell boot) remote desktop on + autologin on (the desktop starts at boot,
 #              locked: the NUC's setup), and group directories as an earlier boot leaves them
+#   setup-login  (shell boot) the same with autologin off (a normal login at SDDM's greeter)
 #   check      the desktop's processes are in their login session's scope or the user's
 #              slice (not 0::/), the session's cgroup.procs lists them, logind's session file
 #              names the scope, and the polkit KDE agent runs
@@ -16,6 +17,7 @@
 #              password accepted)
 #   restart    KDE's Restart (plasma-shutdown's logoutAndReboot on the session bus), as the
 #              logout dialog's button
+#   shutdown   KDE's Shut Down (logoutAndShutdown)
 #   logout     KDE's Log Out (logout), as the logout dialog's button
 U=${2:-hydra}
 PW=${3:-hydra}
@@ -32,8 +34,12 @@ session_env() {
 }
 
 case $1 in
-setup)
-    root bash -c "hydra-rdp on $U >/dev/null && hydra-rdp autologin on"
+setup | setup-login)
+    if [ "$1" = setup ]; then
+        root bash -c "hydra-rdp on $U >/dev/null && hydra-rdp autologin on"
+    else
+        root bash -c "hydra-rdp autologin off >/dev/null 2>&1; rm -f /etc/sddm.conf.d/zz-hydra-rdp-autologin.conf"
+    fi
     # What an earlier boot leaves: the pool keeps the directories, the kernel's table of
     # groups starts empty (before wave 18 these stayed plain directories without
     # interface files, and nothing could be moved into them)
@@ -86,8 +92,9 @@ pkresult)
     for i in $(seq 20); do grep -q PKEXEC-RAN /tmp/pk.out 2>/dev/null && break; sleep 1; done
     grep -q "PKEXEC-RAN uid=0" /tmp/pk.out && ok pkexec-ran "$(cat /tmp/pk.out)" || bad pkexec-ran "$(cat /tmp/pk.out 2>/dev/null)"
     ;;
-restart | logout)
+restart | shutdown | logout)
     m=logoutAndReboot
+    [ "$1" = shutdown ] && m=logoutAndShutdown
     [ "$1" = logout ] && m=logout
     mapfile -t E < <(session_env)
     echo "ASKING $m at $(cut -d' ' -f1 /proc/uptime)"
