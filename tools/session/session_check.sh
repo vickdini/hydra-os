@@ -3,6 +3,9 @@
 # group 18-A), run from the Hydra console as the desktop user (`linux chroot /ubuntu`),
 # fetched over QEMU's user network. Each phase prints "CHECK <name> ok|FAIL <why>" lines and
 # ends with "PHASE-<phase>-DONE".
+# On a real machine over ssh (an administrator with sudo; PASSWORD only for sudo -S):
+#   ssh HOST 'bash -s -- check vick x' < tools/session/session_check.sh
+#   ssh HOST 'sudo -u vick bash -s -- restart vick x' < tools/session/session_check.sh
 #
 #   setup      (shell boot) remote desktop on + autologin on (the desktop starts at boot,
 #              locked: the NUC's setup), and group directories as an earlier boot leaves them
@@ -30,7 +33,7 @@ session_env() {
     local p
     p=$(pgrep -u "$U" -x plasmashell | head -1)
     [ -n "$p" ] || return 1
-    root cat "/proc/$p/environ" | tr '\0' '\n' | grep -E '^(WAYLAND_DISPLAY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|DISPLAY|XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP|KDE_FULL_SESSION|HOME|USER|LOGNAME|PATH|LANG)='
+    { cat "/proc/$p/environ" 2>/dev/null || root cat "/proc/$p/environ"; } | tr '\0' '\n' | grep -E '^(WAYLAND_DISPLAY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|DISPLAY|XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP|KDE_FULL_SESSION|HOME|USER|LOGNAME|PATH|LANG)='
 }
 
 case $1 in
