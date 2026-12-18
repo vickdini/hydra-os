@@ -114,7 +114,8 @@ impl Drop for BlockFile {
             // call: a slow USB stick held every thread of the process back meanwhile)
             let (disk, id, part) = (self.disk, self.id, self.part);
             crate::fs::fd::after_close(alloc::boxed::Box::new(move || {
-                if blockdev::alive(disk, id) && blockdev::flush_nowait(disk) == Err(-11) {
+                // (a queued call: no lock is held here, other tasks need not wait, 18-B)
+                if blockdev::alive(disk, id) && blockdev::queued_io(|| blockdev::flush_nowait(disk)) == Err(-11) {
                     super::devices::flush_later(disk, id); // (review 2: done once it is back)
                 }
                 super::devices::written_closed(disk, part); // wave16 GM
