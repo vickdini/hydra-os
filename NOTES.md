@@ -28,3 +28,8 @@ Files outside 18-D's own area that 18-D changed (all small, marked `w18-d`):
   lock rework's counters.
 - Host crates t26, t28, t30: stubs `blockdev::queued_io` (t26 did not build after the 18-B
   merge), `fs::fd::after_close`, `waits_in_handoff`, `task::CURRENT_SYSCALL`.
+- Review 1: `src/compat/linux/mod.rs` (clone/fork call `scheduler::clone_prepare` before and
+  `finish_clone` after `spawn_clone_prepared`), `src/admin/{proto,linux}.rs` +
+  `userland/drivers/hydra-shell/src/linux.rs` (`linux prof ioexempt on|off|all|urgent`,
+  `PROF_IOEXEMPT` = 11), `src/lx/mod.rs` (comment), host-t29 fakes (`spawn_clone_prepared`,
+  `clone_prepare`, `finish_clone`), host-t32 stub `current_is_urgent`.
