@@ -11,7 +11,8 @@
  * the other (SECONDS each), after DELAY seconds (one mode: also after DELAY; idle takes a DEVICE
  * and OFFSET it does not use, e.g. "idle none 0 20"). Input reaches the event devices only while
  * the desktop owns the screen: run it in the background from the console, then switch back.
- * Prints: "USBLAT MODE reports N gaps_ms p50 X p90 X p99 X max X over100 N over1000 N" and, with a
+ * Prints: "USBLAT MODE reports N gaps_ms p50 X p90 X p99 X max X over100 N over1000 N", the
+ * largest gaps with the second of the measurement they ended in, and, with a
  * load, "USBLOAD MODE N MiB in S s: X MiB/s".
  * Build: gcc -O1 -w -o usblat usblat.c */
 #include <dirent.h>
@@ -30,6 +31,19 @@
 
 #define MAXS 200000
 static double gap[MAXS];
+/* wave18 GB: the largest gaps and when they ended (seconds into the measurement) */
+#define TOPS 8
+static double top_gap[TOPS], top_at[TOPS];
+
+static void note_top(double g, double at) {
+    int k = 0;
+    for (int i = 1; i < TOPS; i++)
+        if (top_gap[i] < top_gap[k]) k = i;
+    if (g > top_gap[k]) {
+        top_gap[k] = g;
+        top_at[k] = at;
+    }
+}
 
 static int cmp(const void *a, const void *b) {
     double x = *(const double *)a, y = *(const double *)b;
@@ -134,7 +148,8 @@ static int measure(int fd, int secs, const char *mode, int argc, char **argv) {
         if (child == 0) load(mode, argv[4], argc > 5 ? atol(argv[5]) : 0);
         sleep(1); /* the load under way */
     }
-    double end = now() + secs, last = -1;
+    double t_start = now(), end = t_start + secs, last = -1;
+    for (int i = 0; i < TOPS; i++) top_gap[i] = top_at[i] = 0;
     long n = 0, ng = 0;
     while (now() < end) {
         struct pollfd p = {fd, POLLIN, 0};
@@ -144,7 +159,10 @@ static int measure(int fd, int secs, const char *mode, int argc, char **argv) {
         for (int i = 0; i < r / (int)sizeof ev[0]; i++) {
             if (ev[i].type != EV_SYN || ev[i].code != SYN_REPORT) continue;
             double t = ev[i].time.tv_sec + ev[i].time.tv_usec / 1e6;
-            if (last >= 0 && ng < MAXS) gap[ng++] = (t - last) * 1000.0;
+            if (last >= 0 && ng < MAXS) {
+                gap[ng++] = (t - last) * 1000.0;
+                note_top((t - last) * 1000.0, now() - t_start);
+            }
             last = t;
             n++;
         }
@@ -166,6 +184,10 @@ static int measure(int fd, int secs, const char *mode, int argc, char **argv) {
     }
     printf("USBLAT %s reports %ld gaps_ms p50 %.1f p90 %.1f p99 %.1f max %.1f over100 %ld over1000 %ld\n", mode, n, gap[ng / 2], gap[ng * 9 / 10],
            gap[ng * 99 / 100], gap[ng - 1], o100, o1000);
+    printf("USBLAT %s largest gaps (ms at s):", mode);
+    for (int i = 0; i < TOPS; i++)
+        if (top_gap[i] > 0) printf(" %.0f@%.1f", top_gap[i], top_at[i]);
+    printf("\n");
     fflush(stdout);
     return 0;
 }
