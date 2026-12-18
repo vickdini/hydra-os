@@ -218,13 +218,39 @@ each is after the other ISO, colder host cache): base 70.1 s / 42.3 s, step 1 58
   task holds is theirs, and no low-memory release runs: the urgent tasks (input, display,
   real-time Linux threads such as KWin's main thread) and Hydra's services may run in
   kernel mode. Other Linux tasks still wait. `IO_EXEMPT_ON` turns it off;
-  `IO_EXEMPT_ALL` lets every Linux task through (worse, see below).
+  `IO_EXEMPT_ALL` lets every Linux task through (worse, see below); `IO_EXEMPT_SERVICES`
+  off leaves only the urgent tasks.
 - **Stray wakeups of hand-off callers.** A caller woken while its call is still on the
   scheduler's stack (an old wait-queue registration) blocks again. Before, it went on and
   left the call on the stack until its two-minute deadline, holding everyone back; the
   first suite run with deferred releases hung that way in `machello`
   (`[service] call to 0x20 ... no reply`, then `[handoff] expired`). Such wakeups are
   logged (`[handoff] stray wakeup`), and a hand-off that has lasted 30 s dumps the tasks.
+
+### Review 1 corrections
+
+- **Where deferred work runs** (H1, M1, M3, L3). The queued truncation unmappings and file
+  releases run at a system call's end only in a task that is not a service and takes no
+  part in a driver call (`arch::syscall::may_run_deferred`): `unmap_past` locks every
+  address space, and a service may be serving a task that holds one. A truncating Linux task
+  does not return to user mode before its own unmapping is done, by itself or by the task
+  that took the queue (`mm::ZAPS_OWED`, `ZAP_RUN`). An urgent task releases only its own
+  files. After `close_retired` the releases of exited processes run at once.
+- **No address space or descriptor table locked under the scheduler's lock** (H2). A clone
+  makes the child's table and address space before taking it (`scheduler::clone_prepare`);
+  the `CLONE_PARENT_SETTID` / `CLONE_CHILD_SETTID` writes into the creator's address space
+  come after it (`finish_clone`), the child blocked until then. The other uses under the
+  scheduler's lock touch a new, unshared address space (`spawn_user` and a fork's child) or
+  run outside it (`close_retired`, `with_current_fds`).
+- **Plain spin locks held around a `YieldLock`** (M2). A scan of the callers of
+  `prefault_current`, `copy_in`/`copy_out`, `fds.lock()` and `mm.lock()` inside other
+  guards found four: `io_uring` (`st` around `copy_in`), `userfaultfd` (`st` around
+  `copy_out`) and `ipc::screen` (`INNER` around the display service's own `Mm`, twice). The
+  first two can wait for the disk with `st` held when the user buffer is a file page not in
+  memory; this was already so before (the fault waited the same way). A general counter is
+  not possible without wrapping `spin::Mutex`.
+- Faults stop retrying a page that cannot be read (past the file's end, L1).
+- Runtime switch: `linux prof ioexempt on|off|all|urgent` (no argument shows it).
 
 ### What the measurements showed
 

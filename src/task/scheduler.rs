@@ -287,6 +287,11 @@ pub struct Scheduler {
     pending_close: Vec<crate::fs::FdTable>,
     // wave16 GI: i386 scratch areas of exited threads, unmapped without the scheduler lock
     pending_scratch: Vec<(alloc::sync::Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>, u64)>,
+    /// w18-d (H2): a prepared clone's `CLONE_PARENT_SETTID` / `CLONE_CHILD_SETTID` (shared
+    /// address space) writes `(child, ptid, ctid)`, done by [`finish_clone`] after the
+    /// scheduler's lock (they lock the address space and may fault a page in); the child
+    /// waits blocked until then.
+    settid_job: Option<(TaskId, Option<(u64, i32)>, Option<(u64, i32)>)>,
 }
 
 /// Nesting limit of driver calls (kernel -> file server -> disk driver needs 2).
@@ -417,6 +422,11 @@ pub fn is_urgent(prio: TaskPriority, posix: bool) -> bool {
     prio == TaskPriority::Realtime || (prio == TaskPriority::High && posix)
 }
 
+/// w18-d: whether the running task is urgent ([`is_urgent`]).
+pub fn current_is_urgent() -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| crate::task::with_current_task_mut(|t| is_urgent(t.priority, t.personality.is_posix())).unwrap_or(false))
+}
+
 /// Whether a task (priority `prio`, a Linux one: `posix`) entering the kernel at time `now`
 /// waits for urgent tasks: a Linux task that is not urgent, while a grace runs (until
 /// `until`, 0: none) and an urgent task held back is still to run (`urgent_waiting`).
@@ -462,6 +472,50 @@ pub static IO_EXEMPT_ALL: core::sync::atomic::AtomicBool = core::sync::atomic::A
 /// w18-d: [`IO_EXEMPT_ON`] lets Hydra's services run too (the Linux services the
 /// compositor's calls go through: sockets, epoll, the display device).
 pub static IO_EXEMPT_SERVICES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// w18-d (review 1, H2): what a clone takes from its parent's locked state, made before the
+/// scheduler's lock is taken: the descriptor table and address space locks are
+/// `YieldLock`s, which must not be waited for under the scheduler's lock (their holder may
+/// be waiting for a reply whose wakeup needs it).
+pub struct ClonePrep {
+    fds: crate::fs::SharedFdTable,
+    mm: Option<alloc::sync::Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>>,
+    cr3: Option<u64>,
+}
+
+/// Makes the child's descriptor table and address space for a clone with `flags` of the
+/// running task (shared or copied), with no scheduler lock held. `None` outside a task.
+pub fn clone_prepare(flags: u64) -> Result<Option<ClonePrep>, &'static str> {
+    use crate::compat::linux::types::CLONE_FILES;
+    const CLONE_VM: u64 = 0x100;
+    let Some((fds, mm)) = x86_64::instructions::interrupts::without_interrupts(|| crate::task::with_current_task_mut(|t| (t.fds.clone(), t.mm.clone()))) else {
+        return Ok(None);
+    };
+    let fds = if flags & CLONE_FILES != 0 { fds } else { fds.lock().fork_copy().into_shared() };
+    let mm = match mm {
+        Some(m) if flags & CLONE_VM == 0 => {
+            let child = m.lock().fork()?;
+            Some(alloc::sync::Arc::new(crate::sync::YieldLock::new(child)))
+        }
+        other => other,
+    };
+    let cr3 = mm.as_ref().map(|m| m.lock().cr3());
+    Ok(Some(ClonePrep { fds, mm, cr3 }))
+}
+
+/// Finishes a clone made by [`Scheduler::spawn_clone_prepared`], after the scheduler's lock:
+/// writes the child's thread id where `CLONE_PARENT_SETTID` / `CLONE_CHILD_SETTID` asked
+/// (the creator's address space), then lets the child run.
+pub fn finish_clone() {
+    let job = x86_64::instructions::interrupts::without_interrupts(|| SCHEDULER.lock().settid_job.take());
+    let Some((child, p, c)) = job else { return };
+    for (addr, v) in [p, c].into_iter().flatten() {
+        if crate::memory::vm::prefault_current(addr, 4, true) {
+            unsafe { *(addr as *mut i32) = v };
+        }
+    }
+    crate::task::unblock_task(child);
+}
 
 /// Whether a driver call is in progress (mirrors [`Scheduler::handoffs`] for lock-free
 /// checks): its caller may hold kernel locks.
@@ -597,6 +651,7 @@ impl Scheduler {
             resume_first: None,
             pending_close: Vec::new(),
             pending_scratch: Vec::new(), // wave16 GI
+            settid_job: None,
         }
     }
 
@@ -787,6 +842,11 @@ impl Scheduler {
     /// lock. Before, the exclusion held the input and display services and every woken Linux
     /// task back for the length of each disk request (0.3-1 s pointer freezes while Firefox
     /// started).
+    ///
+    /// An exempt task that contends for a `YieldLock` whose holder was preempted (not
+    /// blocked in the call) waits outside the kernel lock until the holder runs again; the
+    /// holder is not exempt-blocked by it (review 1, L4): it is a caller or a window holder,
+    /// which the exclusion lets run first.
     fn io_exempt(&self, idx: usize) -> bool {
         let t = &self.tasks[idx];
         IO_EXEMPT_ON.load(core::sync::atomic::Ordering::Relaxed)
@@ -1476,6 +1536,17 @@ impl Scheduler {
         frame: &crate::arch::syscall::SyscallFrame,
         args: [u64; 5],
     ) -> Result<TaskId, &'static str> {
+        self.spawn_clone_prepared(frame, args, None)
+    }
+
+    /// [`Scheduler::spawn_clone`] with the child's descriptor table and address space made
+    /// beforehand ([`clone_prepare`], outside the scheduler's lock: w18-d review 1, H2).
+    pub fn spawn_clone_prepared(
+        &mut self,
+        frame: &crate::arch::syscall::SyscallFrame,
+        args: [u64; 5],
+        prep: Option<ClonePrep>,
+    ) -> Result<TaskId, &'static str> {
         use crate::compat::linux::types::{CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES, CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_THREAD};
         const CLONE_VM: u64 = 0x100;
         let [flags, child_stack, ptid, ctid, newtls] = args;
@@ -1501,10 +1572,15 @@ impl Scheduler {
         // fork and threads keep the personality (wave 5: FreeBSD tasks fork as FreeBSD)
         let parent_pers = parent.personality;
         // Threads share the descriptor table; a new process gets a copy
-        let parent_fds = if flags & CLONE_FILES != 0 {
-            parent.fds.clone()
-        } else {
-            parent.fds.lock().fork_copy().into_shared()
+        let prepared = prep.is_some();
+        let (prep_fds, prep_mm) = match prep {
+            Some(p) => (Some(p.fds), Some((p.mm, p.cr3))),
+            None => (None, None),
+        };
+        let parent_fds = match prep_fds {
+            Some(f) => f,
+            None if flags & CLONE_FILES != 0 => parent.fds.clone(),
+            None => parent.fds.lock().fork_copy().into_shared(),
         };
         let parent_tid = parent.id.0;
         let parent_uid = parent.uid;
@@ -1517,15 +1593,21 @@ impl Scheduler {
         let parent_seccomp = parent.seccomp.clone();
         let parent_exe = parent.exe.clone();
         let parent_cmdline = parent.cmdline.clone();
-        let parent_mm = if flags & CLONE_VM != 0 {
-            parent.mm.clone()
-        } else {
-            match parent.mm.as_ref() {
-                Some(mm) => Some(alloc::sync::Arc::new(crate::sync::YieldLock::new(mm.lock().fork()?))),
-                None => parent.mm.clone(),
+        let (parent_mm, parent_cr3) = match prep_mm {
+            Some((mm, cr3)) => (mm, cr3.unwrap_or(parent_cr3)),
+            None => {
+                let mm = if flags & CLONE_VM != 0 {
+                    parent.mm.clone()
+                } else {
+                    match parent.mm.as_ref() {
+                        Some(mm) => Some(alloc::sync::Arc::new(crate::sync::YieldLock::new(mm.lock().fork()?))),
+                        None => parent.mm.clone(),
+                    }
+                };
+                let cr3 = mm.as_ref().map_or(parent_cr3, |m| m.lock().cr3());
+                (mm, cr3)
             }
         };
-        let parent_cr3 = parent_mm.as_ref().map_or(parent_cr3, |m| m.lock().cr3());
 
         let child_id = TaskId(self.next_id);
         self.next_id += 1;
@@ -1658,10 +1740,13 @@ impl Scheduler {
             unsafe { (*syscall_fpu).clone() }
         };
 
+        // w18-d (H2): a prepared clone's writes to the parent's address space come after
+        // the scheduler's lock; the child waits for them
+        let deferred_settid = prepared && ((flags & CLONE_PARENT_SETTID != 0 && ptid != 0) || (flags & CLONE_CHILD_SETTID != 0 && ctid != 0 && flags & CLONE_VM != 0));
         let task = Task {
             id: child_id,
             name: parent_name,
-            state: TaskState::Ready,
+            state: if deferred_settid { TaskState::Blocked } else { TaskState::Ready },
             priority: parent_priority,
             mode: PrivilegeMode::User,
             personality: parent_pers,
@@ -1726,12 +1811,18 @@ impl Scheduler {
         // wave16 GS begin: its numbers in the PID namespaces it is in, then the tid words
         // (the creator's view where the creator reads it, the child's own in the child's)
         let (seen_by_creator, own) = crate::compat::linux::ns::on_spawn(child_id.0, child_tgid, parent_tgid, flags);
-        if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 && crate::memory::vm::prefault_current(ptid, 4, true) {
+        if deferred_settid {
+            let p = (flags & CLONE_PARENT_SETTID != 0 && ptid != 0).then_some((ptid, seen_by_creator as i32));
+            let c = (flags & CLONE_CHILD_SETTID != 0 && ctid != 0 && flags & CLONE_VM != 0).then_some((ctid, own as i32));
+            self.settid_job = Some((child_id, p, c));
+        } else if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 && crate::memory::vm::prefault_current(ptid, 4, true) {
             unsafe { *(ptid as *mut i32) = seen_by_creator as i32 };
         }
         if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
             if flags & CLONE_VM != 0 {
-                if crate::memory::vm::prefault_current(ctid, 4, true) {
+                if deferred_settid {
+                    // (by `finish_clone`)
+                } else if crate::memory::vm::prefault_current(ctid, 4, true) {
                     unsafe { *(ctid as *mut i32) = own as i32 };
                 }
             } else if let Some(mm) = child_mm_ref.as_ref() {

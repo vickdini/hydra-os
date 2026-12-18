@@ -1815,12 +1815,14 @@ pub fn handle_current_fault(addr: u64, write: bool, exec: bool) -> Option<Result
     // if it went from the cache meanwhile, a few times: then under the lock as before)
     let mut tries = 0;
     let locked = loop {
-        read_ahead_unlocked(mm, addr, 0);
+        // (a page that cannot be read, past the file's end: no retry, the fault under the
+        // lock decides, SIGBUS: review 1, L1)
+        let read = read_ahead_unlocked(mm, addr, 0);
         let g = fault_lock(mm);
         tries += 1;
         match g {
             Some(mut g) => {
-                if tries < 3 && g.page_to_read(addr).is_some() {
+                if read && tries < 3 && g.page_to_read(addr).is_some() {
                     continue;
                 }
                 break Some(g);
@@ -1919,7 +1921,7 @@ pub fn prefault_current(addr: u64, len: u64, write: bool) -> bool {
     }
     let mm = unsafe { &*ptr };
     // w18-d: the file pages of the range are read before the address space is locked
-    read_ahead_unlocked(mm, addr, len);
+    let _ = read_ahead_unlocked(mm, addr, len);
     mm.lock().prefault(addr, len, write).is_ok()
 }
 
@@ -1930,22 +1932,24 @@ pub static UNLOCKED_READS: core::sync::atomic::AtomicU64 = core::sync::atomic::A
 /// len)`, needs into their objects' page caches without `mm`'s lock (see
 /// [`Mm::page_to_read`]); the fault that follows finds them in memory. Nothing if the
 /// calling task holds the lock itself (a recursive fault: its handler reports it).
-fn read_ahead_unlocked(mm: &crate::sync::YieldLock<Mm>, addr: u64, len: u64) {
+fn read_ahead_unlocked(mm: &crate::sync::YieldLock<Mm>, addr: u64, len: u64) -> bool {
     let want = {
-        let Some(mut g) = fault_lock(mm) else { return };
+        let Some(mut g) = fault_lock(mm) else { return false };
         if len == 0 {
             g.page_to_read(addr).into_iter().collect::<Vec<_>>()
         } else {
             g.pages_to_read(addr, len, 64)
         }
     };
+    let mut all = true;
     for (obj, index) in want {
         // (a page an earlier read brought in with its read-ahead window is not read again)
         if !obj.page_cached(index) {
             UNLOCKED_READS.fetch_add(1, Ordering::Relaxed);
-            let _ = obj.get_page(index);
+            all &= obj.get_page(index).is_some();
         }
     }
+    all
 }
 
 /// Makes `mm` the address space the page-fault handler resolves against.

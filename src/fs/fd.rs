@@ -142,7 +142,7 @@ impl Drop for OpenFile {
         let job = Released { ino: self.ino, writable: self.writable(), mask, fan };
         // w18-d: the file server is told after the locks are released (see `Released`)
         if defer_release() {
-            RELEASED.lock().push(job);
+            RELEASED.lock().push((me(), job));
             RELEASED_ANY.store(true, core::sync::atomic::Ordering::Release);
         } else {
             job.run();
@@ -183,7 +183,8 @@ impl Released {
 }
 
 /// Releases waiting for [`run_released`].
-static RELEASED: Mutex<Vec<Released>> = Mutex::new(Vec::new());
+/// (each with the task whose close dropped it)
+static RELEASED: Mutex<Vec<(u64, Released)>> = Mutex::new(Vec::new());
 /// Whether [`RELEASED`] may hold any (a lock-free check at every system call's end).
 static RELEASED_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Releases deferred so far (diagnostics).
@@ -212,28 +213,58 @@ pub fn releases_pending() -> bool {
 
 /// Does the deferred releases. Call with no lock held, from a task that may call the file
 /// server (not the file server or a disk driver itself, nor a task serving a driver call).
-pub fn run_released() {
-    while RELEASED_ANY.swap(false, core::sync::atomic::Ordering::AcqRel) {
-        let jobs = core::mem::take(&mut *RELEASED.lock());
-        for j in jobs {
+/// `only` (an urgent task's id: review 1, M1): just that task's own, so the input and
+/// display threads do not pay for other processes' releases and flushes.
+pub fn run_released(only: Option<u64>) {
+    loop {
+        let (jobs, later) = {
+            let mut r = RELEASED.lock();
+            let mut l = LATER.lock();
+            match only {
+                None => {
+                    if !RELEASED_ANY.swap(false, core::sync::atomic::Ordering::AcqRel) {
+                        return;
+                    }
+                    (core::mem::take(&mut *r), core::mem::take(&mut *l))
+                }
+                Some(me) => {
+                    let jobs: Vec<(u64, Released)> = r.extract_if(.., |(t, _)| *t == me).collect();
+                    let later: Vec<(u64, alloc::boxed::Box<dyn FnOnce() + Send>)> = l.extract_if(.., |(t, _)| *t == me).collect();
+                    RELEASED_ANY.store(!r.is_empty() || !l.is_empty(), core::sync::atomic::Ordering::Release);
+                    if jobs.is_empty() && later.is_empty() {
+                        return;
+                    }
+                    (jobs, later)
+                }
+            }
+        };
+        for (_, j) in jobs {
             j.run();
         }
-        let later = core::mem::take(&mut *LATER.lock());
-        for f in later {
+        for (_, f) in later {
             f();
         }
     }
 }
 
+/// Whether task `me` has releases of its own waiting.
+pub fn releases_of(me: u64) -> bool {
+    releases_pending() && (RELEASED.lock().iter().any(|(t, _)| *t == me) || LATER.lock().iter().any(|(t, _)| *t == me))
+}
+
+fn me() -> u64 {
+    crate::task::CURRENT_TID.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Other work of a last close that calls a driver (a block device's cache flush, 18-B),
 /// done like the releases.
-static LATER: Mutex<Vec<alloc::boxed::Box<dyn FnOnce() + Send>>> = Mutex::new(Vec::new());
+static LATER: Mutex<Vec<(u64, alloc::boxed::Box<dyn FnOnce() + Send>)>> = Mutex::new(Vec::new());
 
 /// Runs `f`, the driver call of a last close, after the caller's locks are released (at the
 /// end of the system call, as the file releases), or at once where those run at once.
 pub fn after_close(f: alloc::boxed::Box<dyn FnOnce() + Send>) {
     if defer_release() {
-        LATER.lock().push(f);
+        LATER.lock().push((me(), f));
         RELEASED_ANY.store(true, core::sync::atomic::Ordering::Release);
     } else {
         f();

@@ -214,6 +214,19 @@ fn prof(args: &[&str]) {
             _ => [PROF_TUNE, 2, 0, 0],
         },
         "ptrlat" => [PROF_PTRLAT, (args.get(1).copied() == Some("on")) as u64, 0, 0],
+        // w18-d: linux prof ioexempt on|off|all|urgent (none: show)
+        "ioexempt" => [
+            PROF_IOEXEMPT,
+            match args.get(1).copied() {
+                Some("off") => 0,
+                Some("on") => 1,
+                Some("all") => 2,
+                Some("urgent") => 3,
+                _ => 4,
+            },
+            0,
+            0,
+        ],
         "waits" if args.get(1).copied() == Some("show") => [PROF_WAITS_SHOW, 0, 0, 0],
         "waits" => [PROF_WAITS, num(1, 0), 0, 0],
         "sample" => match args.get(1).copied() {

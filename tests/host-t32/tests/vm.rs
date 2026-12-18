@@ -365,4 +365,38 @@ fn file_pages_are_read_without_the_address_space_lock() {
     vm::set_current_mm(None);
     *disk.mm.lock().unwrap() = None;
 }
+
+// review 1, L1: a page past the file's end (it cannot be read) is tried once without the
+// lock, not three times before the fault fails
+struct EofObj {
+    inner: Arc<dyn MappedObject>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl MappedObject for EofObj {
+    fn get_page(&self, pgoff: u64) -> Option<x86_64::structures::paging::PhysFrame> {
+        self.reads.fetch_add(1, SeqCst);
+        if pgoff >= 2 {
+            return None;
+        }
+        self.inner.get_page(pgoff)
+    }
+    fn page_cached(&self, _pgoff: u64) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_page_past_the_end_is_not_read_again_and_again() {
+    let _g = setup(5);
+    let mm = Arc::new(hydra_hosttests_t32::sync::YieldLock::new(Mm::new().unwrap()));
+    let eof = Arc::new(EofObj { inner: BufferObject::new(vec![9u8; 0x2000].into_boxed_slice()), reads: Default::default() });
+    let obj: Arc<dyn MappedObject> = eof.clone();
+    let file = mm.lock().mmap(0, 0x8000, PROT_READ, false, false, false, Backing::Object { obj, pgoff: 0 }).unwrap();
+    vm::set_current_mm(Some(&mm));
+    let r = vm::handle_current_fault(file + 0x5000, false, false);
+    assert!(!matches!(r, Some(Ok(()))), "past the end: the fault fails");
+    assert!(eof.reads.load(SeqCst) <= 2, "one read without the lock, one under it: {}", eof.reads.load(SeqCst));
+    vm::set_current_mm(None);
+}
 // w18-d end

@@ -531,11 +531,8 @@ pub fn syscall_dispatch(frame: &mut SyscallFrame, fpu: *mut crate::arch::idt::Fp
     dispatch(frame, fpu);
     // w18-d: files whose last reference went during the call (or another's) are released
     // now, with no lock held
-    if crate::fs::fd::releases_pending() {
-        release_closed_files();
-    }
-    if crate::compat::linux::mm::zaps_pending() {
-        crate::compat::linux::mm::run_pending_zaps();
+    if crate::fs::fd::releases_pending() || crate::compat::linux::mm::zaps_pending() {
+        run_deferred();
     }
     if crate::compat::linux::changes_identity_of(nr, arg0) {
         crate::compat::linux::ident_changed();
@@ -568,20 +565,39 @@ fn take_pending_interrupt() {
     x86_64::instructions::interrupts::disable();
 }
 
-/// w18-d: does the deferred releases of open files (`crate::fs::fd::run_released`) at a
-/// system call's end, where no lock is held; not in a service (the file server or a disk
-/// driver could be calling itself) nor in a task taking part in a driver call.
-fn release_closed_files() {
+/// w18-d: whether the running task may do work deferred to a system call's end (open file
+/// releases, a truncation's unmapping): not a service (the file server or a disk driver
+/// could be calling itself, and a service may serve a task that holds an address space the
+/// unmapping locks: review 1, H1), nor a task taking part in a driver call.
+fn may_run_deferred() -> bool {
     if crate::task::current_service().is_some() {
-        return;
+        return false;
     }
     if crate::task::scheduler::handoff_active() {
         let me = crate::task::CURRENT_TID.load(core::sync::atomic::Ordering::Relaxed);
         if x86_64::instructions::interrupts::without_interrupts(|| crate::task::SCHEDULER.lock().in_handoff(me)) {
-            return;
+            return false;
         }
     }
-    crate::fs::fd::run_released();
+    true
+}
+
+/// w18-d: does the work deferred to a system call's end, with no lock held: the queued
+/// unmappings of truncations (`mm::run_pending_zaps`), then the open-file releases
+/// (`fs::fd::run_released`). An urgent task (input, display, real-time Linux threads) does
+/// only its own releases, so it never pays for other processes' (review 1, M1).
+fn run_deferred() {
+    if !may_run_deferred() {
+        return;
+    }
+    if crate::compat::linux::mm::zaps_pending() {
+        crate::compat::linux::mm::run_pending_zaps();
+    }
+    if crate::fs::fd::releases_pending() {
+        let me = crate::task::CURRENT_TID.load(core::sync::atomic::Ordering::Relaxed);
+        let urgent = crate::task::scheduler::current_is_urgent();
+        crate::fs::fd::run_released(urgent.then_some(me));
+    }
 }
 
 /// Releases what exited processes held: no locks are held at syscall entry, except while
@@ -590,14 +606,16 @@ fn release_closed_files() {
 /// server, which may be the caller itself (ordinary processes do it soon enough). Under the
 /// kernel lock, at the start of a call.
 pub(crate) fn reap_retired() {
-    if crate::fs::fd::releases_pending() {
-        release_closed_files(); // w18-d
-    }
-    if crate::compat::linux::mm::zaps_pending() {
-        crate::compat::linux::mm::run_pending_zaps(); // w18-d
+    if crate::fs::fd::releases_pending() || crate::compat::linux::mm::zaps_pending() {
+        run_deferred(); // w18-d
     }
     if !crate::task::scheduler::handoff_active() && crate::task::current_service().is_none() {
         crate::task::close_retired();
+        // w18-d (review 1, L3): what the exited processes' tables just dropped is released
+        // now, not at some later task's system call (a block device's flush among them)
+        if crate::fs::fd::releases_pending() {
+            run_deferred();
+        }
         // Process accounting records of processes that ended
         crate::compat::linux::admin::flush();
         crate::memory::vm::reap_retired_mms();

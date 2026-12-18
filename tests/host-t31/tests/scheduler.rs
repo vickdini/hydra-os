@@ -1759,6 +1759,39 @@ fn clone_a_thread_shares_files_and_takes_the_frame() {
     assert_eq!(*fake::REG_THREADS.lock().unwrap(), vec![(p, child, p)]);
 }
 
+// w18-d (review 1, H2): the descriptor table and address space are made before the
+// scheduler's lock; the thread id writes come after it, the child waiting meanwhile
+#[test]
+fn a_prepared_clone_writes_the_thread_ids_after_the_scheduler_lock() {
+    use hydra_hosttests_t31::task::scheduler::{clone_prepare, finish_clone};
+    let _w = booted();
+    let p = linux_parent();
+    let mut ptid: i32 = 0;
+    let mut ctid: i32 = 0;
+    let flags = CLONE_VM | CLONE_FILES | CLONE_THREAD | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID;
+    let prep = clone_prepare(flags).unwrap();
+    assert!(prep.is_some());
+    let child = SCHEDULER
+        .lock()
+        .spawn_clone_prepared(&frame(), [flags, 0x7ffe_0000, &mut ptid as *mut i32 as u64, &mut ctid as *mut i32 as u64, 0], prep)
+        .unwrap()
+        .0;
+    assert_eq!((ptid, ctid), (0, 0), "not under the scheduler's lock");
+    assert_eq!(with(child, |t| t.state), TaskState::Blocked, "the child waits for them");
+    finish_clone();
+    assert_eq!((ptid as u64, ctid as u64), (child, child));
+    assert_eq!(with(child, |t| t.state), TaskState::Ready);
+    let (pf, cf) = (with(p, |t| t.fds.clone()), with(child, |t| t.fds.clone()));
+    assert!(std::sync::Arc::ptr_eq(&pf, &cf), "CLONE_FILES shares the table");
+    // a fork's copy of the table is made by clone_prepare too
+    let prep = clone_prepare(0).unwrap();
+    let fork = SCHEDULER.lock().spawn_clone_prepared(&frame(), [0, 0, 0, 0, 0], prep).unwrap().0;
+    finish_clone();
+    let ff = with(fork, |t| t.fds.clone());
+    assert!(!std::sync::Arc::ptr_eq(&pf, &ff));
+    assert_eq!(with(fork, |t| t.state), TaskState::Ready, "nothing to write: ready at once");
+}
+
 #[test]
 fn fork_copies_files_keeps_the_fs_base_and_registers_a_child_process() {
     let _w = booted();

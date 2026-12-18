@@ -469,6 +469,10 @@ pub mod task {
         pub static DIRECT_TO: AtomicU64 = AtomicU64::new(0);
         pub static DIRECT_HINT: AtomicU64 = AtomicU64::new(0);
         pub static DIRECT_GUARD: AtomicU64 = AtomicU64::new(0);
+        /// w18-d: *stub* no urgent tasks here.
+        pub fn current_is_urgent() -> bool {
+            false
+        }
         pub fn handoff_active() -> bool {
             crate::stubs::ans("sched::handoff_active", 0) != 0
         }
@@ -682,7 +686,7 @@ pub mod fs {
         pub fn releases_pending() -> bool {
             false
         }
-        pub fn run_released() {}
+        pub fn run_released(_only: Option<u64>) {}
     }
 
     /// wave7 G7-7: the real shared offset of by-path descriptors.

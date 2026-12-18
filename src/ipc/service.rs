@@ -868,6 +868,11 @@ pub fn nonio_window_held_by_other(task: u64) -> bool {
 /// `(task, endpoint)`. A waiter may hold kernel locks: while it waits for a window that is
 /// not a disk's, other tasks' kernel entries wait too, so that it has its turn before they
 /// can contend for its locks (the window waiters' race, docs/handoff-exclusion.md, step 2).
+///
+/// Lock order (review 1, L5): a leaf. It is taken on its own (`spin_waiter`, after the
+/// holders' table and `WINDOW_WANTED` are released) or under the scheduler's lock
+/// (`wait_out` via `nonio_waiter_other`), never with `WINDOW_WANTED` or the holders' table
+/// held, and nothing is locked under it.
 static SPIN_WAITERS: Mutex<alloc::vec::Vec<(u64, u32)>> = Mutex::new(alloc::vec::Vec::new());
 /// How many [`SPIN_WAITERS`] wait for windows that are not disks' (a lock-free check).
 static NONIO_WAITERS: AtomicU32 = AtomicU32::new(0);

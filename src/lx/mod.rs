@@ -2894,6 +2894,11 @@ fn client_bytes(mm: &Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>, addr: u
             }
         }
     }
+    // w18-d (review 1, L2): this prefault may read a file page under the client's address
+    // space lock (a service's access to a file-backed client buffer, rare: buffers are
+    // anonymous memory). Its waiters give up the kernel lock (`YieldLock`), so this costs
+    // the client's other threads a wait, not the system; the fault path proper reads first
+    // without the lock (`vm::read_ahead_unlocked`).
     let mut m = mm.lock();
     m.prefault(addr, n, write).map_err(|_| EFAULT)?;
     let phys = m.translate(addr).ok_or(EFAULT)?;

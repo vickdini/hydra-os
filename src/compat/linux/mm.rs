@@ -442,6 +442,18 @@ pub fn cache_truncated(ino: u64, size: u64) {
         // w18-d: after the call, with no lock held (see `PENDING_ZAPS`)
         if defer_zap() {
             PENDING_ZAPS.lock().push((ino, size));
+            // (the truncating task waits for it at its own system call's end: review 1, M3)
+            // (only a Linux task that is not a service: one that comes to a system call's end
+            // where it may run them)
+            let me = crate::task::CURRENT_TID.load(Ordering::Relaxed);
+            let linux = crate::task::with_current_task_mut(|t| t.personality.is_posix() && t.service.is_none()).unwrap_or(false);
+            if linux {
+                let mut owed = ZAPS_OWED.lock();
+                if !owed.contains(&me) {
+                    owed.push(me);
+                }
+                ZAPS_OWED_ANY.store(true, Ordering::Release);
+            }
             ZAPS_ANY.store(true, Ordering::Release);
         } else {
             unmap_past(ino, size);
@@ -475,18 +487,44 @@ fn defer_zap() -> bool {
     false
 }
 
-/// Whether truncations wait for [`run_pending_zaps`].
+/// Tasks that truncated a mapped file since their system call began: they do not return to
+/// user mode before its unmapping is done (by them or by another task, see [`ZAP_RUN`]).
+static ZAPS_OWED: Mutex<alloc::vec::Vec<u64>> = Mutex::new(alloc::vec::Vec::new());
+/// Held while queued unmappings run: a truncating task that finds the queue empty because
+/// another task took it waits here until that task is done (review 1, M3).
+static ZAP_RUN: crate::sync::YieldLock<()> = crate::sync::YieldLock::new(());
+/// Whether [`ZAPS_OWED`] may hold any (a lock-free check at every system call's end).
+static ZAPS_OWED_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether truncations wait for [`run_pending_zaps`] (or a truncating task for its own).
 pub fn zaps_pending() -> bool {
-    ZAPS_ANY.load(Ordering::Acquire)
+    ZAPS_ANY.load(Ordering::Acquire) || ZAPS_OWED_ANY.load(Ordering::Acquire)
 }
 
-/// Cuts the mappings of the truncations made meanwhile. Call with no lock held.
+/// Whether the running task truncated a mapped file whose unmapping it has not seen done.
+pub fn zap_owed() -> bool {
+    let me = crate::task::CURRENT_TID.load(Ordering::Relaxed);
+    ZAPS_OWED_ANY.load(Ordering::Acquire) && ZAPS_OWED.lock().contains(&me)
+}
+
+/// Cuts the mappings of the truncations made meanwhile. Call with no lock held, not in a
+/// service or a task taking part in a driver call (it locks every address space, whose
+/// holders may wait for those: review 1, H1).
 pub fn run_pending_zaps() {
+    let me = crate::task::CURRENT_TID.load(Ordering::Relaxed);
+    let owed = { ZAPS_OWED.lock().contains(&me) };
+    let run = ZAP_RUN.lock();
     while ZAPS_ANY.swap(false, Ordering::AcqRel) {
         let zaps = core::mem::take(&mut *PENDING_ZAPS.lock());
         for (ino, size) in zaps {
             unmap_past(ino, size);
         }
+    }
+    drop(run);
+    if owed {
+        let mut o = ZAPS_OWED.lock();
+        o.retain(|&t| t != me);
+        ZAPS_OWED_ANY.store(!o.is_empty(), Ordering::Release);
     }
 }
 // w18-d end
