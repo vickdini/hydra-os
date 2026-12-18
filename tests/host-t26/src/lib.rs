@@ -132,7 +132,7 @@ pub mod fs {
         pub fn flush_all() {
             crate::fake::count("blockdev_flush");
         }
-        /// *stub* (18-B): runs `f` (its USB requests would be queued calls).
+        // wave18 18-B: sync() runs its flush as a queued call; the host has no hand-off to avoid
         pub fn queued_io<R>(f: impl FnOnce() -> R) -> R {
             f()
         }
@@ -214,11 +214,4 @@ pub mod compat {
         // --------------------------------------------------------------- stubs
         pub use crate::fake::linux::*;
     }
-}
-
-// w18-d: the kernel's lock whose waiters give up the kernel lock (Mm, FdTable, OpenFile)
-pub mod sync {
-    #[path = "../../../../src/sync/ylock.rs"]
-    pub mod ylock;
-    pub use ylock::{YieldGuard, YieldLock};
 }
