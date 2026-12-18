@@ -132,6 +132,10 @@ pub mod fs {
         pub fn flush_all() {
             crate::fake::count("blockdev_flush");
         }
+        // wave18 18-B: sync() runs its flush as a queued call; the host has no hand-off to avoid
+        pub fn queued_io<R>(f: impl FnOnce() -> R) -> R {
+            f()
+        }
         // wave16 GM: the kernel's SCSI disk numbering (sda = 0, sdz = 25, sdaa = 26)
         pub fn sd_index(name: &str) -> Option<usize> {
             let b = name.strip_prefix("sd")?.as_bytes();
