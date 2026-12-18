@@ -274,6 +274,8 @@ pub static FDS_CLOSED: AtomicUsize = AtomicUsize::new(0);
 pub static SERVERS: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
 /// Whether another task holds a service window (`service::window_held_by_other`).
 pub static WINDOW_HELD: AtomicBool = AtomicBool::new(false);
+/// w18-d: a low-memory release under way (`compat::linux::mm::shrinking`).
+pub static SHRINKING: AtomicBool = AtomicBool::new(false);
 /// Windows held: (endpoint, task) (`service::holds_window`, `window_holders`).
 pub static WINDOW_HOLDERS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
 /// Endpoint -> callers with a queued request to it (`service::serves_queued_for`).
@@ -427,6 +429,7 @@ pub fn reset() {
     FDS_CLOSED.store(0, Ordering::SeqCst);
     SERVERS.lock().unwrap().clear();
     WINDOW_HELD.store(false, Ordering::SeqCst);
+    SHRINKING.store(false, Ordering::SeqCst);
     WINDOW_HOLDERS.lock().unwrap().clear();
     QUEUED.lock().unwrap().clear();
     PRIMARY.lock().unwrap().clear();

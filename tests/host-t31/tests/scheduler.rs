@@ -1015,6 +1015,59 @@ fn a_linux_service_thread_runs_while_another_thread_of_its_process_serves_a_call
     assert_eq!(yield_on(0), svc_worker);
 }
 
+// w18-d begin
+#[test]
+fn file_system_and_disk_calls_hold_back_no_urgent_service() {
+    let _w = booted();
+    let input = spawn("input", TaskPriority::Realtime);
+    let other = spawn("kernel-task", TaskPriority::High);
+    let fs = spawn("zfs-server", TaskPriority::Normal);
+    with(fs, |t| t.service = Some(0x20));
+    assert!(begin_call(fs, fake::ticks() + 100));
+    assert_eq!(yield_on(0), fs, "the server still goes first");
+    block(fs);
+    // The file server waits for its disk: the urgent service runs meanwhile, not the others
+    assert_eq!(yield_on(0), input);
+    block(input);
+    assert_eq!(yield_on(0), 1, "other kernel tasks still wait");
+    let _ = other;
+    // ... and the urgent one too while a window that is not a disk's is held, or memory
+    // is being released
+    task::unblock_task(TaskId(input));
+    fake::WINDOW_HELD.store(true, Ordering::SeqCst);
+    fake::WINDOW_HOLDERS.lock().unwrap().push((0x30, 99));
+    assert_eq!(yield_on(0), 1);
+    fake::WINDOW_HOLDERS.lock().unwrap().clear();
+    fake::WINDOW_HOLDERS.lock().unwrap().push((0x20, 99));
+    assert_eq!(yield_on(0), input, "the file server's window does not hold it back");
+    fake::SHRINKING.store(true, Ordering::SeqCst);
+    assert_eq!(yield_on(0), 1, "a low-memory release holds everyone back");
+    fake::SHRINKING.store(false, Ordering::SeqCst);
+    fake::WINDOW_HELD.store(false, Ordering::SeqCst);
+    fake::WINDOW_HOLDERS.lock().unwrap().clear();
+    task::unblock_task(TaskId(fs));
+    SCHEDULER.lock().end_handoff(fs);
+    assert_eq!(yield_on(0), 0, "the caller resumes first");
+}
+
+#[test]
+fn other_driver_calls_still_hold_back_the_urgent_services() {
+    let _w = booted();
+    let input = spawn("input", TaskPriority::Realtime);
+    let fs = spawn("zfs-server", TaskPriority::Normal);
+    with(fs, |t| t.service = Some(0x20));
+    let net = spawn("net", TaskPriority::Normal);
+    with(net, |t| t.service = Some(0x22));
+    assert!(begin_call(net, fake::ticks() + 100));
+    assert_eq!(yield_on(0), net);
+    block(net);
+    assert_ne!(yield_on(0), input, "a network call: the exclusion as before");
+    task::unblock_task(TaskId(net));
+    SCHEDULER.lock().end_handoff(net);
+    let _ = fs;
+}
+// w18-d end
+
 #[test]
 fn kernel_code_waits_while_another_task_holds_a_service_window() {
     let _w = booted();

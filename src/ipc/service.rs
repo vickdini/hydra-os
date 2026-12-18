@@ -770,6 +770,7 @@ fn hold_window_as(endpoint: u32, quiet: bool) -> WindowGuard {
             // the CPU the holder was waiting for until the timer took it away: about 200 ms
             // per request of a program writing a stick while the kernel's change task waited
             let mut looks = 0u32;
+            let mut registered = false; // w18-d
             loop {
                 let (holder, turn) = holders(|h| {
                     let mut wanted = WINDOW_WANTED.lock();
@@ -782,6 +783,13 @@ fn hold_window_as(endpoint: u32, quiet: bool) -> WindowGuard {
                     let turn = turn(&mut wanted, endpoint, me, quiet, holder.is_some());
                     (holder, turn)
                 });
+                // w18-d: a waiter (not a queued caller) for a holder that is not quiet is
+                // seen by kernel entries
+                let want = !quiet && holder == Some(false);
+                if want != registered {
+                    registered = want;
+                    x86_64::instructions::interrupts::without_interrupts(|| spin_waiter(me, endpoint, want));
+                }
                 match holder {
                     None if turn => break,
                     Some(false) => core::hint::spin_loop(),
@@ -797,6 +805,9 @@ fn hold_window_as(endpoint: u32, quiet: bool) -> WindowGuard {
                     }
                 }
                 crate::arch::smp::bkl_exit();
+            }
+            if registered {
+                x86_64::instructions::interrupts::without_interrupts(|| spin_waiter(me, endpoint, false)); // w18-d
             }
             if !was {
                 x86_64::instructions::interrupts::disable();
@@ -834,6 +845,65 @@ pub fn window_held_by_other(task: u64) -> bool {
         })
 }
 
+// w18-d begin: file-system and disk windows (see `Scheduler::io_exempt`)
+/// Whether `endpoint` is the file server's or a disk driver's: the calls through which
+/// the kernel waits for the disk, whose callers hold only locks whose waiters give up the
+/// kernel lock (docs/handoff-exclusion.md).
+pub fn is_io_endpoint(endpoint: u32) -> bool {
+    use crate::ipc::protocol::{ENDPOINT_BLOCK_DEV, ENDPOINT_NVME_DISK, ENDPOINT_USB_DISK, ENDPOINT_ZFS_SERVER};
+    matches!(primary_of(endpoint), ENDPOINT_ZFS_SERVER | ENDPOINT_BLOCK_DEV | ENDPOINT_NVME_DISK | ENDPOINT_USB_DISK)
+}
+
+/// Whether a task other than `task` holds a window (not quietly) that is not a file-system
+/// or disk window ([`is_io_endpoint`]).
+pub fn nonio_window_held_by_other(task: u64) -> bool {
+    WINDOWS_HELD.load(Ordering::Acquire) > 0
+        && holders(|h| {
+            let w = WINDOW_WAITERS.lock();
+            h.iter().any(|(e, (t, _, quiet))| *t != task && !*quiet && !w.contains(t) && !is_io_endpoint(*e))
+        })
+}
+
+/// Tasks waiting (spinning, outside the kernel lock) for a window another task holds, by
+/// `(task, endpoint)`. A waiter may hold kernel locks: while it waits for a window that is
+/// not a disk's, other tasks' kernel entries wait too, so that it has its turn before they
+/// can contend for its locks (the window waiters' race, docs/handoff-exclusion.md, step 2).
+static SPIN_WAITERS: Mutex<alloc::vec::Vec<(u64, u32)>> = Mutex::new(alloc::vec::Vec::new());
+/// How many [`SPIN_WAITERS`] wait for windows that are not disks' (a lock-free check).
+static NONIO_WAITERS: AtomicU32 = AtomicU32::new(0);
+
+/// Task `me` waits for `endpoint`'s window (`on`) or not.
+fn spin_waiter(me: u64, endpoint: u32, on: bool) {
+    let mut w = SPIN_WAITERS.lock();
+    let pos = w.iter().position(|&(t, _)| t == me);
+    match (on, pos) {
+        (true, None) => {
+            w.push((me, endpoint));
+            if !is_io_endpoint(endpoint) {
+                NONIO_WAITERS.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        (false, Some(i)) => {
+            let (_, e) = w.swap_remove(i);
+            if !is_io_endpoint(e) {
+                NONIO_WAITERS.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether any task waits for a window that is not a disk's.
+pub fn nonio_waiters() -> bool {
+    NONIO_WAITERS.load(Ordering::Acquire) > 0
+}
+
+/// Whether a task other than `me` waits for a window that is not a disk's.
+pub fn nonio_waiter_other(me: u64) -> bool {
+    nonio_waiters() && x86_64::instructions::interrupts::without_interrupts(|| SPIN_WAITERS.lock().iter().any(|&(t, e)| t != me && !is_io_endpoint(e)))
+}
+// w18-d end
+
 /// Releases the service windows task `id` holds (it ended in the middle of a call: it never
 /// resumes to drop its guards).
 pub fn release_windows(id: u64) {
@@ -845,6 +915,7 @@ pub fn release_windows(id: u64) {
         }
         WINDOW_WAITERS.lock().retain(|&t| t != id); // wave17 GB
         WINDOW_WANTED.lock().retain(|_, (t, _)| *t != id);
+        spin_waiter(id, 0, false); // w18-d
     })
 }
 

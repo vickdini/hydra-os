@@ -453,6 +453,10 @@ fn grace_waits(prio: TaskPriority, posix: bool) -> bool {
 }
 // w17-e end
 
+/// w18-d: whether file-system and disk calls let Linux tasks and urgent services run
+/// ([`Scheduler::io_exempt`]); off: the exclusion as before (a switch for tests).
+pub static IO_EXEMPT_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 /// Whether a driver call is in progress (mirrors [`Scheduler::handoffs`] for lock-free
 /// checks): its caller may hold kernel locks.
 static HANDOFF_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -493,7 +497,7 @@ fn wait_out(entry: bool) {
     // (w17-e: also, at a true entry, while urgent tasks the last call held back are let go
     // first; a grace that ran out is ended here)
     let grace_set = entry && URGENT_GRACE_UNTIL.load(core::sync::atomic::Ordering::Acquire) != 0 && grace_active(crate::arch::pit::now_ns());
-    if !handoff_active() && !crate::ipc::service::window_held_by_other(u64::MAX) && !grace_set {
+    if !handoff_active() && !crate::ipc::service::window_held_by_other(u64::MAX) && !grace_set && !(entry && crate::ipc::service::nonio_waiters()) {
         return;
     }
     let (me, prio, posix) = {
@@ -502,8 +506,11 @@ fn wait_out(entry: bool) {
     };
     let mut graced = false;
     // Whether this task must wait (`None`: not known now, the scheduler lock is busy)
+    // w18-d: at a true entry, also while another task waits for a window that is not a
+    // disk's: it may hold locks, and gets its turn first (see `service::nonio_waiter_other`)
+    let waiter_held = |me: u64| entry && crate::ipc::service::nonio_waiter_other(me);
     let mut blocked = || -> Option<bool> {
-        if !handoff_active() && !crate::ipc::service::window_held_by_other(me) {
+        if !handoff_active() && !crate::ipc::service::window_held_by_other(me) && !waiter_held(me) {
             // w17-e: urgent tasks first (this task holds no kernel locks yet)
             // (not one holding a window: the urgent tasks would wait for it in turn)
             let g = entry && grace_waits(prio, posix) && !crate::ipc::service::holds_window(me);
@@ -517,12 +524,13 @@ fn wait_out(entry: bool) {
         let in_call = x86_64::instructions::interrupts::without_interrupts(|| {
             // (Group 2: also a server that a participant waits on through a queued request,
             // as the network driver for net-server: it must answer, so it may enter)
+            // (w18-d: also a task file-system and disk calls do not hold back)
             SCHEDULER.try_lock().map(|s| {
                 s.handoffs.iter().flatten().any(|h| h.server == me || h.caller == me)
-                    || s.tasks.iter().position(|t| t.id.0 == me).is_some_and(|i| s.handoff_participant(i))
+                    || s.tasks.iter().position(|t| t.id.0 == me).is_some_and(|i| s.handoff_participant(i) || (!waiter_held(me) && s.io_exempt(i)))
             })
         })?;
-        Some(!in_call && !crate::ipc::service::holds_window(me) && (handoff_active() || crate::ipc::service::window_held_by_other(me)))
+        Some(!in_call && !crate::ipc::service::holds_window(me) && (handoff_active() || crate::ipc::service::window_held_by_other(me) || waiter_held(me)))
     };
     while blocked().unwrap_or(true) {
         // Waiting with interrupts on (the boot processor serves the devices the call may
@@ -563,6 +571,8 @@ struct Handoff {
     /// wave15 GR: a wait that is meant to run out (the supervisor watching a copy's
     /// progress): its end is not reported as a timeout
     quiet: bool,
+    /// w18-d: a call to the file server or a disk driver (see [`Scheduler::io_exempt`]).
+    io: bool,
 }
 
 impl Scheduler {
@@ -652,7 +662,8 @@ impl Scheduler {
     pub fn begin_handoff(&mut self, server: u64, deadline: u64) -> bool {
         let Some(slot) = self.handoffs.iter().position(|h| h.is_none()) else { return false };
         let caller = self.current_task_id().0;
-        self.handoffs[slot] = Some(Handoff { server, caller, deadline, quiet: false });
+        let io = self.tasks.iter().find(|t| t.id.0 == server).and_then(|t| t.service).is_some_and(crate::ipc::service::is_io_endpoint);
+        self.handoffs[slot] = Some(Handoff { server, caller, deadline, quiet: false, io });
         self.note_handoffs();
         self.block_current();
         true
@@ -755,6 +766,30 @@ impl Scheduler {
                 })
         })
     }
+
+    // w18-d begin: tasks that run during file-system and disk calls
+    /// Whether task `idx` may run in kernel mode (or, a Hydra service, at all) during the
+    /// driver calls in progress, outside them: every call in progress is to the file server
+    /// or a disk driver, every window another task holds is theirs, no low-memory release
+    /// is under way, and the task is a Linux task or an urgent service (input, display).
+    ///
+    /// The callers of such calls may hold only locks whose waiters give up the kernel lock
+    /// (`sync::YieldLock`: address spaces, descriptor tables, open files, page lists; see
+    /// docs/handoff-exclusion.md): a task contending for one of them waits outside the
+    /// kernel lock until the caller is done, instead of spinning under it. Faults read file
+    /// pages without the address space's lock, and closes release files after the table's
+    /// lock. Before, the exclusion held the input and display services and every woken Linux
+    /// task back for the length of each disk request (0.3-1 s pointer freezes while Firefox
+    /// started).
+    fn io_exempt(&self, idx: usize) -> bool {
+        let t = &self.tasks[idx];
+        IO_EXEMPT_ON.load(core::sync::atomic::Ordering::Relaxed)
+            && (t.personality.is_posix() || t.priority == TaskPriority::Realtime)
+            && self.handoffs.iter().flatten().all(|h| h.io)
+            && !crate::compat::linux::mm::shrinking()
+            && !crate::ipc::service::nonio_window_held_by_other(t.id.0)
+    }
+    // w18-d end
 
     /// Makes a task blocked in a driver call runnable again, and the next to run.
     ///
@@ -2427,6 +2462,8 @@ impl Scheduler {
             // (the participant check last: it searches the queued requests, and most of the
             // time no call is in progress)
             && !self.handoff_participant(idx)
+            // w18-d: file-system and disk calls hold back no Linux task and no urgent service
+            && !self.io_exempt(idx)
         {
             // Kernel code resumes only outside other tasks' driver calls, until their
             // callers have read the replies (it may use the same window or the locks those
