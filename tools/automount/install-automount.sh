@@ -26,9 +26,17 @@ fail() { echo "HYDRA-AUTOMOUNT FAILED ($*)"; exit 1; }
 [ "$(id -u)" = 0 ] || fail "not root"
 HERE=$(cd "$(dirname "$0")" && pwd)
 MARK="# Hydra (21-U, tools/automount/install-automount.sh)"
+# Files this script wrote start with $MARK (the helper: its own header); an admin's own file
+# in their place is kept, never overwritten or removed (review 1, M3).
+ours() { [ ! -e "$1" ] || head -n1 "$1" | grep -qF "$MARK" || { [ "$1" = /usr/local/bin/hydra-media-open ] && grep -q "group 21-U" "$1"; }; }
+put() { # put FILE: stdin into FILE unless it is someone else's
+    if ours "$1"; then cat > "$1"; else cat > /dev/null; echo "[automount] $1 is not this script's: kept"; fi
+}
 if [ "${1:-}" = "--remove" ]; then
-    rm -f /etc/xdg/kded_device_automounterrc /etc/xdg/hydra-media-openrc /usr/local/bin/hydra-media-open \
-        /etc/xdg/autostart/hydra-media-open.desktop
+    for f in /etc/xdg/kded_device_automounterrc /etc/xdg/hydra-media-openrc /usr/local/bin/hydra-media-open \
+        /etc/xdg/autostart/hydra-media-open.desktop; do
+        if ours "$f"; then rm -f "$f"; else echo "[automount] $f is not this script's: kept"; fi
+    done
     if [ -f /etc/xdg/kded5rc ] && grep -q "^$MARK" /etc/xdg/kded5rc; then
         # (only our block: from the mark to the next blank line)
         sed -i "/^$(printf '%s' "$MARK" | sed 's/[][\/.*^$]/\\&/g')/,/^$/d" /etc/xdg/kded5rc
@@ -40,9 +48,11 @@ fi
 [ -f "$HERE/hydra-media-open" ] || fail "hydra-media-open not next to this script"
 for p in python3 kreadconfig6 xdg-open; do command -v $p >/dev/null || fail "$p missing"; done
 python3 -c 'import dbus, dbus.mainloop.glib; from gi.repository import GLib' 2>/dev/null || fail "python3-dbus / python3-gi missing"
-[ -f /usr/lib/x86_64-linux-gnu/qt6/plugins/kf6/kded/device_automounter.so ] || fail "KDE's device_automounter module missing (plasma-desktop)"
+# (KDE's module, wherever Qt's plugin directory is)
+ls /usr/lib/*/qt6/plugins/kf6/kded/device_automounter.so /usr/lib/qt6/plugins/kf6/kded/device_automounter.so /usr/lib64/qt6/plugins/kf6/kded/device_automounter.so 2>/dev/null | grep -q . \
+    || fail "KDE's device_automounter module missing (plasma-desktop)"
 mkdir -p /etc/xdg/autostart
-cat > /etc/xdg/kded_device_automounterrc <<EOF
+put /etc/xdg/kded_device_automounterrc <<EOF
 $MARK: mount removable media when they are
 # plugged in (an encrypted one asks for its password first), never at login. Each user's own
 # ~/.config/kded_device_automounterrc (System Settings > Disks & Devices > Device Auto-Mount)
@@ -64,15 +74,16 @@ autoload[\$i]=true
 
 EOF
 fi
-cat > /etc/xdg/hydra-media-openrc <<EOF
+put /etc/xdg/hydra-media-openrc <<EOF
 $MARK: open the file manager on a stick
 # mounted within 3 minutes of being plugged in. A user's ~/.config/hydra-media-openrc with
 # OpenFileManager=false turns it off for that user.
 [General]
 OpenFileManager=true
 EOF
-install -m 755 "$HERE/hydra-media-open" /usr/local/bin/hydra-media-open
-cat > /etc/xdg/autostart/hydra-media-open.desktop <<EOF
+if ours /usr/local/bin/hydra-media-open; then install -m 755 "$HERE/hydra-media-open" /usr/local/bin/hydra-media-open; else echo "[automount] /usr/local/bin/hydra-media-open is not this script's: kept"; fi
+put /etc/xdg/autostart/hydra-media-open.desktop <<EOF
+$MARK
 [Desktop Entry]
 Type=Application
 Name=Open plugged-in drives
@@ -82,6 +93,8 @@ OnlyShowIn=KDE;
 NoDisplay=true
 X-KDE-autostart-phase=2
 EOF
-python3 -m py_compile /usr/local/bin/hydra-media-open 2>/dev/null || fail "hydra-media-open does not compile"
-rm -rf /usr/local/bin/__pycache__
+# (compiled to a throw-away file: nothing left next to it)
+t=$(mktemp); python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' \
+    /usr/local/bin/hydra-media-open "$t" 2>/dev/null; rc=$?; rm -f "$t"
+[ $rc = 0 ] || fail "hydra-media-open does not compile"
 echo "HYDRA-AUTOMOUNT OK"

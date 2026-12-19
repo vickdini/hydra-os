@@ -218,8 +218,7 @@ impl Table {
             };
             v.push(match dev {
                 Backing::Disk { disk, id, start, len, rdev } => {
-                    let part = ((rdev & 0xFF) | ((rdev >> 12) & 0xFFF00)) % 16;
-                    claim::Seen::Disk { disk: *disk, part: part as u32, id: *id, start: *start, len: *len }
+                    claim::Seen::Disk { disk: *disk, part: claim::part_of(*rdev), id: *id, start: *start, len: *len }
                 }
                 Backing::Dm { minor, id, .. } => claim::Seen::Dm { minor: *minor, id: *id, need: offset.saturating_add(t.len).saturating_mul(512) },
             });

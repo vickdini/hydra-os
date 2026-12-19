@@ -199,16 +199,21 @@ marked `w21-u`):
 - `src/compat/linux/dm/mod.rs` (20-K review LOW 1): `PARTS` guard + `part_guard()`;
   `load` re-checks the devices a table maps (`claim::recheck`: disks under the guard, mapped
   devices under `DEVS`) and stores the table before letting the guard go.
-  `src/compat/linux/blockdev.rs`: `BLKPG` takes the guard around `dm::holds` and the change.
+  A vanished or changed backing device fails with `ENODEV` (Linux `dm_get_device`), too
+  small with `EINVAL`; `claim::part_of` = minor % 16 (SCSI and NVMe 259).
+  `src/compat/linux/blockdev.rs`: `BLKPG` takes the guard around `dm::holds` and the change;
+  `BLKRRPART` takes it too and returns `EBUSY` while a partition of the disk is mapped.
   Host tests: host-w20-k `claim_tests.rs` (new), host-t28 (dm stub `part_guard`, `GUARD`,
-  `ASKED_UNGUARDED`; `tests/blockdev.rs` checks BLKPG asks under the guard).
+  `ASKED_UNGUARDED`; `tests/blockdev.rs` checks BLKPG and BLKRRPART ask under the guard).
+  `tools/automount/test_hydra_media_open.py`: host unittest of the helper's decisions (not
+  in `host_tests_all.py`; run `python tools/automount/test_hydra_media_open.py`).
 - Deploy (pool, outside the kernel): run as root in the Ubuntu root
   `bash tools/automount/install-automount.sh` (from a directory holding `hydra-media-open`;
   no packages: python3-dbus, python3-gi, kreadconfig6, xdg-open are there). It writes
   `/etc/xdg/kded_device_automounterrc`, `/etc/xdg/kded5rc` (`[Module-device_automounter]
   autoload[$i]=true`), `/etc/xdg/hydra-media-openrc`, `/usr/local/bin/hydra-media-open`,
   `/etc/xdg/autostart/hydra-media-open.desktop`. Takes effect at the next login.
-  `--remove` undoes it.
+  `--remove` undoes it. It writes or deletes only files carrying its first-line mark.
 - `.gitattributes`: `tools/automount/** text eol=lf` (the helper has no `.sh` name).
 - 20-K's `tools/bitlocker/kde-test.sh` / `kde-check.sh`: with the cleartext entries hidden
   the stick keeps its Places position (clicks 88 584; Safely Remove by its eject button

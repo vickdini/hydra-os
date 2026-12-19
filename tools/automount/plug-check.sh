@@ -44,6 +44,23 @@ bitlk)
 ejected)
   # after the stick's eject in Dolphin's Places panel: unmounted and locked (no mapping)
   o "after eject: mounted $(mnt /run/media/hydra/BITLKSTICK), mappings '$(ls /dev/mapper | grep -v control | tr '\n' ' ')'";;
+disable)
+  # review 1: automounting switched off as System Settings does it (AutomountEnabled), the
+  # module reloaded (what the next login does: it unloads itself)
+  sudo -u hydra kwriteconfig6 --file kded_device_automounterrc --group General --key AutomountEnabled false
+  u qdbus6 org.kde.kded6 /kded org.kde.kded6.unloadModule device_automounter >/dev/null
+  u qdbus6 org.kde.kded6 /kded org.kde.kded6.loadModule device_automounter >/dev/null; sleep 3
+  o "switched off: automounter loaded $(u qdbus6 org.kde.kded6 /kded org.kde.kded6.loadedModules | grep -c device_automounter)";;
+off)
+  # the plain stick plugged in again with automounting off: not mounted, no window
+  o "off: plain mounted $(mnt /run/media/hydra/PLAINSTICK), file manager $(pgrep -af dolphin | grep -c PLAINSTICK)";;
+installer)
+  # review 1, M3: an admin's own file in the installer's place is kept (install, --remove)
+  cd /tmp/am
+  printf '[General]\nOpenFileManager=false\n' > /etc/xdg/hydra-media-openrc
+  bash install-automount.sh | grep -c "hydra-media-openrc is not this script's: kept" | sed 's/^/PLUGCHK installer kept on install: /'
+  bash install-automount.sh --remove | tail -1 | sed 's/^/PLUGCHK installer: /'
+  o "installer after remove: admin file $(grep -c OpenFileManager=false /etc/xdg/hydra-media-openrc), ours $(ls /etc/xdg/kded_device_automounterrc /usr/local/bin/hydra-media-open /etc/xdg/autostart/hydra-media-open.desktop 2>/dev/null | wc -l), kded5rc block $(grep -c device_automounter /etc/xdg/kded5rc 2>/dev/null)";;
 final)
   o "internal mounted: $(grep -c "^$(blkid -L INTERNALFS) " /proc/self/mounts)"
   o "end";;

@@ -374,6 +374,13 @@ impl CharDevice for BlockFile {
                 if !admin() {
                     return EACCES;
                 }
+                // (w21-u, review 1 L1: not while a mapped device reads one of its partitions,
+                // as Linux refuses a rescan of a disk whose partitions are in use; under the
+                // partition guard, like BLKPG)
+                let _parts = super::dm::part_guard();
+                if (1..=15u32).any(|p| super::dm::holds(rdev(self.disk, p))) {
+                    return EBUSY;
+                }
                 match blockdev::reread(self.disk) {
                     Ok(()) => {
                         self.changed();

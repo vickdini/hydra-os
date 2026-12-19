@@ -9,17 +9,21 @@
 # listens to udisks2 on the system bus:
 #   - a block device that appears after the session started, on a drive that is removable
 #     or on USB (and not a system device), is "plugged" at that time;
-#   - when a file system is mounted below /run/media or /media whose block device is such
+#   - when a file system is mounted below /run/media/<this user>/ whose block device is such
 #     a plugged device, or the cleartext device of one (CryptoBackingDevice), within
 #     WINDOW seconds of the plug (time to type a password), the default file manager
-#     (xdg-open: Dolphin) is opened on the mount point, once per plug.
-# Internal disks never appear after the session started, and nothing is mounted here: a
-# stick mounted by hand (Dolphin, the device notifier) later than WINDOW opens nothing.
+#     (xdg-open: Dolphin) is opened on the mount point, once per plugged drive (a stick with
+#     several partitions opens one window).
+# Internal disks never appear after the session started, and nothing is mounted here. The
+# window opens only while KDE's automounting on plug-in is on (below); then a mount made by
+# hand within WINDOW of the plug (the automounter's password dialog cancelled, the stick
+# clicked in Dolphin) opens it too, the plug being what is answered. Later mounts open
+# nothing. Mounts of other users (another session, an RDP session) are not this user's.
 #
 # Switches (KDE config, read at each plug; a user's own file overrides /etc/xdg):
-#   kded_device_automounterrc [General] AutomountOnPlugin (System Settings > Disks &
-#     Devices > Device Auto-Mount, "when attached"): off -> nothing is mounted on plug and
-#     nothing is opened;
+#   kded_device_automounterrc [General] AutomountEnabled and AutomountOnPlugin (System
+#     Settings > Disks & Devices > Device Auto-Mount): either off -> nothing is mounted on
+#     plug and no window is opened;
 #   hydra-media-openrc [General] OpenFileManager=false -> mounted (and unlocked) but no
 #     window.
 import os
@@ -27,9 +31,12 @@ import subprocess
 import sys
 import time
 
-import dbus
-import dbus.mainloop.glib
-from gi.repository import GLib
+try:
+    import dbus
+    import dbus.mainloop.glib
+    from gi.repository import GLib
+except ImportError:  # (the host tests load this file without them)
+    dbus = GLib = None
 
 WINDOW = 180.0
 UD = "org.freedesktop.UDisks2"
@@ -55,6 +62,13 @@ def kconfig(file, key, default):
         return default == "true"
 
 
+def switches_on(read=kconfig):
+    """Whether a plug-in may open a window: KDE's automounting on, on plug-in, and ours."""
+    return (read("kded_device_automounterrc", "AutomountEnabled", "false")
+            and read("kded_device_automounterrc", "AutomountOnPlugin", "false")
+            and read("hydra-media-openrc", "OpenFileManager", "true"))
+
+
 def path_of(v):
     return str(v) if v is not None else "/"
 
@@ -68,39 +82,55 @@ def mount_points(v):
     return out
 
 
+def launch(mp):
+    """xdg-open on `mp`, in a session of its own; reaped by GLib when it ends."""
+    try:
+        p = subprocess.Popen(["xdg-open", mp], stdin=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        log("xdg-open: %s" % e)
+        return
+    if GLib is not None:
+        GLib.child_watch_add(GLib.PRIORITY_DEFAULT, p.pid, lambda pid, status: p.poll())
+
+
 class Watcher:
-    def __init__(self, bus):
+    """The decisions. `bus` None: no D-Bus (tests feed the signals themselves)."""
+
+    def __init__(self, bus, objects=None, user=None, now=time.monotonic, switches=switches_on, open_=launch):
         self.bus = bus
+        self.now, self.switches, self.open = now, switches, open_
+        if user is None:
+            import pwd
+            user = pwd.getpwuid(os.getuid()).pw_name
+        self.user = user
         self.props = {}  # object path -> {interface: {property: value}}
         self.plugged = {}  # block path -> time it appeared
-        self.opened = set()  # block paths (the plugged ones) a window was opened for
-        mgr = dbus.Interface(bus.get_object(UD, "/org/freedesktop/UDisks2"), "org.freedesktop.DBus.ObjectManager")
-        for p, ifs in mgr.GetManagedObjects().items():
+        self.opened = set()  # drive paths a window was opened for (this plug)
+        if objects is None:
+            mgr = dbus.Interface(bus.get_object(UD, "/org/freedesktop/UDisks2"), "org.freedesktop.DBus.ObjectManager")
+            objects = mgr.GetManagedObjects()
+        for p, ifs in objects.items():
             self.props[str(p)] = {str(i): dict(v) for i, v in ifs.items()}
-        bus.add_signal_receiver(self.added, "InterfacesAdded", "org.freedesktop.DBus.ObjectManager", UD)
-        bus.add_signal_receiver(self.removed, "InterfacesRemoved", "org.freedesktop.DBus.ObjectManager", UD)
-        bus.add_signal_receiver(self.changed, "PropertiesChanged", "org.freedesktop.DBus.Properties", UD,
-                                path_keyword="path")
-        log("watching %d objects" % len(self.props))
+        if bus is not None:
+            bus.add_signal_receiver(self.added, "InterfacesAdded", "org.freedesktop.DBus.ObjectManager", UD)
+            bus.add_signal_receiver(self.removed, "InterfacesRemoved", "org.freedesktop.DBus.ObjectManager", UD)
+            bus.add_signal_receiver(self.changed, "PropertiesChanged", "org.freedesktop.DBus.Properties", UD,
+                                    path_keyword="path")
+        log("watching %d objects as %s" % (len(self.props), self.user))
 
     def prop(self, path, iface, name, default=None):
         return self.props.get(path, {}).get(iface, {}).get(name, default)
 
-    def is_plug_device(self, path):
-        """A removable or USB drive's block device, not a system device."""
-        if self.prop(path, BLOCK, "HintSystem", True) or self.prop(path, BLOCK, "HintIgnore", False):
-            return False
-        drive = path_of(self.prop(path, BLOCK, "Drive"))
-        if drive == "/":
-            return False
-        if DRIVE not in self.props.get(drive, {}):
-            # (the drive not announced yet: asked directly)
-            try:
-                p = dbus.Interface(self.bus.get_object(UD, drive), "org.freedesktop.DBus.Properties").GetAll(DRIVE)
-                self.props.setdefault(drive, {})[DRIVE] = dict(p)
-            except dbus.DBusException:
-                return False
+    def drive_of(self, path):
+        return path_of(self.prop(path, BLOCK, "Drive"))
+
+    def drive_is_plug(self, drive):
         return bool(self.prop(drive, DRIVE, "Removable", False)) or self.prop(drive, DRIVE, "ConnectionBus", "") == "usb"
+
+    def mark_plugged(self, path, at):
+        if self.drive_is_plug(self.drive_of(path)):
+            self.plugged[path] = at
+            log("plugged " + path)
 
     def added(self, path, ifs):
         path = str(path)
@@ -109,9 +139,19 @@ class Watcher:
         for i, v in ifs.items():
             entry[str(i)] = dict(v)
         if path.startswith(BLOCKS) and new and BLOCK in entry:
-            if self.is_plug_device(path):
-                self.plugged[path] = time.monotonic()
-                log("plugged " + path)
+            at = self.now()
+            drive = self.drive_of(path)
+            if self.prop(path, BLOCK, "HintSystem", True) or self.prop(path, BLOCK, "HintIgnore", False) or drive == "/":
+                pass
+            elif DRIVE in self.props.get(drive, {}) or self.bus is None:
+                self.mark_plugged(path, at)
+            else:
+                # (the drive not announced yet: asked without blocking the signal handler)
+                def got(p, path=path, at=at, drive=drive):
+                    self.props.setdefault(drive, {})[DRIVE] = dict(p)
+                    self.mark_plugged(path, at)
+                dbus.Interface(self.bus.get_object(UD, drive), "org.freedesktop.DBus.Properties").GetAll(
+                    DRIVE, reply_handler=got, error_handler=lambda e: log("drive %s: %s" % (drive, e)))
         if FS in entry:
             self.check(path)
 
@@ -123,7 +163,7 @@ class Watcher:
         if not entry:
             self.props.pop(path, None)
             self.plugged.pop(path, None)
-            self.opened.discard(path)
+            self.opened.discard(path)  # (a drive object: its next plug opens again)
 
     def changed(self, iface, changed, invalidated, path=None):
         path, iface = str(path), str(iface)
@@ -135,7 +175,8 @@ class Watcher:
 
     def check(self, path):
         """`path` got a file system mount: open a window if it belongs to a fresh plug."""
-        mps = [m for m in mount_points(self.prop(path, FS, "MountPoints")) if m.startswith(("/run/media/", "/media/"))]
+        mine = "/run/media/%s/" % self.user
+        mps = [m for m in mount_points(self.prop(path, FS, "MountPoints")) if m.startswith(mine)]
         if not mps:
             return
         origin = path
@@ -143,36 +184,29 @@ class Watcher:
         if backing != "/":
             origin = backing
         t = self.plugged.get(origin)
-        if t is None or origin in self.opened or time.monotonic() - t > WINDOW:
+        drive = self.drive_of(origin)
+        if t is None or drive in self.opened or self.now() - t > WINDOW:
             log("mounted %s at %s: not a fresh plug" % (path, mps[0]))
             return
-        self.opened.add(origin)
-        if not kconfig("kded_device_automounterrc", "AutomountOnPlugin", "false"):
-            log("automount on plug is off")
-            return
-        if not kconfig("hydra-media-openrc", "OpenFileManager", "true"):
-            log("opening is off")
+        self.opened.add(drive)
+        if not self.switches():
+            log("switched off")
             return
         log("opening " + mps[0])
-        try:
-            subprocess.Popen(["xdg-open", mps[0]], stdin=subprocess.DEVNULL, start_new_session=True)
-        except OSError as e:
-            log("xdg-open: %s" % e)
+        self.open(mps[0])
 
 
 def main():
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
-    bus = None
-    for _ in range(30):  # udisks2 may start after the session
+    delay = 2
+    while True:  # udisks2 may start after the session, or restart
         try:
-            bus = dbus.SystemBus()
-            Watcher(bus)
+            Watcher(dbus.SystemBus())
             break
-        except dbus.DBusException as e:
+        except Exception as e:  # (anything: try again later)
             log("udisks2 not there yet: %s" % e)
-            time.sleep(2)
-    else:
-        return 1
+            time.sleep(delay)
+            delay = min(delay * 2, 60)
     GLib.MainLoop().run()
     return 0
 

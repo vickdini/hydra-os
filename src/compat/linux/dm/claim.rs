@@ -10,8 +10,9 @@
 //!
 //! Plain logic (no kernel calls), so the host tests (tests/host-w20-k) compile it.
 
-/// `ENXIO`: a device the table names is gone or is no longer what it was.
-pub const ENXIO: i64 = -6;
+/// `ENODEV`: a device the table names is gone or is no longer what it was (Linux's
+/// `dm_get_device` for a device it cannot find).
+pub const ENODEV: i64 = -19;
 /// `EINVAL`: a mapped device the table names is now smaller than the table needs.
 pub const EINVAL: i64 = -22;
 
@@ -52,7 +53,15 @@ pub trait Now {
     fn dm(&self, minor: u32) -> Option<(u64, Option<u64>)>;
 }
 
-/// Whether every device in `seen` is still what it was: `ENXIO` for one gone, replaced (a
+/// The partition number (0: the whole disk) of a disk's block device number `rdev` (`stat`
+/// encoding), for SCSI (`sdXN`, major 8) and NVMe (`nvmeXnYpN`, major 259) alike: Hydra gives
+/// each disk 16 minors, as `dm::backing_of` resolves them.
+pub fn part_of(rdev: u64) -> u32 {
+    let minor = (rdev & 0xFF) | ((rdev >> 12) & 0xFFF00);
+    (minor % 16) as u32
+}
+
+/// Whether every device in `seen` is still what it was: `ENODEV` for one gone, replaced (a
 /// new disk in the slot, a new device with the minor) or a partition moved or resized,
 /// `EINVAL` for a mapped device now too small for the table.
 pub fn recheck(seen: &[Seen], now: &impl Now) -> Result<(), i64> {
@@ -60,7 +69,7 @@ pub fn recheck(seen: &[Seen], now: &impl Now) -> Result<(), i64> {
         match *s {
             Seen::Disk { disk, part, id, start, len } => match now.disk(disk, part) {
                 Some((i, st, l)) if i == id && st == start && l == len => {}
-                _ => return Err(ENXIO),
+                _ => return Err(ENODEV),
             },
             Seen::Dm { minor, id, need } => match now.dm(minor) {
                 Some((i, Some(bytes))) if i == id => {
@@ -68,7 +77,7 @@ pub fn recheck(seen: &[Seen], now: &impl Now) -> Result<(), i64> {
                         return Err(EINVAL);
                     }
                 }
-                _ => return Err(ENXIO),
+                _ => return Err(ENODEV),
             },
         }
     }

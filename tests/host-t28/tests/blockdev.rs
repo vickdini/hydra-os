@@ -243,6 +243,20 @@ fn rereading_the_partition_table() {
     fake::with_disk(d, |fd| fd.fail = Some(-16));
     assert_eq!(f.ioctl(0x125F, 0), -16);
     fake::with_disk(d, |fd| fd.fail = None);
+    // w21-u (review 1, L1): not while a mapped device reads one of its partitions (EBUSY,
+    // the disk not asked), asked under the partition guard
+    {
+        use hydra_hosttests_t28::compat::linux::{blockdev::rdev, dm};
+        dm::HELD.lock().push(rdev(d, 3));
+        fake::DISK_OPS.with_borrow_mut(|v| v.clear());
+        let taken = dm::GUARD_TAKEN.load(core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(f.ioctl(0x125F, 0), -16);
+        assert!(fake::DISK_OPS.with_borrow(|v| v.is_empty()));
+        assert!(dm::GUARD_TAKEN.load(core::sync::atomic::Ordering::Relaxed) > taken);
+        assert_eq!(dm::ASKED_UNGUARDED.load(core::sync::atomic::Ordering::Relaxed), 0);
+        dm::HELD.lock().retain(|&r| r != rdev(d, 3));
+        assert_eq!(f.ioctl(0x125F, 0), 0);
+    }
     // wave15 GD: CAP_SYS_ADMIN held only inside a user namespace is not enough
     fake::IN_USERNS.set(true);
     assert_eq!(f.ioctl(0x125F, 0), EACCES);

@@ -15,7 +15,10 @@
 #      password typed: unlocked, mounted, Dolphin opens on it, Places lists the stick once
 #      (screen p3; the cleartext device has HintIgnore)
 #   4. the stick's eject in Dolphin's Places panel (screen p4): unmounted and locked
-#   5. the internal disk was never mounted
+#   5. automounting switched off (AutomountEnabled=false, the module reloaded as at a login):
+#      the plain stick plugged in again is not mounted and opens nothing (screen p5)
+#   6. the installer keeps an admin's own file (install and --remove)
+#   7. the internal disk was never mounted
 # Output: scratch/plugtest.log (serial log), scratch/plugtest-p*.png, PLUGCHK lines and
 # PLUG-TEST OK|FAIL. Screen positions are those of a 1280x800 desktop.
 R=/opt/u2604
@@ -61,7 +64,9 @@ STEPS=('~150' '%ctrl-alt-f1' '~4' '@hydra' '~2' '@hydra' '~4'
   '>click 675 407' '~2' '@anaconda' '%ret' '~35' "$(SHOT p3)"
   '%ctrl-alt-f1' '~4' "@$C bitlk 2>&1|grep PLUGCHK'" '~12' '%ctrl-alt-f2' '~6'
   '>click 143 583' '~20' "$(SHOT p4)"
-  '%ctrl-alt-f1' '~4' "@$C ejected 2>&1|grep PLUGCHK'" '~10' "@$C final 2>&1|grep PLUGCHK'" '~12'
+  '%ctrl-alt-f1' '~4' "@$C ejected 2>&1|grep PLUGCHK'" '~10' "@$C disable 2>&1|grep PLUGCHK'" '~15' '%ctrl-alt-f2' '~6'
+  "!drive_add 0 if=none,id=fat2,format=raw,file=/tmp/$TAG/fat.img" "$(PLUG fat2 fatstick2 HYDRAFAT0001)" '~35' "$(SHOT p5)"
+  '%ctrl-alt-f1' '~4' "@$C off 2>&1|grep PLUGCHK'" '~8' "@$C installer 2>&1|grep PLUGCHK'" '~15' "@$C final 2>&1|grep PLUGCHK'" '~12'
   "@linux chroot /ubuntu /usr/bin/bash -c 'echo hydra|sudo -S /sbin/poweroff -f'")
 ARGS=""; for a in "${STEPS[@]}"; do ARGS="$ARGS $(printf '%q' "$a")"; done
 chroot $R /usr/local/bin/vmslot /bin/bash -c "$RUN $ARGS > /tmp/$TAG/harness.txt 2>&1"
@@ -83,6 +88,11 @@ chk "unlocked: /dev/[a-z/-]*[^ ]* backing /org/freedesktop/UDisks2/block_devices
 chk "cleartext HintIgnore: *true"
 chk "bitlk file: hello from a BitLocker To Go stick"
 chk "after eject: mounted 0, mappings ''"
+chk "switched off: automounter loaded 0"
+chk "off: plain mounted 0, file manager 0"
+chk "installer kept on install: 1"
+chk "installer: HYDRA-AUTOMOUNT OK (removed)"
+chk "installer after remove: admin file 1, ours 0, kded5rc block 0"
 [ "$(echo "$L" | grep -c 'file manager on it: [1-9]')" = 2 ] || { echo "the file manager did not open twice"; ok=0; }
 echo "$L" | grep "internal mounted" | grep -qv "internal mounted: 0" && { echo "the internal disk was mounted"; ok=0; }
 [ "$(echo "$L" | grep -c 'internal mounted: 0')" = 3 ] || { echo "internal disk checks missing"; ok=0; }
