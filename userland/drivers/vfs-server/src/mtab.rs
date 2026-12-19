@@ -1937,6 +1937,12 @@ pub fn unseal(magic: u32, version: u32, b: &[u8]) -> Result<&[u8], i64> {
 /// index * 16 + partition, as Hydra names SCSI disks): Linux's mountinfo shows a fuseblk
 /// mount with its block device's numbers, and udisks2 finds a stick's mount (ntfs-3g,
 /// fusefatfs, exfat-fuse) only through them. `None` for other mounts and sources.
+///
+/// w20-k (review 1): by name only (`/dev/sdXN`, `/dev/dm-N`). These tables hold no FUSE
+/// mount today ([`MountTables`]' `mount_new` refuses FUSE types; the initial namespace's
+/// FUSE mounts are the kernel's list, whose mountinfo shows the device vfs-server's walk
+/// of the source found, links such as `/dev/mapper/NAME` and `/dev/disk/by-*` followed:
+/// `mountcalls::fuseblk_source`).
 pub fn fuseblk_dev(fstype: &str, source: &str) -> Option<(u32, u32)> {
     if fstype != "fuseblk" && !fstype.starts_with("fuseblk.") {
         return None;

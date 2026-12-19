@@ -440,6 +440,11 @@ pub mod compat {
             pub fn open(_minor: u64, _flags: u32) -> Result<Arc<dyn super::chardev::CharDevice>, i64> {
                 Err(-6)
             }
+            /// Block devices a test marks as mapped (`BLKPG` refuses to change them).
+            pub static HELD: spin::Mutex<Vec<u64>> = spin::Mutex::new(Vec::new());
+            pub fn holds(rdev: u64) -> bool {
+                HELD.lock().contains(&rdev)
+            }
         }
 
         /// *stub* System call tracing switch (`linux trace`).

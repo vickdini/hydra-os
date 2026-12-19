@@ -36,6 +36,7 @@ const EINVAL: i64 = -22;
 const EACCES: i64 = -13;
 const ENOTTY: i64 = -25;
 const EIO: i64 = -5;
+const EBUSY: i64 = -16;
 
 /// Major number of SCSI disks.
 pub const SD_MAJOR: u64 = 8;
@@ -220,6 +221,11 @@ impl BlockFile {
         let pno = i32::from_le_bytes(p[16..20].try_into().unwrap());
         if start < 0 || len < 0 || pno <= 0 {
             return EINVAL;
+        }
+        // w20-k (review 1): a partition a mapped device reads (an unlocked BitLocker volume)
+        // is not deleted or resized under it (Linux: the claim makes it busy)
+        if (op == 2 || op == 3) && pno <= 15 && super::dm::holds(rdev(self.disk, pno as u32)) {
+            return EBUSY;
         }
         match blockdev::blkpg(self.disk, op, pno as u32, start as u64, len as u64) {
             Ok(()) => {

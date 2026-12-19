@@ -30,9 +30,16 @@
 //! The keys are wiped when a [`Crypter`] goes (the `aes` crate's round keys with its
 //! `zeroize` feature, the raw key in a [`Secret`]); nothing here prints a key.
 //!
-//! On x86-64 the `aes` crate uses AES-NI when the CPU has it (its SSE registers: the system
-//! call and trap entries save and restore every thread's whole FPU state, and no key or block
-//! stays in a register across a wait), else its constant-time software AES.
+//! The kernel uses the `aes` crate's constant-time (bitsliced) software AES only: the kernel
+//! target is soft-float, and the crate's AES-NI backend (SSE registers, `target_feature`
+//! detection) does not build or run there. `.cargo/config.toml` sets `--cfg aes_force_soft`
+//! for the UEFI target; a `RUSTFLAGS` or `build.rustflags` setting replaces that list
+//! silently, so the build stops below unless the cfg is set (review 1). The host tests run
+//! with and without it (the crate's AES-NI path on the host must agree with the soft one).
+
+// The `aes` crate's AES-NI backend on the soft-float kernel target: refuse to build.
+#[cfg(all(target_os = "uefi", not(aes_force_soft)))]
+compile_error!("dm-crypt: build the kernel with `--cfg aes_force_soft` (.cargo/config.toml sets it; RUSTFLAGS or build.rustflags replace that list: add it there too)");
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -53,6 +60,10 @@ impl Secret {
     /// The bytes.
     pub fn bytes(&self) -> &[u8] {
         &self.0
+    }
+    /// The bytes, to change in place (a scratch buffer of plaintext; the length stays).
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.0
     }
 }
 

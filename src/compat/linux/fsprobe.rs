@@ -11,7 +11,9 @@
 //! - exFAT: `EXFAT   ` at byte 3; the UUID is the 32-bit volume serial (`XXXX-XXXX`); the
 //!   label is the root directory's volume label entry (type 0x83).
 //! - BitLocker (w20-k, as libblkid's `bitlocker.c`): `-FVE-FS-` (Vista, Windows 7+) or
-//!   `MSWIN4.1` with BitLocker's GUID (To Go) at byte 3; `TYPE=BitLocker`, `USAGE=crypto`;
+//!   `MSWIN4.1` (To Go) after the boot jump; a Windows 7+ or To Go volume only when the
+//!   metadata block its boot sector points to (byte 176, To Go 440) starts `-FVE-FS-` (the
+//!   boot sector's GUID is not checked, as blkid); `TYPE=BitLocker`, `USAGE=crypto`;
 //!   the version, UUID (volume identifier) and label (the description entry, e.g.
 //!   `DESKTOP-1 E: 19/12/2026`) from the FVE metadata block the boot sector points to.
 

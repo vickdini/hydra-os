@@ -196,9 +196,11 @@ pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() < NAME_LEN && !name.contains('/') && name != "." && name != ".." && !name.chars().any(|c| c.is_control())
 }
 
-/// Whether `uuid` may be a device's UUID (any printable text shorter than the field).
+/// Whether `uuid` may be a device's UUID (printable text shorter than the field). Review 1:
+/// no `/` either (Linux takes one, and udev escapes it in `/dev/disk/by-id/dm-uuid-*`; here
+/// the kernel makes that link, and cryptsetup and LVM never put one in a UUID).
 pub fn valid_uuid(uuid: &str) -> bool {
-    uuid.len() < UUID_LEN && !uuid.chars().any(|c| c.is_control())
+    uuid.len() < UUID_LEN && !uuid.contains('/') && !uuid.chars().any(|c| c.is_control())
 }
 
 /// One `DM_TABLE_LOAD` target: start, length, type, parameters.
@@ -254,9 +256,16 @@ pub struct Out {
 }
 
 impl Out {
-    /// Empty records with `cap` bytes of room.
+    /// Empty records with `cap` bytes of room (allocated now: a table status holds a key, and
+    /// a buffer that grew would leave copies in freed memory, review 1).
     pub fn new(cap: usize) -> Out {
-        Out { buf: Vec::new(), cap, full: false }
+        Out { buf: Vec::with_capacity(cap), cap, full: false }
+    }
+}
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        super::crypt::wipe(&mut self.buf);
     }
 }
 

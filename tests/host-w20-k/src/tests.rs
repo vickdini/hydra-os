@@ -249,6 +249,19 @@ fn layouts_must_be_contiguous_and_aligned() {
     assert!(table::check_layout(&[c(0, 16)]).is_ok());
     assert!(table::check_layout(&[z(0, 4), c(4, 16)]).is_err());
     assert!(table::check_layout(&[c(0, 12)]).is_err());
+    // review 1: byte offsets fit in 64 bits
+    assert_eq!(table::check_layout(&[z(0, u64::MAX / 512)]).unwrap(), u64::MAX / 512);
+    assert!(table::check_layout(&[z(0, u64::MAX / 512 + 1)]).is_err());
+    assert!(table::check_layout(&[z(0, u64::MAX / 512), z(u64::MAX / 512, 1)]).is_err());
+}
+
+#[test]
+fn crypt_status_line_and_key_text() {
+    let key = "0123456789abcdef".repeat(4);
+    let t = table::parse_target(0, 16, "crypt", &format!("aes-xts-plain64 {} 7 8:1 32 2 sector_size:4096 iv_large_sectors", key)).unwrap();
+    let table::Kind::Crypt(p) = &t.kind else { panic!("not crypt") };
+    let s = table::crypt_status(p, "8:1");
+    assert_eq!(s, format!("aes-xts-plain64 {} 7 8:1 32 2 sector_size:4096 iv_large_sectors", key));
 }
 
 // ---- the ioctl layout
@@ -286,6 +299,8 @@ fn names_are_checked() {
     assert!(!io::valid_name(&"n".repeat(128)));
     assert!(io::valid_uuid(""));
     assert!(!io::valid_uuid(&"u".repeat(129)));
+    assert!(!io::valid_uuid("CRYPT-BITLK-x/../../y"));
+    assert!(io::valid_uuid("CRYPT-BITLK-c4c7b81b-4ef6-4dc1-9a51-8a5e8e7b9e6c-bl"));
 }
 
 /// A `DM_TABLE_LOAD` block as libdevmapper lays it out: each spec, its NUL-terminated

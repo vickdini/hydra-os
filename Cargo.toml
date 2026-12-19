@@ -21,3 +21,7 @@ panic = "abort"
 
 [profile.release]
 panic = "abort"
+
+# w20-k: dm-crypt checks the aes crate's `aes_force_soft` cfg (.cargo/config.toml sets it for the kernel)
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(aes_force_soft)"] }

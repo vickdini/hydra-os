@@ -160,14 +160,25 @@ area that 20-K changed (small, marked `w20-k`):
   udev records and uevents (`dm_write`, `dm_unwrite`, `dm_unwrite_links`, `dm_announce`).
 - `src/compat/linux/fsprobe.rs`: BitLocker probe (`bitlocker`, `bitlocker_metadata`), `usage`.
 - `src/compat/linux/fuse.rs`, `userland/drivers/vfs-server/src/mtab.rs` (`fuseblk_dev`):
-  `/dev/dm-N` is 253:N in mountinfo (udisks2 matches mounts by device number).
+  `/dev/dm-N` (and in the kernel `/dev/mapper/NAME`) is 253:N in mountinfo (udisks2 matches
+  mounts by device number).
+- Review 1, the initial namespace's fuseblk mounts: `src/ipc/protocol.rs` `LxNs0Fuse`'s `pad`
+  is now `blk` (the source's block device, `stat` encoding, 0: none), filled by vfs-server's
+  `mountcalls::fuseblk_source` (walk of the source, links followed); `src/lx/fileh.rs` passes
+  it to `fuse::ns0_record` (new last argument); `fuse::Ns0Mount` has `blk` and `blk_dev()`,
+  used by `ns0_mountinfo_text`, `fuse::dev` and `mount::vfs_table`. Host tests: t26
+  (`fuse_left.rs`), t30 (`lx_fileh.rs`, the `ns0_record` stub).
+- Review 1: `src/compat/linux/proc.rs` `fatal_signal_pending()` (SIGKILL pending: dm's wait
+  on a suspended device); `src/compat/linux/blockdev.rs` `BLKPG` delete/resize of a partition
+  a dm table maps is `EBUSY` (`dm::holds`; t28's dm stub has `HELD`/`holds`).
 - `userland/drivers/lx-proc/src/procfs/{path,mod}.rs`: `/proc/devices` lists
   `253 device-mapper`; new `/proc/misc` (`229 fuse`, `236 device-mapper`; libdevmapper reads it).
 - `Cargo.toml`: `aes` 0.8 (zeroize) and `sha2` 0.10 (no default features); `Cargo.lock`.
 - `.cargo/config.toml`: `[target.x86_64-unknown-uefi] rustflags = ["--cfg", "aes_force_soft"]`
   (the aes crate's AES-NI code does not build for the soft-float kernel target: LLVM "Do not
-  know how to split the result of this operator"). A `RUSTFLAGS` environment variable would
-  replace it.
+  know how to split the result of this operator"). A `RUSTFLAGS` environment variable or a
+  `build.rustflags` setting replaces it: `dm/crypt.rs` then stops the kernel build with a
+  `compile_error!` (add `--cfg aes_force_soft` to them).
 - `tests/host-t28/src/lib.rs`: a `compat::linux::dm` stub (blockdev/chardev/devices call it).
 - New suite test `tests/linux/dm_test.c` (esp/bin/dm.elf: `gcc -O1 -w -pthread dm_test.c -o
   dm.elf` in the Ubuntu root; root, uses the suite's blank second disk like blockdev): for

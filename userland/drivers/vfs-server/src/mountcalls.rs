@@ -228,6 +228,7 @@ fn ns0_mount(cx: &Cx, admin: bool) -> Result<i64, i64> {
     if fstype.len() > LX_NS0FUSE_NAME_MAX || source.len() > LX_NS0FUSE_NAME_MAX {
         return Err(EINVAL);
     }
+    let blk = fuseblk_source(&k, c, &fstype, &source);
     let conn = crate::fuse::mount_conn(v as u32, (uid, gid, other), c)?;
     let root = crate::fuse::wire::ino(conn, 1);
     let mut m = LxNs0Fuse {
@@ -242,7 +243,7 @@ fn ns0_mount(cx: &Cx, admin: bool) -> Result<i64, i64> {
         path_len: text.len().min(LX_FH_PATH_MAX) as u32,
         fstype_len: fstype.len().min(LX_NS0FUSE_NAME_MAX) as u32,
         source_len: source.len().min(LX_NS0FUSE_NAME_MAX) as u32,
-        pad: 0,
+        blk,
         path: [0; LX_FH_PATH_MAX],
         fstype: [0; LX_NS0FUSE_NAME_MAX],
         source: [0; LX_NS0FUSE_NAME_MAX],
@@ -256,6 +257,22 @@ fn ns0_mount(cx: &Cx, admin: bool) -> Result<i64, i64> {
     }
     hydra_rt::println!("[vfs-server] FUSE connection {} mounted on {} (initial namespace)", conn, core::str::from_utf8(&text).unwrap_or("?"));
     Ok(0)
+}
+
+/// w20-k (review 1): the block device (as `stat` encodes it, 32 bits) a `fuseblk` mount's
+/// `source` names, walked as the caller with links followed (`/dev/mapper/NAME`,
+/// `/dev/disk/by-id/dm-name-*`, `/dev/disk/by-uuid/*`, as Linux's mountinfo shows the
+/// device the path resolves to); 0: not a fuseblk mount, not a block node, not found. The
+/// kernel's mountinfo shows it (`LxNs0Fuse::blk`); it falls back to the source's name.
+fn fuseblk_source(k: &ctxt::Call, c: &crate::proto::LxCall, fstype: &[u8], source: &[u8]) -> u32 {
+    if !(fstype == b"fuseblk" || fstype.starts_with(b"fuseblk.")) || !source.starts_with(b"/") {
+        return 0;
+    }
+    let Ok(start) = k.start(c, source) else { return 0 };
+    match crate::walk::walk(&k.w, &k.who, start, source, 0) {
+        Ok(crate::walk::Walked::Found { attr, .. }) if attr.mode & 0o170000 == 0o060000 => u32::try_from(attr.rdev).unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// `umount2(target, flags)` in the initial namespace: only a FUSE mount (fusermount3 -u).

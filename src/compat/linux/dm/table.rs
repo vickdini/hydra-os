@@ -179,6 +179,11 @@ pub fn check_layout(targets: &[TargetSpec]) -> Result<u64, &'static str> {
             }
         }
         next = t.start.checked_add(t.len).ok_or("table too large")?;
+        // (review 1: every byte offset of the device fits in 64 bits, so the I/O paths'
+        // sector * 512 cannot overflow)
+        if next > u64::MAX / 512 {
+            return Err("table too large");
+        }
     }
     if targets.is_empty() {
         return Err("empty table");
@@ -187,10 +192,11 @@ pub fn check_layout(targets: &[TargetSpec]) -> Result<u64, &'static str> {
 }
 
 /// The status line of a crypt target (`STATUSTYPE_TABLE`), as Linux shows it; `dev` is the
-/// device's `major:minor`.
+/// device's `major:minor`. Review 1: the line holds the key in hex, so it is built in one
+/// allocation that never grows (no copy left behind in freed memory) and the hex copy is
+/// wiped; the caller wipes the line.
 pub fn crypt_status(c: &CryptParams, dev: &str) -> String {
-    let key = if c.key.bytes().is_empty() { String::from("-") } else { crypt::hex(c.key.bytes()) };
-    let mut s = alloc::format!("{} {} {} {} {}", c.cipher, key, c.iv_offset, dev, c.offset);
+    use core::fmt::Write;
     let mut opts: Vec<String> = SWITCHES.iter().filter(|o| c.flags.contains(o)).map(|o| String::from(*o)).collect();
     if c.sector_size != 512 {
         opts.push(alloc::format!("sector_size:{}", c.sector_size));
@@ -198,12 +204,18 @@ pub fn crypt_status(c: &CryptParams, dev: &str) -> String {
     if c.iv_large {
         opts.push(String::from("iv_large_sectors"));
     }
+    let mut key = if c.key.bytes().is_empty() { String::from("-") } else { crypt::hex(c.key.bytes()) };
+    // (two u64 numbers of 20 digits, the option count, the spaces)
+    let room = c.cipher.len() + key.len() + dev.len() + 2 * 20 + 24 + opts.iter().map(|o| o.len() + 1).sum::<usize>();
+    let mut s = String::with_capacity(room);
+    let _ = write!(s, "{} {} {} {} {}", c.cipher, key, c.iv_offset, dev, c.offset);
     if !opts.is_empty() {
-        s.push_str(&alloc::format!(" {}", opts.len()));
+        let _ = write!(s, " {}", opts.len());
         for o in opts {
             s.push(' ');
             s.push_str(&o);
         }
     }
+    crypt::wipe(unsafe { key.as_bytes_mut() });
     s
 }

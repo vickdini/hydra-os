@@ -1790,6 +1790,7 @@ fn ns0fuse(sub: u64, a: u64, own: &dyn Fn(u64) -> bool) -> i64 {
                 text(&m.source, m.source_len, LX_NS0FUSE_NAME_MAX),
                 m.flags,
                 (m.uid, m.gid, m.other != 0),
+                u64::from(m.blk), // w20-k (review 1)
             );
             0
         }

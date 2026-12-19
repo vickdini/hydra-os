@@ -2215,6 +2215,17 @@ pub fn delivery_maybe(tid: u64, pid: u64) -> bool {
     }
 }
 
+// w20-k (review 1) begin
+/// Whether the calling thread's process has `SIGKILL` pending (a wait Linux makes
+/// uninterruptible but killable ends: a request queued on a suspended mapped device).
+/// `false` when the process table is busy (the caller asks again).
+pub fn fatal_signal_pending() -> bool {
+    let (tid, pid) = current_ids();
+    let Some(procs) = PROCS.try_lock() else { return false };
+    procs.get(&pid).is_some_and(|p| (p.pending | p.threads.get(&tid).map_or(0, |t| t.pending)) & (1 << (SIGKILL - 1)) != 0)
+}
+// w20-k end
+
 /// Returns `true` if the calling thread has an unblocked pending signal (blocking syscalls poll this).
 ///
 /// # Returns

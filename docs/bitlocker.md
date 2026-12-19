@@ -125,9 +125,13 @@ description ("DESKTOP-X F: 7/3/2019") as label.
 One fix the desktop needed besides the device mapper: udisks2 mounts the cleartext device by
 its `/dev/mapper/NAME`, and finds a mount by the device number in `/proc/self/mountinfo`; the
 FUSE mounts (ntfs-3g, Hydra's FAT helper) named an anonymous `0:N` for that source, so udisks2
-never saw the mount and Solid retried it (four mounts of one stick). `fuse.rs`'s
-`fuseblk_dev` now gives such a mount 253:N. (vfs-server's copy of `fuseblk_dev`, for mounts in
-other namespaces, knows `/dev/dm-N` only.)
+never saw the mount and Solid retried it (four mounts of one stick). Since review 1 vfs-server,
+which makes the initial namespace's FUSE mounts, walks a `fuseblk` mount's source as the
+caller (links followed: `/dev/mapper/NAME`, `/dev/disk/by-id/dm-name-*`, `/dev/disk/by-uuid/*`)
+and hands the block device's number to the kernel with the mount (`LxNs0Fuse::blk`); the
+kernel's mountinfo and `stat` show it (`Ns0Mount::blk_dev`), else the number the source's name
+gives (`fuse.rs`'s `fuseblk_dev`: `/dev/sdXN`, `/dev/dm-N`, `/dev/mapper/NAME`). Mounts in other
+namespaces (the kernel's tables; vfs-server's tables take no FUSE mount) go by the name only.
 
 ## Limits
 
@@ -142,6 +146,16 @@ other namespaces, knows `/dev/dm-N` only.)
   VM (`check.sh` reads 100 MB in 5 s, Elephant in 9-10 s). AES-NI through inline assembly would
   be several times faster (the kernel saves the FPU state at traps).
 - Discards (TRIM) are not passed through.
+- A device's UUID may not hold `/` (Linux takes one and udev escapes it in
+  `/dev/disk/by-id/dm-uuid-*`; cryptsetup and LVM never use one). A command naming a device
+  by more than one of UUID, name and number is `ENXIO`, as Linux.
+- A request on a suspended device waits; only `SIGKILL` ends the wait (`EINTR`), as Linux's
+  killable wait. A deferred remove that a holding table blocked happens when that table goes.
+  `BLKPG` does not delete or resize a partition a mapping reads (`EBUSY`); `BLKRRPART` is not
+  checked.
+- The kernel's AES is always the software one: `--cfg aes_force_soft` comes from
+  `.cargo/config.toml`, and a build with `RUSTFLAGS` or `build.rustflags` (which replace it)
+  stops with a `compile_error!` unless they add it.
 
 ## NUC (needs a person)
 

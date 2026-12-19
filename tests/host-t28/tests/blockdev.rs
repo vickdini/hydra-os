@@ -307,6 +307,22 @@ fn blkpg_adds_and_removes_partitions() {
     // The disk refuses
     fake::with_disk(d, |fd| fd.fail = Some(-16));
     assert_eq!(f.ioctl(0x1269, p(&mut arg)), -16);
+    fake::with_disk(d, |fd| fd.fail = None);
+    // w20-k (review 1): a partition a mapped device reads is not deleted or resized (EBUSY,
+    // before the disk is asked); adding is not refused
+    use hydra_hosttests_t28::compat::linux::{blockdev::rdev, dm};
+    dm::HELD.lock().push(rdev(d, 2));
+    fake::DISK_OPS.with_borrow_mut(|v| v.clear());
+    for op in [2u32, 3] {
+        let mut a = arg;
+        a[0..4].copy_from_slice(&op.to_le_bytes());
+        assert_eq!(f.ioctl(0x1269, p(&mut a)), -16);
+    }
+    assert!(fake::DISK_OPS.with_borrow(|v| v.is_empty()));
+    dm::HELD.lock().retain(|&r| r != rdev(d, 2));
+    let mut a = arg;
+    a[0..4].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(f.ioctl(0x1269, p(&mut a)), 0);
     fake::CAPS.set(Some(0));
 }
 

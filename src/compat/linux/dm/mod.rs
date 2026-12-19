@@ -55,6 +55,7 @@ const MAX_DEPTH: u32 = 8;
 const CHUNK: usize = 256 * 1024;
 
 const EPERM: i64 = -1;
+const EINTR: i64 = -4;
 const EIO: i64 = -5;
 const ENXIO: i64 = -6;
 const EBADF: i64 = -9;
@@ -304,14 +305,15 @@ fn crypt_read(c: &crypt::Crypter, p: &table::CryptParams, dev: &Backing, rel: u6
     let cs = c.sector_size as u64;
     let a = rel - rel % cs;
     let e = (rel + buf.len() as u64).div_ceil(cs) * cs;
-    let mut tmp = alloc::vec![0u8; ((e - a) as usize).min(CHUNK)];
+    // (plaintext: wiped on every way out, an early error's too)
+    let mut tmp = crypt::Secret::new(alloc::vec![0u8; ((e - a) as usize).min(CHUNK)]);
     let mut at = a;
     while at < e {
         let len = ((e - at) as usize).min(CHUNK);
-        let t = &mut tmp[..len];
+        let t = &mut tmp.bytes_mut()[..len];
         dev.read(p.offset * 512 + at, t, depth)?;
         for (k, sec) in t.chunks_exact_mut(cs as usize).enumerate() {
-            let s512 = p.iv_offset + (at + k as u64 * cs) / 512;
+            let s512 = p.iv_offset.wrapping_add((at + k as u64 * cs) / 512);
             c.decrypt_sector(c.iv_sector(s512), sec);
         }
         // the part of [at, at+len) inside [rel, rel+buf.len())
@@ -322,7 +324,6 @@ fn crypt_read(c: &crypt::Crypter, p: &table::CryptParams, dev: &Backing, rel: u6
         }
         at += len as u64;
     }
-    crypt::wipe(&mut tmp);
     Ok(())
 }
 
@@ -333,11 +334,12 @@ fn crypt_write(c: &crypt::Crypter, p: &table::CryptParams, dev: &Backing, rel: u
     let end = rel + data.len() as u64;
     let a = rel - rel % cs;
     let e = end.div_ceil(cs) * cs;
-    let mut tmp = alloc::vec![0u8; ((e - a) as usize).min(CHUNK)];
+    // (plaintext: wiped on every way out, an early error's too)
+    let mut tmp = crypt::Secret::new(alloc::vec![0u8; ((e - a) as usize).min(CHUNK)]);
     let mut at = a;
     while at < e {
         let len = ((e - at) as usize).min(CHUNK);
-        let t = &mut tmp[..len];
+        let t = &mut tmp.bytes_mut()[..len];
         let last = at + len as u64 - cs;
         // the first and last sectors of this piece, when the data does not cover them
         for s in [at, last] {
@@ -345,20 +347,19 @@ fn crypt_write(c: &crypt::Crypter, p: &table::CryptParams, dev: &Backing, rel: u
                 let o = (s - at) as usize;
                 let sec = &mut t[o..o + cs as usize];
                 dev.read(p.offset * 512 + s, sec, depth)?;
-                c.decrypt_sector(c.iv_sector(p.iv_offset + s / 512), sec);
+                c.decrypt_sector(c.iv_sector(p.iv_offset.wrapping_add(s / 512)), sec);
             }
         }
         let from = at.max(rel);
         let to = (at + len as u64).min(end);
         t[(from - at) as usize..(to - at) as usize].copy_from_slice(&data[(from - rel) as usize..(to - rel) as usize]);
         for (k, sec) in t.chunks_exact_mut(cs as usize).enumerate() {
-            let s512 = p.iv_offset + (at + k as u64 * cs) / 512;
+            let s512 = p.iv_offset.wrapping_add((at + k as u64 * cs) / 512);
             c.encrypt_sector(c.iv_sector(s512), sec);
         }
         dev.write(p.offset * 512 + at, t, depth)?;
         at += len as u64;
     }
-    crypt::wipe(&mut tmp);
     Ok(())
 }
 
@@ -392,6 +393,13 @@ pub fn live() -> Vec<(u32, String, String)> {
     DEVS.lock().iter().map(|d| (d.minor, d.name.clone(), d.uuid.clone())).collect()
 }
 
+/// Whether block device `rdev` (as `stat` encodes it) is mapped by a device's table, live or
+/// loaded (review 1: `BLKPG` may not delete or resize a partition under a mapping, `EBUSY`
+/// as Linux's `bd_claim`).
+pub fn holds(rdev: u64) -> bool {
+    DEVS.lock().iter().any(|m| m.live.iter().chain(m.inactive.iter()).any(|t| t.deps().contains(&rdev)))
+}
+
 /// The minor of the mapped device named `name` (`/dev/mapper/<name>`).
 pub fn minor_by_name(name: &str) -> Option<u32> {
     DEVS.lock().iter().find(|d| d.name == name).map(|d| d.minor)
@@ -408,6 +416,8 @@ fn device_bytes(minor: u32, id: u64) -> Option<u64> {
 
 /// The live table of device `minor` (still `id`) for a request, counted in flight; waits
 /// while the device is suspended (as Linux queues the request). `None` table: `ENXIO`.
+/// Review 1: the wait ends with `EINTR` when the caller is killed (Linux's wait is
+/// uninterruptible but killable; other signals wait on, a read is not cut short by them).
 fn begin_io(minor: u32, id: u64) -> Result<(Arc<Table>, Arc<AtomicU32>), i64> {
     let mut waited = 0u32;
     loop {
@@ -420,7 +430,10 @@ fn begin_io(minor: u32, id: u64) -> Result<(Arc<Table>, Arc<AtomicU32>), i64> {
                 return Ok((t, m.inflight.clone()));
             }
         }
-        waited += 1;
+        if super::proc::fatal_signal_pending() {
+            return Err(EINTR);
+        }
+        waited = waited.saturating_add(1);
         crate::task::sleep_ms(if waited < 100 { 2 } else { 20 });
     }
 }
@@ -496,13 +509,18 @@ fn resolve_dev(d: &table::DevRef) -> Result<Backing, i64> {
 
 /// Builds a table from `DM_TABLE_LOAD`'s targets.
 fn build_table(raw: Vec<io::RawTarget>, ro: bool) -> Result<Table, i64> {
-    let mut specs = Vec::new();
+    // (the parameter texts may hold a key: every one is parsed and wiped before an error
+    // returns, review 1)
+    let mut parsed = Vec::with_capacity(raw.len());
     for (start, len, ty, params) in raw {
         let mut p = params;
         let r = table::parse_target(start, len, &ty, &p);
-        // (the parameter text may hold a key)
         crypt::wipe(unsafe { p.as_bytes_mut() });
         p.clear();
+        parsed.push((ty, r));
+    }
+    let mut specs = Vec::with_capacity(parsed.len());
+    for (ty, r) in parsed {
         specs.push(r.map_err(|why| {
             say_refused(&ty, why);
             EINVAL
@@ -520,7 +538,7 @@ fn build_table(raw: Vec<io::RawTarget>, ro: bool) -> Result<Table, i64> {
             table::Kind::Error => Kind::Error,
             table::Kind::Linear { dev, offset } => {
                 let b = resolve_dev(&dev)?;
-                if offset.checked_add(s.len).map_or(true, |e| e * 512 > b.len()) {
+                if offset.checked_add(s.len).and_then(|e| e.checked_mul(512)).map_or(true, |e| e > b.len()) {
                     say_refused("linear", "device too small");
                     return Err(EINVAL);
                 }
@@ -528,7 +546,7 @@ fn build_table(raw: Vec<io::RawTarget>, ro: bool) -> Result<Table, i64> {
             }
             table::Kind::Crypt(p) => {
                 let b = resolve_dev(&p.dev)?;
-                if p.offset.checked_add(s.len).map_or(true, |e| e * 512 > b.len()) {
+                if p.offset.checked_add(s.len).and_then(|e| e.checked_mul(512)).map_or(true, |e| e > b.len()) {
                     say_refused("crypt", "device too small");
                     return Err(EINVAL);
                 }
@@ -588,8 +606,20 @@ fn node_of(minor: u32) -> Option<super::devices::DmNode> {
     })
 }
 
+/// Review 1: the device tree's writer. Creating, removing and renaming a device hold it
+/// over the change and its entries (a minor or name freed by a remove is not reused before
+/// the old entries are gone; a stale "add" never lands after a "remove"); a lone publish
+/// holds it too. A sleeping lock: the entries are pool files.
+static TREE: crate::sync::YieldLock<()> = crate::sync::YieldLock::new(());
+
 /// Writes device `minor`'s entries and announces `action` for it.
 fn publish(minor: u32, action: &'static str) {
+    let _t = TREE.lock();
+    publish_in(minor, action);
+}
+
+/// [`publish`] with [`TREE`] held.
+fn publish_in(minor: u32, action: &'static str) {
     if !super::devices::has_linux_root() {
         return;
     }
@@ -599,7 +629,7 @@ fn publish(minor: u32, action: &'static str) {
     super::devices::dm_announce(action, super::devices::dm_record(&n, usec));
 }
 
-/// A device that went: its entries removed, "remove" announced.
+/// A device that went: its entries removed, "remove" announced ([`TREE`] held).
 fn unpublish(gone: &Mapped) {
     if !super::devices::has_linux_root() {
         return;
@@ -713,14 +743,19 @@ fn control_ioctl(nr: u32, arg: u64) -> i64 {
     r
 }
 
-/// The device a command names: by UUID, else by name, else by device number.
+/// The device a command names: by UUID, else by name, else by device number. As Linux's
+/// `__find_device_hash_cell` (review 1): only one of them may be given; more is "no such
+/// device" (`ENXIO`, Linux logs "Invalid ioctl structure").
 fn find(devs: &[Mapped], h: &io::Header) -> Result<usize, i64> {
     let i = if !h.uuid.is_empty() {
-        if !h.name.is_empty() {
-            return Err(EINVAL);
+        if !h.name.is_empty() || h.dev != 0 {
+            return Err(ENXIO);
         }
         devs.iter().position(|d| d.uuid == h.uuid)
     } else if !h.name.is_empty() {
+        if h.dev != 0 {
+            return Err(ENXIO);
+        }
         devs.iter().position(|d| d.name == h.name)
     } else if h.dev != 0 {
         let (major, minor) = ((h.dev >> 8) & 0xfff, (h.dev & 0xff) | ((h.dev >> 12) & 0xfff00));
@@ -883,9 +918,14 @@ fn run(nr: u32, h: &mut io::Header, buf: &mut Vec<u8>) -> i64 {
                 Ok(i) => i,
                 Err(e) => return e,
             };
-            d[i].inactive = None;
+            let old = d[i].inactive.take();
             dev_status(&d[i], h);
             h.flags &= !io::INACTIVE_PRESENT_FLAG;
+            drop(d);
+            if old.is_some() {
+                drop(old);
+                retry_deferred(); // (review 1)
+            }
             0
         }
         io::CMD_TABLE_DEPS => {
@@ -935,6 +975,7 @@ fn create(h: &mut io::Header) -> i64 {
     if !io::valid_name(&h.name) || !io::valid_uuid(&h.uuid) {
         return EINVAL;
     }
+    let _t = TREE.lock();
     let minor = {
         let mut d = DEVS.lock();
         if d.iter().any(|m| m.name == h.name) || (!h.uuid.is_empty() && d.iter().any(|m| m.uuid == h.uuid)) {
@@ -953,7 +994,10 @@ fn create(h: &mut io::Header) -> i64 {
             }
             minor as u32
         } else {
-            (0..MAX_DEVS as u32).find(|n| !d.iter().any(|m| m.minor == *n)).unwrap_or(0)
+            match (0..MAX_DEVS as u32).find(|n| !d.iter().any(|m| m.minor == *n)) {
+                Some(n) => n,
+                None => return ENXIO,
+            }
         };
         d.push(Mapped {
             minor,
@@ -973,13 +1017,34 @@ fn create(h: &mut io::Header) -> i64 {
         dev_status(m, h);
         minor
     };
-    publish(minor, "add");
+    publish_in(minor, "add");
     0
 }
 
 /// Removes device `minor` (`EBUSY` while open or mapped by another device; `deferred`:
 /// then when the last opener closes).
 fn remove(minor: u32, deferred: bool) -> Result<(), i64> {
+    remove_in(minor, deferred)?;
+    // (review 1: a table that went may have held a device whose deferred remove waits)
+    retry_deferred();
+    Ok(())
+}
+
+/// Removes the devices whose deferred remove waits (no opener left) but failed while
+/// another device's table held them: called when a table goes (a remove, a resume's swap,
+/// a cleared inactive table). Each is tried once a call (a success tries the rest again).
+fn retry_deferred() {
+    let waiting: Vec<u32> = DEVS.lock().iter().filter(|m| m.deferred && m.opens == 0).map(|m| m.minor).collect();
+    for minor in waiting {
+        if remove_in(minor, false).is_ok() {
+            return retry_deferred();
+        }
+    }
+}
+
+/// [`remove`] without the retry of deferred removes.
+fn remove_in(minor: u32, deferred: bool) -> Result<(), i64> {
+    let _t = TREE.lock();
     let gone = {
         let mut d = DEVS.lock();
         let i = d.iter().position(|m| m.minor == minor).ok_or(ENXIO)?;
@@ -1004,6 +1069,7 @@ fn rename(h: &mut io::Header, buf: &[u8]) -> i64 {
     }
     let Some(new) = io::cstr(&buf[at..]) else { return EINVAL };
     let set_uuid = h.flags & io::UUID_FLAG != 0;
+    let _t = TREE.lock();
     let (minor, old_name, old_uuid) = {
         let mut d = DEVS.lock();
         let i = match find(&d, h) {
@@ -1042,7 +1108,7 @@ fn rename(h: &mut io::Header, buf: &[u8]) -> i64 {
     if super::devices::has_linux_root() {
         super::devices::dm_unwrite_links(minor, &old_name, &old_uuid);
     }
-    publish(minor, "change");
+    publish_in(minor, "change");
     0
 }
 
@@ -1115,6 +1181,7 @@ fn resume(h: &mut io::Header) -> i64 {
         m.minor
     };
     publish(minor, "change");
+    retry_deferred(); // (review 1: the old table may have held one)
     0
 }
 

@@ -264,6 +264,14 @@ static void zero_dev(void) {
     init("hydra-dmt-z", NULL);
     io.h.flags = DM_STATUS_TABLE_FLAG;
     CHECK(dm(DM_TABLE_STATUS) == 0 && io.h.target_count == 1 && (io.h.flags & DM_ACTIVE_PRESENT_FLAG), "table status");
+    // Review 1: name and UUID together name no device (Linux: "only supply one"); by UUID
+    // alone it is found; a UUID with '/' is refused
+    init("hydra-dmt-z", "HYDRA-DMT-Z");
+    CHECK(dm(DM_DEV_STATUS) == -ENXIO, "name and uuid together were not ENXIO");
+    init(NULL, "HYDRA-DMT-Z");
+    CHECK(dm(DM_DEV_STATUS) == 0 && minor(io.h.dev) == (unsigned)m, "status by uuid");
+    init("hydra-dmt-slash", "HYDRA/../X");
+    CHECK(dm(DM_DEV_CREATE) == -EINVAL, "a uuid with '/' was accepted");
     // Rename
     init("hydra-dmt-z", NULL);
     strcpy(io.b + io.h.data_start, "hydra-dmt-z2");
