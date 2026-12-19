@@ -75,6 +75,9 @@ Notes for the test file (review 1):
   `sudo rm -f /run/hydra/restart-test`); a crash or a power cut also leaves a file written but not yet used;
 - the file is read in a task of its own, at most 3 s (`[power] ... not read within 3 s ...: the boot words only`),
   so a stuck file server never holds the restart; the trial feeder's own restart does not read it;
+- when the 3 s wait gives up, a reader that finishes later leaves the file in place (its words were not used): the
+  next orderly restart uses them;
+- `power::reboot` turns the display off only when `stop_others` stopped every other CPU (else `[power] display left on`);
 - `power::hard_reset` (panic, boot-log restart) turns the display off only when no other CPU runs (the
   configuration ports have no lock); with other CPUs running it leaves the display as it is.
 - not handled by the display-off sequence: sprite planes (never enabled by Hydra) and an eDP panel's power

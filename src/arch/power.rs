@@ -526,6 +526,8 @@ fn restart_test() -> super::acpi_s5::RestartTest {
     let mut waited = 0;
     while !RT_DONE.load(Ordering::Acquire) {
         if waited >= RESTART_TEST_LIMIT_MS {
+            // (review 2: a late reader leaves the file: its words were not used)
+            RT_ABANDONED.store(true, Ordering::SeqCst);
             crate::kprintln!("[power] {} not read within {} s (the file server stuck?): the boot words only", RESTART_TEST, RESTART_TEST_LIMIT_MS / 1000);
             return boot;
         }
@@ -548,6 +550,9 @@ const RESTART_TEST_LIMIT_MS: u64 = 3_000;
 static RT_STARTED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "uefi")]
 static RT_DONE: AtomicBool = AtomicBool::new(false);
+/// The restart stopped waiting for the reader (review 2): the file stays.
+#[cfg(target_os = "uefi")]
+static RT_ABANDONED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "uefi")]
 static RT_FILE: spin::Mutex<Option<super::acpi_s5::RestartTest>> = spin::Mutex::new(None);
 
@@ -567,7 +572,10 @@ fn restart_test_task() {
             crate::kprintln!("[power] {} is not root's only (or not a plain file): ignored", RESTART_TEST);
             None
         };
-        let _ = crate::fs::ZfsClient::remove_file(RESTART_TEST);
+        // (review 2: not when the restart gave up waiting: the words were not applied)
+        if !RT_ABANDONED.load(Ordering::SeqCst) {
+            let _ = crate::fs::ZfsClient::remove_file(RESTART_TEST);
+        }
         *RT_FILE.lock() = file;
     }
     RT_DONE.store(true, Ordering::Release);
@@ -647,8 +655,13 @@ pub fn reboot() -> ! {
     crate::arch::igfx::render_stop();
     let stopped = quiesce_dma();
     let _ = writeln!(crate::console::SerialOnly, "[power] other CPUs stopped: {}/{}; bus mastering stopped on {} PCI functions", halted, others, stopped);
-    // w19-c: the display off (pipes, ports, PLLs), unless the test words keep it
-    if !test.keeps_display() {
+    // w19-c: the display off (pipes, ports, PLLs), unless the test words keep it; review 2:
+    // only when every other CPU did stop (stop_others may time out)
+    let alone = super::acpi_s5::others_stopped(crate::arch::smp::online(), crate::arch::smp::HANG_ALL.load(Ordering::SeqCst), crate::arch::smp::HANG_HALTED.load(Ordering::SeqCst));
+    if !alone {
+        let _ = writeln!(crate::console::SerialOnly, "[power] display left on: not every other CPU stopped");
+    }
+    if alone && !test.keeps_display() {
         if let Some(r) = super::igfx_off::display_off_now() {
             let _ = write!(crate::console::SerialOnly, "[power] display off: ");
             let _ = super::igfx_off::describe(&r, &mut crate::console::SerialOnly);
