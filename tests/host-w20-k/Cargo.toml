@@ -1,0 +1,17 @@
+[package]
+name = "hydra_hosttests_w20_k"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 20-K's host unit tests (wave 20): the device mapper's ioctl layout, tables and dm-crypt ciphers (compat/linux/dm), the BitLocker probe (compat/linux/fsprobe.rs)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+aes = { version = "0.8.4", features = ["zeroize"] }
+sha2 = { version = "0.10", default-features = false }

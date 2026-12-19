@@ -10,6 +10,10 @@
 //!   blkid); the label is the `$VOLUME_NAME` attribute (0x60) of MFT record 3 (`$Volume`).
 //! - exFAT: `EXFAT   ` at byte 3; the UUID is the 32-bit volume serial (`XXXX-XXXX`); the
 //!   label is the root directory's volume label entry (type 0x83).
+//! - BitLocker (w20-k, as libblkid's `bitlocker.c`): `-FVE-FS-` (Vista, Windows 7+) or
+//!   `MSWIN4.1` with BitLocker's GUID (To Go) at byte 3; `TYPE=BitLocker`, `USAGE=crypto`;
+//!   the version, UUID (volume identifier) and label (the description entry, e.g.
+//!   `DESKTOP-1 E: 19/12/2026`) from the FVE metadata block the boot sector points to.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -47,6 +51,10 @@ pub fn probe(read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Option<FsInfo> {
     let mut s = [0u8; 512];
     if !read(0, &mut s) {
         return None;
+    }
+    // w20-k: BitLocker first (a BitLocker To Go volume starts like FAT32)
+    if let Some(b) = bitlocker(&s, read) {
+        return Some(b);
     }
     if &s[3..11] == b"NTFS    " {
         return Some(ntfs(&s, read));
@@ -239,3 +247,76 @@ pub fn exfat_dir_label(d: &[u8]) -> Option<String> {
     }
     None
 }
+
+// w20-k begin: BitLocker
+/// blkid's `USAGE` of a type: `crypto` for encrypted containers, else `filesystem`.
+pub fn usage(ty: &str) -> &'static str {
+    match ty {
+        "BitLocker" | "crypto_LUKS" => "crypto",
+        _ => "filesystem",
+    }
+}
+
+/// A BitLocker volume's boot sector `s`: its FVE metadata (version, volume identifier,
+/// description). `None`: not BitLocker (or its metadata offset is not plausible).
+fn bitlocker(s: &[u8], read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Option<FsInfo> {
+    let off = if &s[..11] == b"\xeb\x52\x90-FVE-FS-" {
+        // Vista: nothing more is read (as blkid)
+        return Some(FsInfo { ty: "BitLocker", version: "", uuid: String::new(), label: String::new() });
+    } else if &s[..11] == b"\xeb\x58\x90-FVE-FS-" {
+        u64::from_le_bytes(s[176..184].try_into().unwrap())
+    } else if &s[..11] == b"\xeb\x58\x90MSWIN4.1" {
+        u64::from_le_bytes(s[440..448].try_into().unwrap())
+    } else {
+        return None;
+    };
+    if off == 0 || off % 64 != 0 {
+        return None;
+    }
+    let mut h = [0u8; 112];
+    if !read(off, &mut h) || &h[..8] != b"-FVE-FS-" {
+        return None;
+    }
+    bitlocker_metadata(&h, |len, buf| {
+        buf.resize(len, 0);
+        read(off, buf)
+    })
+}
+
+/// The FVE metadata block's facts from its first 112 bytes `h` (block header and metadata
+/// header); `more(len, buf)` reads the block's first `len` bytes for the description.
+pub fn bitlocker_metadata(h: &[u8], mut more: impl FnMut(usize, &mut Vec<u8>) -> bool) -> Option<FsInfo> {
+    let version = match u16::from_le_bytes([h[10], h[11]]) {
+        1 => "1",
+        2 => "2",
+        _ => "",
+    };
+    let size = le32(h, 64) as usize;
+    let id = &h[80..96];
+    let uuid = alloc::format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        id[3], id[2], id[1], id[0], id[5], id[4], id[7], id[6], id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15]
+    );
+    let mut label = String::new();
+    // The entries follow the 48-byte metadata header (at 64); at most 64 KiB is read
+    if (48..=65536).contains(&size) {
+        let mut b = Vec::new();
+        if more(64 + size, &mut b) {
+            let m = &b[64..];
+            let mut at = 48usize;
+            while at + 8 < size {
+                let esize = le16(m, at) as usize;
+                if at % 2 != 0 || esize < 8 || at + esize > size {
+                    break;
+                }
+                if le16(m, at + 2) == 7 && le16(m, at + 4) == 2 {
+                    label = utf16(&m[at + 8..at + esize]);
+                    break;
+                }
+                at += esize;
+            }
+        }
+    }
+    Some(FsInfo { ty: "BitLocker", version, uuid, label })
+}
+// w20-k end

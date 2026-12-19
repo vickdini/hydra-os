@@ -69,3 +69,36 @@ Files outside 19-B's own area that 19-B changed (small, marked `w19-b`):
   `echo hydra|sudo -S`.
 - Review 1: `src/compat/linux/vfs.rs` (Landlock check before the by-path uevent open),
   `src/lx/magic_rules.rs` (`uevent_reopen_flags`, host tests in host-w13-kw).
+
+## w20-k (20-K, BitLocker: device mapper and dm-crypt)
+
+New: `src/compat/linux/dm/` (device mapper, dm-crypt), `docs/bitlocker.md`,
+`tests/host-w20-k`, `tests/linux/dm_test.c`, `tools/bitlocker/`. Files outside 20-K's own
+area that 20-K changed (small, marked `w20-k`):
+
+- `src/compat/linux/mod.rs`: `pub mod dm` (uefi only).
+- `src/compat/linux/chardev.rs`: char 10:236 opens `/dev/mapper/control` (`dm::control_open`).
+- `src/compat/linux/blockdev.rs`: block major 253 opens `dm::open`; `/proc/partitions` rows of
+  dm devices (`dm::partition_rows`).
+- `src/compat/linux/devices.rs`: `block_tree`'s stale-entry sweep keeps `dm-*` in
+  `/sys/block` and `/sys/class/block`; `populate` writes `/dev/mapper/control` and removes the
+  records of dm devices that no longer exist (`dm_boot_tree`); `push_fs` takes `ID_FS_USAGE`
+  from `fsprobe::usage` (crypto for BitLocker/LUKS); new section: the dm devices' sysfs, /dev,
+  udev records and uevents (`dm_write`, `dm_unwrite`, `dm_unwrite_links`, `dm_announce`).
+- `src/compat/linux/fsprobe.rs`: BitLocker probe (`bitlocker`, `bitlocker_metadata`), `usage`.
+- `src/compat/linux/fuse.rs`, `userland/drivers/vfs-server/src/mtab.rs` (`fuseblk_dev`):
+  `/dev/dm-N` is 253:N in mountinfo (udisks2 matches mounts by device number).
+- `userland/drivers/lx-proc/src/procfs/{path,mod}.rs`: `/proc/devices` lists
+  `253 device-mapper`; new `/proc/misc` (`229 fuse`, `236 device-mapper`; libdevmapper reads it).
+- `Cargo.toml`: `aes` 0.8 (zeroize) and `sha2` 0.10 (no default features); `Cargo.lock`.
+- `.cargo/config.toml`: `[target.x86_64-unknown-uefi] rustflags = ["--cfg", "aes_force_soft"]`
+  (the aes crate's AES-NI code does not build for the soft-float kernel target: LLVM "Do not
+  know how to split the result of this operator"). A `RUSTFLAGS` environment variable would
+  replace it.
+- `tests/host-t28/src/lib.rs`: a `compat::linux::dm` stub (blockdev/chardev/devices call it).
+- New suite test `tests/linux/dm_test.c` (esp/bin/dm.elf: `gcc -O1 -w -pthread dm_test.c -o
+  dm.elf` in the Ubuntu root; root, uses the suite's blank second disk like blockdev): for
+  `scratch/run_suite.py` add `dm` to EXTRA_TESTS and a line like udevctl's:
+  `cmds.append("linux chroot /ubuntu /usr/bin/bash -c 'cd /tmp;cat dm.elf>dm;chmod 755 dm;echo hydra|sudo -S ./dm>dm.out 2>&1;echo \"== dm rc=$?\";grep -a FAIL dm.out;tail -1 dm.out'")`
+  (It writes 1-3 MiB into the disk, raw; blockdev blanks the disk's start before it partitions
+  it, so either order works.)

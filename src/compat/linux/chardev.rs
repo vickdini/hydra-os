@@ -292,6 +292,7 @@ pub fn open(rdev: u64, flags: u32) -> Option<Result<Arc<dyn CharDevice>, i64>> {
         226 | 116 => Some(Err(ENODEV)),
         1 if minor == 11 => Some(super::admin::kmsg_open(flags)),
         1 if minor == 250 => Some(super::screen::open(flags)), // wave16 GR: hydra-shot
+        10 if minor == super::dm::CONTROL_MINOR => Some(super::dm::control_open(flags)), // w20-k
         _ => None,
     }
 }

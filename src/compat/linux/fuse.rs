@@ -162,6 +162,20 @@ pub fn fuseblk_dev(fstype: &str, source: &str) -> Option<(u32, u32)> {
         return None;
     }
     let n = source.strip_prefix("/dev/")?;
+    // w20-k: a mapped device (an unlocked BitLocker volume), by its node or by its
+    // /dev/mapper name (udisks2 mounts the latter, and finds the mount by the number)
+    if let Some(m) = n.strip_prefix("dm-") {
+        return m.parse::<u32>().ok().filter(|&m| m < 256).map(|m| (253, m));
+    }
+    if let Some(name) = n.strip_prefix("mapper/") {
+        #[cfg(target_os = "uefi")]
+        return super::dm::minor_by_name(name).map(|m| (253, m));
+        #[cfg(not(target_os = "uefi"))]
+        return {
+            let _ = name;
+            None
+        };
+    }
     let cut = n.find(|c: char| c.is_ascii_digit()).unwrap_or(n.len());
     let (disk, part) = n.split_at(cut);
     let index = crate::fs::blockdev::sd_index(disk)? as u32;

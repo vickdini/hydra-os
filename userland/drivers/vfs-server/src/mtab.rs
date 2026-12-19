@@ -1941,6 +1941,10 @@ pub fn fuseblk_dev(fstype: &str, source: &str) -> Option<(u32, u32)> {
     if fstype != "fuseblk" && !fstype.starts_with("fuseblk.") {
         return None;
     }
+    // w20-k: a mapped device (an unlocked BitLocker volume): 253:N
+    if let Some(m) = source.strip_prefix("/dev/dm-") {
+        return m.parse::<u32>().ok().filter(|&m| m < 256).map(|m| (253, m));
+    }
     let name = source.strip_prefix("/dev/sd")?;
     let letters = name.bytes().take_while(|b| b.is_ascii_lowercase()).count();
     let (l, digits) = name.split_at(letters);

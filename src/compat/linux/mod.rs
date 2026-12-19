@@ -27,6 +27,9 @@ pub mod cgroup;
 pub mod cgroup_rules;
 #[cfg(target_os = "uefi")]
 pub mod devices;
+// w20-k: the device mapper (/dev/mapper/control, dm-N block devices, dm-crypt)
+#[cfg(target_os = "uefi")]
+pub mod dm;
 /// wave15 GD: DMI, PCI and USB information in sysfs, `/dev/bus/usb` (diagnostics stick D1).
 pub mod hwinfo;
 pub mod fsprobe; // wave16 GM

@@ -81,6 +81,7 @@ pub fn partitions_text() -> String {
             }
         }
     }
+    rows.extend(super::dm::partition_rows()); // w20-k
     format_partitions(&rows)
 }
 // wave16 GD end
@@ -127,6 +128,10 @@ impl Drop for BlockFile {
 /// Opens block device `rdev`; `None` if it is not one of ours.
 pub fn open(rdev: u64, flags: u32) -> Option<Result<Arc<dyn CharDevice>, i64>> {
     let (major, minor) = ((rdev >> 8) & 0xFFF, (rdev & 0xFF) | ((rdev >> 12) & 0xFFF00));
+    // w20-k: the device mapper's dm-N
+    if major == super::dm::DM_MAJOR {
+        return Some(super::dm::open(minor, flags));
+    }
     if major != SD_MAJOR && major != NVME_BLK_MAJOR {
         return None;
     }
