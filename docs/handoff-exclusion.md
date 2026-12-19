@@ -273,3 +273,20 @@ Letting every Linux task through made the cursor worse: Firefox's threads then c
 the compositor for the CPUs and the kernel lock. Letting only KWin through changed nothing:
 its calls (sockets, epoll, the display device) are served by Hydra's Linux services, which
 the exclusion still held back. With the services running, the freezes are gone.
+
+### Final numbers (after review 1)
+
+KVM, 2 vCPUs, 1920x1080, `scratch/d/meas.sh`, base (204e581c) and new (97941292) interleaved,
+3 runs each:
+
+| phase | base | new |
+|---|---|---|
+| Firefox first start: freezes > 100 ms | 81 / 57 / 59 | 2 / 3 / 2 |
+| report to cursor p90 / p99 ms | 91-65-67 / 237-169-208 | 10.4-9.5-8.9 / 28-33-24 |
+| longest freeze ms | 450 / 273 / 390 | 130 / 215 / 178 |
+| Firefox warm restart: freezes > 100 ms (longest) | 39 / 3 / 5 (691 / 283 / 206) | 2 / 2 / 1 (458 / 281 / 217) |
+| KDE start, password to settled desktop (s) | 30.9 / 32.3 / 33.1 | 33.8 / 34.5 / 30.9 |
+
+The target (no freeze over 100 ms while Firefox starts) is nearly met: 2-3 remain, the
+longest about 0.2 s. KDE's start time is unchanged within the noise.
+
