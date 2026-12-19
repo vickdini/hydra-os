@@ -435,6 +435,11 @@ by `tools/wifi/rtw88_gen.py` from `rtw8821c_table.c`.
   auto-responses (ACK/CTS) to frames sent to the adapter's address; while the adapter has sent
   nothing (no probe request, no association) no station has a reason to send it any, but no
   register forbids the responses.
+- **If the firmware download stalls on the real adapter** ("firmware does not start" in
+  `wifi status`), the first thing to try is the boot word `rtwlatepause`: the TX queues are
+  then paused right after the firmware download instead of right after the power-on (Linux
+  leaves them unpaused during the download; the MAC set-up and the H2C commands still come
+  after the pause). Nothing is rebuilt; the log shows `[wifi] late-pause: …`.
 - **Scan.** 120 ms per channel over the 39 world channels; beacons and probe responses are parsed
   (SSID, BSSID, channel from DS/HT, signal from the PHY status, security from RSN/WPA IEs:
   open, OWE, WEP, WPA, WPA2(-PSK/-EAP), WPA3(-SAE/-EAP)) into a table of up to 256 networks.
@@ -458,7 +463,7 @@ H2C are left out (Bluetooth is off); active scan (probe requests) is written but
 Register writes are one USB control transfer and one usb-driver request each (about 6000
 for the tables, 1–2 s): usb-driver does its own work (keyboard, mouse) between requests, the
 driver yields every 32 transfers, and a transfer times out after 250 ms (`MSG_USBDEV_CONTROL`
-`args[3]`, review 1) so a stalled adapter ends the set-up attempt fast (3 attempts). Batching
+low half of `args[3]`, reviews 1 and 2) so a stalled adapter ends the set-up attempt fast (3 attempts). Batching
 would need a new usb-driver request and would hold usb-driver longer per request; not done.
 On the NUC: type and move the mouse while the adapter is plugged in, and check they stay smooth.
 

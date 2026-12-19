@@ -50,12 +50,16 @@ pub struct Chip<B: Bus> {
     pub chp: ChParam,
     pub channel: u8,
     pub running: bool,
+    /// The TX queues are paused only after the firmware download, not right after the
+    /// power-on (review 2: a test knob, boot word `rtwlatepause`, in case the download
+    /// stalls with the queues paused on real hardware; the MAC set-up still writes 0xff).
+    pub late_pause: bool,
     h2c_seq: u16,
 }
 
 impl<B: Bus> Chip<B> {
     pub fn new(bus: B, bulkout: usize, speed: UsbSpeed) -> Chip<B> {
-        Chip { hw: Hw::new(bus), bulkout, speed, p: Probed::default(), fifo: Fifo::default(), chp: ChParam([0; 3]), channel: 0, running: false, h2c_seq: 0 }
+        Chip { hw: Hw::new(bus), bulkout, speed, p: Probed::default(), fifo: Fifo::default(), chp: ChParam([0; 3]), channel: 0, running: false, late_pause: false, h2c_seq: 0 }
     }
 
     /// The bulk OUT pipe of the high queue (beacon, H2C).
@@ -80,10 +84,12 @@ impl<B: Bus> Chip<B> {
         self.p.rf_2t2r = v & BIT_RF_TYPE_ID != 0;
         // rtw_chip_efuse_enable
         mac::power_on(&mut self.hw)?;
-        self.tx_interlock()?;
+        if !self.late_pause {
+            self.tx_interlock()?;
+        }
         self.hw.w8(REG_C2HEVT, C2H_HW_FEATURE_DUMP)?;
         let hi = self.hi_pipe();
-        if let Err(e) = fw::download(&mut self.hw, fw_data, h, 0, hi) {
+        if let Err(e) = fw::download(&mut self.hw, fw_data, h, 0, hi).and_then(|()| self.tx_interlock()) {
             let _ = mac::power_off(&mut self.hw);
             return Err(e);
         }
@@ -133,7 +139,9 @@ impl<B: Bus> Chip<B> {
     /// TX interlock.
     pub fn start(&mut self, fw_data: &[u8], h: &fw::Header) -> Res<()> {
         mac::power_on(&mut self.hw)?;
-        self.tx_interlock()?;
+        if !self.late_pause {
+            self.tx_interlock()?;
+        }
         let hi = self.hi_pipe();
         let r = self.start_on(fw_data, h, hi);
         if r.is_err() {
@@ -144,6 +152,7 @@ impl<B: Bus> Chip<B> {
 
     fn start_on(&mut self, fw_data: &[u8], h: &fw::Header, hi: usize) -> Res<()> {
         fw::download(&mut self.hw, fw_data, h, 0, hi)?;
+        self.tx_interlock()?;
         self.h2c_seq = 0;
         self.fifo = mac::init(&mut self.hw, self.bulkout, self.speed)?;
         let cond = self.cond();

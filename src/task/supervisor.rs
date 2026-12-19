@@ -325,7 +325,10 @@ fn wifi_args() -> Option<Vec<String>> {
     let seen = WIFI_SEEN.load(core::sync::atomic::Ordering::Acquire);
     let mut cfg = [0u8; 8];
     let asked = crate::arch::bootopts::say(&[b"wifi"]) || crate::arch::fwcfg::read_file_into("opt/hydra/wifi", &mut cfg).is_some();
-    (seen || asked).then(Vec::new)
+    // review 2: `rtwlatepause` pauses the TX queues only after the firmware download
+    // (a test knob for real hardware)
+    let late = crate::arch::bootopts::say(&[b"rtwlatepause"]);
+    (seen || asked).then(|| if late { alloc::vec![String::from("late-pause")] } else { Vec::new() })
 }
 
 /// usb-driver's doorbell on the USB device protocol's endpoint ([`USBDEV_SIGNAL_WIFI`]: an

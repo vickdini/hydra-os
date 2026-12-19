@@ -669,8 +669,20 @@ pub const MSG_USBDEV_RELEASE: u32 = 0xB105;
 /// offset]` -> bytes moved (IN data written at the offset, OUT data read from it; at most
 /// 4096). Only on a device with a claimed interface; `SET_ADDRESS`, `SET_CONFIGURATION` and
 /// requests to another client's interface or endpoint are refused (`-EPERM`).
-/// w20-w: `args[3]` is the timeout in ms (0: 2000, the most; a register bus gives up fast).
+/// w20-w: the low 32 bits of `args[3]` are the timeout in ms (0: 2000, the most; a register
+/// bus gives up fast); the kernel stamps the caller into the high half
+/// ([`USBDEV_CALLER_SHIFT`]). See [`usbdev_control_timeout_ms`].
 pub const MSG_USBDEV_CONTROL: u32 = 0xB106;
+/// w20-w: the timeout of a [`MSG_USBDEV_CONTROL`] from its stamped `args[3]`: the low 32
+/// bits (the caller's endpoint above them is ignored), 0 meaning 2000 ms, at most 2000 ms.
+pub const fn usbdev_control_timeout_ms(arg3: u64) -> u64 {
+    let ms = arg3 & 0xFFFF_FFFF;
+    if ms == 0 || ms > 2000 {
+        2000
+    } else {
+        ms
+    }
+}
 /// Bulk OUT transfers `[handle, endpoint address, count]`: the window holds `count` entries
 /// at 0, each `u32 length` then the bytes, the next entry at the next multiple of 4; at most
 /// [`USBDEV_OUT_MAX`] bytes each. -> transfers accepted (queued on the controller; fewer

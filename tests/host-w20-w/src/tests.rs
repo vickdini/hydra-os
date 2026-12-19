@@ -1046,3 +1046,42 @@ fn fuzz_efuse_fw_usb() {
         let _ = usb::find(&rng.mutate(&cfg));
     }
 }
+
+/// Review 2: the control timeout is decoded from the low half of the stamped `args[3]` (the
+/// kernel puts the caller's endpoint in the high half).
+#[test]
+fn usbdev_control_timeout_decoding() {
+    use crate::protocol::{usbdev_control_timeout_ms as t, ENDPOINT_WIFI, USBDEV_CALLER_SHIFT};
+    let stamp = |ms: u64| (ms & 0xFFFF_FFFF) | (ENDPOINT_WIFI as u64) << USBDEV_CALLER_SHIFT;
+    assert_eq!(t(stamp(250)), 250);
+    assert_eq!(t(stamp(0)), 2000);
+    assert_eq!(t(stamp(1)), 1);
+    assert_eq!(t(stamp(2000)), 2000);
+    assert_eq!(t(stamp(2001)), 2000);
+    assert_eq!(t(stamp(0xFFFF_FFFF)), 2000);
+    assert_eq!(t(u64::MAX), 2000);
+    assert_eq!(t(0xFFFF_FFFF_0000_00FA), 250);
+}
+
+/// Review 2: with `late_pause` (boot word `rtwlatepause`) the firmware goes down before the
+/// first pause, and the queues are paused before any H2C command; TXPAUSE still never
+/// holds anything but 0xff.
+#[test]
+fn late_pause_knob() {
+    let d = synthetic_fw();
+    let h = fw::header(&d).unwrap();
+    let mut c = chip_with(Model::new(efuse_image(&logical_map(MAC, 0))));
+    c.late_pause = true;
+    c.probe(&d, &h, [0; 6]).unwrap();
+    c.start(&d, &h).unwrap();
+    assert!(c.running);
+    assert_txpause_always_ff(&c.hw.bus.trace);
+    let tr = &c.hw.bus.trace;
+    let first_pause = tr.iter().position(|o| matches!(o, Op::W(a, _, _) if *a as u32 == regs::REG_TXPAUSE)).unwrap();
+    let first_bulk = tr.iter().position(|o| matches!(o, Op::Bulk(..))).unwrap();
+    assert!(first_bulk < first_pause);
+    let first_h2c = tr.iter().position(|o| matches!(o, Op::Bulk(_, p) if qsel(p) == 19)).unwrap();
+    let last_pause_before_h2c = tr[..first_h2c].iter().rposition(|o| matches!(o, Op::W(a, _, _) if *a as u32 == regs::REG_TXPAUSE));
+    assert!(last_pause_before_h2c.is_some());
+    assert_eq!(c.hw.bus.get8(regs::REG_TXPAUSE), 0xff);
+}

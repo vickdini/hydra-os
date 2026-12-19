@@ -36,6 +36,11 @@ pub mod chip;
 #[path = "../../../userland/drivers/wifi-rtw88/src/usb.rs"]
 pub mod usb;
 
+/// The kernel's protocol constants (the USB device protocol's argument decoding).
+#[path = "../../../src/ipc/protocol.rs"]
+#[allow(clippy::all, unused)]
+pub mod protocol;
+
 #[cfg(test)]
 mod model;
 #[cfg(test)]

@@ -555,7 +555,7 @@ impl Xhci {
         (ifaces, eps)
     }
 
-    fn usbdev_control(&mut self, w: &mut [u8], h: u32, s: Setup, off: u64, timeout_ms: u64, owner: u32) -> i64 {
+    fn usbdev_control(&mut self, w: &mut [u8], h: u32, s: Setup, off: u64, arg3: u64, owner: u32) -> i64 {
         let Some(di) = self.dev_of_handle(h) else { return ENODEV };
         let (ifaces, eps) = self.owned(di, owner);
         if ifaces.is_empty() || !udesc::control_allowed(&s, &ifaces, &eps) {
@@ -567,8 +567,8 @@ impl Xhci {
         if !input && len > 0 {
             self.devices[di].mem.bytes_mut(DEV_CTL_BUF, len).copy_from_slice(&w[off..off + len]);
         }
-        // w20-w: the caller's timeout (0: the most, 2 s)
-        let ms = if timeout_ms == 0 { 2000 } else { timeout_ms.min(2000) };
+        // w20-w: the caller's timeout (low 32 bits; 0: the most, 2 s)
+        let ms = hydra_rt::protocol::usbdev_control_timeout_ms(arg3);
         match self.control_ms(di, s.req_type, s.req, s.value, s.index, s.len, ms) {
             Ok(n) => {
                 if input {

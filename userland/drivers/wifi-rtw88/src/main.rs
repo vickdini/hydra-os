@@ -94,6 +94,8 @@ static USB_WIN: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
 static OWN_WIN: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
 /// A call to usb-driver went unanswered: it may still use the window (see usbnet-driver).
 static STALE: AtomicBool = AtomicBool::new(false);
+/// Argument `late-pause` (boot word `rtwlatepause`): see [`chip::Chip::late_pause`].
+static LATE_PAUSE: AtomicBool = AtomicBool::new(false);
 /// The state `MSG_WIFI_STATUS` reports while the main loop is busy (set-up).
 static BUSY_TEXT: spin_text::Text = spin_text::Text::new();
 
@@ -422,6 +424,7 @@ impl St {
         };
         let bus = UsbBus { h, outs: f.bulk_out, n_out: f.n_out, last_serve: sys::uptime_ticks(), transfers: 0 };
         let mut c = chip::Chip::new(bus, f.n_out, speed);
+        c.late_pause = LATE_PAUSE.load(Ordering::Relaxed);
         c.probe(&data, &hdr, random_mac()).map_err(|e| (format!("probe: {}", e), false))?;
         BUSY_TEXT.set("state: starting the radio (receive only)\n");
         c.start(&data, &hdr).map_err(|e| (format!("start: {}", e), false))?;
@@ -643,7 +646,11 @@ fn random_mac() -> [u8; 6] {
     [b[0], b[1], b[2], b[3], b[4], b[5]]
 }
 
-fn main(_args: &[&str]) {
+fn main(args: &[&str]) {
+    if args.contains(&"late-pause") {
+        LATE_PAUSE.store(true, Ordering::Relaxed);
+        println!("[wifi] late-pause: TX queues paused after the firmware download (test knob)");
+    }
     let usb = match sys::svc_attach(ENDPOINT_USB_DEV) {
         Ok(w) => w as *mut u8,
         Err(e) => {
