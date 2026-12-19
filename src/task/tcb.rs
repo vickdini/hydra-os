@@ -403,6 +403,11 @@ pub struct Task {
     /// not need the kernel lock: a CPU without the lock may resume it (the direct switch).
     /// Every other task blocked in the kernel resumes only on a CPU holding the lock.
     pub nobkl_wait: bool,
+    /// w19-a: blocked waiting for the answer to a forwarded call (`crate::lx`'s `wait_for`;
+    /// cleared when it runs again). Retired so, it is woken to give the call up and leave
+    /// the kernel the ordinary way, dropping what the call holds (a server object: the last
+    /// close a killed process's socket needs) instead of dying with it on its stack.
+    pub lx_wait: bool,
     /// Linux system call in progress (`u64::MAX` when none); saved with the task.
     pub syscall_nr: u64,
     /// First two arguments of that system call (shown by the task dump).
@@ -522,6 +527,7 @@ impl Task {
             preempted_on: 0,
             wake_pending: false,
             retired: false,
+            lx_wait: false,
             fpu: alloc::boxed::Box::new(crate::arch::idt::FpuState::new()),
         }
     }

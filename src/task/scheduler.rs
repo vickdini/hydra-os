@@ -320,6 +320,9 @@ pub static BLOCK_NOBKL: crate::arch::percpu::PerCpuU64 = crate::arch::percpu::Pe
 /// parked in an event wait (a classic server waiting in `SYS_SVC_RECV`), see
 /// [`Scheduler::direct_call`].
 pub const DIRECT_EVENT: usize = 1 << 62;
+/// w19-a: [`Scheduler::direct_call`]'s `hint` bit: the current task is a caller handing its
+/// forwarded call to a worker; it blocks waiting for the answer ([`super::tcb::Task::lx_wait`]).
+pub const DIRECT_LXWAIT: usize = 1 << 61;
 /// Each CPU's current task's index in the task table (a hint for code without the lock).
 pub static CURRENT_IDX: crate::arch::percpu::PerCpuU64 = crate::arch::percpu::PerCpuU64::new(0);
 
@@ -465,6 +468,9 @@ fn grace_waits(prio: TaskPriority, posix: bool) -> bool {
 }
 // w17-e end
 
+/// w19-a: retired threads woken out of a forwarded call's wait to leave the kernel the
+/// ordinary way (see [`Scheduler::retire_task`]).
+pub static LX_WAIT_UNWOUND: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// w18-d: whether file-system and disk calls let Linux tasks and urgent services run
 /// ([`Scheduler::io_exempt`]); off: the exclusion as before (a switch for tests).
 pub static IO_EXEMPT_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
@@ -1089,6 +1095,7 @@ impl Scheduler {
             preempted_on: 0,
             wake_pending: false,
             retired: false,
+            lx_wait: false,
             fpu: alloc::boxed::Box::new(crate::arch::idt::FpuState::new()),
         };
 
@@ -1204,6 +1211,7 @@ impl Scheduler {
             preempted_on: 0,
             wake_pending: false,
             retired: false,
+            lx_wait: false,
             fpu: alloc::boxed::Box::new(crate::arch::idt::FpuState::new()),
         };
 
@@ -1305,6 +1313,7 @@ impl Scheduler {
             preempted_on: 0,
             wake_pending: false,
             retired: false,
+            lx_wait: false,
             fpu: alloc::boxed::Box::new(crate::arch::idt::FpuState::new()),
         };
 
@@ -1409,6 +1418,7 @@ impl Scheduler {
             preempted_on: 0,
             wake_pending: false,
             retired: false,
+            lx_wait: false,
             fpu: alloc::boxed::Box::new(crate::arch::idt::FpuState::new()),
         };
 
@@ -1534,6 +1544,7 @@ impl Scheduler {
             preempted_on: 0,
             wake_pending: false,
             retired: false,
+            lx_wait: false,
             fpu: alloc::boxed::Box::new(crate::arch::idt::FpuState::new()),
         });
         crate::compat::linux::proc::register_process(id.0, 0, id.0, None);
@@ -1814,6 +1825,7 @@ impl Scheduler {
             preempted_on: 0,
             wake_pending: false,
             retired: false,
+            lx_wait: false,
             fpu: alloc::boxed::Box::new(child_fpu),
         };
 
@@ -2176,6 +2188,7 @@ impl Scheduler {
             if self.tasks[curr_idx].state != TaskState::Dead {
                 self.tasks[curr_idx].state = TaskState::Running;
             }
+            self.tasks[curr_idx].lx_wait = false; // w19-a (review 1, M1): it runs on
             self.tasks[curr_idx].timeslice_remaining = self.default_timeslice;
             return;
         }
@@ -2209,6 +2222,7 @@ impl Scheduler {
             crate::arch::percpu::set_leaving(self.tasks[curr_idx].id.0);
         }
         super::CURRENT_RETIRED[crate::arch::percpu::cpu()].store(self.tasks[next_idx].retired, core::sync::atomic::Ordering::Release);
+        self.tasks[next_idx].lx_wait = false; // w19-a: (it runs: no longer in its wait)
         super::CURRENT_TID.store(self.tasks[next_idx].id.0, core::sync::atomic::Ordering::Release);
         // The system call table of the task's personality (null for Linux and native tasks)
         crate::personality::CURRENT_TABLE.store(crate::personality::table_for(self.tasks[next_idx].personality), core::sync::atomic::Ordering::Relaxed);
@@ -2320,7 +2334,8 @@ impl Scheduler {
         let curr_idx = self.cur[me];
         // wave6 G20 begin: an event-waiting target, when asked for
         let event = hint & DIRECT_EVENT != 0;
-        let hint = hint & !DIRECT_EVENT;
+        let lx_wait = hint & DIRECT_LXWAIT != 0; // w19-a
+        let hint = hint & !(DIRECT_EVENT | DIRECT_LXWAIT);
         // wave6 G20 end
         let Some(next_idx) = self.index_of(target, hint) else { return false };
         let t = &self.tasks[next_idx];
@@ -2342,6 +2357,12 @@ impl Scheduler {
         // (ready again) does not switch, so the wake-up is not lost
         let keep = self.tasks[curr_idx].event_wait && matches!(self.tasks[curr_idx].state, TaskState::Blocked | TaskState::Sleeping { .. });
         if self.tasks[curr_idx].state == TaskState::Ready {
+            return false;
+        }
+        // w19-a (review 1, M2): retired meanwhile (by another CPU, while it placed its call):
+        // it must not park for the answer, nobody would wake it; it waits the ordinary way,
+        // which gives the call up (`crate::lx`'s `wait_for`)
+        if lx_wait && self.tasks[curr_idx].retired {
             return false;
         }
         // wave6 G20 end
@@ -2384,6 +2405,7 @@ impl Scheduler {
         }
         if !keep {
             curr_task.state = TaskState::Blocked;
+            curr_task.lx_wait = lx_wait; // w19-a
         }
         let slice = curr_task.timeslice_remaining.max(1);
         curr_task.timeslice_remaining = 0;
@@ -3122,6 +3144,21 @@ impl Scheduler {
         // Running on another CPU, maybe in the middle of a system call, it stays runnable
         // until it leaves the kernel, where it dies ([`super::leave_retired`]): stopped in
         // the middle, it would keep what the call holds (locks, a driver call's window)
+        // w19-a: blocked for a forwarded call's answer, it is woken instead: it gives the
+        // call up (`crate::lx`'s `wait_for` sees it retired) and dies on its way out of the
+        // kernel, as one running elsewhere does. Killed where it sat, it kept what the call
+        // holds on its stack for ever: the server object of a socket it was reading (a
+        // killed X client's connection, whose peer then never saw the hang-up)
+        // (also when it is still on its CPU on the way to giving it up: it runs again at once)
+        // (woken already, by a signal, and not run yet: the same)
+        if matches!(self.tasks[idx].state, TaskState::Blocked | TaskState::Ready) && self.tasks[idx].lx_wait {
+            self.tasks[idx].lx_wait = false;
+            self.tasks[idx].state = TaskState::Ready;
+            self.tasks[idx].woken = true;
+            crate::arch::smp::kick_for(self.tasks[idx].priority as u8, self.tasks[idx].recent);
+            LX_WAIT_UNWOUND.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            elsewhere = true;
+        }
         if !elsewhere {
             self.tasks[idx].state = TaskState::Dead;
             self.tasks[idx].timeslice_remaining = 0;

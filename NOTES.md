@@ -70,6 +70,48 @@ Files outside 19-B's own area that 19-B changed (small, marked `w19-b`):
 - Review 1: `src/compat/linux/vfs.rs` (Landlock check before the by-path uevent open),
   `src/lx/magic_rules.rs` (`uevent_reopen_flags`, host tests in host-w13-kw).
 
+## w19-a (19-A, NUC bugs: EBADF, killed X clients, KDE Restart)
+
+Files outside 19-A's own area that 19-A changed (marked `w19-a`):
+
+- `src/compat/linux/mod.rs`: `dispatch_linux_syscall` normalizes 32-bit arguments
+  (`argnorm::normalize`, new file `src/compat/linux/argnorm.rs`) before `lx::forward` and the
+  local handlers, and puts the caller's registers back afterwards (`argnorm::restore`).
+- `src/lx/mod.rs`: `fast_entry` uses the normalized frame; `call_and_wait`/`wait_for`: a thread
+  retired while it waits for a forwarded call's answer gives the call up (`give_up`,
+  `DIRECT_LXWAIT` on the direct switch).
+- `src/task/{tcb,scheduler}.rs`: `Task::lx_wait`; `retire_task` wakes such a thread (Blocked,
+  or Ready after a signal's wake-up) instead of making it Dead where it sat
+  (`LX_WAIT_UNWOUND` counts them); `direct_call` takes the `DIRECT_LXWAIT` hint bit.
+- Host crates: t29 (dispatch test, argnorm tests), t30 (`compat::linux::argnorm` via #[path],
+  `frame_args`/`set_frame_args`, scheduler stub `DIRECT_LXWAIT`, fake `Task::lx_wait`/`retired`
+  in world.rs), t31 (scheduler tests).
+- Std suite: tests/linux/argcut_test.c, hupkill_test.c, wakelost_test.c (esp/bin/argcut.elf,
+  hupkill.elf, wakelost.elf, built with `gcc -O1 -w [-pthread]`); the lead's
+  scratch/run_suite.py needs their three lines (see 19-A's scratch/run_suite.py).
+- Review 1: `schedule()` clears `lx_wait` when the current task is picked again and
+  `wait_for` after its yield (M1); `direct_call` does not park a retired caller (M2);
+  more 32-bit arguments in argnorm (M3: pipe2, eventfd(2), epoll_create(1), inotify_init1,
+  timerfd_create, memfd_create, getrandom, pidfd_open, kill/tkill/tgkill, wait4,
+  rt_sigaction/rt_sigprocmask, madvise, futex op/val/val3, clock_*, prctl/arch_prctl,
+  prlimit64, umount2; mprotect's prot and mount's flags are `unsigned long` in Linux and
+  stay); a file's release (FUSE_OP_RELEASE kernel call) is never given up (L1); a call
+  being served when its caller gave up is marked `ABANDONED`, its answer frees it (L2).
+- Partial fix (L4): only waits for a forwarded call's answer are unwound when the thread is
+  retired. Threads blocked elsewhere (futex, kernel pipes, poll/epoll in the kernel, wait4,
+  nanosleep, `SYS_SVC_*` hand-off waits) still die where they sit, as before: whatever
+  their kernel stack holds stays held (for poll and futex waits the hupkill test checks
+  that the socket is still closed).
+- Review 2: an answer (or a later completion) to an `ABANDONED` request frees it without a
+  direct switch or wake; `client_of` treats an abandoned caller as gone (ESRCH for the
+  service's memory, descriptor and identity calls); a direct call made while serving a
+  request whose caller gave up or no longer exists is refused with EINTR (`dcall::identity`:
+  it would carry no identity, uid 0). Checked (L3): the services' descriptor installs that
+  fail (ESRCH) free what they made: lx-ipc's unix sockets (socket, socketpair, accept puts the
+  connection back in the queue), pipes/FIFOs (`forget`), eventfd, and lx-net's inet sockets
+  (`closed` + `free`); the others (signalfd, timerfd, pidfd, mqueue, netlink, packet,
+  vfs-server's FUSE, linux-server) were not audited one by one.
+
 ## w20-w (20-W, Wi-Fi step W1: RTL8821CU bring-up and passive scan)
 
 New: `userland/drivers/wifi-rtw88/` (the driver, BSD-3 port of rtw88, see its THIRD-PARTY.md),

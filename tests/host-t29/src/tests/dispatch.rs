@@ -716,3 +716,36 @@ fn socket_calls_on_other_descriptors() {
     }
     assert_eq!(sc(41, [17, 3, 0, 0, 0, 0]), -97);
 }
+
+// w19-a begin
+/// The 32-bit arguments are read as Linux reads them: the upper half of a descriptor's
+/// register is ignored (glycin's `ioctl(8, FIONBIO)` came with `rdi` = `0x9_0000_0008` and
+/// failed with EBADF), and the program gets its registers back unchanged.
+#[test]
+fn upper_halves_of_32_bit_arguments() {
+    let _g = setup();
+    proc_(5090, 0);
+    fake::ZFS_FILES.with_borrow_mut(|m| m.insert("/etc/x".into(), b"hello world".to_vec()));
+    install(8, FileDescriptor::file("/etc/x"));
+    install(9, FileDescriptor::file("/etc/x"));
+    let mut buf = [0u8; 5];
+    let mut f = frame(0, [0x9_0000_0008, mptr(&mut buf), 5, 0, 0, 0]);
+    assert_eq!(dispatch_linux_syscall(&mut f), 5, "read(8) with garbage above the descriptor");
+    assert_eq!(&buf, b"hello");
+    assert_eq!(f.rdi, 0x9_0000_0008, "the register comes back as the program left it");
+    // ioctl(8, FIONBIO) as glycin made it, and dup2 with both descriptors dirty
+    let on = 1i32;
+    let mut f = frame(16, [0x9_0000_0008, 0x5421, &on as *const i32 as u64, 0, 0, 0]);
+    assert_eq!(dispatch_linux_syscall(&mut f), 0);
+    assert_eq!((f.rdi, f.rsi), (0x9_0000_0008, 0x5421));
+    let mut f = frame(33, [0xdead_0000_0008, 0xbeef_0000_0014, 0, 0, 0, 0]);
+    assert_eq!(dispatch_linux_syscall(&mut f), 20);
+    assert_eq!((f.rdi, f.rsi), (0xdead_0000_0008, 0xbeef_0000_0014));
+    let mut f = frame(3, [0x1_0000_0014, 0, 0, 0, 0, 0]);
+    assert_eq!(dispatch_linux_syscall(&mut f), 0, "close(20)");
+    assert_eq!(sc(3, [20, 0, 0, 0, 0, 0]), EBADF, "closed");
+    // A descriptor of -1 stays -1 (sign-extended), however the program passed it
+    assert_eq!(dispatch_linux_syscall(&mut frame(3, [0xffff_ffff, 0, 0, 0, 0, 0])), EBADF);
+    assert_eq!(dispatch_linux_syscall(&mut frame(3, [u64::MAX, 0, 0, 0, 0, 0])), EBADF);
+}
+// w19-a end
