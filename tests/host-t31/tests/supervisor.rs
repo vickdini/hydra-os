@@ -76,13 +76,17 @@ fn init_lists_every_service_once_and_wires_their_endpoints() {
     let names: Vec<&str> = supervisor::get_service_snapshots().iter().map(|s| s.name).collect();
     assert_eq!(
         names,
-        ["ahci_driver", "ata_driver", "nvme_driver" /* wave15 GE */, "usb_driver", "zfs_server", "net_driver", "usbnet_driver" /* wave16 GN */, "net_server", "linux_server", "lx_sec", "lx_proc", "lx_net", "lx_ipc", "vfs_server", "gpu_driver", "intel_gpu" /* wave14 GI */, "display_server", "svc_test", "mach_server" /* wave15 GO */, "input_server", "tty_server", "sound_driver", "sound_server"]
+        ["ahci_driver", "ata_driver", "nvme_driver" /* wave15 GE */, "usb_driver", "zfs_server", "net_driver", "usbnet_driver" /* wave16 GN */, "wifi_driver" /* w20-w */, "net_server", "linux_server", "lx_sec", "lx_proc", "lx_net", "lx_ipc", "vfs_server", "gpu_driver", "intel_gpu" /* wave14 GI */, "display_server", "svc_test", "mach_server" /* wave15 GO */, "input_server", "tty_server", "sound_driver", "sound_server"]
     );
     // wave14 GV: the virtio-gpu driver (before display-server, its only client)
     assert!(fake::SVC_LOG.lock().unwrap().contains(&("allow_client", ENDPOINT_GPU_DEV, ENDPOINT_DISPLAY_DEV as u64, 0)));
     assert_eq!(SUPERVISOR.lock().start_service("gpu_driver").err(), Some("no device for this service"));
     // wave14 GI: the Intel display driver, same endpoint, never without its device
     assert_eq!(SUPERVISOR.lock().start_service("intel_gpu").err(), Some("no device for this service"));
+    // w20-w: the Wi-Fi driver is usb-driver's client, started only on its signal
+    assert!(fake::SVC_LOG.lock().unwrap().contains(&("allow_client", ENDPOINT_USB_DEV, ENDPOINT_WIFI as u64, 0)));
+    assert!(fake::SVC_LOG.lock().unwrap().contains(&("set_signal_hook", ENDPOINT_USB_DEV, 0, 0)));
+    assert_eq!(SUPERVISOR.lock().start_service("wifi_driver").err(), Some("no device for this service"));
     // wave8 GX2: lx-net is net-server's client, both services have their hooks
     let log0 = fake::SVC_LOG.lock().unwrap().clone();
     assert!(log0.contains(&("allow_client", ENDPOINT_NET_SERVER, ENDPOINT_LX_NET as u64, 0)));

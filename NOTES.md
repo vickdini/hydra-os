@@ -111,3 +111,34 @@ Files outside 19-A's own area that 19-A changed (marked `w19-a`):
   connection back in the queue), pipes/FIFOs (`forget`), eventfd, and lx-net's inet sockets
   (`closed` + `free`); the others (signalfd, timerfd, pidfd, mqueue, netlink, packet,
   vfs-server's FUSE, linux-server) were not audited one by one.
+
+## w20-w (20-W, Wi-Fi step W1: RTL8821CU bring-up and passive scan)
+
+New: `userland/drivers/wifi-rtw88/` (the driver, BSD-3 port of rtw88, see its THIRD-PARTY.md),
+`src/ipc/firmware.rs`, `tests/host-w20-w/`, `tools/wifi/rtw88_gen.py`. Shared files changed
+(small, marked `w20-w`):
+
+- `src/ipc/protocol.rs`: `ENDPOINT_WIFI` 0x39, `MSG_WIFI_*` 0xB201..0xB203/0xB2FF,
+  `WIFI_STATE_*`, `USBDEV_SIGNAL_WIFI`, `RTW8821CU_IDS`, `SYS_FIRMWARE` 75.
+- `src/ipc/service.rs`: one more service slot (24) for `ENDPOINT_WIFI`.
+- `src/ipc/mod.rs`: `mod firmware` (uefi only). `src/arch/syscall.rs`: `SYS_FIRMWARE` dispatch.
+- `src/task/supervisor.rs`: `wifi_driver` descriptor after usbnet, started on usb-driver's
+  signal (or boot word `wifi` / fw_cfg `opt/hydra/wifi`; `nowifi` disables); USB_DEV client
+  right for the Wi-Fi service; usb-driver signal hook.
+- `src/admin/proto.rs`, `src/admin/mod.rs`, `src/admin/net.rs`: `ADMIN_NET` op `NET_WIFI`.
+- `userland/drivers/hydra-rt/src/sys.rs`: `sys::firmware(name, buf)`.
+- `userland/drivers/usb-driver/src/usbdev.rs`: signal `USBDEV_SIGNAL_WIFI` when an RTL8821CU
+  is added.
+- Review 1: `MSG_USBDEV_CONTROL` `args[3]` = timeout in ms (0: 2000 as before, capped at 2000;
+  `protocol.rs` doc, usb-driver `usbdev.rs`); usbnet-driver passes 0 (unchanged). Review 2:
+  only the low 32 bits (the kernel stamps the caller above them), decoded by
+  `protocol::usbdev_control_timeout_ms` (tested in host-w20-w).
+- Review 2: boot word `rtwlatepause` (`supervisor.rs` `wifi_args`: driver argument
+  `late-pause`): TX queues paused after the firmware download (a test knob for the NUC).
+- `userland/drivers/hydra-shell/src/{main.rs,net.rs}`: `wifi [status|scan]` (aliases iw, iwlist).
+- `userland/drivers/Cargo.toml`: member `wifi-rtw88` (adds ruzstd 0.7.3, MIT, to Cargo.lock).
+- Host crates: `tests/host-t31/build.rs` (stand-in `wifi-rtw88` ELF), `tests/host-t31/tests/supervisor.rs`
+  (service list + Wi-Fi wiring), `tests/host-t32/src/lib.rs` (`ipc::firmware` stub).
+- Deploy: `apt install linux-firmware-realtek` in the pool's Ubuntu root (absent now);
+  the decompressed rtw8821c_fw.bin must hash to the value in `fw::KNOWN`
+  (linux-firmware 20260319). The driver ELF is built into the kernel (include_bytes), no ESP file.

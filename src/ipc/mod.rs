@@ -50,6 +50,9 @@ pub mod screen {
 // wave8 GS: the sound service's kernel side (its DMA memory, status page, LX_OBJ_SND)
 pub mod sound;
 pub mod sound_page;
+// w20-w: device firmware for ring-3 drivers (`SYS_FIRMWARE`)
+#[cfg(target_os = "uefi")]
+pub mod firmware;
 
 pub use endpoint::{get_system_endpoint, Endpoint, SharedEndpoint, SYSTEM_ENDPOINTS};
 pub use endpoint::{
