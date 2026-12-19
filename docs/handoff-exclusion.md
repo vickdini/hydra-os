@@ -252,6 +252,13 @@ each is after the other ISO, colder host cache): base 70.1 s / 42.3 s, step 1 58
   first two can wait for the disk with `st` held when the user buffer is a file page not in
   memory; this was already so before (the fault waited the same way). A general counter is
   not possible without wrapping `spin::Mutex`.
+- Review 2: a prepared clone's id writes are kept per creating thread
+  (`Scheduler::settid_jobs`), so clones on other CPUs between `spawn_clone_prepared` and
+  `finish_clone` neither take nor replace them (H-A); what a failed clone prepared is dropped
+  after the scheduler's lock (L-C). A truncation a server makes while serving a driver call
+  is owed by that call's caller (`Scheduler::handoff_caller_served_by`, M-B); entries of
+  ended tasks go (`mm::forget_owed` when the task is reaped, M-A); only a task that owes an
+  unmapping or finds the queue full runs it, and an urgent task only for its own (M-C).
 - Faults stop retrying a page that cannot be read (past the file's end, L1).
 - Runtime switch: `linux prof ioexempt on|off|all|urgent` (no argument shows it).
 

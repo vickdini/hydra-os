@@ -632,3 +632,44 @@ fn a_forgotten_file_is_released_and_read_afresh() {
         assert_eq!(b, [2; 4], "a new file under the same number is read afresh");
     });
 }
+
+// w18-d (review 2, L-A): a truncation of a mapped file is queued; the truncating task owes
+// it until the queue ran (by it or another task); a task that ended owes nothing any more
+#[test]
+fn a_truncation_is_owed_by_its_task_until_the_queue_ran() {
+    use core::sync::atomic::Ordering::SeqCst;
+    with_mm(|_| {
+        let ino = 9310;
+        fake::INODES.with_borrow_mut(|m| m.insert(ino, vec![7u8; 3 * P as usize]));
+        let mut buf = vec![0u8; 3 * P as usize];
+        cached_read(ino, 0, &mut buf).unwrap();
+        let map = map_for_tests(ino);
+        ZAP_OWNER_IN_TESTS.store(true, SeqCst);
+        hydra_hosttests::task::CURRENT_TID.store(77, SeqCst);
+        cache_truncated(ino, 100);
+        assert!(zaps_queued() && zaps_pending());
+        assert!(zap_owed(), "the truncating task owes it");
+        hydra_hosttests::task::CURRENT_TID.store(78, SeqCst);
+        assert!(!zap_owed(), "another task does not");
+        run_pending_zaps(); // another task runs the queue
+        assert!(!zaps_queued());
+        hydra_hosttests::task::CURRENT_TID.store(77, SeqCst);
+        assert!(zap_owed(), "still owed until the task itself saw the queue run");
+        run_pending_zaps();
+        assert!(!zap_owed() && !zaps_pending(), "done");
+        // a task that ends owing one
+        cached_read(ino, 0, &mut buf[..100]).unwrap();
+        fake::INODES.with_borrow_mut(|m| m.get_mut(&ino).unwrap().resize(3 * P as usize, 1));
+        cached_read(ino, 0, &mut buf).unwrap();
+        cache_truncated(ino, 0);
+        assert!(zap_owed());
+        hydra_hosttests::task::CURRENT_TID.store(78, SeqCst);
+        run_pending_zaps(); // another task runs the queue; 77 ends before its own look
+        assert!(zaps_pending(), "77's entry is still there");
+        forget_owed(77);
+        assert!(!zaps_pending(), "nothing left to look at");
+        ZAP_OWNER_IN_TESTS.store(false, SeqCst);
+        hydra_hosttests::task::CURRENT_TID.store(0, SeqCst);
+        drop(map);
+    });
+}

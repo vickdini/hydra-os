@@ -139,6 +139,12 @@ pub mod linux {
             false
         }
         pub fn run_pending_zaps() {}
+        pub fn zaps_queued() -> bool {
+            false
+        }
+        pub fn zap_owed() -> bool {
+            false
+        }
     }
     /// *stub* The process table's signal entry points.
     pub mod proc {

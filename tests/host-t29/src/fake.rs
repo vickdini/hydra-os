@@ -480,7 +480,7 @@ impl SchedulerGuard {
     /// copying the current one; `CLONE_VM` shares the address space, `CLONE_FILES` the
     /// descriptor table, `CLONE_THREAD` the thread group. Recorded with its arguments.
     /// w18-d: the kernel's prepared clone; the fake prepares nothing.
-    pub fn spawn_clone_prepared(&mut self, frame: &crate::arch::syscall::SyscallFrame, args: [u64; 5], _prep: Option<crate::task::scheduler::ClonePrep>) -> Result<TaskId, &'static str> {
+    pub fn spawn_clone_prepared(&mut self, frame: &crate::arch::syscall::SyscallFrame, args: [u64; 5], _prep: &mut Option<crate::task::scheduler::ClonePrep>) -> Result<TaskId, &'static str> {
         self.spawn_clone(frame, args)
     }
     pub fn spawn_clone(&mut self, frame: &crate::arch::syscall::SyscallFrame, args: [u64; 5]) -> Result<TaskId, &'static str> {

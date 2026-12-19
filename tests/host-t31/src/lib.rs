@@ -834,6 +834,8 @@ pub mod compat {
             pub fn shrinking() -> bool {
                 crate::fake::SHRINKING.load(core::sync::atomic::Ordering::SeqCst)
             }
+            /// w18-d: *stub* (no truncations here).
+            pub fn forget_owed(_tid: u64) {}
         }
         /// *stub* No userfaultfd registrations on the host.
         pub mod userfaultfd {

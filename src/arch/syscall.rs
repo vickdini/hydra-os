@@ -580,20 +580,28 @@ fn in_driver_call() -> bool {
 /// calls:
 /// - the queued unmappings of truncations (`mm::run_pending_zaps`), also in a service (a
 ///   truncation vfs-server reports, `LX_FH_CHANGED`, is unmapped before its reply lets the
-///   truncating client go on: review 1, M3);
+///   truncating client go on: review 1, M3); a task that owes one (it truncated, or a
+///   server truncated in its driver call) runs the queue, or waits for whoever took it;
+///   an urgent task runs the queue only when it owes one (review 2, M-C);
 /// - the open-file releases (`fs::fd::run_released`), not in a service (the file server or
 ///   a disk driver could be calling itself); an urgent task (input, display, real-time
 ///   Linux threads) does only its own, so it never pays for other processes' (M1).
 fn run_deferred() {
+    let owed = crate::compat::linux::mm::zap_owed();
+    let zaps = owed || crate::compat::linux::mm::zaps_queued();
+    let releases = crate::fs::fd::releases_pending();
+    if !zaps && !releases {
+        return;
+    }
     if in_driver_call() {
         return;
     }
-    if crate::compat::linux::mm::zaps_pending() {
+    let urgent = crate::task::scheduler::current_is_urgent();
+    if zaps && (owed || !urgent) {
         crate::compat::linux::mm::run_pending_zaps();
     }
-    if crate::fs::fd::releases_pending() && crate::task::current_service().is_none() {
+    if releases && crate::task::current_service().is_none() {
         let me = crate::task::CURRENT_TID.load(core::sync::atomic::Ordering::Relaxed);
-        let urgent = crate::task::scheduler::current_is_urgent();
         crate::fs::fd::run_released(urgent.then_some(me));
     }
 }

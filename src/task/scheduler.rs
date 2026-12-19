@@ -90,6 +90,7 @@ pub fn reap_dead_tasks() {
         match task {
             Some(t) => {
                 note_stack_use(&t);
+                crate::compat::linux::mm::forget_owed(t.id.0); // w18-d (review 2, M-A)
                 drop(t)
             }
             None => break,
@@ -287,11 +288,12 @@ pub struct Scheduler {
     pending_close: Vec<crate::fs::FdTable>,
     // wave16 GI: i386 scratch areas of exited threads, unmapped without the scheduler lock
     pending_scratch: Vec<(alloc::sync::Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>, u64)>,
-    /// w18-d (H2): a prepared clone's `CLONE_PARENT_SETTID` / `CLONE_CHILD_SETTID` (shared
-    /// address space) writes `(child, ptid, ctid)`, done by [`finish_clone`] after the
-    /// scheduler's lock (they lock the address space and may fault a page in); the child
-    /// waits blocked until then.
-    settid_job: Option<(TaskId, Option<(u64, i32)>, Option<(u64, i32)>)>,
+    /// w18-d (H2): prepared clones' `CLONE_PARENT_SETTID` / `CLONE_CHILD_SETTID` (shared
+    /// address space) writes `(creator, child, ptid, ctid)`, done by the creator's
+    /// [`finish_clone`] after the scheduler's lock (they lock the address space and may fault
+    /// a page in); the child waits blocked until then. One per creating thread (review 2,
+    /// H-A: clones on other CPUs in between must neither take nor replace it).
+    settid_jobs: Vec<(u64, TaskId, Option<(u64, i32)>, Option<(u64, i32)>)>,
 }
 
 /// Nesting limit of driver calls (kernel -> file server -> disk driver needs 2).
@@ -484,7 +486,10 @@ pub struct ClonePrep {
 }
 
 /// Makes the child's descriptor table and address space for a clone with `flags` of the
-/// running task (shared or copied), with no scheduler lock held. `None` outside a task.
+/// running task (shared or copied), with no scheduler lock held: a fork's copy of the
+/// address space (`Mm::fork`) and of the descriptor table are made here, outside the
+/// scheduler's lock, waiting for those locks as any `YieldLock` waiter (review 2, L-B).
+/// `None` outside a task.
 pub fn clone_prepare(flags: u64) -> Result<Option<ClonePrep>, &'static str> {
     use crate::compat::linux::types::CLONE_FILES;
     const CLONE_VM: u64 = 0x100;
@@ -507,8 +512,13 @@ pub fn clone_prepare(flags: u64) -> Result<Option<ClonePrep>, &'static str> {
 /// writes the child's thread id where `CLONE_PARENT_SETTID` / `CLONE_CHILD_SETTID` asked
 /// (the creator's address space), then lets the child run.
 pub fn finish_clone() {
-    let job = x86_64::instructions::interrupts::without_interrupts(|| SCHEDULER.lock().settid_job.take());
-    let Some((child, p, c)) = job else { return };
+    let me = crate::task::CURRENT_TID.load(core::sync::atomic::Ordering::Relaxed);
+    let job = x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut s = SCHEDULER.lock();
+        let i = s.settid_jobs.iter().position(|j| j.0 == me)?;
+        Some(s.settid_jobs.swap_remove(i))
+    });
+    let Some((_, child, p, c)) = job else { return };
     for (addr, v) in [p, c].into_iter().flatten() {
         if crate::memory::vm::prefault_current(addr, 4, true) {
             unsafe { *(addr as *mut i32) = v };
@@ -651,7 +661,7 @@ impl Scheduler {
             resume_first: None,
             pending_close: Vec::new(),
             pending_scratch: Vec::new(), // wave16 GI
-            settid_job: None,
+            settid_jobs: Vec::new(),
         }
     }
 
@@ -787,6 +797,11 @@ impl Scheduler {
             self.resume_caller(h.caller);
             call_ended();
         }
+    }
+
+    /// w18-d: the caller of the driver call task `server` serves now (the latest), if any.
+    pub fn handoff_caller_served_by(&self, server: u64) -> Option<u64> {
+        self.handoffs.iter().flatten().filter(|h| h.server == server).last().map(|h| h.caller)
     }
 
     /// w18-d: whether task `caller` waits in a driver call still in progress.
@@ -1536,7 +1551,7 @@ impl Scheduler {
         frame: &crate::arch::syscall::SyscallFrame,
         args: [u64; 5],
     ) -> Result<TaskId, &'static str> {
-        self.spawn_clone_prepared(frame, args, None)
+        self.spawn_clone_prepared(frame, args, &mut None)
     }
 
     /// [`Scheduler::spawn_clone`] with the child's descriptor table and address space made
@@ -1545,7 +1560,7 @@ impl Scheduler {
         &mut self,
         frame: &crate::arch::syscall::SyscallFrame,
         args: [u64; 5],
-        prep: Option<ClonePrep>,
+        prep: &mut Option<ClonePrep>,
     ) -> Result<TaskId, &'static str> {
         use crate::compat::linux::types::{CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES, CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_THREAD};
         const CLONE_VM: u64 = 0x100;
@@ -1572,6 +1587,9 @@ impl Scheduler {
         // fork and threads keep the personality (wave 5: FreeBSD tasks fork as FreeBSD)
         let parent_pers = parent.personality;
         // Threads share the descriptor table; a new process gets a copy
+        // (taken only past the checks that can fail: on a failure the caller drops what it
+        // prepared after the scheduler's lock, review 2, L-C)
+        let prep = prep.take();
         let prepared = prep.is_some();
         let (prep_fds, prep_mm) = match prep {
             Some(p) => (Some(p.fds), Some((p.mm, p.cr3))),
@@ -1814,7 +1832,7 @@ impl Scheduler {
         if deferred_settid {
             let p = (flags & CLONE_PARENT_SETTID != 0 && ptid != 0).then_some((ptid, seen_by_creator as i32));
             let c = (flags & CLONE_CHILD_SETTID != 0 && ctid != 0 && flags & CLONE_VM != 0).then_some((ctid, own as i32));
-            self.settid_job = Some((child_id, p, c));
+            self.settid_jobs.push((parent_tid, child_id, p, c));
         } else if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 && crate::memory::vm::prefault_current(ptid, 4, true) {
             unsafe { *(ptid as *mut i32) = seen_by_creator as i32 };
         }

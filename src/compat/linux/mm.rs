@@ -443,13 +443,12 @@ pub fn cache_truncated(ino: u64, size: u64) {
         if defer_zap() {
             PENDING_ZAPS.lock().push((ino, size));
             // (the truncating task waits for it at its own system call's end: review 1, M3)
-            // (only a task that comes to a system call's end
-            // where it may run them)
-            let me = crate::task::CURRENT_TID.load(Ordering::Relaxed);
-            if ends_system_calls() {
+            // (the task whose system call this is: a server serving a driver call reports it
+            // for that call's caller, which waits for it on its way out: review 2, M-B)
+            if let Some(owner) = zap_owner() {
                 let mut owed = ZAPS_OWED.lock();
-                if !owed.contains(&me) {
-                    owed.push(me);
+                if !owed.contains(&owner) {
+                    owed.push(owner);
                 }
                 ZAPS_OWED_ANY.store(true, Ordering::Release);
             }
@@ -483,19 +482,45 @@ fn defer_zap() -> bool {
 
 #[cfg(not(target_os = "uefi"))]
 fn defer_zap() -> bool {
-    false
+    ZAP_OWNER_IN_TESTS.load(Ordering::Relaxed)
 }
 
-/// Whether the running task comes to a system call's end where it runs the queued
-/// unmappings: a Linux task or a service (vfs-server's `LX_FH_CHANGED`), not a kernel task.
+/// The task that must not return to user mode before a truncation made now is unmapped:
+/// the caller of the driver call the running task serves (it cannot run the queue itself
+/// then), else the running task if it comes to a system call's end (a Linux task or a
+/// service, vfs-server's `LX_FH_CHANGED`), not a kernel task.
 #[cfg(target_os = "uefi")]
-fn ends_system_calls() -> bool {
-    crate::task::with_current_task_mut(|t| t.personality.is_posix() || t.service.is_some()).unwrap_or(false)
+fn zap_owner() -> Option<u64> {
+    let me = crate::task::CURRENT_TID.load(Ordering::Relaxed);
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut s = crate::task::SCHEDULER.lock();
+        let who = s.handoff_caller_served_by(me).unwrap_or(me);
+        s.with_task_mut(crate::task::TaskId(who), |t| t.personality.is_posix() || t.service.is_some()).unwrap_or(false).then_some(who)
+    })
 }
 
 #[cfg(not(target_os = "uefi"))]
-fn ends_system_calls() -> bool {
-    false
+fn zap_owner() -> Option<u64> {
+    ZAP_OWNER_IN_TESTS.load(Ordering::Relaxed).then(|| crate::task::CURRENT_TID.load(Ordering::Relaxed))
+}
+
+/// Host tests: truncations are deferred and owed by the running task (as in the kernel).
+#[cfg(not(target_os = "uefi"))]
+pub static ZAP_OWNER_IN_TESTS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Task `tid` ended: it owes no unmapping any more (review 2, M-A: a dead task's entry kept
+/// every system call's end looking).
+pub fn forget_owed(tid: u64) {
+    if ZAPS_OWED_ANY.load(Ordering::Acquire) {
+        let mut o = ZAPS_OWED.lock();
+        o.retain(|&t| t != tid);
+        ZAPS_OWED_ANY.store(!o.is_empty(), Ordering::Release);
+    }
+}
+
+/// Whether truncations wait in the queue (not counting the tasks that owe one).
+pub fn zaps_queued() -> bool {
+    ZAPS_ANY.load(Ordering::Acquire)
 }
 
 /// Tasks that truncated a mapped file since their system call began: they do not return to
@@ -737,6 +762,12 @@ fn file_object(ino: u64) -> Arc<dyn MappedObject> {
     }
 }
 // wave9 GM end
+
+/// Host tests: a mapping of file `ino` (what `mmap` maps), for the truncation tests.
+#[cfg(not(target_os = "uefi"))]
+pub fn map_for_tests(ino: u64) -> Arc<dyn MappedObject> {
+    file_object(ino)
+}
 
 /// Returns the running task's address space, if it has one.
 ///

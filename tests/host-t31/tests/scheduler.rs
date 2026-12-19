@@ -1067,6 +1067,21 @@ fn file_system_calls_let_the_hydra_services_run() {
     SCHEDULER.lock().end_handoff(fs);
 }
 
+// review 2, M-B: a truncation a server makes while it serves a driver call is owed by that
+// call's caller (mm::zap_owner asks the scheduler who it is)
+#[test]
+fn the_caller_of_the_call_a_server_serves_is_known() {
+    let _w = booted();
+    let fs = spawn("vfs", TaskPriority::Normal);
+    with(fs, |t| t.service = Some(0x30));
+    assert_eq!(SCHEDULER.lock().handoff_caller_served_by(fs), None);
+    assert!(begin_call(fs, fake::ticks() + 100));
+    assert_eq!(SCHEDULER.lock().handoff_caller_served_by(fs), Some(0), "the caller: the task that called");
+    assert_eq!(SCHEDULER.lock().handoff_caller_served_by(0), None, "the caller serves nothing");
+    SCHEDULER.lock().end_handoff(fs);
+    assert_eq!(SCHEDULER.lock().handoff_caller_served_by(fs), None);
+}
+
 #[test]
 fn other_driver_calls_still_hold_back_the_urgent_services() {
     let _w = booted();
@@ -1773,7 +1788,7 @@ fn a_prepared_clone_writes_the_thread_ids_after_the_scheduler_lock() {
     assert!(prep.is_some());
     let child = SCHEDULER
         .lock()
-        .spawn_clone_prepared(&frame(), [flags, 0x7ffe_0000, &mut ptid as *mut i32 as u64, &mut ctid as *mut i32 as u64, 0], prep)
+        .spawn_clone_prepared(&frame(), [flags, 0x7ffe_0000, &mut ptid as *mut i32 as u64, &mut ctid as *mut i32 as u64, 0], &mut { prep })
         .unwrap()
         .0;
     assert_eq!((ptid, ctid), (0, 0), "not under the scheduler's lock");
@@ -1785,11 +1800,58 @@ fn a_prepared_clone_writes_the_thread_ids_after_the_scheduler_lock() {
     assert!(std::sync::Arc::ptr_eq(&pf, &cf), "CLONE_FILES shares the table");
     // a fork's copy of the table is made by clone_prepare too
     let prep = clone_prepare(0).unwrap();
-    let fork = SCHEDULER.lock().spawn_clone_prepared(&frame(), [0, 0, 0, 0, 0], prep).unwrap().0;
+    let fork = SCHEDULER.lock().spawn_clone_prepared(&frame(), [0, 0, 0, 0, 0], &mut { prep }).unwrap().0;
     finish_clone();
     let ff = with(fork, |t| t.fds.clone());
     assert!(!std::sync::Arc::ptr_eq(&pf, &ff));
     assert_eq!(with(fork, |t| t.state), TaskState::Ready, "nothing to write: ready at once");
+}
+
+// review 2, H-A: two threads on two CPUs clone at once; each creator finishes its own clone
+// (its ids in its own memory, its own child let go), in either order
+fn two_clones_finishing(cpus: [usize; 2]) {
+    use hydra_hosttests_t31::task::scheduler::{clone_prepare, finish_clone};
+    let _w = booted();
+    let flags = CLONE_VM | CLONE_FILES | CLONE_THREAD | CLONE_PARENT_SETTID;
+    let _a = linux_parent();
+    let b = spawn("parent-b", TaskPriority::Normal);
+    with(b, |t| {
+        t.personality = TaskPersonality::Linux;
+        t.mode = PrivilegeMode::User;
+    });
+    assert_eq!(yield_on(1), b);
+    let (mut pa, mut pb): (i32, i32) = (0, 0);
+    // A on CPU 0 and B on CPU 1, each past the scheduler's lock before either finishes
+    fake::set_cpu(0);
+    let mut prep = clone_prepare(flags).unwrap();
+    let ca = SCHEDULER.lock().spawn_clone_prepared(&frame(), [flags, 0x7ffe_0000, &mut pa as *mut i32 as u64, 0, 0], &mut prep).unwrap().0;
+    fake::set_cpu(1);
+    let mut prep = clone_prepare(flags).unwrap();
+    let cb = SCHEDULER.lock().spawn_clone_prepared(&frame(), [flags, 0x7ffe_0000, &mut pb as *mut i32 as u64, 0, 0], &mut prep).unwrap().0;
+    for (k, c) in cpus.into_iter().enumerate() {
+        fake::set_cpu(c);
+        finish_clone();
+        let (mine, child, other_child) = if c == 0 { (pa, ca, cb) } else { (pb, cb, ca) };
+        assert_eq!(mine as u64, child, "the creator's own id written");
+        assert_eq!(with(child, |t| t.state), TaskState::Ready, "its own child let go");
+        if k == 0 {
+            assert_eq!(with(other_child, |t| t.state), TaskState::Blocked, "the other one still waits for its creator");
+            assert_eq!(if c == 0 { pb } else { pa }, 0, "nothing written into the other creator's memory");
+        }
+    }
+    fake::set_cpu(0);
+}
+
+// review 2, H-A: two threads on two CPUs clone at once; each creator finishes its own clone
+// (its id in its own memory, its own child let go), in either order
+#[test]
+fn clones_on_two_cpus_finish_their_own_jobs() {
+    two_clones_finishing([0, 1]);
+}
+
+#[test]
+fn clones_on_two_cpus_finish_their_own_jobs_the_other_way_round() {
+    two_clones_finishing([1, 0]);
 }
 
 #[test]
