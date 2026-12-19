@@ -39,7 +39,7 @@ pub struct Task {
     pub sgid: u32,
     pub caps: Caps,
     pub fds: SharedFdTable,
-    pub mm: Option<Arc<spin::Mutex<Mm>>>,
+    pub mm: Option<Arc<crate::sync::YieldLock<Mm>>>,
     pub exe: String,
     pub cmdline: Option<Vec<u8>>,
     /// The driver service a system process serves.
@@ -64,7 +64,7 @@ impl Task {
             suid: uid,
             sgid: uid,
             caps: Caps { effective: if uid == 0 { ALL_CAPS } else { 0 }, in_userns: false },
-            fds: Arc::new(spin::Mutex::new(FdTable::new())),
+            fds: Arc::new(crate::sync::YieldLock::new(FdTable::new())),
             mm: None,
             exe: String::from("/usr/bin/test-program"),
             cmdline: None,

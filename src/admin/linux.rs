@@ -282,6 +282,26 @@ pub fn prof(args: &[u64; 4], name: &str) -> bool {
         }
         PROF_SAMPLE_STOP => prof::sample_start(0, false),
         PROF_SAMPLE_SHOW => prof::sample_show(args[1] as usize),
+        PROF_IOEXEMPT => {
+            use crate::task::scheduler::{IO_EXEMPT_ALL, IO_EXEMPT_ON, IO_EXEMPT_SERVICES};
+            let set = |on: bool, all: bool, svc: bool| {
+                IO_EXEMPT_ON.store(on, Relaxed);
+                IO_EXEMPT_ALL.store(all, Relaxed);
+                IO_EXEMPT_SERVICES.store(svc, Relaxed);
+            };
+            match args[1] {
+                0 => set(false, false, true),
+                1 => set(true, false, true),
+                2 => set(true, true, true),
+                3 => set(true, false, false),
+                _ => {}
+            }
+            let (on, all, svc) = (IO_EXEMPT_ON.load(Relaxed), IO_EXEMPT_ALL.load(Relaxed), IO_EXEMPT_SERVICES.load(Relaxed));
+            crate::println!(
+                "[+] during file-system and disk calls: {}",
+                if !on { "the exclusion as before (off)" } else if all { "every Linux task and the services run (all)" } else if svc { "urgent tasks and services run (on)" } else { "urgent tasks run (urgent)" }
+            );
+        }
         PROF_PTRLAT => {
             crate::ipc::screen::set_debug(if args[1] != 0 { crate::ipc::protocol::SCREEN_DEBUG_PTRLAT } else { 0 });
             crate::println!("[+] pointer latency log {}", if args[1] != 0 { "on" } else { "off" });

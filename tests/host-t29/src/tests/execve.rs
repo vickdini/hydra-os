@@ -212,7 +212,7 @@ fn execveat_with_an_open_file() {
     proc_(1115, 0);
     file("/bin/prog", 60, 0o100755, program());
     crate::task::with_current_fds_mut(|f| {
-        f.install(5, FileDescriptor::Vnode(Arc::new(spin::Mutex::new(OpenFile { ino: 60, path: "/bin/prog".into(), readable: true, ..Default::default() }))))
+        f.install(5, FileDescriptor::Vnode(Arc::new(crate::sync::YieldLock::new(OpenFile { ino: 60, path: "/bin/prog".into(), readable: true, ..Default::default() }))))
     });
     let empty = cstr("");
     let a = args(&["prog"]);

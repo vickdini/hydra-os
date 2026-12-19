@@ -20,6 +20,12 @@ pub mod macho_exec {
 pub mod scheduler {
     pub const DEFAULT_STACK_SIZE: usize = 65536;
     pub static MAX_KSTACK_USE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    /// *stub* (w18-d): the fake clone copies the tables itself.
+    pub struct ClonePrep;
+    pub fn clone_prepare(_flags: u64) -> Result<Option<ClonePrep>, &'static str> {
+        Ok(None)
+    }
+    pub fn finish_clone() {}
 }
 pub use crate::fake::wait;
 pub mod tcb {

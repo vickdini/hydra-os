@@ -198,7 +198,7 @@ fn pid_files() {
     assert_eq!(pid_text("self/stat").unwrap().split(' ').nth(2), Some("Z"));
     lx::proc::with(task::SELF_PID, |p| p.zombie = false);
     // statm, with memory
-    let mm = std::sync::Arc::new(spin::Mutex::new(hydra_hosttests_t26::memory::vm::Mm { usage: (8192 * 4096, 7, 3), ..Default::default() }));
+    let mm = std::sync::Arc::new(hydra_hosttests_t26::sync::YieldLock::new(hydra_hosttests_t26::memory::vm::Mm { usage: (8192 * 4096, 7, 3), ..Default::default() }));
     task::current(|t| t.mm = Some(mm.clone()));
     assert_eq!(pid_text("self/statm").unwrap(), "8192 10 3 0 0 7 0\n");
     assert!(pid_text("self/status").unwrap().contains("VmRSS:\t40 kB\n"));
@@ -225,7 +225,7 @@ fn live_cmdline_from_memory() {
     let _e = setup();
     // The argument area in (host) memory: "a\0bb\0" then the environment
     let area = hydra_hosttests_t26::fake::leak(b"a\0bb\0ENV=1\0".to_vec());
-    let mm = std::sync::Arc::new(spin::Mutex::new(hydra_hosttests_t26::memory::vm::Mm { args: (area, area + 5, area + 11), ..Default::default() }));
+    let mm = std::sync::Arc::new(hydra_hosttests_t26::sync::YieldLock::new(hydra_hosttests_t26::memory::vm::Mm { args: (area, area + 5, area + 11), ..Default::default() }));
     task::current(|t| t.mm = Some(mm.clone()));
     assert_eq!(pfs::proc_pid_file_text("self/cmdline").unwrap(), b"a\0bb\0");
     // setproctitle overwrote the final NUL: the text up to the first NUL, into the environment

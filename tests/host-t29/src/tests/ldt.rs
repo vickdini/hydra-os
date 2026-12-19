@@ -93,7 +93,7 @@ fn modify_ldt_reads_and_writes() {
     let _g = setup();
     proc_(810);
     global_frames();
-    let mm = Arc::new(spin::Mutex::new(Mm::new().unwrap()));
+    let mm = Arc::new(crate::sync::YieldLock::new(Mm::new().unwrap()));
     fake::task(810, |t| t.mm = Some(mm.clone()));
     // A second thread sharing the address space, and another process
     add_thread(810, 811);

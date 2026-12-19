@@ -1,0 +1,35 @@
+# Notes for the lead (shared-file changes by groups)
+
+## w18-d (18-D, pointer-lag lock rework)
+
+Files outside 18-D's own area that 18-D changed (all small, marked `w18-d`):
+
+- `src/arch/syscall.rs`: at the end of a system call (and in `reap_retired`), the deferred
+  open-file releases (`fs::fd::run_released`) and truncation unmappings
+  (`compat::linux::mm::run_pending_zaps`) are done.
+- `src/ipc/service.rs`: `is_io_endpoint`, `nonio_window_held_by_other`, window spin-waiters
+  (`nonio_waiter_other`) for the scheduler; `hold_window_as` registers its waiters.
+- `src/fs/fd.rs`: `OpenFile` behind `sync::YieldLock`; its `Drop` queues the file-server
+  release (`Released`) instead of calling the server under the caller's locks.
+- `src/compat/linux/mm.rs`: page lists behind `YieldLock`, `page_cached`, deferred `unmap_past`
+  after truncations, `shrinking()`.
+- Type changes `spin::Mutex<Mm|FdTable|OpenFile>` -> `crate::sync::YieldLock<..>` in
+  `compat/linux/{extra,ptrace,userfaultfd,vfs,execve}.rs`, `ipc/screen.rs`, `lx/{mod,fileh}.rs`,
+  `task/{mod,tcb,scheduler}.rs`, and the host test crates' fakes (host, t26, t29, t30, t31,
+  t32, t33: a `sync` module with `src/sync/ylock.rs`).
+- `tools/ptrlat/ptrlat.py`: skips records broken by the console's echo.
+- `src/ipc/service.rs` (call_once_opts): a hand-off caller woken while its call is still on
+  the stack blocks again (`STRAY_WAKES`); merged with 18-B's `note_slow_handoff` (both kept).
+- `src/compat/linux/blockdev.rs`: `BlockFile::drop`'s flush runs via `fs::fd::after_close`
+  (end of the system call, after the descriptor table) inside `blockdev::queued_io` (18-B's
+  request).
+- `src/compat/linux/{extra,limits}.rs`: logs (first 16 / 8) of threads raised to high
+  priority and of refused real-time requests; `prof.rs`: `linux prof waits show` prints the
+  lock rework's counters.
+- Host crates t26, t28, t30: stubs `blockdev::queued_io` (t26 did not build after the 18-B
+  merge), `fs::fd::after_close`, `waits_in_handoff`, `task::CURRENT_SYSCALL`.
+- Review 1: `src/compat/linux/mod.rs` (clone/fork call `scheduler::clone_prepare` before and
+  `finish_clone` after `spawn_clone_prepared`), `src/admin/{proto,linux}.rs` +
+  `userland/drivers/hydra-shell/src/linux.rs` (`linux prof ioexempt on|off|all|urgent`,
+  `PROF_IOEXEMPT` = 11), `src/lx/mod.rs` (comment), host-t29 fakes (`spawn_clone_prepared`,
+  `clone_prepare`, `finish_clone`), host-t32 stub `current_is_urgent`.

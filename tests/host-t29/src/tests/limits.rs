@@ -313,9 +313,9 @@ fn io_priorities() {
 }
 
 /// The current process gets an address space with `n` read-write pages at `base`.
-fn map_pages(pid: u64, base: u64, n: u64) -> Arc<spin::Mutex<Mm>> {
+fn map_pages(pid: u64, base: u64, n: u64) -> Arc<crate::sync::YieldLock<Mm>> {
     global_frames();
-    let mm = Arc::new(spin::Mutex::new(Mm::new().unwrap()));
+    let mm = Arc::new(crate::sync::YieldLock::new(Mm::new().unwrap()));
     let r = linux::mm::sys_mmap(&mm, base, n * 4096, (PROT_READ | PROT_WRITE) as u64, 0x22 | 0x10, -1, 0);
     assert_eq!(r as u64, base);
     fake::task(pid, |t| t.mm = Some(mm.clone()));
@@ -422,7 +422,7 @@ fn mlock_reads_file_pages_in() {
     global_frames();
     let frames = (0..6).map(|_| crate::memory::frame_allocator::alloc_user_frame().unwrap()).collect();
     let file = Arc::new(CountingFile { frames, reads: Default::default() });
-    let mm = Arc::new(spin::Mutex::new(Mm::new().unwrap()));
+    let mm = Arc::new(crate::sync::YieldLock::new(Mm::new().unwrap()));
     let base = USER_SPACE_START + 0x2000_0000;
     let backing = Backing::Object { obj: file.clone(), pgoff: 0 };
     assert_eq!(mm.lock().mmap(base, 6 * 4096, PROT_READ, false, true, false, backing), Ok(base));

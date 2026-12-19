@@ -105,7 +105,7 @@ pub struct Task {
     pub suid: u32,
     pub sgid: u32,
     /// Address space of the current task (see [`TASK_MM`]).
-    pub mm: Option<Arc<spin::Mutex<crate::memory::vm::Mm>>>,
+    pub mm: Option<Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>>,
     /// seccomp / no_new_privs / Landlock state (see [`SECCOMP`]).
     pub seccomp: crate::compat::linux::seccomp::State,
     pub id: TaskId,
@@ -172,7 +172,7 @@ thread_local! {
     /// Timer ticks reported by `pit::ticks()`.
     pub static TICKS: Cell<u64> = const { Cell::new(1_000) };
     /// The current task's address space, as `current_mm()` sees it.
-    pub static TASK_MM: RefCell<Option<Arc<spin::Mutex<crate::memory::vm::Mm>>>> = const { RefCell::new(None) };
+    pub static TASK_MM: RefCell<Option<Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>>> = const { RefCell::new(None) };
 }
 
 pub fn with_current_task_mut<R>(f: impl FnOnce(&mut Task) -> R) -> Option<R> {

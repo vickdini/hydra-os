@@ -224,6 +224,12 @@ pub mod memory {
 }
 
 pub mod fs {
+    /// *stub* (w18-d): a last close's driver call runs at once.
+    pub mod fd {
+        pub fn after_close(f: alloc::boxed::Box<dyn FnOnce() + Send>) {
+            f()
+        }
+    }
     /// wave15 GR: *stub* `/run/hydra/toram` (no copy into RAM)
     pub mod toram {
         pub fn run_file() -> Option<alloc::vec::Vec<u8>> {

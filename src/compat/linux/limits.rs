@@ -419,6 +419,11 @@ pub fn sched_set(pid: u64, policy: Option<u64>, param: u64) -> i64 {
         _ => return EINVAL,
     }
     if rt && !cap(23) && prio as u64 > get(super::proc::current_ids().1).limits[RLIMIT_RTPRIO].0 {
+        // w18-d: a refused real-time request is worth knowing (the compositor's)
+        static SHOWN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if SHOWN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::kprintln!("[sched] thread {}: real-time policy {} refused (no CAP_SYS_NICE, RLIMIT_RTPRIO)", tid, pol);
+        }
         return EPERM;
     }
     super::extra::sched_set(tid, pol, nice, prio as u32, reset);

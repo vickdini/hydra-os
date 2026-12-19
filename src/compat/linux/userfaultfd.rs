@@ -68,7 +68,7 @@ struct State {
     /// Unread fault messages: (page, write, tid).
     queue: VecDeque<(u64, bool, u64)>,
     /// The address space its ranges are in.
-    mm: Option<Weak<Mutex<Mm>>>,
+    mm: Option<Weak<crate::sync::YieldLock<Mm>>>,
     closed: bool,
 }
 
@@ -210,7 +210,7 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
 }
 
 impl Uffd {
-    fn mm(&self) -> Result<Arc<Mutex<Mm>>, i64> {
+    fn mm(&self) -> Result<Arc<crate::sync::YieldLock<Mm>>, i64> {
         self.st.lock().mm.as_ref().and_then(|w| w.upgrade()).ok_or(EINVAL)
     }
 

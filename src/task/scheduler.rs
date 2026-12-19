@@ -90,6 +90,7 @@ pub fn reap_dead_tasks() {
         match task {
             Some(t) => {
                 note_stack_use(&t);
+                crate::compat::linux::mm::forget_owed(t.id.0); // w18-d (review 2, M-A)
                 drop(t)
             }
             None => break,
@@ -286,7 +287,13 @@ pub struct Scheduler {
     /// socket or a file talks to a driver process, which needs the scheduler).
     pending_close: Vec<crate::fs::FdTable>,
     // wave16 GI: i386 scratch areas of exited threads, unmapped without the scheduler lock
-    pending_scratch: Vec<(alloc::sync::Arc<spin::Mutex<crate::memory::vm::Mm>>, u64)>,
+    pending_scratch: Vec<(alloc::sync::Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>, u64)>,
+    /// w18-d (H2): prepared clones' `CLONE_PARENT_SETTID` / `CLONE_CHILD_SETTID` (shared
+    /// address space) writes `(creator, child, ptid, ctid)`, done by the creator's
+    /// [`finish_clone`] after the scheduler's lock (they lock the address space and may fault
+    /// a page in); the child waits blocked until then. One per creating thread (review 2,
+    /// H-A: clones on other CPUs in between must neither take nor replace it).
+    settid_jobs: Vec<(u64, TaskId, Option<(u64, i32)>, Option<(u64, i32)>)>,
 }
 
 /// Nesting limit of driver calls (kernel -> file server -> disk driver needs 2).
@@ -417,6 +424,11 @@ pub fn is_urgent(prio: TaskPriority, posix: bool) -> bool {
     prio == TaskPriority::Realtime || (prio == TaskPriority::High && posix)
 }
 
+/// w18-d: whether the running task is urgent ([`is_urgent`]).
+pub fn current_is_urgent() -> bool {
+    x86_64::instructions::interrupts::without_interrupts(|| crate::task::with_current_task_mut(|t| is_urgent(t.priority, t.personality.is_posix())).unwrap_or(false))
+}
+
 /// Whether a task (priority `prio`, a Linux one: `posix`) entering the kernel at time `now`
 /// waits for urgent tasks: a Linux task that is not urgent, while a grace runs (until
 /// `until`, 0: none) and an urgent task held back is still to run (`urgent_waiting`).
@@ -452,6 +464,68 @@ fn grace_waits(prio: TaskPriority, posix: bool) -> bool {
     true
 }
 // w17-e end
+
+/// w18-d: whether file-system and disk calls let Linux tasks and urgent services run
+/// ([`Scheduler::io_exempt`]); off: the exclusion as before (a switch for tests).
+pub static IO_EXEMPT_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// w18-d: [`IO_EXEMPT_ON`] lets every Linux task run (on) or only the urgent ones
+/// ([`is_urgent`]: input, display, real-time Linux threads; off).
+pub static IO_EXEMPT_ALL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// w18-d: [`IO_EXEMPT_ON`] lets Hydra's services run too (the Linux services the
+/// compositor's calls go through: sockets, epoll, the display device).
+pub static IO_EXEMPT_SERVICES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// w18-d (review 1, H2): what a clone takes from its parent's locked state, made before the
+/// scheduler's lock is taken: the descriptor table and address space locks are
+/// `YieldLock`s, which must not be waited for under the scheduler's lock (their holder may
+/// be waiting for a reply whose wakeup needs it).
+pub struct ClonePrep {
+    fds: crate::fs::SharedFdTable,
+    mm: Option<alloc::sync::Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>>,
+    cr3: Option<u64>,
+}
+
+/// Makes the child's descriptor table and address space for a clone with `flags` of the
+/// running task (shared or copied), with no scheduler lock held: a fork's copy of the
+/// address space (`Mm::fork`) and of the descriptor table are made here, outside the
+/// scheduler's lock, waiting for those locks as any `YieldLock` waiter (review 2, L-B).
+/// `None` outside a task.
+pub fn clone_prepare(flags: u64) -> Result<Option<ClonePrep>, &'static str> {
+    use crate::compat::linux::types::CLONE_FILES;
+    const CLONE_VM: u64 = 0x100;
+    let Some((fds, mm)) = x86_64::instructions::interrupts::without_interrupts(|| crate::task::with_current_task_mut(|t| (t.fds.clone(), t.mm.clone()))) else {
+        return Ok(None);
+    };
+    let fds = if flags & CLONE_FILES != 0 { fds } else { fds.lock().fork_copy().into_shared() };
+    let mm = match mm {
+        Some(m) if flags & CLONE_VM == 0 => {
+            let child = m.lock().fork()?;
+            Some(alloc::sync::Arc::new(crate::sync::YieldLock::new(child)))
+        }
+        other => other,
+    };
+    let cr3 = mm.as_ref().map(|m| m.lock().cr3());
+    Ok(Some(ClonePrep { fds, mm, cr3 }))
+}
+
+/// Finishes a clone made by [`Scheduler::spawn_clone_prepared`], after the scheduler's lock:
+/// writes the child's thread id where `CLONE_PARENT_SETTID` / `CLONE_CHILD_SETTID` asked
+/// (the creator's address space), then lets the child run.
+pub fn finish_clone() {
+    let me = crate::task::CURRENT_TID.load(core::sync::atomic::Ordering::Relaxed);
+    let job = x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut s = SCHEDULER.lock();
+        let i = s.settid_jobs.iter().position(|j| j.0 == me)?;
+        Some(s.settid_jobs.swap_remove(i))
+    });
+    let Some((_, child, p, c)) = job else { return };
+    for (addr, v) in [p, c].into_iter().flatten() {
+        if crate::memory::vm::prefault_current(addr, 4, true) {
+            unsafe { *(addr as *mut i32) = v };
+        }
+    }
+    crate::task::unblock_task(child);
+}
 
 /// Whether a driver call is in progress (mirrors [`Scheduler::handoffs`] for lock-free
 /// checks): its caller may hold kernel locks.
@@ -493,7 +567,7 @@ fn wait_out(entry: bool) {
     // (w17-e: also, at a true entry, while urgent tasks the last call held back are let go
     // first; a grace that ran out is ended here)
     let grace_set = entry && URGENT_GRACE_UNTIL.load(core::sync::atomic::Ordering::Acquire) != 0 && grace_active(crate::arch::pit::now_ns());
-    if !handoff_active() && !crate::ipc::service::window_held_by_other(u64::MAX) && !grace_set {
+    if !handoff_active() && !crate::ipc::service::window_held_by_other(u64::MAX) && !grace_set && !(entry && crate::ipc::service::nonio_waiters()) {
         return;
     }
     let (me, prio, posix) = {
@@ -502,8 +576,11 @@ fn wait_out(entry: bool) {
     };
     let mut graced = false;
     // Whether this task must wait (`None`: not known now, the scheduler lock is busy)
+    // w18-d: at a true entry, also while another task waits for a window that is not a
+    // disk's: it may hold locks, and gets its turn first (see `service::nonio_waiter_other`)
+    let waiter_held = |me: u64| entry && crate::ipc::service::nonio_waiter_other(me);
     let mut blocked = || -> Option<bool> {
-        if !handoff_active() && !crate::ipc::service::window_held_by_other(me) {
+        if !handoff_active() && !crate::ipc::service::window_held_by_other(me) && !waiter_held(me) {
             // w17-e: urgent tasks first (this task holds no kernel locks yet)
             // (not one holding a window: the urgent tasks would wait for it in turn)
             let g = entry && grace_waits(prio, posix) && !crate::ipc::service::holds_window(me);
@@ -517,12 +594,13 @@ fn wait_out(entry: bool) {
         let in_call = x86_64::instructions::interrupts::without_interrupts(|| {
             // (Group 2: also a server that a participant waits on through a queued request,
             // as the network driver for net-server: it must answer, so it may enter)
+            // (w18-d: also a task file-system and disk calls do not hold back)
             SCHEDULER.try_lock().map(|s| {
                 s.handoffs.iter().flatten().any(|h| h.server == me || h.caller == me)
-                    || s.tasks.iter().position(|t| t.id.0 == me).is_some_and(|i| s.handoff_participant(i))
+                    || s.tasks.iter().position(|t| t.id.0 == me).is_some_and(|i| s.handoff_participant(i) || (!waiter_held(me) && s.io_exempt(i)))
             })
         })?;
-        Some(!in_call && !crate::ipc::service::holds_window(me) && (handoff_active() || crate::ipc::service::window_held_by_other(me)))
+        Some(!in_call && !crate::ipc::service::holds_window(me) && (handoff_active() || crate::ipc::service::window_held_by_other(me) || waiter_held(me)))
     };
     while blocked().unwrap_or(true) {
         // Waiting with interrupts on (the boot processor serves the devices the call may
@@ -563,6 +641,8 @@ struct Handoff {
     /// wave15 GR: a wait that is meant to run out (the supervisor watching a copy's
     /// progress): its end is not reported as a timeout
     quiet: bool,
+    /// w18-d: a call to the file server or a disk driver (see [`Scheduler::io_exempt`]).
+    io: bool,
 }
 
 impl Scheduler {
@@ -581,6 +661,7 @@ impl Scheduler {
             resume_first: None,
             pending_close: Vec::new(),
             pending_scratch: Vec::new(), // wave16 GI
+            settid_jobs: Vec::new(),
         }
     }
 
@@ -595,7 +676,7 @@ impl Scheduler {
 
     // wave16 GI begin
     /// Takes the i386 scratch areas of exited threads, for [`crate::task::close_retired`].
-    pub fn take_pending_scratch(&mut self) -> Vec<(alloc::sync::Arc<spin::Mutex<crate::memory::vm::Mm>>, u64)> {
+    pub fn take_pending_scratch(&mut self) -> Vec<(alloc::sync::Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>, u64)> {
         core::mem::take(&mut self.pending_scratch)
     }
     // wave16 GI end
@@ -652,7 +733,8 @@ impl Scheduler {
     pub fn begin_handoff(&mut self, server: u64, deadline: u64) -> bool {
         let Some(slot) = self.handoffs.iter().position(|h| h.is_none()) else { return false };
         let caller = self.current_task_id().0;
-        self.handoffs[slot] = Some(Handoff { server, caller, deadline, quiet: false });
+        let io = self.tasks.iter().find(|t| t.id.0 == server).and_then(|t| t.service).is_some_and(crate::ipc::service::is_io_endpoint);
+        self.handoffs[slot] = Some(Handoff { server, caller, deadline, quiet: false, io });
         self.note_handoffs();
         self.block_current();
         true
@@ -717,6 +799,16 @@ impl Scheduler {
         }
     }
 
+    /// w18-d: the caller of the driver call task `server` serves now (the latest), if any.
+    pub fn handoff_caller_served_by(&self, server: u64) -> Option<u64> {
+        self.handoffs.iter().flatten().filter(|h| h.server == server).last().map(|h| h.caller)
+    }
+
+    /// w18-d: whether task `caller` waits in a driver call still in progress.
+    pub fn waits_in_handoff(&self, caller: u64) -> bool {
+        self.handoffs.iter().flatten().any(|h| h.caller == caller)
+    }
+
     /// Whether task `id` serves or waits in a driver call's hand-off (its calls are then
     /// made on behalf of a caller that may hold kernel locks, and are hand-offs too).
     pub fn in_handoff(&self, id: u64) -> bool {
@@ -750,6 +842,40 @@ impl Scheduler {
                 })
         })
     }
+
+    // w18-d begin: tasks that run during file-system and disk calls
+    /// Whether task `idx` may run in kernel mode (or, a Hydra service, at all) during the
+    /// driver calls in progress, outside them: every call in progress is to the file server
+    /// or a disk driver, every window another task holds is theirs, no low-memory release
+    /// is under way, and the task is a Linux task or an urgent service (input, display).
+    ///
+    /// The callers of such calls may hold only locks whose waiters give up the kernel lock
+    /// (`sync::YieldLock`: address spaces, descriptor tables, open files, page lists; see
+    /// docs/handoff-exclusion.md): a task contending for one of them waits outside the
+    /// kernel lock until the caller is done, instead of spinning under it. Faults read file
+    /// pages without the address space's lock, and closes release files after the table's
+    /// lock. Before, the exclusion held the input and display services and every woken Linux
+    /// task back for the length of each disk request (0.3-1 s pointer freezes while Firefox
+    /// started).
+    ///
+    /// An exempt task that contends for a `YieldLock` whose holder was preempted (not
+    /// blocked in the call) waits outside the kernel lock until the holder runs again; the
+    /// holder is not exempt-blocked by it (review 1, L4): it is a caller or a window holder,
+    /// which the exclusion lets run first.
+    fn io_exempt(&self, idx: usize) -> bool {
+        let t = &self.tasks[idx];
+        IO_EXEMPT_ON.load(core::sync::atomic::Ordering::Relaxed)
+            && (if IO_EXEMPT_ALL.load(core::sync::atomic::Ordering::Relaxed) {
+                t.personality.is_posix() || t.priority == TaskPriority::Realtime
+            } else {
+                is_urgent(t.priority, t.personality.is_posix())
+                    || (IO_EXEMPT_SERVICES.load(core::sync::atomic::Ordering::Relaxed) && t.service.is_some() && !t.personality.is_posix())
+            })
+            && self.handoffs.iter().flatten().all(|h| h.io)
+            && !crate::compat::linux::mm::shrinking()
+            && !crate::ipc::service::nonio_window_held_by_other(t.id.0)
+    }
+    // w18-d end
 
     /// Makes a task blocked in a driver call runnable again, and the next to run.
     ///
@@ -1331,7 +1457,7 @@ impl Scheduler {
         let id = TaskId(self.next_id);
         self.next_id += 1;
 
-        let mm = alloc::sync::Arc::new(Mutex::new(image.mm));
+        let mm = alloc::sync::Arc::new(crate::sync::YieldLock::new(image.mm));
         let mut regs = TaskRegisters::empty();
         regs.rip = image.entry;
         regs.rsp = image.rsp;
@@ -1425,6 +1551,17 @@ impl Scheduler {
         frame: &crate::arch::syscall::SyscallFrame,
         args: [u64; 5],
     ) -> Result<TaskId, &'static str> {
+        self.spawn_clone_prepared(frame, args, &mut None)
+    }
+
+    /// [`Scheduler::spawn_clone`] with the child's descriptor table and address space made
+    /// beforehand ([`clone_prepare`], outside the scheduler's lock: w18-d review 1, H2).
+    pub fn spawn_clone_prepared(
+        &mut self,
+        frame: &crate::arch::syscall::SyscallFrame,
+        args: [u64; 5],
+        prep: &mut Option<ClonePrep>,
+    ) -> Result<TaskId, &'static str> {
         use crate::compat::linux::types::{CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES, CLONE_PARENT_SETTID, CLONE_SETTLS, CLONE_THREAD};
         const CLONE_VM: u64 = 0x100;
         let [flags, child_stack, ptid, ctid, newtls] = args;
@@ -1450,10 +1587,18 @@ impl Scheduler {
         // fork and threads keep the personality (wave 5: FreeBSD tasks fork as FreeBSD)
         let parent_pers = parent.personality;
         // Threads share the descriptor table; a new process gets a copy
-        let parent_fds = if flags & CLONE_FILES != 0 {
-            parent.fds.clone()
-        } else {
-            parent.fds.lock().fork_copy().into_shared()
+        // (taken only past the checks that can fail: on a failure the caller drops what it
+        // prepared after the scheduler's lock, review 2, L-C)
+        let prep = prep.take();
+        let prepared = prep.is_some();
+        let (prep_fds, prep_mm) = match prep {
+            Some(p) => (Some(p.fds), Some((p.mm, p.cr3))),
+            None => (None, None),
+        };
+        let parent_fds = match prep_fds {
+            Some(f) => f,
+            None if flags & CLONE_FILES != 0 => parent.fds.clone(),
+            None => parent.fds.lock().fork_copy().into_shared(),
         };
         let parent_tid = parent.id.0;
         let parent_uid = parent.uid;
@@ -1466,15 +1611,21 @@ impl Scheduler {
         let parent_seccomp = parent.seccomp.clone();
         let parent_exe = parent.exe.clone();
         let parent_cmdline = parent.cmdline.clone();
-        let parent_mm = if flags & CLONE_VM != 0 {
-            parent.mm.clone()
-        } else {
-            match parent.mm.as_ref() {
-                Some(mm) => Some(alloc::sync::Arc::new(Mutex::new(mm.lock().fork()?))),
-                None => parent.mm.clone(),
+        let (parent_mm, parent_cr3) = match prep_mm {
+            Some((mm, cr3)) => (mm, cr3.unwrap_or(parent_cr3)),
+            None => {
+                let mm = if flags & CLONE_VM != 0 {
+                    parent.mm.clone()
+                } else {
+                    match parent.mm.as_ref() {
+                        Some(mm) => Some(alloc::sync::Arc::new(crate::sync::YieldLock::new(mm.lock().fork()?))),
+                        None => parent.mm.clone(),
+                    }
+                };
+                let cr3 = mm.as_ref().map_or(parent_cr3, |m| m.lock().cr3());
+                (mm, cr3)
             }
         };
-        let parent_cr3 = parent_mm.as_ref().map_or(parent_cr3, |m| m.lock().cr3());
 
         let child_id = TaskId(self.next_id);
         self.next_id += 1;
@@ -1607,10 +1758,13 @@ impl Scheduler {
             unsafe { (*syscall_fpu).clone() }
         };
 
+        // w18-d (H2): a prepared clone's writes to the parent's address space come after
+        // the scheduler's lock; the child waits for them
+        let deferred_settid = prepared && ((flags & CLONE_PARENT_SETTID != 0 && ptid != 0) || (flags & CLONE_CHILD_SETTID != 0 && ctid != 0 && flags & CLONE_VM != 0));
         let task = Task {
             id: child_id,
             name: parent_name,
-            state: TaskState::Ready,
+            state: if deferred_settid { TaskState::Blocked } else { TaskState::Ready },
             priority: parent_priority,
             mode: PrivilegeMode::User,
             personality: parent_pers,
@@ -1675,12 +1829,18 @@ impl Scheduler {
         // wave16 GS begin: its numbers in the PID namespaces it is in, then the tid words
         // (the creator's view where the creator reads it, the child's own in the child's)
         let (seen_by_creator, own) = crate::compat::linux::ns::on_spawn(child_id.0, child_tgid, parent_tgid, flags);
-        if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 && crate::memory::vm::prefault_current(ptid, 4, true) {
+        if deferred_settid {
+            let p = (flags & CLONE_PARENT_SETTID != 0 && ptid != 0).then_some((ptid, seen_by_creator as i32));
+            let c = (flags & CLONE_CHILD_SETTID != 0 && ctid != 0 && flags & CLONE_VM != 0).then_some((ctid, own as i32));
+            self.settid_jobs.push((parent_tid, child_id, p, c));
+        } else if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 && crate::memory::vm::prefault_current(ptid, 4, true) {
             unsafe { *(ptid as *mut i32) = seen_by_creator as i32 };
         }
         if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
             if flags & CLONE_VM != 0 {
-                if crate::memory::vm::prefault_current(ctid, 4, true) {
+                if deferred_settid {
+                    // (by `finish_clone`)
+                } else if crate::memory::vm::prefault_current(ctid, 4, true) {
                     unsafe { *(ctid as *mut i32) = own as i32 };
                 }
             } else if let Some(mm) = child_mm_ref.as_ref() {
@@ -1732,6 +1892,15 @@ impl Scheduler {
         // Any entry, not only the top one (calls to different servers are on the stack at
         // once with several CPUs); one whose server waits in a nested call above it ends
         // only after that call (its server is busy on its behalf)
+        // w18-d: a call that has lasted 30 s (a disk request takes at most about a second)
+        // dumps the tasks once, while the waits that keep it going are still there
+        if let Some(h) = self.handoffs.iter().flatten().find(|h| !h.quiet && h.deadline > 3000 && current_ticks + 9000 >= h.deadline && current_ticks + 8990 < h.deadline) {
+            static SLOW_DUMPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            if SLOW_DUMPED.swap(h.deadline, core::sync::atomic::Ordering::Relaxed) != h.deadline {
+                crate::console::serial_write(&alloc::format!("[handoff] slow call: server {} caller {}, the tasks:\n", h.server, h.caller));
+                self.dump_tasks();
+            }
+        }
         loop {
             let expired = (0..self.handoffs.len()).rev().find(|&i| {
                 let Some(h) = self.handoffs[i] else { return false };
@@ -2413,6 +2582,8 @@ impl Scheduler {
             // (the participant check last: it searches the queued requests, and most of the
             // time no call is in progress)
             && !self.handoff_participant(idx)
+            // w18-d: file-system and disk calls hold back no Linux task and no urgent service
+            && !self.io_exempt(idx)
         {
             // Kernel code resumes only outside other tasks' driver calls, until their
             // callers have read the replies (it may use the same window or the locks those

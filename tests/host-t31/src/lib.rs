@@ -830,6 +830,12 @@ pub mod compat {
             pub fn cache_shrink(_pages: usize) -> usize {
                 0
             }
+            /// w18-d: a low-memory release under way (`fake::SHRINKING`).
+            pub fn shrinking() -> bool {
+                crate::fake::SHRINKING.load(core::sync::atomic::Ordering::SeqCst)
+            }
+            /// w18-d: *stub* (no truncations here).
+            pub fn forget_owed(_tid: u64) {}
         }
         /// *stub* No userfaultfd registrations on the host.
         pub mod userfaultfd {
@@ -894,7 +900,7 @@ pub mod fs {
         /// Descriptors open (a count is enough here).
         pub open: usize,
     }
-    pub type SharedFdTable = Arc<spin::Mutex<FdTable>>;
+    pub type SharedFdTable = Arc<crate::sync::YieldLock<FdTable>>;
     impl FdTable {
         pub const fn empty() -> Self {
             Self { root_ino: 0, cwd_ino: 0, open: 0 }
@@ -908,7 +914,7 @@ pub mod fs {
             }
         }
         pub fn into_shared(self) -> SharedFdTable {
-            Arc::new(spin::Mutex::new(self))
+            Arc::new(crate::sync::YieldLock::new(self))
         }
         pub fn fork_copy(&self) -> Self {
             Self { root_ino: self.root_ino, cwd_ino: self.cwd_ino, open: self.open }
@@ -1015,6 +1021,21 @@ pub mod ipc {
         }
         pub fn holds_window(task: u64) -> bool {
             fake::WINDOW_HOLDERS.lock().unwrap().iter().any(|&(_, t)| t == task)
+        }
+        // w18-d: the real rule for which calls are file-system and disk calls
+        pub fn is_io_endpoint(endpoint: u32) -> bool {
+            matches!(primary_of(endpoint), 0x20 | 0x21 | 0x36 | 0x27)
+        }
+        pub fn nonio_window_held_by_other(task: u64) -> bool {
+            fake::WINDOW_HELD.load(core::sync::atomic::Ordering::SeqCst)
+                && fake::WINDOW_HOLDERS.lock().unwrap().iter().any(|&(e, t)| t != task && !is_io_endpoint(e))
+        }
+        /// *stub* No task waits for a window on the host.
+        pub fn nonio_waiters() -> bool {
+            false
+        }
+        pub fn nonio_waiter_other(_me: u64) -> bool {
+            false
         }
         pub fn window_holders() -> Vec<(u32, u64)> {
             fake::WINDOW_HOLDERS.lock().unwrap().clone()

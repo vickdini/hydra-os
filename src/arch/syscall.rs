@@ -529,6 +529,11 @@ pub fn syscall_dispatch(frame: &mut SyscallFrame, fpu: *mut crate::arch::idt::Fp
     let nr = frame.rax;
     let arg0 = frame.rdi; // wave10 G8-1: (ptrace's request: see `changes_identity_of`)
     dispatch(frame, fpu);
+    // w18-d: files whose last reference went during the call (or another's) are released
+    // now, with no lock held
+    if crate::fs::fd::releases_pending() || crate::compat::linux::mm::zaps_pending() {
+        run_deferred();
+    }
     if crate::compat::linux::changes_identity_of(nr, arg0) {
         crate::compat::linux::ident_changed();
     }
@@ -560,14 +565,63 @@ fn take_pending_interrupt() {
     x86_64::instructions::interrupts::disable();
 }
 
+/// w18-d: whether the running task takes part in a driver call (serves one or waits in
+/// one): it must not do work deferred to a system call's end, which may lock what that
+/// call's caller holds (`unmap_past` locks every address space: review 1, H1).
+fn in_driver_call() -> bool {
+    if !crate::task::scheduler::handoff_active() {
+        return false;
+    }
+    let me = crate::task::CURRENT_TID.load(core::sync::atomic::Ordering::Relaxed);
+    x86_64::instructions::interrupts::without_interrupts(|| crate::task::SCHEDULER.lock().in_handoff(me))
+}
+
+/// w18-d: does the work deferred to a system call's end, with no lock held, outside driver
+/// calls:
+/// - the queued unmappings of truncations (`mm::run_pending_zaps`), also in a service (a
+///   truncation vfs-server reports, `LX_FH_CHANGED`, is unmapped before its reply lets the
+///   truncating client go on: review 1, M3); a task that owes one (it truncated, or a
+///   server truncated in its driver call) runs the queue, or waits for whoever took it;
+///   an urgent task runs the queue only when it owes one (review 2, M-C);
+/// - the open-file releases (`fs::fd::run_released`), not in a service (the file server or
+///   a disk driver could be calling itself); an urgent task (input, display, real-time
+///   Linux threads) does only its own, so it never pays for other processes' (M1).
+fn run_deferred() {
+    let owed = crate::compat::linux::mm::zap_owed();
+    let zaps = owed || crate::compat::linux::mm::zaps_queued();
+    let releases = crate::fs::fd::releases_pending();
+    if !zaps && !releases {
+        return;
+    }
+    if in_driver_call() {
+        return;
+    }
+    let urgent = crate::task::scheduler::current_is_urgent();
+    if zaps && (owed || !urgent) {
+        crate::compat::linux::mm::run_pending_zaps();
+    }
+    if releases && crate::task::current_service().is_none() {
+        let me = crate::task::CURRENT_TID.load(core::sync::atomic::Ordering::Relaxed);
+        crate::fs::fd::run_released(urgent.then_some(me));
+    }
+}
+
 /// Releases what exited processes held: no locks are held at syscall entry, except while
 /// a driver serves a call (its caller may hold the file system's lock, which releasing
 /// file mappings takes). Not in driver processes either: releasing files calls the file
 /// server, which may be the caller itself (ordinary processes do it soon enough). Under the
 /// kernel lock, at the start of a call.
 pub(crate) fn reap_retired() {
+    if crate::fs::fd::releases_pending() || crate::compat::linux::mm::zaps_pending() {
+        run_deferred(); // w18-d
+    }
     if !crate::task::scheduler::handoff_active() && crate::task::current_service().is_none() {
         crate::task::close_retired();
+        // w18-d (review 1, L3): what the exited processes' tables just dropped is released
+        // now, not at some later task's system call (a block device's flush among them)
+        if crate::fs::fd::releases_pending() {
+            run_deferred();
+        }
         // Process accounting records of processes that ended
         crate::compat::linux::admin::flush();
         crate::memory::vm::reap_retired_mms();

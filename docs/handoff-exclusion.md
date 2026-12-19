@@ -186,3 +186,119 @@ of libLLVM, MiB/s): base 37 / 42 / 32, step 1 40 / 44 / 42 (within noise).
 
 KDE start (password Enter to a settled desktop, `tools/lxbench/kde.sh`; the first run of
 each is after the other ISO, colder host cache): base 70.1 s / 42.3 s, step 1 58.2 s / 41.5 s.
+
+## 6. Wave 18 (18-D): the lock rework, and who runs during disk calls
+
+### What changed
+
+- **Locks that wait without the kernel lock** (`sync::YieldLock`). The address space
+  (`Mm`), descriptor table (`FdTable`), open file description (`OpenFile`) and a mapped
+  file's page list (`InodeObject.pages`) use it. A waiter spins briefly (4096 tries), then
+  gives up the BKL and yields (after 256 yields, sleeps 100 us at a time) until the lock is
+  free. `fault_lock` waits for another thread's `Mm` the same way (it still panics on the
+  task's own). Counters: `linux prof waits show` prints them.
+- **No `Mm` held across file reads in faults.** `Mm::page_to_read` names the file page a
+  fault needs; `vm::read_ahead_unlocked` reads it without the lock (into the file's cache),
+  then the fault runs under the lock as before. Up to 3 tries, like Linux dropping
+  `mmap_lock` and retrying. `prefault` does the same.
+- **No descriptor table held across the last close's server call.** `OpenFile::drop` (Linux
+  tasks) queues the release (`fs::fd::Released`: close events, `notify_close_write`, the
+  file server's release) and the system call does it on its way out
+  (`arch::syscall::release_closed_files`), with no lock held, like Linux's deferred
+  `fput`. A block device's cache flush at its last close is queued the same way
+  (`fs::fd::after_close`) and goes as a queued call (18-B's `blockdev::queued_io`).
+- **Cycle 2 removed.** Truncation no longer unmaps the pages past the new end while it holds
+  the file server's window: `cache_truncated` queues the unmap for the end of the system
+  call (`mm::run_pending_zaps`).
+- **Window waiters count as holders.** A task spinning for a service window that is not the
+  file server's or a disk's (`ipc::service::SPIN_WAITERS`) holds back kernel entries the way
+  a holder does, so nobody takes its locks from under it.
+- **Who runs during file-system and disk calls** (`Scheduler::io_exempt`). While every call
+  in progress is to the file server or a disk driver (`Handoff.io`), every window another
+  task holds is theirs, and no low-memory release runs: the urgent tasks (input, display,
+  real-time Linux threads such as KWin's main thread) and Hydra's services may run in
+  kernel mode. Other Linux tasks still wait. `IO_EXEMPT_ON` turns it off;
+  `IO_EXEMPT_ALL` lets every Linux task through (worse, see below); `IO_EXEMPT_SERVICES`
+  off leaves only the urgent tasks.
+- **Stray wakeups of hand-off callers.** A caller woken while its call is still on the
+  scheduler's stack (an old wait-queue registration) blocks again. Before, it went on and
+  left the call on the stack until its two-minute deadline, holding everyone back; the
+  first suite run with deferred releases hung that way in `machello`
+  (`[service] call to 0x20 ... no reply`, then `[handoff] expired`). Such wakeups are
+  logged (`[handoff] stray wakeup`), and a hand-off that has lasted 30 s dumps the tasks.
+
+### Review 1 corrections
+
+- **Where deferred work runs** (H1, M1, M3, L3). Work deferred to a system call's end runs
+  only in a task that takes no part in a driver call (`arch::syscall::run_deferred`):
+  `unmap_past` locks every address space, and the caller of a driver call may hold one.
+  The queued truncation unmappings also run in services: a truncation vfs-server reports
+  (`LX_FH_CHANGED`) is unmapped at the end of that system call, before its reply lets the
+  client go on (the suite's `vfschange` saw stale pages when only Linux tasks did it). A
+  truncating task does not return before its own unmapping is done, by itself or by the
+  task that took the queue (`mm::ZAPS_OWED`, `ZAP_RUN`). File releases do not run in
+  services; an urgent task releases only its own files. After `close_retired` the releases
+  of exited processes run at once.
+- **No address space or descriptor table locked under the scheduler's lock** (H2). A clone
+  makes the child's table and address space before taking it (`scheduler::clone_prepare`);
+  the `CLONE_PARENT_SETTID` / `CLONE_CHILD_SETTID` writes into the creator's address space
+  come after it (`finish_clone`), the child blocked until then. The other uses under the
+  scheduler's lock touch a new, unshared address space (`spawn_user` and a fork's child) or
+  run outside it (`close_retired`, `with_current_fds`).
+- **Plain spin locks held around a `YieldLock`** (M2). A scan of the callers of
+  `prefault_current`, `copy_in`/`copy_out`, `fds.lock()` and `mm.lock()` inside other
+  guards found four: `io_uring` (`st` around `copy_in`), `userfaultfd` (`st` around
+  `copy_out`) and `ipc::screen` (`INNER` around the display service's own `Mm`, twice). The
+  first two can wait for the disk with `st` held when the user buffer is a file page not in
+  memory; this was already so before (the fault waited the same way). A general counter is
+  not possible without wrapping `spin::Mutex`.
+- Review 2: a prepared clone's id writes are kept per creating thread
+  (`Scheduler::settid_jobs`), so clones on other CPUs between `spawn_clone_prepared` and
+  `finish_clone` neither take nor replace them (H-A); what a failed clone prepared is dropped
+  after the scheduler's lock (L-C). A truncation a server makes while serving a driver call
+  is owed by that call's caller (`Scheduler::handoff_caller_served_by`, M-B); entries of
+  ended tasks go (`mm::forget_owed` when the task is reaped, M-A); only a task that owes an
+  unmapping or finds the queue full runs it, and an urgent task only for its own (M-C).
+- Faults stop retrying a page that cannot be read (past the file's end, L1).
+- Runtime switch: `linux prof ioexempt on|off|all|urgent` (no argument shows it).
+
+### What the measurements showed
+
+KWin's main thread is High (its `CAP_SYS_NICE` file capability works; `ps` shows `TS`
+because Hydra's `/proc` does not report the policy). The variants, Firefox first start
+(phase 1 of `scratch/d/diag.sh`, one run each, cursor freezes over 100 ms / report to cursor
+p90):
+
+| variant | freezes > 100 ms | p90 ms |
+|---|---|---|
+| base (204e581c) | 73-75 | 72-76 |
+| every Linux task runs during disk calls | 105-114 | 131-167 |
+| only the urgent tasks | 71-73 | 62-69 |
+| the urgent tasks and Hydra's services (kept) | 3 | 9.9 |
+
+Letting every Linux task through made the cursor worse: Firefox's threads then compete with
+the compositor for the CPUs and the kernel lock. Letting only KWin through changed nothing:
+its calls (sockets, epoll, the display device) are served by Hydra's Linux services, which
+the exclusion still held back. With the services running, the freezes are gone.
+
+### Final numbers (after review 1)
+
+KVM, 2 vCPUs, 1920x1080, `scratch/d/meas.sh`, base (204e581c) and new (97941292) interleaved,
+3 runs each:
+
+| phase | base | new |
+|---|---|---|
+| Firefox first start: freezes > 100 ms | 81 / 57 / 59 | 2 / 3 / 2 |
+| report to cursor p90 / p99 ms | 91-65-67 / 237-169-208 | 10.4-9.5-8.9 / 28-33-24 |
+| longest freeze ms | 450 / 273 / 390 | 130 / 215 / 178 |
+| Firefox warm restart: freezes > 100 ms (longest) | 39 / 3 / 5 (691 / 283 / 206) | 2 / 2 / 1 (458 / 281 / 217) |
+| KDE start, password to settled desktop (s) | 30.9 / 32.3 / 33.1 | 33.8 / 34.5 / 30.9 |
+
+The target (no freeze over 100 ms while Firefox starts) is nearly met: 2-3 remain, the
+longest about 0.2 s. KDE's start time is unchanged within the noise.
+
+After review 2 (7a34bf0e), one pair on the same ISO with the runtime switch
+(`linux prof ioexempt off` = the exclusion as before, `on` = the default), Firefox first
+start: off 72 freezes over 100 ms (p90 76 ms, p99 205 ms, longest 376 ms), on 0 (p90 9.9 ms,
+p99 23 ms, longest 97 ms). KDE start: 29.4 / 30.2 / 29.5 s.
+

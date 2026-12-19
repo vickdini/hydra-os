@@ -72,7 +72,7 @@ pub struct Task {
     pub seccomp: Seccomp,
     pub personality: TaskPersonality,
     pub service: Option<u32>,
-    pub mm: Option<Arc<spin::Mutex<Mm>>>,
+    pub mm: Option<Arc<crate::sync::YieldLock<Mm>>>,
     pub fds: SharedFdTable,
 }
 
@@ -98,7 +98,7 @@ impl Task {
             personality: TaskPersonality::Linux,
             service: None,
             mm: None,
-            fds: Arc::new(spin::Mutex::new(crate::fs::FdTable::new())),
+            fds: Arc::new(crate::sync::YieldLock::new(crate::fs::FdTable::new())),
         }
     }
 
@@ -332,6 +332,11 @@ impl World {
         while let Some(i) = self.handoffs.iter().rposition(|h| h.server == server) {
             self.remove_handoff(i);
         }
+    }
+
+    /// w18-d: whether `caller` waits in a call still in progress.
+    pub fn waits_in_handoff(&self, caller: u64) -> bool {
+        self.handoffs.iter().any(|h| h.caller == caller)
     }
 
     pub fn in_handoff(&self, id: u64) -> bool {

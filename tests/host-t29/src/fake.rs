@@ -297,7 +297,7 @@ pub struct Task {
     pub ticks_run: u64,
     pub ticks_sys: u64,
     pub fds: crate::fs::SharedFdTable,
-    pub mm: Option<Arc<spin::Mutex<crate::memory::vm::Mm>>>,
+    pub mm: Option<Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>>,
     pub exe: Option<Arc<str>>,
     pub cmdline: Option<Arc<[u8]>>,
     pub service: Option<u32>,
@@ -336,7 +336,7 @@ impl Task {
             seccomp: Default::default(),
             ticks_run: 0,
             ticks_sys: 0,
-            fds: Arc::new(spin::Mutex::new(FdTable::default())),
+            fds: Arc::new(crate::sync::YieldLock::new(FdTable::default())),
             mm: None,
             exe: None,
             cmdline: None,
@@ -479,6 +479,10 @@ impl SchedulerGuard {
     /// *mirror* of the kernel's `spawn_clone`, cut down: a new task (thread or process)
     /// copying the current one; `CLONE_VM` shares the address space, `CLONE_FILES` the
     /// descriptor table, `CLONE_THREAD` the thread group. Recorded with its arguments.
+    /// w18-d: the kernel's prepared clone; the fake prepares nothing.
+    pub fn spawn_clone_prepared(&mut self, frame: &crate::arch::syscall::SyscallFrame, args: [u64; 5], _prep: &mut Option<crate::task::scheduler::ClonePrep>) -> Result<TaskId, &'static str> {
+        self.spawn_clone(frame, args)
+    }
     pub fn spawn_clone(&mut self, frame: &crate::arch::syscall::SyscallFrame, args: [u64; 5]) -> Result<TaskId, &'static str> {
         rec(format!("spawn_clone({:#x},{:#x})", args[0], args[1]));
         if CLONE_FAILS.get() {
@@ -579,7 +583,7 @@ impl FdTable {
         self.clone()
     }
     pub fn into_shared(self) -> crate::fs::SharedFdTable {
-        Arc::new(spin::Mutex::new(self))
+        Arc::new(crate::sync::YieldLock::new(self))
     }
     pub fn alloc_fd(&mut self, d: crate::fs::FileDescriptor) -> Result<usize, &'static str> {
         let fd = (0..crate::fs::MAX_FDS).find(|n| !self.open.contains_key(n)).ok_or("Too many open files")?;

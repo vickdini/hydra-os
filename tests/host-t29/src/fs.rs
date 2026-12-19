@@ -12,7 +12,7 @@ use spin::Mutex;
 pub const MAX_FDS: usize = 1024;
 
 pub type FdTable = crate::fake::FdTable;
-pub type SharedFdTable = Arc<Mutex<FdTable>>;
+pub type SharedFdTable = Arc<crate::sync::YieldLock<FdTable>>;
 
 /// *stub* An open ZFS file (`FileDescriptor::Vnode`).
 #[derive(Default, Debug)]
@@ -67,7 +67,7 @@ pub enum FileDescriptor {
     Epoll(Arc<Mutex<crate::compat::linux::epoll::EpollInstance>>),
     EventFd(Arc<Mutex<FakeObj>>),
     MemFd { memfd: Arc<Mutex<crate::compat::linux::memfd::MemFd>>, flags: u32 },
-    Vnode(Arc<Mutex<OpenFile>>),
+    Vnode(Arc<crate::sync::YieldLock<OpenFile>>),
     Inet(Arc<Mutex<FakeObj>>),
     Unix(Arc<FakeUnix>),
     PidFd(Arc<u64>),

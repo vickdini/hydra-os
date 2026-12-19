@@ -313,6 +313,10 @@ pub const PROF_SAMPLE_STOP: u64 = 8;
 pub const PROF_SAMPLE_SHOW: u64 = 9;
 /// The display service's pointer latency log (w17-e): `args[1]` 1 on, 0 off (the default).
 pub const PROF_PTRLAT: u64 = 10;
+/// Who runs during file-system and disk calls (w18-d, `Scheduler::io_exempt`): `args[1]`
+/// 0 off (the exclusion as before), 1 on (urgent tasks and services, the default), 2 every
+/// Linux task too, 3 urgent tasks only (not the services); 4 shows the setting.
+pub const PROF_IOEXEMPT: u64 = 11;
 
 // errno values the interface returns (negated)
 /// Not an authorized admin console.

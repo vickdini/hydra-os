@@ -36,7 +36,7 @@ fn global() -> MutexGuard<'static, ()> {
 #[test]
 fn current_address_space_faults() {
     let _g = setup(1);
-    let mm = Arc::new(spin::Mutex::new(Mm::new().unwrap()));
+    let mm = Arc::new(hydra_hosttests_t32::sync::YieldLock::new(Mm::new().unwrap()));
     let (private, shared) = {
         let mut m = mm.lock();
         let p = m.mmap(0, 0x3000, PROT_READ | PROT_WRITE, false, false, false, Backing::Anon).unwrap();
@@ -77,7 +77,7 @@ fn a_fault_while_the_mm_is_locked_is_reported() {
     // The kernel's fault path finds the faulting process's lock taken (a fault inside code
     // holding it): a clear panic instead of a deadlock
     let _g = setup(2);
-    let mm = Arc::new(spin::Mutex::new(Mm::new().unwrap()));
+    let mm = Arc::new(hydra_hosttests_t32::sync::YieldLock::new(Mm::new().unwrap()));
     let a = mm.lock().mmap(0, 0x1000, PROT_READ, false, false, false, Backing::Anon).unwrap();
     vm::set_current_mm(Some(&mm));
     let guard = mm.lock();
@@ -93,7 +93,7 @@ fn a_fault_while_the_mm_is_locked_is_reported() {
 fn retired_address_spaces() {
     let _g = setup(3);
     vm::reap_retired_mms();
-    let mm = Arc::new(spin::Mutex::new(Mm::new().unwrap()));
+    let mm = Arc::new(hydra_hosttests_t32::sync::YieldLock::new(Mm::new().unwrap()));
     let weak = Arc::downgrade(&mm);
     assert!(vm::retire_mm(mm).is_ok());
     assert!(weak.upgrade().is_some(), "kept until reaped");
@@ -102,11 +102,11 @@ fn retired_address_spaces() {
     // 64 slots: the 65th comes back
     let mut kept = Vec::new();
     for _ in 0..64 {
-        let m = Arc::new(spin::Mutex::new(Mm::new().unwrap()));
+        let m = Arc::new(hydra_hosttests_t32::sync::YieldLock::new(Mm::new().unwrap()));
         kept.push(Arc::downgrade(&m));
         assert!(vm::retire_mm(m).is_ok());
     }
-    let extra = Arc::new(spin::Mutex::new(Mm::new().unwrap()));
+    let extra = Arc::new(hydra_hosttests_t32::sync::YieldLock::new(Mm::new().unwrap()));
     assert!(vm::retire_mm(extra).is_err());
     vm::reap_retired_mms();
     assert!(kept.iter().all(|w| w.upgrade().is_none()));
@@ -301,3 +301,102 @@ fn vdso_mapping_and_clock_page() {
     assert_eq!(m2.find_vma(v2).unwrap().name.as_deref(), Some("[vvar]"));
     let _ = SeqCst;
 }
+
+// w18-d begin: file pages are read without the address space's lock
+/// An object whose pages must be "read from the disk" until cached: it records whether the
+/// address space was locked during each read.
+struct DiskObj {
+    inner: Arc<dyn MappedObject>,
+    cached: Mutex<Vec<u64>>,
+    mm: Mutex<Option<Arc<hydra_hosttests_t32::sync::YieldLock<Mm>>>>,
+    reads: std::sync::atomic::AtomicUsize,
+    reads_locked: std::sync::atomic::AtomicUsize,
+}
+
+impl MappedObject for DiskObj {
+    fn get_page(&self, pgoff: u64) -> Option<x86_64::structures::paging::PhysFrame> {
+        if !self.page_cached(pgoff) {
+            self.reads.fetch_add(1, SeqCst);
+            if self.mm.lock().unwrap().as_ref().is_some_and(|m| m.is_locked()) {
+                self.reads_locked.fetch_add(1, SeqCst);
+            }
+            self.cached.lock().unwrap().push(pgoff);
+        }
+        self.inner.get_page(pgoff)
+    }
+    fn page_cached(&self, pgoff: u64) -> bool {
+        self.cached.lock().unwrap().contains(&pgoff)
+    }
+}
+
+#[test]
+fn file_pages_are_read_without_the_address_space_lock() {
+    let _g = setup(5);
+    let mm = Arc::new(hydra_hosttests_t32::sync::YieldLock::new(Mm::new().unwrap()));
+    let disk = Arc::new(DiskObj {
+        inner: BufferObject::new(vec![9u8; 0x8000].into_boxed_slice()),
+        cached: Mutex::new(Vec::new()),
+        mm: Mutex::new(Some(mm.clone())),
+        reads: Default::default(),
+        reads_locked: Default::default(),
+    });
+    let obj: Arc<dyn MappedObject> = disk.clone();
+    let (file, anon) = {
+        let mut m = mm.lock();
+        let f = m.mmap(0, 0x8000, PROT_READ, false, false, false, Backing::Object { obj, pgoff: 0 }).unwrap();
+        let a = m.mmap(0, 0x1000, PROT_READ | PROT_WRITE, false, false, false, Backing::Anon).unwrap();
+        (f, a)
+    };
+    {
+        let mut m = mm.lock();
+        assert!(m.page_to_read(anon).is_none(), "anonymous memory reads nothing");
+        let (_, index) = m.page_to_read(file + 0x2010).expect("a file page to read");
+        assert_eq!(index, 2);
+        assert_eq!(m.pages_to_read(file, 0x3000, 64).len(), 3);
+        assert_eq!(m.pages_to_read(file, 0x3000, 2).len(), 2, "bounded");
+    }
+    vm::set_current_mm(Some(&mm));
+    assert_eq!(vm::handle_current_fault(file + 0x2010, false, false), Some(Ok(())));
+    assert_eq!(disk.reads.load(SeqCst), 1);
+    assert!(mm.lock().page_to_read(file + 0x2000).is_none(), "mapped now");
+    assert!(vm::prefault_current(file, 0x5000, false));
+    assert_eq!(disk.reads.load(SeqCst), 5, "the other four pages of the range");
+    assert_eq!(disk.reads_locked.load(SeqCst), 0, "no read with the address space locked");
+    vm::set_current_mm(None);
+    *disk.mm.lock().unwrap() = None;
+}
+
+// review 1, L1: a page past the file's end (it cannot be read) is tried once without the
+// lock, not three times before the fault fails
+struct EofObj {
+    inner: Arc<dyn MappedObject>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl MappedObject for EofObj {
+    fn get_page(&self, pgoff: u64) -> Option<x86_64::structures::paging::PhysFrame> {
+        self.reads.fetch_add(1, SeqCst);
+        if pgoff >= 2 {
+            return None;
+        }
+        self.inner.get_page(pgoff)
+    }
+    fn page_cached(&self, _pgoff: u64) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_page_past_the_end_is_not_read_again_and_again() {
+    let _g = setup(5);
+    let mm = Arc::new(hydra_hosttests_t32::sync::YieldLock::new(Mm::new().unwrap()));
+    let eof = Arc::new(EofObj { inner: BufferObject::new(vec![9u8; 0x2000].into_boxed_slice()), reads: Default::default() });
+    let obj: Arc<dyn MappedObject> = eof.clone();
+    let file = mm.lock().mmap(0, 0x8000, PROT_READ, false, false, false, Backing::Object { obj, pgoff: 0 }).unwrap();
+    vm::set_current_mm(Some(&mm));
+    let r = vm::handle_current_fault(file + 0x5000, false, false);
+    assert!(!matches!(r, Some(Ok(()))), "past the end: the fault fails");
+    assert!(eof.reads.load(SeqCst) <= 2, "one read without the lock, one under it: {}", eof.reads.load(SeqCst));
+    vm::set_current_mm(None);
+}
+// w18-d end

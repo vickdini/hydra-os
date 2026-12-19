@@ -210,11 +210,11 @@ fn read_write_and_descriptors() {
     assert_eq!(sc(1, [5, ptr(b"abc"), 3, 0, 0, 0]), EBADF, "read-only");
     // Files of the file system (Vnode), outside the table's lock
     fake::INODES.with_borrow_mut(|m| m.insert(60, (0o100644, b"inode data".to_vec())));
-    install(6, FileDescriptor::Vnode(Arc::new(spin::Mutex::new(OpenFile { ino: 60, readable: true, writable: true, ..Default::default() }))));
+    install(6, FileDescriptor::Vnode(Arc::new(crate::sync::YieldLock::new(OpenFile { ino: 60, readable: true, writable: true, ..Default::default() }))));
     assert_eq!(sc(0, [6, mptr(&mut buf), 5, 0, 0, 0]), 5);
     assert_eq!(&buf, b"inode");
     assert_eq!(sc(1, [6, ptr(b"XY"), 2, 0, 0, 0]), 2);
-    install(7, FileDescriptor::Vnode(Arc::new(spin::Mutex::new(OpenFile { ino: 61, readable: true, writable: true, ..Default::default() }))));
+    install(7, FileDescriptor::Vnode(Arc::new(crate::sync::YieldLock::new(OpenFile { ino: 61, readable: true, writable: true, ..Default::default() }))));
     fake::WRITE_ERROR.set("No space left on device");
     assert_eq!(sc(1, [7, ptr(b"XY"), 2, 0, 0, 0]), -28);
     fake::WRITE_ERROR.set("File too large");
@@ -294,12 +294,12 @@ fn vector_and_positioned_io() {
     assert_eq!(kpipe(&mut fds), 0);
     assert_eq!(sc(17, [fds[0] as u64, mptr(&mut p), 4, 0, 0, 0]), ESPIPE);
     fake::INODES.with_borrow_mut(|m| m.insert(70, (0o100644, b"abcdefgh".to_vec())));
-    install(5, FileDescriptor::Vnode(Arc::new(spin::Mutex::new(OpenFile { ino: 70, readable: true, writable: true, ..Default::default() }))));
+    install(5, FileDescriptor::Vnode(Arc::new(crate::sync::YieldLock::new(OpenFile { ino: 70, readable: true, writable: true, ..Default::default() }))));
     assert_eq!(sc(17, [5, mptr(&mut p), 4, 2, 0, 0]), 4);
     assert_eq!(&p, b"cdef");
     // A device with positions (/proc/<pid>/mem): its pread answers
     global_frames();
-    let mm = Arc::new(spin::Mutex::new(crate::memory::vm::Mm::new().unwrap()));
+    let mm = Arc::new(crate::sync::YieldLock::new(crate::memory::vm::Mm::new().unwrap()));
     let base = crate::memory::vm::USER_SPACE_START + 0x700_0000;
     assert_eq!(linux::mm::sys_mmap(&mm, base, 4096, 3, 0x22, -1, 0) as u64, base);
     fake::task(5040, |t| t.mm = Some(mm.clone()));

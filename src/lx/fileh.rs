@@ -294,7 +294,7 @@ pub fn info_of_open(f: &OpenFile) -> Option<AtInfo> {
 /// while the call is in flight. `wait`: lock the open file (under the kernel lock); else
 /// only try (the lock-free path: a reader may hold it across a zfs-server request):
 /// `Err(())` then.
-fn at_of(t: &FdTable, fd: u64, wait: bool) -> Result<(AtInfo, Option<Arc<Mutex<OpenFile>>>), ()> {
+fn at_of(t: &FdTable, fd: u64, wait: bool) -> Result<(AtInfo, Option<Arc<crate::sync::YieldLock<OpenFile>>>), ()> {
     if fd as i32 == AT_FDCWD {
         return Ok((AtInfo { kind: LX_AT_CWD, ..AtInfo::default() }, None));
     }
@@ -320,7 +320,7 @@ fn at_of(t: &FdTable, fd: u64, wait: bool) -> Result<(AtInfo, Option<Arc<Mutex<O
 
 /// The open files a call holds while it is in flight (a `close` on another thread cannot
 /// release the object under it).
-pub(super) type Held = [Option<Arc<Mutex<OpenFile>>>; 2];
+pub(super) type Held = [Option<Arc<crate::sync::YieldLock<OpenFile>>>; 2];
 
 /// The state of the caller the service cannot see (`LX_FS_*`), apart from the table.
 /// (`pub(super)`: wave7 G7-5's `xexec` fills the same context.) wave7 G7-7: also sets

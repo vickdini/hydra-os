@@ -198,7 +198,7 @@ fn memory_keys_secret_memory_and_shadow_stacks() {
     assert_eq!(call(329, [0, 4096, 1, 3, 0, 0]), EINVAL, "no protection keys exist");
     assert_eq!(call(329, [0, 4096, 1, -1i64 as u64, 0, 0]), ENOMEM, "no address space");
     global_frames();
-    let mm = Arc::new(spin::Mutex::new(Mm::new().unwrap()));
+    let mm = Arc::new(crate::sync::YieldLock::new(Mm::new().unwrap()));
     fake::task(620, |t| t.mm = Some(mm.clone()));
     let base = USER_SPACE_START + 0x100_0000;
     assert_eq!(linux::mm::sys_mmap(&mm, base, 4096, (PROT_READ | PROT_WRITE) as u64, 0x32, -1, 0) as u64, base);
@@ -277,7 +277,7 @@ fn memory_policy_has_one_node() {
     assert_eq!(call(450, [u64::MAX & !4095, 8192, 0, 0, 0, 0]), EINVAL);
     // With an address space: mapped ranges only
     global_frames();
-    let mm = Arc::new(spin::Mutex::new(Mm::new().unwrap()));
+    let mm = Arc::new(crate::sync::YieldLock::new(Mm::new().unwrap()));
     fake::task(630, |t| t.mm = Some(mm.clone()));
     let base = USER_SPACE_START + 0x200_0000;
     assert_eq!(linux::mm::sys_mmap(&mm, base, 2 * 4096, 3, 0x32, -1, 0) as u64, base);
@@ -339,7 +339,7 @@ fn migrate_and_move_pages() {
     assert_eq!(call(279, [0, 2, ptr(&pages), 8 - 8, 0, 0]), EFAULT, "no status array");
     // With an address space: unmapped pages report EFAULT
     global_frames();
-    let mm = Arc::new(spin::Mutex::new(Mm::new().unwrap()));
+    let mm = Arc::new(crate::sync::YieldLock::new(Mm::new().unwrap()));
     fake::task(640, |t| t.mm = Some(mm.clone()));
     let base = USER_SPACE_START + 0x300_0000;
     assert_eq!(linux::mm::sys_mmap(&mm, base, 4096, 3, 0x32, -1, 0) as u64, base);
@@ -364,13 +364,13 @@ fn readahead_and_cachestat() {
         m.insert(71, (0o040755, vec![]));
     });
     let install = |fd: usize, d: FileDescriptor| crate::task::with_current_fds_mut(|f| f.install(fd, d));
-    install(3, FileDescriptor::Vnode(Arc::new(spin::Mutex::new(OpenFile { ino: 70, readable: true, ..Default::default() }))));
-    install(4, FileDescriptor::Vnode(Arc::new(spin::Mutex::new(OpenFile { ino: 71, readable: true, ..Default::default() }))));
+    install(3, FileDescriptor::Vnode(Arc::new(crate::sync::YieldLock::new(OpenFile { ino: 70, readable: true, ..Default::default() }))));
+    install(4, FileDescriptor::Vnode(Arc::new(crate::sync::YieldLock::new(OpenFile { ino: 71, readable: true, ..Default::default() }))));
     let memfd = MemFd::new("m");
     memfd.lock().truncate(5000).unwrap();
     install(5, FileDescriptor::MemFd { memfd, flags: 2 });
     install(6, FileDescriptor::PipeRead(PipeBuffer::new()));
-    install(7, FileDescriptor::Vnode(Arc::new(spin::Mutex::new(OpenFile { ino: 99, ..Default::default() }))));
+    install(7, FileDescriptor::Vnode(Arc::new(crate::sync::YieldLock::new(OpenFile { ino: 99, ..Default::default() }))));
     assert_eq!(call(187, [3, 0, 0, 0, 0, 0]), 0);
     assert_eq!(call(187, [4, 0, 0, 0, 0, 0]), EINVAL, "a directory");
     assert_eq!(call(187, [5, 0, 0, 0, 0, 0]), 0, "a memfd");
@@ -447,7 +447,7 @@ fn process_vm_copies_between_address_spaces() {
     proc_(671, 1000);
     run(670);
     global_frames();
-    let mm = Arc::new(spin::Mutex::new(Mm::new().unwrap()));
+    let mm = Arc::new(crate::sync::YieldLock::new(Mm::new().unwrap()));
     fake::task(671, |t| t.mm = Some(mm.clone()));
     let base = USER_SPACE_START + 0x400_0000;
     assert_eq!(linux::mm::sys_mmap(&mm, base, 2 * 4096, 3, 0x22, -1, 0) as u64, base);

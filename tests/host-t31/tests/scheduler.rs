@@ -1015,6 +1015,91 @@ fn a_linux_service_thread_runs_while_another_thread_of_its_process_serves_a_call
     assert_eq!(yield_on(0), svc_worker);
 }
 
+// w18-d begin
+#[test]
+fn file_system_and_disk_calls_hold_back_no_urgent_service() {
+    let _w = booted();
+    let input = spawn("input", TaskPriority::Realtime);
+    let other = spawn("kernel-task", TaskPriority::High);
+    let fs = spawn("zfs-server", TaskPriority::Normal);
+    with(fs, |t| t.service = Some(0x20));
+    assert!(begin_call(fs, fake::ticks() + 100));
+    assert_eq!(yield_on(0), fs, "the server still goes first");
+    block(fs);
+    // The file server waits for its disk: the urgent service runs meanwhile, not the others
+    assert_eq!(yield_on(0), input);
+    block(input);
+    assert_eq!(yield_on(0), 1, "other kernel tasks still wait");
+    let _ = other;
+    // ... and the urgent one too while a window that is not a disk's is held, or memory
+    // is being released
+    task::unblock_task(TaskId(input));
+    fake::WINDOW_HELD.store(true, Ordering::SeqCst);
+    fake::WINDOW_HOLDERS.lock().unwrap().push((0x30, 99));
+    assert_eq!(yield_on(0), 1);
+    fake::WINDOW_HOLDERS.lock().unwrap().clear();
+    fake::WINDOW_HOLDERS.lock().unwrap().push((0x20, 99));
+    assert_eq!(yield_on(0), input, "the file server's window does not hold it back");
+    fake::SHRINKING.store(true, Ordering::SeqCst);
+    assert_eq!(yield_on(0), 1, "a low-memory release holds everyone back");
+    fake::SHRINKING.store(false, Ordering::SeqCst);
+    fake::WINDOW_HELD.store(false, Ordering::SeqCst);
+    fake::WINDOW_HOLDERS.lock().unwrap().clear();
+    task::unblock_task(TaskId(fs));
+    SCHEDULER.lock().end_handoff(fs);
+    assert_eq!(yield_on(0), 0, "the caller resumes first");
+}
+
+#[test]
+fn file_system_calls_let_the_hydra_services_run() {
+    let _w = booted();
+    let svc = spawn("lx-ipc", TaskPriority::High);
+    with(svc, |t| t.service = Some(0x31));
+    let fs = spawn("zfs-server", TaskPriority::Normal);
+    with(fs, |t| t.service = Some(0x20));
+    assert!(begin_call(fs, fake::ticks() + 100));
+    assert_eq!(yield_on(0), fs);
+    block(fs);
+    // a Hydra service (the Linux services the compositor's calls go through) runs
+    assert_eq!(yield_on(0), svc);
+    block(svc);
+    task::unblock_task(TaskId(fs));
+    SCHEDULER.lock().end_handoff(fs);
+}
+
+// review 2, M-B: a truncation a server makes while it serves a driver call is owed by that
+// call's caller (mm::zap_owner asks the scheduler who it is)
+#[test]
+fn the_caller_of_the_call_a_server_serves_is_known() {
+    let _w = booted();
+    let fs = spawn("vfs", TaskPriority::Normal);
+    with(fs, |t| t.service = Some(0x30));
+    assert_eq!(SCHEDULER.lock().handoff_caller_served_by(fs), None);
+    assert!(begin_call(fs, fake::ticks() + 100));
+    assert_eq!(SCHEDULER.lock().handoff_caller_served_by(fs), Some(0), "the caller: the task that called");
+    assert_eq!(SCHEDULER.lock().handoff_caller_served_by(0), None, "the caller serves nothing");
+    SCHEDULER.lock().end_handoff(fs);
+    assert_eq!(SCHEDULER.lock().handoff_caller_served_by(fs), None);
+}
+
+#[test]
+fn other_driver_calls_still_hold_back_the_urgent_services() {
+    let _w = booted();
+    let input = spawn("input", TaskPriority::Realtime);
+    let fs = spawn("zfs-server", TaskPriority::Normal);
+    with(fs, |t| t.service = Some(0x20));
+    let net = spawn("net", TaskPriority::Normal);
+    with(net, |t| t.service = Some(0x22));
+    assert!(begin_call(net, fake::ticks() + 100));
+    assert_eq!(yield_on(0), net);
+    block(net);
+    assert_ne!(yield_on(0), input, "a network call: the exclusion as before");
+    task::unblock_task(TaskId(net));
+    SCHEDULER.lock().end_handoff(net);
+    let _ = fs;
+}
+// w18-d end
+
 #[test]
 fn kernel_code_waits_while_another_task_holds_a_service_window() {
     let _w = booted();
@@ -1687,6 +1772,86 @@ fn clone_a_thread_shares_files_and_takes_the_frame() {
     let (pf, cf) = (with(p, |t| t.fds.clone()), with(child, |t| t.fds.clone()));
     assert!(std::sync::Arc::ptr_eq(&pf, &cf), "CLONE_FILES shares the table");
     assert_eq!(*fake::REG_THREADS.lock().unwrap(), vec![(p, child, p)]);
+}
+
+// w18-d (review 1, H2): the descriptor table and address space are made before the
+// scheduler's lock; the thread id writes come after it, the child waiting meanwhile
+#[test]
+fn a_prepared_clone_writes_the_thread_ids_after_the_scheduler_lock() {
+    use hydra_hosttests_t31::task::scheduler::{clone_prepare, finish_clone};
+    let _w = booted();
+    let p = linux_parent();
+    let mut ptid: i32 = 0;
+    let mut ctid: i32 = 0;
+    let flags = CLONE_VM | CLONE_FILES | CLONE_THREAD | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID;
+    let prep = clone_prepare(flags).unwrap();
+    assert!(prep.is_some());
+    let child = SCHEDULER
+        .lock()
+        .spawn_clone_prepared(&frame(), [flags, 0x7ffe_0000, &mut ptid as *mut i32 as u64, &mut ctid as *mut i32 as u64, 0], &mut { prep })
+        .unwrap()
+        .0;
+    assert_eq!((ptid, ctid), (0, 0), "not under the scheduler's lock");
+    assert_eq!(with(child, |t| t.state), TaskState::Blocked, "the child waits for them");
+    finish_clone();
+    assert_eq!((ptid as u64, ctid as u64), (child, child));
+    assert_eq!(with(child, |t| t.state), TaskState::Ready);
+    let (pf, cf) = (with(p, |t| t.fds.clone()), with(child, |t| t.fds.clone()));
+    assert!(std::sync::Arc::ptr_eq(&pf, &cf), "CLONE_FILES shares the table");
+    // a fork's copy of the table is made by clone_prepare too
+    let prep = clone_prepare(0).unwrap();
+    let fork = SCHEDULER.lock().spawn_clone_prepared(&frame(), [0, 0, 0, 0, 0], &mut { prep }).unwrap().0;
+    finish_clone();
+    let ff = with(fork, |t| t.fds.clone());
+    assert!(!std::sync::Arc::ptr_eq(&pf, &ff));
+    assert_eq!(with(fork, |t| t.state), TaskState::Ready, "nothing to write: ready at once");
+}
+
+// review 2, H-A: two threads on two CPUs clone at once; each creator finishes its own clone
+// (its ids in its own memory, its own child let go), in either order
+fn two_clones_finishing(cpus: [usize; 2]) {
+    use hydra_hosttests_t31::task::scheduler::{clone_prepare, finish_clone};
+    let _w = booted();
+    let flags = CLONE_VM | CLONE_FILES | CLONE_THREAD | CLONE_PARENT_SETTID;
+    let _a = linux_parent();
+    let b = spawn("parent-b", TaskPriority::Normal);
+    with(b, |t| {
+        t.personality = TaskPersonality::Linux;
+        t.mode = PrivilegeMode::User;
+    });
+    assert_eq!(yield_on(1), b);
+    let (mut pa, mut pb): (i32, i32) = (0, 0);
+    // A on CPU 0 and B on CPU 1, each past the scheduler's lock before either finishes
+    fake::set_cpu(0);
+    let mut prep = clone_prepare(flags).unwrap();
+    let ca = SCHEDULER.lock().spawn_clone_prepared(&frame(), [flags, 0x7ffe_0000, &mut pa as *mut i32 as u64, 0, 0], &mut prep).unwrap().0;
+    fake::set_cpu(1);
+    let mut prep = clone_prepare(flags).unwrap();
+    let cb = SCHEDULER.lock().spawn_clone_prepared(&frame(), [flags, 0x7ffe_0000, &mut pb as *mut i32 as u64, 0, 0], &mut prep).unwrap().0;
+    for (k, c) in cpus.into_iter().enumerate() {
+        fake::set_cpu(c);
+        finish_clone();
+        let (mine, child, other_child) = if c == 0 { (pa, ca, cb) } else { (pb, cb, ca) };
+        assert_eq!(mine as u64, child, "the creator's own id written");
+        assert_eq!(with(child, |t| t.state), TaskState::Ready, "its own child let go");
+        if k == 0 {
+            assert_eq!(with(other_child, |t| t.state), TaskState::Blocked, "the other one still waits for its creator");
+            assert_eq!(if c == 0 { pb } else { pa }, 0, "nothing written into the other creator's memory");
+        }
+    }
+    fake::set_cpu(0);
+}
+
+// review 2, H-A: two threads on two CPUs clone at once; each creator finishes its own clone
+// (its id in its own memory, its own child let go), in either order
+#[test]
+fn clones_on_two_cpus_finish_their_own_jobs() {
+    two_clones_finishing([0, 1]);
+}
+
+#[test]
+fn clones_on_two_cpus_finish_their_own_jobs_the_other_way_round() {
+    two_clones_finishing([1, 0]);
 }
 
 #[test]

@@ -36,13 +36,13 @@ fn used() -> u64 {
 }
 
 /// Fresh address space and fakes; checks for leaked frames afterwards.
-fn with_mm(f: impl FnOnce(&Mutex<Mm>)) {
+fn with_mm(f: impl FnOnce(&hydra_hosttests::sync::YieldLock<Mm>)) {
     let _g = common::serial();
     common::global_frames();
     fake::reset();
     let before = used();
     {
-        let mm = Mutex::new(Mm::new().unwrap());
+        let mm = hydra_hosttests::sync::YieldLock::new(Mm::new().unwrap());
         f(&mm);
         fake::FDS.with_borrow_mut(|f| f.open.clear()); // drop descriptors before the pool check
     }
@@ -51,7 +51,7 @@ fn with_mm(f: impl FnOnce(&Mutex<Mm>)) {
     assert_eq!(used(), before, "frames leaked");
 }
 
-fn peek(mm: &Mutex<Mm>, addr: u64, len: usize) -> Vec<u8> {
+fn peek(mm: &hydra_hosttests::sync::YieldLock<Mm>, addr: u64, len: usize) -> Vec<u8> {
     let mut m = mm.lock();
     m.prefault(addr, len as u64, false).unwrap();
     (0..len as u64).map(|i| unsafe { *(m.translate(addr + i).unwrap().as_u64() as *const u8) }).collect()
@@ -164,7 +164,7 @@ fn mapping_a_zfs_file() {
 }
 
 /// Writes `data` at `addr` as a program would: a write fault, then the store.
-fn poke(mm: &Mutex<Mm>, addr: u64, data: &[u8]) {
+fn poke(mm: &hydra_hosttests::sync::YieldLock<Mm>, addr: u64, data: &[u8]) {
     let mut m = mm.lock();
     m.prefault(addr, data.len() as u64, true).unwrap();
     for (i, b) in data.iter().enumerate() {
@@ -375,7 +375,7 @@ fn inode_source_for_exec() {
 fn current_mm_comes_from_the_task() {
     with_mm(|_| {
         assert!(current_mm().is_none());
-        let mm = Arc::new(Mutex::new(Mm::new().unwrap()));
+        let mm = Arc::new(hydra_hosttests::sync::YieldLock::new(Mm::new().unwrap()));
         fake::TASK_MM.with_borrow_mut(|m| *m = Some(mm.clone()));
         assert!(Arc::ptr_eq(&current_mm().unwrap(), &mm));
         fake::TASK_MM.with_borrow_mut(|m| *m = None);
@@ -460,7 +460,7 @@ fn madvise_range_checks_follow_linux() {
 fn madvise_cannot_touch_kernel_memory() {
     let _g = common::serial();
     common::global_frames();
-    let mm = Mutex::new(Mm::new().unwrap());
+    let mm = hydra_hosttests::sync::YieldLock::new(Mm::new().unwrap());
     // Build a stand-in for the shared kernel half: PML4[256] -> PDPT -> PD -> PT -> one page,
     // mapped at 0xffff_8000_0000_0000 like the kernel's own mappings (no USER bit).
     let (pdpt, pd, pt, page) = {
@@ -511,7 +511,7 @@ fn map_32bit_uses_the_first_2_gib_when_the_kernel_leaves_slot_1() {
     let _l = common::LowLayout::kernel_at(&[(2 << 30, 5 << 30)]);
     let before = used();
     {
-        let mm = Mutex::new(Mm::new().unwrap());
+        let mm = hydra_hosttests::sync::YieldLock::new(Mm::new().unwrap());
         let a = sys_mmap(&mm, 0, P, RW, ANON_PRIVATE | MAP_32BIT, -1, 0) as u64;
         assert_eq!(a, (2 << 30) - P, "the top of the [64 KiB, 2 GiB) window");
         mm.lock().write_bytes(a, b"x").unwrap();
@@ -630,5 +630,46 @@ fn a_forgotten_file_is_released_and_read_afresh() {
         fake::INODES.with_borrow_mut(|m| m.insert(ino, vec![2u8; 100]));
         cached_read(ino, 0, &mut b).unwrap();
         assert_eq!(b, [2; 4], "a new file under the same number is read afresh");
+    });
+}
+
+// w18-d (review 2, L-A): a truncation of a mapped file is queued; the truncating task owes
+// it until the queue ran (by it or another task); a task that ended owes nothing any more
+#[test]
+fn a_truncation_is_owed_by_its_task_until_the_queue_ran() {
+    use core::sync::atomic::Ordering::SeqCst;
+    with_mm(|_| {
+        let ino = 9310;
+        fake::INODES.with_borrow_mut(|m| m.insert(ino, vec![7u8; 3 * P as usize]));
+        let mut buf = vec![0u8; 3 * P as usize];
+        cached_read(ino, 0, &mut buf).unwrap();
+        let map = map_for_tests(ino);
+        ZAP_OWNER_IN_TESTS.store(true, SeqCst);
+        hydra_hosttests::task::CURRENT_TID.store(77, SeqCst);
+        cache_truncated(ino, 100);
+        assert!(zaps_queued() && zaps_pending());
+        assert!(zap_owed(), "the truncating task owes it");
+        hydra_hosttests::task::CURRENT_TID.store(78, SeqCst);
+        assert!(!zap_owed(), "another task does not");
+        run_pending_zaps(); // another task runs the queue
+        assert!(!zaps_queued());
+        hydra_hosttests::task::CURRENT_TID.store(77, SeqCst);
+        assert!(zap_owed(), "still owed until the task itself saw the queue run");
+        run_pending_zaps();
+        assert!(!zap_owed() && !zaps_pending(), "done");
+        // a task that ends owing one
+        cached_read(ino, 0, &mut buf[..100]).unwrap();
+        fake::INODES.with_borrow_mut(|m| m.get_mut(&ino).unwrap().resize(3 * P as usize, 1));
+        cached_read(ino, 0, &mut buf).unwrap();
+        cache_truncated(ino, 0);
+        assert!(zap_owed());
+        hydra_hosttests::task::CURRENT_TID.store(78, SeqCst);
+        run_pending_zaps(); // another task runs the queue; 77 ends before its own look
+        assert!(zaps_pending(), "77's entry is still there");
+        forget_owed(77);
+        assert!(!zaps_pending(), "nothing left to look at");
+        ZAP_OWNER_IN_TESTS.store(false, SeqCst);
+        hydra_hosttests::task::CURRENT_TID.store(0, SeqCst);
+        drop(map);
     });
 }

@@ -63,12 +63,13 @@ def main():
         rep = []
         for r in rr:
             f = r.split(",")
-            if len(f) == 4:
+            # (w18-d: a record the console's echo of a typed command broke is skipped)
+            if len(f) == 4 and all(x.strip().isdigit() for x in f):
                 rep.append((int(f[0]), int(f[1]), int(f[2]), int(f[3])))
         ev, t = [], 0
         for k, r in enumerate(ll):
             f = r.split(",")
-            if len(f) != 4:
+            if len(f) != 4 or not all(x.strip().lstrip("-").isdigit() for x in f[1:]):
                 continue
             t = int(f[1]) if k == 0 else t + int(f[1])
             ev.append((f[0], t, int(f[2]), int(f[3])))

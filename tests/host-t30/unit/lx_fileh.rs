@@ -29,7 +29,7 @@ pub(crate) fn reset() {
 
 fn vnode(ino: u64, dir: bool, path: &str) -> FileDescriptor {
     let v = crate::fs::Vnode { path: path.into(), ino, is_dir: dir, offset: 77, flags: 0o2, mnt: 5, ..Default::default() };
-    FileDescriptor::Vnode(StdArc::new(spin::Mutex::new(v)))
+    FileDescriptor::Vnode(StdArc::new(crate::sync::YieldLock::new(v)))
 }
 
 /// A path in user memory (the copy-in table copies it).

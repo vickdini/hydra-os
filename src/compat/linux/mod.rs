@@ -1146,7 +1146,15 @@ pub(crate) fn dispatch_checked(frame: &mut SyscallFrame) -> i64 {
                 let mut stats = LINUX_STATS.lock();
                 stats.process_calls += 1;
             }
-            match crate::task::SCHEDULER.lock().spawn_clone(frame, [arg0, arg1, arg2, arg3, arg4]) {
+            // w18-d: the child's tables are made before the scheduler's lock (H2)
+            let mut prep = match crate::task::scheduler::clone_prepare(arg0) {
+                Ok(p) => p,
+                Err(_) => return -ENOMEM,
+            };
+            let r = crate::task::SCHEDULER.lock().spawn_clone_prepared(frame, [arg0, arg1, arg2, arg3, arg4], &mut prep);
+            drop(prep); // (unused after a failure: dropped after the scheduler's lock)
+            crate::task::scheduler::finish_clone();
+            match r {
                 Ok(child_id) => child_id.0 as i64,
                 Err(_) => -ENOMEM,
             }
@@ -1932,7 +1940,15 @@ fn do_clone(frame: &mut SyscallFrame, mut args: [u64; 5], pidfd_ptr: Option<u64>
             return -EAGAIN;
         }
     }
-    let child = match crate::task::SCHEDULER.lock().spawn_clone(frame, args) {
+    // w18-d: the child's tables are made before the scheduler's lock (H2)
+    let mut prep = match crate::task::scheduler::clone_prepare(args[0]) {
+        Ok(p) => p,
+        Err(_) => return -ENOMEM,
+    };
+    let r = crate::task::SCHEDULER.lock().spawn_clone_prepared(frame, args, &mut prep);
+    drop(prep); // (unused after a failure: dropped after the scheduler's lock)
+    crate::task::scheduler::finish_clone();
+    let child = match r {
         Ok(id) => id.0,
         Err(_) => return -ENOMEM,
     };

@@ -180,6 +180,13 @@ pub trait MappedObject: Send + Sync {
     /// `Some(PhysFrame)` containing the backing frame; `None` if offset exceeds object length.
     fn get_page(&self, pgoff: u64) -> Option<PhysFrame<Size4KiB>>;
 
+    /// w18-d: whether page `pgoff` is in memory already, so that [`Self::get_page`] will not
+    /// wait for the disk (memory objects always are; a file's page cache says). A fault
+    /// reads a missing page before it takes the address space's lock ([`Mm::page_to_read`]).
+    fn page_cached(&self, _pgoff: u64) -> bool {
+        true
+    }
+
     /// Whether shared mappings must report each page's first write ([`Self::page_written`]):
     /// their pages are then mapped read-only until written. Files do (written pages go back
     /// to the file); memory-only objects need not.
@@ -308,12 +315,12 @@ pub struct Mm {
 }
 
 /// The address space of the task currently running on the CPU (null for kernel tasks).
-/// Points into an `Arc<Mutex<Mm>>` kept alive by the running task.
-pub static CURRENT_MM: crate::arch::percpu::PerCpuPtr<Mutex<Mm>> = crate::arch::percpu::PerCpuPtr::new();
+/// Points into an `Arc<crate::sync::YieldLock<Mm>>` kept alive by the running task.
+pub static CURRENT_MM: crate::arch::percpu::PerCpuPtr<crate::sync::YieldLock<Mm>> = crate::arch::percpu::PerCpuPtr::new();
 
 /// Address spaces of exited tasks, released later from a context where no locks are held.
 /// Fixed-size so the scheduler can park an address space here without allocating.
-static RETIRED_MMS: Mutex<[Option<Arc<Mutex<Mm>>>; 64]> = Mutex::new([const { None }; 64]);
+static RETIRED_MMS: Mutex<[Option<Arc<crate::sync::YieldLock<Mm>>>; 64]> = Mutex::new([const { None }; 64]);
 
 /// Returns true if `NX` (execute-disable) is enabled in `IA32_EFER`.
 ///
@@ -1610,6 +1617,39 @@ impl Mm {
         Ok(())
     }
 
+    /// w18-d: the object page a fault at `addr` would have to read from a file, as `(object,
+    /// page index)`: the page is not mapped there and the object does not hold it in memory.
+    /// The fault handlers read it ([`MappedObject::get_page`]) without this address space's
+    /// lock and then fault again, as Linux drops `mmap_lock` for the I/O and retries: the
+    /// lock was held across the disk read, and the process's other threads (and anyone
+    /// looking at its memory) waited for the disk too.
+    pub fn page_to_read(&mut self, addr: u64) -> Option<(Arc<dyn MappedObject>, u64)> {
+        let page = page_down(addr);
+        let (obj, index) = {
+            let vma = self.find_vma(addr)?;
+            let Backing::Object { obj, pgoff } = &vma.backing else { return None };
+            (obj.clone(), pgoff + (page - vma.start) / PAGE_SIZE)
+        };
+        if self.pte(page, false).is_some_and(|e| pte_holds_frame(e)) || obj.page_cached(index) {
+            return None;
+        }
+        Some((obj, index))
+    }
+
+    /// w18-d: [`Self::page_to_read`] for every page of `[addr, addr + len)` (at most `max`).
+    pub fn pages_to_read(&mut self, addr: u64, len: u64, max: usize) -> Vec<(Arc<dyn MappedObject>, u64)> {
+        let mut out: Vec<(Arc<dyn MappedObject>, u64)> = Vec::new();
+        let Some(end) = addr.checked_add(len) else { return out };
+        let mut page = page_down(addr);
+        while page < end && out.len() < max {
+            if let Some(p) = self.page_to_read(page) {
+                out.push(p);
+            }
+            page += PAGE_SIZE;
+        }
+        out
+    }
+
     /// Faults in every page of `[addr, addr + len)` so kernel code can access it directly
     /// without page faults (used before I/O into user buffers).
     ///
@@ -1699,38 +1739,29 @@ impl Drop for Mm {
     }
 }
 
-/// Per CPU: the address space (a `*const Mutex<Mm>`, as a number; 0: none) whose lock the
+/// Per CPU: the address space (a `*const crate::sync::YieldLock<Mm>`, as a number; 0: none) whose lock the
 /// lock-free copy-in of `crate::lx` holds or is about to take. It holds it only for a short
 /// copy with interrupts off and never waits for anything meanwhile, so a fault handler
 /// finding the lock busy for that reason waits instead of reporting a recursive lock.
 pub static LX_COPY_MM: [core::sync::atomic::AtomicU64; crate::arch::smp::MAX_CPUS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; crate::arch::smp::MAX_CPUS];
 
-/// The lock of address space `mm` for a fault handler: taken at once, or after waiting
-/// for another CPU's lock-free copy-in ([`LX_COPY_MM`]); `None` if someone else holds it.
-fn fault_lock(mm: &Mutex<Mm>) -> Option<spin::MutexGuard<'_, Mm>> {
-    let me = crate::arch::percpu::cpu();
-    let key = mm as *const Mutex<Mm> as u64;
-    loop {
-        if let Some(g) = mm.try_lock() {
-            return Some(g);
-        }
-        let copying = LX_COPY_MM.iter().enumerate().any(|(c, v)| c != me && v.load(Ordering::SeqCst) == key);
-        if !copying {
-            // Group 13: a copier lets go of the lock before its mark, so the lock seen held
-            // a moment ago may be free now: only a lock still held without a mark is someone
-            // else's (the race made a desktop with Firefox panic once)
-            if let Some(g) = mm.try_lock() {
-                return Some(g);
-            }
-            if LX_COPY_MM.iter().enumerate().any(|(c, v)| c != me && v.load(Ordering::SeqCst) == key) {
-                continue;
-            }
-            return None;
-        }
-        crate::arch::smp::serve_tlb();
-        core::hint::spin_loop();
+/// The lock of address space `mm` for a fault handler: taken at once, or after waiting for
+/// its holder; `None` if the faulting task holds it itself (a recursive fault).
+///
+/// w18-d: another task's hold is waited out (`YieldLock`: outside the kernel lock once it
+/// lasts), a thread of the process that waits for the disk with it among them. Before, only
+/// another CPU's lock-free copy-in ([`LX_COPY_MM`]) was waited for, and any other holder was
+/// reported as a recursive lock (a panic): the scheduler's hand-off exclusion kept the
+/// process's other threads out of the kernel while one waited for the disk.
+fn fault_lock(mm: &crate::sync::YieldLock<Mm>) -> Option<crate::sync::YieldGuard<'_, Mm>> {
+    if let Some(g) = mm.try_lock() {
+        return Some(g);
     }
+    if mm.held_by_me() {
+        return None;
+    }
+    Some(mm.lock())
 }
 
 /// Waits while `addr` is a missing page of a range registered with a userfaultfd, until its
@@ -1780,7 +1811,26 @@ pub fn handle_current_fault(addr: u64, write: bool, exec: bool) -> Option<Result
         return None;
     }
     let mm = unsafe { &*ptr };
-    match fault_lock(mm) {
+    // w18-d: a file page is read before the address space is locked for the fault (again
+    // if it went from the cache meanwhile, a few times: then under the lock as before)
+    let mut tries = 0;
+    let locked = loop {
+        // (a page that cannot be read, past the file's end: no retry, the fault under the
+        // lock decides, SIGBUS: review 1, L1)
+        let read = read_ahead_unlocked(mm, addr, 0);
+        let g = fault_lock(mm);
+        tries += 1;
+        match g {
+            Some(mut g) => {
+                if read && tries < 3 && g.page_to_read(addr).is_some() {
+                    continue;
+                }
+                break Some(g);
+            }
+            None => break None,
+        }
+    };
+    match locked {
         Some(mut guard) => {
             let t0 = crate::compat::linux::prof::start();
             // For the profile: whether the page was there already (copy-on-write, upgrade)
@@ -1870,16 +1920,45 @@ pub fn prefault_current(addr: u64, len: u64, write: bool) -> bool {
         }
     }
     let mm = unsafe { &*ptr };
+    // w18-d: the file pages of the range are read before the address space is locked
+    let _ = read_ahead_unlocked(mm, addr, len);
     mm.lock().prefault(addr, len, write).is_ok()
+}
+
+/// Faults that read a file page without the address space's lock (w18-d, diagnostics).
+pub static UNLOCKED_READS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// w18-d: reads the file pages a fault at `addr` (`len` 0), or a prefault of `[addr, addr +
+/// len)`, needs into their objects' page caches without `mm`'s lock (see
+/// [`Mm::page_to_read`]); the fault that follows finds them in memory. Nothing if the
+/// calling task holds the lock itself (a recursive fault: its handler reports it).
+fn read_ahead_unlocked(mm: &crate::sync::YieldLock<Mm>, addr: u64, len: u64) -> bool {
+    let want = {
+        let Some(mut g) = fault_lock(mm) else { return false };
+        if len == 0 {
+            g.page_to_read(addr).into_iter().collect::<Vec<_>>()
+        } else {
+            g.pages_to_read(addr, len, 64)
+        }
+    };
+    let mut all = true;
+    for (obj, index) in want {
+        // (a page an earlier read brought in with its read-ahead window is not read again)
+        if !obj.page_cached(index) {
+            UNLOCKED_READS.fetch_add(1, Ordering::Relaxed);
+            all &= obj.get_page(index).is_some();
+        }
+    }
+    all
 }
 
 /// Makes `mm` the address space the page-fault handler resolves against.
 ///
 /// # Arguments
 ///
-/// * `mm` - Optional reference to the new active address space [`Arc<Mutex<Mm>>`].
-pub fn set_current_mm(mm: Option<&Arc<Mutex<Mm>>>) {
-    let ptr = mm.map_or(core::ptr::null_mut(), |m| Arc::as_ptr(m) as *mut Mutex<Mm>);
+/// * `mm` - Optional reference to the new active address space [`Arc<crate::sync::YieldLock<Mm>>`].
+pub fn set_current_mm(mm: Option<&Arc<crate::sync::YieldLock<Mm>>>) {
+    let ptr = mm.map_or(core::ptr::null_mut(), |m| Arc::as_ptr(m) as *mut crate::sync::YieldLock<Mm>);
     CURRENT_MM.store(ptr, Ordering::Release);
 }
 
@@ -1894,7 +1973,7 @@ pub fn set_current_mm(mm: Option<&Arc<Mutex<Mm>>>) {
 /// # Returns
 ///
 /// `Ok(())` if parked successfully, or `Err(mm)` returning ownership if slots are full or locked.
-pub fn retire_mm(mm: Arc<Mutex<Mm>>) -> Result<(), Arc<Mutex<Mm>>> {
+pub fn retire_mm(mm: Arc<crate::sync::YieldLock<Mm>>) -> Result<(), Arc<crate::sync::YieldLock<Mm>>> {
     let mut slots = match RETIRED_MMS.try_lock() {
         Some(s) => s,
         None => return Err(mm),
@@ -1911,7 +1990,7 @@ pub fn retire_mm(mm: Arc<Mutex<Mm>>) -> Result<(), Arc<Mutex<Mm>>> {
 /// Releases parked address spaces. Call only where no frame-allocator or heap locks are
 /// held and none of the parked address spaces is active.
 pub fn reap_retired_mms() {
-    let mut taken: [Option<Arc<Mutex<Mm>>>; 64] = [const { None }; 64];
+    let mut taken: [Option<Arc<crate::sync::YieldLock<Mm>>>; 64] = [const { None }; 64];
     if let Some(mut slots) = RETIRED_MMS.try_lock() {
         for (dst, src) in taken.iter_mut().zip(slots.iter_mut()) {
             *dst = src.take();

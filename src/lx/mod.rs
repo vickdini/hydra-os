@@ -925,7 +925,7 @@ fn byfd_fast(id: &Ident, fd: u64) -> Result<Option<HeldObj>, ()> {
 /// holds, as a `Weak` (a cache must not keep a dead process's descriptors open) and the
 /// address of its server-object bits. Valid while that identity is (exec and unshare,
 /// which can give a thread another table, bump the identity epoch).
-struct FdsCache([UnsafeCell<(u64, u64, alloc::sync::Weak<Mutex<crate::fs::FdTable>>, usize)>; crate::arch::smp::MAX_CPUS]);
+struct FdsCache([UnsafeCell<(u64, u64, alloc::sync::Weak<crate::sync::YieldLock<crate::fs::FdTable>>, usize)>; crate::arch::smp::MAX_CPUS]);
 // SAFETY: each CPU touches only its own entry, with interrupts off
 unsafe impl Sync for FdsCache {}
 static FDS: FdsCache = FdsCache([const { UnsafeCell::new((0, 0, alloc::sync::Weak::new(), 0)) }; crate::arch::smp::MAX_CPUS]);
@@ -2868,7 +2868,7 @@ fn complete_as_kernel(id: u64, result: i64) -> i64 {
 const MAX_COPY: u64 = 1 << 20;
 
 /// The address space of the caller of request `id` (being served or pending).
-fn client_mm(id: u64) -> Result<Arc<Mutex<crate::memory::vm::Mm>>, i64> {
+fn client_mm(id: u64) -> Result<Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>, i64> {
     let client = client_of(id).ok_or(ESRCH)?;
     crate::task::SCHEDULER.lock().with_task_mut(TaskId(client), |t| t.mm.clone()).flatten().ok_or(ESRCH)
 }
@@ -2876,7 +2876,7 @@ fn client_mm(id: u64) -> Result<Arc<Mutex<crate::memory::vm::Mm>>, i64> {
 
 /// The kernel address of `n` bytes at `addr` of address space `mm` (within one page),
 /// faulted in as the client would (writable when `write`).
-fn client_bytes(mm: &Arc<Mutex<crate::memory::vm::Mm>>, addr: u64, n: u64, write: bool) -> Result<*mut u8, i64> {
+fn client_bytes(mm: &Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>, addr: u64, n: u64, write: bool) -> Result<*mut u8, i64> {
     if !crate::memory::vm::is_user_range(addr, n) {
         return Err(EFAULT);
     }
@@ -2894,6 +2894,11 @@ fn client_bytes(mm: &Arc<Mutex<crate::memory::vm::Mm>>, addr: u64, n: u64, write
             }
         }
     }
+    // w18-d (review 1, L2): this prefault may read a file page under the client's address
+    // space lock (a service's access to a file-backed client buffer, rare: buffers are
+    // anonymous memory). Its waiters give up the kernel lock (`YieldLock`), so this costs
+    // the client's other threads a wait, not the system; the fault path proper reads first
+    // without the lock (`vm::read_ahead_unlocked`).
     let mut m = mm.lock();
     m.prefault(addr, n, write).map_err(|_| EFAULT)?;
     let phys = m.translate(addr).ok_or(EFAULT)?;
