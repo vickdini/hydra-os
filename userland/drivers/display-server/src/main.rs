@@ -627,15 +627,21 @@ fn drm_call(cx: &Cx, slot: u32, nr: u64) -> Answer {
     match nr {
         16 => {
             let env = CxEnv { cx };
-            let (r, flip, woke) = {
+            let (mut r, flip, woke, shot) = {
                 let mut g = KMS.lock();
                 let Some(k) = g.as_mut() else { return (ENODEV, 0) };
                 let before = k.pending.len();
                 // wave13 GFG: a FreeBSD caller's command word in Linux's encoding
                 let r = k.ioctl(&env, slot, fbsd::command(cx.c.pers, cx.args[1]), cx.args[2]);
                 // (wave11 GD: or a flip's copy to make)
-                (r, k.pending.len() > before || k.copy_pending(), core::mem::take(&mut k.woke))
+                (r, k.pending.len() > before || k.copy_pending(), core::mem::take(&mut k.woke), k.shot_job.take())
             };
+            // w19-b: a screen shot is made without the lock (review 1)
+            if let Some(job) = shot.filter(|_| r == 1) {
+                if let Err(e) = job.finish(&env) {
+                    r = e;
+                }
+            }
             deliver(&woke);
             if flip {
                 // The screen thread copies the picture and waits for the next blank now

@@ -469,7 +469,7 @@ fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<F
     // (`devices::uevent_file`); the file service would open the file itself, and the
     // "change" was written into its text, announcing nothing (udisks2-inhibit, GParted)
     if let Obj::Node(_, _, false, shown, _) = &o {
-        if let Some(flags) = uevent_reopen_flags(c, rest, shown) {
+        if let Some(flags) = super::magic_rules::uevent_reopen_flags(c.nr, &c.args, c.ll_dom, rest, shown) {
             let dev = crate::compat::linux::devices::uevent_file(shown)?;
             return Ok(Follow::Answer(crate::compat::linux::vfs::install(FileDescriptor::Device(dev), flags).map_or_else(|e| e, |fd| fd as i64)));
         }
@@ -606,22 +606,6 @@ fn anon(c: &LxCall, desc: FileDescriptor, pid: u64) -> i64 {
         }
         _ => EINVAL,
     }
-}
-
-/// w19-b: the open flags of call `c` when it opens (`open`/`openat`, write-only, not
-/// `O_PATH`/`O_EXCL`/`O_CREAT`) the node itself (`rest` empty) and the node is a device's
-/// `uevent` file below `/sys/devices` (`shown`).
-fn uevent_reopen_flags(c: &LxCall, rest: &[u8], shown: &str) -> Option<u32> {
-    let flags = match c.nr {
-        2 => c.args[1],
-        257 => c.args[2],
-        _ => return None,
-    } as u32;
-    const O_WRONLY: u32 = 1;
-    const O_CREAT_EXCL: u32 = 0o300;
-    const O_PATH: u32 = 0o10000000;
-    let ok = rest.is_empty() && flags & 3 == O_WRONLY && flags & (O_PATH | O_CREAT_EXCL) == 0 && shown.starts_with("/sys/devices/") && shown.ends_with("/uevent");
-    ok.then_some(flags)
 }
 
 /// Opens the object of `desc` again for the current process (Linux's re-open through

@@ -199,10 +199,52 @@ pub struct ShotSrc {
     pub tiled: bool,
 }
 
+/// w19-b: a screen shot to make ([`Kms::shot_job`]): the buffers it reads are held, so
+/// the KMS lock need not be.
+pub struct ShotJob {
+    fb: Arc<Fb>,
+    /// The cursor's image, its size and its top left.
+    cursor: Option<(Arc<Bo>, u32, u32, i32, i32)>,
+    xy: (u32, u32),
+    wh: (u32, u32),
+    /// The caller's buffer.
+    data: u64,
+}
+
+impl ShotJob {
+    /// Makes the picture and copies it to the caller.
+    pub fn finish(self, env: &dyn Env) -> Result<(), i64> {
+        let fb = &self.fb;
+        // A buffer the render engine drew went to memory past the CPU's caches: lines the CPU
+        // holds from before (its zeroing) are dropped first
+        if fb.gpu_drawn {
+            let rows = if fb.tiled { fb.height.next_multiple_of(8) } else { fb.height };
+            let end = (fb.offset as u64 + fb.pitch as u64 * rows as u64).min(fb.bo.size);
+            let base = fb.bo.mem.ptr() as u64;
+            let mut a = base & !63;
+            while a < base + end {
+                // SAFETY: inside the buffer's mapping
+                unsafe { core::arch::x86_64::_mm_clflush(a as *const u8) };
+                a += 64;
+            }
+            // SAFETY: a fence, no memory access
+            unsafe { core::arch::x86_64::_mm_mfence() };
+        }
+        let cursor = self.cursor.as_ref().map(|(bo, cw, ch, x, y)| (bo.mem.ptr() as *const u8, bo.size, *cw, *ch, *x, *y));
+        // SAFETY: the framebuffer's and cursor's memory live while `self` holds them
+        let pic = unsafe { screen_rgb(fb.bo.mem.ptr(), fb.bo.size, ShotSrc { width: fb.width, height: fb.height, pitch: fb.pitch, offset: fb.offset, tiled: fb.tiled }, self.xy, self.wh, cursor) };
+        // (in parts: the kernel copies at most 1 MiB to a caller at a time)
+        for (i, part) in pic.chunks(SHOT_COPY).enumerate() {
+            env.copy_out(self.data + (i * SHOT_COPY) as u64, part)?;
+        }
+        Ok(())
+    }
+}
+
 /// The `wh` picture the screen shows of framebuffer `fb` (its memory at `base`, `size` bytes)
 /// from `xy` on, as RGB bytes ([`NR_HYDRA_SCREEN_SHOT`]): XRGB/ARGB8888 pixels (bytes B, G,
 /// R, x), linear or X-tiled (tiles of 512 bytes by 8 lines, row-major, no swizzling, as
-/// `i915.rs` sets them up); outside the framebuffer black. `cursor`: its premultiplied ARGB
+/// `i915.rs` sets them up), from the framebuffer's `offset` on; outside it black. `cursor`: its premultiplied ARGB
 /// image (`ptr`, `len`, `w`, `h`; `w * 4` bytes a line) blended over at its top left `x, y`.
 ///
 /// # Safety
@@ -224,7 +266,7 @@ pub unsafe fn screen_rgb(base: *const u8, size: u64, fb: ShotSrc, xy: (u32, u32)
             }
             let bx = sx * 4;
             let off = if fb.tiled {
-                ((sy / 8) * tiles_per_row + bx / 512) * 4096 + (sy % 8) * 512 + bx % 512
+                fb.offset as u64 + ((sy / 8) * tiles_per_row + bx / 512) * 4096 + (sy % 8) * 512 + bx % 512
             } else {
                 fb.offset as u64 + sy * fb.pitch as u64 + bx
             };
@@ -564,6 +606,9 @@ pub struct Kms {
     scanout: Option<Arc<Fb>>,
     crtc_xy: (u32, u32),
     cursor_bo: Option<(Arc<Bo>, u32, u32)>,
+    /// w19-b: a screen shot the ioctl accepted, made by the caller once the KMS lock is
+    /// dropped ([`ShotJob::finish`]; review 1: the flush and the conversion take a while)
+    pub shot_job: Option<ShotJob>,
     cursor: (i32, i32),
     drawn_cursor: Option<(i32, i32, u32, u32)>,
     /// wave11 GG: what the screen shows (rows are written only where they change).
@@ -715,6 +760,7 @@ impl Kms {
             scanout: None,
             crtc_xy: (0, 0),
             cursor_bo: None,
+            shot_job: None,
             cursor: (0, 0),
             drawn_cursor: None,
             shown: dcore::Shadow::new(width, height),
@@ -1665,6 +1711,10 @@ impl Kms {
         if fb.bo.res3d.load(Ordering::Relaxed) != 0 {
             return Err(EOPNOTSUPP);
         }
+        // (review 1: only the pixels it reads; `add_fb` takes no others either)
+        if fb.format != FMT_XRGB8888 && fb.format != FMT_ARGB8888 {
+            return Err(EINVAL);
+        }
         let (w, h) = (self.width, self.height);
         put32(b, 16, w);
         put32(b, 20, h);
@@ -1673,29 +1723,9 @@ impl Kms {
         if data == 0 || len < need {
             return Ok(0);
         }
-        // A buffer the render engine drew went to memory past the CPU's caches: lines the CPU
-        // holds from before (its zeroing) are dropped first
-        if fb.gpu_drawn {
-            let rows = if fb.tiled { fb.height.next_multiple_of(8) } else { fb.height };
-            let end = (fb.offset as u64 + fb.pitch as u64 * rows as u64).min(fb.bo.size);
-            let base = fb.bo.mem.ptr() as u64;
-            let mut a = base & !63;
-            while a < base + end {
-                // SAFETY: inside the buffer's mapping
-                unsafe { core::arch::x86_64::_mm_clflush(a as *const u8) };
-                a += 64;
-            }
-            // SAFETY: a fence, no memory access
-            unsafe { core::arch::x86_64::_mm_mfence() };
-        }
-        let cur = if flags & 1 != 0 { self.cursor_bo.as_ref().map(|(bo, cw, ch)| (bo.clone(), *cw, *ch)) } else { None };
-        let cursor = cur.as_ref().map(|(bo, cw, ch)| (bo.mem.ptr() as *const u8, bo.size, *cw, *ch, self.cursor.0, self.cursor.1));
-        // SAFETY: the framebuffer's and cursor's memory live while `fb` and `cur` are held
-        let pic = unsafe { screen_rgb(fb.bo.mem.ptr(), fb.bo.size, ShotSrc { width: fb.width, height: fb.height, pitch: fb.pitch, offset: fb.offset, tiled: fb.tiled }, self.crtc_xy, (w, h), cursor) };
-        // (in parts: the kernel copies at most 1 MiB to a caller at a time)
-        for (i, part) in pic.chunks(SHOT_COPY).enumerate() {
-            env.copy_out(data + (i * SHOT_COPY) as u64, part)?;
-        }
+        // (the cursor is drawn only while shown: a hidden one is `None`)
+        let cursor = if flags & 1 != 0 { self.cursor_bo.as_ref().map(|(bo, cw, ch)| (bo.clone(), *cw, *ch, self.cursor.0, self.cursor.1)) } else { None };
+        self.shot_job = Some(ShotJob { fb, cursor, xy: self.crtc_xy, wh: (w, h), data });
         Ok(1)
     }
     // w19-b end

@@ -749,7 +749,14 @@ fn shot(k: &mut Kms, env: &GpuEnv, f: u32, out: &mut Vec<u8>, flags: u32) -> (i6
     put64(&mut b, 0, if out.is_empty() { 0 } else { out.as_mut_ptr() as u64 });
     put64(&mut b, 8, out.len() as u64);
     put32(&mut b, 24, flags);
-    let r = call(k, env, f, NR_HYDRA_SCREEN_SHOT, &mut b);
+    let mut r = call(k, env, f, NR_HYDRA_SCREEN_SHOT, &mut b);
+    // (the server makes the picture once the KMS lock is dropped)
+    if let Some(job) = k.shot_job.take() {
+        assert_eq!(r, 1);
+        if let Err(e) = job.finish(env) {
+            r = e;
+        }
+    }
     (r, get32(&b, 16), get32(&b, 20))
 }
 
@@ -824,4 +831,10 @@ fn x_tiled_pictures_are_read_in_tiles() {
             assert_eq!(&pic[(y * 8 + x) * 3..][..3], &[7, (y + 1) as u8, (x + 2) as u8]);
         }
     }
+    // (review 1) from the framebuffer's offset on: the same picture a page further
+    let mut moved = vec![0u8; 4096];
+    moved.extend_from_slice(&mem);
+    let src = ShotSrc { width: fb_w, height: 10, pitch: 1024, offset: 4096, tiled: true };
+    let pic2 = unsafe { screen_rgb(moved.as_ptr(), moved.len() as u64, src, (2, 1), (8, 4), None) };
+    assert_eq!(pic2, pic);
 }

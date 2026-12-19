@@ -41,6 +41,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CONTROL "/run/udev/control"
@@ -219,6 +220,8 @@ int main(int argc, char **argv) {
     int nconn = 0;
     p[0].fd = lfd;
     p[0].events = POLLIN;
+    struct timespec last;
+    clock_gettime(CLOCK_MONOTONIC, &last);
     for (;;) {
         int r = poll(p, nconn + 1, 60000);
         if (r < 0) {
@@ -227,7 +230,11 @@ int main(int argc, char **argv) {
             perror("hydra-udev-control: poll");
             return 1;
         }
-        if (r == 0) {
+        /* (review 1: checked by time, so a busy socket is checked too) */
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec - last.tv_sec >= 60) {
+            last = now;
             if (!still_ours(ino)) {
                 /* something replaced or removed the path: made again (the old connections stay) */
                 close(lfd);
@@ -236,9 +243,11 @@ int main(int argc, char **argv) {
                     return 1;
                 p[0].fd = lfd;
                 say(CONTROL " made again");
+                continue;
             }
-            continue;
         }
+        if (r == 0)
+            continue;
         for (int i = 1; i <= nconn; i++) {
             if (!p[i].revents)
                 continue;
@@ -254,9 +263,12 @@ int main(int argc, char **argv) {
                 int c = accept4(lfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
                 if (c < 0)
                     break;
-                struct ucred cred;
+                struct ucred cred = {0, (uid_t)-1, (gid_t)-1};
                 socklen_t cl = sizeof cred;
-                if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cred, &cl) < 0 || cred.uid != 0 || nconn == MAX_CONN) {
+                if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cred, &cl) < 0) {
+                    cred.uid = (uid_t)-1;
+                }
+                if (cred.uid != 0 || nconn == MAX_CONN) {
                     say("a connection refused (uid %d, or too many)", (int)cred.uid);
                     close(c);
                     continue;

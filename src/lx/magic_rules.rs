@@ -105,3 +105,22 @@ pub fn anon_rule(nr: u64, socket: bool) -> Option<i64> {
     }
 }
 
+/// w19-b: the open flags of call `nr` (`args`) when it opens (`open`/`openat`, write-only,
+/// not `O_PATH`/`O_EXCL`/`O_CREAT`) the node itself (`rest` empty) and the node is a
+/// device's `uevent` file below `/sys/devices` (`shown`): the kernel's event request
+/// (systemd 259's `udevadm trigger` reopens it through /proc/self/fd). `ll_dom`: the
+/// caller's Landlock domain (review 1: a landlocked caller is walked by the path instead,
+/// so Landlock's rules see the file's place as for an open by its path, which opens the
+/// event request too).
+pub fn uevent_reopen_flags(nr: u64, args: &[u64; 6], ll_dom: u64, rest: &[u8], shown: &str) -> Option<u32> {
+    let flags = match nr {
+        2 => args[1],
+        257 => args[2],
+        _ => return None,
+    } as u32;
+    const O_WRONLY: u32 = 1;
+    const O_CREAT_EXCL: u32 = 0o300;
+    const O_PATH: u32 = 0o10000000;
+    let ok = ll_dom == 0 && rest.is_empty() && flags & 3 == O_WRONLY && flags & (O_PATH | O_CREAT_EXCL) == 0 && shown.starts_with("/sys/devices/") && shown.ends_with("/uevent");
+    ok.then_some(flags)
+}

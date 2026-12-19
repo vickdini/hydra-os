@@ -252,3 +252,36 @@ fn proc_path_in_view_renumbers_or_keeps() {
     assert_eq!(proc_path_in_view("/dev/tty1", |_| 1).as_deref(), Some("/dev/tty1"));
 }
 // wave16 GS end
+
+// w19-b: a /sys `uevent` file opened write-only again through /proc/self/fd
+const EV: &str = "/sys/devices/pci0000:00/0000:00:1f.2/ata1/host0/target0:0:0/0:0:0:0/block/sda/uevent";
+
+fn ev_args(nr: u64, flags: u64) -> [u64; 6] {
+    let mut a = [0u64; 6];
+    a[if nr == 2 { 1 } else { 2 }] = flags;
+    a
+}
+
+#[test]
+fn a_write_only_reopen_of_a_uevent_file_is_the_event_request() {
+    assert_eq!(uevent_reopen_flags(257, &ev_args(257, 0o1 | 0o2000000), 0, b"", EV), Some(0o1 | 0o2000000));
+    assert_eq!(uevent_reopen_flags(2, &ev_args(2, 0o1), 0, b"", EV), Some(0o1));
+}
+
+#[test]
+fn other_uevent_reopens_are_not() {
+    // reading, read-write, O_PATH, O_CREAT, O_EXCL
+    for f in [0u64, 0o2, 0o10000001, 0o101, 0o201] {
+        assert_eq!(uevent_reopen_flags(257, &ev_args(257, f), 0, b"", EV), None, "flags {:o}", f);
+    }
+    // a path below the link, another file, a file outside /sys/devices, another call
+    assert_eq!(uevent_reopen_flags(257, &ev_args(257, 1), 0, b"x", EV), None);
+    assert_eq!(uevent_reopen_flags(257, &ev_args(257, 1), 0, b"", "/sys/devices/x/size"), None);
+    assert_eq!(uevent_reopen_flags(257, &ev_args(257, 1), 0, b"", "/tmp/uevent"), None);
+    assert_eq!(uevent_reopen_flags(4, &ev_args(257, 1), 0, b"", EV), None);
+}
+
+#[test]
+fn a_landlocked_uevent_reopen_is_walked_by_the_path() {
+    assert_eq!(uevent_reopen_flags(257, &ev_args(257, 1), 3, b"", EV), None);
+}

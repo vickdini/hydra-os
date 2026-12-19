@@ -1049,6 +1049,8 @@ pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize
     }
     // wave16 GM begin: a device's uevent file written asks for an event (synthetic uevents)
     if flags & (O_PATH | O_EXCL) == 0 && acc == O_WRONLY && abs.starts_with("/sys/devices/") && abs.ends_with("/uevent") && resolve(base, path, true).is_ok() {
+        // (w19-b review 1: Landlock's rules apply to it as to the other /sys files)
+        super::landlock::check_at(&raw, 0, false, true, open_rights(flags, false, false))?;
         return install(FileDescriptor::Device(super::devices::uevent_file(&abs)?), flags);
     }
     // wave16 GM end

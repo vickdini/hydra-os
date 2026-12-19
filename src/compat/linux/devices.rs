@@ -640,8 +640,8 @@ V:1
     sound_tree(t, s, usec)?;
 
     // udev is "running": libudev's monitor stays enabled when this exists
-    // w19-b begin: hydra-udev-control's socket once it runs (started by `populate`, once per
-    // boot: `udevadm control --reload` and `--ping` are answered; udisks2-inhibit, which
+    // w19-b begin: hydra-udev-control's socket once it runs (started by `populate` whenever
+    // it is not running: `udevadm control --reload` and `--ping` are answered; udisks2-inhibit, which
     // GParted runs, stopped at its "Connection refused"); before, an empty file. What is
     // there (the socket, or an earlier boot's) stays: it is renamed over atomically.
     let udev_dir = t.dir(s, "/run/udev")?;
@@ -655,8 +655,10 @@ V:1
     }
     // /run is a tmpfs on Linux: udisks2-inhibit's rule of a GParted that did not end (a crash,
     // a power cut) would otherwise hide the disks from udisks for good
-    if !UDEV_BOOT_DONE.load(core::sync::atomic::Ordering::Acquire) {
+    // (once per root and boot: later preparations keep a GParted's that runs)
+    if !RULES_CLEANED.lock().contains(&t.root) {
         remove_stale(t, s, "/run/udev/rules.d", &|n| n == INHIBIT_RULES)?;
+        RULES_CLEANED.lock().push(t.root);
     }
     // w19-b end
 
@@ -1590,25 +1592,37 @@ pub fn populate(root: &str) -> Result<(), &'static str> {
 // w19-b begin: udev's control socket, the host name
 /// udisks2-inhibit's rules file in `/run/udev/rules.d`.
 const INHIBIT_RULES: &str = "90-udisks-inhibit.rules";
-/// The first preparation of a Linux root this boot is done (the control socket's program
-/// started, a stale inhibit rule removed).
-static UDEV_BOOT_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The roots (inodes) whose stale inhibit rule was removed this boot.
+static RULES_CLEANED: spin::Mutex<Vec<u64>> = spin::Mutex::new(Vec::new());
+/// hydra-udev-control's process by root (its path), as last started.
+static UDEV_CONTROL: spin::Mutex<Vec<(String, u64)>> = spin::Mutex::new(Vec::new());
 /// The host name was set from `/etc/hostname` this boot.
 static HOSTNAME_SET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Starts `/usr/libexec/hydra-udev-control` (udev's control socket, `/run/udev/control`)
-/// as root in `root`, once per boot, when it is installed. A second copy finds the first
-/// answering and ends, so a start after a crash of the first is all it takes.
+/// as root in `root` when it is installed and the copy started for this root earlier is not
+/// running (never started this boot, or it ended: a crash, its socket could not be made
+/// again). Each preparation of the root looks; a copy started while another one answers
+/// ends at once, quietly (and is started again at the next preparation, to end again).
 fn start_udev_control(root: &str) {
     const PROG: &str = "/usr/libexec/hydra-udev-control";
-    if UDEV_BOOT_DONE.swap(true, core::sync::atomic::Ordering::AcqRel) {
+    let key = String::from(root.trim_end_matches('/'));
+    let last = UDEV_CONTROL.lock().iter().find(|(r, _)| *r == key).map(|(_, p)| *p);
+    if let Some(pid) = last {
+        if crate::task::SCHEDULER.lock().with_process(pid, |_| ()).is_some() {
+            return;
+        }
+    }
+    if crate::fs::ZfsClient::resolve(0, alloc::format!("{}{}", key, PROG).as_bytes(), true).is_err() {
         return;
     }
-    if crate::fs::ZfsClient::resolve(0, alloc::format!("{}{}", root.trim_end_matches('/'), PROG).as_bytes(), true).is_err() {
-        return;
-    }
-    if let Err(e) = crate::task::spawn_linux_chroot(root, PROG, &[PROG], 0, 0) {
-        crate::kprintln!("[devices] {} not started: {}", PROG, e);
+    match crate::task::spawn_linux_chroot(root, PROG, &[PROG], 0, 0) {
+        Ok(tid) => {
+            let mut l = UDEV_CONTROL.lock();
+            l.retain(|(r, _)| *r != key);
+            l.push((key, tid.0));
+        }
+        Err(e) => crate::kprintln!("[devices] {} not started: {}", PROG, e),
     }
 }
 
@@ -2856,6 +2870,10 @@ pub fn usb_hotplug() {
     let mut new = Vec::new();
     for &i in &added {
         new.extend(nodes_of(&facts, i, usec).iter().map(|b| b.record()));
+    }
+    // w19-b: a disk plugged in while udisks2-inhibit's rule exists is ignored by udisks too
+    if !new.is_empty() {
+        apply_inhibit(&mut new, udisks_inhibited());
     }
     crate::lx::hotplug::announce_now("remove", &gone);
     crate::lx::hotplug::announce_now("add", &new);
