@@ -426,6 +426,10 @@ pub fn hard_reset() -> ! {
     x86_64::instructions::interrupts::disable();
     crate::arch::trial::before_hard_reset(); // wave16 GR: an armed watchdog stays armed, reloaded long
     crate::arch::igfx::render_stop(); // w18-c: lock-free; nothing without Hydra's render engine
+    // w19-c: the display off as at an orderly restart (boot word display=keep: left on)
+    if !super::acpi_s5::RestartTest::from_boot_words(crate::arch::bootopts::words().text()).keeps_display() {
+        let _ = super::igfx_off::display_off_now();
+    }
     // (a panic may come with the lock held: then without the reset register)
     acpi_reset(ACPI.try_lock().and_then(|g| (*g).and_then(|(f, _)| f.reset)));
     unsafe {
@@ -487,10 +491,82 @@ pub fn power_off() -> ! {
     uefi::runtime::reset(ResetType::SHUTDOWN, Status::SUCCESS, None);
 }
 
+// w19-c begin
+/// The file of the restart test words, in the pool (Linux's `/run/hydra/restart-test`).
+#[cfg(target_os = "uefi")]
+const RESTART_TEST: &str = "/ubuntu/run/hydra/restart-test";
+
+/// This restart's test words ([`super::acpi_s5::RestartTest`]): the boot words', then the
+/// file's when root owns it and its directories `/run` and `/run/hydra` are root's and
+/// written by nobody else (as the trial's markers). The file is removed: it is for one
+/// restart only.
+#[cfg(target_os = "uefi")]
+fn restart_test() -> super::acpi_s5::RestartTest {
+    use super::acpi_s5::RestartTest;
+    let boot = RestartTest::from_boot_words(crate::arch::bootopts::words().text());
+    if !crate::task::is_active() {
+        return boot;
+    }
+    let root_only = |path: &str, dir: bool| match crate::fs::ZfsClient::resolve(0, path.as_bytes(), false).and_then(crate::fs::ZfsClient::getattr) {
+        Ok(a) => a.uid == 0 && a.mode & 0o022 == 0 && (a.mode & 0o170000 == if dir { 0o040000 } else { 0o100000 }),
+        Err(_) => false,
+    };
+    if crate::fs::ZfsClient::resolve(0, RESTART_TEST.as_bytes(), false).is_err() {
+        return boot;
+    }
+    let mut buf = [0u8; 256];
+    let file = if root_only("/ubuntu/run", true) && root_only("/ubuntu/run/hydra", true) && root_only(RESTART_TEST, false) {
+        crate::fs::ZfsClient::read_file_by_path(RESTART_TEST, &mut buf).ok().map(|n| RestartTest::parse(&buf[..n]))
+    } else {
+        crate::kprintln!("[power] {} is not root's only (or not a plain file): ignored", RESTART_TEST);
+        None
+    };
+    let _ = crate::fs::ZfsClient::remove_file(RESTART_TEST);
+    let t = RestartTest::merged(boot, file);
+    if let Some(f) = file {
+        crate::kprintln!("[power] restart test words: first reset {:?}, display {}{}", f.first, if t.keeps_display() { "kept" } else { "off" }, if f.unknown > 0 { " (some words not understood)" } else { "" });
+    }
+    t
+}
+
+/// Host builds (unit tests): the boot words only (none).
+#[cfg(not(target_os = "uefi"))]
+fn restart_test() -> super::acpi_s5::RestartTest {
+    super::acpi_s5::RestartTest::default()
+}
+
+/// The firmware's `ResetSystem(EfiResetCold)`. It does not come back: a firmware that hangs
+/// in it needs the power button (why it is only a test word's choice).
+#[cfg(target_os = "uefi")]
+fn efi_cold_reset() {
+    crate::memory::paging::load_kernel_tables_for_good();
+    uefi::runtime::reset(ResetType::COLD, Status::SUCCESS, None);
+}
+
+/// Host builds (unit tests): nothing.
+#[cfg(not(target_os = "uefi"))]
+fn efi_cold_reset() {}
+// w19-c end
+
 /// Commits the pool, writes the boot log and restarts the machine: the FADT's reset
 /// register, the keyboard controller, the chipset's reset port 0xCF9, then the firmware.
 pub fn reboot() -> ! {
+    // w19-c: this restart's test words (`/run/hydra/restart-test`, read once, and the boot
+    // words), before the pool commit (the file's removal is committed with it)
+    let test = restart_test();
     farewell("Restarting", true); // wave15 GQ
+    // w19-c: the plan in the boot log (written by at_power below; the lines after it reach
+    // only the serial port)
+    let reset = ACPI.lock().and_then(|(f, _)| f.reset);
+    let intel = crate::arch::pci::pci_read_u32(0, 0, 0, 0) & 0xFFFF == 0x8086;
+    let (steps, nsteps) = super::acpi_s5::restart_plan(super::acpi_s5::restart_steps(reset, intel), &test);
+    let steps = &steps[..nsteps];
+    crate::kprintln!(
+        "[power] restart plan: {:?}; display {}{}",
+        steps,
+        if test.keeps_display() { "kept on (display=keep)" } else { "turned off first" },
+        if test.first.is_some() || test.keep_display.is_some() { " (restart test words)" } else { "" }
+    );
     sync_pool();
     crate::arch::bootlog::at_power("restarted"); // wave11 GH
     remove_stick_prompt(true); // wave8 GB
@@ -508,9 +584,9 @@ pub fn reboot() -> ! {
     // which an external HDMI/DP monitor does not have); only its render engine, which
     // writes memory, is stopped below. `hard_reset` stays warm on purpose (the boot log in
     // memory survives it).
-    let reset = ACPI.lock().and_then(|(f, _)| f.reset);
-    let intel = crate::arch::pci::pci_read_u32(0, 0, 0, 0) & 0xFFFF == 0x8086;
-    let steps = super::acpi_s5::restart_steps(reset, intel);
+    // w19-c: that was not enough on the NUC (no screen after the full reset either): the
+    // display is now turned off as Linux's i915 does at a restart (`igfx_off`), and the
+    // plan (above) can be changed for one restart by the restart test words.
     crate::kprintln!("[power] Restarting ({:?} first).", steps[0]);
     crate::arch::trial::before_reset(false); // wave16 GR: an orderly restart stops the watchdog (the feeder's own one keeps it armed)
     x86_64::instructions::interrupts::disable();
@@ -526,7 +602,15 @@ pub fn reboot() -> ! {
     crate::arch::igfx::render_stop();
     let stopped = quiesce_dma();
     let _ = writeln!(crate::console::SerialOnly, "[power] other CPUs stopped: {}/{}; bus mastering stopped on {} PCI functions", halted, others, stopped);
-    for step in steps {
+    // w19-c: the display off (pipes, ports, PLLs), unless the test words keep it
+    if !test.keeps_display() {
+        if let Some(r) = super::igfx_off::display_off_now() {
+            let _ = write!(crate::console::SerialOnly, "[power] display off: ");
+            let _ = super::igfx_off::describe(&r, &mut crate::console::SerialOnly);
+            let _ = writeln!(crate::console::SerialOnly);
+        }
+    }
+    for &step in steps {
         use super::acpi_s5::ResetStep;
         use x86_64::instructions::port::Port;
         match step {
@@ -549,6 +633,8 @@ pub fn reboot() -> ! {
                 Port::<u8>::new(0xCF9).write(0x06);
                 spin_ms(500);
             },
+            // w19-c: the firmware's cold reset (only when the test words ask for it)
+            ResetStep::EfiCold => efi_cold_reset(),
         }
     }
     // wave15 GU end

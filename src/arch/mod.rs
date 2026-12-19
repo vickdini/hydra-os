@@ -145,6 +145,8 @@ pub mod vdso;
 pub mod igfx_probe;
 // wave14 GI: the Intel display driver's kernel part (its arguments, the console's planes)
 pub mod igfx;
+// w19-c: the Intel display turned off before a restart (plain logic)
+pub mod igfx_off;
 // wave14 GV: the virtio-gpu adapter (capabilities for its ring-3 driver, the console's reset)
 pub mod virtio_gpu;
 // wave16 GR begin: remote access to the NUC

@@ -33,3 +33,18 @@ Files outside 18-D's own area that 18-D changed (all small, marked `w18-d`):
   `userland/drivers/hydra-shell/src/linux.rs` (`linux prof ioexempt on|off|all|urgent`,
   `PROF_IOEXEMPT` = 11), `src/lx/mod.rs` (comment), host-t29 fakes (`spawn_clone_prepared`,
   `clone_prepare`, `finish_clone`), host-t32 stub `current_is_urgent`.
+
+## w19-c (19-C, screen after a warm restart)
+
+Own area: `src/arch/{power,acpi_s5,igfx_off,igfx_probe}.rs`, `src/video/{gop,gop_connect}.rs`.
+Docs: `docs/restart-screen.md` (findings, knobs, NUC test over SSH, the no-GOP mode-set plan).
+Small changes outside it (marked `w19-c`):
+
+- `src/arch/mod.rs`: `pub mod igfx_off`.
+- `tools/hydra_run.py`: `--gop late`.
+- `tools/test_power.py`: cases `shell-reboot-late`, `shell-reboot-efi`, `shell-reboot-headless`
+  (optional 4th tuple element: more log lines to check).
+- `tests/host-w18-c/src/tests.rs`: `GopTest` literals get `late: false`.
+- New host crate `tests/host-w19-c`.
+- Deploy/NUC: nothing outside the kernel (no packages, no scripts). The restart test file is
+  `/run/hydra/restart-test` (root writes it with `sudo tee`).

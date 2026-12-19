@@ -34,19 +34,25 @@ pub struct GopTest {
     pub disconnect: bool,
     /// No retry: a start that finds no screen stays without one (the headless path).
     pub no_retry: bool,
+    /// w19-c: the first retry's connect is skipped, as if it had found nothing (with
+    /// `disconnect`): the reconnect rounds must find the screen.
+    pub late: bool,
 }
 
 impl GopTest {
     /// From QEMU's `opt/hydra/gop` (`fw`) and the boot words' `gop=` values (`words`:
     /// whether a word is there). Values: `disconnect`, `noretry`, `none` (both: a start
-    /// with no screen at all, as on a machine without a display).
+    /// with no screen at all, as on a machine without a display), `late` (w19-c:
+    /// `disconnect`, and the first connect does not count).
     pub fn from(fw: Option<&[u8]>, words: impl Fn(&[u8]) -> bool) -> Self {
         let fw_is = |v: &[u8]| fw.is_some_and(|f| trim(f).eq_ignore_ascii_case(v));
         let say = |v: &[u8], w: &[u8]| fw_is(v) || words(w);
         let none = say(b"none", b"gop=none");
+        let late = say(b"late", b"gop=late");
         GopTest {
-            disconnect: none || say(b"disconnect", b"gop=disconnect"),
+            disconnect: none || late || say(b"disconnect", b"gop=disconnect"),
             no_retry: none || say(b"noretry", b"gop=noretry"),
+            late: late && !none,
         }
     }
 }
@@ -83,7 +89,28 @@ pub struct ConnectReport {
     pub found: bool,
     /// Time stamp counter cycles the retry took (0: no retry).
     pub cycles: u64,
+    /// w19-c: reconnect rounds made after the first connect found nothing (each: wait,
+    /// disconnect the display controllers' drivers, connect again).
+    pub rounds: u32,
+    /// The round that found the screen (0: none).
+    pub found_round: u32,
+    /// The first connect was skipped by the test word `gop=late`.
+    pub late: bool,
 }
+
+// w19-c begin
+/// The waits before the reconnect rounds, in milliseconds (3 s in all at most, only on a
+/// start whose first connect found no screen).
+///
+/// The NUC after Hydra's restart (2026-12-19): `ConnectController ... (1 ok); still no
+/// screen; took 0 ms`. A connect that returns at once with success means a driver already
+/// manages the controller (the firmware's GOP driver had started and made no output: no
+/// monitor seen at that moment, e.g. its hot-plug line still low after the restart, a KVM
+/// switch or monitor waking up); a second `ConnectController` does nothing then. Only a
+/// `DisconnectController` first makes the driver look at the ports again, and a wait gives
+/// the monitor time to show up.
+pub const RECONNECT_WAITS_MS: [u64; 3] = [500, 1000, 1500];
+// w19-c end
 
 impl ConnectReport {
     /// Whether the retry ran at all.
@@ -109,6 +136,16 @@ impl ConnectReport {
             s += &format!("; no display-class PCI function: {} PCI root bridge(s) connected ({} ok)", n, ok);
         }
         s += &format!("; ConnectController on {} display controller(s) ({} ok)", self.displays, self.displays_ok);
+        if self.late {
+            s += " (not counted: test word gop=late)";
+        }
+        // w19-c: the reconnect rounds
+        if self.rounds > 0 {
+            s += &format!("; {} reconnect round(s) (wait, DisconnectController, ConnectController)", self.rounds);
+            if self.found_round > 0 {
+                s += &format!(", screen in round {}", self.found_round);
+            }
+        }
         s += if self.found { "; screen found" } else { "; still no screen: headless start (no framebuffer console)" };
         if let Some(ms) = ms {
             s += &format!("; took {} ms", ms);

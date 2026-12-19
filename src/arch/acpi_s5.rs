@@ -141,7 +141,121 @@ pub enum ResetStep {
     Keyboard,
     /// Port 0xCF9 with a hard reset (0x06), no power cycle.
     WarmCf9,
+    /// w19-c: the firmware's `ResetSystem(EfiResetCold)` (runtime services). Only when the
+    /// restart test asks for it ([`RestartTest`]): the firmware's code has no time limit.
+    EfiCold,
 }
+
+// w19-c begin
+/// What one restart is asked to do differently (the lead's NUC tests over SSH, no rebuild):
+/// the root-owned file `/run/hydra/restart-test`, read once by the next restart and then
+/// removed, or the same words among the boot words. Words, separated by white space:
+/// - `reset=full|acpi|kbd|warm|efi`: the reset tried first (0xCF9 full reset with the power
+///   cycle, the FADT's reset register, the keyboard controller, 0xCF9 hard reset without the
+///   power cycle, the firmware's `ResetSystem(EfiResetCold)`); the usual order follows it;
+/// - `display=off|keep`: the Intel display turned off before the reset as Linux's i915 does
+///   at shutdown (the default, `off`), or left running as before wave 19 (`keep`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RestartTest {
+    /// The reset to try first (None: the usual order).
+    pub first: Option<ResetStep>,
+    /// `display=keep` (Some(true)) or `display=off` (Some(false)); None: not said (off).
+    pub keep_display: Option<bool>,
+    /// Words that were not understood (counted for the log line).
+    pub unknown: u32,
+}
+
+impl RestartTest {
+    /// Reads the words of `text` (the file's contents); later words win.
+    pub fn parse(text: &[u8]) -> Self {
+        let mut t = RestartTest::default();
+        for w in text.split(|c| c.is_ascii_whitespace() || *c == 0 || *c == b',').filter(|w| !w.is_empty()) {
+            if !t.word(w) {
+                t.unknown += 1;
+            }
+        }
+        t
+    }
+
+    /// The restart words among the boot words (`text`): only `reset=...` and `display=...`
+    /// count there (the boot words have many others, which are not counted as unknown).
+    pub fn from_boot_words(text: &[u8]) -> Self {
+        let mut t = RestartTest::default();
+        for w in text.split(|c| c.is_ascii_whitespace() || *c == 0).filter(|w| !w.is_empty()) {
+            if (starts_with_nocase(w, b"reset=") || starts_with_nocase(w, b"display=")) && !t.word(w) {
+                t.unknown += 1;
+            }
+        }
+        t
+    }
+
+    /// One word: whether it was understood.
+    fn word(&mut self, w: &[u8]) -> bool {
+        if starts_with_nocase(w, b"reset=") {
+            let v = &w[6..];
+            let is = |s: &[u8]| v.eq_ignore_ascii_case(s);
+            let step = if is(b"full") || is(b"cf9full") {
+                ResetStep::FullCf9
+            } else if is(b"acpi") {
+                ResetStep::AcpiRegister
+            } else if is(b"kbd") || is(b"keyboard") {
+                ResetStep::Keyboard
+            } else if is(b"warm") || is(b"cf9warm") {
+                ResetStep::WarmCf9
+            } else if is(b"efi") {
+                ResetStep::EfiCold
+            } else {
+                return false;
+            };
+            self.first = Some(step);
+            true
+        } else if w.eq_ignore_ascii_case(b"display=keep") {
+            self.keep_display = Some(true);
+            true
+        } else if w.eq_ignore_ascii_case(b"display=off") {
+            self.keep_display = Some(false);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The boot words' choice, then the file's words over it (`file`: when there is one).
+    pub fn merged(boot: Self, file: Option<Self>) -> Self {
+        match file {
+            None => boot,
+            Some(f) => RestartTest { first: f.first.or(boot.first), keep_display: f.keep_display.or(boot.keep_display), unknown: f.unknown + boot.unknown },
+        }
+    }
+
+    /// Whether the display stays on through the reset.
+    pub fn keeps_display(&self) -> bool {
+        self.keep_display == Some(true)
+    }
+}
+
+fn starts_with_nocase(w: &[u8], p: &[u8]) -> bool {
+    w.len() >= p.len() && w[..p.len()].eq_ignore_ascii_case(p)
+}
+
+/// The restart's steps: `usual` ([`restart_steps`]) with the test's first step put in front
+/// (once: it is not tried again later). `EfiCold` is only ever there when the test asks.
+pub fn restart_plan(usual: [ResetStep; 4], test: &RestartTest) -> ([ResetStep; 5], usize) {
+    let mut out = [ResetStep::FullCf9; 5];
+    let mut n = 0;
+    if let Some(f) = test.first {
+        out[0] = f;
+        n = 1;
+    }
+    for s in usual {
+        if Some(s) != test.first {
+            out[n] = s;
+            n += 1;
+        }
+    }
+    (out, n)
+}
+// w19-c end
 
 /// The order in which a restart tries to reset the machine, given the FADT's reset
 /// register (`reset`, as in [`Fadt`]) and whether the chipset is Intel's (`intel`: host
