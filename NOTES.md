@@ -41,6 +41,8 @@ Docs: `docs/restart-screen.md` (findings, knobs, NUC test over SSH, the no-GOP m
 Small changes outside it (marked `w19-c`):
 
 - `src/arch/mod.rs`: `pub mod igfx_off`.
+- `src/arch/trial.rs` (review 1): `feeder_restart()` (the feeder's own restart does not read the
+  restart test file).
 - `tools/hydra_run.py`: `--gop late`.
 - `tools/test_power.py`: cases `shell-reboot-late`, `shell-reboot-efi`, `shell-reboot-headless`
   (optional 4th tuple element: more log lines to check).

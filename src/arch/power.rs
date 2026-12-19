@@ -426,8 +426,15 @@ pub fn hard_reset() -> ! {
     x86_64::instructions::interrupts::disable();
     crate::arch::trial::before_hard_reset(); // wave16 GR: an armed watchdog stays armed, reloaded long
     crate::arch::igfx::render_stop(); // w18-c: lock-free; nothing without Hydra's render engine
-    // w19-c: the display off as at an orderly restart (boot word display=keep: left on)
-    if !super::acpi_s5::RestartTest::from_boot_words(crate::arch::bootopts::words().text()).keeps_display() {
+    // w19-c: the display off as at an orderly restart (boot word display=keep: left on).
+    // Review 1 (M2): only when no other CPU runs (the configuration ports have no lock, and
+    // another CPU's display code could undo the sequence): the panic and boot-log callers
+    // do not stop them.
+    let others_stopped = {
+        use crate::arch::smp;
+        super::acpi_s5::others_stopped(smp::online(), smp::HANG_ALL.load(Ordering::SeqCst), smp::HANG_HALTED.load(Ordering::SeqCst))
+    };
+    if others_stopped && !super::acpi_s5::RestartTest::from_boot_words(crate::arch::bootopts::words().text()).keeps_display() {
         let _ = super::igfx_off::display_off_now();
     }
     // (a panic may come with the lock held: then without the reset register)
@@ -500,33 +507,71 @@ const RESTART_TEST: &str = "/ubuntu/run/hydra/restart-test";
 /// file's when root owns it and its directories `/run` and `/run/hydra` are root's and
 /// written by nobody else (as the trial's markers). The file is removed: it is for one
 /// restart only.
+///
+/// Review 1 (M1): `reboot` is also the way out when the file server is stuck (the trial
+/// feeder's restart, the shell): the file is read in a task of its own and waited for at
+/// most [`RESTART_TEST_LIMIT_MS`], after which the boot words alone count; the feeder's own
+/// restart does not look at the file at all.
 #[cfg(target_os = "uefi")]
 fn restart_test() -> super::acpi_s5::RestartTest {
     use super::acpi_s5::RestartTest;
     let boot = RestartTest::from_boot_words(crate::arch::bootopts::words().text());
-    if !crate::task::is_active() {
+    if !crate::task::is_active() || crate::arch::trial::feeder_restart() {
         return boot;
     }
-    let root_only = |path: &str, dir: bool| match crate::fs::ZfsClient::resolve(0, path.as_bytes(), false).and_then(crate::fs::ZfsClient::getattr) {
-        Ok(a) => a.uid == 0 && a.mode & 0o022 == 0 && (a.mode & 0o170000 == if dir { 0o040000 } else { 0o100000 }),
-        Err(_) => false,
-    };
-    if crate::fs::ZfsClient::resolve(0, RESTART_TEST.as_bytes(), false).is_err() {
-        return boot;
+    // (one reader for every caller, as the pool commit)
+    if !RT_STARTED.swap(true, Ordering::SeqCst) {
+        crate::task::spawn("restart-test", restart_test_task, crate::task::TaskPriority::High);
     }
-    let mut buf = [0u8; 256];
-    let file = if root_only("/ubuntu/run", true) && root_only("/ubuntu/run/hydra", true) && root_only(RESTART_TEST, false) {
-        crate::fs::ZfsClient::read_file_by_path(RESTART_TEST, &mut buf).ok().map(|n| RestartTest::parse(&buf[..n]))
-    } else {
-        crate::kprintln!("[power] {} is not root's only (or not a plain file): ignored", RESTART_TEST);
-        None
-    };
-    let _ = crate::fs::ZfsClient::remove_file(RESTART_TEST);
+    let mut waited = 0;
+    while !RT_DONE.load(Ordering::Acquire) {
+        if waited >= RESTART_TEST_LIMIT_MS {
+            crate::kprintln!("[power] {} not read within {} s (the file server stuck?): the boot words only", RESTART_TEST, RESTART_TEST_LIMIT_MS / 1000);
+            return boot;
+        }
+        crate::task::sleep_ms(COMMIT_STEP_MS);
+        waited += COMMIT_STEP_MS;
+    }
+    let file = *RT_FILE.lock();
     let t = RestartTest::merged(boot, file);
     if let Some(f) = file {
         crate::kprintln!("[power] restart test words: first reset {:?}, display {}{}", f.first, if t.keeps_display() { "kept" } else { "off" }, if f.unknown > 0 { " (some words not understood)" } else { "" });
     }
     t
+}
+
+/// The longest wait for the restart test file (an ordinary read takes milliseconds).
+#[cfg(target_os = "uefi")]
+const RESTART_TEST_LIMIT_MS: u64 = 3_000;
+/// The reader was started / has finished; what it found (None: no file, or not root's).
+#[cfg(target_os = "uefi")]
+static RT_STARTED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "uefi")]
+static RT_DONE: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "uefi")]
+static RT_FILE: spin::Mutex<Option<super::acpi_s5::RestartTest>> = spin::Mutex::new(None);
+
+/// [`restart_test`]'s task: reads and removes the file, says so, ends.
+#[cfg(target_os = "uefi")]
+fn restart_test_task() {
+    use super::acpi_s5::RestartTest;
+    let root_only = |path: &str, dir: bool| match crate::fs::ZfsClient::resolve(0, path.as_bytes(), false).and_then(crate::fs::ZfsClient::getattr) {
+        Ok(a) => a.uid == 0 && a.mode & 0o022 == 0 && (a.mode & 0o170000 == if dir { 0o040000 } else { 0o100000 }),
+        Err(_) => false,
+    };
+    if crate::fs::ZfsClient::resolve(0, RESTART_TEST.as_bytes(), false).is_ok() {
+        let mut buf = [0u8; 256];
+        let file = if root_only("/ubuntu/run", true) && root_only("/ubuntu/run/hydra", true) && root_only(RESTART_TEST, false) {
+            crate::fs::ZfsClient::read_file_by_path(RESTART_TEST, &mut buf).ok().map(|n| RestartTest::parse(&buf[..n]))
+        } else {
+            crate::kprintln!("[power] {} is not root's only (or not a plain file): ignored", RESTART_TEST);
+            None
+        };
+        let _ = crate::fs::ZfsClient::remove_file(RESTART_TEST);
+        *RT_FILE.lock() = file;
+    }
+    RT_DONE.store(true, Ordering::Release);
+    crate::task::exit();
 }
 
 /// Host builds (unit tests): the boot words only (none).

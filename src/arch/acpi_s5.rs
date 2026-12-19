@@ -234,6 +234,12 @@ impl RestartTest {
     }
 }
 
+/// Review 1 (M2): whether this CPU is the only one running: `online` CPUs, the stop
+/// request `hang_all` (`smp::HANG_ALL`) and how many have halted for it (`halted`).
+pub fn others_stopped(online: usize, hang_all: bool, halted: usize) -> bool {
+    online <= 1 || (hang_all && halted + 1 >= online)
+}
+
 fn starts_with_nocase(w: &[u8], p: &[u8]) -> bool {
     w.len() >= p.len() && w[..p.len()].eq_ignore_ascii_case(p)
 }
@@ -346,6 +352,12 @@ impl SpinWait {
     /// A wait of `ms` milliseconds from the clock's time `now_ns`.
     pub fn new(now_ns: u64, ms: u64) -> Self {
         SpinWait { end: now_ns.saturating_add(ms.saturating_mul(1_000_000)), last: now_ns, still: 0, bound: spin_bound(ms) }
+    }
+
+    /// w19-c (review 1, L3): a wait of `us` microseconds; reads of the delay port count
+    /// against `us` (about a microsecond each) only while the clock stands still.
+    pub fn new_us(now_ns: u64, us: u64) -> Self {
+        SpinWait { end: now_ns.saturating_add(us.saturating_mul(1000)), last: now_ns, still: 0, bound: us.max(1) }
     }
 
     /// With the clock's time now: whether to wait (read the delay port) once more.

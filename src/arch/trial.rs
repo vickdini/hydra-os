@@ -639,6 +639,12 @@ mod hw {
     pub fn before_hard_reset() {
         tco::reload_long();
     }
+
+    /// w19-c: whether the restart under way is the feeder's own (a trial that did not come
+    /// up): it must not wait for the file server (the restart test words are not read).
+    pub fn feeder_restart() -> bool {
+        KEEP_ARMED.load(Ordering::Acquire)
+    }
 }
 
 /// Host builds (unit tests): nothing to stop.
@@ -648,3 +654,9 @@ pub fn before_reset(_power_off: bool) {}
 /// Host builds (unit tests): nothing to reload.
 #[cfg(not(target_os = "uefi"))]
 pub fn before_hard_reset() {}
+
+/// Host builds (unit tests): no feeder (w19-c).
+#[cfg(not(target_os = "uefi"))]
+pub fn feeder_restart() -> bool {
+    false
+}

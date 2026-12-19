@@ -69,6 +69,17 @@ The HDMI link was cut by the reset itself.
 
 ## NUC test (over SSH; no person needed unless it hangs)
 
+Notes for the test file (review 1):
+- the restart removes `/run/hydra/restart-test` **before** its pool commit: a restart that hangs or is cut before
+  the commit leaves the file, and the **next orderly restart** uses it again (remove it by hand after a hang:
+  `sudo rm -f /run/hydra/restart-test`); a crash or a power cut also leaves a file written but not yet used;
+- the file is read in a task of its own, at most 3 s (`[power] ... not read within 3 s ...: the boot words only`),
+  so a stuck file server never holds the restart; the trial feeder's own restart does not read it;
+- `power::hard_reset` (panic, boot-log restart) turns the display off only when no other CPU runs (the
+  configuration ports have no lock); with other CPUs running it leaves the display as it is.
+- not handled by the display-off sequence: sprite planes (never enabled by Hydra) and an eDP panel's power
+  sequencer/backlight (the NUC has none).
+
 Each step: restart, wait until SSH answers, then look at the new boot's log.
 
 ```

@@ -1,7 +1,7 @@
 //! 19-C's tests: the display turned off before a restart against a register model, the
 //! restart test words and plan, the screen search's reconnect rounds in the report line.
 
-use crate::acpi_s5::{restart_plan, restart_steps, ResetStep, RestartTest};
+use crate::acpi_s5::{others_stopped, restart_plan, restart_steps, ResetStep, RestartTest, SpinWait};
 use crate::gop_connect::{ConnectReport, GopTest, RECONNECT_WAITS_MS};
 use crate::igfx_off::{describe, display_off, OffReport, Regs, BUF_IDLE_US, PIPE_OFF_US};
 use std::collections::HashMap;
@@ -135,6 +135,7 @@ fn nuc_hdmi_pipeline_goes_off_in_the_prm_order() {
     assert!(at(DDI_FUNC_A) < at(DDI_BUF_C));
     assert!(at(DDI_BUF_C) < at(PORT_CLK_C));
     assert!(at(TRANS_CLK_A) < at(PORT_CLK_C));
+    assert!(at(DDI_BUF_C) < at(TRANS_CLK_A), "review 1 L1: the transcoder clock after the buffer is off and idle");
     assert!(at(PORT_CLK_C) < at(WRPLL1));
     assert_eq!(m.written(WRPLL1), Some(m.writes.len() - 1), "the PLL last");
     // The waits: the pipe's 20 ms, not the bound
@@ -314,4 +315,47 @@ fn reconnect_rounds_in_the_line() {
     // without rounds the 18-C line stays as it was
     let nuc = ConnectReport { displays: 1, displays_ok: 1, found: true, cycles: 1, ..Default::default() };
     assert_eq!(nuc.line(Some(42)), "[gop] no screen at first look; ConnectController on 1 display controller(s) (1 ok); screen found; took 42 ms");
+}
+
+// ---------------------------------------------------------------- review 1
+
+#[test]
+fn a_running_transcoder_without_a_port_still_loses_its_clock() {
+    let mut m = Model::new();
+    m.regs.insert(PIPECONF_A, 0xC000_0000);
+    m.regs.insert(TRANS_CLK_A, 0x6000_0000);
+    let r = display_off(&mut m);
+    assert_eq!(r.transcoders, 1);
+    assert_eq!(m.get(TRANS_CLK_A), 0);
+    assert!(m.written(TRANS_CLK_A) > m.written(PIPECONF_A));
+}
+
+#[test]
+fn hard_reset_turns_the_display_off_only_alone() {
+    assert!(others_stopped(1, false, 0), "one CPU");
+    assert!(others_stopped(0, false, 0));
+    assert!(!others_stopped(4, false, 0), "a panic: the others still run");
+    assert!(!others_stopped(4, true, 2), "not all stopped");
+    assert!(others_stopped(4, true, 3), "after stop_others");
+}
+
+#[test]
+fn microsecond_waits_follow_the_clock_and_are_bounded_without_it() {
+    // a running clock: the end decides, however many reads
+    let mut w = SpinWait::new_us(1_000, 10);
+    let mut t = 1_000;
+    let mut n = 0;
+    while w.more(t) {
+        t += 100;
+        n += 1;
+    }
+    assert_eq!(n, 100, "10 us in steps of 100 ns");
+    // a clock standing still: at most `us` reads
+    let mut w = SpinWait::new_us(5, 50);
+    let mut n = 0;
+    while w.more(5) {
+        n += 1;
+        assert!(n < 1000);
+    }
+    assert_eq!(n, 50);
 }

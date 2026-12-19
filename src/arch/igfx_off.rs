@@ -149,6 +149,11 @@ fn wait(hw: &mut dyn Regs, reg: u32, mask: u32, want: u32, us: u32) -> bool {
 /// then the ports it used: DisplayPort transport, buffer (waits until idle), transcoder and
 /// port clocks; the PLLs the ports used last. Planes and cursors on pipes without a running
 /// transcoder go off too. The power wells stay as they are (the reset takes them).
+///
+/// Not handled (review 1, L2): the sprite planes (Hydra's driver never enables them; the
+/// pipe going off stops their scan-out anyway) and the eDP panel's power sequencer and
+/// backlight (PP_CONTROL, BLC_PWM: the NUC has no internal panel; on a laptop the panel
+/// would lose power with the reset without the T3 power-down sequence).
 pub fn display_off(hw: &mut dyn Regs) -> OffReport {
     let mut rep = OffReport::default();
     // (a device that does not answer, D3 or gone, reads all ones everywhere)
@@ -157,6 +162,9 @@ pub fn display_off(hw: &mut dyn Regs) -> OffReport {
         return rep;
     }
     let mut used_ports: u8 = 0;
+    // (review 1, L1: a transcoder's clock goes after its port's buffer is idle, as i915)
+    let mut trans_port: [Option<usize>; 3] = [None; 3];
+    let mut trans_clock_owed: u8 = 0;
     for t in 0..4 {
         let f = hw.r(ddi_func_ctl(t));
         let conf = hw.r(pipeconf(t));
@@ -177,11 +185,15 @@ pub fn display_off(hw: &mut dyn Regs) -> OffReport {
             hw.w(pf_ctl(pipe), 0);
         }
         if f & ENABLE != 0 {
-            used_ports |= 1 << ((f >> 28) & 7).min(4);
+            let port = ((f >> 28) & 7).min(4) as usize;
+            used_ports |= 1 << port;
+            if t < 3 {
+                trans_port[t] = Some(port);
+            }
             hw.w(ddi_func_ctl(t), f & !ENABLE & !(7 << 28));
         }
-        if t < 3 && hw.r(trans_clk_sel(t)) != 0 {
-            hw.w(trans_clk_sel(t), 0);
+        if t < 3 {
+            trans_clock_owed |= 1 << t;
         }
     }
     for p in 0..3 {
@@ -209,6 +221,13 @@ pub fn display_off(hw: &mut dyn Regs) -> OffReport {
         if on && !wait(hw, ddi_buf_ctl(port), DDI_BUF_IS_IDLE, DDI_BUF_IS_IDLE, BUF_IDLE_US) {
             rep.buf_timeouts += 1;
         }
+        // The clocks of the transcoders that fed this port
+        for t in 0..3 {
+            if trans_port[t] == Some(port) && trans_clock_owed & (1 << t) != 0 {
+                trans_clock_off(hw, t);
+                trans_clock_owed &= !(1 << t);
+            }
+        }
         // (port A, eDP, has no clock select of its own on Haswell)
         if port > 0 {
             let clk = hw.r(port_clk_sel(port));
@@ -221,6 +240,12 @@ pub fn display_off(hw: &mut dyn Regs) -> OffReport {
                 }
                 hw.w(port_clk_sel(port), PORT_CLK_NONE);
             }
+        }
+    }
+    // The clocks of running transcoders whose function named no port
+    for t in 0..3 {
+        if trans_clock_owed & (1 << t) != 0 {
+            trans_clock_off(hw, t);
         }
     }
     // The PLLs the ports used (a PLL on without a port is left: the firmware's or another
@@ -236,6 +261,14 @@ pub fn display_off(hw: &mut dyn Regs) -> OffReport {
         }
     }
     rep
+}
+
+/// Transcoder `t`'s clock select to none (when it names a port).
+fn trans_clock_off(hw: &mut dyn Regs, t: usize) {
+    let v = hw.r(trans_clk_sel(t));
+    if v != u32::MAX && v != 0 {
+        hw.w(trans_clk_sel(t), 0);
+    }
 }
 
 /// Pipe `p`'s cursor and primary plane off (the surface write arms the plane change).
@@ -303,15 +336,21 @@ pub fn display_off_now() -> Option<OffReport> {
             unsafe { ((self.0 + off as u64) as *mut u32).write_volatile(v) }
         }
         fn delay_us(&mut self, us: u32) {
-            // (interrupts are off and the clock may stand still: reads of the I/O delay
-            // port, about a microsecond each)
-            for _ in 0..us {
+            // (review 1, L3: by the clock when it runs; interrupts are off and it may stand
+            // still, then reads of the I/O delay port, about a microsecond each, bound it)
+            let now = || crate::arch::pit::now_ns_bounded().unwrap_or(0);
+            let mut wait = super::acpi_s5::SpinWait::new_us(now(), us as u64);
+            while wait.more(now()) {
                 // SAFETY: port 0x80 (POST codes) is the usual I/O delay
                 unsafe {
                     let _ = x86_64::instructions::port::Port::<u8>::new(0x80).read();
                 }
             }
         }
+    }
+    // (review 1, M2: the same device after the BAR reads)
+    if pci::pci_read_u32(0, 2, 0, 0) != ids {
+        return None;
     }
     let virt = crate::memory::frame_allocator::phys_to_virt(bar) as u64;
     Some(display_off(&mut Mmio(virt)))
