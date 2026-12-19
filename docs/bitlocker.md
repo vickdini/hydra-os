@@ -113,8 +113,53 @@ description ("DESKTOP-X F: 7/3/2019") as label.
   decrypted volume's SHA-256 and UUID equal cryptsetup's, wrong passwords refused, the
   partially encrypted image refused by cryptsetup; then read-write on a To Go FAT volume, a
   fresh NTFS and an Elephant volume.
-- KDE end to end: `tools/bitlocker/kde-test.sh` (below).
+- KDE end to end: `tools/bitlocker/kde-test.sh` (WSL root, ~12 minutes): a To Go stick on
+  QEMU's xHCI and an internal BitLocker partition on a second ATA disk; Dolphin shows both
+  (internal under Devices, the stick under Removable Devices), a wrong password gives Dolphin's
+  message "Error unlocking /dev/sdc1: Failed to activate device: Incorrect passphrase", the
+  right one unlocks and mounts (the partition, a system device, also asks polkit for the
+  administrator password, as on Linux), udisks2 knows the mounts, the user writes a file,
+  Safely Remove unmounts and locks the stick, the stick is unplugged and plugged in again
+  (QMP), unlocked again, and the file is the same.
+
+One fix the desktop needed besides the device mapper: udisks2 mounts the cleartext device by
+its `/dev/mapper/NAME`, and finds a mount by the device number in `/proc/self/mountinfo`; the
+FUSE mounts (ntfs-3g, Hydra's FAT helper) named an anonymous `0:N` for that source, so udisks2
+never saw the mount and Solid retried it (four mounts of one stick). `fuse.rs`'s
+`fuseblk_dev` now gives such a mount 253:N. (vfs-server's copy of `fuseblk_dev`, for mounts in
+other namespaces, knows `/dev/dm-N` only.)
+
+## Limits
+
+- Volume keys in the kernel keyring (`:32:logon:...` in a crypt table, what cryptsetup does
+  for LUKS2) are refused with a message, so LUKS2 needs `cryptsetup --disable-keyring`; udisks2's
+  LUKS2 unlock is expected to fail for now (not tested). BitLocker and plain mode are tested;
+  LUKS1 uses the same targets but was not tested.
+- The partially encrypted ("encrypt on write") BitLocker state is refused by cryptsetup, as on
+  Linux; Windows must finish encrypting first. Startup-key (.BEK) and smart-card protectors
+  work only with cryptsetup on the command line (as on Linux).
+- AES is software (bitsliced): ~20 MB/s per CPU for XTS/CBC, ~10 MB/s for Elephant in the
+  VM (`check.sh` reads 100 MB in 5 s, Elephant in 9-10 s). AES-NI through inline assembly would
+  be several times faster (the kernel saves the FPU state at traps).
+- Discards (TRIM) are not passed through.
 
 ## NUC (needs a person)
 
-See the end of this file once the KDE test is written.
+Ask whether the user has a real BitLocker To Go stick or a Windows disk with BitLocker; the
+images are cryptsetup's (Windows 7/10/11 made), not the user's. With a stick, over SSH
+(`hydra-lab@NUC`), after installing the build:
+
+1. *Person*: plug the BitLocker stick into the NUC.
+2. `lsblk -o NAME,FSTYPE,LABEL` shows the partition as `BitLocker`;
+   `udisksctl info -b /dev/sdX1 | grep -E 'IdType|Encrypted'` shows `IdType: BitLocker` and the
+   `Encrypted` interface.
+3. Screenshot (hydra-shot) of Dolphin: the stick under Removable Devices.
+4. *Person*: click it in Dolphin, type the password (or the 48-digit recovery key); the
+   files show. Or over SSH: `udisksctl unlock -b /dev/sdX1` then `udisksctl mount -b
+   /dev/dm-0` (the password typed by the person, or the lab account with
+   `--key-file`); `ls /run/media/<user>/<label>`; `cat /sys/block/dm-0/dm/uuid` begins
+   `CRYPT-BITLK-`.
+5. Write a file, `sync`, *person*: Safely Remove in Dolphin; `ls /dev/mapper` has no mapping;
+   the file opens in Windows afterwards (*person*, on a Windows PC).
+6. Speed: `dd if=/dev/dm-0 of=/dev/null bs=1M count=200` (a real NUC with USB 3: expect it to
+   be limited by the software AES, ~20-40 MB/s).
