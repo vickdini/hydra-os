@@ -64,6 +64,8 @@ The HDMI link was cut by the reset itself.
    `efi` = the firmware's `ResetSystem(EfiResetCold)`, never used without the word: the firmware's code has no time
    limit) and `display=off|keep` (`keep`: as before wave 19). The same words among the boot words
    (`\hydra\options.txt`) apply to every restart (the file wins; `display=keep` also covers `hard_reset`).
+   `hydra-trial install --test reset=acpi|... --test display=keep --test gop=late KERNEL.efi` puts them
+   among a trial boot's words (its own restarts use them).
 
 ## NUC test (over SSH; no person needed unless it hangs)
 
