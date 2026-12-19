@@ -268,8 +268,8 @@ def main():
     # wave14 GV end
     # w18-c: the screen search's test (fw_cfg opt/hydra/gop): disconnect (the display's GOP
     # driver taken away before the first look; the retry must find it), noretry, none
-    ap.add_argument("--gop", default=None, choices=["disconnect", "noretry", "none"],
-                    help="w18-c: take the firmware's GOP away (disconnect: the kernel's ConnectController retry finds it again; none: a start without a screen)")
+    ap.add_argument("--gop", default=None, choices=["disconnect", "noretry", "none", "late"],
+                    help="w18-c: take the firmware's GOP away (disconnect: the kernel's ConnectController retry finds it again; none: a start without a screen; w19-c late: the first connect does not count, a reconnect round must find it)")
     ap.add_argument("commands", nargs="*")
     a = ap.parse_args()
     if a.iommu:

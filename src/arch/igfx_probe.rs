@@ -887,8 +887,15 @@ pub fn present() -> bool {
 /// low-priority task (after the boot log's writer, so its block reaches the file).
 #[cfg(target_os = "uefi")]
 pub fn start() {
-    if !super::bootopts::say(&[b"igfxprobe"]) {
+    // w19-c: also by itself on a start without a screen (no GOP framebuffer) on an Intel
+    // display: the evidence why (hot-plug state, the monitor's EDID over DDC, what the
+    // firmware left programmed), read only, in the boot log; `noigfxprobe` turns that off
+    let headless = crate::video::gop::framebuffer_phys().is_none() && present() && !super::bootopts::say(&[b"noigfxprobe"]);
+    if !super::bootopts::say(&[b"igfxprobe"]) && !headless {
         return;
+    }
+    if headless {
+        crate::kprintln!("[igfx] no screen at this start: the read-only display probe runs (boot word noigfxprobe: not)");
     }
     if !present() {
         crate::kprintln!("[igfx] probe asked for, but no Intel display device at 00:02.0");

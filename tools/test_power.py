@@ -17,6 +17,10 @@ Cases (all by default):
                 the desktop session: hydra-power asks logind (before 16-P systemctl said
                 "System has not been booted with systemd" and nothing happened)
   shell-poweroff, shell-reboot   the Hydra shell's `shutdown` and `reboot`
+  shell-reboot-late, shell-reboot-efi, shell-reboot-headless   (w19-c) `reboot` after a start
+                whose screen a reconnect round found (--gop late), with the restart test
+                words in /run/hydra/restart-test (reset=efi display=keep), after a start
+                without a screen (--gop none); each checks its own log lines too
 
 A case passes when the pool is committed, the kernel announces the power-off or restart
 and QEMU exits on its own (the harness runs QEMU with -no-reboot, so a restart ends it too),
@@ -68,11 +72,27 @@ CASES = {
     "cmd-poweroff": (KDE, cmd("systemctl poweroff"), "[power] Powering off."),
     "shell-poweroff": (["--wait", "60"], ["shutdown"], "[power] Powering off."),
     "shell-reboot": (["--wait", "60"], ["reboot"], "[power] Restarting ("),
+    # w19-c: the screen found by a reconnect round (the first connect does not count), and
+    # the usual plan with the display turned off first
+    "shell-reboot-late": (["--gop", "late", "--wait", "60"], ["reboot"], "[power] Restarting (",
+                          ["reconnect round(s) (wait, DisconnectController, ConnectController), screen in round 1; screen found",
+                           "[power] restart plan: [FullCf9, AcpiRegister, Keyboard, WarmCf9]; display turned off first"]),
+    # w19-c: the restart test words from /run/hydra/restart-test (root's): the firmware's cold
+    # reset first, the display kept on
+    "shell-reboot-efi": (["--wait", "60"],
+                         ["linux chroot /ubuntu /usr/bin/bash -c 'echo hydra | sudo -S sh -c \"echo reset=efi display=keep > /run/hydra/restart-test\"; ls -l /run/hydra/restart-test'",
+                          "~3", "reboot"], "[power] Restarting (",
+                         ["[power] restart test words: first reset Some(EfiCold), display kept",
+                          "[power] restart plan: [EfiCold, FullCf9, AcpiRegister, Keyboard, WarmCf9]; display kept on (display=keep) (restart test words)"]),
+    # w19-c: a start without a screen restarts as well
+    "shell-reboot-headless": (["--gop", "none", "--wait", "60"], ["reboot"], "[power] Restarting (",
+                              ["headless start (no framebuffer console)"]),
 }
 
 
 def run_case(name, disk, smp, extra=()):
-    opts, cmds, announce = CASES[name]
+    opts, cmds, announce, *more = CASES[name]
+    more = more[0] if more else []
     log = os.path.join(os.environ.get("POWER_OUT") or os.path.join(ROOT, "scratch"), f"power_{name}.log")  # POWER_OUT: e.g. off a 9p mount
     out = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "hydra_run.py"), "--smp", str(smp), "--disk", disk,
                           "--log", log, "--until", "KERNEL PANIC|CPU EXCEPTION", *extra, *opts, *cmds],
@@ -85,6 +105,7 @@ def run_case(name, disk, smp, extra=()):
     checks = [("pool committed", "[power] Committing the pool..." in serial),
               (announce, announce in serial),
               ("QEMU exited on its own", "QEMU exited on its own with status 0" in out)]
+    checks += [(m, m in serial) for m in more]  # w19-c
     if name.startswith("kde"):
         checks.insert(0, ("session bus test", "SESSIONBUS TEST PASSED" in serial))
     if name.startswith(("kde", "cmd")):

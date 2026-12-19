@@ -189,7 +189,31 @@ fn find_screen() -> Option<uefi::Handle> {
     report.displays = displays.len() as u32;
     report.displays_ok = connect(&displays);
     crate::arch::crumb::step_fmt(format_args!("GOP retry: ConnectController on {} display controller(s), {} ok", report.displays, report.displays_ok));
-    let found = crate::arch::crumb::pick_gop();
+    // w19-c: gop=late: the first connect does not count (its screen goes again)
+    if test.late {
+        report.late = true;
+        for &h in displays.iter() {
+            let _ = uefi::boot::disconnect_controller(h, None, None);
+        }
+    }
+    let mut found = crate::arch::crumb::pick_gop();
+    // w19-c: reconnect rounds (`gop_connect::RECONNECT_WAITS_MS`): wait, disconnect, connect
+    if found.is_none() && !displays.is_empty() {
+        for (i, &ms) in super::gop_connect::RECONNECT_WAITS_MS.iter().enumerate() {
+            uefi::boot::stall(core::time::Duration::from_millis(ms));
+            for &h in displays.iter() {
+                let _ = uefi::boot::disconnect_controller(h, None, None);
+            }
+            let ok = connect(&displays);
+            report.rounds = i as u32 + 1;
+            found = crate::arch::crumb::pick_gop();
+            crate::arch::crumb::step_fmt(format_args!("GOP reconnect round {}: {} ok, screen {}", i + 1, ok, if found.is_some() { "found" } else { "not found" }));
+            if found.is_some() {
+                report.found_round = i as u32 + 1;
+                break;
+            }
+        }
+    }
     if found.is_some() {
         report.found = true;
     }

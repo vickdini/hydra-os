@@ -22,18 +22,18 @@ fn display_class_is_base_class_3() {
 fn test_words_and_fw_cfg() {
     let none = |_: &[u8]| false;
     assert_eq!(GopTest::from(None, none), GopTest::default());
-    assert_eq!(GopTest::from(Some(b"disconnect"), none), GopTest { disconnect: true, no_retry: false });
+    assert_eq!(GopTest::from(Some(b"disconnect"), none), GopTest { disconnect: true, no_retry: false, late: false });
     // QEMU's fw_cfg strings may end in a NUL or a newline; any case
-    assert_eq!(GopTest::from(Some(b"Disconnect\n"), none), GopTest { disconnect: true, no_retry: false });
-    assert_eq!(GopTest::from(Some(b"noretry\0"), none), GopTest { disconnect: false, no_retry: true });
-    assert_eq!(GopTest::from(Some(b"none"), none), GopTest { disconnect: true, no_retry: true });
+    assert_eq!(GopTest::from(Some(b"Disconnect\n"), none), GopTest { disconnect: true, no_retry: false, late: false });
+    assert_eq!(GopTest::from(Some(b"noretry\0"), none), GopTest { disconnect: false, no_retry: true, late: false });
+    assert_eq!(GopTest::from(Some(b"none"), none), GopTest { disconnect: true, no_retry: true, late: false });
     // Unknown values change nothing
     assert_eq!(GopTest::from(Some(b"bogus"), none), GopTest::default());
     // Boot words
     let words = |list: &'static [&'static [u8]]| move |w: &[u8]| list.contains(&w);
-    assert_eq!(GopTest::from(None, words(&[b"gop=disconnect"])), GopTest { disconnect: true, no_retry: false });
-    assert_eq!(GopTest::from(None, words(&[b"gop=noretry"])), GopTest { disconnect: false, no_retry: true });
-    assert_eq!(GopTest::from(None, words(&[b"gop=none"])), GopTest { disconnect: true, no_retry: true });
+    assert_eq!(GopTest::from(None, words(&[b"gop=disconnect"])), GopTest { disconnect: true, no_retry: false, late: false });
+    assert_eq!(GopTest::from(None, words(&[b"gop=noretry"])), GopTest { disconnect: false, no_retry: true, late: false });
+    assert_eq!(GopTest::from(None, words(&[b"gop=none"])), GopTest { disconnect: true, no_retry: true, late: false });
     assert_eq!(GopTest::from(None, words(&[b"gop", b"disconnect"])), GopTest::default());
 }
 
@@ -80,7 +80,7 @@ fn whole_boot_words_only() {
     assert!(!has_word(text, b""));
     assert!(has_word(b"x\tgop=none\ny", b"gop=none") == has_word(b"x gop=none y", b"gop=none"));
     let words = |w: &[u8]| has_word(text, w);
-    assert_eq!(GopTest::from(None, words), GopTest { disconnect: false, no_retry: true });
+    assert_eq!(GopTest::from(None, words), GopTest { disconnect: false, no_retry: true, late: false });
 }
 
 #[test]

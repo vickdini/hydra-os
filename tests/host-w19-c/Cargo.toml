@@ -1,0 +1,13 @@
+[package]
+name = "hydra_hosttests_w19_c"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 19-C's host unit tests (wave 19): the Intel display turned off before a restart (arch/igfx_off.rs), the restart test words and plan (arch/acpi_s5.rs), the screen search's reconnect rounds (video/gop_connect.rs)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
