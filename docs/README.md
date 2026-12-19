@@ -12,6 +12,7 @@ docs/
 ├── DOCUMENTATION_STANDARD.md      # Rustdoc-compatible source code documentation standard
 ├── build.md                       # Build script (build_drivers.rs: the ring-3 driver programs)
 ├── testing.md                     # Host unit-test crates, coverage tool, system tests
+├── feature-gaps.md                # What Ubuntu/Fedora desktops offer that Hydra lacks (ranked)
 └── src/
     ├── main.md                    # Kernel entry point & bootstrap orchestrator (src/main.rs)
     ├── console.md                 # Thread-safe console & formatting macros (src/console.rs)
