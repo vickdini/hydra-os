@@ -33,3 +33,23 @@ Files outside 18-D's own area that 18-D changed (all small, marked `w18-d`):
   `userland/drivers/hydra-shell/src/linux.rs` (`linux prof ioexempt on|off|all|urgent`,
   `PROF_IOEXEMPT` = 11), `src/lx/mod.rs` (comment), host-t29 fakes (`spawn_clone_prepared`,
   `clone_prepare`, `finish_clone`), host-t32 stub `current_is_urgent`.
+
+## w19-a (19-A, NUC bugs: EBADF, killed X clients, KDE Restart)
+
+Files outside 19-A's own area that 19-A changed (marked `w19-a`):
+
+- `src/compat/linux/mod.rs`: `dispatch_linux_syscall` normalizes 32-bit arguments
+  (`argnorm::normalize`, new file `src/compat/linux/argnorm.rs`) before `lx::forward` and the
+  local handlers, and puts the caller's registers back afterwards (`argnorm::restore`).
+- `src/lx/mod.rs`: `fast_entry` uses the normalized frame; `call_and_wait`/`wait_for`: a thread
+  retired while it waits for a forwarded call's answer gives the call up (`give_up`,
+  `DIRECT_LXWAIT` on the direct switch).
+- `src/task/{tcb,scheduler}.rs`: `Task::lx_wait`; `retire_task` wakes such a thread (Blocked,
+  or Ready after a signal's wake-up) instead of making it Dead where it sat
+  (`LX_WAIT_UNWOUND` counts them); `direct_call` takes the `DIRECT_LXWAIT` hint bit.
+- Host crates: t29 (dispatch test, argnorm tests), t30 (`compat::linux::argnorm` via #[path],
+  `frame_args`/`set_frame_args`, scheduler stub `DIRECT_LXWAIT`, fake `Task::lx_wait`/`retired`
+  in world.rs), t31 (scheduler tests).
+- Std suite: tests/linux/argcut_test.c, hupkill_test.c, wakelost_test.c (esp/bin/argcut.elf,
+  hupkill.elf, wakelost.elf, built with `gcc -O1 -w [-pthread]`); the lead's
+  scratch/run_suite.py needs their three lines (see 19-A's scratch/run_suite.py).
