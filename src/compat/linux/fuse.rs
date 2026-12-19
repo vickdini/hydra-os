@@ -90,6 +90,21 @@ pub struct Ns0Mount {
     /// wave10 GV2 (review 1): `mount(2)`'s per-mount flags (`MS_RDONLY`, `MS_NOSUID`,
     /// `MS_NODEV`, `MS_NOEXEC`), enforced: exec's nosuid/noexec, device opens' nodev.
     pub flags: u64,
+    /// w20-k (review 1): a `fuseblk` mount's block device as `stat` encodes it, from
+    /// vfs-server's walk of the source (links followed); 0: none ([`Ns0Mount::blk_dev`]
+    /// falls back to the source's name).
+    pub blk: u64,
+}
+
+impl Ns0Mount {
+    /// The block device (as `stat` encodes it) the mount reads: the device vfs-server found
+    /// at the source, else the one the source names ([`blk_dev`]); 0: not a fuseblk mount.
+    pub fn blk_dev(&self) -> u64 {
+        if self.blk != 0 && (self.fstype == "fuseblk" || self.fstype.starts_with("fuseblk.")) {
+            return self.blk;
+        }
+        blk_dev(&self.fstype, &self.source)
+    }
 }
 
 static NS0: Mutex<Vec<Ns0Mount>> = Mutex::new(Vec::new());
@@ -162,6 +177,20 @@ pub fn fuseblk_dev(fstype: &str, source: &str) -> Option<(u32, u32)> {
         return None;
     }
     let n = source.strip_prefix("/dev/")?;
+    // w20-k: a mapped device (an unlocked BitLocker volume), by its node or by its
+    // /dev/mapper name (udisks2 mounts the latter, and finds the mount by the number)
+    if let Some(m) = n.strip_prefix("dm-") {
+        return m.parse::<u32>().ok().filter(|&m| m < 256).map(|m| (253, m));
+    }
+    if let Some(name) = n.strip_prefix("mapper/") {
+        #[cfg(target_os = "uefi")]
+        return super::dm::minor_by_name(name).map(|m| (253, m));
+        #[cfg(not(target_os = "uefi"))]
+        return {
+            let _ = name;
+            None
+        };
+    }
     let cut = n.find(|c: char| c.is_ascii_digit()).unwrap_or(n.len());
     let (disk, part) = n.split_at(cut);
     let index = crate::fs::blockdev::sd_index(disk)? as u32;
@@ -182,7 +211,9 @@ pub fn ns0_mountinfo_text() -> String {
     for (i, m) in NS0.lock().iter().enumerate() {
         let id = 4000 + i;
         // wave16 GM: a fuseblk mount names its block device (udisks finds a stick's mount by it)
-        let devs = fuseblk_dev(&m.fstype, &m.source).map_or_else(|| alloc::format!("0:{}", 60 + split(m.root).0 as u32), |(a, b)| alloc::format!("{a}:{b}"));
+        // (w20-k, review 1: the device the source resolves to, as vfs-server walked it)
+        let blk = m.blk_dev();
+        let devs = if blk != 0 { alloc::format!("{}:{}", (blk >> 8) & 0xFFF, (blk & 0xFF) | ((blk >> 12) & !0xFF)) } else { alloc::format!("0:{}", 60 + split(m.root).0 as u32) };
         out.push_str(&alloc::format!("{} 2069 {} / {} {} - {} {} {}\n", id, devs, m.path, m.opts.split(',').take(4).collect::<Vec<_>>().join(","), m.fstype, m.source, m.opts));
     }
     out
@@ -208,7 +239,7 @@ pub fn dev(ino: u64) -> u64 {
     // (review 2: a mount of the initial namespace, fuseblk or not, needs no look at the
     // other namespaces' tables: a portal's or sshfs's stat stays cheap)
     let blk = match NS0.lock().iter().find(|m| split(m.root).0 == c) {
-        Some(m) => blk_dev(&m.fstype, &m.source),
+        Some(m) => m.blk_dev(),
         None => super::mount::fuse_blk_dev(c),
     };
     if blk != 0 {
@@ -716,7 +747,7 @@ pub fn mount(path: &str, mountpoint: u64, fstype: &str, source: &str, flags: u64
     let root = super::fuse_svc::root_of(id);
     if ns0 {
         // (wave10 GV2: the options as vfs-server's mounts get them)
-        ns0_add(Ns0Mount { mountpoint, root, path: String::from(path), fstype: String::from(fstype), source: String::from(source), opts: ns0_opts(flags, (uid, gid, other)), flags: flags & NS0_FLAGS });
+        ns0_add(Ns0Mount { mountpoint, root, path: String::from(path), fstype: String::from(fstype), source: String::from(source), opts: ns0_opts(flags, (uid, gid, other)), flags: flags & NS0_FLAGS, blk: 0 });
     }
     Ok(root)
 }
@@ -740,9 +771,12 @@ pub fn ns0_opts(flags: u64, (uid, gid, other): (u32, u32, bool)) -> String {
 }
 
 /// vfs-server mounted connection root `root` on `mountpoint` (`path`) in the initial
-/// namespace: the list follows (vfs-server's copy follows it by the generation).
-pub fn ns0_record(mountpoint: u64, root: u64, path: String, fstype: String, source: String, flags: u64, owner: (u32, u32, bool)) {
-    ns0_add(Ns0Mount { mountpoint, root, path, fstype, source, opts: ns0_opts(flags, owner), flags: flags & NS0_FLAGS });
+/// namespace: the list follows (vfs-server's copy follows it by the generation). `blk`: a
+/// fuseblk mount's block device as vfs-server found it at the source (`stat` encoding, 0:
+/// none).
+#[allow(clippy::too_many_arguments)]
+pub fn ns0_record(mountpoint: u64, root: u64, path: String, fstype: String, source: String, flags: u64, owner: (u32, u32, bool), blk: u64) {
+    ns0_add(Ns0Mount { mountpoint, root, path, fstype, source, opts: ns0_opts(flags, owner), flags: flags & NS0_FLAGS, blk });
 }
 
 /// The per-mount flags an initial-namespace FUSE mount keeps (`MS_RDONLY`, `MS_NOSUID`,

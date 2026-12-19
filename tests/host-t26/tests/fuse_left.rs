@@ -44,7 +44,7 @@ fn the_initial_namespaces_mount_list() {
     let _e = setup();
     let root = 1u64 << 62 | 0x8002 << 40 | 1;
     assert!(!fuse::ns0_any());
-    fuse::ns0_add(fuse::Ns0Mount { mountpoint: 77, root, path: "/run/user/1000/doc".into(), fstype: "fuse.portal".into(), source: "portal".into(), opts: "rw,nosuid,nodev,relatime,user_id=1000,group_id=1000".into(), flags: 6 });
+    fuse::ns0_add(fuse::Ns0Mount { mountpoint: 77, root, path: "/run/user/1000/doc".into(), fstype: "fuse.portal".into(), source: "portal".into(), opts: "rw,nosuid,nodev,relatime,user_id=1000,group_id=1000".into(), flags: 6, blk: 0 });
     assert!(fuse::ns0_any());
     assert_eq!(fuse::ns0_list(), vec![(77, root, 0)]);
     assert_eq!(fuse::ns0_mnt_of(root | 9), 1);
@@ -86,3 +86,26 @@ fn fuseblk_mount_names_its_block_device() {
     assert_eq!(fuseblk_dev("fuseblk", "sdb1"), None);
 }
 // wave16 GM end
+
+// w20-k (review 1) begin: the device vfs-server found at the source wins over the name
+#[test]
+fn fuseblk_mount_shows_the_walked_device() {
+    let _e = setup();
+    let root = 1u64 << 62 | 0x8003 << 40 | 1;
+    // /dev/disk/by-id/dm-name-x: no name rule; vfs-server's walk found 253:3
+    let dm3 = lx::chardev::makedev(253, 3);
+    fuse::ns0_add(fuse::Ns0Mount { mountpoint: 78, root, path: "/media/x".into(), fstype: "fuseblk".into(), source: "/dev/disk/by-id/dm-name-x".into(), opts: "rw,relatime,user_id=0,group_id=0".into(), flags: 0, blk: dm3 });
+    assert!(fuse::ns0_mountinfo_text().contains(" 2069 253:3 / /media/x "));
+    assert_eq!(fuse::dev(root | 5), dm3);
+    assert!(fuse::ns0_remove(root));
+    // no walked device: the name's (a stick's partition)
+    fuse::ns0_add(fuse::Ns0Mount { mountpoint: 78, root, path: "/media/y".into(), fstype: "fuseblk".into(), source: "/dev/sdb1".into(), opts: "rw,relatime,user_id=0,group_id=0".into(), flags: 0, blk: 0 });
+    assert!(fuse::ns0_mountinfo_text().contains(" 2069 8:17 / /media/y "));
+    assert!(fuse::ns0_remove(root));
+    // a large minor (stat's split encoding)
+    let big = lx::chardev::makedev(259, 300);
+    fuse::ns0_add(fuse::Ns0Mount { mountpoint: 78, root, path: "/media/z".into(), fstype: "fuseblk".into(), source: "/dev/nvme0n1p1".into(), opts: "rw".into(), flags: 0, blk: big });
+    assert!(fuse::ns0_mountinfo_text().contains(" 2069 259:300 / /media/z "));
+    assert!(fuse::ns0_remove(root));
+}
+// w20-k end

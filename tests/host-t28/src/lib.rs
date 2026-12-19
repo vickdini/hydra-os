@@ -422,6 +422,31 @@ pub mod compat {
         #[path = "../../../../../src/compat/linux/types.rs"]
         pub mod types;
 
+        /// *stub* w20-k: the device mapper (`src/compat/linux/dm`, kernel only; its own
+        /// tests are in tests/host-w20-k): no mapped devices here.
+        pub mod dm {
+            use alloc::{string::String, sync::Arc, vec::Vec};
+            pub const DM_MAJOR: u64 = 253;
+            pub const CONTROL_MINOR: u64 = 236;
+            pub fn live() -> Vec<(u32, String, String)> {
+                Vec::new()
+            }
+            pub fn partition_rows() -> Vec<(u64, u64, u64, String)> {
+                Vec::new()
+            }
+            pub fn control_open(_flags: u32) -> Result<Arc<dyn super::chardev::CharDevice>, i64> {
+                Err(-6)
+            }
+            pub fn open(_minor: u64, _flags: u32) -> Result<Arc<dyn super::chardev::CharDevice>, i64> {
+                Err(-6)
+            }
+            /// Block devices a test marks as mapped (`BLKPG` refuses to change them).
+            pub static HELD: spin::Mutex<Vec<u64>> = spin::Mutex::new(Vec::new());
+            pub fn holds(rdev: u64) -> bool {
+                HELD.lock().contains(&rdev)
+            }
+        }
+
         /// *stub* System call tracing switch (`linux trace`).
         pub static TRACE_SYSCALLS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 

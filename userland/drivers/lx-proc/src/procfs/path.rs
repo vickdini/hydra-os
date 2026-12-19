@@ -473,7 +473,9 @@ pub enum Target {
 // wave15 GE begin: `/proc/devices` (parted and libblkid look up the `blkext` major there: an
 // NVMe namespace is 259, its controller 241)
 /// `/proc/devices`: the majors Hydra's Linux side uses.
-pub const PROC_DEVICES: &[u8] = b"Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n  7 vcs\n 10 misc\n 13 input\n 29 fb\n116 alsa\n136 pts\n180 usb\n189 usb_device\n226 drm\n241 nvme\n\nBlock devices:\n  7 loop\n  8 sd\n259 blkext\n";
+pub const PROC_DEVICES: &[u8] = b"Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n  7 vcs\n 10 misc\n 13 input\n 29 fb\n116 alsa\n136 pts\n180 usb\n189 usb_device\n226 drm\n241 nvme\n\nBlock devices:\n  7 loop\n  8 sd\n253 device-mapper\n259 blkext\n";
+/// w20-k: `/proc/misc` (libdevmapper finds the control device's minor here).
+pub const PROC_MISC: &[u8] = b"229 fuse\n236 device-mapper\n";
 // wave15 GE end
 
 /// `/proc/sys/...` and other fixed files: `(path below /proc, text)` (the kernel's
@@ -674,6 +676,7 @@ pub fn classify(obj: u64, tail: &[u8]) -> Target {
         ["meminfo"] => file(File::Meminfo),
         ["cpuinfo"] => file(File::Cpuinfo),
         ["devices"] => file(File::Static(PROC_DEVICES)), // wave15 GE
+        ["misc"] => file(File::Static(PROC_MISC)), // w20-k
         // wave11 GP begin
         ["filesystems"] => file(File::Filesystems),
         ["swaps"] => file(File::Swaps),

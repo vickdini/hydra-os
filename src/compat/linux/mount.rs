@@ -2167,7 +2167,7 @@ pub fn vfs_table(ns: u64) -> Result<(u64, u32, Vec<VfsMount>), i64> {
         // (wave10 GV2, review 1: with their flags: nodev for device opens there)
         // (wave17 GB: and a stick's block device)
         let list = super::fuse::ns0_snapshot();
-        let mounts = list.iter().map(|m| VfsMount { kind: if super::fuse_svc::is_remote(m.root) { crate::ipc::protocol::LX_MNT_FUSE } else { VFS_KERNEL }, flags: m.flags as u32, parent: 0, mountpoint: m.mountpoint, root: m.root, dev: super::fuse::blk_dev(&m.fstype, &m.source) as u32 }).collect();
+        let mounts = list.iter().map(|m| VfsMount { kind: if super::fuse_svc::is_remote(m.root) { crate::ipc::protocol::LX_MNT_FUSE } else { VFS_KERNEL }, flags: m.flags as u32, parent: 0, mountpoint: m.mountpoint, root: m.root, dev: m.blk_dev() as u32 }).collect();
         return Ok((gen, 0, mounts));
     }
     let gen = GENS.lock().get(&ns).map(|g| g.0).ok_or(ESRCH)?;

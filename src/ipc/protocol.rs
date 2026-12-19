@@ -3675,8 +3675,11 @@ pub struct LxNs0Fuse {
     pub fstype_len: u32,
     /// See [`LxNs0Fuse::path_len`].
     pub source_len: u32,
-    /// (Padding.)
-    pub pad: u32,
+    /// w20-k (review 1, was padding): a `fuseblk` mount's block device as `stat` encodes it
+    /// (32 bits: major < 4096, minor < 2^20), from vfs-server's walk of the source (links
+    /// followed: `/dev/mapper/NAME`, `/dev/disk/by-*`); 0: none or not found. mountinfo
+    /// shows it (udisks2 finds the mount by it).
+    pub blk: u32,
     /// The mount point's path (the walk's: links resolved).
     pub path: [u8; LX_FH_PATH_MAX],
     /// `fuse` or `fuse.<name>`.

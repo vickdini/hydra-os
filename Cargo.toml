@@ -12,9 +12,16 @@ spin = "0.9"
 log = "0.4"
 linked_list_allocator = "0.10.6"
 patina_lzma_rs = { version = "0.3.2", default-features = false }
+# w20-k: dm-crypt (AES; SHA-256 for ESSIV); MIT OR Apache-2.0
+aes = { version = "0.8.4", features = ["zeroize"] }
+sha2 = { version = "0.10", default-features = false }
 
 [profile.dev]
 panic = "abort"
 
 [profile.release]
 panic = "abort"
+
+# w20-k: dm-crypt checks the aes crate's `aes_force_soft` cfg (.cargo/config.toml sets it for the kernel)
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(aes_force_soft)"] }

@@ -1,2 +1,7 @@
 [build]
 target = "x86_64-unknown-uefi"
+
+# w20-k: the kernel target has no SSE (soft-float): the aes crate (dm-crypt) must use its
+# constant-time software AES, not its AES-NI code (LLVM cannot build that for this target)
+[target.x86_64-unknown-uefi]
+rustflags = ["--cfg", "aes_force_soft"]
