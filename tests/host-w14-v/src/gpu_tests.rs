@@ -741,3 +741,100 @@ fn a_removed_framebuffer_keeps_its_memory_until_destroyed() {
     assert_eq!(d.freed_at_destroy.load(Ordering::SeqCst), freed, "freed before the destroy");
     assert_eq!(DMA_FREED.load(Ordering::SeqCst), freed + 1);
 }
+
+// w19-b: hydra-shot's call: the scanout as RGB (with a GPU the firmware framebuffer is not
+// what the screen shows)
+fn shot(k: &mut Kms, env: &GpuEnv, f: u32, out: &mut Vec<u8>, flags: u32) -> (i64, u32, u32) {
+    let mut b = [0u8; 32];
+    put64(&mut b, 0, if out.is_empty() { 0 } else { out.as_mut_ptr() as u64 });
+    put64(&mut b, 8, out.len() as u64);
+    put32(&mut b, 24, flags);
+    let mut r = call(k, env, f, NR_HYDRA_SCREEN_SHOT, &mut b);
+    // (the server makes the picture once the KMS lock is dropped)
+    if let Some(job) = k.shot_job.take() {
+        assert_eq!(r, 1);
+        if let Err(e) = job.finish(env) {
+            r = e;
+        }
+    }
+    (r, get32(&b, 16), get32(&b, 20))
+}
+
+#[test]
+fn the_screen_shot_is_the_scanout_with_the_cursor() {
+    let _g = LOCK.lock().unwrap();
+    let (mut k, v, env, _d) = new();
+    // nothing shown yet: the firmware framebuffer is the screen (9 is hydra-shot's file)
+    k.open(7);
+    k.open(9);
+    assert_eq!(shot(&mut k, &env, 9, &mut Vec::new(), 0).0, ENODATA);
+    let (h, pitch) = dumb(&mut k, &env, 7, W, H);
+    let fb = addfb2(&mut k, &env, 7, h, pitch, W, H, FMT_XRGB8888) as u32;
+    let p = k.files[&7].handles[&h].mem.ptr();
+    for y in 0..H as usize {
+        for x in 0..W as usize {
+            let o = y * pitch as usize + x * 4;
+            unsafe { core::ptr::copy_nonoverlapping([x as u8, y as u8, 0x80, 0].as_ptr(), p.add(o), 4) };
+        }
+    }
+    assert_eq!(setcrtc(&mut k, &env, 7, fb, W, H), 0);
+    while k.copy_band() {}
+    // the size first, then the picture (from another file: hydra-shot's)
+    assert_eq!(shot(&mut k, &env, 9, &mut Vec::new(), 0), (0, W, H));
+    let mut pic = vec![0u8; (W * H * 3) as usize];
+    assert_eq!(shot(&mut k, &env, 9, &mut pic, 0), (1, W, H));
+    for (y, x) in [(0usize, 0usize), (5, 17), (H as usize - 1, W as usize - 1)] {
+        assert_eq!(&pic[(y * W as usize + x) * 3..][..3], &[0x80, y as u8, x as u8], "pixel {},{}", x, y);
+    }
+    // a cursor: opaque white 2x2 at (3, 4), half-transparent black next to it
+    let (ch, _) = dumb(&mut k, &env, 7, 64, 64);
+    let cp = k.files[&7].handles[&ch].mem.ptr();
+    unsafe {
+        for (i, px) in [[255u8, 255, 255, 255], [255, 255, 255, 255], [0, 0, 0, 128]].iter().enumerate() {
+            core::ptr::copy_nonoverlapping(px.as_ptr(), cp.add(i * 4), 4);
+        }
+    }
+    assert_eq!(cursor2(&mut k, &env, 7, 3, ch, 3, 4, (0, 0)), 0);
+    assert_eq!(shot(&mut k, &env, 9, &mut pic, 0).0, 1);
+    assert_eq!(&pic[(4 * W as usize + 3) * 3..][..3], &[0x80, 4, 3], "no cursor without flag 1");
+    assert_eq!(shot(&mut k, &env, 9, &mut pic, 1).0, 1);
+    assert_eq!(&pic[(4 * W as usize + 3) * 3..][..3], &[255, 255, 255]);
+    assert_eq!(&pic[(4 * W as usize + 4) * 3..][..3], &[255, 255, 255]);
+    let under = [0x80u32, 4, 5];
+    let want: Vec<u8> = under.iter().map(|c| (c * 127 / 255) as u8).collect();
+    assert_eq!(&pic[(4 * W as usize + 5) * 3..][..3], &want[..]);
+    // the console in front: not this device's picture
+    v.state.store(SCREEN_HIDDEN, Ordering::SeqCst);
+    k.state_changed();
+    assert_eq!(shot(&mut k, &env, 9, &mut pic, 0).0, ENODATA);
+    v.state.store(SCREEN_SHOWN, Ordering::SeqCst);
+    k.state_changed();
+    assert_eq!(shot(&mut k, &env, 9, &mut pic, 0).0, 1);
+}
+
+#[test]
+fn x_tiled_pictures_are_read_in_tiles() {
+    // 160 x 10 pixels, pitch 1024 (2 tiles a row), 2 tile rows
+    let fb_w = 160u32;
+    let mut mem = vec![0u8; 4 * 4096];
+    for y in 0..16u64 {
+        for x in 0..256u64 {
+            let bx = x * 4;
+            let off = ((y / 8) * 2 + bx / 512) * 4096 + (y % 8) * 512 + bx % 512;
+            mem[off as usize..off as usize + 4].copy_from_slice(&[x as u8, y as u8, 7, 0]);
+        }
+    }
+    let src = ShotSrc { width: fb_w, height: 10, pitch: 1024, offset: 0, tiled: true };
+    let pic = unsafe { screen_rgb(mem.as_ptr(), mem.len() as u64, src, (2, 1), (8, 4), None) };
+    for y in 0..4usize {
+        for x in 0..8usize {
+            assert_eq!(&pic[(y * 8 + x) * 3..][..3], &[7, (y + 1) as u8, (x + 2) as u8]);
+        }
+    }
+    // (review 1) from the framebuffer's offset on: the same picture a page further
+    let mut moved = vec![0u8; 4096];
+    moved.extend_from_slice(&mem);
+    let src = ShotSrc { width: fb_w, height: 10, pitch: 1024, offset: 4096, tiled: true };
+    let pic2 = unsafe { screen_rgb(moved.as_ptr(), moved.len() as u64, src, (2, 1), (8, 4), None) };
+    assert_eq!(pic2, pic);
+}

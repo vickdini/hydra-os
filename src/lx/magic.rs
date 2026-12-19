@@ -462,7 +462,19 @@ fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<F
     let path = call_path(c, pi, kpath)?;
     let rest = below(&path, (redir.0 >> 32) as usize).ok_or(EINVAL)?;
     let own = own_ctx(c);
-    let (text, ctx, base, node) = match object(pid, obj)? {
+    let o = object(pid, obj)?;
+    // w19-b: a device's `uevent` file in /sys opened write-only again through the link
+    // (systemd 259's `udevadm trigger` walks to it with O_PATH, then opens
+    // /proc/self/fd/N): the kernel's event request, as an open by its path is
+    // (`devices::uevent_file`); the file service would open the file itself, and the
+    // "change" was written into its text, announcing nothing (udisks2-inhibit, GParted)
+    if let Obj::Node(_, _, false, shown, _) = &o {
+        if let Some(flags) = super::magic_rules::uevent_reopen_flags(c.nr, &c.args, c.ll_dom, rest, shown) {
+            let dev = crate::compat::linux::devices::uevent_file(shown)?;
+            return Ok(Follow::Answer(crate::compat::linux::vfs::install(FileDescriptor::Device(dev), flags).map_or_else(|e| e, |fd| fd as i64)));
+        }
+    }
+    let (text, ctx, base, node) = match o {
         // (review: a landlocked caller's re-open of a file is walked by its path, so Landlock's
         // rules see the file's place, as for any open; a directory is checked from itself)
         Obj::Node(_, _, false, shown, ctx) if c.ll_dom != 0 && shown.starts_with('/') => (magic_text(Some(&shown), false, rest), ctx, String::new(), None),

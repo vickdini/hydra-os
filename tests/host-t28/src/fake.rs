@@ -156,6 +156,10 @@ impl SchedulerGuard {
         }
         with_current_task_mut(f)
     }
+    /// w19-b: no other process runs here.
+    pub fn with_process<R>(&self, _tgid: u64, _f: impl FnOnce(&Task) -> R) -> Option<R> {
+        None
+    }
 }
 
 /// Kernel tasks started by the code under test: (name, entry). Never run on their own:

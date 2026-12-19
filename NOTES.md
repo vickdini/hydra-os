@@ -50,3 +50,22 @@ Small changes outside it (marked `w19-c`):
 - New host crate `tests/host-w19-c`.
 - Deploy/NUC: nothing outside the kernel (no packages, no scripts). The restart test file is
   `/run/hydra/restart-test` (root writes it with `sudo tee`).
+
+## w19-b (19-B, udev control socket, hydra-shot, host name)
+
+Files outside 19-B's own area that 19-B changed (small, marked `w19-b`):
+
+- `userland/drivers/display-server/src/kms.rs`: Hydra's own DRM call `NR_HYDRA_SCREEN_SHOT`
+  (0xF0, `CAP_SYS_ADMIN`): the scanout (linear or X-tiled, with the cursor) as RGB, written
+  in 512 KiB parts; allowed on the render node too. `main.rs`: DRM minor 250 opens a file
+  like a render node (never master) on every device, for hydra-shot. Host tests in
+  `tests/host-w14-v/src/gpu_tests.rs`.
+- `src/lx/magic.rs`: a `/sys/devices/**/uevent` node reopened write-only through
+  `/proc/self/fd/N` (systemd 259's `udevadm trigger`) opens the kernel's uevent request
+  device (`devices::uevent_file`) instead of the pool file; host-t30 stub `uevent_file`.
+- `Makefile`: `esp/bin/hydra-udev-control.elf` (from `userland/hydra-udev/`).
+- New suite test `tests/linux/udevctl_test.c` (esp/bin/udevctl.elf, root): for
+  `scratch/run_suite.py` add `udevctl` to EXTRA_TESTS and a line like devnull's run with
+  `echo hydra|sudo -S`.
+- Review 1: `src/compat/linux/vfs.rs` (Landlock check before the by-path uevent open),
+  `src/lx/magic_rules.rs` (`uevent_reopen_flags`, host tests in host-w13-kw).

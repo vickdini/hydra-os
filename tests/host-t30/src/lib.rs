@@ -944,6 +944,10 @@ pub mod compat {
             pub fn sound_records(_usec: u64) -> alloc::vec::Vec<crate::lx::uevent::DevRecord> {
                 alloc::vec::Vec::new()
             }
+            /// *stub* (w19-b: `lx::magic` opens a uevent file reached through /proc/self/fd)
+            pub fn uevent_file(_abs: &str) -> Result<alloc::sync::Arc<dyn super::chardev::CharDevice>, i64> {
+                Err(-13)
+            }
         }
         /// *stub* The kernel's uevent sockets.
         pub mod netlink {

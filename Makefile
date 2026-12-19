@@ -21,7 +21,9 @@ SOCKACT := esp/bin/hydra-socket-activate.elf
 ACCHECK := esp/bin/hydra-access-check.elf
 # wave13 GSA: the systemd user-manager stand-in (session bus)
 SYSUSER := esp/bin/hydra-systemd-user.elf
-userland: $(LOGIND) $(SOCKACT) $(ACCHECK) $(SYSUSER)
+# w19-b: udev's control socket (/run/udev/control: udevadm control, udevadm settle)
+UDEVCTL := esp/bin/hydra-udev-control.elf
+userland: $(LOGIND) $(SOCKACT) $(ACCHECK) $(SYSUSER) $(UDEVCTL)
 
 $(LOGIND): userland/hydra-logind/hydra-logind.c
 	mkdir -p esp/bin
@@ -43,10 +45,15 @@ $(ACCHECK): userland/hydra-access/hydra-access-check.c
 	gcc -O2 -Wall -o $@ $<
 	strip $@
 
+$(UDEVCTL): userland/hydra-udev/hydra-udev-control.c
+	mkdir -p esp/bin
+	gcc -O2 -Wall -o $@ $<
+	strip $@
+
 $(EFI_BIN):
 	@echo "EFI binary must be pre-built via Windows cargo"
 
-build: $(EFI_BIN) $(LOGIND) $(SOCKACT) $(ACCHECK) $(SYSUSER)
+build: $(EFI_BIN) $(LOGIND) $(SOCKACT) $(ACCHECK) $(SYSUSER) $(UDEVCTL)
 	mkdir -p $(DIST_DIR)
 	@if [ ! -f $(STORAGE_IMG) ]; then \
 		echo "Creating persistent 32MB ATA storage image..."; \
