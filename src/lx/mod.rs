@@ -1840,6 +1840,10 @@ fn reclaim(s: &mut svc::Lx) -> Option<usize> {
 /// object)` when the answer is [`LX_REDIRECTED`].
 #[allow(clippy::too_many_arguments)]
 fn call_and_wait(x: &'static Host, me: u64, my_idx: usize, mut c: LxCall, copies: copy::Src<'_>, nobkl: bool, kout: Option<&mut [u8]>, redir: &mut (u64, u64)) -> i64 {
+    // w19-a: a thread retired before it made the call (on its way out of the kernel: the
+    // releases it runs there) waits for the answer as ever; only one retired while it waited
+    // gives the call up (`wait_for`)
+    let give_up = !crate::task::current_retired();
     // wave16 GS: the caller's own process number (netlink's port, what getpid says)
     if c.vtgid == 0 {
         // (wave17 G17-A: the caller's view, then its own number)
@@ -1890,7 +1894,9 @@ fn call_and_wait(x: &'static Host, me: u64, my_idx: usize, mut c: LxCall, copies
             // running finds the call under the table's lock before it would block
             // (not if the answer came already: a worker running on another CPU may have
             // taken the call and answered it before this thread got here)
-            if !direct_to(w, hint, Some(&x.req_done[slot]), nobkl) {
+            // (w19-a: it waits for the answer meanwhile: `DIRECT_LXWAIT`)
+            let lx_wait = if give_up { crate::task::scheduler::DIRECT_LXWAIT } else { 0 };
+            if !direct_to(w, hint | lx_wait, Some(&x.req_done[slot]), nobkl) {
                 crate::task::SCHEDULER.lock().unblock_task(TaskId(w));
             }
         }
@@ -1899,7 +1905,7 @@ fn call_and_wait(x: &'static Host, me: u64, my_idx: usize, mut c: LxCall, copies
             x.queued.fetch_add(1, Ordering::Relaxed);
         }
     }
-    wait_for(x, slot, id, &c.args, (c.tid, c.tgid), nobkl, kout, redir)
+    wait_for(x, slot, id, &c.args, (c.tid, c.tgid), nobkl, give_up, kout, redir)
 }
 
 /// Waits for the answer to request `id` (in `slot` of host `x`), copies its output to the
@@ -1908,7 +1914,7 @@ fn call_and_wait(x: &'static Host, me: u64, my_idx: usize, mut c: LxCall, copies
 /// No wake-up is lost: the answer is marked under the table's lock and the caller woken
 /// after it, and the caller blocks only under the same lock after seeing no answer.
 #[allow(clippy::too_many_arguments)]
-fn wait_for(x: &'static Host, slot: usize, id: u64, args: &[u64; 6], who: (u64, u64), nobkl: bool, kout: Option<&mut [u8]>, redir: &mut (u64, u64)) -> i64 {
+fn wait_for(x: &'static Host, slot: usize, id: u64, args: &[u64; 6], who: (u64, u64), nobkl: bool, give_up: bool, kout: Option<&mut [u8]>, redir: &mut (u64, u64)) -> i64 {
     let mut kout = kout;
     loop {
         let done = x.lx(|s| {
@@ -1956,6 +1962,51 @@ fn wait_for(x: &'static Host, slot: usize, id: u64, args: &[u64; 6], who: (u64, 
             };
             free_if(x, id, RState::Done);
             return r;
+        }
+        // w19-a: retired (its process was killed, or another thread's exit_group) and woken
+        // for it (`Scheduler::retire_task`): the call is given up at once and the caller
+        // leaves the kernel, dropping what the call holds (the server object of the socket it
+        // waited on: its last close is what tells the peer). A call not taken yet or pending
+        // goes (a pending one's service is told, as for a signal; its later answer finds no
+        // request); one being served is marked and freed with its answer (`reclaim`).
+        if give_up && crate::task::current_retired() {
+            if !crate::arch::smp::bkl_held() {
+                crate::arch::smp::bkl_enter();
+            }
+            let pending = x.lx(|s| {
+                let r = &mut s.reqs[slot];
+                if r.id != id {
+                    return false;
+                }
+                match r.state {
+                    RState::Queued => {
+                        *r = Req::FREE;
+                        false
+                    }
+                    RState::Pending => {
+                        let told = r.interrupted;
+                        *r = Req::FREE;
+                        !told
+                    }
+                    RState::Delivered => {
+                        r.interrupted = true;
+                        if let Some(w) = s.workers.iter().find(|w| w.req == slot) {
+                            // SAFETY: the worker's own page (see `deliver`)
+                            unsafe {
+                                let p = w.call_mut();
+                                let f = core::ptr::read_volatile(&(*p).flags);
+                                core::ptr::write_volatile(&mut (*p).flags, f | LX_CALL_INTERRUPTED);
+                            }
+                        }
+                        false
+                    }
+                    _ => false,
+                }
+            });
+            if pending {
+                note_to(x.id, LX_NOTE_INTERRUPT, id, 0, 0);
+            }
+            return EINTR;
         }
         // A signal: a call not taken yet is withdrawn; one being served is marked (the
         // server may answer -EINTR; a pending one learns it through a notification). The
@@ -2015,7 +2066,19 @@ fn wait_for(x: &'static Host, slot: usize, id: u64, args: &[u64; 6], who: (u64, 
                 sched.current_task_mut(|t| t.state = crate::task::TaskState::Running);
                 return false;
             }
-            true
+            // w19-a: retired from now on, it is woken to give the call up (see above); retired
+            // already (by another CPU since the look above), it gives it up now
+            if !give_up {
+                return true;
+            }
+            let retired = sched.current_task_mut(|t| {
+                t.lx_wait = !t.retired;
+                if t.retired {
+                    t.state = crate::task::TaskState::Running;
+                }
+                t.retired
+            });
+            retired != Some(true)
         });
         if blocked {
             lx_yield(nobkl);

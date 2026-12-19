@@ -61,6 +61,10 @@ pub struct Task {
     pub wake_pending: bool,
     /// Blocked on the lock-free path (`BLOCK_NOBKL` was set when it gave the CPU up).
     pub nobkl_wait: bool,
+    /// w19-a: waiting for a forwarded call's answer (`lx::wait_for`).
+    pub lx_wait: bool,
+    /// w19-a: retired (the real TCB's flag; tests use `task::RETIRED_TID` for the running one).
+    pub retired: bool,
     pub tgid: u64,
     pub uid: u32,
     pub euid: u32,
@@ -86,6 +90,8 @@ impl Task {
             event_wait: false,
             wake_pending: false,
             nobkl_wait: false,
+            lx_wait: false,
+            retired: false,
             tgid,
             uid: 1000,
             euid: 1000,
@@ -421,6 +427,7 @@ fn switch_to(mut w: MutexGuard<'static, World>, next: usize) {
     let from = w.tasks.get(w.cur).map_or(0, |t| t.id.0);
     w.cur = next;
     w.tasks[next].state = TaskState::Running;
+    w.tasks[next].lx_wait = false; // (the real switch's, w19-a)
     let to = w.tasks[next].id.0;
     if from != to {
         w.log.push(Ev::Switch(from, to));
@@ -494,7 +501,7 @@ fn deadlock(mut w: MutexGuard<'static, World>) -> ! {
 /// The direct-switch vector (`int 0x82`): mirrors `Scheduler::direct_call`'s conditions.
 /// Returns 0 once the caller runs again after the switch, 1 at once if it was refused.
 pub fn direct_vector() -> u64 {
-    use crate::task::scheduler::{BLOCK_NOBKL, DIRECT_EVENT, DIRECT_GUARD, DIRECT_HINT, DIRECT_TO};
+    use crate::task::scheduler::{BLOCK_NOBKL, DIRECT_EVENT, DIRECT_GUARD, DIRECT_HINT, DIRECT_LXWAIT, DIRECT_TO};
     let to = DIRECT_TO.swap(0, Ordering::Relaxed);
     let hint = DIRECT_HINT.load(Ordering::Relaxed) as usize;
     let guard = DIRECT_GUARD.load(Ordering::Relaxed) as *const std::sync::atomic::AtomicBool;
@@ -510,6 +517,9 @@ pub fn direct_vector() -> u64 {
         return fail(&mut w, "hand-off");
     }
     let event = hint & DIRECT_EVENT != 0;
+    let lx_wait = hint & DIRECT_LXWAIT != 0;
+    let hint = hint & !(DIRECT_EVENT | DIRECT_LXWAIT);
+    let _ = hint;
     let Some(next) = to.checked_sub(1).and_then(|t| w.idx(t)) else { return fail(&mut w, "no such task") };
     let t = &w.tasks[next];
     let parked = t.state == TaskState::Blocked || (event && t.event_wait && matches!(t.state, TaskState::Sleeping { .. }));
@@ -532,6 +542,7 @@ pub fn direct_vector() -> u64 {
     }
     if !keep {
         w.tasks[c].state = TaskState::Blocked;
+        w.tasks[c].lx_wait = lx_wait;
     }
     w.tasks[c].nobkl_wait = BLOCK_NOBKL.load(Ordering::Relaxed) == 1;
     let to = w.tasks[next].id.0;

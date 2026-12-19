@@ -1514,6 +1514,8 @@ pub mod task {
         pub static DIRECT_HINT: AtomicU64 = AtomicU64::new(0);
         pub static DIRECT_GUARD: AtomicU64 = AtomicU64::new(0);
         pub const DIRECT_EVENT: usize = 1 << 62;
+        /// w19-a: the caller of a forwarded call blocks waiting for its answer.
+        pub const DIRECT_LXWAIT: usize = 1 << 61;
         pub fn handoff_active() -> bool {
             HANDOFF_ACTIVE.load(Ordering::Acquire)
         }
