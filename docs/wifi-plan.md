@@ -402,3 +402,56 @@ this.
   apart); after an unplug, or when events were lost, the devices are looked at again.
 
 The proof step's `gw.rs` (section 7) is gone from usb-driver; its pure part `ecm.rs` and its tests stay in `tests/host-w15-w`.
+
+## 10. Step W1: the RTL8821CU driver, bring-up and passive scan (wave 20, group 20-W)
+
+**What exists.** `userland/drivers/wifi-rtw88` is a ring-3 service (endpoint `ENDPOINT_WIFI`
+0x39) for the TP-Link Archer T2UB Nano (RTL8821CU, `0bda:c820`) and the 14 other RTL8821CU IDs
+that Linux knows (`RTW8821CU_IDS` in `src/ipc/protocol.rs`). The code is ported from Linux's
+rtw88 under its **BSD-3-Clause** option (notice and file table in
+`userland/drivers/wifi-rtw88/THIRD-PARTY.md`); no GPL-2 code. The register tables are generated
+by `tools/wifi/rtw88_gen.py` from `rtw8821c_table.c`.
+
+- **Start.** usb-driver signals the supervisor (`USBDEV_SIGNAL_WIFI`) when a device with one of
+  these IDs is added; the supervisor then starts `wifi_driver`. The boot word `wifi` or the
+  fw_cfg file `opt/hydra/wifi` start it without a device (for tests); `nowifi` never starts it.
+- **Bring-up.** Finds the vendor interface (bulk IN + 2–4 bulk OUT) in the configuration and
+  claims it. Then it runs the rtw88 probe: MAC power on, firmware download, efuse (MAC address,
+  RFE option, crystal cap), hardware feature report, power off. Then the start: power on,
+  firmware again, MAC init, BB/RF/AGC tables, H2C general/phydm info, coex Wi-Fi-only set-up,
+  security engine, RCR, station port, and the RX bulk-IN queue (32 KiB, 8 deep).
+- **Firmware.** Not built in. `SYS_FIRMWARE` (75; only the Wi-Fi service may call it) reads
+  `/usr/lib/firmware/rtw88/rtw8821c_fw.bin` or `.bin.zst` from the pool's Ubuntu root. The driver
+  unpacks zstd (ruzstd, MIT) and accepts only a SHA-256 on its built-in list (`fw::KNOWN`):
+  `2ef409bc…32f3f0`, rtw8821c_fw.bin v24.11.0 from linux-firmware 20260319 (Ubuntu
+  `linux-firmware-realtek` 20260319.git217ca6e4-0ubuntu1). **The pool must have
+  `linux-firmware-realtek` installed** (it did not when W1 was written).
+- **No transmission.** TX is paused (`REG_TXPAUSE` = 0xff) after the start, after every channel
+  change and at the end of a scan; only world-domain channels are accepted (1–14, 36–64,
+  100–144, 149–165, all passive). W1 sends no frame at all (passive scan only).
+- **Scan.** 120 ms per channel over the 39 world channels; beacons and probe responses are parsed
+  (SSID, BSSID, channel from DS/HT, signal from the PHY status, security from RSN/WPA IEs:
+  open, OWE, WEP, WPA, WPA2(-PSK/-EAP), WPA3(-SAE/-EAP)) into a table of up to 256 networks.
+- **Shell.** `wifi` / `wifi status` (state, chip, MAC, firmware, counters) and `wifi scan`
+  (prints the table; Ctrl+C stops waiting). Admin protocol: `ADMIN_NET` op `NET_WIFI`.
+- **Supervision.** Pings are answered during the bring-up too; a failed set-up is retried after
+  an unplug/replug, a device that refuses (unknown RFE option, firmware not starting) is reported
+  in `wifi status`.
+
+**Tests.** `tests/host-w20-w` (37 tests): SHA-256 vectors, firmware header and unpack (also the
+real file when `scratch/fwdl` has it), efuse parsing, table conditions, power sequences, the
+register write order of probe/start compared with the Linux sequence through a register
+model, the firmware download packets and DDMA, H2C packets, RX descriptors and PHY status,
+beacon/RSN parsing, world channels, the scan table, the USB interface search, the invariant that
+TX is never unpaused, and fuzzing (beacons, RX buffers, efuse, firmware, USB descriptors).
+QEMU: the driver starts with `opt/hydra/wifi`, reports "no adapter", the suites are unchanged.
+
+**What remains of W1.** Validation on the real adapter (NUC); TX power tables and
+calibration (IQK/LCK) are not run (not needed to receive, needed for W2); coex TDMA/BT-info
+H2C are left out (Bluetooth is off); control writes are one USB transfer each (slow but
+correct, about 1–2 s for the tables); active scan (probe requests) is written but not used.
+
+**For W2+ without the NUC.** usbipd-win can pass a second RTL8821CU adapter from Windows into
+WSL (`usbipd bind`/`attach --wsl`), and QEMU's `-device usb-host,vendorid=0x0bda,productid=0xc820`
+then gives it to a Hydra VM. This needs a WSL kernel with `usbip`/`vhci-hcd` (the stock WSL
+kernel has it) and makes driver iteration possible on this PC.

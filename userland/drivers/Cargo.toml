@@ -25,6 +25,8 @@ members = ["hydra-rt", "ata-driver", "ahci-driver", "e1000-driver", "net-server"
     "nvme-driver",
     # wave16 GN: the USB network class driver
     "usbnet-driver",
+    # w20-w: the RTL8821CU Wi-Fi driver
+    "wifi-rtw88",
     ]
 
 [workspace.dependencies]

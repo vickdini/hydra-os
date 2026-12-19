@@ -306,6 +306,55 @@ fn usbnet_args() -> Option<Vec<String>> {
 }
 // wave16 GN end
 
+// w20-w begin: the Wi-Fi driver (step W1 of docs/wifi-plan.md)
+/// The RTL8821CU Wi-Fi driver (`userland/drivers/wifi-rtw88`).
+static WIFI_DRIVER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/drivers/x86_64-unknown-none/release/wifi-rtw88"));
+
+/// usb-driver reported an RTL8821CU ([`on_usbdev_signal`]): the driver may start.
+static WIFI_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// ... and has not been started for it yet ([`supervisor_tick`] starts it).
+static WIFI_START: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// wifi-rtw88: started only once an RTL8821CU was plugged in (or with the boot word `wifi`,
+/// or QEMU's `opt/hydra/wifi` for the tests), never with `nowifi`. A boot without the adapter
+/// never runs it.
+fn wifi_args() -> Option<Vec<String>> {
+    if crate::arch::bootopts::say(&[b"nowifi"]) || !service::is_online(crate::ipc::protocol::ENDPOINT_INPUT_DEV) {
+        return None;
+    }
+    let seen = WIFI_SEEN.load(core::sync::atomic::Ordering::Acquire);
+    let mut cfg = [0u8; 8];
+    let asked = crate::arch::bootopts::say(&[b"wifi"]) || crate::arch::fwcfg::read_file_into("opt/hydra/wifi", &mut cfg).is_some();
+    (seen || asked).then(Vec::new)
+}
+
+/// usb-driver's doorbell on the USB device protocol's endpoint ([`USBDEV_SIGNAL_WIFI`]: an
+/// RTL8821CU was set up). Runs in the signalling call: only flags here.
+///
+/// [`USBDEV_SIGNAL_WIFI`]: crate::ipc::protocol::USBDEV_SIGNAL_WIFI
+pub fn on_usbdev_signal(bits: u64) {
+    // (u64::MAX: usb-driver went away)
+    if bits != u64::MAX && bits & crate::ipc::protocol::USBDEV_SIGNAL_WIFI != 0 {
+        WIFI_SEEN.store(true, core::sync::atomic::Ordering::Release);
+        WIFI_START.store(true, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Starts the Wi-Fi driver if an adapter was reported since the last look (the watchdog).
+fn start_wifi_if_wanted() {
+    if !WIFI_START.swap(false, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let started = SUPERVISOR.lock().start_service("wifi_driver");
+    match started {
+        Ok(id) => {
+            await_registration(crate::ipc::protocol::ENDPOINT_WIFI, id);
+        }
+        Err(e) => crate::kprintln!("[supervisor] Wi-Fi driver not started: {}", e),
+    }
+}
+// w20-w end
+
 // wave15 GE begin: the NVMe driver
 /// The NVMe driver program (wave15 GE, `userland/drivers/nvme-driver`).
 static NVME_DRIVER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/drivers/x86_64-unknown-none/release/nvme-driver"));
@@ -1021,6 +1070,11 @@ pub fn supervisor_init() {
         service::allow_client(crate::ipc::protocol::ENDPOINT_USB_NET, ENDPOINT_NET_SERVER);
         service::set_signal_hook(crate::ipc::protocol::ENDPOINT_USB_NET, crate::net::client::on_usbnet_signal);
         // wave16 GN end
+        // w20-w: the Wi-Fi driver, a client of the USB device protocol, started when
+        // usb-driver reports an adapter (its doorbell)
+        sup.services.push(ServiceDescriptor::new("wifi_driver", crate::ipc::protocol::ENDPOINT_WIFI, WIFI_DRIVER_ELF, wifi_args, no_grants));
+        service::allow_client(crate::ipc::protocol::ENDPOINT_USB_DEV, crate::ipc::protocol::ENDPOINT_WIFI);
+        service::set_signal_hook(crate::ipc::protocol::ENDPOINT_USB_DEV, on_usbdev_signal);
         // The network protocols, after the card's driver: net-server uses the driver
         // directly (its window, its interrupt as a notification) and the kernel's socket
         // layer is net-server's client (woken through the doorbell hook)
@@ -1355,6 +1409,7 @@ pub fn supervisor_tick() {
         .collect();
     // A Linux server worker that died alone ends the whole server (restarted below)
     crate::lx::watch();
+    start_wifi_if_wanted(); // w20-w
     for (idx, endpoint, task, state) in services {
         if state != ServiceState::Running {
             continue;

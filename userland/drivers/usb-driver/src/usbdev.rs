@@ -192,6 +192,10 @@ impl Xhci {
         self.devices[di].handle = h;
         let (v, p) = (self.devices[di].vendor, self.devices[di].product);
         self.usbdev_event(USBDEV_EV_ADD, h, v, p);
+        // w20-w: an RTL8821CU Wi-Fi adapter: the kernel starts the Wi-Fi driver
+        if RTW8821CU_IDS.contains(&(v, p)) {
+            hydra_rt::sys::svc_signal(ENDPOINT_USB_DEV, USBDEV_SIGNAL_WIFI);
+        }
     }
 
     /// Device `di` goes away (its claims with it: [`Xhci::usbdev_detached`]).

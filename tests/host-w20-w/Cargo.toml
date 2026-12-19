@@ -1,0 +1,16 @@
+[package]
+name = "hydra_hosttests_w20_w"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 20-W's host unit tests: the RTL8821CU Wi-Fi driver's pure modules (rx descriptors, 802.11 parsers, efuse, firmware header and hash, TX/H2C descriptors, PHY table selection) and its bring-up against a register-level model of the chip"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+ruzstd = { version = "0.7.3", default-features = false }
