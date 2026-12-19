@@ -192,6 +192,10 @@ impl Xhci {
         self.devices[di].handle = h;
         let (v, p) = (self.devices[di].vendor, self.devices[di].product);
         self.usbdev_event(USBDEV_EV_ADD, h, v, p);
+        // w20-w: an RTL8821CU Wi-Fi adapter: the kernel starts the Wi-Fi driver
+        if RTW8821CU_IDS.contains(&(v, p)) {
+            hydra_rt::sys::svc_signal(ENDPOINT_USB_DEV, USBDEV_SIGNAL_WIFI);
+        }
     }
 
     /// Device `di` goes away (its claims with it: [`Xhci::usbdev_detached`]).
@@ -307,7 +311,7 @@ impl Xhci {
             MSG_USBDEV_DESCRIPTOR => result(self.usbdev_descriptor(w, a[0] as u32, a[1] as u16, a[2])),
             MSG_USBDEV_CLAIM => result(self.usbdev_claim(a[0] as u32, a[1] as u8, a[2] as u8, (a[2] >> 8) as u8, caller)),
             MSG_USBDEV_RELEASE => result(self.usbdev_release(a[0] as u32, a[1] as u8, caller)),
-            MSG_USBDEV_CONTROL => result(self.usbdev_control(w, a[0] as u32, Setup::of(a[1]), a[2], caller)),
+            MSG_USBDEV_CONTROL => result(self.usbdev_control(w, a[0] as u32, Setup::of(a[1]), a[2], a[3], caller)),
             MSG_USBDEV_BULK_OUT => result(self.usbdev_bulk_out(w, a[0] as u32, a[1] as u8, a[2] as usize, caller)),
             MSG_USBDEV_IN_START => result(self.usbdev_in_start(a[0] as u32, a[1] as u8, a[2] as u32 as usize, (a[2] >> 32) as usize, caller)),
             MSG_USBDEV_POLL => self.usbdev_poll(w, a[0], a[1], caller),
@@ -551,7 +555,7 @@ impl Xhci {
         (ifaces, eps)
     }
 
-    fn usbdev_control(&mut self, w: &mut [u8], h: u32, s: Setup, off: u64, owner: u32) -> i64 {
+    fn usbdev_control(&mut self, w: &mut [u8], h: u32, s: Setup, off: u64, arg3: u64, owner: u32) -> i64 {
         let Some(di) = self.dev_of_handle(h) else { return ENODEV };
         let (ifaces, eps) = self.owned(di, owner);
         if ifaces.is_empty() || !udesc::control_allowed(&s, &ifaces, &eps) {
@@ -563,7 +567,9 @@ impl Xhci {
         if !input && len > 0 {
             self.devices[di].mem.bytes_mut(DEV_CTL_BUF, len).copy_from_slice(&w[off..off + len]);
         }
-        match self.control_ms(di, s.req_type, s.req, s.value, s.index, s.len, 2000) {
+        // w20-w: the caller's timeout (low 32 bits; 0: the most, 2 s)
+        let ms = hydra_rt::protocol::usbdev_control_timeout_ms(arg3);
+        match self.control_ms(di, s.req_type, s.req, s.value, s.index, s.len, ms) {
             Ok(n) => {
                 if input {
                     let n = n.min(len);

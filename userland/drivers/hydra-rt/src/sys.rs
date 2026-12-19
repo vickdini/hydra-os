@@ -309,6 +309,18 @@ pub fn msr_read(msr: u32, cpu: u32) -> Result<u64, i64> {
     check(unsafe { syscall3(crate::protocol::SYS_MSR_READ, msr as u64, cpu as u64, 0) }).map(|v| v as u64)
 }
 
+/// w20-w: firmware file `name` (below `lib/firmware`, or its `.zst` copy) from the pool's
+/// Ubuntu root into `buf` (`SYS_FIRMWARE`, the Wi-Fi driver only) -> the file's size
+/// (larger than `buf`: only `buf.len()` bytes were written).
+pub fn firmware(name: &str, buf: &mut [u8]) -> Result<usize, i64> {
+    let mut z = [0u8; 80];
+    if name.len() >= z.len() {
+        return Err(-36);
+    }
+    z[..name.len()].copy_from_slice(name.as_bytes());
+    check(unsafe { syscall3(crate::protocol::SYS_FIRMWARE, z.as_ptr() as u64, buf.as_mut_ptr() as u64, buf.len() as u64) }).map(|v| v as usize)
+}
+
 /// A service's registry operation (`SYS_LX_SVC`, wave 6: [`crate::protocol::LX_SVC_SUBSCRIBE`],
 /// `LX_SVC_CLAIM_MAJOR`, `LX_SVC_WHOAMI`, ...); returns its non-negative result.
 ///

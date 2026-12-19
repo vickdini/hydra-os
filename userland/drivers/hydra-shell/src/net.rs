@@ -45,3 +45,61 @@ pub fn wget(sh: &mut Shell, args: &[&str]) {
     let refs: Vec<&str> = a.iter().map(|s| s.as_str()).collect();
     request(NET_WGET, &refs)
 }
+
+// w20-w begin
+/// `wifi [status|scan]`: the Wi-Fi adapter (RTL8821CU, receive only in W1).
+pub fn wifi(sh: &mut Shell, args: &[&str]) {
+    let op = match args.first().copied() {
+        None | Some("status") => WIFI_OP_STATUS,
+        Some("scan") => WIFI_OP_SCAN,
+        _ => return crate::usage("wifi [status|scan]"),
+    };
+    if op == WIFI_OP_STATUS {
+        match admin(ADMIN_NET, [NET_WIFI, WIFI_OP_STATUS, 0, 0], &[]) {
+            Ok(out) => print_text(out.get(1..).unwrap_or(&[])),
+            Err(e) => {
+                report(&e, "wifi");
+                sh.status = 1;
+            }
+        }
+        return;
+    }
+    let ms = match admin(ADMIN_NET, [NET_WIFI, WIFI_OP_SCAN, 0, 0], &[]) {
+        Ok(out) if out.len() >= 9 => u64::from_le_bytes([out[1], out[2], out[3], out[4], out[5], out[6], out[7], out[8]]),
+        Ok(_) => 0,
+        Err(e) => {
+            report(&e, "wifi");
+            sh.status = 1;
+            return;
+        }
+    };
+    hydra_rt::println!("Scanning (listening on each channel, about {} s; Ctrl+C stops waiting)...", (ms + 999) / 1000);
+    // Waits for keys meanwhile, so that Ctrl+C stops the wait (the scan goes on)
+    for _ in 0..(ms / 100 + 100) {
+        let k = read_key(250, u64::MAX);
+        if k.kind == KEY_CHAR && (k.code == 3 || k.code == 28) {
+            hydra_rt::println!("^C");
+            sh.status = 130;
+            return;
+        }
+        match admin(ADMIN_NET, [NET_WIFI, WIFI_OP_RESULTS, 0, 0], &[]) {
+            Ok(out) if out.first() == Some(&0) => {
+                print_text(&out[1..]);
+                return;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                report(&e, "wifi");
+                sh.status = 1;
+                return;
+            }
+        }
+    }
+    hydra_rt::println!("wifi: the scan did not finish");
+    sh.status = 1;
+}
+
+fn print_text(t: &[u8]) {
+    hydra_rt::print!("{}", alloc::string::String::from_utf8_lossy(t));
+}
+// w20-w end

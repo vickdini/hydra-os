@@ -31,6 +31,7 @@ const DRIVERS: &[&str] = &[
     "mach-server", // wave15 GO
     "nvme-driver", // wave15 GE
     "usbnet-driver", // wave16 GN
+    "wifi-rtw88", // w20-w
 ];
 
 fn stand_in() -> Vec<u8> {

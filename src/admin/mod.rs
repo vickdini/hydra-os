@@ -304,6 +304,8 @@ fn run(call: &AdminCall, input: &[u8]) -> Result<Vec<u8>, Failure> {
         ADMIN_DISK_INFO => push(&mut out, &storage::disk_info()),
         ADMIN_USBDISK => storage::usbdisk(a)?,
         // Network (until net-server)
+        // w20-w: Wi-Fi (an answer, not a report)
+        ADMIN_NET if a[0] == NET_WIFI => out = net::wifi(a[1])?,
         ADMIN_NET => {
             let words: Vec<&str> = if input.is_empty() { Vec::new() } else { linux::words(input) };
             net::run(a[0], &words)?

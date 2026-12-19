@@ -1240,6 +1240,11 @@ fn dispatch(frame: &mut SyscallFrame, fpu: *mut crate::arch::idt::FpuState) {
             drop(stats);
             crate::arch::thermal::sys_msr_read(arg0, arg1)
         }
+        // w20-w: firmware files for the Wi-Fi driver
+        crate::ipc::protocol::SYS_FIRMWARE => {
+            drop(stats);
+            crate::ipc::firmware::sys_firmware(arg0, arg1, _arg2)
+        }
         // wave6 G19 begin
         SYS_LX_SVC => {
             drop(stats);

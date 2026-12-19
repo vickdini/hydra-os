@@ -112,6 +112,12 @@ pub mod ipc {
     }
     pub use crate::stubs::ipc::{endpoint, service};
     pub use message::Message;
+    /// *stub* w20-w: firmware files for the Wi-Fi driver (`SYS_FIRMWARE`).
+    pub mod firmware {
+        pub fn sys_firmware(_name: u64, _buf: u64, _cap: u64) -> i64 {
+            -38
+        }
+    }
     /// *stub* wave8 GD: the display service's screen (`SYS_SCREEN`).
     pub mod screen {
         pub fn sys_screen(_op: u64, _a: u64, _b: u64) -> i64 {

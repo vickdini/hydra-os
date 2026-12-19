@@ -507,7 +507,7 @@ pub fn usbdev_stamp(arg3: u64, caller: u32) -> u64 {
 // wave16 GN end
 
 /// The services, one per system endpoint.
-static SERVICES: [Service; 23] = [
+static SERVICES: [Service; 24] = [
     Service::new(ENDPOINT_ZFS_SERVER),
     Service::new(ENDPOINT_BLOCK_DEV),
     Service::new(ENDPOINT_NET_DEV),
@@ -547,6 +547,8 @@ static SERVICES: [Service; 23] = [
     Service::with_primary(crate::ipc::protocol::ENDPOINT_USB_DEV, crate::ipc::protocol::ENDPOINT_INPUT_DEV),
     Service::new(crate::ipc::protocol::ENDPOINT_USB_NET),
     // wave16 GN end
+    // w20-w: the Wi-Fi driver
+    Service::new(crate::ipc::protocol::ENDPOINT_WIFI),
 ];
 
 /// The service whose server takes `svc`'s requests (itself, or its primary).

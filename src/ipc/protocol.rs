@@ -669,7 +669,20 @@ pub const MSG_USBDEV_RELEASE: u32 = 0xB105;
 /// offset]` -> bytes moved (IN data written at the offset, OUT data read from it; at most
 /// 4096). Only on a device with a claimed interface; `SET_ADDRESS`, `SET_CONFIGURATION` and
 /// requests to another client's interface or endpoint are refused (`-EPERM`).
+/// w20-w: the low 32 bits of `args[3]` are the timeout in ms (0: 2000, the most; a register
+/// bus gives up fast); the kernel stamps the caller into the high half
+/// ([`USBDEV_CALLER_SHIFT`]). See [`usbdev_control_timeout_ms`].
 pub const MSG_USBDEV_CONTROL: u32 = 0xB106;
+/// w20-w: the timeout of a [`MSG_USBDEV_CONTROL`] from its stamped `args[3]`: the low 32
+/// bits (the caller's endpoint above them is ignored), 0 meaning 2000 ms, at most 2000 ms.
+pub const fn usbdev_control_timeout_ms(arg3: u64) -> u64 {
+    let ms = arg3 & 0xFFFF_FFFF;
+    if ms == 0 || ms > 2000 {
+        2000
+    } else {
+        ms
+    }
+}
 /// Bulk OUT transfers `[handle, endpoint address, count]`: the window holds `count` entries
 /// at 0, each `u32 length` then the bytes, the next entry at the next multiple of 4; at most
 /// [`USBDEV_OUT_MAX`] bytes each. -> transfers accepted (queued on the controller; fewer
@@ -715,6 +728,61 @@ pub const NETS_SIGNAL_IFACE: u64 = 2;
 /// net-server's interface index of the USB network card (`usb0`; `eth0` is 2).
 pub const NETS_USB0_INDEX: u32 = 3;
 // wave16 GN end
+// w20-w begin: the Wi-Fi driver (step W1 of docs/wifi-plan.md: RTL8821CU, receive only)
+/// Well-known endpoint of the Wi-Fi driver (`wifi-rtw88`, 0x39): the RTL8821CU USB adapters
+/// (rtw88's `rtw8821cu` device list, [`RTW8821CU_IDS`]). A client of the USB device protocol
+/// ([`ENDPOINT_USB_DEV`]); started by the supervisor when usb-driver reports such a device
+/// ([`USBDEV_SIGNAL_WIFI`]). Requests (`MSG_WIFI_*`) answer [`MSG_WIFI_REPLY`] with text in
+/// this endpoint's window.
+pub const ENDPOINT_WIFI: u32 = 0x39;
+/// The adapter's state as text `[]` -> `[0, bytes, state, 0]` (state: [`WIFI_STATE_NONE`]...).
+pub const MSG_WIFI_STATUS: u32 = 0xB201;
+/// Starts a scan of the world domain's channels (receive only) `[]` -> `[0, milliseconds
+/// it takes, 0, 0]`; `-ENODEV` without an adapter, `-EAGAIN` while it is being set up.
+pub const MSG_WIFI_SCAN: u32 = 0xB202;
+/// The last scan's networks as text `[]` -> `[0, bytes, 1 while a scan runs, 0]`.
+pub const MSG_WIFI_RESULTS: u32 = 0xB203;
+/// The Wi-Fi protocol's reply (`args[0]` 0 or a negative errno).
+pub const MSG_WIFI_REPLY: u32 = 0xB2FF;
+/// Wi-Fi driver state: no adapter.
+pub const WIFI_STATE_NONE: u64 = 0;
+/// Wi-Fi driver state: the adapter is being set up.
+pub const WIFI_STATE_SETUP: u64 = 1;
+/// Wi-Fi driver state: the adapter is ready (it scans).
+pub const WIFI_STATE_READY: u64 = 2;
+/// Wi-Fi driver state: the adapter's set-up failed.
+pub const WIFI_STATE_FAILED: u64 = 3;
+/// usb-driver's doorbell bit on [`ENDPOINT_USB_DEV`] (`SYS_SVC_SIGNAL`): a device of
+/// [`RTW8821CU_IDS`] was set up (the kernel hook starts the Wi-Fi driver).
+pub const USBDEV_SIGNAL_WIFI: u64 = 1;
+/// The RTL8821CU's USB IDs (vendor, product), as Linux rtw88's `rtw_8821cu_id_table`
+/// (each with a vendor-specific ff/ff/ff interface). 0bda:c820 is TP-Link's Archer T2UB Nano.
+pub const RTW8821CU_IDS: &[(u16, u16)] = &[
+    (0x0bda, 0x2006),
+    (0x0bda, 0x8731),
+    (0x0bda, 0x8811),
+    (0x0bda, 0xb820),
+    (0x0bda, 0xb82b),
+    (0x0bda, 0xc80c),
+    (0x0bda, 0xc811),
+    (0x0bda, 0xc820),
+    (0x0bda, 0xc821),
+    (0x0bda, 0xc82a),
+    (0x0bda, 0xc82b),
+    (0x2001, 0x331d),
+    (0x7392, 0xc811),
+    (0x7392, 0xd811),
+    (0x2c4e, 0x0105),
+];
+/// Native system call `SYS_FIRMWARE(name, buf, cap)` (the Wi-Fi driver only): reads
+/// firmware file `name` (a NUL-terminated path below `lib/firmware`, e.g.
+/// `rtw88/rtw8821c_fw.bin`; letters, digits, `_-.` and one `/`) from the pool's Ubuntu root,
+/// or the same name with `.zst` (Ubuntu's compressed copies), into `buf` -> its size (bytes
+/// written: at most `cap`; a larger size means the buffer was too small). `-ENOENT` when
+/// neither exists, `-EAGAIN` before the file server runs, `-EPERM` for any other caller.
+/// The driver checks the file (a SHA-256 allow list).
+pub const SYS_FIRMWARE: u64 = 75;
+// w20-w end
 
 /// Well-known endpoint of the sound driver (Intel High Definition Audio) (0x26 = 38).
 pub const ENDPOINT_SOUND_DEV: u32 = 0x26;

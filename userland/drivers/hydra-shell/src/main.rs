@@ -312,6 +312,7 @@ pub static COMMANDS: &[Command] = &[
     // Network
     cmd("ifconfig", &["ip", "netstat"], "ifconfig", "The network interface", net::ifconfig),
     cmd("dhcp", &["dhclient", "renew"], "dhcp", "Ask DHCP for an address", net::dhcp),
+    cmd("wifi", &["iw", "iwlist"], "wifi [status|scan]", "The Wi-Fi adapter: its state, or the networks in range", net::wifi), // w20-w
     cmd("dns", &["nslookup", "host", "resolve"], "dns <domain_or_url>", "Resolve a name", net::dns),
     cmd("ping", &[], "ping <ip_or_url>", "Ping a host", net::ping),
     cmd("wget", &["fetch", "curl"], "wget <server_ip_or_url> <port> <remote_path> <dest_zfs_path>", "Download a file over HTTP into the pool", net::wget),

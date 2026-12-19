@@ -288,6 +288,17 @@ pub const NET_DNS: u64 = 2;
 pub const NET_PING: u64 = 3;
 /// HTTP download (input: `server\0port\0path\0destination`).
 pub const NET_WGET: u64 = 4;
+// w20-w begin
+/// Wi-Fi (`args[1]` a `WIFI_OP_*`): the answer is one state byte (`WIFI_OP_RESULTS`: 1
+/// while the scan still runs) then text (`WIFI_OP_SCAN`: the scan's milliseconds as u64).
+pub const NET_WIFI: u64 = 5;
+/// The adapter's state.
+pub const WIFI_OP_STATUS: u64 = 0;
+/// Start a scan.
+pub const WIFI_OP_SCAN: u64 = 1;
+/// The last scan's networks.
+pub const WIFI_OP_RESULTS: u64 = 2;
+// w20-w end
 
 // ADMIN_LINUX_PROF codes
 /// Reset and start.

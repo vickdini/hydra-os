@@ -32,6 +32,7 @@ pub mod devices;
 pub mod dm;
 /// wave15 GD: DMI, PCI and USB information in sysfs, `/dev/bus/usb` (diagnostics stick D1).
 pub mod hwinfo;
+pub mod argnorm; // w19-a: 32-bit system call arguments
 pub mod fsprobe; // wave16 GM
 #[cfg(target_os = "uefi")]
 pub mod drm;
@@ -359,11 +360,23 @@ pub fn dispatch_linux_syscall(frame: &mut SyscallFrame) -> i64 {
         return -38;
     }
     // wave15 GO end
+    // w19-a: the 32-bit arguments as Linux reads them (`argnorm`), for the call only: the
+    // program gets its registers back as it left them
+    let mut cut = frame_args(frame);
+    let orig = argnorm::normalize(num, &mut cut);
+    if orig.is_some() {
+        set_frame_args(frame, &cut);
+    }
     // Calls moved to the ring-3 Linux server (wave 3: the forwarding table, `crate::lx`)
     let r = match crate::lx::forward(frame) {
         Some(r) => r,
         None => dispatch_checked(frame),
     };
+    if let Some(o) = orig {
+        let mut now = frame_args(frame);
+        argnorm::restore(num, &mut now, &o);
+        set_frame_args(frame, &now);
+    }
     ioacct::syscall_done(num, r); // wave13 G13C: /proc/<pid>/io
     prof::syscall(num, t0);
     if t0 != 0 {
@@ -374,6 +387,25 @@ pub fn dispatch_linux_syscall(frame: &mut SyscallFrame) -> i64 {
     }
     r
 }
+
+// w19-a begin
+/// The six argument registers of a system call (`rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`).
+#[inline]
+pub(crate) fn frame_args(f: &SyscallFrame) -> [u64; 6] {
+    [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9]
+}
+
+/// Sets the six argument registers of a system call (see [`frame_args`]).
+#[inline]
+pub(crate) fn set_frame_args(f: &mut SyscallFrame, a: &[u64; 6]) {
+    f.rdi = a[0];
+    f.rsi = a[1];
+    f.rdx = a[2];
+    f.r10 = a[3];
+    f.r8 = a[4];
+    f.r9 = a[5];
+}
+// w19-a end
 
 /// Logs a `poll`/`ppoll` that blocked for longer than half a second while profiling: the
 /// program, how long, and each descriptor it waited on (as `/proc/self/fd` shows it, with
