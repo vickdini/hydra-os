@@ -91,6 +91,13 @@ impl<B: Bus> Chip<B> {
         if !(2..=4).contains(&self.bulkout) {
             return Err(Error::new("unsupported number of bulk OUT endpoints", self.bulkout as u32));
         }
+        // w21-w (review 1 L2): an earlier instance of this driver may have been killed while
+        // joined, its queues open: they are paused before anything else touches the chip
+        // (best effort: a MAC that is off ignores it, and the power-on pauses them again).
+        // Not with the `late-pause` knob, which must not pause before the download.
+        if !self.late_pause {
+            let _ = self.tx_interlock();
+        }
         let v = self.hw.r32(REG_SYS_CFG1)?;
         self.p.chip_version = v;
         self.p.cut = ((v >> 12) & 0xf) as u8;
@@ -234,7 +241,10 @@ impl<B: Bus> Chip<B> {
     /// `rtw_power_off` (Wi-Fi-only coexistence: nothing to tell Bluetooth).
     pub fn stop(&mut self) -> Res<()> {
         self.running = false;
-        let _ = self.tx_interlock();
+        // (w21-w, review 1 L2: once more if the write failed)
+        if self.tx_interlock().is_err() {
+            let _ = self.tx_interlock();
+        }
         mac::power_off(&mut self.hw)
     }
 

@@ -12,6 +12,10 @@ use alloc::vec::Vec;
 pub const TIMEOUT_MS: u64 = 100;
 /// Sequence numbers are 12 bits.
 const SEQ_MOD: u16 = 4096;
+/// Slots of every window (the largest size): a sequence number's slot is its low 6 bits,
+/// which stays right across the 4095 -> 0 wrap for any window size (review 1 M2: `seq %
+/// size` did not when the size does not divide 4096).
+const SLOTS: usize = 64;
 
 /// `a` before `b` in sequence-number order (modulo 4096, half the space ahead).
 pub fn seq_less(a: u16, b: u16) -> bool {
@@ -40,14 +44,14 @@ pub struct Window {
 impl Window {
     /// A new agreement starting at `ssn` with `size` (1..=64) slots.
     pub fn new(ssn: u16, size: u16) -> Window {
-        let size = size.clamp(1, 64);
-        let mut slots = Vec::with_capacity(size as usize);
-        slots.resize_with(size as usize, || None);
+        let size = size.clamp(1, SLOTS as u16);
+        let mut slots = Vec::with_capacity(SLOTS);
+        slots.resize_with(SLOTS, || None);
         Window { head: ssn & (SEQ_MOD - 1), size, slots, stored: 0, dropped: 0 }
     }
 
     fn idx(&self, seq: u16) -> usize {
-        (seq % self.size) as usize
+        (seq as usize) & (SLOTS - 1)
     }
 
     /// Hands on the slot at the head (if filled) and moves the head one on.
@@ -135,14 +139,21 @@ pub struct Reorder {
 }
 
 impl Reorder {
+    /// (TIDs above 7 are not data TIDs: ignored, review 1 L5)
     pub fn start(&mut self, tid: u8, ssn: u16, size: u16) -> Vec<Vec<u8>> {
+        if tid > 7 {
+            return Vec::new();
+        }
         let old = self.stop(tid);
-        self.tids[tid as usize & 7] = Some(Window::new(ssn, size));
+        self.tids[tid as usize] = Some(Window::new(ssn, size));
         old
     }
 
     pub fn stop(&mut self, tid: u8) -> Vec<Vec<u8>> {
-        self.tids[tid as usize & 7].take().map(|mut w| w.flush()).unwrap_or_default()
+        if tid > 7 {
+            return Vec::new();
+        }
+        self.tids[tid as usize].take().map(|mut w| w.flush()).unwrap_or_default()
     }
 
     pub fn clear(&mut self) {
@@ -151,7 +162,7 @@ impl Reorder {
 
     /// `None`: no agreement for `tid` (the frame goes on as it is).
     pub fn window(&mut self, tid: u8) -> Option<&mut Window> {
-        self.tids[tid as usize & 7].as_mut()
+        self.tids.get_mut(tid as usize)?.as_mut()
     }
 
     pub fn timeouts(&mut self, now: u64) -> Vec<Vec<u8>> {

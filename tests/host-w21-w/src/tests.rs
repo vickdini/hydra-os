@@ -1159,3 +1159,222 @@ fn fuzz_data_and_assoc_parsers() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// review 1
+// ---------------------------------------------------------------------------------------
+
+/// M1: a group frame (QoS, inside an active Block Ack agreement) bypasses the window.
+#[test]
+fn group_frames_bypass_the_reorder_window() {
+    let (mut c, mut l) = associated();
+    l.on_frame(&mut c, &addba_req(1, 0, 64, 100), Some(-40), 2000);
+    let mut g = data_from_ap(true, 0, 3000, b"arp", false);
+    g[4..10].copy_from_slice(&[0xff; 6]);
+    l.on_frame(&mut c, &g, None, 2001);
+    assert_eq!(l.rx.pop_front(), Some(eth([0xff; 6], HOST, b"arp")));
+    let w = l.reorder.window(0).unwrap();
+    assert_eq!((w.head, w.stored, w.dropped), (100, 0, 0), "the window did not move");
+    // an old-looking group frame is not dropped either
+    let mut g2 = data_from_ap(true, 0, 50, b"mdns", false);
+    g2[4..10].copy_from_slice(&[0x01, 0x00, 0x5e, 0, 0, 0xfb]);
+    l.on_frame(&mut c, &g2, None, 2002);
+    assert_eq!(l.rx.len(), 1);
+    l.rx.clear();
+    l.on_frame(&mut c, &data_from_ap(true, 0, 101, b"b", false), None, 2003);
+    assert!(l.rx.is_empty());
+    l.on_frame(&mut c, &data_from_ap(true, 0, 100, b"a", false), None, 2004);
+    assert_eq!(l.rx.len(), 2);
+}
+
+/// M2: windows whose size does not divide 4096 across the wrap.
+#[test]
+fn reorder_wrap_with_odd_sizes() {
+    for size in [63u16, 48, 24, 7, 1, 64] {
+        let start = 4096 - size / 2 - 1;
+        let mut w = reorder::Window::new(start, size);
+        let n = size as usize;
+        // all of the window, the last first, then the rest in order
+        let seqs: Vec<u16> = (0..n).map(|i| ((start as usize + i) % 4096) as u16).collect();
+        let mut out = Vec::new();
+        out.extend(w.add(seqs[n - 1], vec![vec![(n - 1) as u8]], 0));
+        for (i, s) in seqs.iter().enumerate().take(n - 1) {
+            out.extend(w.add(*s, vec![vec![i as u8]], 0));
+        }
+        let got: Vec<u8> = out.iter().map(|f| f[0]).collect();
+        assert_eq!(got, (0..n as u8).collect::<Vec<_>>(), "size {}", size);
+        assert_eq!(w.dropped, 0, "size {}", size);
+        assert_eq!(w.head, ((start as usize + n) % 4096) as u16);
+    }
+    // 4095 and 0 in one window of 63 are two frames, not a duplicate
+    let mut w = reorder::Window::new(4090, 63);
+    assert!(w.add(0, fr(0), 0).is_empty());
+    assert!(w.add(4095, fr(1), 0).is_empty());
+    assert_eq!(w.dropped, 0);
+    assert_eq!(w.stored, 2);
+    assert_eq!(w.flush(), vec![vec![1], vec![0]]);
+}
+
+/// M2: random streams across several wraps: frames come out in order, and every frame
+/// not counted as dropped comes out exactly once.
+#[test]
+fn fuzz_reorder_order_and_no_loss() {
+    let mut r = Rng(0x0dd5_eed5_1234_9876);
+    for _ in 0..300 {
+        let size = 1 + r.below(64) as u16;
+        let start = 3900 + r.below(196) as u32;
+        let mut w = reorder::Window::new(start as u16, size);
+        let (mut adds, mut out) = (0u64, Vec::new());
+        let mut cursor = 0u32;
+        let mut t = 0u64;
+        for _ in 0..2500 {
+            cursor += r.below(3) as u32;
+            let n = cursor + r.below(2 * size as usize) as u32;
+            let seq = ((start + n) & 0xfff) as u16;
+            out.extend(w.add(seq, vec![n.to_le_bytes().to_vec()], t));
+            adds += 1;
+            t += r.below(30) as u64;
+            if r.below(10) == 0 {
+                out.extend(w.timeout(t));
+            }
+        }
+        out.extend(w.flush());
+        let tags: Vec<u32> = out.iter().map(|f| u32::from_le_bytes([f[0], f[1], f[2], f[3]])).collect();
+        assert!(tags.windows(2).all(|p| p[0] < p[1]), "out of order (size {})", size);
+        assert_eq!(tags.len() as u64 + w.dropped, adds, "lost frames (size {})", size);
+        assert!(start + cursor > 4096 + 1000, "the run crosses the wrap");
+    }
+}
+
+/// L1: the chip refuses to open the queues on a forbidden channel whatever the caller says,
+/// and closes them if something fails after opening.
+#[test]
+fn join_prepare_checks_the_channel_itself() {
+    for ch in [12u8, 13, 14, 52, 64, 100, 144] {
+        let mut c = bring_up();
+        let at = c.hw.bus.trace.len();
+        assert!(c.join_prepare(ch, &AP, true).is_err(), "ch {}", ch);
+        assert!(!c.tx_on);
+        assert!(txpause_writes(&c, at).iter().all(|&v| v == 0xff), "ch {}", ch);
+    }
+    // a transfer failing right after the queues opened (the IQK packet)
+    let mut probe = bring_up();
+    let at = probe.hw.bus.trace.len();
+    probe.join_prepare(6, &AP, true).unwrap();
+    let open = probe.hw.bus.trace[at..].iter().position(|o| matches!(o, Op::W(a, 1, 0) if *a as u32 == regs::REG_TXPAUSE)).unwrap();
+    for extra in 1..4 {
+        let mut c = bring_up();
+        c.hw.bus.fail_after = Some(c.hw.bus.trace.len() + open + extra);
+        assert!(c.join_prepare(6, &AP, true).is_err());
+        assert!(!c.tx_on, "extra {}", extra);
+        assert!(c.send(&[0; 64], 0).is_err());
+    }
+}
+
+/// L2: after a restart the queues are paused before anything else touches the chip.
+#[test]
+fn probe_pauses_first() {
+    let c = bring_up();
+    match c.hw.bus.trace.first() {
+        Some(Op::W(a, 1, 0xff)) if *a as u32 == regs::REG_TXPAUSE => {}
+        other => panic!("first transfer {:?}", other),
+    }
+}
+
+/// L3: WMM parameters of the access point are checked.
+#[test]
+fn wmm_parameters_are_sanitised() {
+    let mut b = vec![0x00, 0x50, 0xf2, 2, 1, 1, 0, 0];
+    b.extend_from_slice(&[0x00, 0x53, 0, 0]); // BE: AIFSN 0, ECWmin 3 > ECWmax 5? (min 3, max 5)
+    b.extend_from_slice(&[0x40, 0x2a, 5, 0]); // VI: AIFSN 0, ECWmin 10 > ECWmax 2
+    b.extend_from_slice(&[0x61, 0x32, 47, 0]); // VO twice
+    b.extend_from_slice(&[0x61, 0x32, 47, 0]);
+    let w = sta::wmm_params(&b).unwrap();
+    assert_eq!(w[0], (2, 3, 5, 0), "AIFSN raised to 2");
+    assert_eq!(w[1], sta::WMM_DEFAULTS[1], "BK missing: default");
+    assert_eq!(w[2], (2, 2, 2, 5), "ECWmin capped at ECWmax");
+    assert_eq!(w[3], sta::WMM_DEFAULTS[3], "VO given twice: default");
+    assert!(sta::wmm_params(&b[..20]).is_none());
+}
+
+/// L5: a DELBA or an agreement for TIDs above 7 is ignored.
+#[test]
+fn tids_above_seven_are_ignored() {
+    let mut s = sta::Sta::new(ME);
+    s.join(entry(6, 6, true, true, -50).bss, 0);
+    s.on_mgmt(&auth_resp(0), None, 1);
+    s.on_mgmt(&assoc_resp(0, 1, true, true), None, 2);
+    // DELBA, initiator, TID 9
+    let param: u16 = 1 << 11 | 9 << 12;
+    let mut body = vec![3, 2];
+    body.extend_from_slice(&param.to_le_bytes());
+    body.extend_from_slice(&[37, 0]);
+    assert!(s.on_mgmt(&mgmt(0xd0, &body), None, 3).is_empty());
+    let mut ro = reorder::Reorder::default();
+    ro.start(1, 0, 8);
+    assert!(ro.start(9, 0, 8).is_empty());
+    assert!(ro.window(9).is_none());
+    assert!(ro.window(1).is_some(), "TID 1 untouched by TID 9");
+    assert!(ro.stop(9).is_empty());
+    assert!(ro.window(1).is_some());
+}
+
+/// L4: wifi.conf names lose trailing blanks only.
+#[test]
+fn wifi_conf_trailing_blanks() {
+    assert_eq!(link::parse_conf(b"ssid=Cafe Wifi  \r\n"), Some(b"Cafe Wifi".to_vec()));
+    assert_eq!(link::parse_conf(b"ssid= lead\t\n"), Some(b" lead".to_vec()));
+    assert_eq!(link::parse_conf(b"ssid=a  b\n"), Some(b"a  b".to_vec()));
+}
+
+/// The join decisions of the driver (`plan.rs`).
+#[test]
+fn join_plan_state_machine() {
+    use plan::{Act, Plan, CONF_TICKS, REJOIN_TICKS};
+    let mut p = Plan::default();
+    // nothing wanted: wifi.conf is looked at every CONF_TICKS while idle
+    assert_eq!(p.next(0, true, false), Act::Nothing);
+    assert!(p.conf_due(0, true, false));
+    assert!(!p.conf_due(1, true, false));
+    assert!(!p.conf_due(CONF_TICKS, false, false), "not while joined");
+    assert!(!p.conf_due(CONF_TICKS, true, true), "not while scanning");
+    assert!(p.conf_due(CONF_TICKS, true, false));
+    p.conf_found(b"home".to_vec());
+    assert_eq!(p.next(CONF_TICKS, true, false), Act::Scan(b"home".to_vec()));
+    assert!(p.connecting());
+    assert_eq!(p.next(CONF_TICKS + 1, true, true), Act::Nothing, "waits for the scan");
+    assert_eq!(p.next(CONF_TICKS + 500, true, false), Act::Join(b"home".to_vec()));
+    p.tried(CONF_TICKS + 500);
+    assert!(!p.connecting());
+    // joined: nothing; lost: again after REJOIN_TICKS
+    assert_eq!(p.next(CONF_TICKS + 600, false, false), Act::Nothing);
+    assert_eq!(p.next(CONF_TICKS + 700, true, false), Act::Nothing);
+    assert_eq!(p.next(CONF_TICKS + 500 + REJOIN_TICKS, true, false), Act::Scan(b"home".to_vec()));
+    // wifi connect with the network in a fresh table: join without a scan, after the answer
+    let mut p = Plan::default();
+    assert!(!p.connect(b"cafe".to_vec(), true));
+    assert_eq!(p.next(5, true, false), Act::Join(b"cafe".to_vec()));
+    // not in the table: a scan first
+    assert!(p.connect(b"cafe".to_vec(), false));
+    assert_eq!(p.next(6, true, true), Act::Nothing);
+    p.scan_failed();
+    assert!(!p.connecting());
+    // a join asked for while joined to another network goes ahead (the link leaves first)
+    p.connect(b"other".to_vec(), true);
+    assert_eq!(p.next(7, false, false), Act::Join(b"other".to_vec()));
+    // wifi disconnect: nothing more, wifi.conf not followed
+    p.disconnect();
+    assert_eq!(p.next(100_000, true, false), Act::Nothing);
+    assert!(!p.conf_due(100_000, true, false));
+    p.conf_found(b"home".to_vec());
+    assert_eq!(p.target, None);
+    // a later wifi connect turns it back on
+    p.connect(b"cafe".to_vec(), false);
+    assert!(!p.auto_off);
+    // the adapter going drops a waiting join, a new one tries at once
+    p.adapter_gone();
+    assert!(!p.connecting());
+    p.tried(200_000);
+    p.adapter_ready();
+    assert_eq!(p.next(200_001, true, false), Act::Scan(b"cafe".to_vec()));
+}

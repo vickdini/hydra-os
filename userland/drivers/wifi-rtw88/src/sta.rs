@@ -247,18 +247,33 @@ pub fn addba_resp(me: &[u8; 6], bssid: &[u8; 6], token: u8, tid: u8, size: u16, 
     f
 }
 
+/// The standard EDCA parameters of a station (IEEE 802.11-2020 Table 9-155) per AC (BE,
+/// BK, VI, VO): AIFSN, ECWmin, ECWmax, TXOP (32 us units).
+pub const WMM_DEFAULTS: [(u8, u8, u8, u16); 4] = [(3, 4, 10, 0), (7, 4, 10, 0), (2, 3, 4, 94), (2, 2, 3, 47)];
+
 /// The WMM Parameter element body (after OUI and type 2, subtype 1): per AC (BE, BK, VI,
-/// VO) AIFSN, ECWmin, ECWmax, TXOP.
-fn wmm_params(body: &[u8]) -> Option<[(u8, u8, u8, u16); 4]> {
+/// VO) AIFSN, ECWmin, ECWmax, TXOP. The access point's values are not trusted (review 1
+/// L3): AIFSN at least 2, ECWmin at most ECWmax, and an AC that is missing or given twice
+/// keeps the standard defaults.
+pub fn wmm_params(body: &[u8]) -> Option<[(u8, u8, u8, u16); 4]> {
     // OUI(3) type(1) subtype(1) version(1) qos info(1) reserved(1), 4 records of 4 bytes
     if body.len() < 24 || body[4] != 1 {
         return None;
     }
-    let mut out = [(0u8, 0u8, 0u8, 0u16); 4];
+    let mut out = WMM_DEFAULTS;
+    let mut seen = [0u8; 4];
+    let mut got = [(0u8, 0u8, 0u8, 0u16); 4];
     for i in 0..4 {
         let r = &body[8 + 4 * i..12 + 4 * i];
         let aci = ((r[0] >> 5) & 3) as usize;
-        out[aci] = (r[0] & 0xf, r[1] & 0xf, r[1] >> 4, u16::from_le_bytes([r[2], r[3]]));
+        seen[aci] += 1;
+        let (aifsn, ecw_min, ecw_max) = ((r[0] & 0xf).max(2), r[1] & 0xf, r[1] >> 4);
+        got[aci] = (aifsn, ecw_min.min(ecw_max), ecw_max, u16::from_le_bytes([r[2], r[3]]));
+    }
+    for ac in 0..4 {
+        if seen[ac] == 1 {
+            out[ac] = got[ac];
+        }
     }
     Some(out)
 }
@@ -476,8 +491,9 @@ impl Sta {
                 let param = u16::from_le_bytes([b[2], b[3]]);
                 let initiator = param & (1 << 11) != 0;
                 let tid = ((param >> 12) & 0xf) as u8;
-                // (the originator of the frames we receive is the access point)
-                if initiator {
+                // (the originator of the frames we receive is the access point; TIDs above
+                // 7 are no data TIDs: ignored, review 1 L5)
+                if initiator && tid <= 7 {
                     alloc::vec![Event::BaStop { tid }]
                 } else {
                     Vec::new()

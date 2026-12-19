@@ -104,11 +104,13 @@ pub fn pick<'a>(t: &'a Table, ssid: &[u8]) -> Result<&'a Entry, &'static str> {
         .ok_or("the network is on a channel where the world regulatory domain does not allow transmitting (12-14 or DFS 52-144)")
 }
 
-/// `ssid=NAME` of `/etc/hydra/wifi.conf` (lines with `#` are comments).
+/// `ssid=NAME` of `/etc/hydra/wifi.conf` (lines with `#` are comments). The name is the
+/// bytes after `ssid=` up to the end of the line, without trailing spaces, tabs or `\r`
+/// (review 1 L4; an SSID that ends in a space cannot be named here).
 pub fn parse_conf(text: &[u8]) -> Option<Vec<u8>> {
     let t = core::str::from_utf8(text).ok()?;
     for l in t.lines() {
-        let l = l.trim_end_matches('\r');
+        let l = l.trim_end_matches([' ', '\t', '\r']);
         if l.trim_start().starts_with('#') {
             continue;
         }
@@ -323,7 +325,10 @@ impl Link {
                                 return;
                             }
                         };
-                        let out = match (rx.qos, self.reorder.window(rx.tid)) {
+                        // group frames carry the access point's own sequence space: never
+                        // through a Block Ack window (review 1 M1, as mac80211)
+                        let group = rx.da[0] & 1 != 0;
+                        let out = match (rx.qos && !group, self.reorder.window(rx.tid)) {
                             (true, Some(w)) => w.add(rx.seq, frames, now),
                             _ => frames,
                         };

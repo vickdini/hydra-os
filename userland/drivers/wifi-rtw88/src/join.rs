@@ -30,8 +30,10 @@ pub const NET_MGD_LINKED: u32 = 2;
 /// The station's MAC ID and port (one interface: 0, as Linux's first vif).
 pub const MAC_ID: u8 = 0;
 pub const PORT: u8 = 0;
-/// IQ calibration: reads of `RF_DTXLOK` 20 ms apart (Linux: 300).
-pub const IQK_TRIES: u32 = 100;
+/// IQ calibration: reads of `RF_DTXLOK` 20 ms apart, 300 ms in all as Linux waits
+/// (`rtw8821c_do_iqk`'s `read_poll_timeout(..., 20000, 300000, ...)`; review 1 M3: the join
+/// runs in the main loop).
+pub const IQK_TRIES: u32 = 15;
 
 /// The rate adaptation the firmware gets for the access point (`rtw_update_sta_info`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -197,6 +199,9 @@ impl<B: Bus> Chip<B> {
     /// and the IQ calibration (`rtw_ops_mgd_prepare_tx`). Without `tx_ok` the queues stay
     /// closed and joining cannot start.
     pub fn join_prepare(&mut self, ch: u8, bssid: &[u8; 6], tx_ok: bool) -> Res<u8> {
+        // (review 1 L1: the chip layer checks the world domain's TX channels itself, whatever
+        // the caller says: 1-11, 36-48, 149-165 only)
+        let tx_ok = tx_ok && crate::scan::tx_allowed(ch, true);
         self.set_channel(ch)?;
         self.set_tx_power(ch)?;
         for (i, b) in bssid.iter().enumerate() {
@@ -206,10 +211,13 @@ impl<B: Bus> Chip<B> {
         if !tx_ok {
             return Err(Error::new("transmitting on this channel is not allowed (world regulatory domain)", ch as u32));
         }
-        self.tx_open()?;
-        let fail = self.iqk(false)?;
-        self.hw.bus.flush()?;
-        Ok(fail)
+        // anything failing once the queues are open closes them again (`tx_interlock`
+        // clears `tx_on` before its write: `send` refuses even if the write fails)
+        let r = self.tx_open().and_then(|()| self.iqk(false)).and_then(|f| self.hw.bus.flush().map(|()| f));
+        if r.is_err() {
+            let _ = self.tx_interlock();
+        }
+        r
     }
 
     /// Associated (`rtw_ops_bss_info_changed` ASSOC and `rtw_ops_sta_add`): network type and

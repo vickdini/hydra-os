@@ -48,6 +48,8 @@ pub mod reorder;
 pub mod join;
 #[path = "../../../userland/drivers/wifi-rtw88/src/link.rs"]
 pub mod link;
+#[path = "../../../userland/drivers/wifi-rtw88/src/plan.rs"]
+pub mod plan;
 
 #[cfg(test)]
 #[path = "../../host-w20-w/src/model.rs"]

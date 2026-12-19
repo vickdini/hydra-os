@@ -60,6 +60,7 @@ mod usb;
 mod data;
 mod join;
 mod link;
+mod plan;
 mod reorder;
 mod sta;
 mod txpower;
@@ -102,11 +103,6 @@ const YIELD_EVERY: u64 = 32;
 /// Largest firmware file taken.
 const FW_BUF: usize = 1024 * 1024;
 // w21-w begin
-/// Ticks between looks at `/etc/hydra/wifi.conf` while not connected.
-const CONF_TICKS: u64 = 1000;
-/// Ticks between attempts to join the network asked for again (after a failure or a lost
-/// link).
-const REJOIN_TICKS: u64 = 3000;
 /// Highest TX power index with the knob `low-power` (boot word `rtwlowpower`).
 const LOW_POWER_INDEX: u8 = 0x18;
 // w21-w end
@@ -299,7 +295,13 @@ impl Bus for UsbBus {
             return Err(Error::new("bad bulk OUT transfer", pipe as u32));
         }
         let ep = self.outs[pipe];
+        // (w21-w, review 1 M3: after the bring-up a full queue is waited for 300 ms at most,
+        // the frame is dropped then: the main loop must keep answering)
+        let deadline = sys::uptime_ticks() + if BRINGUP.load(Ordering::Relaxed) { 1000 } else { 30 };
         for _ in 0..100 {
+            if sys::uptime_ticks() > deadline {
+                break;
+            }
             let w = usb_win();
             w[..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
             w[4..4 + data.len()].copy_from_slice(data);
@@ -362,11 +364,6 @@ struct Counters {
     in_errors: u64,
 }
 
-/// w21-w: a `wifi connect` (or `wifi.conf`) waiting for its scan.
-struct Want {
-    ssid: Vec<u8>,
-}
-
 struct St {
     state: u64,
     ad: Option<Adapter>,
@@ -381,15 +378,8 @@ struct St {
     last_scan: Option<(u64, u64)>,
     n: Counters,
     // w21-w begin
-    /// The network to be on (`wifi connect`, `wifi.conf`), until `wifi disconnect`.
-    target: Option<Vec<u8>>,
-    /// A join waiting for the scan that runs.
-    want: Option<Want>,
-    /// `wifi disconnect` happened: `wifi.conf` is not followed until `wifi connect` or a
-    /// restart of the driver.
-    auto_off: bool,
-    next_conf: u64,
-    next_join: u64,
+    /// Which network to be on and when to try (`plan.rs`).
+    plan: plan::Plan,
     conf_seen: bool,
     /// State changes for net-server (status word bits 16..31) and a doorbell to ring.
     changes: u16,
@@ -436,8 +426,7 @@ impl St {
                     self.failed.retain(|x| x.0 != h);
                     self.last_error.clear();
                     self.changed(); // w21-w: wlan0 is there
-                    self.next_conf = 0;
-                    self.next_join = 0;
+                    self.plan.adapter_ready();
                 }
                 Err((msg, permanent)) => {
                     let _ = call(MSG_USBDEV_RELEASE, [0, 0, 0, 0]); // (every claim of ours: one adapter at a time)
@@ -526,7 +515,7 @@ impl St {
             let _ = call(MSG_USBDEV_RELEASE, [0, 0, 0, 0]);
             self.scan = None;
             self.state = WIFI_STATE_NONE;
-            self.want = None;
+            self.plan.adapter_gone();
             self.changed(); // w21-w: wlan0 is gone
         }
     }
@@ -676,10 +665,7 @@ impl St {
             self.last_scan = Some((now, self.table.entries.len() as u64));
             println!("[wifi] scan done: {} network(s) on {} channels in {} ms", self.table.entries.len(), scan::WORLD.len(), (now - s.started) * 10);
             self.scan = None;
-            // w21-w: a join waiting for it
-            if let Some(w) = self.want.take() {
-                self.join(&w.ssid);
-            }
+            // (w21-w: a join waiting for it starts in `link_work`)
             return;
         }
         let ch = scan::WORLD[s.next].number;
@@ -726,10 +712,10 @@ impl St {
                 let _ = writeln!(s, "knobs: {}", knobs.join(", "));
             }
         }
-        if let Some(t) = &self.target {
+        if let Some(t) = &self.plan.target {
             let mut n = String::new();
             scan::ssid_text(&mut n, t);
-            let _ = writeln!(s, "network wanted: {}{}", n, if self.want.is_some() { " (scanning first)" } else { "" });
+            let _ = writeln!(s, "network wanted: {}{}", n, if self.plan.connecting() && self.scan.is_some() { " (scanning first)" } else { "" });
         }
         let n = &self.n;
         let _ = writeln!(s, "received: {} transfers, {} packets ({} beacons/probe responses, {} firmware messages, {} bad FCS), {} IN errors", n.transfers, n.packets, n.beacons, n.c2h, n.crc, n.in_errors);
@@ -780,9 +766,7 @@ impl St {
                 }
             }
             MSG_WIFI_DISCONNECT => {
-                self.target = None;
-                self.want = None;
-                self.auto_off = true;
+                self.plan.disconnect();
                 if let Some(a) = self.ad.as_mut() {
                     a.link.disconnect(&mut a.chip, "wifi disconnect");
                 }
@@ -799,7 +783,7 @@ impl St {
     fn state(&self) -> u64 {
         match &self.ad {
             Some(a) if a.link.connected() => WIFI_STATE_CONNECTED,
-            Some(a) if a.link.joining() || self.want.is_some() => WIFI_STATE_CONNECTING,
+            Some(a) if a.link.joining() || self.plan.connecting() => WIFI_STATE_CONNECTING,
             _ => self.state,
         }
     }
@@ -824,33 +808,35 @@ impl St {
         }
     }
 
-    /// `wifi connect`: joins now if a recent scan heard the network, else scans first.
-    /// `Ok(milliseconds of the scan)`.
+    /// `wifi connect`: records the join (the main loop starts it after the answer, review 1
+    /// M3); a scan first unless a recent one heard the network. `Ok(milliseconds of the
+    /// scan)`.
     fn connect(&mut self, ssid: Vec<u8>) -> Result<u64, i64> {
         let Some(a) = self.ad.as_mut() else { return Err(if self.state == WIFI_STATE_SETUP { EAGAIN } else { ENODEV }) };
-        self.auto_off = false;
-        self.target = Some(ssid.clone());
         a.link.last_error.clear();
         self.last_error.clear();
         let now = sys::uptime_ticks();
         let fresh = self.scan.is_none() && self.last_scan.is_some_and(|(at, _)| (now - at) * 10 < link::FRESH_SCAN_MS);
-        if fresh && link::pick(&self.table, &ssid).is_ok() {
-            self.join(&ssid);
+        let in_table = fresh && link::pick(&self.table, &ssid).is_ok();
+        if !self.plan.connect(ssid, in_table) {
             return Ok(0);
         }
         if a.link.connected() || a.link.joining() {
             a.link.disconnect(&mut a.chip, "joining another network");
             self.flush_log();
         }
-        self.want = Some(Want { ssid });
-        self.scan_start()
+        let r = self.scan_start();
+        if r.is_err() {
+            self.plan.scan_failed();
+        }
+        r
     }
 
     /// Joins `ssid` from the scan table (the reason in `last error` if it cannot).
     fn join(&mut self, ssid: &[u8]) {
         let Some(a) = self.ad.as_mut() else { return };
         let now = sys::uptime_ticks();
-        self.next_join = now + REJOIN_TICKS;
+        self.plan.tried(now);
         match link::pick(&self.table, ssid) {
             Ok(e) => {
                 if let Err(err) = a.link.connect(&mut a.chip, e, now * 10) {
@@ -883,6 +869,8 @@ impl St {
     fn link_work(&mut self) {
         let now = sys::uptime_ticks();
         let Some(a) = self.ad.as_mut() else { return };
+        // (review 1 L6: skipping the station's timers during a scan is safe only because
+        // scans are refused while joining or joined, `scan_start`'s EBUSY)
         if self.scan.is_none() {
             a.link.tick(&mut a.chip, now * 10);
         }
@@ -896,35 +884,32 @@ impl St {
             self.told = seen;
             self.changed();
         }
-        if !idle || self.scan.is_some() || self.want.is_some() {
-            return;
-        }
+        let scanning = self.scan.is_some();
         // wifi.conf names a network to be on
-        if self.target.is_none() && !self.auto_off && now >= self.next_conf {
-            self.next_conf = now + CONF_TICKS;
+        if self.plan.conf_due(now, idle, scanning) {
             let mut buf = alloc::vec![0u8; WIFI_CONF_MAX];
             if let Ok(n) = sys::firmware(WIFI_CONF_NAME, &mut buf) {
                 if let Some(ssid) = link::parse_conf(&buf[..n.min(WIFI_CONF_MAX)]) {
-                    let mut t = String::new();
-                    scan::ssid_text(&mut t, &ssid);
                     if !self.conf_seen {
+                        let mut t = String::new();
+                        scan::ssid_text(&mut t, &ssid);
                         println!("[wifi] /etc/hydra/wifi.conf: joining {}", t);
                         self.conf_seen = true;
                     }
-                    self.target = Some(ssid);
-                    self.next_join = 0;
+                    self.plan.conf_found(ssid);
                 }
             }
         }
-        // the network asked for, again (a failure, the link lost)
-        if let Some(t) = self.target.clone() {
-            if now >= self.next_join {
-                self.next_join = now + REJOIN_TICKS;
-                self.want = Some(Want { ssid: t });
+        // a join asked for (after its scan), or the wanted network again (a failure, the
+        // link lost)
+        match self.plan.next(now, idle, scanning) {
+            plan::Act::Join(ssid) => self.join(&ssid),
+            plan::Act::Scan(_) => {
                 if self.scan_start().is_err() {
-                    self.want = None;
+                    self.plan.scan_failed();
                 }
             }
+            plan::Act::Nothing => {}
         }
     }
 
@@ -1045,11 +1030,7 @@ fn main(args: &[&str]) {
         scan: None,
         last_scan: None,
         n: Counters::default(),
-        target: None,
-        want: None,
-        auto_off: false,
-        next_conf: 0,
-        next_join: 0,
+        plan: plan::Plan::default(),
         conf_seen: false,
         changes: 0,
         tell: true,

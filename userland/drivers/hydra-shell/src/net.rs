@@ -103,17 +103,22 @@ pub fn wifi(sh: &mut Shell, args: &[&str]) {
 }
 
 // w21-w begin
-const WIFI_USAGE: &str = "wifi [status|scan|connect SSID|disconnect]";
+const WIFI_USAGE: &str = "wifi [status|scan|connect SSID|connect \"SSID\"|disconnect]";
 /// The driver's states (`MSG_WIFI_STATUS`), as the status answer's first byte.
 const STATE_READY: u8 = 2;
 const STATE_FAILED: u8 = 3;
 const STATE_CONNECTING: u8 = 4;
 const STATE_CONNECTED: u8 = 5;
 
-/// `wifi connect SSID`: joins an open network (the words after `connect`, joined by single
-/// spaces, are the SSID) and waits until the driver is associated or gives up.
+/// `wifi connect SSID`: joins an open network and waits until the driver is associated or
+/// gives up. A quoted SSID (`wifi connect "My  Net "`, the shell's POSIX quoting) is taken
+/// byte for byte; unquoted words are joined by single spaces (review 1 L4: the shell has
+/// split them already, repeated spaces are gone, so the command says so).
 fn wifi_connect(sh: &mut Shell, words: &[&str]) {
     let ssid = words.join(" ");
+    if words.len() > 1 {
+        hydra_rt::println!("(SSID taken as \"{}\"; quote it to keep spaces exactly: wifi connect \"...\")", ssid);
+    }
     if ssid.is_empty() || ssid.len() > WIFI_SSID_MAX {
         hydra_rt::println!("wifi: bad SSID: 1 to {} bytes", WIFI_SSID_MAX);
         sh.status = 1;
