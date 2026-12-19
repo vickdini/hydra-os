@@ -2253,6 +2253,21 @@ pub fn fast_entry(frame: &SyscallFrame) -> Option<Fast> {
         }
         return None;
     }
+    // w19-a: the 32-bit arguments as Linux reads them (`compat::linux::argnorm`), on a copy
+    // (the program's registers stay as it left them)
+    let cut_frame: SyscallFrame;
+    let frame = {
+        let mut a = crate::compat::linux::frame_args(frame);
+        if crate::compat::linux::argnorm::normalize(nr, &mut a).is_some() {
+            // SAFETY: SyscallFrame is plain register data (repr(C), no references)
+            let mut f: SyscallFrame = unsafe { core::ptr::read(frame) };
+            crate::compat::linux::set_frame_args(&mut f, &a);
+            cut_frame = f;
+            &cut_frame
+        } else {
+            frame
+        }
+    };
     // During a driver call (whose caller may hold kernel locks) the ordinary path waits it
     // out first; this path never waits for a lock such a caller could hold
     // Group 13: read/write on a kernel descriptor, decided first and cheaply (this CPU's

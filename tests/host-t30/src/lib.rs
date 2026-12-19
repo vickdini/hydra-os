@@ -856,6 +856,23 @@ pub mod compat {
             }
         }
 
+        // w19-a: the kernel's own rule for 32-bit arguments (`lx::fast_entry` applies it)
+        #[path = "../../../../../src/compat/linux/argnorm.rs"]
+        pub mod argnorm;
+        /// The six argument registers of a call (the kernel's `compat::linux::frame_args`).
+        pub fn frame_args(f: &crate::arch::syscall::SyscallFrame) -> [u64; 6] {
+            [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9]
+        }
+        /// Sets the six argument registers (the kernel's `compat::linux::set_frame_args`).
+        pub fn set_frame_args(f: &mut crate::arch::syscall::SyscallFrame, a: &[u64; 6]) {
+            f.rdi = a[0];
+            f.rsi = a[1];
+            f.rdx = a[2];
+            f.r10 = a[3];
+            f.r8 = a[4];
+            f.r9 = a[5];
+        }
+
         /// *stub* System call tracing switch.
         pub static TRACE_SYSCALLS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
         /// *stub* The identity epoch (bumped by credential changes).
