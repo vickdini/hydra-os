@@ -210,7 +210,8 @@ marked `w21-u`):
   `/etc/xdg/autostart/hydra-media-open.desktop`. Takes effect at the next login.
   `--remove` undoes it.
 - `.gitattributes`: `tools/automount/** text eol=lf` (the helper has no `.sh` name).
-- 20-K's `tools/bitlocker/kde-test.sh` clicks fixed Places positions: on a pool with the
-  automount install, plugging its stick brings up the unlock dialog by itself and the dm
-  entries are hidden, so its positions no longer match (its own run without the install is
-  unchanged).
+- 20-K's `tools/bitlocker/kde-test.sh` / `kde-check.sh`: with the cleartext entries hidden
+  the stick keeps its Places position (clicks 88 584; Safely Remove by its eject button
+  143 584 instead of the context menu); prep turns automount on plug-in off for its user.
+  Passed (KDE-TEST OK) on this branch. It still needs `esp/bin/kdechk.chk` = a copy of
+  `tools/bitlocker/kde-check.sh` (esp/ is not in git).
