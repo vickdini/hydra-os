@@ -2079,3 +2079,93 @@ fn spawn_elf_loads_a_static_hydra_program() {
     assert_eq!(fake::REG_PROCS.lock().unwrap().last().unwrap().0, id);
     assert!(SCHEDULER.lock().spawn_linux_elf("bad", b"junk", &[], TaskPriority::Normal, 0, 0).is_err());
 }
+
+// w19-a begin
+/// A thread blocked waiting for a forwarded call's answer (`lx_wait`) is woken when it is
+/// retired, to give the call up and leave the kernel (dying there): killed where it sat, it
+/// kept the server objects its call holds for ever (a killed X client's socket never closed).
+/// Any other blocked thread still dies at once; the mark goes when the thread runs again.
+#[test]
+fn retiring_wakes_a_thread_waiting_for_a_forwarded_call() {
+    let _w = booted();
+    let p = spawn("p", TaskPriority::Normal);
+    let t1 = spawn("p-t1", TaskPriority::Normal);
+    let t2 = spawn("p-t2", TaskPriority::Normal);
+    for id in [t1, t2] {
+        with(id, |t| t.tgid = p);
+    }
+    block(t1);
+    with(t1, |t| t.lx_wait = true);
+    block(t2);
+    let before = scheduler::LX_WAIT_UNWOUND.load(Ordering::Relaxed);
+    assert_eq!(yield_on(0), p);
+    SCHEDULER.lock().terminate_current_group();
+    assert_eq!(with(t1, |t| (t.state, t.retired, t.lx_wait)), (TaskState::Ready, true, false), "woken to leave the kernel");
+    assert_eq!(state(t2), Some(TaskState::Dead), "blocked elsewhere: dies at once");
+    assert!(scheduler::LX_WAIT_UNWOUND.load(Ordering::Relaxed) > before);
+    // It runs (its CPU knows it is retired) and dies on its way out
+    SCHEDULER.lock().terminate_current();
+    assert_eq!(yield_on(0), t1);
+    assert!(task::current_retired());
+    SCHEDULER.lock().bury_current();
+    assert_eq!(state(t1), Some(TaskState::Dead));
+}
+
+#[test]
+fn the_forwarded_call_mark_goes_when_the_thread_runs() {
+    let _w = booted();
+    let a = spawn("a", TaskPriority::Normal);
+    with(a, |t| t.lx_wait = true);
+    assert_eq!(yield_on(0), a);
+    assert!(!with(a, |t| t.lx_wait));
+}
+#[test]
+fn retiring_keeps_a_thread_a_signal_woke_from_its_forwarded_call() {
+    // (the hang-up test's case: SIGTERM wakes every thread, the killed process's exit then
+    // retires the one in recv before it ran again)
+    let _w = booted();
+    let p = spawn("p", TaskPriority::Normal);
+    let t1 = spawn("p-t1", TaskPriority::Normal);
+    with(t1, |t| t.tgid = p);
+    block(t1);
+    with(t1, |t| t.lx_wait = true);
+    assert_eq!(yield_on(0), p);
+    SCHEDULER.lock().unblock_group(p);
+    assert_eq!(state(t1), Some(TaskState::Ready));
+    SCHEDULER.lock().terminate_current_group();
+    assert_eq!(with(t1, |t| (t.state, t.retired)), (TaskState::Ready, true), "runs to leave the kernel");
+    SCHEDULER.lock().terminate_current();
+    assert_eq!(yield_on(0), t1);
+    assert!(task::current_retired());
+    SCHEDULER.lock().bury_current();
+    assert_eq!(state(t1), Some(TaskState::Dead));
+}
+#[test]
+fn a_retired_caller_is_not_parked_for_an_answer() {
+    // (review 1, M2: retired by another CPU while it placed its call, nobody would wake it)
+    let _w = booted();
+    let w = worker();
+    with(0, |t| {
+        t.state = TaskState::Blocked;
+        t.retired = true;
+    });
+    let mut ctx = kctx();
+    assert!(!SCHEDULER.lock().direct_call(&mut ctx, w, 2 | scheduler::DIRECT_LXWAIT, std::ptr::null()));
+    assert_eq!(current_on(0), 0, "it stays and waits the ordinary way");
+    with(0, |t| {
+        t.retired = false;
+        t.state = TaskState::Running;
+    });
+}
+
+#[test]
+fn the_forwarded_call_mark_goes_when_the_thread_runs_on() {
+    // (review 1, M1: its answer came before it yielded, it is picked again: no switch)
+    let _w = booted();
+    with(0, |t| t.lx_wait = true);
+    SCHEDULER.lock().block_current();
+    with(0, |t| t.state = TaskState::Ready);
+    assert_eq!(yield_on(0), 0);
+    assert!(!with(0, |t| t.lx_wait));
+}
+// w19-a end

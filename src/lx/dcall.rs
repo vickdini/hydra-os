@@ -271,8 +271,10 @@ fn after_restart(x: &'static svc::Host, r: i64, c: &LxCall, mark: u64) -> Option
 // wave7 GB end
 
 /// The identity a dcall made by thread `me` (of host `mine`) carries: the program it serves
-/// a request for (`(request, its caller)`), else its own.
-fn identity(c: &mut LxCall, me: u64, mine: SvcId) -> u64 {
+/// a request for (`(request, its caller)`), else its own. w19-a (review 2): `Err(EINTR)`
+/// when that program is gone (its caller gave the request up, or no longer exists): the
+/// call would otherwise carry no identity at all (uid 0, as root).
+fn identity(c: &mut LxCall, me: u64, mine: SvcId) -> Result<u64, i64> {
     // The request the calling worker serves, if any
     let serving = svc::host(mine).and_then(|x| x.lx(|s| {
         let w = s.workers.iter().find(|w| w.task == me)?;
@@ -283,6 +285,7 @@ fn identity(c: &mut LxCall, me: u64, mine: SvcId) -> u64 {
         matches!(r.state, super::RState::Delivered).then_some((r.id, r.client))
     }));
     let (on_behalf, who) = match serving {
+        Some((_, super::ABANDONED)) => return Err(EINTR),
         Some((r, client)) => (r, client),
         None => (0, me),
     };
@@ -295,7 +298,7 @@ fn identity(c: &mut LxCall, me: u64, mine: SvcId) -> u64 {
         c.caps = id.caps;
         c.ngroups = id.ngroups;
         c.groups = id.groups;
-        return on_behalf;
+        return Ok(on_behalf);
     }
     let found = crate::task::SCHEDULER.lock().with_task_mut(crate::task::TaskId(who), |t| {
         (t.id.0, t.tgid, [t.uid, t.euid, t.suid, t.gid, t.egid, t.sgid], if t.caps.in_userns { 0 } else { t.caps.effective })
@@ -313,8 +316,10 @@ fn identity(c: &mut LxCall, me: u64, mine: SvcId) -> u64 {
                 c.ngroups = n as u64;
             }
         }
+    } else if who != me {
+        return Err(EINTR);
     }
-    on_behalf
+    Ok(on_behalf)
 }
 
 /// Where a dcall's arguments are: `[op, in, out, in_len, out_cap, from]`.
@@ -360,7 +365,10 @@ pub fn dcall(me: u64, idx: usize, a: [u64; 6], nobkl: bool) -> i64 {
     c.svc = target as u32;
     c.from_svc = from as u32;
     c.dcall_op = op as u32;
-    let on_behalf = identity(&mut c, me, from);
+    let on_behalf = match identity(&mut c, me, from) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
     c.on_behalf = on_behalf;
     // The input is copied when the call is placed (Group 22: straight into the worker's
     // page; a bad pointer fails there with EFAULT; it fits by the check above)
