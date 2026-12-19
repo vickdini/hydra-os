@@ -63,6 +63,19 @@ def c_eval(expr, known):
     return v & 0xFFFFFFFF
 
 
+SPDX = "GPL-2.0 OR BSD-3-Clause"
+
+
+def check_spdx(path):
+    """Fails unless `path`'s SPDX line is the dual licence (Hydra takes the BSD-3-Clause
+    option; a file under GPL-2.0 only must never be read)."""
+    with open(path, encoding="utf-8") as f:
+        head = f.read(512)
+    m = re.search(r"SPDX-License-Identifier:\s*(.*?)\s*(\*/)?\s*$", head.split("\n")[0])
+    if not m or m.group(1) != SPDX:
+        raise SystemExit("%s: SPDX line is not '%s' (%r): not used" % (path, SPDX, m.group(1) if m else None))
+
+
 def defines(paths):
     """The number defines of `paths` (continued lines joined; the first definition of a
     name is the one taken; passes repeat until no more resolve, for names defined further down)."""
@@ -114,6 +127,8 @@ def main():
         raise SystemExit(__doc__)
     d = sys.argv[1]
     files = ["phy.h", "main.h", "reg.h", "mac.h", "fw.h", "rtw8821c.h", "bf.h", "sec.h", "coex.h"]
+    for f in files + ["rtw8821c_table.c"]:
+        check_spdx(os.path.join(d, f))
     known, order = defines([os.path.join(d, f) for f in files])
     with open(os.path.join(OUT, "regs.rs"), "w", newline="\n") as f:
         f.write(NOTICE.format(files=", ".join(files)))

@@ -129,6 +129,8 @@ New: `userland/drivers/wifi-rtw88/` (the driver, BSD-3 port of rtw88, see its TH
 - `userland/drivers/hydra-rt/src/sys.rs`: `sys::firmware(name, buf)`.
 - `userland/drivers/usb-driver/src/usbdev.rs`: signal `USBDEV_SIGNAL_WIFI` when an RTL8821CU
   is added.
+- Review 1: `MSG_USBDEV_CONTROL` `args[3]` = timeout in ms (0: 2000 as before, capped at 2000;
+  `protocol.rs` doc, usb-driver `usbdev.rs`); usbnet-driver passes 0 (unchanged).
 - `userland/drivers/hydra-shell/src/{main.rs,net.rs}`: `wifi [status|scan]` (aliases iw, iwlist).
 - `userland/drivers/Cargo.toml`: member `wifi-rtw88` (adds ruzstd 0.7.3, MIT, to Cargo.lock).
 - Host crates: `tests/host-t31/build.rs` (stand-in `wifi-rtw88` ELF), `tests/host-t31/tests/supervisor.rs`

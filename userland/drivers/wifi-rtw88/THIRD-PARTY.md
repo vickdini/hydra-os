@@ -10,6 +10,41 @@ directory (and Hydra's changes to the ported code) is GPL-3.0-only.
 The sources were read from the Linux tree (torvalds/linux master, December 2026). Only
 files carrying `SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause` were used.
 
+## The rtw88 files used and their SPDX lines
+
+Each file below was read from `drivers/net/wireless/realtek/rtw88/` (Linux master, December 2026)
+and its first line was checked (`tools/wifi/rtw88_gen.py` refuses to generate from a file
+whose SPDX line is anything else):
+
+| File | SPDX-License-Identifier |
+|---|---|
+| `bf.c` | `GPL-2.0 OR BSD-3-Clause` |
+| `bf.h` | `GPL-2.0 OR BSD-3-Clause` |
+| `coex.c` | `GPL-2.0 OR BSD-3-Clause` |
+| `coex.h` | `GPL-2.0 OR BSD-3-Clause` |
+| `efuse.c` | `GPL-2.0 OR BSD-3-Clause` |
+| `fw.c` | `GPL-2.0 OR BSD-3-Clause` |
+| `fw.h` | `GPL-2.0 OR BSD-3-Clause` |
+| `hci.h` | `GPL-2.0 OR BSD-3-Clause` |
+| `mac.c` | `GPL-2.0 OR BSD-3-Clause` |
+| `mac.h` | `GPL-2.0 OR BSD-3-Clause` |
+| `mac80211.c` | `GPL-2.0 OR BSD-3-Clause` |
+| `main.c` | `GPL-2.0 OR BSD-3-Clause` |
+| `main.h` | `GPL-2.0 OR BSD-3-Clause` |
+| `phy.c` | `GPL-2.0 OR BSD-3-Clause` |
+| `phy.h` | `GPL-2.0 OR BSD-3-Clause` |
+| `reg.h` | `GPL-2.0 OR BSD-3-Clause` |
+| `rtw8821c.c` | `GPL-2.0 OR BSD-3-Clause` |
+| `rtw8821c.h` | `GPL-2.0 OR BSD-3-Clause` |
+| `rtw8821c_table.c` | `GPL-2.0 OR BSD-3-Clause` |
+| `rx.c` | `GPL-2.0 OR BSD-3-Clause` |
+| `rx.h` | `GPL-2.0 OR BSD-3-Clause` |
+| `sec.c` | `GPL-2.0 OR BSD-3-Clause` |
+| `sec.h` | `GPL-2.0 OR BSD-3-Clause` |
+| `tx.c` | `GPL-2.0 OR BSD-3-Clause` |
+| `tx.h` | `GPL-2.0 OR BSD-3-Clause` |
+| `usb.c` | `GPL-2.0 OR BSD-3-Clause` |
+
 ## The BSD-3-Clause notice
 
 ```

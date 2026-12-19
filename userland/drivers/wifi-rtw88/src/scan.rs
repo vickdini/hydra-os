@@ -127,7 +127,8 @@ pub fn ssid_text(s: &mut String, ssid: &[u8]) {
     match core::str::from_utf8(ssid) {
         Ok(t) => {
             for c in t.chars() {
-                if c.is_control() || c == '\\' {
+                // (review 1 L6: bidi controls too, so a name cannot reorder the line)
+                if c.is_control() || c == '\\' || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
                     let _ = write!(s, "\\x{:02x}", c as u32);
                 } else {
                     s.push(c);

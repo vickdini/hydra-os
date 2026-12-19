@@ -58,7 +58,17 @@ pub fn sys_firmware(name: u64, buf: u64, cap: u64) -> i64 {
     data.resize(MAX, 0);
     for suffix in ["", ".zst"] {
         let path = alloc::format!("{}{}{}", DIR, name, suffix);
-        let Ok(got) = crate::fs::ZfsClient::read_file_by_path(&path, &mut data) else { continue };
+        let got = match crate::fs::ZfsClient::read_file_by_path(&path, &mut data) {
+            Ok(n) => n,
+            // review 1 L1: a link (or a directory) is not followed; say so instead of a bare
+            // "not found" in the driver's message
+            Err(e) => {
+                if e == "Target path is not a regular file" {
+                    crate::kprintln!("[firmware] {}{} is not a plain file (a link?): not used", name, suffix);
+                }
+                continue;
+            }
+        };
         let take = got.min(cap as usize);
         if let Err(e) = crate::lx::copy::write_user(buf, &data[..take]) {
             return e;

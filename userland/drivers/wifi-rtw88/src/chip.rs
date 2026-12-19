@@ -80,6 +80,7 @@ impl<B: Bus> Chip<B> {
         self.p.rf_2t2r = v & BIT_RF_TYPE_ID != 0;
         // rtw_chip_efuse_enable
         mac::power_on(&mut self.hw)?;
+        self.tx_interlock()?;
         self.hw.w8(REG_C2HEVT, C2H_HW_FEATURE_DUMP)?;
         let hi = self.hi_pipe();
         if let Err(e) = fw::download(&mut self.hw, fw_data, h, 0, hi) {
@@ -132,6 +133,7 @@ impl<B: Bus> Chip<B> {
     /// TX interlock.
     pub fn start(&mut self, fw_data: &[u8], h: &fw::Header) -> Res<()> {
         mac::power_on(&mut self.hw)?;
+        self.tx_interlock()?;
         let hi = self.hi_pipe();
         let r = self.start_on(fw_data, h, hi);
         if r.is_err() {

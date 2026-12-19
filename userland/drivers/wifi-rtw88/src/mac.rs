@@ -256,7 +256,9 @@ fn mac_init_8821c<B: Bus>(hw: &mut Hw<B>) -> Res<()> {
     hw.w8_set(REG_INIRTS_RATE_SEL, 1 << 5)?;
     // EDCA configuration
     hw.w8_clr(REG_TIMER0_SRC_SEL, BIT_TSFT_SEL_TIMER0 as u8)?;
-    hw.w16(REG_TXPAUSE, 0)?;
+    // Linux clears TXPAUSE here (16-bit write); Hydra keeps every TX queue paused
+    // (0x522 = 0xff, the byte above as Linux writes it): W1 never transmits
+    hw.w16(REG_TXPAUSE, 0x00ff)?;
     hw.w8(REG_SLOT, WLAN_SLOT_TIME as u8)?;
     hw.w8(REG_PIFS, WLAN_PIFS_TIME as u8)?;
     hw.w32(REG_SIFS, WLAN_SIFS_CFG)?;

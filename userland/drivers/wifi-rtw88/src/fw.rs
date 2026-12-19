@@ -74,10 +74,96 @@ pub fn unpack(data: &[u8]) -> Result<Vec<u8>, &'static str> {
         }
         return Ok(data.to_vec());
     }
+    zstd_check(data)?;
     let mut out = vec![0u8; MAX_SIZE];
     let n = ruzstd::FrameDecoder::new().decode_all(data, &mut out).map_err(|_| "the firmware file does not decompress (zstd)")?;
     out.truncate(n);
     Ok(out)
+}
+
+/// The largest compressed firmware file decoded (the real one is 54 KB).
+pub const MAX_COMPRESSED: usize = 320 * 1024;
+/// The largest zstd window accepted (a frame header may ask for up to 3.75 TiB; the
+/// decoder allocates what the header asks for).
+pub const MAX_WINDOW: u64 = 4 * 1024 * 1024;
+
+/// Review 1 L3: the zstd file's frames are walked before the decoder sees them: each frame's
+/// window (or content size, for a single-segment frame) at most [`MAX_WINDOW`], no
+/// dictionary, the blocks inside the file, at most [`MAX_COMPRESSED`] bytes in all.
+pub fn zstd_check(data: &[u8]) -> Result<(), &'static str> {
+    const BAD: &str = "the firmware file is not a zstd file Hydra decodes";
+    if data.len() > MAX_COMPRESSED {
+        return Err("the compressed firmware file is too large");
+    }
+    let mut pos = 0usize;
+    let mut frames = 0;
+    while pos < data.len() {
+        let magic = u32::from_le_bytes(data.get(pos..pos + 4).ok_or(BAD)?.try_into().unwrap());
+        pos += 4;
+        if magic & 0xFFFF_FFF0 == 0x184D_2A50 {
+            // a skippable frame
+            let n = u32::from_le_bytes(data.get(pos..pos + 4).ok_or(BAD)?.try_into().unwrap()) as usize;
+            pos = pos.checked_add(4 + n).filter(|&p| p <= data.len()).ok_or(BAD)?;
+            continue;
+        }
+        if magic != u32::from_le_bytes(ZSTD_MAGIC) {
+            return Err(BAD);
+        }
+        frames += 1;
+        let fhd = *data.get(pos).ok_or(BAD)?;
+        pos += 1;
+        let single = fhd & 0x20 != 0;
+        if fhd & 0x08 != 0 || fhd & 0x03 != 0 {
+            return Err(BAD); // reserved bit, or a dictionary
+        }
+        let window = if single {
+            0
+        } else {
+            let wd = *data.get(pos).ok_or(BAD)?;
+            pos += 1;
+            let base = 1u64 << (10 + (wd >> 3));
+            base + (base / 8) * (wd & 7) as u64
+        };
+        let fcs_len = match fhd >> 6 {
+            0 => single as usize,
+            1 => 2,
+            2 => 4,
+            _ => 8,
+        };
+        let f = data.get(pos..pos + fcs_len).ok_or(BAD)?;
+        pos += fcs_len;
+        let mut b = [0u8; 8];
+        b[..fcs_len].copy_from_slice(f);
+        let fcs = u64::from_le_bytes(b) + if fcs_len == 2 { 256 } else { 0 };
+        if window > MAX_WINDOW || (single && fcs > MAX_WINDOW) || (fcs_len > 0 && fcs > MAX_SIZE as u64) {
+            return Err("the firmware file asks for too much memory (zstd window)");
+        }
+        loop {
+            let h = data.get(pos..pos + 3).ok_or(BAD)?;
+            pos += 3;
+            let h = h[0] as u32 | (h[1] as u32) << 8 | (h[2] as u32) << 16;
+            let size = (h >> 3) as usize;
+            let body = match (h >> 1) & 3 {
+                0 | 2 => size, // raw, compressed
+                1 => 1,        // RLE
+                _ => return Err(BAD),
+            };
+            if body > 128 * 1024 {
+                return Err(BAD);
+            }
+            pos = pos.checked_add(body).filter(|&p| p <= data.len()).ok_or(BAD)?;
+            if h & 1 != 0 {
+                break;
+            }
+        }
+        if fhd & 0x04 != 0 {
+            pos = pos.checked_add(4).filter(|&p| p <= data.len()).ok_or(BAD)?;
+        }
+    }
+    if frames == 0 {
+        return Err(BAD);
+    }
+    Ok(())
 }
 
 /// `FW_HDR_SIZE`, `FW_HDR_CHKSUM_SIZE`.

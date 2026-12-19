@@ -133,6 +133,54 @@ fn firmware_unpack_plain_and_unknown_hash() {
     assert!(fw::unpack(&[0x28, 0xB5, 0x2F, 0xFD, 1, 2, 3, 4, 5]).is_err());
 }
 
+/// Review 1 L3: zstd frames that ask for a large window, or a large file, are refused
+/// before the decoder runs; small valid frames pass.
+#[test]
+fn zstd_limits() {
+    const M: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+    let frame = |hdr: &[u8], blocks: &[u8]| -> Vec<u8> { [&M[..], hdr, blocks].concat() };
+    // one last raw block of 3 bytes: header (3 << 3) | (0 << 1) | 1
+    let raw3 = [0x19, 0, 0, b'a', b'b', b'c'];
+    // single segment, content size 3 (1 byte): passes and decodes
+    let ok = frame(&[0x20, 3], &raw3);
+    assert_eq!(fw::zstd_check(&ok), Ok(()));
+    assert_eq!(fw::unpack(&ok).unwrap(), b"abc");
+    // window descriptor 1 KiB: passes; window 2^(10+13) = 8 MiB: refused
+    assert_eq!(fw::zstd_check(&frame(&[0x00, 0x00], &raw3)), Ok(()));
+    assert!(fw::zstd_check(&frame(&[0x00, 13 << 3], &raw3)).is_err());
+    // a window of 4 MiB exactly passes; 4.5 MiB does not
+    assert_eq!(fw::zstd_check(&frame(&[0x00, 12 << 3], &raw3)), Ok(()));
+    assert!(fw::zstd_check(&frame(&[0x00, 12 << 3 | 4], &raw3)).is_err());
+    // single segment with an 8-byte content size of 1 GiB: refused
+    let mut big = vec![0xE0];
+    big.extend_from_slice(&(1u64 << 30).to_le_bytes());
+    assert!(fw::zstd_check(&frame(&big, &raw3)).is_err());
+    // a dictionary, a reserved block type, a block past the end, a second bad frame
+    assert!(fw::zstd_check(&frame(&[0x21, 0, 3], &raw3)).is_err());
+    assert!(fw::zstd_check(&frame(&[0x20, 3], &[0x1f, 0, 0])).is_err());
+    assert!(fw::zstd_check(&frame(&[0x20, 3], &[0x19, 0, 0, b'a'])).is_err());
+    assert!(fw::zstd_check(&[ok.clone(), frame(&[0x00, 20 << 3], &raw3)].concat()).is_err());
+    // a skippable frame before the real one is fine; a file over the limit is not
+    let skip = [&[0x50, 0x2A, 0x4D, 0x18][..], &2u32.to_le_bytes(), &[9, 9]].concat();
+    assert_eq!(fw::zstd_check(&[skip, ok.clone()].concat()), Ok(()));
+    let mut huge = ok.clone();
+    huge.resize(fw::MAX_COMPRESSED + 1, 0);
+    assert!(fw::zstd_check(&huge).is_err());
+    // fuzz: the walk never panics
+    let mut x = 0x1234_5678u32;
+    for _ in 0..50_000 {
+        let n = (x % 40) as usize + 4;
+        let mut d = M.to_vec();
+        for _ in 4..n {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            d.push(x as u8);
+        }
+        let _ = fw::zstd_check(&d);
+    }
+}
+
 /// The pool's firmware (Ubuntu's linux-firmware-realtek, downloaded to scratch/fwdl for
 /// this test; skipped when absent): decompresses, its hash is the known one, its header
 /// adds up, and the bring-up runs with it.
@@ -448,6 +496,19 @@ fn bringup_sends_the_two_h2c_packets() {
     assert!(c.hw.bus.bulks().all(|(pipe, _)| pipe == 0));
 }
 
+/// Every register write that covers `REG_TXPAUSE` (0x522) leaves 0xff in that byte.
+fn assert_txpause_always_ff(trace: &[Op]) {
+    let tp = regs::REG_TXPAUSE;
+    for o in trace {
+        if let Op::W(a, l, v) = o {
+            let a = *a as u32;
+            if a <= tp && tp < a + *l as u32 {
+                assert_eq!((v >> (8 * (tp - a))) & 0xff, 0xff, "write {:#x}/{} = {:#x}", a, l, v);
+            }
+        }
+    }
+}
+
 /// The radio sends nothing: only reserved pages (firmware) and H2C commands go out, and
 /// every TX queue is paused once the MAC is set up and after each channel change.
 #[test]
@@ -456,10 +517,14 @@ fn bringup_and_scan_never_unpause_tx() {
     let mut c = bring_up(&d);
     assert!(c.hw.bus.bulks().all(|(_, p)| matches!(qsel(p), 16 | 19)));
     assert_eq!(c.hw.bus.get8(regs::REG_TXPAUSE), 0xff);
-    // after the MAC set-up (which clears TXPAUSE as Linux does) it is set again before
-    // the start ends
-    let last_pause = c.hw.bus.writes().filter(|w| w.0 == regs::REG_TXPAUSE as u16).last().unwrap();
-    assert_eq!(last_pause.2 & 0xff, 0xff);
+    // review 1 M1: every write that covers REG_TXPAUSE (probe and start) stores 0xff there,
+    // and the queues are paused before the first transfer of each power-on
+    assert_txpause_always_ff(&c.hw.bus.trace);
+    let first_pause = c.hw.bus.trace.iter().position(|o| matches!(o, Op::W(a, _, _) if *a as u32 == regs::REG_TXPAUSE));
+    let first_bulk = c.hw.bus.trace.iter().position(|o| matches!(o, Op::Bulk(..)));
+    assert!(first_pause.unwrap() < first_bulk.unwrap());
+    let pauses = c.hw.bus.writes().filter(|w| w.0 as u32 == regs::REG_TXPAUSE).count();
+    assert!(pauses >= 4, "probe + start power-on, mac init, end of start: {}", pauses);
     let start = c.hw.bus.trace.len();
     c.scan_start().unwrap();
     for ch in scan::WORLD {
@@ -812,6 +877,10 @@ fn scan_table_merges_and_reports() {
     assert_eq!(*lines.last().unwrap(), "2 network(s)");
     let mut s = String::new();
     scan::ssid_text(&mut s, &[0xff, b'a']);
+    // review 1 L6: bidi controls are escaped
+    let mut b = String::new();
+    scan::ssid_text(&mut b, "a\u{202e}b\u{2066}c".as_bytes());
+    assert_eq!(b, "a\\x202eb\\x2066c");
     assert_eq!(s, "\\xffa");
 }
 

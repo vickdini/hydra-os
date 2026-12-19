@@ -426,9 +426,15 @@ by `tools/wifi/rtw88_gen.py` from `rtw8821c_table.c`.
   `2ef409bc…32f3f0`, rtw8821c_fw.bin v24.11.0 from linux-firmware 20260319 (Ubuntu
   `linux-firmware-realtek` 20260319.git217ca6e4-0ubuntu1). **The pool must have
   `linux-firmware-realtek` installed** (it did not when W1 was written).
-- **No transmission.** TX is paused (`REG_TXPAUSE` = 0xff) after the start, after every channel
-  change and at the end of a scan; only world-domain channels are accepted (1–14, 36–64,
-  100–144, 149–165, all passive). W1 sends no frame at all (passive scan only).
+- **No transmission.** TX is paused (`REG_TXPAUSE` = 0xff) right after every MAC power-on and
+  never holds another value: the MAC set-up writes 0xff where Linux writes 0 (review 1), and it
+  is written again at the end of the start, after every channel change and at the end of a scan.
+  Firmware pages and H2C commands go through the beacon and H2C queues to the chip, not on the
+  air. Only world-domain channels are accepted (1–14, 36–64, 100–144, 149–165, all passive).
+  W1 sends no frame of its own (passive scan only). TXPAUSE does not cover the MAC's hardware
+  auto-responses (ACK/CTS) to frames sent to the adapter's address; while the adapter has sent
+  nothing (no probe request, no association) no station has a reason to send it any, but no
+  register forbids the responses.
 - **Scan.** 120 ms per channel over the 39 world channels; beacons and probe responses are parsed
   (SSID, BSSID, channel from DS/HT, signal from the PHY status, security from RSN/WPA IEs:
   open, OWE, WEP, WPA, WPA2(-PSK/-EAP), WPA3(-SAE/-EAP)) into a table of up to 256 networks.
@@ -448,8 +454,13 @@ QEMU: the driver starts with `opt/hydra/wifi`, reports "no adapter", the suites 
 
 **What remains of W1.** Validation on the real adapter (NUC); TX power tables and
 calibration (IQK/LCK) are not run (not needed to receive, needed for W2); coex TDMA/BT-info
-H2C are left out (Bluetooth is off); control writes are one USB transfer each (slow but
-correct, about 1–2 s for the tables); active scan (probe requests) is written but not used.
+H2C are left out (Bluetooth is off); active scan (probe requests) is written but not used.
+Register writes are one USB control transfer and one usb-driver request each (about 6000
+for the tables, 1–2 s): usb-driver does its own work (keyboard, mouse) between requests, the
+driver yields every 32 transfers, and a transfer times out after 250 ms (`MSG_USBDEV_CONTROL`
+`args[3]`, review 1) so a stalled adapter ends the set-up attempt fast (3 attempts). Batching
+would need a new usb-driver request and would hold usb-driver longer per request; not done.
+On the NUC: type and move the mouse while the adapter is plugged in, and check they stay smooth.
 
 **For W2+ without the NUC.** usbipd-win can pass a second RTL8821CU adapter from Windows into
 WSL (`usbipd bind`/`attach --wsl`), and QEMU's `-device usb-host,vendorid=0x0bda,productid=0xc820`

@@ -77,6 +77,12 @@ const LOOK_TICKS: u64 = 100;
 /// Set-up attempts per device; ticks between them (times the attempts so far).
 const SETUP_TRIES: u8 = 3;
 const RETRY_TICKS: u64 = 500;
+/// Timeout of one register transfer (ms; usb-driver's default is 2000): a stalled adapter
+/// fails the set-up attempt fast (the first failed transfer ends it).
+const CONTROL_MS: u64 = 250;
+/// Transfers between yields during the bring-up (about 6000 register transfers: usb-driver,
+/// input and the display get the CPU in between).
+const YIELD_EVERY: u64 = 32;
 /// Largest firmware file taken.
 const FW_BUF: usize = 1024 * 1024;
 
@@ -158,7 +164,7 @@ fn call(label: u32, args: [u64; 4]) -> Result<[u64; 4], i64> {
 
 fn control(h: u32, req_type: u8, req: u8, value: u16, index: u16, len: u16) -> Result<usize, i64> {
     let setup = req_type as u64 | (req as u64) << 8 | (value as u64) << 16 | (index as u64) << 32 | (len as u64) << 48;
-    call(MSG_USBDEV_CONTROL, [h as u64, setup, 0, 0]).map(|r| r[0] as usize)
+    call(MSG_USBDEV_CONTROL, [h as u64, setup, 0, CONTROL_MS]).map(|r| r[0] as usize)
 }
 
 fn reply(a: [u64; 4]) -> Message {
@@ -204,6 +210,9 @@ pub struct UsbBus {
 impl UsbBus {
     fn tick(&mut self) {
         self.transfers += 1;
+        if self.transfers % YIELD_EVERY == 0 {
+            sys::yield_now();
+        }
         let now = sys::uptime_ticks();
         if now >= self.last_serve + 20 {
             self.last_serve = now;
@@ -391,12 +400,16 @@ impl St {
             Ok(n) if n <= FW_BUF => n,
             Ok(n) => return Err((format!("firmware file too large ({} bytes)", n), true)),
             Err(EAGAIN) => return Err((String::from("the file server does not run yet (firmware)"), false)),
-            Err(e) => return Err((format!("firmware {} not found in the pool (error {}): install Ubuntu's linux-firmware-realtek", fw::NAME, -e), false)),
+            Err(e) => return Err((format!("firmware {} not found in the pool (error {}): install Ubuntu's linux-firmware-realtek (a link is not followed: see the [firmware] line)", fw::NAME, -e), false)),
         };
         raw.truncate(got);
+        // (review 1 L4: the supervisor's pings are answered around the decode and the hash)
+        serve_pending();
         let data = fw::unpack(&raw).map_err(|e| (String::from(e), true))?;
         drop(raw);
+        serve_pending();
         let hash = sha256::digest(&data);
+        serve_pending();
         let Some(origin) = fw::known(&hash) else {
             let hex = sha256::hex(&hash);
             return Err((format!("firmware {} has an unknown SHA-256 {} (not used)", fw::NAME, core::str::from_utf8(&hex).unwrap_or("?")), true));

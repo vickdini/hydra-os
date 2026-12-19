@@ -669,6 +669,7 @@ pub const MSG_USBDEV_RELEASE: u32 = 0xB105;
 /// offset]` -> bytes moved (IN data written at the offset, OUT data read from it; at most
 /// 4096). Only on a device with a claimed interface; `SET_ADDRESS`, `SET_CONFIGURATION` and
 /// requests to another client's interface or endpoint are refused (`-EPERM`).
+/// w20-w: `args[3]` is the timeout in ms (0: 2000, the most; a register bus gives up fast).
 pub const MSG_USBDEV_CONTROL: u32 = 0xB106;
 /// Bulk OUT transfers `[handle, endpoint address, count]`: the window holds `count` entries
 /// at 0, each `u32 length` then the bytes, the next entry at the next multiple of 4; at most
