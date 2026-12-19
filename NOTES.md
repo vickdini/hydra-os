@@ -186,3 +186,31 @@ area that 20-K changed (small, marked `w20-k`):
   `cmds.append("linux chroot /ubuntu /usr/bin/bash -c 'cd /tmp;cat dm.elf>dm;chmod 755 dm;echo hydra|sudo -S ./dm>dm.out 2>&1;echo \"== dm rc=$?\";grep -a FAIL dm.out;tail -1 dm.out'")`
   (It writes 1-3 MiB into the disk, raw; blockdev blanks the disk's start before it partitions
   it, so either order works.)
+
+## w21-u (21-U, USB sticks on plug-in; one entry for an unlocked encrypted stick)
+
+New: `tools/automount/` (`install-automount.sh`, `hydra-media-open`, `kde-plug-test.sh`,
+`plug-check.sh`), `docs/usb-plug-in.md`, `src/compat/linux/dm/claim.rs`. Changed (small,
+marked `w21-u`):
+
+- `src/compat/linux/devices.rs`: `cleartext_hidden`; `dm_props` adds `UDISKS_IGNORE=1` for
+  `CRYPT-LUKS*`/`CRYPT-BITLK*`/`CRYPT-TCRYPT*` mappings (Dolphin lists the container only;
+  its eject locks). Host test in host-t28 `tests/devices.rs`.
+- `src/compat/linux/dm/mod.rs` (20-K review LOW 1): `PARTS` guard + `part_guard()`;
+  `load` re-checks the devices a table maps (`claim::recheck`: disks under the guard, mapped
+  devices under `DEVS`) and stores the table before letting the guard go.
+  `src/compat/linux/blockdev.rs`: `BLKPG` takes the guard around `dm::holds` and the change.
+  Host tests: host-w20-k `claim_tests.rs` (new), host-t28 (dm stub `part_guard`, `GUARD`,
+  `ASKED_UNGUARDED`; `tests/blockdev.rs` checks BLKPG asks under the guard).
+- Deploy (pool, outside the kernel): run as root in the Ubuntu root
+  `bash tools/automount/install-automount.sh` (from a directory holding `hydra-media-open`;
+  no packages: python3-dbus, python3-gi, kreadconfig6, xdg-open are there). It writes
+  `/etc/xdg/kded_device_automounterrc`, `/etc/xdg/kded5rc` (`[Module-device_automounter]
+  autoload[$i]=true`), `/etc/xdg/hydra-media-openrc`, `/usr/local/bin/hydra-media-open`,
+  `/etc/xdg/autostart/hydra-media-open.desktop`. Takes effect at the next login.
+  `--remove` undoes it.
+- `.gitattributes`: `tools/automount/** text eol=lf` (the helper has no `.sh` name).
+- 20-K's `tools/bitlocker/kde-test.sh` clicks fixed Places positions: on a pool with the
+  automount install, plugging its stick brings up the unlock dialog by itself and the dm
+  entries are hidden, so its positions no longer match (its own run without the install is
+  unchanged).

@@ -697,3 +697,31 @@ fn a_former_sound_card_leaves_no_records() {
     assert!(!exists("/sys/class/sound/card0") && !exists("/sys/class/sound/pcmC0D0p"));
     assert!(exists("/sys/class/sound"));
 }
+
+/// w21-u: the cleartext device of an unlocked LUKS/BitLocker/TrueCrypt volume carries
+/// `UDISKS_IGNORE=1` (udisks2's HintIgnore: KDE lists the container only, whose eject also
+/// locks); a plain dm-crypt mapping or a linear one does not.
+#[test]
+fn unlocked_cleartext_devices_are_hidden_from_the_desktop() {
+    let node = |uuid: &str| devices::DmNode {
+        minor: 0,
+        name: String::from("x"),
+        uuid: String::from(uuid),
+        sectors: 2048,
+        ro: false,
+        suspended: false,
+        block: 512,
+        diskseq: 9,
+        slaves: Vec::new(),
+        fs: None,
+    };
+    for u in ["CRYPT-BITLK-a6a6-x", "CRYPT-LUKS2-0123-x", "CRYPT-LUKS1-0123-x", "CRYPT-TCRYPT-x"] {
+        assert!(devices::cleartext_hidden(u));
+        assert!(devices::dm_db(&node(u), 1).contains("\nE:UDISKS_IGNORE=1\n"), "{}", u);
+        assert!(devices::dm_record(&node(u), 1).props.iter().any(|(k, v)| k == "UDISKS_IGNORE" && v == "1"));
+    }
+    for u in ["CRYPT-PLAIN-x", "LVM-abc", ""] {
+        assert!(!devices::cleartext_hidden(u));
+        assert!(!devices::dm_db(&node(u), 1).contains("UDISKS_IGNORE"), "{}", u);
+    }
+}

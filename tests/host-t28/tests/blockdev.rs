@@ -322,7 +322,13 @@ fn blkpg_adds_and_removes_partitions() {
     dm::HELD.lock().retain(|&r| r != rdev(d, 2));
     let mut a = arg;
     a[0..4].copy_from_slice(&2u32.to_le_bytes());
+    let taken = dm::GUARD_TAKEN.load(core::sync::atomic::Ordering::Relaxed);
     assert_eq!(f.ioctl(0x1269, p(&mut a)), 0);
+    // w21-u (20-K review LOW 1): the check and the change happen under the partition guard
+    // (a table load re-checks its devices under it), and the guard is let go afterwards
+    assert_eq!(dm::GUARD_TAKEN.load(core::sync::atomic::Ordering::Relaxed), taken + 1);
+    assert_eq!(dm::ASKED_UNGUARDED.load(core::sync::atomic::Ordering::Relaxed), 0);
+    assert!(dm::GUARD.try_lock().is_some());
     fake::CAPS.set(Some(0));
 }
 

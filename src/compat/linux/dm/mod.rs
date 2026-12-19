@@ -27,6 +27,7 @@
 //! `DM_STATUS_TABLE_FLAG` (as Linux, cryptsetup's `status --dump-volume-key` needs it); the
 //! ioctl buffers are wiped after use; nothing is logged.
 
+pub mod claim; // w21-u
 pub mod crypt;
 pub mod ioctl;
 pub mod table;
@@ -202,6 +203,26 @@ impl Table {
             if !v.contains(&r) {
                 v.push(r);
             }
+        }
+        v
+    }
+
+    /// w21-u: what was found of each device it maps to (for [`claim::recheck`]).
+    fn seen(&self) -> Vec<claim::Seen> {
+        let mut v = Vec::new();
+        for t in &self.targets {
+            let (dev, offset) = match &t.kind {
+                Kind::Linear { dev, offset } => (dev, *offset),
+                Kind::Crypt { dev, params, .. } => (dev, params.offset),
+                _ => continue,
+            };
+            v.push(match dev {
+                Backing::Disk { disk, id, start, len, rdev } => {
+                    let part = ((rdev & 0xFF) | ((rdev >> 12) & 0xFFF00)) % 16;
+                    claim::Seen::Disk { disk: *disk, part: part as u32, id: *id, start: *start, len: *len }
+                }
+                Backing::Dm { minor, id, .. } => claim::Seen::Dm { minor: *minor, id: *id, need: offset.saturating_add(t.len).saturating_mul(512) },
+            });
         }
         v
     }
@@ -385,6 +406,33 @@ struct Mapped {
 }
 
 static DEVS: spin::Mutex<Vec<Mapped>> = spin::Mutex::new(Vec::new());
+
+/// w21-u: held by `BLKPG` across its [`holds`] check and the partition change, and by
+/// `DM_TABLE_LOAD` from its re-check of the devices until the table is stored (see
+/// [`claim`]). A sleeping lock: `BLKPG` writes the partition records.
+static PARTS: crate::sync::YieldLock<()> = crate::sync::YieldLock::new(());
+
+/// The partition guard (see [`PARTS`]).
+pub fn part_guard() -> crate::sync::YieldGuard<'static, ()> {
+    PARTS.lock()
+}
+
+/// What is there now, for [`claim::recheck`]: the disks, and the mapped devices given (locked).
+struct NowIs<'a>(&'a [Mapped]);
+
+impl claim::Now for NowIs<'_> {
+    fn disk(&self, disk: usize, part: u32) -> Option<(u64, u64, u64)> {
+        let d = blockdev::disk(disk).filter(|d| !d.gone)?;
+        if part == 0 {
+            Some((d.id, 0, d.bytes))
+        } else {
+            d.part(part).map(|p| (d.id, p.start, p.len))
+        }
+    }
+    fn dm(&self, minor: u32) -> Option<(u64, Option<u64>)> {
+        self.0.iter().find(|m| m.minor == minor).map(|m| (m.id, m.live.as_ref().map(|t| t.sectors * 512)))
+    }
+}
 /// Device ids (from 1 << 32: apart from the disks' `diskseq`).
 static NEXT_ID: AtomicU64 = AtomicU64::new(1 << 32);
 
@@ -1201,7 +1249,22 @@ fn load(h: &mut io::Header, buf: &mut Vec<u8>) -> i64 {
         Ok(t) => t,
         Err(e) => return e,
     };
+    // w21-u (LOW 1): the devices checked again, and the table stored, with partitions
+    // unchangeable (`BLKPG` waits for the guard) and the mapped devices locked
+    // (the disks first, without the spin lock: blockdev's own lock is taken)
+    let _parts = PARTS.lock();
+    let (disks, dms): (Vec<claim::Seen>, Vec<claim::Seen>) = t.seen().into_iter().partition(|x| matches!(x, claim::Seen::Disk { .. }));
+    let refused = |e: i64| {
+        say_refused("table", if e == claim::EINVAL { "device too small" } else { "device changed while loading" });
+        e
+    };
+    if let Err(e) = claim::recheck(&disks, &NowIs(&[])) {
+        return refused(e);
+    }
     let mut d = DEVS.lock();
+    if let Err(e) = claim::recheck(&dms, &NowIs(&d)) {
+        return refused(e);
+    }
     let i = match find(&d, h) {
         Ok(i) => i,
         Err(e) => return e,

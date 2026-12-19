@@ -7,6 +7,9 @@ extern crate alloc;
 
 /// `compat::linux::dm`'s pure modules, under the names they use for each other.
 pub mod dm {
+    // w21-u: the re-check of a table's devices before it is stored (20-K review LOW 1)
+    #[path = "../../../../src/compat/linux/dm/claim.rs"]
+    pub mod claim;
     #[path = "../../../../src/compat/linux/dm/crypt.rs"]
     pub mod crypt;
     #[path = "../../../../src/compat/linux/dm/ioctl.rs"]
@@ -20,3 +23,5 @@ pub mod fsprobe;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod claim_tests;

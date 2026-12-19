@@ -224,6 +224,9 @@ impl BlockFile {
         }
         // w20-k (review 1): a partition a mapped device reads (an unlocked BitLocker volume)
         // is not deleted or resized under it (Linux: the claim makes it busy)
+        // (w21-u: under the partition guard, so a table being loaded cannot pass the check
+        // and then map the old range: `dm::load` checks again under it)
+        let _parts = super::dm::part_guard();
         if (op == 2 || op == 3) && pno <= 15 && super::dm::holds(rdev(self.disk, pno as u32)) {
             return EBUSY;
         }

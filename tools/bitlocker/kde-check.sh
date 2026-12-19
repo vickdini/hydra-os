@@ -6,6 +6,8 @@ prep)
   s=$(lsblk -nrpo NAME,TRAN | awk '$2=="usb"{print $1}')1
   printf anaconda | cryptsetup bitlkOpen $s ps && mkfs.vfat -n BITLKSTICK /dev/mapper/ps >/dev/null && mkdir -p /tmp/pm && mount /dev/mapper/ps /tmp/pm && echo "hello from a BitLocker To Go stick" > /tmp/pm/hello-stick.txt && umount /tmp/pm; cryptsetup close ps
   printf anaconda | cryptsetup bitlkOpen /dev/sdb1 pi && mkntfs -Q -F -L BITLKDISK /dev/mapper/pi >/dev/null && mount -t ntfs-3g /dev/mapper/pi /tmp/pm && echo "hello from a BitLocker partition" > /tmp/pm/hello-disk.txt && umount /tmp/pm; cryptsetup close pi
+  # w21-u: no automount on plug-in for the test user (the replug step unlocks from Dolphin)
+  sudo -u hydra kwriteconfig6 --file kded_device_automounterrc --group General --key AutomountOnPlugin false
   echo "KDECHK prep done";;
 mounted)
   # both unlocked and mounted from Dolphin: udisks2 knows the mounts, the files read, the user writes
