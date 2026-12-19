@@ -272,14 +272,20 @@ did not arrive. It is in the trial's `\logs\bootNNN.txt`, which `hydra-trial sta
 
 ## `hydra-shot`, `hydra-remote-report`, `hydra-watchdog`
 
-- **`sudo hydra-shot FILE.png`:** reads the kernel's screen device, character device
-  1:250 (`src/compat/linux/screen.rs`), through a node it makes in a private directory.
-  - The device copies the firmware framebuffer, which the console, the login screen and the
-    Plasma session are drawn into, as a PPM.
-  - Opening it needs CAP_SYS_ADMIN.
-  - hydra-shot writes the PNG with Python's zlib.
-  - It works on the login screen, in a session and on the console.
-  - Not on a virtio-gpu (QEMU's), whose scanout is its own.
+- **`sudo hydra-shot FILE.png`:** a picture of what the screen shows, from one of two places,
+  through device nodes it makes in a private directory:
+  - While the login screen or a session shows: the display service's picture (wave 19,
+    19-B): DRM character device 226:250, Hydra's call `NR_HYDRA_SCREEN_SHOT`
+    (display-server's `kms.rs`): the framebuffer the compositor shows, linear or X-tiled,
+    with the pointer. With a GPU (the Intel display, virtio-gpu) that buffer is what the
+    display scans out; the firmware framebuffer keeps the boot logo (hydra-shot showed the
+    logo instead of the desktop on the NUC before).
+  - Otherwise (the console, the boot logo, an older display service): the kernel's screen
+    device, character device 1:250 (`src/compat/linux/screen.rs`), a copy of the firmware
+    framebuffer as a PPM.
+  - Both need CAP_SYS_ADMIN. `HYDRA_SHOT_SOURCE=drm|fb` forces one source. Not with virgl
+    (the picture is the host's).
+  - hydra-shot writes the PNG with Python's zlib; the last line says which source it used.
   - spectacle in the session was tried first, but on Hydra it hangs in its GPU setup.
 - **`hydra-remote-report [N]`:** read-only. Covers:
   - the kernel and image, boot entries and the watchdog;

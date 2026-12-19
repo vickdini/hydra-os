@@ -640,7 +640,25 @@ V:1
     sound_tree(t, s, usec)?;
 
     // udev is "running": libudev's monitor stays enabled when this exists
-    t.file(s, "/run/udev/control", "")?;
+    // w19-b begin: hydra-udev-control's socket once it runs (started by `populate`, once per
+    // boot: `udevadm control --reload` and `--ping` are answered; udisks2-inhibit, which
+    // GParted runs, stopped at its "Connection refused"); before, an empty file. What is
+    // there (the socket, or an earlier boot's) stays: it is renamed over atomically.
+    let udev_dir = t.dir(s, "/run/udev")?;
+    match s.lookup(udev_dir, b"control") {
+        Ok(_) => {}
+        Err(ENOENT) => t.file(s, "/run/udev/control", "")?,
+        Err(e) => return Err(e),
+    }
+    if let Some(b) = boot_binary(s, "/bin/hydra-udev-control.elf") {
+        t.file_bytes(s, "/usr/libexec/hydra-udev-control", &b, 0o755)?;
+    }
+    // /run is a tmpfs on Linux: udisks2-inhibit's rule of a GParted that did not end (a crash,
+    // a power cut) would otherwise hide the disks from udisks for good
+    if !UDEV_BOOT_DONE.load(core::sync::atomic::Ordering::Acquire) {
+        remove_stale(t, s, "/run/udev/rules.d", &|n| n == INHIBIT_RULES)?;
+    }
+    // w19-b end
 
     // ---- What systemd-tmpfiles creates at boot: sockets of X11 (Xwayland) and ICE ----
     let tmp_ino = t.dir(s, "/tmp")?;
@@ -881,6 +899,12 @@ fi
     }
     let hosts = alloc::format!("127.0.0.1\tlocalhost\n127.0.1.1\t{}\n::1\tlocalhost ip6-localhost ip6-loopback\n", host);
     t.file_bytes(s, "/etc/hosts", hosts.as_bytes(), 0o644)?;
+    // w19-b: and the system's host name (uname's nodename) is that name from the first
+    // preparation of the boot on, as systemd sets it from /etc/hostname: hydra-session's
+    // `hostname -F` ran only on desktop starts, so a start without a screen (or a console
+    // boot) stayed "hydra" while /etc/hosts named the installer's name, and sudo said "unable
+    // to resolve host hydra". Later preparations keep what `hostname` set meanwhile.
+    boot_hostname(&host);
     // ---- end Group G ----
     t.file_bytes(
         s,
@@ -1556,11 +1580,99 @@ pub fn populate(root: &str) -> Result<(), &'static str> {
     }
     // Access policies (Group D): the saved policy is enforced from the first setup on
     super::abac::boot_load(root);
+    start_udev_control(root);
     // No sync of its own: the changes are visible at once, and the background commit
     // writes them (most boots only give the device nodes back to root, which took a
     // second's sync before the login screen could start)
     Ok(())
 }
+
+// w19-b begin: udev's control socket, the host name
+/// udisks2-inhibit's rules file in `/run/udev/rules.d`.
+const INHIBIT_RULES: &str = "90-udisks-inhibit.rules";
+/// The first preparation of a Linux root this boot is done (the control socket's program
+/// started, a stale inhibit rule removed).
+static UDEV_BOOT_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The host name was set from `/etc/hostname` this boot.
+static HOSTNAME_SET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Starts `/usr/libexec/hydra-udev-control` (udev's control socket, `/run/udev/control`)
+/// as root in `root`, once per boot, when it is installed. A second copy finds the first
+/// answering and ends, so a start after a crash of the first is all it takes.
+fn start_udev_control(root: &str) {
+    const PROG: &str = "/usr/libexec/hydra-udev-control";
+    if UDEV_BOOT_DONE.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    if crate::fs::ZfsClient::resolve(0, alloc::format!("{}{}", root.trim_end_matches('/'), PROG).as_bytes(), true).is_err() {
+        return;
+    }
+    if let Err(e) = crate::task::spawn_linux_chroot(root, PROG, &[PROG], 0, 0) {
+        crate::kprintln!("[devices] {} not started: {}", PROG, e);
+    }
+}
+
+/// The initial UTS namespace's host name becomes `host` (`/etc/hostname`'s), once per boot.
+fn boot_hostname(host: &str) {
+    if HOSTNAME_SET.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let (_, (_, domain)) = super::extra::uts_names_of(0);
+    super::extra::uts_set(0, String::from(host), domain);
+}
+
+/// Whether udisks2-inhibit's rule (or one like it: [`super::udev_names::sets_udisks_ignore`])
+/// is in a rules file of `/run/udev/rules.d` or `/etc/udev/rules.d` of the Linux root now.
+fn udisks_inhibited() -> bool {
+    let Some(root) = LINUX_ROOT.lock().clone() else { return false };
+    let Ok(root_ino) = crate::fs::ZfsClient::resolve(0, root.as_bytes(), true) else { return false };
+    crate::fs::zfs::with_server(|s| {
+        for d in ["/run/udev/rules.d", "/etc/udev/rules.d"] {
+            let Some(dir) = lookup_path(s, root_ino, d) else { continue };
+            let mut cookie = 0;
+            loop {
+                let Ok(entries) = s.readdir(dir, cookie, 64) else { break };
+                let Some(last) = entries.last() else { break };
+                if last.next_cookie == cookie {
+                    break;
+                }
+                cookie = last.next_cookie;
+                for e in &entries {
+                    if !e.name.ends_with(b".rules") {
+                        continue;
+                    }
+                    let Ok(ino) = s.lookup(dir, &e.name) else { continue };
+                    let Ok(a) = s.getattr(ino) else { continue };
+                    if a.mode & S_IFMT != S_IFREG || a.size > 64 * 1024 {
+                        continue;
+                    }
+                    let mut buf = alloc::vec![0u8; a.size as usize];
+                    let n = s.read(ino, 0, &mut buf).unwrap_or(0);
+                    if super::udev_names::sets_udisks_ignore(&String::from_utf8_lossy(&buf[..n])) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    })
+    .unwrap_or(false)
+}
+
+/// Block device announcements `recs` as udev's rules would make them while udisks2-inhibit's
+/// rule exists (`inhibit`): `UDISKS_IGNORE=1` (the records are made without it, except the
+/// pool's disks, which have it anyway).
+fn apply_inhibit(recs: &mut [crate::lx::uevent::DevRecord], inhibit: bool) {
+    if !inhibit {
+        return;
+    }
+    for r in recs.iter_mut().filter(|r| r.subsystem == "block") {
+        if !r.props.iter().any(|(k, _)| k == "UDISKS_IGNORE") {
+            r.props.push((String::from("UDISKS_IGNORE"), String::from("1")));
+        }
+    }
+}
+// w19-b end
 
 // wave15 GE begin
 /// The CPU temperature sensors' files (`arch::thermal`): the coretemp hwmon device
@@ -2789,7 +2901,7 @@ static FLUSHES: spin::Mutex<Vec<(usize, u64)>> = spin::Mutex::new(Vec::new());
 const CHANGES_MAX: usize = 64;
 
 /// "change" for disk `idx` (partition `part`, 0: the whole disk), from the change task.
-fn announce_change(idx: usize, part: u32) {
+fn announce_change(idx: usize, part: u32, inhibit: bool) {
     let Some(d) = crate::fs::blockdev::disk(idx) else { return };
     if d.gone || d.nvme.is_some() || LINUX_ROOT.lock().is_none() {
         return;
@@ -2797,7 +2909,8 @@ fn announce_change(idx: usize, part: u32) {
     let facts = block_facts();
     let usec = crate::arch::pit::ticks() * 10_000;
     let nodes = nodes_of(&facts, idx, usec);
-    let recs: Vec<_> = nodes.iter().filter(|b| part == 0 || b.name == crate::fs::blockdev::part_name(&d.name, part)).map(|b| b.record()).collect();
+    let mut recs: Vec<_> = nodes.iter().filter(|b| part == 0 || b.name == crate::fs::blockdev::part_name(&d.name, part)).map(|b| b.record()).collect();
+    apply_inhibit(&mut recs, inhibit); // w19-b
     if !recs.is_empty() {
         crate::lx::hotplug::announce_now("change", &recs);
     }
@@ -2843,8 +2956,9 @@ pub fn run_changes() {
         let closed = core::mem::take(&mut *CLOSED.lock());
         if !closed.is_empty() {
             refresh_block_tree();
+            let inhibit = udisks_inhibited(); // w19-b
             for (idx, part) in closed {
-                announce_change(idx, part);
+                announce_change(idx, part, inhibit);
             }
             continue;
         }
@@ -2853,7 +2967,12 @@ pub fn run_changes() {
             if q.is_empty() { None } else { Some(q.remove(0)) }
         };
         match next {
-            Some((action, r)) => {
+            Some((action, mut r)) => {
+                // w19-b: udisks2-inhibit's rule read again (`udevadm trigger` follows each
+                // `udevadm control --reload`; its "change" requests come this way)
+                if r.iter().any(|x| x.subsystem == "block") {
+                    apply_inhibit(&mut r, udisks_inhibited());
+                }
                 crate::lx::hotplug::announce_now(action, &r);
             }
             None => break,

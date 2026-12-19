@@ -1,11 +1,17 @@
 #!/bin/bash
 # hydra-shot FILE.png: a picture of the screen, from an ssh session (wave 16, group 16-R).
 #
-# Reads Hydra's screen device (character device 1:250: the framebuffer the console, the
-# login screen and the Plasma session are drawn into, as a PPM), through a node made in a
-# private directory, and writes it as a PNG (Python's zlib, no packages). Works on the login
-# screen, in a session and on the text console. Root only (sudo): the kernel allows the
-# device to CAP_SYS_ADMIN only. The file belongs to the caller (SUDO_USER).
+# What the screen shows comes from one of two places, both read through device nodes made
+# in a private directory (the picture is written as a PNG with Python's zlib, no packages):
+# - w19-b: while the login screen or a Plasma session shows, the display service's picture
+#   (DRM character device 226:250, its call NR_HYDRA_SCREEN_SHOT: the framebuffer the
+#   compositor shows, with the pointer). With a GPU (the Intel display, virtio-gpu) that
+#   buffer is what the display scans out, and the firmware framebuffer below still holds
+#   the boot logo: hydra-shot showed the logo instead of the desktop on the NUC.
+# - otherwise (the text console, the boot logo, an older display service) Hydra's screen
+#   device (character device 1:250: the firmware framebuffer, as a PPM).
+# Root only (sudo): the kernel and the display service allow both to CAP_SYS_ADMIN only.
+# The file belongs to the caller (SUDO_USER). HYDRA_SHOT_SOURCE=drm|fb forces one source.
 #
 # (spectacle in the session was tried first: on Hydra it hangs in its GPU setup.)
 set -u
@@ -15,11 +21,56 @@ die() { echo "hydra-shot: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "root only (sudo hydra-shot FILE.png)"
 out=$1
 case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
+src=${HYDRA_SHOT_SOURCE:-}
 tmp=$(mktemp -d /tmp/hydra-shot.XXXXXX) || exit 1
 trap 'rm -rf "$tmp"' EXIT
 chmod 700 "$tmp"
-mknod -m 600 "$tmp/screen" c 1 250 || die "could not make the device node"
-cat "$tmp/screen" > "$tmp/shot.ppm" 2>"$tmp/err" || die "the screen device did not open ($(cat "$tmp/err")): a kernel without it?"
+from=
+if [ "$src" != fb ]; then
+    mknod -m 600 "$tmp/drm" c 226 250 || die "could not make the device node"
+    # rc 0: the picture; 3: the display service has none now (console, boot logo, display
+    # off) or no such call; other: an error
+    python3 - "$tmp/drm" "$tmp/shot.ppm" 2>"$tmp/err" <<'PY'
+import ctypes, errno, fcntl, os, struct, sys
+NR = 0xF0
+def ioc(size):  # DRM_IOWR(NR, size)
+    return (3 << 30) | (size << 16) | (0x64 << 8) | NR
+try:
+    fd = os.open(sys.argv[1], os.O_RDWR | os.O_CLOEXEC)
+except OSError as e:
+    print("no display service picture (%s)" % e.strerror, file=sys.stderr)
+    sys.exit(3)
+def call(buf, length, flags):
+    arg = bytearray(struct.pack("<QQIIII", ctypes.addressof(buf) if buf is not None else 0, length, 0, 0, flags, 0))
+    r = fcntl.ioctl(fd, ioc(len(arg)), arg, True)
+    _, _, w, h, _, _ = struct.unpack("<QQIIII", arg)
+    return r, w, h
+try:
+    _, w, h = call(None, 0, 1)
+    buf = ctypes.create_string_buffer(w * h * 3)
+    r, w2, h2 = call(buf, w * h * 3, 1)
+except OSError as e:
+    print("display service: %s" % e.strerror, file=sys.stderr)
+    sys.exit(3 if e.errno in (errno.ENODATA, errno.ENOTTY, errno.EINVAL, errno.EOPNOTSUPP, errno.ENXIO, errno.ENODEV) else 1)
+if r != 1 or (w2, h2) != (w, h):
+    print("display service: the screen changed meanwhile", file=sys.stderr)
+    sys.exit(1)
+with open(sys.argv[2], "wb") as f:
+    f.write(b"P6\n%d %d\n255\n" % (w, h))
+    f.write(buf.raw)
+PY
+    rc=$?
+    case $rc in
+    0) from=drm ;;
+    3) [ "$src" = drm ] && die "$(cat "$tmp/err")" ;;
+    *) die "$(cat "$tmp/err")" ;;
+    esac
+fi
+if [ -z "$from" ]; then
+    mknod -m 600 "$tmp/screen" c 1 250 || die "could not make the device node"
+    cat "$tmp/screen" > "$tmp/shot.ppm" 2>"$tmp/err" || die "the screen device did not open ($(cat "$tmp/err")): a kernel without it?"
+    from=fb
+fi
 python3 - "$tmp/shot.ppm" "$tmp/shot.png" <<'PY' || die "could not convert the picture"
 import struct, sys, zlib
 data = open(sys.argv[1], "rb").read()
@@ -39,4 +90,4 @@ print("%dx%d" % (w, h))
 PY
 cp "$tmp/shot.png" "$out" || exit 1
 [ -n "${SUDO_USER:-}" ] && chown "$SUDO_USER" "$out"
-echo "hydra-shot: $out ($(stat -c %s "$out") bytes)"
+echo "hydra-shot: $out ($(stat -c %s "$out") bytes, from the $( [ $from = drm ] && echo "display service" || echo "framebuffer"))"

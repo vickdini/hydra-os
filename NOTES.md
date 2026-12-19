@@ -33,3 +33,20 @@ Files outside 18-D's own area that 18-D changed (all small, marked `w18-d`):
   `userland/drivers/hydra-shell/src/linux.rs` (`linux prof ioexempt on|off|all|urgent`,
   `PROF_IOEXEMPT` = 11), `src/lx/mod.rs` (comment), host-t29 fakes (`spawn_clone_prepared`,
   `clone_prepare`, `finish_clone`), host-t32 stub `current_is_urgent`.
+
+## w19-b (19-B, udev control socket, hydra-shot, host name)
+
+Files outside 19-B's own area that 19-B changed (small, marked `w19-b`):
+
+- `userland/drivers/display-server/src/kms.rs`: Hydra's own DRM call `NR_HYDRA_SCREEN_SHOT`
+  (0xF0, `CAP_SYS_ADMIN`): the scanout (linear or X-tiled, with the cursor) as RGB, written
+  in 512 KiB parts; allowed on the render node too. `main.rs`: DRM minor 250 opens a file
+  like a render node (never master) on every device, for hydra-shot. Host tests in
+  `tests/host-w14-v/src/gpu_tests.rs`.
+- `src/lx/magic.rs`: a `/sys/devices/**/uevent` node reopened write-only through
+  `/proc/self/fd/N` (systemd 259's `udevadm trigger`) opens the kernel's uevent request
+  device (`devices::uevent_file`) instead of the pool file; host-t30 stub `uevent_file`.
+- `Makefile`: `esp/bin/hydra-udev-control.elf` (from `userland/hydra-udev/`).
+- New suite test `tests/linux/udevctl_test.c` (esp/bin/udevctl.elf, root): for
+  `scratch/run_suite.py` add `udevctl` to EXTRA_TESTS and a line like devnull's run with
+  `echo hydra|sudo -S`.

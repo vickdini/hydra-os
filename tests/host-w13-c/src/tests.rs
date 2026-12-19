@@ -179,3 +179,18 @@ fn concurrent_readers_never_see_a_dip() {
     assert!(reader.join().unwrap() > 0);
     assert_eq!(t.total(400, &[400]).rchar, want);
 }
+
+// w19-b: udisks2-inhibit's rule (the kernel honours UDISKS_IGNORE while it exists)
+#[test]
+fn udisks_inhibit_rule() {
+    use crate::udev_names::sets_udisks_ignore;
+    assert!(sets_udisks_ignore("SUBSYSTEM==\"block\", ENV{UDISKS_IGNORE}=\"1\"\n"));
+    assert!(sets_udisks_ignore("# udisks2-inhibit\n\nSUBSYSTEM==\"block\",ENV{UDISKS_IGNORE}=\"1\""));
+    assert!(sets_udisks_ignore("ENV{UDISKS_IGNORE}=\"1\", SUBSYSTEM==\"block\", TAG+=\"x\""));
+    assert!(!sets_udisks_ignore("# SUBSYSTEM==\"block\", ENV{UDISKS_IGNORE}=\"1\""));
+    assert!(!sets_udisks_ignore("SUBSYSTEM==\"block\", KERNEL==\"sda*\", ENV{UDISKS_IGNORE}=\"1\""));
+    assert!(!sets_udisks_ignore("SUBSYSTEM==\"block\", ENV{UDISKS_IGNORE}=\"0\""));
+    assert!(!sets_udisks_ignore("SUBSYSTEM==\"input\", ENV{UDISKS_IGNORE}=\"1\""));
+    assert!(!sets_udisks_ignore("ENV{UDISKS_IGNORE}==\"1\", SUBSYSTEM==\"block\""));
+    assert!(!sets_udisks_ignore(""));
+}

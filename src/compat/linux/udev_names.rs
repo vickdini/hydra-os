@@ -62,3 +62,53 @@ pub fn generic_part_name(name: &str) -> bool {
     let n = name.trim().to_ascii_lowercase();
     GENERIC.iter().any(|g| *g == n)
 }
+
+// w19-b begin: udisks2-inhibit's rule
+/// Whether udev rules text `rules` has a rule that sets `ENV{UDISKS_IGNORE}="1"` on every
+/// block device: matched on `SUBSYSTEM=="block"` alone (any other match key and the rule is
+/// not taken), as udisks2-inhibit writes it (`/run/udev/rules.d/90-udisks-inhibit.rules`:
+/// `SUBSYSTEM=="block", ENV{UDISKS_IGNORE}="1"`) while GParted runs, so udisks mounts
+/// nothing meanwhile. Hydra has no udev rules engine: the kernel adds the property to the
+/// block devices' announcements while such a rule exists (`devices.rs`).
+pub fn sets_udisks_ignore(rules: &str) -> bool {
+    rules.lines().any(|line| {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return false;
+        }
+        let (mut block, mut ignore, mut other_match) = (false, false, false);
+        for tok in line.split(',') {
+            let tok = tok.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            // KEY OP "VALUE": the operator is the first of == != += -= := =
+            let Some(op_at) = tok.find(['=', '!', '+', '-', ':']) else {
+                other_match = true;
+                continue;
+            };
+            let (key, rest) = tok.split_at(op_at);
+            let (op, value) = if let Some(v) = rest.strip_prefix("==") {
+                ("==", v)
+            } else if let Some(v) = rest.strip_prefix("!=") {
+                ("!=", v)
+            } else if let Some(v) = rest.strip_prefix("+=").or_else(|| rest.strip_prefix("-=")).or_else(|| rest.strip_prefix(":=")) {
+                ("+=", v)
+            } else if let Some(v) = rest.strip_prefix('=') {
+                ("=", v)
+            } else {
+                other_match = true;
+                continue;
+            };
+            let (key, value) = (key.trim(), value.trim().trim_matches('"'));
+            match op {
+                "==" if key == "SUBSYSTEM" && value == "block" => block = true,
+                "==" | "!=" => other_match = true,
+                "=" if key == "ENV{UDISKS_IGNORE}" && value == "1" => ignore = true,
+                _ => {}
+            }
+        }
+        block && ignore && !other_match
+    })
+}
+// w19-b end

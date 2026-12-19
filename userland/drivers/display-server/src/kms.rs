@@ -49,6 +49,22 @@ pub const EINVAL: i64 = -22;
 pub const ENOTTY: i64 = -25;
 pub const ENOSPC: i64 = -28;
 pub const EOPNOTSUPP: i64 = -95;
+/// w19-b: `ENODATA`: the screen does not show a picture of this device now.
+pub const ENODATA: i64 = -61;
+/// w19-b: Hydra's own call, `DRM_IOWR(0xF0, struct hydra_screen_shot)` (32 bytes: `u64
+/// data`, `u64 len`, out `u32 width`, `u32 height`, in `u32 flags`, `u32` 0), on the card
+/// and render nodes, `CAP_SYS_ADMIN` only: the picture the screen shows (the scanout, and
+/// with flag 1 the cursor over it) as `width * height` RGB pixels, 3 bytes each, rows top
+/// to bottom, written to `data`; `len` smaller than that: only the size is answered (0).
+/// Answers 1 when the picture was written, `ENODATA` while the screen does not show this
+/// device's picture (the console, the boot logo, the display off, no framebuffer: the
+/// firmware framebuffer is the screen then), `EOPNOTSUPP` for a picture only the host has
+/// (virgl). `hydra-shot` uses it: with a GPU (virtio-gpu, the Intel display) the scanout is
+/// the compositor's buffer, not the firmware framebuffer the kernel's screen device reads.
+pub const NR_HYDRA_SCREEN_SHOT: u64 = 0xF0;
+/// w19-b: the picture's bytes written to the caller at a time (`lx::client_mem`'s limit is
+/// 1 MiB).
+const SHOT_COPY: usize = 512 * 1024;
 
 /// Object ids (one id space for every KMS object, as in Linux).
 pub const CRTC_ID: u32 = 40;
@@ -171,6 +187,80 @@ pub fn flush_rect(base: *mut u8, size: u64, offset: u64, pitch: u32, w: u32, h: 
     unsafe { core::arch::x86_64::_mm_mfence() };
 }
 // wave14 GI end
+
+// w19-b begin
+/// A framebuffer's layout for [`screen_rgb`].
+#[derive(Clone, Copy)]
+pub struct ShotSrc {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub offset: u32,
+    pub tiled: bool,
+}
+
+/// The `wh` picture the screen shows of framebuffer `fb` (its memory at `base`, `size` bytes)
+/// from `xy` on, as RGB bytes ([`NR_HYDRA_SCREEN_SHOT`]): XRGB/ARGB8888 pixels (bytes B, G,
+/// R, x), linear or X-tiled (tiles of 512 bytes by 8 lines, row-major, no swizzling, as
+/// `i915.rs` sets them up); outside the framebuffer black. `cursor`: its premultiplied ARGB
+/// image (`ptr`, `len`, `w`, `h`; `w * 4` bytes a line) blended over at its top left `x, y`.
+///
+/// # Safety
+/// `base` must be valid for `size` bytes, and the cursor's `ptr` for its `len`.
+pub unsafe fn screen_rgb(base: *const u8, size: u64, fb: ShotSrc, xy: (u32, u32), wh: (u32, u32), cursor: Option<(*const u8, u64, u32, u32, i32, i32)>) -> Vec<u8> {
+    let (w, h) = (wh.0 as usize, wh.1 as usize);
+    let mut out = alloc::vec![0u8; w * h * 3];
+    let tiles_per_row = (fb.pitch / 512) as u64;
+    for y in 0..h {
+        let sy = y as u64 + xy.1 as u64;
+        if sy >= fb.height as u64 {
+            break;
+        }
+        let row = &mut out[y * w * 3..(y + 1) * w * 3];
+        for x in 0..w {
+            let sx = x as u64 + xy.0 as u64;
+            if sx >= fb.width as u64 {
+                break;
+            }
+            let bx = sx * 4;
+            let off = if fb.tiled {
+                ((sy / 8) * tiles_per_row + bx / 512) * 4096 + (sy % 8) * 512 + bx % 512
+            } else {
+                fb.offset as u64 + sy * fb.pitch as u64 + bx
+            };
+            if off + 4 > size {
+                continue;
+            }
+            // SAFETY: inside the buffer (checked above)
+            let p = unsafe { core::slice::from_raw_parts(base.add(off as usize), 4) };
+            row[x * 3..x * 3 + 3].copy_from_slice(&[p[2], p[1], p[0]]);
+        }
+    }
+    if let Some((cp, clen, cw, ch, cx, cy)) = cursor {
+        for j in 0..ch as i64 {
+            let y = cy as i64 + j;
+            if y < 0 || y >= h as i64 {
+                continue;
+            }
+            for i in 0..cw as i64 {
+                let x = cx as i64 + i;
+                let o = ((j * cw as i64 + i) * 4) as u64;
+                if x < 0 || x >= w as i64 || o + 4 > clen {
+                    continue;
+                }
+                // SAFETY: inside the cursor's buffer (checked above)
+                let c = unsafe { core::slice::from_raw_parts(cp.add(o as usize), 4) };
+                let a = c[3] as u32;
+                let d = &mut out[(y as usize * w + x as usize) * 3..][..3];
+                for (k, src) in [c[2], c[1], c[0]].into_iter().enumerate() {
+                    d[k] = (src as u32 + d[k] as u32 * (255 - a) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+    out
+}
+// w19-b end
 
 // wave14 GV begin
 /// A graphics device that shows host resources (`main.rs`: the virtio-gpu driver through
@@ -1562,6 +1652,54 @@ impl Kms {
         }
     }
 
+    // w19-b begin
+    /// [`NR_HYDRA_SCREEN_SHOT`].
+    fn screen_shot(&mut self, env: &dyn Env, b: &mut [u8]) -> Result<i64, i64> {
+        if !env.privileged() {
+            return Err(EACCES);
+        }
+        if !self.shown() || self.dpms != 0 || self.screen.logo_held() {
+            return Err(ENODATA);
+        }
+        let fb = self.scanout.clone().ok_or(ENODATA)?;
+        if fb.bo.res3d.load(Ordering::Relaxed) != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        let (w, h) = (self.width, self.height);
+        put32(b, 16, w);
+        put32(b, 20, h);
+        let (data, len, flags) = (get64(b, 0), get64(b, 8), get32(b, 24));
+        let need = w as u64 * h as u64 * 3;
+        if data == 0 || len < need {
+            return Ok(0);
+        }
+        // A buffer the render engine drew went to memory past the CPU's caches: lines the CPU
+        // holds from before (its zeroing) are dropped first
+        if fb.gpu_drawn {
+            let rows = if fb.tiled { fb.height.next_multiple_of(8) } else { fb.height };
+            let end = (fb.offset as u64 + fb.pitch as u64 * rows as u64).min(fb.bo.size);
+            let base = fb.bo.mem.ptr() as u64;
+            let mut a = base & !63;
+            while a < base + end {
+                // SAFETY: inside the buffer's mapping
+                unsafe { core::arch::x86_64::_mm_clflush(a as *const u8) };
+                a += 64;
+            }
+            // SAFETY: a fence, no memory access
+            unsafe { core::arch::x86_64::_mm_mfence() };
+        }
+        let cur = if flags & 1 != 0 { self.cursor_bo.as_ref().map(|(bo, cw, ch)| (bo.clone(), *cw, *ch)) } else { None };
+        let cursor = cur.as_ref().map(|(bo, cw, ch)| (bo.mem.ptr() as *const u8, bo.size, *cw, *ch, self.cursor.0, self.cursor.1));
+        // SAFETY: the framebuffer's and cursor's memory live while `fb` and `cur` are held
+        let pic = unsafe { screen_rgb(fb.bo.mem.ptr(), fb.bo.size, ShotSrc { width: fb.width, height: fb.height, pitch: fb.pitch, offset: fb.offset, tiled: fb.tiled }, self.crtc_xy, (w, h), cursor) };
+        // (in parts: the kernel copies at most 1 MiB to a caller at a time)
+        for (i, part) in pic.chunks(SHOT_COPY).enumerate() {
+            env.copy_out(data + (i * SHOT_COPY) as u64, part)?;
+        }
+        Ok(1)
+    }
+    // w19-b end
+
     /// Properties of an object: (ids, values).
     fn object_props(&self, obj: u32) -> Option<(Vec<u32>, Vec<u64>)> {
         match obj {
@@ -1691,10 +1829,11 @@ impl Kms {
         // wave14 GR: with the Intel render engine the render node speaks i915, and so does
         // the card node (KWin's GBM and EGL run crocus on it, as on Linux), next to KMS
         let i915 = self.i915.is_some();
-        if render && !matches!(nr, 0x00 | 0x09 | 0x0c | 0x2d | 0x2e | 0x41..=0x4B) && !(i915 && matches!(nr, 0x40..=0x7F | 0xBF..=0xCF)) {
+        if render && !matches!(nr, 0x00 | 0x09 | 0x0c | 0x2d | 0x2e | 0x41..=0x4B | NR_HYDRA_SCREEN_SHOT) && !(i915 && matches!(nr, 0x40..=0x7F | 0xBF..=0xCF)) {
             return Err(EACCES);
         }
         match nr {
+            NR_HYDRA_SCREEN_SHOT => self.screen_shot(env, b), // w19-b
             // wave14 GR begin
             0x40..=0x7F if i915 => self.i915_ioctl(env, id, nr, b),
             // (the syncobj calls; on the card node not GETFB2, 0xCE, nor the lease calls)

@@ -6,8 +6,12 @@
 //! display service draw into) into a binary PPM (`P6`, 8-bit RGB); reads return that file
 //! from the start, then end of file. Nothing is written to the screen.
 //!
-//! A virtio-gpu (QEMU) shows its own scanout buffers, not the firmware framebuffer: there the
-//! picture is the firmware framebuffer's last contents.
+//! A GPU (virtio-gpu in QEMU, the Intel display on real computers) scans out the
+//! compositor's own buffers, not the firmware framebuffer: there the picture is the firmware
+//! framebuffer's last contents (often the boot logo). While a session or the login screen
+//! shows, `hydra-shot` therefore asks the display service first (w19-b: DRM device 226:250,
+//! `NR_HYDRA_SCREEN_SHOT` in display-server's `kms.rs`) and reads this device only for the
+//! console and the boot logo.
 
 use alloc::string::String;
 use alloc::sync::Arc;

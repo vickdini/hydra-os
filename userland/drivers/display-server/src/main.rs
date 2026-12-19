@@ -590,6 +590,9 @@ fn serve(c: &LxCall, page: *mut u8) -> Answer {
 fn open_file(cx: &Cx) -> i64 {
     let minor = (cx.c.dev & 0xFF) | ((cx.c.dev >> 12) & 0xFFF00);
     let render = minor == 128 && KMS.lock().as_ref().is_some_and(|k| k.virgl() || k.i915()); // wave14 GR: or i915
+    // w19-b: minor 250 (no node: hydra-shot makes one) is a file for the screen picture
+    // (`NR_HYDRA_SCREEN_SHOT`), never master, as a render node is, on every device
+    let render = render || minor == 250;
     if minor != 0 && !render {
         return ENXIO;
     }

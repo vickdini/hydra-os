@@ -275,6 +275,10 @@ pub mod fs {
 }
 
 pub mod task {
+    /// *stub* (w19-b: devices.rs starts hydra-udev-control): nothing is started here.
+    pub fn spawn_linux_chroot(_root: &str, _exe: &str, _args: &[&str], _uid: u32, _gid: u32) -> Result<TaskId, alloc::string::String> {
+        Err(alloc::string::String::from("host test"))
+    }
     /// *stub* The running thread (`snd`'s driver thread boost reads it).
     pub static CURRENT_TID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -485,6 +489,12 @@ pub mod compat {
         /// *stub*
         pub mod extra {
             pub(crate) use crate::fake::reapply_priority;
+            /// *stub* (w19-b: devices.rs sets the host name from /etc/hostname)
+            pub fn uts_names_of(_pid: u64) -> (u64, (alloc::string::String, alloc::string::String)) {
+                (0, (alloc::string::String::from("hydra"), alloc::string::String::from("localdomain")))
+            }
+            /// *stub*
+            pub fn uts_set(_id: u64, _host: alloc::string::String, _domain: alloc::string::String) {}
         }
 
         /// *stub* The one item `devices.rs` reads from the pseudo-file module.
