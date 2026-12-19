@@ -297,3 +297,8 @@ KVM, 2 vCPUs, 1920x1080, `scratch/d/meas.sh`, base (204e581c) and new (97941292)
 The target (no freeze over 100 ms while Firefox starts) is nearly met: 2-3 remain, the
 longest about 0.2 s. KDE's start time is unchanged within the noise.
 
+After review 2 (7a34bf0e), one pair on the same ISO with the runtime switch
+(`linux prof ioexempt off` = the exclusion as before, `on` = the default), Firefox first
+start: off 72 freezes over 100 ms (p90 76 ms, p99 205 ms, longest 376 ms), on 0 (p90 9.9 ms,
+p99 23 ms, longest 97 ms). KDE start: 29.4 / 30.2 / 29.5 s.
+
