@@ -843,4 +843,42 @@ fn a_caller_retired_before_its_call_waits_for_the_answer() {
     assert_eq!(*got.lock().unwrap(), Some(7), "the answer");
     s.x.lx(|t| assert!(t.reqs.iter().all(|r| r.state == RState::Free)));
 }
+/// Review 2: the answer to a request its caller gave up while it was served (`ABANDONED`)
+/// frees it and wakes nobody (no direct switch to a task that does not exist); a pending
+/// one completed later likewise.
+#[test]
+fn answers_to_abandoned_requests_free_them() {
+    let sim = world();
+    let mode = StdArc::new(StdAtomicU64::new(0));
+    let m2 = mode.clone();
+    let id = StdArc::new(StdAtomicU64::new(0));
+    let i2 = id.clone();
+    let s = start(&sim, LXS_TEST, 300, 1, true, handler(move |s| {
+        i2.store(s.call.id, Ordering::Release);
+        // the caller gives the call up while it is served
+        let x = svc::host(svc::host_of(LXS_TEST)).unwrap();
+        x.lx(|t| t.reqs.iter_mut().filter(|r| r.id == s.call.id).for_each(|r| r.client = crate::lx::ABANDONED));
+        if m2.load(Ordering::Acquire) == 0 { (7, 0) } else { (0, LX_REPLY_PENDING) }
+    }));
+    for m in 0..2 {
+        mode.store(m, Ordering::Release);
+        let tid = 131 + m;
+        let done = StdArc::new(StdAtomicU64::new(0));
+        let d2 = done.clone();
+        sim.spawn(Task::linux(tid, 130), move || {
+            crate::world::bkl_enter();
+            let _ = forward(&frame(LX_TEST_NR, [LX_TEST_PENDING, 0, 0, 0, 0, 0]));
+            d2.store(1, Ordering::Release);
+        });
+        sim.run_others();
+        if m == 1 {
+            // pending: the service completes it later
+            assert_eq!(complete_as_kernel(id.load(Ordering::Acquire), 5), 0);
+            sim.run_others();
+        }
+        s.x.lx(|t| assert!(t.reqs.iter().all(|r| r.state == RState::Free), "freed by its answer ({m})"));
+        assert_eq!(done.load(Ordering::Acquire), 0, "nobody woken ({m})");
+        assert!(sim.with_task(tid, |t| t.state == crate::task::TaskState::Blocked));
+    }
+}
 // w19-a end

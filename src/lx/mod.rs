@@ -1281,7 +1281,7 @@ fn take_queued(x: &Host, s: &mut svc::Lx, wi: usize) -> bool {
 /// died, or took its answer).
 /// w19-a (review 1, L2): the caller of a request it gave up (no task has this ID): the
 /// answer path finds no caller to wake and frees the request, as for a caller that died.
-const ABANDONED: u64 = u64::MAX;
+pub(super) const ABANDONED: u64 = u64::MAX;
 
 fn free_if(x: &Host, id: u64, state: RState) {
     x.lx(|s| {
@@ -2645,7 +2645,9 @@ pub fn delivery_maybe() -> bool {
 /// The thread that made request `id` (served or pending), for the object primitives.
 fn client_of(id: u64) -> Option<u64> {
     let x = svc::host(lx_req_svc(id))?;
-    x.lx(|s| s.reqs.iter().find(|r| r.id == id && matches!(r.state, RState::Delivered | RState::Pending)).map(|r| r.client))
+    // (w19-a, review 2: an abandoned request has no caller: its memory, descriptors and
+    // identity are nobody's, ESRCH as for a caller that died)
+    x.lx(|s| s.reqs.iter().find(|r| r.id == id && matches!(r.state, RState::Delivered | RState::Pending)).map(|r| r.client)).filter(|&c| c != ABANDONED)
 }
 
 /// The calling task's ID, process and host id, if it is a service's process.
@@ -2857,7 +2859,10 @@ fn reply_recv_as(x: &'static Host, me: u64, my_idx: usize, result: i64, flags: u
     if interrupted != 0 {
         note_to(x.id, LX_NOTE_INTERRUPT, interrupted, 0, 0);
     }
-    if client != 0 {
+    if client == ABANDONED {
+        // w19-a (review 2): its caller gave the call up: nobody takes the answer
+        free_if(x, id, RState::Done);
+    } else if client != 0 {
         // Straight back to the caller, unless a call was delivered to this worker meanwhile;
         // otherwise the caller is woken the ordinary way
         let switched = !next && x86_64::instructions::interrupts::without_interrupts(|| direct_to(client, hint, Some(&x.has_work[wi]), nobkl));
@@ -2940,6 +2945,11 @@ fn complete_as_kernel(id: u64, result: i64) -> i64 {
     });
     let Some(client) = client else { return EINVAL };
     if client == 0 {
+        return 0;
+    }
+    if client == ABANDONED {
+        // w19-a (review 2): its caller gave the call up
+        free_if(x, id, RState::Done);
         return 0;
     }
     let mut sched = crate::task::SCHEDULER.lock();

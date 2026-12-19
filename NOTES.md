@@ -66,3 +66,12 @@ Files outside 19-A's own area that 19-A changed (marked `w19-a`):
   nanosleep, `SYS_SVC_*` hand-off waits) still die where they sit, as before: whatever
   their kernel stack holds stays held (for poll and futex waits the hupkill test checks
   that the socket is still closed).
+- Review 2: an answer (or a later completion) to an `ABANDONED` request frees it without a
+  direct switch or wake; `client_of` treats an abandoned caller as gone (ESRCH for the
+  service's memory, descriptor and identity calls); a direct call made while serving a
+  request whose caller gave up or no longer exists is refused with EINTR (`dcall::identity`:
+  it would carry no identity, uid 0). Checked (L3): the services' descriptor installs that
+  fail (ESRCH) free what they made: lx-ipc's unix sockets (socket, socketpair, accept puts the
+  connection back in the queue), pipes/FIFOs (`forget`), eventfd, and lx-net's inet sockets
+  (`closed` + `free`); the others (signalfd, timerfd, pidfd, mqueue, netlink, packet,
+  vfs-server's FUSE, linux-server) were not audited one by one.

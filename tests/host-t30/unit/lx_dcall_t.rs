@@ -81,6 +81,36 @@ fn a_direct_call_made_for_a_program_carries_its_identity() {
     assert_eq!(svc_op(4, 0, 0, 0), -14);
 }
 
+/// w19-a (review 2): a direct call made while serving a request its caller gave up has no
+/// program to act for: refused (it would carry no identity: uid 0); the program's memory
+/// is nobody's either.
+#[test]
+fn a_direct_call_for_an_abandoned_request_is_refused() {
+    let sim = world();
+    start(&sim, LXS_TEST, 300, 1, true, handler(move |_| (0, 0)));
+    let got = StdArc::new(StdMutex::new(Vec::new()));
+    let g2 = got.clone();
+    start(&sim, LXS_LINUX, 200, 1, true, handler(move |s| {
+        let x = svc::host(svc::host_of(LXS_LINUX)).unwrap();
+        let set = |c: u64| x.lx(|t| t.reqs.iter_mut().filter(|r| r.id == s.call.id).for_each(|r| r.client = c));
+        set(crate::lx::ABANDONED);
+        let inp = [5u8];
+        let mut out = [0u8; 8];
+        let r = dcall(s.tid, 0, [LXS_TEST as u64, 9, inp.as_ptr() as u64, 1, out.as_mut_ptr() as u64, 8], true);
+        let mut b = [0u8; 1];
+        let m = crate::lx::client_mem(crate::lx::MemOp::Read, s.call.id, inp.as_ptr() as u64, 1, b.as_mut_ptr() as u64);
+        // a caller that no longer exists: refused too
+        set(999);
+        let r2 = dcall(s.tid, 0, [LXS_TEST as u64, 9, inp.as_ptr() as u64, 1, out.as_mut_ptr() as u64, 8], true);
+        set(100);
+        g2.lock().unwrap().push((r, m, r2));
+        (1, 0)
+    }));
+    crate::world::bkl_enter();
+    assert_eq!(crate::lx::forward(&frame(LX_NULL_NR, [0; 6])), Some(1));
+    assert_eq!(got.lock().unwrap()[0], (EINTR, -3, EINTR));
+}
+
 #[test]
 fn direct_calls_that_are_refused() {
     let sim = world();
