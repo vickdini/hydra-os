@@ -93,6 +93,13 @@ class Watcher:
         drive = path_of(self.prop(path, BLOCK, "Drive"))
         if drive == "/":
             return False
+        if DRIVE not in self.props.get(drive, {}):
+            # (the drive not announced yet: asked directly)
+            try:
+                p = dbus.Interface(self.bus.get_object(UD, drive), "org.freedesktop.DBus.Properties").GetAll(DRIVE)
+                self.props.setdefault(drive, {})[DRIVE] = dict(p)
+            except dbus.DBusException:
+                return False
         return bool(self.prop(drive, DRIVE, "Removable", False)) or self.prop(drive, DRIVE, "ConnectionBus", "") == "usb"
 
     def added(self, path, ifs):
