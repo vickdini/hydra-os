@@ -45,6 +45,10 @@ pub fn sys_firmware(name: u64, buf: u64, cap: u64) -> i64 {
         Err(e) => return e,
     };
     let Ok(name) = core::str::from_utf8(&nb[..n]) else { return EINVAL };
+    // w21-w: the Wi-Fi settings file (polled by the driver: no log line per read)
+    if name == crate::ipc::protocol::WIFI_CONF_NAME {
+        return wifi_conf(buf, cap);
+    }
     if !valid_name(name) {
         return EINVAL;
     }
@@ -79,3 +83,39 @@ pub fn sys_firmware(name: u64, buf: u64, cap: u64) -> i64 {
     ENOENT
 }
 // w20-w end
+
+// w21-w begin
+/// The Wi-Fi settings file below the Ubuntu root.
+const WIFI_CONF: &str = "/ubuntu/etc/hydra/wifi.conf";
+
+/// Whether the settings file was there at the last read (it is logged when it appears).
+static WIFI_CONF_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `SYS_FIRMWARE(WIFI_CONF_NAME, ..)`: `/etc/hydra/wifi.conf` of the Ubuntu root (a plain
+/// file of at most `WIFI_CONF_MAX` bytes) -> its size, `-ENOENT` when there is none.
+fn wifi_conf(buf: u64, cap: u64) -> i64 {
+    use core::sync::atomic::Ordering;
+    if !crate::ipc::service::is_online(ENDPOINT_ZFS_SERVER) {
+        return EAGAIN;
+    }
+    let max = crate::ipc::protocol::WIFI_CONF_MAX;
+    let mut data = alloc::vec::Vec::new();
+    if data.try_reserve_exact(max).is_err() {
+        return ENOMEM;
+    }
+    data.resize(max, 0);
+    let Ok(got) = crate::fs::ZfsClient::read_file_by_path(WIFI_CONF, &mut data) else {
+        WIFI_CONF_SEEN.store(false, Ordering::Relaxed);
+        return ENOENT;
+    };
+    let got = got.min(max);
+    if !WIFI_CONF_SEEN.swap(true, Ordering::Relaxed) {
+        crate::kprintln!("[firmware] /etc/hydra/wifi.conf ({} bytes) for the Wi-Fi driver", got);
+    }
+    let take = got.min(cap as usize);
+    if let Err(e) = crate::lx::copy::write_user(buf, &data[..take]) {
+        return e;
+    }
+    got as i64
+}
+// w21-w end

@@ -48,7 +48,7 @@ use hydra_rt::protocol::*;
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
 
 use crate::iface::{iface, GLOBAL_INTERFACE};
-use crate::nic::{CARDS, ETH0, USB0};
+use crate::nic::{CARDS, ETH0, USB0, WLAN0};
 use crate::net::dhcp::{DhcpClient, DhcpState};
 use crate::net::dns::{Lookup, LookupTimer};
 
@@ -130,11 +130,12 @@ struct State {
     /// Next poll of the card without an interrupt.
     next_poll: u64,
     /// wave16 GN: next look at the cards that come and go (DHCP retries, the default
-    /// route), and next status request to `usb0`'s driver while it has an adapter (without
-    /// one it is asked only when its doorbell rings: `usb_check`).
+    /// route), and next status request to each such card's driver while it has an adapter
+    /// (without one it is asked only when its doorbell rings: `hp_check`); w21-w: per card
+    /// (`usb0`, `wlan0`).
     next_cards: u64,
-    next_link_usb: u64,
-    usb_check: bool,
+    next_link_hp: [u64; CARDS],
+    hp_check: [bool; CARDS],
     /// wave16 GN: `IFACE_SEQ` at the last doorbell, the default route's card last logged.
     seq_rung: u64,
     default: Option<usize>,
@@ -982,14 +983,18 @@ fn background(st: &mut State, poll_nic: [bool; CARDS]) {
     // wave16 GN: the adapters that come and go
     // (asked only when its doorbell rang without an adapter, a batch said its state changed,
     // or now and then while it has one: a system with only eth0 never waits on usbnet)
-    let ask = core::mem::take(&mut st.usb_check)
-        || nic::recheck_wanted(USB0)
-        || (now >= st.next_link_usb && (nic::is_present(USB0) || nic::failing(USB0)));
-    if ask || now >= st.next_cards {
-        st.next_cards = now + IDLE_TICKS;
-        if ask {
-            st.next_link_usb = now + if nic::failing(USB0) { IDLE_TICKS } else { USB_CHECK_TICKS };
+    // (w21-w: each such card, usb0 and wlan0, on its own)
+    let mut ask = [false; CARDS];
+    for &(c, _) in &nic::HOTPLUG {
+        ask[c] = core::mem::take(&mut st.hp_check[c])
+            || nic::recheck_wanted(c)
+            || (now >= st.next_link_hp[c] && (nic::is_present(c) || nic::failing(c)));
+        if ask[c] {
+            st.next_link_hp[c] = now + if nic::failing(c) { IDLE_TICKS } else { USB_CHECK_TICKS };
         }
+    }
+    if ask.iter().any(|&a| a) || now >= st.next_cards {
+        st.next_cards = now + IDLE_TICKS;
         cards_check(st, now, ask);
     }
     // DNS answers
@@ -1038,9 +1043,9 @@ fn background(st: &mut State, poll_nic: [bool; CARDS]) {
 /// Checks the cards whose adapter may come and go (`usb0`): a new adapter gets its MAC
 /// and DHCP; a gone one loses its address. Then the default route's card, logged when it
 /// moved.
-fn cards_check(st: &mut State, now: u64, ask: bool) {
+fn cards_check(st: &mut State, now: u64, ask: [bool; CARDS]) {
     for c in (ETH0 + 1)..CARDS {
-        match if ask { nic::refresh(c) } else { nic::Change::Nothing } {
+        match if ask[c] { nic::refresh(c) } else { nic::Change::Nothing } {
             nic::Change::Came => {
                 let m = nic::mac_address(c);
                 iface(c).lock().set_mac(m);
@@ -1097,7 +1102,7 @@ fn wait_ticks(st: &State) -> u64 {
     if stack::timers_armed() || dhcp_busy() || !st.lookups.is_empty() {
         return TIMER_TICKS;
     }
-    if nic::any_present() || nic::failing(USB0) {
+    if nic::any_present() || nic::HOTPLUG.iter().any(|&(c, _)| nic::failing(c)) {
         return IDLE_TICKS;
     }
     0
@@ -1116,6 +1121,13 @@ fn main(args: &[&str]) {
     if args.iter().any(|a| *a == "usbnet=1") {
         if let Err(e) = nic::attach(USB0) {
             println!("[net-server] usb0: {}", e);
+        }
+    }
+    // w21-w: the Wi-Fi driver already runs (a restart of net-server); otherwise wlan0 is
+    // attached when the driver rings (NOTIFY_NIC3)
+    if args.iter().any(|a| *a == "wifi=1") {
+        if let Err(e) = nic::attach(WLAN0) {
+            println!("[net-server] wlan0: {}", e);
         }
     }
     let mut server = match Server::register(ENDPOINT_NET_SERVER) {
@@ -1144,8 +1156,8 @@ fn main(args: &[&str]) {
         carrier: [false; CARDS],
         default: None,
         next_cards: 0,
-        next_link_usb: 0,
-        usb_check: false,
+        next_link_hp: [0; CARDS],
+        hp_check: [false; CARDS],
     };
     // The status area of a previous instance (the window outlives it) is cleared first
     st.window()[NETS_STATUS_OFF..].fill(0);
@@ -1156,7 +1168,7 @@ fn main(args: &[&str]) {
         st.next_dhcp[ETH0] = sys::uptime_ticks() + DHCP_RETRY_TICKS;
         dhcp_start(ETH0);
     }
-    cards_check(&mut st, sys::uptime_ticks(), true); // wave16 GN: usb0's adapter, if there
+    cards_check(&mut st, sys::uptime_ticks(), [true; CARDS]); // wave16 GN: usb0's adapter, if there (w21-w: wlan0's)
     st.seq_rung = IFACE_SEQ.load(core::sync::atomic::Ordering::Relaxed);
     publish(&mut st);
     // Last: clients trust the area from now on
@@ -1187,12 +1199,25 @@ fn main(args: &[&str]) {
                 if due {
                     st.next_poll = now + IDLE_TICKS;
                 }
-                if m.args[0] & NOTIFY_NIC2 != 0 && !nic::is_present(USB0) {
-                    st.usb_check = true; // an adapter came: ask now
-                }
                 let mut p = [due; CARDS];
                 p[ETH0] |= m.args[0] & NOTIFY_IRQ != 0;
-                p[USB0] |= m.args[0] & NOTIFY_NIC2 != 0;
+                // w21-w: each hot-plug card's doorbell (usb0: NOTIFY_NIC2, wlan0: NOTIFY_NIC3)
+                for &(c, bit) in &nic::HOTPLUG {
+                    if m.args[0] & bit == 0 {
+                        continue;
+                    }
+                    p[c] = true;
+                    // (the Wi-Fi driver starts after net-server: its window the first time)
+                    if !nic::attached(c) {
+                        match nic::attach(c) {
+                            Ok(()) => println!("[net-server] {}: driver attached", nic::NAMES[c]),
+                            Err(e) => println!("[net-server] {}: {}", nic::NAMES[c], e),
+                        }
+                    }
+                    if !nic::is_present(c) {
+                        st.hp_check[c] = true; // an adapter came: ask now
+                    }
+                }
                 p
             }
             Ok((id, m)) => {

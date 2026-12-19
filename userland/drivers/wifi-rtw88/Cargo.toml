@@ -2,7 +2,7 @@
 name = "wifi-rtw88"
 version = "0.1.0"
 edition = "2021"
-description = "Hydra Wi-Fi driver for the RTL8821CU (step W1: bring-up and passive scan), on usb-driver's device protocol; chip code ported from Linux rtw88 under BSD-3-Clause (see THIRD-PARTY.md)"
+description = "Hydra Wi-Fi driver for the RTL8821CU (steps W1-W2: bring-up, passive scan, open-network station for wlan0), on usb-driver's device protocol; chip code ported from Linux rtw88 under BSD-3-Clause (see THIRD-PARTY.md)"
 
 [dependencies]
 hydra-rt = { workspace = true }

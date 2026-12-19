@@ -122,6 +122,24 @@ def tables(path, names):
     return out
 
 
+# w21-w begin: the TX power tables (power by rate, power limits)
+def struct_table(path, struct, name):
+    """The rows of `static const struct STRUCT NAME[]` (six integers each)."""
+    with open(path, encoding="utf-8") as f:
+        src = f.read()
+    m = re.search(r"static const struct %s %s\[\] = \{(.*?)\n\};" % (struct, re.escape(name)), src, re.S)
+    if not m:
+        raise SystemExit("table %s not found" % name)
+    rows = []
+    for r in re.findall(r"\{([^{}]*)\}", m.group(1)):
+        v = [int(x, 0) for x in r.replace(" ", "").replace("\t", "").strip(",").split(",")]
+        if len(v) != 6:
+            raise SystemExit("table %s: bad row %r" % (name, r))
+        rows.append(v)
+    return rows
+# w21-w end
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
@@ -150,6 +168,22 @@ def main():
             for i in range(0, len(vals), 8):
                 f.write("    " + ", ".join("0x%08x" % v for v in vals[i:i + 8]) + ",\n")
             f.write("];\n\n")
+        # w21-w begin
+        pg = struct_table(os.path.join(d, "rtw8821c_table.c"), "rtw_phy_pg_cfg_pair", "rtw8821c_bb_pg_type0")
+        f.write("/// `rtw8821c_bb_pg_type0` (power by rate): `(band, rf_path, tx_num, addr, bitmask, data)`.\n")
+        f.write("pub static BB_PG: &[(u8, u8, u8, u32, u32, u32)] = &[\n")
+        for v in pg:
+            f.write("    (%d, %d, %d, 0x%08x, 0x%08x, 0x%08x),\n" % tuple(v))
+        f.write("];\n\n")
+        lmt = struct_table(os.path.join(d, "rtw8821c_table.c"), "rtw_txpwr_lmt_cfg_pair", "rtw8821c_txpwr_lmt_type0")
+        if any(not -128 <= v[5] <= 127 for v in lmt):
+            raise SystemExit("a power limit out of range")
+        f.write("/// `rtw8821c_txpwr_lmt_type0` (power limits): `(regd, band, bw, rs, ch, txpwr_lmt)`.\n")
+        f.write("pub static TXPWR_LMT: &[(u8, u8, u8, u8, u8, i8)] = &[\n")
+        for v in lmt:
+            f.write("    (%d, %d, %d, %d, %d, %d),\n" % tuple(v))
+        f.write("];\n")
+        # w21-w end
     print("regs.rs: %d constants; tables.rs: %s" % (len(order), ", ".join("%s %d" % (n, len(t[n]) // 2) for n in names)))
 
 

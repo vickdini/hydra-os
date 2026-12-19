@@ -1,12 +1,17 @@
 // w20-w begin (the whole crate)
 //! # Hydra Wi-Fi driver for the RTL8821CU (wifi-rtw88)
 //!
-//! Step W1 of `docs/wifi-plan.md`: TP-Link's Archer T2UB Nano (0bda:c820) and the other
-//! RTL8821CU USB adapters, **receive only**: the chip is brought up as Linux rtw88 does it
-//! (power on, efuse, firmware, MAC/BB/RF tables, coexistence in its Wi-Fi-only form), then
+//! Steps W1 and W2 of `docs/wifi-plan.md`: TP-Link's Archer T2UB Nano (0bda:c820) and the
+//! other RTL8821CU USB adapters. W1: the chip is brought up as Linux rtw88 does it (power
+//! on, efuse, firmware, MAC/BB/RF tables, coexistence in its Wi-Fi-only form), then
 //! listens on each channel of the world regulatory domain in turn and collects the
-//! beacons and probe responses it hears (`wifi scan`). It sends nothing on the air: every
-//! TX queue stays paused (`REG_TXPAUSE`), no TX power is set, no probe request is sent.
+//! beacons and probe responses it hears (`wifi scan`, passive: no probe requests).
+//! W2 (w21-w): an 802.11 station for open networks (`wifi connect`, `link.rs`, `sta.rs`):
+//! open-system authentication, association (HT20), data frames to and from Ethernet,
+//! A-MPDU reordering, beacon loss; `wlan0` for net-server on [`ENDPOINT_WIFI_NET`]. The TX
+//! queues (`REG_TXPAUSE`) open only to join or while joined, on a channel the world domain
+//! allows transmitting on (`scan::tx_allowed`), with the world domain's TX power limits
+//! (`txpower.rs`); scans, channel changes and leaving close them.
 //!
 //! It runs in Ring 3 in an address space of its own, with no device memory and no DMA: the
 //! adapter is reached only through usb-driver's device protocol (`MSG_USBDEV_*`): register
@@ -18,12 +23,14 @@
 //! device protocol's endpoint); a boot without one never runs it. The firmware is the
 //! pool's Ubuntu copy (`SYS_FIRMWARE`), used only if its SHA-256 is known ([`fw::KNOWN`]).
 //!
-//! Requests on [`ENDPOINT_WIFI`]: `MSG_WIFI_STATUS`, `MSG_WIFI_SCAN`, `MSG_WIFI_RESULTS`
-//! (text in its window; the kernel's `ADMIN_NET`/`NET_WIFI` relays them to hydra-shell's
-//! `wifi` command).
+//! Requests on [`ENDPOINT_WIFI`]: `MSG_WIFI_STATUS`, `MSG_WIFI_SCAN`, `MSG_WIFI_RESULTS`,
+//! `MSG_WIFI_CONNECT`, `MSG_WIFI_DISCONNECT` (text in its window; the kernel's
+//! `ADMIN_NET`/`NET_WIFI` relays them to hydra-shell's `wifi` command). Requests on
+//! [`ENDPOINT_WIFI_NET`] (net-server, served through this primary endpoint): `MSG_NET_*`.
+//! `/etc/hydra/wifi.conf` (`ssid=NAME`) names an open network to join by itself.
 //!
-//! The chip code (everything but this file, `ieee80211.rs`, `scan.rs`, `usb.rs` and
-//! `sha256.rs`) is ported from Linux rtw88 under the BSD-3-Clause licence: see
+//! The chip code (everything but this file, `ieee80211.rs`, `scan.rs`, `usb.rs`,
+//! `sha256.rs` and the station layer `sta.rs`, `link.rs`, `data.rs`, `reorder.rs`) is ported from Linux rtw88 under the BSD-3-Clause licence: see
 //! `THIRD-PARTY.md`.
 
 #![no_std]
@@ -49,6 +56,13 @@ mod sha256;
 mod tables;
 mod txdesc;
 mod usb;
+// w21-w: station layer (step W2)
+mod data;
+mod join;
+mod link;
+mod reorder;
+mod sta;
+mod txpower;
 
 use alloc::format;
 use alloc::string::String;
@@ -65,7 +79,9 @@ hydra_rt::entry!(main);
 
 const EIO: i64 = -5;
 const EAGAIN: i64 = -11;
+const EBUSY: i64 = -16;
 const ENODEV: i64 = -19;
+const EINVAL: i64 = -22;
 const ENOSYS: i64 = -38;
 const ETIMEDOUT: i64 = -110;
 
@@ -85,6 +101,15 @@ const CONTROL_MS: u64 = 250;
 const YIELD_EVERY: u64 = 32;
 /// Largest firmware file taken.
 const FW_BUF: usize = 1024 * 1024;
+// w21-w begin
+/// Ticks between looks at `/etc/hydra/wifi.conf` while not connected.
+const CONF_TICKS: u64 = 1000;
+/// Ticks between attempts to join the network asked for again (after a failure or a lost
+/// link).
+const REJOIN_TICKS: u64 = 3000;
+/// Highest TX power index with the knob `low-power` (boot word `rtwlowpower`).
+const LOW_POWER_INDEX: u8 = 0x18;
+// w21-w end
 
 // ---------------------------------------------------------------------------------------
 // usb-driver's device protocol (shared by the main loop and the register bus)
@@ -98,6 +123,17 @@ static STALE: AtomicBool = AtomicBool::new(false);
 static LATE_PAUSE: AtomicBool = AtomicBool::new(false);
 /// The state `MSG_WIFI_STATUS` reports while the main loop is busy (set-up).
 static BUSY_TEXT: spin_text::Text = spin_text::Text::new();
+// w21-w begin
+/// net-server's window ([`ENDPOINT_WIFI_NET`]).
+static NET_WIN: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+/// The bring-up runs: register transfers answer waiting requests on the way
+/// ([`serve_pending`]); afterwards the main loop does.
+static BRINGUP: AtomicBool = AtomicBool::new(false);
+/// Knobs (driver arguments; boot words `rtwnoampdu`, `rtwfixrate`, `rtwlowpower`).
+static NO_AMPDU: AtomicBool = AtomicBool::new(false);
+static FIX_RATE: AtomicBool = AtomicBool::new(false);
+static LOW_POWER: AtomicBool = AtomicBool::new(false);
+// w21-w end
 
 mod spin_text {
     //! A short text the bring-up leaves for requests it answers on the way.
@@ -129,6 +165,16 @@ fn usb_win() -> &'static mut [u8] {
 
 fn own_win() -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(OWN_WIN.load(Ordering::Relaxed), WINDOW_SIZE) }
+}
+
+/// w21-w: net-server's window.
+fn net_win() -> &'static mut [u8] {
+    unsafe { core::slice::from_raw_parts_mut(NET_WIN.load(Ordering::Relaxed), WINDOW_SIZE) }
+}
+
+/// w21-w: a reply on [`ENDPOINT_WIFI_NET`].
+fn net_reply(a: [u64; 4]) -> Message {
+    Message::new(MSG_NET_REPLY as u64, a)
 }
 
 /// After a call that timed out: once a later call is answered the old one is over.
@@ -184,6 +230,9 @@ fn serve_pending() {
         }
         let r = match m.label as u32 {
             MSG_SUPERVISOR_PING => Message::new(MSG_SUPERVISOR_PONG as u64, [m.args[0], 1, 0, 0]),
+            // w21-w: net-server while the adapter is set up: no adapter yet
+            MSG_NET_GET_MAC | MSG_NET_GET_STATUS | MSG_NET_RECEIVE => net_reply([0, 0, 0, 0]),
+            MSG_NET_TRANSMIT_BATCH => net_reply([ENODEV as u64, 0, 0, 0]),
             MSG_WIFI_STATUS => {
                 let t = BUSY_TEXT.get();
                 own_win()[..t.len()].copy_from_slice(t);
@@ -215,8 +264,9 @@ impl UsbBus {
         if self.transfers % YIELD_EVERY == 0 {
             sys::yield_now();
         }
+        // (w21-w: only during the bring-up; afterwards the main loop answers)
         let now = sys::uptime_ticks();
-        if now >= self.last_serve + 20 {
+        if now >= self.last_serve + 20 && BRINGUP.load(Ordering::Relaxed) {
             self.last_serve = now;
             serve_pending();
         }
@@ -255,8 +305,8 @@ impl Bus for UsbBus {
             w[4..4 + data.len()].copy_from_slice(data);
             match call(MSG_USBDEV_BULK_OUT, [self.h as u64, ep as u64, 1, 0]) {
                 Ok(r) if r[0] >= 1 => return Ok(()),
-                // its queue is full: finished transfers are collected (no IN queue runs
-                // during the bring-up, so a poll loses nothing)
+                // its queue is full: finished transfers are collected (a poll with no room
+                // for records takes no IN transfer: none is lost)
                 Ok(_) => {
                     let _ = call(MSG_USBDEV_POLL, [0, 0, 0, 0]);
                     sys::sleep_ms(2);
@@ -292,6 +342,8 @@ struct Adapter {
     chip: chip::Chip<UsbBus>,
     fw_origin: &'static str,
     fw_version: (u16, u8, u8),
+    /// w21-w: the station.
+    link: link::Link,
 }
 
 struct ScanRun {
@@ -310,6 +362,11 @@ struct Counters {
     in_errors: u64,
 }
 
+/// w21-w: a `wifi connect` (or `wifi.conf`) waiting for its scan.
+struct Want {
+    ssid: Vec<u8>,
+}
+
 struct St {
     state: u64,
     ad: Option<Adapter>,
@@ -323,6 +380,23 @@ struct St {
     scan: Option<ScanRun>,
     last_scan: Option<(u64, u64)>,
     n: Counters,
+    // w21-w begin
+    /// The network to be on (`wifi connect`, `wifi.conf`), until `wifi disconnect`.
+    target: Option<Vec<u8>>,
+    /// A join waiting for the scan that runs.
+    want: Option<Want>,
+    /// `wifi disconnect` happened: `wifi.conf` is not followed until `wifi connect` or a
+    /// restart of the driver.
+    auto_off: bool,
+    next_conf: u64,
+    next_join: u64,
+    conf_seen: bool,
+    /// State changes for net-server (status word bits 16..31) and a doorbell to ring.
+    changes: u16,
+    tell: bool,
+    /// The link as net-server last saw it: (connected, generation).
+    told: (bool, u32),
+    // w21-w end
 }
 
 impl St {
@@ -347,17 +421,23 @@ impl St {
                 break;
             }
             self.state = WIFI_STATE_SETUP;
-            match self.setup(h, v, p, speed) {
+            BRINGUP.store(true, Ordering::Relaxed);
+            let r = self.setup(h, v, p, speed);
+            BRINGUP.store(false, Ordering::Relaxed);
+            match r {
                 Ok(a) => {
                     let m = a.chip.p.efuse.mac;
                     println!(
-                        "[wifi] {:04x}:{:04x}: RTL8821C cut {} ready (interface {}, bulk IN {:#x}, {} bulk OUT), MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, RFE {}, firmware {}.{}.{}, {} register transfers; receive only",
+                        "[wifi] {:04x}:{:04x}: RTL8821C cut {} ready (interface {}, bulk IN {:#x}, {} bulk OUT), MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, RFE {}, firmware {}.{}.{}, {} register transfers",
                         v, p, (b'A' + a.chip.p.cut) as char, a.f.iface, a.f.bulk_in, a.f.n_out, m[0], m[1], m[2], m[3], m[4], m[5], a.chip.p.efuse.rfe_option, a.fw_version.0, a.fw_version.1, a.fw_version.2, a.chip.hw.bus.transfers
                     );
                     self.ad = Some(a);
                     self.state = WIFI_STATE_READY;
                     self.failed.retain(|x| x.0 != h);
                     self.last_error.clear();
+                    self.changed(); // w21-w: wlan0 is there
+                    self.next_conf = 0;
+                    self.next_join = 0;
                 }
                 Err((msg, permanent)) => {
                     let _ = call(MSG_USBDEV_RELEASE, [0, 0, 0, 0]); // (every claim of ours: one adapter at a time)
@@ -426,10 +506,17 @@ impl St {
         let mut c = chip::Chip::new(bus, f.n_out, speed);
         c.late_pause = LATE_PAUSE.load(Ordering::Relaxed);
         c.probe(&data, &hdr, random_mac()).map_err(|e| (format!("probe: {}", e), false))?;
-        BUSY_TEXT.set("state: starting the radio (receive only)\n");
+        BUSY_TEXT.set("state: starting the radio\n");
         c.start(&data, &hdr).map_err(|e| (format!("start: {}", e), false))?;
         call(MSG_USBDEV_IN_START, [h as u64, f.bulk_in as u64, IN_SIZE | IN_DEPTH << 32, 0]).map_err(|e| (format!("cannot start the receive queue (error {})", -e), false))?;
-        Ok(Adapter { handle: h, vid, pid, f, speed, chip: c, fw_origin: origin, fw_version: (hdr.version, hdr.subversion, hdr.subindex) })
+        // w21-w: the station, with the knobs
+        if LOW_POWER.load(Ordering::Relaxed) {
+            c.power_cap = LOW_POWER_INDEX;
+        }
+        let mut link = link::Link::new(c.p.efuse.mac, join::bulk_mps(speed));
+        link.fix_rate = FIX_RATE.load(Ordering::Relaxed);
+        link.set_caps(sta::Caps { ampdu: !NO_AMPDU.load(Ordering::Relaxed), ..sta::Caps::default() });
+        Ok(Adapter { handle: h, vid, pid, f, speed, chip: c, fw_origin: origin, fw_version: (hdr.version, hdr.subversion, hdr.subindex), link })
     }
 
     fn drop_adapter(&mut self, why: &str) {
@@ -439,6 +526,8 @@ impl St {
             let _ = call(MSG_USBDEV_RELEASE, [0, 0, 0, 0]);
             self.scan = None;
             self.state = WIFI_STATE_NONE;
+            self.want = None;
+            self.changed(); // w21-w: wlan0 is gone
         }
     }
 
@@ -477,7 +566,8 @@ impl St {
         }
     }
 
-    /// Finished IN transfers: packets parsed, beacons and probe responses into the table.
+    /// Finished IN transfers: packets parsed, beacons and probe responses into the table,
+    /// (w21-w) the station's frames to the link.
     fn poll(&mut self) {
         let Some(h) = self.ad.as_ref().map(|a| a.handle) else { return };
         let r = match call(MSG_USBDEV_POLL, [0, WINDOW_SIZE as u64, 0, 0]) {
@@ -489,19 +579,22 @@ impl St {
             Err(_) => return,
         };
         let (records, seq) = (r[0] as usize, r[2] as u32);
-        let w = usb_win();
+        // (w21-w: a copy, since sending a frame uses usb-driver's window)
+        let w = if records > 0 { usb_win()[..(r[1] as usize).min(WINDOW_SIZE)].to_vec() } else { Vec::new() };
         let mut at = 0usize;
         let Some(a) = self.ad.as_mut() else { return };
         let rfe = a.chip.p.efuse.rfe_option;
         let tuned = a.chip.channel;
         let scanning = self.scan.is_some();
+        let now = sys::uptime_ticks() * 10;
+        let before = a.link.rx.len();
         for _ in 0..records {
-            if at + 12 > WINDOW_SIZE {
+            if at + 12 > w.len() {
                 break;
             }
             let rh = u32::from_le_bytes([w[at], w[at + 1], w[at + 2], w[at + 3]]);
             let (ep, status) = (w[at + 4], w[at + 5]);
-            let len = (u32::from_le_bytes([w[at + 8], w[at + 9], w[at + 10], w[at + 11]]) as usize).min(WINDOW_SIZE - at - 12);
+            let len = (u32::from_le_bytes([w[at + 8], w[at + 9], w[at + 10], w[at + 11]]) as usize).min(w.len() - at - 12);
             let data = &w[at + 12..at + 12 + len];
             at = (at + 12 + len + 3) & !3;
             if rh != h || ep != a.f.bulk_in {
@@ -513,23 +606,32 @@ impl St {
             }
             self.n.transfers += 1;
             let (n, table) = (&mut self.n, &mut self.table);
+            let (link, chip) = (&mut a.link, &mut a.chip);
             rx::walk(data, rfe, |s, body| {
                 n.packets += 1;
                 if s.is_c2h {
                     n.c2h += 1;
+                    link.on_c2h(body);
                     return;
                 }
                 if s.crc_err || s.icv_err || body.len() < rx::FCS_LEN {
                     n.crc += 1;
                     return;
                 }
-                if let Some(bss) = ieee80211::parse(&body[..body.len() - rx::FCS_LEN]) {
+                let f = &body[..body.len() - rx::FCS_LEN];
+                if let Some(bss) = ieee80211::parse(f) {
                     n.beacons += 1;
                     if scanning {
                         table.add(bss, s.signal, tuned);
                     }
                 }
+                if !scanning {
+                    link.on_frame(chip, f, s.signal, now);
+                }
             });
+        }
+        if a.link.rx.len() > before {
+            self.tell = true;
         }
         if seq != self.seq {
             self.events();
@@ -544,6 +646,10 @@ impl St {
             return Ok(total.saturating_sub(done));
         }
         let Some(a) = self.ad.as_mut() else { return Err(if self.state == WIFI_STATE_SETUP { EAGAIN } else { ENODEV }) };
+        // w21-w: a scan leaves the channel: not while joined or joining
+        if a.link.connected() || a.link.joining() {
+            return Err(EBUSY);
+        }
         self.table.clear();
         if let Err(e) = a.chip.scan_start() {
             println!("[wifi] scan: {}", e);
@@ -570,6 +676,10 @@ impl St {
             self.last_scan = Some((now, self.table.entries.len() as u64));
             println!("[wifi] scan done: {} network(s) on {} channels in {} ms", self.table.entries.len(), scan::WORLD.len(), (now - s.started) * 10);
             self.scan = None;
+            // w21-w: a join waiting for it
+            if let Some(w) = self.want.take() {
+                self.join(&w.ssid);
+            }
             return;
         }
         let ch = scan::WORLD[s.next].number;
@@ -582,10 +692,12 @@ impl St {
 
     fn status_text(&self) -> String {
         let mut s = String::new();
-        let state = match self.state {
+        let state = match self.state() {
             WIFI_STATE_NONE => "no adapter",
             WIFI_STATE_SETUP => "setting up",
-            WIFI_STATE_READY => "ready (receive only: scanning; connecting comes in step W2)",
+            WIFI_STATE_READY => "ready (not connected)",
+            WIFI_STATE_CONNECTING => "connecting",
+            WIFI_STATE_CONNECTED => "connected",
             _ => "failed",
         };
         let _ = writeln!(s, "state: {}", state);
@@ -595,8 +707,29 @@ impl St {
                 let _ = writeln!(s, "{}: {}", k, v);
             }
             let _ = writeln!(s, "firmware: {}.{}.{} ({})", a.fw_version.0, a.fw_version.1, a.fw_version.2, a.fw_origin);
-            let _ = writeln!(s, "regulatory: world domain (passive scan on every channel, no transmission)");
+            let _ = writeln!(s, "regulatory: world domain (passive scan; transmitting only to join or while joined, on 2.4 GHz 1-11 and 5 GHz 36-48/149-165 after the network's beacon; no DFS)");
             let _ = writeln!(s, "channel: {}", if a.chip.channel == 0 { String::from("none yet") } else { format!("{}", a.chip.channel) });
+            // w21-w: the link
+            a.link.status(&mut s, sys::uptime_ticks() * 10);
+            let _ = writeln!(s, "tx queues: {}{}", if a.chip.tx_on { "open" } else { "paused" }, if a.chip.agc.is_empty() { String::new() } else { format!(", TX power {}", join::agc_text(&a.chip.agc)) });
+            let mut knobs = Vec::new();
+            if !a.link.sta.caps.ampdu {
+                knobs.push("no-ampdu");
+            }
+            if a.link.fix_rate {
+                knobs.push("fix-rate");
+            }
+            if a.chip.power_cap < txpower::MAX_INDEX {
+                knobs.push("low-power");
+            }
+            if !knobs.is_empty() {
+                let _ = writeln!(s, "knobs: {}", knobs.join(", "));
+            }
+        }
+        if let Some(t) = &self.target {
+            let mut n = String::new();
+            scan::ssid_text(&mut n, t);
+            let _ = writeln!(s, "network wanted: {}{}", n, if self.want.is_some() { " (scanning first)" } else { "" });
         }
         let n = &self.n;
         let _ = writeln!(s, "received: {} transfers, {} packets ({} beacons/probe responses, {} firmware messages, {} bad FCS), {} IN errors", n.transfers, n.packets, n.beacons, n.c2h, n.crc, n.in_errors);
@@ -624,7 +757,7 @@ impl St {
         match m.label as u32 {
             MSG_WIFI_STATUS => {
                 let n = put(&self.status_text());
-                reply([0, n, self.state, 0])
+                reply([0, n, self.state(), 0])
             }
             MSG_WIFI_SCAN => match self.scan_start() {
                 Ok(ms) => reply([0, ms, 0, 0]),
@@ -634,9 +767,225 @@ impl St {
                 let n = put(&self.table.report());
                 reply([0, n, self.scan.is_some() as u64, 0])
             }
+            // w21-w begin
+            MSG_WIFI_CONNECT => {
+                let len = m.args[0] as usize;
+                if len == 0 || len > 32 {
+                    return reply([EINVAL as u64, 0, 0, 0]);
+                }
+                let ssid = own_win()[..len].to_vec();
+                match self.connect(ssid) {
+                    Ok(ms) => reply([0, ms, 0, 0]),
+                    Err(e) => reply([e as u64, 0, 0, 0]),
+                }
+            }
+            MSG_WIFI_DISCONNECT => {
+                self.target = None;
+                self.want = None;
+                self.auto_off = true;
+                if let Some(a) = self.ad.as_mut() {
+                    a.link.disconnect(&mut a.chip, "wifi disconnect");
+                }
+                self.flush_log();
+                reply([0, 0, 0, 0])
+            }
+            // w21-w end
             _ => reply([ENOSYS as u64, 0, 0, 0]),
         }
     }
+
+    // w21-w begin: the station
+    /// The state `MSG_WIFI_STATUS` reports.
+    fn state(&self) -> u64 {
+        match &self.ad {
+            Some(a) if a.link.connected() => WIFI_STATE_CONNECTED,
+            Some(a) if a.link.joining() || self.want.is_some() => WIFI_STATE_CONNECTING,
+            _ => self.state,
+        }
+    }
+
+    /// Something net-server must look at changed.
+    fn changed(&mut self) {
+        self.changes = self.changes.wrapping_add(1);
+        self.tell = true;
+    }
+
+    /// The status word net-server reads (as usbnet-driver's): bit 0 the adapter is there,
+    /// bits 16..31 the changes, bits 32..63 a generation that moves with each association
+    /// (net-server: the card went and came, a fresh DHCP lease).
+    fn status_word(&self) -> u64 {
+        let base = (self.changes as u64) << 16;
+        match &self.ad {
+            Some(a) => {
+                let g = (a.handle.wrapping_mul(0x9E37_79B9) ^ a.link.generation.wrapping_mul(0x85EB_CA6B) ^ (self.epoch as u32)) | 1;
+                base | 1 | (g as u64) << 32
+            }
+            None => base,
+        }
+    }
+
+    /// `wifi connect`: joins now if a recent scan heard the network, else scans first.
+    /// `Ok(milliseconds of the scan)`.
+    fn connect(&mut self, ssid: Vec<u8>) -> Result<u64, i64> {
+        let Some(a) = self.ad.as_mut() else { return Err(if self.state == WIFI_STATE_SETUP { EAGAIN } else { ENODEV }) };
+        self.auto_off = false;
+        self.target = Some(ssid.clone());
+        a.link.last_error.clear();
+        self.last_error.clear();
+        let now = sys::uptime_ticks();
+        let fresh = self.scan.is_none() && self.last_scan.is_some_and(|(at, _)| (now - at) * 10 < link::FRESH_SCAN_MS);
+        if fresh && link::pick(&self.table, &ssid).is_ok() {
+            self.join(&ssid);
+            return Ok(0);
+        }
+        if a.link.connected() || a.link.joining() {
+            a.link.disconnect(&mut a.chip, "joining another network");
+            self.flush_log();
+        }
+        self.want = Some(Want { ssid });
+        self.scan_start()
+    }
+
+    /// Joins `ssid` from the scan table (the reason in `last error` if it cannot).
+    fn join(&mut self, ssid: &[u8]) {
+        let Some(a) = self.ad.as_mut() else { return };
+        let now = sys::uptime_ticks();
+        self.next_join = now + REJOIN_TICKS;
+        match link::pick(&self.table, ssid) {
+            Ok(e) => {
+                if let Err(err) = a.link.connect(&mut a.chip, e, now * 10) {
+                    self.last_error = err;
+                }
+            }
+            Err(why) => {
+                // (said once while it stays so: joining again tries every 30 s)
+                if a.link.last_error != why {
+                    let mut n = String::new();
+                    scan::ssid_text(&mut n, ssid);
+                    println!("[wifi] not connected to {}: {}", n, why);
+                }
+                a.link.last_error = String::from(why);
+            }
+        }
+        self.flush_log();
+    }
+
+    /// The link's log lines, printed.
+    fn flush_log(&mut self) {
+        if let Some(a) = self.ad.as_mut() {
+            for l in a.link.log.drain(..) {
+                println!("[wifi] {}", l);
+            }
+        }
+    }
+
+    /// The station's timers, the link's changes for net-server, joining again, `wifi.conf`.
+    fn link_work(&mut self) {
+        let now = sys::uptime_ticks();
+        let Some(a) = self.ad.as_mut() else { return };
+        if self.scan.is_none() {
+            a.link.tick(&mut a.chip, now * 10);
+        }
+        let seen = (a.link.connected(), a.link.generation);
+        let idle = !a.link.connected() && !a.link.joining();
+        if !a.link.last_error.is_empty() {
+            self.last_error = a.link.last_error.clone();
+        }
+        self.flush_log();
+        if seen != self.told {
+            self.told = seen;
+            self.changed();
+        }
+        if !idle || self.scan.is_some() || self.want.is_some() {
+            return;
+        }
+        // wifi.conf names a network to be on
+        if self.target.is_none() && !self.auto_off && now >= self.next_conf {
+            self.next_conf = now + CONF_TICKS;
+            let mut buf = alloc::vec![0u8; WIFI_CONF_MAX];
+            if let Ok(n) = sys::firmware(WIFI_CONF_NAME, &mut buf) {
+                if let Some(ssid) = link::parse_conf(&buf[..n.min(WIFI_CONF_MAX)]) {
+                    let mut t = String::new();
+                    scan::ssid_text(&mut t, &ssid);
+                    if !self.conf_seen {
+                        println!("[wifi] /etc/hydra/wifi.conf: joining {}", t);
+                        self.conf_seen = true;
+                    }
+                    self.target = Some(ssid);
+                    self.next_join = 0;
+                }
+            }
+        }
+        // the network asked for, again (a failure, the link lost)
+        if let Some(t) = self.target.clone() {
+            if now >= self.next_join {
+                self.next_join = now + REJOIN_TICKS;
+                self.want = Some(Want { ssid: t });
+                if self.scan_start().is_err() {
+                    self.want = None;
+                }
+            }
+        }
+    }
+
+    /// A request from net-server ([`ENDPOINT_WIFI_NET`]).
+    fn net_request(&mut self, m: &Message) -> Message {
+        match m.label as u32 {
+            MSG_NET_GET_MAC => {
+                let mac = self.ad.as_ref().map_or([0; 6], |a| a.chip.p.efuse.mac);
+                net_reply([0, u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]) as u64, u16::from_le_bytes([mac[4], mac[5]]) as u64, 0])
+            }
+            MSG_NET_GET_STATUS => {
+                let (link, drops) = self.ad.as_ref().map_or((false, 0), |a| (a.link.connected(), a.link.n.rx_dropped | a.link.n.tx_dropped << 32));
+                net_reply([0, link as u64, self.status_word(), drops])
+            }
+            MSG_NET_RECEIVE => {
+                if self.ad.as_ref().is_some_and(|a| a.link.rx.is_empty()) {
+                    self.poll();
+                }
+                let word = self.status_word();
+                let Some(a) = self.ad.as_mut() else { return net_reply([0, 0, word, 0]) };
+                let w = net_win();
+                let (mut at, mut n) = (0usize, 0u64);
+                while let Some(f) = a.link.rx.front() {
+                    if at + 2 + f.len() > WINDOW_SIZE {
+                        break;
+                    }
+                    w[at..at + 2].copy_from_slice(&(f.len() as u16).to_le_bytes());
+                    w[at + 2..at + 2 + f.len()].copy_from_slice(f);
+                    at += 2 + f.len();
+                    n += 1;
+                    a.link.rx.pop_front();
+                }
+                net_reply([0, n, word, 0])
+            }
+            MSG_NET_TRANSMIT_BATCH => {
+                let Some(a) = self.ad.as_mut() else { return net_reply([ENODEV as u64, 0, 0, 0]) };
+                let count = m.args[0] as usize;
+                let w = net_win();
+                let (mut at, mut sent) = (0usize, 0u64);
+                for _ in 0..count {
+                    if at + 2 > WINDOW_SIZE {
+                        break;
+                    }
+                    let len = u16::from_le_bytes([w[at], w[at + 1]]) as usize;
+                    if at + 2 + len > WINDOW_SIZE {
+                        break;
+                    }
+                    let frame = w[at + 2..at + 2 + len].to_vec();
+                    if (14..=data::ETH_MAX).contains(&len) && a.link.send_eth(&mut a.chip, &frame) {
+                        sent += 1;
+                    } else if !(14..=data::ETH_MAX).contains(&len) {
+                        a.link.n.tx_dropped += 1;
+                    }
+                    at += 2 + len;
+                }
+                net_reply([0, sent, 0, 0])
+            }
+            _ => net_reply([ENOSYS as u64, 0, 0, 0]),
+        }
+    }
+    // w21-w end
 }
 
 /// A locally administered address for an adapter whose efuse has none.
@@ -651,6 +1000,17 @@ fn main(args: &[&str]) {
         LATE_PAUSE.store(true, Ordering::Relaxed);
         println!("[wifi] late-pause: TX queues paused after the firmware download (test knob)");
     }
+    // w21-w: the station's knobs
+    for (word, flag, what) in [
+        ("no-ampdu", &NO_AMPDU, "Block Ack requests declined (no A-MPDU reception)"),
+        ("fix-rate", &FIX_RATE, "data frames at the band's lowest rate, no rate adaptation"),
+        ("low-power", &LOW_POWER, "TX power index capped at 0x18"),
+    ] {
+        if args.contains(&word) {
+            flag.store(true, Ordering::Relaxed);
+            println!("[wifi] {}: {} (test knob)", word, what);
+        }
+    }
     let usb = match sys::svc_attach(ENDPOINT_USB_DEV) {
         Ok(w) => w as *mut u8,
         Err(e) => {
@@ -658,6 +1018,11 @@ fn main(args: &[&str]) {
             return;
         }
     };
+    // w21-w: net-server's endpoint first (its requests come through the primary one)
+    match sys::svc_register(ENDPOINT_WIFI_NET) {
+        Ok(w) => NET_WIN.store(w as *mut u8, Ordering::Relaxed),
+        Err(e) => println!("[wifi] cannot register on endpoint {:#x}: error {}; no wlan0", ENDPOINT_WIFI_NET, e),
+    }
     let win = match sys::svc_register(ENDPOINT_WIFI) {
         Ok(w) => w as *mut u8,
         Err(e) => {
@@ -680,17 +1045,32 @@ fn main(args: &[&str]) {
         scan: None,
         last_scan: None,
         n: Counters::default(),
+        target: None,
+        want: None,
+        auto_off: false,
+        next_conf: 0,
+        next_join: 0,
+        conf_seen: false,
+        changes: 0,
+        tell: true,
+        told: (false, 0),
     };
     // Claims of an earlier instance of this driver go first
     let _ = call(MSG_USBDEV_RELEASE, [0, 0, 0, 0]);
     st.events();
-    println!("[wifi] serving endpoint {:#x}: RTL8821CU driver (step W1: receive only, world regulatory domain)", ENDPOINT_WIFI);
+    println!("[wifi] serving endpoints {:#x} and {:#x}: RTL8821CU driver (step W2: open networks, world regulatory domain)", ENDPOINT_WIFI, ENDPOINT_WIFI_NET);
     loop {
-        let timeout = if st.scan.is_some() { 1 } else if st.ad.is_some() { 5 } else { 50 };
+        let busy = st.ad.as_ref().is_some_and(|a| a.link.connected() || a.link.joining());
+        let timeout = if st.scan.is_some() || busy { 1 } else if st.ad.is_some() { 5 } else { 50 };
         match sys::svc_recv_notify(ENDPOINT_WIFI, timeout) {
             Ok((0, _)) => {}
             Ok((id, m)) => {
-                let r = if m.label == MSG_SUPERVISOR_PING as u64 { Message::new(MSG_SUPERVISOR_PONG as u64, [m.args[0], 1, 0, 0]) } else { st.request(&m) };
+                let r = match m.label as u32 {
+                    MSG_SUPERVISOR_PING => Message::new(MSG_SUPERVISOR_PONG as u64, [m.args[0], 1, 0, 0]),
+                    // w21-w: net-server's requests (ENDPOINT_WIFI_NET)
+                    MSG_NET_GET_MAC | MSG_NET_GET_STATUS | MSG_NET_RECEIVE | MSG_NET_TRANSMIT_BATCH => st.net_request(&m),
+                    _ => st.request(&m),
+                };
                 let _ = sys::svc_reply(ENDPOINT_WIFI, id, &r);
             }
             Err(_) => sys::sleep_ms(10),
@@ -698,6 +1078,7 @@ fn main(args: &[&str]) {
         if st.ad.is_some() {
             st.poll();
             st.scan_step();
+            st.link_work();
         } else {
             let now = sys::uptime_ticks();
             if now >= st.next_look {
@@ -705,6 +1086,10 @@ fn main(args: &[&str]) {
                 st.events();
                 st.look();
             }
+        }
+        // w21-w: net-server's doorbell (frames, the adapter or its link changed)
+        if core::mem::take(&mut st.tell) && !NET_WIN.load(Ordering::Relaxed).is_null() {
+            sys::svc_signal(ENDPOINT_WIFI_NET, 1);
         }
     }
 }

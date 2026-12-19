@@ -332,7 +332,7 @@ impl Options {
                     return EPERM;
                 }
                 let name: Vec<u8> = val.iter().copied().take(16).take_while(|&b| b != 0).collect();
-                if !name.is_empty() && name != b"eth0" && name != b"lo" && name != b"usb0" {
+                if !name.is_empty() && name != b"eth0" && name != b"lo" && name != b"usb0" && name != b"wlan0" {
                     return ENODEV;
                 }
                 name

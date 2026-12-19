@@ -299,6 +299,16 @@ pub const WIFI_OP_SCAN: u64 = 1;
 /// The last scan's networks.
 pub const WIFI_OP_RESULTS: u64 = 2;
 // w20-w end
+// w21-w begin
+/// Join an open network (input: the SSID, 1 to 32 bytes): the answer is the state byte 0
+/// then the milliseconds of the scan that comes first (u64; 0: none). Joining goes on in
+/// the background: `WIFI_OP_STATUS`'s state byte tells how it went.
+pub const WIFI_OP_CONNECT: u64 = 3;
+/// Leave the network (and stop joining by itself).
+pub const WIFI_OP_DISCONNECT: u64 = 4;
+/// The longest SSID (IEEE 802.11).
+pub const WIFI_SSID_MAX: usize = 32;
+// w21-w end
 
 // ADMIN_LINUX_PROF codes
 /// Reset and start.

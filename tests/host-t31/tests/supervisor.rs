@@ -87,6 +87,10 @@ fn init_lists_every_service_once_and_wires_their_endpoints() {
     assert!(fake::SVC_LOG.lock().unwrap().contains(&("allow_client", ENDPOINT_USB_DEV, ENDPOINT_WIFI as u64, 0)));
     assert!(fake::SVC_LOG.lock().unwrap().contains(&("set_signal_hook", ENDPOINT_USB_DEV, 0, 0)));
     assert_eq!(SUPERVISOR.lock().start_service("wifi_driver").err(), Some("no device for this service"));
+    // w21-w: its network card (wlan0) is net-server's, the USB driver's interrupt wakes it
+    assert!(fake::SVC_LOG.lock().unwrap().contains(&("allow_client", ENDPOINT_WIFI_NET, ENDPOINT_NET_SERVER as u64, 0)));
+    assert!(fake::SVC_LOG.lock().unwrap().contains(&("set_signal_hook", ENDPOINT_WIFI_NET, 0, 0)));
+    assert!(fake::SVC_LOG.lock().unwrap().contains(&("forward_irq", ENDPOINT_INPUT_DEV, ENDPOINT_WIFI as u64, 0)));
     // wave8 GX2: lx-net is net-server's client, both services have their hooks
     let log0 = fake::SVC_LOG.lock().unwrap().clone();
     assert!(log0.contains(&("allow_client", ENDPOINT_NET_SERVER, ENDPOINT_LX_NET as u64, 0)));

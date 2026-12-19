@@ -28,14 +28,20 @@ use hydra_rt::{sys, Message, WINDOW_SIZE};
 pub const ETH0: usize = 0;
 /// The USB network adapter (usbnet-driver).
 pub const USB0: usize = 1;
-/// Cards net-server knows (later `wlan0`).
-pub const CARDS: usize = 2;
+/// w21-w: the Wi-Fi card (the Wi-Fi driver's `ENDPOINT_WIFI_NET`; the driver may start
+/// after net-server: its window is attached when it rings, [`attach`]).
+pub const WLAN0: usize = 2;
+/// Cards net-server knows (w21-w: `wlan0` too).
+pub const CARDS: usize = 3;
 /// Each card's driver endpoint.
-pub const ENDPOINTS: [u32; CARDS] = [ENDPOINT_NET_DEV, hydra_rt::protocol::ENDPOINT_USB_NET];
+pub const ENDPOINTS: [u32; CARDS] = [ENDPOINT_NET_DEV, hydra_rt::protocol::ENDPOINT_USB_NET, hydra_rt::protocol::ENDPOINT_WIFI_NET];
 /// Each card's interface index (`lo` is 1).
-pub const INDEX: [u32; CARDS] = [2, hydra_rt::protocol::NETS_USB0_INDEX];
+pub const INDEX: [u32; CARDS] = [2, hydra_rt::protocol::NETS_USB0_INDEX, hydra_rt::protocol::NETS_WLAN0_INDEX];
 /// Each card's interface name.
-pub const NAMES: [&str; CARDS] = ["eth0", "usb0"];
+pub const NAMES: [&str; CARDS] = ["eth0", "usb0", "wlan0"];
+/// The cards whose adapter comes and goes (all but `eth0`), and the notification bit their
+/// driver's doorbell raises here.
+pub const HOTPLUG: [(usize, u64); 2] = [(USB0, hydra_rt::protocol::NOTIFY_NIC2), (WLAN0, hydra_rt::protocol::NOTIFY_NIC3)];
 
 /// The card of interface index `index` (`None`: not a card).
 pub fn card_of_index(index: u32) -> Option<usize> {

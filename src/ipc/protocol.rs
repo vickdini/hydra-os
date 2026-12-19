@@ -783,6 +783,41 @@ pub const RTW8821CU_IDS: &[(u16, u16)] = &[
 /// The driver checks the file (a SHA-256 allow list).
 pub const SYS_FIRMWARE: u64 = 75;
 // w20-w end
+// w21-w begin: Wi-Fi step W2 (802.11 station: open networks, wlan0 in net-server)
+/// [`SYS_FIRMWARE`]'s name for the Wi-Fi settings file `/etc/hydra/wifi.conf` of the pool's
+/// Ubuntu root (at most [`WIFI_CONF_MAX`] bytes; lines `ssid=NAME`: the open network the
+/// driver joins by itself while it is not told otherwise).
+pub const WIFI_CONF_NAME: &str = "@wifi.conf";
+/// Largest Wi-Fi settings file read.
+pub const WIFI_CONF_MAX: usize = 4096;
+/// Joins an open network `[ssid length]`, the SSID (1..=32 bytes) at the start of the
+/// endpoint's window -> `[0, milliseconds the scan before it takes (0: none needed), 0, 0]`;
+/// joining goes on in the background (`MSG_WIFI_STATUS`'s state: [`WIFI_STATE_CONNECTING`],
+/// then [`WIFI_STATE_CONNECTED`], or back to [`WIFI_STATE_READY`] with the reason in the
+/// text). `-ENODEV` without an adapter, `-EAGAIN` while it is being set up, `-EINVAL` for a
+/// bad SSID.
+pub const MSG_WIFI_CONNECT: u32 = 0xB204;
+/// Leaves the network (deauthentication) and stops joining by itself `[]` -> `[0, ..]`.
+pub const MSG_WIFI_DISCONNECT: u32 = 0xB205;
+/// Wi-Fi driver state: joining a network (scan, authentication, association).
+pub const WIFI_STATE_CONNECTING: u64 = 4;
+/// Wi-Fi driver state: associated with a network (`wlan0` has a carrier).
+pub const WIFI_STATE_CONNECTED: u64 = 5;
+/// Well-known endpoint of the Wi-Fi driver's network card (0x3A, served by the Wi-Fi driver
+/// next to [`ENDPOINT_WIFI`]): net-server's `wlan0`. It speaks the network driver protocol
+/// of [`ENDPOINT_USB_NET`] (`MSG_NET_GET_MAC`, `MSG_NET_GET_STATUS`, `MSG_NET_RECEIVE`,
+/// `MSG_NET_TRANSMIT_BATCH`, Ethernet frames in this endpoint's window) with the same
+/// status word: bit 0 an adapter is ready, bits 16..31 a count of state changes, bits
+/// 32..63 a generation that moves with each association (a new network gets a new lease).
+/// `MSG_NET_GET_STATUS` `args[1]` is 1 while associated. The driver rings this endpoint's
+/// doorbell (`SYS_SVC_SIGNAL`) when it has frames or news; the kernel hook passes that on to
+/// net-server as [`NOTIFY_NIC3`].
+pub const ENDPOINT_WIFI_NET: u32 = 0x3A;
+/// Notification bit for net-server: the Wi-Fi driver has frames or news for it.
+pub const NOTIFY_NIC3: u64 = 64;
+/// net-server's interface index of the Wi-Fi card (`wlan0`).
+pub const NETS_WLAN0_INDEX: u32 = 4;
+// w21-w end
 
 /// Well-known endpoint of the sound driver (Intel High Definition Audio) (0x26 = 38).
 pub const ENDPOINT_SOUND_DEV: u32 = 0x26;

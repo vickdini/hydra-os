@@ -254,6 +254,15 @@ pub fn on_signal(arg: u64) {
 pub fn on_usbnet_signal(_arg: u64) {
     service::notify(ENDPOINT_NET_SERVER, NOTIFY_NIC2);
 }
+
+// w21-w begin
+/// The Wi-Fi driver rang its network card's doorbell (frames, an association, a lost link)
+/// or went away: net-server is told ([`crate::ipc::protocol::NOTIFY_NIC3`]) and asks it
+/// (and attaches `wlan0` the first time).
+pub fn on_wifinet_signal(_arg: u64) {
+    service::notify(ENDPOINT_NET_SERVER, crate::ipc::protocol::NOTIFY_NIC3);
+}
+// w21-w end
 // wave16 GN end
 
 /// Wakes every socket's waiters.
@@ -398,7 +407,12 @@ pub fn counters() -> [((u64, u64), (u64, u64)); 2] {
 
 /// The ARP cache: `(address, MAC, device)` (wave16 GN: the device each was learnt on).
 pub fn arp_entries_dev() -> Vec<([u8; 4], [u8; 6], &'static str)> {
-    let dev = |i: u64| if i == crate::ipc::protocol::NETS_USB0_INDEX as u64 { "usb0" } else { "eth0" };
+    // (w21-w: wlan0 too)
+    let dev = |i: u64| match i {
+        x if x == crate::ipc::protocol::NETS_USB0_INDEX as u64 => "usb0",
+        x if x == crate::ipc::protocol::NETS_WLAN0_INDEX as u64 => "wlan0",
+        _ => "eth0",
+    };
     list(3).into_iter().map(|r| (ip_of(r[0]), { let m = r[1].to_le_bytes(); [m[0], m[1], m[2], m[3], m[4], m[5]] }, dev(r[2]))).collect()
 }
 

@@ -35,6 +35,9 @@ pub mod scan;
 pub mod chip;
 #[path = "../../../userland/drivers/wifi-rtw88/src/usb.rs"]
 pub mod usb;
+// w21-w: the chip keeps the efuse's TX power table
+#[path = "../../../userland/drivers/wifi-rtw88/src/txpower.rs"]
+pub mod txpower;
 
 /// The kernel's protocol constants (the USB device protocol's argument decoding).
 #[path = "../../../src/ipc/protocol.rs"]

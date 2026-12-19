@@ -668,3 +668,27 @@ fn window_spans_never_wrap() {
     assert_eq!(udesc::span(8, usize::MAX, 64), None);
     assert_eq!(udesc::span(64, 0, 64), Some((64, 64)));
 }
+
+// w21-w begin: wlan0 as the third card (priority: wired, USB, Wi-Fi)
+#[test]
+fn wlan0_is_the_last_choice_for_the_default_route() {
+    let eth = card(true, [10, 0, 2, 15], [10, 0, 2, 2]);
+    let usb = card(true, [192, 168, 42, 7], [192, 168, 42, 129]);
+    let wlan = card(true, [192, 168, 1, 50], [192, 168, 1, 1]);
+    let none = route::CardView::default();
+    let eth_down = card(false, [10, 0, 2, 15], [10, 0, 2, 2]);
+    assert_eq!(route::default_card(&[eth, usb, wlan]), Some(0));
+    assert_eq!(route::default_card(&[none, usb, wlan]), Some(1));
+    assert_eq!(route::default_card(&[none, none, wlan]), Some(2), "Wi-Fi alone: the default route");
+    assert_eq!(route::default_card(&[eth_down, none, wlan]), Some(2), "Ethernet unplugged: Wi-Fi");
+    // Wi-Fi associated again after a drop (no carrier while away): back to it
+    let wlan_lost = card(false, [192, 168, 1, 50], [192, 168, 1, 1]);
+    assert_eq!(route::default_card(&[eth_down, none, wlan_lost]), Some(0), "carrier-less, both: the first");
+    // Its own subnet and its own source address go by wlan0
+    assert_eq!(route::route(&[eth, none, wlan], [192, 168, 1, 1]), Some(2));
+    assert_eq!(route::route_from(&[eth, none, wlan], [192, 168, 1, 50], [93, 184, 216, 34]), Some(2));
+    // DHCP without a card asked for: the first card present without an address
+    let wlan_new = card(true, [0; 4], [0; 4]);
+    assert_eq!(route::dhcp_card(&[eth, none, wlan_new], 0), 2);
+}
+// w21-w end

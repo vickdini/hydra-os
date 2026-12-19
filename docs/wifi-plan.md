@@ -471,3 +471,111 @@ On the NUC: type and move the mouse while the adapter is plugged in, and check t
 WSL (`usbipd bind`/`attach --wsl`), and QEMU's `-device usb-host,vendorid=0x0bda,productid=0xc820`
 then gives it to a Hydra VM. This needs a WSL kernel with `usbip`/`vhci-hcd` (the stock WSL
 kernel has it) and makes driver iteration possible on this PC.
+
+## 11. Step W2: the 802.11 station, open networks, wlan0 (wave 21, group 21-W)
+
+**What exists.** The driver joins **open** networks and carries data for net-server's
+`wlan0`. New files: `txpower.rs`, `join.rs` (ported, BSD-3-Clause, see `THIRD-PARTY.md`),
+`sta.rs`, `link.rs`, `data.rs`, `reorder.rs` (Hydra's own, from IEEE 802.11-2020).
+
+- **Joining.** `wifi connect SSID` (hydra-shell) → `MSG_WIFI_CONNECT`: if a scan of the last
+  30 s heard the network the driver joins at once, else it scans first (≈4.7 s). It picks the
+  strongest open BSS with that SSID on a channel where it may transmit, tunes it, writes the
+  channel's TX power, the BSSID and the beacon filter, opens the TX queues, runs the
+  firmware's IQK, then: open-system authentication (300 ms, 3 tries), association (300 ms,
+  3 tries; rates, HT capabilities for HT20 MCS 0–7 with short GI, WMM information element),
+  then port set-up (network type, AID), the firmware's media status, default port and rate
+  adaptation (RA info H2C: rate ID and mask from the access point's rates as
+  `rtw_update_sta_info` computes them), the response rates and the EDCA parameters of the WMM
+  element. No VHT (it would need 80 MHz), no 40 MHz, no power save, no TX aggregation.
+- **Data.** Ethernet ↔ 802.11 (ToDS out, FromDS in, LLC/SNAP, QoS data with TID 0 when the
+  access point has WMM, A-MSDU subframes in), duplicate detection, A-MPDU reception with a
+  reorder buffer per TID (Block Ack agreements from ADDBA requests, window ≤ 64, 100 ms hole
+  timeout; the chip answers Block Ack requests by itself as Linux leaves it). Protected frames
+  are counted and dropped (W2 has no keys). The firmware's rate reports (C2H 0x0c) show in
+  `wifi status` as "tx rate".
+- **Leaving.** `wifi disconnect` (deauthentication, then the queues close), deauthentication or
+  disassociation by the access point, beacon loss (3 s without beacons or other frames from
+  it → a unicast probe request, 1 s more → down). The driver joins the asked-for network again
+  every 30 s while it is not connected, until `wifi disconnect`.
+- **wlan0.** The driver serves `ENDPOINT_WIFI_NET` (0x3A, through its primary endpoint
+  `ENDPOINT_WIFI`) with the network-driver protocol (`MSG_NET_*`). The status word's
+  generation moves with each association, so net-server treats a new association as the card
+  coming back (fresh DHCP); `args[1]` of `MSG_NET_GET_STATUS` is 1 while associated. The kernel
+  passes the driver's doorbell to net-server (`NOTIFY_NIC3`). net-server prefers eth0, then
+  usb0, then wlan0 for the default route.
+- **`/etc/hydra/wifi.conf`.** A line `ssid=NAME` makes the driver join that open network by
+  itself (looked at every 10 s while not connected; read through `SYS_FIRMWARE` name
+  `@wifi.conf`, 4 KiB at most). Meant for remote tests; `wifi disconnect` stops following it
+  until the next `wifi connect` or driver restart.
+- **`wifi status`** shows `state:` (connecting/connected), `link:` (SSID, BSSID, channel, band,
+  signal, time), `rates:`, `association:`, `tx rate:`, `traffic:` counters, `tx queues:` (open
+  or paused, with the TX power index range), `knobs:`, `network wanted:`, `last error:`.
+
+**The TX and regulatory rules (world domain, no country setting).** The TX queues
+(`REG_TXPAUSE`) are 0xff except between `join_prepare` and leaving; `Chip::send` refuses every
+frame while they are closed. They open only if `scan::tx_allowed(channel, beacon heard)`:
+
+| Band | Channels | Transmit |
+|---|---|---|
+| 2.4 GHz | 1–11 | yes |
+| 2.4 GHz | 12–14 | never (NO-IR in the world domain; passive scan only) |
+| 5 GHz UNII-1 | 36–48 | only to join a network whose beacon the scan heard **on that channel** (the "beacon hint" Linux applies to the world domain's NO-IR channels) |
+| 5 GHz UNII-2/2e (DFS) | 52–64, 100–144 | never |
+| 5 GHz UNII-3 | 149–165 | as UNII-1 |
+
+The scan stays passive (no probe requests anywhere); the only probe request is the unicast
+one to the joined access point on beacon loss. TX power: the efuse base and power-by-rate
+table as rtw88 computes them, limited by **the lowest limit of every regulatory domain** in
+rtw8821c's limit table (FCC, ETSI, MKK, … at 20 MHz), clamped to 0..63; scans, channel changes
+and leaving close the queues. 20 MHz only.
+
+**Test knobs** (boot words, passed by the supervisor as driver arguments):
+`rtwnoampdu` (decline Block Ack: no A-MPDU reception), `rtwfixrate` (data at 1 Mbit/s or
+6 Mbit/s, no rate adaptation), `rtwlowpower` (TX power index ≤ 0x18), and W1's `rtwlatepause`.
+
+**Tests.** `tests/host-w21-w` (30 tests): the world-domain TX power limits against the table,
+power index composition and the RFE 2/4 quirk, AGC registers and the power cap, management and
+data descriptors (rate ID, rate, hardware/software sequence numbers, checksum, the padding
+for transfers of a packet-size multiple, every length 1..2100 for 64/512/1024-byte packets),
+the rate IDs and masks of `rtw_update_sta_info`, queue → pipe, the mailbox rotation, the
+station (authentication, association, retries, refusals, WMM/HT, beacon loss, deauth, ADDBA
+accept/decline, DELBA), Ethernet ↔ 802.11 and A-MSDU, the reorder window (holes, timeouts,
+wrap, old/duplicate frames), and **a scripted access point at the chip seam** (the register
+model of `tests/host-w20-w`): joining end to end (register order: channel, power, BSSID before
+the queues open; IQK; the authentication on the management pipe; port, mailbox commands,
+RRSR and EDCA after association), data both ways, reordering, link loss of three kinds, the
+regulatory table at the chip (the queues never open on 12–14, DFS, or 5 GHz without a beacon
+on that channel), fuzzing of the link (the queues are open exactly while joining or joined),
+the reorder window and the parsers. `tests/host-w20-w` still passes (TX stays paused in the
+bring-up and the scan).
+
+**What remains.** WPA2-PSK (W3, below); 40/80 MHz and VHT; TX A-MPDU; power save; an active
+scan on the allowed channels; LCK and the thermal TX power tracking; scanning while connected
+(`wifi scan` answers `EBUSY` then).
+
+### 11.1 W3 design notes: WPA2-PSK (not implemented)
+
+- **Keys.** PMK = PBKDF2-HMAC-SHA1(passphrase, SSID, 4096, 32) (Hydra's own SHA-1/HMAC, about
+  8192 SHA-1 blocks: ~10 ms); PTK = PRF-384(PMK, "Pairwise key expansion", min/max(AA, SPA) ||
+  min/max(ANonce, SNonce)) → KCK 16, KEK 16, TK 16 (CCMP).
+- **4-way handshake** (EAPOL-Key over the data path, ethertype 0x888E, not passed to net-server):
+  message 1 → SNonce from RDRAND, message 2 with the MIC (HMAC-SHA1-128 with KCK, key
+  descriptor version 2) and our RSN element (exactly as in the association request); message 3:
+  check MIC and ANonce, compare the RSN element with the beacon's, unwrap the GTK (AES key wrap
+  with KEK, RFC 3394) from the key data; message 4. Replay counter checks; 1 s timeouts, 3 tries
+  per message; a failure → deauthentication with reason 15 and `last error`.
+- **Association.** The RSN element (version 1, group CCMP or TKIP (group only), pairwise CCMP,
+  AKM PSK (2), capabilities 0) in the association request; networks whose pairwise ciphers
+  lack CCMP are refused; WPA3-SAE/PSK transition networks join as WPA2-PSK.
+- **Hardware crypto.** rtw88's `sec.c` (`rtw_sec_write_cam`, BSD-3-Clause): pairwise key in a
+  CAM entry with the MAC ID, group key (GTK) with its key ID; the TX descriptor's `sec_type`
+  (CCMP 3) and the chip adds the CCMP header and MIC; RX frames come decrypted (the
+  descriptor's `decrypted` bit); the driver strips the 8-byte CCMP header. Group key
+  handshakes (rekeying) update the GTK CAM entry. Software CCMP (AES-CCM) as a fallback for
+  tests only.
+- **Secrets.** The passphrase comes from `wifi connect SSID` (hydra-shell asks for it without
+  echo) or `/etc/hydra/wifi.conf` (`psk=`, root-only file); the driver keeps only the PMK in
+  memory, never logs it, and wipes it on disconnect.
+- **Tests.** The IEEE 802.11 test vectors (PBKDF2/PRF, the 4-way handshake MICs), AES key wrap
+  vectors (RFC 3394), the scripted access point extended with a WPA2 authenticator.

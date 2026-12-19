@@ -328,7 +328,16 @@ fn wifi_args() -> Option<Vec<String>> {
     // review 2: `rtwlatepause` pauses the TX queues only after the firmware download
     // (a test knob for real hardware)
     let late = crate::arch::bootopts::say(&[b"rtwlatepause"]);
-    (seen || asked).then(|| if late { alloc::vec![String::from("late-pause")] } else { Vec::new() })
+    (seen || asked).then(|| {
+        let mut v = if late { alloc::vec![String::from("late-pause")] } else { Vec::new() };
+        // w21-w: the station's test knobs for real hardware
+        for (word, arg) in [(&b"rtwnoampdu"[..], "no-ampdu"), (&b"rtwfixrate"[..], "fix-rate"), (&b"rtwlowpower"[..], "low-power")] {
+            if crate::arch::bootopts::say(&[word]) {
+                v.push(String::from(arg));
+            }
+        }
+        v
+    })
 }
 
 /// usb-driver's doorbell on the USB device protocol's endpoint ([`USBDEV_SIGNAL_WIFI`]: an
@@ -479,6 +488,11 @@ fn net_server_args() -> Option<Vec<String>> {
     // wave16 GN: the USB network driver (usb0, when an adapter is plugged in)
     if service::is_online(crate::ipc::protocol::ENDPOINT_USB_NET) {
         args.push(String::from("usbnet=1"));
+    }
+    // w21-w: the Wi-Fi driver's card (wlan0) when it already runs (a net-server restart);
+    // otherwise net-server attaches it when the driver rings (NOTIFY_NIC3)
+    if service::is_online(crate::ipc::protocol::ENDPOINT_WIFI_NET) {
+        args.push(String::from("wifi=1"));
     }
     Some(args)
 }
@@ -1077,6 +1091,13 @@ pub fn supervisor_init() {
         // usb-driver reports an adapter (its doorbell)
         sup.services.push(ServiceDescriptor::new("wifi_driver", crate::ipc::protocol::ENDPOINT_WIFI, WIFI_DRIVER_ELF, wifi_args, no_grants));
         service::allow_client(crate::ipc::protocol::ENDPOINT_USB_DEV, crate::ipc::protocol::ENDPOINT_WIFI);
+        // w21-w begin: the USB driver's interrupt wakes it too (transfers finished), and its
+        // network card (wlan0) is net-server's: net-server calls it, its doorbell rings
+        // net-server (NOTIFY_NIC3)
+        service::forward_irq(crate::ipc::protocol::ENDPOINT_INPUT_DEV, crate::ipc::protocol::ENDPOINT_WIFI);
+        service::allow_client(crate::ipc::protocol::ENDPOINT_WIFI_NET, ENDPOINT_NET_SERVER);
+        service::set_signal_hook(crate::ipc::protocol::ENDPOINT_WIFI_NET, crate::net::client::on_wifinet_signal);
+        // w21-w end
         service::set_signal_hook(crate::ipc::protocol::ENDPOINT_USB_DEV, on_usbdev_signal);
         // The network protocols, after the card's driver: net-server uses the driver
         // directly (its window, its interrupt as a notification) and the kernel's socket

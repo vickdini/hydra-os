@@ -12,6 +12,12 @@ const EID_DS: u8 = 3;
 const EID_RSN: u8 = 48;
 const EID_HT_OP: u8 = 61;
 const EID_VENDOR: u8 = 221;
+// w21-w begin
+const EID_RATES: u8 = 1;
+const EID_TIM: u8 = 5;
+const EID_EXT_RATES: u8 = 50;
+const EID_HT_CAP: u8 = 45;
+// w21-w end
 
 /// The capability bits we use.
 const CAP_ESS: u16 = 1 << 0;
@@ -66,6 +72,19 @@ pub struct Bss {
     pub wpa: Option<Rsn>,
     /// A beacon (else a probe response).
     pub beacon: bool,
+    // w21-w begin: what joining needs
+    /// Supported and extended supported rates (500 kbit/s units, bit 7: basic), in order.
+    pub rates: [u8; 16],
+    pub n_rates: u8,
+    /// The HT Capabilities element's capability field, if the network has one.
+    pub ht_cap: Option<u16>,
+    /// The HT Operation element's primary channel, if any.
+    pub ht_primary: u8,
+    /// A WMM (QoS) element: the AP's QoS info byte.
+    pub wmm: Option<u8>,
+    /// The DTIM period (TIM element), 0 if none.
+    pub dtim: u8,
+    // w21-w end
 }
 
 /// The security a network asks for, for `wifi scan`.
@@ -242,7 +261,23 @@ pub fn parse(frame: &[u8]) -> Option<Bss> {
             b.ssid_len = n as u8;
         }
         EID_DS if body.len() == 1 && b.channel == 0 => b.channel = body[0],
-        EID_HT_OP if !body.is_empty() && ht_channel == 0 => ht_channel = body[0],
+        EID_HT_OP if !body.is_empty() && ht_channel == 0 => {
+            ht_channel = body[0];
+            b.ht_primary = body[0]; // w21-w
+        }
+        // w21-w begin
+        EID_RATES | EID_EXT_RATES => {
+            for &r in body {
+                if (b.n_rates as usize) < b.rates.len() {
+                    b.rates[b.n_rates as usize] = r;
+                    b.n_rates += 1;
+                }
+            }
+        }
+        EID_HT_CAP if body.len() >= 2 && b.ht_cap.is_none() => b.ht_cap = Some(u16::from_le_bytes([body[0], body[1]])),
+        EID_TIM if body.len() >= 2 => b.dtim = body[1],
+        EID_VENDOR if b.wmm.is_none() && body.len() >= 7 && body[..3] == OUI_MS && body[3] == 2 && (body[4] == 0 || body[4] == 1) && body[5] == 1 => b.wmm = Some(body[6]),
+        // w21-w end
         EID_RSN if b.rsn.is_none() => b.rsn = parse_rsn(body, OUI_IEEE),
         EID_VENDOR if b.wpa.is_none() && body.len() >= 4 && body[..3] == OUI_MS && body[3] == 1 => {
             b.wpa = parse_rsn(&body[4..], OUI_MS)

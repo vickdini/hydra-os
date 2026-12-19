@@ -146,3 +146,18 @@ pub fn ssid_text(s: &mut String, ssid: &[u8]) {
         }
     }
 }
+
+// w21-w begin
+/// Whether Hydra may transmit on channel `number` (step W2, world regulatory domain, no
+/// country setting): 2.4 GHz channels 1–11 always; 5 GHz 36–48 (UNII-1) and 149–165
+/// (UNII-3) only to join a network whose beacons were heard on that channel
+/// (`beacon_heard`: the "beacon hint" Linux applies to the world domain's NO-IR
+/// channels); never 12–14, never the DFS channels 52–144, never outside the world domain.
+pub fn tx_allowed(number: u8, beacon_heard: bool) -> bool {
+    match allowed(number) {
+        Some(c) if c.active => true,
+        Some(c) if !c.dfs && matches!(number, 36..=48 | 149..=165) => beacon_heard,
+        _ => false,
+    }
+}
+// w21-w end
