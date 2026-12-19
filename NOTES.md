@@ -53,3 +53,16 @@ Files outside 19-A's own area that 19-A changed (marked `w19-a`):
 - Std suite: tests/linux/argcut_test.c, hupkill_test.c, wakelost_test.c (esp/bin/argcut.elf,
   hupkill.elf, wakelost.elf, built with `gcc -O1 -w [-pthread]`); the lead's
   scratch/run_suite.py needs their three lines (see 19-A's scratch/run_suite.py).
+- Review 1: `schedule()` clears `lx_wait` when the current task is picked again and
+  `wait_for` after its yield (M1); `direct_call` does not park a retired caller (M2);
+  more 32-bit arguments in argnorm (M3: pipe2, eventfd(2), epoll_create(1), inotify_init1,
+  timerfd_create, memfd_create, getrandom, pidfd_open, kill/tkill/tgkill, wait4,
+  rt_sigaction/rt_sigprocmask, madvise, futex op/val/val3, clock_*, prctl/arch_prctl,
+  prlimit64, umount2; mprotect's prot and mount's flags are `unsigned long` in Linux and
+  stay); a file's release (FUSE_OP_RELEASE kernel call) is never given up (L1); a call
+  being served when its caller gave up is marked `ABANDONED`, its answer frees it (L2).
+- Partial fix (L4): only waits for a forwarded call's answer are unwound when the thread is
+  retired. Threads blocked elsewhere (futex, kernel pipes, poll/epoll in the kernel, wait4,
+  nanosleep, `SYS_SVC_*` hand-off waits) still die where they sit, as before: whatever
+  their kernel stack holds stays held (for poll and futex waits the hupkill test checks
+  that the socket is still closed).

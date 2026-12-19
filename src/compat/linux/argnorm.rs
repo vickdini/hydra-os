@@ -154,6 +154,37 @@ pub const fn spec(nr: u64) -> u16 {
         442 => s([I, W, U, W, W, W]),
         // landlock_restrict_self(fd, u32 flags)
         446 => s([I, U, W, W, W, W]),
+        // w19-a (review 1, M3): descriptor-making calls, signals, waits, clocks, limits
+        // pipe2(fds, int flags), umount2(name, int flags)
+        293 | 166 => s([W, I, W, W, W, W]),
+        // eventfd(unsigned count), eventfd2(unsigned count, int flags)
+        284 => s([U, W, W, W, W, W]),
+        290 => s([U, I, W, W, W, W]),
+        // epoll_create(int size), epoll_create1(int flags), inotify_init1(int flags),
+        // clock_settime, clock_gettime, clock_getres (clockid_t), prctl(int option, ..),
+        // arch_prctl(int code, addr)
+        213 | 291 | 294 | 227 | 228 | 229 | 157 | 158 => s([I, W, W, W, W, W]),
+        // timerfd_create(int clockid, int flags), kill(pid, int sig), tkill(tid, int sig),
+        // clock_nanosleep(clockid, int flags, ..)
+        283 | 62 | 200 | 230 => s([I, I, W, W, W, W]),
+        // tgkill(tgid, pid, int sig)
+        234 => s([I, I, I, W, W, W]),
+        // memfd_create(name, unsigned flags)
+        319 => s([W, U, W, W, W, W]),
+        // getrandom(buf, count, unsigned flags)
+        318 => s([W, W, U, W, W, W]),
+        // pidfd_open(pid, unsigned flags), prlimit64(pid, unsigned resource, ..)
+        434 | 302 => s([I, U, W, W, W, W]),
+        // wait4(pid, status, int options, rusage)
+        61 => s([I, W, I, W, W, W]),
+        // rt_sigaction(int sig, ..), rt_sigprocmask(int how, ..)
+        13 | 14 => s([I, W, W, W, W, W]),
+        // madvise(start, len, int behavior) (mprotect's prot and mount's flags are unsigned
+        // long in Linux: as they are)
+        28 => s([W, W, I, W, W, W]),
+        // futex(uaddr, int op, u32 val, timeout or val2, uaddr2, u32 val3) (val2 is cut
+        // by the operations that take it, as Linux does)
+        202 => s([W, I, U, W, W, U]),
         _ => 0,
     }
 }

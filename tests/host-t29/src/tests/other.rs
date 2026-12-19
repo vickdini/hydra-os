@@ -135,6 +135,27 @@ mod argnorm {
     }
 
     #[test]
+    fn review_1_calls() {
+        // futex(uaddr, int op, u32 val, timeout, uaddr2, u32 val3)
+        let mut a = [0x7f00_0000_1000, 0xffff_0000_0080, 0x1_0000_0002, 0x7f00_0000_2000, 0x7f00_0000_3000, 0xdead_ffff_ffff];
+        assert!(normalize(202, &mut a).is_some());
+        assert_eq!(a, [0x7f00_0000_1000, 0x80, 2, 0x7f00_0000_2000, 0x7f00_0000_3000, 0xffff_ffff]);
+        // kill(-1, sig) with a dirty upper half: still -1, the signal cut
+        let mut a = [0x0000_0005_ffff_ffff, 0x3_0000_000f, 0, 0, 0, 0];
+        normalize(62, &mut a);
+        assert_eq!(a[..2], [u64::MAX, 15]);
+        // eventfd2(unsigned count, int flags), pipe2(fds, int flags)
+        let mut a = [0x1_0000_0000, 0x2_0008_0800, 0, 0, 0, 0];
+        normalize(290, &mut a);
+        assert_eq!(a[..2], [0, 0x80800]);
+        let mut a = [0x7f00_0000_1000, 0x2_0008_0800, 0, 0, 0, 0];
+        normalize(293, &mut a);
+        assert_eq!(a[..2], [0x7f00_0000_1000, 0x80800]);
+        // mprotect's prot is unsigned long in Linux: as it is
+        assert_eq!(spec(10), 0);
+    }
+
+    #[test]
     fn restore_gives_the_registers_back() {
         let orig = [0x9_0000_0008, 0x1_0000_5421, 5, 6, 7, 8];
         let mut a = orig;

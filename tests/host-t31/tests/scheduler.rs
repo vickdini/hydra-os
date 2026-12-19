@@ -2140,4 +2140,32 @@ fn retiring_keeps_a_thread_a_signal_woke_from_its_forwarded_call() {
     SCHEDULER.lock().bury_current();
     assert_eq!(state(t1), Some(TaskState::Dead));
 }
+#[test]
+fn a_retired_caller_is_not_parked_for_an_answer() {
+    // (review 1, M2: retired by another CPU while it placed its call, nobody would wake it)
+    let _w = booted();
+    let w = worker();
+    with(0, |t| {
+        t.state = TaskState::Blocked;
+        t.retired = true;
+    });
+    let mut ctx = kctx();
+    assert!(!SCHEDULER.lock().direct_call(&mut ctx, w, 2 | scheduler::DIRECT_LXWAIT, std::ptr::null()));
+    assert_eq!(current_on(0), 0, "it stays and waits the ordinary way");
+    with(0, |t| {
+        t.retired = false;
+        t.state = TaskState::Running;
+    });
+}
+
+#[test]
+fn the_forwarded_call_mark_goes_when_the_thread_runs_on() {
+    // (review 1, M1: its answer came before it yielded, it is picked again: no switch)
+    let _w = booted();
+    with(0, |t| t.lx_wait = true);
+    SCHEDULER.lock().block_current();
+    with(0, |t| t.state = TaskState::Ready);
+    assert_eq!(yield_on(0), 0);
+    assert!(!with(0, |t| t.lx_wait));
+}
 // w19-a end

@@ -1279,6 +1279,10 @@ fn take_queued(x: &Host, s: &mut svc::Lx, wi: usize) -> bool {
 
 /// Frees request `id` of host `x` if it is still in the table in state `state` (its caller
 /// died, or took its answer).
+/// w19-a (review 1, L2): the caller of a request it gave up (no task has this ID): the
+/// answer path finds no caller to wake and frees the request, as for a caller that died.
+const ABANDONED: u64 = u64::MAX;
+
 fn free_if(x: &Host, id: u64, state: RState) {
     x.lx(|s| {
         if let Some(r) = s.reqs.iter_mut().find(|r| r.id == id && r.state == state) {
@@ -1843,7 +1847,10 @@ fn call_and_wait(x: &'static Host, me: u64, my_idx: usize, mut c: LxCall, copies
     // w19-a: a thread retired before it made the call (on its way out of the kernel: the
     // releases it runs there) waits for the answer as ever; only one retired while it waited
     // gives the call up (`wait_for`)
-    let give_up = !crate::task::current_retired();
+    // (review 1, L1: nor a file's release, a last close's work: given up, vfs-server would
+    // never learn the file is closed)
+    let release = c.nr == crate::ipc::protocol::LX_KCALL_FUSE && c.args[0] == crate::ipc::protocol::FUSE_OP_RELEASE;
+    let give_up = !release && !crate::task::current_retired();
     // wave16 GS: the caller's own process number (netlink's port, what getpid says)
     if c.vtgid == 0 {
         // (wave17 G17-A: the caller's view, then its own number)
@@ -1990,6 +1997,9 @@ fn wait_for(x: &'static Host, slot: usize, id: u64, args: &[u64; 6], who: (u64, 
                     }
                     RState::Delivered => {
                         r.interrupted = true;
+                        // (review 1, L2: abandoned: its answer wakes nobody and frees it,
+                        // as for a caller that died; see `ABANDONED`)
+                        r.client = ABANDONED;
                         if let Some(w) = s.workers.iter().find(|w| w.req == slot) {
                             // SAFETY: the worker's own page (see `deliver`)
                             unsafe {
@@ -2082,6 +2092,8 @@ fn wait_for(x: &'static Host, slot: usize, id: u64, args: &[u64; 6], who: (u64, 
         });
         if blocked {
             lx_yield(nobkl);
+            // w19-a (review 1, M1): out of its wait, however it resumed
+            crate::task::SCHEDULER.lock().current_task_mut(|t| t.lx_wait = false);
         }
     }
 }

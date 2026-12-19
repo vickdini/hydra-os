@@ -2188,6 +2188,7 @@ impl Scheduler {
             if self.tasks[curr_idx].state != TaskState::Dead {
                 self.tasks[curr_idx].state = TaskState::Running;
             }
+            self.tasks[curr_idx].lx_wait = false; // w19-a (review 1, M1): it runs on
             self.tasks[curr_idx].timeslice_remaining = self.default_timeslice;
             return;
         }
@@ -2356,6 +2357,12 @@ impl Scheduler {
         // (ready again) does not switch, so the wake-up is not lost
         let keep = self.tasks[curr_idx].event_wait && matches!(self.tasks[curr_idx].state, TaskState::Blocked | TaskState::Sleeping { .. });
         if self.tasks[curr_idx].state == TaskState::Ready {
+            return false;
+        }
+        // w19-a (review 1, M2): retired meanwhile (by another CPU, while it placed its call):
+        // it must not park for the answer, nobody would wake it; it waits the ordinary way,
+        // which gives the call up (`crate::lx`'s `wait_for`)
+        if lx_wait && self.tasks[curr_idx].retired {
             return false;
         }
         // wave6 G20 end

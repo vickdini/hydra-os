@@ -20,6 +20,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int fails;
@@ -31,10 +32,11 @@ static void check(int ok, const char *what) {
 // A raw system call; *kept is 1 if every argument register came back unchanged
 static long rawsys(long nr, unsigned long a0, unsigned long a1, unsigned long a2, unsigned long a3, int *kept) {
     register unsigned long r10 asm("r10") = a3;
+    register unsigned long r8 asm("r8") = 0, r9 asm("r9") = 0; // (sendto's address: none)
     unsigned long o0 = a0, o1 = a1, o2 = a2, o3 = a3;
     unsigned long d0 = a0, d1 = a1, d2 = a2;
     long ret;
-    asm volatile("syscall" : "=a"(ret), "+D"(d0), "+S"(d1), "+d"(d2), "+r"(r10) : "a"(nr) : "rcx", "r11", "memory");
+    asm volatile("syscall" : "=a"(ret), "+D"(d0), "+S"(d1), "+d"(d2), "+r"(r10), "+r"(r8), "+r"(r9) : "a"(nr) : "rcx", "r11", "memory");
     if (kept) *kept = d0 == o0 && d1 == o1 && d2 == o2 && r10 == o3;
     return ret;
 }
@@ -108,6 +110,28 @@ int main(void) {
     } else {
         printf("skip TIOCGPTN (/dev/ptmx: %s)\n", strerror(errno));
     }
+    // review 1: descriptor-making calls, signals, futexes, clocks
+    int p2[2] = {-1, -1};
+    r = rawsys(SYS_pipe2, (unsigned long)p2, 0x5ul << 32 | O_CLOEXEC, 0, 0, &kept);
+    all_kept &= kept;
+    check(r == 0 && (fcntl(p2[0], F_GETFD) & FD_CLOEXEC), "pipe2(fds, dirty O_CLOEXEC)");
+    close(p2[0]); close(p2[1]);
+    r = rawsys(SYS_eventfd2, 0x1ul << 32 | 3, 0x2ul << 32, 0, 0, &kept);
+    all_kept &= kept;
+    unsigned long long ev = 0;
+    check(r >= 0 && read(r, &ev, 8) == 8 && ev == 3, "eventfd2(dirty count 3, dirty flags)");
+    if (r >= 0) close(r);
+    r = rawsys(SYS_kill, 0x7ul << 32 | (unsigned)getpid(), 0x7ul << 32, 0, 0, &kept);
+    all_kept &= kept;
+    check(r == 0, "kill(dirty own pid, dirty 0)");
+    unsigned fw = 0;
+    r = rawsys(SYS_futex, (unsigned long)&fw, 0x3ul << 32 | 1 /* FUTEX_WAKE */, 0x1ul << 32 | 1, 0, &kept);
+    all_kept &= kept;
+    check(r == 0, "futex(dirty FUTEX_WAKE, dirty 1)");
+    struct timespec ts = {0, 0};
+    r = rawsys(SYS_clock_gettime, 0x8ul << 32 | 1 /* CLOCK_MONOTONIC */, (unsigned long)&ts, 0, 0, &kept);
+    all_kept &= kept;
+    check(r == 0 && (ts.tv_sec || ts.tv_nsec), "clock_gettime(dirty CLOCK_MONOTONIC)");
     check(all_kept, "every argument register came back as it was passed");
     close(sv[0]);
     close(sv[1]);
