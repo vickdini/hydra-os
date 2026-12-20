@@ -86,7 +86,7 @@ codeprep|code)
   o "code log lines: $(wc -l < /tmp/code.log)"
   o "code OOM: $(grep -c 'adjust OOM score' /tmp/code.log)"
   o "code prctl: $(grep -c 'prctl' /tmp/code.log)"
-  o "code pcilib: $(grep -ci 'pcilib\|/config' /tmp/code.log)"
+  o "code pcilib: $(grep -c 'pcilib\|Cannot open /sys' /tmp/code.log)"
   grep -iE 'oom|prctl|pcilib|/config|ERROR' /tmp/code.log | grep -v PolicyConfiguration | head -20 | sed 's/^/SDCHK code| /'
   o "user reads GPU config: $(sudo -u hydra od -An -tx1 -N4 /sys/bus/pci/devices/0000:00:02.0/config 2>&1 | one)"
   pkill -u hydra -f '/usr/share/code/code' 2>/dev/null; true;;
