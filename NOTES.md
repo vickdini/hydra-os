@@ -366,3 +366,6 @@ Three small kernel fixes found by the probe (all marked `w21-p`):
   (KDE on an overlay), `tests/host-w9-n` (`in_open_from_file_events`), `tests/host-w13-kw`
   (`proc_bus_input_devices`, `creat_is_an_open`), `tests/host-w7-40` (identity round trip),
   `tests/host-w15-d` (config mode).
+- `tests/linux/cgdeleg.c` (shared suite test): its "unknown method" probe calls `Dump`
+  (`ListUnitsFiltered` is now answered); `esp/bin/cgdeleg.elf` rebuilt (`gcc -O1 -w -pthread`
+  in the Ubuntu root): copy it at merge.
