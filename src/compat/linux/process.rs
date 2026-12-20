@@ -472,6 +472,13 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             // plain uid / CAP_SYS_PTRACE rule (no Yama scope), so every value is accepted, as
             // Ubuntu's kernel does for an existing process, 0 or PR_SET_PTRACER_ANY
             0x5961_6d61 => 0,
+            // w22-s: PR_GET_SECUREBITS (setpriv, which apt's sandbox runs): only
+            // SECBIT_KEEP_CAPS (bit 4) is kept here (PR_SET_KEEPCAPS)
+            27 => (crate::task::with_current_task_mut(|t| t.caps.keep as i64).unwrap_or(0)) << 4,
+            // w22-s: PR_SET_VMA (Chromium, Electron, glibc): PR_SET_VMA_ANON_NAME names an
+            // anonymous mapping for /proc/<pid>/maps. The name is not kept (maps shows the
+            // mapping without it), the call succeeds as on Ubuntu's kernel
+            0x5356_4d41 if a[1] == 0 => 0,
             o => {
                 prctl_unknown(o);
                 EINVAL

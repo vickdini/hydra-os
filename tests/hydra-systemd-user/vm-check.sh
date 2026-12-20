@@ -66,17 +66,19 @@ session)
   python3 -c "import os; fd=os.open('/proc/$sp/oom_score_adj', os.O_WRONLY|os.O_CREAT|os.O_TRUNC, 0o666); os.write(fd, b'200'); os.close(fd); print(open('/proc/$sp/oom_score_adj').read().strip())" 2>&1 | sed 's/^/SDCHK oom creat: /'
   python3 -c "import ctypes, os; l=ctypes.CDLL(None, use_errno=True); fd=l.creat(b'/proc/$sp/oom_score_adj', 0o666); e=ctypes.get_errno(); n=os.write(fd, b'100') if fd >= 0 else -1; print(fd >= 0, e, n, open('/proc/$sp/oom_score_adj').read().strip())" 2>&1 | sed 's/^/SDCHK oom creat(2): /'
   kill $sp;;
-code)
+codeprep|code)
   # VS Code (Microsoft's repository) in the session: the zygote's OOM scores, crashpad's
   # prctl, pcilib's config reads (docs/apps-probe.md section 1)
+  sudo -u hydra kwriteconfig6 --file kscreenlockerrc --group Daemon --key Autolock false
   if ! command -v code >/dev/null; then
     curl -s https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor > /etc/apt/keyrings/packages.microsoft.gpg
     echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/packages.microsoft.gpg] https://packages.microsoft.com/repos/code stable main" > /etc/apt/sources.list.d/vscode.list
     timeout 900 apt-get update -q >/tmp/sd/apt2.log 2>&1; timeout 900 apt-get install -y -q code >>/tmp/sd/apt2.log 2>&1
   fi
   o "code: $(dpkg-query -W code 2>&1)"
+  [ "$1" = codeprep ] && exit 0
   rm -f /tmp/code.log
-  (u env WAYLAND_DISPLAY=wayland-0 QT_QPA_PLATFORM=wayland timeout 70 code --verbose --new-window /tmp > /tmp/code.log 2>&1 &)
+  (u env WAYLAND_DISPLAY=wayland-0 timeout 70 code --verbose --ozone-platform=wayland --new-window /tmp > /tmp/code.log 2>&1 &)
   sleep 75
   o "code log lines: $(wc -l < /tmp/code.log)"
   o "code OOM: $(grep -c 'adjust OOM score' /tmp/code.log)"

@@ -41,15 +41,26 @@ STEPS=('~150' '%ctrl-alt-f1' '~4' '@hydra' '~2' '@hydra' '~4'
   "${LOGIN[@]}" "$(SHOT s2)"
   '%ctrl-alt-f1' '~4' "@$C relogin $PORT 2>&1|grep SDCHK'" '~25'
   "@linux chroot /ubuntu /usr/bin/bash -c 'echo hydra|sudo -S /sbin/poweroff -f'")
+# CODE_ONLY=1: only VS Code's messages (the zygote's OOM scores, prctl, pcilib)
+if [ "${CODE_ONLY:-0}" = 1 ]; then
+  STEPS=('~150' '%ctrl-alt-f1' '~4' '@hydra' '~2' '@hydra' '~4'
+    "@$C codeprep $PORT 2>&1|grep SDCHK'" '~300'
+    "${LOGIN[@]}" '%ctrl-alt-f1' '~4' "@$C code $PORT 2>&1|grep SDCHK'" '~100'
+    "@linux chroot /ubuntu /usr/bin/bash -c 'echo hydra|sudo -S /sbin/poweroff -f'")
+fi
 ARGS=""; for a in "${STEPS[@]}"; do ARGS="$ARGS $(printf '%q' "$a")"; done
 chroot $R /usr/local/bin/vmslot /bin/bash -c "$RUN $ARGS > /tmp/$TAG/harness.txt 2>&1"
 kill $HTTP 2>/dev/null
 cp $D/vm.log $TREE/scratch/sdtest.log
-for f in $D/s*.ppm; do [ -f "$f" ] && chroot $R python3 $TREE/tools/ppm2png.py /tmp/$TAG/$(basename $f) $TREE/scratch/sdtest-$(basename $f .ppm).png >/dev/null; done
+for f in $D/[sc]*.ppm; do [ -f "$f" ] && chroot $R python3 $TREE/tools/ppm2png.py /tmp/$TAG/$(basename $f) $TREE/scratch/sdtest-$(basename $f .ppm).png >/dev/null; done
 rm -f $R/root/pool/$TAG.qcow2; rm -rf $D
 L=$(tr -d '\000\r' < $TREE/scratch/sdtest.log | grep -a 'SDCHK' | grep -av "grep SDCHK" | sed 's/.*SDCHK/SDCHK/')
 echo "$L"
 ok=1
+if [ "${CODE_ONLY:-0}" = 1 ]; then
+  echo "$L" | grep -q "code OOM: 0" && echo "$L" | grep -q "code prctl: 0" && echo "$L" | grep -q "code pcilib: 0" && echo "$L" | grep -q "code log lines: [1-9][0-9]" && echo "SD-CODE OK" || echo "SD-CODE FAIL"
+  exit 0
+fi
 chk() { echo "$L" | grep -q -- "$1" || { echo "missing: $1"; ok=0; }; }
 chk "donate install: HYDRA-NO-DONATE OK"
 chk "simple active: active"
