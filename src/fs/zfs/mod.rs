@@ -421,6 +421,13 @@ pub fn linger_flush() {
     give_back(all);
 }
 
+/// Lingering stops for good and every lingering reference goes back (before the last commit
+/// at shutdown: references put back in between would stay held through it).
+pub fn linger_stop() {
+    LINGER_ON.store(false, core::sync::atomic::Ordering::Release);
+    linger_flush();
+}
+
 /// One line for `linux pcache stats`.
 pub fn linger_summary() -> alloc::string::String {
     use core::sync::atomic::Ordering::Relaxed;

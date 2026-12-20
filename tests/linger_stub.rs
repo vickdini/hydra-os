@@ -3,6 +3,7 @@ pub static LINGER_ON: core::sync::atomic::AtomicBool = core::sync::atomic::Atomi
 pub fn linger_boot_words(_words: &[u8]) {}
 pub fn linger_drop(_ino: u64) {}
 pub fn linger_flush() {}
+pub fn linger_stop() {}
 pub fn linger_summary() -> alloc::string::String {
     alloc::string::String::from("open references linger off (host)")
 }

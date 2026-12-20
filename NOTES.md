@@ -376,6 +376,14 @@ one lock order (OPEN_REFS then LINGER), entries expire after 2 s at the next ope
 tick. `tests/linger_stub.rs`: `linger_expire`. `tests/linux/pcerrno_test.c`
 (esp/bin/pcerrno.elf, "PCERRNO ok"): errno order of cache answers. Details: design doc 7.6.
 
+Review round 2 (shared files): `src/fs/client.rs` `ZfsClient::sync()` no longer flushes the
+linger (fsync/fdatasync/syncfs, `write_file_by_path`); new `sync_flush()` (flush, then
+commit) for `NR_SYNC` (`src/compat/linux/vfs.rs`), admin `FS_SYNC` (`src/admin/storage.rs`),
+the watchdog-history commit (`src/arch/trial.rs`) and snapshots; new `sync_final()`
+(`linger_stop()`: lingering off for good, then flush and commit) for the shutdown commit
+(`src/arch/power.rs`). `tests/linger_stub.rs`: `linger_stop`. vfs-server `notify/mod.rs`:
+a changed watch mask also goes through `publish_watch` (bits only added). Design doc 7.7.
+
 ## w22-f (22-F, Wi-Fi step W3: WPA2-PSK)
 
 Shared files changed (small, marked `w22-f`):

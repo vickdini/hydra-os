@@ -1220,6 +1220,13 @@ pub mod fs {
             fake::log(format!("touch {}", path));
             Ok(13)
         }
+        /// wave22 22-C: the flushing commits (no linger in the stub)
+        pub fn sync_flush() -> Result<(), &'static str> {
+            Self::sync()
+        }
+        pub fn sync_final() -> Result<(), &'static str> {
+            Self::sync()
+        }
         pub fn sync() -> Result<(), &'static str> {
             fail()?;
             fake::log("sync");

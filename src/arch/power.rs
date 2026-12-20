@@ -52,7 +52,7 @@ static COMMIT_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// The pool commit, reporting a failure.
 fn commit_now() {
-    if let Err(e) = crate::fs::ZfsClient::sync() {
+    if let Err(e) = crate::fs::ZfsClient::sync_final() {
         crate::kprintln!("[power] pool commit failed: {}", e);
     }
 }

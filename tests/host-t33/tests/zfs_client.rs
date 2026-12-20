@@ -406,7 +406,20 @@ fn lingering_references_expire_and_are_never_lost() {
     ZfsClient::release(f);
     let before = ops(FS_RELEASE);
     ZfsClient::sync().unwrap();
+    assert_eq!(ops(FS_RELEASE), before, "fsync's plain commit keeps the linger");
+    ZfsClient::sync_flush().unwrap();
     assert_eq!(ops(FS_RELEASE), before + 1, "sync flushes the linger");
+    // The last commit: lingering stops, a close afterwards gives its reference straight back
+    ZfsClient::open_ref(f);
+    ZfsClient::release(f);
+    ZfsClient::sync_final().unwrap();
+    assert_eq!(ops(FS_RELEASE), before + 2);
+    assert!(!zfs::LINGER_ON.load(Relaxed));
+    ZfsClient::open_ref(f);
+    ZfsClient::release(f);
+    assert_eq!(ops(FS_RELEASE), before + 3, "no linger after the final commit");
+    assert!(zfs::linger_summary().contains(": 0 held"), "{}", zfs::linger_summary());
+    zfs::LINGER_ON.store(true, Relaxed);
     // More than 512 lingering: the oldest go at once
     let many: Vec<u64> = (0..520).map(|i| with_fs(|fs| fs.put(d, &format!("m{i}"), b""))).collect();
     let before = ops(FS_RELEASE);

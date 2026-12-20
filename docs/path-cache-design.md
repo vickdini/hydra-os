@@ -492,3 +492,22 @@ passes with it.
     directory), so the hit rate cost is small: KDE logins keep a 92% hit rate.
   - Growing a shared anonymous mapping with `mremap` gives SIGBUS past its original size, as
     on Linux (section 7.5).
+  - A file unlinked while open lingers 2 to 7 s after its last close (the next open or
+    close of anything after 2 s, or `txgd`'s 5 s tick, gives it back), although vfs-server
+    already sent GONE for it at the unlink. Its space comes back that much later. It is not
+    a leak: `sync` and the shutdown commit give every lingering reference back first.
+
+### 7.7 Review round 2 fixes
+
+- `fsync`, `fdatasync`, `syncfs` and `write_file_by_path` commit with the plain
+  `ZfsClient::sync`, which keeps the linger. Before, each one gave back every lingering
+  reference (up to 512 calls), which defeated the linger for dpkg and sqlite. Only the
+  `sync` system call, the admin `FS_SYNC`, the watchdog-history commit and snapshots use
+  `ZfsClient::sync_flush`.
+- The shutdown commit (`power.rs`) uses `ZfsClient::sync_final`. It turns lingering off for
+  good (`linger_stop`) before it gives every reference back, so a close between the flush
+  and the commit releases at once and the commit frees unlinked files.
+- A changed mask on an existing inotify watch only adds bits (`publish_watch`), as a new
+  watch does. Before, it rebuilt the whole map, which made re-adds by `inotifywait -r` and
+  Baloo quadratic again. A FAN bit left over from a dropped `IN_OPEN` costs a look until
+  the next removal rebuilds the map.

@@ -476,7 +476,7 @@ mod hw {
         RESETS_IN_ROW.store(streak, Ordering::Relaxed);
         let _ = crate::fs::ZfsClient::write_file_by_path_batch(&path, History::text(c.trial, streak).as_bytes());
         // On disk before a hang can reset the machine again
-        let _ = crate::fs::ZfsClient::sync();
+        let _ = crate::fs::ZfsClient::sync_flush();
         pool_now
     }
 

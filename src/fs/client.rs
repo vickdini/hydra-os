@@ -641,10 +641,23 @@ impl ZfsClient {
     pub fn sync() -> Result<(), &'static str> {
         // What shared mappings wrote to cached files first
         crate::compat::linux::mm::cache_flush();
-        // wave22 22-C: lingering open references go back first (the commit then frees what
-        // only they kept: shutdown, `sync`, the trial and admin commits come through here)
-        crate::fs::zfs::linger_flush();
         with_server(|s| s.sync().map(|_| ())).map_err(errno_str)
+    }
+
+    /// [`ZfsClient::sync`] after giving every lingering open reference back, so the commit
+    /// also frees what only they kept (unlinked files): the `sync` system call, the admin
+    /// and watchdog-history commits. `fsync`, `fdatasync`, `syncfs` and
+    /// [`ZfsClient::write_file_by_path`] use the plain [`ZfsClient::sync`] (wave22 22-C).
+    pub fn sync_flush() -> Result<(), &'static str> {
+        crate::fs::zfs::linger_flush();
+        Self::sync()
+    }
+
+    /// The last commit before the power goes: lingering stops first (a close between the
+    /// flush and the commit gives its reference straight back), then as [`ZfsClient::sync_flush`].
+    pub fn sync_final() -> Result<(), &'static str> {
+        crate::fs::zfs::linger_stop();
+        Self::sync()
     }
 
     /// Commits pending changes, if there are any.

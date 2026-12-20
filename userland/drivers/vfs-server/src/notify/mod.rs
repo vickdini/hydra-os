@@ -635,14 +635,13 @@ fn add_watch(cx: &Cx) -> Result<i64, i64> {
             return Err(ENOSPC);
         }
         let g = st.inos.get_mut(&slot).ok_or(EINVAL)?;
-        let (wd, new) = g.add_watch(ino, is_dir, mask)?;
+        let (wd, _new) = g.add_watch(ino, is_dir, mask)?;
         let m = g.watches.get(&wd).map_or(0, |w| w.mask);
         st.keep((slot, 1, wd as u32 as u64), KRec::InWatch { slot, wd, ino, mask: m });
-        if new {
-            publish_watch(ino, m); // wave22 22-C: one bit, not the whole map again
-        } else {
-            publish(st); // (an existing watch's mask changed: IN_OPEN may have come or gone)
-        }
+        // wave22 22-C: one bit, not the whole map again, also when an existing watch's mask
+        // changed (re-adds by `inotifywait -r`, Baloo): bits are only added; a FAN bit left
+        // over from a dropped IN_OPEN only costs a look until the next removal rebuilds
+        publish_watch(ino, m);
         Ok(wd as i64)
     })
 }
@@ -667,14 +666,13 @@ fn kq_watch(cx: &Cx) -> Result<i64, i64> {
             return Err(ENOSPC);
         }
         let g = st.inos.get_mut(&slot).ok_or(EINVAL)?;
-        let (wd, new) = g.add_watch(ino, is_dir, mask)?;
+        let (wd, _new) = g.add_watch(ino, is_dir, mask)?;
         let m = g.watches.get(&wd).map_or(0, |w| w.mask);
         st.keep((slot, 1, wd as u32 as u64), KRec::InWatch { slot, wd, ino, mask: m });
-        if new {
-            publish_watch(ino, m); // wave22 22-C: one bit, not the whole map again
-        } else {
-            publish(st); // (an existing watch's mask changed: IN_OPEN may have come or gone)
-        }
+        // wave22 22-C: one bit, not the whole map again, also when an existing watch's mask
+        // changed (re-adds by `inotifywait -r`, Baloo): bits are only added; a FAN bit left
+        // over from a dropped IN_OPEN only costs a look until the next removal rebuilds
+        publish_watch(ino, m);
         Ok(wd as i64)
     })
 }
