@@ -216,7 +216,9 @@ Three small kernel fixes found by the probe (all marked `w21-p`):
   `F_GETFL`.
 - Tests: `tests/host/tests/exec.rs` (`interpreter_path_past_the_leading_bytes_is_read`,
   `interpreter_path_straddling_the_head_end_is_read_whole`,
-  `malformed_interpreter_paths_are_refused`, `far_interpreter_read_errors_fail`),
+  `malformed_interpreter_paths_are_refused`, `far_interpreter_read_errors_fail`;
+  `tests/host/tests/elf.rs` `interp_path_out_of_file_is_none` now expects None for a
+  straddling path),
   `tests/host-t26/tests/vfs_fds.rs` (`fcntl_getfl_of_devices_shows_the_access_mode`,
   `fstatfs_of_proc_devices_says_proc`), `tests/host-w10-7b2/src/tests.rs`
   (`access_of_the_open_mode`).
