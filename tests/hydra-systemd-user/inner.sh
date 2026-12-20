@@ -233,7 +233,8 @@ fi
 cat >"$U/w22s-slowstop.service" <<UNIT
 [Service]
 ExecStart=/bin/sleep 1000
-ExecStop=/bin/sh -c 'sleep 2; echo stopped \$MAINPID >> $T/slowstop.out; kill \$MAINPID'
+ExecReload=/bin/true
+ExecStop=/bin/sh -c 'sleep 4; echo stopped \$MAINPID >> $T/slowstop.out; kill \$MAINPID'
 UNIT
 cat >"$U/w22s-cond.service" <<UNIT
 [Unit]
@@ -252,6 +253,8 @@ check "slowstop start" sc start w22s-slowstop.service
 OLD=$(sc show -P MainPID w22s-slowstop.service)
 sc stop --no-block w22s-slowstop.service
 sleep 0.5
+ROUT=$(timeout 10 systemctl --user reload w22s-slowstop.service 2>&1); RRC=$?
+has "reload while stopping refused" "$ROUT rc=$RRC" 'destructive'
 check "start during a slow stop returns" timeout 20 systemctl --user start w22s-slowstop.service
 has "slowstop active again" "$(sc is-active w22s-slowstop.service)" '^active$'
 NEW=$(sc show -P MainPID w22s-slowstop.service)
@@ -271,6 +274,50 @@ wait_for 15 test -e "$LOG.old"
 has "chatty log rotated" "$(stat -c %s "$LOG.old" 2>&1)" '^1048576$'
 check "chatty log under 1 MiB" test "$(stat -c %s "$LOG")" -le 1048576
 sc stop w22s-chatty.service
+
+# --- review 2: a restart whose start half fails ends failed (no loop); a PID file written
+# after the starting process exited (double fork); GetUnit of an unknown name sends no signals
+cat >"$U/w22s-rsfail.service" <<UNIT
+[Unit]
+StartLimitIntervalSec=0
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo x >> $T/rsfail.count; [ -e $T/rsok ]'
+UNIT
+cat >"$T/late.sh" <<'SH'
+#!/bin/sh
+# the daemon: writes its PID file 2 s after its parent has exited
+setsid sh -c 'sleep 2; echo $$ > "$1"; exec sleep 1000' late "$1" </dev/null >/dev/null 2>&1 &
+SH
+chmod +x "$T/late.sh"
+cat >"$U/w22s-late.service" <<UNIT
+[Service]
+Type=forking
+PIDFile=%t/w22s-late.pid
+ExecStart=$T/late.sh %t/w22s-late.pid
+UNIT
+sc daemon-reload
+touch "$T/rsok"
+check "rsfail start" sc start w22s-rsfail.service
+rm -f "$T/rsok"
+OUT=$(timeout 20 systemctl --user restart w22s-rsfail.service 2>&1); RC=$?
+check "restart with a failing start half fails" test $RC -ne 0 -a $RC -ne 124
+has "restart failure reported" "$OUT" 'failed'
+sleep 3
+has "rsfail failed" "$(sc is-active w22s-rsfail.service)" '^failed$'
+has "rsfail ran twice only (no loop)" "$(wc -l < $T/rsfail.count)" '^2$'
+check "late start" sc start w22s-late.service
+wait_for 8 test -s "$XDG_RUNTIME_DIR/w22s-late.pid"
+sleep 1.5
+has "late PID file taken" "$(sc show -P MainPID w22s-late.service)" "^$(cat $XDG_RUNTIME_DIR/w22s-late.pid 2>/dev/null)\$"
+sc stop w22s-late.service
+timeout 3 dbus-monitor --session "type='signal',interface='org.freedesktop.systemd1.Manager'" >"$T/mon.txt" 2>&1 &
+MON=$!
+sleep 0.7
+has "GetUnit unknown: NoSuchUnit" "$(busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s w22s-nosuch.service 2>&1)" 'not loaded'
+wait $MON 2>/dev/null
+check "GetUnit unknown: no UnitNew/UnitRemoved" bash -c "! grep -q w22s-nosuch $T/mon.txt"
 
 # --- the stand-in stops its units when it ends
 MP=$(sc show -P MainPID w22s-sleep.service)

@@ -92,8 +92,9 @@ masking (links to `/dev/null`); aliases from `[Install] Alias=`.
 
 Each service runs in its own cgroup, `user@UID.service/app.slice/NAME`, so `status` lists
 its processes and a stop reaches all of them. A main process named by `PIDFile=` or
-`MAINPID=` is taken only if it is in that group (as systemd does); the PID file is read once
-when the starting process exits. `StartLimitBurst=` above 64 counts as 64. Unit-file lines
+`MAINPID=` is taken only if it is in that group (as systemd does); the PID file is read
+when the starting process exits and, if it is not there yet (a daemon that forks twice and
+writes it later), once a second for 10 s more while the unit runs. `StartLimitBurst=` above 64 counts as 64. Unit-file lines
 that are not UTF-8 are skipped (as systemd does), so every name and text the manager sends
 over D-Bus is valid.
 
@@ -101,8 +102,10 @@ Behaviour as in systemd: a start asked for while the unit is still stopping wait
 stop to end (the stop job is canceled and a restart job takes its place); `Requires=`
 without `After=` starts both units together, and a failed start of the required unit does
 not stop the other one (with `After=`, it does not start); a condition that fails when an
-automatic restart is due leaves the unit inactive; `GetUnit` of a unit that is not loaded
-answers NoSuchUnit.
+automatic restart is due leaves the unit inactive; a restart whose start half fails ends
+failed (its job "failed"; `Restart=` then applies as for any failed start); a reload asked for
+while the unit is stopping is refused (TransactionIsDestructive); `GetUnit` of a unit that is
+not loaded answers NoSuchUnit without UnitNew/UnitRemoved signals.
 
 The manager runs only with a runtime directory of the user's own that nobody else can
 write (`$XDG_RUNTIME_DIR`, or `/run/user/UID`); it never falls back to `/tmp`.

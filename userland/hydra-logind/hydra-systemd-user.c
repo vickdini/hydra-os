@@ -86,6 +86,7 @@
 #define MAX_PRIV 16
 #define LOG_MAX (1024 * 1024)
 #define START_LOG 64 /* starts remembered for StartLimitBurst= */
+#define PIDFILE_TRIES 10 /* PIDFile= looked for again once a second while running (10 s) */
 /* At the end of the user's last session no stop waits longer than this */
 #define LOGOUT_STOP_US 8000000ULL
 #define USERS_DIR "/run/systemd/users"
@@ -204,6 +205,7 @@ struct unit {
     char result[32];
     pid_t main_pid, control_pid;
     int reached_running;   /* the start got as far as running (ExecStop applies) */
+    int pidfile_tries;     /* PIDFile= reads left from tick() while no main process is known */
     int exec_failed_errno; /* the main program's exec failed */
     unsigned long long deadline; /* monotonic µs (0: none) */
     unsigned n_restarts;
@@ -399,7 +401,11 @@ static void emit(DBusMessage *sig) {
     dbus_message_unref(sig);
 }
 
+static int quiet_units; /* UnitNew/UnitRemoved held back (GetUnit looking at a name) */
+
 static void unit_signal(const char *member, const struct unit *u) {
+    if (quiet_units && (!strcmp(member, "UnitNew") || !strcmp(member, "UnitRemoved")))
+        return;
     DBusMessage *sig = dbus_message_new_signal(ROOT_PATH, MANAGER_IFACE, member);
     const char *name = u->name, *path = u->path;
     dbus_message_append_args(sig, DBUS_TYPE_STRING, &name, DBUS_TYPE_OBJECT_PATH, &path, DBUS_TYPE_INVALID);
@@ -1958,6 +1964,7 @@ static void begin_start(struct unit *u) {
     u->invocation[32] = 0;
     snprintf(u->result, sizeof u->result, "success");
     u->reached_running = 0;
+    u->pidfile_tries = 0;
     u->main_pid = u->control_pid = 0;
     u->exec_failed_errno = 0;
     u->status_text[0] = 0;
@@ -2150,12 +2157,16 @@ static void begin_reload(struct unit *u) {
 
 /* Everything has stopped: inactive, failed, or (Restart=) a restart planned. */
 static void finish_stop(struct unit *u) {
+    u->pidfile_tries = 0;
     u->control_pid = 0;
     u->main_pid = 0;
     u->deadline = 0;
     /* (a start waiting for this stop to end counts as asked for: no automatic restart) */
     int start_waits = u->job == J_START && u->job_waiting;
-    int asked = u->job == J_STOP || u->job == J_RESTART || start_waits;
+    /* (a restart's start half that ended here failed as a start does: no new start) */
+    int restart_start = u->job == J_RESTART && u->stop_after;
+    int asked = u->job == J_STOP || (u->job == J_RESTART && !restart_start) || start_waits;
+    int starting = (u->job == J_START && !start_waits) || restart_start;
     int ok = !strcmp(u->result, "success");
     if (!asked && !logging_out && strcmp(u->result, "start-limit-hit") &&
         sd_should_restart(&u->cfg, u->result, u->main_rec.code, u->main_rec.status)) {
@@ -2163,7 +2174,7 @@ static void finish_stop(struct unit *u) {
         set_state(u, S_ACTIVATING);
         set_deadline(u, u->cfg.restart_us);
         ulog(u, "Scheduled restart job, restart counter is at %u.", u->n_restarts + 1);
-        if (u->job == J_START)
+        if (starting)
             finish_job(u, ok ? "done" : "failed");
         return;
     }
@@ -2182,11 +2193,12 @@ static void finish_stop(struct unit *u) {
     }
     if (u->job == J_STOP)
         finish_job(u, "done");
+    else if (starting)
+        finish_job(u, ok ? "done" : "failed");
     else if (u->job == J_RESTART) {
         u->stop_after = 1;
         u->job_waiting = 1;
-    } else if (u->job == J_START && !start_waits)
-        finish_job(u, ok ? "done" : "failed");
+    }
     run_jobs();
 }
 
@@ -2224,6 +2236,24 @@ static int pid_in_unit(const struct unit *u, pid_t pid) {
     return in;
 }
 
+/* The main process named by unit `u`'s PIDFile=, if it is in the unit's group; 0 if none
+ * (yet). `say`: log why not. */
+static pid_t read_pid_file(struct unit *u, int say) {
+    char *t = read_file(u->cfg.pid_file, 64);
+    pid_t m = t ? atoi(t) : 0;
+    free(t);
+    if (!m) {
+        if (say)
+            ulog(u, "Can't open PID file %s (yet?) after start: looked for again for 10 s", u->cfg.pid_file);
+        return 0;
+    }
+    if (!pid_in_unit(u, m)) {
+        ulog(u, "New main PID %d does not belong to service, refusing.", (int)m);
+        return 0;
+    }
+    return m;
+}
+
 /* Process `pid` of unit `u` exited with (code, status). */
 static void child_exited(struct unit *u, pid_t pid, int code, int status) {
     int is_main = pid == u->main_pid;
@@ -2248,18 +2278,11 @@ static void child_exited(struct unit *u, pid_t pid, int code, int status) {
             /* the daemon: PIDFile=, or the one process left in its group */
             pid_t m = 0;
             if (u->cfg.pid_file) {
-                /* (read once: the manager does not wait here; a daemon writes it before its
-                 * parent exits) */
-                char *t = read_file(u->cfg.pid_file, 64);
-                if (t)
-                    m = atoi(t);
-                free(t);
+                /* (read now without waiting; a daemon that writes it later, after a second
+                 * fork, is looked for again from tick()) */
+                m = read_pid_file(u, 1);
                 if (!m)
-                    ulog(u, "Can't open PID file %s (yet?) after start: no main process known", u->cfg.pid_file);
-                else if (!pid_in_unit(u, m)) {
-                    ulog(u, "New main PID %d does not belong to service, refusing.", (int)m);
-                    m = 0;
-                }
+                    u->pidfile_tries = PIDFILE_TRIES;
             } else if (u->cfg.guess_main_pid) {
                 char f[600];
                 snprintf(f, sizeof f, "%s/%s/cgroup.procs", base_abs, u->rel);
@@ -2347,12 +2370,31 @@ static void tick(void) {
     int rot = now - last_rot >= 2000000ULL;
     if (rot)
         last_rot = now;
+    static unsigned long long last_pid_try;
+    int pid_try = now - last_pid_try >= 1000000ULL;
+    if (pid_try)
+        last_pid_try = now;
     for (int i = 0; i < MAX_UNITS; i++) {
         struct unit *u = &units[i];
         if (!u->used || u->kind != K_SERVICE)
             continue;
         if (rot && u->phase != P_NONE)
             rotate_running_log(u);
+        /* a PID file not there when the starting process exited (a daemon that forks
+         * twice writes it later): looked for once a second, PIDFILE_TRIES times */
+        if (u->pidfile_tries > 0 && u->main_pid == 0 && (u->phase == P_POST || u->phase == P_RUNNING) && u->cfg.pid_file) {
+            if (pid_try) {
+                u->pidfile_tries--;
+                pid_t m = read_pid_file(u, 0);
+                if (m) {
+                    u->main_pid = m;
+                    u->main_rec.pid = m;
+                    u->pidfile_tries = 0;
+                    props_changed_signal(u);
+                } else if (!u->pidfile_tries)
+                    ulog(u, "PID file %s not written: no main process known", u->cfg.pid_file);
+            }
+        }
         /* stopping: done as soon as nothing is left */
         if ((u->phase == P_SIGTERM || u->phase == P_SIGKILL) && !has_processes(u)) {
             u->phase = P_STOPPOST;
@@ -2427,8 +2469,8 @@ static int next_timeout(void) {
         const struct unit *u = &units[i];
         if (!u->used)
             continue;
-        if (u->phase == P_SIGTERM || u->phase == P_SIGKILL)
-            stopping = 1;
+        if (u->phase == P_SIGTERM || u->phase == P_SIGKILL || u->pidfile_tries > 0)
+            stopping = 1; /* (also: a PID file still looked for, once a second) */
         if (u->deadline && (!best || u->deadline < best))
             best = u->deadline;
     }
@@ -3360,6 +3402,11 @@ static DBusMessage *unit_job(DBusMessage *m, const char *member) {
     }
     if (type == J_RELOAD && !(u->has_cfg && u->cfg.exec_reload.n))
         return error(m, "org.freedesktop.systemd1.JobTypeNotApplicable", "Job type reload is not applicable for unit %s.", u->name);
+    /* (a reload while a stop is queued or under way: refused, as systemd's transaction is) */
+    if (type == J_RELOAD && (u->job == J_STOP || (u->phase >= P_STOP && u->phase <= P_STOPPOST)))
+        return error(m, "org.freedesktop.systemd1.TransactionIsDestructive",
+                     "Transaction for %s/reload is destructive (%s has 'stop' job queued, but 'reload' is included in transaction).",
+                     u->name, u->name);
     if ((type == J_START || type == J_RESTART) && u->has_cfg && u->cfg.refuse_manual_start)
         return error(m, "org.freedesktop.systemd1.OperationRefused",
                      "Operation refused, unit %s may be requested by dependency only (it is configured to refuse manual start/stop).", u->name);
@@ -3417,16 +3464,26 @@ static DBusMessage *handle_manager(DBusMessage *m, const char *member) {
         const char *arg0 = NULL;
         dbus_message_get_args(m, NULL, DBUS_TYPE_STRING, &arg0, DBUS_TYPE_INVALID);
         int existed = arg0 && unit_by_name(arg0) >= 0;
-        if ((e = unit_arg(m, &s, &name, 1)))
+        /* (GetUnit loads a name it does not know quietly: UnitNew only if it is kept) */
+        int quiet = !strcmp(member, "GetUnit") && !existed;
+        quiet_units += quiet;
+        e = unit_arg(m, &s, &name, 1);
+        if (e) {
+            quiet_units -= quiet;
             return e;
+        }
         /* (a scope that has gone has no unit file: not loaded, as in systemd; the entry
-         * made just to look is dropped again) */
+         * made just to look is dropped again, without signals) */
         if (!strcmp(member, "GetUnit") && units[s].state == S_INACTIVE && !units[s].scope && units[s].job == J_NONE &&
             (units[s].load == L_NOT_FOUND || units[s].kind == K_SCOPE)) {
             if (!existed)
                 drop_unit(s);
+            quiet_units -= quiet;
             return error(m, "org.freedesktop.systemd1.NoSuchUnit", "Unit %s not loaded.", name);
         }
+        quiet_units -= quiet;
+        if (quiet)
+            unit_signal("UnitNew", &units[s]);
         return reply_path(m, units[s].path);
     }
     if (!strcmp(member, "GetUnitByPID")) {
