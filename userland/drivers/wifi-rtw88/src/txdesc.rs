@@ -119,3 +119,151 @@ pub fn phydm_info(seq: u16, rfe: u8, rf_type: u8, cut: u8, antenna_tx: u8, anten
     put(&mut p, 2, 0xf000_0000, antenna_rx as u32);
     p
 }
+
+// w21-w begin: data and management frames, mailbox H2C commands, IQK (step W2)
+
+/// What a frame's descriptor says (`struct rtw_tx_pkt_info`, the fields this driver sets),
+/// filled as `rtw_tx_fill_tx_desc` does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pkt {
+    pub size: u32,
+    /// 8-byte units of padding between the descriptor and the frame (`pkt_offset`).
+    pub pkt_offset: u8,
+    pub bmc: bool,
+    pub mac_id: u8,
+    pub qsel: u32,
+    pub rate_id: u8,
+    pub sec_type: u8,
+    pub hw_ssn_sel: u8,
+    pub use_rate: bool,
+    pub dis_rate_fallback: bool,
+    pub rate: u8,
+    pub bw: u8,
+    pub short_gi: bool,
+    pub dis_qselseq: bool,
+    pub en_hwseq: bool,
+    pub seq: u16,
+}
+
+/// `rtw_tx_fill_tx_desc` + the 8821C's checksum, for a frame (`ls` set; `offset` the
+/// descriptor plus the padding).
+pub fn fill_pkt(p: &Pkt) -> [u8; SIZE] {
+    let mut w = [0u32; 10];
+    let offset = SIZE as u32 + 8 * p.pkt_offset as u32;
+    w[0] = (p.size & 0xffff) | (offset & 0xff) << 16 | (p.bmc as u32) << 24 | 1 << 26 | (p.dis_qselseq as u32) << 31;
+    w[1] = p.mac_id as u32 | (p.qsel & 0x1f) << 8 | (p.rate_id as u32 & 0x1f) << 16 | (p.sec_type as u32 & 3) << 22 | (p.pkt_offset as u32 & 0x1f) << 24 | ((p.qsel == QSEL_HIGH) as u32) << 29;
+    w[3] = (p.hw_ssn_sel as u32 & 3) << 6 | (p.use_rate as u32) << 8 | (p.dis_rate_fallback as u32) << 10;
+    w[4] = p.rate as u32 & 0x7f;
+    w[5] = (p.short_gi as u32) << 4 | (p.bw as u32 & 3) << 5;
+    w[8] = (p.en_hwseq as u32) << 15;
+    w[9] = (p.seq as u32 & 0xfff) << 12;
+    let mut d = [0u8; SIZE];
+    for (i, v) in w.iter().enumerate() {
+        d[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    checksum(&mut d);
+    d
+}
+
+/// Rate IDs (`enum rtw_rate_id`) used here.
+pub const RATEID_BGN_20M_1SS: u8 = 3;
+pub const RATEID_GN_N1SS: u8 = 5;
+pub const RATEID_BG: u8 = 6;
+pub const RATEID_G: u8 = 7;
+pub const RATEID_B_20M: u8 = 8;
+
+/// A management frame's descriptor (`rtw_tx_mgmt_pkt_info_update`: the lowest rate of the
+/// band, no fallback, hardware sequence numbers) for `len` bytes on the management queue.
+pub fn mgmt_pkt(len: usize, band5: bool, bmc: bool) -> Pkt {
+    Pkt {
+        size: len as u32,
+        bmc,
+        qsel: QSEL_MGMT,
+        rate_id: if band5 { RATEID_G } else { RATEID_B_20M },
+        rate: if band5 { 0x04 } else { 0x00 },
+        use_rate: true,
+        dis_rate_fallback: true,
+        dis_qselseq: true,
+        en_hwseq: true,
+        ..Pkt::default()
+    }
+}
+
+/// A data frame's descriptor (`rtw_tx_data_pkt_info_update`): TID `tid`'s queue, the
+/// station's rate ID, the firmware's rate adaptation (no fixed rate), software sequence
+/// number `seq` (it is in the frame's header too).
+pub fn data_pkt(len: usize, tid: u8, rate_id: u8, top_rate: u8, seq: u16) -> Pkt {
+    Pkt { size: len as u32, qsel: (tid & 7) as u32, rate_id, rate: top_rate, seq, ..Pkt::default() }
+}
+
+/// A frame with its descriptor, as one bulk OUT transfer. A transfer whose length is a
+/// multiple of the endpoint's packet size `mps` would need a zero-length packet after it
+/// (Linux: `URB_ZERO_PACKET`), which usb-driver does not send: such a frame gets 8 bytes of
+/// padding after the descriptor instead (`pkt_offset` 1, as Realtek's own USB drivers do).
+pub fn packet(mut p: Pkt, frame: &[u8], mps: usize) -> Vec<u8> {
+    p.size = frame.len() as u32;
+    p.pkt_offset = 0;
+    if mps > 0 && (SIZE + frame.len()) % mps == 0 {
+        p.pkt_offset = 1;
+    }
+    let pad = 8 * p.pkt_offset as usize;
+    let mut v = Vec::with_capacity(SIZE + pad + frame.len());
+    v.extend_from_slice(&fill_pkt(&p));
+    v.resize(SIZE + pad, 0);
+    v.extend_from_slice(frame);
+    v
+}
+
+/// An 8-byte mailbox H2C command (`rtw_fw_send_h2c_command`): `(msg, msg_ext)`.
+pub type Mailbox = (u32, u32);
+
+/// `H2C_CMD_MEDIA_STATUS_RPT` (`rtw_fw_media_status_report`).
+pub fn media_status(mac_id: u8, connect: bool) -> Mailbox {
+    (0x01 | (connect as u32) << 8 | (mac_id as u32) << 16, 0)
+}
+
+/// `H2C_CMD_DEFAULT_PORT` (`rtw_fw_default_port`).
+pub fn default_port(port: u8, mac_id: u8) -> Mailbox {
+    (0x2c | (port as u32) << 8 | (mac_id as u32) << 16, 0)
+}
+
+/// The firmware's rate adaptation for one station (`rtw_fw_send_ra_info`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RaInfo {
+    pub mac_id: u8,
+    pub rate_id: u8,
+    pub init_ra_lv: u8,
+    pub sgi: bool,
+    pub bw: u8,
+    pub ldpc: bool,
+    pub no_update: bool,
+    pub vht: u8,
+    pub mask: u32,
+}
+
+/// `H2C_CMD_RA_INFO` (`disable_pt` set, as Linux).
+pub fn ra_info(r: &RaInfo) -> Mailbox {
+    let w0 = 0x40
+        | (r.mac_id as u32) << 8
+        | (r.rate_id as u32 & 0x1f) << 16
+        | (r.init_ra_lv as u32 & 3) << 21
+        | (r.sgi as u32) << 23
+        | (r.bw as u32 & 3) << 24
+        | (r.ldpc as u32) << 26
+        | (r.no_update as u32) << 27
+        | (r.vht as u32 & 3) << 28
+        | 1 << 30;
+    (w0, r.mask)
+}
+
+/// `H2C_PKT_IQK`.
+pub const H2C_PKT_IQK: u16 = 0x0E;
+
+/// `rtw_fw_do_iqk`: the firmware's IQ calibration.
+pub fn iqk(seq: u16, clear: bool, segment: bool) -> [u8; H2C_PKT_SIZE] {
+    let mut p = header(H2C_PKT_IQK, H2C_PKT_HDR_SIZE + 1, seq);
+    put(&mut p, 2, 1, clear as u32);
+    put(&mut p, 2, 2, segment as u32);
+    p
+}
+// w21-w end

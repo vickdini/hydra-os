@@ -1275,6 +1275,7 @@ pub mod net {
     pub mod client {
         pub fn on_signal(_arg: u64) {}
         pub fn on_usbnet_signal(_arg: u64) {} // wave16 GN
+        pub fn on_wifinet_signal(_arg: u64) {} // w21-w
     }
 }
 

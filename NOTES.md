@@ -143,6 +143,52 @@ New: `userland/drivers/wifi-rtw88/` (the driver, BSD-3 port of rtw88, see its TH
   the decompressed rtw8821c_fw.bin must hash to the value in `fw::KNOWN`
   (linux-firmware 20260319). The driver ELF is built into the kernel (include_bytes), no ESP file.
 
+## w21-w (21-W, Wi-Fi step W2: 802.11 station, wlan0)
+
+Shared files changed (small, marked `w21-w`):
+
+- `src/ipc/protocol.rs`: `ENDPOINT_WIFI_NET` 0x3A (the Wi-Fi driver's network card,
+  net-server's `wlan0`), `NOTIFY_NIC3` 64, `NETS_WLAN0_INDEX` 4, `MSG_WIFI_CONNECT` 0xB204,
+  `MSG_WIFI_DISCONNECT` 0xB205, `WIFI_STATE_CONNECTING` 4 / `WIFI_STATE_CONNECTED` 5,
+  `WIFI_CONF_NAME` / `WIFI_CONF_MAX` (the settings file through `SYS_FIRMWARE`).
+- `src/ipc/service.rs`: service slot 25 `ENDPOINT_WIFI_NET` with primary `ENDPOINT_WIFI`;
+  `forward_irq` keeps up to two targets (`irq_forward2`): the USB driver's interrupt now wakes
+  usbnet-driver and the Wi-Fi driver.
+- `src/task/supervisor.rs`: `forward_irq(INPUT_DEV, WIFI)`, `allow_client(WIFI_NET,
+  NET_SERVER)`, signal hook `net::client::on_wifinet_signal`; net-server gets `wifi=1` when
+  the Wi-Fi driver already runs (a net-server restart).
+- `src/net/client.rs`: `on_wifinet_signal` (notifies net-server with `NOTIFY_NIC3`); the ARP
+  list names `wlan0`.
+- `src/ipc/firmware.rs`: `SYS_FIRMWARE("@wifi.conf")` reads `/etc/hydra/wifi.conf` of the
+  Ubuntu root (plain file, at most 4 KiB; logged once when it appears).
+- `src/admin/proto.rs`, `src/admin/net.rs`, `src/admin/mod.rs`: `NET_WIFI` ops
+  `WIFI_OP_CONNECT` 3 (input: the SSID, put in the driver's window, `args[0]` its length) and
+  `WIFI_OP_DISCONNECT` 4; `net::wifi(op, input)`.
+- `userland/drivers/hydra-shell/src/{net.rs,main.rs}`: `wifi connect SSID` (waits for the
+  association, Ctrl+C stops waiting) and `wifi disconnect`.
+- `userland/drivers/net-server/src/{nic.rs,iface.rs,main.rs}`: third card `wlan0` (`WLAN0`,
+  `HOTPLUG` list); the usb0-only checks are per hot-plug card; `wlan0`'s window is attached
+  when the Wi-Fi driver first rings (it starts after net-server) or at start with `wifi=1`.
+- `userland/drivers/lx-net/src/{packet.rs,sockopt.rs}`: `SO_BINDTODEVICE` takes `wlan0`.
+- Host crates: `tests/host-t31` (`on_wifinet_signal` stub, Wi-Fi wiring asserts),
+  `tests/host-w16-n` (route choice with three cards).
+- `src/task/supervisor.rs` `wifi_args`: boot words `rtwnoampdu`, `rtwfixrate`,
+  `rtwlowpower` become the driver arguments `no-ampdu`, `fix-rate`, `low-power` (test knobs).
+- `tools/wifi/rtw88_gen.py`: also emits `BB_PG` (power by rate) and `TXPWR_LMT` (limits) into
+  the driver's `tables.rs` (regenerated; `regs.rs` unchanged).
+- `tests/host-w20-w/src/lib.rs`: builds `txpower.rs` too (the chip keeps the efuse's TX power
+  table).
+
+Own files: `userland/drivers/wifi-rtw88` (W2: `txpower.rs`, `join.rs`, `sta.rs`, `link.rs`,
+`data.rs`, `reorder.rs`, `main.rs`/`chip.rs`/`txdesc.rs`/`ieee80211.rs`/`scan.rs` additions,
+`THIRD-PARTY.md`), `tests/host-w21-w`, `docs/wifi-plan.md` section 11.
+
+Driver notes: usb-driver's `MSG_USBDEV_POLL` with no room (`args[1]` 0) takes no IN transfer,
+so the bulk OUT retry loop loses no received frame; the poll's records are copied before
+frames are handled (sending reuses usb-driver's window). Register transfers answer waiting
+requests only during the bring-up now (`BRINGUP`): afterwards the main loop answers them
+(else a register write could answer net-server's requests with `-EAGAIN`).
+
 ## w20-k (20-K, BitLocker: device mapper and dm-crypt)
 
 New: `src/compat/linux/dm/` (device mapper, dm-crypt), `docs/bitlocker.md`,

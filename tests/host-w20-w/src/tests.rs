@@ -356,7 +356,10 @@ fn bringup_probe_reads_efuse_and_features() {
     // probe order (rtw_chip_efuse_info_setup): SYS_CFG1, power on, C2HEVT 0xfd, firmware,
     // efuse, the feature report, power off; then start powers on again
     let t = &c.hw.bus.trace;
-    assert_eq!(t[0], Op::R(regs::REG_SYS_CFG1 as u16, 4, 1 << 12));
+    // (w21-w, review 1 L2: the TX queues are paused first, in case an earlier instance was
+    // killed while joined)
+    assert_eq!(t[0], Op::W(regs::REG_TXPAUSE as u16, 1, 0xff));
+    assert_eq!(t[1], Op::R(regs::REG_SYS_CFG1 as u16, 4, 1 << 12));
     let pos = |p: &dyn Fn(&Op) -> bool| t.iter().position(p).unwrap();
     let c2h = pos(&|o| *o == Op::W(regs::REG_C2HEVT as u16, 1, 0xfd));
     let first_bulk = pos(&|o| matches!(o, Op::Bulk(..)));

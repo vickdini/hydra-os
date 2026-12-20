@@ -352,21 +352,34 @@ fn wget(args: &[&str]) {
 // w20-w begin
 /// `ADMIN_NET` `NET_WIFI`: one request to the Wi-Fi driver (`MSG_WIFI_*`), its text
 /// answer after a state byte (see [`NET_WIFI`]).
-pub fn wifi(op: u64) -> Result<alloc::vec::Vec<u8>, Failure> {
-    use crate::ipc::protocol::{ENDPOINT_WIFI, MSG_WIFI_REPLY, MSG_WIFI_RESULTS, MSG_WIFI_SCAN, MSG_WIFI_STATUS};
+pub fn wifi(op: u64, input: &[u8]) -> Result<alloc::vec::Vec<u8>, Failure> {
+    use crate::ipc::protocol::{ENDPOINT_WIFI, MSG_WIFI_CONNECT, MSG_WIFI_DISCONNECT, MSG_WIFI_REPLY, MSG_WIFI_RESULTS, MSG_WIFI_SCAN, MSG_WIFI_STATUS};
     use crate::ipc::service;
     const ENODEV: i64 = 19;
     let label = match op {
         WIFI_OP_STATUS => MSG_WIFI_STATUS,
         WIFI_OP_SCAN => MSG_WIFI_SCAN,
         WIFI_OP_RESULTS => MSG_WIFI_RESULTS,
+        WIFI_OP_CONNECT => MSG_WIFI_CONNECT,       // w21-w
+        WIFI_OP_DISCONNECT => MSG_WIFI_DISCONNECT, // w21-w
         _ => return Err(Errno(EINVAL)),
     };
+    // w21-w: the SSID to join (1 to 32 bytes)
+    if op == WIFI_OP_CONNECT && !ssid_ok(input) {
+        return Err(Message(EINVAL, "bad SSID: 1 to 32 bytes"));
+    }
     if !service::is_online(ENDPOINT_WIFI) {
         return Err(Message(ENODEV, "no Wi-Fi adapter: the Wi-Fi driver starts when an RTL8821CU adapter is plugged in"));
     }
     let _w = service::hold_window(ENDPOINT_WIFI);
-    let r = service::call(ENDPOINT_WIFI, crate::ipc::Message::with_args(label, [0; 4]), 300).map_err(|_| Message(EIO, "the Wi-Fi driver did not answer"))?;
+    // w21-w: the SSID goes in the driver's window
+    let mut args = [0u64; 4];
+    if op == WIFI_OP_CONNECT {
+        let w = service::window(ENDPOINT_WIFI).ok_or(Message(EIO, "the Wi-Fi driver has no window"))?;
+        w[..input.len()].copy_from_slice(input);
+        args[0] = input.len() as u64;
+    }
+    let r = service::call(ENDPOINT_WIFI, crate::ipc::Message::with_args(label, args), 300).map_err(|_| Message(EIO, "the Wi-Fi driver did not answer"))?;
     if r.label != MSG_WIFI_REPLY {
         return Err(Message(EIO, "the Wi-Fi driver answered something else"));
     }
@@ -374,11 +387,12 @@ pub fn wifi(op: u64) -> Result<alloc::vec::Vec<u8>, Failure> {
     match status {
         -19 => return Err(Message(ENODEV, "no Wi-Fi adapter is ready (plugged in? `wifi status` tells)")),
         -11 => return Err(Message(11, "the Wi-Fi adapter is being set up: try again in a few seconds")),
+        -22 if op == WIFI_OP_CONNECT => return Err(Message(EINVAL, "bad SSID: 1 to 32 bytes")), // w21-w
         s if s < 0 => return Err(Text(-s, alloc::format!("the Wi-Fi driver refused (error {})", -s))),
         _ => {}
     }
     let mut out = alloc::vec::Vec::new();
-    if op == WIFI_OP_SCAN {
+    if op == WIFI_OP_SCAN || op == WIFI_OP_CONNECT || op == WIFI_OP_DISCONNECT {
         out.push(0);
         out.extend_from_slice(&r.args[1].to_le_bytes());
         return Ok(out);
@@ -388,5 +402,10 @@ pub fn wifi(op: u64) -> Result<alloc::vec::Vec<u8>, Failure> {
     out.push(r.args[2] as u8);
     out.extend_from_slice(&w[..n]);
     Ok(out)
+}
+
+/// w21-w: whether `ssid` can be an SSID (1 to 32 bytes).
+pub fn ssid_ok(ssid: &[u8]) -> bool {
+    (1..=WIFI_SSID_MAX).contains(&ssid.len())
 }
 // w20-w end

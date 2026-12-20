@@ -404,6 +404,9 @@ pub struct Service {
     /// service's driver interrupt arrives (0: none): the network driver's interrupt goes
     /// to net-server.
     irq_forward: AtomicU32,
+    /// w21-w: a second endpoint notified like `irq_forward` (the USB driver's interrupt
+    /// wakes both the USB network driver and the Wi-Fi driver).
+    irq_forward2: AtomicU32,
     /// Kernel client's hook for its server's doorbell (`SYS_SVC_SIGNAL`), a `fn(u64)` (0:
     /// none); also called with [`SIGNAL_GONE`] when the server goes away.
     signal_hook: core::sync::atomic::AtomicUsize,
@@ -435,6 +438,7 @@ impl Service {
             clients: Mutex::new(Vec::new()),
             notify: AtomicU64::new(0),
             irq_forward: AtomicU32::new(0),
+            irq_forward2: AtomicU32::new(0), // w21-w
             signal_hook: core::sync::atomic::AtomicUsize::new(0),
             parked: AtomicU64::new(0),
             parked_idx: AtomicU64::new(0),
@@ -507,7 +511,7 @@ pub fn usbdev_stamp(arg3: u64, caller: u32) -> u64 {
 // wave16 GN end
 
 /// The services, one per system endpoint.
-static SERVICES: [Service; 24] = [
+static SERVICES: [Service; 25] = [
     Service::new(ENDPOINT_ZFS_SERVER),
     Service::new(ENDPOINT_BLOCK_DEV),
     Service::new(ENDPOINT_NET_DEV),
@@ -549,6 +553,8 @@ static SERVICES: [Service; 24] = [
     // wave16 GN end
     // w20-w: the Wi-Fi driver
     Service::new(crate::ipc::protocol::ENDPOINT_WIFI),
+    // w21-w: the Wi-Fi driver's network card (wlan0), served by the Wi-Fi driver
+    Service::with_primary(crate::ipc::protocol::ENDPOINT_WIFI_NET, crate::ipc::protocol::ENDPOINT_WIFI),
 ];
 
 /// The service whose server takes `svc`'s requests (itself, or its primary).
@@ -998,7 +1004,13 @@ pub fn notify(endpoint: u32, bits: u64) {
 /// net-server that frames arrived.
 pub fn forward_irq(from: u32, to: u32) {
     if let Some(svc) = service(from) {
-        svc.irq_forward.store(to, Ordering::Release);
+        // w21-w: up to two endpoints (a call naming another one fills the second slot)
+        let first = svc.irq_forward.load(Ordering::Acquire);
+        if first == 0 || first == to {
+            svc.irq_forward.store(to, Ordering::Release);
+        } else {
+            svc.irq_forward2.store(to, Ordering::Release);
+        }
     }
 }
 
@@ -2522,6 +2534,11 @@ pub fn irq_raised(irq: u8) -> bool {
     if fwd != 0 {
         IRQ_NOTIFIED[irq as usize].fetch_add(1, Ordering::Relaxed);
         self::notify(fwd, crate::ipc::protocol::NOTIFY_IRQ);
+    }
+    // w21-w: the second forward (the Wi-Fi driver next to the USB network driver)
+    let fwd2 = service(IRQ_SERVICE[irq as usize].load(Ordering::Acquire)).map_or(0, |s| s.irq_forward2.load(Ordering::Acquire));
+    if fwd2 != 0 {
+        self::notify(fwd2, crate::ipc::protocol::NOTIFY_IRQ);
     }
     true
 }

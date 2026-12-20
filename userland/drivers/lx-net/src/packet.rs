@@ -65,6 +65,8 @@ const PACKET_AUXDATA: u32 = 8;
 const ETH0: i32 = 2;
 /// wave16 GN: the USB network adapter's (`usb0`).
 const USB0: i32 = NETS_USB0_INDEX as i32;
+/// w21-w: the Wi-Fi card's (`wlan0`).
+const WLAN0: i32 = hydra_rt::protocol::NETS_WLAN0_INDEX as i32;
 
 // wave16 GN begin
 /// Whether interface `ifindex` may be bound to: any (0), the loopback, `eth0` (as before),
@@ -811,6 +813,7 @@ fn setsockopt(cx: &Cx, sock: &Arc<YLock<Pk>>) -> i64 {
                 b"" => 0,
                 b"eth0" => ETH0,
                 b"usb0" if known(USB0) => USB0, // wave16 GN
+                b"wlan0" if known(WLAN0) => WLAN0, // w21-w
                 b"lo" => 1,
                 _ => return ENODEV,
             };

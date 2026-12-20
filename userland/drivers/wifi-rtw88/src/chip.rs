@@ -39,6 +39,8 @@ pub struct Probed {
     pub hw_feature: [u8; HW_FEATURE_LEN as usize],
     /// The RFE type takes the second AGC table.
     pub btg_agc: bool,
+    /// w21-w: path A's TX power calibration (efuse).
+    pub txpwr: crate::txpower::Efuse,
 }
 
 pub struct Chip<B: Bus> {
@@ -55,11 +57,22 @@ pub struct Chip<B: Bus> {
     /// stalls with the queues paused on real hardware; the MAC set-up still writes 0xff).
     pub late_pause: bool,
     h2c_seq: u16,
+    // w21-w begin
+    /// The next mailbox of the mailbox H2C commands (`h2c.last_box_num`).
+    pub(crate) box_num: u8,
+    /// The TX queues are open (only while joining or joined, on a channel where the world
+    /// domain allows transmitting: `join.rs`).
+    pub tx_on: bool,
+    /// Highest TX power index written (a test knob; [`crate::txpower::MAX_INDEX`]: none).
+    pub power_cap: u8,
+    /// The TX AGC registers written for the current channel.
+    pub agc: Vec<(u32, u32)>,
+    // w21-w end
 }
 
 impl<B: Bus> Chip<B> {
     pub fn new(bus: B, bulkout: usize, speed: UsbSpeed) -> Chip<B> {
-        Chip { hw: Hw::new(bus), bulkout, speed, p: Probed::default(), fifo: Fifo::default(), chp: ChParam([0; 3]), channel: 0, running: false, late_pause: false, h2c_seq: 0 }
+        Chip { hw: Hw::new(bus), bulkout, speed, p: Probed::default(), fifo: Fifo::default(), chp: ChParam([0; 3]), channel: 0, running: false, late_pause: false, h2c_seq: 0, box_num: 0, tx_on: false, power_cap: crate::txpower::MAX_INDEX, agc: Vec::new() }
     }
 
     /// The bulk OUT pipe of the high queue (beacon, H2C).
@@ -77,6 +90,13 @@ impl<B: Bus> Chip<B> {
     pub fn probe(&mut self, fw_data: &[u8], h: &fw::Header, random: [u8; 6]) -> Res<()> {
         if !(2..=4).contains(&self.bulkout) {
             return Err(Error::new("unsupported number of bulk OUT endpoints", self.bulkout as u32));
+        }
+        // w21-w (review 1 L2): an earlier instance of this driver may have been killed while
+        // joined, its queues open: they are paused before anything else touches the chip
+        // (best effort: a MAC that is off ignores it, and the power-on pauses them again).
+        // Not with the `late-pause` knob, which must not pause before the download.
+        if !self.late_pause {
+            let _ = self.tx_interlock();
         }
         let v = self.hw.r32(REG_SYS_CFG1)?;
         self.p.chip_version = v;
@@ -105,6 +125,7 @@ impl<B: Bus> Chip<B> {
         let phy_map = efuse::read_physical(&mut self.hw)?;
         let log = efuse::logical(&phy_map).ok_or(Error::new("efuse map is corrupt", 0))?;
         let mut info = efuse::parse(&log).ok_or(Error::new("efuse map too short", log.len() as u32))?;
+        self.p.txpwr = crate::txpower::parse(&log, info.rfe_option).unwrap_or_default(); // w21-w
         // rtw_dump_hw_feature
         let id = self.hw.r8(REG_C2HEVT)?;
         if id != C2H_HW_FEATURE_REPORT {
@@ -127,7 +148,7 @@ impl<B: Bus> Chip<B> {
     }
 
     /// `rtw_fw_send_h2c_packet` (USB: on the high queue's pipe).
-    fn h2c(&mut self, pkt: [u8; txdesc::H2C_PKT_SIZE]) -> Res<()> {
+    pub(crate) fn h2c(&mut self, pkt: [u8; txdesc::H2C_PKT_SIZE]) -> Res<()> {
         let p = txdesc::h2c_packet(&pkt);
         let hi = self.hi_pipe();
         self.hw.bus.bulk_out(hi, &p)?;
@@ -176,13 +197,21 @@ impl<B: Bus> Chip<B> {
     }
 
     /// Every TX queue paused (W1 is receive-only: nothing may go on the air).
+    /// w21-w: also closes the queues `join.rs` opened.
     pub fn tx_interlock(&mut self) -> Res<()> {
+        self.tx_on = false;
         self.hw.w8(REG_TXPAUSE, 0xff)
+    }
+
+    /// w21-w: the sequence number the next H2C packet gets.
+    pub(crate) fn next_h2c_seq(&self) -> u16 {
+        self.h2c_seq
     }
 
     /// The scan's receive configuration (every BSS's beacons and probe responses) and DIG
     /// at its maximum coverage (`rtw_core_scan_start`).
     pub fn scan_start(&mut self) -> Res<()> {
+        self.tx_interlock()?; // w21-w: no TX during a scan
         self.hw.w32(REG_RCR, mac::RCR_SCAN)?;
         phy::dig_write(&mut self.hw, phy::DIG_CVRG_MIN)?;
         self.hw.bus.flush()
@@ -212,7 +241,10 @@ impl<B: Bus> Chip<B> {
     /// `rtw_power_off` (Wi-Fi-only coexistence: nothing to tell Bluetooth).
     pub fn stop(&mut self) -> Res<()> {
         self.running = false;
-        let _ = self.tx_interlock();
+        // (w21-w, review 1 L2: once more if the write failed)
+        if self.tx_interlock().is_err() {
+            let _ = self.tx_interlock();
+        }
         mac::power_off(&mut self.hw)
     }
 

@@ -26,7 +26,7 @@ pub struct Interface {
     gateway: [u8; 4],
     /// Configured recursive DNS server IPv4 address.
     dns_server: [u8; 4],
-    /// wave16 GN: the card it is (`nic::ETH0`, `nic::USB0`).
+    /// wave16 GN: the card it is (`nic::ETH0`, `nic::USB0`, w21-w `nic::WLAN0`).
     card: usize,
 }
 
@@ -267,11 +267,15 @@ pub static GLOBAL_INTERFACE: Mutex<Interface> = Mutex::new(Interface::new());
 // wave16 GN begin: the other cards' interfaces (namespace 0 only)
 /// `usb0`'s interface (`GLOBAL_INTERFACE` is `eth0`'s in namespace 0).
 pub static USB_IFACE: Mutex<Interface> = Mutex::new(Interface::of_card(nic::USB0));
+/// w21-w: `wlan0`'s interface.
+pub static WLAN_IFACE: Mutex<Interface> = Mutex::new(Interface::of_card(nic::WLAN0));
 
 /// Card `c`'s interface (namespace 0; `GLOBAL_INTERFACE` is the current namespace's).
 pub fn iface(c: usize) -> &'static Mutex<Interface> {
     if c == nic::USB0 {
         &USB_IFACE
+    } else if c == nic::WLAN0 {
+        &WLAN_IFACE
     } else {
         &GLOBAL_INTERFACE
     }

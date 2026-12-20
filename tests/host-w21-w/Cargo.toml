@@ -1,0 +1,16 @@
+[package]
+name = "hydra_hosttests_w21_w"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 21-W's host unit tests: the RTL8821CU Wi-Fi driver's station layer (step W2): TX power (world domain), TX descriptors, authentication/association, data framing, A-MPDU reordering, beacon loss, and joining a scripted access point at the chip-interface seam (register model)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+ruzstd = { version = "0.7.3", default-features = false }
