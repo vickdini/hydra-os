@@ -282,7 +282,13 @@ Not in the pool image, so not measured: `inotifywait -r` itself, `git status` (n
 `apt-get install` over the network. Correctness under concurrency:
 `tests/linux/pcstorm_test.c` (sequential coherence checks, a two-process ping-pong of
 create/unlink, 4 workers renaming and unlinking while 2 readers `stat` the same names)
-passes with the cache on and off. KDE logins: see the w22-c report.
+passes with the cache on and off.
+
+KDE login (`tools/lxbench/kde.sh`, fresh boot, time from Enter at SDDM to the last changed
+frame): cache and linger on 38.0 / 37.3 / 44.5 s, no kwin crash, 165,000–168,000 hits and
+about 13,900 misses per login (92% answered by the kernel); both off (`lx.pcache=off`,
+`lx.linger=off`) 33.8 / 37.5 s. No measurable gain: a login waits for other things than
+`stat` (the spread between boots is ±4 s).
 
 Bugs found on the way (fixed before these numbers): every chrooted caller (all of
 Ubuntu's programs) was refused; the mount-table generation check refused every call before
