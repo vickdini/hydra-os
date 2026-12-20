@@ -523,11 +523,42 @@ fn far_interpreter_read_errors_fail() {
     let prog = interp_at(0x11000, path.len() as u64, &path, 0x12000);
     let head = &prog[..0x10000];
     assert_eq!(load_far_interp(head, &mut |_, _| Err(-5)), Err(-5), "the read's error");
-    assert_eq!(load_far_interp(head, &mut |_, l| Ok(vec![b'/'; l as usize - 1])), Err(hydra_hosttests::compat::linux::types::EIO), "short read: EIO");
+    assert_eq!(load_far_interp(head, &mut |_, l| Ok(vec![b'/'; l as usize - 1])), Err(-hydra_hosttests::compat::linux::types::EIO), "short read: -EIO (negative, as the read's errors)");
     let ok = load_far_interp(head, &mut |o, l| Ok(prog[o as usize..(o + l) as usize].to_vec()));
     assert_eq!(ok, Ok(Some(Ok(INTERP.to_string()))));
     // nothing past the head: nothing read
     assert_eq!(load_far_interp(&dynamic_pie().bytes, &mut |_, _| panic!("no read")), Ok(None));
+}
+
+/// Review 2 L-B: of two `PT_INTERP`s, the first counts, whether it is in the head and the
+/// second past it, or the other way round.
+#[test]
+fn the_first_interpreter_counts() {
+    isolated(|| {
+        let path = nul_path();
+        let other = b"/other/ld.so\0";
+        let two = |first: (u64, &[u8]), second: (u64, &[u8])| {
+            Elf::new(
+                ET_DYN,
+                0x200,
+                &[
+                    Ph { ty: PT_PHDR, flags: PF_R, offset: 64, vaddr: 64, filesz: 56 * 4, memsz: 56 * 4 },
+                    load_with(PF_R | PF_X, 0, 0, 0x1000, 0x1000),
+                    Ph { ty: PT_INTERP, flags: PF_R, offset: first.0, vaddr: first.0, filesz: first.1.len() as u64, memsz: first.1.len() as u64 },
+                    Ph { ty: PT_INTERP, flags: PF_R, offset: second.0, vaddr: second.0, filesz: second.1.len() as u64, memsz: second.1.len() as u64 },
+                ],
+                0x12000,
+            )
+            .put(first.0 as usize, first.1)
+            .put(second.0 as usize, second.1)
+            .bytes
+        };
+        // only INTERP is found: the other path would fail with InterpreterNotFound
+        assert_eq!(load_with_ld(two((0x800, &path), (0x11000, other))), Ok(0x400), "head first");
+        assert_eq!(load_with_ld(two((0x11000, &path), (0x800, other))), Ok(0x400), "far first");
+        assert_eq!(load_with_ld(two((0x800, other), (0x11000, &path))), Err(ElfError::InterpreterNotFound));
+        assert_eq!(load_with_ld(two((0x11000, other), (0x800, &path))), Err(ElfError::InterpreterNotFound));
+    });
 }
 // w21-p end
 

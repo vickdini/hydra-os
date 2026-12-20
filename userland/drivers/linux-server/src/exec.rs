@@ -23,6 +23,7 @@ use crate::execplan::{self, Interp};
 
 const ELOOP: i64 = -40;
 const EACCES: i64 = -13;
+const ENOEXEC: i64 = -8;
 /// `AT_SYMLINK_NOFOLLOW`.
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 /// Bytes of a file's head asked for (the `#!` line, the ELF and program headers).
@@ -172,7 +173,12 @@ fn plan(cx: &Cx) -> Result<(), Stop> {
     let interp_path = match execplan::elf_interp(&found.head) {
         Interp::None => Vec::new(),
         Interp::Path(p) => p,
-        Interp::At(off, len) => execplan::trim_nul(&read(found.ino, off, len).ok_or(Stop::Kernel)?).to_vec(),
+        // w21-p: a short read or a malformed path: ENOEXEC, as the kernel's loader
+        Interp::At(off, len) => match read(found.ino, off, len).ok_or(Stop::Kernel)? {
+            b if b.len() as u64 == len => execplan::interp_bytes(&b).ok_or(Stop::Fail(ENOEXEC))?,
+            _ => return Err(Stop::Fail(ENOEXEC)),
+        },
+        Interp::Bad => return Err(Stop::Fail(ENOEXEC)),
     };
     let mut interp_ino = 0;
     if !interp_path.is_empty() {

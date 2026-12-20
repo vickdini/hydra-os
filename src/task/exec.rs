@@ -192,7 +192,8 @@ pub fn interp_from(b: &[u8], want: u64) -> Result<String, ElfError> {
 
 /// [`ElfSource::far_interp`] of the file starting with `head`, its bytes read with
 /// `read(offset, length)` (the bytes, or an errno). `Err(errno)`: the read failed or came
-/// back short (`EIO`, as Linux's `elf_read`); the exec fails with it.
+/// back short (`-EIO`, as Linux's `elf_read`); the exec fails with it. Errnos are negative,
+/// as the read's own.
 pub fn load_far_interp(head: &[u8], read: &mut dyn FnMut(u64, u64) -> Result<Vec<u8>, i64>) -> Result<Option<Result<String, ElfError>>, i64> {
     let Some((off, want)) = far_interp(head) else { return Ok(None) };
     if !(2..=4096).contains(&want) {
@@ -200,7 +201,7 @@ pub fn load_far_interp(head: &[u8], read: &mut dyn FnMut(u64, u64) -> Result<Vec
     }
     let b = read(off, want)?;
     if b.len() as u64 != want {
-        return Err(EIO);
+        return Err(-EIO);
     }
     Ok(Some(interp_from(&b, want)))
 }
@@ -232,7 +233,7 @@ impl ElfSource {
         let head = bytes[..bytes.len().min(64 * 1024)].to_vec();
         let len = bytes.len() as u64;
         // a file too short for its PT_INTERP: malformed (ENOEXEC)
-        let far_interp = load_far_interp(&head, &mut |o, l| bytes.get(o as usize..o.saturating_add(l).min(len) as usize).map(|b| b.to_vec()).ok_or(EIO))
+        let far_interp = load_far_interp(&head, &mut |o, l| bytes.get(o as usize..o.saturating_add(l).min(len) as usize).map(|b| b.to_vec()).ok_or(-EIO))
             .unwrap_or(Some(Err(ElfError::SegmentOutOfBounds)));
         let obj: Arc<dyn MappedObject> = BufferObject::new(bytes);
         Self { head, len, obj, far_interp }

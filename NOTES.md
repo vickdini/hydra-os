@@ -211,6 +211,13 @@ Three small kernel fixes found by the probe (all marked `w21-p`):
   `far_interp`). The loader checks the path by Linux's rules (`exec::interp_from`: 2 to 4096
   bytes, last byte NUL, file long enough; else ENOEXEC), and `inode_source` fails with the
   read's errno (EIO for a short read) instead of loading the program as a static one.
+- Review 2: the short-read errno is negative (`-EIO`), as the read's own errors.
+  `userland/drivers/linux-server/src/execplan.rs` gained `Interp::Bad` and `interp_bytes`
+  (same rules as the kernel: 2 to 4096 bytes, last byte NUL, non-empty path), and
+  `exec.rs` fails such an exec with ENOEXEC before any lookup. Tests:
+  `tests/host-w7-41/tests/execplan.rs` (`malformed_interpreter_paths_are_bad`,
+  `the_first_interpreter_counts`; the bad-length cases now expect `Bad`) and
+  `tests/host/tests/exec.rs` (`the_first_interpreter_counts`).
 - Known limit (review 1 L6): devices that keep no access mode (the default
   `CharDevice::lock_access`, e.g. `/dev/null` opened O_RDONLY) still report O_RDWR to
   `F_GETFL`.
