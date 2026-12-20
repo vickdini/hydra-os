@@ -842,8 +842,8 @@ fn data_both_ways_while_associated() {
     let (mut c, mut l) = associated();
     // out: QoS data on the best-effort queue, rate adaptation by the firmware
     let at = c.hw.bus.trace.len();
-    assert!(l.send_eth(&mut c, &eth(HOST, ME, b"ping")));
-    assert!(l.send_eth(&mut c, &eth(HOST, ME, b"ping2")));
+    assert!(l.send_eth(&mut c, &eth(HOST, ME, b"ping"), 3000));
+    assert!(l.send_eth(&mut c, &eth(HOST, ME, b"ping2"), 3000));
     let s = sent(&c, at);
     assert_eq!(s.len(), 2);
     let (pipe, q, pkt) = &s[0];
@@ -858,7 +858,7 @@ fn data_both_ways_while_associated() {
     assert_eq!(u16::from_le_bytes([f2[22], f2[23]]) >> 4, 1, "sequence numbers count");
     assert_eq!((dw(&s[1].2, 9) >> 12) & 0xfff, 1);
     // a frame of another source or a bad length is dropped
-    assert!(!l.send_eth(&mut c, &eth(HOST, HOST, b"x")));
+    assert!(!l.send_eth(&mut c, &eth(HOST, HOST, b"x"), 3000));
     // in
     l.on_frame(&mut c, &data_from_ap(true, 0, 1, b"pong", false), Some(-40), 2000);
     l.on_frame(&mut c, &data_from_ap(true, 0, 1, b"pong", true), Some(-40), 2001);
@@ -873,14 +873,14 @@ fn data_both_ways_while_associated() {
     // fix-rate: the lowest rate, no fallback
     l.fix_rate = true;
     let at = c.hw.bus.trace.len();
-    l.send_eth(&mut c, &eth(HOST, ME, b"slow"));
+    l.send_eth(&mut c, &eth(HOST, ME, b"slow"), 3000);
     let pkt = &sent(&c, at)[0].2;
     assert_eq!(dw(pkt, 4) & 0x7f, 0);
     assert_eq!((dw(pkt, 3) >> 8) & 1, 1);
     // the padding case: 48 + frame length a multiple of 512
     l.fix_rate = false;
     let at = c.hw.bus.trace.len();
-    l.send_eth(&mut c, &eth(HOST, ME, &vec![0x77; 430]));
+    l.send_eth(&mut c, &eth(HOST, ME, &vec![0x77; 430]), 3000);
     let pkt = &sent(&c, at)[0].2;
     assert_eq!(pkt.len(), 48 + 8 + 464);
     assert_eq!(frame_of(pkt).len(), 464);
@@ -921,7 +921,7 @@ fn link_down_closes_the_queues() {
     assert_eq!(c.hw.bus.get32(regs::REG_RCR), mac::RCR_DEFAULT);
     assert!(l.last_error.contains("deauthenticated"), "{}", l.last_error);
     let at = c.hw.bus.trace.len();
-    assert!(!l.send_eth(&mut c, &eth(HOST, ME, b"late")));
+    assert!(!l.send_eth(&mut c, &eth(HOST, ME, b"late"), 3000));
     assert!(c.send(&[0; 64], 0).is_err());
     assert!(sent(&c, at).is_empty());
     // beacon loss
@@ -1109,7 +1109,7 @@ fn fuzz_link_frames() {
             l.on_frame(&mut c, &f, Some(-50), t);
             if r.below(5) == 0 {
                 let e = r.mutate(&eth(HOST, ME, b"payload"));
-                l.send_eth(&mut c, &e);
+                l.send_eth(&mut c, &e, t);
             }
             t += r.below(500) as u64;
             l.tick(&mut c, t);
@@ -1285,7 +1285,7 @@ fn probe_pauses_first() {
 #[test]
 fn wmm_parameters_are_sanitised() {
     let mut b = vec![0x00, 0x50, 0xf2, 2, 1, 1, 0, 0];
-    b.extend_from_slice(&[0x00, 0x53, 0, 0]); // BE: AIFSN 0, ECWmin 3 > ECWmax 5? (min 3, max 5)
+    b.extend_from_slice(&[0x00, 0x53, 0, 0]); // BE: AIFSN 0 (raised to 2), ECWmin 3, ECWmax 5 (kept)
     b.extend_from_slice(&[0x40, 0x2a, 5, 0]); // VI: AIFSN 0, ECWmin 10 > ECWmax 2
     b.extend_from_slice(&[0x61, 0x32, 47, 0]); // VO twice
     b.extend_from_slice(&[0x61, 0x32, 47, 0]);
@@ -1295,6 +1295,35 @@ fn wmm_parameters_are_sanitised() {
     assert_eq!(w[2], (2, 2, 2, 5), "ECWmin capped at ECWmax");
     assert_eq!(w[3], sta::WMM_DEFAULTS[3], "VO given twice: default");
     assert!(sta::wmm_params(&b[..20]).is_none());
+    // review 2: ECWmax 0 is raised to 1 (and ECWmin with it at most 1)
+    let mut z = vec![0x00, 0x50, 0xf2, 2, 1, 1, 0, 0];
+    for aci in 0..4u8 {
+        z.extend_from_slice(&[aci << 5 | 2, 0x00, 0, 0]);
+    }
+    let w = sta::wmm_params(&z).unwrap();
+    for ac in w {
+        assert_eq!((ac.1, ac.2), (0, 1));
+    }
+}
+
+/// Review 2: a failed bulk OUT stalls data TX for TX_STALL_MS: later frames are dropped at
+/// once (no transfer tried), then sending resumes.
+#[test]
+fn tx_stall_after_a_bulk_error() {
+    let (mut c, mut l) = associated();
+    c.hw.bus.fail_after = Some(c.hw.bus.trace.len());
+    assert!(!l.send_eth(&mut c, &eth(HOST, ME, b"a"), 5000));
+    assert!(l.tx_stalled(5000 + link::TX_STALL_MS - 1));
+    c.hw.bus.fail_after = None;
+    let at = c.hw.bus.trace.len();
+    for i in 0..20 {
+        assert!(!l.send_eth(&mut c, &eth(HOST, ME, b"b"), 5001 + i));
+    }
+    assert_eq!(c.hw.bus.trace.len(), at, "no transfer during the stall");
+    assert_eq!(l.n.tx_dropped, 21);
+    assert!(l.log.iter().filter(|x| x.contains("TX stalled")).count() == 1);
+    assert!(l.send_eth(&mut c, &eth(HOST, ME, b"c"), 5000 + link::TX_STALL_MS));
+    assert!(!l.tx_stalled(5000 + link::TX_STALL_MS));
 }
 
 /// L5: a DELBA or an agreement for TIDs above 7 is ignored.

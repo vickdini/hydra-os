@@ -682,6 +682,8 @@ impl St {
             WIFI_STATE_NONE => "no adapter",
             WIFI_STATE_SETUP => "setting up",
             WIFI_STATE_READY => "ready (not connected)",
+            WIFI_STATE_CONNECTING if self.plan.connecting() && self.scan.is_some() => "connecting (scanning first)",
+            WIFI_STATE_CONNECTING if self.plan.connecting() => "connecting (planned)",
             WIFI_STATE_CONNECTING => "connecting",
             WIFI_STATE_CONNECTED => "connected",
             _ => "failed",
@@ -745,6 +747,8 @@ impl St {
                 let n = put(&self.status_text());
                 reply([0, n, self.state(), 0])
             }
+            // (review 2: not while a join waits to start: the scan would clear its table)
+            MSG_WIFI_SCAN if self.plan.connecting() && self.scan.is_none() => reply([EBUSY as u64, 0, 0, 0]),
             MSG_WIFI_SCAN => match self.scan_start() {
                 Ok(ms) => reply([0, ms, 0, 0]),
                 Err(e) => reply([e as u64, 0, 0, 0]),
@@ -948,9 +952,15 @@ impl St {
                 let Some(a) = self.ad.as_mut() else { return net_reply([ENODEV as u64, 0, 0, 0]) };
                 let count = m.args[0] as usize;
                 let w = net_win();
+                let now = sys::uptime_ticks() * 10;
                 let (mut at, mut sent) = (0usize, 0u64);
-                for _ in 0..count {
+                for i in 0..count {
                     if at + 2 > WINDOW_SIZE {
+                        break;
+                    }
+                    // (review 2: a failed bulk OUT ends the batch, the rest is dropped)
+                    if a.link.tx_stalled(now) {
+                        a.link.n.tx_dropped += (count - i) as u64;
                         break;
                     }
                     let len = u16::from_le_bytes([w[at], w[at + 1]]) as usize;
@@ -958,7 +968,7 @@ impl St {
                         break;
                     }
                     let frame = w[at + 2..at + 2 + len].to_vec();
-                    if (14..=data::ETH_MAX).contains(&len) && a.link.send_eth(&mut a.chip, &frame) {
+                    if (14..=data::ETH_MAX).contains(&len) && a.link.send_eth(&mut a.chip, &frame, now) {
                         sent += 1;
                     } else if !(14..=data::ETH_MAX).contains(&len) {
                         a.link.n.tx_dropped += 1;

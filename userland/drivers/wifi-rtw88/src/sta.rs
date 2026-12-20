@@ -253,7 +253,7 @@ pub const WMM_DEFAULTS: [(u8, u8, u8, u16); 4] = [(3, 4, 10, 0), (7, 4, 10, 0), 
 
 /// The WMM Parameter element body (after OUI and type 2, subtype 1): per AC (BE, BK, VI,
 /// VO) AIFSN, ECWmin, ECWmax, TXOP. The access point's values are not trusted (review 1
-/// L3): AIFSN at least 2, ECWmin at most ECWmax, and an AC that is missing or given twice
+/// L3, review 2): AIFSN at least 2, ECWmax at least 1, ECWmin at most ECWmax, and an AC that is missing or given twice
 /// keeps the standard defaults.
 pub fn wmm_params(body: &[u8]) -> Option<[(u8, u8, u8, u16); 4]> {
     // OUI(3) type(1) subtype(1) version(1) qos info(1) reserved(1), 4 records of 4 bytes
@@ -267,7 +267,7 @@ pub fn wmm_params(body: &[u8]) -> Option<[(u8, u8, u8, u16); 4]> {
         let r = &body[8 + 4 * i..12 + 4 * i];
         let aci = ((r[0] >> 5) & 3) as usize;
         seen[aci] += 1;
-        let (aifsn, ecw_min, ecw_max) = ((r[0] & 0xf).max(2), r[1] & 0xf, r[1] >> 4);
+        let (aifsn, ecw_min, ecw_max) = ((r[0] & 0xf).max(2), r[1] & 0xf, (r[1] >> 4).max(1));
         got[aci] = (aifsn, ecw_min.min(ecw_max), ecw_max, u16::from_le_bytes([r[2], r[3]]));
     }
     for ac in 0..4 {

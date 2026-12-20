@@ -492,7 +492,8 @@ kernel has it) and makes driver iteration possible on this PC.
   access point has WMM, A-MSDU subframes in), duplicate detection, A-MPDU reception with a
   reorder buffer per TID (Block Ack agreements from ADDBA requests, window ≤ 64, 100 ms hole
   timeout; the chip answers Block Ack requests by itself as Linux leaves it). Protected frames
-  are counted and dropped (W2 has no keys). The firmware's rate reports (C2H 0x0c) show in
+  are counted and dropped (W2 has no keys). A failed bulk OUT transfer ends net-server's batch and drops data frames at
+  once for 1 s ("TX stalled" in the log), so a wedged pipe cannot hold the main loop. The firmware's rate reports (C2H 0x0c) show in
   `wifi status` as "tx rate".
 - **Leaving.** `wifi disconnect` (deauthentication, then the queues close), deauthentication or
   disassociation by the access point, beacon loss (3 s without beacons or other frames from
@@ -552,7 +553,7 @@ bring-up and the scan).
 
 **What remains.** WPA2-PSK (W3, below); 40/80 MHz and VHT; TX A-MPDU; power save; an active
 scan on the allowed channels; LCK and the thermal TX power tracking; scanning while connected
-(`wifi scan` answers `EBUSY` then).
+(`wifi scan` answers `EBUSY` then, and while a join waits to start).
 
 ### 11.1 W3 design notes: WPA2-PSK (not implemented)
 

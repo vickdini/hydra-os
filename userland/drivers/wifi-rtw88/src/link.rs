@@ -30,6 +30,8 @@ pub const RX_QUEUE: usize = 256;
 pub const FRESH_SCAN_MS: u64 = 30_000;
 /// `C2H_RA_RPT`: the firmware's rate report.
 pub const C2H_RA_RPT: u8 = 0x0c;
+/// How long data frames are dropped at once after a failed bulk OUT transfer (ms).
+pub const TX_STALL_MS: u64 = 1000;
 /// The privacy bit of the capability field (WEP or better).
 pub const CAP_PRIVACY: u16 = 1 << 4;
 
@@ -69,6 +71,9 @@ pub struct Link {
     pub iqk_fail: u8,
     /// The firmware's last rate report: descriptor rate, short GI.
     pub tx_rate: Option<(u8, bool)>,
+    /// A bulk OUT transfer failed (the pipe stays full or is wedged): frames are dropped at
+    /// once until then (review 2), so a batch does not wait 300 ms per frame.
+    pub tx_stalled_until: u64,
     /// Log lines for the driver to print (the host tests read them too).
     pub log: Vec<String>,
 }
@@ -157,6 +162,7 @@ impl Link {
             connected_at: 0,
             iqk_fail: 0,
             tx_rate: None,
+            tx_stalled_until: 0,
             log: Vec::new(),
         }
     }
@@ -350,9 +356,18 @@ impl Link {
         }
     }
 
-    /// An Ethernet frame from net-server. `false`: dropped (not connected, bad frame, the
-    /// chip refused it).
-    pub fn send_eth<B: Bus>(&mut self, chip: &mut Chip<B>, eth: &[u8]) -> bool {
+    /// Whether data frames are dropped at once now (see [`Link::tx_stalled_until`]).
+    pub fn tx_stalled(&self, now: u64) -> bool {
+        now < self.tx_stalled_until
+    }
+
+    /// An Ethernet frame from net-server at `now` (ms). `false`: dropped (not connected, bad
+    /// frame, the chip refused it, TX stalled).
+    pub fn send_eth<B: Bus>(&mut self, chip: &mut Chip<B>, eth: &[u8], now: u64) -> bool {
+        if self.tx_stalled(now) {
+            self.n.tx_dropped += 1;
+            return false;
+        }
         let (Some(bssid), Some(r), true) = (self.sta.bssid(), self.rates, self.connected()) else {
             self.n.tx_dropped += 1;
             return false;
@@ -378,8 +393,11 @@ impl Link {
                 self.n.tx_bytes += eth.len() as u64;
                 true
             }
-            Err(_) => {
+            Err(e) => {
                 self.n.tx_dropped += 1;
+                // (at most once per TX_STALL_MS: frames in the stall do not get here)
+                self.log.push(format!("TX stalled ({}): data frames dropped for {} ms", e, TX_STALL_MS));
+                self.tx_stalled_until = now + TX_STALL_MS;
                 false
             }
         }
