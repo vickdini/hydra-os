@@ -3200,6 +3200,9 @@ fn dm_props(n: &DmNode) -> Vec<(String, String)> {
         p.push((String::from("DM_UUID"), n.uuid.clone()));
     }
     p.push((String::from("DM_SUSPENDED"), String::from(if n.suspended { "1" } else { "0" })));
+    if cleartext_hidden(&n.uuid) {
+        p.push((String::from("UDISKS_IGNORE"), String::from("1")));
+    }
     if let Some(f) = &n.fs {
         let mut t = String::new();
         push_fs(&mut t, f);
@@ -3210,6 +3213,19 @@ fn dm_props(n: &DmNode) -> Vec<(String, String)> {
         }
     }
     p
+}
+
+/// w21-u: whether the cleartext device of an unlocked encrypted volume is hidden from the
+/// desktop (udev property `UDISKS_IGNORE=1`, udisks2's `HintIgnore`). For the dm-crypt UUIDs
+/// udisks2 links to their encrypted container (`CryptoBackingDevice`: LUKS, BitLocker,
+/// TrueCrypt), KDE (Solid 6.24, KIO's places) lists an unlocked volume twice, the container
+/// and the cleartext device, and ejecting the cleartext entry only unmounts it, the volume
+/// staying unlocked: KDE's open bug 402690 (and 458934), the same on Linux. Hidden, the
+/// container is the one entry: it opens the cleartext device's mount, and its eject unmounts,
+/// locks and powers the stick off, as Windows' and GNOME's single entry do. Plain dm-crypt
+/// mappings (no container udisks2 knows) stay visible. Tested in tools/automount.
+pub fn cleartext_hidden(uuid: &str) -> bool {
+    ["CRYPT-LUKS", "CRYPT-BITLK", "CRYPT-TCRYPT"].iter().any(|p| uuid.starts_with(p))
 }
 
 /// The uevent record of a mapped device.

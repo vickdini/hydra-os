@@ -232,3 +232,37 @@ area that 20-K changed (small, marked `w20-k`):
   `cmds.append("linux chroot /ubuntu /usr/bin/bash -c 'cd /tmp;cat dm.elf>dm;chmod 755 dm;echo hydra|sudo -S ./dm>dm.out 2>&1;echo \"== dm rc=$?\";grep -a FAIL dm.out;tail -1 dm.out'")`
   (It writes 1-3 MiB into the disk, raw; blockdev blanks the disk's start before it partitions
   it, so either order works.)
+
+## w21-u (21-U, USB sticks on plug-in; one entry for an unlocked encrypted stick)
+
+New: `tools/automount/` (`install-automount.sh`, `hydra-media-open`, `kde-plug-test.sh`,
+`plug-check.sh`), `docs/usb-plug-in.md`, `src/compat/linux/dm/claim.rs`. Changed (small,
+marked `w21-u`):
+
+- `src/compat/linux/devices.rs`: `cleartext_hidden`; `dm_props` adds `UDISKS_IGNORE=1` for
+  `CRYPT-LUKS*`/`CRYPT-BITLK*`/`CRYPT-TCRYPT*` mappings (Dolphin lists the container only;
+  its eject locks). Host test in host-t28 `tests/devices.rs`.
+- `src/compat/linux/dm/mod.rs` (20-K review LOW 1): `PARTS` guard + `part_guard()`;
+  `load` re-checks the devices a table maps (`claim::recheck`: disks under the guard, mapped
+  devices under `DEVS`) and stores the table before letting the guard go.
+  A vanished or changed backing device fails with `ENODEV` (Linux `dm_get_device`), too
+  small with `EINVAL`; `claim::part_of` = minor % 16 (SCSI and NVMe 259).
+  `src/compat/linux/blockdev.rs`: `BLKPG` takes the guard around `dm::holds` and the change;
+  `BLKRRPART` takes it too and returns `EBUSY` while a partition of the disk is mapped.
+  Host tests: host-w20-k `claim_tests.rs` (new), host-t28 (dm stub `part_guard`, `GUARD`,
+  `ASKED_UNGUARDED`; `tests/blockdev.rs` checks BLKPG and BLKRRPART ask under the guard).
+  `tools/automount/test_hydra_media_open.py`: host unittest of the helper's decisions (not
+  in `host_tests_all.py`; run `python tools/automount/test_hydra_media_open.py`).
+- Deploy (pool, outside the kernel): run as root in the Ubuntu root
+  `bash tools/automount/install-automount.sh` (from a directory holding `hydra-media-open`;
+  no packages: python3-dbus, python3-gi, xdg-open are there). It writes
+  `/etc/xdg/kded_device_automounterrc`, `/etc/xdg/kded5rc` (`[Module-device_automounter]
+  autoload[$i]=true`), `/etc/xdg/hydra-media-openrc`, `/usr/local/bin/hydra-media-open`,
+  `/etc/xdg/autostart/hydra-media-open.desktop`. Takes effect at the next login.
+  `--remove` undoes it. It writes or deletes only files carrying its first-line mark.
+- `.gitattributes`: `tools/automount/** text eol=lf` (the helper has no `.sh` name).
+- 20-K's `tools/bitlocker/kde-test.sh` / `kde-check.sh`: with the cleartext entries hidden
+  the stick keeps its Places position (clicks 88 584; Safely Remove by its eject button
+  143 584 instead of the context menu); prep turns automount on plug-in off for its user.
+  Passed (KDE-TEST OK) on this branch. It still needs `esp/bin/kdechk.chk` = a copy of
+  `tools/bitlocker/kde-check.sh` (esp/ is not in git).

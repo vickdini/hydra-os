@@ -18,6 +18,10 @@
 #   6. console: the written file is the same on both volumes
 # Output: scratch/kdetest.log (serial log), scratch/kdetest-e*.png (screens), KDECHK lines and
 # KDE-TEST OK|FAIL. Screen positions are those of a 1280x800 desktop with Dolphin maximised.
+# w21-u: an unlocked volume is one Places entry (its cleartext device is hidden, see
+# docs/usb-plug-in.md), so the stick stays at the same place; it is removed with its eject
+# button (Safely Remove); KDE's automount on plug-in (tools/automount) is turned off for the
+# test user in the prep step, the test clicks itself.
 R=/opt/u2604
 TREE=$(cd "$(dirname "$0")/../.." && pwd)
 TAG=$(basename "$TREE" | tr -d -c 'a-z0-9')bitlk
@@ -47,12 +51,12 @@ STEPS=('~150' '%shift' '~2' '@hydra' '%ret' '~90'
   '>click 88 584' '~8' '@wrongpass' '~12' "$(SHOT e2)" '%esc' '~2'
   '>click 88 584' '~8' '@anaconda' '~15' '>click 88 527' '~8' '@anaconda' '~10' '@hydra' '~15' "$(SHOT e3)"
   '%ctrl-alt-f1' '~4' "@$C mounted 2>&1|grep KDECHK'" '~30' '%ctrl-alt-f2' '~5'
-  '>rclick 88 643' '~4' "$(SHOT e4)" '>click 193 407' '~15' "$(SHOT e5)"
+  "$(SHOT e4)" '>click 143 584' '~15' "$(SHOT e5)"
   '%ctrl-alt-f1' '~4' "@$C removed 2>&1|grep KDECHK'" '~10' '%ctrl-alt-f2' '~5'
   '?{"execute": "device_del", "arguments": {"id": "stick"}}' '~10'
   "!drive_add 0 if=none,id=stk2,format=raw,file=/tmp/$TAG/stick.img"
   '?{"execute": "device_add", "arguments": {"driver": "usb-storage", "bus": "xhci.0", "drive": "stk2", "id": "stick2", "removable": true, "serial": "HYDRABITLK1"}}' '~20' "$(SHOT e6)"
-  '>click 88 614' '~8' '@anaconda' '~15' "$(SHOT e7)"
+  '>click 88 584' '~8' '@anaconda' '~15' "$(SHOT e7)"
   '%ctrl-alt-f1' '~4' "@$C replugged 2>&1|grep KDECHK;echo KDE-TEST-END'" '~30' "@linux chroot /ubuntu /usr/bin/bash -c 'echo hydra|sudo -S /sbin/poweroff -f'")
 ARGS=""; for a in "${STEPS[@]}"; do ARGS="$ARGS $(printf '%q' "$a")"; done
 chroot $R /usr/local/bin/vmslot /bin/bash -c "$RUN $ARGS > /tmp/$TAG/harness.txt 2>&1"

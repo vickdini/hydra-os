@@ -243,6 +243,20 @@ fn rereading_the_partition_table() {
     fake::with_disk(d, |fd| fd.fail = Some(-16));
     assert_eq!(f.ioctl(0x125F, 0), -16);
     fake::with_disk(d, |fd| fd.fail = None);
+    // w21-u (review 1, L1): not while a mapped device reads one of its partitions (EBUSY,
+    // the disk not asked), asked under the partition guard
+    {
+        use hydra_hosttests_t28::compat::linux::{blockdev::rdev, dm};
+        dm::HELD.lock().push(rdev(d, 3));
+        fake::DISK_OPS.with_borrow_mut(|v| v.clear());
+        let taken = dm::GUARD_TAKEN.load(core::sync::atomic::Ordering::Relaxed);
+        assert_eq!(f.ioctl(0x125F, 0), -16);
+        assert!(fake::DISK_OPS.with_borrow(|v| v.is_empty()));
+        assert!(dm::GUARD_TAKEN.load(core::sync::atomic::Ordering::Relaxed) > taken);
+        assert_eq!(dm::ASKED_UNGUARDED.load(core::sync::atomic::Ordering::Relaxed), 0);
+        dm::HELD.lock().retain(|&r| r != rdev(d, 3));
+        assert_eq!(f.ioctl(0x125F, 0), 0);
+    }
     // wave15 GD: CAP_SYS_ADMIN held only inside a user namespace is not enough
     fake::IN_USERNS.set(true);
     assert_eq!(f.ioctl(0x125F, 0), EACCES);
@@ -322,7 +336,13 @@ fn blkpg_adds_and_removes_partitions() {
     dm::HELD.lock().retain(|&r| r != rdev(d, 2));
     let mut a = arg;
     a[0..4].copy_from_slice(&2u32.to_le_bytes());
+    let taken = dm::GUARD_TAKEN.load(core::sync::atomic::Ordering::Relaxed);
     assert_eq!(f.ioctl(0x1269, p(&mut a)), 0);
+    // w21-u (20-K review LOW 1): the check and the change happen under the partition guard
+    // (a table load re-checks its devices under it), and the guard is let go afterwards
+    assert_eq!(dm::GUARD_TAKEN.load(core::sync::atomic::Ordering::Relaxed), taken + 1);
+    assert_eq!(dm::ASKED_UNGUARDED.load(core::sync::atomic::Ordering::Relaxed), 0);
+    assert!(dm::GUARD.try_lock().is_some());
     fake::CAPS.set(Some(0));
 }
 

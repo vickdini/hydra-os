@@ -443,7 +443,19 @@ pub mod compat {
             /// Block devices a test marks as mapped (`BLKPG` refuses to change them).
             pub static HELD: spin::Mutex<Vec<u64>> = spin::Mutex::new(Vec::new());
             pub fn holds(rdev: u64) -> bool {
+                // (w21-u: whether the caller asked under the partition guard)
+                ASKED_UNGUARDED.fetch_add(!GUARD.is_locked() as usize, core::sync::atomic::Ordering::Relaxed);
                 HELD.lock().contains(&rdev)
+            }
+            /// w21-u: `holds` calls made without the partition guard held.
+            pub static ASKED_UNGUARDED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+            /// w21-u: the partition guard `BLKPG` holds across its check and change (taken
+            /// times: a test sees `BLKPG` take it).
+            pub static GUARD: spin::Mutex<()> = spin::Mutex::new(());
+            pub static GUARD_TAKEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+            pub fn part_guard() -> spin::MutexGuard<'static, ()> {
+                GUARD_TAKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                GUARD.lock()
             }
         }
 

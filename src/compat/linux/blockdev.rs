@@ -224,6 +224,9 @@ impl BlockFile {
         }
         // w20-k (review 1): a partition a mapped device reads (an unlocked BitLocker volume)
         // is not deleted or resized under it (Linux: the claim makes it busy)
+        // (w21-u: under the partition guard, so a table being loaded cannot pass the check
+        // and then map the old range: `dm::load` checks again under it)
+        let _parts = super::dm::part_guard();
         if (op == 2 || op == 3) && pno <= 15 && super::dm::holds(rdev(self.disk, pno as u32)) {
             return EBUSY;
         }
@@ -370,6 +373,16 @@ impl CharDevice for BlockFile {
                 }
                 if !admin() {
                     return EACCES;
+                }
+                // (w21-u, review 1 L1: not while a mapped device reads one of its partitions,
+                // as Linux refuses a rescan of a disk whose partitions are in use; under the
+                // partition guard, like BLKPG). A mapping of the whole disk (part 0) is not
+                // counted: a rescan replaces partition records only, the disk's own device
+                // number, start and length stay, so such a table still maps what it checked
+                // (Linux's bdev_disk_changed likewise refuses only for open partitions).
+                let _parts = super::dm::part_guard();
+                if (1..=15u32).any(|p| super::dm::holds(rdev(self.disk, p))) {
+                    return EBUSY;
                 }
                 match blockdev::reread(self.disk) {
                     Ok(()) => {
