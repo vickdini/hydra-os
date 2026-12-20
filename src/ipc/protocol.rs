@@ -786,7 +786,8 @@ pub const SYS_FIRMWARE: u64 = 75;
 // w21-w begin: Wi-Fi step W2 (802.11 station: open networks, wlan0 in net-server)
 /// [`SYS_FIRMWARE`]'s name for the Wi-Fi settings file `/etc/hydra/wifi.conf` of the pool's
 /// Ubuntu root (at most [`WIFI_CONF_MAX`] bytes; lines `ssid=NAME`: the open network the
-/// driver joins by itself while it is not told otherwise).
+/// driver joins by itself while it is not told otherwise; w22-f: `psk=` its passphrase,
+/// taken only from a file of root's that nobody else may read: bit 32 of the answer says so; bits 33..35 say why not: 1 owner, 2 mode, 3 symbolic link (not read), 4 a directory on the way not root-only writable).
 pub const WIFI_CONF_NAME: &str = "@wifi.conf";
 /// Largest Wi-Fi settings file read.
 pub const WIFI_CONF_MAX: usize = 4096;
@@ -795,14 +796,21 @@ pub const WIFI_CONF_MAX: usize = 4096;
 /// joining goes on in the background (`MSG_WIFI_STATUS`'s state: [`WIFI_STATE_CONNECTING`],
 /// then [`WIFI_STATE_CONNECTED`], or back to [`WIFI_STATE_READY`] with the reason in the
 /// text). `-ENODEV` without an adapter, `-EAGAIN` while it is being set up, `-EINVAL` for a
-/// bad SSID.
+/// bad SSID. w22-f: `args[1]` > 0: a passphrase of that length (8..=63 characters, or 64 hex
+/// digits) follows the SSID in the window (the driver keeps its PMK and wipes the window's
+/// copy); `-EKEYREJECTED` (129) if it cannot be one.
 pub const MSG_WIFI_CONNECT: u32 = 0xB204;
 /// Leaves the network (deauthentication) and stops joining by itself `[]` -> `[0, ..]`.
 pub const MSG_WIFI_DISCONNECT: u32 = 0xB205;
 /// Wi-Fi driver state: joining a network (scan, authentication, association).
 pub const WIFI_STATE_CONNECTING: u64 = 4;
-/// Wi-Fi driver state: associated with a network (`wlan0` has a carrier).
+/// Wi-Fi driver state: associated with a network (`wlan0` has a carrier; w22-f: for WPA2
+/// once the 4-way handshake installed the keys).
 pub const WIFI_STATE_CONNECTED: u64 = 5;
+/// w22-f: Wi-Fi driver state: the wanted network is secured (WPA2-PSK) and the driver has no
+/// passphrase for it (or the access point refused the last one): `MSG_WIFI_CONNECT` again
+/// with the passphrase.
+pub const WIFI_STATE_NEED_KEY: u64 = 6;
 /// Well-known endpoint of the Wi-Fi driver's network card (0x3A, served by the Wi-Fi driver
 /// next to [`ENDPOINT_WIFI`]): net-server's `wlan0`. It speaks the network driver protocol
 /// of [`ENDPOINT_USB_NET`] (`MSG_NET_GET_MAC`, `MSG_NET_GET_STATUS`, `MSG_NET_RECEIVE`,

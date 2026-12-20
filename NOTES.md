@@ -309,3 +309,37 @@ Three small kernel fixes found by the probe (all marked `w21-p`):
   `tests/host-t26/tests/vfs_fds.rs` (`fcntl_getfl_of_devices_shows_the_access_mode`,
   `fstatfs_of_proc_devices_says_proc`), `tests/host-w10-7b2/src/tests.rs`
   (`access_of_the_open_mode`).
+
+## w22-f (22-F, Wi-Fi step W3: WPA2-PSK)
+
+Shared files changed (small, marked `w22-f`):
+
+- `src/ipc/protocol.rs`: `WIFI_STATE_NEED_KEY` 6; `MSG_WIFI_CONNECT` `args[1]` = the
+  passphrase's length (it follows the SSID in the driver's window), answer `-EKEYREJECTED`
+  for a bad one; `WIFI_CONF_NAME` doc (`psk=`, result bit 32 = the file is private).
+- `src/ipc/firmware.rs`: `@wifi.conf` reports bit 32 when the file belongs to root with no
+  group/other permission bits and `/etc/hydra` is root's and not group/other writable (the
+  driver uses `psk=` only then; review 2: also `/ubuntu` and `/ubuntu/etc`, bits 33..35
+  give the reason, a symbolic link is not read); the node that was checked is the one read
+  (review 1 L7);
+  the kernel's copy is wiped.
+- `src/admin/net.rs`, `src/admin/mod.rs`, `src/admin/proto.rs`: `WIFI_OP_CONNECT` input =
+  SSID then passphrase (`args[2]` the SSID's length), passphrase length 8..=64 checked, both
+  copied to the driver's window; the admin input buffer is wiped after `NET_WIFI`, the
+  window's passphrase bytes after the call whatever its outcome (review 1 L6).
+- `src/task/supervisor.rs` `wifi_args`: boot word `rtwswcrypto` → driver argument
+  `sw-crypto` (software CCMP).
+- `userland/drivers/hydra-shell/src/net.rs`: `wifi connect "SSID"` asks the passphrase
+  without echo on `NEED_KEY` (3 tries), wipes it; `editor.rs` `read_input` keeps its line in
+  one never-reallocated buffer and zeroes erased characters (review 1 L6).
+- `tests/host-w21-w`: builds the new driver modules; the open-network pick test expects the
+  WEP refusal text instead of "W3"; `Reorder::<Vec<u8>>` (the reorder buffer is generic now);
+  `Plan::conf_due` has a `need_key` argument.
+
+Own files: `userland/drivers/wifi-rtw88` (`crypto.rs`, `eapol.rs`, `rand.rs`, `sec.rs`;
+`link.rs`, `sta.rs`, `chip.rs`, `reorder.rs`, `main.rs`, `data.rs` (A-MSDU checks),
+`plan.rs` (`from_conf`, `rejoin_in`) changes; `THIRD-PARTY.md`),
+`tests/host-w22-f`, `docs/wifi-plan.md` section 12.
+
+Deploy: nothing new in the pool (W1's `linux-firmware-realtek`). `/etc/hydra/wifi.conf` with
+`psk=` must be `root:root 0600`.

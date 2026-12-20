@@ -1024,7 +1024,8 @@ fn picking_a_network() {
     let secured = ieee80211::parse(&beacon_frame(6, false, false, true)).unwrap();
     let mut t2 = scan::Table::default();
     t2.entries.push(scan::Entry { bss: secured, signal: -30, tuned: 6, frames: 1 });
-    assert!(link::pick(&t2, SSID).err().unwrap().contains("W3"));
+    // (w22-f: the privacy bit without RSN or WPA elements: WEP, which Hydra does not join)
+    assert!(link::pick(&t2, SSID).err().unwrap().contains("WEP"));
     let mut t3 = scan::Table::default();
     t3.entries.push(scan::Entry { bss: banned.bss.clone(), signal: -20, tuned: 13, frames: 1 });
     assert!(link::pick(&t3, SSID).err().unwrap().contains("regulatory"));
@@ -1339,7 +1340,7 @@ fn tids_above_seven_are_ignored() {
     body.extend_from_slice(&param.to_le_bytes());
     body.extend_from_slice(&[37, 0]);
     assert!(s.on_mgmt(&mgmt(0xd0, &body), None, 3).is_empty());
-    let mut ro = reorder::Reorder::default();
+    let mut ro = reorder::Reorder::<Vec<u8>>::default();
     ro.start(1, 0, 8);
     assert!(ro.start(9, 0, 8).is_empty());
     assert!(ro.window(9).is_none());
@@ -1363,11 +1364,11 @@ fn join_plan_state_machine() {
     let mut p = Plan::default();
     // nothing wanted: wifi.conf is looked at every CONF_TICKS while idle
     assert_eq!(p.next(0, true, false), Act::Nothing);
-    assert!(p.conf_due(0, true, false));
-    assert!(!p.conf_due(1, true, false));
-    assert!(!p.conf_due(CONF_TICKS, false, false), "not while joined");
-    assert!(!p.conf_due(CONF_TICKS, true, true), "not while scanning");
-    assert!(p.conf_due(CONF_TICKS, true, false));
+    assert!(p.conf_due(0, true, false, false));
+    assert!(!p.conf_due(1, true, false, false));
+    assert!(!p.conf_due(CONF_TICKS, false, false, false), "not while joined");
+    assert!(!p.conf_due(CONF_TICKS, true, true, false), "not while scanning");
+    assert!(p.conf_due(CONF_TICKS, true, false, false));
     p.conf_found(b"home".to_vec());
     assert_eq!(p.next(CONF_TICKS, true, false), Act::Scan(b"home".to_vec()));
     assert!(p.connecting());
@@ -1394,7 +1395,7 @@ fn join_plan_state_machine() {
     // wifi disconnect: nothing more, wifi.conf not followed
     p.disconnect();
     assert_eq!(p.next(100_000, true, false), Act::Nothing);
-    assert!(!p.conf_due(100_000, true, false));
+    assert!(!p.conf_due(100_000, true, false, false));
     p.conf_found(b"home".to_vec());
     assert_eq!(p.target, None);
     // a later wifi connect turns it back on

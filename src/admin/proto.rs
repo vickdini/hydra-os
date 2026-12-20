@@ -302,7 +302,9 @@ pub const WIFI_OP_RESULTS: u64 = 2;
 // w21-w begin
 /// Join an open network (input: the SSID, 1 to 32 bytes): the answer is the state byte 0
 /// then the milliseconds of the scan that comes first (u64; 0: none). Joining goes on in
-/// the background: `WIFI_OP_STATUS`'s state byte tells how it went.
+/// the background: `WIFI_OP_STATUS`'s state byte tells how it went. w22-f: a WPA2-PSK
+/// network: `args[2]` = the SSID's length and the passphrase after it in the input (8..63
+/// characters, or 64 hex digits); state 6 (`WIFI_STATE_NEED_KEY`) asks for it.
 pub const WIFI_OP_CONNECT: u64 = 3;
 /// Leave the network (and stop joining by itself).
 pub const WIFI_OP_DISCONNECT: u64 = 4;

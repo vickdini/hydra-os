@@ -27,6 +27,8 @@ pub struct Plan {
     pub auto_off: bool,
     pub next_conf: u64,
     pub next_join: u64,
+    /// w22-f: the wanted network came from `wifi.conf` (its `psk=` may be read again).
+    pub from_conf: bool,
 }
 
 /// What the main loop does now.
@@ -43,6 +45,7 @@ impl Plan {
     /// `wifi connect`: `true` if a scan must come first (the table does not have it).
     pub fn connect(&mut self, ssid: Vec<u8>, in_table: bool) -> bool {
         self.auto_off = false;
+        self.from_conf = false;
         self.target = Some(ssid.clone());
         self.want = Some(ssid);
         !in_table
@@ -52,6 +55,7 @@ impl Plan {
         self.target = None;
         self.want = None;
         self.auto_off = true;
+        self.from_conf = false;
     }
 
     /// The adapter is new (set up again): try at once.
@@ -66,8 +70,10 @@ impl Plan {
     }
 
     /// Whether to look at `wifi.conf` now (and when next).
-    pub fn conf_due(&mut self, now: u64, idle: bool, scanning: bool) -> bool {
-        if self.target.is_some() || self.auto_off || !idle || scanning || self.want.is_some() || now < self.next_conf {
+    /// w22-f: `need_key`: the network from `wifi.conf` lost its PMK (review 1 M3): the file
+    /// is read again (its `psk=` may have been corrected).
+    pub fn conf_due(&mut self, now: u64, idle: bool, scanning: bool, need_key: bool) -> bool {
+        if (self.target.is_some() && !(self.from_conf && need_key)) || self.auto_off || !idle || scanning || self.want.is_some() || now < self.next_conf {
             return false;
         }
         self.next_conf = now + CONF_TICKS;
@@ -78,6 +84,15 @@ impl Plan {
         if self.target.is_none() && !self.auto_off {
             self.target = Some(ssid);
             self.next_join = 0;
+            self.from_conf = true;
+        }
+    }
+
+    /// w22-f: a failed handshake is tried again in `ticks` (sooner or later than the usual
+    /// [`REJOIN_TICKS`], review 2 M-B).
+    pub fn rejoin_in(&mut self, now: u64, ticks: u64) {
+        if self.target.is_some() {
+            self.next_join = now + ticks;
         }
     }
 
