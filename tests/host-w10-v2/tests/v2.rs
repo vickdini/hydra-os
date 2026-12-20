@@ -443,3 +443,34 @@ fn pts_permissions_and_numbers() {
     assert_eq!(u64::from_le_bytes(f[0..8].try_into().unwrap()), 0x1cd1);
     assert_eq!(u64::from_le_bytes(f[8..16].try_into().unwrap()), 1024);
 }
+
+// wave22 22-C begin
+#[test]
+fn served_names_plain_for_every_root() {
+    // the kernel's path cache keeps a served-looking name only where no root's walk would
+    // send it elsewhere: numbers outside any `pts` directory (icon sizes), `pts` outside a
+    // `dev` directory, `devices` outside a `sys` directory; never a control group file
+    let fs = sysdev();
+    let icons = fs.mkdir(ROOT, "icons", 0o755);
+    let size = fs.mkdir(icons, "48", 0o755);
+    let w = WithServed { fs: &fs, open: false };
+    let n = |p: &str| {
+        let mut cur = Node::new(0, ROOT);
+        for c in p.split('/').filter(|c| !c.is_empty()) {
+            cur = fs.lookup(cur, c.as_bytes()).unwrap();
+        }
+        cur
+    };
+    assert_eq!(n("icons/48").ino, size);
+    assert!(served::plain_for_all(&w, n("icons"), b"48"));
+    assert!(!served::plain_for_all(&w, n("dev/pts"), b"3"));
+    assert!(!served::plain_for_all(&w, n("dev/pts"), b"ptmx"));
+    assert!(!served::plain_for_all(&w, n("x/pts"), b"3"), "any directory named pts");
+    assert!(!served::plain_for_all(&w, n("dev"), b"pts"));
+    assert!(served::plain_for_all(&w, n("x"), b"pts"));
+    assert!(!served::plain_for_all(&w, n("sys"), b"devices"));
+    assert!(served::plain_for_all(&w, n("x"), b"devices"));
+    assert!(!served::plain_for_all(&w, n("sys/fs/cgroup/user"), b"cgroup.procs"));
+    assert!(!served::plain_for_all(&w, n("x"), b"cgroup.procs"));
+}
+// wave22 22-C end

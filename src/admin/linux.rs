@@ -302,6 +302,24 @@ pub fn prof(args: &[u64; 4], name: &str) -> bool {
                 if !on { "the exclusion as before (off)" } else if all { "every Linux task and the services run (all)" } else if svc { "urgent tasks and services run (on)" } else { "urgent tasks run (urgent)" }
             );
         }
+        // wave22 22-C begin
+        PROF_PCACHE => {
+            match args[1] {
+                0 => crate::lx::pcache::set_on(false),
+                1 => crate::lx::pcache::set_on(true),
+                3 => crate::lx::pcache::flush(),
+                4 => {
+                    crate::fs::zfs::LINGER_ON.store(false, Relaxed);
+                    crate::fs::zfs::linger_flush();
+                }
+                5 => crate::fs::zfs::LINGER_ON.store(true, Relaxed),
+                6 => crate::lx::pcache::reset_stats(),
+                _ => {}
+            }
+            crate::println!("[+] {}", crate::lx::pcache::summary());
+            crate::println!("[+] {}", crate::fs::zfs::linger_summary());
+        }
+        // wave22 22-C end
         PROF_PTRLAT => {
             crate::ipc::screen::set_debug(if args[1] != 0 { crate::ipc::protocol::SCREEN_DEBUG_PTRLAT } else { 0 });
             crate::println!("[+] pointer latency log {}", if args[1] != 0 { "on" } else { "off" });

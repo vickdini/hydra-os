@@ -157,6 +157,9 @@ pub trait Backend {
         None
     }
     // wave10 GV2 end
+    /// wave22 22-C: the walk went from `dir` by `name` to `child` (`None`: no such name),
+    /// not into a mount (the kernel's path cache may repeat it; nothing by default).
+    fn step(&self, _dir: Node, _name: &[u8], _child: Option<Node>) {}
     /// wave13 SA: whether `n` is a pool object (not in a tmpfs or a FUSE mount, whose object
     /// numbers are of another space); yes by default.
     fn pool_object(&self, _n: Node) -> bool {
@@ -492,11 +495,21 @@ fn walk_in(be: &dyn Backend, cx: &Ctx, start: Start, path: &[u8], flags: u32, mu
                 return Ok(Walked::Redirect(redirect(svc, obj, &pending, path.len(), trailing)));
             }
         }
-        let next = be.lookup(cur, &comp)?;
+        // (wave22 22-C: a missing name is a step too)
+        let next = match be.lookup(cur, &comp) {
+            Ok(n) => n,
+            Err(e) => {
+                if e == ENOENT {
+                    be.step(cur, &comp, None);
+                }
+                return Err(e);
+            }
+        };
         be.found(cur, &comp, next); // wave9 G6b-3
         let is_last = pending.is_empty();
         let attr = be.getattr(next)?;
         if attr.kind() == DnodeType::Symlink && (!is_last || follow_last) {
+            be.step(cur, &comp, Some(next)); // wave22 22-C
             links += 1;
             if links > SYMLOOP_MAX {
                 return Err(ELOOP);
@@ -527,6 +540,7 @@ fn walk_in(be: &dyn Backend, cx: &Ctx, start: Start, path: &[u8], flags: u32, mu
         match enter(be, cx, next)? {
             Ok(n) => {
                 if n == next {
+                    be.step(cur, &comp, Some(next)); // wave22 22-C
                     known = Some((n, attr));
                 }
                 cur = n;

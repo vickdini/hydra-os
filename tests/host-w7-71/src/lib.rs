@@ -9,6 +9,11 @@
 
 extern crate alloc;
 
+/// wave22 22-C: *stub* vfs-server's path cache fills.
+pub mod pcfill {
+    include!("../../pcfill_stub.rs");
+}
+
 /// The kernel's protocol (service ids, `LxCall`).
 #[path = "../../../src/ipc/protocol.rs"]
 pub mod proto;

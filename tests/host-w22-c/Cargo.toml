@@ -1,0 +1,16 @@
+[package]
+name = "hydra_hosttests_w22_c"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 22-C's host unit tests (wave 22): the kernel's path and attribute cache (src/lx/pcache_core.rs): lookups, forgets, fill generations, eviction, concurrency, the walk, and its stat encoders against vfs-server's"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+spin = "0.9"

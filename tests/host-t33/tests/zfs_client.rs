@@ -22,6 +22,8 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     fake::reset();
     clear_ops();
     fakefs::pool();
+    // wave22 22-C: references given back at the last close, as these tests expect
+    hydra_hosttests_t33::fs::zfs::LINGER_ON.store(false, std::sync::atomic::Ordering::Relaxed);
     g
 }
 
@@ -364,6 +366,70 @@ fn readdir_statfs_and_pool_queries() {
     })
     .unwrap();
     assert_eq!(with_fs(|fs| fs.notified.last().copied()), Some((d, 0x8)));
+}
+
+/// w22-c review M1/M2: lingering references after the last close, their real expiry, and a
+/// release of an object whose reference already lingers (never a lost FS_RELEASE).
+#[test]
+fn lingering_references_expire_and_are_never_lost() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _g = serial();
+    zfs::linger_flush();
+    clear_ops();
+    zfs::LINGER_ON.store(true, Relaxed);
+    let d = fakefs::test_dir("linger");
+    let f = with_fs(|fs| fs.put(d, "f", b""));
+    let g = with_fs(|fs| fs.put(d, "g", b""));
+    fake::TICKS.set(10_000);
+    ZfsClient::open_ref(f);
+    ZfsClient::release(f);
+    assert_eq!((ops(FS_OPEN_REF), ops(FS_RELEASE)), (1, 0), "the last close lingers");
+    ZfsClient::open_ref(f);
+    assert_eq!(ops(FS_OPEN_REF), 1, "an open within the time asks nothing");
+    ZfsClient::release(f);
+    // An uncounted release while the reference lingers: this one goes, the lingering one stays
+    ZfsClient::release(f);
+    assert_eq!(ops(FS_RELEASE), 1);
+    assert!(zfs::linger_summary().contains(": 1 held"), "{}", zfs::linger_summary());
+    // Past the time: the next open or close (of anything) gives it back
+    fake::TICKS.set(13_000);
+    ZfsClient::open_ref(g);
+    assert_eq!(ops(FS_RELEASE), 2, "expired at the next open");
+    ZfsClient::release(g);
+    // ... and txgd's tick, with no open or close at all
+    fake::TICKS.set(16_000);
+    zfs::linger_expire();
+    assert_eq!(ops(FS_RELEASE), 3, "expired at the tick");
+    assert!(zfs::linger_summary().contains(": 0 held"), "{}", zfs::linger_summary());
+    // A pool commit gives every lingering reference back first
+    ZfsClient::open_ref(f);
+    ZfsClient::release(f);
+    let before = ops(FS_RELEASE);
+    ZfsClient::sync().unwrap();
+    assert_eq!(ops(FS_RELEASE), before, "fsync's plain commit keeps the linger");
+    ZfsClient::sync_flush().unwrap();
+    assert_eq!(ops(FS_RELEASE), before + 1, "sync flushes the linger");
+    // The last commit: lingering stops, a close afterwards gives its reference straight back
+    ZfsClient::open_ref(f);
+    ZfsClient::release(f);
+    ZfsClient::sync_final().unwrap();
+    assert_eq!(ops(FS_RELEASE), before + 2);
+    assert!(!zfs::LINGER_ON.load(Relaxed));
+    ZfsClient::open_ref(f);
+    ZfsClient::release(f);
+    assert_eq!(ops(FS_RELEASE), before + 3, "no linger after the final commit");
+    assert!(zfs::linger_summary().contains(": 0 held"), "{}", zfs::linger_summary());
+    zfs::LINGER_ON.store(true, Relaxed);
+    // More than 512 lingering: the oldest go at once
+    let many: Vec<u64> = (0..520).map(|i| with_fs(|fs| fs.put(d, &format!("m{i}"), b""))).collect();
+    let before = ops(FS_RELEASE);
+    for &m in &many {
+        ZfsClient::open_ref(m);
+        ZfsClient::release(m);
+    }
+    assert_eq!(ops(FS_RELEASE), before + 8);
+    zfs::linger_flush();
+    zfs::LINGER_ON.store(false, Relaxed);
 }
 
 #[test]

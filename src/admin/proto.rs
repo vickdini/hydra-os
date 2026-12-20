@@ -340,6 +340,9 @@ pub const PROF_PTRLAT: u64 = 10;
 /// 0 off (the exclusion as before), 1 on (urgent tasks and services, the default), 2 every
 /// Linux task too, 3 urgent tasks only (not the services); 4 shows the setting.
 pub const PROF_IOEXEMPT: u64 = 11;
+/// wave22 22-C: the kernel's path cache (`lx::pcache`) and the open-reference linger:
+/// `args[1]` 0 off, 1 on, 2 stats, 3 flush, 4 linger off, 5 linger on, 6 reset counters.
+pub const PROF_PCACHE: u64 = 12;
 
 // errno values the interface returns (negated)
 /// Not an authorized admin console.

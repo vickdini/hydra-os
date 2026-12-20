@@ -727,6 +727,13 @@ pub mod fs {
             rec!("zfs::touch {}", path);
             Ok(())
         }
+        /// wave22 22-C: the flushing commits (no linger in the stub)
+        pub fn sync_flush() -> Result<(), &'static str> {
+            Self::sync()
+        }
+        pub fn sync_final() -> Result<(), &'static str> {
+            Self::sync()
+        }
         pub fn sync() -> Result<(), &'static str> {
             rec!("zfs::sync");
             if crate::stubs::ans("zfs::sync_fails", 0) != 0 {

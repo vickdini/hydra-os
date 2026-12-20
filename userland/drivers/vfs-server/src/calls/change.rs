@@ -729,7 +729,9 @@ pub fn unlink(cx: &Cx) -> Result<i64, i64> {
             cache::CACHE.forget_object(v.ino);
         }
     }
-    names_changed(&[p.dir], if r.is_ok() && !rmdir { victim.map(|v| v.ino) } else { None });
+    // (w22-c review: a removed directory is gone too, so the kernel gives back its lingering
+    // open reference at once instead of holding up to 512 of them after `rm -r`)
+    names_changed(&[p.dir], if r.is_ok() { victim.map(|v| v.ino) } else { None });
     if let (Ok(_), true, Some(v)) = (&r, mem, victim) {
         crate::tmem::unlinked(v.ino); // wave10 GV1
     }

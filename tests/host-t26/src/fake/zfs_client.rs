@@ -128,6 +128,13 @@ impl ZfsClient {
 
     pub fn notify_close_write(_ino: u64) {}
 
+    /// wave22 22-C: the flushing commits (no linger in the fake)
+    pub fn sync_flush() -> Result<(), &'static str> {
+        Self::sync()
+    }
+    pub fn sync_final() -> Result<(), &'static str> {
+        Self::sync()
+    }
     pub fn sync() -> Result<(), &'static str> {
         crate::fake::count("sync");
         if crate::fake::memfs::failing("sync").is_err() {

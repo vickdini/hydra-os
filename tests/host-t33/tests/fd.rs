@@ -24,6 +24,8 @@ use uefi::proto::console::text::Key;
 fn setup() {
     fake::reset();
     fakefs::pool();
+    // wave22 22-C: references given back at the last close, as these tests expect
+    hydra_hosttests_t33::fs::zfs::LINGER_ON.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A pool file `/fdtests/<name>` with `data`, opened with `flags`.

@@ -69,6 +69,8 @@ mod zfs;
 mod fuse;
 // wave9 GM: in-memory tmpfs files (sizes and times from the kernel)
 mod tmem;
+// wave22 22-C: the kernel's path cache (fills and forgets)
+mod pcfill;
 
 /// The kernel's protocol (message codes, `LxCall`, service ids).
 pub use hydra_rt::protocol as proto;
@@ -320,6 +322,12 @@ fn on_note(kind: u64, a: u64, b: u64, c: u64) {
 
 /// Serves one forwarded call.
 fn serve(c: &LxCall, page: *mut u8) -> Answer {
+    let a = serve_call(c, page);
+    pcfill::flush(c); // wave22 22-C: the steps the kernel's path cache asked for
+    a
+}
+
+fn serve_call(c: &LxCall, page: *mut u8) -> Answer {
     take_notes(c.note_seq);
     let cx = Cx::from_call(c, page);
     // wave9 G6b-1: inotify, fanotify (and their objects)

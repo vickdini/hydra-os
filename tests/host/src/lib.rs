@@ -663,6 +663,7 @@ pub mod fs {
     pub use client::ZfsClient;
 
     pub mod zfs {
+        include!("../../linger_stub.rs"); // wave22 22-C
         /// *stub* No pool on the host: the server is never reached.
         pub struct ZfsServer;
         impl ZfsServer {
@@ -747,6 +748,9 @@ pub mod personality {
 /// *stub* The forwarding to the ring-3 Linux server (wave 3, `src/lx`): the process
 /// events it is told about go nowhere on the host.
 pub mod lx {
+    pub mod pcache {
+        include!("../../pcache_stub.rs"); // wave22 22-C
+    }
     /// wave17 G17-A: the process view's core, and the host stand-in for its kernel adapter.
     #[path = "../../../../src/lx/procview.rs"]
     pub mod procview;

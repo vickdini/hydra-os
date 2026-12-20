@@ -644,6 +644,22 @@ impl ZfsClient {
         with_server(|s| s.sync().map(|_| ())).map_err(errno_str)
     }
 
+    /// [`ZfsClient::sync`] after giving every lingering open reference back, so the commit
+    /// also frees what only they kept (unlinked files): the `sync` system call, the admin
+    /// and watchdog-history commits. `fsync`, `fdatasync`, `syncfs` and
+    /// [`ZfsClient::write_file_by_path`] use the plain [`ZfsClient::sync`] (wave22 22-C).
+    pub fn sync_flush() -> Result<(), &'static str> {
+        crate::fs::zfs::linger_flush();
+        Self::sync()
+    }
+
+    /// The last commit before the power goes: lingering stops first (a close between the
+    /// flush and the commit gives its reference straight back), then as [`ZfsClient::sync_flush`].
+    pub fn sync_final() -> Result<(), &'static str> {
+        crate::fs::zfs::linger_stop();
+        Self::sync()
+    }
+
     /// Commits pending changes, if there are any.
     ///
     /// Called every few seconds by the `txgd` task ([`start_txg_sync`]).
@@ -752,6 +768,7 @@ impl ZfsClient {
     /// Returns a static error string if `dataset_id` is out of range or the commit fails.
     pub fn snapshot(dataset_id: usize) -> Result<u64, &'static str> {
         let name = alloc::format!("snap{}", crate::arch::rtc::now().0);
+        crate::fs::zfs::linger_flush(); // wave22 22-C: unlinked files freed before the snapshot
         with_server(|s| s.snapshot(dataset_id, &name)).map_err(errno_str)
     }
 
@@ -1344,6 +1361,7 @@ pub fn start_txg_sync() {
 fn txgd_main() {
     loop {
         crate::task::sleep_ms(TXG_TIMEOUT_SECS * 1000);
+        crate::fs::zfs::linger_expire(); // wave22 22-C: references whose time is up
         ZfsClient::sync_if_dirty();
     }
 }

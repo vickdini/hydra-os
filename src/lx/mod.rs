@@ -55,6 +55,9 @@
 pub mod copy;
 
 pub mod dcall; // wave6 G20
+// wave22 22-C: the kernel's path and attribute cache in front of vfs-server
+pub mod pcache;
+pub mod pcache_core;
 // wave7 G7-2: path calls and the kernel's file handles (the file service)
 pub mod fileh;
 // wave7 G7-4: the info primitives for the pseudo file systems in linux-server
@@ -597,6 +600,9 @@ pub fn init() {
         n += k;
     }
     svc::init(&words[..n]);
+    pcache::boot_words(&words[..n]); // wave22 22-C
+    pcache::init(); // wave22 22-C
+    super::fs::zfs::linger_boot_words(&words[..n]); // wave22 22-C
     set_forwarding();
     crate::kprintln!("[lx] add_key, request_key, keyctl, mq_*, sem*, msg*, shm*, bpf, AF_INET/AF_INET6/AF_NETLINK/AF_UNIX sockets, eventfd, pipes, pidfd, signalfd, timerfd, the process calls: forwarded to their services");
     svc::log_lines();
@@ -3198,6 +3204,10 @@ fn server_gone(h: SvcId) {
     let resend = class == restart::RestartClass::Transparent && decision.restart;
     // wave6 G21 end
     let was_online = x.online.swap(false, Ordering::AcqRel);
+    // wave22 22-C: the path cache answers nothing while the file service is away
+    if h == svc::host_of(crate::ipc::protocol::LXS_VFS) {
+        pcache::vfs_online(false);
+    }
     // wave8 GD begin: the display service: the console takes the screen at once
     if svc::host_of(crate::ipc::protocol::LXS_DISPLAY) == h {
         crate::ipc::screen::service_gone();

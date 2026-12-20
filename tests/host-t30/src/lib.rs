@@ -453,6 +453,12 @@ pub mod sync {
 }
 
 pub mod memory {
+    // wave22 22-C: *stub* the heap's range (the path cache sizes its tables by it)
+    pub mod heap {
+        pub fn range() -> (u64, u64) {
+            (0, 0)
+        }
+    }
     pub mod frame_allocator {
         use x86_64::structures::paging::{PhysFrame, Size4KiB};
         use x86_64::PhysAddr;
@@ -693,6 +699,7 @@ pub mod fs {
     }
     /// *stub* The ZFS client's cache hooks (`lx::fileh`'s `LX_FH_CHANGED`): recorded.
     pub mod zfs {
+        include!("../../linger_stub.rs"); // wave22 22-C
         pub fn forget_names() {
             crate::fake::rec(|r| r.fs_forgot.push((u64::MAX, 1)));
         }

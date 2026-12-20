@@ -85,6 +85,30 @@ pub fn check(be: &dyn Backend, cx: &Ctx, dir: Node, name: &[u8], rest: &[&[u8]],
     served(tree, name, rest, open)
 }
 
+// wave22 22-C begin
+/// Whether a [`may_serve`] name found as a plain pool entry of `dir` is one for every
+/// caller (the kernel's path cache may keep it): `dir` is not a `pts` directory (numbers,
+/// `ptmx`), a `dev` directory (`pts`) or a `sys` directory (`devices`, `firmware`, `fs`) of
+/// its parent, whatever root a caller has, and the name is no control group file.
+pub fn plain_for_all(be: &dyn Backend, dir: Node, name: &[u8]) -> bool {
+    if is_cgroup_file(name) {
+        return false;
+    }
+    let special: &[u8] = if name == b"ptmx" || is_number(name) {
+        b"pts"
+    } else if name == b"pts" {
+        b"dev"
+    } else {
+        b"sys"
+    };
+    let Ok(parent) = be.lookup(dir, b"..") else { return false };
+    match be.lookup(parent, special) {
+        Ok(x) => x != dir,
+        Err(e) => e == crate::fs::fsproto::ENOENT,
+    }
+}
+// wave22 22-C end
+
 /// Whether directory `dir` is the caller's root's `sys/fs/cgroup` or below it (climbing `..`
 /// from the caches, 32 levels at most; wave13 SA: at once no for a directory of another mount).
 pub fn in_cgroup(be: &dyn Backend, cx: &Ctx, dir: Node) -> bool {

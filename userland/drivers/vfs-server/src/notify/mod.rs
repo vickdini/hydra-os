@@ -263,6 +263,35 @@ fn publish(st: &State) {
     unsafe { core::ptr::write_volatile((win as *mut u64).add(LX_NOTES_OFF / 8 + LX_NOTES_SVCWORD), word) };
 }
 
+// wave22 22-C begin
+/// A new inotify watch on `ino` (the state's lock held): its bit in the kernel's map and
+/// `LX_NOTIFY_INO` in the word, instead of [`publish`]'s rebuild from every watch (which made
+/// `inotifywait -r` quadratic: 40 us per watch at 5,700 watches). Bits are only added here;
+/// removals rebuild the map. A watch whose mask has `IN_OPEN` also sets `LX_NOTIFY_FAN`
+/// (and [`FAN_ANY`]), as [`publish`] does: the kernel's open events make its `IN_OPEN`.
+fn publish_watch(ino: u64, mask: u32) {
+    ACTIVE.store(true, Ordering::Release);
+    let fan = in_wants_open(mask);
+    if fan {
+        FAN_ANY.store(true, Ordering::Release);
+    }
+    let win = WIN.load(Ordering::Acquire);
+    if win == 0 {
+        return;
+    }
+    let b = notify_hash(ino);
+    // SAFETY: the map and the ring header's spare word lie in the mapped window; only this
+    // service writes them, under the state's lock
+    unsafe {
+        let p = (win as *mut u8).add(LX_VFS_NOTIFY_MAP_OFF + b / 8);
+        core::ptr::write_volatile(p, core::ptr::read_volatile(p) | 1 << (b % 8));
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let w = (win as *mut u64).add(LX_NOTES_OFF / 8 + LX_NOTES_SVCWORD);
+        core::ptr::write_volatile(w, core::ptr::read_volatile(w) | LX_NOTIFY_INO | if fan { LX_NOTIFY_FAN } else { 0 });
+    }
+}
+// wave22 22-C end
+
 /// Whether a fanotify mark wants descriptor or permission events: vfs-server's opens and
 /// `getdents` go to the kernel then (the kernel makes their events, with its own paths).
 pub fn fan_any() -> bool {
@@ -606,12 +635,13 @@ fn add_watch(cx: &Cx) -> Result<i64, i64> {
             return Err(ENOSPC);
         }
         let g = st.inos.get_mut(&slot).ok_or(EINVAL)?;
-        let (wd, new) = g.add_watch(ino, is_dir, mask)?;
+        let (wd, _new) = g.add_watch(ino, is_dir, mask)?;
         let m = g.watches.get(&wd).map_or(0, |w| w.mask);
         st.keep((slot, 1, wd as u32 as u64), KRec::InWatch { slot, wd, ino, mask: m });
-        if new {
-            publish(st);
-        }
+        // wave22 22-C: one bit, not the whole map again, also when an existing watch's mask
+        // changed (re-adds by `inotifywait -r`, Baloo): bits are only added; a FAN bit left
+        // over from a dropped IN_OPEN only costs a look until the next removal rebuilds
+        publish_watch(ino, m);
         Ok(wd as i64)
     })
 }
@@ -636,12 +666,13 @@ fn kq_watch(cx: &Cx) -> Result<i64, i64> {
             return Err(ENOSPC);
         }
         let g = st.inos.get_mut(&slot).ok_or(EINVAL)?;
-        let (wd, new) = g.add_watch(ino, is_dir, mask)?;
+        let (wd, _new) = g.add_watch(ino, is_dir, mask)?;
         let m = g.watches.get(&wd).map_or(0, |w| w.mask);
         st.keep((slot, 1, wd as u32 as u64), KRec::InWatch { slot, wd, ino, mask: m });
-        if new {
-            publish(st);
-        }
+        // wave22 22-C: one bit, not the whole map again, also when an existing watch's mask
+        // changed (re-adds by `inotifywait -r`, Baloo): bits are only added; a FAN bit left
+        // over from a dropped IN_OPEN only costs a look until the next removal rebuilds
+        publish_watch(ino, m);
         Ok(wd as i64)
     })
 }

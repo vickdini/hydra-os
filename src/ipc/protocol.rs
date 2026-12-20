@@ -3200,6 +3200,31 @@ pub const LXP_TRACE_FACTS: u64 = 17;
 pub const LX_CALL_FACTS: u64 = 1 << 8;
 // wave10 G8-1 end
 
+// wave22 22-C begin: the kernel's path and attribute cache (`docs/path-cache-design.md`)
+/// [`LxCall::flags`] bit: the kernel's path cache missed an entry this call's walk needs:
+/// the file service sends the steps of its walk ([`LX_FH_PCACHE`] [`LX_PC_FILL`]) with the
+/// generation in bits 32..63 of the flags.
+pub const LX_CALL_PCFILL: u64 = 1 << 9;
+/// `SYS_LX_OBJ(LX_FH_PCACHE, sub | len << 8, b, c)` (vfs-server's host only): the path
+/// cache's fills and forgets.
+pub const LX_FH_PCACHE: u64 = 96;
+/// [`LX_FH_PCACHE`]: a fill: `b` = the records (`lx/pcache_core.rs`: header, then name,
+/// attribute and link records), `len` bytes; `c` = the generation of the call's flags.
+pub const LX_PC_FILL: u64 = 1;
+/// [`LX_FH_PCACHE`]: forget name `c` (`len` bytes) in directory `b`.
+pub const LX_PC_FORGET_NAME: u64 = 2;
+/// [`LX_FH_PCACHE`]: forget every name in directory `b`.
+pub const LX_PC_FORGET_DIR: u64 = 3;
+/// [`LX_FH_PCACHE`]: forget the attributes and link target of object `b`.
+pub const LX_PC_FORGET_ATTR: u64 = 4;
+/// [`LX_FH_PCACHE`]: forget everything of object `b` (attributes, link, names in it).
+pub const LX_PC_FORGET_OBJECT: u64 = 5;
+/// [`LX_FH_PCACHE`]: forget every name.
+pub const LX_PC_FORGET_NAMES: u64 = 6;
+/// [`LX_FH_PCACHE`]: forget everything.
+pub const LX_PC_FORGET_ALL: u64 = 7;
+// wave22 22-C end
+
 // wave10 G7b-2 begin: `/proc` in lx-proc: the kernel-held snapshot of an open `/proc` file
 /// `SYS_LX_OBJ` op (the host of `LXS_PROC` only, for its own requests): `LX_OBJ_PSNAP(req,
 /// sub, *LxSnapIo)`. [`LX_PSNAP_INSTALL`]: installs a descriptor holding the text in the

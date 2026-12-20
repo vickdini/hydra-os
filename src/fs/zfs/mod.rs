@@ -283,6 +283,166 @@ fn cached_search_dirs(key: &[u8]) -> Vec<u64> {
     x86_64::instructions::interrupts::without_interrupts(|| SEARCH_DIRS.lock().get(key).cloned().unwrap_or_default())
 }
 
+// wave22 22-C begin: open references linger after the last close
+//
+// The first open of an object asks zfs-server for an open reference (`FS_OPEN_REF`) and the
+// last close gives it back (`FS_RELEASE`): two round trips (and two ZIL records) for every
+// open/close pair of a file nobody else holds (about 17 of an `open`+`close`'s 28 us). The
+// last [`LINGER_MAX`] closed objects keep their reference for up to [`LINGER_NS`]: an open
+// in that time asks nothing. An object the file service or the kernel reports removed gives
+// its reference back at the end of that call ([`linger_drop`]), so the space of an unlinked
+// file comes back as before. `linux pcache linger off` / boot word `lx.linger=off`.
+
+/// The switch.
+pub static LINGER_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// Objects whose reference lingers at most.
+const LINGER_MAX: usize = 512;
+/// How long a reference lingers.
+const LINGER_NS: u64 = 2_000_000_000;
+/// Lingering references: object -> when its last close was, and the closes in time order
+/// (entries whose object was taken or put again since are skipped when they come up).
+pub struct Linger {
+    map: alloc::collections::BTreeMap<u64, u64>,
+    order: alloc::collections::VecDeque<(u64, u64)>,
+}
+static LINGER: spin::Mutex<Linger> = spin::Mutex::new(Linger { map: alloc::collections::BTreeMap::new(), order: alloc::collections::VecDeque::new() });
+/// Opens that found their reference lingering, and references given back by age, by
+/// number, or because the object went (since boot).
+pub static LINGER_STATS: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The boot words: `lx.linger=off`.
+pub fn linger_boot_words(words: &[u8]) {
+    for w in words.split(|c| matches!(c, b' ' | b'\t' | b'+' | 0)) {
+        if w == b"lx.linger=off" {
+            LINGER_ON.store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+impl Linger {
+    /// Takes `ino`'s lingering reference, if it has one.
+    fn take(&mut self, ino: u64) -> bool {
+        let hit = self.map.remove(&ino).is_some();
+        if hit {
+            LINGER_STATS[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        hit
+    }
+
+    /// The last close of `ino` at `now`: its reference lingers.
+    fn put(&mut self, ino: u64, now: u64) {
+        self.map.insert(ino, now);
+        self.order.push_back((now, ino));
+        // (taken and put again many times within the time: the order gets rebuilt)
+        if self.order.len() > 4 * LINGER_MAX + 64 {
+            let mut v: alloc::vec::Vec<(u64, u64)> = self.map.iter().map(|(&i, &t)| (t, i)).collect();
+            v.sort_unstable();
+            self.order = v.into_iter().collect();
+        }
+    }
+
+    /// The references whose time is up at `now`, and the oldest beyond [`LINGER_MAX`]: out
+    /// of the table, into `out` (to be given back outside the lock).
+    fn reap(&mut self, now: u64, out: &mut alloc::vec::Vec<u64>) {
+        use core::sync::atomic::Ordering::Relaxed;
+        while let Some(&(t, ino)) = self.order.front() {
+            if self.map.get(&ino) != Some(&t) {
+                self.order.pop_front();
+                continue;
+            }
+            let old = now.saturating_sub(t) > LINGER_NS;
+            if !old && self.map.len() <= LINGER_MAX {
+                break;
+            }
+            self.order.pop_front();
+            self.map.remove(&ino);
+            out.push(ino);
+            LINGER_STATS[if old { 1 } else { 2 }].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Whether `ino`'s reference may linger after its last close (not when lingering is off, for
+/// in-memory files or FUSE objects). Asked before the reference counts' lock is taken.
+fn may_linger(ino: u64) -> bool {
+    LINGER_ON.load(core::sync::atomic::Ordering::Relaxed) && !crate::fs::tmem::maybe(ino) && !fuse::is_fuse(ino)
+}
+
+/// Gives references `inos` back to the file server.
+fn give_back(inos: alloc::vec::Vec<u64>) {
+    for ino in inos {
+        let _ = with_server(|s| {
+            s.take_window();
+            let _ = s.request(FS_RELEASE, |w| {
+                w.u64(ino);
+            });
+            Ok(())
+        });
+        crate::fs::tmem::released(ino);
+    }
+}
+
+/// Gives back the references whose time is up: from `txgd` every few seconds, so an idle
+/// system keeps none for long.
+pub fn linger_expire() {
+    let mut out = alloc::vec::Vec::new();
+    let now = crate::arch::pit::now_ns();
+    x86_64::instructions::interrupts::without_interrupts(|| LINGER.lock().reap(now, &mut out));
+    give_back(out);
+}
+
+/// Object `ino` was removed (or changed): its lingering reference goes back at the end of
+/// the current system call (the file server is not called from inside its own client).
+pub fn linger_drop(ino: u64) {
+    let had = x86_64::instructions::interrupts::without_interrupts(|| LINGER.lock().map.remove(&ino).is_some());
+    if had {
+        LINGER_STATS[3].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        crate::fs::fd::after_close(alloc::boxed::Box::new(move || {
+            let _ = with_server(|s| {
+                s.take_window();
+                let _ = s.request(FS_RELEASE, |w| {
+                    w.u64(ino);
+                });
+                Ok(())
+            });
+            crate::fs::tmem::released(ino);
+        }));
+    }
+}
+
+/// Gives every lingering reference back (`linux pcache linger off`, and before a pool
+/// commit: `sync`, shutdown, snapshots).
+pub fn linger_flush() {
+    let all: alloc::vec::Vec<u64> = x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut l = LINGER.lock();
+        l.order.clear();
+        core::mem::take(&mut l.map).into_keys().collect()
+    });
+    give_back(all);
+}
+
+/// Lingering stops for good and every lingering reference goes back (before the last commit
+/// at shutdown: references put back in between would stay held through it).
+pub fn linger_stop() {
+    LINGER_ON.store(false, core::sync::atomic::Ordering::Release);
+    linger_flush();
+}
+
+/// One line for `linux pcache stats`.
+pub fn linger_summary() -> alloc::string::String {
+    use core::sync::atomic::Ordering::Relaxed;
+    alloc::format!(
+        "open references linger {}: {} held, {} opens found one, given back {} by age, {} by number, {} removed objects",
+        if LINGER_ON.load(Relaxed) { "on" } else { "off" },
+        x86_64::instructions::interrupts::without_interrupts(|| LINGER.lock().map.len()),
+        LINGER_STATS[0].load(Relaxed),
+        LINGER_STATS[1].load(Relaxed),
+        LINGER_STATS[2].load(Relaxed),
+        LINGER_STATS[3].load(Relaxed)
+    )
+}
+// wave22 22-C end
+
 /// Open references to pool objects (descriptors, mappings, the page cache) beyond what
 /// the file server was told: it hears of the first and the last ([`ZfsServer::open_ref`]).
 static OPEN_REFS: spin::Mutex<alloc::collections::BTreeMap<u64, u64>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
@@ -1264,17 +1424,27 @@ impl ZfsServer {
         // was a request: ~15,000 for a Wine start; the page cache keeps a reference on
         // each file it holds, so reopening those costs nothing)
         self.take_window();
-        let first = x86_64::instructions::interrupts::without_interrupts(|| {
+        // wave22 22-C: a reference still lingering from its last close is the server's
+        // already. The count and the lingering table change under the count's lock together
+        // (review: a last close and an open racing on two CPUs lost a release otherwise); the
+        // references whose time is up go back here too.
+        let now = crate::arch::pit::now_ns();
+        let mut expired = alloc::vec::Vec::new();
+        let ask = x86_64::instructions::interrupts::without_interrupts(|| {
             let mut c = OPEN_REFS.lock();
             let n = c.entry(ino).or_insert(0);
             *n += 1;
-            *n == 1
+            let mut l = LINGER.lock();
+            let ask = *n == 1 && !l.take(ino);
+            l.reap(now, &mut expired);
+            ask
         });
-        if first {
+        if ask {
             let _ = self.request(FS_OPEN_REF, |w| {
                 w.u64(ino);
             });
         }
+        self.give_back_here(expired);
     }
 
     /// A descriptor on `ino` was closed.
@@ -1287,9 +1457,14 @@ impl ZfsServer {
             return fuse::release(ino);
         }
         self.take_window();
-        let last = x86_64::instructions::interrupts::without_interrupts(|| {
+        // wave22 22-C: the reference lingers (an open again soon asks nothing); the oldest or
+        // expired ones go. Under the count's lock, as in `open_ref`.
+        let linger = may_linger(ino);
+        let now = crate::arch::pit::now_ns();
+        let mut gone = alloc::vec::Vec::new();
+        x86_64::instructions::interrupts::without_interrupts(|| {
             let mut c = OPEN_REFS.lock();
-            match c.get_mut(&ino) {
+            let last = match c.get_mut(&ino) {
                 Some(n) if *n > 1 => {
                     *n -= 1;
                     false
@@ -1300,9 +1475,25 @@ impl ZfsServer {
                 }
                 // Not counted here (cannot happen): the server's count decides
                 None => true,
+            };
+            let mut l = LINGER.lock();
+            if last {
+                // (a reference already lingering, an uncounted release: the server's count
+                // decides, so this one goes)
+                if linger && !l.map.contains_key(&ino) {
+                    l.put(ino, now);
+                } else {
+                    gone.push(ino);
+                }
             }
+            l.reap(now, &mut gone);
         });
-        if last {
+        self.give_back_here(gone);
+    }
+
+    /// Gives references `inos` back through this client (its window is held).
+    fn give_back_here(&mut self, inos: alloc::vec::Vec<u64>) {
+        for ino in inos {
             let _ = self.request(FS_RELEASE, |w| {
                 w.u64(ino);
             });

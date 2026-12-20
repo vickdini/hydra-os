@@ -39,3 +39,7 @@ pub fn ctl(_sub: u64, _a: u64, _b: u64, _out: &dyn Fn(&[u8]) -> i64) -> i64 {
 pub fn usage(_id: u32) -> Option<(u64, u64, u64)> {
     None
 }
+// wave22 22-C: *stub* no in-memory files on the host
+pub fn maybe(_ino: u64) -> bool {
+    false
+}

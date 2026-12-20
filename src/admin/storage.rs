@@ -107,7 +107,7 @@ pub fn fs_op(code: u64, input: &[u8]) -> Result<u64, Failure> {
             all.extend_from_slice(second);
             ZfsClient::write_file_by_path(path, &all).map_err(fail)
         }
-        FS_SYNC => ZfsClient::sync().map(|_| 0).map_err(fail),
+        FS_SYNC => ZfsClient::sync_flush().map(|_| 0).map_err(fail),
         FS_SNAPSHOT => ZfsClient::snapshot(0).map_err(fail),
         _ => Err(Errno(EINVAL)),
     }

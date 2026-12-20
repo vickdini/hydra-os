@@ -1012,6 +1012,7 @@ pub mod fs {
     }
 
     pub mod zfs {
+        include!("../../linger_stub.rs"); // wave22 22-C
         use crate::fake;
         use core::sync::atomic::AtomicBool;
         pub static POOL_ON_USB: AtomicBool = AtomicBool::new(false);
@@ -1218,6 +1219,13 @@ pub mod fs {
             fail()?;
             fake::log(format!("touch {}", path));
             Ok(13)
+        }
+        /// wave22 22-C: the flushing commits (no linger in the stub)
+        pub fn sync_flush() -> Result<(), &'static str> {
+            Self::sync()
+        }
+        pub fn sync_final() -> Result<(), &'static str> {
+            Self::sync()
         }
         pub fn sync() -> Result<(), &'static str> {
             fail()?;
@@ -1558,6 +1566,9 @@ pub mod compat {
 
 /// *stub* The Linux server's switches.
 pub mod lx {
+    pub mod pcache {
+        include!("../../pcache_stub.rs"); // wave22 22-C
+    }
     // wave8 GX2 begin: *stub* the desktop set (`src/lx/desktop.rs`)
     pub mod desktop {
         pub fn inherit(_parent: u64, _child: u64) {}

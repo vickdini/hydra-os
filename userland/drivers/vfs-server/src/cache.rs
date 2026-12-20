@@ -313,6 +313,8 @@ impl Cache {
         let mut g = self.inner.lock();
         self.changed();
         g.names.remove(&(key(dir), name_hash(name)));
+        drop(g);
+        crate::pcfill::forget_name(dir.ino, name); // wave22 22-C
     }
 
     /// Forgets every name in `dir`.
@@ -321,6 +323,8 @@ impl Cache {
         let mut g = self.inner.lock();
         self.changed();
         Self::bump_dir(&mut g, key(dir), cap);
+        drop(g);
+        crate::pcfill::forget_dir(dir.ino); // wave22 22-C
     }
 
     /// Moves `dir`'s generation on (its names become stale). The generations are kept only
@@ -340,6 +344,8 @@ impl Cache {
         self.changed();
         g.attrs.m.remove(&key(n));
         g.acls.m.remove(&key(n));
+        drop(g);
+        crate::pcfill::forget_attr(n.ino); // wave22 22-C
     }
 
     /// wave10 GV1: forgets the attributes of `n` but keeps its ACL (an xattr other than the
@@ -348,6 +354,8 @@ impl Cache {
         let mut g = self.inner.lock();
         self.changed();
         g.attrs.m.remove(&key(n));
+        drop(g);
+        crate::pcfill::forget_attr(n.ino); // wave22 22-C
     }
 
     /// Forgets the link target of `n`.
@@ -355,19 +363,23 @@ impl Cache {
         let mut g = self.inner.lock();
         self.changed();
         g.links.m.remove(&key(n));
+        drop(g);
+        crate::pcfill::forget_attr(n.ino); // wave22 22-C
     }
 
     /// Forgets everything about object `ino` in every mount (a change the kernel made: it
     /// names objects by number only): attributes, ACL, link target, and the names in it.
     pub fn forget_object(&self, ino: u64) {
-        let mut g = self.inner.lock();
-        let g = &mut *g;
+        let mut guard = self.inner.lock();
+        let g = &mut *guard;
         self.changed();
         // wave12 CK: the maps are keyed by object alone (`key`): direct removes, no scan of
         // the attribute map (it holds tens of thousands of entries)
         Self::forget_own(g, ino, self.cap());
         // Names that lead to it (it may be gone or replaced)
         g.names.retain(|_, e| !e.target.is_some_and(|t| t.ino == ino));
+        drop(guard);
+        crate::pcfill::forget_object(ino); // wave22 22-C
     }
 
     // wave12 CK begin
@@ -380,6 +392,8 @@ impl Cache {
         let mut g = self.inner.lock();
         self.changed();
         Self::forget_own(&mut g, ino, self.cap());
+        drop(g);
+        crate::pcfill::forget_object(ino); // wave22 22-C
     }
 
     /// Removes object `ino`'s attributes, link target and ACL, and makes the names cached
@@ -402,6 +416,8 @@ impl Cache {
         self.changed();
         g.names.clear();
         g.dirgen.clear();
+        drop(g);
+        crate::pcfill::forget_names(); // wave22 22-C
     }
 
     /// Forgets everything.
@@ -415,6 +431,7 @@ impl Cache {
         g.acls.m.clear();
         drop(g);
         self.count(FLUSH);
+        crate::pcfill::forget_all(); // wave22 22-C
     }
 }
 

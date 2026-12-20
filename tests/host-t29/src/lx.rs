@@ -3,6 +3,10 @@
 
 use crate::arch::syscall::SyscallFrame;
 
+pub mod pcache {
+    include!("../../pcache_stub.rs"); // wave22 22-C
+}
+
 /// *stub* A notification for the Linux server (recorded).
 // wave8 GX2 begin: *stub* the desktop set (`src/lx/desktop.rs`)
 // wave10 G8-2 begin: *stub* System V shared memory's attachments (`src/lx/shm.rs`)

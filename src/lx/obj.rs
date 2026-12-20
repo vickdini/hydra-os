@@ -705,6 +705,13 @@ pub fn obj_ctl(op: u64, a: u64, b: u64, c: u64) -> i64 {
     if (crate::ipc::protocol::LX_FH_INSTALL..crate::ipc::protocol::LX_FH_INSTALL + 20).contains(&op) || op == crate::ipc::protocol::LX_FH_MNTTAB || op == crate::ipc::protocol::LX_FH_RETEXT || op == crate::ipc::protocol::LX_FH_CWDPATH {
         return super::fileh::ctl(h, op, a, b, c);
     }
+    // wave22 22-C: the path cache's fills and forgets (op 96, the file service's host only)
+    if op == crate::ipc::protocol::LX_FH_PCACHE {
+        if super::svc::host_of(crate::ipc::protocol::LXS_VFS) != h {
+            return -1;
+        }
+        return super::pcache::ctl(a, b, c);
+    }
     // wave8 GF begin: the mount calls' table operations (72..=74)
     if (crate::ipc::protocol::LX_FH_MNTGET..=crate::ipc::protocol::LX_FH_TMPFSID).contains(&op) {
         return super::fileh::ctl(h, op, a, b, c);
