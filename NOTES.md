@@ -343,3 +343,10 @@ Own files: `userland/drivers/wifi-rtw88` (`crypto.rs`, `eapol.rs`, `rand.rs`, `s
 
 Deploy: nothing new in the pool (W1's `linux-firmware-realtek`). `/etc/hydra/wifi.conf` with
 `psk=` must be `root:root 0600`.
+
+## w22-e (22-E, password field's eye button)
+
+No shared files changed. New: `tools/inputdiag/` (NUC recorder `eye-diag.sh` / `nuc-eye-diag.sh`,
+`evrec.py`, `eye-summary.py`; VM test `eye-vm-test.sh` + `eye_check.py`) and
+`docs/input-diagnostics.md`. Nothing for the pool deploy; the NUC needs only python3,
+kdialog and hydra-shot (all present).
