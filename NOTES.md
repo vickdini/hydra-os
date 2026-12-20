@@ -309,3 +309,10 @@ Three small kernel fixes found by the probe (all marked `w21-p`):
   `tests/host-t26/tests/vfs_fds.rs` (`fcntl_getfl_of_devices_shows_the_access_mode`,
   `fstatfs_of_proc_devices_says_proc`), `tests/host-w10-7b2/src/tests.rs`
   (`access_of_the_open_mode`).
+
+## w22-e (22-E, password field's eye button)
+
+No shared files changed. New: `tools/inputdiag/` (NUC recorder `eye-diag.sh` / `nuc-eye-diag.sh`,
+`evrec.py`, `eye-summary.py`; VM test `eye-vm-test.sh` + `eye_check.py`) and
+`docs/input-diagnostics.md`. Nothing for the pool deploy; the NUC needs only python3,
+kdialog and hydra-shot (all present).
