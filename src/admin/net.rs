@@ -385,7 +385,17 @@ pub fn wifi(op: u64, input: &[u8], ssid_len: usize) -> Result<alloc::vec::Vec<u8
         args[0] = ssid.len() as u64;
         args[1] = pass.len() as u64;
     }
-    let r = service::call(ENDPOINT_WIFI, crate::ipc::Message::with_args(label, args), 300).map_err(|_| Message(EIO, "the Wi-Fi driver did not answer"))?;
+    let r = service::call(ENDPOINT_WIFI, crate::ipc::Message::with_args(label, args), 300);
+    // w22-f (review 1 L6): the passphrase does not stay in the window, whatever the answer
+    // (the driver wipes it too when it reads it)
+    if op == WIFI_OP_CONNECT && !pass.is_empty() {
+        if let Some(w) = service::window(ENDPOINT_WIFI) {
+            for b in w[ssid.len()..ssid.len() + pass.len()].iter_mut() {
+                unsafe { core::ptr::write_volatile(b, 0) };
+            }
+        }
+    }
+    let r = r.map_err(|_| Message(EIO, "the Wi-Fi driver did not answer"))?;
     if r.label != MSG_WIFI_REPLY {
         return Err(Message(EIO, "the Wi-Fi driver answered something else"));
     }

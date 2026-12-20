@@ -1364,11 +1364,11 @@ fn join_plan_state_machine() {
     let mut p = Plan::default();
     // nothing wanted: wifi.conf is looked at every CONF_TICKS while idle
     assert_eq!(p.next(0, true, false), Act::Nothing);
-    assert!(p.conf_due(0, true, false));
-    assert!(!p.conf_due(1, true, false));
-    assert!(!p.conf_due(CONF_TICKS, false, false), "not while joined");
-    assert!(!p.conf_due(CONF_TICKS, true, true), "not while scanning");
-    assert!(p.conf_due(CONF_TICKS, true, false));
+    assert!(p.conf_due(0, true, false, false));
+    assert!(!p.conf_due(1, true, false, false));
+    assert!(!p.conf_due(CONF_TICKS, false, false, false), "not while joined");
+    assert!(!p.conf_due(CONF_TICKS, true, true, false), "not while scanning");
+    assert!(p.conf_due(CONF_TICKS, true, false, false));
     p.conf_found(b"home".to_vec());
     assert_eq!(p.next(CONF_TICKS, true, false), Act::Scan(b"home".to_vec()));
     assert!(p.connecting());
@@ -1395,7 +1395,7 @@ fn join_plan_state_machine() {
     // wifi disconnect: nothing more, wifi.conf not followed
     p.disconnect();
     assert_eq!(p.next(100_000, true, false), Act::Nothing);
-    assert!(!p.conf_due(100_000, true, false));
+    assert!(!p.conf_due(100_000, true, false, false));
     p.conf_found(b"home".to_vec());
     assert_eq!(p.target, None);
     // a later wifi connect turns it back on

@@ -606,31 +606,51 @@ moved to W5 (see 12.4). New files: `crypto.rs`, `eapol.rs`, `rand.rs` (Hydra's o
   supplicant, never to net-server; net-server sees the link "up" and may send only once the
   port is authorized). Message 1: no Install/Encrypted bits, replay counter must grow, the
   SNonce is kept across retransmitted message 1s (so a message 3 for any of our message 2s
-  works) and renewed for a new handshake. Message 3: MIC, same ANonce, key length 16, GTK
+  works) and renewed for a new handshake. Message 3: Install, Encrypted and Secure set, a
+  replay counter above the answered message 1's, MIC, same ANonce, key length 16, GTK
   unwrapped (RFC 3394) from the key data, the RSN element compared with the beacon's (differs →
   deauthentication with reason 17). Message 4 is sent **before** the pairwise key goes into
   the chip (so it leaves unencrypted), the keys are installed once (a retransmitted message 3
-  gets a message 4 but no reinstallation: no packet-number reset, KRACK). Group key handshake
+  gets a message 4 but no reinstallation: no packet-number reset, KRACK; it is not counted
+  or logged as a rekey). Once the pairwise key is installed EAPOL frames must come
+  protected, except a message 3 within 5 s of the installation (the access point did not
+  get message 4 and has no key yet); the message 4 answering it goes out **protected**, as
+  wpa_supplicant sends EAPOL once its PTK is installed (`wpa_ether_send`: encrypt when
+  `wpa_sm_has_ptk_installed`), so access points tested against Linux clients accept it. An
+  unprotected message 1 on an established link is dropped (no forced rekey). Group key handshake
   (rekey, protected): MIC, unwrap, group message 2, the new GTK in the CAM at its key ID (a
   repeated key is not written again). A new 4-way handshake while connected (PTK rekey) keeps
   the port open and rewrites the pairwise entry.
-- **Timeouts and failures.** 1 s per stage, 3 tries (the last message is sent again);
-  more than 6 message 1s, a stage timeout, a bad RSN element → deauthentication with reason 15
-  (17 for the RSN element) and `last error`, e.g. "4-way handshake timed out after message 2:
-  wrong passphrase? (deauthenticated, reason 15)". A deauthentication by the access point after
-  our message 2 and before the port opens is reported as "… during the 4-way handshake, after
-  our message 2: wrong passphrase?". In both cases the PMK is dropped and the driver's state
-  becomes `WIFI_STATE_NEED_KEY` (6): the shell asks again. Without a PMK for the SSID the join
-  does not start ("the network is secured (WPA2-PSK): a passphrase is needed").
+- **Timeouts and failures.** Up to 6 s for the first message 1 (slow access points), then
+  1 s per stage, 3 tries (the last message is sent again); more than 6 message 1s, a stage
+  timeout, a bad RSN element → deauthentication with reason 15 (17 for the RSN element) and
+  `last error`. **Wrong passphrase** (review 1): only evidence counts, the access point
+  sending message 1 again after our message 2 or deauthenticating us with reason 15, 16 or
+  23 during the handshake; a lost message 3 or another deauthentication reason is no
+  evidence (and anyone can forge those frames). One such handshake: "… wrong passphrase?
+  trying once more", the PMK is kept and the join is tried again 2 s later; the second in a
+  row: "… refused our handshake twice in a row; wifi connect asks for it again", the PMK is
+  dropped and the driver's state becomes `WIFI_STATE_NEED_KEY` (6): the shell asks again.
+  Failures without evidence keep the PMK ("the passphrase is kept; trying again"). A network
+  that came from `wifi.conf` and lost its PMK has the file read again (every 10 s), so a
+  corrected `psk=` is picked up without a restart. Without a PMK for the SSID the join does
+  not start ("the network is secured (WPA2-PSK): a passphrase is needed").
 - **Hardware CCMP** (`sec.rs`): pairwise key in CAM entry 4 (the first after the four
   default-key entries, reused on rekey), group keys in entries 0–3 by key ID, broadcast address,
   type AES (4) or TKIP (2); the eight words written 7 → 0 as `rtw_sec_write_cam`. TX: the driver
   writes the CCMP header (packet number from 1, key ID 0) and sets Protected, the descriptor's
   `sec_type` 3, the chip encrypts and appends the MIC (mac80211's `GENERATE_IV` way). RX: frames
   with the descriptor's `decrypted` bit keep their CCMP header and MIC, which the driver strips.
-  Packet numbers are checked per TID (+ non-QoS, + each group key ID) **after** the A-MPDU
-  reorder buffer (IEEE 802.11 order); replays, unprotected frames on a secured link and frames
-  that do not decrypt are counted and dropped. `disconnect`, link loss and failures clear the
+  Packet numbers are checked per TID and non-QoS, for the pairwise key and for each group key
+  ID (group frames of different access categories may arrive out of order), **after** the
+  A-MPDU reorder buffer (IEEE 802.11 order); replays and frames that do not decrypt are
+  counted and dropped. Unprotected data frames on a secured link are EAPOL (not in an
+  A-MSDU) or dropped **before** they reach the link-alive timer, the duplicate check or the
+  reorder windows (a forged frame cannot shift them). Fragments are dropped (no
+  reassembly). A-MSDUs whose first subframe starts with an LLC/SNAP header are dropped (the
+  A-MSDU bit is outside CCMP's MIC: FragAttacks, CVE-2020-24588, as mac80211), and a group
+  A-MSDU carries only group subframes (a group-key holder cannot send unicast frames as the
+  access point). On open networks EAPOL frames go to net-server as in W2. `disconnect`, link loss and failures clear the
   CAM entries, the keys and the packet numbers.
 - **Software CCMP** (AES-CCM in `crypto.rs`), boot word `rtwswcrypto` (driver argument
   `sw-crypto`): nothing goes into the chip's key table (except a TKIP group key, whose RC4 stays
@@ -638,13 +658,19 @@ moved to W5 (see 12.4). New files: `crypto.rs`, `eapol.rs`, `rand.rs` (Hydra's o
   chip's CCMP misbehaves on the NUC.
 - **Secrets.** `wifi connect "SSID"` in hydra-shell asks `passphrase:` without echo when the
   driver reports `NEED_KEY` (empty line gives up; 8–63 printable ASCII or 64 hex digits; 3
-  tries, after a wrong one the last error is shown first). The shell, the kernel's admin relay
-  (`ADMIN_NET`/`NET_WIFI`) and the driver wipe their copies; the driver keeps only the PMK
+  tries, after a wrong one the last error is shown first). The driver keeps only the PMK
   (`Psk`, wiped on drop), never logs it and forgets it on `wifi disconnect` or a wrong
-  passphrase. `/etc/hydra/wifi.conf` may add `psk=PASSPHRASE` (quoted or bare, or 64 hex
-  digits) next to `ssid=`; it is used only if the file belongs to root and has no group/other
-  permissions (`chmod 600`), else the driver logs once "psk= ignored: …" (the kernel's
-  `SYS_FIRMWARE("@wifi.conf")` reports that as bit 32 of its result and wipes its buffer).
+  passphrase. Copies are wiped on a best-effort basis: the shell's input line (one buffer
+  that is never reallocated, erased characters zeroed) and its request buffer; the kernel's
+  admin input and the driver window's passphrase bytes (whatever the driver answers, also on
+  a timeout); the driver's window, the PMK, the PTK, temporary KCK/TK copies, and the keys in
+  the supplicant's output list. Not covered: copies the compiler makes in registers or on
+  the stack, and the kernel's IPC message path (lengths only). `/etc/hydra/wifi.conf` may add
+  `psk=PASSPHRASE` (quoted or bare, or 64 hex digits) next to `ssid=`; it is used only if the
+  file belongs to root and has no group/other permissions (`chmod 600`) and `/etc/hydra` is
+  root's and not writable by group or others; the kernel checks and reads the same file node
+  (`SYS_FIRMWARE("@wifi.conf")` reports "private" as bit 32 of its result and wipes its
+  buffer). Otherwise the driver logs once "psk= ignored: …".
 - **`wifi status`** adds `security:` (e.g. "WPA2-PSK (CCMP), keys installed 754 s ago (group key
   1, the chip's CCMP), 2 group rekeys, 0 pairwise rekeys", or the handshake stage),
   `protection:` (EAPOL in/out, decrypt errors, replays, unprotected dropped, MIC failures),
@@ -658,7 +684,7 @@ pairwise and group key 1 installed (the chip's CCMP); the link is up`, `group ke
 
 ### 12.1 Tests
 
-`tests/host-w22-f` (23 tests): SHA-1 (FIPS 180-4) and HMAC-SHA1 (RFC 2202), PMK (IEEE
+`tests/host-w22-f` (31 tests, 8 of them for the review 1 fixes): SHA-1 (FIPS 180-4) and HMAC-SHA1 (RFC 2202), PMK (IEEE
 802.11-2020 J.4), PRF (J.3), AES-128 (FIPS 197), key wrap (RFC 3394 and a 256-bit key), CCMP
 (the IEEE 802.11 sample MPDU, damaged bits, QoS TIDs), Michael (the standard's chain), the
 PTK and a message 2 MIC (values from Python's `hmac`/`cryptography`, an independent
@@ -679,7 +705,10 @@ path is unchanged; a protected frame on an open network is still counted and dro
 ### 12.2 Not in W3
 
 PMF (802.11w) and WPA3-SAE (W4); WPA1; TKIP pairwise; Enterprise; PMKSA caching and fast
-roaming; countermeasures after TKIP Michael failures (only counted); nl80211/`wpa_supplicant`/
+roaming; **TKIP countermeasures**: Michael failures on a TKIP group key are counted
+(`protection:` line) and the frame dropped, but no Michael MIC failure report is sent and
+the 60 s shutdown after two failures (IEEE 802.11-2020 12.5.2.4) is not done; fragment
+reassembly; nl80211/`wpa_supplicant`/
 NetworkManager (12.4).
 
 ### 12.3 NUC test plan (for the lead)
@@ -698,6 +727,11 @@ NetworkManager (12.4).
    `wifi status` shows `group rekeys` ≥ 1 and the link still carries traffic.
 8. Collect `[wifi]` log lines; check no passphrase/PMK appears. If data does not flow after
    "handshake done", boot with `rtwswcrypto` (software CCMP) and compare.
+9. Things only the hardware shows (the host tests model them): that the chip sets the RX
+   descriptor's `decrypted` bit and drops frames with a bad CCMP MIC/ICV itself (`wifi
+   status` `protection:` decrypt errors stay 0 on a clean link); a real TKIP group key if the
+   router has a WPA/WPA2 mixed mode (Michael failures stay 0); a pairwise rekey (some routers:
+   `wpa_ptk_rekey`) keeps traffic flowing (CAM entry 4 rewritten, default key search).
 
 ### 12.4 Toward NetworkManager (W5), short design
 

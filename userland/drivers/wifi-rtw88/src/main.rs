@@ -931,7 +931,13 @@ impl St {
             a.link.tick(&mut a.chip, now * 10);
         }
         let seen = (a.link.authorized(), a.link.generation); // w22-f: the open port
+        // w22-f (review 1 M3): a handshake failed but the PMK was kept: again in 2 s
+        if a.link.rejoin_soon {
+            a.link.rejoin_soon = false;
+            self.plan.rejoin_in(now, 200);
+        }
         let idle = !a.link.connected() && !a.link.joining();
+        let need_key = a.link.need_key; // w22-f
         if !a.link.last_error.is_empty() {
             self.last_error = a.link.last_error.clone();
         }
@@ -942,7 +948,7 @@ impl St {
         }
         let scanning = self.scan.is_some();
         // wifi.conf names a network to be on
-        if self.plan.conf_due(now, idle, scanning) {
+        if self.plan.conf_due(now, idle, scanning, need_key) {
             let mut buf = alloc::vec![0u8; WIFI_CONF_MAX];
             if let Ok(r) = sys::firmware(WIFI_CONF_NAME, &mut buf) {
                 // w22-f: bit 32: the file is root's and nobody else may read it

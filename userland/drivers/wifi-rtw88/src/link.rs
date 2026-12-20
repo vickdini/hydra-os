@@ -81,7 +81,7 @@ impl core::ops::Drop for Psk {
 
 /// A received frame on its way to net-server (or the supplicant): the Ethernet frame and,
 /// if it came protected, its packet number's counter (0..=8: pairwise per TID, 8 without
-/// QoS; 9..=12: group key ID 0..=3) and number, and whether it is the MPDU's first frame (an
+/// QoS; then 9 per group key ID 0..=3, one per TID and non-QoS: [`group_slot`]) and number, and whether it is the MPDU's first frame (an
 /// A-MSDU's frames share one).
 pub struct RxItem {
     pub eth: Vec<u8>,
@@ -119,6 +119,18 @@ impl core::ops::Drop for Keys {
 
 /// The message `wifi status` gives when a secured network needs a passphrase.
 pub const NEED_KEY: &str = "the network is secured (WPA2-PSK): a passphrase is needed (wifi connect asks for it)";
+
+/// The replay counters: 9 pairwise (TIDs 0..=7 and non-QoS), 9 for each group key ID.
+pub const RX_PN_SLOTS: usize = 9 + 4 * 9;
+
+/// The replay counter of group key `kid`'s frames on TID `tid` (8: non-QoS). Group frames
+/// of different access categories may arrive out of packet-number order (review 1 M4).
+pub fn group_slot(kid: u8, tid: u8) -> usize {
+    9 + (kid as usize & 3) * 9 + (tid as usize).min(8)
+}
+
+/// Handshakes in a row with signs of a wrong passphrase after which the PMK is given up.
+pub const WRONG_TRIES: u8 = 2;
 // w22-f end
 
 pub struct Link {
@@ -158,7 +170,7 @@ pub struct Link {
     /// The next CCMP packet number we send (from 1 with each pairwise key).
     tx_pn: u64,
     /// The highest packet number received per counter (see [`RxItem::pn`]).
-    rx_pn: [Option<u64>; 13],
+    rx_pn: [Option<u64>; RX_PN_SLOTS],
     /// The MPDU whose frames are being delivered passed its replay check.
     mpdu_ok: bool,
     /// Knob `sw-crypto`: CCMP in software (no keys in the chip).
@@ -167,6 +179,14 @@ pub struct Link {
     pub need_key: bool,
     /// When the port opened (the first handshake finished), 0 if not.
     pub authorized_at: u64,
+    /// Review 1 M3: handshakes in a row that showed signs of a wrong passphrase (the PMK is
+    /// given up after [`WRONG_TRIES`]).
+    pub wrong_tries: u8,
+    /// A failed handshake is to be tried again soon (the main loop's rejoin timer).
+    pub rejoin_soon: bool,
+    /// When the pairwise key was last installed (review 1 L2: a message 3 may still come
+    /// unprotected for a short while after it).
+    pairwise_at: u64,
     /// Random bytes (the SNonce): RDRAND through SHA-256 (`rand.rs`); tests may replace it.
     pub rng: fn(&mut [u8]),
     // w22-f end
@@ -322,11 +342,14 @@ impl Link {
             sup: None,
             keys: Keys::default(),
             tx_pn: 1,
-            rx_pn: [None; 13],
+            rx_pn: [None; RX_PN_SLOTS],
             mpdu_ok: false,
             sw_crypto: false,
             need_key: false,
             authorized_at: 0,
+            wrong_tries: 0,
+            rejoin_soon: false,
+            pairwise_at: 0,
             rng: crate::rand::fill,
         }
     }
@@ -335,6 +358,7 @@ impl Link {
     pub fn set_psk(&mut self, ssid: &[u8], pmk: &[u8; 32]) {
         self.psk = Some(Psk { ssid: ssid.to_vec(), pmk: *pmk });
         self.need_key = false;
+        self.wrong_tries = 0;
     }
 
     /// w22-f: the handshake failed after our message 2 (the access point did not take our
@@ -343,6 +367,27 @@ impl Link {
     fn wrong_passphrase(&mut self) {
         self.psk = None;
         self.need_key = true;
+    }
+
+    /// w22-f (review 1 M3): a handshake that ended after our message 2, before the port
+    /// opened. `evidence`: the access point sent message 1 again after our message 2, or
+    /// deauthenticated us with a reason that says the handshake failed (15, 16, 23); a
+    /// lost message 3 or a deauthentication for another reason is no evidence (and both can
+    /// be forged). The PMK is given up only after [`WRONG_TRIES`] such handshakes in a row;
+    /// otherwise it is kept and the join is tried again soon. The text for `last error`.
+    fn handshake_failed(&mut self, evidence: bool) -> &'static str {
+        self.rejoin_soon = true;
+        if !evidence {
+            return " (the passphrase is kept; trying again)";
+        }
+        self.wrong_tries = self.wrong_tries.saturating_add(1);
+        if self.wrong_tries >= WRONG_TRIES {
+            self.wrong_passphrase();
+            self.rejoin_soon = false;
+            " (wrong passphrase? the access point refused our handshake twice in a row; wifi connect asks for it again)"
+        } else {
+            " (wrong passphrase? trying once more)"
+        }
     }
 
     /// w22-f: forgets the PMK (`wifi disconnect`).
@@ -442,7 +487,8 @@ impl Link {
         }
         self.sup = None;
         self.keys.clear();
-        self.rx_pn = [None; 13];
+        self.rx_pn = [None; RX_PN_SLOTS];
+        self.pairwise_at = 0;
         self.tx_pn = 1;
         self.authorized_at = 0;
         if let Err(e) = chip.left() {
@@ -464,13 +510,14 @@ impl Link {
                     let was = self.connected_at != 0;
                     // w22-f: down during the 4-way handshake after our message 2: the access
                     // point did not take our MIC (the passphrase)
-                    let wrong = self.sup.as_ref().is_some_and(|s| !s.authorized && s.sent_msg2);
+                    let mid = self.sup.as_ref().filter(|s| !s.authorized && s.sent_msg2).map(|s| s.suspect);
                     self.down(chip);
                     self.connected_at = 0;
                     let mut t = if code != 0 { format!("{} (802.11 code {})", why, code) } else { String::from(why) };
-                    if wrong {
-                        t.push_str(" during the 4-way handshake, after our message 2: wrong passphrase?");
-                        self.wrong_passphrase();
+                    if let Some(suspect) = mid {
+                        t.push_str(" during the 4-way handshake, after our message 2");
+                        let tail = self.handshake_failed(suspect || matches!(code, 15 | 16 | 23));
+                        t.push_str(tail);
                     }
                     self.log.push(format!("{}: {}", if was { "link down" } else { "not connected" }, t));
                     self.last_error = t;
@@ -545,14 +592,25 @@ impl Link {
                 None => {}
             }
             let f = it.eth;
+            let secured = matches!(self.sec, Some(Sec::Psk { .. }));
             let eapol_frame = f.len() >= 14 && u16::from_be_bytes([f[12], f[13]]) == eapol::ETHERTYPE_EAPOL;
-            if eapol_frame {
+            // (review 1 L8: on open networks EAPOL goes to net-server as in W2)
+            if eapol_frame && secured {
+                // review 1 L2: once a pairwise key is installed EAPOL must be protected; only
+                // a message 3 may still come in the clear for a short while (the access point
+                // did not get our message 4 and has not installed the key yet)
+                if it.pn.is_none() && self.keys.tk.is_some() {
+                    let msg3 = eapol::parse_key(&f[14..]).is_some_and(|k| k.info & eapol::KI_INSTALL != 0);
+                    if !msg3 || now.saturating_sub(self.pairwise_at) > eapol::MSG3_CLEAR_MS {
+                        self.n.unprotected += 1;
+                        continue;
+                    }
+                }
                 self.on_eapol(chip, &f, now);
                 continue;
             }
             // WPA2: nothing but EAPOL before the port opens, nothing unprotected once a
             // pairwise key is installed
-            let secured = matches!(self.sec, Some(Sec::Psk { .. }));
             if secured && (!self.authorized() || it.pn.is_none()) {
                 self.n.unprotected += 1;
                 continue;
@@ -582,12 +640,22 @@ impl Link {
     }
 
     /// w22-f: what the supplicant asked for.
-    fn sup_out<B: Bus>(&mut self, chip: &mut Chip<B>, out: Vec<eapol::Out>, now: u64) {
-        for o in out {
+    fn sup_out<B: Bus>(&mut self, chip: &mut Chip<B>, mut out: Vec<eapol::Out>, now: u64) {
+        // (the keys are wiped where they lie in `out`, review 1 L6)
+        for o in out.iter_mut() {
             match o {
-                eapol::Out::Send(f) => self.send_eapol(chip, &f),
-                eapol::Out::Pairwise(mut tk) => {
-                    let Some(bssid) = self.sta.bssid() else { continue };
+                eapol::Out::Send(f) => {
+                    let f = core::mem::take(f);
+                    self.send_eapol(chip, &f)
+                }
+                eapol::Out::Pairwise(key) => {
+                    let mut tk = *key;
+                    wipe(key);
+                    let Some(bssid) = self.sta.bssid() else {
+                        wipe(&mut tk);
+                        continue;
+                    };
+                    self.pairwise_at = now;
                     self.tx_pn = 1;
                     for s in 0..9 {
                         self.rx_pn[s] = None;
@@ -600,10 +668,15 @@ impl Link {
                     self.keys.tk = Some(tk);
                     wipe(&mut tk);
                 }
-                eapol::Out::Group { id, mut key, rsc } => {
+                eapol::Out::Group { id, key, rsc } => {
+                    let mut key = core::mem::take(key);
+                    let (id, rsc) = (*id, *rsc);
                     let tkip = key.len() == 32;
                     let id = id & 3;
-                    self.rx_pn[9 + id as usize] = Some(rsc);
+                    // (one counter per key ID and TID, review 1 M4)
+                    for t in 0..9 {
+                        self.rx_pn[group_slot(id, t)] = Some(rsc);
+                    }
                     if !self.sw_crypto || tkip {
                         let mut k16 = [0u8; 16];
                         k16.copy_from_slice(&key[..16]);
@@ -620,26 +693,29 @@ impl Link {
                 }
                 eapol::Out::Done => {
                     self.authorized_at = now.max(1);
+                    self.wrong_tries = 0;
                     let g = self.sup.as_ref().map_or(0, |s| s.gtk_id);
                     self.log.push(format!("WPA2 4-way handshake done: pairwise and group key {} installed ({}); the link is up", g, if self.sw_crypto { "software CCMP" } else { "the chip's CCMP" }));
                 }
                 eapol::Out::Rekeyed { group } => {
                     let g = self.sup.as_ref().map_or(0, |s| s.gtk_id);
-                    if group {
+                    if *group {
                         self.log.push(format!("group key handshake done (key {})", g));
                     } else {
                         self.log.push(String::from("pairwise key renewed (4-way handshake)"));
                     }
                 }
                 eapol::Out::Fail(why, reason) => {
-                    if self.sup.as_ref().is_some_and(|s| !s.authorized && s.sent_msg2) {
-                        self.wrong_passphrase();
-                    }
+                    let (why, reason) = (*why, *reason);
+                    let mid = self.sup.as_ref().filter(|s| !s.authorized && s.sent_msg2).map(|s| s.suspect);
                     let ev = self.sta.leave_with(reason);
                     self.handle(chip, ev, now);
                     self.down(chip);
                     self.connected_at = 0;
-                    let t = format!("{} (deauthenticated, reason {})", why, reason);
+                    let mut t = format!("{} (deauthenticated, reason {})", why, reason);
+                    if let Some(suspect) = mid {
+                        t.push_str(self.handshake_failed(suspect));
+                    }
                     self.log.push(format!("not connected: {}", t));
                     self.last_error = t;
                     return;
@@ -710,7 +786,7 @@ impl Link {
         let iv = f.get(hl..hl + 8)?;
         let kid = iv[3] >> 6;
         let tid = if f[0] & 0x80 != 0 { f[hl - 2 - if f[1] & 0x80 != 0 { 4 } else { 0 }] & 7 } else { 8 };
-        let slot = if group { 9 + kid } else { tid };
+        let slot = if group { group_slot(kid, tid) as u8 } else { tid };
         let group_cipher = match self.sec {
             Some(Sec::Psk { group }) => group,
             _ => return None,
@@ -787,9 +863,15 @@ impl Link {
                 let me = self.sta.me;
                 // w22-f: a protected frame from our access point is decrypted (or its
                 // security header taken off) first
+                let secured = matches!(self.sec, Some(Sec::Psk { .. }));
+                // review 1 L5: no reassembly: fragments are dropped on secured links
+                if secured && f.len() >= 24 && (f[1] & 0x04 != 0 || f[22] & 0x0f != 0) {
+                    self.n.rx_dropped += 1;
+                    return;
+                }
                 let mut pn = None;
                 let plain;
-                let f = if matches!(self.sec, Some(Sec::Psk { .. })) && f.len() >= 24 && f[1] & 0x40 != 0 && f[10..16] == bssid[..] && (f[4..10] == me[..] || f[4] & 1 != 0) && (f[0] >> 4) & 4 == 0 {
+                let f = if secured && f.len() >= 24 && f[1] & 0x40 != 0 && f[10..16] == bssid[..] && (f[4..10] == me[..] || f[4] & 1 != 0) && (f[0] >> 4) & 4 == 0 {
                     match self.unprotect(f, decrypted) {
                         Some((p, slot, n)) => {
                             pn = Some((slot, n));
@@ -804,6 +886,22 @@ impl Link {
                 } else {
                     f
                 };
+                // review 1 M1: on a secured link an unprotected data frame is EAPOL or
+                // nothing, and it does not touch the link-alive timer, the duplicate
+                // check or the reorder windows (anyone can send it)
+                if secured && pn.is_none() {
+                    if let Ok(rx) = data::parse(f, &me, &bssid) {
+                        let eapol_llc = !rx.amsdu && rx.body.len() >= 8 && rx.body[..6] == data::SNAP && rx.body[6..8] == eapol::ETHERTYPE_EAPOL.to_be_bytes();
+                        match data::to_ethernet(&rx, &me) {
+                            Ok(frames) if eapol_llc => {
+                                let items = frames.into_iter().map(|eth| RxItem { eth, pn: None, first: true }).collect();
+                                self.deliver(chip, items, now);
+                            }
+                            _ => self.n.unprotected += 1,
+                        }
+                        return;
+                    }
+                }
                 match data::parse(f, &me, &bssid) {
                     Ok(rx) => {
                         self.sta.heard(now);

@@ -36,6 +36,12 @@ pub const TRIES: u8 = 3;
 /// Message 1 retransmissions after which the handshake is given up (the access point keeps
 /// refusing our message 2: the passphrase does not match).
 pub const MAX_MSG1: u32 = 6;
+/// How long to wait for the first message 1 after the association (review 1 L9: some
+/// access points take a few seconds to start the handshake).
+pub const MSG1_WAIT_MS: u64 = 6000;
+/// How long after a pairwise key is installed a message 3 may still come unprotected
+/// (the access point did not get our message 4 and sends message 3 again, review 1 L2).
+pub const MSG3_CLEAR_MS: u64 = 5000;
 
 /// Key information bits.
 pub const KI_VERSION: u16 = 7;
@@ -350,6 +356,12 @@ pub struct Supplicant {
     last_sent: Option<Vec<u8>>,
     pub msg1s: u32,
     pub sent_msg2: bool,
+    /// The replay counter of the message 1 whose ANonce we answered (review 1 L4: message
+    /// 3 must have a higher one).
+    msg1_replay: u64,
+    /// Review 1 M3: evidence that the access point refused our message 2 (it sent message
+    /// 1 again after it, before any message 3): a wrong passphrase, or a lost frame.
+    pub suspect: bool,
     /// What is installed (the KRACK checks): the TK, the group key and its ID.
     installed_tk: Option<[u8; 16]>,
     installed_gtk: Option<(u8, Vec<u8>)>,
@@ -384,11 +396,14 @@ impl Supplicant {
             tptk: None,
             ptk: None,
             replay: None,
-            deadline: now + STAGE_MS,
-            tries: 0,
+            deadline: now + MSG1_WAIT_MS,
+            // (one long wait for the first message 1, review 1 L9)
+            tries: TRIES - 1,
             last_sent: None,
             msg1s: 0,
             sent_msg2: false,
+            msg1_replay: 0,
+            suspect: false,
             installed_tk: None,
             installed_gtk: None,
             authorized: false,
@@ -439,8 +454,10 @@ impl Supplicant {
         }
         self.tries += 1;
         if self.tries >= TRIES {
-            let why = if self.sent_msg2 && !self.authorized {
-                "4-way handshake timed out after message 2: wrong passphrase?"
+            let why = if self.sent_msg2 && !self.authorized && self.suspect {
+                "4-way handshake timed out after message 2 (the access point sent message 1 again): wrong passphrase?"
+            } else if self.sent_msg2 && !self.authorized {
+                "4-way handshake timed out after message 2 (no message 3)"
             } else if self.authorized {
                 "pairwise rekey handshake timed out"
             } else {
@@ -490,6 +507,9 @@ impl Supplicant {
             return;
         }
         self.msg1s += 1;
+        if self.phase == Phase::Msg3 && !self.authorized {
+            self.suspect = true;
+        }
         if self.msg1s > MAX_MSG1 && !self.authorized {
             self.deadline = u64::MAX;
             out.push(Out::Fail("the access point keeps repeating message 1 of the 4-way handshake: wrong passphrase?", REASON_4WAY_TIMEOUT));
@@ -504,10 +524,12 @@ impl Supplicant {
             self.new_snonce = false;
         }
         self.anonce = Some(k.nonce);
+        self.msg1_replay = k.replay;
         self.tptk = Some(derive_ptk(&self.pmk, &self.aa, &self.spa, &k.nonce, &self.snonce));
-        let kck = self.tptk.as_ref().map(|p| p.kck).unwrap();
+        let mut kck = self.tptk.as_ref().map(|p| p.kck).unwrap();
         let ie = self.own_ie;
         let f = build_key(k.eapol_version, VERSION_AES | KI_PAIRWISE | KI_MIC, 0, k.replay, &self.snonce, 0, &ie, Some(&kck));
+        wipe(&mut kck);
         self.send(f, out);
         self.sent_msg2 = true;
         self.phase = Phase::Msg3;
@@ -519,7 +541,9 @@ impl Supplicant {
         if self.phase == Phase::Msg1 {
             return;
         }
-        if k.info & (KI_INSTALL | KI_ENCRYPTED) != (KI_INSTALL | KI_ENCRYPTED) {
+        // (review 1 L4: Install, Encrypted and Secure, and a replay counter above the one
+        // of the message 1 we answered)
+        if k.info & (KI_INSTALL | KI_ENCRYPTED | KI_SECURE) != (KI_INSTALL | KI_ENCRYPTED | KI_SECURE) || k.replay <= self.msg1_replay {
             return;
         }
         // (after the handshake: a retransmitted message 3, checked with the installed PTK)
@@ -534,37 +558,50 @@ impl Supplicant {
             return;
         }
         let Some(mut plain) = crypto::key_unwrap(&ptk.kek, k.data) else { return };
-        let (kck, tk) = (ptk.kck, ptk.tk);
+        let (mut kck, mut tk) = (ptk.kck, ptk.tk);
         self.replay = Some(k.replay);
         let (rsn, gtk) = parse_kdes(&plain);
         let rsn_ok = rsn.is_some_and(|r| same_rsn(r, &self.ap));
         let gtk = gtk.map(|g| (g.id, g.key.clone()));
         wipe(&mut plain);
         if !rsn_ok {
+            wipe(&mut kck);
+            wipe(&mut tk);
             self.deadline = u64::MAX;
             out.push(Out::Fail("the access point's RSN element in message 3 differs from its beacon's (an attack, or the router changed its settings)", REASON_IE_DIFFERENT));
             return;
         }
         let Some((gid, gkey)) = gtk else {
+            wipe(&mut kck);
+            wipe(&mut tk);
             self.deadline = u64::MAX;
             out.push(Out::Fail("message 3 of the 4-way handshake has no group key", REASON_UNSPECIFIED));
             return;
         };
         if (self.group == ieee80211::CIPHER_CCMP && gkey.len() != 16) || (self.group == ieee80211::CIPHER_TKIP && gkey.len() != 32) || gid == 0 {
+            wipe(&mut kck);
+            wipe(&mut tk);
             self.deadline = u64::MAX;
             out.push(Out::Fail("message 3 of the 4-way handshake has a group key of the wrong length or key ID", REASON_UNSPECIFIED));
             return;
         }
         let f = build_key(k.eapol_version, VERSION_AES | KI_PAIRWISE | KI_MIC | KI_SECURE, 0, k.replay, &[0; 32], 0, &[], Some(&kck));
+        wipe(&mut kck);
         self.send(f, out);
-        // the keys, unless this very key is installed already (a retransmitted message 3)
-        if self.installed_tk.as_ref() != Some(&tk) {
+        // the keys, unless this very key is installed already (a retransmitted message 3:
+        // message 4 again, nothing else, review 1 L3)
+        let new_ptk = self.installed_tk.as_ref() != Some(&tk);
+        if new_ptk {
             out.push(Out::Pairwise(tk));
+            if let Some(old) = self.installed_tk.as_mut() {
+                wipe(old);
+            }
             self.installed_tk = Some(tk);
             if self.authorized {
                 self.ptk_rekeys += 1;
             }
         }
+        wipe(&mut tk);
         self.install_gtk(gid, gkey, k.rsc, out);
         if self.tptk.is_some() {
             self.ptk = self.tptk.take();
@@ -574,8 +611,9 @@ impl Supplicant {
         self.last_sent = None;
         if !self.authorized {
             self.authorized = true;
+            self.suspect = false;
             out.push(Out::Done);
-        } else {
+        } else if new_ptk {
             out.push(Out::Rekeyed { group: false });
         }
     }
@@ -602,16 +640,17 @@ impl Supplicant {
             return;
         }
         let Some(mut plain) = crypto::key_unwrap(&ptk.kek, k.data) else { return };
-        let kck = ptk.kck;
+        let mut kck = ptk.kck;
         let (_, gtk) = parse_kdes(&plain);
         let gtk = gtk.map(|g| (g.id, g.key.clone()));
         wipe(&mut plain);
-        let Some((gid, gkey)) = gtk else { return };
-        if (self.group == ieee80211::CIPHER_CCMP && gkey.len() != 16) || (self.group == ieee80211::CIPHER_TKIP && gkey.len() != 32) || gid == 0 {
+        let Some((gid, gkey)) = gtk.filter(|(gid, gkey)| !((self.group == ieee80211::CIPHER_CCMP && gkey.len() != 16) || (self.group == ieee80211::CIPHER_TKIP && gkey.len() != 32) || *gid == 0)) else {
+            wipe(&mut kck);
             return;
-        }
+        };
         self.replay = Some(k.replay);
         let f = build_key(k.eapol_version, VERSION_AES | KI_MIC | KI_SECURE, 0, k.replay, &[0; 32], 0, &[], Some(&kck));
+        wipe(&mut kck);
         out.push(Out::Send(f));
         self.install_gtk(gid, gkey, k.rsc, out);
         if out.iter().any(|o| matches!(o, Out::Group { .. })) {

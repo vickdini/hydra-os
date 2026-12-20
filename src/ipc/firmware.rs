@@ -87,6 +87,8 @@ pub fn sys_firmware(name: u64, buf: u64, cap: u64) -> i64 {
 // w21-w begin
 /// The Wi-Fi settings file below the Ubuntu root.
 const WIFI_CONF: &str = "/ubuntu/etc/hydra/wifi.conf";
+/// w22-f: its directory (root's, not writable by others, for `psk=`).
+const WIFI_CONF_DIR: &str = "/ubuntu/etc/hydra";
 
 /// Whether the settings file was there at the last read (it is logged when it appears).
 static WIFI_CONF_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -106,15 +108,27 @@ fn wifi_conf(buf: u64, cap: u64) -> i64 {
         return ENOMEM;
     }
     data.resize(max, 0);
-    let Ok(got) = crate::fs::ZfsClient::read_file_by_path(WIFI_CONF, &mut data) else {
+    // w22-f (review 1 L7): the file's node is looked up once, its owner and mode checked,
+    // then that same node is read; its directory /etc/hydra must be root's and writable by
+    // nobody else (else another user could swap the file)
+    use crate::fs::zfs::types::DnodeType;
+    use crate::fs::ZfsClient;
+    let Ok((ino, kind)) = ZfsClient::lookup(WIFI_CONF) else {
         WIFI_CONF_SEEN.store(false, Ordering::Relaxed);
         return ENOENT;
     };
-    // w22-f: root's, mode 0600 or stricter
-    let private = crate::fs::ZfsClient::lookup(WIFI_CONF)
+    if kind != DnodeType::PlainFile {
+        return ENOENT;
+    }
+    let dir_ok = ZfsClient::lookup(WIFI_CONF_DIR)
         .ok()
-        .and_then(|(ino, _)| crate::fs::ZfsClient::getattr(ino).ok())
-        .is_some_and(|a| a.uid == 0 && a.mode & 0o077 == 0);
+        .and_then(|(d, _)| ZfsClient::getattr(d).ok())
+        .is_some_and(|a| a.uid == 0 && a.mode & 0o022 == 0);
+    let private = dir_ok && ZfsClient::getattr(ino).is_ok_and(|a| a.uid == 0 && a.mode & 0o077 == 0);
+    let Ok(got) = ZfsClient::read_file(ino, &mut data, None) else {
+        WIFI_CONF_SEEN.store(false, Ordering::Relaxed);
+        return ENOENT;
+    };
     let got = got.min(max);
     if !WIFI_CONF_SEEN.swap(true, Ordering::Relaxed) {
         crate::kprintln!("[firmware] /etc/hydra/wifi.conf ({} bytes) for the Wi-Fi driver", got);

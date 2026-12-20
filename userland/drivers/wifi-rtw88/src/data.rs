@@ -144,13 +144,22 @@ pub fn to_ethernet(rx: &Rx, me: &[u8; 6]) -> Result<Vec<Vec<u8>>, Drop> {
         return Ok(out);
     }
     let mut b = rx.body;
+    // w22-f (review 1 M2, FragAttacks CVE-2020-24588): the A-MSDU bit is not covered by
+    // CCMP's MIC; a frame whose first subframe "destination" is an LLC/SNAP header is a
+    // normal MSDU with the bit flipped: dropped, as mac80211 does
+    if b.len() >= 6 && b[..6] == SNAP {
+        return Err(Drop::Malformed);
+    }
+    let group_outer = rx.da[0] & 1 != 0;
     while b.len() >= 14 {
         let da: [u8; 6] = b[0..6].try_into().unwrap();
         let sa: [u8; 6] = b[6..12].try_into().unwrap();
         let len = u16::from_be_bytes([b[12], b[13]]) as usize;
         let Some(msdu) = b.get(14..14 + len) else { break };
         // a subframe for another station (a group frame is for everyone) or our own echo
-        if (da == *me || da[0] & 1 != 0) && sa != *me {
+        // (w22-f, review 1 M2: a group frame carries group subframes only, so a holder of
+        // the group key cannot send unicast frames as the access point, "Hole 196")
+        if (da == *me && !group_outer || da[0] & 1 != 0) && sa != *me {
             let _ = ethernet(&da, &sa, msdu, &mut out);
         }
         let next = (14 + len + 3) & !3;

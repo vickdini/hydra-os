@@ -306,13 +306,15 @@ struct Ap {
     protect: bool,
     /// The station's SNonce from the last good message 2.
     snonce: Option<[u8; 32]>,
+    /// The TID of the data frames it sends.
+    tid: u8,
 }
 
 impl Ap {
     fn new(passphrase: &[u8], group: u8) -> Ap {
         let rsn = rsn_body(group, &[ieee80211::CIPHER_CCMP], &[ieee80211::AKM_PSK], 0);
         let gtk: Vec<u8> = (0..if group == ieee80211::CIPHER_TKIP { 32 } else { 16 }).map(|i| 0xa0 + i as u8).collect();
-        Ap { pmk: crypto::psk_pmk(passphrase, SSID), group, rsn, anonce: [0x11; 32], replay: 0, ptk: None, gtk, gtk_id: 1, pn: 0, gpn: 100, seq: 0, protect: false, snonce: None }
+        Ap { pmk: crypto::psk_pmk(passphrase, SSID), group, rsn, anonce: [0x11; 32], replay: 0, ptk: None, gtk, gtk_id: 1, pn: 0, gpn: 100, seq: 0, protect: false, snonce: None, tid: 0 }
     }
 
     /// A data frame (FromDS) for us from `sa`, with `body` after the SNAP header, in the
@@ -326,7 +328,7 @@ impl Ap {
         f.extend_from_slice(&sa);
         f.extend_from_slice(&(self.seq << 4).to_le_bytes());
         self.seq = (self.seq + 1) & 0xfff;
-        f.extend_from_slice(&[0, 0]);
+        f.extend_from_slice(&[self.tid, 0]);
         f.extend_from_slice(&data::SNAP);
         f.extend_from_slice(&ethertype.to_be_bytes());
         f.extend_from_slice(payload);
@@ -391,13 +393,19 @@ impl Ap {
     }
 
     fn msg3_with(&mut self, rsn: &[u8]) -> Vec<u8> {
+        let info = eapol::VERSION_AES | eapol::KI_PAIRWISE | eapol::KI_INSTALL | eapol::KI_ACK | eapol::KI_MIC | eapol::KI_SECURE | eapol::KI_ENCRYPTED;
         self.replay += 1;
+        let r = self.replay;
+        self.msg3_custom(rsn, info, r)
+    }
+
+    /// Message 3 with these key information bits and replay counter (a good MIC).
+    fn msg3_custom(&mut self, rsn: &[u8], info: u16, replay: u64) -> Vec<u8> {
         let mut d = ie(48, rsn);
         d.extend(self.gtk_kde());
         let data = self.wrap(d);
         let kck = self.ptk.as_ref().unwrap().kck;
-        let info = eapol::VERSION_AES | eapol::KI_PAIRWISE | eapol::KI_INSTALL | eapol::KI_ACK | eapol::KI_MIC | eapol::KI_SECURE | eapol::KI_ENCRYPTED;
-        eapol::build_key(2, info, 16, self.replay, &self.anonce, self.gpn, &data, Some(&kck))
+        eapol::build_key(2, info, 16, replay, &self.anonce, self.gpn, &data, Some(&kck))
     }
 
     fn msg3(&mut self) -> Vec<u8> {
@@ -474,6 +482,31 @@ fn associated(ap: &Ap, sta_pass: &[u8], sw: bool) -> (chip::Chip<Model>, link::L
     assert!(l.connected(), "{:?}", l.log);
     assert!(!l.authorized(), "the port opens only after the handshake");
     (c, l)
+}
+
+/// Joins the access point again with the same link (after a failed handshake).
+fn associate_again(c: &mut chip::Chip<Model>, l: &mut link::Link, ap: &Ap, now: u64) {
+    l.connect(c, &entry(Some(&ap.rsn)), now).expect("connect again");
+    l.on_frame(c, &auth_resp(), Some(-40), now + 10);
+    l.on_frame(c, &assoc_resp(), Some(-40), now + 20);
+    assert!(l.connected(), "{:?}", l.log);
+}
+
+/// One handshake attempt with a passphrase the access point does not take: message 1, our
+/// message 2 (refused), message 1 again `repeats` times, then a deauthentication `reason`.
+fn refused_attempt(c: &mut chip::Chip<Model>, l: &mut link::Link, ap: &mut Ap, repeats: u64, reason: u16, now: u64) {
+    for i in 0..=repeats {
+        let at = c.hw.bus.trace.len();
+        let m1 = ap.msg1();
+        let (f, d) = ap.eapol_to_sta(&m1, false);
+        l.on_frame_rx(c, &f, None, d, now + 900 * i);
+        let out = sta_eapol(c, ap, at);
+        assert_eq!(out.len(), 1);
+        assert!(!ap.on_msg2(&out[0].0), "wrong MIC");
+        assert!(l.connected());
+    }
+    l.on_frame(c, &mgmt(0xc0, &reason.to_le_bytes()), None, now + 900 * repeats + 100);
+    assert!(!l.connected());
 }
 
 /// Runs the 4-way handshake: true if it finished on both sides.
@@ -875,24 +908,39 @@ fn wpa2_wrong_passphrase() {
     let mut ap = Ap::new(PASS, ieee80211::CIPHER_CCMP);
     let (mut c, mut l) = associated(&ap, b"not the passphrase", false);
     // the AP does not accept message 2 and repeats message 1 (hostapd: 4 tries), then
-    // deauthenticates
-    for i in 0..4u64 {
-        let at = c.hw.bus.trace.len();
-        let m1 = ap.msg1();
-        let (f, d) = ap.eapol_to_sta(&m1, false);
-        l.on_frame_rx(&mut c, &f, None, d, 1100 + 900 * i);
-        let out = sta_eapol(&c, &ap, at);
-        assert_eq!(out.len(), 1);
-        assert!(!ap.on_msg2(&out[0].0), "wrong MIC");
-        assert!(l.connected());
-    }
-    l.on_frame(&mut c, &mgmt(0xc0, &2u16.to_le_bytes()), None, 4200);
-    assert!(!l.connected());
-    assert!(l.last_error.contains("wrong passphrase?"), "{}", l.last_error);
-    assert!(l.psk.is_none(), "the refused PMK is forgotten");
-    assert!(l.need_key, "wifi connect asks again");
+    // deauthenticates (reason 2: no evidence by itself, the repeated message 1 is)
+    refused_attempt(&mut c, &mut l, &mut ap, 3, 2, 1100);
+    assert!(l.last_error.contains("wrong passphrase? trying once more"), "{}", l.last_error);
+    assert!(l.psk.is_some(), "one refused handshake is not enough to give the PMK up (review 1 M3)");
+    assert!(!l.need_key);
+    assert!(l.rejoin_soon, "tried again soon");
     assert!(!c.tx_on);
     assert_eq!(c.cam_used, 0);
+    // the second refused handshake in a row: the PMK is forgotten, wifi connect asks again
+    associate_again(&mut c, &mut l, &ap, 10_000);
+    refused_attempt(&mut c, &mut l, &mut ap, 3, 2, 10_100);
+    assert!(l.last_error.contains("refused our handshake twice in a row"), "{}", l.last_error);
+    assert!(l.psk.is_none(), "the refused PMK is forgotten");
+    assert!(l.need_key, "wifi connect asks again");
+    assert_eq!(c.cam_used, 0);
+    // a deauthentication with reason 15 right after our message 2 is evidence too
+    let mut ap = Ap::new(PASS, ieee80211::CIPHER_CCMP);
+    let (mut c, mut l) = associated(&ap, b"not the passphrase", false);
+    refused_attempt(&mut c, &mut l, &mut ap, 0, 15, 1100);
+    assert_eq!(l.wrong_tries, 1);
+    // ... but not one for another reason (spoofable, or the AP restarting): the PMK stays
+    // and the count does not grow
+    associate_again(&mut c, &mut l, &ap, 10_000);
+    refused_attempt(&mut c, &mut l, &mut ap, 0, 3, 10_100);
+    assert_eq!(l.wrong_tries, 1);
+    assert!(l.psk.is_some());
+    assert!(l.last_error.contains("passphrase is kept"), "{}", l.last_error);
+    // the right passphrase: the count goes back to 0
+    l.set_psk(SSID, &crypto::psk_pmk(PASS, SSID));
+    associate_again(&mut c, &mut l, &ap, 20_000);
+    assert!(handshake(&mut c, &mut l, &mut ap, false, 20_100));
+    assert!(l.authorized());
+    assert_eq!(l.wrong_tries, 0);
 }
 
 #[test]
@@ -901,9 +949,13 @@ fn wpa2_handshake_timeouts() {
     let ap = Ap::new(PASS, ieee80211::CIPHER_CCMP);
     let (mut c, mut l) = associated(&ap, PASS, false);
     let at = c.hw.bus.trace.len();
-    for t in [2020u64, 3020, 4020] {
+    // (one long wait for the first message 1, review 1 L9)
+    for t in [2020u64, 4020, 6000, 7000] {
+        l.on_frame(&mut c, &beacon(Some(&ap.rsn), false), Some(-40), t - 10);
         l.tick(&mut c, t);
+        assert!(l.connected(), "still waiting at {} ms", t);
     }
+    l.tick(&mut c, 7020);
     assert!(!l.connected());
     let m = mgmt_sent(&c, at);
     let m: Vec<Vec<u8>> = m.into_iter().filter(|f| f[0] == 0xc0).collect();
@@ -931,6 +983,20 @@ fn wpa2_handshake_timeouts() {
     l.on_frame_rx(&mut c, &f, None, d, 2200);
     assert!(ap.on_msg4(&sta_eapol(&c, &ap, at)[0].0));
     assert!(l.authorized());
+    // no message 3 at all: the handshake times out after message 2, but that is no evidence
+    // of a wrong passphrase (review 1 M3): the PMK stays and the join is tried again soon
+    let mut ap = Ap::new(PASS, ieee80211::CIPHER_CCMP);
+    let (mut c, mut l) = associated(&ap, PASS, false);
+    let m1 = ap.msg1();
+    let (f, d) = ap.eapol_to_sta(&m1, false);
+    l.on_frame_rx(&mut c, &f, None, d, 1100);
+    for t in [2100u64, 3100, 4100] {
+        l.tick(&mut c, t);
+    }
+    assert!(!l.connected());
+    assert!(l.last_error.contains("no message 3") && l.last_error.contains("passphrase is kept"), "{}", l.last_error);
+    assert!(l.psk.is_some() && !l.need_key && l.rejoin_soon);
+    assert_eq!(l.wrong_tries, 0);
     // message 1 repeated: the SNonce stays, so a message 3 for either message 2 works
     let mut ap = Ap::new(PASS, ieee80211::CIPHER_CCMP);
     let (mut c, mut l) = associated(&ap, PASS, false);
@@ -984,6 +1050,9 @@ fn wpa2_replayed_and_retransmitted_message_3() {
     assert!(out[0].1, "now protected: the pairwise key is installed");
     assert!(ap.on_msg4(&out[0].0));
     assert_eq!(cam_writes(&c), writes, "no key installed twice");
+    // (review 1 L3: a retransmitted message 3 is no rekey)
+    assert!(!l.log.iter().any(|x| x.contains("pairwise key renewed")), "{:?}", l.log);
+    assert_eq!(l.sup.as_ref().unwrap().ptk_rekeys, 0);
     let at = c.hw.bus.trace.len();
     l.send_eth(&mut c, &eth(HOST, ME, 0x0800, b"y"), 1400);
     let pk = sent(&c, at);
@@ -1325,4 +1394,294 @@ fn fuzz_eapol_and_protected_frames() {
         l.tick(&mut c, 10_000);
         let _ = l.rx.drain(..);
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// review 1 fixes
+// ---------------------------------------------------------------------------------------
+
+/// Sets a frame's sequence number (and the retry bit).
+fn set_seq(f: &mut [u8], seq: u16, retry: bool) {
+    f[22..24].copy_from_slice(&(seq << 4).to_le_bytes());
+    if retry {
+        f[1] |= 0x08;
+    }
+}
+
+/// M1: on a secured link an unprotected data frame (anyone can send one with the access
+/// point's address) touches neither the link-alive timer, nor the duplicate check, nor the
+/// Block Ack window.
+#[test]
+fn review1_m1_unprotected_frames_touch_nothing() {
+    let (mut c, mut l, mut ap) = wpa2_up(false);
+    let ssn = ap.seq;
+    let mut b = vec![3, 0, 1];
+    b.extend_from_slice(&(1u16 << 1 | 64 << 6).to_le_bytes());
+    b.extend_from_slice(&0u16.to_le_bytes());
+    b.extend_from_slice(&(ssn << 4).to_le_bytes());
+    l.on_frame(&mut c, &mgmt(0xd0, &b), None, 2000);
+    let heard = l.sta.last_heard;
+    // a spoofed frame far ahead in the window, and one with the next real sequence number
+    let (mut spoof, _) = ap.data(ME, HOST, 0x0800, b"spoof", false, false);
+    set_seq(&mut spoof, (ssn + 60) & 0xfff, false);
+    l.on_frame_rx(&mut c, &spoof, None, false, 50_000);
+    let (mut spoof2, _) = ap.data(ME, HOST, 0x0800, b"spoof2", false, false);
+    set_seq(&mut spoof2, ssn, false);
+    l.on_frame_rx(&mut c, &spoof2, None, false, 50_001);
+    assert_eq!(l.n.unprotected, 2);
+    assert_eq!(l.sta.last_heard, heard, "the link-alive timer is not fed by unprotected frames");
+    assert!(l.rx.is_empty());
+    // the real frames from the window's start are delivered in order (not "old", not
+    // duplicates, not waiting behind a hole the spoof made)
+    ap.seq = ssn;
+    let (mut f1, d1) = ap.data(ME, HOST, 0x0800, b"real 1", true, false);
+    set_seq(&mut f1, ssn, true);
+    let (f2, d2) = ap.data(ME, HOST, 0x0800, b"real 2", true, false);
+    l.on_frame_rx(&mut c, &f1, None, d1, 50_002);
+    l.on_frame_rx(&mut c, &f2, None, d2, 50_003);
+    let got: Vec<Vec<u8>> = l.rx.drain(..).collect();
+    assert_eq!(got, vec![eth(ME, HOST, 0x0800, b"real 1"), eth(ME, HOST, 0x0800, b"real 2")]);
+    assert!(l.sta.last_heard > heard);
+    // without a Block Ack agreement the duplicate check is not fed either
+    let (mut c, mut l, mut ap) = wpa2_up(false);
+    let s0 = ap.seq;
+    let (mut spoof, _) = ap.data(ME, HOST, 0x0800, b"spoof", false, false);
+    set_seq(&mut spoof, s0, false);
+    l.on_frame_rx(&mut c, &spoof, None, false, 3000);
+    ap.seq = s0;
+    let (mut real, d) = ap.data(ME, HOST, 0x0800, b"real", true, false);
+    set_seq(&mut real, s0, true);
+    l.on_frame_rx(&mut c, &real, None, d, 3001);
+    assert_eq!(l.rx.pop_front(), Some(eth(ME, HOST, 0x0800, b"real")));
+    assert_eq!(l.n.rx_dups, 0);
+    // an unprotected EAPOL frame still goes to the supplicant (before the PTK: tested by
+    // every handshake), an A-MSDU "EAPOL" does not
+    let mut am = vec![0x88, 0x02, 0, 0];
+    am.extend_from_slice(&ME);
+    am.extend_from_slice(&AP);
+    am.extend_from_slice(&AP);
+    am.extend_from_slice(&[0x70, 0, 0x80, 0]);
+    am.extend_from_slice(&ME);
+    am.extend_from_slice(&AP);
+    am.extend_from_slice(&12u16.to_be_bytes());
+    am.extend_from_slice(&data::SNAP);
+    am.extend_from_slice(&eapol::ETHERTYPE_EAPOL.to_be_bytes());
+    am.extend_from_slice(&[2, 3, 0, 0]);
+    let before = l.n.eapol_rx;
+    l.on_frame_rx(&mut c, &am, None, false, 3002);
+    assert_eq!(l.n.eapol_rx, before);
+    assert_eq!(l.n.unprotected, 2);
+}
+
+fn rx_of<'a>(da: [u8; 6], body: &'a [u8]) -> data::Rx<'a> {
+    data::Rx { da, sa: AP, tid: 0, qos: true, seq: 1, retry: false, amsdu: true, body }
+}
+
+fn subframe(da: [u8; 6], sa: [u8; 6], msdu: &[u8]) -> Vec<u8> {
+    let mut v = da.to_vec();
+    v.extend_from_slice(&sa);
+    v.extend_from_slice(&(msdu.len() as u16).to_be_bytes());
+    v.extend_from_slice(msdu);
+    while v.len() % 4 != 0 {
+        v.push(0);
+    }
+    v
+}
+
+/// M2: the A-MSDU bit (not covered by CCMP's MIC) flipped on a normal MSDU, and unicast
+/// subframes in a group frame.
+#[test]
+fn review1_m2_amsdu_attacks() {
+    let mut msdu = data::SNAP.to_vec();
+    msdu.extend_from_slice(&0x0800u16.to_be_bytes());
+    msdu.extend_from_slice(b"payload");
+    // a normal MSDU read as an A-MSDU: its first "destination" is the LLC/SNAP header
+    let mut flipped = data::SNAP.to_vec();
+    flipped.extend_from_slice(&[0x08, 0x00, 0x45, 0x00, 0x00, 0x30, 0x00, 0x10]);
+    flipped.extend(subframe(ME, [0x66; 6], &msdu)); // attacker-chosen bytes in the payload
+    assert_eq!(data::to_ethernet(&rx_of(ME, &flipped), &ME), Err(data::Drop::Malformed));
+    // a real A-MSDU to us
+    let mut good = subframe(ME, HOST, &msdu);
+    good.extend(subframe([0xff; 6], HOST, &msdu));
+    assert_eq!(data::to_ethernet(&rx_of(ME, &good), &ME).unwrap().len(), 2);
+    // a group A-MSDU: the unicast subframe is not taken (Hole 196), the group one is
+    let got = data::to_ethernet(&rx_of([0x01, 0, 0x5e, 0, 0, 1], &good), &ME).unwrap();
+    assert_eq!(got, vec![eth([0xff; 6], HOST, 0x0800, b"payload")]);
+    assert!(data::to_ethernet(&rx_of([0xff; 6], &subframe(ME, HOST, &msdu)), &ME).is_err());
+    // through the link: a protected frame with the bit flipped by "the air" is dropped
+    let (mut c, mut l, mut ap) = wpa2_up(false);
+    let (mut f, d) = ap.data(ME, HOST, 0x0800, b"0123456789abcdef0123456789", true, false);
+    f[24] |= 0x80;
+    l.on_frame_rx(&mut c, &f, None, d, 2000);
+    assert!(l.rx.is_empty());
+}
+
+/// M4: group frames of different TIDs have their own replay counters.
+#[test]
+fn review1_m4_group_replay_counter_per_tid() {
+    let (mut c, mut l, mut ap) = wpa2_up(false);
+    ap.tid = 6;
+    let (fa, da) = ap.data([0xff; 6], HOST, 0x0800, b"voice", true, false); // PN n
+    ap.tid = 0;
+    let (fb, db) = ap.data([0xff; 6], HOST, 0x0800, b"best effort", true, false); // PN n+1
+    // the best-effort frame arrives first (another queue at the AP): both are taken
+    l.on_frame_rx(&mut c, &fb, None, db, 2000);
+    l.on_frame_rx(&mut c, &fa, None, da, 2001);
+    assert_eq!(l.rx.len(), 2);
+    assert_eq!(l.n.replays, 0);
+    // a replay on the same TID is still caught
+    l.on_frame_rx(&mut c, &fa, None, da, 2002);
+    assert_eq!(l.rx.len(), 2);
+    assert_eq!(l.n.replays, 1);
+    assert_eq!(link::group_slot(1, 6), 9 + 9 + 6);
+    assert_eq!(link::group_slot(3, 8), link::RX_PN_SLOTS - 1);
+}
+
+/// M3: a forged message 1 flood or a spoofed deauthentication costs one attempt, not the
+/// PMK: two attempts in a row with evidence are needed.
+#[test]
+fn review1_m3_forged_frames_do_not_cost_the_pmk() {
+    let mut ap = Ap::new(PASS, ieee80211::CIPHER_CCMP);
+    let (mut c, mut l) = associated(&ap, PASS, false);
+    // seven forged message 1s before the real one: the attempt fails, the PMK stays
+    for i in 0..7u64 {
+        let m1 = eapol::build_key(2, eapol::VERSION_AES | eapol::KI_PAIRWISE | eapol::KI_ACK, 16, 100 + i, &[9; 32], 0, &[], None);
+        let (f, d) = ap.eapol_to_sta(&m1, false);
+        l.on_frame_rx(&mut c, &f, None, d, 1100 + i);
+    }
+    assert!(!l.connected());
+    assert!(l.psk.is_some(), "{}", l.last_error);
+    assert_eq!(l.wrong_tries, 1);
+    // the next attempt succeeds (the real access point)
+    associate_again(&mut c, &mut l, &ap, 5000);
+    assert!(handshake(&mut c, &mut l, &mut ap, false, 5100));
+    assert_eq!(l.wrong_tries, 0);
+    // the wifi.conf network that lost its PMK has the file read again
+    let mut p = plan::Plan::default();
+    assert!(p.conf_due(0, true, false, false));
+    p.conf_found(SSID.to_vec());
+    assert!(!p.conf_due(plan::CONF_TICKS, true, false, false), "followed: not read again");
+    assert!(p.conf_due(plan::CONF_TICKS, true, false, true), "lost its PMK: read again");
+    p.connect(SSID.to_vec(), true);
+    assert!(!p.conf_due(10 * plan::CONF_TICKS, true, false, true), "a network from wifi connect: the shell asks");
+    // a failed handshake brings the next join forward
+    let mut p = plan::Plan::default();
+    p.connect(SSID.to_vec(), true);
+    p.tried(1000);
+    p.rejoin_in(1000, 200);
+    assert_eq!(p.next_join, 1200);
+}
+
+/// L1/L2: after the pairwise key is installed EAPOL must come protected, except a message 3
+/// for a short while (the access point did not get message 4); message 4 then goes out
+/// protected, as wpa_supplicant sends it.
+#[test]
+fn review1_l2_unprotected_eapol_after_the_ptk() {
+    let mut ap = Ap::new(PASS, ieee80211::CIPHER_CCMP);
+    let (mut c, mut l) = associated(&ap, PASS, false);
+    let at = c.hw.bus.trace.len();
+    let m1 = ap.msg1();
+    let (f, d) = ap.eapol_to_sta(&m1, false);
+    l.on_frame_rx(&mut c, &f, None, d, 1100);
+    assert!(ap.on_msg2(&sta_eapol(&c, &ap, at)[0].0));
+    let m3 = ap.msg3();
+    let (f, d) = ap.eapol_to_sta(&m3, false);
+    l.on_frame_rx(&mut c, &f, None, d, 1110);
+    assert!(l.authorized());
+    // message 4 "lost": the AP sends message 3 again, in the clear
+    let at = c.hw.bus.trace.len();
+    let m3b = ap.msg3();
+    let (f, d) = ap.eapol_to_sta(&m3b, false);
+    assert!(!d);
+    l.on_frame_rx(&mut c, &f, None, d, 2110);
+    let out = sta_eapol(&c, &ap, at);
+    assert_eq!(out.len(), 1, "message 4 again");
+    assert!(out[0].1, "protected with the new key (wpa_supplicant's way)");
+    // much later, an unprotected message 3 is not taken
+    let at = c.hw.bus.trace.len();
+    let m3c = ap.msg3();
+    let (f, d) = ap.eapol_to_sta(&m3c, false);
+    l.on_frame_rx(&mut c, &f, None, d, 1110 + eapol::MSG3_CLEAR_MS + 1);
+    assert!(sta_eapol(&c, &ap, at).is_empty());
+    // a forged unprotected message 1 once the link is up: dropped, no rekey starts, the
+    // link stays
+    ap.protect = true; // (the AP got the protected message 4 after all)
+    let at = c.hw.bus.trace.len();
+    let m1 = eapol::build_key(2, eapol::VERSION_AES | eapol::KI_PAIRWISE | eapol::KI_ACK, 16, 1000, &[7; 32], 0, &[], None);
+    let mut forged = vec![0x88, 0x02, 0, 0];
+    forged.extend_from_slice(&ME);
+    forged.extend_from_slice(&AP);
+    forged.extend_from_slice(&AP);
+    forged.extend_from_slice(&[0x00, 0x7f, 0, 0]);
+    forged.extend_from_slice(&data::SNAP);
+    forged.extend_from_slice(&eapol::ETHERTYPE_EAPOL.to_be_bytes());
+    forged.extend_from_slice(&m1);
+    let un = l.n.unprotected;
+    l.on_frame_rx(&mut c, &forged, None, false, 20_000);
+    assert!(sta_eapol(&c, &ap, at).is_empty());
+    assert_eq!(l.n.unprotected, un + 1);
+    assert_eq!(l.sup.as_ref().unwrap().phase, eapol::Phase::Done);
+    for t in [21_000u64, 22_000, 23_000, 24_000] {
+        l.on_frame(&mut c, &beacon(Some(&ap.rsn), false), Some(-40), t - 10);
+        l.tick(&mut c, t);
+    }
+    assert!(l.authorized());
+}
+
+/// L4: message 3 needs the Secure bit and a replay counter above message 1's.
+#[test]
+fn review1_l4_message_3_checks() {
+    let mut ap = Ap::new(PASS, ieee80211::CIPHER_CCMP);
+    let (mut c, mut l) = associated(&ap, PASS, false);
+    let at = c.hw.bus.trace.len();
+    let m1 = ap.msg1();
+    let (f, d) = ap.eapol_to_sta(&m1, false);
+    l.on_frame_rx(&mut c, &f, None, d, 1100);
+    assert!(ap.on_msg2(&sta_eapol(&c, &ap, at)[0].0));
+    let rsn = ap.rsn.clone();
+    let full = eapol::VERSION_AES | eapol::KI_PAIRWISE | eapol::KI_INSTALL | eapol::KI_ACK | eapol::KI_MIC | eapol::KI_SECURE | eapol::KI_ENCRYPTED;
+    let at = c.hw.bus.trace.len();
+    let r1 = ap.replay;
+    for (info, replay) in [(full & !eapol::KI_SECURE, r1 + 1), (full, r1)] {
+        let m3 = ap.msg3_custom(&rsn, info, replay);
+        let (f, d) = ap.eapol_to_sta(&m3, false);
+        l.on_frame_rx(&mut c, &f, None, d, 1110);
+        assert!(sta_eapol(&c, &ap, at).is_empty(), "info {:#x} replay {}", info, replay);
+        assert!(!l.authorized());
+    }
+    ap.replay = r1;
+    let m3 = ap.msg3();
+    let (f, d) = ap.eapol_to_sta(&m3, false);
+    l.on_frame_rx(&mut c, &f, None, d, 1120);
+    assert!(l.authorized());
+}
+
+/// L5: fragments are dropped on secured links (no reassembly).
+#[test]
+fn review1_l5_fragments_dropped() {
+    let (mut c, mut l, mut ap) = wpa2_up(false);
+    let (mut f, d) = ap.data(ME, HOST, 0x0800, b"first fragment", true, false);
+    f[1] |= 0x04;
+    let dropped = l.n.rx_dropped;
+    l.on_frame_rx(&mut c, &f, None, d, 2000);
+    let (mut g, d) = ap.data(ME, HOST, 0x0800, b"second fragment", true, false);
+    g[22] |= 1;
+    l.on_frame_rx(&mut c, &g, None, d, 2001);
+    assert!(l.rx.is_empty());
+    assert_eq!(l.n.rx_dropped, dropped + 2);
+}
+
+/// L8: on an open network EAPOL frames go to net-server as in W2.
+#[test]
+fn review1_l8_eapol_on_open_networks() {
+    let mut c = bring_up();
+    let mut l = link::Link::new(ME, 512);
+    l.connect(&mut c, &entry(None), 1000).expect("connect");
+    l.on_frame(&mut c, &auth_resp(), Some(-40), 1010);
+    l.on_frame(&mut c, &assoc_resp(), Some(-40), 1020);
+    assert!(l.authorized());
+    let mut ap = Ap::new(PASS, ieee80211::CIPHER_CCMP);
+    let (f, _) = ap.data(ME, AP, eapol::ETHERTYPE_EAPOL, &[2, 0, 0, 0], false, false);
+    l.on_frame(&mut c, &f, None, 1100);
+    assert_eq!(l.rx.pop_front(), Some(eth(ME, AP, eapol::ETHERTYPE_EAPOL, &[2, 0, 0, 0])));
 }
