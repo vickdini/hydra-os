@@ -2663,7 +2663,14 @@ fn fcntl(fd: i32, cmd: u64, arg: u64) -> Option<i64> {
                 d.set_nonblock(arg as u32 & O_NONBLOCK != 0);
                 0
             } else {
-                2 | if d.nonblock() { O_NONBLOCK as i64 } else { 0 } // O_RDWR
+                // w21-p: the open's access mode where the device keeps it (a /proc file
+                // opened O_RDONLY: Electron's main process checks it); O_RDWR otherwise
+                let mode = match d.lock_access() {
+                    (true, false) => 0,
+                    (false, true) => 1,
+                    _ => 2,
+                };
+                mode | if d.nonblock() { O_NONBLOCK as i64 } else { 0 }
             }
         }
         F_GETFL | F_SETFL if pipe_of(fd).is_some() => {
@@ -3352,6 +3359,12 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
                     fs_magic(&f.lock().path)
                 }
                 Some(FileDescriptor::File { path, .. }) => fs_magic(&path),
+                // w21-p: a /proc file or directory (lx-proc's snapshot): proc's magic, as
+                // statfs by path gives (systemd's proc_mounted() checks /proc/ by descriptor)
+                Some(FileDescriptor::Device(d)) => {
+                    let p = d.path();
+                    if p.starts_with('/') { fs_magic(&p) } else { ZFS_SUPER_MAGIC }
+                }
                 Some(_) => ZFS_SUPER_MAGIC,
                 None => return Some(EBADF),
             };

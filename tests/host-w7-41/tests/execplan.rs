@@ -72,16 +72,52 @@ fn elf_interpreters() {
     assert_eq!(elf_interp(&elf(1, None, 64)), Interp::None);
     // Program headers past the head count as none (the kernel asks by path then)
     assert_eq!(elf_interp(&elf(40, Some((30, 0x100, 4)), 512)), Interp::None);
-    // Bad lengths
-    assert_eq!(elf_interp(&elf(2, Some((0, 0x100, 0)), 512)), Interp::None);
-    assert_eq!(elf_interp(&elf(2, Some((0, 0x100, 5000)), 512)), Interp::None);
-    assert_eq!(elf_interp(&elf(2, Some((0, u64::MAX - 1, 10)), 512)), Interp::None);
+    // Bad lengths (w21-p: ENOEXEC, as Linux, not a static program)
+    assert_eq!(elf_interp(&elf(2, Some((0, 0x100, 0)), 512)), Interp::Bad);
+    assert_eq!(elf_interp(&elf(2, Some((0, 0x100, 1)), 512)), Interp::Bad);
+    assert_eq!(elf_interp(&elf(2, Some((0, 0x100, 5000)), 512)), Interp::Bad);
+    assert_eq!(elf_interp(&elf(2, Some((0, u64::MAX - 1, 10)), 512)), Interp::Bad);
     let mut small = elf(2, None, 512);
     small[54..56].copy_from_slice(&20u16.to_le_bytes());
     assert_eq!(elf_interp(&small), Interp::None, "phentsize too small");
     assert_eq!(trim_nul(b"ab\0cd"), b"ab");
     assert_eq!(trim_nul(b"ab"), b"ab");
 }
+
+// w21-p begin
+/// Linux's rules for the path in the head: the last byte a NUL, a path before it.
+#[test]
+fn malformed_interpreter_paths_are_bad() {
+    let mut b = elf(2, Some((0, 0x200, 27)), 1024);
+    b[0x200..0x200 + 27].copy_from_slice(b"/lib64/ld-linux-x86-64.so.2");
+    assert_eq!(elf_interp(&b), Interp::Bad, "no NUL at the end");
+    let b = elf(2, Some((0, 0x200, 8)), 1024);
+    assert_eq!(elf_interp(&b), Interp::Bad, "empty path");
+    assert_eq!(execplan::interp_bytes(b"/ld.so\0"), Some(v("/ld.so")));
+    assert_eq!(execplan::interp_bytes(b"/ld.so"), None);
+    assert_eq!(execplan::interp_bytes(b"\0\0"), None);
+    assert_eq!(execplan::interp_bytes(b""), None);
+}
+
+/// Review 2 L-B: of two `PT_INTERP`s, the first counts (in the head or past it).
+#[test]
+fn the_first_interpreter_counts() {
+    let put_interp = |b: &mut Vec<u8>, k: usize, off: u64, len: u64| {
+        let o = 64 + k * 56;
+        b[o..o + 4].copy_from_slice(&3u32.to_le_bytes());
+        b[o + 8..o + 16].copy_from_slice(&off.to_le_bytes());
+        b[o + 32..o + 40].copy_from_slice(&len.to_le_bytes());
+    };
+    let mut b = elf(4, Some((1, 0x200, 28)), 1024);
+    b[0x200..0x200 + 28].copy_from_slice(b"/lib64/ld-linux-x86-64.so.2\0");
+    put_interp(&mut b, 2, 0x800, 28);
+    assert_eq!(elf_interp(&b), Interp::Path(v("/lib64/ld-linux-x86-64.so.2")), "head first");
+    let mut b = elf(4, Some((2, 0x200, 28)), 1024);
+    b[0x200..0x200 + 28].copy_from_slice(b"/lib64/ld-linux-x86-64.so.2\0");
+    put_interp(&mut b, 1, 0x800, 28);
+    assert_eq!(elf_interp(&b), Interp::At(0x800, 28), "far first");
+}
+// w21-p end
 
 #[test]
 fn script_argv() {

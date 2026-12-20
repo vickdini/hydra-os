@@ -749,7 +749,25 @@ pub fn inode_source(ino: u64) -> Result<crate::task::exec::ElfSource, i64> {
         Some(t) => t,
         None => inode_object(ino),
     };
-    Ok(crate::task::exec::ElfSource { head, len, obj })
+    // w21-p: a PT_INTERP past the leading bytes is read from the file now; a failed or
+    // short read fails the exec (EIO), as on Linux
+    let far_interp = crate::task::exec::load_far_interp(&head, &mut |off, l| {
+        let mut b = alloc::vec![0u8; l as usize];
+        let mut n = 0;
+        while n < b.len() {
+            match ZfsClient::read_at(ino, off + n as u64, &mut b[n..])? {
+                0 => break,
+                k => n += k,
+            }
+        }
+        b.truncate(n);
+        Ok(b)
+    })
+    .map_err(|e| {
+        crate::kprintln!("[exec] ino {}: reading its PT_INTERP past the first 64 KiB failed: errno {}", ino, e);
+        e
+    })?;
+    Ok(crate::task::exec::ElfSource { head, len, obj, far_interp })
 }
 
 // wave9 GM begin

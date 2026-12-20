@@ -58,6 +58,9 @@ pub enum Interp {
     Path(Vec<u8>),
     /// The path lies at `(offset, length)` of the file, past the bytes given.
     At(u64, u64),
+    /// w21-p: a `PT_INTERP` breaking Linux's rules (2 to 4096 bytes, the last a NUL, a
+    /// path before it): the exec fails with ENOEXEC, before any lookup.
+    Bad,
 }
 
 fn u16_at(b: &[u8], o: usize) -> Option<u16> {
@@ -95,17 +98,33 @@ pub fn elf_interp(head: &[u8]) -> Interp {
             continue;
         }
         let (Some(off), Some(len)) = (u64_at(head, o + 8), u64_at(head, o + 32)) else { return Interp::None };
-        if len == 0 || len > INTERP_MAX {
-            return Interp::None;
+        // w21-p: Linux's rules (binfmt_elf): ENOEXEC for a bad size
+        if len < 2 || len > INTERP_MAX {
+            return Interp::Bad;
         }
         return match off.checked_add(len) {
-            Some(end) if end <= head.len() as u64 => Interp::Path(trim_nul(&head[off as usize..end as usize]).to_vec()),
+            Some(end) if end <= head.len() as u64 => match interp_bytes(&head[off as usize..end as usize]) {
+                Some(p) => Interp::Path(p),
+                None => Interp::Bad,
+            },
             Some(_) => Interp::At(off, len),
-            None => Interp::None,
+            None => Interp::Bad,
         };
     }
     Interp::None
 }
+
+// w21-p begin
+/// The interpreter path in the whole `PT_INTERP` segment `b`, by Linux's rules: the last
+/// byte a NUL, a non-empty path before the first NUL. `None`: ENOEXEC.
+pub fn interp_bytes(b: &[u8]) -> Option<Vec<u8>> {
+    if b.last() != Some(&0) {
+        return None;
+    }
+    let p = trim_nul(b);
+    (!p.is_empty()).then(|| p.to_vec())
+}
+// w21-p end
 
 /// `b` up to its first NUL.
 pub fn trim_nul(b: &[u8]) -> &[u8] {

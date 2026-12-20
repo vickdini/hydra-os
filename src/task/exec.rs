@@ -161,7 +161,63 @@ pub struct ElfSource {
     pub len: u64,
     /// Backing object supplying 4 KiB pages for demand-paged segment mappings.
     pub obj: Arc<dyn MappedObject>,
+    /// w21-p: the `PT_INTERP` path when it does not lie wholly within [`Self::head`]
+    /// (Antigravity's 370 MB `agy` keeps it near the end of the file; Linux reads it
+    /// wherever it is): `Some(Ok(path))`, `Some(Err(_))` when it breaks Linux's rules (the
+    /// exec fails with ENOEXEC), `None` when there is no such `PT_INTERP`.
+    pub far_interp: Option<Result<String, ElfError>>,
 }
+
+// w21-p begin
+/// Where the (first) `PT_INTERP` path of the ELF file starting with `head` lies when it
+/// does not end within `head` (past it, or straddling its end): `(offset, length)`.
+/// `None` when it ends within `head`, when there is none, or when `head` is no ELF file.
+pub fn far_interp(head: &[u8]) -> Option<(u64, u64)> {
+    let elf = ElfBinary::parse(head).ok()?;
+    let ph = elf.program_headers().find(|ph| ph.p_type == super::elf::PT_INTERP)?;
+    let end = ph.p_offset.saturating_add(ph.p_filesz);
+    (end > head.len() as u64).then_some((ph.p_offset, ph.p_filesz))
+}
+
+/// The interpreter path in the `want` bytes `b` of a `PT_INTERP` segment, by Linux's rules
+/// (binfmt_elf): 2 to 4096 (`PATH_MAX`) bytes, all of them there, the last a NUL; the path
+/// runs to the first NUL and must be UTF-8 and not empty. Anything else: an error (ENOEXEC).
+pub fn interp_from(b: &[u8], want: u64) -> Result<String, ElfError> {
+    if !(2..=4096).contains(&want) || b.len() as u64 != want || b[b.len() - 1] != 0 {
+        return Err(ElfError::SegmentOutOfBounds);
+    }
+    let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    core::str::from_utf8(&b[..n]).ok().filter(|s| !s.is_empty()).map(String::from).ok_or(ElfError::SegmentOutOfBounds)
+}
+
+/// [`ElfSource::far_interp`] of the file starting with `head`, its bytes read with
+/// `read(offset, length)` (the bytes, or an errno). `Err(errno)`: the read failed or came
+/// back short (`-EIO`, as Linux's `elf_read`); the exec fails with it. Errnos are negative,
+/// as the read's own.
+pub fn load_far_interp(head: &[u8], read: &mut dyn FnMut(u64, u64) -> Result<Vec<u8>, i64>) -> Result<Option<Result<String, ElfError>>, i64> {
+    let Some((off, want)) = far_interp(head) else { return Ok(None) };
+    if !(2..=4096).contains(&want) {
+        return Ok(Some(Err(ElfError::SegmentOutOfBounds)));
+    }
+    let b = read(off, want)?;
+    if b.len() as u64 != want {
+        return Err(-EIO);
+    }
+    Ok(Some(interp_from(&b, want)))
+}
+
+/// The `PT_INTERP` path when it lies wholly within `head`, checked by Linux's rules
+/// ([`interp_from`]); `Ok(None)` when there is none or it ends past `head` (then
+/// [`ElfSource::far_interp`] has it).
+fn head_interp(head: &[u8]) -> Result<Option<String>, ElfError> {
+    let elf = ElfBinary::parse(head)?;
+    let Some(ph) = elf.program_headers().find(|ph| ph.p_type == super::elf::PT_INTERP) else { return Ok(None) };
+    match ph.p_offset.checked_add(ph.p_filesz) {
+        Some(end) if end <= head.len() as u64 => interp_from(&head[ph.p_offset as usize..end as usize], ph.p_filesz).map(Some),
+        _ => Ok(None),
+    }
+}
+// w21-p end
 
 impl ElfSource {
     /// A source backed by an in-memory copy of the whole file.
@@ -176,8 +232,11 @@ impl ElfSource {
     pub fn from_bytes(bytes: Box<[u8]>) -> Self {
         let head = bytes[..bytes.len().min(64 * 1024)].to_vec();
         let len = bytes.len() as u64;
+        // a file too short for its PT_INTERP: malformed (ENOEXEC)
+        let far_interp = load_far_interp(&head, &mut |o, l| bytes.get(o as usize..o.saturating_add(l).min(len) as usize).map(|b| b.to_vec()).ok_or(-EIO))
+            .unwrap_or(Some(Err(ElfError::SegmentOutOfBounds)));
         let obj: Arc<dyn MappedObject> = BufferObject::new(bytes);
-        Self { head, len, obj }
+        Self { head, len, obj, far_interp }
     }
 }
 
@@ -360,7 +419,12 @@ pub fn load_linux_exec(
 ) -> Result<LinuxExecImage, ElfError> {
     let mut mm = Mm::new().map_err(|e| ElfError::PagingError(e))?;
 
-    let interp_path = ElfBinary::parse(&exe.head)?.interp_path().map(String::from);
+    // w21-p: within the leading bytes, or past them (read when the source was made); a
+    // malformed one is ENOEXEC, as on Linux
+    let interp_path = match exe.far_interp.clone() {
+        Some(r) => Some(r?),
+        None => head_interp(&exe.head)?,
+    };
     // PT_GNU_STACK with PF_X: the program needs an executable stack (as for GCC nested
     // functions' trampolines), which Linux gives it
     let exec_stack = ElfBinary::parse(&exe.head)?.program_headers().any(|ph| ph.p_type == 0x6474_e551 && ph.p_flags & 1 != 0);

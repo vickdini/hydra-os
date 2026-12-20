@@ -399,8 +399,10 @@ impl<'a> ElfBinary<'a> {
             if ph.p_type == PT_INTERP {
                 let start = ph.p_offset as usize;
                 let filesz = ph.p_filesz as usize;
-                if start < self.data.len() {
-                    let end = start.saturating_add(filesz).min(self.data.len());
+                // w21-p: a path running past the bytes given is not cut short (the
+                // loader reads it from the file: exec::far_interp)
+                if start < self.data.len() && start.saturating_add(filesz) <= self.data.len() {
+                    let end = start + filesz;
                     let slice = &self.data[start..end];
                     let len = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
                     if let Ok(s) = core::str::from_utf8(&slice[..len]) {

@@ -266,3 +266,46 @@ marked `w21-u`):
   143 584 instead of the context menu); prep turns automount on plug-in off for its user.
   Passed (KDE-TEST OK) on this branch. It still needs `esp/bin/kdechk.chk` = a copy of
   `tools/bitlocker/kde-check.sh` (esp/ is not in git).
+
+## w21-p (21-P, application probe: docs/apps-probe.md)
+
+Three small kernel fixes found by the probe (all marked `w21-p`):
+
+- `src/compat/linux/vfs.rs` (`fcntl` `F_GETFL` on a device descriptor): returns the open's
+  access mode where the device keeps it (`CharDevice::lock_access`), not O_RDWR for every
+  device. Electron's main process (VS Code, Antigravity) checks that `/proc/<pid>/status`
+  descriptors are read-only and stopped with SIGTRAP (a Chromium CHECK) on O_RDWR.
+- `src/compat/linux/vfs.rs` (`fstatfs` on a device descriptor): a `/proc` or `/sys` snapshot
+  descriptor reports its file system's magic (`fs_magic` of its path), as `statfs` by path
+  does. systemctl printed "/proc/ is not mounted" (systemd's `proc_mounted()` checks an
+  `O_PATH` descriptor of `/proc/`).
+- `src/lx/procsnap.rs`: `access_of(acc)` and `ProcSnap::lock_access` (the open's mode).
+- `src/task/exec.rs` + `src/compat/linux/mm.rs` (`inode_source`): `ElfSource::far_interp`,
+  the `PT_INTERP` path when it lies past the 64 KiB head (Antigravity's 370 MB `agy` keeps
+  it near the end of the file). The kernel loaded such a program as a static one, without
+  ld.so, and it jumped to address 0 (`fsbase` 0). linux-server already read such a path
+  (`execplan::Interp::At`); only the kernel's loader did not. `ElfSource` gained a field: a
+  new constructor must fill it (`exec::load_far_interp`).
+- Review 1: `ElfBinary::interp_path` (`src/task/elf.rs`) no longer returns a path cut at the
+  end of the bytes given (a `PT_INTERP` straddling the 64 KiB head is read whole through
+  `far_interp`). The loader checks the path by Linux's rules (`exec::interp_from`: 2 to 4096
+  bytes, last byte NUL, file long enough; else ENOEXEC), and `inode_source` fails with the
+  read's errno (EIO for a short read) instead of loading the program as a static one.
+- Review 2: the short-read errno is negative (`-EIO`), as the read's own errors.
+  `userland/drivers/linux-server/src/execplan.rs` gained `Interp::Bad` and `interp_bytes`
+  (same rules as the kernel: 2 to 4096 bytes, last byte NUL, non-empty path), and
+  `exec.rs` fails such an exec with ENOEXEC before any lookup. Tests:
+  `tests/host-w7-41/tests/execplan.rs` (`malformed_interpreter_paths_are_bad`,
+  `the_first_interpreter_counts`; the bad-length cases now expect `Bad`) and
+  `tests/host/tests/exec.rs` (`the_first_interpreter_counts`).
+- Known limit (review 1 L6): devices that keep no access mode (the default
+  `CharDevice::lock_access`, e.g. `/dev/null` opened O_RDONLY) still report O_RDWR to
+  `F_GETFL`.
+- Tests: `tests/host/tests/exec.rs` (`interpreter_path_past_the_leading_bytes_is_read`,
+  `interpreter_path_straddling_the_head_end_is_read_whole`,
+  `malformed_interpreter_paths_are_refused`, `far_interpreter_read_errors_fail`;
+  `tests/host/tests/elf.rs` `interp_path_out_of_file_is_none` now expects None for a
+  straddling path),
+  `tests/host-t26/tests/vfs_fds.rs` (`fcntl_getfl_of_devices_shows_the_access_mode`,
+  `fstatfs_of_proc_devices_says_proc`), `tests/host-w10-7b2/src/tests.rs`
+  (`access_of_the_open_mode`).

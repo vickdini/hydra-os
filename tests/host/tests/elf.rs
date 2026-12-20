@@ -134,7 +134,9 @@ fn interp_path_out_of_file_is_none() {
     let clipped = Elf::new(ET_DYN, 0, &[Ph { flags: 4, ty: PT_INTERP, offset: 0x1F0, vaddr: 0, filesz: 100, memsz: 100 }], 0x200)
         .put(0x1F0, b"/lib/ld.so")
         .bytes;
-    assert_eq!(ElfBinary::parse(&clipped).unwrap().interp_path(), Some("/lib/ld.so\0\0\0\0\0\0".trim_end_matches('\0')));
+    // w21-p review 1 (M1): a path running past the bytes given is not cut short (the loader
+    // reads it whole from the file: exec::far_interp)
+    assert_eq!(ElfBinary::parse(&clipped).unwrap().interp_path(), None);
 }
 
 #[test]
