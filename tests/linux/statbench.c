@@ -130,6 +130,42 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    // statbench paths P...: stat of each path (where the path cache answers and where not)
+    if (argc > 2 && !strcmp(argv[1], "paths")) {
+        struct stat st;
+        for (int j = 2; j < argc; j++) {
+            char name[64];
+            const char *path = argv[j];
+            snprintf(name, sizeof name, "stat %.56s", path);
+            BENCH(name, stat(path, &st));
+        }
+        return 0;
+    }
+    // statbench miss N: the cost of a first lookup (a path-cache miss and its fill): N new
+    // files three directories down, each lstat-ed once, then again (hits)
+    if (argc > 2 && !strcmp(argv[1], "miss")) {
+        int n = atoi(argv[2]);
+        char d[128], p[256];
+        snprintf(d, sizeof d, "/tmp/sbm%d", (int)getpid());
+        mkdir(d, 0755);
+        strcat(d, "/a"); mkdir(d, 0755);
+        strcat(d, "/b"); mkdir(d, 0755);
+        for (int i = 0; i < n; i++) {
+            snprintf(p, sizeof p, "%s/file%05d", d, i);
+            close(open(p, O_WRONLY | O_CREAT, 0644));
+        }
+        struct stat st;
+        for (int pass = 0; pass < 2; pass++) {
+            double t0 = now_us();
+            for (int i = 0; i < n; i++) {
+                snprintf(p, sizeof p, "%s/file%05d", d, i);
+                lstat(p, &st);
+            }
+            printf("SB miss %s: %.2f us/op over %d new files\n", pass ? "again (hits)" : "first", (now_us() - t0) / n, n);
+        }
+        fflush(stdout);
+        return 0;
+    }
     if (argc > 1) N = atoi(argv[1]);
     int threads = argc > 2 ? atoi(argv[2]) : 1;
     struct stat st;

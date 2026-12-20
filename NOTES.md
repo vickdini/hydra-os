@@ -349,6 +349,19 @@ Shared files changed (all marked `wave22 22-C`):
   host-w11-f, host-w12-ck, host-w7-43, host-w7-71; host-t33's fd/zfs_client tests switch
   the linger off (they count releases).
 
-Found, not fixed (not 22-C's): a `MAP_SHARED|MAP_ANONYMOUS` page written by the parent after
-`fork` is not seen by the child (`pcstorm` prints "shared page after fork: NOT SHARED"; its
-readers are now stopped with SIGKILL instead of a flag in such a page).
+Fixed in the follow-up (shared file `src/compat/linux/mm.rs`, `sys_mmap` only): a
+`MAP_SHARED|MAP_ANONYMOUS` page first touched after `fork` was a private zero page in each
+process (the area was plain anonymous memory; `Mm::fork` shares only pages already
+present). Such a mapping is now backed by its own memory object (a `MemFd`, as Linux's
+`shmem_zero_setup`), named `/dev/zero (deleted)` in `/proc/<pid>/maps`. Linux behaviour that
+follows: `MADV_DONTNEED` keeps the contents, growing it with `mremap` gives SIGBUS past the
+original size, userfaultfd registration on it is refused (EINVAL; Linux needs
+UFFD_FEATURE_MISSING_SHMEM). Tests: `tests/linux/shanon_fork_test.c` (esp/bin/shanon.elf,
+"SHANON ok"), host `mm_syscalls::shared_anonymous_memory_stays_shared_across_fork`.
+
+Follow-up, also shared: `src/compat/linux/vfs.rs` `getdents64` makes one zfs-server request
+per call (an empty answer is the end; the second "anything left?" request went) and skips
+the attribute request for handles opened as directories. `src/lx/pcache_core.rs` skips
+writes of unchanged entries; `linux pcache stats` shows fill calls and their time.
+`statbench` has `miss N` and `paths P...` modes. Workload profile and next steps:
+`docs/path-cache-design.md` section 7.

@@ -888,8 +888,21 @@ pub fn sys_mmap(mm: &crate::sync::YieldLock<Mm>, addr: u64, len: u64, prot: u64,
         _ => return -EINVAL,
     };
     let mut may_write = true;
+    let mut shared_anon = false;
     let backing = if flags & MAP_ANONYMOUS != 0 || fd == -1 {
-        Backing::Anon
+        if shared {
+            // w22-c: shared anonymous memory is one object, as Linux's shmem_zero_setup,
+            // so a child forked before a page is first touched maps the same page as its
+            // parent (a plain anonymous area gave each process its own zero page then)
+            let obj = crate::compat::linux::memfd::MemFd::new("dev/zero");
+            if obj.lock().truncate(((len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)) as usize).is_err() {
+                return -ENOMEM;
+            }
+            shared_anon = true;
+            Backing::Object { obj, pgoff: 0 }
+        } else {
+            Backing::Anon
+        }
     } else {
         if fd < 0 {
             return -EBADF;
@@ -913,7 +926,9 @@ pub fn sys_mmap(mm: &crate::sync::YieldLock<Mm>, addr: u64, len: u64, prot: u64,
     let fixed = flags & MAP_FIXED != 0;
     let noreplace = flags & MAP_FIXED_NOREPLACE != 0;
     // The name /proc/<pid>/maps shows: the file's path
-    let name = if matches!(backing, Backing::Object { .. }) {
+    let name = if shared_anon {
+        Some(alloc::string::String::from("/dev/zero (deleted)"))
+    } else if matches!(backing, Backing::Object { .. }) {
         crate::task::with_current_fds_mut(|fds| match fds.get(fd as usize) {
             Some(crate::fs::FileDescriptor::Vnode(f)) => Some(f.lock().path.clone()),
             Some(crate::fs::FileDescriptor::MemFd { memfd, .. }) => Some(alloc::format!("/memfd:{} (deleted)", memfd.lock().name)),

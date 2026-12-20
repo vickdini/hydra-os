@@ -169,6 +169,11 @@ impl Table {
     /// Writes way `way` of set `set` (the writer lock held).
     fn write(&self, set: usize, way: usize, vals: &[u64]) {
         let base = (set * WAYS + way) * self.w;
+        // (the same entry again, as most of a fill's records are: no write, so readers on
+        // other CPUs keep their copy of the line and need not retry)
+        if (0..self.w).all(|i| self.words[base + i].load(Ordering::Relaxed) == vals.get(i).copied().unwrap_or(0)) {
+            return;
+        }
         self.seq[set].fetch_add(1, Ordering::Relaxed);
         fence(Ordering::Release);
         for i in 0..self.w {

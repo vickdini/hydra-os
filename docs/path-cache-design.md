@@ -296,3 +296,161 @@ the first fill, so nothing was ever filled; numeric directory names (icon sizes:
 `/usr/share`'s paths) were never recorded because `/dev/pts/N` is served by tty-server for
 some roots — now recorded unless the directory is a `pts` directory of its parent; the small
 4-way tables thrashed on `/usr/share`.
+
+## 7. Follow-up: the workload picture (lead's questions after the first report)
+
+### 7.1 Why wave 21 saw `stat` at 15–28 µs and `open`+`close` at 140–207 µs
+
+21-P's `statbench` and scripts are not in the repository (their worktree is gone), so their
+exact run cannot be repeated. Each suspected cause was tried on its own (2 CPUs, KVM,
+`statbench 2000`, µs per call, median of 5):
+
+| Condition | `stat`, 5 components | `open`+`close` |
+|---|---|---|
+| cache off, no KDE (`linux chroot`) | 5.8–6.1 | 27.5–30.3 |
+| cache off, KDE logged in (same boot, after login) | 5.8–6.0 | 42.8–44.5 |
+| cache off, `linux prof on` | 9.5 | 38.4 |
+| cache off, two CPU-bound loops on the two CPUs | 6.3 | **100** (48–143) |
+| cache off, under `strace -f` | **212** | **403** |
+| cache on, KDE logged in | 1.9–2.0 | 9.6–11.3 |
+| cache on, two CPU-bound loops | 2.0–3.4 | 9.5 |
+| cache on, under `strace -f` | 187 | 330 |
+
+The chroot is no cause: every number above is from a chrooted caller (all of Ubuntu's
+programs are), and the cache answers them since the chroot fix. Two CPUs are no cause
+either: all of these runs have two. KDE alone adds nothing to `stat` and about 15 µs to
+`open` (more objects open, so the linger finds less). Nothing short of `strace` comes near
+15–28 µs for `stat`. A loaded machine comes near 140–207 µs for `open`: every `open` is two
+zfs-server round trips (`open_ref`, `release`), and those queue behind busy CPUs. 21-P had
+VS Code, Antigravity and other Electron apps open and watching their workspace while
+measuring, which fits the `open` figure. The `stat` figure most likely came from a traced or
+loaded run.
+
+21-P's scenarios, rerun with KDE logged in (`inotify-tools` and `git` installed in the VM
+overlay; 5,766 directories in `/usr/share` here, 6,427 in 21-P's larger overlay):
+
+| Scenario | 21-P | cache off | cache on |
+|---|---|---|---|
+| `inotifywait -r /usr/share`, first run after login | 68.8 s | 10.8 s | 10.7 s |
+| the same, second run | — | 5.25 s | **2.97 s** |
+| `find /usr/share -type d`, first after login | 9.2 s | 6.2 s | 6.0 s |
+| `find`, warm | — | 0.78–0.96 s | 0.84–0.88 s |
+| `statbench tree /usr/share w` (what `inotifywait -r` does), warm | — | 1.65 s | **1.27 s** |
+| `git status`, 5,156 tracked files, warm | — | 0.51–0.53 s | 0.53 s |
+| `git add -A` of those files | — | 15.1 s | 16.7 s |
+| `apt-get -s install hello`, first / second | — | 3.7 / 2.0 s | 3.5 / 1.9 s |
+
+The 68.8 s were not reproduced: the same command takes 10.7 s on the first run here. The
+part 22-C can explain is the watch map rebuilt at every new watch (section 5), about 0.2 s
+at 6,000 watches, which is far from enough. The rest was most likely their busy machine
+(see above), with more directories and a disk image 19 GB larger.
+
+### 7.2 Where whole-workload time goes now (`linux prof`, cache on, no KDE)
+
+The kernel profile counts calls that go the ordinary way; calls answered on the lock-free
+path (cache hits, forwarded `stat` misses, `inotify_add_watch`) are not counted, but
+`statbench tree` times each kind of call itself.
+
+| Workload | Total | Where the time goes |
+|---|---|---|
+| `find /usr/share -type d`, first after boot | 7.1 s | `getdents64` 6.0 s (11,480 calls, 526 µs each: zfs-server `readdir` from a cold disk, 675 vectored reads at 6.5 ms) |
+| `statbench tree /usr/share w`, directories warm, files never looked at | 4.5 s | `lstat` misses 3.8 s (71,865 × 53 µs: vfs-server asks zfs-server for each new name and its attributes; little disk), `getdents64` 0.30 s, `open` 0.08–0.15 s, watches 0.08 s |
+| the same, everything warm | 0.75–0.81 s | `getdents64` 0.19–0.25 s, `lstat` 0.24 s (all hits), `open` 0.13 s, watches 0.06 s, the rest the program's own work |
+| `git status`, 5,152 files, warm | 0.30 s (0.53 s in KDE) | file reads 0.14 s (the index and objects, 427 reads at 329 µs), `getdents64` 0.075 s, `openat` 0.035 s, `fstat` 0.03 s; its `lstat`s are hits |
+| `apt-get -s install hello` | 2.5 s | page faults and file reads of the package lists: mapped-file pages from the pool 0.42 s, `read` 0.43 s, 42,000 faults 0.33 s; nothing path-related |
+
+Ranked, with what each costs per call now:
+
+1. **Directory reads** (`getdents64` → zfs-server `readdir`): 520 µs cold, 17–26 µs warm.
+   The biggest cost for first runs of `find`, `inotifywait -r`, IDE indexers.
+2. **First lookups** (path-cache misses that vfs-server must take to zfs-server: a name
+   lookup and an attribute read, about 50 µs, made one at a time: vfs-server has a single
+   request window to zfs-server (`zfs.rs` `TURN`) and zfs-server serves under one lock).
+   This is the cost of every walk over files not seen since boot.
+3. **Disk** (inside 1 and 2): vectored reads of 3–6.5 ms when cold.
+4. **File reads and page faults** (apt, git): not path calls.
+5. **`openat`**: 11–26 µs (opens are not cached; the linger saves the zfs-server round
+   trips of a recently opened object).
+6. **`inotify_add_watch`**: 11–16 µs.
+
+Scheduler hand-offs are not a large item: most wake-ups reach a CPU in under 10 µs
+(`wakeup -> ready`), and ready-to-running stays under 200 µs for 97% of switches in these runs.
+
+A miss also pays for its fill: the kernel spends 3.4–4.3 µs per fill (about 11 records for
+a 5-component path; `linux pcache stats` now shows "fill calls N, X ns each"). On a miss that
+vfs-server can answer from its own cache, that is 18.8 µs against 13.6 µs with the cache
+off (`statbench miss 3000`); on a cold miss (50+ µs) it is noise.
+
+Small fixes made on the way (kernel, `src/compat/linux/vfs.rs` `getdents64`):
+
+- The end of a directory was confirmed with a second `readdir` request after an empty
+  answer. One `getdents64` in three made that extra round trip. An empty answer is now the
+  end, and a non-empty answer that did not fit is `EINVAL`, as before. Requests per call went
+  from 1.5 to 1.0 (34,793 for 23,178 calls before; 11,542 for 11,480 after).
+- A handle opened as a directory no longer asks for the directory's attributes on every
+  call.
+- Fills write only entries that changed. The records for the directories at the start of
+  the path are usually the same as what the table already holds; skipping them leaves those
+  cache lines alone for readers on other CPUs.
+
+Result: warm `statbench tree /usr/share w` takes 0.75–0.81 s, down from 0.93 s (and 1.5 s
+before 22-C). Its `getdents64` part went from 0.38 s to 0.19–0.25 s.
+
+### 7.3 Proposed next steps
+
+| # | Step | Gains | Size (agent-days) |
+|---|---|---|---|
+| 1 | **readdir-plus into the path cache**: zfs-server returns each entry's attributes with a `readdir` (the dnodes of one directory are mostly in the same blocks), the kernel records the names and attributes it listed | The first `lstat` of every listed file becomes a hit: cold `inotifywait -r`, `find -newer`, `ls -l`, git's untracked scan, IDE indexers | 4–6 |
+| 2 | **More than one vfs-server → zfs-server request at a time** (a window per worker instead of the one `TURN`), and read-only zfs-server requests (`lookup`, `getattr`, `readdir`) under a shared lock | Misses and directory reads of parallel programs stop waiting for each other; KDE login, `make -j`, IDEs | 6–10 |
+| 3 | **Kernel-side `open`** of a cached plain path for `O_RDONLY`/`O_PATH`/`O_DIRECTORY` (using the linger's open reference when it holds one) | `open`+`close` from about 10 µs to 2–3 µs | 3–5 |
+| 4 | **Cheaper misses**: the kernel tells vfs-server where its walk stopped, so the fill sends only the missing records, or the fill travels with the reply | Takes most of the 4 µs per miss away | 1 |
+| 5 | **Forgets with the reply**: a KDE login sends about 9,500 forgets, each one a system call by vfs-server | Small (about 10 ms per login) | 1 |
+
+Step 1 is the next one worth doing: it targets the largest cost left for real workloads
+(first walks), and it reuses the fill path that is already there.
+
+### 7.4 KDE login, alternating
+
+`kderep`, one fresh boot each, alternating cache on (with linger) and cache off (`lx.pcache=off+lx.linger=off`), seconds from Enter to the last changed frame:
+
+| Pair | on | off |
+|---|---|---|
+| 1 | 32.4 | 31.8 |
+| 2 | 35.2 | 47.5 |
+| 3 | 31.5 | 33.7 |
+
+The cache costs no login time. The 47.5 s run was slowed by the host, not by its mode:
+everything in it was slower, including work that involves no server (zero-page faults
+14 µs each against 10 µs in all the other runs, disk requests 1.5 ms against 1.25 ms). The
+cache's cost per login is about 13,000 fills at 3.4–4.1 µs (about 50 ms of kernel time),
+13,000 record sets built by vfs-server (about 13 ms), and 9,000–9,600 forgets (about 10 ms).
+Its gain is about 168,000 hits at 3–4 µs saved each (0.6 s of CPU), shared over two CPUs and
+many processes that mostly wait for the disk: 6,100 mapped-file page reads at 0.85–1.1 ms
+(5.2–6.6 s) and 3,600 disk reads at 1.25–1.5 ms (4.5–5.4 s). Neither the cost nor the gain
+shows against a spread of ±2 s between boots (or ±8 s when the host is busy).
+
+### 7.5 `MAP_SHARED|MAP_ANONYMOUS` after `fork` (fixed)
+
+Root cause: `sys_mmap` made a shared anonymous mapping a plain anonymous area
+(`Backing::Anon` with `shared = true`). `Mm::fork` shares only the pages that already have
+a frame. A page touched first after the fork therefore faulted in a new zero frame
+separately in parent and child, so the two never saw each other's writes. Pages written
+before the fork were shared correctly, which is why most programs did not notice. Programs
+that set up a shared page and fork before writing to it do notice: process-shared
+mutexes and flags, PulseAudio-style rings, Chromium/Electron helpers, `pcstorm`.
+
+Fix (`src/compat/linux/mm.rs`, about 20 lines): such a mapping is backed by its own memory
+object (a `MemFd` of the mapping's size), as Linux's `shmem_zero_setup`. All processes then
+map the object's pages; frames are still allocated on first touch. `/proc/<pid>/maps` names
+it `/dev/zero (deleted)`, as Linux does. Linux behaviour that follows:
+
+- `MADV_DONTNEED` keeps the contents.
+- Growing the mapping with `mremap` gives SIGBUS past the original size.
+- userfaultfd registration on it is refused (Linux needs `UFFD_FEATURE_MISSING_SHMEM` for
+  shared memory).
+
+Tests: `tests/linux/shanon_fork_test.c` (`esp/bin/shanon.elf`, 8 checks, prints
+"SHANON ok") passes in the VM. Before the fix, `pcstorm` ran the same check as SHANON's
+first one and printed "shared page after fork: NOT SHARED". Host test
+`mm_syscalls::shared_anonymous_memory_stays_shared_across_fork` fails without the fix and
+passes with it.

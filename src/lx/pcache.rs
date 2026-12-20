@@ -36,6 +36,9 @@ static COPY_FAILS: AtomicU64 = AtomicU64::new(0);
 static STATE_WHY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Whether vfs-server was online at the last look (an offline spell empties the tables).
 static VFS_SEEN: AtomicBool = AtomicBool::new(false);
+/// Fill calls and the time the kernel spent in them (copy-in, parse, writes).
+static FILL_CALLS: AtomicU64 = AtomicU64::new(0);
+static FILL_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Bail reason: the caller's state (another namespace, root, policy, personality).
 const BAIL_STATE: u8 = 8;
@@ -327,9 +330,13 @@ pub fn ctl(a: u64, b: u64, c: u64) -> i64 {
             if off || len > core_::FILL_MAX {
                 return 0;
             }
+            let t0 = crate::arch::pit::now_ns();
             let Ok(buf) = crate::compat::linux::vfs::copy_in(b, len) else { return -14 };
             let mnt = crate::compat::linux::mount::vfs_gen(0).unwrap_or(u64::MAX);
-            x86_64::instructions::interrupts::without_interrupts(|| k.fill(&buf, c, mnt)) as i64
+            let n = x86_64::instructions::interrupts::without_interrupts(|| k.fill(&buf, c, mnt)) as i64;
+            FILL_CALLS.fetch_add(1, Ordering::Relaxed);
+            FILL_NS.fetch_add(crate::arch::pit::now_ns().saturating_sub(t0), Ordering::Relaxed);
+            n
         }
         LX_PC_FORGET_NAME => {
             if len > 255 {
@@ -423,6 +430,10 @@ pub fn summary() -> alloc::string::String {
         k.stats.miss[3].load(Ordering::Relaxed),
         k.stats.miss[4].load(Ordering::Relaxed)
     ) + &alloc::format!(
+        " (fill calls {}, {} ns each)",
+        FILL_CALLS.load(Ordering::Relaxed),
+        FILL_NS.load(Ordering::Relaxed) / FILL_CALLS.load(Ordering::Relaxed).max(1)
+    ) + &alloc::format!(
         " (state: flags {} ns {} root-mnt {} cwd-mnt {} pers {} redir {})",
         STATE_WHY[0].load(Ordering::Relaxed),
         STATE_WHY[1].load(Ordering::Relaxed),
@@ -435,7 +446,7 @@ pub fn summary() -> alloc::string::String {
 
 /// Clears the counters.
 pub fn reset_stats() {
-    for c in [&HITS, &MISSES, &NEG_HITS, &NOT_TRIED, &COPY_FAILS] {
+    for c in [&HITS, &MISSES, &NEG_HITS, &NOT_TRIED, &COPY_FAILS, &FILL_CALLS, &FILL_NS] {
         c.store(0, Ordering::Relaxed);
     }
     for c in STATE_WHY.iter().chain(BAILS.iter()) {

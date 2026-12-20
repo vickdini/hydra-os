@@ -1672,9 +1672,9 @@ fn getdents64(fd: i32, buf: u64, count: usize) -> i64 {
         Some(f) => f,
         None => return if fd_exists(fd) { ENOTDIR } else { EBADF },
     };
-    let (ino, cookie) = {
+    let (ino, cookie, is_dir) = {
         let f = file.lock();
-        (f.ino, f.offset)
+        (f.ino, f.offset, f.is_dir)
     };
     // wave11 GF: a `/dev/pts` directory: tty-server lists its slaves (the pool's directory is
     // empty); the offset is the entry index
@@ -1695,15 +1695,20 @@ fn getdents64(fd: i32, buf: u64, count: usize) -> i64 {
             Err(e) => e,
         };
     }
-    match ZfsClient::getattr(ino) {
-        Ok(a) if a.is_dir() => {}
-        Ok(_) => return ENOTDIR,
-        Err(e) => return e,
+    // (w22-c: a handle opened as a directory stays one: no attribute request per call)
+    if !is_dir {
+        match ZfsClient::getattr(ino) {
+            Ok(a) if a.is_dir() => {}
+            Ok(_) => return ENOTDIR,
+            Err(e) => return e,
+        }
     }
     let entries = match ZfsClient::readdir(ino, cookie, (count / 24).max(1)) {
         Ok(e) => e,
         Err(e) => return e,
     };
+    // (w22-c: whether zfs-server had anything at the cookie; an empty answer is the end)
+    let any = !entries.is_empty();
     let mut out: Vec<u8> = Vec::with_capacity(count);
     let mut next = cookie;
     for e in entries {
@@ -1724,9 +1729,9 @@ fn getdents64(fd: i32, buf: u64, count: usize) -> i64 {
         return EINVAL;
     }
     if out.is_empty() {
-        // Either the end of the directory or a buffer too small for the next entry
-        let more = ZfsClient::readdir(ino, cookie, 1).map(|v| !v.is_empty()).unwrap_or(false);
-        return if more { EINVAL } else { 0 };
+        // Either the end of the directory or a buffer too small for the next entry (w22-c:
+        // known from the answer above; asking again cost a third request per directory)
+        return if any { EINVAL } else { 0 };
     }
     if let Err(e) = copy_out(buf, &out) {
         return e;

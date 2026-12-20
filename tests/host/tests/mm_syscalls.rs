@@ -86,6 +86,31 @@ fn anonymous_mappings() {
     });
 }
 
+/// w22-c: a MAP_SHARED|MAP_ANONYMOUS page first touched after fork is the same page in
+/// parent and child (each got its own zero page before), and MADV_DONTNEED keeps it.
+#[test]
+fn shared_anonymous_memory_stays_shared_across_fork() {
+    with_mm(|mm| {
+        let s = sys_mmap(mm, 0, 2 * P, RW, MAP_ANONYMOUS | MAP_SHARED, -1, 0) as u64;
+        // (page 0 touched before the fork, page 1 not)
+        mm.lock().write_bytes(s, b"pre").unwrap();
+        let child = hydra_hosttests::sync::YieldLock::new(mm.lock().fork().unwrap());
+        child.lock().write_bytes(s + P, b"kid").unwrap();
+        assert_eq!(peek(mm, s + P, 3), b"kid", "the parent sees the child's write to an untouched page");
+        mm.lock().write_bytes(s, b"par").unwrap();
+        assert_eq!(peek(&child, s, 3), b"par", "the child sees the parent's write");
+        assert_eq!(sys_madvise(mm, s, 2 * P, MADV_DONTNEED), 0);
+        assert_eq!(peek(mm, s + P, 3), b"kid", "MADV_DONTNEED keeps shared contents (Linux shmem)");
+        // private anonymous memory stays private
+        let p = sys_mmap(mm, 0, P, RW, ANON_PRIVATE, -1, 0) as u64;
+        let child2 = hydra_hosttests::sync::YieldLock::new(mm.lock().fork().unwrap());
+        child2.lock().write_bytes(p, b"own").unwrap();
+        assert_eq!(peek(mm, p, 3), [0; 3]);
+        drop(child2);
+        drop(child);
+    });
+}
+
 #[test]
 fn map_32bit_places_mappings_in_the_low_window() {
     // Below 2 GiB: Hydra's low user window [64 KiB, 1 GiB) (Linux uses [1 GiB, 2 GiB),
