@@ -454,3 +454,41 @@ Tests: `tests/linux/shanon_fork_test.c` (`esp/bin/shanon.elf`, 8 checks, prints
 first one and printed "shared page after fork: NOT SHARED". Host test
 `mm_syscalls::shared_anonymous_memory_stays_shared_across_fork` fails without the fix and
 passes with it.
+
+### 7.6 Review round 1 fixes
+
+- **IN_OPEN with the incremental watch map** (after the merge with 22-S): a new watch whose
+  mask has `IN_OPEN` now also sets `LX_NOTIFY_FAN` (and `FAN_ANY`), as the full `publish`
+  does. A changed mask on an existing watch republishes the whole map, so `IN_OPEN` can come
+  or go.
+- **Lingering open references:**
+  - The reference counts and the lingering table now change under one lock. Before, a last
+    close racing an open on another CPU could lose one `FS_RELEASE`.
+  - A release of an object whose reference already lingers gives that release back.
+  - The 2 s is now a real expiry. A time-ordered queue is checked on every open and close,
+    and `txgd` checks it every 5 s, so an idle system keeps nothing longer than about 7 s.
+  - `rmdir` through vfs-server reports the directory gone, so its reference goes back at
+    once.
+  - Every pool commit (`sync`, shutdown, trial and admin commits) and every snapshot gives
+    all lingering references back first. There is no export path in the kernel's client.
+- **Path cache:**
+  - `linux pcache flush/on/off` empty the tables 64 sets at a time, with interrupts off only
+    for each piece; the epochs forget everything at once first.
+  - Making the tables at run time (`linux pcache on` after `lx.pcache=off`) can fail: the
+    cache then stays off and says so. It no longer panics.
+  - `vfs_online` runs its forget with interrupts off, like the other writers.
+  - A name record with child or directory `u64::MAX` is not kept, so it can never read back
+    as a negative entry.
+  - The checks vfs-server makes before its walk now make the kernel pass the call on, so the
+    errno is the service's (`tests/linux/pcerrno_test.c`). These are an access mode beyond
+    R/W/X, a `readlink` of size 0, and a component longer than 255 bytes anywhere in the
+    path. On the last one, vfs-server says ENAMETOOLONG where Linux says EACCES behind an
+    unsearchable directory; that difference was there before.
+- **Not changed, documented:**
+  - A change the kernel makes through its own client forgets here at once and again when
+    vfs-server mirrors it. A name change by the kernel (`ino` 0) forgets all names, because
+    the kernel does not know which directory changed. Such changes are rare next to
+    vfs-server's own (most name changes go through vfs-server, which forgets one name or one
+    directory), so the hit rate cost is small: KDE logins keep a 92% hit rate.
+  - Growing a shared anonymous mapping with `mremap` gives SIGBUS past its original size, as
+    on Linux (section 7.5).

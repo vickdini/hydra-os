@@ -638,3 +638,47 @@ fn tree_sweep_fits_the_x8_tables() {
     }
     assert!(misses[1] < paths.len() / 20, "misses {:?} of {}", misses, paths.len());
 }
+
+/// Review L2: emptying in pieces forgets everything at once (the epochs), then empties
+/// every way through the piece runner; the fallible constructor gives tables.
+#[test]
+fn clear_in_pieces_forgets_at_once_and_empties_every_way() {
+    let c = tree();
+    let w = root_who();
+    assert_eq!(ok_ino(c.walk(&w, 0, 0, b"/usr/bin/ls", true)), 12);
+    let pieces = std::cell::Cell::new(0usize);
+    let checked = std::cell::Cell::new(false);
+    c.clear_in_pieces(64, &|f| {
+        if !checked.get() {
+            // (before the first piece runs: nothing is answered already)
+            assert_eq!(c.walk(&w, 0, 0, b"/usr/bin/ls", true), Err(Why::Miss));
+            checked.set(true);
+        }
+        pieces.set(pieces.get() + 1);
+        f();
+    });
+    let sets = c.name_capacity() / 8;
+    assert!(pieces.get() >= sets / 64, "{} pieces", pieces.get());
+    assert_eq!(c.name(ROOT, b"usr"), Got::No);
+    assert_eq!(c.attr(12), Got::No);
+    // filled again afterwards as before
+    assert_eq!(tree_into(&c), 17);
+    assert_eq!(ok_ino(c.walk(&w, 0, 0, b"/usr/bin/ls", true)), 12);
+    assert!(Cache::try_sized(2).is_some());
+}
+
+fn tree_into(c: &Cache) -> usize {
+    F::new().attr(at(ROOT, DIR)).name(ROOT, "usr", Some(10)).attr(at(10, DIR)).name(10, "bin", Some(11)).attr(at(11, DIR)).name(11, "ls", Some(12)).attr(at(12, REG))
+        .name(10, "lnk", Some(13)).attr(at(13, LNK)).link(13, "bin").name(10, "abs", Some(14)).attr(at(14, LNK)).link(14, "/usr/bin/ls")
+        .name(10, "loop", Some(15)).attr(at(15, LNK)).link(15, "loop").name(10, "nope", None).into(c)
+}
+
+/// Review L5: a record naming child u64::MAX (the table's "no such name") is not kept, so
+/// it can never read back as a negative entry.
+#[test]
+fn a_child_of_u64_max_is_not_kept() {
+    let c = Cache::new();
+    F::new().attr(at(ROOT, DIR)).name(ROOT, "x", Some(u64::MAX)).name(u64::MAX, "y", Some(5)).into(&c);
+    assert_eq!(c.name(ROOT, b"x"), Got::No);
+    assert_eq!(c.name(u64::MAX, b"y"), Got::No);
+}

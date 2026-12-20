@@ -50,22 +50,31 @@ const AT_EACCESS: u64 = 0x200;
 const AT_EMPTY_PATH: u64 = 0x1000;
 const EINVAL: i64 = -22;
 
-/// The tables, made at the first use.
-fn cache() -> &'static Cache {
-    CACHE.call_once(|| {
-        // (4 MiB of tables per step: x8 (32 MiB: 262,144 names, 131,072 attributes) with a
-        // heap of 640 MiB or more, i.e. 4 GB of memory or more)
-        let (lo, hi) = crate::memory::heap::range();
-        let heap = hi.saturating_sub(lo) as usize;
-        Cache::sized(if heap >= 640 << 20 { 8 } else if heap >= 384 << 20 { 4 } else if heap >= 256 << 20 { 2 } else { 1 })
-    })
+/// The tables, made at the first use; `None` when their memory is not there (review L2:
+/// `linux pcache on` after a boot with `lx.pcache=off` makes them at run time).
+fn cache() -> Option<&'static Cache> {
+    CACHE
+        .try_call_once(|| {
+            // (4 MiB of tables per step: x8 (32 MiB: 262,144 names, 131,072 attributes) with
+            // a heap of 640 MiB or more, i.e. 4 GB of memory or more)
+            let (lo, hi) = crate::memory::heap::range();
+            let heap = hi.saturating_sub(lo) as usize;
+            Cache::try_sized(if heap >= 640 << 20 { 8 } else if heap >= 384 << 20 { 4 } else if heap >= 256 << 20 { 2 } else { 1 }).ok_or(())
+        })
+        .ok()
 }
 
 /// Makes the tables (at boot, with interrupts on: 4 to 32 MiB).
 pub fn init() {
-    if ON.load(Ordering::Acquire) {
-        let _ = cache();
+    if ON.load(Ordering::Acquire) && cache().is_none() {
+        ON.store(false, Ordering::Release);
+        crate::kprintln!("[lx] path cache: no memory for its tables, off");
     }
+}
+
+/// Empties the tables a piece at a time, interrupts off only for each piece (64 sets).
+fn clear_pieces(c: &Cache) {
+    c.clear_in_pieces(64, &|f| x86_64::instructions::interrupts::without_interrupts(f));
 }
 
 /// The boot words: `lx.pcache=off`.
@@ -79,18 +88,29 @@ pub fn boot_words(words: &[u8]) {
 
 /// Switches the cache on or off (off: emptied, nothing answered or filled).
 pub fn set_on(on: bool) {
-    ON.store(on, Ordering::Release);
     if let Some(c) = CACHE.get() {
-        x86_64::instructions::interrupts::without_interrupts(|| c.clear());
+        // (off: nothing answered from now, then emptied; on: emptied first, so nothing kept
+        // from before the off spell is ever answered)
+        if !on {
+            ON.store(false, Ordering::Release);
+        }
+        clear_pieces(c);
+        if on {
+            ON.store(true, Ordering::Release);
+        }
     } else if on {
-        let _ = cache();
+        if cache().is_some() {
+            ON.store(true, Ordering::Release);
+        } else {
+            crate::kprintln!("[lx] path cache: no memory for its tables, stays off");
+        }
     }
 }
 
 /// Empties the tables.
 pub fn flush() {
     if let Some(c) = CACHE.get() {
-        x86_64::instructions::interrupts::without_interrupts(|| c.clear());
+        clear_pieces(c);
     }
 }
 
@@ -171,6 +191,19 @@ pub fn answer(c: &LxCall) -> Outcome {
     let mut path = [0u8; core_::PATH_KEPT];
     let Some(n) = super::copy::read_user_str_nofault(path_ptr, &mut path) else { return bail(core_::BAIL_LONG) };
     let path = &path[..n];
+    // (review L3: what vfs-server checks before its walk, the service answers, so the errno
+    // is its own whatever the walk would meet: a mode beyond R/W/X, a readlink of size 0, a
+    // component longer than 255 bytes anywhere in the path)
+    let early = match nr {
+        21 => a[1] as u32 & !7 != 0,
+        269 | 439 => a[2] as u32 & !7 != 0,
+        89 => a[2] == 0,
+        267 => a[3] == 0,
+        _ => false,
+    };
+    if early || path.split(|&b| b == b'/').any(|c| c.len() > 255) {
+        return bail(BAIL_OTHER);
+    }
     if path.is_empty() {
         // `fstatat(fd, "", AT_EMPTY_PATH)`, `statx(fd, "", AT_EMPTY_PATH)`: the descriptor's
         // own object (a pool object vfs-server holds a handle of)
@@ -382,7 +415,7 @@ pub fn vfs_online(online: bool) {
     let was = VFS_SEEN.swap(online, Ordering::AcqRel);
     if online && !was {
         if let Some(k) = CACHE.get() {
-            k.forget_all();
+            x86_64::instructions::interrupts::without_interrupts(|| k.forget_all());
         }
     }
 }

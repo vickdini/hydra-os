@@ -641,6 +641,9 @@ impl ZfsClient {
     pub fn sync() -> Result<(), &'static str> {
         // What shared mappings wrote to cached files first
         crate::compat::linux::mm::cache_flush();
+        // wave22 22-C: lingering open references go back first (the commit then frees what
+        // only they kept: shutdown, `sync`, the trial and admin commits come through here)
+        crate::fs::zfs::linger_flush();
         with_server(|s| s.sync().map(|_| ())).map_err(errno_str)
     }
 
@@ -752,6 +755,7 @@ impl ZfsClient {
     /// Returns a static error string if `dataset_id` is out of range or the commit fails.
     pub fn snapshot(dataset_id: usize) -> Result<u64, &'static str> {
         let name = alloc::format!("snap{}", crate::arch::rtc::now().0);
+        crate::fs::zfs::linger_flush(); // wave22 22-C: unlinked files freed before the snapshot
         with_server(|s| s.snapshot(dataset_id, &name)).map_err(errno_str)
     }
 
@@ -1344,6 +1348,7 @@ pub fn start_txg_sync() {
 fn txgd_main() {
     loop {
         crate::task::sleep_ms(TXG_TIMEOUT_SECS * 1000);
+        crate::fs::zfs::linger_expire(); // wave22 22-C: references whose time is up
         ZfsClient::sync_if_dirty();
     }
 }

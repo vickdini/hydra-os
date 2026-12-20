@@ -129,10 +129,16 @@ struct Table {
 }
 
 impl Table {
-    fn new(sets: usize, w: usize) -> Self {
-        let words = (0..sets * WAYS * w).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice();
-        let seq = (0..sets).map(|_| AtomicU32::new(0)).collect::<Vec<_>>().into_boxed_slice();
-        Self { words, seq, sets, w }
+    /// The table, or `None` when the memory is not there (review L2: a table made at run
+    /// time must not panic the kernel).
+    fn try_new(sets: usize, w: usize) -> Option<Self> {
+        let mut words = Vec::new();
+        words.try_reserve_exact(sets * WAYS * w).ok()?;
+        words.extend((0..sets * WAYS * w).map(|_| AtomicU64::new(0)));
+        let mut seq = Vec::new();
+        seq.try_reserve_exact(sets).ok()?;
+        seq.extend((0..sets).map(|_| AtomicU32::new(0)));
+        Some(Self { words: words.into_boxed_slice(), seq: seq.into_boxed_slice(), sets, w })
     }
 
     /// Looks for the entry of set `set` that `hit` accepts (given a way's word reader) and
@@ -188,7 +194,12 @@ impl Table {
     }
 
     fn clear(&self) {
-        for s in 0..self.sets {
+        self.clear_sets(0, self.sets);
+    }
+
+    /// Empties sets `from..to` (the writer lock held).
+    fn clear_sets(&self, from: usize, to: usize) {
+        for s in from..to.min(self.sets) {
             self.seq[s].fetch_add(1, Ordering::Relaxed);
             fence(Ordering::Release);
             for i in 0..WAYS * self.w {
@@ -347,12 +358,20 @@ impl Cache {
 
     /// Empty tables `x` times the small size (`x` a power of two).
     pub fn sized(x: usize) -> Self {
+        Self::try_sized(x).expect("path cache tables")
+    }
+
+    /// [`Self::sized`], or `None` when the memory for the tables is not there.
+    pub fn try_sized(x: usize) -> Option<Self> {
         let x = x.max(1).next_power_of_two();
-        Self {
-            names: Table::new(NAME_SETS * x, NW),
-            attrs: Table::new(ATTR_SETS * x, AW),
-            links: Table::new(LINK_SETS * x, LW),
-            dirgen: (0..DIRGENS).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice(),
+        let mut dirgen = Vec::new();
+        dirgen.try_reserve_exact(DIRGENS).ok()?;
+        dirgen.extend((0..DIRGENS).map(|_| AtomicU64::new(0)));
+        Some(Self {
+            names: Table::try_new(NAME_SETS * x, NW)?,
+            attrs: Table::try_new(ATTR_SETS * x, AW)?,
+            links: Table::try_new(LINK_SETS * x, LW)?,
+            dirgen: dirgen.into_boxed_slice(),
             names_epoch: AtomicU64::new(1),
             attrs_epoch: AtomicU64::new(1),
             gen: AtomicU64::new(1),
@@ -360,7 +379,7 @@ impl Cache {
             mnt_gen: AtomicU64::new(u64::MAX),
             w: spin::Mutex::new(WState { ring: [Forget::None; RING], rr: 0 }),
             stats: Stats::default(),
-        }
+        })
     }
 
     /// Name entries the tables hold at most.
@@ -490,7 +509,7 @@ impl Cache {
     }
 
     fn put_name(&self, st: &mut WState, dir: u64, name: &[u8], child: Option<u64>) {
-        if name.len() > NAME_MAX_KEPT || name.is_empty() || dir == 0 || child == Some(0) {
+        if name.len() > NAME_MAX_KEPT || name.is_empty() || dir == 0 || child == Some(0) || child == Some(NEG) || dir == NEG {
             return;
         }
         let set = self.name_set(dir, name);
@@ -635,6 +654,25 @@ impl Cache {
         self.note(&mut st, Forget::All);
         self.names_epoch.fetch_add(1, Ordering::AcqRel);
         self.attrs_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Empties the tables a piece at a time (review L2: no multi-millisecond stretch with
+    /// the writer lock held): everything is forgotten at once by the epochs, then the ways
+    /// are emptied `chunk` sets at a time, each piece through `piece` (the kernel runs it with
+    /// interrupts off) with the writer lock taken for that piece only.
+    pub fn clear_in_pieces(&self, chunk: usize, piece: &dyn Fn(&dyn Fn())) {
+        self.forget_all();
+        let chunk = chunk.max(1);
+        for t in [&self.names, &self.attrs, &self.links] {
+            let mut from = 0;
+            while from < t.sets {
+                piece(&|| {
+                    let _st = self.w.lock();
+                    t.clear_sets(from, from + chunk);
+                });
+                from += chunk;
+            }
+        }
     }
 
     /// Empties the tables (the epochs would do; this also frees the ways).

@@ -6,3 +6,4 @@ pub fn linger_flush() {}
 pub fn linger_summary() -> alloc::string::String {
     alloc::string::String::from("open references linger off (host)")
 }
+pub fn linger_expire() {}

@@ -267,9 +267,14 @@ fn publish(st: &State) {
 /// A new inotify watch on `ino` (the state's lock held): its bit in the kernel's map and
 /// `LX_NOTIFY_INO` in the word, instead of [`publish`]'s rebuild from every watch (which made
 /// `inotifywait -r` quadratic: 40 us per watch at 5,700 watches). Bits are only added here;
-/// removals rebuild the map.
-fn publish_watch(ino: u64) {
+/// removals rebuild the map. A watch whose mask has `IN_OPEN` also sets `LX_NOTIFY_FAN`
+/// (and [`FAN_ANY`]), as [`publish`] does: the kernel's open events make its `IN_OPEN`.
+fn publish_watch(ino: u64, mask: u32) {
     ACTIVE.store(true, Ordering::Release);
+    let fan = in_wants_open(mask);
+    if fan {
+        FAN_ANY.store(true, Ordering::Release);
+    }
     let win = WIN.load(Ordering::Acquire);
     if win == 0 {
         return;
@@ -282,7 +287,7 @@ fn publish_watch(ino: u64) {
         core::ptr::write_volatile(p, core::ptr::read_volatile(p) | 1 << (b % 8));
         core::sync::atomic::fence(Ordering::SeqCst);
         let w = (win as *mut u64).add(LX_NOTES_OFF / 8 + LX_NOTES_SVCWORD);
-        core::ptr::write_volatile(w, core::ptr::read_volatile(w) | LX_NOTIFY_INO);
+        core::ptr::write_volatile(w, core::ptr::read_volatile(w) | LX_NOTIFY_INO | if fan { LX_NOTIFY_FAN } else { 0 });
     }
 }
 // wave22 22-C end
@@ -634,7 +639,9 @@ fn add_watch(cx: &Cx) -> Result<i64, i64> {
         let m = g.watches.get(&wd).map_or(0, |w| w.mask);
         st.keep((slot, 1, wd as u32 as u64), KRec::InWatch { slot, wd, ino, mask: m });
         if new {
-            publish_watch(ino); // wave22 22-C: one bit, not the whole map again
+            publish_watch(ino, m); // wave22 22-C: one bit, not the whole map again
+        } else {
+            publish(st); // (an existing watch's mask changed: IN_OPEN may have come or gone)
         }
         Ok(wd as i64)
     })
@@ -664,7 +671,9 @@ fn kq_watch(cx: &Cx) -> Result<i64, i64> {
         let m = g.watches.get(&wd).map_or(0, |w| w.mask);
         st.keep((slot, 1, wd as u32 as u64), KRec::InWatch { slot, wd, ino, mask: m });
         if new {
-            publish_watch(ino); // wave22 22-C: one bit, not the whole map again
+            publish_watch(ino, m); // wave22 22-C: one bit, not the whole map again
+        } else {
+            publish(st); // (an existing watch's mask changed: IN_OPEN may have come or gone)
         }
         Ok(wd as i64)
     })
