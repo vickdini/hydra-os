@@ -17,13 +17,55 @@
 #   systemctl reboot|poweroff|halt [-f] [-i] [--no-wall] [--no-block]
 #
 # -f (force) is the reboot system call at once, as before (systemctl's own halt_now, after a
-# sync). Without hydra-logind (no desktop started), the same. Everything else (other systemctl
-# verbs, --help, -w) goes to systemctl unchanged.
+# sync). Without hydra-logind (no desktop started), the same. `systemctl --user enable --now`
+# and `disable --now` are two steps (user_now); everything else (other systemctl verbs,
+# --help, -w) goes to systemctl unchanged.
 REAL=/usr/bin/systemctl
 # (the name it was started as: its link's, or HYDRA_POWER_AS from /usr/local/bin's scripts)
 name=${HYDRA_POWER_AS:-${0##*/}}
 unset HYDRA_POWER_AS
 real() { exec -a "$1" "$REAL" "${@:2}"; }
+
+# wave 22 (22-S): `systemctl --user enable|disable|reenable|mask --now UNIT...`. Without
+# systemd (no /run/systemd/system) systemctl makes the links itself but says "Cannot enable
+# unit with --now when systemd is not running, ignoring." and starts nothing, though the
+# user's manager (hydra-systemd-user) answers `systemctl --user start|stop`: the two steps
+# here. `systemctl --user status UNIT` adds the unit's recent output. Returns for every
+# other command.
+user_now() {
+    local a user=0 now=0 verb="" units=() rest=()
+    for a in "$@"; do
+        case $a in
+        --user) user=1; rest+=("$a") ;;
+        --now) now=1 ;;
+        -*) rest+=("$a") ;;
+        *)
+            if [ -z "$verb" ]; then verb=$a; else units+=("${a##*/}"); fi
+            rest+=("$a")
+            ;;
+        esac
+    done
+    [ $user = 1 ] && [ ${#units[@]} -gt 0 ] || return 0
+    # (status: the unit's recent output after systemctl's own lines, from the manager's log,
+    # as systemd shows its journal's last lines)
+    if [ "$verb" = status ]; then
+        local rc=0 u f dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hydra-systemd/log
+        "$REAL" "$@" || rc=$?
+        for u in "${units[@]}"; do
+            case "$u" in *.*) ;; *) u=$u.service ;; esac
+            f=$dir/$u.log
+            [ -s "$f" ] && { echo; echo "Recent output of $u (journalctl --user -u $u):"; tail -n 10 "$f"; }
+        done
+        exit $rc
+    fi
+    [ $now = 1 ] || return 0
+    case $verb in
+    enable | reenable) "$REAL" "${rest[@]}" && exec "$REAL" --user start "${units[@]}" ;;
+    disable | mask) "$REAL" "${rest[@]}" && exec "$REAL" --user stop "${units[@]}" ;;
+    *) return 0 ;;
+    esac
+    exit
+}
 
 # A shutdown planned with a time is a process group of its own (setsid: bash and its sleep);
 # /run/hydra/shutdown.pid names it. Ends it, the sleep too; false when none is planned.
@@ -90,6 +132,7 @@ shutdown)
     when=${args[0]:-+1}
     ;;
 systemctl)
+    user_now "$@"
     # The first word that is not an option is the verb
     v=""
     for a in "$@"; do

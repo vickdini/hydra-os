@@ -868,6 +868,35 @@ fi
     if let Some(sysuser) = boot_binary(s, "/bin/hydra-systemd-user.elf") {
         t.file_bytes(s, "/usr/libexec/hydra-systemd-user", &sysuser, 0o755)?;
     }
+    // w22-s: the same manager starts the user's own systemd units (`systemctl --user enable`,
+    // e.g. OneDrive's) at login and stops them when the last session ends; the desktop's start
+    // and end start and stop graphical-session.target's; `journalctl --user -u UNIT` shows a
+    // unit's recent output (its log in $XDG_RUNTIME_DIR/hydra-systemd/log; everything else
+    // goes to the real journalctl). docs/systemd-user-units.md
+    t.file(
+        s,
+        "/etc/xdg/autostart/hydra-graphical-session.desktop",
+        "[Desktop Entry]
+# Written by Hydra: graphical-session.target's user units (no systemd starts them)
+Type=Application
+Name=graphical-session.target
+Exec=/usr/libexec/hydra-systemd-user --graphical
+TryExec=/usr/libexec/hydra-systemd-user
+NoDisplay=true
+X-KDE-autostart-phase=2
+",
+    )?;
+    t.file_bytes(
+        s,
+        "/etc/xdg/plasma-workspace/shutdown/hydra-graphical-session-end.sh",
+        b"#!/bin/sh
+# Written by Hydra (w22-s): the units of graphical-session.target stop with the desktop
+/usr/libexec/hydra-systemd-user --graphical-end 2>/dev/null
+:
+",
+        0o755,
+    )?;
+    t.file_bytes(s, "/usr/local/bin/journalctl", include_bytes!("../../../userland/hydra-logind/hydra-journalctl"), 0o755)?;
 
     t.file_bytes(
         s,

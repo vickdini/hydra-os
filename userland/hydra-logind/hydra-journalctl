@@ -1,0 +1,55 @@
+#!/bin/bash
+# /usr/local/bin/journalctl on Hydra (wave 22, 22-S): `journalctl --user -u UNIT` shows the
+# recent output of the user's units, which hydra-systemd-user (the systemd user manager's
+# stand-in) keeps in $XDG_RUNTIME_DIR/hydra-systemd/log/UNIT.log (the program's stdout and
+# stderr plus the manager's own lines; the last 1 MiB and the 1 MiB before it, UNIT.log.old,
+# gone at reboot). Everything else goes to the real journalctl.
+# Understood: --user, -u/--unit UNIT (several), -n/--lines N, -f/--follow, -e/--pager-end,
+# --no-pager, -b/--boot, -q, -o cat/short (others are ignored).
+real=/usr/bin/journalctl
+user=0 follow=0 lines= units=() other=0
+args=("$@")
+while [ $# -gt 0 ]; do
+    case "$1" in
+    --user) user=1 ;;
+    -u | --unit) units+=("$2"); shift ;;
+    -u?*) units+=("${1#-u}") ;;
+    --unit=*) units+=("${1#--unit=}") ;;
+    -n | --lines) lines=$2; shift ;;
+    -n?*) lines=${1#-n} ;;
+    --lines=*) lines=${1#--lines=} ;;
+    -f | --follow) follow=1 ;;
+    -e | --pager-end) [ -z "$lines" ] && lines=1000 ;;
+    -fu) follow=1; units+=("$2"); shift ;;
+    -eu) [ -z "$lines" ] && lines=1000; units+=("$2"); shift ;;
+    --no-pager | -q | --quiet | -b | --boot | --no-hostname | -a | --all | -x | --catalog) ;;
+    -o | --output) shift ;;
+    -o?* | --output=* | -b?* | --boot=*) ;;
+    *) other=1 ;;
+    esac
+    shift
+done
+if [ $user = 0 ] || [ ${#units[@]} = 0 ] || [ $other = 1 ]; then
+    exec "$real" "${args[@]}"
+fi
+dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hydra-systemd/log
+files=()
+for u in "${units[@]}"; do
+    case "$u" in *.*) ;; *) u=$u.service ;; esac
+    found=0
+    for f in "$dir"/$u.log; do
+        [ -e "$f" ] || continue
+        found=1
+        [ -e "$f.old" ] && files+=("$f.old")
+        files+=("$f")
+    done
+    [ $found = 1 ] || echo "-- No entries for $u (Hydra keeps the output of user units in $dir) --" >&2
+done
+[ ${#files[@]} = 0 ] && exit 0
+if [ $follow = 1 ]; then
+    exec tail -n "${lines:-10}" -F "${files[@]}"
+elif [ -n "$lines" ]; then
+    cat "${files[@]}" | tail -n "$lines"
+else
+    cat "${files[@]}"
+fi
