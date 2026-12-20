@@ -422,6 +422,15 @@ impl Ap {
         ok
     }
 
+    /// Message 4 for the message 3 with replay counter `replay`.
+    fn on_msg4_at(&mut self, f: &[u8], replay: u64) -> bool {
+        let now = self.replay;
+        self.replay = replay;
+        let ok = self.on_msg4(f);
+        self.replay = now;
+        ok
+    }
+
     fn group1(&mut self, id: u8, gtk: Vec<u8>) -> Vec<u8> {
         self.replay += 1;
         self.gtk_id = id;
@@ -913,7 +922,7 @@ fn wpa2_wrong_passphrase() {
     assert!(l.last_error.contains("wrong passphrase? trying once more"), "{}", l.last_error);
     assert!(l.psk.is_some(), "one refused handshake is not enough to give the PMK up (review 1 M3)");
     assert!(!l.need_key);
-    assert!(l.rejoin_soon, "tried again soon");
+    assert_eq!(l.rejoin_ms, Some(2000), "tried again soon");
     assert!(!c.tx_on);
     assert_eq!(c.cam_used, 0);
     // the second refused handshake in a row: the PMK is forgotten, wifi connect asks again
@@ -995,7 +1004,7 @@ fn wpa2_handshake_timeouts() {
     }
     assert!(!l.connected());
     assert!(l.last_error.contains("no message 3") && l.last_error.contains("passphrase is kept"), "{}", l.last_error);
-    assert!(l.psk.is_some() && !l.need_key && l.rejoin_soon);
+    assert!(l.psk.is_some() && !l.need_key && l.rejoin_ms == Some(2000));
     assert_eq!(l.wrong_tries, 0);
     // message 1 repeated: the SNonce stays, so a message 3 for either message 2 works
     let mut ap = Ap::new(PASS, ieee80211::CIPHER_CCMP);
@@ -1047,7 +1056,7 @@ fn wpa2_replayed_and_retransmitted_message_3() {
     l.on_frame_rx(&mut c, &f, None, d, 1300);
     let out = sta_eapol(&c, &ap, at);
     assert_eq!(out.len(), 1);
-    assert!(out[0].1, "now protected: the pairwise key is installed");
+    assert!(!out[0].1, "message 3 came unprotected: so does message 4 (review 2 L1)");
     assert!(ap.on_msg4(&out[0].0));
     assert_eq!(cam_writes(&c), writes, "no key installed twice");
     // (review 1 L3: a retransmitted message 3 is no rekey)
@@ -1057,7 +1066,7 @@ fn wpa2_replayed_and_retransmitted_message_3() {
     l.send_eth(&mut c, &eth(HOST, ME, 0x0800, b"y"), 1400);
     let pk = sent(&c, at);
     let f = frame_of(&pk[0]);
-    assert!(crypto::ccmp_pn(&f[26..34]).unwrap().0 > 2, "packet numbers go on");
+    assert_eq!(crypto::ccmp_pn(&f[26..34]).unwrap().0, 2, "packet numbers go on (no reset to 1)");
     // a forged message 3 (bad MIC) is dropped
     let mut m3c = ap.msg3();
     let n = m3c.len();
@@ -1596,7 +1605,7 @@ fn review1_l2_unprotected_eapol_after_the_ptk() {
     l.on_frame_rx(&mut c, &f, None, d, 2110);
     let out = sta_eapol(&c, &ap, at);
     assert_eq!(out.len(), 1, "message 4 again");
-    assert!(out[0].1, "protected with the new key (wpa_supplicant's way)");
+    assert!(!out[0].1, "unprotected, as message 3 came (review 2 L1: the AP has no key yet)");
     // much later, an unprotected message 3 is not taken
     let at = c.hw.bus.trace.len();
     let m3c = ap.msg3();
@@ -1605,7 +1614,8 @@ fn review1_l2_unprotected_eapol_after_the_ptk() {
     assert!(sta_eapol(&c, &ap, at).is_empty());
     // a forged unprotected message 1 once the link is up: dropped, no rekey starts, the
     // link stays
-    ap.protect = true; // (the AP got the protected message 4 after all)
+    assert!(ap.on_msg4_at(&out[0].0, ap.replay - 1));
+    ap.protect = true; // (the AP got message 4)
     let at = c.hw.bus.trace.len();
     let m1 = eapol::build_key(2, eapol::VERSION_AES | eapol::KI_PAIRWISE | eapol::KI_ACK, 16, 1000, &[7; 32], 0, &[], None);
     let mut forged = vec![0x88, 0x02, 0, 0];
@@ -1684,4 +1694,133 @@ fn review1_l8_eapol_on_open_networks() {
     let (f, _) = ap.data(ME, AP, eapol::ETHERTYPE_EAPOL, &[2, 0, 0, 0], false, false);
     l.on_frame(&mut c, &f, None, 1100);
     assert_eq!(l.rx.pop_front(), Some(eth(ME, AP, eapol::ETHERTYPE_EAPOL, &[2, 0, 0, 0])));
+}
+
+// ---------------------------------------------------------------------------------------
+// review 2 fixes
+// ---------------------------------------------------------------------------------------
+
+/// M-A: a passphrase given up as wrong is not taken again from an unchanged wifi.conf
+/// (only after 30 minutes, or when the file changes, or from the shell).
+#[test]
+fn review2_ma_refused_conf_passphrase_not_retried() {
+    let mut ap = Ap::new(PASS, ieee80211::CIPHER_CCMP);
+    let wrong = crypto::psk_pmk(b"not the passphrase", SSID);
+    let (mut c, mut l) = associated(&ap, b"not the passphrase", false);
+    refused_attempt(&mut c, &mut l, &mut ap, 2, 2, 1100);
+    associate_again(&mut c, &mut l, &ap, 10_000);
+    refused_attempt(&mut c, &mut l, &mut ap, 2, 2, 10_100);
+    assert!(l.need_key && l.psk.is_none());
+    let t = 20_000;
+    assert!(!l.set_psk_from_conf(SSID, &wrong, t), "the same file: not again");
+    assert!(l.need_key && l.psk.is_none());
+    assert!(l.log.iter().any(|x| x.contains("not tried again until the file changes")));
+    let n = l.log.len();
+    assert!(!l.set_psk_from_conf(SSID, &wrong, t + 10_000));
+    assert_eq!(l.log.len(), n, "said once");
+    assert!(l.set_psk_from_conf(SSID, &wrong, 20_000 + link::CONF_RETRY_MS), "half an hour later: tried again");
+    // a corrected file is taken at once
+    let (mut c, mut l) = associated(&ap, b"not the passphrase", false);
+    refused_attempt(&mut c, &mut l, &mut ap, 2, 2, 1100);
+    associate_again(&mut c, &mut l, &ap, 10_000);
+    refused_attempt(&mut c, &mut l, &mut ap, 2, 2, 10_100);
+    assert!(l.set_psk_from_conf(SSID, &crypto::psk_pmk(PASS, SSID), 20_000));
+    assert!(!l.need_key);
+    // the shell's passphrase is always taken
+    let (mut c, mut l) = associated(&ap, b"not the passphrase", false);
+    refused_attempt(&mut c, &mut l, &mut ap, 2, 2, 1100);
+    associate_again(&mut c, &mut l, &ap, 10_000);
+    refused_attempt(&mut c, &mut l, &mut ap, 2, 2, 10_100);
+    l.set_psk(SSID, &wrong);
+    assert!(!l.need_key && l.psk.is_some());
+}
+
+/// M-B: failed handshakes without evidence: 2 s three times, then 30 s doubling to 5 min.
+#[test]
+fn review2_mb_backoff() {
+    assert_eq!((1..=9).map(link::blind_backoff).collect::<Vec<_>>(), vec![2000, 2000, 2000, 30_000, 60_000, 120_000, 240_000, 300_000, 300_000]);
+    let mut ap = Ap::new(PASS, ieee80211::CIPHER_CCMP);
+    let (mut c, mut l) = associated(&ap, PASS, false);
+    let mut waits = Vec::new();
+    for i in 0..5u64 {
+        if i > 0 {
+            associate_again(&mut c, &mut l, &ap, 10_000 * i);
+        }
+        let m1 = ap.msg1();
+        let (f, d) = ap.eapol_to_sta(&m1, false);
+        l.on_frame_rx(&mut c, &f, None, d, 10_000 * i + 100);
+        l.on_frame(&mut c, &mgmt(0xc0, &3u16.to_le_bytes()), None, 10_000 * i + 200);
+        waits.push(l.rejoin_ms.take().unwrap());
+    }
+    assert_eq!(waits, vec![2000, 2000, 2000, 30_000, 60_000]);
+    assert!(l.last_error.contains("trying again later"), "{}", l.last_error);
+    assert!(l.psk.is_some(), "no evidence: the PMK stays");
+    // a manual wifi connect, or a handshake that works, starts over
+    l.reset_failures();
+    assert_eq!(l.blind_failures, 0);
+    associate_again(&mut c, &mut l, &ap, 100_000);
+    assert!(handshake(&mut c, &mut l, &mut ap, false, 100_100));
+    assert_eq!((l.blind_failures, l.wrong_tries), (0, 0));
+    // and the plan uses the wait as given (later than the usual 30 s too)
+    let mut p = plan::Plan::default();
+    p.connect(SSID.to_vec(), true);
+    p.tried(0);
+    p.rejoin_in(0, 6000);
+    assert_eq!(p.next_join, 6000);
+}
+
+/// M-C: only a message 1 with a higher replay counter than the first one counts as
+/// evidence, and one association counts once.
+#[test]
+fn review2_mc_evidence() {
+    let pmk = crypto::psk_pmk(PASS, SSID);
+    let ap_rsn = ieee80211::parse_rsn(&rsn_body(4, &[4], &[2], 0), [0x00, 0x0f, 0xac]).unwrap();
+    let mut s = eapol::Supplicant::new(&pmk, AP, ME, ap_rsn, 4, 0);
+    let mut rng = |b: &mut [u8]| b.fill(7);
+    let m1 = |r: u64| eapol::build_key(2, eapol::VERSION_AES | eapol::KI_PAIRWISE | eapol::KI_ACK, 16, r, &[1; 32], 0, &[], None);
+    s.on_eapol(&m1(5), 10, &mut rng);
+    assert!(s.sent_msg2 && !s.suspect);
+    s.on_eapol(&m1(5), 20, &mut rng);
+    s.on_eapol(&m1(4), 30, &mut rng);
+    assert!(!s.suspect, "the same or a lower counter: no evidence");
+    s.on_eapol(&m1(6), 40, &mut rng);
+    assert!(s.suspect);
+    // one association: a refusal by message 1 and then a deauthentication count once
+    let mut ap = Ap::new(PASS, ieee80211::CIPHER_CCMP);
+    let (mut c, mut l) = associated(&ap, b"not the passphrase", false);
+    for i in 0..7u64 {
+        let m = ap.msg1();
+        let (f, d) = ap.eapol_to_sta(&m, false);
+        l.on_frame_rx(&mut c, &f, None, d, 1100 + i);
+    }
+    assert!(!l.connected());
+    l.on_frame(&mut c, &mgmt(0xc0, &15u16.to_le_bytes()), None, 1200);
+    assert_eq!(l.wrong_tries, 1);
+    assert!(l.psk.is_some());
+}
+
+/// L-2: an access point that lost message 4 may start over with message 1 in the clear
+/// shortly after the key went in; the handshake runs in the clear and the key is renewed.
+#[test]
+fn review2_l2_handshake_restart_in_the_clear() {
+    let mut ap = Ap::new(PASS, ieee80211::CIPHER_CCMP);
+    let (mut c, mut l) = associated(&ap, PASS, false);
+    let at = c.hw.bus.trace.len();
+    let m1 = ap.msg1();
+    let (f, d) = ap.eapol_to_sta(&m1, false);
+    l.on_frame_rx(&mut c, &f, None, d, 1100);
+    assert!(ap.on_msg2(&sta_eapol(&c, &ap, at)[0].0));
+    let m3 = ap.msg3();
+    let (f, d) = ap.eapol_to_sta(&m3, false);
+    l.on_frame_rx(&mut c, &f, None, d, 1110);
+    assert!(l.authorized());
+    // message 4 lost; the AP starts over
+    ap.anonce = [0x33; 32];
+    assert!(handshake(&mut c, &mut l, &mut ap, false, 2000), "{:?}", l.log);
+    assert!(l.authorized());
+    assert_eq!(cam_pairwise(&c).unwrap().1, ap.ptk.as_ref().unwrap().tk);
+    // data with the new key
+    let at = c.hw.bus.trace.len();
+    assert!(l.send_eth(&mut c, &eth(HOST, ME, 0x0800, b"new key"), 3000));
+    assert_eq!(ap.rx(&air(&c, &sent(&c, at)[0])).1, b"new key".to_vec());
 }

@@ -812,6 +812,10 @@ impl St {
                         None => return reply([EKEYREJECTED as u64, 0, 0, 0]),
                     }
                 }
+                // w22-f (review 2 M-B): a manual connect starts the failure counts again
+                if let Some(a) = self.ad.as_mut() {
+                    a.link.reset_failures();
+                }
                 match self.connect(ssid) {
                     Ok(ms) => reply([0, ms, 0, 0]),
                     Err(e) => reply([e as u64, 0, 0, 0]),
@@ -931,10 +935,10 @@ impl St {
             a.link.tick(&mut a.chip, now * 10);
         }
         let seen = (a.link.authorized(), a.link.generation); // w22-f: the open port
-        // w22-f (review 1 M3): a handshake failed but the PMK was kept: again in 2 s
-        if a.link.rejoin_soon {
-            a.link.rejoin_soon = false;
-            self.plan.rejoin_in(now, 200);
+        // w22-f (review 1 M3, review 2 M-B): a handshake failed but the PMK was kept: again
+        // soon, then backing off
+        if let Some(ms) = a.link.rejoin_ms.take() {
+            self.plan.rejoin_in(now, ms / 10);
         }
         let idle = !a.link.connected() && !a.link.joining();
         let need_key = a.link.need_key; // w22-f
@@ -953,7 +957,19 @@ impl St {
             if let Ok(r) = sys::firmware(WIFI_CONF_NAME, &mut buf) {
                 // w22-f: bit 32: the file is root's and nobody else may read it
                 let (n, private) = (r & 0xffff_ffff, r >> 32 & 1 != 0);
+                // review 2 L-3: why the file is not private (bits 33..35)
+                let why = match r >> 33 & 7 {
+                    1 => "the file must belong to root",
+                    2 => "the file must be readable by root only (chmod 600)",
+                    3 => "the file is a symbolic link (make it a plain file)",
+                    4 => "/, /etc and /etc/hydra must belong to root and be writable by root only",
+                    _ => "the file must belong to root and be readable by nobody else (chmod 600)",
+                };
                 let text = &buf[..n.min(WIFI_CONF_MAX)];
+                if r >> 33 & 7 == 3 && !self.conf_psk_warned {
+                    println!("[wifi] /etc/hydra/wifi.conf is not read: {}", why);
+                    self.conf_psk_warned = true;
+                }
                 if let Some(ssid) = link::parse_conf(text) {
                     let mut t = String::new();
                     scan::ssid_text(&mut t, &ssid);
@@ -964,14 +980,14 @@ impl St {
                     match link::parse_conf_psk(text) {
                         Some(_) if !private => {
                             if !self.conf_psk_warned {
-                                println!("[wifi] /etc/hydra/wifi.conf: psk= ignored: the file must belong to root and be readable by nobody else (chmod 600)");
+                                println!("[wifi] /etc/hydra/wifi.conf: psk= ignored: {}", why);
                                 self.conf_psk_warned = true;
                             }
                         }
                         Some(Ok(mut secret)) => {
                             if let Some(mut pmk) = secret_pmk(&secret, &ssid) {
                                 if let Some(a) = self.ad.as_mut() {
-                                    a.link.set_psk(&ssid, &pmk);
+                                    a.link.set_psk_from_conf(&ssid, &pmk, now * 10);
                                 }
                                 crypto::wipe(&mut pmk);
                             }

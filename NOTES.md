@@ -319,7 +319,9 @@ Shared files changed (small, marked `w22-f`):
   for a bad one; `WIFI_CONF_NAME` doc (`psk=`, result bit 32 = the file is private).
 - `src/ipc/firmware.rs`: `@wifi.conf` reports bit 32 when the file belongs to root with no
   group/other permission bits and `/etc/hydra` is root's and not group/other writable (the
-  driver uses `psk=` only then); the node that was checked is the one read (review 1 L7);
+  driver uses `psk=` only then; review 2: also `/ubuntu` and `/ubuntu/etc`, bits 33..35
+  give the reason, a symbolic link is not read); the node that was checked is the one read
+  (review 1 L7);
   the kernel's copy is wiped.
 - `src/admin/net.rs`, `src/admin/mod.rs`, `src/admin/proto.rs`: `WIFI_OP_CONNECT` input =
   SSID then passphrase (`args[2]` the SSID's length), passphrase length 8..=64 checked, both

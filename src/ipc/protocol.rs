@@ -787,7 +787,7 @@ pub const SYS_FIRMWARE: u64 = 75;
 /// [`SYS_FIRMWARE`]'s name for the Wi-Fi settings file `/etc/hydra/wifi.conf` of the pool's
 /// Ubuntu root (at most [`WIFI_CONF_MAX`] bytes; lines `ssid=NAME`: the open network the
 /// driver joins by itself while it is not told otherwise; w22-f: `psk=` its passphrase,
-/// taken only from a file of root's that nobody else may read: bit 32 of the answer says so).
+/// taken only from a file of root's that nobody else may read: bit 32 of the answer says so; bits 33..35 say why not: 1 owner, 2 mode, 3 symbolic link (not read), 4 a directory on the way not root-only writable).
 pub const WIFI_CONF_NAME: &str = "@wifi.conf";
 /// Largest Wi-Fi settings file read.
 pub const WIFI_CONF_MAX: usize = 4096;

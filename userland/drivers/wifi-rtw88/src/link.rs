@@ -131,6 +131,23 @@ pub fn group_slot(kid: u8, tid: u8) -> usize {
 
 /// Handshakes in a row with signs of a wrong passphrase after which the PMK is given up.
 pub const WRONG_TRIES: u8 = 2;
+
+/// Review 2 M-B: failed handshakes (no evidence) tried again after 2 s; after that many the
+/// usual 30 s, doubling up to 5 minutes.
+pub const BLIND_QUICK: u8 = 3;
+
+/// The wait (ms) before joining again after the `n`-th failed handshake in a row.
+pub fn blind_backoff(n: u8) -> u64 {
+    if n <= BLIND_QUICK {
+        2000
+    } else {
+        (30_000u64 << (n - BLIND_QUICK - 1).min(4)).min(300_000)
+    }
+}
+
+/// Review 2 M-A: an unchanged `wifi.conf` whose passphrase was refused is tried again after
+/// this long (a forged refusal cannot disable it for good).
+pub const CONF_RETRY_MS: u64 = 30 * 60 * 1000;
 // w22-f end
 
 pub struct Link {
@@ -182,8 +199,20 @@ pub struct Link {
     /// Review 1 M3: handshakes in a row that showed signs of a wrong passphrase (the PMK is
     /// given up after [`WRONG_TRIES`]).
     pub wrong_tries: u8,
-    /// A failed handshake is to be tried again soon (the main loop's rejoin timer).
-    pub rejoin_soon: bool,
+    /// A failed handshake is to be tried again in this many ms (the main loop's rejoin
+    /// timer; review 2 M-B: quick at first, then backing off).
+    pub rejoin_ms: Option<u64>,
+    /// Review 2 M-B: handshakes in a row that failed without evidence of a wrong passphrase.
+    pub blind_failures: u8,
+    /// Review 2 M-A: SHA-256 of the PMK given up as wrong (never the PMK) and when, so an
+    /// unchanged `wifi.conf` is not tried again and again.
+    failed_pmk: Option<[u8; 32]>,
+    failed_at: u64,
+    failed_logged: bool,
+    /// Review 2 M-C: this association's failure was counted already.
+    counted: bool,
+    /// Review 2 L1: the EAPOL frame being answered came unprotected (answer in kind).
+    reply_clear: bool,
     /// When the pairwise key was last installed (review 1 L2: a message 3 may still come
     /// unprotected for a short while after it).
     pairwise_at: u64,
@@ -348,7 +377,13 @@ impl Link {
             need_key: false,
             authorized_at: 0,
             wrong_tries: 0,
-            rejoin_soon: false,
+            rejoin_ms: None,
+            blind_failures: 0,
+            failed_pmk: None,
+            failed_at: 0,
+            failed_logged: false,
+            counted: false,
+            reply_clear: false,
             pairwise_at: 0,
             rng: crate::rand::fill,
         }
@@ -358,13 +393,42 @@ impl Link {
     pub fn set_psk(&mut self, ssid: &[u8], pmk: &[u8; 32]) {
         self.psk = Some(Psk { ssid: ssid.to_vec(), pmk: *pmk });
         self.need_key = false;
+        self.reset_failures();
+        self.failed_pmk = None;
+        self.failed_logged = false;
+    }
+
+    /// w22-f (review 2 M-A): the PMK of `wifi.conf`'s `psk=` at `now` (ms). Not taken
+    /// (`false`) while the same PMK was given up as wrong less than [`CONF_RETRY_MS`] ago:
+    /// the file did not change, the shell's `wifi connect` or an edited file is needed (a
+    /// forged refusal cannot disable an unchanged file for good: it is tried again later).
+    pub fn set_psk_from_conf(&mut self, ssid: &[u8], pmk: &[u8; 32], now: u64) -> bool {
+        if self.need_key && self.failed_pmk == Some(crate::sha256::digest(pmk)) && now.saturating_sub(self.failed_at) < CONF_RETRY_MS {
+            if !self.failed_logged {
+                self.failed_logged = true;
+                self.log.push(String::from("wifi.conf: psk= is the passphrase the access point refused; not tried again until the file changes (or in 30 minutes)"));
+            }
+            return false;
+        }
+        self.set_psk(ssid, pmk);
+        true
+    }
+
+    /// w22-f (review 2 M-B): a manual `wifi connect`: the failure counts start again.
+    pub fn reset_failures(&mut self) {
         self.wrong_tries = 0;
+        self.blind_failures = 0;
     }
 
     /// w22-f: the handshake failed after our message 2 (the access point did not take our
-    /// MIC): the PMK is forgotten, `wifi connect` asks for the passphrase again and the
-    /// driver stops trying it every 30 s.
-    fn wrong_passphrase(&mut self) {
+    /// MIC): the PMK is forgotten (its hash kept, review 2 M-A), `wifi connect` asks for the
+    /// passphrase again and the driver stops trying it every 30 s.
+    fn wrong_passphrase(&mut self, now: u64) {
+        if let Some(p) = &self.psk {
+            self.failed_pmk = Some(crate::sha256::digest(&p.pmk));
+            self.failed_at = now;
+            self.failed_logged = false;
+        }
         self.psk = None;
         self.need_key = true;
     }
@@ -375,15 +439,22 @@ impl Link {
     /// lost message 3 or a deauthentication for another reason is no evidence (and both can
     /// be forged). The PMK is given up only after [`WRONG_TRIES`] such handshakes in a row;
     /// otherwise it is kept and the join is tried again soon. The text for `last error`.
-    fn handshake_failed(&mut self, evidence: bool) -> &'static str {
-        self.rejoin_soon = true;
+    /// Review 2: one count per association (M-C); failures without evidence back off (M-B).
+    fn handshake_failed(&mut self, evidence: bool, now: u64) -> &'static str {
+        if self.counted {
+            return "";
+        }
+        self.counted = true;
         if !evidence {
-            return " (the passphrase is kept; trying again)";
+            self.blind_failures = self.blind_failures.saturating_add(1);
+            self.rejoin_ms = Some(blind_backoff(self.blind_failures));
+            return if self.blind_failures <= BLIND_QUICK { " (the passphrase is kept; trying again)" } else { " (the passphrase is kept; trying again later)" };
         }
         self.wrong_tries = self.wrong_tries.saturating_add(1);
+        self.rejoin_ms = Some(blind_backoff(0));
         if self.wrong_tries >= WRONG_TRIES {
-            self.wrong_passphrase();
-            self.rejoin_soon = false;
+            self.wrong_passphrase(now);
+            self.rejoin_ms = None;
             " (wrong passphrase? the access point refused our handshake twice in a row; wifi connect asks for it again)"
         } else {
             " (wrong passphrase? trying once more)"
@@ -516,7 +587,7 @@ impl Link {
                     let mut t = if code != 0 { format!("{} (802.11 code {})", why, code) } else { String::from(why) };
                     if let Some(suspect) = mid {
                         t.push_str(" during the 4-way handshake, after our message 2");
-                        let tail = self.handshake_failed(suspect || matches!(code, 15 | 16 | 23));
+                        let tail = self.handshake_failed(suspect || matches!(code, 15 | 16 | 23), now);
                         t.push_str(tail);
                     }
                     self.log.push(format!("{}: {}", if was { "link down" } else { "not connected" }, t));
@@ -556,6 +627,7 @@ impl Link {
             self.log.push(format!("association set-up: {}", e));
         }
         self.rates = Some(r);
+        self.counted = false; // w22-f (review 2 M-C)
         self.generation = self.generation.wrapping_add(1);
         self.connected_at = now.max(1);
         self.seq = 0;
@@ -599,14 +671,25 @@ impl Link {
                 // review 1 L2: once a pairwise key is installed EAPOL must be protected; only
                 // a message 3 may still come in the clear for a short while (the access point
                 // did not get our message 4 and has not installed the key yet)
+                // (review 2 L-2: or a message 1, the access point starting over after losing
+                // message 4; wpa_supplicant refuses that only with PMF)
                 if it.pn.is_none() && self.keys.tk.is_some() {
-                    let msg3 = eapol::parse_key(&f[14..]).is_some_and(|k| k.info & eapol::KI_INSTALL != 0);
-                    if !msg3 || now.saturating_sub(self.pairwise_at) > eapol::MSG3_CLEAR_MS {
+                    let restart = eapol::parse_key(&f[14..]).is_some_and(|k| {
+                        let ack = k.info & (eapol::KI_PAIRWISE | eapol::KI_ACK) == eapol::KI_PAIRWISE | eapol::KI_ACK;
+                        let msg3 = k.info & eapol::KI_INSTALL != 0;
+                        let msg1 = k.info & (eapol::KI_MIC | eapol::KI_ENCRYPTED | eapol::KI_INSTALL) == 0;
+                        ack && (msg3 || msg1)
+                    });
+                    if !restart || now.saturating_sub(self.pairwise_at) > eapol::MSG3_CLEAR_MS {
                         self.n.unprotected += 1;
                         continue;
                     }
                 }
+                // review 2 L1: the answer goes as the question came (an access point that
+                // has no pairwise key yet drops protected frames)
+                self.reply_clear = it.pn.is_none();
                 self.on_eapol(chip, &f, now);
+                self.reply_clear = false;
                 continue;
             }
             // WPA2: nothing but EAPOL before the port opens, nothing unprotected once a
@@ -693,7 +776,7 @@ impl Link {
                 }
                 eapol::Out::Done => {
                     self.authorized_at = now.max(1);
-                    self.wrong_tries = 0;
+                    self.reset_failures();
                     let g = self.sup.as_ref().map_or(0, |s| s.gtk_id);
                     self.log.push(format!("WPA2 4-way handshake done: pairwise and group key {} installed ({}); the link is up", g, if self.sw_crypto { "software CCMP" } else { "the chip's CCMP" }));
                 }
@@ -714,7 +797,7 @@ impl Link {
                     self.connected_at = 0;
                     let mut t = format!("{} (deauthenticated, reason {})", why, reason);
                     if let Some(suspect) = mid {
-                        t.push_str(self.handshake_failed(suspect));
+                        t.push_str(self.handshake_failed(suspect, now));
                     }
                     self.log.push(format!("not connected: {}", t));
                     self.last_error = t;
@@ -725,7 +808,8 @@ impl Link {
     }
 
     /// w22-f: an EAPOL frame to the access point, at the band's lowest rate (as the
-    /// management frames), protected once a pairwise key is installed.
+    /// management frames), protected once a pairwise key is installed, unless it answers an
+    /// unprotected frame (review 2 L1).
     fn send_eapol<B: Bus>(&mut self, chip: &mut Chip<B>, eapol_frame: &[u8]) {
         let (Some(bssid), true) = (self.sta.bssid(), self.connected()) else { return };
         let mut eth = Vec::with_capacity(14 + eapol_frame.len());
@@ -738,7 +822,7 @@ impl Link {
         let s = *seq;
         let Some(f) = data::to_80211(&eth, &self.sta.me, &bssid, qos, s) else { return };
         *seq = (s + 1) & 0xfff;
-        let (f, sec_type) = self.protect(f);
+        let (f, sec_type) = if self.reply_clear { (f, 0) } else { self.protect(f) };
         let band5 = self.channel > 14;
         let rate_id = self.rates.map_or(if band5 { txdesc::RATEID_G } else { txdesc::RATEID_B_20M }, |r| r.ra.rate_id);
         let mut p = txdesc::data_pkt(f.len(), 0, rate_id, 0, s);
@@ -892,8 +976,12 @@ impl Link {
                 if secured && pn.is_none() {
                     if let Ok(rx) = data::parse(f, &me, &bssid) {
                         let eapol_llc = !rx.amsdu && rx.body.len() >= 8 && rx.body[..6] == data::SNAP && rx.body[6..8] == eapol::ETHERTYPE_EAPOL.to_be_bytes();
+                        if !eapol_llc {
+                            self.n.unprotected += 1;
+                            return;
+                        }
                         match data::to_ethernet(&rx, &me) {
-                            Ok(frames) if eapol_llc => {
+                            Ok(frames) => {
                                 let items = frames.into_iter().map(|eth| RxItem { eth, pn: None, first: true }).collect();
                                 self.deliver(chip, items, now);
                             }

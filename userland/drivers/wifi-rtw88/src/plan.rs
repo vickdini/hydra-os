@@ -88,11 +88,11 @@ impl Plan {
         }
     }
 
-    /// w22-f: a failed handshake is tried again in `ticks` (sooner than the usual
-    /// [`REJOIN_TICKS`]).
+    /// w22-f: a failed handshake is tried again in `ticks` (sooner or later than the usual
+    /// [`REJOIN_TICKS`], review 2 M-B).
     pub fn rejoin_in(&mut self, now: u64, ticks: u64) {
         if self.target.is_some() {
-            self.next_join = self.next_join.min(now + ticks);
+            self.next_join = now + ticks;
         }
     }
 

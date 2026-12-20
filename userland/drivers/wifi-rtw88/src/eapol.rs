@@ -359,6 +359,8 @@ pub struct Supplicant {
     /// The replay counter of the message 1 whose ANonce we answered (review 1 L4: message
     /// 3 must have a higher one).
     msg1_replay: u64,
+    /// The replay counter of this association's first message 1 (review 2 M-C).
+    first_msg1: Option<u64>,
     /// Review 1 M3: evidence that the access point refused our message 2 (it sent message
     /// 1 again after it, before any message 3): a wrong passphrase, or a lost frame.
     pub suspect: bool,
@@ -403,6 +405,7 @@ impl Supplicant {
             msg1s: 0,
             sent_msg2: false,
             msg1_replay: 0,
+            first_msg1: None,
             suspect: false,
             installed_tk: None,
             installed_gtk: None,
@@ -507,7 +510,11 @@ impl Supplicant {
             return;
         }
         self.msg1s += 1;
-        if self.phase == Phase::Msg3 && !self.authorized {
+        // review 2 M-C: evidence only from a message 1 after our message 2 with a replay
+        // counter above the first message 1's (an access point's own retransmission). It
+        // stays forgeable without PMF: see docs/wifi-plan.md 12.2
+        let first = *self.first_msg1.get_or_insert(k.replay);
+        if self.phase == Phase::Msg3 && !self.authorized && k.replay > first {
             self.suspect = true;
         }
         if self.msg1s > MAX_MSG1 && !self.authorized {

@@ -613,11 +613,16 @@ moved to W5 (see 12.4). New files: `crypto.rs`, `eapol.rs`, `rand.rs` (Hydra's o
   the chip (so it leaves unencrypted), the keys are installed once (a retransmitted message 3
   gets a message 4 but no reinstallation: no packet-number reset, KRACK; it is not counted
   or logged as a rekey). Once the pairwise key is installed EAPOL frames must come
-  protected, except a message 3 within 5 s of the installation (the access point did not
-  get message 4 and has no key yet); the message 4 answering it goes out **protected**, as
-  wpa_supplicant sends EAPOL once its PTK is installed (`wpa_ether_send`: encrypt when
-  `wpa_sm_has_ptk_installed`), so access points tested against Linux clients accept it. An
-  unprotected message 1 on an established link is dropped (no forced rekey). Group key handshake
+  protected, except a message 3 or a message 1 within 5 s of the installation (the access
+  point did not get message 4, has no key yet, and sends message 3 again or starts over;
+  wpa_supplicant drops such a message 1 only with PMF). **Answers go as the question came**
+  (review 2): an unprotected message 3/1 gets an unprotected message 4/2, a protected one
+  (a rekey) a protected answer. wpa_supplicant encrypts once its PTK is installed
+  (`wpas_glue.c` `wpa_ether_send`; `process_3_of_4` sends 4/4 before `install_ptk`), but a
+  mac80211 access point without the station's PTK drops protected frames
+  (`rx.c` `ieee80211_rx_h_decrypt` → `RX_DROP_U_UNPROTECTED`), so its hostapd would never
+  see that message 4. Later, an unprotected message 1 on an established link is dropped
+  (no forced rekey). Group key handshake
   (rekey, protected): MIC, unwrap, group message 2, the new GTK in the CAM at its key ID (a
   repeated key is not written again). A new 4-way handshake while connected (PTK rekey) keeps
   the port open and rewrites the pairwise entry.
@@ -627,13 +632,23 @@ moved to W5 (see 12.4). New files: `crypto.rs`, `eapol.rs`, `rand.rs` (Hydra's o
   `last error`. **Wrong passphrase** (review 1): only evidence counts, the access point
   sending message 1 again after our message 2 or deauthenticating us with reason 15, 16 or
   23 during the handshake; a lost message 3 or another deauthentication reason is no
-  evidence (and anyone can forge those frames). One such handshake: "… wrong passphrase?
-  trying once more", the PMK is kept and the join is tried again 2 s later; the second in a
-  row: "… refused our handshake twice in a row; wifi connect asks for it again", the PMK is
-  dropped and the driver's state becomes `WIFI_STATE_NEED_KEY` (6): the shell asks again.
-  Failures without evidence keep the PMK ("the passphrase is kept; trying again"). A network
-  that came from `wifi.conf` and lost its PMK has the file read again (every 10 s), so a
-  corrected `psk=` is picked up without a restart. Without a PMK for the SSID the join does
+  evidence. A repeated message 1 counts only if its replay counter is above the
+  association's first message 1 (the access point's own retransmission), and one
+  association counts once. One such handshake: "… wrong passphrase? trying once more", the
+  PMK is kept and the join is tried again 2 s later; the second in a row: "… refused our
+  handshake twice in a row; wifi connect asks for it again", the PMK is dropped and the
+  driver's state becomes `WIFI_STATE_NEED_KEY` (6): the shell asks again. Failures without
+  evidence keep the PMK ("the passphrase is kept; trying again"): retried after 2 s three
+  times, then after 30 s, 1, 2, 4, 5 minutes (a manual `wifi connect` or a working
+  handshake starts over). A network that came from `wifi.conf` and lost its PMK has the
+  file read again (every 10 s), but a `psk=` whose PMK was the refused one (its SHA-256 is
+  kept, never the PMK) is not tried again for 30 minutes: an edited file is taken at once.
+  **Remaining risk** (without PMF, W4): message 1 and deauthentication frames carry no MIC,
+  so an attacker in radio range can forge the evidence in two associations in a row; the
+  cost is a denial of service (the shell asks for the passphrase again, an unchanged
+  `wifi.conf` waits 30 minutes), never a key. A forged message 1 while we wait for message
+  3 replaces the ANonce, so the real message 3 fails its check: the same denial of service
+  wpa_supplicant has. Without a PMK for the SSID the join does
   not start ("the network is secured (WPA2-PSK): a passphrase is needed").
 - **Hardware CCMP** (`sec.rs`): pairwise key in CAM entry 4 (the first after the four
   default-key entries, reused on rekey), group keys in entries 0–3 by key ID, broadcast address,
@@ -668,9 +683,12 @@ moved to W5 (see 12.4). New files: `crypto.rs`, `eapol.rs`, `rand.rs` (Hydra's o
   the stack, and the kernel's IPC message path (lengths only). `/etc/hydra/wifi.conf` may add
   `psk=PASSPHRASE` (quoted or bare, or 64 hex digits) next to `ssid=`; it is used only if the
   file belongs to root and has no group/other permissions (`chmod 600`) and `/etc/hydra` is
-  root's and not writable by group or others; the kernel checks and reads the same file node
-  (`SYS_FIRMWARE("@wifi.conf")` reports "private" as bit 32 of its result and wipes its
-  buffer). Otherwise the driver logs once "psk= ignored: …".
+  root's and not writable by group or others, nor `/` or `/etc` of the Ubuntu root; the
+  kernel checks and reads the same file node (`SYS_FIRMWARE("@wifi.conf")` reports
+  "private" as bit 32 of its result, the reason if not in bits 33..35, and wipes its
+  buffer); a symbolic link is not read. Otherwise the driver logs once "psk= ignored:"
+  and why (owner, mode, the directories) or "wifi.conf is not read: the file is a symbolic
+  link".
 - **`wifi status`** adds `security:` (e.g. "WPA2-PSK (CCMP), keys installed 754 s ago (group key
   1, the chip's CCMP), 2 group rekeys, 0 pairwise rekeys", or the handshake stage),
   `protection:` (EAPOL in/out, decrypt errors, replays, unprotected dropped, MIC failures),
@@ -684,7 +702,7 @@ pairwise and group key 1 installed (the chip's CCMP); the link is up`, `group ke
 
 ### 12.1 Tests
 
-`tests/host-w22-f` (31 tests, 8 of them for the review 1 fixes): SHA-1 (FIPS 180-4) and HMAC-SHA1 (RFC 2202), PMK (IEEE
+`tests/host-w22-f` (35 tests, 8 of them for the review 1 fixes and 4 for review 2): SHA-1 (FIPS 180-4) and HMAC-SHA1 (RFC 2202), PMK (IEEE
 802.11-2020 J.4), PRF (J.3), AES-128 (FIPS 197), key wrap (RFC 3394 and a 256-bit key), CCMP
 (the IEEE 802.11 sample MPDU, damaged bits, QoS TIDs), Michael (the standard's chain), the
 PTK and a message 2 MIC (values from Python's `hmac`/`cryptography`, an independent
@@ -727,7 +745,10 @@ NetworkManager (12.4).
    `wifi status` shows `group rekeys` ≥ 1 and the link still carries traffic.
 8. Collect `[wifi]` log lines; check no passphrase/PMK appears. If data does not flow after
    "handshake done", boot with `rtwswcrypto` (software CCMP) and compare.
-9. Things only the hardware shows (the host tests model them): that the chip sets the RX
+9. If `psk=` is ignored with "/, /etc and /etc/hydra must belong to root …", look at
+   `ls -ld / /etc /etc/hydra` in the Ubuntu root (the pool's `/ubuntu` dataset must be
+   root's, mode 755).
+10. Things only the hardware shows (the host tests model them): that the chip sets the RX
    descriptor's `decrypted` bit and drops frames with a bad CCMP MIC/ICV itself (`wifi
    status` `protection:` decrypt errors stay 0 on a clean link); a real TKIP group key if the
    router has a WPA/WPA2 mixed mode (Michael failures stay 0); a pairwise rekey (some routers:
