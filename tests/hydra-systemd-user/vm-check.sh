@@ -55,6 +55,7 @@ session)
   o "proc bus listing: $(ls /proc/bus /proc/bus/input | one) in /proc: $(ls /proc | grep -c '^bus$')"
   for c in /sys/bus/pci/devices/*/config; do o "pci config $c: $(stat -c '%s %a' $c) $(od -An -tx1 -N16 $c | one)"; done
   o "lspci: $(lspci -nn 2>&1 | head -5 | one)"
+  o "user lspci: $(sudo -u hydra lspci -vnn -s 00:02.0 2>&1 | head -4 | one)"
   o "prctl ptracer: $(python3 -c 'import ctypes; l=ctypes.CDLL(None, use_errno=True); r=l.prctl(0x59616d61, 0, 0, 0, 0); print(r, ctypes.get_errno())')"
   echo hi > /tmp/w22s-open.txt; chmod 644 /tmp/w22s-open.txt
   (timeout 8 inotifywait -q -e open /tmp/w22s-open.txt > /tmp/w22s-inw1.txt 2>&1 &)

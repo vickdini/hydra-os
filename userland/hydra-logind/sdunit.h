@@ -128,6 +128,51 @@ static const char *sd_suffix(const char *name) {
 }
 
 /* Whether `name` is a valid unit name of a type the manager knows. */
+/* Whether `s` is valid UTF-8 (no overlong forms, surrogates or code points above U+10FFFF):
+ * D-Bus strings must be, and systemd ignores unit-file lines that are not. */
+static int sd_utf8_valid(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        unsigned c = *p;
+        int n;
+        unsigned cp;
+        if (c < 0x80) {
+            p++;
+            continue;
+        } else if ((c & 0xe0) == 0xc0)
+            n = 1, cp = c & 0x1f;
+        else if ((c & 0xf0) == 0xe0)
+            n = 2, cp = c & 0x0f;
+        else if ((c & 0xf8) == 0xf0)
+            n = 3, cp = c & 0x07;
+        else
+            return 0;
+        for (int i = 1; i <= n; i++) {
+            if ((p[i] & 0xc0) != 0x80)
+                return 0;
+            cp = cp << 6 | (p[i] & 0x3f);
+        }
+        if ((n == 1 && cp < 0x80) || (n == 2 && cp < 0x800) || (n == 3 && cp < 0x10000) || cp > 0x10ffff ||
+            (cp >= 0xd800 && cp <= 0xdfff))
+            return 0;
+        p += n + 1;
+    }
+    return 1;
+}
+
+/* Cuts a multibyte sequence that a truncating snprintf left incomplete at the end of `s`. */
+static void sd_utf8_cut(char *s) {
+    size_t n = strlen(s), k = n;
+    while (k > 0 && ((unsigned char)s[k - 1] & 0xc0) == 0x80 && n - k < 3)
+        k--;
+    if (k > 0 && ((unsigned char)s[k - 1] & 0x80)) {
+        unsigned char c = (unsigned char)s[k - 1];
+        size_t need = (c & 0xe0) == 0xc0 ? 2 : (c & 0xf0) == 0xe0 ? 3 : (c & 0xf8) == 0xf0 ? 4 : 1;
+        if (n - (k - 1) < need)
+            s[k - 1] = 0;
+    }
+}
+
 static int sd_name_valid(const char *name) {
     size_t n = strlen(name);
     if (n < 3 || n > 255 || name[0] == '.' || name[0] == '-')
@@ -340,7 +385,12 @@ static int sd_timespan(const char *v, unsigned long long unit_us, unsigned long 
         if (!best && isalpha((unsigned char)*v))
             return -1;
         v += best;
-        total += (unsigned long long)(x * (double)mul);
+        /* (clamped: a huge value is "infinity", not an undefined conversion) */
+        double part = x * (double)mul;
+        if (!(part < (double)SD_INFINITY) || total >= SD_INFINITY - (unsigned long long)part)
+            total = SD_INFINITY;
+        else
+            total += (unsigned long long)part;
         any = 1;
         while (isspace((unsigned char)*v))
             v++;
@@ -977,6 +1027,12 @@ static int sd_parse_text(struct unitcfg *c, const char *text, const struct sd_sp
             l[--ll] = 0;
         if (!*l || *l == '#' || *l == ';')
             continue;
+        if (!sd_utf8_valid(l)) {
+            /* (the line is not quoted: it could not go into a D-Bus reply either) */
+            if (!bad++ && err)
+                snprintf(err, errlen, "a line is not UTF-8 clean, ignored");
+            continue;
+        }
         if (*l == '[') {
             char *e = strchr(l, ']');
             snprintf(sec, sizeof sec, "%.*s", e ? (int)(e - l - 1) : 0, l + 1);
@@ -1000,6 +1056,11 @@ static int sd_parse_text(struct unitcfg *c, const char *text, const struct sd_sp
         if (sd_specifiers(v, sp, val, sizeof val) < 0) {
             if (!bad++ && err)
                 snprintf(err, errlen, "[%s] %s=%s: unknown specifier", sec, l, v);
+            continue;
+        }
+        if (!sd_utf8_valid(val)) {
+            if (!bad++ && err)
+                snprintf(err, errlen, "[%s] %s=: not UTF-8 clean after its specifiers, ignored", sec, l);
             continue;
         }
         if (sd_set(c, sec, l, val, e2, sizeof e2) < 0 && !bad++ && err)

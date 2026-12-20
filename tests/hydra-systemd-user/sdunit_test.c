@@ -167,6 +167,31 @@ static void test_timespan(void) {
     CHECK("frac", sd_timespan("1.5s", 1000000, &us) == 0 && us == 1500000ULL);
     CHECK("inf", sd_timespan("infinity", 1000000, &us) == 0 && us == SD_INFINITY);
     CHECK("bad", sd_timespan("soon", 1000000, &us) < 0 && sd_timespan("", 1000000, &us) < 0 && sd_timespan("5 parsecs", 1000000, &us) < 0);
+    /* review 1 (L5): huge values clamp to infinity, no undefined conversion */
+    CHECK("huge", sd_timespan("1e30y", 1000000, &us) == 0 && us == SD_INFINITY);
+    CHECK("huge sum", sd_timespan("584000y 584000y", 1000000, &us) == 0 && us == SD_INFINITY);
+}
+
+/* review 1 (L8): text that is not UTF-8 never reaches a D-Bus string */
+static void test_utf8(void) {
+    CHECK("utf8 ascii", sd_utf8_valid("plain"));
+    CHECK("utf8 multibyte", sd_utf8_valid("Gr\xc3\xbc\xc3\x9f" "e \xe2\x82\xac \xf0\x9f\x98\x80"));
+    CHECK("utf8 bad", !sd_utf8_valid("a\xffb") && !sd_utf8_valid("\xc3") && !sd_utf8_valid("\xc0\xaf") &&
+                          !sd_utf8_valid("\xed\xa0\x80") && !sd_utf8_valid("\xf4\x90\x80\x80"));
+    char b[8];
+    snprintf(b, 6, "abc\xe2\x82\xac");
+    sd_utf8_cut(b);
+    CHECK("utf8 cut", !strcmp(b, "abc"));
+    snprintf(b, sizeof b, "ab\xe2\x82\xac");
+    sd_utf8_cut(b);
+    CHECK("utf8 cut keeps whole", !strcmp(b, "ab\xe2\x82\xac"));
+    struct unitcfg c;
+    sd_cfg_init(&c);
+    struct sd_spec sp = spec("x.service");
+    char err[300];
+    int bad = sd_parse_text(&c, "[Unit]\nDescription=bad \xff here\nAfter=a.service\n", &sp, err, sizeof err);
+    CHECK("utf8 line skipped", bad == 1 && !c.description && c.after.n == 1 && sd_utf8_valid(err));
+    sd_cfg_free(&c);
 }
 
 static void test_cmd(void) {
@@ -297,6 +322,7 @@ int main(void) {
     test_parser();
     test_specifiers();
     test_timespan();
+    test_utf8();
     test_cmd();
     test_envfile();
     test_restart();

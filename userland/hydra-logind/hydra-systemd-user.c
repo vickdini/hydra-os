@@ -85,6 +85,7 @@
 #define MAX_ENV 256
 #define MAX_PRIV 16
 #define LOG_MAX (1024 * 1024)
+#define START_LOG 64 /* starts remembered for StartLimitBurst= */
 /* At the end of the user's last session no stop waits longer than this */
 #define LOGOUT_STOP_US 8000000ULL
 #define USERS_DIR "/run/systemd/users"
@@ -206,7 +207,7 @@ struct unit {
     int exec_failed_errno; /* the main program's exec failed */
     unsigned long long deadline; /* monotonic µs (0: none) */
     unsigned n_restarts;
-    unsigned long long starts[32];
+    unsigned long long starts[START_LOG];
     int nstarts;
     struct execrec rec[C_N];
     struct execrec main_rec;
@@ -366,6 +367,7 @@ static int add_unit(const char *name, const char *desc, const char *source, cons
     u->kind = kind_of(name);
     snprintf(u->name, sizeof u->name, "%s", name);
     snprintf(u->desc, sizeof u->desc, "%s", desc && *desc ? desc : name);
+    sd_utf8_cut(u->desc);
     snprintf(u->source, sizeof u->source, "%s", source ? source : "");
     snprintf(u->slice, sizeof u->slice, "%s", slice ? slice : "");
     snprintf(u->rel, sizeof u->rel, "%s", rel);
@@ -1112,7 +1114,7 @@ static void read_unit_files(struct unit *u) {
             struct dirent *e;
             while ((e = readdir(dir))) {
                 size_t n = strlen(e->d_name);
-                if (n < 6 || strcmp(e->d_name + n - 5, ".conf") || sv_has(&seen, e->d_name))
+                if (n < 6 || strcmp(e->d_name + n - 5, ".conf") || sv_has(&seen, e->d_name) || !sd_utf8_valid(e->d_name))
                     continue;
                 sv_add(&seen, e->d_name);
                 char f[900];
@@ -1141,6 +1143,7 @@ static void read_unit_files(struct unit *u) {
         sv_add(&u->dropins, files.v[i]);
     }
     sv_free(&files);
+    sd_utf8_cut(u->load_error); /* (its quoted value may have been cut short) */
     for (int i = 0; i < nd; i++) {
         char d[600];
         for (int k = 0; k < 2; k++) {
@@ -1152,8 +1155,10 @@ static void read_unit_files(struct unit *u) {
             dir_names(d, &u->dir_requires);
         }
     }
-    if (u->cfg.description)
+    if (u->cfg.description) {
         snprintf(u->desc, sizeof u->desc, "%s", u->cfg.description);
+        sd_utf8_cut(u->desc);
+    }
     if (u->load_error[0])
         logmsg("%s", u->load_error);
     if (u->kind == K_SERVICE && u->cfg.exec_start.n == 0 && !(u->cfg.type == SD_ONESHOT)) {
@@ -1259,6 +1264,39 @@ static void rotate_log(const struct unit *u) {
     }
 }
 
+/* The log of a unit whose processes run (they write to it with O_APPEND): over LOG_MAX, its
+ * last LOG_MAX bytes go to NAME.log.old and the file is emptied in place, so the writers go
+ * on at its new end (a copy and truncate; lines written in between may be lost). Looked at
+ * from tick(), every 2 s at most. */
+static void rotate_running_log(const struct unit *u) {
+    char f[600], old[620], tmp[630];
+    struct stat st;
+    log_file(u, f, sizeof f);
+    if (stat(f, &st) < 0 || st.st_size <= LOG_MAX)
+        return;
+    snprintf(old, sizeof old, "%s.old", f);
+    snprintf(tmp, sizeof tmp, "%s.old.tmp", f);
+    int in = open(f, O_RDONLY | O_CLOEXEC);
+    int out = in < 0 ? -1 : open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (in >= 0 && out >= 0 && lseek(in, st.st_size - LOG_MAX, SEEK_SET) >= 0) {
+        char buf[65536];
+        ssize_t n;
+        off_t left = LOG_MAX;
+        while (left > 0 && (n = read(in, buf, left < (off_t)sizeof buf ? (size_t)left : sizeof buf)) > 0) {
+            if (write(out, buf, (size_t)n) != n)
+                break;
+            left -= n;
+        }
+        if (rename(tmp, old) == 0 && truncate(f, 0) < 0 && verbose)
+            logmsg("truncate %s: %s", f, strerror(errno));
+    }
+    if (in >= 0)
+        close(in);
+    if (out >= 0)
+        close(out);
+    unlink(tmp);
+}
+
 /* ---------- state ---------- */
 
 static const char *sub_state(const struct unit *u) {
@@ -1324,6 +1362,25 @@ static void finish_job(struct unit *u, const char *result) {
 /* Gives unit `u` job `type` in transaction `txn` (a job it had is replaced: canceled). The
  * job's id. */
 static unsigned add_job(struct unit *u, int type, unsigned txn, int manual) {
+    if (u->job != J_NONE && u->job != type && !u->job_waiting && (type == J_START || type == J_RELOAD)) {
+        /* A job that has begun is never overwritten by a start or reload (its JobRemoved
+         * would be lost and the old processes orphaned). A start meeting a stop under way
+         * becomes a restart once the stop is done: the stop job is canceled (JobRemoved), and
+         * the restart job finishes when the unit runs again. Otherwise the start (or reload)
+         * merges into the job under way, as in systemd. */
+        if (type == J_START && u->job == J_STOP) {
+            finish_job(u, "canceled");
+            u->job = J_RESTART;
+            u->job_id = next_job++;
+            u->job_waiting = 0; /* (its stop half is the stop already running) */
+            u->stop_after = 0;
+            u->txn = txn;
+            u->txn_failed = 0;
+            u->manual = manual;
+            job_new_signal(u->job_id, u->name);
+        }
+        return u->job_id;
+    }
     if (u->job != J_NONE && u->job != type) {
         /* (a stop meets a start that has not finished: the start is canceled) */
         if (u->job_waiting || type == J_STOP || type == J_RESTART)
@@ -1463,7 +1520,8 @@ static void run_jobs(void) {
             struct unit *u = &units[i];
             if (!u->used || u->job == J_NONE)
                 continue;
-            if (!u->job_waiting) {
+            if (!u->job_waiting || (u->job == J_START && u->phase >= P_STOP && u->phase <= P_STOPPOST)) {
+                /* (a start waiting for its unit's stop to end counts as running) */
                 running++;
                 continue;
             }
@@ -1853,9 +1911,20 @@ static void begin_start(struct unit *u) {
         finish_job(u, "done");
         return;
     }
+    if (u->phase >= P_STOP && u->phase <= P_STOPPOST) {
+        /* (still stopping: the start waits until the old processes are gone; finish_stop
+         * runs the jobs again) */
+        u->job_waiting = 1;
+        return;
+    }
     u->condition_ts = real_us();
     if (!conditions_hold(u)) {
         u->condition_result = 0;
+        /* (an automatic restart left it activating: it goes inactive, as in systemd) */
+        u->phase = P_NONE;
+        u->deadline = 0;
+        if (u->state == S_ACTIVATING)
+            set_state(u, S_INACTIVE);
         finish_job(u, "done");
         return;
     }
@@ -1867,7 +1936,9 @@ static void begin_start(struct unit *u) {
         if (u->cfg.start_limit_interval_us == 0 || now - u->starts[i] < u->cfg.start_limit_interval_us)
             u->starts[k++] = u->starts[i];
     u->nstarts = k;
-    if (u->cfg.start_limit_burst > 0 && u->cfg.start_limit_interval_us > 0 && u->nstarts >= u->cfg.start_limit_burst) {
+    /* (the last START_LOG starts are kept: a StartLimitBurst= above that counts as START_LOG) */
+    int burst = u->cfg.start_limit_burst > START_LOG ? START_LOG : (int)u->cfg.start_limit_burst;
+    if (burst > 0 && u->cfg.start_limit_interval_us > 0 && u->nstarts >= burst) {
         ulog(u, "Start request repeated too quickly.");
         ulog(u, "Failed to start %s.", u->desc);
         snprintf(u->result, sizeof u->result, "start-limit-hit");
@@ -1876,8 +1947,11 @@ static void begin_start(struct unit *u) {
         finish_job(u, "failed");
         return;
     }
-    if (u->nstarts < 32)
-        u->starts[u->nstarts++] = now;
+    if (u->nstarts == START_LOG) {
+        memmove(u->starts, u->starts + 1, (START_LOG - 1) * sizeof *u->starts);
+        u->nstarts--;
+    }
+    u->starts[u->nstarts++] = now;
     rotate_log(u);
     for (int i = 0; i < 32; i++)
         u->invocation[i] = "0123456789abcdef"[rand() & 15];
@@ -2079,7 +2153,9 @@ static void finish_stop(struct unit *u) {
     u->control_pid = 0;
     u->main_pid = 0;
     u->deadline = 0;
-    int asked = u->job == J_STOP || u->job == J_RESTART;
+    /* (a start waiting for this stop to end counts as asked for: no automatic restart) */
+    int start_waits = u->job == J_START && u->job_waiting;
+    int asked = u->job == J_STOP || u->job == J_RESTART || start_waits;
     int ok = !strcmp(u->result, "success");
     if (!asked && !logging_out && strcmp(u->result, "start-limit-hit") &&
         sd_should_restart(&u->cfg, u->result, u->main_rec.code, u->main_rec.status)) {
@@ -2109,9 +2185,43 @@ static void finish_stop(struct unit *u) {
     else if (u->job == J_RESTART) {
         u->stop_after = 1;
         u->job_waiting = 1;
-    } else if (u->job == J_START)
+    } else if (u->job == J_START && !start_waits)
         finish_job(u, ok ? "done" : "failed");
     run_jobs();
+}
+
+/* Whether process `pid` is in unit `u`'s group (or below it), as systemd checks a PIDFile=
+ * or MAINPID= before taking it as the main process. */
+static int pid_in_unit(const struct unit *u, pid_t pid) {
+    if (pid <= 1 || pid == getpid())
+        return 0;
+    char f[64], line[700], want[600];
+    snprintf(want, sizeof want, "%s/%s", base_abs, u->rel);
+    struct stat st;
+    if (stat(want, &st) < 0) {
+        /* (no group for the unit, as where cgroups cannot be made: one of the manager's
+         * own children then, which a daemon is once its parent exited: subreaper) */
+        snprintf(f, sizeof f, "/proc/%d/stat", (int)pid);
+        char *t = read_file(f, 1024), *e = t ? strrchr(t, ')') : NULL;
+        int ppid = 0;
+        if (e)
+            sscanf(e + 1, " %*c %d", &ppid);
+        free(t);
+        return ppid == getpid();
+    }
+    snprintf(f, sizeof f, "/proc/%d/cgroup", (int)pid);
+    snprintf(want, sizeof want, "0::%s/%s", base_rel, u->rel);
+    FILE *c = fopen(f, "re");
+    if (!c)
+        return 0;
+    size_t wl = strlen(want);
+    int in = 0;
+    while (fgets(line, sizeof line, c)) {
+        line[strcspn(line, "\n")] = 0;
+        in |= !strncmp(line, want, wl) && (line[wl] == 0 || line[wl] == '/');
+    }
+    fclose(c);
+    return in;
 }
 
 /* Process `pid` of unit `u` exited with (code, status). */
@@ -2138,13 +2248,17 @@ static void child_exited(struct unit *u, pid_t pid, int code, int status) {
             /* the daemon: PIDFile=, or the one process left in its group */
             pid_t m = 0;
             if (u->cfg.pid_file) {
-                for (int i = 0; i < 20 && !m; i++) {
-                    char *t = read_file(u->cfg.pid_file, 64);
-                    if (t)
-                        m = atoi(t);
-                    free(t);
-                    if (!m)
-                        usleep(50000);
+                /* (read once: the manager does not wait here; a daemon writes it before its
+                 * parent exits) */
+                char *t = read_file(u->cfg.pid_file, 64);
+                if (t)
+                    m = atoi(t);
+                free(t);
+                if (!m)
+                    ulog(u, "Can't open PID file %s (yet?) after start: no main process known", u->cfg.pid_file);
+                else if (!pid_in_unit(u, m)) {
+                    ulog(u, "New main PID %d does not belong to service, refusing.", (int)m);
+                    m = 0;
                 }
             } else if (u->cfg.guess_main_pid) {
                 char f[600];
@@ -2229,10 +2343,16 @@ static void child_exited(struct unit *u, pid_t pid, int code, int status) {
 
 static void tick(void) {
     unsigned long long now = mono_us();
+    static unsigned long long last_rot;
+    int rot = now - last_rot >= 2000000ULL;
+    if (rot)
+        last_rot = now;
     for (int i = 0; i < MAX_UNITS; i++) {
         struct unit *u = &units[i];
         if (!u->used || u->kind != K_SERVICE)
             continue;
+        if (rot && u->phase != P_NONE)
+            rotate_running_log(u);
         /* stopping: done as soon as nothing is left */
         if ((u->phase == P_SIGTERM || u->phase == P_SIGKILL) && !has_processes(u)) {
             u->phase = P_STOPPOST;
@@ -2379,10 +2499,17 @@ static void read_notify(void) {
     for (char *l = strtok(buf, "\n"); l; l = strtok(NULL, "\n")) {
         if (!strcmp(l, "READY=1") && u->phase == P_MAIN)
             enter_running(u);
-        else if (!strncmp(l, "STATUS=", 7))
+        else if (!strncmp(l, "STATUS=", 7) && sd_utf8_valid(l + 7)) {
             snprintf(u->status_text, sizeof u->status_text, "%s", l + 7);
-        else if (!strncmp(l, "MAINPID=", 8) && atoi(l + 8) > 0)
-            u->main_pid = atoi(l + 8);
+            sd_utf8_cut(u->status_text);
+        }
+        else if (!strncmp(l, "MAINPID=", 8) && atoi(l + 8) > 0) {
+            pid_t m = atoi(l + 8);
+            if (pid_in_unit(u, m))
+                u->main_pid = m;
+            else
+                ulog(u, "New main PID %d does not belong to service, refusing.", (int)m);
+        }
     }
     props_changed_signal(u);
 }
@@ -3287,12 +3414,19 @@ static DBusMessage *handle_manager(DBusMessage *m, const char *member) {
         return unit_job(m, member);
     if (!strcmp(member, "GetUnit") || !strcmp(member, "LoadUnit")) {
         const char *name;
+        const char *arg0 = NULL;
+        dbus_message_get_args(m, NULL, DBUS_TYPE_STRING, &arg0, DBUS_TYPE_INVALID);
+        int existed = arg0 && unit_by_name(arg0) >= 0;
         if ((e = unit_arg(m, &s, &name, 1)))
             return e;
-        /* (a scope that has gone has no unit file: not loaded, as in systemd) */
-        if (!strcmp(member, "GetUnit") && units[s].state == S_INACTIVE && !units[s].scope &&
-            (units[s].load == L_NOT_FOUND || units[s].kind == K_SCOPE))
+        /* (a scope that has gone has no unit file: not loaded, as in systemd; the entry
+         * made just to look is dropped again) */
+        if (!strcmp(member, "GetUnit") && units[s].state == S_INACTIVE && !units[s].scope && units[s].job == J_NONE &&
+            (units[s].load == L_NOT_FOUND || units[s].kind == K_SCOPE)) {
+            if (!existed)
+                drop_unit(s);
             return error(m, "org.freedesktop.systemd1.NoSuchUnit", "Unit %s not loaded.", name);
+        }
         return reply_path(m, units[s].path);
     }
     if (!strcmp(member, "GetUnitByPID")) {
@@ -3679,12 +3813,22 @@ int main(int argc, char **argv) {
     start_mono = mono_us();
     snprintf(base_rel, sizeof base_rel, "/user.slice/user-%u.slice/user@%u.service", my_uid, my_uid);
     snprintf(base_abs, sizeof base_abs, CG "%s", base_rel);
+    /* The runtime directory holds the private socket, the logs and the notify socket: it
+     * must be the user's own and writable by nobody else (no shared /tmp fallback, which
+     * another user could have made first). Without it, /run/user/UID if that is fit. */
     const char *rt = getenv("XDG_RUNTIME_DIR");
-    snprintf(runtime_dir, sizeof runtime_dir, "%s", rt && *rt ? rt : "/tmp");
+    if (rt && *rt)
+        snprintf(runtime_dir, sizeof runtime_dir, "%s", rt);
+    else
+        snprintf(runtime_dir, sizeof runtime_dir, "/run/user/%u", my_uid);
+    struct stat st;
+    if (lstat(runtime_dir, &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != my_uid || (st.st_mode & 022)) {
+        logmsg("runtime directory %s is missing or not the user's own (mode 0700 expected): not running", runtime_dir);
+        return 1;
+    }
     snprintf(state_dir, sizeof state_dir, "%s/hydra-systemd", runtime_dir);
     snprintf(log_dir, sizeof log_dir, "%s/log", state_dir);
     mkdir(state_dir, 0700);
-    struct stat st;
     cgtrace("start");
     if (stat(base_abs, &st) < 0)
         logmsg("%s is missing (made at login by hydra-logind): scopes will fail", base_abs);
@@ -3761,6 +3905,7 @@ int main(int argc, char **argv) {
         p[np++] = (struct pollfd){.fd = notify_fd, .events = POLLIN};
         int wfd = srv_watch && dbus_watch_get_enabled(srv_watch) ? dbus_watch_get_unix_fd(srv_watch) : -1;
         p[np++] = (struct pollfd){.fd = wfd, .events = POLLIN};
+        int npolled = npriv; /* (connections accepted below have no entry this round) */
         for (int i = 0; i < npriv; i++) {
             int pf = -1;
             dbus_connection_get_unix_fd(priv[i], &pf);
@@ -3788,7 +3933,7 @@ int main(int argc, char **argv) {
             read_notify();
         if (wfd >= 0 && p[4].revents)
             dbus_watch_handle(srv_watch, DBUS_WATCH_READABLE);
-        for (int i = 0; i < npriv; i++)
+        for (int i = 0; i < npolled && i < npriv; i++)
             if (p[5 + i].revents)
                 dbus_connection_read_write(priv[i], 0);
         if (p[0].revents && !dbus_connection_read_write(bus, 0))

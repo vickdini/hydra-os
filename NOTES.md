@@ -327,7 +327,8 @@ Three small kernel fixes found by the probe (all marked `w21-p`):
 - `userland/hydra-logind/hydra-logind.c`: at a user's last session end `cg_kill_tree` no
   longer signals groups named `*.service` (was: only `dbus.service` skipped). The user's
   units (`app.slice/NAME.service`) are stopped by their manager (ExecStop=, stop signal);
-  15 s later `sweep_units` SIGKILLs what is left of them unless the user logged in again.
+  15 s later `sweep_units` SIGKILLs what is left of them (and of the groups below them)
+  unless the user logged in again; the sweep table grows (no user's sweep is dropped).
   Before, hydra-logind's SIGTERM raced the manager and units never saw their ExecStop=.
 - `src/compat/linux/devices.rs`: writes `/etc/xdg/autostart/hydra-graphical-session.desktop`,
   `/etc/xdg/plasma-workspace/shutdown/hydra-graphical-session-end.sh`,
@@ -342,9 +343,10 @@ Three small kernel fixes found by the probe (all marked `w21-p`):
   Chromium/Electron's "Failed to adjust OOM score of renderer: File exists (17)":
   `base::WriteFile` writes `/proc/<pid>/oom_score_adj` with `creat`.
 - `src/compat/linux/hwinfo.rs`: PCI `config` files are 0444 (were 0400 since the wave15 GD
-  review): a user's pcilib (Chromium's GPU information) could not open them. Still the
-  256 bytes copied at boot; Linux would give non-root readers only the first 64, which one
-  file cannot do. `tests/host-w15-d` expects 0444.
+  review): a user's pcilib (Chromium's GPU information) could not open them. They hold
+  the first 64 bytes copied at boot (review 1: what Linux gives non-root readers; one file
+  cannot answer by reader, so root sees 64 too, without the capability list).
+  `tests/host-w15-d` expects 0444 and 64 bytes.
 - `src/compat/linux/process.rs`: `PR_SET_PTRACER` (Yama) answers 0; `PR_GET_SECUREBITS`
   (27, setpriv) answers SECBIT_KEEP_CAPS from the keep-caps flag; `PR_SET_VMA` /
   `PR_SET_VMA_ANON_NAME` (Electron, glibc) answers 0 without keeping the name; an unknown

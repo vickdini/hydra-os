@@ -5,8 +5,9 @@
 //!
 //! - `/sys/firmware/dmi/tables/{smbios_entry_point,DMI}` (root only, read only) and
 //!   `/sys/class/dmi/id/*` (serial numbers and the UUID root only, as on Linux);
-//! - every PCI function under `/sys/bus/pci/devices` with `config` (the first 256 bytes of
-//!   its configuration space as at boot), `resource`, the identity files and `uevent`;
+//! - every PCI function under `/sys/bus/pci/devices` with `config` (the first 64 bytes of
+//!   its configuration space as at boot: Linux's view for non-root readers), `resource`,
+//!   the identity files and `uevent`;
 //! - the USB buses of each xHCI controller (two root hubs, USB 2 and USB 3) and the USB
 //!   disks on them under `/sys/bus/usb/devices`, with `descriptors`, and `/dev/bus/usb/BBB/DDD`
 //!   (major 189) whose reads return the descriptors. USB keyboards, mice and hubs are not
@@ -416,11 +417,13 @@ pub fn pci_entries(funcs: &[PciFunc]) -> Vec<Entry> {
         ] {
             out.push(file(format!("{}/{}", dir, n), v.into_bytes(), 0o444));
         }
-        // w22-s: readable by everyone (was root's alone). Linux lets anyone open it and gives
-        // others the first 64 bytes; one file here cannot answer by reader, and a user's
-        // pcilib (Chromium's GPU information: "Cannot open .../0000:00:02.0/config") needs
-        // the header. The whole 256 bytes, a copy made at boot (no device is read).
-        out.push(file(format!("{}/config", dir), c.clone(), 0o444));
+        // w22-s: readable by everyone (was root's alone), as on Linux, where a user's pcilib
+        // (Chromium's GPU information: "Cannot open .../0000:00:02.0/config") reads the
+        // header. Linux gives non-root readers the first 64 bytes (the standard header) and
+        // root 256 or 4096; one file here cannot answer by reader, so it holds what Linux
+        // shows everybody: the 64-byte header, a copy made at boot (no device is read). No
+        // capability list for anyone (Hydra's own drivers read the hardware directly).
+        out.push(file(format!("{}/config", dir), c[..64].to_vec(), 0o444));
         if !owned_elsewhere(class) {
             let drv = pci_driver(class, vendor, device);
             let mut ue = String::new();

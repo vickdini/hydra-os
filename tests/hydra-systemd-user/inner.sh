@@ -210,6 +210,16 @@ if [ -x "$T/hydra-power" ]; then
     has "disable --now inactive" "$(sc is-active w22s-sleep.service)" '^inactive$'
     has "disable --now disabled" "$(sc is-enabled w22s-sleep.service)" '^disabled$'
     check "start again" sc start w22s-sleep.service
+    # an admin's global disable (as for Ubuntu's onedrive package), here under --root so
+    # the chroot's /etc stays as it is: systemctl edits the links itself, no manager asked
+    G=$T/groot/etc/systemd/user
+    mkdir -p "$G/default.target.wants"
+    printf '[Service]\nExecStart=/bin/true\n[Install]\nWantedBy=default.target\n' >"$G/w22s-global.service"
+    ln -s ../w22s-global.service "$G/default.target.wants/w22s-global.service"
+    has "global enabled" "$(systemctl --global --root="$T/groot" is-enabled w22s-global.service 2>&1)" '^enabled$'
+    check "global disable" timeout 20 env HYDRA_POWER_AS=systemctl "$T/hydra-power" --global --root="$T/groot" disable w22s-global.service
+    check "global link gone" test ! -e "$G/default.target.wants/w22s-global.service"
+    has "global disabled" "$(systemctl --global --root="$T/groot" is-enabled w22s-global.service 2>&1)" '^disabled$'
 fi
 
 # --- journalctl --user -u (the Hydra wrapper, when present)
@@ -217,6 +227,50 @@ if [ -x "$T/journalctl" ]; then
     has "journalctl" "$("$T/journalctl" --user -u w22s-crash.service --no-pager 2>&1)" 'run 1'
     has "journalctl -n" "$("$T/journalctl" --user -u w22s-crash -n 1 --no-pager 2>&1 | wc -l)" '^[12]$'
 fi
+
+# --- review 1: a start meeting a slow stop (M2), a failing condition on an automatic restart
+# (L3), the log of a running unit kept under 1 MiB (M1)
+cat >"$U/w22s-slowstop.service" <<UNIT
+[Service]
+ExecStart=/bin/sleep 1000
+ExecStop=/bin/sh -c 'sleep 2; echo stopped \$MAINPID >> $T/slowstop.out; kill \$MAINPID'
+UNIT
+cat >"$U/w22s-cond.service" <<UNIT
+[Unit]
+ConditionPathExists=$T/cond
+[Service]
+ExecStart=/bin/sh -c 'sleep 1; exit 1'
+Restart=always
+RestartSec=1
+UNIT
+cat >"$U/w22s-chatty.service" <<UNIT
+[Service]
+ExecStart=/bin/sh -c 'i=0; while [ \$i -lt 1500 ]; do head -c 1023 /dev/zero | tr -c x x; echo; i=\$((i + 1)); done; exec sleep 1000'
+UNIT
+sc daemon-reload
+check "slowstop start" sc start w22s-slowstop.service
+OLD=$(sc show -P MainPID w22s-slowstop.service)
+sc stop --no-block w22s-slowstop.service
+sleep 0.5
+check "start during a slow stop returns" timeout 20 systemctl --user start w22s-slowstop.service
+has "slowstop active again" "$(sc is-active w22s-slowstop.service)" '^active$'
+NEW=$(sc show -P MainPID w22s-slowstop.service)
+check "slowstop new main process" test "$NEW" -gt 0 -a "$NEW" != "$OLD"
+check "slowstop old process gone" bash -c "! kill -0 $OLD"
+has "slowstop ExecStop ran" "$(cat $T/slowstop.out 2>&1)" "stopped $OLD"
+check "slowstop no jobs left" bash -c "[ -z \"\$(systemctl --user list-jobs --no-legend 2>/dev/null | grep slowstop)\" ]"
+sc stop w22s-slowstop.service
+touch "$T/cond"
+check "cond start" sc start w22s-cond.service
+rm -f "$T/cond"
+wait_for 10 bash -c '[ "$(systemctl --user is-active w22s-cond.service)" = inactive ]'
+has "condition on restart: inactive" "$(sc is-active w22s-cond.service)" '^inactive$'
+check "chatty start" sc start w22s-chatty.service
+LOG=$XDG_RUNTIME_DIR/hydra-systemd/log/w22s-chatty.service.log
+wait_for 15 test -e "$LOG.old"
+has "chatty log rotated" "$(stat -c %s "$LOG.old" 2>&1)" '^1048576$'
+check "chatty log under 1 MiB" test "$(stat -c %s "$LOG")" -le 1048576
+sc stop w22s-chatty.service
 
 # --- the stand-in stops its units when it ends
 MP=$(sc show -P MainPID w22s-sleep.service)

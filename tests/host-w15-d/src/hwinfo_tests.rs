@@ -254,7 +254,8 @@ fn pci_files() {
     assert_eq!(f[&format!("{}/subsystem_vendor", d)], b"0x1af4\n");
     assert_eq!(f[&format!("{}/subsystem_device", d)], b"0x1100\n");
     assert_eq!(f[&format!("{}/irq", d)], b"11\n");
-    assert_eq!(f[&format!("{}/config", d)].len(), 256);
+    // (w22-s: the 64-byte header, what Linux shows non-root readers)
+    assert_eq!(f[&format!("{}/config", d)].len(), 64);
     assert!(String::from_utf8_lossy(&f[&format!("{}/modalias", d)]).starts_with("pci:v00008086d00002934sv00001AF4sd00001100bc0Csc03i00"));
     let ue = String::from_utf8_lossy(&f[&format!("{}/uevent", d)]).into_owned();
     assert!(ue.contains("PCI_SLOT_NAME=0000:00:1d.0\n") && ue.contains("PCI_ID=8086:2934\n") && !ue.contains("DRIVER="));

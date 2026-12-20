@@ -65,7 +65,9 @@ answers both.
 The log of each unit is `$XDG_RUNTIME_DIR/hydra-systemd/log/UNIT.log`: the program's
 stdout and stderr, plus the manager's own lines ("Started ...", "Main process exited ...").
 It keeps the last 1 MiB plus the 1 MiB before it (`UNIT.log.old`), and is gone at reboot.
-Hydra has no user journal.
+A running unit's log is looked at every 2 s: past 1 MiB, its last 1 MiB goes to
+`UNIT.log.old` and the file is emptied in place (the program keeps writing to it; a line
+written in that moment may be lost). Hydra has no user journal.
 
 ## Unit features
 
@@ -89,7 +91,21 @@ process, none), KillSignal=; PIDFile=; BusName=; all specifiers (`%h`,
 masking (links to `/dev/null`); aliases from `[Install] Alias=`.
 
 Each service runs in its own cgroup, `user@UID.service/app.slice/NAME`, so `status` lists
-its processes and a stop reaches all of them.
+its processes and a stop reaches all of them. A main process named by `PIDFile=` or
+`MAINPID=` is taken only if it is in that group (as systemd does); the PID file is read once
+when the starting process exits. `StartLimitBurst=` above 64 counts as 64. Unit-file lines
+that are not UTF-8 are skipped (as systemd does), so every name and text the manager sends
+over D-Bus is valid.
+
+Behaviour as in systemd: a start asked for while the unit is still stopping waits for the
+stop to end (the stop job is canceled and a restart job takes its place); `Requires=`
+without `After=` starts both units together, and a failed start of the required unit does
+not stop the other one (with `After=`, it does not start); a condition that fails when an
+automatic restart is due leaves the unit inactive; `GetUnit` of a unit that is not loaded
+answers NoSuchUnit.
+
+The manager runs only with a runtime directory of the user's own that nobody else can
+write (`$XDG_RUNTIME_DIR`, or `/run/user/UID`); it never falls back to `/tmp`.
 
 Accepted and ignored: `StandardInput=`, `StandardOutput=`, `StandardError=`,
 `SyslogIdentifier=` (the output always goes to the unit's log), `Slice=`, `NotifyAccess=`.
@@ -110,7 +126,11 @@ Ubuntu, it then starts at each login. For a user who has not signed in, `onedriv
 fails, and `Restart=on-failure` with `RestartSec=3` and a 15 s `ExecStartPre=` sleep starts
 it again about every 20 s while the session lasts. `systemctl --user disable onedrive` only
 removes the user's own link; systemctl says so, and the global link still starts it. A user
-who does not want it runs `systemctl --user mask onedrive`. A user who wants it signs in once
+who does not want it runs `systemctl --user mask onedrive`. An administrator who wants it
+for nobody runs `sudo systemctl --global disable onedrive` (systemctl removes the global
+link itself and asks no manager; each user's manager reads the change at the next login;
+tested in `tests/hydra-systemd-user/inner.sh` under `--root`). Hydra leaves the package's
+choice as it is on Ubuntu. A user who wants it signs in once
 (`onedrive` in a terminal, then paste the redirect URL), and the unit then syncs.
 
 ## System-wide services (not done)
