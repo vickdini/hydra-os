@@ -366,6 +366,16 @@ writes of unchanged entries; `linux pcache stats` shows fill calls and their tim
 `statbench` has `miss N` and `paths P...` modes. Workload profile and next steps:
 `docs/path-cache-design.md` section 7.
 
+Review round 1 (shared files): vfs-server `notify/mod.rs` `publish_watch` sets
+`LX_NOTIFY_FAN` (and `FAN_ANY`) for masks that want IN_OPEN, and a changed mask on an
+existing watch republishes the map; `calls/change.rs` rmdir also gives back the removed
+directory's lingering reference (GONE); `src/fs/client.rs` `sync()`/`snapshot()` call
+`linger_flush()` first (shutdown, sync, trial/admin commits, snapshots) and txgd calls
+`linger_expire()` every 5 s; `src/fs/zfs/mod.rs` keeps the references and the linger under
+one lock order (OPEN_REFS then LINGER), entries expire after 2 s at the next open/close or
+tick. `tests/linger_stub.rs`: `linger_expire`. `tests/linux/pcerrno_test.c`
+(esp/bin/pcerrno.elf, "PCERRNO ok"): errno order of cache answers. Details: design doc 7.6.
+
 ## w22-f (22-F, Wi-Fi step W3: WPA2-PSK)
 
 Shared files changed (small, marked `w22-f`):
