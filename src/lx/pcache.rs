@@ -67,7 +67,7 @@ pub fn init() {
 
 /// The boot words: `lx.pcache=off`.
 pub fn boot_words(words: &[u8]) {
-    for w in words.split(|c| matches!(c, b' ' | b'\t' | 0)) {
+    for w in words.split(|c| matches!(c, b' ' | b'\t' | b'+' | 0)) {
         if w == b"lx.pcache=off" {
             ON.store(false, Ordering::Release);
         }

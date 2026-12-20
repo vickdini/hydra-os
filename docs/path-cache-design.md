@@ -233,5 +233,60 @@ other servers are not "plain" steps, so today's table never answers across them.
 
 ## 6. Results
 
-See section 6 of the report in `NOTES.md` (w22-c) and the table below, filled in after the
-measurements.
+Same machine and harness as section 1 (KVM, 4 CPUs, `linux chroot /ubuntu`, warm, median of
+five rounds of 2,000), one boot with the cache on and one with `linux pcache off` (both with
+the open-reference linger on), and the numbers of section 1 (before, base af232e91):
+
+| Call | before | off | **on** | Linux (for scale) |
+|---|---|---|---|---|
+| `stat("/")` | 3.6 | 3.66 | **0.67** | ~0.3 |
+| `stat("/usr")` | 4.0 | 4.12 | **0.87** | |
+| `stat`, 5 components | 5.4 | 5.83 | **1.95** | ~0.5 |
+| `lstat` / `statx`, 5 components | 5.3 / 5.35 | 5.79 / 6.03 | **1.93 / 2.13** | |
+| `stat` of a missing name | 4.3 | 4.69 | **1.1–2.3** | |
+| `stat` through a symbolic link | 6.1 | 7.01 | **2.0–3.8** | |
+| relative `stat`, `fstatat` with a directory descriptor | 4.3 / 4.4 | 4.54 / 4.64 | **1.14 / 1.20** | |
+| `fstatat(fd, "", AT_EMPTY_PATH)` | 3.35 | 3.44 | **0.61–0.98** | |
+| `access(R_OK)` | 5.2 | 5.77 | **1.92** | |
+| `readlink` | 4.6 | 5.11 | **1.54** | |
+| `stat`, 5 components, 2 / 4 threads (per thread) | — / 10.8–15 | 10.55 / 15.75 | **2.56 / 2.27** | |
+| `open`+`close`, a file nobody has open | 28.5 | 9.77 (linger) | 10.23 | ~1.5 |
+| `open`+`close`, directory / `O_PATH` | 30 / 29 | 10.9 / 10.6 (linger) | 11.5 / 11.2 | |
+
+(µs. "Linux" are typical bare-metal figures, not measured here. The `open` numbers are the
+linger's, section 5: opens are not answered by the cache.)
+
+Tree walk of `/usr/share` (5,722 directories, 71,865 entries, `statbench tree`, what
+`inotifywait -r` does):
+
+| Run | before | off | **on** |
+|---|---|---|---|
+| cold, with watches (first walk after boot) | 9.7 s | 7.9 s | 9.7 s |
+| warm, with watches | 1.5 s | 1.17 s | **0.93 s** |
+| warm, no watches | 1.1 s | 1.0 s | **0.81 s** |
+| of which `lstat` (71,865), warm | 0.59–0.63 s | 0.52–0.54 s | **0.26 s** |
+
+Cold, the time is zfs-server's (`readdir` and first `getattr` from the disk); cold figures
+vary by ±20% between boots of the same kernel (7.9–11.3 s were seen). Shell commands
+(second run, warm): `find /usr/share -type d` 0.54 (before) / 0.63 (off) / 0.67 s (on): it
+reads directories and uses `d_type`, no `stat`; `ls -lR /usr/share` 6.7 / 4.9–5.4 / 5.9 s:
+`ls` also asks for the extended attributes of every file (`getxattr`/`listxattr`, not
+cached) and prints 120,000 lines through a pipe; `apt-get -s install hello` — / 1.8 / 2.1 s:
+it opens, reads and maps package lists (not cached). These are within the boot-to-boot
+spread; they do not get faster because what they wait for is not `stat`.
+
+Counters after the walks (`linux pcache stats`): 433,176 hits, 78,763 misses (71,634 of them
+the cold walk's last components), 1 forget of everything, 0 fills refused.
+
+Not in the pool image, so not measured: `inotifywait -r` itself, `git status` (no `git`),
+`apt-get install` over the network. Correctness under concurrency:
+`tests/linux/pcstorm_test.c` (sequential coherence checks, a two-process ping-pong of
+create/unlink, 4 workers renaming and unlinking while 2 readers `stat` the same names)
+passes with the cache on and off. KDE logins: see the w22-c report.
+
+Bugs found on the way (fixed before these numbers): every chrooted caller (all of
+Ubuntu's programs) was refused; the mount-table generation check refused every call before
+the first fill, so nothing was ever filled; numeric directory names (icon sizes: 40,000 of
+`/usr/share`'s paths) were never recorded because `/dev/pts/N` is served by tty-server for
+some roots — now recorded unless the directory is a `pts` directory of its parent; the small
+4-way tables thrashed on `/usr/share`.

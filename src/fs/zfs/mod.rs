@@ -307,7 +307,7 @@ pub static LINGER_STATS: [core::sync::atomic::AtomicU64; 4] = [const { core::syn
 
 /// The boot words: `lx.linger=off`.
 pub fn linger_boot_words(words: &[u8]) {
-    for w in words.split(|c| matches!(c, b' ' | b'\t' | 0)) {
+    for w in words.split(|c| matches!(c, b' ' | b'\t' | b'+' | 0)) {
         if w == b"lx.linger=off" {
             LINGER_ON.store(false, core::sync::atomic::Ordering::Release);
         }
