@@ -555,7 +555,7 @@ bring-up and the scan).
 scan on the allowed channels; LCK and the thermal TX power tracking; scanning while connected
 (`wifi scan` answers `EBUSY` then, and while a join waits to start).
 
-### 11.1 W3 design notes: WPA2-PSK (not implemented)
+### 11.1 W3 design notes: WPA2-PSK (done in wave 22: section 12)
 
 - **Keys.** PMK = PBKDF2-HMAC-SHA1(passphrase, SSID, 4096, 32) (Hydra's own SHA-1/HMAC, about
   8192 SHA-1 blocks: ~10 ms); PTK = PRF-384(PMK, "Pairwise key expansion", min/max(AA, SPA) ||
@@ -580,3 +580,141 @@ scan on the allowed channels; LCK and the thermal TX power tracking; scanning wh
   memory, never logs it, and wipes it on disconnect.
 - **Tests.** The IEEE 802.11 test vectors (PBKDF2/PRF, the 4-way handshake MICs), AES key wrap
   vectors (RFC 3394), the scripted access point extended with a WPA2 authenticator.
+
+## 12. Step W3: WPA2-Personal (wave 22, group 22-F)
+
+**What exists.** The driver joins **WPA2-PSK** networks (and still open ones). The supplicant
+is the driver's own (section 11.1's design); `wpa_supplicant`/nl80211 from section 6's W3 row
+moved to W5 (see 12.4). New files: `crypto.rs`, `eapol.rs`, `rand.rs` (Hydra's own) and
+`sec.rs` (ported from rtw88's `sec.c`/`mac80211.c`, BSD-3-Clause, see `THIRD-PARTY.md`).
+
+- **Which networks.** `eapol::choose` reads the beacon's RSN element: open → as in W2; RSN with
+  AKM PSK (2) and CCMP pairwise → WPA2-PSK, group cipher CCMP or TKIP (mixed mode: the chip
+  decrypts TKIP group frames, the driver checks Michael and the TSC); WPA2/WPA3 transition
+  (PSK + SAE) → WPA2-PSK. Refused with a reason in `last error`/the shell: SAE only ("WPA3 not
+  supported yet (it comes in step W4)"), WPA1-only, WEP, no CCMP pairwise, 802.1X (Enterprise),
+  PSK-SHA256 or FT-PSK only, OWE, "protected management frames required" (MFPR; PMF is W4).
+  `wifi connect` picks the strongest network with the SSID that can be joined; if none can be,
+  the strongest one's reason is shown.
+- **Association.** Our RSN element (version 1, the network's group cipher, pairwise CCMP, AKM
+  PSK, capabilities 0) goes after the rates, before HT capabilities; message 2 carries the same
+  bytes.
+- **Keys.** PMK = PBKDF2-HMAC-SHA1(passphrase, SSID, 4096, 32) (or the 64 hex digits of a raw
+  PSK); PTK = PRF-384 → KCK, KEK, TK. SNonce from RDRAND mixed through SHA-256 with the TSC
+  (`wifi status` warns if the CPU has no RDRAND).
+- **4-way handshake** (EAPOL, ethertype 0x888E: frames from the access point to us go to the
+  supplicant, never to net-server; net-server sees the link "up" and may send only once the
+  port is authorized). Message 1: no Install/Encrypted bits, replay counter must grow, the
+  SNonce is kept across retransmitted message 1s (so a message 3 for any of our message 2s
+  works) and renewed for a new handshake. Message 3: MIC, same ANonce, key length 16, GTK
+  unwrapped (RFC 3394) from the key data, the RSN element compared with the beacon's (differs →
+  deauthentication with reason 17). Message 4 is sent **before** the pairwise key goes into
+  the chip (so it leaves unencrypted), the keys are installed once (a retransmitted message 3
+  gets a message 4 but no reinstallation: no packet-number reset, KRACK). Group key handshake
+  (rekey, protected): MIC, unwrap, group message 2, the new GTK in the CAM at its key ID (a
+  repeated key is not written again). A new 4-way handshake while connected (PTK rekey) keeps
+  the port open and rewrites the pairwise entry.
+- **Timeouts and failures.** 1 s per stage, 3 tries (the last message is sent again);
+  more than 6 message 1s, a stage timeout, a bad RSN element → deauthentication with reason 15
+  (17 for the RSN element) and `last error`, e.g. "4-way handshake timed out after message 2:
+  wrong passphrase? (deauthenticated, reason 15)". A deauthentication by the access point after
+  our message 2 and before the port opens is reported as "… during the 4-way handshake, after
+  our message 2: wrong passphrase?". In both cases the PMK is dropped and the driver's state
+  becomes `WIFI_STATE_NEED_KEY` (6): the shell asks again. Without a PMK for the SSID the join
+  does not start ("the network is secured (WPA2-PSK): a passphrase is needed").
+- **Hardware CCMP** (`sec.rs`): pairwise key in CAM entry 4 (the first after the four
+  default-key entries, reused on rekey), group keys in entries 0–3 by key ID, broadcast address,
+  type AES (4) or TKIP (2); the eight words written 7 → 0 as `rtw_sec_write_cam`. TX: the driver
+  writes the CCMP header (packet number from 1, key ID 0) and sets Protected, the descriptor's
+  `sec_type` 3, the chip encrypts and appends the MIC (mac80211's `GENERATE_IV` way). RX: frames
+  with the descriptor's `decrypted` bit keep their CCMP header and MIC, which the driver strips.
+  Packet numbers are checked per TID (+ non-QoS, + each group key ID) **after** the A-MPDU
+  reorder buffer (IEEE 802.11 order); replays, unprotected frames on a secured link and frames
+  that do not decrypt are counted and dropped. `disconnect`, link loss and failures clear the
+  CAM entries, the keys and the packet numbers.
+- **Software CCMP** (AES-CCM in `crypto.rs`), boot word `rtwswcrypto` (driver argument
+  `sw-crypto`): nothing goes into the chip's key table (except a TKIP group key, whose RC4 stays
+  the chip's), frames are encrypted/decrypted by the driver. For tests and as a fallback if the
+  chip's CCMP misbehaves on the NUC.
+- **Secrets.** `wifi connect "SSID"` in hydra-shell asks `passphrase:` without echo when the
+  driver reports `NEED_KEY` (empty line gives up; 8–63 printable ASCII or 64 hex digits; 3
+  tries, after a wrong one the last error is shown first). The shell, the kernel's admin relay
+  (`ADMIN_NET`/`NET_WIFI`) and the driver wipe their copies; the driver keeps only the PMK
+  (`Psk`, wiped on drop), never logs it and forgets it on `wifi disconnect` or a wrong
+  passphrase. `/etc/hydra/wifi.conf` may add `psk=PASSPHRASE` (quoted or bare, or 64 hex
+  digits) next to `ssid=`; it is used only if the file belongs to root and has no group/other
+  permissions (`chmod 600`), else the driver logs once "psk= ignored: …" (the kernel's
+  `SYS_FIRMWARE("@wifi.conf")` reports that as bit 32 of its result and wipes its buffer).
+- **`wifi status`** adds `security:` (e.g. "WPA2-PSK (CCMP), keys installed 754 s ago (group key
+  1, the chip's CCMP), 2 group rekeys, 0 pairwise rekeys", or the handshake stage),
+  `protection:` (EAPOL in/out, decrypt errors, replays, unprotected dropped, MIC failures),
+  `passphrase: known for NAME (kept as its PMK until wifi disconnect)`, and `sw-crypto` in
+  `knobs:`.
+
+**Log lines** (`[wifi]`): `joining NAME (BSSID) on channel N, signal S dBm, WPA2-PSK (CCMP)`,
+`connected: AID …`, `waiting for the 4-way handshake (WPA2-PSK)`, `WPA2 4-way handshake done:
+pairwise and group key 1 installed (the chip's CCMP); the link is up`, `group key handshake done
+(key 2)`, `pairwise key renewed (4-way handshake)`, `not connected: … wrong passphrase? …`.
+
+### 12.1 Tests
+
+`tests/host-w22-f` (23 tests): SHA-1 (FIPS 180-4) and HMAC-SHA1 (RFC 2202), PMK (IEEE
+802.11-2020 J.4), PRF (J.3), AES-128 (FIPS 197), key wrap (RFC 3394 and a 256-bit key), CCMP
+(the IEEE 802.11 sample MPDU, damaged bits, QoS TIDs), Michael (the standard's chain), the
+PTK and a message 2 MIC (values from Python's `hmac`/`cryptography`, an independent
+implementation); network choice and our RSN element; passphrase and `wifi.conf` parsing; and
+**a scripted WPA2 access point** (an authenticator written in the test, at the chip seam of
+`tests/host-w20-w`'s register model; the "air" applies the CCMP the driver configured in the
+CAM): join end to end (the RSN element in the association request, message 2 in the clear at
+the lowest rate, message 4 before the CAM write, the CAM entries word by word), data both ways
+(packet numbers, replays, unprotected and undecryptable frames dropped), the replay check after
+reordering, a wrong passphrase, timeouts (no message 1; lost message 3; repeated message 1),
+replayed/retransmitted/forged message 3 (no key reinstallation), an RSN element mismatch,
+deauthentication before and during the handshake, group rekey (and replays of it), a PTK rekey,
+an hour with a group rekey every 10 minutes, software CCMP, a TKIP group key (Michael, TSC),
+"passphrase needed" and the wipe on disconnect, the supplicant alone, and fuzzing of EAPOL-Key
+and protected frames. `tests/host-w21-w` and `tests/host-w20-w` still pass (W2's open-network
+path is unchanged; a protected frame on an open network is still counted and dropped).
+
+### 12.2 Not in W3
+
+PMF (802.11w) and WPA3-SAE (W4); WPA1; TKIP pairwise; Enterprise; PMKSA caching and fast
+roaming; countermeasures after TKIP Michael failures (only counted); nl80211/`wpa_supplicant`/
+NetworkManager (12.4).
+
+### 12.3 NUC test plan (for the lead)
+
+1. Boot the wave 22 kernel; `wifi status` (adapter, firmware, `knobs:`). SSH.
+2. **At the console** (Ctrl+Alt+F1, a person at the screen): `wifi connect "HOME"` → passphrase
+   prompt, nothing echoed → `connected` with `security: WPA2-PSK (CCMP)`. Or over SSH as root:
+   `/etc/hydra/wifi.conf` with `ssid=HOME` and `psk=…`, `chmod 600`, then wait ≤ 10 s.
+3. `net` / `ip addr`: wlan0 gets a DHCP address; `ping` the router and 1.1.1.1 over wlan0.
+4. **Person:** unplug Ethernet, Firefox over Wi-Fi (a few sites, a video for a minute).
+5. **Person (console):** `wifi disconnect`, `wifi connect "HOME"` with a wrong passphrase → the
+   "wrong passphrase?" message and the prompt again; then the right one.
+6. **Person:** unplug and replug the adapter → the driver comes back, joins again (wifi.conf
+   route) or `wifi connect` again.
+7. Leave it connected over an hour (routers rekey the group key every 1 h by default):
+   `wifi status` shows `group rekeys` ≥ 1 and the link still carries traffic.
+8. Collect `[wifi]` log lines; check no passphrase/PMK appears. If data does not flow after
+   "handshake done", boot with `rtwswcrypto` (software CCMP) and compare.
+
+### 12.4 Toward NetworkManager (W5), short design
+
+NetworkManager drives Wi-Fi only through `wpa_supplicant`'s D-Bus API (`fi.w1.wpa_supplicant1`);
+`wpa_supplicant` in turn needs nl80211. Two routes:
+
+- **(a) A D-Bus shim (recommended first).** A small Hydra service owning
+  `fi.w1.wpa_supplicant1` that implements the subset NM uses (`CreateInterface`, `Scan`, the BSS
+  objects and properties, `AddNetwork`/`SelectNetwork` with `ssid`/`psk`, `Disconnect`, `State`
+  signals) on top of `MSG_WIFI_*`; the driver keeps its own supplicant. No nl80211, no Linux
+  `wpa_supplicant`; plasma-nm sees networks and can connect. NM's PSK reaches the driver like
+  the shell's (the PMK only).
+- **(b) nl80211 in lx-net + Ubuntu's `wpa_supplicant`.** A generic-netlink family `nl80211`
+  with `GET_WIPHY`/`GET_INTERFACE`/`TRIGGER_SCAN`/`GET_SCAN`/`CONNECT`/`NEW_KEY`/
+  `SET_STATION` (authorized)/events; EAPOL over a packet socket or `CONTROL_PORT`; the driver
+  then takes keys from outside (`sec.rs` already does the CAM part) and turns its own
+  supplicant off. Larger (many attributes and events), but it brings `iw` and WPA3/Enterprise
+  from `wpa_supplicant` for free.
+
+Plan: (a) for the KDE applet, (b) only if WPA3-SAE in Rust (W4) turns out larger than nl80211.

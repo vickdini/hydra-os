@@ -15,7 +15,9 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::chip::Chip;
+use crate::crypto::{self, wipe};
 use crate::data::{self, Drop, Dups};
+use crate::eapol::{self, Sec, Supplicant};
 use crate::hw::Bus;
 use crate::ieee80211::Bss;
 use crate::join::{self, Rates};
@@ -23,6 +25,7 @@ use crate::reorder::Reorder;
 use crate::scan::{self, Entry, Table};
 use crate::sta::{Assoc, Caps, Event, Sta, State};
 use crate::txdesc;
+use crate::{ieee80211, sec};
 
 /// Ethernet frames kept for net-server (older ones are dropped).
 pub const RX_QUEUE: usize = 256;
@@ -47,12 +50,81 @@ pub struct Counters {
     pub mgmt_tx: u64,
     pub mgmt_tx_errors: u64,
     pub protected: u64,
+    // w22-f begin
+    /// Protected frames that did not decrypt (no key, bad MIC, malformed).
+    pub decrypt_errors: u64,
+    /// Protected frames whose packet number did not grow (replays).
+    pub replays: u64,
+    /// Unprotected data frames dropped once keys were installed (or before the port opened).
+    pub unprotected: u64,
+    /// TKIP group frames whose Michael MIC did not match.
+    pub mic_failures: u64,
+    /// EAPOL frames received and sent.
+    pub eapol_rx: u64,
+    pub eapol_tx: u64,
+    // w22-f end
 }
+
+// w22-f begin
+/// The passphrase's PMK for one network (the only key that outlives a link; wiped when
+/// dropped).
+pub struct Psk {
+    pub ssid: Vec<u8>,
+    pub pmk: [u8; 32],
+}
+
+impl core::ops::Drop for Psk {
+    fn drop(&mut self) {
+        wipe(&mut self.pmk);
+    }
+}
+
+/// A received frame on its way to net-server (or the supplicant): the Ethernet frame and,
+/// if it came protected, its packet number's counter (0..=8: pairwise per TID, 8 without
+/// QoS; 9..=12: group key ID 0..=3) and number, and whether it is the MPDU's first frame (an
+/// A-MSDU's frames share one).
+pub struct RxItem {
+    pub eth: Vec<u8>,
+    pub pn: Option<(u8, u64)>,
+    pub first: bool,
+}
+
+/// The installed keys, kept for the software path (`sw-crypto`) and Michael (TKIP group).
+#[derive(Default)]
+struct Keys {
+    tk: Option<[u8; 16]>,
+    gtk: [Option<Vec<u8>>; 4],
+}
+
+impl Keys {
+    fn clear(&mut self) {
+        if let Some(t) = self.tk.as_mut() {
+            wipe(t);
+        }
+        self.tk = None;
+        for g in self.gtk.iter_mut() {
+            if let Some(k) = g.as_mut() {
+                wipe(k);
+            }
+            *g = None;
+        }
+    }
+}
+
+impl core::ops::Drop for Keys {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// The message `wifi status` gives when a secured network needs a passphrase.
+pub const NEED_KEY: &str = "the network is secured (WPA2-PSK): a passphrase is needed (wifi connect asks for it)";
+// w22-f end
 
 pub struct Link {
     pub sta: Sta,
     dups: Dups,
-    pub reorder: Reorder,
+    pub reorder: Reorder<RxItem>,
     /// Ethernet frames received for net-server.
     pub rx: VecDeque<Vec<u8>>,
     pub rates: Option<Rates>,
@@ -76,11 +148,38 @@ pub struct Link {
     pub tx_stalled_until: u64,
     /// Log lines for the driver to print (the host tests read them too).
     pub log: Vec<String>,
+    // w22-f begin
+    /// The PMK of the network to join (from `wifi connect` or `wifi.conf`).
+    pub psk: Option<Psk>,
+    /// The joined network's security, and the supplicant of its handshakes.
+    pub sec: Option<Sec>,
+    pub sup: Option<Supplicant>,
+    keys: Keys,
+    /// The next CCMP packet number we send (from 1 with each pairwise key).
+    tx_pn: u64,
+    /// The highest packet number received per counter (see [`RxItem::pn`]).
+    rx_pn: [Option<u64>; 13],
+    /// The MPDU whose frames are being delivered passed its replay check.
+    mpdu_ok: bool,
+    /// Knob `sw-crypto`: CCMP in software (no keys in the chip).
+    pub sw_crypto: bool,
+    /// The last join stopped for want of a passphrase.
+    pub need_key: bool,
+    /// When the port opened (the first handshake finished), 0 if not.
+    pub authorized_at: u64,
+    /// Random bytes (the SNonce): RDRAND through SHA-256 (`rand.rs`); tests may replace it.
+    pub rng: fn(&mut [u8]),
+    // w22-f end
 }
 
-/// Open network or not (`wifi connect` joins open ones only in W2).
+/// Open network or not.
 pub fn is_open(b: &Bss) -> bool {
     b.rsn.is_none() && b.wpa.is_none() && b.capability & CAP_PRIVACY == 0
+}
+
+/// w22-f: whether Hydra can join `b` (open or WPA2-PSK, `eapol::choose`).
+pub fn joinable(b: &Bss) -> bool {
+    eapol::choose(b).is_ok()
 }
 
 /// The channel a scan entry's network is on.
@@ -92,15 +191,18 @@ pub fn channel_of(e: &Entry) -> u8 {
     }
 }
 
-/// The network to join for `ssid`: the strongest open one Hydra may transmit to.
+/// The network to join for `ssid`: the strongest open or WPA2-PSK one (w22-f) Hydra may
+/// transmit to.
 pub fn pick<'a>(t: &'a Table, ssid: &[u8]) -> Result<&'a Entry, &'static str> {
     let named: Vec<&Entry> = t.entries.iter().filter(|e| &e.bss.ssid[..e.bss.ssid_len as usize] == ssid).collect();
     if named.is_empty() {
         return Err("network not found (not heard in the scan)");
     }
-    let open: Vec<&&Entry> = named.iter().filter(|e| is_open(&e.bss)).collect();
+    let open: Vec<&&Entry> = named.iter().filter(|e| joinable(&e.bss)).collect();
     if open.is_empty() {
-        return Err("the network is secured (WPA2/WPA3): Hydra joins open networks only so far (WPA2 comes in step W3)");
+        // (why the strongest one cannot be joined)
+        let best = named.iter().max_by_key(|e| e.signal).unwrap();
+        return Err(eapol::choose(&best.bss).err().unwrap_or("the network cannot be joined"));
     }
     open.iter()
         .filter(|e| scan::tx_allowed(channel_of(e), e.tuned == channel_of(e)))
@@ -124,6 +226,57 @@ pub fn parse_conf(text: &[u8]) -> Option<Vec<u8>> {
                 return Some(v.as_bytes().to_vec());
             }
         }
+    }
+    None
+}
+
+/// w22-f: the `psk=` line of `/etc/hydra/wifi.conf`: a passphrase (8..63 printable ASCII
+/// characters, in double quotes or bare up to the end of the line without trailing blanks)
+/// or 64 hex digits (the PMK itself, as wpa_supplicant takes it). `None`: no such line;
+/// `Err`: one that cannot be a passphrase. The caller wipes the result.
+pub fn parse_conf_psk(text: &[u8]) -> Option<Result<Vec<u8>, &'static str>> {
+    let t = core::str::from_utf8(text).ok()?;
+    for l in t.lines() {
+        let l = l.trim_end_matches([' ', '\t', '\r']);
+        if l.trim_start().starts_with('#') {
+            continue;
+        }
+        if let Some(v) = l.trim_start().strip_prefix("psk=") {
+            let v = v.as_bytes();
+            let v = if v.len() >= 2 && v[0] == b'"' && v[v.len() - 1] == b'"' { &v[1..v.len() - 1] } else { v };
+            return Some(if passphrase_ok(v) || hex_pmk(v).is_some() { Ok(v.to_vec()) } else { Err("not a passphrase of 8 to 63 characters (or 64 hex digits)") });
+        }
+    }
+    None
+}
+
+/// w22-f: whether `p` can be a WPA2 passphrase: 8..63 ASCII characters 32..126 (IEEE
+/// 802.11-2020 J.4.1).
+pub fn passphrase_ok(p: &[u8]) -> bool {
+    (8..=63).contains(&p.len()) && p.iter().all(|&c| (32..=126).contains(&c))
+}
+
+/// w22-f: 64 hex digits as a PMK.
+pub fn hex_pmk(p: &[u8]) -> Option<[u8; 32]> {
+    if p.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let h = (p[2 * i] as char).to_digit(16)?;
+        let l = (p[2 * i + 1] as char).to_digit(16)?;
+        out[i] = (h << 4 | l) as u8;
+    }
+    Some(out)
+}
+
+/// w22-f: the PMK of `secret` (a passphrase, or 64 hex digits) for `ssid`.
+pub fn secret_pmk(secret: &[u8], ssid: &[u8]) -> Option<[u8; 32]> {
+    if let Some(p) = hex_pmk(secret) {
+        return Some(p);
+    }
+    if passphrase_ok(secret) && !ssid.is_empty() && ssid.len() <= 32 {
+        return Some(crypto::psk_pmk(secret, ssid));
     }
     None
 }
@@ -164,7 +317,47 @@ impl Link {
             tx_rate: None,
             tx_stalled_until: 0,
             log: Vec::new(),
+            psk: None,
+            sec: None,
+            sup: None,
+            keys: Keys::default(),
+            tx_pn: 1,
+            rx_pn: [None; 13],
+            mpdu_ok: false,
+            sw_crypto: false,
+            need_key: false,
+            authorized_at: 0,
+            rng: crate::rand::fill,
         }
+    }
+
+    /// w22-f: the PMK for network `ssid` (the old one wiped).
+    pub fn set_psk(&mut self, ssid: &[u8], pmk: &[u8; 32]) {
+        self.psk = Some(Psk { ssid: ssid.to_vec(), pmk: *pmk });
+        self.need_key = false;
+    }
+
+    /// w22-f: the handshake failed after our message 2 (the access point did not take our
+    /// MIC): the PMK is forgotten, `wifi connect` asks for the passphrase again and the
+    /// driver stops trying it every 30 s.
+    fn wrong_passphrase(&mut self) {
+        self.psk = None;
+        self.need_key = true;
+    }
+
+    /// w22-f: forgets the PMK (`wifi disconnect`).
+    pub fn clear_psk(&mut self) {
+        self.psk = None;
+    }
+
+    /// w22-f: the port is open: associated, and for WPA2 the 4-way handshake finished.
+    /// net-server sees the link up only then, and data frames go out only then.
+    pub fn authorized(&self) -> bool {
+        self.connected()
+            && match self.sec {
+                Some(Sec::Psk { .. }) => self.sup.as_ref().is_some_and(|s| s.authorized),
+                _ => true,
+            }
     }
 
     pub fn set_caps(&mut self, c: Caps) {
@@ -185,9 +378,22 @@ impl Link {
             self.disconnect(chip, "joining another network");
         }
         self.last_error.clear();
-        if !is_open(&e.bss) {
-            return Err(self.fail("the network is secured: open networks only so far (WPA2 comes in step W3)"));
+        // w22-f: open or WPA2-PSK, with the passphrase's PMK for this SSID
+        let sec = match eapol::choose(&e.bss) {
+            Ok(s) => s,
+            Err(why) => return Err(self.fail(why)),
+        };
+        if let Sec::Psk { group } = sec {
+            if !self.psk.as_ref().is_some_and(|p| p.ssid == e.bss.ssid()) {
+                self.need_key = true;
+                return Err(self.fail(NEED_KEY));
+            }
+            self.sta.rsn_ie = Some(eapol::rsn_ie(group).to_vec());
+        } else {
+            self.sta.rsn_ie = None;
         }
+        self.need_key = false;
+        self.sec = Some(sec);
         let ch = channel_of(e);
         let ok = scan::tx_allowed(ch, e.tuned == ch);
         match chip.join_prepare(ch, &e.bss.bssid, ok) {
@@ -202,7 +408,7 @@ impl Link {
         self.tx_rate = None;
         let mut s = String::new();
         scan::ssid_text(&mut s, &e.bss.ssid[..e.bss.ssid_len as usize]);
-        self.log.push(format!("joining {} ({}) on channel {}, signal {} dBm", s, mac_text(&e.bss.bssid), ch, e.signal));
+        self.log.push(format!("joining {} ({}) on channel {}, signal {} dBm, {}", s, mac_text(&e.bss.bssid), ch, e.signal, sec.name()));
         let ev = self.sta.join(e.bss.clone(), now);
         self.handle(chip, ev, now);
         Ok(())
@@ -228,6 +434,17 @@ impl Link {
     }
 
     fn down<B: Bus>(&mut self, chip: &mut Chip<B>) {
+        // w22-f: the keys go first (rtw88's DISABLE_KEY), then the supplicant and its secrets
+        if chip.cam_used != 0 {
+            if let Err(e) = chip.clear_keys() {
+                self.log.push(format!("clearing the key table: {}", e));
+            }
+        }
+        self.sup = None;
+        self.keys.clear();
+        self.rx_pn = [None; 13];
+        self.tx_pn = 1;
+        self.authorized_at = 0;
         if let Err(e) = chip.left() {
             self.log.push(format!("leaving: {}", e));
         }
@@ -245,20 +462,27 @@ impl Link {
                 Event::Associated(a) => self.associated(chip, &a, now),
                 Event::Down(why, code) => {
                     let was = self.connected_at != 0;
+                    // w22-f: down during the 4-way handshake after our message 2: the access
+                    // point did not take our MIC (the passphrase)
+                    let wrong = self.sup.as_ref().is_some_and(|s| !s.authorized && s.sent_msg2);
                     self.down(chip);
                     self.connected_at = 0;
-                    let t = if code != 0 { format!("{} (802.11 code {})", why, code) } else { String::from(why) };
+                    let mut t = if code != 0 { format!("{} (802.11 code {})", why, code) } else { String::from(why) };
+                    if wrong {
+                        t.push_str(" during the 4-way handshake, after our message 2: wrong passphrase?");
+                        self.wrong_passphrase();
+                    }
                     self.log.push(format!("{}: {}", if was { "link down" } else { "not connected" }, t));
                     self.last_error = t;
                 }
                 Event::BaStart { tid, ssn, size } => {
                     self.log.push(format!("block ack for TID {}: window {} from {}", tid, size, ssn));
                     let f = self.reorder.start(tid, ssn, size);
-                    self.deliver(f);
+                    self.deliver(chip, f, now);
                 }
                 Event::BaStop { tid } => {
                     let f = self.reorder.stop(tid);
-                    self.deliver(f);
+                    self.deliver(chip, f, now);
                 }
             }
         }
@@ -290,10 +514,49 @@ impl Link {
         self.seq = 0;
         self.seq_qos = 0;
         self.log.push(format!("connected: AID {}, {}{}, rate mask {:#x}", a.aid, if a.ht.is_some() { "HT20" } else { "legacy" }, if a.qos { ", QoS" } else { "" }, r.mask));
+        // w22-f: WPA2: the 4-way handshake starts (the access point sends message 1)
+        if let (Some(Sec::Psk { group }), Some(p), Some(b)) = (self.sec, self.psk.as_ref(), self.sta.bss.as_ref()) {
+            if let Some(ap) = b.rsn {
+                self.sup = Some(Supplicant::new(&p.pmk, b.bssid, self.sta.me, ap, group, now));
+                self.log.push(String::from("waiting for the 4-way handshake (WPA2-PSK)"));
+            }
+        }
     }
 
-    fn deliver(&mut self, frames: Vec<Vec<u8>>) {
-        for f in frames {
+    /// w22-f: frames in sequence order (after the reorder window): the replay check of
+    /// protected ones, the port's rules, EAPOL to the supplicant, the rest to net-server.
+    fn deliver<B: Bus>(&mut self, chip: &mut Chip<B>, items: Vec<RxItem>, now: u64) {
+        for it in items {
+            match it.pn {
+                Some((slot, pn)) => {
+                    let slot = slot as usize % self.rx_pn.len();
+                    if it.first {
+                        self.mpdu_ok = self.rx_pn[slot].is_none_or(|last| pn > last);
+                        if self.mpdu_ok {
+                            self.rx_pn[slot] = Some(pn);
+                        } else {
+                            self.n.replays += 1;
+                        }
+                    }
+                    if !self.mpdu_ok {
+                        continue;
+                    }
+                }
+                None => {}
+            }
+            let f = it.eth;
+            let eapol_frame = f.len() >= 14 && u16::from_be_bytes([f[12], f[13]]) == eapol::ETHERTYPE_EAPOL;
+            if eapol_frame {
+                self.on_eapol(chip, &f, now);
+                continue;
+            }
+            // WPA2: nothing but EAPOL before the port opens, nothing unprotected once a
+            // pairwise key is installed
+            let secured = matches!(self.sec, Some(Sec::Psk { .. }));
+            if secured && (!self.authorized() || it.pn.is_none()) {
+                self.n.unprotected += 1;
+                continue;
+            }
             self.n.rx += 1;
             self.n.rx_bytes += f.len() as u64;
             if self.rx.len() >= RX_QUEUE {
@@ -304,8 +567,213 @@ impl Link {
         }
     }
 
+    /// w22-f: an EAPOL frame (as an Ethernet frame) from the access point.
+    fn on_eapol<B: Bus>(&mut self, chip: &mut Chip<B>, f: &[u8], now: u64) {
+        let Some(bssid) = self.sta.bssid() else { return };
+        if f[6..12] != bssid[..] || f[0..6] != self.sta.me[..] {
+            return;
+        }
+        let rng = self.rng;
+        let Some(s) = self.sup.as_mut() else { return };
+        self.n.eapol_rx += 1;
+        let mut r = |b: &mut [u8]| rng(b);
+        let out = s.on_eapol(&f[14..], now, &mut r);
+        self.sup_out(chip, out, now);
+    }
+
+    /// w22-f: what the supplicant asked for.
+    fn sup_out<B: Bus>(&mut self, chip: &mut Chip<B>, out: Vec<eapol::Out>, now: u64) {
+        for o in out {
+            match o {
+                eapol::Out::Send(f) => self.send_eapol(chip, &f),
+                eapol::Out::Pairwise(mut tk) => {
+                    let Some(bssid) = self.sta.bssid() else { continue };
+                    self.tx_pn = 1;
+                    for s in 0..9 {
+                        self.rx_pn[s] = None;
+                    }
+                    if !self.sw_crypto {
+                        if let Err(e) = chip.set_pairwise_key(&bssid, &tk) {
+                            self.log.push(format!("pairwise key not written to the chip: {}", e));
+                        }
+                    }
+                    self.keys.tk = Some(tk);
+                    wipe(&mut tk);
+                }
+                eapol::Out::Group { id, mut key, rsc } => {
+                    let tkip = key.len() == 32;
+                    let id = id & 3;
+                    self.rx_pn[9 + id as usize] = Some(rsc);
+                    if !self.sw_crypto || tkip {
+                        let mut k16 = [0u8; 16];
+                        k16.copy_from_slice(&key[..16]);
+                        if let Err(e) = chip.set_group_key(id, &k16, tkip) {
+                            self.log.push(format!("group key not written to the chip: {}", e));
+                        }
+                        wipe(&mut k16);
+                    }
+                    if let Some(old) = self.keys.gtk[id as usize].as_mut() {
+                        wipe(old);
+                    }
+                    self.keys.gtk[id as usize] = Some(key.clone());
+                    wipe(&mut key);
+                }
+                eapol::Out::Done => {
+                    self.authorized_at = now.max(1);
+                    let g = self.sup.as_ref().map_or(0, |s| s.gtk_id);
+                    self.log.push(format!("WPA2 4-way handshake done: pairwise and group key {} installed ({}); the link is up", g, if self.sw_crypto { "software CCMP" } else { "the chip's CCMP" }));
+                }
+                eapol::Out::Rekeyed { group } => {
+                    let g = self.sup.as_ref().map_or(0, |s| s.gtk_id);
+                    if group {
+                        self.log.push(format!("group key handshake done (key {})", g));
+                    } else {
+                        self.log.push(String::from("pairwise key renewed (4-way handshake)"));
+                    }
+                }
+                eapol::Out::Fail(why, reason) => {
+                    if self.sup.as_ref().is_some_and(|s| !s.authorized && s.sent_msg2) {
+                        self.wrong_passphrase();
+                    }
+                    let ev = self.sta.leave_with(reason);
+                    self.handle(chip, ev, now);
+                    self.down(chip);
+                    self.connected_at = 0;
+                    let t = format!("{} (deauthenticated, reason {})", why, reason);
+                    self.log.push(format!("not connected: {}", t));
+                    self.last_error = t;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// w22-f: an EAPOL frame to the access point, at the band's lowest rate (as the
+    /// management frames), protected once a pairwise key is installed.
+    fn send_eapol<B: Bus>(&mut self, chip: &mut Chip<B>, eapol_frame: &[u8]) {
+        let (Some(bssid), true) = (self.sta.bssid(), self.connected()) else { return };
+        let mut eth = Vec::with_capacity(14 + eapol_frame.len());
+        eth.extend_from_slice(&bssid);
+        eth.extend_from_slice(&self.sta.me);
+        eth.extend_from_slice(&eapol::ETHERTYPE_EAPOL.to_be_bytes());
+        eth.extend_from_slice(eapol_frame);
+        let qos = self.sta.assoc.as_ref().is_some_and(|a| a.qos);
+        let seq = if qos { &mut self.seq_qos } else { &mut self.seq };
+        let s = *seq;
+        let Some(f) = data::to_80211(&eth, &self.sta.me, &bssid, qos, s) else { return };
+        *seq = (s + 1) & 0xfff;
+        let (f, sec_type) = self.protect(f);
+        let band5 = self.channel > 14;
+        let rate_id = self.rates.map_or(if band5 { txdesc::RATEID_G } else { txdesc::RATEID_B_20M }, |r| r.ra.rate_id);
+        let mut p = txdesc::data_pkt(f.len(), 0, rate_id, 0, s);
+        p.use_rate = true;
+        p.dis_rate_fallback = true;
+        p.rate = if band5 { 0x04 } else { 0x00 };
+        p.sec_type = sec_type;
+        let pkt = txdesc::packet(p, &f, self.mps);
+        match chip.send(&pkt, 0) {
+            Ok(()) => self.n.eapol_tx += 1,
+            Err(e) => self.log.push(format!("EAPOL frame not sent: {}", e)),
+        }
+    }
+
+    /// w22-f: a data frame to the access point protected with the pairwise key (when one is
+    /// installed): the frame and the descriptor's `sec_type`. The chip's CCMP gets the frame
+    /// with the CCMP header (our packet number, as rtw88 asks mac80211 for, `GENERATE_IV`)
+    /// and adds the MIC; `sw-crypto` encrypts here.
+    fn protect(&mut self, f: Vec<u8>) -> (Vec<u8>, u8) {
+        let Some(tk) = self.keys.tk else { return (f, 0) };
+        let pn = self.tx_pn;
+        self.tx_pn += 1;
+        if self.sw_crypto {
+            let mut tk = tk;
+            let r = crypto::ccmp_encrypt(&tk, &f, pn, 0);
+            wipe(&mut tk);
+            return (r.unwrap_or(f), 0);
+        }
+        let Some(hl) = crypto::data_hdr_len(&f) else { return (f, 0) };
+        let mut out = Vec::with_capacity(f.len() + crypto::CCMP_HDR);
+        out.extend_from_slice(&f[..hl]);
+        out[1] |= 0x40;
+        out.extend_from_slice(&crypto::ccmp_header(pn, 0));
+        out.extend_from_slice(&f[hl..]);
+        (out, sec::SEC_TYPE_CCMP)
+    }
+
+    /// w22-f: a protected data frame from the access point: the plaintext frame (Protected
+    /// clear, no security header or MIC) and its packet number's counter and number.
+    /// `decrypted`: the chip's RX descriptor says it decrypted it (its CCMP header and MIC,
+    /// or TKIP IV, MIC and ICV, are still there); else CCMP is tried in software.
+    fn unprotect(&mut self, f: &[u8], decrypted: bool) -> Option<(Vec<u8>, u8, u64)> {
+        let hl = crypto::data_hdr_len(f)?;
+        let group = f[4] & 1 != 0;
+        let iv = f.get(hl..hl + 8)?;
+        let kid = iv[3] >> 6;
+        let tid = if f[0] & 0x80 != 0 { f[hl - 2 - if f[1] & 0x80 != 0 { 4 } else { 0 }] & 7 } else { 8 };
+        let slot = if group { 9 + kid } else { tid };
+        let group_cipher = match self.sec {
+            Some(Sec::Psk { group }) => group,
+            _ => return None,
+        };
+        if group && group_cipher == ieee80211::CIPHER_TKIP {
+            // TKIP group key: the chip decrypts (RC4 is not done here), Michael is ours
+            let key = self.keys.gtk[kid as usize].as_ref()?;
+            if !decrypted || f.len() < hl + 8 + 8 + 4 {
+                return None;
+            }
+            let (tsc, _) = crypto::tkip_tsc(iv)?;
+            let msdu = &f[hl + 8..f.len() - 4];
+            let (data, mic) = msdu.split_at(msdu.len() - 8);
+            let mut mk = [0u8; 8];
+            mk.copy_from_slice(&key[16..24]);
+            let da: [u8; 6] = f[4..10].try_into().unwrap();
+            let sa: [u8; 6] = f[16..22].try_into().unwrap();
+            let prio = if tid == 8 { 0 } else { tid };
+            let want = crypto::michael_msdu(&mk, &da, &sa, prio, data);
+            wipe(&mut mk);
+            if !crypto::ct_eq(&want, mic) {
+                self.n.mic_failures += 1;
+                return None;
+            }
+            let mut out = f[..hl].to_vec();
+            out[1] &= !0x40;
+            out.extend_from_slice(data);
+            return Some((out, slot, tsc));
+        }
+        let key: [u8; 16] = if group {
+            let k = self.keys.gtk[kid as usize].as_ref()?;
+            k[..16].try_into().ok()?
+        } else {
+            if kid != 0 {
+                return None;
+            }
+            self.keys.tk?
+        };
+        let mut key = key;
+        let r = if decrypted {
+            let (pn, _) = crypto::ccmp_pn(iv)?;
+            if f.len() < hl + crypto::CCMP_HDR + crypto::CCMP_MIC {
+                None
+            } else {
+                let mut out = f[..hl].to_vec();
+                out[1] &= !0x40;
+                out.extend_from_slice(&f[hl + crypto::CCMP_HDR..f.len() - crypto::CCMP_MIC]);
+                Some((out, slot, pn))
+            }
+        } else {
+            crypto::ccmp_decrypt(&key, f).map(|(out, pn, _)| (out, slot, pn))
+        };
+        wipe(&mut key);
+        r
+    }
+
     /// A received 802.11 frame (without FCS) at `signal` dBm.
     pub fn on_frame<B: Bus>(&mut self, chip: &mut Chip<B>, f: &[u8], signal: Option<i8>, now: u64) {
+        self.on_frame_rx(chip, f, signal, false, now)
+    }
+
+    /// w22-f: a received frame and whether the chip decrypted it (the RX descriptor).
+    pub fn on_frame_rx<B: Bus>(&mut self, chip: &mut Chip<B>, f: &[u8], signal: Option<i8>, decrypted: bool, now: u64) {
         if f.len() < 2 || self.sta.state == State::Idle {
             return;
         }
@@ -317,6 +785,25 @@ impl Link {
             2 if self.connected() => {
                 let Some(bssid) = self.sta.bssid() else { return };
                 let me = self.sta.me;
+                // w22-f: a protected frame from our access point is decrypted (or its
+                // security header taken off) first
+                let mut pn = None;
+                let plain;
+                let f = if matches!(self.sec, Some(Sec::Psk { .. })) && f.len() >= 24 && f[1] & 0x40 != 0 && f[10..16] == bssid[..] && (f[4..10] == me[..] || f[4] & 1 != 0) && (f[0] >> 4) & 4 == 0 {
+                    match self.unprotect(f, decrypted) {
+                        Some((p, slot, n)) => {
+                            pn = Some((slot, n));
+                            plain = p;
+                            &plain[..]
+                        }
+                        None => {
+                            self.n.decrypt_errors += 1;
+                            return;
+                        }
+                    }
+                } else {
+                    f
+                };
                 match data::parse(f, &me, &bssid) {
                     Ok(rx) => {
                         self.sta.heard(now);
@@ -334,11 +821,12 @@ impl Link {
                         // group frames carry the access point's own sequence space: never
                         // through a Block Ack window (review 1 M1, as mac80211)
                         let group = rx.da[0] & 1 != 0;
+                        let items: Vec<RxItem> = frames.into_iter().enumerate().map(|(i, eth)| RxItem { eth, pn, first: i == 0 }).collect();
                         let out = match (rx.qos && !group, self.reorder.window(rx.tid)) {
-                            (true, Some(w)) => w.add(rx.seq, frames, now),
-                            _ => frames,
+                            (true, Some(w)) => w.add(rx.seq, items, now),
+                            _ => items,
                         };
-                        self.deliver(out);
+                        self.deliver(chip, out, now);
                     }
                     Err(Drop::Protected) => self.n.protected += 1,
                     Err(Drop::Malformed) => self.n.rx_dropped += 1,
@@ -368,7 +856,7 @@ impl Link {
             self.n.tx_dropped += 1;
             return false;
         }
-        let (Some(bssid), Some(r), true) = (self.sta.bssid(), self.rates, self.connected()) else {
+        let (Some(bssid), Some(r), true) = (self.sta.bssid(), self.rates, self.authorized()) else {
             self.n.tx_dropped += 1;
             return false;
         };
@@ -380,7 +868,9 @@ impl Link {
             return false;
         };
         *seq = (s + 1) & 0xfff;
+        let (f, sec_type) = self.protect(f); // w22-f
         let mut p = txdesc::data_pkt(f.len(), 0, r.ra.rate_id, r.top, s);
+        p.sec_type = sec_type;
         if self.fix_rate {
             p.use_rate = true;
             p.dis_rate_fallback = true;
@@ -409,8 +899,38 @@ impl Link {
         self.handle(chip, ev, now);
         if self.reorder.waiting() {
             let f = self.reorder.timeouts(now);
-            self.deliver(f);
+            self.deliver(chip, f, now);
         }
+        // w22-f: the handshake's timeouts
+        if let Some(s) = self.sup.as_mut() {
+            let out = s.tick(now);
+            if !out.is_empty() {
+                self.sup_out(chip, out, now);
+            }
+        }
+    }
+
+    /// w22-f: the `security:` line of `wifi status`.
+    pub fn security_text(&self, s: &mut String, now: u64) {
+        let Some(sec) = self.sec else { return };
+        if self.sta.state == State::Idle {
+            return;
+        }
+        let mut l = String::from(sec.name());
+        if let Some(sp) = &self.sup {
+            if sp.authorized {
+                let _ = write!(l, ", keys installed {} s ago (group key {}, {}), {} group rekeys, {} pairwise rekeys", now.saturating_sub(self.authorized_at) / 1000, sp.gtk_id, if self.sw_crypto { "software CCMP" } else { "the chip's CCMP" }, sp.group_rekeys, sp.ptk_rekeys);
+            } else {
+                let _ = write!(l, ", 4-way handshake: {} (message 1 heard {} times)", match sp.phase {
+                    eapol::Phase::Msg1 => "waiting for message 1",
+                    eapol::Phase::Msg3 => "message 2 sent, waiting for message 3",
+                    eapol::Phase::Done => "done",
+                }, sp.msg1s);
+            }
+        } else if matches!(sec, Sec::Psk { .. }) && self.connected() {
+            l.push_str(", no handshake");
+        }
+        let _ = writeln!(s, "security: {}", l);
     }
 
     /// The link's lines of `wifi status` (`link:` first when connected).
@@ -437,8 +957,12 @@ impl Link {
                 if let Some((r, g)) = self.tx_rate {
                     let _ = writeln!(s, "tx rate: {} (firmware's rate adaptation)", rate_name(r, g));
                 }
+                self.security_text(s, now); // w22-f
                 let n = &self.n;
                 let _ = writeln!(s, "traffic: sent {} frames ({} bytes, {} dropped), received {} frames ({} bytes, {} dropped, {} duplicates, {} protected ignored), {} beacons", n.tx, n.tx_bytes, n.tx_dropped, n.rx, n.rx_bytes, n.rx_dropped, n.rx_dups, n.protected, self.sta.beacons);
+                if self.sec.is_some_and(|x| x != Sec::Open) {
+                    let _ = writeln!(s, "protection: {} EAPOL frames in, {} out; {} not decrypted, {} replays, {} unprotected dropped, {} Michael MIC failures", n.eapol_rx, n.eapol_tx, n.decrypt_errors, n.replays, n.unprotected, n.mic_failures);
+                }
             }
             State::Auth | State::Assoc => {
                 let _ = writeln!(s, "link: joining {} ({}), channel {} ({})", name, mac_text(&b.bssid), self.channel, if self.sta.state == State::Auth { "authentication" } else { "association" });

@@ -1024,7 +1024,8 @@ fn picking_a_network() {
     let secured = ieee80211::parse(&beacon_frame(6, false, false, true)).unwrap();
     let mut t2 = scan::Table::default();
     t2.entries.push(scan::Entry { bss: secured, signal: -30, tuned: 6, frames: 1 });
-    assert!(link::pick(&t2, SSID).err().unwrap().contains("W3"));
+    // (w22-f: the privacy bit without RSN or WPA elements: WEP, which Hydra does not join)
+    assert!(link::pick(&t2, SSID).err().unwrap().contains("WEP"));
     let mut t3 = scan::Table::default();
     t3.entries.push(scan::Entry { bss: banned.bss.clone(), signal: -20, tuned: 13, frames: 1 });
     assert!(link::pick(&t3, SSID).err().unwrap().contains("regulatory"));
@@ -1339,7 +1340,7 @@ fn tids_above_seven_are_ignored() {
     body.extend_from_slice(&param.to_le_bytes());
     body.extend_from_slice(&[37, 0]);
     assert!(s.on_mgmt(&mgmt(0xd0, &body), None, 3).is_empty());
-    let mut ro = reorder::Reorder::default();
+    let mut ro = reorder::Reorder::<Vec<u8>>::default();
     ro.start(1, 0, 8);
     assert!(ro.start(9, 0, 8).is_empty());
     assert!(ro.window(9).is_none());

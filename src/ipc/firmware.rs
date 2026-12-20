@@ -93,6 +93,8 @@ static WIFI_CONF_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 
 /// `SYS_FIRMWARE(WIFI_CONF_NAME, ..)`: `/etc/hydra/wifi.conf` of the Ubuntu root (a plain
 /// file of at most `WIFI_CONF_MAX` bytes) -> its size, `-ENOENT` when there is none.
+/// w22-f: bit 32 of the answer is set when the file belongs to root and neither its group
+/// nor others may read or write it (the driver takes a `psk=` line only then).
 fn wifi_conf(buf: u64, cap: u64) -> i64 {
     use core::sync::atomic::Ordering;
     if !crate::ipc::service::is_online(ENDPOINT_ZFS_SERVER) {
@@ -108,14 +110,24 @@ fn wifi_conf(buf: u64, cap: u64) -> i64 {
         WIFI_CONF_SEEN.store(false, Ordering::Relaxed);
         return ENOENT;
     };
+    // w22-f: root's, mode 0600 or stricter
+    let private = crate::fs::ZfsClient::lookup(WIFI_CONF)
+        .ok()
+        .and_then(|(ino, _)| crate::fs::ZfsClient::getattr(ino).ok())
+        .is_some_and(|a| a.uid == 0 && a.mode & 0o077 == 0);
     let got = got.min(max);
     if !WIFI_CONF_SEEN.swap(true, Ordering::Relaxed) {
         crate::kprintln!("[firmware] /etc/hydra/wifi.conf ({} bytes) for the Wi-Fi driver", got);
     }
     let take = got.min(cap as usize);
-    if let Err(e) = crate::lx::copy::write_user(buf, &data[..take]) {
+    let r = crate::lx::copy::write_user(buf, &data[..take]);
+    // w22-f: the file may hold a passphrase: no copy stays in the kernel heap
+    for b in data.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    if let Err(e) = r {
         return e;
     }
-    got as i64
+    got as i64 | (private as i64) << 32
 }
 // w21-w end

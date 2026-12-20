@@ -92,11 +92,18 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 | `src/txpower.rs` (w21-w) | `rtw8821c.c` (`rtw8821c_read_efuse`'s TX power table and its RFE 2/4 quirk, `rtw8821c_set_tx_power_index_by_rate`), `main.h` (`struct rtw_2g/5g_txpwr_idx`), `phy.c` (`rtw_get_channel_group`, `rtw_channel_to_idx`, `rtw_phy_get_2g/5g_tx_power_index`, `rtw_phy_get_rate_values_of_txpwr_by_rate`, `rtw_phy_tx_power_by_rate_config`, `rtw_phy_tx_power_limit_config`, `rtw_xref_5g_txpwr_lmt`, `rtw_phy_get_tx_power_index`, `rtw_phy_rate_to_rate_section`) | TX power: efuse base, power by rate, limits. The world-domain limit (the lowest of every domain of the table) is Hydra's own; `regd.c` was not used |
 | `src/txdesc.rs` (w21-w part) | `tx.c` (`rtw_tx_fill_tx_desc`, `rtw_tx_pkt_info_update_rate`, `rtw_tx_mgmt_pkt_info_update`, `rtw_tx_data_pkt_info_update`), `tx.h` (descriptor fields), `fw.c`/`fw.h` (`rtw_fw_media_status_report`, `rtw_fw_default_port`, `rtw_fw_send_ra_info`, the IQK H2C packet `rtw_fw_do_iqk`), `main.h` (`enum rtw_rate_id`) | data and management descriptors, mailbox commands. The 8-byte padding instead of a zero-length packet (`pkt_offset`) is Realtek's vendor-driver practice, written for Hydra |
 | `src/join.rs` (w21-w) | `fw.c` (`rtw_fw_send_h2c_command`), `phy.c` (`rtw_phy_set_tx_power_level`), `rtw8821c.c` (`rtw8821c_do_iqk`), `main.c` (`rtw_vif_port_config`, `rtw_update_sta_info`, `get_rate_id`, `rtw_rate_mask_recover`, the `RA_MASK_*` values), `mac80211.c` (`rtw_ops_mgd_prepare_tx`, `rtw_ops_bss_info_changed`, `__rtw_conf_tx`), `phy.c` (`rtw_phy_rrsr_update`'s initial value), `usb.c` (`qsel_to_ep`) | joining: channel, power, BSSID, IQK, port, firmware media status and rate adaptation, EDCA |
+| `src/sec.rs` (w22-f) | `sec.c` (`rtw_sec_write_cam`, `rtw_sec_clear_cam`, `rtw_sec_get_free_cam`: the eight CAM words written 7 → 0 through `RTW_SEC_WRITE_REG`/`RTW_SEC_CMD_REG`, the entry layout), `mac80211.c` (`rtw_ops_set_key`: pairwise keys after the four default-key entries, group keys at their key ID, the broadcast address), `main.h` (`enum rtw_sec_key_type`: `RTW_CAM_TKIP`, `RTW_CAM_AES`), `tx.c` (`rtw_tx_pkt_info_update_sec`: `sec_type` 3 for CCMP) | the chip's key table for WPA2 |
 
 Hydra's own (not ported): `src/main.rs`, `src/usb.rs`, `src/ieee80211.rs`, `src/scan.rs`,
 `src/sha256.rs`, (w21-w) the station layer `src/sta.rs`, `src/link.rs`, `src/data.rs`,
 `src/reorder.rs` (written from IEEE 802.11-2020, not from mac80211), the host tests
-(`tests/host-w20-w`, `tests/host-w21-w`) and `tools/wifi/rtw88_gen.py`.
+(`tests/host-w20-w`, `tests/host-w21-w`, `tests/host-w22-f`) and `tools/wifi/rtw88_gen.py`.
+(w22-f) WPA2 is Hydra's own too: `src/crypto.rs` (SHA-1, HMAC-SHA1, PBKDF2, the IEEE 802.11
+PRF, AES-128, AES key wrap, CCMP, Michael; written from FIPS 180-4, FIPS 197, RFC 2104/2898/3394,
+IEEE 802.11-2020 12.5.3 and 12.7.1), `src/eapol.rs` (the supplicant, from IEEE 802.11-2020
+12.7.2–12.7.7; no code of wpa_supplicant or mac80211) and `src/rand.rs` (RDRAND through SHA-256).
+The CCMP header/MIC handling of received frames follows what `rx.c` reports (`decrypted`, the
+header and MIC left in place), not mac80211's code.
 
 The USB ID list (`RTW8821CU_IDS` in `src/ipc/protocol.rs`) is the device list of
 `rtw8821cu.c` (facts, not code).

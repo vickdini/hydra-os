@@ -309,3 +309,29 @@ Three small kernel fixes found by the probe (all marked `w21-p`):
   `tests/host-t26/tests/vfs_fds.rs` (`fcntl_getfl_of_devices_shows_the_access_mode`,
   `fstatfs_of_proc_devices_says_proc`), `tests/host-w10-7b2/src/tests.rs`
   (`access_of_the_open_mode`).
+
+## w22-f (22-F, Wi-Fi step W3: WPA2-PSK)
+
+Shared files changed (small, marked `w22-f`):
+
+- `src/ipc/protocol.rs`: `WIFI_STATE_NEED_KEY` 6; `MSG_WIFI_CONNECT` `args[1]` = the
+  passphrase's length (it follows the SSID in the driver's window), answer `-EKEYREJECTED`
+  for a bad one; `WIFI_CONF_NAME` doc (`psk=`, result bit 32 = the file is private).
+- `src/ipc/firmware.rs`: `@wifi.conf` reports bit 32 when the file belongs to root with no
+  group/other permission bits (the driver uses `psk=` only then); the kernel's copy is wiped.
+- `src/admin/net.rs`, `src/admin/mod.rs`, `src/admin/proto.rs`: `WIFI_OP_CONNECT` input =
+  SSID then passphrase (`args[2]` the SSID's length), passphrase length 8..=64 checked, both
+  copied to the driver's window; the admin input buffer is wiped after `NET_WIFI`.
+- `src/task/supervisor.rs` `wifi_args`: boot word `rtwswcrypto` → driver argument
+  `sw-crypto` (software CCMP).
+- `userland/drivers/hydra-shell/src/net.rs`: `wifi connect "SSID"` asks the passphrase
+  without echo on `NEED_KEY` (3 tries), wipes it.
+- `tests/host-w21-w`: builds the new driver modules; the open-network pick test expects the
+  WEP refusal text instead of "W3"; `Reorder::<Vec<u8>>` (the reorder buffer is generic now).
+
+Own files: `userland/drivers/wifi-rtw88` (`crypto.rs`, `eapol.rs`, `rand.rs`, `sec.rs`;
+`link.rs`, `sta.rs`, `chip.rs`, `reorder.rs`, `main.rs` changes; `THIRD-PARTY.md`),
+`tests/host-w22-f`, `docs/wifi-plan.md` section 12.
+
+Deploy: nothing new in the pool (W1's `linux-firmware-realtek`). `/etc/hydra/wifi.conf` with
+`psk=` must be `root:root 0600`.

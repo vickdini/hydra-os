@@ -128,6 +128,8 @@ pub struct Sta {
     pub signal: Option<i8>,
     /// Beacons from the access point since joining.
     pub beacons: u64,
+    /// w22-f: the RSN element of the association request (WPA2-PSK), if any.
+    pub rsn_ie: Option<Vec<u8>>,
 }
 
 /// Little-endian u16 at `b[o..]`.
@@ -209,6 +211,12 @@ pub fn ht_cap_body() -> [u8; 26] {
 
 /// Association request for `bss`.
 pub fn assoc_frame(me: &[u8; 6], bss: &Bss, caps: &Caps) -> Vec<u8> {
+    assoc_frame_rsn(me, bss, caps, None)
+}
+
+/// w22-f: association request for `bss` with RSN element `rsn` (ID and length included;
+/// it follows the rates, IEEE 802.11-2020 Table 9-35).
+pub fn assoc_frame_rsn(me: &[u8; 6], bss: &Bss, caps: &Caps, rsn: Option<&[u8]>) -> Vec<u8> {
     let mut f = mgmt_header(FC_ASSOC_REQ, &bss.bssid, me, &bss.bssid);
     // capability: ESS, short preamble (2.4 GHz), short slot time if the network uses it
     let mut cap: u16 = 1;
@@ -222,6 +230,9 @@ pub fn assoc_frame(me: &[u8; 6], bss: &Bss, caps: &Caps) -> Vec<u8> {
     f.push(bss.ssid_len);
     f.extend_from_slice(bss.ssid());
     push_rates(&mut f, &own_rates(bss));
+    if let Some(ie) = rsn {
+        f.extend_from_slice(ie);
+    }
     if caps.ht && bss.ht_cap.is_some() {
         f.push(EID_HT_CAP);
         f.push(26);
@@ -316,7 +327,7 @@ pub fn parse_assoc_resp(body: &[u8], bss: &Bss, caps: &Caps) -> Result<Assoc, u1
 
 impl Sta {
     pub fn new(me: [u8; 6]) -> Sta {
-        Sta { me, bss: None, state: State::Idle, caps: Caps::default(), tries: 0, deadline: 0, last_beacon: 0, last_heard: 0, probing: None, assoc: None, signal: None, beacons: 0 }
+        Sta { me, bss: None, state: State::Idle, caps: Caps::default(), tries: 0, deadline: 0, last_beacon: 0, last_heard: 0, probing: None, assoc: None, signal: None, beacons: 0, rsn_ie: None }
     }
 
     /// Starts joining `bss` (the radio is already on its channel): authentication first.
@@ -337,10 +348,15 @@ impl Sta {
 
     /// Leaves the network (deauthentication if associated or joining).
     pub fn leave(&mut self) -> Vec<Event> {
+        self.leave_with(REASON_LEAVING)
+    }
+
+    /// w22-f: leaves with deauthentication reason `reason` (the 4-way handshake failed: 15).
+    pub fn leave_with(&mut self, reason: u16) -> Vec<Event> {
         let mut ev = Vec::new();
         if let Some(b) = &self.bss {
             if self.state != State::Idle {
-                ev.push(Event::Send(deauth_frame(&self.me, &b.bssid, REASON_LEAVING)));
+                ev.push(Event::Send(deauth_frame(&self.me, &b.bssid, reason)));
             }
         }
         self.reset();
@@ -372,7 +388,7 @@ impl Sta {
                     return self.down(if self.state == State::Auth { "no answer to authentication" } else { "no answer to association" }, 0);
                 }
                 self.tries += 1;
-                let (f, t) = if self.state == State::Auth { (auth_frame(&self.me, &bss.bssid), AUTH_TIMEOUT_MS) } else { (assoc_frame(&self.me, &bss, &self.caps), ASSOC_TIMEOUT_MS) };
+                let (f, t) = if self.state == State::Auth { (auth_frame(&self.me, &bss.bssid), AUTH_TIMEOUT_MS) } else { (assoc_frame_rsn(&self.me, &bss, &self.caps, self.rsn_ie.as_deref()), ASSOC_TIMEOUT_MS) };
                 self.deadline = now + t;
                 alloc::vec![Event::Send(f)]
             }
@@ -441,7 +457,7 @@ impl Sta {
                 self.state = State::Assoc;
                 self.tries = 1;
                 self.deadline = now + ASSOC_TIMEOUT_MS;
-                alloc::vec![Event::Send(assoc_frame(&self.me, &bss, &self.caps))]
+                alloc::vec![Event::Send(assoc_frame_rsn(&self.me, &bss, &self.caps, self.rsn_ie.as_deref()))]
             }
             FC_ASSOC_RESP | FC_REASSOC_RESP if to_us && self.state == State::Assoc => {
                 self.heard(now);
