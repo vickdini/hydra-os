@@ -375,6 +375,13 @@ static INSTS: Mutex<BTreeMap<u32, Arc<Inst>>> = Mutex::new(BTreeMap::new());
 /// The `/dev/shm` directories (pool inodes).
 static SHM_DIRS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
+/// wave22 22-C: whether `ino` may be an in-memory file (the filter only: no lock, for the
+/// path cache's lock-free answers; `false` is certain).
+pub fn maybe(ino: u64) -> bool {
+    let (w, b) = bit(ino);
+    FILTER[w].load(Ordering::Relaxed) & b != 0
+}
+
 fn bit(ino: u64) -> (usize, u64) {
     let h = ino.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 52; // 12 bits
     ((h >> 6) as usize, 1u64 << (h & 63))

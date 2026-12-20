@@ -804,6 +804,30 @@ fn pte_text(cr3: u64, va: u64) -> alloc::string::String {
 }
 // wave11 GG end
 
+// wave22 22-C begin: copies that never fault pages in (the path cache's answers, made on the
+// lock-free path with interrupts off)
+/// The NUL-terminated user string at `addr` into `dst`: its length, or `None` when a page is
+/// not there yet, the address is bad, or there is no NUL within `dst`.
+pub fn read_user_str_nofault(addr: u64, dst: &mut [u8]) -> Option<usize> {
+    match try_str(addr, dst) {
+        StrCopy::Found(n) => Some(n),
+        _ => None,
+    }
+}
+
+/// Writes `src` to user address `addr`: `false` when a page is not there (or not writable).
+pub fn write_user_nofault(addr: u64, src: &[u8]) -> bool {
+    if src.is_empty() {
+        return true;
+    }
+    if !user_ok(addr, src.len()) {
+        return false;
+    }
+    // SAFETY: a user range; `src` is ours
+    unsafe { try_copy(addr as *mut u8, src.as_ptr(), src.len()) == 0 }
+}
+// wave22 22-C end
+
 /// Copies `dst.len()` bytes at user address `addr` of the calling task into `dst`.
 pub fn read_user(addr: u64, dst: &mut [u8]) -> Result<(), i64> {
     let n = dst.len();

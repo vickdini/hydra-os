@@ -1058,6 +1058,21 @@ pub(super) fn fast(id: &super::Ident, frame: &SyscallFrame) -> Option<i64> {
         set_mark(id.tid, nr);
         return None;
     }
+    // wave22 22-C begin: the kernel's path cache answers what it holds
+    if super::pcache::wants(nr) {
+        super::pcache::vfs_seen();
+        match super::pcache::answer(&c) {
+            super::pcache::Outcome::Hit(r) => {
+                for h in held.into_iter().flatten() {
+                    super::drop_last(h);
+                }
+                return Some(r);
+            }
+            super::pcache::Outcome::Miss => super::pcache::ask_fill(&mut c),
+            super::pcache::Outcome::Bail => {}
+        }
+    }
+    // wave22 22-C end
     let idx = crate::task::scheduler::CURRENT_IDX.load(Ordering::Relaxed) as usize;
     super::FAST_CALLS.fetch_add(1, Ordering::Relaxed);
     if nr == 2 || nr == 257 {
@@ -1403,6 +1418,11 @@ pub static NOTES: AtomicU64 = AtomicU64::new(0);
 /// it cached of it before its next call. Not for changes vfs-server made itself (they come
 /// back through [`LX_FH_CHANGED`] from its own threads).
 pub fn kernel_changed(ino: u64) {
+    // wave22 22-C: the path cache forgets it; a removed object's lingering reference goes
+    super::pcache::kernel_changed(ino);
+    if ino != 0 {
+        crate::fs::zfs::linger_drop(ino);
+    }
     let Some(x) = vfs_host() else { return };
     let tid = crate::task::CURRENT_TID.load(Ordering::Relaxed);
     if svc::worker_host(tid) == Some(x.id) || super::server_caller().is_ok_and(|(_, _, h)| h == x.id) {
@@ -1685,6 +1705,7 @@ fn changed(ino: u64, what: u64, arg: u64) -> i64 {
     }
     if what & LX_FHC_GONE != 0 {
         crate::compat::linux::mm::cache_forget(ino);
+        crate::fs::zfs::linger_drop(ino); // wave22 22-C
     }
     // wave10 GV1: an access-control label attribute changed
     if what & crate::ipc::protocol::LX_FHC_LABELS != 0 {

@@ -22,6 +22,8 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     fake::reset();
     clear_ops();
     fakefs::pool();
+    // wave22 22-C: references given back at the last close, as these tests expect
+    hydra_hosttests_t33::fs::zfs::LINGER_ON.store(false, std::sync::atomic::Ordering::Relaxed);
     g
 }
 

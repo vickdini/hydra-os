@@ -1,0 +1,449 @@
+//! # The kernel's path and attribute cache (wave 22, group 22-C)
+//!
+//! A cache of the file service's answers in front of vfs-server (`docs/path-cache-design.md`):
+//! the `stat` family, `access` and `readlink` of a Linux program in the initial mount
+//! namespace are answered on the lock-free path from the cached names, attributes and link
+//! targets ([`pcache_core`](super::pcache_core)) when every step of the walk is there; else
+//! the call goes to vfs-server as before, with [`LX_CALL_PCFILL`] when an entry was missing,
+//! and vfs-server sends the steps of its walk back ([`LX_FH_PCACHE`] sub-op
+//! [`LX_PC_FILL`]).
+//!
+//! - **Coherence:** vfs-server tells the kernel what it forgets in its own caches (sub-ops
+//!   `LX_PC_FORGET_*`), the kernel's own changes forget here ([`kernel_changed`]), fills made
+//!   while something changed are dropped (the generation in the call's flags).
+//! - **Switch:** `linux pcache on|off` ([`set_on`]), the boot word `lx.pcache=off`.
+//! - **vfs-server offline:** nothing is answered; the tables are emptied when it comes back.
+
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use super::pcache_core::{self as core_, Cache, PAttr, Who, Why};
+use crate::ipc::protocol::{LxCall, LX_AT_CWD, LX_AT_DIR, LX_AT_FILE, LX_CALL_PCFILL, LX_FS_ABAC, LX_FS_FOREIGN, LX_FS_LANDLOCK, LX_FS_MOUNTS};
+
+/// The switch (`linux pcache on|off`, boot word `lx.pcache=off`).
+pub static ON: AtomicBool = AtomicBool::new(true);
+
+static CACHE: spin::Once<Cache> = spin::Once::new();
+
+/// Counters: hits, misses, error answers among the hits, calls not tried.
+static HITS: AtomicU64 = AtomicU64::new(0);
+static MISSES: AtomicU64 = AtomicU64::new(0);
+static NEG_HITS: AtomicU64 = AtomicU64::new(0);
+static BAILS: [AtomicU64; core_::BAIL_REASONS] = [const { AtomicU64::new(0) }; core_::BAIL_REASONS];
+/// Calls not tried (caller state) / answers not copied out (a page not there).
+static NOT_TRIED: AtomicU64 = AtomicU64::new(0);
+static COPY_FAILS: AtomicU64 = AtomicU64::new(0);
+/// Why calls were not tried: flags, namespace, root mount, cwd mount, personality, redirect.
+static STATE_WHY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Whether vfs-server was online at the last look (an offline spell empties the tables).
+static VFS_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Bail reason: the caller's state (another namespace, root, policy, personality).
+const BAIL_STATE: u8 = 8;
+/// Bail reason: an in-memory tmpfs file, or an answer that could not be copied.
+const BAIL_OTHER: u8 = 9;
+
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+const AT_EACCESS: u64 = 0x200;
+const AT_EMPTY_PATH: u64 = 0x1000;
+const EINVAL: i64 = -22;
+
+/// The tables, made at the first use.
+fn cache() -> &'static Cache {
+    CACHE.call_once(|| {
+        // (4 MiB of tables per step: x8 (32 MiB: 262,144 names, 131,072 attributes) with a
+        // heap of 640 MiB or more, i.e. 4 GB of memory or more)
+        let (lo, hi) = crate::memory::heap::range();
+        let heap = hi.saturating_sub(lo) as usize;
+        Cache::sized(if heap >= 640 << 20 { 8 } else if heap >= 384 << 20 { 4 } else if heap >= 256 << 20 { 2 } else { 1 })
+    })
+}
+
+/// Makes the tables (at boot, with interrupts on: 4 to 32 MiB).
+pub fn init() {
+    if ON.load(Ordering::Acquire) {
+        let _ = cache();
+    }
+}
+
+/// The boot words: `lx.pcache=off`.
+pub fn boot_words(words: &[u8]) {
+    for w in words.split(|c| matches!(c, b' ' | b'\t' | 0)) {
+        if w == b"lx.pcache=off" {
+            ON.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Switches the cache on or off (off: emptied, nothing answered or filled).
+pub fn set_on(on: bool) {
+    ON.store(on, Ordering::Release);
+    if let Some(c) = CACHE.get() {
+        x86_64::instructions::interrupts::without_interrupts(|| c.clear());
+    } else if on {
+        let _ = cache();
+    }
+}
+
+/// Empties the tables.
+pub fn flush() {
+    if let Some(c) = CACHE.get() {
+        x86_64::instructions::interrupts::without_interrupts(|| c.clear());
+    }
+}
+
+/// Whether call `nr` is one the cache may answer.
+#[inline]
+pub fn wants(nr: u64) -> bool {
+    matches!(nr, 4 | 6 | 262 | 332 | 21 | 269 | 439 | 89 | 267) && ON.load(Ordering::Relaxed)
+}
+
+/// What [`answer`] did.
+pub enum Outcome {
+    /// Answered: the result.
+    Hit(i64),
+    /// An entry was missing: forward with a fill asked for.
+    Miss,
+    /// Not answered: forward.
+    Bail,
+}
+
+fn bail(r: u8) -> Outcome {
+    BAILS[(r as usize).min(core_::BAIL_REASONS - 1)].fetch_add(1, Ordering::Relaxed);
+    Outcome::Bail
+}
+
+/// Asks for a fill in call `c` (its flags: [`LX_CALL_PCFILL`] and the generation).
+pub fn ask_fill(c: &mut LxCall) {
+    if let Some(k) = CACHE.get() {
+        c.flags |= LX_CALL_PCFILL | (k.gen.load(Ordering::Acquire) & 0xFFFF_FFFF) << 32;
+    }
+}
+
+/// Tries to answer call `c` (filled as for vfs-server: ids, root, working directory,
+/// directory descriptor, `fs_flags`) from the tables. Lock-free path: interrupts off, no
+/// page is faulted in.
+pub fn answer(c: &LxCall) -> Outcome {
+    let Some(k) = CACHE.get() else { return Outcome::Bail };
+    if !ON.load(Ordering::Relaxed) {
+        return Outcome::Bail;
+    }
+    // (vfs-server came back after an offline spell: what was kept may be old)
+    if !VFS_SEEN.load(Ordering::Acquire) {
+        return Outcome::Bail;
+    }
+    let why = [
+        c.fs_flags & (LX_FS_FOREIGN | LX_FS_MOUNTS | LX_FS_LANDLOCK) != 0,
+        c.mnt_ns != 0,
+        c.root_mnt != 0,
+        c.cwd_mnt != 0,
+        c.pers != 0,
+        c.redirs != 0,
+    ];
+    if let Some(i) = why.iter().position(|&x| x) {
+        NOT_TRIED.fetch_add(1, Ordering::Relaxed);
+        STATE_WHY[i].fetch_add(1, Ordering::Relaxed);
+        return bail(BAIL_STATE);
+    }
+    // (the tables are for another mount table, or were never filled: a fill makes them
+    // this table's)
+    if k.mnt_gen.load(Ordering::Acquire) != crate::compat::linux::mount::vfs_gen(0).unwrap_or(u64::MAX) {
+        MISSES.fetch_add(1, Ordering::Relaxed);
+        return Outcome::Miss;
+    }
+    let a = c.args;
+    let nr = c.nr;
+    // (path pointer, follow, uses the directory descriptor)
+    let (path_ptr, flags, at) = match nr {
+        4 => (a[0], 0, false),
+        6 => (a[0], AT_SYMLINK_NOFOLLOW, false),
+        262 => (a[1], a[3], true),
+        332 => (a[1], a[2], true),
+        21 => (a[0], 0, false),
+        269 => (a[1], 0, true),
+        439 => (a[1], a[3], true),
+        89 => (a[0], AT_SYMLINK_NOFOLLOW, false),
+        267 => (a[1], AT_SYMLINK_NOFOLLOW, true),
+        _ => return Outcome::Bail,
+    };
+    let mut path = [0u8; core_::PATH_KEPT];
+    let Some(n) = super::copy::read_user_str_nofault(path_ptr, &mut path) else { return bail(core_::BAIL_LONG) };
+    let path = &path[..n];
+    if path.is_empty() {
+        // `fstatat(fd, "", AT_EMPTY_PATH)`, `statx(fd, "", AT_EMPTY_PATH)`: the descriptor's
+        // own object (a pool object vfs-server holds a handle of)
+        if matches!(nr, 262 | 332) && flags & AT_EMPTY_PATH != 0 && matches!(c.at_kind, LX_AT_FILE | LX_AT_DIR) && c.at_mnt == 0 && super::fileh::plain_ino(c.at_ino) && c.at_ino != 0 {
+            let ng = (c.ngroups as usize).min(c.groups.len());
+            let who = Who { uid: c.euid, gid: c.egid, groups: &c.groups[..ng], caps: c.caps, abac: c.fs_flags & LX_FS_ABAC != 0 };
+            return match k.attr(c.at_ino) {
+                core_::Got::Yes(attr) => match result(k, c, &who, &attr, flags) {
+                    Some(r) => {
+                        HITS.fetch_add(1, Ordering::Relaxed);
+                        Outcome::Hit(match r {
+                            Ok(v) => v,
+                            Err(e) => e,
+                        })
+                    }
+                    None => bail(BAIL_OTHER),
+                },
+                core_::Got::No => {
+                    MISSES.fetch_add(1, Ordering::Relaxed);
+                    Outcome::Miss
+                }
+                core_::Got::Busy => bail(core_::BAIL_BUSY),
+            };
+        }
+        return bail(core_::BAIL_EMPTY);
+    }
+    // Where a relative path starts (vfs-server's `node_in` for the initial namespace)
+    let start = if path[0] == b'/' {
+        0
+    } else if at && c.at_kind != LX_AT_CWD {
+        if !matches!(c.at_kind, LX_AT_FILE | LX_AT_DIR) || c.at_mnt != 0 {
+            return bail(BAIL_STATE);
+        }
+        c.at_ino
+    } else {
+        c.cwd
+    };
+    // (a caller in a chroot: its root is where absolute paths start; `..` is never walked
+    // here, so the walk cannot leave it)
+    if c.root != 0 && (c.root == super::fileh::PROC_CWD || !super::fileh::plain_ino(c.root)) {
+        return bail(BAIL_STATE);
+    }
+    // (a relative path from "the pool's root" (0) is not one from a chroot's root)
+    if path[0] != b'/' && start == 0 && c.root != 0 {
+        return bail(BAIL_STATE);
+    }
+    if start == super::fileh::PROC_CWD || (start != 0 && !super::fileh::plain_ino(start)) {
+        return bail(BAIL_STATE);
+    }
+    let ng = (c.ngroups as usize).min(c.groups.len());
+    let who = Who { uid: c.euid, gid: c.egid, groups: &c.groups[..ng], caps: c.caps, abac: c.fs_flags & LX_FS_ABAC != 0 };
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let r = match k.walk(&who, c.root, start, path, follow) {
+        Ok(r) => r,
+        Err(Why::Miss) => {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            return Outcome::Miss;
+        }
+        Err(Why::Bail(b)) => return bail(b),
+    };
+    let r = match r {
+        Err(e) => {
+            // (readlink of size 0 is EINVAL before the walk: the service says so)
+            if matches!(nr, 89 | 267) && (if nr == 89 { a[2] } else { a[3] }) == 0 {
+                return bail(BAIL_OTHER);
+            }
+            NEG_HITS.fetch_add(1, Ordering::Relaxed);
+            Err(e)
+        }
+        Ok(attr) => match result(k, c, &who, &attr, flags) {
+            Some(r) => r,
+            None => return bail(BAIL_OTHER),
+        },
+    };
+    HITS.fetch_add(1, Ordering::Relaxed);
+    Outcome::Hit(match r {
+        Ok(v) => v,
+        Err(e) => e,
+    })
+}
+
+/// The answer of call `c` for the object `a` its walk found; `None`: the service answers.
+fn result(k: &Cache, c: &LxCall, who: &Who, a: &PAttr, flags: u64) -> Option<Result<i64, i64>> {
+    let args = c.args;
+    // (an in-memory tmpfs file: its size is the kernel's tmem's, the service overlays it)
+    if core_::tmem_candidate(a) && crate::fs::tmem::maybe(a.ino) {
+        return None;
+    }
+    match c.nr {
+        4 | 6 | 262 => {
+            let out = if c.nr == 262 { args[2] } else { args[1] };
+            let b = core_::stat_bytes(a);
+            if !super::copy::write_user_nofault(out, &b) {
+                COPY_FAILS.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            Some(Ok(0))
+        }
+        332 => {
+            let b = core_::statx_bytes(a);
+            if !super::copy::write_user_nofault(args[4], &b) {
+                COPY_FAILS.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            Some(Ok(0))
+        }
+        21 | 269 | 439 => {
+            let mode = if c.nr == 21 { args[1] } else { args[2] } as u32;
+            if mode & !7 != 0 {
+                return Some(Err(EINVAL));
+            }
+            // (ABAC may take away what the modes allow: the service asks)
+            if c.fs_flags & LX_FS_ABAC != 0 && mode != 0 {
+                return None;
+            }
+            let (uid, gid) = if c.nr == 439 && flags & AT_EACCESS != 0 { (c.euid, c.egid) } else { (c.uid, c.gid) };
+            core_::access_answer(who, a, uid, gid, mode).map(|r| if r == 0 { Ok(0) } else { Err(r) })
+        }
+        89 | 267 => {
+            let (buf, size) = if c.nr == 89 { (args[1], args[2]) } else { (args[2], args[3]) };
+            if size == 0 {
+                return None;
+            }
+            if let Err(e) = core_::readlink_check(a) {
+                return Some(Err(e));
+            }
+            let mut t = [0u8; core_::LINK_MAX_KEPT];
+            let n = match k.link(a.ino, &mut t) {
+                core_::Got::Yes(n) => n,
+                _ => return None,
+            };
+            let m = n.min(size as usize);
+            if !super::copy::write_user_nofault(buf, &t[..m]) {
+                COPY_FAILS.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            Some(Ok(m as i64))
+        }
+        _ => None,
+    }
+}
+
+// ----------------------------------------------------------------------
+// vfs-server's operations (`SYS_LX_OBJ` op `LX_FH_PCACHE`)
+// ----------------------------------------------------------------------
+
+/// `LX_FH_PCACHE(sub | len << 8, b, c)` of vfs-server's host: a fill (`b` = buffer,
+/// `c` = the call's generation), or a forget (`b` = object; `c` = a name's address).
+pub fn ctl(a: u64, b: u64, c: u64) -> i64 {
+    use crate::ipc::protocol::{LX_PC_FILL, LX_PC_FORGET_ALL, LX_PC_FORGET_ATTR, LX_PC_FORGET_DIR, LX_PC_FORGET_NAME, LX_PC_FORGET_NAMES, LX_PC_FORGET_OBJECT};
+    let Some(k) = CACHE.get() else { return 0 };
+    let sub = a & 0xFF;
+    let len = (a >> 8) as usize;
+    let off = !ON.load(Ordering::Acquire);
+    match sub {
+        LX_PC_FILL => {
+            if off || len > core_::FILL_MAX {
+                return 0;
+            }
+            let Ok(buf) = crate::compat::linux::vfs::copy_in(b, len) else { return -14 };
+            let mnt = crate::compat::linux::mount::vfs_gen(0).unwrap_or(u64::MAX);
+            x86_64::instructions::interrupts::without_interrupts(|| k.fill(&buf, c, mnt)) as i64
+        }
+        LX_PC_FORGET_NAME => {
+            if len > 255 {
+                return EINVAL;
+            }
+            let Ok(name) = crate::compat::linux::vfs::copy_in(c, len) else { return -14 };
+            x86_64::instructions::interrupts::without_interrupts(|| k.forget_name(b, &name));
+            0
+        }
+        LX_PC_FORGET_DIR => {
+            x86_64::instructions::interrupts::without_interrupts(|| k.forget_dir(b));
+            0
+        }
+        LX_PC_FORGET_ATTR => {
+            x86_64::instructions::interrupts::without_interrupts(|| k.forget_attr(b));
+            0
+        }
+        LX_PC_FORGET_OBJECT => {
+            x86_64::instructions::interrupts::without_interrupts(|| k.forget_object(b));
+            0
+        }
+        LX_PC_FORGET_NAMES => {
+            x86_64::instructions::interrupts::without_interrupts(|| k.forget_names());
+            0
+        }
+        LX_PC_FORGET_ALL => {
+            x86_64::instructions::interrupts::without_interrupts(|| k.forget_all());
+            0
+        }
+        _ => EINVAL,
+    }
+}
+
+/// The kernel changed pool object `ino` (0: names, or everything) itself (its own ZFS
+/// client: writes and attribute changes through handles, links, renames, removals).
+pub fn kernel_changed(ino: u64) {
+    let Some(k) = CACHE.get() else { return };
+    x86_64::instructions::interrupts::without_interrupts(|| if ino == 0 { k.forget_all() } else { k.forget_object(ino) });
+}
+
+/// vfs-server's state now (`online`): coming back empties the tables.
+pub fn vfs_online(online: bool) {
+    let was = VFS_SEEN.swap(online, Ordering::AcqRel);
+    if online && !was {
+        if let Some(k) = CACHE.get() {
+            k.forget_all();
+        }
+    }
+}
+
+/// The file service is online (the lock-free path saw it): after an offline spell the
+/// tables start over.
+#[inline]
+pub fn vfs_seen() {
+    if !VFS_SEEN.load(Ordering::Relaxed) {
+        vfs_online(true);
+    }
+}
+
+/// One line for `linux pcache stats` and `linux prof show`.
+pub fn summary() -> alloc::string::String {
+    let Some(k) = CACHE.get() else { return alloc::string::String::from("path cache: not made") };
+    let b: alloc::vec::Vec<u64> = BAILS.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+    alloc::format!(
+        "path cache {}: {} hits ({} error answers), {} misses, not answered: ..{} acl {} policy {} busy {} long {} empty {} proc {} state {} other {}; copy-out faults {}; fills: {} records, {} dropped, {} refused; {} forgets ({} of all); {} KiB",
+        if ON.load(Ordering::Relaxed) { "on" } else { "off" },
+        HITS.load(Ordering::Relaxed),
+        NEG_HITS.load(Ordering::Relaxed),
+        MISSES.load(Ordering::Relaxed),
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[8],
+        b[9],
+        COPY_FAILS.load(Ordering::Relaxed),
+        k.stats.filled.load(Ordering::Relaxed),
+        k.stats.dropped.load(Ordering::Relaxed),
+        k.stats.refused.load(Ordering::Relaxed),
+        k.stats.forgets.load(Ordering::Relaxed),
+        k.stats.wipes.load(Ordering::Relaxed),
+        k.bytes() / 1024
+    ) + &alloc::format!(
+        " (misses: name {}/{} attrs {}/{} link {}; last/before)",
+        k.stats.miss[0].load(Ordering::Relaxed),
+        k.stats.miss[1].load(Ordering::Relaxed),
+        k.stats.miss[2].load(Ordering::Relaxed),
+        k.stats.miss[3].load(Ordering::Relaxed),
+        k.stats.miss[4].load(Ordering::Relaxed)
+    ) + &alloc::format!(
+        " (state: flags {} ns {} root-mnt {} cwd-mnt {} pers {} redir {})",
+        STATE_WHY[0].load(Ordering::Relaxed),
+        STATE_WHY[1].load(Ordering::Relaxed),
+        STATE_WHY[2].load(Ordering::Relaxed),
+        STATE_WHY[3].load(Ordering::Relaxed),
+        STATE_WHY[4].load(Ordering::Relaxed),
+        STATE_WHY[5].load(Ordering::Relaxed)
+    )
+}
+
+/// Clears the counters.
+pub fn reset_stats() {
+    for c in [&HITS, &MISSES, &NEG_HITS, &NOT_TRIED, &COPY_FAILS] {
+        c.store(0, Ordering::Relaxed);
+    }
+    for c in STATE_WHY.iter().chain(BAILS.iter()) {
+        c.store(0, Ordering::Relaxed);
+    }
+    if let Some(k) = CACHE.get() {
+        for c in [&k.stats.filled, &k.stats.dropped, &k.stats.refused, &k.stats.forgets, &k.stats.wipes].into_iter().chain(k.stats.miss.iter()) {
+            c.store(0, Ordering::Relaxed);
+        }
+    }
+}

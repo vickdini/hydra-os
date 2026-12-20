@@ -309,3 +309,46 @@ Three small kernel fixes found by the probe (all marked `w21-p`):
   `tests/host-t26/tests/vfs_fds.rs` (`fcntl_getfl_of_devices_shows_the_access_mode`,
   `fstatfs_of_proc_devices_says_proc`), `tests/host-w10-7b2/src/tests.rs`
   (`access_of_the_open_mode`).
+
+## w22-c (22-C, the kernel's path and attribute cache: docs/path-cache-design.md)
+
+The kernel answers `stat`, `lstat`, `newfstatat` (also `AT_EMPTY_PATH` on a pool
+descriptor), `statx`, `access`/`faccessat`/`faccessat2` (existence and read checks),
+`readlink`/`readlinkat` from tables vfs-server fills, on the lock-free path; open
+references linger 2 s after the last close. Switches: hydra-shell `linux pcache
+off|on|stats|flush|reset|linger off|linger on`, boot words `lx.pcache=off`, `lx.linger=off`.
+
+New files: `src/lx/pcache.rs` (kernel glue), `src/lx/pcache_core.rs` (tables, walk,
+encoders; also compiled into vfs-server and `tests/host-w22-c`),
+`userland/drivers/vfs-server/src/pcfill.rs` (records a walk's steps and sends them),
+`tests/linux/statbench.c` (`esp/bin/statbench.elf`), `tests/linux/pcstorm_test.c`
+(`esp/bin/pcstorm.elf`): build both with `gcc -O1 -w -pthread -o esp/bin/X.elf
+tests/linux/X.c && strip esp/bin/X.elf` (WSL).
+
+Shared files changed (all marked `wave22 22-C`):
+- `src/ipc/protocol.rs`: `LX_CALL_PCFILL` (LxCall flag bit 9; the call's 32-bit cache
+  generation rides in flag bits 32..63 when it is set), `LX_FH_PCACHE` = 96 (SYS_LX_OBJ op),
+  `LX_PC_*` sub-operations.
+- `src/lx/fileh.rs`: `fast()` tries the cache first for the path calls above;
+  `kernel_changed()` forgets in the cache and gives back a lingering reference.
+- `src/lx/mod.rs` (modules, boot words, vfs-server offline -> cache emptied), `src/lx/obj.rs`
+  (op 96, vfs-server's host only), `src/lx/copy.rs` (fault-free user string read / write).
+- `src/fs/zfs/mod.rs`: open-reference linger (`linger_*`, `ZfsServer::open_ref`/`release`).
+  `src/fs/tmem.rs`: `maybe(ino)` (lock-free filter check).
+- `src/admin/proto.rs` (`PROF_PCACHE` = 12), `src/admin/linux.rs`,
+  `src/compat/linux/prof.rs` (`linux prof show` prints the cache and linger lines),
+  `userland/drivers/hydra-shell/src/linux.rs` (`linux pcache ...`).
+- vfs-server: `cache.rs` (every forget also tells the kernel), `walk.rs` (`Backend::step`
+  hook: a walk's steps, negative ones too), `calls/ctxt.rs` (Walker records steps,
+  attributes, link targets when the kernel asked), `calls/served.rs` (`plain_for_all`),
+  `main.rs` (`serve` sends the records after each call), `notify/mod.rs`
+  (`publish_watch`: a new watch sets its bit in the kernel's map instead of rebuilding the
+  map from every watch; for 22-S: IN_OPEN goes through the same map, nothing else changed).
+- Host-test stubs: `tests/pcache_stub.rs`, `tests/linger_stub.rs`, `tests/pcfill_stub.rs`,
+  `tests/tmem_stub.rs` (`maybe`), included by host, host-t29/t30/t33/t34, host-w10-v2,
+  host-w11-f, host-w12-ck, host-w7-43, host-w7-71; host-t33's fd/zfs_client tests switch
+  the linger off (they count releases).
+
+Found, not fixed (not 22-C's): a `MAP_SHARED|MAP_ANONYMOUS` page written by the parent after
+`fork` is not seen by the child (`pcstorm` prints "shared page after fork: NOT SHARED"; its
+readers are now stopped with SIGKILL instead of a flag in such a page).

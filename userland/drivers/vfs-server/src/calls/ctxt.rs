@@ -46,6 +46,8 @@ pub struct Walker {
     pub req: u64,
     /// wave10 GV2: the call's number (efivars: only an open is redirected).
     pub nr: u64,
+    /// wave22 22-C: the walk records its plain steps for the kernel's path cache.
+    pub rec: bool,
 }
 
 impl Walker {
@@ -70,13 +72,28 @@ impl Backend for Walker {
         if self.fuse_node(n)? {
             return crate::fuse::be_getattr(n, self.euid);
         }
-        BE.getattr(n)
+        let a = BE.getattr(n)?;
+        if self.rec {
+            crate::pcfill::attr(self.req, n, &a); // wave22 22-C
+        }
+        Ok(a)
     }
     fn readlink(&self, n: Node) -> Result<Vec<u8>, i64> {
         if self.fuse_node(n)? {
             return crate::fuse::be_readlink(n, self.euid);
         }
-        BE.readlink(n)
+        let t = BE.readlink(n)?;
+        if self.rec {
+            crate::pcfill::link(self.req, n, &t); // wave22 22-C
+        }
+        Ok(t)
+    }
+    // wave22 22-C
+    fn step(&self, dir: Node, name: &[u8], child: Option<Node>) {
+        // (a name another service may serve: only where it is a plain entry for every root)
+        if self.rec && (!super::served::may_serve(name) || super::served::plain_for_all(self, dir, name)) {
+            crate::pcfill::step(self.req, dir, name, child);
+        }
     }
     fn acl(&self, n: Node) -> Result<Option<Vec<u8>>, i64> {
         // (FUSE: no ACLs here; the daemon decides beyond the mode bits)
@@ -120,7 +137,7 @@ impl Backend for Walker {
 /// The walker of call `c`: the copy of its caller's mount table at least as new as the
 /// call (`LxCall::mnt_gen`).
 pub fn walker(c: &LxCall) -> Result<Walker, i64> {
-    Ok(Walker { view: kmounts::view(c.mnt_ns, c.mnt_gen)?, fuse: crate::fuse::rerunnable(c.nr) && !(c.ll_dom != 0 && matches!(c.nr, 2 | 257)), euid: crate::fuse::caller_ids(c), ll: c.ll_dom != 0, req: c.id, nr: c.nr })
+    Ok(Walker { view: kmounts::view(c.mnt_ns, c.mnt_gen)?, fuse: crate::fuse::rerunnable(c.nr) && !(c.ll_dom != 0 && matches!(c.nr, 2 | 257)), euid: crate::fuse::caller_ids(c), ll: c.ll_dom != 0, req: c.id, nr: c.nr, rec: crate::pcfill::wanted(c) })
 }
 
 /// The caller's root in table `v`: inode `c.root` (0: the pool's root, or in another

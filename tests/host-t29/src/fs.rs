@@ -267,6 +267,7 @@ pub mod client {
 pub use client::ZfsClient;
 
 pub mod zfs {
+    include!("../../linger_stub.rs"); // wave22 22-C
     #[path = "../../../../../src/fs/zfs/fsproto.rs"]
     pub mod fsproto;
     #[path = "../../../../../src/fs/zfs/types.rs"]

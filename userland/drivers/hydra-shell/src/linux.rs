@@ -84,6 +84,19 @@ pub fn linux(sh: &mut Shell, args: &[&str]) {
             }
         }
         "prof" => prof(&args[1..]),
+        // wave22 22-C: linux pcache on|off|stats|flush|reset|linger on|off
+        "pcache" => {
+            let sub = match (args.get(1).copied(), args.get(2).copied()) {
+                (Some("off"), _) => 0,
+                (Some("on"), _) => 1,
+                (Some("flush"), _) => 3,
+                (Some("linger"), Some("off")) => 4,
+                (Some("linger"), Some("on")) => 5,
+                (Some("reset"), _) => 6,
+                _ => 2,
+            };
+            let _: Vec<u8> = admin(ADMIN_LINUX_PROF, [PROF_PCACHE, sub, 0, 0], &[]).unwrap_or_default();
+        }
         "rootfs" => {
             color(LIGHT_RED);
             println!("[!] linux rootfs install: the boot volume is unreachable after the hardware takeover at boot; install Linux roots with the installer.");

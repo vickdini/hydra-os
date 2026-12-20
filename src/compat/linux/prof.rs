@@ -456,6 +456,8 @@ pub fn show(top: usize) {
     crate::println!("[prof] deepest kernel stack use of an ended task: {} bytes", crate::task::scheduler::MAX_KSTACK_USE.load(Relaxed));
     crate::println!("[prof] tlb: {}", crate::arch::pcid::summary());
     crate::println!("[prof] lx: {}", crate::lx::summary());
+    crate::println!("[prof] {}", crate::lx::pcache::summary()); // wave22 22-C
+    crate::println!("[prof] {}", crate::fs::zfs::linger_summary()); // wave22 22-C
     // wave7 G7-7: the file service's share again on short lines of their own (the long line
     // above can be lost on a busy serial console)
     crate::println!("[prof] {}", crate::lx::fileh::summary());
