@@ -4,8 +4,10 @@ udisks2 property dicts). Run: python tools/automount/test_hydra_media_open.py
 import importlib.machinery
 import importlib.util
 import os
-import unittest
+import shutil
 import sys
+import tempfile
+import unittest
 
 sys.dont_write_bytecode = True  # no __pycache__ next to the helper
 
@@ -31,7 +33,7 @@ def block(drive, system=False, backing="/", ignore=False):
 class World:
     """A Watcher with a clock, switches and an opener the test controls."""
 
-    def __init__(self, objects=None, user="hydra", switches=True):
+    def __init__(self, objects=None, user="hydra", switches=True, ask=None):
         self.t = 1000.0
         self.opened = []
         self.on = switches
@@ -42,7 +44,7 @@ class World:
         }
         base.update(objects or {})
         self.w = hmo.Watcher(None, objects=base, user=user, now=lambda: self.t,
-                             switches=lambda: self.on, open_=self.opened.append)
+                             switches=lambda: self.on, open_=self.opened.append, ask=ask)
 
     def plug_stick(self, parts=("sdc1",), drive=STICK, removable=True):
         self.w.added(drive, {hmo.DRIVE: {"Removable": removable, "ConnectionBus": "usb"}})
@@ -131,8 +133,132 @@ class Decisions(unittest.TestCase):
             conf = {"AutomountEnabled": "true", "AutomountOnPlugin": "true", "OpenFileManager": "true"}
             conf.update(vals)
             self.assertEqual(bool(hmo.switches_on(lambda f, k, d: conf[k] == "true")), want, vals)
-        # KDE's defaults (no file anywhere): automounting off
-        self.assertFalse(hmo.switches_on(lambda f, k, d: d == "true"))
+
+    # The drive object not announced when the block appears: asked with GetAll.
+
+    def late_world(self):
+        asks = []
+        w = World(ask=lambda drive, reply, error: asks.append((drive, reply, error)))
+        w.w.added(B + "sdc", block(STICK))
+        w.w.added(B + "sdc1", block(STICK))
+        self.assertEqual([a[0] for a in asks], [STICK, STICK])
+        return w, asks
+
+    def test_drive_answer_after_the_mount(self):
+        w, asks = self.late_world()
+        w.mount(B + "sdc1", "/run/media/hydra/S")  # the automounter was quicker than the answer
+        self.assertEqual(w.opened, [])
+        for _, reply, _ in asks:
+            reply({"Removable": True, "ConnectionBus": "usb"})
+        self.assertEqual(w.opened, ["/run/media/hydra/S"])
+
+    def test_drive_answer_after_unlock_and_mount(self):
+        w, asks = self.late_world()
+        dm = B + "dm_2d0"
+        w.w.added(dm, block("/", system=True, backing=B + "sdc1", ignore=True))
+        w.mount(dm, "/run/media/hydra/BITLK")
+        for _, reply, _ in asks:
+            reply({"Removable": True, "ConnectionBus": "usb"})
+        self.assertEqual(w.opened, ["/run/media/hydra/BITLK"])
+
+    def test_drive_answer_is_an_error(self):
+        w, asks = self.late_world()
+        w.mount(B + "sdc1", "/run/media/hydra/S")
+        for _, _, error in asks:
+            error(Exception("org.freedesktop.DBus.Error.UnknownObject"))
+        self.assertEqual(w.opened, ["/run/media/hydra/S"])  # (not HintSystem: a plug)
+        self.assertNotIn(STICK, w.w.props)
+
+    def test_drive_answer_after_unplug(self):
+        w, asks = self.late_world()
+        w.w.added(STICK, {hmo.DRIVE: {"Removable": True, "ConnectionBus": "usb"}})
+        for p in (B + "sdc1", B + "sdc"):
+            w.w.removed(p, [hmo.BLOCK])
+        w.w.removed(STICK, [hmo.DRIVE])
+        for _, reply, error in asks:
+            reply({"Removable": True, "ConnectionBus": "usb"})
+            error(Exception("gone"))
+        self.assertNotIn(STICK, w.w.props)
+        self.assertEqual(w.w.plugged, {})
+
+    def test_udisks_restart(self):
+        w = World()
+        w.plug_stick()
+        objs = {p: dict(v) for p, v in w.w.props.items()}
+        w.w.load(objs)  # udisksd restarted: the stick is still a fresh plug
+        w.mount(B + "sdc1", "/run/media/hydra/S")
+        self.assertEqual(w.opened, ["/run/media/hydra/S"])
+        w.w.load({p: v for p, v in objs.items() if "sdc" not in p and p != STICK})
+        self.assertEqual(w.w.plugged, {})
+        self.assertEqual(w.w.opened, set())
+
+
+class KConfigFiles(unittest.TestCase):
+    """kconfig() against real files: $XDG_CONFIG_DIRS (most important first) then
+    $XDG_CONFIG_HOME, [$i] keys, groups and files, [$d], a missing key."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.sys1 = os.path.join(self.root, "xdg1")  # most important system dir
+        self.sys2 = os.path.join(self.root, "xdg2")
+        self.home = os.path.join(self.root, "home")
+        for d in (self.sys1, self.sys2, self.home):
+            os.makedirs(d)
+        self.env = {"XDG_CONFIG_DIRS": self.sys1 + os.pathsep + self.sys2, "XDG_CONFIG_HOME": self.home}
+
+    def tearDown(self):
+        shutil.rmtree(self.root)
+
+    def put(self, d, text, name="kded_device_automounterrc"):
+        with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def get(self, key, default="false"):
+        return hmo.kconfig("kded_device_automounterrc", key, default, self.env)
+
+    def test_missing_files_and_keys_give_the_default(self):
+        self.assertFalse(self.get("AutomountOnPlugin"))
+        self.assertTrue(self.get("AutomountOnPlugin", "true"))
+        self.put(self.sys1, "[General]\nAutomountEnabled=true\n")
+        self.assertFalse(self.get("AutomountOnPlugin"))
+        self.assertTrue(self.get("AutomountEnabled"))
+
+    def test_user_file_overrides_the_system_one(self):
+        self.put(self.sys1, "[General]\nAutomountOnPlugin=true\n")
+        self.put(self.home, "[General]\nAutomountOnPlugin=false\n")
+        self.assertFalse(self.get("AutomountOnPlugin"))
+
+    def test_more_important_system_dir_wins(self):
+        self.put(self.sys2, "[General]\nAutomountOnPlugin=false\n")
+        self.put(self.sys1, "[General]\nAutomountOnPlugin=true\n")
+        self.assertTrue(self.get("AutomountOnPlugin"))
+
+    def test_immutable_key_group_and_file(self):
+        for text in ("[General]\nAutomountOnPlugin[$i]=true\n", "[General][$i]\nAutomountOnPlugin=true\n",
+                     "[$i]\n[General]\nAutomountOnPlugin=true\n"):
+            self.put(self.sys1, text)
+            self.put(self.home, "[General]\nAutomountOnPlugin=false\n")
+            self.assertTrue(self.get("AutomountOnPlugin"), text)
+        # an immutable other group does not lock [General]
+        self.put(self.sys1, "[General]\nAutomountOnPlugin=true\n[Devices][$i]\nX=1\n")
+        self.assertFalse(self.get("AutomountOnPlugin"))
+
+    def test_other_groups_localized_and_deleted_keys(self):
+        self.put(self.sys1, "[General]\nAutomountOnPlugin=true\n")
+        self.put(self.home, "[Devices][General]\nAutomountOnPlugin=false\n[General]\nAutomountOnPlugin[de]=false\n")
+        self.assertTrue(self.get("AutomountOnPlugin"))
+        self.put(self.home, "[General]\nAutomountOnPlugin[$d]\n")  # (no '=': ignored)
+        self.put(self.home, "[General]\nAutomountOnPlugin[$d]=\n")
+        self.assertFalse(self.get("AutomountOnPlugin"))
+
+    def test_kde_defaults_with_an_admin_file_lacking_the_keys(self):
+        # what the installer keeps when an administrator wrote the file: KDE's defaults
+        # (Plasma 6.6 AutomounterSettingsBase.kcfg: all false) apply to the missing keys
+        self.put(self.sys1, "# admin\n[General]\nAutomountUnknownDevices=true\n")
+        self.put(self.home, "[General]\nOpenFileManager=true\n", name="hydra-media-openrc")
+        self.assertFalse(hmo.switches_on(lambda f, k, d: hmo.kconfig(f, k, d, self.env)))
+        self.put(self.sys1, "[General]\nAutomountEnabled=true\nAutomountOnPlugin=true\n")
+        self.assertTrue(hmo.switches_on(lambda f, k, d: hmo.kconfig(f, k, d, self.env)))
 
 
 if __name__ == "__main__":

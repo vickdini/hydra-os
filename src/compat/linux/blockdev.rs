@@ -376,7 +376,10 @@ impl CharDevice for BlockFile {
                 }
                 // (w21-u, review 1 L1: not while a mapped device reads one of its partitions,
                 // as Linux refuses a rescan of a disk whose partitions are in use; under the
-                // partition guard, like BLKPG)
+                // partition guard, like BLKPG). A mapping of the whole disk (part 0) is not
+                // counted: a rescan replaces partition records only, the disk's own device
+                // number, start and length stay, so such a table still maps what it checked
+                // (Linux's bdev_disk_changed likewise refuses only for open partitions).
                 let _parts = super::dm::part_guard();
                 if (1..=15u32).any(|p| super::dm::holds(rdev(self.disk, p))) {
                     return EBUSY;

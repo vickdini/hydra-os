@@ -20,13 +20,17 @@
 # clicked in Dolphin) opens it too, the plug being what is answered. Later mounts open
 # nothing. Mounts of other users (another session, an RDP session) are not this user's.
 #
-# Switches (KDE config, read at each plug; a user's own file overrides /etc/xdg):
+# Switches (KDE config files, read at each mount of a fresh plug, as KConfig cascades them:
+# $XDG_CONFIG_DIRS (/etc/xdg) then $XDG_CONFIG_HOME (~/.config), a [$i] entry, group or file
+# in a system file cannot be overridden; a missing key has KDE's default, all false in
+# Plasma 6.6's AutomounterSettingsBase.kcfg):
 #   kded_device_automounterrc [General] AutomountEnabled and AutomountOnPlugin (System
 #     Settings > Disks & Devices > Device Auto-Mount): either off -> nothing is mounted on
 #     plug and no window is opened;
 #   hydra-media-openrc [General] OpenFileManager=false -> mounted (and unlocked) but no
 #     window.
 import os
+import re
 import subprocess
 import sys
 import time
@@ -52,14 +56,68 @@ def log(msg):
         print("hydra-media-open: " + msg, file=sys.stderr, flush=True)
 
 
-def kconfig(file, key, default):
-    """A [General] boolean of a KDE config file (kreadconfig6 cascades /etc/xdg)."""
-    try:
-        r = subprocess.run(["kreadconfig6", "--file", file, "--group", "General", "--key", key, "--default", default],
-                           capture_output=True, text=True, timeout=10)
-        return r.stdout.strip().lower() in ("true", "1", "yes", "on")
-    except (OSError, subprocess.SubprocessError):
-        return default == "true"
+def config_files(name, env=None):
+    """KConfig's files for `name`, least important first: $XDG_CONFIG_DIRS (most important
+    first, so read backwards; /etc/xdg if unset), then the user's $XDG_CONFIG_HOME."""
+    env = os.environ if env is None else env
+    home = env.get("XDG_CONFIG_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".config")
+    dirs = [d for d in (env.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(os.pathsep) if d]
+    return [os.path.join(d, name) for d in reversed(dirs)] + [os.path.join(home, name)]
+
+
+_FLAGS = re.compile(r"^(.*?)((?:\[\$[a-z]+\])*)$")
+
+
+def kconfig_value(name, group, key, env=None):
+    """The value of `key` in `[group]` of KDE config file `name` as KConfig reads it (None if
+    unset): later files override earlier ones, except after an immutable ([$i]) key, group or
+    file; [$d] deletes; localized keys (key[de]) are skipped. No kreadconfig6: never blocks."""
+    value, locked = None, False
+    for f in config_files(name, env):
+        if locked:
+            break
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            continue
+        cur, file_i, group_i = None, False, False
+        for raw in lines:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("["):
+                if cur is None and line == "[$i]":
+                    file_i = True
+                    continue
+                parts = re.findall(r"\[([^\]]*)\]", line)
+                imm = bool(parts) and parts[-1] == "$i"
+                if imm:
+                    parts = parts[:-1]
+                cur = "\x1d".join(parts)
+                if cur == group and imm:
+                    group_i = True
+                continue
+            if cur != group or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k, flags = _FLAGS.match(k.strip()).groups()
+            if k != key:
+                continue  # (another key, or a localized one: key[de])
+            value = None if "d" in flags.replace("$", "") else v.strip()
+            if "i" in flags.replace("$", ""):
+                locked = True
+        if file_i or group_i:
+            locked = True
+    return value
+
+
+def kconfig(file, key, default, env=None):
+    """A [General] boolean of a KDE config file; `default` ("true"/"false") if unset."""
+    v = kconfig_value(file, "General", key, env)
+    if v is None:
+        v = default
+    return v.strip().lower() in ("true", "1", "yes", "on")
 
 
 def switches_on(read=kconfig):
@@ -96,9 +154,13 @@ def launch(mp):
 class Watcher:
     """The decisions. `bus` None: no D-Bus (tests feed the signals themselves)."""
 
-    def __init__(self, bus, objects=None, user=None, now=time.monotonic, switches=switches_on, open_=launch):
+    def __init__(self, bus, objects=None, user=None, now=time.monotonic, switches=switches_on, open_=launch,
+                 ask=None):
         self.bus = bus
         self.now, self.switches, self.open = now, switches, open_
+        # ask(drive, reply, error): the Drive properties of a drive not announced yet, without
+        # blocking (D-Bus GetAll); None without a bus: the drive is taken as not there
+        self.ask = ask if ask is not None or bus is None else self.ask_dbus
         if user is None:
             import pwd
             user = pwd.getpwuid(os.getuid()).pw_name
@@ -106,17 +168,39 @@ class Watcher:
         self.props = {}  # object path -> {interface: {property: value}}
         self.plugged = {}  # block path -> time it appeared
         self.opened = set()  # drive paths a window was opened for (this plug)
+        self.gone = set()  # drive paths removed (a late GetAll reply must not bring them back)
         if objects is None:
-            mgr = dbus.Interface(bus.get_object(UD, "/org/freedesktop/UDisks2"), "org.freedesktop.DBus.ObjectManager")
-            objects = mgr.GetManagedObjects()
-        for p, ifs in objects.items():
-            self.props[str(p)] = {str(i): dict(v) for i, v in ifs.items()}
+            objects = self.manager().GetManagedObjects()
+        self.load(objects)
         if bus is not None:
+            # udisksd restarted: its objects again (the receivers above follow the name)
+            bus.add_signal_receiver(self.owner_changed, "NameOwnerChanged", "org.freedesktop.DBus",
+                                    "org.freedesktop.DBus", arg0=UD)
             bus.add_signal_receiver(self.added, "InterfacesAdded", "org.freedesktop.DBus.ObjectManager", UD)
             bus.add_signal_receiver(self.removed, "InterfacesRemoved", "org.freedesktop.DBus.ObjectManager", UD)
             bus.add_signal_receiver(self.changed, "PropertiesChanged", "org.freedesktop.DBus.Properties", UD,
                                     path_keyword="path")
         log("watching %d objects as %s" % (len(self.props), self.user))
+
+    def manager(self):
+        return dbus.Interface(self.bus.get_object(UD, "/org/freedesktop/UDisks2"), "org.freedesktop.DBus.ObjectManager")
+
+    def load(self, objects):
+        """All of udisks2's objects (at start, or after udisksd restarted): devices there now are
+        not plugged now; a plug or a window of one still there stays."""
+        self.props = {str(p): {str(i): dict(v) for i, v in ifs.items()} for p, ifs in objects.items()}
+        self.plugged = {p: t for p, t in self.plugged.items() if p in self.props}
+        self.opened = {d for d in self.opened if d in self.props}
+
+    def owner_changed(self, name, old, new):
+        if str(new):
+            log("udisks2 restarted")
+            self.manager().GetManagedObjects(reply_handler=self.load,
+                                             error_handler=lambda e: log("udisks2 objects: %s" % e))
+
+    def ask_dbus(self, drive, reply, error):
+        dbus.Interface(self.bus.get_object(UD, drive), "org.freedesktop.DBus.Properties").GetAll(
+            DRIVE, reply_handler=reply, error_handler=error)
 
     def prop(self, path, iface, name, default=None):
         return self.props.get(path, {}).get(iface, {}).get(name, default)
@@ -132,8 +216,17 @@ class Watcher:
             self.plugged[path] = at
             log("plugged " + path)
 
+    def recheck(self, path):
+        """`path` became a plug late: a mount already made on it or its cleartext device."""
+        self.check(path)
+        for q in list(self.props):
+            if q != path and path_of(self.prop(q, BLOCK, "CryptoBackingDevice")) == path:
+                self.check(q)
+
     def added(self, path, ifs):
         path = str(path)
+        if DRIVE in ifs:
+            self.gone.discard(path)
         new = path not in self.props
         entry = self.props.setdefault(path, {})
         for i, v in ifs.items():
@@ -143,15 +236,33 @@ class Watcher:
             drive = self.drive_of(path)
             if self.prop(path, BLOCK, "HintSystem", True) or self.prop(path, BLOCK, "HintIgnore", False) or drive == "/":
                 pass
-            elif DRIVE in self.props.get(drive, {}) or self.bus is None:
+            elif DRIVE in self.props.get(drive, {}) or self.ask is None:
                 self.mark_plugged(path, at)
             else:
-                # (the drive not announced yet: asked without blocking the signal handler)
+                # The drive not announced yet: asked without blocking the signal handler. The
+                # answer may come after the automounter mounted the stick: looked at again then.
                 def got(p, path=path, at=at, drive=drive):
-                    self.props.setdefault(drive, {})[DRIVE] = dict(p)
+                    if path not in self.props or drive in self.gone:
+                        return  # (unplugged before the answer)
+                    if DRIVE not in self.props.get(drive, {}):
+                        self.props.setdefault(drive, {})[DRIVE] = dict(p)
                     self.mark_plugged(path, at)
-                dbus.Interface(self.bus.get_object(UD, drive), "org.freedesktop.DBus.Properties").GetAll(
-                    DRIVE, reply_handler=got, error_handler=lambda e: log("drive %s: %s" % (drive, e)))
+                    self.recheck(path)
+
+                def failed(e, path=path, at=at, drive=drive):
+                    log("drive %s: %s" % (drive, e))
+                    if path not in self.props or drive in self.gone:
+                        return
+                    if DRIVE in self.props.get(drive, {}):
+                        self.mark_plugged(path, at)  # (announced meanwhile)
+                    else:
+                        # The block's own hints decide: udisks2 clears HintSystem only for a
+                        # device on a removable, USB, SDIO or FireWire drive.
+                        self.plugged[path] = at
+                        log("plugged " + path + " (by its hints)")
+                    self.recheck(path)
+
+                self.ask(drive, got, failed)
         if FS in entry:
             self.check(path)
 
@@ -160,6 +271,8 @@ class Watcher:
         entry = self.props.get(path, {})
         for i in ifs:
             entry.pop(str(i), None)
+        if DRIVE in [str(i) for i in ifs]:
+            self.gone.add(path)
         if not entry:
             self.props.pop(path, None)
             self.plugged.pop(path, None)
@@ -199,7 +312,7 @@ class Watcher:
 def main():
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     delay = 2
-    while True:  # udisks2 may start after the session, or restart
+    while True:  # udisks2 may start after the session (a later restart: owner_changed)
         try:
             Watcher(dbus.SystemBus())
             break

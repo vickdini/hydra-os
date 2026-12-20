@@ -59,6 +59,8 @@ installer)
   cd /tmp/am
   printf '[General]\nOpenFileManager=false\n' > /etc/xdg/hydra-media-openrc
   bash install-automount.sh | grep -c "hydra-media-openrc is not this script's: kept" | sed 's/^/PLUGCHK installer kept on install: /'
+  # the autostart entry as the first version wrote it (no mark): still removed
+  printf '[Desktop Entry]\nType=Application\nName=Open plugged-in drives\nComment=Opens the file manager on a USB stick when it is plugged in (Hydra)\nExec=/usr/local/bin/hydra-media-open\nOnlyShowIn=KDE;\nNoDisplay=true\nX-KDE-autostart-phase=2\n' > /etc/xdg/autostart/hydra-media-open.desktop
   bash install-automount.sh --remove | tail -1 | sed 's/^/PLUGCHK installer: /'
   o "installer after remove: admin file $(grep -c OpenFileManager=false /etc/xdg/hydra-media-openrc), ours $(ls /etc/xdg/kded_device_automounterrc /usr/local/bin/hydra-media-open /etc/xdg/autostart/hydra-media-open.desktop 2>/dev/null | wc -l), kded5rc block $(cat /etc/xdg/kded5rc 2>/dev/null | grep -c device_automounter)";;
 final)

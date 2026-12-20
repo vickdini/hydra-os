@@ -53,7 +53,7 @@ fn unchanged_devices_pass() {
 }
 
 #[test]
-fn a_deleted_resized_or_moved_partition_is_enxio() {
+fn a_deleted_resized_or_moved_partition_is_enodev() {
     let w = world();
     w.disks.borrow_mut()[0].3.retain(|p| p.0 != 1); // BLKPG delete
     assert_eq!(recheck(&[seen_p1()], &w), Err(ENODEV));
@@ -69,7 +69,7 @@ fn a_deleted_resized_or_moved_partition_is_enxio() {
 }
 
 #[test]
-fn a_pulled_or_replaced_disk_is_enxio() {
+fn a_pulled_or_replaced_disk_is_enodev() {
     let w = world();
     w.disks.borrow_mut()[0].2 = true;
     assert_eq!(recheck(&[seen_p1()], &w), Err(ENODEV));

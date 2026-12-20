@@ -61,7 +61,16 @@ It mounts nothing itself. It does not tell the automounter's mounts from others:
 mounted by hand (from Dolphin or the device notifier) within 3 minutes of being plugged in
 also opens a window, but only while automount on plug-in is on; later than 3 minutes, or with
 automounting off, nothing opens. If udisks2 is not running yet it retries, waiting up to a
-minute between tries.
+minute between tries; when udisksd restarts it reloads udisks2's objects. If the stick's
+drive object is not known yet when its partition appears, it asks udisks2 for it without
+waiting, and when the answer comes after the automounter already mounted the stick (or its
+unlocked volume), it opens the window then; if the question fails, the partition's own
+`HintSystem` (false only for removable, USB, SDIO or FireWire drives) decides.
+
+The switches are read from the files themselves the way KConfig cascades them
+(`$XDG_CONFIG_DIRS`, i.e. `/etc/xdg`, then `~/.config`; `[$i]` keys, groups and files; a
+missing key has KDE's default, false for all four automounter keys in Plasma 6.6's
+`AutomounterSettingsBase.kcfg`), without starting `kreadconfig6`.
 
 ## Switches
 

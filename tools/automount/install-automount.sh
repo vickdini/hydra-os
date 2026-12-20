@@ -28,7 +28,12 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 MARK="# Hydra (21-U, tools/automount/install-automount.sh)"
 # Files this script wrote start with $MARK (the helper: its own header); an admin's own file
 # in their place is kept, never overwritten or removed (review 1, M3).
-ours() { [ ! -e "$1" ] || head -n1 "$1" | grep -qF "$MARK" || { [ "$1" = /usr/local/bin/hydra-media-open ] && grep -q "group 21-U" "$1"; }; }
+# ours FILE: absent, or carries the mark; or the helper itself; or the autostart entry the
+# first version of this script wrote (no mark yet: its Exec and Comment lines identify it)
+ours() { [ ! -e "$1" ] || head -n1 "$1" | grep -qF "$MARK" \
+    || { [ "$1" = /usr/local/bin/hydra-media-open ] && grep -q "group 21-U" "$1"; } \
+    || { [ "$1" = /etc/xdg/autostart/hydra-media-open.desktop ] && grep -qx "Exec=/usr/local/bin/hydra-media-open" "$1" \
+         && grep -qF "when it is plugged in (Hydra)" "$1"; }; }
 put() { # put FILE: stdin into FILE unless it is someone else's
     if ours "$1"; then cat > "$1"; else cat > /dev/null; echo "[automount] $1 is not this script's: kept"; fi
 }

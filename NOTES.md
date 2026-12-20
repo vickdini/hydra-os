@@ -209,7 +209,7 @@ marked `w21-u`):
   in `host_tests_all.py`; run `python tools/automount/test_hydra_media_open.py`).
 - Deploy (pool, outside the kernel): run as root in the Ubuntu root
   `bash tools/automount/install-automount.sh` (from a directory holding `hydra-media-open`;
-  no packages: python3-dbus, python3-gi, kreadconfig6, xdg-open are there). It writes
+  no packages: python3-dbus, python3-gi, xdg-open are there). It writes
   `/etc/xdg/kded_device_automounterrc`, `/etc/xdg/kded5rc` (`[Module-device_automounter]
   autoload[$i]=true`), `/etc/xdg/hydra-media-openrc`, `/usr/local/bin/hydra-media-open`,
   `/etc/xdg/autostart/hydra-media-open.desktop`. Takes effect at the next login.
