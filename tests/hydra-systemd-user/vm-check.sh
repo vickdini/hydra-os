@@ -28,6 +28,7 @@ session)
   # in the first desktop session
   o "users file: $(ls /run/systemd/users/ 2>&1 | one)"
   o "manager: $(pgrep -u hydra -af hydra-systemd-user | one)"
+  o "greeter account: $(getent passwd sddm | cut -d: -f3,7) onedrive as sddm: $(pgrep -u sddm -xc onedrive)"
   o "simple active: $(u systemctl --user is-active w22s-simple.service)"
   o "default.target: $(u systemctl --user is-active default.target) graphical-session.target: $(u systemctl --user is-active graphical-session.target)"
   o "active services: $(u systemctl --user list-units --type=service --state=active --no-legend --plain | awk '{print $1}' | one)"

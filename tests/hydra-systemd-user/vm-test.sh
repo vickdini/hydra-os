@@ -64,6 +64,7 @@ fi
 chk() { echo "$L" | grep -q -- "$1" || { echo "missing: $1"; ok=0; }; }
 chk "donate install: HYDRA-NO-DONATE OK"
 chk "simple active: active"
+chk "onedrive as sddm: 0"
 chk "crash: count 3 state active restarts 2"
 chk "onedrive: \(active\|activating\|failed\) enabled"
 chk "kded donate loaded: 0"
