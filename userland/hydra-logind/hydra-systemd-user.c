@@ -3289,7 +3289,9 @@ static DBusMessage *handle_manager(DBusMessage *m, const char *member) {
         const char *name;
         if ((e = unit_arg(m, &s, &name, 1)))
             return e;
-        if (!strcmp(member, "GetUnit") && units[s].load == L_NOT_FOUND && units[s].state == S_INACTIVE && units[s].kind != K_SCOPE)
+        /* (a scope that has gone has no unit file: not loaded, as in systemd) */
+        if (!strcmp(member, "GetUnit") && units[s].state == S_INACTIVE && !units[s].scope &&
+            (units[s].load == L_NOT_FOUND || units[s].kind == K_SCOPE))
             return error(m, "org.freedesktop.systemd1.NoSuchUnit", "Unit %s not loaded.", name);
         return reply_path(m, units[s].path);
     }
