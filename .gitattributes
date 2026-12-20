@@ -16,3 +16,4 @@ userland/hydra-logind/hydra-portal-kde text eol=lf
 userland/hydra-logind/*.rules text eol=lf
 userland/hydra-logind/*.service text eol=lf
 tools/automount/** text eol=lf
+userland/hydra-logind/hydra-journalctl text eol=lf
