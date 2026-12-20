@@ -2456,12 +2456,28 @@ static void stop_all(const char *only) {
 
 /* Looks at the user's sessions: the first one starts default.target, the end of the last
  * stops everything. */
+/* Whether the user is a system account that cannot log in (a nologin or false shell: the
+ * login screen's sddm): no units start for it at login (the packages' globally enabled
+ * units, OneDrive's for one, are meant for people). */
+static int no_login_shell(void) {
+    struct passwd *pw = getpwuid(my_uid);
+    const char *sh = pw && pw->pw_shell ? pw->pw_shell : "";
+    const char *b = strrchr(sh, '/');
+    b = b ? b + 1 : sh;
+    return !strcmp(b, "nologin") || !strcmp(b, "false");
+}
+
 static void check_login(void) {
     int now = user_logged_in();
     if (now == logged_in)
         return;
     int first = logged_in < 0;
     logged_in = now;
+    if (now && no_login_shell()) {
+        if (verbose)
+            logmsg("a system account (no login shell): no units start at login");
+        return;
+    }
     if (now) {
         logging_out = 0;
         if (verbose || !first)
@@ -3406,7 +3422,7 @@ static DBusMessage *handle_manager(DBusMessage *m, const char *member) {
         dbus_bool_t on = 1;
         dbus_message_get_args(m, NULL, DBUS_TYPE_BOOLEAN, &on, DBUS_TYPE_INVALID);
         logmsg("the graphical session %s", on ? "started: graphical-session.target starts" : "ends: graphical-session.target stops");
-        if (on) {
+        if (on && !no_login_shell()) {
             login_start("default.target");
             login_start("graphical-session.target");
         } else

@@ -16,6 +16,9 @@ user's manager is a stand-in: `/usr/libexec/hydra-systemd-user`
   `/usr/lib/systemd/user`, with their `*.wants`/`*.requires` links. When the desktop has
   started, the autostart entry `/etc/xdg/autostart/hydra-graphical-session.desktop` runs
   `hydra-systemd-user --graphical`, which starts `graphical-session.target` too.
+- **System accounts.** A user whose shell is `nologin` or `false` (the login screen's
+  `sddm`) gets no units at login; `systemctl --user` still works for it. (Ubuntu with
+  systemd would start the globally enabled units for the greeter too.)
 - **At logout.** When the desktop ends, `/etc/xdg/plasma-workspace/shutdown/hydra-graphical-session-end.sh`
   stops `graphical-session.target`'s units. When the user's last session ends, the manager
   stops every unit: `ExecStop=`, then the stop signal, then SIGKILL after `TimeoutStopSec=`,
