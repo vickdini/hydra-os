@@ -44,7 +44,9 @@ working nor rules it out.
    set up. The Hydra Apps catalogue has 9 entries.
 7. **systemd services.** systemd is not PID 1. Packages whose daemons start as systemd units
    (NetworkManager, CUPS, BlueZ, Docker, avahi, timesyncd) do not start by themselves. Each one
-   needs a Hydra stand-in, as hydra-logind is for logind.
+   needs a Hydra stand-in, as hydra-logind is for logind. User units (`systemctl --user`,
+   OneDrive's `onedrive.service`) work since wave 22 (`docs/systemd-user-units.md`); system
+   units do not.
 8. **Printing and scanning.** There is no USB printer class, no usbfs I/O for libusb, and no CUPS
    or SANE set-up.
 9. **Webcams and other audio.** USB isochronous transfers are not supported. That rules out
@@ -176,7 +178,7 @@ network shares (SMB/NFS), swap, time sync (NTP), containers and KVM.
 
 | Feature | Hydra's state | Size | Impact |
 |---|---|---|---|
-| systemd services (units, timers, `systemctl`) | **Missing by design.** PID 1 is not systemd. Stand-ins cover what KDE needs: hydra-logind for logind and polkit sessions (`userland/hydra-logind/`), hydra-systemd-user for app scopes (`docs/system-monitor-applications.md`), and hydra-power for `systemctl reboot`/`poweroff` (merge `44508fbc`). Plasma starts without systemd (`devices.rs`, `startkderc`). Daemons packaged as units do not start by themselves | — | high |
+| systemd services (units, timers, `systemctl`) | **Missing by design.** PID 1 is not systemd. Stand-ins cover what KDE needs: hydra-logind for logind and polkit sessions (`userland/hydra-logind/`), hydra-systemd-user for app scopes (`docs/system-monitor-applications.md`), and hydra-power for `systemctl reboot`/`poweroff` (merge `44508fbc`). Plasma starts without systemd (`devices.rs`, `startkderc`). System daemons packaged as units do not start by themselves; user units do (wave 22, `docs/systemd-user-units.md`) | — | high |
 | System log (journald, `journalctl`, KSystemLog) | **Missing.** No journal. The D-Bus session daemon logs to syslog only (`hydra-logind.c:1206`). Kernel lines go to the boot log (`docs/remote-access.md`, "The UDP boot log") | — | medium |
 | Crash reports (core dumps, DrKonqi, apport/ABRT) | **Missing.** The kernel logs "(core dumped)" but writes no core file (`src/compat/linux/proc.rs:2436`) | — | low |
 | Snapshots, rollback, backups (Timeshift, Btrfs/ZFS boot environments) | **Partial.** The admin shell can take a pool snapshot (`docs/shell-admin-interface.md`, `ADMIN_FS_OP`), and trial kernels fall back automatically (`docs/remote-access.md`). There is no user-facing snapshot or rollback tool and no boot environments (step I7 of the 2026-11-15 installer and updater plan) | — | medium |

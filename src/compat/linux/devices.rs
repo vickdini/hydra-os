@@ -374,6 +374,51 @@ fn group_id(s: &mut ZfsServer, root: u64, name: &str, fallback: u32) -> u32 {
         .unwrap_or(fallback)
 }
 
+// w22-s begin
+/// `/proc/bus/input/devices`: the event devices `/sys` lists ([`super::evdev`]), in Linux's
+/// format (tablet drivers, VectorCraft's, and pcilib-style tools read it to find their
+/// `eventN`).
+pub fn input_devices_text() -> String {
+    let mut out = String::new();
+    for dev in 0..super::evdev::device_count() {
+        let (name, phys, id) = super::evdev::device_info(dev);
+        let caps = |ty: u16| super::evdev::capabilities(dev, ty);
+        input_device_record(&mut out, dev, name, phys, id, &caps);
+    }
+    out
+}
+
+/// One device's record of `/proc/bus/input/devices` (device `dev`, behind i8042 port 0 for
+/// the keyboard and 1 for the pointers; `caps(type)`: its capability bitmap, type 0 the event
+/// types). Linux's `input_devices_seq_show`: the bitmaps of the types the device has.
+pub fn input_device_record(out: &mut String, dev: usize, name: &str, phys: &str, id: [u16; 4], caps: &dyn Fn(u16) -> Vec<u8>) {
+    use core::fmt::Write;
+    let ev = caps(0);
+    let has = |ty: u16| ev.get(ty as usize / 8).is_some_and(|b| b & (1 << (ty % 8)) != 0);
+    let handlers = if has(0x11) { alloc::format!("sysrq kbd event{} leds ", dev) } else { alloc::format!("event{} ", dev) };
+    let _ = write!(
+        out,
+        "I: Bus={:04x} Vendor={:04x} Product={:04x} Version={:04x}\nN: Name=\"{}\"\nP: Phys={}\nS: Sysfs=/devices/platform/i8042/serio{}/input/input{}\nU: Uniq=\nH: Handlers={}\nB: PROP=0\nB: EV={}\n",
+        id[0],
+        id[1],
+        id[2],
+        id[3],
+        name,
+        phys,
+        dev.min(1),
+        dev,
+        handlers,
+        bitmap_words(&ev)
+    );
+    for (ty, label) in [(1u16, "KEY"), (2, "REL"), (3, "ABS"), (4, "MSC"), (0x11, "LED"), (0x12, "SND"), (0x15, "FF"), (5, "SW")] {
+        if has(ty) {
+            let _ = writeln!(out, "B: {}={}", label, bitmap_words(&caps(ty)));
+        }
+    }
+    out.push('\n');
+}
+// w22-s end
+
 /// A capability bitmap as sysfs prints it: 64-bit words in hex, most significant first.
 ///
 /// # Arguments
@@ -868,6 +913,35 @@ fi
     if let Some(sysuser) = boot_binary(s, "/bin/hydra-systemd-user.elf") {
         t.file_bytes(s, "/usr/libexec/hydra-systemd-user", &sysuser, 0o755)?;
     }
+    // w22-s: the same manager starts the user's own systemd units (`systemctl --user enable`,
+    // e.g. OneDrive's) at login and stops them when the last session ends; the desktop's start
+    // and end start and stop graphical-session.target's; `journalctl --user -u UNIT` shows a
+    // unit's recent output (its log in $XDG_RUNTIME_DIR/hydra-systemd/log; everything else
+    // goes to the real journalctl). docs/systemd-user-units.md
+    t.file(
+        s,
+        "/etc/xdg/autostart/hydra-graphical-session.desktop",
+        "[Desktop Entry]
+# Written by Hydra: graphical-session.target's user units (no systemd starts them)
+Type=Application
+Name=graphical-session.target
+Exec=/usr/libexec/hydra-systemd-user --graphical
+TryExec=/usr/libexec/hydra-systemd-user
+NoDisplay=true
+X-KDE-autostart-phase=2
+",
+    )?;
+    t.file_bytes(
+        s,
+        "/etc/xdg/plasma-workspace/shutdown/hydra-graphical-session-end.sh",
+        b"#!/bin/sh
+# Written by Hydra (w22-s): the units of graphical-session.target stop with the desktop
+/usr/libexec/hydra-systemd-user --graphical-end 2>/dev/null
+:
+",
+        0o755,
+    )?;
+    t.file_bytes(s, "/usr/local/bin/journalctl", include_bytes!("../../../userland/hydra-logind/hydra-journalctl"), 0o755)?;
 
     t.file_bytes(
         s,

@@ -433,3 +433,36 @@ fn fanotify_full_queue_asks_no_permission_question() {
     assert!(g.open_questions().is_empty());
     assert_eq!(g.queue.back().unwrap().mask, FAN_Q_OVERFLOW);
 }
+
+// w22-s: IN_OPEN from the kernel's open events
+#[test]
+fn in_open_from_file_events() {
+    // a file opened in a watched directory and itself watched: two events
+    let v = in_from_file(30, 20, b"/home/a/notes.txt", FAN_OPEN);
+    assert_eq!(v, vec![(30, IN_OPEN, &b""[..]), (20, IN_OPEN, &b"notes.txt"[..])]);
+    // a directory opened: IN_ISDIR; an exec open is an open too
+    let v = in_from_file(20, 10, b"/home/a", FAN_OPEN | FAN_ONDIR);
+    assert_eq!(v, vec![(20, IN_OPEN | IN_ISDIR, &b""[..]), (10, IN_OPEN | IN_ISDIR, &b"a"[..])]);
+    assert_eq!(in_from_file(31, 20, b"/bin/x", FAN_OPEN | FAN_OPEN_EXEC).len(), 2);
+    // the root, an unknown directory: only the inode's own event
+    assert_eq!(in_from_file(1, 1, b"/", FAN_OPEN | FAN_ONDIR).len(), 1);
+    assert_eq!(in_from_file(30, 0, b"/x", FAN_OPEN).len(), 1);
+    // other file events are not inotify's (they come with the zfs events)
+    assert!(in_from_file(30, 20, b"/x", FAN_MODIFY | FAN_CLOSE_WRITE | FAN_ACCESS).is_empty());
+
+    // the instance queues them for watches that want IN_OPEN only
+    let mut i = Inotify::new();
+    let (wd_dir, _) = i.add_watch(20, true, IN_OPEN | IN_MODIFY).unwrap();
+    let (wd_file, _) = i.add_watch(30, false, IN_MODIFY).unwrap();
+    assert!(in_wants_open(IN_OPEN | IN_MODIFY) && !in_wants_open(IN_MODIFY) && in_wants_open(IN_ALL_EVENTS));
+    let mut queued = 0;
+    for (ino, mask, name) in in_from_file(30, 20, b"/home/a/notes.txt", FAN_OPEN) {
+        if i.event(ino, mask, 0, name).0 {
+            queued += 1;
+        }
+    }
+    assert_eq!(queued, 1);
+    let out = i.read(4096).unwrap();
+    assert_eq!(out, in_record(wd_dir, IN_OPEN, 0, b"notes.txt"));
+    let _ = wd_file;
+}

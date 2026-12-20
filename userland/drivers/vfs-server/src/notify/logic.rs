@@ -25,6 +25,7 @@ pub const IN_ACCESS: u32 = 0x1;
 pub const IN_MODIFY: u32 = 0x2;
 pub const IN_ATTRIB: u32 = 0x4;
 pub const IN_CLOSE_WRITE: u32 = 0x8;
+pub const IN_OPEN: u32 = 0x20; // w22-s
 pub const IN_DELETE_SELF: u32 = 0x400;
 pub const IN_Q_OVERFLOW: u32 = 0x4000;
 pub const IN_IGNORED: u32 = 0x8000;
@@ -73,6 +74,37 @@ pub fn in_record(wd: i32, mask: u32, cookie: u32, name: &[u8]) -> Vec<u8> {
     r.resize(16 + len, 0);
     r
 }
+
+// w22-s begin: IN_OPEN. Opens are the kernel's (it posts FAN_OPEN for watched inodes and
+// directories while vfs-server's word has LX_NOTIFY_FAN); inotify gets them from there.
+
+/// Whether an inotify watch with `mask` needs the kernel's open events (`IN_OPEN`).
+pub fn in_wants_open(mask: u32) -> bool {
+    mask & IN_OPEN != 0
+}
+
+/// The inotify events of the kernel's file event `fan` (`FAN_*` bits) on inode `ino`, opened
+/// as absolute `path` in directory `dir` (0: unknown): `(inode, mask, name)` for a watch on
+/// the file itself (no name) and one on its directory (the last part of the path), as Linux
+/// sends both. Only `FAN_OPEN` (also with `FAN_OPEN_EXEC`) becomes `IN_OPEN`; the other
+/// events reach inotify with the zfs events or are not inotify's.
+pub fn in_from_file(ino: u64, dir: u64, path: &[u8], fan: u64) -> Vec<(u64, u32, &[u8])> {
+    let mut v = Vec::new();
+    if fan & FAN_OPEN == 0 {
+        return v;
+    }
+    let mask = IN_OPEN | if fan & FAN_ONDIR != 0 { IN_ISDIR } else { 0 };
+    v.push((ino, mask, &path[..0]));
+    let name = match path.iter().rposition(|&b| b == b'/') {
+        Some(i) => &path[i + 1..],
+        None => path,
+    };
+    if dir != 0 && dir != ino && !name.is_empty() {
+        v.push((dir, mask, name));
+    }
+    v
+}
+// w22-s end
 
 /// `inotify_init1`'s flags check.
 pub fn in_init_ok(flags: u64) -> bool {

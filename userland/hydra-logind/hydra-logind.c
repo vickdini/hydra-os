@@ -149,7 +149,8 @@ static void save_state(void);
 /* wave13 GSA: the control-group tree (below) */
 #define CG "/sys/fs/cgroup"
 static void cg_prune(const char *dir, int keep_top, int depth);
-static int cg_kill_tree(const char *dir, const char *skip, int depth);
+static int cg_kill_tree(const char *dir, int sig, int depth);
+static void sweep_later(unsigned uid);
 
 static unsigned long long now_usec(void) {
     struct timespec ts;
@@ -637,11 +638,15 @@ static void remove_session(int s) {
                 logmsg("ended %d process(es) left by %s", n, se->user);
         }
         /* wave13 GSA: and the applications the desktop started in scopes of their own in
-         * the user's manager (its session bus stays, as before) */
+         * the user's manager (its session bus stays, as before). w22-s: not the user's
+         * systemd units (groups NAME.service): their manager (hydra-systemd-user) stops them
+         * itself now, with their ExecStop= and stop signal; what is left of them 15 s later
+         * is killed (sweep_later) */
         snprintf(file, sizeof file, CG "/user.slice/user-%u.slice/user@%u.service", se->uid, se->uid);
-        int m = cg_kill_tree(file, "dbus.service", 0);
+        int m = cg_kill_tree(file, SIGTERM, 0);
         if (m)
             logmsg("ended %d application process(es) of %s", m, se->user);
+        sweep_later(se->uid);
     }
     /* wave13 GSA: the session's scope goes once empty (later sessions' ends retry) */
     cg_prune(CG "/user.slice", 1, 0);
@@ -973,7 +978,10 @@ static void cg_prune(const char *dir, int keep_top, int depth) {
 
 /* Sends SIGTERM to every process in group `dir` and below it, except in groups named
  * `skip`. The number signalled. */
-static int cg_kill_tree(const char *dir, const char *skip, int depth) {
+/* Sends `sig` to every process in group `dir` and the groups below it, except those of
+ * services (`*.service`: the session bus's dbus.service, and since w22-s the user's
+ * systemd units, which their manager stops). The number signalled. */
+static int cg_kill_tree(const char *dir, int sig, int depth) {
     char f[600];
     int n = 0, pid;
     struct stat st;
@@ -984,7 +992,7 @@ static int cg_kill_tree(const char *dir, const char *skip, int depth) {
     FILE *p = fd >= 0 ? fdopen(fd, "r") : NULL;
     if (p) {
         while (fscanf(p, "%d", &pid) == 1)
-            if (pid > 1 && kill(pid, SIGTERM) == 0)
+            if (pid > 1 && kill(pid, sig) == 0)
                 n++;
         fclose(p);
     } else if (fd >= 0) {
@@ -995,13 +1003,113 @@ static int cg_kill_tree(const char *dir, const char *skip, int depth) {
         return n;
     struct dirent *e;
     while ((e = readdir(d))) {
-        if (e->d_name[0] == '.' || e->d_type != DT_DIR || !strcmp(e->d_name, skip))
+        size_t l = strlen(e->d_name);
+        if (e->d_name[0] == '.' || e->d_type != DT_DIR || (l > 8 && !strcmp(e->d_name + l - 8, ".service")))
             continue;
         snprintf(f, sizeof f, "%s/%s", dir, e->d_name);
-        n += cg_kill_tree(f, skip, depth + 1);
+        n += cg_kill_tree(f, sig, depth + 1);
     }
     closedir(d);
     return n;
+}
+
+/* w22-s: the user's systemd units still running some seconds after their last session
+ * ended (their manager did not stop them: hung, or gone) are killed. */
+/* (one entry a user waiting for its sweep; the table grows, nobody's sweep is dropped) */
+static struct sweep {
+    unsigned uid;
+    time_t at; /* 0: free */
+} *sweeps;
+static int nsweeps;
+
+static void sweep_later(unsigned uid) {
+    int free_slot = -1;
+    for (int i = 0; i < nsweeps; i++) {
+        if (sweeps[i].at && sweeps[i].uid == uid) {
+            free_slot = i;
+            break;
+        }
+        if (!sweeps[i].at && free_slot < 0)
+            free_slot = i;
+    }
+    if (free_slot < 0) {
+        int n = nsweeps ? nsweeps * 2 : 8;
+        struct sweep *g = realloc(sweeps, (size_t)n * sizeof *g);
+        if (!g) {
+            logmsg("no memory for user %u's unit sweep", uid);
+            return;
+        }
+        memset(g + nsweeps, 0, (size_t)(n - nsweeps) * sizeof *g);
+        free_slot = nsweeps;
+        sweeps = g;
+        nsweeps = n;
+    }
+    sweeps[free_slot].uid = uid;
+    sweeps[free_slot].at = time(NULL) + 15;
+}
+
+/* SIGKILLs the processes of group `dir` and of the groups below it. The number killed. */
+static int kill_procs_tree(const char *dir, int depth) {
+    if (depth > 16)
+        return 0;
+    char f[1024];
+    int n = 0, pid;
+    snprintf(f, sizeof f, "%s/cgroup.procs", dir);
+    FILE *p = fopen(f, "re");
+    while (p && fscanf(p, "%d", &pid) == 1)
+        if (pid > 1 && kill(pid, SIGKILL) == 0)
+            n++;
+    if (p)
+        fclose(p);
+    DIR *d = opendir(dir);
+    if (!d)
+        return n;
+    struct dirent *e;
+    while ((e = readdir(d)))
+        if (e->d_type == DT_DIR && e->d_name[0] != '.') {
+            snprintf(f, sizeof f, "%s/%s", dir, e->d_name);
+            n += kill_procs_tree(f, depth + 1);
+        }
+    closedir(d);
+    return n;
+}
+
+/* Kills what is left in the groups of user `uid`'s units (app.slice/NAME.service and the
+ * groups below them); not when the user has logged in again meanwhile. */
+static void sweep_units(unsigned uid) {
+    if (user_has_sessions(uid))
+        return;
+    char dir[160], f[600];
+    snprintf(dir, sizeof dir, CG "/user.slice/user-%u.slice/user@%u.service/app.slice", uid, uid);
+    DIR *d = opendir(dir);
+    if (!d)
+        return;
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        size_t l = strlen(e->d_name);
+        if (e->d_type != DT_DIR || l <= 8 || strcmp(e->d_name + l - 8, ".service") || !strcmp(e->d_name, "dbus.service"))
+            continue;
+        snprintf(f, sizeof f, "%s/%s", dir, e->d_name);
+        n += kill_procs_tree(f, 0);
+    }
+    closedir(d);
+    if (n)
+        logmsg("killed %d process(es) of user %u's units still running after the logout", n, uid);
+}
+
+/* Runs the sweeps that are due; milliseconds until the next one (at most `limit`). */
+static int run_sweeps(int limit) {
+    time_t now = time(NULL);
+    for (int i = 0; i < nsweeps; i++)
+        if (sweeps[i].at && sweeps[i].at <= now) {
+            sweeps[i].at = 0;
+            sweep_units(sweeps[i].uid);
+        }
+    for (int i = 0; i < nsweeps; i++)
+        if (sweeps[i].at && (sweeps[i].at - now) * 1000 < limit)
+            limit = (int)((sweeps[i].at - now) * 1000);
+    return limit < 0 ? 0 : limit;
 }
 
 /* Whether `g` is a relative group path of plain names (no empty, "." or ".." parts). */
@@ -2708,9 +2816,10 @@ int main(int argc, char **argv) {
                 owner[n++] = i;
             }
         /* Every 30 s: sessions outside their allowed hours end */
-        if (poll(p, n, next_timeout(30000)) < 0 && errno != EINTR)
+        if (poll(p, n, run_sweeps(next_timeout(30000))) < 0 && errno != EINTR)
             break;
         run_timeouts();
+        run_sweeps(0); /* w22-s */
         static time_t last_check;
         time_t t = time(NULL);
         if (t - last_check >= 30) {

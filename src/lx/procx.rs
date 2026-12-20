@@ -263,6 +263,7 @@ mod glue {
                     LX_PX_T_FILESYSTEMS => lx::admin::filesystems_text(),
                     LX_PX_T_SWAPS => lx::admin::swaps_text(),
                     LX_PX_T_PARTITIONS => lx::blockdev::partitions_text(), // wave16 GD
+                    crate::ipc::protocol::LX_PX_T_INPUTDEV => lx::devices::input_devices_text(), // w22-s
                     LX_PX_T_LOCKS => lx::locks::proc_locks_view(c.view),
                     LX_PX_T_BOOTID => lx::fs::uuid_text(true),
                     LX_PX_T_UUID => lx::fs::uuid_text(false),

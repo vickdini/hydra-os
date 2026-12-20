@@ -219,6 +219,10 @@ fn publish(st: &State) {
         }
         for w in i.watches.values() {
             set(w.ino);
+            // w22-s: IN_OPEN comes from the kernel's open events
+            if in_wants_open(w.mask) {
+                word |= LX_NOTIFY_FAN;
+            }
         }
     }
     for g in st.fans.values() {
@@ -1013,6 +1017,20 @@ fn dispatch(e: Src, pid: u32, tid: u32) {
                 }
                 if let Some(wd) = removed {
                     gone.push((slot, wd));
+                }
+            }
+        }
+        // w22-s: an open is IN_OPEN for a watch on the file and one on its directory
+        if let Src::File { ino, dir, path, mask } = e {
+            for (eino, emask, name) in in_from_file(ino, dir, path, mask) {
+                for (&slot, i) in st.inos.iter_mut() {
+                    let (queued, removed) = i.event(eino, emask, 0, name);
+                    if queued && !touched.contains(&slot) {
+                        touched.push(slot);
+                    }
+                    if let Some(wd) = removed {
+                        gone.push((slot, wd));
+                    }
                 }
             }
         }
