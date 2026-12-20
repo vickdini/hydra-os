@@ -270,11 +270,12 @@ fn pci_files() {
     assert!(e.contains(&Entry::Link(String::from("/sys/bus/pci/devices/0000:00:1c.0"), String::from("../../../devices/pci0000:00/0000:00:1c.0"))));
     // a bridge has no subsystem ids
     assert_eq!(f["/sys/devices/pci0000:00/0000:00:1c.0/subsystem_vendor"], b"0x0000\n");
-    // nothing but uevent is writable; config is root's alone (wave15 GD review)
+    // nothing but uevent is writable; config is readable by everyone (w22-s: pcilib as a
+    // user; it was root's alone since the wave15 GD review)
     for x in &e {
         if let Entry::File(p, _, m) = x {
             if p.ends_with("/config") {
-                assert_eq!(*m, 0o400, "{}", p);
+                assert_eq!(*m, 0o444, "{}", p);
             } else if !p.ends_with("/uevent") {
                 assert_eq!(m & 0o222, 0, "{}", p);
             }

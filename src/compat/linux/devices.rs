@@ -374,6 +374,51 @@ fn group_id(s: &mut ZfsServer, root: u64, name: &str, fallback: u32) -> u32 {
         .unwrap_or(fallback)
 }
 
+// w22-s begin
+/// `/proc/bus/input/devices`: the event devices `/sys` lists ([`super::evdev`]), in Linux's
+/// format (tablet drivers, VectorCraft's, and pcilib-style tools read it to find their
+/// `eventN`).
+pub fn input_devices_text() -> String {
+    let mut out = String::new();
+    for dev in 0..super::evdev::device_count() {
+        let (name, phys, id) = super::evdev::device_info(dev);
+        let caps = |ty: u16| super::evdev::capabilities(dev, ty);
+        input_device_record(&mut out, dev, name, phys, id, &caps);
+    }
+    out
+}
+
+/// One device's record of `/proc/bus/input/devices` (device `dev`, behind i8042 port 0 for
+/// the keyboard and 1 for the pointers; `caps(type)`: its capability bitmap, type 0 the event
+/// types). Linux's `input_devices_seq_show`: the bitmaps of the types the device has.
+pub fn input_device_record(out: &mut String, dev: usize, name: &str, phys: &str, id: [u16; 4], caps: &dyn Fn(u16) -> Vec<u8>) {
+    use core::fmt::Write;
+    let ev = caps(0);
+    let has = |ty: u16| ev.get(ty as usize / 8).is_some_and(|b| b & (1 << (ty % 8)) != 0);
+    let handlers = if has(0x11) { alloc::format!("sysrq kbd event{} leds ", dev) } else { alloc::format!("event{} ", dev) };
+    let _ = write!(
+        out,
+        "I: Bus={:04x} Vendor={:04x} Product={:04x} Version={:04x}\nN: Name=\"{}\"\nP: Phys={}\nS: Sysfs=/devices/platform/i8042/serio{}/input/input{}\nU: Uniq=\nH: Handlers={}\nB: PROP=0\nB: EV={}\n",
+        id[0],
+        id[1],
+        id[2],
+        id[3],
+        name,
+        phys,
+        dev.min(1),
+        dev,
+        handlers,
+        bitmap_words(&ev)
+    );
+    for (ty, label) in [(1u16, "KEY"), (2, "REL"), (3, "ABS"), (4, "MSC"), (0x11, "LED"), (0x12, "SND"), (0x15, "FF"), (5, "SW")] {
+        if has(ty) {
+            let _ = writeln!(out, "B: {}={}", label, bitmap_words(&caps(ty)));
+        }
+    }
+    out.push('\n');
+}
+// w22-s end
+
 /// A capability bitmap as sysfs prints it: 64-bit words in hex, most significant first.
 ///
 /// # Arguments

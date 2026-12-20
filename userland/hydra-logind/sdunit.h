@@ -1021,7 +1021,7 @@ static int sd_after(const struct unitcfg *a, const char *an, const struct unitcf
  * free to go, the earlier index first. A cycle is broken at its lowest-index unit (systemd
  * drops a job there instead). Writes the indexes into `order`; returns the number of
  * cycles broken. */
-static int sd_order(int n, const char *const *names, struct unitcfg *const *cfgs, int *order) {
+__attribute__((unused)) static int sd_order(int n, const char *const *names, struct unitcfg *const *cfgs, int *order) {
     char *done = calloc(n ? n : 1, 1);
     int cycles = 0;
     for (int k = 0; k < n; k++) {
@@ -1061,7 +1061,7 @@ static const char *const sd_login_skip[] = {
     "xdg-desktop-portal*.service", "xdg-document-portal.service", "xdg-permission-store.service",
     "plasma-*", "kde-*", "kwin*", "kded*", "ksmserver*", "kactivitymanagerd*", "baloo*",
     "at-spi-dbus-bus.service", "gnome-keyring*", "gpg-agent*", "dirmngr*", "ssh-agent*", "keyboxd*", "gcr-ssh-agent*",
-    "systemd-*", "snap.*", "snapd.*", "obex.service", "dconf.service", "xdg-user-dirs*", "session-migration.service",
+    "systemd-*", "snap.*", "snapd.*", "obex.service", "dconf.service", "xdg-user-dirs*", "session-migration.service", "user-session-migration.service",
     "speech-dispatcher*", "tracker-*", "evolution-*", "gvfs-*", "ubuntu-report*", "update-notifier*",
     NULL};
 

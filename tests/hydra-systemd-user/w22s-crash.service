@@ -1,0 +1,7 @@
+[Unit]
+Description=W22S test unit that crashes twice
+
+[Service]
+ExecStart=/bin/sh -c 'n=$(cat /tmp/w22s-count 2>/dev/null || echo 0); echo $((n + 1)) > /tmp/w22s-count; echo run $n; [ $n -ge 2 ] && exec sleep 100000; exit 3'
+Restart=on-failure
+RestartSec=1

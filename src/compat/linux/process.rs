@@ -467,10 +467,33 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             47 => 0, // PR_CAP_AMBIENT
             24 => 0,     // PR_CAPBSET_DROP
             PR_CAPBSET_READ => 1,
-            _ => EINVAL,
+            // w22-s: PR_SET_PTRACER (Yama): which process may ptrace the caller (crashpad's
+            // handler, set by every Chromium/Electron child). Hydra's ptrace follows the
+            // plain uid / CAP_SYS_PTRACE rule (no Yama scope), so every value is accepted, as
+            // Ubuntu's kernel does for an existing process, 0 or PR_SET_PTRACER_ANY
+            0x5961_6d61 => 0,
+            o => {
+                prctl_unknown(o);
+                EINVAL
+            }
         },
         _ => return None,
     })
+}
+
+/// w22-s: an option `prctl` does not know (EINVAL) is named once in the kernel log, so the
+/// next program that needs one shows which.
+fn prctl_unknown(option: u64) {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    // (options 0..127 one bit each; every larger one shares the last bit)
+    static SEEN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    let o = option.min(127);
+    let bit = 1u64 << (o % 64);
+    if SEEN[o as usize / 64].fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+        return;
+    }
+    let exe = crate::task::with_current_task_mut(|t| alloc::string::String::from(t.exe_path())).unwrap_or_default();
+    crate::kprintln!("lx: prctl option {} ({:#x}) is not supported (EINVAL), first asked by {}", option, option, exe);
 }
 
 // wave10 G7b-1 begin

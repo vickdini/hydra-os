@@ -309,3 +309,57 @@ Three small kernel fixes found by the probe (all marked `w21-p`):
   `tests/host-t26/tests/vfs_fds.rs` (`fcntl_getfl_of_devices_shows_the_access_mode`,
   `fstatfs_of_proc_devices_says_proc`), `tests/host-w10-7b2/src/tests.rs`
   (`access_of_the_open_mode`).
+
+## w22-s (wave 22, group 22-S: systemd user units, small device files, no KDE donation message)
+
+- `userland/hydra-logind/hydra-systemd-user.c` rewritten on top of the new unit-file
+  library `userland/hydra-logind/sdunit.h`: the user's systemd units run at login
+  (`default.target`, `graphical-session.target` from the desktop's autostart) and stop
+  when the last session ends; `systemctl --user` over `$XDG_RUNTIME_DIR/systemd/private`
+  and the session bus. KDE's scopes work as before (manager `Version` still "249"). See
+  `docs/systemd-user-units.md`. Test-only environment variable
+  `HYDRA_SYSTEMD_USER_USERS_DIR` (another users directory).
+- `userland/hydra-logind/hydra-power`: `systemctl --user enable|disable|reenable|mask
+  --now` as two steps (systemctl ignores `--now` without systemd), and `systemctl --user
+  status UNIT` adds the unit's recent output.
+- `userland/hydra-logind/hydra-journalctl` → `/usr/local/bin/journalctl` (devices.rs):
+  `journalctl --user -u UNIT` reads the unit's log; everything else execs the real one.
+- `userland/hydra-logind/hydra-logind.c`: at a user's last session end `cg_kill_tree` no
+  longer signals groups named `*.service` (was: only `dbus.service` skipped). The user's
+  units (`app.slice/NAME.service`) are stopped by their manager (ExecStop=, stop signal);
+  15 s later `sweep_units` SIGKILLs what is left of them unless the user logged in again.
+  Before, hydra-logind's SIGTERM raced the manager and units never saw their ExecStop=.
+- `src/compat/linux/devices.rs`: writes `/etc/xdg/autostart/hydra-graphical-session.desktop`,
+  `/etc/xdg/plasma-workspace/shutdown/hydra-graphical-session-end.sh`,
+  `/usr/local/bin/journalctl`; `input_devices_text` / `input_device_record` for
+  `/proc/bus/input/devices`.
+- `src/ipc/protocol.rs`: `LX_PX_T_INPUTDEV = 11` (`LX_PX_TEXT`), served in
+  `src/lx/procx.rs`; lx-proc (`procfs/path.rs`, `procfs/mod.rs`): `File::InputDevices`
+  (identity code 62, the last free one before the directories), `bus` and `bus/input`
+  directories (through `MORE_SYS`), `bus` in `/proc`'s listing.
+- lx-proc: `creat` (85) under `/proc` is an open with `O_CREAT|O_WRONLY|O_TRUNC`
+  (`path::open_flags`), no longer the making of a name (it answered EEXIST). Root cause of
+  Chromium/Electron's "Failed to adjust OOM score of renderer: File exists (17)":
+  `base::WriteFile` writes `/proc/<pid>/oom_score_adj` with `creat`.
+- `src/compat/linux/hwinfo.rs`: PCI `config` files are 0444 (were 0400 since the wave15 GD
+  review): a user's pcilib (Chromium's GPU information) could not open them. Still the
+  256 bytes copied at boot; Linux would give non-root readers only the first 64, which one
+  file cannot do. `tests/host-w15-d` expects 0444.
+- `src/compat/linux/process.rs`: `PR_SET_PTRACER` (Yama) answers 0; an unknown `prctl`
+  option is named once in the kernel log ("lx: prctl option N ... first asked by EXE").
+- inotify `IN_OPEN` (22-C owns the notify core; small change):
+  `userland/drivers/vfs-server/src/notify/logic.rs` `IN_OPEN`, `in_wants_open`,
+  `in_from_file`; `notify/mod.rs` `publish` sets `LX_NOTIFY_FAN` while an inotify watch
+  wants `IN_OPEN`, and `dispatch` turns the kernel's `FAN_OPEN` file events into `IN_OPEN`
+  for watches on the file and on its directory. Cost: while such a watch exists, opens take
+  the kernel's path (as with a fanotify group); KDE, GLib, Qt, libuv and @parcel/watcher do
+  not ask for `IN_OPEN` (`inotifywait` without `-e` does).
+- `tools/kde-donate/install-no-donate.sh`: `[Module-donationmessage] autoload=false` block
+  in `/etc/xdg/kded5rc` (marked, idempotent, `--remove`), for the deploy.
+- `.gitattributes`: `userland/hydra-logind/hydra-journalctl` LF. `Makefile`:
+  hydra-systemd-user depends on `sdunit.h`, built with `-Wno-format-truncation`.
+- Tests: `tests/hydra-systemd-user/run.sh` (WSL root: `sdunit_test.c`, and
+  `integration.sh` with systemctl 259 in `/opt/u2604`), `tests/hydra-systemd-user/vm-test.sh`
+  (KDE on an overlay), `tests/host-w9-n` (`in_open_from_file_events`), `tests/host-w13-kw`
+  (`proc_bus_input_devices`, `creat_is_an_open`), `tests/host-w7-40` (identity round trip),
+  `tests/host-w15-d` (config mode).

@@ -416,9 +416,11 @@ pub fn pci_entries(funcs: &[PciFunc]) -> Vec<Entry> {
         ] {
             out.push(file(format!("{}/{}", dir, n), v.into_bytes(), 0o444));
         }
-        // root only, as the whole 256 bytes (Linux gives others the first 64; one file here
-        // cannot answer by reader: lspci as a user reads vendor/device/class files instead)
-        out.push(file(format!("{}/config", dir), c.clone(), 0o400));
+        // w22-s: readable by everyone (was root's alone). Linux lets anyone open it and gives
+        // others the first 64 bytes; one file here cannot answer by reader, and a user's
+        // pcilib (Chromium's GPU information: "Cannot open .../0000:00:02.0/config") needs
+        // the header. The whole 256 bytes, a copy made at boot (no device is read).
+        out.push(file(format!("{}/config", dir), c.clone(), 0o444));
         if !owned_elsewhere(class) {
             let drv = pci_driver(class, vendor, device);
             let mut ue = String::new();

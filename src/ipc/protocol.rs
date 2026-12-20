@@ -3332,6 +3332,8 @@ pub const LX_PX_T_UUID: u64 = 9;
 /// fsarchiver read them).
 pub const LX_PX_T_PARTITIONS: u64 = 10;
 // wave16 GD end
+/// w22-s: `LX_PX_TEXT`: `/proc/bus/input/devices` (the event devices, as Linux lists them).
+pub const LX_PX_T_INPUTDEV: u64 = 11;
 /// `LX_PX_TEXT`: `/proc/net/<table>` (`LX_PX_T_NET + index` in `LX_PX_NET_NAMES`).
 pub const LX_PX_T_NET: u64 = 16;
 /// The `/proc/net` tables, in `LX_PX_T_NET`'s order.

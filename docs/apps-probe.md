@@ -125,7 +125,7 @@ extension install from Open VSX, and an agent task.
   (`ExecStart=/usr/bin/onedrive --monitor`). `systemctl --user enable --now onedrive` gives
   "Cannot start unit with --now when systemd is not running", and `systemctl --user status`
   gives "Failed to connect to user scope bus". So a unit never starts on its own (feature-gaps
-  #7).
+  #7). *Wave 22 (22-S): fixed, `docs/systemd-user-units.md`.*
 - **XDG autostart works.** A `~/.config/autostart/*.desktop` entry runs at KDE login, each
   in its own `app-<name>-<id>.scope` cgroup (verified after a reboot). An entry with
   `onedrive --monitor --verbose` started at login and waited at the authorisation prompt,

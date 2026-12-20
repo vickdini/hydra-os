@@ -32,7 +32,7 @@ $(LOGIND): userland/hydra-logind/hydra-logind.c
 
 $(SYSUSER): userland/hydra-logind/hydra-systemd-user.c userland/hydra-logind/sdunit.h
 	mkdir -p esp/bin
-	gcc -O2 -Wall -o $@ $< -I/usr/include/dbus-1.0 -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -ldbus-1
+	gcc -O2 -Wall -Wno-format-truncation -o $@ $< -I/usr/include/dbus-1.0 -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -ldbus-1
 	strip $@
 
 $(SOCKACT): userland/hydra-logind/hydra-socket-activate.c

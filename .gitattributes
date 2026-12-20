@@ -17,3 +17,4 @@ userland/hydra-logind/*.rules text eol=lf
 userland/hydra-logind/*.service text eol=lf
 tools/automount/** text eol=lf
 userland/hydra-logind/hydra-journalctl text eol=lf
+tests/hydra-systemd-user/** text eol=lf
