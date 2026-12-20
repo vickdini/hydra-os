@@ -183,11 +183,17 @@ pub fn syscall(call_ptr: u64) -> i64 {
     if call.in_len as usize > MAX_INPUT {
         return -EINVAL;
     }
-    let input = match copy_in(call.in_ptr, call.in_len as usize) {
+    let mut input = match copy_in(call.in_ptr, call.in_len as usize) {
         Ok(b) => b,
         Err(e) => return e,
     };
     let result = if needs_login(call.op) && !session::logged_in() { Err(Failure::Message(EACCES, "not logged in")) } else { run(&call, &input) };
+    // w22-f: a Wi-Fi passphrase does not stay in the kernel heap
+    if call.op == ADMIN_NET && call.args[0] == NET_WIFI {
+        for b in input.iter_mut() {
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+    }
     match result {
         Ok(answer) => {
             let n = answer.len().min(call.out_cap as usize);
@@ -305,7 +311,7 @@ fn run(call: &AdminCall, input: &[u8]) -> Result<Vec<u8>, Failure> {
         ADMIN_USBDISK => storage::usbdisk(a)?,
         // Network (until net-server)
         // w20-w: Wi-Fi (an answer, not a report)
-        ADMIN_NET if a[0] == NET_WIFI => out = net::wifi(a[1], input)?, // w21-w: the SSID
+        ADMIN_NET if a[0] == NET_WIFI => out = net::wifi(a[1], input, a[2] as usize)?, // w21-w: the SSID; w22-f: a[2] its length when a passphrase follows
         ADMIN_NET => {
             let words: Vec<&str> = if input.is_empty() { Vec::new() } else { linux::words(input) };
             net::run(a[0], &words)?

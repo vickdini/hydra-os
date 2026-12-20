@@ -243,7 +243,7 @@ fn file_modes() {
 
 #[test]
 fn identity_round_trips() {
-    let files = [File::Uptime, File::Loadavg, File::Stat, File::Meminfo, File::Cpuinfo, File::SysvIpc(0), File::SysvIpc(1), File::SysvIpc(2), File::Partitions];
+    let files = [File::Uptime, File::Loadavg, File::Stat, File::Meminfo, File::Cpuinfo, File::SysvIpc(0), File::SysvIpc(1), File::SysvIpc(2), File::Partitions, File::InputDevices];
     for f in files {
         let id = path::ident(f, 99);
         assert_ne!(id[0], 0);
@@ -267,7 +267,8 @@ fn identity_round_trips() {
     // (wave13 GKW: 14 and 15 are /proc/keys and max_user_namespaces now; 50..=61 net/)
     // (wave13 13-C: 33 is /proc/<pid>/io now)
     // (wave16 GD: 49 is /proc/partitions now)
-    for id in [[62, 0, 0, 0], [47, 0, 0, 0], [34, 1, 0, 0], [99, 1, 0, 0], [16, 0, 0, 1], [16, 1 << 31, 0, 1], [16, 5, 1 << 31, 1], [13, 16, 0, 0], [48, 0, 3, 1]] {
+    // (w22-s: 62 is /proc/bus/input/devices now)
+    for id in [[63, 0, 0, 0], [47, 0, 0, 0], [34, 1, 0, 0], [99, 1, 0, 0], [16, 0, 0, 1], [16, 1 << 31, 0, 1], [16, 5, 1 << 31, 1], [13, 16, 0, 0], [48, 0, 3, 1]] {
         assert_eq!(path::of_ident(id), None, "{:?}", id);
     }
 }

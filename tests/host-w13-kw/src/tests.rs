@@ -3,7 +3,7 @@
 
 use crate::lx::magic_rules::*;
 use crate::proto::LX_VFS_PSEUDO_PROC;
-use crate::pseudo::path::{classify, components, through, Dir, File, Link, Target, Who, ASOUND, NAMED_DIRS};
+use crate::pseudo::path::{classify, components, ident, of_ident, open_flags, static_dirs, through, Dir, File, Link, Target, Who, ASOUND, NAMED_DIRS};
 
 // ----------------------------------------------------------------------
 // magic_rules
@@ -284,4 +284,29 @@ fn other_uevent_reopens_are_not() {
 #[test]
 fn a_landlocked_uevent_reopen_is_walked_by_the_path() {
     assert_eq!(uevent_reopen_flags(257, &ev_args(257, 1), 3, b"", EV), None);
+}
+
+// w22-s: /proc/bus/input/devices and its directories
+#[test]
+fn proc_bus_input_devices() {
+    assert_eq!(c("bus/input/devices"), Target::File(File::InputDevices));
+    assert_eq!(c("bus/input/devices/"), Target::NotDir);
+    let dirs = static_dirs();
+    let bus = dirs.iter().position(|d| *d == "bus").expect("bus") as u16;
+    let input = dirs.iter().position(|d| *d == "bus/input").expect("bus/input") as u16;
+    assert_eq!(c("bus"), Target::Dir(Dir::Static(bus)));
+    assert_eq!(c("bus/input"), Target::Dir(Dir::Static(input)));
+    assert_eq!(c("bus/pci"), Target::Missing);
+    let id = ident(File::InputDevices, 5);
+    assert_eq!(of_ident(id), Some((File::InputDevices, 0)));
+}
+
+// w22-s: creat is an open (Chromium writes oom_score_adj with it)
+#[test]
+fn creat_is_an_open() {
+    let a = [0x1000u64, 0o1101, 0o644, 0, 0, 0];
+    assert_eq!(open_flags(2, &a), Some(0o1101));
+    assert_eq!(open_flags(257, &[0, 0x1000, 0o2, 0, 0, 0]), Some(0o2));
+    assert_eq!(open_flags(85, &[0x1000, 0o666, 0, 0, 0, 0]), Some(0o100 | 0o1 | 0o1000));
+    assert_eq!(open_flags(83, &a), None);
 }

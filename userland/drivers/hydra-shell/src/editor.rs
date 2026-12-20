@@ -392,11 +392,28 @@ fn complete(sh: &Shell, line: &mut Vec<u8>, cursor: &mut usize) {
     }
 }
 
+/// The longest answer [`read_input`] takes (bytes).
+const INPUT_MAX: usize = 128;
+
+/// w22-f: zeroes `line` from byte `at` (a character boundary) and cuts it there.
+fn zero_from(line: &mut String, at: usize) {
+    // (zero bytes are valid UTF-8)
+    unsafe {
+        for b in line.as_bytes_mut()[at..].iter_mut() {
+            core::ptr::write_volatile(b, 0);
+        }
+    }
+    line.truncate(at);
+}
+
 /// Reads a line for a question (login name, password): echo unless `secret`, Backspace,
 /// Ctrl+C clears.
 pub fn read_input(prompt: &str, secret: bool) -> String {
     print!("{}", prompt);
-    let mut line = String::new();
+    // w22-f (review 1 L6): one buffer big enough for the longest line (128 bytes and a last
+    // character of up to 4), so it is never reallocated (no copy of a secret left behind);
+    // erased characters are zeroed
+    let mut line = String::with_capacity(INPUT_MAX + 4);
     loop {
         let k = read_key(u64::MAX, u64::MAX);
         if k.kind != KEY_CHAR {
@@ -409,14 +426,20 @@ pub fn read_input(prompt: &str, secret: bool) -> String {
             }
             3 => {
                 print!("^C\n{}", prompt);
-                line.clear();
+                zero_from(&mut line, 0);
             }
             8 | 127 => {
-                if line.pop().is_some() && !secret {
-                    print!("\x08 \x08");
+                let n = line.len();
+                if line.pop().is_some() {
+                    let left = line.len();
+                    line.push_str(&"\0\0\0\0"[..n - left]);
+                    zero_from(&mut line, left);
+                    if !secret {
+                        print!("\x08 \x08");
+                    }
                 }
             }
-            c if c >= 32 && line.len() < 128 => {
+            c if c >= 32 && line.len() < INPUT_MAX => {
                 if let Some(ch) = char::from_u32(c) {
                     line.push(ch);
                     if !secret {

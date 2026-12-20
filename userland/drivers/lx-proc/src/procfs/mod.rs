@@ -166,7 +166,7 @@ fn change(cx: &Cx, target: Target, plen: usize) -> Answer {
     // (the calls that follow a last magic link: chmod, chown, truncate, utime(s), setxattr,
     // removexattr, and the *at forms without AT_SYMLINK_NOFOLLOW)
     let follows_last = matches!(cx.nr, 90 | 92 | 76 | 132 | 235 | 188 | 197 | 261) || (matches!(cx.nr, 268 | 452 | 260 | 280) && !nofollow_flag);
-    let making = matches!(cx.nr, 83 | 258 | 133 | 259 | 85 | 88 | 266);
+    let making = matches!(cx.nr, 83 | 258 | 133 | 259 | 88 | 266); // (w22-s: creat is open's)
     match target {
         Target::Link(who, l) if follows_last && !matches!(l, Link::Ns(_)) => follow(cx, who, l, plen),
         Target::Missing | Target::Kernel if making => done(EACCES),
@@ -233,11 +233,7 @@ pub fn redirected(cx: &Cx) -> Answer {
     // wave13 GKW: a magic link followed by the stat family, access or open
     if let Target::Link(who, l) = target {
         const O_NOFOLLOW: u64 = 0o400000;
-        let oflags = match cx.nr {
-            2 => cx.args[1],
-            257 => cx.args[2],
-            _ => 0,
-        };
+        let oflags = path::open_flags(cx.nr, &cx.args).unwrap_or(0); // (w22-s: creat too)
         let access_nofollow = cx.nr == 439 && cx.args[3] & 0x100 != 0;
         match (cx.nr, l) {
             // (a namespace's file: nsfs's, 0444)
@@ -248,20 +244,24 @@ pub fn redirected(cx: &Cx) -> Answer {
             // (the link itself: always there for its process)
             (21 | 269 | 439, _) if access_nofollow => return done(0),
             // (a namespace's file opened: the kernel's namespace descriptor)
-            (2 | 257, Link::Ns(_)) => return follow(cx, who, l, p.len()),
+            (2 | 257 | 85, Link::Ns(_)) => return follow(cx, who, l, p.len()),
             (_, Link::Ns(_)) => {}
             (4 | 262 | 332, _) if follows(cx) => return follow(cx, who, l, p.len()),
             (21 | 269 | 439, _) => return follow(cx, who, l, p.len()),
             // (O_NOFOLLOW on a magic link: ELOOP, as Linux; an O_PATH descriptor of the link
             // itself is not made here either)
-            (2 | 257, _) if oflags & O_NOFOLLOW != 0 => return done(-40),
-            (2 | 257, _) => return follow(cx, who, l, p.len()),
+            (2 | 257 | 85, _) if oflags & O_NOFOLLOW != 0 => return done(-40),
+            (2 | 257 | 85, _) => return follow(cx, who, l, p.len()),
             _ => {}
         }
     }
     // wave13 GKW: statfs, the xattr calls, chdir, the changes
     match cx.nr {
         80 => return chdir(cx, target, p.len()),
+        // w22-s: creat is an open (O_CREAT | O_WRONLY | O_TRUNC), not the making of a name:
+        // creat("/proc/<pid>/oom_score_adj") opened for writing on Linux and said EEXIST here
+        85 if matches!(target, Target::Missing | Target::Kernel) => return done(EACCES),
+        85 => {}
         n if is_other_call(n) => return change(cx, target, p.len()),
         137 => return statfs(cx, target, p.len()),
         191 | 192 | 194 | 195 => return xattr(cx, target, p.len()),
@@ -282,7 +282,7 @@ pub fn redirected(cx: &Cx) -> Answer {
     }
     // wave13 GKW: /proc/<pid>/mem: opened through the kernel's mechanism (the ptrace rule)
     if let Target::Mem(who) = target {
-        if matches!(cx.nr, 2 | 257) {
+        if matches!(cx.nr, 2 | 257 | 85) {
             let obj = lx_magic_obj(LX_MAGIC_MEM, 0);
             return match procx(cx.id, LX_PX_MAYFOLLOW, pid_word(who), obj, &[]) {
                 Ok(_) => svcrt::redirect(cx.page(), LX_REDIR_MAGIC, obj, p.len() as u32),
@@ -295,7 +295,7 @@ pub fn redirected(cx: &Cx) -> Answer {
         4 | 6 | 262 | 332 => stat(cx, obj, tail, target),
         21 | 269 | 439 => access(cx, target),
         89 | 267 => readlink(cx, target),
-        2 | 257 => open(cx, obj, tail, target),
+        2 | 257 | 85 => open(cx, obj, tail, target),
         _ => None,
     };
     match r {
@@ -505,7 +505,7 @@ fn size_of(f: File) -> u64 {
     match f {
         File::Static(t) => t.len() as u64,
         // (wave11 GP: the files added in wave 11 say 0, as Linux's `/proc`)
-        File::Filesystems | File::Swaps | File::Partitions | File::Locks | File::BootId | File::Uuid | File::Asound(_) | File::FdInfo { .. } => 0,
+        File::Filesystems | File::Swaps | File::Partitions | File::InputDevices | File::Locks | File::BootId | File::Uuid | File::Asound(_) | File::FdInfo { .. } => 0,
         File::Pid { file: PidFile::Auxv | PidFile::Cgroup | PidFile::Mountinfo | PidFile::Mounts | PidFile::UidMap | PidFile::GidMap | PidFile::Setgroups | PidFile::OomScoreAdj | PidFile::OomScore | PidFile::Io, .. } => 0,
         _ => GEN_SIZE,
     }
@@ -802,7 +802,7 @@ fn list(id: u64, d: Dir) -> Result<Vec<u8>, i64> {
             let mut push = |n: &str, t: u8| names.push((alloc::string::String::from(n), t));
             push("self", text::DT_LNK);
             push("thread-self", text::DT_LNK);
-            for n in ["asound", "net", "sys", "sysvipc"] {
+            for n in ["asound", "bus", "net", "sys", "sysvipc"] { // (w22-s: bus)
                 push(n, text::DT_DIR);
             }
             for n in ["cpuinfo", "devices", "filesystems", "loadavg", "locks", "meminfo", "misc", "mounts", "partitions", "stat", "swaps", "uptime", "version"] { // (w20-k: misc)
@@ -1039,6 +1039,7 @@ fn make(id: u64, file: File, ipc_ns: u64) -> Result<Vec<u8>, i64> {
         File::Filesystems => procx(id, LX_PX_TEXT, 0, LX_PX_T_FILESYSTEMS, &[])?.0,
         File::Swaps => procx(id, LX_PX_TEXT, 0, LX_PX_T_SWAPS, &[])?.0,
         File::Partitions => procx(id, LX_PX_TEXT, 0, LX_PX_T_PARTITIONS, &[])?.0, // wave16 GD
+        File::InputDevices => procx(id, LX_PX_TEXT, 0, LX_PX_T_INPUTDEV, &[])?.0, // w22-s
         File::Locks => procx(id, LX_PX_TEXT, 0, LX_PX_T_LOCKS, &[])?.0,
         File::BootId => procx(id, LX_PX_TEXT, 0, LX_PX_T_BOOTID, &[])?.0,
         File::Uuid => procx(id, LX_PX_TEXT, 0, LX_PX_T_UUID, &[])?.0,
@@ -1092,7 +1093,7 @@ fn pid_word(who: Who) -> u64 {
 /// wave11 GP: a directory: a snapshot of its listing; a magic link (followed) and a write
 /// open of a file the kernel's mechanism takes writes for: the kernel's.
 fn open(cx: &Cx, obj: u64, tail: &[u8], target: Target) -> Option<i64> {
-    let flags = if cx.nr == 2 { cx.args[1] } else { cx.args[2] };
+    let flags = path::open_flags(cx.nr, &cx.args).unwrap_or(0);
     if let Target::Dir(d) = target {
         return open_dir(cx, obj, tail, d, flags);
     }

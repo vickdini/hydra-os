@@ -242,7 +242,7 @@ static const char bus_script[] =
     "echo \"DESC $($B get-property org.freedesktop.systemd1 $U org.freedesktop.systemd1.Unit Description 2>&1)\"\n"
     "echo \"CG $($B get-property org.freedesktop.systemd1 $U org.freedesktop.systemd1.Scope ControlGroup 2>&1)\"\n"
     "echo \"AGAIN $($B call $M StartTransientUnit 'ssa(sv)a(sa(sv))' app-cgdeleg-1.scope fail 1 PIDs au 1 $P 0 2>&1)\"\n"
-    "echo \"UNKNOWN $($B call $M ListUnitsFiltered as 0 2>&1)\"\n"
+    "echo \"UNKNOWN $($B call $M Dump 2>&1)\"\n"
     "echo \"LIST $($B call $M ListUnits 2>&1 | grep -c app-cgdeleg-1.scope)\"\n"
     "D=/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/app-cgdeleg-1.scope\n"
     "[ -d $D ] && echo DIR-THERE\n"

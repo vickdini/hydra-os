@@ -87,12 +87,16 @@ pub fn sys_firmware(name: u64, buf: u64, cap: u64) -> i64 {
 // w21-w begin
 /// The Wi-Fi settings file below the Ubuntu root.
 const WIFI_CONF: &str = "/ubuntu/etc/hydra/wifi.conf";
+/// w22-f: the directories on its way (root's, not writable by others, for `psk=`).
+const WIFI_CONF_DIRS: [&str; 3] = ["/ubuntu", "/ubuntu/etc", "/ubuntu/etc/hydra"];
 
 /// Whether the settings file was there at the last read (it is logged when it appears).
 static WIFI_CONF_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// `SYS_FIRMWARE(WIFI_CONF_NAME, ..)`: `/etc/hydra/wifi.conf` of the Ubuntu root (a plain
 /// file of at most `WIFI_CONF_MAX` bytes) -> its size, `-ENOENT` when there is none.
+/// w22-f: bit 32 of the answer is set when the file belongs to root and neither its group
+/// nor others may read or write it and /ubuntu, /etc, /etc/hydra are root-only writable (the driver takes a `psk=` line only then); bits 33..35: why not (see `WIFI_CONF_NAME`).
 fn wifi_conf(buf: u64, cap: u64) -> i64 {
     use core::sync::atomic::Ordering;
     if !crate::ipc::service::is_online(ENDPOINT_ZFS_SERVER) {
@@ -104,7 +108,38 @@ fn wifi_conf(buf: u64, cap: u64) -> i64 {
         return ENOMEM;
     }
     data.resize(max, 0);
-    let Ok(got) = crate::fs::ZfsClient::read_file_by_path(WIFI_CONF, &mut data) else {
+    // w22-f (review 1 L7): the file's node is looked up once, its owner and mode checked,
+    // then that same node is read; its directory /etc/hydra must be root's and writable by
+    // nobody else (else another user could swap the file)
+    use crate::fs::zfs::types::DnodeType;
+    use crate::fs::ZfsClient;
+    let Ok((ino, kind)) = ZfsClient::lookup(WIFI_CONF) else {
+        WIFI_CONF_SEEN.store(false, Ordering::Relaxed);
+        return ENOENT;
+    };
+    // review 2 L-3: why it is not private, for the driver's message (bits 33..35):
+    // 1 owner, 2 mode, 3 a symbolic link (not read), 4 a directory on the way
+    if kind == DnodeType::Symlink {
+        return 3 << 33;
+    }
+    if kind != DnodeType::PlainFile {
+        return ENOENT;
+    }
+    let dir_ok = WIFI_CONF_DIRS.iter().all(|d| {
+        ZfsClient::lookup(d)
+            .ok()
+            .and_then(|(d, _)| ZfsClient::getattr(d).ok())
+            .is_some_and(|a| a.uid == 0 && a.mode & 0o022 == 0)
+    });
+    let why: i64 = match ZfsClient::getattr(ino) {
+        Ok(a) if a.uid != 0 => 1,
+        Ok(a) if a.mode & 0o077 != 0 => 2,
+        Ok(_) if !dir_ok => 4,
+        Ok(_) => 0,
+        Err(_) => 2,
+    };
+    let private = why == 0;
+    let Ok(got) = ZfsClient::read_file(ino, &mut data, None) else {
         WIFI_CONF_SEEN.store(false, Ordering::Relaxed);
         return ENOENT;
     };
@@ -113,9 +148,14 @@ fn wifi_conf(buf: u64, cap: u64) -> i64 {
         crate::kprintln!("[firmware] /etc/hydra/wifi.conf ({} bytes) for the Wi-Fi driver", got);
     }
     let take = got.min(cap as usize);
-    if let Err(e) = crate::lx::copy::write_user(buf, &data[..take]) {
+    let r = crate::lx::copy::write_user(buf, &data[..take]);
+    // w22-f: the file may hold a passphrase: no copy stays in the kernel heap
+    for b in data.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    if let Err(e) = r {
         return e;
     }
-    got as i64
+    got as i64 | (private as i64) << 32 | why << 33
 }
 // w21-w end

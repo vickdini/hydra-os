@@ -1,0 +1,16 @@
+[package]
+name = "hydra_hosttests_w22_f"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 22-F's host unit tests: WPA2-PSK in the RTL8821CU Wi-Fi driver (step W3): SHA-1/HMAC/PBKDF2/PRF/AES/key wrap/CCMP/Michael vectors, the supplicant (4-way and group key handshakes), the key table (CAM), CCMP on both paths, and a scripted WPA2 access point at the chip seam"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+ruzstd = { version = "0.7.3", default-features = false }

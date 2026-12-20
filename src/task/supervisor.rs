@@ -331,7 +331,7 @@ fn wifi_args() -> Option<Vec<String>> {
     (seen || asked).then(|| {
         let mut v = if late { alloc::vec![String::from("late-pause")] } else { Vec::new() };
         // w21-w: the station's test knobs for real hardware
-        for (word, arg) in [(&b"rtwnoampdu"[..], "no-ampdu"), (&b"rtwfixrate"[..], "fix-rate"), (&b"rtwlowpower"[..], "low-power")] {
+        for (word, arg) in [(&b"rtwnoampdu"[..], "no-ampdu"), (&b"rtwfixrate"[..], "fix-rate"), (&b"rtwlowpower"[..], "low-power"), (&b"rtwswcrypto"[..], "sw-crypto") /* w22-f */] {
             if crate::arch::bootopts::say(&[word]) {
                 v.push(String::from(arg));
             }

@@ -31,19 +31,20 @@ fn seq_add(a: u16, n: u16) -> u16 {
 }
 
 /// One agreement's buffer. Each slot holds an MPDU's Ethernet frames (several for an
-/// A-MSDU) and when it arrived.
-pub struct Window {
+/// A-MSDU) and when it arrived. (w22-f: generic over the frame type: the link keeps each
+/// frame's packet number with it, checked after reordering as IEEE 802.11 orders it.)
+pub struct Window<T = Vec<u8>> {
     pub head: u16,
     pub size: u16,
-    slots: Vec<Option<(Vec<Vec<u8>>, u64)>>,
+    slots: Vec<Option<(Vec<T>, u64)>>,
     pub stored: usize,
     /// Frames dropped as old or duplicate.
     pub dropped: u64,
 }
 
-impl Window {
+impl<T> Window<T> {
     /// A new agreement starting at `ssn` with `size` (1..=64) slots.
-    pub fn new(ssn: u16, size: u16) -> Window {
+    pub fn new(ssn: u16, size: u16) -> Window<T> {
         let size = size.clamp(1, SLOTS as u16);
         let mut slots = Vec::with_capacity(SLOTS);
         slots.resize_with(SLOTS, || None);
@@ -55,7 +56,7 @@ impl Window {
     }
 
     /// Hands on the slot at the head (if filled) and moves the head one on.
-    fn release_head(&mut self, out: &mut Vec<Vec<u8>>) {
+    fn release_head(&mut self, out: &mut Vec<T>) {
         let i = self.idx(self.head);
         if let Some((f, _)) = self.slots[i].take() {
             self.stored -= 1;
@@ -65,7 +66,7 @@ impl Window {
     }
 
     /// Releases the frames in order from the head while there is no hole.
-    fn release_ready(&mut self, out: &mut Vec<Vec<u8>>) {
+    fn release_ready(&mut self, out: &mut Vec<T>) {
         while self.slots[self.idx(self.head)].is_some() {
             self.release_head(out);
         }
@@ -73,7 +74,7 @@ impl Window {
 
     /// An MPDU with sequence number `seq` and its frames, at time `now`; the frames that
     /// may go on now, in order.
-    pub fn add(&mut self, seq: u16, frames: Vec<Vec<u8>>, now: u64) -> Vec<Vec<u8>> {
+    pub fn add(&mut self, seq: u16, frames: Vec<T>, now: u64) -> Vec<T> {
         let seq = seq & (SEQ_MOD - 1);
         let mut out = Vec::new();
         if seq_less(seq, self.head) {
@@ -100,7 +101,7 @@ impl Window {
     }
 
     /// Frames that waited behind a hole for [`TIMEOUT_MS`]: the hole is skipped.
-    pub fn timeout(&mut self, now: u64) -> Vec<Vec<u8>> {
+    pub fn timeout(&mut self, now: u64) -> Vec<T> {
         let mut out = Vec::new();
         while self.stored > 0 {
             // the oldest frame waiting
@@ -118,7 +119,7 @@ impl Window {
     }
 
     /// Everything still stored, in order (the agreement ends).
-    pub fn flush(&mut self) -> Vec<Vec<u8>> {
+    pub fn flush(&mut self) -> Vec<T> {
         let mut out = Vec::new();
         for _ in 0..self.size {
             self.release_head(&mut out);
@@ -133,14 +134,19 @@ impl Window {
 }
 
 /// The agreements per TID.
-#[derive(Default)]
-pub struct Reorder {
-    pub tids: [Option<Window>; 8],
+pub struct Reorder<T = Vec<u8>> {
+    pub tids: [Option<Window<T>>; 8],
 }
 
-impl Reorder {
+impl<T> Default for Reorder<T> {
+    fn default() -> Reorder<T> {
+        Reorder { tids: Default::default() }
+    }
+}
+
+impl<T> Reorder<T> {
     /// (TIDs above 7 are not data TIDs: ignored, review 1 L5)
-    pub fn start(&mut self, tid: u8, ssn: u16, size: u16) -> Vec<Vec<u8>> {
+    pub fn start(&mut self, tid: u8, ssn: u16, size: u16) -> Vec<T> {
         if tid > 7 {
             return Vec::new();
         }
@@ -149,7 +155,7 @@ impl Reorder {
         old
     }
 
-    pub fn stop(&mut self, tid: u8) -> Vec<Vec<u8>> {
+    pub fn stop(&mut self, tid: u8) -> Vec<T> {
         if tid > 7 {
             return Vec::new();
         }
@@ -161,11 +167,11 @@ impl Reorder {
     }
 
     /// `None`: no agreement for `tid` (the frame goes on as it is).
-    pub fn window(&mut self, tid: u8) -> Option<&mut Window> {
+    pub fn window(&mut self, tid: u8) -> Option<&mut Window<T>> {
         self.tids.get_mut(tid as usize)?.as_mut()
     }
 
-    pub fn timeouts(&mut self, now: u64) -> Vec<Vec<u8>> {
+    pub fn timeouts(&mut self, now: u64) -> Vec<T> {
         let mut out = Vec::new();
         for w in self.tids.iter_mut().flatten() {
             out.extend(w.timeout(now));

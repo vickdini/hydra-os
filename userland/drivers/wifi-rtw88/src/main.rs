@@ -1,7 +1,7 @@
 // w20-w begin (the whole crate)
 //! # Hydra Wi-Fi driver for the RTL8821CU (wifi-rtw88)
 //!
-//! Steps W1 and W2 of `docs/wifi-plan.md`: TP-Link's Archer T2UB Nano (0bda:c820) and the
+//! Steps W1 to W3 of `docs/wifi-plan.md`: TP-Link's Archer T2UB Nano (0bda:c820) and the
 //! other RTL8821CU USB adapters. W1: the chip is brought up as Linux rtw88 does it (power
 //! on, efuse, firmware, MAC/BB/RF tables, coexistence in its Wi-Fi-only form), then
 //! listens on each channel of the world regulatory domain in turn and collects the
@@ -12,6 +12,9 @@
 //! queues (`REG_TXPAUSE`) open only to join or while joined, on a channel the world domain
 //! allows transmitting on (`scan::tx_allowed`), with the world domain's TX power limits
 //! (`txpower.rs`); scans, channel changes and leaving close them.
+//! W3 (w22-f): WPA2-PSK (`eapol.rs`: the 4-way and group key handshakes, `crypto.rs`:
+//! PBKDF2/PRF/AES key wrap/CCMP, `sec.rs`: the chip's key table, CCMP in hardware); the
+//! driver keeps only the PMK, never logs it and wipes it on `wifi disconnect`.
 //!
 //! It runs in Ring 3 in an address space of its own, with no device memory and no DMA: the
 //! adapter is reached only through usb-driver's device protocol (`MSG_USBDEV_*`): register
@@ -64,6 +67,11 @@ mod plan;
 mod reorder;
 mod sta;
 mod txpower;
+// w22-f: WPA2-PSK (step W3)
+mod crypto;
+mod eapol;
+mod rand;
+mod sec;
 
 use alloc::format;
 use alloc::string::String;
@@ -130,6 +138,11 @@ static NO_AMPDU: AtomicBool = AtomicBool::new(false);
 static FIX_RATE: AtomicBool = AtomicBool::new(false);
 static LOW_POWER: AtomicBool = AtomicBool::new(false);
 // w21-w end
+/// w22-f: knob `sw-crypto` (boot word `rtwswcrypto`): CCMP in software, no keys in the chip.
+static SW_CRYPTO: AtomicBool = AtomicBool::new(false);
+/// w22-f: `EKEYREJECTED`: a passphrase that cannot be one (8..63 characters, or 64 hex
+/// digits).
+const EKEYREJECTED: i64 = -129;
 
 mod spin_text {
     //! A short text the bring-up leaves for requests it answers on the way.
@@ -387,6 +400,8 @@ struct St {
     /// The link as net-server last saw it: (connected, generation).
     told: (bool, u32),
     // w21-w end
+    /// w22-f: the wifi.conf psk= warning was printed.
+    conf_psk_warned: bool,
 }
 
 impl St {
@@ -505,6 +520,7 @@ impl St {
         let mut link = link::Link::new(c.p.efuse.mac, join::bulk_mps(speed));
         link.fix_rate = FIX_RATE.load(Ordering::Relaxed);
         link.set_caps(sta::Caps { ampdu: !NO_AMPDU.load(Ordering::Relaxed), ..sta::Caps::default() });
+        link.sw_crypto = SW_CRYPTO.load(Ordering::Relaxed); // w22-f
         Ok(Adapter { handle: h, vid, pid, f, speed, chip: c, fw_origin: origin, fw_version: (hdr.version, hdr.subversion, hdr.subindex), link })
     }
 
@@ -615,7 +631,7 @@ impl St {
                     }
                 }
                 if !scanning {
-                    link.on_frame(chip, f, s.signal, now);
+                    link.on_frame_rx(chip, f, s.signal, s.decrypted, now); // w22-f: decrypted
                 }
             });
         }
@@ -686,6 +702,7 @@ impl St {
             WIFI_STATE_CONNECTING if self.plan.connecting() => "connecting (planned)",
             WIFI_STATE_CONNECTING => "connecting",
             WIFI_STATE_CONNECTED => "connected",
+            WIFI_STATE_NEED_KEY => "not connected: the network needs a passphrase (wifi connect asks for it)", // w22-f
             _ => "failed",
         };
         let _ = writeln!(s, "state: {}", state);
@@ -710,6 +727,9 @@ impl St {
             if a.chip.power_cap < txpower::MAX_INDEX {
                 knobs.push("low-power");
             }
+            if a.link.sw_crypto {
+                knobs.push("sw-crypto");
+            }
             if !knobs.is_empty() {
                 let _ = writeln!(s, "knobs: {}", knobs.join(", "));
             }
@@ -718,6 +738,17 @@ impl St {
             let mut n = String::new();
             scan::ssid_text(&mut n, t);
             let _ = writeln!(s, "network wanted: {}{}", n, if self.plan.connecting() && self.scan.is_some() { " (scanning first)" } else { "" });
+        }
+        // w22-f: whether a passphrase is known (never the passphrase or the key)
+        if let Some(a) = &self.ad {
+            if let Some(p) = &a.link.psk {
+                let mut n = String::new();
+                scan::ssid_text(&mut n, &p.ssid);
+                let _ = writeln!(s, "passphrase: known for {} (kept as its PMK until wifi disconnect)", n);
+            }
+            if !rand::hardware() {
+                let _ = writeln!(s, "random numbers: no RDRAND on this CPU (the handshake's nonces come from the time stamp counter)");
+            }
         }
         let n = &self.n;
         let _ = writeln!(s, "received: {} transfers, {} packets ({} beacons/probe responses, {} firmware messages, {} bad FCS), {} IN errors", n.transfers, n.packets, n.beacons, n.c2h, n.crc, n.in_errors);
@@ -760,10 +791,31 @@ impl St {
             // w21-w begin
             MSG_WIFI_CONNECT => {
                 let len = m.args[0] as usize;
-                if len == 0 || len > 32 {
+                // w22-f: a passphrase may follow the SSID in the window (args[1] its length)
+                let plen = m.args[1] as usize;
+                if len == 0 || len > 32 || plen > 64 {
+                    own_win()[..(32 + 64).min(WINDOW_SIZE)].fill(0);
                     return reply([EINVAL as u64, 0, 0, 0]);
                 }
                 let ssid = own_win()[..len].to_vec();
+                if plen > 0 {
+                    let w = own_win();
+                    let r = secret_pmk(&w[len..len + plen], &ssid);
+                    crypto::wipe(&mut w[len..len + plen]);
+                    match r {
+                        Some(mut pmk) => {
+                            if let Some(a) = self.ad.as_mut() {
+                                a.link.set_psk(&ssid, &pmk);
+                            }
+                            crypto::wipe(&mut pmk);
+                        }
+                        None => return reply([EKEYREJECTED as u64, 0, 0, 0]),
+                    }
+                }
+                // w22-f (review 2 M-B): a manual connect starts the failure counts again
+                if let Some(a) = self.ad.as_mut() {
+                    a.link.reset_failures();
+                }
                 match self.connect(ssid) {
                     Ok(ms) => reply([0, ms, 0, 0]),
                     Err(e) => reply([e as u64, 0, 0, 0]),
@@ -773,6 +825,8 @@ impl St {
                 self.plan.disconnect();
                 if let Some(a) = self.ad.as_mut() {
                     a.link.disconnect(&mut a.chip, "wifi disconnect");
+                    a.link.clear_psk(); // w22-f: the PMK is forgotten
+                    a.link.need_key = false;
                 }
                 self.flush_log();
                 reply([0, 0, 0, 0])
@@ -786,8 +840,10 @@ impl St {
     /// The state `MSG_WIFI_STATUS` reports.
     fn state(&self) -> u64 {
         match &self.ad {
-            Some(a) if a.link.connected() => WIFI_STATE_CONNECTED,
-            Some(a) if a.link.joining() || self.plan.connecting() => WIFI_STATE_CONNECTING,
+            // w22-f: connected once the port is open (WPA2: after the 4-way handshake)
+            Some(a) if a.link.authorized() => WIFI_STATE_CONNECTED,
+            Some(a) if a.link.connected() || a.link.joining() || self.plan.connecting() => WIFI_STATE_CONNECTING,
+            Some(a) if a.link.need_key => WIFI_STATE_NEED_KEY,
             _ => self.state,
         }
     }
@@ -878,8 +934,14 @@ impl St {
         if self.scan.is_none() {
             a.link.tick(&mut a.chip, now * 10);
         }
-        let seen = (a.link.connected(), a.link.generation);
+        let seen = (a.link.authorized(), a.link.generation); // w22-f: the open port
+        // w22-f (review 1 M3, review 2 M-B): a handshake failed but the PMK was kept: again
+        // soon, then backing off
+        if let Some(ms) = a.link.rejoin_ms.take() {
+            self.plan.rejoin_in(now, ms / 10);
+        }
         let idle = !a.link.connected() && !a.link.joining();
+        let need_key = a.link.need_key; // w22-f
         if !a.link.last_error.is_empty() {
             self.last_error = a.link.last_error.clone();
         }
@@ -890,19 +952,54 @@ impl St {
         }
         let scanning = self.scan.is_some();
         // wifi.conf names a network to be on
-        if self.plan.conf_due(now, idle, scanning) {
+        if self.plan.conf_due(now, idle, scanning, need_key) {
             let mut buf = alloc::vec![0u8; WIFI_CONF_MAX];
-            if let Ok(n) = sys::firmware(WIFI_CONF_NAME, &mut buf) {
-                if let Some(ssid) = link::parse_conf(&buf[..n.min(WIFI_CONF_MAX)]) {
+            if let Ok(r) = sys::firmware(WIFI_CONF_NAME, &mut buf) {
+                // w22-f: bit 32: the file is root's and nobody else may read it
+                let (n, private) = (r & 0xffff_ffff, r >> 32 & 1 != 0);
+                // review 2 L-3: why the file is not private (bits 33..35)
+                let why = match r >> 33 & 7 {
+                    1 => "the file must belong to root",
+                    2 => "the file must be readable by root only (chmod 600)",
+                    3 => "the file is a symbolic link (make it a plain file)",
+                    4 => "/, /etc and /etc/hydra must belong to root and be writable by root only",
+                    _ => "the file must belong to root and be readable by nobody else (chmod 600)",
+                };
+                let text = &buf[..n.min(WIFI_CONF_MAX)];
+                if r >> 33 & 7 == 3 && !self.conf_psk_warned {
+                    println!("[wifi] /etc/hydra/wifi.conf is not read: {}", why);
+                    self.conf_psk_warned = true;
+                }
+                if let Some(ssid) = link::parse_conf(text) {
+                    let mut t = String::new();
+                    scan::ssid_text(&mut t, &ssid);
                     if !self.conf_seen {
-                        let mut t = String::new();
-                        scan::ssid_text(&mut t, &ssid);
                         println!("[wifi] /etc/hydra/wifi.conf: joining {}", t);
                         self.conf_seen = true;
+                    }
+                    match link::parse_conf_psk(text) {
+                        Some(_) if !private => {
+                            if !self.conf_psk_warned {
+                                println!("[wifi] /etc/hydra/wifi.conf: psk= ignored: {}", why);
+                                self.conf_psk_warned = true;
+                            }
+                        }
+                        Some(Ok(mut secret)) => {
+                            if let Some(mut pmk) = secret_pmk(&secret, &ssid) {
+                                if let Some(a) = self.ad.as_mut() {
+                                    a.link.set_psk_from_conf(&ssid, &pmk, now * 10);
+                                }
+                                crypto::wipe(&mut pmk);
+                            }
+                            crypto::wipe(&mut secret);
+                        }
+                        Some(Err(why)) => println!("[wifi] /etc/hydra/wifi.conf: psk= ignored: {}", why),
+                        None => {}
                     }
                     self.plan.conf_found(ssid);
                 }
             }
+            crypto::wipe(&mut buf);
         }
         // a join asked for (after its scan), or the wanted network again (a failure, the
         // link lost)
@@ -925,7 +1022,8 @@ impl St {
                 net_reply([0, u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]) as u64, u16::from_le_bytes([mac[4], mac[5]]) as u64, 0])
             }
             MSG_NET_GET_STATUS => {
-                let (link, drops) = self.ad.as_ref().map_or((false, 0), |a| (a.link.connected(), a.link.n.rx_dropped | a.link.n.tx_dropped << 32));
+                // (w22-f: the link is up for net-server once the port is open)
+                let (link, drops) = self.ad.as_ref().map_or((false, 0), |a| (a.link.authorized(), a.link.n.rx_dropped | a.link.n.tx_dropped << 32));
                 net_reply([0, link as u64, self.status_word(), drops])
             }
             MSG_NET_RECEIVE => {
@@ -983,6 +1081,12 @@ impl St {
     // w21-w end
 }
 
+/// w22-f: the PMK for `secret` (a passphrase of 8..63 printable ASCII characters, or 64 hex
+/// digits: the PMK itself) and `ssid`; `None` if it is neither.
+fn secret_pmk(secret: &[u8], ssid: &[u8]) -> Option<[u8; 32]> {
+    link::secret_pmk(secret, ssid)
+}
+
 /// A locally administered address for an adapter whose efuse has none.
 fn random_mac() -> [u8; 6] {
     let t = unsafe { core::arch::x86_64::_rdtsc() } ^ sys::uptime_ticks().rotate_left(32) ^ (sys::clock().1 as u64) << 16;
@@ -1000,6 +1104,7 @@ fn main(args: &[&str]) {
         ("no-ampdu", &NO_AMPDU, "Block Ack requests declined (no A-MPDU reception)"),
         ("fix-rate", &FIX_RATE, "data frames at the band's lowest rate, no rate adaptation"),
         ("low-power", &LOW_POWER, "TX power index capped at 0x18"),
+        ("sw-crypto", &SW_CRYPTO, "CCMP in software (no keys in the chip's key table)"),
     ] {
         if args.contains(&word) {
             flag.store(true, Ordering::Relaxed);
@@ -1045,11 +1150,12 @@ fn main(args: &[&str]) {
         changes: 0,
         tell: true,
         told: (false, 0),
+        conf_psk_warned: false,
     };
     // Claims of an earlier instance of this driver go first
     let _ = call(MSG_USBDEV_RELEASE, [0, 0, 0, 0]);
     st.events();
-    println!("[wifi] serving endpoints {:#x} and {:#x}: RTL8821CU driver (step W2: open networks, world regulatory domain)", ENDPOINT_WIFI, ENDPOINT_WIFI_NET);
+    println!("[wifi] serving endpoints {:#x} and {:#x}: RTL8821CU driver (step W3: open and WPA2-PSK networks, world regulatory domain)", ENDPOINT_WIFI, ENDPOINT_WIFI_NET);
     loop {
         let busy = st.ad.as_ref().is_some_and(|a| a.link.connected() || a.link.joining());
         let timeout = if st.scan.is_some() || busy { 1 } else if st.ad.is_some() { 5 } else { 50 };

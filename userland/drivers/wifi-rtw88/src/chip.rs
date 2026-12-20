@@ -68,11 +68,16 @@ pub struct Chip<B: Bus> {
     /// The TX AGC registers written for the current channel.
     pub agc: Vec<(u32, u32)>,
     // w21-w end
+    // w22-f begin
+    /// The key table entries this driver wrote (bit n: entry n), and the pairwise key's.
+    pub cam_used: u32,
+    pub pairwise_cam: Option<u8>,
+    // w22-f end
 }
 
 impl<B: Bus> Chip<B> {
     pub fn new(bus: B, bulkout: usize, speed: UsbSpeed) -> Chip<B> {
-        Chip { hw: Hw::new(bus), bulkout, speed, p: Probed::default(), fifo: Fifo::default(), chp: ChParam([0; 3]), channel: 0, running: false, late_pause: false, h2c_seq: 0, box_num: 0, tx_on: false, power_cap: crate::txpower::MAX_INDEX, agc: Vec::new() }
+        Chip { hw: Hw::new(bus), bulkout, speed, p: Probed::default(), fifo: Fifo::default(), chp: ChParam([0; 3]), channel: 0, running: false, late_pause: false, h2c_seq: 0, box_num: 0, tx_on: false, power_cap: crate::txpower::MAX_INDEX, agc: Vec::new(), cam_used: 0, pairwise_cam: None }
     }
 
     /// The bulk OUT pipe of the high queue (beacon, H2C).

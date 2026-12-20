@@ -45,6 +45,14 @@ Known bugs that are not fixed yet are tests marked `#[ignore = "BUG: ..."]`; lis
 Code that cannot run on the host (the first instructions of a trap, firmware calls, the jump
 to the high half) is listed per crate in `tests/host-tNN/UNTESTABLE.md`, with the reason.
 
+### Userland C tests (WSL)
+
+`bash tests/hydra-systemd-user/run.sh`, as root in WSL (w22-s): unit tests of the systemd
+unit-file library (`userland/hydra-logind/sdunit.h`), then, when the Ubuntu 26.04 chroot
+`/opt/u2604` is there, the user manager stand-in driven by Ubuntu's real `systemctl` on a
+private session bus (`tests/hydra-systemd-user/integration.sh`). `host_tests_all.py` does
+not run it.
+
 ## Coverage
 
 `python tools/host_coverage.py` builds every crate with LLVM coverage (`-C

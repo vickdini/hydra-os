@@ -365,3 +365,106 @@ the attribute request for handles opened as directories. `src/lx/pcache_core.rs`
 writes of unchanged entries; `linux pcache stats` shows fill calls and their time.
 `statbench` has `miss N` and `paths P...` modes. Workload profile and next steps:
 `docs/path-cache-design.md` section 7.
+
+## w22-f (22-F, Wi-Fi step W3: WPA2-PSK)
+
+Shared files changed (small, marked `w22-f`):
+
+- `src/ipc/protocol.rs`: `WIFI_STATE_NEED_KEY` 6; `MSG_WIFI_CONNECT` `args[1]` = the
+  passphrase's length (it follows the SSID in the driver's window), answer `-EKEYREJECTED`
+  for a bad one; `WIFI_CONF_NAME` doc (`psk=`, result bit 32 = the file is private).
+- `src/ipc/firmware.rs`: `@wifi.conf` reports bit 32 when the file belongs to root with no
+  group/other permission bits and `/etc/hydra` is root's and not group/other writable (the
+  driver uses `psk=` only then; review 2: also `/ubuntu` and `/ubuntu/etc`, bits 33..35
+  give the reason, a symbolic link is not read); the node that was checked is the one read
+  (review 1 L7);
+  the kernel's copy is wiped.
+- `src/admin/net.rs`, `src/admin/mod.rs`, `src/admin/proto.rs`: `WIFI_OP_CONNECT` input =
+  SSID then passphrase (`args[2]` the SSID's length), passphrase length 8..=64 checked, both
+  copied to the driver's window; the admin input buffer is wiped after `NET_WIFI`, the
+  window's passphrase bytes after the call whatever its outcome (review 1 L6).
+- `src/task/supervisor.rs` `wifi_args`: boot word `rtwswcrypto` → driver argument
+  `sw-crypto` (software CCMP).
+- `userland/drivers/hydra-shell/src/net.rs`: `wifi connect "SSID"` asks the passphrase
+  without echo on `NEED_KEY` (3 tries), wipes it; `editor.rs` `read_input` keeps its line in
+  one never-reallocated buffer and zeroes erased characters (review 1 L6).
+- `tests/host-w21-w`: builds the new driver modules; the open-network pick test expects the
+  WEP refusal text instead of "W3"; `Reorder::<Vec<u8>>` (the reorder buffer is generic now);
+  `Plan::conf_due` has a `need_key` argument.
+
+Own files: `userland/drivers/wifi-rtw88` (`crypto.rs`, `eapol.rs`, `rand.rs`, `sec.rs`;
+`link.rs`, `sta.rs`, `chip.rs`, `reorder.rs`, `main.rs`, `data.rs` (A-MSDU checks),
+`plan.rs` (`from_conf`, `rejoin_in`) changes; `THIRD-PARTY.md`),
+`tests/host-w22-f`, `docs/wifi-plan.md` section 12.
+
+Deploy: nothing new in the pool (W1's `linux-firmware-realtek`). `/etc/hydra/wifi.conf` with
+`psk=` must be `root:root 0600`.
+
+## w22-e (22-E, password field's eye button)
+
+No shared files changed. New: `tools/inputdiag/` (NUC recorder `eye-diag.sh` / `nuc-eye-diag.sh`,
+`evrec.py`, `eye-summary.py`; VM test `eye-vm-test.sh` + `eye_check.py`) and
+`docs/input-diagnostics.md`. Nothing for the pool deploy; the NUC needs only python3,
+kdialog and hydra-shot (all present).
+
+## w22-s (wave 22, group 22-S: systemd user units, small device files, no KDE donation message)
+
+- `userland/hydra-logind/hydra-systemd-user.c` rewritten on top of the new unit-file
+  library `userland/hydra-logind/sdunit.h`: the user's systemd units run at login
+  (`default.target`, `graphical-session.target` from the desktop's autostart) and stop
+  when the last session ends; `systemctl --user` over `$XDG_RUNTIME_DIR/systemd/private`
+  and the session bus. KDE's scopes work as before (manager `Version` still "249"). See
+  `docs/systemd-user-units.md`. Test-only environment variable
+  `HYDRA_SYSTEMD_USER_USERS_DIR` (another users directory).
+- `userland/hydra-logind/hydra-power`: `systemctl --user enable|disable|reenable|mask
+  --now` as two steps (systemctl ignores `--now` without systemd), and `systemctl --user
+  status UNIT` adds the unit's recent output.
+- `userland/hydra-logind/hydra-journalctl` → `/usr/local/bin/journalctl` (devices.rs):
+  `journalctl --user -u UNIT` reads the unit's log; everything else execs the real one.
+- `userland/hydra-logind/hydra-logind.c`: at a user's last session end `cg_kill_tree` no
+  longer signals groups named `*.service` (was: only `dbus.service` skipped). The user's
+  units (`app.slice/NAME.service`) are stopped by their manager (ExecStop=, stop signal);
+  15 s later `sweep_units` SIGKILLs what is left of them (and of the groups below them)
+  unless the user logged in again; the sweep table grows (no user's sweep is dropped).
+  Before, hydra-logind's SIGTERM raced the manager and units never saw their ExecStop=.
+- `src/compat/linux/devices.rs`: writes `/etc/xdg/autostart/hydra-graphical-session.desktop`,
+  `/etc/xdg/plasma-workspace/shutdown/hydra-graphical-session-end.sh`,
+  `/usr/local/bin/journalctl`; `input_devices_text` / `input_device_record` for
+  `/proc/bus/input/devices`.
+- `src/ipc/protocol.rs`: `LX_PX_T_INPUTDEV = 11` (`LX_PX_TEXT`), served in
+  `src/lx/procx.rs`; lx-proc (`procfs/path.rs`, `procfs/mod.rs`): `File::InputDevices`
+  (identity code 62, the last free one before the directories), `bus` and `bus/input`
+  directories (through `MORE_SYS`), `bus` in `/proc`'s listing.
+- lx-proc: `creat` (85) under `/proc` is an open with `O_CREAT|O_WRONLY|O_TRUNC`
+  (`path::open_flags`), no longer the making of a name (it answered EEXIST). Root cause of
+  Chromium/Electron's "Failed to adjust OOM score of renderer: File exists (17)":
+  `base::WriteFile` writes `/proc/<pid>/oom_score_adj` with `creat`.
+- `src/compat/linux/hwinfo.rs`: PCI `config` files are 0444 (were 0400 since the wave15 GD
+  review): a user's pcilib (Chromium's GPU information) could not open them. They hold
+  the first 64 bytes copied at boot (review 1: what Linux gives non-root readers; one file
+  cannot answer by reader, so root sees 64 too, without the capability list).
+  `tests/host-w15-d` expects 0444 and 64 bytes.
+- `src/compat/linux/process.rs`: `PR_SET_PTRACER` (Yama) answers 0; `PR_GET_SECUREBITS`
+  (27, setpriv) answers SECBIT_KEEP_CAPS from the keep-caps flag; `PR_SET_VMA` /
+  `PR_SET_VMA_ANON_NAME` (Electron, glibc) answers 0 without keeping the name; an unknown
+  `prctl` option is named once in the kernel log ("lx: prctl option N ... first asked by
+  EXE").
+- inotify `IN_OPEN` (22-C owns the notify core; small change):
+  `userland/drivers/vfs-server/src/notify/logic.rs` `IN_OPEN`, `in_wants_open`,
+  `in_from_file`; `notify/mod.rs` `publish` sets `LX_NOTIFY_FAN` while an inotify watch
+  wants `IN_OPEN`, and `dispatch` turns the kernel's `FAN_OPEN` file events into `IN_OPEN`
+  for watches on the file and on its directory. Cost: while such a watch exists, opens take
+  the kernel's path (as with a fanotify group); KDE, GLib, Qt, libuv and @parcel/watcher do
+  not ask for `IN_OPEN` (`inotifywait` without `-e` does).
+- `tools/kde-donate/install-no-donate.sh`: `[Module-donationmessage] autoload=false` block
+  in `/etc/xdg/kded5rc` (marked, idempotent, `--remove`), for the deploy.
+- `.gitattributes`: `userland/hydra-logind/hydra-journalctl` LF. `Makefile`:
+  hydra-systemd-user depends on `sdunit.h`, built with `-Wno-format-truncation`.
+- Tests: `tests/hydra-systemd-user/run.sh` (WSL root: `sdunit_test.c`, and
+  `integration.sh` with systemctl 259 in `/opt/u2604`), `tests/hydra-systemd-user/vm-test.sh`
+  (KDE on an overlay), `tests/host-w9-n` (`in_open_from_file_events`), `tests/host-w13-kw`
+  (`proc_bus_input_devices`, `creat_is_an_open`), `tests/host-w7-40` (identity round trip),
+  `tests/host-w15-d` (config mode).
+- `tests/linux/cgdeleg.c` (shared suite test): its "unknown method" probe calls `Dump`
+  (`ListUnitsFiltered` is now answered); `esp/bin/cgdeleg.elf` rebuilt (`gcc -O1 -w -pthread`
+  in the Ubuntu root): copy it at merge.

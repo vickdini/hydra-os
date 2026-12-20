@@ -1,0 +1,10 @@
+[Unit]
+Description=W22S test unit started at login
+After=graphical-session.target
+
+[Service]
+Environment=GREETING=hello
+ExecStart=/bin/bash -c 'echo "$GREETING from $(id -un) in $(pwd)"; exec -a w22s-simple-marker sleep 100000'
+
+[Install]
+WantedBy=default.target
