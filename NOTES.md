@@ -186,3 +186,27 @@ area that 20-K changed (small, marked `w20-k`):
   `cmds.append("linux chroot /ubuntu /usr/bin/bash -c 'cd /tmp;cat dm.elf>dm;chmod 755 dm;echo hydra|sudo -S ./dm>dm.out 2>&1;echo \"== dm rc=$?\";grep -a FAIL dm.out;tail -1 dm.out'")`
   (It writes 1-3 MiB into the disk, raw; blockdev blanks the disk's start before it partitions
   it, so either order works.)
+
+## w21-p (21-P, application probe: docs/apps-probe.md)
+
+Three small kernel fixes found by the probe (all marked `w21-p`):
+
+- `src/compat/linux/vfs.rs` (`fcntl` `F_GETFL` on a device descriptor): returns the open's
+  access mode where the device keeps it (`CharDevice::lock_access`), not O_RDWR for every
+  device. Electron's main process (VS Code, Antigravity) checks that `/proc/<pid>/status`
+  descriptors are read-only and stopped with SIGTRAP (a Chromium CHECK) on O_RDWR.
+- `src/compat/linux/vfs.rs` (`fstatfs` on a device descriptor): a `/proc` or `/sys` snapshot
+  descriptor reports its file system's magic (`fs_magic` of its path), as `statfs` by path
+  does. systemctl printed "/proc/ is not mounted" (systemd's `proc_mounted()` checks an
+  `O_PATH` descriptor of `/proc/`).
+- `src/lx/procsnap.rs`: `access_of(acc)` and `ProcSnap::lock_access` (the open's mode).
+- `src/task/exec.rs` + `src/compat/linux/mm.rs` (`inode_source`): `ElfSource::far_interp`,
+  the `PT_INTERP` path when it lies past the 64 KiB head (Antigravity's 370 MB `agy` keeps
+  it near the end of the file). The kernel loaded such a program as a static one, without
+  ld.so, and it jumped to address 0 (`fsbase` 0). linux-server already read such a path
+  (`execplan::Interp::At`); only the kernel's loader did not. `ElfSource` gained a field: a
+  new constructor must fill it (`exec::far_interp` + `exec::interp_from`).
+- Tests: `tests/host/tests/exec.rs` (`interpreter_path_past_the_leading_bytes_is_read`),
+  `tests/host-t26/tests/vfs_fds.rs` (`fcntl_getfl_of_devices_shows_the_access_mode`,
+  `fstatfs_of_proc_devices_says_proc`), `tests/host-w10-7b2/src/tests.rs`
+  (`access_of_the_open_mode`).

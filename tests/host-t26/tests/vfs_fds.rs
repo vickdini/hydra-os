@@ -140,6 +140,44 @@ fn device_locks_follow_access_and_go_at_exit() {
 }
 // wave16 GD end
 
+// w21-p: F_GETFL of a device gives the open's access mode where the device keeps it (a /proc
+// file opened O_RDONLY: VS Code's main process stopped on O_RDWR), O_RDWR where it does not
+#[test]
+fn fcntl_getfl_of_devices_shows_the_access_mode() {
+    let _e = setup();
+    for (access, want) in [((true, false), 0), ((false, true), 1), ((true, true), 2)] {
+        let mut d = lx::chardev::TestDev::new("/proc/self/status", 0);
+        d.access = access;
+        let d: Arc<dyn lx::chardev::CharDevice> = Arc::new(d);
+        let fd = install(FileDescriptor::Device(d)) as u64;
+        assert_eq!(sys(72, &[fd, 3, 0]), want, "{access:?}");
+        let dup = sys(32, &[fd]) as u64;
+        assert_eq!(sys(72, &[dup, 3, 0]), want, "dup of {access:?}");
+        assert_eq!(sys(72, &[fd, 4, 0o4000]), 0); // F_SETFL O_NONBLOCK
+        assert_eq!(sys(72, &[dup, 3, 0]), want | 0o4000);
+    }
+}
+
+// w21-p: fstatfs of a /proc descriptor (lx-proc's snapshot, a device) says proc, as statfs by
+// path does (systemd's proc_mounted() checks /proc/ by descriptor: "/proc/ is not mounted")
+#[test]
+fn fstatfs_of_proc_devices_says_proc() {
+    let _e = setup();
+    let b = buf(120);
+    let magic_of = |name: &str| {
+        let d: Arc<dyn lx::chardev::CharDevice> = Arc::new(lx::chardev::TestDev::new(name, 0));
+        let fd = install(FileDescriptor::Device(d)) as u64;
+        assert_eq!(sys(138, &[fd, b]), 0);
+        i64::from_le_bytes(read(b, 8).try_into().unwrap())
+    };
+    assert_eq!(magic_of("/proc"), 0x9fa0);
+    assert_eq!(magic_of("/proc/self/status"), 0x9fa0);
+    assert_eq!(magic_of("/sys/class/net"), 0x6265_6572);
+    // devices elsewhere and nameless objects keep the pool's figures
+    assert_eq!(magic_of("/dev/null"), 0x2fc1_2fc1);
+    assert_eq!(magic_of("socket:[12]"), 0x2fc1_2fc1);
+}
+
 #[test]
 fn close_range_call() {
     let _e = setup();

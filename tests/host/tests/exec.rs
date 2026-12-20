@@ -428,6 +428,42 @@ fn dynamic_executable_starts_in_the_interpreter() {
     });
 }
 
+// w21-p begin
+/// A program whose `PT_INTERP` path lies past the leading 64 KiB the loader keeps (as in
+/// Antigravity's 370 MB `agy`): it still starts in the interpreter.
+#[test]
+fn interpreter_path_past_the_leading_bytes_is_read() {
+    isolated(|| {
+        let mut path = INTERP.as_bytes().to_vec();
+        path.push(0);
+        let far = 0x11000u64;
+        let prog = Elf::new(
+            ET_DYN,
+            0x200,
+            &[
+                Ph { ty: PT_PHDR, flags: PF_R, offset: 64, vaddr: 64, filesz: 56 * 3, memsz: 56 * 3 },
+                load_with(PF_R | PF_X, 0, 0, 0x1000, 0x1000),
+                Ph { ty: PT_INTERP, flags: PF_R, offset: far, vaddr: far, filesz: path.len() as u64, memsz: path.len() as u64 },
+            ],
+            0x12000,
+        )
+        .put(far as usize, &path);
+        let s = src(prog.bytes);
+        assert_eq!(s.far_interp.as_deref(), Some(INTERP));
+        let ld = ld_so();
+        let read = |p: &str| (p == INTERP).then(|| src(ld.clone()));
+        let mut img = load_linux_exec(s, TaskPersonality::Linux, "/usr/bin/big", &["big"], &[], USER, &read).unwrap();
+        let st = stack(&mut img);
+        let base = aux(&st, AT_BASE);
+        assert_ne!(base, 0, "the interpreter is mapped");
+        assert_eq!(img.entry, base + 0x400, "process starts in ld.so");
+        // a path within the leading bytes is not repeated here
+        assert_eq!(src(dynamic_pie().bytes).far_interp, None);
+        assert_eq!(hydra_hosttests::task::exec::far_interp(&dynamic_pie().bytes), None);
+    });
+}
+// w21-p end
+
 #[test]
 fn interpreter_path_is_looked_up_verbatim() {
     isolated(|| {

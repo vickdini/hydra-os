@@ -161,7 +161,28 @@ pub struct ElfSource {
     pub len: u64,
     /// Backing object supplying 4 KiB pages for demand-paged segment mappings.
     pub obj: Arc<dyn MappedObject>,
+    /// w21-p: the `PT_INTERP` path when it lies past [`Self::head`] (Antigravity's 370 MB
+    /// `agy` keeps it near the end of the file; Linux reads it wherever it is).
+    pub far_interp: Option<String>,
 }
+
+// w21-p begin
+/// Where the `PT_INTERP` path of the ELF file starting with `head` lies when it is past
+/// `head`: `(offset, length)`, the length at most 4096 (`PATH_MAX`). `None` when the
+/// path is within `head`, when there is none, or when `head` is no ELF file.
+pub fn far_interp(head: &[u8]) -> Option<(u64, u64)> {
+    let elf = ElfBinary::parse(head).ok()?;
+    let ph = elf.program_headers().find(|ph| ph.p_type == super::elf::PT_INTERP)?;
+    let end = ph.p_offset.checked_add(ph.p_filesz)?;
+    (ph.p_filesz > 0 && ph.p_filesz <= 4096 && end > head.len() as u64).then_some((ph.p_offset, ph.p_filesz))
+}
+
+/// The interpreter path in the bytes `b` read from the file: up to the first NUL, UTF-8.
+pub fn interp_from(b: &[u8]) -> Option<String> {
+    let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    core::str::from_utf8(&b[..n]).ok().filter(|s| !s.is_empty()).map(String::from)
+}
+// w21-p end
 
 impl ElfSource {
     /// A source backed by an in-memory copy of the whole file.
@@ -176,8 +197,9 @@ impl ElfSource {
     pub fn from_bytes(bytes: Box<[u8]>) -> Self {
         let head = bytes[..bytes.len().min(64 * 1024)].to_vec();
         let len = bytes.len() as u64;
+        let far_interp = far_interp(&head).and_then(|(o, l)| bytes.get(o as usize..(o + l).min(len) as usize)).and_then(interp_from);
         let obj: Arc<dyn MappedObject> = BufferObject::new(bytes);
-        Self { head, len, obj }
+        Self { head, len, obj, far_interp }
     }
 }
 
@@ -360,7 +382,8 @@ pub fn load_linux_exec(
 ) -> Result<LinuxExecImage, ElfError> {
     let mut mm = Mm::new().map_err(|e| ElfError::PagingError(e))?;
 
-    let interp_path = ElfBinary::parse(&exe.head)?.interp_path().map(String::from);
+    // w21-p: or past the leading bytes (read when the source was made)
+    let interp_path = ElfBinary::parse(&exe.head)?.interp_path().map(String::from).or_else(|| exe.far_interp.clone());
     // PT_GNU_STACK with PF_X: the program needs an executable stack (as for GCC nested
     // functions' trampolines), which Linux gives it
     let exec_stack = ElfBinary::parse(&exe.head)?.program_headers().any(|ph| ph.p_type == 0x6474_e551 && ph.p_flags & 1 != 0);

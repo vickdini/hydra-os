@@ -156,3 +156,13 @@ fn dirent64_lists_dot_dotdot_then_entries_in_pieces() {
     let (e, n) = dirent64(&[], 9, 0, 4096).unwrap();
     assert_eq!((records(&e).len(), n), (2, 2));
 }
+
+// w21-p: what an open's access mode allows (record locks, F_GETFL)
+#[test]
+fn access_of_the_open_mode() {
+    assert_eq!(access_of(0), (true, false));
+    assert_eq!(access_of(1), (false, true));
+    assert_eq!(access_of(2), (true, true));
+    assert_eq!(access_of(3), (true, true));
+    assert_eq!(access_of(0o4000), (true, false));
+}

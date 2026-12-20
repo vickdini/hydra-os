@@ -749,7 +749,13 @@ pub fn inode_source(ino: u64) -> Result<crate::task::exec::ElfSource, i64> {
         Some(t) => t,
         None => inode_object(ino),
     };
-    Ok(crate::task::exec::ElfSource { head, len, obj })
+    // w21-p: a PT_INTERP past the leading bytes is read from the file now
+    let far_interp = crate::task::exec::far_interp(&head).and_then(|(off, l)| {
+        let mut b = alloc::vec![0u8; l as usize];
+        let n = ZfsClient::read_at(ino, off, &mut b).ok()?;
+        crate::task::exec::interp_from(&b[..n])
+    });
+    Ok(crate::task::exec::ElfSource { head, len, obj, far_interp })
 }
 
 // wave9 GM begin

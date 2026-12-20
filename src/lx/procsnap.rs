@@ -140,6 +140,18 @@ pub fn is_mount_table(name: &str) -> bool {
 }
 // wave16 GM end
 
+// w21-p begin
+/// `(may read, may write)` of an open with access mode `acc` (`O_ACCMODE`: 0 read only, 1
+/// write only, 2 both), for record locks and `F_GETFL`.
+pub fn access_of(acc: u32) -> (bool, bool) {
+    match acc & 3 {
+        0 => (true, false),
+        1 => (false, true),
+        _ => (true, true),
+    }
+}
+// w21-p end
+
 /// The kernel's side: the descriptor, the install and the remake.
 #[cfg(target_os = "uefi")]
 pub mod glue {
@@ -419,6 +431,11 @@ pub mod glue {
             // (the kernel's own reads, inside the descriptor table's lock: no remake there;
             // programs' reads come through `read_unlocked`)
             self.read_at_pos(buf)
+        }
+
+        // w21-p: the open's access mode, for record locks and F_GETFL
+        fn lock_access(&self) -> (bool, bool) {
+            super::access_of(self.acc)
         }
 
         fn read_unlocked(&self, buf: &mut [u8]) -> Option<i64> {
