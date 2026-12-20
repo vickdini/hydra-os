@@ -429,38 +429,105 @@ fn dynamic_executable_starts_in_the_interpreter() {
 }
 
 // w21-p begin
+/// A dynamic PIE whose `PT_INTERP` (offset `at`, `filesz` bytes) holds `bytes`, in a file
+/// of `len` bytes.
+fn interp_at(at: u64, filesz: u64, bytes: &[u8], len: usize) -> Vec<u8> {
+    Elf::new(
+        ET_DYN,
+        0x200,
+        &[
+            Ph { ty: PT_PHDR, flags: PF_R, offset: 64, vaddr: 64, filesz: 56 * 3, memsz: 56 * 3 },
+            load_with(PF_R | PF_X, 0, 0, 0x1000, 0x1000),
+            Ph { ty: PT_INTERP, flags: PF_R, offset: at, vaddr: at, filesz, memsz: filesz },
+        ],
+        len,
+    )
+    .put(at as usize, bytes)
+    .bytes
+}
+
+fn nul_path() -> Vec<u8> {
+    let mut path = INTERP.as_bytes().to_vec();
+    path.push(0);
+    path
+}
+
+/// Loads `prog` with ld.so available; `Ok(entry - AT_BASE)` or the loader's error.
+fn load_with_ld(prog: Vec<u8>) -> Result<u64, ElfError> {
+    let ld = ld_so();
+    let read = |p: &str| (p == INTERP).then(|| src(ld.clone()));
+    let mut img = load_linux_exec(src(prog), TaskPersonality::Linux, "/usr/bin/big", &["big"], &[], USER, &read)?;
+    let st = stack(&mut img);
+    let base = aux(&st, AT_BASE);
+    assert_ne!(base, 0, "the interpreter is mapped");
+    Ok(img.entry - base)
+}
+
 /// A program whose `PT_INTERP` path lies past the leading 64 KiB the loader keeps (as in
 /// Antigravity's 370 MB `agy`): it still starts in the interpreter.
 #[test]
 fn interpreter_path_past_the_leading_bytes_is_read() {
     isolated(|| {
-        let mut path = INTERP.as_bytes().to_vec();
-        path.push(0);
-        let far = 0x11000u64;
-        let prog = Elf::new(
-            ET_DYN,
-            0x200,
-            &[
-                Ph { ty: PT_PHDR, flags: PF_R, offset: 64, vaddr: 64, filesz: 56 * 3, memsz: 56 * 3 },
-                load_with(PF_R | PF_X, 0, 0, 0x1000, 0x1000),
-                Ph { ty: PT_INTERP, flags: PF_R, offset: far, vaddr: far, filesz: path.len() as u64, memsz: path.len() as u64 },
-            ],
-            0x12000,
-        )
-        .put(far as usize, &path);
-        let s = src(prog.bytes);
-        assert_eq!(s.far_interp.as_deref(), Some(INTERP));
-        let ld = ld_so();
-        let read = |p: &str| (p == INTERP).then(|| src(ld.clone()));
-        let mut img = load_linux_exec(s, TaskPersonality::Linux, "/usr/bin/big", &["big"], &[], USER, &read).unwrap();
-        let st = stack(&mut img);
-        let base = aux(&st, AT_BASE);
-        assert_ne!(base, 0, "the interpreter is mapped");
-        assert_eq!(img.entry, base + 0x400, "process starts in ld.so");
+        let path = nul_path();
+        let prog = interp_at(0x11000, path.len() as u64, &path, 0x12000);
+        assert_eq!(src(prog.clone()).far_interp, Some(Ok(INTERP.to_string())));
+        assert_eq!(load_with_ld(prog), Ok(0x400), "process starts in ld.so");
         // a path within the leading bytes is not repeated here
         assert_eq!(src(dynamic_pie().bytes).far_interp, None);
         assert_eq!(hydra_hosttests::task::exec::far_interp(&dynamic_pie().bytes), None);
     });
+}
+
+/// Review 1 M1: a path that starts in the head and runs past its end is read whole, not
+/// cut at the head's end.
+#[test]
+fn interpreter_path_straddling_the_head_end_is_read_whole() {
+    isolated(|| {
+        let path = nul_path();
+        let at = 0x10000 - 10;
+        let prog = interp_at(at, path.len() as u64, &path, 0x12000);
+        assert_eq!(hydra_hosttests::task::exec::far_interp(&prog[..0x10000]), Some((at, path.len() as u64)));
+        assert_eq!(src(prog.clone()).far_interp, Some(Ok(INTERP.to_string())));
+        assert_eq!(load_with_ld(prog), Ok(0x400));
+    });
+}
+
+/// Review 1 L1: Linux's rules for the path: at most 4096 bytes, the last a NUL, the file
+/// long enough; else ENOEXEC (any error but InterpreterNotFound/AllocationFailed).
+#[test]
+fn malformed_interpreter_paths_are_refused() {
+    isolated(|| {
+        let path = nul_path();
+        let no_nul = INTERP.as_bytes();
+        // far: too long, no NUL, file too short
+        let r = load_with_ld(interp_at(0x11000, 5000, &path, 0x13000));
+        assert_eq!(r, Err(ElfError::SegmentOutOfBounds), "filesz > 4096");
+        let r = load_with_ld(interp_at(0x11000, no_nul.len() as u64, no_nul, 0x12000));
+        assert_eq!(r, Err(ElfError::SegmentOutOfBounds), "no NUL (far)");
+        let r = load_with_ld(interp_at(0x11000, 0x2000, &path, 0x12000));
+        assert_eq!(r, Err(ElfError::SegmentOutOfBounds), "file shorter than the segment");
+        // within the head: no NUL
+        let r = load_with_ld(interp_at(0x800, no_nul.len() as u64, no_nul, 0x1000));
+        assert_eq!(r, Err(ElfError::SegmentOutOfBounds), "no NUL (head)");
+        // a well-formed one in the head still works
+        assert_eq!(load_with_ld(interp_at(0x800, path.len() as u64, &path, 0x1000)), Ok(0x400));
+    });
+}
+
+/// Review 1 L2: the file read of a far path (`mm::inode_source`'s use): a failed or short
+/// read is an error (the exec fails with it), not a static program.
+#[test]
+fn far_interpreter_read_errors_fail() {
+    use hydra_hosttests::task::exec::load_far_interp;
+    let path = nul_path();
+    let prog = interp_at(0x11000, path.len() as u64, &path, 0x12000);
+    let head = &prog[..0x10000];
+    assert_eq!(load_far_interp(head, &mut |_, _| Err(-5)), Err(-5), "the read's error");
+    assert_eq!(load_far_interp(head, &mut |_, l| Ok(vec![b'/'; l as usize - 1])), Err(hydra_hosttests::compat::linux::types::EIO), "short read: EIO");
+    let ok = load_far_interp(head, &mut |o, l| Ok(prog[o as usize..(o + l) as usize].to_vec()));
+    assert_eq!(ok, Ok(Some(Ok(INTERP.to_string()))));
+    // nothing past the head: nothing read
+    assert_eq!(load_far_interp(&dynamic_pie().bytes, &mut |_, _| panic!("no read")), Ok(None));
 }
 // w21-p end
 
