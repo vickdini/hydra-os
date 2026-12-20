@@ -345,8 +345,11 @@ Three small kernel fixes found by the probe (all marked `w21-p`):
   review): a user's pcilib (Chromium's GPU information) could not open them. Still the
   256 bytes copied at boot; Linux would give non-root readers only the first 64, which one
   file cannot do. `tests/host-w15-d` expects 0444.
-- `src/compat/linux/process.rs`: `PR_SET_PTRACER` (Yama) answers 0; an unknown `prctl`
-  option is named once in the kernel log ("lx: prctl option N ... first asked by EXE").
+- `src/compat/linux/process.rs`: `PR_SET_PTRACER` (Yama) answers 0; `PR_GET_SECUREBITS`
+  (27, setpriv) answers SECBIT_KEEP_CAPS from the keep-caps flag; `PR_SET_VMA` /
+  `PR_SET_VMA_ANON_NAME` (Electron, glibc) answers 0 without keeping the name; an unknown
+  `prctl` option is named once in the kernel log ("lx: prctl option N ... first asked by
+  EXE").
 - inotify `IN_OPEN` (22-C owns the notify core; small change):
   `userland/drivers/vfs-server/src/notify/logic.rs` `IN_OPEN`, `in_wants_open`,
   `in_from_file`; `notify/mod.rs` `publish` sets `LX_NOTIFY_FAN` while an inotify watch

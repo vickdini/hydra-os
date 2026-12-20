@@ -71,11 +71,14 @@ codeprep|code)
   # prctl, pcilib's config reads (docs/apps-probe.md section 1)
   sudo -u hydra kwriteconfig6 --file kscreenlockerrc --group Daemon --key Autolock false
   if ! command -v code >/dev/null; then
-    curl -s https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor > /etc/apt/keyrings/packages.microsoft.gpg
+    mkdir -p /etc/apt/keyrings /tmp/sd
+    curl -sS https://packages.microsoft.com/keys/microsoft.asc -o /tmp/sd/ms.asc 2>&1 | sed 's/^/SDCHK curl: /'
+    gpg --dearmor < /tmp/sd/ms.asc > /etc/apt/keyrings/packages.microsoft.gpg
     echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/packages.microsoft.gpg] https://packages.microsoft.com/repos/code stable main" > /etc/apt/sources.list.d/vscode.list
     timeout 900 apt-get update -q >/tmp/sd/apt2.log 2>&1; timeout 900 apt-get install -y -q code >>/tmp/sd/apt2.log 2>&1
   fi
   o "code: $(dpkg-query -W code 2>&1)"
+  command -v code >/dev/null || tail -5 /tmp/sd/apt2.log | sed 's/^/SDCHK apt2| /'
   [ "$1" = codeprep ] && exit 0
   rm -f /tmp/code.log
   (u env WAYLAND_DISPLAY=wayland-0 timeout 70 code --verbose --ozone-platform=wayland --new-window /tmp > /tmp/code.log 2>&1 &)
@@ -84,7 +87,8 @@ codeprep|code)
   o "code OOM: $(grep -c 'adjust OOM score' /tmp/code.log)"
   o "code prctl: $(grep -c 'prctl' /tmp/code.log)"
   o "code pcilib: $(grep -ci 'pcilib\|/config' /tmp/code.log)"
-  grep -iE 'oom|prctl|pcilib|config|ERROR' /tmp/code.log | head -20 | sed 's/^/SDCHK code| /'
+  grep -iE 'oom|prctl|pcilib|/config|ERROR' /tmp/code.log | grep -v PolicyConfiguration | head -20 | sed 's/^/SDCHK code| /'
+  o "user reads GPU config: $(sudo -u hydra od -An -tx1 -N4 /sys/bus/pci/devices/0000:00:02.0/config 2>&1 | one)"
   pkill -u hydra -f '/usr/share/code/code' 2>/dev/null; true;;
 logout)
   u qdbus6 org.kde.Shutdown /Shutdown org.kde.Shutdown.logout >/dev/null 2>&1 &

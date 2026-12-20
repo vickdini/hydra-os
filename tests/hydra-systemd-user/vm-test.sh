@@ -44,7 +44,7 @@ STEPS=('~150' '%ctrl-alt-f1' '~4' '@hydra' '~2' '@hydra' '~4'
 # CODE_ONLY=1: only VS Code's messages (the zygote's OOM scores, prctl, pcilib)
 if [ "${CODE_ONLY:-0}" = 1 ]; then
   STEPS=('~150' '%ctrl-alt-f1' '~4' '@hydra' '~2' '@hydra' '~4'
-    "@$C codeprep $PORT 2>&1|grep SDCHK'" '~300'
+    "@$C install $PORT 2>&1|grep SDCHK'" '~150' "@$C codeprep $PORT 2>&1|grep SDCHK'" '~300'
     "${LOGIN[@]}" '%ctrl-alt-f1' '~4' "@$C code $PORT 2>&1|grep SDCHK'" '~100'
     "@linux chroot /ubuntu /usr/bin/bash -c 'echo hydra|sudo -S /sbin/poweroff -f'")
 fi
