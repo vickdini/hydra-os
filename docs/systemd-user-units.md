@@ -19,8 +19,11 @@ user's manager is a stand-in: `/usr/libexec/hydra-systemd-user`
 - **At logout.** When the desktop ends, `/etc/xdg/plasma-workspace/shutdown/hydra-graphical-session-end.sh`
   stops `graphical-session.target`'s units. When the user's last session ends, the manager
   stops every unit: `ExecStop=`, then the stop signal, then SIGKILL after `TimeoutStopSec=`,
-  with at most 8 s in all. hydra-logind then ends what is left in the user's group, except
-  the session bus and the manager, which stay for the next login.
+  with at most 8 s in all (it notices the logout within 2 s). hydra-logind at once ends the
+  user's other programs (the desktop's application scopes), but not the units' groups
+  (`app.slice/NAME.service`), nor the session bus and the manager, which stay for the next
+  login. What is still running in a unit's group 15 s after the logout gets SIGKILL from
+  hydra-logind, unless the user has logged in again.
 - **Skipped at login.** Hydra already starts some things itself: PipeWire, WirePlumber and
   pipewire-pulse from XDG autostart, the session bus, the Plasma session's own services
   (startplasma without systemd), portals. So the login does not start these units
