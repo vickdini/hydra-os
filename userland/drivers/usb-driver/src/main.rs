@@ -1894,7 +1894,7 @@ impl Xhci {
 
     /// The disks `MSG_BLOCK_EJECT` asked to power off (their cache flushed and the unit
     /// stopped already): a device on a root port gets its port disabled (USB 2: PED; USB 3:
-    /// link state Disabled) and is forgotten, as Linux's `remove` does; one behind a hub is
+    /// link suspended, U3) and is forgotten, as Linux's `remove` does; one behind a hub is
     /// forgotten (its hub port stays as it is).
     fn power_off_pending(&mut self) {
         while let Some(slot) = self.eject_pending.pop() {
@@ -1904,8 +1904,10 @@ impl Xhci {
             if depth == 0 {
                 let sc = self.portsc(port);
                 if self.is_usb3(port) {
-                    // PLS = 4 (SS.Disabled) with the link state write strobe (LWS, bit 16)
-                    self.set_portsc(port, (sc & !PORT_WRITE_ZERO & !(0xF << 5)) | 1 << 16 | 4 << 5);
+                    // PLS = 3 (U3, suspended) with the link state write strobe (LWS, bit 16),
+                    // as Linux's hub_port_disable does for USB 3 ports: SS.Disabled would stop
+                    // the port from seeing the stick come back after it is pulled and replugged
+                    self.set_portsc(port, (sc & !PORT_WRITE_ZERO & !(0xF << 5)) | 1 << 16 | 3 << 5);
                 } else {
                     self.set_portsc(port, (sc & !PORT_WRITE_ZERO) | PORT_PED); // (PED: write 1 to disable)
                 }

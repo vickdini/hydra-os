@@ -466,8 +466,10 @@ and then writes `1` into the USB device's sysfs `remove`. Hydra had no such file
   that holds the pool gets `EINVAL`.
 - usb-driver:
   1. It sends SYNCHRONIZE CACHE and START STOP UNIT (stop).
-  2. Between requests, a device on a root port has its port disabled (USB 2: PED; USB 3:
-     link state SS.Disabled).
+  2. Between requests, a device on a root port is switched off at its port. On USB 2 the
+     port is disabled (PED). On USB 3 the link is suspended (U3), as Linux's
+     `hub_port_disable` does: SS.Disabled would stop the port from noticing a replug. QEMU's
+     usb-storage is USB 2 only, so the VM tests cover the USB 2 case only.
   3. The device is forgotten (the disk generation changes, so the kernel drops the disk as if
      it were unplugged).
   4. Such a port is left alone while the stick is still in it. Once the stick is pulled, the
