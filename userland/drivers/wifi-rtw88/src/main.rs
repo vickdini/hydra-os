@@ -72,6 +72,8 @@ mod crypto;
 mod eapol;
 mod rand;
 mod sec;
+// w23-n: the state and scan table for programs (the NetworkManager stand-in, step W5)
+mod ctl;
 
 use alloc::format;
 use alloc::string::String;
@@ -402,6 +404,9 @@ struct St {
     // w21-w end
     /// w22-f: the wifi.conf psk= warning was printed.
     conf_psk_warned: bool,
+    /// w23-n: the key of `wifi.conf`'s digest (random per driver start, so the digest of a
+    /// file holding a passphrase says nothing outside this process).
+    conf_key: [u8; 16],
 }
 
 impl St {
@@ -532,6 +537,7 @@ impl St {
             self.scan = None;
             self.state = WIFI_STATE_NONE;
             self.plan.adapter_gone();
+            self.conf_seen = false; // w23-n: the file is read afresh for the next adapter
             self.changed(); // w21-w: wlan0 is gone
         }
     }
@@ -788,6 +794,15 @@ impl St {
                 let n = put(&self.table.report());
                 reply([0, n, self.scan.is_some() as u64, 0])
             }
+            // w23-n: for programs (the NetworkManager stand-in through /dev/hydra-wifi)
+            MSG_WIFI_INFO => {
+                let n = put(&self.info_text());
+                reply([0, n, self.state(), 0])
+            }
+            MSG_WIFI_LIST => {
+                let n = put(&ctl::list(&self.table));
+                reply([0, n, self.scan.is_some() as u64, 0])
+            }
             // w21-w begin
             MSG_WIFI_CONNECT => {
                 let len = m.args[0] as usize;
@@ -953,53 +968,7 @@ impl St {
         let scanning = self.scan.is_some();
         // wifi.conf names a network to be on
         if self.plan.conf_due(now, idle, scanning, need_key) {
-            let mut buf = alloc::vec![0u8; WIFI_CONF_MAX];
-            if let Ok(r) = sys::firmware(WIFI_CONF_NAME, &mut buf) {
-                // w22-f: bit 32: the file is root's and nobody else may read it
-                let (n, private) = (r & 0xffff_ffff, r >> 32 & 1 != 0);
-                // review 2 L-3: why the file is not private (bits 33..35)
-                let why = match r >> 33 & 7 {
-                    1 => "the file must belong to root",
-                    2 => "the file must be readable by root only (chmod 600)",
-                    3 => "the file is a symbolic link (make it a plain file)",
-                    4 => "/, /etc and /etc/hydra must belong to root and be writable by root only",
-                    _ => "the file must belong to root and be readable by nobody else (chmod 600)",
-                };
-                let text = &buf[..n.min(WIFI_CONF_MAX)];
-                if r >> 33 & 7 == 3 && !self.conf_psk_warned {
-                    println!("[wifi] /etc/hydra/wifi.conf is not read: {}", why);
-                    self.conf_psk_warned = true;
-                }
-                if let Some(ssid) = link::parse_conf(text) {
-                    let mut t = String::new();
-                    scan::ssid_text(&mut t, &ssid);
-                    if !self.conf_seen {
-                        println!("[wifi] /etc/hydra/wifi.conf: joining {}", t);
-                        self.conf_seen = true;
-                    }
-                    match link::parse_conf_psk(text) {
-                        Some(_) if !private => {
-                            if !self.conf_psk_warned {
-                                println!("[wifi] /etc/hydra/wifi.conf: psk= ignored: {}", why);
-                                self.conf_psk_warned = true;
-                            }
-                        }
-                        Some(Ok(mut secret)) => {
-                            if let Some(mut pmk) = secret_pmk(&secret, &ssid) {
-                                if let Some(a) = self.ad.as_mut() {
-                                    a.link.set_psk_from_conf(&ssid, &pmk, now * 10);
-                                }
-                                crypto::wipe(&mut pmk);
-                            }
-                            crypto::wipe(&mut secret);
-                        }
-                        Some(Err(why)) => println!("[wifi] /etc/hydra/wifi.conf: psk= ignored: {}", why),
-                        None => {}
-                    }
-                    self.plan.conf_found(ssid);
-                }
-            }
-            crypto::wipe(&mut buf);
+            self.read_conf(now, need_key);
         }
         // a join asked for (after its scan), or the wanted network again (a failure, the
         // link lost)
@@ -1012,6 +981,156 @@ impl St {
             }
             plan::Act::Nothing => {}
         }
+    }
+
+    /// `/etc/hydra/wifi.conf` read (again): the network it names, its `psk=` (w22-f), and
+    /// w23-n: a changed file replaces the network taken from it, a file that names none any
+    /// more drops it (the old network is left in both cases).
+    fn read_conf(&mut self, now: u64, need_key: bool) {
+        let mut buf = alloc::vec![0u8; WIFI_CONF_MAX];
+        let r = match sys::firmware(WIFI_CONF_NAME, &mut buf) {
+            Ok(r) => r,
+            // (missing: the network taken from it goes; any other error: try again later)
+            Err(e) if e == -2 => {
+                self.conf_changed(None, None);
+                return;
+            }
+            Err(_) => return,
+        };
+        // w22-f: bit 32: the file is root's and nobody else may read it
+        let (n, private) = (r & 0xffff_ffff, r >> 32 & 1 != 0);
+        // review 2 L-3: why the file is not private (bits 33..35)
+        let why = match r >> 33 & 7 {
+            1 => "the file must belong to root",
+            2 => "the file must be readable by root only (chmod 600)",
+            3 => "the file is a symbolic link (make it a plain file)",
+            4 => "/, /etc and /etc/hydra must belong to root and be writable by root only",
+            _ => "the file must belong to root and be readable by nobody else (chmod 600)",
+        };
+        let text = &buf[..(n as usize).min(WIFI_CONF_MAX)];
+        if r >> 33 & 7 == 3 && !self.conf_psk_warned {
+            println!("[wifi] /etc/hydra/wifi.conf is not read: {}", why);
+            self.conf_psk_warned = true;
+        }
+        // w23-n: the keyed digest of the text (the private bit too: a chmod counts)
+        let mut keyed = alloc::vec::Vec::with_capacity(16 + text.len() + 1);
+        keyed.extend_from_slice(&self.conf_key);
+        keyed.extend_from_slice(text);
+        keyed.push(private as u8);
+        let digest = sha256::digest(&keyed);
+        crypto::wipe(&mut keyed);
+        let ssid = link::parse_conf(text);
+        let fresh = self.conf_changed(Some(digest), ssid.clone());
+        if let Some(ssid) = ssid {
+            let follows = self.plan.from_conf && self.plan.target.as_deref() == Some(&ssid[..]);
+            // (the psk= of a changed file, or again while the network from it lost its PMK)
+            if follows && (fresh || need_key) {
+                match link::parse_conf_psk(text) {
+                    Some(_) if !private => {
+                        if !self.conf_psk_warned {
+                            println!("[wifi] /etc/hydra/wifi.conf: psk= ignored: {}", why);
+                            self.conf_psk_warned = true;
+                        }
+                    }
+                    Some(Ok(mut secret)) => {
+                        if let Some(mut pmk) = secret_pmk(&secret, &ssid) {
+                            if let Some(a) = self.ad.as_mut() {
+                                a.link.set_psk_from_conf(&ssid, &pmk, now * 10);
+                            }
+                            crypto::wipe(&mut pmk);
+                        }
+                        crypto::wipe(&mut secret);
+                    }
+                    Some(Err(why)) => println!("[wifi] /etc/hydra/wifi.conf: psk= ignored: {}", why),
+                    None => {}
+                }
+            }
+        }
+        crypto::wipe(&mut buf);
+    }
+
+    /// w23-n: the plan's answer to a read of `wifi.conf`; leaves the old network when the
+    /// file replaced or dropped it. `true` if the file changed.
+    fn conf_changed(&mut self, digest: Option<[u8; 32]>, ssid: Option<Vec<u8>>) -> bool {
+        let named = ssid.as_ref().map(|s| {
+            let mut t = String::new();
+            scan::ssid_text(&mut t, s);
+            t
+        });
+        match self.plan.conf_read(digest, ssid) {
+            plan::Conf::Same { fresh } => fresh,
+            plan::Conf::New => {
+                if !self.conf_seen {
+                    println!("[wifi] /etc/hydra/wifi.conf: joining {}", named.unwrap_or_default());
+                    self.conf_seen = true;
+                }
+                true
+            }
+            plan::Conf::Replace => {
+                println!("[wifi] /etc/hydra/wifi.conf changed: joining {} instead", named.unwrap_or_default());
+                self.conf_seen = true;
+                self.conf_psk_warned = false;
+                if let Some(a) = self.ad.as_mut() {
+                    if a.link.connected() || a.link.joining() {
+                        a.link.disconnect(&mut a.chip, "wifi.conf names another network");
+                    }
+                    a.link.clear_psk();
+                    a.link.need_key = false;
+                    a.link.reset_failures();
+                }
+                self.flush_log();
+                true
+            }
+            plan::Conf::Dropped => {
+                println!("[wifi] /etc/hydra/wifi.conf no longer names a network: leaving the one it named");
+                self.conf_seen = false;
+                self.conf_psk_warned = false;
+                if let Some(a) = self.ad.as_mut() {
+                    if a.link.connected() || a.link.joining() {
+                        a.link.disconnect(&mut a.chip, "wifi.conf no longer names it");
+                    }
+                    a.link.clear_psk();
+                    a.link.need_key = false;
+                }
+                self.flush_log();
+                true
+            }
+        }
+    }
+
+    /// w23-n: the `MSG_WIFI_INFO` text (`ctl.rs`).
+    fn info_text(&self) -> String {
+        let now = sys::uptime_ticks();
+        let mut i = ctl::Info { state: self.state(), scanning: self.scan.is_some(), link: "idle", error: &self.last_error, ..ctl::Info::default() };
+        i.last_scan = self.last_scan.map(|(at, _)| (now - at) / 100);
+        i.target = self.plan.target.as_deref();
+        i.from_conf = self.plan.from_conf;
+        if let Some(a) = &self.ad {
+            i.mac = Some(a.chip.p.efuse.mac);
+            i.link = if a.link.authorized() {
+                "authorized"
+            } else if a.link.connected() {
+                "associated"
+            } else if a.link.joining() {
+                "joining"
+            } else {
+                "idle"
+            };
+            if a.link.connected() || a.link.joining() {
+                i.bss = a.link.sta.bss.as_ref();
+                i.channel = a.link.channel;
+                i.signal = a.link.sta.signal;
+                i.connected_s = (now * 10).saturating_sub(a.link.connected_at) / 1000;
+            }
+            i.generation = a.link.generation;
+            i.need_key = a.link.need_key;
+            i.psk_for = a.link.psk.as_ref().map(|p| &p.ssid[..]);
+            i.tx_kbps = a.link.tx_rate.map_or(0, |(r, g)| ctl::rate_kbps(r, g));
+            if !a.link.last_error.is_empty() {
+                i.error = &a.link.last_error;
+            }
+        }
+        ctl::info(&i)
     }
 
     /// A request from net-server ([`ENDPOINT_WIFI_NET`]).
@@ -1151,7 +1270,9 @@ fn main(args: &[&str]) {
         tell: true,
         told: (false, 0),
         conf_psk_warned: false,
+        conf_key: [0; 16],
     };
+    rand::fill(&mut st.conf_key); // w23-n
     // Claims of an earlier instance of this driver go first
     let _ = call(MSG_USBDEV_RELEASE, [0, 0, 0, 0]);
     st.events();

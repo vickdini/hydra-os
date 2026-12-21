@@ -29,6 +29,25 @@ pub struct Plan {
     pub next_join: u64,
     /// w22-f: the wanted network came from `wifi.conf` (its `psk=` may be read again).
     pub from_conf: bool,
+    /// w23-n: a keyed digest of the `wifi.conf` text last read (`None`: not read since the
+    /// adapter came, or the file was missing): a changed file replaces a target that came
+    /// from it.
+    pub conf_digest: Option<[u8; 32]>,
+}
+
+/// w23-n: what reading `wifi.conf` again means for the network to be on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Conf {
+    /// Nothing to do (`fresh`: the file changed, so its `psk=` is taken again).
+    Same { fresh: bool },
+    /// The file names a network and nothing else is wanted: join it.
+    New,
+    /// The file changed and names another network than the one taken from it: leave the
+    /// old one (if joined or joining) and join the new one.
+    Replace,
+    /// The file no longer names a network (removed, or its `ssid=` line gone): the network
+    /// taken from it is not wanted any more (leave it).
+    Dropped,
 }
 
 /// What the main loop does now.
@@ -56,6 +75,7 @@ impl Plan {
         self.want = None;
         self.auto_off = true;
         self.from_conf = false;
+        self.conf_digest = None; // w23-n
     }
 
     /// The adapter is new (set up again): try at once.
@@ -65,19 +85,67 @@ impl Plan {
     }
 
     /// The adapter went: no join waits.
+    /// w23-n: a network that came from `wifi.conf` is forgotten with it, and the file is read
+    /// afresh when an adapter comes (NUC 2026-12-21: after an edit of the file the driver
+    /// kept hunting the old SSID, even across an unplug); a `wifi connect` network stays
+    /// wanted.
     pub fn adapter_gone(&mut self) {
         self.want = None;
+        if self.from_conf {
+            self.target = None;
+            self.from_conf = false;
+        }
+        self.conf_digest = None;
+        self.next_conf = 0;
     }
 
     /// Whether to look at `wifi.conf` now (and when next).
     /// w22-f: `need_key`: the network from `wifi.conf` lost its PMK (review 1 M3): the file
-    /// is read again (its `psk=` may have been corrected).
+    /// is read again (its `psk=` may have been corrected). w23-n: a network taken from the
+    /// file is looked at every [`CONF_TICKS`], also while joined or joining (a changed file
+    /// replaces it, [`Plan::conf_read`]); a `wifi connect` network never.
     pub fn conf_due(&mut self, now: u64, idle: bool, scanning: bool, need_key: bool) -> bool {
-        if (self.target.is_some() && !(self.from_conf && need_key)) || self.auto_off || !idle || scanning || self.want.is_some() || now < self.next_conf {
+        let _ = need_key;
+        let follows = self.target.is_none() || self.from_conf;
+        if !follows || self.auto_off || scanning || self.want.is_some() || now < self.next_conf {
+            return false;
+        }
+        // (nothing new is looked for while a join of another network runs)
+        if self.target.is_none() && !idle {
             return false;
         }
         self.next_conf = now + CONF_TICKS;
         true
+    }
+
+    /// w23-n: the file was read: `digest` of its text (keyed, see `main.rs`; `None` when it
+    /// is missing), `ssid` the network it names. Says what the caller does ([`Conf`]): on
+    /// `Replace` and `Dropped` it leaves the old network.
+    pub fn conf_read(&mut self, digest: Option<[u8; 32]>, ssid: Option<Vec<u8>>) -> Conf {
+        let fresh = digest != self.conf_digest;
+        self.conf_digest = digest;
+        match ssid {
+            Some(s) if self.target.is_none() => {
+                if self.auto_off {
+                    return Conf::Same { fresh };
+                }
+                self.conf_found(s);
+                Conf::New
+            }
+            Some(s) if self.from_conf && fresh && self.target.as_deref() != Some(&s[..]) => {
+                self.target = Some(s);
+                self.want = None;
+                self.next_join = 0;
+                Conf::Replace
+            }
+            None if self.from_conf && fresh => {
+                self.target = None;
+                self.want = None;
+                self.from_conf = false;
+                Conf::Dropped
+            }
+            _ => Conf::Same { fresh },
+        }
     }
 
     pub fn conf_found(&mut self, ssid: Vec<u8>) {

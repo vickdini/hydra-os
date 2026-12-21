@@ -826,6 +826,14 @@ pub const NOTIFY_NIC3: u64 = 64;
 /// net-server's interface index of the Wi-Fi card (`wlan0`).
 pub const NETS_WLAN0_INDEX: u32 = 4;
 // w21-w end
+// w23-n begin: Wi-Fi step W5 (the NetworkManager stand-in's control path, docs/wifi-plan.md 13)
+/// The driver's state for programs, as `key=value` lines (SSIDs in hex; never a key or a
+/// passphrase) `[]` -> `[0, bytes, state, 0]`. See `wifi-rtw88/src/ctl.rs`.
+pub const MSG_WIFI_INFO: u32 = 0xB206;
+/// The last scan's networks for programs, one `bss ...` line each (`wifi-rtw88/src/ctl.rs`)
+/// `[]` -> `[0, bytes, 1 while a scan runs, 0]`.
+pub const MSG_WIFI_LIST: u32 = 0xB207;
+// w23-n end
 
 /// Well-known endpoint of the sound driver (Intel High Definition Audio) (0x26 = 38).
 pub const ENDPOINT_SOUND_DEV: u32 = 0x26;
