@@ -891,7 +891,8 @@ hydra-nm) is never replaced by the file. Tests: `tests/host-w23-n`.
 - Host: `tests/host-w23-n` (driver text, flags, wifi.conf rules); `tests/hydra-nm/run.sh`
   (`nmcore.h` unit tests: parsers, keyfiles, the state machine incl. wrong password and unplug;
   then hydra-nm on a private bus in `/opt/u2604` with the fake driver `--fake-wifi`, driven by
-  `busctl`/`gdbus` and Ubuntu's real `nmcli`).
+  `busctl` and Ubuntu's real `nmcli`; then cable in/out with a veth pair in a network
+  namespace of its own).
 - VM: KDE session with plasma-nm: tray icon and popup, `nmcli dev`, `nmcli con`.
 
 ### 13.6 Bluetooth later
