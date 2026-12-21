@@ -1047,33 +1047,9 @@ impl<'a> Listed<'a> {
     }
 }
 
-/// vfs-server's `calls/served.rs::may_serve` (keep the two in step): a name another service
-/// may serve in some directory (`devices`, `firmware`, `fs` in `/sys`; `pts` in `/dev`;
-/// `ptmx` and numbers in `/dev/pts`; a control group's interface files).
-pub fn may_serve(name: &[u8]) -> bool {
-    matches!(name, b"devices" | b"firmware" | b"fs" | b"pts" | b"ptmx") || is_cgroup_file(name) || (!name.is_empty() && name.len() <= 7 && name.iter().all(|b| b.is_ascii_digit()))
-}
-
-/// vfs-server's `calls/served.rs::CGROUP_FILES`.
-pub fn is_cgroup_file(name: &[u8]) -> bool {
-    matches!(name, b"cgroup.procs" | b"cgroup.threads" | b"cgroup.events" | b"cgroup.controllers" | b"cgroup.subtree_control" | b"cgroup.type")
-}
-
-/// For a [`may_serve`] name: the name of the directory (in the listed directory's parent)
-/// where another service serves it (`pts`, `dev`, `sys`); the name is plain for every caller
-/// in any other directory (vfs-server's `served::plain_for_all`). `None`: never kept (a
-/// control group file).
-pub fn served_under(name: &[u8]) -> Option<&'static [u8]> {
-    if is_cgroup_file(name) {
-        None
-    } else if name == b"ptmx" || (!name.is_empty() && name.len() <= 7 && name.iter().all(|b| b.is_ascii_digit())) {
-        Some(b"pts")
-    } else if name == b"pts" {
-        Some(b"dev")
-    } else {
-        Some(b"sys")
-    }
-}
+/// The names other services serve and where (review 1: one source with vfs-server, in the
+/// shared `fsproto.rs`).
+pub use crate::fs::zfs::fsproto::{is_cgroup_file, may_serve, served_under};
 // wave23 23-D end
 
 fn rd64(b: &[u8], o: &mut usize) -> Option<u64> {

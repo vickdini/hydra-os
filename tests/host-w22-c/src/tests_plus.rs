@@ -287,24 +287,23 @@ fn listings_racing_renames_unlinks_and_creates_never_leave_stale_entries() {
 
 #[test]
 fn served_names_follow_vfs_server() {
-    // the names of `calls/served.rs` (may_serve, CGROUP_FILES), read from its source
+    // review 1: one source. vfs-server's `calls/served.rs` takes the names, the control
+    // group files and the directory each is served in (its `plain_for_all`) from the shared
+    // `fsproto.rs`, which the kernel's cache uses too; its source must keep doing so
     let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../userland/drivers/vfs-server/src/calls/served.rs")).unwrap();
-    let ms = src.split("pub fn may_serve").nth(1).unwrap();
-    let ms = &ms[..ms.find('}').unwrap()];
-    let quoted = |s: &str| -> Vec<String> { s.split("b\"").skip(1).map(|x| x[..x.find('"').unwrap()].to_string()).collect() };
-    let names = quoted(ms);
-    assert_eq!(names, ["devices", "firmware", "fs", "pts", "ptmx"]);
-    for n in &names {
+    assert!(src.contains("pub use crate::fs::fsproto::{is_cgroup_file, may_serve, CGROUP_FILES};"));
+    assert!(!src.contains("pub fn may_serve") && !src.contains("pub const CGROUP_FILES"), "a second list in served.rs");
+    let pfa = src.split("pub fn plain_for_all").nth(1).unwrap();
+    let pfa = &pfa[..pfa.find("\n}").unwrap()];
+    assert!(pfa.contains("crate::fs::fsproto::served_under(name)"), "plain_for_all decides by the shared mapping");
+    assert!(src.contains("crate::fs::fsproto::is_pts_number(name)"));
+    // (the kernel's `pcache_core` re-exports the same functions)
+    for n in ["devices", "firmware", "fs", "pts", "ptmx"] {
         assert!(may_serve(n.as_bytes()), "{n}");
     }
-    let cg = src.split("pub const CGROUP_FILES").nth(1).unwrap().split_once('=').unwrap().1;
-    let cg = &cg[..cg.find("];").unwrap()];
-    let files = quoted(cg);
-    assert_eq!(files.len(), 6);
-    for f in &files {
-        assert!(may_serve(f.as_bytes()) && is_cgroup_file(f.as_bytes()) && served_under(f.as_bytes()).is_none(), "{f}");
+    for f in crate::fs::fsproto::CGROUP_FILES {
+        assert!(may_serve(f) && is_cgroup_file(f) && served_under(f).is_none());
     }
-    assert!(ms.contains("is_number(name)"));
     for n in ["0", "12", "1234567"] {
         assert!(may_serve(n.as_bytes()));
         assert_eq!(served_under(n.as_bytes()), Some(&b"pts"[..]));

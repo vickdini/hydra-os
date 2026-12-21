@@ -536,3 +536,24 @@ marked `wave23 23-D` / `w23-d`):
   see docs/path-cache-design.md 8.10.
 - Deploy/NUC: nothing outside the kernel image (zfs-server and the kernel go together in
   it; a kernel with an older zfs-server falls back to plain listings).
+- The `FS_OPEN_REF` generation check (descriptor on a reused object number) is **open**,
+  planned as a group of its own (docs/path-cache-design.md 8.10).
+
+### Review 1 (w23-d)
+- M1 zfs-server `serve.rs` `FS_READDIR_PLUS`: `max` capped by the reply window and the
+  entries cut by their wire size (`fsproto::plus_entry_len`) before any attribute is read
+  (a 1 MiB buffer listed ~43k entries and read their dnodes under the lock to send ~1k);
+  `serve::PLUS_ATTRS_READ` counter; host test
+  `readdir_plus_with_a_huge_budget_stops_at_the_window`.
+- L1 `src/fs/zfs/mod.rs`, `src/compat/linux/vfs.rs`: a FUSE directory answers the kernel's
+  own `fsproto::PLUS_NOT_HERE` (plain listing that time); only the server's -38 turns
+  readdir-plus off.
+- L2 shared file `src/fs/zfs/fsproto.rs`: `CGROUP_FILES`, `is_cgroup_file`, `is_pts_number`,
+  `may_serve`, `served_under` are one source; `userland/drivers/vfs-server/src/calls/served.rs`
+  re-exports them and its `plain_for_all` uses `served_under`; `src/lx/pcache_core.rs`
+  re-exports them; `tests/host-w22-c/src/lib.rs` and `userland/drivers/vfs-server/src/main.rs`
+  (which compiles `pcache_core.rs` too) get `fs::zfs::fsproto`; the host test checks
+  served.rs keeps no list of its own.
+- L3 `src/lx/pcache.rs`: the mount generation is read again after the FUSE mount-point
+  snapshot; moved -> listing refused.
+- L5 `src/fs/zfs/mod.rs`: the entry count is capped by the reply length.

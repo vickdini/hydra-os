@@ -175,25 +175,37 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> (i64, u64, usize) {
         // wave23 23-D begin: readdir-plus: the entries, each with its object's attributes (the
         // listing's dnodes are prefetched together by `readdir`) and an inline link's target;
         // under one lock, so names and attributes are of one moment
+        // (review 1: the attributes readdir-plus read, for the host tests)
         FS_READDIR_PLUS => {
             let (dir, cookie, max, budget, flags) = (r.u64(), r.u64(), r.u64() as usize, r.u64() as usize, r.u64());
             with_server(|s| {
+                // (review 1: no more entries than the reply window can carry: a huge
+                // getdents64 buffer would otherwise list and read the dnodes of tens of
+                // thousands of entries under the lock, most of them never sent)
+                let attrs_on = flags & PLUS_ATTRS != 0;
+                let room = w.room();
+                let max = max.min(room / plus_entry_len(1, attrs_on, None)).max(1);
                 let entries = s.readdir(dir, cookie, max)?;
-                // (the entries the caller's dirent buffer takes; the first always)
+                // (the entries the caller's dirent buffer takes, and the window, link targets
+                // aside: the writing below stops at a full window; the first always)
                 let mut fit = 0;
                 let mut used = 0;
+                let mut wire = 0;
                 for e in &entries {
                     let rec = dirent64_len(e.name.len());
-                    if fit > 0 && budget != 0 && used + rec > budget {
+                    let len = plus_entry_len(e.name.len(), attrs_on, None);
+                    if fit > 0 && ((budget != 0 && used + rec > budget) || wire + len > room) {
                         break;
                     }
                     used += rec;
+                    wire += len;
                     fit += 1;
                 }
                 let entries = &entries[..fit];
                 // (their dnodes a block at a time, the dnode cache left alone)
-                let attrs = if flags & PLUS_ATTRS != 0 {
+                let attrs = if attrs_on {
                     let inos: alloc::vec::Vec<u64> = entries.iter().map(|e| e.ino).collect();
+                    PLUS_ATTRS_READ.fetch_add(inos.len() as u64, core::sync::atomic::Ordering::Relaxed);
                     s.getattrs_link(&inos, flags & PLUS_LINKS != 0, PLUS_LINK_MAX)
                 } else {
                     alloc::vec::Vec::new()
@@ -305,3 +317,7 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> (i64, u64, usize) {
         Err(e) => (e, 0, 0),
     }
 }
+
+/// wave23 23-D (review 1): how many objects' attributes readdir-plus read (each one sent,
+/// unless a link target filled the window).
+pub static PLUS_ATTRS_READ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

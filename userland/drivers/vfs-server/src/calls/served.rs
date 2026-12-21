@@ -31,25 +31,14 @@ pub enum Tree {
 /// Whether a served name may start at component `name` (the first component below the
 /// tree's top: the walk asks only then; review 3: and the names a walk that starts inside
 /// `/dev/pts` or a control group directory meets: a slave's number, `ptmx`, `cgroup.procs`).
-pub fn may_serve(name: &[u8]) -> bool {
-    matches!(name, b"devices" | b"firmware" | b"fs" | b"pts" | b"ptmx") || is_cgroup_file(name) || is_number(name)
-}
-
-// wave13 SA begin: every interface file of a control group is the kernel's
-/// The interface files of a control group directory (the kernel's cgroup files,
-/// `src/compat/linux/cgroup_rules.rs` `FILES`).
-pub const CGROUP_FILES: [&[u8]; 6] =
-    [b"cgroup.procs", b"cgroup.threads", b"cgroup.events", b"cgroup.controllers", b"cgroup.subtree_control", b"cgroup.type"];
-
-/// Whether `name` is a control group's interface file.
-pub fn is_cgroup_file(name: &[u8]) -> bool {
-    CGROUP_FILES.contains(&name)
-}
-// wave13 SA end
+// (wave23 23-D review 1: the names, the control group files and where each is served are
+// in the shared `fsproto.rs`, which the kernel's path cache uses too)
+#[allow(unused_imports)]
+pub use crate::fs::fsproto::{is_cgroup_file, may_serve, CGROUP_FILES};
 
 /// Whether `name` is a decimal number (a pseudo-terminal slave's name).
 fn is_number(name: &[u8]) -> bool {
-    !name.is_empty() && name.len() <= 7 && name.iter().all(|b| b.is_ascii_digit())
+    crate::fs::fsproto::is_pts_number(name)
 }
 
 /// [`LX_VFS_PSEUDO_DEVPTS`] with this bit: the redirect's rest starts below `pts` (a walk that
@@ -91,16 +80,7 @@ pub fn check(be: &dyn Backend, cx: &Ctx, dir: Node, name: &[u8], rest: &[&[u8]],
 /// `ptmx`), a `dev` directory (`pts`) or a `sys` directory (`devices`, `firmware`, `fs`) of
 /// its parent, whatever root a caller has, and the name is no control group file.
 pub fn plain_for_all(be: &dyn Backend, dir: Node, name: &[u8]) -> bool {
-    if is_cgroup_file(name) {
-        return false;
-    }
-    let special: &[u8] = if name == b"ptmx" || is_number(name) {
-        b"pts"
-    } else if name == b"pts" {
-        b"dev"
-    } else {
-        b"sys"
-    };
+    let Some(special) = crate::fs::fsproto::served_under(name) else { return false };
     let Ok(parent) = be.lookup(dir, b"..") else { return false };
     match be.lookup(parent, special) {
         Ok(x) => x != dir,

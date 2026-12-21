@@ -567,7 +567,11 @@ its dnode (no data block read), the target (up to 255 bytes).
   sums the record sizes and stops before the one that would not fit; the first always
   comes). Before, a 32 KiB buffer asked for 1,365 entries and the kernel dropped the ones
   that did not fit (about half with typical names) and asked for them again on the next
-  call; now nothing is listed twice.
+  call; now nothing is listed twice. And (review 1) only as many as the reply window
+  carries: zfs-server caps `max` by the window and stops before the entry whose record
+  (attributes included, link targets aside) would not fit, before it reads any attributes;
+  so a 1 MiB `getdents64` buffer no longer has it list and read the dnodes of ~43,000
+  entries under its lock to send ~1,000.
 - **The shared buffer:** the reply is written into zfs-server's window as for every
   request (192 KiB before the event area). An entry is written whole or not at all
   (`Writer::plus_entry`); about 170 bytes an entry, so a full 32 KiB `getdents64` (at most
@@ -579,7 +583,9 @@ its dnode (no data block read), the target (up to 255 bytes).
   entering zfs-server's dnode cache (8.8: a listing of a large tree would empty it).
 - **Not logged:** a listing changes nothing (the intent log logs only requests that did).
 - **Old servers:** a zfs-server that does not know the request answers `ENOSYS`; the kernel
-  then lists the plain way from then on.
+  then lists the plain way from then on. Only the server's answer does: a FUSE directory
+  gets the kernel's own `PLUS_NOT_HERE` (review 1) and is listed plainly that time only; the
+  kernel reads no more entries than the reply's length can hold, whatever count it says.
 
 ### 8.4 Which entries are kept
 
@@ -604,8 +610,9 @@ entries the caller received are kept:
 - the **name** -> object step, unless: the name is `.` or `..`, longer than 48 bytes, not a
   pool object; a FUSE mount of the initial namespace covers the child (the namespace's only
   mounts, section 3.4); or the name is one another service may serve
-  (`pcache_core::may_serve`, the same list as vfs-server's `calls/served.rs`, a host test
-  compares them) in this directory: control group interface files never, numbers and
+  (`fsproto::may_serve`/`served_under`: since review 1 one source in the shared
+  `fsproto.rs` for the kernel and vfs-server's `calls/served.rs`, its `plain_for_all`
+  included; a host test checks that `served.rs` keeps no list of its own) in this directory: control group interface files never, numbers and
   `ptmx` not in a directory that is its parent's `pts`, `pts` not in its parent's `dev`,
   `devices`/`firmware`/`fs` not in its parent's `sys` (two lookups per listing at most, as
   vfs-server's `plain_for_all`). `proc` in a caller's root is refused by the walk itself
@@ -629,7 +636,8 @@ The listing is a fill like vfs-server's (section 3.5), with the same rules:
   forget only after zfs-server made the change.
 - The mount table generation is read before the request too; a listing made while the
   initial namespace's table changed is refused, and one for a newer table empties the tables
-  first, as a fill does.
+  first, as a fill does. It is read again after the snapshot of FUSE mount points the fill
+  checks names against (review 1): a mount made meanwhile refuses the listing.
 - The fill takes 32 entries per hold of the writer lock, interrupts off only for each
   piece; a forget between two pieces is seen by the later ones (same ring).
 - **Other clients:** zfs-server has two clients, the kernel and vfs-server, and both
@@ -745,5 +753,5 @@ with a regular file reusing the number (the descriptor then reads and writes the
 The fix is the dnode `generation` (already kept, bumped on every reuse) checked at
 `FS_OPEN_REF`: vfs-server's open answer would carry it and zfs-server refuse a reference on
 an object of another generation (`ENOENT`, as Linux where the unlink won); it changes the
-handle install of vfs-server and the kernel (shared hot files), so it is left for a group
-that owns them.
+handle install of vfs-server and the kernel (shared hot files): **open**, planned as a group
+of its own (not part of 23-D).

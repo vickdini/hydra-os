@@ -507,6 +507,12 @@ pub fn listing_fill(dir: u64, ents: &[crate::fs::zfs::fsproto::PlusEntry], tok: 
     } else {
         alloc::vec::Vec::new()
     };
+    // (review 1: a mount made while the snapshot was taken: refused, not kept from an older
+    // list)
+    if crate::compat::linux::mount::vfs_gen(0).unwrap_or(u64::MAX) != mnt_now {
+        LIST_REFUSED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     // (per kind of served name, whether this directory is where it is served: asked once)
     let mut plain: [Option<bool>; 3] = [None; 3];
     let mut list = alloc::vec::Vec::with_capacity(ents.len());

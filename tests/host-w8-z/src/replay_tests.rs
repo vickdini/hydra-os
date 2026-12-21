@@ -951,6 +951,41 @@ fn a_reused_object_number_of_a_symlink_is_not_written() {
     assert_eq!(getattr(l).unwrap().size, 3);
 }
 
+/// Review 1: a huge dirent budget (a 1 MiB `getdents64` buffer) and `max` list no more
+/// entries than the reply window carries (each read with its attributes and sent), and
+/// paging with it still gives every entry once.
+#[test]
+fn readdir_plus_with_a_huge_budget_stops_at_the_window() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _m = fresh();
+    let d = mkdir(root(), "huge");
+    let n = 3000;
+    for i in 0..n {
+        create(d, &format!("entry-with-a-longer-name-{:05}", i));
+    }
+    let read = || crate::serve::PLUS_ATTRS_READ.load(std::sync::atomic::Ordering::Relaxed);
+    let r0 = read();
+    let first = plus(d, 0, 1 << 20, 1 << 20, PLUS_ATTRS | PLUS_LINKS);
+    assert_eq!(read() - r0, first.len() as u64, "attributes read and not sent");
+    let one = plus_entry_len("entry-with-a-longer-name-00000".len(), true, None);
+    assert!(first.len() < n + 2, "the window cannot carry them all");
+    assert!(first.len() * one <= EVENT_OFFSET && (first.len() + 2) * one > EVENT_OFFSET - one, "{} entries: not a full window", first.len());
+    assert!(first.iter().all(|p| p.attr.is_some()), "every entry sent has its attributes");
+    let mut names = std::collections::BTreeSet::new();
+    let mut cookie = 0;
+    loop {
+        let got = plus(d, cookie, 1 << 20, 1 << 20, PLUS_ATTRS | PLUS_LINKS);
+        if got.is_empty() {
+            break;
+        }
+        for p in &got {
+            assert!(names.insert(p.e.name.clone()), "listed twice");
+        }
+        cookie = got.last().unwrap().e.next_cookie;
+    }
+    assert_eq!(names.len(), n + 2);
+}
+
 /// After a restart (no dnode cached), with one dnode changed since the commit and one
 /// object freed: the listing's attributes are those of `FS_GETATTR` (dnodes read a block at
 /// a time, the changed one from the cache).

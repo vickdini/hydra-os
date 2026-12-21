@@ -1400,8 +1400,9 @@ impl ZfsServer {
     /// inline link targets as `flags` asks ([`fsproto::FS_READDIR_PLUS`]). `Err(-ENOSYS)`:
     /// a zfs-server without it.
     pub fn readdir_plus(&mut self, dir: u64, cookie: u64, max: usize, budget: usize, flags: u64) -> Result<Vec<fsproto::PlusEntry>, i64> {
+        // (review 1: not the server's "no such request", which turns readdir-plus off)
         if fuse::is_fuse(dir) {
-            return Err(-38);
+            return Err(fsproto::PLUS_NOT_HERE);
         }
         let (count, len) = self.request(fsproto::FS_READDIR_PLUS, |w| {
             w.u64(dir);
@@ -1410,6 +1411,9 @@ impl ZfsServer {
             w.u64(budget as u64);
             w.u64(flags);
         })?;
+        // (review 1: no more entries than the reply can hold, whatever the count says)
+        let len = len.min(EVENT_OFFSET);
+        let count = count.min((len / fsproto::plus_entry_len(0, false, None)) as u64);
         let mut r = Reader::new(self.reply(len));
         Ok((0..count).map(|_| r.plus_entry()).collect())
     }

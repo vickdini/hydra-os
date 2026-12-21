@@ -1709,11 +1709,13 @@ fn getdents64(fd: i32, buf: u64, count: usize) -> i64 {
     // as the caller's buffer takes
     if let Some(tok) = crate::lx::pcache::listing_begin(ino, mnt, foreign, cookie) {
         if !NO_PLUS.load(core::sync::atomic::Ordering::Relaxed) {
-            use crate::fs::zfs::fsproto::{PLUS_ATTRS, PLUS_LINKS};
+            use crate::fs::zfs::fsproto::{PLUS_ATTRS, PLUS_LINKS, PLUS_NOT_HERE};
             match ZfsClient::readdir_plus(ino, cookie, (count / 24).max(1), count, PLUS_ATTRS | PLUS_LINKS) {
                 Ok(plus) => return getdents64_out(&file, buf, count, cookie, plus.iter().map(|p| &p.e), |n| crate::lx::pcache::listing_fill(ino, &plus[..n], tok)),
                 // (a zfs-server without readdir-plus: plain listings from now on)
                 Err(-38) => NO_PLUS.store(true, core::sync::atomic::Ordering::Relaxed),
+                // (review 1: a directory readdir-plus is not for: plain, this time only)
+                Err(PLUS_NOT_HERE) => {}
                 Err(e) => return e,
             }
         }
