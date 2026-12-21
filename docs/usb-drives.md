@@ -156,7 +156,9 @@ with an ACL for the user, as udisks makes it.
 fusefatfs is a thin FUSE front of ChaN's FatFs, the FAT code of most embedded devices
 for 15 years. It is conservative: every FUSE request opens the file, seeks, reads or
 writes, syncs (FAT and directory entry) and closes it again under one lock, so a stick
-pulled at any moment after a write request was answered is consistent. Its write
+pulled at any moment after a write request was answered is consistent (since wave 23,
+hydra4: once the kernel has written its gathered writes, at the latest a second later; see
+section 8). Its write
 support is marked "experimental" because of that FUSE glue, not FatFs. What it lacks
 compared with Linux's vfat: codepage 850 short names, timestamps no finer than FAT's 2 s.
 
@@ -368,3 +370,76 @@ A hand-off call that takes 500 ms or more is logged (`[service] hand-off call to
 ata-driver 0x21, 0.5-1 s, while another group's VM loaded the host's disk), none to a USB driver;
 the one gap over 1 s in the final runs (2.1 s, during a set-up) came with a 1.76 s stall of the
 display service's cursor (a system-wide stop); that run had no hand-off log yet, so its cause is not known.
+
+## 8. Wave 23 (group 23-U): formatting and copying at the stick's speed
+
+**The NUC's slow format (2026-12-21).** GParted's `mkfs.fat -F32 -v -I /dev/sdb1` of a 3.8 GB
+USB 2 stick took 2-3 minutes; Linux takes seconds. mkfs.fat writes the reserved sectors, then
+each FAT one 512-byte sector at a time (`writebuf(blank_sector, ...)` per sector: 2 x 7,400
+for 3.8 GB), about 15,200 `write` calls, all next to each other. Hydra had no page cache for
+block devices: every write went to the stick before it returned, and a write of part of a
+4 KiB block was a read and a write of the whole block, two USB commands. The kernel's new
+log line shows it (`[blockdev] sdb1: closed after writing: 15205 writes (7606 KiB)`):
+before, about 30,400 USB commands (a stick takes a few milliseconds for each small write).
+
+Three more costs showed up in the measurements:
+
+- **exFAT format**: `mkfs.exfat` discards the whole device first (`BLKDISCARD`); Hydra wrote
+  3.8 GB of zeros for it (5.5 minutes). A USB stick does not discard on Linux
+  (`queue/discard_max_bytes` 0, `EOPNOTSUPP`), and mkfs.exfat goes on without.
+- **FAT copies**: fusefatfs opened the device with `O_SYNC`, and every FUSE write request
+  (32 KiB) ended with three synchronous device writes (file data, FAT sector, directory
+  entry): 2.7 MB/s onto a stick that writes 12.
+- **exFAT reads**: exfat-fuse reads a file one cluster (32 KiB) at a time, each a USB command:
+  8 MB/s from a stick that reads 30.
+
+**What changed.**
+
+- **Gathered writes** (`src/fs/wbuf.rs`, glue in `src/fs/blockdev.rs`). A Linux program's
+  writes to a USB disk that does not hold the pool (`/dev/sdX`, `/dev/sdXN`, and what a
+  mapped device writes to it) are gathered in runs of 4 KiB blocks with one bit per 512-byte
+  sector: at most 16 runs of 1 MiB, 4 MiB together. A run is written as one request when a
+  write does not fit it (a full run alone, so a FAT driver's FAT and directory blocks stay
+  in memory while its file data streams out), at `fsync`, `fdatasync`, `sync`, `BLKFLSBUF`,
+  the writer's close, before a direct write, and at the latest one second after the first
+  write (the `blk-writeback` kernel task). Only blocks written in part are read before the
+  run goes out (a whole sector write needs no read at all). Reads of the disk see the runs.
+  `O_DIRECT`, `O_SYNC` and `O_DSYNC` opens, and block-aligned writes of 256 KiB or more, go
+  to the stick at once as before. A run the background task fails to write is reported to
+  the next write or flush of the disk (`EIO`), as Linux reports writeback errors at fsync.
+  A stick pulled without "Safely remove" may lose up to a second of writes (Linux: up to
+  30 s by default).
+- **Read-ahead**: a read smaller than 120 KiB that continues the previous read of the disk
+  fetches 240 KiB; any write to the disk drops it.
+- **Request size**: requests to the USB driver are at most 240 KiB (two of its 120 KiB SCSI
+  commands) instead of 256 KiB (which was three: 120 + 120 + 16).
+- **No discard on removable disks**: `BLKDISCARD`/`BLKSECDISCARD` answer `EOPNOTSUPP`
+  (`BLKZEROOUT` still writes zeros; other disks still take a discard as zeros).
+- **fusefat hydra4** (`tools/usbdrives/fusefat/apply.py`): the device is opened without
+  `O_SYNC`; a new fsync handler and the unmount write what diskio.c gathered and
+  `fdatasync` the device (before, an fsync of a file on a FAT stick did nothing).
+- The close of a written block device logs what it cost: `[blockdev] NAME: closed after
+  writing: N writes (K KiB) in T ms; disk requests: W writes, R reads, F cache flushes`.
+
+**Numbers** (`tools/usbdrives/usb-speed-test.sh slow`: QEMU usb-storage on xHCI, the stick's
+file throttled like a cheap USB 2 stick: 250 requests/s, 12 MB/s written, 30 MB/s read;
+guest side `tools/usbdrives/speed-check.sh`, which also runs on the NUC):
+
+| what | before | after |
+|---|---|---|
+| `mkfs.fat -F32 -v -I` (3.8 GB) | 128.9 s | 0.7-0.9 s |
+| `dd bs=512 count=4096 conv=fsync` | 33.4 s (0.06 MB/s) | 0.3-0.5 s |
+| `mkfs.exfat` | 332 s | 0.2 s |
+| `dd bs=1M count=200 oflag=direct` | 11.9 MB/s | 11.9 MB/s |
+| `dd bs=1M count=200 conv=fsync` | 12.0 MB/s | 12.0 MB/s |
+| `dd bs=1M count=200 iflag=direct` | 22.0 MB/s | 29.4 MB/s |
+| 200 MiB file onto FAT32 (cp + umount) | 2.7 MB/s | 11.7 MB/s |
+| the same read back | 21.6 MB/s | 16.7-19.8 MB/s |
+| 200 MiB file onto exFAT | 8.0 MB/s | 12.1 MB/s |
+| the same read back | 8.2 MB/s | 28.2 MB/s |
+
+(The FAT32 read was 19.8 and 16.7 MB/s in two runs of the same build: the host was shared
+with other VMs. "After" uses fusefat hydra4; with hydra3 the FAT32 write stays at 2.7 MB/s.)
+Host tests: `tests/host-w23-u` (the runs against a model disk: mkfs.fat's pattern in 8 disk
+writes with no read, the FAT driver's pattern, random writes and reads, limits, read-ahead),
+`tests/host-t28` (`removable_disks_refuse_discard`).

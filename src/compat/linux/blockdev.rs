@@ -11,7 +11,8 @@
 //!
 //! The ioctls these programs use: sizes and sector sizes (`BLKGETSIZE64`, `BLKGETSIZE`,
 //! `BLKSSZGET`, `BLKPBSZGET`, `BLKBSZGET`, `BLKIOMIN`, `BLKIOOPT`, `BLKALIGNOFF`),
-//! `BLKROGET`, `HDIO_GETGEO`, `BLKFLSBUF`, `BLKDISCARD`/`BLKZEROOUT` (zeros written),
+//! `BLKROGET`, `HDIO_GETGEO`, `BLKFLSBUF`, `BLKDISCARD`/`BLKZEROOUT` (zeros written; w23-u:
+//! `BLKDISCARD` on a removable disk `EOPNOTSUPP`, as Linux's USB sticks),
 //! `BLKRRPART` (read the partition table again) and `BLKPG` (add, delete or resize one
 //! partition). After either of the last two the device files, sysfs and udev records are
 //! rewritten ([`super::devices::refresh_block_tree`]).
@@ -37,6 +38,10 @@ const EACCES: i64 = -13;
 const ENOTTY: i64 = -25;
 const EIO: i64 = -5;
 const EBUSY: i64 = -16;
+
+// w23-u: open flags (`O_SYNC` includes `O_DSYNC`'s bit)
+const O_DIRECT: u32 = 0o40000;
+const O_DSYNC: u32 = 0o10000;
 
 /// Major number of SCSI disks.
 pub const SD_MAJOR: u64 = 8;
@@ -103,6 +108,9 @@ pub struct BlockFile {
     /// Written to: when the last descriptor closes, udev's records are written again (a
     /// new file system shows, as udev's `watch` rule does it on Linux).
     dirty: core::sync::atomic::AtomicBool,
+    /// w23-u: opened with `O_DIRECT`, `O_SYNC` or `O_DSYNC`: every write is on its way to the
+    /// disk when it returns (else a USB disk's writes are gathered: `blockdev::write_buffered`).
+    direct: bool,
 }
 
 impl Drop for BlockFile {
@@ -119,6 +127,11 @@ impl Drop for BlockFile {
                 // (a queued call: no lock is held here, other tasks need not wait, 18-B)
                 if blockdev::alive(disk, id) && blockdev::queued_io(|| blockdev::flush_nowait(disk)) == Err(-11) {
                     super::devices::flush_later(disk, id); // (review 2: done once it is back)
+                }
+                // w23-u: what the writes cost (kernel log)
+                if let Some(d) = blockdev::disk(disk) {
+                    let name = if part == 0 { d.name.clone() } else { blockdev::part_name(&d.name, part) };
+                    blockdev::write_report(disk, &name);
                 }
                 super::devices::written_closed(disk, part); // wave16 GM
             }));
@@ -159,6 +172,7 @@ pub fn open(rdev: u64, flags: u32) -> Option<Result<Arc<dyn CharDevice>, i64>> {
         write: acc != 0,
         nonblock: core::sync::atomic::AtomicBool::new(flags & 0o4000 != 0),
         dirty: core::sync::atomic::AtomicBool::new(false),
+        direct: flags & (O_DIRECT | O_DSYNC) != 0, // w23-u
     })))
 }
 
@@ -297,7 +311,9 @@ impl CharDevice for BlockFile {
         }
         let n = (data.len() as u64).min(self.len - offset) as usize;
         // wave17 GB: as in `pread`
-        Some(match blockdev::queued_io(|| blockdev::write_at(self.disk, self.start + offset, &data[..n])) {
+        // w23-u: gathered (a USB disk's small writes become a few large ones) unless direct
+        let w = |at: u64, d: &[u8]| if self.direct { blockdev::write_at(self.disk, at, d) } else { blockdev::write_buffered(self.disk, at, d) };
+        Some(match blockdev::queued_io(|| w(self.start + offset, &data[..n])) {
             Ok(n) => {
                 self.dirty.store(true, core::sync::atomic::Ordering::Relaxed);
                 n as i64
@@ -394,7 +410,11 @@ impl CharDevice for BlockFile {
             }
             // BLKPG
             0x1269 => self.blkpg(arg),
-            // BLKDISCARD, BLKSECDISCARD, BLKZEROOUT
+            // w23-u: BLKDISCARD, BLKSECDISCARD on a USB stick: not supported, as on Linux (its
+            // queue/discard_max_bytes is 0). mkfs.exfat discards the whole device first and
+            // goes on without; written as zeros it took 5.5 minutes on a 3.8 GB stick.
+            0x1277 | 0x127D if self.write && blockdev::disk(self.disk).is_some_and(|d| d.removable) => -95, // EOPNOTSUPP
+            // BLKDISCARD, BLKSECDISCARD (other disks: zeros written), BLKZEROOUT
             0x1277 | 0x127D | 0x127F => self.zero(arg),
             // HDIO_GETGEO: struct hd_geometry { u8 heads, sectors; u16 cylinders; unsigned long start; }
             0x0301 => {

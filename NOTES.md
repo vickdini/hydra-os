@@ -486,3 +486,26 @@ kdialog and hydra-shot (all present).
 - `tests/linux/cgdeleg.c` (shared suite test): its "unknown method" probe calls `Dump`
   (`ListUnitsFiltered` is now answered); `esp/bin/cgdeleg.elf` rebuilt (`gcc -O1 -w -pthread`
   in the Ubuntu root): copy it at merge.
+
+## w23-u (wave 23, group 23-U: USB stick speed, BitLocker entry)
+
+- `src/fs/blockdev.rs` (own: removable-disk write path): `write_buffered` gathers a Linux
+  program's writes to a USB disk (no pool) in runs (`src/fs/wbuf.rs`, pure logic, host crate
+  `tests/host-w23-u`); `read_at` sees them and reads ahead; `write_at`, `flush`,
+  `flush_nowait` (and so `flush_all`/`sync`) write them first; `blk-writeback` task writes
+  runs older than 1 s; `write_report` logs a written device's close; requests to the USB
+  driver at most 240 KiB (`io_max`). Disks of other drivers: unchanged paths.
+- `src/compat/linux/blockdev.rs`: `BlockFile::direct` (`O_DIRECT|O_SYNC|O_DSYNC`) else
+  `write_buffered`; the close logs `write_report`; `BLKDISCARD`/`BLKSECDISCARD` on a removable
+  disk `EOPNOTSUPP` (-95).
+- `src/compat/linux/dm/mod.rs`: a mapping's writes to a disk use `write_buffered` (its
+  flush/close/fsync already call `blockdev::flush`).
+- `tests/host-t28` (shared): fake `blockdev::write_buffered`/`write_report`; test
+  `removable_disks_refuse_discard`.
+- fusefat **hydra4** (`tools/usbdrives/fusefat/apply.py`, `build-fusefat.sh`): no `O_SYNC`,
+  fsync handler, unmount syncs. Deploy (pool AND NUC): `install-usb-drives.sh --deb
+  fusefat_0.3+dfsg-1build2hydra4_amd64.deb d5bdcc59fc8a26cee3c220e64fd664632c7de2c4337a3c0cddc03b9538769d9e`
+  (deb built in a throwaway overlay of /opt/u2604: `scratch/build_fff.sh`; copy in
+  E:\os-140\scratch\w23pay).
+- Tests: `tools/usbdrives/usb-speed-test.sh [slow|fast]` (VM), `tools/usbdrives/speed-check.sh`
+  (guest / NUC, erases the stick). docs/usb-drives.md section 8.

@@ -14,6 +14,9 @@
 //! Disk I/O is in bytes; the drivers move 4 KiB blocks, so partial blocks are read,
 //! changed and written back. Nothing is cached: a write is on its way to the disk when
 //! the call returns ([`flush`] empties the disk's own write cache).
+//! w23-u: except a Linux program's writes to a USB disk ([`write_buffered`]), gathered
+//! and written in larger pieces at the latest a second later, at `fsync`, `sync` or the
+//! writer's close.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -455,12 +458,24 @@ fn via_zfs(endpoint: u32, unit: u64, block: u64, buf: &mut [u8], write: bool) ->
 }
 // wave14 GR end
 
+/// w23-u: the most bytes of one request to block driver `endpoint`: the window, but for the
+/// USB driver 240 KiB, two of its SCSI commands (it sends at most 120 KiB in one, as Linux's
+/// usb-storage): a 256 KiB request was three commands, the last of 16 KiB, and a slow stick
+/// takes about as long for a small command as for a large one.
+fn io_max(endpoint: u32) -> usize {
+    if endpoint == crate::ipc::protocol::ENDPOINT_USB_DISK {
+        240 * 1024
+    } else {
+        service::WINDOW_SIZE
+    }
+}
+
 /// Reads whole blocks of a disk from `block` into `buf` (a multiple of [`BLOCK`] long).
 fn read_blocks(endpoint: u32, unit: u64, block: u64, buf: &mut [u8]) -> Result<(), i64> {
     if let Some(r) = via_zfs(endpoint, unit, block, buf, false) {
         return r;
     }
-    let max = service::WINDOW_SIZE;
+    let max = io_max(endpoint); // w23-u
     for (i, chunk) in buf.chunks_mut(max).enumerate() {
         let at = block + (i * max) as u64 / BLOCK;
         let n = chunk.len() as u64 / BLOCK;
@@ -476,7 +491,7 @@ fn write_blocks(endpoint: u32, unit: u64, block: u64, data: &[u8]) -> Result<(),
     if let Some(r) = via_zfs(endpoint, unit, block, &mut copy, true) {
         return r;
     }
-    let max = service::WINDOW_SIZE;
+    let max = io_max(endpoint); // w23-u
     for (i, chunk) in data.chunks(max).enumerate() {
         let at = block + (i * max) as u64 / BLOCK;
         let n = chunk.len() as u64 / BLOCK;
@@ -564,9 +579,18 @@ fn with_target_in<R>(idx: usize, wait: bool, mut f: impl FnMut(u32, u64) -> Resu
 // wave16 GM end
 
 /// Reads `buf.len()` bytes of disk `idx` at byte `offset` (any alignment); returns the
-/// bytes read (fewer at the end of the disk).
+/// bytes read (fewer at the end of the disk). w23-u: what a USB disk's gathered writes
+/// ([`write_buffered`]) hold is read from them.
 pub fn read_at(idx: usize, offset: u64, buf: &mut [u8]) -> Result<usize, i64> {
-    let (_, _, bytes) = target(idx)?;
+    match wb_hold(idx, true) {
+        Some(g) => wb_read(&g, offset, buf),
+        None => read_direct(idx, offset, buf),
+    }
+}
+
+/// [`read_at`] from the disk itself.
+fn read_direct(idx: usize, offset: u64, buf: &mut [u8]) -> Result<usize, i64> {
+    let (ep, _, bytes) = target(idx)?;
     if offset >= bytes {
         return Ok(0);
     }
@@ -578,13 +602,15 @@ pub fn read_at(idx: usize, offset: u64, buf: &mut [u8]) -> Result<usize, i64> {
         let skip = (pos % BLOCK) as usize;
         // Aligned middle part straight into the caller's buffer, a window at a time
         if skip == 0 && len - done >= BLOCK as usize {
-            let n = ((len - done) / BLOCK as usize * BLOCK as usize).min(service::WINDOW_SIZE);
+            let n = ((len - done) / BLOCK as usize * BLOCK as usize).min(io_max(ep)); // w23-u
             with_target(idx, |ep, unit| read_blocks(ep, unit, first, &mut buf[done..done + n]))?;
+            io_count(idx, |s| (s.disk_reads, s.read_bytes) = (s.disk_reads + 1, s.read_bytes + n as u64)); // w23-u
             done += n;
             continue;
         }
         let mut tmp = [0u8; BLOCK as usize];
         with_target(idx, |ep, unit| read_blocks(ep, unit, first, &mut tmp))?;
+        io_count(idx, |s| (s.disk_reads, s.read_bytes) = (s.disk_reads + 1, s.read_bytes + BLOCK)); // w23-u
         let n = (BLOCK as usize - skip).min(len - done);
         buf[done..done + n].copy_from_slice(&tmp[skip..skip + n]);
         done += n;
@@ -593,9 +619,22 @@ pub fn read_at(idx: usize, offset: u64, buf: &mut [u8]) -> Result<usize, i64> {
 }
 
 /// Writes `data` to disk `idx` at byte `offset` (any alignment; partial blocks are read
-/// first). Writes touching the pool are refused (`EBUSY`).
+/// first). Writes touching the pool are refused (`EBUSY`). w23-u: on the disk when it
+/// returns (a USB disk's gathered writes are written first).
 pub fn write_at(idx: usize, offset: u64, data: &[u8]) -> Result<usize, i64> {
-    let (_, _, bytes) = target(idx)?;
+    match wb_hold(idx, false) {
+        Some(g) => {
+            wb_with(&g, |e| e.ahead.clear());
+            wb_drain(&g)?;
+            write_direct(idx, offset, data)
+        }
+        None => write_direct(idx, offset, data),
+    }
+}
+
+/// [`write_at`] to the disk itself.
+fn write_direct(idx: usize, offset: u64, data: &[u8]) -> Result<usize, i64> {
+    let (ep, _, bytes) = target(idx)?;
     if offset >= bytes {
         return if data.is_empty() { Ok(0) } else { Err(ENOSPC) };
     }
@@ -609,8 +648,9 @@ pub fn write_at(idx: usize, offset: u64, data: &[u8]) -> Result<usize, i64> {
         let first = pos / BLOCK;
         let skip = (pos % BLOCK) as usize;
         if skip == 0 && len - done >= BLOCK as usize {
-            let n = ((len - done) / BLOCK as usize * BLOCK as usize).min(service::WINDOW_SIZE);
+            let n = ((len - done) / BLOCK as usize * BLOCK as usize).min(io_max(ep)); // w23-u
             with_target(idx, |ep, unit| write_blocks(ep, unit, first, &data[done..done + n]))?;
+            io_count(idx, |s| (s.disk_writes, s.write_bytes) = (s.disk_writes + 1, s.write_bytes + n as u64)); // w23-u
             done += n;
             continue;
         }
@@ -621,10 +661,355 @@ pub fn write_at(idx: usize, offset: u64, data: &[u8]) -> Result<usize, i64> {
             tmp[skip..skip + n].copy_from_slice(&data[done..done + n]);
             write_blocks(ep, unit, first, &tmp)
         })?;
+        // w23-u: a read and a write of a whole block for part of it
+        io_count(idx, |s| (s.disk_reads, s.read_bytes, s.disk_writes, s.write_bytes) = (s.disk_reads + 1, s.read_bytes + BLOCK, s.disk_writes + 1, s.write_bytes + BLOCK));
         done += n;
     }
     Ok(done)
 }
+
+// w23-u begin: gathered writes of USB disks
+//
+// Every write of a Linux program to a block device used to go to the disk before the call
+// returned, a 512-byte write as a read and a write of a whole 4 KiB block. mkfs.fat writes a
+// FAT one sector at a time: on the NUC (2026-12-21) `mkfs.fat -F32` of a 3.8 GB USB 2 stick
+// made about 30,000 USB commands and took 2-3 minutes (Linux: seconds, its page cache gathers
+// them). Now a program's writes to a USB disk (not holding the pool) are gathered in runs
+// (`super::wbuf`: at most [`WB_RUNS`] of up to [`WB_MAX`] bytes, [`WB_TOTAL`] together), each
+// written as one request when a write does not fit, at `fsync`, `sync`, the writer's close, a
+// direct write, or [`WB_AGE_NS`] after the first write (the `blk-writeback` task). Reads of
+// the disk see the runs. Aligned writes of [`WB_DIRECT_MIN`] or more go to the disk at once,
+// as before. A failed run's error is told to the next write or flush of the disk (as Linux's
+// writeback errors at fsync). Small reads one after another are read ahead ([`WB_AHEAD`],
+// dropped at any write of the disk).
+
+/// Most bytes a run gathers (1 MiB).
+const WB_MAX: usize = 1 << 20;
+/// Most runs of a disk (a FAT driver writes file data, a FAT sector and a directory entry).
+const WB_RUNS: usize = 16;
+/// Most bytes of a disk's runs together (4 MiB).
+const WB_TOTAL: usize = 4 << 20;
+/// A run is written at the latest this long after its first write (1 s).
+const WB_AGE_NS: u64 = 1_000_000_000;
+/// Read ahead of small reads one after another (240 KiB: two USB commands).
+const WB_AHEAD: usize = 240 * 1024;
+/// Block-aligned writes at least this long are not gathered (256 KiB).
+const WB_DIRECT_MIN: usize = 256 * 1024;
+
+/// A disk's requests and bytes since the last [`write_report`].
+#[derive(Clone, Copy, Default)]
+struct IoStat {
+    /// Program writes, bytes, when the first came (ns).
+    writes: u64,
+    bytes: u64,
+    first_ns: u64,
+    /// Disk requests (read, write: one per driver call), their bytes, cache flushes.
+    disk_reads: u64,
+    read_bytes: u64,
+    disk_writes: u64,
+    write_bytes: u64,
+    flushes: u64,
+}
+
+static IOSTAT: Mutex<Vec<(usize, IoStat)>> = Mutex::new(Vec::new());
+
+/// Adds to disk `idx`'s counts.
+fn io_count(idx: usize, f: impl FnOnce(&mut IoStat)) {
+    let mut v = IOSTAT.lock();
+    let i = match v.iter().position(|e| e.0 == idx) {
+        Some(i) => i,
+        None => {
+            v.push((idx, IoStat::default()));
+            v.len() - 1
+        }
+    };
+    f(&mut v[i].1);
+}
+
+/// A disk's runs.
+struct WbDisk {
+    idx: usize,
+    /// The disk's id (a stick plugged in later under the same index is another disk).
+    id: u64,
+    runs: super::wbuf::Runs,
+    /// Read ahead of small reads one after another.
+    ahead: super::wbuf::Ahead,
+    /// Held by a task reading, writing or flushing the disk ([`WbGuard`]).
+    busy: bool,
+    /// When the runs got their first write (ns).
+    since: u64,
+    /// The error of a run the `blk-writeback` task failed to write (0: none).
+    err: i64,
+}
+
+static WB: Mutex<Vec<WbDisk>> = Mutex::new(Vec::new());
+static WB_TASK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The id of disk `idx` if its writes are gathered: a USB disk not holding the pool.
+fn wb_eligible(idx: usize) -> Option<u64> {
+    let d = DISKS.lock();
+    let d = d.get(idx)?;
+    (d.endpoint == crate::ipc::protocol::ENDPOINT_USB_DISK && d.pool.is_none() && !d.gone).then_some(d.id)
+}
+
+/// Disk `idx`'s run held by this task: no other task reads, writes or flushes the disk
+/// meanwhile.
+struct WbGuard {
+    idx: usize,
+}
+
+impl Drop for WbGuard {
+    fn drop(&mut self) {
+        if let Some(e) = WB.lock().iter_mut().find(|e| e.idx == self.idx) {
+            e.busy = false;
+        }
+    }
+}
+
+/// Takes disk `idx`'s run (waiting while another task has it). `None` when the disk's writes
+/// are not gathered, or (`create` false) it never had a run.
+fn wb_hold(idx: usize, create: bool) -> Option<WbGuard> {
+    let id = wb_eligible(idx)?;
+    let mut looks = 0u32;
+    loop {
+        {
+            let mut w = WB.lock();
+            match w.iter().position(|e| e.idx == idx) {
+                None if !create => return None,
+                None => {
+                    w.push(WbDisk { idx, id, runs: wb_runs(), ahead: super::wbuf::Ahead::new(), busy: true, since: 0, err: 0 });
+                    return Some(WbGuard { idx });
+                }
+                Some(p) if !w[p].busy => {
+                    if w[p].id != id {
+                        // (another disk now: the pulled one's writes are lost with it)
+                        w[p] = WbDisk { idx, id, runs: wb_runs(), ahead: super::wbuf::Ahead::new(), busy: false, since: 0, err: 0 };
+                        if !create {
+                            return None;
+                        }
+                    }
+                    w[p].busy = true;
+                    return Some(WbGuard { idx });
+                }
+                Some(_) => {}
+            }
+        }
+        // (as the kernel's window wait: yielding first, then short sleeps)
+        looks += 1;
+        if looks < 1024 {
+            crate::task::yield_now();
+        } else {
+            crate::task::sleep_until_ns(crate::arch::pit::now_ns() + 250_000);
+        }
+    }
+}
+
+fn wb_runs() -> super::wbuf::Runs {
+    super::wbuf::Runs::new(WB_MAX, WB_RUNS, WB_TOTAL)
+}
+
+/// Runs `f` on the held runs.
+fn wb_with<R>(g: &WbGuard, f: impl FnOnce(&mut WbDisk) -> R) -> R {
+    let mut w = WB.lock();
+    let e = w.iter_mut().find(|e| e.idx == g.idx).expect("held run");
+    f(e)
+}
+
+/// Writes the held runs to the disk and empties them. Their blocks written only in part are
+/// read first. A failed run is dropped (`EAGAIN`, the USB driver restarting, keeps the runs
+/// not written yet); a failure of the `blk-writeback` task's earlier write is told here once.
+fn wb_drain(g: &WbGuard) -> Result<(), i64> {
+    let err = wb_with(g, |e| core::mem::replace(&mut e.err, 0));
+    let runs = wb_with(g, |e| e.runs.take());
+    wb_write_runs(g, runs, err)
+}
+
+/// Writes `runs` (taken from the held set) to the disk; `err` an earlier failure to tell.
+fn wb_write_runs(g: &WbGuard, mut runs: Vec<super::wbuf::Run>, err: i64) -> Result<(), i64> {
+    let idx = g.idx;
+    wb_with(g, |e| e.ahead.clear());
+    let mut first_err = 0;
+    while !runs.is_empty() {
+        let mut run = runs.remove(0);
+        let r = (|| {
+            for b in run.partial() {
+                let mut tmp = alloc::vec![0u8; BLOCK as usize];
+                read_direct(idx, b * BLOCK, &mut tmp)?;
+                run.fill(b, &tmp);
+            }
+            write_direct(idx, run.start * BLOCK, &run.data).map(|_| ())
+        })();
+        match r {
+            Ok(()) => {}
+            Err(EAGAIN) => {
+                // (nothing gathered meanwhile: the runs were held)
+                runs.insert(0, run);
+                wb_with(g, |e| {
+                    e.runs.restore(runs);
+                    if err < 0 {
+                        e.err = err;
+                    }
+                });
+                return Err(EAGAIN);
+            }
+            Err(e) => {
+                crate::kprintln!("[blockdev] disk {}: {} KiB of gathered writes at block {} could not be written: errno {}", idx, run.bytes() / 1024, run.start, -e);
+                if first_err == 0 {
+                    first_err = e;
+                }
+            }
+        }
+    }
+    match (err, first_err) {
+        (e, _) if e < 0 => Err(e),
+        (_, e) if e < 0 => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// [`read_at`] with disk `idx`'s runs held: the disk, then what the runs hold over it.
+fn wb_read(g: &WbGuard, offset: u64, buf: &mut [u8]) -> Result<usize, i64> {
+    let (_, _, bytes) = target(g.idx)?;
+    if offset >= bytes {
+        return Ok(0);
+    }
+    let n = (buf.len() as u64).min(bytes - offset) as usize;
+    let (covered, ahead) = wb_with(g, |e| (e.runs.covers(offset, n), e.ahead.get(offset, &mut buf[..n])));
+    if !covered && !ahead {
+        match wb_with(g, |e| e.ahead.plan(offset, n, WB_AHEAD, bytes)) {
+            Some((at, len)) => {
+                let mut data = alloc::vec![0u8; len];
+                read_direct(g.idx, at, &mut data)?;
+                wb_with(g, |e| {
+                    e.ahead.set(at, data);
+                    e.ahead.get(offset, &mut buf[..n])
+                });
+            }
+            None => {
+                read_direct(g.idx, offset, &mut buf[..n])?;
+            }
+        }
+    }
+    wb_with(g, |e| {
+        e.ahead.seen(offset, n);
+        e.runs.overlay(offset, &mut buf[..n])
+    });
+    Ok(n)
+}
+
+/// A Linux program's write (`write`, `pwrite` of `/dev/sdX`, `/dev/sdXN`, a mapped device's
+/// disk): as [`write_at`], but a USB disk's write may be gathered and reach the disk later
+/// (see above); [`flush`] writes it.
+pub fn write_buffered(idx: usize, offset: u64, data: &[u8]) -> Result<usize, i64> {
+    let (_, _, bytes) = target(idx)?;
+    if offset >= bytes {
+        return if data.is_empty() { Ok(0) } else { Err(ENOSPC) };
+    }
+    let Some(g) = wb_hold(idx, true) else { return write_at(idx, offset, data) };
+    let len = (data.len() as u64).min(bytes - offset) as usize;
+    let data = &data[..len];
+    io_count(idx, |s| {
+        if s.writes == 0 {
+            s.first_ns = crate::arch::pit::now_ns();
+        }
+        s.writes += 1;
+        s.bytes += len as u64;
+    });
+    let err = wb_with(&g, |e| {
+        e.ahead.clear();
+        core::mem::replace(&mut e.err, 0)
+    });
+    if err < 0 {
+        return Err(err);
+    }
+    if offset % BLOCK == 0 && len % BLOCK as usize == 0 && len >= WB_DIRECT_MIN {
+        wb_drain(&g)?;
+        return write_direct(idx, offset, data);
+    }
+    loop {
+        match wb_with(&g, |e| {
+            let was = e.runs.is_empty();
+            let r = e.runs.put(offset, data);
+            if r.is_ok() && was {
+                e.since = crate::arch::pit::now_ns();
+            }
+            r
+        }) {
+            Ok(()) => break,
+            Err(super::wbuf::Need::Drain) => wb_drain(&g)?,
+            Err(super::wbuf::Need::WriteRun(i)) => {
+                let run = wb_with(&g, |e| e.runs.take_run(i));
+                wb_write_runs(&g, alloc::vec![run], 0)?;
+            }
+            Err(super::wbuf::Need::Block(b)) => {
+                let mut tmp = alloc::vec![0u8; BLOCK as usize];
+                read_direct(idx, b * BLOCK, &mut tmp)?;
+                wb_with(&g, |e| e.runs.fill(b, &tmp, offset, len));
+            }
+        }
+    }
+    drop(g);
+    if !WB_TASK.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        crate::task::spawn("blk-writeback", wb_task, crate::task::TaskPriority::Normal);
+    }
+    Ok(len)
+}
+
+/// Writes the runs older than [`WB_AGE_NS`]; ends when no run is left.
+fn wb_task() {
+    use core::sync::atomic::Ordering;
+    loop {
+        crate::task::sleep_ms(200);
+        let now = crate::arch::pit::now_ns();
+        let due: Vec<usize> = WB.lock().iter().filter(|e| !e.runs.is_empty() && now.saturating_sub(e.since) >= WB_AGE_NS).map(|e| e.idx).collect();
+        for idx in due {
+            // (a kernel task holding no lock: queued calls)
+            queued_io(|| {
+                if let Some(g) = wb_hold(idx, false) {
+                    match wb_drain(&g) {
+                        Ok(()) | Err(EAGAIN) => {}
+                        Err(e) => wb_with(&g, |w| w.err = e),
+                    }
+                }
+            });
+        }
+        let left = || WB.lock().iter().any(|e| !e.runs.is_empty());
+        if !left() {
+            WB_TASK.store(false, Ordering::Release);
+            if !left() || WB_TASK.swap(true, Ordering::AcqRel) {
+                break;
+            }
+        }
+    }
+    crate::task::exit();
+}
+
+/// Logs what the program writes of disk `idx` (`name`, `/dev/sdXN`) cost since the last
+/// report, when a device file written to is closed: `[blockdev] sdb1: closed after writing:
+/// ...` (program writes, disk requests and bytes, cache flushes).
+pub fn write_report(idx: usize, name: &str) {
+    let s = {
+        let mut v = IOSTAT.lock();
+        match v.iter().position(|e| e.0 == idx) {
+            Some(i) => core::mem::take(&mut v[i].1),
+            None => return,
+        }
+    };
+    let ms = if s.writes > 0 { crate::arch::pit::now_ns().saturating_sub(s.first_ns) / 1_000_000 } else { 0 };
+    crate::kprintln!(
+        "[blockdev] {}: closed after writing: {} writes ({} KiB) in {} ms; disk requests: {} writes ({} KiB), {} reads ({} KiB), {} cache flushes",
+        name,
+        s.writes,
+        s.bytes / 1024,
+        ms,
+        s.disk_writes,
+        s.write_bytes / 1024,
+        s.disk_reads,
+        s.read_bytes / 1024,
+        s.flushes
+    );
+}
+// w23-u end
 
 /// Writes zeros over `len` bytes at `offset` (`BLKZEROOUT`, `BLKDISCARD`).
 pub fn zero_range(idx: usize, offset: u64, len: u64) -> Result<(), i64> {
@@ -638,8 +1023,12 @@ pub fn zero_range(idx: usize, offset: u64, len: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// Empties the write cache of disk `idx`.
+/// Empties the write cache of disk `idx` (w23-u: its gathered writes written first).
 pub fn flush(idx: usize) -> Result<(), i64> {
+    if let Some(g) = wb_hold(idx, false) {
+        wb_drain(&g)?;
+    }
+    io_count(idx, |s| s.flushes += 1);
     with_target(idx, |ep, unit| call(ep, MSG_BLOCK_FLUSH, [0, 0, 0, unit], |_| {}, |_, _| ())) // wave16 GM: a restarted USB driver
 }
 
@@ -647,6 +1036,16 @@ pub fn flush(idx: usize) -> Result<(), i64> {
 /// [`flush`] without waiting for a USB driver that went away or restarted (`EAGAIN` then):
 /// for a device file's close.
 pub fn flush_nowait(idx: usize) -> Result<(), i64> {
+    // w23-u: the gathered writes too (kept for the change task's flush while the driver is away)
+    if let Ok((ep, _, _)) = target(idx) {
+        if ep == crate::ipc::protocol::ENDPOINT_USB_DISK && (!service::is_online(ep) || usb_restarted()) {
+            return Err(EAGAIN);
+        }
+    }
+    if let Some(g) = wb_hold(idx, false) {
+        wb_drain(&g)?;
+    }
+    io_count(idx, |s| s.flushes += 1);
     with_target_in(idx, false, |ep, unit| call(ep, MSG_BLOCK_FLUSH, [0, 0, 0, unit], |_| {}, |_, _| ()))
 }
 // wave16 GM end

@@ -394,3 +394,25 @@ fn proc_partitions_text() {
     let name = fake::with_disk(d, |x| x.disk.name.clone());
     assert!(full.contains(&format!(" {}\n", name)) && full.contains(&format!(" {}1\n", name)), "{full}");
 }
+
+// w23-u: a USB stick does not discard (Linux: queue/discard_max_bytes 0, EOPNOTSUPP), so
+// mkfs.exfat goes on at once instead of zeros written over the whole stick; BLKZEROOUT still
+// writes zeros, and other disks still take BLKDISCARD as zeros
+#[test]
+fn removable_disks_refuse_discard() {
+    let d = disk();
+    fake::with_disk(d, |fd| {
+        fd.disk.removable = true;
+        fd.data[..512].fill(0xAA);
+    });
+    let f = open(d, 0, 2);
+    let mut range = [0u64, 512];
+    assert_eq!(f.ioctl(0x1277, p(&mut range)), -95);
+    assert_eq!(f.ioctl(0x127D, p(&mut range)), -95);
+    assert_eq!(fake::with_disk(d, |fd| fd.data[0]), 0xAA);
+    assert_eq!(f.ioctl(0x127F, p(&mut range)), 0);
+    assert_eq!(fake::with_disk(d, |fd| fd.data[0]), 0);
+    let e = disk();
+    let g = open(e, 0, 2);
+    assert_eq!(g.ioctl(0x1277, p(&mut range)), 0);
+}

@@ -727,6 +727,12 @@ pub mod blockdev {
             Ok(n)
         })
     }
+    /// w23-u: *mirror* (no gathering on the host: written at once)
+    pub fn write_buffered(idx: usize, offset: u64, src: &[u8]) -> Result<usize, i64> {
+        write_at(idx, offset, src)
+    }
+    /// w23-u: *stub* (the kernel log line of a written device's close)
+    pub fn write_report(_idx: usize, _name: &str) {}
     pub fn zero_range(idx: usize, offset: u64, len: u64) -> Result<(), i64> {
         fail(idx)?;
         op(format!("zero {idx} {offset} {len}"));

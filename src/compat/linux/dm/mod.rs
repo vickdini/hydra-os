@@ -134,7 +134,9 @@ impl Backing {
                 if !blockdev::alive(*disk, *id) {
                     return Err(EIO);
                 }
-                let n = blockdev::queued_io(|| blockdev::write_at(*disk, start + off, data))?;
+                // w23-u: gathered like a program's writes (the mapped device's flush and close
+                // write them: `dev_flush`)
+                let n = blockdev::queued_io(|| blockdev::write_buffered(*disk, start + off, data))?;
                 if n != data.len() {
                     return Err(EIO);
                 }

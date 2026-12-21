@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w23_u"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 23-U's host unit tests: the gathered writes of a removable disk (src/fs/wbuf.rs), checked against a model disk with random writes and reads"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
