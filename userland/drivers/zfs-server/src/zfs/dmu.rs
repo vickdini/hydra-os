@@ -182,6 +182,44 @@ impl Dmu {
         Ok(dn)
     }
 
+    // wave23 23-D begin: readdir-plus
+    /// The dnodes of `objs` (in that order; `None`: no such object or unreadable), read
+    /// without entering the dnode cache: one block read for every dnode block the cache does
+    /// not cover, rather than [`Self::get_dnode`]'s read (and read-ahead) per dnode. A listing
+    /// of a tree larger than the cache would otherwise empty it again and again.
+    pub fn peek_dnodes(&mut self, objs: &[u64]) -> Vec<Option<DnodePhys>> {
+        let per_block = (ZFS_BLOCK_SIZE / DNODE_SIZE) as u64;
+        let mut out: Vec<Option<DnodePhys>> = alloc::vec![None; objs.len()];
+        let mut todo: Vec<(u64, usize)> = Vec::new();
+        for (i, &o) in objs.iter().enumerate() {
+            if o == 0 || o >= self.ub.next_obj {
+                continue;
+            }
+            match self.dnodes.get(&o) {
+                Some(dn) => out[i] = Some(*dn),
+                None => todo.push((o, i)),
+            }
+        }
+        todo.sort_unstable();
+        let meta = self.ub.meta_dnode;
+        let mut block = Box::new([0u8; ZFS_BLOCK_SIZE]);
+        let mut have: Option<u64> = None;
+        for (o, i) in todo {
+            let b = o / per_block;
+            if have != Some(b) {
+                have = None;
+                if self.read_block(0, &meta, b, &mut block).is_err() {
+                    continue;
+                }
+                have = Some(b);
+            }
+            let off = (o % per_block) as usize * DNODE_SIZE;
+            out[i] = Some(DnodePhys::from_bytes(&block[off..off + DNODE_SIZE]));
+        }
+        out
+    }
+    // wave23 23-D end
+
     /// Updates an object's dnode (written to disk at the next commit).
     ///
     /// # Arguments

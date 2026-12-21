@@ -497,7 +497,8 @@ directory that get attributes; 0 = default, an eighth of the attribute table), b
 `lx.pcplus=off`; `linux pcache off` still switches everything off.
 
 Own area: `src/lx/pcache.rs`, `src/lx/pcache_core.rs`, zfs-server (`serve.rs`,
-`zfs/zpl.rs` `getattr_link`), `docs/path-cache-design.md`. Shared files changed (small,
+`zfs/zpl.rs` `getattrs_link`, `zfs/dmu.rs` `peek_dnodes`: a listing's dnodes a block at a
+time, outside the dnode cache), `docs/path-cache-design.md`. Shared files changed (small,
 marked `wave23 23-D` / `w23-d`):
 - `src/fs/zfs/fsproto.rs`: `FS_READDIR_PLUS`, `PLUS_*`, `dirent64_len`, `PlusEntry`,
   `ATTR_WIRE`, `Writer::room`/`plus_entry`, `Reader::plus_entry` (also compiled by

@@ -511,3 +511,239 @@ passes with it.
   watch does. Before, it rebuilt the whole map, which made re-adds by `inotifywait -r` and
   Baloo quadratic again. A FAN bit left over from a dropped `IN_OPEN` costs a look until
   the next removal rebuilds the map.
+
+## 8. Readdir-plus (wave 23, group 23-D)
+
+Base: `host-unit-tests` 6e26e874. Step 1 of section 7.3: a directory listing brings each
+entry's attributes along, and the kernel keeps the names and attributes in this cache, so
+the `lstat`/`stat`/`statx`/`access` calls that follow a `getdents64` (`ls -l`, `find`,
+`du`, `inotifywait -r`, Dolphin, IDE indexers) are hits instead of a vfs-server round trip
+each, with a zfs-server round trip behind it on a first look.
+
+### 8.1 Profile (before)
+
+Base 6e26e874 (22-C's cache on), headless VM (KVM, 2 CPUs, 4 GB, the pool on the WSL
+disk), fresh boot per scenario, `tools/lxbench/w23bench.sh` (statbench's `sb tree`: the
+walk of `/usr/share` the way `find`/`inotifywait -r`/Dolphin's indexers do it, `openat` +
+`getdents64` + `fstatat(AT_SYMLINK_NOFOLLOW)` of every entry, timed per call):
+
+| `/usr/share`: 5,768 directories, 71,960 entries | cold (first walk after boot) | warm |
+|---|---|---|
+| whole walk | 8.82 s | 0.70 s |
+| `getdents64` (11,572 calls) | 3,636 ms (314 us each) | 246 ms (21 us) |
+| `fstatat` (71,960 calls) | 4,882 ms (68 us each; 273 over 1 ms, max 66 ms) | 238 ms (3.3 us: cache hits) |
+| `openat` (5,768) | 156 ms | 128 ms |
+
+A cold walk spends more time in the `lstat`s after the listings than in the listings: each
+entry a miss of the kernel cache, a vfs-server walk step and a zfs-server `FS_GETATTR`
+(whose dnode the listing's prefetch usually brought, but each a round trip through both
+services: ~68 us). Warm, 22-C's cache already answers them (3.3 us): there readdir-plus can
+win nothing but the misses after evictions. So the target is the first look at a tree: a
+file manager opening a folder, `find`/`du` after boot, an indexer, `git status` on a cold
+checkout.
+
+### 8.2 Where the listing is: the kernel, not vfs-server
+
+`getdents64` is answered by the kernel's own file code: it asks zfs-server for a batch of
+entries (`FS_READDIR`) directly; vfs-server serves `getdents64` only when told to claim it
+(`calls=...`, its `EXTRA` list: claiming it made a warm `find` twice as slow, wave 10). So
+the listing is filled by the kernel itself, the same way the kernel's own changes
+invalidate it (section 3.5), and not by vfs-server: vfs-server would have to list the
+directory a second time, or the kernel to send it what it listed, both a round trip per
+batch. The rules vfs-server applies to the steps it sends (section 3.4) are applied by the
+kernel to the entries it lists (8.4). vfs-server keeps owning every name change, mount,
+permission and policy decision; the cache stays a cache of the file service's answers.
+
+### 8.3 The protocol: `FS_READDIR_PLUS`
+
+A new zfs-server request (`src/fs/zfs/fsproto.rs`, shared by the kernel, zfs-server and
+the host tests): `(dir, cookie, max, dirent bytes, flags) -> entries`. Each entry is
+`FS_READDIR`'s (object, type, next cookie, name), then a word saying what follows, then the
+object's attributes (`FS_GETATTR`'s record) and, for a symbolic link whose target lives in
+its dnode (no data block read), the target (up to 255 bytes).
+
+- **Bounded batches:** at most `max` entries (the caller's buffer / 24, as before), and
+  only as many as the caller's `linux_dirent64` buffer takes (`dirent bytes`: zfs-server
+  sums the record sizes and stops before the one that would not fit; the first always
+  comes). Before, a 32 KiB buffer asked for 1,365 entries and the kernel dropped the ones
+  that did not fit (about half with typical names) and asked for them again on the next
+  call; now nothing is listed twice.
+- **The shared buffer:** the reply is written into zfs-server's window as for every
+  request (192 KiB before the event area). An entry is written whole or not at all
+  (`Writer::plus_entry`); about 170 bytes an entry, so a full 32 KiB `getdents64` (at most
+  about 800 names of 20 bytes) takes 140 KiB.
+- **One moment:** the entries and their attributes are read under zfs-server's one lock in
+  one request, so they are of one moment. `readdir` already prefetched the listing's dnodes
+  in a few disk requests (they are mostly in the same blocks): the attributes cost no
+  extra disk reads. They are read a dnode block at a time (`Dmu::peek_dnodes`), without
+  entering zfs-server's dnode cache (8.8: a listing of a large tree would empty it).
+- **Not logged:** a listing changes nothing (the intent log logs only requests that did).
+- **Old servers:** a zfs-server that does not know the request answers `ENOSYS`; the kernel
+  then lists the plain way from then on.
+
+### 8.4 Which entries are kept
+
+The kernel's `getdents64` (`src/compat/linux/vfs.rs`) asks for attributes
+(`lx::pcache::listing_begin`) when:
+
+- the cache and readdir-plus are on and vfs-server is online;
+- the descriptor is a directory of the initial namespace's pool tree (`mnt` 0), not opened
+  through another process's root (`/proc/N/root`), not a FUSE directory, not `/proc`
+  (lx-proc's listing) or `/dev/pts` (tty-server's);
+- the listing position is below the **huge-directory limit**: entries past an eighth of
+  the attribute table (16,384 entries with the 4 GB tables, 2,048 with the smallest; by
+  directory position at about 32 bytes an entry; `linux pcache plus N` sets it) come
+  without attributes, so one huge directory cannot push everything else out, and its
+  listing costs zfs-server no more than before.
+
+Of what came, after the caller got its records (`lx::pcache::listing_fill`), only the
+entries the caller received are kept:
+
+- every entry's **attributes** (also `.`: the directory itself, and `..`: its parent);
+- **link targets** that came with the listing (inline links: most of them);
+- the **name** -> object step, unless: the name is `.` or `..`, longer than 48 bytes, not a
+  pool object; a FUSE mount of the initial namespace covers the child (the namespace's only
+  mounts, section 3.4); or the name is one another service may serve
+  (`pcache_core::may_serve`, the same list as vfs-server's `calls/served.rs`, a host test
+  compares them) in this directory: control group interface files never, numbers and
+  `ptmx` not in a directory that is its parent's `pts`, `pts` not in its parent's `dev`,
+  `devices`/`firmware`/`fs` not in its parent's `sys` (two lookups per listing at most, as
+  vfs-server's `plain_for_all`). `proc` in a caller's root is refused by the walk itself
+  (3.3), whatever was kept.
+- **No negative entries:** a listing does not say which names are missing in a way the
+  name table can keep (it would need a "this directory is complete" mark that every create
+  forgets); misses of missing names are filled by vfs-server as before.
+
+### 8.5 Coherence
+
+The listing is a fill like vfs-server's (section 3.5), with the same rules:
+
+- The generation is read **before** the request (`listing_begin`); every record of the
+  listing is dropped when a forget since then touched it (a name of this directory, the
+  whole directory, the object's attributes, everything), and the whole listing is refused
+  when more than 256 forgets came in between. A change the file service made while
+  zfs-server read the directory, or after, therefore never leaves a stale entry: its forget
+  either comes after the fill (and removes the entry) or before it (and drops the record).
+  This holds for every change: vfs-server's (rename, unlink, create, link, chmod...) and the
+  kernel's own (writes and truncations through descriptors, its own renames), because both
+  forget only after zfs-server made the change.
+- The mount table generation is read before the request too; a listing made while the
+  initial namespace's table changed is refused, and one for a newer table empties the tables
+  first, as a fill does.
+- The fill takes 32 entries per hold of the writer lock, interrupts off only for each
+  piece; a forget between two pieces is seen by the later ones (same ring).
+- **Other clients:** zfs-server has two clients, the kernel and vfs-server, and both
+  forget what they change. A listing of another namespace or another file server is not
+  kept (8.4). Hard links share the object's attribute entry; a new link forgets it
+  (vfs-server's `make.rs`). Object numbers reused after an unlink: the unlink forgets the
+  object (attributes, link target, the names in it).
+- **Permissions** stay per caller: a listing keeps facts (names, attributes), never a
+  decision; the walk checks search permission on every directory for each caller from the
+  cached attributes, and gives the call to vfs-server where the mode bits do not decide (an
+  ACL, ABAC, Landlock). Listing a directory needs read permission there; a cached name lets
+  another caller `stat` it only if that caller may search the directory, as on Linux.
+
+### 8.6 Memory and cost limits
+
+No new tables: the listing fills the existing ones (32 MiB with 4 GB of memory). The
+huge-directory limit (8.4) bounds what one directory takes. Kernel cost per entry: three
+records, each written only when it changed (a second listing of the same directory writes
+nothing but the reads). zfs-server cost per entry: a 512-byte dnode decoded from a block
+`readdir` already fetched (one block read per 8 dnodes); its dnode cache is left as it was.
+
+### 8.7 The switches
+
+- `linux pcache plus off|on` (hydra-shell): listings without / with attributes (off:
+  exactly the listing of before, `FS_READDIR`). Boot word `lx.pcplus=off`.
+- `linux pcache plus N`: entries of a directory that get attributes (0: the default, an
+  eighth of the attribute table).
+- `linux pcache off` switches the whole cache off, listings included.
+- `linux pcache stats` has a readdir-plus part: listings, entries, records taken, listings
+  refused, listings not tried, names not kept because another service may serve them, and
+  the kernel time per listing.
+
+### 8.8 Results
+
+Same VM and method as 8.1; "base" = 6e26e874, "plus on" / "plus off" = this branch with
+`linux pcache plus on` (default) / `off`. One fresh boot per row group; cold = first run,
+warm = best of the next two.
+
+| Workload | base cold | plus on cold | base warm | plus on warm | plus off warm |
+|---|---|---|---|---|---|
+| `sb tree /usr/share` (walk + lstat) | 8.82 s | **4.91 s** | 0.70 s | 0.72 s | 0.79 s |
+| ... its `fstatat`s (71,960) | 4,882 ms | **316 ms** | 238 ms | 208 ms | 264 ms |
+| ... its `getdents64`s (11,572) | 3,636 ms | 3,893 ms | 246 ms | 292 ms | 283 ms |
+| `find /usr -printf '%s\n'` | 10.80 s | **6.14 s** | 1.05 s | 0.89 s | 1.19 s |
+| `du -s /usr` | 11.00 s | **6.50 s** | 1.52 s | 1.45 s | 2.38 s |
+| `inotifywait -r /usr/share` (minus its 1 s timeout) | 9.40 s | **5.14 s** | 0.79 s | 0.88 s | 0.76 s |
+| `ls -lR /usr/share` | 12.08 s | 11.87 s | 4.03 s | 4.13 s | 4.32 s |
+| `git status` (46,693 files) | 5.94 s | 5.22 s | 0.54 s | 0.58 s | 0.62 s |
+| `find /usr/share -type d` (no stat) | - | - | 0.50 s | 0.57 s | 0.57 s |
+| `ls -l /usr/share/icons/*/*` | 0.086 s | 0.099 s | 0.059 s | 0.058 s | 0.062 s |
+
+- The first walk of a tree is 1.7-1.8x faster (`find`, `du`, `inotifywait -r`, the walk):
+  the `lstat`s after the listings are hits (316 ms instead of 4.9 s); the listings
+  themselves cost a little more (the dnodes are read and sent with them).
+- Warm (everything already in the cache) is unchanged within noise: there was nothing to
+  win, and the listing costs about 4 us more per `getdents64` (`find -type d`, which
+  stats nothing, +0.07 s over 11,572 listings).
+- `ls -lR`: uutils `ls -l` (Ubuntu 26.04's `ls`) calls `listxattr` of every entry by its
+  *relative* name after the `statx`; those calls go to vfs-server either way and dominate
+  (and fail with `ENOENT` relative to the working directory, a uutils quirk). Caching xattr
+  lists was judged not worth a new table here.
+- `git status` stats every file of its index by path (`lstat("a/b/c")`), mostly not after a
+  listing of that directory; a cold run gains a little from the listings it makes for
+  untracked files.
+- The cold "plus off" runs of this branch (not in the table) were as slow as base or slower
+  (host disk noise: `ls -lR` 16.8 s, `du` 18.2 s); warm "plus off" equals base.
+
+**First version, warm regression (fixed):** the first build read each entry's attributes
+in zfs-server with `getattr` (`get_dnode`): warm walks became 2.5x slower (`sb tree`
+0.70 -> 1.77 s, `getdents64` 21 -> 112 us). Cause: zfs-server's dnode cache holds 65,536
+dnodes and empties itself when full; `/usr` has more objects, so a listing of every entry
+emptied it again and again, and each miss was a 4 KiB block read plus read-ahead for one
+512-byte dnode. Readdir-plus now reads a listing's dnodes a block at a time
+(`Dmu::peek_dnodes`: 8 per block, sorted, from the dnode cache when there, never entering
+it), which made the listing ~4 us dearer instead of ~90 us.
+
+KDE login (`tools/lxbench/kde.sh` steps, fresh boot each, alternating on/off; seconds from
+the password's Enter until the screen settles): plus on 41.6 / 36.6 / 44.6 (median 41.6),
+plus off 41.7 / 41.7 / 45.3 (median 41.7); no crash. A login lists ~1,900 directories
+(~39,000 entries): not a stat-after-listing workload, so no measurable change, either way.
+
+### 8.9 Tests
+
+- Host: `tests/host-w22-c/src/tests_plus.rs` (listings make the walks that follow hits,
+  attributes kept without names, forgets during a listing and between two pieces, too many
+  forgets, another mount table, a directory larger than the tables, two listers racing
+  renames/unlinks/creates of a model server, the served-name list against vfs-server's
+  source, the wire format), `tests/host-w8-z/src/replay_tests.rs` (zfs-server's
+  `FS_READDIR_PLUS` against `FS_READDIR` and `FS_GETATTR`, the dirent budget, paging,
+  errors, nothing logged, dnodes read uncached after a restart and changed since the
+  commit).
+- VM: `tests/linux/plusstorm_test.c` (`esp/bin/plusstorm.elf`): three workers rename,
+  unlink, create, link, chmod, append, make and remove directories and symbolic links in
+  one directory while three listers list it and `fstatat` every entry; after each round
+  every name is compared with what the file service says without the cache (`open(O_PATH)`
+  and `fstat`). With readdir-plus on, off, and the cache off; as a user and as root. And
+  22-C's `pcstorm`, `pcerrno`, `shanon` with readdir-plus on and off.
+- `tests/host-w8-z`: `a_reused_object_number_of_a_symlink_is_not_written` (8.10).
+
+### 8.10 Found on the way: a descriptor on a reused object number
+
+The first plusstorm runs with readdir-plus on stopped zfs-server: `readlink` panicked on an
+inline link target of 254 bytes in a 216-byte dnode bonus. Cause (not readdir-plus; it can
+happen without it, readdir-plus only made the storm denser): `open` by name is two
+requests, vfs-server's lookup and then the kernel's `FS_OPEN_REF` when it installs the
+descriptor. A file unlinked by another process in between had no open reference yet, so
+zfs-server freed it; its object number is the head of the (LIFO) free list, so the next
+create got it, here a `symlinkat`; the new descriptor then appended 251 bytes to the link
+(`write` checked only for directories). Fixed in zfs-server: `write` and a size `setattr` of
+a symbolic link give `EINVAL` (nothing opens a link for writing), and `readlink` of an inline
+target longer than the bonus gives `EIO` instead of panicking. **Still open:** the same race
+with a regular file reusing the number (the descriptor then reads and writes the new file).
+The fix is the dnode `generation` (already kept, bumped on every reuse) checked at
+`FS_OPEN_REF`: vfs-server's open answer would carry it and zfs-server refuse a reference on
+an object of another generation (`ENOENT`, as Linux where the unlink won); it changes the
+handle install of vfs-server and the kernel (shared hot files), so it is left for a group
+that owns them.

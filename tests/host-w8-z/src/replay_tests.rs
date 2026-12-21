@@ -950,4 +950,37 @@ fn a_reused_object_number_of_a_symlink_is_not_written() {
     assert_eq!(r.2[..r.1 as usize].to_vec(), b"n12".to_vec());
     assert_eq!(getattr(l).unwrap().size, 3);
 }
+
+/// After a restart (no dnode cached), with one dnode changed since the commit and one
+/// object freed: the listing's attributes are those of `FS_GETATTR` (dnodes read a block at
+/// a time, the changed one from the cache).
+#[test]
+fn readdir_plus_reads_uncached_and_changed_dnodes_right() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = fresh();
+    let (d, short, _) = plus_dir();
+    sync();
+    m.kill();
+    let r = m.start();
+    assert!(r.matched, "{:?}", r);
+    let f1 = lookup(d, "f1xxx").unwrap();
+    ok(req(FS_SETATTR, |w| {
+        w.u64(f1);
+        w.setattr(&SetAttr { mode: Some(0o640), ..Default::default() });
+    }));
+    unlink(d, "f2xxxxxx");
+    let got = plus(d, 0, 10_000, 0, PLUS_ATTRS | PLUS_LINKS);
+    assert_eq!(got.len(), plain_list(d).len());
+    for p in &got {
+        let a = p.attr.as_ref().expect("attributes with every entry");
+        assert!(same_attr(a, &getattr(p.e.ino).unwrap()), "{:?}", String::from_utf8_lossy(&p.e.name));
+        if p.e.ino == f1 {
+            assert_eq!(a.mode & 0o7777, 0o640);
+        }
+        if p.e.ino == short {
+            assert_eq!(p.link.as_deref(), Some(&b"../somewhere/else"[..]));
+        }
+    }
+    m.kill();
+}
 // wave23 23-D end

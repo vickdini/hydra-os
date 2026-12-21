@@ -434,13 +434,19 @@ impl ZfsServer {
     }
 
     // wave23 23-D begin: readdir-plus
-    /// [`Self::getattr`] and, with `link`, the target of a symbolic link kept in the dnode
-    /// itself (up to `link_max` bytes; no data block is read): one dnode read.
-    pub fn getattr_link(&mut self, ino: u64, link: bool, link_max: usize) -> ZplResult<(Attr, Option<Vec<u8>>)> {
-        let dn = self.dnode(ino)?;
+    /// [`Self::getattr`] of many objects (a listing's) and, with `link`, the target of a
+    /// symbolic link kept in the dnode itself (up to `link_max` bytes; no data block is
+    /// read): their dnodes read a block at a time, without entering the dnode cache
+    /// ([`super::dmu::Dmu::peek_dnodes`]); `None` for an object that is gone.
+    pub fn getattrs_link(&mut self, inos: &[u64], link: bool, link_max: usize) -> Vec<Option<(Attr, Option<Vec<u8>>)>> {
+        let dns = self.dmu.peek_dnodes(inos);
+        inos.iter().zip(dns).map(|(&ino, dn)| dn.filter(|d| d.mode != 0).map(|d| Self::attr_link_of(ino, &d, link, link_max))).collect()
+    }
+
+    fn attr_link_of(ino: u64, dn: &DnodePhys, link: bool, link_max: usize) -> (Attr, Option<Vec<u8>>) {
         let t = (link && dn.mode & S_IFMT == S_IFLNK && dn.flags & DNODE_FLAG_INLINE != 0 && (dn.size as usize) <= link_max.min(dn.bonus.len()))
             .then(|| dn.bonus[..dn.size as usize].to_vec());
-        Ok((Self::attr_of(ino, &dn), t))
+        (Self::attr_of(ino, dn), t)
     }
     // wave23 23-D end
 
