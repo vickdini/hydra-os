@@ -539,3 +539,10 @@ kdialog and hydra-shot (all present).
   - L6: `io_count` only runs for USB disks (no IOSTAT lock on the pool path; the WB lock was already skipped there).
   - L8: `speed-check.sh DEV|- SERIAL|SIZE [MIB]` never picks a disk itself and refuses a non-USB, mounted, swap, ESP, Hydra/ZFS-labelled or pool-labelled disk. `nuc-w23u.sh speed` needs the serial or size.
   - Memory: `WB_ALL` = 12 MiB across all USB disks.
+- Review 2 (23-U):
+  - M1: `usb_rescan` marks every disk in `EJECTED` as gone before the diff, so a stick plugged in again before the post-eject rescan never pairs with the powered-off entry. usb-driver `disk_dev` hides a disk whose slot is in `eject_pending` (not listed, not served). Host test (t33) `a_stick_plugged_in_again_before_the_rescan_is_a_new_disk`.
+  - M2: `blockdev::eject` drains with the run held, pushes the id into `EJECTING` before `MSG_BLOCK_EJECT` (rolled back on failure), and the driver call goes through `with_target_as(.., eject=true)`. `target` and `wb_eligible`/`wb_hold` refuse an ejecting disk (ENODEV, nothing gathered). Non-empty runs dropped at eject or on a disk change are logged. Host test (t33) `writes_while_a_stick_is_powered_off_fail_instead_of_being_lost`.
+  - L: `src/arch/power.rs` (shared) `FLUSH_STATE` idle/running/given-up: a timed-out flush is not waited for again; one that finished starts anew (t32 test extended). `src/arch/trial.rs` (shared): the feeder's own restart calls `tco::reload_long()` before `power::reboot()`.
+  - L: SG_IO 0x35 on a powered-off disk answers 0 (`blockdev::powered_off`, t28 fake added).
+  - L: past `WB_ALL` the oldest disk's runs are drained (`wb_try_hold`, no waiting); otherwise the writer's own. Host test (t33) `past_the_shared_limit_the_oldest_sticks_writes_go_out`.
+  - L: `speed-check.sh [--force]` refuses a disk where `blkid -p` finds a file system/signature or a `-FVE-FS-` BitLocker signature (its own SPEEDFAT/SPEEDEXF excepted); `nuc-w23u.sh HOST speed DEV EXP [--force]`. Documented in docs/usb-drives.md §8.
