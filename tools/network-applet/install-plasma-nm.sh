@@ -129,7 +129,10 @@ echo "${NMVER#*:}" | sed 's/-.*//' >$D/nm-version
 } >$D/installed
 
 # 5. hydra-nm now (on a running Hydra)
-if [ -x /usr/libexec/hydra-nm ] && [ -S /run/dbus/system_bus_socket ] && [ -r /proc/version ] && grep -qi hydra /proc/version 2>/dev/null; then
+bus_up() { dbus-send --system --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetId >/dev/null 2>&1; }
+if [ -x /usr/libexec/hydra-nm ] && grep -qi hydra /proc/version 2>/dev/null && ! bus_up; then
+    say "the system bus is not running (the Hydra shell without the desktop): hydra-nm starts with the desktop"
+elif [ -x /usr/libexec/hydra-nm ] && grep -qi hydra /proc/version 2>/dev/null; then
     if dbus-send --system --print-reply --dest=org.freedesktop.NetworkManager /org/freedesktop/NetworkManager \
         org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
         say "hydra-nm is running"

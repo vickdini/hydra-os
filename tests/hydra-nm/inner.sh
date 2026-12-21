@@ -51,9 +51,14 @@ fi
 check "busctl: introspect the manager" bash -c "busctl --system introspect org.freedesktop.NetworkManager /org/freedesktop/NetworkManager | grep -q ActivateConnection"
 check "busctl: Version property" bash -c "busctl --system get-property org.freedesktop.NetworkManager /org/freedesktop/NetworkManager org.freedesktop.NetworkManager Version | grep -q '\"1\\.'"
 
-# scan -> list
-nm dev wifi rescan >/dev/null 2>&1
+# scan -> list (nmcli waits for a LastScan after its request)
+check "nmcli dev wifi rescan returns" timeout 20 "$NMCLI" dev wifi rescan
 sleep 1
+WP0=$(busctl --system call org.freedesktop.NetworkManager /org/freedesktop/NetworkManager org.freedesktop.NetworkManager GetDeviceByIpIface s wlan0 | awk '{print $2}' | tr -d '"')
+ls1=$(busctl --system get-property org.freedesktop.NetworkManager "$WP0" org.freedesktop.NetworkManager.Device.Wireless LastScan)
+sleep 4.5
+ls2=$(busctl --system get-property org.freedesktop.NetworkManager "$WP0" org.freedesktop.NetworkManager.Device.Wireless LastScan)
+check "LastScan stays put between scans ($ls1)" test "$ls1" = "$ls2"
 L=$(nm -t -f SSID,SIGNAL,CHAN,SECURITY dev wifi list 2>&1)
 check "scan: Home 100% WPA2" bash -c "echo '$L' | grep -qx 'Home:100:6:WPA2'"
 check "scan: Open 60% open" bash -c "echo '$L' | grep -qx 'Open:60:36:'"
@@ -88,6 +93,10 @@ check "Home active again" bash -c "$NMCLI -t -f NAME con show --active | grep -q
 
 WP=$(busctl --system call org.freedesktop.NetworkManager /org/freedesktop/NetworkManager org.freedesktop.NetworkManager GetDeviceByIpIface s wlan0 | awk '{print $2}' | tr -d '"')
 check "busctl: introspect wlan0 (GetAllAccessPoints, Bitrate)" bash -c "busctl --system introspect org.freedesktop.NetworkManager '$WP' | grep -q GetAllAccessPoints && busctl --system introspect org.freedesktop.NetworkManager '$WP' | grep -q Bitrate"
+# Device.Statistics (plasma-nm's speeds): counters move only while a rate is set
+check "statistics: RefreshRateMs settable" busctl --system set-property org.freedesktop.NetworkManager "$WP" org.freedesktop.NetworkManager.Device.Statistics RefreshRateMs u 1000
+check "statistics: rate read back" bash -c "busctl --system get-property org.freedesktop.NetworkManager '$WP' org.freedesktop.NetworkManager.Device.Statistics RefreshRateMs | grep -qx 'u 1000'"
+busctl --system set-property org.freedesktop.NetworkManager "$WP" org.freedesktop.NetworkManager.Device.Statistics RefreshRateMs u 0
 # modify, delete
 check "con modify Home priority" nm con modify Home connection.autoconnect-priority 7
 check "the keyfile has the priority" bash -c "grep -q '^autoconnect-priority=7' '$f'"
@@ -102,6 +111,13 @@ nm con down Home >/dev/null 2>&1
 out=$(printf 'correct horse\n' | timeout 60 "$NMCLI" --ask con up Home 2>&1) && ok "agent: nmcli --ask gives the password" || bad "agent: nmcli --ask gives the password" "$out"
 check "agent: Home active" bash -c "$NMCLI -t -f NAME con show --active | grep -qx Home"
 
+# idle: no signals while nothing changes (plasma-nm would wake for each)
+if command -v dbus-monitor >/dev/null; then
+    sleep 3
+    timeout 8 dbus-monitor --system "type='signal',path_namespace='/org/freedesktop/NetworkManager'" >mon 2>/dev/null
+    n=$(grep '^signal' mon | grep -vc 'path=/org/freedesktop/DBus;')
+    check "idle: no signals in 8 s ($n)" test "$n" -le 1; [ "$n" -le 1 ] || grep '^signal' mon | sed 's/.*path=/       /' | head -5
+fi
 # Wi-Fi off / on
 check "radio wifi off" nm radio wifi off
 check "wlan0 unavailable" bash -c "$NMCLI -t -f DEVICE,STATE dev | grep -qx 'wlan0:unavailable'"

@@ -72,6 +72,7 @@
 #define DEVICE_IFACE NM_IFACE ".Device"
 #define WIRED_IFACE NM_IFACE ".Device.Wired"
 #define WIRELESS_IFACE NM_IFACE ".Device.Wireless"
+#define STATS_IFACE NM_IFACE ".Device.Statistics"
 #define AP_IFACE NM_IFACE ".AccessPoint"
 #define ACTIVE_IFACE NM_IFACE ".Connection.Active"
 #define IP4_IFACE NM_IFACE ".IP4Config"
@@ -238,6 +239,7 @@ struct nlink {
     char mac[18];
     uint32_t addr; /* network order, 0: none */
     int prefix;
+    uint64_t rx, tx; /* bytes (IFLA_STATS64) */
 };
 static struct nlink links[16];
 static int nlinks;
@@ -310,6 +312,10 @@ static void on_link(struct nlmsghdr *h) {
         else if (a->rta_type == IFLA_ADDRESS && RTA_PAYLOAD(a) == 6) {
             unsigned char *m = RTA_DATA(a);
             snprintf(l->mac, sizeof l->mac, "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
+        } else if (a->rta_type == 23 /* IFLA_STATS64 */ && RTA_PAYLOAD(a) >= 32) {
+            /* struct rtnl_link_stats64: rx_packets, tx_packets, rx_bytes, tx_bytes, ... */
+            memcpy(&l->rx, (char *)RTA_DATA(a) + 16, 8);
+            memcpy(&l->tx, (char *)RTA_DATA(a) + 24, 8);
         }
     }
     if (l->name[0])
@@ -419,6 +425,11 @@ struct device {
     int ac; /* the active connection's index, -1 */
     int gen_conn; /* Ethernet: its generated connection's index */
     int seen;
+    /* Device.Statistics: the counters move only at the rate a client asked for (plasma-nm
+     * asks while its popup is open), so they cause no signals otherwise */
+    uint32_t stats_rate; /* ms, 0: off */
+    long long stats_due;
+    uint64_t rx, tx;
 };
 
 struct ap {
@@ -474,6 +485,10 @@ static struct agent agents[MAX_AGENT];
 static int next_dev_id = 1, next_ap_id = 1, next_conn_id = 1, next_act_id = 1;
 static struct winfo wi;
 static long long last_info, last_links;
+/* when the last scan ended (CLOCK_BOOTTIME ms; -1 none): fixed once seen, so LastScan does
+ * not move with each poll, and never before the RequestScan that asked for it (nmcli waits
+ * for a LastScan after its request) */
+static long long scan_stamp = -1;
 static int scan_requested;
 
 static int dev_wifi(void) {
@@ -863,7 +878,7 @@ static struct oref parse_path(const char *p) {
 /* The interfaces of an object (NULL-terminated). */
 static const char **ifaces_of(struct oref o) {
     static const char *mgr[] = {NM_IFACE, NULL}, *set[] = {SETTINGS_IFACE, NULL}, *con[] = {CONN_IFACE, NULL},
-                      *wired[] = {DEVICE_IFACE, WIRED_IFACE, NULL}, *wless[] = {DEVICE_IFACE, WIRELESS_IFACE, NULL}, *ap[] = {AP_IFACE, NULL},
+                      *wired[] = {DEVICE_IFACE, WIRED_IFACE, STATS_IFACE, NULL}, *wless[] = {DEVICE_IFACE, WIRELESS_IFACE, STATS_IFACE, NULL}, *ap[] = {AP_IFACE, NULL},
                       *act[] = {ACTIVE_IFACE, NULL}, *ip4[] = {IP4_IFACE, NULL}, *agm[] = {AGENTMGR_IFACE, NULL}, *dns[] = {DNS_IFACE, NULL},
                       *none[] = {NULL};
     switch (o.type) {
@@ -1096,7 +1111,7 @@ static void props_wireless(It *d, int i) {
         ap_path(aa, ao, sizeof ao);
     put_o(d, "ActiveAccessPoint", ao);
     put_u(d, "WirelessCapabilities", 0x4 | 0x8 | 0x10 | 0x20 | 0x100 | 0x200 | 0x400);
-    put_x(d, "LastScan", wi.last_scan >= 0 ? boottime_ms() - wi.last_scan * 1000 : -1);
+    put_x(d, "LastScan", scan_stamp);
 }
 
 static void props_ap(It *d, int a) {
@@ -1201,7 +1216,11 @@ static int props_of(struct oref o, const char *iface, It *d) {
         props_wired(d, o.idx);
     else if (o.type == O_DEVICE && !strcmp(iface, WIRELESS_IFACE) && devs[o.idx].type == NM_DEVICE_TYPE_WIFI)
         props_wireless(d, o.idx);
-    else if (o.type == O_AP && !strcmp(iface, AP_IFACE))
+    else if (o.type == O_DEVICE && !strcmp(iface, STATS_IFACE)) {
+        put_u(d, "RefreshRateMs", devs[o.idx].stats_rate);
+        put_t(d, "TxBytes", devs[o.idx].tx);
+        put_t(d, "RxBytes", devs[o.idx].rx);
+    } else if (o.type == O_AP && !strcmp(iface, AP_IFACE))
         props_ap(d, o.idx);
     else if (o.type == O_ACTIVE && !strcmp(iface, ACTIVE_IFACE))
         props_active(d, o.idx);
@@ -1224,7 +1243,7 @@ struct announced {
     int used, seen;
     char path[80];
     struct oref o;
-    uint64_t hash[2];
+    uint64_t hash[4];
     uint32_t state; /* devices and active connections: the state last told */
     int wifi;       /* a Wi-Fi device (for InterfacesRemoved) */
 };
@@ -1367,7 +1386,7 @@ static void announce(void) {
         ann[a].o = refs[k];
         const char **ifs = ifaces_of(refs[k]);
         if (fresh) {
-            for (int q = 0; ifs[q] && q < 2; q++)
+            for (int q = 0; ifs[q] && q < 4; q++)
                 ann[a].hash[q] = props_hash(refs[k], ifs[q]);
             DBusMessage *s = dbus_message_new_signal("/org/freedesktop", OM_IFACE, "InterfacesAdded");
             It it;
@@ -1407,7 +1426,7 @@ static void announce(void) {
             emit(s);
             ann[a].state = x->state;
         }
-        for (int q = 0; ifs[q] && q < 2; q++) {
+        for (int q = 0; ifs[q] && q < 4; q++) {
             uint64_t h = props_hash(refs[k], ifs[q]);
             if (h != ann[a].hash[q]) {
                 ann[a].hash[q] = h;
@@ -1438,10 +1457,12 @@ static void announce(void) {
         dbus_message_iter_init_append(s, &it);
         dbus_message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &p);
         dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "s", &arr);
+        static const char *stats_iface = STATS_IFACE;
         static const char *all[] = {NM_IFACE ".Device", WIRED_IFACE, WIRELESS_IFACE, AP_IFACE, CONN_IFACE, ACTIVE_IFACE, IP4_IFACE};
         if (t == O_DEVICE) {
             dbus_message_iter_append_basic(&arr, DBUS_TYPE_STRING, &all[0]);
             dbus_message_iter_append_basic(&arr, DBUS_TYPE_STRING, &all[ann[j].wifi ? 2 : 1]);
+            dbus_message_iter_append_basic(&arr, DBUS_TYPE_STRING, &stats_iface);
         } else {
             const char *x = t == O_AP ? all[3] : t == O_CONN ? all[4] : t == O_ACTIVE ? all[5] : all[6];
             dbus_message_iter_append_basic(&arr, DBUS_TYPE_STRING, &x);
@@ -2303,7 +2324,7 @@ static void refresh_aps(int dv) {
     int n = wlist_parse(text, b, MAX_AP);
     if (n < 0)
         return;
-    long long seen = boottime_ms() - (wi.last_scan >= 0 ? wi.last_scan * 1000 : 0);
+    long long seen = scan_stamp >= 0 ? scan_stamp : boottime_ms();
     for (int a = 0; a < MAX_AP; a++)
         if (aps[a].used && aps[a].dev == dv)
             aps[a].used = 2; /* (not yet seen in this list) */
@@ -2412,6 +2433,14 @@ static void refresh_wifi(void) {
         return;
     }
     int list_due = w.last_scan != wi.last_scan || !wi.valid || (wi.scanning && !w.scanning);
+    if (w.last_scan >= 0) {
+        long long t = boottime_ms(), cand = t - w.last_scan * 1000;
+        if (scan_stamp < 0)
+            scan_stamp = cand;
+        else if ((wi.valid && wi.scanning && !w.scanning) || cand > scan_stamp + 1500)
+            scan_stamp = t;
+    } else
+        scan_stamp = -1;
     wi = w;
     if (dv < 0) {
         dv = dev_add("wlan0", NM_DEVICE_TYPE_WIFI);
@@ -2556,12 +2585,36 @@ static void autoconnect(int dv) {
         logmsg("autoconnect of %s: %s", conns[best].c.id, err);
 }
 
+/* Device.Statistics: copied from the links when due */
+static void refresh_stats(int force) {
+    long long t = now_ms();
+    for (int i = 0; i < MAX_DEV; i++) {
+        struct device *v = &devs[i];
+        if (!v->used || (!force && (!v->stats_rate || t < v->stats_due)))
+            continue;
+        struct nlink *l = link_by_name(v->iface);
+        v->rx = l ? l->rx : 0;
+        v->tx = l ? l->tx : 0;
+        v->stats_due = t + v->stats_rate;
+    }
+}
+
+/* the shortest statistics rate asked for, 0: none */
+static int stats_period(void) {
+    int p = 0;
+    for (int i = 0; i < MAX_DEV; i++)
+        if (devs[i].used && devs[i].stats_rate && (!p || (int)devs[i].stats_rate < p))
+            p = (int)devs[i].stats_rate;
+    return p;
+}
+
 static void refresh(void) {
     long long t = now_ms();
     read_links();
     last_links = t;
     refresh_wired();
     refresh_wifi();
+    refresh_stats(0);
     last_info = t;
     announce();
 }
@@ -3374,8 +3427,16 @@ static DBusMessage *handle_props(DBusMessage *m, struct oref o, const char *memb
             pk_check(m, "org.freedesktop.NetworkManager.enable-disable-wifi", op_decided, op);
             return NULL;
         }
-        /* (Autoconnect, Managed, statistics' refresh rate: accepted, nothing changes) */
-        (void)iface;
+        if (o.type == O_DEVICE && !strcmp(iface, STATS_IFACE) && !strcmp(name, "RefreshRateMs") &&
+            dbus_message_iter_get_arg_type(&v) == DBUS_TYPE_UINT32) {
+            uint32_t rate;
+            dbus_message_iter_get_basic(&v, &rate);
+            devs[o.idx].stats_rate = rate == 0 ? 0 : rate < 500 ? 500 : rate;
+            read_links();
+            refresh_stats(1);
+            return dbus_message_new_method_return(m);
+        }
+        /* (Autoconnect, Managed: accepted, nothing changes) */
         return dbus_message_new_method_return(m);
     }
     return dbus_message_new_error(m, DBUS_ERROR_UNKNOWN_METHOD, "unknown");
@@ -3463,7 +3524,8 @@ static DBusMessage *introspect(DBusMessage *m, const char *path, struct oref o) 
                 dbus_message_iter_next(&kv);
                 dbus_message_iter_recurse(&kv, &var);
                 char *sig = dbus_message_iter_get_signature(&var);
-                int writable = !strcmp(*i, NM_IFACE) && (!strcmp(k, "WirelessEnabled") || !strcmp(k, "ConnectivityCheckEnabled"));
+                int writable = (!strcmp(*i, NM_IFACE) && (!strcmp(k, "WirelessEnabled") || !strcmp(k, "ConnectivityCheckEnabled"))) ||
+                               (!strcmp(*i, STATS_IFACE) && !strcmp(k, "RefreshRateMs"));
                 X("  <property name=\"%s\" type=\"%s\" access=\"%s\"/>\n", k, sig, writable ? "readwrite" : "read");
                 dbus_free(sig);
                 dbus_message_iter_next(&e);
@@ -3696,7 +3758,16 @@ int main(int argc, char **argv) {
         return 1;
     }
     dbus_connection_set_exit_on_disconnect(bus, FALSE);
-    int rq = dbus_bus_request_name(bus, NM_NAME, DBUS_NAME_FLAG_DO_NOT_QUEUE, &err);
+    /* (a hydra-nm that was just stopped may hold the name a moment longer) */
+    int rq = -1;
+    for (int i = 0; i < 50; i++) {
+        if (dbus_error_is_set(&err))
+            dbus_error_free(&err);
+        rq = dbus_bus_request_name(bus, NM_NAME, DBUS_NAME_FLAG_DO_NOT_QUEUE, &err);
+        if (rq != DBUS_REQUEST_NAME_REPLY_EXISTS)
+            break;
+        usleep(100000);
+    }
     if (rq != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) {
         logmsg("cannot own %s: %s (is NetworkManager or another hydra-nm running?)", NM_NAME, err.message ? err.message : "taken");
         return 1;
@@ -3721,6 +3792,9 @@ int main(int argc, char **argv) {
             if (acts[a].used && acts[a].state == NM_AC_STATE_ACTIVATING)
                 busy = 1;
         int period = busy ? 300 : wi.valid ? 2000 : 5000;
+        int sp = stats_period();
+        if (sp && sp < period)
+            period = sp;
         long long t = now_ms();
         int wait = (int)(last_info + period - t);
         if (wait < 0)

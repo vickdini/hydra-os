@@ -807,14 +807,15 @@ Why:
 |---|---|---|
 | `I` | `MSG_WIFI_INFO` (0xB206, new) | `key=value` lines: state, mac, scanning, link, bss, channel, signal, generation, target (SSID hex), from_conf, need_key, error, tx_kbps ... never a key |
 | `L` | `MSG_WIFI_LIST` (0xB207, new) | `bss BSSID CH DBM FLAGS WPA RSN JOINABLE AGE SSIDHEX` lines, then `end N`; FLAGS/WPA/RSN are NetworkManager's `NM80211ApFlags`/`NM80211ApSecurityFlags` values |
-| `S` | `MSG_WIFI_SCAN` | `A1 A2` |
-| `R` | `MSG_WIFI_STATUS` | the status text the shell prints |
+| `C` | `MSG_WIFI_SCAN` | `A1 A2` |
+| `S` | `MSG_WIFI_STATUS` | the status text the shell prints |
+| `R` | `MSG_WIFI_RESULTS` | the scan table the shell prints |
 | `J` len(ssid) len(pass) ssid pass | `MSG_WIFI_CONNECT` | status; the password is copied into the driver window and wiped in the kernel at once; the driver keeps only the PMK |
 | `D` | `MSG_WIFI_DISCONNECT` | status |
 
 The kernel side is `src/compat/linux/wifictl.rs`; the driver side `userland/drivers/
 wifi-rtw88/src/ctl.rs` (text builders, host-tested). Every answer starts `A1 A2\n` (the driver's
-reply words) so a negative status reaches the caller as the `write` error.
+reply words); a negative status reaches the caller as the `write` error.
 
 ### 13.2 hydra-nm
 
