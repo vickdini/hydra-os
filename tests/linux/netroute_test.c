@@ -245,6 +245,10 @@ static void keep(void) {
     check(run("ip route del 10.77.0.0/16", o, sizeof o) == 0, "ip route del 10.77.0.0/16 (the metric 10 one)");
     run("ip -4 route", o, sizeof o);
     check(strstr(o, "10.77.0.0/16 via 10.0.3.2 dev usb0") && !strstr(o, "metric 10 "), "the metric 20 one is left");
+    /* review 2: a replace among two routes of one key replaces the first */
+    check(run("ip route add 10.88.0.0/16 via 10.0.2.2 metric 5 && ip route prepend 10.88.0.0/16 via 10.0.3.2 metric 5 && ip route replace 10.88.0.0/16 via 10.0.2.3 metric 5", o, sizeof o) == 0, "add, prepend, replace of 10.88.0.0/16 metric 5");
+    run("ip -4 route", o, sizeof o);
+    check(strstr(o, "10.88.0.0/16 via 10.0.2.3 dev eth0 metric 5") && strstr(o, "10.88.0.0/16 via 10.0.2.2 dev eth0 metric 5") && !strstr(o, "10.88.0.0/16 via 10.0.3.2"), "the prepended one was replaced");
 }
 
 static void kept(void) {
@@ -253,9 +257,10 @@ static void kept(void) {
     check(strstr(o, "1.0.0.9 via 10.0.3.2 dev usb0") != 0, "after the restart: 1.0.0.9 via usb0");
     check(strstr(o, "default via 10.0.3.2 dev usb0 metric 100") != 0 && !strstr(o, "default via 10.0.2.2 dev eth0 proto dhcp src 10.0.2.15 metric 100"), "after the restart: the replaced default route stays replaced");
     check(strstr(o, "10.77.0.0/16 via 10.0.3.2 dev usb0 metric 20") != 0 && !strstr(o, "10.77.0.0/16 via 10.0.2.2"), "after the restart: only the metric 20 route of 10.77.0.0/16");
+    check(strstr(o, "10.88.0.0/16 via 10.0.2.3 dev eth0 metric 5") && strstr(o, "10.88.0.0/16 via 10.0.2.2 dev eth0 metric 5") && !strstr(o, "10.88.0.0/16 via 10.0.3.2"), "after the restart: both routes of 10.88.0.0/16 as they were");
     run("ip route get 8.8.8.8", o, sizeof o);
     check(strstr(o, "dev usb0") != 0, "after the restart: 8.8.8.8 by usb0 (the replaced default)");
-    check(run("ip route del 1.0.0.9/32 && ip route del 10.77.0.0/16 && ip route del default via 10.0.3.2 dev usb0 metric 100", o, sizeof o) == 0, "clean up");
+    check(run("ip route del 1.0.0.9/32 && ip route del 10.77.0.0/16 && ip route del 10.88.0.0/16 && ip route del 10.88.0.0/16 && ip route del default via 10.0.3.2 dev usb0 metric 100", o, sizeof o) == 0, "clean up");
     run("ip route get 8.8.8.8", o, sizeof o);
     check(strstr(o, "dev eth0") != 0, "the DHCP default route is back: eth0");
 }

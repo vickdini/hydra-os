@@ -130,19 +130,22 @@ fn send_entry(e: &Entry) -> Result<[u64; 4], i64> {
     send_entry_back(e, None)
 }
 
-/// [`send_entry`], copying the data area back into `back` afterwards (w23-r review 1: the
-/// route record net-server wrote back).
-fn send_entry_back(e: &Entry, back: Option<&mut Vec<u8>>) -> Result<[u64; 4], i64> {
+/// [`send_entry`], copying `n` bytes of the data area back into `back` afterwards (w23-r
+/// review 1: the route record net-server wrote back; review 2: and the route a replace
+/// replaced after it). The bytes after the data are cleared first.
+fn send_entry_back(e: &Entry, back: Option<(&mut Vec<u8>, usize)>) -> Result<[u64; 4], i64> {
     let mut args = e.args;
     match &e.data {
         Some((d, at)) => {
             let reg = Region::take();
+            let n = back.as_ref().map_or(d.len(), |b| b.1.max(d.len()));
             reg.bytes()[..d.len()].copy_from_slice(d);
+            reg.bytes()[d.len()..n].fill(0);
             args[*at] = reg.off();
             let r = request(e.label, args);
-            if let Some(b) = back {
+            if let Some((b, _)) = back {
                 b.clear();
-                b.extend_from_slice(&reg.bytes()[..d.len()]);
+                b.extend_from_slice(&reg.bytes()[..n]);
             }
             r
         }
@@ -161,7 +164,7 @@ fn change(label: u32, args: [u64; 4], data: Option<(&[u8], usize)>) -> Result<[u
     let e = Entry { label, args, data: data.map(|(d, at)| (d.to_vec(), at)) };
     let ext_route = label == MSG_NETS_ROUTE && args[3] & 2 != 0;
     let mut back = Vec::new();
-    let r = send_entry_back(&e, ext_route.then_some(&mut back));
+    let r = send_entry_back(&e, ext_route.then_some((&mut back, 2 * rtrec::ROUTE_RECORD)));
     if let Ok(w) = r {
         let mut e = e;
         if label == MSG_NETS_LINK_ADD {
@@ -175,18 +178,27 @@ fn change(label: u32, args: [u64; 4], data: Option<(&[u8], usize)>) -> Result<[u
         }
         // w23-r: a replayed extended route is not checked against the cards again (their
         // leases may not be back yet)
+        let mut replaced = None;
         if ext_route {
             if let Some((d, _)) = e.data.as_mut() {
                 // review 1: the route as net-server kept (or deleted) it, card resolved
-                if back.len() == d.len() && back.get(27).is_some_and(|f| f & rtrec::R_RESOLVED != 0) {
-                    *d = back;
+                let n = rtrec::ROUTE_RECORD;
+                if d.len() == n && back.len() == 2 * n && back[27] & rtrec::R_RESOLVED != 0 {
+                    *d = back[..n].to_vec();
+                    // review 2: the user route a replace replaced
+                    if back[n + 27] & rtrec::R_RESOLVED != 0 {
+                        replaced = Some(back[n..].to_vec());
+                    }
                 }
                 if let Some(f) = d.get_mut(27) {
                     *f |= rtrec::R_REPLAY;
                 }
             }
         }
-        JOURNAL.lock().push(e);
+        match replaced {
+            Some(old) => JOURNAL.lock().push_replacing(e, &old),
+            None => JOURNAL.lock().push(e),
+        };
     }
     r
 }
@@ -392,17 +404,23 @@ pub struct IfRec {
 
 /// Network namespace `ns`'s interfaces (the loopback first).
 pub fn iflist(ns: u32) -> Vec<IfRec> {
+    iflist_checked(ns).unwrap_or_default()
+}
+
+/// [`iflist`], telling a failure (net-server not there, restarting: `ENETDOWN` or its
+/// error) from an empty list (w23-r review 2: a bound device is not "gone" then).
+pub fn iflist_checked(ns: u32) -> Result<Vec<IfRec>, i64> {
     if base().is_none() {
-        return Vec::new();
+        return Err(ENETDOWN);
     }
     replay_if_due();
     let reg = Region::take();
     let cap = (REGION / NETS_IF_RECORD) as u64;
-    let Ok(r) = request(MSG_NETS_IFLIST, [ns as u64, reg.off(), cap, 0]) else { return Vec::new() };
+    let r = request(MSG_NETS_IFLIST, [ns as u64, reg.off(), cap, 0])?;
     let w = reg.bytes();
     let u32at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
     let u64at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
-    (0..(r[0] as usize).min(cap as usize))
+    Ok((0..(r[0] as usize).min(cap as usize))
         .map(|i| {
             let b = &w[i * NETS_IF_RECORD..(i + 1) * NETS_IF_RECORD];
             let end = b[16..32].iter().position(|&c| c == 0).unwrap_or(16);
@@ -421,7 +439,7 @@ pub fn iflist(ns: u32) -> Vec<IfRec> {
                 peer_ns: u32at(b, 112),
             }
         })
-        .collect()
+        .collect::<Vec<_>>())
 }
 
 /// Network namespace `ns`'s routes: (dst, prefix, gateway, link index, flags).

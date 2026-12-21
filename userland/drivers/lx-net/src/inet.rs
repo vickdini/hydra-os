@@ -119,10 +119,12 @@ struct RouteState {
     conn_src: [u8; 4],
 }
 
-/// w23-r: the interface index of device `name` in namespace `ns` (0: none such).
-fn dev_index(ns: u32, name: &[u8]) -> u32 {
-    stack::iflist(ns).into_iter().find(|i| i.name.as_bytes() == name).map_or(0, |i| i.index)
+/// w23-r: the interface index of device `name` in namespace `ns` (0: none such; review 2:
+/// `Err` when the list could not be had, e.g. net-server restarting).
+fn dev_index(ns: u32, name: &[u8]) -> Result<u32, i64> {
+    Ok(stack::iflist_checked(ns)?.into_iter().find(|i| i.name.as_bytes() == name).map_or(0, |i| i.index))
 }
+
 
 /// w23-r: the device the socket's packets must leave by: `SO_BINDTODEVICE`'s, else
 /// `IP_UNICAST_IF`'s (network byte order) or `IPV6_UNICAST_IF`'s; 0: none. Review 1: a
@@ -132,10 +134,12 @@ fn out_dev(s: &mut Sock) -> Result<u32, i64> {
     let name: Vec<u8> = s.opts.value(1, 25).map(|v| v.to_vec()).unwrap_or_default();
     let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
     if !name.is_empty() {
-        if s.route.dev == 0 {
-            s.route.dev = dev_index(s.ns, name);
-        }
-        return if s.route.dev == 0 { Err(-19) } else { Ok(s.route.dev) };
+        // (review 2: a failed list is net-server's trouble, not the device's: asked again
+        // next time; a name not there is remembered)
+        let ns = s.ns;
+        let (dev, r) = crate::rtroute::bound_dev(s.route.dev, || dev_index(ns, name));
+        s.route.dev = dev;
+        return r;
     }
     let word = |v: &[u8]| v.get(..4).map(|b| [b[0], b[1], b[2], b[3]]);
     if let Some(b) = s.opts.value(0, 50).and_then(word) {
@@ -1650,10 +1654,15 @@ fn setsockopt(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
     // w23-r: SO_BINDTODEVICE names an interface of the socket's namespace
     if a[1] == 1 && a[2] == 25 {
         let name: Vec<u8> = val.iter().copied().take(16).take_while(|&b| b != 0).collect();
-        let idx = if name.is_empty() { 0 } else { dev_index(s.ns, &name) };
-        if !name.is_empty() && idx == 0 {
-            return -19; // ENODEV
-        }
+        let idx = if name.is_empty() {
+            0
+        } else {
+            match dev_index(s.ns, &name) {
+                Ok(0) => return -19, // ENODEV
+                Ok(i) => i,
+                Err(e) => return e,
+            }
+        };
         let r = s.opts.set(1, 25, &val, stream, v6, caps);
         if r == 0 {
             s.route.dev = idx;

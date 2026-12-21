@@ -143,6 +143,15 @@ and pulls eth0's cable between the phases with the QMP step
   in on another device).
 - A bound device with no matching route → `ENETUNREACH` (Linux would treat the
   destination as on-link and ARP for it).
+- A deleted DHCP route (`ip route del default`) comes back after a net-server restart
+  that happens before DHCP answers again: the replayed delete finds nothing (`ESRCH`) and
+  the lease derives the route anew (review 2: kept as a known limit).
+- A deleted DHCP route stays deleted when the card gets the very same lease again after
+  a link flap or a renewal (address, mask and gateway unchanged); a lease that changes
+  one of them brings it back.
+- A replace among several user routes of one key replaces the first (the newest
+  prepended), as Linux; net-server names the replaced route back so the journal drops
+  exactly its addition.
 - Neighbours are read-only (`ip neigh add|del|flush` → `EOPNOTSUPP`).
 - `/sys/class/net/*/statistics` does not exist (Hydra has no `/sys/class/net` at all); the
   counters are in `/proc/net/dev` and `ip -s link`.

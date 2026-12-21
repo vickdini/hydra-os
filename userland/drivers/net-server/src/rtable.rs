@@ -224,13 +224,17 @@ pub struct Table {
     pub user: Vec<Route>,
     pub hidden: Vec<Route>,
     pub shadow: Vec<Key>,
-    pub pending: Vec<Route>,
+    /// Replayed routes waiting for their card, with their request's netlink flags.
+    pub pending: Vec<(Route, u16)>,
+    /// Review 2: the user route the last [`Table::add`] replaced (`NLM_F_REPLACE`), for
+    /// lx-net's journal (it drops that route's addition).
+    pub replaced: Option<Route>,
     cache: RefCell<Option<View>>,
 }
 
 impl Table {
     pub const fn new() -> Table {
-        Table { user: Vec::new(), hidden: Vec::new(), shadow: Vec::new(), pending: Vec::new(), cache: RefCell::new(None) }
+        Table { user: Vec::new(), hidden: Vec::new(), shadow: Vec::new(), pending: Vec::new(), replaced: None, cache: RefCell::new(None) }
     }
 
     /// The table changed: the cached view goes.
@@ -280,6 +284,7 @@ impl Table {
     /// net-server restart): no checks of the cards (DHCP may not have answered yet); a route
     /// of a card that is not there waits in `pending`.
     pub fn add(&mut self, cards: &[CardView], r: Route, nlflags: u16, check: bool) -> Result<Route, i64> {
+        self.replaced = None;
         let res = self.add_in(cards, r, nlflags, check);
         self.touch();
         res
@@ -324,8 +329,9 @@ impl Table {
                     return Err(EINVAL);
                 }
                 if !cards.get(r.card).is_some_and(|v| v.present) {
-                    if !self.pending.contains(&r) {
-                        self.pending.push(r);
+                    // (with its flags: a replace keeps its shadow when the card comes, review 2)
+                    if !self.pending.iter().any(|p| p.0 == r) {
+                        self.pending.push((r, nlflags));
                     }
                     return Ok(r);
                 }
@@ -341,34 +347,44 @@ impl Table {
         let user_same = self.user.iter().position(|u| u.key() == r.key());
         let exists = user_same.is_some() || !derived_same.is_empty();
         if nlflags & NLM_F_REPLACE != 0 {
+            if let Some(i) = user_same {
+                // the first user route of the key is replaced (Linux: the first match); a
+                // derived one of the key keeps its place after it
+                let old = core::mem::replace(&mut self.user[i], r);
+                if self.user.iter().filter(|u| **u == r).count() > 1 {
+                    self.user.remove(i); // (it was there already: once is enough)
+                }
+                self.replaced = Some(old);
+                return Ok(r);
+            }
+            if !exists && nlflags & NLM_F_CREATE == 0 {
+                return Err(ENOENT);
+            }
+            // a derived route (or none) of the key: the user's takes its place; the derived
+            // one stays out through the shadow while the user's is there (review 2: pushed
+            // only on success)
             if !self.shadow.contains(&r.key()) {
                 self.shadow.push(r.key());
             }
-            if exists {
-                // (a derived route of the key stays out through the shadow while the user's is
-                // there, and is back once the user deletes it)
-                match user_same {
-                    Some(i) => self.user[i] = r,
-                    None => self.user.push(r),
-                }
-                return Ok(r);
+            if !self.user.contains(&r) {
+                self.user.push(r);
             }
-            if nlflags & NLM_F_CREATE == 0 {
-                return Err(ENOENT);
-            }
+            return Ok(r);
         } else if nlflags & NLM_F_CREATE == 0 {
             return Err(ENOENT);
         } else if exists && nlflags & NLM_F_EXCL != 0 {
             return Err(EEXIST);
-        } else if exists && nlflags & NLM_F_APPEND == 0 {
+        }
+        // review 2: the very same route twice is EEXIST, prepend or append (Linux)
+        if self.user.contains(&r) {
+            return Err(EEXIST);
+        }
+        if exists && nlflags & NLM_F_APPEND == 0 {
             // (prepend: Linux puts it first among the equal ones)
             if let Some(i) = user_same {
                 self.user.insert(i, r);
                 return Ok(r);
             }
-        }
-        if self.user.contains(&r) {
-            return Err(EEXIST);
         }
         self.user.push(r);
         Ok(r)
@@ -397,29 +413,31 @@ impl Table {
         let keys: Vec<Key> = self.user.iter().filter(|r| r.card == c).map(|r| r.key()).collect();
         self.user.retain(|r| r.card != c);
         self.hidden.retain(|r| r.card != c);
-        self.pending.retain(|r| r.card != c);
+        self.pending.retain(|p| p.0.card != c);
         for k in keys {
             self.unshadow(k);
         }
         self.touch();
     }
 
-    /// Card `c` came: the replayed routes waiting for it are added.
-    pub fn card_came(&mut self, c: usize) {
-        let (now, wait): (Vec<Route>, Vec<Route>) = self.pending.iter().partition(|r| r.card == c);
+    /// Card `c` came (`cards` with it there): the replayed routes waiting for it are added,
+    /// as their requests asked (a replace with its shadow, review 2).
+    pub fn card_came(&mut self, cards: &[CardView], c: usize) {
+        let (now, wait): (Vec<(Route, u16)>, Vec<(Route, u16)>) = self.pending.iter().partition(|p| p.0.card == c);
         self.pending = wait;
-        for r in now {
-            if !self.user.contains(&r) {
-                self.user.push(r);
-            }
+        for (r, flags) in now {
+            let _ = self.add_in(cards, r, flags, false);
         }
+        self.replaced = None;
         self.touch();
     }
 
     /// The replay's grace ended: routes still waiting for their card are dropped (the card
-    /// went while net-server was away: Linux deletes a gone device's routes).
-    pub fn drop_pending(&mut self) {
+    /// went while net-server was away: Linux deletes a gone device's routes). How many.
+    pub fn drop_pending(&mut self) -> usize {
+        let n = self.pending.len();
         self.pending.clear();
+        n
     }
 
     /// Card `c`'s lease changed (address, mask or gateway: not a renewal of the same one):

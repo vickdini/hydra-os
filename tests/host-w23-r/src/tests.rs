@@ -518,13 +518,13 @@ fn review1_a_via_only_route_replays_and_waits_for_its_card() {
     assert!(t.user.is_empty());
     assert_eq!(t.pending.len(), 1);
     assert!(!t.routes(&away).iter().any(|(r, _)| r.dst == [1, 0, 0, 1]));
-    t.card_came(WLAN0);
+    t.card_came(&c, WLAN0);
     assert_eq!(t.lookup(&c, [1, 0, 0, 1], None).unwrap().card, WLAN0);
     // ... and goes when the card does not come back in time, or goes
     let mut t = Table::new();
     t.add(&away, user([1, 0, 0, 1], 32, [172, 20, 10, 1], WLAN0), CREATE_EXCL, false).unwrap();
     t.drop_pending();
-    t.card_came(WLAN0);
+    t.card_came(&c, WLAN0);
     assert!(t.user.is_empty());
     t.add(&away, user([1, 0, 0, 1], 32, [172, 20, 10, 1], WLAN0), CREATE_EXCL, false).unwrap();
     t.card_gone(WLAN0);
@@ -624,14 +624,153 @@ fn review1_journal_keeps_what_the_server_kept() {
     j.push(ext(false, Rec { nlflags: 0, ..a }));
     assert_eq!(j.entries.len(), 1);
     assert_eq!(Rec::parse(&j.entries[0].data.as_ref().unwrap().0).unwrap().metric, 20);
-    // a replace takes the place of the earlier addition of its key
+    // a replace takes the place of the addition of the route it replaced (review 2: the one
+    // net-server names), kept as a plain addition
     let mut j = Journal::default();
     j.push(ext(true, a));
     let r = Rec { gw: [192, 168, 1, 254], nlflags: NLM_F_CREATE | NLM_F_REPLACE, ..a };
-    j.push(ext(true, r));
+    j.push_replacing(ext(true, r), &Rec { nlflags: 0, rflags: rtrec::R_RESOLVED, ..a }.bytes());
     assert_eq!(j.entries.len(), 1);
-    assert_eq!(Rec::parse(&j.entries[0].data.as_ref().unwrap().0).unwrap().gw, [192, 168, 1, 254]);
+    let kept = Rec::parse(&j.entries[0].data.as_ref().unwrap().0).unwrap();
+    assert_eq!((kept.gw, kept.nlflags), ([192, 168, 1, 254], NLM_F_CREATE));
     // ... and its deletion leaves nothing to replay
     j.push(ext(false, Rec { nlflags: 0, ..r }));
     assert!(j.entries.is_empty());
+}
+
+// ---------------------------------------------------------------- review 2
+
+/// A kept route's record as net-server writes it back (`main.rs` `rec_of`).
+fn rec_of(r: &Route, flags: u16) -> Rec {
+    let oif = [2u32, 3, 4].get(r.card).copied().unwrap_or(0);
+    Rec { dst: r.dst, gw: r.gw, src: r.src, oif, metric: r.metric, prefix: r.prefix, proto: r.proto, scope: r.scope, kind: r.kind, nlflags: flags, nhflags: if r.onlink { rtrec::RTNH_F_ONLINK } else { 0 }, rflags: rtrec::R_RESOLVED | rtrec::R_REPLAY, table: 254 }
+}
+
+/// A record back into a route (as `card_route` builds it on replay).
+fn route_of(r: &Rec) -> Route {
+    let card = [2u32, 3, 4].iter().position(|&i| i == r.oif).unwrap_or(NO_CARD);
+    Route { dst: r.dst, prefix: r.prefix, gw: r.gw, card, metric: r.metric, proto: r.proto, scope: r.scope, kind: r.kind, src: r.src, onlink: r.nhflags & rtrec::RTNH_F_ONLINK != 0 }
+}
+
+/// What lx-net's `change()` does with an extended route net-server took.
+fn journal_add(j: &mut Journal, t: &mut Table, c: &[CardView], r: Route, flags: u16) -> Route {
+    let kept = t.add(c, r, flags, true).unwrap();
+    let e = ext(true, rec_of(&kept, flags));
+    match t.replaced.take() {
+        Some(old) => j.push_replacing(e, &rec_of(&old, 0).bytes()),
+        None => j.push(e),
+    };
+    kept
+}
+
+/// A restart: the journal replayed into a fresh table.
+fn replay(j: &Journal, c: &[CardView]) -> Table {
+    let mut t = Table::new();
+    for e in &j.entries {
+        let r = Rec::parse(&e.data.as_ref().unwrap().0).unwrap();
+        if e.args[3] & 1 != 0 {
+            let _ = t.add(c, route_of(&r), r.nlflags, false);
+        }
+    }
+    t
+}
+
+#[test]
+fn review2_replace_among_equal_keys_survives_a_restart() {
+    // M-1: add A m5, prepend B m5, replace C m5: the table is [C, A]; so after a replay
+    let c = nuc(true, true);
+    let (mut t, mut j) = (Table::new(), Journal::default());
+    let mk = |gw: [u8; 4], card: usize| Route { metric: 5, ..user([10, 0, 0, 0], 8, gw, card) };
+    journal_add(&mut j, &mut t, &c, mk([192, 168, 1, 1], ETH0), CREATE_EXCL);
+    journal_add(&mut j, &mut t, &c, mk([172, 20, 10, 1], WLAN0), NLM_F_CREATE);
+    journal_add(&mut j, &mut t, &c, mk([192, 168, 1, 254], ETH0), NLM_F_CREATE | NLM_F_REPLACE);
+    let gws = |t: &Table| t.user.iter().map(|r| r.gw).collect::<Vec<_>>();
+    assert_eq!(gws(&t), vec![[192, 168, 1, 254], [192, 168, 1, 1]]);
+    assert_eq!(j.entries.len(), 2);
+    let t2 = replay(&j, &c);
+    assert_eq!(gws(&t2), gws(&t));
+    assert_eq!(t2.routes(&c), t.routes(&c));
+    // the very same route twice is EEXIST, prepend or append
+    let mut t = Table::new();
+    t.add(&c, mk([192, 168, 1, 1], ETH0), NLM_F_CREATE, true).unwrap();
+    assert_eq!(t.add(&c, mk([192, 168, 1, 1], ETH0), NLM_F_CREATE, true), Err(EEXIST));
+    assert_eq!(t.add(&c, mk([192, 168, 1, 1], ETH0), NLM_F_CREATE | NLM_F_APPEND, true), Err(EEXIST));
+    assert_eq!(t.user.len(), 1);
+}
+
+#[test]
+fn review2_a_pending_replace_keeps_its_shadow() {
+    // M-2: `ip route replace default via 172.20.10.1 dev wlan0 metric 600`, restart while
+    // wlan0 is away: when it comes back, only the user's default of metric 600
+    let mut away = nuc(true, true);
+    away[WLAN0] = CardView::default();
+    let mut d = user([0; 4], 0, [172, 20, 10, 1], WLAN0);
+    d.metric = 600;
+    let mut t = Table::new();
+    t.add(&away, d, NLM_F_CREATE | NLM_F_REPLACE, false).unwrap();
+    assert_eq!(t.pending.len(), 1);
+    let c = nuc(true, true);
+    t.card_came(&c, WLAN0);
+    let m600: Vec<_> = t.routes(&c).into_iter().filter(|(r, _)| r.prefix == 0 && r.metric == 600).map(|(r, _)| r.proto).collect();
+    assert_eq!(m600, vec![RTPROT_BOOT]);
+    // L-a: what the grace's end drops is counted (net-server logs it)
+    let mut t = Table::new();
+    t.add(&away, d, NLM_F_CREATE, false).unwrap();
+    assert_eq!(t.drop_pending(), 1);
+    assert_eq!(t.drop_pending(), 0);
+}
+
+#[test]
+fn review2_replace_without_create_leaves_no_shadow() {
+    // L-b
+    let c = nuc(true, true);
+    let mut t = Table::new();
+    assert_eq!(t.add(&c, user([10, 9, 0, 0], 16, [192, 168, 1, 1], ETH0), NLM_F_REPLACE, true), Err(ENOENT));
+    assert!(t.shadow.is_empty());
+    // replacing a user route does not shadow the derived one of its key
+    let mut d = user([0; 4], 0, [192, 168, 1, 254], ETH0);
+    d.metric = 100;
+    t.add(&c, d, NLM_F_CREATE, true).unwrap();
+    t.add(&c, Route { gw: [192, 168, 1, 253], ..d }, NLM_F_CREATE | NLM_F_REPLACE, true).unwrap();
+    assert!(t.shadow.is_empty());
+    assert_eq!(t.replaced.map(|r| r.gw), Some([192, 168, 1, 254]));
+}
+
+#[test]
+fn review2_malformed_attributes_are_einval() {
+    // L-e: a truncated attribute (length past the end), a tail shorter than a header, a
+    // 5-byte address
+    let mut d = vec![2, 32, 0, 0, 254, 0, 255, 0, 0, 0, 0, 0];
+    d.extend_from_slice(&[8, 0, 1, 0, 1, 0]); // RTA_DST of 8 bytes, 6 there
+    assert_eq!(rtroute::parse_route(&d, 0).unwrap_err(), -22);
+    let mut d = vec![2, 32, 0, 0, 254, 0, 255, 0, 0, 0, 0, 0];
+    rtroute::attr(&mut d, rtroute::RTA_DST, &[1, 0, 0, 1]);
+    d.extend_from_slice(&[4, 0]);
+    assert_eq!(rtroute::parse_route(&d, 0).unwrap_err(), -22);
+    let mut d = vec![2, 32, 0, 0, 254, 0, 255, 0, 0, 0, 0, 0];
+    rtroute::attr(&mut d, rtroute::RTA_DST, &[1, 0, 0, 1, 9]);
+    assert_eq!(rtroute::parse_route(&d, 0).unwrap_err(), -22);
+    let mut g = vec![2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    g.extend_from_slice(&[3, 0, 1, 0]);
+    assert_eq!(rtroute::parse_get(&g).unwrap_err(), -22);
+    // a well-formed last attribute without padding is fine
+    let mut d = vec![2, 32, 0, 0, 254, 0, 255, 0, 0, 0, 0, 0];
+    d.extend_from_slice(&[5, 0, 3, 0, 9]); // (RTA_IIF? type 3, 1 byte, unpadded)
+    assert!(rtroute::parse_route(&d, 0).is_ok());
+}
+
+#[test]
+fn review2_bound_device_lookup_failures() {
+    // L-f: a failed interface list is not "no such device", and is asked again
+    let (dev, r) = rtroute::bound_dev(0, || Err(-100));
+    assert_eq!((dev, r), (0, Err(-100)));
+    let (dev, r) = rtroute::bound_dev(dev, || Ok(4));
+    assert_eq!((dev, r), (4, Ok(4)));
+    // cached: no lookup
+    let (dev, r) = rtroute::bound_dev(dev, || panic!("asked again"));
+    assert_eq!((dev, r), (4, Ok(4)));
+    // a name not there: ENODEV, remembered
+    let (dev, r) = rtroute::bound_dev(0, || Ok(0));
+    assert_eq!((dev, r), (rtroute::DEV_NONE, Err(-19)));
+    assert_eq!(rtroute::bound_dev(dev, || panic!("asked again")).1, Err(-19));
 }

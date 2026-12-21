@@ -57,7 +57,9 @@ pub fn attr(out: &mut Vec<u8>, ty: u16, data: &[u8]) {
     }
 }
 
-/// The attributes in `d`: `(type without the nested/byte-order bits, payload)`.
+/// The attributes in `d`: `(type without the nested/byte-order bits, payload)` (lenient:
+/// the host tests read answers with it; requests go through [`attrs_strict`]).
+#[allow(dead_code)]
 pub fn attrs(mut d: &[u8]) -> Vec<(u16, &[u8])> {
     let mut v = Vec::new();
     while d.len() >= 4 {
@@ -76,6 +78,27 @@ pub fn attrs(mut d: &[u8]) -> Vec<(u16, &[u8])> {
     v
 }
 
+/// Review 2: [`attrs`] as Linux's `nla_parse` checks them: a tail too short for a header,
+/// or an attribute whose length is under 4 or past the end, is `EINVAL` (before, it was
+/// dropped: a truncated `RTA_DST` made a delete name the default route).
+pub fn attrs_strict(mut d: &[u8]) -> Result<Vec<(u16, &[u8])>, i32> {
+    let mut v = Vec::new();
+    while !d.is_empty() {
+        if d.len() < 4 {
+            return Err(EINVAL);
+        }
+        let len = u16::from_le_bytes([d[0], d[1]]) as usize;
+        let ty = u16::from_le_bytes([d[2], d[3]]) & 0x3FFF;
+        if len < 4 || len > d.len() {
+            return Err(EINVAL);
+        }
+        v.push((ty, &d[4..len]));
+        let step = ((len + 3) & !3).min(d.len());
+        d = &d[step..];
+    }
+    Ok(v)
+}
+
 fn find<'a>(a: &[(u16, &'a [u8])], ty: u16) -> Option<&'a [u8]> {
     a.iter().find(|x| x.0 == ty).map(|x| x.1)
 }
@@ -92,7 +115,8 @@ fn ip4(b: &[u8]) -> Option<[u8; 4]> {
 /// `EINVAL` when shorter than 4 bytes (Linux's `NLA_U32` policy; before, a short one was
 /// taken as 0: a 2-byte `RTA_DST` deleted the default route).
 fn ip_attr(a: &[(u16, &[u8])], ty: u16) -> Result<Option<[u8; 4]>, i32> {
-    find(a, ty).map_or(Ok(None), |b| ip4(b).map(Some).ok_or(EINVAL))
+    // (review 2: exactly 4 bytes, an IPv4 address)
+    find(a, ty).map_or(Ok(None), |b| if b.len() == 4 { Ok(ip4(b)) } else { Err(EINVAL) })
 }
 
 fn u32_attr(a: &[(u16, &[u8])], ty: u16) -> Result<Option<u32>, i32> {
@@ -144,7 +168,7 @@ pub fn parse_route(body: &[u8], nlflags: u16) -> Result<Rec, i32> {
     if body[1] > 32 {
         return Err(EINVAL);
     }
-    let a = attrs(&body[12..]);
+    let a = attrs_strict(&body[12..])?;
     // review 1: the types the table has (unspec: unicast); others are not supported
     match body[7] {
         0 | 1 | 6 | 7 | 8 => {}
@@ -196,7 +220,7 @@ pub fn parse_get(body: &[u8]) -> Result<Get, i32> {
         AF_INET6 => return Err(EOPNOTSUPP),
         _ => return Err(EAFNOSUPPORT),
     }
-    let a = attrs(&body[12..]);
+    let a = attrs_strict(&body[12..])?;
     let rtm_flags = u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
     Ok(Get {
         dst: ip_attr(&a, RTA_DST)?.unwrap_or([0; 4]),
@@ -326,3 +350,24 @@ pub fn proc_net_arp(rows: &[([u8; 4], [u8; 6], String)]) -> String {
 pub fn derived(r: &Rec) -> bool {
     r.rflags & R_DERIVED != 0
 }
+
+/// w23-r review 2: a `SO_BINDTODEVICE` socket's device index from `cached` (0: not looked
+/// up yet, [`DEV_NONE`]: the name named no device) and `lookup` (the namespace's index of
+/// the name, 0: none such; `Err`: the list could not be had). Returns what to cache and
+/// the answer: the index, `ENODEV` (no such device: remembered, Linux's sends answer it)
+/// or the lookup's error (not remembered: asked again next time).
+pub fn bound_dev(cached: u32, lookup: impl FnOnce() -> Result<u32, i64>) -> (u32, Result<u32, i64>) {
+    let dev = if cached == 0 {
+        match lookup() {
+            Ok(0) => DEV_NONE,
+            Ok(i) => i,
+            Err(e) => return (0, Err(e)),
+        }
+    } else {
+        cached
+    };
+    (dev, if dev == DEV_NONE { Err(-19) } else { Ok(dev) })
+}
+
+/// [`bound_dev`]'s "no such device".
+pub const DEV_NONE: u32 = u32::MAX;

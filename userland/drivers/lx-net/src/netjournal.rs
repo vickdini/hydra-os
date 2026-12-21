@@ -55,20 +55,38 @@ fn ext_names(del: &Option<(Vec<u8>, usize)>, add: &Option<(Vec<u8>, usize)>) -> 
     (4..20).step_by(4).all(|o| d[o..o + 4] == [0; 4] || d[o..o + 4] == a[o..o + 4])
 }
 
-/// w23-r review 1: whether the extended route record asks `NLM_F_REPLACE` (bytes 24..26).
-fn ext_replace(d: &Option<(Vec<u8>, usize)>) -> bool {
-    d.as_ref().is_some_and(|(d, _)| d.len() >= 26 && u16::from_le_bytes([d[24], d[25]]) & 0x100 != 0)
-}
-
-/// The metric of an extended route record (bytes 16..20).
-fn ext_metric(d: &Option<(Vec<u8>, usize)>) -> Option<[u8; 4]> {
-    d.as_ref().and_then(|(d, _)| d.get(16..20)).map(|m| [m[0], m[1], m[2], m[3]])
+/// w23-r review 2: whether two route records name the same route (every field but the
+/// request's flags and the record bits: bytes 0..24, 26, 28..32).
+fn same_route(a: &[u8], b: &[u8]) -> bool {
+    a.len() >= 32 && b.len() >= 32 && a[..24] == b[..24] && a[26] == b[26] && a[28..32] == b[28..32]
 }
 
 impl Journal {
     /// Whether one more change fits (after compaction).
     pub fn has_room(&self) -> bool {
         self.entries.len() < MAX
+    }
+
+    /// w23-r review 2: records the extended route addition `e` that replaced the user route
+    /// `replaced` (its record as net-server wrote it back): that route's addition goes, and
+    /// `e` is kept as a plain addition (`NLM_F_CREATE`, put first among its key, where the
+    /// replaced one was), so a replay rebuilds the same table. Without the replaced route's
+    /// addition in the journal, `e` is kept as it is.
+    pub fn push_replacing(&mut self, mut e: Entry, replaced: &[u8]) -> bool {
+        let added = |x: &Entry| x.label == MSG_NETS_ROUTE && x.args[3] & 3 == 3 && x.args[0] == e.args[0] && x.data.as_ref().is_some_and(|(d, _)| same_route(d, replaced));
+        if let Some(i) = self.entries.iter().rposition(added) {
+            self.entries.remove(i);
+            if i < self.pos {
+                self.pos -= 1;
+            }
+            if let Some((d, _)) = e.data.as_mut() {
+                if d.len() >= 26 {
+                    let f = u16::from_le_bytes([d[24], d[25]]) & !(0x100 | 0x200 | 0x800) | 0x400;
+                    d[24..26].copy_from_slice(&f.to_le_bytes());
+                }
+            }
+        }
+        self.push(e)
     }
 
     /// Records change `e` (net-server took it), compacting what it makes moot. `false`: no
@@ -115,14 +133,6 @@ impl Journal {
                 if let Some(i) = self.entries.iter().rposition(added) {
                     self.entries.remove(i);
                     return true;
-                }
-            }
-            // w23-r review 1: a replace takes the place of the earlier addition of its key
-            // (namespace, destination, prefix, metric), as net-server's table does
-            MSG_NETS_ROUTE if e.args[3] & 3 == 3 && ext_replace(&e.data) => {
-                let same = |x: &Entry| x.label == MSG_NETS_ROUTE && x.args[3] & 3 == 3 && x.args[0] == e.args[0] && x.args[1] == e.args[1] && ext_metric(&x.data) == ext_metric(&e.data);
-                if let Some(i) = self.entries.iter().position(same) {
-                    self.entries.remove(i);
                 }
             }
             MSG_NETS_ROUTE if e.args[3] & 1 == 0 => {

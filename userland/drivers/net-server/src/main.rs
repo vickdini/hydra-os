@@ -80,6 +80,8 @@ const DHCP_RETRY_TICKS: u64 = 3000;
 const PENDING_TICKS: u64 = 6_000; // (60 s: 100 ticks a second)
 /// The tick until which they may (set at the start).
 static PENDING_UNTIL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+/// Review 2: a replayed route has waited for its card (the grace was moved to then).
+static PENDING_SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// The DHCP client of each card (frames reach it from the stack, [`dhcp_input`]).
 static DHCP: [Mutex<DhcpClient>; CARDS] = [const { Mutex::new(DhcpClient::new()) }; CARDS];
@@ -781,7 +783,7 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
         MSG_NETS_ADDR => netns::NET.lock().address(ns, a[1] as u32, ip_of(a[2]), (a[2] >> 32) as u8, a[3] != 0).map_or_else(|e| e, |()| 0),
         // w23-r: an extended route (a record at a[2]) of the cards' table, or of the virtual links
         MSG_NETS_ROUTE if a[3] & 2 != 0 => match st.data(a[2], rtrec::ROUTE_RECORD as u64).and_then(|d| rtrec::Rec::parse(d)) {
-            Some(r) => card_route(ns, r, a[3] & 1 != 0, st.data(a[2], rtrec::ROUTE_RECORD as u64)),
+            Some(r) => card_route(ns, r, a[3] & 1 != 0, st.data(a[2], 2 * rtrec::ROUTE_RECORD as u64)),
             None => EINVAL,
         },
         MSG_NETS_ROUTE => netns::NET.lock().route(ns, ip_of(a[1]), (a[1] >> 32) as u8, ip_of(a[2]), (a[3] >> 32) as u32, a[3] & 1 != 0).map_or_else(|e| e, |()| 0),
@@ -844,6 +846,7 @@ fn card_route(ns: u32, r: rtrec::Rec, add: bool, back: Option<&mut [u8]>) -> i64
         return vnet(true); // (a gateway behind a virtual link)
     }
     let v = iface::views();
+    let mut replaced = None;
     let res = if add {
         let route = rtable::Route {
             dst: r.dst,
@@ -857,7 +860,15 @@ fn card_route(ns: u32, r: rtrec::Rec, add: bool, back: Option<&mut [u8]>) -> i64
             src: r.src,
             onlink: r.nhflags & rtrec::RTNH_F_ONLINK != 0,
         };
-        iface::TABLE.lock().add(&v, route, r.nlflags, r.rflags & rtrec::R_REPLAY == 0)
+        let mut t = iface::TABLE.lock();
+        let res = t.add(&v, route, r.nlflags, r.rflags & rtrec::R_REPLAY == 0);
+        replaced = t.replaced.take();
+        // review 2: the grace for replayed routes waiting for their card starts with the
+        // first one (lx-net replays when it next talks to net-server, maybe long after)
+        if !t.pending.is_empty() && !PENDING_SEEN.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            PENDING_UNTIL.fetch_max(sys::uptime_ticks() + PENDING_TICKS, core::sync::atomic::Ordering::Relaxed);
+        }
+        res
     } else {
         let p = rtable::Pattern { dst: r.dst, prefix: r.prefix, gw, card, metric: r.metric, proto: r.proto, scope: r.scope, kind: r.kind, src: r.src };
         let d = iface::TABLE.lock().del(&v, &p);
@@ -873,11 +884,21 @@ fn card_route(ns: u32, r: rtrec::Rec, add: bool, back: Option<&mut [u8]>) -> i64
     match res {
         Ok(kept) => {
             // review 1: the route as kept / deleted goes back for lx-net's journal
+            // (review 2: and after it the user route a replace replaced, or zeros)
             if let Some(b) = back {
                 let mut rec = rec_of(&kept, false, false);
                 rec.nlflags = if add { r.nlflags } else { 0 };
                 rec.rflags = (r.rflags & rtrec::R_REPLAY) | rtrec::R_RESOLVED;
-                b.copy_from_slice(&rec.bytes());
+                b[..rtrec::ROUTE_RECORD].copy_from_slice(&rec.bytes());
+                let second = match replaced {
+                    Some(old) => {
+                        let mut o = rec_of(&old, false, false);
+                        o.rflags = rtrec::R_RESOLVED;
+                        o.bytes()
+                    }
+                    None => [0; rtrec::ROUTE_RECORD],
+                };
+                b[rtrec::ROUTE_RECORD..2 * rtrec::ROUTE_RECORD].copy_from_slice(&second);
             }
             iface_changed();
             0
@@ -945,9 +966,12 @@ fn route_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
             // a local address: the local table's answer (`local ... dev lo`)
             // (review 1: without entering the namespace, which would make a stack for one not
             // seen yet past `netns::admit`)
+            // (review 2: the cards' addresses before NET's lock; net-server is one thread,
+            // and no path takes NET under an interface lock either)
+            let card_addr = ns == 0 && iface::is_card_addr(dst);
             let (local, vlink, vsrc) = {
                 let net = netns::NET.lock();
-                let local = dst[0] == 127 || net.is_addr(ns, dst) || (ns == 0 && iface::is_card_addr(dst));
+                let local = dst[0] == 127 || net.is_addr(ns, dst) || card_addr;
                 (local, net.out_link(ns, dst).map(|(via, _)| via), net.source_for(ns, dst))
             };
             if local {
@@ -1255,7 +1279,8 @@ fn cards_check(st: &mut State, now: u64, ask: [bool; CARDS]) {
     if now >= PENDING_UNTIL.load(core::sync::atomic::Ordering::Relaxed) {
         let mut t = iface::TABLE.lock();
         if !t.pending.is_empty() {
-            t.drop_pending();
+            let n = t.drop_pending();
+            println!("[net-server] {} replayed route(s) dropped: their card did not come back", n);
         }
     }
     for c in (ETH0 + 1)..CARDS {
@@ -1267,7 +1292,8 @@ fn cards_check(st: &mut State, now: u64, ask: [bool; CARDS]) {
                     "[net-server] {}: adapter up, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}; DHCP",
                     nic::NAMES[c], m[0], m[1], m[2], m[3], m[4], m[5]
                 );
-                iface::TABLE.lock().card_came(c); // w23-r review 1: replayed routes waiting for it
+                let v = iface::views();
+                iface::TABLE.lock().card_came(&v, c); // w23-r review 1: replayed routes waiting for it
                 iface_changed();
                 *DHCP[c].lock() = DhcpClient::new();
                 st.next_dhcp[c] = now + DHCP_RETRY_TICKS;

@@ -527,3 +527,18 @@ kdialog and hydra-shot (all present).
   unspec/unicast/blackhole/unreachable/prohibit → EOPNOTSUPP (> RTN_MAX EINVAL); an
   unresolvable SO_BINDTODEVICE name → ENODEV. VM test phases `keep`/`kept` around
   `service restart net-server`.
+- Review 2 (23-R): net-server writes a second record after the kept one (the user route a
+  REPLACE replaced, `R_RESOLVED`, else zeros; the data area is 64 bytes now); lx-net's
+  `Journal::push_replacing` drops exactly that route's addition and keeps the replace as a
+  plain `NLM_F_CREATE` (prepend) addition (the review-1 "same key" guess is gone).
+  rtable: REPLACE of a user route replaces the first of its key without a shadow; shadow
+  only for a derived (or no) route and only on success; the same route twice is EEXIST;
+  `pending` keeps the request's flags and `card_came(cards, c)` runs the add (a replace
+  keeps its shadow); `drop_pending` counts, net-server logs drops; the 60 s grace also
+  starts at the first pending route (`PENDING_SEEN`). rtroute: `attrs_strict` (EINVAL for
+  a truncated/short attribute, as `nla_parse`) for requests, IPv4 attributes exactly 4
+  bytes, `bound_dev` (a failed interface list is its error, asked again; a missing name
+  ENODEV, remembered). netc: `iflist_checked`. `ip route get`: the cards' addresses read
+  before NET's lock (net-server is single-threaded; no path takes NET under an interface
+  lock). Known limits documented in docs/net-routing.md (deleted DHCP route after a restart
+  before DHCP; same lease after a link flap).
