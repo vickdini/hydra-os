@@ -133,6 +133,14 @@ if [ -e /usr/share/dbus-1/system-services/org.freedesktop.PolicyKit1.service ]; 
         org.freedesktop.DBus.StartServiceByName string:org.freedesktop.PolicyKit1 uint32:0 >/dev/null 2>&1 &
 fi
 
+# w23-n: hydra-nm, NetworkManager's D-Bus API for the desktop's network applet (plasma-nm)
+# and nmcli, once they are installed (libnm; tools/network-applet/install-plasma-nm.sh). A
+# second start exits at once (the name is taken). docs/wifi-plan.md 13
+if [ "$(id -u)" = 0 ] && [ -x /usr/libexec/hydra-nm ] && [ -e /usr/lib/x86_64-linux-gnu/libnm.so.0 ]; then
+    mkdir -p -m 700 /run/hydra-nm
+    nice /usr/libexec/hydra-nm --log /run/hydra-nm/log </dev/null >/dev/null 2>&1 &
+fi
+
 # Hydra Apps and the welcome window are written with PyQt6: installed in the background
 # when missing, once the network is up (nothing happens when it is there)
 helper=/usr/local/libexec/hydra-apps-helper

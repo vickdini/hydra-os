@@ -1,0 +1,163 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+  "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Written by Hydra (w23-n) for hydra-nm, Hydra's stand-in for NetworkManager's D-Bus API:
+     the action ids NetworkManager's clients (plasma-nm, nmcli) ask about. Installed only when
+     the NetworkManager package (which brings its own file) is not. -->
+<policyconfig>
+  <vendor>Hydra</vendor>
+  <action id="org.freedesktop.NetworkManager.enable-disable-network">
+    <description>Turn networking on or off</description>
+    <message>Authentication is required to: turn networking on or off.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+  <action id="org.freedesktop.NetworkManager.sleep-wake">
+    <description>Put networking to sleep or wake it up</description>
+    <message>Authentication is required to: put networking to sleep or wake it up.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>no</allow_active>
+    </defaults>
+  </action>
+  <action id="org.freedesktop.NetworkManager.enable-disable-wifi">
+    <description>Turn Wi-Fi on or off</description>
+    <message>Authentication is required to: turn Wi-Fi on or off.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+  <action id="org.freedesktop.NetworkManager.enable-disable-wwan">
+    <description>Turn mobile broadband on or off</description>
+    <message>Authentication is required to: turn mobile broadband on or off.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+  <action id="org.freedesktop.NetworkManager.enable-disable-wimax">
+    <description>Turn WiMAX on or off</description>
+    <message>Authentication is required to: turn WiMAX on or off.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+  <action id="org.freedesktop.NetworkManager.network-control">
+    <description>Connect and disconnect network connections</description>
+    <message>Authentication is required to: connect and disconnect network connections.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>yes</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+  <action id="org.freedesktop.NetworkManager.wifi.scan">
+    <description>Scan for Wi-Fi networks</description>
+    <message>Authentication is required to: scan for Wi-Fi networks.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>yes</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+  <action id="org.freedesktop.NetworkManager.wifi.share.protected">
+    <description>Share the computer's connection over a protected Wi-Fi network</description>
+    <message>Authentication is required to: share the computer's connection over a protected Wi-Fi network.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+  <action id="org.freedesktop.NetworkManager.wifi.share.open">
+    <description>Share the computer's connection over an open Wi-Fi network</description>
+    <message>Authentication is required to: share the computer's connection over an open Wi-Fi network.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+  <action id="org.freedesktop.NetworkManager.settings.modify.own">
+    <description>Change your own network connections</description>
+    <message>Authentication is required to: change your own network connections.</message>
+    <defaults>
+      <allow_any>auth_self_keep</allow_any>
+      <allow_inactive>yes</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+  <action id="org.freedesktop.NetworkManager.settings.modify.system">
+    <description>Change the network connections of every user</description>
+    <message>Authentication is required to: change the network connections of every user.</message>
+    <defaults>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+  <action id="org.freedesktop.NetworkManager.settings.modify.hostname">
+    <description>Change the computer's host name</description>
+    <message>Authentication is required to: change the computer's host name.</message>
+    <defaults>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+  <action id="org.freedesktop.NetworkManager.settings.modify.global-dns">
+    <description>Change the global DNS settings</description>
+    <message>Authentication is required to: change the global DNS settings.</message>
+    <defaults>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+  <action id="org.freedesktop.NetworkManager.reload">
+    <description>Reload the network settings</description>
+    <message>Authentication is required to: reload the network settings.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+  <action id="org.freedesktop.NetworkManager.checkpoint-rollback">
+    <description>Undo network changes to a saved point</description>
+    <message>Authentication is required to: undo network changes to a saved point.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+  <action id="org.freedesktop.NetworkManager.enable-disable-statistics">
+    <description>Turn network statistics on or off</description>
+    <message>Authentication is required to: turn network statistics on or off.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+  <action id="org.freedesktop.NetworkManager.enable-disable-connectivity-check">
+    <description>Turn the Internet reachability check on or off</description>
+    <message>Authentication is required to: turn the Internet reachability check on or off.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

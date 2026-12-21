@@ -1,0 +1,9 @@
+// Written by Hydra (w23-n): an administrator (group sudo) at the computer may change the
+// system's network connections without typing a password, as on Ubuntu's desktop.
+// Everything else follows org.freedesktop.NetworkManager.policy.
+polkit.addRule(function(action, subject) {
+    if (action.id.indexOf("org.freedesktop.NetworkManager.") == 0 &&
+        subject.isInGroup("sudo") && subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});

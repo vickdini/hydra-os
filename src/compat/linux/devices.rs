@@ -913,6 +913,23 @@ fi
     if let Some(sysuser) = boot_binary(s, "/bin/hydra-systemd-user.elf") {
         t.file_bytes(s, "/usr/libexec/hydra-systemd-user", &sysuser, 0o755)?;
     }
+    // w23-n begin: hydra-nm, NetworkManager's D-Bus API for plasma-nm and nmcli over
+    // /dev/hydra-wifi and rtnetlink (docs/wifi-plan.md 13); hydra-session starts it once an
+    // NM client (libnm) is installed (tools/network-applet/install-plasma-nm.sh)
+    if let Some(nm) = boot_binary(s, "/bin/hydra-nm.elf") {
+        t.file_bytes(s, "/usr/libexec/hydra-nm", &nm, 0o755)?;
+    }
+    t.file(s, "/usr/share/dbus-1/system.d/hydra-nm.conf", include_str!("../../../userland/hydra-nm/hydra-nm.conf"))?;
+    // (NetworkManager's package brings its own actions file)
+    if lookup_path(s, t.root, "/usr/sbin/NetworkManager").is_none() {
+        t.file(
+            s,
+            "/usr/share/polkit-1/actions/org.freedesktop.NetworkManager.policy",
+            include_str!("../../../userland/hydra-nm/org.freedesktop.NetworkManager.policy"),
+        )?;
+    }
+    t.file(s, "/etc/polkit-1/rules.d/60-hydra-nm.rules", include_str!("../../../userland/hydra-nm/60-hydra-nm.rules"))?;
+    // w23-n end
     // w22-s: the same manager starts the user's own systemd units (`systemctl --user enable`,
     // e.g. OneDrive's) at login and stops them when the last session ends; the desktop's start
     // and end start and stop graphical-session.target's; `journalctl --user -u UNIT` shows a
