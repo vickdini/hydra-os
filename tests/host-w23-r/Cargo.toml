@@ -1,0 +1,13 @@
+[package]
+name = "hydra_hosttests_w23_r"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group R's host unit tests (wave 23): net-server's routing table (rtable.rs: longest prefix, metrics, DHCP and user routes, link down/up, bound devices) and route records (rtrec.rs); lx-net's rtnetlink route and neighbour encodings against iproute2's (rtroute.rs) and the journal of extended routes (netjournal.rs)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false

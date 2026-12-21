@@ -255,7 +255,7 @@ pub fn idempotent(nr: u64, args: &[u64; 6]) -> bool {
         // ioctl requests that only read: TCGETS, TIOCGPGRP, TIOCGWINSZ, FIONREAD,
         // SIOCGIFNAME, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFADDR, SIOCGIFMTU, SIOCGIFHWADDR,
         // SIOCGIFINDEX
-        16 => matches!(args[1], 0x5401 | 0x540F | 0x5413 | 0x541B | 0x8910 | 0x8912 | 0x8913 | 0x8915 | 0x8921 | 0x8927 | 0x8933) || alsa_resendable(args[1]),
+        16 => matches!(args[1], 0x5401 | 0x540F | 0x5413 | 0x541B | 0x8910 | 0x8912 | 0x8913 | 0x8915 | 0x8921 | 0x8927 | 0x8933 | 0x8942) || alsa_resendable(args[1]),
         // Path and attribute queries (wave 7's file service): stat, fstat, lstat, access,
         // readlink, getcwd, statfs, fstatfs, the getxattr and listxattr families,
         // readlinkat, newfstatat, faccessat, statx, faccessat2

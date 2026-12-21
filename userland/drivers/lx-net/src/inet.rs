@@ -104,6 +104,64 @@ pub struct Sock {
     /// wave13 GFX: its network namespace (net-server's stack for it), the creator's at
     /// `socket()` (an accepted connection: its listener's).
     ns: u32,
+    /// w23-r: what routing knows of it (not kept: made again after an lx-net restart).
+    route: RouteState,
+}
+
+/// w23-r: a socket's routing state.
+#[derive(Clone, Copy, Debug, Default)]
+struct RouteState {
+    /// The interface index of its `SO_BINDTODEVICE` device (0: none, or not looked up yet).
+    dev: u32,
+    /// The hint net-server holds for its UDP or ICMP handle: (bound address, device).
+    sent: Option<([u8; 4], u32)>,
+    /// The source address the route of a connected UDP or ICMP socket chose (`getsockname`).
+    conn_src: [u8; 4],
+}
+
+/// w23-r: the interface index of device `name` in namespace `ns` (0: none such; review 2:
+/// `Err` when the list could not be had, e.g. net-server restarting).
+fn dev_index(ns: u32, name: &[u8]) -> Result<u32, i64> {
+    Ok(stack::iflist_checked(ns)?.into_iter().find(|i| i.name.as_bytes() == name).map_or(0, |i| i.index))
+}
+
+
+/// w23-r: the device the socket's packets must leave by: `SO_BINDTODEVICE`'s, else
+/// `IP_UNICAST_IF`'s (network byte order) or `IPV6_UNICAST_IF`'s; 0: none. Review 1: a
+/// device name that names no device (any more: a restored socket, a card gone) is
+/// `ENODEV`, as Linux's sends answer, not "no device" (the default route).
+fn out_dev(s: &mut Sock) -> Result<u32, i64> {
+    let name: Vec<u8> = s.opts.value(1, 25).map(|v| v.to_vec()).unwrap_or_default();
+    let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+    if !name.is_empty() {
+        // (review 2: a failed list is net-server's trouble, not the device's: asked again
+        // next time; a name not there is remembered)
+        let ns = s.ns;
+        let (dev, r) = crate::rtroute::bound_dev(s.route.dev, || dev_index(ns, name));
+        s.route.dev = dev;
+        return r;
+    }
+    let word = |v: &[u8]| v.get(..4).map(|b| [b[0], b[1], b[2], b[3]]);
+    if let Some(b) = s.opts.value(0, 50).and_then(word) {
+        return Ok(u32::from_be_bytes(b));
+    }
+    if s.v6 {
+        if let Some(b) = s.opts.value(41, 76).and_then(word) {
+            return Ok(u32::from_le_bytes(b));
+        }
+    }
+    Ok(0)
+}
+
+/// w23-r: tells net-server the routing hint of UDP or ICMP handle `h` (bound address,
+/// device) when it changed since the last time.
+fn sync_hint(s: &mut Sock, h: u32) -> Result<(), i64> {
+    let src = if s.bound_ip != [0; 4] && !stack::is_v6(s.bound_ip) { s.bound_ip } else { [0; 4] };
+    let want = (src, out_dev(s)?);
+    if want != s.route.sent.unwrap_or(([0; 4], 0)) && stack::sock_route(h, want.0, want.1).is_ok() {
+        s.route.sent = Some(want);
+    }
+    Ok(())
 }
 
 /// The fields of a socket that its kept record holds, cheap to compare (the options by
@@ -169,6 +227,7 @@ impl Sock {
             rec,
             img: d.to_vec(),
             fp: None,
+            route: RouteState::default(), // w23-r
         })
     }
 
@@ -664,6 +723,7 @@ pub fn socket(cx: &Cx) -> i64 {
         img: Vec::new(),
         fp: None,
         ns: ns_of(cx), // wave13 GFX
+        route: RouteState::default(), // w23-r
     };
     if let Some(h) = sock.icmp {
         track(h, slot);
@@ -896,6 +956,24 @@ fn connect(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, addr: u64, len: u64, pro
         if s.dead() {
             return Out::Done(if s.stream { stack::ECONNRESET } else { stack::ENETDOWN });
         }
+        if s.icmp.is_some() || !s.stream {
+            // w23-r: a connected datagram socket gets its route's source (`getsockname`), and
+            // Linux's error when there is no route (`connect: Network is unreachable`)
+            s.route.conn_src = [0; 4];
+            if let Some((ip, _)) = dest {
+                if s.bound_ip == [0; 4] && !stack::is_v6(ip) {
+                    let dev = match out_dev(&mut s) {
+                        Ok(d) => d,
+                        Err(e) => return Out::Done(e),
+                    };
+                    match stack::route_get(s.ns, ip, dev, [0; 4]) {
+                        Ok(r) => s.route.conn_src = r.src,
+                        Err(e) if e != stack::ENETDOWN => return Out::Done(e),
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
         if s.icmp.is_some() {
             s.peer = dest;
             return Out::Done(0);
@@ -931,8 +1009,16 @@ fn connect(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, addr: u64, len: u64, pro
             _ => return Out::Done(EISCONN),
         },
         None => {
-            let (bound, ns) = { let s = sock.lock(); (s.bound_port, s.ns) };
-            match stack::tcp_connect_in(ns, ip, port, if bound != 0 { Some(bound) } else { None }) {
+            // (w23-r: from the bound address and device)
+            let (bound, ns, bip, dev) = {
+                let mut s = sock.lock();
+                let dev = match out_dev(&mut s) {
+                    Ok(d) => d,
+                    Err(e) => return Out::Done(e),
+                };
+                (s.bound_port, s.ns, s.bound_ip, dev)
+            };
+            match stack::tcp_connect_from(ns, ip, port, if bound != 0 { Some(bound) } else { None }, bip, dev) {
                 Ok(id) => {
                     sock.lock().tcp = Some(id);
                     track(id, slot);
@@ -1145,6 +1231,7 @@ fn accept(cx: &Cx, sock: &Arc<YLock<Sock>>, prog: &mut Prog) -> Out {
         img: Vec::new(),
         fp: None,
         ns: listener_ns, // wave13 GFX
+        route: RouteState::default(), // w23-r
     };
     track(cid, slot);
     let bits = conn.poll_events();
@@ -1175,8 +1262,14 @@ fn accept(cx: &Cx, sock: &Arc<YLock<Sock>>, prog: &mut Prog) -> Out {
 fn send(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, segs: &[(u64, u64)], flags: u64, dest: Option<([u8; 4], u16)>, prog: &mut Prog) -> Out {
     let total: usize = segs.iter().map(|s| s.1 as usize).sum();
     let icmp = {
-        let s = sock.lock();
-        s.icmp.map(|id| (id, dest.or(s.peer), s.dead()))
+        let mut s = sock.lock();
+        let r = s.icmp.map(|id| (id, dest.or(s.peer), s.dead()));
+        if let Some((id, _, false)) = r {
+            if let Err(e) = sync_hint(&mut s, id) {
+                return Out::Done(e); // w23-r
+            }
+        }
+        r
     };
     if let Some((id, to, dead)) = icmp {
         let Some((ip, _)) = to else { return Out::Done(EDESTADDRREQ) };
@@ -1262,7 +1355,12 @@ fn send(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, segs: &[(u64, u64)], flags:
         let mut s = sock.lock();
         s.udp_used = true;
         match s.udp_id(slot) {
-            Ok(id) => id,
+            Ok(id) => {
+                if let Err(e) = sync_hint(&mut s, id) {
+                    return Out::Done(e); // w23-r
+                }
+                id
+            }
             Err(e) => return Out::Done(e),
         }
     };
@@ -1496,11 +1594,12 @@ fn names(cx: &Cx, sock: &Arc<YLock<Sock>>, nr: u64) -> i64 {
     let me = stack::iface().ip;
     let (ip, port) = if nr == 51 && s.icmp.is_some() {
         let id = s.icmp.unwrap();
-        (s.bound_ip, if s.raw { if s.v6 { 58 } else { 1 } } else { stack::icmp_ident(id) })
+        (if s.bound_ip == [0; 4] { s.route.conn_src } else { s.bound_ip }, if s.raw { if s.v6 { 58 } else { 1 } } else { stack::icmp_ident(id) })
     } else if nr == 51 {
         match (s.tcp.and_then(stack::tcp_info), s.udp) {
             (Some((lp, _, _, lip)), _) => (lip, lp),
-            (None, Some(id)) => (if s.bound_ip != [0; 4] { s.bound_ip } else { me }, stack::udp_port(id)),
+            // (w23-r: a connected socket's route's source)
+            (None, Some(id)) => (if s.bound_ip != [0; 4] { s.bound_ip } else if s.route.conn_src != [0; 4] { s.route.conn_src } else { me }, stack::udp_port(id)),
             _ => (s.bound_ip, s.bound_port),
         }
     } else {
@@ -1552,6 +1651,24 @@ fn setsockopt(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
         return EFAULT;
     }
     let caps = caps_over(cx, s.ns); // wave16 GS
+    // w23-r: SO_BINDTODEVICE names an interface of the socket's namespace
+    if a[1] == 1 && a[2] == 25 {
+        let name: Vec<u8> = val.iter().copied().take(16).take_while(|&b| b != 0).collect();
+        let idx = if name.is_empty() {
+            0
+        } else {
+            match dev_index(s.ns, &name) {
+                Ok(0) => return -19, // ENODEV
+                Ok(i) => i,
+                Err(e) => return e,
+            }
+        };
+        let r = s.opts.set(1, 25, &val, stream, v6, caps);
+        if r == 0 {
+            s.route.dev = idx;
+        }
+        return r;
+    }
     s.opts.set(a[1] as u32, a[2] as u32, &val, stream, v6, caps)
 }
 

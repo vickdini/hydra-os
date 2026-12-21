@@ -205,6 +205,8 @@ struct IcmpSock {
     v6: bool,
     /// Received messages and their senders.
     queue: VecDeque<([u8; 4], Vec<u8>, u64)>,
+    /// w23-r: its bound address and device (`MSG_NETS_SOCK_ROUTE`).
+    hint: Hint,
 }
 
 /// A listening TCP port.
@@ -247,6 +249,17 @@ struct UdpSock {
     local_port: u16,
     /// Queue of received `(source_ip, source_port, payload)` datagrams.
     queue: VecDeque<([u8; 4], u16, Vec<u8>, u64)>,
+    /// w23-r: its bound address and device (`MSG_NETS_SOCK_ROUTE`).
+    hint: Hint,
+}
+
+/// w23-r: what a socket tells routing: the address it is bound to (0.0.0.0: none; the
+/// packet's source) and the device (`SO_BINDTODEVICE`, `IP_UNICAST_IF`: an interface index,
+/// 0 none; only routes of that card are used).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Hint {
+    pub src: [u8; 4],
+    pub oif: u32,
 }
 
 /// Central transport table holding active TCP connections and UDP sockets.
@@ -404,6 +417,11 @@ pub fn link_input(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8])
 /// * `proto` - Transport protocol discriminator.
 /// * `payload` - Packet payload byte slice.
 fn send_ip(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8]) {
+    send_ip_on(src, dst, 0, proto, payload)
+}
+
+/// [`send_ip`] for a socket bound to device `oif` (an interface index; 0: none).
+fn send_ip_on(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, payload: &[u8]) {
     if is_local(dst) {
         count(&LO, payload.len() + 20);
         // Loopback: delivered by the next poll_loopback (after the current request)
@@ -417,10 +435,59 @@ fn send_ip(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8]) {
     if crate::netns::link_send(src, dst, proto, payload) || crate::netns::cur() != 0 {
         return;
     }
-    // wave16 GN: through the card the route picks
-    // (a source address of one card keeps the packet on that card: `route::route_from`)
-    let c = crate::iface::route_from(src, dst);
-    let _ = crate::iface::iface(c).lock().send_ipv4(dst, proto, payload);
+    // w23-r: through the routing table (`rtable.rs`): the bound device's routes, else the
+    // source address's card's, else all
+    let hit = match nic::card_of_index(oif) {
+        Some(c) => crate::iface::lookup(dst, Some(c)),
+        None => crate::iface::lookup_from(src, dst),
+    };
+    match hit {
+        Ok(h) => {
+            let from = if src != [0; 4] { src } else { h.src };
+            let _ = crate::iface::iface(h.card).lock().send_ipv4_via(from, dst, h.next_hop, proto, payload);
+        }
+        // (no route at all: wave 16's choice, as before the table)
+        Err(crate::rtable::ENETUNREACH) if oif == 0 => {
+            let c = crate::iface::route_from(src, dst);
+            let _ = crate::iface::iface(c).lock().send_ipv4(dst, proto, payload);
+        }
+        Err(_) => {}
+    }
+}
+
+/// w23-r: the source address for a packet to `dst` from a socket with routing hint `h`, or
+/// the error a send gets (`ENETUNREACH`: no route out of the bound device; the table's
+/// `unreachable`/`prohibit`/`blackhole` answers).
+pub fn route_source(dst: [u8; 4], h: Hint) -> Result<[u8; 4], i64> {
+    if is_v6(dst) || dst[0] == 127 || is_local(dst) || crate::netns::cur() != 0 || crate::netns::has_link_route(dst) {
+        return Ok(if h.src != [0; 4] && !is_v6(h.src) && !is_v6(dst) { h.src } else { source_for(dst) });
+    }
+    if h.oif == 1 {
+        return Err(ENETUNREACH); // (bound to `lo`: only local destinations)
+    }
+    let hit = match nic::card_of_index(h.oif) {
+        Some(c) => crate::iface::lookup(dst, Some(c)),
+        None => crate::iface::lookup_from(h.src, dst),
+    };
+    match hit {
+        Ok(x) => Ok(if h.src != [0; 4] { h.src } else { x.src }),
+        Err(ENETUNREACH) if nic::card_of_index(h.oif).is_none() => Ok(if h.src != [0; 4] { h.src } else { source_for(dst) }),
+        Err(e) => Err(e),
+    }
+}
+
+/// w23-r: sets the routing hint of UDP or ICMP socket `id` (`EBADF`: no such socket).
+pub fn set_hint(id: u32, h: Hint) -> Result<(), i64> {
+    let mut stack = STACK.lock();
+    if let Some(u) = stack.udp.get_mut(&id) {
+        u.hint = h;
+        return Ok(());
+    }
+    if let Some(i) = stack.icmp.get_mut(&id) {
+        i.hint = h;
+        return Ok(());
+    }
+    Err(-9)
 }
 
 /// Loopback traffic `[bytes, packets]` for `/proc/net/dev` (sent and received alike; the
@@ -466,7 +533,7 @@ pub fn is_local(ip: [u8; 4]) -> bool {
         || ip == V6_LOOPBACK
         || (ip == V6_LINKLOCAL && nic::any_present() && crate::netns::cur() == 0)
         || (ip != [0, 0, 0, 0] && ip == GLOBAL_INTERFACE.lock().ip())
-        || (ip != [0, 0, 0, 0] && crate::netns::cur() == 0 && ip == crate::iface::USB_IFACE.lock().ip()) // wave16 GN
+        || (ip != [0, 0, 0, 0] && crate::netns::cur() == 0 && crate::iface::is_card_addr(ip)) // wave16 GN (w23-r: every card, wlan0 too)
         || crate::netns::is_link_addr(ip) // wave13 GFX
 }
 
@@ -1171,11 +1238,14 @@ fn send_reset(src: [u8; 4], dst: [u8; 4], seg: &TcpPacket) {
 ///
 /// # Errors
 /// Returns `Err(ENETUNREACH)` if the network interface is down or unconfigured.
-pub fn tcp_connect(ip: [u8; 4], port: u16, local_port: Option<u16>) -> Result<u32, i64> {
+///
+/// w23-r: `hint`: a socket bound to an address and/or a device: the connection's source is the bound address, else the address of the card its route leaves
+/// by (its segments then keep to that card: `send_ip`'s source rule).
+pub fn tcp_connect_hint(ip: [u8; 4], port: u16, local_port: Option<u16>, hint: Hint) -> Result<u32, i64> {
     if !reachable(ip) {
         return Err(ENETUNREACH);
     }
-    let src = source_for(ip);
+    let src = route_source(ip, hint)?;
     let mut stack = STACK.lock();
     let lport = match local_port {
         Some(p) => p,
@@ -1518,7 +1588,7 @@ pub fn udp_open(port: u16) -> Result<u32, i64> {
         port
     };
     let id = stack.alloc_id();
-    stack.udp.insert(id, UdpSock { local_port: port, queue: VecDeque::new() });
+    stack.udp.insert(id, UdpSock { local_port: port, queue: VecDeque::new(), hint: Hint::default() });
     Ok(id)
 }
 
@@ -1535,7 +1605,7 @@ pub fn icmp_open(raw: bool, v6: bool) -> u32 {
     while stack.icmp.values().any(|i| !i.raw && i.ident == ident) {
         ident = ident.wrapping_add(1);
     }
-    stack.icmp.insert(id, IcmpSock { ident, raw, v6, queue: VecDeque::new() });
+    stack.icmp.insert(id, IcmpSock { ident, raw, v6, queue: VecDeque::new(), hint: Hint::default() });
     id
 }
 
@@ -1559,8 +1629,8 @@ pub fn icmp_set_ident(id: u32, ident: u16) -> Result<(), i64> {
 /// Sends ICMP message `msg` from socket `id` to `dst`. A ping socket's message must be an
 /// echo request; its identifier and checksum are filled in.
 pub fn icmp_send(id: u32, dst: [u8; 4], msg: &[u8]) -> Result<usize, i64> {
-    let (raw, v6, ident) = match STACK.lock().icmp.get(&id) {
-        Some(i) => (i.raw, i.v6, i.ident),
+    let (raw, v6, ident, hint) = match STACK.lock().icmp.get(&id) {
+        Some(i) => (i.raw, i.v6, i.ident, i.hint),
         None => return Err(-9),
     };
     if v6 != is_v6(dst) {
@@ -1585,7 +1655,8 @@ pub fn icmp_send(id: u32, dst: [u8; 4], msg: &[u8]) -> Result<usize, i64> {
         let c = crate::net::ipv4::compute_checksum(&m);
         m[2..4].copy_from_slice(&c.to_be_bytes());
     }
-    send_ip(source_for(dst), dst, IpProtocol::Icmp, &m);
+    let src = route_source(dst, hint)?; // w23-r
+    send_ip_on(src, dst, hint.oif, IpProtocol::Icmp, &m);
     Ok(msg.len())
 }
 
@@ -1645,9 +1716,11 @@ pub fn udp_send(id: u32, ip: [u8; 4], port: u16, data: &[u8]) -> Result<usize, i
         return Err(ENETUNREACH);
     }
     let lport = udp_port(id);
+    let hint = STACK.lock().udp.get(&id).map_or(Hint::default(), |u| u.hint); // w23-r
+    let src = route_source(ip, hint)?;
     let mut buf = alloc::vec![0u8; 8 + data.len()];
     let n = crate::net::udp::UdpPacket::serialize(lport, port, data, &mut buf).map_err(|_| -90i64)?; // EMSGSIZE
-    send_ip(source_for(ip), ip, IpProtocol::Udp, &buf[..n]);
+    send_ip_on(src, ip, hint.oif, IpProtocol::Udp, &buf[..n]);
     Ok(data.len())
 }
 

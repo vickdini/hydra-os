@@ -569,7 +569,7 @@ pub(crate) fn dispatch_checked(frame: &mut SyscallFrame) -> i64 {
                 return r;
             }
         }
-        16 if (0x8910..=0x8933).contains(&arg1) => {
+        16 if (0x8910..=0x8933).contains(&arg1) || arg1 == 0x8942 => {
             // Network interface queries (SIOCGIF*) on a socket
             if let Some(r) = rtnetlink::interface_ioctl(arg1, arg2) {
                 return r;

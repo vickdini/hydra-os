@@ -127,13 +127,27 @@ static REPLAYING: spin::Mutex<()> = spin::Mutex::new(());
 
 /// Sends one journal entry (its names put in the data area).
 fn send_entry(e: &Entry) -> Result<[u64; 4], i64> {
+    send_entry_back(e, None)
+}
+
+/// [`send_entry`], copying `n` bytes of the data area back into `back` afterwards (w23-r
+/// review 1: the route record net-server wrote back; review 2: and the route a replace
+/// replaced after it). The bytes after the data are cleared first.
+fn send_entry_back(e: &Entry, back: Option<(&mut Vec<u8>, usize)>) -> Result<[u64; 4], i64> {
     let mut args = e.args;
     match &e.data {
         Some((d, at)) => {
             let reg = Region::take();
+            let n = back.as_ref().map_or(d.len(), |b| b.1.max(d.len()));
             reg.bytes()[..d.len()].copy_from_slice(d);
+            reg.bytes()[d.len()..n].fill(0);
             args[*at] = reg.off();
-            request(e.label, args)
+            let r = request(e.label, args);
+            if let Some((b, _)) = back {
+                b.clear();
+                b.extend_from_slice(&reg.bytes()[..n]);
+            }
+            r
         }
         None => request(e.label, args),
     }
@@ -148,7 +162,9 @@ fn change(label: u32, args: [u64; 4], data: Option<(&[u8], usize)>) -> Result<[u
         return Err(-105);
     }
     let e = Entry { label, args, data: data.map(|(d, at)| (d.to_vec(), at)) };
-    let r = send_entry(&e);
+    let ext_route = label == MSG_NETS_ROUTE && args[3] & 2 != 0;
+    let mut back = Vec::new();
+    let r = send_entry_back(&e, ext_route.then_some((&mut back, 2 * rtrec::ROUTE_RECORD)));
     if let Ok(w) = r {
         let mut e = e;
         if label == MSG_NETS_LINK_ADD {
@@ -160,7 +176,29 @@ fn change(label: u32, args: [u64; 4], data: Option<(&[u8], usize)>) -> Result<[u
             names[16..16 + nb.len().min(15)].copy_from_slice(&nb.as_bytes()[..nb.len().min(15)]);
             e.data = Some((names, 2));
         }
-        JOURNAL.lock().push(e);
+        // w23-r: a replayed extended route is not checked against the cards again (their
+        // leases may not be back yet)
+        let mut replaced = None;
+        if ext_route {
+            if let Some((d, _)) = e.data.as_mut() {
+                // review 1: the route as net-server kept (or deleted) it, card resolved
+                let n = rtrec::ROUTE_RECORD;
+                if d.len() == n && back.len() == 2 * n && back[27] & rtrec::R_RESOLVED != 0 {
+                    *d = back[..n].to_vec();
+                    // review 2: the user route a replace replaced
+                    if back[n + 27] & rtrec::R_RESOLVED != 0 {
+                        replaced = Some(back[n..].to_vec());
+                    }
+                }
+                if let Some(f) = d.get_mut(27) {
+                    *f |= rtrec::R_REPLAY;
+                }
+            }
+        }
+        match replaced {
+            Some(old) => JOURNAL.lock().push_replacing(e, &old),
+            None => JOURNAL.lock().push(e),
+        };
     }
     r
 }
@@ -366,17 +404,23 @@ pub struct IfRec {
 
 /// Network namespace `ns`'s interfaces (the loopback first).
 pub fn iflist(ns: u32) -> Vec<IfRec> {
+    iflist_checked(ns).unwrap_or_default()
+}
+
+/// [`iflist`], telling a failure (net-server not there, restarting: `ENETDOWN` or its
+/// error) from an empty list (w23-r review 2: a bound device is not "gone" then).
+pub fn iflist_checked(ns: u32) -> Result<Vec<IfRec>, i64> {
     if base().is_none() {
-        return Vec::new();
+        return Err(ENETDOWN);
     }
     replay_if_due();
     let reg = Region::take();
     let cap = (REGION / NETS_IF_RECORD) as u64;
-    let Ok(r) = request(MSG_NETS_IFLIST, [ns as u64, reg.off(), cap, 0]) else { return Vec::new() };
+    let r = request(MSG_NETS_IFLIST, [ns as u64, reg.off(), cap, 0])?;
     let w = reg.bytes();
     let u32at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
     let u64at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
-    (0..(r[0] as usize).min(cap as usize))
+    Ok((0..(r[0] as usize).min(cap as usize))
         .map(|i| {
             let b = &w[i * NETS_IF_RECORD..(i + 1) * NETS_IF_RECORD];
             let end = b[16..32].iter().position(|&c| c == 0).unwrap_or(16);
@@ -395,7 +439,7 @@ pub fn iflist(ns: u32) -> Vec<IfRec> {
                 peer_ns: u32at(b, 112),
             }
         })
-        .collect()
+        .collect::<Vec<_>>())
 }
 
 /// Network namespace `ns`'s routes: (dst, prefix, gateway, link index, flags).
@@ -465,6 +509,81 @@ pub fn address(ns: u32, index: u32, ip: [u8; 4], prefix: u8, add: bool) -> Resul
 pub fn route(ns: u32, dst: [u8; 4], prefix: u8, gw: [u8; 4], link: u32, add: bool) -> Result<(), i64> {
     change(MSG_NETS_ROUTE, [ns as u64, addr(dst) | (prefix as u64) << 32, addr(gw), add as u64 | (link as u64) << 32], None).map(|_| ())
 }
+
+// w23-r begin: the routing table (`MSG_NETS_ROUTES2`, extended `MSG_NETS_ROUTE`,
+// `MSG_NETS_ROUTE_GET`, `MSG_NETS_SOCK_ROUTE`)
+#[path = "../../net-server/src/rtrec.rs"]
+pub mod rtrec;
+use rtrec::{Rec, ROUTE_RECORD};
+
+/// Network namespace `ns`'s routes, as net-server lists them.
+pub fn routes2(ns: u32) -> Vec<Rec> {
+    if base().is_none() {
+        return Vec::new();
+    }
+    replay_if_due();
+    let reg = Region::take();
+    let cap = (REGION / ROUTE_RECORD) as u64;
+    let Ok(r) = request(MSG_NETS_ROUTES2, [ns as u64, reg.off(), cap, 0]) else { return Vec::new() };
+    let w = reg.bytes();
+    (0..(r[0] as usize).min(cap as usize)).filter_map(|i| Rec::parse(&w[i * ROUTE_RECORD..(i + 1) * ROUTE_RECORD])).collect()
+}
+
+/// Adds (`add`) or deletes route `r` in namespace `ns` (kept in the journal: a restarted
+/// net-server gets it again, then without the checks of the cards).
+pub fn route_rec(ns: u32, r: &Rec, add: bool) -> Result<(), i64> {
+    let b = r.bytes();
+    change(MSG_NETS_ROUTE, [ns as u64, addr(r.dst) | (r.prefix as u64) << 32, 0, add as u64 | 2 | (r.oif as u64) << 32], Some((&b, 2))).map(|_| ())
+}
+
+/// What `MSG_NETS_ROUTE_GET` answers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RouteTo {
+    /// The interface it leaves by (1: `lo`, a local destination).
+    pub oif: u32,
+    /// `RTN_*` (2: local).
+    pub kind: u8,
+    /// Its card has no carrier.
+    pub linkdown: bool,
+    pub src: [u8; 4],
+    /// The gateway (0.0.0.0: on the link).
+    pub gw: [u8; 4],
+    /// The route that matched (when known).
+    pub rec: Option<Rec>,
+}
+
+/// The route to `dst` in namespace `ns` from a socket bound to device `oif` (0: none) and
+/// address `src` (0.0.0.0: none).
+pub fn route_get(ns: u32, dst: [u8; 4], oif: u32, src: [u8; 4]) -> Result<RouteTo, i64> {
+    base().ok_or(ENETDOWN)?;
+    replay_if_due();
+    let reg = Region::take();
+    reg.bytes()[..ROUTE_RECORD].fill(0);
+    let r = request(MSG_NETS_ROUTE_GET, [ns as u64, addr(dst) | (oif as u64) << 32, addr(src), reg.off() + 1])?;
+    let rec = Rec::parse(&reg.bytes()[..ROUTE_RECORD]).filter(|x| x.table != 0);
+    Ok(RouteTo { oif: r[1] as u32, kind: (r[1] >> 32) as u8, linkdown: (r[1] >> 40) & 1 != 0, src: ip_of(r[2]), gw: ip_of(r[3]), rec })
+}
+
+/// The routing hint of UDP or ICMP socket `h`: bound address `src`, bound device `oif`.
+pub fn sock_route(h: u32, src: [u8; 4], oif: u32) -> Result<(), i64> {
+    let src = if is_v6(src) { [0; 4] } else { src };
+    on(h, MSG_NETS_SOCK_ROUTE, [0, addr(src), oif as u64, 0]).map(|_| ())
+}
+
+/// The ARP cache: `(address, MAC, interface index)`.
+pub fn neighbours() -> Vec<([u8; 4], [u8; 6], u32)> {
+    list_in(0, 3)
+        .into_iter()
+        .map(|r| {
+            let m = r[1].to_le_bytes();
+            (ip_of(r[0]), [m[0], m[1], m[2], m[3], m[4], m[5]], match r[2] as u32 {
+                0 => 2,
+                i => i,
+            })
+        })
+        .collect()
+}
+// w23-r end
 
 /// Whether `ip` is one of namespace `ns`'s own addresses.
 pub fn is_local_in(ns: u32, ip: [u8; 4]) -> bool {
@@ -603,8 +722,15 @@ pub fn tcp_connect(ip: [u8; 4], port: u16, local_port: Option<u16>) -> Result<u3
 
 /// wave13 GFX: [`tcp_connect`] in network namespace `ns` (net-server's stack of it).
 pub fn tcp_connect_in(ns: u32, ip: [u8; 4], port: u16, local_port: Option<u16>) -> Result<u32, i64> {
+    tcp_connect_from(ns, ip, port, local_port, [0; 4], 0)
+}
+
+/// w23-r: [`tcp_connect_in`] from bound address `src` (0.0.0.0: none) and/or bound device
+/// `oif` (an interface index, 0: none).
+pub fn tcp_connect_from(ns: u32, ip: [u8; 4], port: u16, local_port: Option<u16>, src: [u8; 4], oif: u32) -> Result<u32, i64> {
     replay_if_due(); // wave13 GFX
-    request(MSG_NETS_TCP_CONNECT, [addr(ip), port as u64, local_port.unwrap_or(0) as u64, tag() | (ns as u64) << 32]).map(|r| r[0] as u32)
+    let src = if is_v6(src) { [0; 4] } else { src };
+    request(MSG_NETS_TCP_CONNECT, [addr(ip), port as u64 | addr(src) << 16, local_port.unwrap_or(0) as u64 | (oif as u64) << 32, tag() | (ns as u64) << 32]).map(|r| r[0] as u32)
 }
 
 /// The state of connection `h` (`NETS_TCP_*`; [`CLOSED`] if unknown).

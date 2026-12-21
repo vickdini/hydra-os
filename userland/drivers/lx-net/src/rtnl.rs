@@ -52,6 +52,8 @@ const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
+const RTM_NEWNEIGH: u16 = 28; // w23-r
+const RTM_GETNEIGH: u16 = 30;
 
 const IFLA_ADDRESS: u16 = 1;
 const IFLA_BROADCAST: u16 = 2;
@@ -71,11 +73,6 @@ const IFA_LABEL: u16 = 3;
 const IFA_BROADCAST: u16 = 4;
 const IFA_FLAGS: u16 = 8;
 
-const RTA_DST: u16 = 1;
-const RTA_OIF: u16 = 4;
-const RTA_GATEWAY: u16 = 5;
-const RTA_PREFSRC: u16 = 7;
-const RTA_TABLE: u16 = 15;
 
 const IFF_UP: u32 = 0x1;
 const IFF_RUNNING: u32 = 0x40;
@@ -221,36 +218,58 @@ pub fn addr_bodies(ns: u32, family: u8) -> Vec<Vec<u8>> {
     out
 }
 
-/// The `RTM_NEWROUTE` bodies of namespace `ns`.
+/// The `RTM_NEWROUTE` bodies of namespace `ns` (w23-r: net-server's routing table, with
+/// metrics, protocols, sources and `linkdown`; `crate::rtroute`).
 pub fn route_bodies(ns: u32) -> Vec<Vec<u8>> {
-    let ifs = netc::iflist(ns);
-    let mut out = Vec::new();
-    for (dst, prefix, gw, link, flags) in netc::routes(ns) {
-        // protocol: 2 kernel (an address's subnet), 16 DHCP (the card's default), 4 static
-        let (protocol, scope) = match flags {
-            1 | 3 => (2u8, 253u8),
-            2 => (16, 0),
-            _ => (4, 0),
-        };
-        let mut b = alloc::vec![AF_INET, prefix, 0, 0, 254, protocol, scope, 1];
-        b.extend_from_slice(&0u32.to_le_bytes());
-        attr(&mut b, RTA_TABLE, &254u32.to_le_bytes());
-        if prefix != 0 {
-            attr(&mut b, RTA_DST, &dst);
-        }
-        if gw != [0; 4] {
-            attr(&mut b, RTA_GATEWAY, &gw);
-        }
-        if flags & 1 != 0 {
-            if let Some(src) = ifs.iter().find(|i| i.index == link).and_then(|i| i.addrs.iter().find(|a| a.1 == prefix).or(i.addrs.first())) {
-                attr(&mut b, RTA_PREFSRC, &src.0);
-            }
-        }
-        attr(&mut b, RTA_OIF, &link.to_le_bytes());
-        out.push(b);
-    }
-    out
+    netc::routes2(ns).iter().map(crate::rtroute::route_body).collect()
 }
+
+// w23-r begin: neighbours, `ip route get`
+/// The `RTM_NEWNEIGH` bodies of namespace `ns` (the ARP cache of the cards; other namespaces
+/// have none), filtered by family and interface as Linux's strict dumps are.
+pub fn neigh_bodies(ns: u32, body: &[u8]) -> Vec<Vec<u8>> {
+    let (family, index) = crate::rtroute::neigh_filter(body);
+    if ns != 0 || (family != 0 && family != AF_INET) {
+        return Vec::new();
+    }
+    netc::neighbours().into_iter().filter(|n| index == 0 || n.2 == index).map(|(ip, mac, i)| crate::rtroute::neigh_body(ip, mac, i)).collect()
+}
+
+/// `ip route get`: the answer's body, or an errno.
+fn get_route(cx: &Cx, ns: u32, body: &[u8]) -> Result<Vec<u8>, i32> {
+    let g = crate::rtroute::parse_get(body)?;
+    let to = netc::route_get(ns, g.dst, g.oif, g.src).map_err(|e| e as i32)?;
+    if g.fib_match {
+        return match to.rec {
+            Some(r) if to.kind != crate::rtroute::RTN_LOCAL => Ok(crate::rtroute::route_body(&r)),
+            _ => Err(-101), // ENETUNREACH (the local table is not listed)
+        };
+    }
+    Ok(crate::rtroute::get_body(g.dst, to.kind, to.oif, to.src, to.gw, cx.c.euid))
+}
+
+/// `/proc/net/dev` (4), `route` (5), `arp` (6) of namespace `ns`: every interface, the cards
+/// `usb0` and `wlan0` included, with the drivers' counters.
+pub fn proc_net(file: u64, ns: u32) -> String {
+    let ifs = netc::iflist(ns);
+    let name = |index: u32| ifs.iter().find(|i| i.index == index).map(|i| i.name.clone()).unwrap_or_default();
+    match file {
+        4 => {
+            let rows: Vec<crate::rtroute::DevRow> = ifs.iter().map(|i| crate::rtroute::DevRow { name: i.name.clone(), rx_bytes: i.rx.0, rx_packets: i.rx.1, tx_bytes: i.tx.0, tx_packets: i.tx.1 }).collect();
+            crate::rtroute::proc_net_dev(&rows)
+        }
+        5 => {
+            let rows: Vec<(String, netc::rtrec::Rec)> = netc::routes2(ns).into_iter().map(|r| (name(r.oif), r)).collect();
+            crate::rtroute::proc_net_route(&rows)
+        }
+        6 => {
+            let rows: Vec<([u8; 4], [u8; 6], String)> = if ns == 0 { netc::neighbours().into_iter().map(|(ip, mac, i)| (ip, mac, name(i))).collect() } else { Vec::new() };
+            crate::rtroute::proc_net_arp(&rows)
+        }
+        _ => String::new(),
+    }
+}
+// w23-r end
 
 /// The network namespace process `pid` is in (`None`: no such process the caller sees).
 fn ns_of_pid(cx: &Cx, pid: u32) -> Option<u32> {
@@ -286,7 +305,20 @@ pub fn answer(cx: &Cx, ns: u32, port: u32, msg: &[u8], reply: &mut Vec<u8>) {
     match ty {
         RTM_GETLINK if dump => return done(reply, netc::iflist(ns).iter().map(link_body).collect(), RTM_NEWLINK),
         RTM_GETADDR if dump => return done(reply, addr_bodies(ns, body.first().copied().unwrap_or(0)), RTM_NEWADDR),
-        RTM_GETROUTE if dump => return done(reply, route_bodies(ns), RTM_NEWROUTE),
+        RTM_GETROUTE if dump => {
+            // (w23-r: IPv6 has no routes of its own here: an empty dump, not the IPv4 ones)
+            let fam = body.first().copied().unwrap_or(0);
+            return done(reply, if fam == AF_INET6 { Vec::new() } else { route_bodies(ns) }, RTM_NEWROUTE);
+        }
+        RTM_GETNEIGH if dump => return done(reply, neigh_bodies(ns, body), RTM_NEWNEIGH), // w23-r
+        RTM_GETROUTE => {
+            // w23-r: `ip route get`
+            match get_route(cx, ns, body) {
+                Ok(b) => message(reply, RTM_NEWROUTE, 0, seq, port, &b),
+                Err(e) => error(reply, seq, port, msg, e),
+            }
+            return;
+        }
         RTM_GETLINK => {
             let index = body.get(4..8).map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap()));
             let a = attrs(body.get(16..).unwrap_or(&[]));
@@ -443,18 +475,12 @@ fn change(cx: &Cx, ns: u32, ty: u16, flags: u16, body: &[u8]) -> i32 {
             errno(netc::address(ns, index, ip, prefix, ty == RTM_NEWADDR))
         }
         RTM_NEWROUTE | RTM_DELROUTE => {
-            if body.len() < 12 {
-                return EINVAL;
+            // w23-r: every field (metric, source, protocol, scope, type, onlink, the flags of
+            // replace/append/exclusive), to net-server's routing table (or VNET's)
+            match crate::rtroute::parse_route(body, flags) {
+                Ok(r) => errno(netc::route_rec(ns, &r, ty == RTM_NEWROUTE)),
+                Err(e) => e,
             }
-            if body[0] != AF_INET {
-                return EOPNOTSUPP;
-            }
-            let prefix = body[1];
-            let a = attrs(&body[12..]);
-            let dst = find(&a, RTA_DST).and_then(ip4).unwrap_or([0; 4]);
-            let gw = find(&a, RTA_GATEWAY).and_then(ip4).unwrap_or([0; 4]);
-            let oif = find(&a, RTA_OIF).and_then(u32_of).unwrap_or(0);
-            errno(netc::route(ns, dst, prefix, gw, oif, ty == RTM_NEWROUTE))
         }
         _ => EOPNOTSUPP,
     }

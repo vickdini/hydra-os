@@ -486,3 +486,59 @@ kdialog and hydra-shot (all present).
 - `tests/linux/cgdeleg.c` (shared suite test): its "unknown method" probe calls `Dump`
   (`ListUnitsFiltered` is now answered); `esp/bin/cgdeleg.elf` rebuilt (`gcc -O1 -w -pthread`
   in the Ubuntu root): copy it at merge.
+
+## w23-r (23-R, IPv4 routing, neighbours, bound devices, per-card counters: docs/net-routing.md)
+
+- net-server: new routing table `rtable.rs` (derived DHCP/kernel routes per card with
+  NetworkManager metrics eth0 100 / usb0 101 / wlan0 600, user routes, longest prefix +
+  metric, `linkdown` second tier) and route record `rtrec.rs`; `iface.rs` (`TABLE`,
+  `resolve_next`, `send_ipv4_via`, `default_card` from the table), `stack.rs` (sends and
+  sources through the table, socket hints, `is_local` checks every card), `main.rs`
+  (`card_route`, `route_request`). Root cause of "No such device" for
+  `ip route add ... dev wlan0`: `NET.route()` (virtual network) refused card indexes.
+- Shared: `src/ipc/protocol.rs` (`MSG_NETS_ROUTES2` 0x9068, `NETS_ROUTE2_RECORD`,
+  `MSG_NETS_ROUTE_GET` 0x9069, `MSG_NETS_SOCK_ROUTE` 0x906A; `MSG_LX_PROC_NET` codes 4
+  dev, 5 route, 6 arp). `MSG_NETS_TCP_CONNECT`: `args[1]` bits 16..48 the bound address,
+  `args[2]` bits 32..64 the device index (both 0 before: unchanged behaviour).
+- Shared: `src/lx/mod.rs` `proc_net_text_in`: `/proc/net/{dev,route,arp}` go to lx-net.
+- Shared: `src/net/client.rs` `IfEntry` + `iflist()` (`MSG_NETS_IFLIST` in the kernel's
+  window); `src/compat/linux/rtnetlink.rs`: the kernel's `/proc/net/dev` fallback and the
+  interface ioctls cover every interface (were lo + eth0 only: `if_nametoindex("wlan0")`
+  failed), SIOCGIFCONF lists addressed ones only, addressless SIOCGIFADDR → EADDRNOTAVAIL,
+  SIOCGIFTXQLEN (0x8942) answers 1000 (`ip addr` printed "ioctl(SIOCGIFTXQLEN) failed").
+  `tests/host-t27/src/fake.rs`: fake `IfEntry`/`iflist`.
+- lx-net: `rtroute.rs` (pure encodings), `rtnl.rs` (RTM_NEW/DEL/GETROUTE, `ip route get`,
+  RTM_GETNEIGH dump, `/proc/net`), `netc.rs` (includes `rtrec.rs` by `#[path]`: linux-server
+  builds it too), `netjournal.rs` (extended route records), `inet.rs`/`sockopt.rs`
+  (SO_BINDTODEVICE / IP_UNICAST_IF reach net-server; unprivileged first bind as Linux ≥ 5.7;
+  ENODEV for unknown names).
+- Tests: `tests/host-w23-r` (23), VM `tests/linux/netroute_test.c` → `esp/bin/netroute.elf`
+  with `scratch/w23r_net.sh` (e1000 + usb-net on 10.0.3.0/24, QMP `set_link`).
+- Review 1 (23-R): `rtrec.rs` byte 27 bit 2 `R_RESOLVED`: net-server writes the route as
+  kept/deleted back over an extended `MSG_NETS_ROUTE` record; lx-net's journal keeps it
+  (via-only routes replay; deletes cancel the exact addition; a replace replaces the
+  earlier addition of its key). rtable: `shadow` keys (a replaced derived route stays out
+  while the replacement is there, back when it is deleted),
+  user routes first among equal keys, `pending` replayed routes of absent cards (60 s
+  grace, `card_came`/`drop_pending`), src must be the route's card's, cached sorted view,
+  `lookup_from` leaves a linkdown card. net-server: `lease_changed` only when the lease's
+  address/mask/gateway changed; `MSG_NETS_ROUTE_GET` no longer enters (creates) a
+  namespace's stack. lx-net: RTA_* shorter than 4 bytes → EINVAL, rtm_type other than
+  unspec/unicast/blackhole/unreachable/prohibit → EOPNOTSUPP (> RTN_MAX EINVAL); an
+  unresolvable SO_BINDTODEVICE name → ENODEV. VM test phases `keep`/`kept` around
+  `service restart net-server`.
+- Review 2 (23-R): net-server writes a second record after the kept one (the user route a
+  REPLACE replaced, `R_RESOLVED`, else zeros; the data area is 64 bytes now); lx-net's
+  `Journal::push_replacing` drops exactly that route's addition and keeps the replace as a
+  plain `NLM_F_CREATE` (prepend) addition (the review-1 "same key" guess is gone).
+  rtable: REPLACE of a user route replaces the first of its key without a shadow; shadow
+  only for a derived (or no) route and only on success; the same route twice is EEXIST;
+  `pending` keeps the request's flags and `card_came(cards, c)` runs the add (a replace
+  keeps its shadow); `drop_pending` counts, net-server logs drops; the 60 s grace also
+  starts at the first pending route (`PENDING_SEEN`). rtroute: `attrs_strict` (EINVAL for
+  a truncated/short attribute, as `nla_parse`) for requests, IPv4 attributes exactly 4
+  bytes, `bound_dev` (a failed interface list is its error, asked again; a missing name
+  ENODEV, remembered). netc: `iflist_checked`. `ip route get`: the cards' addresses read
+  before NET's lock (net-server is single-threaded; no path takes NET under an interface
+  lock). Known limits documented in docs/net-routing.md (deleted DHCP route after a restart
+  before DHCP; same lease after a link flap).
