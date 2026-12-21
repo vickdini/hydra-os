@@ -12,7 +12,8 @@
 
 use alloc::vec::Vec;
 
-/// Ticks between looks at `wifi.conf` while not connected.
+/// Ticks between looks at `wifi.conf` (10 s): while not connected, and while the target came
+/// from the file (a changed file replaces it, w23-n).
 pub const CONF_TICKS: u64 = 1000;
 /// Ticks between attempts to join the wanted network again.
 pub const REJOIN_TICKS: u64 = 3000;

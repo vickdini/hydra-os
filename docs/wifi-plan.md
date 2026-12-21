@@ -899,3 +899,38 @@ hydra-nm) is never replaced by the file. Tests: `tests/host-w23-n`.
 The same shape fits Bluetooth: a `bluez` stand-in owning `org.bluez` (Adapter1, Device1,
 AgentManager1) over a future Bluetooth driver's control device, so bluedevil works without
 BlueZ's daemon. Nothing in W5 depends on it.
+
+### 13.7 Results in the VM (wave 23)
+
+- The pool had neither `plasma-nm` nor `network-manager`/`libnm0` (only
+  `libkf6networkmanagerqt6`): that is why the taskbar showed no network icon. With the install
+  script (76 s in the VM) and hydra-nm, the tray shows the wired icon; the popup lists "Wired
+  connection 1 — Connected"; `nmcli general|dev|con` answer.
+- With hydra-nm's fake driver (`--fake-wifi`), the popup lists the networks with their
+  strength and lock; Connect opens plasma-nm's inline password field; a wrong password brings
+  plasma-nm's own "Incorrect password ... try again" dialog (the agent is asked with
+  `REQUEST_NEW`); the right one connects, and the keyfile (root, 600) keeps the passphrase as
+  plasma-nm asked. No passphrase in hydra-nm's log.
+- `/dev/hydra-wifi` without an adapter: `ENODEV`; a malformed request: `EINVAL`; a user
+  without `CAP_NET_ADMIN`: `EPERM` at open.
+
+### 13.8 NUC test plan (the lead, over SSH; one step at the screen)
+
+1. Over SSH: `sudo bash -s < tools/network-applet/install-plasma-nm.sh` (needs the network;
+   last line `HYDRA-PLASMA-NM OK`). Then `pgrep -x hydra-nm` and `nmcli dev`: `eth0`
+   (Ethernet) and, with the USB adapter in, `wlan0` (wifi).
+2. Over SSH: `nmcli dev wifi list` (the networks the driver heard; `nmcli dev wifi rescan`
+   returns at once); `sudo cat /run/hydra-nm/log` (no passphrase in it).
+3. **At the screen** (the user): log in again; the tray shows the network icon; open it, pick
+   the home network, type its password (once wrong on purpose: plasma-nm asks again), then the
+   right one. Over SSH meanwhile: `nmcli -t -f NAME,DEVICE con show --active`, `ip -4 addr show
+   wlan0`, `ping -c 3 -I wlan0 1.1.1.1`.
+4. Over SSH: `nmcli con down <name>` (wlan0 disconnected), `nmcli con up <name>` (joins again
+   with the saved passphrase, no question).
+5. wifi.conf fix: write `/etc/hydra/wifi.conf` with network A, wait for the join, change it to
+   network B: the driver log says `[wifi] /etc/hydra/wifi.conf changed: joining B instead`
+   within about 10 s (the file is looked at every `CONF_TICKS`) and joins B; unplug and
+   replug the adapter: it reads the file fresh (B), not A. Remove the file: `no longer names a
+   network: leaving the one it named`, and the driver leaves B.
+6. Optional: unplug the adapter while connected from KDE: the Wi-Fi entry goes from the
+   popup, the wired one stays; plug it back: autoconnect joins the saved network.

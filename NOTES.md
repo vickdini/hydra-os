@@ -486,3 +486,25 @@ kdialog and hydra-shot (all present).
 - `tests/linux/cgdeleg.c` (shared suite test): its "unknown method" probe calls `Dump`
   (`ListUnitsFiltered` is now answered); `esp/bin/cgdeleg.elf` rebuilt (`gcc -O1 -w -pthread`
   in the Ubuntu root): copy it at merge.
+
+## w23-n (23-N, Wi-Fi step W5: the network applet; docs/wifi-plan.md 13)
+
+Own area: `userland/hydra-nm/` (the NetworkManager stand-in), `userland/drivers/wifi-rtw88`,
+`src/compat/linux/wifictl.rs` (new), `tests/hydra-nm/`, `tests/host-w23-n/`,
+`tools/network-applet/`, `docs/wifi-plan.md`. Shared files changed (marked `w23-n`):
+
+- `src/ipc/protocol.rs`: `MSG_WIFI_INFO` (0xB206) and `MSG_WIFI_LIST` (0xB207) after the w21-w block.
+- `src/compat/linux/mod.rs`: `pub mod wifictl;` (uefi only); `chardev.rs`: minor 251 of major 1
+  opens `wifictl` (`/dev/hydra-wifi`, root with CAP_NET_ADMIN).
+- `src/compat/linux/devices.rs`: installs `/usr/libexec/hydra-nm` (from `/bin/hydra-nm.elf`),
+  `/usr/share/dbus-1/system.d/hydra-nm.conf`, `/etc/polkit-1/rules.d/60-hydra-nm.rules`, and
+  `/usr/share/polkit-1/actions/org.freedesktop.NetworkManager.policy` only when
+  `/usr/sbin/NetworkManager` is absent.
+- `userland/hydra-logind/hydra-session`: starts hydra-nm (nice, background, log
+  `/run/hydra-nm/log`) only when `/usr/lib/x86_64-linux-gnu/libnm.so.0` exists, i.e. after
+  `tools/network-applet/install-plasma-nm.sh`; nothing changes on an image without it.
+- `Makefile`: `NMSTANDIN := esp/bin/hydra-nm.elf` in `userland` and `build`.
+- `.gitattributes`: LF for `userland/hydra-nm/**`, `tests/hydra-nm/**`, `tools/network-applet/**`.
+- `tests/host-t28/src/lib.rs`: a `wifictl` stub; `tests/host-w22-f/src/tests.rs`: the
+  "followed: not read again" assertion now expects the w23-n rule (a conf-sourced target's
+  file is read again every `CONF_TICKS`).
