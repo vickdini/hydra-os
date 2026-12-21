@@ -192,9 +192,8 @@ still need an administrator's password (`auth_admin`).
 
 - One LUN per stick; card readers with several slots show the first.
 - No UAS (USB Attached SCSI): sticks speaking only UAS are not seen (rare; most do BOT too).
-- Power-off of the drive after unmount (udisks `PowerOff`) is not done: Hydra has no
-  `/sys/.../remove` for USB devices yet, so udisks does not offer it and Dolphin only
-  unmounts. Pulling the stick after "Safely remove" is safe (data flushed).
+- (Until wave 23) power-off of the drive after unmount (udisks `PowerOff`) was not done.
+  Since 23-U (section 8) the USB device's sysfs `remove` powers the stick off.
 
 ## 6. Wave 17 (group 17-B): input, speed, events
 
@@ -443,3 +442,56 @@ with other VMs. "After" uses fusefat hydra4; with hydra3 the FAT32 write stays a
 Host tests: `tests/host-w23-u` (the runs against a model disk: mkfs.fat's pattern in 8 disk
 writes with no read, the FAT driver's pattern, random writes and reads, limits, read-ahead),
 `tests/host-t28` (`removable_disks_refuse_discard`).
+
+### 8.1 One Places entry for a BitLocker stick, and its eject powers the stick off
+
+The NUC's two entries (2026-12-19: `sdb1` and `dm-0`; ejecting `dm-0` only unmounted it)
+came from a build before 21-U. Since 21-U the cleartext device of a BitLocker, LUKS or
+TrueCrypt mapping carries `UDISKS_IGNORE=1` (`devices::cleartext_hidden`), so Solid lists
+only the stick's partition, and its eject unmounts and locks. The 23-U plug test in KDE
+(`tools/automount/kde-plug-test.sh`) checks this: one "Removable Devices" entry once unlocked,
+no `/dev/mapper` entry and nothing mounted after the eject.
+
+What was missing was the **power-off**. udisks2 offers `PowerOff` (`CanPowerOff`) for a drive
+below a USB interface. It flushes, sends SYNCHRONIZE CACHE and START STOP UNIT through SG_IO,
+and then writes `1` into the USB device's sysfs `remove`. Hydra had no such file. Now:
+
+- `src/compat/linux/hwinfo.rs`: each USB disk's device directory has `remove` (mode 0200);
+  `usb_disk_at(dir)` gives the driver's disk number for such a directory.
+- `src/compat/linux/devices.rs` `remove_file`: opening it for writing needs
+  `CAP_DAC_OVERRIDE` outside a user namespace (root's file, as on Linux). Writing `1` calls
+  `fs::blockdev::eject` and has the hot-plug task rescan.
+- `src/fs/blockdev.rs` `eject`: the gathered writes go out first, then `MSG_BLOCK_EJECT`
+  (`src/ipc/protocol.rs`, 0x2009) goes to the USB driver. A disk of another driver or one
+  that holds the pool gets `EINVAL`.
+- usb-driver:
+  1. It sends SYNCHRONIZE CACHE and START STOP UNIT (stop).
+  2. Between requests, a device on a root port has its port disabled (USB 2: PED; USB 3:
+     link state SS.Disabled).
+  3. The device is forgotten (the disk generation changes, so the kernel drops the disk as if
+     it were unplugged).
+  4. Such a port is left alone while the stick is still in it. Once the stick is pulled, the
+     port is normal again, and plugging the stick back in sets it up again.
+  5. A device behind a hub is only forgotten.
+- `src/compat/linux/vfs.rs` and vfs-server `rules::uevent_write`: a write-only open of a
+  `remove` file goes to the kernel, as `uevent` does.
+
+Dolphin's eject does not call `PowerOff` for a stick that says its medium is removable
+(most sticks do, and so does QEMU's `removable=on`). After unmounting and locking, Solid calls
+udisks2's `Eject`. That runs `eject /dev/sdX`, which tries `CDROMEJECT` first and then
+START STOP UNIT with LoEj through `SG_IO`. Neither did anything on Hydra (the 23-U VM test
+before this change: unmounted and locked, but the stick stayed). Now both power a USB disk
+off the same way:
+
+- `src/compat/linux/blockdev.rs`: `CDROMEJECT` (0x5309) on a whole disk, and `SG_IO` START
+  STOP UNIT with LoEj=1 and Start=0, call `diag::eject`, which calls `blockdev::eject`.
+- `SG_IO` SYNCHRONIZE CACHE flushes the disk. PREVENT ALLOW MEDIUM REMOVAL and other START
+  STOP UNIT forms answer good status.
+- Other disks only answer.
+- `blockdev::eject` remembers the disks it powered off, so udisks2's PowerOff
+  (START STOP UNIT, then `remove`) powers a stick off once.
+
+So Dolphin's eject, `udisksctl power-off -b /dev/sdX` or `eject /dev/sdX` makes the stick leave
+`lsblk`. Linux keeps an ejected stick's empty `sdX`. On Hydra the stick is gone until it is
+unplugged and plugged in again. Host tests: `tests/host-t28`
+`eject_through_sg_io_powers_usb_disks_off`, `cdromeject_powers_usb_disks_off`.

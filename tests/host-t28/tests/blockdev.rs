@@ -416,3 +416,56 @@ fn removable_disks_refuse_discard() {
     let g = open(e, 0, 2);
     assert_eq!(g.ioctl(0x1277, p(&mut range)), 0);
 }
+
+// w23-u: `eject` (udisks2's Eject) sends START STOP UNIT with LoEj through SG_IO: a USB disk
+// is powered off (`blockdev::eject`); a stop without LoEj, PREVENT ALLOW and other disks'
+// START STOP UNIT only answer
+#[test]
+fn eject_through_sg_io_powers_usb_disks_off() {
+    use hydra_hosttests_t28::ipc::protocol::ENDPOINT_USB_DISK;
+    let sg = |f: &Arc<dyn CharDevice>, cdb: [u8; 6]| {
+        let mut cdb = cdb;
+        let mut h = [0u8; 88];
+        h[0..4].copy_from_slice(&(b'S' as i32).to_le_bytes());
+        h[4..8].copy_from_slice(&(-1i32).to_le_bytes());
+        h[8] = 6;
+        h[24..32].copy_from_slice(&p(&mut cdb).to_le_bytes());
+        f.ioctl(0x2285, p(&mut h))
+    };
+    let usb = disk();
+    fake::with_disk(usb, |fd| {
+        fd.disk.removable = true;
+        fd.disk.endpoint = ENDPOINT_USB_DISK;
+        fd.disk.unit = 1;
+    });
+    let ata = disk();
+    let f = open(usb, 0, 2);
+    let g = open(ata, 0, 2);
+    fake::DISK_OPS.with_borrow_mut(|v| v.clear());
+    assert_eq!(sg(&f, [0x1E, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(sg(&f, [0x1B, 0, 0, 0, 0x00, 0]), 0);
+    assert_eq!(sg(&f, [0x1B, 0, 0, 0, 0x01, 0]), 0);
+    assert_eq!(sg(&g, [0x1B, 0, 0, 0, 0x02, 0]), 0);
+    assert_eq!(fake::DISK_OPS.with_borrow(|v| v.clone()), Vec::<String>::new());
+    assert_eq!(sg(&f, [0x1B, 0, 0, 0, 0x02, 0]), 0);
+    assert_eq!(fake::DISK_OPS.with_borrow(|v| v.clone()), vec![format!("eject {usb}")]);
+    fake::DISK_OPS.with_borrow_mut(|v| v.clear());
+    assert_eq!(sg(&f, [0x35, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(fake::DISK_OPS.with_borrow(|v| v.clone()), vec![format!("flush {usb}")]);
+}
+
+// w23-u: CDROMEJECT on a USB disk powers it off too (eject's first try); not on a partition
+#[test]
+fn cdromeject_powers_usb_disks_off() {
+    use hydra_hosttests_t28::ipc::protocol::ENDPOINT_USB_DISK;
+    let usb = disk();
+    fake::with_disk(usb, |fd| {
+        fd.disk.removable = true;
+        fd.disk.endpoint = ENDPOINT_USB_DISK;
+        fd.disk.unit = 1;
+    });
+    fake::DISK_OPS.with_borrow_mut(|v| v.clear());
+    assert_eq!(open(usb, 1, 2).ioctl(0x5309, 0), ENOTTY);
+    assert_eq!(open(usb, 0, 2).ioctl(0x5309, 0), 0);
+    assert_eq!(fake::DISK_OPS.with_borrow(|v| v.clone()), vec![format!("eject {usb}")]);
+}

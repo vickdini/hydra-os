@@ -1040,6 +1040,38 @@ pub fn flush(idx: usize) -> Result<(), i64> {
     with_target(idx, |ep, unit| call(ep, MSG_BLOCK_FLUSH, [0, 0, 0, unit], |_| {}, |_, _| ())) // wave16 GM: a restarted USB driver
 }
 
+// w23-u begin
+/// "Powers off" USB disk `idx` (udisks2's PowerOff through the USB device's sysfs `remove`):
+/// its gathered writes written, then the USB driver flushes the cache, stops the unit,
+/// disables the port and forgets the device (`MSG_BLOCK_EJECT`). The disk leaves the list
+/// at the next rescan, as if unplugged. `EINVAL` for a disk that is not a USB disk or holds
+/// the pool. A disk powered off already: nothing more (udisks2's PowerOff stops the unit
+/// through `SG_IO` and then writes `remove`; `eject` sends START STOP UNIT with LoEj).
+pub fn eject(idx: usize) -> Result<(), i64> {
+    let d = disk(idx).ok_or(ENODEV)?;
+    if d.gone || EJECTED.lock().contains(&d.id) {
+        return Ok(());
+    }
+    if d.endpoint != crate::ipc::protocol::ENDPOINT_USB_DISK || d.pool.is_some() {
+        return Err(EINVAL);
+    }
+    if let Some(g) = wb_hold(idx, false) {
+        wb_drain(&g)?;
+    }
+    io_count(idx, |s| s.flushes += 1);
+    with_target(idx, |ep, unit| call(ep, crate::ipc::protocol::MSG_BLOCK_EJECT, [0, 0, 0, unit], |_| {}, |_, _| ()))?;
+    let mut e = EJECTED.lock();
+    if e.len() >= 64 {
+        e.remove(0);
+    }
+    e.push(d.id);
+    Ok(())
+}
+
+/// The disks (`Disk::id`) [`eject`] powered off (the newest 64).
+static EJECTED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+// w23-u end
+
 // wave16 GM begin
 /// [`flush`] without waiting for a USB driver that went away or restarted (`EAGAIN` then):
 /// for a device file's close.

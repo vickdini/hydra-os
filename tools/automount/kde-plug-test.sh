@@ -14,7 +14,8 @@
 #   3. the BitLocker stick plugged in: the unlock dialog comes up by itself (screen p2); the
 #      password typed: unlocked, mounted, Dolphin opens on it, Places lists the stick once
 #      (screen p3; the cleartext device has HintIgnore)
-#   4. the stick's eject in Dolphin's Places panel (screen p4): unmounted and locked
+#   4. the stick's eject in Dolphin's Places panel (screen p4): unmounted, locked and (w23-u)
+#      powered off: no USB disk left
 #   5. automounting switched off (AutomountEnabled=false, the module reloaded as at a login):
 #      the plain stick plugged in again is not mounted and opens nothing (screen p5)
 #   6. the installer keeps an admin's own file (install and --remove)
@@ -57,7 +58,7 @@ STEPS=('~150' '%ctrl-alt-f1' '~4' '@hydra' '~2' '@hydra' '~4'
   "@$C install $PORT 2>&1|grep PLUGCHK'" '~25' "@$C prep 2>&1|grep PLUGCHK'" '~40'
   '?{"execute": "device_del", "arguments": {"id": "stick0"}}' '~8'
   '%ctrl-alt-f2' '~6' '%shift' '~2' '@hydra' '%ret' '~100'
-  '%ctrl-alt-f1' '~4' "@$C session 2>&1|grep PLUGCHK'" '~10' '%ctrl-alt-f2' '~6'
+  '%ctrl-alt-f1' '~4' '@hydra' '~2' '@hydra' '~4' "@$C session 2>&1|grep PLUGCHK'" '~10' '%ctrl-alt-f2' '~6'
   "!drive_add 0 if=none,id=fat1,format=raw,file=/tmp/$TAG/fat.img" "$(PLUG fat1 fatstick HYDRAFAT0001)" '~35' "$(SHOT p1)"
   '%ctrl-alt-f1' '~4' "@$C plain 2>&1|grep PLUGCHK'" '~15' '?{"execute": "device_del", "arguments": {"id": "fatstick"}}' '~5' '%ctrl-alt-f2' '~6'
   "!drive_add 0 if=none,id=stk1,format=raw,file=/tmp/$TAG/bitlk.img" "$(PLUG stk1 stick1 HYDRABITLK1)" '~25' "$(SHOT p2)"
@@ -88,6 +89,7 @@ chk "unlocked: /dev/[a-z/-]*[^ ]* backing /org/freedesktop/UDisks2/block_devices
 chk "cleartext HintIgnore: *true"
 chk "bitlk file: hello from a BitLocker To Go stick"
 chk "after eject: mounted 0, mappings ''"
+chk "after eject: USB disks 0"
 chk "switched off: automounter loaded 0"
 chk "off: plain mounted 0, file manager 0"
 chk "installer kept on install: 1"

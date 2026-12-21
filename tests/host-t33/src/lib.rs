@@ -583,6 +583,12 @@ pub mod task {
     pub static CURRENT_SYSCALL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
     /// *stub* wave15 GO: mac_workq waits for a new worker's maker with it.
     pub fn yield_now() {}
+    /// *stub* (w23-u: blockdev's writeback lock waits and its task ends)
+    pub fn sleep_until_ns(_ns: u64) {}
+    /// *stub* (w23-u)
+    pub fn exit() -> ! {
+        panic!("task exit")
+    }
     /// *stub*
     pub mod elf {
         pub const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];

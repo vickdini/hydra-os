@@ -18,7 +18,7 @@
 use alloc::vec::Vec;
 
 use hydra_rt::protocol::{
-    BLOCK_LIST_RECORD, BLOCK_READV_MAX, BLOCK_READV_TABLE, MSG_BLOCK_FLUSH, MSG_BLOCK_GET_SIZE, MSG_BLOCK_LIST, MSG_BLOCK_READ, MSG_BLOCK_READV,
+    BLOCK_LIST_RECORD, BLOCK_READV_MAX, BLOCK_READV_TABLE, MSG_BLOCK_EJECT, MSG_BLOCK_FLUSH, MSG_BLOCK_GET_SIZE, MSG_BLOCK_LIST, MSG_BLOCK_READ, MSG_BLOCK_READV,
     MSG_BLOCK_REPLY, MSG_BLOCK_WRITE,
 };
 use hydra_rt::blockunits::{self, DiskSet, PoolView, Units};
@@ -948,6 +948,18 @@ impl Xhci {
                     reply(EIO, 0)
                 }
             },
+            // w23-u: power off (udisks2's PowerOff, Dolphin's eject): the cache flushed, the
+            // unit stopped (failures do not matter, as for udisks2), then the port disabled
+            // and the device forgotten between requests (`Xhci::power_off_pending`)
+            MSG_BLOCK_EJECT if unit != 0 => {
+                let _ = self.scsi(di, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, 0, 60_000);
+                let _ = self.scsi(di, &[0x1B, 0, 0, 0, 0, 0], false, 0, 30_000);
+                let slot = self.devices[di].slot;
+                if !self.eject_pending.contains(&slot) {
+                    self.eject_pending.push(slot);
+                }
+                reply(0, 0)
+            }
             _ => reply(ENOSYS, 0),
         }
     }

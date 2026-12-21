@@ -222,6 +222,14 @@ fn uevent_writes_are_the_kernels() {
     }
 }
 
+// w23-u: a USB device's `remove` (udisks2's PowerOff) is the kernel's too
+#[test]
+fn usb_remove_writes_are_the_kernels() {
+    assert!(uevent_write(b"/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/remove", O_WRONLY | O_CREAT | O_TRUNC));
+    assert!(!uevent_write(b"/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2/remove", 0));
+    assert!(!uevent_write(b"/home/u/removed", O_WRONLY));
+}
+
 #[test]
 fn labels_and_acl_names() {
     assert_eq!(ACCESS, b"system.posix_acl_access");

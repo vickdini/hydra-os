@@ -509,3 +509,19 @@ kdialog and hydra-shot (all present).
   E:\os-140\scratch\w23pay).
 - Tests: `tools/usbdrives/usb-speed-test.sh [slow|fast]` (VM), `tools/usbdrives/speed-check.sh`
   (guest / NUC, erases the stick). docs/usb-drives.md section 8.
+- Power-off (udisks2 `PowerOff`, Dolphin's eject; docs/usb-drives.md 8.1):
+  `src/ipc/protocol.rs` `MSG_BLOCK_EJECT` 0x2009 (shared, new label); usb-driver
+  (`storage.rs` arm, `main.rs` `eject_pending`/`ejected_ports`/`power_off_pending`/
+  `port_ejected`); `src/fs/blockdev.rs` `eject`;
+  `src/compat/linux/blockdev.rs` CDROMEJECT + SG_IO START STOP UNIT (LoEj) / SYNCHRONIZE
+  CACHE / PREVENT ALLOW (`diag::eject`; Solid calls udisks2 Eject, not PowerOff);
+  `src/compat/linux/hwinfo.rs` USB device
+  `remove` file (0200) + `usb_disk_at`; `src/compat/linux/devices.rs` `remove_file`;
+  `src/compat/linux/vfs.rs` open hook next to the `uevent` one (shared);
+  `userland/drivers/vfs-server/src/calls/rules.rs` `uevent_write` also takes `remove`
+  (shared; test in `tests/host-w10-v1` change.rs).
+- Host fakes (shared): `tests/host-t28` fake `blockdev::eject` + 2 eject tests; `tests/host-t33` task shim
+  `sleep_until_ns`/`exit` (blockdev's writeback code).
+- `tools/automount/kde-plug-test.sh` logs in on the console again after the SDDM login (its
+  PLUGCHK lines were lost) and checks "after eject: USB disks 0" (`plug-check.sh`).
+- NUC: `tools/usbdrives/nuc-w23u.sh HOST install|speed /dev/sdX|info`.

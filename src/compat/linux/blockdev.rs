@@ -433,6 +433,9 @@ impl CharDevice for BlockFile {
             c if crate::fs::nvmecmd::claims(c) => nvme::ioctl(self.disk, self.part, c, arg),
             // wave15 GD: SG_IO, HDIO_DRIVE_CMD/TASK, HDIO_GET_IDENTITY, SCSI_IOCTL_*
             c if diag::claims(c) => diag::ioctl(self.disk, self.part, c, arg),
+            // w23-u: CDROMEJECT on a whole disk, as Linux's SCSI disks take it (START STOP
+            // UNIT with LoEj): `eject`'s first try (udisks2's Eject)
+            0x5309 if self.part == 0 => diag::eject(self.disk),
             _ => ENOTTY,
         }
     }
@@ -790,6 +793,18 @@ mod diag {
     }
 
     /// `SG_IO` with a version 3 header.
+    /// w23-u: an eject (START STOP UNIT with LoEj, `CDROMEJECT`) of disk `disk`: a USB disk
+    /// (not the pool's) is powered off (`blockdev::eject`); other disks only answer.
+    pub fn eject(disk: usize) -> i64 {
+        if !blockdev::disk(disk).is_some_and(|d| d.endpoint == crate::ipc::protocol::ENDPOINT_USB_DISK && d.pool.is_none()) {
+            return 0;
+        }
+        let r = blockdev::queued_io(|| blockdev::eject(disk));
+        crate::kprintln!("[blockdev] disk {}: ejected: {}", disk, if r.is_ok() { "powered off" } else { "failed" });
+        super::super::devices::usb_rescan_soon();
+        r.map_or(EIO, |_| 0)
+    }
+
     fn sg_io(disk: usize, arg: u64) -> i64 {
         let Ok(raw) = copy_in(arg, ata::SG_HDR_LEN) else { return -14 };
         let h = match ata::parse_sg_hdr(&raw) {
@@ -834,6 +849,24 @@ mod diag {
                     }
                 }
             }
+            // w23-u: what `eject` (udisks2's Eject: Solid's eject of a removable stick) and
+            // udisks2's PowerOff send: PREVENT ALLOW MEDIUM REMOVAL accepted; SYNCHRONIZE
+            // CACHE empties the disk's cache; START STOP UNIT with LoEj and Start clear on a
+            // USB disk powers it off (`blockdev::eject`: the stick leaves as if unplugged),
+            // any other START STOP UNIT is accepted as it is
+            0x1E => {}
+            0x35 => {
+                if blockdev::queued_io(|| blockdev::flush(disk)).is_err() {
+                    return EIO;
+                }
+            }
+            0x1B if cdb.len() >= 6 && cdb[4] & 0x03 == 0x02 => {
+                let r = eject(disk);
+                if r != 0 {
+                    return r;
+                }
+            }
+            0x1B => {}
             _ => match ata::scsi_emulated(&cdb, &facts(disk)) {
                 Ok(mut v) => {
                     v.truncate(ata::alloc_len(&cdb).min(room));

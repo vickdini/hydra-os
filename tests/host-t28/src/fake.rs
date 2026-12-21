@@ -733,6 +733,12 @@ pub mod blockdev {
     }
     /// w23-u: *stub* (the kernel log line of a written device's close)
     pub fn write_report(_idx: usize, _name: &str) {}
+    /// w23-u: *stub* (power-off through the USB device's sysfs `remove`)
+    pub fn eject(idx: usize) -> Result<(), i64> {
+        fail(idx)?;
+        op(format!("eject {idx}"));
+        Ok(())
+    }
     pub fn zero_range(idx: usize, offset: u64, len: u64) -> Result<(), i64> {
         fail(idx)?;
         op(format!("zero {idx} {offset} {len}"));

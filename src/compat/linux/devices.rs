@@ -3109,6 +3109,82 @@ pub fn uevent_file(abs: &str) -> Result<alloc::sync::Arc<dyn super::chardev::Cha
     Ok(alloc::sync::Arc::new(UeventFile { devpath: String::from(devpath) }))
 }
 
+// w23-u begin: a USB device's `remove` (udisks2's PowerOff)
+/// The `remove` file of a USB device directory opened for writing (`abs` its path; root's
+/// file, as on Linux: `CAP_DAC_OVERRIDE` outside a user namespace, else `EACCES`).
+pub fn remove_file(abs: &str) -> Result<alloc::sync::Arc<dyn super::chardev::CharDevice>, i64> {
+    let may = crate::task::with_current_task_mut(|t| t.caps.effective & (1 << 1) != 0 && !t.caps.in_userns).unwrap_or(false);
+    if !may {
+        return Err(-13);
+    }
+    let dir = abs.strip_suffix("/remove").unwrap_or("");
+    Ok(alloc::sync::Arc::new(RemoveFile { dir: String::from(dir) }))
+}
+
+/// A USB device's `remove` file: `1` written powers the USB disk there off
+/// (`fs::blockdev::eject`: cache flushed, unit stopped, port disabled) and has the hot-plug
+/// task take it out of the lists, as an unplugged stick.
+struct RemoveFile {
+    dir: String,
+}
+
+impl super::chardev::CharDevice for RemoveFile {
+    fn read(&self, _buf: &mut [u8]) -> i64 {
+        -9 // (EBADF: write-only)
+    }
+
+    fn write(&self, data: &[u8]) -> i64 {
+        if core::str::from_utf8(data).map(|s| s.trim()) != Ok("1") {
+            return -22;
+        }
+        let Some(n) = super::hwinfo::usb_disk_at(&self.dir) else { return -19 };
+        let idx = crate::fs::blockdev::disks()
+            .iter()
+            .position(|d| d.endpoint == crate::ipc::protocol::ENDPOINT_USB_DISK && !d.gone && d.unit >= 1 && (d.unit - 1) as u32 == n);
+        let Some(idx) = idx else { return -19 };
+        let r = crate::fs::blockdev::queued_io(|| crate::fs::blockdev::eject(idx));
+        crate::kprintln!("[devices] {}: power-off asked: {}", self.dir, if r.is_ok() { "done" } else { "failed" });
+        // (a disk powered off already by START STOP UNIT: `eject` answers Ok)
+        usb_rescan_soon();
+        match r {
+            Ok(()) => data.len() as i64,
+            Err(e) => e,
+        }
+    }
+
+    fn poll_events(&self) -> u32 {
+        0x4
+    }
+
+    fn add_wait_queues(&self, _waits: &mut crate::task::wait::WaitSet) {}
+
+    fn rdev(&self) -> u64 {
+        0
+    }
+
+    fn path(&self) -> String {
+        alloc::format!("{}/remove", self.dir)
+    }
+
+    fn set_nonblock(&self, _on: bool) {}
+
+    fn nonblock(&self) -> bool {
+        false
+    }
+
+    fn stat(&self) -> super::types::LinuxStat {
+        let mut st = super::types::LinuxStat::default();
+        st.st_dev = 0x17; // (sysfs, 0:23)
+        st.st_ino = 0x5359_5400 ^ (self.dir.len() as u64) << 32;
+        st.st_mode = 0o100200;
+        st.st_nlink = 1;
+        st.st_size = 4096;
+        st.st_blksize = 4096;
+        st
+    }
+}
+// w23-u end
+
 impl super::chardev::CharDevice for UeventFile {
     fn read(&self, _buf: &mut [u8]) -> i64 {
         -9 // (EBADF: write-only)

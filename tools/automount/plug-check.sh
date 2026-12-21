@@ -43,7 +43,9 @@ bitlk)
   o "internal mounted: $(grep -c "^$(blkid -L INTERNALFS) " /proc/self/mounts)";;
 ejected)
   # after the stick's eject in Dolphin's Places panel: unmounted and locked (no mapping)
-  o "after eject: mounted $(mnt /run/media/hydra/BITLKSTICK), mappings '$(ls /dev/mapper | grep -v control | tr '\n' ' ')'";;
+  o "after eject: mounted $(mnt /run/media/hydra/BITLKSTICK), mappings '$(ls /dev/mapper | grep -v control | tr '\n' ' ')'"
+  # w23-u: and powered off (udisks2's PowerOff through the USB device's sysfs `remove`)
+  o "after eject: USB disks $(lsblk -dn -o TRAN | grep -c usb)";;
 disable)
   # review 1: automounting switched off as System Settings does it (AutomountEnabled), the
   # module reloaded (what the next login does: it unloads itself)

@@ -691,6 +691,9 @@ pub fn usb_entries(controllers: &[String], disks: &[(usize, UsbDisk)]) -> (Vec<E
                 }
                 out.push(file(format!("{}/removable", ddir), &b"removable\n"[..], 0o444));
                 out.push(file(format!("{}/descriptors", ddir), desc, 0o444));
+                // w23-u: `1` written here powers the disk off (udisks2's PowerOff: Dolphin's
+                // eject; the kernel's `devices::remove_file`)
+                out.push(file(format!("{}/remove", ddir), &b""[..], 0o200));
                 out.push(file(
                     format!("{}/uevent", ddir),
                     format!("MAJOR=189\nMINOR={}\nDEVNAME=bus/usb/{:03}/{:03}\nDEVTYPE=usb_device\nDRIVER=usb\nPRODUCT={:x}/{:x}/100\nTYPE=0/0/0\nBUSNUM={:03}\nDEVNUM={:03}\n", minor, bus, dev, d.vid, d.pid, bus, dev).into_bytes(),
@@ -791,6 +794,15 @@ pub fn usb_disk_place(disk: u32) -> Option<(String, String, UsbDisk)> {
     let slot = xhci_slots().into_iter().next()?;
     Some((usb_iface_dir(&slot, &d), slot, d))
 }
+
+// w23-u begin
+/// The driver's number of the USB disk whose USB device directory is `dir`
+/// (`/sys/devices/pci0000:00/<slot>/usb2/2-3`, as [`usb_entries`] writes it).
+pub fn usb_disk_at(dir: &str) -> Option<u32> {
+    let slot = xhci_slots().into_iter().next()?;
+    USB_DISKS.lock().iter().find(|d| usb_iface_dir(&slot, d).rsplit_once('/').map(|(p, _)| p) == Some(dir)).map(|d| d.disk)
+}
+// w23-u end
 
 /// The USB interface directory of disk `d` on the controller in PCI slot `slot` (index 0),
 /// as [`usb_entries`] writes it.

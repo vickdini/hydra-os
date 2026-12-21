@@ -1,0 +1,37 @@
+#!/bin/bash
+# nuc-w23u.sh HOST install|speed DEV|info (wave 23, group 23-U): run from the tree in WSL as root,
+# over SSH (tools/remote/nuc-run.sh as hydra-lab with sudo; key options as nuc-run.sh's:
+# HYDRA_LAB_KEY, HYDRA_LAB_KNOWN_HOSTS).
+#   install    copies install-usb-drives.sh and fusefat hydra4 (DEB=PATH, default
+#              scratch/w23pay/fusefat_0.3+dfsg-1build2hydra4_amd64.deb) and installs it
+#              (install-usb-drives.sh --deb ...; last line HYDRA-USB-DRIVES OK)
+#   speed DEV  runs speed-check.sh on the stick DEV (e.g. /dev/sdb): ERASES IT. A person plugs in
+#              a stick that may be wiped; check `lsblk` first (this refuses a non-USB disk)
+#   info       the USB disks, the kernel's "[blockdev] ... closed after writing" and eject/power-off lines, fusefat's
+#              version
+set -u
+TREE=$(cd "$(dirname "$0")/../.." && pwd)
+H=${1:?usage: nuc-w23u.sh HOST install|speed DEV|info}
+RUN="$TREE/tools/remote/nuc-run.sh"
+DEB=${DEB:-$TREE/scratch/w23pay/fusefat_0.3+dfsg-1build2hydra4_amd64.deb}
+SUM=d5bdcc59fc8a26cee3c220e64fd664632c7de2c4337a3c0cddc03b9538769d9e
+put() { # FILE: copied to ~/w23u on the NUC, checked
+    local b s; b=$(basename "$1"); s=$(sha256sum "$1" | cut -d' ' -f1)
+    $RUN "$H" "mkdir -p ~/w23u && cat > ~/w23u/$b && sha256sum ~/w23u/$b" < "$1" | grep -q "^$s " && echo "copied $b" || { echo "COPY FAILED $b"; exit 1; }
+}
+case ${2:-} in
+install)
+    [ "$(sha256sum "$DEB" | cut -d' ' -f1)" = $SUM ] || { echo "$DEB: not the hydra4 build ($SUM)"; exit 1; }
+    put "$TREE/tools/usbdrives/install-usb-drives.sh"; put "$DEB"
+    $RUN "$H" "cd ~/w23u && sudo bash install-usb-drives.sh --deb \$HOME/w23u/$(basename "$DEB") $SUM 2>&1 | tail -4; dpkg-query -W fusefat"
+    ;;
+speed)
+    DEV=${3:?speed needs the stick's device, e.g. /dev/sdb}
+    put "$TREE/tools/usbdrives/speed-check.sh"
+    $RUN "$H" "[ \"\$(lsblk -dn -o TRAN $DEV)\" = usb ] || { echo '$DEV is not a USB disk'; exit 1; }; sudo bash ~/w23u/speed-check.sh $DEV 200 2>&1 | grep -E '^SPEED'; sudo dmesg 2>/dev/null | grep 'closed after writing' | tail -12"
+    ;;
+info)
+    $RUN "$H" "lsblk -o NAME,TRAN,SIZE,MODEL,FSTYPE,MOUNTPOINT; dpkg-query -W fusefat; sudo dmesg 2>/dev/null | grep -E 'closed after writing|gathered writes|ejected:|power-off asked|powered off' | tail -20"
+    ;;
+*) echo "usage: nuc-w23u.sh HOST install|speed DEV|info"; exit 2 ;;
+esac
