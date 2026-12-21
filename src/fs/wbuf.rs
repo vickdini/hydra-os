@@ -35,6 +35,10 @@ pub enum Need {
     Drain,
     /// This run (full) written to the disk ([`Runs::take_run`]), then the write again.
     WriteRun(usize),
+    /// (review 1) The write's blocks are more than a run or the whole set may hold: not
+    /// gathered (the runs written first, then the write straight to the disk). Without it
+    /// such a write asked for a drain again and again.
+    TooBig,
 }
 
 /// A disk's runs: none touches another; at most `count` of them, each at most `run_max`
@@ -85,8 +89,11 @@ impl Runs {
         if src.is_empty() {
             return Ok(());
         }
-        let touched: Vec<usize> = (0..self.runs.len()).filter(|&i| !self.runs[i].valid.is_empty() && self.runs[i].joins(off, src.len(), usize::MAX)).collect();
         let (first, end) = blocks_of(off, src.len());
+        if (end - first) as usize * BLOCK > self.run_max.min(self.total) {
+            return Err(Need::TooBig);
+        }
+        let touched: Vec<usize> = (0..self.runs.len()).filter(|&i| !self.runs[i].valid.is_empty() && self.runs[i].joins(off, src.len(), usize::MAX)).collect();
         let i = match touched[..] {
             [] => {
                 if self.runs.len() >= self.count || self.bytes() + (end - first) as usize * BLOCK > self.total || (end - first) as usize * BLOCK > self.run_max {

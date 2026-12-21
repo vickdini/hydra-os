@@ -507,6 +507,11 @@ fn target(idx: usize) -> Result<(u32, u64, u64), i64> {
     if d.gone {
         return Err(ENODEV); // wave16 GM: unplugged (its unit may name another disk by now)
     }
+    // (w23-u review 1: a USB disk powered off by `eject` takes no more requests: they would
+    // only fail later, a gathered write's error lost at close)
+    if d.endpoint == crate::ipc::protocol::ENDPOINT_USB_DISK && EJECTED.lock().contains(&d.id) {
+        return Err(ENODEV);
+    }
     Ok((d.endpoint, d.unit, d.bytes))
 }
 
@@ -604,13 +609,17 @@ fn read_direct(idx: usize, offset: u64, buf: &mut [u8]) -> Result<usize, i64> {
         if skip == 0 && len - done >= BLOCK as usize {
             let n = ((len - done) / BLOCK as usize * BLOCK as usize).min(io_max(ep)); // w23-u
             with_target(idx, |ep, unit| read_blocks(ep, unit, first, &mut buf[done..done + n]))?;
-            io_count(idx, |s| (s.disk_reads, s.read_bytes) = (s.disk_reads + 1, s.read_bytes + n as u64)); // w23-u
+            if ep == crate::ipc::protocol::ENDPOINT_USB_DISK {
+                io_count(idx, |s| (s.disk_reads, s.read_bytes) = (s.disk_reads + 1, s.read_bytes + n as u64)); // w23-u
+            }
             done += n;
             continue;
         }
         let mut tmp = [0u8; BLOCK as usize];
         with_target(idx, |ep, unit| read_blocks(ep, unit, first, &mut tmp))?;
-        io_count(idx, |s| (s.disk_reads, s.read_bytes) = (s.disk_reads + 1, s.read_bytes + BLOCK)); // w23-u
+        if ep == crate::ipc::protocol::ENDPOINT_USB_DISK {
+            io_count(idx, |s| (s.disk_reads, s.read_bytes) = (s.disk_reads + 1, s.read_bytes + BLOCK)); // w23-u
+        }
         let n = (BLOCK as usize - skip).min(len - done);
         buf[done..done + n].copy_from_slice(&tmp[skip..skip + n]);
         done += n;
@@ -650,7 +659,9 @@ fn write_direct(idx: usize, offset: u64, data: &[u8]) -> Result<usize, i64> {
         if skip == 0 && len - done >= BLOCK as usize {
             let n = ((len - done) / BLOCK as usize * BLOCK as usize).min(io_max(ep)); // w23-u
             with_target(idx, |ep, unit| write_blocks(ep, unit, first, &data[done..done + n]))?;
-            io_count(idx, |s| (s.disk_writes, s.write_bytes) = (s.disk_writes + 1, s.write_bytes + n as u64)); // w23-u
+            if ep == crate::ipc::protocol::ENDPOINT_USB_DISK {
+                io_count(idx, |s| (s.disk_writes, s.write_bytes) = (s.disk_writes + 1, s.write_bytes + n as u64)); // w23-u
+            }
             done += n;
             continue;
         }
@@ -662,7 +673,9 @@ fn write_direct(idx: usize, offset: u64, data: &[u8]) -> Result<usize, i64> {
             write_blocks(ep, unit, first, &tmp)
         })?;
         // w23-u: a read and a write of a whole block for part of it
-        io_count(idx, |s| (s.disk_reads, s.read_bytes, s.disk_writes, s.write_bytes) = (s.disk_reads + 1, s.read_bytes + BLOCK, s.disk_writes + 1, s.write_bytes + BLOCK));
+        if ep == crate::ipc::protocol::ENDPOINT_USB_DISK {
+            io_count(idx, |s| (s.disk_reads, s.read_bytes, s.disk_writes, s.write_bytes) = (s.disk_reads + 1, s.read_bytes + BLOCK, s.disk_writes + 1, s.write_bytes + BLOCK));
+        }
         done += n;
     }
     Ok(done)
@@ -689,6 +702,10 @@ const WB_MAX: usize = 1 << 20;
 const WB_RUNS: usize = 16;
 /// Most bytes of a disk's runs together (4 MiB).
 const WB_TOTAL: usize = 4 << 20;
+/// (review 1) Bytes all USB disks' runs hold together before a write drains its own disk's
+/// first: 12 MiB (with 8 USB disks at most, the bound is 12 MiB plus one disk's 4 MiB and
+/// each disk's 240 KiB of read-ahead).
+const WB_ALL: usize = 12 << 20;
 /// A run is written at the latest this long after its first write (1 s).
 const WB_AGE_NS: u64 = 1_000_000_000;
 /// Read ahead of small reads one after another (240 KiB: two USB commands).
@@ -749,7 +766,7 @@ static WB_TASK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool:
 fn wb_eligible(idx: usize) -> Option<u64> {
     let d = DISKS.lock();
     let d = d.get(idx)?;
-    (d.endpoint == crate::ipc::protocol::ENDPOINT_USB_DISK && d.pool.is_none() && !d.gone).then_some(d.id)
+    (d.endpoint == crate::ipc::protocol::ENDPOINT_USB_DISK && d.pool.is_none() && !d.gone && !EJECTED.lock().contains(&d.id)).then_some(d.id)
 }
 
 /// Disk `idx`'s run held by this task: no other task reads, writes or flushes the disk
@@ -846,8 +863,11 @@ fn wb_write_runs(g: &WbGuard, mut runs: Vec<super::wbuf::Run>, err: i64) -> Resu
                 runs.insert(0, run);
                 wb_with(g, |e| {
                     e.runs.restore(runs);
+                    // (review 1: the earlier failure kept for the next write or flush)
                     if err < 0 {
                         e.err = err;
+                    } else if first_err < 0 {
+                        e.err = first_err;
                     }
                 });
                 return Err(EAGAIN);
@@ -926,6 +946,11 @@ pub fn write_buffered(idx: usize, offset: u64, data: &[u8]) -> Result<usize, i64
         wb_drain(&g)?;
         return write_direct(idx, offset, data);
     }
+    // (review 1: all disks together hold at most WB_ALL: past it, this disk's runs go out
+    // first; the others' within a second)
+    if WB.lock().iter().map(|e| e.runs.bytes()).sum::<usize>() >= WB_ALL {
+        wb_drain(&g)?;
+    }
     loop {
         match wb_with(&g, |e| {
             let was = e.runs.is_empty();
@@ -937,6 +962,11 @@ pub fn write_buffered(idx: usize, offset: u64, data: &[u8]) -> Result<usize, i64
         }) {
             Ok(()) => break,
             Err(super::wbuf::Need::Drain) => wb_drain(&g)?,
+            // (review 1: a write larger than a run: the runs first, then it as it is)
+            Err(super::wbuf::Need::TooBig) => {
+                wb_drain(&g)?;
+                return write_direct(idx, offset, data);
+            }
             Err(super::wbuf::Need::WriteRun(i)) => {
                 let run = wb_with(&g, |e| e.runs.take_run(i));
                 wb_write_runs(&g, alloc::vec![run], 0)?;
@@ -1060,11 +1090,15 @@ pub fn eject(idx: usize) -> Result<(), i64> {
     }
     io_count(idx, |s| s.flushes += 1);
     with_target(idx, |ep, unit| call(ep, crate::ipc::protocol::MSG_BLOCK_EJECT, [0, 0, 0, unit], |_| {}, |_, _| ()))?;
-    let mut e = EJECTED.lock();
-    if e.len() >= 64 {
-        e.remove(0);
+    {
+        let mut e = EJECTED.lock();
+        if e.len() >= 64 {
+            e.remove(0);
+        }
+        e.push(d.id);
     }
-    e.push(d.id);
+    // (review 1: its gathered-write entry goes, written out above)
+    WB.lock().retain(|e| e.idx != idx || e.busy);
     Ok(())
 }
 
@@ -1334,6 +1368,9 @@ pub fn usb_rescan() -> Option<(Vec<usize>, Vec<usize>)> {
             removed.push(idx);
         }
     }
+    // (w23-u review 1: the gone disks' empty gathered-write entries freed; one still holding
+    // writes is left to the `blk-writeback` task, which says what was lost)
+    WB.lock().retain(|e| !removed.contains(&e.idx) || e.busy || !e.runs.is_empty());
     // The known disks are right for this driver now: requests may go out again (the new
     // disks' tables below are read through them). A driver that went away meanwhile: look
     // again later.

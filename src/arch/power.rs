@@ -15,6 +15,7 @@ use uefi::Status;
 /// stick pulled, the pool's disk is gone and a commit may never end; the restart must still
 /// happen). Before the scheduler runs (the emergency shell), it is made here.
 fn sync_pool() {
+    flush_disks(); // w23-u review 1
     crate::kprintln!("[power] Committing the pool...");
     // wave7 GB begin
     if !crate::task::is_active() {
@@ -38,6 +39,42 @@ fn sync_pool() {
     }
     // wave7 GB end
 }
+
+// w23-u begin (review 1)
+/// The longest wait for the other disks' flush before the pool's commit.
+const FLUSH_LIMIT_MS: u64 = 15_000;
+static FLUSH_DONE: AtomicBool = AtomicBool::new(false);
+static FLUSH_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Writes what the kernel gathered for the USB sticks (`fs::blockdev`'s gathered writes) and
+/// flushes every disk but the pool's, before the power goes: in a task of its own, waited for
+/// at most [`FLUSH_LIMIT_MS`] (a stick that stopped answering must not hold the shutdown).
+/// Before the scheduler runs there is nothing gathered.
+fn flush_disks() {
+    if !crate::task::is_active() {
+        return;
+    }
+    if !FLUSH_STARTED.swap(true, Ordering::SeqCst) {
+        FLUSH_DONE.store(false, Ordering::SeqCst);
+        crate::task::spawn("disk-flush", flush_task, crate::task::TaskPriority::High);
+    }
+    let mut waited = 0;
+    while !FLUSH_DONE.load(Ordering::SeqCst) {
+        if waited >= FLUSH_LIMIT_MS {
+            crate::kprintln!("[power] the disks' flush did not finish within {} s: going on without it", FLUSH_LIMIT_MS / 1000);
+            return;
+        }
+        crate::task::sleep_ms(COMMIT_STEP_MS);
+        waited += COMMIT_STEP_MS;
+    }
+}
+
+fn flush_task() {
+    crate::fs::blockdev::queued_io(crate::fs::blockdev::flush_all);
+    FLUSH_DONE.store(true, Ordering::SeqCst);
+    crate::task::exit();
+}
+// w23-u end
 
 // wave7 GB begin
 /// The longest wait for the pool commit before the power goes (an ordinary commit takes a

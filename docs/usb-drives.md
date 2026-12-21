@@ -408,6 +408,15 @@ Three more costs showed up in the measurements:
   the next write or flush of the disk (`EIO`), as Linux reports writeback errors at fsync.
   A stick pulled without "Safely remove" may lose up to a second of writes (Linux: up to
   30 s by default).
+  Review 1 added these rules:
+  - A write whose blocks are more than one run holds is not gathered. The runs are written
+    first, then the write as it is. Before, such a write, for example 1 MiB + 512 bytes, made
+    the kernel loop forever.
+  - All USB disks together hold at most 12 MiB. Past that, a write sends its own disk's runs
+    out first. With at most 8 USB disks this bounds the memory at 16 MiB plus read-ahead.
+  - Restart and power-off flush every disk but the pool's before the pool commit. This waits
+    15 s at most, so a dead stick cannot hold the shutdown.
+  - A disk that was powered off (ejected) takes no more requests (`ENODEV`).
 - **Read-ahead**: a read smaller than 120 KiB that continues the previous read of the disk
   fetches 240 KiB; any write to the disk drops it.
 - **Request size**: requests to the USB driver are at most 240 KiB (two of its 120 KiB SCSI
@@ -501,6 +510,16 @@ which Solid ignores. (The 23-U KDE test watched the system bus: Dolphin's eject 
   Places showed under "Devices".
 - `blockdev::eject` remembers the disks it powered off, so udisks2's PowerOff
   (START STOP UNIT, then `remove`) powers a stick off once.
+
+Review 1 changes:
+- `CDROMEJECT` and the `SG_IO` eject and cache flush need a file opened for writing, or
+  `CAP_SYS_RAWIO`, as on Linux. Otherwise they answer `EPERM`.
+- The driver waits at most 10 s for SYNCHRONIZE CACHE and 5 s for START STOP. Other USB disks
+  wait meanwhile.
+- A powered-off root port is normal again once the stick is pulled. A connect change also
+  counts, so a pull and replug between two looks is noticed.
+- A device behind a hub is only forgotten: its hub port stays on. It comes back on a connect
+  change at that port.
 
 So Dolphin's eject, `udisksctl power-off -b /dev/sdX` or `eject /dev/sdX` makes the stick leave
 `lsblk`. Linux keeps an ejected stick's empty `sdX`. On Hydra the stick is gone until it is

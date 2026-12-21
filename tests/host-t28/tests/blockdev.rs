@@ -442,6 +442,12 @@ fn eject_through_sg_io_powers_usb_disks_off() {
     let f = open(usb, 0, 2);
     let g = open(ata, 0, 2);
     fake::DISK_OPS.with_borrow_mut(|v| v.clear());
+    // (review 1: the eject and the cache flush not through a read-only file)
+    let ro = open(usb, 0, 0);
+    assert_eq!(sg(&ro, [0x1B, 0, 0, 0, 0x02, 0]), -1);
+    assert_eq!(sg(&ro, [0x35, 0, 0, 0, 0, 0]), -1);
+    assert_eq!(sg(&ro, [0x1E, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(fake::DISK_OPS.with_borrow(|v| v.clone()), Vec::<String>::new());
     assert_eq!(sg(&f, [0x1E, 0, 0, 0, 0, 0]), 0);
     assert_eq!(sg(&f, [0x1B, 0, 0, 0, 0x00, 0]), 0);
     assert_eq!(sg(&f, [0x1B, 0, 0, 0, 0x01, 0]), 0);
@@ -465,6 +471,8 @@ fn cdromeject_powers_usb_disks_off() {
         fd.disk.unit = 1;
     });
     fake::DISK_OPS.with_borrow_mut(|v| v.clear());
+    // (review 1: not through a read-only file)
+    assert_eq!(open(usb, 0, 0).ioctl(0x5309, 0), -1);
     assert_eq!(open(usb, 1, 2).ioctl(0x5309, 0), ENOTTY);
     assert_eq!(open(usb, 0, 2).ioctl(0x5309, 0), 0);
     assert_eq!(fake::DISK_OPS.with_borrow(|v| v.clone()), vec![format!("eject {usb}")]);

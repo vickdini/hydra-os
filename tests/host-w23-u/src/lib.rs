@@ -71,8 +71,15 @@ impl Disk {
                 Ok(()) => break,
                 Err(Need::Drain) => {
                     drains += 1;
-                    assert!(drains < 3, "a write fits an empty set");
+                    // (review 1: a drained set always takes the write: no endless drains)
+                    assert!(drains < 2, "a write fits an empty set");
                     self.drain();
+                }
+                Err(Need::TooBig) => {
+                    self.drain();
+                    self.media[off as usize..off as usize + data.len()].copy_from_slice(data);
+                    self.writes += 1;
+                    return;
                 }
                 Err(Need::WriteRun(i)) => {
                     let r = self.runs.take_run(i);
@@ -270,6 +277,42 @@ fn random_writes_and_reads_match_a_plain_disk() {
         d.drain();
         assert_eq!(d.media, want, "seed {}", seed);
     }
+}
+
+// review 1: writes bigger than a run, unaligned or at an unaligned offset, are not gathered
+// (they made the glue drain forever); random sizes up to 2.5 MiB at random offsets match a
+// plain disk
+#[test]
+fn big_unaligned_writes_go_straight() {
+    let mut d = Disk::new(8 << 20);
+    let mut want = d.media.clone();
+    for (off, len) in [(0u64, (2 << 20) + 512), (512, 1 << 20), (0, (1 << 20) + 512), (4096 - 1, (1 << 20) - 4096 + 2), (100, 3 << 20)] {
+        let data: Vec<u8> = (0..len).map(|i| (i * 13 + off as usize) as u8).collect();
+        d.write(4096 * 3 + 7, &[1u8; 100]);
+        want[4096 * 3 + 7..4096 * 3 + 107].fill(1);
+        d.write(off, &data);
+        want[off as usize..off as usize + len].copy_from_slice(&data);
+        assert!(d.runs.is_empty(), "drained before the big write");
+        assert_eq!(d.media, want, "{} bytes at {}", len, off);
+    }
+    let mut r = Rng(0x1234_5678_9ABC_DEF1);
+    for _ in 0..300 {
+        let len = 1 + r.below(5 << 19) as usize;
+        let off = r.below((8 << 20) - len as u64);
+        let data: Vec<u8> = (0..len).map(|_| r.next() as u8).collect();
+        d.write(off, &data);
+        want[off as usize..off as usize + len].copy_from_slice(&data);
+        if r.below(10) == 0 {
+            let at = r.below(8 << 19);
+            assert_eq!(d.read(at, 70_000), want[at as usize..at as usize + 70_000]);
+        }
+    }
+    d.drain();
+    assert_eq!(d.media, want);
+    let mut small = Runs::new(8192, 4, 1 << 20);
+    assert_eq!(small.put(100, &[1u8; 8192]), Err(Need::TooBig), "three blocks for a two-block run");
+    let mut tight = Runs::new(MAX, 4, 8192);
+    assert_eq!(tight.put(0, &[1u8; 12288]), Err(Need::TooBig), "more than the whole set");
 }
 
 #[test]

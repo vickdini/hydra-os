@@ -39,7 +39,7 @@ chroot $R bash -c "cd /tmp/$TAG/www && exec python3 -m http.server $PORT --bind 
 HTTP=$!
 USB="-device qemu-xhci,id=xhci -drive if=none,id=stk,format=raw,cache=none,aio=threads,file=/tmp/$TAG/stick.img$THR -device usb-storage,bus=xhci.0,drive=stk,id=stick,removable=on,serial=HYDRASPEED01"
 RUN="cd $TREE && HYDRA_ISO=/tmp/$TAG/kernel.iso HYDRA_QEMU_EXTRA='$USB' timeout 3000 python3 tools/hydra_run.py --accel kvm --smp 2 --shared-host --disk /root/pool/$TAG.qcow2 --log /tmp/$TAG/vm.log --wait 2400 --until '\nSPEED-CHECK (done|no|sfdisk)|CPU EXCEPTION|KERNEL PANIC'"
-C="linux chroot /ubuntu /usr/bin/bash -c '${PRE}curl -s http://10.0.2.2:$PORT/speed-check.sh -o /tmp/sc.sh;echo hydra|sudo -S bash /tmp/sc.sh \"\" $MIB'"
+C="linux chroot /ubuntu /usr/bin/bash -c '${PRE}curl -s http://10.0.2.2:$PORT/speed-check.sh -o /tmp/sc.sh;echo hydra|sudo -S bash /tmp/sc.sh - HYDRASPEED01 $MIB'"
 chroot $R /usr/local/bin/vmslot /bin/bash -c "$RUN $(printf '%q' "$C") > /tmp/$TAG/harness.txt 2>&1"
 kill $HTTP 2>/dev/null
 mkdir -p $TREE/scratch; cp $D/vm.log $TREE/scratch/usbspeed-$MODE.log

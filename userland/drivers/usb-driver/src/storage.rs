@@ -952,8 +952,11 @@ impl Xhci {
             // unit stopped (failures do not matter, as for udisks2), then the port disabled
             // and the device forgotten between requests (`Xhci::power_off_pending`)
             MSG_BLOCK_EJECT if unit != 0 => {
-                let _ = self.scsi(di, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, 0, 60_000);
-                let _ = self.scsi(di, &[0x1B, 0, 0, 0, 0, 0], false, 0, 30_000);
+                // (review 1: these run inside the driver's request loop, so every USB disk
+                // waits meanwhile: 10 s and 5 s at most (a stick's cache flush takes well under a
+                // second; one that does not answer is powered off all the same))
+                let _ = self.scsi(di, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, 0, 10_000);
+                let _ = self.scsi(di, &[0x1B, 0, 0, 0, 0, 0], false, 0, 5_000);
                 let slot = self.devices[di].slot;
                 if !self.eject_pending.contains(&slot) {
                     self.eject_pending.push(slot);

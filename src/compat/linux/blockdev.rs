@@ -432,10 +432,16 @@ impl CharDevice for BlockFile {
             // wave15 GE: the NVMe ioctls (an NVMe namespace's)
             c if crate::fs::nvmecmd::claims(c) => nvme::ioctl(self.disk, self.part, c, arg),
             // wave15 GD: SG_IO, HDIO_DRIVE_CMD/TASK, HDIO_GET_IDENTITY, SCSI_IOCTL_*
-            c if diag::claims(c) => diag::ioctl(self.disk, self.part, c, arg),
+            c if diag::claims(c) => diag::ioctl(self.disk, self.part, self.write, c, arg),
             // w23-u: CDROMEJECT on a whole disk, as Linux's SCSI disks take it (START STOP
             // UNIT with LoEj): `eject`'s first try (udisks2's Eject)
-            0x5309 if self.part == 0 => diag::eject(self.disk),
+            // (review 1: as Linux, only through a file opened for writing, or with CAP_SYS_RAWIO)
+            0x5309 if self.part == 0 => {
+                if !self.write && !diag::rawio() {
+                    return -1; // EPERM
+                }
+                diag::eject(self.disk)
+            }
             _ => ENOTTY,
         }
     }
@@ -671,7 +677,7 @@ mod diag {
 
     /// Whether the caller has `CAP_SYS_RAWIO` in the first user namespace (capabilities
     /// held only inside a user namespace do not reach hardware).
-    fn rawio() -> bool {
+    pub fn rawio() -> bool {
         crate::task::with_current_task_mut(|t| t.caps.effective & (1u64 << 17) != 0 && !t.caps.in_userns).unwrap_or(false)
     }
 
@@ -716,7 +722,9 @@ mod diag {
         }
     }
 
-    pub fn ioctl(disk: usize, part: u32, cmd: u64, arg: u64) -> i64 {
+    /// `write`: the file was opened for writing (the SCSI commands that change the disk's
+    /// state need it, or `CAP_SYS_RAWIO`, as Linux's `blk_verify_command`).
+    pub fn ioctl(disk: usize, part: u32, write: bool, cmd: u64, arg: u64) -> i64 {
         match cmd {
             ata::SG_GET_VERSION_NUM => copy_out(arg, &ata::SG_VERSION.to_le_bytes()).map_or_else(|e| e, |_| 0),
             // dev_id = id | lun << 8 | channel << 16 | host << 24; host_unique_id
@@ -729,7 +737,7 @@ mod diag {
             ata::SCSI_IOCTL_GET_BUS_NUMBER => copy_out(arg, &(disk as u32).to_le_bytes()).map_or_else(|e| e, |_| 0),
             // (partitions: as Linux, these are the whole disk's)
             _ if part != 0 => ENOTTY,
-            ata::SG_IO => sg_io(disk, arg),
+            ata::SG_IO => sg_io(disk, write, arg),
             ata::HDIO_GET_IDENTITY => {
                 let tf = ata::TaskFile { command: ata::op::IDENTIFY, ..Default::default() };
                 let mut id = [0u8; 512];
@@ -805,7 +813,7 @@ mod diag {
         r.map_or(EIO, |_| 0)
     }
 
-    fn sg_io(disk: usize, arg: u64) -> i64 {
+    fn sg_io(disk: usize, write: bool, arg: u64) -> i64 {
         let Ok(raw) = copy_in(arg, ata::SG_HDR_LEN) else { return -14 };
         let h = match ata::parse_sg_hdr(&raw) {
             Ok(h) => h,
@@ -854,6 +862,9 @@ mod diag {
             // CACHE empties the disk's cache; START STOP UNIT with LoEj and Start clear on a
             // USB disk powers it off (`blockdev::eject`: the stick leaves as if unplugged),
             // any other START STOP UNIT is accepted as it is
+            // (review 1: the eject and the cache flush only through a file opened for writing, or
+            // with CAP_SYS_RAWIO, as Linux)
+            0x35 | 0x1B if !write && !rawio() => return EPERM,
             0x1E => {}
             0x35 => {
                 if blockdev::queued_io(|| blockdev::flush(disk)).is_err() {

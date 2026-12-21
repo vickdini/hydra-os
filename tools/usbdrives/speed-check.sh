@@ -1,8 +1,12 @@
 #!/bin/bash
-# speed-check.sh [DEV] [MIB]: USB stick speed inside Hydra's Ubuntu root, as root (wave 23,
+# speed-check.sh DEV EXPECT [MIB]: USB stick speed inside Hydra's Ubuntu root, as root (wave 23,
 # group 23-U). Guest side of tools/usbdrives/usb-speed-test.sh; also runs on the NUC over
-# SSH (sudo bash speed-check.sh /dev/sdX): it ERASES the stick DEV (default: the first USB
-# disk lsblk shows).
+# SSH. It ERASES the stick DEV (/dev/sdX; or "-": the USB disk whose serial is EXPECT).
+# EXPECT is the stick's serial or its size in bytes, as `lsblk -dbo NAME,TRAN,SIZE,SERIAL`
+# shows them: the stick must match it (review 1: this never picks a disk by itself).
+# It refuses a disk that is not on USB, has anything mounted or used as swap, has an EFI
+# system partition, a Hydra or ZFS label, or starts with the Hydra pool's label (the live or
+# boot stick).
 # Measures, one "SPEED <what> <seconds> <MB/s>" line each:
 #   dd 200 MiB to the raw disk with oflag=direct, and buffered with conv=fsync; read back with
 #   iflag=direct; mkfs.fat -F32 -v -I of a partition over the whole stick (GParted's command);
@@ -13,11 +17,28 @@
 # disk request counts (dmesg, or the serial log in a VM).
 set -u
 DEV=${1:-}
-MIB=${2:-200}
-if [ -z "$DEV" ]; then
-    DEV=/dev/$(lsblk -dn -o NAME,TRAN | awk '$2=="usb"{print $1; exit}')
+EXPECT=${2:-}
+MIB=${3:-200}
+no() { echo "SPEED-CHECK no: $*"; exit 2; }
+[ -n "$DEV" ] && [ -n "$EXPECT" ] || no "usage: speed-check.sh DEV|- SERIAL|SIZE [MIB] (lsblk -dbo NAME,TRAN,SIZE,SERIAL)"
+if [ "$DEV" = - ]; then
+    DEV=$(lsblk -dnpo NAME,TRAN,SERIAL | awk -v s="$EXPECT" '$2=="usb" && $3==s {print $1}')
+    [ "$(echo "$DEV" | grep -c .)" = 1 ] || no "not exactly one USB disk with serial $EXPECT"
 fi
-[ -b "$DEV" ] || { echo "SPEED-CHECK no USB disk ($DEV)"; exit 2; }
+[ -b "$DEV" ] || no "$DEV is not a block device"
+[ "$(lsblk -dno TYPE "$DEV")" = disk ] || no "$DEV is not a whole disk"
+[ "$(lsblk -dno TRAN "$DEV")" = usb ] || no "$DEV is not a USB disk"
+SER=$(lsblk -dno SERIAL "$DEV" | tr -d ' '); SIZE=$(lsblk -dbno SIZE "$DEV" | tr -d ' ')
+[ "$EXPECT" = "$SER" ] || [ "$EXPECT" = "$SIZE" ] || no "$DEV is serial '$SER', $SIZE bytes: not $EXPECT"
+[ -z "$(lsblk -nro MOUNTPOINT "$DEV" | grep .)" ] || no "$DEV has something mounted: $(lsblk -nro NAME,MOUNTPOINT "$DEV" | awk '$2!=""' | tr '\n' ' ')"
+for n in $(lsblk -nrpo NAME "$DEV"); do
+    grep -q "^$n " /proc/swaps && no "$n is used as swap"
+    grep -q "^$n " /proc/self/mounts && no "$n is mounted"
+    pt=$(lsblk -dno PARTTYPE "$n" 2>/dev/null | tr 'A-Z' 'a-z')
+    [ "$pt" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b ] || [ "$pt" = 0xef ] && no "$n is an EFI system partition"
+    lsblk -dno LABEL,PARTLABEL,FSTYPE "$n" | grep -qiE 'hydra|zfs' && no "$n has a Hydra or ZFS label: $(lsblk -dno LABEL,PARTLABEL,FSTYPE "$n" | tr -s ' ')"
+    [ "$(head -c 8 "$n" 2>/dev/null)" = HYDRAZF2 ] && no "$n starts with the Hydra pool's label"
+done
 P1=${DEV}1
 M=/run/speedcheck
 now() { date +%s.%N; }

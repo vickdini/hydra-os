@@ -524,6 +524,18 @@ kdialog and hydra-shot (all present).
   `sleep_until_ns`/`exit` (blockdev's writeback code).
 - `tools/automount/kde-plug-test.sh` logs in on the console again after the SDDM login (its
   PLUGCHK lines were lost) and checks "after eject: USB disks 0" (`plug-check.sh`).
-- NUC: `tools/usbdrives/nuc-w23u.sh HOST install|speed /dev/sdX|info`.
+- NUC: `tools/usbdrives/nuc-w23u.sh HOST install|speed /dev/sdX SERIAL|BYTES|info`.
 - `tools/usbdrives/install-usb-drives.sh` installs `eject` too (udisks2's Eject runs it; it was
   missing, so Dolphin's eject left the stick powered). VM test `tools/usbdrives/usb-eject-test.sh`.
+- Review 1 (23-U):
+  - H1: `wbuf::Need::TooBig`. A write bigger than a run drains the runs, then goes through `write_direct`; it used to drain forever. Host test `big_unaligned_writes_go_straight`.
+  - M1: `src/arch/power.rs` (shared): `flush_disks` (task `disk-flush`, 15 s at most) runs before the pool commit at power-off and restart. hydra-logind reaches it through reboot(2).
+  - M2: CDROMEJECT and the SG_IO 0x1B eject / 0x35 cache flush need a writable fd or CAP_SYS_RAWIO (`diag::ioctl` takes `write`).
+  - M3: usb-driver `port_ejected` is also cleared on CSC. A hub port is documented as forgotten only.
+  - M4: `blockdev::target` and `wb_eligible` refuse an ejected USB disk (ENODEV).
+  - L1: an earlier write error is kept when a drain stops on EAGAIN.
+  - L3: WbDisk entries are freed at eject and when a disk is gone (empty runs).
+  - L5: eject timeouts are 10 s + 5 s.
+  - L6: `io_count` only runs for USB disks (no IOSTAT lock on the pool path; the WB lock was already skipped there).
+  - L8: `speed-check.sh DEV|- SERIAL|SIZE [MIB]` never picks a disk itself and refuses a non-USB, mounted, swap, ESP, Hydra/ZFS-labelled or pool-labelled disk. `nuc-w23u.sh speed` needs the serial or size.
+  - Memory: `WB_ALL` = 12 MiB across all USB disks.

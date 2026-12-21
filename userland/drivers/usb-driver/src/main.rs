@@ -97,6 +97,9 @@ const PORT_PED: u32 = 1 << 1;
 const PORT_PR: u32 = 1 << 4;
 const PORT_PP: u32 = 1 << 9;
 const PORT_PRC: u32 = 1 << 21;
+/// Connect status change (w23-u review 1: a stick pulled and plugged in again between two
+/// looks at a powered-off port).
+const PORT_CSC: u32 = 1 << 17;
 /// The status-change bits (write 1 to clear): CSC, PEC, WRC, OCC, PRC, PLC, CEC.
 const PORT_CHANGES: u32 = 0x00FE_0000;
 /// Bits that must be written as 0 to leave a port as it is: PED (writing 1 disables the
@@ -1879,12 +1882,13 @@ impl Xhci {
     }
 
     // w23-u begin
-    /// Whether root port `port` (status `sc`) holds a device powered off by
-    /// `MSG_BLOCK_EJECT`: left alone while something is connected; once nothing is (the
-    /// stick was pulled), the port is normal again.
+    /// Whether root port `port` (status `sc`, read before its change bits were cleared)
+    /// holds a device powered off by `MSG_BLOCK_EJECT`: left alone while something is
+    /// connected; once nothing is (the stick was pulled), or the connection changed (review 1:
+    /// pulled and plugged in again between two looks), the port is normal again.
     fn port_ejected(&mut self, port: u32, sc: u32) -> bool {
         let Some(i) = self.ejected_ports.iter().position(|&p| p == port) else { return false };
-        if sc & PORT_CCS == 0 {
+        if sc & PORT_CCS == 0 || sc & PORT_CSC != 0 {
             self.ejected_ports.swap_remove(i);
             println!("[usb-driver] port {}: the powered-off device was unplugged", port);
             return false;
@@ -1895,7 +1899,9 @@ impl Xhci {
     /// The disks `MSG_BLOCK_EJECT` asked to power off (their cache flushed and the unit
     /// stopped already): a device on a root port gets its port disabled (USB 2: PED; USB 3:
     /// link suspended, U3) and is forgotten, as Linux's `remove` does; one behind a hub is
-    /// forgotten (its hub port stays as it is).
+    /// (review 1) forgotten only: its hub port stays enabled and reports nothing new, so the
+    /// device stays forgotten until a connect change on that hub port (pulled and plugged in
+    /// again), or a restart of the driver or the hub; it is not powered down there.
     fn power_off_pending(&mut self) {
         while let Some(slot) = self.eject_pending.pop() {
             let Some(di) = self.dev_of_slot(slot) else { continue };
