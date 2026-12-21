@@ -964,11 +964,19 @@ fn wb_task() {
         let due: Vec<usize> = WB.lock().iter().filter(|e| !e.runs.is_empty() && now.saturating_sub(e.since) >= WB_AGE_NS).map(|e| e.idx).collect();
         for idx in due {
             // (a kernel task holding no lock: queued calls)
-            queued_io(|| {
-                if let Some(g) = wb_hold(idx, false) {
-                    match wb_drain(&g) {
-                        Ok(()) | Err(EAGAIN) => {}
-                        Err(e) => wb_with(&g, |w| w.err = e),
+            queued_io(|| match wb_hold(idx, false) {
+                Some(g) => match wb_drain(&g) {
+                    Ok(()) | Err(EAGAIN) => {}
+                    Err(e) => wb_with(&g, |w| w.err = e),
+                },
+                None => {
+                    // (the disk is gone: what it gathered goes with it)
+                    let mut w = WB.lock();
+                    if let Some(i) = w.iter().position(|e| e.idx == idx && !e.busy) {
+                        let lost = w[i].runs.bytes();
+                        w.swap_remove(i);
+                        drop(w);
+                        crate::kprintln!("[blockdev] disk {}: gone with {} KiB of gathered writes", idx, lost / 1024);
                     }
                 }
             });
