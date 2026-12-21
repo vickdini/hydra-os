@@ -37,6 +37,16 @@
 # gathered at the end is written by fff_destroy (after fuse_main returns, also on SIGTERM)
 # before the drive's entry is freed (an atexit flush found it gone).
 #
+# Hydra (23-U, hydra4): the device is opened without O_SYNC. Every FUSE write request (32 KiB)
+# ended with three synchronous device writes (file data, FAT sector, directory entry), each a
+# USB command on its own: 2.7 MB/s onto a stick that takes 12. The kernel now gathers a USB
+# disk's writes (src/fs/blockdev.rs: runs written at the latest a second later, at fsync and at
+# the close), so the data goes out in 1 MiB pieces and the FAT and directory blocks once a
+# second. fusefatfs gets an fsync handler (it had none: an fsync of a file on the stick did
+# nothing beyond O_SYNC): the gathered run out, then fdatasync of the device; fff_destroy (the
+# unmount) does the same. A stick pulled without "Safely remove" may lose the last second of
+# writes, as with Linux's own vfat.
+#
 #   python3 apply.py SOURCE_DIR      (patches SOURCE_DIR/fusefatfs.c and diskio.c in place, once)
 import sys, pathlib
 
@@ -44,6 +54,7 @@ DISKIO_MARK = "/* Hydra 17-B: batched disk I/O */"
 DISKIO = DISKIO_MARK + r"""
 #include <string.h>
 #include <stdlib.h>
+#include <unistd.h>
 #if FF_MAX_SS != FF_MIN_SS
 #error "Hydra's batched disk I/O assumes one sector size (FF_MAX_SS == FF_MIN_SS)"
 #endif
@@ -245,6 +256,18 @@ DRESULT disk_write(BYTE pdrv, const BYTE *buff, LBA_t sector, UINT count) {
 }
 #endif
 
+/* Hydra 23-U: fsync and unmount: the gathered run out, then the device's own sync (the device
+   is opened without O_SYNC: the kernel gathers its writes) */
+DRESULT hy_fsync(BYTE pdrv) {
+	DRESULT r = hy_flush();
+	if (r != RES_OK)
+		return r;
+	struct fftab *drv = fftab_get(pdrv);
+	if (drv && drv->fd >= 0 && fdatasync(drv->fd) != 0)
+		return RES_ERROR;
+	return RES_OK;
+}
+
 DSTATUS disk_status(BYTE pdrv) {
 	return raw_disk_status(pdrv) | (hy_err ? STA_PROTECT : 0);
 }
@@ -269,6 +292,11 @@ def patch_diskio(path):
         if d.count(old) != 1:
             sys.exit(f"apply.py: expected 1 x {old!r} in diskio.c, found {d.count(old)}")
         d = d.replace(old, f"static {ty} raw_{fn} (")
+    # 23-U: no O_SYNC (the kernel gathers the writes; fsync and unmount sync the device)
+    old_o = "open(drv->path, O_SYNC|O_RDWR)"
+    if d.count(old_o) != 1:
+        sys.exit(f"apply.py: expected 1 x {old_o!r} in diskio.c, found {d.count(old_o)}")
+    d = d.replace(old_o, "open(drv->path, O_RDWR)")
     i = d.find("DWORD get_fattime")
     if i < 0:
         sys.exit("apply.py: get_fattime not found in diskio.c")
@@ -283,6 +311,19 @@ if patch_diskio(pathlib.Path(sys.argv[1]) / "diskio.c"):
 
 # 17-B review 1: what diskio.c still gathers is written before the drive's entry goes
 DESTROY_MARK = "/* Hydra 17-B: flush at the end */"
+FSYNC = r"""/* Hydra 23-U: fsync */
+static int fff_fsync(const char *path, int datasync, struct fuse_file_info *fi) {
+	(void) path;
+	(void) datasync;
+	(void) fi;
+	mutex_in();
+	struct fuse_context *cntx = fuse_get_context();
+	struct fftab *ffentry = cntx->private_data;
+	DRESULT r = hy_fsync(ffentry->index);
+	mutex_out_return(r == RES_OK ? 0 : -EIO);
+}
+
+"""
 pd = pathlib.Path(sys.argv[1]) / "fusefatfs.c"
 sd = pd.read_text(encoding="utf-8")
 if DESTROY_MARK not in sd:
@@ -290,7 +331,15 @@ if DESTROY_MARK not in sd:
     if sd.count(old_d) != 1:
         sys.exit(f"apply.py: expected 1 x {old_d!r} in fusefatfs.c")
     sd = sd.replace("#include <fftable.h>\n", "#include <fftable.h>\n#include <diskio.h>\n", 1)
-    sd = sd.replace(old_d, old_d + "\t" + DESTROY_MARK + "\n\tif (disk_ioctl(ffentry->index, CTRL_SYNC, NULL) != RES_OK)\n\t\tfprintf(stderr, \"fusefatfs: the last writes did not reach the device\\n\");\n")
+    sd = sd.replace("#include <diskio.h>\n", "#include <diskio.h>\nDRESULT hy_fsync(BYTE pdrv); /* Hydra 23-U */\n", 1)
+    sd = sd.replace(old_d, old_d + "\t" + DESTROY_MARK + "\n\tif (hy_fsync(ffentry->index) != RES_OK)\n\t\tfprintf(stderr, \"fusefatfs: the last writes did not reach the device\\n\");\n")
+    # 23-U: an fsync handler (the gathered writes out, the device synced)
+    old_r = "static int fff_read(const char *path, char *buf"
+    old_t = "\t.release        = fff_release,\n"
+    if sd.count(old_r) != 1 or sd.count(old_t) != 1:
+        sys.exit("apply.py: fff_read or the .release entry not found once in fusefatfs.c")
+    sd = sd.replace(old_r, FSYNC + old_r)
+    sd = sd.replace(old_t, old_t + "\t.fsync          = fff_fsync,\n")
     with open(pd, "w", encoding="utf-8", newline="") as f:
         f.write(sd)
     print("apply.py: fusefatfs.c patched (flush at the end)")

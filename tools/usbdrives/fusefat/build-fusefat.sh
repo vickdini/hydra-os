@@ -7,7 +7,7 @@
 #   bash build-fusefat.sh WORK_DIR [OUT_DIR]
 #
 # Adds deb-src lines if there are none, installs the build dependencies, builds with
-# dpkg-buildpackage and copies fusefat_<version>hydra3_amd64.deb to OUT_DIR (default
+# dpkg-buildpackage and copies fusefat_<version>hydra4_amd64.deb to OUT_DIR (default
 # WORK_DIR), printing its SHA-256 (install-usb-drives.sh --deb DEB SHA256 installs it).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -41,7 +41,7 @@ apt-get source -q "$SRC=$VER" > ../source.log 2>&1 || { tail -20 ../source.log; 
 D=$(find . -maxdepth 1 -mindepth 1 -type d | head -1)
 python3 "$HERE/apply.py" "$D"
 cd "$D"
-NEW="${VER}hydra3"
+NEW="${VER}hydra4"
 {
     echo "$(dpkg-parsechangelog -S Source) ($NEW) UNRELEASED; urgency=medium"
     echo
@@ -53,6 +53,9 @@ NEW="${VER}hydra3"
     echo "  * Hydra (17-B review 1): a failed write is kept (later writes and syncs"
     echo "    fail, the volume reads as write-protected) and the caches dropped; what"
     echo "    is still gathered is written at unmount before the drive entry goes."
+    echo "  * Hydra (23-U): the device opened without O_SYNC (Hydra's kernel gathers"
+    echo "    a USB stick's writes); an fsync handler and the unmount write what is"
+    echo "    gathered and fdatasync the device."
     echo
     echo " -- Hydra build <root@localhost>  $(date -R)"
     echo
@@ -60,7 +63,7 @@ NEW="${VER}hydra3"
 } > debian/changelog.new && mv debian/changelog.new debian/changelog
 DEB_BUILD_OPTIONS="nocheck parallel=$(nproc)" dpkg-buildpackage -b -uc -us -d > ../../build.log 2>&1 || { tail -40 ../../build.log; exit 1; }
 cd ..
-DEB=$(ls ./fusefat_*hydra3_amd64.deb | head -1)
+DEB=$(ls ./fusefat_*hydra4_amd64.deb | head -1)
 cp "$DEB" "$OUT/"
 ls -la "$OUT/$(basename "$DEB")"
 sha256sum "$OUT/$(basename "$DEB")"

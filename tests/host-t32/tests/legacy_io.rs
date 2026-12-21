@@ -217,6 +217,10 @@ fn a_restart_does_not_wait_for_ever_for_a_pool_commit() {
     let calls = stubs::take_calls();
     assert!(calls.contains(&"task::spawn pool-commit".to_string()), "{calls:?}");
     assert_eq!(calls.iter().filter(|c| *c == "task::sleep_ms 100").count(), 300);
+    // w23-u review 1: the other disks' flush first, in its own task, waited for 15 s at most
+    assert_eq!(calls.iter().filter(|c| *c == "task::sleep_ms 50").count(), 300);
+    let pos = |c: &str| calls.iter().position(|x| x == c);
+    assert!(pos("task::spawn disk-flush").unwrap() < pos("task::spawn pool-commit").unwrap(), "{calls:?}");
     // wave15 GQ begin: the session gives the screen back first, then the logo with its line,
     // then the commit, during which Esc is looked for
     let at = |c: &str| calls.iter().position(|x| x == c).unwrap_or_else(|| panic!("{c}"));
@@ -230,7 +234,9 @@ fn a_restart_does_not_wait_for_ever_for_a_pool_commit() {
     assert!(log.iter().any(|l| l.contains("did not finish within 30 s")), "{log:?}");
     assert!(log.iter().any(|l| l.contains("Restarting")));
     // The task itself: commits, then ends
-    let entry = stubs::task::SPAWNED.with_borrow(|s| s[0]);
+    // (w23-u: the first task spawned is the disks' flush, the second the commit)
+    let entry = stubs::task::SPAWNED.with_borrow(|s| s[1]);
+    let flush_entry = stubs::task::SPAWNED.with_borrow(|s| s[0]);
     let r = std::panic::catch_unwind(entry);
     assert!(r.is_err(), "task::exit");
     let calls = stubs::take_calls();
@@ -247,12 +253,21 @@ fn a_restart_does_not_wait_for_ever_for_a_pool_commit() {
     assert!(r.is_err());
     assert!(calls.contains(&"splash::shutdown_screen Shutting down true".to_string()), "{calls:?}");
     assert!(!calls.iter().any(|c| c.starts_with("drm::request_vt_switch")));
+    // w23-u review 2: the disks' flush that did not finish above is not waited for again
+    assert!(!calls.contains(&"task::spawn disk-flush".to_string()), "{calls:?}");
+    assert_eq!(calls.iter().filter(|c| *c == "task::sleep_ms 50").count(), 0);
+    assert!(stubs::take_log().iter().any(|l| l.contains("flush still did not finish: not waited for again")));
+    // ... and once it finished, the next shutdown flushes anew
+    let r = std::panic::catch_unwind(flush_entry);
+    assert!(r.is_err(), "task::exit");
     // A boot with messages on screen: the text console as before
     stubs::reset();
     stubs::task::ACTIVE.set(true);
     let r = std::panic::catch_unwind(|| power::power_off());
     let calls = stubs::take_calls();
     assert!(r.is_err());
+    assert!(calls.contains(&"task::spawn disk-flush".to_string()), "{calls:?}");
+    assert_eq!(calls.iter().filter(|c| *c == "task::sleep_ms 50").count(), 300);
     assert!(!calls.iter().any(|c| c.starts_with("splash::shutdown_screen") || c.starts_with("drm::request_vt_switch")), "{calls:?}");
     // Esc asked for text this session: no logo, but the console takes the screen back from
     // the desktop for the text

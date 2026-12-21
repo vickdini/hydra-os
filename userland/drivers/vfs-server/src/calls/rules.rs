@@ -70,9 +70,9 @@ pub fn creat_dir_flags(flags: u32) -> bool {
 /// writing (udisks' synthetic uevents, `udevadm trigger`): write-only, its last component
 /// `uevent`, whatever the path's form (relative, `..`, doubled slashes): the kernel joins
 /// and normalises the path and decides (its own `/sys/devices/.../uevent` check; any other
-/// file it opens as usual).
+/// file it opens as usual). w23-u: also `remove` (a USB device's, udisks2's PowerOff).
 pub fn uevent_write(path: &[u8], flags: u32) -> bool {
-    flags & 3 == O_WRONLY && path.split(|&c| c == b'/').filter(|c| !c.is_empty()).last() == Some(&b"uevent"[..])
+    flags & 3 == O_WRONLY && path.split(|&c| c == b'/').filter(|c| !c.is_empty()).last().map_or(false, |c| c == b"uevent" || c == b"remove") // w23-u: a USB device's `remove` too
 }
 // wave16 GM end
 

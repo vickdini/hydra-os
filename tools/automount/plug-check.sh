@@ -12,7 +12,10 @@ install)
   bash /tmp/am/install-automount.sh 2>&1 | tail -1 | sed 's/^/PLUGCHK install: /'
   sudo -u hydra kwriteconfig6 --file kscreenlockerrc --group Daemon --key Autolock false
   sudo -u hydra kwriteconfig6 --file kscreenlockerrc --group Daemon --key LockOnResume false
-  o "kded5rc of hydra: $(tr '\n' ' ' < /home/hydra/.config/kded5rc 2>/dev/null)";;
+  o "kded5rc of hydra: $(tr '\n' ' ' < /home/hydra/.config/kded5rc 2>/dev/null)"
+  # w23-u: the Ubuntu package eject (udisks2's Eject runs it; install-usb-drives.sh installs it)
+  if ! command -v eject >/dev/null && curl -sf "http://10.0.2.2:$2/eject.deb" -o /tmp/eject.deb; then dpkg -i /tmp/eject.deb >/dev/null 2>&1; fi
+  o "eject: $(dpkg-query -W -f='${Version}' eject 2>&1)";;
 prep)
   # a fresh FAT inside the BitLocker stick (cryptsetup's test image's own is unusable)
   s=$(lsblk -nrpo NAME,FSTYPE | awk '$2=="BitLocker"{print $1}' | head -1)
@@ -40,10 +43,32 @@ bitlk)
   o "cleartext HintIgnore: $(echo "$info" | sed -n 's/^ *HintIgnore: *//p')"
   o "bitlk file: $(cat /run/media/hydra/BITLKSTICK/hello-stick.txt 2>&1)"
   o "file manager on it: $(pgrep -af dolphin | grep -c BITLKSTICK)"
-  o "internal mounted: $(grep -c "^$(blkid -L INTERNALFS) " /proc/self/mounts)";;
+  o "internal mounted: $(grep -c "^$(blkid -L INTERNALFS) " /proc/self/mounts)"
+  # (w23-u: the UDisks2 drive calls of the eject that follows, for the diagnosis below)
+  lsblk -dnpo NAME,TRAN | awk '$2=="usb"{print $1}' | head -1 > /tmp/w23stick
+  (timeout 120 dbus-monitor --system "interface='org.freedesktop.UDisks2.Drive'" "type='error'" > /tmp/w23mon.txt 2>&1 &);;
 ejected)
   # after the stick's eject in Dolphin's Places panel: unmounted and locked (no mapping)
-  o "after eject: mounted $(mnt /run/media/hydra/BITLKSTICK), mappings '$(ls /dev/mapper | grep -v control | tr '\n' ' ')'";;
+  o "after eject: mounted $(mnt /run/media/hydra/BITLKSTICK), mappings '$(ls /dev/mapper | grep -v control | tr '\n' ' ')'"
+  # w23-u: and powered off (udisks2's PowerOff through the USB device's sysfs `remove`)
+  o "after eject: USB disks $(lsblk -dn -o TRAN | grep -c usb)"
+  # (and udisks2 has no object of it left: Places would show a stale entry)
+  st=$(basename "$(cat /tmp/w23stick 2>/dev/null)")
+  o "after eject: udisks objects of the stick: $(gdbus introspect --system --dest org.freedesktop.UDisks2 --object-path /org/freedesktop/UDisks2/block_devices 2>/dev/null | grep -cE "node ${st:-none}[0-9]*( |$)")"
+  # (when it stayed: the drive's properties Solid looks at, and udisks2's Eject called as the
+  # session's user, its answer)
+  if lsblk -dn -o TRAN | grep -q usb; then
+    s=$(lsblk -dnpo NAME,TRAN | awk '$2=="usb"{print $1}' | head -1)
+    drv=$(udisksctl info -b $s | sed -n "s/^ *Drive: *'\(.*\)'/\1/p")
+    o "eject diag: $s drive $drv: $(udisksctl info -d ${drv##*/} 2>/dev/null | grep -E 'Ejectable|MediaRemovable|MediaAvailable|CanPowerOff|Removable' | tr -s ' ' | tr '\n' ' ')"
+    o "eject diag: bus: $(grep -E 'member=|error_name=' /tmp/w23mon.txt | sed 's/.*\(member=[A-Za-z]*\|error_name=[A-Za-z.]*\).*/\1/' | tr '\n' ' ')"
+    p=$(pgrep -x plasmashell | head -1)
+    for a in eject-media eject-media-other-seat power-off-drive filesystem-mount; do o "eject diag: pkcheck $a for plasmashell: $(pkcheck --action-id org.freedesktop.udisks2.$a --process $p >/dev/null 2>&1; echo $?)"; done
+    o "eject diag: plasmashell cgroup $(cat /proc/$p/cgroup | tr '\n' ' '); sessions: $(for f in /run/systemd/sessions/*; do [ -f $f ] && echo "$(basename $f):$(grep -E '^(ACTIVE|SEAT|UID|TYPE)=' $f | tr '\n' ',')"; done | tr '\n' ' ')"
+    o "eject diag: Eject as hydra: $(u timeout 60 gdbus call --system --dest org.freedesktop.UDisks2 --object-path $drv --method org.freedesktop.UDisks2.Drive.Eject '{}' 2>&1 | head -2 | tr '\n' ' ')"
+    sleep 5
+    o "eject diag: USB disks after Eject: $(lsblk -dn -o TRAN | grep -c usb)"
+  fi;;
 disable)
   # review 1: automounting switched off as System Settings does it (AutomountEnabled), the
   # module reloaded (what the next login does: it unloads itself)

@@ -406,6 +406,13 @@ fn usb_driver(sticks: Vec<Stick>) -> (Rc<RefCell<Vec<Stick>>>, Log) {
             if want != 0 && want != s.generation {
                 return reply(-19, 0);
             }
+            if m.label == 0x2009 {
+                // MSG_BLOCK_EJECT (w23-u review 2): what the kernel's other tasks do meanwhile
+                if let Some(f) = ON_EJECT.take() {
+                    f();
+                }
+                return reply(0, 0);
+            }
             match m.label {
                 MSG_BLOCK_GET_SIZE if s.model == "NO SIZE" => reply(-5, 0),
                 MSG_BLOCK_GET_SIZE => {
@@ -428,6 +435,96 @@ fn usb_driver(sticks: Vec<Stick>) -> (Rc<RefCell<Vec<Stick>>>, Log) {
         }),
     );
     (sticks, log)
+}
+
+thread_local! {
+    /// Run by the fake usb-driver while it powers a disk off (`MSG_BLOCK_EJECT`).
+    static ON_EJECT: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+// w23-u review 2: while the USB driver powers a stick off (up to 15 s) its writes are not
+// gathered and reported done, to be thrown away after: they fail, as reads do; what was
+// gathered before is written first
+#[test]
+fn writes_while_a_stick_is_powered_off_fail_instead_of_being_lost() {
+    let _g = serial();
+    rescan_mode(false);
+    fakefs::set_offline(ENDPOINT_BLOCK_DEV, true);
+    let (sticks, log) = usb_driver(vec![stick(0, 0x8000_00A1, "STICK A", 0)]);
+    blockdev::scan();
+    assert_eq!(blockdev::write_buffered(0, 512, &[7u8; 512]), Ok(512));
+    assert!(log.borrow().iter().all(|r| r.1 != MSG_BLOCK_WRITE), "gathered");
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let s2 = seen.clone();
+    ON_EJECT.set(Some(Box::new(move || {
+        let mut b = [0u8; 512];
+        s2.borrow_mut().push((blockdev::write_buffered(0, 8192, &[9u8; 512]), blockdev::read_at(0, 0, &mut b), blockdev::flush(0)));
+    })));
+    assert_eq!(blockdev::eject(0), Ok(()));
+    assert!(ON_EJECT.take().is_none(), "the driver was asked");
+    assert_eq!(*seen.borrow(), vec![(Err(-19), Err(-19), Err(-19))]);
+    let s = sticks.borrow();
+    assert!(s[0].data[512..1024].iter().all(|&x| x == 7), "written before the power-off");
+    assert!(s[0].data[8192..8704].iter().all(|&x| x == 0));
+    drop(s);
+    assert_eq!(blockdev::write_buffered(0, 0, &[1u8; 512]), Err(-19));
+    assert!(blockdev::powered_off(0));
+    assert!(!fake::klog_take().contains("lost"));
+}
+
+// w23-u review 2: past the 12 MiB all sticks may hold, the runs of the stick that gathered
+// first go out, not the small write's own
+#[test]
+fn past_the_shared_limit_the_oldest_sticks_writes_go_out() {
+    let _g = serial();
+    rescan_mode(false);
+    fakefs::set_offline(ENDPOINT_BLOCK_DEV, true);
+    let sticks: Vec<Stick> = (0..5).map(|i| Stick { disk: i, generation: 0x8000_0100 + i, model: "STICK", data: vec![0u8; 8 << 20] }).collect();
+    let (sticks, log) = usb_driver(sticks);
+    blockdev::scan();
+    assert_eq!(blockdev::disks().len(), 5);
+    let chunk = vec![5u8; 64 << 10];
+    for d in 0..4 {
+        fake::TICKS.set(fake::TICKS.get() + 10); // (disk 0 gathered first)
+        // (three runs of 1 MiB, apart: a full run is not written out until it would grow)
+        for k in 0..48u64 {
+            let at = (k / 16) * (2 << 20) + (k % 16) * chunk.len() as u64;
+            assert_eq!(blockdev::write_buffered(d, at, &chunk), Ok(chunk.len()));
+        }
+    }
+    let writes = |unit: u64| log.borrow().iter().filter(|r| r.1 == MSG_BLOCK_WRITE && r.2[3] & 0xFFFF_FFFF == unit).count();
+    assert_eq!((0..5).map(|d| writes(d + 1)).sum::<usize>(), 0, "12 MiB gathered, none written yet: {:?}", (0..5).map(|d| writes(d + 1)).collect::<Vec<_>>());
+    assert_eq!(blockdev::write_buffered(4, 100, &[6u8; 512]), Ok(512));
+    assert!(writes(1) > 0, "the oldest stick's runs written");
+    assert_eq!((writes(2), writes(3), writes(4), writes(5)), (0, 0, 0, 0));
+    assert!((0..3).all(|r| sticks.borrow()[0].data[r * (2 << 20)..r * (2 << 20) + (1 << 20)].iter().all(|&x| x == 5)));
+    for d in 0..5 {
+        assert_eq!(blockdev::flush(d), Ok(()));
+    }
+    assert!(sticks.borrow()[4].data[100..612].iter().all(|&x| x == 6));
+}
+
+// w23-u review 2: the same stick plugged in again before the rescan after its power-off ran
+// (same number, generation, size and model) is a new disk, not the powered-off one, whose
+// requests all fail
+#[test]
+fn a_stick_plugged_in_again_before_the_rescan_is_a_new_disk() {
+    let _g = serial();
+    rescan_mode(false);
+    fakefs::set_offline(ENDPOINT_BLOCK_DEV, true);
+    let (_sticks, _log) = usb_driver(vec![stick(0, 0x8000_00A1, "STICK A", 0xAA)]);
+    blockdev::scan();
+    assert_eq!(blockdev::eject(0), Ok(()));
+    let mut b = [0u8; 512];
+    assert_eq!(blockdev::read_at(0, 0, &mut b), Err(-19));
+    blockdev::USB_GEN_SEEN.store(6, std::sync::atomic::Ordering::Release);
+    let (added, removed) = blockdev::usb_rescan().unwrap();
+    assert_eq!((added, removed), (vec![1], vec![0]));
+    let all = blockdev::disks();
+    assert!(all[0].gone && !all[1].gone);
+    assert_eq!(blockdev::read_at(1, 0, &mut b), Ok(512));
+    assert!(b.iter().all(|&x| x == 0xAA));
+    assert!(!blockdev::powered_off(1));
 }
 
 fn stick(disk: u32, generation: u32, model: &'static str, fill: u8) -> Stick {

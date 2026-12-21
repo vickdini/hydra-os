@@ -1092,6 +1092,11 @@ pub mod devices {
         crate::fake::count("uevent_file");
         Ok(alloc::sync::Arc::new(super::chardev::TestDev::new(abs, 0)))
     }
+    // w23-u: a USB device's `remove` opened for writing (as `uevent_file`)
+    pub fn remove_file(abs: &str) -> Result<alloc::sync::Arc<dyn super::chardev::CharDevice>, i64> {
+        crate::fake::count("remove_file");
+        Ok(alloc::sync::Arc::new(super::chardev::TestDev::new(abs, 0)))
+    }
 }
 
 pub mod mqueue {}

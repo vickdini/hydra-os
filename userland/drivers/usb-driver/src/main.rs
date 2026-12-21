@@ -97,6 +97,9 @@ const PORT_PED: u32 = 1 << 1;
 const PORT_PR: u32 = 1 << 4;
 const PORT_PP: u32 = 1 << 9;
 const PORT_PRC: u32 = 1 << 21;
+/// Connect status change (w23-u review 1: a stick pulled and plugged in again between two
+/// looks at a powered-off port).
+const PORT_CSC: u32 = 1 << 17;
 /// The status-change bits (write 1 to clear): CSC, PEC, WRC, OCC, PRC, PLC, CEC.
 const PORT_CHANGES: u32 = 0x00FE_0000;
 /// Bits that must be written as 0 to leave a port as it is: PED (writing 1 disables the
@@ -391,6 +394,11 @@ struct Xhci {
     bulk_done: Vec<XferDone>,
     /// Root ports with a status change to look at.
     port_changes: Vec<u32>,
+    /// w23-u: disks to "power off" (`MSG_BLOCK_EJECT`), by slot: done between requests.
+    eject_pending: Vec<u32>,
+    /// w23-u: root ports disabled by such a power-off: their device is not set up again
+    /// until it is unplugged (the port reports nothing connected).
+    ejected_ports: Vec<u32>,
     /// Hubs (by slot) whose status change endpoint reported something.
     hub_changes: Vec<u32>,
     /// Input records not yet collected.
@@ -1349,6 +1357,9 @@ impl Xhci {
                 self.warm_left[i] = 1;
                 self.warm_next[i] = now + ports::WARM_REFILL_MS / 10;
             }
+            if self.port_ejected(port, sc) {
+                continue; // w23-u
+            }
             if ports::poll_wants(sc, usb3, known, self.warm_left[i] > 0, self.attach_fail[i]) && !self.port_changes.contains(&port) {
                 if self.logged_sc[i] != sc {
                     println!("[usb-driver] port {}: status {:#010x} changed without an event; looking at it", port, sc);
@@ -1870,6 +1881,51 @@ impl Xhci {
         // per unplug
     }
 
+    // w23-u begin
+    /// Whether root port `port` (status `sc`, read before its change bits were cleared)
+    /// holds a device powered off by `MSG_BLOCK_EJECT`: left alone while something is
+    /// connected; once nothing is (the stick was pulled), or the connection changed (review 1:
+    /// pulled and plugged in again between two looks), the port is normal again.
+    fn port_ejected(&mut self, port: u32, sc: u32) -> bool {
+        let Some(i) = self.ejected_ports.iter().position(|&p| p == port) else { return false };
+        if sc & PORT_CCS == 0 || sc & PORT_CSC != 0 {
+            self.ejected_ports.swap_remove(i);
+            println!("[usb-driver] port {}: the powered-off device was unplugged", port);
+            return false;
+        }
+        true
+    }
+
+    /// The disks `MSG_BLOCK_EJECT` asked to power off (their cache flushed and the unit
+    /// stopped already): a device on a root port gets its port disabled (USB 2: PED; USB 3:
+    /// link suspended, U3) and is forgotten, as Linux's `remove` does; one behind a hub is
+    /// (review 1) forgotten only: its hub port stays enabled and reports nothing new, so the
+    /// device stays forgotten until a connect change on that hub port (pulled and plugged in
+    /// again), or a restart of the driver or the hub; it is not powered down there.
+    fn power_off_pending(&mut self) {
+        while let Some(slot) = self.eject_pending.pop() {
+            let Some(di) = self.dev_of_slot(slot) else { continue };
+            let (port, route, depth) = (self.devices[di].port, self.devices[di].route, self.devices[di].depth);
+            println!("[usb-driver] {}: powered off (eject): the device is forgotten until it is plugged in again", self.loc(di));
+            if depth == 0 {
+                let sc = self.portsc(port);
+                if self.is_usb3(port) {
+                    // PLS = 3 (U3, suspended) with the link state write strobe (LWS, bit 16),
+                    // as Linux's hub_port_disable does for USB 3 ports: SS.Disabled would stop
+                    // the port from seeing the stick come back after it is pulled and replugged
+                    self.set_portsc(port, (sc & !PORT_WRITE_ZERO & !(0xF << 5)) | 1 << 16 | 3 << 5);
+                } else {
+                    self.set_portsc(port, (sc & !PORT_WRITE_ZERO) | PORT_PED); // (PED: write 1 to disable)
+                }
+                if !self.ejected_ports.contains(&port) {
+                    self.ejected_ports.push(port);
+                }
+            }
+            self.detach_tree(port, route, depth);
+        }
+    }
+    // w23-u end
+
     /// Forgets the device at root port `port`, `route`/`depth`, and everything behind it
     /// (devices on a hub that went away), the farthest first.
     fn detach_tree(&mut self, port: u32, route: u32, depth: u32) {
@@ -1899,6 +1955,10 @@ impl Xhci {
             self.set_portsc(port, (sc & !PORT_WRITE_ZERO) | (sc & PORT_CHANGES));
             let known = self.devices.iter().any(|d| d.port == port && d.depth == 0);
             self.note_port_change(port, sc, known); // wave16 GM
+            // w23-u: a powered-off device stays off until it is unplugged
+            if self.port_ejected(port, sc) {
+                continue;
+            }
             // wave15 GU: the decision in `ports::decide` (a connect change with the port
             // disabled while a device is known: it was replaced; forget the old one first;
             // a USB 3 port that reports only a link change into Inactive or Compliance gets
@@ -1958,6 +2018,9 @@ impl Xhci {
         // wave16 GM: root ports whose change raised no event
         if self.ready {
             self.poll_ports();
+        }
+        if !self.eject_pending.is_empty() {
+            self.power_off_pending(); // w23-u
         }
         if !self.port_changes.is_empty() || !self.hub_changes.is_empty() {
             self.handle_port_changes();
@@ -2039,6 +2102,8 @@ fn main(args: &[&str]) {
         ep0_done: Vec::new(),
         bulk_done: Vec::new(),
         port_changes: Vec::new(),
+        eject_pending: Vec::new(),
+        ejected_ports: Vec::new(),
         hub_changes: Vec::new(),
         out: Vec::new(),
         disks: [0; storage::MAX_DISKS],

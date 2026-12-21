@@ -18,7 +18,7 @@
 use alloc::vec::Vec;
 
 use hydra_rt::protocol::{
-    BLOCK_LIST_RECORD, BLOCK_READV_MAX, BLOCK_READV_TABLE, MSG_BLOCK_FLUSH, MSG_BLOCK_GET_SIZE, MSG_BLOCK_LIST, MSG_BLOCK_READ, MSG_BLOCK_READV,
+    BLOCK_LIST_RECORD, BLOCK_READV_MAX, BLOCK_READV_TABLE, MSG_BLOCK_EJECT, MSG_BLOCK_FLUSH, MSG_BLOCK_GET_SIZE, MSG_BLOCK_LIST, MSG_BLOCK_READ, MSG_BLOCK_READV,
     MSG_BLOCK_REPLY, MSG_BLOCK_WRITE,
 };
 use hydra_rt::blockunits::{self, DiskSet, PoolView, Units};
@@ -742,7 +742,9 @@ impl Xhci {
     /// The device of USB disk `disk`.
     fn disk_dev(&self, disk: usize) -> Option<usize> {
         let slot = *self.disks.get(disk)?;
-        if slot == 0 {
+        // (w23-u review 2: a disk waiting to be powered off is not listed or served any more:
+        // a look at the list meanwhile must not find it again as a new disk)
+        if slot == 0 || self.eject_pending.contains(&slot) {
             return None;
         }
         self.dev_of_slot(slot).filter(|&di| self.devices[di].msd.is_some())
@@ -948,6 +950,21 @@ impl Xhci {
                     reply(EIO, 0)
                 }
             },
+            // w23-u: power off (udisks2's PowerOff, Dolphin's eject): the cache flushed, the
+            // unit stopped (failures do not matter, as for udisks2), then the port disabled
+            // and the device forgotten between requests (`Xhci::power_off_pending`)
+            MSG_BLOCK_EJECT if unit != 0 => {
+                // (review 1: these run inside the driver's request loop, so every USB disk
+                // waits meanwhile: 10 s and 5 s at most (a stick's cache flush takes well under a
+                // second; one that does not answer is powered off all the same))
+                let _ = self.scsi(di, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, 0, 10_000);
+                let _ = self.scsi(di, &[0x1B, 0, 0, 0, 0, 0], false, 0, 5_000);
+                let slot = self.devices[di].slot;
+                if !self.eject_pending.contains(&slot) {
+                    self.eject_pending.push(slot);
+                }
+                reply(0, 0)
+            }
             _ => reply(ENOSYS, 0),
         }
     }

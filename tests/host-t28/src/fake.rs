@@ -727,6 +727,26 @@ pub mod blockdev {
             Ok(n)
         })
     }
+    /// w23-u: *mirror* (no gathering on the host: written at once)
+    pub fn write_buffered(idx: usize, offset: u64, src: &[u8]) -> Result<usize, i64> {
+        write_at(idx, offset, src)
+    }
+    /// w23-u: *stub* (the kernel log line of a written device's close)
+    pub fn write_report(_idx: usize, _name: &str) {}
+    /// w23-u: *stub* (power-off through the USB device's sysfs `remove`)
+    pub fn eject(idx: usize) -> Result<(), i64> {
+        fail(idx)?;
+        op(format!("eject {idx}"));
+        POWERED_OFF.with_borrow_mut(|p| p.push(idx));
+        Ok(())
+    }
+    thread_local! {
+        static POWERED_OFF: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    /// w23-u review 2: *mirror* (the disks [`eject`] powered off)
+    pub fn powered_off(idx: usize) -> bool {
+        POWERED_OFF.with_borrow(|p| p.contains(&idx))
+    }
     pub fn zero_range(idx: usize, offset: u64, len: u64) -> Result<(), i64> {
         fail(idx)?;
         op(format!("zero {idx} {offset} {len}"));

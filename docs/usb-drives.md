@@ -156,7 +156,9 @@ with an ACL for the user, as udisks makes it.
 fusefatfs is a thin FUSE front of ChaN's FatFs, the FAT code of most embedded devices
 for 15 years. It is conservative: every FUSE request opens the file, seeks, reads or
 writes, syncs (FAT and directory entry) and closes it again under one lock, so a stick
-pulled at any moment after a write request was answered is consistent. Its write
+pulled at any moment after a write request was answered is consistent (since wave 23,
+hydra4: once the kernel has written its gathered writes, at the latest a second later; see
+section 8). Its write
 support is marked "experimental" because of that FUSE glue, not FatFs. What it lacks
 compared with Linux's vfat: codepage 850 short names, timestamps no finer than FAT's 2 s.
 
@@ -190,9 +192,8 @@ still need an administrator's password (`auth_admin`).
 
 - One LUN per stick; card readers with several slots show the first.
 - No UAS (USB Attached SCSI): sticks speaking only UAS are not seen (rare; most do BOT too).
-- Power-off of the drive after unmount (udisks `PowerOff`) is not done: Hydra has no
-  `/sys/.../remove` for USB devices yet, so udisks does not offer it and Dolphin only
-  unmounts. Pulling the stick after "Safely remove" is safe (data flushed).
+- (Until wave 23) power-off of the drive after unmount (udisks `PowerOff`) was not done.
+  Since 23-U (section 8) the USB device's sysfs `remove` powers the stick off.
 
 ## 6. Wave 17 (group 17-B): input, speed, events
 
@@ -368,3 +369,210 @@ A hand-off call that takes 500 ms or more is logged (`[service] hand-off call to
 ata-driver 0x21, 0.5-1 s, while another group's VM loaded the host's disk), none to a USB driver;
 the one gap over 1 s in the final runs (2.1 s, during a set-up) came with a 1.76 s stall of the
 display service's cursor (a system-wide stop); that run had no hand-off log yet, so its cause is not known.
+
+## 8. Wave 23 (group 23-U): formatting and copying at the stick's speed
+
+**The NUC's slow format (2026-12-21).** GParted's `mkfs.fat -F32 -v -I /dev/sdb1` of a 3.8 GB
+USB 2 stick took 2-3 minutes; Linux takes seconds. mkfs.fat writes the reserved sectors, then
+each FAT one 512-byte sector at a time (`writebuf(blank_sector, ...)` per sector: 2 x 7,400
+for 3.8 GB), about 15,200 `write` calls, all next to each other. Hydra had no page cache for
+block devices: every write went to the stick before it returned, and a write of part of a
+4 KiB block was a read and a write of the whole block, two USB commands. The kernel's new
+log line shows it (`[blockdev] sdb1: closed after writing: 15205 writes (7606 KiB)`):
+before, about 30,400 USB commands (a stick takes a few milliseconds for each small write).
+
+Three more costs showed up in the measurements:
+
+- **exFAT format**: `mkfs.exfat` discards the whole device first (`BLKDISCARD`); Hydra wrote
+  3.8 GB of zeros for it (5.5 minutes). A USB stick does not discard on Linux
+  (`queue/discard_max_bytes` 0, `EOPNOTSUPP`), and mkfs.exfat goes on without.
+- **FAT copies**: fusefatfs opened the device with `O_SYNC`, and every FUSE write request
+  (32 KiB) ended with three synchronous device writes (file data, FAT sector, directory
+  entry): 2.7 MB/s onto a stick that writes 12.
+- **exFAT reads**: exfat-fuse reads a file one cluster (32 KiB) at a time, each a USB command:
+  8 MB/s from a stick that reads 30.
+
+**What changed.**
+
+- **Gathered writes** (`src/fs/wbuf.rs`, glue in `src/fs/blockdev.rs`). A Linux program's
+  writes to a USB disk that does not hold the pool (`/dev/sdX`, `/dev/sdXN`, and what a
+  mapped device writes to it) are gathered in runs of 4 KiB blocks with one bit per 512-byte
+  sector: at most 16 runs of 1 MiB, 4 MiB together. A run is written as one request when a
+  write does not fit it (a full run alone, so a FAT driver's FAT and directory blocks stay
+  in memory while its file data streams out), at `fsync`, `fdatasync`, `sync`, `BLKFLSBUF`,
+  the writer's close, before a direct write, and at the latest one second after the first
+  write (the `blk-writeback` kernel task). Only blocks written in part are read before the
+  run goes out (a whole sector write needs no read at all). Reads of the disk see the runs.
+  `O_DIRECT`, `O_SYNC` and `O_DSYNC` opens, and block-aligned writes of 256 KiB or more, go
+  to the stick at once as before. A run the background task fails to write is reported to
+  the next write or flush of the disk (`EIO`), as Linux reports writeback errors at fsync.
+  A stick pulled without "Safely remove" may lose up to a second of writes (Linux: up to
+  30 s by default).
+  Review 1 added these rules:
+  - A write whose blocks are more than one run holds is not gathered. The runs are written
+    first, then the write as it is. Before, such a write, for example 1 MiB + 512 bytes, made
+    the kernel loop forever.
+  - All USB disks together hold at most 12 MiB. Past that, a write sends its own disk's runs
+    out first. With at most 8 USB disks this bounds the memory at 16 MiB plus read-ahead.
+    (Review 2: the runs of the disk that gathered first go out instead, when no other task
+    holds them; they are taken without waiting, so two writers never wait for each other's
+    disk. Its own runs go out when that disk is the writer's own or busy. A failure is told to
+    that disk's next write or flush.)
+  - Restart and power-off flush every disk but the pool's before the pool commit. This waits
+    15 s at most, so a dead stick cannot hold the shutdown. (Review 2: a flush that did not
+    finish in time is not waited for again by a second shutdown or restart; one that finished
+    is started anew.) Watchdog: an orderly restart or power-off disarms the TCO watchdog only
+    after the pool commit, so the flush (15 s at most) and the commit (30 s at most) run
+    while the feeder task still feeds it every 2 s; even with no feeding they take 45 s, less
+    than the default `watchdogtime` of 60 s (a `watchdogtime` under about 50 s could reset a
+    machine whose stick and pool both hang). The feeder's own restart of a trial that did not
+    come up (`src/arch/trial.rs`) feeds no more: it now reloads the watchdog with its longest
+    time (about 20 minutes) before the restart, not only after the commit.
+  - A disk that was powered off (ejected) takes no more requests (`ENODEV`).
+- **Read-ahead**: a read smaller than 120 KiB that continues the previous read of the disk
+  fetches 240 KiB; any write to the disk drops it.
+- **Request size**: requests to the USB driver are at most 240 KiB (two of its 120 KiB SCSI
+  commands) instead of 256 KiB (which was three: 120 + 120 + 16).
+- **No discard on removable disks**: `BLKDISCARD`/`BLKSECDISCARD` answer `EOPNOTSUPP`
+  (`BLKZEROOUT` still writes zeros; other disks still take a discard as zeros).
+- **fusefat hydra4** (`tools/usbdrives/fusefat/apply.py`): the device is opened without
+  `O_SYNC`; a new fsync handler and the unmount write what diskio.c gathered and
+  `fdatasync` the device (before, an fsync of a file on a FAT stick did nothing).
+- The close of a written block device logs what it cost: `[blockdev] NAME: closed after
+  writing: N writes (K KiB) in T ms; disk requests: W writes, R reads, F cache flushes`.
+
+**Numbers** (`tools/usbdrives/usb-speed-test.sh slow`: QEMU usb-storage on xHCI, the stick's
+file throttled like a cheap USB 2 stick: 250 requests/s, 12 MB/s written, 30 MB/s read;
+guest side `tools/usbdrives/speed-check.sh`, which also runs on the NUC):
+
+**`speed-check.sh` erases the stick it is given.** It picks the disk only from what it is
+told: `DEV` (or `-` with a serial) and the expected serial or size. A disk that matches by
+size alone is enough, so give the serial where the stick has one. It refuses a disk that is
+not a whole USB disk, has anything mounted or used as swap, has an EFI system partition, a
+Hydra or ZFS label, or the pool's label at its start. Since review 2 it also refuses a disk
+where `blkid -p` finds any file system or other signature, on the disk or a partition, or
+where a BitLocker volume's `-FVE-FS-` signature is (blkid's own BitLocker probe needs
+util-linux 2.33 or newer), unless `--force` is given (`speed-check.sh --force DEV EXPECT`,
+`nuc-w23u.sh HOST speed DEV EXP --force`). The FAT32 and exFAT file systems it makes itself
+(labels `SPEEDFAT`, `SPEEDEXF`) do not count, so it can run again on the same stick. A disk
+with no signature it knows (raw data, an unknown file system) is wiped without asking.
+
+| what | before | after |
+|---|---|---|
+| `mkfs.fat -F32 -v -I` (3.8 GB) | 128.9 s | 0.7-0.9 s |
+| `dd bs=512 count=4096 conv=fsync` | 33.4 s (0.06 MB/s) | 0.3-0.5 s |
+| `mkfs.exfat` | 332 s | 0.2 s |
+| `dd bs=1M count=200 oflag=direct` | 11.9 MB/s | 11.9 MB/s |
+| `dd bs=1M count=200 conv=fsync` | 12.0 MB/s | 12.0 MB/s |
+| `dd bs=1M count=200 iflag=direct` | 22.0 MB/s | 29.4 MB/s |
+| 200 MiB file onto FAT32 (cp + umount) | 2.7 MB/s | 11.7 MB/s |
+| the same read back | 21.6 MB/s | 16.7-19.8 MB/s |
+| 200 MiB file onto exFAT | 8.0 MB/s | 12.1 MB/s |
+| the same read back | 8.2 MB/s | 28.2 MB/s |
+
+(The FAT32 read was 19.8 and 16.7 MB/s in two runs of the same build: the host was shared
+with other VMs. "After" uses fusefat hydra4; with hydra3 the FAT32 write stays at 2.7 MB/s.)
+Host tests: `tests/host-w23-u` (the runs against a model disk: mkfs.fat's pattern in 8 disk
+writes with no read, the FAT driver's pattern, random writes and reads, limits, read-ahead),
+`tests/host-t28` (`removable_disks_refuse_discard`).
+
+### 8.1 One Places entry for a BitLocker stick, and its eject powers the stick off
+
+The NUC's two entries (2026-12-19: `sdb1` and `dm-0`; ejecting `dm-0` only unmounted it)
+came from a build before 21-U. Since 21-U the cleartext device of a BitLocker, LUKS or
+TrueCrypt mapping carries `UDISKS_IGNORE=1` (`devices::cleartext_hidden`), so Solid lists
+only the stick's partition, and its eject unmounts and locks. The 23-U plug test in KDE
+(`tools/automount/kde-plug-test.sh`) checks this: one "Removable Devices" entry once unlocked,
+no `/dev/mapper` entry and nothing mounted after the eject.
+
+What was missing was the **power-off**. udisks2 offers `PowerOff` (`CanPowerOff`) for a drive
+below a USB interface. It flushes, sends SYNCHRONIZE CACHE and START STOP UNIT through SG_IO,
+and then writes `1` into the USB device's sysfs `remove`. Hydra had no such file. Now:
+
+- `src/compat/linux/hwinfo.rs`: each USB disk's device directory has `remove` (mode 0200);
+  `usb_disk_at(dir)` gives the driver's disk number for such a directory.
+- `src/compat/linux/devices.rs` `remove_file`: opening it for writing needs
+  `CAP_DAC_OVERRIDE` outside a user namespace (root's file, as on Linux). Writing `1` calls
+  `fs::blockdev::eject` and has the hot-plug task rescan.
+- `src/fs/blockdev.rs` `eject`: the gathered writes go out first, then `MSG_BLOCK_EJECT`
+  (`src/ipc/protocol.rs`, 0x2009) goes to the USB driver. A disk of another driver or one
+  that holds the pool gets `EINVAL`.
+- usb-driver:
+  1. It sends SYNCHRONIZE CACHE and START STOP UNIT (stop).
+  2. Between requests, a device on a root port is switched off at its port. On USB 2 the
+     port is disabled (PED). On USB 3 the link is suspended (U3), as Linux's
+     `hub_port_disable` does: SS.Disabled would stop the port from noticing a replug. QEMU's
+     usb-storage is USB 2 only, so the VM tests cover the USB 2 case only.
+  3. The device is forgotten (the disk generation changes, so the kernel drops the disk as if
+     it were unplugged).
+  4. Such a port is left alone while the stick is still in it. Once the stick is pulled, the
+     port is normal again, and plugging the stick back in sets it up again.
+  5. A device behind a hub is only forgotten.
+- `src/compat/linux/vfs.rs` and vfs-server `rules::uevent_write`: a write-only open of a
+  `remove` file goes to the kernel, as `uevent` does.
+
+Dolphin's eject does not call `PowerOff` for a stick that says its medium is removable
+(most sticks do, and so does QEMU's `removable=on`). After unmounting and locking, Solid calls
+udisks2's `Eject`. That runs `eject /dev/sdX`, which tries `CDROMEJECT` first and then
+START STOP UNIT with LoEj through `SG_IO`. Neither did anything on Hydra, and the `eject`
+program was not even installed. udisks2 answered "Failed to execute child process eject",
+which Solid ignores. (The 23-U KDE test watched the system bus: Dolphin's eject called
+`Drive.Eject`, and udisks2 answered with a GError. pkcheck showed the session's user is allowed
+`eject-media`.) So the stick was unmounted and locked but stayed powered. Now:
+
+- `tools/usbdrives/install-usb-drives.sh` installs the Ubuntu package `eject` (pool AND NUC
+  deploy).
+- Both of eject's methods power a USB disk off the same way
+  (`src/compat/linux/blockdev.rs`): `CDROMEJECT` (0x5309) on a whole disk, and `SG_IO` START
+  STOP UNIT with LoEj=1 and Start=0, call `diag::eject`, which calls `blockdev::eject`.
+  (Hydra's `eject` reports "CD-ROM eject command failed" and then uses SCSI.)
+- `SG_IO` SYNCHRONIZE CACHE flushes the disk. PREVENT ALLOW MEDIUM REMOVAL and other START
+  STOP UNIT forms answer good status. Other disks only answer.
+- `eject` sends BLKRRPART right after its SCSI eject. On a disk that was powered off,
+  `blockdev::reread` answers `ENODEV` and keeps the partition list. An empty list there made
+  the rescan announce the removal of `sdX` alone, and udisks2 kept a stale `sdX1`, which
+  Places showed under "Devices".
+- `blockdev::eject` remembers the disks it powered off, so udisks2's PowerOff
+  (START STOP UNIT, then `remove`) powers a stick off once.
+
+Review 1 changes:
+- `CDROMEJECT` and the `SG_IO` eject and cache flush need a file opened for writing, or
+  `CAP_SYS_RAWIO`, as on Linux. Otherwise they answer `EPERM`.
+- The driver waits at most 10 s for SYNCHRONIZE CACHE and 5 s for START STOP. Other USB disks
+  wait meanwhile.
+- A powered-off root port is normal again once the stick is pulled. A connect change also
+  counts, so a pull and replug between two looks is noticed.
+- A device behind a hub is only forgotten: its hub port stays on. It comes back on a connect
+  change at that port.
+
+Review 2 changes:
+- A stick plugged in again before the rescan after its power-off ran (same number,
+  generation, size and model) was matched with the powered-off disk, and all its I/O failed
+  with `ENODEV`. The rescan now marks every powered-off disk as gone first, so it never pairs
+  with the new listing; usb-driver also stops listing and serving a disk as soon as its
+  power-off is asked, not only once it is done between requests.
+- While the driver powers a stick off (up to 15 s), writes went on being gathered and
+  reported done, and were then thrown away without a word. `blockdev::eject` now writes the
+  gathered runs with the disk's run held, marks the disk as being powered off before the
+  driver's request, and from then on every read, write and flush of it fails (`ENODEV`)
+  and nothing is gathered. Anything still gathered when the entry goes is logged
+  (`[blockdev] disk N: K KiB of gathered writes lost`), as the `blk-writeback` task does.
+- `SG_IO` SYNCHRONIZE CACHE to a disk that was powered off answers good status (its cache was
+  flushed before the stop). udisks2's PowerOff sends it before START STOP UNIT and `eject`
+  sends none after its eject, so this is only for a second PowerOff or another tool.
+- Host tests (`tests/host-t33`): `a_stick_plugged_in_again_before_the_rescan_is_a_new_disk`,
+  `writes_while_a_stick_is_powered_off_fail_instead_of_being_lost`,
+  `past_the_shared_limit_the_oldest_sticks_writes_go_out`; `tests/host-t28` (SYNCHRONIZE
+  CACHE after the eject); `tests/host-t32` (the second shutdown after a flush that timed out).
+
+So Dolphin's eject, `udisksctl power-off -b /dev/sdX` or `eject /dev/sdX` makes the stick leave
+`lsblk`. Linux keeps an ejected stick's empty `sdX`. On Hydra the stick is gone until it is
+unplugged and plugged in again. Host tests: `tests/host-t28`
+`eject_through_sg_io_powers_usb_disks_off`, `cdromeject_powers_usb_disks_off`.
+
+VM test `tools/usbdrives/usb-eject-test.sh` (guest side `eject-check.sh`):
+1. `eject -v /dev/sdb` → "SCSI eject succeeded", and the stick leaves `lsblk`.
+2. The stick is pulled and plugged in again over QMP → it is back.
+3. udisks2's `Drive.Eject` over D-Bus → gone again.
+Result: USB-EJECT-TEST OK. The KDE test `tools/automount/kde-plug-test.sh` checks the same
+through Dolphin's eject ("after eject: USB disks 0").

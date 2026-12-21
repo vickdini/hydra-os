@@ -1054,6 +1054,11 @@ pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize
         return install(FileDescriptor::Device(super::devices::uevent_file(&abs)?), flags);
     }
     // wave16 GM end
+    // w23-u: a USB device's `remove` written powers the disk off (udisks2's PowerOff)
+    if flags & (O_PATH | O_EXCL) == 0 && acc == O_WRONLY && abs.starts_with("/sys/devices/") && abs.ends_with("/remove") && resolve(base, path, true).is_ok() {
+        super::landlock::check_at(&raw, 0, false, true, open_rights(flags, false, false))?;
+        return install(FileDescriptor::Device(super::devices::remove_file(&abs)?), flags);
+    }
     // Device control for the devices Hydra serves by name
     if flags & O_PATH == 0 {
         if let Some((major, minor)) = named_device(&abs) {

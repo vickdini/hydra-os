@@ -394,3 +394,90 @@ fn proc_partitions_text() {
     let name = fake::with_disk(d, |x| x.disk.name.clone());
     assert!(full.contains(&format!(" {}\n", name)) && full.contains(&format!(" {}1\n", name)), "{full}");
 }
+
+// w23-u: a USB stick does not discard (Linux: queue/discard_max_bytes 0, EOPNOTSUPP), so
+// mkfs.exfat goes on at once instead of zeros written over the whole stick; BLKZEROOUT still
+// writes zeros, and other disks still take BLKDISCARD as zeros
+#[test]
+fn removable_disks_refuse_discard() {
+    let d = disk();
+    fake::with_disk(d, |fd| {
+        fd.disk.removable = true;
+        fd.data[..512].fill(0xAA);
+    });
+    let f = open(d, 0, 2);
+    let mut range = [0u64, 512];
+    assert_eq!(f.ioctl(0x1277, p(&mut range)), -95);
+    assert_eq!(f.ioctl(0x127D, p(&mut range)), -95);
+    assert_eq!(fake::with_disk(d, |fd| fd.data[0]), 0xAA);
+    assert_eq!(f.ioctl(0x127F, p(&mut range)), 0);
+    assert_eq!(fake::with_disk(d, |fd| fd.data[0]), 0);
+    let e = disk();
+    let g = open(e, 0, 2);
+    assert_eq!(g.ioctl(0x1277, p(&mut range)), 0);
+}
+
+// w23-u: `eject` (udisks2's Eject) sends START STOP UNIT with LoEj through SG_IO: a USB disk
+// is powered off (`blockdev::eject`); a stop without LoEj, PREVENT ALLOW and other disks'
+// START STOP UNIT only answer
+#[test]
+fn eject_through_sg_io_powers_usb_disks_off() {
+    use hydra_hosttests_t28::ipc::protocol::ENDPOINT_USB_DISK;
+    let sg = |f: &Arc<dyn CharDevice>, cdb: [u8; 6]| {
+        let mut cdb = cdb;
+        let mut h = [0u8; 88];
+        h[0..4].copy_from_slice(&(b'S' as i32).to_le_bytes());
+        h[4..8].copy_from_slice(&(-1i32).to_le_bytes());
+        h[8] = 6;
+        h[24..32].copy_from_slice(&p(&mut cdb).to_le_bytes());
+        f.ioctl(0x2285, p(&mut h))
+    };
+    let usb = disk();
+    fake::with_disk(usb, |fd| {
+        fd.disk.removable = true;
+        fd.disk.endpoint = ENDPOINT_USB_DISK;
+        fd.disk.unit = 1;
+    });
+    let ata = disk();
+    let f = open(usb, 0, 2);
+    let g = open(ata, 0, 2);
+    fake::DISK_OPS.with_borrow_mut(|v| v.clear());
+    // (review 1: the eject and the cache flush not through a read-only file)
+    let ro = open(usb, 0, 0);
+    assert_eq!(sg(&ro, [0x1B, 0, 0, 0, 0x02, 0]), -1);
+    assert_eq!(sg(&ro, [0x35, 0, 0, 0, 0, 0]), -1);
+    assert_eq!(sg(&ro, [0x1E, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(fake::DISK_OPS.with_borrow(|v| v.clone()), Vec::<String>::new());
+    assert_eq!(sg(&f, [0x1E, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(sg(&f, [0x1B, 0, 0, 0, 0x00, 0]), 0);
+    assert_eq!(sg(&f, [0x1B, 0, 0, 0, 0x01, 0]), 0);
+    assert_eq!(sg(&g, [0x1B, 0, 0, 0, 0x02, 0]), 0);
+    assert_eq!(fake::DISK_OPS.with_borrow(|v| v.clone()), Vec::<String>::new());
+    assert_eq!(sg(&f, [0x1B, 0, 0, 0, 0x02, 0]), 0);
+    assert_eq!(fake::DISK_OPS.with_borrow(|v| v.clone()), vec![format!("eject {usb}")]);
+    fake::DISK_OPS.with_borrow_mut(|v| v.clear());
+    assert_eq!(sg(&g, [0x35, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(fake::DISK_OPS.with_borrow(|v| v.clone()), vec![format!("flush {ata}")]);
+    // (review 2: SYNCHRONIZE CACHE to a disk powered off already: done, nothing sent)
+    fake::DISK_OPS.with_borrow_mut(|v| v.clear());
+    assert_eq!(sg(&f, [0x35, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(fake::DISK_OPS.with_borrow(|v| v.clone()), Vec::<String>::new());
+}
+
+// w23-u: CDROMEJECT on a USB disk powers it off too (eject's first try); not on a partition
+#[test]
+fn cdromeject_powers_usb_disks_off() {
+    use hydra_hosttests_t28::ipc::protocol::ENDPOINT_USB_DISK;
+    let usb = disk();
+    fake::with_disk(usb, |fd| {
+        fd.disk.removable = true;
+        fd.disk.endpoint = ENDPOINT_USB_DISK;
+        fd.disk.unit = 1;
+    });
+    fake::DISK_OPS.with_borrow_mut(|v| v.clear());
+    // (review 1: not through a read-only file)
+    assert_eq!(open(usb, 0, 0).ioctl(0x5309, 0), -1);
+    assert_eq!(open(usb, 1, 2).ioctl(0x5309, 0), ENOTTY);
+    assert_eq!(open(usb, 0, 2).ioctl(0x5309, 0), 0);
+    assert_eq!(fake::DISK_OPS.with_borrow(|v| v.clone()), vec![format!("eject {usb}")]);
+}

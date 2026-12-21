@@ -687,6 +687,14 @@ pub mod console {
 pub mod fs {
     use alloc::sync::Arc;
 
+    /// w23-u: *stub* `arch/power.rs` flushes the disks before the pool commit (none here).
+    pub mod blockdev {
+        pub fn queued_io<R>(f: impl FnOnce() -> R) -> R {
+            f()
+        }
+        pub fn flush_all() {}
+    }
+
     /// w18-d: *stub* the deferred releases of open files (none here).
     pub mod fd {
         pub fn releases_pending() -> bool {

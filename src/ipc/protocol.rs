@@ -577,6 +577,17 @@ pub const MSG_BLOCK_LIST: u32 = 0x2006;
 /// Bytes per disk record of [`MSG_BLOCK_LIST`].
 pub const BLOCK_LIST_RECORD: usize = 128;
 
+// w23-u begin
+/// Protocol label (USB driver): "power off" a USB disk, what Linux does when udisks2 writes
+/// `1` into the USB device's sysfs `remove` (Dolphin's eject, `udisksctl power-off`):
+/// SYNCHRONIZE CACHE and START STOP UNIT (stop), then the device's port is disabled and the
+/// device forgotten (the disk leaves the list as if unplugged; the stick comes back only when
+/// it is plugged in again). `args[3]` the unit (`1 + disk`, with the disk's generation as in
+/// the other requests). Reply ([`MSG_BLOCK_REPLY`]): `args[0]` 0 or a negative errno; a
+/// driver without it answers `-ENOSYS`.
+pub const MSG_BLOCK_EJECT: u32 = 0x2009;
+// w23-u end
+
 // wave15 GD begin: ATA command pass-through (diagnostics stick D1)
 /// Protocol label for one ATA command sent to a disk as it is (SMART, IDENTIFY: the
 /// diagnostics tools' `SG_IO` ATA PASS-THROUGH and `HDIO_DRIVE_CMD`). `args[3]` the unit

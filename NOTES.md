@@ -666,3 +666,63 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
   plan.rs` (first wifi.conf read confirmed; `connect` clears a pending text),
   `tools/network-applet/install-plasma-nm.sh`, `tests/hydra-nm/{run.sh,integration.sh,
   security.sh,agent.c,flood.c}`, `tests/host-w23-n`.
+
+## w23-u (wave 23, group 23-U: USB stick speed, BitLocker entry)
+
+- `src/fs/blockdev.rs` (own: removable-disk write path): `write_buffered` gathers a Linux
+  program's writes to a USB disk (no pool) in runs (`src/fs/wbuf.rs`, pure logic, host crate
+  `tests/host-w23-u`); `read_at` sees them and reads ahead; `write_at`, `flush`,
+  `flush_nowait` (and so `flush_all`/`sync`) write them first; `blk-writeback` task writes
+  runs older than 1 s; `write_report` logs a written device's close; requests to the USB
+  driver at most 240 KiB (`io_max`). Disks of other drivers: unchanged paths.
+- `src/compat/linux/blockdev.rs`: `BlockFile::direct` (`O_DIRECT|O_SYNC|O_DSYNC`) else
+  `write_buffered`; the close logs `write_report`; `BLKDISCARD`/`BLKSECDISCARD` on a removable
+  disk `EOPNOTSUPP` (-95).
+- `src/compat/linux/dm/mod.rs`: a mapping's writes to a disk use `write_buffered` (its
+  flush/close/fsync already call `blockdev::flush`).
+- `tests/host-t28` (shared): fake `blockdev::write_buffered`/`write_report`; test
+  `removable_disks_refuse_discard`.
+- fusefat **hydra4** (`tools/usbdrives/fusefat/apply.py`, `build-fusefat.sh`): no `O_SYNC`,
+  fsync handler, unmount syncs. Deploy (pool AND NUC): `install-usb-drives.sh --deb
+  fusefat_0.3+dfsg-1build2hydra4_amd64.deb d5bdcc59fc8a26cee3c220e64fd664632c7de2c4337a3c0cddc03b9538769d9e`
+  (deb built in a throwaway overlay of /opt/u2604: `scratch/build_fff.sh`; copy in
+  E:\os-140\scratch\w23pay).
+- Tests: `tools/usbdrives/usb-speed-test.sh [slow|fast]` (VM), `tools/usbdrives/speed-check.sh`
+  (guest / NUC, erases the stick). docs/usb-drives.md section 8.
+- Power-off (udisks2 `PowerOff`, Dolphin's eject; docs/usb-drives.md 8.1):
+  `src/ipc/protocol.rs` `MSG_BLOCK_EJECT` 0x2009 (shared, new label); usb-driver
+  (`storage.rs` arm, `main.rs` `eject_pending`/`ejected_ports`/`power_off_pending`/
+  `port_ejected`); `src/fs/blockdev.rs` `eject`;
+  `src/compat/linux/blockdev.rs` CDROMEJECT + SG_IO START STOP UNIT (LoEj) / SYNCHRONIZE
+  CACHE / PREVENT ALLOW (`diag::eject`; Solid calls udisks2 Eject, not PowerOff);
+  `src/compat/linux/hwinfo.rs` USB device
+  `remove` file (0200) + `usb_disk_at`; `src/compat/linux/devices.rs` `remove_file`;
+  `src/compat/linux/vfs.rs` open hook next to the `uevent` one (shared);
+  `userland/drivers/vfs-server/src/calls/rules.rs` `uevent_write` also takes `remove`
+  (shared; test in `tests/host-w10-v1` change.rs).
+- Host fakes (shared): `tests/host-t28` fake `blockdev::eject` + 2 eject tests; `tests/host-t33` task shim
+  `sleep_until_ns`/`exit` (blockdev's writeback code).
+- `tools/automount/kde-plug-test.sh` logs in on the console again after the SDDM login (its
+  PLUGCHK lines were lost) and checks "after eject: USB disks 0" (`plug-check.sh`).
+- NUC: `tools/usbdrives/nuc-w23u.sh HOST install|speed /dev/sdX SERIAL|BYTES|info`.
+- `tools/usbdrives/install-usb-drives.sh` installs `eject` too (udisks2's Eject runs it; it was
+  missing, so Dolphin's eject left the stick powered). VM test `tools/usbdrives/usb-eject-test.sh`.
+- Review 1 (23-U):
+  - H1: `wbuf::Need::TooBig`. A write bigger than a run drains the runs, then goes through `write_direct`; it used to drain forever. Host test `big_unaligned_writes_go_straight`.
+  - M1: `src/arch/power.rs` (shared): `flush_disks` (task `disk-flush`, 15 s at most) runs before the pool commit at power-off and restart. hydra-logind reaches it through reboot(2).
+  - M2: CDROMEJECT and the SG_IO 0x1B eject / 0x35 cache flush need a writable fd or CAP_SYS_RAWIO (`diag::ioctl` takes `write`).
+  - M3: usb-driver `port_ejected` is also cleared on CSC. A hub port is documented as forgotten only.
+  - M4: `blockdev::target` and `wb_eligible` refuse an ejected USB disk (ENODEV).
+  - L1: an earlier write error is kept when a drain stops on EAGAIN.
+  - L3: WbDisk entries are freed at eject and when a disk is gone (empty runs).
+  - L5: eject timeouts are 10 s + 5 s.
+  - L6: `io_count` only runs for USB disks (no IOSTAT lock on the pool path; the WB lock was already skipped there).
+  - L8: `speed-check.sh DEV|- SERIAL|SIZE [MIB]` never picks a disk itself and refuses a non-USB, mounted, swap, ESP, Hydra/ZFS-labelled or pool-labelled disk. `nuc-w23u.sh speed` needs the serial or size.
+  - Memory: `WB_ALL` = 12 MiB across all USB disks.
+- Review 2 (23-U):
+  - M1: `usb_rescan` marks every disk in `EJECTED` as gone before the diff, so a stick plugged in again before the post-eject rescan never pairs with the powered-off entry. usb-driver `disk_dev` hides a disk whose slot is in `eject_pending` (not listed, not served). Host test (t33) `a_stick_plugged_in_again_before_the_rescan_is_a_new_disk`.
+  - M2: `blockdev::eject` drains with the run held, pushes the id into `EJECTING` before `MSG_BLOCK_EJECT` (rolled back on failure), and the driver call goes through `with_target_as(.., eject=true)`. `target` and `wb_eligible`/`wb_hold` refuse an ejecting disk (ENODEV, nothing gathered). Non-empty runs dropped at eject or on a disk change are logged. Host test (t33) `writes_while_a_stick_is_powered_off_fail_instead_of_being_lost`.
+  - L: `src/arch/power.rs` (shared) `FLUSH_STATE` idle/running/given-up: a timed-out flush is not waited for again; one that finished starts anew (t32 test extended). `src/arch/trial.rs` (shared): the feeder's own restart calls `tco::reload_long()` before `power::reboot()`.
+  - L: SG_IO 0x35 on a powered-off disk answers 0 (`blockdev::powered_off`, t28 fake added).
+  - L: past `WB_ALL` the oldest disk's runs are drained (`wb_try_hold`, no waiting); otherwise the writer's own. Host test (t33) `past_the_shared_limit_the_oldest_sticks_writes_go_out`.
+  - L: `speed-check.sh [--force]` refuses a disk where `blkid -p` finds a file system/signature or a `-FVE-FS-` BitLocker signature (its own SPEEDFAT/SPEEDEXF excepted); `nuc-w23u.sh HOST speed DEV EXP [--force]`. Documented in docs/usb-drives.md §8.
