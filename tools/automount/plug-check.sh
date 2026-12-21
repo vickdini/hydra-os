@@ -45,12 +45,16 @@ bitlk)
   o "file manager on it: $(pgrep -af dolphin | grep -c BITLKSTICK)"
   o "internal mounted: $(grep -c "^$(blkid -L INTERNALFS) " /proc/self/mounts)"
   # (w23-u: the UDisks2 drive calls of the eject that follows, for the diagnosis below)
+  lsblk -dnpo NAME,TRAN | awk '$2=="usb"{print $1}' | head -1 > /tmp/w23stick
   (timeout 120 dbus-monitor --system "interface='org.freedesktop.UDisks2.Drive'" "type='error'" > /tmp/w23mon.txt 2>&1 &);;
 ejected)
   # after the stick's eject in Dolphin's Places panel: unmounted and locked (no mapping)
   o "after eject: mounted $(mnt /run/media/hydra/BITLKSTICK), mappings '$(ls /dev/mapper | grep -v control | tr '\n' ' ')'"
   # w23-u: and powered off (udisks2's PowerOff through the USB device's sysfs `remove`)
   o "after eject: USB disks $(lsblk -dn -o TRAN | grep -c usb)"
+  # (and udisks2 has no object of it left: Places would show a stale entry)
+  st=$(basename "$(cat /tmp/w23stick 2>/dev/null)")
+  o "after eject: udisks objects of the stick: $(gdbus introspect --system --dest org.freedesktop.UDisks2 --object-path /org/freedesktop/UDisks2/block_devices 2>/dev/null | grep -cE "node ${st:-none}[0-9]*( |$)")"
   # (when it stayed: the drive's properties Solid looks at, and udisks2's Eject called as the
   # session's user, its answer)
   if lsblk -dn -o TRAN | grep -q usb; then

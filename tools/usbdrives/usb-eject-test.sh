@@ -50,6 +50,8 @@ chk() { echo "$L" | grep -q "$1" || { echo "missing: $1"; ok=0; }; }
 chk "before eject: USB disks 1"
 chk "eject rc 0"
 chk "after eject: USB disks 0"
+chk "after eject: left of sd[a-z]*: sysfs 0, udisks 0"
 chk "after replug: USB disks 1"
 chk "after udisks Eject: USB disks 0"
+chk "after udisks Eject: left of sd[a-z]*: sysfs 0, udisks 0"
 [ $ok = 1 ] && echo "USB-EJECT-TEST OK" || echo "USB-EJECT-TEST FAIL"

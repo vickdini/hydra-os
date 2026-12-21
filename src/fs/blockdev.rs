@@ -1417,7 +1417,10 @@ pub fn usb_rescan() -> Option<(Vec<usize>, Vec<usize>)> {
 /// busy (as Linux answers for a disk with a partition in use).
 pub fn reread(idx: usize) -> Result<(), i64> {
     let d = disk(idx).ok_or(ENODEV)?;
-    if d.gone {
+    // (w23-u: nor one powered off by `eject`, whose rescan has not run yet: `eject` asks for a
+    // rescan right after its SCSI eject; an empty table here would make that rescan announce
+    // the disk's removal without its partitions, and udisks2 kept a stale `sdX1`)
+    if d.gone || EJECTED.lock().contains(&d.id) {
         return Err(ENODEV); // wave16 GM
     }
     if d.pool.is_some() {

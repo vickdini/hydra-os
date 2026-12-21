@@ -493,6 +493,10 @@ which Solid ignores. (The 23-U KDE test watched the system bus: Dolphin's eject 
   (Hydra's `eject` reports "CD-ROM eject command failed" and then uses SCSI.)
 - `SG_IO` SYNCHRONIZE CACHE flushes the disk. PREVENT ALLOW MEDIUM REMOVAL and other START
   STOP UNIT forms answer good status. Other disks only answer.
+- `eject` sends BLKRRPART right after its SCSI eject. On a disk that was powered off,
+  `blockdev::reread` answers `ENODEV` and keeps the partition list. An empty list there made
+  the rescan announce the removal of `sdX` alone, and udisks2 kept a stale `sdX1`, which
+  Places showed under "Devices".
 - `blockdev::eject` remembers the disks it powered off, so udisks2's PowerOff
   (START STOP UNIT, then `remove`) powers a stick off once.
 
