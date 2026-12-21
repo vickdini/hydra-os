@@ -5,9 +5,10 @@
 #   install    copies install-usb-drives.sh and fusefat hydra4 (DEB=PATH, default
 #              scratch/w23pay/fusefat_0.3+dfsg-1build2hydra4_amd64.deb) and installs it
 #              (install-usb-drives.sh --deb ...; last line HYDRA-USB-DRIVES OK)
-#   speed DEV EXP  runs speed-check.sh on the stick DEV (e.g. /dev/sdb): ERASES IT. A person plugs
-#              in a stick that may be wiped; EXP is its serial or size in bytes from `info`.
-#              Refused: not USB, anything mounted, an ESP, a Hydra/ZFS/pool label, EXP not matching
+#   speed DEV EXP [--force]  runs speed-check.sh on the stick DEV (e.g. /dev/sdb): ERASES IT. A
+#              person plugs in a stick that may be wiped; EXP is its serial or size in bytes from
+#              `info`. Refused: not USB, anything mounted, an ESP, a Hydra/ZFS/pool label, EXP not
+#              matching; without --force also a file system or BitLocker volume on it (review 2)
 #   info       the USB disks, the kernel's "[blockdev] ... closed after writing" and eject/power-off lines, fusefat's
 #              version
 set -u
@@ -31,10 +32,12 @@ speed)
     EXP=${4:?speed needs the stick's serial or size in bytes as info lists it (lsblk -dbo NAME,TRAN,SIZE,SERIAL)}
     [[ $DEV =~ ^/dev/sd[a-z]+$ ]] || { echo "$DEV: give the whole disk, /dev/sdX"; exit 1; }
     [[ $EXP =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "$EXP: a serial or a size in bytes"; exit 1; }
+    F=; [ "${5:-}" = --force ] && F=--force
     put "$TREE/tools/usbdrives/speed-check.sh"
     # (speed-check.sh refuses a non-USB disk, one with anything mounted, an ESP, a Hydra/ZFS
-    # label or the pool's label, and one whose serial and size both differ from EXP)
-    $RUN "$H" "sudo bash ~/w23u/speed-check.sh $DEV $EXP 200 2>&1 | grep -E '^SPEED'; sudo dmesg 2>/dev/null | grep 'closed after writing' | tail -12"
+    # label or the pool's label, one whose serial and size both differ from EXP, and (review
+    # 2) without --force one holding a file system or a BitLocker volume)
+    $RUN "$H" "sudo bash ~/w23u/speed-check.sh $F $DEV $EXP 200 2>&1 | grep -E '^SPEED'; sudo dmesg 2>/dev/null | grep 'closed after writing' | tail -12"
     ;;
 info)
     $RUN "$H" "lsblk -o NAME,TRAN,SIZE,MODEL,FSTYPE,MOUNTPOINT; lsblk -dbo NAME,TRAN,SIZE,SERIAL; dpkg-query -W fusefat; sudo dmesg 2>/dev/null | grep -E 'closed after writing|gathered writes|ejected:|power-off asked|powered off' | tail -20"

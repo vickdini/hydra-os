@@ -742,7 +742,9 @@ impl Xhci {
     /// The device of USB disk `disk`.
     fn disk_dev(&self, disk: usize) -> Option<usize> {
         let slot = *self.disks.get(disk)?;
-        if slot == 0 {
+        // (w23-u review 2: a disk waiting to be powered off is not listed or served any more:
+        // a look at the list meanwhile must not find it again as a new disk)
+        if slot == 0 || self.eject_pending.contains(&slot) {
             return None;
         }
         self.dev_of_slot(slot).filter(|&di| self.devices[di].msd.is_some())

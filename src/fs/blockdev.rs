@@ -502,6 +502,11 @@ fn write_blocks(endpoint: u32, unit: u64, block: u64, data: &[u8]) -> Result<(),
 
 /// Endpoint, unit and size of disk `idx`.
 fn target(idx: usize) -> Result<(u32, u64, u64), i64> {
+    target_as(idx, false)
+}
+
+/// [`target`]; `eject` true: also a disk being powered off ([`eject`]'s own request).
+fn target_as(idx: usize, eject: bool) -> Result<(u32, u64, u64), i64> {
     let d = DISKS.lock();
     let d = d.get(idx).ok_or(ENODEV)?;
     if d.gone {
@@ -509,7 +514,8 @@ fn target(idx: usize) -> Result<(u32, u64, u64), i64> {
     }
     // (w23-u review 1: a USB disk powered off by `eject` takes no more requests: they would
     // only fail later, a gathered write's error lost at close)
-    if d.endpoint == crate::ipc::protocol::ENDPOINT_USB_DISK && EJECTED.lock().contains(&d.id) {
+    // (review 2: and one being powered off: see [`eject`])
+    if d.endpoint == crate::ipc::protocol::ENDPOINT_USB_DISK && (EJECTED.lock().contains(&d.id) || (!eject && EJECTING.lock().contains(&d.id))) {
         return Err(ENODEV);
     }
     Ok((d.endpoint, d.unit, d.bytes))
@@ -530,8 +536,13 @@ fn with_target<R>(idx: usize, f: impl FnMut(u32, u64) -> Result<R, i64>) -> Resu
 
 /// [`with_target`]; `wait` false: no waiting for the driver or a rescan (one try, `EAGAIN`
 /// while the USB driver is away or restarted).
-fn with_target_in<R>(idx: usize, wait: bool, mut f: impl FnMut(u32, u64) -> Result<R, i64>) -> Result<R, i64> {
-    let (ep, unit, _) = target(idx)?;
+fn with_target_in<R>(idx: usize, wait: bool, f: impl FnMut(u32, u64) -> Result<R, i64>) -> Result<R, i64> {
+    with_target_as(idx, wait, false, f)
+}
+
+/// [`with_target_in`]; `eject` true: [`eject`]'s own request (see [`target_as`]).
+fn with_target_as<R>(idx: usize, wait: bool, eject: bool, mut f: impl FnMut(u32, u64) -> Result<R, i64>) -> Result<R, i64> {
+    let (ep, unit, _) = target_as(idx, eject)?;
     if ep != crate::ipc::protocol::ENDPOINT_USB_DISK {
         return f(ep, unit);
     }
@@ -766,7 +777,7 @@ static WB_TASK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool:
 fn wb_eligible(idx: usize) -> Option<u64> {
     let d = DISKS.lock();
     let d = d.get(idx)?;
-    (d.endpoint == crate::ipc::protocol::ENDPOINT_USB_DISK && d.pool.is_none() && !d.gone && !EJECTED.lock().contains(&d.id)).then_some(d.id)
+    (d.endpoint == crate::ipc::protocol::ENDPOINT_USB_DISK && d.pool.is_none() && !d.gone && !ejected(d.id)).then_some(d.id)
 }
 
 /// Disk `idx`'s run held by this task: no other task reads, writes or flushes the disk
@@ -791,6 +802,12 @@ fn wb_hold(idx: usize, create: bool) -> Option<WbGuard> {
     loop {
         {
             let mut w = WB.lock();
+            // (w23-u review 2: a disk being powered off meanwhile gathers nothing more: its
+            // writes go straight to it, and fail (`ENODEV`), instead of waiting here and then
+            // being lost)
+            if ejected(id) {
+                return None;
+            }
             match w.iter().position(|e| e.idx == idx) {
                 None if !create => return None,
                 None => {
@@ -800,6 +817,9 @@ fn wb_hold(idx: usize, create: bool) -> Option<WbGuard> {
                 Some(p) if !w[p].busy => {
                     if w[p].id != id {
                         // (another disk now: the pulled one's writes are lost with it)
+                        if !w[p].runs.is_empty() {
+                            crate::kprintln!("[blockdev] disk {}: {} KiB of gathered writes lost (the disk was pulled out)", idx, w[p].runs.bytes() / 1024);
+                        }
                         w[p] = WbDisk { idx, id, runs: wb_runs(), ahead: super::wbuf::Ahead::new(), busy: false, since: 0, err: 0 };
                         if !create {
                             return None;
@@ -819,6 +839,17 @@ fn wb_hold(idx: usize, create: bool) -> Option<WbGuard> {
             crate::task::sleep_until_ns(crate::arch::pit::now_ns() + 250_000);
         }
     }
+}
+
+/// Takes disk `idx`'s run if it holds gathered writes and no task has it (no waiting).
+fn wb_try_hold(idx: usize) -> Option<WbGuard> {
+    let mut w = WB.lock();
+    let e = w.iter_mut().find(|e| e.idx == idx && !e.busy && !e.runs.is_empty())?;
+    if ejected(e.id) {
+        return None;
+    }
+    e.busy = true;
+    Some(WbGuard { idx })
 }
 
 fn wb_runs() -> super::wbuf::Runs {
@@ -946,10 +977,22 @@ pub fn write_buffered(idx: usize, offset: u64, data: &[u8]) -> Result<usize, i64
         wb_drain(&g)?;
         return write_direct(idx, offset, data);
     }
-    // (review 1: all disks together hold at most WB_ALL: past it, this disk's runs go out
-    // first; the others' within a second)
+    // (review 1: all disks together hold at most WB_ALL: past it, review 2: the runs of the
+    // disk that gathered first go out (taken only if no task holds them, never waited for:
+    // two writers could wait for each other's disk); this disk's when that is this one or
+    // busy)
     if WB.lock().iter().map(|e| e.runs.bytes()).sum::<usize>() >= WB_ALL {
-        wb_drain(&g)?;
+        let oldest = {
+            let w = WB.lock();
+            w.iter().filter(|e| !e.runs.is_empty()).min_by_key(|e| e.since).map(|e| e.idx)
+        };
+        match oldest.filter(|&o| o != idx).and_then(wb_try_hold) {
+            Some(o) => match wb_drain(&o) {
+                Ok(()) | Err(EAGAIN) => {}
+                Err(e) => wb_with(&o, |w| w.err = e), // (told to that disk's next write or flush)
+            },
+            None => wb_drain(&g)?,
+        }
     }
     loop {
         match wb_with(&g, |e| {
@@ -1085,22 +1128,59 @@ pub fn eject(idx: usize) -> Result<(), i64> {
     if d.endpoint != crate::ipc::protocol::ENDPOINT_USB_DISK || d.pool.is_some() {
         return Err(EINVAL);
     }
-    if let Some(g) = wb_hold(idx, false) {
-        wb_drain(&g)?;
+    // (review 2: the gathered writes written out with the disk's run held, so nothing is
+    // gathered meanwhile; then, still holding it, the disk marked as being powered off before
+    // the driver's request (up to 15 s): from then on every other read or write fails
+    // (`ENODEV`) and none is gathered, so none can be reported done and then lost)
+    let g = wb_hold(idx, false);
+    if let Some(g) = &g {
+        wb_drain(g)?;
     }
-    io_count(idx, |s| s.flushes += 1);
-    with_target(idx, |ep, unit| call(ep, crate::ipc::protocol::MSG_BLOCK_EJECT, [0, 0, 0, unit], |_| {}, |_, _| ()))?;
     {
+        let mut e = EJECTING.lock();
+        if e.contains(&d.id) {
+            return Ok(()); // (another task is powering it off)
+        }
+        e.push(d.id);
+    }
+    drop(g);
+    io_count(idx, |s| s.flushes += 1);
+    let r = with_target_as(idx, true, true, |ep, unit| call(ep, crate::ipc::protocol::MSG_BLOCK_EJECT, [0, 0, 0, unit], |_| {}, |_, _| ()));
+    if r.is_ok() {
         let mut e = EJECTED.lock();
         if e.len() >= 64 {
             e.remove(0);
         }
         e.push(d.id);
     }
-    // (review 1: its gathered-write entry goes, written out above)
-    WB.lock().retain(|e| e.idx != idx || e.busy);
+    EJECTING.lock().retain(|&x| x != d.id);
+    r?;
+    // (review 1: its gathered-write entry goes, written out above; review 2: anything still
+    // in it is said, as the `blk-writeback` task does)
+    WB.lock().retain(|e| {
+        if e.idx != idx || e.busy {
+            return true;
+        }
+        if !e.runs.is_empty() {
+            crate::kprintln!("[blockdev] disk {}: {} KiB of gathered writes lost (the disk was powered off)", idx, e.runs.bytes() / 1024);
+        }
+        false
+    });
     Ok(())
 }
+
+/// Whether disk `idx` was powered off by [`eject`].
+pub fn powered_off(idx: usize) -> bool {
+    disk(idx).is_some_and(|d| EJECTED.lock().contains(&d.id))
+}
+
+/// Whether disk `id` is powered off, or being powered off, by [`eject`].
+fn ejected(id: u64) -> bool {
+    EJECTED.lock().contains(&id) || EJECTING.lock().contains(&id)
+}
+
+/// The disks [`eject`] is powering off now (the driver's request running).
+static EJECTING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// The disks (`Disk::id`) [`eject`] powered off (the newest 64).
 static EJECTED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -1336,6 +1416,20 @@ pub fn usb_rescan() -> Option<(Vec<usize>, Vec<usize>)> {
     let server = service::server_of(ENDPOINT_USB_DISK);
     let (gen, list) = usb_list().ok()?;
     super::usblist::forget_failures(&mut USB_FAILS.lock(), &list, None);
+    // (w23-u review 2: a disk that was powered off is gone, whatever the list says: the same
+    // stick plugged in again before this look must not pair with it, or all its I/O would
+    // stay ENODEV. It is marked gone first and never takes part in the diff below.)
+    let mut removed = Vec::new();
+    {
+        let ejected = EJECTED.lock().clone();
+        let mut all = DISKS.lock();
+        for (i, d) in all.iter_mut().enumerate() {
+            if d.endpoint == ENDPOINT_USB_DISK && !d.gone && ejected.contains(&d.id) {
+                d.gone = true;
+                removed.push(i);
+            }
+        }
+    }
     let known: Vec<(usize, u64, u32)> = DISKS.lock().iter().enumerate().filter(|(_, d)| d.endpoint == ENDPOINT_USB_DISK && !d.gone).map(|(i, d)| (i, d.unit, d.usb_gen)).collect();
     let pairs: Vec<(u64, u32)> = known.iter().map(|k| (k.1, k.2)).collect();
     let (mut gone, mut new) = usb_diff(&pairs, &list);
@@ -1359,7 +1453,6 @@ pub fn usb_rescan() -> Option<(Vec<usize>, Vec<usize>)> {
             new.retain(|&x| x != n);
         }
     }
-    let mut removed = Vec::new();
     {
         let mut all = DISKS.lock();
         for &g in &gone {

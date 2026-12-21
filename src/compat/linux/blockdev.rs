@@ -866,6 +866,9 @@ mod diag {
             // with CAP_SYS_RAWIO, as Linux)
             0x35 | 0x1B if !write && !rawio() => return EPERM,
             0x1E => {}
+            // (review 2: a disk powered off already has nothing to write: done, as its
+            // cache was flushed before it was stopped)
+            0x35 if blockdev::powered_off(disk) => {}
             0x35 => {
                 if blockdev::queued_io(|| blockdev::flush(disk)).is_err() {
                     return EIO;

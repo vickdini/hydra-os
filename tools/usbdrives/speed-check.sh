@@ -1,12 +1,15 @@
 #!/bin/bash
-# speed-check.sh DEV EXPECT [MIB]: USB stick speed inside Hydra's Ubuntu root, as root (wave 23,
+# speed-check.sh [--force] DEV EXPECT [MIB]: USB stick speed inside Hydra's Ubuntu root, as root (wave 23,
 # group 23-U). Guest side of tools/usbdrives/usb-speed-test.sh; also runs on the NUC over
 # SSH. It ERASES the stick DEV (/dev/sdX; or "-": the USB disk whose serial is EXPECT).
 # EXPECT is the stick's serial or its size in bytes, as `lsblk -dbo NAME,TRAN,SIZE,SERIAL`
 # shows them: the stick must match it (review 1: this never picks a disk by itself).
 # It refuses a disk that is not on USB, has anything mounted or used as swap, has an EFI
 # system partition, a Hydra or ZFS label, or starts with the Hydra pool's label (the live or
-# boot stick).
+# boot stick). Review 2: it also refuses, unless --force is given, a disk where blkid finds
+# any file system, RAID/LVM member or other known signature (on the disk or a partition), or
+# where a BitLocker volume's "-FVE-FS-" signature is found, other than the FAT32/exFAT
+# file systems this script makes itself (labels SPEEDFAT, SPEEDEXF): data on the stick.
 # Measures, one "SPEED <what> <seconds> <MB/s>" line each:
 #   dd 200 MiB to the raw disk with oflag=direct, and buffered with conv=fsync; read back with
 #   iflag=direct; mkfs.fat -F32 -v -I of a partition over the whole stick (GParted's command);
@@ -16,11 +19,13 @@
 # The kernel log has a "[blockdev] sdX...: closed after writing" line per writer with its
 # disk request counts (dmesg, or the serial log in a VM).
 set -u
+FORCE=0
+[ "${1:-}" = --force ] && { FORCE=1; shift; }
 DEV=${1:-}
 EXPECT=${2:-}
 MIB=${3:-200}
 no() { echo "SPEED-CHECK no: $*"; exit 2; }
-[ -n "$DEV" ] && [ -n "$EXPECT" ] || no "usage: speed-check.sh DEV|- SERIAL|SIZE [MIB] (lsblk -dbo NAME,TRAN,SIZE,SERIAL)"
+[ -n "$DEV" ] && [ -n "$EXPECT" ] || no "usage: speed-check.sh [--force] DEV|- SERIAL|SIZE [MIB] (lsblk -dbo NAME,TRAN,SIZE,SERIAL)"
 if [ "$DEV" = - ]; then
     DEV=$(lsblk -dnpo NAME,TRAN,SERIAL | awk -v s="$EXPECT" '$2=="usb" && $3==s {print $1}')
     [ "$(echo "$DEV" | grep -c .)" = 1 ] || no "not exactly one USB disk with serial $EXPECT"
@@ -38,6 +43,15 @@ for n in $(lsblk -nrpo NAME "$DEV"); do
     [ "$pt" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b ] || [ "$pt" = 0xef ] && no "$n is an EFI system partition"
     lsblk -dno LABEL,PARTLABEL,FSTYPE "$n" | grep -qiE 'hydra|zfs' && no "$n has a Hydra or ZFS label: $(lsblk -dno LABEL,PARTLABEL,FSTYPE "$n" | tr -s ' ')"
     [ "$(head -c 8 "$n" 2>/dev/null)" = HYDRAZF2 ] && no "$n starts with the Hydra pool's label"
+    # (review 2: data on it; the file systems of an earlier run of this script are not data)
+    if [ $FORCE = 0 ]; then
+        what=$(blkid -p -o export "$n" 2>/dev/null | grep -E '^(TYPE|LABEL)=' | tr '\n' ' ')
+        case "$what" in
+            "" | "TYPE=vfat LABEL=SPEEDFAT " | "LABEL=SPEEDFAT TYPE=vfat " | "TYPE=exfat LABEL=SPEEDEXF " | "LABEL=SPEEDEXF TYPE=exfat ") ;;
+            *) no "$n holds data ($what): give --force to erase it all the same" ;;
+        esac
+        [ "$(dd if="$n" bs=1 skip=3 count=8 status=none 2>/dev/null | tr -d '\0')" = -FVE-FS- ] && no "$n is a BitLocker volume: give --force to erase it all the same"
+    fi
 done
 P1=${DEV}1
 M=/run/speedcheck

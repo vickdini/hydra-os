@@ -414,8 +414,20 @@ Three more costs showed up in the measurements:
     the kernel loop forever.
   - All USB disks together hold at most 12 MiB. Past that, a write sends its own disk's runs
     out first. With at most 8 USB disks this bounds the memory at 16 MiB plus read-ahead.
+    (Review 2: the runs of the disk that gathered first go out instead, when no other task
+    holds them; they are taken without waiting, so two writers never wait for each other's
+    disk. Its own runs go out when that disk is the writer's own or busy. A failure is told to
+    that disk's next write or flush.)
   - Restart and power-off flush every disk but the pool's before the pool commit. This waits
-    15 s at most, so a dead stick cannot hold the shutdown.
+    15 s at most, so a dead stick cannot hold the shutdown. (Review 2: a flush that did not
+    finish in time is not waited for again by a second shutdown or restart; one that finished
+    is started anew.) Watchdog: an orderly restart or power-off disarms the TCO watchdog only
+    after the pool commit, so the flush (15 s at most) and the commit (30 s at most) run
+    while the feeder task still feeds it every 2 s; even with no feeding they take 45 s, less
+    than the default `watchdogtime` of 60 s (a `watchdogtime` under about 50 s could reset a
+    machine whose stick and pool both hang). The feeder's own restart of a trial that did not
+    come up (`src/arch/trial.rs`) feeds no more: it now reloads the watchdog with its longest
+    time (about 20 minutes) before the restart, not only after the commit.
   - A disk that was powered off (ejected) takes no more requests (`ENODEV`).
 - **Read-ahead**: a read smaller than 120 KiB that continues the previous read of the disk
   fetches 240 KiB; any write to the disk drops it.
@@ -432,6 +444,18 @@ Three more costs showed up in the measurements:
 **Numbers** (`tools/usbdrives/usb-speed-test.sh slow`: QEMU usb-storage on xHCI, the stick's
 file throttled like a cheap USB 2 stick: 250 requests/s, 12 MB/s written, 30 MB/s read;
 guest side `tools/usbdrives/speed-check.sh`, which also runs on the NUC):
+
+**`speed-check.sh` erases the stick it is given.** It picks the disk only from what it is
+told: `DEV` (or `-` with a serial) and the expected serial or size. A disk that matches by
+size alone is enough, so give the serial where the stick has one. It refuses a disk that is
+not a whole USB disk, has anything mounted or used as swap, has an EFI system partition, a
+Hydra or ZFS label, or the pool's label at its start. Since review 2 it also refuses a disk
+where `blkid -p` finds any file system or other signature, on the disk or a partition, or
+where a BitLocker volume's `-FVE-FS-` signature is (blkid's own BitLocker probe needs
+util-linux 2.33 or newer), unless `--force` is given (`speed-check.sh --force DEV EXPECT`,
+`nuc-w23u.sh HOST speed DEV EXP --force`). The FAT32 and exFAT file systems it makes itself
+(labels `SPEEDFAT`, `SPEEDEXF`) do not count, so it can run again on the same stick. A disk
+with no signature it knows (raw data, an unknown file system) is wiped without asking.
 
 | what | before | after |
 |---|---|---|
@@ -520,6 +544,26 @@ Review 1 changes:
   counts, so a pull and replug between two looks is noticed.
 - A device behind a hub is only forgotten: its hub port stays on. It comes back on a connect
   change at that port.
+
+Review 2 changes:
+- A stick plugged in again before the rescan after its power-off ran (same number,
+  generation, size and model) was matched with the powered-off disk, and all its I/O failed
+  with `ENODEV`. The rescan now marks every powered-off disk as gone first, so it never pairs
+  with the new listing; usb-driver also stops listing and serving a disk as soon as its
+  power-off is asked, not only once it is done between requests.
+- While the driver powers a stick off (up to 15 s), writes went on being gathered and
+  reported done, and were then thrown away without a word. `blockdev::eject` now writes the
+  gathered runs with the disk's run held, marks the disk as being powered off before the
+  driver's request, and from then on every read, write and flush of it fails (`ENODEV`)
+  and nothing is gathered. Anything still gathered when the entry goes is logged
+  (`[blockdev] disk N: K KiB of gathered writes lost`), as the `blk-writeback` task does.
+- `SG_IO` SYNCHRONIZE CACHE to a disk that was powered off answers good status (its cache was
+  flushed before the stop). udisks2's PowerOff sends it before START STOP UNIT and `eject`
+  sends none after its eject, so this is only for a second PowerOff or another tool.
+- Host tests (`tests/host-t33`): `a_stick_plugged_in_again_before_the_rescan_is_a_new_disk`,
+  `writes_while_a_stick_is_powered_off_fail_instead_of_being_lost`,
+  `past_the_shared_limit_the_oldest_sticks_writes_go_out`; `tests/host-t28` (SYNCHRONIZE
+  CACHE after the eject); `tests/host-t32` (the second shutdown after a flush that timed out).
 
 So Dolphin's eject, `udisksctl power-off -b /dev/sdX` or `eject /dev/sdX` makes the stick leave
 `lsblk`. Linux keeps an ejected stick's empty `sdX`. On Hydra the stick is gone until it is

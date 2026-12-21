@@ -456,8 +456,12 @@ fn eject_through_sg_io_powers_usb_disks_off() {
     assert_eq!(sg(&f, [0x1B, 0, 0, 0, 0x02, 0]), 0);
     assert_eq!(fake::DISK_OPS.with_borrow(|v| v.clone()), vec![format!("eject {usb}")]);
     fake::DISK_OPS.with_borrow_mut(|v| v.clear());
+    assert_eq!(sg(&g, [0x35, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(fake::DISK_OPS.with_borrow(|v| v.clone()), vec![format!("flush {ata}")]);
+    // (review 2: SYNCHRONIZE CACHE to a disk powered off already: done, nothing sent)
+    fake::DISK_OPS.with_borrow_mut(|v| v.clear());
     assert_eq!(sg(&f, [0x35, 0, 0, 0, 0, 0]), 0);
-    assert_eq!(fake::DISK_OPS.with_borrow(|v| v.clone()), vec![format!("flush {usb}")]);
+    assert_eq!(fake::DISK_OPS.with_borrow(|v| v.clone()), Vec::<String>::new());
 }
 
 // w23-u: CDROMEJECT on a USB disk powers it off too (eject's first try); not on a partition

@@ -737,7 +737,15 @@ pub mod blockdev {
     pub fn eject(idx: usize) -> Result<(), i64> {
         fail(idx)?;
         op(format!("eject {idx}"));
+        POWERED_OFF.with_borrow_mut(|p| p.push(idx));
         Ok(())
+    }
+    thread_local! {
+        static POWERED_OFF: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    /// w23-u review 2: *mirror* (the disks [`eject`] powered off)
+    pub fn powered_off(idx: usize) -> bool {
+        POWERED_OFF.with_borrow(|p| p.contains(&idx))
     }
     pub fn zero_range(idx: usize, offset: u64, len: u64) -> Result<(), i64> {
         fail(idx)?;

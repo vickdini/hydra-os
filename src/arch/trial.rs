@@ -575,6 +575,10 @@ mod hw {
                     if c.trial && stopped == Some(Reason::TrialNotUp) && (!tco::armed() || now.saturating_sub(stopped_at) > (tco::timeout_s() + 60) * 1000) {
                         crate::kprintln!("[trial] restarting to the good kernel");
                         KEEP_ARMED.store(true, Ordering::Release);
+                        // (w23-u review 2: reloaded long before the restart's disk flush (15 s
+                        // at most) and pool commit (30 s at most) too, not only after them:
+                        // this task feeds no more meanwhile)
+                        tco::reload_long();
                         crate::arch::power::reboot();
                     }
                 }
