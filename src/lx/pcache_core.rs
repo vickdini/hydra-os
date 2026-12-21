@@ -387,6 +387,11 @@ impl Cache {
         self.names.sets * WAYS
     }
 
+    /// wave23 23-D: attribute entries the tables hold at most.
+    pub fn attr_capacity(&self) -> usize {
+        self.attrs.sets * WAYS
+    }
+
     /// Bytes held by the tables.
     pub fn bytes(&self) -> usize {
         (self.names.words.len() + self.attrs.words.len() + self.links.words.len() + self.dirgen.len()) * 8
@@ -708,24 +713,40 @@ impl Cache {
             return 0;
         };
         let mut st = self.w.lock();
-        if hdr_mnt != mnt_now {
-            self.stats.refused.fetch_add(1, Ordering::Relaxed);
+        if !self.fill_mnt(hdr_mnt, mnt_now) {
             return 0;
-        }
-        if self.mnt_gen.load(Ordering::Acquire) != mnt_now {
-            // (another mount table: everything goes)
-            self.names_epoch.fetch_add(1, Ordering::AcqRel);
-            self.attrs_epoch.fetch_add(1, Ordering::AcqRel);
-            self.mnt_gen.store(mnt_now, Ordering::Release);
         }
         if root != 0 {
             self.root.store(root, Ordering::Release);
         }
+        self.take(&mut st, recs, gen32).unwrap_or(0)
+    }
+
+    /// (The writer lock held.) Whether a fill made for mount table generation `hdr_mnt` may
+    /// go in, the table being at `mnt_now`; the entries become that table's (another table:
+    /// everything goes).
+    fn fill_mnt(&self, hdr_mnt: u64, mnt_now: u64) -> bool {
+        if hdr_mnt != mnt_now {
+            self.stats.refused.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if self.mnt_gen.load(Ordering::Acquire) != mnt_now {
+            self.names_epoch.fetch_add(1, Ordering::AcqRel);
+            self.attrs_epoch.fetch_add(1, Ordering::AcqRel);
+            self.mnt_gen.store(mnt_now, Ordering::Release);
+        }
+        true
+    }
+
+    /// (The writer lock held.) Takes records `recs` of a fill whose call started at
+    /// generation `gen32`, each unless a forget since then touched it: the records taken;
+    /// `None` when more than [`RING`] forgets came in between (nothing taken).
+    fn take<'a>(&self, st: &mut WState, recs: impl IntoIterator<Item = Rec<'a>>, gen32: u64) -> Option<usize> {
         let now = self.gen.load(Ordering::Acquire);
         let since = (now as u32).wrapping_sub(gen32 as u32) as usize;
         if since >= RING {
             self.stats.refused.fetch_add(1, Ordering::Relaxed);
-            return 0;
+            return None;
         }
         let mut taken = 0;
         for r in recs {
@@ -735,15 +756,45 @@ impl Cache {
                 continue;
             }
             match r {
-                Rec::Name { dir, name, child } => self.put_name(&mut st, dir, name, child),
-                Rec::Attr(a) => self.put_attr(&mut st, &a),
-                Rec::Link { ino, target } => self.put_link(&mut st, ino, target),
+                Rec::Name { dir, name, child } => self.put_name(st, dir, name, child),
+                Rec::Attr(a) => self.put_attr(st, &a),
+                Rec::Link { ino, target } => self.put_link(st, ino, target),
             }
             taken += 1;
         }
         self.stats.filled.fetch_add(taken as u64, Ordering::Relaxed);
-        taken
+        Some(taken)
     }
+
+    // wave23 23-D begin: readdir-plus
+    /// Takes a listing of directory `dir` (readdir-plus: its entries' names, attributes and
+    /// link targets, `docs/path-cache-design.md` section 8) made by a request that started at
+    /// generation `gen32` with the initial namespace's mount table at `hdr_mnt` (now
+    /// `mnt_now`), with the same rules as [`Self::fill`]: `chunk` entries per hold of the
+    /// writer lock, each hold run through `piece` (the kernel: interrupts off for it only).
+    /// The records taken.
+    pub fn fill_listing(&self, dir: u64, ents: &[Listed<'_>], gen32: u64, hdr_mnt: u64, mnt_now: u64, chunk: usize, piece: &dyn Fn(&dyn Fn())) -> usize {
+        let taken = core::cell::Cell::new(0usize);
+        let stop = core::cell::Cell::new(false);
+        for part in ents.chunks(chunk.max(1)) {
+            if stop.get() {
+                break;
+            }
+            piece(&|| {
+                let mut st = self.w.lock();
+                if !self.fill_mnt(hdr_mnt, mnt_now) {
+                    stop.set(true);
+                    return;
+                }
+                match self.take(&mut st, part.iter().flat_map(|e| e.recs(dir)), gen32) {
+                    Some(n) => taken.set(taken.get() + n),
+                    None => stop.set(true),
+                }
+            });
+        }
+        taken.get()
+    }
+    // wave23 23-D end
 
     // ------------------------------------------------------------------
     // The walk
@@ -966,6 +1017,40 @@ pub enum Rec<'a> {
         target: &'a [u8],
     },
 }
+
+// wave23 23-D begin: readdir-plus
+/// One entry of a directory listing for [`Cache::fill_listing`].
+#[derive(Clone, Copy, Debug)]
+pub struct Listed<'a> {
+    /// Its name, when the cache may keep it (`None`: `.`, `..`, a name another service may
+    /// serve there, a mount point, a long name: only its attributes are kept).
+    pub name: Option<&'a [u8]>,
+    /// Its object.
+    pub child: u64,
+    /// The object's attributes (`ino` = `child`).
+    pub attr: Option<PAttr>,
+    /// A symbolic link's target.
+    pub link: Option<&'a [u8]>,
+}
+
+impl<'a> Listed<'a> {
+    /// Its fill records in directory `dir`.
+    fn recs(&self, dir: u64) -> impl Iterator<Item = Rec<'a>> {
+        let child = self.child;
+        [
+            self.name.map(|name| Rec::Name { dir, name, child: Some(child) }),
+            self.attr.filter(|a| a.ino == child && a.ino != 0).map(Rec::Attr),
+            self.link.filter(|t| t.len() <= LINK_MAX_KEPT && self.attr.is_some_and(|a| a.is_link())).map(|target| Rec::Link { ino: child, target }),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+/// The names other services serve and where (review 1: one source with vfs-server, in the
+/// shared `fsproto.rs`).
+pub use crate::fs::zfs::fsproto::{is_cgroup_file, may_serve, served_under};
+// wave23 23-D end
 
 fn rd64(b: &[u8], o: &mut usize) -> Option<u64> {
     let v = u64::from_le_bytes(b.get(*o..*o + 8)?.try_into().ok()?);

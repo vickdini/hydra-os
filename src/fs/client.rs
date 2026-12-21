@@ -997,6 +997,18 @@ impl ZfsClient {
         with_server(|s| s.readdir(ino, cookie, max))
     }
 
+    // wave23 23-D begin
+    /// [`crate::fs::zfs::ZfsServer::readdir_plus`]: a listing with each entry's attributes.
+    pub fn readdir_plus(ino: u64, cookie: u64, max: usize, budget: usize, flags: u64) -> Result<Vec<crate::fs::zfs::fsproto::PlusEntry>, i64> {
+        with_server(|s| s.readdir_plus(ino, cookie, max, budget, flags))
+    }
+
+    /// Object `name` in directory `dir` (`..`: its parent), not following a link.
+    pub fn lookup_in(dir: u64, name: &[u8]) -> Result<u64, i64> {
+        with_server(|s| s.lookup(dir, name))
+    }
+    // wave23 23-D end
+
     /// Reads the target path bytes of symbolic link inode `ino`.
     ///
     /// # Arguments

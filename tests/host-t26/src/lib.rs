@@ -59,6 +59,9 @@ pub mod lx {
     #[path = "../../../host-w17-a/src/host_adapter.rs"]
     pub mod procview_kernel;
     pub use crate::fake::lx::*;
+    pub mod pcache {
+        include!("../../pcache_stub.rs"); // wave23 23-D
+    }
     // wave13 GKW: *stub* the file service's lookup for the kernel's own path calls
     // (name_to_handle_at, quotactl): no service on the host
     pub mod fileh {

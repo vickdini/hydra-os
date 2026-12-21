@@ -733,3 +733,289 @@ fn deleted_files_data_is_dropped_instead_of_committed() {
     m.kill();
 }
 // wave8 GB end
+
+// wave23 23-D begin: readdir-plus (`FS_READDIR_PLUS`)
+
+fn symlink(dir: u64, name: &str, target: &[u8]) -> u64 {
+    ok(req(FS_SYMLINK, |w| {
+        w.u64(dir);
+        w.bytes(name.as_bytes());
+        w.bytes(target);
+        w.u64(1000);
+        w.u64(1000);
+    }))
+}
+
+/// One readdir-plus request: `(entries, status)`.
+fn plus(dir: u64, cookie: u64, max: u64, budget: u64, flags: u64) -> Vec<PlusEntry> {
+    let r = req(FS_READDIR_PLUS, |w| {
+        w.u64(dir);
+        w.u64(cookie);
+        w.u64(max);
+        w.u64(budget);
+        w.u64(flags);
+    });
+    assert!(r.0 >= 0, "readdir-plus failed: {}", r.0);
+    let mut rd = Reader::new(&r.2);
+    (0..r.1).map(|_| rd.plus_entry()).collect()
+}
+
+/// Every entry of `dir` by plain `FS_READDIR`: (name, ino, dtype, next cookie).
+fn plain_list(dir: u64) -> Vec<(Vec<u8>, u64, u8, u64)> {
+    let mut out = Vec::new();
+    let mut cookie = 0;
+    loop {
+        let r = req(FS_READDIR, |w| {
+            w.u64(dir);
+            w.u64(cookie);
+            w.u64(7);
+        });
+        assert!(r.0 >= 0);
+        if r.1 == 0 {
+            return out;
+        }
+        let mut rd = Reader::new(&r.2);
+        for _ in 0..r.1 {
+            let e = rd.entry();
+            cookie = e.next_cookie;
+            out.push((e.name, e.ino, e.dtype, e.next_cookie));
+        }
+    }
+}
+
+fn same_attr(a: &Attr, b: &Attr) -> bool {
+    (a.ino, a.mode, a.nlink, a.uid, a.gid, a.rdev, a.size, a.blocks) == (b.ino, b.mode, b.nlink, b.uid, b.gid, b.rdev, b.size, b.blocks)
+        && (a.atime, a.mtime, a.ctime, a.generation, a.birth_txg, a.has_xattr) == (b.atime, b.mtime, b.ctime, b.generation, b.birth_txg, b.has_xattr)
+}
+
+/// A directory of files (names of many lengths), a subdirectory, a hard link, a short and a
+/// long symbolic link.
+fn plus_dir() -> (u64, u64, u64) {
+    let r = root();
+    let d = mkdir(r, "plusdir");
+    for i in 0..40 {
+        let f = create(d, &format!("f{}{}", i, "x".repeat(i * 3)));
+        write(f, 0, &pattern(i as u64, i * 100));
+    }
+    let sub = mkdir(d, "sub");
+    let f0 = lookup(d, "f0").unwrap();
+    ok(req(FS_LINK, |w| {
+        w.u64(f0);
+        w.u64(sub);
+        w.bytes(b"hard");
+    }));
+    let short = symlink(d, "short", b"../somewhere/else");
+    let long = symlink(d, "long", "/very/long/target/".repeat(20).as_bytes());
+    (d, short, long)
+}
+
+#[test]
+fn readdir_plus_gives_the_entries_of_readdir_with_their_attributes() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _m = fresh();
+    let (d, short, long) = plus_dir();
+    let want = plain_list(d);
+    let got = plus(d, 0, 10_000, 0, PLUS_ATTRS | PLUS_LINKS);
+    assert_eq!(got.len(), want.len());
+    for (p, w) in got.iter().zip(&want) {
+        assert_eq!((&p.e.name, p.e.ino, p.e.dtype, p.e.next_cookie), (&w.0, w.1, w.2, w.3));
+        let a = p.attr.as_ref().expect("attributes with every entry");
+        assert!(same_attr(a, &getattr(p.e.ino).unwrap()), "{:?}", String::from_utf8_lossy(&p.e.name));
+        if p.e.ino == short {
+            assert_eq!(p.link.as_deref(), Some(&b"../somewhere/else"[..]));
+        } else {
+            assert!(p.link.is_none(), "only an inline link has its target: {:?}", String::from_utf8_lossy(&p.e.name));
+        }
+    }
+    assert!(got.iter().any(|p| p.e.ino == long));
+    // "." and "..": the directory and its parent
+    assert_eq!(got[0].attr.as_ref().unwrap().ino, d);
+    assert_eq!(got[1].attr.as_ref().unwrap().ino, root());
+}
+
+#[test]
+fn readdir_plus_without_flags_sends_no_attributes() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _m = fresh();
+    let (d, _, _) = plus_dir();
+    let got = plus(d, 0, 10_000, 0, 0);
+    assert_eq!(got.len(), plain_list(d).len());
+    assert!(got.iter().all(|p| p.attr.is_none() && p.link.is_none()));
+    // links only: none without the attributes either
+    let got = plus(d, 0, 10_000, 0, PLUS_LINKS);
+    assert!(got.iter().all(|p| p.attr.is_none() && p.link.is_none()));
+}
+
+#[test]
+fn readdir_plus_stops_at_the_dirent_budget() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _m = fresh();
+    let (d, _, _) = plus_dir();
+    let want = plain_list(d);
+    for k in [1usize, 2, 5, 17, want.len()] {
+        let budget: usize = want[..k].iter().map(|w| dirent64_len(w.0.len())).sum();
+        let got = plus(d, 0, 10_000, budget as u64, PLUS_ATTRS);
+        assert_eq!(got.len(), k, "budget {}", budget);
+        // one byte less: one entry less (but never none)
+        let got = plus(d, 0, 10_000, budget as u64 - 1, PLUS_ATTRS);
+        assert_eq!(got.len(), (k - 1).max(1), "budget {}", budget - 1);
+    }
+    // the first entry always comes, even when it alone is past the budget
+    assert_eq!(plus(d, 0, 10_000, 1, PLUS_ATTRS).len(), 1);
+    // max still counts
+    assert_eq!(plus(d, 0, 3, 0, PLUS_ATTRS).len(), 3);
+}
+
+#[test]
+fn readdir_plus_pages_through_a_directory_like_readdir() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _m = fresh();
+    let (d, _, _) = plus_dir();
+    let want = plain_list(d);
+    let mut got = Vec::new();
+    let mut cookie = 0;
+    loop {
+        let b = plus(d, cookie, 1000, 200, PLUS_ATTRS | PLUS_LINKS);
+        if b.is_empty() {
+            break;
+        }
+        cookie = b.last().unwrap().e.next_cookie;
+        got.extend(b.into_iter().map(|p| (p.e.name, p.e.ino, p.e.dtype, p.e.next_cookie)));
+    }
+    assert_eq!(got, want);
+}
+
+#[test]
+fn readdir_plus_of_a_non_directory_fails_as_readdir() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _m = fresh();
+    let (d, short, _) = plus_dir();
+    let r = req(FS_READDIR_PLUS, |w| {
+        for v in [short, 0, 10, 0, PLUS_ATTRS] {
+            w.u64(v);
+        }
+    });
+    let p = req(FS_READDIR, |w| {
+        for v in [short, 0, 10] {
+            w.u64(v);
+        }
+    });
+    assert!(r.0 < 0);
+    assert_eq!(r.0, p.0);
+    let _ = d;
+}
+
+#[test]
+fn readdir_plus_is_not_logged() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _m = fresh();
+    let (d, _, _) = plus_dir();
+    sync();
+    let pending = || ZFS_SERVER.lock().as_ref().unwrap().dmu.has_pending_changes();
+    assert!(!pending());
+    for _ in 0..50 {
+        plus(d, 0, 10_000, 0, PLUS_ATTRS | PLUS_LINKS);
+    }
+    assert!(!pending(), "a listing changed nothing to commit");
+}
+
+/// A descriptor whose object was unlinked (with no open reference yet) and whose number went
+/// to a new symbolic link writes or truncates nothing there: the target stays readable (the
+/// plusstorm run: an append grew a link's target to 254 bytes and readlink panicked).
+#[test]
+fn a_reused_object_number_of_a_symlink_is_not_written() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _m = fresh();
+    let d = mkdir(root(), "reuse");
+    let f = create(d, "file");
+    write(f, 0, b"abc");
+    unlink(d, "file");
+    let l = symlink(d, "link", b"n12");
+    assert_eq!(l, f, "the freed object number is the next one given");
+    let w = req(FS_WRITE, |w| {
+        w.u64(l);
+        w.u64(3);
+        w.bytes(&[7u8; 251]);
+        w.u64(0);
+    });
+    assert_eq!(w.0, EINVAL, "a write into a link");
+    let t = req(FS_SETATTR, |w| {
+        w.u64(l);
+        w.setattr(&SetAttr { size: Some(0), ..Default::default() });
+    });
+    assert_eq!(t.0, EINVAL, "a truncation of a link");
+    let r = req(FS_READLINK, |w| {
+        w.u64(l);
+    });
+    assert_eq!(r.2[..r.1 as usize].to_vec(), b"n12".to_vec());
+    assert_eq!(getattr(l).unwrap().size, 3);
+}
+
+/// Review 1: a huge dirent budget (a 1 MiB `getdents64` buffer) and `max` list no more
+/// entries than the reply window carries (each read with its attributes and sent), and
+/// paging with it still gives every entry once.
+#[test]
+fn readdir_plus_with_a_huge_budget_stops_at_the_window() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _m = fresh();
+    let d = mkdir(root(), "huge");
+    let n = 3000;
+    for i in 0..n {
+        create(d, &format!("entry-with-a-longer-name-{:05}", i));
+    }
+    let read = || crate::serve::PLUS_ATTRS_READ.load(std::sync::atomic::Ordering::Relaxed);
+    let r0 = read();
+    let first = plus(d, 0, 1 << 20, 1 << 20, PLUS_ATTRS | PLUS_LINKS);
+    assert_eq!(read() - r0, first.len() as u64, "attributes read and not sent");
+    let one = plus_entry_len("entry-with-a-longer-name-00000".len(), true, None);
+    assert!(first.len() < n + 2, "the window cannot carry them all");
+    assert!(first.len() * one <= EVENT_OFFSET && (first.len() + 2) * one > EVENT_OFFSET - one, "{} entries: not a full window", first.len());
+    assert!(first.iter().all(|p| p.attr.is_some()), "every entry sent has its attributes");
+    let mut names = std::collections::BTreeSet::new();
+    let mut cookie = 0;
+    loop {
+        let got = plus(d, cookie, 1 << 20, 1 << 20, PLUS_ATTRS | PLUS_LINKS);
+        if got.is_empty() {
+            break;
+        }
+        for p in &got {
+            assert!(names.insert(p.e.name.clone()), "listed twice");
+        }
+        cookie = got.last().unwrap().e.next_cookie;
+    }
+    assert_eq!(names.len(), n + 2);
+}
+
+/// After a restart (no dnode cached), with one dnode changed since the commit and one
+/// object freed: the listing's attributes are those of `FS_GETATTR` (dnodes read a block at
+/// a time, the changed one from the cache).
+#[test]
+fn readdir_plus_reads_uncached_and_changed_dnodes_right() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = fresh();
+    let (d, short, _) = plus_dir();
+    sync();
+    m.kill();
+    let r = m.start();
+    assert!(r.matched, "{:?}", r);
+    let f1 = lookup(d, "f1xxx").unwrap();
+    ok(req(FS_SETATTR, |w| {
+        w.u64(f1);
+        w.setattr(&SetAttr { mode: Some(0o640), ..Default::default() });
+    }));
+    unlink(d, "f2xxxxxx");
+    let got = plus(d, 0, 10_000, 0, PLUS_ATTRS | PLUS_LINKS);
+    assert_eq!(got.len(), plain_list(d).len());
+    for p in &got {
+        let a = p.attr.as_ref().expect("attributes with every entry");
+        assert!(same_attr(a, &getattr(p.e.ino).unwrap()), "{:?}", String::from_utf8_lossy(&p.e.name));
+        if p.e.ino == f1 {
+            assert_eq!(a.mode & 0o7777, 0o640);
+        }
+        if p.e.ino == short {
+            assert_eq!(p.link.as_deref(), Some(&b"../somewhere/else"[..]));
+        }
+    }
+    m.kill();
+}
+// wave23 23-D end

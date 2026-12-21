@@ -85,8 +85,16 @@ pub fn linux(sh: &mut Shell, args: &[&str]) {
         }
         "prof" => prof(&args[1..]),
         // wave22 22-C: linux pcache on|off|stats|flush|reset|linger on|off
+        // (wave23 23-D: plus on|off|N: readdir-plus, and its entries per directory)
         "pcache" => {
+            let mut n = 0u64;
             let sub = match (args.get(1).copied(), args.get(2).copied()) {
+                (Some("plus"), Some("off")) => 7,
+                (Some("plus"), Some("on")) => 8,
+                (Some("plus"), Some(v)) if v.parse::<u64>().is_ok() => {
+                    n = v.parse().unwrap_or(0);
+                    9
+                }
                 (Some("off"), _) => 0,
                 (Some("on"), _) => 1,
                 (Some("flush"), _) => 3,
@@ -95,7 +103,7 @@ pub fn linux(sh: &mut Shell, args: &[&str]) {
                 (Some("reset"), _) => 6,
                 _ => 2,
             };
-            let _: Vec<u8> = admin(ADMIN_LINUX_PROF, [PROF_PCACHE, sub, 0, 0], &[]).unwrap_or_default();
+            let _: Vec<u8> = admin(ADMIN_LINUX_PROF, [PROF_PCACHE, sub, n, 0], &[]).unwrap_or_default();
         }
         "rootfs" => {
             color(LIGHT_RED);

@@ -85,6 +85,10 @@ pub mod fs {
     #[allow(dead_code)]
     #[path = "../../../../../src/fs/zfs/fsproto.rs"]
     pub mod fsproto;
+    /// wave23 23-D: the kernel's path to it (`lx/pcache_core.rs`, compiled here too, names it)
+    pub mod zfs {
+        pub use super::fsproto;
+    }
 }
 
 use alloc::vec::Vec;

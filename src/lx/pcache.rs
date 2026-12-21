@@ -40,6 +40,32 @@ static VFS_SEEN: AtomicBool = AtomicBool::new(false);
 static FILL_CALLS: AtomicU64 = AtomicU64::new(0);
 static FILL_NS: AtomicU64 = AtomicU64::new(0);
 
+// wave23 23-D begin: readdir-plus
+/// The readdir-plus switch (`linux pcache plus on|off`, boot word `lx.pcplus=off`): the
+/// kernel's `getdents64` asks zfs-server for each entry's attributes and keeps them here.
+pub static PLUS: AtomicBool = AtomicBool::new(true);
+/// Entries of a directory past this many (by directory position, about 32 bytes an entry)
+/// get no attributes: one huge directory must not push everything else out of the tables
+/// (`linux pcache plus N`; 0: the default, an eighth of the attribute table).
+static PLUS_MAX: AtomicU64 = AtomicU64::new(0);
+/// Listings filled, their entries and records taken, listings refused (another mount
+/// table, too many forgets meanwhile), the time spent filling, listings not tried (past
+/// the limit, another mount, a foreign descriptor).
+static LIST_CALLS: AtomicU64 = AtomicU64::new(0);
+static LIST_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static LIST_RECS: AtomicU64 = AtomicU64::new(0);
+static LIST_REFUSED: AtomicU64 = AtomicU64::new(0);
+static LIST_NS: AtomicU64 = AtomicU64::new(0);
+static LIST_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Names not kept from listings because another service may serve them there, or because
+/// a FUSE mount covers them.
+static LIST_SERVED: AtomicU64 = AtomicU64::new(0);
+/// Entries per hold of the writer lock (interrupts off for each).
+const LIST_CHUNK: usize = 32;
+/// Bytes of directory per entry, for [`PLUS_MAX`].
+const DIR_BYTES_PER_ENTRY: u64 = 32;
+// wave23 23-D end
+
 /// Bail reason: the caller's state (another namespace, root, policy, personality).
 const BAIL_STATE: u8 = 8;
 /// Bail reason: an in-memory tmpfs file, or an answer that could not be copied.
@@ -83,6 +109,7 @@ pub fn boot_words(words: &[u8]) {
         if w == b"lx.pcache=off" {
             ON.store(false, Ordering::Release);
         }
+        plus_boot_word(w); // wave23 23-D
     }
 }
 
@@ -403,6 +430,138 @@ pub fn ctl(a: u64, b: u64, c: u64) -> i64 {
     }
 }
 
+// wave23 23-D begin: readdir-plus (`docs/path-cache-design.md` section 8)
+/// A listing the cache will take: the generations its request started at.
+#[derive(Clone, Copy, Debug)]
+pub struct ListTok {
+    gen32: u64,
+    mnt: u64,
+}
+
+/// The kernel's `getdents64` is about to list directory `ino` (a descriptor opened in mount
+/// `mnt`, `foreign`: through another process's root) from `cookie`: `Some` when the listing
+/// should come with attributes for the cache. Read before the request (the generations).
+pub fn listing_begin(ino: u64, mnt: usize, foreign: bool, cookie: u64) -> Option<ListTok> {
+    if !PLUS.load(Ordering::Relaxed) || !ON.load(Ordering::Relaxed) || !VFS_SEEN.load(Ordering::Acquire) {
+        return None;
+    }
+    let k = CACHE.get()?;
+    // (the initial namespace's pool tree only: another namespace's objects are in mounts
+    // 1.., FUSE files are their daemon's)
+    if mnt != 0 || foreign || ino == 0 || !super::fileh::plain_ino(ino) || crate::compat::linux::fuse::is_fuse(ino) || cookie >= plus_limit(k) {
+        LIST_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let mnt = crate::compat::linux::mount::vfs_gen(0)?;
+    Some(ListTok { gen32: k.gen.load(Ordering::Acquire) & 0xFFFF_FFFF, mnt })
+}
+
+/// The directory position past which entries get no attributes ([`PLUS_MAX`]).
+fn plus_limit(k: &Cache) -> u64 {
+    let n = match PLUS_MAX.load(Ordering::Relaxed) {
+        0 => (k.attr_capacity() / 8) as u64,
+        n => n,
+    };
+    n.saturating_mul(DIR_BYTES_PER_ENTRY)
+}
+
+/// `linux pcache plus N`: entries of a directory that get attributes (0: the default).
+pub fn set_plus_max(n: u64) {
+    PLUS_MAX.store(n, Ordering::Relaxed);
+}
+
+/// Pool object `a` as the cache keeps it.
+fn pattr(a: &crate::fs::zfs::zpl::Attr) -> PAttr {
+    PAttr { ino: a.ino, mode: a.mode, nlink: a.nlink, uid: a.uid, gid: a.gid, rdev: a.rdev, size: a.size, blocks: a.blocks, atime: a.atime, mtime: a.mtime, ctime: a.ctime, has_xattr: a.has_xattr }
+}
+
+/// Whether a name another service may serve ([`core_::may_serve`]) is a plain entry of `dir`
+/// for every caller: `dir` is not the `under` directory of its parent (vfs-server's
+/// `served::plain_for_all`, by the same lookups).
+fn plain_for_all(dir: u64, under: &[u8]) -> bool {
+    use crate::fs::ZfsClient;
+    let Ok(parent) = ZfsClient::lookup_in(dir, b"..") else { return false };
+    match ZfsClient::lookup_in(parent, under) {
+        Ok(x) => x != dir,
+        Err(e) => e == -2,
+    }
+}
+
+/// The kernel's `getdents64` listed `ents` of directory `dir` with a request that started at
+/// `tok`: the names, attributes and link targets go into the tables (entries the caller got;
+/// names another service may serve there, or a FUSE mount covers, are not kept).
+pub fn listing_fill(dir: u64, ents: &[crate::fs::zfs::fsproto::PlusEntry], tok: ListTok) {
+    let Some(k) = CACHE.get() else { return };
+    if !ON.load(Ordering::Acquire) || ents.is_empty() {
+        return;
+    }
+    let t0 = crate::arch::pit::now_ns();
+    let mnt_now = crate::compat::linux::mount::vfs_gen(0).unwrap_or(u64::MAX);
+    if tok.mnt != mnt_now {
+        LIST_REFUSED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    // (the initial namespace's FUSE mount points: a name covered by one is the mount's)
+    let mps: alloc::vec::Vec<u64> = if crate::compat::linux::fuse::ns0_any() {
+        crate::compat::linux::fuse::ns0_snapshot().iter().map(|m| m.mountpoint).collect()
+    } else {
+        alloc::vec::Vec::new()
+    };
+    // (review 1: a mount made while the snapshot was taken: refused, not kept from an older
+    // list)
+    if crate::compat::linux::mount::vfs_gen(0).unwrap_or(u64::MAX) != mnt_now {
+        LIST_REFUSED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    // (per kind of served name, whether this directory is where it is served: asked once)
+    let mut plain: [Option<bool>; 3] = [None; 3];
+    let mut list = alloc::vec::Vec::with_capacity(ents.len());
+    for pe in ents {
+        let name = &pe.e.name[..];
+        let child = pe.e.ino;
+        let attr = pe.attr.as_ref().filter(|a| a.ino == child).map(pattr);
+        if name == b"." || name == b".." {
+            list.push(core_::Listed { name: None, child, attr, link: None });
+            continue;
+        }
+        let mut keep = !name.is_empty() && name.len() <= core_::NAME_MAX_KEPT && child != 0 && super::fileh::plain_ino(child) && !crate::compat::linux::fuse::is_fuse(child);
+        if keep && !mps.is_empty() && mps.contains(&child) {
+            keep = false;
+            LIST_SERVED.fetch_add(1, Ordering::Relaxed);
+        }
+        if keep && core_::may_serve(name) {
+            keep = match core_::served_under(name) {
+                None => false,
+                Some(under) => {
+                    let i = match under {
+                        b"pts" => 0,
+                        b"dev" => 1,
+                        _ => 2,
+                    };
+                    *plain[i].get_or_insert_with(|| plain_for_all(dir, under))
+                }
+            };
+            if !keep {
+                LIST_SERVED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        list.push(core_::Listed { name: keep.then_some(name), child, attr, link: pe.link.as_deref() });
+    }
+    let n = k.fill_listing(dir, &list, tok.gen32, tok.mnt, mnt_now, LIST_CHUNK, &|f| x86_64::instructions::interrupts::without_interrupts(f));
+    LIST_CALLS.fetch_add(1, Ordering::Relaxed);
+    LIST_ENTRIES.fetch_add(ents.len() as u64, Ordering::Relaxed);
+    LIST_RECS.fetch_add(n as u64, Ordering::Relaxed);
+    LIST_NS.fetch_add(crate::arch::pit::now_ns().saturating_sub(t0), Ordering::Relaxed);
+}
+
+/// The boot word `lx.pcplus=off`.
+fn plus_boot_word(w: &[u8]) {
+    if w == b"lx.pcplus=off" {
+        PLUS.store(false, Ordering::Release);
+    }
+}
+// wave23 23-D end
+
 /// The kernel changed pool object `ino` (0: names, or everything) itself (its own ZFS
 /// client: writes and attribute changes through handles, links, renames, removals).
 pub fn kernel_changed(ino: u64) {
@@ -467,6 +626,17 @@ pub fn summary() -> alloc::string::String {
         FILL_CALLS.load(Ordering::Relaxed),
         FILL_NS.load(Ordering::Relaxed) / FILL_CALLS.load(Ordering::Relaxed).max(1)
     ) + &alloc::format!(
+        " (readdir-plus {}: {} listings, {} entries, {} records, {} refused, {} not tried, {} names served elsewhere, {} ns each; limit {} entries)",
+        if PLUS.load(Ordering::Relaxed) { "on" } else { "off" },
+        LIST_CALLS.load(Ordering::Relaxed),
+        LIST_ENTRIES.load(Ordering::Relaxed),
+        LIST_RECS.load(Ordering::Relaxed),
+        LIST_REFUSED.load(Ordering::Relaxed),
+        LIST_SKIPPED.load(Ordering::Relaxed),
+        LIST_SERVED.load(Ordering::Relaxed),
+        LIST_NS.load(Ordering::Relaxed) / LIST_CALLS.load(Ordering::Relaxed).max(1),
+        plus_limit(k) / DIR_BYTES_PER_ENTRY
+    ) + &alloc::format!(
         " (state: flags {} ns {} root-mnt {} cwd-mnt {} pers {} redir {})",
         STATE_WHY[0].load(Ordering::Relaxed),
         STATE_WHY[1].load(Ordering::Relaxed),
@@ -479,7 +649,7 @@ pub fn summary() -> alloc::string::String {
 
 /// Clears the counters.
 pub fn reset_stats() {
-    for c in [&HITS, &MISSES, &NEG_HITS, &NOT_TRIED, &COPY_FAILS, &FILL_CALLS, &FILL_NS] {
+    for c in [&HITS, &MISSES, &NEG_HITS, &NOT_TRIED, &COPY_FAILS, &FILL_CALLS, &FILL_NS, &LIST_CALLS, &LIST_ENTRIES, &LIST_RECS, &LIST_REFUSED, &LIST_NS, &LIST_SKIPPED, &LIST_SERVED] {
         c.store(0, Ordering::Relaxed);
     }
     for c in STATE_WHY.iter().chain(BAILS.iter()) {

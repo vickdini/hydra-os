@@ -88,6 +88,12 @@ impl ZfsClient {
         with_server(|s| s.readdir(ino, cookie, max))
     }
 
+    /// wave23 23-D: an old server (the kernel then lists the plain way; the path cache is a
+    /// stub here, so it never asks).
+    pub fn readdir_plus(_ino: u64, _cookie: u64, _max: usize, _budget: usize, _flags: u64) -> Result<Vec<crate::fs::zfs::fsproto::PlusEntry>, i64> {
+        Err(-38)
+    }
+
     pub fn readlink(ino: u64) -> Result<Vec<u8>, i64> {
         with_server(|s| s.readlink(ino))
     }

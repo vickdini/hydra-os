@@ -12,6 +12,10 @@ pub mod fs {
     pub mod types;
     #[path = "../../../../src/fs/zfs/fsproto.rs"]
     pub mod fsproto;
+    /// (the kernel's path to it, which `pcache_core` names)
+    pub mod zfs {
+        pub use super::fsproto;
+    }
 }
 
 /// vfs-server's result layouts.
@@ -25,3 +29,5 @@ pub mod pcache_core;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_plus; // wave23 23-D

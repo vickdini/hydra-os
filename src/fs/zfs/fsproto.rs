@@ -201,6 +201,87 @@ pub const FS_RAW_ATA: u32 = 0x3125;
 /// The kernel's NVMe admin command (see above).
 pub const FS_RAW_NVME: u32 = 0x3126;
 // wave15 GE end
+// wave23 23-D begin: readdir-plus (docs/path-cache-design.md section 8)
+/// `(dir, cookie, max, dirent bytes, flags) -> entries`, each followed by its object's
+/// attributes and, for a symbolic link stored in its dnode, its target ([`PlusEntry`]). The
+/// entries stop before the one whose `linux_dirent64` record would take the total past
+/// `dirent bytes` (0: no such limit; the first entry always comes). `flags`:
+/// [`PLUS_ATTRS`], [`PLUS_LINKS`].
+pub const FS_READDIR_PLUS: u32 = 0x3127;
+/// [`FS_READDIR_PLUS`] flag: each entry's attributes.
+pub const PLUS_ATTRS: u64 = 1;
+/// [`FS_READDIR_PLUS`] flag: the target of each symbolic link kept in its dnode (no data
+/// block is read for it).
+pub const PLUS_LINKS: u64 = 2;
+/// Link targets longer than this are not sent with a listing.
+pub const PLUS_LINK_MAX: usize = 255;
+/// The kernel's own answer (never a server's) to a readdir-plus it does not send (a FUSE
+/// directory): list the plain way this time.
+pub const PLUS_NOT_HERE: i64 = -(1 << 40);
+
+// wave23 23-D (review 1) begin: the names other services serve, one source for the kernel's
+// path cache (`lx::pcache`) and vfs-server (`calls/served.rs`)
+/// The interface files of a control group directory (the kernel's cgroup files,
+/// `src/compat/linux/cgroup_rules.rs` `FILES`).
+pub const CGROUP_FILES: [&[u8]; 6] =
+    [b"cgroup.procs", b"cgroup.threads", b"cgroup.events", b"cgroup.controllers", b"cgroup.subtree_control", b"cgroup.type"];
+
+/// Whether `name` is a control group's interface file.
+pub fn is_cgroup_file(name: &[u8]) -> bool {
+    CGROUP_FILES.contains(&name)
+}
+
+/// Whether `name` is a decimal number (a pseudo-terminal slave's name).
+pub fn is_pts_number(name: &[u8]) -> bool {
+    !name.is_empty() && name.len() <= 7 && name.iter().all(|b| b.is_ascii_digit())
+}
+
+/// Whether another service may serve a name `name` (in `/sys`, `/dev`, `/dev/pts` or a
+/// control group directory): vfs-server's walk asks only for these.
+pub fn may_serve(name: &[u8]) -> bool {
+    matches!(name, b"devices" | b"firmware" | b"fs" | b"pts" | b"ptmx") || is_cgroup_file(name) || is_pts_number(name)
+}
+
+/// For a [`may_serve`] name: the name of the directory (in the parent of the directory the
+/// name is in) where another service serves it (`pts`, `dev`, `sys`); in any other directory
+/// the name is a plain entry for every caller. `None`: never plain (a control group file).
+pub fn served_under(name: &[u8]) -> Option<&'static [u8]> {
+    if is_cgroup_file(name) {
+        None
+    } else if name == b"ptmx" || is_pts_number(name) {
+        Some(b"pts")
+    } else if name == b"pts" {
+        Some(b"dev")
+    } else {
+        Some(b"sys")
+    }
+}
+// wave23 23-D (review 1) end
+
+/// The size of entry `name`'s `linux_dirent64` record.
+pub const fn dirent64_len(name_len: usize) -> usize {
+    (19 + name_len + 1 + 7) & !7
+}
+
+/// The wire size of a readdir-plus entry with a name of `name_len` bytes, with attributes
+/// (`attrs`) and a link target of `link_len` bytes (`None`: no target).
+pub const fn plus_entry_len(name_len: usize, attrs: bool, link_len: Option<usize>) -> usize {
+    8 * 3 + 4 + name_len + 8 + if attrs { ATTR_WIRE } else { 0 } + match link_len {
+        Some(l) => 4 + l,
+        None => 0,
+    }
+}
+
+/// One [`FS_READDIR_PLUS`] entry.
+pub struct PlusEntry {
+    /// The entry.
+    pub e: ReaddirEntry,
+    /// Its object's attributes (`None`: not asked for, or not readable).
+    pub attr: Option<Attr>,
+    /// A symbolic link's target, when it was sent.
+    pub link: Option<Vec<u8>>,
+}
+// wave23 23-D end
 /// Bit position of the mount index in an [`FS_RESOLVE_MNT`] reply.
 pub const MNT_SHIFT: u32 = 48;
 
@@ -253,6 +334,9 @@ pub const ERANGE: i64 = -34;
 pub const ENODATA: i64 = -61;
 /// Operation not supported (extended attributes of symbolic links).
 pub const EOPNOTSUPP: i64 = -95;
+
+/// wave23 23-D: bytes of an [`Attr`] on the wire ([`Writer::attr`]).
+pub const ATTR_WIRE: usize = 8 * 14;
 
 /// Attributes of an inode (the fields of Linux `struct stat`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -540,6 +624,23 @@ impl<'a> Writer<'a> {
         self.u64(e.ino) && self.u64(e.dtype as u64) && self.u64(e.next_cookie) && self.bytes(&e.name)
     }
 
+    // wave23 23-D begin
+    /// Bytes not written yet.
+    pub fn room(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    /// Appends a readdir-plus entry whole, or nothing (false) when it does not fit.
+    pub fn plus_entry(&mut self, e: &ReaddirEntry, attr: Option<&Attr>, link: Option<&[u8]>) -> bool {
+        let need = plus_entry_len(e.name.len(), attr.is_some(), link.map(|l| l.len()));
+        if need > self.room() {
+            return false;
+        }
+        let has = attr.is_some() as u64 | (link.is_some() as u64) << 1;
+        self.entry(e) && self.u64(has) && attr.is_none_or(|a| self.attr(a)) && link.is_none_or(|l| self.bytes(l))
+    }
+    // wave23 23-D end
+
     /// Appends an inotify event.
     ///
     /// # Arguments
@@ -677,6 +778,16 @@ impl<'a> Reader<'a> {
         let dtype = self.u64() as u8;
         let next_cookie = self.u64();
         ReaddirEntry { name: self.bytes().to_vec(), ino, dtype, next_cookie }
+    }
+
+    // wave23 23-D
+    /// Next readdir-plus entry ([`Writer::plus_entry`]).
+    pub fn plus_entry(&mut self) -> PlusEntry {
+        let e = self.entry();
+        let has = self.u64();
+        let attr = (has & 1 != 0).then(|| self.attr());
+        let link = (has & 2 != 0).then(|| self.bytes().to_vec());
+        PlusEntry { e, attr, link }
     }
 
     /// Next inotify event.

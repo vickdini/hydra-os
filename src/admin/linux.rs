@@ -314,6 +314,10 @@ pub fn prof(args: &[u64; 4], name: &str) -> bool {
                 }
                 5 => crate::fs::zfs::LINGER_ON.store(true, Relaxed),
                 6 => crate::lx::pcache::reset_stats(),
+                // wave23 23-D: readdir-plus off / on / entries per directory
+                7 => crate::lx::pcache::PLUS.store(false, Relaxed),
+                8 => crate::lx::pcache::PLUS.store(true, Relaxed),
+                9 => crate::lx::pcache::set_plus_max(args[2]),
                 _ => {}
             }
             crate::println!("[+] {}", crate::lx::pcache::summary());

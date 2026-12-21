@@ -542,3 +542,74 @@ kdialog and hydra-shot (all present).
   before NET's lock (net-server is single-threaded; no path takes NET under an interface
   lock). Known limits documented in docs/net-routing.md (deleted DHCP route after a restart
   before DHCP; same lease after a link flap).
+
+## w23-d (23-D, readdir-plus: docs/path-cache-design.md section 8)
+
+A directory listing (the kernel's `getdents64`) asks zfs-server for each entry's attributes
+and inline link targets with the names (`FS_READDIR_PLUS` = 0x3127), and the kernel keeps
+names and attributes in 22-C's path cache, so the `lstat`/`statx`/`access` calls after a
+listing are hits. Switches: hydra-shell `linux pcache plus off|on|N` (N: entries of a
+directory that get attributes; 0 = default, an eighth of the attribute table), boot word
+`lx.pcplus=off`; `linux pcache off` still switches everything off.
+
+Own area: `src/lx/pcache.rs`, `src/lx/pcache_core.rs`, zfs-server (`serve.rs`,
+`zfs/zpl.rs` `getattrs_link`, `zfs/dmu.rs` `peek_dnodes`: a listing's dnodes a block at a
+time, outside the dnode cache), `docs/path-cache-design.md`. Shared files changed (small,
+marked `wave23 23-D` / `w23-d`):
+- `src/fs/zfs/fsproto.rs`: `FS_READDIR_PLUS`, `PLUS_*`, `dirent64_len`, `PlusEntry`,
+  `ATTR_WIRE`, `Writer::room`/`plus_entry`, `Reader::plus_entry` (also compiled by
+  zfs-server, vfs-server and host crates; no existing encoding changed).
+- `src/fs/zfs/mod.rs`: `ZfsServer::readdir_plus`. `src/fs/client.rs`: `ZfsClient::readdir_plus`,
+  `ZfsClient::lookup_in`.
+- `src/compat/linux/vfs.rs`: `getdents64` uses readdir-plus when the cache wants the
+  listing, and asks zfs-server only for the entries the caller's buffer takes; the packing
+  moved into `getdents64_out` (unchanged otherwise).
+- `src/admin/linux.rs`, `src/admin/proto.rs` (`PROF_PCACHE` sub-ops 7/8/9),
+  `userland/drivers/hydra-shell/src/linux.rs` (`linux pcache plus ...`).
+- Tests: `tests/host-w22-c/src/tests_plus.rs` (new module), `tests/host-w8-z/src/replay_tests.rs`
+  (readdir-plus tests appended), `tests/linux/plusstorm_test.c` (new VM test,
+  `esp/bin/plusstorm.elf`: `gcc -O1 -w -pthread -o esp/bin/plusstorm.elf
+  tests/linux/plusstorm_test.c && strip esp/bin/plusstorm.elf` in WSL; copy it at merge),
+  `tools/lxbench/w23bench.sh` (the measurement scenarios; copied to `esp/bin/w23bench.elf`
+  for VM runs only, not needed in the deploy).
+- Host stand-ins for the new names: `tests/pcache_stub.rs` (`PLUS`, `set_plus_max`,
+  `ListTok`, `listing_begin` = None, `listing_fill`), `tests/host-t26/src/lib.rs`
+  (`lx::pcache` = the stub), `tests/host-t26/src/fake/zfs_client.rs` (`readdir_plus` =
+  ENOSYS), `tests/host-t30/src/lib.rs` (real `fsproto.rs`/`types.rs` under `fs::zfs`, a
+  `ZfsClient::lookup_in` stub, `fuse::is_fuse`/`ns0_snapshot`).
+- `scratch/run_suite.py` (not in git): add `plusstorm` to `EXTRA_TESTS` and the line
+  `linux chroot /ubuntu /usr/bin/bash -c 'cd /tmp;cat plusstorm.elf>plusstorm;chmod 755
+  plusstorm;timeout 300 ./plusstorm /tmp/psd 8 1 >plusstorm.out 2>&1;echo "== plusstorm
+  rc=$?";grep -a FAIL plusstorm.out|head -5;tail -1 plusstorm.out'`.
+- zfs-server `zfs/zpl.rs` (bug found by plusstorm, pre-existing): `write` and a size
+  `setattr` of a symbolic link give `EINVAL`, `readlink` of an inline target longer than the
+  dnode's bonus gives `EIO` instead of panicking. Cause: an open by name (vfs-server's lookup)
+  and the kernel's `FS_OPEN_REF` are two requests; a file unlinked in between is freed, its
+  object number (LIFO free list) goes to the next create, here a symbolic link, and the new
+  descriptor appends to it (target size 254 > 216-byte bonus -> zfs-server panic). The race
+  itself (a descriptor on a reused object number; regular files too) stays open: it needs
+  the dnode `generation` checked at `FS_OPEN_REF` (vfs-server open + kernel handle install);
+  see docs/path-cache-design.md 8.10.
+- Deploy/NUC: nothing outside the kernel image (zfs-server and the kernel go together in
+  it; a kernel with an older zfs-server falls back to plain listings).
+- The `FS_OPEN_REF` generation check (descriptor on a reused object number) is **open**,
+  planned as a group of its own (docs/path-cache-design.md 8.10).
+
+### Review 1 (w23-d)
+- M1 zfs-server `serve.rs` `FS_READDIR_PLUS`: `max` capped by the reply window and the
+  entries cut by their wire size (`fsproto::plus_entry_len`) before any attribute is read
+  (a 1 MiB buffer listed ~43k entries and read their dnodes under the lock to send ~1k);
+  `serve::PLUS_ATTRS_READ` counter; host test
+  `readdir_plus_with_a_huge_budget_stops_at_the_window`.
+- L1 `src/fs/zfs/mod.rs`, `src/compat/linux/vfs.rs`: a FUSE directory answers the kernel's
+  own `fsproto::PLUS_NOT_HERE` (plain listing that time); only the server's -38 turns
+  readdir-plus off.
+- L2 shared file `src/fs/zfs/fsproto.rs`: `CGROUP_FILES`, `is_cgroup_file`, `is_pts_number`,
+  `may_serve`, `served_under` are one source; `userland/drivers/vfs-server/src/calls/served.rs`
+  re-exports them and its `plain_for_all` uses `served_under`; `src/lx/pcache_core.rs`
+  re-exports them; `tests/host-w22-c/src/lib.rs` and `userland/drivers/vfs-server/src/main.rs`
+  (which compiles `pcache_core.rs` too) get `fs::zfs::fsproto`; the host test checks
+  served.rs keeps no list of its own.
+- L3 `src/lx/pcache.rs`: the mount generation is read again after the FUSE mount-point
+  snapshot; moved -> listing refused.
+- L5 `src/fs/zfs/mod.rs`: the entry count is capped by the reply length.
