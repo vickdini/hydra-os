@@ -49,24 +49,25 @@ if [ "${1:-}" = "--remove" ]; then
     pkgs=""
     recorded "package plasma-nm" && installed plasma-nm && pkgs="plasma-nm"
     installed hydra-nm-provides && pkgs="$pkgs hydra-nm-provides"
+    pkgs=${pkgs# }
     if [ -n "$pkgs" ]; then
         # (asked first: what apt would remove; anything else and nothing is removed)
         # shellcheck disable=SC2086
-        sim=$(apt-get -s remove $pkgs 2>&1) || fail "apt-get -s remove$pkgs: $(echo "$sim" | tail -1)"
+        sim=$(apt-get -s remove $pkgs 2>&1) || fail "apt-get -s remove $pkgs: $(echo "$sim" | tail -1)"
         extra=$(echo "$sim" | awk '/^Remv / {print $2}' | grep -vx -e plasma-nm -e hydra-nm-provides | tr '\n' ' ')
         if [ -n "$extra" ]; then
             echo "$sim" | grep '^Remv ' | sed 's/^/[plasma-nm] apt would: /'
-            fail "removing$pkgs would also remove: $extra- nothing removed (remove them yourself if that is what you want)"
+            fail "removing $pkgs would also remove: $extra- nothing removed (remove them yourself if that is what you want)"
         fi
         # shellcheck disable=SC2086
         apt-get remove -y $pkgs >"/tmp/hydra-plasma-nm-remove.log" 2>&1 || {
             tail -5 /tmp/hydra-plasma-nm-remove.log
-            fail "apt-get remove$pkgs"
+            fail "apt-get remove $pkgs"
         }
         for p in $pkgs; do
             installed "$p" && fail "could not remove $p"
         done
-        say "removed:$pkgs"
+        say "removed: $pkgs"
     fi
     installed plasma-nm && say "plasma-nm kept (it was there before this script)"
     if recorded /usr/local/bin/nmcli; then
