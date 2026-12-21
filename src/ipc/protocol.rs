@@ -1756,8 +1756,9 @@ pub const LX_OBJ_NETCHECK: u64 = 16;
 /// thread (`SIGPIPE` of a send on a broken connection).
 pub const LX_OBJ_SIGTHREAD: u64 = 17;
 /// Kernel to linux-server's main thread: the text of `/proc/net/<file>` (`args[0]`: 0 `tcp`,
-/// 1 `tcp6`, 2 `udp`, 3 `udp6`; `args[1]`: 1 if the reader is in a network namespace of
-/// its own) to [`LX_PROC_KEYS_TEXT_OFF`]. Reply [`MSG_LX_REPLY`], `args[0]` its length.
+/// 1 `tcp6`, 2 `udp`, 3 `udp6`, w23-r: 4 `dev`, 5 `route`, 6 `arp`; `args[1]`: the reader's
+/// network namespace) to [`LX_PROC_KEYS_TEXT_OFF`]. Reply [`MSG_LX_REPLY`], `args[0]` its
+/// length.
 pub const MSG_LX_PROC_NET: u32 = 0xA002;
 // wave8 GH begin
 /// Kernel to the main thread of the network service's host (lx-net, or linux-server when
@@ -3907,6 +3908,27 @@ pub const MSG_NETS_PKT_PROTO: u32 = 0x9054;
 pub const MSG_NETS_PKT_STATS: u32 = 0x9055;
 /// lx-net object kind: an `AF_PACKET` socket.
 pub const LX_OBJ_KIND_PACKET: u32 = 76;
+// w23-r begin: the routing table of the first namespace (net-server `rtable.rs`, record
+// layout in `rtrec.rs`; `docs/net-routing.md`)
+/// Routes of namespace `[ns, offset, capacity]` -> count; [`NETS_ROUTE2_RECORD`] bytes each
+/// (destination, gateway, source, interface index, metric, prefix, protocol, scope, type,
+/// next-hop flags with `RTNH_F_LINKDOWN`, table): what `ip route` lists.
+pub const MSG_NETS_ROUTES2: u32 = 0x9068;
+/// Bytes per [`MSG_NETS_ROUTES2`] record (and per extended [`MSG_NETS_ROUTE`] record:
+/// `args[3]` bit 1 set, `args[2]` the record's data offset).
+pub const NETS_ROUTE2_RECORD: usize = 32;
+/// The route to an address `[ns, dst | device index << 32, source (0: any), record offset + 1
+/// (0: none)]` -> `[0, interface index | type << 32 | linkdown << 40, source, next hop (0:
+/// on the link)]`, or `-ENETUNREACH` and the table's other answers (`ip route get`, a UDP
+/// socket's source after `connect`). With a record offset the matching route goes there.
+pub const MSG_NETS_ROUTE_GET: u32 = 0x9069;
+/// A UDP or ICMP socket's routing hint `[handle, bound address (0: none), device index (0:
+/// none)]`: its sends leave through that device's routes with that source
+/// (`SO_BINDTODEVICE`, `IP_UNICAST_IF`, `bind` to an address). TCP's goes with
+/// [`MSG_NETS_TCP_CONNECT`]: `args[1]` bits 16..48 the bound address, `args[2]` bits 32..64
+/// the device index.
+pub const MSG_NETS_SOCK_ROUTE: u32 = 0x906A;
+// w23-r end
 /// Native system call `SYS_MSR_READ(msr, cpu)` (services only): the last sample of
 /// `IA32_THERM_STATUS` (0x19C, CPU `cpu`'s, its core number at bits 40..48),
 /// `IA32_PACKAGE_THERM_STATUS` (0x1B1) or `MSR_TEMPERATURE_TARGET` (0x1A2); bit 62 set once

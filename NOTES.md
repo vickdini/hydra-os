@@ -486,3 +486,31 @@ kdialog and hydra-shot (all present).
 - `tests/linux/cgdeleg.c` (shared suite test): its "unknown method" probe calls `Dump`
   (`ListUnitsFiltered` is now answered); `esp/bin/cgdeleg.elf` rebuilt (`gcc -O1 -w -pthread`
   in the Ubuntu root): copy it at merge.
+
+## w23-r (23-R, IPv4 routing, neighbours, bound devices, per-card counters: docs/net-routing.md)
+
+- net-server: new routing table `rtable.rs` (derived DHCP/kernel routes per card with
+  NetworkManager metrics eth0 100 / usb0 101 / wlan0 600, user routes, longest prefix +
+  metric, `linkdown` second tier) and route record `rtrec.rs`; `iface.rs` (`TABLE`,
+  `resolve_next`, `send_ipv4_via`, `default_card` from the table), `stack.rs` (sends and
+  sources through the table, socket hints, `is_local` checks every card), `main.rs`
+  (`card_route`, `route_request`). Root cause of "No such device" for
+  `ip route add ... dev wlan0`: `NET.route()` (virtual network) refused card indexes.
+- Shared: `src/ipc/protocol.rs` (`MSG_NETS_ROUTES2` 0x9068, `NETS_ROUTE2_RECORD`,
+  `MSG_NETS_ROUTE_GET` 0x9069, `MSG_NETS_SOCK_ROUTE` 0x906A; `MSG_LX_PROC_NET` codes 4
+  dev, 5 route, 6 arp). `MSG_NETS_TCP_CONNECT`: `args[1]` bits 16..48 the bound address,
+  `args[2]` bits 32..64 the device index (both 0 before: unchanged behaviour).
+- Shared: `src/lx/mod.rs` `proc_net_text_in`: `/proc/net/{dev,route,arp}` go to lx-net.
+- Shared: `src/net/client.rs` `IfEntry` + `iflist()` (`MSG_NETS_IFLIST` in the kernel's
+  window); `src/compat/linux/rtnetlink.rs`: the kernel's `/proc/net/dev` fallback and the
+  interface ioctls cover every interface (were lo + eth0 only: `if_nametoindex("wlan0")`
+  failed), SIOCGIFCONF lists addressed ones only, addressless SIOCGIFADDR → EADDRNOTAVAIL,
+  SIOCGIFTXQLEN (0x8942) answers 1000 (`ip addr` printed "ioctl(SIOCGIFTXQLEN) failed").
+  `tests/host-t27/src/fake.rs`: fake `IfEntry`/`iflist`.
+- lx-net: `rtroute.rs` (pure encodings), `rtnl.rs` (RTM_NEW/DEL/GETROUTE, `ip route get`,
+  RTM_GETNEIGH dump, `/proc/net`), `netc.rs` (includes `rtrec.rs` by `#[path]`: linux-server
+  builds it too), `netjournal.rs` (extended route records), `inet.rs`/`sockopt.rs`
+  (SO_BINDTODEVICE / IP_UNICAST_IF reach net-server; unprivileged first bind as Linux ≥ 5.7;
+  ENODEV for unknown names).
+- Tests: `tests/host-w23-r` (23), VM `tests/linux/netroute_test.c` → `esp/bin/netroute.elf`
+  with `scratch/w23r_net.sh` (e1000 + usb-net on 10.0.3.0/24, QMP `set_link`).

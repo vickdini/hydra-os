@@ -1,0 +1,497 @@
+//! w23-r: net-server's routing table, the route records, lx-net's rtnetlink encodings and
+//! the journal of extended routes.
+
+use crate::netc::netjournal::{Entry, Journal};
+use crate::netc::rtrec::{self, Rec};
+use crate::netc::MSG_NETS_ROUTE;
+use crate::route::CardView;
+use crate::rtable::*;
+use crate::rtroute;
+
+const ETH0: usize = 0;
+const USB0: usize = 1;
+const WLAN0: usize = 2;
+
+fn card(ip: [u8; 4], prefix: u8, gw: [u8; 4], link: bool) -> CardView {
+    CardView { present: true, link, ip, mask: mask(prefix).to_be_bytes(), gateway: gw }
+}
+
+/// The NUC of 2026-12-21: eth0 on the home network, wlan0 on a phone hotspot, both leased.
+fn nuc(eth_link: bool, wlan_link: bool) -> [CardView; 3] {
+    [card([192, 168, 1, 50], 24, [192, 168, 1, 1], eth_link), CardView::default(), card([172, 20, 10, 5], 28, [172, 20, 10, 1], wlan_link)]
+}
+
+const CREATE_EXCL: u16 = NLM_F_CREATE | NLM_F_EXCL;
+
+fn user(dst: [u8; 4], prefix: u8, gw: [u8; 4], card: usize) -> Route {
+    Route { dst, prefix, gw, card, ..Route::default() }
+}
+
+// ---------------------------------------------------------------- derived routes
+
+#[test]
+fn derived_routes_of_two_leased_cards() {
+    let t = Table::new();
+    let rs = t.routes(&nuc(true, true));
+    let show: Vec<_> = rs.iter().map(|(r, d)| (r.dst, r.prefix, r.gw, r.card, r.metric, r.proto, r.scope, *d)).collect();
+    assert_eq!(
+        show,
+        vec![
+            ([0; 4], 0, [192, 168, 1, 1], ETH0, 100, RTPROT_DHCP, RT_SCOPE_UNIVERSE, false),
+            ([0; 4], 0, [172, 20, 10, 1], WLAN0, 600, RTPROT_DHCP, RT_SCOPE_UNIVERSE, false),
+            ([172, 20, 10, 0], 28, [0; 4], WLAN0, 600, RTPROT_KERNEL, RT_SCOPE_LINK, false),
+            ([192, 168, 1, 0], 24, [0; 4], ETH0, 100, RTPROT_KERNEL, RT_SCOPE_LINK, false),
+        ]
+    );
+    // a card without an address has no routes; one without a gateway only its subnet
+    let mut c = nuc(true, true);
+    c[WLAN0].ip = [0; 4];
+    c[ETH0].gateway = [0; 4];
+    assert_eq!(t.routes(&c).len(), 1);
+}
+
+#[test]
+fn default_route_switches_with_the_cable() {
+    let t = Table::new();
+    let to = |c: &[CardView]| t.lookup(c, [8, 8, 8, 8], None).unwrap();
+    let h = to(&nuc(true, true));
+    assert_eq!((h.card, h.next_hop, h.src, h.linkdown), (ETH0, [192, 168, 1, 1], [192, 168, 1, 50], false));
+    // cable out: wlan0
+    let h = to(&nuc(false, true));
+    assert_eq!((h.card, h.next_hop, h.src), (WLAN0, [172, 20, 10, 1], [172, 20, 10, 5]));
+    // eth0's own subnet too goes by wlan0's default while eth0 has no carrier
+    assert_eq!(t.lookup(&nuc(false, true), [192, 168, 1, 7], None).unwrap().card, WLAN0);
+    // cable in again: eth0
+    assert_eq!(to(&nuc(true, true)).card, ETH0);
+    assert_eq!(t.default_route(&nuc(false, true)).unwrap().card, WLAN0);
+    assert_eq!(t.default_route(&nuc(true, true)).unwrap().card, ETH0);
+    // no carrier anywhere: the linkdown routes still serve (Linux's default)
+    let h = to(&nuc(false, false));
+    assert_eq!((h.card, h.linkdown), (ETH0, true));
+}
+
+#[test]
+fn usb_ranks_between_wired_and_wifi() {
+    let t = Table::new();
+    let mut c = nuc(false, true);
+    c[USB0] = card([10, 42, 0, 9], 24, [10, 42, 0, 1], true);
+    assert_eq!(t.lookup(&c, [1, 1, 1, 1], None).unwrap().card, USB0);
+    c[ETH0].link = true;
+    assert_eq!(t.lookup(&c, [1, 1, 1, 1], None).unwrap().card, ETH0);
+}
+
+// ---------------------------------------------------------------- user routes
+
+#[test]
+fn host_route_via_wlan0_takes_longest_prefix() {
+    let c = nuc(true, true);
+    let mut t = Table::new();
+    // ip route add 1.0.0.1/32 via 172.20.10.1 dev wlan0
+    t.add(&c, user([1, 0, 0, 1], 32, [172, 20, 10, 1], WLAN0), CREATE_EXCL, true).unwrap();
+    let h = t.lookup(&c, [1, 0, 0, 1], None).unwrap();
+    assert_eq!((h.card, h.next_hop, h.src, h.route.prefix), (WLAN0, [172, 20, 10, 1], [172, 20, 10, 5], 32));
+    assert_eq!(t.lookup(&c, [1, 0, 0, 2], None).unwrap().card, ETH0);
+    // the same again: EEXIST
+    assert_eq!(t.add(&c, user([1, 0, 0, 1], 32, [172, 20, 10, 1], WLAN0), CREATE_EXCL, true), Err(EEXIST));
+    // `ip route del 1.0.0.1/32`
+    let p = Pattern { dst: [1, 0, 0, 1], prefix: 32, scope: RT_SCOPE_NOWHERE, ..Pattern::default() };
+    assert_eq!(t.del(&c, &p).unwrap().card, WLAN0);
+    assert_eq!(t.del(&c, &p), Err(ESRCH));
+    assert_eq!(t.lookup(&c, [1, 0, 0, 1], None).unwrap().card, ETH0);
+}
+
+#[test]
+fn the_gateway_picks_the_card() {
+    let c = nuc(true, true);
+    let mut t = Table::new();
+    // ip route add 10.9.0.0/16 via 172.20.10.1 (no dev)
+    t.add(&c, user([10, 9, 0, 0], 16, [172, 20, 10, 1], NO_CARD), CREATE_EXCL, true).unwrap();
+    assert_eq!(t.user[0].card, WLAN0);
+    assert_eq!(t.lookup(&c, [10, 9, 3, 4], None).unwrap().card, WLAN0);
+}
+
+#[test]
+fn metrics_order_equal_prefixes() {
+    let c = nuc(true, true);
+    let mut t = Table::new();
+    let mut a = user([10, 0, 0, 0], 8, [192, 168, 1, 1], ETH0);
+    a.metric = 50;
+    let mut b = user([10, 0, 0, 0], 8, [172, 20, 10, 1], WLAN0);
+    b.metric = 20;
+    t.add(&c, a, CREATE_EXCL, true).unwrap();
+    t.add(&c, b, CREATE_EXCL, true).unwrap();
+    assert_eq!(t.lookup(&c, [10, 1, 2, 3], None).unwrap().card, WLAN0);
+    // the better one's card loses its carrier: the other one
+    assert_eq!(t.lookup(&nuc(true, false), [10, 1, 2, 3], None).unwrap().card, ETH0);
+    // delete by metric
+    t.del(&c, &Pattern { dst: [10, 0, 0, 0], prefix: 8, metric: 20, scope: RT_SCOPE_NOWHERE, ..Pattern::default() }).unwrap();
+    assert_eq!(t.lookup(&c, [10, 1, 2, 3], None).unwrap().card, ETH0);
+    // a user default route with a lower metric than DHCP's wins over both cards
+    let mut d = user([0; 4], 0, [172, 20, 10, 1], WLAN0);
+    d.metric = 5;
+    t.add(&c, d, CREATE_EXCL, true).unwrap();
+    assert_eq!(t.lookup(&c, [8, 8, 8, 8], None).unwrap().card, WLAN0);
+    assert_eq!(t.default_route(&c).unwrap().metric, 5);
+}
+
+#[test]
+fn add_errors_as_linux() {
+    let c = nuc(true, true);
+    let mut t = Table::new();
+    // the device is not there
+    assert_eq!(t.add(&c, user([10, 0, 0, 0], 8, [0; 4], USB0), CREATE_EXCL, true), Err(ENODEV));
+    // a gateway outside the device's subnet: "Nexthop has invalid gateway"
+    assert_eq!(t.add(&c, user([10, 0, 0, 0], 8, [192, 168, 1, 1], WLAN0), CREATE_EXCL, true), Err(EINVAL));
+    // ... unless onlink
+    let mut o = user([10, 0, 0, 0], 8, [192, 168, 1, 1], WLAN0);
+    o.onlink = true;
+    t.add(&c, o, CREATE_EXCL, true).unwrap();
+    // a gateway no card reaches
+    assert_eq!(t.add(&c, user([10, 1, 0, 0], 16, [9, 9, 9, 9], NO_CARD), CREATE_EXCL, true), Err(ENETUNREACH));
+    // host bits under the prefix
+    assert_eq!(t.add(&c, user([10, 1, 2, 3], 16, [0; 4], ETH0), CREATE_EXCL, true), Err(EINVAL));
+    // a preferred source that is not ours
+    let mut s = user([10, 2, 0, 0], 16, [0; 4], ETH0);
+    s.src = [1, 2, 3, 4];
+    assert_eq!(t.add(&c, s, CREATE_EXCL, true), Err(EINVAL));
+    // neither create nor replace (`ip route change` of a route that is not there)
+    assert_eq!(t.add(&c, user([10, 3, 0, 0], 16, [0; 4], ETH0), NLM_F_REPLACE, true), Err(ENOENT));
+    // the key of a DHCP route (same destination, prefix, metric): EEXIST
+    let mut dup = user([0; 4], 0, [192, 168, 1, 1], ETH0);
+    dup.metric = 100;
+    assert_eq!(t.add(&c, dup, CREATE_EXCL, true), Err(EEXIST));
+    // a device route on a card in the table: fine
+    t.add(&c, user([10, 4, 0, 0], 16, [0; 4], ETH0), CREATE_EXCL, true).unwrap();
+    assert_eq!(t.lookup(&c, [10, 4, 9, 9], None).unwrap().next_hop, [10, 4, 9, 9]);
+}
+
+#[test]
+fn replace_and_append() {
+    let c = nuc(true, true);
+    let mut t = Table::new();
+    t.add(&c, user([10, 0, 0, 0], 8, [192, 168, 1, 1], ETH0), CREATE_EXCL, true).unwrap();
+    // ip route replace 10.0.0.0/8 via 172.20.10.1
+    t.add(&c, user([10, 0, 0, 0], 8, [172, 20, 10, 1], NO_CARD), NLM_F_CREATE | NLM_F_REPLACE, true).unwrap();
+    assert_eq!(t.user.len(), 1);
+    assert_eq!(t.lookup(&c, [10, 0, 0, 1], None).unwrap().card, WLAN0);
+    // replace of a new key creates it
+    t.add(&c, user([10, 7, 0, 0], 16, [0; 4], ETH0), NLM_F_CREATE | NLM_F_REPLACE, true).unwrap();
+    assert_eq!(t.user.len(), 2);
+    // append keeps both; the first one serves
+    t.add(&c, user([10, 0, 0, 0], 8, [192, 168, 1, 1], ETH0), NLM_F_CREATE | NLM_F_APPEND, true).unwrap();
+    assert_eq!(t.user.len(), 3);
+    assert_eq!(t.lookup(&c, [10, 0, 0, 1], None).unwrap().card, WLAN0);
+    // replace of the DHCP default route: it is hidden, the user's takes its place
+    let mut d = user([0; 4], 0, [172, 20, 10, 1], WLAN0);
+    d.metric = 100;
+    t.add(&c, d, NLM_F_CREATE | NLM_F_REPLACE, true).unwrap();
+    assert_eq!(t.lookup(&c, [8, 8, 8, 8], None).unwrap().card, WLAN0);
+    assert_eq!(t.hidden.len(), 1);
+}
+
+#[test]
+fn deleting_a_dhcp_route_lasts_until_the_next_lease() {
+    let c = nuc(true, true);
+    let mut t = Table::new();
+    // ip route del default via 192.168.1.1
+    let p = Pattern { gw: [192, 168, 1, 1], scope: RT_SCOPE_NOWHERE, ..Pattern::default() };
+    let r = t.del(&c, &p).unwrap();
+    assert_eq!((r.card, r.proto), (ETH0, RTPROT_DHCP));
+    assert_eq!(t.lookup(&c, [8, 8, 8, 8], None).unwrap().card, WLAN0);
+    assert!(!t.routes(&c).iter().any(|(r, _)| r.prefix == 0 && r.card == ETH0));
+    // a new lease on eth0: back
+    t.lease_changed(ETH0);
+    assert_eq!(t.lookup(&c, [8, 8, 8, 8], None).unwrap().card, ETH0);
+    // `ip route del default` without more: the first (lowest metric) default goes
+    let p = Pattern { scope: RT_SCOPE_NOWHERE, ..Pattern::default() };
+    assert_eq!(t.del(&c, &p).unwrap().card, ETH0);
+    assert_eq!(t.del(&c, &p).unwrap().card, WLAN0);
+    assert_eq!(t.lookup(&c, [8, 8, 8, 8], None), Err(ENETUNREACH));
+    // the subnets stay
+    assert_eq!(t.lookup(&c, [192, 168, 1, 9], None).unwrap().card, ETH0);
+}
+
+#[test]
+fn a_gone_card_takes_its_user_routes() {
+    let c = nuc(true, true);
+    let mut t = Table::new();
+    t.add(&c, user([1, 0, 0, 1], 32, [172, 20, 10, 1], WLAN0), CREATE_EXCL, true).unwrap();
+    t.add(&c, user([1, 0, 0, 2], 32, [192, 168, 1, 1], ETH0), CREATE_EXCL, true).unwrap();
+    t.del(&c, &Pattern { gw: [172, 20, 10, 1], scope: RT_SCOPE_NOWHERE, ..Pattern::default() }).ok();
+    t.card_gone(WLAN0);
+    assert_eq!(t.user.len(), 1);
+    assert!(t.hidden.iter().all(|r| r.card != WLAN0));
+}
+
+#[test]
+fn link_down_routes_are_kept_and_skipped() {
+    let mut t = Table::new();
+    t.add(&nuc(true, true), user([1, 0, 0, 1], 32, [172, 20, 10, 1], WLAN0), CREATE_EXCL, true).unwrap();
+    let c = nuc(true, false);
+    let r = t.routes(&c);
+    let host = r.iter().find(|(r, _)| r.prefix == 32).unwrap();
+    assert!(host.1, "shown linkdown");
+    // a packet to it goes by eth0's default while wlan0 has no carrier
+    assert_eq!(t.lookup(&c, [1, 0, 0, 1], None).unwrap().card, ETH0);
+    // carrier back: wlan0 again
+    assert_eq!(t.lookup(&nuc(true, true), [1, 0, 0, 1], None).unwrap().card, WLAN0);
+}
+
+#[test]
+fn bound_device_lookups() {
+    let c = nuc(true, true);
+    let t = Table::new();
+    // ping -I wlan0 8.8.8.8: wlan0's default route, its source
+    let h = t.lookup(&c, [8, 8, 8, 8], Some(WLAN0)).unwrap();
+    assert_eq!((h.card, h.next_hop, h.src), (WLAN0, [172, 20, 10, 1], [172, 20, 10, 5]));
+    // eth0's subnet from wlan0: wlan0's default (not eth0's link)
+    assert_eq!(t.lookup(&c, [192, 168, 1, 7], Some(WLAN0)).unwrap().card, WLAN0);
+    // a card with no route: unreachable (no fallback to another card)
+    let mut c2 = c;
+    c2[WLAN0].gateway = [0; 4];
+    assert_eq!(t.lookup(&c2, [8, 8, 8, 8], Some(WLAN0)), Err(ENETUNREACH));
+    assert_eq!(t.lookup(&c, [8, 8, 8, 8], Some(USB0)), Err(ENETUNREACH));
+    // the source address keeps a packet on its card (accepted connections, bound sockets)
+    let h = t.lookup_from(&c, [172, 20, 10, 5], [8, 8, 8, 8]).unwrap();
+    assert_eq!((h.card, h.src), (WLAN0, [172, 20, 10, 5]));
+    assert_eq!(t.lookup_from(&c, [0; 4], [8, 8, 8, 8]).unwrap().card, ETH0);
+}
+
+#[test]
+fn reject_routes_answer_their_errors() {
+    let c = nuc(true, true);
+    let mut t = Table::new();
+    for (net, kind) in [([10, 1, 0, 0], RTN_BLACKHOLE), ([10, 2, 0, 0], RTN_UNREACHABLE), ([10, 3, 0, 0], RTN_PROHIBIT)] {
+        t.add(&c, Route { dst: net, prefix: 16, kind, ..Route::default() }, CREATE_EXCL, true).unwrap();
+    }
+    assert_eq!(t.lookup(&c, [10, 1, 1, 1], None), Err(EINVAL));
+    assert_eq!(t.lookup(&c, [10, 2, 1, 1], None), Err(EHOSTUNREACH));
+    assert_eq!(t.lookup(&c, [10, 3, 1, 1], None), Err(EACCES));
+    assert!(t.routes(&c).iter().filter(|(r, _)| !r.unicast()).all(|(r, down)| r.card == NO_CARD && !down));
+    // a bound socket does not see them (its device's routes only)
+    assert_eq!(t.lookup(&c, [10, 2, 1, 1], Some(ETH0)).unwrap().card, ETH0);
+}
+
+#[test]
+fn a_replay_skips_the_card_checks() {
+    // after a net-server restart the leases are not back yet
+    let none = [CardView { present: true, ..CardView::default() }, CardView::default(), CardView { present: true, ..CardView::default() }];
+    let mut t = Table::new();
+    assert_eq!(t.add(&none, user([1, 0, 0, 1], 32, [172, 20, 10, 1], WLAN0), CREATE_EXCL, true), Err(EINVAL));
+    t.add(&none, user([1, 0, 0, 1], 32, [172, 20, 10, 1], WLAN0), CREATE_EXCL, false).unwrap();
+    // without a card it cannot be placed even then
+    assert_eq!(t.add(&none, user([1, 0, 0, 2], 32, [172, 20, 10, 1], NO_CARD), CREATE_EXCL, false), Err(EINVAL));
+    // once leased it serves
+    assert_eq!(t.lookup(&nuc(true, true), [1, 0, 0, 1], None).unwrap().card, WLAN0);
+}
+
+// ---------------------------------------------------------------- records
+
+#[test]
+fn route_record_round_trip() {
+    let r = Rec { dst: [10, 0, 0, 0], gw: [172, 20, 10, 1], src: [172, 20, 10, 5], oif: 4, metric: 600, prefix: 8, proto: 3, scope: 0, kind: 1, nlflags: 0x600, nhflags: rtrec::RTNH_F_ONLINK, rflags: rtrec::R_REPLAY, table: 254 };
+    let b = r.bytes();
+    assert_eq!(b.len(), rtrec::ROUTE_RECORD);
+    assert_eq!(&b[0..4], &[10, 0, 0, 0]); // (network order, as `u32::from_le_bytes(ip)` words)
+    assert_eq!(Rec::parse(&b), Some(r));
+    assert_eq!(Rec::parse(&b[..31]), None);
+}
+
+// ---------------------------------------------------------------- rtnetlink encodings
+
+/// iproute2's `ip route add 1.0.0.1/32 via 172.20.10.1 dev wlan0` body (`struct rtmsg` and
+/// its attributes as `iproute_modify` builds them).
+fn iproute2_add_body() -> Vec<u8> {
+    let mut b = vec![2, 32, 0, 0, 254, 3, 0, 1, 0, 0, 0, 0];
+    rtroute::attr(&mut b, rtroute::RTA_DST, &[1, 0, 0, 1]);
+    rtroute::attr(&mut b, rtroute::RTA_GATEWAY, &[172, 20, 10, 1]);
+    rtroute::attr(&mut b, rtroute::RTA_OIF, &4u32.to_le_bytes());
+    b
+}
+
+#[test]
+fn parses_iproute2_route_requests() {
+    let r = rtroute::parse_route(&iproute2_add_body(), 0x600).unwrap();
+    assert_eq!((r.dst, r.prefix, r.gw, r.oif, r.proto, r.scope, r.kind, r.nlflags), ([1, 0, 0, 1], 32, [172, 20, 10, 1], 4, 3, 0, 1, 0x600));
+    // metric, src, onlink
+    let mut b = vec![2, 24, 0, 0, 254, 4, 253, 1, 4, 0, 0, 0];
+    rtroute::attr(&mut b, rtroute::RTA_DST, &[10, 9, 8, 0]);
+    rtroute::attr(&mut b, rtroute::RTA_PRIORITY, &77u32.to_le_bytes());
+    rtroute::attr(&mut b, rtroute::RTA_PREFSRC, &[172, 20, 10, 5]);
+    let r = rtroute::parse_route(&b, 0).unwrap();
+    assert_eq!((r.metric, r.src, r.nhflags, r.scope, r.proto), (77, [172, 20, 10, 5], rtrec::RTNH_F_ONLINK, 253, 4));
+    // `ip route del 1.0.0.1/32`: type unspec, scope nowhere
+    let mut d = vec![2, 32, 0, 0, 254, 0, 255, 0, 0, 0, 0, 0];
+    rtroute::attr(&mut d, rtroute::RTA_DST, &[1, 0, 0, 1]);
+    let r = rtroute::parse_route(&d, 0).unwrap();
+    assert_eq!((r.kind, r.scope, r.gw, r.oif), (0, 255, [0; 4], 0));
+}
+
+#[test]
+fn refuses_what_the_table_does_not_do() {
+    let mut v6 = iproute2_add_body();
+    v6[0] = 10;
+    assert_eq!(rtroute::parse_route(&v6, 0), Err(rtroute::EOPNOTSUPP));
+    let mut other = iproute2_add_body();
+    other[0] = 7;
+    assert_eq!(rtroute::parse_route(&other, 0), Err(rtroute::EAFNOSUPPORT));
+    let mut t = iproute2_add_body();
+    t[4] = 100;
+    assert_eq!(rtroute::parse_route(&t, 0), Err(rtroute::EOPNOTSUPP));
+    // a table >= 256 goes in RTA_TABLE
+    let mut t = iproute2_add_body();
+    t[4] = 252;
+    rtroute::attr(&mut t, rtroute::RTA_TABLE, &1000u32.to_le_bytes());
+    assert_eq!(rtroute::parse_route(&t, 0), Err(rtroute::EOPNOTSUPP));
+    let mut mp = iproute2_add_body();
+    rtroute::attr(&mut mp, rtroute::RTA_MULTIPATH, &[0; 8]);
+    assert_eq!(rtroute::parse_route(&mp, 0), Err(rtroute::EOPNOTSUPP));
+    assert_eq!(rtroute::parse_route(&[2, 32], 0), Err(rtroute::EINVAL));
+    let mut big = iproute2_add_body();
+    big[1] = 33;
+    assert_eq!(rtroute::parse_route(&big, 0), Err(rtroute::EINVAL));
+}
+
+fn attrs_of(body: &[u8]) -> Vec<(u16, Vec<u8>)> {
+    rtroute::attrs(&body[12..]).into_iter().map(|(t, d)| (t, d.to_vec())).collect()
+}
+
+fn get(a: &[(u16, Vec<u8>)], t: u16) -> Option<Vec<u8>> {
+    a.iter().find(|x| x.0 == t).map(|x| x.1.clone())
+}
+
+#[test]
+fn route_bodies_carry_what_ip_route_prints() {
+    // default via 172.20.10.1 dev wlan0 proto dhcp src 172.20.10.5 metric 600 linkdown
+    let r = Rec { gw: [172, 20, 10, 1], src: [172, 20, 10, 5], oif: 4, metric: 600, prefix: 0, proto: 16, kind: 1, nhflags: rtrec::RTNH_F_LINKDOWN, table: 254, ..Rec::default() };
+    let b = rtroute::route_body(&r);
+    assert_eq!(&b[..8], &[2, 0, 0, 0, 254, 16, 0, 1]);
+    assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 16, "RTNH_F_LINKDOWN in rtm_flags");
+    let a = attrs_of(&b);
+    assert_eq!(get(&a, rtroute::RTA_DST), None, "no RTA_DST for a default route");
+    assert_eq!(get(&a, rtroute::RTA_GATEWAY), Some(vec![172, 20, 10, 1]));
+    assert_eq!(get(&a, rtroute::RTA_OIF), Some(4u32.to_le_bytes().to_vec()));
+    assert_eq!(get(&a, rtroute::RTA_PRIORITY), Some(600u32.to_le_bytes().to_vec()));
+    assert_eq!(get(&a, rtroute::RTA_PREFSRC), Some(vec![172, 20, 10, 5]));
+    assert_eq!(get(&a, rtroute::RTA_TABLE), Some(254u32.to_le_bytes().to_vec()));
+    // a subnet: RTA_DST, no gateway; every attribute 4-aligned
+    let s = Rec { dst: [172, 20, 10, 0], prefix: 28, oif: 4, proto: 2, scope: 253, kind: 1, table: 254, ..Rec::default() };
+    let b = rtroute::route_body(&s);
+    assert_eq!(b.len() % 4, 0);
+    let a = attrs_of(&b);
+    assert_eq!(get(&a, rtroute::RTA_DST), Some(vec![172, 20, 10, 0]));
+    assert_eq!(get(&a, rtroute::RTA_GATEWAY), None);
+    assert_eq!(get(&a, rtroute::RTA_PRIORITY), None, "metric 0 is not sent");
+}
+
+#[test]
+fn ip_route_get_question_and_answer() {
+    // ip route get 1.0.0.1 oif wlan0 fibmatch
+    let mut q = vec![2, 0, 0, 0, 0, 0, 0, 0];
+    q.extend_from_slice(&rtroute::RTM_F_FIB_MATCH.to_le_bytes());
+    rtroute::attr(&mut q, rtroute::RTA_DST, &[1, 0, 0, 1]);
+    rtroute::attr(&mut q, rtroute::RTA_OIF, &4u32.to_le_bytes());
+    let g = rtroute::parse_get(&q).unwrap();
+    assert_eq!(g, rtroute::Get { dst: [1, 0, 0, 1], src: [0; 4], oif: 4, fib_match: true });
+    q[0] = 10;
+    assert_eq!(rtroute::parse_get(&q), Err(rtroute::EOPNOTSUPP));
+    // 1.0.0.1 via 172.20.10.1 dev wlan0 src 172.20.10.5 uid 1000 / cache
+    let b = rtroute::get_body([1, 0, 0, 1], 1, 4, [172, 20, 10, 5], [172, 20, 10, 1], 1000);
+    assert_eq!(&b[..8], &[2, 32, 0, 0, 254, 0, 0, 1]);
+    assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), rtroute::RTM_F_CLONED);
+    let a = attrs_of(&b);
+    assert_eq!(get(&a, rtroute::RTA_DST), Some(vec![1, 0, 0, 1]));
+    assert_eq!(get(&a, rtroute::RTA_OIF), Some(4u32.to_le_bytes().to_vec()));
+    assert_eq!(get(&a, rtroute::RTA_GATEWAY), Some(vec![172, 20, 10, 1]));
+    assert_eq!(get(&a, rtroute::RTA_PREFSRC), Some(vec![172, 20, 10, 5]));
+    assert_eq!(get(&a, rtroute::RTA_UID), Some(1000u32.to_le_bytes().to_vec()));
+    assert_eq!(get(&a, rtroute::RTA_CACHEINFO).map(|v| v.len()), Some(32));
+    // local 192.168.1.50 dev lo table local
+    let b = rtroute::get_body([192, 168, 1, 50], rtroute::RTN_LOCAL, 1, [192, 168, 1, 50], [0; 4], 0);
+    assert_eq!(&b[..8], &[2, 32, 0, 0, 255, 0, 254, 2]);
+    assert_eq!(get(&attrs_of(&b), rtroute::RTA_TABLE), Some(255u32.to_le_bytes().to_vec()));
+}
+
+#[test]
+fn neighbour_bodies_and_filter() {
+    let b = rtroute::neigh_body([172, 20, 10, 1], [0xaa, 0xbb, 0xcc, 0, 1, 2], 4);
+    // struct ndmsg: family, pads, ifindex, state, flags, type
+    assert_eq!(b[0], 2);
+    assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 4);
+    assert_eq!(u16::from_le_bytes(b[8..10].try_into().unwrap()), rtroute::NUD_REACHABLE);
+    assert_eq!(b[11], 1);
+    let a: Vec<_> = rtroute::attrs(&b[12..]).into_iter().map(|(t, d)| (t, d.to_vec())).collect();
+    assert_eq!(get(&a, rtroute::NDA_DST), Some(vec![172, 20, 10, 1]));
+    assert_eq!(get(&a, rtroute::NDA_LLADDR), Some(vec![0xaa, 0xbb, 0xcc, 0, 1, 2]));
+    // `ip neigh show dev wlan0` (strict dump: the index in the ndmsg)
+    let mut q = vec![2u8, 0, 0, 0];
+    q.extend_from_slice(&4i32.to_le_bytes());
+    q.extend_from_slice(&[0; 4]);
+    assert_eq!(rtroute::neigh_filter(&q), (2, 4));
+    assert_eq!(rtroute::neigh_filter(&[0]), (0, 0));
+}
+
+#[test]
+fn proc_net_dev_lists_every_interface() {
+    let rows = vec![
+        rtroute::DevRow { name: "lo".into(), rx_bytes: 100, rx_packets: 2, tx_bytes: 100, tx_packets: 2 },
+        rtroute::DevRow { name: "eth0".into(), rx_bytes: 123456, rx_packets: 789, tx_bytes: 4321, tx_packets: 12 },
+        rtroute::DevRow { name: "wlan0".into(), rx_bytes: 9_999_999_999, rx_packets: 5, tx_bytes: 7, tx_packets: 1 },
+    ];
+    let t = rtroute::proc_net_dev(&rows);
+    let lines: Vec<&str> = t.lines().collect();
+    assert_eq!(lines.len(), 5);
+    assert!(lines[0].starts_with("Inter-|"));
+    assert_eq!(lines[3], "  eth0:  123456     789    0    0    0     0          0         0     4321      12    0    0    0     0       0          0");
+    // what /proc/net/dev readers split on: name, then 16 numbers
+    let f: Vec<&str> = lines[4].split(|c| c == ':' || c == ' ').filter(|s| !s.is_empty()).collect();
+    assert_eq!(f.len(), 17);
+    assert_eq!((f[0], f[1], f[2], f[9], f[10]), ("wlan0", "9999999999", "5", "7", "1"));
+}
+
+#[test]
+fn proc_net_route_and_arp() {
+    let rows = vec![
+        ("wlan0".to_string(), Rec { gw: [172, 20, 10, 1], oif: 4, metric: 600, prefix: 0, kind: 1, table: 254, ..Rec::default() }),
+        ("eth0".to_string(), Rec { dst: [1, 0, 0, 1], gw: [192, 168, 1, 1], oif: 2, prefix: 32, kind: 1, table: 254, ..Rec::default() }),
+        ("eth0".to_string(), Rec { dst: [192, 168, 1, 0], oif: 2, metric: 100, prefix: 24, kind: 1, table: 254, ..Rec::default() }),
+        (String::new(), Rec { dst: [10, 2, 0, 0], prefix: 16, kind: 7, table: 254, ..Rec::default() }),
+    ];
+    let t = rtroute::proc_net_route(&rows);
+    let l: Vec<&str> = t.lines().map(|l| l.trim_end()).collect();
+    assert_eq!(l[1], "wlan0\t00000000\t010A14AC\t0003\t0\t0\t600\t00000000\t0\t0\t0");
+    assert_eq!(l[2], "eth0\t01000001\t0101A8C0\t0007\t0\t0\t0\tFFFFFFFF\t0\t0\t0");
+    assert_eq!(l[3], "eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0");
+    assert_eq!(l[4], "*\t0000020A\t00000000\t0201\t0\t0\t0\t0000FFFF\t0\t0\t0");
+    assert!(t.lines().all(|x| x.len() == 127));
+    let a = rtroute::proc_net_arp(&[([172, 20, 10, 1], [0xaa, 0xbb, 0xcc, 0, 1, 2], "wlan0".to_string())]);
+    let line = a.lines().nth(1).unwrap();
+    assert!(line.starts_with("172.20.10.1      0x1         0x2         aa:bb:cc:00:01:02"));
+    assert!(line.ends_with(" wlan0"));
+}
+
+// ---------------------------------------------------------------- the journal
+
+fn ext(add: bool, r: Rec) -> Entry {
+    Entry { label: MSG_NETS_ROUTE, args: [0, u32::from_le_bytes(r.dst) as u64 | (r.prefix as u64) << 32, 0, add as u64 | 2 | (r.oif as u64) << 32], data: Some((r.bytes().to_vec(), 2)) }
+}
+
+#[test]
+fn journal_compacts_extended_routes() {
+    let added = Rec { dst: [1, 0, 0, 1], gw: [172, 20, 10, 1], oif: 4, metric: 0, prefix: 32, proto: 3, kind: 1, rflags: rtrec::R_REPLAY, table: 254, ..Rec::default() };
+    let mut j = Journal::default();
+    assert!(j.push(ext(true, added)));
+    // `ip route del 1.0.0.1/32` (fewer fields): cancels the addition
+    let del = Rec { dst: [1, 0, 0, 1], prefix: 32, scope: 255, table: 254, ..Rec::default() };
+    assert!(j.push(ext(false, del)));
+    assert!(j.entries.is_empty());
+    // a deletion naming another gateway does not cancel it: both kept, in order
+    assert!(j.push(ext(true, added)));
+    let other = Rec { gw: [9, 9, 9, 9], ..del };
+    assert!(j.push(ext(false, other)));
+    assert_eq!(j.entries.len(), 2);
+    // an old-style (virtual link) route deletion does not touch an extended addition
+    let old = Entry { label: MSG_NETS_ROUTE, args: [0, ext(true, added).args[1], 0, 0], data: None };
+    assert!(j.push(old));
+    assert_eq!(j.entries.len(), 3);
+}

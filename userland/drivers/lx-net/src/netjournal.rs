@@ -44,6 +44,17 @@ fn pair_of(e: &Entry) -> Option<(u32, u32)> {
     (e.label == MSG_NETS_LINK_ADD && e.args[3] != 0).then(|| (e.args[3] as u32, e.args[3] as u32 + 1))
 }
 
+/// w23-r: whether the extended route deletion record `del` names the added route `add`
+/// (records as `net-server/src/rtrec.rs` lays them out: gateway 4..8, source 8..12,
+/// interface 12..16, metric 16..20; a zero field in the deletion matches anything).
+fn ext_names(del: &Option<(Vec<u8>, usize)>, add: &Option<(Vec<u8>, usize)>) -> bool {
+    let (Some((d, _)), Some((a, _))) = (del, add) else { return false };
+    if d.len() < 20 || a.len() < 20 {
+        return false;
+    }
+    (4..20).step_by(4).all(|o| d[o..o + 4] == [0; 4] || d[o..o + 4] == a[o..o + 4])
+}
+
 impl Journal {
     /// Whether one more change fits (after compaction).
     pub fn has_room(&self) -> bool {
@@ -87,8 +98,17 @@ impl Journal {
                     return true;
                 }
             }
+            // w23-r: an extended route (args[3] bit 1, its record in the data): a deletion
+            // cancels the last addition it names (every field it gives matches)
+            MSG_NETS_ROUTE if e.args[3] & 3 == 2 => {
+                let added = |x: &Entry| x.label == MSG_NETS_ROUTE && x.args[3] & 3 == 3 && x.args[0] == e.args[0] && x.args[1] == e.args[1] && ext_names(&e.data, &x.data);
+                if let Some(i) = self.entries.iter().rposition(added) {
+                    self.entries.remove(i);
+                    return true;
+                }
+            }
             MSG_NETS_ROUTE if e.args[3] & 1 == 0 => {
-                let added = |x: &Entry| x.label == MSG_NETS_ROUTE && x.args[3] & 1 != 0 && x.args[0] == e.args[0] && x.args[1] == e.args[1];
+                let added = |x: &Entry| x.label == MSG_NETS_ROUTE && x.args[3] & 3 == 1 && x.args[0] == e.args[0] && x.args[1] == e.args[1];
                 if let Some(i) = self.entries.iter().rposition(added) {
                     self.entries.remove(i);
                     return true;

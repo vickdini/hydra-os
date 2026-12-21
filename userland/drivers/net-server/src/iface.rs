@@ -175,7 +175,12 @@ impl Interface {
         } else {
             target_ip
         };
+        self.resolve_next(next_hop_ip)
+    }
 
+    /// w23-r: the MAC address of next hop `next_hop_ip` on this card (the routing table chose
+    /// it: a gateway, or the destination on the link). See [`Interface::resolve_mac`].
+    pub fn resolve_next(&mut self, next_hop_ip: [u8; 4]) -> Result<[u8; 6], &'static str> {
         // 1. Check ARP cache table
         if let Some(mac) = ARP_TABLE.lock().lookup_on(self.card, next_hop_ip) {
             return Ok(mac);
@@ -258,6 +263,18 @@ impl Interface {
 
         nic::send_frame(self.card, &eth_buf[..eth_len])
     }
+
+    /// w23-r: sends an IPv4 packet from `src` (0.0.0.0: this card's address) to `dst`
+    /// through next hop `next_hop` (the routing table's choice).
+    pub fn send_ipv4_via(&mut self, src: [u8; 4], dst_ip: [u8; 4], next_hop: [u8; 4], protocol: IpProtocol, payload: &[u8]) -> Result<(), &'static str> {
+        let dst_mac = self.resolve_next(next_hop)?;
+        let src = if src == [0; 4] { self.ip } else { src };
+        let mut ip_buf = [0u8; 1518];
+        let ip_len = Ipv4Packet::serialize(src, dst_ip, protocol, payload, &mut ip_buf)?;
+        let mut eth_buf = [0u8; 1518];
+        let eth_len = EthernetFrame::serialize(dst_mac, self.mac, EtherType::Ipv4, &ip_buf[..ip_len], &mut eth_buf)?;
+        nic::send_frame(self.card, &eth_buf[..eth_len])
+    }
 }
 
 /// Global spinlock-protected network interface singleton.
@@ -296,8 +313,32 @@ pub fn route_from(src: [u8; 4], dst: [u8; 4]) -> usize {
     crate::route::route_from(&views(), src, dst).unwrap_or(nic::ETH0)
 }
 
-/// The card the default route goes through, if any card has an address.
+/// The card the default route goes through, if any card has an address (w23-r: the
+/// routing table's default route in use; without one, wave 16's choice).
 pub fn default_card() -> Option<usize> {
-    crate::route::default_card(&views())
+    let v = views();
+    TABLE.lock().default_route(&v).map(|r| r.card).or_else(|| crate::route::default_card(&v))
 }
 // wave16 GN end
+
+// w23-r begin: the routing table (namespace 0; `rtable.rs`)
+/// The user's routes and the derived routes they deleted.
+pub static TABLE: Mutex<crate::rtable::Table> = Mutex::new(crate::rtable::Table::new());
+
+/// The route to `dst` (`oif`: only that card's routes).
+pub fn lookup(dst: [u8; 4], oif: Option<usize>) -> Result<crate::rtable::Hit, i64> {
+    let v = views();
+    TABLE.lock().lookup(&v, dst, oif)
+}
+
+/// The route for a packet from `src` to `dst` (see `rtable::Table::lookup_from`).
+pub fn lookup_from(src: [u8; 4], dst: [u8; 4]) -> Result<crate::rtable::Hit, i64> {
+    let v = views();
+    TABLE.lock().lookup_from(&v, src, dst)
+}
+
+/// Whether `ip` is the address of one of the cards.
+pub fn is_card_addr(ip: [u8; 4]) -> bool {
+    ip != [0; 4] && (0..nic::CARDS).any(|c| iface(c).lock().ip() == ip)
+}
+// w23-r end

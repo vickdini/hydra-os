@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 
 const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
+#[allow(dead_code)]
 const ENODEV: i64 = -19;
 const EINVAL: i64 = -22;
 const EDOM: i64 = -33;
@@ -328,14 +329,13 @@ impl Options {
                 return 0;
             }
             (SOL_SOCKET, SO_BINDTODEVICE) => {
-                if !cap_net_raw() {
+                // w23-r: Linux 5.7 and later: a socket not yet bound to a device may bind
+                // without CAP_NET_RAW; a change needs it. (Whether the device exists is the
+                // caller's check: `inet.rs` knows the namespace's interfaces.)
+                if !cap_net_raw() && self.vals.get(&(SOL_SOCKET, SO_BINDTODEVICE)).is_some_and(|v| !v.is_empty()) {
                     return EPERM;
                 }
-                let name: Vec<u8> = val.iter().copied().take(16).take_while(|&b| b != 0).collect();
-                if !name.is_empty() && name != b"eth0" && name != b"lo" && name != b"usb0" && name != b"wlan0" {
-                    return ENODEV;
-                }
-                name
+                val.iter().copied().take(16).take_while(|&b| b != 0).collect()
             }
             (SOL_SOCKET, n) if SOCKET_BOOLS.contains(&n) => {
                 if val.len() < 4 {
@@ -454,6 +454,12 @@ impl Options {
         }
         let i = |v: i32| v.to_le_bytes().to_vec();
         if let Some(v) = self.vals.get(&(level, name)) {
+            // w23-r: the device name with its NUL, as Linux's `sock_getbindtodevice`
+            if (level, name) == (SOL_SOCKET, SO_BINDTODEVICE) && !v.is_empty() {
+                let mut n = v.clone();
+                n.push(0);
+                return Ok(n);
+            }
             return Ok(v.clone());
         }
         Ok(match (level, name) {

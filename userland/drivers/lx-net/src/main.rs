@@ -50,6 +50,7 @@ mod netc;
 #[allow(dead_code)] // (pin/deliver: message queues co-located in linux-server)
 mod netlink;
 mod rtnl; // wave13 GFX: routing netlink per network namespace
+mod rtroute; // w23-r: routes, neighbours, /proc/net texts
 mod netsvc;
 mod packet; // wave15 GE: AF_PACKET
 mod pktfmt; // wave15 GE
@@ -249,7 +250,8 @@ fn serve(c: &LxCall, page: *mut u8) -> Answer {
 /// `/proc/net/tcp`, `tcp6`, `udp`, `udp6` (see [`MSG_LX_PROC_NET`]).
 fn proc_net(win: &mut [u8], req: &Message) -> Message {
     svcrt::notes::drain_all();
-    let text = inet::proc_net(req.args[0], req.args[1] as u32); // wave13 GFX: the reader's namespace
+    // wave13 GFX: the reader's namespace (w23-r: 4 dev, 5 route, 6 arp: every interface's)
+    let text = if req.args[0] >= 4 { rtnl::proc_net(req.args[0], req.args[1] as u32) } else { inet::proc_net(req.args[0], req.args[1] as u32) };
     let len = text.len().min(LX_PROC_KEYS_TEXT_MAX);
     win[LX_PROC_KEYS_TEXT_OFF..LX_PROC_KEYS_TEXT_OFF + len].copy_from_slice(&text.as_bytes()[..len]);
     Message::new(MSG_LX_REPLY as u64, [len as u64, 0, 0, 0])

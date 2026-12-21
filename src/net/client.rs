@@ -416,6 +416,60 @@ pub fn arp_entries_dev() -> Vec<([u8; 4], [u8; 6], &'static str)> {
     list(3).into_iter().map(|r| (ip_of(r[0]), { let m = r[1].to_le_bytes(); [m[0], m[1], m[2], m[3], m[4], m[5]] }, dev(r[2]))).collect()
 }
 
+// w23-r begin: every interface of the first namespace
+/// One interface as net-server lists it (`MSG_NETS_IFLIST`).
+#[derive(Debug, Clone, Default)]
+pub struct IfEntry {
+    /// Interface index (`lo` 1, `eth0` 2, `usb0` 3, `wlan0` 4, then the virtual links).
+    pub index: u32,
+    /// Its name.
+    pub name: alloc::string::String,
+    /// Linux `IFF_*` bits.
+    pub flags: u32,
+    /// MTU.
+    pub mtu: u32,
+    /// MAC address (zeros for `lo`).
+    pub mac: [u8; 6],
+    /// The first IPv4 address and its prefix length (`None`: none).
+    pub addr: Option<([u8; 4], u8)>,
+    /// `NETS_LINK_*`.
+    pub kind: u32,
+    /// `(bytes, packets)` received.
+    pub rx: (u64, u64),
+    /// `(bytes, packets)` sent.
+    pub tx: (u64, u64),
+}
+
+/// The first namespace's interfaces (the loopback, the cards `eth0`, `usb0`, `wlan0` that are
+/// there, its virtual links); empty without net-server.
+pub fn iflist() -> Vec<IfEntry> {
+    let cap = (CHUNK / NETS_IF_RECORD) as u64;
+    with_window(|w| {
+        let n = (request(MSG_NETS_IFLIST, [0, 0, cap, 0])?[0] as usize).min(cap as usize);
+        let u32at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let u64at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        Ok((0..n)
+            .map(|i| {
+                let b = &w[i * NETS_IF_RECORD..(i + 1) * NETS_IF_RECORD];
+                let end = b[16..32].iter().position(|&c| c == 0).unwrap_or(16);
+                IfEntry {
+                    index: u32at(b, 0),
+                    name: alloc::string::String::from_utf8_lossy(&b[16..16 + end]).into_owned(),
+                    flags: u32at(b, 4),
+                    mtu: u32at(b, 8),
+                    mac: b[32..38].try_into().unwrap(),
+                    addr: (u32at(b, 40) > 0).then(|| (ip_of(u32at(b, 48) as u64), u32at(b, 52) as u8)),
+                    kind: u32at(b, 44),
+                    rx: (u64at(b, 80), u64at(b, 88)),
+                    tx: (u64at(b, 96), u64at(b, 104)),
+                }
+            })
+            .collect())
+    })
+    .unwrap_or_default()
+}
+// w23-r end
+
 /// Table `kind` of `MSG_NETS_LIST`, as records of words.
 fn list(kind: u64) -> Vec<[u64; 8]> {
     let cap = (CHUNK / NETS_LIST_RECORD) as u64;

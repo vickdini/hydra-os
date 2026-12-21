@@ -1212,6 +1212,23 @@ pub mod net {
     pub fn arp_entries() -> Vec<([u8; 4], [u8; 6])> {
         with(|n| n.arp.clone())
     }
+    // w23-r: every interface as net-server lists them (the fake: none, so the kernel's views
+    // fall back to the status area's eth0)
+    #[derive(Debug, Clone, Default)]
+    pub struct IfEntry {
+        pub index: u32,
+        pub name: alloc::string::String,
+        pub flags: u32,
+        pub mtu: u32,
+        pub mac: [u8; 6],
+        pub addr: Option<([u8; 4], u8)>,
+        pub kind: u32,
+        pub rx: (u64, u64),
+        pub tx: (u64, u64),
+    }
+    pub fn iflist() -> Vec<IfEntry> {
+        Vec::new()
+    }
     // wave16 GN: with the device (the fake has eth0 only)
     pub fn arp_entries_dev() -> Vec<([u8; 4], [u8; 6], &'static str)> {
         with(|n| n.arp.iter().map(|&(i, m)| (i, m, "eth0")).collect())

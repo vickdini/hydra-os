@@ -64,9 +64,14 @@ pub fn proc_net_text(file: &str) -> Option<String> {
                 "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n",
             );
             let c = crate::net::client::counters();
-            let mut ifaces = alloc::vec![("lo", c[0])];
-            if !isolated && crate::net::iface().present {
-                ifaces.push(("eth0", c[1]));
+            let mut ifaces: Vec<(String, ((u64, u64), (u64, u64)))> = alloc::vec![(String::from("lo"), c[0])];
+            // w23-r: every card (usb0, wlan0 too) with its own counters (lx-net answers this
+            // file while it runs; this is the fallback)
+            let all = if isolated { Vec::new() } else { crate::net::client::iflist() };
+            if !all.is_empty() {
+                ifaces = all.into_iter().map(|i| (i.name, (i.rx, i.tx))).collect();
+            } else if !isolated && crate::net::iface().present {
+                ifaces.push((String::from("eth0"), c[1]));
             }
             if isolated {
                 ifaces[0].1 = ((0, 0), (0, 0));
@@ -175,11 +180,29 @@ pub fn proc_net_text(file: &str) -> Option<String> {
     }
 }
 
-/// The visible interfaces as `(index, name, flags, mac, ip, netmask, mtu, arphrd)`.
-fn interfaces() -> Vec<(i32, &'static str, u16, [u8; 6], [u8; 4], [u8; 4], i32, u16)> {
-    let mut out = alloc::vec![(1, "lo", 0x1 | 0x8 | 0x40, [0u8; 6], [127, 0, 0, 1], [255, 0, 0, 0], 65536, 772)];
+/// The visible interfaces as `(index, name, flags, mac, ip, netmask, mtu, arphrd)` (w23-r:
+/// every interface net-server lists, `usb0` and `wlan0` included, with or without an
+/// address: `0.0.0.0` then).
+fn interfaces() -> Vec<(i32, String, u16, [u8; 6], [u8; 4], [u8; 4], i32, u16)> {
+    let lo = (1, String::from("lo"), 0x1 | 0x8 | 0x40, [0u8; 6], [127, 0, 0, 1], [255, 0, 0, 0], 65536, 772);
+    if !super::ns::net_isolated() {
+        let all = crate::net::client::iflist();
+        if !all.is_empty() {
+            return all
+                .into_iter()
+                .map(|i| {
+                    let (ip, p) = i.addr.unwrap_or(([0; 4], 0));
+                    let mask = if p == 0 { 0 } else { u32::MAX << (32 - p.min(32) as u32) };
+                    let lo = i.kind == crate::ipc::protocol::NETS_LINK_LO;
+                    // (IFF_LOWER_UP is not in the 16 bits of ifr_flags)
+                    (i.index as i32, i.name, i.flags as u16, i.mac, ip, mask.to_be_bytes(), i.mtu as i32, if lo { 772 } else { 1 })
+                })
+                .collect();
+        }
+    }
+    let mut out = alloc::vec![lo];
     if let Some((mac, ip, mask, _)) = ethernet() {
-        out.push((2, "eth0", 0x1 | 0x2 | 0x40 | 0x1000, mac, ip, mask, 1500, 1));
+        out.push((2, String::from("eth0"), 0x1 | 0x2 | 0x40 | 0x1000, mac, ip, mask, 1500, 1));
     }
     out
 }
@@ -208,7 +231,8 @@ pub fn interface_ioctl(cmd: u64, arg: u64) -> Option<i64> {
         let cap = i32::from_le_bytes(conf[0..4].try_into().unwrap()).max(0) as usize;
         let buf = u64::from_le_bytes(conf[8..16].try_into().unwrap());
         let mut out = Vec::new();
-        for i in &ifs {
+        // (w23-r: the interfaces with an IPv4 address, as Linux's SIOCGIFCONF)
+        for i in ifs.iter().filter(|i| i.4 != [0; 4]) {
             if buf != 0 && out.len() + 40 > cap {
                 break;
             }
@@ -222,7 +246,7 @@ pub fn interface_ioctl(cmd: u64, arg: u64) -> Option<i64> {
         }
         return Some(if copy_out(arg, &(out.len() as i32).to_le_bytes()).is_ok() { 0 } else { EFAULT });
     }
-    if !matches!(cmd, 0x8910 | 0x8913 | 0x8915 | 0x8919 | 0x891b | 0x8921 | 0x8927 | 0x8933) {
+    if !matches!(cmd, 0x8910 | 0x8913 | 0x8915 | 0x8919 | 0x891b | 0x8921 | 0x8927 | 0x8933 | 0x8942) {
         return None;
     }
     let Ok(req) = copy_in(arg, 40) else { return Some(EFAULT) };
@@ -234,7 +258,11 @@ pub fn interface_ioctl(cmd: u64, arg: u64) -> Option<i64> {
         let end = req[..16].iter().position(|&b| b == 0).unwrap_or(16);
         ifs.iter().find(|i| i.1.as_bytes() == &req[..end])
     };
-    let Some(&(index, name, flags, mac, ip, mask, mtu, hw)) = found else { return Some(ENODEV) };
+    let Some((index, name, flags, mac, ip, mask, mtu, hw)) = found.cloned() else { return Some(ENODEV) };
+    // (w23-r: an interface without an address has none to tell)
+    if ip == [0; 4] && matches!(cmd, 0x8915 | 0x8919 | 0x891b) {
+        return Some(-99); // EADDRNOTAVAIL
+    }
     let mut r = [0u8; 40];
     r[..16].copy_from_slice(&req[..16]);
     match cmd {
@@ -248,6 +276,8 @@ pub fn interface_ioctl(cmd: u64, arg: u64) -> Option<i64> {
         0x8919 => r[16..32].copy_from_slice(&sockaddr_in((u32::from_be_bytes(ip) | !u32::from_be_bytes(mask)).to_be_bytes())),
         0x891b => r[16..32].copy_from_slice(&sockaddr_in(mask)),
         0x8921 => r[16..20].copy_from_slice(&mtu.to_le_bytes()),
+        // SIOCGIFTXQLEN (w23-r: `ip addr` asks; Linux's default queue length)
+        0x8942 => r[16..20].copy_from_slice(&1000i32.to_le_bytes()),
         0x8927 => {
             r[16..18].copy_from_slice(&hw.to_le_bytes());
             r[18..24].copy_from_slice(&mac);

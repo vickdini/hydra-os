@@ -23,6 +23,7 @@ files call outside themselves (other kernel modules, hardware) with fakes.
 | `tests/host-t34` | The admin interface, video, the kernel's net-server client, the console, boot glue, the emergency shell |
 | `tests/host-w7-71` | vfs-server's logic (wave 7, Group 7-1): the path walk, the name/attribute/link caches, permissions and ACLs, the boot mount table, on an in-memory file system |
 | `tests/host-w8-t` | tty-server's logic (wave 8, Group T): the line discipline, the pseudo-terminal table, the console terminal, waiting calls and hang-ups; the kernel's `lx/console.rs` encodings |
+| `tests/host-w23-r` | Network routing (wave 23, group 23-R): net-server's routing table (`rtable.rs`: longest prefix, metrics, DHCP and user routes, link down, bound devices), the route record (`rtrec.rs`), lx-net's rtnetlink route/neighbour encodings and `/proc/net/{dev,route,arp}` (`rtroute.rs`), the virtual-network journal |
 
 Each crate is self-contained: its own `Cargo.toml`, `.cargo/config.toml` (target = the host),
 `shim/` (an `x86_64` crate replacement whose privileged instructions act on a per-thread fake

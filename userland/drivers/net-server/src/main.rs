@@ -36,6 +36,9 @@ mod net;
 mod nic;
 mod packet; // wave15 GE: AF_PACKET taps
 mod route; // wave16 GN: which card a packet leaves by
+#[allow(dead_code)] // (constants the host tests use)
+mod rtable; // w23-r: the routing table
+mod rtrec; // w23-r: a route record
 mod stack;
 // wave13 GFX: one stack per network namespace, virtual links
 mod netns;
@@ -286,6 +289,7 @@ pub fn dhcp_input(c: usize, payload: &[u8]) {
         iface.set_dns_server(lease.dns_server);
         drop(iface);
         *DHCP_SERVER[c].lock() = lease.server_ip;
+        iface::TABLE.lock().lease_changed(c); // w23-r: deleted DHCP routes come back
         iface_changed();
         if c != ETH0 {
             println!("[net-server] {}: DHCP lease", nic::NAMES[c]); // wave16 GN
@@ -320,6 +324,11 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
         netns::enter(0);
         return Some(packet_request(st, label, a));
     }
+    // w23-r: the routing table's reads (namespace `a[0]`)
+    if matches!(label, MSG_NETS_ROUTES2 | MSG_NETS_ROUTE_GET) {
+        netns::enter(0);
+        return Some(route_request(st, label, a));
+    }
     if creates && !netns::admit((a[3] >> 32) as u32) {
         return Some(result(-105)); // ENOBUFS (review: NETS_MAX_STACKS)
     }
@@ -335,7 +344,8 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
     }
     // wave13 GFX end
     let r = match m.label as u32 {
-        MSG_NETS_TCP_CONNECT => match stack::tcp_connect(ip_of(a[0]), a[1] as u16, (a[2] != 0).then_some(a[2] as u16)) {
+        // (w23-r: a bound address in args[1] >> 16, a bound device in args[2] >> 32)
+        MSG_NETS_TCP_CONNECT => match stack::tcp_connect_hint(ip_of(a[0]), a[1] as u16, (a[2] as u16 != 0).then_some(a[2] as u16), stack::Hint { src: ip_of(a[1] >> 16), oif: (a[2] >> 32) as u32 }) {
             Ok(c) => {
                 own(c, a[3], H_TCP);
                 result(c as i64)
@@ -468,6 +478,8 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
             None if stack::icmp_exists(h) => result(EAGAIN),
             None => result(EBADF),
         },
+        // w23-r
+        MSG_NETS_SOCK_ROUTE => result(stack::set_hint(h, stack::Hint { src: ip_of(a[1]), oif: a[2] as u32 }).map_or_else(|e| e, |()| 0)),
         MSG_NETS_ICMP_CLOSE => {
             stack::icmp_close(h);
             disown(h);
@@ -684,21 +696,16 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
             let mut recs: Vec<([u8; 4], [u8; 4], u32, u8, u8)> = Vec::new();
             if ns == 0 {
                 // wave16 GN: the default route through the default card, then each card's subnet
-                let default = iface::default_card();
-                for c in 0..CARDS {
-                    if !nic::is_present(c) {
-                        continue;
-                    }
-                    let (ip, mask, gw) = {
-                        let i = iface(c).lock();
-                        (i.ip(), i.subnet_mask(), i.gateway())
-                    };
-                    if ip != [0; 4] {
-                        if gw != [0; 4] && default == Some(c) {
-                            recs.push(([0; 4], gw, nic::INDEX[c], 0, 2));
-                        }
-                        let net = (u32::from_be_bytes(ip) & u32::from_be_bytes(mask)).to_be_bytes();
-                        recs.push((net, [0; 4], nic::INDEX[c], prefix_of(mask), 3));
+                // (w23-r: the routing table's unicast routes; flags 3 kernel, 2 DHCP, 0 others)
+                let v = iface::views();
+                for (r, _) in iface::TABLE.lock().routes(&v) {
+                    if r.unicast() && r.card < CARDS {
+                        let fl = match r.proto {
+                            rtable::RTPROT_KERNEL => 3,
+                            rtable::RTPROT_DHCP => 2,
+                            _ => 0,
+                        };
+                        recs.push((r.dst, r.gw, nic::INDEX[r.card], r.prefix, fl));
                     }
                 }
             }
@@ -763,6 +770,11 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
         }
         MSG_NETS_LINK_DEL => netns::NET.lock().delete(ns, a[1] as u32).map_or_else(|e| e, |()| 0),
         MSG_NETS_ADDR => netns::NET.lock().address(ns, a[1] as u32, ip_of(a[2]), (a[2] >> 32) as u8, a[3] != 0).map_or_else(|e| e, |()| 0),
+        // w23-r: an extended route (a record at a[2]) of the cards' table, or of the virtual links
+        MSG_NETS_ROUTE if a[3] & 2 != 0 => match st.data(a[2], rtrec::ROUTE_RECORD as u64).and_then(|d| rtrec::Rec::parse(d)) {
+            Some(r) => card_route(ns, r, a[3] & 1 != 0),
+            None => EINVAL,
+        },
         MSG_NETS_ROUTE => netns::NET.lock().route(ns, ip_of(a[1]), (a[1] >> 32) as u8, ip_of(a[2]), (a[3] >> 32) as u32, a[3] & 1 != 0).map_or_else(|e| e, |()| 0),
         MSG_NETS_NS_GONE => {
             // (the stack and links go once its connections are done: the last process may
@@ -778,6 +790,175 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
     result(r)
 }
 // wave13 GFX end
+
+// w23-r begin: the routing table
+/// An interface index's card in namespace 0 (`None`: not a card).
+fn card_of(index: u32) -> Option<usize> {
+    nic::card_of_index(index).filter(|_| index != 0)
+}
+
+/// The record of route `r` (`linkdown`: its card has no carrier; `derived`: net-server's).
+fn rec_of(r: &rtable::Route, linkdown: bool, derived: bool) -> rtrec::Rec {
+    rtrec::Rec {
+        dst: r.dst,
+        gw: r.gw,
+        src: r.src,
+        oif: if r.card < CARDS { nic::INDEX[r.card] } else { 0 },
+        metric: r.metric,
+        prefix: r.prefix,
+        proto: r.proto,
+        scope: r.scope,
+        kind: r.kind,
+        nlflags: 0,
+        nhflags: if r.onlink { rtrec::RTNH_F_ONLINK } else { 0 } | if linkdown { rtrec::RTNH_F_LINKDOWN } else { 0 },
+        rflags: if derived { rtrec::R_DERIVED } else { 0 },
+        table: rtrec::RT_TABLE_MAIN,
+    }
+}
+
+/// An extended `MSG_NETS_ROUTE` (`add`) in namespace `ns`: in namespace 0 a route out of a
+/// card (or by a gateway in a card's subnet, or a non-unicast type) goes to the cards' table;
+/// one out of a virtual link (or by a gateway behind one) to VNET's.
+fn card_route(ns: u32, r: rtrec::Rec, add: bool) -> i64 {
+    let gw = r.gw;
+    let vnet = |add: bool| netns::NET.lock().route(ns, r.dst, r.prefix, gw, r.oif, add).map_or_else(|e| e, |()| 0);
+    if ns != 0 {
+        return vnet(add);
+    }
+    let card = card_of(r.oif);
+    if r.oif != 0 && card.is_none() {
+        // a virtual link's index, `lo` (no routes of its own here), or nothing
+        return if netns::NET.lock().links.contains_key(&r.oif) { vnet(add) } else if r.oif == 1 { -95 } else { ENODEV };
+    }
+    let unicast = r.kind == rtable::RTN_UNICAST || r.kind == rtable::RTN_UNSPEC;
+    if add && card.is_none() && unicast && gw != [0; 4] && netns::NET.lock().direct(0, gw).is_some() {
+        return vnet(true); // (a gateway behind a virtual link)
+    }
+    let v = iface::views();
+    let res = if add {
+        let route = rtable::Route {
+            dst: r.dst,
+            prefix: r.prefix,
+            gw,
+            card: card.unwrap_or(rtable::NO_CARD),
+            metric: r.metric,
+            proto: if r.proto == 0 { rtable::RTPROT_BOOT } else { r.proto },
+            scope: r.scope,
+            kind: if unicast { rtable::RTN_UNICAST } else { r.kind },
+            src: r.src,
+            onlink: r.nhflags & rtrec::RTNH_F_ONLINK != 0,
+        };
+        iface::TABLE.lock().add(&v, route, r.nlflags, r.rflags & rtrec::R_REPLAY == 0)
+    } else {
+        let p = rtable::Pattern { dst: r.dst, prefix: r.prefix, gw, card, metric: r.metric, proto: r.proto, scope: r.scope, kind: r.kind, src: r.src };
+        let d = iface::TABLE.lock().del(&v, &p).map(|_| ());
+        match d {
+            // (not the cards': maybe a virtual link's)
+            Err(rtable::ESRCH) if card.is_none() => {
+                let e = vnet(false);
+                return e;
+            }
+            d => d,
+        }
+    };
+    if res.is_ok() {
+        iface_changed();
+    }
+    res.map_or_else(|e| e, |()| 0)
+}
+
+/// `MSG_NETS_ROUTES2`, `MSG_NETS_ROUTE_GET`.
+fn route_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
+    let ns = a[0] as u32;
+    match label {
+        MSG_NETS_ROUTES2 => {
+            let mut recs: Vec<rtrec::Rec> = Vec::new();
+            if ns == 0 {
+                let v = iface::views();
+                let t = iface::TABLE.lock();
+                let derived = rtable::derived(&v);
+                for (r, down) in t.routes(&v) {
+                    recs.push(rec_of(&r, down, derived.contains(&r) && !t.user.contains(&r)));
+                }
+            }
+            // the virtual links' subnets and added routes
+            let net = netns::NET.lock();
+            for l in net.in_ns(ns) {
+                for (ip, p) in &l.addrs {
+                    let dst = (vnet::ip_u32(*ip) & vnet::mask(*p)).to_be_bytes();
+                    let down = !l.up || !net.links.get(&l.peer).is_some_and(|x| x.up);
+                    recs.push(rtrec::Rec { dst, src: *ip, oif: l.index, prefix: *p, proto: rtable::RTPROT_KERNEL, scope: rtable::RT_SCOPE_LINK, kind: rtable::RTN_UNICAST, nhflags: if down { rtrec::RTNH_F_LINKDOWN } else { 0 }, rflags: rtrec::R_DERIVED, table: rtrec::RT_TABLE_MAIN, ..Default::default() });
+                }
+            }
+            if let Some(rs) = net.routes.get(&ns) {
+                for r in rs {
+                    recs.push(rtrec::Rec { dst: r.dst, gw: r.gw, oif: r.link, prefix: r.prefix, proto: rtable::RTPROT_BOOT, scope: if r.gw == [0; 4] { rtable::RT_SCOPE_LINK } else { 0 }, kind: rtable::RTN_UNICAST, table: rtrec::RT_TABLE_MAIN, ..Default::default() });
+                }
+            }
+            drop(net);
+            let n = recs.len().min(a[2] as usize);
+            match st.data(a[1], (n * rtrec::ROUTE_RECORD) as u64) {
+                Some(d) => {
+                    for (i, r) in recs.iter().take(n).enumerate() {
+                        d[i * rtrec::ROUTE_RECORD..(i + 1) * rtrec::ROUTE_RECORD].copy_from_slice(&r.bytes());
+                    }
+                    result(recs.len() as i64)
+                }
+                None => result(EINVAL),
+            }
+        }
+        MSG_NETS_ROUTE_GET => {
+            let dst = ip_of(a[1]);
+            let oif = (a[1] >> 32) as u32;
+            let src = ip_of(a[2]);
+            let out = |st: &State, rec: Option<rtrec::Rec>| {
+                if let (Some(r), true) = (rec, a[3] != 0) {
+                    if let Some(d) = st.data(a[3] - 1, rtrec::ROUTE_RECORD as u64) {
+                        d.copy_from_slice(&r.bytes());
+                    }
+                }
+            };
+            // a local address: the local table's answer (`local ... dev lo`)
+            netns::enter(ns);
+            let local = stack::is_local(dst) || (ns == 0 && iface::is_card_addr(dst));
+            let vlink = netns::NET.lock().out_link(ns, dst).map(|(via, _)| via);
+            let vsrc = netns::link_source(dst);
+            netns::enter(0);
+            if local {
+                out(st, Some(rtrec::Rec { dst, src: dst, oif: 1, prefix: 32, proto: rtable::RTPROT_KERNEL, scope: rtable::RT_SCOPE_HOST, kind: 2, table: 255, ..Default::default() }));
+                return reply([0, 1 | 2 << 32, addr(if src != [0; 4] { src } else { dst }), 0]);
+            }
+            if let Some(via) = vlink {
+                if oif == 0 || oif == via {
+                    return reply([0, via as u64 | (rtable::RTN_UNICAST as u64) << 32, addr(vsrc.unwrap_or([0; 4])), 0]);
+                }
+            }
+            if ns != 0 {
+                return result(rtable::ENETUNREACH);
+            }
+            if oif != 0 && card_of(oif).is_none() {
+                return result(if oif == 1 { rtable::ENETUNREACH } else { ENODEV });
+            }
+            let v = iface::views();
+            let t = iface::TABLE.lock();
+            let hit = match card_of(oif) {
+                Some(c) => t.lookup(&v, dst, Some(c)),
+                None => t.lookup_from(&v, src, dst),
+            };
+            drop(t);
+            match hit {
+                Ok(h) => {
+                    out(st, Some(rec_of(&h.route, h.linkdown, false)));
+                    let gw = if h.route.gw != [0; 4] { h.route.gw } else { [0; 4] };
+                    reply([0, nic::INDEX[h.card] as u64 | (rtable::RTN_UNICAST as u64) << 32 | (h.linkdown as u64) << 40, addr(if src != [0; 4] { src } else { h.src }), addr(gw)])
+                }
+                Err(e) => result(e),
+            }
+        }
+        _ => result(ENOSYS),
+    }
+}
+// w23-r end
 
 /// `MSG_NETS_LIST`: writes up to `cap` records of table `kind` at `off`; returns how many.
 fn list(st: &State, kind: u64, off: u64, cap: u64) -> i64 {
@@ -1061,6 +1242,7 @@ fn cards_check(st: &mut State, now: u64, ask: [bool; CARDS]) {
             nic::Change::Went => {
                 println!("[net-server] {}: adapter gone", nic::NAMES[c]);
                 iface(c).lock().clear();
+                iface::TABLE.lock().card_gone(c); // w23-r: its routes go (Linux)
                 crate::net::arp::ARP_TABLE.lock().forget_card(c);
                 *DHCP[c].lock() = DhcpClient::new();
                 *DHCP_SERVER[c].lock() = [0; 4];

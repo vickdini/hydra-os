@@ -3459,6 +3459,10 @@ pub fn proc_net_text_in(file: &str, ns: u64) -> Option<alloc::string::String> {
         "tcp6" => 1,
         "udp" => 2,
         "udp6" => 3,
+        // w23-r: every interface's (usb0, wlan0 and the virtual links too), from lx-net
+        "dev" => 4,
+        "route" => 5,
+        "arp" => 6,
         _ => return None,
     };
     if !family_moved(2) || !svc::online(LXS_NET) {
