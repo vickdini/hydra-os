@@ -104,6 +104,20 @@ derived), table.
 The old `MSG_NETS_ROUTES` / `MSG_NETS_ROUTE` forms still work (the card part of the old
 dump now comes from the table).
 
+## The VM test
+
+`tests/linux/netroute_test.c` (built to `esp/bin/netroute.elf`, run as root) in phases
+`pre`, `down`, `up` on a VM with two cards on two QEMU user networks; `scratch/w23r_net.sh`
+(not in git, like the `scratch/quick.sh` it uses) runs it with `--nic none --usb` and
+
+```
+HYDRA_QEMU_EXTRA="-netdev user,id=un0 -device e1000,netdev=un0,id=nic0
+  -netdev user,id=un1,net=10.0.3.0/24 -device usb-net,netdev=un1,bus=xhci.0,id=nic1"
+```
+
+and pulls eth0's cable between the phases with the QMP step
+`?{"execute":"set_link","arguments":{"name":"nic0","up":false}}` (then `true`).
+
 ## Not done / differences from Linux
 
 - Only the main table (254); other tables, rules (`ip rule`), multipath, `via inet6`,
