@@ -135,10 +135,27 @@ fi
 
 # w23-n: hydra-nm, NetworkManager's D-Bus API for the desktop's network applet (plasma-nm)
 # and nmcli, once they are installed (libnm; tools/network-applet/install-plasma-nm.sh). A
-# second start exits at once (the name is taken). docs/wifi-plan.md 13
+# second start exits at once with 3 (the name is taken). If it dies it is started again
+# (1 s, doubling to 60 s; a run of 5 minutes resets the wait); it stays stopped after a
+# clean stop (0: SIGTERM, the bus gone) or 3. docs/wifi-plan.md 13
 if [ "$(id -u)" = 0 ] && [ -x /usr/libexec/hydra-nm ] && [ -e /usr/lib/x86_64-linux-gnu/libnm.so.0 ]; then
     mkdir -p -m 700 /run/hydra-nm
-    nice /usr/libexec/hydra-nm --log /run/hydra-nm/log </dev/null >/dev/null 2>&1 &
+    (
+        wait_s=1
+        while :; do
+            started=$(date +%s)
+            nice /usr/libexec/hydra-nm --log /run/hydra-nm/log </dev/null >/dev/null 2>&1
+            rc=$?
+            if [ "$rc" = 0 ] || [ "$rc" = 3 ]; then
+                break
+            fi
+            [ $(($(date +%s) - started)) -ge 300 ] && wait_s=1
+            echo "$(date +%T) hydra-session: hydra-nm ended with $rc; starting it again in ${wait_s} s" >>/run/hydra-nm/log
+            sleep "$wait_s"
+            wait_s=$((wait_s * 2))
+            [ "$wait_s" -gt 60 ] && wait_s=60
+        done
+    ) </dev/null >/dev/null 2>&1 &
 fi
 
 # Hydra Apps and the welcome window are written with PyQt6: installed in the background

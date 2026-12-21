@@ -15,6 +15,10 @@ use alloc::vec::Vec;
 /// Ticks between looks at `wifi.conf` (10 s): while not connected, and while the target came
 /// from the file (a changed file replaces it, w23-n).
 pub const CONF_TICKS: u64 = 1000;
+/// w23-n review 1 M5: a changed file the network came from is read again this soon (2 s), and
+/// counts only if it reads the same then (an editor that truncates the file and then writes
+/// it must not drop the link for a moment).
+pub const CONF_CONFIRM_TICKS: u64 = 200;
 /// Ticks between attempts to join the wanted network again.
 pub const REJOIN_TICKS: u64 = 3000;
 
@@ -34,6 +38,9 @@ pub struct Plan {
     /// adapter came, or the file was missing): a changed file replaces a target that came
     /// from it.
     pub conf_digest: Option<[u8; 32]>,
+    /// w23-n review 1 M5: a changed text (its digest; `Some(None)`: the file missing) seen
+    /// once, waiting to be seen again before it counts.
+    pub conf_pending: Option<Option<[u8; 32]>>,
 }
 
 /// w23-n: what reading `wifi.conf` again means for the network to be on.
@@ -77,6 +84,7 @@ impl Plan {
         self.auto_off = true;
         self.from_conf = false;
         self.conf_digest = None; // w23-n
+        self.conf_pending = None;
     }
 
     /// The adapter is new (set up again): try at once.
@@ -97,6 +105,7 @@ impl Plan {
             self.from_conf = false;
         }
         self.conf_digest = None;
+        self.conf_pending = None;
         self.next_conf = 0;
     }
 
@@ -122,7 +131,19 @@ impl Plan {
     /// w23-n: the file was read: `digest` of its text (keyed, see `main.rs`; `None` when it
     /// is missing), `ssid` the network it names. Says what the caller does ([`Conf`]): on
     /// `Replace` and `Dropped` it leaves the old network.
+    ///
+    /// Review 1 M5: while the network came from the file, a change counts only once the same
+    /// changed text was read twice in a row ([`CONF_CONFIRM_TICKS`] apart): before that the
+    /// answer is `Same { fresh: false }` and [`Plan::conf_unsettled`] is true (the caller
+    /// takes no `psk=` from such a text).
     pub fn conf_read(&mut self, digest: Option<[u8; 32]>, ssid: Option<Vec<u8>>) -> Conf {
+        if self.from_conf && digest != self.conf_digest && self.conf_pending != Some(digest) {
+            self.conf_pending = Some(digest);
+            // (conf_due set the next look CONF_TICKS ahead: sooner, to confirm it)
+            self.next_conf = self.next_conf.saturating_sub(CONF_TICKS - CONF_CONFIRM_TICKS);
+            return Conf::Same { fresh: false };
+        }
+        self.conf_pending = None;
         let fresh = digest != self.conf_digest;
         self.conf_digest = digest;
         match ssid {
@@ -147,6 +168,11 @@ impl Plan {
             }
             _ => Conf::Same { fresh },
         }
+    }
+
+    /// Review 1 M5: a changed `wifi.conf` was read once and waits to be confirmed.
+    pub fn conf_unsettled(&self) -> bool {
+        self.conf_pending.is_some()
     }
 
     pub fn conf_found(&mut self, ssid: Vec<u8>) {

@@ -2,7 +2,7 @@
 //! (`ctl.rs`: `MSG_WIFI_INFO`, `MSG_WIFI_LIST`) and the `wifi.conf` fix in `plan.rs` (NUC
 //! 2026-12-21: after an edit of the file the driver kept hunting the old SSID, even across
 //! an unplug of the adapter).
-use crate::plan::{Act, Conf, Plan, CONF_TICKS};
+use crate::plan::{Act, Conf, Plan, CONF_CONFIRM_TICKS, CONF_TICKS};
 use crate::*;
 
 const AP: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
@@ -222,14 +222,20 @@ fn conf_edit_replaces_the_network_taken_from_it() {
     // unchanged: nothing
     assert_eq!(p.conf_read(d(1), Some(b"A".to_vec())), Conf::Same { fresh: false });
     assert_eq!(p.target.as_deref(), Some(&b"A"[..]));
-    // edited to B: replace
+    // edited to B: replace (once the new text reads the same twice, review 1 M5)
     assert!(p.conf_due(2 * CONF_TICKS, false, false, false));
+    assert_eq!(p.conf_read(d(2), Some(b"B".to_vec())), Conf::Same { fresh: false });
+    assert!(p.conf_unsettled());
+    assert!(!p.conf_due(2 * CONF_TICKS + CONF_CONFIRM_TICKS - 1, false, false, false));
+    assert!(p.conf_due(2 * CONF_TICKS + CONF_CONFIRM_TICKS, false, false, false), "confirmed soon, not CONF_TICKS later");
     assert_eq!(p.conf_read(d(2), Some(b"B".to_vec())), Conf::Replace);
+    assert!(!p.conf_unsettled());
     assert_eq!(p.target.as_deref(), Some(&b"B"[..]));
     assert!(p.from_conf);
     // (the caller left A: idle now) B is joined at once, not after REJOIN_TICKS
     assert_eq!(p.next(2 * CONF_TICKS, true, false), Act::Scan(b"B".to_vec()));
     // edited again, same SSID (another psk=): no replacement, but fresh (psk= taken again)
+    assert_eq!(p.conf_read(d(3), Some(b"B".to_vec())), Conf::Same { fresh: false });
     assert_eq!(p.conf_read(d(3), Some(b"B".to_vec())), Conf::Same { fresh: true });
     assert_eq!(p.target.as_deref(), Some(&b"B"[..]));
 }
@@ -245,6 +251,7 @@ fn conf_edit_while_hunting() {
     assert_eq!(p.next(500, true, false), Act::Join(b"A".to_vec()));
     p.tried(500);
     assert!(p.conf_due(CONF_TICKS, true, false, false));
+    p.conf_read(d(2), Some(b"B".to_vec()));
     assert_eq!(p.conf_read(d(2), Some(b"B".to_vec())), Conf::Replace);
     assert_eq!(p.next(CONF_TICKS, true, false), Act::Scan(b"B".to_vec()));
 }
@@ -259,6 +266,7 @@ fn conf_removed_drops_the_network() {
     p.next(1, true, false);
     p.tried(1);
     assert!(p.conf_due(CONF_TICKS, false, false, false));
+    assert_eq!(p.conf_read(None, None), Conf::Same { fresh: false }, "missing once: not yet");
     assert_eq!(p.conf_read(None, None), Conf::Dropped);
     assert_eq!(p.target, None);
     assert!(!p.from_conf);
@@ -268,6 +276,7 @@ fn conf_removed_drops_the_network() {
     assert_eq!(p.conf_read(d(4), Some(b"C".to_vec())), Conf::New);
     assert_eq!(p.target.as_deref(), Some(&b"C"[..]));
     // a file without ssid= (only comments) drops it too
+    p.conf_read(d(5), None);
     assert_eq!(p.conf_read(d(5), None), Conf::Dropped);
 }
 
@@ -329,4 +338,49 @@ fn conf_due_rules() {
     p.conf_read(d(1), Some(b"A".to_vec()));
     p.next(CONF_TICKS, true, false); // a join waits (want)
     assert!(!p.conf_due(CONF_TICKS, true, false, false), "not while a join waits to start");
+}
+
+/// Review 1 M5: an editor that truncates wifi.conf and then writes it: the read between
+/// (empty, or half written) must not drop or replace the network taken from it.
+#[test]
+fn conf_truncated_file_does_not_drop_the_link() {
+    let mut p = Plan::default();
+    p.conf_due(0, true, false, false);
+    assert_eq!(p.conf_read(d(1), Some(b"Home".to_vec())), Conf::New);
+    p.next(0, true, false);
+    p.next(1, true, false);
+    p.tried(1);
+    // read while empty (its digest d(9), no ssid=): nothing yet
+    assert_eq!(p.conf_read(d(9), None), Conf::Same { fresh: false });
+    assert_eq!(p.target.as_deref(), Some(&b"Home"[..]));
+    assert!(p.from_conf);
+    // the editor wrote the same text back: settled, nothing happened
+    assert_eq!(p.conf_read(d(1), Some(b"Home".to_vec())), Conf::Same { fresh: false });
+    assert!(!p.conf_unsettled());
+    assert_eq!(p.target.as_deref(), Some(&b"Home"[..]));
+    // half written (an SSID cut short "Ho"), then the new full text (another psk=): the cut
+    // one never counts, the full one after its second read (fresh: psk= taken again)
+    assert_eq!(p.conf_read(d(10), Some(b"Ho".to_vec())), Conf::Same { fresh: false });
+    assert_eq!(p.conf_read(d(11), Some(b"Home".to_vec())), Conf::Same { fresh: false });
+    assert!(p.conf_unsettled());
+    assert_eq!(p.conf_read(d(11), Some(b"Home".to_vec())), Conf::Same { fresh: true });
+    assert_eq!(p.target.as_deref(), Some(&b"Home"[..]));
+    // missing for a moment (rm, then a new file): not dropped
+    assert_eq!(p.conf_read(None, None), Conf::Same { fresh: false });
+    assert_eq!(p.conf_read(d(11), Some(b"Home".to_vec())), Conf::Same { fresh: false });
+    assert_eq!(p.target.as_deref(), Some(&b"Home"[..]));
+    // an unplug forgets a pending text
+    p.conf_read(d(12), None);
+    p.adapter_gone();
+    assert!(!p.conf_unsettled());
+}
+
+/// Review 1 M5: with nothing taken from the file (first read, a manual network) a read
+/// counts at once (the boot case is not slowed down).
+#[test]
+fn conf_first_read_counts_at_once() {
+    let mut p = Plan::default();
+    p.conf_due(0, true, false, false);
+    assert_eq!(p.conf_read(d(1), Some(b"A".to_vec())), Conf::New);
+    assert!(!p.conf_unsettled());
 }

@@ -404,6 +404,8 @@ struct St {
     // w21-w end
     /// w22-f: the wifi.conf psk= warning was printed.
     conf_psk_warned: bool,
+    /// w23-n review 1 L6: the text whose bad `psk=` was reported (once per text).
+    conf_psk_err_for: Option<[u8; 32]>,
     /// w23-n: the key of `wifi.conf`'s digest (random per driver start, so the digest of a
     /// file holding a passphrase says nothing outside this process).
     conf_key: [u8; 16],
@@ -1023,8 +1025,9 @@ impl St {
         let fresh = self.conf_changed(Some(digest), ssid.clone());
         if let Some(ssid) = ssid {
             let follows = self.plan.from_conf && self.plan.target.as_deref() == Some(&ssid[..]);
-            // (the psk= of a changed file, or again while the network from it lost its PMK)
-            if follows && (fresh || need_key) {
+            // (the psk= of a changed file, or again while the network from it lost its PMK;
+            // never from a text not yet confirmed, review 1 M5)
+            if follows && !self.plan.conf_unsettled() && (fresh || need_key) {
                 match link::parse_conf_psk(text) {
                     Some(_) if !private => {
                         if !self.conf_psk_warned {
@@ -1041,7 +1044,26 @@ impl St {
                         }
                         crypto::wipe(&mut secret);
                     }
-                    Some(Err(why)) => println!("[wifi] /etc/hydra/wifi.conf: psk= ignored: {}", why),
+                    Some(Err(why)) => {
+                        // review 1 L6: once per text, not at every read
+                        if self.conf_psk_err_for != Some(digest) {
+                            println!("[wifi] /etc/hydra/wifi.conf: psk= ignored: {}", why);
+                            self.conf_psk_err_for = Some(digest);
+                        }
+                        // review 1 L5: the file's key changed: the old one goes
+                        if fresh {
+                            if let Some(a) = self.ad.as_mut() {
+                                a.link.clear_psk();
+                            }
+                        }
+                    }
+                    // review 1 L5: a changed file without psk= (an open network, or the key
+                    // removed): the PMK taken from the old text goes
+                    None if fresh => {
+                        if let Some(a) = self.ad.as_mut() {
+                            a.link.clear_psk();
+                        }
+                    }
                     None => {}
                 }
             }
@@ -1270,6 +1292,7 @@ fn main(args: &[&str]) {
         tell: true,
         told: (false, 0),
         conf_psk_warned: false,
+        conf_psk_err_for: None,
         conf_key: [0; 16],
     };
     rand::fill(&mut st.conf_key); // w23-n

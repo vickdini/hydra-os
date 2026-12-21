@@ -839,8 +839,8 @@ boot as `/usr/libexec/hydra-nm`, owns `org.freedesktop.NetworkManager` on the sy
 - **Settings** + **Settings.Connection**: keyfiles in `/etc/NetworkManager/system-connections`
   (NetworkManager's own format, root-owned, mode 600; others are ignored). `ListConnections`,
   `GetConnectionByUuid`, `AddConnection(Unsaved)`, `Update(Unsaved)`, `Delete`, `GetSettings`
-  (never secrets), `GetSecrets` (root, or a caller polkit allows `settings.modify.system`),
-  `Save`; signals `NewConnection`, `ConnectionRemoved`, `Updated`, `Removed`.
+  (never secrets), `GetSecrets`, `ClearSecrets` and `Save` (root, or a caller polkit allows
+  `settings.modify.own` for its own connection, `settings.modify.system` for others); signals `NewConnection`, `ConnectionRemoved`, `Updated`, `Removed`.
 - **AgentManager** + the SecretAgent flow: plasma-nm's kded module registers an agent; when a
   network needs a key (no saved psk, `psk-flags` agent-owned, or the driver reports a wrong key)
   hydra-nm calls the agent's `GetSecrets` with `ALLOW_INTERACTION` (plus `REQUEST_NEW` after a
@@ -930,8 +930,62 @@ BlueZ's daemon. Nothing in W5 depends on it.
    with the saved passphrase, no question).
 5. wifi.conf fix: write `/etc/hydra/wifi.conf` with network A, wait for the join, change it to
    network B: the driver log says `[wifi] /etc/hydra/wifi.conf changed: joining B instead`
-   within about 10 s (the file is looked at every `CONF_TICKS`) and joins B; unplug and
+   within about 12 s (the file is looked at every `CONF_TICKS`, a change is confirmed by a
+   second read 2 s later) and joins B; unplug and
    replug the adapter: it reads the file fresh (B), not A. Remove the file: `no longer names a
    network: leaving the one it named`, and the driver leaves B.
 6. Optional: unplug the adapter while connected from KDE: the Wi-Fi entry goes from the
    popup, the wired one stays; plug it back: autoconnect joins the saved network.
+
+### 13.9 Review 1 (what other local users may do)
+
+hydra-nm runs as root and takes calls from every local user, so review 1 hardened it:
+
+- **Types**: every method's argument signature is checked before anything is read
+  (`bad_signature`, `InvalidArgs` otherwise), and the settings parser checks each type inside
+  `a{sa{sv}}` (and the agents' answers, `a{sa{sv}}` only). Before, a wrongly typed call (for
+  example `AddConnection` with `a{ii}`) reached libdbus's own checks and the daemon died
+  (SIGSEGV, exit 139, reproduced with the old build). hydra-session also starts hydra-nm
+  again when it dies (1 s doubling to 60 s; exit 0 = stopped, 3 = the name is taken: no
+  restart).
+- **Keyfile values**: `connection.uuid` must be a canonical UUID (hex with dashes at 8, 13,
+  18, 23; upper case is taken in lower case) on D-Bus and in keyfiles; `interface-name`, the
+  permission's user name, `key-mgmt` and the ip methods take only `[A-Za-z0-9._-]`;
+  `keyfile_write` refuses a connection with other values. File names come only from checked
+  values (the uuid, or the id with `/`, control characters and a leading dot replaced).
+- **polkit** also for `ClearSecrets`/`Save` (`settings.modify.own`/`.system`), `RequestScan`
+  (`wifi.scan`) and `Device.Statistics.RefreshRateMs` (`enable-disable-statistics`).
+- **Owners**: a connection may name only its caller as its user (root: anyone); changing a
+  connection's user (or making it every user's) needs `settings.modify.system`. A user's
+  connection is shown (`ListConnections`, `GetConnectionByUuid`, `GetSettings`, properties)
+  and activated only for its user and root, as with NetworkManager. At most 16 connections
+  per user; the last 8 of the 64 slots are kept for the wired cards' generated connections and
+  the driver's own joins.
+- **Secret agents**: a user's connection asks only its user's agents; a connection for every
+  user asks root's agents and those of the user who activated it (autoconnect: root's only);
+  a passphrase from a user's agent for such a connection is used for that activation and not
+  written to the system's keyfile. `SaveSecrets` follows the same rule.
+- **Waiting for polkit** (up to 2 minutes): the pending call keeps the ids of its
+  connection, device, access point and active connection and looks them up again when polkit
+  answers ("went away" if gone), so a reused slot is never acted on.
+- **Small ones**: the callers' uids are cached per unique bus name (one blocking question per
+  caller, 1 s at most; forgotten at `NameOwnerChanged`); allocation failures answer
+  `NoMemory`; the `--log` file is opened 0600 after `umask` and kept under 512 KiB (the full
+  one becomes `FILE.old`); a refused `/dev/hydra-wifi` descriptor is closed.
+- **Driver (wifi.conf)**: while the network came from the file, a changed text counts only
+  after it reads the same twice in a row (2 s apart), so an editor that truncates and then
+  writes the file does not drop the link; no `psk=` is taken from an unconfirmed text. A
+  changed file for the same SSID without `psk=` (or with a bad one) clears the PMK taken from
+  the old text; a bad `psk=` is reported once per text, not every 10 s.
+- **Install script**: every step fails loudly (`HYDRA-PLASMA-NM FAILED`), `apt-get update`
+  included; `/usr/lib/hydra-nm/installed` records the packages the script installed;
+  `--remove` removes plasma-nm only if the script installed it, asks apt first
+  (`apt-get -s remove`) and removes nothing if more packages would go.
+- **Tests**: `tests/hydra-nm/security.sh` (114 checks, run by `run.sh`): hydra-nm with
+  `--test-polkit allow|deny[:MS[:ACTIONS]]` (polkit's answers for callers other than root;
+  only with `--bus`, a private test bus), callers root, nobody and daemon through `setpriv`,
+  a test secret agent (`tests/hydra-nm/agent.c`): malformed calls for every method taking a
+  dict or a variant (as root and as nobody), bad uuids and injected newlines, the polkit
+  denials, owners and visibility, the quota, the agent rules, a wrongly typed agent answer,
+  and a slot reused while polkit waits. `tests/host-w23-n`: a truncated or briefly missing
+  wifi.conf keeps the link.

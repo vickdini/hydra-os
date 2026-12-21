@@ -119,7 +119,51 @@ static const char *conn_dir = "/etc/NetworkManager/system-connections";
 static const char *wifi_node = "/run/hydra-nm/wifi";
 static char nm_version[32] = NM_VERSION_DEFAULT;
 static FILE *logf;
+static const char *log_path;
 static int wireless_enabled = 1;
+/* --test-polkit (tests on a private bus only): 0 off, else how polkit answers non-root
+ * callers: TP_DENY no, TP_ALLOW yes, after test_pk_delay ms; the actions in test_pk_except
+ * (a list of action name ends, "settings.modify.own,network-control") the other way */
+enum { TP_OFF, TP_DENY, TP_ALLOW };
+static int test_pk, test_pk_delay;
+static const char *test_pk_except = "";
+
+static int test_pk_answer(const char *action) {
+    int yes = test_pk == TP_ALLOW;
+    char list[512];
+    snprintf(list, sizeof list, "%s", test_pk_except);
+    size_t al = strlen(action);
+    for (char *sv = NULL, *e = strtok_r(list, ",", &sv); e; e = strtok_r(NULL, ",", &sv)) {
+        size_t el = strlen(e);
+        if (el && el <= al && !strcmp(action + al - el, e) && (el == al || action[al - el - 1] == '.'))
+            return !yes;
+    }
+    return yes;
+}
+
+/* the --log file is kept below LOG_MAX: the full one becomes FILE.old (tmpfs: review 1, L2) */
+#define LOG_MAX (512 * 1024)
+
+static FILE *log_open(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return NULL;
+    fchmod(fd, 0600);
+    FILE *f = fdopen(fd, "a");
+    if (!f)
+        close(fd);
+    return f;
+}
+
+static void log_rotate(void) {
+    if (!logf || !log_path || ftell(logf) < LOG_MAX)
+        return;
+    char old[600];
+    snprintf(old, sizeof old, "%s.old", log_path);
+    fclose(logf);
+    rename(log_path, old);
+    logf = log_open(log_path);
+}
 
 static void logmsg(const char *fmt, ...) {
     va_list ap;
@@ -134,6 +178,8 @@ static void logmsg(const char *fmt, ...) {
     va_end(ap);
     fputc('\n', f);
     fflush(f);
+    if (f == logf)
+        log_rotate();
 }
 #define vlog(...)                                                                                                                          \
     do {                                                                                                                                   \
@@ -467,6 +513,10 @@ struct active {
     int external;           /* the driver joined by itself (console, wifi.conf) */
     int save_to_agent;      /* hand the passphrase to the owner's agent once connected */
     int failed_at_ms;
+    int has_req;            /* activated by a caller (not autoconnect): its uid */
+    uid_t req_uid;
+    int asked_agent;        /* the agent (index) asked, and its uid */
+    uid_t asked_uid;
 };
 
 struct agent {
@@ -612,7 +662,18 @@ static int conn_by_uuid(const char *u) {
     return -1;
 }
 
-static int conn_new(void) {
+/* The last CONN_RESERVED slots are kept for the wired cards' generated connections and the
+ * driver's own joins (`reserved`): saved and added connections cannot take them, and a
+ * user's own connections are at most MAX_USER_CONN (review 1, M3). */
+#define CONN_RESERVED MAX_DEV
+#define MAX_USER_CONN 16
+
+static int conn_new(int reserved) {
+    int n = 0;
+    for (int i = 0; i < MAX_CONN; i++)
+        n += conns[i].used;
+    if (!reserved && n >= MAX_CONN - CONN_RESERVED)
+        return -1;
     for (int i = 0; i < MAX_CONN; i++)
         if (!conns[i].used) {
             memset(&conns[i], 0, sizeof conns[i]);
@@ -645,12 +706,21 @@ static int conn_save(int i) {
     mkdir("/etc/NetworkManager", 0755);
     mkdir(conn_dir, 0700);
     char name[200], path[512], tmp[560];
+    /* (file names only from checked values: the uuid is canonical, keyfile_name has no
+     * '/' and no leading dot; review 1, H2) */
+    char u[40];
+    snprintf(u, sizeof u, "%s", c->c.uuid);
+    if (!nm_uuid_ok(u) || strcmp(u, c->c.uuid) != 0) {
+        logmsg("%s: not saved (its uuid is not a UUID)", c->c.id);
+        return -1;
+    }
     if (!c->filename[0]) {
+        struct stat st;
         keyfile_name(&c->c, name, sizeof name);
         snprintf(path, sizeof path, "%s/%s", conn_dir, name);
-        /* (another connection's file of that name: the uuid's) */
-        if (access(path, F_OK) == 0)
-            snprintf(path, sizeof path, "%s/%s.nmconnection", conn_dir, c->c.uuid);
+        /* (another connection's file, or anything else, of that name: the uuid's) */
+        if (lstat(path, &st) == 0)
+            snprintf(path, sizeof path, "%s/%s.nmconnection", conn_dir, u);
         snprintf(c->filename, sizeof c->filename, "%s", path);
     }
     char *text = keyfile_write(&c->c);
@@ -711,7 +781,7 @@ static void load_keyfiles(void) {
             free(text);
             continue;
         }
-        int i = conn_new();
+        int i = conn_new(0);
         char why[160] = "";
         if (i < 0 || keyfile_parse(text, &conns[i].c, why, sizeof why) != 0 || conn_by_uuid(conns[i].c.uuid) != i) {
             if (i >= 0) {
@@ -1493,19 +1563,59 @@ struct pk_req {
     void *data;
 };
 
+/* The callers' uids by unique name (the bus never gives a unique name twice; an entry goes
+ * when its name does, NameOwnerChanged): the bus is asked once per caller, not once per
+ * call (review 1, L3: each question blocks the loop). */
+#define MAX_UIDC 64
+static struct {
+    char name[128];
+    uid_t uid;
+    long long used;
+} uidc[MAX_UIDC];
+
+static void uid_forget(const char *name) {
+    for (int i = 0; i < MAX_UIDC; i++)
+        if (uidc[i].name[0] && !strcmp(uidc[i].name, name))
+            uidc[i].name[0] = 0;
+}
+
 static int sender_uid(const char *sender, uid_t *uid) {
+    if (!sender)
+        return -1;
+    int slot = -1; /* (a free entry, else the one used longest ago) */
+    for (int i = 0; i < MAX_UIDC; i++) {
+        if (uidc[i].name[0] && !strcmp(uidc[i].name, sender)) {
+            *uid = uidc[i].uid;
+            uidc[i].used = now_ms();
+            return 0;
+        }
+        if (!uidc[i].name[0]) {
+            if (slot < 0 || uidc[slot].name[0])
+                slot = i;
+        } else if (slot < 0 || (uidc[slot].name[0] && uidc[i].used < uidc[slot].used))
+            slot = i;
+    }
     DBusMessage *q = dbus_message_new_method_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixUser");
+    if (!q)
+        return -1;
     dbus_message_append_args(q, DBUS_TYPE_STRING, &sender, DBUS_TYPE_INVALID);
-    DBusMessage *r = dbus_connection_send_with_reply_and_block(bus, q, 3000, NULL);
+    DBusMessage *r = dbus_connection_send_with_reply_and_block(bus, q, 1000, NULL);
     dbus_message_unref(q);
     dbus_uint32_t u = 0;
     int ok = r && dbus_message_get_args(r, NULL, DBUS_TYPE_UINT32, &u, DBUS_TYPE_INVALID);
     if (r)
         dbus_message_unref(r);
-    if (ok)
-        *uid = u;
-    return ok ? 0 : -1;
+    if (!ok)
+        return -1;
+    *uid = u;
+    if (sender[0] == ':' && strlen(sender) < sizeof uidc[slot].name) {
+        snprintf(uidc[slot].name, sizeof uidc[slot].name, "%s", sender);
+        uidc[slot].uid = u;
+        uidc[slot].used = now_ms();
+    }
+    return 0;
 }
+
 
 static int pk_result(DBusMessage *r) {
     It it, st;
@@ -1517,6 +1627,38 @@ static int pk_result(DBusMessage *r) {
     if (dbus_message_iter_get_arg_type(&st) == DBUS_TYPE_BOOLEAN)
         dbus_message_iter_get_basic(&st, &a);
     return a;
+}
+
+/* --test-polkit: decisions given after test_pk_delay ms (from the main loop) */
+#define MAX_DEFER 32
+static struct {
+    DBusMessage *call;
+    pk_cb cb;
+    void *data;
+    long long due;
+    int ok;
+} deferred[MAX_DEFER];
+
+static void run_deferred(void) {
+    long long t = now_ms();
+    for (int i = 0; i < MAX_DEFER; i++)
+        if (deferred[i].call && deferred[i].due <= t) {
+            DBusMessage *c = deferred[i].call;
+            deferred[i].call = NULL;
+            deferred[i].cb(c, deferred[i].ok, deferred[i].data);
+            dbus_message_unref(c);
+        }
+}
+
+static int deferred_wait(int limit) {
+    long long t = now_ms();
+    for (int i = 0; i < MAX_DEFER; i++)
+        if (deferred[i].call) {
+            long long left = deferred[i].due - t;
+            if (left < limit)
+                limit = left < 0 ? 0 : (int)left;
+        }
+    return limit;
 }
 
 static void pk_done(DBusPendingCall *pc, void *data) {
@@ -1565,16 +1707,33 @@ static void pk_check(DBusMessage *call, const char *action, pk_cb cb, void *data
         cb(call, 1, data);
         return;
     }
+    if (test_pk) {
+        int yes = test_pk_answer(action);
+        logmsg("test polkit: %s for uid %u: %s in %d ms", action, (unsigned)uid, yes ? "yes" : "no", test_pk_delay);
+        for (int i = 0; test_pk_delay && i < MAX_DEFER; i++)
+            if (!deferred[i].call) {
+                deferred[i].call = dbus_message_ref(call);
+                deferred[i].cb = cb;
+                deferred[i].data = data;
+                deferred[i].ok = yes;
+                deferred[i].due = now_ms() + test_pk_delay;
+                return;
+            }
+        cb(call, yes, data);
+        return;
+    }
     /* (with user interaction, as NetworkManager: plasma-nm does not set D-Bus's flag) */
-    DBusMessage *q = pk_message(sender, action, 1);
+    struct pk_req *r = calloc(1, sizeof *r);
+    DBusMessage *q = r ? pk_message(sender, action, 1) : NULL;
     DBusPendingCall *pc = NULL;
-    if (!dbus_connection_send_with_reply(bus, q, &pc, 120000) || !pc) {
-        dbus_message_unref(q);
+    if (!q || !dbus_connection_send_with_reply(bus, q, &pc, 120000) || !pc) {
+        if (q)
+            dbus_message_unref(q);
+        free(r);
         cb(call, 0, data);
         return;
     }
     dbus_message_unref(q);
-    struct pk_req *r = calloc(1, sizeof *r);
     r->call = dbus_message_ref(call);
     r->cb = cb;
     r->data = data;
@@ -1714,21 +1873,43 @@ static int parse_settings(It *it, struct sin *s) {
         snprintf(s->err, sizeof s->err, "settings must be a{sa{sv}}");
         return -1;
     }
+    /* (every type checked before it is read: a wrong one is an error, never a crash;
+     * review 1, H1) */
+    if (dbus_message_iter_get_element_type(it) != DBUS_TYPE_DICT_ENTRY) {
+        snprintf(s->err, sizeof s->err, "settings must be a{sa{sv}}");
+        return -1;
+    }
     It top;
     dbus_message_iter_recurse(it, &top);
     while (dbus_message_iter_get_arg_type(&top) == DBUS_TYPE_DICT_ENTRY) {
         It e, d;
         const char *setting;
         dbus_message_iter_recurse(&top, &e);
+        if (dbus_message_iter_get_arg_type(&e) != DBUS_TYPE_STRING) {
+            snprintf(s->err, sizeof s->err, "settings must be a{sa{sv}}");
+            return -1;
+        }
         dbus_message_iter_get_basic(&e, &setting);
         dbus_message_iter_next(&e);
+        if (dbus_message_iter_get_arg_type(&e) != DBUS_TYPE_ARRAY || dbus_message_iter_get_element_type(&e) != DBUS_TYPE_DICT_ENTRY) {
+            snprintf(s->err, sizeof s->err, "settings must be a{sa{sv}}");
+            return -1;
+        }
         dbus_message_iter_recurse(&e, &d);
         while (dbus_message_iter_get_arg_type(&d) == DBUS_TYPE_DICT_ENTRY) {
             It pe, v;
             const char *k;
             dbus_message_iter_recurse(&d, &pe);
+            if (dbus_message_iter_get_arg_type(&pe) != DBUS_TYPE_STRING) {
+                snprintf(s->err, sizeof s->err, "settings must be a{sa{sv}}");
+                return -1;
+            }
             dbus_message_iter_get_basic(&pe, &k);
             dbus_message_iter_next(&pe);
+            if (dbus_message_iter_get_arg_type(&pe) != DBUS_TYPE_VARIANT) {
+                snprintf(s->err, sizeof s->err, "settings must be a{sa{sv}}");
+                return -1;
+            }
             dbus_message_iter_recurse(&pe, &v);
             int t = dbus_message_iter_get_arg_type(&v);
             if (!strcmp(setting, "connection")) {
@@ -1752,6 +1933,10 @@ static int parse_settings(It *it, struct sin *s) {
                     s->has_prio = 1;
                 } else if (!strcmp(k, "permissions") && t == DBUS_TYPE_ARRAY) {
                     It a;
+                    if (dbus_message_iter_get_element_type(&v) != DBUS_TYPE_STRING) {
+                        snprintf(s->err, sizeof s->err, "connection.permissions must be as");
+                        return -1;
+                    }
                     dbus_message_iter_recurse(&v, &a);
                     s->has_perm = 1;
                     if (dbus_message_iter_get_arg_type(&a) == DBUS_TYPE_STRING) {
@@ -1759,10 +1944,20 @@ static int parse_settings(It *it, struct sin *s) {
                         dbus_message_iter_get_basic(&a, &p);
                         if (!strncmp(p, "user:", 5)) {
                             size_t n = strcspn(p + 5, ":");
-                            if (n < sizeof s->perm_user) {
-                                memcpy(s->perm_user, p + 5, n);
-                                s->perm_user[n] = 0;
+                            if (n >= sizeof s->perm_user) {
+                                snprintf(s->err, sizeof s->err, "connection.permissions: user name too long");
+                                return -1;
                             }
+                            memcpy(s->perm_user, p + 5, n);
+                            s->perm_user[n] = 0;
+                        } else {
+                            snprintf(s->err, sizeof s->err, "connection.permissions: only \"user:NAME:\" is supported");
+                            return -1;
+                        }
+                        dbus_message_iter_next(&a);
+                        if (dbus_message_iter_get_arg_type(&a) != DBUS_TYPE_INVALID) {
+                            snprintf(s->err, sizeof s->err, "connection.permissions: Hydra's connections have one user");
+                            return -1;
                         }
                     }
                 }
@@ -1772,7 +1967,11 @@ static int parse_settings(It *it, struct sin *s) {
                     const uint8_t *b;
                     int n = 0;
                     dbus_message_iter_recurse(&v, &a);
-                    if (dbus_message_iter_get_arg_type(&a) == DBUS_TYPE_BYTE || dbus_message_iter_get_arg_type(&a) == DBUS_TYPE_INVALID) {
+                    if (dbus_message_iter_get_element_type(&v) != DBUS_TYPE_BYTE) {
+                        snprintf(s->err, sizeof s->err, "802-11-wireless.ssid must be ay");
+                        return -1;
+                    }
+                    {
                         dbus_message_iter_get_fixed_array(&a, &b, &n);
                         if (n >= 1 && n <= NM_SSID_MAX) {
                             memcpy(s->ssid, b, (size_t)n);
@@ -1815,6 +2014,17 @@ static int parse_settings(It *it, struct sin *s) {
             dbus_message_iter_next(&d);
         }
         dbus_message_iter_next(&top);
+    }
+    /* (values that name files or go into keyfiles as they are: review 1, H2) */
+    if (s->has_uuid && !nm_uuid_ok(s->uuid)) {
+        snprintf(s->err, sizeof s->err, "connection.uuid is not a UUID");
+        return -1;
+    }
+    if ((s->has_ifname && s->ifname[0] && !nm_word_ok(s->ifname)) || (s->perm_user[0] && !nm_word_ok(s->perm_user)) ||
+        (s->has_v4 && !nm_word_ok(s->ipv4_method)) || (s->has_v6 && !nm_word_ok(s->ipv6_method)) ||
+        (s->has_key_mgmt && s->key_mgmt[0] && !nm_word_ok(s->key_mgmt))) {
+        snprintf(s->err, sizeof s->err, "interface-name, permissions, key-mgmt and method take only A-Z a-z 0-9 . _ -");
+        return -1;
     }
     if (s->has_mode && strcmp(s->mode, "infrastructure") != 0) {
         snprintf(s->err, sizeof s->err, "Wi-Fi mode '%s' is not supported on Hydra (only infrastructure)", s->mode);
@@ -1870,11 +2080,13 @@ static int apply_settings(struct nmconn *c, const struct sin *s, int apx, int cr
             snprintf(c->id, sizeof c->id, "Wired connection");
     }
     if (s->has_uuid && creating) {
-        if (strlen(s->uuid) != 36) {
+        char u[40];
+        snprintf(u, sizeof u, "%s", s->uuid);
+        if (!nm_uuid_ok(u)) {
             snprintf(err, errlen, "connection.uuid is not a UUID");
             return -1;
         }
-        snprintf(c->uuid, sizeof c->uuid, "%s", s->uuid);
+        snprintf(c->uuid, sizeof c->uuid, "%s", u);
     } else if (creating)
         new_uuid(c->uuid);
     if (s->has_autoconnect)
@@ -1920,6 +2132,10 @@ static int apply_settings(struct nmconn *c, const struct sin *s, int apx, int cr
         snprintf(c->ipv6_method, sizeof c->ipv6_method, "%s", s->ipv6_method);
     if (!nm_utf8_ok((const uint8_t *)c->id, (int)strlen(c->id)))
         snprintf(c->id, sizeof c->id, "%s", c->uuid);
+    if (!nmc_words_ok(c)) {
+        snprintf(err, errlen, "interface-name, permissions, key-mgmt and method take only A-Z a-z 0-9 . _ -");
+        return -1;
+    }
     return 0;
 }
 
@@ -1927,18 +2143,34 @@ static int apply_settings(struct nmconn *c, const struct sin *s, int apx, int cr
  * secret agents
  * ------------------------------------------------------------------------------------- */
 
-static int agent_for(int ci, int start) {
-    for (int i = start; i < MAX_AGENT; i++) {
-        if (!agents[i].used)
-            continue;
-        if (conns[ci].c.perm_user[0]) {
-            char n[64];
-            if (user_name(agents[i].uid, n, sizeof n) != 0 || strcmp(n, conns[ci].c.perm_user) != 0)
-                continue;
-        }
-        return i;
+/* Whether agent g may get (and give) the passphrase of activation a's connection: a user's
+ * connection only its user's agents; one for every user root's agents and the agents of the
+ * user who activated it (who passed polkit's network-control), never someone else's
+ * (review 1, M1). */
+static int agent_may(int g, int ci, int has_req, uid_t req_uid) {
+    if (!agents[g].used)
+        return 0;
+    if (conns[ci].c.perm_user[0]) {
+        char n[64];
+        return user_name(agents[g].uid, n, sizeof n) == 0 && !strcmp(n, conns[ci].c.perm_user);
     }
+    return agents[g].uid == 0 || (has_req && agents[g].uid == req_uid);
+}
+
+/* the first agent from `start` for activation a */
+static int agent_for(int a, int start) {
+    for (int i = start; i < MAX_AGENT; i++)
+        if (agent_may(i, acts[a].conn, acts[a].has_req, acts[a].req_uid))
+            return i;
     return -1;
+}
+
+/* whether an autoconnect of connection ci (nobody asked for it) has an agent to ask */
+static int conn_has_agent(int ci) {
+    for (int i = 0; i < MAX_AGENT; i++)
+        if (agent_may(i, ci, 0, 0))
+            return 1;
+    return 0;
 }
 
 static void activation_failed(int a, uint32_t dev_reason, uint32_t ac_reason, const char *why);
@@ -1967,7 +2199,8 @@ static void secrets_reply(DBusPendingCall *pc, void *data) {
     if (r && dbus_message_get_type(r) == DBUS_MESSAGE_TYPE_METHOD_RETURN) {
         It it;
         struct sin s;
-        if (dbus_message_iter_init(r, &it) && parse_settings(&it, &s) == 0 && s.has_psk && nm_psk_ok(s.psk)) {
+        if (dbus_message_has_signature(r, "a{sa{sv}}") && dbus_message_iter_init(r, &it) && parse_settings(&it, &s) == 0 && s.has_psk &&
+            nm_psk_ok(s.psk)) {
             snprintf(psk, sizeof psk, "%s", s.psk);
             got = 1;
         }
@@ -1976,14 +2209,18 @@ static void secrets_reply(DBusPendingCall *pc, void *data) {
     const char *ename = r && dbus_message_get_type(r) == DBUS_MESSAGE_TYPE_ERROR ? dbus_message_get_error_name(r) : NULL;
     if (r)
         dbus_message_unref(r);
-    if (a >= 0 && acts[a].asking) {
+    if (a >= 0 && acts[a].asking && acts[a].asked_agent == q->agent) {
         acts[a].asking = 0;
         if (got) {
-            logmsg("%s: a passphrase came from the secret agent", conns[acts[a].conn].c.id);
+            int ci = acts[a].conn;
+            logmsg("%s: a passphrase came from the secret agent", conns[ci].c.id);
             snprintf(acts[a].psk, sizeof acts[a].psk, "%s", psk);
-            /* the user's new passphrase for a connection whose secret the system keeps */
-            if (conns[acts[a].conn].c.psk_flags == 0 && !(conns[acts[a].conn].flags & (CF_EXTERNAL | CF_GENERATED))) {
-                snprintf(conns[acts[a].conn].c.psk, sizeof conns[acts[a].conn].c.psk, "%s", psk);
+            /* the new passphrase for a connection whose secret the system keeps: kept for
+             * a user's connection (its owner's agent) or from root's agent; a user's answer
+             * for every user's connection is used for this activation only (review 1, M1) */
+            if (conns[ci].c.psk_flags == 0 && !(conns[ci].flags & (CF_EXTERNAL | CF_GENERATED)) &&
+                (conns[ci].c.perm_user[0] || acts[a].asked_uid == 0)) {
+                snprintf(conns[ci].c.psk, sizeof conns[ci].c.psk, "%s", psk);
                 acts[a].save_to_agent = 0;
             }
             start_connect(a);
@@ -2001,7 +2238,7 @@ static void secrets_reply(DBusPendingCall *pc, void *data) {
 /* Asks the next agent (from index `from`) for the activation's passphrase. */
 static void ask_agent(int a, int from) {
     int ci = acts[a].conn;
-    int g = agent_for(ci, from);
+    int g = agent_for(a, from);
     if (g < 0) {
         activation_failed(a, NM_REASON_NO_SECRETS, NM_AC_REASON_NO_SECRETS,
                           from ? "no secret agent gave a passphrase" : "a passphrase is needed and no secret agent (password dialog) is registered");
@@ -2028,9 +2265,17 @@ static void ask_agent(int a, int from) {
     }
     dbus_message_unref(m);
     struct sec_req *q = calloc(1, sizeof *q);
+    if (!q) {
+        dbus_pending_call_cancel(pc);
+        dbus_pending_call_unref(pc);
+        activation_failed(a, NM_REASON_NO_SECRETS, NM_AC_REASON_NO_SECRETS, "out of memory");
+        return;
+    }
     q->act_id = acts[a].id;
     q->agent = g;
     acts[a].asking = 1;
+    acts[a].asked_agent = g;
+    acts[a].asked_uid = agents[g].uid;
     devs[acts[a].dev].state = NM_DEVICE_STATE_NEED_AUTH;
     devs[acts[a].dev].reason = NM_REASON_NONE;
     logmsg("%s: asking the secret agent %s of uid %u for the passphrase%s", conns[ci].c.id, agents[g].ident, (unsigned)agents[g].uid,
@@ -2042,7 +2287,7 @@ static void ask_agent(int a, int from) {
 /* The owner's agent keeps an agent-owned passphrase (KWallet), after a working connect. */
 static void save_to_agent(int a) {
     int ci = acts[a].conn;
-    int g = agent_for(ci, 0);
+    int g = agent_for(a, 0);
     if (g < 0 || !acts[a].psk[0])
         return;
     DBusMessage *m = dbus_message_new_method_call(agents[g].sender, AGENT_PATH, AGENT_IFACE, "SaveSecrets");
@@ -2173,7 +2418,8 @@ static void start_connect(int a) {
 
 /* Starts connection ci on device dv (an access point apx, or -1). The active connection's
  * index, or -1 with `err`. */
-static int activate(int ci, int dv, int apx, const char *psk, char *err, size_t errlen) {
+/* `req`: the uid of the caller who asked for it (NULL: autoconnect), whose agent may be asked */
+static int activate(int ci, int dv, int apx, const char *psk, const uid_t *req, char *err, size_t errlen) {
     struct conn *c = &conns[ci];
     if (devs[dv].type == NM_DEVICE_TYPE_ETHERNET) {
         if (devs[dv].ac >= 0 && acts[devs[dv].ac].conn == ci)
@@ -2198,6 +2444,8 @@ static int activate(int ci, int dv, int apx, const char *psk, char *err, size_t 
         return -1;
     }
     devs[dv].ac = a;
+    acts[a].has_req = req != NULL;
+    acts[a].req_uid = req ? *req : 0;
     c->user_blocked = 0;
     c->blocked_until = 0;
     if (psk)
@@ -2257,7 +2505,7 @@ static int wired_name_ok(const char *n) {
 static void wired_conn(int dv) {
     if (devs[dv].gen_conn >= 0 && conns[devs[dv].gen_conn].used)
         return;
-    int ci = conn_new();
+    int ci = conn_new(1);
     if (ci < 0)
         return;
     int k = 1;
@@ -2386,7 +2634,7 @@ static void external_link(int dv) {
             break;
         }
     if (ci < 0) {
-        ci = conn_new();
+        ci = conn_new(1);
         if (ci < 0)
             return;
         struct nmconn *c = &conns[ci].c;
@@ -2428,8 +2676,10 @@ static void refresh_wifi(void) {
             dev_remove(dv);
         if (r != 0 && r != -ENODEV && r != -EAGAIN)
             vlog("Wi-Fi driver: %s", strerror(-r));
-        if (r == -EPERM || r == -EACCES || r == -ENXIO)
+        if ((r == -EPERM || r == -EACCES || r == -ENXIO) && wifi_fd >= 0) {
+            close(wifi_fd);
             wifi_fd = -1;
+        }
         return;
     }
     int list_due = w.last_scan != wi.last_scan || !wi.valid || (wi.scanning && !w.scanning);
@@ -2563,7 +2813,7 @@ static void autoconnect(int dv) {
             (c->flags & (CF_EXTERNAL | CF_GENERATED)))
             continue;
         /* a passphrase: the system's, or an agent to ask (the user's session) */
-        if (c->c.key_mgmt[0] && !c->c.psk[0] && agent_for(i, 0) < 0)
+        if (c->c.key_mgmt[0] && !c->c.psk[0] && !conn_has_agent(i))
             continue;
         int ap = -1;
         for (int a = 0; a < MAX_AP; a++)
@@ -2581,7 +2831,7 @@ static void autoconnect(int dv) {
         return;
     char err[200];
     logmsg("autoconnect: %s", conns[best].c.id);
-    if (activate(best, dv, best_ap, NULL, err, sizeof err) < 0)
+    if (activate(best, dv, best_ap, NULL, NULL, err, sizeof err) < 0)
         logmsg("autoconnect of %s: %s", conns[best].c.id, err);
 }
 
@@ -2644,17 +2894,45 @@ static DBusMessage *reply_paths(DBusMessage *m, char paths[][80], int n) {
     return r;
 }
 
-/* the deferred part of a call that polkit must allow first */
-enum { P_ADD_ACTIVATE = 1, P_ACTIVATE, P_DEACTIVATE, P_ADD, P_UPDATE, P_DELETE, P_SECRETS, P_WIRELESS, P_DISCONNECT };
+/* the deferred part of a call that polkit must allow first. The objects are kept by id and
+ * looked up again when polkit answers: a slot may hold another object by then (the wait can
+ * last two minutes; review 1, M4). */
+enum {
+    P_ADD_ACTIVATE = 1,
+    P_ACTIVATE,
+    P_DEACTIVATE,
+    P_ADD,
+    P_UPDATE,
+    P_DELETE,
+    P_SECRETS,
+    P_WIRELESS,
+    P_DISCONNECT,
+    P_CLEAR,
+    P_SAVE,
+    P_SCAN,
+    P_RATE
+};
 struct pending_op {
     int kind;
-    int ci, dv, apx, ai;
+    int conn_id, dev_id, ap_id, act_id; /* 0: none */
     int save;
     int v2;
     struct sin s;
     int has_s;
     dbus_bool_t flag;
+    uint32_t rate;
 };
+
+static struct pending_op *op_new(int kind) {
+    struct pending_op *o = calloc(1, sizeof *o);
+    if (o)
+        o->kind = kind;
+    return o;
+}
+
+static DBusMessage *no_memory(DBusMessage *m) {
+    return dbus_message_new_error(m, DBUS_ERROR_NO_MEMORY, "out of memory");
+}
 
 static void op_free(struct pending_op *o) {
     if (o->has_s)
@@ -2662,12 +2940,67 @@ static void op_free(struct pending_op *o) {
     free(o);
 }
 
+static int conn_by_id(int id) {
+    for (int i = 0; id > 0 && i < MAX_CONN; i++)
+        if (conns[i].used && conns[i].id == id)
+            return i;
+    return -1;
+}
+static int dev_by_id(int id) {
+    for (int i = 0; id > 0 && i < MAX_DEV; i++)
+        if (devs[i].used && devs[i].id == id)
+            return i;
+    return -1;
+}
+static int ap_by_id(int id) {
+    for (int i = 0; id > 0 && i < MAX_AP; i++)
+        if (aps[i].used && aps[i].id == id)
+            return i;
+    return -1;
+}
+
+/* the caller's user name (0), or -1 */
+static int caller_name(DBusMessage *m, uid_t *uid, char *n, size_t len) {
+    return sender_uid(dbus_message_get_sender(m), uid) == 0 && user_name(*uid, n, len) == 0 ? 0 : -1;
+}
+
 static int conn_owned_by_caller(int ci, DBusMessage *m) {
     if (!conns[ci].c.perm_user[0])
         return 0;
     uid_t uid;
     char n[64];
-    return sender_uid(dbus_message_get_sender(m), &uid) == 0 && user_name(uid, n, sizeof n) == 0 && !strcmp(n, conns[ci].c.perm_user);
+    return caller_name(m, &uid, n, sizeof n) == 0 && !strcmp(n, conns[ci].c.perm_user);
+}
+
+/* Whether connection ci is the caller's to see: one for every user, or the caller's own
+ * (root sees all), as with NetworkManager (review 1, L7). */
+static int conn_visible(int ci, DBusMessage *m) {
+    if (!conns[ci].c.perm_user[0])
+        return 1;
+    uid_t uid;
+    if (sender_uid(dbus_message_get_sender(m), &uid) != 0)
+        return 0;
+    return uid == 0 || conn_owned_by_caller(ci, m);
+}
+
+/* Whether the caller may make `user` a connection's user: only itself, root anyone
+ * ("" is every user's: polkit's modify.system decides; review 1, M2). */
+static int perm_user_ok(DBusMessage *m, const char *user) {
+    if (!user[0])
+        return 1;
+    uid_t uid;
+    char n[64];
+    if (sender_uid(dbus_message_get_sender(m), &uid) != 0)
+        return 0;
+    return uid == 0 || (user_name(uid, n, sizeof n) == 0 && !strcmp(n, user));
+}
+
+static int user_conn_count(const char *user) {
+    int n = 0;
+    for (int i = 0; i < MAX_CONN; i++)
+        if (conns[i].used && !strcmp(conns[i].c.perm_user, user))
+            n++;
+    return n;
 }
 
 static const char *modify_action(int user_conn) {
@@ -2697,28 +3030,39 @@ static void op_decided(DBusMessage *m, int ok, void *data) {
     struct pending_op *o = data;
     char err[220] = "";
     if (!ok) {
-        reply_error(m, o->kind == P_ADD || o->kind == P_UPDATE || o->kind == P_DELETE || o->kind == P_SECRETS ? ERR_SETTINGS_PERM : ERR_PERM,
-                    "Not authorized (polkit)");
+        int settings = o->kind == P_ADD || o->kind == P_UPDATE || o->kind == P_DELETE || o->kind == P_SECRETS || o->kind == P_CLEAR ||
+                       o->kind == P_SAVE;
+        reply_error(m, settings ? ERR_SETTINGS_PERM : ERR_PERM, "Not authorized (polkit)");
         op_free(o);
         return;
     }
+    /* (the objects as they are now) */
+    int oci = conn_by_id(o->conn_id), odv = dev_by_id(o->dev_id), oapx = ap_by_id(o->ap_id), oai = act_by_id(o->act_id);
+    uid_t req;
+    int has_req = sender_uid(dbus_message_get_sender(m), &req) == 0;
     switch (o->kind) {
     case P_ADD_ACTIVATE: {
-        int ci = conn_new();
+        if (odv < 0) {
+            reply_error(m, ERR_UNKNOWN_DEV, "the device went away");
+            break;
+        }
+        if (o->s.perm_user[0] && user_conn_count(o->s.perm_user) >= MAX_USER_CONN) {
+            reply_error(m, ERR_SETTINGS_FAILED, "too many connections of this user");
+            break;
+        }
+        int ci = conn_new(0);
         if (ci < 0) {
             reply_error(m, ERR_SETTINGS_FAILED, "too many connections");
             break;
         }
-        if (o->apx >= 0 && !aps[o->apx].used)
-            o->apx = -1;
-        if (apply_settings(&conns[ci].c, &o->s, o->apx, 1, err, sizeof err) != 0 || conn_by_uuid(conns[ci].c.uuid) != ci) {
+        if (apply_settings(&conns[ci].c, &o->s, oapx, 1, err, sizeof err) != 0 || conn_by_uuid(conns[ci].c.uuid) != ci) {
             if (!err[0])
                 snprintf(err, sizeof err, "a connection with that uuid exists");
             conn_free(ci);
             reply_error(m, ERR_SETTINGS_INVALID, err);
             break;
         }
-        if (!conn_available_on(ci, o->dv)) {
+        if (!conn_available_on(ci, odv)) {
             conn_free(ci);
             reply_error(m, ERR_NOT_AVAILABLE, "the connection does not fit the device");
             break;
@@ -2731,7 +3075,7 @@ static void op_decided(DBusMessage *m, int ok, void *data) {
         conns[ci].flags = 0;
         if (conn_save(ci) != 0)
             conns[ci].flags = CF_UNSAVED;
-        int a = activate(ci, o->dv, o->apx, psk[0] ? psk : NULL, err, sizeof err);
+        int a = activate(ci, odv, oapx, psk[0] ? psk : NULL, has_req ? &req : NULL, err, sizeof err);
         nm_wipe(psk, sizeof psk);
         if (a < 0) {
             reply_error(m, ERR_FAILED, err);
@@ -2742,22 +3086,22 @@ static void op_decided(DBusMessage *m, int ok, void *data) {
         break;
     }
     case P_ACTIVATE: {
-        if (!conns[o->ci].used || !devs[o->dv].used) {
+        if (oci < 0 || odv < 0) {
             reply_error(m, ERR_UNKNOWN_CONN, "the connection or device went away");
             break;
         }
-        int a = activate(o->ci, o->dv, o->apx, NULL, err, sizeof err);
+        int a = activate(oci, odv, oapx, NULL, has_req ? &req : NULL, err, sizeof err);
         if (a < 0) {
             reply_error(m, ERR_FAILED, err);
             break;
         }
-        reply_activation(m, o->ci, a, -1);
+        reply_activation(m, oci, a, -1);
         break;
     }
     case P_DEACTIVATE:
     case P_DISCONNECT: {
-        int a = o->ai;
-        if (a < 0 || !acts[a].used) {
+        int a = oai;
+        if (a < 0) {
             reply_error(m, ERR_NOT_ACTIVE, "The connection is not active");
             break;
         }
@@ -2779,11 +3123,18 @@ static void op_decided(DBusMessage *m, int ok, void *data) {
         break;
     }
     case P_ADD: {
-        int ci = conn_new();
-        if (ci < 0 || apply_settings(&conns[ci].c, &o->s, -1, 1, err, sizeof err) != 0 || conn_by_uuid(conns[ci].c.uuid) != ci) {
-            if (ci >= 0)
-                conn_free(ci);
-            reply_error(m, ERR_SETTINGS_INVALID, err[0] ? err : "invalid connection");
+        if (o->s.perm_user[0] && user_conn_count(o->s.perm_user) >= MAX_USER_CONN) {
+            reply_error(m, ERR_SETTINGS_FAILED, "too many connections of this user");
+            break;
+        }
+        int ci = conn_new(0);
+        if (ci < 0) {
+            reply_error(m, ERR_SETTINGS_FAILED, "too many connections");
+            break;
+        }
+        if (apply_settings(&conns[ci].c, &o->s, -1, 1, err, sizeof err) != 0 || conn_by_uuid(conns[ci].c.uuid) != ci) {
+            conn_free(ci);
+            reply_error(m, ERR_SETTINGS_INVALID, err[0] ? err : "a connection with that uuid exists");
             break;
         }
         if (conns[ci].c.psk_flags)
@@ -2810,11 +3161,11 @@ static void op_decided(DBusMessage *m, int ok, void *data) {
         break;
     }
     case P_UPDATE: {
-        if (!conns[o->ci].used) {
+        if (oci < 0) {
             reply_error(m, ERR_UNKNOWN_CONN, "the connection went away");
             break;
         }
-        struct nmconn tmp = conns[o->ci].c;
+        struct nmconn tmp = conns[oci].c;
         if (apply_settings(&tmp, &o->s, -1, 0, err, sizeof err) != 0) {
             nmc_wipe(&tmp);
             reply_error(m, ERR_SETTINGS_INVALID, err);
@@ -2822,14 +3173,16 @@ static void op_decided(DBusMessage *m, int ok, void *data) {
         }
         if (tmp.psk_flags)
             nm_wipe(tmp.psk, sizeof tmp.psk);
-        conns[o->ci].c = tmp;
+        conns[oci].c = tmp;
         nmc_wipe(&tmp);
-        conns[o->ci].flags &= ~(uint32_t)(CF_GENERATED | CF_EXTERNAL);
+        conns[oci].flags &= ~(uint32_t)(CF_GENERATED | CF_EXTERNAL);
         if (o->save)
-            conn_save(o->ci);
+            conn_save(oci);
         else
-            conns[o->ci].flags |= CF_UNSAVED;
-        emit_simple(m ? dbus_message_get_path(m) : "/", CONN_IFACE, "Updated", DBUS_TYPE_INVALID, NULL);
+            conns[oci].flags |= CF_UNSAVED;
+        char cp[80];
+        conn_path(oci, cp, sizeof cp);
+        emit_simple(cp, CONN_IFACE, "Updated", DBUS_TYPE_INVALID, NULL);
         DBusMessage *r = dbus_message_new_method_return(m);
         if (o->v2) {
             It it, d;
@@ -2841,8 +3194,8 @@ static void op_decided(DBusMessage *m, int ok, void *data) {
         break;
     }
     case P_DELETE: {
-        int ci = o->ci;
-        if (!conns[ci].used) {
+        int ci = oci;
+        if (ci < 0) {
             reply_error(m, ERR_UNKNOWN_CONN, "the connection went away");
             break;
         }
@@ -2865,16 +3218,51 @@ static void op_decided(DBusMessage *m, int ok, void *data) {
         break;
     }
     case P_SECRETS: {
-        int ci = o->ci;
-        if (!conns[ci].used) {
+        if (oci < 0) {
             reply_error(m, ERR_UNKNOWN_CONN, "the connection went away");
             break;
         }
         DBusMessage *r = dbus_message_new_method_return(m);
         It it;
         dbus_message_iter_init_append(r, &it);
-        append_settings(&it, ci, 1, conns[ci].c.psk);
+        append_settings(&it, oci, 1, conns[oci].c.psk);
         send_reply(r);
+        break;
+    }
+    case P_CLEAR:
+    case P_SAVE: {
+        if (oci < 0) {
+            reply_error(m, ERR_UNKNOWN_CONN, "the connection went away");
+            break;
+        }
+        if (o->kind == P_CLEAR) {
+            nm_wipe(conns[oci].c.psk, sizeof conns[oci].c.psk);
+            logmsg("%s: secrets cleared", conns[oci].c.id);
+        }
+        if (o->kind == P_SAVE || !(conns[oci].flags & CF_UNSAVED))
+            conn_save(oci);
+        send_reply(dbus_message_new_method_return(m));
+        break;
+    }
+    case P_SCAN: {
+        int r = wifi_req('C', NULL, 0, NULL, NULL, 0);
+        if (r == 0) {
+            vlog("scan requested");
+            scan_requested = 1;
+        } else
+            vlog("scan request: %s (the table of the last scan is kept)", strerror(-r));
+        send_reply(dbus_message_new_method_return(m));
+        break;
+    }
+    case P_RATE: {
+        if (odv < 0) {
+            reply_error(m, ERR_UNKNOWN_DEV, "the device went away");
+            break;
+        }
+        devs[odv].stats_rate = o->rate == 0 ? 0 : o->rate < 500 ? 500 : o->rate;
+        read_links();
+        refresh_stats(1);
+        send_reply(dbus_message_new_method_return(m));
         break;
     }
     case P_WIRELESS: {
@@ -2959,9 +3347,11 @@ static void perm_done(DBusPendingCall *pc, void *data) {
     if (r && dbus_message_get_type(r) == DBUS_MESSAGE_TYPE_METHOD_RETURN && dbus_message_iter_init(r, &it) &&
         dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_STRUCT) {
         dbus_message_iter_recurse(&it, &st);
-        dbus_message_iter_get_basic(&st, &a);
+        if (dbus_message_iter_get_arg_type(&st) == DBUS_TYPE_BOOLEAN)
+            dbus_message_iter_get_basic(&st, &a);
         dbus_message_iter_next(&st);
-        dbus_message_iter_get_basic(&st, &ch);
+        if (dbus_message_iter_get_arg_type(&st) == DBUS_TYPE_BOOLEAN)
+            dbus_message_iter_get_basic(&st, &ch);
     }
     if (r)
         dbus_message_unref(r);
@@ -2973,13 +3363,17 @@ static void perm_done(DBusPendingCall *pc, void *data) {
 
 static void get_permissions(DBusMessage *m) {
     struct perm_batch *b = calloc(1, sizeof *b);
+    if (!b) {
+        send_reply(no_memory(m));
+        return;
+    }
     b->call = dbus_message_ref(m);
     uid_t uid = 1;
     const char *sender = dbus_message_get_sender(m);
     int all = no_polkit || (sender && sender_uid(sender, &uid) == 0 && uid == 0);
     for (int k = 0; k < NPERM; k++)
-        snprintf(b->result[k], 8, "%s", all ? "yes" : "no");
-    if (all) {
+        snprintf(b->result[k], 8, "%s", all || (test_pk && test_pk_answer(perm_actions[k])) ? "yes" : "no");
+    if (all || test_pk) {
         perm_finish(b);
         return;
     }
@@ -2988,16 +3382,17 @@ static void get_permissions(DBusMessage *m) {
         DBusMessage *q = pk_message(sender, perm_actions[k], 0);
         DBusPendingCall *pc = NULL;
         struct perm_one *o = calloc(1, sizeof *o);
-        o->b = b;
-        o->k = k;
-        if (!dbus_connection_send_with_reply(bus, q, &pc, 25000) || !pc) {
-            dbus_message_unref(q);
+        if (!o || !q || !dbus_connection_send_with_reply(bus, q, &pc, 25000) || !pc) {
+            if (q)
+                dbus_message_unref(q);
             free(o);
             if (--b->left == 0)
                 perm_finish(b);
             continue;
         }
         dbus_message_unref(q);
+        o->b = b;
+        o->k = k;
         dbus_pending_call_set_notify(pc, perm_done, o, NULL);
         dbus_pending_call_unref(pc);
     }
@@ -3043,18 +3438,24 @@ static DBusMessage *handle_manager(DBusMessage *m, const char *member) {
                 }
         if (dv < 0 || !conn_available_on(ci, dv))
             return dbus_message_new_error(m, ERR_UNKNOWN_DEV, "No suitable device found for this connection");
-        struct pending_op *o = calloc(1, sizeof *o);
-        o->kind = P_ACTIVATE;
-        o->ci = ci;
-        o->dv = dv;
-        o->apx = ap_of_path(sp);
+        /* (a user's connection only by its user, or root: review 1, L7) */
+        if (!conn_visible(ci, m))
+            return dbus_message_new_error(m, ERR_PERM, "The connection is not visible to this user.");
+        struct pending_op *o = op_new(P_ACTIVATE);
+        if (!o)
+            return no_memory(m);
+        o->conn_id = conns[ci].id;
+        o->dev_id = devs[dv].id;
+        int apx = ap_of_path(sp);
+        o->ap_id = apx >= 0 ? aps[apx].id : 0;
         pk_check(m, "org.freedesktop.NetworkManager.network-control", op_decided, o);
         return NULL;
     }
     if (!strcmp(member, "AddAndActivateConnection") || !strcmp(member, "AddAndActivateConnection2")) {
         It it;
-        struct pending_op *o = calloc(1, sizeof *o);
-        o->kind = P_ADD_ACTIVATE;
+        struct pending_op *o = op_new(P_ADD_ACTIVATE);
+        if (!o)
+            return no_memory(m);
         o->v2 = !strcmp(member, "AddAndActivateConnection2");
         o->has_s = 1;
         const char *dp = "/", *sp = "/";
@@ -3067,23 +3468,20 @@ static DBusMessage *handle_manager(DBusMessage *m, const char *member) {
             dbus_message_iter_get_basic(&it, &dp);
         if (dbus_message_iter_next(&it) && dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_OBJECT_PATH)
             dbus_message_iter_get_basic(&it, &sp);
-        o->dv = dev_of_path(dp);
-        o->apx = ap_of_path(sp);
-        if (o->dv < 0 && (o->s.has_ssid || o->apx >= 0))
-            o->dv = dev_wifi();
-        if (o->dv < 0) {
+        int dv = dev_of_path(dp), apx = ap_of_path(sp);
+        if (dv < 0 && (o->s.has_ssid || apx >= 0))
+            dv = dev_wifi();
+        if (dv < 0) {
             op_free(o);
             return dbus_message_new_error(m, ERR_UNKNOWN_DEV, "No suitable device found");
         }
+        o->dev_id = devs[dv].id;
+        o->ap_id = apx >= 0 ? aps[apx].id : 0;
         /* a user's own connection needs modify.own, one for every user modify.system */
         int own = o->s.has_perm && o->s.perm_user[0];
-        if (own) {
-            uid_t uid;
-            char n[64];
-            if (sender_uid(dbus_message_get_sender(m), &uid) != 0 || user_name(uid, n, sizeof n) != 0 || (uid != 0 && strcmp(n, o->s.perm_user) != 0)) {
-                op_free(o);
-                return dbus_message_new_error(m, ERR_SETTINGS_PERM, "a connection may name only its caller as its user");
-            }
+        if (own && !perm_user_ok(m, o->s.perm_user)) {
+            op_free(o);
+            return dbus_message_new_error(m, ERR_SETTINGS_PERM, "a connection may name only its caller as its user");
         }
         pk_check(m, modify_action(own), op_decided, o);
         return NULL;
@@ -3092,9 +3490,10 @@ static DBusMessage *handle_manager(DBusMessage *m, const char *member) {
         int a = act_by_path_arg(m);
         if (a < 0)
             return dbus_message_new_error(m, ERR_NOT_ACTIVE, "The connection was not active.");
-        struct pending_op *o = calloc(1, sizeof *o);
-        o->kind = P_DEACTIVATE;
-        o->ai = a;
+        struct pending_op *o = op_new(P_DEACTIVATE);
+        if (!o)
+            return no_memory(m);
+        o->act_id = acts[a].id;
         pk_check(m, "org.freedesktop.NetworkManager.network-control", op_decided, o);
         return NULL;
     }
@@ -3137,7 +3536,7 @@ static DBusMessage *handle_settings(DBusMessage *m, const char *member) {
         char p[MAX_CONN][80];
         int n = 0;
         for (int i = 0; i < MAX_CONN; i++)
-            if (conns[i].used)
+            if (conns[i].used && conn_visible(i, m))
                 conn_path(i, p[n++], 80);
         return reply_paths(m, p, n);
     }
@@ -3146,7 +3545,7 @@ static DBusMessage *handle_settings(DBusMessage *m, const char *member) {
         if (!dbus_message_get_args(m, NULL, DBUS_TYPE_STRING, &u, DBUS_TYPE_INVALID))
             return dbus_message_new_error(m, DBUS_ERROR_INVALID_ARGS, "s expected");
         int ci = conn_by_uuid(u);
-        if (ci < 0)
+        if (ci < 0 || !conn_visible(ci, m))
             return dbus_message_new_error(m, ERR_UNKNOWN_CONN, "No connection with the UUID was found.");
         char p[1][80];
         conn_path(ci, p[0], 80);
@@ -3157,8 +3556,9 @@ static DBusMessage *handle_settings(DBusMessage *m, const char *member) {
     }
     if (!strcmp(member, "AddConnection") || !strcmp(member, "AddConnectionUnsaved") || !strcmp(member, "AddConnection2")) {
         It it;
-        struct pending_op *o = calloc(1, sizeof *o);
-        o->kind = P_ADD;
+        struct pending_op *o = op_new(P_ADD);
+        if (!o)
+            return no_memory(m);
         o->has_s = 1;
         o->save = strcmp(member, "AddConnectionUnsaved") != 0;
         o->v2 = !strcmp(member, "AddConnection2");
@@ -3172,7 +3572,12 @@ static DBusMessage *handle_settings(DBusMessage *m, const char *member) {
             dbus_message_iter_get_basic(&it, &f);
             o->save = (f & 0x1) != 0; /* TO_DISK */
         }
-        pk_check(m, modify_action(o->s.has_perm && o->s.perm_user[0]), op_decided, o);
+        int own = o->s.has_perm && o->s.perm_user[0];
+        if (own && !perm_user_ok(m, o->s.perm_user)) {
+            op_free(o);
+            return dbus_message_new_error(m, ERR_SETTINGS_PERM, "a connection may name only its caller as its user");
+        }
+        pk_check(m, modify_action(own), op_decided, o);
         return NULL;
     }
     if (!strcmp(member, "ReloadConnections")) {
@@ -3195,6 +3600,9 @@ static DBusMessage *handle_settings(DBusMessage *m, const char *member) {
 }
 
 static DBusMessage *handle_conn(DBusMessage *m, int ci, const char *member) {
+    /* (a user's connection is its user's and root's only, as with NetworkManager: review 1, L7) */
+    if (!conn_visible(ci, m))
+        return dbus_message_new_error(m, ERR_SETTINGS_PERM, "The connection is not visible to this user.");
     if (!strcmp(member, "GetSettings")) {
         DBusMessage *r = dbus_message_new_method_return(m);
         It it;
@@ -3202,20 +3610,26 @@ static DBusMessage *handle_conn(DBusMessage *m, int ci, const char *member) {
         append_settings(&it, ci, 0, NULL);
         return r;
     }
-    if (!strcmp(member, "GetSecrets")) {
-        const char *setting = "";
-        dbus_message_get_args(m, NULL, DBUS_TYPE_STRING, &setting, DBUS_TYPE_INVALID);
-        struct pending_op *o = calloc(1, sizeof *o);
-        o->kind = P_SECRETS;
-        o->ci = ci;
+    int kind = !strcmp(member, "GetSecrets")     ? P_SECRETS
+               : !strcmp(member, "Delete")       ? P_DELETE
+               : !strcmp(member, "ClearSecrets") ? P_CLEAR
+               : !strcmp(member, "Save")         ? P_SAVE
+                                                 : 0;
+    if (kind) {
+        /* (ClearSecrets and Save too: they write the keyfile; review 1, H3) */
+        struct pending_op *o = op_new(kind);
+        if (!o)
+            return no_memory(m);
+        o->conn_id = conns[ci].id;
         pk_check(m, modify_action(conn_owned_by_caller(ci, m)), op_decided, o);
         return NULL;
     }
     if (!strcmp(member, "Update") || !strcmp(member, "UpdateUnsaved") || !strcmp(member, "Update2")) {
         It it;
-        struct pending_op *o = calloc(1, sizeof *o);
-        o->kind = P_UPDATE;
-        o->ci = ci;
+        struct pending_op *o = op_new(P_UPDATE);
+        if (!o)
+            return no_memory(m);
+        o->conn_id = conns[ci].id;
         o->has_s = 1;
         o->save = strcmp(member, "UpdateUnsaved") != 0;
         o->v2 = !strcmp(member, "Update2");
@@ -3229,24 +3643,15 @@ static DBusMessage *handle_conn(DBusMessage *m, int ci, const char *member) {
             dbus_message_iter_get_basic(&it, &f);
             o->save = (f & 0x1) != 0;
         }
-        pk_check(m, modify_action(conn_owned_by_caller(ci, m)), op_decided, o);
+        /* a new user (or none) for a connection: only the caller itself, and with
+         * modify.system (review 1, M2) */
+        int changes_perm = o->s.has_perm && strcmp(o->s.perm_user, conns[ci].c.perm_user) != 0;
+        if (changes_perm && !perm_user_ok(m, o->s.perm_user)) {
+            op_free(o);
+            return dbus_message_new_error(m, ERR_SETTINGS_PERM, "a connection may name only its caller as its user");
+        }
+        pk_check(m, changes_perm ? modify_action(0) : modify_action(conn_owned_by_caller(ci, m)), op_decided, o);
         return NULL;
-    }
-    if (!strcmp(member, "Delete")) {
-        struct pending_op *o = calloc(1, sizeof *o);
-        o->kind = P_DELETE;
-        o->ci = ci;
-        pk_check(m, modify_action(conn_owned_by_caller(ci, m)), op_decided, o);
-        return NULL;
-    }
-    if (!strcmp(member, "Save")) {
-        conn_save(ci);
-        return dbus_message_new_method_return(m);
-    }
-    if (!strcmp(member, "ClearSecrets")) {
-        nm_wipe(conns[ci].c.psk, sizeof conns[ci].c.psk);
-        conn_save(ci);
-        return dbus_message_new_method_return(m);
     }
     return dbus_message_new_error(m, DBUS_ERROR_UNKNOWN_METHOD, "not supported by Hydra's NetworkManager stand-in");
 }
@@ -3261,20 +3666,21 @@ static DBusMessage *handle_device(DBusMessage *m, int dv, const char *iface, con
         return reply_paths(m, p, n);
     }
     if (!strcmp(iface, WIRELESS_IFACE) && !strcmp(member, "RequestScan")) {
-        int r = wifi_req('C', NULL, 0, NULL, NULL, 0);
-        if (r == 0) {
-            vlog("scan requested");
-            scan_requested = 1;
-        } else
-            vlog("scan request: %s (the table of the last scan is kept)", strerror(-r));
-        return dbus_message_new_method_return(m);
+        /* (polkit's wifi.scan: review 1, H3) */
+        struct pending_op *o = op_new(P_SCAN);
+        if (!o)
+            return no_memory(m);
+        o->dev_id = devs[dv].id;
+        pk_check(m, "org.freedesktop.NetworkManager.wifi.scan", op_decided, o);
+        return NULL;
     }
     if (!strcmp(member, "Disconnect")) {
         if (devs[dv].ac < 0)
             return dbus_message_new_error(m, NM_IFACE ".Device.NotActive", "This device is not active");
-        struct pending_op *o = calloc(1, sizeof *o);
-        o->kind = P_DISCONNECT;
-        o->ai = devs[dv].ac;
+        struct pending_op *o = op_new(P_DISCONNECT);
+        if (!o)
+            return no_memory(m);
+        o->act_id = acts[devs[dv].ac].id;
         pk_check(m, "org.freedesktop.NetworkManager.network-control", op_decided, o);
         return NULL;
     }
@@ -3365,6 +3771,8 @@ static void iter_copy(It *from, It *to) {
 
 /* org.freedesktop.DBus.Properties */
 static DBusMessage *handle_props(DBusMessage *m, struct oref o, const char *member) {
+    if (o.type == O_CONN && !conn_visible(o.idx, m))
+        return dbus_message_new_error(m, DBUS_ERROR_ACCESS_DENIED, "The connection is not visible to this user.");
     if (!strcmp(member, "GetAll")) {
         const char *iface;
         if (!dbus_message_get_args(m, NULL, DBUS_TYPE_STRING, &iface, DBUS_TYPE_INVALID))
@@ -3413,7 +3821,7 @@ static DBusMessage *handle_props(DBusMessage *m, struct oref o, const char *memb
     if (!strcmp(member, "Set")) {
         const char *iface, *name;
         It it, v;
-        if (!dbus_message_iter_init(m, &it) || dbus_message_iter_get_arg_type(&it) != DBUS_TYPE_STRING)
+        if (!dbus_message_has_signature(m, "ssv") || !dbus_message_iter_init(m, &it))
             return dbus_message_new_error(m, DBUS_ERROR_INVALID_ARGS, "ssv expected");
         dbus_message_iter_get_basic(&it, &iface);
         dbus_message_iter_next(&it);
@@ -3421,20 +3829,23 @@ static DBusMessage *handle_props(DBusMessage *m, struct oref o, const char *memb
         dbus_message_iter_next(&it);
         dbus_message_iter_recurse(&it, &v);
         if (o.type == O_MANAGER && !strcmp(name, "WirelessEnabled") && dbus_message_iter_get_arg_type(&v) == DBUS_TYPE_BOOLEAN) {
-            struct pending_op *op = calloc(1, sizeof *op);
-            op->kind = P_WIRELESS;
+            struct pending_op *op = op_new(P_WIRELESS);
+            if (!op)
+                return no_memory(m);
             dbus_message_iter_get_basic(&v, &op->flag);
             pk_check(m, "org.freedesktop.NetworkManager.enable-disable-wifi", op_decided, op);
             return NULL;
         }
         if (o.type == O_DEVICE && !strcmp(iface, STATS_IFACE) && !strcmp(name, "RefreshRateMs") &&
             dbus_message_iter_get_arg_type(&v) == DBUS_TYPE_UINT32) {
-            uint32_t rate;
-            dbus_message_iter_get_basic(&v, &rate);
-            devs[o.idx].stats_rate = rate == 0 ? 0 : rate < 500 ? 500 : rate;
-            read_links();
-            refresh_stats(1);
-            return dbus_message_new_method_return(m);
+            /* (polkit's enable-disable-statistics: review 1, H3) */
+            struct pending_op *op = op_new(P_RATE);
+            if (!op)
+                return no_memory(m);
+            dbus_message_iter_get_basic(&v, &op->rate);
+            op->dev_id = devs[o.idx].id;
+            pk_check(m, "org.freedesktop.NetworkManager.enable-disable-statistics", op_decided, op);
+            return NULL;
         }
         /* (Autoconnect, Managed: accepted, nothing changes) */
         return dbus_message_new_method_return(m);
@@ -3568,6 +3979,57 @@ static DBusMessage *managed_objects(DBusMessage *m) {
     return r;
 }
 
+/* The argument types of every method that takes some: a call with others is refused before
+ * anything reads it (review 1, H1: a wrong type must never reach libdbus's checks, which
+ * abort). The names are the same across Hydra's interfaces. */
+static const struct {
+    const char *member, *sig;
+} method_sigs[] = {
+    {"Get", "ss"},
+    {"GetAll", "s"},
+    {"Set", "ssv"},
+    {"Reload", "u"},
+    {"GetDeviceByIpIface", "s"},
+    {"ActivateConnection", "ooo"},
+    {"AddAndActivateConnection", "a{sa{sv}}oo"},
+    {"AddAndActivateConnection2", "a{sa{sv}}ooa{sv}"},
+    {"DeactivateConnection", "o"},
+    {"Sleep", "b"},
+    {"Enable", "b"},
+    {"SetLogging", "ss"},
+    {"GetConnectionByUuid", "s"},
+    {"AddConnection", "a{sa{sv}}"},
+    {"AddConnectionUnsaved", "a{sa{sv}}"},
+    {"AddConnection2", "a{sa{sv}}ua{sv}"},
+    {"LoadConnections", "as"},
+    {"SaveHostname", "s"},
+    {"Update", "a{sa{sv}}"},
+    {"UpdateUnsaved", "a{sa{sv}}"},
+    {"Update2", "a{sa{sv}}ua{sv}"},
+    {"GetSecrets", "s"},
+    {"GetAppliedConnection", "u"},
+    {"Reapply", "a{sa{sv}}tu"},
+    {"RequestScan", "a{sv}"},
+    {"Register", "s"},
+    {"RegisterWithCapabilities", "su"},
+};
+/* (and these take none) */
+static const char *no_arg_methods[] = {"Introspect",    "GetManagedObjects",  "GetDevices",      "GetAllDevices", "GetPermissions",
+                                       "GetLogging",    "CheckConnectivity",  "state",           "ListConnections",
+                                       "ReloadConnections", "Delete",         "GetSettings",     "ClearSecrets",  "Save",
+                                       "Disconnect",    "GetAccessPoints",    "GetAllAccessPoints", "Unregister"};
+
+/* NULL if the call's arguments have the types its method takes, else what it takes */
+static const char *bad_signature(DBusMessage *m, const char *member) {
+    for (size_t i = 0; i < sizeof method_sigs / sizeof method_sigs[0]; i++)
+        if (!strcmp(method_sigs[i].member, member))
+            return dbus_message_has_signature(m, method_sigs[i].sig) ? NULL : method_sigs[i].sig;
+    for (size_t i = 0; i < sizeof no_arg_methods / sizeof no_arg_methods[0]; i++)
+        if (!strcmp(no_arg_methods[i], member))
+            return dbus_message_has_signature(m, "") ? NULL : "";
+    return NULL;
+}
+
 static DBusHandlerResult on_message(DBusConnection *c, DBusMessage *m, void *data) {
     (void)c;
     (void)data;
@@ -3577,12 +4039,14 @@ static DBusHandlerResult on_message(DBusConnection *c, DBusMessage *m, void *dat
         if (dbus_message_is_signal(m, "org.freedesktop.DBus", "NameOwnerChanged")) {
             const char *name, *old, *new;
             if (dbus_message_get_args(m, NULL, DBUS_TYPE_STRING, &name, DBUS_TYPE_STRING, &old, DBUS_TYPE_STRING, &new, DBUS_TYPE_INVALID) &&
-                name[0] == ':' && !new[0])
+                name[0] == ':' && !new[0]) {
+                uid_forget(name);
                 for (int i = 0; i < MAX_AGENT; i++)
                     if (agents[i].used && !strcmp(agents[i].sender, name)) {
                         logmsg("secret agent %s went away", agents[i].ident);
                         agents[i].used = 0;
                     }
+            }
         }
         return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
     }
@@ -3597,6 +4061,13 @@ static DBusHandlerResult on_message(DBusConnection *c, DBusMessage *m, void *dat
     struct oref o = parse_path(path);
     DBusMessage *r = NULL;
     int handled = 1;
+    const char *want = bad_signature(m, member);
+    if (want) {
+        char why[160];
+        snprintf(why, sizeof why, "%s takes (%s), not (%s)", member, want, dbus_message_get_signature(m));
+        send_reply(dbus_message_new_error(m, DBUS_ERROR_INVALID_ARGS, why));
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
     if (!strcmp(iface, "org.freedesktop.DBus.Introspectable"))
         r = introspect(m, path, o);
     else if (!strcmp(path, "/org/freedesktop") && !strcmp(member, "GetManagedObjects"))
@@ -3716,14 +4187,33 @@ int main(int argc, char **argv) {
             conn_dir = argv[++i];
         else if (!strcmp(argv[i], "--bus") && i + 1 < argc)
             bus_addr = argv[++i];
-        else if (!strcmp(argv[i], "--log") && i + 1 < argc) {
-            logf = fopen(argv[++i], "ae");
+        else if (!strcmp(argv[i], "--log") && i + 1 < argc)
+            log_path = argv[++i];
+        else if (!strcmp(argv[i], "--test-polkit") && i + 1 < argc) {
+            /* allow|deny[:MS[:ACTION,ACTION...]] (the actions answered the other way) */
+            const char *v = argv[++i];
+            test_pk = !strncmp(v, "allow", 5) ? TP_ALLOW : !strncmp(v, "deny", 4) ? TP_DENY : TP_OFF;
+            const char *c = strchr(v, ':');
+            test_pk_delay = c ? atoi(c + 1) : 0;
+            const char *c2 = c ? strchr(c + 1, ':') : NULL;
+            if (c2)
+                test_pk_except = c2 + 1;
+            if (!test_pk || test_pk_delay < 0 || test_pk_delay > 60000) {
+                fprintf(stderr, "hydra-nm: --test-polkit allow|deny[:MS[:ACTION,...]]\n");
+                return 2;
+            }
         } else {
             fprintf(stderr, "usage: hydra-nm [-v] [--fake-wifi FILE] [--no-polkit] [--dir DIR] [--bus ADDRESS] [--log FILE]\n");
             return 2;
         }
     }
     umask(077);
+    if (test_pk && !bus_addr) {
+        fprintf(stderr, "hydra-nm: --test-polkit is for tests on a private bus (--bus) only\n");
+        return 2;
+    }
+    if (log_path && !(logf = log_open(log_path)))
+        fprintf(stderr, "hydra-nm: %s: %s\n", log_path, strerror(errno));
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
@@ -3770,7 +4260,8 @@ int main(int argc, char **argv) {
     }
     if (rq != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) {
         logmsg("cannot own %s: %s (is NetworkManager or another hydra-nm running?)", NM_NAME, err.message ? err.message : "taken");
-        return 1;
+        /* (3: the supervisor in hydra-session does not start it again) */
+        return rq == DBUS_REQUEST_NAME_REPLY_EXISTS ? 3 : 1;
     }
     dbus_bus_add_match(bus, "type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged'", NULL);
     dbus_connection_add_filter(bus, on_message, NULL, NULL);
@@ -3801,9 +4292,10 @@ int main(int argc, char **argv) {
             wait = 0;
         struct pollfd p[2] = {{busfd, POLLIN, 0}, {nlfd, POLLIN, 0}};
         int np = nlfd >= 0 ? 2 : 1;
-        if (poll(p, (nfds_t)np, next_timeout(wait)) < 0 && errno != EINTR)
+        if (poll(p, (nfds_t)np, deferred_wait(next_timeout(wait))) < 0 && errno != EINTR)
             break;
         run_timeouts();
+        run_deferred();
         if (fake_toggle) {
             fake_toggle = 0;
             if (fake.adapter) {

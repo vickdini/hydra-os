@@ -508,3 +508,19 @@ Own area: `userland/hydra-nm/` (the NetworkManager stand-in), `userland/drivers/
 - `tests/host-t28/src/lib.rs`: a `wifictl` stub; `tests/host-w22-f/src/tests.rs`: the
   "followed: not read again" assertion now expects the w23-n rule (a conf-sourced target's
   file is read again every `CONF_TICKS`).
+
+### w23-n Review 1
+
+Round-1 review (3 high, 6 medium, 7 low), all fixed; docs/wifi-plan.md 13.9. Shared files
+changed in this round:
+
+- `userland/hydra-logind/hydra-session`: hydra-nm now runs under a small restart loop (1 s
+  doubling to 60 s, reset after 5 minutes of running); exit 0 (stopped) or 3 (the bus name is
+  taken: another hydra-nm) end the loop. Restarts are noted in `/run/hydra-nm/log`.
+- Own files only otherwise: `userland/hydra-nm/{hydra-nm.c,nmcore.h}` (signature checks,
+  canonical uuids, safe keyfile words, polkit for ClearSecrets/Save/RequestScan/RefreshRateMs,
+  owners and visibility, quota, agent rules, pending ops by id, uid cache, log 0600 + cap,
+  `--test-polkit` for tests on a private bus only), `userland/drivers/wifi-rtw88/src/{plan.rs,
+  main.rs}` (a changed wifi.conf counts after two equal reads; PMK cleared when the file's key
+  goes; a bad `psk=` reported once per text), `tools/network-applet/install-plasma-nm.sh`,
+  `tests/hydra-nm/{security.sh,agent.c,nmcore_test.c,integration.sh}`, `tests/host-w23-n`.

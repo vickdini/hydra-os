@@ -425,6 +425,45 @@ static inline void nmc_wipe(struct nmconn *c) {
     nm_wipe(c->psk, sizeof c->psk);
 }
 
+/* A UUID in canonical form: 36 characters, hex digits with dashes at 8, 13, 18 and 23.
+ * Upper-case digits are accepted and turned into lower case in place (NetworkManager's
+ * form); everything else (dots, slashes, newlines) is refused (review 1, H2: the uuid
+ * names keyfiles). */
+static inline int nm_uuid_ok(char *u) {
+    if (!u || strlen(u) != 36)
+        return 0;
+    for (int i = 0; i < 36; i++) {
+        char ch = u[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (ch != '-')
+                return 0;
+        } else if (!isxdigit((unsigned char)ch))
+            return 0;
+    }
+    for (int i = 0; i < 36; i++)
+        u[i] = (char)tolower((unsigned char)u[i]);
+    return 1;
+}
+
+/* A value that goes into a keyfile as it is (interface name, user name, ip methods,
+ * key-mgmt): only [A-Za-z0-9._-], not empty (review 1, H2: no newline injection). */
+static inline int nm_word_ok(const char *s) {
+    if (!s || !*s)
+        return 0;
+    for (const char *p = s; *p; p++)
+        if (!isalnum((unsigned char)*p) && *p != '.' && *p != '_' && *p != '-')
+            return 0;
+    return 1;
+}
+
+/* Whether all of a connection's unescaped keyfile values are safe to write. */
+static inline int nmc_words_ok(const struct nmconn *c) {
+    char u[40];
+    snprintf(u, sizeof u, "%s", c->uuid);
+    return nm_uuid_ok(u) && !strcmp(u, c->uuid) && (!c->ifname[0] || nm_word_ok(c->ifname)) && (!c->perm_user[0] || nm_word_ok(c->perm_user)) &&
+           (!c->key_mgmt[0] || nm_word_ok(c->key_mgmt)) && nm_word_ok(c->ipv4_method) && nm_word_ok(c->ipv6_method);
+}
+
 /* NetworkManager's keyfile value escapes (\s \t \n \r \\ at the start: a space). */
 static inline void kf_unescape(const char *v, char *out, size_t len) {
     size_t o = 0;
@@ -604,8 +643,16 @@ static inline int keyfile_parse(const char *text, struct nmconn *c, char *why, s
         snprintf(why, whylen, "not a Wi-Fi or Ethernet connection");
         return -1;
     }
-    if (!c->uuid[0] || strlen(c->uuid) != 36) {
+    if (!c->uuid[0]) {
         snprintf(why, whylen, "no uuid");
+        return -1;
+    }
+    if (!nm_uuid_ok(c->uuid)) {
+        snprintf(why, whylen, "connection.uuid is not a UUID");
+        return -1;
+    }
+    if (!nmc_words_ok(c)) {
+        snprintf(why, whylen, "interface-name, permissions, key-mgmt or method has characters other than A-Z a-z 0-9 . _ -");
         return -1;
     }
     if (c->type == NMC_WIFI && c->ssid_len <= 0) {
@@ -629,6 +676,9 @@ static inline int keyfile_parse(const char *text, struct nmconn *c, char *why, s
  * keeps it (psk-flags 0); the file must be root's, mode 600 (the caller writes it so). */
 static inline char *keyfile_write(const struct nmconn *c) {
     size_t cap = 4096;
+    /* (the values written as they are must be plain words: never a line of their own) */
+    if (!nmc_words_ok(c))
+        return NULL;
     char *t = (char *)malloc(cap);
     if (!t)
         return NULL;

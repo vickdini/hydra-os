@@ -315,6 +315,66 @@ static void t_manager(void) {
     CHECK(nm_manager_state(0, 1, 0) == NM_STATE_DISCONNECTED);
 }
 
+/* review 1, H2: uuids name keyfiles, and some values go into them as they are */
+static void t_review1_words(void) {
+    char u[48];
+    strcpy(u, "0b6f1c2e-6a59-4b3c-9d0e-123456789abc");
+    CHECK(nm_uuid_ok(u));
+    strcpy(u, "0B6F1C2E-6A59-4B3C-9D0E-123456789ABC");
+    CHECK(nm_uuid_ok(u) && !strcmp(u, "0b6f1c2e-6a59-4b3c-9d0e-123456789abc")); /* lower case */
+    strcpy(u, "../../../../../../../../../../tmp/zz");
+    CHECK(strlen(u) == 36 && !nm_uuid_ok(u));
+    strcpy(u, "0b6f1c2e-6a59-4b3c-9d0e-123456789ab\n");
+    CHECK(!nm_uuid_ok(u));
+    strcpy(u, "0b6f1c2e-6a59-4b3c-9d0e-123456789ab\n");
+    u[35] = '\n';
+    u[36] = 0;
+    CHECK(strlen(u) == 36 && !nm_uuid_ok(u));
+    strcpy(u, "0b6f1c2e06a59-4b3c-9d0e-123456789abc");
+    CHECK(!nm_uuid_ok(u)); /* a dash missing */
+    strcpy(u, "0b6f1c2e-6a59-4b3c-9d0e-123456789abcd");
+    CHECK(!nm_uuid_ok(u)); /* 37 */
+    CHECK(!nm_uuid_ok(NULL));
+    CHECK(nm_word_ok("wlan0") && nm_word_ok("enp0s3.100") && nm_word_ok("alice_b-2") && nm_word_ok("link-local"));
+    CHECK(!nm_word_ok("") && !nm_word_ok("wlan0\n[x]") && !nm_word_ok("a b") && !nm_word_ok("a/b") && !nm_word_ok("a;b") &&
+          !nm_word_ok("a=b") && !nm_word_ok("caf\xc3\xa9"));
+
+    struct nmconn c, d;
+    char why[160] = "";
+    nmc_init(&c);
+    strcpy(c.id, "x");
+    strcpy(c.uuid, "11111111-2222-3333-4444-555555555555");
+    c.type = NMC_ETHERNET;
+    char *t = keyfile_write(&c);
+    CHECK(t != NULL);
+    free(t);
+    strcpy(c.ifname, "eth0\nuuid=x");
+    CHECK(keyfile_write(&c) == NULL); /* never a line of its own */
+    c.ifname[0] = 0;
+    strcpy(c.perm_user, "bob:;\n[ipv4]");
+    CHECK(keyfile_write(&c) == NULL);
+    c.perm_user[0] = 0;
+    strcpy(c.ipv4_method, "auto\nx");
+    CHECK(keyfile_write(&c) == NULL);
+    strcpy(c.ipv4_method, "auto");
+    strcpy(c.uuid, "../../etc/passwd-aaaa-bbbb-ccccccccc");
+    CHECK(keyfile_write(&c) == NULL);
+
+    /* a keyfile with such values is not used */
+    const char *head = "[connection]\nid=x\ntype=ethernet\n";
+    char buf[512];
+    snprintf(buf, sizeof buf, "%suuid=../../../../../../../../../../tmp/zz\n", head);
+    CHECK(keyfile_parse(buf, &d, why, sizeof why) < 0 && strstr(why, "UUID"));
+    snprintf(buf, sizeof buf, "%suuid=AAAAAAAA-bbbb-cccc-dddd-eeeeeeeeeeee\n", head);
+    CHECK(keyfile_parse(buf, &d, why, sizeof why) == 0 && !strcmp(d.uuid, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+    snprintf(buf, sizeof buf, "%suuid=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\ninterface-name=eth0 x\n", head);
+    CHECK(keyfile_parse(buf, &d, why, sizeof why) < 0);
+    snprintf(buf, sizeof buf, "%suuid=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\npermissions=user:a b:;\n", head);
+    CHECK(keyfile_parse(buf, &d, why, sizeof why) < 0);
+    snprintf(buf, sizeof buf, "%suuid=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n[ipv6]\nmethod=a=b\n", head);
+    CHECK(keyfile_parse(buf, &d, why, sizeof why) < 0);
+}
+
 int main(void) {
     t_basics();
     t_driver_text();
@@ -326,6 +386,7 @@ int main(void) {
     t_failures();
     t_unplug();
     t_manager();
+    t_review1_words();
     printf("nmcore: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

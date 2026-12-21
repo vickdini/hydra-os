@@ -18,14 +18,18 @@
 #   3. nmcli: Ubuntu's network-manager package is downloaded (not installed) and only its
 #      /usr/bin/nmcli is copied to /usr/local/bin/nmcli.
 #   4. Writes /usr/lib/hydra-nm/nm-version (the NetworkManager version libnm should see) and
-#      /usr/lib/hydra-nm/installed (this script's mark and the files it added).
+#      /usr/lib/hydra-nm/installed (this script's mark, the files it added and the packages
+#      it installed: "package plasma-nm", "package hydra-nm-provides").
 #   5. On a running Hydra: starts hydra-nm now (hydra-session starts it at every boot once
 #      libnm is there). The applet shows in the tray after logging in again.
 #
 # Usage: bash install-plasma-nm.sh [--remove]
-# --remove: removes plasma-nm, hydra-nm-provides and /usr/local/bin/nmcli (when this script
-# put it there); a real network-manager package is never removed.
-# The last line is HYDRA-PLASMA-NM OK (or FAILED with the reason).
+# --remove: removes what this script installed (as /usr/lib/hydra-nm/installed says):
+# hydra-nm-provides, plasma-nm (only if this script installed it) and /usr/local/bin/nmcli.
+# apt is asked first (apt-get -s): if more packages than those would go, nothing is
+# removed. A real network-manager package is never removed.
+# The last line is HYDRA-PLASMA-NM OK (or FAILED with the reason); every step that fails
+# ends the script with FAILED.
 set -u
 umask 022
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C
@@ -38,28 +42,58 @@ MARK="# Hydra (23-N, tools/network-applet/install-plasma-nm.sh)"
 installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'install ok installed'; }
 real_nm() { installed network-manager && [ -x /usr/sbin/NetworkManager ]; }
 
+# what an earlier run recorded: "package NAME" lines and file paths
+recorded() { [ -f $D/installed ] && grep -qx "$1" $D/installed; }
+
 if [ "${1:-}" = "--remove" ]; then
-    if installed hydra-nm-provides; then
-        # (plasma-nm depends on network-manager: it goes with the package that provided it)
-        apt-get remove -y plasma-nm hydra-nm-provides >/dev/null 2>&1 || dpkg -r plasma-nm hydra-nm-provides >/dev/null 2>&1
-        installed hydra-nm-provides && fail "could not remove hydra-nm-provides"
-    elif installed plasma-nm; then
-        apt-get remove -y plasma-nm >/dev/null 2>&1
+    pkgs=""
+    recorded "package plasma-nm" && installed plasma-nm && pkgs="plasma-nm"
+    installed hydra-nm-provides && pkgs="$pkgs hydra-nm-provides"
+    if [ -n "$pkgs" ]; then
+        # (asked first: what apt would remove; anything else and nothing is removed)
+        # shellcheck disable=SC2086
+        sim=$(apt-get -s remove $pkgs 2>&1) || fail "apt-get -s remove$pkgs: $(echo "$sim" | tail -1)"
+        extra=$(echo "$sim" | awk '/^Remv / {print $2}' | grep -vx -e plasma-nm -e hydra-nm-provides | tr '\n' ' ')
+        if [ -n "$extra" ]; then
+            echo "$sim" | grep '^Remv ' | sed 's/^/[plasma-nm] apt would: /'
+            fail "removing$pkgs would also remove: $extra- nothing removed (remove them yourself if that is what you want)"
+        fi
+        # shellcheck disable=SC2086
+        apt-get remove -y $pkgs >"/tmp/hydra-plasma-nm-remove.log" 2>&1 || {
+            tail -5 /tmp/hydra-plasma-nm-remove.log
+            fail "apt-get remove$pkgs"
+        }
+        for p in $pkgs; do
+            installed "$p" && fail "could not remove $p"
+        done
+        say "removed:$pkgs"
     fi
-    if [ -f $D/installed ] && grep -qx /usr/local/bin/nmcli $D/installed; then
-        rm -f /usr/local/bin/nmcli
+    installed plasma-nm && say "plasma-nm kept (it was there before this script)"
+    if recorded /usr/local/bin/nmcli; then
+        rm -f /usr/local/bin/nmcli || fail "could not remove /usr/local/bin/nmcli"
     fi
-    rm -f $D/installed $D/nm-version
+    if recorded /usr/share/bash-completion/completions/nmcli; then
+        rm -f /usr/share/bash-completion/completions/nmcli || fail "could not remove the nmcli completion"
+    fi
+    rm -f $D/installed $D/nm-version || fail "could not remove $D/installed"
     rmdir $D 2>/dev/null
     echo "HYDRA-PLASMA-NM OK (removed)"
     exit 0
 fi
 
-mkdir -p $D
+# (the packages this script installed, now and in earlier runs: for --remove)
+ours=""
+recorded "package plasma-nm" && ours="package plasma-nm"
+recorded "package hydra-nm-provides" && ours="$ours
+package hydra-nm-provides"
+mkdir -p $D || fail "cannot create $D"
 T=$(mktemp -d /tmp/hydra-plasma-nm.XXXXXX) || fail "no temporary directory"
 trap 'rm -rf "$T"' EXIT
 say "updating the package lists"
-apt-get update -qq >/dev/null 2>&1 || say "apt-get update failed: the lists there are used"
+apt-get update -qq >"$T/update.log" 2>&1 || {
+    tail -3 "$T/update.log"
+    fail "apt-get update (is the network up?)"
+}
 NMVER=$(apt-cache policy network-manager 2>/dev/null | awk '/Candidate:/ {print $2}')
 [ -n "$NMVER" ] && [ "$NMVER" != "(none)" ] || fail "apt does not know network-manager (no Ubuntu main repository?)"
 
@@ -85,6 +119,9 @@ EOC
     dpkg-deb --root-owner-group --build "$T/pkg" "$T/hydra-nm-provides.deb" >/dev/null 2>&1 ||
         dpkg-deb --build "$T/pkg" "$T/hydra-nm-provides.deb" >/dev/null || fail "dpkg-deb could not build the placeholder"
     dpkg -i "$T/hydra-nm-provides.deb" >/dev/null || fail "dpkg could not install the placeholder"
+    installed hydra-nm-provides || fail "hydra-nm-provides not installed"
+    ours="$ours
+package hydra-nm-provides"
     say "hydra-nm-provides installed (Provides: network-manager (= $NMVER))"
 fi
 
@@ -97,6 +134,8 @@ else
         tail -5 "$T/apt.log"
         fail "apt-get install plasma-nm"
     }
+    ours="$ours
+package plasma-nm"
 fi
 installed plasma-nm || fail "plasma-nm not installed"
 ls /usr/lib/x86_64-linux-gnu/libnm.so.0 >/dev/null 2>&1 || fail "libnm0 missing"
@@ -109,11 +148,12 @@ else
     (cd "$T" && apt-get download "network-manager=$NMVER" >/dev/null 2>&1) || fail "could not download network-manager $NMVER"
     dpkg-deb -x "$T"/network-manager_*.deb "$T/x" || fail "could not unpack network-manager"
     [ -x "$T/x/usr/bin/nmcli" ] || fail "no nmcli in the package"
-    install -m 755 "$T/x/usr/bin/nmcli" /usr/local/bin/nmcli
+    install -m 755 "$T/x/usr/bin/nmcli" /usr/local/bin/nmcli || fail "could not install /usr/local/bin/nmcli"
     added=/usr/local/bin/nmcli
     if [ -f "$T/x/usr/share/bash-completion/completions/nmcli" ] && [ -d /usr/share/bash-completion/completions ] &&
         ! [ -e /usr/share/bash-completion/completions/nmcli ]; then
-        install -m 644 "$T/x/usr/share/bash-completion/completions/nmcli" /usr/share/bash-completion/completions/nmcli
+        install -m 644 "$T/x/usr/share/bash-completion/completions/nmcli" /usr/share/bash-completion/completions/nmcli ||
+            fail "could not install the nmcli completion"
         added="$added
 /usr/share/bash-completion/completions/nmcli"
     fi
@@ -121,12 +161,18 @@ else
 fi
 
 # 4. the version libnm sees, and the mark
-echo "${NMVER#*:}" | sed 's/-.*//' >$D/nm-version
+echo "${NMVER#*:}" | sed 's/-.*//' >$D/nm-version || fail "cannot write $D/nm-version"
+# (a completion an earlier run installed stays recorded)
+recorded /usr/share/bash-completion/completions/nmcli && ! echo "$added" | grep -qx /usr/share/bash-completion/completions/nmcli &&
+    added="$added
+/usr/share/bash-completion/completions/nmcli"
 {
     echo "$MARK"
     echo "# $(date -u +%Y-%m-%dT%H:%M:%SZ) network-manager $NMVER"
     [ -n "$added" ] && echo "$added"
-} >$D/installed
+    [ -n "$ours" ] && echo "$ours" | sed '/^$/d' | sort -u
+    true
+} >$D/installed.new && mv $D/installed.new $D/installed || fail "cannot write $D/installed"
 
 # 5. hydra-nm now (on a running Hydra)
 bus_up() { dbus-send --system --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetId >/dev/null 2>&1; }
