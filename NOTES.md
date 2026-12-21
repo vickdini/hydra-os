@@ -525,3 +525,5 @@ kdialog and hydra-shot (all present).
 - `tools/automount/kde-plug-test.sh` logs in on the console again after the SDDM login (its
   PLUGCHK lines were lost) and checks "after eject: USB disks 0" (`plug-check.sh`).
 - NUC: `tools/usbdrives/nuc-w23u.sh HOST install|speed /dev/sdX|info`.
+- `tools/usbdrives/install-usb-drives.sh` installs `eject` too (udisks2's Eject runs it; it was
+  missing, so Dolphin's eject left the stick powered). VM test `tools/usbdrives/usb-eject-test.sh`.

@@ -35,6 +35,9 @@ for m in d c e; do mkdir -p $R/mnt/$m; mountpoint -q $R/mnt/$m || mount --bind /
 rm -rf $D; mkdir -p $D/www
 cp ${ISO:-$TREE/dist/x86_64/kernel.iso} $D/kernel.iso
 cp $TREE/tools/automount/hydra-media-open $TREE/tools/automount/install-automount.sh $TREE/tools/automount/plug-check.sh $D/www/
+# w23-u: the Ubuntu package eject (udisks2's Eject runs it), from the build root
+mkdir -p $R/tmp/$TAG.deb && chroot $R bash -c "cd /tmp/$TAG.deb && apt-get download eject" >/dev/null 2>&1
+cp $R/tmp/$TAG.deb/eject_*.deb $D/www/eject.deb 2>/dev/null; rm -rf $R/tmp/$TAG.deb
 truncate -s 128M $D/bitlk.img; echo "label: dos
 start=2048, size=204800, type=7" | chroot $R sfdisk -q /tmp/$TAG/bitlk.img
 dd if=$IMG/bitlk-togo-aes-cbc-128.img of=$D/bitlk.img bs=1M seek=1 conv=notrunc status=none

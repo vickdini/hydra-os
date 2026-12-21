@@ -479,15 +479,20 @@ and then writes `1` into the USB device's sysfs `remove`. Hydra had no such file
 Dolphin's eject does not call `PowerOff` for a stick that says its medium is removable
 (most sticks do, and so does QEMU's `removable=on`). After unmounting and locking, Solid calls
 udisks2's `Eject`. That runs `eject /dev/sdX`, which tries `CDROMEJECT` first and then
-START STOP UNIT with LoEj through `SG_IO`. Neither did anything on Hydra (the 23-U VM test
-before this change: unmounted and locked, but the stick stayed). Now both power a USB disk
-off the same way:
+START STOP UNIT with LoEj through `SG_IO`. Neither did anything on Hydra, and the `eject`
+program was not even installed. udisks2 answered "Failed to execute child process eject",
+which Solid ignores. (The 23-U KDE test watched the system bus: Dolphin's eject called
+`Drive.Eject`, and udisks2 answered with a GError. pkcheck showed the session's user is allowed
+`eject-media`.) So the stick was unmounted and locked but stayed powered. Now:
 
-- `src/compat/linux/blockdev.rs`: `CDROMEJECT` (0x5309) on a whole disk, and `SG_IO` START
+- `tools/usbdrives/install-usb-drives.sh` installs the Ubuntu package `eject` (pool AND NUC
+  deploy).
+- Both of eject's methods power a USB disk off the same way
+  (`src/compat/linux/blockdev.rs`): `CDROMEJECT` (0x5309) on a whole disk, and `SG_IO` START
   STOP UNIT with LoEj=1 and Start=0, call `diag::eject`, which calls `blockdev::eject`.
+  (Hydra's `eject` reports "CD-ROM eject command failed" and then uses SCSI.)
 - `SG_IO` SYNCHRONIZE CACHE flushes the disk. PREVENT ALLOW MEDIUM REMOVAL and other START
-  STOP UNIT forms answer good status.
-- Other disks only answer.
+  STOP UNIT forms answer good status. Other disks only answer.
 - `blockdev::eject` remembers the disks it powered off, so udisks2's PowerOff
   (START STOP UNIT, then `remove`) powers a stick off once.
 
@@ -495,3 +500,10 @@ So Dolphin's eject, `udisksctl power-off -b /dev/sdX` or `eject /dev/sdX` makes 
 `lsblk`. Linux keeps an ejected stick's empty `sdX`. On Hydra the stick is gone until it is
 unplugged and plugged in again. Host tests: `tests/host-t28`
 `eject_through_sg_io_powers_usb_disks_off`, `cdromeject_powers_usb_disks_off`.
+
+VM test `tools/usbdrives/usb-eject-test.sh` (guest side `eject-check.sh`):
+1. `eject -v /dev/sdb` → "SCSI eject succeeded", and the stick leaves `lsblk`.
+2. The stick is pulled and plugged in again over QMP → it is back.
+3. udisks2's `Drive.Eject` over D-Bus → gone again.
+Result: USB-EJECT-TEST OK. The KDE test `tools/automount/kde-plug-test.sh` checks the same
+through Dolphin's eject ("after eject: USB disks 0").

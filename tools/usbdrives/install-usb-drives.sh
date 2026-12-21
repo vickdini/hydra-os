@@ -42,7 +42,9 @@ if [ -n "$DEB" ]; then
     [ "$(sha256sum "$DEB" | cut -d' ' -f1)" = "${DEBSUM,,}" ] || fail "$DEB: SHA-256 differs"
 fi
 
-PKGS="udisks2 fuse3 fusefat exfat-fuse ntfs-3g dosfstools exfatprogs"
+# (w23-u: eject too: udisks2's Eject, which Dolphin's "Safely remove" calls for a stick with
+# removable media, runs it; without it the eject failed and the stick stayed powered)
+PKGS="udisks2 fuse3 fusefat exfat-fuse ntfs-3g dosfstools exfatprogs eject"
 MISSING=
 for p in $PKGS; do
     dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'ok installed' || MISSING="$MISSING $p"
