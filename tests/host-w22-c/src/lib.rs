@@ -25,3 +25,5 @@ pub mod pcache_core;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_plus; // wave23 23-D

@@ -8,3 +8,11 @@ pub fn vfs_online(_online: bool) {}
 pub fn summary() -> alloc::string::String {
     alloc::string::String::from("path cache off (host)")
 }
+// wave23 23-D: readdir-plus (never on, on the host)
+pub static PLUS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn set_plus_max(_n: u64) {}
+pub struct ListTok;
+pub fn listing_begin(_ino: u64, _mnt: usize, _foreign: bool, _cookie: u64) -> Option<ListTok> {
+    None
+}
+pub fn listing_fill<T>(_dir: u64, _ents: &[T], _tok: ListTok) {}

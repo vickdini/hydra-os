@@ -700,6 +700,14 @@ pub mod fs {
     /// *stub* The ZFS client's cache hooks (`lx::fileh`'s `LX_FH_CHANGED`): recorded.
     pub mod zfs {
         include!("../../linger_stub.rs"); // wave22 22-C
+        // wave23 23-D: the wire types `lx::pcache`'s readdir-plus names (the real files)
+        #[path = "../../../../../src/fs/zfs/types.rs"]
+        pub mod types;
+        #[path = "../../../../../src/fs/zfs/fsproto.rs"]
+        pub mod fsproto;
+        pub mod zpl {
+            pub use super::fsproto::Attr;
+        }
         pub fn forget_names() {
             crate::fake::rec(|r| r.fs_forgot.push((u64::MAX, 1)));
         }
@@ -712,6 +720,15 @@ pub mod fs {
         /// *stub* wave10 GV1: recorded as fs_forgot (ino, 7).
         pub fn tmem_unlinked(ino: u64) {
             crate::fake::rec(|r| r.fs_forgot.push((ino, 7)));
+        }
+    }
+
+    /// *stub* wave23 23-D: the lookups `lx::pcache`'s listing makes (no file service here;
+    /// the listing itself is tested in host-w22-c)
+    pub struct ZfsClient;
+    impl ZfsClient {
+        pub fn lookup_in(_dir: u64, _name: &[u8]) -> Result<u64, i64> {
+            Err(-2)
         }
     }
 
@@ -1322,6 +1339,16 @@ pub mod compat {
         #[path = "../../../../../src/compat/linux/mntrec.rs"]
         pub mod mntrec;
         pub mod fuse {
+            // wave23 23-D: what `lx::pcache`'s listing asks (as `src/compat/linux/fuse.rs`)
+            pub fn is_fuse(ino: u64) -> bool {
+                ino >> 62 == 1
+            }
+            pub struct Ns0Mount {
+                pub mountpoint: u64,
+            }
+            pub fn ns0_snapshot() -> alloc::vec::Vec<Ns0Mount> {
+                alloc::vec::Vec::new()
+            }
             pub fn ns0_any() -> bool {
                 crate::fake::FS_FLAGS.load(core::sync::atomic::Ordering::Acquire) & 16 != 0
             }

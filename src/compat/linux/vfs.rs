@@ -1672,9 +1672,10 @@ fn getdents64(fd: i32, buf: u64, count: usize) -> i64 {
         Some(f) => f,
         None => return if fd_exists(fd) { ENOTDIR } else { EBADF },
     };
-    let (ino, cookie, is_dir) = {
+    // (w23-d: the mount and whether it came through another process's root, for readdir-plus)
+    let (ino, cookie, is_dir, mnt, foreign) = {
         let f = file.lock();
-        (f.ino, f.offset, f.is_dir)
+        (f.ino, f.offset, f.is_dir, f.mnt, f.foreign.is_some())
     };
     // wave11 GF: a `/dev/pts` directory: tty-server lists its slaves (the pool's directory is
     // empty); the offset is the entry index
@@ -1703,19 +1704,47 @@ fn getdents64(fd: i32, buf: u64, count: usize) -> i64 {
             Err(e) => return e,
         }
     }
+    // wave23 23-D begin: readdir-plus: the entries with their attributes, which the path
+    // cache keeps (the `lstat`/`stat`/`open` that usually follow are hits), and only as many
+    // as the caller's buffer takes
+    if let Some(tok) = crate::lx::pcache::listing_begin(ino, mnt, foreign, cookie) {
+        if !NO_PLUS.load(core::sync::atomic::Ordering::Relaxed) {
+            use crate::fs::zfs::fsproto::{PLUS_ATTRS, PLUS_LINKS};
+            match ZfsClient::readdir_plus(ino, cookie, (count / 24).max(1), count, PLUS_ATTRS | PLUS_LINKS) {
+                Ok(plus) => return getdents64_out(&file, buf, count, cookie, plus.iter().map(|p| &p.e), |n| crate::lx::pcache::listing_fill(ino, &plus[..n], tok)),
+                // (a zfs-server without readdir-plus: plain listings from now on)
+                Err(-38) => NO_PLUS.store(true, core::sync::atomic::Ordering::Relaxed),
+                Err(e) => return e,
+            }
+        }
+    }
+    // wave23 23-D end
     let entries = match ZfsClient::readdir(ino, cookie, (count / 24).max(1)) {
         Ok(e) => e,
         Err(e) => return e,
     };
+    getdents64_out(&file, buf, count, cookie, entries.iter(), |_| {})
+}
+
+/// wave23 23-D: zfs-server answered readdir-plus with "no such request".
+static NO_PLUS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The end of [`getdents64`]: `entries` (from `cookie`) packed as `linux_dirent64` records
+/// into the caller's buffer `buf` of `count` bytes, the handle's cookie moved past them;
+/// `took(n)` is told how many entries the caller got.
+fn getdents64_out<'a>(file: &Arc<crate::sync::YieldLock<OpenFile>>, buf: u64, count: usize, cookie: u64, entries: impl Iterator<Item = &'a crate::fs::zfs::zpl::ReaddirEntry>, took: impl FnOnce(usize)) -> i64 {
     // (w22-c: whether zfs-server had anything at the cookie; an empty answer is the end)
-    let any = !entries.is_empty();
+    let mut entries = entries.peekable();
+    let any = entries.peek().is_some();
     let mut out: Vec<u8> = Vec::with_capacity(count);
     let mut next = cookie;
+    let mut n = 0; // wave23 23-D
     for e in entries {
         let reclen = (19 + e.name.len() + 1 + 7) & !7;
         if out.len() + reclen > count {
             break;
         }
+        n += 1; // wave23 23-D
         let start = out.len();
         out.extend_from_slice(&e.ino.to_le_bytes());
         out.extend_from_slice(&(e.next_cookie as i64).to_le_bytes());
@@ -1737,6 +1766,7 @@ fn getdents64(fd: i32, buf: u64, count: usize) -> i64 {
         return e;
     }
     file.lock().offset = next;
+    took(n); // wave23 23-D
     out.len() as i64
 }
 

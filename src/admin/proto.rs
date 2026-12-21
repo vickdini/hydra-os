@@ -341,7 +341,9 @@ pub const PROF_PTRLAT: u64 = 10;
 /// Linux task too, 3 urgent tasks only (not the services); 4 shows the setting.
 pub const PROF_IOEXEMPT: u64 = 11;
 /// wave22 22-C: the kernel's path cache (`lx::pcache`) and the open-reference linger:
-/// `args[1]` 0 off, 1 on, 2 stats, 3 flush, 4 linger off, 5 linger on, 6 reset counters.
+/// `args[1]` 0 off, 1 on, 2 stats, 3 flush, 4 linger off, 5 linger on, 6 reset counters;
+/// wave23 23-D: 7 readdir-plus off, 8 on, 9 its entries per directory (`args[2]`, 0: the
+/// default).
 pub const PROF_PCACHE: u64 = 12;
 
 // errno values the interface returns (negated)

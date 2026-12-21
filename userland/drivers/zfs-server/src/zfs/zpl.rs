@@ -430,7 +430,23 @@ impl ZfsServer {
     /// Populated [`Attr`] descriptor on success, or `Err(ENOENT)`.
     pub fn getattr(&mut self, ino: u64) -> ZplResult<Attr> {
         let dn = self.dnode(ino)?;
-        Ok(Attr {
+        Ok(Self::attr_of(ino, &dn))
+    }
+
+    // wave23 23-D begin: readdir-plus
+    /// [`Self::getattr`] and, with `link`, the target of a symbolic link kept in the dnode
+    /// itself (up to `link_max` bytes; no data block is read): one dnode read.
+    pub fn getattr_link(&mut self, ino: u64, link: bool, link_max: usize) -> ZplResult<(Attr, Option<Vec<u8>>)> {
+        let dn = self.dnode(ino)?;
+        let t = (link && dn.mode & S_IFMT == S_IFLNK && dn.flags & DNODE_FLAG_INLINE != 0 && (dn.size as usize) <= link_max.min(dn.bonus.len()))
+            .then(|| dn.bonus[..dn.size as usize].to_vec());
+        Ok((Self::attr_of(ino, &dn), t))
+    }
+    // wave23 23-D end
+
+    /// The attributes of object `ino` with dnode `dn`.
+    fn attr_of(ino: u64, dn: &DnodePhys) -> Attr {
+        Attr {
             ino,
             mode: dn.mode,
             nlink: dn.nlink,
@@ -445,7 +461,7 @@ impl ZfsServer {
             generation: dn.generation,
             birth_txg: dn.birth_txg,
             has_xattr: dn.flags & DNODE_FLAG_XATTR != 0 && dn.mode & S_IFMT != S_IFLNK,
-        })
+        }
     }
 
     /// Looks up `name` in directory `dir` (handles `.` and `..`).
@@ -614,7 +630,8 @@ impl ZfsServer {
             return Err(EINVAL);
         }
         if dn.flags & DNODE_FLAG_INLINE != 0 {
-            return Ok(dn.bonus[..dn.size as usize].to_vec());
+            // wave23 23-D: a target longer than the bonus is a damaged dnode: EIO, not a panic
+            return dn.bonus.get(..dn.size as usize).map(|t| t.to_vec()).ok_or(EIO);
         }
         let mut buf = alloc::vec![0u8; dn.size as usize];
         let n = self.dmu.read(ino, 0, &mut buf).map_err(io)?;
@@ -875,6 +892,12 @@ impl ZfsServer {
         if dn.mode & S_IFMT == S_IFDIR {
             return Err(EISDIR);
         }
+        // wave23 23-D: a symbolic link's target is never written through a descriptor (none
+        // opens one for writing; a descriptor whose object number was freed and reused as a
+        // link would otherwise grow the target past its dnode: readlink then panicked)
+        if dn.mode & S_IFMT == S_IFLNK {
+            return Err(EINVAL);
+        }
         if offset.checked_add(data.len() as u64).map_or(true, |e| e > (1u64 << 46)) {
             return Err(EFBIG);
         }
@@ -919,6 +942,10 @@ impl ZfsServer {
         if let Some(size) = set.size {
             if dn.mode & S_IFMT == S_IFDIR {
                 return Err(EISDIR);
+            }
+            // wave23 23-D: nor truncated (as `write`)
+            if dn.mode & S_IFMT == S_IFLNK {
+                return Err(EINVAL);
             }
             self.dmu.truncate(ino, size).map_err(io)?;
             dn = self.dnode(ino)?;

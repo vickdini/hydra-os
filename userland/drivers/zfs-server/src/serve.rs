@@ -172,6 +172,38 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> (i64, u64, usize) {
                 (n, w.len())
             })
         }
+        // wave23 23-D begin: readdir-plus: the entries, each with its object's attributes (the
+        // listing's dnodes are prefetched together by `readdir`) and an inline link's target;
+        // under one lock, so names and attributes are of one moment
+        FS_READDIR_PLUS => {
+            let (dir, cookie, max, budget, flags) = (r.u64(), r.u64(), r.u64() as usize, r.u64() as usize, r.u64());
+            with_server(|s| {
+                let entries = s.readdir(dir, cookie, max)?;
+                let mut n = 0;
+                let mut used = 0;
+                for e in &entries {
+                    let rec = dirent64_len(e.name.len());
+                    if n > 0 && budget != 0 && used + rec > budget {
+                        break;
+                    }
+                    let (attr, link) = if flags & PLUS_ATTRS != 0 {
+                        match s.getattr_link(e.ino, flags & PLUS_LINKS != 0, PLUS_LINK_MAX) {
+                            Ok((a, l)) => (Some(a), l),
+                            Err(_) => (None, None),
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    if !w.plus_entry(e, attr.as_ref(), link.as_deref()) {
+                        break;
+                    }
+                    used += rec;
+                    n += 1;
+                }
+                Ok((n, w.len()))
+            })
+        }
+        // wave23 23-D end
         FS_STATFS => with_server(|s| Ok(s.statfs())).map(|(a, b, c)| {
             w.u64(a);
             w.u64(b);
