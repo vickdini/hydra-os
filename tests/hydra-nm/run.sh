@@ -15,7 +15,19 @@ gcc -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-sign-co
 # the stand-in itself must build without warnings
 gcc -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-format-truncation -Werror -o "$OUT/hydra-nm" \
     userland/hydra-nm/hydra-nm.c -I/usr/include/dbus-1.0 -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -ldbus-1
-echo "hydra-nm: builds without warnings"
+# review 2 (M-B): the polkit test switches exist only in the -DHYDRA_NM_TEST build (the one
+# the integration tests run); the shipped build has neither the code nor the strings
+gcc -O2 -DHYDRA_NM_TEST -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-format-truncation -Werror \
+    -o "$OUT/hydra-nm-test" userland/hydra-nm/hydra-nm.c -I/usr/include/dbus-1.0 \
+    -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -ldbus-1
+echo "hydra-nm: builds without warnings (shipped and test builds)"
+n=$(strings "$OUT/hydra-nm" | grep -c -e test-polkit -e no-polkit || true)
+[ "$n" = 0 ] || { echo "FAIL: the shipped hydra-nm build contains polkit test switches ($n)"; exit 1; }
+for o in --no-polkit "--test-polkit allow"; do
+    rc=0; "$OUT/hydra-nm" $o --bus unix:path=/nonexistent >/dev/null 2>&1 || rc=$?
+    [ "$rc" = 2 ] || { echo "FAIL: the shipped hydra-nm accepts $o (rc $rc)"; exit 1; }
+done
+echo "hydra-nm: the shipped build has no polkit test switches (strings 0, $o refused)"
 if [ -x /opt/u2604/usr/bin/dbus-daemon ] && [ "$(id -u)" = 0 ] && [ "${SKIP_INTEGRATION:-0}" != 1 ]; then
     bash tests/hydra-nm/integration.sh
 else

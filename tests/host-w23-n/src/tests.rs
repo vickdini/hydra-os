@@ -206,13 +206,21 @@ fn d(n: u8) -> Option<[u8; 32]> {
     Some([n; 32])
 }
 
+/// Review 2 L-6: a text the file is followed by counts after two equal reads, the first read
+/// too: the first answer is "nothing yet", the second the real one.
+fn read2(p: &mut Plan, dg: Option<[u8; 32]>, ssid: Option<Vec<u8>>) -> Conf {
+    assert_eq!(p.conf_read(dg, ssid.clone()), Conf::Same { fresh: false });
+    assert!(p.conf_unsettled());
+    p.conf_read(dg, ssid)
+}
+
 /// The file names A; the driver joins A; the file is edited to name B: A is left and B
 /// joined (before: A was hunted for ever, the file never read again while A was wanted).
 #[test]
 fn conf_edit_replaces_the_network_taken_from_it() {
     let mut p = Plan::default();
     assert!(p.conf_due(0, true, false, false));
-    assert_eq!(p.conf_read(d(1), Some(b"A".to_vec())), Conf::New);
+    assert_eq!(read2(&mut p, d(1), Some(b"A".to_vec())), Conf::New);
     assert_eq!(p.next(0, true, false), Act::Scan(b"A".to_vec()));
     assert_eq!(p.next(500, true, false), Act::Join(b"A".to_vec()));
     p.tried(500);
@@ -245,7 +253,7 @@ fn conf_edit_replaces_the_network_taken_from_it() {
 fn conf_edit_while_hunting() {
     let mut p = Plan::default();
     p.conf_due(0, true, false, false);
-    p.conf_read(d(1), Some(b"A".to_vec()));
+    read2(&mut p, d(1), Some(b"A".to_vec()));
     assert_eq!(p.next(0, true, false), Act::Scan(b"A".to_vec()));
     // the scan did not find A: tried, idle, the join waits REJOIN_TICKS
     assert_eq!(p.next(500, true, false), Act::Join(b"A".to_vec()));
@@ -261,7 +269,7 @@ fn conf_edit_while_hunting() {
 fn conf_removed_drops_the_network() {
     let mut p = Plan::default();
     p.conf_due(0, true, false, false);
-    p.conf_read(d(1), Some(b"A".to_vec()));
+    read2(&mut p, d(1), Some(b"A".to_vec()));
     p.next(0, true, false);
     p.next(1, true, false);
     p.tried(1);
@@ -273,7 +281,7 @@ fn conf_removed_drops_the_network() {
     assert_eq!(p.next(100_000, true, false), Act::Nothing);
     // the file comes back: followed again
     assert!(p.conf_due(100_000, true, false, false));
-    assert_eq!(p.conf_read(d(4), Some(b"C".to_vec())), Conf::New);
+    assert_eq!(read2(&mut p, d(4), Some(b"C".to_vec())), Conf::New);
     assert_eq!(p.target.as_deref(), Some(&b"C"[..]));
     // a file without ssid= (only comments) drops it too
     p.conf_read(d(5), None);
@@ -285,7 +293,7 @@ fn conf_removed_drops_the_network() {
 fn conf_unplug_resets_conf_state() {
     let mut p = Plan::default();
     p.conf_due(0, true, false, false);
-    p.conf_read(d(1), Some(b"A".to_vec()));
+    read2(&mut p, d(1), Some(b"A".to_vec()));
     p.adapter_gone();
     assert_eq!(p.target, None, "the conf network goes with the adapter");
     assert!(!p.from_conf);
@@ -293,16 +301,16 @@ fn conf_unplug_resets_conf_state() {
     p.adapter_ready();
     assert!(p.conf_due(5, true, false, false), "read at once for the new adapter");
     // the file was edited while unplugged: B (no Replace needed: nothing is wanted)
-    assert_eq!(p.conf_read(d(2), Some(b"B".to_vec())), Conf::New);
+    assert_eq!(read2(&mut p, d(2), Some(b"B".to_vec())), Conf::New);
     assert_eq!(p.next(5, true, false), Act::Scan(b"B".to_vec()));
     // even the same, unchanged file is followed again after an unplug
     let mut p = Plan::default();
     p.conf_due(0, true, false, false);
-    p.conf_read(d(1), Some(b"A".to_vec()));
+    read2(&mut p, d(1), Some(b"A".to_vec()));
     p.adapter_gone();
     p.adapter_ready();
     assert!(p.conf_due(1, true, false, false));
-    assert_eq!(p.conf_read(d(1), Some(b"A".to_vec())), Conf::New);
+    assert_eq!(read2(&mut p, d(1), Some(b"A".to_vec())), Conf::New);
 }
 
 /// `wifi connect` (and the stand-in's connect) wins over the file; the file never replaces it
@@ -311,7 +319,7 @@ fn conf_unplug_resets_conf_state() {
 fn conf_never_overrides_a_manual_connect() {
     let mut p = Plan::default();
     p.conf_due(0, true, false, false);
-    p.conf_read(d(1), Some(b"A".to_vec()));
+    read2(&mut p, d(1), Some(b"A".to_vec()));
     p.connect(b"M".to_vec(), true);
     assert!(!p.from_conf);
     assert!(!p.conf_due(CONF_TICKS * 5, true, false, false), "a manual network: the file is not read");
@@ -335,7 +343,7 @@ fn conf_due_rules() {
     assert!(!p.conf_due(0, true, true, false), "not while scanning");
     assert!(!p.conf_due(0, false, false, false), "nothing wanted and a join runs: not now");
     assert!(p.conf_due(0, true, false, false));
-    p.conf_read(d(1), Some(b"A".to_vec()));
+    read2(&mut p, d(1), Some(b"A".to_vec()));
     p.next(CONF_TICKS, true, false); // a join waits (want)
     assert!(!p.conf_due(CONF_TICKS, true, false, false), "not while a join waits to start");
 }
@@ -346,7 +354,7 @@ fn conf_due_rules() {
 fn conf_truncated_file_does_not_drop_the_link() {
     let mut p = Plan::default();
     p.conf_due(0, true, false, false);
-    assert_eq!(p.conf_read(d(1), Some(b"Home".to_vec())), Conf::New);
+    assert_eq!(read2(&mut p, d(1), Some(b"Home".to_vec())), Conf::New);
     p.next(0, true, false);
     p.next(1, true, false);
     p.tried(1);
@@ -375,12 +383,34 @@ fn conf_truncated_file_does_not_drop_the_link() {
     assert!(!p.conf_unsettled());
 }
 
-/// Review 1 M5: with nothing taken from the file (first read, a manual network) a read
-/// counts at once (the boot case is not slowed down).
+/// Review 2 L-6: the first read needs a second one too (a half-written first file is never
+/// joined), 2 s later, not CONF_TICKS; a half-written text then the full one: only the full
+/// one is joined.
 #[test]
-fn conf_first_read_counts_at_once() {
+fn conf_first_read_is_confirmed() {
+    let mut p = Plan::default();
+    assert!(p.conf_due(0, true, false, false));
+    assert_eq!(p.conf_read(d(1), Some(b"Ho".to_vec())), Conf::Same { fresh: false });
+    assert_eq!(p.target, None);
+    assert!(!p.conf_due(CONF_CONFIRM_TICKS - 1, true, false, false));
+    assert!(p.conf_due(CONF_CONFIRM_TICKS, true, false, false));
+    assert_eq!(p.conf_read(d(2), Some(b"Home".to_vec())), Conf::Same { fresh: false });
+    assert!(p.conf_due(2 * CONF_CONFIRM_TICKS, true, false, false));
+    assert_eq!(p.conf_read(d(2), Some(b"Home".to_vec())), Conf::New);
+    assert_eq!(p.target.as_deref(), Some(&b"Home"[..]));
+    assert!(!p.conf_unsettled());
+}
+
+/// Review 2 L-5: `wifi connect` forgets a text waiting to be confirmed; a manual network's
+/// file reads count at once (the file is not followed then).
+#[test]
+fn conf_connect_clears_pending() {
     let mut p = Plan::default();
     p.conf_due(0, true, false, false);
-    assert_eq!(p.conf_read(d(1), Some(b"A".to_vec())), Conf::New);
+    p.conf_read(d(1), Some(b"A".to_vec()));
+    assert!(p.conf_unsettled());
+    p.connect(b"M".to_vec(), true);
     assert!(!p.conf_unsettled());
+    assert_eq!(p.conf_read(d(2), Some(b"B".to_vec())), Conf::Same { fresh: true });
+    assert_eq!(p.target.as_deref(), Some(&b"M"[..]));
 }

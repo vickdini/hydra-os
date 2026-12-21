@@ -524,3 +524,18 @@ changed in this round:
   main.rs}` (a changed wifi.conf counts after two equal reads; PMK cleared when the file's key
   goes; a bad `psk=` reported once per text), `tools/network-applet/install-plasma-nm.sh`,
   `tests/hydra-nm/{security.sh,agent.c,nmcore_test.c,integration.sh}`, `tests/host-w23-n`.
+
+### w23-n Review 2
+
+Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared files changed:
+
+- `userland/hydra-logind/hydra-session`: the hydra-nm supervisor is now the function
+  `start_hydra_nm` (top of the file), also run alone as `hydra-session --start-hydra-nm` (the
+  install script uses it); exit 3 (name taken) is retried 5 times before the loop gives up;
+  hydra-nm now exits 4 when the bus goes, so it is restarted (exit 0 = SIGTERM only).
+- Own files otherwise: `userland/hydra-nm/hydra-nm.c` (NameOwnerChanged only from the bus;
+  test switches only with `-DHYDRA_NM_TEST`; reserved/in-use uuids one answer; MAX_CONN 128,
+  users' total 96; at most 16 polkit waits per sender), `userland/drivers/wifi-rtw88/src/
+  plan.rs` (first wifi.conf read confirmed; `connect` clears a pending text),
+  `tools/network-applet/install-plasma-nm.sh`, `tests/hydra-nm/{run.sh,integration.sh,
+  security.sh,agent.c,flood.c}`, `tests/host-w23-n`.

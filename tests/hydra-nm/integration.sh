@@ -17,7 +17,7 @@ IN=${T#$R}
 cleanup() {
     for e in /proc/[0-9]*/exe; do
         case "$(readlink "$e" 2>/dev/null)" in
-        "$T/hydra-nm" | "$T/agent" | "$R/usr/bin/dbus-daemon") ;;
+        "$T/hydra-nm" | "$T/agent" | "$T/flood" | "$R/usr/bin/dbus-daemon") ;;
         *) continue ;;
         esac
         p=$(basename "$(dirname "$e")")
@@ -39,10 +39,12 @@ fi
 mkdir -p "$T/nm"
 for d in $CACHE/network-manager_*.deb $CACHE/libnm0_*.deb; do dpkg -x "$d" "$T/nm"; done
 cp "$SRC/userland/hydra-nm/hydra-nm.c" "$SRC/userland/hydra-nm/nmcore.h" "$SRC/tests/hydra-nm/inner.sh" \
-    "$SRC/tests/hydra-nm/security.sh" "$SRC/tests/hydra-nm/agent.c" "$T/"
-chroot $R gcc -O2 -Wno-format-truncation -o "$IN/hydra-nm" "$IN/hydra-nm.c" -I/usr/include/dbus-1.0 \
+    "$SRC/tests/hydra-nm/security.sh" "$SRC/tests/hydra-nm/agent.c" "$SRC/tests/hydra-nm/flood.c" "$T/"
+# (the test build: --no-polkit and --test-polkit exist only with -DHYDRA_NM_TEST)
+chroot $R gcc -O2 -DHYDRA_NM_TEST -Wno-format-truncation -o "$IN/hydra-nm" "$IN/hydra-nm.c" -I/usr/include/dbus-1.0 \
     -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -ldbus-1
 chroot $R gcc -O2 -Wall -o "$IN/agent" "$IN/agent.c" -I/usr/include/dbus-1.0 -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -ldbus-1
+chroot $R gcc -O2 -Wall -o "$IN/flood" "$IN/flood.c" -I/usr/include/dbus-1.0 -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -ldbus-1
 chroot $R /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
     T="$IN" /bin/bash "$IN/inner.sh" || rc=$?
 # review 1: other users against the root daemon (--test-polkit, setpriv, a test agent)
@@ -83,6 +85,14 @@ if command -v ip >/dev/null && ip netns add $NS 2>/dev/null; then
     wait_state connected && wok "cable in + address: connected" || wbad "cable in + address: connected ($(wstate))"
     in_root $IN/nm/usr/bin/nmcli -t -f NAME,DEVICE con show --active | grep -q '^Wired connection 1:enw23n$' &&
         wok "Wired connection 1 active" || wbad "Wired connection 1 active"
+    # (the generated uuid, name_uuid("hydra-wired-enw23n"): security.sh relies on the same
+    #  function for hydra-wired-eth0; review 2, L-7: nobody may take a generated uuid)
+    in_root $IN/nm/usr/bin/nmcli -g connection.uuid con show "Wired connection 1" | grep -qx 9994bd25-66dc-4d19-9b2e-d08f71536df1 &&
+        wok "generated uuid of Wired connection 1" || wbad "generated uuid of Wired connection 1"
+    in_root busctl --system call org.freedesktop.NetworkManager /org/freedesktop/NetworkManager/Settings org.freedesktop.NetworkManager.Settings \
+        AddConnection 'a{sa{sv}}' 2 connection 3 id s taken type s 802-3-ethernet uuid s 9994bd25-66dc-4d19-9b2e-d08f71536df1 \
+        802-3-ethernet 0 2>&1 | grep -q 'in use or reserved' && wok "AddConnection with the card's generated uuid refused" ||
+        wbad "AddConnection with the card's generated uuid refused"
     in_root $IN/nm/usr/bin/nmcli -t -f STATE,CONNECTIVITY general | grep -qx 'connected:full' && wok "general: connected (full)" || wbad "general: connected (full)"
     in_root $IN/nm/usr/bin/nmcli -g IP4.GATEWAY dev show enw23n | grep -qx 10.77.0.1 && wok "gateway 10.77.0.1" || wbad "gateway"
     ip -n $NS link set vw23n down

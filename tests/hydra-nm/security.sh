@@ -67,7 +67,7 @@ add() { # add [as_USER] ID SSID UUID PERM FLAGS [PSK]: the new path, or nothing
 }
 uuid_of() { busctl --system call $NM "$1" $NM.Settings.Connection GetSettings 2>/dev/null | grep -o '"uuid" s "[^"]*"' | cut -d'"' -f4; }
 
-echo "security (review 1)"
+echo "security (reviews 1 and 2)"
 # ---- instance A: polkit says yes to others only for modify.own and network-control ----
 start_nm connsA "deny:0:settings.modify.own,network-control"
 WIFI=$(busctl --system call $NM $P $NM GetDeviceByIpIface s wlan0 | opath)
@@ -179,6 +179,25 @@ out=$(ubc $P $NM ActivateConnection ooo "$DM" "$WIFI" / 2>&1) && bad "nobody: Ac
     ok "nobody: ActivateConnection of daemon's connection denied"
 out=$(ubc $SET $NM.Settings GetConnectionByUuid s "$(uuid_of "$DM")" 2>&1) && bad "nobody: GetConnectionByUuid of daemon's: not found" "$out" ||
     ok "nobody: GetConnectionByUuid of daemon's: not found"
+# review 2, L-7: a uuid in use (shown to the caller or not) or kept for a wired card's
+# generated connection: refused, with one answer for all of them
+uerr() { # uerr [as_USER] UUID: the error of an AddConnection with UUID
+    local who="" perm=""
+    case "$1" in as_*) who=$1; perm=${1#as_}; shift ;; esac
+    wifi_settings L7 Home "$1" "$perm" 1
+    $who timeout 30 busctl --system call --timeout=25 $NM $SET $NM.Settings AddConnection 'a{sa{sv}}' "${WS[@]}" 2>&1 >/dev/null
+}
+# name_uuid("hydra-wired-eth0") (hydra-nm.c; the wired test checks the function on its card)
+GEN0=e1eb78b6-1da2-4df7-b6f5-85c153c9c6bb
+E_INV=$(uerr as_nobody "$(uuid_of "$DM")")
+E_OWN=$(uerr as_nobody "$(uuid_of "$MINE")")
+E_GEN=$(uerr as_nobody $GEN0)
+E_ROOT=$(uerr $GEN0)
+check "L-7: nobody: daemon's (unseen) uuid refused" bash -c "echo '$E_INV' | grep -q 'in use or reserved'"
+check "L-7: ... the same answer as for its own uuid" test "$E_INV" = "$E_OWN"
+check "L-7: nobody: a wired card's generated uuid refused, the same answer" test "$E_GEN" = "$E_INV"
+check "L-7: root: a wired card's generated uuid refused" bash -c "echo '$E_ROOT' | grep -q 'in use or reserved'"
+check "L-7: no connection L7 made" bash -c "! grep -lq '^id=L7$' connsA/*"
 # M3: at most 16 connections of one user
 n=0
 for i in $(seq 20); do
@@ -205,6 +224,21 @@ setpriv --reuid=1 --regid=1 --clear-groups -- ./agent test.daemon 'correct horse
 APD=$!
 for i in $(seq 50); do grep -q registered agN.out && grep -q registered agD.out && break; sleep 0.1; done
 check "two agents registered" bash -c "grep -q registered agN.out && grep -q registered agD.out"
+# review 2, M-A: NameOwnerChanged counts only from the bus itself: a forged one (sent straight
+# to hydra-nm by daemon, by nobody itself, by root) does not unregister nobody's agent
+ANAME=$(awk '$1 == "name" {print $2}' agN.out)
+check "M-A: nobody's agent has a unique name" bash -c "case '$ANAME' in :*) true ;; *) false ;; esac"
+NMNAME=$(busctl --system status $NM 2>/dev/null | awk -F= '$1 == "UniqueName" {print $2}')
+for who in as_daemon as_nobody ""; do
+    $who dbus-send --system --type=signal --dest="${NMNAME:-$NM}" /org/freedesktop/DBus org.freedesktop.DBus.NameOwnerChanged \
+        string:"$ANAME" string:"$ANAME" string:"" 2>/dev/null
+done
+# and one with hydra-nm's own name
+dbus-send --system --type=signal --dest="${NMNAME:-$NM}" /org/freedesktop/DBus org.freedesktop.DBus.NameOwnerChanged \
+    string:"$NMNAME" string:"$NMNAME" string:"" 2>/dev/null
+sleep 0.5
+check "M-A: forged NameOwnerChanged signals: nobody's agent still registered" bash -c "! grep -q 'secret agent test.nobody went away' connsB.log"
+check "M-A: ... daemon alive" alive
 active_name() { busctl --system get-property $NM "$WIFI" $NM.Device ActiveConnection | opath | xargs -r -I{} busctl --system get-property $NM {} $NM.Connection.Active Id 2>/dev/null | cut -d'"' -f2; }
 dev_state() { busctl --system get-property $NM "$WIFI" $NM.Device State | awk '{print $2}'; }
 wait_dev() { for i in $(seq 40); do [ "$(dev_state)" = "$1" ] && return 0; sleep 0.25; done; return 1; }
@@ -281,6 +315,14 @@ W=$(add SlotW Home "" "" "")
 wait $BP
 check "an update decided after its connection went: refused" bash -c "grep -qi 'went away' slot2.out"
 check "... the connection now in its slot keeps its name" bash -c "busctl --system call $NM '$W' $NM.Settings.Connection GetSettings | grep -q SlotW"
+# review 2, L-8: at most 16 calls of one sender wait for polkit (3 s each here); the rest are
+# refused at once, and once the answers came the sender may ask again
+WIFI=$(busctl --system call $NM $P $NM GetDeviceByIpIface s wlan0 | opath)
+FL=$(as_nobody ./flood "$WIFI" 20 2>&1)
+check "L-8: 20 calls of one sender at once: 16 wait for polkit, 4 refused ($FL)" bash -c "echo '$FL' | grep -qx 'ok 16 toomany 4 other 0'"
+FL=$(as_nobody ./flood "$WIFI" 1 2>&1)
+check "L-8: ... afterwards a call is taken again ($FL)" bash -c "echo '$FL' | grep -qx 'ok 1 toomany 0 other 0'"
+check "L-8: ... root is not held up" bc "$WIFI" $NM.Device.Wireless RequestScan 'a{sv}' 0
 check "instance C alive" alive
 stop_nm
 check "no passphrase in the logs" bash -c "! grep -q 'correct horse' connsA.log connsB.log connsC.log"

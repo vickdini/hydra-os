@@ -1,6 +1,7 @@
 #!/bin/sh
 # hydra-session [--uid N] PROGRAM [ARGS...]
 # hydra-session --display-manager
+# hydra-session --start-hydra-nm   (only hydra-nm's supervisor, then returns)
 #
 # Starts what systemd starts at boot for a graphical login on Hydra -- the D-Bus system
 # bus and the login manager (hydra-logind) -- then either runs PROGRAM as user N (default
@@ -16,6 +17,46 @@ if [ "$1" = "--display-manager" ]; then dm=1; shift; fi
 ping() {
     dbus-send --system --dest="$1" --type=method_call --print-reply "$2" "$3" >/dev/null 2>&1
 }
+
+# w23-n: hydra-nm, NetworkManager's D-Bus API for the desktop's network applet (plasma-nm)
+# and nmcli, once they are installed (libnm; tools/network-applet/install-plasma-nm.sh),
+# under a small supervisor: if it dies it is started again (1 s, doubling to 60 s; a run of
+# 5 minutes resets the wait). Exit 0 (SIGTERM) ends it for good; 3 (the bus name is taken:
+# another hydra-nm, or one just stopped) is tried 5 times with the same waits, then given up.
+# Also run by the install script as `hydra-session --start-hydra-nm` (review 2, L-4: one
+# supervisor for both). docs/wifi-plan.md 13
+start_hydra_nm() {
+    [ "$(id -u)" = 0 ] && [ -x /usr/libexec/hydra-nm ] && [ -e /usr/lib/x86_64-linux-gnu/libnm.so.0 ] || return 0
+    mkdir -p -m 700 /run/hydra-nm
+    (
+        wait_s=1
+        taken=0
+        while :; do
+            started=$(date +%s)
+            nice /usr/libexec/hydra-nm --log /run/hydra-nm/log </dev/null >/dev/null 2>&1
+            rc=$?
+            [ "$rc" = 0 ] && break
+            if [ "$rc" = 3 ]; then
+                taken=$((taken + 1))
+                if [ "$taken" -ge 5 ]; then
+                    echo "$(date +%T) hydra-session: the bus name stayed taken 5 times: not starting hydra-nm again" >>/run/hydra-nm/log
+                    break
+                fi
+            else
+                taken=0
+            fi
+            [ $(($(date +%s) - started)) -ge 300 ] && wait_s=1
+            echo "$(date +%T) hydra-session: hydra-nm ended with $rc; starting it again in ${wait_s} s" >>/run/hydra-nm/log
+            sleep "$wait_s"
+            wait_s=$((wait_s * 2))
+            [ "$wait_s" -gt 60 ] && wait_s=60
+        done
+    ) </dev/null >/dev/null 2>&1 &
+}
+if [ "$1" = "--start-hydra-nm" ]; then
+    start_hydra_nm
+    exit 0
+fi
 
 # There is no systemd user manager. Its session bus activation file only runs /bin/false,
 # so each probe for it by Plasma logs a failed activation instead of getting the plain
@@ -133,30 +174,8 @@ if [ -e /usr/share/dbus-1/system-services/org.freedesktop.PolicyKit1.service ]; 
         org.freedesktop.DBus.StartServiceByName string:org.freedesktop.PolicyKit1 uint32:0 >/dev/null 2>&1 &
 fi
 
-# w23-n: hydra-nm, NetworkManager's D-Bus API for the desktop's network applet (plasma-nm)
-# and nmcli, once they are installed (libnm; tools/network-applet/install-plasma-nm.sh). A
-# second start exits at once with 3 (the name is taken). If it dies it is started again
-# (1 s, doubling to 60 s; a run of 5 minutes resets the wait); it stays stopped after a
-# clean stop (0: SIGTERM, the bus gone) or 3. docs/wifi-plan.md 13
-if [ "$(id -u)" = 0 ] && [ -x /usr/libexec/hydra-nm ] && [ -e /usr/lib/x86_64-linux-gnu/libnm.so.0 ]; then
-    mkdir -p -m 700 /run/hydra-nm
-    (
-        wait_s=1
-        while :; do
-            started=$(date +%s)
-            nice /usr/libexec/hydra-nm --log /run/hydra-nm/log </dev/null >/dev/null 2>&1
-            rc=$?
-            if [ "$rc" = 0 ] || [ "$rc" = 3 ]; then
-                break
-            fi
-            [ $(($(date +%s) - started)) -ge 300 ] && wait_s=1
-            echo "$(date +%T) hydra-session: hydra-nm ended with $rc; starting it again in ${wait_s} s" >>/run/hydra-nm/log
-            sleep "$wait_s"
-            wait_s=$((wait_s * 2))
-            [ "$wait_s" -gt 60 ] && wait_s=60
-        done
-    ) </dev/null >/dev/null 2>&1 &
-fi
+# w23-n: hydra-nm (see start_hydra_nm at the top)
+start_hydra_nm
 
 # Hydra Apps and the welcome window are written with PyQt6: installed in the background
 # when missing, once the network is up (nothing happens when it is there)

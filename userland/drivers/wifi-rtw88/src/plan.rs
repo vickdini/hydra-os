@@ -73,6 +73,7 @@ impl Plan {
     pub fn connect(&mut self, ssid: Vec<u8>, in_table: bool) -> bool {
         self.auto_off = false;
         self.from_conf = false;
+        self.conf_pending = None; // w23-n review 2 L-5
         self.target = Some(ssid.clone());
         self.want = Some(ssid);
         !in_table
@@ -132,12 +133,15 @@ impl Plan {
     /// is missing), `ssid` the network it names. Says what the caller does ([`Conf`]): on
     /// `Replace` and `Dropped` it leaves the old network.
     ///
-    /// Review 1 M5: while the network came from the file, a change counts only once the same
-    /// changed text was read twice in a row ([`CONF_CONFIRM_TICKS`] apart): before that the
-    /// answer is `Same { fresh: false }` and [`Plan::conf_unsettled`] is true (the caller
-    /// takes no `psk=` from such a text).
+    /// Review 1 M5: while the file is followed (the network came from it, or nothing is
+    /// wanted; review 2 L-6: the first read too), a change counts only once the same changed
+    /// text was read twice in a row ([`CONF_CONFIRM_TICKS`] apart): before that the answer is
+    /// `Same { fresh: false }` and [`Plan::conf_unsettled`] is true (the caller takes no
+    /// `psk=` from such a text). A half-written file is never joined; the first join after
+    /// boot or a replug waits 2 s more (beside the adapter's start and its scan).
     pub fn conf_read(&mut self, digest: Option<[u8; 32]>, ssid: Option<Vec<u8>>) -> Conf {
-        if self.from_conf && digest != self.conf_digest && self.conf_pending != Some(digest) {
+        let follows = (self.from_conf || self.target.is_none()) && !self.auto_off;
+        if follows && digest != self.conf_digest && self.conf_pending != Some(digest) {
             self.conf_pending = Some(digest);
             // (conf_due set the next look CONF_TICKS ahead: sooner, to confirm it)
             self.next_conf = self.next_conf.saturating_sub(CONF_TICKS - CONF_CONFIRM_TICKS);

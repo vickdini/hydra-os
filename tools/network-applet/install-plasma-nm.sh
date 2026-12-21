@@ -54,16 +54,20 @@ if [ "${1:-}" = "--remove" ]; then
         # (asked first: what apt would remove; anything else and nothing is removed)
         # shellcheck disable=SC2086
         sim=$(apt-get -s remove $pkgs 2>&1) || fail "apt-get -s remove $pkgs: $(echo "$sim" | tail -1)"
-        extra=$(echo "$sim" | awk '/^Remv / {print $2}' | grep -vx -e plasma-nm -e hydra-nm-provides | tr '\n' ' ')
+        # (only the packages asked for are expected: plasma-nm is "extra" when it is not ours)
+        extra=$(echo "$sim" | awk '/^Remv / {print $2}' | while read -r r; do
+            case " $pkgs " in *" $r "*) ;; *) printf '%s ' "$r" ;; esac; done)
         if [ -n "$extra" ]; then
             echo "$sim" | grep '^Remv ' | sed 's/^/[plasma-nm] apt would: /'
             fail "removing $pkgs would also remove: $extra- nothing removed (remove them yourself if that is what you want)"
         fi
         # shellcheck disable=SC2086
-        apt-get remove -y $pkgs >"/tmp/hydra-plasma-nm-remove.log" 2>&1 || {
-            tail -5 /tmp/hydra-plasma-nm-remove.log
-            fail "apt-get remove $pkgs"
+        rlog=$(mktemp /tmp/hydra-plasma-nm-remove.XXXXXX) || fail "mktemp"
+        apt-get remove -y $pkgs >"$rlog" 2>&1 || {
+            tail -5 "$rlog"
+            fail "apt-get remove $pkgs (log: $rlog)"
         }
+        rm -f "$rlog"
         for p in $pkgs; do
             installed "$p" && fail "could not remove $p"
         done
@@ -184,11 +188,16 @@ elif [ -x /usr/libexec/hydra-nm ] && grep -qi hydra /proc/version 2>/dev/null; t
         org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
         say "hydra-nm is running"
     else
-        mkdir -p -m 700 /run/hydra-nm
-        setsid nice /usr/libexec/hydra-nm --log /run/hydra-nm/log </dev/null >/dev/null 2>&1 &
-        sleep 2
-        dbus-send --system --print-reply --dest=org.freedesktop.NetworkManager /org/freedesktop/NetworkManager \
-            org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1 && say "hydra-nm started" || say "hydra-nm did not start: see /run/hydra-nm/log"
+        # (started through hydra-session's supervisor, the same one a login uses, so it is
+        #  restarted after a crash and a later login does not start a second copy)
+        if [ -x /usr/libexec/hydra-session ] && grep -q -- --start-hydra-nm /usr/libexec/hydra-session; then
+            setsid /usr/libexec/hydra-session --start-hydra-nm </dev/null >/dev/null 2>&1
+            sleep 2
+            dbus-send --system --print-reply --dest=org.freedesktop.NetworkManager /org/freedesktop/NetworkManager \
+                org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1 && say "hydra-nm started" || say "hydra-nm did not start: see /run/hydra-nm/log"
+        else
+            say "hydra-nm starts at the next login (this hydra-session cannot start it now)"
+        fi
     fi
     nmcli -t -f DEVICE,TYPE,STATE dev 2>/dev/null | sed 's/^/[plasma-nm] nmcli dev: /'
 elif ! [ -x /usr/libexec/hydra-nm ]; then

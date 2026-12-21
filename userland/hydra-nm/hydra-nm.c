@@ -30,9 +30,11 @@
  * only its PMK) and is wiped here after use; it is never logged.
  *
  * Options: -v (log more), --fake-wifi FILE (a simulated Wi-Fi driver for tests, nmcore.h;
- * its wlan0 "gets" 10.0.9.2/24 once joined), --no-polkit (tests on a private bus: every
- * caller is allowed), --dir DIR (keyfiles somewhere else, tests), --bus ADDRESS (a private
- * bus, tests), --log FILE. With --fake-wifi, SIGUSR1 unplugs the fake adapter or plugs it in.
+ * its wlan0 "gets" 10.0.9.2/24 once joined), --dir DIR (keyfiles somewhere else, tests),
+ * --bus ADDRESS (a private bus, tests), --log FILE. With --fake-wifi, SIGUSR1 unplugs the
+ * fake adapter or plugs it in. Built with -DHYDRA_NM_TEST (tests/hydra-nm only) it also takes
+ * --no-polkit and --test-polkit (polkit's answers given by the test); the shipped
+ * hydra-nm.elf has neither.
  *
  * Bluetooth (bluedevil) is not here: a later stand-in for org.bluez can follow the same
  * shape (docs/wifi-plan.md 13.6).
@@ -106,14 +108,14 @@
 
 #define MAX_DEV 8
 #define MAX_AP 64
-#define MAX_CONN 64
+#define MAX_CONN 128 /* review 2, L-8: room for the users' quotas, see conn_new */
 #define MAX_ACT 8
 #define MAX_AGENT 8
-#define MAX_OBJ 256
+#define MAX_OBJ 320
 
 static int verbose;
 static DBusConnection *bus;
-static int fake_mode, no_polkit;
+static int fake_mode;
 static struct fake_wifi fake;
 static const char *conn_dir = "/etc/NetworkManager/system-connections";
 static const char *wifi_node = "/run/hydra-nm/wifi";
@@ -121,9 +123,13 @@ static char nm_version[32] = NM_VERSION_DEFAULT;
 static FILE *logf;
 static const char *log_path;
 static int wireless_enabled = 1;
-/* --test-polkit (tests on a private bus only): 0 off, else how polkit answers non-root
- * callers: TP_DENY no, TP_ALLOW yes, after test_pk_delay ms; the actions in test_pk_except
- * (a list of action name ends, "settings.modify.own,network-control") the other way */
+#ifdef HYDRA_NM_TEST
+/* Only in the test build (tests/hydra-nm; review 2, M-B: the shipped hydra-nm.elf has no
+ * way around polkit). --no-polkit: every caller may do everything. --test-polkit: how
+ * polkit answers non-root callers: TP_DENY no, TP_ALLOW yes, after test_pk_delay ms; the
+ * actions in test_pk_except (a list of action name ends, "settings.modify.own,
+ * network-control") the other way. */
+static int no_polkit;
 enum { TP_OFF, TP_DENY, TP_ALLOW };
 static int test_pk, test_pk_delay;
 static const char *test_pk_except = "";
@@ -140,6 +146,9 @@ static int test_pk_answer(const char *action) {
     }
     return yes;
 }
+#else
+enum { no_polkit = 0, test_pk = 0 };
+#endif
 
 /* the --log file is kept below LOG_MAX: the full one becomes FILE.old (tmpfs: review 1, L2) */
 #define LOG_MAX (512 * 1024)
@@ -664,9 +673,15 @@ static int conn_by_uuid(const char *u) {
 
 /* The last CONN_RESERVED slots are kept for the wired cards' generated connections and the
  * driver's own joins (`reserved`): saved and added connections cannot take them, and a
- * user's own connections are at most MAX_USER_CONN (review 1, M3). */
+ * user's own connections are at most MAX_USER_CONN (review 1, M3). Review 2, L-8: the
+ * users' connections together are at most MAX_USERS_CONN, so SYSTEM_KEEP slots always stay
+ * for connections of every user (made by root or an administrator): 6 users can fill their
+ * quotas before others meet "too many connections", and none of them can keep the
+ * administrator from adding the system's. */
 #define CONN_RESERVED MAX_DEV
 #define MAX_USER_CONN 16
+#define SYSTEM_KEEP 24
+#define MAX_USERS_CONN (MAX_CONN - CONN_RESERVED - SYSTEM_KEEP)
 
 static int conn_new(int reserved) {
     int n = 0;
@@ -1563,6 +1578,43 @@ struct pk_req {
     void *data;
 };
 
+/* Review 2, L-8: polkit questions waiting per caller (each may wait 2 minutes for a
+ * password dialog): at most MAX_PK_WAIT at once, more are refused at once. */
+#define MAX_PK_WAIT 16
+#define MAX_PKQ 64
+static struct {
+    char sender[128];
+    int n;
+} pkq[MAX_PKQ];
+
+static int pkq_take(const char *s) {
+    int fr = -1;
+    for (int i = 0; i < MAX_PKQ; i++) {
+        if (pkq[i].n && !strcmp(pkq[i].sender, s)) {
+            if (pkq[i].n >= MAX_PK_WAIT)
+                return -1;
+            pkq[i].n++;
+            return 0;
+        }
+        if (!pkq[i].n && fr < 0)
+            fr = i;
+    }
+    if (fr < 0 || strlen(s) >= sizeof pkq[fr].sender)
+        return -1;
+    snprintf(pkq[fr].sender, sizeof pkq[fr].sender, "%s", s);
+    pkq[fr].n = 1;
+    return 0;
+}
+
+static void pkq_put(DBusMessage *call) {
+    const char *s = dbus_message_get_sender(call);
+    for (int i = 0; s && i < MAX_PKQ; i++)
+        if (pkq[i].n && !strcmp(pkq[i].sender, s)) {
+            pkq[i].n--;
+            return;
+        }
+}
+
 /* The callers' uids by unique name (the bus never gives a unique name twice; an entry goes
  * when its name does, NameOwnerChanged): the bus is asked once per caller, not once per
  * call (review 1, L3: each question blocks the loop). */
@@ -1629,6 +1681,7 @@ static int pk_result(DBusMessage *r) {
     return a;
 }
 
+#ifdef HYDRA_NM_TEST
 /* --test-polkit: decisions given after test_pk_delay ms (from the main loop) */
 #define MAX_DEFER 32
 static struct {
@@ -1645,6 +1698,7 @@ static void run_deferred(void) {
         if (deferred[i].call && deferred[i].due <= t) {
             DBusMessage *c = deferred[i].call;
             deferred[i].call = NULL;
+            pkq_put(c);
             deferred[i].cb(c, deferred[i].ok, deferred[i].data);
             dbus_message_unref(c);
         }
@@ -1660,6 +1714,13 @@ static int deferred_wait(int limit) {
         }
     return limit;
 }
+#else
+static void run_deferred(void) {
+}
+static int deferred_wait(int limit) {
+    return limit;
+}
+#endif
 
 static void pk_done(DBusPendingCall *pc, void *data) {
     struct pk_req *q = data;
@@ -1667,6 +1728,7 @@ static void pk_done(DBusPendingCall *pc, void *data) {
     int ok = pk_result(r);
     if (r)
         dbus_message_unref(r);
+    pkq_put(q->call);
     q->cb(q->call, ok, q->data);
     dbus_message_unref(q->call);
     free(q);
@@ -1707,6 +1769,18 @@ static void pk_check(DBusMessage *call, const char *action, pk_cb cb, void *data
         cb(call, 1, data);
         return;
     }
+    /* (-1: too many of this caller's questions wait already) */
+#ifdef HYDRA_NM_TEST
+    int queued = !test_pk || test_pk_delay;
+#else
+    int queued = 1;
+#endif
+    if (queued && pkq_take(sender) != 0) {
+        logmsg("uid %u: too many requests wait for polkit; %s refused", (unsigned)uid, action);
+        cb(call, -1, data);
+        return;
+    }
+#ifdef HYDRA_NM_TEST
     if (test_pk) {
         int yes = test_pk_answer(action);
         logmsg("test polkit: %s for uid %u: %s in %d ms", action, (unsigned)uid, yes ? "yes" : "no", test_pk_delay);
@@ -1719,9 +1793,12 @@ static void pk_check(DBusMessage *call, const char *action, pk_cb cb, void *data
                 deferred[i].due = now_ms() + test_pk_delay;
                 return;
             }
+        if (queued)
+            pkq_put(call);
         cb(call, yes, data);
         return;
     }
+#endif
     /* (with user interaction, as NetworkManager: plasma-nm does not set D-Bus's flag) */
     struct pk_req *r = calloc(1, sizeof *r);
     DBusMessage *q = r ? pk_message(sender, action, 1) : NULL;
@@ -1730,6 +1807,7 @@ static void pk_check(DBusMessage *call, const char *action, pk_cb cb, void *data
         if (q)
             dbus_message_unref(q);
         free(r);
+        pkq_put(call);
         cb(call, 0, data);
         return;
     }
@@ -2518,6 +2596,13 @@ static void wired_conn(int dv) {
     char seed[64];
     snprintf(seed, sizeof seed, "hydra-wired-%s", devs[dv].iface);
     name_uuid(seed, c->uuid);
+    /* (a uuid some connection has already: a random one; review 2, L-7) */
+    for (int i = 0; i < MAX_CONN; i++)
+        if (i != ci && conns[i].used && !strcmp(conns[i].c.uuid, c->uuid)) {
+            logmsg("%s: the wired uuid is taken by %s: a new one", devs[dv].iface, conns[i].c.id);
+            new_uuid(c->uuid);
+            break;
+        }
     snprintf(c->ifname, sizeof c->ifname, "%s", devs[dv].iface);
     conns[ci].flags = CF_UNSAVED | CF_GENERATED;
     devs[dv].gen_conn = ci;
@@ -2995,12 +3080,40 @@ static int perm_user_ok(DBusMessage *m, const char *user) {
     return uid == 0 || (user_name(uid, n, sizeof n) == 0 && !strcmp(n, user));
 }
 
+/* the connections of `user` (NULL: of any user) */
 static int user_conn_count(const char *user) {
     int n = 0;
     for (int i = 0; i < MAX_CONN; i++)
-        if (conns[i].used && !strcmp(conns[i].c.perm_user, user))
+        if (conns[i].used && conns[i].c.perm_user[0] && (!user || !strcmp(conns[i].c.perm_user, user)))
             n++;
     return n;
+}
+
+/* Whether uuid u may be given to a new connection: not one in use (by anyone: the answer is
+ * the same whether the caller may see that connection or not, and a uuid is 122 random
+ * bits) and not one of the generated wired connections', of the cards there are and of the
+ * usual names (review 2, L-7; wired_conn also steps aside for a uuid in use). */
+static int uuid_free(const char *u, int self) {
+    for (int i = 0; i < MAX_CONN; i++)
+        if (i != self && conns[i].used && !strcmp(conns[i].c.uuid, u))
+            return 0;
+    char g[40], seed[64];
+    for (int i = 0; i < MAX_DEV; i++)
+        if (devs[i].used && devs[i].type == NM_DEVICE_TYPE_ETHERNET) {
+            snprintf(seed, sizeof seed, "hydra-wired-%s", devs[i].iface);
+            name_uuid(seed, g);
+            if (!strcmp(g, u))
+                return 0;
+        }
+    static const char *const pre[] = {"eth", "usb", "enp0s", "eno", "ens", "enx"};
+    for (size_t k = 0; k < sizeof pre / sizeof pre[0]; k++)
+        for (int n = 0; n < 32; n++) {
+            snprintf(seed, sizeof seed, "hydra-wired-%s%d", pre[k], n);
+            name_uuid(seed, g);
+            if (!strcmp(g, u))
+                return 0;
+        }
+    return 1;
 }
 
 static const char *modify_action(int user_conn) {
@@ -3029,10 +3142,11 @@ static void reply_activation(DBusMessage *m, int ci, int a, int v2) {
 static void op_decided(DBusMessage *m, int ok, void *data) {
     struct pending_op *o = data;
     char err[220] = "";
-    if (!ok) {
+    if (ok <= 0) {
         int settings = o->kind == P_ADD || o->kind == P_UPDATE || o->kind == P_DELETE || o->kind == P_SECRETS || o->kind == P_CLEAR ||
                        o->kind == P_SAVE;
-        reply_error(m, settings ? ERR_SETTINGS_PERM : ERR_PERM, "Not authorized (polkit)");
+        reply_error(m, settings ? ERR_SETTINGS_PERM : ERR_PERM,
+                    ok < 0 ? "Too many requests of this caller wait for polkit; try again later" : "Not authorized (polkit)");
         op_free(o);
         return;
     }
@@ -3046,7 +3160,7 @@ static void op_decided(DBusMessage *m, int ok, void *data) {
             reply_error(m, ERR_UNKNOWN_DEV, "the device went away");
             break;
         }
-        if (o->s.perm_user[0] && user_conn_count(o->s.perm_user) >= MAX_USER_CONN) {
+        if (o->s.perm_user[0] && (user_conn_count(o->s.perm_user) >= MAX_USER_CONN || user_conn_count(NULL) >= MAX_USERS_CONN)) {
             reply_error(m, ERR_SETTINGS_FAILED, "too many connections of this user");
             break;
         }
@@ -3055,9 +3169,9 @@ static void op_decided(DBusMessage *m, int ok, void *data) {
             reply_error(m, ERR_SETTINGS_FAILED, "too many connections");
             break;
         }
-        if (apply_settings(&conns[ci].c, &o->s, oapx, 1, err, sizeof err) != 0 || conn_by_uuid(conns[ci].c.uuid) != ci) {
+        if (apply_settings(&conns[ci].c, &o->s, oapx, 1, err, sizeof err) != 0 || !uuid_free(conns[ci].c.uuid, ci)) {
             if (!err[0])
-                snprintf(err, sizeof err, "a connection with that uuid exists");
+                snprintf(err, sizeof err, "connection.uuid is in use or reserved");
             conn_free(ci);
             reply_error(m, ERR_SETTINGS_INVALID, err);
             break;
@@ -3123,7 +3237,7 @@ static void op_decided(DBusMessage *m, int ok, void *data) {
         break;
     }
     case P_ADD: {
-        if (o->s.perm_user[0] && user_conn_count(o->s.perm_user) >= MAX_USER_CONN) {
+        if (o->s.perm_user[0] && (user_conn_count(o->s.perm_user) >= MAX_USER_CONN || user_conn_count(NULL) >= MAX_USERS_CONN)) {
             reply_error(m, ERR_SETTINGS_FAILED, "too many connections of this user");
             break;
         }
@@ -3132,9 +3246,9 @@ static void op_decided(DBusMessage *m, int ok, void *data) {
             reply_error(m, ERR_SETTINGS_FAILED, "too many connections");
             break;
         }
-        if (apply_settings(&conns[ci].c, &o->s, -1, 1, err, sizeof err) != 0 || conn_by_uuid(conns[ci].c.uuid) != ci) {
+        if (apply_settings(&conns[ci].c, &o->s, -1, 1, err, sizeof err) != 0 || !uuid_free(conns[ci].c.uuid, ci)) {
             conn_free(ci);
-            reply_error(m, ERR_SETTINGS_INVALID, err[0] ? err : "a connection with that uuid exists");
+            reply_error(m, ERR_SETTINGS_INVALID, err[0] ? err : "connection.uuid is in use or reserved");
             break;
         }
         if (conns[ci].c.psk_flags)
@@ -3313,6 +3427,7 @@ static const char *perm_actions[] = {
 #define NPERM (int)(sizeof perm_actions / sizeof perm_actions[0])
 struct perm_batch {
     DBusMessage *call;
+    int queued; /* counted in pkq */
     int left;
     char result[NPERM][8];
 };
@@ -3335,6 +3450,8 @@ static void perm_finish(struct perm_batch *b) {
     }
     dbus_message_iter_close_container(&it, &d);
     send_reply(r);
+    if (b->queued)
+        pkq_put(b->call);
     dbus_message_unref(b->call);
     free(b);
 }
@@ -3372,11 +3489,21 @@ static void get_permissions(DBusMessage *m) {
     const char *sender = dbus_message_get_sender(m);
     int all = no_polkit || (sender && sender_uid(sender, &uid) == 0 && uid == 0);
     for (int k = 0; k < NPERM; k++)
+#ifdef HYDRA_NM_TEST
         snprintf(b->result[k], 8, "%s", all || (test_pk && test_pk_answer(perm_actions[k])) ? "yes" : "no");
+#else
+        snprintf(b->result[k], 8, "%s", all ? "yes" : "no");
+#endif
     if (all || test_pk) {
         perm_finish(b);
         return;
     }
+    /* (one batch counts as one waiting question of its caller: review 2, L-8) */
+    if (!sender || pkq_take(sender) != 0) {
+        perm_finish(b);
+        return;
+    }
+    b->queued = 1;
     b->left = NPERM;
     for (int k = 0; k < NPERM; k++) {
         DBusMessage *q = pk_message(sender, perm_actions[k], 0);
@@ -4036,10 +4163,13 @@ static DBusHandlerResult on_message(DBusConnection *c, DBusMessage *m, void *dat
     int type = dbus_message_get_type(m);
     if (type == DBUS_MESSAGE_TYPE_SIGNAL) {
         /* an agent's owner gone: its registration too */
-        if (dbus_message_is_signal(m, "org.freedesktop.DBus", "NameOwnerChanged")) {
+        /* (only the bus's own: anyone may send a signal to hydra-nm, and a forged one must
+         * not unregister someone's agent; review 2, M-A) */
+        const char *from = dbus_message_get_sender(m), *self = dbus_bus_get_unique_name(bus);
+        if (dbus_message_is_signal(m, "org.freedesktop.DBus", "NameOwnerChanged") && from && !strcmp(from, "org.freedesktop.DBus")) {
             const char *name, *old, *new;
             if (dbus_message_get_args(m, NULL, DBUS_TYPE_STRING, &name, DBUS_TYPE_STRING, &old, DBUS_TYPE_STRING, &new, DBUS_TYPE_INVALID) &&
-                name[0] == ':' && !new[0]) {
+                name[0] == ':' && !new[0] && !(self && !strcmp(name, self))) {
                 uid_forget(name);
                 for (int i = 0; i < MAX_AGENT; i++)
                     if (agents[i].used && !strcmp(agents[i].sender, name)) {
@@ -4181,14 +4311,17 @@ int main(int argc, char **argv) {
             verbose = 1;
         else if (!strcmp(argv[i], "--fake-wifi") && i + 1 < argc)
             fake_file = argv[++i];
+#ifdef HYDRA_NM_TEST
         else if (!strcmp(argv[i], "--no-polkit"))
             no_polkit = 1;
+#endif
         else if (!strcmp(argv[i], "--dir") && i + 1 < argc)
             conn_dir = argv[++i];
         else if (!strcmp(argv[i], "--bus") && i + 1 < argc)
             bus_addr = argv[++i];
         else if (!strcmp(argv[i], "--log") && i + 1 < argc)
             log_path = argv[++i];
+#ifdef HYDRA_NM_TEST
         else if (!strcmp(argv[i], "--test-polkit") && i + 1 < argc) {
             /* allow|deny[:MS[:ACTION,ACTION...]] (the actions answered the other way) */
             const char *v = argv[++i];
@@ -4202,16 +4335,14 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "hydra-nm: --test-polkit allow|deny[:MS[:ACTION,...]]\n");
                 return 2;
             }
-        } else {
-            fprintf(stderr, "usage: hydra-nm [-v] [--fake-wifi FILE] [--no-polkit] [--dir DIR] [--bus ADDRESS] [--log FILE]\n");
+        }
+#endif
+        else {
+            fprintf(stderr, "usage: hydra-nm [-v] [--fake-wifi FILE] [--dir DIR] [--bus ADDRESS] [--log FILE]\n");
             return 2;
         }
     }
     umask(077);
-    if (test_pk && !bus_addr) {
-        fprintf(stderr, "hydra-nm: --test-polkit is for tests on a private bus (--bus) only\n");
-        return 2;
-    }
     if (log_path && !(logf = log_open(log_path)))
         fprintf(stderr, "hydra-nm: %s: %s\n", log_path, strerror(errno));
     signal(SIGPIPE, SIG_IGN);
@@ -4270,6 +4401,9 @@ int main(int argc, char **argv) {
     logmsg("serving %s (NetworkManager %s's D-Bus API for plasma-nm and nmcli; Wi-Fi: %s)", NM_NAME, nm_version,
            fake_mode ? "the fake driver" : "/dev/hydra-wifi");
     int nlfd = nl_listen();
+    /* (exit 0 only when stopped by a signal; the supervisor in hydra-session starts it again
+     * after any other end, a lost bus too: review 2, L-3) */
+    int bus_lost = 0;
     int busfd = -1;
     dbus_connection_get_unix_fd(bus, &busfd);
     refresh();
@@ -4292,8 +4426,11 @@ int main(int argc, char **argv) {
             wait = 0;
         struct pollfd p[2] = {{busfd, POLLIN, 0}, {nlfd, POLLIN, 0}};
         int np = nlfd >= 0 ? 2 : 1;
-        if (poll(p, (nfds_t)np, deferred_wait(next_timeout(wait))) < 0 && errno != EINTR)
+        if (poll(p, (nfds_t)np, deferred_wait(next_timeout(wait))) < 0 && errno != EINTR) {
+            logmsg("poll: %s", strerror(errno));
+            bus_lost = 1;
             break;
+        }
         run_timeouts();
         run_deferred();
         if (fake_toggle) {
@@ -4314,6 +4451,7 @@ int main(int argc, char **argv) {
         }
         if (p[0].revents & (POLLHUP | POLLERR)) {
             logmsg("the system bus went away");
+            bus_lost = 1;
             break;
         }
         if (p[0].revents)
@@ -4330,5 +4468,5 @@ int main(int argc, char **argv) {
     for (int a = 0; a < MAX_ACT; a++)
         if (acts[a].used)
             nm_wipe(acts[a].psk, sizeof acts[a].psk);
-    return 0;
+    return bus_lost ? 4 : 0;
 }

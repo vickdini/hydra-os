@@ -1,7 +1,8 @@
 /* A secret agent for tests/hydra-nm/security.sh (wave 23, 23-N, review 1): registers with
  * hydra-nm as IDENT, answers GetSecrets with PSK (or with a wrongly typed answer when PSK is
  * "BADTYPE") and writes one line per call to LOG: "GET <connection path>", "SAVE <psk>",
- * "CANCEL", "DELETE". It prints "registered" once hydra-nm took it. Runs until killed.
+ * "CANCEL", "DELETE". It prints "registered" once hydra-nm took it, then "name" and its
+ * unique bus name. Runs until killed.
  *   agent IDENT PSK LOG */
 #include <dbus/dbus.h>
 #include <stdio.h>
@@ -68,7 +69,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     dbus_message_unref(r);
-    printf("registered\n");
+    printf("registered\nname %s\n", dbus_bus_get_unique_name(c));
     fflush(stdout);
     for (;;) {
         if (!dbus_connection_read_write(c, -1))
