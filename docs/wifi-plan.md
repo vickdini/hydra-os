@@ -773,3 +773,259 @@ NetworkManager drives Wi-Fi only through `wpa_supplicant`'s D-Bus API (`fi.w1.wp
   from `wpa_supplicant` for free.
 
 Plan: (a) for the KDE applet, (b) only if WPA3-SAE in Rust (W4) turns out larger than nl80211.
+
+## 13. Step W5: the network applet (wave 23, group 23-N)
+
+Goal: the KDE tray shows the network icon (wired and Wi-Fi), lists networks, connects with the
+password asked by plasma-nm's own dialog; `nmcli dev` and `nmcli con` work.
+
+### 13.1 The control path (decided first)
+
+Section 12.4 offered (a) a `wpa_supplicant` D-Bus shim under the real NetworkManager daemon, or
+(b) nl80211 in lx-net plus Ubuntu's `wpa_supplicant`. Wave 23 takes neither daemon: **Hydra
+runs its own NetworkManager stand-in (`hydra-nm`) and reaches the driver through a Hydra
+control interface, the character device `/dev/hydra-wifi` (1:251).** No nl80211, no
+`wpa_supplicant`, no NetworkManager daemon.
+
+Why:
+
+- The real NetworkManager needs udev device records, `wpa_supplicant`, a DHCP client of its
+  own, netlink objects lx-net does not have (bridges, `IFLA_INFO_*`, link settings), and it
+  would fight net-server, which already owns the addresses and routes (DHCP for `eth*` and
+  `wlan0`). Making NM happy is larger than the subset of its D-Bus API that plasma-nm and
+  `nmcli` read.
+- nl80211 (route b) means a generic-netlink family in lx-net (owned by another group this wave)
+  and turning the driver's tested supplicant (W3) off. It stays the route for WPA3/Enterprise
+  later, if SAE in Rust (W4) turns out larger.
+- The admin interface (`SYS_ADMIN`) is the console's only; Linux processes cannot call it. A
+  character device follows `/dev/hydra-shot` (1:250): opened by a root process with
+  `CAP_NET_ADMIN` (else `EPERM`), one request per `write`, the answer read back, then EOF.
+
+`/dev/hydra-wifi` requests (the first byte names it):
+
+| Write | Driver message | Answer |
+|---|---|---|
+| `I` | `MSG_WIFI_INFO` (0xB206, new) | `key=value` lines: state, mac, scanning, link, bss, channel, signal, generation, target (SSID hex), from_conf, need_key, error, tx_kbps ... never a key |
+| `L` | `MSG_WIFI_LIST` (0xB207, new) | `bss BSSID CH DBM FLAGS WPA RSN JOINABLE AGE SSIDHEX` lines, then `end N`; FLAGS/WPA/RSN are NetworkManager's `NM80211ApFlags`/`NM80211ApSecurityFlags` values |
+| `C` | `MSG_WIFI_SCAN` | `A1 A2` |
+| `S` | `MSG_WIFI_STATUS` | the status text the shell prints |
+| `R` | `MSG_WIFI_RESULTS` | the scan table the shell prints |
+| `J` len(ssid) len(pass) ssid pass | `MSG_WIFI_CONNECT` | status; the password is copied into the driver window and wiped in the kernel at once; the driver keeps only the PMK |
+| `D` | `MSG_WIFI_DISCONNECT` | status |
+
+The kernel side is `src/compat/linux/wifictl.rs`; the driver side `userland/drivers/
+wifi-rtw88/src/ctl.rs` (text builders, host-tested). Every answer starts `A1 A2\n` (the driver's
+reply words); a negative status reaches the caller as the `write` error.
+
+### 13.2 hydra-nm
+
+`userland/hydra-nm/hydra-nm.c` (C, libdbus, like `hydra-logind`), installed by the kernel at
+boot as `/usr/libexec/hydra-nm`, owns `org.freedesktop.NetworkManager` on the system bus:
+
+- **Manager** (`/org/freedesktop/NetworkManager`): `State`, `Connectivity` (FULL when a default
+  route exists), `Devices`/`AllDevices`, `ActiveConnections`, `PrimaryConnection`,
+  `NetworkingEnabled`, `WirelessEnabled` (settable through polkit), `WirelessHardwareEnabled`,
+  `Version`, `Capabilities`, `Metered`...; `GetDevices`, `GetAllDevices`,
+  `GetDeviceByIpIface`, `ActivateConnection`, `AddAndActivateConnection(2)`,
+  `DeactivateConnection`, `GetPermissions`, `CheckConnectivity`, `state`, `Enable`, `Sleep`;
+  signals `StateChanged`, `DeviceAdded`/`DeviceRemoved`, `CheckPermissions`.
+- **Devices** from rtnetlink (links, addresses, default route; a listener keeps them fresh):
+  `eth*`/`en*` as `Device.Wired`, `wlan0` as `Device.Wireless` (`GetAllAccessPoints`,
+  `RequestScan`, `AccessPoints`, `ActiveAccessPoint`, `LastScan`, `Bitrate`, signals
+  `AccessPointAdded`/`Removed`). `IP4Config` objects carry address, gateway and DNS
+  (`/etc/resolv.conf`).
+- **AccessPoints** from `MSG_WIFI_LIST`: `Ssid`, `Strength` (2 x (dBm + 100), 0..100),
+  `Frequency`, `HwAddress`, `Flags`/`WpaFlags`/`RsnFlags`, `Mode`, `MaxBitrate`, `LastSeen`.
+- **Settings** + **Settings.Connection**: keyfiles in `/etc/NetworkManager/system-connections`
+  (NetworkManager's own format, root-owned, mode 600; others are ignored). `ListConnections`,
+  `GetConnectionByUuid`, `AddConnection(Unsaved)`, `Update(Unsaved)`, `Delete`, `GetSettings`
+  (never secrets), `GetSecrets`, `ClearSecrets` and `Save` (root, or a caller polkit allows
+  `settings.modify.own` for its own connection, `settings.modify.system` for others); signals `NewConnection`, `ConnectionRemoved`, `Updated`, `Removed`.
+- **AgentManager** + the SecretAgent flow: plasma-nm's kded module registers an agent; when a
+  network needs a key (no saved psk, `psk-flags` agent-owned, or the driver reports a wrong key)
+  hydra-nm calls the agent's `GetSecrets` with `ALLOW_INTERACTION` (plus `REQUEST_NEW` after a
+  wrong key), so the user types the password into plasma-nm's dialog. Agent-owned secrets are
+  given to the agent's `SaveSecrets` and are not written to the keyfile.
+- **Activation states** follow the driver (`nmcore.h` `act_eval`): joining or associated →
+  CONFIG; driver needs a key → NEED_AUTH (device reason `NO_SECRETS`/`SUPPLICANT_DISCONNECT`);
+  authorized → IP_CONFIG; authorized with an address → ACTIVATED; failure → FAILED with
+  `SSID_NOT_FOUND` or `SUPPLICANT_FAILED`; adapter unplugged → device removed, the activation
+  DEACTIVATED (`DEVICE_REMOVED`). A link made outside hydra-nm (shell `wifi connect`,
+  `/etc/hydra/wifi.conf`) shows as an external activated connection.
+- **Wired**: one generated connection per cable ("Wired connection 1", fixed uuid from the MAC),
+  ACTIVATED while the cable has carrier and net-server gave an address. net-server stays the
+  owner of addresses and DHCP; hydra-nm does not configure IP.
+- **Policy**: polkit checks with NetworkManager's action ids (`org.freedesktop.NetworkManager.
+  network-control`, `enable-disable-wifi`, `wifi.share.open`, `settings.modify.own`,
+  `settings.modify.system`, ...); root is always allowed. The shipped rules file lets an active
+  local session user of group `sudo` modify system connections without a password, as Ubuntu
+  does. No secret is logged; `-v` logs SSIDs and states only.
+- **Not in W5**: hotspot/AP mode, Enterprise (802.1X), WPA3-SAE, WEP, VPN, IPv6 settings, static
+  IPv4 (`ipv4.method manual` is refused with a clear error; net-server's DHCP decides),
+  checkpoints, Wi-Fi P2P, modems. These answer `NotSupported` or are absent.
+
+### 13.3 Packages
+
+plasma-nm needs `network-manager` (the daemon) by package dependency. The install script
+`tools/network-applet/install-plasma-nm.sh` builds a tiny local package `hydra-nm-provides`
+(`Provides: network-manager`, `Conflicts: network-manager`) so apt installs `plasma-nm` and its
+libraries (`libnm0`, `libkf6networkmanagerqt6`, the QML module) without the daemon, then takes
+`nmcli` from Ubuntu's `network-manager` package (downloaded, unpacked, only `/usr/bin/nmcli`
+copied to `/usr/local/bin/nmcli`) and records its version in `/usr/lib/hydra-nm/nm-version`
+(libnm compares versions). The script is marked, re-runnable, has `--remove`, and works on the
+pool (chroot) and over SSH on the NUC.
+
+### 13.4 The wifi.conf follow-up (NUC 2026-12-21)
+
+Root cause: `Plan::conf_due` returned false while a target existed (only a conf target that
+lost its PMK was read again), so after `/etc/hydra/wifi.conf` changed the driver kept hunting
+the old SSID; `adapter_gone` cleared only `want`, so the conf-sourced target survived unplug.
+Fix: the driver keeps a keyed digest of the file; it reads the file every `CONF_TICKS` while the
+target came from it, and a changed file **replaces** a conf-sourced target (the old link is
+left, failures reset), an emptied/removed file drops it; unplug clears the conf-sourced target
+and the digest, so the replugged adapter reads the file fresh. A target set by hand (shell,
+hydra-nm) is never replaced by the file. Tests: `tests/host-w23-n`.
+
+### 13.5 Tests
+
+- Host: `tests/host-w23-n` (driver text, flags, wifi.conf rules); `tests/hydra-nm/run.sh`
+  (`nmcore.h` unit tests: parsers, keyfiles, the state machine incl. wrong password and unplug;
+  then hydra-nm on a private bus in `/opt/u2604` with the fake driver `--fake-wifi`, driven by
+  `busctl` and Ubuntu's real `nmcli`; then cable in/out with a veth pair in a network
+  namespace of its own).
+- VM: KDE session with plasma-nm: tray icon and popup, `nmcli dev`, `nmcli con`.
+
+### 13.6 Bluetooth later
+
+The same shape fits Bluetooth: a `bluez` stand-in owning `org.bluez` (Adapter1, Device1,
+AgentManager1) over a future Bluetooth driver's control device, so bluedevil works without
+BlueZ's daemon. Nothing in W5 depends on it.
+
+### 13.7 Results in the VM (wave 23)
+
+- The pool had neither `plasma-nm` nor `network-manager`/`libnm0` (only
+  `libkf6networkmanagerqt6`): that is why the taskbar showed no network icon. With the install
+  script (76 s in the VM) and hydra-nm, the tray shows the wired icon; the popup lists "Wired
+  connection 1 — Connected"; `nmcli general|dev|con` answer.
+- With hydra-nm's fake driver (`--fake-wifi`), the popup lists the networks with their
+  strength and lock; Connect opens plasma-nm's inline password field; a wrong password brings
+  plasma-nm's own "Incorrect password ... try again" dialog (the agent is asked with
+  `REQUEST_NEW`); the right one connects, and the keyfile (root, 600) keeps the passphrase as
+  plasma-nm asked. No passphrase in hydra-nm's log.
+- `/dev/hydra-wifi` without an adapter: `ENODEV`; a malformed request: `EINVAL`; a user
+  without `CAP_NET_ADMIN`: `EPERM` at open.
+
+### 13.8 NUC test plan (the lead, over SSH; one step at the screen)
+
+1. Over SSH: `sudo bash -s < tools/network-applet/install-plasma-nm.sh` (needs the network;
+   last line `HYDRA-PLASMA-NM OK`). Then `pgrep -x hydra-nm` and `nmcli dev`: `eth0`
+   (Ethernet) and, with the USB adapter in, `wlan0` (wifi).
+2. Over SSH: `nmcli dev wifi list` (the networks the driver heard; `nmcli dev wifi rescan`
+   returns at once); `sudo cat /run/hydra-nm/log` (no passphrase in it).
+3. **At the screen** (the user): log in again; the tray shows the network icon; open it, pick
+   the home network, type its password (once wrong on purpose: plasma-nm asks again), then the
+   right one. Over SSH meanwhile: `nmcli -t -f NAME,DEVICE con show --active`, `ip -4 addr show
+   wlan0`, `ping -c 3 -I wlan0 1.1.1.1`.
+4. Over SSH: `nmcli con down <name>` (wlan0 disconnected), `nmcli con up <name>` (joins again
+   with the saved passphrase, no question).
+5. wifi.conf fix: write `/etc/hydra/wifi.conf` with network A, wait for the join, change it to
+   network B: the driver log says `[wifi] /etc/hydra/wifi.conf changed: joining B instead`
+   within about 12 s (the file is looked at every `CONF_TICKS`, a change -- and since review 2
+   the first read too -- is confirmed by a second read 2 s later) and joins B; unplug and
+   replug the adapter: it reads the file fresh (B), not A. Remove the file: `no longer names a
+   network: leaving the one it named`, and the driver leaves B.
+6. Optional: unplug the adapter while connected from KDE: the Wi-Fi entry goes from the
+   popup, the wired one stays; plug it back: autoconnect joins the saved network.
+
+### 13.9 Review 1 (what other local users may do)
+
+hydra-nm runs as root and takes calls from every local user, so review 1 hardened it:
+
+- **Types**: every method's argument signature is checked before anything is read
+  (`bad_signature`, `InvalidArgs` otherwise), and the settings parser checks each type inside
+  `a{sa{sv}}` (and the agents' answers, `a{sa{sv}}` only). Before, a wrongly typed call (for
+  example `AddConnection` with `a{ii}`) reached libdbus's own checks and the daemon died
+  (SIGSEGV, exit 139, reproduced with the old build). hydra-session also starts hydra-nm
+  again when it dies (1 s doubling to 60 s; exit 0 = stopped, 3 = the name is taken: no
+  restart).
+- **Keyfile values**: `connection.uuid` must be a canonical UUID (hex with dashes at 8, 13,
+  18, 23; upper case is taken in lower case) on D-Bus and in keyfiles; `interface-name`, the
+  permission's user name, `key-mgmt` and the ip methods take only `[A-Za-z0-9._-]`;
+  `keyfile_write` refuses a connection with other values. File names come only from checked
+  values (the uuid, or the id with `/`, control characters and a leading dot replaced).
+- **polkit** also for `ClearSecrets`/`Save` (`settings.modify.own`/`.system`), `RequestScan`
+  (`wifi.scan`) and `Device.Statistics.RefreshRateMs` (`enable-disable-statistics`).
+- **Owners**: a connection may name only its caller as its user (root: anyone); changing a
+  connection's user (or making it every user's) needs `settings.modify.system`. A user's
+  connection is shown (`ListConnections`, `GetConnectionByUuid`, `GetSettings`, properties)
+  and activated only for its user and root, as with NetworkManager. At most 16 connections
+  per user; the last 8 of the 64 slots are kept for the wired cards' generated connections and
+  the driver's own joins.
+- **Secret agents**: a user's connection asks only its user's agents; a connection for every
+  user asks root's agents and those of the user who activated it (autoconnect: root's only);
+  a passphrase from a user's agent for such a connection is used for that activation and not
+  written to the system's keyfile. `SaveSecrets` follows the same rule.
+- **Waiting for polkit** (up to 2 minutes): the pending call keeps the ids of its
+  connection, device, access point and active connection and looks them up again when polkit
+  answers ("went away" if gone), so a reused slot is never acted on.
+- **Small ones**: the callers' uids are cached per unique bus name (one blocking question per
+  caller, 1 s at most; forgotten at `NameOwnerChanged`); allocation failures answer
+  `NoMemory`; the `--log` file is opened 0600 after `umask` and kept under 512 KiB (the full
+  one becomes `FILE.old`); a refused `/dev/hydra-wifi` descriptor is closed.
+- **Driver (wifi.conf)**: while the network came from the file, a changed text counts only
+  after it reads the same twice in a row (2 s apart), so an editor that truncates and then
+  writes the file does not drop the link; no `psk=` is taken from an unconfirmed text. A
+  changed file for the same SSID without `psk=` (or with a bad one) clears the PMK taken from
+  the old text; a bad `psk=` is reported once per text, not every 10 s.
+- **Install script**: every step fails loudly (`HYDRA-PLASMA-NM FAILED`), `apt-get update`
+  included; `/usr/lib/hydra-nm/installed` records the packages the script installed;
+  `--remove` removes plasma-nm only if the script installed it, asks apt first
+  (`apt-get -s remove`) and removes nothing if more packages would go.
+- **Tests**: `tests/hydra-nm/security.sh` (114 checks, run by `run.sh`): hydra-nm with
+  `--test-polkit allow|deny[:MS[:ACTIONS]]` (polkit's answers for callers other than root;
+  only with `--bus`, a private test bus), callers root, nobody and daemon through `setpriv`,
+  a test secret agent (`tests/hydra-nm/agent.c`): malformed calls for every method taking a
+  dict or a variant (as root and as nobody), bad uuids and injected newlines, the polkit
+  denials, owners and visibility, the quota, the agent rules, a wrongly typed agent answer,
+  and a slot reused while polkit waits. `tests/host-w23-n`: a truncated or briefly missing
+  wifi.conf keeps the link.
+
+### 13.10 Review 2
+
+- **NameOwnerChanged** (M-A): hydra-nm acts on it (forgetting a cached uid, unregistering a
+  secret agent) only when the bus itself sent it (`org.freedesktop.DBus`), never for its own
+  name. Before, any user could send it a forged unicast signal and unregister another user's
+  agent.
+- **Test switches** (M-B): `--no-polkit` and `--test-polkit` exist only in a build with
+  `-DHYDRA_NM_TEST` (the one `tests/hydra-nm` runs); the shipped `esp/bin/hydra-nm.elf` has
+  neither the code nor the strings, and refuses both (usage, exit 2). `run.sh` checks both.
+- **Exit codes and supervision** (L-3, L-4): exit 0 only after SIGTERM/SIGINT; a lost bus or a
+  failing `poll` exits 4, so hydra-session starts it again. Exit 3 (the name is taken) is tried
+  5 times with the same waits (1 s doubling to 60 s), then given up. The supervisor is
+  `start_hydra_nm` in hydra-session, also run as `hydra-session --start-hydra-nm`: the install
+  script starts hydra-nm through it (an older hydra-session: it says "starts at the next
+  login" and starts nothing), so there is never an unsupervised copy holding the name.
+- **Install script** (L-1, L-2): `--remove` logs apt's output to a `mktemp` file (not a fixed
+  name in `/tmp`); every package apt would remove besides the ones asked for (plasma-nm
+  included, when the script did not install it) stops the removal.
+- **wifi.conf** (L-5, L-6): `connect()` (a network chosen by hand) also drops a text waiting
+  for its second read. The **first** read is confirmed too (chosen: it only delays the first
+  join after boot or a replug by about 2 s, next to the adapter's start and the scan, and a
+  half-written file is never joined).
+- **uuids** (L-7): `AddConnection`/`AddAndActivateConnection` refuse a uuid in use by any
+  connection (also one the caller cannot see) and the generated uuids of the wired cards
+  (present cards and `hydra-wired-{eth,usb,enp0s,eno,ens,enx}0..31`), with one answer for all
+  ("connection.uuid is in use or reserved"), so the answer says nothing about other users'
+  connections. A generated wired connection whose uuid is taken gets a random one.
+- **Quotas** (L-8): 128 connection slots (was 64): the last 8 for the wired cards and the
+  driver's own joins, at most 16 per user, at most 96 for all users' connections together, so
+  24 always stay for connections of every user (root, administrators): 6 users can fill their
+  quotas. At most 16 calls of one caller (unique bus name) wait for polkit at a time (64 in
+  all); more are refused at once ("Too many requests ... wait for polkit"); `GetPermissions`
+  counts as one.
+- **Tests**: `security.sh` 125 checks (+11): forged `NameOwnerChanged` from daemon, nobody and
+  root (the agent stays and is asked), the uuid answers, 20 calls of one sender (16 wait, 4
+  refused, then taken again); the wired test checks the generated uuid and refuses it in
+  `AddConnection` (10 checks); `tests/host-w23-n` 14 tests (first read confirmed, `connect`
+  clears a pending text). Against the round-1 build the new checks fail (7 in security.sh, 1
+  wired).

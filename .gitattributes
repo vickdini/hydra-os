@@ -18,3 +18,6 @@ userland/hydra-logind/*.service text eol=lf
 tools/automount/** text eol=lf
 userland/hydra-logind/hydra-journalctl text eol=lf
 tests/hydra-systemd-user/** text eol=lf
+userland/hydra-nm/** text eol=lf
+tests/hydra-nm/** text eol=lf
+tools/network-applet/** text eol=lf

@@ -613,3 +613,56 @@ marked `wave23 23-D` / `w23-d`):
 - L3 `src/lx/pcache.rs`: the mount generation is read again after the FUSE mount-point
   snapshot; moved -> listing refused.
 - L5 `src/fs/zfs/mod.rs`: the entry count is capped by the reply length.
+
+## w23-n (23-N, Wi-Fi step W5: the network applet; docs/wifi-plan.md 13)
+
+Own area: `userland/hydra-nm/` (the NetworkManager stand-in), `userland/drivers/wifi-rtw88`,
+`src/compat/linux/wifictl.rs` (new), `tests/hydra-nm/`, `tests/host-w23-n/`,
+`tools/network-applet/`, `docs/wifi-plan.md`. Shared files changed (marked `w23-n`):
+
+- `src/ipc/protocol.rs`: `MSG_WIFI_INFO` (0xB206) and `MSG_WIFI_LIST` (0xB207) after the w21-w block.
+- `src/compat/linux/mod.rs`: `pub mod wifictl;` (uefi only); `chardev.rs`: minor 251 of major 1
+  opens `wifictl` (`/dev/hydra-wifi`, root with CAP_NET_ADMIN).
+- `src/compat/linux/devices.rs`: installs `/usr/libexec/hydra-nm` (from `/bin/hydra-nm.elf`),
+  `/usr/share/dbus-1/system.d/hydra-nm.conf`, `/etc/polkit-1/rules.d/60-hydra-nm.rules`, and
+  `/usr/share/polkit-1/actions/org.freedesktop.NetworkManager.policy` only when
+  `/usr/sbin/NetworkManager` is absent.
+- `userland/hydra-logind/hydra-session`: starts hydra-nm (nice, background, log
+  `/run/hydra-nm/log`) only when `/usr/lib/x86_64-linux-gnu/libnm.so.0` exists, i.e. after
+  `tools/network-applet/install-plasma-nm.sh`; nothing changes on an image without it.
+- `Makefile`: `NMSTANDIN := esp/bin/hydra-nm.elf` in `userland` and `build`.
+- `.gitattributes`: LF for `userland/hydra-nm/**`, `tests/hydra-nm/**`, `tools/network-applet/**`.
+- `tests/host-t28/src/lib.rs`: a `wifictl` stub; `tests/host-w22-f/src/tests.rs`: the
+  "followed: not read again" assertion now expects the w23-n rule (a conf-sourced target's
+  file is read again every `CONF_TICKS`).
+
+### w23-n Review 1
+
+Round-1 review (3 high, 6 medium, 7 low), all fixed; docs/wifi-plan.md 13.9. Shared files
+changed in this round:
+
+- `userland/hydra-logind/hydra-session`: hydra-nm now runs under a small restart loop (1 s
+  doubling to 60 s, reset after 5 minutes of running); exit 0 (stopped) or 3 (the bus name is
+  taken: another hydra-nm) end the loop. Restarts are noted in `/run/hydra-nm/log`.
+- Own files only otherwise: `userland/hydra-nm/{hydra-nm.c,nmcore.h}` (signature checks,
+  canonical uuids, safe keyfile words, polkit for ClearSecrets/Save/RequestScan/RefreshRateMs,
+  owners and visibility, quota, agent rules, pending ops by id, uid cache, log 0600 + cap,
+  `--test-polkit` for tests on a private bus only), `userland/drivers/wifi-rtw88/src/{plan.rs,
+  main.rs}` (a changed wifi.conf counts after two equal reads; PMK cleared when the file's key
+  goes; a bad `psk=` reported once per text), `tools/network-applet/install-plasma-nm.sh`,
+  `tests/hydra-nm/{security.sh,agent.c,nmcore_test.c,integration.sh}`, `tests/host-w23-n`.
+
+### w23-n Review 2
+
+Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared files changed:
+
+- `userland/hydra-logind/hydra-session`: the hydra-nm supervisor is now the function
+  `start_hydra_nm` (top of the file), also run alone as `hydra-session --start-hydra-nm` (the
+  install script uses it); exit 3 (name taken) is retried 5 times before the loop gives up;
+  hydra-nm now exits 4 when the bus goes, so it is restarted (exit 0 = SIGTERM only).
+- Own files otherwise: `userland/hydra-nm/hydra-nm.c` (NameOwnerChanged only from the bus;
+  test switches only with `-DHYDRA_NM_TEST`; reserved/in-use uuids one answer; MAX_CONN 128,
+  users' total 96; at most 16 polkit waits per sender), `userland/drivers/wifi-rtw88/src/
+  plan.rs` (first wifi.conf read confirmed; `connect` clears a pending text),
+  `tools/network-applet/install-plasma-nm.sh`, `tests/hydra-nm/{run.sh,integration.sh,
+  security.sh,agent.c,flood.c}`, `tests/host-w23-n`.

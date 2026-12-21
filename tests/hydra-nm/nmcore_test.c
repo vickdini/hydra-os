@@ -1,0 +1,392 @@
+/* Unit tests of userland/hydra-nm/nmcore.h (wave 23, 23-N): the driver's texts, keyfiles,
+ * the activation state machine (scan -> AP list, connect -> states, wrong password ->
+ * NEED_AUTH, unplug -> removed) on the fake driver. Run by tests/hydra-nm/run.sh. */
+#include "../../userland/hydra-nm/nmcore.h"
+#include <stdio.h>
+
+static int fails, checks;
+#define CHECK(c)                                                                                   \
+    do {                                                                                           \
+        checks++;                                                                                  \
+        if (!(c)) {                                                                                \
+            fails++;                                                                               \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);                           \
+        }                                                                                          \
+    } while (0)
+
+static void t_basics(void) {
+    CHECK(nm_strength(-50) == 100);
+    CHECK(nm_strength(-70) == 60);
+    CHECK(nm_strength(-100) == 0);
+    CHECK(nm_strength(-120) == 0);
+    CHECK(nm_freq(1) == 2412 && nm_freq(6) == 2437 && nm_freq(13) == 2472 && nm_freq(14) == 2484);
+    CHECK(nm_freq(36) == 5180 && nm_freq(149) == 5745 && nm_freq(0) == 0);
+    CHECK(nm_psk_ok("12345678") && !nm_psk_ok("1234567") && !nm_psk_ok(""));
+    char h64[65];
+    memset(h64, 'a', 64);
+    h64[64] = 0;
+    CHECK(nm_psk_ok(h64));
+    h64[3] = 'g';
+    CHECK(!nm_psk_ok(h64));
+    uint8_t b[32];
+    CHECK(nm_unhex("48690a", b, 32) == 3 && b[0] == 'H' && b[2] == '\n');
+    CHECK(nm_unhex("486", b, 32) < 0);
+    char n[160];
+    nm_ssid_name((const uint8_t *)"Caf\xc3\xa9", 5, n, sizeof n);
+    CHECK(!strcmp(n, "Caf\xc3\xa9"));
+    nm_ssid_name((const uint8_t *)"a\x01\xff", 3, n, sizeof n);
+    CHECK(!strcmp(n, "a\\x01\\xff"));
+    CHECK(nm_utf8_ok((const uint8_t *)"ok", 2) && !nm_utf8_ok((const uint8_t *)"\xc3", 1));
+}
+
+/* The text the driver's ctl.rs writes (tests/host-w23-n checks the Rust side). */
+static void t_driver_text(void) {
+    const char *info = "v=1\nstate=5\nadapter=1\nmac=00:e0:4c:00:00:01\nscanning=0\nlast_scan=12\nlink=authorized\n"
+                       "ssid=486f6d65\nbssid=aa:bb:cc:dd:ee:ff\nchannel=6\nsignal=-48\nsecurity=wpa2-psk\nflags=1 0 188\n"
+                       "connected_s=30\ngen=3\ntarget=486f6d65\nfrom_conf=1\nneed_key=0\npsk_for=486f6d65\ntx_kbps=72200\n";
+    struct winfo w;
+    CHECK(winfo_parse(info, &w) == 0);
+    CHECK(w.valid && w.state == WS_CONNECTED && w.adapter == 1 && !strcmp(w.mac, "00:e0:4c:00:00:01"));
+    CHECK(w.ssid_len == 4 && !memcmp(w.ssid, "Home", 4) && w.channel == 6 && w.has_signal && w.signal == -48);
+    CHECK(w.flags == 1 && w.wpa == 0 && w.rsn == 0x188 && w.from_conf == 1 && w.tx_kbps == 72200 && w.gen == 3);
+    CHECK(w.target_len == 4 && w.psk_for_len == 4 && !strcmp(w.link, "authorized") && w.last_scan == 12);
+    CHECK(winfo_parse("garbage", &w) < 0 && !w.valid);
+    CHECK(winfo_parse("v=1\nstate=0\nadapter=0\n", &w) == 0 && w.target_len == -1 && !w.adapter);
+
+    const char *list = "v=1\nbss aa:bb:cc:dd:ee:01 6 -48 1 0 188 1 2 486f6d65\n"
+                       "bss aa:bb:cc:dd:ee:02 36 -70 0 0 0 1 5 4f70656e\n"
+                       "bss aa:bb:cc:dd:ee:03 11 -80 1 0 488 0 9 -\n"
+                       "bss bad line\n"
+                       "end 3\n";
+    struct wbss l[8];
+    int k = wlist_parse(list, l, 8);
+    CHECK(k == 3);
+    CHECK(l[0].channel == 6 && l[0].signal == -48 && l[0].rsn == 0x188 && l[0].joinable && l[0].ssid_len == 4);
+    CHECK(l[1].flags == 0 && l[1].channel == 36 && !memcmp(l[1].ssid, "Open", 4));
+    CHECK(l[2].hidden && l[2].ssid_len == 0 && !l[2].joinable && l[2].rsn == 0x488);
+    CHECK(wlist_parse("x", l, 8) < 0);
+}
+
+static void t_key_mgmt(void) {
+    const char *why = NULL;
+    const char *k = nm_key_mgmt_for(0, 0, 0, &why);
+    CHECK(k && !strcmp(k, ""));
+    k = nm_key_mgmt_for(1, 0, 0x188, &why);
+    CHECK(k && !strcmp(k, "wpa-psk"));
+    k = nm_key_mgmt_for(1, 0, 0x588, &why); /* WPA2/WPA3 transition: PSK works */
+    CHECK(k && !strcmp(k, "wpa-psk"));
+    k = nm_key_mgmt_for(1, 0, 0x488, &why); /* WPA3 only */
+    CHECK(!k && why && strstr(why, "WPA3"));
+    k = nm_key_mgmt_for(1, 0, 0x288, &why);
+    CHECK(!k && why);
+    k = nm_key_mgmt_for(1, 0, 0, &why);
+    CHECK(!k && why && strstr(why, "WEP"));
+}
+
+static void t_keyfile(void) {
+    struct nmconn c, d;
+    char why[128] = "";
+    nmc_init(&c);
+    snprintf(c.id, sizeof c.id, "Home net");
+    snprintf(c.uuid, sizeof c.uuid, "0b6f1c2e-6a59-4b3c-9d0e-123456789abc");
+    c.type = NMC_WIFI;
+    memcpy(c.ssid, "Home", 4);
+    c.ssid_len = 4;
+    strcpy(c.key_mgmt, "wpa-psk");
+    strcpy(c.psk, "correct horse");
+    c.prio = 5;
+    c.timestamp = 1766300000;
+    char *t = keyfile_write(&c);
+    CHECK(t && strstr(t, "[wifi-security]") && strstr(t, "psk=correct horse"));
+    CHECK(keyfile_parse(t, &d, why, sizeof why) == 0);
+    CHECK(!strcmp(d.id, "Home net") && !strcmp(d.uuid, c.uuid) && d.type == NMC_WIFI && d.ssid_len == 4);
+    CHECK(!strcmp(d.key_mgmt, "wpa-psk") && !strcmp(d.psk, "correct horse") && d.prio == 5 && d.timestamp == 1766300000);
+    CHECK(d.autoconnect && !strcmp(d.ipv4_method, "auto"));
+    free(t);
+
+    /* agent-owned: the psk never reaches the file */
+    c.psk_flags = NM_SECRET_AGENT_OWNED;
+    t = keyfile_write(&c);
+    CHECK(t && !strstr(t, "correct horse") && strstr(t, "psk-flags=1"));
+    CHECK(keyfile_parse(t, &d, why, sizeof why) == 0 && d.psk[0] == 0 && d.psk_flags == 1);
+    free(t);
+
+    /* a binary SSID round trip (byte list) */
+    nmc_init(&c);
+    strcpy(c.uuid, "11111111-2222-3333-4444-555555555555");
+    c.type = NMC_WIFI;
+    const uint8_t bin[] = {0x41, 0x00, 0xff, ';'};
+    memcpy(c.ssid, bin, 4);
+    c.ssid_len = 4;
+    t = keyfile_write(&c);
+    CHECK(t && strstr(t, "ssid=65;0;255;59;"));
+    CHECK(keyfile_parse(t, &d, why, sizeof why) == 0 && d.ssid_len == 4 && !memcmp(d.ssid, bin, 4));
+    CHECK(strlen(d.id) > 0); /* named from the ssid */
+    free(t);
+
+    /* NetworkManager's own file (old section names, plain ssid, permissions) */
+    const char *nm = "[connection]\nid=Cafe\nuuid=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\ntype=802-11-wireless\n"
+                     "permissions=user:alice;\nautoconnect=false\n\n[802-11-wireless]\nmode=infrastructure\nssid=Caf\xc3\xa9\n\n"
+                     "[802-11-wireless-security]\nkey-mgmt=wpa-psk\npsk=short\n\n[ipv4]\nmethod=auto\n";
+    CHECK(keyfile_parse(nm, &d, why, sizeof why) == 0);
+    CHECK(d.ssid_len == 5 && !strcmp(d.perm_user, "alice") && !d.autoconnect);
+    CHECK(d.psk[0] == 0); /* "short" is no WPA passphrase: dropped */
+    CHECK(keyfile_parse("[connection]\nid=x\nuuid=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\ntype=vpn\n", &d, why, sizeof why) < 0);
+    CHECK(keyfile_parse("[connection]\nid=x\nuuid=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\ntype=wifi\n[wifi]\nmode=ap\nssid=x\n", &d, why, sizeof why) < 0);
+    CHECK(keyfile_parse("[connection]\nid=x\ntype=wifi\n[wifi]\nssid=x\n", &d, why, sizeof why) < 0); /* no uuid */
+
+    /* file names */
+    nmc_init(&c);
+    strcpy(c.id, "../etc/passwd");
+    strcpy(c.uuid, "11111111-2222-3333-4444-555555555555");
+    char fn[200];
+    keyfile_name(&c, fn, sizeof fn);
+    CHECK(!strchr(fn, '/') && fn[0] != '.' && strstr(fn, ".nmconnection"));
+    c.id[0] = 0;
+    keyfile_name(&c, fn, sizeof fn);
+    CHECK(!strcmp(fn, "11111111-2222-3333-4444-555555555555.nmconnection"));
+}
+
+static const char NETS[] = "# test networks\nHome|correct horse|-48|6\nOpen|-|-70|36\nNew3|*|-60|1\n";
+
+static void step(struct fake_wifi *f, struct winfo *w, long long now) {
+    char buf[2048];
+    fake_tick(f, now);
+    fake_info(f, now, buf, sizeof buf);
+    CHECK(winfo_parse(buf, w) == 0);
+}
+
+/* scan -> the list */
+static void t_scan(void) {
+    struct fake_wifi f;
+    struct winfo w;
+    struct wbss l[16];
+    char buf[2048];
+    fake_load(&f, NETS);
+    CHECK(f.n == 3);
+    fake_list(&f, buf, sizeof buf);
+    CHECK(wlist_parse(buf, l, 16) == 0); /* nothing heard before a scan */
+    f.scan_until = 400;                    /* (what RequestScan sends: MSG_WIFI_SCAN) */
+    step(&f, &w, 100);
+    CHECK(w.scanning == 1);
+    step(&f, &w, 500);
+    CHECK(w.scanning == 0 && w.last_scan == 0);
+    fake_list(&f, buf, sizeof buf);
+    CHECK(wlist_parse(buf, l, 16) == 3);
+    CHECK(l[0].rsn == 0x188 && l[0].flags == 1 && l[1].flags == 0 && l[2].rsn == 0x488 && !l[2].joinable);
+    CHECK(nm_strength(l[0].signal) == 100 && nm_strength(l[1].signal) == 60);
+}
+
+/* connect -> CONFIG -> IP_CONFIG -> ACTIVATED */
+static void t_connect(void) {
+    struct fake_wifi f;
+    struct winfo w;
+    struct act_view v;
+    fake_load(&f, NETS);
+    const uint8_t *s = (const uint8_t *)"Home";
+    CHECK(fake_connect(&f, s, 4, "correct horse", 0) == 0);
+    step(&f, &w, 10);
+    act_eval(&w, s, 4, 0, 10, &v);
+    CHECK(!v.failed && !v.done && w.state == WS_CONNECTING);
+    int saw_config = 0, saw_ip = 0, done = 0;
+    for (long long t = 100; t < 5000 && !done; t += 100) {
+        step(&f, &w, t);
+        act_eval(&w, s, 4, 0, (long)t, &v);
+        CHECK(!v.failed);
+        saw_config |= v.dev_state == NM_DEVICE_STATE_CONFIG;
+        if (v.dev_state == NM_DEVICE_STATE_IP_CONFIG) {
+            saw_ip = 1;
+            act_eval(&w, s, 4, 1, (long)t, &v); /* DHCP done */
+            done = v.done;
+        }
+    }
+    CHECK(saw_config && saw_ip && done && v.dev_state == NM_DEVICE_STATE_ACTIVATED);
+    CHECK(wifi_idle_state(&w, 1) == NM_DEVICE_STATE_ACTIVATED);
+    CHECK(w.tx_kbps == 65000 && w.psk_for_len == 4);
+    /* no address for a minute: IP_CONFIG_UNAVAILABLE */
+    act_eval(&w, s, 4, 0, NM_ACT_TIMEOUT_MS + 1, &v);
+    CHECK(v.failed && v.reason == NM_REASON_IP_CONFIG_UNAVAILABLE);
+    /* the console connects elsewhere: this activation is over */
+    CHECK(fake_connect(&f, (const uint8_t *)"Open", 4, NULL, 6000) == 0);
+    step(&f, &w, 6100);
+    act_eval(&w, s, 4, 1, 7000, &v);
+    CHECK(v.failed && v.reason == NM_REASON_NEW_ACTIVATION);
+    fake_disconnect(&f);
+    step(&f, &w, 6200);
+    act_eval(&w, s, 4, 1, 7000, &v);
+    CHECK(v.failed && v.reason == NM_REASON_USER_REQUESTED);
+    CHECK(wifi_idle_state(&w, 0) == NM_DEVICE_STATE_DISCONNECTED);
+}
+
+/* no passphrase / a wrong one -> NEED_AUTH (the agent is asked), then the right one works */
+static void t_secrets(void) {
+    struct fake_wifi f;
+    struct winfo w;
+    struct act_view v;
+    fake_load(&f, NETS);
+    const uint8_t *s = (const uint8_t *)"Home";
+    CHECK(fake_connect(&f, s, 4, NULL, 0) == 0);
+    int need = 0;
+    for (long long t = 100; t < 3000 && !need; t += 100) {
+        step(&f, &w, t);
+        act_eval(&w, s, 4, 0, (long)t, &v);
+        CHECK(!v.failed);
+        need = v.need_secrets;
+    }
+    CHECK(need && v.dev_state == NM_DEVICE_STATE_NEED_AUTH);
+
+    /* a wrong passphrase: the driver tries once more, then needs a key again */
+    CHECK(fake_connect(&f, s, 4, "wrong passphrase", 3000) == 0);
+    need = 0;
+    int t0 = 3000;
+    for (long long t = 3100; t < 8000 && !need; t += 100) {
+        step(&f, &w, t);
+        act_eval(&w, s, 4, 0, (long)(t - t0), &v);
+        CHECK(!v.failed);
+        need = v.need_secrets;
+    }
+    CHECK(need && w.need_key && strstr(w.error, "wrong passphrase") && w.psk_for_len == -1);
+    /* (the passphrase is never in the driver's answers) */
+    char buf[2048];
+    fake_info(&f, 8000, buf, sizeof buf);
+    CHECK(!strstr(buf, "wrong passphrase\n") && !strstr(buf, "correct horse"));
+
+    /* the agent's answer */
+    CHECK(fake_connect(&f, s, 4, "correct horse", 9000) == 0);
+    int done = 0;
+    for (long long t = 9100; t < 12000 && !done; t += 100) {
+        step(&f, &w, t);
+        act_eval(&w, s, 4, 1, (long)(t - 9000), &v);
+        done = v.done;
+    }
+    CHECK(done);
+    /* a bad passphrase never reaches the driver */
+    CHECK(fake_connect(&f, s, 4, "short", 12000) == -129);
+}
+
+/* a network that is not there / WPA3 only -> failed with a reason */
+static void t_failures(void) {
+    struct fake_wifi f;
+    struct winfo w;
+    struct act_view v;
+    fake_load(&f, NETS);
+    const uint8_t *s = (const uint8_t *)"Nowhere";
+    CHECK(fake_connect(&f, s, 7, NULL, 0) == 0);
+    int failed = 0;
+    for (long long t = 100; t < 5000 && !failed; t += 100) {
+        step(&f, &w, t);
+        act_eval(&w, s, 7, 0, (long)t, &v);
+        failed = v.failed;
+    }
+    CHECK(failed && v.reason == NM_REASON_SSID_NOT_FOUND);
+    s = (const uint8_t *)"New3";
+    CHECK(fake_connect(&f, s, 4, "whatever123", 0) == 0);
+    failed = 0;
+    long long t;
+    for (t = 100; t < NM_ACT_TIMEOUT_MS + 2000 && !failed; t += 500) {
+        step(&f, &w, t);
+        act_eval(&w, s, 4, 0, (long)t, &v);
+        failed = v.failed;
+    }
+    CHECK(failed && (v.reason == NM_REASON_SUPPLICANT_FAILED || v.reason == NM_REASON_SUPPLICANT_TIMEOUT));
+}
+
+/* the adapter unplugged mid-activation */
+static void t_unplug(void) {
+    struct fake_wifi f;
+    struct winfo w;
+    struct act_view v;
+    fake_load(&f, NETS);
+    const uint8_t *s = (const uint8_t *)"Open";
+    CHECK(fake_connect(&f, s, 4, NULL, 0) == 0);
+    step(&f, &w, 300);
+    f.adapter = 0;
+    step(&f, &w, 400);
+    act_eval(&w, s, 4, 0, 400, &v);
+    CHECK(v.failed && v.reason == NM_REASON_REMOVED && !w.adapter);
+    CHECK(wifi_idle_state(&w, 0) == NM_DEVICE_STATE_UNAVAILABLE);
+    CHECK(fake_connect(&f, s, 4, NULL, 500) == -19);
+}
+
+static void t_manager(void) {
+    CHECK(nm_manager_state(1, 1, 0) == NM_STATE_CONNECTED_GLOBAL);
+    CHECK(nm_manager_state(1, 0, 1) == NM_STATE_CONNECTED_SITE);
+    CHECK(nm_manager_state(0, 0, 1) == NM_STATE_CONNECTING);
+    CHECK(nm_manager_state(0, 1, 0) == NM_STATE_DISCONNECTED);
+}
+
+/* review 1, H2: uuids name keyfiles, and some values go into them as they are */
+static void t_review1_words(void) {
+    char u[48];
+    strcpy(u, "0b6f1c2e-6a59-4b3c-9d0e-123456789abc");
+    CHECK(nm_uuid_ok(u));
+    strcpy(u, "0B6F1C2E-6A59-4B3C-9D0E-123456789ABC");
+    CHECK(nm_uuid_ok(u) && !strcmp(u, "0b6f1c2e-6a59-4b3c-9d0e-123456789abc")); /* lower case */
+    strcpy(u, "../../../../../../../../../../tmp/zz");
+    CHECK(strlen(u) == 36 && !nm_uuid_ok(u));
+    strcpy(u, "0b6f1c2e-6a59-4b3c-9d0e-123456789ab\n");
+    CHECK(!nm_uuid_ok(u));
+    strcpy(u, "0b6f1c2e-6a59-4b3c-9d0e-123456789ab\n");
+    u[35] = '\n';
+    u[36] = 0;
+    CHECK(strlen(u) == 36 && !nm_uuid_ok(u));
+    strcpy(u, "0b6f1c2e06a59-4b3c-9d0e-123456789abc");
+    CHECK(!nm_uuid_ok(u)); /* a dash missing */
+    strcpy(u, "0b6f1c2e-6a59-4b3c-9d0e-123456789abcd");
+    CHECK(!nm_uuid_ok(u)); /* 37 */
+    CHECK(!nm_uuid_ok(NULL));
+    CHECK(nm_word_ok("wlan0") && nm_word_ok("enp0s3.100") && nm_word_ok("alice_b-2") && nm_word_ok("link-local"));
+    CHECK(!nm_word_ok("") && !nm_word_ok("wlan0\n[x]") && !nm_word_ok("a b") && !nm_word_ok("a/b") && !nm_word_ok("a;b") &&
+          !nm_word_ok("a=b") && !nm_word_ok("caf\xc3\xa9"));
+
+    struct nmconn c, d;
+    char why[160] = "";
+    nmc_init(&c);
+    strcpy(c.id, "x");
+    strcpy(c.uuid, "11111111-2222-3333-4444-555555555555");
+    c.type = NMC_ETHERNET;
+    char *t = keyfile_write(&c);
+    CHECK(t != NULL);
+    free(t);
+    strcpy(c.ifname, "eth0\nuuid=x");
+    CHECK(keyfile_write(&c) == NULL); /* never a line of its own */
+    c.ifname[0] = 0;
+    strcpy(c.perm_user, "bob:;\n[ipv4]");
+    CHECK(keyfile_write(&c) == NULL);
+    c.perm_user[0] = 0;
+    strcpy(c.ipv4_method, "auto\nx");
+    CHECK(keyfile_write(&c) == NULL);
+    strcpy(c.ipv4_method, "auto");
+    strcpy(c.uuid, "../../etc/passwd-aaaa-bbbb-ccccccccc");
+    CHECK(keyfile_write(&c) == NULL);
+
+    /* a keyfile with such values is not used */
+    const char *head = "[connection]\nid=x\ntype=ethernet\n";
+    char buf[512];
+    snprintf(buf, sizeof buf, "%suuid=../../../../../../../../../../tmp/zz\n", head);
+    CHECK(keyfile_parse(buf, &d, why, sizeof why) < 0 && strstr(why, "UUID"));
+    snprintf(buf, sizeof buf, "%suuid=AAAAAAAA-bbbb-cccc-dddd-eeeeeeeeeeee\n", head);
+    CHECK(keyfile_parse(buf, &d, why, sizeof why) == 0 && !strcmp(d.uuid, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+    snprintf(buf, sizeof buf, "%suuid=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\ninterface-name=eth0 x\n", head);
+    CHECK(keyfile_parse(buf, &d, why, sizeof why) < 0);
+    snprintf(buf, sizeof buf, "%suuid=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\npermissions=user:a b:;\n", head);
+    CHECK(keyfile_parse(buf, &d, why, sizeof why) < 0);
+    snprintf(buf, sizeof buf, "%suuid=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n[ipv6]\nmethod=a=b\n", head);
+    CHECK(keyfile_parse(buf, &d, why, sizeof why) < 0);
+}
+
+int main(void) {
+    t_basics();
+    t_driver_text();
+    t_key_mgmt();
+    t_keyfile();
+    t_scan();
+    t_connect();
+    t_secrets();
+    t_failures();
+    t_unplug();
+    t_manager();
+    t_review1_words();
+    printf("nmcore: %d checks, %d failed\n", checks, fails);
+    return fails ? 1 : 0;
+}

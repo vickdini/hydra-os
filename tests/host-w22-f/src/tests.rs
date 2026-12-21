@@ -1569,8 +1569,9 @@ fn review1_m3_forged_frames_do_not_cost_the_pmk() {
     let mut p = plan::Plan::default();
     assert!(p.conf_due(0, true, false, false));
     p.conf_found(SSID.to_vec());
-    assert!(!p.conf_due(plan::CONF_TICKS, true, false, false), "followed: not read again");
-    assert!(p.conf_due(plan::CONF_TICKS, true, false, true), "lost its PMK: read again");
+    // (w23-n: a followed file is read every CONF_TICKS: a changed file replaces its network)
+    assert!(p.conf_due(plan::CONF_TICKS, true, false, false), "followed: read again (w23-n)");
+    assert!(p.conf_due(2 * plan::CONF_TICKS, true, false, true), "lost its PMK: read again");
     p.connect(SSID.to_vec(), true);
     assert!(!p.conf_due(10 * plan::CONF_TICKS, true, false, true), "a network from wifi connect: the shell asks");
     // a failed handshake brings the next join forward

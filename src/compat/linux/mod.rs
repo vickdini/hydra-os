@@ -137,6 +137,9 @@ pub mod ia32;
 // wave16 GR: the screen as a picture for hydra-shot (device 1:250)
 #[cfg(target_os = "uefi")]
 pub mod screen;
+// w23-n: the Wi-Fi driver for the NetworkManager stand-in (device 1:251)
+#[cfg(target_os = "uefi")]
+pub mod wifictl;
 /// wave13 G13C: udev's name encoding for the device records
 pub mod udev_names;
 // A host test build (not the UEFI target) supplies these modules itself: the real files it

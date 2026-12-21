@@ -23,7 +23,9 @@ ACCHECK := esp/bin/hydra-access-check.elf
 SYSUSER := esp/bin/hydra-systemd-user.elf
 # w19-b: udev's control socket (/run/udev/control: udevadm control, udevadm settle)
 UDEVCTL := esp/bin/hydra-udev-control.elf
-userland: $(LOGIND) $(SOCKACT) $(ACCHECK) $(SYSUSER) $(UDEVCTL)
+# w23-n: the NetworkManager stand-in (plasma-nm, nmcli; docs/wifi-plan.md 13)
+NMSTANDIN := esp/bin/hydra-nm.elf
+userland: $(LOGIND) $(SOCKACT) $(ACCHECK) $(SYSUSER) $(UDEVCTL) $(NMSTANDIN)
 
 $(LOGIND): userland/hydra-logind/hydra-logind.c
 	mkdir -p esp/bin
@@ -31,6 +33,11 @@ $(LOGIND): userland/hydra-logind/hydra-logind.c
 	strip $@
 
 $(SYSUSER): userland/hydra-logind/hydra-systemd-user.c userland/hydra-logind/sdunit.h
+	mkdir -p esp/bin
+	gcc -O2 -Wall -Wno-format-truncation -o $@ $< -I/usr/include/dbus-1.0 -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -ldbus-1
+	strip $@
+
+$(NMSTANDIN): userland/hydra-nm/hydra-nm.c userland/hydra-nm/nmcore.h
 	mkdir -p esp/bin
 	gcc -O2 -Wall -Wno-format-truncation -o $@ $< -I/usr/include/dbus-1.0 -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -ldbus-1
 	strip $@
@@ -53,7 +60,7 @@ $(UDEVCTL): userland/hydra-udev/hydra-udev-control.c
 $(EFI_BIN):
 	@echo "EFI binary must be pre-built via Windows cargo"
 
-build: $(EFI_BIN) $(LOGIND) $(SOCKACT) $(ACCHECK) $(SYSUSER) $(UDEVCTL)
+build: $(EFI_BIN) $(LOGIND) $(SOCKACT) $(ACCHECK) $(SYSUSER) $(UDEVCTL) $(NMSTANDIN)
 	mkdir -p $(DIST_DIR)
 	@if [ ! -f $(STORAGE_IMG) ]; then \
 		echo "Creating persistent 32MB ATA storage image..."; \

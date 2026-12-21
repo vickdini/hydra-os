@@ -560,6 +560,14 @@ pub mod compat {
             }
         }
 
+        /// *stub* w23-n: the Wi-Fi control device (1:251).
+        pub mod wifictl {
+            /// *stub* Recognisable errno: -1013.
+            pub fn open(_flags: u32) -> Result<alloc::sync::Arc<dyn super::chardev::CharDevice>, i64> {
+                Err(-1013)
+            }
+        }
+
         /// *stub* Netlink sockets.
         pub mod netlink {
             /// *stub* Recognisable result: 4141.
