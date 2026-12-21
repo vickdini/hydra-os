@@ -88,6 +88,20 @@ fn ip4(b: &[u8]) -> Option<[u8; 4]> {
     b.get(..4).map(|x| [x[0], x[1], x[2], x[3]])
 }
 
+/// Review 1: attribute `ty` as an address / a 32-bit word: `Ok(None)` when absent,
+/// `EINVAL` when shorter than 4 bytes (Linux's `NLA_U32` policy; before, a short one was
+/// taken as 0: a 2-byte `RTA_DST` deleted the default route).
+fn ip_attr(a: &[(u16, &[u8])], ty: u16) -> Result<Option<[u8; 4]>, i32> {
+    find(a, ty).map_or(Ok(None), |b| ip4(b).map(Some).ok_or(EINVAL))
+}
+
+fn u32_attr(a: &[(u16, &[u8])], ty: u16) -> Result<Option<u32>, i32> {
+    find(a, ty).map_or(Ok(None), |b| u32_of(b).map(Some).ok_or(EINVAL))
+}
+
+/// `RTN_MAX`.
+const RTN_MAX: u8 = 11;
+
 /// The `RTM_NEWROUTE` body of route `r` (a dump or a notice).
 pub fn route_body(r: &Rec) -> Vec<u8> {
     let table = if r.table == 0 { RT_TABLE_MAIN } else { r.table };
@@ -131,7 +145,13 @@ pub fn parse_route(body: &[u8], nlflags: u16) -> Result<Rec, i32> {
         return Err(EINVAL);
     }
     let a = attrs(&body[12..]);
-    let table = find(&a, RTA_TABLE).and_then(u32_of).unwrap_or(body[4] as u32);
+    // review 1: the types the table has (unspec: unicast); others are not supported
+    match body[7] {
+        0 | 1 | 6 | 7 | 8 => {}
+        k if k > RTN_MAX => return Err(EINVAL),
+        _ => return Err(EOPNOTSUPP),
+    }
+    let table = u32_attr(&a, RTA_TABLE)?.unwrap_or(body[4] as u32);
     if table != RT_TABLE_MAIN && table != RT_TABLE_UNSPEC {
         return Err(EOPNOTSUPP);
     }
@@ -140,11 +160,11 @@ pub fn parse_route(body: &[u8], nlflags: u16) -> Result<Rec, i32> {
     }
     let rtm_flags = u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
     Ok(Rec {
-        dst: find(&a, RTA_DST).and_then(ip4).unwrap_or([0; 4]),
-        gw: find(&a, RTA_GATEWAY).and_then(ip4).unwrap_or([0; 4]),
-        src: find(&a, RTA_PREFSRC).and_then(ip4).unwrap_or([0; 4]),
-        oif: find(&a, RTA_OIF).and_then(u32_of).unwrap_or(0),
-        metric: find(&a, RTA_PRIORITY).and_then(u32_of).unwrap_or(0),
+        dst: ip_attr(&a, RTA_DST)?.unwrap_or([0; 4]),
+        gw: ip_attr(&a, RTA_GATEWAY)?.unwrap_or([0; 4]),
+        src: ip_attr(&a, RTA_PREFSRC)?.unwrap_or([0; 4]),
+        oif: u32_attr(&a, RTA_OIF)?.unwrap_or(0),
+        metric: u32_attr(&a, RTA_PRIORITY)?.unwrap_or(0),
         prefix: body[1],
         proto: body[5],
         scope: body[6],
@@ -179,9 +199,9 @@ pub fn parse_get(body: &[u8]) -> Result<Get, i32> {
     let a = attrs(&body[12..]);
     let rtm_flags = u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
     Ok(Get {
-        dst: find(&a, RTA_DST).and_then(ip4).unwrap_or([0; 4]),
-        src: find(&a, RTA_SRC).and_then(ip4).unwrap_or([0; 4]),
-        oif: find(&a, RTA_OIF).and_then(u32_of).unwrap_or(0),
+        dst: ip_attr(&a, RTA_DST)?.unwrap_or([0; 4]),
+        src: ip_attr(&a, RTA_SRC)?.unwrap_or([0; 4]),
+        oif: u32_attr(&a, RTA_OIF)?.unwrap_or(0),
         fib_match: rtm_flags & RTM_F_FIB_MATCH != 0,
     })
 }

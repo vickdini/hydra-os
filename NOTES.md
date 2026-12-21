@@ -514,3 +514,16 @@ kdialog and hydra-shot (all present).
   ENODEV for unknown names).
 - Tests: `tests/host-w23-r` (23), VM `tests/linux/netroute_test.c` → `esp/bin/netroute.elf`
   with `scratch/w23r_net.sh` (e1000 + usb-net on 10.0.3.0/24, QMP `set_link`).
+- Review 1 (23-R): `rtrec.rs` byte 27 bit 2 `R_RESOLVED`: net-server writes the route as
+  kept/deleted back over an extended `MSG_NETS_ROUTE` record; lx-net's journal keeps it
+  (via-only routes replay; deletes cancel the exact addition; a replace replaces the
+  earlier addition of its key). rtable: `shadow` keys (a replaced derived route stays out
+  while the replacement is there, back when it is deleted),
+  user routes first among equal keys, `pending` replayed routes of absent cards (60 s
+  grace, `card_came`/`drop_pending`), src must be the route's card's, cached sorted view,
+  `lookup_from` leaves a linkdown card. net-server: `lease_changed` only when the lease's
+  address/mask/gateway changed; `MSG_NETS_ROUTE_GET` no longer enters (creates) a
+  namespace's stack. lx-net: RTA_* shorter than 4 bytes → EINVAL, rtm_type other than
+  unspec/unicast/blackhole/unreachable/prohibit → EOPNOTSUPP (> RTN_MAX EINVAL); an
+  unresolvable SO_BINDTODEVICE name → ENODEV. VM test phases `keep`/`kept` around
+  `service restart net-server`.

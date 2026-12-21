@@ -76,6 +76,10 @@ const IDLE_TICKS: u64 = 50;
 const USB_CHECK_TICKS: u64 = 500;
 /// Ticks between DHCP attempts while the interface has no address.
 const DHCP_RETRY_TICKS: u64 = 3000;
+/// w23-r review 1: how long after the start replayed routes may wait for their card.
+const PENDING_TICKS: u64 = 6_000; // (60 s: 100 ticks a second)
+/// The tick until which they may (set at the start).
+static PENDING_UNTIL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// The DHCP client of each card (frames reach it from the stack, [`dhcp_input`]).
 static DHCP: [Mutex<DhcpClient>; CARDS] = [const { Mutex::new(DhcpClient::new()) }; CARDS];
@@ -283,13 +287,18 @@ pub fn dhcp_input(c: usize, payload: &[u8]) {
     }
     if let (false, DhcpState::Bound(lease)) = (matches!(was, DhcpState::Bound(_)), now) {
         let mut iface = iface::iface(c).lock();
+        // review 1: only a lease that changed something brings deleted DHCP routes back (a
+        // renewal of the same one does not undo `ip route del default`)
+        let changed = iface.ip() != lease.ip || iface.subnet_mask() != lease.subnet_mask || iface.gateway() != lease.router;
         iface.set_ip(lease.ip);
         iface.set_subnet_mask(lease.subnet_mask);
         iface.set_gateway(lease.router);
         iface.set_dns_server(lease.dns_server);
         drop(iface);
         *DHCP_SERVER[c].lock() = lease.server_ip;
-        iface::TABLE.lock().lease_changed(c); // w23-r: deleted DHCP routes come back
+        if changed {
+            iface::TABLE.lock().lease_changed(c); // w23-r: deleted DHCP routes come back
+        }
         iface_changed();
         if c != ETH0 {
             println!("[net-server] {}: DHCP lease", nic::NAMES[c]); // wave16 GN
@@ -772,7 +781,7 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
         MSG_NETS_ADDR => netns::NET.lock().address(ns, a[1] as u32, ip_of(a[2]), (a[2] >> 32) as u8, a[3] != 0).map_or_else(|e| e, |()| 0),
         // w23-r: an extended route (a record at a[2]) of the cards' table, or of the virtual links
         MSG_NETS_ROUTE if a[3] & 2 != 0 => match st.data(a[2], rtrec::ROUTE_RECORD as u64).and_then(|d| rtrec::Rec::parse(d)) {
-            Some(r) => card_route(ns, r, a[3] & 1 != 0),
+            Some(r) => card_route(ns, r, a[3] & 1 != 0, st.data(a[2], rtrec::ROUTE_RECORD as u64)),
             None => EINVAL,
         },
         MSG_NETS_ROUTE => netns::NET.lock().route(ns, ip_of(a[1]), (a[1] >> 32) as u8, ip_of(a[2]), (a[3] >> 32) as u32, a[3] & 1 != 0).map_or_else(|e| e, |()| 0),
@@ -819,7 +828,7 @@ fn rec_of(r: &rtable::Route, linkdown: bool, derived: bool) -> rtrec::Rec {
 /// An extended `MSG_NETS_ROUTE` (`add`) in namespace `ns`: in namespace 0 a route out of a
 /// card (or by a gateway in a card's subnet, or a non-unicast type) goes to the cards' table;
 /// one out of a virtual link (or by a gateway behind one) to VNET's.
-fn card_route(ns: u32, r: rtrec::Rec, add: bool) -> i64 {
+fn card_route(ns: u32, r: rtrec::Rec, add: bool, back: Option<&mut [u8]>) -> i64 {
     let gw = r.gw;
     let vnet = |add: bool| netns::NET.lock().route(ns, r.dst, r.prefix, gw, r.oif, add).map_or_else(|e| e, |()| 0);
     if ns != 0 {
@@ -851,7 +860,7 @@ fn card_route(ns: u32, r: rtrec::Rec, add: bool) -> i64 {
         iface::TABLE.lock().add(&v, route, r.nlflags, r.rflags & rtrec::R_REPLAY == 0)
     } else {
         let p = rtable::Pattern { dst: r.dst, prefix: r.prefix, gw, card, metric: r.metric, proto: r.proto, scope: r.scope, kind: r.kind, src: r.src };
-        let d = iface::TABLE.lock().del(&v, &p).map(|_| ());
+        let d = iface::TABLE.lock().del(&v, &p);
         match d {
             // (not the cards': maybe a virtual link's)
             Err(rtable::ESRCH) if card.is_none() => {
@@ -861,10 +870,25 @@ fn card_route(ns: u32, r: rtrec::Rec, add: bool) -> i64 {
             d => d,
         }
     };
-    if res.is_ok() {
-        iface_changed();
+    match res {
+        Ok(kept) => {
+            // review 1: the route as kept / deleted goes back for lx-net's journal
+            if let Some(b) = back {
+                let mut rec = rec_of(&kept, false, false);
+                rec.nlflags = if add { r.nlflags } else { 0 };
+                rec.rflags = (r.rflags & rtrec::R_REPLAY) | rtrec::R_RESOLVED;
+                b.copy_from_slice(&rec.bytes());
+            }
+            iface_changed();
+            0
+        }
+        Err(e) => {
+            if r.rflags & rtrec::R_REPLAY != 0 {
+                println!("[net-server] a replayed route was refused: {}", e);
+            }
+            e
+        }
     }
-    res.map_or_else(|e| e, |()| 0)
 }
 
 /// `MSG_NETS_ROUTES2`, `MSG_NETS_ROUTE_GET`.
@@ -919,11 +943,13 @@ fn route_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
                 }
             };
             // a local address: the local table's answer (`local ... dev lo`)
-            netns::enter(ns);
-            let local = stack::is_local(dst) || (ns == 0 && iface::is_card_addr(dst));
-            let vlink = netns::NET.lock().out_link(ns, dst).map(|(via, _)| via);
-            let vsrc = netns::link_source(dst);
-            netns::enter(0);
+            // (review 1: without entering the namespace, which would make a stack for one not
+            // seen yet past `netns::admit`)
+            let (local, vlink, vsrc) = {
+                let net = netns::NET.lock();
+                let local = dst[0] == 127 || net.is_addr(ns, dst) || (ns == 0 && iface::is_card_addr(dst));
+                (local, net.out_link(ns, dst).map(|(via, _)| via), net.source_for(ns, dst))
+            };
             if local {
                 out(st, Some(rtrec::Rec { dst, src: dst, oif: 1, prefix: 32, proto: rtable::RTPROT_KERNEL, scope: rtable::RT_SCOPE_HOST, kind: 2, table: 255, ..Default::default() }));
                 return reply([0, 1 | 2 << 32, addr(if src != [0; 4] { src } else { dst }), 0]);
@@ -1225,6 +1251,13 @@ fn background(st: &mut State, poll_nic: [bool; CARDS]) {
 /// and DHCP; a gone one loses its address. Then the default route's card, logged when it
 /// moved.
 fn cards_check(st: &mut State, now: u64, ask: [bool; CARDS]) {
+    // w23-r review 1: replayed routes of cards that did not come back within the grace go
+    if now >= PENDING_UNTIL.load(core::sync::atomic::Ordering::Relaxed) {
+        let mut t = iface::TABLE.lock();
+        if !t.pending.is_empty() {
+            t.drop_pending();
+        }
+    }
     for c in (ETH0 + 1)..CARDS {
         match if ask[c] { nic::refresh(c) } else { nic::Change::Nothing } {
             nic::Change::Came => {
@@ -1234,6 +1267,7 @@ fn cards_check(st: &mut State, now: u64, ask: [bool; CARDS]) {
                     "[net-server] {}: adapter up, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}; DHCP",
                     nic::NAMES[c], m[0], m[1], m[2], m[3], m[4], m[5]
                 );
+                iface::TABLE.lock().card_came(c); // w23-r review 1: replayed routes waiting for it
                 iface_changed();
                 *DHCP[c].lock() = DhcpClient::new();
                 st.next_dhcp[c] = now + DHCP_RETRY_TICKS;
@@ -1293,6 +1327,7 @@ fn wait_ticks(st: &State) -> u64 {
 /// Server entry point: brings up the card (if any), registers, then serves forever.
 fn main(args: &[&str]) {
     stack::seed_generations(sys::uptime_ticks() as u32);
+    PENDING_UNTIL.store(sys::uptime_ticks() + PENDING_TICKS, core::sync::atomic::Ordering::Relaxed);
     if args.iter().any(|a| *a == "nic=1") {
         match nic::init(ETH0) {
             Ok(()) => GLOBAL_INTERFACE.lock().set_mac(nic::mac_address(ETH0)),

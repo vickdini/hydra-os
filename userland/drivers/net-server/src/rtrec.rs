@@ -18,7 +18,7 @@
 //! | 23 | type (`RTN_*`) |
 //! | 24..26 | the request's netlink flags (`NLM_F_REPLACE`, `EXCL`, `CREATE`, `APPEND`) |
 //! | 26 | next-hop flags (`RTNH_F_ONLINK` 4, `RTNH_F_LINKDOWN` 16) |
-//! | 27 | bit 0: a replay (no checks); bit 1 (dumps): made by net-server, not the user |
+//! | 27 | bit 0: a replay (no checks); bit 1 (dumps): made by net-server, not the user; bit 2: net-server wrote back the route as kept (or as deleted) |
 //! | 28..32 | table (`RT_TABLE_MAIN` 254) |
 
 /// Bytes per record.
@@ -29,6 +29,11 @@ pub const RTNH_F_LINKDOWN: u8 = 16;
 /// Byte 27's bits.
 pub const R_REPLAY: u8 = 1;
 pub const R_DERIVED: u8 = 2;
+/// Review 1: an extended `MSG_NETS_ROUTE` that net-server took has the route as it was
+/// kept (its card resolved) or deleted written back over the request's record, with this
+/// bit: lx-net's journal keeps that one (a replay then needs no lease, and a deletion
+/// cancels exactly the route the server deleted).
+pub const R_RESOLVED: u8 = 4;
 /// `RT_TABLE_MAIN`.
 pub const RT_TABLE_MAIN: u32 = 254;
 

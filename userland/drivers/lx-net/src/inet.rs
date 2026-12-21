@@ -125,35 +125,39 @@ fn dev_index(ns: u32, name: &[u8]) -> u32 {
 }
 
 /// w23-r: the device the socket's packets must leave by: `SO_BINDTODEVICE`'s, else
-/// `IP_UNICAST_IF`'s (network byte order) or `IPV6_UNICAST_IF`'s; 0: none.
-fn out_dev(s: &mut Sock) -> u32 {
+/// `IP_UNICAST_IF`'s (network byte order) or `IPV6_UNICAST_IF`'s; 0: none. Review 1: a
+/// device name that names no device (any more: a restored socket, a card gone) is
+/// `ENODEV`, as Linux's sends answer, not "no device" (the default route).
+fn out_dev(s: &mut Sock) -> Result<u32, i64> {
     let name: Vec<u8> = s.opts.value(1, 25).map(|v| v.to_vec()).unwrap_or_default();
+    let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
     if !name.is_empty() {
         if s.route.dev == 0 {
-            s.route.dev = dev_index(s.ns, &name);
+            s.route.dev = dev_index(s.ns, name);
         }
-        return s.route.dev;
+        return if s.route.dev == 0 { Err(-19) } else { Ok(s.route.dev) };
     }
     let word = |v: &[u8]| v.get(..4).map(|b| [b[0], b[1], b[2], b[3]]);
     if let Some(b) = s.opts.value(0, 50).and_then(word) {
-        return u32::from_be_bytes(b);
+        return Ok(u32::from_be_bytes(b));
     }
     if s.v6 {
         if let Some(b) = s.opts.value(41, 76).and_then(word) {
-            return u32::from_le_bytes(b);
+            return Ok(u32::from_le_bytes(b));
         }
     }
-    0
+    Ok(0)
 }
 
 /// w23-r: tells net-server the routing hint of UDP or ICMP handle `h` (bound address,
 /// device) when it changed since the last time.
-fn sync_hint(s: &mut Sock, h: u32) {
+fn sync_hint(s: &mut Sock, h: u32) -> Result<(), i64> {
     let src = if s.bound_ip != [0; 4] && !stack::is_v6(s.bound_ip) { s.bound_ip } else { [0; 4] };
-    let want = (src, out_dev(s));
+    let want = (src, out_dev(s)?);
     if want != s.route.sent.unwrap_or(([0; 4], 0)) && stack::sock_route(h, want.0, want.1).is_ok() {
         s.route.sent = Some(want);
     }
+    Ok(())
 }
 
 /// The fields of a socket that its kept record holds, cheap to compare (the options by
@@ -954,7 +958,10 @@ fn connect(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, addr: u64, len: u64, pro
             s.route.conn_src = [0; 4];
             if let Some((ip, _)) = dest {
                 if s.bound_ip == [0; 4] && !stack::is_v6(ip) {
-                    let dev = out_dev(&mut s);
+                    let dev = match out_dev(&mut s) {
+                        Ok(d) => d,
+                        Err(e) => return Out::Done(e),
+                    };
                     match stack::route_get(s.ns, ip, dev, [0; 4]) {
                         Ok(r) => s.route.conn_src = r.src,
                         Err(e) if e != stack::ENETDOWN => return Out::Done(e),
@@ -1001,7 +1008,10 @@ fn connect(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, addr: u64, len: u64, pro
             // (w23-r: from the bound address and device)
             let (bound, ns, bip, dev) = {
                 let mut s = sock.lock();
-                let dev = out_dev(&mut s);
+                let dev = match out_dev(&mut s) {
+                    Ok(d) => d,
+                    Err(e) => return Out::Done(e),
+                };
                 (s.bound_port, s.ns, s.bound_ip, dev)
             };
             match stack::tcp_connect_from(ns, ip, port, if bound != 0 { Some(bound) } else { None }, bip, dev) {
@@ -1251,7 +1261,9 @@ fn send(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, segs: &[(u64, u64)], flags:
         let mut s = sock.lock();
         let r = s.icmp.map(|id| (id, dest.or(s.peer), s.dead()));
         if let Some((id, _, false)) = r {
-            sync_hint(&mut s, id); // w23-r
+            if let Err(e) = sync_hint(&mut s, id) {
+                return Out::Done(e); // w23-r
+            }
         }
         r
     };
@@ -1340,7 +1352,9 @@ fn send(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, segs: &[(u64, u64)], flags:
         s.udp_used = true;
         match s.udp_id(slot) {
             Ok(id) => {
-                sync_hint(&mut s, id); // w23-r
+                if let Err(e) = sync_hint(&mut s, id) {
+                    return Out::Done(e); // w23-r
+                }
                 id
             }
             Err(e) => return Out::Done(e),

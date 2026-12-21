@@ -181,12 +181,13 @@ fn replace_and_append() {
     t.add(&c, user([10, 0, 0, 0], 8, [192, 168, 1, 1], ETH0), NLM_F_CREATE | NLM_F_APPEND, true).unwrap();
     assert_eq!(t.user.len(), 3);
     assert_eq!(t.lookup(&c, [10, 0, 0, 1], None).unwrap().card, WLAN0);
-    // replace of the DHCP default route: it is hidden, the user's takes its place
+    // replace of the DHCP default route: shadowed, the user's takes its place
     let mut d = user([0; 4], 0, [172, 20, 10, 1], WLAN0);
     d.metric = 100;
     t.add(&c, d, NLM_F_CREATE | NLM_F_REPLACE, true).unwrap();
     assert_eq!(t.lookup(&c, [8, 8, 8, 8], None).unwrap().card, WLAN0);
-    assert_eq!(t.hidden.len(), 1);
+    assert!(t.shadow.contains(&([0; 4], 0, 100)));
+    assert!(!t.routes(&c).iter().any(|(r, _)| r.prefix == 0 && r.card == ETH0));
 }
 
 #[test]
@@ -494,4 +495,143 @@ fn journal_compacts_extended_routes() {
     let old = Entry { label: MSG_NETS_ROUTE, args: [0, ext(true, added).args[1], 0, 0], data: None };
     assert!(j.push(old));
     assert_eq!(j.entries.len(), 3);
+}
+
+// ---------------------------------------------------------------- review 1
+
+#[test]
+fn review1_a_via_only_route_replays_and_waits_for_its_card() {
+    // M1: journaled before the card was known: the gateway places it on replay
+    let c = nuc(true, true);
+    let mut t = Table::new();
+    let kept = t.add(&c, user([1, 0, 0, 1], 32, [172, 20, 10, 1], NO_CARD), CREATE_EXCL, false).unwrap();
+    assert_eq!(kept.card, WLAN0);
+    assert_eq!(t.lookup(&c, [1, 0, 0, 1], None).unwrap().card, WLAN0);
+    // the record a check'd add keeps names its card too
+    let mut t = Table::new();
+    assert_eq!(t.add(&c, user([1, 0, 0, 2], 32, [172, 20, 10, 1], NO_CARD), CREATE_EXCL, true).unwrap().card, WLAN0);
+    // L7: a replayed route of a card that is not there waits for it, unseen
+    let mut away = nuc(true, true);
+    away[WLAN0] = CardView::default();
+    let mut t = Table::new();
+    t.add(&away, user([1, 0, 0, 1], 32, [172, 20, 10, 1], WLAN0), CREATE_EXCL, false).unwrap();
+    assert!(t.user.is_empty());
+    assert_eq!(t.pending.len(), 1);
+    assert!(!t.routes(&away).iter().any(|(r, _)| r.dst == [1, 0, 0, 1]));
+    t.card_came(WLAN0);
+    assert_eq!(t.lookup(&c, [1, 0, 0, 1], None).unwrap().card, WLAN0);
+    // ... and goes when the card does not come back in time, or goes
+    let mut t = Table::new();
+    t.add(&away, user([1, 0, 0, 1], 32, [172, 20, 10, 1], WLAN0), CREATE_EXCL, false).unwrap();
+    t.drop_pending();
+    t.card_came(WLAN0);
+    assert!(t.user.is_empty());
+    t.add(&away, user([1, 0, 0, 1], 32, [172, 20, 10, 1], WLAN0), CREATE_EXCL, false).unwrap();
+    t.card_gone(WLAN0);
+    assert!(t.pending.is_empty());
+}
+
+#[test]
+fn review1_a_replaced_dhcp_route_stays_replaced() {
+    // M2: `ip route replace default via 172.20.10.1 dev wlan0 metric 100`
+    let c = nuc(true, true);
+    let mut t = Table::new();
+    let mut d = user([0; 4], 0, [172, 20, 10, 1], WLAN0);
+    d.metric = 100;
+    t.add(&c, d, NLM_F_CREATE | NLM_F_REPLACE, true).unwrap();
+    let defaults = |t: &Table, c: &[CardView]| t.routes(c).iter().filter(|(r, _)| r.prefix == 0 && r.metric == 100).map(|(r, _)| r.card).collect::<Vec<_>>();
+    assert_eq!(defaults(&t, &c), vec![WLAN0]);
+    // a new lease brings the hidden DHCP route back: the user's still wins, shown alone
+    t.lease_changed(ETH0);
+    assert_eq!(defaults(&t, &c), vec![WLAN0]);
+    assert_eq!(t.lookup(&c, [8, 8, 8, 8], None).unwrap().card, WLAN0);
+    // the user's deleted: the DHCP one is back at once (no lease needed)
+    let mut t2 = Table::new();
+    t2.add(&c, d, NLM_F_CREATE | NLM_F_REPLACE, true).unwrap();
+    t2.del(&c, &Pattern { metric: 100, card: Some(WLAN0), scope: RT_SCOPE_NOWHERE, ..Pattern::default() }).unwrap();
+    assert_eq!(defaults(&t2, &c), vec![ETH0]);
+    assert!(t2.shadow.is_empty());
+    // after a restart: the replace replayed before DHCP answered
+    let none = [CardView { present: true, ..CardView::default() }, CardView::default(), CardView { present: true, ..CardView::default() }];
+    let mut t = Table::new();
+    t.add(&none, d, NLM_F_CREATE | NLM_F_REPLACE, false).unwrap();
+    assert_eq!(defaults(&t, &c), vec![WLAN0]);
+    assert_eq!(t.lookup(&c, [8, 8, 8, 8], None).unwrap().card, WLAN0);
+    // the user's route deleted: the DHCP one is back
+    let p = Pattern { metric: 100, card: Some(WLAN0), scope: RT_SCOPE_NOWHERE, ..Pattern::default() };
+    t.del(&c, &p).unwrap();
+    assert_eq!(defaults(&t, &c), vec![ETH0]);
+    // a prepended route of a derived key goes first among equals
+    let mut t = Table::new();
+    t.add(&c, d, NLM_F_CREATE, true).unwrap();
+    assert_eq!(defaults(&t, &c), vec![WLAN0, ETH0]);
+    assert_eq!(t.lookup(&c, [8, 8, 8, 8], None).unwrap().card, WLAN0);
+}
+
+#[test]
+fn review1_bound_source_leaves_a_dead_card() {
+    // L8: bound to eth0's address, eth0's cable out: wlan0 with eth0's source
+    let t = Table::new();
+    let h = t.lookup_from(&nuc(false, true), [192, 168, 1, 50], [8, 8, 8, 8]).unwrap();
+    assert_eq!((h.card, h.src, h.linkdown), (WLAN0, [192, 168, 1, 50], false));
+    // with the cable in, its own card
+    assert_eq!(t.lookup_from(&nuc(true, true), [192, 168, 1, 50], [8, 8, 8, 8]).unwrap().card, ETH0);
+}
+
+#[test]
+fn review1_source_must_be_the_cards() {
+    // L9: wlan0's route with eth0's address as source
+    let c = nuc(true, true);
+    let mut t = Table::new();
+    let mut r = user([1, 0, 0, 1], 32, [172, 20, 10, 1], WLAN0);
+    r.src = [192, 168, 1, 50];
+    assert_eq!(t.add(&c, r, CREATE_EXCL, true), Err(EINVAL));
+    r.src = [172, 20, 10, 5];
+    assert!(t.add(&c, r, CREATE_EXCL, true).is_ok());
+}
+
+#[test]
+fn review1_attribute_lengths_and_types() {
+    // L5: a 2-byte RTA_DST is EINVAL (it deleted the default route)
+    let mut d = vec![2, 32, 0, 0, 254, 0, 255, 0, 0, 0, 0, 0];
+    rtroute::attr(&mut d, rtroute::RTA_DST, &[1, 0]);
+    assert_eq!(rtroute::parse_route(&d, 0).unwrap_err(), -22);
+    let mut g = vec![2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    rtroute::attr(&mut g, rtroute::RTA_OIF, &[4, 0]);
+    assert_eq!(rtroute::parse_get(&g).unwrap_err(), -22);
+    // L6: only the table's types
+    for (kind, err) in [(2u8, -95), (3, -95), (9, -95), (12, -22)] {
+        let mut b = iproute2_add_body();
+        b[7] = kind;
+        assert_eq!(rtroute::parse_route(&b, 0x600).unwrap_err(), err, "type {kind}");
+    }
+    for kind in [0u8, 1, 6, 7, 8] {
+        let mut b = iproute2_add_body();
+        b[7] = kind;
+        assert!(rtroute::parse_route(&b, 0x600).is_ok(), "type {kind}");
+    }
+}
+
+#[test]
+fn review1_journal_keeps_what_the_server_kept() {
+    // M3: two routes of 10/8 (metric 10 via A, 20 via B); `ip route del 10.0.0.0/8` deletes
+    // the first in table order: the server writes that one back, the journal drops it
+    let a = Rec { dst: [10, 0, 0, 0], gw: [192, 168, 1, 1], oif: 2, metric: 10, prefix: 8, proto: 3, kind: 1, rflags: rtrec::R_RESOLVED | rtrec::R_REPLAY, table: 254, ..Rec::default() };
+    let b = Rec { gw: [172, 20, 10, 1], oif: 4, metric: 20, ..a };
+    let mut j = Journal::default();
+    j.push(ext(true, a));
+    j.push(ext(true, b));
+    j.push(ext(false, Rec { nlflags: 0, ..a }));
+    assert_eq!(j.entries.len(), 1);
+    assert_eq!(Rec::parse(&j.entries[0].data.as_ref().unwrap().0).unwrap().metric, 20);
+    // a replace takes the place of the earlier addition of its key
+    let mut j = Journal::default();
+    j.push(ext(true, a));
+    let r = Rec { gw: [192, 168, 1, 254], nlflags: NLM_F_CREATE | NLM_F_REPLACE, ..a };
+    j.push(ext(true, r));
+    assert_eq!(j.entries.len(), 1);
+    assert_eq!(Rec::parse(&j.entries[0].data.as_ref().unwrap().0).unwrap().gw, [192, 168, 1, 254]);
+    // ... and its deletion leaves nothing to replay
+    j.push(ext(false, Rec { nlflags: 0, ..r }));
+    assert!(j.entries.is_empty());
 }

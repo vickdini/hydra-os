@@ -6,6 +6,9 @@
  *         source, `ip neigh`, /proc/net/{dev,route,arp}, errors (bad gateway, non-root)
  *   down  eth0's cable is out (QMP set_link): the default route is usb0's, eth0's linkdown
  *   up    cable back: eth0's default again
+ *   keep  (review 1) a via-only route, a replaced DHCP default, one of two equal-prefix
+ *         routes deleted; then the runner restarts net-server (`service restart net-server`)
+ *   kept  the same routes are back after the restart; cleaned up
  * Prints "PASS ..." / "FAIL ..." and "netroute <phase>: N passed, M failed"; exit 1 on a
  * failure.
  * Build: gcc -O1 -w -pthread tests/linux/netroute_test.c -o esp/bin/netroute.elf */
@@ -233,12 +236,38 @@ static void up(void) {
     check(strstr(o, "linkdown") == 0, "no route is linkdown");
 }
 
+/* Review 1: routes that must come back as they were after a net-server restart. */
+static void keep(void) {
+    char o[8192];
+    check(run("ip route add 1.0.0.9/32 via 10.0.3.2", o, sizeof o) == 0, "ip route add 1.0.0.9/32 via 10.0.3.2 (no dev)");
+    check(run("ip route replace default via 10.0.3.2 dev usb0 metric 100", o, sizeof o) == 0, "ip route replace default ... dev usb0 metric 100");
+    check(run("ip route add 10.77.0.0/16 via 10.0.2.2 metric 10 && ip route add 10.77.0.0/16 via 10.0.3.2 metric 20", o, sizeof o) == 0, "two routes of 10.77.0.0/16, metrics 10 and 20");
+    check(run("ip route del 10.77.0.0/16", o, sizeof o) == 0, "ip route del 10.77.0.0/16 (the metric 10 one)");
+    run("ip -4 route", o, sizeof o);
+    check(strstr(o, "10.77.0.0/16 via 10.0.3.2 dev usb0") && !strstr(o, "metric 10 "), "the metric 20 one is left");
+}
+
+static void kept(void) {
+    char o[8192];
+    run("ip -4 route", o, sizeof o);
+    check(strstr(o, "1.0.0.9 via 10.0.3.2 dev usb0") != 0, "after the restart: 1.0.0.9 via usb0");
+    check(strstr(o, "default via 10.0.3.2 dev usb0 metric 100") != 0 && !strstr(o, "default via 10.0.2.2 dev eth0 proto dhcp src 10.0.2.15 metric 100"), "after the restart: the replaced default route stays replaced");
+    check(strstr(o, "10.77.0.0/16 via 10.0.3.2 dev usb0 metric 20") != 0 && !strstr(o, "10.77.0.0/16 via 10.0.2.2"), "after the restart: only the metric 20 route of 10.77.0.0/16");
+    run("ip route get 8.8.8.8", o, sizeof o);
+    check(strstr(o, "dev usb0") != 0, "after the restart: 8.8.8.8 by usb0 (the replaced default)");
+    check(run("ip route del 1.0.0.9/32 && ip route del 10.77.0.0/16 && ip route del default via 10.0.3.2 dev usb0 metric 100", o, sizeof o) == 0, "clean up");
+    run("ip route get 8.8.8.8", o, sizeof o);
+    check(strstr(o, "dev eth0") != 0, "the DHCP default route is back: eth0");
+}
+
 int main(int argc, char **argv) {
     const char *phase = argc > 1 ? argv[1] : "pre";
     setvbuf(stdout, 0, _IOLBF, 0);
     if (!strcmp(phase, "pre")) pre();
     else if (!strcmp(phase, "down")) down();
     else if (!strcmp(phase, "up")) up();
+    else if (!strcmp(phase, "keep")) keep();
+    else if (!strcmp(phase, "kept")) kept();
     printf("netroute %s: %d passed, %d failed\n", phase, passed, failed);
     return failed != 0;
 }

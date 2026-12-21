@@ -43,8 +43,13 @@ unless `onlink`; a source must be one of the card's addresses; host bits in the 
 → `EINVAL`; an unknown device → `ENODEV`. Types `unicast`, `blackhole`, `unreachable`,
 `prohibit`. Deleting matches like Linux's `fib_table_delete`: every field the request
 gives must match, the others are wildcards; no match → `ESRCH` ("No such process").
-Deleting a derived route hides it until the card's next lease (Linux: until
-NetworkManager puts it back).
+Deleting a derived route hides it until the card's lease changes (a new address, mask or
+gateway; a renewal of the same lease does not undo it). A route that *replaced* a derived
+one keeps it out for as long as it is there, also when the lease comes back or after a
+restart; among routes of equal key the user's come first (a lookup takes the first). A
+route's `src` must be its own card's address (Linux takes any local address; here the
+source picks the card of later packets, so another card's address is refused with
+`EINVAL`).
 
 **Lookup.** Longest prefix, then lowest metric. Routes through a card whose link is down
 are shown with `linkdown` and only used when no route through an up card matches (Linux
@@ -59,7 +64,8 @@ is resolved by ARP on the chosen card (`resolve_next`), and the frame goes out o
 
 **Sources.** A socket's source is the matching route's `src` (the card's address), unless
 the socket is bound to an address; a bound address picks its own card first
-(`lookup_from`).
+(`lookup_from`), unless that card's route is linkdown and another card has a live one
+(then the other card, with the bound source: Linux's weak host model).
 
 **Bound devices.** `SO_BINDTODEVICE`, `IP_UNICAST_IF` (and `IPV6_UNICAST_IF`'s index) give
 lx-net a device index per socket; lx-net sends net-server a hint (`MSG_NETS_SOCK_ROUTE`
@@ -67,7 +73,9 @@ for UDP/ICMP, bits of `MSG_NETS_TCP_CONNECT` for TCP). Lookups then only conside
 through that card, and the source is that card's address: `ping -I wlan0`,
 `curl --interface wlan0`, `getsockname` after `connect` all agree. As on Linux ≥ 5.7 an
 unprivileged socket may bind a device once; rebinding needs `CAP_NET_RAW`; an unknown name
-→ `ENODEV`; `getsockopt` gives the name back.
+→ `ENODEV`; `getsockopt` gives the name back. A socket whose device name no longer names a
+device (the card went, a restored socket) gets `ENODEV` from `connect` and its sends,
+never the default route.
 
 **`ip route get`.** `MSG_NETS_ROUTE_GET` returns the card, type, source and next hop, and
 (with `fibmatch`) the matching route itself; a local address answers `local ... dev lo
@@ -84,8 +92,15 @@ the ARP caches.
 
 **Transparent restart.** User route changes go through lx-net's virtual-network journal
 like the other changes; after a net-server restart they are replayed (record byte 27
-bit 0: no checks, a card may not have its lease yet). An add followed by its delete drops
-both from the journal.
+bit 0: no checks, a card may not have its lease yet). net-server writes each route it
+took back over the request's record as it kept it (its card resolved from the gateway)
+or as it deleted it (byte 27 bit 2), and the journal keeps that record: a `via`-only
+route replays without a lease, and a deletion cancels exactly the addition the server
+deleted. A replace takes the place of the earlier addition of its key. A replayed route
+of a card that is not there waits for it (`pending`, unseen) and is added when the card
+comes; 60 s after net-server's start, routes still waiting are dropped (the card went
+meanwhile: Linux deletes a gone device's routes). `ip route get` never makes a stack for a
+namespace (it reads the virtual network's tables).
 
 ## Protocol
 
@@ -107,7 +122,7 @@ dump now comes from the table).
 ## The VM test
 
 `tests/linux/netroute_test.c` (built to `esp/bin/netroute.elf`, run as root) in phases
-`pre`, `down`, `up` on a VM with two cards on two QEMU user networks; `scratch/w23r_net.sh`
+`pre`, `down`, `up` (and, review 1, `keep` / `kept` around `service restart net-server`) on a VM with two cards on two QEMU user networks; `scratch/w23r_net.sh`
 (not in git, like the `scratch/quick.sh` it uses) runs it with `--nic none --usb` and
 
 ```

@@ -127,13 +127,24 @@ static REPLAYING: spin::Mutex<()> = spin::Mutex::new(());
 
 /// Sends one journal entry (its names put in the data area).
 fn send_entry(e: &Entry) -> Result<[u64; 4], i64> {
+    send_entry_back(e, None)
+}
+
+/// [`send_entry`], copying the data area back into `back` afterwards (w23-r review 1: the
+/// route record net-server wrote back).
+fn send_entry_back(e: &Entry, back: Option<&mut Vec<u8>>) -> Result<[u64; 4], i64> {
     let mut args = e.args;
     match &e.data {
         Some((d, at)) => {
             let reg = Region::take();
             reg.bytes()[..d.len()].copy_from_slice(d);
             args[*at] = reg.off();
-            request(e.label, args)
+            let r = request(e.label, args);
+            if let Some(b) = back {
+                b.clear();
+                b.extend_from_slice(&reg.bytes()[..d.len()]);
+            }
+            r
         }
         None => request(e.label, args),
     }
@@ -148,7 +159,9 @@ fn change(label: u32, args: [u64; 4], data: Option<(&[u8], usize)>) -> Result<[u
         return Err(-105);
     }
     let e = Entry { label, args, data: data.map(|(d, at)| (d.to_vec(), at)) };
-    let r = send_entry(&e);
+    let ext_route = label == MSG_NETS_ROUTE && args[3] & 2 != 0;
+    let mut back = Vec::new();
+    let r = send_entry_back(&e, ext_route.then_some(&mut back));
     if let Ok(w) = r {
         let mut e = e;
         if label == MSG_NETS_LINK_ADD {
@@ -162,8 +175,12 @@ fn change(label: u32, args: [u64; 4], data: Option<(&[u8], usize)>) -> Result<[u
         }
         // w23-r: a replayed extended route is not checked against the cards again (their
         // leases may not be back yet)
-        if label == MSG_NETS_ROUTE && e.args[3] & 2 != 0 {
+        if ext_route {
             if let Some((d, _)) = e.data.as_mut() {
+                // review 1: the route as net-server kept (or deleted) it, card resolved
+                if back.len() == d.len() && back.get(27).is_some_and(|f| f & rtrec::R_RESOLVED != 0) {
+                    *d = back;
+                }
                 if let Some(f) = d.get_mut(27) {
                     *f |= rtrec::R_REPLAY;
                 }
