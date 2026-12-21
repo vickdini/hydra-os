@@ -217,6 +217,10 @@ fn a_restart_does_not_wait_for_ever_for_a_pool_commit() {
     let calls = stubs::take_calls();
     assert!(calls.contains(&"task::spawn pool-commit".to_string()), "{calls:?}");
     assert_eq!(calls.iter().filter(|c| *c == "task::sleep_ms 100").count(), 300);
+    // w23-u review 1: the other disks' flush first, in its own task, waited for 15 s at most
+    assert_eq!(calls.iter().filter(|c| *c == "task::sleep_ms 50").count(), 300);
+    let pos = |c: &str| calls.iter().position(|x| x == c);
+    assert!(pos("task::spawn disk-flush").unwrap() < pos("task::spawn pool-commit").unwrap(), "{calls:?}");
     // wave15 GQ begin: the session gives the screen back first, then the logo with its line,
     // then the commit, during which Esc is looked for
     let at = |c: &str| calls.iter().position(|x| x == c).unwrap_or_else(|| panic!("{c}"));
@@ -230,7 +234,8 @@ fn a_restart_does_not_wait_for_ever_for_a_pool_commit() {
     assert!(log.iter().any(|l| l.contains("did not finish within 30 s")), "{log:?}");
     assert!(log.iter().any(|l| l.contains("Restarting")));
     // The task itself: commits, then ends
-    let entry = stubs::task::SPAWNED.with_borrow(|s| s[0]);
+    // (w23-u: the first task spawned is the disks' flush, the second the commit)
+    let entry = stubs::task::SPAWNED.with_borrow(|s| s[1]);
     let r = std::panic::catch_unwind(entry);
     assert!(r.is_err(), "task::exit");
     let calls = stubs::take_calls();

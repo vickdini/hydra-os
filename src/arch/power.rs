@@ -43,6 +43,8 @@ fn sync_pool() {
 // w23-u begin (review 1)
 /// The longest wait for the other disks' flush before the pool's commit.
 const FLUSH_LIMIT_MS: u64 = 15_000;
+/// Steps of that wait.
+const FLUSH_STEP_MS: u64 = 50;
 static FLUSH_DONE: AtomicBool = AtomicBool::new(false);
 static FLUSH_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -64,8 +66,8 @@ fn flush_disks() {
             crate::kprintln!("[power] the disks' flush did not finish within {} s: going on without it", FLUSH_LIMIT_MS / 1000);
             return;
         }
-        crate::task::sleep_ms(COMMIT_STEP_MS);
-        waited += COMMIT_STEP_MS;
+        crate::task::sleep_ms(FLUSH_STEP_MS);
+        waited += FLUSH_STEP_MS;
     }
 }
 
