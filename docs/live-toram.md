@@ -159,6 +159,7 @@ agree with it.
 |---|---|---|---|---|---|---|---|
 | wait16 (`toram_wait`, as 15-R) | 16G (15295) | full, before the desktop | 9240 MiB in 135 s (68 MiB/s), check 2.6 s | 157 | ~169 | 154 | files, python3, konsole ok; desktop and Konsole ok |
 | bg16c (default) | 16G (15295) | full, in the background | 9306 MiB, done after 283 s (copy 279 s, check 4.1 s, 1 pass) | 20 | ~39 | 297 | the same; "You can now remove the USB stick" at 297 s, before the pull (screenshot) |
+| p90b (review 1: pulled at 90 %, back after 100 s) | 16G | full, background | pulled at 295 s; waited with "Put the USB stick back" (status file, kernel log, persistent notification); usb-driver gave the pool view back to the re-inserted stick; the copy went on at 395 s and was done at 427 s | 22 | | 427 | after the second pull: files, python3, konsole ok |
 | bg16 (first pacing, fixed) | 16G | full, background | 330 s | 424 | | | the desktop was held back until the copy ended |
 | inst12 | 12G (11199) | install | 3413 MiB in 74 s (46 MiB/s) | 96 | ~114 | (never: install mode) | python3 ok; files outside the set EIO (expected); **the desktop froze** (see below); installer not reachable |
 | m8i (stick kept in) | 8G (7103) | install | 3413 MiB in 78 s | 99 | ~117 | (never) | not pulled: the installer installed to the blank disk in 232 s; the disk has 1 Hydra pool partition |
