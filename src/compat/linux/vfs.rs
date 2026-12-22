@@ -1227,7 +1227,10 @@ fn open_path_once(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usiz
     // Group 13: a FIFO (`mkfifo` node) opens as a pipe end (before, it opened as an empty
     // regular file: GNU make's jobserver FIFO busy-looped)
     if ftype == S_IFIFO && flags & O_PATH == 0 {
-        let r = crate::lx::call_plain(crate::ipc::protocol::LX_KCALL_FIFO, [ino, flags as u64, 0, 0, 0, 0]);
+        // (wave24 24-O: with the node's generation: lx-ipc keeps a pipe per node generation; 0
+        // for a FUSE node, as vfs-server's answer)
+        let gen = if super::fuse::is_fuse(ino) { 0 } else { crate::fs::zfs::fsproto::gen_word(attr.generation) };
+        let r = crate::lx::call_plain(crate::ipc::protocol::LX_KCALL_FIFO, [ino, flags as u64, gen, 0, 0, 0]);
         return if r < 0 { Err(r) } else { Ok(r as usize) };
     }
     if ftype == S_IFCHR || ftype == 0o060000 {

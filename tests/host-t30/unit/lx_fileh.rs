@@ -1124,6 +1124,31 @@ fn install_refuses_a_handle_of_a_replaced_object() {
     crate::fs::STALE_GEN.store(0, Ordering::Relaxed);
 }
 
+// review 1: a working directory the walk saw is checked against its generation (a newer
+// object under the number: ESTALE, the working directory stays); no reference is kept
+#[test]
+fn chdir_refuses_a_replaced_directory() {
+    let _sim = world();
+    let mut t = crate::fs::FdTable::new();
+    t.cwd_path = "/home".into();
+    t.cwd_ino = 7;
+    crate::fs::STALE_GEN.store(55, Ordering::Relaxed);
+    let mut d = desc(30, true, LX_FHP_CWD, 0, b"u", 0);
+    d.gen = 55;
+    assert_eq!(chdir_in(&mut t, &d), Err(-116));
+    assert_eq!((t.cwd_ino, t.cwd_path.as_str()), (7, "/home"));
+    d.gen = 56;
+    assert_eq!(chdir_in(&mut t, &d), Ok(()));
+    assert_eq!((t.cwd_ino, t.cwd_path.as_str()), (30, "/home/u"));
+    assert!(crate::fake::rec(|r| r.open_gens.contains(&(30, 56)) && r.released.contains(&30)));
+    // (no generation: no check, as before)
+    d.gen = 0;
+    d.ino = 31;
+    assert_eq!(chdir_in(&mut t, &d), Ok(()));
+    assert!(crate::fake::rec(|r| !r.open_gens.iter().any(|g| g.0 == 31)));
+    crate::fs::STALE_GEN.store(0, Ordering::Relaxed);
+}
+
 #[test]
 fn an_open_answered_with_a_replaced_object_is_asked_again_without_caches() {
     let sim = world();

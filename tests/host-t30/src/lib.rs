@@ -743,6 +743,19 @@ pub mod fs {
         pub fn lookup_in(_dir: u64, _name: &[u8]) -> Result<u64, i64> {
             Err(-2)
         }
+        /// *stub* wave24 24-O review 1: the open reference with the generation check (the
+        /// one in [`STALE_GEN`] is refused); recorded as `Vnode::new_checked`'s.
+        pub fn open_ref_gen(ino: u64, want: u64) -> Result<(), i64> {
+            if want != 0 && want == STALE_GEN.load(core::sync::atomic::Ordering::Relaxed) {
+                return Err(-116);
+            }
+            crate::fake::rec(|r| r.open_gens.push((ino, want)));
+            Ok(())
+        }
+        /// *stub* the reference let go (recorded).
+        pub fn release(ino: u64) {
+            crate::fake::rec(|r| r.released.push(ino));
+        }
     }
 
     /// *stub* The descriptor variants the code under test matches on.

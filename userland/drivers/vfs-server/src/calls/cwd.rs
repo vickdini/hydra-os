@@ -56,7 +56,15 @@ fn enter(cx: &Cx, who: &crate::ctx::Ctx, n: crate::ctx::Node, attr: &crate::fs::
     if !ctxt::allowed(who, attr, acl.as_deref(), c.euid, c.egid, MAY_EXEC, named)? {
         return Err(EACCES);
     }
-    let d: LxFhDesc = rules::handle_desc(c, n.ino, n.mnt, true, 0, shown, fd)?;
-    sys::lx_obj(LX_FH_CHDIR, cx.id, &d as *const LxFhDesc as u64, 0)?;
-    Ok(0)
+    let mut d: LxFhDesc = rules::handle_desc(c, n.ino, n.mnt, true, 0, shown, fd)?;
+    // wave24 24-O: the kernel checks the directory's generation (a newer object under the
+    // number: the removal won, `ENOENT`; what is cached of the number goes)
+    d.gen = if crate::fuse::wire::split(n.ino).is_some() { 0 } else { attr.generation };
+    match sys::lx_obj(LX_FH_CHDIR, cx.id, &d as *const LxFhDesc as u64, 0) {
+        Err(crate::fs::fsproto::ESTALE) => {
+            crate::cache::CACHE.forget_object(n.ino);
+            Err(rules::ENOENT)
+        }
+        r => r.map(|_| 0),
+    }
 }

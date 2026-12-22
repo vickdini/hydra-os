@@ -1725,6 +1725,13 @@ pub fn chdir_in(t: &mut FdTable, d: &LxFhDesc) -> Result<(), i64> {
         return Err(EINVAL);
     }
     let path = shown_path(t, d)?;
+    // wave24 24-O: the directory the walk saw (its generation; a newer object under the
+    // number: `ESTALE`, vfs-server answers `ENOENT`). A working directory holds no reference
+    // afterwards (as before: docs/path-cache-design.md 9.5)
+    if d.gen != 0 && plain_ino(d.ino) {
+        crate::fs::ZfsClient::open_ref_gen(d.ino, d.gen)?;
+        crate::fs::ZfsClient::release(d.ino);
+    }
     chdir_shown(t, d, path)
 }
 

@@ -1741,8 +1741,11 @@ pub const LX_KCALL_PIDFD: u64 = 0x6781;
 /// `LX_KCALL_FCNTL(fd, cmd, arg)`: `fcntl` commands of server objects
 /// (`F_GETPIPE_SZ`, `F_SETPIPE_SZ`).
 pub const LX_KCALL_FCNTL: u64 = 0x6782;
-/// `LX_KCALL_FIFO(ino, flags)`: `open` of FIFO node `ino` (permissions checked by the
-/// kernel): a pipe end in the caller's table, waiting for the other side as Linux does.
+/// `LX_KCALL_FIFO(ino, flags, generation)`: `open` of FIFO node `ino` (permissions checked by
+/// the kernel): a pipe end in the caller's table, waiting for the other side as Linux does.
+/// wave24 24-O: `generation` (its low 32 bits; 0: not known) tells a newer node under a reused
+/// number from the old one: each has a pipe of its own. vfs-server's redirected FIFO open
+/// carries it in the redirect's tail.
 pub const LX_KCALL_FIFO: u64 = 0x6783;
 // Network sockets in linux-server (Group 12, wave 5, step 3)
 // ----------------------------------------------------------------------------------------

@@ -94,6 +94,9 @@ struct Pipe {
     ino: u64,
     /// A FIFO (`mkfifo` node `ino`): found again by its node until no end is left.
     fifo: bool,
+    /// wave24 24-O: a FIFO's node generation (the low 32 bits the open's walk saw; 0: not
+    /// known): a newer node under the same number is another FIFO, with a pipe of its own.
+    gen: u64,
     /// wave12 GFS: the other pipe of a FreeBSD bidirectional pair (0: none); in the kept
     /// record, so a restart pairs the ends again.
     peer: u64,
@@ -127,8 +130,8 @@ struct Pipes {
     ends: BTreeMap<u32, (u64, bool)>,
     /// FIFO ends opened `O_RDWR` (in `ends` as read ends, in both slot lists).
     rw: alloc::collections::BTreeSet<u32>,
-    /// FIFO node -> its pipe.
-    fifos: BTreeMap<u64, u64>,
+    /// FIFO node (inode, generation) -> its pipe.
+    fifos: BTreeMap<(u64, u64), u64>,
     /// FIFO opens waiting for the other side.
     owait: Vec<OWait>,
     /// wave12 GFS: the ends of FreeBSD's bidirectional pipes: slot -> (the pipe it reads,
@@ -170,7 +173,7 @@ const SEG_MIN: usize = 4096;
 
 impl Pipe {
     fn new(id: u64, ino: u64, fifo: bool) -> Self {
-        Pipe { id, buf: Chain::new(), pend: Vec::new(), cap: DEFAULT_CAP, rslots: Vec::new(), wslots: Vec::new(), rwait: VecDeque::new(), wwait: VecDeque::new(), ino, fifo, peer: 0, fbsd: false, wgen: 0, rgen: BTreeMap::new() }
+        Pipe { id, buf: Chain::new(), pend: Vec::new(), cap: DEFAULT_CAP, rslots: Vec::new(), wslots: Vec::new(), rwait: VecDeque::new(), wwait: VecDeque::new(), ino, fifo, gen: 0, peer: 0, fbsd: false, wgen: 0, rgen: BTreeMap::new() }
     }
 
     /// Bytes waiting.
@@ -223,8 +226,12 @@ impl Pipe {
             let mut w = kstore::W::new(kstore::K_PIPE);
             w.u32(self.cap as u32).u64(self.ino).u8(self.fifo as u8).raw(&self.buf.image());
             // wave12 GFS: the pair's other pipe (after the image: older records end there)
-            if self.peer != 0 {
+            // (wave24 24-O: then a FIFO's node generation; the peer word is written for it)
+            if self.peer != 0 || self.gen != 0 {
                 w.u64(self.peer);
+            }
+            if self.gen != 0 {
+                w.u64(self.gen);
             }
             if !kstore::put_logged(self.id, &w.0) {
                 // (the old record still names the space freed: it stays taken)
@@ -837,8 +844,8 @@ pub fn closed(slot: u32) {
         }
         if p.rslots.is_empty() && p.wslots.is_empty() {
             if p.fifo {
-                let ino = p.ino;
-                ps.fifos.remove(&ino);
+                let key = (p.ino, p.gen);
+                ps.fifos.remove(&key);
             }
             if let Some(mut p) = ps.pipes.remove(&id) {
                 p.dispose();
@@ -944,8 +951,9 @@ pub fn is_pipe(slot: u32) -> bool {
 /// already). As on Linux: a reader waits for a writer and a writer for a reader (unless
 /// `O_NONBLOCK`: a reader goes on, a writer fails with `ENXIO`), `O_RDWR` never waits; the
 /// pipe lives while any end is open, and its bytes go with it.
+/// (wave24 24-O: `args[2]`: the node's generation as the kernel's walk saw it, 0: not known.)
 pub fn fifo_open(cx: &Cx) -> (i64, u64) {
-    fifo_open_node(cx, cx.args[0], cx.args[1])
+    fifo_open_node(cx, cx.args[0], cx.args[2] & 0xFFFF_FFFF, cx.args[1])
 }
 
 // wave7 G7-5 begin
@@ -953,12 +961,13 @@ pub fn fifo_open(cx: &Cx) -> (i64, u64) {
 /// permission check was vfs-server's): as [`fifo_open`].
 pub fn fifo_open_redirected(cx: &Cx) -> (i64, u64) {
     let flags = if cx.nr == 2 { cx.args[1] } else { cx.args[2] };
-    fifo_open_node(cx, cx.c.redir_obj, flags)
+    // (wave24 24-O: the redirect's tail is the node's generation as vfs-server's walk saw it)
+    fifo_open_node(cx, cx.c.redir_obj, cx.c.redir_tail as u64, flags)
 }
 // wave7 G7-5 end
 
-/// Opens FIFO node `ino` with open flags `flags` for call `cx`.
-fn fifo_open_node(cx: &Cx, ino: u64, flags: u64) -> (i64, u64) {
+/// Opens FIFO node `ino` of generation `gen` with open flags `flags` for call `cx`.
+fn fifo_open_node(cx: &Cx, ino: u64, gen: u64, flags: u64) -> (i64, u64) {
     const ENXIO: i64 = -6;
     let acc = flags & O_ACCMODE;
     let nonblock = flags & O_NONBLOCK != 0;
@@ -975,11 +984,12 @@ fn fifo_open_node(cx: &Cx, ino: u64, flags: u64) -> (i64, u64) {
     let mut ready: Vec<OWait> = Vec::new();
     let wait = {
         let mut ps = PIPES.lock();
-        let id = match ps.fifos.get(&ino) {
+        let id = match ps.fifos.get(&(ino, gen)) {
             Some(&id) => id,
             None => {
                 let id = kstore::id();
                 let mut p = Pipe::new(id, ino, true);
+                p.gen = gen; // wave24 24-O
                 // wave13 FC: a FreeBSD program's FIFO has FreeBSD's buffer size
                 if cx.c.pers == LX_PERS_FREEBSD {
                     p.cap = 16384;
@@ -987,7 +997,7 @@ fn fifo_open_node(cx: &Cx, ino: u64, flags: u64) -> (i64, u64) {
                 }
                 p.persist();
                 ps.pipes.insert(id, p);
-                ps.fifos.insert(ino, id);
+                ps.fifos.insert((ino, gen), id);
                 id
             }
         };
@@ -1004,7 +1014,7 @@ fn fifo_open_node(cx: &Cx, ino: u64, flags: u64) -> (i64, u64) {
                 if let Some(mut p) = ps.pipes.remove(&id) {
                     p.dispose();
                 }
-                ps.fifos.remove(&ino);
+                ps.fifos.remove(&(ino, gen));
             }
             return (ENXIO, 0);
         }
@@ -1086,11 +1096,13 @@ pub fn restore(id: u64, rec: &[u8], ends: &[(u32, u32)]) -> (bool, Vec<u32>) {
         let chain = Chain::restore(arena::get(), img)?;
         // wave12 GFS: a FreeBSD pair's other pipe (records before wave 12 end here)
         let peer = r.u64().unwrap_or(0);
-        Some((cap, ino, fifo, chain, peer))
+        let gen = r.u64().unwrap_or(0); // wave24 24-O
+        Some((cap, ino, fifo, chain, peer, gen))
     })();
-    let Some((cap, ino, fifo, chain, peer)) = parsed else { return (false, all) };
+    let Some((cap, ino, fifo, chain, peer, gen)) = parsed else { return (false, all) };
     let mut p = Pipe::new(id, ino, fifo);
     p.peer = peer;
+    p.gen = gen;
     p.buf = chain;
     p.cap = cap.max(p.buf.bytes.next_power_of_two().min(1 << 28));
     let mut dead = Vec::new();
@@ -1132,7 +1144,7 @@ pub fn restore(id: u64, rec: &[u8], ends: &[(u32, u32)]) -> (bool, Vec<u32>) {
         p.wslots.extend(w);
     }
     if fifo {
-        ps.fifos.insert(ino, id);
+        ps.fifos.insert((ino, gen), id);
     }
     p.publish(true, true);
     ps.pipes.insert(id, p);

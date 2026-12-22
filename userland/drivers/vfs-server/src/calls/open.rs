@@ -27,7 +27,7 @@ pub fn serve(cx: &Cx) -> hydra_rt::svcrt::Answer {
     let r = open_stale_again(cx, &mut fifo, &mut tail);
     if r == Err(FIFO) {
         super::SERVED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        return hydra_rt::svcrt::redirect(cx.page(), crate::proto::LXS_IPC, fifo, 0);
+        return hydra_rt::svcrt::redirect(cx.page(), crate::proto::LXS_IPC, fifo, tail);
     }
     // wave9 GP2: the kernel makes the handle from the answer (`fifo` holds it)
     if r == Err(FHANSWER) {
@@ -208,6 +208,9 @@ fn open_or_fifo(cx: &Cx, fifo: &mut u64, tail: &mut u32) -> Result<i64, i64> {
             }
         }
         *fifo = n.ino;
+        // wave24 24-O: and its generation (lx-ipc keeps a pipe per node generation: a newer
+        // FIFO under the number is another pipe)
+        *tail = crate::fs::fsproto::gen_word(gen_of(n, &attr)) as u32;
         return Err(FIFO);
     }
     // wave7 G7-5 end
