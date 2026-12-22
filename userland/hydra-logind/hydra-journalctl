@@ -4,6 +4,9 @@
 # stand-in) keeps in $XDG_RUNTIME_DIR/hydra-systemd/log/UNIT.log (the program's stdout and
 # stderr plus the manager's own lines; the last 1 MiB and the 1 MiB before it, UNIT.log.old,
 # gone at reboot). Everything else goes to the real journalctl.
+# wave 25 (25-S): `journalctl -u UNIT` without --user shows a system unit's output, which
+# Hydra's system manager (hydra-systemd-user --system) keeps in /var/log/hydra-systemd
+# (root only, as the system journal is; others are told so), when that manager runs.
 # Understood: --user, -u/--unit UNIT (several), -n/--lines N, -f/--follow, -e/--pager-end,
 # --no-pager, -b/--boot, -q, -o cat/short (others are ignored).
 real=/usr/bin/journalctl
@@ -29,10 +32,20 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-if [ $user = 0 ] || [ ${#units[@]} = 0 ] || [ $other = 1 ]; then
+system=0
+if [ $user = 0 ] && [ ${#units[@]} -gt 0 ] && [ $other = 0 ] && [ -e /run/hydra-systemd/manager ]; then
+    system=1
+fi
+if { [ $user = 0 ] && [ $system = 0 ]; } || [ ${#units[@]} = 0 ] || [ $other = 1 ]; then
     exec "$real" "${args[@]}"
 fi
 dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hydra-systemd/log
+kind=user
+if [ $system = 1 ]; then
+    dir=/var/log/hydra-systemd
+    kind=system
+    [ -r "$dir" ] && [ -x "$dir" ] || { echo "Hint: the output of system units is root's: try sudo journalctl -u ${units[*]}" >&2; exit 1; }
+fi
 files=()
 for u in "${units[@]}"; do
     case "$u" in *.*) ;; *) u=$u.service ;; esac
@@ -43,7 +56,7 @@ for u in "${units[@]}"; do
         [ -e "$f.old" ] && files+=("$f.old")
         files+=("$f")
     done
-    [ $found = 1 ] || echo "-- No entries for $u (Hydra keeps the output of user units in $dir) --" >&2
+    [ $found = 1 ] || echo "-- No entries for $u (Hydra keeps the output of $kind units in $dir) --" >&2
 done
 [ ${#files[@]} = 0 ] && exit 0
 if [ $follow = 1 ]; then

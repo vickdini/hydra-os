@@ -3,6 +3,7 @@
 # hydra-session --display-manager
 # hydra-session --start-hydra-nm   (only hydra-nm's supervisor, then returns)
 # hydra-session --start-bluetoothd (only bluetoothd's supervisor, then returns; w24-t)
+# hydra-session --start-systemd-system (only the system-unit manager's supervisor; w25-s)
 #
 # Starts what systemd starts at boot for a graphical login on Hydra -- the D-Bus system
 # bus and the login manager (hydra-logind) -- then either runs PROGRAM as user N (default
@@ -122,6 +123,45 @@ start_bluetoothd() {
 }
 if [ "$1" = "--start-bluetoothd" ]; then
     start_bluetoothd
+    exit 0
+fi
+
+# w25-s: Hydra's system-unit manager (hydra-systemd-user --system; docs/systemd-system-units.md):
+# systemctl and org.freedesktop.systemd1 for the services packages install (cups, avahi,
+# chrony...). It leaves at once (exit 0) when every enabled unit is one the boot leaves alone,
+# so nothing new runs unless a package is installed and enabled; Manager=off in
+# /etc/hydra/systemd-system.conf keeps it from starting at all. Same supervisor as hydra-nm
+# (1 s, doubling to 60 s; a run of 5 minutes resets the wait; exit 0 ends it). A marker left by
+# a manager that died (its pid gone) is removed first, with its /run/systemd/system.
+start_systemd_system() {
+    b=/usr/libexec/hydra-systemd-user
+    [ "$(id -u)" = 0 ] && [ -x "$b" ] || return 0
+    grep -qsx 'Manager=off' /etc/hydra/systemd-system.conf && return 0
+    p=$(cat /run/hydra-systemd/manager 2>/dev/null)
+    if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then
+        rm -rf /run/systemd/system
+        rm -f /run/hydra-systemd/manager
+    fi
+    mkdir -p -m 700 /var/log/hydra-systemd
+    (
+        log=/var/log/hydra-systemd/manager.log
+        [ "$(stat -c %s "$log" 2>/dev/null || echo 0)" -gt 1048576 ] && mv -f "$log" "$log.old"
+        wait_s=1
+        while :; do
+            started=$(date +%s)
+            nice "$b" --system </dev/null >/dev/null 2>>"$log"
+            rc=$?
+            [ "$rc" = 0 ] && break
+            [ $(($(date +%s) - started)) -ge 300 ] && wait_s=1
+            echo "$(date +%T) hydra-session: the system manager ended with $rc; starting it again in ${wait_s} s" >>"$log"
+            sleep "$wait_s"
+            wait_s=$((wait_s * 2))
+            [ "$wait_s" -gt 60 ] && wait_s=60
+        done
+    ) </dev/null >/dev/null 2>&1 &
+}
+if [ "$1" = "--start-systemd-system" ]; then
+    start_systemd_system
     exit 0
 fi
 
@@ -245,6 +285,8 @@ fi
 start_hydra_nm
 # w24-t: bluetoothd (see start_bluetoothd at the top)
 start_bluetoothd
+# w25-s: system units (see start_systemd_system above)
+start_systemd_system
 
 # Hydra Apps and the welcome window are written with PyQt6: installed in the background
 # when missing, once the network is up (nothing happens when it is there)

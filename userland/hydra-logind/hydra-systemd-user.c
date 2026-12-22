@@ -36,7 +36,16 @@
  * scopes it finds below app.slice (their descriptions are kept in
  * $XDG_RUNTIME_DIR/hydra-systemd/) and the services' groups still holding processes.
  *
+ * 3. System units (wave 25, group 25-S; docs/systemd-system-units.md): with --system, the
+ *    same program is the system's manager (org.freedesktop.systemd1 on the system bus,
+ *    /run/systemd/private, /run/systemd/notify), started by hydra-session before SDDM. It
+ *    runs the system units packages enable (services, sockets, targets) with User=, the
+ *    unit directories, capabilities and the sandbox it can enforce (the rest is logged at
+ *    every start), answers the install calls (enable/disable: systemctl in offline mode),
+ *    and asks polkit for callers that are not root. sdsystem.h has that part.
+ *
  *   hydra-systemd-user [-v]            the manager
+ *   hydra-systemd-user --system [-v]   the system's manager (root)
  *   hydra-systemd-user --graphical     (client) the graphical session has started
  *   hydra-systemd-user --graphical-end (client) it is ending
  *
@@ -52,13 +61,21 @@
 #include <poll.h>
 #include <pwd.h>
 #include <grp.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sched.h>
+#include <stddef.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/utsname.h>
@@ -157,7 +174,13 @@ static unsigned long long mono_ms(void) {
 
 /* ---------- units ---------- */
 
-enum { K_SCOPE, K_SERVICE, K_TARGET, K_OTHER };
+enum { K_SCOPE, K_SERVICE, K_TARGET, K_OTHER, K_SOCKET };
+#define MAX_SOCK_FDS 16
+#define HC_NORMAL 0   /* unit classes (system mode): run as written */
+#define HC_PROVIDED 1 /* Hydra does its work (shown running) */
+#define HC_NOTRUN 2   /* does not run on Hydra */
+static int sysmode; /* --system: the system's manager (wave 25, 25-S) */
+static unsigned long long stop_budget_us = 8000000ULL; /* every stop at the end: at most this */
 enum { L_LOADED, L_NOT_FOUND, L_MASKED, L_BAD };
 static const char *const load_names[] = {"loaded", "not-found", "masked", "bad-setting"};
 enum { S_INACTIVE, S_ACTIVATING, S_ACTIVE, S_DEACTIVATING, S_FAILED, S_RELOADING };
@@ -227,6 +250,13 @@ struct unit {
     int txn_failed;     /* its job in transaction `txn` failed */
     int manual;         /* the job was asked for by name (not pulled in) */
     int stop_after;     /* J_RESTART: the stop half is done, start next */
+    /* wave25 25-S: the system mode */
+    int hclass;              /* HC_NORMAL, HC_PROVIDED (Hydra does its work), HC_NOTRUN */
+    char provided_by[128];
+    int sock_fd[MAX_SOCK_FDS]; /* a socket unit's listening sockets */
+    int nsock;
+    int dbus_wait;           /* Type=dbus: the start waits for BusName= */
+    int nunenforced;         /* sandboxing directives not enforced at its last start */
 };
 
 static struct unit units[MAX_UNITS];
@@ -333,7 +363,7 @@ static void save_unit(const struct unit *u, int gone) {
 
 static int kind_of(const char *name) {
     const char *s = sd_suffix(name);
-    return !strcmp(s, "scope") ? K_SCOPE : !strcmp(s, "service") ? K_SERVICE : !strcmp(s, "target") ? K_TARGET : K_OTHER;
+    return !strcmp(s, "scope") ? K_SCOPE : !strcmp(s, "service") ? K_SERVICE : !strcmp(s, "target") ? K_TARGET : !strcmp(s, "socket") ? K_SOCKET : K_OTHER;
 }
 
 static void set_state(struct unit *u, int state);
@@ -906,6 +936,8 @@ static DBusMessage *start_transient(DBusMessage *m) {
  * ========================================================================================= */
 
 static const char *home_dir(void) {
+    if (sysmode)
+        return "/root";
     const char *h = getenv("HOME");
     if (h && *h)
         return h;
@@ -915,6 +947,21 @@ static const char *home_dir(void) {
 
 /* systemd's user unit search path, highest priority first. */
 static int search_path(char dirs[][300], int max) {
+    if (sysmode) {
+        /* (systemd's system search path) */
+        static const char *const sys[] = {"/etc/systemd/system.control", "/run/systemd/transient", "/run/systemd/generator.early",
+                                          "/etc/systemd/system", "/etc/systemd/system.attached", "/run/systemd/system",
+                                          "/run/systemd/system.attached", "/run/systemd/generator", "/usr/local/lib/systemd/system",
+                                          "/usr/lib/systemd/system", "/run/systemd/generator.late", NULL};
+        int n = 0;
+        for (int i = 0; sys[i] && n < max; i++)
+            snprintf(dirs[n++], 300, "%s", sys[i]);
+        /* (/lib is /usr/lib on Ubuntu; a separate /lib counts too) */
+        char t[PATH_MAX];
+        if (n < max && realpath("/lib/systemd/system", t) && strcmp(t, "/usr/lib/systemd/system"))
+            snprintf(dirs[n++], 300, "/lib/systemd/system");
+        return n;
+    }
     const char *home = home_dir();
     const char *xc = getenv("XDG_CONFIG_HOME"), *xd = getenv("XDG_DATA_HOME");
     char cfg[260], data[260];
@@ -1014,6 +1061,11 @@ static void spec_ctx(const struct unit *u, struct sd_spec *sp, char *bufs, size_
         snprintf(b[9], part, "%s", x);
     else
         snprintf(b[9], part, "%s/.cache", home);
+    if (sysmode) {
+        snprintf(b[7], part, "/etc");
+        snprintf(b[8], part, "/var/lib");
+        snprintf(b[9], part, "/var/cache");
+    }
     memset(sp, 0, sizeof *sp);
     sp->name = u->name;
     sp->home = home;
@@ -1050,6 +1102,15 @@ static void dir_names(const char *d, struct strv *l) {
             sv_add_unique(l, e->d_name);
     closedir(dir);
 }
+
+static void user_unsupported(struct unitcfg *c);
+static void alias_of(const char *name, char *out, size_t len);
+static void unit_rel(struct unit *u);
+/* (sdsystem.h, wave 25) */
+static void classify(struct unit *u);
+static int sys_boot_skipped(const char *name);
+static int sys_condition(const char *k, const char *v);
+static void read_strv_arg(DBusMessageIter *it, struct strv *out);
 
 /* Finds and reads unit `u`'s files (fragment, drop-ins, .wants/.requires) into its
  * settings, replacing what it had. */
@@ -1171,13 +1232,103 @@ static void read_unit_files(struct unit *u) {
         snprintf(u->load_error, sizeof u->load_error, "%s has no ExecStart= setting", u->name);
         u->load = L_BAD;
     }
+    if (sysmode && u->kind == K_SOCKET && u->cfg.listen.n == 0) {
+        snprintf(u->load_error, sizeof u->load_error, "%s has no Listen setting (ListenStream=, ...)", u->name);
+        u->load = L_BAD;
+    }
+    if (!sysmode)
+        user_unsupported(&u->cfg);
+}
+
+/* wave25 25-S: the system unit settings the user manager does not apply are logged at each
+ * start as ignored (as before this wave, when the parser did not know them). */
+static void user_unsupported(struct unitcfg *c) {
+    struct {
+        const char *k;
+        int set;
+    } l[] = {{"User", c->user != NULL}, {"Group", c->group != NULL}, {"SupplementaryGroups", c->supplementary_groups.n > 0},
+             {"DynamicUser", c->dynamic_user}, {"PrivateTmp", c->private_tmp}, {"ProtectSystem", c->protect_system},
+             {"ProtectHome", c->protect_home}, {"ReadOnlyPaths", c->read_only_paths.n > 0},
+             {"ReadWritePaths", c->read_write_paths.n > 0}, {"InaccessiblePaths", c->inaccessible_paths.n > 0},
+             {"CapabilityBoundingSet", c->cap_bounding_set}, {"AmbientCapabilities", c->cap_ambient != 0},
+             {"OOMScoreAdjust", c->oom_set}, {"RuntimeDirectory", c->dirs[0].n > 0}, {"StateDirectory", c->dirs[1].n > 0},
+             {"CacheDirectory", c->dirs[2].n > 0}, {"LogsDirectory", c->dirs[3].n > 0},
+             {"ConfigurationDirectory", c->dirs[4].n > 0}, {"PassEnvironment", c->pass_environment.n > 0},
+             {"UnsetEnvironment", c->unset_environment.n > 0}};
+    for (size_t i = 0; i < sizeof l / sizeof *l; i++)
+        if (l[i].set)
+            sv_add_unique(&c->ignored, l[i].k);
+    for (int i = 0; i < c->unenforced.n; i++)
+        sv_add_unique(&c->ignored, c->unenforced.v[i]);
+    for (int i = 0; i < SD_NLIMITS; i++)
+        if (c->limits[i].set) {
+            char k[32];
+            snprintf(k, sizeof k, "Limit%s", sd_limit_names[i]);
+            sv_add_unique(&c->ignored, k);
+        }
+}
+
+/* wave25 25-S (system mode): the unit an alias names (a link whose file has another unit
+ * name: default.target -> graphical.target, display-manager.service -> sddm.service), into
+ * `out`; `name` itself if it is none. */
+static void alias_of(const char *name, char *out, size_t len) {
+    char cur[256];
+    snprintf(cur, sizeof cur, "%s", name);
+    char dirs[32][300];
+    int nd = search_path(dirs, 32);
+    for (int depth = 0; depth < 4; depth++) {
+        int moved = 0;
+        for (int i = 0; i < nd; i++) {
+            char f[600], t[600];
+            struct stat st;
+            snprintf(f, sizeof f, "%s/%s", dirs[i], cur);
+            if (lstat(f, &st) < 0)
+                continue;
+            ssize_t n = S_ISLNK(st.st_mode) ? readlink(f, t, sizeof t - 1) : -1;
+            if (n > 0) {
+                t[n] = 0;
+                const char *b = strrchr(t, '/');
+                b = b ? b + 1 : t;
+                /* (a template behind an instance's link is no alias; nor /dev/null: masked) */
+                if (strcmp(b, cur) && strcmp(t, "/dev/null") && sd_name_valid(b) && !strcmp(sd_suffix(b), sd_suffix(cur)) &&
+                    !strstr(b, "@.")) {
+                    snprintf(cur, sizeof cur, "%s", b);
+                    moved = 1;
+                }
+            }
+            break;
+        }
+        if (!moved)
+            break;
+    }
+    snprintf(out, len, "%s", cur);
+}
+
+/* The group of unit `u`: app.slice/NAME (user), SLICE/NAME with Slice= or system.slice
+ * (system). */
+static void unit_rel(struct unit *u) {
+    if (!sysmode || u->kind == K_SCOPE || u->scope)
+        return;
+    char sl[300] = "";
+    const char *slice = u->has_cfg && u->cfg.slice ? u->cfg.slice : "system.slice";
+    if (slice_rel(slice, sl, sizeof sl) < 0 || !*sl)
+        snprintf(sl, sizeof sl, "system.slice");
+    snprintf(u->slice, sizeof u->slice, "%s", slice);
+    snprintf(u->rel, sizeof u->rel, "%s/%s", sl, u->name);
 }
 
 /* Finds unit `name`, reading its files the first time (and again when they changed while it
  * is not running). Its index, or -1 for a bad name or a full table. */
+static int test_no_reread; /* (tests/hydra-systemd-system: units made from text stay as made) */
+
 static int load_unit(const char *name) {
     if (!sd_name_valid(name))
         return -1;
+    char canon[256];
+    if (sysmode) {
+        alias_of(name, canon, sizeof canon);
+        name = canon;
+    }
     int s = unit_by_name(name);
     if (s >= 0) {
         struct unit *u = &units[s];
@@ -1185,7 +1336,7 @@ static int load_unit(const char *name) {
             return s;
         /* (read again while idle: no daemon-reload is needed after an edit, since
          * systemctl's enable and edit ran without a manager to tell) */
-        if ((u->state == S_INACTIVE || u->state == S_FAILED) && u->job == J_NONE && u->phase == P_NONE)
+        if ((u->state == S_INACTIVE || u->state == S_FAILED) && u->job == J_NONE && u->phase == P_NONE && !test_no_reread)
             read_unit_files(u);
         return s;
     }
@@ -1198,6 +1349,10 @@ static int load_unit(const char *name) {
     snprintf(u->rel, sizeof u->rel, "%s", rel);
     if (u->kind != K_SCOPE)
         read_unit_files(u);
+    if (sysmode) {
+        unit_rel(u);
+        classify(u);
+    }
     unit_signal("UnitNew", u);
     return s;
 }
@@ -1308,6 +1463,10 @@ static void rotate_running_log(const struct unit *u) {
 static const char *sub_state(const struct unit *u) {
     if (u->kind == K_SCOPE)
         return "running";
+    if (u->hclass == HC_PROVIDED && u->state == S_ACTIVE)
+        return u->kind == K_SERVICE ? "running" : u->kind == K_SOCKET ? "listening" : "active";
+    if (u->kind == K_SOCKET)
+        return u->state == S_ACTIVE ? (u->nsock ? "listening" : "active") : u->state == S_FAILED ? "failed" : "dead";
     if (u->kind != K_SERVICE)
         return u->state == S_ACTIVE ? "active" : u->state == S_FAILED ? "failed" : "dead";
     switch (u->phase) {
@@ -1461,7 +1620,7 @@ static int add_start_jobs(int s, unsigned txn, int login, int depth, int manual,
         struct strv l = {0};
         pulled(u, req, &l);
         for (int i = 0; i < l.n; i++) {
-            if (!sd_name_valid(l.v[i]) || (login && sd_login_skipped(l.v[i], &login_skip)))
+            if (!sd_name_valid(l.v[i]) || (login && (sysmode ? sys_boot_skipped(l.v[i]) : sd_login_skipped(l.v[i], &login_skip))))
                 continue;
             int d = load_unit(l.v[i]);
             if (d < 0)
@@ -1486,6 +1645,8 @@ static void add_stop_jobs(int s, unsigned txn, int depth, int manual) {
     if (depth > 32 || (u->job == J_STOP && u->txn == txn))
         return;
     add_job(u, J_STOP, txn, manual);
+    if (u->hclass == HC_PROVIDED)
+        return; /* (nothing stops: what needs it goes on) */
     for (int i = 0; i < MAX_UNITS; i++) {
         struct unit *v = &units[i];
         if (!v->used || i == s || !v->has_cfg || (v->state == S_INACTIVE || v->state == S_FAILED))
@@ -1502,17 +1663,30 @@ static void begin_reload(struct unit *u);
 
 /* Whether unit `u`'s waiting job may begin: no unit it is ordered after has a start job still
  * to finish (a start), no unit ordered after it has a stop job still to finish (a stop). */
+/* Whether unit `a` is ordered after unit `b`: After=/Before=, and (system mode) a service
+ * after the socket units that activate it, as systemd adds. */
+static int ordered_after(const struct unit *a, const struct unit *b) {
+    if (sd_after(a->has_cfg ? &a->cfg : NULL, a->name, b->has_cfg ? &b->cfg : NULL, b->name))
+        return 1;
+    if (sysmode && b->kind == K_SOCKET && a->kind == K_SERVICE) {
+        if (b->has_cfg && b->cfg.service)
+            return !strcmp(b->cfg.service, a->name);
+        size_t n = strlen(b->name) - 7, m = strlen(a->name) - 8;
+        return n == m && !strncmp(a->name, b->name, n);
+    }
+    return 0;
+}
+
 static int job_ready(const struct unit *u) {
     for (int i = 0; i < MAX_UNITS; i++) {
         const struct unit *v = &units[i];
         if (!v->used || v == u || v->job == J_NONE)
             continue;
-        const struct unitcfg *uc = u->has_cfg ? &u->cfg : NULL, *vc = v->has_cfg ? &v->cfg : NULL;
         if ((u->job == J_START || (u->job == J_RESTART && u->stop_after)) && (v->job == J_START || v->job == J_RESTART) &&
-            sd_after(uc, u->name, vc, v->name))
+            ordered_after(u, v))
             return 0;
         if ((u->job == J_STOP || (u->job == J_RESTART && !u->stop_after)) && (v->job == J_STOP || v->job == J_RESTART) &&
-            sd_after(vc, v->name, uc, u->name))
+            ordered_after(v, u))
             return 0;
     }
     return 1;
@@ -1601,9 +1775,26 @@ static void run_jobs(void) {
     }
 }
 
+#include "sdsystem.h"
+
 /* ---------- processes ---------- */
 
-static void build_env(struct unit *u, struct strv *out, int with_mainpid) {
+/* Sets `kv` (NAME=value) in `out`, replacing NAME's value. */
+static void env_put(struct strv *out, const char *kv) {
+    const char *eq = strchr(kv, '=');
+    if (!eq)
+        return;
+    size_t kl = eq - kv + 1;
+    for (int k = 0; k < out->n; k++)
+        if (!strncmp(out->v[k], kv, kl)) {
+            free(out->v[k]);
+            out->v[k] = strdup(kv);
+            return;
+        }
+    sv_add(out, kv);
+}
+
+static void build_env(struct unit *u, struct strv *out, int with_mainpid, const struct sys_exec *x) {
     struct passwd *pw = getpwuid(my_uid);
     const char *base[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", NULL};
     for (int i = 0; base[i]; i++)
@@ -1614,6 +1805,29 @@ static void build_env(struct unit *u, struct strv *out, int with_mainpid) {
     } own[] = {{"HOME", home_dir()}, {"USER", pw ? pw->pw_name : ""}, {"LOGNAME", pw ? pw->pw_name : ""},
                {"SHELL", pw ? pw->pw_shell : "/bin/sh"}, {"XDG_RUNTIME_DIR", runtime_dir}, {"LANG", getenv("LANG")},
                {"DBUS_SESSION_BUS_ADDRESS", getenv("DBUS_SESSION_BUS_ADDRESS")}};
+    if (sysmode) {
+        /* (system services: HOME, USER and the rest only with User=, as systemd) */
+        int named = x && x->set_ids && u->cfg.user;
+        own[0].v = named ? x->home : NULL;
+        own[1].v = own[2].v = named ? x->user : NULL;
+        own[3].v = named ? x->shell : NULL;
+        own[4].v = own[6].v = NULL;
+        for (int i = 0; i < u->cfg.pass_environment.n; i++) {
+            const char *v = getenv(u->cfg.pass_environment.v[i]);
+            if (v) {
+                snprintf(kv, sizeof kv, "%s=%s", u->cfg.pass_environment.v[i], v);
+                sv_add(out, kv);
+            }
+        }
+        for (int k = 0; k < SD_NDIRS; k++) {
+            if (!u->cfg.dirs[k].n)
+                continue;
+            size_t o = (size_t)snprintf(kv, sizeof kv, "%s=", sd_dir_envs[k]);
+            for (int i = 0; i < u->cfg.dirs[k].n && o < sizeof kv; i++)
+                o += (size_t)snprintf(kv + o, sizeof kv - o, "%s%s/%s", i ? ":" : "", sd_dir_roots[k], u->cfg.dirs[k].v[i]);
+            sv_add(out, kv);
+        }
+    }
     for (size_t i = 0; i < sizeof own / sizeof *own; i++)
         if (own[i].v && *own[i].v) {
             snprintf(kv, sizeof kv, "%s=%s", own[i].k, own[i].v);
@@ -1674,17 +1888,54 @@ static void build_env(struct unit *u, struct strv *out, int with_mainpid) {
             sv_add(out, extra.v[i]);
     }
     sv_free(&extra);
+    /* UnsetEnvironment=: NAME or NAME=value */
+    for (int i = 0; i < u->cfg.unset_environment.n; i++) {
+        const char *x2 = u->cfg.unset_environment.v[i];
+        int exact = strchr(x2, '=') != NULL;
+        size_t n = strlen(x2);
+        for (int k = 0; k < out->n; k++)
+            if (exact ? !strcmp(out->v[k], x2) : !strncmp(out->v[k], x2, n) && out->v[k][n] == '=') {
+                free(out->v[k]);
+                out->v[k] = out->v[--out->n];
+                out->v[out->n] = NULL;
+                k--;
+            }
+    }
 }
 
 /* Starts command `line` of unit `u` (list `list`); `main` marks the main process. Its PID,
  * or -1 (the reason in the unit's log; `*exec_errno` the exec's errno when it failed). */
 static pid_t spawn(struct unit *u, const char *line, int list, int *exec_errno) {
     struct strv e = {0};
-    build_env(u, &e, list == C_STOP || list == C_STOPPOST || list == C_RELOAD);
+    struct sys_exec x;
+    memset(&x, 0, sizeof x);
+    *exec_errno = 0;
+    if (sysmode) {
+        if (sys_ids(u, &x) < 0) {
+            *exec_errno = ESRCH;
+            return -1;
+        }
+        sys_make_dirs(u, &x);
+    }
+    build_env(u, &e, list == C_STOP || list == C_STOPPOST || list == C_RELOAD, &x);
+    /* (system mode: the listening sockets of the socket units that activate it) */
+    int sfds[MAX_SOCK_FDS], nsfd = 0;
+    char snames[MAX_SOCK_FDS][64];
+    if (sysmode && u->kind == K_SERVICE)
+        nsfd = service_sockets(u, sfds, snames, MAX_SOCK_FDS);
+    if (nsfd) {
+        char kv[1200];
+        size_t o = (size_t)snprintf(kv, sizeof kv, "LISTEN_FDNAMES=");
+        for (int i = 0; i < nsfd && o < sizeof kv; i++)
+            o += (size_t)snprintf(kv + o, sizeof kv - o, "%s%s", i ? ":" : "", snames[i]);
+        env_put(&e, kv);
+        snprintf(kv, sizeof kv, "LISTEN_FDS=%d", nsfd);
+        env_put(&e, kv);
+        env_put(&e, "LISTEN_PID=0000000000");
+    }
     const char *path = sd_getenv(e.v, "PATH", 4);
     struct sd_cmd cmd;
     char err[300];
-    *exec_errno = 0;
     if (sd_parse_cmd(line, e.v, path, &cmd, err, sizeof err) < 0) {
         ulog(u, "%s=%s: %s", cmd_names[list], line, err);
         sv_free(&e);
@@ -1696,13 +1947,40 @@ static pid_t spawn(struct unit *u, const char *line, int list, int *exec_errno) 
     const char *w = u->cfg.working_directory;
     if (w && *w == '-')
         wd_opt = 1, w++;
-    if (!w || !*w || !strcmp(w, "~"))
+    if (sysmode && (!w || !*w))
+        snprintf(wd, sizeof wd, "/");
+    else if (sysmode && !strcmp(w, "~"))
+        snprintf(wd, sizeof wd, "%s", x.home);
+    else if (!w || !*w || !strcmp(w, "~"))
         snprintf(wd, sizeof wd, "%s", home_dir());
     else
         snprintf(wd, sizeof wd, "%s", w);
     char lf[600];
     log_file(u, lf, sizeof lf);
     mkdir(log_dir, 0700);
+    /* StandardOutput=/StandardError= (null, file:, append:, truncate:; the rest: the log) */
+    char outp[2][600] = {"", ""};
+    int outfl[2] = {0, 0}, outnull[2] = {0, 0};
+    const char *so[2] = {u->cfg.std_output, u->cfg.std_error};
+    for (int k = 0; k < 2; k++) {
+        const char *v = so[k];
+        if (!v || (k == 1 && !strcmp(v, "inherit")))
+            continue;
+        if (!strcmp(v, "null"))
+            outnull[k] = 1;
+        else if (!strncmp(v, "file:", 5))
+            snprintf(outp[k], sizeof outp[k], "%s", v + 5), outfl[k] = O_WRONLY | O_CREAT;
+        else if (!strncmp(v, "append:", 7))
+            snprintf(outp[k], sizeof outp[k], "%s", v + 7), outfl[k] = O_WRONLY | O_CREAT | O_APPEND;
+        else if (!strncmp(v, "truncate:", 9))
+            snprintf(outp[k], sizeof outp[k], "%s", v + 9), outfl[k] = O_WRONLY | O_CREAT | O_TRUNC;
+    }
+    /* (StandardError= unset or inherit: as StandardOutput=) */
+    if (!u->cfg.std_error || !strcmp(u->cfg.std_error, "inherit")) {
+        snprintf(outp[1], sizeof outp[1], "%s", outp[0]);
+        outfl[1] = outfl[0] & ~O_TRUNC;
+        outnull[1] = outnull[0];
+    }
     int rel_pipe[2], st_pipe[2];
     if (pipe2(rel_pipe, O_CLOEXEC) < 0 || pipe2(st_pipe, O_CLOEXEC) < 0) {
         ulog(u, "pipe: %s", strerror(errno));
@@ -1730,21 +2008,64 @@ static pid_t spawn(struct unit *u, const char *line, int list, int *exec_errno) 
             dup2(out, 1);
             dup2(out, 2);
         }
-        int keep = st_pipe[1];
-        for (int fd = 3; fd < 1024; fd++)
-            if (fd != keep)
+        for (int k = 0; k < 2; k++) {
+            int fd = outnull[k] ? open("/dev/null", O_WRONLY) : outp[k][0] ? open(outp[k], outfl[k] | O_NOCTTY, 0644) : -1;
+            if (outp[k][0] && fd < 0)
+                dprintf(2, "hydra-systemd: %s: %s: %s\n", u->name, outp[k], strerror(errno));
+            if (fd >= 0) {
+                dup2(fd, k + 1);
                 close(fd);
+            }
+        }
+        /* (the status pipe and the sockets go up out of the way, then the sockets to 3...) */
+        int keep = fcntl(st_pipe[1], F_DUPFD_CLOEXEC, 900);
+        int hi[MAX_SOCK_FDS];
+        for (int i = 0; i < nsfd; i++)
+            hi[i] = fcntl(sfds[i], F_DUPFD_CLOEXEC, 901 + i);
+        for (int fd = 3; fd < 1024; fd++) {
+            int mine = fd == keep;
+            for (int i = 0; i < nsfd; i++)
+                mine |= fd == hi[i];
+            if (!mine)
+                close(fd);
+        }
+        for (int i = 0; i < nsfd; i++) {
+            dup2(hi[i], 3 + i);
+            close(hi[i]);
+        }
+        for (int i = 0; nsfd && i < e.n; i++)
+            if (!strncmp(e.v[i], "LISTEN_PID=", 11))
+                snprintf(e.v[i], 22, "LISTEN_PID=%d", (int)getpid());
         int code = 200; /* EXIT_CHDIR */
         if (chdir(wd) < 0 && !wd_opt)
             goto fail;
-        umask(022);
+        umask(u->cfg.umask >= 0 ? (mode_t)u->cfg.umask : 022);
+        if (sysmode) {
+            int c2 = sys_child_setup(u, &x, cmd.flags);
+            if (c2) {
+                code = c2;
+                errno = EPERM;
+                goto fail;
+            }
+            /* (a WorkingDirectory= the new user may enter now) */
+            if (chdir(wd) < 0 && !wd_opt) {
+                code = 200;
+                goto fail;
+            }
+        } else {
+            if (u->cfg.nice_set && setpriority(PRIO_PROCESS, 0, u->cfg.nice) < 0)
+                dprintf(2, "hydra-systemd-user: %s: Nice=%d: %s\n", u->name, u->cfg.nice, strerror(errno));
+            if (u->cfg.no_new_privileges)
+                prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        }
         code = 203; /* EXIT_EXEC */
         execve(cmd.path, cmd.argv, e.v);
     fail:;
         int en = errno;
         if (write(keep, &en, sizeof en) < 0) {
         }
-        fprintf(stderr, "hydra-systemd-user: %s: %s: %s\n", u->name, code == 200 ? wd : cmd.path, strerror(en));
+        if (code == 200 || code == 203)
+            fprintf(stderr, "hydra-systemd-user: %s: %s: %s\n", u->name, code == 200 ? wd : cmd.path, strerror(en));
         _exit(code);
     }
     close(rel_pipe[0]);
@@ -1834,7 +2155,7 @@ static void finish_stop(struct unit *u);
 
 static unsigned long long timeout_of(unsigned long long us) {
     if (logging_out)
-        return LOGOUT_STOP_US < us ? LOGOUT_STOP_US : us;
+        return stop_budget_us < us ? stop_budget_us : us;
     return us;
 }
 
@@ -1844,6 +2165,8 @@ static void set_deadline(struct unit *u, unsigned long long us) {
 
 /* Whether ConditionPathExists= and friends hold (others are taken as true). */
 static int conditions_hold(struct unit *u) {
+    int ntrig = 0, trig_ok = 0;
+    const char *trig_first = NULL;
     for (int i = 0; i < u->cfg.conditions.n; i++) {
         const char *c = u->cfg.conditions.v[i];
         const char *eq = strchr(c, '=');
@@ -1859,7 +2182,6 @@ static int conditions_hold(struct unit *u) {
             trig = 1, v++;
         if (*v == '!')
             neg = 1, v++;
-        (void)trig;
         struct stat st;
         int r = -1;
         if (!strcmp(k, "PathExists"))
@@ -1889,20 +2211,65 @@ static int conditions_hold(struct unit *u) {
             const char *val = sd_getenv(env, v, eqv ? (size_t)(eqv - v) : strlen(v));
             r = eqv ? val && !strcmp(val, eqv + 1) : val != NULL;
         }
-        if (r < 0)
+        if (r < 0 && sysmode)
+            r = sys_condition(k, v);
+        if (r < 0) {
+            if (trig)
+                ntrig++, trig_ok = 1; /* (unknown: taken as true) */
             continue;
+        }
         if (neg)
             r = !r;
+        if (trig) {
+            /* (triggering conditions: one of them is enough) */
+            ntrig++;
+            trig_ok |= r;
+            if (!trig_first)
+                trig_first = c;
+            continue;
+        }
         if (!r) {
             ulog(u, "%s was skipped because of an unmet condition check (%s).", u->desc, c);
             return 0;
         }
     }
+    if (ntrig && !trig_ok) {
+        ulog(u, "%s was skipped because no trigger condition checks were met (%s ...).", u->desc, trig_first ? trig_first : "");
+        return 0;
+    }
     return 1;
 }
 
 static void begin_start(struct unit *u) {
-    if (u->kind == K_TARGET || u->kind == K_OTHER) {
+    if (sysmode && u->hclass == HC_PROVIDED) {
+        logmsg("%s: provided by Hydra (%s): nothing to start", u->name, u->provided_by);
+        if (u->state != S_ACTIVE)
+            set_state(u, S_ACTIVE);
+        finish_job(u, "done");
+        return;
+    }
+    if (sysmode && u->hclass == HC_NOTRUN && u->kind != K_TARGET) {
+        ulog(u, "%s: not run on Hydra (%s)", u->name, u->provided_by);
+        logmsg("%s: not run on Hydra (%s)", u->name, u->provided_by);
+        finish_job(u, "done");
+        return;
+    }
+    if (sysmode && u->kind == K_SOCKET) {
+        if (u->state == S_ACTIVE) {
+            finish_job(u, "done");
+            return;
+        }
+        u->condition_ts = real_us();
+        if (!conditions_hold(u)) {
+            u->condition_result = 0;
+            finish_job(u, "done");
+            return;
+        }
+        u->condition_result = 1;
+        start_socket(u);
+        return;
+    }
+    if (u->kind == K_TARGET || u->kind == K_OTHER || u->kind == K_SOCKET) {
         if (u->kind == K_TARGET) {
             set_state(u, S_ACTIVE);
             ulog(u, "Reached target %s.", u->desc);
@@ -1970,9 +2337,49 @@ static void begin_start(struct unit *u) {
     u->status_text[0] = 0;
     memset(&u->main_rec, 0, sizeof u->main_rec);
     for (int i = 0; i < u->cfg.ignored.n; i++)
-        ulog(u, "%s=: not supported by Hydra's user manager, ignored", u->cfg.ignored.v[i]);
+        ulog(u, "%s=: not supported by Hydra's %s manager, ignored", u->cfg.ignored.v[i], sysmode ? "system" : "user");
     if (u->cfg.type == SD_NOTIFY && notify_fd < 0)
         ulog(u, "Type=notify: no notification socket, started as Type=simple");
+    if (sysmode) {
+        unit_rel(u);
+        /* (a D-Bus service whose name is owned already: its program runs, started by the
+         * bus or by Hydra) */
+        if (u->cfg.type == SD_DBUS && u->cfg.bus_name && !u->reached_running && dbus_bus_name_has_owner(bus, u->cfg.bus_name, NULL)) {
+            logmsg("%s: %s is owned already: taken as running (provided)", u->name, u->cfg.bus_name);
+            u->hclass = HC_PROVIDED;
+            snprintf(u->provided_by, sizeof u->provided_by, "the program that owns %s", u->cfg.bus_name);
+            snprintf(u->status_text, sizeof u->status_text, "provided by Hydra: %s", u->provided_by);
+            u->phase = P_NONE;
+            set_state(u, S_ACTIVE);
+            finish_job(u, "done");
+            return;
+        }
+        /* the sandbox: what is not enforced is said, every start */
+        struct strv un = {0};
+        sys_unenforced(u, &un);
+        u->nunenforced = un.n;
+        if (un.n) {
+            char list[1500];
+            size_t o = 0;
+            int refused = 0;
+            for (int i = 0; i < un.n && o < sizeof list; i++) {
+                o += (size_t)snprintf(list + o, sizeof list - o, "%s%s=", i ? ", " : "", un.v[i]);
+                refused |= sandbox_strict && !sv_has(&sandbox_allow, un.v[i]);
+            }
+            ulog(u, "Sandboxing not enforced by Hydra: %s (the service runs with less isolation than its unit asks for)", list);
+            logmsg("%s: sandboxing not enforced: %s", u->name, list);
+            if (refused) {
+                ulog(u, "Sandboxing=strict (/etc/hydra/systemd-system.conf): not started");
+                snprintf(u->result, sizeof u->result, "resources");
+                u->phase = P_NONE;
+                set_state(u, S_FAILED);
+                finish_job(u, "failed");
+                sv_free(&un);
+                return;
+            }
+        }
+        sv_free(&un);
+    }
     ulog(u, "Starting %s...", u->desc);
     set_state(u, S_ACTIVATING);
     /* (a oneshot has no start time-out unless one is set, as systemd's) */
@@ -2009,6 +2416,10 @@ static void start_main(struct unit *u) {
         return;
     }
     int t = u->cfg.type;
+    if (sysmode && t == SD_DBUS && u->cfg.bus_name) {
+        u->dbus_wait = 1; /* (running once the name has an owner: tick) */
+        return;
+    }
     if (t == SD_SIMPLE || t == SD_EXEC || t == SD_IDLE || t == SD_DBUS || (t == SD_NOTIFY && notify_fd < 0))
         enter_running(u);
     /* forking: when the first process exits; oneshot: when each exits; notify: READY=1 */
@@ -2100,6 +2511,21 @@ static void enter_running(struct unit *u) {
 static void begin_stop(struct unit *u, const char *result) {
     if (result && !strcmp(u->result, "success"))
         snprintf(u->result, sizeof u->result, "%s", result);
+    u->dbus_wait = 0;
+    if (sysmode && u->hclass == HC_PROVIDED) {
+        logmsg("%s: provided by Hydra (%s): not stopped", u->name, u->provided_by);
+        if (u->job == J_STOP)
+            finish_job(u, "done");
+        else if (u->job == J_RESTART) {
+            u->stop_after = 1;
+            u->job_waiting = 1;
+        }
+        return;
+    }
+    if (sysmode && u->kind == K_SOCKET) {
+        stop_socket(u);
+        return;
+    }
     if (u->kind != K_SERVICE) {
         set_state(u, S_INACTIVE);
         if (u->kind == K_TARGET)
@@ -2157,6 +2583,9 @@ static void begin_reload(struct unit *u) {
 
 /* Everything has stopped: inactive, failed, or (Restart=) a restart planned. */
 static void finish_stop(struct unit *u) {
+    if (sysmode)
+        sys_remove_dirs(u, u->job == J_RESTART || (!logging_out && u->job != J_STOP && sd_should_restart(&u->cfg, u->result, u->main_rec.code, u->main_rec.status)));
+    u->dbus_wait = 0;
     u->pidfile_tries = 0;
     u->control_pid = 0;
     u->main_pid = 0;
@@ -2380,6 +2809,12 @@ static void tick(void) {
             continue;
         if (rot && u->phase != P_NONE)
             rotate_running_log(u);
+        /* Type=dbus: running once its name has an owner */
+        if (u->dbus_wait && u->phase == P_MAIN && u->cfg.bus_name && dbus_bus_name_has_owner(bus, u->cfg.bus_name, NULL)) {
+            u->dbus_wait = 0;
+            enter_running(u);
+            continue;
+        }
         /* a PID file not there when the starting process exited (a daemon that forks
          * twice writes it later): looked for once a second, PIDFILE_TRIES times */
         if (u->pidfile_tries > 0 && u->main_pid == 0 && (u->phase == P_POST || u->phase == P_RUNNING) && u->cfg.pid_file) {
@@ -2469,8 +2904,8 @@ static int next_timeout(void) {
         const struct unit *u = &units[i];
         if (!u->used)
             continue;
-        if (u->phase == P_SIGTERM || u->phase == P_SIGKILL || u->pidfile_tries > 0)
-            stopping = 1; /* (also: a PID file still looked for, once a second) */
+        if (u->phase == P_SIGTERM || u->phase == P_SIGKILL || u->pidfile_tries > 0 || u->dbus_wait)
+            stopping = 1; /* (also: a PID file still looked for, once a second; a bus name) */
         if (u->deadline && (!best || u->deadline < best))
             best = u->deadline;
     }
@@ -2574,6 +3009,25 @@ static void open_notify_socket(void) {
         return;
     }
     setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &one, sizeof one);
+    /* wave25 25-S: a datagram sent to it must arrive (Hydra's Unix sockets had no unconnected
+     * datagrams before wave 25); else Type=notify services start as Type=simple, said once
+     * here and at each start, instead of hanging until their start time-out */
+    int t = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int sent = t >= 0 && sendto(t, "X_HYDRA_SELFTEST=1", 18, MSG_NOSIGNAL, (struct sockaddr *)&sa, sizeof sa) == 18;
+    int en = errno;
+    char b[64];
+    int got = sent && recv(fd, b, sizeof b, MSG_DONTWAIT) == 18;
+    if (t >= 0)
+        close(t);
+    if (!got) {
+        logmsg("the notification socket %s takes no datagrams (%s): Type=notify services start as Type=simple", notify_path,
+               sent ? "nothing arrived" : strerror(en));
+        close(fd);
+        unlink(notify_path);
+        return;
+    }
+    if (sysmode)
+        chmod(notify_path, 0777); /* (services running as other users notify too) */
     notify_fd = fd;
 }
 
@@ -2802,7 +3256,7 @@ static const char *const service_props[] = {"Type", "Restart", "PIDFile", "Resta
                                             "ExecMainExitTimestamp", "ExecMainExitTimestampMonotonic", "ExecMainPID", "ExecMainCode",
                                             "ExecMainStatus", "ExecStartPre", "ExecStart", "ExecStartPost", "ExecStop", "ExecStopPost",
                                             "ExecReload", "Slice", "ControlGroup", "Environment", "WorkingDirectory", "KillMode",
-                                            "KillSignal", "BusName", NULL};
+                                            "KillSignal", "BusName", "User", "Group", "HydraSandboxNotEnforced", NULL};
 
 /* Appends property `name` of `iface` (unit `s`, or -1 for the manager) as a variant; 0 if
  * there is no such property. */
@@ -2811,7 +3265,7 @@ static int append_property(DBusMessageIter *it, const char *iface, int s, const 
         if (strcmp(iface, MANAGER_IFACE))
             return 0;
         if (!strcmp(name, "Version"))
-            variant_string(it, VERSION);
+            variant_string(it, sysmode ? "255" : VERSION);
         else if (!strcmp(name, "Features") || !strcmp(name, "Virtualization") || !strcmp(name, "Tainted"))
             variant_string(it, "");
         else if (!strcmp(name, "Architecture"))
@@ -2819,7 +3273,7 @@ static int append_property(DBusMessageIter *it, const char *iface, int s, const 
         else if (!strcmp(name, "SystemState"))
             variant_string(it, logging_out ? "stopping" : n_failed() ? "degraded" : "running");
         else if (!strcmp(name, "ControlGroup"))
-            variant_string(it, base_rel);
+            variant_string(it, sysmode ? "/" : base_rel);
         else if (!strcmp(name, "Environment"))
             variant_strings(it, env, nenv);
         else if (!strcmp(name, "NNames")) {
@@ -3071,6 +3525,14 @@ static int append_property(DBusMessageIter *it, const char *iface, int s, const 
             variant_string(it, sd_kill_names[c ? c->kill_mode : 0]);
         else if (!strcmp(name, "KillSignal"))
             variant_i32(it, c ? c->kill_signal : SIGTERM);
+        else if (!strcmp(name, "HydraSandboxNotEnforced")) {
+            struct strv l = {0};
+            if (c && sysmode)
+                sys_unenforced(u, &l);
+            variant_strv(it, &l);
+            sv_free(&l);
+        } else if (!strcmp(name, "User") || !strcmp(name, "Group"))
+            variant_string(it, c ? (name[0] == 'U' ? c->user : c->group) : "");
         else {
             for (int k = 0; k < C_N; k++)
                 if (!strcmp(name, cmd_names[k])) {
@@ -3393,6 +3855,13 @@ static DBusMessage *unit_job(DBusMessage *m, const char *member) {
         reply_job(m, u->name);
         return NULL;
     }
+    /* (a package upgrade's restart of a baseline unit that is not running: left alone) */
+    if (sysmode && (type == J_START || type == J_RESTART) && (u->state == S_INACTIVE || u->state == S_FAILED) &&
+        sys_boot_skipped(u->name) && from_package_script(sender_pid(m))) {
+        logmsg("%s %s from a package script: the unit is in the baseline (enabled before Hydra's manager) and not running: left alone", member, u->name);
+        reply_job(m, u->name);
+        return NULL;
+    }
     if (type != J_STOP && u->load != L_LOADED) {
         if (u->load == L_NOT_FOUND)
             return error(m, "org.freedesktop.systemd1.NoSuchUnit", "Unit %s not found.", u->name);
@@ -3600,6 +4069,21 @@ static DBusMessage *handle_manager(DBusMessage *m, const char *member) {
         dbus_message_append_args(r, DBUS_TYPE_STRING, &f, DBUS_TYPE_INVALID);
         return r;
     }
+    DBusMessage *ir = install_call(m, member);
+    if (ir)
+        return ir;
+    if (!strcmp(member, "GetDefaultTarget"))
+        return get_default_target(m);
+    if (!strcmp(member, "GetUnitFileLinks")) {
+        DBusMessage *r = dbus_message_new_method_return(m);
+        DBusMessageIter it, arr;
+        dbus_message_iter_init_append(r, &it);
+        dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "s", &arr);
+        dbus_message_iter_close_container(&it, &arr);
+        return r;
+    }
+    if (sysmode && (!strcmp(member, "ListUnitFilesByPatterns") || !strcmp(member, "ListUnitFiles")))
+        return sys_list_unit_files(m, member);
     if (!strcmp(member, "ListUnitFilesByPatterns") || !strcmp(member, "ListUnitFiles")) {
         /* No unit files: startplasma then keeps its own (non-systemd) start (systemctl
          * lists unit files itself: there is no /run/systemd/system) */
@@ -3610,7 +4094,7 @@ static DBusMessage *handle_manager(DBusMessage *m, const char *member) {
         dbus_message_iter_close_container(&it, &arr);
         return r;
     }
-    if (!strcmp(member, "HydraGraphical")) {
+    if (!strcmp(member, "HydraGraphical") && !sysmode) {
         /* hydra-systemd-user --graphical / --graphical-end (b: started) */
         dbus_bool_t on = 1;
         dbus_message_get_args(m, NULL, DBUS_TYPE_BOOLEAN, &on, DBUS_TYPE_INVALID);
@@ -3622,7 +4106,7 @@ static DBusMessage *handle_manager(DBusMessage *m, const char *member) {
             stop_all("graphical-session.target");
         return dbus_message_new_method_return(m);
     }
-    return error(m, DBUS_ERROR_UNKNOWN_METHOD, "Hydra's user manager does not provide %s", member);
+    return error(m, DBUS_ERROR_UNKNOWN_METHOD, "Hydra's %s manager does not provide %s", sysmode ? "system" : "user", member);
 }
 
 static const char introspect_manager[] =
@@ -3714,6 +4198,14 @@ static DBusHandlerResult on_message(DBusConnection *c, DBusMessage *m, void *dat
             send_reply(error(m, DBUS_ERROR_UNKNOWN_OBJECT, "Unknown object %s", path));
         cur_conn = NULL;
         return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    /* wave25 25-S: on the system bus, what changes something needs root or polkit's yes */
+    if (sysmode && c == bus && !pk_authorized && manager && (!iface || !strcmp(iface, MANAGER_IFACE))) {
+        const char *action = pk_action(member);
+        if (action && pk_check(m, action)) {
+            cur_conn = NULL;
+            return DBUS_HANDLER_RESULT_HANDLED;
+        }
     }
     DBusMessage *r;
     if (iface && !strcmp(iface, DBUS_INTERFACE_INTROSPECTABLE)) {
@@ -3852,10 +4344,88 @@ static void read_skip_file(void) {
     free(t);
 }
 
+/* wave25 25-S: the socket units whose service is to start when a connection or datagram
+ * comes (its service not running, nor starting); their fds into `p` from `np`. */
+static int socket_watch(struct pollfd *p, int np, int max, int *owner) {
+    for (int i = 0; i < MAX_UNITS && np < max; i++) {
+        struct unit *u = &units[i];
+        if (!u->used || u->kind != K_SOCKET || u->state != S_ACTIVE || !u->nsock)
+            continue;
+        char sv[300];
+        socket_service(u, sv, sizeof sv);
+        int s = unit_by_name(sv);
+        if (s >= 0) {
+            struct unit *v = &units[s];
+            if (v->job != J_NONE || (v->state != S_INACTIVE && v->state != S_FAILED) || !strcmp(v->result, "start-limit-hit"))
+                continue;
+        }
+        for (int k = 0; k < u->nsock && np < max; k++) {
+            owner[np] = i;
+            p[np++] = (struct pollfd){.fd = u->sock_fd[k], .events = POLLIN};
+        }
+    }
+    return np;
+}
+
+/* A socket of unit `s` is readable: its service starts. */
+static void socket_triggered(int s) {
+    struct unit *u = &units[s];
+    char sv[300];
+    socket_service(u, sv, sizeof sv);
+    int d = load_unit(sv);
+    if (d < 0 || units[d].job != J_NONE)
+        return;
+    char err[300];
+    if (add_start_jobs(d, next_txn++, 0, 0, 0, err, sizeof err) < 0) {
+        ulog(u, "Failed to queue service startup job: %s", err);
+        return;
+    }
+    if (verbose)
+        logmsg("%s: activity: %s starts", u->name, sv);
+    run_jobs();
+}
+
+/* wave25 25-S: the system manager's start: its files, the bus name, the private and notify
+ * sockets, then /run/systemd/system (systemctl now talks to it) and default.target. */
+static int system_setup(void) {
+    if (getuid() != 0) {
+        logmsg("--system needs root");
+        return -1;
+    }
+    snprintf(runtime_dir, sizeof runtime_dir, "/run");
+    snprintf(state_dir, sizeof state_dir, "/run/hydra-systemd");
+    snprintf(log_dir, sizeof log_dir, "/var/log/hydra-systemd");
+    base_rel[0] = 0;
+    snprintf(base_abs, sizeof base_abs, CG);
+    stop_budget_us = 15000000ULL;
+    mkdir(state_dir, 0755);
+    mkdir(log_dir, 0700);
+    mkdir("/run/systemd", 0755);
+    read_patterns("/etc/hydra/systemd-system.skip", &sys_skip);
+    read_patterns("/etc/hydra/systemd-system.run", &sys_run);
+    read_system_conf();
+    load_baseline();
+    return 0;
+}
+
+static void system_ready(void) {
+    if (mkdir("/run/systemd/system", 0755) < 0 && errno != EEXIST)
+        logmsg("mkdir /run/systemd/system: %s", strerror(errno));
+    FILE *o = fopen(MARKER_FILE, "we");
+    if (o) {
+        fprintf(o, "%d\n", (int)getpid());
+        fclose(o);
+    }
+    logmsg("ready: systemctl talks to Hydra's system manager (pid %d)", (int)getpid());
+    login_start("default.target");
+}
+
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-v"))
             verbose = 1;
+        else if (!strcmp(argv[i], "--system"))
+            sysmode = 1;
         else if (!strcmp(argv[i], "--graphical"))
             return client(1);
         else if (!strcmp(argv[i], "--graphical-end"))
@@ -3865,34 +4435,47 @@ int main(int argc, char **argv) {
         verbose = 1;
     signal(SIGPIPE, SIG_IGN);
     my_uid = getuid();
+    if (sysmode && system_setup() < 0)
+        return 1;
+    if (sysmode && !sys_has_work()) {
+        logmsg("nothing to start: every enabled unit is in the baseline, provided by Hydra or not run on Hydra (Manager=on in /etc/hydra/systemd-system.conf keeps the manager running)");
+        return 0;
+    }
     srand((unsigned)(time(NULL) ^ getpid()));
     start_rt = real_us();
     start_mono = mono_us();
-    snprintf(base_rel, sizeof base_rel, "/user.slice/user-%u.slice/user@%u.service", my_uid, my_uid);
-    snprintf(base_abs, sizeof base_abs, CG "%s", base_rel);
+    if (!sysmode) {
+        snprintf(base_rel, sizeof base_rel, "/user.slice/user-%u.slice/user@%u.service", my_uid, my_uid);
+        snprintf(base_abs, sizeof base_abs, CG "%s", base_rel);
+    }
     /* The runtime directory holds the private socket, the logs and the notify socket: it
      * must be the user's own and writable by nobody else (no shared /tmp fallback, which
      * another user could have made first). Without it, /run/user/UID if that is fit. */
     const char *rt = getenv("XDG_RUNTIME_DIR");
-    if (rt && *rt)
+    if (sysmode)
+        ;
+    else if (rt && *rt)
         snprintf(runtime_dir, sizeof runtime_dir, "%s", rt);
     else
         snprintf(runtime_dir, sizeof runtime_dir, "/run/user/%u", my_uid);
     struct stat st;
-    if (lstat(runtime_dir, &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != my_uid || (st.st_mode & 022)) {
+    if (!sysmode && (lstat(runtime_dir, &st) < 0 || !S_ISDIR(st.st_mode) || st.st_uid != my_uid || (st.st_mode & 022))) {
         logmsg("runtime directory %s is missing or not the user's own (mode 0700 expected): not running", runtime_dir);
         return 1;
     }
-    snprintf(state_dir, sizeof state_dir, "%s/hydra-systemd", runtime_dir);
-    snprintf(log_dir, sizeof log_dir, "%s/log", state_dir);
-    mkdir(state_dir, 0700);
+    if (!sysmode) {
+        snprintf(state_dir, sizeof state_dir, "%s/hydra-systemd", runtime_dir);
+        snprintf(log_dir, sizeof log_dir, "%s/log", state_dir);
+        mkdir(state_dir, 0700);
+    }
     cgtrace("start");
-    if (stat(base_abs, &st) < 0)
+    if (!sysmode && stat(base_abs, &st) < 0)
         logmsg("%s is missing (made at login by hydra-logind): scopes will fail", base_abs);
-    own_tree = in_own_tree((unsigned)getpid());
+    own_tree = sysmode || in_own_tree((unsigned)getpid());
     /* (the daemons of Type=forking services become its children) */
     prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
-    read_skip_file();
+    if (!sysmode)
+        read_skip_file();
     if (pipe2(sigchld_pipe, O_CLOEXEC | O_NONBLOCK) < 0)
         return 1;
     struct sigaction sa = {.sa_handler = on_sigchld, .sa_flags = SA_RESTART | SA_NOCLDSTOP};
@@ -3903,18 +4486,22 @@ int main(int argc, char **argv) {
 
     DBusError err;
     dbus_error_init(&err);
-    bus = dbus_bus_get(DBUS_BUS_SESSION, &err);
+    bus = dbus_bus_get(sysmode ? DBUS_BUS_SYSTEM : DBUS_BUS_SESSION, &err);
     if (!bus) {
-        logmsg("cannot connect to the session bus: %s", err.message);
+        logmsg("cannot connect to the %s bus: %s", sysmode ? "system" : "session", err.message);
         return 1;
     }
     dbus_connection_set_exit_on_disconnect(bus, FALSE);
     dbus_connection_register_fallback(bus, "/org/freedesktop/systemd1", &vtable, NULL);
-    adopt("", 0);
+    if (sysmode)
+        adopt("system.slice", 1);
+    else
+        adopt("", 0);
     int r = dbus_bus_request_name(bus, BUS_NAME, DBUS_NAME_FLAG_DO_NOT_QUEUE, &err);
     if (r != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) {
         logmsg("cannot own %s: %s", BUS_NAME, dbus_error_is_set(&err) ? err.message : "name taken");
-        return 1;
+        /* (system: another manager runs; its supervisor is not to start this one again) */
+        return sysmode && r == DBUS_REQUEST_NAME_REPLY_EXISTS ? 0 : 1;
     }
     open_private_socket();
     open_notify_socket();
@@ -3923,7 +4510,10 @@ int main(int argc, char **argv) {
     int fd = -1;
     dbus_connection_get_unix_fd(bus, &fd);
     time_t last = 0;
-    check_login();
+    if (sysmode)
+        system_ready();
+    else
+        check_login();
     for (;;) {
         cur_conn = bus;
         while (dbus_connection_dispatch(bus) == DBUS_DISPATCH_DATA_REMAINS)
@@ -3954,7 +4544,8 @@ int main(int argc, char **argv) {
             if (!dbus_connection_get_unix_fd(sysbus, &sfd))
                 sfd = -1;
         }
-        struct pollfd p[5 + MAX_PRIV];
+        struct pollfd p[5 + MAX_PRIV + 64];
+        int powner[5 + MAX_PRIV + 64];
         int np = 0;
         p[np++] = (struct pollfd){.fd = fd, .events = POLLIN};
         p[np++] = (struct pollfd){.fd = sfd, .events = POLLIN};
@@ -3968,6 +4559,9 @@ int main(int argc, char **argv) {
             dbus_connection_get_unix_fd(priv[i], &pf);
             p[np++] = (struct pollfd){.fd = pf, .events = POLLIN};
         }
+        int nsockp = np;
+        if (sysmode)
+            np = socket_watch(p, np, 5 + MAX_PRIV + 64, powner);
         /* (emptied scopes and the user's sessions are looked at every 2 s; timers too) */
         int t = next_timeout();
         if (t < 0 || t > 2000)
@@ -3975,7 +4569,7 @@ int main(int argc, char **argv) {
         if (poll(p, np, t) < 0 && errno != EINTR)
             break;
         if (p[0].revents & (POLLHUP | POLLERR) || !dbus_connection_get_is_connected(bus)) {
-            logmsg("the session bus went away: every unit stops");
+            logmsg("the %s bus went away: every unit stops", sysmode ? "system" : "session");
             break;
         }
         if (sfd >= 0 && p[1].revents)
@@ -3993,6 +4587,14 @@ int main(int argc, char **argv) {
         for (int i = 0; i < npolled && i < npriv; i++)
             if (p[5 + i].revents)
                 dbus_connection_read_write(priv[i], 0);
+        for (int i = nsockp; i < np; i++)
+            if (p[i].revents & POLLIN) {
+                socket_triggered(powner[i]);
+                /* (one start for a unit with several sockets) */
+                for (int k = i + 1; k < np; k++)
+                    if (powner[k] == powner[i])
+                        p[k].revents = 0;
+            }
         if (p[0].revents && !dbus_connection_read_write(bus, 0))
             break;
         if (term_asked)
@@ -4004,14 +4606,15 @@ int main(int argc, char **argv) {
         if (now - last >= 2) {
             last = now;
             collect();
-            check_login();
+            if (!sysmode)
+                check_login();
             dbus_connection_flush(bus);
         }
     }
-    /* The end: what runs is stopped (ExecStop=, then signals), at most LOGOUT_STOP_US */
+    /* The end: what runs is stopped (ExecStop=, then signals), at most stop_budget_us */
     logging_out = 1;
     stop_all(NULL);
-    unsigned long long end = mono_us() + LOGOUT_STOP_US + 2000000ULL;
+    unsigned long long end = mono_us() + stop_budget_us + 2000000ULL;
     for (;;) {
         int busy = 0;
         for (int i = 0; i < MAX_UNITS; i++)
@@ -4031,5 +4634,16 @@ int main(int argc, char **argv) {
     for (int i = 0; i < MAX_UNITS; i++)
         if (units[i].used && units[i].kind == K_SERVICE && units[i].state != S_INACTIVE && units[i].state != S_FAILED)
             kill_unit(&units[i], SIGKILL, 1);
+    if (sysmode) {
+        for (int i = 0; i < MAX_UNITS; i++)
+            if (units[i].used && units[i].kind == K_SOCKET)
+                close_sockets(&units[i]);
+        /* (a directory left behind, runtime units in it, keeps the marker too: never seen as
+         * real systemd then; the next manager start takes both over) */
+        if (rmdir("/run/systemd/system") == 0 || errno == ENOENT)
+            unlink(MARKER_FILE);
+        unlink("/run/systemd/private");
+        unlink("/run/systemd/notify");
+    }
     return 0;
 }

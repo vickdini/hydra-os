@@ -128,7 +128,9 @@ static void test_parser(void) {
     CHECK("pidfile", c.pid_file && !strcmp(c.pid_file, "/run/user/1000/x.pid"));
     CHECK("kill", c.kill_mode == SD_K_MIXED && c.kill_signal == SIGINT);
     CHECK("timeout 0 = infinity", c.timeout_start_us == SD_INFINITY && c.timeout_stop_us == 90000000ULL);
-    CHECK("ignored", sv_has(&c.ignored, "ProtectSystem") && !sv_has(&c.ignored, "Foo"));
+    /* (wave 25: ProtectSystem= is parsed for the system manager; the user manager logs it as
+     * ignored at start: user_unsupported) */
+    CHECK("ignored", c.protect_system == SD_PS_STRICT && !sv_has(&c.ignored, "ProtectSystem") && !sv_has(&c.ignored, "Foo"));
     CHECK("install", c.wantedby.n == 2 && sv_has(&c.alias, "t.service"));
     /* a drop-in on top: lists add, an empty value resets */
     const char *dropin = "[Service]\nExecStart=\nExecStart=/bin/sleep 5\nEnvironment=C=5\nRestart=always\n";

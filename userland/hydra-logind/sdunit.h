@@ -65,6 +65,23 @@ static const char *const sd_type_names[] = {"simple", "exec", "forking", "onesho
 static const char *const sd_restart_names[] = {"no", "on-success", "on-failure", "on-abnormal", "on-watchdog", "on-abort", "always"};
 static const char *const sd_kill_names[] = {"control-group", "process", "mixed", "none"};
 
+/* wave25 25-S: resource limits (LimitNOFILE= ...), in RLIMIT_* order */
+#define SD_NLIMITS 16
+static const char *const sd_limit_names[SD_NLIMITS] = {"CPU", "FSIZE", "DATA", "STACK", "CORE", "RSS", "NPROC", "NOFILE",
+                                                         "MEMLOCK", "AS", "LOCKS", "SIGPENDING", "MSGQUEUE", "NICE", "RTPRIO", "RTTIME"};
+struct sd_rlimit {
+    int set;
+    unsigned long long soft, hard; /* SD_INFINITY: unlimited */
+};
+/* RuntimeDirectory=, StateDirectory=, CacheDirectory=, LogsDirectory=, ConfigurationDirectory= */
+#define SD_NDIRS 5
+static const char *const sd_dir_keys[SD_NDIRS] = {"Runtime", "State", "Cache", "Logs", "Configuration"};
+static const char *const sd_dir_roots[SD_NDIRS] = {"/run", "/var/lib", "/var/cache", "/var/log", "/etc"};
+static const char *const sd_dir_envs[SD_NDIRS] = {"RUNTIME_DIRECTORY", "STATE_DIRECTORY", "CACHE_DIRECTORY", "LOGS_DIRECTORY",
+                                                  "CONFIGURATION_DIRECTORY"};
+enum { SD_PS_NO, SD_PS_YES, SD_PS_FULL, SD_PS_STRICT };
+enum { SD_PH_NO, SD_PH_YES, SD_PH_READ_ONLY, SD_PH_TMPFS };
+
 struct unitcfg {
     char *description;
     struct strv documentation;
@@ -88,6 +105,25 @@ struct unitcfg {
     struct strv success_exit_status, restart_prevent_exit_status, restart_force_exit_status;
     /* keys read but not acted on (sandboxing and the like): logged at start */
     struct strv ignored;
+    /* wave25 25-S: system units */
+    char *user, *group, *slice, *std_output, *std_error;
+    struct strv supplementary_groups, pass_environment, unset_environment;
+    int dynamic_user, no_new_privileges, umask, nice, nice_set, oom_score_adjust, oom_set;
+    struct sd_rlimit limits[SD_NLIMITS];
+    unsigned long long cap_bounding, cap_ambient; /* bit masks */
+    int cap_bounding_set;
+    int private_tmp, protect_system, protect_home; /* SD_PS_*, SD_PH_* */
+    struct strv read_only_paths, read_write_paths, inaccessible_paths;
+    struct strv dirs[SD_NDIRS]; /* RuntimeDirectory=, StateDirectory=, ... */
+    int dir_mode[SD_NDIRS];
+    int runtime_preserve; /* 0 no, 1 yes, 2 restart */
+    /* sandboxing directives the manager does not enforce (logged at every start) */
+    struct strv unenforced;
+    /* [Socket] */
+    int has_socket;
+    struct strv listen; /* "Stream /path", "Datagram 127.0.0.1:53", "SequentialPacket @name" */
+    int socket_mode, directory_mode, remove_on_stop, accept, pass_credentials, backlog, reuse_port;
+    char *socket_user, *socket_group, *service, *fd_name;
 };
 
 static void sd_cfg_init(struct unitcfg *c) {
@@ -102,6 +138,12 @@ static void sd_cfg_init(struct unitcfg *c) {
     c->restart_us = 100000ULL;
     c->timeout_start_us = 90000000ULL;
     c->timeout_stop_us = 90000000ULL;
+    c->umask = -1;
+    for (int i = 0; i < SD_NDIRS; i++)
+        c->dir_mode[i] = 0755;
+    c->socket_mode = 0666;
+    c->directory_mode = 0755;
+    c->backlog = 4096;
 }
 
 static void sd_cfg_free(struct unitcfg *c) {
@@ -109,9 +151,14 @@ static void sd_cfg_free(struct unitcfg *c) {
                           &c->conflicts, &c->wantedby, &c->requiredby, &c->also, &c->alias, &c->conditions, &c->exec_start,
                           &c->exec_start_pre, &c->exec_start_post, &c->exec_stop, &c->exec_stop_post, &c->exec_reload, &c->environment,
                           &c->environment_files, &c->success_exit_status, &c->restart_prevent_exit_status,
-                          &c->restart_force_exit_status, &c->ignored};
+                          &c->restart_force_exit_status, &c->ignored, &c->supplementary_groups, &c->pass_environment,
+                          &c->unset_environment, &c->read_only_paths, &c->read_write_paths, &c->inaccessible_paths,
+                          &c->unenforced, &c->listen, &c->dirs[0], &c->dirs[1], &c->dirs[2], &c->dirs[3], &c->dirs[4]};
     for (size_t i = 0; i < sizeof all / sizeof *all; i++)
         sv_free(all[i]);
+    char *strs[] = {c->user, c->group, c->slice, c->std_output, c->std_error, c->socket_user, c->socket_group, c->service, c->fd_name};
+    for (size_t i = 0; i < sizeof strs / sizeof *strs; i++)
+        free(strs[i]);
     free(c->description);
     free(c->working_directory);
     free(c->pid_file);
@@ -493,7 +540,9 @@ static const char *sd_getenv(char *const *env, const char *name, size_t n) {
 #define SD_EXEC_IGNORE 1   /* "-": a failure does not count */
 #define SD_EXEC_ARGV0 2    /* "@": the second word is argv[0] */
 #define SD_EXEC_NOENV 4    /* ":": no $VAR substitution */
-#define SD_EXEC_PRIV 8     /* "+", "!", "!!": not acted on (no privileges to give) */
+#define SD_EXEC_PRIV 8     /* "+", "!", "!!" (user manager: not acted on, no privileges to give) */
+#define SD_EXEC_FULLPRIV 16 /* "+": full privileges (system manager: no User=, no sandbox) */
+#define SD_EXEC_NOSETUID 32 /* "!" or "!!": no User=/Group= change (the program drops its ids) */
 
 struct sd_cmd {
     char *path;   /* the program */
@@ -533,8 +582,10 @@ static int sd_parse_cmd(const char *line, char *const *env, const char *path_lis
             cmd->flags |= SD_EXEC_ARGV0;
         else if (*p == ':')
             cmd->flags |= SD_EXEC_NOENV;
-        else if (*p == '+' || *p == '!')
-            cmd->flags |= SD_EXEC_PRIV;
+        else if (*p == '+')
+            cmd->flags |= SD_EXEC_PRIV | SD_EXEC_FULLPRIV;
+        else if (*p == '!')
+            cmd->flags |= SD_EXEC_PRIV | SD_EXEC_NOSETUID;
         else
             break;
     }
@@ -801,11 +852,320 @@ static void sd_str(char **dst, const char *v) {
     *dst = *v ? strdup(v) : NULL;
 }
 
+/* ---------- wave25 25-S: system unit settings ---------- */
+
+static const char *const sd_cap_names[] = {
+    "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_DAC_READ_SEARCH", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL", "CAP_SETGID", "CAP_SETUID",
+    "CAP_SETPCAP", "CAP_LINUX_IMMUTABLE", "CAP_NET_BIND_SERVICE", "CAP_NET_BROADCAST", "CAP_NET_ADMIN", "CAP_NET_RAW",
+    "CAP_IPC_LOCK", "CAP_IPC_OWNER", "CAP_SYS_MODULE", "CAP_SYS_RAWIO", "CAP_SYS_CHROOT", "CAP_SYS_PTRACE", "CAP_SYS_PACCT",
+    "CAP_SYS_ADMIN", "CAP_SYS_BOOT", "CAP_SYS_NICE", "CAP_SYS_RESOURCE", "CAP_SYS_TIME", "CAP_SYS_TTY_CONFIG", "CAP_MKNOD",
+    "CAP_LEASE", "CAP_AUDIT_WRITE", "CAP_AUDIT_CONTROL", "CAP_SETFCAP", "CAP_MAC_OVERRIDE", "CAP_MAC_ADMIN", "CAP_SYSLOG",
+    "CAP_WAKE_ALARM", "CAP_BLOCK_SUSPEND", "CAP_AUDIT_READ", "CAP_PERFMON", "CAP_BPF", "CAP_CHECKPOINT_RESTORE"};
+#define SD_CAP_LAST 40
+#define SD_CAP_ALL ((1ULL << (SD_CAP_LAST + 1)) - 1)
+
+/* A capability list ("CAP_A CAP_B", "~CAP_A" for all but): its mask, or -1 if a name is
+ * unknown. An empty value is no capabilities. */
+static int sd_caps(const char *v, unsigned long long *mask) {
+    int inv = *v == '~';
+    if (inv)
+        v++;
+    unsigned long long m = 0;
+    char w[64];
+    const char *p = v;
+    while (sd_word(&p, w, sizeof w, NULL) > 0) {
+        int found = -1;
+        for (int i = 0; i <= SD_CAP_LAST; i++)
+            if (!strcasecmp(w, sd_cap_names[i]) || !strcasecmp(w, sd_cap_names[i] + 4))
+                found = i;
+        if (found < 0)
+            return -1;
+        m |= 1ULL << found;
+    }
+    *mask = inv ? SD_CAP_ALL & ~m : m;
+    return 0;
+}
+
+/* A resource limit value ("infinity", "1024", "64K", "soft:hard"). 0 or -1. */
+static int sd_limit_value(const char *v, unsigned long long *out) {
+    if (!strcmp(v, "infinity")) {
+        *out = SD_INFINITY;
+        return 0;
+    }
+    char *e;
+    unsigned long long n = strtoull(v, &e, 10);
+    if (e == v)
+        return -1;
+    const char *suf = "KMGTPE";
+    const char *k = *e ? strchr(suf, *e) : NULL;
+    if (*e && !k)
+        return -1;
+    if (k) {
+        for (const char *c = suf; c <= k; c++)
+            n *= 1024;
+        if (e[1])
+            return -1;
+    }
+    *out = n;
+    return 0;
+}
+
+/* Settings that switch on a sandbox the manager does not enforce: recorded (with a value
+ * that asks for nothing, as "no", they are not). */
+static const char *const sd_sandbox_bool[] = {"PrivateDevices", "PrivateNetwork", "PrivateIPC", "PrivatePIDs", "ProtectKernelTunables",
+                                              "ProtectKernelModules", "ProtectKernelLogs", "ProtectClock", "ProtectHostname",
+                                              "RestrictRealtime", "RestrictSUIDSGID", "LockPersonality", "MemoryDenyWriteExecute",
+                                              "RemoveIPC", "PrivateUsers", "ProtectControlGroups", "RestrictNamespaces", NULL};
+static const char *const sd_sandbox_any[] = {"RestrictAddressFamilies", "SystemCallFilter", "SystemCallArchitectures", "IPAddressDeny",
+                                             "DeviceAllow", "NoExecPaths", "TemporaryFileSystem", "BindPaths", "BindReadOnlyPaths",
+                                             "RootDirectory", "RootImage", "RestrictFileSystems", "SocketBindDeny", "SecureBits",
+                                             "NetworkNamespacePath", "MemoryMax", "MemoryHigh", "MemoryLimit", "MemorySwapMax",
+                                             "TasksMax", "CPUQuota", "IOReadBandwidthMax", "IOWriteBandwidthMax", "WatchdogSec",
+                                             "Delegate", "ProtectProc", "ProcSubset", "DevicePolicy", NULL};
+/* Settings accepted without a word: they only relax or tune a sandbox that is logged, or
+ * have no meaning on Hydra */
+static const char *const sd_sandbox_quiet[] = {"SystemCallErrorNumber", "SystemCallLog", "PrivateMounts", "MountAPIVFS", "IPAddressAllow",
+                                               "SocketBindAllow", "ExecPaths", "KeyringMode", "CPUAccounting", "MemoryAccounting",
+                                               "IOAccounting", "TasksAccounting", "IPAccounting", "CPUWeight", "IOWeight",
+                                               "StartupCPUWeight", "StartupIOWeight", "ManagedOOMMemoryPressure", "ManagedOOMSwap",
+                                               "OOMPolicy", "SyslogIdentifier", "SyslogFacility", "SyslogLevel", "SyslogLevelPrefix",
+                                               "LogLevelMax", "LogRateLimitIntervalSec", "LogRateLimitBurst", "TimeoutAbortSec",
+                                               "FinalKillSignal", "RestartKillSignal", "FileDescriptorStoreMax", "FileDescriptorStorePreserve",
+                                               "LogExtraFields", "LogNamespace", "IgnoreSIGPIPE", "TTYReset", "TTYVHangup",
+                                               "TTYVTDisallocate", "UtmpIdentifier", "UtmpMode", "Sockets", "OOMScoreAdjust_", NULL};
+
+static int sd_in(const char *const *l, const char *k) {
+    for (int i = 0; l[i]; i++)
+        if (!strcmp(l[i], k))
+            return 1;
+    return 0;
+}
+
+/* Settings of system units (both in [Service] and [Socket] where systemd allows them, and
+ * the [Socket] section). 0 used, 1 not one of these, -1 bad value. */
+static int sd_set_system(struct unitcfg *c, const char *sec, const char *key, const char *v, char *err, size_t errlen) {
+    int b;
+    if (strcmp(sec, "Service") && strcmp(sec, "Socket"))
+        return 1;
+    if (!strcmp(key, "User") || !strcmp(key, "Group")) {
+        sd_str(key[0] == 'U' ? &c->user : &c->group, v);
+        return 0;
+    }
+    if (!strcmp(key, "SupplementaryGroups")) {
+        if (!*v)
+            sv_free(&c->supplementary_groups);
+        else
+            sd_names(v, &c->supplementary_groups);
+        return 0;
+    }
+    if (!strcmp(key, "DynamicUser") || !strcmp(key, "NoNewPrivileges") || !strcmp(key, "PrivateTmp")) {
+        if ((b = sd_bool(v)) < 0) {
+            /* (PrivateTmp=disconnected: a private /tmp as well) */
+            if (!strcmp(key, "PrivateTmp") && !strcmp(v, "disconnected"))
+                b = 1;
+            else
+                goto bad;
+        }
+        *(key[0] == 'D' ? &c->dynamic_user : key[0] == 'N' ? &c->no_new_privileges : &c->private_tmp) = b;
+        return 0;
+    }
+    if (!strcmp(key, "UMask")) {
+        char *e;
+        long m = strtol(v, &e, 8);
+        if (*e || m < 0 || m > 0777)
+            goto bad;
+        c->umask = (int)m;
+        return 0;
+    }
+    if (!strcmp(key, "Nice")) {
+        c->nice = atoi(v);
+        c->nice_set = *v != 0;
+        return 0;
+    }
+    if (!strcmp(key, "OOMScoreAdjust")) {
+        c->oom_score_adjust = atoi(v);
+        c->oom_set = *v != 0;
+        return 0;
+    }
+    if (!strncmp(key, "Limit", 5)) {
+        for (int i = 0; i < SD_NLIMITS; i++)
+            if (!strcmp(key + 5, sd_limit_names[i])) {
+                unsigned long long soft, hard;
+                const char *colon = strchr(v, ':');
+                char a[64];
+                snprintf(a, sizeof a, "%.*s", colon ? (int)(colon - v) : (int)strlen(v), v);
+                if (sd_limit_value(a, &soft) < 0 || (colon ? sd_limit_value(colon + 1, &hard) : (hard = soft, 0)) < 0)
+                    goto bad;
+                c->limits[i] = (struct sd_rlimit){1, soft, hard};
+                return 0;
+            }
+        return 1;
+    }
+    if (!strcmp(key, "CapabilityBoundingSet") || !strcmp(key, "AmbientCapabilities")) {
+        unsigned long long m;
+        if (sd_caps(v, &m) < 0)
+            goto bad;
+        if (key[0] == 'C') {
+            /* (several lines: their sets are joined; an inverted one takes away) */
+            if (*v == '~')
+                c->cap_bounding = (c->cap_bounding_set ? c->cap_bounding : SD_CAP_ALL) & m;
+            else
+                c->cap_bounding = (c->cap_bounding_set && *v ? c->cap_bounding : 0) | m;
+            c->cap_bounding_set = 1;
+        } else
+            c->cap_ambient = *v ? c->cap_ambient | m : 0;
+        return 0;
+    }
+    if (!strcmp(key, "ProtectSystem")) {
+        b = sd_bool(v);
+        c->protect_system = b == 0 ? SD_PS_NO : b == 1 ? SD_PS_YES : !strcmp(v, "full") ? SD_PS_FULL : !strcmp(v, "strict") ? SD_PS_STRICT : -1;
+        if (c->protect_system < 0) {
+            c->protect_system = SD_PS_NO;
+            goto bad;
+        }
+        return 0;
+    }
+    if (!strcmp(key, "ProtectHome")) {
+        b = sd_bool(v);
+        c->protect_home = b == 0 ? SD_PH_NO : b == 1 ? SD_PH_YES : !strcmp(v, "read-only") ? SD_PH_READ_ONLY : !strcmp(v, "tmpfs") ? SD_PH_TMPFS : -1;
+        if (c->protect_home < 0) {
+            c->protect_home = SD_PH_NO;
+            goto bad;
+        }
+        return 0;
+    }
+    struct {
+        const char *k;
+        struct strv *l;
+    } paths[] = {{"ReadOnlyPaths", &c->read_only_paths}, {"ReadOnlyDirectories", &c->read_only_paths},
+                 {"ReadWritePaths", &c->read_write_paths}, {"ReadWriteDirectories", &c->read_write_paths},
+                 {"InaccessiblePaths", &c->inaccessible_paths}, {"InaccessibleDirectories", &c->inaccessible_paths},
+                 {"PassEnvironment", &c->pass_environment}, {"UnsetEnvironment", &c->unset_environment}};
+    for (size_t i = 0; i < sizeof paths / sizeof *paths; i++)
+        if (!strcmp(key, paths[i].k)) {
+            sd_names(v, paths[i].l);
+            return 0;
+        }
+    for (int i = 0; i < SD_NDIRS; i++) {
+        size_t n = strlen(sd_dir_keys[i]);
+        if (strncmp(key, sd_dir_keys[i], n) || strncmp(key + n, "Directory", 9))
+            continue;
+        if (!key[n + 9]) {
+            sd_names(v, &c->dirs[i]);
+            return 0;
+        }
+        if (!strcmp(key + n + 9, "Mode")) {
+            char *e;
+            long m = strtol(v, &e, 8);
+            if (*e || m < 0 || m > 07777)
+                goto bad;
+            c->dir_mode[i] = (int)m;
+            return 0;
+        }
+        if (i == 0 && !strcmp(key + n + 9, "Preserve")) {
+            b = sd_bool(v);
+            c->runtime_preserve = b >= 0 ? b : !strcmp(v, "restart") ? 2 : 0;
+            return 0;
+        }
+    }
+    if (!strcmp(key, "Slice")) {
+        sd_str(&c->slice, v);
+        return 0;
+    }
+    if (!strcmp(key, "StandardOutput") || !strcmp(key, "StandardError")) {
+        sd_str(key[8] == 'O' ? &c->std_output : &c->std_error, v);
+        return 0;
+    }
+    if (sd_in(sd_sandbox_bool, key)) {
+        b = sd_bool(v);
+        /* (values other than yes/no: ProtectControlGroups=private, PrivateUsers=self,
+         * RestrictNamespaces=net ...: on) */
+        if (b != 0 && *v)
+            sv_add_unique(&c->unenforced, key);
+        else
+            for (int i = 0; i < c->unenforced.n; i++)
+                if (!strcmp(c->unenforced.v[i], key)) {
+                    free(c->unenforced.v[i]);
+                    c->unenforced.v[i] = c->unenforced.v[--c->unenforced.n];
+                    break;
+                }
+        return 0;
+    }
+    if (sd_in(sd_sandbox_any, key)) {
+        int off = !*v || ((!strcmp(key, "ProtectProc") && !strcmp(v, "default")) || (!strcmp(key, "ProcSubset") && !strcmp(v, "all")) ||
+                          (!strcmp(key, "DevicePolicy") && !strcmp(v, "auto")) || (!strcmp(key, "Delegate") && sd_bool(v) == 0) ||
+                          ((!strcmp(key, "MemoryMax") || !strcmp(key, "MemoryHigh") || !strcmp(key, "TasksMax") ||
+                            !strcmp(key, "MemoryLimit") || !strcmp(key, "MemorySwapMax")) && !strcmp(v, "infinity")) ||
+                          (!strcmp(key, "WatchdogSec") && (!strcmp(v, "0") || !strcmp(v, "infinity"))));
+        if (!off)
+            sv_add_unique(&c->unenforced, key);
+        return 0;
+    }
+    if (sd_in(sd_sandbox_quiet, key))
+        return 0;
+    if (strcmp(sec, "Socket"))
+        return 1;
+    /* [Socket] */
+    c->has_socket = 1;
+    static const char *const kinds[][2] = {{"ListenStream", "Stream"}, {"ListenDatagram", "Datagram"},
+                                           {"ListenSequentialPacket", "SequentialPacket"}};
+    for (int i = 0; i < 3; i++)
+        if (!strcmp(key, kinds[i][0])) {
+            if (!*v)
+                sv_free(&c->listen);
+            else {
+                char kv[4200];
+                snprintf(kv, sizeof kv, "%s %s", kinds[i][1], v);
+                sv_add(&c->listen, kv);
+            }
+            return 0;
+        }
+    if (!strcmp(key, "SocketMode") || !strcmp(key, "DirectoryMode")) {
+        char *e;
+        long m = strtol(v, &e, 8);
+        if (*e || m < 0 || m > 07777)
+            goto bad;
+        *(key[0] == 'S' ? &c->socket_mode : &c->directory_mode) = (int)m;
+        return 0;
+    }
+    if (!strcmp(key, "SocketUser") || !strcmp(key, "SocketGroup")) {
+        sd_str(key[6] == 'U' ? &c->socket_user : &c->socket_group, v);
+        return 0;
+    }
+    if (!strcmp(key, "Service") || !strcmp(key, "FileDescriptorName")) {
+        sd_str(key[0] == 'S' ? &c->service : &c->fd_name, v);
+        return 0;
+    }
+    if (!strcmp(key, "RemoveOnStop") || !strcmp(key, "Accept") || !strcmp(key, "PassCredentials") || !strcmp(key, "ReusePort")) {
+        if ((b = sd_bool(v)) < 0)
+            goto bad;
+        *(key[0] == 'R' && key[1] == 'e' && key[2] == 'm' ? &c->remove_on_stop : key[0] == 'A' ? &c->accept
+                                                          : key[0] == 'P' ? &c->pass_credentials : &c->reuse_port) = b;
+        return 0;
+    }
+    if (!strcmp(key, "Backlog")) {
+        c->backlog = atoi(v) > 0 ? atoi(v) : 4096;
+        return 0;
+    }
+    if (!strcmp(key, "SocketProtocol") || !strcmp(key, "BindIPv6Only") || !strcmp(key, "FreeBind") || !strcmp(key, "Symlinks") ||
+        !strcmp(key, "PassSecurity") || !strcmp(key, "KeepAlive") || !strcmp(key, "NoDelay") || !strcmp(key, "Transparent") ||
+        !strcmp(key, "TriggerLimitIntervalSec") || !strcmp(key, "TriggerLimitBurst") || !strcmp(key, "MaxConnections") ||
+        !strcmp(key, "PassPacketInfo") || !strcmp(key, "ReceiveBuffer") || !strcmp(key, "SendBuffer"))
+        return 0; /* (defaults are fine; the rest is not needed by the packages tried) */
+    return 1;
+bad:
+    snprintf(err, errlen, "[%s] %s=%s: bad value", sec, key, v);
+    return -1;
+}
+
 /* Applies one setting `key`=`value` of section `sec` (specifiers replaced). 0 if it was
  * used, 1 if it was ignored (recorded in c->ignored), -1 if the value is bad (`err`). */
 static int sd_set(struct unitcfg *c, const char *sec, const char *key, const char *v, char *err, size_t errlen) {
     int b;
     unsigned long long us;
+    int sr = sd_set_system(c, sec, key, v, err, errlen);
+    if (sr != 1)
+        return sr;
     if (!strcmp(sec, "Unit")) {
         struct {
             const char *k;
@@ -1048,8 +1408,8 @@ static int sd_parse_text(struct unitcfg *c, const char *text, const struct sd_sp
         char *v = eq + 1;
         while (isspace((unsigned char)*v))
             v++;
-        if (strcmp(sec, "Unit") && strcmp(sec, "Service") && strcmp(sec, "Install"))
-            continue; /* ([Socket], [Timer], [X-...]: not run here) */
+        if (strcmp(sec, "Unit") && strcmp(sec, "Service") && strcmp(sec, "Install") && strcmp(sec, "Socket"))
+            continue; /* ([Timer], [Path], [X-...]: not run here) */
         char val[16384];
         char e2[256];
         /* (Exec lines keep their own escapes; specifiers apply everywhere) */

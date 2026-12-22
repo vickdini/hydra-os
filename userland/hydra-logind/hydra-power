@@ -45,16 +45,21 @@ user_now() {
             ;;
         esac
     done
-    [ $user = 1 ] && [ ${#units[@]} -gt 0 ] || return 0
+    [ ${#units[@]} -gt 0 ] || return 0
+    # (wave 25: system units with Hydra's system manager: status shows their log too)
+    if [ $user = 0 ]; then
+        [ "$verb" = status ] && [ -e /run/hydra-systemd/manager ] || return 0
+    fi
     # (status: the unit's recent output after systemctl's own lines, from the manager's log,
     # as systemd shows its journal's last lines)
     if [ "$verb" = status ]; then
-        local rc=0 u f dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hydra-systemd/log
+        local rc=0 u f dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hydra-systemd/log j="--user "
+        [ $user = 0 ] && dir=/var/log/hydra-systemd j=""
         "$REAL" "$@" || rc=$?
         for u in "${units[@]}"; do
             case "$u" in *.*) ;; *) u=$u.service ;; esac
             f=$dir/$u.log
-            [ -s "$f" ] && { echo; echo "Recent output of $u (journalctl --user -u $u):"; tail -n 10 "$f"; }
+            [ -s "$f" ] && { echo; echo "Recent output of $u (journalctl ${j}-u $u):"; tail -n 10 "$f"; }
         done
         exit $rc
     fi
@@ -80,8 +85,10 @@ cancel_planned() {
     kill -TERM -- "-$p" 2>/dev/null
 }
 
-# Real systemd (a container or another init): nothing to do here
-if [ -d /run/systemd/system ]; then
+# Real systemd (a container or another init): nothing to do here. Hydra's system-unit
+# manager (hydra-systemd-user --system) makes /run/systemd/system too, and leaves its
+# marker /run/hydra-systemd/manager: power still goes the Hydra way then.
+if [ -d /run/systemd/system ] && ! [ -e /run/hydra-systemd/manager ]; then
     real "$name" "$@"
 fi
 

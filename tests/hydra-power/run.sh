@@ -9,7 +9,7 @@ T=$(mktemp -d)
 trap 'p=$(cat "$T/run/shutdown.pid" 2>/dev/null); [ -n "$p" ] && kill -TERM -- "-$p" 2>/dev/null; rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/run"
 sed -e "s|^REAL=/usr/bin/systemctl|REAL=$T/bin/systemctl|" -e "s|/run/hydra|$T/run|g" \
-    -e "s|/run/systemd/system|$T/systemd|" -e "s|/usr/libexec/hydra-power|$T/hp|g" "$src" > "$T/hp"
+    -e "s|/run/systemd/system|$T/systemd|" -e "s|/usr/libexec/hydra-power|$T/hp|g" -e "s|/var/log/hydra-systemd|$T/vlog|g" "$src" > "$T/hp"
 chmod 755 "$T/hp"
 cat > "$T/bin/systemctl" <<EOS
 #!/bin/sh
@@ -102,5 +102,20 @@ check now 'grep -q "Manager.Reboot" "$T/calls"'
 # A planned shutdown needs root
 rc=$(FAKE_UID=1000 hp shutdown +3)
 check plan-needs-root '[ "$rc" = 1 ] && [ ! -e "$T/run/shutdown.pid" ]'
+# wave 25: Hydra's system manager (/run/systemd/system plus its marker): power stays Hydra's,
+# and `systemctl status UNIT` adds the unit's log; without the marker it is real systemd
+mkdir -p "$T/systemd" "$T/run-systemd" "$T/vlog"
+echo 1 > "$T/run-systemd/manager"
+echo "cupsd says hello" > "$T/vlog/cups.service.log"
+rc=$(hp systemctl status cups)
+check sys-status-log 'grep -q "^systemctl status cups" "$T/calls" && grep -q "cupsd says hello" "$T/out" && grep -q "journalctl -u cups.service" "$T/out"'
+rc=$(hp reboot)
+check sys-manager-power '! grep -q "^systemctl reboot" "$T/calls" && grep -q "dbus-send" "$T/calls"'
+rm -f "$T/run-systemd/manager"
+rc=$(hp reboot)
+check real-systemd 'grep -q "^systemctl" "$T/calls" && ! grep -q dbus-send "$T/calls"'
+rc=$(hp systemctl status cups)
+check real-systemd-status '! grep -q "cupsd says hello" "$T/out"'
+rm -rf "$T/systemd" "$T/run-systemd" "$T/vlog"
 echo "hydra-power: $pass passed, $fail failed"
 [ "$fail" = 0 ]

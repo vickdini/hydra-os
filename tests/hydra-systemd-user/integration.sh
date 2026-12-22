@@ -19,7 +19,7 @@ cleanup() { # (a stand-in left running: found by its binary)
     rm -rf "$T"
 }
 trap cleanup EXIT
-cp "$SRC/userland/hydra-logind/hydra-systemd-user.c" "$SRC/userland/hydra-logind/sdunit.h" "$T/"
+cp "$SRC/userland/hydra-logind/hydra-systemd-user.c" "$SRC/userland/hydra-logind/sdunit.h" "$SRC/userland/hydra-logind/sdsystem.h" "$T/"
 cp "$SRC/userland/hydra-logind/hydra-journalctl" "$T/journalctl" 2>/dev/null || true
 cp "$SRC/userland/hydra-logind/hydra-power" "$T/hydra-power"
 cp "$SRC/tests/hydra-systemd-user/inner.sh" "$T/"
