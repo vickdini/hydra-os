@@ -808,12 +808,15 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
   - `tests/host-t28/src/lib.rs`: stub `uhid` module (MINOR, RDEV, open -> error) for chardev.rs.
   - `tests/host-w24-t`: lib.rs includes smp/smpcrypto/lepeer, Cargo `p256`; `pairing_fails_for_absent_device` now
     expects CONNECT_FAILED for the LE sensor (LE pairing exists now).
-  - `userland/hydra-logind/hydra-session` (shared with 25-S): `start_bluetoothd` only: a lock from before this boot
-    is stale (/run outlives reboots on Hydra; bluetoothd did not start after a restart); takeovers judged under
-    `/run/bluetooth/hydra-supervisor.take` (the move-and-put-back could give two supervisors).
+  - `userland/hydra-logind/hydra-session` (shared with 25-S): `start_bluetoothd` only: the lock records the boot
+    (`boot` = boot_id) and a lock of another boot is stale (/run outlives reboots on Hydra; bluetoothd did not start
+    after a restart); takeovers judged under `/run/bluetooth/hydra-supervisor.take` (the move-and-put-back could give
+    two supervisors; a stale .take is cleared and that start goes on).
+  - `userland/drivers/usb-driver/src/hid.rs` (review 1, m6): `lo.saturating_add(i)`, `MAX_FIELDS` 1024, Push depth
+    32 (descriptors from /dev/uhid are untrusted).
 - Deploy: new kernel + drivers; rerun `tools/bluetooth/install-bluetooth.sh` (adds bluez-obexd,
   libspa-0.2-bluetooth, WirePlumber drop-in `/etc/wireplumber/wireplumber.conf.d/90-hydra-bluetooth.conf`,
-  and without evolution-source-registry the session-bus override
-  `/usr/local/share/dbus-1/services/org.bluez.obex.service` = obexd -P irmc,pbap: receiving files).
+  and the session-bus override `/usr/local/share/dbus-1/services/org.bluez.obex.service` starting obexd through
+  the wrapper `/usr/lib/hydra-bluetooth/obexd`: without irmc/pbap while evolution-source-registry is missing).
 - New host tests: `tests/host-w25-t` (cargo test, in host_tests_all); `tools/bluetooth/test-bluetooth-scripts.sh`
   (root, WSL ok) gained the lock cases.

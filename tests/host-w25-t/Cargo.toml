@@ -15,3 +15,7 @@ doctest = false
 [dependencies]
 p256 = { version = "0.13.2", default-features = false, features = ["arithmetic"] }
 ruzstd = { version = "0.7.3", default-features = false }
+
+# 25-T review 1 (m6): arithmetic on hostile input must not overflow, also in release test runs
+[profile.release]
+overflow-checks = true

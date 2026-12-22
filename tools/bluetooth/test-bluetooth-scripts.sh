@@ -31,10 +31,11 @@ chmod 755 "$T/btd"
 {
     echo '#!/bin/sh'
     sed -n '/^start_bluetoothd() {/,/^}/p' "$here/userland/hydra-logind/hydra-session" |
-        sed "s#/usr/libexec/bluetooth/bluetoothd#$T/btd#; s#/run/bluetooth#$R#g"
+        sed "s#/usr/libexec/bluetooth/bluetoothd#$T/btd#; s#/run/bluetooth#$R#g; s#/proc/sys/kernel/random/boot_id#$T/boot_id#g"
     echo 'start_bluetoothd'
 } >"$T/hydra-session"
 grep -q "$T/btd" "$T/hydra-session" || no "start_bluetoothd taken out of hydra-session"
+echo "11111111-2222-3333-4444-555555555555" >"$T/boot_id"   # (this boot, as the kernel's)
 mkdir -p "$T/run"
 start() { sh "$T/hydra-session"; }
 sups() { pgrep -f "^sh $T/hydra-session" | wc -l; }
@@ -79,19 +80,20 @@ check "eight racing takeovers: one supervisor" '[ "$(sups)" = 1 ] && [ "$(pgrep 
 check "no moved-away locks left" '! ls -d "$R"/hydra-supervisor.dead.* >/dev/null 2>&1'
 check "no takeover lock left" '[ ! -e "$R/hydra-supervisor.take" ]'
 stop_all
-# (25-T) a lock from before this boot (/run outlives a reboot on Hydra) is stale even when
-# its pid is a live hydra-session now; the same lock made in this boot is left alone
+# (25-T, review 1 m7) a lock of another boot (its boot_id; /run outlives a reboot on Hydra) is
+# stale even when its pid is a live hydra-session now; the same lock of this boot is left alone
 sh -c 'sleep 1000; : hydra-session' </dev/null >/dev/null 2>&1 &
 fake=$!
 rm -rf "$R/hydra-supervisor"; mkdir "$R/hydra-supervisor"; echo "$fake" >"$R/hydra-supervisor/pid"
+cp "$T/boot_id" "$R/hydra-supervisor/boot"
 start
 sleep 1
 check "a live supervisor's lock from this boot is left alone" '[ "$(sups)" = 0 ]'
-up=$(cut -d. -f1 /proc/uptime)
-touch -d "@$(( $(date +%s) - up - 60 ))" "$R/hydra-supervisor/pid" "$R/hydra-supervisor"
+echo "99999999-2222-3333-4444-555555555555" >"$R/hydra-supervisor/boot"
 start
 sleep 1
-check "a lock from before this boot is taken over" '[ "$(sups)" = 1 ] && [ "$(cat "$R/hydra-supervisor/pid")" != "$fake" ]'
+check "a lock from another boot is taken over" '[ "$(sups)" = 1 ] && [ "$(cat "$R/hydra-supervisor/pid")" != "$fake" ]'
+check "the new lock has this boot's id" 'cmp -s "$R/hydra-supervisor/boot" "$T/boot_id"'
 pkill -P "$fake"; kill "$fake" 2>/dev/null
 stop_all
 # (25-T) the takeover lock: a young one (a takeover in progress) makes a start leave; an old
@@ -104,10 +106,7 @@ check "a young takeover lock: the start leaves" '[ "$(sups)" = 0 ] && [ -d "$R/h
 touch -d '-1 min' "$R/hydra-supervisor.take"
 start
 sleep 1
-check "an old takeover lock is cleared" '[ "$(sups)" = 0 ] && [ ! -e "$R/hydra-supervisor.take" ]'
-start
-sleep 1
-check "and the next start takes over" '[ "$(sups)" = 1 ] && [ "$(pgrep -fc "^sleep $SL$")" = 1 ]'
+check "an old takeover lock is cleared and that start takes over" '[ "$(sups)" = 1 ] && [ ! -e "$R/hydra-supervisor.take" ] && [ "$(pgrep -fc "^sleep $SL$")" = 1 ]'
 stop_all
 
 # ---------------------------------------------------------------- Name= in main.conf
@@ -144,6 +143,26 @@ check "a re-run keeps an admin's Name= and does not add ours" '[ "$(grep -c "^Na
 cp "$T/orig.conf" "$C"; echo "# hydra-bluetooth: name" >>"$C"
 names unset_name
 check "a marker on the last line goes" 'cmp -s "$C" "$T/orig.conf"'
+
+# ---------------------------------------------------------------- the obexd wrapper (25-T review 1, m8)
+mkdir -p "$T/ox"
+{
+    sed -n '/^OBX=/,/^bluez_up()/p' "$here/tools/bluetooth/install-bluetooth.sh" | sed '$d' |
+        sed "s#/usr/local/share/dbus-1/services#$T/ox/svc#g; s#/usr/lib/hydra-bluetooth#$T/ox/hb#g; s#/usr/libexec/evolution-source-registry#$T/ox/esr#g; s#/usr/libexec/bluetooth/obexd#$T/ox/obexd#g"
+} >"$T/obx.sh"
+grep -q '^set_obx()' "$T/obx.sh" || no "the obexd functions taken out of install-bluetooth.sh"
+printf '#!/bin/sh\necho "obexd $*"\n' >"$T/ox/obexd"; chmod 755 "$T/ox/obexd"
+obx() { ( say() { :; }; fail() { echo "fail: $*"; }; . "$T/obx.sh"; "$@" ); }
+obx set_obx
+check "obexd service file names the wrapper" 'grep -qx "Exec=$T/ox/hb/obexd" "$T/ox/svc/org.bluez.obex.service"'
+check "no registry: obexd without the phonebook plugins" '[ "$("$T/ox/hb/obexd" -n)" = "obexd -P irmc,pbap -n" ]'
+printf '#!/bin/sh\n' >"$T/ox/esr"; chmod 755 "$T/ox/esr"
+check "registry installed later: stock obexd, no re-run" '[ "$("$T/ox/hb/obexd" -n)" = "obexd -n" ]'
+obx unset_obx
+check "--remove takes service file and wrapper" '[ ! -e "$T/ox/svc/org.bluez.obex.service" ] && [ ! -e "$T/ox/hb/obexd" ]'
+printf '[D-BUS Service]\nName=org.bluez.obex\nExec=/opt/mine\n' >"$T/ox/svc/org.bluez.obex.service"
+obx set_obx
+check "an admin's service file is kept" 'grep -qx "Exec=/opt/mine" "$T/ox/svc/org.bluez.obex.service"'
 
 rm -rf "$T"
 [ $bad = 0 ] && echo "TEST-BLUETOOTH-SCRIPTS OK" || echo "TEST-BLUETOOTH-SCRIPTS FAILED"

@@ -191,11 +191,14 @@ pub struct LePeer {
     pub smp_failed: Option<u8>,
     /// The largest key it takes (16; smaller for the key size tests).
     pub key_size: u8,
+    /// 25-T review 1 (tests): the identity address it gives in key distribution (type, address;
+    /// None: its own, static random).
+    pub id_claim: Option<(u8, Bdaddr)>,
 }
 
 impl LePeer {
     pub fn new(addr: Bdaddr, io: u8) -> LePeer {
-        LePeer { addr, host: [0; 6], io, sc: true, mitm: true, key: None, pending: None, encrypted: false, adopt_keys: false, st: Ps::Idle, preq: [0; 7], pres: [0; 7], method: Method::JustWorks, sc_on: false, size: 16, tk: [0; 16], tk_ready: false, na: [0; 16], nb: [0; 16], ca: [0; 16], kp: None, pka: [0; 64], dhkey: [0; 32], passkey: None, round: 0, dist: 0, typed: None, shown: None, numeric: None, out: Vec::new(), log: Vec::new(), mtu: 23, db: db(), reports: 0, pairings: 0, smp_failed: None, key_size: 16 }
+        LePeer { addr, host: [0; 6], io, sc: true, mitm: true, key: None, pending: None, encrypted: false, adopt_keys: false, st: Ps::Idle, preq: [0; 7], pres: [0; 7], method: Method::JustWorks, sc_on: false, size: 16, tk: [0; 16], tk_ready: false, na: [0; 16], nb: [0; 16], ca: [0; 16], kp: None, pka: [0; 64], dhkey: [0; 32], passkey: None, round: 0, dist: 0, typed: None, shown: None, numeric: None, out: Vec::new(), log: Vec::new(), mtu: 23, db: db(), reports: 0, pairings: 0, smp_failed: None, key_size: 16, id_claim: None }
     }
 
     fn say(&mut self, s: String) {
@@ -567,7 +570,7 @@ impl LePeer {
         match (self.sc_on, self.method) {
             (true, _) => self.st = Ps::PublicKey,
             (false, Method::PasskeyShow) => {
-                let pk = s::passkey();
+                let pk = s::passkey().expect("random numbers");
                 self.shown = Some(pk);
                 self.tk = s::tk_of(pk);
                 self.st = Ps::Confirm;
@@ -617,7 +620,7 @@ impl LePeer {
         if !self.tk_ready {
             return; // (sent once the passkey is typed)
         }
-        self.nb = s::rand16();
+        self.nb = s::rand16().expect("random numbers");
         let c = sc::c1(&self.tk, &self.nb, &self.preq, &self.pres, 0, &self.host, 1, &self.addr);
         let mut p = alloc::vec![s::CONFIRM];
         p.extend_from_slice(&c);
@@ -627,7 +630,7 @@ impl LePeer {
 
     fn public_key(&mut self, d: &[u8]) {
         self.pka.copy_from_slice(&d[1..65]);
-        let kp = s::key_pair();
+        let kp = s::key_pair().expect("random numbers");
         let pdu = s::public_pdu(&kp);
         let (x, y): ([u8; 32], [u8; 32]) = (core::array::from_fn(|i| d[1 + i]), core::array::from_fn(|i| d[33 + i]));
         let Some(dh) = s::dhkey(&kp, &x, &y) else {
@@ -640,7 +643,7 @@ impl LePeer {
         self.ca = [0; 16];
         match self.method {
             Method::JustWorks | Method::Numeric => {
-                self.nb = s::rand16();
+                self.nb = s::rand16().expect("random numbers");
                 let (pkax, pkbx) = self.xs();
                 let cb = s::confirm_sc(&pkbx, &pkax, &self.nb, 0);
                 let mut p = alloc::vec![s::CONFIRM];
@@ -649,7 +652,7 @@ impl LePeer {
                 self.st = Ps::ScRandom;
             }
             Method::PasskeyShow => {
-                let pk = s::passkey();
+                let pk = s::passkey().expect("random numbers");
                 self.shown = Some(pk);
                 self.passkey = Some(pk);
                 self.st = Ps::ScRoundConfirm;
@@ -664,7 +667,7 @@ impl LePeer {
     /// SC passkey entry: the initiator's Cai came: our Cbi.
     fn round_confirm(&mut self) {
         let Some(pk) = self.passkey else { return }; // (once the passkey is typed)
-        self.nb = s::rand16();
+        self.nb = s::rand16().expect("random numbers");
         let (pkax, pkbx) = self.xs();
         let cb = s::confirm_sc(&pkbx, &pkax, &self.nb, s::passkey_bit(pk, self.round));
         let mut p = alloc::vec![s::CONFIRM];
@@ -732,8 +735,8 @@ impl LePeer {
             self.key = Some(k);
         }
         if self.dist & s::DIST_ENC != 0 {
-            let ltk = s::cut(&s::rand16(), self.size);
-            let r = s::rand16();
+            let ltk = s::cut(&s::rand16().expect("random numbers"), self.size);
+            let r = s::rand16().expect("random numbers");
             let ediv = u16::from_le_bytes([r[0], r[1]]);
             let mut rand = [0u8; 8];
             rand.copy_from_slice(&r[2..10]);
@@ -748,10 +751,11 @@ impl LePeer {
         }
         if self.dist & s::DIST_ID != 0 {
             let mut p = alloc::vec![s::ID_INFO];
-            p.extend_from_slice(&s::rand16());
+            p.extend_from_slice(&s::rand16().expect("random numbers"));
             self.smp_out(&p);
-            let mut p = alloc::vec![s::ID_ADDR_INFO, 1];
-            p.extend_from_slice(&self.addr);
+            let (t, a) = self.id_claim.unwrap_or((1, self.addr));
+            let mut p = alloc::vec![s::ID_ADDR_INFO, t];
+            p.extend_from_slice(&a);
             self.smp_out(&p);
         }
         self.say(alloc::format!("fake keyboard: paired ({}, {:?})", if self.sc_on { "Secure Connections" } else { "legacy" }, self.method));

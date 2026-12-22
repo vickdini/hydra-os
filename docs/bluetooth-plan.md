@@ -220,7 +220,9 @@ profiles with bluetoothd: no Object Push record, the phone's connection is refus
 the VM with `obexd -n -d`: no `register_profile_reply` for 0x1105; with `-P irmc,pbap` all
 five server profiles register and the push goes through). The install script therefore puts
 `/usr/local/share/dbus-1/services/org.bluez.obex.service` (session bus; before `/usr/share`)
-starting `obexd -P irmc,pbap` while `evolution-source-registry` is missing.
+starting obexd through `/usr/lib/hydra-bluetooth/obexd`, a wrapper that looks at every start:
+stock obexd once `evolution-source-registry` is installed (no re-run needed), else
+`obexd -P irmc,pbap`.
 
 ### LE: connections, SMP, ATT
 
@@ -248,6 +250,23 @@ the stored IRKs; a stored key the peer no longer has ends the link (encryption f
 disconnect). Levels: unauthenticated = 2, authenticated legacy = 3, authenticated Secure
 Connections with a 16-byte key = 4. `ADD_DEVICE` action 2 (auto-connect) runs a passive
 background scan while such a device is not connected and connects it when it advertises.
+
+Review 1 (25-T) hardening:
+* The identity address a device distributes must be public or static random (top bits 11,
+  not all zeros/ones), may not be another bonded device's identity (unless this link is that
+  device: same address, or its stored IRK resolves the link's address) and may not be an
+  address another link is connected to: else Pairing Failed (Invalid Parameters); a link is
+  never renamed to an address another link has.
+* Secure Connections on both sides needs a 16-byte key. In Secure Connections Only mode
+  (`SET_SECURE_CONN` 2) a stored legacy key never encrypts: the device pairs again with Secure
+  Connections or not at all.
+* No pairing without RDRAND (Pairing Failed, Unspecified): no time-stamp-counter fallback.
+* One ATT socket per LE link (other waiters EISCONN); the listener's child takes the
+  listener's security level and MTU; an LE link with a socket on it is never idle.
+* Programs without CAP_NET_ADMIN may have at most 4 LE connects waiting and leave
+  `CONNS_OUT_RESERVE` link slots to bluetoothd.
+* /dev/uhid descriptors are untrusted input: the HID parsers saturate their arithmetic, keep
+  at most 1024 fields and 32 nested Push items.
 
 ### HID over GATT → /dev/uhid
 
@@ -286,9 +305,11 @@ only what it installed (asking `apt-get -s` first). Last line `HYDRA-BLUETOOTH O
 
 hydra-session starts bluetoothd at every desktop start (`start_bluetoothd`: root, the
 binary exists; one supervisor under `/run/bluetooth/hydra-supervisor`; restart 1 s doubling to
-60 s; log `/run/bluetooth/hydra-bluetoothd.log`). Since 25-T a supervisor lock left from an
-earlier boot is taken over (`/run` is on the pool and outlives a reboot; bluetoothd did not
-start at all after the first restart).
+60 s; log `/run/bluetooth/hydra-bluetoothd.log`). Since 25-T the lock records the boot
+(`boot`: `/proc/sys/kernel/random/boot_id`) and a lock of another boot is taken over (`/run` is
+on the pool and outlives a reboot; bluetoothd did not start at all after the first restart);
+takeovers are judged under `hydra-supervisor.take` (a stale one, older than 10 s, is cleared
+by the start that finds it, which then goes on).
 
 ## 7. Tests
 

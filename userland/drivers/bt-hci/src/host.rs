@@ -293,11 +293,14 @@ pub struct L2 {
     pub incoming: bool,
     /// w25-t: an RFCOMM session's channel (internal: no socket of a program).
     pub rf: bool,
+    /// 25-T review 1 (m3): opened with CAP_NET_ADMIN (bluetoothd): its LE connects may use
+    /// the link slots kept for trusted callers.
+    pub admin: bool,
 }
 
 impl L2 {
     fn new(ty: u8) -> L2 {
-        L2 { ty, state: L2State::Open, psm: 0, fixed_cid: 0, src_type: 0, dst: [0; 6], dst_type: 0, scid: 0, dcid: 0, handle: 0, imtu: l2cap::DEFAULT_MTU, omtu: l2cap::DEFAULT_MTU, sec: 1, mode: 0, conf: 0, ident: 0, accept: VecDeque::new(), backlog: 0, deadline: 0, incoming: false, rf: false }
+        L2 { ty, state: L2State::Open, psm: 0, fixed_cid: 0, src_type: 0, dst: [0; 6], dst_type: 0, scid: 0, dcid: 0, handle: 0, imtu: l2cap::DEFAULT_MTU, omtu: l2cap::DEFAULT_MTU, sec: 1, mode: 0, conf: 0, ident: 0, accept: VecDeque::new(), backlog: 0, deadline: 0, incoming: false, rf: false, admin: false }
     }
 }
 
@@ -2654,7 +2657,9 @@ impl Host {
                 if !matches!(ty, 1 | 2 | 5) {
                     return Err(EINVAL);
                 }
-                Ok(self.new_sock(Kind::L2(L2::new(ty))))
+                let mut l = L2::new(ty);
+                l.admin = admin;
+                Ok(self.new_sock(Kind::L2(l)))
             }
             // w25-t: RFCOMM (stream sockets)
             3 => Ok(self.new_sock(Kind::Rc(Rc::new()))),

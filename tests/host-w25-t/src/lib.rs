@@ -18,7 +18,7 @@ pub mod fake;
 #[path = "../../../userland/drivers/bt-hci/src/peer.rs"]
 pub mod peer;
 #[path = "../../../userland/drivers/bt-hci/src/smpcrypto.rs"]
-mod smpcrypto;
+pub mod smpcrypto;
 #[path = "../../../userland/drivers/bt-hci/src/smp.rs"]
 pub mod smp;
 #[path = "../../../userland/drivers/bt-hci/src/lepeer.rs"]

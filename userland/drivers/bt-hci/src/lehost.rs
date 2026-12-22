@@ -33,6 +33,8 @@ use crate::smpcrypto as sc;
 pub const SMP_TIMEOUT_MS: u64 = 30_000;
 /// LE Create Connection gives up after this.
 const LE_CONNECT_MS: u64 = 10_000;
+/// 25-T review 1 (m3): LE connects waiting at once that a program without CAP_NET_ADMIN may add.
+const LE_UNTRUSTED_PENDING_MAX: usize = 4;
 /// Stored LE keys (as the link key table).
 pub const LTKS_MAX: usize = 256;
 
@@ -220,12 +222,20 @@ impl Host {
     }
 
     /// An LE link to `addr` (made if there is none): false when there is no room.
-    pub(super) fn le_connect(&mut self, addr: Bdaddr, ty: u8) -> bool {
+    pub(super) fn le_connect(&mut self, addr: Bdaddr, ty: u8, trusted: bool) -> bool {
         if self.conn_by_addr(&addr).is_some() {
             return true;
         }
         if self.conns.len() >= CONNS_MAX || self.settings & m::S_LE == 0 || !self.info.le() {
             return false;
+        }
+        // (25-T review 1, m3: a program without CAP_NET_ADMIN leaves CONNS_OUT_RESERVE link
+        // slots to bluetoothd and has at most LE_UNTRUSTED_PENDING_MAX connects waiting)
+        if !trusted {
+            let pending = self.conns.iter().filter(|c| c.le && !c.up).count();
+            if self.conns.len() >= CONNS_MAX - CONNS_OUT_RESERVE || pending >= LE_UNTRUSTED_PENDING_MAX {
+                return false;
+            }
         }
         let mut c = Conn::new(0xFFFF, addr, true, self.now);
         c.le = true;
@@ -342,7 +352,13 @@ impl Host {
             _ => None,
         }).collect();
         let client = !waiting.is_empty();
-        for id in waiting {
+        // (25-T review 1, m2: one ATT socket per link, as l2_connect_fixed on a link that is up:
+        // the first waiter gets the channel, the others EISCONN)
+        for (n, id) in waiting.into_iter().enumerate() {
+            if n > 0 {
+                self.l2_fail(id, EISCONN);
+                continue;
+            }
             if let Some(l) = self.l2_mut(id) {
                 l.state = L2State::Connected;
                 l.handle = h;
@@ -368,8 +384,9 @@ impl Host {
     fn att_child(&mut self, h: u16, addr: Bdaddr, ty: u8) {
         let listener = self.socks.iter().find(|(_, s)| matches!(&s.kind, Kind::L2(l) if l.state == L2State::Listen && l.fixed_cid == l2cap::CID_ATT && l.src_type != m::ADDR_BREDR)).map(|(id, _)| *id);
         let Some(lid) = listener else { return };
-        let (src_type, full) = match self.l2_mut(lid) {
-            Some(l) => (l.src_type, l.accept.len() >= l.backlog.max(1)),
+        // (25-T review 1, m1: the child takes the listener's security level and MTU)
+        let (src_type, full, sec, imtu) = match self.l2_mut(lid) {
+            Some(l) => (l.src_type, l.accept.len() >= l.backlog.max(1), l.sec, l.imtu),
             None => return,
         };
         if full || self.socks.len() >= SOCKS_MAX {
@@ -384,6 +401,8 @@ impl Host {
         l.dst = addr;
         l.dst_type = ty;
         l.src_type = src_type;
+        l.sec = sec;
+        l.imtu = imtu;
         l.incoming = true;
         let child = self.new_sock(Kind::L2(l));
         if let Some(l) = self.l2_mut(lid) {
@@ -401,6 +420,14 @@ impl Host {
             return Err(EOPNOTSUPP);
         }
         let now = self.now;
+        let up = self.conns.iter().find(|c| c.addr == dst && c.up && c.le).map(|c| c.handle);
+        // (the link's ATT channel moves to this socket, as Linux's client override, unless
+        // another socket has it; checked before the socket changes: EISCONN leaves it as it was)
+        if let Some(h) = up {
+            if self.socks.iter().any(|(sid, s)| matches!(&s.kind, Kind::L2(o) if *sid != id && o.handle == h && o.fixed_cid == l2cap::CID_ATT && matches!(o.state, L2State::Connected | L2State::Secure))) {
+                return Err(EISCONN);
+            }
+        }
         let l = self.l2_mut(id).ok_or(EINVAL)?;
         match l.state {
             L2State::Open | L2State::Bound => {}
@@ -413,17 +440,8 @@ impl Host {
         l.psm = 0;
         l.state = L2State::Link;
         l.deadline = now + L2_CONNECT_MS;
-        let up = self.conns.iter().find(|c| c.addr == dst && c.up && c.le).map(|c| c.handle);
         match up {
             Some(h) => {
-                // (the link's ATT channel moves to this socket, as Linux's client override)
-                let others: Vec<u32> = self.socks.iter().filter_map(|(sid, s)| match &s.kind {
-                    Kind::L2(o) if *sid != id && o.handle == h && o.fixed_cid == l2cap::CID_ATT && o.state == L2State::Connected => Some(*sid),
-                    _ => None,
-                }).collect();
-                if !others.is_empty() {
-                    return Err(EISCONN);
-                }
                 if let Some(l) = self.l2_mut(id) {
                     l.state = L2State::Connected;
                     l.handle = h;
@@ -434,7 +452,8 @@ impl Host {
                 Ok(())
             }
             None => {
-                if !self.le_connect(dst, dst_type) {
+                let trusted = self.l2_mut(id).is_some_and(|l| l.admin);
+                if !self.le_connect(dst, dst_type, trusted) {
                     if let Some(l) = self.l2_mut(id) {
                         l.state = L2State::Open;
                     }
@@ -550,8 +569,12 @@ impl Host {
     // -----------------------------------------------------------------------------------
 
     /// The stored key for an LE device.
+    /// The stored key for `addr` that encrypts a link where we are central; in Secure
+    /// Connections Only mode a Secure Connections key with 16 bytes only (25-T review 1, M2: a
+    /// device with a legacy key pairs again, with Secure Connections, or not at all).
     fn ltk_of(&self, addr: &Bdaddr) -> Option<Ltk> {
-        self.ltks.iter().find(|k| &k.addr == addr && (k.sc() || k.central)).copied()
+        let sc_only = self.sc_only;
+        self.ltks.iter().find(|k| &k.addr == addr && (k.sc() || k.central) && (!sc_only || (k.sc() && k.size == s::KEY_SIZE_MAX))).copied()
     }
 
     /// Makes LE link `h` reach level `need`: encryption with the stored key if it is good
@@ -640,6 +663,11 @@ impl Host {
 
     /// Pairing starts on LE link `h` (this side the initiator).
     fn smp_start(&mut self, h: u16, need: u8) {
+        // (25-T review 1, m4: no pairing without random numbers)
+        if !s::rng_ok() {
+            self.smp_fail(h, s::F_UNSPECIFIED, false);
+            return;
+        }
         let bondable = self.settings & m::S_BONDABLE != 0;
         let sc_on = self.settings & m::S_SECURE_CONN != 0;
         let now = self.now;
@@ -782,6 +810,11 @@ impl Host {
             self.smp_fail(h, s::F_AUTH_REQ, true);
             return;
         }
+        // (25-T review 1, m5: Secure Connections on both sides: a 128-bit key only)
+        if sc_both && size != s::KEY_SIZE_MAX {
+            self.smp_fail(h, s::F_ENC_KEY_SIZE, true);
+            return;
+        }
         let mitm = (preq[3] | pres[3]) & s::AUTH_MITM != 0;
         let method = s::method(preq[1], pres[1], sc_both, mitm, true);
         let need = smp.need;
@@ -803,7 +836,10 @@ impl Host {
         smp.remote_dist = dist & (s::DIST_ENC | s::DIST_ID | s::DIST_SIGN);
         self.say(alloc::format!("{}: LE pairing: {}, {:?}, key size {}", hci::addr_text(&addr), if sc_both { "Secure Connections" } else { "legacy" }, method, size));
         if sc_both {
-            let kp = s::key_pair();
+            let Some(kp) = s::key_pair() else {
+                self.smp_fail(h, s::F_UNSPECIFIED, true);
+                return;
+            };
             let pdu = s::public_pdu(&kp);
             let smp = self.smp_mut(h).unwrap();
             smp.kp = Some(kp);
@@ -817,7 +853,10 @@ impl Host {
                 self.smp_send_legacy_confirm(h);
             }
             Method::PasskeyShow => {
-                let pk = s::passkey();
+                let Some(pk) = s::passkey() else {
+                    self.smp_fail(h, s::F_UNSPECIFIED, true);
+                    return;
+                };
                 self.smp_show_passkey(h, &ai, pk);
                 let smp = self.smp_mut(h).unwrap();
                 smp.tk = s::tk_of(pk);
@@ -851,8 +890,12 @@ impl Host {
 
     fn smp_send_legacy_confirm(&mut self, h: u16) {
         let Some(((iat, ia), (rat, ra))) = self.smp_addrs(h) else { return };
+        let Some(na) = s::rand16() else {
+            self.smp_fail(h, s::F_UNSPECIFIED, true);
+            return;
+        };
         let Some(smp) = self.smp_mut(h) else { return };
-        smp.na = s::rand16();
+        smp.na = na;
         let conf = sc::c1(&smp.tk, &smp.na, &smp.preq, &smp.pres, iat, &ia, rat, &ra);
         smp.state = SmpState::Confirm;
         let mut pdu = Vec::from(&[s::CONFIRM][..]);
@@ -861,6 +904,10 @@ impl Host {
     }
 
     fn smp_public_key(&mut self, h: u16, d: &[u8]) {
+        let (Some(na), Some(pk)) = (s::rand16(), s::passkey()) else {
+            self.smp_fail(h, s::F_UNSPECIFIED, true);
+            return;
+        };
         let Some(smp) = self.smp_mut(h) else { return };
         let (x, y): ([u8; 32], [u8; 32]) = (arr(d, 1), arr(d, 33));
         let Some(kp) = smp.kp.as_ref() else { return };
@@ -871,7 +918,7 @@ impl Host {
         smp.dhkey = dh;
         smp.pkb[..32].copy_from_slice(&x);
         smp.pkb[32..].copy_from_slice(&y);
-        smp.na = s::rand16();
+        smp.na = na;
         let method = smp.method;
         match method {
             Method::JustWorks | Method::Numeric => {
@@ -882,7 +929,6 @@ impl Host {
                 }
             }
             Method::PasskeyShow => {
-                let pk = s::passkey();
                 let ai = self.conns.iter().find(|c| c.up && c.handle == h).map(Self::conn_ai).unwrap_or([0; 7]);
                 self.smp_show_passkey(h, &ai, pk);
                 self.smp_sc_passkey_confirm(h);
@@ -897,10 +943,14 @@ impl Host {
 
     /// SC passkey entry: round `smp.round`'s confirm Cai.
     fn smp_sc_passkey_confirm(&mut self, h: u16) {
+        let Some(na) = s::rand16() else {
+            self.smp_fail(h, s::F_UNSPECIFIED, true);
+            return;
+        };
         let Some(smp) = self.smp_mut(h) else { return };
         let Some(pk) = smp.passkey else { return };
         let Some(kp) = smp.kp.as_ref() else { return };
-        smp.na = s::rand16();
+        smp.na = na;
         let pkax = sc::be(&kp.x);
         let pkbx: [u8; 32] = arr(&smp.pkb, 0);
         let cai = s::confirm_sc(&pkax, &pkbx, &smp.na, s::passkey_bit(pk, smp.round));
@@ -1047,7 +1097,16 @@ impl Host {
             }
             s::ID_INFO if d.len() >= 17 && smp.remote_dist & s::DIST_ENC == 0 && smp.remote_dist & s::DIST_ID != 0 => smp.rx_irk = Some(arr(d, 1)),
             s::ID_ADDR_INFO if d.len() >= 8 && smp.remote_dist & s::DIST_ID != 0 && smp.rx_irk.is_some() => {
-                smp.rx_id = Some((d[1], arr(d, 2)));
+                let (t, a): (u8, Bdaddr) = (d[1], arr(d, 2));
+                // (25-T review 1, M1: a device may not claim another device's identity)
+                if !self.identity_ok(h, t, &a) {
+                    let addr = self.conn_mut(h).map(|c| c.addr).unwrap_or([0; 6]);
+                    self.say(alloc::format!("{}: LE pairing: identity address refused", hci::addr_text(&addr)));
+                    self.smp_fail(h, s::F_INVALID_PARAMS, true);
+                    return;
+                }
+                let Some(smp) = self.smp_mut(h) else { return };
+                smp.rx_id = Some((t, a));
                 smp.remote_dist &= !s::DIST_ID;
             }
             s::SIGN_INFO if d.len() >= 17 && smp.remote_dist & (s::DIST_ENC | s::DIST_ID) == 0 && smp.remote_dist & s::DIST_SIGN != 0 => {
@@ -1061,6 +1120,36 @@ impl Host {
         if self.smp_mut(h).is_some_and(|x| x.remote_dist == 0) {
             self.smp_done(h);
         }
+    }
+
+    /// An identity address (type `t`, address `a`) link `h`'s peer gave in key distribution
+    /// (25-T review 1, M1): public, or static random (top bits 11, not all zeros or all ones
+    /// below them); not the identity of another bonded device (unless this link is that device:
+    /// its own address or an address its stored IRK resolves); not an address another link is
+    /// connected to.
+    pub(super) fn identity_ok(&self, h: u16, t: u8, a: &Bdaddr) -> bool {
+        let ty = match t {
+            0 => m::ADDR_LE_PUBLIC,
+            1 => m::ADDR_LE_RANDOM,
+            _ => return false,
+        };
+        if *a == [0; 6] || *a == [0xFF; 6] {
+            return false;
+        }
+        if ty == m::ADDR_LE_RANDOM {
+            let mut low = *a;
+            low[5] &= 0x3F;
+            if a[5] & 0xC0 != 0xC0 || low == [0; 6] || low == [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x3F] {
+                return false;
+            }
+        }
+        let Some(c) = self.conns.iter().find(|c| c.up && c.handle == h) else { return false };
+        let this = c.addr == *a || (c.addr_ty == m::ADDR_LE_RANDOM && self.resolve(&c.addr).is_some_and(|(x, _)| x == *a));
+        let bonded = self.ltks.iter().any(|k| k.addr == *a) || self.irks.iter().any(|k| k.addr == *a);
+        if bonded && !this {
+            return false;
+        }
+        !self.conns.iter().any(|o| o.handle != h && o.addr == *a)
     }
 
     /// The pairing of link `h` ended well: keys stored and told to bluetoothd.
@@ -1112,7 +1201,8 @@ impl Host {
             q.extend_from_slice(&irk);
             self.mgmt_event(EV_NEW_IRK, 0, &q, None);
             sc::wipe(&mut q);
-            if (id_addr, id_ty) != (addr, ty) {
+            // (M1: never two links by one address)
+            if (id_addr, id_ty) != (addr, ty) && !self.conns.iter().any(|o| o.handle != h && o.addr == id_addr) {
                 let c = &mut self.conns[i];
                 c.addr = id_addr;
                 c.addr_ty = id_ty;
@@ -1152,7 +1242,7 @@ impl Host {
                 }
             }
             None => {
-                if !self.le_connect(addr, ty) {
+                if !self.le_connect(addr, ty, true) {
                     self.mgmt_complete(sock, m::OP_PAIR_DEVICE, 0, m::NO_RESOURCES, &ai);
                     return;
                 }
@@ -1302,7 +1392,7 @@ impl Host {
         for (a, t) in hits {
             if self.conns.len() < CONNS_OPEN_MAX {
                 self.say(alloc::format!("{}: auto-connect", hci::addr_text(&a)));
-                self.le_connect(a, t);
+                self.le_connect(a, t, true);
             }
         }
     }

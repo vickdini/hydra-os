@@ -196,31 +196,38 @@ pub fn dhkey(kp: &sc::KeyPair, x: &[u8; 32], y: &[u8; 32]) -> Option<[u8; 32]> {
     kp.dhkey(&bx, &by)
 }
 
-/// A fresh key pair (random scalars until one is valid).
-pub fn key_pair() -> sc::KeyPair {
+/// A fresh key pair (random scalars until one is valid); None without random numbers
+/// (25-T review 1, m4: the caller refuses the pairing).
+pub fn key_pair() -> Option<sc::KeyPair> {
     loop {
         let mut r = [0u8; 32];
-        sc::random(&mut r);
+        if !sc::random(&mut r) {
+            return None;
+        }
         let kp = sc::KeyPair::from_random(&r);
         sc::wipe(&mut r);
         if let Some(kp) = kp {
-            return kp;
+            return Some(kp);
         }
     }
 }
 
-/// 16 random bytes.
-pub fn rand16() -> [u8; 16] {
+/// 16 random bytes (None without random numbers).
+pub fn rand16() -> Option<[u8; 16]> {
     let mut r = [0u8; 16];
-    sc::random(&mut r);
-    r
+    sc::random(&mut r).then_some(r)
 }
 
-/// A random six-digit passkey.
-pub fn passkey() -> u32 {
+/// A random six-digit passkey (None without random numbers).
+pub fn passkey() -> Option<u32> {
     let mut r = [0u8; 4];
-    sc::random(&mut r);
-    u32::from_le_bytes(r) % 1_000_000
+    sc::random(&mut r).then(|| u32::from_le_bytes(r) % 1_000_000)
+}
+
+/// Random numbers can be had (pairing starts only then).
+pub fn rng_ok() -> bool {
+    let mut r = [0u8; 8];
+    sc::random(&mut r)
 }
 
 /// Legacy pairing's TK of a passkey.

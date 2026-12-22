@@ -24,9 +24,10 @@
 #      devices, A2DP with AVRCP volume) and a WirePlumber drop-in that keeps Bluetooth audio
 #      to A2DP (/etc/wireplumber/wireplumber.conf.d/90-hydra-bluetooth.conf: Hydra has no
 #      SCO audio yet, so the hands-free profiles stay off; marked, taken out by --remove).
-#      Without evolution-source-registry: a session-bus override that starts obexd without
-#      its phonebook plugins (/usr/local/share/dbus-1/services/org.bluez.obex.service; their
-#      failing start kept obexd from offering Object Push; marked, taken out by --remove).
+#      A session-bus override (/usr/local/share/dbus-1/services/org.bluez.obex.service) that
+#      starts obexd through /usr/lib/hydra-bluetooth/obexd: without its phonebook plugins
+#      while evolution-source-registry is missing (their failing start kept obexd from
+#      offering Object Push), stock otherwise; marked, taken out by --remove.
 #   4. On a running Hydra with the system bus up: starts bluetoothd now (through
 #      hydra-session's supervisor) and shows `bluetoothctl show`. The icon is in the tray
 #      after logging in again.
@@ -110,33 +111,42 @@ unset_wp() {
 # 25-T: obexd's phonebook plugins (pbap server, irmc) use evolution-data-server's address
 # book; without evolution-source-registry (KDE systems: only evolution-data-server-common
 # comes in) their start fails and obexd never registers its server profiles with bluetoothd:
-# no Object Push, a phone's "send file" to this PC is refused. The session bus then starts
-# obexd without those two plugins (they could not work anyway); stock obexd again as soon as
-# the registry is installed (a re-run of this script).
+# no Object Push, a phone's "send file" to this PC is refused. The session bus starts obexd
+# through a wrapper that looks at every start (25-T review 1, m8): stock obexd when the
+# registry is there (installed later: no re-run needed), else without those two plugins.
 OBX=/usr/local/share/dbus-1/services/org.bluez.obex.service
+OBXW=/usr/lib/hydra-bluetooth/obexd
 OBX_MARK="# hydra-bluetooth: written by tools/bluetooth/install-bluetooth.sh (25-T)"
 set_obx() {
-    if [ -x /usr/libexec/evolution-source-registry ]; then
-        unset_obx
-        return 0
-    fi
     if [ -f $OBX ] && ! grep -qF "$OBX_MARK" $OBX; then
         say "$OBX is someone else's: kept"
         return 0
     fi
-    mkdir -p "$(dirname $OBX)" || fail "cannot create $(dirname $OBX)"
+    mkdir -p "$(dirname $OBX)" "$(dirname $OBXW)" || fail "cannot create $(dirname $OBX)"
+    cat >$OBXW.new <<OBXEOF || fail "cannot write $OBXW"
+#!/bin/sh
+$OBX_MARK
+# obexd for the session bus: without its phonebook plugins while evolution-data-server's
+# registry is missing (they would keep obexd from offering Object Push; docs/bluetooth-plan.md)
+if [ -x /usr/libexec/evolution-source-registry ]; then
+    exec /usr/libexec/bluetooth/obexd "\$@"
+fi
+exec /usr/libexec/bluetooth/obexd -P irmc,pbap "\$@"
+OBXEOF
+    chmod 755 $OBXW.new && mv $OBXW.new $OBXW || fail "cannot write $OBXW"
     cat >$OBX.new <<OBXEOF || fail "cannot write $OBX"
 $OBX_MARK
-# obexd without the phonebook plugins (no evolution-source-registry here; docs/bluetooth-plan.md)
+# obexd through Hydra's wrapper ($OBXW; docs/bluetooth-plan.md)
 [D-BUS Service]
 Name=org.bluez.obex
-Exec=/usr/libexec/bluetooth/obexd -P irmc,pbap
+Exec=$OBXW
 OBXEOF
     mv $OBX.new $OBX || fail "cannot write $OBX"
-    say "obexd: file transfer without the phonebook plugins ($OBX; from the next login)"
+    say "obexd: started through $OBXW (no phonebook plugins while evolution-source-registry is missing; from the next login)"
 }
 unset_obx() {
     [ -f $OBX ] && grep -qF "$OBX_MARK" $OBX && rm -f $OBX
+    [ -f $OBXW ] && grep -qF "$OBX_MARK" $OBXW && rm -f $OBXW
     true
 }
 bluez_up() { dbus-send --system --print-reply --dest=org.bluez / org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; }

@@ -148,7 +148,7 @@ pub fn parse_keyboard(desc: &[u8]) -> Option<Keyboard> {
                 uses_ids = true;
             }
             (1, 9) => g.count = raw,
-            (1, 10) => stack.push(g),
+            (1, 10) if stack.len() < 32 => stack.push(g), // (25-T review 1, m6: bounded)
             (1, 11) => g = stack.pop().unwrap_or_default(),
             (2, 0) => usages.push(if size == 4 { raw } else { g.page << 16 | raw }),
             (2, 1) => umin = Some(raw & 0xFFFF),
@@ -180,7 +180,7 @@ impl Keyboard {
         if let Some((off, n)) = self.keys {
             let mut j = 2;
             for i in 0..n {
-                let k = byte_at(off + 8 * i)?;
+                let k = byte_at(off.saturating_add(8 * i))?;
                 // (1..3: rollover and errors: the report says nothing about the keys)
                 if (1..=3).contains(&k) {
                     return None;

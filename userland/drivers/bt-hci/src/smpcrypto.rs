@@ -313,9 +313,22 @@ impl KeyPair {
     }
 }
 
-/// Random bytes: the CPU's RDRAND mixed through SHA-256 with the time stamp counter and a
-/// running state (as the Wi-Fi driver's nonces; without RDRAND the counter's jitter).
-pub fn random(out: &mut [u8]) {
+#[cfg(test)]
+std::thread_local! {
+    /// Host tests: this thread's random numbers fail (a CPU without RDRAND).
+    pub static RNG_OFF: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Random bytes: the CPU's RDRAND mixed through SHA-256 with a running state and counter.
+/// 25-T review 1 (m4): there is no fallback. Without RDRAND (or when it keeps failing) the
+/// answer is false and `out` is zeroed: pairing is then refused, never keyed by a guessable
+/// time stamp counter.
+pub fn random(out: &mut [u8]) -> bool {
+    #[cfg(test)]
+    if RNG_OFF.with(|x| x.get()) {
+        wipe(out);
+        return false;
+    }
     use core::sync::atomic::{AtomicU64, Ordering};
     static STATE: AtomicU64 = AtomicU64::new(0xbb67_ae85_84ca_a73b);
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -336,15 +349,18 @@ pub fn random(out: &mut [u8]) {
         }
         unsafe { rd() }
     }
-    let tsc = || unsafe { core::arch::x86_64::_rdtsc() };
     let mut at = 0;
     while at < out.len() {
         let mut seed: Vec<u8> = Vec::with_capacity(56);
         let c = COUNTER.fetch_add(1, Ordering::Relaxed);
         seed.extend_from_slice(&STATE.load(Ordering::Relaxed).to_le_bytes());
         seed.extend_from_slice(&c.to_le_bytes());
-        for i in 0..5u32 {
-            let v = hw().unwrap_or_else(|| tsc().rotate_left(13 * i));
+        for _ in 0..5 {
+            let Some(v) = hw() else {
+                wipe(&mut seed);
+                wipe(out);
+                return false;
+            };
             seed.extend_from_slice(&v.to_le_bytes());
         }
         let h = crate::sha256::digest(&seed);
@@ -354,5 +370,6 @@ pub fn random(out: &mut [u8]) {
         out[at..at + n].copy_from_slice(&h[..n]);
         at += n;
     }
+    true
 }
 // w25-t end

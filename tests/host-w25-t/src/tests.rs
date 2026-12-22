@@ -862,14 +862,25 @@ fn le_pair_refuses_short_keys() {
     assert_eq!(st, m::AUTH_FAILED);
     assert!(r.h.ltks.is_empty());
     assert!(r.h.log.iter().any(|l| l.contains("reason 0x06")), "{:?}", r.h.log);
-    // 7 bytes: taken, at most level 2 (as BR/EDR's rule)
+    // 7 bytes, legacy pairing: taken, at most level 2 (as BR/EDR's rule)
     let mut r = Rig::new();
     r.power_on();
     r.f.keyboard.key_size = 7;
+    r.f.keyboard.sc = false;
     let (st, _) = r.pair_kbd(0x04, true);
     assert_eq!(st, m::SUCCESS);
     assert_eq!(r.h.ltks[0].size, 7);
     assert_eq!(r.kbd_link().unwrap().level(), 2);
+    // (review 1, m5) Secure Connections on both sides: 16 bytes or nothing
+    for size in [7u8, 15] {
+        let mut r = Rig::new();
+        r.power_on();
+        r.f.keyboard.key_size = size;
+        let (st, _) = r.pair_kbd(0x04, true);
+        assert_eq!(st, m::AUTH_FAILED, "SC with {size} bytes");
+        assert!(r.h.ltks.is_empty());
+        assert!(r.h.log.iter().any(|l| l.contains("reason 0x06")), "{:?}", r.h.log);
+    }
 }
 
 #[test]
@@ -1164,4 +1175,186 @@ fn fake_phone_has_a2dp_source_and_avrcp_target() {
     assert_eq!(r.f.sink.sep, Sep::Idle, "the headset's own end point untouched");
     let c = r.l2(fake::DEVICES[PHONE].addr, peer::PSM_AVCTP, 1);
     assert!(r.h.poll(c) & host::POLL_OUT != 0);
+}
+
+// ------------------------------------------------------------------------------------- review 1
+
+/// (review 1, M1) The identity address a device gives in key distribution.
+#[test]
+fn le_identity_address_is_checked() {
+    let refused = |claim: (u8, hci::Bdaddr)| {
+        let mut r = Rig::new();
+        r.power_on();
+        r.f.keyboard.id_claim = Some(claim);
+        let (st, _) = r.pair_kbd(0x04, true);
+        assert_eq!(st, m::AUTH_FAILED, "{claim:?}");
+        assert!(r.h.ltks.is_empty() && r.h.irks.is_empty(), "{claim:?}");
+        assert!(r.h.log.iter().any(|l| l.contains("identity address refused")), "{:?}", r.h.log);
+        assert!(r.h.log.iter().any(|l| l.contains("reason 0x0a")), "{:?}", r.h.log);
+    };
+    // random but not static (a resolvable private address), all zeros, all ones, a bad type
+    refused((1, [1, 2, 3, 4, 5, 0x45]));
+    refused((1, [0, 0, 0, 0, 0, 0xC0]));
+    refused((1, [0xFF; 6]));
+    refused((0, [0; 6]));
+    refused((2, [1, 2, 3, 4, 5, 6]));
+    // another bonded device's identity: refused, that device's key stays as it was
+    let other: hci::Bdaddr = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+    let mut r = Rig::new();
+    r.power_on();
+    r.h.ltks.push(host::Ltk { addr: other, addr_ty: m::ADDR_LE_PUBLIC, ty: host::lehost_ev::LTK_P256_AUTH, central: false, size: 16, ediv: 0, rand: [0; 8], val: [7; 16] });
+    r.f.keyboard.id_claim = Some((0, other));
+    let (st, _) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::AUTH_FAILED);
+    assert_eq!(r.h.ltks.len(), 1);
+    assert_eq!(r.h.ltks[0].val, [7; 16]);
+    assert!(r.h.conns.iter().all(|c| c.addr != other), "no link took the bonded address");
+    // a public identity of its own: taken, the link is known by it
+    let mut r = Rig::new();
+    r.power_on();
+    let id: hci::Bdaddr = [1, 2, 3, 4, 5, 6];
+    r.f.keyboard.id_claim = Some((0, id));
+    let (st, _) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::SUCCESS);
+    assert_eq!(r.h.ltks[0].addr, id);
+    assert!(r.h.conns.iter().any(|c| c.up && c.addr == id));
+}
+
+/// (review 1, M2) Secure Connections Only: a stored legacy key does not encrypt; the device
+/// pairs again with Secure Connections, or not at all.
+#[test]
+fn le_sc_only_mode_takes_no_legacy_keys() {
+    let mut r = Rig::new();
+    r.power_on();
+    r.f.keyboard.sc = false;
+    let (st, _) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::SUCCESS);
+    assert!(!r.h.ltks[0].sc());
+    r.mgmt(m::OP_DISCONNECT, &kbd_ai());
+    r.run(500);
+    r.mgmt(m::OP_SET_SECURE_CONN, &[2]);
+    r.run(10);
+    assert!(r.h.sc_only);
+    // the keyboard (Secure Connections now) pairs again; the legacy key never encrypted
+    r.f.keyboard.sc = true;
+    let pairings = r.f.keyboard.pairings;
+    let s = r.att();
+    r.h.l2_set_opts(s, 0, 2, 0).unwrap();
+    r.run(3000);
+    assert_eq!(r.f.keyboard.pairings, pairings + 1, "{:?}", r.h.log);
+    assert!(r.h.ltks.iter().any(|k| k.sc() && k.size == 16));
+    assert_eq!(r.kbd_link().unwrap().level(), 4);
+    // a device that has legacy pairing only: refused
+    let mut r = Rig::new();
+    r.power_on();
+    r.f.keyboard.sc = false;
+    r.mgmt(m::OP_SET_SECURE_CONN, &[2]);
+    r.run(10);
+    let (st, _) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::AUTH_FAILED);
+    assert!(r.h.ltks.is_empty());
+}
+
+/// (review 1, m1) The ATT listener's child takes its security level and MTU.
+#[test]
+fn le_att_child_inherits_listener_options() {
+    let mut r = Rig::new();
+    r.power_on();
+    let l = r.h.open(2, 5, 0, true, false).unwrap();
+    r.h.l2_bind(l, 0, l2cap::CID_ATT, m::ADDR_LE_PUBLIC).unwrap();
+    r.h.l2_set_opts(l, 100, 3, 0).unwrap();
+    r.h.l2_listen(l, 4).unwrap();
+    let (st, _) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::SUCCESS);
+    let child = r.h.l2_accept(l).expect("child");
+    let i = r.h.l2_info(child).unwrap();
+    assert_eq!((i.sec, i.imtu), (3, 100));
+}
+
+/// (review 1, m2) One ATT socket per LE link: the other waiters get EISCONN; a connect on a
+/// link that has one fails without changing the socket.
+#[test]
+fn le_one_att_socket_per_link() {
+    let mut r = Rig::new();
+    r.power_on();
+    let open = |r: &mut Rig| {
+        let s = r.h.open(2, 5, 0, true, false).unwrap();
+        r.h.l2_bind(s, 0, l2cap::CID_ATT, m::ADDR_LE_PUBLIC).unwrap();
+        s
+    };
+    let (a, b) = (open(&mut r), open(&mut r));
+    let kb = fake::DEVICES[KBD].addr;
+    assert_eq!(r.h.l2_connect_fixed(a, kb, m::ADDR_LE_RANDOM, l2cap::CID_ATT), Err(115));
+    assert_eq!(r.h.l2_connect_fixed(b, kb, m::ADDR_LE_RANDOM, l2cap::CID_ATT), Err(115));
+    r.run(300);
+    assert!(r.h.poll(a) & host::POLL_OUT != 0);
+    assert!(r.h.poll(b) & host::POLL_HUP != 0);
+    assert_eq!(r.h.take_error(b), 106, "EISCONN");
+    let c = open(&mut r);
+    assert_eq!(r.h.l2_connect_fixed(c, kb, m::ADDR_LE_RANDOM, l2cap::CID_ATT), Err(106));
+    assert_eq!(r.h.l2_info(c).unwrap().state, host::L2State::Bound, "left as it was");
+}
+
+/// (review 1, m3) LE connects of programs without CAP_NET_ADMIN are capped; bluetoothd's are not.
+#[test]
+fn le_untrusted_connects_are_capped() {
+    let mut r = Rig::new();
+    r.power_on();
+    let mut res = Vec::new();
+    for i in 0..6u8 {
+        let s = r.h.open(2, 5, 0, false, false).unwrap();
+        r.h.l2_bind(s, 0, l2cap::CID_ATT, m::ADDR_LE_PUBLIC).unwrap();
+        res.push(r.h.l2_connect_fixed(s, [i, 9, 9, 9, 9, 0xC9], m::ADDR_LE_RANDOM, l2cap::CID_ATT));
+    }
+    assert_eq!(&res[..4], &[Err(115); 4]);
+    assert_eq!(&res[4..], &[Err(11); 2], "EAGAIN past the untrusted limit");
+    let s = r.h.open(2, 5, 0, true, false).unwrap();
+    r.h.l2_bind(s, 0, l2cap::CID_ATT, m::ADDR_LE_PUBLIC).unwrap();
+    assert_eq!(r.h.l2_connect_fixed(s, [7, 9, 9, 9, 9, 0xC9], m::ADDR_LE_RANDOM, l2cap::CID_ATT), Err(115), "trusted");
+}
+
+/// (review 1, m4) No pairing without random numbers (no time stamp counter fallback).
+#[test]
+fn le_no_pairing_without_random_numbers() {
+    let mut b = [1u8; 16];
+    sc::RNG_OFF.with(|x| x.set(true));
+    assert!(!sc::random(&mut b));
+    assert_eq!(b, [0; 16], "nothing usable left in the buffer");
+    assert!(crate::smp::rand16().is_none() && crate::smp::passkey().is_none() && crate::smp::key_pair().is_none());
+    let mut r = Rig::new();
+    r.power_on();
+    let (st, _) = r.pair_kbd(0x04, true);
+    sc::RNG_OFF.with(|x| x.set(false));
+    assert_eq!(st, m::AUTH_FAILED);
+    assert!(r.h.ltks.is_empty());
+    assert_eq!(r.f.keyboard.pairings, 0);
+    assert!(crate::smp::rand16().is_some());
+}
+
+/// (review 1, m6) Hostile report descriptors through /dev/uhid: no overflow, bounded work.
+#[test]
+fn uhid_hostile_descriptors() {
+    use crate::uhid_xlate::hid;
+    // Usage Minimum near u32::MAX with 64 fields (pointer and consumer parsers)
+    let d: &[u8] = &[0x05, 0x0C, 0x1B, 0xF0, 0xFF, 0xFF, 0xFF, 0x75, 0x01, 0x95, 0x40, 0x81, 0x02, 0x81, 0x02];
+    let _ = hid::parse(d);
+    let _ = hid::parse_consumer(d);
+    // thousands of Input items: the fields stay bounded
+    let mut big = vec![0x05, 0x0C, 0x09, 0xE9, 0x75, 0x01, 0x95, 0x40];
+    for _ in 0..1500 {
+        big.extend_from_slice(&[0x81, 0x02]);
+    }
+    let c = hid::parse_consumer(&big).expect("consumer fields");
+    let _ = c.pressed(&[0xFF; 64]);
+    let _ = hid::parse(&big);
+    // a keyboard whose key array sits past a saturated offset; deep Push nesting
+    let mut k = vec![0xA4; 200];
+    k.extend_from_slice(&[0x05, 0x07, 0x77, 0xFF, 0xFF, 0xFF, 0xFF, 0x95, 0x40, 0x81, 0x01, 0x81, 0x01, 0x75, 0x08, 0x95, 0x06, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00]);
+    if let Some(kb) = ux::parse_keyboard(&k) {
+        assert!(kb.boot(&[0; 64]).is_none(), "keys past any report");
+    }
+    let mut ev = create2(b"evil", &k);
+    let _ = ux::Device::create2(&ev).map(|mut d| d.input(&[0xFF; 64]));
+    ev[260..262].copy_from_slice(&(big.len().min(4096) as u16).to_le_bytes());
+    let _ = ux::Device::create2(&create2(b"big", &big[..big.len().min(4096)])).map(|mut d| d.input(&[0xFF; 64]));
 }
