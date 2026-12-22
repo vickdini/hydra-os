@@ -739,3 +739,12 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
 - New host crate `tests/host-w24-w`, 32 tests: vectors, plus a scripted WPA3 access point in `link_tests.rs`.
 - Found by those tests: an SAE failure reached the link after the station had forgotten its BSS, so a transition network never fell back to PSK. `Link::sae_join` now keeps the BSSID and the transition flag.
 - Deploy: the kernel, because the driver is built into it. Also `hydra-nm.elf`. No packages.
+- Review 1 (24-W):
+  - SAE→PSK fallback: only after no answer or status 13/77, never on MFPR or `Link::sae_strict` SSIDs (`note_bss` from every beacon in main.rs), 5 minutes (`SAE_FALLBACK_MS`). The residual risk is in wifi-plan 14.1.
+  - `sae::FailKind`: only a bad confirm is wrong-password evidence. Invalid commits are ignored; up to 4 commits are answered (`MAX_PEERS`).
+  - Message 3 RSNXE and group management cipher checked (`eapol::parse_rsnxe`, `Supplicant::ap_rsnxe`).
+  - `mgmt_rx_pn` is reset on a pairwise rekey.
+  - `link::secret_key`: the SAE password is kept for 1..=128 bytes, `Psk::psk_ok`.
+  - Fresh SA Query IDs (`sa_ids`).
+  - `crypto::ccmp_check_decrypted` for chip-decrypted management frames.
+  - Host tests: host-w24-w 41.

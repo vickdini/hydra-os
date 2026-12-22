@@ -1086,14 +1086,28 @@ While the link is up, the driver reports `akm=`, `pmf=` and `sae_fallback=1`. hy
   - Unicast robust management frames go both ways with CCMP and the pairwise key, with their own replay counter.
   - An unprotected unicast deauthentication or disassociation is never acted on. It starts an SA Query, retried every 206 ms. If no protected answer comes within 1024 ms, the link goes down. The access point's SA Queries are answered, protected.
   - Association status 30 (try later) waits for the Timeout Interval's comeback time, at most 3 times.
-- **Transition mode** (AKMs 2 and 8): SAE first. If SAE fails (refused, or no confirm), that BSSID is joined with WPA2-PSK (with PMF capable) until the next `wifi connect`, a new passphrase or a restart. The log says "SAE failed on this WPA2/WPA3 transition network: falling back to WPA2-PSK". When only a 64-hex PSK is known (SAE needs the passphrase), PSK is used directly. A WPA3-only network never falls back.
+- **Transition mode** (AKMs 2 and 8): SAE first. WPA2-PSK (with PMF capable) is used instead only when all of these hold (review 1):
+  - the access point did not answer our commit at all, or answered status 13 (algorithm not supported) or 77 (group not supported). A refusal with another status, an anti-clogging loop, silence after its commit, or a confirm that does not check never leads to PSK;
+  - the beacon does not require PMF (MFPR);
+  - this SSID was not heard as WPA3-only or with MFPR in this boot, and was not joined with PMF required (`Link::sae_strict`, fed by every beacon);
+  - the password is also a WPA2 PSK.
+
+  The fallback then lasts 5 minutes (`SAE_FALLBACK_MS`) for that BSSID, after which SAE is tried again. A new passphrase or `wifi connect` clears it at once. The log says "SAE failed (...): this WPA2/WPA3 transition network is joined with WPA2-PSK next", then "SAE failed on this WPA2/WPA3 transition network: falling back to WPA2-PSK". `wifi status` shows a `sae:` line. When only a PMK is known (no password), PSK is used directly on such a network. A WPA3-only network never falls back.
+- **Residual risk of the fallback.** The beacon and the SAE status frames are not authenticated. Someone in radio range could forge a transition beacon for a WPA3-only network the station has not heard yet in this boot, then forge silence (jamming) or status 13. The station would then join with PSK and send message 2, whose MIC allows an offline dictionary attack on the password. Transition mode has this weakness by design. The standard's remedy, the Transition Disable KDE in message 3 (WPA3 R3), is not implemented yet. The strict SSID list, the MFPR rule and the 5-minute limit narrow it. A network that is really WPA3-only is only safe from this if it is heard once before such an attack. The boot word `rtwnosae` does not help here; the remedy is a WPA3-only network with PMF required.
+- **Wrong-password evidence (review 1).** Only a confirm from the access point that does not check against any commit we answered counts as a sign of a wrong password. Silence, invalid or forged commits, and refusals count as failures without evidence: the passphrase is kept and retried with back-off. An invalid commit is ignored. A second valid commit (for example a forged one) does not replace the first: up to 4 commits are answered, and the AP's confirm is checked against each.
+- **Message 3 (review 1)** must repeat the beacon's RSNXE (one present and the other absent is a difference too) and the group management cipher, besides the RSN fields of W3. This prevents a forged beacon from stripping the H2E bit to force hunting and pecking.
+- **SAE passwords (review 1).** The password is kept for SAE whenever it is 1 to 128 bytes, 64 hex digits included. A WPA2 PSK is derived only from an 8..63-character passphrase or 64 hex digits; otherwise PSK networks are refused ("good for WPA3-SAE only"). The kernel's `wifi connect` path and hydra-nm still pass only 8..64-byte secrets.
 - **Secrets**: the driver keeps the passphrase (wiped on change) besides the PSK. hydra-nm, the shell's `wifi connect` and `wifi.conf` give the password, as before. Nothing secret is logged.
 
 ### 14.2 The chip's crypto (findings)
 
 - **Key table.** The RTL8821C key table (CAM) has no BIP/AES-CMAC entry type. rtw88 refuses `WLAN_CIPHER_SUITE_AES_CMAC` in `rtw_ops_set_key`, so mac80211 does BIP in software. Here BIP is in the driver too.
 - **Management TX.** rtw88 sets `SW_MGMT_TX`, so the chip does not encrypt management frames. Protected management frames are CCMP-encrypted in the driver (`crypto::ccmp_encrypt`). The nonce uses the management flag and the AAD the 24-byte header. They are sent with `sec_type` 0 and the pairwise key's packet number.
-- **Management RX.** Protected management frames may arrive already decrypted (the RX descriptor's decrypted bit, header and MIC left in place) or still encrypted. The driver handles both forms.
+- **Management RX.** Protected management frames may arrive already decrypted (the RX descriptor's decrypted bit: `!SWDEC && ENC_TYPE != none`, header and MIC left in place) or still encrypted.
+  - Review 1: rtw88 and mac80211 trust the chip's `decrypted` flag (`RX_FLAG_DECRYPTED`). The descriptor's `icv_err` bit is dropped here as in rtw88. But nothing documents that the RTL8821C checks the CCMP MIC of management frames with the right key. So the driver checks the MIC of every chip-decrypted management frame itself, with our pairwise key: the MIC as received (T ^ S0), or T should the chip leave it decrypted.
+  - A frame that does not check is dropped, and logged once ("... rtwswcrypto decrypts in software"). Should the chip strip or zero the MIC, protected management frames would all be dropped. That costs only denial of service (an unprotected deauthentication then ends the link after its SA Query times out), and the boot word `rtwswcrypto` avoids it.
+  - Data frames keep W3's behaviour (trusting the chip, as mac80211 does).
+- **Packet numbers.** Management frames have their own receive packet-number counter, reset with each new pairwise key (review 1). Each SA Query retransmission has a fresh transaction ID, and an answer to any of them counts.
 
 ### 14.3 Knobs and lines to look for
 
@@ -1109,7 +1123,7 @@ While the link is up, the driver reports `akm=`, `pmf=` and `sae_fallback=1`. hy
 
 ### 14.4 Tests
 
-`tests/host-w24-w`: 32 tests.
+`tests/host-w24-w`: 41 tests (9 added in review 1: fallback only on no answer or status 13/77 and only for 5 minutes, never on strict SSIDs or MFPR; forged commits; silence versus a bad confirm; RSNXE and group management cipher in message 3; management packet numbers after a pairwise rekey; SAE passwords of 64 hex digits and under 8 characters; fresh SA Query IDs; checked chip-decrypted management frames).
 
 - **Vectors (17 tests):**
   - HMAC-SHA256 (RFC 4231), HKDF (RFC 5869), AES-CMAC (RFC 4493), KDF block layout;
