@@ -3019,7 +3019,8 @@ pub fn force_fault_signal(ctx: &mut ExceptionContext, fpu: *mut FpuState, sig: u
             );
         }
         let base = ctx.rsp.wrapping_sub(0x20) & !7;
-        if crate::memory::vm::prefault_current(base, 0xe0, false) {
+        // (w24-b review 1: only a user range: a kernel-mode rsp is never read here)
+        if crate::memory::vm::is_user_range(base, 0xe0) && crate::memory::vm::prefault_current(base, 0xe0, false) {
             for row in 0..7u64 {
                 let a = base + row * 0x20;
                 // SAFETY: the range was faulted in readable just above
@@ -3043,7 +3044,7 @@ fn fault_code_refs(ctx: &ExceptionContext) {
     let sp = ctx.rsp & !7;
     let mut words = [0u64; 0x100];
     // (near the stack's top a shorter window)
-    let n = [0x100usize, 0x80, 0x20].into_iter().find(|&n| crate::memory::vm::prefault_current(sp, n as u64 * 8, false)).unwrap_or(0);
+    let n = [0x100usize, 0x80, 0x20].into_iter().find(|&n| crate::memory::vm::is_user_range(sp, n as u64 * 8) && crate::memory::vm::prefault_current(sp, n as u64 * 8, false)).unwrap_or(0);
     let have_stack = n > 0;
     if have_stack {
         for (i, w) in words[..n].iter_mut().enumerate() {
