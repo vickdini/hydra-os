@@ -870,3 +870,20 @@ Wave 24 group 24-O: open/unlink object-number reuse (docs/path-cache-design.md s
   - Host fakes: `host-t30` `ZfsClient::open_ref_gen`/`release` + `Rec::released`;
     `host-t26` `fake::fd::REFUSE_CHECKED`.
   - reusestorm has a `fifo` mode (in `all`; `nuc-w24o.sh` accepts it).
+
+## w25-l
+
+Live session copied into RAM (wave 15 group 15-R's feature; audit, background copy, notice, VM test).
+Design and measurements: `docs/live-toram.md`.
+
+- Shared files changed:
+  - `src/compat/linux/devices.rs`: `refresh_toram()` (uefi only, `// w25-l` markers) rewrites
+    `/run/hydra/toram`; it is called by `fs::toram::follow` while a background copy runs.
+  - `src/fs/zfs/fsproto.rs`: `TORAM_MODE_PARTIAL`, `TS_BACKGROUND`, `TS_DONE_MS` (`wave25 GL`).
+- Full mode now copies in the background after zfs-server registers; boot word `toram_wait`
+  copies before the desktop, as 15-R did. Install mode is unchanged (before the desktop).
+- `userland/hydra-live/hydra-live-hint` stays running during a background copy and sends the
+  Plasma notification "You can now remove the USB stick".
+- VM test: `tools/live-toram/toram_vm.sh` (stick image under /opt/u2604/tmp only).
+- Merge: the lead should run IREP (installer e2e) as usual; 25-L ran the installer after a stick
+  pull in `toram_vm.sh INSTALL=1` instead (IREP writes into E:\os\scratch).

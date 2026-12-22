@@ -317,6 +317,14 @@ impl Vdev {
         }
     }
 
+    /// wave25 GL: the RAM disk, to change (the background copy).
+    pub fn mem_disk_mut(&mut self) -> Option<&mut super::toram::MemDisk> {
+        match &mut self.backend {
+            Backend::Mem(d) => Some(d),
+            _ => None,
+        }
+    }
+
     /// Whether reading neighbours of a block in the same request pays ([`Spa::read_around`]):
     /// a disk, or a RAM copy with the stick below for some blocks.
     fn reads_from_disk(&self) -> bool {

@@ -820,3 +820,7 @@ fn a_failure_asked_for_leaves_the_pool_on_the_stick() {
     let w = crate::fs::toram::zfs_words(true, b"toram=full toram_fail", 9000);
     assert_eq!(w, vec!["toram=full", "ram_mib=9000", "toram_fail=1"]);
 }
+
+// wave25 GL: the full copy in the background (its tests use the helpers above)
+#[path = "background_tests.rs"]
+mod background;

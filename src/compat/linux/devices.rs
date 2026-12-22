@@ -2969,6 +2969,21 @@ pub fn refresh_bt_tree(present: bool, soft: bool) {
 }
 // w24-t end
 
+// w25-l begin
+/// Rewrites `/run/hydra/toram` (the copy into RAM behind the desktop moved on or ended:
+/// `fs::toram`'s follower).
+#[cfg(target_os = "uefi")]
+pub fn refresh_toram() {
+    let Some(root) = LINUX_ROOT.lock().clone() else { return };
+    let Ok(root_ino) = crate::fs::ZfsClient::resolve(0, root.as_bytes(), true) else { return };
+    let Some(content) = crate::fs::toram::run_file() else { return };
+    let mut tree = Tree { root: root_ino, changed: false, at: String::new() };
+    if let Err(e) = crate::fs::zfs::with_server(|s| tree.file_bytes(s, "/run/hydra/toram", &content, 0o644)) {
+        crate::kprintln!("[devices] rewriting /run/hydra/toram failed at {}: errno {}", tree.at, -e);
+    }
+}
+// w25-l end
+
 /// Rewrites the UEFI variable files (after a variable changed).
 pub fn refresh_efivars() {
     let Some(root) = LINUX_ROOT.lock().clone() else { return };

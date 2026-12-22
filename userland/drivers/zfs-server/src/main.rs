@@ -383,11 +383,48 @@ fn main(args: &[&str]) {
     // a caller on the kernel's direct path (vfs-server) gets the CPU back as this server
     // parks, and its next request finds it parked (Group 20's note for wave 7)
     let mut answer: Option<(u64, Message)> = None;
+    // wave25 GL: while a full copy runs in the background the desktop's requests come first:
+    // the copy goes on when no request came for IDLE_MS (a step of one 1 MiB run, then the
+    // next look for a request without waiting), and under a steady stream of requests one
+    // run every PACE_MS all the same. (The first try, 8 MiB at every gap between requests,
+    // held the desktop back until the whole copy was done: measured 330 s on a 9 GB pool.)
+    const IDLE_MS: u64 = 100;
+    const PACE_MS: u64 = 250;
+    let mut last_step = 0u64;
+    let mut last_req = 0u64;
     loop {
-        let got = match answer.take() {
-            Some((id, r)) => hydra_rt::svccall::reply_recv(ENDPOINT_ZFS_SERVER, id, &r, 0),
-            None => sys::svc_recv(ENDPOINT_ZFS_SERVER),
+        let bg = ramdisk::background();
+        let got = if bg {
+            // (the answer first, so no step delays it)
+            if let Some((id, r)) = answer.take() {
+                let _ = sys::svc_reply(ENDPOINT_ZFS_SERVER, id, &r);
+            }
+            let now = clock_ms();
+            if now.wrapping_sub(last_step) >= PACE_MS {
+                ramdisk::step(false);
+                last_step = clock_ms();
+            }
+            let idle = now.wrapping_sub(last_req) >= IDLE_MS;
+            // (ticks of 10 ms: wait up to IDLE_MS for a request, unless idle already)
+            sys::svc_recv_notify(ENDPOINT_ZFS_SERVER, if idle { hydra_rt::protocol::RECV_POLL } else { IDLE_MS / 10 })
+        } else {
+            match answer.take() {
+                Some((id, r)) => hydra_rt::svccall::reply_recv(ENDPOINT_ZFS_SERVER, id, &r, 0),
+                None => sys::svc_recv(ENDPOINT_ZFS_SERVER),
+            }
         };
+        if bg {
+            match &got {
+                Ok((0, _)) | Err(_) => {
+                    if clock_ms().wrapping_sub(last_req) >= IDLE_MS {
+                        ramdisk::step(false);
+                        last_step = clock_ms();
+                    }
+                    continue;
+                }
+                Ok(_) => last_req = clock_ms(),
+            }
+        }
         match got {
             Ok((0, _)) => {}
             // (never spin on a failing receive)
@@ -553,7 +590,10 @@ fn zfs_init(usb: bool, toram: &ramdisk::Args) -> Result<(), &'static str> {
             // (a pool in RAM that cannot be imported is given up for good: the stick, not a
             // restart that tries the RAM disk again; wave15 GR review)
             ramdisk::Resume::Ram(vdev) => match ZfsServer::try_on(vdev) {
-                Ok(s) => s,
+                Ok(mut s) => {
+                    ramdisk::after_resume(&mut s); // wave25 GL
+                    s
+                }
                 Err(v) => {
                     drop(v);
                     ramdisk::import_failed();
@@ -593,3 +633,9 @@ fn stick_or_stop() -> ZfsServer {
     }
 }
 // wave15 GR end
+
+/// wave25 GL: milliseconds of the wall clock (the background copy's pace).
+fn clock_ms() -> u64 {
+    let (s, ns) = sys::clock();
+    s * 1000 + ns as u64 / 1_000_000
+}

@@ -41,21 +41,42 @@ f.setPointSizeF(f.pointSizeF() * 1.6)
 title.setFont(f)
 box.addWidget(title)
 # wave15 GR: where Hydra runs from (/run/hydra/toram: the pool copied into memory at start)
-toram = {}
-try:
-    with open("/run/hydra/toram") as f:
-        toram = dict(l.rstrip("\n").split("=", 1) for l in f if "=" in l)
-except OSError:
-    pass
-if toram.get("stick_removable") == "1":
-    where = "Hydra is running from this computer's memory: you can remove the USB stick now."
-elif toram.get("state") == "active" and toram.get("mode") == "install":
-    where = "Hydra is running from the USB stick (the installer is in memory)."
-else:
-    where = "Hydra is running from the USB stick."
+def read_toram():
+    try:
+        with open("/run/hydra/toram") as f:
+            return dict(l.rstrip("\n").split("=", 1) for l in f if "=" in l)
+    except OSError:
+        return {}
+
+
+def copying(t):
+    # wave25 GL: the copy into memory goes on behind the desktop
+    return t.get("background") == "1" and t.get("state") in ("copying", "checking")
+
+
+def where_text(t):
+    if t.get("stick_removable") == "1":
+        return "Hydra is running from this computer's memory: you can remove the USB stick now."
+    if copying(t):
+        pct = ""
+        try:
+            done, total = int(t.get("done", "0")), int(t.get("total", "0"))
+            if total > 0 and t.get("state") == "copying":
+                pct = " (%d %%)" % min(100, done * 100 // total)
+        except ValueError:
+            pass
+        return ("Hydra is being copied into this computer's memory%s; keep the USB stick in until "
+                "Hydra says it can be removed." % pct)
+    if t.get("state") == "active" and t.get("mode") == "install":
+        return "Hydra is running from the USB stick (the installer is in memory)."
+    return "Hydra is running from the USB stick."
+
+
+REST = (" Nothing you do here is saved to this computer, and nothing on it is changed.\n\n"
+        "To keep Hydra, click \"Install Hydra\" (also on the desktop).")
+toram = read_toram()
 print(time.ctime(), "toram:", toram.get("mode", "-"), toram.get("state", "-"), file=log, flush=True)
-text = QLabel(where + " Nothing you do here is saved to this computer, "
-              "and nothing on it is changed.\n\nTo keep Hydra, click \"Install Hydra\" (also on the desktop).")
+text = QLabel(where_text(toram) + REST)
 text.setWordWrap(True)
 text.setMinimumWidth(420)
 box.addWidget(text)
@@ -77,6 +98,88 @@ def start_installer():
 
 install.clicked.connect(start_installer)
 keep.clicked.connect(w.reject)
+
+
+# wave25 GL: while the copy goes on behind the desktop, this program stays (also after the
+# window is closed) and says when it ends: a desktop notification ("You can now remove the
+# USB stick"), and a small window too if the notification service does not answer
+def notify(title, body, icon):
+    """A desktop notification (org.freedesktop.Notifications, Plasma's): notify-send or gdbus
+    if there, else Qt's D-Bus; whether one was accepted."""
+    import shutil
+    cmds = []
+    if shutil.which("notify-send"):
+        cmds.append(["notify-send", "--app-name=Hydra", "--icon=" + icon, "--urgency=normal", title, body])
+    if shutil.which("gdbus"):
+        cmds.append(["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications",
+                     "--object-path", "/org/freedesktop/Notifications",
+                     "--method", "org.freedesktop.Notifications.Notify",
+                     "Hydra", "0", icon, title, body, "[]", "{}", "0"])
+    for c in cmds:
+        try:
+            r = subprocess.run(c, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+            print(time.ctime(), "notification:", c[0], r.returncode, r.stderr[:200], file=log, flush=True)
+            if r.returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError) as e:
+            print(time.ctime(), "notification:", c[0], e, file=log, flush=True)
+    try:
+        from PyQt6.QtCore import QMetaType, QVariant
+        from PyQt6.QtDBus import QDBusConnection, QDBusMessage
+        m = QDBusMessage.createMethodCall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                                          "org.freedesktop.Notifications", "Notify")
+        rid = QVariant(0)
+        rid.convert(QMetaType(QMetaType.Type.UInt.value))
+        acts = QVariant([])
+        acts.convert(QMetaType(QMetaType.Type.QStringList.value))
+        m.setArguments(["Hydra", rid, icon, title, body, acts, {}, 0])
+        r = QDBusConnection.sessionBus().call(m)
+        ok = r.type() == QDBusMessage.MessageType.ReplyMessage
+        print(time.ctime(), "notification: qtdbus", "ok" if ok else r.errorMessage(), file=log, flush=True)
+        return ok
+    except Exception as e:
+        print(time.ctime(), "notification: qtdbus", e, file=log, flush=True)
+        return False
+
+
+def tell(title, body, icon):
+    shown = notify(title, body, icon)
+    if w.isVisible():
+        text.setText(where_text(read_toram()) + REST)
+    elif not shown:
+        from PyQt6.QtWidgets import QMessageBox
+        m = QMessageBox(QMessageBox.Icon.Information, title, body)
+        m.setWindowIcon(QIcon.fromTheme(icon))
+        m.show()
+        tell.box = m
+
+
+def watch():
+    t = read_toram()
+    if copying(t):
+        if w.isVisible():
+            text.setText(where_text(t) + REST)
+        return
+    timer.stop()
+    print(time.ctime(), "toram ended:", t.get("mode", "-"), t.get("state", "-"), file=log, flush=True)
+    if t.get("stick_removable") == "1":
+        tell("You can now remove the USB stick",
+             "Hydra runs from this computer's memory. What you change is lost when it is switched off.",
+             "drive-removable-media")
+    else:
+        tell("Keep the USB stick in",
+             "Hydra could not be copied into memory: it goes on running from the USB stick.",
+             "dialog-warning")
+    if not w.isVisible():
+        QTimer.singleShot(30000, app.quit)
+
+
+from PyQt6.QtCore import QTimer
+timer = QTimer()
+if copying(toram):
+    app.setQuitOnLastWindowClosed(False)
+    timer.timeout.connect(watch)
+    timer.start(3000)
 print(time.ctime(), "shown", file=log, flush=True)
 w.show()
 app.exec()
