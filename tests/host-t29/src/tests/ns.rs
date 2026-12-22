@@ -525,3 +525,29 @@ fn approved_unshare_and_setns_run_only_the_mechanism() {
     assert_eq!(sys_setns(99, 0), EBADF);
     assert!(crate::lx::proc::take_approval_mark(795, 308).is_none());
 }
+
+// w25-s: /proc/sys/kernel/hostname and domainname writes (compat/linux/extra.rs `uts_write`)
+#[test]
+fn uts_names_through_proc_sys_kernel() {
+    use crate::compat::linux::extra::{uts_names, uts_write};
+    let _g = setup();
+    user_proc(770, 0);
+    caps(770, 0);
+    assert_eq!(uts_write(false, b"box\n"), EPERM, "needs CAP_SYS_ADMIN");
+    caps(770, CAP_SYS_ADMIN);
+    assert_eq!(uts_write(false, b"box\n"), 4);
+    assert_eq!(uts_write(true, b"example.org"), 11);
+    assert_eq!(uts_names(), ("box".into(), "example.org".into()));
+    // cut at 64 bytes, the whole write taken (Linux's proc_dostring)
+    assert_eq!(uts_write(false, &[b'x'; 70]), 70);
+    assert_eq!(uts_names().0.len(), 64);
+    // a UTS namespace of its own: the name there only
+    spawn(771, 770);
+    run(771);
+    caps(771, CAP_SYS_ADMIN);
+    assert_eq!(sys_unshare(CLONE_NEWUTS), 0);
+    assert_eq!(uts_write(false, b"inner\n"), 6);
+    assert_eq!(uts_names().0, "inner");
+    run(770);
+    assert_eq!(uts_names().0.len(), 64, "the parent's namespace keeps its name");
+}

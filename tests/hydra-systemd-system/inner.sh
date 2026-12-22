@@ -26,6 +26,9 @@ LOG=/var/log/hydra-systemd
 
 mkdir -p /run/dbus
 dbus-daemon --system --nofork --nopidfile >"$T/dbus.log" 2>&1 &
+DBUS=$!
+# (the private bus goes with the test: it outlived the mount namespace before)
+trap 'kill $DBUS 2>/dev/null' EXIT
 wait_for 10 test -S /run/dbus/system_bus_socket || { echo "FAIL: no system bus"; exit 1; }
 
 # A unit enabled before the manager's first run: the baseline (not started at boot)

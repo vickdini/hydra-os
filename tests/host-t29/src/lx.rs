@@ -79,6 +79,9 @@ pub fn note_to(h: crate::ipc::protocol::SvcId, kind: u64, a: u64, b: u64, c: u64
 /// what a test put in `fake::EXEC_FRONT` (recorded).
 #[path = "../../../src/lx/xplan.rs"]
 pub mod xplan;
+/// w25-s: compat/linux/extra.rs's `uts_write` uses the pure rule.
+#[path = "../../../src/lx/uts_rules.rs"]
+pub mod uts_rules;
 pub mod xexec {
     pub use super::xplan::{decode_plan, ExecPlan};
     pub fn front(dirfd: i64, path: &[u8], flags: u64) -> Option<Result<ExecPlan, i64>> {
