@@ -565,9 +565,11 @@ fn pairing_fails_for_absent_device() {
     let mut p = addr_info(&fake::DEVICES[2].addr, m::ADDR_LE_RANDOM);
     p.push(0x04);
     r.mgmt(m::OP_PAIR_DEVICE, &p);
-    r.run(10);
+    // (w25-t: LE pairing is there; the sensor does not take connections: the connect is
+    // cancelled)
+    r.run(12000);
     let ev = r.events();
-    assert_eq!(Rig::reply(&ev, m::OP_PAIR_DEVICE).unwrap().0, m::NOT_SUPPORTED, "LE pairing: later");
+    assert_eq!(Rig::reply(&ev, m::OP_PAIR_DEVICE).unwrap().0, m::CONNECT_FAILED, "LE pairing: no connection");
 }
 
 #[test]

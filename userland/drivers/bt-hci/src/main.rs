@@ -39,6 +39,7 @@ mod fake;
 mod hci;
 mod host;
 mod l2cap;
+mod lepeer;
 mod mgmt;
 // w25-t: the fake devices' profiles
 mod obex;
@@ -48,6 +49,8 @@ mod rfpeer;
 mod rtl;
 mod sdp;
 mod sha256;
+mod smp;
+mod smpcrypto;
 mod usb;
 
 use alloc::format;
@@ -529,6 +532,13 @@ impl St {
                     break;
                 }
             }
+            // w25-t: the fake keyboard's "user" types the passkey the host shows (in a real
+            // pairing the person does)
+            if let Some((addr, pk)) = self.host.le_passkey.take() {
+                if addr == fake::DEVICES[fake::KEYBOARD].addr {
+                    f.keyboard_passkey(pk);
+                }
+            }
             for l in core::mem::take(&mut f.log) {
                 println!("[bt] {}", l);
             }
@@ -768,9 +778,15 @@ impl St {
             BT_OP_L2_LISTEN => self.host.l2_listen(id, arg as usize).map(|_| (0, 0, 0)),
             BT_OP_L2_CONNECT => {
                 let psm = u16::from_le_bytes([w[2], w[3]]);
+                let cid = u16::from_le_bytes([w[10], w[11]]);
                 let mut addr = [0u8; 6];
                 addr.copy_from_slice(&w[4..10]);
-                self.host.l2_connect(id, addr, w[12], psm).map(|_| (0, 0, 0))
+                if psm == 0 && cid != 0 {
+                    // w25-t: a fixed channel (ATT) to an LE device
+                    self.host.l2_connect_fixed(id, addr, w[12], cid).map(|_| (0, 0, 0))
+                } else {
+                    self.host.l2_connect(id, addr, w[12], psm).map(|_| (0, 0, 0))
+                }
             }
             BT_OP_L2_ACCEPT => match self.host.l2_accept(id) {
                 Ok(nid) => {
@@ -806,7 +822,12 @@ impl St {
                             w[2..4].copy_from_slice(&l.omtu.to_le_bytes());
                             w[4] = l.sec;
                             w[5] = l.mode;
-                            Ok((0, 6, 0))
+                            // w25-t: a connected socket's link: its level and key size now
+                            // (BT_SECURITY reads them, as Linux)
+                            let (level, size) = self.host.l2_link_security(id).unwrap_or((0, 0));
+                            w[6] = level;
+                            w[7] = size;
+                            Ok((0, 8, 0))
                         }
                         None => Err(9),
                     }

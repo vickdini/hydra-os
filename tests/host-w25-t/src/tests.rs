@@ -15,11 +15,13 @@ struct Rig {
     f: Fake,
     now: u64,
     ctl: u32,
+    /// The fake keyboard's "user" types the host's passkey plus this (0: right).
+    pk_off: u32,
 }
 
 impl Rig {
     fn new() -> Rig {
-        let mut r = Rig { h: Host::new(), f: Fake::new(), now: 1000, ctl: 0 };
+        let mut r = Rig { h: Host::new(), f: Fake::new(), now: 1000, ctl: 0, pk_off: 0 };
         r.h.attach("usb fake");
         r.run(200);
         assert!(r.h.ready(), "init: {:?}", r.h.log);
@@ -41,6 +43,10 @@ impl Rig {
                     busy = true;
                 }
                 self.h.tick(self.now);
+                if let Some((_, pk)) = self.h.le_passkey.take() {
+                    self.f.keyboard_passkey((pk + self.pk_off) % 1_000_000);
+                    busy = true;
+                }
                 if !busy {
                     break;
                 }
@@ -682,4 +688,365 @@ fn smp_p256_ecdh_both_ways_and_bad_points() {
     let mut buf = [0u8; 40];
     sc::random(&mut buf);
     assert!(buf.iter().any(|&b| b != 0));
+}
+
+// -------------------------------------------------------------------------------------
+// LE: connections, SMP, ATT/GATT with the fake keyboard
+// -------------------------------------------------------------------------------------
+
+use crate::lepeer;
+use crate::smp::{self as smpx, Method};
+
+const KBD: usize = fake::KEYBOARD;
+
+fn kbd_ai() -> Vec<u8> {
+    let mut p = fake::DEVICES[KBD].addr.to_vec();
+    p.push(m::ADDR_LE_RANDOM);
+    p
+}
+
+impl Rig {
+    /// `PAIR_DEVICE` with the keyboard (our IO capability `io`); answers the user questions
+    /// with `accept`. (status, events seen)
+    fn pair_kbd(&mut self, io: u8, accept: bool) -> (u8, Vec<(u16, Vec<u8>)>) {
+        let mut p = kbd_ai();
+        p.push(io);
+        self.mgmt(m::OP_PAIR_DEVICE, &p);
+        let mut all = Vec::new();
+        for _ in 0..200 {
+            self.run(50);
+            let ev = self.events();
+            if let Some((_, q)) = ev.iter().find(|e| e.0 == m::EV_USER_CONFIRM_REQUEST).cloned() {
+                self.mgmt(if accept { m::OP_USER_CONFIRM_REPLY } else { m::OP_USER_CONFIRM_NEG_REPLY }, &q[..7]);
+            }
+            let done = ev.iter().find(|(c, p)| *c == m::EV_CMD_COMPLETE && u16::from_le_bytes([p[0], p[1]]) == m::OP_PAIR_DEVICE).map(|(_, p)| p[2]);
+            all.extend(ev);
+            if let Some(st) = done {
+                return (st, all);
+            }
+        }
+        panic!("pairing did not end: {:?}", self.h.log);
+    }
+
+    fn reply_of(ev: &[(u16, Vec<u8>)], op: u16) -> Option<u8> {
+        ev.iter().find(|(c, p)| *c == m::EV_CMD_COMPLETE && u16::from_le_bytes([p[0], p[1]]) == op).map(|(_, p)| p[2])
+    }
+
+    fn kbd_link(&self) -> Option<&host::Conn> {
+        self.h.conns.iter().find(|c| c.up && c.addr == fake::DEVICES[KBD].addr)
+    }
+
+    /// An ATT socket connected to the keyboard.
+    fn att(&mut self) -> u32 {
+        let s = self.h.open(2, 5, 0, true, false).unwrap();
+        self.h.l2_bind(s, 0, l2cap::CID_ATT, m::ADDR_LE_PUBLIC).unwrap();
+        let r = self.h.l2_connect_fixed(s, fake::DEVICES[KBD].addr, m::ADDR_LE_RANDOM, l2cap::CID_ATT);
+        assert!(r == Err(115) || r == Ok(()), "{r:?}");
+        self.run(300);
+        assert!(self.h.poll(s) & host::POLL_OUT != 0, "ATT not connected: {:?}", self.h.log);
+        s
+    }
+
+    fn att_read(&mut self, s: u32, handle: u16) -> Vec<u8> {
+        let mut p = vec![0x0A];
+        p.extend_from_slice(&handle.to_le_bytes());
+        self.ask(s, &p)
+    }
+}
+
+fn ev_of(ev: &[(u16, Vec<u8>)], code: u16) -> Option<Vec<u8>> {
+    ev.iter().find(|e| e.0 == code).map(|e| e.1.clone())
+}
+
+#[test]
+fn smp_method_table() {
+    use Method::*;
+    // KeyboardDisplay initiator, keyboard (KeyboardOnly): the initiator shows the passkey
+    assert_eq!(smpx::method(4, 2, true, true, true), PasskeyShow);
+    assert_eq!(smpx::method(4, 2, true, true, false), PasskeyType);
+    // DisplayYesNo both: numeric comparison with SC, just works without
+    assert_eq!(smpx::method(1, 1, true, true, true), Numeric);
+    assert_eq!(smpx::method(1, 1, false, true, true), JustWorks);
+    // KeyboardDisplay with a DisplayYesNo responder, legacy: the responder shows
+    assert_eq!(smpx::method(4, 1, false, true, true), PasskeyType);
+    assert_eq!(smpx::method(4, 1, true, true, true), Numeric);
+    // both keyboards: both type
+    assert_eq!(smpx::method(2, 2, false, true, true), PasskeyType);
+    assert_eq!(smpx::method(2, 2, false, true, false), PasskeyType);
+    // NoInputNoOutput, or nobody asking for MITM: just works
+    assert_eq!(smpx::method(4, 3, true, true, true), JustWorks);
+    assert_eq!(smpx::method(4, 2, true, false, true), JustWorks);
+    assert_eq!(smpx::addr7(true, &[1, 2, 3, 4, 5, 6]), [1, 6, 5, 4, 3, 2, 1]);
+    assert_eq!(smpx::cut(&[0xFF; 16], 7), [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn le_pair_keyboard_secure_connections_passkey() {
+    let mut r = Rig::new();
+    r.power_on();
+    let (st, ev) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::SUCCESS, "{:?}", r.h.log);
+    let pn = ev_of(&ev, m::EV_PASSKEY_NOTIFY).expect("the passkey shown");
+    assert_eq!(&pn[..7], &kbd_ai()[..]);
+    let k = ev_of(&ev, m::EV_NEW_LONG_TERM_KEY).expect("an LTK");
+    assert_eq!(k[0], 1, "store hint (bonding)");
+    assert_eq!(&k[1..8], &kbd_ai()[..]);
+    assert_eq!((k[8], k[9], k[10]), (host::lehost_ev::LTK_P256_AUTH, 0, 16), "authenticated P-256, key size 16");
+    assert!(ev_of(&ev, m::EV_NEW_IRK).is_some(), "the keyboard's IRK");
+    assert_eq!(r.f.keyboard.pairings, 1);
+    let c = r.kbd_link().unwrap();
+    assert!(c.encrypted && c.le);
+    assert_eq!(c.level(), 4, "FIPS: SC authenticated, 16 bytes");
+    // the same key on both sides
+    assert_eq!(r.h.ltks.len(), 1);
+    assert_eq!(r.f.keyboard.key.unwrap().val, r.h.ltks[0].val);
+    // a second PAIR_DEVICE: already paired
+    let (st, _) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::ALREADY_PAIRED);
+}
+
+#[test]
+fn le_pair_keyboard_legacy_passkey_and_wrong_passkey() {
+    let mut r = Rig::new();
+    r.power_on();
+    r.f.keyboard.sc = false;
+    r.pk_off = 1;
+    let (st, ev) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::AUTH_FAILED, "a wrong passkey fails");
+    assert!(ev_of(&ev, m::EV_NEW_LONG_TERM_KEY).is_none());
+    assert!(r.h.ltks.is_empty());
+    assert_eq!(r.f.keyboard.smp_failed, Some(smpx::F_CONFIRM));
+    r.pk_off = 0;
+    r.run(500);
+    let (st, ev) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::SUCCESS, "{:?}", r.h.log);
+    let k = ev_of(&ev, m::EV_NEW_LONG_TERM_KEY).unwrap();
+    assert_eq!((k[8], k[9]), (host::lehost_ev::LTK_AUTH, 1), "authenticated legacy, used as central");
+    assert_eq!(r.kbd_link().unwrap().level(), 3);
+    let fk = r.f.keyboard.key.unwrap();
+    assert_eq!((fk.val, fk.ediv, fk.rand), (r.h.ltks[0].val, r.h.ltks[0].ediv, r.h.ltks[0].rand), "the distributed key stored");
+}
+
+#[test]
+fn le_pair_numeric_comparison_and_just_works() {
+    let mut r = Rig::new();
+    r.power_on();
+    // a keyboard with a display (KeyboardDisplay) and a DisplayYesNo host: numeric comparison
+    r.f.keyboard.io = smpx::IO_KEYBOARD_DISPLAY;
+    let (st, ev) = r.pair_kbd(0x01, false);
+    assert_eq!(st, m::AUTH_FAILED, "rejected by the user");
+    let q = ev_of(&ev, m::EV_USER_CONFIRM_REQUEST).unwrap();
+    let v = u32::from_le_bytes([q[8], q[9], q[10], q[11]]);
+    assert_eq!(Some(v), r.f.keyboard.numeric, "both sides show the same number");
+    r.run(500);
+    let (st, ev) = r.pair_kbd(0x01, true);
+    assert_eq!(st, m::SUCCESS, "{:?}", r.h.log);
+    assert_eq!(ev_of(&ev, m::EV_NEW_LONG_TERM_KEY).unwrap()[8], host::lehost_ev::LTK_P256_AUTH);
+    // without IO on the keyboard: just works, unauthenticated
+    let mut r = Rig::new();
+    r.power_on();
+    r.f.keyboard.io = smpx::IO_NO_IO;
+    let (st, ev) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::SUCCESS);
+    assert!(ev_of(&ev, m::EV_USER_CONFIRM_REQUEST).is_none(), "just works: no question (we started it)");
+    assert_eq!(ev_of(&ev, m::EV_NEW_LONG_TERM_KEY).unwrap()[8], host::lehost_ev::LTK_P256_UNAUTH);
+    assert_eq!(r.kbd_link().unwrap().level(), 2);
+}
+
+#[test]
+fn le_pair_refuses_short_keys() {
+    let mut r = Rig::new();
+    r.power_on();
+    r.f.keyboard.key_size = 6;
+    let (st, _) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::AUTH_FAILED);
+    assert!(r.h.ltks.is_empty());
+    assert!(r.h.log.iter().any(|l| l.contains("reason 0x06")), "{:?}", r.h.log);
+    // 7 bytes: taken, at most level 2 (as BR/EDR's rule)
+    let mut r = Rig::new();
+    r.power_on();
+    r.f.keyboard.key_size = 7;
+    let (st, _) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::SUCCESS);
+    assert_eq!(r.h.ltks[0].size, 7);
+    assert_eq!(r.kbd_link().unwrap().level(), 2);
+}
+
+#[test]
+fn le_att_gatt_hid_reports_after_raising_security() {
+    let mut r = Rig::new();
+    r.power_on();
+    let s = r.att();
+    // GAP name: open
+    let a = r.att_read(s, 0x0003);
+    assert_eq!(&a[1..], lepeer::NAME);
+    // the report map needs an encrypted link: insufficient authentication
+    let a = r.att_read(s, 0x0011);
+    assert_eq!(a, vec![0x01, 0x0A, 0x11, 0x00, 0x05]);
+    // BT_SECURITY medium: the socket waits (not writable) while the link pairs
+    r.h.l2_set_opts(s, 0, 2, 0).unwrap();
+    assert_eq!(r.h.poll(s) & host::POLL_OUT, 0, "not writable during pairing");
+    assert_eq!(r.h.send(s, &[0x0A, 0x11, 0x00]), Err(107), "ENOTCONN meanwhile");
+    r.run(3000);
+    assert!(r.h.poll(s) & host::POLL_OUT != 0, "{:?}", r.h.log);
+    assert_eq!(r.h.l2_link_security(s), Some((4, 16)));
+    // 23 bytes at first (the rest by Read Blob), all of it after the MTU exchange
+    let a = r.att_read(s, 0x0011);
+    assert_eq!(&a[1..], &lepeer::REPORT_MAP[..22]);
+    let b = r.ask(s, &[0x0C, 0x11, 0x00, 22, 0]);
+    assert_eq!(&b[1..], &lepeer::REPORT_MAP[22..44]);
+    assert_eq!(r.ask(s, &[0x02, 0x05, 0x02]), vec![0x03, 0xF7, 0x00]);
+    let a = r.att_read(s, 0x0011);
+    assert_eq!(&a[1..], lepeer::REPORT_MAP);
+    // services by group
+    let a = r.ask(s, &[0x10, 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x28]);
+    assert_eq!(a[0], 0x11);
+    assert_eq!((a.len() - 2) / 6, 4, "GAP, DIS, Battery, HID");
+    // notifications on, then typing
+    let a = r.ask(s, &[0x12, 0x14, 0x00, 0x01, 0x00]);
+    assert_eq!(a, vec![0x13]);
+    assert_eq!(r.f.keyboard_type(b"Hi"), 4);
+    r.run(100);
+    let mut reports = Vec::new();
+    while let Ok(p) = r.h.recv(s, false) {
+        if p.is_empty() {
+            break;
+        }
+        reports.push(p);
+    }
+    assert_eq!(reports.len(), 4);
+    assert_eq!(reports[0], vec![0x1B, 0x13, 0x00, 0x02, 0, 0x0B, 0, 0, 0, 0, 0], "shift + h");
+    assert_eq!(reports[1][3..], [0; 8]);
+    assert_eq!(reports[2][5], 0x0C, "i");
+}
+
+#[test]
+fn le_listener_gets_att_child_and_bonded_reconnect_encrypts() {
+    let mut r = Rig::new();
+    r.power_on();
+    // bluetoothd's ATT listener
+    let l = r.h.open(2, 5, 0, true, false).unwrap();
+    r.h.l2_bind(l, 0, l2cap::CID_ATT, m::ADDR_LE_PUBLIC).unwrap();
+    r.h.l2_listen(l, 4).unwrap();
+    let (st, _) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::SUCCESS);
+    let child = r.h.l2_accept(l).expect("the new link's ATT channel");
+    assert_eq!(r.h.l2_info(child).unwrap().dst, fake::DEVICES[KBD].addr);
+    let a = r.att_read(child, 0x000F);
+    assert_eq!(a[0], 0x0B, "HID information readable (encrypted)");
+    // disconnect, then connect again: the stored key encrypts, no new pairing
+    let mut p = kbd_ai();
+    r.mgmt(m::OP_DISCONNECT, &p);
+    r.run(500);
+    let ev = r.events();
+    assert!(ev_of(&ev, m::EV_DEVICE_DISCONNECTED).is_some());
+    assert!(r.h.poll(child) & host::POLL_HUP != 0);
+    let s = r.att();
+    r.h.l2_set_opts(s, 0, 2, 0).unwrap();
+    r.run(500);
+    assert!(r.h.poll(s) & host::POLL_OUT != 0);
+    assert_eq!(r.f.keyboard.pairings, 1, "encrypted with the bonded key");
+    assert!(r.f.seen.contains(&host::LE_START_ENC));
+    assert_eq!(r.kbd_link().unwrap().level(), 4);
+    // a keyboard that lost its key: encryption fails, the link goes (as Linux)
+    r.f.keyboard.key = None;
+    p.push(1);
+    r.mgmt(m::OP_DISCONNECT, &kbd_ai());
+    r.run(500);
+    let s = r.att();
+    r.h.l2_set_opts(s, 0, 2, 0).unwrap();
+    r.run(1000);
+    let ev = r.events();
+    assert!(ev_of(&ev, m::EV_AUTH_FAILED).is_some(), "{ev:?}");
+    assert!(r.kbd_link().is_none(), "disconnected");
+}
+
+#[test]
+fn le_keys_load_unpair_and_untrusted_sockets() {
+    let mut r = Rig::new();
+    r.power_on();
+    let untrusted = r.h.open(1, host::DEV_NONE, host::CH_CONTROL, false, false).unwrap();
+    let (st, _) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::SUCCESS);
+    // key events never reach a control socket without CAP_NET_ADMIN
+    while let Ok(p) = r.h.recv(untrusted, false) {
+        let (code, _, _) = m::parse(&p).unwrap();
+        assert!(code != m::EV_NEW_LONG_TERM_KEY && code != m::EV_NEW_IRK && code != m::EV_PASSKEY_NOTIFY, "{code:#x}");
+    }
+    // LOAD_LONG_TERM_KEYS: a debug key and a 5-byte key are not taken
+    let k = r.h.ltks[0];
+    let mut p = 3u16.to_le_bytes().to_vec();
+    p.extend_from_slice(&k.info());
+    let mut dbg = k.info();
+    dbg[0] = 0x77;
+    dbg[7] = host::lehost_ev::LTK_P256_DEBUG;
+    p.extend_from_slice(&dbg);
+    let mut short = k.info();
+    short[0] = 0x78;
+    short[9] = 5;
+    p.extend_from_slice(&short);
+    r.mgmt(m::OP_LOAD_LONG_TERM_KEYS, &p);
+    r.run(10);
+    assert_eq!(r.h.ltks.len(), 1);
+    // a resolvable private address resolves by a loaded IRK
+    let irk = [0x5Au8; 16];
+    let mut p = 1u16.to_le_bytes().to_vec();
+    p.extend_from_slice(&[1, 2, 3, 4, 5, 0xC6, m::ADDR_LE_RANDOM]);
+    p.extend_from_slice(&irk);
+    r.mgmt(m::OP_LOAD_IRKS, &p);
+    r.run(10);
+    let prand = [0x11, 0x22, 0x55];
+    let hash = crate::smpcrypto::ah(&irk, &prand);
+    let rpa = [hash[0], hash[1], hash[2], prand[0], prand[1], prand[2]];
+    assert_eq!(r.h.resolve(&rpa), Some(([1, 2, 3, 4, 5, 0xC6], m::ADDR_LE_RANDOM)));
+    assert_eq!(r.h.resolve(&[0, 0, 0, 0x11, 0x22, 0x55]), None);
+    // UNPAIR_DEVICE (LE): keys gone
+    let mut p = kbd_ai();
+    p.push(1);
+    r.mgmt(m::OP_UNPAIR_DEVICE, &p);
+    r.run(300);
+    let ev = r.events();
+    assert_eq!(Rig::reply_of(&ev, m::OP_UNPAIR_DEVICE), Some(m::SUCCESS));
+    assert!(r.h.ltks.is_empty());
+}
+
+#[test]
+fn le_auto_connect_after_add_device() {
+    let mut r = Rig::new();
+    r.power_on();
+    let (st, _) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::SUCCESS);
+    r.mgmt(m::OP_DISCONNECT, &kbd_ai());
+    r.run(500);
+    let _ = r.events();
+    assert!(r.kbd_link().is_none());
+    // bluetoothd adds the bonded keyboard with action 2: it connects when it advertises
+    let mut p = kbd_ai();
+    p.push(2);
+    r.mgmt(m::OP_ADD_DEVICE, &p);
+    r.run(2000);
+    let ev = r.events();
+    let c = ev_of(&ev, m::EV_DEVICE_CONNECTED).expect("auto-connected");
+    assert_eq!(&c[..7], &kbd_ai()[..]);
+    assert!(r.h.log.iter().any(|l| l.contains("auto-connect")));
+    // removed: no more background scan after the next disconnect
+    r.mgmt(m::OP_REMOVE_DEVICE, &kbd_ai());
+    r.mgmt(m::OP_DISCONNECT, &kbd_ai());
+    r.run(2000);
+    assert!(r.kbd_link().is_none());
+}
+
+#[test]
+fn le_connect_to_unconnectable_device_is_cancelled() {
+    let mut r = Rig::new();
+    r.power_on();
+    let s = r.h.open(2, 5, 0, true, false).unwrap();
+    assert_eq!(r.h.l2_connect_fixed(s, fake::DEVICES[2].addr, m::ADDR_LE_RANDOM, l2cap::CID_ATT), Err(115));
+    r.run(12000);
+    assert!(r.h.poll(s) & host::POLL_HUP != 0, "failed");
+    assert!(r.f.seen.contains(&host::lehost_ev::CREATE_CONN_CANCEL));
+    assert!(r.h.conns.is_empty());
+    // a PSM channel to an LE address: not here (LE credit-based channels are not done)
+    let s = r.h.open(2, 5, 0, true, false).unwrap();
+    assert_eq!(r.h.l2_connect(s, fake::DEVICES[KBD].addr, m::ADDR_LE_RANDOM, 0x80), Err(95));
 }

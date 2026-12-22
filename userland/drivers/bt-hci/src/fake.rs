@@ -9,6 +9,9 @@
 //!   protection): pairing is numeric comparison (value 314159);
 //! - **Hydra Fake Headset** (BR/EDR, audio, NoInputNoOutput): pairing is "just works";
 //! - **Hydra Fake Sensor** (LE only, a random address, advertising and a scan response).
+//! - w25-t: **Hydra Fake Keyboard** (LE only, a static random address, connectable
+//!   advertising; GATT HID keyboard and SMP responder in `lepeer.rs`, IO capability
+//!   KeyboardOnly: pairing is passkey entry, the host shows the passkey).
 //!
 //! It knows enough of the specification for the host stack's paths: the init sequence,
 //! inquiry (extended inquiry results with names), LE scanning, remote names, connections,
@@ -28,6 +31,7 @@ use crate::l2cap;
 use crate::peer::{self, Sink};
 use crate::sdp::{self, El, Record};
 use crate::rfpeer::{self, RfPeer};
+use crate::lepeer::LePeer;
 
 /// The fake controller's own address.
 pub const LOCAL: Bdaddr = [0x01, 0x0F, 0xF0, 0xDC, 0x1B, 0x00];
@@ -46,15 +50,21 @@ pub struct Dev {
     pub rssi: i8,
 }
 
-pub const DEVICES: [Dev; 3] = [
+pub const DEVICES: [Dev; 4] = [
     Dev { addr: [0x01, 0x00, 0xF0, 0xDC, 0x1B, 0x00], le: false, class: [0x0C, 0x02, 0x5A], name: b"Hydra Fake Phone", io: 0x01, auth: 0x03, rssi: -52 },
     Dev { addr: [0x02, 0x00, 0xF0, 0xDC, 0x1B, 0x00], le: false, class: [0x04, 0x04, 0x24], name: b"Hydra Fake Headset", io: 0x03, auth: 0x02, rssi: -67 },
     Dev { addr: [0x55, 0x44, 0x33, 0x22, 0x11, 0xC0], le: true, class: [0, 0, 0], name: b"Hydra Fake Sensor", io: 0x03, auth: 0x00, rssi: -71 },
+    // w25-t
+    Dev { addr: [0x66, 0x55, 0x44, 0x33, 0x22, 0xC1], le: true, class: [0, 0, 0], name: crate::lepeer::NAME, io: 0x02, auth: 0x0D, rssi: -58 },
 ];
+/// w25-t: the keyboard's index.
+pub const KEYBOARD: usize = 3;
 
 /// w25-t: test hook opcodes (OGF 0x3F, vendor).
 pub const OP_PHONE_PUSH: u16 = 0xFCF0;
 pub const OP_HEADSET_VOLUME: u16 = 0xFCF1;
+/// w25-t: the fake keyboard types the parameters (ASCII).
+pub const OP_KEYBOARD_TYPE: u16 = 0xFCF2;
 
 /// Queue tags (an inquiry's results go when it is cancelled).
 const TAG_INQUIRY: u8 = 1;
@@ -129,6 +139,11 @@ pub struct Fake {
     /// w25-t: a device without a link key takes the one the host offers (the service sets
     /// this: its fake forgets pairings at every boot, bluetoothd does not).
     pub adopt_keys: bool,
+    /// w25-t: the fake LE keyboard (its bond outlives its connections).
+    pub keyboard: LePeer,
+    /// w25-t: an LE Create Connection waits (for a device that does not advertise
+    /// connectable: until cancelled).
+    le_creating: Option<Bdaddr>,
 }
 
 impl Default for Fake {
@@ -139,7 +154,7 @@ impl Default for Fake {
 
 impl Fake {
     pub fn new() -> Fake {
-        Fake { q: VecDeque::new(), now: 0, le_scan: false, next_adv: 0, conns: Vec::new(), next_handle: 0x40, keys: Vec::new(), name: Vec::new(), commands: 0, acl_in: 0, seen: Vec::new(), key_size: 16, encrypt_refusal: 0, sink: Sink::default(), log: Vec::new(), logged_media: 0, phone_push: None, adopt_keys: false }
+        Fake { q: VecDeque::new(), now: 0, le_scan: false, next_adv: 0, conns: Vec::new(), next_handle: 0x40, keys: Vec::new(), name: Vec::new(), commands: 0, acl_in: 0, seen: Vec::new(), key_size: 16, encrypt_refusal: 0, sink: Sink::default(), log: Vec::new(), logged_media: 0, phone_push: None, adopt_keys: false, keyboard: LePeer::new(DEVICES[KEYBOARD].addr, DEVICES[KEYBOARD].io), le_creating: None }
     }
 
     fn at(&mut self, delay: u64, tag: u8, ty: u8, p: Vec<u8>) {
@@ -226,6 +241,21 @@ impl Fake {
                 p.push(d.rssi as u8);
                 self.ev(0, hci::EV_LE_META, &p);
             }
+            // w25-t: the keyboard advertises while it has no connection
+            if self.conn_dev(KEYBOARD).is_none() {
+                let k = DEVICES[KEYBOARD];
+                let mut adv = Vec::new();
+                hci::eir_push(&mut adv, 0x01, &[0x05]);
+                hci::eir_push(&mut adv, 0x19, &crate::lepeer::APPEARANCE.to_le_bytes());
+                hci::eir_push(&mut adv, 0x03, &[0x12, 0x18]);
+                hci::eir_push(&mut adv, 0x09, k.name);
+                let mut p = alloc::vec![hci::LE_ADV_REPORT, 1, 0x00, 1];
+                p.extend_from_slice(&k.addr);
+                p.push(adv.len() as u8);
+                p.extend_from_slice(&adv);
+                p.push(k.rssi as u8);
+                self.ev(0, hci::EV_LE_META, &p);
+            }
         }
         let mut out = Vec::new();
         while self.q.front().is_some_and(|x| x.0 <= now) {
@@ -243,6 +273,8 @@ impl Fake {
                 self.q.clear();
                 self.le_scan = false;
                 self.conns.clear();
+                self.le_creating = None;
+                self.keyboard.disconnected();
                 self.complete(op, &[0]);
             }
             hci::READ_LOCAL_VERSION => self.complete(op, &[0, 9, 0x0b, 0x00, 9, 0xF1, 0x05, 0x24, 0x20]),
@@ -453,6 +485,9 @@ impl Fake {
                     Some(ci) => {
                         self.status(op, 0);
                         let c = self.conns.remove(ci);
+                        if c.dev == KEYBOARD {
+                            self.keyboard.disconnected();
+                        }
                         let roles: Vec<Role> = c.chans.iter().map(|x| x.role).collect();
                         self.chans_gone(&roles);
                         let mut r = alloc::vec![0u8];
@@ -504,6 +539,85 @@ impl Fake {
             OP_HEADSET_VOLUME => {
                 self.complete(op, &[0]);
                 self.headset_volume_button(p.first().copied().unwrap_or(1) != 0);
+            }
+            // w25-t: LE connections (the keyboard only: the sensor is not connectable)
+            crate::host::LE_CREATE_CONN => {
+                if self.le_creating.is_some() {
+                    self.status(op, 0x0C); // (command disallowed: one at a time)
+                    return;
+                }
+                self.status(op, 0);
+                let addr: Bdaddr = core::array::from_fn(|i| p.get(6 + i).copied().unwrap_or(0));
+                match Self::dev_of(&addr) {
+                    Some(KEYBOARD) if self.conn_dev(KEYBOARD).is_none() => {
+                        let h = self.next_handle;
+                        self.next_handle += 1;
+                        self.conns.push(Conn { handle: h, dev: KEYBOARD, io_done: false, rx: l2cap::Rx::default(), chans: Vec::new(), rf: None });
+                        self.keyboard.connected(LOCAL);
+                        self.keyboard.adopt_keys = self.adopt_keys;
+                        let mut r = alloc::vec![crate::host::lehost_ev::CONN_COMPLETE, 0];
+                        r.extend_from_slice(&h.to_le_bytes());
+                        r.push(0); // (the host's role: central)
+                        r.push(1); // random address
+                        r.extend_from_slice(&addr);
+                        r.extend_from_slice(&0x0028u16.to_le_bytes());
+                        r.extend_from_slice(&0u16.to_le_bytes());
+                        r.extend_from_slice(&0x002Au16.to_le_bytes());
+                        r.push(0);
+                        self.ev(30, hci::EV_LE_META, &r);
+                    }
+                    _ => self.le_creating = Some(addr),
+                }
+            }
+            crate::host::lehost_ev::CREATE_CONN_CANCEL => {
+                match self.le_creating.take() {
+                    Some(addr) => {
+                        self.complete(op, &[0]);
+                        let mut r = alloc::vec![crate::host::lehost_ev::CONN_COMPLETE, hci::ERR_UNKNOWN_CONN, 0, 0, 0, 0];
+                        r.extend_from_slice(&addr);
+                        r.extend_from_slice(&[0; 7]);
+                        self.ev(5, hci::EV_LE_META, &r);
+                    }
+                    None => self.complete(op, &[0x0C]),
+                }
+            }
+            crate::host::lehost_ev::CONN_UPDATE => {
+                self.status(op, 0);
+                let mut r = alloc::vec![crate::host::lehost_ev::CONN_UPDATE_COMPLETE, 0];
+                r.extend_from_slice(&p[..2.min(p.len())]);
+                r.extend_from_slice(&p.get(4..6).unwrap_or(&[0x28, 0]).to_vec());
+                r.extend_from_slice(&p.get(6..10).unwrap_or(&[0, 0, 0x2A, 0]).to_vec());
+                self.ev(20, hci::EV_LE_META, &r);
+            }
+            crate::host::LE_START_ENC => {
+                let h = u16::from_le_bytes([p.first().copied().unwrap_or(0), p.get(1).copied().unwrap_or(0)]);
+                match self.conn_of(h) {
+                    Some(ci) if self.conns[ci].dev == KEYBOARD => {
+                        self.status(op, 0);
+                        let rand: [u8; 8] = core::array::from_fn(|i| p.get(2 + i).copied().unwrap_or(0));
+                        let ediv = u16::from_le_bytes([p.get(10).copied().unwrap_or(0), p.get(11).copied().unwrap_or(0)]);
+                        let ltk: [u8; 16] = core::array::from_fn(|i| p.get(12 + i).copied().unwrap_or(0));
+                        let was = self.keyboard.encrypted;
+                        let ok = self.keyboard.start_enc(rand, ediv, &ltk);
+                        let mut r = alloc::vec![if ok { 0 } else { hci::ERR_PIN_OR_KEY_MISSING }];
+                        r.extend_from_slice(&h.to_le_bytes());
+                        if was && ok {
+                            self.ev(20, crate::host::lehost_ev::KEY_REFRESH, &r);
+                        } else {
+                            r.push(ok as u8);
+                            self.ev(20, hci::EV_ENCRYPT_CHANGE, &r);
+                        }
+                        self.keyboard_flush(25);
+                    }
+                    _ => self.status(op, hci::ERR_UNKNOWN_CONN),
+                }
+            }
+            crate::host::lehost_ev::LTK_NEG_REPLY => self.complete(op, &[0, p.first().copied().unwrap_or(0), p.get(1).copied().unwrap_or(0)]),
+            OP_KEYBOARD_TYPE => {
+                self.complete(op, &[0]);
+                let n = self.keyboard.type_text(p);
+                self.say(alloc::format!("fake keyboard: typed {} byte(s), {} report(s)", p.len(), n));
+                self.keyboard_flush(5);
             }
             _ => self.complete(op, &[0x01]),
         }
@@ -589,6 +703,12 @@ impl Fake {
         let Some(f) = self.conns[ci].rx.push(pb, d) else { return };
         let Some((cid, payload)) = l2cap::parse_frame(&f) else { return };
         let payload = payload.to_vec();
+        // w25-t: the LE keyboard's fixed channels
+        if self.conns[ci].dev == KEYBOARD {
+            self.keyboard.input(cid, &payload);
+            self.keyboard_flush(3);
+            return;
+        }
         if cid == l2cap::CID_SIGNALING {
             let cmds: Vec<(u8, u8, Vec<u8>)> = l2cap::parse_sigs(&payload).into_iter().map(|(c, i, d)| (c, i, d.to_vec())).collect();
             for (code, ident, d) in cmds {
@@ -792,6 +912,36 @@ impl Fake {
 
     pub fn links(&self) -> usize {
         self.conns.len()
+    }
+
+    /// w25-t: the keyboard's frames to the host (and its log lines).
+    fn keyboard_flush(&mut self, delay: u64) {
+        let out = core::mem::take(&mut self.keyboard.out);
+        let log = core::mem::take(&mut self.keyboard.log);
+        for l in log {
+            self.say(l);
+        }
+        let Some(ci) = self.conn_dev(KEYBOARD) else { return };
+        let h = self.conns[ci].handle;
+        for (cid, p) in out {
+            let f = l2cap::frame(cid, &p);
+            for (pb, part) in l2cap::fragment(&f, 251) {
+                self.at(delay, 0, hci::PKT_ACL, hci::acl(h, pb, part));
+            }
+        }
+    }
+
+    /// w25-t: the keyboard's "user" types the passkey the host shows.
+    pub fn keyboard_passkey(&mut self, pk: u32) {
+        self.keyboard.type_passkey(pk);
+        self.keyboard_flush(5);
+    }
+
+    /// w25-t: the keyboard types `text` (tests).
+    pub fn keyboard_type(&mut self, text: &[u8]) -> usize {
+        let n = self.keyboard.type_text(text);
+        self.keyboard_flush(5);
+        n
     }
 }
 

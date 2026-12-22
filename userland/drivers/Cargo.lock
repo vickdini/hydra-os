@@ -55,6 +55,7 @@ name = "bt-hci"
 version = "0.1.0"
 dependencies = [
  "hydra-rt",
+ "p256",
  "ruzstd",
 ]
 

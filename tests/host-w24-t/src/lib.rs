@@ -26,6 +26,13 @@ mod rfcomm;
 mod rfpeer;
 #[path = "../../../userland/drivers/bt-hci/src/obex.rs"]
 mod obex;
+// w25-t: LE (SMP, the fake keyboard)
+#[path = "../../../userland/drivers/bt-hci/src/smpcrypto.rs"]
+mod smpcrypto;
+#[path = "../../../userland/drivers/bt-hci/src/smp.rs"]
+mod smp;
+#[path = "../../../userland/drivers/bt-hci/src/lepeer.rs"]
+mod lepeer;
 #[path = "../../../userland/drivers/bt-hci/src/sdp.rs"]
 pub mod sdp;
 
