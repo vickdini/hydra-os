@@ -335,7 +335,7 @@ fn fake_phone_refuses_unknown_psm() {
     let mut r = Rig::new();
     r.power_on();
     let s = r.h.open(2, 5, 0, true, false).unwrap();
-    let _ = r.h.l2_connect(s, fake::DEVICES[0].addr, 0, peer::PSM_AVCTP);
+    let _ = r.h.l2_connect(s, fake::DEVICES[0].addr, 0, 0x1001);
     r.run(3000);
     assert!(r.h.poll(s) & host::POLL_ERR != 0);
     let _ = l2cap::CR_BAD_PSM;
@@ -1049,4 +1049,103 @@ fn le_connect_to_unconnectable_device_is_cancelled() {
     // a PSM channel to an LE address: not here (LE credit-based channels are not done)
     let s = r.h.open(2, 5, 0, true, false).unwrap();
     assert_eq!(r.h.l2_connect(s, fake::DEVICES[KBD].addr, m::ADDR_LE_RANDOM, 0x80), Err(95));
+}
+
+// -------------------------------------------------------------------------------------
+// /dev/uhid: HID reports to input records
+// -------------------------------------------------------------------------------------
+
+use crate::uhid_xlate as ux;
+
+fn create2(name: &[u8], desc: &[u8]) -> Vec<u8> {
+    let mut e = vec![0u8; ux::EVENT_SIZE];
+    e[..4].copy_from_slice(&ux::UHID_CREATE2.to_le_bytes());
+    e[4..4 + name.len()].copy_from_slice(name);
+    e[260..262].copy_from_slice(&(desc.len() as u16).to_le_bytes());
+    e[262..264].copy_from_slice(&5u16.to_le_bytes()); // BUS_BLUETOOTH
+    e[264..268].copy_from_slice(&0x1209u32.to_le_bytes());
+    e[268..272].copy_from_slice(&1u32.to_le_bytes());
+    e[280..280 + desc.len()].copy_from_slice(desc);
+    e
+}
+
+fn input2(report: &[u8]) -> Vec<u8> {
+    let mut e = ux::UHID_INPUT2.to_le_bytes().to_vec();
+    e.extend_from_slice(&(report.len() as u16).to_le_bytes());
+    e.extend_from_slice(report);
+    e
+}
+
+fn codes(recs: &[ux::Rec]) -> Vec<u8> {
+    recs.iter().filter(|r| r[0] == 1).map(|r| r[1]).collect()
+}
+
+#[test]
+fn uhid_keyboard_reports_to_scancodes() {
+    assert_eq!(ux::EVENT_SIZE, 4376, "sizeof(struct uhid_event)");
+    let k = ux::parse_keyboard(lepeer::REPORT_MAP).unwrap();
+    assert_eq!(k, ux::Keyboard { report_id: Some(1), mods: Some(0), keys: Some((16, 6)) });
+    let mut d = ux::Device::create2(&create2(b"Hydra Fake Keyboard", lepeer::REPORT_MAP)).unwrap();
+    assert_eq!(d.name, b"Hydra Fake Keyboard");
+    assert_eq!((d.bus, d.vendor, d.product), (5, 0x1209, 1));
+    assert_eq!(d.start_flags(), 7, "numbered reports");
+    assert!(d.pointer.is_none());
+    // shift + h, then all up: set-1 make and break codes
+    let ev = input2(&[1, 0x02, 0, 0x0B, 0, 0, 0, 0, 0]);
+    assert_eq!(codes(&d.input(ux::input2(&ev).unwrap())), vec![0x2A, 0x23]);
+    assert_eq!(codes(&d.input(&[1, 0, 0, 0, 0, 0, 0, 0, 0])), vec![0xAA, 0xA3]);
+    // another report ID, or a rollover report: nothing
+    assert!(d.input(&[2, 0, 0, 0x0B, 0, 0, 0, 0, 0]).is_empty());
+    assert!(d.input(&[1, 0, 0, 1, 1, 1, 1, 1, 1]).is_empty());
+    // a key held when the device goes: let go
+    assert_eq!(codes(&d.input(&[1, 0, 0, 0x28, 0, 0, 0, 0, 0])), vec![0x1C]);
+    assert_eq!(codes(&d.release_all()), vec![0x9C]);
+    assert_eq!(lepeer::usage_of(b'H'), Some((0x0B, true)));
+}
+
+#[test]
+fn uhid_rejects_bad_events_and_reads_pointers() {
+    // no descriptor, a descriptor past the event, a report longer than UHID_DATA_MAX
+    assert!(ux::Device::create2(&create2(b"x", &[])).is_err());
+    let mut e = create2(b"x", &[0x05, 0x01]);
+    e[260..262].copy_from_slice(&5000u16.to_le_bytes());
+    assert!(ux::Device::create2(&e).is_err());
+    assert!(ux::Device::create2(&e[..100]).is_err());
+    let mut big = ux::UHID_INPUT2.to_le_bytes().to_vec();
+    big.extend_from_slice(&5000u16.to_le_bytes());
+    big.resize(6000, 0);
+    assert!(ux::input2(&big).is_none());
+    assert!(ux::input2(&[12, 0, 0, 0, 9, 0, 1]).is_none(), "shorter than its size");
+    assert_eq!(ux::event_type(&[1, 0]), None);
+    // a boot mouse (no report IDs): motion records
+    const MOUSE: &[u8] = &[
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01,
+        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06, 0xC0, 0xC0,
+    ];
+    let mut m = ux::Device::create2(&create2(b"mouse", MOUSE)).unwrap();
+    assert_eq!(m.start_flags(), 0);
+    assert!(m.keyboard.is_none());
+    let r = m.input(&[0x01, 5, 0xFD, 1]);
+    assert_eq!(r, vec![[2, 1, 5, 0, 0xFD, 0xFF, 1, 0]]);
+    // reader events: whole uhid_event structures
+    let st = ux::event(ux::UHID_START, &7u64.to_le_bytes());
+    assert_eq!(st.len(), ux::EVENT_SIZE);
+    assert_eq!(&st[..12], &[2, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+#[test]
+fn fake_phone_has_a2dp_source_and_avrcp_target() {
+    let recs = fake::records(PHONE);
+    assert_eq!(recs.len(), 3, "OPP, A2DP source, AVRCP target");
+    let mut r = Rig::new();
+    r.power_on();
+    let s = r.l2(fake::DEVICES[PHONE].addr, peer::PSM_AVDTP, 1);
+    let a = r.ask(s, &peer::avdtp_msg(1, 0, peer::AVDTP_DISCOVER, &[]));
+    assert_eq!(a, vec![0x12, 0x01, peer::SEID << 2, 0x00], "one SBC source end point");
+    let a = r.ask(s, &set_config(2));
+    assert_eq!(a[0] & 3, peer::MT_ACCEPT);
+    assert_eq!(r.f.phone_av.sep, Sep::Configured);
+    assert_eq!(r.f.sink.sep, Sep::Idle, "the headset's own end point untouched");
+    let c = r.l2(fake::DEVICES[PHONE].addr, peer::PSM_AVCTP, 1);
+    assert!(r.h.poll(c) & host::POLL_OUT != 0);
 }

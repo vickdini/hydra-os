@@ -775,6 +775,17 @@ impl Bt {
             // w25-t: RFCOMM_CONNINFO, RFCOMM_LM
             (SOL_RFCOMM, 2) if self.proto == BTPROTO_RFCOMM => alloc::vec![0u8; 6],
             (SOL_RFCOMM, 3) if self.proto == BTPROTO_RFCOMM => lm_of(st.sec).to_le_bytes().to_vec(),
+            // (w25-t: a connected L2CAP socket's link level and key size, as Linux: GATT
+            // reads it to see what an ATT error needs)
+            (SOL_BLUETOOTH, 4) if self.proto == BTPROTO_L2CAP && self.far() != 0 => {
+                let sec = st.sec;
+                drop(st);
+                let v = match self.ctl(BT_OP_L2_OPTS, 0, &[], 8) {
+                    Ok((_, d)) if d.len() >= 8 && d[6] != 0 => alloc::vec![d[6], d[7]],
+                    _ => alloc::vec![sec, 0],
+                };
+                return put_int(cx, val, lenp, &v);
+            }
             (SOL_BLUETOOTH, 4) => alloc::vec![st.sec, 16],
             (SOL_BLUETOOTH, 7) => st.defer.to_le_bytes().to_vec(),
             (SOL_BLUETOOTH, 8) => st.flushable.to_le_bytes().to_vec(),

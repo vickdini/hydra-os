@@ -31,6 +31,9 @@ mod rfpeer;
 mod obex;
 #[path = "../../../userland/drivers/bt-hci/src/sdp.rs"]
 pub mod sdp;
+// the kernel's /dev/uhid translation (with the USB driver's HID parsers)
+#[path = "../../../src/compat/linux/uhid_xlate.rs"]
+pub mod uhid_xlate;
 
 #[cfg(test)]
 mod tests;

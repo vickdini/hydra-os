@@ -61,11 +61,13 @@ pub struct Sink {
     pub vol_notify: Option<u8>,
     pub volume_sets: u32,
     pub passthrough: Vec<u8>,
+    /// w25-t: the stream end point is an A2DP source (a phone's music) rather than a sink.
+    pub source: bool,
 }
 
 impl Default for Sink {
     fn default() -> Self {
-        Sink { sep: Sep::Idle, config: Vec::new(), media_packets: 0, media_bytes: 0, sbc_frames: 0, bad_packets: 0, starts: 0, volume: 0x40, vol_notify: None, volume_sets: 0, passthrough: Vec::new() }
+        Sink { sep: Sep::Idle, config: Vec::new(), media_packets: 0, media_bytes: 0, sbc_frames: 0, bad_packets: 0, starts: 0, volume: 0x40, vol_notify: None, volume_sets: 0, passthrough: Vec::new(), source: false }
     }
 }
 
@@ -139,7 +141,7 @@ impl Sink {
         // (error codes: BAD_ACP_SEID 0x12, SEP_IN_USE 0x13, BAD_STATE 0x31, UNSUPPORTED_CONFIGURATION 0x29)
         let rej = |code: u8| Some(avdtp_msg(label, MT_REJECT, sig, &[code]));
         match sig {
-            AVDTP_DISCOVER => acc(&[SEID << 2 | ((self.sep != Sep::Idle) as u8) << 1, 0x00 << 4 | 1 << 3]),
+            AVDTP_DISCOVER => acc(&[SEID << 2 | ((self.sep != Sep::Idle) as u8) << 1, 0x00 << 4 | (!self.source as u8) << 3]),
             AVDTP_GET_CAPABILITIES | AVDTP_GET_ALL_CAPABILITIES => {
                 if !seid_ok(body) {
                     return rej(0x12);

@@ -139,6 +139,9 @@ pub struct Fake {
     /// w25-t: a device without a link key takes the one the host offers (the service sets
     /// this: its fake forgets pairings at every boot, bluetoothd does not).
     pub adopt_keys: bool,
+    /// w25-t: the fake phone's A2DP source and AVRCP target (bluetoothd connects them after
+    /// a pairing, so bluedevil's wizard ends well, as with a real phone).
+    pub phone_av: Sink,
     /// w25-t: the fake LE keyboard (its bond outlives its connections).
     pub keyboard: LePeer,
     /// w25-t: an LE Create Connection waits (for a device that does not advertise
@@ -154,7 +157,7 @@ impl Default for Fake {
 
 impl Fake {
     pub fn new() -> Fake {
-        Fake { q: VecDeque::new(), now: 0, le_scan: false, next_adv: 0, conns: Vec::new(), next_handle: 0x40, keys: Vec::new(), name: Vec::new(), commands: 0, acl_in: 0, seen: Vec::new(), key_size: 16, encrypt_refusal: 0, sink: Sink::default(), log: Vec::new(), logged_media: 0, phone_push: None, adopt_keys: false, keyboard: LePeer::new(DEVICES[KEYBOARD].addr, DEVICES[KEYBOARD].io), le_creating: None }
+        Fake { q: VecDeque::new(), now: 0, le_scan: false, next_adv: 0, conns: Vec::new(), next_handle: 0x40, keys: Vec::new(), name: Vec::new(), commands: 0, acl_in: 0, seen: Vec::new(), key_size: 16, encrypt_refusal: 0, sink: Sink::default(), log: Vec::new(), logged_media: 0, phone_push: None, adopt_keys: false, phone_av: Sink { source: true, ..Sink::default() }, keyboard: LePeer::new(DEVICES[KEYBOARD].addr, DEVICES[KEYBOARD].io), le_creating: None }
     }
 
     fn at(&mut self, delay: u64, tag: u8, ty: u8, p: Vec<u8>) {
@@ -489,7 +492,7 @@ impl Fake {
                             self.keyboard.disconnected();
                         }
                         let roles: Vec<Role> = c.chans.iter().map(|x| x.role).collect();
-                        self.chans_gone(&roles);
+                        self.chans_gone(c.dev, &roles);
                         let mut r = alloc::vec![0u8];
                         r.extend_from_slice(&h.to_le_bytes());
                         r.push(hci::ERR_LOCAL_HOST_TERM);
@@ -722,11 +725,13 @@ impl Fake {
         let rsp = match c.role {
             Role::Sdp => sdp::answer(&records(dev), &payload, c.host_mtu as usize),
             Role::AvdtpSig => {
-                let before = self.sink.sep;
-                let r = self.sink.signal(&payload);
-                if self.sink.sep != before {
-                    let cfg = self.sink.config.clone();
-                    self.say(alloc::format!("fake headset: stream {:?} (SBC configuration {:02x?})", self.sink.sep, cfg));
+                let who = if dev == 0 { "phone" } else { "headset" };
+                let sk = if dev == 0 { &mut self.phone_av } else { &mut self.sink };
+                let before = sk.sep;
+                let r = sk.signal(&payload);
+                if sk.sep != before {
+                    let (sep, cfg) = (sk.sep, sk.config.clone());
+                    self.say(alloc::format!("fake {}: stream {:?} (SBC configuration {:02x?})", who, sep, cfg));
                 }
                 r
             }
@@ -740,6 +745,7 @@ impl Fake {
                 }
                 None
             }
+            Role::Avctp if dev == 0 => self.phone_av.avctp(&payload),
             Role::Avctp => {
                 let (vs, vol) = (self.sink.volume_sets, self.sink.volume);
                 let r = self.sink.avctp(&payload);
@@ -808,7 +814,11 @@ impl Fake {
                         }
                     }
                     (1, peer::PSM_AVCTP) => Role::Avctp,
-                    (0, 25) => Role::Other,
+                    // w25-t: the phone's A2DP source and AVRCP target (no media channel:
+                    // the phone does not play)
+                    (0, peer::PSM_AVDTP) if !self.conns[ci].chans.iter().any(|c| c.role == Role::AvdtpSig) => Role::AvdtpSig,
+                    (0, peer::PSM_AVDTP) => Role::Other,
+                    (0, peer::PSM_AVCTP) => Role::Avctp,
                     // w25-t: the phone's RFCOMM (one session per link)
                     (0, crate::rfcomm::PSM) if !self.conns[ci].chans.iter().any(|c| c.role == Role::Rfcomm) => {
                         self.conns[ci].rf = Some(RfPeer::new(false));
@@ -871,7 +881,8 @@ impl Fake {
                 if gone.contains(&Role::Rfcomm) {
                     self.conns[ci].rf = None;
                 }
-                self.chans_gone(&gone);
+                let dev = self.conns[ci].dev;
+                self.chans_gone(dev, &gone);
             }
             l2cap::INFO_REQ => {
                 let ty = l2cap::u16_at(d, 0);
@@ -896,7 +907,14 @@ impl Fake {
 
     /// w25-t: channels that went (a disconnection, the link): the sink's stream ends with
     /// its media or signalling channel.
-    fn chans_gone(&mut self, roles: &[Role]) {
+    fn chans_gone(&mut self, dev: usize, roles: &[Role]) {
+        if dev == 0 {
+            if roles.contains(&Role::AvdtpSig) {
+                self.phone_av.sep = peer::Sep::Idle;
+                self.phone_av.config.clear();
+            }
+            return;
+        }
         if roles.contains(&Role::AvdtpMedia) {
             self.sink.media_gone();
             self.say(String::from("fake headset: media channel closed"));
@@ -990,7 +1008,25 @@ pub fn records(dev: usize) -> Vec<Record> {
             (0x0009, profile(0x1105, 0x0102)),
             (0x0100, El::text(b"OBEX Object Push")),
             (0x0303, El::Seq(alloc::vec![El::U8(0xFF)])),
-        ])],
+        ]),
+            // w25-t: A2DP source (the phone's music), AVDTP 1.3
+            Record::new(0x0001_0001, alloc::vec![
+                (0x0001, classes(&[0x110A])),
+                (0x0004, sdp::protocols(peer::PSM_AVDTP, &[(0x0019, Some(El::U16(0x0103)))])),
+                (0x0005, browse()),
+                (0x0009, profile(0x110D, 0x0103)),
+                (0x0100, El::text(b"Hydra Fake Phone audio")),
+                (0x0311, El::U16(0x0001)),
+            ]),
+            // AVRCP target (category 1: player), AVCTP 1.4
+            Record::new(0x0001_0002, alloc::vec![
+                (0x0001, classes(&[0x110C])),
+                (0x0004, sdp::protocols(peer::PSM_AVCTP, &[(0x0017, Some(El::U16(0x0104)))])),
+                (0x0005, browse()),
+                (0x0009, profile(0x110E, 0x0106)),
+                (0x0311, El::U16(0x0001)),
+            ]),
+        ],
         _ => Vec::new(),
     }
 }
