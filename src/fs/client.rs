@@ -1150,7 +1150,9 @@ impl ZfsClient {
         };
         let listed: &[super::bootlist::Entry] = report.listing.as_ref().map_or(&[], |l| l.files.as_slice());
         let want = |name: &str| name.ends_with(".elf") || name.ends_with(".so") || name.ends_with(".chk") || name.contains(".so.");
-        let merged = super::bootlist::merge(listed, &manifest, &want);
+        let mut notes = Vec::new();
+        let merged = super::bootlist::merge_noted(listed, &manifest, &want, &mut notes);
+        report.problems.extend(notes);
         report.not_listed = manifest.iter().filter(|m| !listed.iter().any(|e| super::bootlist::same_name(&e.name, &m.name))).count();
         // \bin files to read: fat path -> (FILES.TXT size and CRC, whether listed)
         let mut from_bin: alloc::collections::BTreeMap<alloc::string::String, (Option<(u64, u32)>, bool)> = alloc::collections::BTreeMap::new();
@@ -1224,6 +1226,7 @@ impl ZfsClient {
                 }
             }
             file_buf.truncate(total_read);
+            let mut keep_pool = false;
             if let Some((expect, _listed)) = meta {
                 if let Some((size, crc)) = expect {
                     let got = super::bootlist::crc32(&file_buf);
@@ -1234,6 +1237,9 @@ impl ZfsClient {
                             continue;
                         }
                         report.problems.push(alloc::format!("{} differs from FILES.TXT: {} bytes, CRC {:08x} (FILES.TXT: {} bytes, {:08x}){}", fat_path, file_buf.len(), got, size, crc, if read_err { ", read error" } else { "" }));
+                        // w24-b review 2: shorter than FILES.TXT says (a copy cut off): never
+                        // over a pool copy (import_boot_files keeps that one)
+                        keep_pool = (file_buf.len() as u64) < size;
                     } else if alias > 0 {
                         report.problems.push(alloc::format!("{} opened as its 8.3 alias {} (the long name failed: status {:#x})", fat_path, names[alias], first_err));
                     }
@@ -1242,7 +1248,7 @@ impl ZfsClient {
                 }
                 report.read += 1;
             }
-            files.push(BootFile { boot_path: alloc::string::String::from(fat_path), pool_path: alloc::string::String::from(zfs_path), data: file_buf });
+            files.push(BootFile { boot_path: alloc::string::String::from(fat_path), pool_path: alloc::string::String::from(zfs_path), data: file_buf, keep_pool });
         }
         *READ_REPORT.lock() = Some(report);
         files
@@ -1271,7 +1277,7 @@ impl ZfsClient {
         let mut manifest = alloc::string::String::new();
         let mut imported_count = 0;
         // Files skipped by the manifest, and by reading the pool copy back
-        let (mut unchanged, mut compared) = (0, 0);
+        let (mut unchanged, mut compared, mut kept) = (0, 0, 0);
         for f in files.iter() {
             let (fat_path, zfs_path, data) = (f.boot_path.as_str(), f.pool_path.as_str(), f.data.as_slice());
             let hash = fnv1a(data);
@@ -1288,6 +1294,13 @@ impl ZfsClient {
                     unchanged += 1;
                     continue;
                 }
+            }
+
+            // w24-b review 2: a cut-off boot copy never replaces a pool copy
+            if f.keep_pool && Self::file_stat(zfs_path).is_ok() {
+                crate::kprintln!("[boot] boot files: {} is shorter than FILES.TXT says ({} bytes): the pool copy {} is kept", fat_path, data.len(), zfs_path);
+                kept += 1;
+                continue;
             }
 
             // Already imported with identical contents
@@ -1340,8 +1353,9 @@ impl ZfsClient {
             }
         }
         crate::kprintln!(
-            "[boot] boot files: {} unchanged, {} compared with the pool, {} imported ({} manifest entries before)",
-            unchanged, compared, imported_count, old.len()
+            "[boot] boot files: {} unchanged, {} compared with the pool, {} imported ({} manifest entries before){}",
+            unchanged, compared, imported_count, old.len(),
+            if kept > 0 { alloc::format!(", {} cut-off copies not imported over the pool's", kept) } else { alloc::string::String::new() }
         );
         imported_count
     }
@@ -1400,6 +1414,9 @@ pub struct BootFile {
     pub pool_path: alloc::string::String,
     /// Contents.
     pub data: Vec<u8>,
+    /// w24-b review 2: shorter than `\bin\FILES.TXT` says (cut off): imported only where the
+    /// pool has no copy yet; an existing pool copy is kept.
+    pub keep_pool: bool,
 }
 
 /// Recursively creates `path` and any missing parent directories under the pool root, returning the final directory inode.

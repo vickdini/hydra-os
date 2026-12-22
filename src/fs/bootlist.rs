@@ -273,17 +273,27 @@ pub fn same_name(a: &str, b: &str) -> bool {
 /// A listed name keeps the listing's spelling (the pool path it always had) when `want` takes
 /// it; a listed name `want` refuses (a firmware that lists upper case, `HELLO.ELF`) is left
 /// to FILES.TXT's spelling (`hello.elf`). A listed name without a FILES.TXT line that is the
-/// 8.3 alias of a FILES.TXT name (`FC_STA~1.ELF` for `fc_static.elf`, a firmware that cannot
-/// give the long name) is dropped: FILES.TXT's long name brings the file in once.
+/// 8.3 alias of a FILES.TXT name with the same size (`FC_STA~1.ELF` for `fc_static.elf`, a
+/// firmware that cannot give the long name) is dropped, because FILES.TXT's long name brings
+/// the file in once; each drop is noted in `notes`. One whose size differs (`FC_STA~2.ELF` of a
+/// new `fc_static_new.elf` FILES.TXT does not know) stays a candidate under its 8.3 name.
 pub fn merge(listed: &[Entry], manifest: &[ManEntry], want: &dyn Fn(&str) -> bool) -> Vec<Candidate> {
+    merge_noted(listed, manifest, want, &mut Vec::new())
+}
+
+/// [`merge`], with a line per dropped alias in `notes`.
+pub fn merge_noted(listed: &[Entry], manifest: &[ManEntry], want: &dyn Fn(&str) -> bool, notes: &mut Vec<String>) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
     for e in listed {
         if !want(&e.name) || out.iter().any(|c| same_name(&c.name, &e.name)) {
             continue;
         }
         let m = manifest.iter().find(|m| same_name(&m.name, &e.name));
-        if m.is_none() && manifest.iter().any(|m| short_aliases(&m.name, 4).iter().any(|a| same_name(a, &e.name))) {
-            continue;
+        if m.is_none() {
+            if let Some(long) = manifest.iter().find(|m| m.size == e.size && short_aliases(&m.name, 4).iter().any(|a| same_name(a, &e.name))) {
+                notes.push(alloc::format!("{} listed: taken as the 8.3 alias of {} ({} bytes), not imported twice", e.name, long.name, e.size));
+                continue;
+            }
         }
         out.push(Candidate { name: e.name.clone(), listed: true, expect: m.map(|m| (m.size, m.crc)) });
     }

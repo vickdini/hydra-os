@@ -252,11 +252,15 @@ fn a_listed_8_3_alias_of_a_files_txt_name_is_not_imported_twice() {
     let (m, _) = parse_files_txt(b"00000001 5 fc_static.elf\n00000002 6 FC_OTHER.ELF\n");
     let listed = vec![
         Entry { name: "FC_STA~1.ELF".into(), size: 5, dir: false },
+        // the alias of a new file FILES.TXT does not know (another size): kept
+        Entry { name: "FC_STA~2.ELF".into(), size: 77, dir: false },
         Entry { name: "zz_lone~1.elf".into(), size: 1, dir: false },
     ];
-    let c = merge(&listed, &m, &|n: &str| n.to_ascii_lowercase().ends_with(".elf"));
+    let mut notes = Vec::new();
+    let c = merge_noted(&listed, &m, &|n: &str| n.to_ascii_lowercase().ends_with(".elf"), &mut notes);
     let names: Vec<&str> = c.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names, vec!["zz_lone~1.elf", "fc_static.elf", "FC_OTHER.ELF"], "the alias dropped; an alias of nothing kept");
+    assert_eq!(names, vec!["FC_STA~2.ELF", "zz_lone~1.elf", "fc_static.elf", "FC_OTHER.ELF"]);
+    assert_eq!(notes, vec!["FC_STA~1.ELF listed: taken as the 8.3 alias of fc_static.elf (5 bytes), not imported twice".to_string()]);
 }
 
 #[test]
