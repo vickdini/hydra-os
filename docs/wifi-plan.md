@@ -1089,13 +1089,18 @@ While the link is up, the driver reports `akm=`, `pmf=` and `sae_fallback=1`. hy
 - **Transition mode** (AKMs 2 and 8): SAE first. WPA2-PSK (with PMF capable) is used instead only when all of these hold (review 1):
   - the access point did not answer our commit at all, or answered status 13 (algorithm not supported) or 77 (group not supported). A refusal with another status, an anti-clogging loop, silence after its commit, or a confirm that does not check never leads to PSK;
   - the beacon does not require PMF (MFPR);
-  - this SSID was not heard as WPA3-only or with MFPR in this boot, and was not joined with PMF required (`Link::sae_strict`, fed by every beacon);
+  - this SSID was not heard as WPA3-only or with MFPR in this boot, was not joined with PMF required, and got no Transition Disable (`Link::sae_strict`, fed by every beacon; review 2: up to 1024 SSID hashes; hearing an SSID again makes it the most recent; the least recently heard entry goes first; entries pinned by a PMF-required join or by Transition Disable are never evicted);
   - the password is also a WPA2 PSK.
 
   The fallback then lasts 5 minutes (`SAE_FALLBACK_MS`) for that BSSID, after which SAE is tried again. A new passphrase or `wifi connect` clears it at once. The log says "SAE failed (...): this WPA2/WPA3 transition network is joined with WPA2-PSK next", then "SAE failed on this WPA2/WPA3 transition network: falling back to WPA2-PSK". `wifi status` shows a `sae:` line. When only a PMK is known (no password), PSK is used directly on such a network. A WPA3-only network never falls back.
-- **Residual risk of the fallback.** The beacon and the SAE status frames are not authenticated. Someone in radio range could forge a transition beacon for a WPA3-only network the station has not heard yet in this boot, then forge silence (jamming) or status 13. The station would then join with PSK and send message 2, whose MIC allows an offline dictionary attack on the password. Transition mode has this weakness by design. The standard's remedy, the Transition Disable KDE in message 3 (WPA3 R3), is not implemented yet. The strict SSID list, the MFPR rule and the 5-minute limit narrow it. A network that is really WPA3-only is only safe from this if it is heard once before such an attack. The boot word `rtwnosae` does not help here; the remedy is a WPA3-only network with PMF required.
-- **Wrong-password evidence (review 1).** Only a confirm from the access point that does not check against any commit we answered counts as a sign of a wrong password. Silence, invalid or forged commits, and refusals count as failures without evidence: the passphrase is kept and retried with back-off. An invalid commit is ignored. A second valid commit (for example a forged one) does not replace the first: up to 4 commits are answered, and the AP's confirm is checked against each.
-- **Message 3 (review 1)** must repeat the beacon's RSNXE (one present and the other absent is a difference too) and the group management cipher, besides the RSN fields of W3. This prevents a forged beacon from stripping the H2E bit to force hunting and pecking.
+- **Residual risk of the fallback.** The beacon and the SAE status frames are not authenticated. Someone in radio range could forge a transition beacon for a WPA3-only network the station has not heard yet in this boot, then forge silence (jamming) or status 13. The station would then join with PSK and send message 2, whose MIC allows an offline dictionary attack on the password. Transition mode has this weakness by design. The standard's remedy is the Transition Disable KDE in message 3 (00-0F-AC:0x20). Review 2 implements it: bit 0 (WPA3-Personal) makes the SSID strict and pins it (`td=1` in MSG_WIFI_INFO). hydra-nm then changes the saved profile's key-mgmt from wpa-psk to sae and saves it, as NetworkManager does, so the protection survives a reboot. The driver's own strict list lasts only one boot. The strict SSID list, the MFPR rule and the 5-minute limit narrow it. A network that is really WPA3-only is only safe from this if it is heard once before such an attack. The boot word `rtwnosae` does not help here; the remedy is a WPA3-only network with PMF required.
+- **Wrong-password evidence (reviews 1 and 2).**
+  - For SAE the password is never wiped automatically, because a forged confirm could trigger that. A failed SAE exchange always backs off with the password kept.
+  - A confirm that does not check counts as a hint only when exactly one valid commit was seen and none was evicted. After `WRONG_TRIES` (2) such joins in a row, the driver logs "SAE confirm failed — the password may be wrong" and reports `pw_doubt=1`. hydra-nm then asks a registered secret agent (KDE) for a new password with REQUEST_NEW. The saved password stays until a new one is given, and without an agent it is kept and tried again.
+  - Silence, invalid or forged commits, refusals, and a bad confirm among several commits are no evidence.
+  - Invalid commits are ignored. Up to 4 valid commits are kept; when that is full, the oldest goes, so forged commits sent first cannot lock out the real access point. The AP's confirm is checked against each kept commit.
+  - Our confirm is sent again for a repeated commit at most once per 100 ms.
+- **Message 3 (review 1)** must repeat the beacon's RSNXE (one present and the other absent is a difference too) and the group management cipher, besides the RSN fields of W3. This prevents a forged beacon from stripping the H2E bit to force hunting and pecking. Review 2: a mismatch still refuses the join, but the log now shows both values, for example "RSNXE (first octet): beacon 20, message 3 absent". That tells an access point that leaves the RSNXE out of message 3 (it would then fail every join; report it) from an attack.
 - **SAE passwords (review 1).** The password is kept for SAE whenever it is 1 to 128 bytes, 64 hex digits included. A WPA2 PSK is derived only from an 8..63-character passphrase or 64 hex digits; otherwise PSK networks are refused ("good for WPA3-SAE only"). The kernel's `wifi connect` path and hydra-nm still pass only 8..64-byte secrets.
 - **Secrets**: the driver keeps the passphrase (wiped on change) besides the PSK. hydra-nm, the shell's `wifi connect` and `wifi.conf` give the password, as before. Nothing secret is logged.
 
@@ -1107,7 +1112,7 @@ While the link is up, the driver reports `akm=`, `pmf=` and `sae_fallback=1`. hy
   - Review 1: rtw88 and mac80211 trust the chip's `decrypted` flag (`RX_FLAG_DECRYPTED`). The descriptor's `icv_err` bit is dropped here as in rtw88. But nothing documents that the RTL8821C checks the CCMP MIC of management frames with the right key. So the driver checks the MIC of every chip-decrypted management frame itself, with our pairwise key: the MIC as received (T ^ S0), or T should the chip leave it decrypted.
   - A frame that does not check is dropped, and logged once ("... rtwswcrypto decrypts in software"). Should the chip strip or zero the MIC, protected management frames would all be dropped. That costs only denial of service (an unprotected deauthentication then ends the link after its SA Query times out), and the boot word `rtwswcrypto` avoids it.
   - Data frames keep W3's behaviour (trusting the chip, as mac80211 does).
-- **Packet numbers.** Management frames have their own receive packet-number counter, reset with each new pairwise key (review 1). Each SA Query retransmission has a fresh transaction ID, and an answer to any of them counts.
+- **Packet numbers.** Management frames have their own receive packet-number counter, reset with each new pairwise key (review 1). Each SA Query retransmission has a fresh transaction ID, and an answer to any of them counts. Their number is `pmf::SA_IDS_MAX` = 1 + 1024/206 = 5, derived from the retry timing and checked at compile time.
 
 ### 14.3 Knobs and lines to look for
 
@@ -1123,7 +1128,18 @@ While the link is up, the driver reports `akm=`, `pmf=` and `sae_fallback=1`. hy
 
 ### 14.4 Tests
 
-`tests/host-w24-w`: 41 tests (9 added in review 1: fallback only on no answer or status 13/77 and only for 5 minutes, never on strict SSIDs or MFPR; forged commits; silence versus a bad confirm; RSNXE and group management cipher in message 3; management packet numbers after a pairwise rekey; SAE passwords of 64 hex digits and under 8 characters; fresh SA Query IDs; checked chip-decrypted management frames).
+`tests/host-w24-w`: 50 tests. Review 2 added 9:
+- forged commits beyond the cap, then the real AP;
+- forged confirms (doubt, never a wipe; no hint among several commits);
+- the confirm rate limit;
+- strict-set eviction and pinning;
+- Transition Disable;
+- the RSNXE log line;
+- parse_rsnxe on truncated and malformed data;
+- the T form in ccmp_check_decrypted;
+- a status 13/77 spoof on a never-strict SSID (falls back, logged) versus a strict one (does not).
+
+`tests/hydra-nm`: nmcore `t_review2_td_doubt`; wpa3.sh section 4b checks that Transition Disable turns the saved profile to sae, on disk too. Earlier, 9 added in review 1: fallback only on no answer or status 13/77 and only for 5 minutes, never on strict SSIDs or MFPR; forged commits; silence versus a bad confirm; RSNXE and group management cipher in message 3; management packet numbers after a pairwise rekey; SAE passwords of 64 hex digits and under 8 characters; fresh SA Query IDs; checked chip-decrypted management frames).
 
 - **Vectors (17 tests):**
   - HMAC-SHA256 (RFC 4231), HKDF (RFC 5869), AES-CMAC (RFC 4493), KDF block layout;

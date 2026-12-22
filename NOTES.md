@@ -748,3 +748,11 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
   - Fresh SA Query IDs (`sa_ids`).
   - `crypto::ccmp_check_decrypted` for chip-decrypted management frames.
   - Host tests: host-w24-w 41.
+- Review 2 (24-W):
+  - SAE never wipes the password: a failure backs off; after 2 bad-confirm joins `pw_doubt=1` and hydra-nm asks a registered agent (REQUEST_NEW).
+  - A bad confirm is a hint only with exactly 1 valid commit and none evicted. When full, the oldest commit is evicted. Confirms for a repeated commit are sent again at most once per 100 ms.
+  - `StrictSet`: 1024 hashes, LRU on hearing, pinned entries (PMF required, Transition Disable) never evicted.
+  - Transition Disable KDE (`eapol::parse_td_kde`, `Out::TransitionDisable`, `td=1`). hydra-nm turns the saved wpa-psk profile into sae (`nm_td_key_mgmt`). The fake driver has a `trans-td` mode.
+  - The RSNXE mismatch logs both values (`Out::Note`).
+  - `pmf::SA_IDS_MAX` comes from the retry timing (const assert).
+  - hydra-nm changes: `nmcore.h` (winfo td/pw_doubt, act_view pw_doubt, fake td) and `hydra-nm.c` (asked_doubt, the profile rewrite).
