@@ -261,7 +261,38 @@ struct winfo {
     int psk_for_len; /* -1: none */
     uint32_t tx_kbps;
     char error[256];
+    /* wave 24 (24-W): what the driver can do, `caps=WORDS` (absent on an older driver: none) */
+    uint32_t caps; /* WCAP_* */
+    /* while linked: the method the driver used (akm=open|psk|sae, "" not told), whether
+     * management frames are protected (pmf=1; -1 not told), a transition-mode network that
+     * fell back from SAE to PSK (sae_fallback=1) */
+    char akm[8];
+    int pmf;
+    int sae_fallback;
 };
+
+/* the driver's capability words (MSG_WIFI_INFO caps=) */
+#define WCAP_SAE 0x1u /* WPA3-Personal (SAE) */
+#define WCAP_PMF 0x2u /* 802.11w protected management frames */
+#define WCAP_H2E 0x4u /* SAE hash-to-element */
+
+/* "sae pmf h2e" -> WCAP_* (unknown words are ignored) */
+static inline uint32_t nm_caps_parse(const char *v) {
+    uint32_t c = 0;
+    while (*v) {
+        while (*v == ' ')
+            v++;
+        size_t n = strcspn(v, " ");
+        if (n == 3 && !strncmp(v, "sae", 3))
+            c |= WCAP_SAE;
+        else if (n == 3 && !strncmp(v, "pmf", 3))
+            c |= WCAP_PMF;
+        else if (n == 3 && !strncmp(v, "h2e", 3))
+            c |= WCAP_H2E;
+        v += n;
+    }
+    return c;
+}
 
 /* Parses MSG_WIFI_INFO's text; 0 if it is one (v=1 first), -1 if not. */
 static inline int winfo_parse(const char *text, struct winfo *w) {
@@ -269,6 +300,7 @@ static inline int winfo_parse(const char *text, struct winfo *w) {
     w->last_scan = -1;
     w->target_len = -1;
     w->psk_for_len = -1;
+    w->pmf = -1;
     strcpy(w->link, "idle");
     if (strncmp(text, "v=1\n", 4) != 0)
         return -1;
@@ -334,6 +366,15 @@ static inline int winfo_parse(const char *text, struct winfo *w) {
             w->tx_kbps = (uint32_t)strtoul(v, NULL, 10);
         else if (!strcmp(k, "error"))
             snprintf(w->error, sizeof w->error, "%s", v);
+        else if (!strcmp(k, "caps"))
+            w->caps = nm_caps_parse(v);
+        else if (!strcmp(k, "akm")) {
+            if (!strcmp(v, "open") || !strcmp(v, "psk") || !strcmp(v, "sae"))
+                snprintf(w->akm, sizeof w->akm, "%s", v);
+        } else if (!strcmp(k, "pmf"))
+            w->pmf = atoi(v) ? 1 : 0;
+        else if (!strcmp(k, "sae_fallback"))
+            w->sae_fallback = atoi(v) ? 1 : 0;
     }
     w->valid = 1;
     return 0;
@@ -733,16 +774,46 @@ static inline void keyfile_name(const struct nmconn *c, char *out, size_t len) {
     snprintf(out, len, "%s.nmconnection", base);
 }
 
-/* The key-mgmt a network needs, from its access point flags: "" (open), "wpa-psk", or NULL
- * when Hydra cannot join it (*why says why). */
-static inline const char *nm_key_mgmt_for(uint32_t flags, uint32_t wpa, uint32_t rsn, const char **why) {
+/* The RsnFlags shown for an access point (wave 24): a WPA2/WPA3 transition network (PSK and
+ * SAE) without the SAE bit while the driver cannot do SAE, so plasma-nm and nmcli choose
+ * wpa-psk for it; with SAE in the driver's caps, as the access point says. A WPA3-only
+ * network keeps its SAE bit either way (nmcli shows it as WPA3; joining it is refused with a
+ * reason until the driver has SAE). */
+static inline uint32_t nm_rsn_shown(uint32_t rsn, uint32_t caps) {
+    if (!(caps & WCAP_SAE) && (rsn & NM_SEC_KEY_MGMT_SAE) && (rsn & NM_SEC_KEY_MGMT_PSK))
+        return rsn & ~NM_SEC_KEY_MGMT_SAE;
+    return rsn;
+}
+
+/* Whether a connection's key-mgmt can be used with the driver's caps: NULL, or why not. */
+static inline const char *nm_key_mgmt_check(const char *km, uint32_t caps) {
+    if (!km[0] || !strcmp(km, "wpa-psk"))
+        return NULL;
+    if (!strcmp(km, "sae"))
+        return caps & WCAP_SAE ? NULL : "key-mgmt 'sae' (WPA3-Personal) needs SAE in the Wi-Fi driver, which this one does not have; use wpa-psk for a WPA2/WPA3 network";
+    if (!strcmp(km, "none"))
+        return "WEP networks are not supported";
+    if (!strcmp(km, "owe"))
+        return "Enhanced Open (OWE) networks are not supported on Hydra";
+    if (!strcmp(km, "wpa-eap") || !strcmp(km, "wpa-eap-suite-b-192") || !strcmp(km, "ieee8021x"))
+        return "WPA Enterprise (802.1X) networks are not supported on Hydra";
+    return "this key-mgmt is not supported on Hydra (only open, wpa-psk and sae)";
+}
+
+/* The key-mgmt a network needs, from its access point flags (as the driver reports them,
+ * not masked) and the driver's caps: "" (open), "wpa-psk", "sae", or NULL when Hydra cannot
+ * join it (*why says why). As NetworkManager and plasma-nm: a transition network (PSK and
+ * SAE) is "sae" when SAE can be done, else "wpa-psk"; a WPA3-only one "sae" (with SAE). */
+static inline const char *nm_key_mgmt_for(uint32_t flags, uint32_t wpa, uint32_t rsn, uint32_t caps, const char **why) {
     *why = NULL;
     if (!(flags & NM_AP_PRIVACY) && !wpa && !rsn)
         return "";
+    if ((rsn & NM_SEC_KEY_MGMT_SAE) && (caps & WCAP_SAE))
+        return "sae";
     if (rsn & NM_SEC_KEY_MGMT_PSK)
         return "wpa-psk";
     if (rsn & NM_SEC_KEY_MGMT_SAE)
-        *why = "WPA3 (SAE) networks are not supported yet on Hydra";
+        *why = "WPA3-only (SAE) networks need SAE in the Wi-Fi driver, which this one does not have yet";
     else if ((rsn | wpa) & NM_SEC_KEY_MGMT_802_1X)
         *why = "WPA Enterprise (802.1X) networks are not supported on Hydra";
     else if (rsn & NM_SEC_KEY_MGMT_OWE)
@@ -863,18 +934,30 @@ static inline uint32_t nm_manager_state(int any_activated, int default_route, in
 
 /* ---------------------------------------------------------------------------------------
  * a fake driver for tests (hydra-nm --fake-wifi FILE): lines "SSID|PASSPHRASE|DBM|CHANNEL"
- * (PASSPHRASE "-" for an open network, "*" for WPA3-only), "#" comments. Time is passed in.
+ * or "SSID|PASSPHRASE|DBM|CHANNEL|MODE" (PASSPHRASE "-" for an open network, "*" for
+ * WPA3-only with no passphrase that works; MODE psk (the default), sae (WPA3-only) or trans
+ * (WPA2/WPA3 transition)), "#" comments, and the settings "caps=WORDS" (the driver's caps
+ * line, e.g. "caps=sae pmf h2e"; without it no caps line, as an older driver) and
+ * "scan_ms=N" (how long a scan takes, 400 by default). As the real driver (its scan table
+ * is cleared when a scan starts), the list during a scan has only the first network.
+ * Time is passed in.
  * ------------------------------------------------------------------------------------- */
 
 #define FAKE_MAX 16
+enum { FAKE_PSK = 0, FAKE_OPEN = 1, FAKE_SAE = 2, FAKE_TRANS = 3 };
 struct fake_net {
     char ssid[NM_SSID_MAX + 1];
     char pass[NM_PSK_MAX + 1];
     int dbm, channel;
+    int mode; /* FAKE_* */
 };
 struct fake_wifi {
     struct fake_net net[FAKE_MAX];
     int n;
+    int has_caps;
+    uint32_t caps; /* WCAP_* */
+    int scan_ms;
+    int akm;       /* of the link: 0 open, 1 psk, 2 sae */
     int adapter;
     long long scan_until, scanned_at; /* ms */
     int scanned;
@@ -895,6 +978,7 @@ static inline void fake_load(struct fake_wifi *f, const char *text) {
     memset(f, 0, sizeof *f);
     f->adapter = 1;
     f->target = -1;
+    f->scan_ms = 400;
     const char *p = text;
     while (*p && f->n < FAKE_MAX) {
         const char *e = strchr(p, '\n');
@@ -907,16 +991,63 @@ static inline void fake_load(struct fake_wifi *f, const char *text) {
         p = e ? e + 1 : p + strlen(p);
         if (!line[0] || line[0] == '#')
             continue;
+        if (!strchr(line, '|')) {
+            if (!strncmp(line, "caps=", 5)) {
+                f->has_caps = 1;
+                f->caps = nm_caps_parse(line + 5);
+            } else if (!strncmp(line, "scan_ms=", 8) && atoi(line + 8) > 0)
+                f->scan_ms = atoi(line + 8);
+            continue;
+        }
         struct fake_net *n = &f->net[f->n];
-        char *a = strtok(line, "|"), *b = strtok(NULL, "|"), *c = strtok(NULL, "|"), *d = strtok(NULL, "|");
+        char *a = strtok(line, "|"), *b = strtok(NULL, "|"), *c = strtok(NULL, "|"), *d = strtok(NULL, "|"), *m = strtok(NULL, "|");
         if (!a || !b || !c || !d)
             continue;
         snprintf(n->ssid, sizeof n->ssid, "%s", a);
         snprintf(n->pass, sizeof n->pass, "%s", b);
         n->dbm = atoi(c);
         n->channel = atoi(d);
+        n->mode = !strcmp(n->pass, "-") ? FAKE_OPEN : !strcmp(n->pass, "*") ? FAKE_SAE : FAKE_PSK;
+        if (m && !strcmp(m, "sae"))
+            n->mode = FAKE_SAE;
+        else if (m && !strcmp(m, "trans"))
+            n->mode = FAKE_TRANS;
         f->n++;
     }
+}
+
+/* Reads the fake's file again (hydra-nm --fake-wifi: SIGHUP): networks may come and go and
+ * the caps change; the link, the scans and the passphrase are kept (a joined network that is
+ * gone from the file drops the link). */
+static inline void fake_reload(struct fake_wifi *f, const char *text) {
+    static struct fake_wifi old;
+    old = *f;
+    fake_load(f, text);
+    struct fake_wifi *n = f;
+    char target[NM_SSID_MAX + 1] = "";
+    if (old.target >= 0)
+        snprintf(target, sizeof target, "%s", old.net[old.target].ssid);
+    struct fake_net nets[FAKE_MAX];
+    int nn = n->n, has_caps = n->has_caps, scan_ms = n->scan_ms;
+    uint32_t caps = n->caps;
+    memcpy(nets, n->net, sizeof nets);
+    *f = old;
+    memcpy(f->net, nets, sizeof nets);
+    f->n = nn;
+    f->has_caps = has_caps;
+    f->caps = caps;
+    f->scan_ms = scan_ms;
+    if (old.target >= 0) {
+        f->target = -1;
+        for (int i = 0; i < f->n; i++)
+            if (!strcmp(f->net[i].ssid, target))
+                f->target = i;
+        if (f->target < 0) {
+            f->link = 0;
+            f->join_at = 0;
+        }
+    }
+    nm_wipe(&old, sizeof old);
 }
 
 static inline int fake_find(const struct fake_wifi *f, const uint8_t *ssid, int n) {
@@ -936,9 +1067,9 @@ static inline void fake_tick(struct fake_wifi *f, long long now) {
     if (!f->adapter || f->scan_until || f->target < 0 || f->link == 3 || !f->join_at || now < f->join_at)
         return;
     struct fake_net *n = &f->net[f->target];
-    int open = !strcmp(n->pass, "-");
-    if (!strcmp(n->pass, "*")) {
-        snprintf(f->error, sizeof f->error, "WPA3 not supported yet (it comes in step W4)");
+    int open = n->mode == FAKE_OPEN;
+    if (n->mode == FAKE_SAE && !(f->caps & WCAP_SAE)) {
+        snprintf(f->error, sizeof f->error, "WPA3-only network: this driver has no SAE");
         f->link = 0;
         f->join_at = now + 30000;
         return;
@@ -957,6 +1088,9 @@ static inline void fake_tick(struct fake_wifi *f, long long now) {
     }
     if (open || !strcmp(f->psk, n->pass)) {
         f->link = 3;
+        /* (the method as the driver chooses it: SAE first when the network and the driver
+         * can, PSK otherwise) */
+        f->akm = open ? 0 : n->mode == FAKE_SAE || (n->mode == FAKE_TRANS && (f->caps & WCAP_SAE)) ? 2 : 1;
         f->gen++;
         f->wrong = 0;
         f->error[0] = 0;
@@ -1004,7 +1138,7 @@ static inline int fake_connect(struct fake_wifi *f, const uint8_t *ssid, int n, 
         snprintf(f->psk, sizeof f->psk, "%s", pass);
         f->has_psk = 1;
     }
-    f->scan_until = now + 400;
+    f->scan_until = now + f->scan_ms;
     if (i < 0) {
         f->target = -1;
         f->has_unknown = 1;
@@ -1015,7 +1149,7 @@ static inline int fake_connect(struct fake_wifi *f, const uint8_t *ssid, int n, 
     }
     f->has_unknown = 0;
     f->target = i;
-    f->join_at = now + 400;
+    f->join_at = now + f->scan_ms;
     return 0;
 }
 
@@ -1035,6 +1169,21 @@ static inline void fake_hex(char *o, size_t len, const char *s) {
         k += (size_t)snprintf(o + k, len - k, "%02x", (unsigned char)s[i]);
 }
 
+/* a fake network's BSSID, from its SSID (so it stays when other networks come and go) */
+static inline const char *fake_bssid(const struct fake_net *n, char out[18]) {
+    uint32_t h = 2166136261u;
+    for (const char *p = n->ssid; *p; p++)
+        h = (h ^ (uint8_t)*p) * 16777619u;
+    snprintf(out, 18, "02:00:00:%02x:%02x:%02x", (h >> 16) & 0xff, (h >> 8) & 0xff, h & 0xff);
+    return out;
+}
+
+/* the RSN flags a fake network advertises: CCMP and its key management */
+static inline uint32_t fake_rsn(const struct fake_net *n) {
+    static const uint32_t r[] = {0x188, 0, 0x488, 0x588};
+    return r[n->mode];
+}
+
 /* MSG_WIFI_INFO's text of the fake. */
 static inline void fake_info(const struct fake_wifi *f, long long now, char *out, size_t len) {
     size_t o = 0;
@@ -1044,17 +1193,26 @@ static inline void fake_info(const struct fake_wifi *f, long long now, char *out
         return;
     }
     o += (size_t)snprintf(out + o, len - o, "mac=02:00:00:00:77:01\nscanning=%d\n", f->scan_until ? 1 : 0);
+    if (f->has_caps)
+        o += (size_t)snprintf(out + o, len - o, "caps=%s%s%s\n", f->caps & WCAP_SAE ? "sae " : "", f->caps & WCAP_PMF ? "pmf " : "",
+                              f->caps & WCAP_H2E ? "h2e" : "");
     if (f->scanned)
         o += (size_t)snprintf(out + o, len - o, "last_scan=%lld\n", (now - f->scanned_at) / 1000);
     static const char *links[] = {"idle", "joining", "associated", "authorized"};
     o += (size_t)snprintf(out + o, len - o, "link=%s\n", links[f->link]);
-    char h[80];
+    char h[80], bs[18];
     if (f->link && f->target >= 0) {
         const struct fake_net *n = &f->net[f->target];
         fake_hex(h, sizeof h, n->ssid);
-        int open = !strcmp(n->pass, "-");
-        o += (size_t)snprintf(out + o, len - o, "ssid=%s\nbssid=02:00:00:00:00:%02x\nchannel=%d\nsignal=%d\nsecurity=%s\nflags=%x 0 %x\nconnected_s=1\n", h,
-                              f->target + 1, n->channel, n->dbm, open ? "open" : "wpa2-psk", open ? 0 : 1, open ? 0 : 0x188);
+        int open = n->mode == FAKE_OPEN;
+        static const char *sec[] = {"wpa2-psk", "open", "wpa3-sae", "wpa2-wpa3"};
+        o += (size_t)snprintf(out + o, len - o, "ssid=%s\nbssid=%s\nchannel=%d\nsignal=%d\nsecurity=%s\nflags=%x 0 %x\nconnected_s=1\n", h,
+                              fake_bssid(n, bs), n->channel, n->dbm, sec[n->mode], open ? 0 : 1, fake_rsn(n));
+        if (f->link == 3) {
+            static const char *akm[] = {"open", "psk", "sae"};
+            int pmf = f->akm == 2 || (n->mode == FAKE_TRANS && (f->caps & WCAP_PMF));
+            o += (size_t)snprintf(out + o, len - o, "akm=%s\npmf=%d\n", akm[f->akm], pmf);
+        }
     }
     o += (size_t)snprintf(out + o, len - o, "gen=%u\n", f->gen);
     if (f->target >= 0 || f->has_unknown) {
@@ -1078,13 +1236,15 @@ static inline void fake_list(const struct fake_wifi *f, char *out, size_t len) {
     size_t o = 0;
     o += (size_t)snprintf(out + o, len - o, "v=1\n");
     int k = 0;
-    for (int i = 0; f->scanned && i < f->n; i++) {
+    /* (during a scan only what was heard so far: the first network) */
+    int upto = f->scan_until ? (f->n < 1 ? f->n : 1) : f->scanned ? f->n : 0;
+    for (int i = 0; i < upto; i++) {
         const struct fake_net *n = &f->net[i];
-        char h[80];
+        char h[80], bs[18];
         fake_hex(h, sizeof h, n->ssid);
-        int open = !strcmp(n->pass, "-"), sae = !strcmp(n->pass, "*");
-        o += (size_t)snprintf(out + o, len - o, "bss 02:00:00:00:00:%02x %d %d %x 0 %x %d 0 %s\n", i + 1, n->channel, n->dbm, open ? 0 : 1,
-                              open ? 0 : sae ? 0x488 : 0x188, sae ? 0 : 1, h);
+        int open = n->mode == FAKE_OPEN, joinable = n->mode != FAKE_SAE || (f->caps & WCAP_SAE);
+        o += (size_t)snprintf(out + o, len - o, "bss %s %d %d %x 0 %x %d 0 %s\n", fake_bssid(n, bs), n->channel, n->dbm, open ? 0 : 1,
+                              fake_rsn(n), joinable, h);
         k++;
     }
     snprintf(out + o, len - o, "end %d\n", k);

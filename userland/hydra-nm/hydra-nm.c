@@ -29,10 +29,18 @@
  * (src/compat/linux/wifictl.rs). A passphrase goes to the driver once per connect (it keeps
  * only its PMK) and is wiped here after use; it is never logged.
  *
+ * Wave 24 (24-W, docs/wifi-plan.md 13.11): one AccessPoint object per BSSID while the
+ * network is heard (an AP goes after two completed scans without it; a list read during a
+ * scan only adds), AvailableConnections as NetworkManager's (a Wi-Fi connection only while
+ * its network is heard), the SSID of AddAndActivateConnection from its access point, and
+ * WPA3: the driver's caps= line decides whether SAE shows in the access points' RsnFlags
+ * and whether key-mgmt sae is taken; the method the driver used (akm=, pmf=) is logged.
+ *
  * Options: -v (log more), --fake-wifi FILE (a simulated Wi-Fi driver for tests, nmcore.h;
  * its wlan0 "gets" 10.0.9.2/24 once joined), --dir DIR (keyfiles somewhere else, tests),
  * --bus ADDRESS (a private bus, tests), --log FILE. With --fake-wifi, SIGUSR1 unplugs the
- * fake adapter or plugs it in. Built with -DHYDRA_NM_TEST (tests/hydra-nm only) it also takes
+ * fake adapter or plugs it in, SIGHUP reads FILE again. Built with -DHYDRA_NM_TEST
+ * (tests/hydra-nm only) it also takes
  * --no-polkit and --test-polkit (polkit's answers given by the test); the shipped
  * hydra-nm.elf has neither.
  *
@@ -105,6 +113,7 @@
 #define ERR_SETTINGS_FAILED NM_IFACE ".Settings.Failed"
 #define ERR_NO_SECRETS NM_IFACE ".AgentManager.NoSecrets"
 #define ERR_DEVICE_NOTSUP NM_IFACE ".Device.NotSoftware"
+#define ERR_DEV_INVALID_CONN NM_IFACE ".Device.InvalidConnection"
 
 #define MAX_DEV 8
 #define MAX_AP 64
@@ -233,7 +242,7 @@ static int wifi_req(char op, const uint8_t *ssid, int sl, const char *pass, char
                 return -ENODEV;
             if (fake.link)
                 return -EBUSY;
-            fake.scan_until = t + 400;
+            fake.scan_until = t + fake.scan_ms;
             return 0;
         case 'J':
             return fake_connect(&fake, ssid, sl, pass, t);
@@ -474,6 +483,8 @@ struct device {
     int ifindex;
     char hw[18];
     int carrier;
+    int ifup;     /* the interface is up (IFF_UP; Wi-Fi: the adapter is there) */
+    int lower_up; /* the link layer is up (IFF_LOWER_UP; Wi-Fi: authorized) */
     uint32_t addr;
     int prefix;
     uint32_t state, reason;
@@ -496,6 +507,10 @@ struct ap {
     uint32_t flags, wpa, rsn;
     int joinable;
     long long last_seen; /* boottime ms */
+    /* wave 24: one object (path) per BSSID while the network is heard; it goes only once it
+     * was missing from two completed scans in a row (the driver clears its table when a
+     * scan starts, so a list read during a scan is short) */
+    int seen_gen; /* scan_gen when it was last in the driver's list */
 };
 
 enum { CF_UNSAVED = 0x1, CF_GENERATED = 0x2, CF_EXTERNAL = 0x8 };
@@ -511,7 +526,8 @@ struct conn {
 
 struct active {
     int used, id;
-    int conn, dev, ap;
+    int conn, dev;
+    int ap_id;              /* the access point (SpecificObject) by id, 0: none */
     uint32_t state, reason;
     long long started;
     int sent;               /* the connect request went to the driver */
@@ -549,6 +565,10 @@ static long long last_info, last_links;
  * for a LastScan after its request) */
 static long long scan_stamp = -1;
 static int scan_requested;
+/* completed scans seen (each new scan_stamp), for the ageing of access points */
+static int scan_gen;
+/* the driver's caps last logged (-1: none yet) */
+static long long caps_logged = -1;
 
 static int dev_wifi(void) {
     for (int i = 0; i < MAX_DEV; i++)
@@ -1106,6 +1126,33 @@ static int conn_available_on(int c, int dv) {
     return 1;
 }
 
+/* the access point with id `id` (index), -1 */
+static int ap_index(int id) {
+    for (int i = 0; id > 0 && i < MAX_AP; i++)
+        if (aps[i].used && aps[i].id == id)
+            return i;
+    return -1;
+}
+
+/* Whether connection c is in device dv's AvailableConnections (wave 24, as NetworkManager):
+ * a Wi-Fi connection only while an access point with its SSID is heard, or when it is
+ * hidden, or active on dv; so the list changes (PropertiesChanged) when the network comes
+ * and goes, and plasma-nm ties the saved connection to the network's entry again then
+ * (networkmodel.cpp addAvailableConnection). Activating one that is not listed still works
+ * (a user's request, as NetworkManager's _IGNORE_AP: the driver scans for it first). */
+static int conn_listed_on(int c, int dv) {
+    if (!conn_available_on(c, dv))
+        return 0;
+    if (conns[c].c.type != NMC_WIFI || conns[c].c.hidden)
+        return 1;
+    if (devs[dv].ac >= 0 && acts[devs[dv].ac].used && acts[devs[dv].ac].conn == c)
+        return 1;
+    for (int a = 0; a < MAX_AP; a++)
+        if (aps[a].used && aps[a].dev == dv && ssid_eq(aps[a].ssid, aps[a].ssid_len, conns[c].c.ssid, conns[c].c.ssid_len))
+            return 1;
+    return 0;
+}
+
 static void props_device(It *d, int i) {
     struct device *v = &devs[i];
     char udi[64];
@@ -1147,7 +1194,7 @@ static void props_device(It *d, int i) {
     char av[MAX_CONN][80];
     int n = 0;
     for (int c = 0; c < MAX_CONN; c++)
-        if (conns[c].used && conn_available_on(c, i))
+        if (conns[c].used && conn_listed_on(c, i))
             conn_path(c, av[n++], 80);
     put_ao(d, "AvailableConnections", av, n);
     put_s(d, "PhysicalPortId", "");
@@ -1157,7 +1204,9 @@ static void props_device(It *d, int i) {
     put_b(d, "Real", 1);
     put_u(d, "Ip4Connectivity", v->addr ? (gw_ifindex == v->ifindex && v->ifindex ? NM_CONNECTIVITY_FULL : NM_CONNECTIVITY_LIMITED) : NM_CONNECTIVITY_NONE);
     put_u(d, "Ip6Connectivity", NM_CONNECTIVITY_NONE);
-    put_u(d, "InterfaceFlags", (v->state > NM_DEVICE_STATE_UNAVAILABLE ? 0x1u : 0) | (v->carrier ? 0x10000u : 0));
+    /* NM_DEVICE_INTERFACE_FLAG_UP 0x1, _LOWER_UP 0x2, _CARRIER 0x10000: from the link's
+     * flags (Wi-Fi: the adapter is there; lower up and carrier while authorized) */
+    put_u(d, "InterfaceFlags", (v->ifup ? 0x1u : 0) | (v->lower_up ? 0x2u : 0) | (v->carrier ? 0x10000u : 0));
     put_s(d, "HwAddress", v->hw);
     put_ao(d, "Ports", av, 0);
 }
@@ -1195,7 +1244,11 @@ static void props_wireless(It *d, int i) {
     if (aa >= 0 && strcmp(wi.link, "idle") != 0)
         ap_path(aa, ao, sizeof ao);
     put_o(d, "ActiveAccessPoint", ao);
-    put_u(d, "WirelessCapabilities", 0x4 | 0x8 | 0x10 | 0x20 | 0x100 | 0x200 | 0x400);
+    /* NM_WIFI_DEVICE_CAP_*: CIPHER_TKIP 0x4 (the chip takes TKIP group keys; networkmanager-
+     * qt wants it for TKIP-group networks), CIPHER_CCMP 0x8, RSN 0x20, FREQ_VALID 0x100,
+     * FREQ_2GHZ 0x200, FREQ_5GHZ 0x400. Not WPA 0x10: the driver does no WPA1. (SAE is not a
+     * device capability in NetworkManager's API: it shows in the access points' RsnFlags.) */
+    put_u(d, "WirelessCapabilities", 0x4 | 0x8 | 0x20 | 0x100 | 0x200 | 0x400);
     put_x(d, "LastScan", scan_stamp);
 }
 
@@ -1203,7 +1256,8 @@ static void props_ap(It *d, int a) {
     struct ap *p = &aps[a];
     put_u(d, "Flags", p->flags);
     put_u(d, "WpaFlags", p->wpa);
-    put_u(d, "RsnFlags", p->rsn);
+    /* (SAE only when the driver can do it: nmcore.h nm_rsn_shown) */
+    put_u(d, "RsnFlags", nm_rsn_shown(p->rsn, wi.caps));
     put_ay(d, "Ssid", p->ssid, p->ssid_len);
     put_u(d, "Frequency", nm_freq(p->channel));
     put_s(d, "HwAddress", p->bssid);
@@ -1218,8 +1272,9 @@ static void props_active(It *d, int a) {
     struct active *x = &acts[a];
     char cp[80], so[80] = "/", dp[1][80], ip[80] = "/";
     conn_path(x->conn, cp, sizeof cp);
-    if (x->ap >= 0 && aps[x->ap].used)
-        ap_path(x->ap, so, sizeof so);
+    int xa = ap_index(x->ap_id);
+    if (xa >= 0)
+        ap_path(xa, so, sizeof so);
     dev_path(x->dev, dp[0], 80);
     if (devs[x->dev].addr && x->state == NM_AC_STATE_ACTIVATED)
         ip4_path(x->dev, ip, sizeof ip);
@@ -2138,9 +2193,16 @@ static int apply_settings(struct nmconn *c, const struct sin *s, int apx, int cr
         return -1;
     }
     if (s->has_ssid) {
+        /* (as NetworkManager's complete_connection: the access point named must be this
+         * network) */
+        if (creating && apx >= 0 && !ssid_eq(s->ssid, s->ssid_len, aps[apx].ssid, aps[apx].ssid_len)) {
+            snprintf(err, errlen, "802-11-wireless.ssid is not the SSID of the access point given (specific_object)");
+            return -1;
+        }
         memcpy(c->ssid, s->ssid, (size_t)s->ssid_len);
         c->ssid_len = s->ssid_len;
     } else if (creating && apx >= 0 && aps[apx].ssid_len > 0) {
+        /* (AddAndActivateConnection with an access point and no SSID: the AP's, as NM) */
         memcpy(c->ssid, aps[apx].ssid, (size_t)aps[apx].ssid_len);
         c->ssid_len = aps[apx].ssid_len;
     }
@@ -2177,18 +2239,16 @@ static int apply_settings(struct nmconn *c, const struct sin *s, int apx, int cr
         snprintf(c->perm_user, sizeof c->perm_user, "%s", s->perm_user);
     if (c->type == NMC_WIFI) {
         if (s->has_key_mgmt) {
-            if (strcmp(s->key_mgmt, "wpa-psk") != 0 && strcmp(s->key_mgmt, "none") != 0) {
-                snprintf(err, errlen, "key-mgmt '%s' is not supported on Hydra yet (only WPA2-Personal, wpa-psk)", s->key_mgmt);
-                return -1;
-            }
-            if (!strcmp(s->key_mgmt, "none")) {
-                snprintf(err, errlen, "WEP networks are not supported");
+            /* wpa-psk, and sae once the driver's caps have it (wave 24) */
+            const char *why = s->key_mgmt[0] ? nm_key_mgmt_check(s->key_mgmt, wi.caps) : "802-11-wireless-security.key-mgmt is empty";
+            if (why) {
+                snprintf(err, errlen, "key-mgmt '%s': %s", s->key_mgmt, why);
                 return -1;
             }
             snprintf(c->key_mgmt, sizeof c->key_mgmt, "%s", s->key_mgmt);
         } else if (creating && apx >= 0) {
             const char *why;
-            const char *km = nm_key_mgmt_for(aps[apx].flags, aps[apx].wpa, aps[apx].rsn, &why);
+            const char *km = nm_key_mgmt_for(aps[apx].flags, aps[apx].wpa, aps[apx].rsn, wi.caps, &why);
             if (!km) {
                 snprintf(err, errlen, "%s", why);
                 return -1;
@@ -2428,7 +2488,7 @@ static int act_new(int ci, int dv, int apx) {
             acts[a].id = next_act_id++;
             acts[a].conn = ci;
             acts[a].dev = dv;
-            acts[a].ap = apx;
+            acts[a].ap_id = apx >= 0 && aps[apx].used ? aps[apx].id : 0;
             acts[a].state = NM_AC_STATE_ACTIVATING;
             acts[a].started = now_ms();
             return a;
@@ -2486,7 +2546,9 @@ static void start_connect(int a) {
         activation_failed(a, r == -ENODEV ? NM_REASON_REMOVED : NM_REASON_SUPPLICANT_FAILED, NM_AC_REASON_DEVICE_DISCONNECTED, why);
         return;
     }
-    logmsg("joining %s (%s)", name, pass ? "WPA2-PSK" : "open");
+    /* (the driver chooses the method itself from the network: SAE first on a transition
+     * network when it can, PSK otherwise; "connected" logs what it used, akm=) */
+    logmsg("joining %s (key-mgmt %s%s)", name, c->c.key_mgmt[0] ? c->c.key_mgmt : "none: open", pass ? ", with a password" : "");
     acts[a].sent = 1;
     acts[a].started = now_ms();
     devs[acts[a].dev].state = NM_DEVICE_STATE_PREPARE;
@@ -2510,6 +2572,20 @@ static int activate(int ci, int dv, int apx, const char *psk, const uid_t *req, 
         snprintf(err, errlen, "Wi-Fi is switched off");
         return -1;
     }
+    const char *why = nm_key_mgmt_check(c->c.key_mgmt, wi.caps);
+    if (why) {
+        snprintf(err, errlen, "%s: %s", c->c.id, why);
+        return -1;
+    }
+    /* the access point (SpecificObject): the one asked for if it is this network, else the
+     * strongest heard with the connection's SSID */
+    if (apx >= 0 && (!aps[apx].used || aps[apx].dev != dv || !ssid_eq(aps[apx].ssid, aps[apx].ssid_len, c->c.ssid, c->c.ssid_len)))
+        apx = -1;
+    if (apx < 0)
+        for (int k = 0; k < MAX_AP; k++)
+            if (aps[k].used && aps[k].dev == dv && ssid_eq(aps[k].ssid, aps[k].ssid_len, c->c.ssid, c->c.ssid_len) &&
+                (apx < 0 || aps[k].signal > aps[apx].signal))
+                apx = k;
     if (devs[dv].ac >= 0) {
         int old = devs[dv].ac;
         if (acts[old].conn == ci && acts[old].state == NM_AC_STATE_ACTIVATED && !psk)
@@ -2626,6 +2702,8 @@ static void refresh_wired(void) {
         v->ifindex = l->ifindex;
         snprintf(v->hw, sizeof v->hw, "%s", l->mac);
         v->carrier = (l->flags & IFF_RUNNING) != 0 || (l->flags & 0x10000 /* IFF_LOWER_UP */) != 0;
+        v->ifup = (l->flags & IFF_UP) != 0;
+        v->lower_up = (l->flags & 0x10000) != 0 || v->carrier;
         v->addr = l->addr;
         v->prefix = l->prefix;
         wired_conn(i);
@@ -2658,9 +2736,7 @@ static void refresh_aps(int dv) {
     if (n < 0)
         return;
     long long seen = scan_stamp >= 0 ? scan_stamp : boottime_ms();
-    for (int a = 0; a < MAX_AP; a++)
-        if (aps[a].used && aps[a].dev == dv)
-            aps[a].used = 2; /* (not yet seen in this list) */
+    int added = 0, removed = 0;
     for (int k = 0; k < n; k++) {
         if (b[k].hidden)
             continue;
@@ -2677,12 +2753,14 @@ static void refresh_aps(int dv) {
                     memset(&aps[a], 0, sizeof aps[a]);
                     aps[a].id = next_ap_id++;
                     aps[a].dev = dv;
+                    added++;
                     break;
                 }
             if (a < 0)
                 continue;
         }
         aps[a].used = 1;
+        aps[a].seen_gen = scan_gen;
         snprintf(aps[a].bssid, sizeof aps[a].bssid, "%s", b[k].bssid);
         for (char *p = aps[a].bssid; *p; p++)
             *p = (char)toupper((unsigned char)*p);
@@ -2696,14 +2774,30 @@ static void refresh_aps(int dv) {
         aps[a].joinable = b[k].joinable;
         aps[a].last_seen = seen;
     }
-    /* the joined network stays listed (the table is the last scan's; scans wait while joined) */
-    for (int j = 0; j < MAX_AP; j++)
-        if (aps[j].used == 2) {
-            if (wi.bssid[0] && !strcasecmp(aps[j].bssid, wi.bssid) && strcmp(wi.link, "idle") != 0)
-                aps[j].used = 1;
-            else
-                aps[j].used = 0;
+    /* Ageing (wave 24): the driver clears its table when a scan starts, so while it scans
+     * the list only grows; an access point goes once it was missing from two completed scans
+     * in a row; the joined network stays (the table is the last scan's; scans wait while
+     * joined). */
+    for (int j = 0; j < MAX_AP; j++) {
+        if (!aps[j].used || aps[j].dev != dv || aps[j].seen_gen == scan_gen)
+            continue;
+        if (wi.bssid[0] && !strcasecmp(aps[j].bssid, wi.bssid) && strcmp(wi.link, "idle") != 0) {
+            aps[j].seen_gen = scan_gen;
+            continue;
         }
+        if (!wi.scanning && scan_gen - aps[j].seen_gen >= 2) {
+            vlog("access point %d (%s) gone: not heard in two scans", aps[j].id, aps[j].bssid);
+            aps[j].used = 0;
+            removed++;
+        }
+    }
+    if (added || removed) {
+        int total = 0;
+        for (int j = 0; j < MAX_AP; j++)
+            total += aps[j].used && aps[j].dev == dv;
+        vlog("access points: %d new, %d gone, %d listed (driver list %d%s, scan %d)", added, removed, total, n, wi.scanning ? ", scanning" : "",
+             scan_gen);
+    }
     int aa = active_ap();
     if (aa >= 0 && wi.has_signal)
         aps[aa].signal = wi.signal;
@@ -2728,7 +2822,10 @@ static void external_link(int dv) {
         c->ssid_len = wi.ssid_len;
         nm_ssid_name(c->ssid, c->ssid_len, c->id, sizeof c->id);
         new_uuid(c->uuid);
-        if (wi.rsn & NM_SEC_KEY_MGMT_PSK)
+        /* (the method the driver used, else what the network asks for) */
+        if (!strcmp(wi.akm, "sae") || (!wi.akm[0] && (wi.rsn & NM_SEC_KEY_MGMT_SAE) && !(wi.rsn & NM_SEC_KEY_MGMT_PSK)))
+            snprintf(c->key_mgmt, sizeof c->key_mgmt, "sae");
+        else if (!strcmp(wi.akm, "psk") || (wi.rsn & NM_SEC_KEY_MGMT_PSK))
             snprintf(c->key_mgmt, sizeof c->key_mgmt, "wpa-psk");
         c->psk_flags = NM_SECRET_NOT_SAVED;
         c->autoconnect = 0;
@@ -2768,6 +2865,7 @@ static void refresh_wifi(void) {
         return;
     }
     int list_due = w.last_scan != wi.last_scan || !wi.valid || (wi.scanning && !w.scanning);
+    long long old_stamp = scan_stamp;
     if (w.last_scan >= 0) {
         long long t = boottime_ms(), cand = t - w.last_scan * 1000;
         if (scan_stamp < 0)
@@ -2776,6 +2874,18 @@ static void refresh_wifi(void) {
             scan_stamp = t;
     } else
         scan_stamp = -1;
+    if (scan_stamp >= 0 && scan_stamp != old_stamp)
+        scan_gen++; /* a completed scan (the access points' ageing) */
+    if ((long long)w.caps != caps_logged) {
+        logmsg("Wi-Fi driver caps:%s%s%s%s", w.caps & WCAP_SAE ? " sae" : "", w.caps & WCAP_PMF ? " pmf" : "", w.caps & WCAP_H2E ? " h2e" : "",
+               w.caps ? "" : " none (WPA2-PSK only; WPA3 transition networks are shown and joined as WPA2)");
+        caps_logged = w.caps;
+    }
+    if (strcmp(w.akm, wi.akm) != 0 || w.pmf != wi.pmf || w.sae_fallback != wi.sae_fallback) {
+        if (w.akm[0])
+            logmsg("Wi-Fi link: method %s, management frame protection %s%s", !strcmp(w.akm, "sae") ? "SAE (WPA3)" : !strcmp(w.akm, "psk") ? "PSK (WPA2)" : "open",
+                   w.pmf == 1 ? "on" : w.pmf == 0 ? "off" : "not told", w.sae_fallback ? "; SAE failed on this transition network, PSK used" : "");
+    }
     wi = w;
     if (dv < 0) {
         dv = dev_add("wlan0", NM_DEVICE_TYPE_WIFI);
@@ -2790,6 +2900,8 @@ static void refresh_wifi(void) {
     for (char *p = v->hw; *p; p++)
         *p = (char)toupper((unsigned char)*p);
     v->carrier = !strcmp(w.link, "authorized");
+    v->lower_up = v->carrier;
+    v->ifup = !l || (l->flags & IFF_UP) || v->carrier; /* (the adapter is there) */
     if (fake_mode) {
         inet_pton(AF_INET, "10.0.9.2", &v->addr);
         v->prefix = 24;
@@ -2849,7 +2961,8 @@ static void refresh_wifi(void) {
             c->c.timestamp = (unsigned long long)time(NULL);
             if (!(c->flags & (CF_UNSAVED | CF_EXTERNAL | CF_GENERATED)))
                 conn_save(x->conn);
-            logmsg("%s: connected", c->c.id);
+            logmsg("%s: connected (key-mgmt %s; the driver used %s, pmf %s%s)", c->c.id, c->c.key_mgmt[0] ? c->c.key_mgmt : "none",
+                   w.akm[0] ? w.akm : "a method it did not tell", w.pmf == 1 ? "on" : w.pmf == 0 ? "off" : "?", w.sae_fallback ? ", SAE fell back to PSK" : "");
             if (x->save_to_agent)
                 save_to_agent(a);
             nm_wipe(x->psk, sizeof x->psk);
@@ -2899,6 +3012,9 @@ static void autoconnect(int dv) {
             continue;
         /* a passphrase: the system's, or an agent to ask (the user's session) */
         if (c->c.key_mgmt[0] && !c->c.psk[0] && !conn_has_agent(i))
+            continue;
+        /* (a key-mgmt the driver cannot do, sae without SAE: not tried, activate says why) */
+        if (nm_key_mgmt_check(c->c.key_mgmt, wi.caps))
             continue;
         int ap = -1;
         for (int a = 0; a < MAX_AP; a++)
@@ -3158,6 +3274,11 @@ static void op_decided(DBusMessage *m, int ok, void *data) {
     case P_ADD_ACTIVATE: {
         if (odv < 0) {
             reply_error(m, ERR_UNKNOWN_DEV, "the device went away");
+            break;
+        }
+        if (o->ap_id && oapx < 0) {
+            /* (the access point left the scan list while polkit was asked) */
+            reply_error(m, ERR_DEV_INVALID_CONN, "The access point given (specific_object) is no longer in the scan list; scan again and choose the network once more.");
             break;
         }
         if (o->s.perm_user[0] && (user_conn_count(o->s.perm_user) >= MAX_USER_CONN || user_conn_count(NULL) >= MAX_USERS_CONN)) {
@@ -3601,6 +3722,14 @@ static DBusMessage *handle_manager(DBusMessage *m, const char *member) {
         if (dv < 0) {
             op_free(o);
             return dbus_message_new_error(m, ERR_UNKNOWN_DEV, "No suitable device found");
+        }
+        /* (an access point that is not, or no longer, in the scan list: said so, rather than
+         * a connection without its SSID; NetworkManager: "not in the scan list") */
+        if (strcmp(sp, "/") != 0 && (apx < 0 || aps[apx].dev != dv)) {
+            op_free(o);
+            vlog("AddAndActivateConnection: unknown access point %s", sp);
+            return dbus_message_new_error(m, ERR_DEV_INVALID_CONN,
+                                          "The access point given (specific_object) is not in the scan list; scan again and choose the network once more.");
         }
         o->dev_id = devs[dv].id;
         o->ap_id = apx >= 0 ? aps[apx].id : 0;
@@ -4279,7 +4408,7 @@ static void run_timeouts(void) {
     }
 }
 
-static volatile sig_atomic_t stop, fake_toggle;
+static volatile sig_atomic_t stop, fake_toggle, fake_reread;
 static void on_signal(int s) {
     (void)s;
     stop = 1;
@@ -4288,6 +4417,22 @@ static void on_signal(int s) {
 static void on_usr1(int s) {
     (void)s;
     fake_toggle = 1;
+}
+/* --fake-wifi only: SIGHUP reads the fake's file again (networks, caps; tests) */
+static void on_hup(int s) {
+    (void)s;
+    fake_reread = 1;
+}
+
+/* the fake's file (4 KiB at most); 0, or -1 */
+static int fake_read(const char *path, char *text, size_t cap) {
+    FILE *f = fopen(path, "re");
+    if (!f)
+        return -1;
+    size_t n = fread(text, 1, cap - 1, f);
+    text[n] = 0;
+    fclose(f);
+    return 0;
 }
 
 static void read_version(void) {
@@ -4351,15 +4496,12 @@ int main(int argc, char **argv) {
     read_version();
     if (fake_file) {
         signal(SIGUSR1, on_usr1);
-        FILE *f = fopen(fake_file, "re");
+        signal(SIGHUP, on_hup);
         char text[4096] = "";
-        if (!f) {
+        if (fake_read(fake_file, text, sizeof text) != 0) {
             fprintf(stderr, "hydra-nm: %s: %s\n", fake_file, strerror(errno));
             return 1;
         }
-        size_t n = fread(text, 1, sizeof text - 1, f);
-        text[n] = 0;
-        fclose(f);
         fake_load(&fake, text);
         fake_mode = 1;
     }
@@ -4433,6 +4575,15 @@ int main(int argc, char **argv) {
         }
         run_timeouts();
         run_deferred();
+        if (fake_reread) {
+            fake_reread = 0;
+            char text[4096];
+            if (fake_read(fake_file, text, sizeof text) == 0) {
+                fake_reload(&fake, text);
+                logmsg("fake Wi-Fi driver: %s read again (%d networks)", fake_file, fake.n);
+            }
+            last_info = 0;
+        }
         if (fake_toggle) {
             fake_toggle = 0;
             if (fake.adapter) {
