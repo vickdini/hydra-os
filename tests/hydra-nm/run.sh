@@ -4,7 +4,8 @@
 #                machine on the fake driver: scan, connect, wrong password, unplug)
 #   integration: tests/hydra-nm/integration.sh, only when the Ubuntu 26.04 chroot /opt/u2604
 #                is there (Ubuntu's real nmcli 1.54 and busctl against the stand-in): inner.sh,
-#                security.sh, wpa3.sh (wave 24: AP paths, WPA2/WPA3, saved connections), wired
+#                security.sh, wpa3.sh (wave 24: AP paths, WPA2/WPA3, saved connections), restart.sh
+#                (wave 25: driver restart, the Wi-Fi country), wired
 # Run from WSL as root:  bash tests/hydra-nm/run.sh
 set -e
 cd "$(dirname "$0")/../.."

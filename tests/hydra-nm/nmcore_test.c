@@ -540,7 +540,73 @@ static void t_review2_td_doubt(void) {
     CHECK(f.n == 1 && f.net[0].td == 1 && f.net[0].mode == FAKE_TRANS);
 }
 
+/* wave 25 (25-W): the driver's new words, the system's country and a driver restart */
+static void t_w25(void) {
+    struct winfo w;
+    CHECK(winfo_parse("v=1\nstate=4\nadapter=1\ninstance=00ab12cd34ef5678\ncountry=DE\ncountry_from=nm\n"
+                      "link=joined\nbss=1\npmksa=1\nlps=0\nroams=3\ncoex=shared\ngen=1\n",
+                      &w) == 0);
+    CHECK(!strcmp(w.instance, "00ab12cd34ef5678") && !strcmp(w.country, "DE") && !strcmp(w.country_from, "nm"));
+    CHECK(w.pmksa == 1 && w.lps == 0 && w.roams == 3 && w.coex_shared == 1);
+    /* bad values are dropped */
+    CHECK(winfo_parse("v=1\nadapter=1\ninstance=XYZ\ncountry=D\ncountry_from=evil\ncoex=wifi-only\n", &w) == 0);
+    CHECK(!w.instance[0] && !w.country[0] && !w.country_from[0] && !w.coex_shared);
+
+    char cc[3];
+    CHECK(nm_crda_parse("# comment\nREGDOMAIN=de\n", cc) == 1 && !strcmp(cc, "DE"));
+    CHECK(nm_crda_parse("  REGDOMAIN=\"US\"\n", cc) == 1 && !strcmp(cc, "US"));
+    CHECK(nm_crda_parse("REGDOMAIN=\n", cc) == 0 && !cc[0]);
+    CHECK(nm_crda_parse("REGDOMAIN=DEU\n", cc) == 0);
+    CHECK(nm_crda_parse("XREGDOMAIN=DE\n", cc) == 0);
+    CHECK(nm_crda_parse("", cc) == 0);
+
+    /* which country to tell */
+    CHECK(winfo_parse("v=1\nadapter=1\ncountry=00\n", &w) == 0);
+    w.country[0] = 0;
+    CHECK(nm_country_wanted(&w, "DE", cc) == 1 && !strcmp(cc, "DE"));
+    CHECK(nm_country_wanted(&w, "", cc) == 0);
+    CHECK(winfo_parse("v=1\nadapter=1\ncountry=DE\ncountry_from=nm\n", &w) == 0);
+    CHECK(nm_country_wanted(&w, "DE", cc) == 0);
+    CHECK(nm_country_wanted(&w, "FR", cc) == 1 && !strcmp(cc, "FR"));
+    CHECK(nm_country_wanted(&w, "", cc) == 1 && !strcmp(cc, "00"));
+    CHECK(winfo_parse("v=1\nadapter=1\ncountry=JP\ncountry_from=conf\n", &w) == 0);
+    CHECK(nm_country_wanted(&w, "DE", cc) == 0 && nm_country_wanted(&w, "", cc) == 0);
+    CHECK(winfo_parse("v=1\nadapter=0\n", &w) == 0);
+    CHECK(nm_country_wanted(&w, "DE", cc) == 0);
+
+    /* the fake: country and restart */
+    struct fake_wifi f;
+    struct winfo a, b;
+    fake_load(&f, NETS);
+    step(&f, &a, 100);
+    CHECK(a.instance[0]);
+    CHECK(fake_country(&f, (const uint8_t *)"de") == 0);
+    step(&f, &a, 200);
+    CHECK(!strcmp(a.country, "DE") && !strcmp(a.country_from, "nm"));
+    CHECK(fake_country(&f, (const uint8_t *)"0") == -22);
+    CHECK(fake_country(&f, (const uint8_t *)"00") == 0);
+    step(&f, &a, 250);
+    CHECK(!strcmp(a.country, "00") && !a.country_from[0]);
+    snprintf(f.country_from, sizeof f.country_from, "conf");
+    CHECK(fake_country(&f, (const uint8_t *)"FR") == -16);
+    f.country_from[0] = 0;
+    const uint8_t *s = (const uint8_t *)"Open";
+    CHECK(fake_connect(&f, s, 4, NULL, 300) == 0);
+    step(&f, &a, 600);
+    CHECK(!nm_instance_changed(&a, &a));
+    fake_restart(&f);
+    step(&f, &b, 700);
+    CHECK(nm_instance_changed(&a, &b));
+    CHECK(b.adapter && strcmp(b.link, "authorized") != 0);
+    CHECK(fake_connect(&f, s, 4, NULL, 800) == 0);
+    /* a driver without instance words never counts as restarted */
+    struct winfo o;
+    CHECK(winfo_parse("v=1\nadapter=1\n", &o) == 0);
+    CHECK(!nm_instance_changed(&o, &b) && !nm_instance_changed(&b, &o));
+}
+
 int main(void) {
+    t_w25();
     t_review2_td_doubt();
     t_basics();
     t_driver_text();
