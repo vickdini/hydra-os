@@ -79,14 +79,27 @@ start_bluetoothd() {
         lock=/run/bluetooth/hydra-supervisor
         me=$(sh -c 'echo $PPID')
         if ! mkdir "$lock" 2>/dev/null; then
+            ino=$(stat -c %i "$lock" 2>/dev/null)
             p=$(cat "$lock/pid" 2>/dev/null)
             if [ -n "$p" ]; then
-                kill -0 "$p" 2>/dev/null && exit 0
+                # (24-T review 2: a live pid that is still a hydra-session supervisor, not a
+                # reused pid; no /proc to tell: taken as live)
+                if kill -0 "$p" 2>/dev/null; then
+                    c=$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null) || exit 0
+                    case "$c" in *hydra-session*) exit 0 ;; esac
+                fi
             else
                 age=$(( $(date +%s) - $(stat -c %Y "$lock" 2>/dev/null || echo 0) ))
                 [ "$age" -lt 10 ] && exit 0
             fi
-            rm -rf "$lock"
+            # stale: taken over atomically. One rename wins; a starter that moved a lock
+            # other than the stale one it judged (the winner's new one) puts it back and goes.
+            mv -T "$lock" "$lock.dead.$$" 2>/dev/null || exit 0
+            if [ "$(stat -c %i "$lock.dead.$$" 2>/dev/null)" != "$ino" ]; then
+                mv -T "$lock.dead.$$" "$lock" 2>/dev/null
+                exit 0
+            fi
+            rm -rf "$lock.dead.$$"
             mkdir "$lock" 2>/dev/null || exit 0
         fi
         echo "$me" >"$lock/pid"
@@ -104,7 +117,7 @@ start_bluetoothd() {
             wait_s=$((wait_s * 2))
             [ "$wait_s" -gt 60 ] && wait_s=60
         done
-        rm -rf "$lock"
+        [ "$(cat "$lock/pid" 2>/dev/null)" = "$me" ] && rm -rf "$lock"
     ) </dev/null >/dev/null 2>&1 &
 }
 if [ "$1" = "--start-bluetoothd" ]; then

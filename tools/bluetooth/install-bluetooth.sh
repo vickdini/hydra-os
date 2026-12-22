@@ -55,17 +55,23 @@ CONF=/etc/bluetooth/main.conf
 NAME_MARK="# hydra-bluetooth: name"
 set_name() {
     [ -f $CONF ] || return 0
-    grep -q "^Name *=" $CONF && ! grep -qF "$NAME_MARK" $CONF && { say "$CONF names the adapter already: kept"; return 0; }
     n=$(cat /etc/hostname 2>/dev/null | head -1 | tr -cd 'A-Za-z0-9._ -' | cut -c1-48)
     [ -n "$n" ] || n=$(hostname 2>/dev/null | tr -cd 'A-Za-z0-9._ -' | cut -c1-48)
     [ -n "$n" ] || return 0
     grep -q '^\[General\]' $CONF || return 0
-    sed -i "/$NAME_MARK\$/{N;d}" $CONF
+    # (our earlier line first: what stays then is the admin's)
+    grep -qF "$NAME_MARK" $CONF && drop_name
+    grep -q "^Name *=" $CONF && { say "$CONF names the adapter already: kept"; return 0; }
     sed -i "/^\[General\]/a $NAME_MARK\nName = $n" $CONF || fail "cannot write $CONF"
     say "adapter name: $n ($CONF)"
 }
+# Our marker line, and the line after it only while it is still a "Name = " line (24-T
+# review 2: anything else there is the admin's and stays).
+drop_name() {
+    sed -i "/$NAME_MARK\$/{\$d;N;/\nName = /d;s/^[^\n]*\n//}" $CONF
+}
 unset_name() {
-    [ -f $CONF ] && grep -qF "$NAME_MARK" $CONF && sed -i "/$NAME_MARK\$/{N;d}" $CONF
+    [ -f $CONF ] && grep -qF "$NAME_MARK" $CONF && drop_name
     true
 }
 bluez_up() { dbus-send --system --print-reply --dest=org.bluez / org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; }
