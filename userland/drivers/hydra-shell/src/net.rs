@@ -176,6 +176,12 @@ fn wifi_connect(sh: &mut Shell, words: &[&str]) {
                 if let Some(l) = line_starting(text, "security:") {
                     hydra_rt::println!("{}", l);
                 }
+                // w24-w: WPA3 / PMF (management frame protection)
+                for k in ["pmf:", "sae:"] {
+                    if let Some(l) = line_starting(text, k) {
+                        hydra_rt::println!("{}", l);
+                    }
+                }
                 return;
             }
             // w22-f: a WPA2 network without (or with a refused) passphrase

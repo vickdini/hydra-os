@@ -130,7 +130,7 @@ impl core::ops::Drop for Keys {
 }
 
 /// The message `wifi status` gives when a secured network needs a passphrase.
-pub const NEED_KEY: &str = "the network is secured (WPA2-PSK): a passphrase is needed (wifi connect asks for it)";
+pub const NEED_KEY: &str = "the network is secured (WPA2-PSK or WPA3-SAE): a passphrase is needed (wifi connect asks for it)";
 
 /// The replay counters: 9 pairwise (TIDs 0..=7 and non-QoS), 9 for each group key ID.
 pub const RX_PN_SLOTS: usize = 9 + 4 * 9;
@@ -239,6 +239,9 @@ pub struct Link {
     pub sae_failed: Option<[u8; 6]>,
     /// The current link fell back from SAE to PSK.
     pub sae_fallback: bool,
+    /// The SAE join under way: the access point and whether its network is WPA2/WPA3
+    /// transition (kept here: the station forgets its BSS before a failure reaches us).
+    sae_join: Option<([u8; 6], bool)>,
     /// The highest packet number of protected unicast management frames (PMF).
     mgmt_rx_pn: Option<u64>,
     /// An SA Query we started (an unprotected deauthentication or disassociation came while
@@ -431,6 +434,7 @@ impl Link {
             sae_pmk: None,
             sae_failed: None,
             sae_fallback: false,
+            sae_join: None,
             mgmt_rx_pn: None,
             sa_query: None,
             pmf_n: PmfCounters::default(),
@@ -641,8 +645,10 @@ impl Link {
                 let _ = chip.left();
                 return Err(self.fail("SAE: no password element (cannot happen with a valid password)"));
             };
+            self.sae_join = Some((e.bss.bssid, transition));
             self.sta.join_sae(e.bss.clone(), alloc::boxed::Box::new(x), now)
         } else {
+            self.sae_join = None;
             self.sta.join(e.bss.clone(), now)
         };
         self.handle(chip, ev, now);
@@ -741,8 +747,10 @@ impl Link {
                     self.log.push(format!("SAE authentication done ({}, group 19); associating", if h2e { "hash-to-element" } else { "hunting and pecking" }));
                 }
                 Event::SaeFailed(why, code) => {
-                    let bssid = self.sta.bssid();
-                    let transition = self.sta.bss.as_ref().and_then(|b| b.rsn).is_some_and(|r| r.akm & (1 << ieee80211::AKM_PSK) != 0);
+                    let (bssid, transition) = match self.sae_join.take() {
+                        Some((b, t)) => (Some(b), t),
+                        None => (None, false),
+                    };
                     let no_confirm = why.starts_with("no SAE confirm");
                     if transition {
                         self.sae_failed = bssid;
