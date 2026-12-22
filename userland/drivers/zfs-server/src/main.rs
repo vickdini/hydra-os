@@ -405,8 +405,10 @@ fn main(args: &[&str]) {
                 last_step = clock_ms();
             }
             let idle = now.wrapping_sub(last_req) >= IDLE_MS;
-            // (ticks of 10 ms: wait up to IDLE_MS for a request, unless idle already)
-            sys::svc_recv_notify(ENDPOINT_ZFS_SERVER, if idle { hydra_rt::protocol::RECV_POLL } else { IDLE_MS / 10 })
+            // (ticks of 10 ms: wait up to IDLE_MS for a request, unless idle already and the
+            // copy has work now: a copy waiting for the stick does not make this loop spin)
+            let poll = idle && !ramdisk::waiting();
+            sys::svc_recv_notify(ENDPOINT_ZFS_SERVER, if poll { hydra_rt::protocol::RECV_POLL } else { IDLE_MS / 10 })
         } else {
             match answer.take() {
                 Some((id, r)) => hydra_rt::svccall::reply_recv(ENDPOINT_ZFS_SERVER, id, &r, 0),
@@ -416,6 +418,10 @@ fn main(args: &[&str]) {
         if bg {
             match &got {
                 Ok((0, _)) | Err(_) => {
+                    if got.is_err() {
+                        // (never spin on a failing receive)
+                        sys::sleep_ms(1);
+                    }
                     if clock_ms().wrapping_sub(last_req) >= IDLE_MS {
                         ramdisk::step(false);
                         last_step = clock_ms();

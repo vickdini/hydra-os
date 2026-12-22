@@ -156,11 +156,14 @@ fn background_copy_finds_a_damaged_block_and_goes_on_over_the_stick() {
     s.sync().unwrap();
     let mut between = |_: &mut ZfsServer, _: u32, _: BgPhase| {};
     match drive(&mut s, &mut bg, 4, &mut log, &mut between) {
-        Step::Failed(e) => assert!(e.contains("checksum") || e.contains("differs"), "{}", e),
+        Step::Failed(e) => {
+            assert!(matches!(e, BgError::Bad(_)), "{:?}", e);
+            assert!(e.text().contains("checksum") || e.text().contains("differs"), "{:?}", e)
+        }
         other => panic!("the damaged block was not found: {:?}", other),
     }
     let held = s.dmu.spa.vdev.mem_disk().unwrap().held();
-    let forgot = give_up_background(&mut s);
+    let forgot = give_up_background(&mut s, true);
     let d = s.dmu.spa.vdev.mem_disk().unwrap();
     assert!(forgot > 0 && d.held() == held - forgot, "the copied blocks are forgotten");
     assert!(!d.is_full() && d.lower().is_some(), "the stick stays below");
@@ -283,4 +286,253 @@ fn kernel_word_for_a_copy_before_the_desktop() {
     let w = crate::fs::toram::zfs_words(true, b"toram=full toram_wait", 16000);
     assert_eq!(w, vec!["toram=full", "ram_mib=16000", "toram_wait=1"]);
     assert_eq!(crate::fs::toram::zfs_words(true, b"", 16000).len(), 2, "background by default");
+}
+
+// ---- wave25 GL review 1 ----
+
+/// The blocks in use held in RAM, of those in use.
+fn copied_share(s: &ZfsServer) -> (u64, u64) {
+    let d = s.dmu.spa.vdev.mem_disk().unwrap();
+    let used = s.dmu.spa.allocated_blocks;
+    ((0..BLOCKS).filter(|&b| s.dmu.spa.block_used(b) && d.holds(b)).count() as u64, used)
+}
+
+fn put_stick(s: &mut ZfsServer, v: Vdev) {
+    s.dmu.spa.vdev.mem_disk_mut().unwrap().set_lower(Some(Box::new(v)));
+}
+
+#[test]
+fn stick_pulled_at_ninety_percent_keeps_ram_and_the_copy_goes_on_when_it_is_back() {
+    let _g = lock();
+    let (stick, mut s) = bigger_stick();
+    let ram = Ram::new();
+    let mut log = Log::default();
+    let mut bg = Background::start(&mut s, ram.disk(false), &mut log).unwrap();
+    // To about 90 % of the copy
+    loop {
+        assert!(matches!(bg.step(&mut s, 1, &mut log), Step::More));
+        let (held, used) = copied_share(&s);
+        if held * 10 >= used * 9 {
+            break;
+        }
+    }
+    assert_eq!(bg.phase, BgPhase::Copy);
+    let held = s.dmu.spa.vdev.mem_disk().unwrap().held();
+    // Pulled: the stick answers nothing
+    put_stick(&mut s, unsafe { Vdev::ram_at(stick.0, 0) });
+    for _ in 0..3 {
+        match bg.step(&mut s, 8, &mut log) {
+            Step::Stalled(BgError::Gone(_)) => {}
+            other => panic!("a pulled stick stalls the copy: {:?}", other),
+        }
+    }
+    let d = s.dmu.spa.vdev.mem_disk().unwrap();
+    assert_eq!(d.held(), held, "nothing in RAM is forgotten");
+    assert!(d.lower_failed() && !d.is_full());
+    assert_eq!(log.states, vec![TORAM_ST_COPYING], "still copying");
+    // What is in RAM still reads (the installer's image was copied first: low blocks)
+    assert_eq!(read_all(&mut s, "/opt/hydra-install/image.zst").unwrap(), content(b"INSTALLER-BLOCK", 12));
+    // The session writes meanwhile
+    file(&mut s, "/home/live", "while-gone.txt", b"WHILE-THE-STICK-WAS-OUT", 3);
+    s.sync().unwrap();
+    // Put back (the same stick): the copy goes on to its end
+    put_stick(&mut s, stick.vdev());
+    match drive(&mut s, &mut bg, 8, &mut log, &mut |_, _, _| {}) {
+        Step::Done(_) => {}
+        other => panic!("{:?}", other),
+    }
+    let d = s.dmu.spa.vdev.mem_disk().unwrap();
+    assert!(d.is_full() && d.lower().is_none());
+    stick.bytes().fill(0);
+    assert_eq!(read_all(&mut s, "/usr/lib/large/lib.so").unwrap(), content(b"LARGE-LIBRARY", 3000));
+    assert_eq!(read_all(&mut s, "/home/live/while-gone.txt").unwrap(), content(b"WHILE-THE-STICK-WAS-OUT", 3));
+}
+
+#[test]
+fn stick_pulled_during_the_check_resumes_the_walk() {
+    let _g = lock();
+    let (stick, mut s) = bigger_stick();
+    let ram = Ram::new();
+    let mut log = Log::default();
+    let mut bg = Background::start(&mut s, ram.disk(false), &mut log).unwrap();
+    while bg.phase == BgPhase::Copy {
+        assert!(matches!(bg.step(&mut s, 1, &mut log), Step::More));
+    }
+    // Blocks freed and written anew: the walk will have to copy some late
+    let d = dirs(&mut s, "/usr/share/other");
+    s.unlink(d, b"big.bin").unwrap();
+    file(&mut s, "/usr/share/other", "big.bin", b"REWRITTEN-BIG-FILE", 25);
+    s.sync().unwrap();
+    put_stick(&mut s, unsafe { Vdev::ram_at(stick.0, 0) });
+    let mut stalled = 0;
+    for _ in 0..20 {
+        match bg.step(&mut s, 4, &mut log) {
+            Step::Stalled(BgError::Gone(_)) => stalled += 1,
+            Step::More => {}
+            other => panic!("{:?}", other),
+        }
+    }
+    assert!(stalled > 0, "the check needs the stick (read back)");
+    put_stick(&mut s, stick.vdev());
+    match drive(&mut s, &mut bg, 8, &mut log, &mut |_, _, _| {}) {
+        Step::Done(_) => {}
+        other => panic!("{:?}", other),
+    }
+    stick.bytes().fill(0);
+    assert_eq!(read_all(&mut s, "/usr/share/other/big.bin").unwrap(), content(b"REWRITTEN-BIG-FILE", 25));
+    assert_eq!(read_all(&mut s, "/usr/lib/large/lib.so").unwrap(), content(b"LARGE-LIBRARY", 3000));
+}
+
+#[test]
+fn a_stick_that_answers_but_fails_reads_is_tried_again_then_given_up_keeping_ram() {
+    let _g = lock();
+    let (stick, mut s) = bigger_stick();
+    let ram = Ram::new();
+    let mut log = Log::default();
+    let mut bg = Background::start(&mut s, ram.disk(false), &mut log).unwrap();
+    for _ in 0..3 {
+        assert!(matches!(bg.step(&mut s, 1, &mut log), Step::More));
+    }
+    // A stick whose later half cannot be read (its first block still answers)
+    put_stick(&mut s, unsafe { Vdev::ram_at(stick.0, 64) });
+    let mut stalls = 0;
+    let e = loop {
+        match bg.step(&mut s, 8, &mut log) {
+            Step::Stalled(BgError::Read(_)) => stalls += 1,
+            Step::Failed(e) => break e,
+            Step::More => {}
+            other => panic!("{:?}", other),
+        }
+    };
+    assert!(matches!(e, BgError::Read(_)), "{:?}", e);
+    assert_eq!(stalls, READ_STALLS - 1, "tried again before giving up");
+    let held = s.dmu.spa.vdev.mem_disk().unwrap().held();
+    assert_eq!(give_up_background(&mut s, false), 0, "a read error forgets nothing");
+    let d = s.dmu.spa.vdev.mem_disk().unwrap();
+    assert_eq!(d.held(), held);
+    assert!(!d.lower_failed(), "the stick answers: not taken as pulled");
+    // Whole again: everything reads (RAM or stick)
+    put_stick(&mut s, stick.vdev());
+    assert_eq!(read_all(&mut s, "/usr/lib/large/lib.so").unwrap(), content(b"LARGE-LIBRARY", 3000));
+}
+
+#[test]
+fn clean_blocks_kept_after_a_give_up_make_room_for_writes_only_when_needed() {
+    let _g = lock();
+    let stick = Stick::new();
+    for b in 0..8usize {
+        stick.bytes()[b * 4096..(b + 1) * 4096].fill(b as u8 + 1);
+    }
+    let ram = Ram::new();
+    let mut d = ram.disk(false);
+    d.set_lower(Some(Box::new(stick.vdev())));
+    d.set_limit(6);
+    let mut buf = vec![0u8; 8 * 4096];
+    assert_eq!(d.copy_from_lower(0, 4, &mut buf).unwrap(), 4);
+    d.write(20, &[0xAA; 4096]).unwrap();
+    d.write(21, &[0xBB; 4096]).unwrap();
+    // Full: without keep_clean a write fails
+    assert_eq!(d.room(), 0);
+    assert_eq!(d.write(22, &[0xCC; 4096]), Err(RAM_FULL));
+    d.keep_clean();
+    assert_eq!(d.room(), 4, "the clean blocks count as room");
+    // A write takes a clean block's slot; that block reads from the stick again
+    d.write(22, &[0xCC; 4096]).unwrap();
+    assert_eq!(d.room(), 3);
+    assert_eq!(d.held(), 6);
+    let mut b = vec![0u8; 4096];
+    for blk in 0..4u64 {
+        d.read(blk, &mut b).unwrap();
+        assert!(b.iter().all(|&x| x == blk as u8 + 1), "block {}", blk);
+    }
+    // Writes over a clean block make it written (no longer counted as room)
+    let before = d.room();
+    let clean_one = (0..4u64).find(|&x| d.holds(x)).unwrap();
+    d.write(clean_one, &[0xDD; 4096]).unwrap();
+    assert_eq!(d.room(), before - 1);
+    // The session's writes are never given up
+    for k in 0..3u64 {
+        let _ = d.write(30 + k, &[0xEE; 4096]);
+    }
+    for (blk, v) in [(20u64, 0xAAu8), (21, 0xBB), (22, 0xCC), (clean_one, 0xDD)] {
+        d.read(blk, &mut b).unwrap();
+        assert!(b.iter().all(|&x| x == v), "block {}", blk);
+    }
+    assert_eq!(d.write(40, &[1; 4096]), Err(RAM_FULL), "no clean block left");
+}
+
+#[test]
+fn a_pulled_stick_fails_fast_in_the_copy() {
+    let _g = lock();
+    let stick = Stick::new();
+    let ram = Ram::new();
+    let mut d = ram.disk(false);
+    d.set_lower(Some(Box::new(unsafe { Vdev::ram_at(stick.0, 0) })));
+    let mut buf = vec![0u8; 4096];
+    match d.copy_from_lower(5, 1, &mut buf) {
+        Err(BgError::Gone(_)) => {}
+        other => panic!("{:?}", other),
+    }
+    assert!(d.lower_failed(), "latched: later reads fail at once");
+    // Back: the copy reads again
+    d.set_lower(Some(Box::new(stick.vdev())));
+    assert_eq!(d.copy_from_lower(5, 1, &mut buf).unwrap(), 1);
+    assert!(!d.lower_failed());
+}
+
+#[test]
+fn kernel_says_when_the_stick_must_go_back() {
+    let _g = lock();
+    use crate::fs::toram::*;
+    let mut p = page(TORAM_ST_COPYING, TORAM_MODE_FULL, 1, "Put the USB stick back: Hydra is not yet wholly in memory", "14000 MiB of RAM");
+    p[TS_BACKGROUND..TS_BACKGROUND + 8].copy_from_slice(&1u64.to_le_bytes());
+    p[TS_STICK_GONE..TS_STICK_GONE + 8].copy_from_slice(&1u64.to_le_bytes());
+    *TEST_PAGE.lock() = Some(p);
+    let st = status().unwrap();
+    assert!(st.stick_gone && !st.stick_removable());
+    let f = String::from_utf8(run_file().unwrap()).unwrap();
+    assert!(f.contains("stick_gone=1\n") && f.contains("state=copying\n") && f.contains("line=Put the USB stick back"), "{}", f);
+    *TEST_PAGE.lock() = None;
+}
+
+#[test]
+fn install_mode_line_says_the_stick_stays_until_the_last_page() {
+    let l = line(TORAM_ST_ACTIVE, Mode::Install, 0, 0);
+    assert!(l.contains("must stay in until the installer's last page"), "{}", l);
+}
+
+#[test]
+fn another_disk_in_place_of_the_pulled_stick_is_not_read() {
+    let _g = lock();
+    let (stick, mut s) = bigger_stick();
+    let ram = Ram::new();
+    let mut log = Log::default();
+    let mut bg = Background::start(&mut s, ram.disk(false), &mut log).unwrap();
+    for _ in 0..4 {
+        assert!(matches!(bg.step(&mut s, 1, &mut log), Step::More));
+    }
+    put_stick(&mut s, unsafe { Vdev::ram_at(stick.0, 0) });
+    assert!(matches!(bg.step(&mut s, 4, &mut log), Step::Stalled(BgError::Gone(_))));
+    // Another stick answers where the pool's was: the copy keeps waiting, reads stay refused
+    let other = Stick::new();
+    other.bytes()[..4096].fill(0x5A);
+    put_stick(&mut s, other.vdev());
+    let held = s.dmu.spa.vdev.mem_disk().unwrap().held();
+    for _ in 0..3 {
+        match bg.step(&mut s, 4, &mut log) {
+            Step::Stalled(BgError::Gone(e)) => assert!(e.contains("not this USB stick"), "{}", e),
+            other => panic!("{:?}", other),
+        }
+    }
+    let d = s.dmu.spa.vdev.mem_disk().unwrap();
+    assert_eq!(d.held(), held, "nothing copied from the other disk");
+    assert!(d.lower_failed());
+    // The right stick: on to the end
+    put_stick(&mut s, stick.vdev());
+    match drive(&mut s, &mut bg, 8, &mut log, &mut |_, _, _| {}) {
+        Step::Done(_) => {}
+        other => panic!("{:?}", other),
+    }
+    stick.bytes().fill(0);
+    assert_eq!(read_all(&mut s, "/usr/lib/large/lib.so").unwrap(), content(b"LARGE-LIBRARY", 3000));
 }

@@ -207,6 +207,32 @@ impl Tree {
         Ok(())
     }
 
+    // w25-l begin
+    /// Writes a file whole at once for its readers (w25-l review: `/run/hydra/toram`, which the
+    /// desktop's notice reads while the copy into RAM goes on): the content goes into a new
+    /// file next to it, which then replaces it by a rename, so a reader sees the old content or
+    /// the new, never an empty or a half-written file.
+    fn file_bytes_replace(&mut self, s: &mut ZfsServer, path: &str, content: &[u8], perm: u32) -> Result<(), i64> {
+        let (parent, name) = split(path);
+        let dir = self.dir(s, parent)?;
+        if let Some(i) = self.existing(s, dir, name, S_IFREG)? {
+            if s.getattr(i)?.size == content.len() as u64 {
+                let mut cur = alloc::vec![0u8; content.len()];
+                if s.read(i, 0, &mut cur)? == cur.len() && cur == content && s.getattr(i)?.mode & 0o7777 == perm {
+                    return Ok(());
+                }
+            }
+        }
+        let tmp = alloc::format!("{}/.{}.new", parent, name);
+        self.file_bytes(s, &tmp, content, perm)?;
+        self.at = String::from(path);
+        let tname = alloc::format!(".{}.new", name);
+        s.rename(dir, tname.as_bytes(), dir, name.as_bytes())?;
+        self.changed = true;
+        Ok(())
+    }
+    // w25-l end
+
     /// Writes a default that administrators may edit (a file in /etc): only when it is missing
     /// or still exactly one of Hydra's earlier versions of it, so their own edits stay.
     ///
@@ -2873,6 +2899,8 @@ fn boot_flag_files(t: &mut Tree, s: &mut ZfsServer, facts: &[(crate::fs::blockde
     for (name, content, perm) in wanted {
         let path = alloc::format!("/run/hydra/{}", name);
         match content {
+            // (w25-l review: the toram file whole at once, for the desktop's notice)
+            Some(c) if name == "toram" => t.file_bytes_replace(s, &path, &c, perm)?,
             Some(c) => t.file_bytes(s, &path, &c, perm)?,
             None => {
                 if let Some(dir) = lookup_path(s, t.root, "/run/hydra") {
@@ -2978,7 +3006,7 @@ pub fn refresh_toram() {
     let Ok(root_ino) = crate::fs::ZfsClient::resolve(0, root.as_bytes(), true) else { return };
     let Some(content) = crate::fs::toram::run_file() else { return };
     let mut tree = Tree { root: root_ino, changed: false, at: String::new() };
-    if let Err(e) = crate::fs::zfs::with_server(|s| tree.file_bytes(s, "/run/hydra/toram", &content, 0o644)) {
+    if let Err(e) = crate::fs::zfs::with_server(|s| tree.file_bytes_replace(s, "/run/hydra/toram", &content, 0o644)) {
         crate::kprintln!("[devices] rewriting /run/hydra/toram failed at {}: errno {}", tree.at, -e);
     }
 }

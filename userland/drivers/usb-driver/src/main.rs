@@ -413,6 +413,9 @@ struct Xhci {
     units: hydra_rt::blockunits::Units,
     /// Generation of the pool's disk when it was chosen.
     pool_generation: u32,
+    /// w25-l review: the unique GUID of the pool's partition (a live stick pulled and put back
+    /// gets its pool view again: `Xhci::readopt_pool`).
+    pool_part: Option<[u8; 16]>,
     // wave15 GU begin
     /// The Supported Protocol capabilities (which root ports are USB 3).
     protos: Vec<ports::Protocol>,
@@ -2114,6 +2117,7 @@ fn main(args: &[&str]) {
         disk_generation: 0,
         units: hydra_rt::blockunits::Units { pool: None },
         pool_generation: 0,
+        pool_part: None,
         // wave15 GU begin
         protos: ports::protocols(hcc >> 16, |off| if off + 4 <= len as usize { rd(cap, off) } else { u32::MAX }),
         warm_left: [ports::MAX_WARM_RESETS; 256],

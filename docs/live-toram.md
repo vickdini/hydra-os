@@ -93,6 +93,10 @@ In `Background` (`zfs/toram.rs`) and `ramdisk::start_background`:
 
      The first version stepped 8 MiB at every gap between requests. It held the desktop back
      until the whole copy was done (login 424 s instead of 27 s).
+
+     Under a steady load the copy gets one 1 MiB run every 250 ms, about **4 MiB/s**. A
+     9 GB pool then takes **30 minutes or more**. In the VM runs the session was mostly idle
+     after the desktop came up, so the copy ran near the stick's speed (283 s).
 3. **Check.** The trees are followed from the newest uberblock, and each block is compared with
    its pointer's checksum. The pool moves on meanwhile, so:
    - a block the session wrote is trusted, and followed only if it still matches the pointer;
@@ -109,14 +113,32 @@ In `Background` (`zfs/toram.rs`) and `ramdisk::start_background`:
    - The status page says `active`, and the kernel logs `[toram] the copy into memory is
      done after N ms: the USB stick can be removed`.
    - The desktop's notification follows within 3 s.
-5. **A failure** (a read error, a block that differs from its checksum or from the stick):
+5. **The stick pulled during the copy** (review 1):
+   - A read that fails is tried again only while the stick answers (its first block reads).
+     When it does not, the copy stops at once and waits (`Step::Stalled`, `BgError::Gone`).
+     So a pulled stick does not hold up zfs-server's answers or its supervisor ping.
+   - Nothing in RAM is forgotten. The status page keeps `copying`, sets `TS_STICK_GONE=1`,
+     and the line becomes "Put the USB stick back: Hydra is not yet wholly in memory".
+   - The desktop's notice sends "Put the USB stick back", a notification that stays until
+     closed. The kernel logs `[toram] the USB stick was pulled before Hydra was wholly in
+     memory`.
+   - Meanwhile, reads of blocks not in RAM fail at once (EIO), as in install mode.
+   - zfs-server looks for the stick every 2 s. When it answers again, the copy goes on where it
+     stopped, and the walk takes up the block it was at.
+6. **A read error on a stick that answers:** tried again after 1, 2, 4 and 8 s. The fifth
+   failure in a row gives the copy up:
    - the session goes on over the stick, in mode **partial**;
-   - its writes stay in RAM, and the blocks only copied are forgotten (`drop_clean`);
+   - the blocks already copied stay in RAM (they are good: what failed was a read);
+   - a write that finds no free slot takes the slot of such a block (`MemDisk::keep_clean`),
+     and that block is then read from the stick again.
+7. **A block that differs** from its checksum or from the stick, or no room in RAM:
+   - given up as in 6, but the blocks only copied are forgotten (`drop_clean`): they cannot be
+     trusted;
+   - the session's writes stay in RAM;
    - the notification says to keep the stick in.
 
-   The memory of the forgotten slots is reused for writes, but it does not go back to the
-   system.
-6. **A zfs-server restart during the copy:** the status page says `copying` with
+   The memory of forgotten slots is reused for writes, but it does not go back to the system.
+8. **A zfs-server restart during the copy:** the status page says `copying` with
    `TS_BACKGROUND=1`. The restarted server resumes on the RAM disk over the stick (the session's
    writes and their `WRITTEN` marks are in the kept table) and starts the copy and check
    again. Blocks already in RAM are not read again.

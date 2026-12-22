@@ -201,6 +201,9 @@ pub const TS_BACKGROUND: usize = 128;
 /// Status page word: milliseconds from the copy's start to its end (background: the
 /// stick's release), 0 until then.
 pub const TS_DONE_MS: usize = 136;
+/// Status page word: 1 while a background copy waits for the USB stick (it stopped
+/// answering: pulled), 0 else. The copy goes on when the stick is back.
+pub const TS_STICK_GONE: usize = 144;
 // wave25 GL end
 // wave15 GD begin: an ATA command of the kernel's (SMART, IDENTIFY: `MSG_BLOCK_ATA`) for
 // a disk on the driver this server uses goes through this server too (the same window)

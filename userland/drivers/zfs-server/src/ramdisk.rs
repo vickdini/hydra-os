@@ -345,6 +345,28 @@ pub fn background() -> bool {
     BG_ON.load(Ordering::Acquire)
 }
 
+/// wave25 GL review: when the stalled copy tries again (ms; 0: not stalled), and the wait
+/// after its last failed read of an answering stick.
+static NEXT_TRY: AtomicU64 = AtomicU64::new(0);
+static BACKOFF: AtomicU64 = AtomicU64::new(0);
+/// The copy waits for the pulled stick (the line says so).
+static STICK_GONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The wait between looks for a pulled stick (ms).
+const GONE_RETRY_MS: u64 = 2000;
+/// The first and longest waits after a failed read of a stick that answers (ms).
+const READ_RETRY_MS: u64 = 1000;
+const READ_RETRY_MAX_MS: u64 = 16000;
+
+/// wave25 GL review: whether the background copy is waiting (for the stick, or after a failed
+/// read): nothing to do before [`NEXT_TRY`], so the server waits for requests instead of
+/// looking for them in a loop.
+pub fn waiting() -> bool {
+    now_ms() < NEXT_TRY.load(Ordering::Relaxed)
+}
+
+/// The line while the copy waits for the pulled stick.
+const GONE_LINE: &str = "Put the USB stick back: Hydra is not yet wholly in memory";
+
 /// After a restart on the RAM disk ([`resume`]): a background copy cut short begins again.
 pub fn after_resume(server: &mut ZfsServer) {
     if !RESUME_BG.swap(false, Ordering::AcqRel) {
@@ -353,6 +375,7 @@ pub fn after_resume(server: &mut ZfsServer) {
     set_ram_info(false);
     let mut rep = PageReport { state: 0, mode: Mode::Full, logged: u64::MAX, fail: false };
     let bg = toram::Background::attach(server, &mut rep);
+    set(TS_STICK_GONE, 0);
     text(TS_LINE, TS_TEXT_LEN, BG_LINE);
     bump();
     BG_T0.store(now_ms(), Ordering::Relaxed);
@@ -368,6 +391,7 @@ const BG_LINE: &str = "Hydra is being copied into memory while it starts: keep t
 /// on (before this server registers), the blocks are copied between requests ([`step`]).
 fn start_background(server: &mut ZfsServer, disk: MemDisk, page: *mut u8, page_len: u64, data: *mut u8, data_len: u64, guid: u64, args: &Args) {
     set(TS_BACKGROUND, 1);
+    set(TS_STICK_GONE, 0);
     let mut rep = PageReport { state: 0, mode: Mode::Full, logged: u64::MAX, fail: args.fail };
     match toram::Background::start(server, disk, &mut rep) {
         Ok(bg) => {
@@ -394,13 +418,46 @@ pub fn step(idle: bool) {
         BG_ON.store(false, Ordering::Release);
         return;
     };
+    if waiting() {
+        return;
+    }
     let mut srv = ZFS_SERVER.lock();
     let Some(server) = srv.as_mut() else { return };
     // (idle: about 8 MiB of copying or 512 blocks checked; between requests one unit, so a
     // request waits for at most one 1 MiB read of the stick)
     let r = bg.step(server, if idle { 8 } else { 1 }, rep);
+    if !matches!(r, toram::Step::Stalled(_)) {
+        NEXT_TRY.store(0, Ordering::Relaxed);
+        BACKOFF.store(0, Ordering::Relaxed);
+        if STICK_GONE.swap(false, Ordering::Relaxed) {
+            set(TS_STICK_GONE, 0);
+            text(TS_LINE, TS_TEXT_LEN, BG_LINE);
+            bump();
+            hydra_rt::println!("[zfs-server] toram: the USB stick is back: the background copy goes on");
+        }
+    }
     match r {
         toram::Step::More => {}
+        toram::Step::Stalled(e) => {
+            let gone = matches!(e, toram::BgError::Gone(_));
+            let wait = if gone {
+                GONE_RETRY_MS
+            } else {
+                let b = BACKOFF.load(Ordering::Relaxed);
+                let b = if b == 0 { READ_RETRY_MS } else { (b * 2).min(READ_RETRY_MAX_MS) };
+                BACKOFF.store(b, Ordering::Relaxed);
+                b
+            };
+            NEXT_TRY.store(now_ms() + wait, Ordering::Relaxed);
+            if gone && !STICK_GONE.swap(true, Ordering::Relaxed) {
+                set(TS_STICK_GONE, 1);
+                text(TS_LINE, TS_TEXT_LEN, GONE_LINE);
+                bump();
+                hydra_rt::println!("[zfs-server] toram: the background copy waits for the USB stick: {}; what is in RAM stays (put the stick back)", e.text());
+            } else if !gone {
+                hydra_rt::println!("[zfs-server] toram: the background copy tries again in {} ms: {}", wait, e.text());
+            }
+        }
         toram::Step::Done(s) => {
             let held = server.dmu.spa.vdev.mem_disk().map_or(0, |d| d.held());
             let total_ms = now_ms().saturating_sub(BG_T0.load(Ordering::Relaxed));
@@ -436,7 +493,11 @@ pub fn step(idle: bool) {
             BG_ON.store(false, Ordering::Release);
         }
         toram::Step::Failed(e) => {
-            let forgot = toram::give_up_background(server);
+            // (a stick that answers but cannot be read: what was copied is good and stays;
+            // a block that differs or no room: forgotten)
+            let drop = matches!(e, toram::BgError::Bad(_));
+            let e = String::from(e.text());
+            let forgot = toram::give_up_background(server, drop);
             let held = server.dmu.spa.vdev.mem_disk().map_or(0, |d| d.held());
             set(TS_RAM_BYTES, held * 4096);
             set(TS_MODE, TORAM_MODE_PARTIAL);
@@ -446,7 +507,7 @@ pub fn step(idle: bool) {
             bump();
             set_ram_info(false);
             hydra_rt::println!(
-                "[zfs-server] toram: the background copy is given up: {}; the pool goes on over the stick (keep it in), the session's changes stay in RAM ({} copied blocks forgotten, {} MiB in RAM)",
+                "[zfs-server] toram: the background copy is given up: {}; the pool goes on over the stick (keep it in), the session's changes stay in RAM ({} copied blocks forgotten, {} MiB in RAM; copied blocks give their room to writes when needed)",
                 e,
                 forgot,
                 held * 4096 >> 20

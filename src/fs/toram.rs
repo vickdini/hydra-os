@@ -52,6 +52,8 @@ pub struct Status {
     pub background: bool,
     /// wave25 GL: milliseconds from the copy's start to its end (0 until then).
     pub done_ms: u64,
+    /// wave25 GL review: the background copy waits for the pulled stick (put it back).
+    pub stick_gone: bool,
 }
 
 /// A little-endian word of the page.
@@ -86,6 +88,7 @@ impl Status {
             why: field(page, TS_WHY, TS_TEXT_LEN),
             background: word(page, TS_BACKGROUND) == 1,
             done_ms: word(page, TS_DONE_MS),
+            stick_gone: word(page, TS_STICK_GONE) == 1,
         })
     }
 
@@ -266,9 +269,19 @@ pub fn background_outcome(s: &Status) -> Option<String> {
 #[cfg(target_os = "uefi")]
 fn follow() {
     let mut seen = u64::MAX;
+    let mut gone = false;
     loop {
         crate::task::sleep_ms(FOLLOW_MS);
         let Some(s) = status() else { break };
+        // wave25 GL review: the stick pulled before the copy ended, and put back
+        if s.stick_gone != gone {
+            gone = s.stick_gone;
+            if gone {
+                crate::kprintln!("[toram] the USB stick was pulled before Hydra was wholly in memory: the copy waits for it (put it back)");
+            } else {
+                crate::kprintln!("[toram] the USB stick is back: the copy into memory goes on");
+            }
+        }
         let ending = s.state != TORAM_ST_COPYING && s.state != TORAM_ST_VERIFYING;
         if s.seq != seen || ending {
             seen = s.seq;
@@ -304,7 +317,7 @@ pub fn run_file() -> Option<Vec<u8>> {
     let s = status()?;
     Some(
         alloc::format!(
-            "mode={}\nstate={}\nstick_removable={}\nram_mib={}\nram_bytes={}\nwhy={}\nbackground={}\ndone={}\ntotal={}\nline={}\ncopy_ms={}\nverify_ms={}\ndone_ms={}\n",
+            "mode={}\nstate={}\nstick_removable={}\nram_mib={}\nram_bytes={}\nwhy={}\nbackground={}\ndone={}\ntotal={}\nline={}\ncopy_ms={}\nverify_ms={}\ndone_ms={}\nstick_gone={}\n",
             s.mode_name(),
             s.state_name(),
             s.stick_removable() as u8,
@@ -317,7 +330,8 @@ pub fn run_file() -> Option<Vec<u8>> {
             s.line,
             s.copy_ms,
             s.verify_ms,
-            s.done_ms
+            s.done_ms,
+            s.stick_gone as u8
         )
         .into_bytes(),
     )

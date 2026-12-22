@@ -14,7 +14,12 @@
 #   - INSTALL=1 (instead of Konsole): the installer, started from the live window's button
 #     (INSTALL_CLICK="X Y"), installs Hydra to the blank disk (the clicks of
 #     scratch/inst6/instrep.sh), and the disk is checked for its pool.
-# PULL=0 keeps the stick in. Results: $OUT/NAME.log (serial log), NAME-*.png, NAME.result
+# PULL=0 keeps the stick in. PULL_AT=P (a percentage): the stick is also pulled when the
+# background copy reaches P %, put back GONE_S seconds later (a new drive on the same
+# overlay), and the copy must go on to its end. KEEP_STICK=1 keeps the stick overlay
+# ($W/NAME-stick.qcow2) after the run; REUSE_STICK=1 boots the one kept (only the EFI
+# partition is written again). CONSOLE_CMD: a command for the Hydra console after the copy
+# (e.g. to change the pool on the kept overlay; then KEEP_STICK=1 and PULL=0). Results: $OUT/NAME.log (serial log), NAME-*.png, NAME.result
 # (one "key=value" per line: the times in seconds from QEMU's start), copied to
 # RESULTS (default the tree's scratch/toram).
 #
@@ -31,6 +36,11 @@ BASE=${BASE:-$W/base-stick.img}
 RESULTS=${RESULTS:-$TREE/scratch/toram}
 PULL=${PULL:-1}
 INSTALL=${INSTALL:-0}
+PULL_AT=${PULL_AT:-}
+GONE_S=${GONE_S:-60}
+KEEP_STICK=${KEEP_STICK:-0}
+REUSE_STICK=${REUSE_STICK:-0}
+CONSOLE_CMD=${CONSOLE_CMD:-}
 INSTALL_CLICK=${INSTALL_CLICK:-686 460}  # the live window's "Install Hydra" button (its place depends on its text)
 WAIT_DESKTOP=${WAIT_DESKTOP:-900}       # longest wait for the desktop (s)
 WAIT_COPY=${WAIT_COPY:-1200}            # longest wait for a background copy after it (s)
@@ -63,8 +73,14 @@ note() { echo "$1=$2" >> "$RES"; say "$1=$2"; }
 note mem "$MEM"; note words "${WORDS:-none}"
 rm -f "$LOG" "$R$W/qmp-$NAME.sock"
 STICK=$W/$NAME-stick.qcow2; DISK=$W/$NAME-disk.qcow2
-chroot $R /bin/bash -c "rm -f $STICK $DISK $W/$NAME-vars.fd
-    qemu-img create -q -f qcow2 -F raw -b $BASE $STICK
+if [ "$REUSE_STICK" = 1 ]; then
+    [ -f "$R$STICK" ] || { say "no kept stick $STICK"; exit 1; }
+    MKSTICK=":"
+else
+    MKSTICK="rm -f $STICK; qemu-img create -q -f qcow2 -F raw -b $BASE $STICK"
+fi
+chroot $R /bin/bash -c "rm -f $DISK $W/$NAME-vars.fd
+    $MKSTICK
     qemu-io -f qcow2 -c 'write -q -s $W/work/esp-$NAME.img 1048576 536870912' $STICK
     qemu-img create -q -f qcow2 $DISK 32G" || { say "overlay failed"; exit 1; }
 rm -f "$R$W/work/esp-$NAME.img"
@@ -80,6 +96,20 @@ T0=$(date +%s)
 since() { echo $(( $(date +%s) - T0 )); }
 clean() { tr -d '\000\r' < "$LOG"; }
 has() { clean | grep -aqE "$1"; }
+# QMP commands (JSON, one per argument) to the VM; their answers on stdout
+qmp() {
+    chroot $R python3 - "$W/qmp-$NAME.sock" "$@" <<'PYQ'
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); f = s.makefile('rwb'); f.readline()
+for c in [{'execute': 'qmp_capabilities'}] + [json.loads(a) for a in sys.argv[2:]]:
+    f.write(json.dumps(c).encode() + b'\r\n'); f.flush()
+    while True:
+        l = json.loads(f.readline())
+        if 'event' not in l:
+            break
+    print(json.dumps(l))
+PYQ
+}
 
 # Steps into the running VM (kde_ctl.sh's way): STEP... ; "shot X" saves X.png
 ctl() {
@@ -120,6 +150,24 @@ mode=$(clean | sed -n 's/.*\[toram\] live session: mode \([a-z]*\) (\([a-z -]*\)
 note mode "$mode"
 # A background copy: wait for its end
 if [ -z "$copied" ] && has "toram: copying in the background"; then
+    if [ -n "$PULL_AT" ]; then
+        # Pulled at PULL_AT % of the copy, put back GONE_S s later
+        for i in $(seq 1 $WAIT_COPY); do
+            has "Copying Hydra into memory: .* \\($PULL_AT %\\)" && break
+            has "toram: the background copy is done|given up" && break
+            sleep 1
+        done
+        qmp '{"execute":"device_del","arguments":{"id":"stick"}}' && note early_pull_s "$(since)"
+        sleep 20
+        ctl "shot gone-notice"
+        ctl "%ctrl-alt-f1" "~3" "linux chroot /ubuntu /usr/bin/bash -c \"echo GONE-CHK-BEGIN; cat /run/hydra/toram; echo GONE-CHK-END\"" "~8" "%ctrl-alt-f2" "~3"
+        sleep $GONE_S
+        clean | sed -n '/^GONE-CHK-BEGIN/,/^GONE-CHK-END/p' | tail -20 | sed 's/^/  /'
+        clean | sed -n '/^GONE-CHK-BEGIN/,/^GONE-CHK-END/p' | grep -q "^stick_gone=1" && note gone_seen ok || note gone_seen FAILED
+        has "toram: the background copy waits for the USB stick" && note gone_logged ok || note gone_logged FAILED
+        qmp "{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"drive_add 0 if=none,id=stk2,format=qcow2,file=$STICK\"}}" \
+            '{"execute":"device_add","arguments":{"driver":"usb-storage","bus":"xhci.0","drive":"stk2","id":"stick","removable":true}}' && note reinserted_s "$(since)"
+    fi
     for i in $(seq 1 $WAIT_COPY); do
         has "toram: the background copy is done|toram: the background copy is given up" && break
         kill -0 $VMPID 2>/dev/null || break
@@ -129,7 +177,11 @@ if [ -z "$copied" ] && has "toram: copying in the background"; then
     sleep 8
     ctl "shot notice"
 fi
-clean | grep -a "\[zfs-server\] toram: .*done\|given up\|\[toram\]" | tail -6 | sed 's/^/  /'
+clean | grep -a "\[zfs-server\] toram: .*done\|given up\|waits for\|is back\|\[toram\]" | tail -10 | sed 's/^/  /'
+if [ -n "$CONSOLE_CMD" ]; then
+    ctl "%ctrl-alt-f1" "~3" "$CONSOLE_CMD" "~20" "%ctrl-alt-f2" "~3"
+    sleep 30
+fi
 
 if [ "$PULL" = 1 ]; then
     chroot $R python3 -c "
@@ -172,7 +224,8 @@ if [ "$INSTALL" = 1 ]; then
     chroot $R /bin/bash -c "rm -f $W/$NAME-gpt.raw; qemu-img dd -f qcow2 -O raw bs=512 count=34 if=$DISK of=$W/$NAME-gpt.raw && python3 -c \"import sys,uuid; d=open(sys.argv[1],'rb').read(); print(d.count(uuid.UUID('7685A0B8-DF41-47EB-AF4F-02CE6FB01879').bytes_le))\" $W/$NAME-gpt.raw; rm -f $W/$NAME-gpt.raw" > "$R$W/out/$NAME.gpt" 2>&1
     note installed_pool_partitions "$(cat "$R$W/out/$NAME.gpt")"
 fi
-chroot $R /bin/bash -c "rm -f $STICK $DISK $W/$NAME-vars.fd $W/qmp-$NAME.sock"
+[ "$KEEP_STICK" = 1 ] && KS="" || KS=$STICK
+chroot $R /bin/bash -c "rm -f $KS $DISK $W/$NAME-vars.fd $W/qmp-$NAME.sock"
 rm -rf "$R$W/ctl-$NAME"
 cp "$LOG" "$RESULTS/$NAME.log"; cp "$RES" "$RESULTS/$NAME.result"
 say "done: $(tr '\n' ' ' < "$RES")"

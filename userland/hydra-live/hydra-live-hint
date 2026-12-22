@@ -57,6 +57,10 @@ def copying(t):
 def where_text(t):
     if t.get("stick_removable") == "1":
         return "Hydra is running from this computer's memory: you can remove the USB stick now."
+    if copying(t) and t.get("stick_gone") == "1":
+        # wave25 GL review: pulled before the copy ended
+        return ("The USB stick was pulled before Hydra was wholly in memory: put it back, and the "
+                "copy goes on.")
     if copying(t):
         pct = ""
         try:
@@ -68,7 +72,8 @@ def where_text(t):
         return ("Hydra is being copied into this computer's memory%s; keep the USB stick in until "
                 "Hydra says it can be removed." % pct)
     if t.get("state") == "active" and t.get("mode") == "install":
-        return "Hydra is running from the USB stick (the installer is in memory)."
+        return ("Hydra is running from the USB stick; only the installer is in memory. The USB stick "
+                "must stay in until the installer's last page.")
     return "Hydra is running from the USB stick."
 
 
@@ -103,13 +108,15 @@ keep.clicked.connect(w.reject)
 # wave25 GL: while the copy goes on behind the desktop, this program stays (also after the
 # window is closed) and says when it ends: a desktop notification ("You can now remove the
 # USB stick"), and a small window too if the notification service does not answer
-def notify(title, body, icon):
+def notify(title, body, icon, persistent=False):
     """A desktop notification (org.freedesktop.Notifications, Plasma's): notify-send or gdbus
-    if there, else Qt's D-Bus; whether one was accepted."""
+    if there, else Qt's D-Bus; whether one was accepted. `persistent`: it stays until closed
+    (wave25 GL review)."""
     import shutil
     cmds = []
     if shutil.which("notify-send"):
-        cmds.append(["notify-send", "--app-name=Hydra", "--icon=" + icon, "--urgency=normal", title, body])
+        urgency = "--urgency=critical" if persistent else "--urgency=normal"
+        cmds.append(["notify-send", "--app-name=Hydra", "--icon=" + icon, urgency, "--expire-time=0", title, body])
     if shutil.which("gdbus"):
         cmds.append(["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications",
                      "--object-path", "/org/freedesktop/Notifications",
@@ -142,8 +149,8 @@ def notify(title, body, icon):
         return False
 
 
-def tell(title, body, icon):
-    shown = notify(title, body, icon)
+def tell(title, body, icon, persistent=False):
+    shown = notify(title, body, icon, persistent)
     if w.isVisible():
         text.setText(where_text(read_toram()) + REST)
     elif not shown:
@@ -156,6 +163,23 @@ def tell(title, body, icon):
 
 def watch():
     t = read_toram()
+    # wave25 GL review: a file that could not be read or parsed is no news (looked at again;
+    # after half a minute of that the watch ends without a word)
+    if "state" not in t:
+        watch.bad += 1
+        print(time.ctime(), "toram: no state in /run/hydra/toram", watch.bad, file=log, flush=True)
+        if watch.bad >= 10:
+            timer.stop()
+        return
+    watch.bad = 0
+    gone = copying(t) and t.get("stick_gone") == "1"
+    if gone != watch.gone:
+        watch.gone = gone
+        print(time.ctime(), "toram: stick gone" if gone else "toram: stick back", file=log, flush=True)
+        if gone:
+            tell("Put the USB stick back",
+                 "It was pulled before Hydra was wholly in memory. The copy goes on when it is back; "
+                 "until then some programs may not start.", "dialog-warning", True)
     if copying(t):
         if w.isVisible():
             text.setText(where_text(t) + REST)
@@ -174,6 +198,8 @@ def watch():
         QTimer.singleShot(30000, app.quit)
 
 
+watch.bad = 0
+watch.gone = False
 from PyQt6.QtCore import QTimer
 timer = QTimer()
 if copying(toram):
@@ -182,4 +208,9 @@ if copying(toram):
     timer.start(3000)
 print(time.ctime(), "shown", file=log, flush=True)
 w.show()
+if toram.get("state") == "active" and toram.get("mode") == "install":
+    # wave25 GL review: the desktop runs from the stick (a pull freezes it): said until closed
+    notify("Keep the USB stick in",
+           "Only the installer is in memory: the USB stick must stay in until the installer's last page.",
+           "drive-removable-media", True)
 app.exec()

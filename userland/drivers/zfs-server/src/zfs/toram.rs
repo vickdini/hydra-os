@@ -269,7 +269,8 @@ pub fn line(state: u64, mode: Mode, done: u64, total: u64) -> String {
         TORAM_ST_COPYING => format!("Copying {} into memory: {} of {} ({} %)", what, size_text(done), size_text(total), pct),
         TORAM_ST_VERIFYING => format!("Checking the copy in memory ({} %)", pct),
         TORAM_ST_ACTIVE if mode == Mode::Full => String::from("Hydra runs from memory: you can remove the USB stick"),
-        TORAM_ST_ACTIVE => String::from("The installer runs from memory; keep the USB stick in"),
+        // (wave25 GL review: the desktop is not in RAM; a pull freezes it)
+        TORAM_ST_ACTIVE => String::from("The installer runs from memory; the USB stick must stay in until the installer's last page"),
         TORAM_ST_FELL_BACK => String::from("The copy into memory did not work: Hydra runs from the USB stick"),
         _ => String::new(),
     }
@@ -326,6 +327,14 @@ pub struct MemDisk {
     lower_refused: core::cell::Cell<u32>,
     /// wave25 GL: slots a background copy still needs ([`MemDisk::set_reserve`]).
     reserve: u64,
+    /// wave25 GL review: a background copy given up over a stick that still answers: the
+    /// blocks it copied (not written) stay in RAM, and a write with no slot left takes the
+    /// slot of one of them ([`MemDisk::keep_clean`]).
+    evict: bool,
+    /// Those clean blocks (while `evict`), counted in [`MemDisk::room`].
+    clean: u64,
+    /// Where the next look for a clean block to give up starts.
+    evict_at: u64,
 }
 
 /// wave25 GL: the slot + 1 bits of a block table entry.
@@ -354,7 +363,7 @@ impl MemDisk {
     /// # Safety
     /// Both stay mapped and are used by nothing else while the disk is.
     pub unsafe fn new(table: *mut u32, data: *mut u8, total: u64, full: bool) -> Self {
-        Self { table, data, total, next: 0, free: Vec::new(), full, lower: None, limit: total, lower_failed: core::cell::Cell::new(false), lower_refused: core::cell::Cell::new(0), reserve: 0 }
+        Self { table, data, total, next: 0, free: Vec::new(), full, lower: None, limit: total, lower_failed: core::cell::Cell::new(false), lower_refused: core::cell::Cell::new(0), reserve: 0, evict: false, clean: 0, evict_at: 0 }
     }
 
     /// The RAM disk a previous instance of the server left (its table filled): the free
@@ -412,7 +421,8 @@ impl MemDisk {
     /// Slots it may still hand out (free ones first, then new ones up to the limit), less
     /// those a background copy still needs (wave25 GL).
     pub fn room(&self) -> u64 {
-        (self.total.min(self.limit).saturating_sub(self.next) + self.free.len() as u64).saturating_sub(self.reserve)
+        let clean = if self.evict && self.lower.is_some() { self.clean } else { 0 };
+        (self.total.min(self.limit).saturating_sub(self.next) + self.free.len() as u64 + clean).saturating_sub(self.reserve)
     }
 
     /// Whether a read from the stick below failed (it is taken as gone).
@@ -510,10 +520,16 @@ impl MemDisk {
     fn slot_for_write(&mut self, block: u64) -> Result<*mut u8, &'static str> {
         let raw = self.raw(block);
         if let Some(p) = self.ptr(block) {
+            if self.evict && raw & WRITTEN == 0 {
+                self.clean = self.clean.saturating_sub(1);
+            }
             self.set_entry(block, raw | WRITTEN);
             return Ok(p);
         }
-        let s = self.new_slot().ok_or(RAM_FULL)?;
+        let s = match self.new_slot() {
+            Some(s) => s,
+            None => self.evict_clean().ok_or(RAM_FULL)?,
+        };
         self.set_entry(block, (s + 1) as u32 | WRITTEN);
         // SAFETY: slot s < total
         Ok(unsafe { self.data.add(s as usize * BS) })
@@ -522,30 +538,19 @@ impl MemDisk {
     /// wave25 GL: copies blocks `first..first + n` from the stick below into RAM (those not
     /// in RAM yet: a block written meanwhile is never overwritten), reading them at once into
     /// `buf` (at least `n` blocks), retried [`READ_TRIES`] times. The number copied.
-    pub fn copy_from_lower(&mut self, first: u64, n: u64, buf: &mut [u8]) -> Result<u64, String> {
+    pub fn copy_from_lower(&mut self, first: u64, n: u64, buf: &mut [u8]) -> Result<u64, BgError> {
         if first + n > self.total || buf.len() < n as usize * BS {
-            return Err(format!("blocks {}..{} are past the RAM disk's end", first, first + n));
+            return Err(BgError::Bad(format!("blocks {}..{} are past the RAM disk's end", first, first + n)));
         }
-        let lower = self.lower.take().ok_or_else(|| String::from("there is no stick below the RAM disk"))?;
         let part = &mut buf[..n as usize * BS];
-        let mut res = Err("");
-        for _ in 0..READ_TRIES {
-            res = lower.read(first, part);
-            if res.is_ok() {
-                break;
-            }
-        }
-        self.lower = Some(lower);
-        if let Err(e) = res {
-            return Err(format!("the stick could not be read at block {} ({})", first, e));
-        }
+        self.read_lower(first, part)?;
         let mut copied = 0;
         for i in 0..n {
             let b = first + i;
             if self.holds(b) {
                 continue;
             }
-            let s = self.new_slot().ok_or_else(|| format!("no room in the RAM disk for block {}", b))?;
+            let s = self.new_slot().ok_or_else(|| BgError::Bad(format!("no room in the RAM disk for block {}", b)))?;
             let raw = self.raw(b);
             self.set_entry(b, (s + 1) as u32 | (raw & WRITTEN));
             // SAFETY: slot s < total, 4 KiB inside the mapping
@@ -553,6 +558,70 @@ impl MemDisk {
             copied += 1;
         }
         Ok(copied)
+    }
+
+    /// wave25 GL review: reads `part` from the stick below at `first` for a background copy:
+    /// retried [`READ_TRIES`] times while the stick answers; [`BgError::Gone`] at once when it
+    /// does not (pulled: no waiting on it, and reads of blocks not in RAM fail at once from
+    /// then on, until it answers again), [`BgError::Read`] when it answers but this read fails.
+    pub fn read_lower(&self, first: u64, part: &mut [u8]) -> Result<(), BgError> {
+        let l = self.lower.as_deref().ok_or_else(|| BgError::Bad(String::from("there is no stick below the RAM disk")))?;
+        if self.lower_failed.get() {
+            if !lower_answers(l) {
+                return Err(BgError::Gone(String::from("the USB stick does not answer (pulled)")));
+            }
+            self.lower_failed.set(false);
+        }
+        let mut last = "";
+        for _ in 0..READ_TRIES {
+            match l.read(first, part) {
+                Ok(()) => return Ok(()),
+                Err(e) => last = e,
+            }
+            if !lower_answers(l) {
+                self.lower_failed.set(true);
+                self.lower_refused.set(0);
+                return Err(BgError::Gone(format!("the USB stick does not answer (pulled; block {}: {})", first, last)));
+            }
+        }
+        Err(BgError::Read(format!("the stick could not be read at block {} ({})", first, last)))
+    }
+
+    /// wave25 GL review: takes the stick below as gone (another disk answered in its place):
+    /// reads of blocks not in RAM fail at once again.
+    pub fn set_lower_failed(&mut self) {
+        self.lower_failed.set(true);
+        self.lower_refused.set(0);
+    }
+
+    /// wave25 GL review: a background copy given up over a stick that answers: its clean
+    /// blocks stay in RAM (they read as on the stick) until a write needs their slots.
+    pub fn keep_clean(&mut self) {
+        self.clean = (0..self.total).filter(|&b| {
+            let raw = self.raw(b);
+            raw & SLOT_MASK != 0 && raw & WRITTEN == 0
+        }).count() as u64;
+        self.evict = true;
+    }
+
+    /// The slot of a clean block given up for a write (while [`MemDisk::keep_clean`] and the
+    /// stick is below: the block reads from the stick again).
+    fn evict_clean(&mut self) -> Option<u64> {
+        if !self.evict || self.lower.is_none() || self.total == 0 {
+            return None;
+        }
+        for k in 0..self.total {
+            let b = (self.evict_at + k) % self.total;
+            let raw = self.raw(b);
+            if raw & SLOT_MASK != 0 && raw & WRITTEN == 0 {
+                self.set_entry(b, 0);
+                self.evict_at = (b + 1) % self.total;
+                self.clean = self.clean.saturating_sub(1);
+                return Some(((raw & SLOT_MASK) - 1) as u64);
+            }
+        }
+        self.clean = 0;
+        None
     }
 
     /// wave25 GL: the background copy is done: every block in use is in RAM, the stick is no
@@ -653,6 +722,9 @@ impl MemDisk {
             let raw = self.raw(block);
             let e = raw & SLOT_MASK;
             if e != 0 {
+                if self.evict && raw & WRITTEN == 0 {
+                    self.clean = self.clean.saturating_sub(1);
+                }
                 self.set_entry(block, raw & WRITTEN);
                 self.free.push(e - 1);
             }
@@ -1257,6 +1329,44 @@ pub fn run(
 // - the blocks it did not reach are read from the stick again and compared ([`BgPhase::ReadBack`]).
 // So no block reaches "the stick can be removed" without having been checked.
 
+/// wave25 GL review: why a step of the background copy stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BgError {
+    /// The stick does not answer (pulled): the copy waits for it, what is in RAM stays.
+    Gone(String),
+    /// A read from the stick failed though it answers: tried again a few times, then the
+    /// copy is given up and what it copied stays in RAM.
+    Read(String),
+    /// What is in RAM cannot be kept (a block differs from its checksum or from the stick,
+    /// no room): given up, the copied blocks are forgotten.
+    Bad(String),
+}
+
+impl BgError {
+    /// The reason, as text.
+    pub fn text(&self) -> &str {
+        match self {
+            BgError::Gone(s) | BgError::Read(s) | BgError::Bad(s) => s,
+        }
+    }
+}
+
+impl From<String> for BgError {
+    fn from(s: String) -> Self {
+        BgError::Bad(s)
+    }
+}
+
+impl From<&str> for BgError {
+    fn from(s: &str) -> Self {
+        BgError::Bad(String::from(s))
+    }
+}
+
+/// wave25 GL review: failed reads of a stick that answers before the copy is given up (each
+/// after a wait: [`Step::Stalled`]).
+pub const READ_STALLS: u32 = 5;
+
 /// What [`Background::step`] says.
 #[derive(Debug)]
 pub enum Step {
@@ -1264,8 +1374,13 @@ pub enum Step {
     More,
     /// The pool is wholly in RAM and checked: the stick may be removed.
     Done(Stats),
-    /// Given up (the reason): the pool goes on over the stick.
-    Failed(String),
+    /// wave25 GL review: the stick did not answer ([`BgError::Gone`]) or a read failed
+    /// ([`BgError::Read`], fewer than [`READ_STALLS`] times in a row): nothing is lost, the
+    /// caller waits a while and steps again (the copy goes on where it stopped).
+    Stalled(BgError),
+    /// Given up: the pool goes on over the stick. [`BgError::Read`]: what was copied stays in
+    /// RAM ([`give_up_background`] with `drop` false); [`BgError::Bad`]: it is forgotten.
+    Failed(BgError),
 }
 
 /// The background copy's phase.
@@ -1309,6 +1424,13 @@ pub struct Background {
     rewalk: bool,
     /// Passes over the trees so far.
     pub passes: u32,
+    /// wave25 GL review: failed reads of an answering stick in a row.
+    read_fails: u32,
+    /// wave25 GL review: the stick's first block (its label) as at the start: a stick that
+    /// answers again after it was pulled must be this one (empty: not known).
+    label: Vec<u8>,
+    /// The stick did not answer at the last step.
+    gone: bool,
 }
 
 /// The most passes over the trees ([`Background`]); what they miss is read back.
@@ -1348,6 +1470,15 @@ impl Background {
             moved: 0,
             rewalk: false,
             passes: 0,
+            read_fails: 0,
+            label: {
+                let mut b = vec![0u8; BS];
+                match server.dmu.spa.vdev.mem_disk().map(|d| d.read_lower(0, &mut b)) {
+                    Some(Ok(())) => b,
+                    _ => Vec::new(),
+                }
+            },
+            gone: false,
         }
     }
 
@@ -1366,14 +1497,44 @@ impl Background {
     /// Does up to `budget` units of work (a unit: a run of up to [`COPY_RUN`] blocks copied or
     /// read back, or 64 blocks checked).
     pub fn step(&mut self, server: &mut super::server::ZfsServer, budget: u32, r: &mut dyn Report) -> Step {
+        if self.gone {
+            // wave25 GL review: back? And this stick (its label as at the start)?
+            let mut b = vec![0u8; BS];
+            let Some(mem) = server.dmu.spa.vdev.mem_disk() else { return Step::Failed(BgError::Bad(String::from("the pool no longer runs on the RAM disk"))) };
+            match mem.read_lower(0, &mut b) {
+                Ok(()) if self.label.is_empty() || b == self.label => self.gone = false,
+                Ok(()) => {
+                    if let Some(m) = server.dmu.spa.vdev.mem_disk_mut() {
+                        m.set_lower_failed();
+                    }
+                    return Step::Stalled(BgError::Gone(String::from("a disk answers that is not this USB stick")));
+                }
+                Err(e) => return Step::Stalled(e),
+            }
+        }
         match self.work(server, budget, r) {
             Ok(Some(s)) => Step::Done(s),
-            Ok(None) => Step::More,
+            Ok(None) => {
+                self.read_fails = 0;
+                Step::More
+            }
+            Err(e @ BgError::Gone(_)) => {
+                self.gone = true;
+                Step::Stalled(e)
+            }
+            Err(e @ BgError::Read(_)) => {
+                self.read_fails += 1;
+                if self.read_fails >= READ_STALLS {
+                    Step::Failed(e)
+                } else {
+                    Step::Stalled(e)
+                }
+            }
             Err(e) => Step::Failed(e),
         }
     }
 
-    fn work(&mut self, server: &mut super::server::ZfsServer, budget: u32, r: &mut dyn Report) -> Result<Option<Stats>, String> {
+    fn work(&mut self, server: &mut super::server::ZfsServer, budget: u32, r: &mut dyn Report) -> Result<Option<Stats>, BgError> {
         let mut units = 0;
         while units < budget {
             units += 1;
@@ -1412,7 +1573,13 @@ impl Background {
                             self.cursor = 0;
                             break;
                         };
-                        self.visit(server, &p)?;
+                        if let Err(e) = self.visit(server, &p) {
+                            // (a stick that did not answer: this block again next time)
+                            if !matches!(e, BgError::Bad(_)) {
+                                self.stack.push(p);
+                            }
+                            return Err(e);
+                        }
                     }
                     if self.stats.checked % PROGRESS_EVERY < 64 {
                         let held = server.dmu.spa.vdev.mem_disk().map_or(0, |d| d.held());
@@ -1430,9 +1597,9 @@ impl Background {
     }
 
     /// Copies the next run of blocks in use not in RAM; `false` when there is none left.
-    fn copy_next(&mut self, server: &mut super::server::ZfsServer) -> Result<bool, String> {
+    fn copy_next(&mut self, server: &mut super::server::ZfsServer) -> Result<bool, BgError> {
         let spa = &server.dmu.spa;
-        let Some(mem) = spa.vdev.mem_disk() else { return Err(String::from("the pool no longer runs on the RAM disk")) };
+        let Some(mem) = spa.vdev.mem_disk() else { return Err(BgError::Bad(String::from("the pool no longer runs on the RAM disk"))) };
         let total = mem.total();
         let mut b = self.cursor;
         let stop = b.saturating_add(SCAN_PER_STEP);
@@ -1458,11 +1625,11 @@ impl Background {
     }
 
     /// Checks the block `p` points to and notes what to follow from it.
-    fn visit(&mut self, server: &mut super::server::ZfsServer, p: &Ptr) -> Result<(), String> {
+    fn visit(&mut self, server: &mut super::server::ZfsServer, p: &Ptr) -> Result<(), BgError> {
         let b = p.bp.block;
         let total = server.dmu.spa.vdev.total_blocks;
         if b >= total {
-            return Err(format!("a block pointer names block {}, past the pool's end", b));
+            return Err(BgError::Bad(format!("a block pointer names block {}, past the pool's end", b)));
         }
         if self.seen.get(b) {
             return Ok(());
@@ -1492,7 +1659,7 @@ impl Background {
                 self.rewalk |= p.meta;
                 return Ok(());
             }
-            return Err(format!("block {} in memory does not match its checksum", b));
+            return Err(BgError::Bad(format!("block {} in memory does not match its checksum", b)));
         }
         self.seen.set(b);
         self.stats.checked += 1;
@@ -1513,8 +1680,8 @@ impl Background {
 
     /// Reads the next run of blocks in RAM that were neither checked nor written from the
     /// stick and compares; `false` when there is none left.
-    fn read_back_next(&mut self, server: &mut super::server::ZfsServer) -> Result<bool, String> {
-        let Some(mem) = server.dmu.spa.vdev.mem_disk() else { return Err(String::from("the pool no longer runs on the RAM disk")) };
+    fn read_back_next(&mut self, server: &mut super::server::ZfsServer) -> Result<bool, BgError> {
+        let Some(mem) = server.dmu.spa.vdev.mem_disk() else { return Err(BgError::Bad(String::from("the pool no longer runs on the RAM disk"))) };
         let total = mem.total();
         let want = |m: &MemDisk, seen: &Bits, b: u64| m.holds(b) && !seen.get(b) && !m.was_written(b);
         let mut b = self.cursor;
@@ -1534,21 +1701,13 @@ impl Background {
         while b + n < total && (n as usize) < COPY_RUN && want(mem, &self.seen, b + n) {
             n += 1;
         }
-        let lower = mem.lower().ok_or("there is no stick below the RAM disk")?;
         let part = &mut self.buf[..n as usize * BS];
-        let mut res = Err("");
-        for _ in 0..READ_TRIES {
-            res = lower.read(b, part);
-            if res.is_ok() {
-                break;
-            }
-        }
-        res.map_err(|e| format!("the stick could not be read at block {} ({})", b, e))?;
+        mem.read_lower(b, part)?;
         for i in 0..n {
             let p = mem.ptr(b + i).ok_or("RAM disk")?;
             // SAFETY: a slot is 4 KiB inside the mapping
             if unsafe { core::slice::from_raw_parts(p, BS) } != &part[i as usize * BS..(i as usize + 1) * BS] {
-                return Err(format!("block {} in memory differs from the stick", b + i));
+                return Err(BgError::Bad(format!("block {} in memory differs from the stick", b + i)));
             }
             self.seen.set(b + i);
         }
@@ -1560,7 +1719,7 @@ impl Background {
     /// The end: a last look for blocks in use not in RAM (allocated after the copy passed
     /// them and not written yet, or freed and taken again), each copied and read back; then
     /// the stick is let go.
-    fn finish(&mut self, server: &mut super::server::ZfsServer, r: &mut dyn Report) -> Result<Stats, String> {
+    fn finish(&mut self, server: &mut super::server::ZfsServer, r: &mut dyn Report) -> Result<Stats, BgError> {
         let total = server.dmu.spa.vdev.total_blocks;
         let mut check = vec![0u8; BS];
         for b in 0..total {
@@ -1570,17 +1729,16 @@ impl Background {
             }
             let mem = server.dmu.spa.vdev.mem_disk_mut().ok_or("RAM disk")?;
             mem.copy_from_lower(b, 1, &mut self.buf)?;
-            let lower = mem.lower().ok_or("there is no stick below the RAM disk")?;
-            lower.read(b, &mut check).map_err(|e| format!("the stick could not be read at block {} ({})", b, e))?;
+            mem.read_lower(b, &mut check)?;
             if check[..] != self.buf[..BS] || mem.ptr(b).map_or(true, |p| unsafe { core::slice::from_raw_parts(p, BS) } != &check[..]) {
-                return Err(format!("block {} read twice from the stick differs", b));
+                return Err(BgError::Bad(format!("block {} read twice from the stick differs", b)));
             }
             self.stats.late += 1;
             self.stats.copied += 1;
             self.stats.readback += 1;
         }
         if let Some(e) = r.test_failure() {
-            return Err(e);
+            return Err(BgError::Bad(e));
         }
         let mem = server.dmu.spa.vdev.mem_disk_mut().ok_or("RAM disk")?;
         mem.set_reserve(0);
@@ -1592,14 +1750,21 @@ impl Background {
     }
 }
 
-/// wave25 GL: a background copy given up (`why`): the pool goes on over the stick, the
-/// blocks only copied (not written) are forgotten so their slots go to the session's
-/// writes. Returns how many were forgotten.
-pub fn give_up_background(server: &mut super::server::ZfsServer) -> u64 {
+/// wave25 GL: a background copy given up: the pool goes on over the stick. `drop` (what is in
+/// RAM cannot be trusted: [`BgError::Bad`]): the blocks only copied (not written) are
+/// forgotten, so their slots go to the session's writes; else they stay in RAM and a write
+/// takes their slots only when there is no other ([`MemDisk::keep_clean`], wave25 GL
+/// review). Returns how many were forgotten.
+pub fn give_up_background(server: &mut super::server::ZfsServer, drop: bool) -> u64 {
     match server.dmu.spa.vdev.mem_disk_mut() {
         Some(d) => {
             d.set_reserve(0);
-            d.drop_clean()
+            if drop {
+                d.drop_clean()
+            } else {
+                d.keep_clean();
+                0
+            }
         }
         None => 0,
     }

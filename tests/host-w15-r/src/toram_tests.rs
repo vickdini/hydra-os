@@ -228,7 +228,7 @@ fn list_file_and_texts() {
     assert!(line(TORAM_ST_COPYING, Mode::Install, 1, 4).starts_with("Copying the installer"));
     assert_eq!(line(TORAM_ST_VERIFYING, Mode::Full, 3, 4), "Checking the copy in memory (75 %)");
     assert!(line(TORAM_ST_ACTIVE, Mode::Full, 0, 0).contains("remove the USB stick"));
-    assert!(line(TORAM_ST_ACTIVE, Mode::Install, 0, 0).contains("keep the USB stick"));
+    assert!(line(TORAM_ST_ACTIVE, Mode::Install, 0, 0).contains("USB stick must stay in"));
     assert!(line(TORAM_ST_FELL_BACK, Mode::Full, 0, 0).contains("from the USB stick"));
     assert_eq!(line(TORAM_ST_OFF, Mode::Off, 0, 0), "");
     assert_eq!(Mode::Full.code(), TORAM_MODE_FULL);
