@@ -14,3 +14,5 @@ doctest = false
 
 [dependencies]
 ruzstd = { version = "0.7.3", default-features = false }
+# w25-t: P-256 (LE Secure Connections in the host stack)
+p256 = { version = "0.13.2", default-features = false, features = ["arithmetic"] }

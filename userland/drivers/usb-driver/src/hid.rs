@@ -161,6 +161,9 @@ pub fn led_report(leds: u8) -> u8 {
 // wave12 CK: the most fields one Main item may declare (a descriptor's Report Count is
 // taken up to this; real devices use at most a few dozen)
 pub const MAX_REPORT_COUNT: u32 = 64;
+/// 25-T review 1 (m6): the most fields kept from one descriptor (descriptors now also come
+/// from /dev/uhid, written by any program that may open it; real devices have a few hundred).
+pub const MAX_FIELDS: usize = 1024;
 
 /// A value in a report: bit offset (after the report ID), size, logical range.
 #[derive(Clone, Copy)]
@@ -300,13 +303,13 @@ pub fn parse(desc: &[u8]) -> Option<Layout> {
                 };
                 for i in 0..g.count {
                     let usage = if let Some(lo) = umin {
-                        let u = lo + i;
+                        let u = lo.saturating_add(i);
                         if umax.map_or(false, |hi| u > hi) { 0 } else { u }
                     } else {
                         usages.get(i as usize).or(usages.last()).copied().unwrap_or(0)
                     };
                     let usage = if usage >> 16 == 0 { g.page << 16 | usage } else { usage };
-                    if !constant && variable {
+                    if !constant && variable && fields.len() < MAX_FIELDS {
                         fields.push((id, usage, Field { off: offsets[pos].1, size: g.size, min: g.min, max: g.max }, relative));
                     }
                     offsets[pos].1 = offsets[pos].1.saturating_add(g.size);
@@ -330,7 +333,7 @@ pub fn parse(desc: &[u8]) -> Option<Layout> {
                 uses_ids = true;
             }
             (1, 9) => g.count = raw.min(MAX_REPORT_COUNT), // wave12 CK: a hostile count stays small
-            (1, 10) => stack.push(g),
+            (1, 10) if stack.len() < 32 => stack.push(g), // (25-T review 1, m6: bounded)
             (1, 11) => g = stack.pop().unwrap_or(g),
             // Local items
             (2, 0) => usages.push(raw),
@@ -498,18 +501,18 @@ pub fn parse_consumer(desc: &[u8]) -> Option<Consumer> {
                 let page_of = |u: u32| if u >> 16 == 0 { g.page } else { u >> 16 };
                 if !constant && !variable {
                     let lo = umin.or(usages.first().copied()).unwrap_or(0);
-                    if page_of(lo) == 0x0C && g.size > 0 && g.size <= 16 {
+                    if page_of(lo) == 0x0C && g.size > 0 && g.size <= 16 && fields.len() < MAX_FIELDS {
                         fields.push((id, CField::Array { off: start, size: g.size, count: g.count, umin: lo & 0xFFFF, lmin: g.min }));
                     }
                 } else if !constant {
                     for i in 0..g.count {
                         let usage = if let Some(lo) = umin {
-                            let u = lo + i;
+                            let u = lo.saturating_add(i);
                             if umax.map_or(false, |hi| u > hi) { 0 } else { u }
                         } else {
                             usages.get(i as usize).or(usages.last()).copied().unwrap_or(0)
                         };
-                        if page_of(usage) == 0x0C && usage & 0xFFFF != 0 {
+                        if page_of(usage) == 0x0C && usage & 0xFFFF != 0 && fields.len() < MAX_FIELDS {
                             fields.push((id, CField::Var { off: start.saturating_add(i.saturating_mul(g.size)), size: g.size, usage: usage & 0xFFFF }));
                         }
                     }
@@ -533,7 +536,7 @@ pub fn parse_consumer(desc: &[u8]) -> Option<Consumer> {
                 uses_ids = true;
             }
             (1, 9) => g.count = raw.min(MAX_REPORT_COUNT), // wave12 CK: a hostile count stays small
-            (1, 10) => stack.push(g),
+            (1, 10) if stack.len() < 32 => stack.push(g), // (25-T review 1, m6: bounded)
             (1, 11) => g = stack.pop().unwrap_or(g),
             (2, 0) => usages.push(raw),
             (2, 1) => umin = Some(raw),

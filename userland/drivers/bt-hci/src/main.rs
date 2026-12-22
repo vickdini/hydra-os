@@ -39,9 +39,18 @@ mod fake;
 mod hci;
 mod host;
 mod l2cap;
+mod lepeer;
 mod mgmt;
+// w25-t: the fake devices' profiles
+mod obex;
+mod peer;
+mod rfcomm;
+mod rfpeer;
 mod rtl;
+mod sdp;
 mod sha256;
+mod smp;
+mod smpcrypto;
 mod usb;
 
 use alloc::format;
@@ -523,6 +532,16 @@ impl St {
                     break;
                 }
             }
+            // w25-t: the fake keyboard's "user" types the passkey the host shows (in a real
+            // pairing the person does)
+            if let Some((addr, pk)) = self.host.le_passkey.take() {
+                if addr == fake::DEVICES[fake::KEYBOARD].addr {
+                    f.keyboard_passkey(pk);
+                }
+            }
+            for l in core::mem::take(&mut f.log) {
+                println!("[bt] {}", l);
+            }
         } else if self.usb.is_some() {
             match poll_in() {
                 Ok((recs, failed)) => {
@@ -704,6 +723,53 @@ impl St {
                     self.host.dev_power(op == BT_OP_DEVUP).map(|_| (0, 0, 0))
                 }
             }
+            // w25-t: RFCOMM sockets take `struct sockaddr_rc` (family, address, channel)
+            BT_OP_L2_BIND if self.host.is_rc(id) => self.host.rc_bind(id, w[8]).map(|_| (0, 0, 0)),
+            BT_OP_L2_LISTEN if self.host.is_rc(id) => self.host.rc_listen(id, arg as usize).map(|_| (0, 0, 0)),
+            BT_OP_L2_CONNECT if self.host.is_rc(id) => {
+                let mut addr = [0u8; 6];
+                addr.copy_from_slice(&w[2..8]);
+                self.host.rc_connect(id, addr, w[8]).map(|_| (0, 0, 0))
+            }
+            BT_OP_L2_ACCEPT if self.host.is_rc(id) => match self.host.rc_accept(id) {
+                Ok(nid) => {
+                    if let Some(r) = self.host.rc_info(nid) {
+                        w[..10].copy_from_slice(&sockaddr_rc(&r.dst, r.channel));
+                    }
+                    Ok((nid as u64, 10, 0))
+                }
+                Err(e) => Err(e),
+            },
+            BT_OP_L2_NAME if self.host.is_rc(id) => match self.host.rc_info(id) {
+                Some(r) => {
+                    if arg == 0 {
+                        w[..10].copy_from_slice(&sockaddr_rc(&self.host.info.addr, r.channel));
+                        Ok((0, 10, 0))
+                    } else if r.state == host::RcState::Connected {
+                        w[..10].copy_from_slice(&sockaddr_rc(&r.dst, r.channel));
+                        Ok((0, 10, 0))
+                    } else {
+                        Err(107)
+                    }
+                }
+                None => Err(107),
+            },
+            BT_OP_L2_OPTS if self.host.is_rc(id) => {
+                if arg == 1 {
+                    self.host.l2_set_opts(id, 0, w[4], 0).map(|_| (0, 0, 0))
+                } else {
+                    match self.host.rc_info(id) {
+                        Some(r) => {
+                            w[0..2].copy_from_slice(&r.mtu.to_le_bytes());
+                            w[2..4].copy_from_slice(&r.mtu.to_le_bytes());
+                            w[4] = r.sec;
+                            w[5] = 0;
+                            Ok((0, 6, 0))
+                        }
+                        None => Err(9),
+                    }
+                }
+            }
             BT_OP_L2_BIND => {
                 let psm = u16::from_le_bytes([w[2], w[3]]);
                 let cid = u16::from_le_bytes([w[10], w[11]]);
@@ -712,9 +778,15 @@ impl St {
             BT_OP_L2_LISTEN => self.host.l2_listen(id, arg as usize).map(|_| (0, 0, 0)),
             BT_OP_L2_CONNECT => {
                 let psm = u16::from_le_bytes([w[2], w[3]]);
+                let cid = u16::from_le_bytes([w[10], w[11]]);
                 let mut addr = [0u8; 6];
                 addr.copy_from_slice(&w[4..10]);
-                self.host.l2_connect(id, addr, w[12], psm).map(|_| (0, 0, 0))
+                if psm == 0 && cid != 0 {
+                    // w25-t: a fixed channel (ATT) to an LE device
+                    self.host.l2_connect_fixed(id, addr, w[12], cid).map(|_| (0, 0, 0))
+                } else {
+                    self.host.l2_connect(id, addr, w[12], psm).map(|_| (0, 0, 0))
+                }
             }
             BT_OP_L2_ACCEPT => match self.host.l2_accept(id) {
                 Ok(nid) => {
@@ -750,7 +822,12 @@ impl St {
                             w[2..4].copy_from_slice(&l.omtu.to_le_bytes());
                             w[4] = l.sec;
                             w[5] = l.mode;
-                            Ok((0, 6, 0))
+                            // w25-t: a connected socket's link: its level and key size now
+                            // (BT_SECURITY reads them, as Linux)
+                            let (level, size) = self.host.l2_link_security(id).unwrap_or((0, 0));
+                            w[6] = level;
+                            w[7] = size;
+                            Ok((0, 8, 0))
                         }
                         None => Err(9),
                     }
@@ -781,6 +858,15 @@ impl St {
             Err(e) => reply([err(e), 0, 0, ready(&self.host)]),
         }
     }
+}
+
+/// w25-t: Linux's `struct sockaddr_rc` (10 bytes with its padding).
+fn sockaddr_rc(addr: &hci::Bdaddr, channel: u8) -> [u8; 10] {
+    let mut b = [0u8; 10];
+    b[0..2].copy_from_slice(&31u16.to_le_bytes());
+    b[2..8].copy_from_slice(addr);
+    b[8] = channel;
+    b
 }
 
 /// Linux's `struct sockaddr_l2` (14 bytes).
@@ -832,9 +918,11 @@ fn main(args: &[&str]) {
         nonce: sys::uptime_ticks() << 8 | 1,
     };
     if fake_mode {
-        st.fake = Some(fake::Fake::new());
+        let mut f = fake::Fake::new();
+        f.adopt_keys = true; // (w25-t)
+        st.fake = Some(f);
         st.host.attach("fake");
-        println!("[bt] serving endpoint {:#x}: Bluetooth service with its FAKE controller (test mode: 3 devices in range)", ENDPOINT_BT);
+        println!("[bt] serving endpoint {:#x}: Bluetooth service with its FAKE controller (test mode: 4 devices in range)", ENDPOINT_BT);
     } else {
         // Claims of an earlier instance go first
         let _ = call(MSG_USBDEV_RELEASE, [0, 0, 0, 0]);

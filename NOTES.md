@@ -896,3 +896,35 @@ Wave 25, group 25-W: PMKSA caching and Wi-Fi step W6 (power save, roaming, count
   - `tx_drained` waits for the completions, then needs 2 empty polls after a 20 ms step.
   - The gateway check is an RFC 5227 probe that must be answered from the router's MAC. `Lease` has `gw_mac`; ACKs need a snooped request xid; `dhcp_ack` validation is stricter.
   - A roam without a lease takes a new generation. A pmksa_miss without a passphrase drops the BSSID's entries (`Cache::remove_bssid`).
+
+## w25-t (wave 25, group 25-T: Bluetooth step 2; docs/bluetooth-plan.md 5b)
+- New in bt-hci (owned): `sdp.rs`, `peer.rs` (fake headset A2DP sink/AVRCP TG, fake phone A2DP source), `rfcomm.rs` +
+  `rfhost.rs` (RFCOMM sockets), `rfpeer.rs` + `obex.rs` (fake phone OPP), `smp.rs` + `smpcrypto.rs` (SMP; `p256`
+  crate, arithmetic feature), `lehost.rs` (LE central, ATT sockets, SMP, LTK/IRK), `lepeer.rs` (fake LE keyboard).
+  Vendor hooks on the fake controller: 0xFCF0 phone pushes a file, 0xFCF1 headset volume, 0xFCF2 keyboard types.
+  lx-net `bt.rs` (owned): RFCOMM, TIOCOUTQ/MSG_ERRQUEUE/SO_TIMESTAMPING, BT_SECURITY getsockopt with key size.
+- New kernel files: `src/compat/linux/uhid.rs` (/dev/uhid 10:239 for bluetoothd's HID over GATT) and
+  `uhid_xlate.rs` (pure; uses usb-driver's `hid.rs` by `#[path]`, so a change there must still build in the kernel
+  and in tests/host-w25-t).
+- Shared files:
+  - `src/ipc/protocol.rs`: block "w25-t" (BT_K_RFCOMM 3).
+  - `src/compat/linux/mod.rs` (`uhid`, `uhid_xlate` after rfkill), `chardev.rs` (10:239 open, `// w25-t`),
+    `devices.rs` (`uhid_node`: /dev/uhid 0600 root, /sys/devices/virtual/misc/uhid, /sys/class/misc/uhid,
+    /sys/dev/char/10:239).
+  - `tests/host-t28/src/lib.rs`: stub `uhid` module (MINOR, RDEV, open -> error) for chardev.rs.
+  - `tests/host-w24-t`: lib.rs includes smp/smpcrypto/lepeer, Cargo `p256`; `pairing_fails_for_absent_device` now
+    expects CONNECT_FAILED for the LE sensor (LE pairing exists now).
+  - `userland/hydra-logind/hydra-session` (shared with 25-S): `start_bluetoothd` only: the lock records the boot
+    (`boot` = boot_id) and a lock of another boot is stale (/run outlives reboots on Hydra; bluetoothd did not start
+    after a restart); takeovers judged under `/run/bluetooth/hydra-supervisor.take` (the move-and-put-back could give
+    two supervisors; a stale .take is cleared and that start goes on). Review 2: the stale .take is claimed by `mv`
+    to `.take.<pid>` first (one winner); a lock without `boot` (old script) is stale when its pid file predates
+    this boot (mtime < now - uptime - 5).
+  - `userland/drivers/usb-driver/src/hid.rs` (review 1, m6): `lo.saturating_add(i)`, `MAX_FIELDS` 1024, Push depth
+    32 (descriptors from /dev/uhid are untrusted).
+- Deploy: new kernel + drivers; rerun `tools/bluetooth/install-bluetooth.sh` (adds bluez-obexd,
+  libspa-0.2-bluetooth, WirePlumber drop-in `/etc/wireplumber/wireplumber.conf.d/90-hydra-bluetooth.conf`,
+  and the session-bus override `/usr/local/share/dbus-1/services/org.bluez.obex.service` starting obexd through
+  the wrapper `/usr/lib/hydra-bluetooth/obexd`: without irmc/pbap while evolution-source-registry is missing).
+- New host tests: `tests/host-w25-t` (cargo test, in host_tests_all); `tools/bluetooth/test-bluetooth-scripts.sh`
+  (root, WSL ok) gained the lock cases.

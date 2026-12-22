@@ -17,7 +17,11 @@
 //!   bluetoothd's btio sets (`BT_SECURITY`, `L2CAP_OPTIONS`, `L2CAP_LM`, `BT_DEFER_SETUP`,
 //!   `BT_FLUSHABLE`, `BT_POWER`, `BT_MODE`, `BT_RCVMTU`/`BT_SNDMTU`, `BT_PHY`,
 //!   `L2CAP_CONNINFO`).
-//! - Other protocols (RFCOMM, SCO, BNEP, HIDP...) are refused with `EPROTONOSUPPORT`
+//! - w25-t: `BTPROTO_RFCOMM` (`SOCK_STREAM`): the same calls with `struct sockaddr_rc`
+//!   (family, address, channel); options `RFCOMM_LM`, `RFCOMM_CONNINFO`, `BT_SECURITY`,
+//!   `BT_DEFER_SETUP` (as on Linux, the first read of an accepted socket of a deferring
+//!   listener returns 0: btio's `bt_io_accept` reads one byte to accept).
+//! - Other protocols (SCO, BNEP, HIDP...) are refused with `EPROTONOSUPPORT`
 //!   (bluetoothd's plugins for them then stay off).
 //!
 //! Readiness: the service's doorbell reaches the main thread as [`NOTIFY_LX_BT`]
@@ -59,6 +63,8 @@ const EALREADY: i64 = -114;
 const AF_BLUETOOTH: u16 = 31;
 const BTPROTO_L2CAP: u64 = 0;
 const BTPROTO_HCI: u64 = 1;
+/// w25-t
+const BTPROTO_RFCOMM: u64 = 3;
 const SOCK_STREAM: u32 = 1;
 const SOCK_DGRAM: u32 = 2;
 const SOCK_RAW: u32 = 3;
@@ -85,6 +91,8 @@ pub fn clamp_filter(f: &mut [u8; 16]) {
 const SOL_SOCKET: u64 = 1;
 const SOL_HCI: u64 = 0;
 const SOL_L2CAP: u64 = 6;
+/// w25-t
+const SOL_RFCOMM: u64 = 18;
 const SOL_BLUETOOTH: u64 = 274;
 
 /// `HCI_CHANNEL_*`, `HCI_DEV_NONE`.
@@ -107,6 +115,15 @@ const HCIGETAUTHINFO: u64 = 0x8004_48D7;
 const HCISETSCAN: u64 = 0x4004_48DD;
 const HCIINQUIRY: u64 = 0x8004_48F0;
 const FIONREAD: u64 = 0x541B;
+/// w25-t: `TIOCOUTQ`: on a Bluetooth socket Linux answers the free room of the send buffer
+/// (`sk_sndbuf - sk_wmem_alloc`); PipeWire's A2DP sink takes `SO_SNDBUF` minus it as unsent.
+const TIOCOUTQ: u64 = 0x5411;
+/// w25-t: the send buffer `SO_SNDBUF` reports.
+const SNDBUF: u32 = 212_992;
+/// w25-t: `MSG_ERRQUEUE` (no error queue: no transmit timestamps).
+const MSG_ERRQUEUE: u64 = 0x2000;
+/// w25-t: `SO_TIMESTAMPING` (refused: PipeWire then measures with TIOCOUTQ).
+const SO_TIMESTAMPING: u64 = 37;
 
 /// One socket.
 struct Bt {
@@ -142,6 +159,8 @@ struct St {
     imtu: u16,
     /// A stream socket's unread rest of an SDU.
     rest: Vec<u8>,
+    /// w25-t: accepted from a listener with `BT_DEFER_SETUP`: the first read returns 0.
+    deferred: bool,
     /// The service went (or restarted): every call fails.
     dead: bool,
     shut: bool,
@@ -207,14 +226,17 @@ pub fn socket(cx: &Cx) -> i64 {
         BTPROTO_L2CAP if matches!(ty, SOCK_SEQPACKET | SOCK_STREAM | SOCK_DGRAM) => {}
         BTPROTO_L2CAP if ty == SOCK_RAW && !cx.has_cap(CAP_NET_RAW) => return EPERM,
         BTPROTO_L2CAP => return ESOCKTNOSUPPORT,
+        BTPROTO_RFCOMM if ty == SOCK_STREAM => {}
+        BTPROTO_RFCOMM => return ESOCKTNOSUPPORT,
         _ => return EPROTONOSUPPORT,
     }
     let mut far = 0u32;
     let mut nonce = 0u64;
     let mut ready = BT_POLL_OUT as u32;
-    if proto == BTPROTO_L2CAP {
+    if proto != BTPROTO_HCI {
         let flags = (cx.has_cap(CAP_NET_ADMIN) as u64) * BT_F_ADMIN | (cx.has_cap(CAP_NET_RAW) as u64) * BT_F_RAW;
-        match req(MSG_BT_OPEN, [BT_K_L2CAP, ty as u64, flags, cx.c.tgid], &[], 0) {
+        let kind = if proto == BTPROTO_RFCOMM { BT_K_RFCOMM } else { BT_K_L2CAP };
+        match req(MSG_BT_OPEN, [kind, ty as u64, flags, cx.c.tgid], &[], 0) {
             Ok((a, _)) => match errno(a[0]) {
                 Some(e) => return e,
                 None => {
@@ -395,6 +417,11 @@ impl Bt {
         self.far.load(Ordering::Acquire)
     }
 
+    /// w25-t: the size of this protocol's socket address (`sockaddr_l2` or `sockaddr_rc`).
+    fn addr_len(&self) -> usize {
+        if self.proto == BTPROTO_RFCOMM { 10 } else { 14 }
+    }
+
     fn ctl(&self, op: u64, arg: u64, input: &[u8], out: usize) -> Result<([u64; 4], Vec<u8>), i64> {
         let r = sreq(self, MSG_BT_CTL, [self.far() as u64, op, arg, 0], input, out)?;
         match errno(r.0[0]) {
@@ -530,6 +557,23 @@ impl Bt {
         prog.wait(None)
     }
 
+    /// w25-t: whether the socket is connected; a background connect (EINPROGRESS) that the
+    /// service finished (writable, no error) counts from now on. bluetoothd's AVCTP asks
+    /// `getpeername` right after poll said writable, without a second `connect`.
+    fn settle_connect(&self) -> bool {
+        let mut st = self.st.lock();
+        if st.connected {
+            return true;
+        }
+        let bits = self.ready.load(Ordering::Acquire);
+        if st.connecting && bits & BT_POLL_OUT as u32 != 0 && bits & (BT_POLL_ERR | BT_POLL_HUP) as u32 == 0 {
+            st.connecting = false;
+            st.connected = true;
+            return true;
+        }
+        false
+    }
+
     fn take_error(&self) -> i64 {
         match self.ctl(BT_OP_ERROR, 0, &[], 0) {
             Ok((a, _)) => -(a[2] as i64),
@@ -538,10 +582,10 @@ impl Bt {
     }
 
     fn accept(&self, cx: &Cx, prog: &mut Prog) -> Out {
-        if self.proto != BTPROTO_L2CAP {
+        if self.proto == BTPROTO_HCI {
             return Out::Done(EOPNOTSUPP);
         }
-        let (r, peer) = match self.ctl(BT_OP_L2_ACCEPT, 0, &[], 14) {
+        let (r, mut peer) = match self.ctl(BT_OP_L2_ACCEPT, 0, &[], 14) {
             Ok(x) => x,
             Err(EAGAIN) if cx.nonblock() => return Out::Done(EAGAIN),
             Err(EAGAIN) => return prog.wait(None),
@@ -555,9 +599,10 @@ impl Bt {
                 return Out::Done(e);
             }
         };
-        let (imtu, sec) = {
+        peer.truncate(self.addr_len());
+        let (imtu, sec, deferred) = {
             let st = self.st.lock();
-            (st.imtu, st.sec)
+            (st.imtu, st.sec, st.defer != 0)
         };
         let s = Arc::new(Bt {
             slot,
@@ -566,7 +611,7 @@ impl Bt {
             far: AtomicU32::new(far),
             nonce: AtomicU64::new(self.nonce.load(Ordering::Acquire)),
             ready: AtomicU32::new(BT_POLL_OUT as u32),
-            st: YLock::new(St { power: 1, flushable: 1, sec, imtu, connected: true, ..St::default() }),
+            st: YLock::new(St { power: 1, flushable: 1, sec, imtu, connected: true, deferred, ..St::default() }),
         });
         SOCKS.lock().insert(slot, s);
         refresh(slot, false);
@@ -609,6 +654,9 @@ impl Bt {
 
     /// The next packet (or a stream socket's bytes): `Ok(Some((bytes, whole length)))`.
     fn recv(&self, cx: &Cx, cap: usize, flags: u64) -> Result<Option<(Vec<u8>, usize)>, i64> {
+        if flags & MSG_ERRQUEUE != 0 {
+            return Err(EAGAIN); // (w25-t: the error queue is always empty)
+        }
         let peek = flags & MSG_PEEK != 0;
         {
             let mut st = self.st.lock();
@@ -621,6 +669,13 @@ impl Bt {
                 return Ok(Some((d, n)));
             }
             if st.dead {
+                return Ok(Some((Vec::new(), 0)));
+            }
+            if st.deferred {
+                // w25-t: Linux accepts a deferred channel at its first read, which returns 0
+                if !peek {
+                    st.deferred = false;
+                }
                 return Ok(Some((Vec::new(), 0)));
             }
         }
@@ -663,11 +718,11 @@ impl Bt {
             let (dev, ch) = self.st.lock().hci.unwrap_or((DEV_NONE, CH_RAW));
             return put_addr(cx, cx.args[1], cx.args[2], &sockaddr_hci(dev, ch));
         }
-        if peer && !self.st.lock().connected {
+        if peer && !self.settle_connect() {
             return ENOTCONN;
         }
         match self.ctl(BT_OP_L2_NAME, peer as u64, &[], 14) {
-            Ok((_, d)) => put_addr(cx, cx.args[1], cx.args[2], &d),
+            Ok((_, d)) => put_addr(cx, cx.args[1], cx.args[2], &d[..self.addr_len()]),
             Err(e) => e,
         }
     }
@@ -684,7 +739,7 @@ impl Bt {
             (SOL_SOCKET, 3) => self.ty.to_le_bytes().to_vec(),
             (SOL_SOCKET, 39) => (AF_BLUETOOTH as u32).to_le_bytes().to_vec(),
             (SOL_SOCKET, 38) => (self.proto as u32).to_le_bytes().to_vec(),
-            (SOL_SOCKET, 7) | (SOL_SOCKET, 8) => 212_992u32.to_le_bytes().to_vec(),
+            (SOL_SOCKET, 7) | (SOL_SOCKET, 8) => SNDBUF.to_le_bytes().to_vec(),
             (SOL_SOCKET, 12) => 0u32.to_le_bytes().to_vec(),
             (SOL_SOCKET, 30) => (st.listening as u32).to_le_bytes().to_vec(),
             (SOL_HCI, 1) if self.proto == BTPROTO_HCI => st.data_dir.to_le_bytes().to_vec(),
@@ -717,6 +772,20 @@ impl Bt {
             }
             (SOL_L2CAP, 2) if self.proto == BTPROTO_L2CAP => alloc::vec![0u8; 6],
             (SOL_L2CAP, 3) if self.proto == BTPROTO_L2CAP => lm_of(st.sec).to_le_bytes().to_vec(),
+            // w25-t: RFCOMM_CONNINFO, RFCOMM_LM
+            (SOL_RFCOMM, 2) if self.proto == BTPROTO_RFCOMM => alloc::vec![0u8; 6],
+            (SOL_RFCOMM, 3) if self.proto == BTPROTO_RFCOMM => lm_of(st.sec).to_le_bytes().to_vec(),
+            // (w25-t: a connected L2CAP socket's link level and key size, as Linux: GATT
+            // reads it to see what an ATT error needs)
+            (SOL_BLUETOOTH, 4) if self.proto == BTPROTO_L2CAP && self.far() != 0 => {
+                let sec = st.sec;
+                drop(st);
+                let v = match self.ctl(BT_OP_L2_OPTS, 0, &[], 8) {
+                    Ok((_, d)) if d.len() >= 8 && d[6] != 0 => alloc::vec![d[6], d[7]],
+                    _ => alloc::vec![sec, 0],
+                };
+                return put_int(cx, val, lenp, &v);
+            }
             (SOL_BLUETOOTH, 4) => alloc::vec![st.sec, 16],
             (SOL_BLUETOOTH, 7) => st.defer.to_le_bytes().to_vec(),
             (SOL_BLUETOOTH, 8) => st.flushable.to_le_bytes().to_vec(),
@@ -742,6 +811,7 @@ impl Bt {
     fn setsockopt(&self, cx: &Cx) -> i64 {
         let (level, opt, val, len) = (cx.args[1], cx.args[2], cx.args[3], cx.args[4]);
         match (level, opt) {
+            (SOL_SOCKET, SO_TIMESTAMPING) => ENOPROTOOPT,
             (SOL_SOCKET, _) => 0,
             (SOL_HCI, 2) if self.proto == BTPROTO_HCI => {
                 let d = match cx.copy_in(val, (len as usize).min(16)) {
@@ -788,7 +858,7 @@ impl Bt {
                 self.push_opts(&st);
                 0
             }
-            (SOL_L2CAP, 3) if self.proto == BTPROTO_L2CAP => match get_u32(cx, val, len) {
+            (SOL_L2CAP, 3) | (SOL_RFCOMM, 3) if (level == SOL_L2CAP) == (self.proto == BTPROTO_L2CAP) && self.proto != BTPROTO_HCI => match get_u32(cx, val, len) {
                 Ok(lm) => {
                     let mut st = self.st.lock();
                     st.sec = if lm & 0x20 != 0 { 3 } else if lm & 0x04 != 0 { 2 } else { 1 };
@@ -856,6 +926,10 @@ impl Bt {
                 FIONREAD => {
                     let n = self.st.lock().rest.len() as u32;
                     if cx.copy_out(arg, &n.to_le_bytes()).is_err() { EFAULT } else { 0 }
+                }
+                TIOCOUTQ => {
+                    // (packets go to the service at once: the whole buffer is free)
+                    if cx.copy_out(arg, &SNDBUF.to_le_bytes()).is_err() { EFAULT } else { 0 }
                 }
                 _ => ENOTTY,
             };
@@ -947,7 +1021,7 @@ pub fn call(cx: &Cx, prog: &mut Prog) -> Out {
         49 => s.bind(cx),
         42 => return s.connect(cx, prog),
         50 => {
-            if s.proto != BTPROTO_L2CAP {
+            if s.proto == BTPROTO_HCI {
                 EOPNOTSUPP
             } else {
                 match s.ctl(BT_OP_L2_LISTEN, a[1].min(128), &[], 0) {
@@ -966,7 +1040,7 @@ pub fn call(cx: &Cx, prog: &mut Prog) -> Out {
         54 => s.setsockopt(cx),
         48 => {
             s.st.lock().shut = true;
-            if s.proto == BTPROTO_L2CAP && s.far() != 0 {
+            if s.proto != BTPROTO_HCI && s.far() != 0 {
                 let _ = s.ctl(BT_OP_SHUTDOWN, a[1], &[], 0);
             }
             0

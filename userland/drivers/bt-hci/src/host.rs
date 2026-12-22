@@ -35,6 +35,23 @@ use crate::hci::{self, Bdaddr};
 use crate::l2cap;
 use crate::mgmt as m;
 
+// w25-t: RFCOMM sockets (a child module: it uses the host's private parts)
+#[path = "rfhost.rs"]
+mod rfhost;
+pub use rfhost::{Rc, RcState, RfSession};
+// w25-t: LE links, ATT sockets, SMP
+#[path = "lehost.rs"]
+mod lehost;
+#[allow(unused_imports)]
+pub use lehost::{Irk, Ltk, Smp, SmpState};
+#[allow(unused_imports)]
+pub use lehost::{LE_CREATE_CONN, LE_START_ENC};
+/// w25-t: LE HCI numbers (the fake controller answers them).
+pub mod lehost_ev {
+    #[allow(unused_imports)]
+    pub use super::lehost::{EV_KEY_REFRESH as KEY_REFRESH, LE_CONN_UPDATE as CONN_UPDATE, LE_CREATE_CONN_CANCEL as CREATE_CONN_CANCEL, LE_EV_CONN_COMPLETE as CONN_COMPLETE, LE_EV_CONN_UPDATE as CONN_UPDATE_COMPLETE, LE_LTK_NEG_REPLY as LTK_NEG_REPLY, LTK_AUTH, LTK_P256_AUTH, LTK_P256_DEBUG, LTK_P256_UNAUTH, LTK_UNAUTH};
+}
+
 const EPERM: i32 = 1;
 const EIO: i32 = 5;
 const EAGAIN: i32 = 11;
@@ -44,6 +61,7 @@ const EINVAL: i32 = 22;
 const EMSGSIZE: i32 = 90;
 const EOPNOTSUPP: i32 = 95;
 const EADDRINUSE: i32 = 98;
+const EISCONN: i32 = 106;
 const ENOTCONN: i32 = 107;
 const ETIMEDOUT: i32 = 110;
 const ECONNREFUSED: i32 = 111;
@@ -273,11 +291,16 @@ pub struct L2 {
     pub deadline: u64,
     /// The peer asked for this channel (its Connection Request waits for the security).
     pub incoming: bool,
+    /// w25-t: an RFCOMM session's channel (internal: no socket of a program).
+    pub rf: bool,
+    /// 25-T review 1 (m3): opened with CAP_NET_ADMIN (bluetoothd): its LE connects may use
+    /// the link slots kept for trusted callers.
+    pub admin: bool,
 }
 
 impl L2 {
     fn new(ty: u8) -> L2 {
-        L2 { ty, state: L2State::Open, psm: 0, fixed_cid: 0, src_type: 0, dst: [0; 6], dst_type: 0, scid: 0, dcid: 0, handle: 0, imtu: l2cap::DEFAULT_MTU, omtu: l2cap::DEFAULT_MTU, sec: 1, mode: 0, conf: 0, ident: 0, accept: VecDeque::new(), backlog: 0, deadline: 0, incoming: false }
+        L2 { ty, state: L2State::Open, psm: 0, fixed_cid: 0, src_type: 0, dst: [0; 6], dst_type: 0, scid: 0, dcid: 0, handle: 0, imtu: l2cap::DEFAULT_MTU, omtu: l2cap::DEFAULT_MTU, sec: 1, mode: 0, conf: 0, ident: 0, accept: VecDeque::new(), backlog: 0, deadline: 0, incoming: false, rf: false, admin: false }
     }
 }
 
@@ -288,6 +311,8 @@ pub enum Kind {
     Monitor,
     Control { trusted: bool },
     L2(L2),
+    /// w25-t: an RFCOMM socket.
+    Rc(Rc),
 }
 
 /// A socket's far end.
@@ -391,11 +416,22 @@ pub struct Conn {
     pub ks_pending: bool,
     /// A link key for this link only (the key table was full of bonded keys).
     pub link_key: Option<LinkKey>,
+    /// w25-t: an LE link, its peer's mgmt address type (1 public, 2 random).
+    pub le: bool,
+    pub addr_ty: u8,
+    /// w25-t: LE Create Connection was sent for it.
+    pub le_asked: bool,
+    /// LE: a trusted caller asked for this link (served first by `le_next_connect`).
+    pub le_trusted: bool,
+    /// w25-t: an LE pairing in progress.
+    pub smp: Option<alloc::boxed::Box<Smp>>,
+    /// w25-t: the key LE Start Encryption uses: (level type, size).
+    pub le_enc_key: Option<(u8, u8)>,
 }
 
 impl Conn {
     fn new(handle: u16, addr: Bdaddr, outgoing: bool, now: u64) -> Conn {
-        Conn { handle, addr, up: false, outgoing, pairing: None, encrypted: false, authenticated: false, announced: false, rx: l2cap::Rx::default(), ident: 1, idle_since: None, disc_reply: Vec::new(), created: now, key_ty: None, want_mitm: false, auth_pending: false, enc_pending: false, mitm_tried: false, key_size: None, ks_pending: false, link_key: None }
+        Conn { handle, addr, up: false, outgoing, pairing: None, encrypted: false, authenticated: false, announced: false, rx: l2cap::Rx::default(), ident: 1, idle_since: None, disc_reply: Vec::new(), created: now, key_ty: None, want_mitm: false, auth_pending: false, enc_pending: false, mitm_tried: false, key_size: None, ks_pending: false, link_key: None, le: false, addr_ty: m::ADDR_BREDR, le_asked: false, le_trusted: false, smp: None, le_enc_key: None }
     }
 
     /// The security level this link gives now.
@@ -524,6 +560,27 @@ pub struct Host {
     /// `SET_POWERED` replies waiting for the end of the init sequence.
     power_wait: Vec<u32>,
     pub rfkill_changed: bool,
+    /// w25-t: RFCOMM sessions.
+    pub rf_sessions: Vec<RfSession>,
+    /// w25-t: BR/EDR devices that may connect while the adapter is not connectable
+    /// (`ADD_DEVICE` action 1: bluetoothd adds its bonded devices).
+    pub accept_list: Vec<Bdaddr>,
+    /// w25-t: LE: stored long-term keys and identity resolving keys.
+    pub ltks: Vec<Ltk>,
+    pub irks: Vec<Irk>,
+    /// w25-t: LE ACL packets (when the controller has LE buffers of its own).
+    le_aclq: VecDeque<Vec<u8>>,
+    le_credits: u16,
+    /// w25-t: the LE connect under way (address, give-up time), its cancel sent.
+    le_creating: Option<(Bdaddr, u64)>,
+    le_cancel_sent: bool,
+    /// w25-t: auto-connect devices (`ADD_DEVICE` action 2) and the background scan.
+    pub le_auto: Vec<(Bdaddr, u8)>,
+    le_bg_scanning: bool,
+    /// w25-t: the last passkey this side showed (the fake keyboard "types" it).
+    pub le_passkey: Option<(Bdaddr, u32)>,
+    /// w25-t: Secure Connections only (`SET_SECURE_CONN` 2).
+    pub sc_only: bool,
 }
 
 impl Default for Host {
@@ -581,7 +638,7 @@ impl Host {
             state: AdState::None,
             info: Info::default(),
             bus: String::new(),
-            settings: m::S_BREDR | m::S_SSP | m::S_LE,
+            settings: m::S_BREDR | m::S_SSP | m::S_LE | m::S_SECURE_CONN,
             name: Vec::from(&b"Hydra"[..]),
             short_name: Vec::new(),
             class: [0; 3],
@@ -606,6 +663,18 @@ impl Host {
             n: Counters::default(),
             power_wait: Vec::new(),
             rfkill_changed: false,
+            rf_sessions: Vec::new(),
+            accept_list: Vec::new(),
+            ltks: Vec::new(),
+            irks: Vec::new(),
+            le_aclq: VecDeque::new(),
+            le_credits: 0,
+            le_creating: None,
+            le_cancel_sent: false,
+            le_auto: Vec::new(),
+            le_bg_scanning: false,
+            le_passkey: None,
+            sc_only: false,
         }
     }
 
@@ -636,6 +705,10 @@ impl Host {
         self.pending = None;
         self.credits = 1;
         self.aclq.clear();
+        self.le_aclq.clear();
+        self.le_creating = None;
+        self.le_cancel_sent = false;
+        self.le_bg_scanning = false;
         self.conns.clear();
         self.devices.clear();
         self.disc = None;
@@ -654,9 +727,12 @@ impl Host {
         self.cmdq.clear();
         self.pending = None;
         self.aclq.clear();
+        self.le_aclq.clear();
+        self.le_creating = None;
+        self.le_bg_scanning = false;
         for c in core::mem::take(&mut self.conns) {
             if c.announced {
-                let mut p = Vec::from(&m::addr_info(&c.addr, m::ADDR_BREDR)[..]);
+                let mut p = Vec::from(&Self::conn_ai(&c)[..]);
                 p.push(0);
                 self.mgmt_event(m::EV_DEVICE_DISCONNECTED, 0, &p, None);
             }
@@ -678,6 +754,10 @@ impl Host {
                     l.state = L2State::Closed;
                     true
                 }
+                Kind::Rc(r) if !matches!(r.state, RcState::Open | RcState::Bound | RcState::Listen) => {
+                    r.state = RcState::Closed;
+                    true
+                }
                 _ => false,
             };
             if hup {
@@ -691,6 +771,11 @@ impl Host {
         }
         for id in core::mem::take(&mut self.power_wait) {
             self.mgmt_reply_status(id, m::OP_SET_POWERED, 0, m::INVALID_INDEX);
+        }
+        // w25-t: the RFCOMM sessions' channels went with the controller
+        for s in core::mem::take(&mut self.rf_sessions) {
+            self.socks.remove(&s.l2);
+            self.dirty.remove(&s.l2);
         }
         self.rfkill_changed = true;
     }
@@ -727,12 +812,24 @@ impl Host {
                 return Some(h4);
             }
         }
+        // w25-t: LE buffers
+        if self.le_credits > 0 {
+            if let Some(a) = self.le_aclq.pop_front() {
+                self.le_credits -= 1;
+                self.n.acl_tx += 1;
+                self.monitor(MON_ACL_TX, &a);
+                let mut h4 = Vec::with_capacity(1 + a.len());
+                h4.push(hci::PKT_ACL);
+                h4.extend_from_slice(&a);
+                return Some(h4);
+            }
+        }
         None
     }
 
     /// Whether anything waits for the controller.
     pub fn tx_waiting(&self) -> bool {
-        (self.pending.is_none() && self.credits > 0 && !self.cmdq.is_empty()) || (self.acl_credits > 0 && !self.aclq.is_empty())
+        (self.pending.is_none() && self.credits > 0 && !self.cmdq.is_empty()) || (self.acl_credits > 0 && !self.aclq.is_empty()) || (self.le_credits > 0 && !self.le_aclq.is_empty())
     }
 
     /// A packet from the controller (`ty` [`hci::PKT_EVENT`] or [`hci::PKT_ACL`]; no type
@@ -791,7 +888,11 @@ impl Host {
                 self.new_settings(None);
             }
         }
-        let idle: Vec<u16> = self.conns.iter().filter(|c| c.up && c.pairing.is_none() && c.idle_since.is_some_and(|t| now >= t + IDLE_MS)).map(|c| c.handle).collect();
+        // (w25-t: a link with a socket on it is never idle, whatever set idle_since: the ATT
+        // child of an auto-connected LE link was dropped after 5 s, bluetoothd's accept then
+        // failed (ENOTCONN) and the bonded keyboard reconnected in a loop)
+        let busy = self.busy_links();
+        let idle: Vec<u16> = self.conns.iter().filter(|c| c.up && c.pairing.is_none() && c.idle_since.is_some_and(|t| now >= t + IDLE_MS) && !busy.contains(&c.handle)).map(|c| c.handle).collect();
         for h in idle {
             if let Some(c) = self.conn_mut(h) {
                 c.idle_since = None;
@@ -805,10 +906,21 @@ impl Host {
         for a in stale {
             self.conn_failed(a, hci::ERR_CONN_TIMEOUT);
         }
-        let late: Vec<(u32, bool)> = self.socks.iter().filter_map(|(id, s)| match &s.kind {
-            Kind::L2(l) if matches!(l.state, L2State::Link | L2State::Secure | L2State::Connecting | L2State::Config) && now >= l.deadline => Some((*id, l.state == L2State::Secure && l.incoming)),
+        // (w25-t: an ATT socket waiting for its link's security is not a channel request: at
+        // its deadline it goes on at the level the link has, as when SMP ends)
+        let att_late: Vec<u16> = self.socks.values().filter_map(|s| match &s.kind {
+            Kind::L2(l) if l.state == L2State::Secure && l.fixed_cid != 0 && now >= l.deadline => Some(l.handle),
             _ => None,
         }).collect();
+        for h in att_late {
+            self.att_secure_done(h);
+        }
+        let late: Vec<(u32, bool)> = self.socks.iter().filter_map(|(id, s)| match &s.kind {
+            Kind::L2(l) if matches!(l.state, L2State::Link | L2State::Secure | L2State::Connecting | L2State::Config) && !(l.fixed_cid != 0 && l.state == L2State::Secure) && now >= l.deadline => Some((*id, l.state == L2State::Secure && l.incoming)),
+            _ => None,
+        }).collect();
+        self.rc_tick();
+        self.le_tick();
         for (id, incoming_secure) in late {
             if incoming_secure {
                 // (24-T review 2: the peer's pending request gets its answer, the listener
@@ -854,8 +966,14 @@ impl Host {
             hci::EV_NUM_COMP_PKTS => {
                 let n = p.first().copied().unwrap_or(0) as usize;
                 for i in 0..n {
+                    let h = u16_at(p, 1 + 4 * i);
                     let k = u16_at(p, 1 + 4 * i + 2);
-                    self.acl_credits = self.acl_credits.saturating_add(k).min(self.info.acl_pkts.max(1));
+                    // (w25-t: LE links have their own buffers when the controller says so)
+                    if self.info.le_pkts > 0 && self.conns.iter().any(|c| c.handle == h && c.le) {
+                        self.le_credits = self.le_credits.saturating_add(k).min(self.info.le_pkts as u16);
+                    } else {
+                        self.acl_credits = self.acl_credits.saturating_add(k).min(self.info.acl_pkts.max(1));
+                    }
                 }
             }
             hci::EV_INQUIRY_RESULT => {
@@ -1015,6 +1133,13 @@ impl Host {
                 let h = u16_at(p, 1);
                 self.auth_complete(h, status);
             }
+            hci::EV_ENCRYPT_CHANGE if self.is_le(u16_at(p, 1)) => {
+                let on = p.get(3).is_some_and(|&e| e != 0);
+                self.le_encrypt_change(u16_at(p, 1), p.first().copied().unwrap_or(0xFF), on);
+            }
+            lehost::EV_KEY_REFRESH if self.is_le(u16_at(p, 1)) => {
+                self.le_encrypt_change(u16_at(p, 1), p.first().copied().unwrap_or(0xFF), true);
+            }
             hci::EV_ENCRYPT_CHANGE => {
                 let h = u16_at(p, 1);
                 let ok = p.first() == Some(&0);
@@ -1031,11 +1156,7 @@ impl Host {
                     self.secure_done(h, true);
                 }
             }
-            hci::EV_LE_META => {
-                if p.first() == Some(&hci::LE_ADV_REPORT) {
-                    self.le_reports(&p[1..]);
-                }
-            }
+            hci::EV_LE_META => self.le_meta(p),
             hci::EV_HARDWARE_ERROR => {
                 let c = p.first().copied().unwrap_or(0);
                 self.say(alloc::format!("the controller reports hardware error {:#04x}", c));
@@ -1070,6 +1191,7 @@ impl Host {
             hci::LE_READ_BUFFER_SIZE => {
                 self.info.le_mtu = u16_at(r, 1);
                 self.info.le_pkts = r.get(3).copied().unwrap_or(0);
+                self.le_credits = self.info.le_pkts as u16;
             }
             hci::LE_READ_LOCAL_FEATURES => self.info.le_features = bytes(r, 1),
             _ => {}
@@ -1099,6 +1221,12 @@ impl Host {
                 let addr: Bdaddr = bytes(&c.params, 0);
                 self.name_failed(addr);
             }
+            // w25-t
+            lehost::LE_CREATE_CONN => self.le_create_refused(status),
+            lehost::LE_START_ENC => {
+                let h = u16_at(&c.params, 0);
+                self.le_encrypt_change(h, status, false);
+            }
             hci::INQUIRY => {
                 if self.disc.is_some_and(|d| d.phase == Phase::Inquiry) {
                     self.disc_next(Phase::Inquiry);
@@ -1118,6 +1246,9 @@ impl Host {
             self.cmdq.clear();
             self.say(String::from("the controller refused HCI_Reset: not used"));
             return;
+        }
+        if status == 0xFF && c.opcode == lehost::LE_CREATE_CONN {
+            self.le_create_refused(hci::ERR_CONN_TIMEOUT);
         }
         if status == 0xFF && c.opcode == hci::CREATE_CONN {
             let addr: Bdaddr = bytes(&c.params, 0);
@@ -1153,7 +1284,7 @@ impl Host {
             self.cmd(hci::LE_READ_BUFFER_SIZE, &[], Why::None);
             self.cmd(hci::LE_READ_LOCAL_FEATURES, &[], Why::None);
         } else {
-            self.settings &= !m::S_LE;
+            self.settings &= !(m::S_LE | m::S_SECURE_CONN);
         }
         if !self.info.ssp() {
             self.settings &= !m::S_SSP;
@@ -1209,7 +1340,8 @@ impl Host {
             return 0;
         }
         let mut b = 0;
-        if self.settings & m::S_CONNECTABLE != 0 {
+        // (w25-t: devices bluetoothd lets in with ADD_DEVICE keep page scan on, as Linux)
+        if self.settings & m::S_CONNECTABLE != 0 || !self.accept_list.is_empty() {
             b |= 2;
         }
         if self.settings & m::S_DISCOVERABLE != 0 {
@@ -1278,6 +1410,7 @@ impl Host {
             self.settings |= m::S_POWERED;
             self.power_on_cmds(Why::Reply { sock, op: m::OP_SET_POWERED, data: Data::Settings });
             self.say(String::from("hci0: powered on"));
+            self.le_bg_scan(); // w25-t
         } else {
             self.power_off();
             self.cmd(hci::WRITE_SCAN_ENABLE, &[0], Why::Reply { sock, op: m::OP_SET_POWERED, data: Data::Settings });
@@ -1294,6 +1427,14 @@ impl Host {
                 Phase::Names => {}
             }
             self.mgmt_event(m::EV_DISCOVERING, 0, &[d.ty, 0], None);
+        }
+        // w25-t: the background scan and an LE connect under way
+        if core::mem::take(&mut self.le_bg_scanning) {
+            self.cmd(hci::LE_SET_SCAN_ENABLE, &[0, 0], Why::None);
+        }
+        if self.le_creating.is_some() && !self.le_cancel_sent {
+            self.le_cancel_sent = true;
+            self.cmd(lehost::LE_CREATE_CONN_CANCEL, &[], Why::None);
         }
         let handles: Vec<u16> = self.conns.iter().filter(|c| c.up).map(|c| c.handle).collect();
         for h in handles {
@@ -1354,6 +1495,10 @@ impl Host {
             d.name_tried = false;
         }
         if le {
+            // (w25-t: the background scan gives way to the discovery's active one)
+            if core::mem::take(&mut self.le_bg_scanning) {
+                self.cmd(hci::LE_SET_SCAN_ENABLE, &[0, 0], Why::None);
+            }
             self.le_scan_on();
             self.disc = Some(Discovery { ty, phase: Phase::Le, until: self.now + if bredr { LE_SCAN_MS } else { 2 * LE_SCAN_MS } });
         } else {
@@ -1416,6 +1561,7 @@ impl Host {
                 if let Some(d) = self.disc.take() {
                     self.mgmt_event(m::EV_DISCOVERING, 0, &[d.ty, 0], None);
                 }
+                self.le_bg_scan(); // w25-t
             }
         }
     }
@@ -1432,6 +1578,7 @@ impl Host {
         }
         self.mgmt_complete(sock, m::OP_STOP_DISCOVERY, 0, m::SUCCESS, &[d.ty]);
         self.mgmt_event(m::EV_DISCOVERING, 0, &[d.ty, 0], None);
+        self.le_bg_scan(); // w25-t
     }
 
     fn remember(&mut self, r: Remote) -> usize {
@@ -1664,12 +1811,13 @@ impl Host {
     fn conn_failed(&mut self, addr: Bdaddr, status: u8) {
         let Some(i) = self.conns.iter().position(|c| c.addr == addr && !c.up) else { return };
         let c = self.conns.remove(i);
+        let ai = Self::conn_ai(&c);
         if let Some(pr) = c.pairing {
             if let Some(sock) = pr.sock {
-                self.mgmt_complete(sock, m::OP_PAIR_DEVICE, 0, m::CONNECT_FAILED, &m::addr_info(&addr, m::ADDR_BREDR));
+                self.mgmt_complete(sock, m::OP_PAIR_DEVICE, 0, m::CONNECT_FAILED, &ai);
             }
         } else {
-            let mut q = Vec::from(&m::addr_info(&addr, m::ADDR_BREDR)[..]);
+            let mut q = Vec::from(&ai[..]);
             q.push(mgmt_status(status));
             self.mgmt_event(m::EV_CONNECT_FAILED, 0, &q, None);
         }
@@ -1687,7 +1835,7 @@ impl Host {
         let addr: Bdaddr = bytes(p, 0);
         let class: [u8; 3] = bytes(p, 6);
         let link = p.get(9).copied().unwrap_or(1);
-        if link != 1 || !self.powered() || self.settings & m::S_CONNECTABLE == 0 {
+        if link != 1 || !self.powered() || (self.settings & m::S_CONNECTABLE == 0 && !self.accept_list.contains(&addr)) {
             let mut q = Vec::from(&addr[..]);
             q.push(hci::ERR_REJ_BAD_ADDR);
             self.cmd(hci::REJECT_CONN, &q, Why::None);
@@ -1724,16 +1872,17 @@ impl Host {
         let reason = p.get(3).copied().unwrap_or(0);
         let Some(i) = self.conns.iter().position(|c| c.up && c.handle == h) else { return };
         let c = self.conns.remove(i);
+        let ai = Self::conn_ai(&c);
         if let Some(pr) = c.pairing {
             if let Some(sock) = pr.sock {
-                self.mgmt_complete(sock, m::OP_PAIR_DEVICE, 0, m::DISCONNECTED, &m::addr_info(&c.addr, m::ADDR_BREDR));
+                self.mgmt_complete(sock, m::OP_PAIR_DEVICE, 0, m::DISCONNECTED, &ai);
             }
         }
         for sock in &c.disc_reply {
-            self.mgmt_complete(*sock, m::OP_DISCONNECT, 0, m::SUCCESS, &m::addr_info(&c.addr, m::ADDR_BREDR));
+            self.mgmt_complete(*sock, m::OP_DISCONNECT, 0, m::SUCCESS, &ai);
         }
         if c.announced {
-            let mut q = Vec::from(&m::addr_info(&c.addr, m::ADDR_BREDR)[..]);
+            let mut q = Vec::from(&ai[..]);
             q.push(disconn_reason(reason));
             self.mgmt_event(m::EV_DEVICE_DISCONNECTED, 0, &q, None);
         }
@@ -1744,6 +1893,9 @@ impl Host {
         }).collect();
         for id in gone {
             self.l2_fail(id, ECONNRESET);
+        }
+        if c.le {
+            self.le_bg_scan(); // (w25-t: an auto-connect device may come back)
         }
     }
 
@@ -1758,7 +1910,9 @@ impl Host {
             return;
         }
         if ty != m::ADDR_BREDR {
-            self.mgmt_complete(sock, m::OP_PAIR_DEVICE, 0, m::NOT_SUPPORTED, &ai);
+            // w25-t: LE (SMP)
+            let io = p.get(7).copied().unwrap_or(0x03);
+            self.le_pair(sock, addr, ty, io);
             return;
         }
         let io = p.get(7).copied().unwrap_or(0x03);
@@ -1927,6 +2081,10 @@ impl Host {
     /// Makes link `h` reach level `need`: authentication (with MITM for high), then
     /// encryption. The waiting channels go on in [`Host::secure_done`].
     fn secure_link(&mut self, h: u16, need: u8) {
+        if self.is_le(h) {
+            self.le_secure(h, need); // w25-t
+            return;
+        }
         let Some(c) = self.conn_mut(h) else { return };
         if need >= 3 {
             c.want_mitm = true;
@@ -1977,9 +2135,13 @@ impl Host {
         // with MITM, before the channels are refused)
         let retry = settled && !failed && !c.mitm_tried && !c.key_ty.is_some_and(key_authenticated);
         let waiting: Vec<(u32, u8, bool)> = self.socks.iter().filter_map(|(id, s)| match &s.kind {
-            Kind::L2(l) if l.state == L2State::Secure && l.handle == h => Some((*id, Self::need_level(l), l.incoming)),
+            Kind::L2(l) if l.state == L2State::Secure && l.handle == h && l.fixed_cid == 0 => Some((*id, Self::need_level(l), l.incoming)),
             _ => None,
         }).collect();
+        // w25-t: ATT sockets that raised the LE link's security
+        if failed || settled {
+            self.att_secure_done(h);
+        }
         for (id, need, incoming) in waiting {
             if level >= need {
                 if incoming {
@@ -2006,6 +2168,8 @@ impl Host {
                 }
             }
         }
+        // w25-t: RFCOMM channels waiting for this link's security
+        self.rc_secure_done(h, failed);
     }
 
     /// An incoming channel that never became the listener's: gone from its accept queue.
@@ -2030,6 +2194,10 @@ impl Host {
             return;
         };
         let ai = m::addr_info(&addr, ty);
+        if ty != m::ADDR_BREDR {
+            self.le_user_answer(sock, op, addr, p); // w25-t
+            return;
+        }
         if self.conn_by_addr(&addr).is_none() {
             self.mgmt_complete(sock, op, 0, m::NOT_CONNECTED, &ai);
             return;
@@ -2085,9 +2253,18 @@ impl Host {
     }
 
     fn acl_send(&mut self, h: u16, frame: &[u8]) {
-        let mtu = (self.info.acl_mtu as usize).clamp(27, 1021);
+        // (w25-t: LE links: the LE buffers if the controller has them, and "start, not
+        // automatically flushable" first fragments)
+        let le = self.conns.iter().any(|c| c.up && c.handle == h && c.le);
+        let own = le && self.info.le_pkts > 0;
+        let mtu = if own { (self.info.le_mtu as usize).clamp(27, 1021) } else { (self.info.acl_mtu as usize).clamp(27, 1021) };
         for (pb, part) in l2cap::fragment(frame, mtu) {
-            self.aclq.push_back(hci::acl(h, pb, part));
+            let pb = if le && pb == 2 { 0 } else { pb };
+            if own {
+                self.le_aclq.push_back(hci::acl(h, pb, part));
+            } else {
+                self.aclq.push_back(hci::acl(h, pb, part));
+            }
         }
         if let Some(c) = self.conn_mut(h) {
             c.idle_since = None;
@@ -2115,22 +2292,33 @@ impl Host {
     /// Socket `id`'s connection failed (or went): `err`, hang-up.
     fn l2_fail(&mut self, id: u32, err: i32) {
         let Some(s) = self.socks.get_mut(&id) else { return };
+        let mut rf = false;
         if let Kind::L2(l) = &mut s.kind {
             l.state = L2State::Closed;
+            rf = l.rf;
         }
         s.err = err;
         s.hup = true;
         self.dirty.insert(id);
+        if rf {
+            // w25-t: an RFCOMM session's channel: its data channels end
+            self.rf_chan_gone(id, err);
+        }
         self.links_idle();
+    }
+
+    /// The links that carry an L2CAP socket (connected, or on its way there).
+    fn busy_links(&self) -> Vec<u16> {
+        self.socks.values().filter_map(|s| match &s.kind {
+            Kind::L2(l) if matches!(l.state, L2State::Secure | L2State::Connecting | L2State::Config | L2State::Connected) => Some(l.handle),
+            _ => None,
+        }).collect()
     }
 
     /// Links without channels or pairing start their idle time.
     fn links_idle(&mut self) {
         let now = self.now;
-        let busy: Vec<u16> = self.socks.values().filter_map(|s| match &s.kind {
-            Kind::L2(l) if matches!(l.state, L2State::Secure | L2State::Connecting | L2State::Config | L2State::Connected) => Some(l.handle),
-            _ => None,
-        }).collect();
+        let busy = self.busy_links();
         for c in self.conns.iter_mut().filter(|c| c.up) {
             if !busy.contains(&c.handle) && c.pairing.is_none() && c.idle_since.is_none() {
                 c.idle_since = Some(now);
@@ -2154,6 +2342,12 @@ impl Host {
         let Some(c) = self.conns.iter_mut().find(|c| c.up && c.handle == h) else { return };
         let Some(f) = c.rx.push(pb, data) else { return };
         let Some((cid, payload)) = l2cap::parse_frame(&f) else { return };
+        let le = c.le;
+        if le {
+            let p = payload.to_vec();
+            self.le_fixed_in(h, cid, &p); // w25-t
+            return;
+        }
         if cid == l2cap::CID_SIGNALING {
             let cmds: Vec<(u8, u8, Vec<u8>)> = l2cap::parse_sigs(payload).into_iter().map(|(c, i, d)| (c, i, d.to_vec())).collect();
             for (code, ident, d) in cmds {
@@ -2165,6 +2359,12 @@ impl Host {
             return; // (LE fixed channels: not in step 1)
         }
         let Some(id) = self.l2_by_scid(h, cid) else { return };
+        // w25-t: an RFCOMM session's frames
+        if matches!(self.socks.get(&id).map(|s| &s.kind), Some(Kind::L2(l)) if l.rf && l.state == L2State::Connected) {
+            let p = payload.to_vec();
+            self.rf_in(id, &p);
+            return;
+        }
         let level = self.conns.iter().find(|c| c.up && c.handle == h).map_or(1, |c| c.level());
         let imtu = match self.l2_mut(id) {
             // (24-T review 1, M3: nothing on a channel whose link fell below its level)
@@ -2186,19 +2386,31 @@ impl Host {
                     return;
                 }
                 let listener = self.socks.iter().find(|(_, s)| matches!(&s.kind, Kind::L2(l) if l.state == L2State::Listen && l.psm == psm)).map(|(id, _)| *id);
-                let Some(lid) = listener else {
+                // w25-t: PSM 3 is RFCOMM's (an internal channel, while some RFCOMM socket
+                // listens; one session per link)
+                let rf_in = psm == crate::rfcomm::PSM && listener.is_none() && self.rf_listening() && !self.rf_sessions.iter().any(|x| self.rf_handle_of(x.l2) == Some(h));
+                if listener.is_none() && !rf_in {
                     self.l2_sig(h, l2cap::CONN_RSP, ident, &l2cap::conn_rsp(0, rscid, l2cap::CR_BAD_PSM, 0));
                     return;
-                };
+                }
+                let lid = listener.unwrap_or(0);
                 let full = self.l2_mut(lid).is_some_and(|l| l.accept.len() >= l.backlog.max(1));
                 if full || self.socks.len() >= SOCKS_MAX {
                     self.l2_sig(h, l2cap::CONN_RSP, ident, &l2cap::conn_rsp(0, rscid, l2cap::CR_NO_MEM, 0));
                     return;
                 }
                 let addr = self.conns.iter().find(|c| c.up && c.handle == h).map_or([0; 6], |c| c.addr);
-                let mut l = match self.l2_mut(lid) {
-                    Some(l) => l.clone(),
-                    None => return,
+                let mut l = if rf_in {
+                    let mut t = L2::new(5);
+                    t.psm = psm;
+                    t.rf = true;
+                    t.state = L2State::Listen;
+                    t
+                } else {
+                    match self.l2_mut(lid) {
+                        Some(l) => l.clone(),
+                        None => return,
+                    }
                 };
                 l.accept.clear();
                 l.state = L2State::Config;
@@ -2233,8 +2445,10 @@ impl Host {
                     return;
                 }
                 let nid = self.new_sock(Kind::L2(l));
-                if let Some(pl) = self.l2_mut(lid) {
-                    pl.accept.push_back(nid);
+                if !rf_in {
+                    if let Some(pl) = self.l2_mut(lid) {
+                        pl.accept.push_back(nid);
+                    }
                 }
                 self.l2_sig(h, l2cap::CONN_RSP, ident, &l2cap::conn_rsp(scid, rscid, l2cap::CR_SUCCESS, 0));
                 let ci = self.next_ident(h);
@@ -2341,7 +2555,19 @@ impl Host {
         let Some(l) = self.l2_mut(id) else { return };
         if l.state == L2State::Config && l.conf == 3 {
             l.state = L2State::Connected;
+            let rf = l.rf;
             self.dirty.insert(id);
+            if rf {
+                self.rf_chan_up(id); // w25-t
+            }
+        }
+    }
+
+    /// w25-t: the link handle of an internal L2CAP channel.
+    fn rf_handle_of(&self, id: u32) -> Option<u16> {
+        match self.socks.get(&id).map(|s| &s.kind) {
+            Some(Kind::L2(l)) => Some(l.handle),
+            _ => None,
         }
     }
 
@@ -2433,14 +2659,21 @@ impl Host {
                 if !matches!(ty, 1 | 2 | 5) {
                     return Err(EINVAL);
                 }
-                Ok(self.new_sock(Kind::L2(L2::new(ty))))
+                let mut l = L2::new(ty);
+                l.admin = admin;
+                Ok(self.new_sock(Kind::L2(l)))
             }
+            // w25-t: RFCOMM (stream sockets)
+            3 => Ok(self.new_sock(Kind::Rc(Rc::new()))),
             _ => Err(EINVAL),
         }
     }
 
     /// Closes a socket's far end.
     pub fn close(&mut self, id: u32) {
+        if self.is_rc(id) {
+            self.rc_close(id); // w25-t
+        }
         self.l2_disconnect(id);
         if let Some(s) = self.socks.remove(&id) {
             if let Kind::L2(l) = s.kind {
@@ -2468,12 +2701,13 @@ impl Host {
     pub fn poll(&self, id: u32) -> u32 {
         let Some(s) = self.socks.get(&id) else { return POLL_ERR | POLL_HUP };
         let mut b = 0;
-        let ready_in = !s.rx.is_empty() || matches!(&s.kind, Kind::L2(l) if !l.accept.is_empty());
+        let ready_in = !s.rx.is_empty() || matches!(&s.kind, Kind::L2(l) if !l.accept.is_empty()) || matches!(&s.kind, Kind::Rc(r) if r.accept.iter().any(|k| matches!(self.socks.get(k).map(|c| &c.kind), Some(Kind::Rc(c)) if c.state == RcState::Connected)));
         if ready_in {
             b |= POLL_IN;
         }
         let out = match &s.kind {
             Kind::L2(l) => l.state == L2State::Connected,
+            Kind::Rc(r) => r.state == RcState::Connected && r.txq_bytes < rfhost::RC_TXQ_MAX,
             Kind::Monitor => false,
             _ => true,
         };
@@ -2491,6 +2725,11 @@ impl Host {
 
     /// The sockets whose readiness may have changed, with their bits now.
     pub fn take_dirty(&mut self, max: usize) -> Vec<(u32, u32)> {
+        // (w25-t: RFCOMM sessions' internal channels belong to no program)
+        let internal: Vec<u32> = self.dirty.iter().copied().filter(|id| matches!(self.socks.get(id).map(|s| &s.kind), Some(Kind::L2(l)) if l.rf)).collect();
+        for id in &internal {
+            self.dirty.remove(id);
+        }
         let ids: Vec<u32> = self.dirty.iter().take(max).copied().collect();
         for id in &ids {
             self.dirty.remove(id);
@@ -2541,6 +2780,7 @@ impl Host {
                 }
             }
             Kind::Monitor => Err(EINVAL),
+            Kind::Rc(_) => self.rc_send(id, data),
             Kind::L2(l) => {
                 if l.state != L2State::Connected {
                     return Err(ENOTCONN);
@@ -2571,6 +2811,9 @@ impl Host {
             Some(p) => {
                 if !peek {
                     self.dirty.insert(id);
+                    if self.is_rc(id) {
+                        self.rc_credit_check(id); // w25-t
+                    }
                 }
                 Ok(p)
             }
@@ -2616,6 +2859,10 @@ impl Host {
 
     /// L2CAP bind: `psm`, fixed `cid`, source address type.
     pub fn l2_bind(&mut self, id: u32, psm: u16, cid: u16, src_type: u8) -> Result<(), i32> {
+        // w25-t: PSM 3 is RFCOMM's (as on Linux with its RFCOMM module)
+        if psm == crate::rfcomm::PSM {
+            return Err(EADDRINUSE);
+        }
         if psm != 0 && self.socks.iter().any(|(i, s)| *i != id && matches!(&s.kind, Kind::L2(l) if l.psm == psm && l.state == L2State::Listen && l.src_type == src_type)) {
             return Err(EADDRINUSE);
         }
@@ -2711,6 +2958,13 @@ impl Host {
     }
 
     pub fn l2_set_opts(&mut self, id: u32, imtu: u16, sec: u8, mode: u8) -> Result<(), i32> {
+        if let Some(r) = self.rc_mut(id) {
+            // w25-t: an RFCOMM socket's security level
+            if (1..=4).contains(&sec) {
+                r.sec = sec;
+            }
+            return Ok(());
+        }
         let l = self.l2_mut(id).ok_or(EINVAL)?;
         if imtu >= 48 {
             l.imtu = imtu;
@@ -2719,10 +2973,14 @@ impl Host {
             l.sec = sec;
         }
         l.mode = mode;
+        self.att_raise(id); // w25-t: BT_SECURITY on a connected ATT socket
         Ok(())
     }
 
     pub fn shutdown(&mut self, id: u32) {
+        if self.is_rc(id) {
+            self.rc_close(id); // w25-t
+        }
         self.l2_disconnect(id);
         if let Some(s) = self.socks.get_mut(&id) {
             s.hup = true;
@@ -2875,7 +3133,7 @@ impl Host {
     fn supported(&self) -> u32 {
         let mut s = m::SUPPORTED;
         if !self.info.le() {
-            s &= !m::S_LE;
+            s &= !(m::S_LE | m::S_SECURE_CONN);
         }
         if !self.info.ssp() {
             s &= !m::S_SSP;
@@ -3143,7 +3401,22 @@ impl Host {
                 self.say(alloc::format!("{} link key(s) loaded", n));
                 self.mgmt_complete(sock, op, 0, m::SUCCESS, &[]);
             }
-            m::OP_LOAD_LONG_TERM_KEYS | m::OP_LOAD_IRKS | m::OP_LOAD_CONN_PARAM | m::OP_SET_DEVICE_ID | m::OP_SET_APPEARANCE => {
+            // w25-t: LE keys
+            m::OP_LOAD_LONG_TERM_KEYS => self.load_ltks(sock, p),
+            m::OP_LOAD_IRKS => self.load_irks(sock, p),
+            m::OP_SET_SECURE_CONN => {
+                if p.is_empty() || val > 2 {
+                    self.mgmt_reply_status(sock, op, 0, m::INVALID_PARAMS);
+                    return;
+                }
+                self.sc_only = val == 2;
+                let ch = set(self, m::S_SECURE_CONN, val != 0);
+                self.mgmt_reply_data(sock, op, Data::Settings);
+                if ch {
+                    self.new_settings(Some(sock));
+                }
+            }
+            m::OP_LOAD_CONN_PARAM | m::OP_SET_DEVICE_ID | m::OP_SET_APPEARANCE => {
                 self.mgmt_complete(sock, op, 0, m::SUCCESS, &[]);
             }
             m::OP_SET_IO_CAPABILITY => {
@@ -3165,13 +3438,40 @@ impl Host {
                         d.name_known = known;
                     }
                 }
+                // w25-t: the accept list (BR/EDR, action 1 "allow incoming connection")
+                let before = self.accept_list.len();
+                if op == m::OP_ADD_DEVICE && t == m::ADDR_BREDR && p.get(7) == Some(&1) && !self.accept_list.contains(&a) && self.accept_list.len() < KEYS_MAX {
+                    self.accept_list.push(a);
+                }
+                if op == m::OP_REMOVE_DEVICE {
+                    if a == [0; 6] {
+                        self.accept_list.clear();
+                    } else {
+                        self.accept_list.retain(|x| *x != a);
+                    }
+                }
+                if (before == 0) != self.accept_list.is_empty() && self.powered() {
+                    self.write_scan(Why::None);
+                }
+                // w25-t: LE auto-connect (action 2; 0 and 1 are not auto-connect for LE)
+                if t != m::ADDR_BREDR && (op == m::OP_ADD_DEVICE || op == m::OP_REMOVE_DEVICE) {
+                    if op == m::OP_REMOVE_DEVICE && a == [0; 6] {
+                        self.le_auto.clear();
+                    } else {
+                        self.le_auto.retain(|x| *x != (a, t));
+                    }
+                    if op == m::OP_ADD_DEVICE && p.get(7) == Some(&2) && self.le_auto.len() < KEYS_MAX {
+                        self.le_auto.push((a, t));
+                    }
+                    self.le_bg_scan();
+                }
                 self.mgmt_complete(sock, op, 0, m::SUCCESS, &m::addr_info(&a, t));
             }
             m::OP_GET_CONNECTIONS => {
-                let up: Vec<Bdaddr> = self.conns.iter().filter(|c| c.up).map(|c| c.addr).collect();
+                let up: Vec<[u8; 7]> = self.conns.iter().filter(|c| c.up).map(Self::conn_ai).collect();
                 let mut v = Vec::from(&(up.len() as u16).to_le_bytes()[..]);
                 for a in up {
-                    v.extend_from_slice(&m::addr_info(&a, m::ADDR_BREDR));
+                    v.extend_from_slice(&a);
                 }
                 self.mgmt_complete(sock, op, 0, m::SUCCESS, &v);
             }
@@ -3181,7 +3481,7 @@ impl Host {
                     return;
                 };
                 let mut v = Vec::from(&m::addr_info(&a, t)[..]);
-                let up = t == m::ADDR_BREDR && self.conns.iter().any(|c| c.up && c.addr == a);
+                let up = self.conns.iter().any(|c| c.up && c.addr == a && (c.le == (t != m::ADDR_BREDR)));
                 v.extend_from_slice(&[0, 0, 0]);
                 self.mgmt_complete(sock, op, 0, if up { m::SUCCESS } else { m::NOT_CONNECTED }, &v);
             }
@@ -3191,7 +3491,7 @@ impl Host {
                     return;
                 };
                 let ai = m::addr_info(&a, t);
-                match self.conns.iter().position(|c| c.up && c.addr == a && t == m::ADDR_BREDR) {
+                match self.conns.iter().position(|c| c.up && c.addr == a && (c.le == (t != m::ADDR_BREDR))) {
                     Some(i) => {
                         self.conns[i].disc_reply.push(sock);
                         let h = self.conns[i].handle;
@@ -3235,8 +3535,18 @@ impl Host {
                     return;
                 };
                 let ai = m::addr_info(&a, t);
-                let had = self.keys.iter().any(|k| k.addr == a) && t == m::ADDR_BREDR;
-                self.keys.retain(|k| k.addr != a);
+                let had = if t == m::ADDR_BREDR {
+                    let had = self.keys.iter().any(|k| k.addr == a);
+                    self.keys.retain(|k| k.addr != a);
+                    had
+                } else {
+                    // w25-t: an LE device's keys
+                    let had = self.ltks.iter().any(|k| k.addr == a) || self.irks.iter().any(|k| k.addr == a);
+                    self.ltks.retain(|k| k.addr != a);
+                    self.irks.retain(|k| k.addr != a);
+                    self.le_auto.retain(|x| x.0 != a);
+                    had
+                };
                 if !had {
                     self.mgmt_complete(sock, op, 0, m::NOT_PAIRED, &ai);
                     return;

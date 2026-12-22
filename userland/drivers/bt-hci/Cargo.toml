@@ -8,3 +8,5 @@ description = "Hydra Bluetooth service (step 1 of docs/bluetooth-plan.md): USB H
 hydra-rt = { workspace = true }
 # zstd decompression of Ubuntu's firmware files (MIT), without std
 ruzstd = { version = "0.7.3", default-features = false }
+# w25-t: P-256 for LE Secure Connections pairing (Apache-2.0/MIT; as wifi-rtw88)
+p256 = { version = "0.13.2", default-features = false, features = ["arithmetic"] }

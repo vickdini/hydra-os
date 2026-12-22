@@ -1674,6 +1674,7 @@ pub fn populate(root: &str) -> Result<(), &'static str> {
         boot_flag_files(&mut tree, s, &facts)?;
         dm_boot_tree(&mut tree, s)?; // w20-k
         rfkill_node(&mut tree, s)?; // w24-t
+        uhid_node(&mut tree, s)?; // w25-t
         bt_tree(&mut tree, s, super::rfkill::state().0, super::rfkill::state().1)?; // w24-t
         efivars_tree(&mut tree, s, efivars.as_deref())
     }) {
@@ -2918,6 +2919,20 @@ fn rfkill_node(t: &mut Tree, s: &mut ZfsServer) -> Result<(), i64> {
     t.file(s, "/run/udev/data/c10:242", "I:1000000\nG:uaccess\nQ:uaccess\nV:1\n")?;
     Ok(())
 }
+
+// w25-t begin
+/// `/dev/uhid` (bluetoothd's HID over GATT makes its LE keyboards and mice there): root's
+/// alone, mode 0600, as on Ubuntu.
+fn uhid_node(t: &mut Tree, s: &mut ZfsServer) -> Result<(), i64> {
+    t.node_mode(s, "/dev/uhid", super::uhid::RDEV, 0, 0o600)?;
+    const MISC: &str = "/sys/devices/virtual/misc/uhid";
+    t.file(s, &alloc::format!("{}/uevent", MISC), "MAJOR=10\nMINOR=239\nDEVNAME=uhid\n")?;
+    t.file(s, &alloc::format!("{}/dev", MISC), "10:239\n")?;
+    t.link(s, "/sys/dev/char/10:239", "../../devices/virtual/misc/uhid")?;
+    t.link(s, "/sys/class/misc/uhid", "../../devices/virtual/misc/uhid")?;
+    Ok(())
+}
+// w25-t end
 
 /// While the Bluetooth service has an adapter: its `hci0` device with its rfkill switch, as
 /// Linux's Bluetooth and rfkill classes show them (under `/sys/devices/virtual`, the USB

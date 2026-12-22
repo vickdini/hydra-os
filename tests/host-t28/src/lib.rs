@@ -582,6 +582,16 @@ pub mod compat {
             }
         }
 
+        /// *stub* w25-t: /dev/uhid (10:239), user-space HID devices.
+        pub mod uhid {
+            pub const MINOR: u64 = 239;
+            pub const RDEV: u64 = super::chardev::makedev(10, 239);
+            /// *stub* Recognisable errno: -1015.
+            pub fn open(_flags: u32) -> Result<alloc::sync::Arc<dyn super::chardev::CharDevice>, i64> {
+                Err(-1015)
+            }
+        }
+
         /// *stub* Netlink sockets.
         pub mod netlink {
             /// *stub* Recognisable result: 4141.

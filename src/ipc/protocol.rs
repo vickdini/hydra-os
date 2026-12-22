@@ -907,6 +907,10 @@ pub const MSG_BT_REPLY: u32 = 0xB3FF;
 pub const BT_K_HCI: u64 = 1;
 /// Socket kind: an L2CAP socket (`BTPROTO_L2CAP`; argument bits 16..23 its type).
 pub const BT_K_L2CAP: u64 = 2;
+// w25-t begin
+/// Socket kind: an RFCOMM socket (`BTPROTO_RFCOMM`, stream; Bluetooth step 2, group 25-T).
+pub const BT_K_RFCOMM: u64 = 3;
+// w25-t end
 /// [`MSG_BT_OPEN`] flag: the caller has `CAP_NET_ADMIN`.
 pub const BT_F_ADMIN: u64 = 1;
 /// [`MSG_BT_OPEN`] flag: the caller has `CAP_NET_RAW`.

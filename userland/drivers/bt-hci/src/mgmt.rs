@@ -109,6 +109,9 @@ pub const EV_UNCONF_INDEX_REMOVED: u16 = 0x001E;
 pub const EV_NEW_CONFIG_OPTIONS: u16 = 0x001F;
 pub const EV_EXT_INFO_CHANGED: u16 = 0x0025;
 pub const EV_EXP_FEATURE_CHANGED: u16 = 0x0027;
+// w25-t: LE keys
+pub const EV_NEW_LONG_TERM_KEY: u16 = 0x000A;
+pub const EV_NEW_IRK: u16 = 0x0018;
 
 /// 24-T review 1 (M2): the events a control socket without CAP_NET_ADMIN gets (Linux's
 /// `mgmt_untrusted_events`): which adapters exist and their settings, names and class.
@@ -155,7 +158,7 @@ pub const S_BREDR: u32 = 1 << 7;
 pub const S_LE: u32 = 1 << 9;
 pub const S_SECURE_CONN: u32 = 1 << 11;
 /// What this host supports.
-pub const SUPPORTED: u32 = S_POWERED | S_CONNECTABLE | S_FAST_CONNECTABLE | S_DISCOVERABLE | S_BONDABLE | S_LINK_SECURITY | S_SSP | S_BREDR | S_LE;
+pub const SUPPORTED: u32 = S_POWERED | S_CONNECTABLE | S_FAST_CONNECTABLE | S_DISCOVERABLE | S_BONDABLE | S_LINK_SECURITY | S_SSP | S_BREDR | S_LE | S_SECURE_CONN;
 
 /// Address types.
 pub const ADDR_BREDR: u8 = 0;
@@ -213,6 +216,7 @@ pub const COMMANDS: &[u16] = &[
     OP_UNBLOCK_DEVICE,
     OP_SET_DEVICE_ID,
     OP_SET_BREDR,
+    OP_SET_SECURE_CONN,
     OP_LOAD_IRKS,
     OP_GET_CONN_INFO,
     OP_ADD_DEVICE,
@@ -245,6 +249,8 @@ pub const EVENTS: &[u16] = &[
     EV_DISCOVERING,
     EV_DEVICE_UNPAIRED,
     EV_PASSKEY_NOTIFY,
+    EV_NEW_LONG_TERM_KEY,
+    EV_NEW_IRK,
     EV_EXT_INDEX_ADDED,
     EV_EXT_INDEX_REMOVED,
 ];
