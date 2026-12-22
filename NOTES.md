@@ -928,3 +928,32 @@ Wave 25, group 25-W: PMKSA caching and Wi-Fi step W6 (power save, roaming, count
   the wrapper `/usr/lib/hydra-bluetooth/obexd`: without irmc/pbap while evolution-source-registry is missing).
 - New host tests: `tests/host-w25-t` (cargo test, in host_tests_all); `tools/bluetooth/test-bluetooth-scripts.sh`
   (root, WSL ok) gained the lock cases.
+## w25-l
+
+Live session copied into RAM (wave 15 group 15-R's feature; audit, background copy, notice, VM test).
+Design and measurements: `docs/live-toram.md`.
+
+- Shared files changed:
+  - `src/compat/linux/devices.rs`: `refresh_toram()` (uefi only, `// w25-l` markers) rewrites
+    `/run/hydra/toram`; it is called by `fs::toram::follow` while a background copy runs.
+  - `src/fs/zfs/fsproto.rs`: `TORAM_MODE_PARTIAL`, `TS_BACKGROUND`, `TS_DONE_MS` (`wave25 GL`).
+- Full mode now copies in the background after zfs-server registers; boot word `toram_wait`
+  copies before the desktop, as 15-R did. Install mode is unchanged (before the desktop).
+- `userland/hydra-live/hydra-live-hint` stays running during a background copy and sends the
+  Plasma notification "You can now remove the USB stick".
+- VM test: `tools/live-toram/toram_vm.sh` (stick image under /opt/u2604/tmp only).
+- Review 1: `devices.rs` `Tree::file_bytes_replace` (w25-l markers) writes `/run/hydra/toram`
+  as `.toram.new` + rename, both at boot (`boot_flag_files`) and on refresh; host-t28's fake
+  got `rename` and a settable `fs::toram` stub (`tests/devices_toram.rs`). `fsproto.rs`:
+  `TS_STICK_GONE`. usb-driver (`storage.rs` `readopt_pool`, `main.rs` field `pool_part`): the
+  pool view goes back to a re-inserted stick with the same pool partition GUID and size.
+  `tools/build-image/toram-list.sh`: desktop paths for install mode (next stick build).
+- Review 2: `src/task/supervisor.rs` `usb_args()` adds the word `live` on a live stick boot
+  (`bootdisk::live_stick`); usb-driver re-adopts a pulled pool stick only then, with the same
+  partition GUID, size and serial (`identity.rs` `PoolStick`, `may_readopt`; host-w16-m test).
+  `fsproto.rs`: `TS_STICK_ID` (152): zfs-server's `toram::stick_id` (label + uberblock ring
+  hash) for a restarted server. `devices.rs` `file_bytes_replace`: on a failed write or
+  rename, `.toram.new` is unlinked and the file written in place. `toram-list.sh`: gdbus,
+  notify-send, PyQt6 QtDBus.
+- Merge: the lead should run IREP (installer e2e) as usual; 25-L ran the installer after a stick
+  pull in `toram_vm.sh INSTALL=1` instead (IREP writes into E:\os\scratch).

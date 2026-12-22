@@ -711,6 +711,11 @@ fn usb_args() -> Option<Vec<String>> {
         None if !service::is_online(ENDPOINT_BLOCK_DEV) => args.push(String::from("pool=usb")),
         None => {}
     }
+    // w25-l review 2: a live stick boot (the driver gives a pulled and re-inserted stick its
+    // pool view back only then: an installed system's pool never moves to another disk)
+    if crate::arch::bootdisk::live_stick() {
+        args.push(String::from("live"));
+    }
     if let Some(line) = service::msi_line(&dev) {
         args.push(alloc::format!("irq={}", line));
     } else if let Some((line, table, addr, data)) = service::msix_line(&dev) {

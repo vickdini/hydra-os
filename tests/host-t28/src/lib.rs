@@ -230,10 +230,11 @@ pub mod fs {
             f()
         }
     }
-    /// wave15 GR: *stub* `/run/hydra/toram` (no copy into RAM)
+    /// wave15 GR: *stub* `/run/hydra/toram` (no copy into RAM; w25-l: a test may set it)
     pub mod toram {
+        pub static TEST_RUN_FILE: spin::Mutex<Option<alloc::vec::Vec<u8>>> = spin::Mutex::new(None);
         pub fn run_file() -> Option<alloc::vec::Vec<u8>> {
-            None
+            TEST_RUN_FILE.lock().clone()
         }
     }
     /// wave9 GM: *stub* of `src/fs/tmem.rs`

@@ -390,3 +390,27 @@ fn failed_looks_are_counted_per_disk_and_generation() {
     usblist::forget_failures(&mut f, &[listed(1, 0x8000_0002)], None);
     assert!(f.is_empty(), "another generation under the number");
 }
+
+// w25-l review 2
+#[test]
+fn a_pulled_pool_stick_gets_its_view_back_only_on_a_live_boot() {
+    use identity::{may_readopt, PoolStick};
+    let mut serial = [b' '; 32];
+    serial[..8].copy_from_slice(b"AA112233");
+    let chosen = PoolStick { part: [7; 16], blocks: 1 << 20, serial };
+    assert!(may_readopt(true, &chosen, &chosen), "the same stick on a live boot");
+    let mut padded = chosen;
+    padded.serial = [0; 32];
+    padded.serial[..8].copy_from_slice(b"AA112233");
+    assert!(may_readopt(true, &chosen, &padded), "NUL or space padding alike");
+    assert!(!may_readopt(false, &chosen, &chosen), "an installed pool on USB never moves to another disk");
+    let mut other = chosen;
+    other.serial[..8].copy_from_slice(b"BB112233");
+    assert!(!may_readopt(true, &chosen, &other), "a dd clone on another stick (other serial)");
+    let mut other = chosen;
+    other.part[0] = 8;
+    assert!(!may_readopt(true, &chosen, &other), "another partition");
+    let mut other = chosen;
+    other.blocks -= 1;
+    assert!(!may_readopt(true, &chosen, &other), "another size");
+}
