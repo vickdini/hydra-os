@@ -11,9 +11,11 @@
 //! `BT_SIGNAL_RFKILL`), a soft block is sent to it (`MSG_BT_RFKILL`), which powers the
 //! adapter off and refuses to power it on while blocked (as Linux does).
 //!
-//! Who may write: anyone who may open the node (0666): on Ubuntu udev gives the seat's
-//! user access (`uaccess`); Hydra has one seat. bluetoothd and KDE's bluedevil (through
-//! BluezQt) read it; `rfkill block bluetooth` writes it.
+//! Who may write (24-T review 1, M4): whoever opened it for writing, and the node is
+//! 0664 root's: root, and the user of the active session, to whom hydra-logind gives the
+//! node (its `uaccess` record, as udev and systemd-logind do on Ubuntu). A file opened
+//! read-only cannot write (EBADF). bluetoothd and KDE's bluedevil (through BluezQt) read
+//! it; BluezQt and `rfkill block bluetooth` write it.
 //!
 //! The adapter's `/sys/class/bluetooth/hci0` and `/sys/class/rfkill/rfkill0` entries are
 //! rewritten by a kernel task when the state changes ([`super::devices::refresh_bt_tree`]).
@@ -120,11 +122,13 @@ struct File {
     told: Option<bool>,
     size: usize,
     nonblock: bool,
+    /// Opened for writing (`O_WRONLY` or `O_RDWR`).
+    writable: bool,
 }
 
 /// Opens the device.
 pub fn open(flags: u32) -> Result<Arc<dyn CharDevice>, i64> {
-    Ok(Arc::new(Rfkill { st: Mutex::new(File { told: None, size: EVENT_V1, nonblock: flags & 0o4000 != 0 }) }))
+    Ok(Arc::new(Rfkill { st: Mutex::new(File { told: None, size: EVENT_V1, nonblock: flags & 0o4000 != 0, writable: flags & 3 != 0 }) }))
 }
 
 fn event(op: u8, soft: bool, size: usize) -> Vec<u8> {
@@ -202,6 +206,9 @@ impl CharDevice for Rfkill {
         }
     }
     fn write(&self, data: &[u8]) -> i64 {
+        if !self.st.lock().writable {
+            return -9; // EBADF
+        }
         if data.len() < EVENT_V1 {
             return EINVAL;
         }

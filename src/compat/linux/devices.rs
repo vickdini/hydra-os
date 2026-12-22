@@ -1667,7 +1667,7 @@ pub fn populate(root: &str) -> Result<(), &'static str> {
         sensors_tree(&mut tree, s)?; // wave15 GE
         boot_flag_files(&mut tree, s, &facts)?;
         dm_boot_tree(&mut tree, s)?; // w20-k
-        #[cfg(target_os = "uefi")]
+        rfkill_node(&mut tree, s)?; // w24-t
         bt_tree(&mut tree, s, super::rfkill::state().0, super::rfkill::state().1)?; // w24-t
         efivars_tree(&mut tree, s, efivars.as_deref())
     }) {
@@ -2893,15 +2893,30 @@ fn efivars_tree(t: &mut Tree, s: &mut ZfsServer, vars: Option<&[(String, Vec<u8>
 }
 
 // w24-t begin: the Bluetooth adapter (Bluetooth step 1)
-/// `/dev/rfkill` (always: programs open it to learn that there is no switch), and while the
-/// Bluetooth service has an adapter its `hci0` device with its rfkill switch, as Linux's
-/// Bluetooth and rfkill classes show them (under `/sys/devices/virtual`, the USB place is
-/// not told): `/sys/class/bluetooth/hci0`, `/sys/class/rfkill/rfkill0` (`name`, `type`,
-/// `index`, `state`, `soft`, `hard`, `persistent`, `uevent`). Without an adapter they are
-/// removed.
-#[cfg(target_os = "uefi")]
+/// `/dev/rfkill` (always: programs open it to learn that there is no switch). 24-T review 1
+/// (M4): mode 0664, root's, so only root (and processes it gives the file to) may switch
+/// radios; as on Ubuntu (udev's `uaccess` tag on rfkill) the user of the active session gets
+/// it from hydra-logind (`grant_seat_devices`: the `G:uaccess` record below and the
+/// `/sys/dev/char/10:242` link it finds the node by), so the desktop's Bluetooth switch
+/// (BluezQt writes `/dev/rfkill`) works for them and for nobody else. Written at boot only
+/// (a rewrite would take the node back from the session's user).
+fn rfkill_node(t: &mut Tree, s: &mut ZfsServer) -> Result<(), i64> {
+    t.node_mode(s, "/dev/rfkill", super::rfkill::RDEV, 0, 0o664)?;
+    const MISC: &str = "/sys/devices/virtual/misc/rfkill";
+    t.file(s, &alloc::format!("{}/uevent", MISC), "MAJOR=10\nMINOR=242\nDEVNAME=rfkill\n")?;
+    t.file(s, &alloc::format!("{}/dev", MISC), "10:242\n")?;
+    t.link(s, "/sys/dev/char/10:242", "../../devices/virtual/misc/rfkill")?;
+    t.link(s, "/sys/class/misc/rfkill", "../../devices/virtual/misc/rfkill")?;
+    t.file(s, "/run/udev/data/c10:242", "I:1000000\nG:uaccess\nQ:uaccess\nV:1\n")?;
+    Ok(())
+}
+
+/// While the Bluetooth service has an adapter: its `hci0` device with its rfkill switch, as
+/// Linux's Bluetooth and rfkill classes show them (under `/sys/devices/virtual`, the USB
+/// place is not told): `/sys/class/bluetooth/hci0`, `/sys/class/rfkill/rfkill0` (`name`,
+/// `type`, `index`, `state`, `soft`, `hard`, `persistent`, `uevent`). Without an adapter
+/// they are removed.
 fn bt_tree(t: &mut Tree, s: &mut ZfsServer, present: bool, soft: bool) -> Result<(), i64> {
-    t.node_mode(s, "/dev/rfkill", super::rfkill::RDEV, 0, 0o666)?;
     const HCI: &str = "/sys/devices/virtual/bluetooth/hci0";
     if !present {
         for (dir, name) in [("/sys/class/bluetooth", "hci0"), ("/sys/class/rfkill", "rfkill0"), ("/sys/devices/virtual/bluetooth", "hci0")] {
