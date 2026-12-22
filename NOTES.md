@@ -885,5 +885,11 @@ Design and measurements: `docs/live-toram.md`.
 - `userland/hydra-live/hydra-live-hint` stays running during a background copy and sends the
   Plasma notification "You can now remove the USB stick".
 - VM test: `tools/live-toram/toram_vm.sh` (stick image under /opt/u2604/tmp only).
+- Review 1: `devices.rs` `Tree::file_bytes_replace` (w25-l markers) writes `/run/hydra/toram`
+  as `.toram.new` + rename, both at boot (`boot_flag_files`) and on refresh; host-t28's fake
+  got `rename` and a settable `fs::toram` stub (`tests/devices_toram.rs`). `fsproto.rs`:
+  `TS_STICK_GONE`. usb-driver (`storage.rs` `readopt_pool`, `main.rs` field `pool_part`): the
+  pool view goes back to a re-inserted stick with the same pool partition GUID and size.
+  `tools/build-image/toram-list.sh`: desktop paths for install mode (next stick build).
 - Merge: the lead should run IREP (installer e2e) as usual; 25-L ran the installer after a stick
   pull in `toram_vm.sh INSTALL=1` instead (IREP writes into E:\os\scratch).
