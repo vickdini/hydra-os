@@ -228,6 +228,9 @@ impl PhysicalMemoryManager {
     /// * `frame` - Free 4 KiB frame to recycle.
     fn push_free(&mut self, frame: PhysFrame<Size4KiB>) {
         let addr = frame.start_address().as_u64();
+        if POISON_FREE.load(core::sync::atomic::Ordering::Relaxed) {
+            poison(addr);
+        }
         unsafe {
             *(phys_to_virt(addr) as *mut u64) = self.free_list_head;
         }
@@ -309,6 +312,9 @@ impl PhysicalMemoryManager {
         if self.free_list_head != 0 {
             let addr = self.free_list_head;
             self.free_list_head = unsafe { *(phys_to_virt(addr) as *const u64) };
+            if POISON_FREE.load(core::sync::atomic::Ordering::Relaxed) {
+                check_poison(addr);
+            }
             self.free_list_len -= 1;
             self.allocated_frames_count += 1;
             return Some(PhysFrame::containing_address(PhysAddr::new(addr)));
@@ -788,6 +794,62 @@ pub fn add_after_firmware(entries: impl Iterator<Item = (uefi::boot::MemoryType,
     }
 }
 // wave11 GH end
+
+// w24-b begin: freed-frame poisoning (diagnostics, off by default)
+/// Whether freed frames are filled with [`POISON`] and checked when they are handed out
+/// again (boot word `poisonfree`): a write into a frame after it was freed (a mapping or a
+/// TLB entry left behind, a DMA into a freed buffer) is then logged
+/// (`[memdebug] frame ... written after it was freed`).
+pub static POISON_FREE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Frames found written after they were freed (with [`POISON_FREE`] on).
+pub static POISON_HITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Frames checked (with [`POISON_FREE`] on).
+pub static POISON_CHECKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The pattern of a freed frame (past its first 8 bytes, the free list's link).
+pub const POISON: u64 = 0xF4EE_F4EE_DEAD_F4EE;
+
+/// Turns [`POISON_FREE`] on or off (frames freed before are not checked: only those that
+/// carry the pattern's marker).
+pub fn set_poison_free(on: bool) {
+    POISON_FREE.store(on, core::sync::atomic::Ordering::Relaxed);
+    if on {
+        crate::kprintln!("[memdebug] poisonfree: freed frames are filled with {:#x} and checked when reused", POISON);
+    }
+}
+
+/// Fills frame `addr` past its first 8 bytes with [`POISON`].
+fn poison(addr: u64) {
+    // SAFETY: a free frame of ours, reached through the direct map
+    let w = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(addr) as *mut u64, PAGE_SIZE as usize / 8) };
+    w[1..].fill(POISON);
+}
+
+/// Checks frame `addr` (just taken off the free list) for [`POISON`]: a frame whose second
+/// word has it was poisoned at its free, and every other word must still have it. Logs the
+/// first changed word and how many changed.
+fn check_poison(addr: u64) {
+    // SAFETY: a free frame of ours, reached through the direct map
+    let w = unsafe { core::slice::from_raw_parts(phys_to_virt(addr) as *const u64, PAGE_SIZE as usize / 8) };
+    if w[1] != POISON && w[2] != POISON {
+        return; // freed before poisoning was on (or written over as a whole)
+    }
+    POISON_CHECKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let mut first = None;
+    let mut changed = 0;
+    for (i, &v) in w.iter().enumerate().skip(1) {
+        if v != POISON {
+            changed += 1;
+            first.get_or_insert((i * 8, v));
+        }
+    }
+    if let Some((off, v)) = first {
+        let n = POISON_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if n < 64 {
+            crate::kprintln!("[memdebug] frame {:#x} written after it was freed: {} words changed, first at +{:#x} = {:#018x}", addr, changed, off, v);
+        }
+    }
+}
+// w24-b end
 
 /// Allocates a zeroed, reference-counted frame from the global allocator.
 ///

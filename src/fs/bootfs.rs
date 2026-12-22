@@ -270,3 +270,90 @@ pub fn file_exists(path: &str) -> bool {
         Err(_) => false,
     }
 }
+
+// w24-b begin: the listing of a boot-volume directory without the `uefi` crate's
+// `read_entry` (whose first error ended the import of \bin on the NUC; see `bootlist`)
+
+/// The start of `EFI_FILE_PROTOCOL` (only `Read` is called).
+#[repr(C)]
+struct RawFileProtocol {
+    revision: u64,
+    open: usize,
+    close: usize,
+    delete: usize,
+    read: unsafe extern "efiapi" fn(this: *mut RawFileProtocol, size: *mut usize, buf: *mut u8) -> usize,
+}
+
+/// Pages of [`FwDir`]'s spare buffer (64 KiB: `bootlist::MAX_BUF`).
+const SPARE_PAGES: usize = super::bootlist::MAX_BUF / 4096;
+
+/// A firmware directory as a [`super::bootlist::DirReader`]: each read goes straight to
+/// `EFI_FILE_PROTOCOL.Read` and comes back with its status, the size the firmware reported
+/// and the whole (zeroed before) buffer; the normal buffer is an [`InfoBuf`], the spare one
+/// page memory below 4 GiB.
+pub struct FwDir {
+    dir: Directory,
+    spare: u64,
+    /// The test switch `bootfiles-failat=K`: reads after K good records fail.
+    pub fail_at: Option<usize>,
+    good: usize,
+}
+
+impl FwDir {
+    /// Lists `dir`.
+    pub fn new(dir: Directory, fail_at: Option<usize>) -> Self {
+        FwDir { dir, spare: 0, fail_at, good: 0 }
+    }
+
+    fn raw(&mut self) -> *mut RawFileProtocol {
+        // SAFETY: `Directory`, `RegularFile` and `FileHandle` are `repr(transparent)` around
+        // the firmware's `*mut EFI_FILE_PROTOCOL`.
+        unsafe { *(&self.dir as *const Directory as *const *mut RawFileProtocol) }
+    }
+}
+
+impl super::bootlist::DirReader for FwDir {
+    fn read(&mut self, size: usize, fallback: bool) -> super::bootlist::ReadOut {
+        use super::bootlist::{ReadOut, EFI_DEVICE_ERROR, FIRST_BUF, MAX_BUF};
+        if self.fail_at.is_some_and(|k| self.good >= k) {
+            return ReadOut { status: EFI_DEVICE_ERROR, reported: 0, data: alloc::vec::Vec::new() };
+        }
+        let p = self.raw();
+        let mut first = InfoBuf::new();
+        let (buf, len) = if fallback {
+            if self.spare == 0 {
+                match allocate_pages(AllocateType::MaxAddress(0xFFFF_FFFF), MemoryType::LOADER_DATA, SPARE_PAGES) {
+                    Ok(a) => self.spare = a.as_ptr() as u64,
+                    Err(_) => return ReadOut { status: EFI_DEVICE_ERROR, reported: 0, data: alloc::vec::Vec::new() },
+                }
+            }
+            let len = size.min(MAX_BUF);
+            // SAFETY: SPARE_PAGES pages of ours, identity-mapped while the firmware runs
+            let b = unsafe { core::slice::from_raw_parts_mut(self.spare as *mut u8, len) };
+            b.fill(0);
+            (b, len)
+        } else {
+            let b = first.bytes();
+            (&mut b[..], size.min(FIRST_BUF))
+        };
+        let mut n = len;
+        // SAFETY: the protocol is the open directory's; `buf` holds `len` writable bytes
+        let status = unsafe { ((*p).read)(p, &mut n, buf.as_mut_ptr()) };
+        if status == 0 && n > 0 {
+            self.good += 1;
+        }
+        ReadOut { status, reported: n, data: buf[..len].to_vec() }
+    }
+}
+
+impl Drop for FwDir {
+    fn drop(&mut self) {
+        if self.spare != 0 {
+            if let Some(p) = core::ptr::NonNull::new(self.spare as *mut u8) {
+                // SAFETY: allocated by `read` with SPARE_PAGES pages
+                let _ = unsafe { uefi::boot::free_pages(p, SPARE_PAGES) };
+            }
+        }
+    }
+}
+// w24-b end

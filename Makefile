@@ -85,6 +85,7 @@ build: $(EFI_BIN) $(LOGIND) $(SOCKACT) $(ACCHECK) $(SYSUSER) $(UDEVCTL) $(NMSTAN
 		echo "  test programs out of esp/bin. See BOOTIMG_MIN_MB in the Makefile."; exit 1; }; \
 	mcopy -i $(IMG) $(DIST_DIR)/bootx64.efi ::/EFI/BOOT/BOOTX64.EFI || full "the kernel"; \
 	mcopy -i $(IMG) esp/readme.txt ::/README.TXT || full "README.TXT"; \
+	python3 tools/bootfiles/files_txt.py esp/bin || exit 1; \
 	mcopy -i $(IMG) esp/bin/* ::/bin/ || full "esp/bin"; \
 	free=$$(mdir -i $(IMG) :: | sed -n 's/^ *\([0-9 ]*\) bytes free.*/\1/p' | tr -d ' '); \
 	echo "boot image: $$(( $${free:-0} >> 20 )) MiB free"

@@ -815,10 +815,10 @@ fn boot_file_import_skips_unchanged_files() {
     let elf = [0x7Fu8, b'E', b'L', b'F', 2, 1, 1, 0];
     let files = || {
         vec![
-            BootFile { boot_path: "\\bin\\t1.elf".into(), pool_path: "/bootimp/bin/t1.elf".into(), data: elf.to_vec() },
-            BootFile { boot_path: "\\etc\\passwd".into(), pool_path: "/etc/bootimp-passwd".into(), data: b"root:x:0:0\n".to_vec() },
-            BootFile { boot_path: "\\bin\\x.chk".into(), pool_path: "/bootimp/bin/x.chk".into(), data: b"sum".to_vec() },
-            BootFile { boot_path: "\\bin\\junk".into(), pool_path: "/bootimp/bin/junk".into(), data: b"not elf".to_vec() },
+            BootFile { boot_path: "\\bin\\t1.elf".into(), pool_path: "/bootimp/bin/t1.elf".into(), data: elf.to_vec(), keep_pool: false },
+            BootFile { boot_path: "\\etc\\passwd".into(), pool_path: "/etc/bootimp-passwd".into(), data: b"root:x:0:0\n".to_vec(), keep_pool: false },
+            BootFile { boot_path: "\\bin\\x.chk".into(), pool_path: "/bootimp/bin/x.chk".into(), data: b"sum".to_vec(), keep_pool: false },
+            BootFile { boot_path: "\\bin\\junk".into(), pool_path: "/bootimp/bin/junk".into(), data: b"not elf".to_vec(), keep_pool: false },
         ]
     };
     fakefs::test_dir("bootimp");
@@ -854,6 +854,28 @@ fn boot_file_import_skips_unchanged_files() {
     ZfsClient::write_file_by_path(BOOT_MANIFEST, b"zz not a line\n0011 1 2 3\n").unwrap();
     ZfsClient::import_boot_files(Vec::new());
     assert!(fake::klog_take().contains("(0 manifest entries before)"));
+}
+
+/// w24-b review 2: a boot copy shorter than FILES.TXT says (cut off) never replaces a pool
+/// copy; where the pool has none it is imported.
+#[test]
+fn a_cut_off_boot_file_keeps_the_pool_copy() {
+    let _g = serial();
+    let elf = [0x7Fu8, b'E', b'L', b'F', 2, 1, 1, 0, 9, 9];
+    fakefs::test_dir("bootcut");
+    let _ = ZfsClient::remove_file(BOOT_MANIFEST);
+    let good = vec![BootFile { boot_path: "\\bin\\c.elf".into(), pool_path: "/bootcut/bin/c.elf".into(), data: elf.to_vec(), keep_pool: false }];
+    assert_eq!(ZfsClient::import_boot_files(good), 1);
+    let cut = || vec![BootFile { boot_path: "\\bin\\c.elf".into(), pool_path: "/bootcut/bin/c.elf".into(), data: elf[..6].to_vec(), keep_pool: true }];
+    let _ = fake::klog_take();
+    assert_eq!(ZfsClient::import_boot_files(cut()), 0);
+    assert!(fake::klog_take().contains("is shorter than FILES.TXT says (6 bytes): the pool copy /bootcut/bin/c.elf is kept"));
+    let mut b = vec![0u8; 64];
+    let n = ZfsClient::read_file_by_path("/bootcut/bin/c.elf", &mut b).unwrap();
+    assert_eq!(&b[..n], &elf[..], "the good copy stays");
+    // No pool copy: imported anyway (better than nothing)
+    ZfsClient::remove_file("/bootcut/bin/c.elf").unwrap();
+    assert_eq!(ZfsClient::import_boot_files(cut()), 1);
 }
 
 // wave9 GM: an in-memory tmpfs file (`fs::tmem`; no frames here: the writes carry no data)

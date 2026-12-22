@@ -790,3 +790,35 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
   nodes back to root; `node_kind`), `tests/host-t28/tests/devices_boot.rs` (own binary), `hydra-session`
   supervisor lock (atomic takeover, /proc cmdline pid check); `tools/bluetooth/test-bluetooth-scripts.sh` (root,
   WSL ok) tests the lock and Name=.
+## w24-b (wave 24, group 24-B: boot-file import, kwin_wayland SIGSEGV hunt)
+
+- Boot-file import (docs/boot-files.md): `src/fs/bootlist.rs` (new, pure logic: the listing
+  loop with retries, lenient `EFI_FILE_INFO` reading, FILES.TXT, merging, 8.3 aliases,
+  CRC-32, the report lines), `src/fs/bootfs.rs` `FwDir` (raw `EFI_FILE_PROTOCOL.Read`, spare
+  buffer below 4 GiB, test switch), `src/fs/client.rs` `read_boot_files` (listing + FILES.TXT,
+  per-file checks) and `READ_REPORT` (printed by `import_boot_files`). Host tests
+  `tests/host-t33/tests/bootlist.rs`; VM test `tools/bootfiles/bootfiles-test.sh`.
+- Shared: `src/arch/bootopts.rs` `number(key)` (new; boot word `bootfiles-failat=K`);
+  `tests/host-t33/src/lib.rs` stub `bootopts::number`; `Makefile` build: one line runs
+  `tools/bootfiles/files_txt.py esp/bin` (writes `esp/bin/FILES.TXT`, git-ignored like the
+  rest of esp/bin) before the image copy.
+- NUC: `tools/remote/nuc-bootfiles-check.sh` (runs on the machine as root; BOOTFILES-OK/BAD).
+- `src/compat/linux/proc.rs` (shared-ish): `fault_code_refs` after a fatal fault's register and
+  stack lines: `[linux]   code ref REG|sp+OFF ADDR = FILE+OFFSET` for registers and stack
+  words (first 2 KiB) that point into executable file mappings.
+- `src/memory/frame_allocator.rs` (shared-ish): `POISON_FREE` (boot word `poisonfree`, off by
+  default): freed frames are filled with `POISON` past the free-list link and checked when the
+  free list hands them out again (`[memdebug] frame ... written after it was freed`, counters
+  `POISON_HITS`/`POISON_CHECKS`); `src/main.rs` (shared) sets it after the takeover (`tests/host-t34` stub `set_poison_free`). Host test
+  t32 `poisoned_free_frames_catch_writes_after_free`.
+- Review 1 (24-B): `bootlist::merge` keeps the listing's spelling for a wanted listed name and
+  drops a listed 8.3 alias of a FILES.TXT name; `next_size` capped (`MAX_TRIES` = 4);
+  FILES.TXT/FILES.TXT.new never listed as boot files; `files_txt.py` writes LF;
+  `docker/Dockerfile` (shared) installs python3; `proc.rs` stack reads only after
+  `is_user_range`; new `tools/remote/nuc-stage-bin.sh HOST [IMG|DIR]` stages \bin and writes
+  FILES.TXT from the partition's exact \bin afterwards.
+- Review 2 (24-B): `bootlist::merge_noted` drops a listed 8.3 alias only at the FILES.TXT
+  file's size (logged); `BootFile::keep_pool` (shorter than FILES.TXT: an existing pool copy is
+  kept; t33 test `a_cut_off_boot_file_keeps_the_pool_copy`, the t33 BootFile literals got the
+  field); `tools/remote/nuc-stage-bin.sh` + new `stage-bin-remote.sh` (detached, lock, mount and
+  space checks, per-run checked backup, atomic FILES.TXT with read-back, repair on failure).
