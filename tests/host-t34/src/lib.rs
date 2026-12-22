@@ -1315,6 +1315,8 @@ pub mod memory {
         pub const PAGE_SIZE: u64 = 4096;
         /// *stub* wave11 GH: the boot word fwmem=old.
         pub static OLD_PATH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        /// *stub* w24-b: the boot word poisonfree.
+        pub fn set_poison_free(_on: bool) {}
         pub struct FrameAllocator;
         impl FrameAllocator {
             pub fn total_usable_memory(&self) -> u64 {

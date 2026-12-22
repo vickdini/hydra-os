@@ -746,5 +746,5 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
 - `src/memory/frame_allocator.rs` (shared-ish): `POISON_FREE` (boot word `poisonfree`, off by
   default): freed frames are filled with `POISON` past the free-list link and checked when the
   free list hands them out again (`[memdebug] frame ... written after it was freed`, counters
-  `POISON_HITS`/`POISON_CHECKS`); `src/main.rs` (shared) sets it after the takeover. Host test
+  `POISON_HITS`/`POISON_CHECKS`); `src/main.rs` (shared) sets it after the takeover (`tests/host-t34` stub `set_poison_free`). Host test
   t32 `poisoned_free_frames_catch_writes_after_free`.
