@@ -48,16 +48,29 @@ compare without case (FAT). A listed file keeps the **listing's spelling** (so i
 the one it always had: no reimport, no orphaned copy); only a listed name the filter refuses as
 spelled (a firmware listing `HELLO.ELF`) is imported under FILES.TXT's spelling (`hello.elf`),
 which before was not imported at all. A listed 8.3 alias without a FILES.TXT line of its own
-(`FC_STA~1.ELF`, when the firmware cannot give the long name) is dropped, because FILES.TXT's
-long name already brings that file in. `FILES.TXT` and a leftover `FILES.TXT.new` are never
+(`FC_STA~1.ELF`, when the firmware cannot give the long name) of the same size as a FILES.TXT
+file is dropped, because FILES.TXT's long name already brings that file in. `FILES.TXT` and a leftover `FILES.TXT.new` are never
 boot files.
 
 **Anything that writes `\bin` must write FILES.TXT afterwards**, from the `\bin` as it then is:
 a file copied in later is not in FILES.TXT, and on a firmware whose listing breaks off (the
 NUC) it would be lost again. `make build` does it for `esp/bin`; for a machine's EFI partition,
-use `tools/remote/nuc-stage-bin.sh HOST [hydra.img|DIR]`: it copies the files over SSH, then
-reads the partition's whole `\bin` back and writes FILES.TXT from it (old files staged earlier
-included), and compares every staged file (`STAGE-BIN-OK`). The same filter as before: `*.elf`, `*.so`, `*.so.*`, `*.chk`,
+use `tools/remote/nuc-stage-bin.sh HOST [hydra.img|DIR]`. Its on-machine half
+(`tools/remote/stage-bin-remote.sh`) runs as root detached from SSH (`setsid nohup`, log
+`~hydra-lab/stage-bin/run-TIME/stage.log`), under a lock. It refuses a mounted partition and a
+copy that does not fit, backs `\bin` up into `run-TIME/bin-TIME` (via `.part`, the count
+checked) and prints the restore command, copies file by file, then reads the whole `\bin`
+back and writes FILES.TXT from it (old files staged earlier included) as `FILES.TXT.new`,
+renamed over `FILES.TXT` (`mren -o`), read back and compared, and compares every staged file
+(`STAGE-BIN-OK`). If it fails or is stopped after the first write, it rewrites FILES.TXT from
+what the partition then holds. Only a hard kill (power loss, SIGKILL) can leave a stale
+FILES.TXT; the next run repairs it, and the kernel copes meanwhile: the listing still counts,
+and a file shorter than its FILES.TXT size (a cut-off copy) is never imported over a pool
+copy (`[boot] boot files: ... is shorter than FILES.TXT says ...: the pool copy ... is kept`).
+
+A listed 8.3 alias without a FILES.TXT line is only taken for a FILES.TXT file when its size
+matches that file's; another one (`FC_STA~2.ELF` of a new `fc_static_new.elf`) is imported
+under its 8.3 name. Each drop is logged (`... taken as the 8.3 alias of ...`). The same filter as before: `*.elf`, `*.so`, `*.so.*`, `*.chk`,
 plus the fixed list (`\etc\passwd`, `\bin\ld-hydra.so` → `/lib64`, ...).
 
 ## 3. Boot-log lines

@@ -6,13 +6,14 @@
 #
 # SOURCE: a directory of files, or a FAT image whose ::/bin is taken (default the tree's
 # dist/x86_64/hydra.img). Run from the tree (WSL or Linux with mtools, python3, ssh).
-# On the machine (as root, through sudo): the partition's \bin is backed up once per day
-# into ~hydra-lab/stage-bin/bin-YYYYMMDD, the files are copied over (mcopy -o), then the
-# whole \bin is read back, FILES.TXT is written from it (tools/bootfiles/files_txt.py,
-# shipped along) and copied in, and every staged file is compared. The kernel opens each
-# FILES.TXT name directly, so a firmware whose directory listing breaks off still imports
-# all of them: anything that writes \bin must write FILES.TXT afterwards (docs/boot-files.md).
-# Prints STAGE-BIN-OK at the end.
+# The files, tools/bootfiles/files_txt.py and tools/remote/stage-bin-remote.sh go up as one
+# checked tar into ~hydra-lab/stage-bin/run-TIME; the remote half then runs as root detached
+# from SSH (setsid nohup, log stage.log there; an SSH drop cannot stop it halfway) and this
+# script follows its log. See stage-bin-remote.sh for the steps (lock, mount and space checks,
+# backup with the restore command, copy, FILES.TXT written atomically and read back). The
+# kernel opens each FILES.TXT name directly, so a firmware whose directory listing breaks off
+# still imports every file: anything that writes \bin must write FILES.TXT afterwards
+# (docs/boot-files.md). Ends with STAGE-BIN-OK (exit 0) or STAGE-BIN-FAIL.
 set -u
 KOPT=()
 while getopts "k:K:" o; do case $o in k|K) KOPT+=(-$o "$OPTARG") ;; *) exit 2 ;; esac; done
@@ -21,30 +22,34 @@ shift $((OPTIND - 1))
 HOST=$1; SRC=${2:-dist/x86_64/hydra.img}
 TREE=$(cd "$(dirname "$0")/../.." && pwd)
 R=("$TREE/tools/remote/nuc-run.sh" "${KOPT[@]}" "$HOST")
-L=$(mktemp -d); trap 'rm -rf $L' EXIT; mkdir $L/bin
-if [ -d "$SRC" ]; then cp "$SRC"/* $L/bin/; else mcopy -s -n -i "$SRC" ::/bin/* $L/bin/ || { echo EXTRACT-FAIL; exit 1; }; fi
-rm -f $L/bin/FILES.TXT $L/bin/FILES.TXT.new
-echo "files to stage: $(ls $L/bin | wc -l)"
-cp "$TREE/tools/bootfiles/files_txt.py" $L/
-tar -C $L -cf $L/stage.tar bin files_txt.py; SUM=$(sha256sum $L/stage.tar | cut -d' ' -f1)
-"${R[@]}" 'mkdir -p ~/stage-bin && cat > ~/stage-bin/stage.tar' < $L/stage.tar || { echo UPLOAD-FAIL; exit 1; }
-"${R[@]}" "cd ~/stage-bin && [ \$(sha256sum stage.tar | cut -d' ' -f1) = $SUM ] && echo TAR-OK && rm -rf new && mkdir new && tar -C new -xf stage.tar && sudo bash -s" <<'REM'
-set -u
-d=$(cat /run/hydra/boot-disk); s=$(sfdisk -J /dev/$d | python3 -c 'import json,sys;t=json.load(sys.stdin)["partitiontable"];print([p["start"]*t.get("sectorsize",512) for p in t["partitions"] if p["type"].upper()=="C12A7328-F81F-11D2-BA4B-00A0C93EC93B"][0])')
-I=/dev/$d@@$s; cd ~hydra-lab/stage-bin
-B=bin-$(date +%Y%m%d)
-if [ ! -d $B ]; then mkdir $B && mcopy -s -n -i $I ::/bin/* $B/ || { echo BACKUP-FAIL; exit 1; }; fi
-echo "backup ($B): $(ls $B | wc -l) files"
-mcopy -o -i $I new/bin/* ::/bin/ || { echo COPY-FAIL; exit 1; }
-# FILES.TXT from the partition's whole \bin as it is now (files staged earlier included)
-A=$(mktemp -d); mcopy -n -i $I ::/bin/* $A/ || { echo READBACK-FAIL; exit 1; }
-rm -f $A/FILES.TXT $A/FILES.TXT.new
-python3 new/files_txt.py $A $A/FILES.TXT.out >/dev/null || { echo FILES-TXT-FAIL; exit 1; }
-mcopy -o -i $I $A/FILES.TXT.out ::/bin/FILES.TXT || { echo FILES-TXT-COPY-FAIL; exit 1; }
-mdel -i $I ::/bin/FILES.TXT.new 2>/dev/null
-bad=0
-for f in new/bin/*; do cmp -s $f $A/$(basename $f) || { echo "DIFF $f"; bad=1; }; done
-echo "ESP \\bin: $(ls $A | grep -vc '^FILES.TXT') files, FILES.TXT: $(grep -vc '^#' $A/FILES.TXT.out) entries"
-rm -rf $A; sync
-[ $bad = 0 ] && echo STAGE-BIN-OK
-REM
+L=$(mktemp -d); trap 'rm -rf "$L"' EXIT; mkdir "$L/new" "$L/new/bin"
+if [ -d "$SRC" ]; then
+    cp -- "$SRC"/* "$L/new/bin/" 2>/dev/null
+elif [ -f "$SRC" ]; then
+    mcopy -s -n -i "$SRC" '::/bin/*' "$L/new/bin/" || { echo "EXTRACT-FAIL: no ::/bin in $SRC"; exit 1; }
+else
+    echo "no such SOURCE: $SRC"; exit 1
+fi
+rm -f "$L"/new/bin/[Ff][Ii][Ll][Ee][Ss].[Tt][Xx][Tt] "$L"/new/bin/[Ff][Ii][Ll][Ee][Ss].[Tt][Xx][Tt].[Nn][Ee][Ww]
+N=$(ls "$L/new/bin" | wc -l)
+[ "$N" -gt 0 ] || { echo "SOURCE $SRC has no files: nothing staged"; exit 1; }
+echo "files to stage: $N"
+cp "$TREE/tools/bootfiles/files_txt.py" "$L/new/"
+cp "$TREE/tools/remote/stage-bin-remote.sh" "$L/"
+tar -C "$L" -cf "$L/stage.tar" new stage-bin-remote.sh; SUM=$(sha256sum "$L/stage.tar" | cut -d' ' -f1)
+RUN=run-$(date +%Y%m%d-%H%M%S)
+"${R[@]}" "mkdir -p ~/stage-bin/$RUN && cat > ~/stage-bin/$RUN/stage.tar" < "$L/stage.tar" || { echo "UPLOAD-FAIL"; exit 1; }
+st=$("${R[@]}" "cd ~/stage-bin/$RUN && if [ \$(sha256sum stage.tar | cut -d' ' -f1) != $SUM ]; then echo TAR-MISMATCH; exit 1; fi && tar -xf stage.tar && echo TAR-OK && (sudo setsid nohup bash ./stage-bin-remote.sh > stage.log 2>&1 < /dev/null &) && echo STARTED")
+echo "$st"
+echo "$st" | grep -qx STARTED || { echo "STAGE-BIN-FAIL: not started"; exit 1; }
+# Follow the log until its last line (SSH drops are retried; the remote run goes on)
+seen=0
+for i in $(seq 1 600); do
+    out=$("${R[@]}" "cat ~/stage-bin/$RUN/stage.log 2>/dev/null" 2>/dev/null) || { sleep 5; continue; }
+    n=$(printf '%s\n' "$out" | grep -c .)
+    [ "$n" -gt "$seen" ] && { printf '%s\n' "$out" | grep . | tail -n +$((seen + 1)); seen=$n; }
+    printf '%s\n' "$out" | grep -qx 'STAGE-BIN-OK' && exit 0
+    printf '%s\n' "$out" | grep -qx 'STAGE-BIN-FAIL' && exit 1
+    sleep 2
+done
+echo "STAGE-BIN-FAIL: no end after 20 minutes; the log: ~hydra-lab/stage-bin/$RUN/stage.log"; exit 1

@@ -754,3 +754,8 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
   `docker/Dockerfile` (shared) installs python3; `proc.rs` stack reads only after
   `is_user_range`; new `tools/remote/nuc-stage-bin.sh HOST [IMG|DIR]` stages \bin and writes
   FILES.TXT from the partition's exact \bin afterwards.
+- Review 2 (24-B): `bootlist::merge_noted` drops a listed 8.3 alias only at the FILES.TXT
+  file's size (logged); `BootFile::keep_pool` (shorter than FILES.TXT: an existing pool copy is
+  kept; t33 test `a_cut_off_boot_file_keeps_the_pool_copy`, the t33 BootFile literals got the
+  field); `tools/remote/nuc-stage-bin.sh` + new `stage-bin-remote.sh` (detached, lock, mount and
+  space checks, per-run checked backup, atomic FILES.TXT with read-back, repair on failure).
