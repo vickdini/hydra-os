@@ -32,7 +32,7 @@ Two sources, merged (`src/fs/bootlist.rs`, pure logic, host-tested in
    `EFI_FILE_INFO` leniently (the name up to its NUL anywhere in the zeroed buffer). An entry
    whose read fails is tried again with a bigger buffer below 4 GiB: the size the firmware asked
    for on `EFI_BUFFER_TOO_SMALL`, else 4 KiB, then 8 KiB. Every failed read is recorded; an
-   entry that fails all three tries is skipped, and the listing gives up only after 16 such
+   entry that fails all its tries (at most 4) is skipped, and the listing gives up only after 16 such
    entries in a row (or 8192 records).
 2. **`\bin\FILES.TXT`**, written by the build (`tools/bootfiles/files_txt.py`, run by
    `make build` into `esp/bin` before it is copied to the image, so the ISO, the stick
@@ -44,7 +44,20 @@ Two sources, merged (`src/fs/bootlist.rs`, pure logic, host-tested in
    imported (it is what the partition holds) and logged.
 
 The listing's files come first (directory order), then those only FILES.TXT names; names
-compare without case (FAT). The same filter as before: `*.elf`, `*.so`, `*.so.*`, `*.chk`,
+compare without case (FAT). A listed file keeps the **listing's spelling** (so its pool path is
+the one it always had: no reimport, no orphaned copy); only a listed name the filter refuses as
+spelled (a firmware listing `HELLO.ELF`) is imported under FILES.TXT's spelling (`hello.elf`),
+which before was not imported at all. A listed 8.3 alias without a FILES.TXT line of its own
+(`FC_STA~1.ELF`, when the firmware cannot give the long name) is dropped, because FILES.TXT's
+long name already brings that file in. `FILES.TXT` and a leftover `FILES.TXT.new` are never
+boot files.
+
+**Anything that writes `\bin` must write FILES.TXT afterwards**, from the `\bin` as it then is:
+a file copied in later is not in FILES.TXT, and on a firmware whose listing breaks off (the
+NUC) it would be lost again. `make build` does it for `esp/bin`; for a machine's EFI partition,
+use `tools/remote/nuc-stage-bin.sh HOST [hydra.img|DIR]`: it copies the files over SSH, then
+reads the partition's whole `\bin` back and writes FILES.TXT from it (old files staged earlier
+included), and compares every staged file (`STAGE-BIN-OK`). The same filter as before: `*.elf`, `*.so`, `*.so.*`, `*.chk`,
 plus the fixed list (`\etc\passwd`, `\bin\ld-hydra.so` → `/lib64`, ...).
 
 ## 3. Boot-log lines
@@ -59,7 +72,7 @@ and the serial log), all starting `[boot] boot files: `:
   alias ...`, `... differs from FILES.TXT: ...`;
 - the summary: `N listed, M in FILES.TXT (K not listed), W wanted, R read, F failed (listing
   complete, X records)` — or `(LISTING STOPPED after X records, S skipped)`; without the file:
-  `no FILES.TXT`. `N listed` counts every file the listing saw (FILES.TXT itself included);
+  `no FILES.TXT`. `N listed` counts every file the listing saw (FILES.TXT and a leftover `FILES.TXT.new` left out);
   `W wanted` the `\bin` files to import, `R read` those read.
 - then, as before: `U unchanged, C compared with the pool, I imported (E manifest entries before)`.
 
@@ -69,14 +82,15 @@ in OVMF. The log then starts with `TEST SWITCH bootfiles-failat=K`.
 
 ## 4. What the NUC should show after the fix
 
-With the w24-b kernel and a staged `\bin` that has FILES.TXT (`scratch/nuc_w24b_stage.sh`),
+With the w24-b kernel and `\bin` staged by `tools/remote/nuc-stage-bin.sh` (the lead's
+`scratch/nuc_w24b_stage.sh` calls it),
 after the next boot `scratch/nuc_w24b_check.sh` (it pipes `tools/remote/nuc-bootfiles-check.sh`
 to the NUC over SSH; no one at the screen needed) prints this boot's lines and:
 
 - `R read` equal to the ESP's wanted count (and `0 failed`), `/usr/libexec/hydra-nm` present,
   then `BOOTFILES-OK`;
 - and one of:
-  - `258 listed ... (listing complete, ...)` with no listing lines: the lenient reading of the
+  - `257 listed ... (listing complete, ...)` with no listing lines: the lenient reading of the
     record was the fix (the firmware's NUL lay past the reported size);
   - `listing entry 56 try N ...: status 0x...` lines: the firmware itself fails at the long
     name; the status and whether a bigger buffer helped are in those lines; FILES.TXT brought in

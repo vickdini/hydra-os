@@ -748,3 +748,9 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
   free list hands them out again (`[memdebug] frame ... written after it was freed`, counters
   `POISON_HITS`/`POISON_CHECKS`); `src/main.rs` (shared) sets it after the takeover (`tests/host-t34` stub `set_poison_free`). Host test
   t32 `poisoned_free_frames_catch_writes_after_free`.
+- Review 1 (24-B): `bootlist::merge` keeps the listing's spelling for a wanted listed name and
+  drops a listed 8.3 alias of a FILES.TXT name; `next_size` capped (`MAX_TRIES` = 4);
+  FILES.TXT/FILES.TXT.new never listed as boot files; `files_txt.py` writes LF;
+  `docker/Dockerfile` (shared) installs python3; `proc.rs` stack reads only after
+  `is_user_range`; new `tools/remote/nuc-stage-bin.sh HOST [IMG|DIR]` stages \bin and writes
+  FILES.TXT from the partition's exact \bin afterwards.
