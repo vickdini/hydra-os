@@ -67,6 +67,68 @@ pub fn digest(data: &[u8]) -> [u8; 32] {
     out
 }
 
+// w24-w begin
+/// SHA-256 over several pieces (for HMAC-SHA256, the SAE and PMF key derivations).
+#[derive(Clone)]
+pub struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    n: usize,
+    len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Sha256 {
+        Sha256::new()
+    }
+}
+
+impl Sha256 {
+    pub fn new() -> Sha256 {
+        Sha256 { h: H0, buf: [0; 64], n: 0, len: 0 }
+    }
+
+    pub fn update(&mut self, mut d: &[u8]) {
+        self.len += d.len() as u64;
+        if self.n > 0 {
+            let k = (64 - self.n).min(d.len());
+            self.buf[self.n..self.n + k].copy_from_slice(&d[..k]);
+            self.n += k;
+            d = &d[k..];
+            if self.n < 64 {
+                return;
+            }
+            let b = self.buf;
+            block(&mut self.h, &b);
+            self.n = 0;
+        }
+        let mut c = d.chunks_exact(64);
+        for x in &mut c {
+            block(&mut self.h, x);
+        }
+        let r = c.remainder();
+        self.buf[..r.len()].copy_from_slice(r);
+        self.n = r.len();
+    }
+
+    pub fn finish(mut self) -> [u8; 32] {
+        let bits = self.len * 8;
+        let mut pad = [0u8; 72];
+        pad[0] = 0x80;
+        let k = if self.n < 56 { 56 - self.n } else { 120 - self.n };
+        pad[k..k + 8].copy_from_slice(&bits.to_be_bytes());
+        let p = pad;
+        self.update(&p[..k + 8]);
+        let mut out = [0u8; 32];
+        for (o, v) in out.chunks_exact_mut(4).zip(self.h) {
+            o.copy_from_slice(&v.to_be_bytes());
+        }
+        self.buf.fill(0);
+        out
+    }
+}
+// w24-w end
+
 /// `digest` as 64 lower-case hex digits.
 pub fn hex(d: &[u8; 32]) -> [u8; 64] {
     const HEX: &[u8; 16] = b"0123456789abcdef";

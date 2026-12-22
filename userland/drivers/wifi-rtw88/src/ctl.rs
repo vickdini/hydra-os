@@ -168,6 +168,19 @@ pub struct Info<'a> {
     pub tx_kbps: u32,
     pub connected_s: u64,
     pub error: &'a str,
+    // w24-w begin
+    /// What the driver can do (`caps=`: `sae`, `h2e`, `pmf`).
+    pub caps: &'a str,
+    /// While linked: the method (`open`, `psk`, `sae`), PMF on the link, a transition
+    /// network that fell back from SAE to PSK.
+    pub akm: Option<&'a str>,
+    pub pmf: Option<bool>,
+    pub sae_fallback: bool,
+    /// Review 2: the link's message 3 had Transition Disable (WPA3-Personal): `td=1`.
+    pub td: bool,
+    /// Review 2: SAE confirms keep failing: the password may be wrong (`pw_doubt=1`).
+    pub pw_doubt: bool,
+    // w24-w end
 }
 
 /// The `MSG_WIFI_INFO` text.
@@ -176,6 +189,10 @@ pub fn info(i: &Info) -> String {
     let _ = writeln!(s, "v={}", VERSION);
     let _ = writeln!(s, "state={}", i.state);
     let _ = writeln!(s, "adapter={}", i.mac.is_some() as u8);
+    // w24-w
+    if !i.caps.is_empty() {
+        let _ = writeln!(s, "caps={}", i.caps);
+    }
     if let Some(m) = &i.mac {
         let _ = writeln!(s, "mac={}", mac(m));
     }
@@ -197,6 +214,19 @@ pub fn info(i: &Info) -> String {
         let (f, w, r) = ap_flags(b);
         let _ = writeln!(s, "flags={:x} {:x} {:x}", f, w, r);
         let _ = writeln!(s, "connected_s={}", i.connected_s);
+        // w24-w
+        if let Some(a) = i.akm {
+            let _ = writeln!(s, "akm={}", a);
+        }
+        if let Some(p) = i.pmf {
+            let _ = writeln!(s, "pmf={}", p as u8);
+        }
+        if i.sae_fallback {
+            let _ = writeln!(s, "sae_fallback=1");
+        }
+        if i.td {
+            let _ = writeln!(s, "td=1");
+        }
     }
     let _ = writeln!(s, "gen={}", i.generation);
     if let Some(t) = i.target {
@@ -205,6 +235,10 @@ pub fn info(i: &Info) -> String {
         s.push('\n');
     }
     let _ = writeln!(s, "from_conf={}", i.from_conf as u8);
+    // w24-w review 2
+    if i.pw_doubt {
+        let _ = writeln!(s, "pw_doubt=1");
+    }
     let _ = writeln!(s, "need_key={}", i.need_key as u8);
     if let Some(p) = i.psk_for {
         s.push_str("psk_for=");

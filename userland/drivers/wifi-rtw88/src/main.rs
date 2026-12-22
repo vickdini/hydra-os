@@ -74,6 +74,10 @@ mod rand;
 mod sec;
 // w23-n: the state and scan table for programs (the NetworkManager stand-in, step W5)
 mod ctl;
+// w24-w: WPA3-SAE and protected management frames (step W4)
+mod kdf;
+mod pmf;
+mod sae;
 
 use alloc::format;
 use alloc::string::String;
@@ -142,6 +146,9 @@ static LOW_POWER: AtomicBool = AtomicBool::new(false);
 // w21-w end
 /// w22-f: knob `sw-crypto` (boot word `rtwswcrypto`): CCMP in software, no keys in the chip.
 static SW_CRYPTO: AtomicBool = AtomicBool::new(false);
+/// w24-w: knobs `no-sae`, `no-pmf` (boot words `rtwnosae`, `rtwnopmf`): WPA3-SAE, PMF off.
+static NO_SAE: AtomicBool = AtomicBool::new(false);
+static NO_PMF: AtomicBool = AtomicBool::new(false);
 /// w22-f: `EKEYREJECTED`: a passphrase that cannot be one (8..63 characters, or 64 hex
 /// digits).
 const EKEYREJECTED: i64 = -129;
@@ -634,6 +641,7 @@ impl St {
                 let f = &body[..body.len() - rx::FCS_LEN];
                 if let Some(bss) = ieee80211::parse(f) {
                     n.beacons += 1;
+                    link.note_bss(&bss); // w24-w review 1: WPA3-only / PMF-required SSIDs
                     if scanning {
                         table.add(bss, s.signal, tuned);
                     }
@@ -738,6 +746,13 @@ impl St {
             if a.link.sw_crypto {
                 knobs.push("sw-crypto");
             }
+            // w24-w
+            if NO_SAE.load(Ordering::Relaxed) {
+                knobs.push("no-sae");
+            }
+            if NO_PMF.load(Ordering::Relaxed) {
+                knobs.push("no-pmf");
+            }
             if !knobs.is_empty() {
                 let _ = writeln!(s, "knobs: {}", knobs.join(", "));
             }
@@ -752,7 +767,7 @@ impl St {
             if let Some(p) = &a.link.psk {
                 let mut n = String::new();
                 scan::ssid_text(&mut n, &p.ssid);
-                let _ = writeln!(s, "passphrase: known for {} (kept as its PMK until wifi disconnect)", n);
+                let _ = writeln!(s, "passphrase: known for {} (kept as its PMK{} until wifi disconnect)", n, if p.password.is_some() && eapol::policy().sae { ", and as the passphrase for WPA3-SAE," } else { "" });
             }
             if !rand::hardware() {
                 let _ = writeln!(s, "random numbers: no RDRAND on this CPU (the handshake's nonces come from the time stamp counter)");
@@ -817,17 +832,18 @@ impl St {
                 let ssid = own_win()[..len].to_vec();
                 if plen > 0 {
                     let w = own_win();
-                    let r = secret_pmk(&w[len..len + plen], &ssid);
+                    // w24-w: the PMK, and the passphrase itself for WPA3-SAE
+                    let mut secret = w[len..len + plen].to_vec();
                     crypto::wipe(&mut w[len..len + plen]);
-                    match r {
-                        Some(mut pmk) => {
-                            if let Some(a) = self.ad.as_mut() {
-                                a.link.set_psk(&ssid, &pmk);
-                            }
-                            crypto::wipe(&mut pmk);
-                        }
-                        None => return reply([EKEYREJECTED as u64, 0, 0, 0]),
+                    let ok = secret_pmk(&secret, &ssid).map(|mut p| crypto::wipe(&mut p)).is_some();
+                    if !ok {
+                        crypto::wipe(&mut secret);
+                        return reply([EKEYREJECTED as u64, 0, 0, 0]);
                     }
+                    if let Some(a) = self.ad.as_mut() {
+                        a.link.set_secret(&ssid, &secret);
+                    }
+                    crypto::wipe(&mut secret);
                 }
                 // w22-f (review 2 M-B): a manual connect starts the failure counts again
                 if let Some(a) = self.ad.as_mut() {
@@ -1036,11 +1052,9 @@ impl St {
                         }
                     }
                     Some(Ok(mut secret)) => {
-                        if let Some(mut pmk) = secret_pmk(&secret, &ssid) {
-                            if let Some(a) = self.ad.as_mut() {
-                                a.link.set_psk_from_conf(&ssid, &pmk, now * 10);
-                            }
-                            crypto::wipe(&mut pmk);
+                        // w24-w: the PMK and (for SAE) the passphrase
+                        if let Some(a) = self.ad.as_mut() {
+                            a.link.set_secret_from_conf(&ssid, &secret, now * 10);
                         }
                         crypto::wipe(&mut secret);
                     }
@@ -1123,12 +1137,13 @@ impl St {
     /// w23-n: the `MSG_WIFI_INFO` text (`ctl.rs`).
     fn info_text(&self) -> String {
         let now = sys::uptime_ticks();
-        let mut i = ctl::Info { state: self.state(), scanning: self.scan.is_some(), link: "idle", error: &self.last_error, ..ctl::Info::default() };
+        let mut i = ctl::Info { state: self.state(), scanning: self.scan.is_some(), link: "idle", error: &self.last_error, caps: eapol::caps_words(&eapol::policy()), ..ctl::Info::default() };
         i.last_scan = self.last_scan.map(|(at, _)| (now - at) / 100);
         i.target = self.plan.target.as_deref();
         i.from_conf = self.plan.from_conf;
         if let Some(a) = &self.ad {
             i.mac = Some(a.chip.p.efuse.mac);
+            i.pw_doubt = a.link.pw_doubt; // w24-w review 2
             i.link = if a.link.authorized() {
                 "authorized"
             } else if a.link.connected() {
@@ -1143,6 +1158,13 @@ impl St {
                 i.channel = a.link.channel;
                 i.signal = a.link.sta.signal;
                 i.connected_s = (now * 10).saturating_sub(a.link.connected_at) / 1000;
+            }
+            // w24-w: the method and PMF
+            if a.link.connected() || a.link.joining() {
+                i.akm = a.link.sec.map(|s| s.word());
+                i.pmf = a.link.sec.map(|s| s.pmf());
+                i.sae_fallback = a.link.sae_fallback;
+                i.td = a.link.td; // (review 2)
             }
             i.generation = a.link.generation;
             i.need_key = a.link.need_key;
@@ -1246,12 +1268,16 @@ fn main(args: &[&str]) {
         ("fix-rate", &FIX_RATE, "data frames at the band's lowest rate, no rate adaptation"),
         ("low-power", &LOW_POWER, "TX power index capped at 0x18"),
         ("sw-crypto", &SW_CRYPTO, "CCMP in software (no keys in the chip's key table)"),
+        ("no-sae", &NO_SAE, "WPA3-SAE off (WPA2/WPA3 networks join with WPA2-PSK)"),
+        ("no-pmf", &NO_PMF, "protected management frames off"),
     ] {
         if args.contains(&word) {
             flag.store(true, Ordering::Relaxed);
             println!("[wifi] {}: {} (test knob)", word, what);
         }
     }
+    // w24-w: what the driver may use
+    eapol::set_policy(eapol::Policy { sae: !NO_SAE.load(Ordering::Relaxed), pmf: !NO_PMF.load(Ordering::Relaxed) });
     let usb = match sys::svc_attach(ENDPOINT_USB_DEV) {
         Ok(w) => w as *mut u8,
         Err(e) => {

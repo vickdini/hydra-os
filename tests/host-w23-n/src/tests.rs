@@ -152,6 +152,7 @@ fn info_lines() {
         tx_kbps: ctl::rate_kbps(0x13, true),
         connected_s: 40,
         error: "",
+        ..ctl::Info::default() // w24-w: caps, akm, pmf, sae_fallback
     };
     let s = ctl::info(&i);
     let want = format!(

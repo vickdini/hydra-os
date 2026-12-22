@@ -53,6 +53,13 @@ pub const TRIES: u8 = 3;
 /// [`PROBE_WAIT_MS`]: it is gone.
 pub const BEACON_LOSS_MS: u64 = 3000;
 pub const PROBE_WAIT_MS: u64 = 1000;
+/// w24-w: SAE: the wait for each answer (the access point does the same elliptic-curve work
+/// we do), tries.
+pub const SAE_TIMEOUT_MS: u64 = 600;
+pub const SAE_TRIES: u8 = 4;
+/// w24-w: association comeback (status 30) waits at most this long, and this often.
+pub const COMEBACK_MAX_MS: u64 = 3000;
+pub const COMEBACKS: u8 = 3;
 
 /// The station's capabilities for the association request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +109,18 @@ pub enum Event {
     BaStart { tid: u8, ssn: u16, size: u16 },
     /// The agreement for `tid` is over.
     BaStop { tid: u8 },
+    // w24-w begin
+    /// SAE finished (the PMK is in [`Sta::sae`]); the association request follows.
+    SaeDone,
+    /// SAE failed (before the [`Event::Down`] that follows).
+    SaeFailed(&'static str, u16, crate::sae::FailKind),
+    /// The association was refused for now (status 30); tried again after this many ms.
+    Comeback(u64),
+    /// An SA Query request from the access point (transaction ID): answer it.
+    SaQuery([u8; 2]),
+    /// An SA Query response (transaction ID).
+    SaQueryResp([u8; 2]),
+    // w24-w end
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +149,19 @@ pub struct Sta {
     pub beacons: u64,
     /// w22-f: the RSN element of the association request (WPA2-PSK), if any.
     pub rsn_ie: Option<Vec<u8>>,
+    // w24-w begin
+    /// The RSN Extension element of the association request (SAE with H2E).
+    pub rsnxe: Option<[u8; 3]>,
+    /// The security being joined with (the RSN element is rebuilt with the PMKID after SAE).
+    pub sec: Option<crate::eapol::Sec>,
+    /// The SAE exchange while authenticating with SAE (its keys stay until the link takes
+    /// them).
+    pub sae: Option<alloc::boxed::Box<crate::sae::Sae>>,
+    /// The last SAE frame sent (sent again on a timeout).
+    sae_last: Option<Vec<u8>>,
+    /// The association comeback waits taken (status 30, PMF).
+    pub comebacks: u8,
+    // w24-w end
 }
 
 /// Little-endian u16 at `b[o..]`.
@@ -327,8 +359,66 @@ pub fn parse_assoc_resp(body: &[u8], bss: &Bss, caps: &Caps) -> Result<Assoc, u1
 
 impl Sta {
     pub fn new(me: [u8; 6]) -> Sta {
-        Sta { me, bss: None, state: State::Idle, caps: Caps::default(), tries: 0, deadline: 0, last_beacon: 0, last_heard: 0, probing: None, assoc: None, signal: None, beacons: 0, rsn_ie: None }
+        Sta { me, bss: None, state: State::Idle, caps: Caps::default(), tries: 0, deadline: 0, last_beacon: 0, last_heard: 0, probing: None, assoc: None, signal: None, beacons: 0, rsn_ie: None, rsnxe: None, sec: None, sae: None, sae_last: None, comebacks: 0 }
     }
+
+    // w24-w begin
+    /// The association request with our RSN element and RSN Extension element.
+    fn assoc_req(&self, bss: &Bss) -> Vec<u8> {
+        let mut f = assoc_frame_rsn(&self.me, bss, &self.caps, self.rsn_ie.as_deref());
+        if let Some(x) = &self.rsnxe {
+            // (before the vendor-specific WMM element, after HT capabilities)
+            let at = if bss.wmm.is_some() { f.len() - 9 } else { f.len() };
+            f.splice(at..at, x.iter().copied());
+        }
+        f
+    }
+
+    /// Starts joining `bss` with SAE authentication (exchange `sae`, its commit first).
+    pub fn join_sae(&mut self, bss: Bss, sae: alloc::boxed::Box<crate::sae::Sae>, now: u64) -> Vec<Event> {
+        let mut ev = self.join(bss, now);
+        ev.clear();
+        let mut f = mgmt_header(FC_AUTH, &sae.ap(), &self.me, &sae.ap());
+        f.extend_from_slice(&sae.commit_frame());
+        self.sae = Some(sae);
+        self.sae_last = Some(f.clone());
+        self.deadline = now + SAE_TIMEOUT_MS;
+        ev.push(Event::Send(f));
+        ev
+    }
+
+    /// An SAE authentication frame from the access point (state Auth).
+    fn on_sae(&mut self, body: &[u8], bss: &Bss, now: u64) -> Vec<Event> {
+        let Some(s) = self.sae.as_mut() else { return Vec::new() };
+        match s.on_frame_at(body, now) {
+            crate::sae::Step::Send(b) => {
+                let mut f = mgmt_header(FC_AUTH, &bss.bssid, &self.me, &bss.bssid);
+                f.extend_from_slice(&b);
+                self.sae_last = Some(f.clone());
+                self.tries = 1;
+                self.deadline = now + SAE_TIMEOUT_MS;
+                alloc::vec![Event::Send(f)]
+            }
+            crate::sae::Step::Done => {
+                self.sae_last = None;
+                let pmkid = s.keys.as_ref().map(|k| k.pmkid);
+                if let (Some(sec), Some(id)) = (self.sec, pmkid) {
+                    self.rsn_ie = Some(crate::eapol::rsn_ie_for(&sec, Some(&id)));
+                }
+                self.state = State::Assoc;
+                self.tries = 1;
+                self.deadline = now + ASSOC_TIMEOUT_MS;
+                alloc::vec![Event::SaeDone, Event::Send(self.assoc_req(bss))]
+            }
+            crate::sae::Step::Nothing => Vec::new(),
+            crate::sae::Step::Fail(why, code) => {
+                let mut ev = alloc::vec![Event::SaeFailed(why, code, crate::sae::status_kind(code))];
+                ev.extend(self.down(why, code));
+                ev
+            }
+        }
+    }
+    // w24-w end
 
     /// Starts joining `bss` (the radio is already on its channel): authentication first.
     pub fn join(&mut self, bss: Bss, now: u64) -> Vec<Event> {
@@ -368,6 +458,10 @@ impl Sta {
         self.bss = None;
         self.assoc = None;
         self.probing = None;
+        // w24-w
+        self.sae = None;
+        self.sae_last = None;
+        self.comebacks = 0;
     }
 
     fn down(&mut self, why: &'static str, code: u16) -> Vec<Event> {
@@ -383,12 +477,31 @@ impl Sta {
     pub fn tick(&mut self, now: u64) -> Vec<Event> {
         let Some(bss) = self.bss.clone() else { return Vec::new() };
         match self.state {
+            // w24-w: SAE: the last commit or confirm again
+            State::Auth if now >= self.deadline && self.sae.is_some() => {
+                if self.tries >= SAE_TRIES {
+                    // review 1: silence is no evidence of a wrong password; only a confirm
+                    // that did not check is
+                    use crate::sae::FailKind;
+                    let (why, kind) = match self.sae.as_ref() {
+                        Some(s) if s.bad_confirms > 0 => ("the access point's SAE confirm did not check (wrong password?)", FailKind::BadConfirm),
+                        Some(s) if s.phase == crate::sae::Phase::Confirmed => ("no SAE confirm from the access point", FailKind::NoConfirm),
+                        _ => ("no answer to the SAE commit", FailKind::NoAnswer),
+                    };
+                    let mut ev = alloc::vec![Event::SaeFailed(why, 0, kind)];
+                    ev.extend(self.down(why, 0));
+                    return ev;
+                }
+                self.tries += 1;
+                self.deadline = now + SAE_TIMEOUT_MS;
+                self.sae_last.clone().map(|f| alloc::vec![Event::Send(f)]).unwrap_or_default()
+            }
             State::Auth | State::Assoc if now >= self.deadline => {
                 if self.tries >= TRIES {
                     return self.down(if self.state == State::Auth { "no answer to authentication" } else { "no answer to association" }, 0);
                 }
                 self.tries += 1;
-                let (f, t) = if self.state == State::Auth { (auth_frame(&self.me, &bss.bssid), AUTH_TIMEOUT_MS) } else { (assoc_frame_rsn(&self.me, &bss, &self.caps, self.rsn_ie.as_deref()), ASSOC_TIMEOUT_MS) };
+                let (f, t) = if self.state == State::Auth { (auth_frame(&self.me, &bss.bssid), AUTH_TIMEOUT_MS) } else { (self.assoc_req(&bss), ASSOC_TIMEOUT_MS) };
                 self.deadline = now + t;
                 alloc::vec![Event::Send(f)]
             }
@@ -445,6 +558,14 @@ impl Sta {
                 self.heard(now);
                 Vec::new()
             }
+            // w24-w: SAE
+            FC_AUTH if to_us && self.state == State::Auth && self.sae.is_some() => {
+                if le16(body, 0) != Some(crate::sae::ALG_SAE) {
+                    return Vec::new();
+                }
+                self.heard(now);
+                self.on_sae(body, &bss, now)
+            }
             FC_AUTH if to_us && self.state == State::Auth => {
                 let (Some(alg), Some(seq), Some(status)) = (le16(body, 0), le16(body, 2), le16(body, 4)) else { return Vec::new() };
                 if alg != 0 || seq != 2 {
@@ -457,10 +578,19 @@ impl Sta {
                 self.state = State::Assoc;
                 self.tries = 1;
                 self.deadline = now + ASSOC_TIMEOUT_MS;
-                alloc::vec![Event::Send(assoc_frame_rsn(&self.me, &bss, &self.caps, self.rsn_ie.as_deref()))]
+                alloc::vec![Event::Send(self.assoc_req(&bss))]
             }
             FC_ASSOC_RESP | FC_REASSOC_RESP if to_us && self.state == State::Assoc => {
                 self.heard(now);
+                // w24-w: status 30 (PMF): the access point still holds our old association
+                // and checks it with an SA Query; try again after the comeback time
+                if le16(body, 2) == Some(crate::pmf::STATUS_TRY_LATER) && self.comebacks < COMEBACKS {
+                    self.comebacks += 1;
+                    let wait = body.get(6..).and_then(crate::pmf::comeback_ms).unwrap_or(1000).clamp(100, COMEBACK_MAX_MS);
+                    self.tries = 0;
+                    self.deadline = now + wait;
+                    return alloc::vec![Event::Comeback(wait)];
+                }
                 match parse_assoc_resp(body, &bss, &self.caps) {
                     Ok(a) => {
                         self.state = State::Connected;
@@ -485,6 +615,14 @@ impl Sta {
 
     /// Block Ack action frames: ADDBA Request (answered), DELBA.
     fn on_action(&mut self, b: &[u8], bss: &Bss) -> Vec<Event> {
+        // w24-w: SA Query (the link checked the frame's protection)
+        if b.len() >= 4 && b[0] == crate::pmf::CAT_SA_QUERY {
+            return match b[1] {
+                crate::pmf::SA_QUERY_REQUEST => alloc::vec![Event::SaQuery([b[2], b[3]])],
+                crate::pmf::SA_QUERY_RESPONSE => alloc::vec![Event::SaQueryResp([b[2], b[3]])],
+                _ => Vec::new(),
+            };
+        }
         if b.len() < 2 || b[0] != 3 {
             return Vec::new();
         }

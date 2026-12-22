@@ -69,18 +69,70 @@ static void t_driver_text(void) {
 
 static void t_key_mgmt(void) {
     const char *why = NULL;
-    const char *k = nm_key_mgmt_for(0, 0, 0, &why);
+    const char *k = nm_key_mgmt_for(0, 0, 0, 0, &why);
     CHECK(k && !strcmp(k, ""));
-    k = nm_key_mgmt_for(1, 0, 0x188, &why);
+    k = nm_key_mgmt_for(1, 0, 0x188, 0, &why);
     CHECK(k && !strcmp(k, "wpa-psk"));
-    k = nm_key_mgmt_for(1, 0, 0x588, &why); /* WPA2/WPA3 transition: PSK works */
+    k = nm_key_mgmt_for(1, 0, 0x588, 0, &why); /* WPA2/WPA3 transition: PSK works */
     CHECK(k && !strcmp(k, "wpa-psk"));
-    k = nm_key_mgmt_for(1, 0, 0x488, &why); /* WPA3 only */
+    k = nm_key_mgmt_for(1, 0, 0x488, 0, &why); /* WPA3 only */
     CHECK(!k && why && strstr(why, "WPA3"));
-    k = nm_key_mgmt_for(1, 0, 0x288, &why);
+    k = nm_key_mgmt_for(1, 0, 0x288, 0, &why);
     CHECK(!k && why);
-    k = nm_key_mgmt_for(1, 0, 0, &why);
+    k = nm_key_mgmt_for(1, 0, 0, 0, &why);
     CHECK(!k && why && strstr(why, "WEP"));
+    /* wave 24: with SAE in the driver's caps, as NetworkManager/plasma-nm choose */
+    k = nm_key_mgmt_for(1, 0, 0x588, WCAP_SAE | WCAP_PMF, &why); /* transition: SAE */
+    CHECK(k && !strcmp(k, "sae"));
+    k = nm_key_mgmt_for(1, 0, 0x488, WCAP_SAE, &why); /* WPA3 only: SAE */
+    CHECK(k && !strcmp(k, "sae"));
+    k = nm_key_mgmt_for(1, 0, 0x188, WCAP_SAE, &why); /* WPA2 only: PSK still */
+    CHECK(k && !strcmp(k, "wpa-psk"));
+    k = nm_key_mgmt_for(0, 0, 0, WCAP_SAE, &why);
+    CHECK(k && !strcmp(k, ""));
+    k = nm_key_mgmt_for(1, 0, 0x288, WCAP_SAE, &why); /* enterprise: still refused */
+    CHECK(!k && why && strstr(why, "802.1X"));
+    k = nm_key_mgmt_for(1, 0x108, 0, WCAP_SAE, &why); /* WPA1 only */
+    CHECK(!k && why && strstr(why, "WPA (version 1)"));
+    /* the key-mgmt a connection asks for */
+    CHECK(nm_key_mgmt_check("", 0) == NULL && nm_key_mgmt_check("wpa-psk", 0) == NULL);
+    CHECK(nm_key_mgmt_check("sae", 0) != NULL && strstr(nm_key_mgmt_check("sae", 0), "SAE"));
+    CHECK(nm_key_mgmt_check("sae", WCAP_PMF) != NULL);
+    CHECK(nm_key_mgmt_check("sae", WCAP_SAE) == NULL);
+    CHECK(nm_key_mgmt_check("none", WCAP_SAE) && strstr(nm_key_mgmt_check("none", WCAP_SAE), "WEP"));
+    CHECK(nm_key_mgmt_check("wpa-eap", WCAP_SAE) && strstr(nm_key_mgmt_check("wpa-eap", WCAP_SAE), "802.1X"));
+    CHECK(nm_key_mgmt_check("owe", WCAP_SAE) != NULL && nm_key_mgmt_check("x", WCAP_SAE) != NULL);
+    /* the RsnFlags shown: SAE masked only from a transition network without SAE caps */
+    CHECK(nm_rsn_shown(0x588, 0) == 0x188);
+    CHECK(nm_rsn_shown(0x588, WCAP_PMF | WCAP_H2E) == 0x188);
+    CHECK(nm_rsn_shown(0x588, WCAP_SAE) == 0x588);
+    CHECK(nm_rsn_shown(0x488, 0) == 0x488); /* WPA3 only: shown as WPA3 (not joinable) */
+    CHECK(nm_rsn_shown(0x188, 0) == 0x188 && nm_rsn_shown(0, 0) == 0);
+    /* a masked transition network chooses wpa-psk, an unmasked one sae */
+    k = nm_key_mgmt_for(1, 0, nm_rsn_shown(0x588, 0), 0, &why);
+    CHECK(k && !strcmp(k, "wpa-psk"));
+}
+
+/* wave 24: the driver's caps and link method lines */
+static void t_driver_caps(void) {
+    CHECK(nm_caps_parse("") == 0);
+    CHECK(nm_caps_parse("sae") == WCAP_SAE);
+    CHECK(nm_caps_parse("sae pmf h2e") == (WCAP_SAE | WCAP_PMF | WCAP_H2E));
+    CHECK(nm_caps_parse("  pmf   future-thing sae2 saex h2e ") == (WCAP_PMF | WCAP_H2E));
+    struct winfo w;
+    /* an older driver: no caps line, no akm/pmf */
+    CHECK(winfo_parse("v=1\nstate=5\nadapter=1\nlink=authorized\nssid=486f6d65\n", &w) == 0);
+    CHECK(w.caps == 0 && w.akm[0] == 0 && w.pmf == -1 && w.sae_fallback == 0);
+    const char *t = "v=1\nstate=5\nadapter=1\nscanning=0\ncaps=sae pmf h2e\nlink=authorized\nssid=486f6d65\nbssid=aa:bb:cc:dd:ee:ff\n"
+                    "security=wpa2-wpa3\nflags=1 0 588\nakm=sae\npmf=1\ngen=1\nnew_key=whatever\n";
+    CHECK(winfo_parse(t, &w) == 0);
+    CHECK(w.caps == (WCAP_SAE | WCAP_PMF | WCAP_H2E) && !strcmp(w.akm, "sae") && w.pmf == 1 && w.rsn == 0x588 && !w.sae_fallback);
+    CHECK(!strcmp(w.security, "wpa2-wpa3"));
+    t = "v=1\nstate=5\nadapter=1\ncaps=sae pmf\nlink=authorized\nakm=psk\npmf=0\nsae_fallback=1\n";
+    CHECK(winfo_parse(t, &w) == 0 && !strcmp(w.akm, "psk") && w.pmf == 0 && w.sae_fallback == 1);
+    /* (an unknown method word is not taken) */
+    CHECK(winfo_parse("v=1\nakm=wep104\npmf=7\n", &w) == 0 && w.akm[0] == 0 && w.pmf == 1);
+    CHECK(winfo_parse("v=1\nakm=saesaesae\n", &w) == 0 && w.akm[0] == 0);
 }
 
 static void t_keyfile(void) {
@@ -291,6 +343,91 @@ static void t_failures(void) {
     CHECK(failed && (v.reason == NM_REASON_SUPPLICANT_FAILED || v.reason == NM_REASON_SUPPLICANT_TIMEOUT));
 }
 
+/* joins `ssid` with `pass` on the fake from time t; the time it was authorized, -1 */
+static long long fake_join(struct fake_wifi *f, struct winfo *w, const char *ssid, const char *pass, long long t) {
+    CHECK(fake_connect(f, (const uint8_t *)ssid, (int)strlen(ssid), pass, t) == 0);
+    for (long long u = t + 100; u < t + 5000; u += 100) {
+        step(f, w, u);
+        if (!strcmp(w->link, "authorized"))
+            return u;
+    }
+    return -1;
+}
+
+/* wave 24: the fake's caps, transition and WPA3-only networks, the short list of a scan,
+ * reading its file again */
+static void t_wpa3_fake(void) {
+    static const char N1[] = "caps=pmf\nscan_ms=1000\nHome|correct horse|-48|6\nHot|hotspot pass|-50|11|trans\nW3|wpa3 secret|-60|1|sae\n";
+    static const char N2[] = "caps=sae pmf h2e\nscan_ms=1000\nHome|correct horse|-48|6\nHot|hotspot pass|-50|11|trans\nW3|wpa3 secret|-60|1|sae\n";
+    static const char N3[] = "caps=sae pmf h2e\nHome|correct horse|-48|6\nW3|wpa3 secret|-60|1|sae\n";
+    struct fake_wifi f;
+    struct winfo w;
+    struct wbss l[16];
+    char buf[2048];
+    fake_load(&f, N1);
+    CHECK(f.n == 3 && f.has_caps && f.caps == WCAP_PMF && f.scan_ms == 1000);
+    CHECK(f.net[0].mode == FAKE_PSK && f.net[1].mode == FAKE_TRANS && f.net[2].mode == FAKE_SAE);
+    fake_list(&f, buf, sizeof buf);
+    CHECK(wlist_parse(buf, l, 16) == 0);
+    f.scan_until = 1000;
+    step(&f, &w, 100);
+    CHECK(w.scanning && w.caps == WCAP_PMF);
+    fake_list(&f, buf, sizeof buf);
+    CHECK(wlist_parse(buf, l, 16) == 1); /* (the driver's table is cleared when a scan starts) */
+    step(&f, &w, 1100);
+    CHECK(!w.scanning);
+    fake_list(&f, buf, sizeof buf);
+    CHECK(wlist_parse(buf, l, 16) == 3);
+    CHECK(l[1].rsn == 0x588 && l[1].joinable && l[2].rsn == 0x488 && !l[2].joinable && l[0].rsn == 0x188);
+    /* a transition network without SAE: PSK, PMF (capable) */
+    long long t = fake_join(&f, &w, "Hot", "hotspot pass", 2000);
+    CHECK(t > 0 && !strcmp(w.akm, "psk") && w.pmf == 1 && !strcmp(w.security, "wpa2-wpa3") && w.rsn == 0x588);
+    /* WPA3 only without SAE: refused by the driver */
+    CHECK(fake_connect(&f, (const uint8_t *)"W3", 2, "wpa3 secret", 10000) == 0);
+    for (long long u = 10100; u < 13000; u += 100)
+        step(&f, &w, u);
+    CHECK(strcmp(w.link, "authorized") != 0 && strstr(w.error, "SAE"));
+    fake_disconnect(&f);
+    /* the old Home network: PSK, no PMF */
+    t = fake_join(&f, &w, "Home", "correct horse", 14000);
+    CHECK(t > 0 && !strcmp(w.akm, "psk") && w.pmf == 0);
+    /* the file again with SAE in the caps: the link stays, W3 becomes joinable */
+    fake_reload(&f, N2);
+    CHECK(f.caps == (WCAP_SAE | WCAP_PMF | WCAP_H2E) && f.n == 3 && f.target == 0 && f.link == 3);
+    step(&f, &w, 20000);
+    CHECK(!strcmp(w.link, "authorized") && w.caps == (WCAP_SAE | WCAP_PMF | WCAP_H2E));
+    fake_list(&f, buf, sizeof buf);
+    CHECK(wlist_parse(buf, l, 16) == 3 && l[2].joinable && l[1].rsn == 0x588);
+    t = fake_join(&f, &w, "Hot", "hotspot pass", 21000);
+    CHECK(t > 0 && !strcmp(w.akm, "sae") && w.pmf == 1);
+    t = fake_join(&f, &w, "W3", "wpa3 secret", 30000);
+    CHECK(t > 0 && !strcmp(w.akm, "sae") && w.pmf == 1 && !strcmp(w.security, "wpa3-sae"));
+    /* a wrong SAE password: as a wrong PSK */
+    CHECK(fake_connect(&f, (const uint8_t *)"W3", 2, "not the secret", 40000) == 0);
+    for (long long u = 40100; u < 45000 && !w.need_key; u += 100)
+        step(&f, &w, u);
+    CHECK(w.need_key && strcmp(w.link, "authorized") != 0);
+    /* the joined network leaves the file: the link drops; the target is found by its SSID */
+    t = fake_join(&f, &w, "Hot", "hotspot pass", 50000);
+    CHECK(t > 0);
+    char b1[18], b2[18];
+    fake_bssid(&f.net[2], b1);
+    fake_reload(&f, N3);
+    CHECK(f.n == 2 && f.target == -1 && f.link == 0 && f.scan_ms == 400);
+    /* (a network keeps its BSSID when another leaves the list) */
+    CHECK(!strcmp(fake_bssid(&f.net[1], b2), b1) && strcmp(b1, fake_bssid(&f.net[0], b2)) != 0);
+    t = fake_join(&f, &w, "W3", "wpa3 secret", 60000);
+    CHECK(t > 0 && f.target == 1);
+    fake_reload(&f, N2);
+    CHECK(f.target == 2 && f.link == 3);
+    /* no caps line: an older driver */
+    fake_load(&f, NETS);
+    fake_info(&f, 0, buf, sizeof buf);
+    CHECK(!strstr(buf, "caps=") && winfo_parse(buf, &w) == 0 && w.caps == 0);
+    t = fake_join(&f, &w, "Home", "correct horse", 1000);
+    CHECK(t > 0 && !strcmp(w.akm, "psk"));
+}
+
 /* the adapter unplugged mid-activation */
 static void t_unplug(void) {
     struct fake_wifi f;
@@ -375,15 +512,46 @@ static void t_review1_words(void) {
     CHECK(keyfile_parse(buf, &d, why, sizeof why) < 0);
 }
 
+/* wave 24 review 2: td= and pw_doubt= from the driver; Transition Disable makes a wpa-psk
+ * profile sae; a doubted password asks (it is not a need for secrets) */
+static void t_review2_td_doubt(void) {
+    struct winfo w;
+    struct act_view v;
+    const char *t = "v=1\nstate=4\nadapter=1\ncaps=sae pmf h2e\nlink=authorized\nssid=486f74\nbssid=02:00:00:00:00:01\n"
+                    "channel=6\nsecurity=wpa2-wpa3\nflags=1 0 588\nconnected_s=1\nakm=sae\npmf=1\ntd=1\ngen=1\ntarget=486f74\n"
+                    "from_conf=0\nneed_key=0\npw_doubt=1\n";
+    CHECK(winfo_parse(t, &w) == 0);
+    CHECK(w.td == 1 && w.pw_doubt == 1 && !strcmp(w.akm, "sae"));
+    CHECK(nm_td_key_mgmt(&w, "wpa-psk") && !strcmp(nm_td_key_mgmt(&w, "wpa-psk"), "sae"));
+    CHECK(nm_td_key_mgmt(&w, "sae") == NULL && nm_td_key_mgmt(&w, "none") == NULL);
+    w.td = 0;
+    CHECK(nm_td_key_mgmt(&w, "wpa-psk") == NULL);
+    snprintf(w.link, sizeof w.link, "joining");
+    w.state = WS_CONNECTING;
+    act_eval(&w, (const uint8_t *)"Hot", 3, 0, 10, &v);
+    CHECK(v.pw_doubt == 1 && !v.need_secrets && !v.failed);
+    act_eval(&w, (const uint8_t *)"Other", 5, 0, 10, &v);
+    CHECK(v.pw_doubt == 0);
+    /* an older driver: neither word */
+    CHECK(winfo_parse("v=1\nstate=4\nadapter=1\nlink=idle\ngen=0\n", &w) == 0 && !w.td && !w.pw_doubt);
+    /* the fake's trans-td network reports td=1 once joined with SAE */
+    struct fake_wifi f;
+    fake_load(&f, "caps=sae pmf h2e\nHot|hotspot pass|-50|6|trans-td\n");
+    CHECK(f.n == 1 && f.net[0].td == 1 && f.net[0].mode == FAKE_TRANS);
+}
+
 int main(void) {
+    t_review2_td_doubt();
     t_basics();
     t_driver_text();
     t_key_mgmt();
+    t_driver_caps();
     t_keyfile();
     t_scan();
     t_connect();
     t_secrets();
     t_failures();
+    t_wpa3_fake();
     t_unplug();
     t_manager();
     t_review1_words();
