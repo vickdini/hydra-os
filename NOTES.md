@@ -769,3 +769,11 @@ Wave 25, group 25-W: PMKSA caching and Wi-Fi step W6 (power save, roaming, count
 - New: `tests/host-w25-w` (29 tests), `tests/hydra-nm/restart.sh` (run by integration.sh), `tools/wifi/hydra-wifi-req.sh` (one `/dev/hydra-wifi` request from a root shell, for SSH on the NUC).
 - Driver-only (owned): `userland/drivers/wifi-rtw88` (`pmksa.rs`, `regd.rs`, `roam.rs`, `lps.rs` new; coex, link, sta, eapol, join, txdesc, txpower, scan, ctl, main changed; THIRD-PARTY.md rows for `ps.c`/`ps.h`, `regd.c`/`regd.h` and the new coex/fw parts). hydra-nm: `nmcore.h` (INFO words, crda parsing, fake restart/country), `hydra-nm.c` (rejoin after a driver restart, country from `/etc/default/crda`, `--crda FILE`, SIGUSR2 in fake mode).
 - Deploy: the kernel (driver embedded) and `hydra-nm.elf`. No packages. LPS is off by default (boot word `rtwlps`).
+- Review 1 (25-W):
+  - A failed cached-PMKSA join ends a roam: `roaming` and `reassoc_from` are cleared in `pmksa_miss`, and `connect()` clears `roaming` unless `roam_to` set `reassoc_from`.
+  - PMKSA strikes: the first failure keeps the entry for one retry. The cache uses fixed slots that are wiped in place.
+  - `Chip::tx_drained` runs before a background-scan channel (at most 100 ms; otherwise no scan).
+  - After a roam, the gateway is checked with ARP: no answer means a new generation and a fresh DHCP lease (`Link::lease` from snooped DHCP ACKs, `link::dhcp_ack`).
+  - hydra-nm retries the country request with back-off (5 s doubling up to 5 min) and records it only on success or EBUSY.
+  - regd.rs and THIRD-PARTY.md now agree on where the channel rules come from (wireless-regdb reading).
+  - Shared test file: `tests/host-w20-w/src/model.rs` has `tx_stuck`, and FIFOPAGE free counts read as drained.

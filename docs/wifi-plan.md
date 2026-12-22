@@ -1213,13 +1213,21 @@ glue in `src/link.rs` and `src/main.rs`. `pmksa.rs` and `roam.rs` are Hydra's ow
 
   Log line: "PMKSA cached for this access point (N min old): SAE skipped, the PMKID goes in
   the association request". If message 1 carries a PMKID KDE, it must be ours.
-- **Fallback.** Any of these drops the entry, and a full SAE join follows 200 ms later:
+- **Fallback.** Any of these is a *strike* against the entry:
   - the AP answers with status 53 (invalid PMKID), or refuses open authentication;
   - message 1 names another PMKID;
   - the handshake times out (the AP starts without our PMKSA).
 
-  The failure does not count against the password. Log line: "not connected: ...: dropped
-  from the cache, joining with a full SAE next".
+  The join is tried again 200 ms later. After the first strike it uses the cached PMKSA
+  once more ("... kept for one more try with the cached PMKSA"), so a single forged frame
+  does not cost the cache. The second strike drops the entry and a full SAE join follows
+  ("not connected: ...: dropped from the cache, joining with a full SAE next"). A join that
+  works clears the strike. No failure counts against the password.
+- **Memory.** The entries live in 32 fixed slots, not a vector that moves or reallocates
+  them, and a vacated slot is wiped in place. No PMK copies stay behind in freed memory.
+- **During a roam.** A failed cached join ends the roam (review 1). The full SAE join that
+  follows is a new association: a plain association request, a new generation and so a
+  fresh DHCP lease.
 - **When entries are forgotten.**
   - A new passphrase for an SSID (`wifi connect`, nmcli, `psk=` in wifi.conf) drops that
     SSID's entries.
@@ -1239,8 +1247,12 @@ glue in `src/link.rs` and `src/main.rs`. `pmksa.rs` and `roam.rs` are Hydra's ow
     5 minutes;
   - a roam or a good signal resets it.
 - **How it scans.** For each channel the country allows (passive ones too), except ours:
-  - tell the AP we sleep (a Null frame with PM=1), leave our channel; outgoing frames are
-    held, up to 64, and sent on return;
+  - tell the AP we sleep (a Null frame with PM=1), and wait until the chip's TX queues
+    are empty (`Chip::tx_drained`, rtw88's `__rtw_mac_flush_prio_queue`: every 20 ms, at
+    most 100 ms; mac80211 flushes too). If they do not empty, the scan stops ("roaming:
+    background scan stopped before channel N: the TX queues did not drain in 100 ms"), a
+    PM=0 Null frame follows, and the radio never leaves;
+  - leave our channel; outgoing frames are held, up to 64, and sent on return;
   - listen 120 ms (RCR in scan mode; no probe requests);
   - come back for 300 ms: a Null frame with PM=0 fetches the AP's buffered data, then the
     held frames go out.
@@ -1259,6 +1271,15 @@ glue in `src/link.rs` and `src/main.rs`. `pmksa.rs` and `roam.rs` are Hydra's ow
   3. a cached PMKSA (15.1) skips SAE; otherwise SAE/PSK runs as usual.
 
   net-server sees the same generation, so the DHCP lease is kept (same network, same router).
+  **Gateway check (review 1).** The driver remembers our address and the router from the
+  DHCP ACKs it delivers (snooped; nothing else is kept). Once a roam's port is open, it
+  asks the gateway with ARP: 3 requests 300 ms apart.
+  - An answer within 1 s: "roaming: the gateway A.B.C.D answered: the same network, the
+    DHCP lease stays".
+  - No answer: the generation moves and net-server takes a fresh DHCP lease ("... did not
+    answer ARP after the roam: another network behind this SSID? a fresh DHCP lease"). This
+    covers an extender with its own subnet.
+  - Without a known lease (a static address) there is no check.
   Log line: "roaming: AA:.. (-75 dBm) to BB:.. (-52 dBm) on channel 36". After a scan with no
   roam: "roaming: no clearly better access point (...)".
 - **Knob and status.**
@@ -1274,7 +1295,8 @@ glue in `src/link.rs` and `src/main.rs`. `pmksa.rs` and `roam.rs` are Hydra's ow
   - no DFS channels.
 - **With a country**, `regd.rs` (`rtw_reg_map`: 239 codes) gives its TX power limit
   domains: FCC, ETSI, MKK, IC, KCC, ACMA, CHILE, UKRAINE, MEXICO, CN, QATAR, UK, or world.
-  - The channel rules per domain are Hydra's own, from the public channel plans.
+  - The channel rules per domain family are Hydra's own: a simplified, conservative
+    reading of wireless-regdb's `db.txt` (ISC licence; no text copied).
     Example: ETSI allows 1–13; FCC 1–11; MKK 1–13 (14 needs 802.11b only, so it is not
     used).
   - DFS channels (52–144) are passive: a join only after the AP's beacon, and never a probe.
@@ -1337,6 +1359,8 @@ glue in `src/link.rs` and `src/main.rs`. `pmksa.rs` and `roam.rs` are Hydra's ow
   TDMA bit. The TDMA slots themselves are the firmware's work.
 - **Not ported.** Bluetooth's profile reports (A2DP, HID, PAN through the BT-info C2H), so
   every "Bluetooth connected" case uses the idle tables.
+- **Unverified on hardware.** The scoreboard read-back of `REG_WIFI_BT_INFO` (0xaa) is only
+  modelled. Without Bluetooth, `coex:` must stay "Wi-Fi only" (NUC step 7).
 - **Knob.** The boot word `rtwcoexwonly` (`coex-wifi-only`) keeps the antenna Wi-Fi's.
 - **Lines to look for.**
   - "coex: Bluetooth is on|off (its scoreboard)", "coex: antenna MODE".
@@ -1383,6 +1407,13 @@ glue in `src/link.rs` and `src/main.rs`. `pmksa.rs` and `roam.rs` are Hydra's ow
 
 ### 15.8 Tests
 
+- **Review 1** added 7 tests to `tests/host-w25-w` (36 in all): PMKSA strikes and the
+  fixed slots; one failure keeping the entry for a retry; a PMKSA miss during a roam (a new
+  generation, an association rather than a reassociation, roaming not held back); no scan
+  while the TX queues do not drain (bounded at 5 polls); DHCP ACK parsing; the gateway
+  answering after a roam, and staying silent (a new generation). hydra-nm: the country
+  request is retried with back-off (nmcore checks; restart.sh with the fake's
+  `country_fail=2`, 15 checks).
 - **`tests/host-w25-w`** (new crate; 29 tests, at the chip seam with the register model of
   `host-w20-w` and the scripted access points of `host-w24-w`):
   - **PMKSA:** the cache rules; a cached join (open authentication, the PMKID in the RSN
@@ -1456,7 +1487,11 @@ new packages. Steps 3–4 need a WPA3 network: the phone hotspot in WPA2/WPA3 mo
      until `S` shows the signal at or below -70 dBm. A USB extension cable or a metal box
      helps.
    - The log shows "roaming: signal ... weak: background scan", then "roaming: A (-7x dBm) to
-     B (-5x dBm)", and `ping` keeps running with at most a short gap (the same DHCP lease).
+     B (-5x dBm)", then "the gateway ... answered". `ping` keeps running with at most a
+     short gap (the same DHCP lease). If the second AP is on its own subnet (an extender in
+     router mode), the log says "did not answer ARP" and net-server takes a new lease.
+   - "background scan stopped ... did not drain" lines now and then are fine. If they come
+     at every scan, send the log.
    - With the APs about equal, no roam: "no clearly better access point".
 6. **LPS.** Boot once with `rtwlps`:
    - with the link idle, `S` shows `lps: on`;
@@ -1466,7 +1501,11 @@ new packages. Steps 3–4 need a WPA3 network: the phone hotspot in WPA2/WPA3 mo
    - **Person** (optional): a USB power meter on the adapter shows the difference;
    - no "did not leave power save" warnings should appear. If they do, or traffic stalls,
      LPS stays off by default.
-7. **Coexistence.** It needs 25-T's Bluetooth.
+7. **Coexistence.** First, without Bluetooth (bt-hci not running): `S` must show
+   `coex: Wi-Fi only (Bluetooth off)` with 0 changes after
+   some minutes. The scoreboard read-back of `REG_WIFI_BT_INFO` is unverified on hardware;
+   if `coex:` changes on its own, send the log, and boot with `rtwcoexwonly` until it is
+   fixed. Then the shared case, which needs 25-T's Bluetooth.
    - With Bluetooth on (`bluetoothctl power on`), the log shows "coex: Bluetooth is on" and
      "coex: antenna shared with Bluetooth on 2.4 GHz ...".
    - **Person:** pair a Bluetooth mouse or headset and use it while `ping`ing over 2.4 GHz
