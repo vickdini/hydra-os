@@ -52,5 +52,26 @@ for name in "$@"; do
 done
 if [ "${NO_LOGIN:-0}" != 1 ]; then
     echo "== KDE login (tools/test_session.py login; $(date +%T))"
-    chroot $R /usr/local/bin/vmslot /bin/bash -c "cd $TREE && HYDRA_ISO=/tmp/$TAG/kernel.iso timeout 1500 python3 tools/test_session.py --pool /root/pool/hydrapool.qcow2 --disk /root/pool/$TAG.qcow2 --shared-host --smp 2 login" 2>&1 | tail -25 | tee "$OUT/vm-login.txt"
+    # (review 1: the time from KDE's Restart (session_check's "ASKING logoutAndReboot") to the
+    # kernel's reset, with the services running: the serial lines stamped as they come)
+    (
+        exec >$D/restart-times.txt
+        tail -n +1 -F $D/session_login.log 2>/dev/null | while IFS= read -r l; do
+            case $l in *"ASKING logoutAndReboot"* | *"hydra-logind: restarting"* | *"[power] Restarting"*) echo "$(date +%s.%N) $l" ;; esac
+        done
+    ) &
+    W=$!
+    chroot $R /usr/local/bin/vmslot /bin/bash -c "cd $TREE && SESSION_OUT=/tmp/$TAG HYDRA_ISO=/tmp/$TAG/kernel.iso timeout 1500 python3 tools/test_session.py --pool /root/pool/hydrapool.qcow2 --disk /root/pool/$TAG.qcow2 --shared-host --smp 2 login" 2>&1 | tail -25 | tee "$OUT/vm-login.txt"
+    sleep 2
+    pkill -P $W 2>/dev/null
+    kill $W 2>/dev/null
+    cp $D/session_login.log "$OUT/vm-session-login.log" 2>/dev/null
+    a=$(grep -a 'ASKING logoutAndReboot' $D/restart-times.txt | head -1 | cut -d' ' -f1)
+    l=$(grep -a 'hydra-logind: restarting' $D/restart-times.txt | head -1 | cut -d' ' -f1)
+    z=$(grep -a '\[power\] Restarting' $D/restart-times.txt | head -1 | cut -d' ' -f1)
+    if [ -n "$a" ] && [ -n "$z" ]; then
+        echo "W25S restart: $(echo "$z - $a" | bc) s from KDE's Restart to the reset (logind's restart at +$(echo "${l:-$a} - $a" | bc) s)" | tee -a "$OUT/vm-login.txt"
+    else
+        echo "W25S restart: not timed (lines missing)" | tee -a "$OUT/vm-login.txt"
+    fi
 fi

@@ -328,6 +328,87 @@ static void test_dependencies(void) {
     reset_units();
 }
 
+/* PrivateTmp='s directories (review 1): made in a directory of the owner's only, refused
+ * when the name is a link, someone else's or writable by others; rm_tree never follows a
+ * link. (The tests' owner stands in for root.) */
+static void test_private_tmp(const char *base) {
+    char r0[300], r1[300], v[300], f[400], p[400];
+    sys_priv_owner = getuid();
+    snprintf(r0, sizeof r0, "%s/run-hs/private-tmp", base);
+    snprintf(r1, sizeof r1, "%s/varlib-hs/private-var-tmp", base);
+    snprintf(v, sizeof v, "%s/victim", base);
+    sys_priv_roots[0] = r0;
+    sys_priv_roots[1] = r1;
+    snprintf(p, sizeof p, "%s/run-hs", base);
+    mkdir(p, 0755);
+    snprintf(p, sizeof p, "%s/varlib-hs", base);
+    mkdir(p, 0755);
+    mkdir(v, 0755);
+    snprintf(f, sizeof f, "%s/file", v);
+    FILE *fp = fopen(f, "w");
+    if (fp)
+        fputs("keep\n", fp), fclose(fp);
+    reset_units();
+    int a = fake_unit("pt.service", "[Service]\nPrivateTmp=yes\nExecStart=/bin/true\n");
+    struct sys_exec x;
+    memset(&x, 0, sizeof x);
+    CHECK("private tmp made", sys_make_dirs(&units[a], &x) == 0);
+    struct stat st;
+    snprintf(p, sizeof p, "%s/pt.service/tmp", r0);
+    CHECK("private tmp 1777", lstat(p, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 07777) == 01777);
+    snprintf(p, sizeof p, "%s/pt.service", r1);
+    CHECK("private dir 0700", lstat(p, &st) == 0 && (st.st_mode & 07777) == 0700);
+    CHECK("private root 0700", lstat(r0, &st) == 0 && (st.st_mode & 07777) == 0700);
+    CHECK("made again", sys_make_dirs(&units[a], &x) == 0);
+    /* a link planted in the private tmp: removed itself, its target kept */
+    snprintf(p, sizeof p, "%s/pt.service/tmp/link", r0);
+    CHECK("plant link", symlink(v, p) == 0);
+    sys_remove_dirs(&units[a], 0);
+    snprintf(p, sizeof p, "%s/pt.service", r0);
+    CHECK("private tmp removed", lstat(p, &st) < 0);
+    CHECK("link target kept", access(f, F_OK) == 0);
+    /* the unit's name is a link (to a directory of the owner's): refused, the target untouched */
+    int b = fake_unit("pl.service", "[Service]\nPrivateTmp=yes\nExecStart=/bin/true\n");
+    snprintf(p, sizeof p, "%s/pl.service", r0);
+    CHECK("plant name link", symlink(v, p) == 0);
+    errno = 0;
+    CHECK("name link refused", sys_make_dirs(&units[b], &x) < 0 && errno == ELOOP);
+    snprintf(p, sizeof p, "%s/tmp", v);
+    CHECK("no tmp in the target", access(p, F_OK) < 0);
+    CHECK("target mode kept", lstat(v, &st) == 0 && (st.st_mode & 07777) == 0755);
+    sys_remove_dirs(&units[b], 0);
+    snprintf(p, sizeof p, "%s/pl.service", r0);
+    CHECK("name link removed, not followed", lstat(p, &st) < 0 && access(f, F_OK) == 0);
+    /* someone else's directory (the owner looked for is not the tests'): refused */
+    snprintf(p, sizeof p, "%s/pf.service", r1);
+    int c = fake_unit("pf.service", "[Service]\nPrivateTmp=yes\nExecStart=/bin/true\n");
+    mkdir(p, 0700);
+    sys_priv_owner = getuid() + 1;
+    CHECK("foreign owner refused", priv_dir_ok(p, 0) < 0 && errno == EPERM);
+    sys_priv_owner = getuid();
+    /* (a directory others may write into, not sticky-allowed: refused) */
+    chmod(p, 0777);
+    errno = 0;
+    CHECK("writable by others refused", sys_make_dirs(&units[c], &x) < 0 && errno == EPERM);
+    CHECK("sticky tmp taken", priv_dir_ok(r0, 0) == 0);
+    /* rm_tree on a tree with a link to a directory: the directory's content stays */
+    char t[400];
+    snprintf(t, sizeof t, "%s/tree", base);
+    mkdir(t, 0755);
+    snprintf(p, sizeof p, "%s/tree/sub", base);
+    mkdir(p, 0755);
+    snprintf(p, sizeof p, "%s/tree/sub/l", base);
+    if (symlink(v, p)) {
+    }
+    rm_tree(t, 0);
+    CHECK("rm_tree removed", lstat(t, &st) < 0);
+    CHECK("rm_tree did not follow", access(f, F_OK) == 0);
+    sys_priv_roots[0] = "/run/hydra-systemd/private-tmp";
+    sys_priv_roots[1] = "/var/lib/hydra-systemd/private-var-tmp";
+    sys_priv_owner = 0;
+    reset_units();
+}
+
 int main(void) {
     sysmode = 1;
     test_no_reread = 1;
@@ -342,6 +423,8 @@ int main(void) {
     test_conditions();
     test_changes();
     test_dependencies();
+    if (d)
+        test_private_tmp(d);
     if (d) {
         char cmd[300];
         snprintf(cmd, sizeof cmd, "rm -rf %s", d);

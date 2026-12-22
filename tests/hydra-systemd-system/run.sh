@@ -13,6 +13,8 @@ R=/opt/u2604
 CF="-O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-format-truncation -fsanitize=address,undefined"
 DB="-I/usr/include/dbus-1.0 -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -ldbus-1"
 if [ -d $R/usr/include/dbus-1.0 ] && [ "$(id -u)" = 0 ]; then
+    # (the sanitizers need the chroot's /proc)
+    mountpoint -q $R/proc || mount -t proc proc $R/proc
     T=$(mktemp -d $R/tmp/w25s-unit.XXXXXX)
     trap 'rm -rf "$T"' EXIT
     mkdir -p "$T/userland/hydra-logind" "$T/tests/hydra-systemd-system"

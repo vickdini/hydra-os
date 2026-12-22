@@ -136,6 +136,8 @@ check "simple active" sc is-active w25s-simple.service
 has "runs as nobody" "$(cat /run/w25s/w25s-id 2>&1)" "^65534$"
 check "pre as root (+)" grep -q "pre-as-root 0" $T/pre.out
 check "private tmp (not seen outside)" test ! -e /tmp/w25s-id
+check "private tmp in root's dir" test -e /run/hydra-systemd/private-tmp/w25s-simple.service/tmp/w25s-id
+has "private tmp dir mode" "$(stat -c '%U %a' /run/hydra-systemd/private-tmp /run/hydra-systemd/private-tmp/w25s-simple.service /run/hydra-systemd/private-tmp/w25s-simple.service/tmp | tr '\n' ' ')" "^root 700 root 700 root 1777 $"
 has "state dir owner" "$(stat -c %u /var/lib/w25s 2>&1)" "^65534$"
 check "state dir written" test -s /var/lib/w25s/f
 has "dirs env" "$(cat /run/w25s/w25s-dirs 2>&1)" "^/var/lib/w25s /run/w25s$"
@@ -153,7 +155,29 @@ has "status user" "$(sc show -p User w25s-simple.service)" "User=nobody"
 cp $LOG/w25s-simple.service.log $T/simple.log
 check "stop simple" sc stop w25s-simple.service
 check "runtime dir removed" test ! -e /run/w25s/w25s-id
-check "private tmp removed" test ! -e /tmp/hydra-systemd-private-w25s-simple.service
+check "private tmp removed" test ! -e /run/hydra-systemd/private-tmp/w25s-simple.service
+check "private var/tmp removed" test ! -e /var/lib/hydra-systemd/private-var-tmp/w25s-simple.service
+
+# PrivateTmp= directories that are a link or someone else's: the unit is not started, the
+# link's target is untouched, nothing is removed through it (review 1)
+for n in plant foreign; do printf '[Service]\nPrivateTmp=yes\nExecStart=/bin/sleep 1000\n' >$S/w25s-$n.service; done
+mkdir -p $T/victim /var/lib/hydra-systemd/private-var-tmp
+echo keep >$T/victim/file
+chmod 0755 $T/victim
+ln -sfn $T/victim /run/hydra-systemd/private-tmp/w25s-plant.service
+mkdir -p /var/lib/hydra-systemd/private-var-tmp/w25s-foreign.service
+chown 65534:65534 /var/lib/hydra-systemd/private-var-tmp/w25s-foreign.service
+sc daemon-reload
+has "planted link: not started" "$(sc start w25s-plant.service 2>&1; sc is-active w25s-plant.service 2>&1)" "failed|inactive"
+check "planted link: target kept" test -s $T/victim/file
+has "planted link: target mode kept" "$(stat -c %a $T/victim)" "^755$"
+check "planted link: no tmp made in the target" test ! -e $T/victim/tmp
+has "planted link logged" "$(cat $LOG/w25s-plant.service.log 2>&1)" "PrivateTmp=: .*w25s-plant.service: .*not started"
+has "foreign dir: not started" "$(sc start w25s-foreign.service 2>&1; sc is-active w25s-foreign.service 2>&1)" "failed|inactive"
+has "foreign dir: owner kept" "$(stat -c %u /var/lib/hydra-systemd/private-var-tmp/w25s-foreign.service)" "^65534$"
+check "foreign dir: no tmp made" test ! -e /var/lib/hydra-systemd/private-var-tmp/w25s-foreign.service/tmp
+rm -f /run/hydra-systemd/private-tmp/w25s-plant.service
+rm -rf /var/lib/hydra-systemd/private-var-tmp/w25s-foreign.service $S/w25s-plant.service $S/w25s-foreign.service
 
 # enable / disable through the manager (systemctl offline inside)
 out=$(sc enable w25s-simple.service 2>&1)
@@ -173,6 +197,12 @@ has "start masked" "$(sc start w25s-masktest.service 2>&1)" "masked"
 check "unmask" sc unmask w25s-masktest.service
 rm -f /run/systemd/system/w25s-masktest.service
 check "get-default" bash -c 'systemctl get-default | grep -q target'
+# (review 1: a target name is never taken as an option of systemctl's)
+check "add-wants" sc add-wants multi-user.target w25s-simple.service
+check "add-wants link" test -L $S/multi-user.target.wants/w25s-simple.service
+check "disable after add-wants" sc disable w25s-simple.service
+has "option as target refused" "$(busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager SetDefaultTarget sb -- --root=/tmp true 2>&1)" "Invalid unit name"
+has "option as dependency target refused" "$(busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager AddDependencyUnitFiles asssbb 1 w25s-boot.service -- --help Wants false false 2>&1)" "Invalid unit name"
 
 # socket activation
 check "socket start" sc start w25s-echo.socket
@@ -190,6 +220,10 @@ sc start --no-block w25s-notify.service
 has "notify activating" "$(sc is-active w25s-notify.service 2>&1)" "activating|active"
 wait_for 10 sc is-active w25s-notify.service || bad "notify not active"
 has "notify status" "$(sc show -p StatusText w25s-notify.service)" "StatusText=w25s up"
+# (review 1: from a process of no service: dropped, not given to the last notify unit)
+NOTIFY_SOCKET=/run/systemd/notify setpriv --reuid=65534 --regid=65534 --clear-groups systemd-notify --status="w25s spoof" >/dev/null 2>&1
+sleep 0.5
+has "notify from outside dropped" "$(sc show -p StatusText w25s-notify.service)" "StatusText=w25s up$"
 check "notify stop" sc stop w25s-notify.service
 
 # units Hydra provides, units that do not run on Hydra
@@ -200,20 +234,63 @@ check "start notrun" sc start systemd-networkd.service
 has "notrun inactive" "$(sc is-active systemd-networkd.service 2>&1)" "inactive"
 has "notrun logged" "$(cat $T/mgr.log)" "systemd-networkd.service: not run on Hydra"
 
-# not root: reading works, changing needs polkit (not running here: refused)
-has "status as nobody" "$(setpriv --reuid=65534 --regid=65534 --clear-groups systemctl --no-pager is-active w25s-boot.service 2>&1)" "^active$"
-out=$(setpriv --reuid=65534 --regid=65534 --clear-groups systemctl --no-pager --no-ask-password stop w25s-boot.service 2>&1)
-has "stop as nobody refused" "$out" "denied|Access|authoriz|polkit"
-check "still active" sc is-active w25s-boot.service
+# not root: reading works, changing needs polkit's yes (review 1: a fake polkit answers
+# allow, then deny; then it is gone: refused too, fail closed)
+nb() { setpriv --reuid=65534 --regid=65534 --clear-groups systemctl --no-pager --no-ask-password "$@"; }
+has "status as nobody" "$(nb is-active w25s-boot.service 2>&1)" "^active$"
+echo allow >$T/pk-answer
+$T/fake-polkit $T/pk-answer $T/pk.log 2>>$T/pk.err &
+PK=$!
+wait_for 10 busctl --system status org.freedesktop.PolicyKit1 || bad "fake polkit not on the bus: $(cat $T/pk.err)"
+check "stop as nobody, polkit allows" nb stop w25s-boot.service
+check "stopped by nobody" bash -c '! systemctl is-active w25s-boot.service'
+check "start as nobody, polkit allows" nb start w25s-boot.service
+check "started by nobody" sc is-active w25s-boot.service
+has "polkit asked for the unit" "$(cat $T/pk.log 2>&1)" "^org.freedesktop.systemd1.manage-units unit=w25s-boot.service -> allow$"
+has "allow logged" "$(cat $T/mgr.log)" "polkit allows StopUnit"
+echo deny >$T/pk-answer
+out=$(nb stop w25s-boot.service 2>&1)
+has "stop as nobody, polkit denies" "$out" "Access denied"
+check "still active (deny)" sc is-active w25s-boot.service
+has "polkit asked (deny)" "$(tail -1 $T/pk.log 2>&1)" "manage-units unit=w25s-boot.service -> deny$"
+has "deny logged" "$(cat $T/mgr.log)" "polkit refuses StopUnit"
+out=$(nb enable w25s-simple.service 2>&1)
+has "enable as nobody, polkit denies" "$out" "Access denied"
+has "unit-files action asked" "$(tail -1 $T/pk.log 2>&1)" "^org.freedesktop.systemd1.manage-unit-files "
+check "not enabled by nobody" test ! -e $S/multi-user.target.wants/w25s-simple.service
+kill $PK
+wait $PK 2>/dev/null
+n=$(wc -l <$T/pk.log)
+out=$(nb stop w25s-boot.service 2>&1)
+has "stop as nobody, polkit gone" "$out" "Access denied"
+check "still active (no polkit)" sc is-active w25s-boot.service
+check "polkit gone: not asked" test "$(wc -l <$T/pk.log)" = "$n"
 
-# deb-systemd-invoke (package scripts)
+# deb-systemd-invoke (package scripts: root's, with dpkg above them; a stand-in dpkg here)
+mkdir -p $T/bin
+ln -sf /bin/bash $T/bin/dpkg
 if command -v deb-systemd-invoke >/dev/null; then
-    check "deb-systemd-invoke restart" deb-systemd-invoke restart w25s-boot.service
+    check "deb-systemd-invoke restart" $T/bin/dpkg -c 'deb-systemd-invoke restart w25s-boot.service; true'
     check "after invoke" sc is-active w25s-boot.service
-    check "deb-systemd-invoke baseline" deb-systemd-invoke restart w25s-old.service
+    check "deb-systemd-invoke baseline" $T/bin/dpkg -c 'deb-systemd-invoke restart w25s-old.service; true'
     check "baseline left alone" bash -c '! systemctl is-active w25s-old.service'
     has "baseline guard logged" "$(cat $T/mgr.log)" "from a package script"
+    # (review 1: the name on a command line is not enough, nor a script without dpkg above)
+    bash -c 'systemctl restart w25s-old.service # deb-systemd-invoke /var/lib/dpkg/info/x' >/dev/null 2>&1
+    check "text on a command line: started" sc is-active w25s-old.service
+    sc stop w25s-old.service >/dev/null 2>&1
+    deb-systemd-invoke restart w25s-old.service >/dev/null 2>&1
+    check "invoke without dpkg: started" sc is-active w25s-old.service
+    sc stop w25s-old.service >/dev/null 2>&1
 fi
+# a maintainer script enabling a unit of the baseline again (an upgrade's postinst): it
+# stays in the baseline (review 1)
+mount -t tmpfs tmpfs /var/lib/dpkg/info
+printf '#!/bin/sh -e\nsystemctl enable w25s-old.service\n' >/var/lib/dpkg/info/w25s-test.postinst
+chmod 755 /var/lib/dpkg/info/w25s-test.postinst
+$T/bin/dpkg -c '/var/lib/dpkg/info/w25s-test.postinst configure; true' >/dev/null 2>&1
+check "postinst enable: still in the baseline" grep -qx w25s-old.service /var/lib/hydra-systemd/baseline
+umount /var/lib/dpkg/info
 # journalctl -u
 has "journalctl -u" "$(bash $T/journalctl -u w25s-boot.service 2>&1)" "Started|Starting"
 

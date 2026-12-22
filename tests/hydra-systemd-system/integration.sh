@@ -27,7 +27,19 @@ cp "$SRC/userland/hydra-logind/hydra-power" "$T/hydra-power"
 cp "$SRC/tests/hydra-systemd-system/inner.sh" "$T/"
 chroot $R gcc ${HSU_CFLAGS:--O2} -Wall -Wno-format-truncation -o "$IN/hsu" "$IN/hydra-systemd-user.c" -I/usr/include/dbus-1.0 \
     -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -ldbus-1
-mkdir -p "$T/etc-system" "$T/varlib" "$T/varlog" "$T/etc-hydra"
+# (review 1: a fake polkit answering allow or deny, with a bus policy that lets root own its name)
+cp "$SRC/tests/hydra-systemd-system/fake-polkit.c" "$T/"
+chroot $R gcc -O1 -Wall -o "$IN/fake-polkit" "$IN/fake-polkit.c" -I/usr/include/dbus-1.0 \
+    -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -ldbus-1
+mkdir -p "$T/etc-system" "$T/varlib" "$T/varlog" "$T/etc-hydra" "$T/dbus-system.d"
+cat >"$T/dbus-system.d/w25s-fake-polkit.conf" <<'CONF'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <policy user="root"><allow own="org.freedesktop.PolicyKit1"/></policy>
+  <policy context="default"><allow send_destination="org.freedesktop.PolicyKit1"/></policy>
+</busconfig>
+CONF
 cp -a $R/etc/systemd/system/. "$T/etc-system/"
 mkdir -p $R/var/lib/hydra-systemd $R/var/log/hydra-systemd $R/etc/hydra
 rc=0
@@ -38,6 +50,8 @@ unshare -m --propagation private /bin/bash -c "
     mount --bind $T/varlib $R/var/lib/hydra-systemd
     mount --bind $T/varlog $R/var/log/hydra-systemd
     mount --bind $T/etc-hydra $R/etc/hydra
+    mkdir -p $R/etc/dbus-1/system.d
+    mount --bind $T/dbus-system.d $R/etc/dbus-1/system.d
     mount -t tmpfs tmpfs $R/sys/fs/cgroup
     chroot $R /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
         SYSTEMD_IGNORE_CHROOT=1 SYSTEMD_PAGER= SYSTEMD_COLORS=0 T=$IN /bin/bash $IN/inner.sh

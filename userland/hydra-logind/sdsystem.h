@@ -116,14 +116,18 @@ static void read_system_conf(void) {
     if (!t)
         return;
     for (char *s = strtok(t, "\n"); s; s = strtok(NULL, "\n")) {
+        /* (spaces around a line taken off, as hydra-session's and install-services.sh's
+         * reading of Manager=off: the whole line then, no prefixes) */
         while (isspace((unsigned char)*s))
             s++;
+        for (size_t l = strlen(s); l && isspace((unsigned char)s[l - 1]);)
+            s[--l] = 0;
         if (!strncmp(s, "Sandboxing=", 11))
-            sandbox_strict = !strncmp(s + 11, "strict", 6);
+            sandbox_strict = !strcmp(s + 11, "strict");
         else if (!strncmp(s, "SandboxingAllow=", 16))
             sd_names(s + 16, &sandbox_allow);
         else if (!strncmp(s, "Manager=", 8))
-            manager_on = !strncmp(s + 8, "on", 2);
+            manager_on = !strcmp(s + 8, "on");
     }
     free(t);
 }
@@ -225,32 +229,67 @@ static int sys_has_work(void) {
     return w;
 }
 
-/* Whether process `pid` or one of its parents is a package script (deb-systemd-invoke,
- * invoke-rc.d, a maintainer script of /var/lib/dpkg/info): an upgrade restarts the enabled
- * units it touches, and a unit of the baseline is not started that way either. */
-static int from_package_script(unsigned pid) {
-    for (int depth = 0; pid > 1 && depth < 16; depth++) {
-        char p[64];
-        snprintf(p, sizeof p, "/proc/%u/cmdline", pid);
-        FILE *f = fopen(p, "re");
-        if (!f)
-            return 0;
-        char c[2048];
-        size_t n = fread(c, 1, sizeof c - 1, f);
-        fclose(f);
-        for (size_t i = 0; i < n; i++)
-            if (!c[i])
-                c[i] = ' ';
-        c[n] = 0;
-        if (strstr(c, "deb-systemd-invoke") || strstr(c, "invoke-rc.d") || strstr(c, "/var/lib/dpkg/info/"))
-            return 1;
-        snprintf(p, sizeof p, "/proc/%u/stat", pid);
-        char *st = read_file(p, 4096);
-        char *r = st ? strrchr(st, ')') : NULL;
-        unsigned pp = 0;
-        if (!r || sscanf(r + 1, " %*c %u", &pp) != 1)
-            pp = 0;
+/* Process `pid`'s program (argv[0], or argv[1] when argv[0] is an interpreter running a
+ * script) into `prog`, its effective uid into `*euid` and its parent into `*ppid`: 0 or -1. */
+static int proc_prog(unsigned pid, char *prog, size_t len, unsigned *euid, unsigned *ppid) {
+    char p[64];
+    snprintf(p, sizeof p, "/proc/%u/cmdline", pid);
+    FILE *f = fopen(p, "re");
+    if (!f)
+        return -1;
+    char c[2048];
+    size_t n = fread(c, 1, sizeof c - 1, f);
+    fclose(f);
+    c[n] = 0;
+    /* (an interpreter's options skipped: dpkg's "/bin/sh -e /var/lib/dpkg/info/x.postinst") */
+    const char *a0 = c, *a1 = "";
+    for (size_t o = strlen(c) + 1; o < n; o += strlen(c + o) + 1)
+        if (c[o] != '-') {
+            a1 = c + o;
+            break;
+        }
+    const char *b0 = strrchr(a0, '/') ? strrchr(a0, '/') + 1 : a0;
+    static const char *const interp[] = {"sh", "bash", "dash", "perl", "python3", NULL};
+    snprintf(prog, len, "%s", sd_in(interp, b0) && *a1 ? a1 : a0);
+    snprintf(p, sizeof p, "/proc/%u/status", pid);
+    char *st = read_file(p, 8192), *u = st ? strstr(st, "\nUid:") : NULL;
+    if (!u || sscanf(u + 5, "%*u %u", euid) != 1) {
         free(st);
+        return -1;
+    }
+    free(st);
+    snprintf(p, sizeof p, "/proc/%u/stat", pid);
+    st = read_file(p, 4096);
+    char *r = st ? strrchr(st, ')') : NULL;
+    if (!r || sscanf(r + 1, " %*c %u", ppid) != 1)
+        *ppid = 0;
+    free(st);
+    return 0;
+}
+
+static const char *base_of(const char *p) {
+    const char *b = strrchr(p, '/');
+    return b ? b + 1 : p;
+}
+
+/* Whether process `pid` or one of its parents is a package script run by root
+ * (deb-systemd-invoke, deb-systemd-helper, invoke-rc.d, a maintainer script of
+ * /var/lib/dpkg/info) with dpkg or apt above it: an upgrade restarts the enabled units it
+ * touches, and a unit of the baseline is not started that way either. (review 1: the
+ * program's name, not text anywhere on a command line; root's processes only) */
+static int from_package_script(unsigned pid) {
+    static const char *const scripts[] = {"deb-systemd-invoke", "deb-systemd-helper", "invoke-rc.d", NULL};
+    static const char *const managers[] = {"dpkg", "apt", "apt-get", "aptitude", "unattended-upgrade", "packagekitd", NULL};
+    int script = 0;
+    for (int depth = 0; pid > 1 && depth < 24; depth++) {
+        char prog[1024];
+        unsigned euid = 1, pp = 0;
+        if (proc_prog(pid, prog, sizeof prog, &euid, &pp) < 0 || euid != 0)
+            return 0;
+        if (!script)
+            script = sd_in(scripts, base_of(prog)) || !strncmp(prog, "/var/lib/dpkg/info/", 19);
+        else if (sd_in(managers, base_of(prog)))
+            return 1;
         pid = pp;
     }
     return 0;
@@ -304,11 +343,16 @@ static int sys_condition(const char *k, const char *v) {
 
 /* ---------- credentials, limits and the sandbox (in the child) ---------- */
 
+/* (User=/Group= are looked up with getpwnam/getgrnam in the manager: through NSS, which in
+ * Hydra's Ubuntu root is "files" only, so a lookup does not block; a network source added to
+ * nsswitch.conf (LDAP, SSSD) could stall the manager during the lookup (review 1: noted in
+ * docs/systemd-system-units.md, not forked)) */
+#define SD_MAXGROUPS 1024
 struct sys_exec {
     int set_ids;
     uid_t uid;
     gid_t gid;
-    gid_t groups[64];
+    gid_t groups[SD_MAXGROUPS];
     int ngroups;
     char user[64], home[300], shell[200];
     const char *out_path, *err_path; /* StandardOutput=file:... (NULL: the unit log) */
@@ -346,9 +390,20 @@ static int sys_ids(struct unit *u, struct sys_exec *x) {
         snprintf(x->user, sizeof x->user, "%s", pw->pw_name);
         snprintf(x->home, sizeof x->home, "%s", pw->pw_dir);
         snprintf(x->shell, sizeof x->shell, "%s", pw->pw_shell);
-        int n = 64;
-        if (getgrouplist(pw->pw_name, pw->pw_gid, x->groups, &n) < 0)
-            n = 0;
+        /* (review 1: more groups than fit: asked again with room for all, the first
+         * SD_MAXGROUPS kept, logged; not none at all) */
+        int n = SD_MAXGROUPS;
+        if (getgrouplist(pw->pw_name, pw->pw_gid, x->groups, &n) < 0) {
+            gid_t *all = n > 0 ? calloc((size_t)n, sizeof *all) : NULL;
+            int m = n;
+            if (all && getgrouplist(pw->pw_name, pw->pw_gid, all, &m) >= 0) {
+                ulog(u, "User=%s is in %d groups: the first %d kept", pw->pw_name, m, SD_MAXGROUPS);
+                memcpy(x->groups, all, sizeof x->groups);
+                n = SD_MAXGROUPS;
+            } else
+                n = 0;
+            free(all);
+        }
         x->ngroups = n;
     }
     if (group) {
@@ -361,7 +416,7 @@ static int sys_ids(struct unit *u, struct sys_exec *x) {
         }
         x->gid = gr->gr_gid;
     }
-    for (int i = 0; i < u->cfg.supplementary_groups.n && x->ngroups < 64; i++) {
+    for (int i = 0; i < u->cfg.supplementary_groups.n && x->ngroups < SD_MAXGROUPS; i++) {
         struct group *gr = getgrnam(u->cfg.supplementary_groups.v[i]);
         if (!gr) {
             ulog(u, "Failed to determine supplementary group %s", u->cfg.supplementary_groups.v[i]);
@@ -401,9 +456,67 @@ static int is_dir(const char *p) {
     return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-/* The private /tmp directories of unit `u` (`which`: 0 /tmp, 1 /var/tmp). */
+/* The private /tmp directories of unit `u` (`which`: 0 /tmp, 1 /var/tmp). w25-s review 1:
+ * under root's own directories (0700), never in the world-writable /tmp or /var/tmp,
+ * where anyone could plant a link or a directory of their own under the name.
+ * (`sys_priv_roots` and `sys_priv_owner`: the tests' own places and owner) */
+static const char *sys_priv_roots[2] = {"/run/hydra-systemd/private-tmp", "/var/lib/hydra-systemd/private-var-tmp"};
+static uid_t sys_priv_owner = 0;
 static void private_tmp_dir(const struct unit *u, int which, char *out, size_t len) {
-    snprintf(out, len, "%s/hydra-systemd-private-%s", which ? "/var/tmp" : "/tmp", u->name);
+    snprintf(out, len, "%s/%s", sys_priv_roots[which], u->name);
+}
+
+/* `p` is a directory itself (not a link), owned by `sys_priv_owner`, writable by no one
+ * else unless `sticky_ok` (then 01777 is taken): 0, or -1 with errno */
+static int priv_dir_ok(const char *p, int sticky_ok) {
+    struct stat st;
+    if (lstat(p, &st) < 0)
+        return -1;
+    if (!S_ISDIR(st.st_mode) || st.st_uid != sys_priv_owner) {
+        errno = S_ISLNK(st.st_mode) ? ELOOP : EPERM;
+        return -1;
+    }
+    if (!sticky_ok && st.st_mode & 022) {
+        errno = EPERM;
+        return -1;
+    }
+    return 0;
+}
+
+/* Makes `p` (mode `mode`) or takes the one there when it passes priv_dir_ok: 0 or -1 */
+static int priv_mkdir(const char *p, mode_t mode) {
+    if (mkdir(p, mode) < 0 && errno != EEXIST)
+        return -1;
+    if (priv_dir_ok(p, mode & 01000) < 0)
+        return -1;
+    return chmod(p, mode);
+}
+
+/* The private directories of unit `u` made: each root's 0700 (and its parents, which are
+ * checked the same way), with a sticky 01777 `tmp` inside. 0, or -1 (said in the log): the
+ * unit is not started then. */
+static int sys_make_private_tmp(struct unit *u) {
+    for (int w = 0; w < 2; w++) {
+        char d[400], t[420], up[400];
+        snprintf(up, sizeof up, "%s", sys_priv_roots[w]);
+        char *s = strrchr(up, '/');
+        if (s && s != up)
+            *s = 0;
+        private_tmp_dir(u, w, d, sizeof d);
+        snprintf(t, sizeof t, "%s/tmp", d);
+        /* (the parent: /run/hydra-systemd or /var/lib/hydra-systemd, root's 0755) */
+        if (mkdir(up, 0755) < 0 && errno != EEXIST)
+            goto bad;
+        if (priv_dir_ok(up, 0) < 0 || priv_mkdir(sys_priv_roots[w], 0700) < 0 || priv_mkdir(d, 0700) < 0 || priv_mkdir(t, 01777) < 0)
+            goto bad;
+        continue;
+    bad:;
+        int e = errno;
+        ulog(u, "PrivateTmp=: %s: %s; not started", d, strerror(e));
+        errno = e;
+        return -1;
+    }
+    return 0;
 }
 
 /* The mount namespace for PrivateTmp=, ProtectSystem=, ProtectHome=, ReadOnlyPaths=,
@@ -627,7 +740,7 @@ static int sys_child_setup(const struct unit *u, const struct sys_exec *x, int f
 
 /* RuntimeDirectory= and the others: made (with the parents), owned by User=/Group=
  * (ConfigurationDirectory= stays root's), mode from *Mode=. PrivateTmp='s directories. */
-static void sys_make_dirs(struct unit *u, const struct sys_exec *x) {
+static int sys_make_dirs(struct unit *u, const struct sys_exec *x) {
     for (int k = 0; k < SD_NDIRS; k++)
         for (int i = 0; i < u->cfg.dirs[k].n; i++) {
             char p[600];
@@ -644,35 +757,32 @@ static void sys_make_dirs(struct unit *u, const struct sys_exec *x) {
             if (x->set_ids && k != 4 && chown(p, x->uid, x->gid) < 0)
                 ulog(u, "chown %s: %s", p, strerror(errno));
         }
-    if (u->cfg.private_tmp)
-        for (int w = 0; w < 2; w++) {
-            char d[400], t[420];
-            private_tmp_dir(u, w, d, sizeof d);
-            mkdir(d, 0700);
-            snprintf(t, sizeof t, "%s/tmp", d);
-            mkdir(t, 01777);
-            chmod(t, 01777);
-        }
+    return u->cfg.private_tmp ? sys_make_private_tmp(u) : 0;
+}
+
+/* Removes `name` (in directory `dfd`) and all below it, never through a link: a link is
+ * itself removed, not what it points at (w25-s review 1) */
+static void rm_tree_at(int dfd, const char *name, int depth) {
+    int fd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOTDIR || errno == ELOOP)
+            unlinkat(dfd, name, 0);
+        return;
+    }
+    DIR *d = depth < 16 ? fdopendir(fd) : NULL;
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)))
+            if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
+                rm_tree_at(dirfd(d), e->d_name, depth + 1);
+        closedir(d);
+    } else
+        close(fd);
+    unlinkat(dfd, name, AT_REMOVEDIR);
 }
 
 static void rm_tree(const char *p, int depth) {
-    DIR *d = depth < 16 ? opendir(p) : NULL;
-    if (d) {
-        struct dirent *e;
-        while ((e = readdir(d))) {
-            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
-                continue;
-            char s[1024];
-            snprintf(s, sizeof s, "%s/%s", p, e->d_name);
-            struct stat st;
-            if (lstat(s, &st) == 0 && S_ISDIR(st.st_mode))
-                rm_tree(s, depth + 1);
-            else
-                unlink(s);
-        }
-        closedir(d);
-    }
-    rmdir(p);
+    rm_tree_at(AT_FDCWD, p, depth);
 }
 
 /* At the end of unit `u`: RuntimeDirectory= (unless preserved) and the private /tmp go. */
@@ -688,7 +798,17 @@ static void sys_remove_dirs(struct unit *u, int restarting) {
         for (int w = 0; w < 2; w++) {
             char d[400];
             private_tmp_dir(u, w, d, sizeof d);
-            rm_tree(d, 0);
+            /* (only what the manager made: a link goes itself, a directory that is not
+             * root's 0700 stays, logged) */
+            struct stat st;
+            if (lstat(d, &st) < 0)
+                continue;
+            if (S_ISLNK(st.st_mode))
+                unlink(d);
+            else if (priv_dir_ok(d, 0) == 0)
+                rm_tree(d, 0);
+            else
+                ulog(u, "PrivateTmp=: %s is not the manager's: left as it is", d);
         }
 }
 
@@ -1087,14 +1207,21 @@ static DBusMessage *install_call(DBusMessage *m, const char *member) {
         sv_add(&args, "--runtime");
     if (force)
         sv_add(&args, "--force");
+    /* (review 1: the target and the mode are no options of systemctl's: a unit name, one of
+     * the preset modes; every name after "--") */
+    if ((*target && !sd_name_valid(target)) || (*mode && strcmp(mode, "full") && strcmp(mode, "enable-only") && strcmp(mode, "disable-only"))) {
+        sv_free(&files);
+        sv_free(&args);
+        return error(m, DBUS_ERROR_INVALID_ARGS, "Invalid unit name or mode");
+    }
     if (*mode && strcmp(mode, "full")) {
         char o[64];
         snprintf(o, sizeof o, "--preset-mode=%s", mode);
         sv_add(&args, o);
     }
+    sv_add(&args, "--");
     if (*target)
         sv_add(&args, target);
-    sv_add(&args, "--");
     for (int i = 0; i < files.n; i++)
         sv_add(&args, files.v[i]);
     if (!strcmp(args.v[args.n - 1], "--"))
@@ -1116,7 +1243,10 @@ static DBusMessage *install_call(DBusMessage *m, const char *member) {
                   "%s", *msg ? msg : "systemctl failed");
     } else {
         /* (enabled again: a unit of the baseline starts at boot from now on) */
-        if (sysmode && (!strcmp(verb, "enable") || !strcmp(verb, "reenable") || !strcmp(verb, "preset")))
+        /* (review 1: not when a package script enables it: an upgrade's postinst re-enables
+         * its units, which does not take one out of the baseline) */
+        if (sysmode && (!strcmp(verb, "enable") || !strcmp(verb, "reenable") || !strcmp(verb, "preset")) &&
+            !from_package_script(sender_pid(m)))
             for (int i = 0; i < files.n; i++) {
                 const char *b = strrchr(files.v[i], '/');
                 baseline_drop(b ? b + 1 : files.v[i]);
@@ -1278,8 +1408,13 @@ static void pk_answer(DBusPendingCall *pc, void *data) {
  * is handled when it allows it. 1 if asked (the caller is done with `m`), 0 if root. */
 static int pk_check(DBusMessage *m, const char *action) {
     const char *sender = dbus_message_get_sender(m);
-    if (!sender)
-        return 0;
+    if (!sender) {
+        /* (w25-s review 1: no sender to ask polkit about: refused, not let through) */
+        DBusMessage *e = dbus_message_new_error(m, DBUS_ERROR_ACCESS_DENIED, "Access denied (no sender)");
+        dbus_connection_send(bus, e, NULL);
+        dbus_message_unref(e);
+        return 1;
+    }
     DBusError err;
     dbus_error_init(&err);
     unsigned long uid = dbus_bus_get_unix_user(bus, sender, &err);

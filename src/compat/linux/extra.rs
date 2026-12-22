@@ -294,19 +294,28 @@ pub fn uts_set_of(pid: u64, domain: bool, value: alloc::string::String) {
 ///
 /// # Returns
 /// Bytes accepted, or a negative errno.
-pub fn uts_write(domain: bool, data: &[u8]) -> i64 {
+pub fn uts_write(domain: bool, data: &[u8], off: u64) -> i64 {
     const EPERM: i64 = -1;
-    const CAP_SYS_ADMIN: u64 = 21;
-    if !crate::task::with_current_task_mut(|t| t.caps.effective & (1 << CAP_SYS_ADMIN) != 0).unwrap_or(false) {
+    const EINVAL: i64 = -22;
+    use crate::lx::uts_rules::{uts_apply, uts_may_write, UTS_LEN};
+    if !crate::task::with_current_task_mut(|t| uts_may_write(t.caps.effective)).unwrap_or(false) {
         return EPERM;
     }
-    let v = crate::lx::uts_rules::uts_value(data);
-    let mut s = alloc::string::String::from_utf8_lossy(v).into_owned();
-    while s.len() > 64 {
-        s.pop();
+    // (review 1: at the file's offset, as Linux's; not UTF-8: refused, not made lossy)
+    let pid = super::proc::current_ids().1;
+    let (_, (host, dom)) = uts_names_of(pid);
+    let mut out = [0u8; UTS_LEN];
+    match uts_apply(if domain { dom.as_bytes() } else { host.as_bytes() }, off, data, &mut out) {
+        Err(()) => EINVAL,
+        Ok(None) => data.len() as i64,
+        Ok(Some(n)) => match core::str::from_utf8(&out[..n]) {
+            Ok(v) => {
+                uts_set_of(pid, domain, alloc::string::String::from(v));
+                data.len() as i64
+            }
+            Err(_) => EINVAL,
+        },
     }
-    uts_set_of(super::proc::current_ids().1, domain, s);
-    data.len() as i64
 }
 // w25-s end
 

@@ -533,21 +533,35 @@ fn uts_names_through_proc_sys_kernel() {
     let _g = setup();
     user_proc(770, 0);
     caps(770, 0);
-    assert_eq!(uts_write(false, b"box\n"), EPERM, "needs CAP_SYS_ADMIN");
+    assert_eq!(uts_write(false, b"box\n", 0), EPERM, "needs CAP_SYS_ADMIN");
+    assert_eq!(uts_names().0, "hydra", "unchanged without the capability");
     caps(770, CAP_SYS_ADMIN);
-    assert_eq!(uts_write(false, b"box\n"), 4);
-    assert_eq!(uts_write(true, b"example.org"), 11);
+    assert_eq!(uts_write(false, b"box\n", 0), 4);
+    assert_eq!(uts_write(true, b"example.org", 0), 11);
     assert_eq!(uts_names(), ("box".into(), "example.org".into()));
-    // cut at 64 bytes, the whole write taken (Linux's proc_dostring)
-    assert_eq!(uts_write(false, &[b'x'; 70]), 70);
+    // (review 1) at an offset: continued there; past the end: nothing changes, all taken
+    assert_eq!(uts_write(false, b"es\n", 3), 3);
+    assert_eq!(uts_names().0, "boxes");
+    assert_eq!(uts_write(false, b"zz", 9), 2);
+    assert_eq!(uts_names().0, "boxes");
+    // not UTF-8: refused, the name stays
+    assert_eq!(uts_write(false, b"bad\xff\n", 0), -22);
+    assert_eq!(uts_names().0, "boxes");
+    // cut at 64 bytes, the whole write taken (Linux's proc_dostring); a character cut there
+    // is left out
+    assert_eq!(uts_write(false, &[b'x'; 70], 0), 70);
     assert_eq!(uts_names().0.len(), 64);
+    let mut w = vec![b'a'; 63];
+    w.extend_from_slice("\u{e9}".as_bytes());
+    assert_eq!(uts_write(false, &w, 0), 65);
+    assert_eq!(uts_names().0, "a".repeat(63));
     // a UTS namespace of its own: the name there only
     spawn(771, 770);
     run(771);
     caps(771, CAP_SYS_ADMIN);
     assert_eq!(sys_unshare(CLONE_NEWUTS), 0);
-    assert_eq!(uts_write(false, b"inner\n"), 6);
+    assert_eq!(uts_write(false, b"inner\n", 0), 6);
     assert_eq!(uts_names().0, "inner");
     run(770);
-    assert_eq!(uts_names().0.len(), 64, "the parent's namespace keeps its name");
+    assert_eq!(uts_names().0, "a".repeat(63), "the parent's namespace keeps its name");
 }

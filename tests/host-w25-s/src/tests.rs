@@ -1,6 +1,6 @@
 //! Group 25-S's tests: `/proc/sys/kernel/hostname` and `domainname`.
 
-use crate::lx::uts_rules::uts_value;
+use crate::lx::uts_rules::{uts_apply, uts_may_write, uts_value, UTS_LEN};
 use crate::proto::LX_VFS_PSEUDO_PROC;
 use crate::pseudo::path::{classify, ident, of_ident, static_dirs, Dir, File, Target, MORE_SYS};
 
@@ -53,4 +53,35 @@ fn the_write_rule() {
     let mut long = alloc::vec![b'y'; 70];
     long.push(b'\n');
     assert_eq!(uts_value(&long), &[b'y'; 64][..]);
+}
+
+fn apply(cur: &str, off: u64, data: &[u8]) -> Result<Option<String>, ()> {
+    let mut out = [0u8; UTS_LEN];
+    uts_apply(cur.as_bytes(), off, data, &mut out).map(|o| o.map(|n| String::from_utf8(out[..n].to_vec()).unwrap()))
+}
+
+/// review 1: the capability, offsets, UTF-8, the cut at a character's boundary
+#[test]
+fn the_write_rule_in_full() {
+    assert!(uts_may_write(1 << 21));
+    assert!(!uts_may_write(!(1u64 << 21)));
+    assert!(!uts_may_write(0));
+    assert_eq!(apply("old", 0, b"new\n"), Ok(Some("new".into())));
+    assert_eq!(apply("old", 0, b"\n"), Ok(Some("".into())));
+    // at an offset: the bytes before it kept; at the end: appended; past it: unchanged
+    assert_eq!(apply("hydra", 2, b"X\n"), Ok(Some("hyX".into())));
+    assert_eq!(apply("hydra", 5, b".lan"), Ok(Some("hydra.lan".into())));
+    assert_eq!(apply("hydra", 6, b"x"), Ok(None));
+    // 64 bytes at most, also with an offset
+    assert_eq!(apply("ab", 2, &[b'c'; 80]), Ok(Some(format!("ab{}", "c".repeat(62)))));
+    // not UTF-8: refused
+    assert_eq!(apply("old", 0, b"a\xffb"), Err(()));
+    assert_eq!(apply("old", 0, b"\xc3\x28"), Err(()));
+    // a character cut at 64 bytes: left out; one that fits: kept
+    let mut w = vec![b'a'; 63];
+    w.extend_from_slice("\u{e9}".as_bytes());
+    assert_eq!(apply("", 0, &w), Ok(Some("a".repeat(63))));
+    let mut w = vec![b'a'; 62];
+    w.extend_from_slice("\u{e9}".as_bytes());
+    assert_eq!(apply("", 0, &w), Ok(Some(format!("{}\u{e9}", "a".repeat(62)))));
 }

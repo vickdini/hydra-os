@@ -1917,7 +1917,10 @@ static pid_t spawn(struct unit *u, const char *line, int list, int *exec_errno) 
             *exec_errno = ESRCH;
             return -1;
         }
-        sys_make_dirs(u, &x);
+        if (sys_make_dirs(u, &x) < 0) {
+            *exec_errno = EPERM;
+            return -1;
+        }
     }
     build_env(u, &e, list == C_STOP || list == C_STOPPOST || list == C_RELOAD, &x);
     /* (system mode: the listening sockets of the socket units that activate it) */
@@ -2946,6 +2949,23 @@ static void reap(void) {
 
 /* ---------- notifications (sd_notify) ---------- */
 
+/* Whether `pid` is a child (grandchild ...) of `anc` */
+static int descends_from(pid_t pid, pid_t anc) {
+    for (int depth = 0; anc > 1 && pid > 1 && depth < 32; depth++) {
+        char f[64];
+        snprintf(f, sizeof f, "/proc/%d/stat", (int)pid);
+        char *t = read_file(f, 1024), *e = t ? strrchr(t, ')') : NULL;
+        int pp = 0;
+        if (e)
+            sscanf(e + 1, " %*c %d", &pp);
+        free(t);
+        if (pp == anc)
+            return 1;
+        pid = pp;
+    }
+    return 0;
+}
+
 static void read_notify(void) {
     char buf[4097];
     char cbuf[CMSG_SPACE(sizeof(struct ucred))];
@@ -2962,22 +2982,23 @@ static void read_notify(void) {
             memcpy(&cr, CMSG_DATA(c), sizeof cr);
             from = cr.pid;
         }
+    /* (review 1: a datagram counts only for the service its sender belongs to: its main or
+     * control process, or a process in its group (NotifyAccess=all); from anyone else, or
+     * without credentials, it is dropped: the socket is open to every user, as systemd's) */
     struct unit *u = NULL;
-    int cands = 0;
-    for (int i = 0; i < MAX_UNITS; i++) {
+    for (int i = 0; i < MAX_UNITS && from > 0 && !u; i++) {
         struct unit *v = &units[i];
         if (!v->used || v->kind != K_SERVICE || v->cfg.type != SD_NOTIFY || v->phase == P_NONE)
             continue;
-        if (from && (v->main_pid == from || v->control_pid == from)) {
-            u = v;
-            break;
-        }
-        cands++;
-        if (v->phase == P_MAIN)
+        if (v->main_pid == from || v->control_pid == from || descends_from(from, v->main_pid) || descends_from(from, v->control_pid) ||
+            pid_in_unit(v, from))
             u = v;
     }
-    if (!u || (!from && cands > 1))
+    if (!u) {
+        if (verbose)
+            logmsg("a notification from pid %d, of no service: dropped", (int)from);
         return;
+    }
     for (char *l = strtok(buf, "\n"); l; l = strtok(NULL, "\n")) {
         if (!strcmp(l, "READY=1") && u->phase == P_MAIN)
             enter_running(u);
@@ -4277,7 +4298,11 @@ static void open_private_socket(void) {
     dbus_free(esc);
     DBusError err;
     dbus_error_init(&err);
+    /* (review 1: the socket is the manager's user's only from the start: 0700, not the
+     * umask's mode until a later chmod; libdbus lets only that user in anyway) */
+    mode_t old_mask = umask(077);
     server = dbus_server_listen(addr, &err);
+    umask(old_mask);
     if (!server) {
         logmsg("cannot listen on %s: %s (systemctl --user then needs the session bus)", p, err.message);
         dbus_error_free(&err);

@@ -44,7 +44,11 @@ hydra-session (the boot-time script that runs before SDDM) starts the manager af
 system bus and hydra-logind, in the background, under a small supervisor like hydra-nm's
 (restart with a doubling wait, up to 60 s; an exit with status 0 ends it). The
 supervisor starts nothing if `/usr/libexec/hydra-systemd-user` is missing or
-`/etc/hydra/systemd-system.conf` says `Manager=off`.
+`/etc/hydra/systemd-system.conf` says `Manager=off` (that line alone, spaces around it
+allowed; the manager reads the file the same way). One supervisor at a time: it holds
+`flock` on `/run/hydra-systemd/supervisor.lock` while it and its manager run (the manager
+inherits it; its services do not), so `hydra-session --start-systemd-system` during the
+boot's wait for the login screen, or from `install-services.sh`, starts no second one.
 
 - With no enabled system unit to run (every enabled unit is in the baseline, provided by
   Hydra or one Hydra does not run; rules below), the manager leaves at once with status 0
@@ -67,7 +71,8 @@ supervisor starts nothing if `/usr/libexec/hydra-systemd-user` is missing or
   pid is not a running `hydra-systemd-user --system`) at every boot, also with
   `Manager=off`; the supervisor's next start makes them again. If the directory cannot be
   removed at exit (runtime units in it), the marker stays with it, so it is never taken
-  for real systemd.
+  for real systemd. A `/run/systemd/system` without a marker while no supervisor holds the
+  lock (a crash between its `mkdir` and the marker) is removed the same way.
 
 `/run/systemd/system` changes how some programs behave: they now believe systemd is PID 1.
 The ones that matter on Hydra:
@@ -199,7 +204,7 @@ in the child before `execve`):
 | `NoNewPrivileges=` | `prctl(PR_SET_NO_NEW_PRIVS)` |
 | `CapabilityBoundingSet=`, `AmbientCapabilities=` | `prctl(PR_CAPBSET_DROP)`; `PR_CAP_AMBIENT_RAISE` with `PR_SET_KEEPCAPS` across `User=`. If the kernel refuses a step, it is logged as not enforced |
 | `User=`, `Group=`, `SupplementaryGroups=` | `initgroups`/`setgroups`, `setresgid`, `setresuid` |
-| `PrivateTmp=` | a private mount namespace with its own `/tmp` and `/var/tmp` (directories `/tmp/hydra-systemd-private-UNIT` and the same under `/var/tmp`, mode 1777, shared by the unit's processes, removed at stop) |
+| `PrivateTmp=` | a private mount namespace with its own `/tmp` and `/var/tmp`: `/run/hydra-systemd/private-tmp/UNIT/tmp` and `/var/lib/hydra-systemd/private-var-tmp/UNIT/tmp` (mode 1777, in root's 0700 directories, never in the world-writable `/tmp`, where anyone could plant a link or a directory of their own under the name; a name that is a link, someone else's or writable by others keeps the unit from starting, logged), shared by the unit's processes, removed at stop without following links |
 | `ProtectSystem=yes/full/strict` | read-only bind mounts of `/usr`, `/boot`, `/efi` (`yes`), plus `/etc` (`full`), or of `/` except `/dev`, `/proc`, `/sys`, `/run`, `/tmp`, `/var/tmp`, the unit's own directories and `ReadWritePaths=` (`strict`) |
 | `ProtectHome=yes/read-only/tmpfs` | an empty tmpfs (`yes`, `tmpfs`) or a read-only bind over `/home`, `/root`, `/run/user` |
 | `ReadOnlyPaths=`, `ReadWritePaths=`, `InaccessiblePaths=` | bind mounts; inaccessible directories get an empty mode-0 tmpfs |
@@ -244,6 +249,10 @@ running; libsystemd ignores the failed send, so the daemons run normally (cupsd,
 systemd-timesyncd are `Type=notify`). What is lost: a start that fails after the fork is
 not seen as a failed start, `STATUS=` text, and `MAINPID=` changes.
 
+A datagram counts only for the service its sender belongs to (its main or control
+process, a process below them, or one in its cgroup); one from any other process, or
+without credentials, is dropped. The socket is open to every user, as systemd's.
+
 Unconnected Unix datagrams in lx-ipc (a bound `SOCK_DGRAM` socket with an inbox;
 `sendto`/`sendmsg` with an address, resolved by the kernel in the sender's file context as
 for `connect`) are the next step; the manager then uses them with no change. The same gap
@@ -269,8 +278,33 @@ Mutating calls from a client that is not root go to polkit (`CheckAuthorization`
 caller's bus name, interactive when the client allows it). The actions are
 `org.freedesktop.systemd1.manage-units`, `manage-unit-files` and `reload-daemon`, from
 systemd's own policy file, which Ubuntu installs: admins (the sudo group) after their
-password, others never. The private socket is root's only. Reading (`status`,
-`list-units`, properties) is open to everyone, as on Ubuntu; unit logs are root's.
+password, others never. Without polkit on the bus (or no answer, or a call with no
+sender) the call is refused: fail closed. The private socket is root's only (made with
+umask 077; libdbus lets only root in). Reading (`status`, `list-units`, properties) is open
+to everyone, as on Ubuntu; unit logs are root's. The host integration test runs a fake
+`org.freedesktop.PolicyKit1` that answers allow, then deny, then is gone
+(`tests/hydra-systemd-system/fake-polkit.c`). The names `SetDefaultTarget` and
+`AddDependencyUnitFiles` get must be unit names (never taken as options of `systemctl`).
+`User=`/`Group=` are looked up through NSS in the manager; Hydra's Ubuntu root has "files"
+only there, so a lookup does not wait; a network source in `nsswitch.conf` could stall the
+manager while it looks a name up. More than 1024 groups: the first 1024 are kept, logged.
+
+## Host and domain name files
+
+`/proc/sys/kernel/hostname` and `domainname` (lx-proc's `File::Uts`, 0644 root) read the
+caller's UTS namespace's names with a newline (as `uname`); avahi, bluetoothd and
+`hostnamectl`-less scripts read them. Writes go to the kernel (`uts_write`,
+`src/lx/uts_rules.rs`), with Linux's `proc_dostring` rule: the text up to the first
+newline or NUL, at most 64 bytes, the whole write counted; a write at an offset continues
+the name there, one past its end changes nothing. Differences from Linux: the writer needs
+`CAP_SYS_ADMIN` (Linux's sysctl only asks for root's euid at open). The capability is the
+process's effective one, not checked against the user namespace that owns its UTS
+namespace as Linux's `sethostname` does: a process with `CAP_SYS_ADMIN` only inside a user
+namespace of its own, still in the initial UTS namespace, may set the system's name here,
+which Linux refuses (noted in review 1, low severity, not changed). A name that is not UTF-8 is refused with `EINVAL` (Hydra keeps the
+names as text), and a character cut at 64 bytes is left out. Others' opens for writing are
+`EACCES`. Tested by `tests/host-w25-s`, `tests/host-t29` (`uts_names_through_proc_sys_kernel`)
+and `tests/linux/w25s_uts_test.c` (`w25suts.elf` in the KVM suite).
 
 ## Install and deploy
 
@@ -288,8 +322,9 @@ or over SSH: `ssh USER@HOST sudo bash -s -- avahi cups chrony < install-services
    printer-driver-cups-pdf; `chrony`; `timesyncd`; `docker`: docker.io, experimental;
    default `avahi cups chrony`) with `apt-get install --no-install-recommends`; their
    postinst scripts enable the units;
-3. records them in `/var/lib/hydra-systemd/installed` (`--remove` removes those again, if
-   apt would remove nothing else);
+3. records them in `/var/lib/hydra-systemd/installed` before apt runs, so that a partial
+   failure stays removable (`--remove` removes those that are installed, if apt would
+   remove nothing else; its log is a `mktemp` file);
 4. on a running Hydra, starts the manager (`hydra-session --start-systemd-system`) and
    shows `systemctl status` of each unit. The last line is `HYDRA-SERVICES OK`.
 

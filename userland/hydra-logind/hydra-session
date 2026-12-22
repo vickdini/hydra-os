@@ -169,6 +169,16 @@ start_systemd_system() {
     # a power-off -f), and a /run/systemd/system left there makes systemctl and the package
     # scripts believe systemd runs; the marker's pid must be a live manager, not a process
     # that got the number in this boot)
+    # (review 1: one supervisor at a time: it holds supervisor.lock while it and its manager
+    # run, so --start-systemd-system in the boot's wait, from install-services.sh, starts no
+    # second one; no lock held = no manager of the supervisor's: a /run/systemd/system without
+    # a marker (a crash between its mkdir and the marker, a failed rmdir) is stale then too)
+    lock=/run/hydra-systemd/supervisor.lock
+    mkdir -p -m 755 /run/hydra-systemd
+    free=0
+    if command -v flock >/dev/null 2>&1; then
+        flock -n "$lock" true 2>/dev/null && free=1
+    fi
     p=$(cat /run/hydra-systemd/manager 2>/dev/null)
     if [ -n "$p" ]; then
         case "$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" in
@@ -178,11 +188,19 @@ start_systemd_system() {
             rm -f /run/hydra-systemd/manager
             ;;
         esac
+    elif [ "$free" = 1 ] && [ -d /run/systemd/system ]; then
+        rm -rf /run/systemd/system
     fi
     [ -x "$b" ] || return 0
-    grep -qsx 'Manager=off' /etc/hydra/systemd-system.conf && return 0
+    sed 's/^[[:space:]]*//; s/[[:space:]]*$//' /etc/hydra/systemd-system.conf 2>/dev/null | grep -qx 'Manager=off' && return 0
+    command -v flock >/dev/null 2>&1 && [ "$free" = 0 ] && return 0
     mkdir -p -m 700 /var/log/hydra-systemd
     (
+        # (the lock, or another supervisor got it first: this one goes)
+        if command -v flock >/dev/null 2>&1; then
+            exec 9>"$lock" || exit 0
+            flock -n 9 || exit 0
+        fi
         log=/var/log/hydra-systemd/manager.log
         [ "$(stat -c %s "$log" 2>/dev/null || echo 0)" -gt 1048576 ] && mv -f "$log" "$log.old"
         # (a login session, the greeter's or autologin's, is in hydra-logind's
@@ -197,6 +215,8 @@ start_systemd_system() {
         wait_s=1
         while :; do
             started=$(date +%s)
+            # (the manager holds the lock too, its services do not: it closes fds 3 and up
+            # for them)
             nice "$b" --system </dev/null >/dev/null 2>>"$log"
             rc=$?
             [ "$rc" = 0 ] && break

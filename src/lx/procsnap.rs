@@ -285,8 +285,15 @@ pub mod glue {
                 LX_PSNAP_W_OOMADJ => crate::compat::linux::proc::write_oom_score_adj(pid, data),
                 LX_PSNAP_W_MAXUSERNS => crate::compat::linux::ns::set_max_user_namespaces(data),
                 // w25-s: the host and domain names
-                crate::ipc::protocol::LX_PSNAP_W_HOSTNAME => crate::compat::linux::extra::uts_write(false, data),
-                crate::ipc::protocol::LX_PSNAP_W_DOMAINNAME => crate::compat::linux::extra::uts_write(true, data),
+                // (at the file's offset, which a write moves on, as Linux's sysctl files)
+                k @ (crate::ipc::protocol::LX_PSNAP_W_HOSTNAME | crate::ipc::protocol::LX_PSNAP_W_DOMAINNAME) => {
+                    let off = self.inner.lock().pos;
+                    let r = crate::compat::linux::extra::uts_write(k == crate::ipc::protocol::LX_PSNAP_W_DOMAINNAME, data, off);
+                    if r > 0 {
+                        self.inner.lock().pos = off + r as u64;
+                    }
+                    r
+                }
                 _ => EIO,
             }
         }
