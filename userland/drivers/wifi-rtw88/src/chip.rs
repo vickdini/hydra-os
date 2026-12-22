@@ -76,6 +76,29 @@ pub struct Chip<B: Bus> {
 }
 
 impl<B: Bus> Chip<B> {
+    // w25-w begin (moved from join.rs: coex.rs needs it, also in host builds without join.rs)
+    /// `rtw_fw_send_h2c_command`: one 8-byte command through the next of the four
+    /// mailboxes, once the firmware took the mailbox's last one.
+    pub fn mailbox(&mut self, m: txdesc::Mailbox) -> Res<()> {
+        let b = self.box_num as u32 & 3;
+        let mut free = false;
+        for _ in 0..30 {
+            if (self.hw.r8(REG_HMETFR)? >> b) & 1 == 0 {
+                free = true;
+                break;
+            }
+            self.hw.delay_us(100);
+        }
+        if !free {
+            return Err(Error::new("the firmware did not take its mailbox command", b));
+        }
+        self.hw.w32(REG_HMEBOX0_EX + 4 * b, m.1)?;
+        self.hw.w32(REG_HMEBOX0 + 4 * b, m.0)?;
+        self.box_num = ((b + 1) & 3) as u8;
+        Ok(())
+    }
+    // w25-w end
+
     pub fn new(bus: B, bulkout: usize, speed: UsbSpeed) -> Chip<B> {
         Chip { hw: Hw::new(bus), bulkout, speed, p: Probed::default(), fifo: Fifo::default(), chp: ChParam([0; 3]), channel: 0, running: false, late_pause: false, h2c_seq: 0, box_num: 0, tx_on: false, power_cap: crate::txpower::MAX_INDEX, agc: Vec::new(), cam_used: 0, pairwise_cam: None }
     }

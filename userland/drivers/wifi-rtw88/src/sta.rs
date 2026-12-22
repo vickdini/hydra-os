@@ -18,6 +18,8 @@ use crate::ieee80211::Bss;
 pub const FC_ASSOC_REQ: u8 = 0x00;
 pub const FC_ASSOC_RESP: u8 = 0x10;
 pub const FC_REASSOC_RESP: u8 = 0x30;
+/// w25-w: reassociation request (roaming).
+pub const FC_REASSOC_REQ: u8 = 0x20;
 pub const FC_PROBE_REQ: u8 = 0x40;
 pub const FC_PROBE_RESP: u8 = 0x50;
 pub const FC_BEACON: u8 = 0x80;
@@ -162,6 +164,8 @@ pub struct Sta {
     /// The association comeback waits taken (status 30, PMF).
     pub comebacks: u8,
     // w24-w end
+    /// w25-w: roaming: the access point we leave (a reassociation request names it).
+    pub reassoc_from: Option<[u8; 6]>,
 }
 
 /// Little-endian u16 at `b[o..]`.
@@ -277,6 +281,18 @@ pub fn assoc_frame_rsn(me: &[u8; 6], bss: &Bss, caps: &Caps, rsn: Option<&[u8]>)
     f
 }
 
+/// w25-w: a Null data frame to the access point (to DS) with the Power Management bit `pm`:
+/// set before the radio leaves the channel (the access point buffers our frames), clear when
+/// it is back (IEEE 802.11-2020 11.2.3; mac80211's `ieee80211_offchannel_ps_enable`).
+pub fn null_frame(me: &[u8; 6], bssid: &[u8; 6], pm: bool) -> Vec<u8> {
+    let mut f = alloc::vec![0x48, 0x01 | if pm { 0x10 } else { 0 }, 0, 0];
+    f.extend_from_slice(bssid);
+    f.extend_from_slice(me);
+    f.extend_from_slice(bssid);
+    f.extend_from_slice(&[0, 0]);
+    f
+}
+
 /// ADDBA Response (Block Ack action, IEEE 802.11-2020 9.6.4.3) for the request's dialog
 /// token, TID, buffer size and timeout.
 pub fn addba_resp(me: &[u8; 6], bssid: &[u8; 6], token: u8, tid: u8, size: u16, timeout: u16, status: u16) -> Vec<u8> {
@@ -359,13 +375,19 @@ pub fn parse_assoc_resp(body: &[u8], bss: &Bss, caps: &Caps) -> Result<Assoc, u1
 
 impl Sta {
     pub fn new(me: [u8; 6]) -> Sta {
-        Sta { me, bss: None, state: State::Idle, caps: Caps::default(), tries: 0, deadline: 0, last_beacon: 0, last_heard: 0, probing: None, assoc: None, signal: None, beacons: 0, rsn_ie: None, rsnxe: None, sec: None, sae: None, sae_last: None, comebacks: 0 }
+        Sta { me, bss: None, state: State::Idle, caps: Caps::default(), tries: 0, deadline: 0, last_beacon: 0, last_heard: 0, probing: None, assoc: None, signal: None, beacons: 0, rsn_ie: None, rsnxe: None, sec: None, sae: None, sae_last: None, comebacks: 0, reassoc_from: None }
     }
 
     // w24-w begin
     /// The association request with our RSN element and RSN Extension element.
     fn assoc_req(&self, bss: &Bss) -> Vec<u8> {
         let mut f = assoc_frame_rsn(&self.me, bss, &self.caps, self.rsn_ie.as_deref());
+        // w25-w: roaming: a reassociation request, the current access point after the listen
+        // interval (IEEE 802.11-2020 9.3.3.8)
+        if let Some(old) = self.reassoc_from {
+            f[0] = FC_REASSOC_REQ;
+            f.splice(28..28, old.iter().copied());
+        }
         if let Some(x) = &self.rsnxe {
             // (before the vendor-specific WMM element, after HT capabilities)
             let at = if bss.wmm.is_some() { f.len() - 9 } else { f.len() };
@@ -462,6 +484,7 @@ impl Sta {
         self.sae = None;
         self.sae_last = None;
         self.comebacks = 0;
+        self.reassoc_from = None; // w25-w
     }
 
     fn down(&mut self, why: &'static str, code: u16) -> Vec<Event> {

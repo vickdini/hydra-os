@@ -18,6 +18,7 @@
 //! | `C` | `MSG_WIFI_SCAN` | none |
 //! | `J` | `MSG_WIFI_CONNECT`: byte 1 the SSID's length (1..=32), byte 2 the passphrase's (0, or 8..=64), then both | none |
 //! | `D` | `MSG_WIFI_DISCONNECT` | none |
+//! | `K` | `MSG_WIFI_COUNTRY` (w25-w): bytes 1-2 the country (two letters, or `00`) | none |
 //!
 //! An answer starts with one line `A1 A2` (the driver's `args[1]` and `args[2]`: the
 //! text's length and the state, or the scan's milliseconds), then the text. A refused
@@ -77,6 +78,7 @@ fn request(data: &[u8]) -> Result<Vec<u8>, i64> {
         b'C' => MSG_WIFI_SCAN,
         b'J' => MSG_WIFI_CONNECT,
         b'D' => MSG_WIFI_DISCONNECT,
+        b'K' => MSG_WIFI_COUNTRY, // w25-w
         _ => return Err(EINVAL),
     };
     let (mut ssid, mut pass): (&[u8], &[u8]) = (&[], &[]);
@@ -90,6 +92,11 @@ fn request(data: &[u8]) -> Result<Vec<u8>, i64> {
         }
         ssid = &data[3..3 + sl];
         pass = &data[3 + sl..];
+    } else if op == b'K' {
+        // w25-w: two letters or digits ("00")
+        if data.len() != 3 || !data[1..].iter().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(EINVAL);
+        }
     } else if data.len() != 1 {
         return Err(EINVAL);
     }
@@ -104,6 +111,9 @@ fn request(data: &[u8]) -> Result<Vec<u8>, i64> {
         w[ssid.len()..ssid.len() + pass.len()].copy_from_slice(pass);
         args[0] = ssid.len() as u64;
         args[1] = pass.len() as u64;
+    }
+    if op == b'K' {
+        args[0] = data[1] as u64 | (data[2] as u64) << 8;
     }
     let r = service::call(ENDPOINT_WIFI, crate::ipc::Message::with_args(label, args), 300);
     // the passphrase does not stay in the window, whatever the answer

@@ -78,6 +78,11 @@ mod ctl;
 mod kdf;
 mod pmf;
 mod sae;
+// w25-w
+mod pmksa;
+mod regd;
+mod roam;
+mod lps;
 
 use alloc::format;
 use alloc::string::String;
@@ -149,6 +154,12 @@ static SW_CRYPTO: AtomicBool = AtomicBool::new(false);
 /// w24-w: knobs `no-sae`, `no-pmf` (boot words `rtwnosae`, `rtwnopmf`): WPA3-SAE, PMF off.
 static NO_SAE: AtomicBool = AtomicBool::new(false);
 static NO_PMF: AtomicBool = AtomicBool::new(false);
+/// w25-w: knobs `lps`, `no-roam`, `no-pmksa`, `coex-wifi-only` (boot words `rtwlps`,
+/// `rtwnoroam`, `rtwnopmksa`, `rtwcoexwonly`).
+static LPS: AtomicBool = AtomicBool::new(false);
+static NO_ROAM: AtomicBool = AtomicBool::new(false);
+static NO_PMKSA: AtomicBool = AtomicBool::new(false);
+static COEX_WONLY: AtomicBool = AtomicBool::new(false);
 /// w22-f: `EKEYREJECTED`: a passphrase that cannot be one (8..63 characters, or 64 hex
 /// digits).
 const EKEYREJECTED: i64 = -129;
@@ -416,6 +427,16 @@ struct St {
     /// w23-n: the key of `wifi.conf`'s digest (random per driver start, so the digest of a
     /// file holding a passphrase says nothing outside this process).
     conf_key: [u8; 16],
+    // w25-w begin
+    /// Random per driver start (`instance=` of `MSG_WIFI_INFO`).
+    instance: u64,
+    /// Who set the country in force: "conf" (`country=` of wifi.conf, first), "nm" (hydra-nm,
+    /// `MSG_WIFI_COUNTRY`), "" none; hydra-nm's choice is kept for when the file drops its own.
+    country_from: &'static str,
+    nm_country: Option<[u8; 2]>,
+    /// The bad `country=` of this text was reported.
+    country_err_for: Option<[u8; 32]>,
+    // w25-w end
 }
 
 impl St {
@@ -535,6 +556,11 @@ impl St {
         link.fix_rate = FIX_RATE.load(Ordering::Relaxed);
         link.set_caps(sta::Caps { ampdu: !NO_AMPDU.load(Ordering::Relaxed), ..sta::Caps::default() });
         link.sw_crypto = SW_CRYPTO.load(Ordering::Relaxed); // w22-f
+        // w25-w
+        link.lps.enabled = LPS.load(Ordering::Relaxed);
+        link.no_roam = NO_ROAM.load(Ordering::Relaxed);
+        link.no_pmksa = NO_PMKSA.load(Ordering::Relaxed);
+        link.coex.wifi_only = COEX_WONLY.load(Ordering::Relaxed);
         Ok(Adapter { handle: h, vid, pid, f, speed, chip: c, fw_origin: origin, fw_version: (hdr.version, hdr.subversion, hdr.subindex), link })
     }
 
@@ -728,7 +754,12 @@ impl St {
                 let _ = writeln!(s, "{}: {}", k, v);
             }
             let _ = writeln!(s, "firmware: {}.{}.{} ({})", a.fw_version.0, a.fw_version.1, a.fw_version.2, a.fw_origin);
-            let _ = writeln!(s, "regulatory: world domain (passive scan; transmitting only to join or while joined, on 2.4 GHz 1-11 and 5 GHz 36-48/149-165 after the network's beacon; no DFS)");
+            // w25-w: the country's rules (regd.rs)
+            let _ = writeln!(s, "regulatory: {}{}", regd::text(), match self.country_from {
+                "conf" => " [from country= in /etc/hydra/wifi.conf]",
+                "nm" => " [from the system's REGDOMAIN, /etc/default/crda]",
+                _ => "",
+            });
             let _ = writeln!(s, "channel: {}", if a.chip.channel == 0 { String::from("none yet") } else { format!("{}", a.chip.channel) });
             // w21-w: the link
             a.link.status(&mut s, sys::uptime_ticks() * 10);
@@ -752,6 +783,19 @@ impl St {
             }
             if NO_PMF.load(Ordering::Relaxed) {
                 knobs.push("no-pmf");
+            }
+            // w25-w
+            if a.link.lps.enabled {
+                knobs.push("lps");
+            }
+            if a.link.no_roam {
+                knobs.push("no-roam");
+            }
+            if a.link.no_pmksa {
+                knobs.push("no-pmksa");
+            }
+            if a.link.coex.wifi_only {
+                knobs.push("coex-wifi-only");
             }
             if !knobs.is_empty() {
                 let _ = writeln!(s, "knobs: {}", knobs.join(", "));
@@ -865,9 +909,75 @@ impl St {
                 reply([0, 0, 0, 0])
             }
             // w21-w end
+            // w25-w: the system's country (hydra-nm); wifi.conf's country= comes first
+            MSG_WIFI_COUNTRY => {
+                let c = [m.args[0] as u8, (m.args[0] >> 8) as u8];
+                let c = [c[0].to_ascii_uppercase(), c[1].to_ascii_uppercase()];
+                if c != *b"00" && regd::lookup(c).is_none() {
+                    return reply([EINVAL as u64, 0, 0, 0]);
+                }
+                let cc = (c != *b"00").then_some(c);
+                self.nm_country = cc;
+                if self.country_from == "conf" {
+                    return reply([EBUSY as u64, 0, 0, 0]);
+                }
+                self.set_country(cc, if cc.is_some() { "nm" } else { "" });
+                reply([0, 0, 0, 0])
+            }
             _ => reply([ENOSYS as u64, 0, 0, 0]),
         }
     }
+
+    // w25-w begin
+    /// Puts country `cc` in force (`None`: the world domain), set by `from`. A link on a
+    /// channel the new rules forbid is left; otherwise its TX power follows the new limits.
+    fn set_country(&mut self, cc: Option<[u8; 2]>, from: &'static str) {
+        let before = regd::country();
+        self.country_from = if cc.is_some() { from } else { "" };
+        if before == cc {
+            return;
+        }
+        if regd::set(cc).is_err() {
+            return;
+        }
+        println!("[wifi] regulatory: {}", regd::text());
+        if let Some(a) = self.ad.as_mut() {
+            if a.link.connected() || a.link.joining() {
+                let ch = a.link.channel;
+                if !scan::tx_allowed(ch, true) {
+                    a.link.disconnect(&mut a.chip, "the new country does not allow this channel");
+                } else if let Err(e) = a.chip.set_tx_power(ch) {
+                    println!("[wifi] regulatory: TX power not updated: {}", e);
+                }
+            }
+        }
+        self.flush_log();
+    }
+
+    /// `country=` of wifi.conf (`text` its contents, `digest` its keyed hash).
+    fn conf_country(&mut self, text: &[u8], digest: [u8; 32]) {
+        match regd::parse_conf(text) {
+            Some(Ok(c)) => {
+                let cc = (c != *b"00").then_some(c);
+                self.set_country(cc, "conf");
+                // ("00" in the file: the world domain, and the file still decides)
+                self.country_from = "conf";
+            }
+            Some(Err(why)) => {
+                if self.country_err_for != Some(digest) {
+                    println!("[wifi] /etc/hydra/wifi.conf: country= ignored: {}", why);
+                    self.country_err_for = Some(digest);
+                }
+            }
+            None if self.country_from == "conf" => {
+                // (the file no longer names one: the system's, if hydra-nm gave it)
+                let nm = self.nm_country;
+                self.set_country(nm, "nm");
+            }
+            None => {}
+        }
+    }
+    // w25-w end
 
     // w21-w begin: the station
     /// The state `MSG_WIFI_STATUS` reports.
@@ -1011,6 +1121,11 @@ impl St {
             // (missing: the network taken from it goes; any other error: try again later)
             Err(e) if e == -2 => {
                 self.conf_changed(None, None);
+                // w25-w: no file, no country of its own
+                if self.country_from == "conf" {
+                    let nm = self.nm_country;
+                    self.set_country(nm, "nm");
+                }
                 return;
             }
             Err(_) => return,
@@ -1037,6 +1152,7 @@ impl St {
         keyed.push(private as u8);
         let digest = sha256::digest(&keyed);
         crypto::wipe(&mut keyed);
+        self.conf_country(text, digest); // w25-w
         let ssid = link::parse_conf(text);
         let fresh = self.conf_changed(Some(digest), ssid.clone());
         if let Some(ssid) = ssid {
@@ -1141,6 +1257,10 @@ impl St {
         i.last_scan = self.last_scan.map(|(at, _)| (now - at) / 100);
         i.target = self.plan.target.as_deref();
         i.from_conf = self.plan.from_conf;
+        // w25-w
+        i.instance = self.instance;
+        i.country = regd::country();
+        i.country_from = self.country_from;
         if let Some(a) = &self.ad {
             i.mac = Some(a.chip.p.efuse.mac);
             i.pw_doubt = a.link.pw_doubt; // w24-w review 2
@@ -1167,6 +1287,11 @@ impl St {
                 i.td = a.link.td; // (review 2)
             }
             i.generation = a.link.generation;
+            // w25-w
+            i.pmksa = a.link.pmksa_used && a.link.authorized();
+            i.roams = a.link.roam.roams;
+            i.lps = a.link.lps.active;
+            i.coex_shared = a.link.coex.mode != coex::Mode::WifiOnly;
             i.need_key = a.link.need_key;
             i.psk_for = a.link.psk.as_ref().map(|p| &p.ssid[..]);
             i.tx_kbps = a.link.tx_rate.map_or(0, |(r, g)| ctl::rate_kbps(r, g));
@@ -1270,6 +1395,11 @@ fn main(args: &[&str]) {
         ("sw-crypto", &SW_CRYPTO, "CCMP in software (no keys in the chip's key table)"),
         ("no-sae", &NO_SAE, "WPA3-SAE off (WPA2/WPA3 networks join with WPA2-PSK)"),
         ("no-pmf", &NO_PMF, "protected management frames off"),
+        // w25-w
+        ("lps", &LPS, "the firmware's leisure power save on (radio off between beacons while the link is quiet)"),
+        ("no-roam", &NO_ROAM, "no roaming between access points of a network"),
+        ("no-pmksa", &NO_PMKSA, "no PMKSA caching (every WPA3 join runs SAE)"),
+        ("coex-wifi-only", &COEX_WONLY, "the antenna stays Wi-Fi's (no sharing with Bluetooth)"),
     ] {
         if args.contains(&word) {
             flag.store(true, Ordering::Relaxed);
@@ -1320,12 +1450,20 @@ fn main(args: &[&str]) {
         conf_psk_warned: false,
         conf_psk_err_for: None,
         conf_key: [0; 16],
+        instance: 0,
+        country_from: "",
+        nm_country: None,
+        country_err_for: None,
     };
     rand::fill(&mut st.conf_key); // w23-n
+    // w25-w: this start's instance (hydra-nm sees a restarted driver by it)
+    let mut inst = [0u8; 8];
+    rand::fill(&mut inst);
+    st.instance = u64::from_le_bytes(inst) | 1;
     // Claims of an earlier instance of this driver go first
     let _ = call(MSG_USBDEV_RELEASE, [0, 0, 0, 0]);
     st.events();
-    println!("[wifi] serving endpoints {:#x} and {:#x}: RTL8821CU driver (step W3: open and WPA2-PSK networks, world regulatory domain)", ENDPOINT_WIFI, ENDPOINT_WIFI_NET);
+    println!("[wifi] serving endpoints {:#x} and {:#x}: RTL8821CU driver (steps W3-W6: open, WPA2-PSK and WPA3-SAE networks, PMKSA caching, roaming, country rules)", ENDPOINT_WIFI, ENDPOINT_WIFI_NET);
     loop {
         let busy = st.ad.as_ref().is_some_and(|a| a.link.connected() || a.link.joining());
         let timeout = if st.scan.is_some() || busy { 1 } else if st.ad.is_some() { 5 } else { 50 };

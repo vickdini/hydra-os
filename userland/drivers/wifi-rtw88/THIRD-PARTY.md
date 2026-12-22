@@ -33,7 +33,11 @@ whose SPDX line is anything else):
 | `main.h` | `GPL-2.0 OR BSD-3-Clause` |
 | `phy.c` | `GPL-2.0 OR BSD-3-Clause` |
 | `phy.h` | `GPL-2.0 OR BSD-3-Clause` |
+| `ps.c` (w25-w) | `GPL-2.0 OR BSD-3-Clause` |
+| `ps.h` (w25-w) | `GPL-2.0 OR BSD-3-Clause` |
 | `reg.h` | `GPL-2.0 OR BSD-3-Clause` |
+| `regd.c` (w25-w) | `GPL-2.0 OR BSD-3-Clause` |
+| `regd.h` (w25-w) | `GPL-2.0 OR BSD-3-Clause` |
 | `rtw8821c.c` | `GPL-2.0 OR BSD-3-Clause` |
 | `rtw8821c.h` | `GPL-2.0 OR BSD-3-Clause` |
 | `rtw8821c_table.c` | `GPL-2.0 OR BSD-3-Clause` |
@@ -93,11 +97,16 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 | `src/txdesc.rs` (w21-w part) | `tx.c` (`rtw_tx_fill_tx_desc`, `rtw_tx_pkt_info_update_rate`, `rtw_tx_mgmt_pkt_info_update`, `rtw_tx_data_pkt_info_update`), `tx.h` (descriptor fields), `fw.c`/`fw.h` (`rtw_fw_media_status_report`, `rtw_fw_default_port`, `rtw_fw_send_ra_info`, the IQK H2C packet `rtw_fw_do_iqk`), `main.h` (`enum rtw_rate_id`) | data and management descriptors, mailbox commands. The 8-byte padding instead of a zero-length packet (`pkt_offset`) is Realtek's vendor-driver practice, written for Hydra |
 | `src/join.rs` (w21-w) | `fw.c` (`rtw_fw_send_h2c_command`), `phy.c` (`rtw_phy_set_tx_power_level`), `rtw8821c.c` (`rtw8821c_do_iqk`), `main.c` (`rtw_vif_port_config`, `rtw_update_sta_info`, `get_rate_id`, `rtw_rate_mask_recover`, the `RA_MASK_*` values), `mac80211.c` (`rtw_ops_mgd_prepare_tx`, `rtw_ops_bss_info_changed`, `__rtw_conf_tx`), `phy.c` (`rtw_phy_rrsr_update`'s initial value), `usb.c` (`qsel_to_ep`) | joining: channel, power, BSSID, IQK, port, firmware media status and rate adaptation, EDCA |
 | `src/sec.rs` (w22-f) | `sec.c` (`rtw_sec_write_cam`, `rtw_sec_clear_cam`, `rtw_sec_get_free_cam`: the eight CAM words written 7 → 0 through `RTW_SEC_WRITE_REG`/`RTW_SEC_CMD_REG`, the entry layout), `mac80211.c` (`rtw_ops_set_key`: pairwise keys after the four default-key entries, group keys at their key ID, the broadcast address), `main.h` (`enum rtw_sec_key_type`: `RTW_CAM_TKIP`, `RTW_CAM_AES`), `tx.c` (`rtw_tx_pkt_info_update_sec`: `sec_type` 3 for CCMP) | the chip's key table for WPA2 |
+| `src/regd.rs` (w25-w) | `regd.c` (`rtw_reg_map`: each country code and its 2.4/5 GHz TX power limit domains), `regd.h` (`enum rtw_regulatory_domains`) | the country table; the channel rules per domain are Hydra's own (from the published ETSI/FCC/MIC channel plans) |
+| `src/lps.rs` (w25-w) | `ps.c` (`rtw_enter_lps_core`, `rtw_leave_lps_core`, `rtw_power_mode_change`'s `REG_TCR` check), `fw.c`/`fw.h` (`rtw_fw_set_pwr_mode` and its fields, `rtw_add_rsvd_page_sta`, `rtw_build_rsvd_page`, `rtw_fw_download_rsvd_page`, `rtw_send_rsvd_page_h2c`, `H2C_CMD_RSVD_PAGE`), `tx.c` (`rtw_tx_rsvd_page_pkt_info_update`), `main.c` (`rtw_watch_dog_work`'s LPS rule) | leisure power save and the station's reserved pages |
+| `src/coex.rs` (w25-w part) | `coex.c` (`rtw_coex_set_ant_path` for COEX_SET_ANT_2G/5G, `rtw_coex_table`, `rtw_coex_tdma` + `rtw_coex_set_tdma`, `rtw_coex_tdma_timer_base`, `rtw_coex_action_wl_only`, `_wl_not_connected`, `_bt_idle`, `_wl_under5g`, `rtw_coex_monitor_bt_enable`), `fw.c` (`rtw_fw_coex_tdma_type`, `rtw_fw_bt_wifi_control`), `rtw8821c.c` (`table_sant_8821c`, `tdma_sant_8821c`, `_coex_cfg_ant_switch`'s PTA control) | Wi-Fi/Bluetooth time sharing on the shared antenna |
 
 Hydra's own (not ported): `src/main.rs`, `src/usb.rs`, `src/ieee80211.rs`, `src/scan.rs`,
 `src/sha256.rs`, (w21-w) the station layer `src/sta.rs`, `src/link.rs`, `src/data.rs`,
 `src/reorder.rs` (written from IEEE 802.11-2020, not from mac80211), the host tests
-(`tests/host-w20-w`, `tests/host-w21-w`, `tests/host-w22-f`) and `tools/wifi/rtw88_gen.py`.
+(`tests/host-w20-w`, `tests/host-w21-w`, `tests/host-w22-f`, `tests/host-w25-w`) and `tools/wifi/rtw88_gen.py`.
+(w25-w) `src/pmksa.rs` (PMKSA caching, from IEEE 802.11-2020 12.6.10.3) and `src/roam.rs` (roaming
+within one SSID) are Hydra's own, as is the background scan and reassociation in `src/link.rs`.
 (w22-f) WPA2 is Hydra's own too: `src/crypto.rs` (SHA-1, HMAC-SHA1, PBKDF2, the IEEE 802.11
 PRF, AES-128, AES key wrap, CCMP, Michael; written from FIPS 180-4, FIPS 197, RFC 2104/2898/3394,
 IEEE 802.11-2020 12.5.3 and 12.7.1), `src/eapol.rs` (the supplicant, from IEEE 802.11-2020

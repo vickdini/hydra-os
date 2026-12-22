@@ -845,6 +845,13 @@ pub const MSG_WIFI_INFO: u32 = 0xB206;
 /// `[]` -> `[0, bytes, 1 while a scan runs, 0]`.
 pub const MSG_WIFI_LIST: u32 = 0xB207;
 // w23-n end
+// w25-w begin: Wi-Fi step W6 (regulatory domain, docs/wifi-plan.md 15)
+/// The country for the Wi-Fi regulatory rules from the system (hydra-nm reads
+/// `/etc/default/crda`): `[letter0 | letter1 << 8, 0, 0, 0]` -> `[0, 0, 0, 0]`; "00" the world
+/// domain. `country=` in `/etc/hydra/wifi.conf` takes precedence (then `EBUSY`); an unknown
+/// code `EINVAL`.
+pub const MSG_WIFI_COUNTRY: u32 = 0xB208;
+// w25-w end
 
 /// Well-known endpoint of the sound driver (Intel High Definition Audio) (0x26 = 38).
 pub const ENDPOINT_SOUND_DEV: u32 = 0x26;

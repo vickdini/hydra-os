@@ -143,6 +143,10 @@ pub struct Pkt {
     pub dis_qselseq: bool,
     pub en_hwseq: bool,
     pub seq: u16,
+    /// w25-w: reserved pages (`rtw_tx_rsvd_page_pkt_info_update`): PS-Poll's NAV from its
+    /// header (`RTW_TX_DESC_W3_NAVUSEHDR`), QoS Null's `RTW_TX_DESC_W2_BT_NULL`.
+    pub nav_use_hdr: bool,
+    pub bt_null: bool,
 }
 
 /// `rtw_tx_fill_tx_desc` + the 8821C's checksum, for a frame (`ls` set; `offset` the
@@ -152,7 +156,8 @@ pub fn fill_pkt(p: &Pkt) -> [u8; SIZE] {
     let offset = SIZE as u32 + 8 * p.pkt_offset as u32;
     w[0] = (p.size & 0xffff) | (offset & 0xff) << 16 | (p.bmc as u32) << 24 | 1 << 26 | (p.dis_qselseq as u32) << 31;
     w[1] = p.mac_id as u32 | (p.qsel & 0x1f) << 8 | (p.rate_id as u32 & 0x1f) << 16 | (p.sec_type as u32 & 3) << 22 | (p.pkt_offset as u32 & 0x1f) << 24 | ((p.qsel == QSEL_HIGH) as u32) << 29;
-    w[3] = (p.hw_ssn_sel as u32 & 3) << 6 | (p.use_rate as u32) << 8 | (p.dis_rate_fallback as u32) << 10;
+    w[2] = (p.bt_null as u32) << 23; // w25-w
+    w[3] = (p.hw_ssn_sel as u32 & 3) << 6 | (p.use_rate as u32) << 8 | (p.dis_rate_fallback as u32) << 10 | (p.nav_use_hdr as u32) << 15;
     w[4] = p.rate as u32 & 0x7f;
     w[5] = (p.short_gi as u32) << 4 | (p.bw as u32 & 3) << 5;
     w[8] = (p.en_hwseq as u32) << 15;

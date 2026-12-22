@@ -44,6 +44,10 @@ pub mod txpower;
 #[allow(clippy::all, unused)]
 pub mod protocol;
 
+// w25-w: the regulatory domains (scan.rs and txpower.rs ask them)
+#[path = "../../../userland/drivers/wifi-rtw88/src/regd.rs"]
+pub mod regd;
+
 #[cfg(test)]
 mod model;
 #[cfg(test)]

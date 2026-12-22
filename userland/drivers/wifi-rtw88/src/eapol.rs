@@ -481,6 +481,27 @@ pub fn parse_kdes(d: &[u8]) -> (Option<&[u8]>, Option<Gtk>) {
     (rsn, gtk)
 }
 
+// w25-w begin
+/// The failure text of a message 1 whose PMKID is not ours (`link.rs` matches it).
+pub const PMKID_MISMATCH: &str = "the access point's message 1 names another PMKID (it forgot our cached PMKSA)";
+/// The PMKID KDE (00-0F-AC:4) of message 1's key data, if any.
+pub fn parse_pmkid_kde(d: &[u8]) -> Option<[u8; 16]> {
+    let mut i = 0;
+    while i + 2 <= d.len() {
+        let (id, len) = (d[i], d[i + 1] as usize);
+        if id == 0xdd && len == 0 {
+            break;
+        }
+        let body = d.get(i + 2..i + 2 + len)?;
+        if id == 0xdd && body.len() == 20 && body[..4] == [0x00, 0x0f, 0xac, 4] {
+            return body[4..20].try_into().ok();
+        }
+        i += 2 + len;
+    }
+    None
+}
+// w25-w end
+
 // w24-w begin
 /// w24-w review 1: the first octet of the RSNXE (element 244) in the plaintext key data, if
 /// any (an empty one counts as 0).
@@ -626,6 +647,9 @@ pub struct Supplicant {
     pub gtk_id: u8,
     pub group_rekeys: u32,
     pub ptk_rekeys: u32,
+    /// w25-w: the PMKID of the cached PMKSA this association used (none for a fresh SAE):
+    /// a message 1 naming another PMKID means the access point does not use our PMK.
+    pub cached_pmkid: Option<[u8; 16]>,
 }
 
 impl Drop for Supplicant {
@@ -677,6 +701,7 @@ impl Supplicant {
             gtk_id: 0,
             group_rekeys: 0,
             ptk_rekeys: 0,
+            cached_pmkid: None,
         }
     }
 
@@ -825,6 +850,16 @@ impl Supplicant {
         // (message 1 is neither installing nor carrying encrypted key data)
         if k.info & (KI_INSTALL | KI_ENCRYPTED) != 0 {
             return;
+        }
+        // w25-w: PMKSA caching: the access point names the PMK it uses (PMKID KDE); not
+        // ours: it forgot our PMKSA (a full SAE next). No KDE: go on (the MIC of message 3
+        // tells)
+        if let (Some(ours), Some(theirs), false) = (self.cached_pmkid, parse_pmkid_kde(k.data), self.authorized) {
+            if !crypto::ct_eq(&ours, &theirs) {
+                self.deadline = u64::MAX;
+                out.push(Out::Fail(PMKID_MISMATCH, REASON_UNSPECIFIED));
+                return;
+            }
         }
         self.msg1s += 1;
         // review 2 M-C: evidence only from a message 1 after our message 2 with a replay

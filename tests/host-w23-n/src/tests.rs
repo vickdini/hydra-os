@@ -156,7 +156,7 @@ fn info_lines() {
     };
     let s = ctl::info(&i);
     let want = format!(
-        "v=1\nstate=5\nadapter=1\nmac=98:48:27:01:02:03\nscanning=0\nlast_scan=12\nlink=authorized\nssid={h}\nbssid=02:11:22:33:44:55\nchannel=6\nsignal=-51\nsecurity=wpa2-psk\nflags=1 0 188\nconnected_s=40\ngen=3\ntarget={h}\nfrom_conf=1\nneed_key=0\npsk_for={h}\ntx_kbps=72222\n",
+        "v=1\nstate=5\nadapter=1\nmac=98:48:27:01:02:03\nscanning=0\nlast_scan=12\nlink=authorized\nssid={h}\nbssid=02:11:22:33:44:55\nchannel=6\nsignal=-51\nsecurity=wpa2-psk\nflags=1 0 188\nconnected_s=40\ncountry=00\ncoex=wifi-only\ngen=3\ntarget={h}\nfrom_conf=1\nneed_key=0\npsk_for={h}\ntx_kbps=72222\n",
         h = hexs(b"home")
     );
     assert_eq!(s, want);
