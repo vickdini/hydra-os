@@ -194,11 +194,27 @@ spins.
 at its last page (IREP), but not the desktop's. This is not a 25-L regression: install mode
 behaves the same at 78576c73.
 
-Two ways to fix it, both needing a stick build (not done in 25-L):
-- add `/usr/share/applications` and Plasma's files read on a device change to
-  `tools/build-image/toram-list.sh`, measured with an strace of a pull;
-- or keep the promise as it is (the stick stays in until the installer's last page) and say
-  "do not pull" louder.
+**Review 1, measured without a stick build** (`toram_vm.sh` with `KEEP_STICK`, `REUSE_STICK`
+and `CONSOLE_CMD`):
+1. A boot in off mode appended paths to `/opt/hydra-install/toram.list` in the stick's pool:
+   `/usr/share/applications`, `/usr/share/plasma`, `/usr/share/dbus-1`,
+   `/usr/share/knotifications6`, `/usr/share/kglobalaccel`, `/usr/share/solid` and `/etc/xdg`.
+   That is 28 MiB more; the set grew from 3527 to 3555 MiB.
+2. A boot in install mode (12G) followed, then the stick was pulled. **The desktop went on**:
+   - the clock moved and the live window closed;
+   - the persistent notice "Keep the USB stick in" stayed up;
+   - the session log had no KConfig loop.
+3. **The installer runs after the pull** when it is started from the console as the live user:
+   its window came up (screenshot `g4-inst2`).
+   - The live window's "Install Hydra" button closed the window, but the installer did not
+     appear in that run, and the console showed no error. The cause is not found yet.
+   - Starting the installer *before* the pull, which is what install mode tells the user to
+     do, works (m8i and m6i installed to the blank disk).
+
+`tools/build-image/toram-list.sh` now lists these directories, plus `/usr/share/kservices6`,
+`kservicetypes6` and `desktop-directories` where present. They ship with the next stick build.
+Install mode now also says, on its boot line and in a notification that stays until closed,
+that "the USB stick must stay in until the installer's last page".
 
 ## The VM test
 

@@ -58,6 +58,12 @@ data=(
     "$ML/gconv/gconv-modules.cache" /usr/share/glvnd /usr/share/drirc.d /etc/xdg
     /usr/share/mime/mime.cache /usr/share/mime/globs2 /usr/share/mime/magic /usr/share/mime/aliases /usr/share/mime/subclasses
     /home/*/.config /home/*/.cache/fontconfig /home/*/.cache/mesa_shader_cache /usr/lib/pam.d
+    # wave25 GL review: what the desktop reads when the stick is pulled (Plasma's look at its
+    # .desktop files on the device change: KConfig spun on EIO for
+    # /usr/share/applications/org.kde.plasmashell.desktop and the screen froze; with these,
+    # 28 MiB, it went on in a VM run of 2026-12-22, docs/live-toram.md)
+    /usr/share/applications /usr/share/plasma /usr/share/dbus-1 /usr/share/knotifications6
+    /usr/share/kglobalaccel /usr/share/solid /usr/share/kservices6 /usr/share/kservicetypes6 /usr/share/desktop-directories
     $(for f in sans-serif sans-serif:bold monospace; do fc-match -f '%{file}\n' "$f"; done 2>/dev/null | xargs -r -n1 dirname | sort -u)
 )
 

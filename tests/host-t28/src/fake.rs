@@ -1127,6 +1127,20 @@ pub mod zfs {
                 Ok(())
             })
         }
+        /// w25-l: a rename over a file (what `devices.rs` uses to write `/run/hydra/toram` whole).
+        pub fn rename(&mut self, sdir: u64, sname: &[u8], ddir: u64, dname: &[u8]) -> Result<(), i64> {
+            count("rename")?;
+            with_fs(|fs| {
+                let i = fs.inodes.get_mut(&sdir).ok_or(-2i64)?.entries.remove(sname).ok_or(-2i64)?;
+                let d = fs.inodes.get_mut(&ddir).ok_or(-2i64)?;
+                if let Some(old) = d.entries.insert(dname.to_vec(), i) {
+                    if old != i {
+                        fs.inodes.remove(&old);
+                    }
+                }
+                Ok(())
+            })
+        }
         pub fn rmdir(&mut self, dir: u64, name: &[u8]) -> Result<(), i64> {
             count("rmdir")?;
             with_fs(|fs| {
