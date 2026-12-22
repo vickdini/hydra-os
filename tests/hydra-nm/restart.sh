@@ -2,7 +2,8 @@
 # Inside /opt/u2604 (tests/hydra-nm/integration.sh), after wpa3.sh: wave 25 (25-W), the
 # driver restart and the system's Wi-Fi country (docs/wifi-plan.md 15). hydra-nm with the
 # fake driver, --no-polkit, its own bus, --crda a test file.
-#   - REGDOMAIN= of the crda file is told to the driver (its INFO: country=, country_from=nm)
+#   - REGDOMAIN= of the crda file is told to the driver (its INFO: country=, country_from=nm);
+#     review 1: failed requests (the fake's country_fail=2) are tried again with back-off
 #   - SIGUSR2 restarts the fake driver (a new instance, not joined, country forgotten):
 #     hydra-nm says so, joins the last network again and tells the country again
 # Prints one line per check and "restart: N passed, M failed".
@@ -25,7 +26,8 @@ dbus-daemon --config-file="$T/rsbus.conf" --fork --nopidfile
 for i in $(seq 50); do [ -S rsbus ] && break; sleep 0.1; done
 export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$T/rsbus"
 NM=org.freedesktop.NetworkManager
-printf 'scan_ms=500\nHome|correct horse|-48|6\nOpen|-|-70|36\n' >rsnets
+# (review 1: the first two country requests fail: tried again after 5 s and 10 s)
+printf 'scan_ms=500\ncountry_fail=2\nHome|correct horse|-48|6\nOpen|-|-70|36\n' >rsnets
 printf '# test\nREGDOMAIN=de\n' >rscrda
 mkdir -m 700 rsconns
 ./hydra-nm -v --fake-wifi rsnets --no-polkit --dir rsconns --crda rscrda --bus "$DBUS_SYSTEM_BUS_ADDRESS" --log rslog &
@@ -45,7 +47,10 @@ waitactive() {
     return 1
 }
 check "crda file read" waitlog "Wi-Fi country: DE (rscrda)"
-check "country DE told to the driver" waitlog "Wi-Fi country DE told to the driver"
+check "a failed country request is logged" waitlog "Wi-Fi country DE not taken by the driver: Input/output error (tried again, every 5 s at first)"
+waitlog30() { for i in $(seq 120); do grep -q -- "$1" rslog 2>/dev/null && return 0; sleep 0.25; done; tail -15 rslog; return 1; }
+check "country DE told to the driver after the retries" waitlog30 "Wi-Fi country DE told to the driver"
+check "the failure logged once" bash -c "[ \$(grep -c 'not taken by the driver' rslog) = 1 ]"
 timeout 30 "$NMCLI" dev wifi rescan >/dev/null 2>&1
 check "nmcli dev wifi connect Home" nm dev wifi connect Home password "correct horse"
 check "Home active" waitactive

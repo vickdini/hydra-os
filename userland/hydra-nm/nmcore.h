@@ -462,6 +462,14 @@ static inline int nm_country_wanted(const struct winfo *w, const char *sys, char
     return 0;
 }
 
+/* wave 25 review 1: the next wait (ms) before telling the driver the country again after
+ * a failed request: 5 s, then doubling, at most 5 minutes */
+static inline long long nm_country_backoff(long long last) {
+    if (last <= 0)
+        return 5000;
+    return last >= 150000 ? 300000 : last * 2;
+}
+
 /* wave 25: the driver was restarted: its instance changed (both told) */
 static inline int nm_instance_changed(const struct winfo *old, const struct winfo *w) {
     return old->valid && old->adapter && w->valid && old->instance[0] && w->instance[0] && strcmp(old->instance, w->instance) != 0;
@@ -1035,7 +1043,8 @@ static inline uint32_t nm_manager_state(int any_activated, int default_route, in
  * WPA3-only with no passphrase that works; MODE psk (the default), sae (WPA3-only) or trans
  * (WPA2/WPA3 transition)), "#" comments, and the settings "caps=WORDS" (the driver's caps
  * line, e.g. "caps=sae pmf h2e"; without it no caps line, as an older driver) and
- * "scan_ms=N" (how long a scan takes, 400 by default). As the real driver (its scan table
+ * "scan_ms=N" (how long a scan takes, 400 by default) and (wave 25 review 1)
+ * "country_fail=N" (the first N country requests fail with EIO). As the real driver (its scan table
  * is cleared when a scan starts), the list during a scan has only the first network.
  * Time is passed in.
  * ------------------------------------------------------------------------------------- */
@@ -1074,6 +1083,7 @@ struct fake_wifi {
     unsigned instance;
     char country[3];
     char country_from[8];
+    int country_fail; /* review 1: country requests that fail (EIO) first */
 };
 
 static inline void fake_load(struct fake_wifi *f, const char *text) {
@@ -1100,6 +1110,8 @@ static inline void fake_load(struct fake_wifi *f, const char *text) {
                 f->caps = nm_caps_parse(line + 5);
             } else if (!strncmp(line, "scan_ms=", 8) && atoi(line + 8) > 0)
                 f->scan_ms = atoi(line + 8);
+            else if (!strncmp(line, "country_fail=", 13))
+                f->country_fail = atoi(line + 13);
             continue;
         }
         struct fake_net *n = &f->net[f->n];
@@ -1291,6 +1303,10 @@ static inline int fake_country(struct fake_wifi *f, const uint8_t *cc) {
         return -19;
     if (!isalnum(cc[0]) || !isalnum(cc[1]))
         return -22;
+    if (f->country_fail > 0) {
+        f->country_fail--;
+        return -5;
+    }
     if (!strcmp(f->country_from, "conf"))
         return -16;
     if (cc[0] == '0' && cc[1] == '0') {

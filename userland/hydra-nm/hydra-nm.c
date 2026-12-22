@@ -2913,6 +2913,8 @@ static const char *crda_path = "/etc/default/crda";
 static char sys_country[3];
 static long long crda_read_at = -1;
 static char country_told[24];
+static char country_failed[24];
+static long long country_backoff, country_retry_at;
 
 static void country_work(const struct winfo *w) {
     long long t = now_ms();
@@ -2936,19 +2938,36 @@ static void country_work(const struct winfo *w) {
     char want[3];
     if (!nm_country_wanted(w, sys_country, want))
         return;
-    /* (once per driver instance and code: a refusal is not repeated every second) */
+    /* (once per driver instance and code once it is told or wifi.conf has its own; review
+     *  1: any other answer is tried again, 5 s, then doubling up to 5 minutes, and logged
+     *  once per instance and code) */
     char key[24];
     snprintf(key, sizeof key, "%s/%s", w->instance, want);
     if (!strcmp(key, country_told))
         return;
-    snprintf(country_told, sizeof country_told, "%s", key);
+    if (strcmp(key, country_failed) != 0) {
+        country_backoff = 0;
+        country_retry_at = 0;
+    }
+    if (t < country_retry_at)
+        return;
     int r = wifi_req('K', (const uint8_t *)want, 2, NULL, NULL, 0);
-    if (r == 0)
-        logmsg("Wi-Fi country %s told to the driver", want);
-    else if (r == -EBUSY)
-        logmsg("Wi-Fi country %s not told: /etc/hydra/wifi.conf sets its own (country=)", want);
-    else
-        logmsg("Wi-Fi country %s refused by the driver: %s", want, strerror(-r));
+    if (r == 0 || r == -EBUSY) {
+        snprintf(country_told, sizeof country_told, "%s", key);
+        country_failed[0] = 0;
+        if (r == 0)
+            logmsg("Wi-Fi country %s told to the driver", want);
+        else
+            logmsg("Wi-Fi country %s not told: /etc/hydra/wifi.conf sets its own (country=)", want);
+        return;
+    }
+    country_backoff = nm_country_backoff(country_backoff);
+    country_retry_at = t + country_backoff;
+    if (strcmp(key, country_failed) != 0) {
+        snprintf(country_failed, sizeof country_failed, "%s", key);
+        logmsg("Wi-Fi country %s not taken by the driver: %s (tried again, every %lld s at first)", want, strerror(-r),
+               country_backoff / 1000);
+    }
 }
 
 static int wi_roams;

@@ -599,6 +599,14 @@ static void t_w25(void) {
     CHECK(nm_instance_changed(&a, &b));
     CHECK(b.adapter && strcmp(b.link, "authorized") != 0);
     CHECK(fake_connect(&f, s, 4, NULL, 800) == 0);
+    /* review 1: the country retry back-off, and the fake's failing requests */
+    CHECK(nm_country_backoff(0) == 5000 && nm_country_backoff(5000) == 10000 && nm_country_backoff(160000) == 300000 &&
+          nm_country_backoff(300000) == 300000);
+    struct fake_wifi g;
+    fake_load(&g, "country_fail=2\nOpen|-|-70|36\n");
+    CHECK(g.country_fail == 2);
+    CHECK(fake_country(&g, (const uint8_t *)"DE") == -5 && fake_country(&g, (const uint8_t *)"DE") == -5);
+    CHECK(fake_country(&g, (const uint8_t *)"DE") == 0 && !strcmp(g.country, "DE"));
     /* a driver without instance words never counts as restarted */
     struct winfo o;
     CHECK(winfo_parse("v=1\nadapter=1\n", &o) == 0);
