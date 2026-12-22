@@ -13,11 +13,13 @@
 //!   drops the entries of the old one;
 //! - the access point answering status 53 (invalid PMKID), refusing the open-system
 //!   authentication, naming another PMKID in message 1, or a handshake that fails after a
-//!   cached join drops the entry: the next join runs SAE (the link does that).
+//!   cached join is a *strike* ([`Cache::strike`], review 1): the first one keeps the entry
+//!   for one more try (one forged frame does not cost the cache), the second drops it and
+//!   the next join runs SAE (the link does that). A join that works clears the strike.
 //!
-//! The PMK is wiped when an entry goes. Nothing here is logged.
-
-use alloc::vec::Vec;
+//! The entries live in fixed slots (no vector that moves or reallocates them, review 1):
+//! a vacated slot is wiped in place, so no PMK copy stays behind in freed memory. Nothing
+//! here is logged.
 
 use crate::crypto::wipe;
 
@@ -36,6 +38,8 @@ pub struct Entry {
     pub pmkid: [u8; 16],
     /// When the SAE exchange made it (ms).
     pub at: u64,
+    /// Failed cached joins since the last good one ([`Cache::strike`]).
+    pub strikes: u8,
 }
 
 impl Drop for Entry {
@@ -63,36 +67,69 @@ pub fn tag(key: &[u8; 32]) -> [u8; 16] {
     t
 }
 
-#[derive(Default)]
 pub struct Cache {
-    v: Vec<Entry>,
+    v: [Option<Entry>; MAX],
+}
+
+impl Default for Cache {
+    fn default() -> Cache {
+        Cache { v: core::array::from_fn(|_| None) }
+    }
+}
+
+/// Wipes and empties a slot (the entry's `Drop` wipes its key; the slot's bytes are then
+/// those of `None`, and the key's bytes stay zero underneath).
+fn vacate(slot: &mut Option<Entry>) {
+    if let Some(e) = slot.as_mut() {
+        wipe(&mut e.pmk);
+        wipe(&mut e.pw);
+        e.pmkid = [0; 16];
+    }
+    *slot = None;
 }
 
 impl Cache {
     pub fn len(&self) -> usize {
-        self.v.len()
+        self.v.iter().filter(|e| e.is_some()).count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.v.is_empty()
+        self.len() == 0
+    }
+
+    fn drop_if(&mut self, mut f: impl FnMut(&Entry) -> bool) -> usize {
+        let mut n = 0;
+        for slot in self.v.iter_mut() {
+            if slot.as_ref().is_some_and(&mut f) {
+                vacate(slot);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn find(&self, bssid: &[u8; 6], s: &[u8; 16]) -> Option<usize> {
+        self.v.iter().position(|e| e.as_ref().is_some_and(|e| e.bssid == *bssid && e.ssid == *s))
     }
 
     /// Drops the entries older than [`LIFETIME_MS`] at `now`.
     pub fn expire(&mut self, now: u64) {
-        self.v.retain(|e| now.saturating_sub(e.at) < LIFETIME_MS);
+        self.drop_if(|e| now.saturating_sub(e.at) >= LIFETIME_MS);
     }
 
-    /// Adds (or replaces) the entry of `bssid`/`ssid`.
+    /// Adds (or replaces) the entry of `bssid`/`ssid`. The key is copied straight into its
+    /// slot.
     pub fn add(&mut self, bssid: [u8; 6], ssid: &[u8], pw: [u8; 16], pmk: &[u8; 32], pmkid: &[u8; 16], now: u64) {
         let s = h16(ssid);
-        self.v.retain(|e| !(e.bssid == bssid && e.ssid == s));
         self.expire(now);
-        while self.v.len() >= MAX {
+        let i = match self.find(&bssid, &s).or_else(|| self.v.iter().position(|e| e.is_none())) {
+            Some(i) => i,
             // (the oldest goes)
-            let i = self.v.iter().enumerate().min_by_key(|(_, e)| e.at).map(|(i, _)| i).unwrap_or(0);
-            self.v.remove(i);
-        }
-        self.v.push(Entry { bssid, ssid: s, pw, pmk: *pmk, pmkid: *pmkid, at: now });
+            None => self.v.iter().enumerate().min_by_key(|(_, e)| e.as_ref().map_or(0, |e| e.at)).map(|(i, _)| i).unwrap_or(0),
+        };
+        vacate(&mut self.v[i]);
+        let e = self.v[i].insert(Entry { bssid, ssid: s, pw, pmk: [0; 32], pmkid: *pmkid, at: now, strikes: 0 });
+        e.pmk.copy_from_slice(pmk);
     }
 
     /// The entry for `bssid`/`ssid` made with password tag `pw`, if it is still good at
@@ -100,39 +137,66 @@ impl Cache {
     pub fn get(&mut self, bssid: &[u8; 6], ssid: &[u8], pw: &[u8; 16], now: u64) -> Option<&Entry> {
         self.expire(now);
         let s = h16(ssid);
-        self.v.retain(|e| !(e.bssid == *bssid && e.ssid == s && e.pw != *pw));
-        self.v.iter().find(|e| e.bssid == *bssid && e.ssid == s)
+        self.drop_if(|e| e.bssid == *bssid && e.ssid == s && e.pw != *pw);
+        let i = self.find(bssid, &s)?;
+        self.v[i].as_ref()
     }
 
     /// Whether an entry for `bssid`/`ssid` and password tag `pw` is good at `now` (no change).
     pub fn has(&self, bssid: &[u8; 6], ssid: &[u8], pw: &[u8; 16], now: u64) -> bool {
         let s = h16(ssid);
-        self.v.iter().any(|e| e.bssid == *bssid && e.ssid == s && e.pw == *pw && now.saturating_sub(e.at) < LIFETIME_MS)
+        self.v.iter().flatten().any(|e| e.bssid == *bssid && e.ssid == s && e.pw == *pw && now.saturating_sub(e.at) < LIFETIME_MS)
+    }
+
+    /// The strikes of the entry of `bssid`/`ssid` (`None`: no entry).
+    pub fn strikes(&self, bssid: &[u8; 6], ssid: &[u8]) -> Option<u8> {
+        let s = h16(ssid);
+        self.find(bssid, &s).and_then(|i| self.v[i].as_ref()).map(|e| e.strikes)
+    }
+
+    /// A cached join of `bssid`/`ssid` failed (review 1): the first strike keeps the entry
+    /// for one more try (`false`), the second drops it (`true`; also `true` without one).
+    pub fn strike(&mut self, bssid: &[u8; 6], ssid: &[u8]) -> bool {
+        let s = h16(ssid);
+        let Some(i) = self.find(bssid, &s) else { return true };
+        let Some(e) = self.v[i].as_mut() else { return true };
+        if e.strikes == 0 {
+            e.strikes = 1;
+            return false;
+        }
+        vacate(&mut self.v[i]);
+        true
+    }
+
+    /// A cached join of `bssid`/`ssid` worked: its strike goes.
+    pub fn good(&mut self, bssid: &[u8; 6], ssid: &[u8]) {
+        let s = h16(ssid);
+        if let Some(e) = self.find(bssid, &s).and_then(|i| self.v[i].as_mut()) {
+            e.strikes = 0;
+        }
     }
 
     /// Drops the entry of `bssid`/`ssid` (the access point did not take it).
     pub fn remove(&mut self, bssid: &[u8; 6], ssid: &[u8]) -> bool {
         let s = h16(ssid);
-        let n = self.v.len();
-        self.v.retain(|e| !(e.bssid == *bssid && e.ssid == s));
-        self.v.len() != n
+        self.drop_if(|e| e.bssid == *bssid && e.ssid == s) != 0
     }
 
     /// Drops every entry of `ssid` (`wifi disconnect`: the password is forgotten).
     pub fn forget_ssid(&mut self, ssid: &[u8]) {
         let s = h16(ssid);
-        self.v.retain(|e| e.ssid != s);
+        self.drop_if(|e| e.ssid == s);
     }
 
     /// Drops the entries of `ssid` made with another password than tag `pw` (a new
     /// password was given).
     pub fn forget_other(&mut self, ssid: &[u8], pw: &[u8; 16]) {
         let s = h16(ssid);
-        self.v.retain(|e| e.ssid != s || e.pw == *pw);
+        self.drop_if(|e| e.ssid == s && e.pw != *pw);
     }
 
     pub fn clear(&mut self) {
-        self.v.clear();
+        self.drop_if(|_| true);
     }
 }
 // w25-w end

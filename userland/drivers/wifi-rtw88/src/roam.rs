@@ -38,6 +38,9 @@ pub const DWELL_MS: u64 = 120;
 pub const HOME_MS: u64 = 300;
 /// Frames held for the access point while off the channel (more are dropped).
 pub const HELD_MAX: usize = 64;
+/// review 1: polls (20 ms each) for the PM=1 Null frame to leave the chip before a
+/// background-scan channel ([`crate::chip::Chip::tx_drained`]): 100 ms at most.
+pub const DRAIN_POLLS: u32 = 5;
 
 /// The roaming state of a link.
 #[derive(Clone, Debug)]

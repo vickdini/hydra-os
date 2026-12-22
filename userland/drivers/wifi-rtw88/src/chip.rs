@@ -97,6 +97,30 @@ impl<B: Bus> Chip<B> {
         self.box_num = ((b + 1) & 3) as u8;
         Ok(())
     }
+
+    /// w25-w review 1: `__rtw_mac_flush_prio_queue` (mac.c, BSD-3-Clause): whether every
+    /// priority queue's reserved pages are free again (`rtw8821c`'s `prioq_addrs`: the
+    /// reserved count at `REG_FIFOPAGE_INFO_n`, the free count 2 bytes on), polled every
+    /// 20 ms, at most `polls` times. `false`: frames still in the chip.
+    pub fn tx_drained(&mut self, polls: u32) -> Res<bool> {
+        self.hw.bus.flush()?;
+        for i in 0..polls.max(1) {
+            let mut empty = true;
+            for q in [REG_FIFOPAGE_INFO_1, REG_FIFOPAGE_INFO_2, REG_FIFOPAGE_INFO_3, REG_FIFOPAGE_INFO_4] {
+                if self.hw.r16(q)? != self.hw.r16(q + 2)? {
+                    empty = false;
+                    break;
+                }
+            }
+            if empty {
+                return Ok(true);
+            }
+            if i + 1 < polls {
+                self.hw.delay_us(20_000);
+            }
+        }
+        Ok(false)
+    }
     // w25-w end
 
     pub fn new(bus: B, bulkout: usize, speed: UsbSpeed) -> Chip<B> {

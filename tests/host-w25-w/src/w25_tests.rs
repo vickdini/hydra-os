@@ -176,6 +176,8 @@ fn pmksa_status_53_falls_back_to_full_sae() {
     let mut ap = wpa3_ap();
     let (mut c, mut l) = up(&mut ap);
     l.disconnect(&mut c, "test");
+    // (review 1: the entry already failed once: this failure drops it)
+    assert!(!l.pmksa.strike(&AP, SSID));
     cached_join_to_assoc(&mut c, &mut l, &mut ap, 5000);
     // the access point lost our PMKSA: status 53 (invalid PMKID)
     l.on_frame(&mut c, &assoc_resp_from(&AP, 0x10, 53), Some(-40), 5020);
@@ -203,6 +205,8 @@ fn pmksa_refused_open_auth_falls_back() {
     let mut ap = wpa3_ap();
     let (mut c, mut l) = up(&mut ap);
     l.disconnect(&mut c, "test");
+    // (review 1: the entry already failed once: this failure drops it)
+    assert!(!l.pmksa.strike(&AP, SSID));
     ap_forget(&mut ap);
     let at = c.hw.bus.trace.len();
     l.connect(&mut c, &ap.entry(), 5000).expect("connect");
@@ -219,6 +223,8 @@ fn pmksa_msg1_with_another_pmkid_falls_back() {
     let mut ap = wpa3_ap();
     let (mut c, mut l) = up(&mut ap);
     l.disconnect(&mut c, "test");
+    // (review 1: the entry already failed once: this failure drops it)
+    assert!(!l.pmksa.strike(&AP, SSID));
     cached_join_to_assoc(&mut c, &mut l, &mut ap, 5000);
     l.on_frame(&mut c, &assoc_resp(), Some(-40), 5020);
     assert!(l.connected());
@@ -241,6 +247,8 @@ fn pmksa_handshake_timeout_after_cached_join_falls_back() {
     let mut ap = wpa3_ap();
     let (mut c, mut l) = up(&mut ap);
     l.disconnect(&mut c, "test");
+    // (review 1: the entry already failed once: this failure drops it)
+    assert!(!l.pmksa.strike(&AP, SSID));
     cached_join_to_assoc(&mut c, &mut l, &mut ap, 5000);
     l.on_frame(&mut c, &assoc_resp(), Some(-40), 5020);
     // the access point never starts the handshake
@@ -863,4 +871,274 @@ fn info_text_additions() {
     let b = ieee80211::parse(&beacon(None, false)).unwrap();
     let t = ctl::info(&ctl::Info { bss: Some(&b), pmksa: true, lps: true, ..ctl::Info::default() });
     assert!(t.contains("pmksa=1\n") && t.contains("lps=1\n"), "{}", t);
+}
+
+// ---------------------------------------------------------------------------------------
+// review 1
+// ---------------------------------------------------------------------------------------
+
+/// A full SAE join of `ap` on an existing link (after a disconnect).
+fn join_full(c: &mut chip::Chip<Model>, l: &mut link::Link, ap: &mut Ap3, t: u64) {
+    ap_forget(ap);
+    let at = c.hw.bus.trace.len();
+    l.connect(c, &ap.entry(), t).expect("connect");
+    assert!(is_sae_commit(&first_mgmt(c, at)), "{:?}", l.log);
+    assert!(sae_exchange(c, l, ap, at, t + 10), "{:?}", l.log);
+    l.on_frame(c, &assoc_resp_from(&ap.bssid, 0x10, 0), Some(ap.signal), t + 20);
+    assert!(handshake3(c, l, ap, true, t + 100), "{:?}", l.log);
+    assert!(l.authorized(), "{:?}", l.log);
+}
+
+#[test]
+fn review1_pmksa_strikes_and_slots() {
+    let mut k = pmksa::Cache::default();
+    let t = pmksa::tag(&[1; 32]);
+    k.add(AP, b"net", t, &[7; 32], &[7; 16], 1000);
+    assert!(!k.strike(&AP, b"net"), "the first failure keeps it");
+    assert_eq!(k.strikes(&AP, b"net"), Some(1));
+    k.good(&AP, b"net");
+    assert_eq!(k.strikes(&AP, b"net"), Some(0), "a good join clears the strike");
+    assert!(!k.strike(&AP, b"net"));
+    assert!(k.strike(&AP, b"net"), "the second drops it");
+    assert_eq!(k.len(), 0);
+    assert!(k.strike(&AP, b"net"), "no entry: nothing to keep");
+    // fixed slots: fill, overflow (the oldest goes), remove, add again
+    for i in 0..(pmksa::MAX as u8 + 5) {
+        k.add([2, 0, 0, 0, 1, i], b"net", t, &[i; 32], &[i; 16], 2000 + i as u64);
+    }
+    assert_eq!(k.len(), pmksa::MAX);
+    assert!(!k.has(&[2, 0, 0, 0, 1, 4], b"net", &t, 3000) && k.has(&[2, 0, 0, 0, 1, 5], b"net", &t, 3000));
+    assert!(k.remove(&[2, 0, 0, 0, 1, 10], b"net"));
+    assert_eq!(k.len(), pmksa::MAX - 1);
+    k.add([2, 0, 0, 0, 1, 10], b"net", t, &[9; 32], &[9; 16], 3000);
+    assert_eq!(k.get(&[2, 0, 0, 0, 1, 10], b"net", &t, 3001).map(|e| e.pmk), Some([9; 32]));
+    // replacing keeps one entry per access point
+    k.add([2, 0, 0, 0, 1, 10], b"net", t, &[8; 32], &[8; 16], 3002);
+    assert_eq!(k.len(), pmksa::MAX);
+    assert_eq!(k.get(&[2, 0, 0, 0, 1, 10], b"net", &t, 3003).map(|e| e.pmk), Some([8; 32]));
+    k.clear();
+    assert!(k.is_empty());
+}
+
+#[test]
+fn review1_one_failure_keeps_the_pmksa_for_one_retry() {
+    let mut ap = wpa3_ap();
+    let (mut c, mut l) = up(&mut ap);
+    let pmkid = ap.pmkid.unwrap();
+    l.disconnect(&mut c, "test");
+    cached_join_to_assoc(&mut c, &mut l, &mut ap, 5000);
+    // one (maybe forged) status 53
+    l.on_frame(&mut c, &assoc_resp_from(&AP, 0x10, 53), Some(-40), 5020);
+    assert!(!l.connected());
+    assert_eq!(l.pmksa.len(), 1, "kept for one more try");
+    assert_eq!(l.pmksa.strikes(&AP, SSID), Some(1));
+    assert_eq!(l.rejoin_ms, Some(link::PMKSA_REJOIN_MS));
+    assert!(l.log.iter().any(|x| x.contains("kept for one more try")), "{:?}", l.log);
+    assert_eq!((l.wrong_tries, l.pw_doubt), (0, false));
+    // the retry uses the cached PMKSA again and works: the strike goes
+    cached_join_to_assoc(&mut c, &mut l, &mut ap, 6000);
+    l.on_frame(&mut c, &assoc_resp(), Some(-40), 6020);
+    ap.msg1_data = pmkid_kde(&pmkid);
+    assert!(handshake3(&mut c, &mut l, &mut ap, true, 6100), "{:?}", l.log);
+    assert!(l.authorized() && l.pmksa_used);
+    assert_eq!(l.pmksa.strikes(&AP, SSID), Some(0));
+    assert_eq!(l.pmksa_hits, 1);
+}
+
+#[test]
+fn review1_pmksa_miss_during_a_roam_ends_the_roam() {
+    let mut ap1 = wpa3_ap();
+    let mut ap2 = wpa3_ap();
+    ap2.bssid = AP2;
+    ap2.ch = 11;
+    let (mut c, mut l) = up(&mut ap1);
+    l.disconnect(&mut c, "test");
+    join_full(&mut c, &mut l, &mut ap2, 3000);
+    assert_eq!(l.pmksa.len(), 2);
+    let g = l.generation;
+    // roam to ap1 (cached; it failed once before, so this failure drops it)
+    assert!(!l.pmksa.strike(&AP, SSID));
+    ap_forget(&mut ap1);
+    let at = c.hw.bus.trace.len();
+    l.roam_to(&mut c, &ap1.entry(), 4000);
+    assert!(is_open_auth(&mgmt_sent(&c, at).into_iter().filter(|f| f[0] == 0xb0).last().unwrap()));
+    let at = c.hw.bus.trace.len();
+    l.on_frame(&mut c, &mgmt_from(&AP, 0xb0, &[0, 0, 2, 0, 0, 0]), Some(-40), 4005);
+    let req = mgmt_sent(&c, at).into_iter().find(|f| f[0] == 0x20).expect("reassociation request");
+    ap1.on_assoc_req(&req);
+    l.on_frame(&mut c, &assoc_resp_from(&AP, 0x30, 53), Some(-40), 4020);
+    assert!(!l.connected());
+    assert_eq!(l.pmksa.strikes(&AP, SSID), None, "dropped");
+    // the full SAE join that follows is a new association: a new generation, and a plain
+    // association request
+    let at = c.hw.bus.trace.len();
+    join_full(&mut c, &mut l, &mut ap1, 5000);
+    assert!(mgmt_sent(&c, at).iter().any(|f| f[0] == 0x00) && !mgmt_sent(&c, at).iter().any(|f| f[0] == 0x20), "an association, not a reassociation");
+    assert_eq!(l.generation, g.wrapping_add(1), "not the roam's generation: a fresh DHCP lease");
+    assert!(l.arp_check.is_none());
+    // roaming is not held back afterwards
+    l.on_frame(&mut c, &ap1.beacon(), Some(-80), 6000);
+    l.on_frame(&mut c, &ap1.beacon(), Some(-80), 5000 + roam::MIN_AGE_MS + 2000);
+    l.tick(&mut c, 5000 + roam::MIN_AGE_MS + 2000);
+    assert!(l.bg.is_some(), "{:?}", l.log);
+}
+
+#[test]
+fn review1_no_background_scan_while_the_null_frame_is_queued() {
+    let mut ap = wpa3_ap();
+    let (mut c, mut l) = up(&mut ap);
+    c.hw.bus.tx_stuck = true;
+    l.on_frame(&mut c, &ap.beacon(), Some(-80), 2000);
+    l.on_frame(&mut c, &ap.beacon(), Some(-80), 12_000);
+    let at = c.hw.bus.trace.len();
+    l.tick(&mut c, 12_000);
+    l.tick(&mut c, 12_040);
+    assert!(l.log.iter().any(|x| x.contains("background scan stopped before channel") && x.contains("did not drain in 100 ms")), "{:?}", l.log);
+    assert!(l.bg.is_none());
+    assert_eq!(c.channel, 6, "the radio never left");
+    assert!(c.tx_on);
+    assert!(!writes_to(&c, at, regs::REG_RCR).contains(&mac::RCR_SCAN));
+    // PM=1 then PM=0: the access point knows we are awake
+    let nulls: Vec<u8> = mgmt_sent(&c, at).iter().filter(|f| f[0] == 0x48).map(|f| f[1]).collect();
+    assert_eq!(nulls, vec![0x11, 0x01]);
+    // the wait is bounded: 5 polls
+    let polls = c.hw.bus.trace[at..].iter().filter(|o| matches!(o, Op::R(a, 2, _) if *a as u32 == regs::REG_FIFOPAGE_INFO_1)).count();
+    assert_eq!(polls, roam::DRAIN_POLLS as usize);
+    assert!(l.roam.next_scan > 12_040, "the next scan after the back-off");
+    // drained: the scan runs
+    c.hw.bus.tx_stuck = false;
+    let t = l.roam.next_scan;
+    l.on_frame(&mut c, &ap.beacon(), Some(-80), t);
+    l.tick(&mut c, t);
+    l.tick(&mut c, t + 40);
+    assert!(l.bg.as_ref().is_some_and(|b| b.off.is_some()), "{:?}", l.log);
+}
+
+/// A DHCP ACK (IPv4/UDP 67 -> 68) for `me`: address `yi`, router `gw`.
+fn dhcp_ack_packet(me: &[u8; 6], yi: [u8; 4], gw: [u8; 4], msg: u8) -> Vec<u8> {
+    let mut b = vec![0u8; 240];
+    b[0] = 2;
+    b[1] = 1;
+    b[2] = 6;
+    b[16..20].copy_from_slice(&yi);
+    b[28..34].copy_from_slice(me);
+    b[236..240].copy_from_slice(&[99, 130, 83, 99]);
+    b.extend_from_slice(&[53, 1, msg, 0, 3, 4]);
+    b.extend_from_slice(&gw);
+    b.push(255);
+    let mut u = vec![0, 67, 0, 68];
+    u.extend_from_slice(&((8 + b.len()) as u16).to_be_bytes());
+    u.extend_from_slice(&[0, 0]);
+    u.extend_from_slice(&b);
+    let mut p = vec![0x45, 0];
+    p.extend_from_slice(&((20 + u.len()) as u16).to_be_bytes());
+    p.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0]);
+    p.extend_from_slice(&gw);
+    p.extend_from_slice(&yi);
+    p.extend_from_slice(&u);
+    p
+}
+
+fn arp_reply(from_mac: &[u8; 6], from_ip: [u8; 4], to_ip: [u8; 4]) -> Vec<u8> {
+    let mut a = vec![0, 1, 8, 0, 6, 4, 0, 2];
+    a.extend_from_slice(from_mac);
+    a.extend_from_slice(&from_ip);
+    a.extend_from_slice(&ME);
+    a.extend_from_slice(&to_ip);
+    a
+}
+
+fn rx_protected(c: &mut chip::Chip<Model>, l: &mut link::Link, ap: &mut Ap3, payload: &[u8], ethertype: u16, t: u64) {
+    let enc = ap.data(payload, ethertype, true);
+    let tk = ap.tk();
+    l.on_frame_rx(c, &chip_rx_form(&enc, &tk), None, true, t);
+}
+
+#[test]
+fn review1_dhcp_ack_parsing() {
+    let ip = [192, 168, 1, 50];
+    let gw = [192, 168, 1, 1];
+    assert_eq!(link::dhcp_ack(&dhcp_ack_packet(&ME, ip, gw, 5), &ME), Some((ip, gw)));
+    assert_eq!(link::dhcp_ack(&dhcp_ack_packet(&ME, ip, gw, 2), &ME), None, "an OFFER");
+    assert_eq!(link::dhcp_ack(&dhcp_ack_packet(&[1; 6], ip, gw, 5), &ME), None, "another station's");
+    let mut p = dhcp_ack_packet(&ME, ip, gw, 5);
+    p.truncate(200);
+    assert_eq!(link::dhcp_ack(&p, &ME), None, "short");
+    let mut p = dhcp_ack_packet(&ME, ip, gw, 5);
+    let n = p.len();
+    p[n - 7] = 40; // (the router option's length runs past the end)
+    assert_eq!(link::dhcp_ack(&p, &ME), None);
+}
+
+/// Joined to ap2 with a lease learnt, then roamed (cached PMKSA) to ap1: the port open.
+fn roamed_with_lease() -> (chip::Chip<Model>, link::Link, Ap3, u32) {
+    let mut ap1 = wpa3_ap();
+    let mut ap2 = wpa3_ap();
+    ap2.bssid = AP2;
+    ap2.ch = 11;
+    let (mut c, mut l) = up(&mut ap1);
+    let pmkid1 = ap1.pmkid.unwrap();
+    l.disconnect(&mut c, "test");
+    join_full(&mut c, &mut l, &mut ap2, 3000);
+    rx_protected(&mut c, &mut l, &mut ap2, &dhcp_ack_packet(&ME, [192, 168, 1, 50], [192, 168, 1, 1], 5), 0x0800, 3500);
+    assert_eq!(l.lease, Some(([192, 168, 1, 50], [192, 168, 1, 1])));
+    let g = l.generation;
+    l.roam_to(&mut c, &ap1.entry(), 4000);
+    ap_forget(&mut ap1);
+    let at = c.hw.bus.trace.len();
+    l.on_frame(&mut c, &mgmt_from(&AP, 0xb0, &[0, 0, 2, 0, 0, 0]), Some(-40), 4005);
+    let req = mgmt_sent(&c, at).into_iter().find(|f| f[0] == 0x20).expect("reassociation request");
+    ap1.on_assoc_req(&req);
+    l.on_frame(&mut c, &assoc_resp_from(&AP, 0x30, 0), Some(-40), 4020);
+    ap1.msg1_data = pmkid_kde(&pmkid1);
+    assert!(handshake3(&mut c, &mut l, &mut ap1, true, 4100), "{:?}", l.log);
+    assert!(l.authorized());
+    assert_eq!(l.generation, g, "a roam");
+    assert!(l.arp_check.is_some());
+    (c, l, ap1, g)
+}
+
+#[test]
+fn review1_gateway_answers_after_a_roam_lease_stays() {
+    let (mut c, mut l, mut ap1, g) = roamed_with_lease();
+    let tx = l.n.tx;
+    l.tick(&mut c, 4200);
+    assert_eq!(l.n.tx, tx + 1, "an ARP request for the gateway");
+    let req = sent(&c, 0).into_iter().last().unwrap();
+    let plain = air(&c, &req);
+    let hl = crypto::data_hdr_len(&plain).unwrap();
+    // (the decrypted body: SNAP, ARP request from our lease's address for the gateway)
+    let (dec, _, _) = crypto::ccmp_decrypt(&cam_pairwise(&c).unwrap().1, &plain).expect("ours");
+    let body = &dec[hl..];
+    assert_eq!(&body[6..8], &[0x08, 0x06]);
+    let arp = &body[8..];
+    assert_eq!(&arp[..8], &[0, 1, 8, 0, 6, 4, 0, 1]);
+    assert_eq!(&arp[8..14], &ME);
+    assert_eq!(&arp[14..18], &[192, 168, 1, 50]);
+    assert_eq!(&arp[24..28], &[192, 168, 1, 1]);
+    rx_protected(&mut c, &mut l, &mut ap1, &arp_reply(&[0x10; 6], [192, 168, 1, 1], [192, 168, 1, 50]), 0x0806, 4300);
+    assert!(l.arp_check.is_none());
+    assert!(l.log.iter().any(|x| x.contains("the gateway 192.168.1.1 answered")), "{:?}", l.log);
+    l.tick(&mut c, 6000);
+    assert_eq!(l.generation, g, "the lease stays");
+    assert_eq!(l.n.tx, tx + 1, "no more requests");
+}
+
+#[test]
+fn review1_gateway_silent_after_a_roam_fresh_dhcp() {
+    let (mut c, mut l, mut ap1, g) = roamed_with_lease();
+    let tx = l.n.tx;
+    let mut t = 4200;
+    while t < 4200 + link::ARP_WAIT_MS + 100 {
+        l.on_frame(&mut c, &ap1.beacon(), Some(-40), t);
+        l.tick(&mut c, t);
+        t += 100;
+    }
+    assert_eq!(l.n.tx, tx + link::ARP_TRIES as u64, "three requests");
+    // an answer from someone else does not count
+    rx_protected(&mut c, &mut l, &mut ap1, &arp_reply(&[0x10; 6], [192, 168, 1, 9], [192, 168, 1, 50]), 0x0806, t);
+    assert_eq!(l.generation, g.wrapping_add(1), "a new generation: net-server takes a fresh lease");
+    assert!(l.arp_check.is_none() && l.lease.is_none());
+    assert!(l.log.iter().any(|x| x.contains("did not answer ARP after the roam")), "{:?}", l.log);
+    assert!(l.authorized(), "the link stays");
 }
