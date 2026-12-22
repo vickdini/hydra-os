@@ -3027,9 +3027,69 @@ pub fn force_fault_signal(ctx: &mut ExceptionContext, fpu: *mut FpuState, sig: u
                 crate::kprintln!("[linux]   stack {:#x}: {:016x} {:016x} {:016x} {:016x}", a, w[0], w[1], w[2], w[3]);
             }
         }
+        fault_code_refs(ctx); // w24-b
         die(sig);
     }
     deliver_on_trap_return(ctx, fpu);
+}
+
+/// w24-b: after a fatal fault's register and stack lines, the code addresses among them as
+/// `file+offset` (offset in the file: `addr2line -e FILE` / `objdump --start-address` in the
+/// chroot): the registers, then each stack word of the first 2 KiB above `rsp` that points into
+/// an executable file mapping (the return addresses: which library called what). At most 32
+/// stack lines. Without the address space's lock (taken elsewhere) nothing is printed.
+fn fault_code_refs(ctx: &ExceptionContext) {
+    // The stack words first (a fault-in takes the address space's lock)
+    let sp = ctx.rsp & !7;
+    let mut words = [0u64; 0x100];
+    // (near the stack's top a shorter window)
+    let n = [0x100usize, 0x80, 0x20].into_iter().find(|&n| crate::memory::vm::prefault_current(sp, n as u64 * 8, false)).unwrap_or(0);
+    let have_stack = n > 0;
+    if have_stack {
+        for (i, w) in words[..n].iter_mut().enumerate() {
+            // SAFETY: the range was faulted in readable just above
+            *w = unsafe { core::ptr::read_unaligned((sp + i as u64 * 8) as *const u64) };
+        }
+    }
+    let Some(mm) = super::mm::current_mm() else { return };
+    let Some(mm) = mm.try_lock() else {
+        crate::kprintln!("[linux]   (code references skipped: the address space is locked)");
+        return;
+    };
+    let name_of = |a: u64| -> Option<alloc::string::String> {
+        let v = mm.find_vma(a)?;
+        if v.prot & crate::memory::vm::PROT_EXEC == 0 {
+            return None;
+        }
+        let pgoff = match &v.backing {
+            crate::memory::vm::Backing::Object { pgoff, .. } => *pgoff,
+            _ => 0,
+        };
+        Some(alloc::format!("{}+{:#x}", v.name.as_deref().unwrap_or("[anon exec]"), pgoff * 4096 + (a - v.start)))
+    };
+    let regs = [
+        ("rip", ctx.rip), ("rax", ctx.rax), ("rbx", ctx.rbx), ("rcx", ctx.rcx), ("rdx", ctx.rdx), ("rsi", ctx.rsi), ("rdi", ctx.rdi),
+        ("rbp", ctx.rbp), ("r8", ctx.r8), ("r9", ctx.r9), ("r10", ctx.r10), ("r11", ctx.r11), ("r12", ctx.r12), ("r13", ctx.r13),
+        ("r14", ctx.r14), ("r15", ctx.r15),
+    ];
+    for (r, v) in regs {
+        if let Some(n) = name_of(v) {
+            crate::kprintln!("[linux]   code ref {} {:#x} = {}", r, v, n);
+        }
+    }
+    if !have_stack {
+        return;
+    }
+    let mut shown = 0;
+    for (i, &w) in words[..n].iter().enumerate() {
+        if let Some(n) = name_of(w) {
+            crate::kprintln!("[linux]   code ref sp+{:#x} {:#x} = {}", i * 8, w, n);
+            shown += 1;
+            if shown == 32 {
+                break;
+            }
+        }
+    }
 }
 
 /// Restores the context saved in the signal frame and returns to it.

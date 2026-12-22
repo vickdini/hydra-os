@@ -570,6 +570,7 @@ static BOOT_FILES: spin::Mutex<Option<alloc::vec::Vec<fs::client::BootFile>>> = 
 fn boot_after_firmware() -> ! {
     crate::arch::boot_services::mark(4, "on the kernel's stack"); // wave11 GH
     let boot_files = BOOT_FILES.lock().take().unwrap_or_default();
+    memory::frame_allocator::set_poison_free(arch::bootopts::say(&[b"poisonfree"])); // w24-b: diagnostics
     arch::hwsnap::capture_pci(); // wave15 GD: PCI configuration and BAR sizes, before any driver starts
     arch::trial::after_firmware(); // wave16 GR: the hardware watchdog (armed on trial boots), the network log
     if let Err(e) = crate::arch::boot_services::take_hardware_ownership() {

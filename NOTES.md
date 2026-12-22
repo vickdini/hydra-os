@@ -743,3 +743,8 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
 - `src/compat/linux/proc.rs` (shared-ish): `fault_code_refs` after a fatal fault's register and
   stack lines: `[linux]   code ref REG|sp+OFF ADDR = FILE+OFFSET` for registers and stack
   words (first 2 KiB) that point into executable file mappings.
+- `src/memory/frame_allocator.rs` (shared-ish): `POISON_FREE` (boot word `poisonfree`, off by
+  default): freed frames are filled with `POISON` past the free-list link and checked when the
+  free list hands them out again (`[memdebug] frame ... written after it was freed`, counters
+  `POISON_HITS`/`POISON_CHECKS`); `src/main.rs` (shared) sets it after the takeover. Host test
+  t32 `poisoned_free_frames_catch_writes_after_free`.

@@ -165,3 +165,32 @@ fn the_late_paths_floor() {
     assert_eq!(fa::late_floor(0), 1 << 30);
 }
 // wave12 GV end
+
+/// w24-b: with `poisonfree` on, a freed frame carries the pattern, and a write into it before
+/// it is handed out again is counted (and logged).
+#[test]
+fn poisoned_free_frames_catch_writes_after_free() {
+    let arena = Arena::new(3);
+    let mut m = PhysicalMemoryManager::new();
+    m.add_region(PhysAddr::new(arena.base), arena.size / PAGE_SIZE);
+    m.init_refcounts();
+    fa::POISON_FREE.store(true, core::sync::atomic::Ordering::Relaxed);
+    let hits0 = fa::POISON_HITS.load(core::sync::atomic::Ordering::Relaxed);
+    let a = m.allocate_frame().unwrap();
+    let b = m.allocate_frame().unwrap();
+    m.ref_dec(a);
+    m.ref_dec(b);
+    let words = |f: PhysFrame| unsafe { core::slice::from_raw_parts_mut(f.start_address().as_u64() as *mut u64, 512) };
+    assert!(words(a)[1..].iter().all(|&w| w == fa::POISON), "poisoned past the free-list link");
+    // A stale mapping writes into a (b is on top of the list: handed out first, untouched)
+    words(a)[100] = 0x1234;
+    assert_eq!(m.allocate_frame().unwrap(), b);
+    assert_eq!(fa::POISON_HITS.load(core::sync::atomic::Ordering::Relaxed), hits0);
+    assert_eq!(m.allocate_frame().unwrap(), a);
+    assert_eq!(fa::POISON_HITS.load(core::sync::atomic::Ordering::Relaxed), hits0 + 1);
+    // The zeroing allocation still zeroes
+    m.ref_dec(a);
+    let z = m.allocate_zeroed_frame().unwrap();
+    assert!(words(z).iter().all(|&w| w == 0));
+    fa::POISON_FREE.store(false, core::sync::atomic::Ordering::Relaxed);
+}
