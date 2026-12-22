@@ -41,7 +41,10 @@ mod host;
 mod l2cap;
 mod mgmt;
 // w25-t: the fake devices' profiles
+mod obex;
 mod peer;
+mod rfcomm;
+mod rfpeer;
 mod rtl;
 mod sdp;
 mod sha256;
@@ -710,6 +713,53 @@ impl St {
                     self.host.dev_power(op == BT_OP_DEVUP).map(|_| (0, 0, 0))
                 }
             }
+            // w25-t: RFCOMM sockets take `struct sockaddr_rc` (family, address, channel)
+            BT_OP_L2_BIND if self.host.is_rc(id) => self.host.rc_bind(id, w[8]).map(|_| (0, 0, 0)),
+            BT_OP_L2_LISTEN if self.host.is_rc(id) => self.host.rc_listen(id, arg as usize).map(|_| (0, 0, 0)),
+            BT_OP_L2_CONNECT if self.host.is_rc(id) => {
+                let mut addr = [0u8; 6];
+                addr.copy_from_slice(&w[2..8]);
+                self.host.rc_connect(id, addr, w[8]).map(|_| (0, 0, 0))
+            }
+            BT_OP_L2_ACCEPT if self.host.is_rc(id) => match self.host.rc_accept(id) {
+                Ok(nid) => {
+                    if let Some(r) = self.host.rc_info(nid) {
+                        w[..10].copy_from_slice(&sockaddr_rc(&r.dst, r.channel));
+                    }
+                    Ok((nid as u64, 10, 0))
+                }
+                Err(e) => Err(e),
+            },
+            BT_OP_L2_NAME if self.host.is_rc(id) => match self.host.rc_info(id) {
+                Some(r) => {
+                    if arg == 0 {
+                        w[..10].copy_from_slice(&sockaddr_rc(&self.host.info.addr, r.channel));
+                        Ok((0, 10, 0))
+                    } else if r.state == host::RcState::Connected {
+                        w[..10].copy_from_slice(&sockaddr_rc(&r.dst, r.channel));
+                        Ok((0, 10, 0))
+                    } else {
+                        Err(107)
+                    }
+                }
+                None => Err(107),
+            },
+            BT_OP_L2_OPTS if self.host.is_rc(id) => {
+                if arg == 1 {
+                    self.host.l2_set_opts(id, 0, w[4], 0).map(|_| (0, 0, 0))
+                } else {
+                    match self.host.rc_info(id) {
+                        Some(r) => {
+                            w[0..2].copy_from_slice(&r.mtu.to_le_bytes());
+                            w[2..4].copy_from_slice(&r.mtu.to_le_bytes());
+                            w[4] = r.sec;
+                            w[5] = 0;
+                            Ok((0, 6, 0))
+                        }
+                        None => Err(9),
+                    }
+                }
+            }
             BT_OP_L2_BIND => {
                 let psm = u16::from_le_bytes([w[2], w[3]]);
                 let cid = u16::from_le_bytes([w[10], w[11]]);
@@ -787,6 +837,15 @@ impl St {
             Err(e) => reply([err(e), 0, 0, ready(&self.host)]),
         }
     }
+}
+
+/// w25-t: Linux's `struct sockaddr_rc` (10 bytes with its padding).
+fn sockaddr_rc(addr: &hci::Bdaddr, channel: u8) -> [u8; 10] {
+    let mut b = [0u8; 10];
+    b[0..2].copy_from_slice(&31u16.to_le_bytes());
+    b[2..8].copy_from_slice(addr);
+    b[8] = channel;
+    b
 }
 
 /// Linux's `struct sockaddr_l2` (14 bytes).

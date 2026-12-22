@@ -35,6 +35,11 @@ use crate::hci::{self, Bdaddr};
 use crate::l2cap;
 use crate::mgmt as m;
 
+// w25-t: RFCOMM sockets (a child module: it uses the host's private parts)
+#[path = "rfhost.rs"]
+mod rfhost;
+pub use rfhost::{Rc, RcState, RfSession};
+
 const EPERM: i32 = 1;
 const EIO: i32 = 5;
 const EAGAIN: i32 = 11;
@@ -273,11 +278,13 @@ pub struct L2 {
     pub deadline: u64,
     /// The peer asked for this channel (its Connection Request waits for the security).
     pub incoming: bool,
+    /// w25-t: an RFCOMM session's channel (internal: no socket of a program).
+    pub rf: bool,
 }
 
 impl L2 {
     fn new(ty: u8) -> L2 {
-        L2 { ty, state: L2State::Open, psm: 0, fixed_cid: 0, src_type: 0, dst: [0; 6], dst_type: 0, scid: 0, dcid: 0, handle: 0, imtu: l2cap::DEFAULT_MTU, omtu: l2cap::DEFAULT_MTU, sec: 1, mode: 0, conf: 0, ident: 0, accept: VecDeque::new(), backlog: 0, deadline: 0, incoming: false }
+        L2 { ty, state: L2State::Open, psm: 0, fixed_cid: 0, src_type: 0, dst: [0; 6], dst_type: 0, scid: 0, dcid: 0, handle: 0, imtu: l2cap::DEFAULT_MTU, omtu: l2cap::DEFAULT_MTU, sec: 1, mode: 0, conf: 0, ident: 0, accept: VecDeque::new(), backlog: 0, deadline: 0, incoming: false, rf: false }
     }
 }
 
@@ -288,6 +295,8 @@ pub enum Kind {
     Monitor,
     Control { trusted: bool },
     L2(L2),
+    /// w25-t: an RFCOMM socket.
+    Rc(Rc),
 }
 
 /// A socket's far end.
@@ -524,6 +533,8 @@ pub struct Host {
     /// `SET_POWERED` replies waiting for the end of the init sequence.
     power_wait: Vec<u32>,
     pub rfkill_changed: bool,
+    /// w25-t: RFCOMM sessions.
+    pub rf_sessions: Vec<RfSession>,
 }
 
 impl Default for Host {
@@ -606,6 +617,7 @@ impl Host {
             n: Counters::default(),
             power_wait: Vec::new(),
             rfkill_changed: false,
+            rf_sessions: Vec::new(),
         }
     }
 
@@ -678,6 +690,10 @@ impl Host {
                     l.state = L2State::Closed;
                     true
                 }
+                Kind::Rc(r) if !matches!(r.state, RcState::Open | RcState::Bound | RcState::Listen) => {
+                    r.state = RcState::Closed;
+                    true
+                }
                 _ => false,
             };
             if hup {
@@ -691,6 +707,11 @@ impl Host {
         }
         for id in core::mem::take(&mut self.power_wait) {
             self.mgmt_reply_status(id, m::OP_SET_POWERED, 0, m::INVALID_INDEX);
+        }
+        // w25-t: the RFCOMM sessions' channels went with the controller
+        for s in core::mem::take(&mut self.rf_sessions) {
+            self.socks.remove(&s.l2);
+            self.dirty.remove(&s.l2);
         }
         self.rfkill_changed = true;
     }
@@ -809,6 +830,7 @@ impl Host {
             Kind::L2(l) if matches!(l.state, L2State::Link | L2State::Secure | L2State::Connecting | L2State::Config) && now >= l.deadline => Some((*id, l.state == L2State::Secure && l.incoming)),
             _ => None,
         }).collect();
+        self.rc_tick();
         for (id, incoming_secure) in late {
             if incoming_secure {
                 // (24-T review 2: the peer's pending request gets its answer, the listener
@@ -2006,6 +2028,8 @@ impl Host {
                 }
             }
         }
+        // w25-t: RFCOMM channels waiting for this link's security
+        self.rc_secure_done(h, failed);
     }
 
     /// An incoming channel that never became the listener's: gone from its accept queue.
@@ -2115,12 +2139,18 @@ impl Host {
     /// Socket `id`'s connection failed (or went): `err`, hang-up.
     fn l2_fail(&mut self, id: u32, err: i32) {
         let Some(s) = self.socks.get_mut(&id) else { return };
+        let mut rf = false;
         if let Kind::L2(l) = &mut s.kind {
             l.state = L2State::Closed;
+            rf = l.rf;
         }
         s.err = err;
         s.hup = true;
         self.dirty.insert(id);
+        if rf {
+            // w25-t: an RFCOMM session's channel: its data channels end
+            self.rf_chan_gone(id, err);
+        }
         self.links_idle();
     }
 
@@ -2165,6 +2195,12 @@ impl Host {
             return; // (LE fixed channels: not in step 1)
         }
         let Some(id) = self.l2_by_scid(h, cid) else { return };
+        // w25-t: an RFCOMM session's frames
+        if matches!(self.socks.get(&id).map(|s| &s.kind), Some(Kind::L2(l)) if l.rf && l.state == L2State::Connected) {
+            let p = payload.to_vec();
+            self.rf_in(id, &p);
+            return;
+        }
         let level = self.conns.iter().find(|c| c.up && c.handle == h).map_or(1, |c| c.level());
         let imtu = match self.l2_mut(id) {
             // (24-T review 1, M3: nothing on a channel whose link fell below its level)
@@ -2186,19 +2222,31 @@ impl Host {
                     return;
                 }
                 let listener = self.socks.iter().find(|(_, s)| matches!(&s.kind, Kind::L2(l) if l.state == L2State::Listen && l.psm == psm)).map(|(id, _)| *id);
-                let Some(lid) = listener else {
+                // w25-t: PSM 3 is RFCOMM's (an internal channel, while some RFCOMM socket
+                // listens; one session per link)
+                let rf_in = psm == crate::rfcomm::PSM && listener.is_none() && self.rf_listening() && !self.rf_sessions.iter().any(|x| self.rf_handle_of(x.l2) == Some(h));
+                if listener.is_none() && !rf_in {
                     self.l2_sig(h, l2cap::CONN_RSP, ident, &l2cap::conn_rsp(0, rscid, l2cap::CR_BAD_PSM, 0));
                     return;
-                };
+                }
+                let lid = listener.unwrap_or(0);
                 let full = self.l2_mut(lid).is_some_and(|l| l.accept.len() >= l.backlog.max(1));
                 if full || self.socks.len() >= SOCKS_MAX {
                     self.l2_sig(h, l2cap::CONN_RSP, ident, &l2cap::conn_rsp(0, rscid, l2cap::CR_NO_MEM, 0));
                     return;
                 }
                 let addr = self.conns.iter().find(|c| c.up && c.handle == h).map_or([0; 6], |c| c.addr);
-                let mut l = match self.l2_mut(lid) {
-                    Some(l) => l.clone(),
-                    None => return,
+                let mut l = if rf_in {
+                    let mut t = L2::new(5);
+                    t.psm = psm;
+                    t.rf = true;
+                    t.state = L2State::Listen;
+                    t
+                } else {
+                    match self.l2_mut(lid) {
+                        Some(l) => l.clone(),
+                        None => return,
+                    }
                 };
                 l.accept.clear();
                 l.state = L2State::Config;
@@ -2233,8 +2281,10 @@ impl Host {
                     return;
                 }
                 let nid = self.new_sock(Kind::L2(l));
-                if let Some(pl) = self.l2_mut(lid) {
-                    pl.accept.push_back(nid);
+                if !rf_in {
+                    if let Some(pl) = self.l2_mut(lid) {
+                        pl.accept.push_back(nid);
+                    }
                 }
                 self.l2_sig(h, l2cap::CONN_RSP, ident, &l2cap::conn_rsp(scid, rscid, l2cap::CR_SUCCESS, 0));
                 let ci = self.next_ident(h);
@@ -2341,7 +2391,19 @@ impl Host {
         let Some(l) = self.l2_mut(id) else { return };
         if l.state == L2State::Config && l.conf == 3 {
             l.state = L2State::Connected;
+            let rf = l.rf;
             self.dirty.insert(id);
+            if rf {
+                self.rf_chan_up(id); // w25-t
+            }
+        }
+    }
+
+    /// w25-t: the link handle of an internal L2CAP channel.
+    fn rf_handle_of(&self, id: u32) -> Option<u16> {
+        match self.socks.get(&id).map(|s| &s.kind) {
+            Some(Kind::L2(l)) => Some(l.handle),
+            _ => None,
         }
     }
 
@@ -2435,12 +2497,17 @@ impl Host {
                 }
                 Ok(self.new_sock(Kind::L2(L2::new(ty))))
             }
+            // w25-t: RFCOMM (stream sockets)
+            3 => Ok(self.new_sock(Kind::Rc(Rc::new()))),
             _ => Err(EINVAL),
         }
     }
 
     /// Closes a socket's far end.
     pub fn close(&mut self, id: u32) {
+        if self.is_rc(id) {
+            self.rc_close(id); // w25-t
+        }
         self.l2_disconnect(id);
         if let Some(s) = self.socks.remove(&id) {
             if let Kind::L2(l) = s.kind {
@@ -2468,12 +2535,13 @@ impl Host {
     pub fn poll(&self, id: u32) -> u32 {
         let Some(s) = self.socks.get(&id) else { return POLL_ERR | POLL_HUP };
         let mut b = 0;
-        let ready_in = !s.rx.is_empty() || matches!(&s.kind, Kind::L2(l) if !l.accept.is_empty());
+        let ready_in = !s.rx.is_empty() || matches!(&s.kind, Kind::L2(l) if !l.accept.is_empty()) || matches!(&s.kind, Kind::Rc(r) if r.accept.iter().any(|k| matches!(self.socks.get(k).map(|c| &c.kind), Some(Kind::Rc(c)) if c.state == RcState::Connected)));
         if ready_in {
             b |= POLL_IN;
         }
         let out = match &s.kind {
             Kind::L2(l) => l.state == L2State::Connected,
+            Kind::Rc(r) => r.state == RcState::Connected && r.txq_bytes < rfhost::RC_TXQ_MAX,
             Kind::Monitor => false,
             _ => true,
         };
@@ -2491,6 +2559,11 @@ impl Host {
 
     /// The sockets whose readiness may have changed, with their bits now.
     pub fn take_dirty(&mut self, max: usize) -> Vec<(u32, u32)> {
+        // (w25-t: RFCOMM sessions' internal channels belong to no program)
+        let internal: Vec<u32> = self.dirty.iter().copied().filter(|id| matches!(self.socks.get(id).map(|s| &s.kind), Some(Kind::L2(l)) if l.rf)).collect();
+        for id in &internal {
+            self.dirty.remove(id);
+        }
         let ids: Vec<u32> = self.dirty.iter().take(max).copied().collect();
         for id in &ids {
             self.dirty.remove(id);
@@ -2541,6 +2614,7 @@ impl Host {
                 }
             }
             Kind::Monitor => Err(EINVAL),
+            Kind::Rc(_) => self.rc_send(id, data),
             Kind::L2(l) => {
                 if l.state != L2State::Connected {
                     return Err(ENOTCONN);
@@ -2571,6 +2645,9 @@ impl Host {
             Some(p) => {
                 if !peek {
                     self.dirty.insert(id);
+                    if self.is_rc(id) {
+                        self.rc_credit_check(id); // w25-t
+                    }
                 }
                 Ok(p)
             }
@@ -2616,6 +2693,10 @@ impl Host {
 
     /// L2CAP bind: `psm`, fixed `cid`, source address type.
     pub fn l2_bind(&mut self, id: u32, psm: u16, cid: u16, src_type: u8) -> Result<(), i32> {
+        // w25-t: PSM 3 is RFCOMM's (as on Linux with its RFCOMM module)
+        if psm == crate::rfcomm::PSM {
+            return Err(EADDRINUSE);
+        }
         if psm != 0 && self.socks.iter().any(|(i, s)| *i != id && matches!(&s.kind, Kind::L2(l) if l.psm == psm && l.state == L2State::Listen && l.src_type == src_type)) {
             return Err(EADDRINUSE);
         }
@@ -2711,6 +2792,13 @@ impl Host {
     }
 
     pub fn l2_set_opts(&mut self, id: u32, imtu: u16, sec: u8, mode: u8) -> Result<(), i32> {
+        if let Some(r) = self.rc_mut(id) {
+            // w25-t: an RFCOMM socket's security level
+            if (1..=4).contains(&sec) {
+                r.sec = sec;
+            }
+            return Ok(());
+        }
         let l = self.l2_mut(id).ok_or(EINVAL)?;
         if imtu >= 48 {
             l.imtu = imtu;
@@ -2723,6 +2811,9 @@ impl Host {
     }
 
     pub fn shutdown(&mut self, id: u32) {
+        if self.is_rc(id) {
+            self.rc_close(id); // w25-t
+        }
         self.l2_disconnect(id);
         if let Some(s) = self.socks.get_mut(&id) {
             s.hup = true;

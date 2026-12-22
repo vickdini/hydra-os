@@ -334,3 +334,275 @@ fn fake_phone_refuses_unknown_psm() {
     assert!(r.h.poll(s) & host::POLL_ERR != 0);
     let _ = l2cap::CR_BAD_PSM;
 }
+
+// -------------------------------------------------------------------------------------
+// RFCOMM and OBEX (the fake phone's Object Push server and client)
+// -------------------------------------------------------------------------------------
+
+use crate::obex::{self, PushClient, PushServer, PushState};
+use crate::rfcomm as rf;
+
+const PHONE: usize = 0;
+
+impl Rig {
+    /// Pairs with the fake phone (numeric comparison, confirmed).
+    fn pair_phone(&mut self) {
+        self.mgmt(m::OP_SET_IO_CAPABILITY, &[0x04]);
+        let mut p = fake::DEVICES[PHONE].addr.to_vec();
+        p.push(m::ADDR_BREDR);
+        p.push(0x04);
+        self.mgmt(m::OP_PAIR_DEVICE, &p);
+        for _ in 0..100 {
+            self.run(50);
+            let ev = self.events();
+            if let Some((_, q)) = ev.iter().find(|e| e.0 == m::EV_USER_CONFIRM_REQUEST).cloned() {
+                self.mgmt(m::OP_USER_CONFIRM_REPLY, &q[..7]);
+            }
+            let done = ev.iter().find(|(c, p)| *c == m::EV_CMD_COMPLETE && u16::from_le_bytes([p[0], p[1]]) == m::OP_PAIR_DEVICE).map(|(_, p)| p[2]);
+            if let Some(st) = done {
+                assert_eq!(st, 0, "pairing: {:?}", self.h.log);
+                return;
+            }
+        }
+        panic!("pairing did not end: {:?}", self.h.log);
+    }
+
+    /// An RFCOMM socket connected to `addr`'s channel `ch` at security `sec`.
+    fn rc(&mut self, addr: hci::Bdaddr, ch: u8, sec: u8) -> u32 {
+        let s = self.h.open(3, 0, 0, true, false).unwrap();
+        self.h.l2_set_opts(s, 0, sec, 0).unwrap();
+        assert_eq!(self.h.rc_connect(s, addr, ch), Err(115), "EINPROGRESS");
+        self.run(3000);
+        s
+    }
+
+    /// Everything readable on stream socket `s`.
+    fn read_all(&mut self, s: u32) -> Vec<u8> {
+        let mut v = Vec::new();
+        while let Ok(p) = self.h.recv(s, false) {
+            if p.is_empty() {
+                break; // (the end: hung up)
+            }
+            v.extend_from_slice(&p);
+        }
+        v
+    }
+
+    fn fake_log(&mut self) -> Vec<String> {
+        core::mem::take(&mut self.f.log)
+    }
+}
+
+#[test]
+fn rfcomm_frames_and_fcs() {
+    // TS 07.10's examples: SABM and UA on DLCI 0
+    assert_eq!(rf::frame(true, 0, rf::SABM, true, None, &[]), [0x03, 0x3F, 0x01, 0x1C]);
+    assert_eq!(rf::frame(true, 0, rf::UA, true, None, &[]), [0x03, 0x73, 0x01, 0xD7]);
+    let f = rf::parse(&[0x03, 0x3F, 0x01, 0x1C]).unwrap();
+    assert_eq!((f.cr, f.dlci, f.ctrl, f.pf), (true, 0, rf::SABM, true));
+    assert!(rf::parse(&[0x03, 0x3F, 0x01, 0x1D]).is_none(), "bad FCS");
+    assert!(rf::parse(&[0x03, 0x3F, 0x03, 0x1C]).is_none(), "length past the end");
+    // UIH with a credit byte and a long (2-byte length) body: FCS over address + control
+    let body = vec![0x5A; 300];
+    let u = rf::frame(false, 24, rf::UIH, true, Some(5), &body);
+    assert_eq!(u.len(), 2 + 2 + 1 + 300 + 1);
+    let f = rf::parse(&u).unwrap();
+    assert_eq!((f.cr, f.dlci, f.ctrl), (false, 24, rf::UIH));
+    assert_eq!(rf::split_credits(&f), (5, &body[..]));
+    let mut bad = u.clone();
+    bad[10] ^= 1;
+    assert!(rf::parse(&bad).is_some(), "UIH: the data is not covered by the FCS");
+    bad[0] ^= 4;
+    assert!(rf::parse(&bad).is_none(), "but the address is");
+    // multiplexer messages: PN and MSC
+    let pn = rf::Pn { dlci: 24, cl: rf::CL_CFC_REQ, priority: 7, mtu: 1011, credits: 7 };
+    let m = rf::mcc(true, rf::MCC_PN, &pn.bytes());
+    assert_eq!(&m[..2], &[0x83, 0x11]);
+    let mut both = m.clone();
+    both.extend(rf::mcc(false, rf::MCC_MSC, &rf::msc(24, rf::V24)));
+    let v = rf::parse_mcc(&both);
+    assert_eq!(v.len(), 2);
+    assert_eq!((v[0].0, v[0].1), (rf::MCC_PN, true));
+    assert_eq!(rf::Pn::parse(v[0].2), Some(pn));
+    assert_eq!((v[1].0, v[1].1, v[1].2), (rf::MCC_MSC, false, &[0x63, 0x8D][..]));
+    assert_eq!(rf::dlci(true, 12), 24);
+    assert_eq!(rf::dlci(false, 12), 25);
+}
+
+#[test]
+fn obex_packets_and_push_server() {
+    let h = obex::header(obex::H_NAME, &obex::name("a.txt"));
+    assert_eq!(&h[..3], &[0x01, 0, 3 + 12]);
+    let hs = obex::headers(&h).unwrap();
+    assert_eq!(obex::name_text(hs[0].1), "a.txt");
+    assert!(obex::headers(&[0x01, 0, 40, 0]).is_none(), "overrun");
+    assert_eq!(obex::crc32(b"123456789"), 0xCBF4_3926);
+    // a client and a server talking, the bytes in odd pieces
+    let data = obex::test_file(20_000);
+    let mut c = PushClient::new("x.txt", data.clone());
+    let mut s = PushServer::default();
+    let mut to_s = c.start();
+    for _ in 0..200 {
+        let mut back = Vec::new();
+        for piece in to_s.chunks(97) {
+            for r in s.input(piece) {
+                back.extend(r);
+            }
+        }
+        to_s = c.input(&back).concat();
+        if c.state == PushState::Done {
+            break;
+        }
+    }
+    assert_eq!(c.state, PushState::Done);
+    assert_eq!(s.received, 1);
+    assert_eq!(s.last, Some((String::from("x.txt"), 20_000, obex::crc32(&data))));
+    assert!(!s.connected, "disconnected");
+}
+
+#[test]
+fn rfcomm_push_file_to_fake_phone() {
+    let mut r = Rig::new();
+    r.power_on();
+    r.pair_phone();
+    let phone = fake::DEVICES[PHONE].addr;
+    // obexd's OPP client: security medium, to the channel the phone's SDP record names
+    let s = r.rc(phone, 12, 2);
+    assert!(r.h.poll(s) & host::POLL_OUT != 0, "not connected: {:?} {:?}", r.h.log, r.f.log);
+    let info = r.h.rc_info(s).unwrap();
+    assert_eq!(info.state, host::RcState::Connected);
+    assert!(info.cfc, "credit-based flow control");
+    assert!(info.mtu > 127 && info.mtu <= rf::MAX_MTU, "mtu {}", info.mtu);
+    // 30 KB: many frames, the credits run out and come back
+    let data = obex::test_file(30_000);
+    let mut c = PushClient::new("photo.jpg", data.clone());
+    let mut out = c.start();
+    for _ in 0..400 {
+        if !out.is_empty() {
+            assert_eq!(r.h.send(s, &out), Ok(out.len()));
+        }
+        r.run(20);
+        let back = r.read_all(s);
+        out = c.input(&back).concat();
+        if c.state == PushState::Done {
+            break;
+        }
+    }
+    assert_eq!(c.state, PushState::Done, "{:?} {:?}", r.h.log, r.f.log);
+    let rp = r.f.phone_rf().unwrap();
+    assert_eq!(rp.received, 1);
+    assert_eq!(rp.bad_frames, 0);
+    let log = r.fake_log().join("\n");
+    assert!(log.contains(&format!("received file \"photo.jpg\" (30000 bytes, CRC-32 {:08x})", obex::crc32(&data))), "{log}");
+    // close: DISC on the channel, then the session (DISC on DLCI 0) and its L2CAP channel
+    r.h.close(s);
+    r.run(500);
+    let log = r.fake_log().join("\n");
+    assert!(log.contains("RFCOMM channel 12 closed"), "{log}");
+    assert!(!r.f.phone_rf().is_some_and(|p| p.up), "session closed");
+    assert!(r.h.rf_sessions.is_empty());
+}
+
+#[test]
+fn rfcomm_refused_channel_and_no_listener() {
+    let mut r = Rig::new();
+    r.power_on();
+    r.pair_phone();
+    let phone = fake::DEVICES[PHONE].addr;
+    let s = r.rc(phone, 5, 1);
+    let p = r.h.poll(s);
+    assert!(p & host::POLL_ERR != 0 || p & host::POLL_HUP != 0, "refused: poll {p:#x}");
+    assert_eq!(r.h.take_error(s), 111, "ECONNREFUSED");
+    r.h.close(s);
+    r.run(500);
+    // without an RFCOMM listener the phone's channel to PSM 3 is refused
+    r.f.phone_push(9, 100);
+    r.run(2000);
+    let log = r.fake_log().join("\n");
+    assert!(log.contains("L2CAP channel refused (result 2)"), "{log}");
+    // and binding PSM 3 as an L2CAP socket is not allowed (RFCOMM's)
+    let l = r.h.open(2, 5, 0, true, false).unwrap();
+    assert_eq!(r.h.l2_bind(l, 3, 0, 0), Err(98));
+}
+
+/// The host's OPP server (obexd): a listener the phone pushes to.
+fn host_opp_receive(r: &mut Rig, sec: u8, size: usize) -> (PushServer, Option<PushState>) {
+    let l = r.h.open(3, 0, 0, true, false).unwrap();
+    r.h.l2_set_opts(l, 0, sec, 0).unwrap();
+    r.h.rc_bind(l, 9).unwrap();
+    r.h.rc_listen(l, 4).unwrap();
+    r.f.phone_push(9, size as u16 as usize);
+    let mut srv = PushServer::default();
+    let mut child = None;
+    for _ in 0..300 {
+        r.run(20);
+        if child.is_none() {
+            if let Ok(c) = r.h.rc_accept(l) {
+                child = Some(c);
+            }
+        }
+        if let Some(c) = child {
+            let d = r.read_all(c);
+            for rsp in srv.input(&d) {
+                assert_eq!(r.h.send(c, &rsp), Ok(rsp.len()));
+            }
+        }
+        if r.f.phone_rf().and_then(|p| p.push_result).is_some() {
+            break;
+        }
+    }
+    r.run(500);
+    (srv, r.f.phone_rf().and_then(|p| p.push_result).or_else(|| r.fake_log().iter().any(|x| x.contains("push ended: Done")).then_some(PushState::Done)))
+}
+
+#[test]
+fn rfcomm_phone_pushes_file_to_host() {
+    let mut r = Rig::new();
+    r.power_on();
+    r.pair_phone();
+    // (the link from the pairing is still up: the push goes on it)
+    let data = obex::test_file(12_345);
+    let (srv, end) = host_opp_receive(&mut r, 2, 12_345);
+    assert_eq!(end, Some(PushState::Done), "{:?}\n{:?}", r.h.log, r.f.log);
+    assert_eq!(srv.received, 1);
+    assert_eq!(srv.last, Some((String::from("hydra-fake-phone.txt"), 12_345, obex::crc32(&data))));
+    assert!(r.h.log.iter().all(|l| !l.contains("RFCOMM") || !l.contains("bad")), "{:?}", r.h.log);
+}
+
+#[test]
+fn rfcomm_listener_security_high_waits_for_authentication() {
+    let mut r = Rig::new();
+    r.power_on();
+    r.pair_phone();
+    // drop the link: the phone calls in fresh (not yet authenticated on this link)
+    let mut p = fake::DEVICES[PHONE].addr.to_vec();
+    p.push(m::ADDR_BREDR);
+    r.mgmt(m::OP_DISCONNECT, &p);
+    r.run(500);
+    let _ = r.events();
+    assert_eq!(r.f.links(), 0, "the link went");
+    // (connectable, as bluetoothd makes the adapter: the phone's call is accepted)
+    r.mgmt(m::OP_SET_CONNECTABLE, &[1]);
+    r.run(100);
+    let _ = r.events();
+    let auth_before = r.f.seen.iter().filter(|&&o| o == hci::AUTH_REQUESTED).count();
+    let (srv, end) = host_opp_receive(&mut r, 3, 500);
+    assert_eq!(end, Some(PushState::Done), "{:?}\n{:?}", r.h.log, r.f.log);
+    assert_eq!(srv.received, 1);
+    let auth_after = r.f.seen.iter().filter(|&&o| o == hci::AUTH_REQUESTED).count();
+    assert!(auth_after > auth_before, "the link was authenticated before UA");
+}
+
+#[test]
+fn rfcomm_send_below_security_level_fails() {
+    let mut r = Rig::new();
+    r.power_on();
+    // unpaired headset: a channel at security low works (no pairing) on a just-works link,
+    // a channel at FIPS (4) cannot be had: refused
+    let hs = fake::DEVICES[HEADSET].addr;
+    let s = r.rc(hs, 3, 4);
+    let p = r.h.poll(s);
+    assert!(p & (host::POLL_ERR | host::POLL_HUP) != 0, "poll {p:#x}: {:?}", r.h.log);
+    assert_ne!(r.h.take_error(s), 0);
+}
+

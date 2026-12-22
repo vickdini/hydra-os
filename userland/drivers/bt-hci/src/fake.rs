@@ -27,6 +27,7 @@ use crate::l2cap;
 // w25-t: the fake devices' profiles (SDP records, the headset's A2DP sink and AVRCP target)
 use crate::peer::{self, Sink};
 use crate::sdp::{self, El, Record};
+use crate::rfpeer::{self, RfPeer};
 
 /// The fake controller's own address.
 pub const LOCAL: Bdaddr = [0x01, 0x0F, 0xF0, 0xDC, 0x1B, 0x00];
@@ -51,6 +52,10 @@ pub const DEVICES: [Dev; 3] = [
     Dev { addr: [0x55, 0x44, 0x33, 0x22, 0x11, 0xC0], le: true, class: [0, 0, 0], name: b"Hydra Fake Sensor", io: 0x03, auth: 0x00, rssi: -71 },
 ];
 
+/// w25-t: test hook opcodes (OGF 0x3F, vendor).
+pub const OP_PHONE_PUSH: u16 = 0xFCF0;
+pub const OP_HEADSET_VOLUME: u16 = 0xFCF1;
+
 /// Queue tags (an inquiry's results go when it is cancelled).
 const TAG_INQUIRY: u8 = 1;
 
@@ -62,6 +67,8 @@ struct Conn {
     rx: l2cap::Rx,
     /// L2CAP channels.
     chans: Vec<Chan>,
+    /// w25-t: the phone's RFCOMM session.
+    rf: Option<RfPeer>,
 }
 
 /// w25-t: what a fake device's L2CAP channel carries.
@@ -73,6 +80,8 @@ pub enum Role {
     /// AVDTP media (the channel opened after OPEN).
     AvdtpMedia,
     Avctp,
+    /// w25-t: the phone's RFCOMM session.
+    Rfcomm,
     Other,
 }
 
@@ -115,6 +124,8 @@ pub struct Fake {
     pub log: Vec<String>,
     /// w25-t: media packets at the last log line.
     logged_media: u64,
+    /// w25-t: the phone's push waiting for its link (host channel, size).
+    phone_push: Option<(u8, usize)>,
 }
 
 impl Default for Fake {
@@ -125,7 +136,7 @@ impl Default for Fake {
 
 impl Fake {
     pub fn new() -> Fake {
-        Fake { q: VecDeque::new(), now: 0, le_scan: false, next_adv: 0, conns: Vec::new(), next_handle: 0x40, keys: Vec::new(), name: Vec::new(), commands: 0, acl_in: 0, seen: Vec::new(), key_size: 16, encrypt_refusal: 0, sink: Sink::default(), log: Vec::new(), logged_media: 0 }
+        Fake { q: VecDeque::new(), now: 0, le_scan: false, next_adv: 0, conns: Vec::new(), next_handle: 0x40, keys: Vec::new(), name: Vec::new(), commands: 0, acl_in: 0, seen: Vec::new(), key_size: 16, encrypt_refusal: 0, sink: Sink::default(), log: Vec::new(), logged_media: 0, phone_push: None }
     }
 
     fn at(&mut self, delay: u64, tag: u8, ty: u8, p: Vec<u8>) {
@@ -314,7 +325,7 @@ impl Fake {
                     Some(i) if !DEVICES[i].le => {
                         let h = self.next_handle;
                         self.next_handle += 1;
-                        self.conns.push(Conn { handle: h, dev: i, io_done: false, rx: l2cap::Rx::default(), chans: Vec::new() });
+                        self.conns.push(Conn { handle: h, dev: i, io_done: false, rx: l2cap::Rx::default(), chans: Vec::new(), rf: None });
                         r.extend_from_slice(&h.to_le_bytes());
                         r.extend_from_slice(&DEVICES[i].addr);
                         r.push(1);
@@ -443,7 +454,89 @@ impl Fake {
                 }
             }
             hci::SET_EVENT_MASK | hci::WRITE_SSP_MODE | hci::WRITE_INQUIRY_MODE | hci::WRITE_LE_HOST_SUPPORTED | hci::LE_SET_EVENT_MASK | hci::WRITE_SCAN_ENABLE | hci::WRITE_CLASS_OF_DEV | hci::WRITE_EIR | hci::LE_SET_SCAN_PARAMS | hci::WRITE_PAGE_TIMEOUT | hci::SET_EVENT_FILTER => self.complete(op, &[0]),
+            // w25-t: a phone calling in (its connection request answered)
+            hci::ACCEPT_CONN if Self::dev_of(p) == Some(0) && self.conn_dev(0).is_none() => {
+                self.status(op, 0);
+                let h = self.next_handle;
+                self.next_handle += 1;
+                self.conns.push(Conn { handle: h, dev: 0, io_done: false, rx: l2cap::Rx::default(), chans: Vec::new(), rf: None });
+                let mut r = alloc::vec![0u8];
+                r.extend_from_slice(&h.to_le_bytes());
+                r.extend_from_slice(&DEVICES[0].addr);
+                r.push(1);
+                r.push(0);
+                self.ev(50, hci::EV_CONN_COMPLETE, &r);
+                if let Some((ch, n)) = self.phone_push.take() {
+                    self.phone_push_on(h, ch, n, 300);
+                }
+            }
+            // w25-t: test hooks (vendor commands from a privileged raw socket): the fake
+            // phone sends a file to host channel p[0] (p[1..3]: its size), the headset's
+            // volume buttons (p[0] 1 up, 0 down)
+            OP_PHONE_PUSH => {
+                let ch = p.first().copied().unwrap_or(9);
+                let n = (u16::from_le_bytes([p.get(1).copied().unwrap_or(0), p.get(2).copied().unwrap_or(0)]) as usize).max(1);
+                self.complete(op, &[0]);
+                match self.conn_dev(0) {
+                    Some(ci) => {
+                        let h = self.conns[ci].handle;
+                        self.phone_push_on(h, ch, n, 5);
+                    }
+                    None => {
+                        self.phone_push = Some((ch, n));
+                        let mut r = Vec::from(&DEVICES[0].addr[..]);
+                        r.extend_from_slice(&DEVICES[0].class);
+                        r.push(1);
+                        self.ev(20, hci::EV_CONN_REQUEST, &r);
+                    }
+                }
+            }
+            OP_HEADSET_VOLUME => {
+                self.complete(op, &[0]);
+                self.headset_volume_button(p.first().copied().unwrap_or(1) != 0);
+            }
             _ => self.complete(op, &[0x01]),
+        }
+    }
+
+    /// w25-t: the phone's push on link `h`: on its RFCOMM session, or a new one (an L2CAP
+    /// channel to PSM 3 first).
+    fn phone_push_on(&mut self, h: u16, ch: u8, n: usize, delay: u64) {
+        let Some(ci) = self.conn_of(h) else { return };
+        let data = crate::obex::test_file(n);
+        let name = "hydra-fake-phone.txt";
+        let up = self.conns[ci].chans.iter().find(|c| c.role == Role::Rfcomm && c.conf == 3).copied();
+        if let (Some(c), Some(rp)) = (up, self.conns[ci].rf.as_mut()) {
+            let frames = rp.start_push(ch, name, data);
+            for f in frames {
+                self.acl_out(h, c.host, &f);
+            }
+            return;
+        }
+        let mut rp = RfPeer::new(true);
+        rp.start_push_later(ch, name, data);
+        self.conns[ci].rf = Some(rp);
+        let our = (0x0040u16..0x0100).find(|x| !self.conns[ci].chans.iter().any(|c| c.our == *x)).unwrap_or(0x00FF);
+        self.conns[ci].chans.push(Chan { our, host: 0, psm: crate::rfcomm::PSM, conf: 0, host_mtu: l2cap::DEFAULT_MTU, role: Role::Rfcomm });
+        let f = l2cap::frame(l2cap::CID_SIGNALING, &l2cap::sig(l2cap::CONN_REQ, 0x60, &l2cap::conn_req(crate::rfcomm::PSM, our)));
+        for (pb, part) in l2cap::fragment(&f, 1021) {
+            self.at(delay, 0, hci::PKT_ACL, hci::acl(h, pb, part));
+        }
+    }
+
+    /// w25-t: a channel configured both ways: the phone's RFCOMM session starts (SABM).
+    fn chan_configured(&mut self, ci: usize, our: u16) {
+        let Some(c) = self.conns[ci].chans.iter().find(|c| c.our == our).copied() else { return };
+        if c.conf != 3 || c.role != Role::Rfcomm {
+            return;
+        }
+        let h = self.conns[ci].handle;
+        let frames = match self.conns[ci].rf.as_mut() {
+            Some(rp) if rp.initiator && !rp.up => rp.begin(),
+            _ => Vec::new(),
+        };
+        for f in frames {
+            self.acl_out(h, c.host, &f);
         }
     }
 
@@ -526,6 +619,22 @@ impl Fake {
                 }
                 r
             }
+            Role::Rfcomm => {
+                if self.conns[ci].rf.is_none() {
+                    self.conns[ci].rf = Some(RfPeer::new(false));
+                }
+                let (frames, log) = match self.conns[ci].rf.as_mut() {
+                    Some(rp) => (rp.input(&payload), core::mem::take(&mut rp.log)),
+                    None => (Vec::new(), Vec::new()),
+                };
+                for l in log {
+                    self.say(l);
+                }
+                for f in frames {
+                    self.acl_out(h, c.host, &f);
+                }
+                None
+            }
             Role::Other => None,
         };
         if let Some(rsp) = rsp {
@@ -570,6 +679,11 @@ impl Fake {
                     }
                     (1, peer::PSM_AVCTP) => Role::Avctp,
                     (0, 25) => Role::Other,
+                    // w25-t: the phone's RFCOMM (one session per link)
+                    (0, crate::rfcomm::PSM) if !self.conns[ci].chans.iter().any(|c| c.role == Role::Rfcomm) => {
+                        self.conns[ci].rf = Some(RfPeer::new(false));
+                        Role::Rfcomm
+                    }
                     _ => {
                         self.sig_out(h, l2cap::CONN_RSP, ident, &l2cap::conn_rsp(0, scid, l2cap::CR_BAD_PSM, 0));
                         return;
@@ -592,12 +706,31 @@ impl Fake {
                     }
                     let host = c.host;
                     self.sig_out(h, l2cap::CONF_RSP, ident, &l2cap::conf_rsp(host, 0));
+                    self.chan_configured(ci, dcid);
                 }
             }
             l2cap::CONF_RSP => {
                 let scid = l2cap::u16_at(d, 0);
                 if let Some(c) = self.conns[ci].chans.iter_mut().find(|c| c.our == scid) {
                     c.conf |= 1;
+                    self.chan_configured(ci, scid);
+                }
+            }
+            // w25-t: the answer to the phone's own channel (its RFCOMM session)
+            l2cap::CONN_RSP => {
+                let (dcid, scid, result) = (l2cap::u16_at(d, 0), l2cap::u16_at(d, 2), l2cap::u16_at(d, 4));
+                if result == l2cap::CR_SUCCESS {
+                    if let Some(c) = self.conns[ci].chans.iter_mut().find(|c| c.our == scid && c.host == 0) {
+                        c.host = dcid;
+                        self.sig_out(h, l2cap::CONF_REQ, 0x61, &l2cap::conf_req(dcid, 672));
+                    }
+                } else if result != 1 {
+                    let gone: Vec<Role> = self.conns[ci].chans.iter().filter(|c| c.our == scid && c.host == 0).map(|c| c.role).collect();
+                    self.conns[ci].chans.retain(|c| !(c.our == scid && c.host == 0));
+                    self.say(alloc::format!("fake phone: L2CAP channel refused (result {})", result));
+                    if gone.contains(&Role::Rfcomm) {
+                        self.conns[ci].rf = None;
+                    }
                 }
             }
             l2cap::DISCONN_REQ => {
@@ -605,6 +738,9 @@ impl Fake {
                 let gone: Vec<Role> = self.conns[ci].chans.iter().filter(|c| c.our == dcid).map(|c| c.role).collect();
                 self.conns[ci].chans.retain(|c| c.our != dcid);
                 self.sig_out(h, l2cap::DISCONN_RSP, ident, &l2cap::conn_req(dcid, scid));
+                if gone.contains(&Role::Rfcomm) {
+                    self.conns[ci].rf = None;
+                }
                 self.chans_gone(&gone);
             }
             l2cap::INFO_REQ => {
@@ -682,7 +818,34 @@ pub fn records(dev: usize) -> Vec<Record> {
                 (0x0311, El::U16(0x0001)),
             ]),
         ],
+        // w25-t: the phone's Object Push server (RFCOMM channel 12, OBEX)
+        0 => alloc::vec![Record::new(0x0001_0000, alloc::vec![
+            (0x0001, classes(&[0x1105])),
+            (0x0004, El::Seq(alloc::vec![
+                El::Seq(alloc::vec![El::Uuid16(0x0100)]),
+                El::Seq(alloc::vec![El::Uuid16(0x0003), El::U8(rfpeer::OPP_CHANNEL)]),
+                El::Seq(alloc::vec![El::Uuid16(0x0008)]),
+            ])),
+            (0x0005, browse()),
+            (0x0009, profile(0x1105, 0x0102)),
+            (0x0100, El::text(b"OBEX Object Push")),
+            (0x0303, El::Seq(alloc::vec![El::U8(0xFF)])),
+        ])],
         _ => Vec::new(),
+    }
+}
+
+/// w25-t: the fake phone's RFCOMM session (tests).
+impl Fake {
+    pub fn phone_rf(&self) -> Option<&RfPeer> {
+        self.conns.iter().find(|c| c.dev == 0).and_then(|c| c.rf.as_ref())
+    }
+
+    /// Starts the phone's push (tests): as the vendor command does.
+    pub fn phone_push(&mut self, ch: u8, n: usize) {
+        let mut p = alloc::vec![ch];
+        p.extend_from_slice(&(n as u16).to_le_bytes());
+        self.command(OP_PHONE_PUSH, &p);
     }
 }
 
