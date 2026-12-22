@@ -74,6 +74,10 @@ pub struct Fake {
     pub acl_in: u64,
     /// Every opcode received, for tests.
     pub seen: Vec<u16>,
+    /// 24-T review 2: the encryption key size answered (16; smaller for the KNOB tests).
+    pub key_size: u8,
+    /// 24-T review 2: Set Connection Encryption is refused with this status (0: accepted).
+    pub encrypt_refusal: u8,
 }
 
 impl Default for Fake {
@@ -84,7 +88,7 @@ impl Default for Fake {
 
 impl Fake {
     pub fn new() -> Fake {
-        Fake { q: VecDeque::new(), now: 0, le_scan: false, next_adv: 0, conns: Vec::new(), next_handle: 0x40, keys: Vec::new(), name: Vec::new(), commands: 0, acl_in: 0, seen: Vec::new() }
+        Fake { q: VecDeque::new(), now: 0, le_scan: false, next_adv: 0, conns: Vec::new(), next_handle: 0x40, keys: Vec::new(), name: Vec::new(), commands: 0, acl_in: 0, seen: Vec::new(), key_size: 16, encrypt_refusal: 0 }
     }
 
     fn at(&mut self, delay: u64, tag: u8, ty: u8, p: Vec<u8>) {
@@ -367,6 +371,16 @@ impl Fake {
                 self.complete(op, &r);
                 let ok = op == hci::USER_CONFIRM_REPLY || op == hci::USER_PASSKEY_REPLY;
                 self.auth_result(p, if ok { 0 } else { hci::ERR_AUTH_FAILURE });
+            }
+            hci::SET_CONN_ENCRYPT if self.encrypt_refusal != 0 => {
+                let st = self.encrypt_refusal;
+                self.status(op, st);
+            }
+            hci::READ_ENC_KEY_SIZE => {
+                let mut r = alloc::vec![0u8];
+                r.extend_from_slice(&p[..2.min(p.len())]);
+                r.push(self.key_size);
+                self.complete(op, &r);
             }
             hci::SET_CONN_ENCRYPT => {
                 self.status(op, 0);

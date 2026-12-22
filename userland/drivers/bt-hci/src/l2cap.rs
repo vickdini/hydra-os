@@ -32,6 +32,8 @@ pub const CR_PENDING: u16 = 1;
 pub const CR_BAD_PSM: u16 = 2;
 pub const CR_SEC_BLOCK: u16 = 3;
 pub const CR_NO_MEM: u16 = 4;
+/// The source CID is already in use (a repeated Connection Request).
+pub const CR_SCID_IN_USE: u16 = 7;
 
 /// Configuration option: MTU.
 pub const OPT_MTU: u8 = 0x01;

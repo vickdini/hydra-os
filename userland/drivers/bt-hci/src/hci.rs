@@ -63,6 +63,8 @@ pub const READ_BUFFER_SIZE: u16 = op(4, 0x0005);
 pub const READ_BD_ADDR: u16 = op(4, 0x0009);
 // Status (OGF 5)
 pub const READ_RSSI: u16 = op(5, 0x0005);
+/// 24-T review 2: the encryption key size of a link (KNOB).
+pub const READ_ENC_KEY_SIZE: u16 = op(5, 0x0008);
 // LE (OGF 8)
 pub const LE_SET_EVENT_MASK: u16 = op(8, 0x0001);
 pub const LE_READ_BUFFER_SIZE: u16 = op(8, 0x0002);

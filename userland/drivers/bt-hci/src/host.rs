@@ -87,6 +87,14 @@ pub const CONNS_MAX: usize = 16;
 /// A link that is not up this long after it was asked for is forgotten (ms; a page takes
 /// at most about 5 s, the controller's connection accept timeout about 20 s).
 const CONN_STALE_MS: u64 = 30000;
+/// 24-T review 2: link slots kept for our own connects, and the count of links above which
+/// only devices with a stored key may connect to us.
+pub const CONNS_OUT_RESERVE: usize = 2;
+pub const CONNS_OPEN_MAX: usize = 12;
+/// 24-T review 2 (KNOB): the smallest encryption key accepted (bytes; Linux's
+/// `min_enc_key_size`), and the size high and FIPS security need.
+pub const ENC_KEY_MIN: u8 = 7;
+pub const ENC_KEY_FULL: u8 = 16;
 /// The most ACL packets queued for the controller.
 const ACLQ_MAX: usize = 256;
 const EACCES: i32 = 13;
@@ -105,6 +113,18 @@ pub fn link_level(authenticated: bool, encrypted: bool, key_ty: Option<u8>) -> u
         Some(0x05) => 3,
         Some(0x08) => 4,
         _ => 2,
+    }
+}
+
+/// 24-T review 2 (KNOB): [`link_level`] with the encryption key's size: unknown or below
+/// [`ENC_KEY_MIN`] bytes is level 1, below [`ENC_KEY_FULL`] at most level 2.
+pub fn link_level_sized(authenticated: bool, encrypted: bool, key_ty: Option<u8>, key_size: Option<u8>) -> u8 {
+    let base = link_level(authenticated, encrypted, key_ty);
+    match key_size {
+        _ if base <= 1 => 1,
+        Some(s) if s >= ENC_KEY_FULL => base,
+        Some(s) if s >= ENC_KEY_MIN => base.min(2),
+        _ => 1,
     }
 }
 
@@ -365,16 +385,27 @@ pub struct Conn {
     pub enc_pending: bool,
     /// An authentication with MITM protection was asked for on this link.
     pub mitm_tried: bool,
+    /// 24-T review 2 (KNOB): the encryption key's size, once read after encryption.
+    pub key_size: Option<u8>,
+    /// A Read Encryption Key Size is out.
+    pub ks_pending: bool,
+    /// A link key for this link only (the key table was full of bonded keys).
+    pub link_key: Option<LinkKey>,
 }
 
 impl Conn {
     fn new(handle: u16, addr: Bdaddr, outgoing: bool, now: u64) -> Conn {
-        Conn { handle, addr, up: false, outgoing, pairing: None, encrypted: false, authenticated: false, announced: false, rx: l2cap::Rx::default(), ident: 1, idle_since: None, disc_reply: Vec::new(), created: now, key_ty: None, want_mitm: false, auth_pending: false, enc_pending: false, mitm_tried: false }
+        Conn { handle, addr, up: false, outgoing, pairing: None, encrypted: false, authenticated: false, announced: false, rx: l2cap::Rx::default(), ident: 1, idle_since: None, disc_reply: Vec::new(), created: now, key_ty: None, want_mitm: false, auth_pending: false, enc_pending: false, mitm_tried: false, key_size: None, ks_pending: false, link_key: None }
     }
 
     /// The security level this link gives now.
     pub fn level(&self) -> u8 {
-        link_level(self.authenticated, self.encrypted, self.key_ty)
+        link_level_sized(self.authenticated, self.encrypted, self.key_ty, self.key_size)
+    }
+
+    /// Authentication and encryption are done and the key size known.
+    pub fn settled(&self) -> bool {
+        self.authenticated && self.encrypted && !self.auth_pending && !self.ks_pending && self.key_size.is_some()
     }
 }
 
@@ -385,6 +416,8 @@ pub struct LinkKey {
     pub ty: u8,
     pub val: [u8; 16],
     pub pin_len: u8,
+    /// 24-T review 2: a bond (loaded from bluetoothd or stored with bonding): never evicted.
+    pub bonded: bool,
 }
 
 /// A discovery.
@@ -772,12 +805,22 @@ impl Host {
         for a in stale {
             self.conn_failed(a, hci::ERR_CONN_TIMEOUT);
         }
-        let late: Vec<u32> = self.socks.iter().filter_map(|(id, s)| match &s.kind {
-            Kind::L2(l) if matches!(l.state, L2State::Link | L2State::Secure | L2State::Connecting | L2State::Config) && now >= l.deadline => Some(*id),
+        let late: Vec<(u32, bool)> = self.socks.iter().filter_map(|(id, s)| match &s.kind {
+            Kind::L2(l) if matches!(l.state, L2State::Link | L2State::Secure | L2State::Connecting | L2State::Config) && now >= l.deadline => Some((*id, l.state == L2State::Secure && l.incoming)),
             _ => None,
         }).collect();
-        for id in late {
-            self.l2_fail(id, ETIMEDOUT);
+        for (id, incoming_secure) in late {
+            if incoming_secure {
+                // (24-T review 2: the peer's pending request gets its answer, the listener
+                // never sees the channel)
+                if let Some(l) = self.l2_mut(id) {
+                    let (h, scid, dcid, ident) = (l.handle, l.scid, l.dcid, l.ident);
+                    self.l2_sig(h, l2cap::CONN_RSP, ident, &l2cap::conn_rsp(scid, dcid, l2cap::CR_SEC_BLOCK, 0));
+                }
+                self.l2_drop_child(id);
+            } else {
+                self.l2_fail(id, ETIMEDOUT);
+            }
         }
     }
 
@@ -872,7 +915,8 @@ impl Host {
                 // (24-T review 1, m1: never a debug key; no key without MITM protection for a
                 // link that needs it: the peer then pairs again, with it)
                 let want_mitm = self.conn_by_addr(&addr).is_some_and(|c| c.want_mitm);
-                match self.keys.iter().find(|k| k.addr == addr).copied() {
+                let link_only = self.conn_by_addr(&addr).and_then(|c| c.link_key);
+                match self.keys.iter().find(|k| k.addr == addr).copied().or(link_only) {
                     Some(k) if k.ty != KEY_DEBUG && (!want_mitm || key_authenticated(k.ty)) && !self.conn_by_addr(&addr).is_some_and(|c| c.pairing.is_some_and(|x| x.sock.is_some())) => {
                         let mut q = Vec::from(&addr[..]);
                         q.extend_from_slice(&k.val);
@@ -888,21 +932,33 @@ impl Host {
                 let addr: Bdaddr = bytes(p, 0);
                 let val: [u8; 16] = bytes(p, 6);
                 let ty = p.get(22).copied().unwrap_or(0);
-                let key = LinkKey { addr, ty, val, pin_len: 0 };
                 self.keys.retain(|k| k.addr != addr);
                 // (24-T review 1, m1: a debug key is used for this link only: not kept, and
                 // bluetoothd told not to store it; m2: at most KEYS_MAX keys)
                 let debug = ty == KEY_DEBUG;
-                if !debug {
-                    if self.keys.len() >= KEYS_MAX {
-                        self.keys.remove(0);
+                let bonding = !debug && (self.settings & m::S_BONDABLE != 0 || self.conn_by_addr(&addr).is_some_and(|c| c.pairing.is_some_and(|x| x.sock.is_some())));
+                let key = LinkKey { addr, ty, val, pin_len: 0, bonded: bonding };
+                let mut kept = !debug;
+                if kept && self.keys.len() >= KEYS_MAX {
+                    // (24-T review 2: a bond is never evicted; full of bonds, the key serves
+                    // this link only)
+                    match self.keys.iter().position(|k| !k.bonded) {
+                        Some(i) => {
+                            self.keys.remove(i);
+                        }
+                        None => kept = false,
                     }
+                    if !kept {
+                        self.say(alloc::format!("{}: key table full of bonds: key used for this link only", hci::addr_text(&addr)));
+                    }
+                }
+                if kept {
                     self.keys.push(key);
                 }
                 if let Some(c) = self.conn_by_addr_mut(&addr) {
                     c.key_ty = Some(ty);
+                    c.link_key = if kept || debug { None } else { Some(key) };
                 }
-                let bonding = !debug && (self.settings & m::S_BONDABLE != 0 || self.conn_by_addr(&addr).is_some_and(|c| c.pairing.is_some_and(|x| x.sock.is_some())));
                 let mut q = Vec::with_capacity(26);
                 q.push(bonding as u8);
                 q.extend_from_slice(&m::addr_info(&addr, m::ADDR_BREDR));
@@ -966,8 +1022,14 @@ impl Host {
                 if let Some(c) = self.conn_mut(h) {
                     c.encrypted = on;
                     c.enc_pending = false;
+                    c.key_size = None;
                 }
-                self.secure_done(h, !on);
+                // (24-T review 2, KNOB: the key's size before the link counts as encrypted)
+                if on {
+                    self.read_key_size(h);
+                } else {
+                    self.secure_done(h, true);
+                }
             }
             hci::EV_LE_META => {
                 if p.first() == Some(&hci::LE_ADV_REPORT) {
@@ -1025,6 +1087,14 @@ impl Host {
                 let h = u16_at(&c.params, 0);
                 self.auth_complete(h, status);
             }
+            // (24-T review 2: a refused encryption fails the channels waiting for it)
+            hci::SET_CONN_ENCRYPT => {
+                let h = u16_at(&c.params, 0);
+                if let Some(c) = self.conn_mut(h) {
+                    c.enc_pending = false;
+                }
+                self.secure_done(h, true);
+            }
             hci::REMOTE_NAME_REQ => {
                 let addr: Bdaddr = bytes(&c.params, 0);
                 self.name_failed(addr);
@@ -1053,7 +1123,9 @@ impl Host {
             let addr: Bdaddr = bytes(&c.params, 0);
             self.conn_failed(addr, hci::ERR_PAGE_TIMEOUT);
         }
-        let _ = ret;
+        if c.opcode == hci::READ_ENC_KEY_SIZE {
+            self.key_size_done(u16_at(&c.params, 0), status, ret);
+        }
         match c.why {
             Why::None | Why::Raw => {}
             Why::InitStage2 => self.init_stage2(),
@@ -1569,6 +1641,9 @@ impl Host {
         self.mgmt_event(m::EV_DEVICE_CONNECTED, 0, &q, None);
         self.say(alloc::format!("{}: connected (handle {:#x})", hci::addr_text(&addr), h));
         self.cmd(hci::READ_REMOTE_FEATURES, &h.to_le_bytes(), Why::None);
+        if self.conns[idx].encrypted {
+            self.read_key_size(h);
+        }
         // L2CAP sockets waiting for this link
         let waiting: Vec<u32> = self.socks.iter().filter_map(|(id, s)| match &s.kind {
             Kind::L2(l) if l.state == L2State::Link && l.dst == addr => Some(*id),
@@ -1619,8 +1694,13 @@ impl Host {
             return;
         }
         // (24-T review 1, m3: one entry per address, and a bounded number of them)
+        // (24-T review 2: CONNS_OUT_RESERVE slots stay for our own connects, and above
+        // CONNS_OPEN_MAX links only bonded devices get one)
         let known = self.conns.iter().position(|c| c.addr == addr);
-        if known.is_some_and(|i| self.conns[i].up) || (known.is_none() && self.conns.len() >= CONNS_MAX) {
+        let n = self.conns.len();
+        let bonded = self.keys.iter().any(|k| k.addr == addr);
+        let no_room = n >= CONNS_MAX - CONNS_OUT_RESERVE || (n >= CONNS_OPEN_MAX && !bonded);
+        if known.is_some_and(|i| self.conns[i].up) || (known.is_none() && no_room) {
             let mut q = Vec::from(&addr[..]);
             q.push(hci::ERR_REJ_LIMITED_RESOURCES);
             self.cmd(hci::REJECT_CONN, &q, Why::None);
@@ -1810,6 +1890,35 @@ impl Host {
         self.secure_done(h, status != 0);
     }
 
+    /// 24-T review 2 (KNOB): asks link `h`'s encryption key size; until it is known the
+    /// link is level 1.
+    fn read_key_size(&mut self, h: u16) {
+        let Some(c) = self.conn_mut(h) else { return };
+        c.key_size = None;
+        c.ks_pending = true;
+        self.cmd(hci::READ_ENC_KEY_SIZE, &h.to_le_bytes(), Why::None);
+    }
+
+    /// The key size of link `h` is known (or could not be read): a key below
+    /// [`ENC_KEY_MIN`] bytes ends the link (as Linux's `l2cap_check_enc_key_size`), and the
+    /// channels waiting for its security go on or fail.
+    fn key_size_done(&mut self, h: u16, status: u8, ret: &[u8]) {
+        let Some(c) = self.conn_mut(h) else { return };
+        c.ks_pending = false;
+        let size = if status == 0 && ret.len() >= 4 && u16_at(ret, 1) == h { ret[3] } else { 0 };
+        c.key_size = Some(size);
+        if size < ENC_KEY_MIN {
+            let addr = c.addr;
+            self.say(alloc::format!("{}: encryption key of {} byte(s) refused: disconnecting", hci::addr_text(&addr), size));
+            let mut p = Vec::from(&h.to_le_bytes()[..]);
+            p.push(hci::ERR_AUTH_FAILURE);
+            self.cmd(hci::DISCONNECT, &p, Why::None);
+            self.secure_done(h, true);
+            return;
+        }
+        self.secure_done(h, false);
+    }
+
     /// 24-T review 1 (M3): the security a channel needs (SDP, PSM 1, none at all, as Linux).
     fn need_level(l: &L2) -> u8 {
         if l.psm == 1 { 0 } else { l.sec }
@@ -1852,6 +1961,10 @@ impl Host {
         l.incoming = false;
         l.state = L2State::Secure;
         self.secure_link(h, need);
+        // (24-T review 2: nothing more to ask, e.g. a short encryption key: refused now)
+        if self.conn_mut(h).is_some_and(|c| c.settled() && !c.auth_pending && !c.enc_pending) {
+            self.l2_fail(id, EACCES);
+        }
     }
 
     /// Link `h`'s authentication or encryption changed (`failed`: it failed): the channels
@@ -1859,7 +1972,7 @@ impl Host {
     /// EACCES).
     fn secure_done(&mut self, h: u16, failed: bool) {
         let Some(c) = self.conn_mut(h) else { return };
-        let (level, settled) = (c.level(), c.authenticated && c.encrypted && !c.auth_pending);
+        let (level, settled) = (c.level(), c.settled());
         // (a key without MITM protection where a channel needs it: one more authentication,
         // with MITM, before the channels are refused)
         let retry = settled && !failed && !c.mitm_tried && !c.key_ty.is_some_and(key_authenticated);
@@ -1873,6 +1986,7 @@ impl Host {
                     let Some(l) = self.l2_mut(id) else { continue };
                     let (scid, dcid, ident, imtu) = (l.scid, l.dcid, l.ident, l.imtu);
                     l.state = L2State::Config;
+                    l.conf = 0;
                     self.l2_sig(h, l2cap::CONN_RSP, ident, &l2cap::conn_rsp(scid, dcid, l2cap::CR_SUCCESS, 0));
                     let ci = self.next_ident(h);
                     self.l2_sig(h, l2cap::CONF_REQ, ci, &l2cap::conf_req(dcid, imtu));
@@ -2025,7 +2139,15 @@ impl Host {
     }
 
     fn l2_by_scid(&self, h: u16, scid: u16) -> Option<u32> {
+        if scid == 0 {
+            return None;
+        }
         self.socks.iter().find(|(_, s)| matches!(&s.kind, Kind::L2(l) if l.handle == h && l.scid == scid && !matches!(l.state, L2State::Closed | L2State::Open | L2State::Bound | L2State::Listen))).map(|(id, _)| *id)
+    }
+
+    /// 24-T review 2: channel `scid` of link `h` in state `st` only.
+    fn l2_by_scid_in(&self, h: u16, scid: u16, st: L2State) -> Option<u32> {
+        self.l2_by_scid(h, scid).filter(|id| matches!(self.socks.get(id).map(|s| &s.kind), Some(Kind::L2(l)) if l.state == st))
     }
 
     fn acl_in(&mut self, h: u16, pb: u8, data: &[u8]) {
@@ -2057,6 +2179,12 @@ impl Host {
         match code {
             l2cap::CONN_REQ => {
                 let (psm, rscid) = (l2cap::u16_at(d, 0), l2cap::u16_at(d, 2));
+                // (24-T review 2: one channel per peer source CID of a link)
+                let dup = self.socks.values().any(|s| matches!(&s.kind, Kind::L2(l) if l.handle == h && l.dcid == rscid && !matches!(l.state, L2State::Closed | L2State::Open | L2State::Bound | L2State::Listen)));
+                if dup {
+                    self.l2_sig(h, l2cap::CONN_RSP, ident, &l2cap::conn_rsp(0, rscid, l2cap::CR_SCID_IN_USE, 0));
+                    return;
+                }
                 let listener = self.socks.iter().find(|(_, s)| matches!(&s.kind, Kind::L2(l) if l.state == L2State::Listen && l.psm == psm)).map(|(id, _)| *id);
                 let Some(lid) = listener else {
                     self.l2_sig(h, l2cap::CONN_RSP, ident, &l2cap::conn_rsp(0, rscid, l2cap::CR_BAD_PSM, 0));
@@ -2085,7 +2213,7 @@ impl Host {
                 let imtu = l.imtu;
                 // 24-T review 1 (M3): the listener's security level first
                 let need = Self::need_level(&l);
-                let (level, settled) = self.conns.iter().find(|c| c.up && c.handle == h).map_or((1, false), |c| (c.level(), c.authenticated && c.encrypted));
+                let (level, settled) = self.conns.iter().find(|c| c.up && c.handle == h).map_or((1, false), |c| (c.level(), c.settled()));
                 if need > 1 && level < need {
                     if settled {
                         // (authenticated and encrypted, and still not enough: a key without MITM)
@@ -2117,13 +2245,14 @@ impl Host {
             }
             l2cap::CONN_RSP => {
                 let (dcid, scid, result) = (l2cap::u16_at(d, 0), l2cap::u16_at(d, 2), l2cap::u16_at(d, 4));
-                let Some(id) = self.l2_by_scid(h, scid) else { return };
+                let Some(id) = self.l2_by_scid_in(h, scid, L2State::Connecting) else { return };
                 match result {
                     l2cap::CR_SUCCESS => {
                         let ci = self.next_ident(h);
                         let Some(l) = self.l2_mut(id) else { return };
                         l.dcid = dcid;
                         l.state = L2State::Config;
+                        l.conf = 0;
                         let imtu = l.imtu;
                         self.l2_sig(h, l2cap::CONF_REQ, ci, &l2cap::conf_req(dcid, imtu));
                     }
@@ -2134,7 +2263,8 @@ impl Host {
             }
             l2cap::CONF_REQ => {
                 let (dcid, flags) = (l2cap::u16_at(d, 0), l2cap::u16_at(d, 2));
-                let Some(id) = self.l2_by_scid(h, dcid) else {
+                // (24-T review 2: only a channel in configuration, never one waiting for security)
+                let Some(id) = self.l2_by_scid_in(h, dcid, L2State::Config) else {
                     let mut rej = Vec::from(&2u16.to_le_bytes()[..]); // invalid CID
                     rej.extend_from_slice(&dcid.to_le_bytes());
                     rej.extend_from_slice(&0u16.to_le_bytes());
@@ -2155,7 +2285,7 @@ impl Host {
             }
             l2cap::CONF_RSP => {
                 let (scid, result) = (l2cap::u16_at(d, 0), l2cap::u16_at(d, 4));
-                let Some(id) = self.l2_by_scid(h, scid) else { return };
+                let Some(id) = self.l2_by_scid_in(h, scid, L2State::Config) else { return };
                 if result != 0 {
                     // (our MTU refused: once more without it, at the default)
                     let ci = self.next_ident(h);
@@ -2414,6 +2544,11 @@ impl Host {
             Kind::L2(l) => {
                 if l.state != L2State::Connected {
                     return Err(ENOTCONN);
+                }
+                // (24-T review 2: nothing sent on a channel whose link fell below its level)
+                let level = self.conns.iter().find(|c| c.up && c.handle == l.handle).map_or(1, |c| c.level());
+                if level < Self::need_level(&l) {
+                    return Err(EACCES);
                 }
                 if data.len() > l.omtu as usize {
                     return Err(EMSGSIZE);
@@ -2997,12 +3132,12 @@ impl Host {
                     return;
                 }
                 self.keys.clear();
-                for i in 0..count.min(256) {
+                for i in 0..count.min(KEYS_MAX) {
                     let k = &p[3 + 25 * i..3 + 25 * (i + 1)];
                     if k[6] != m::ADDR_BREDR || k[7] == KEY_DEBUG {
                         continue; // (24-T review 1, m1: debug keys are not used)
                     }
-                    self.keys.push(LinkKey { addr: bytes(k, 0), ty: k[7], val: bytes(k, 8), pin_len: k[24] });
+                    self.keys.push(LinkKey { addr: bytes(k, 0), ty: k[7], val: bytes(k, 8), pin_len: k[24], bonded: true });
                 }
                 let n = self.keys.len();
                 self.say(alloc::format!("{} link key(s) loaded", n));

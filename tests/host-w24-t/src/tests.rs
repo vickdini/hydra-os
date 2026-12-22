@@ -1151,7 +1151,7 @@ fn review1_bounded_keys_sockets_links_and_acl_queue() {
     for i in 2..40 {
         r.inject_event(hci::EV_CONN_REQUEST, &req(i));
     }
-    assert_eq!(r.h.conns.len(), host::CONNS_MAX);
+    assert_eq!(r.h.conns.len(), host::CONNS_OPEN_MAX, "unbonded peers: up to CONNS_OPEN_MAX (24-T review 2)");
     r.run(31000);
     assert!(r.h.conns.is_empty(), "stale links swept");
     // the raw ACL path respects the queue limit
@@ -1177,4 +1177,246 @@ fn review1_bounded_keys_sockets_links_and_acl_queue() {
         }
         assert!(n <= host::SOCKS_MAX);
     }
+}
+
+// -------------------------------------------------------------------------------------
+// 24-T review 2
+// -------------------------------------------------------------------------------------
+
+/// LOAD_LINK_KEYS with `n` keys (addresses `[i, i >> 8, base, 7, 7, 7]`): bonds.
+fn load_keys(r: &mut Rig, n: usize, base: u8) {
+    let mut l = vec![0u8];
+    l.extend_from_slice(&(n as u16).to_le_bytes());
+    for i in 0..n {
+        l.extend_from_slice(&[i as u8, (i >> 8) as u8, base, 7, 7, 7]);
+        l.push(m::ADDR_BREDR);
+        l.push(4);
+        l.extend_from_slice(&[0x22; 16]);
+        l.push(0);
+    }
+    r.mgmt(m::OP_LOAD_LINK_KEYS, &l);
+    r.run(10);
+    r.events();
+}
+
+#[test]
+fn review2_short_encryption_key_ends_the_link() {
+    // the levels: unknown or below 7 bytes nothing, below 16 at most medium
+    assert_eq!(host::link_level_sized(true, true, Some(5), None), 1, "size not known yet");
+    assert_eq!(host::link_level_sized(true, true, Some(5), Some(1)), 1);
+    assert_eq!(host::link_level_sized(true, true, Some(5), Some(7)), 2);
+    assert_eq!(host::link_level_sized(true, true, Some(8), Some(15)), 2);
+    assert_eq!(host::link_level_sized(true, true, Some(5), Some(16)), 3);
+    assert_eq!(host::link_level_sized(true, true, Some(8), Some(16)), 4);
+    // a controller (or a KNOB attacker) settling for a 1-byte key
+    let mut r = Rig::new();
+    bondable(&mut r);
+    r.f.key_size = 1;
+    let s = r.h.open(2, 1, 0, false, false).unwrap();
+    r.h.l2_set_opts(s, 0, 2, 0).unwrap();
+    let _ = r.h.l2_connect(s, fake::DEVICES[1].addr, 0, 25);
+    r.run(1500);
+    assert_eq!(r.h.take_error(s), 13, "EACCES: {:?}", r.h.log);
+    let sent = r.sent();
+    assert!(sent.iter().any(|x| x.0 == 'c' && x.1 == hci::READ_ENC_KEY_SIZE), "the key size is read");
+    assert!(sent.iter().any(|x| x.0 == 'c' && x.1 == hci::DISCONNECT && x.2.get(2) == Some(&hci::ERR_AUTH_FAILURE)), "the link is ended");
+    assert!(!sent.iter().any(|x| x.0 == 's' && x.1 == l2cap::CONN_REQ as u16), "no channel over a short key");
+    assert!(r.h.log.iter().any(|l| l.contains("encryption key of 1 byte")));
+    // 10 bytes: medium is fine, high is not (refused at once, no 20 s wait)
+    let mut r = Rig::new();
+    bondable(&mut r);
+    r.f.key_size = 10;
+    let s = r.h.open(2, 1, 0, false, false).unwrap();
+    r.h.l2_set_opts(s, 0, 2, 0).unwrap();
+    let _ = r.h.l2_connect(s, fake::DEVICES[1].addr, 0, 25);
+    r.run(1500);
+    assert!(r.h.poll(s) & host::POLL_OUT != 0, "{:?}", r.h.log);
+    let (_, st) = pair(&mut r, 0, Some(true));
+    assert_eq!(st, 0);
+    let hi = r.h.open(2, 1, 0, false, false).unwrap();
+    r.h.l2_set_opts(hi, 0, 3, 0).unwrap();
+    let _ = r.h.l2_connect(hi, fake::DEVICES[0].addr, 0, 25);
+    r.run_answering(1500, true);
+    assert_eq!(r.h.take_error(hi), 13, "high needs a 16-byte key: {:?}", r.h.log);
+}
+
+#[test]
+fn review2_refused_encryption_fails_the_waiting_channel() {
+    let mut r = Rig::new();
+    bondable(&mut r);
+    r.f.encrypt_refusal = 0x25; // encryption mode not acceptable
+    let s = r.h.open(2, 1, 0, false, false).unwrap();
+    r.h.l2_set_opts(s, 0, 2, 0).unwrap();
+    let _ = r.h.l2_connect(s, fake::DEVICES[1].addr, 0, 25);
+    r.run(1500);
+    assert_eq!(r.h.take_error(s), 13, "{:?}", r.h.log);
+    let c = r.h.conns.iter().find(|c| c.addr == fake::DEVICES[1].addr).expect("link");
+    assert!(!c.enc_pending, "not waiting forever");
+}
+
+#[test]
+fn review2_l2cap_secure_channels_are_left_alone() {
+    let mut r = Rig::new();
+    bondable(&mut r);
+    let lst = r.h.open(2, 1, 0, true, false).unwrap();
+    r.h.l2_bind(lst, 25, 0, 0).unwrap();
+    r.h.l2_set_opts(lst, 0, 2, 0).unwrap();
+    r.h.l2_listen(lst, 5).unwrap();
+    // the phone: its pairing waits for the user, who never answers
+    let sdp = r.h.open(2, 1, 0, false, false).unwrap();
+    let _ = r.h.l2_connect(sdp, fake::DEVICES[0].addr, 0, 1);
+    r.run(1500);
+    let h = r.handle_of(&fake::DEVICES[0].addr);
+    r.sent();
+    r.inject_sig(h, l2cap::CONN_REQ, 9, &l2cap::conn_req(25, 0x0077));
+    r.run(1);
+    let s = r.sent();
+    let rsp = s.iter().find(|x| x.0 == 's' && x.1 == l2cap::CONN_RSP as u16).expect("pending");
+    assert_eq!(l2cap::u16_at(&rsp.2, 4), l2cap::CR_PENDING);
+    let our = l2cap::u16_at(&rsp.2, 0);
+    let child = r.h.l2_info(lst).unwrap().accept[0];
+    // a configuration request for the channel waiting for security: rejected, nothing set
+    r.inject_sig(h, l2cap::CONF_REQ, 11, &l2cap::conf_req(our, 100));
+    r.inject_sig(h, l2cap::CONF_RSP, 12, &l2cap::conf_rsp(our, 0));
+    r.run(1);
+    let s = r.sent();
+    assert!(s.iter().any(|x| x.0 == 's' && x.1 == l2cap::CMD_REJECT as u16), "{s:?}");
+    let l = r.h.l2_info(child).unwrap();
+    assert_eq!((l.state, l.conf), (host::L2State::Secure, 0));
+    // CID 0 never matches (an outgoing channel waiting for security has none yet)
+    let out = r.h.open(2, 1, 0, false, false).unwrap();
+    r.h.l2_set_opts(out, 0, 2, 0).unwrap();
+    let _ = r.h.l2_connect(out, fake::DEVICES[0].addr, 0, 27);
+    r.run(1);
+    assert_eq!(r.h.l2_info(out).unwrap().scid, 0);
+    r.inject_sig(h, l2cap::CONF_RSP, 13, &l2cap::conf_rsp(0, 0));
+    r.inject_sig(h, l2cap::CONN_RSP, 14, &l2cap::conn_rsp(0x0099, 0, 0, 0));
+    r.run(1);
+    let l = r.h.l2_info(out).unwrap();
+    assert_eq!((l.state, l.conf), (host::L2State::Secure, 0));
+    // the same request again (same peer CID): "source CID in use", no second child
+    r.sent();
+    r.inject_sig(h, l2cap::CONN_REQ, 15, &l2cap::conn_req(25, 0x0077));
+    r.run(1);
+    let s = r.sent();
+    let rsp = s.iter().find(|x| x.0 == 's' && x.1 == l2cap::CONN_RSP as u16).unwrap();
+    assert_eq!(l2cap::u16_at(&rsp.2, 4), l2cap::CR_SCID_IN_USE);
+    assert_eq!(r.h.l2_info(lst).unwrap().accept.len(), 1);
+    // never secured: the peer is told "security block", the listener never sees it
+    r.now += 21000;
+    r.run(1);
+    let s = r.sent();
+    let rsp = s.iter().filter(|x| x.0 == 's' && x.1 == l2cap::CONN_RSP as u16).last().expect("answered at the timeout");
+    assert_eq!(l2cap::u16_at(&rsp.2, 4), l2cap::CR_SEC_BLOCK);
+    assert!(r.h.l2_info(lst).unwrap().accept.is_empty());
+    assert!(r.h.l2_info(child).is_none());
+    assert_eq!(r.h.l2_accept(lst), Err(11));
+}
+
+#[test]
+fn review2_bonds_are_never_evicted() {
+    // LOAD_LINK_KEYS takes at most KEYS_MAX
+    let mut r = Rig::new();
+    bondable(&mut r);
+    load_keys(&mut r, 300, 1);
+    assert_eq!(r.h.keys.len(), host::KEYS_MAX);
+    assert!(r.h.keys.iter().all(|k| k.bonded));
+    // full of bonds: a new pairing's key serves its link only, the bonds stay
+    let (_, st) = pair(&mut r, 1, None);
+    assert_eq!(st, 0, "{:?}", r.h.log);
+    assert_eq!(r.h.keys.len(), host::KEYS_MAX);
+    assert_eq!(r.h.keys[0].addr, [0, 0, 1, 7, 7, 7], "the oldest bond is still there");
+    assert!(!r.h.keys.iter().any(|k| k.addr == fake::DEVICES[1].addr));
+    assert!(r.h.log.iter().any(|l| l.contains("key table full of bonds")));
+    let c = r.h.conns.iter().find(|c| c.addr == fake::DEVICES[1].addr).expect("link");
+    assert!(c.link_key.is_some());
+    r.sent();
+    r.inject_event(hci::EV_LINK_KEY_REQ, &fake::DEVICES[1].addr);
+    r.run(2);
+    assert!(r.sent().iter().any(|x| x.0 == 'c' && x.1 == hci::LINK_KEY_REPLY), "the link's own key is used");
+    // not bondable: keys without bonding make room for each other, never for a bond
+    let mut r = Rig::new();
+    r.power_on();
+    load_keys(&mut r, host::KEYS_MAX - 1, 1);
+    for i in 0..3u8 {
+        let mut p = vec![i, 0, 2, 7, 7, 7];
+        p.extend_from_slice(&[1; 16]);
+        p.push(4);
+        r.inject_event(hci::EV_LINK_KEY_NOTIFY, &p);
+    }
+    assert_eq!(r.h.keys.len(), host::KEYS_MAX);
+    assert_eq!(r.h.keys.iter().filter(|k| k.bonded).count(), host::KEYS_MAX - 1);
+    assert_eq!(r.h.keys.last().unwrap().addr, [2, 0, 2, 7, 7, 7], "the newest non-bond replaced the older");
+}
+
+#[test]
+fn review2_untrusted_socket_cannot_list_connections() {
+    let mut r = Rig::new();
+    r.power_on();
+    let user = r.h.open(1, host::DEV_NONE, host::CH_CONTROL, false, false).unwrap();
+    for op in [m::OP_GET_CONNECTIONS, m::OP_GET_CONN_INFO] {
+        assert!(!m::read_only(op));
+        let p = if op == m::OP_GET_CONN_INFO { addr_info(&fake::DEVICES[0].addr, m::ADDR_BREDR) } else { Vec::new() };
+        r.h.send(user, &m::packet(op, 0, &p)).unwrap();
+        r.run(5);
+        let mut st = None;
+        while let Ok(pkt) = r.h.recv(user, false) {
+            let (code, _, d) = m::parse(&pkt).unwrap();
+            if (code == m::EV_CMD_STATUS || code == m::EV_CMD_COMPLETE) && u16::from_le_bytes([d[0], d[1]]) == op {
+                st = Some(d[2]);
+            }
+        }
+        assert_eq!(st, Some(m::PERMISSION_DENIED), "op {op:#x}");
+    }
+    // a trusted socket (bluetoothd) still gets the list
+    r.mgmt(m::OP_GET_CONNECTIONS, &[]);
+    r.run(5);
+    assert_eq!(Rig::reply(&r.events(), m::OP_GET_CONNECTIONS).map(|x| x.0), Some(m::SUCCESS));
+}
+
+#[test]
+fn review2_link_slots_for_our_connects_and_bonded_peers() {
+    let mut r = Rig::new();
+    bondable(&mut r);
+    load_keys(&mut r, 40, 0x44); // bonds for [i, 0, 0x44, 7, 7, 7]
+    r.mgmt(m::OP_SET_CONNECTABLE, &[1]);
+    r.run(20);
+    let req = |a: [u8; 6]| {
+        let mut p = Vec::from(&a[..]);
+        p.extend_from_slice(&[0x0c, 0x02, 0x5a, 1]);
+        p
+    };
+    for i in 1..=20u8 {
+        r.inject_event(hci::EV_CONN_REQUEST, &req([i, 0x55, 0x55, 0x55, 0x55, 0x55]));
+    }
+    assert_eq!(r.h.conns.len(), host::CONNS_OPEN_MAX, "strangers: up to CONNS_OPEN_MAX");
+    for i in 1..=10u8 {
+        r.inject_event(hci::EV_CONN_REQUEST, &req([i, 0, 0x44, 7, 7, 7]));
+    }
+    assert_eq!(r.h.conns.len(), host::CONNS_MAX - host::CONNS_OUT_RESERVE, "bonded peers: the rest but the reserve");
+    // our own connect still finds a slot
+    r.sent();
+    let s = r.h.open(2, 1, 0, false, false).unwrap();
+    let _ = r.h.l2_connect(s, fake::DEVICES[1].addr, 0, 1);
+    assert_eq!(r.h.conns.len(), host::CONNS_MAX - host::CONNS_OUT_RESERVE + 1);
+    r.run(50);
+    assert!(r.sent().iter().any(|x| x.0 == 'c' && x.1 == hci::CREATE_CONN), "{:?}", r.h.log);
+}
+
+#[test]
+fn review2_no_writes_below_the_channel_level() {
+    let mut r = Rig::new();
+    bondable(&mut r);
+    let s = r.h.open(2, 1, 0, false, false).unwrap();
+    r.h.l2_set_opts(s, 0, 2, 0).unwrap();
+    let _ = r.h.l2_connect(s, fake::DEVICES[1].addr, 0, 25);
+    r.run(1500);
+    assert!(r.h.poll(s) & host::POLL_OUT != 0, "{:?}", r.h.log);
+    assert_eq!(r.h.send(s, b"ok"), Ok(2));
+    let h = r.handle_of(&fake::DEVICES[1].addr);
+    let mut e = vec![0u8];
+    e.extend_from_slice(&h.to_le_bytes());
+    e.push(0);
+    r.inject_event(hci::EV_ENCRYPT_CHANGE, &e);
+    assert_eq!(r.h.send(s, b"no"), Err(13), "EACCES once the link is below the channel's level");
 }

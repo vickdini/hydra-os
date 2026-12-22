@@ -251,7 +251,7 @@ pub const EVENTS: &[u16] = &[
 
 /// Commands an untrusted socket (no `CAP_NET_ADMIN`) may send: they only read.
 pub fn read_only(op: u16) -> bool {
-    matches!(op, OP_READ_VERSION | OP_READ_COMMANDS | OP_READ_INDEX_LIST | OP_READ_INFO | OP_READ_UNCONF_INDEX_LIST | OP_READ_EXT_INDEX_LIST | OP_READ_EXT_INFO | OP_GET_CONNECTIONS | OP_GET_CONN_INFO)
+    matches!(op, OP_READ_VERSION | OP_READ_COMMANDS | OP_READ_INDEX_LIST | OP_READ_INFO | OP_READ_UNCONF_INDEX_LIST | OP_READ_EXT_INDEX_LIST | OP_READ_EXT_INFO)
 }
 
 /// A management packet.
