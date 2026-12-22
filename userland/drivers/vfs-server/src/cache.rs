@@ -330,6 +330,29 @@ impl Cache {
         crate::pcfill::forget_name(dir.ino, name); // wave22 22-C
     }
 
+    /// wave24 24-O review 1: a walk that bypasses the caches (the kernel refused the handle of
+    /// an earlier answer and asks again with `LX_CALL_NOCACHE`) forgets the cached name it
+    /// passes when the cache says something else than zfs-server just did (an invalidation was
+    /// lost): the next ordinary walk then asks zfs-server and fills the entry again, instead of
+    /// every open of the name costing the kernel a refusal and a second call.
+    pub fn forget_if_stale(&self, dir: Node, name: &[u8], fresh: Option<(Node, u64)>) {
+        let Some(old) = self.name_gen(dir, name) else { return };
+        let same = match (old, fresh) {
+            (None, None) => true,
+            // (a generation the entry does not know, 0, is not a difference)
+            (Some((o, og)), Some((f, fg))) => o.ino == f.ino && (og == 0 || og == fg),
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        self.forget_name(dir, name);
+        if let Some((o, _)) = old {
+            // (what was cached about the old object, under its number)
+            self.forget_object(o.ino);
+        }
+    }
+
     /// Forgets every name in `dir`.
     pub fn forget_dir(&self, dir: Node) {
         let cap = self.cap();

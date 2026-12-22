@@ -45,12 +45,16 @@ impl ZfsBackend {
                 let n = Node::new(dir.mnt, i);
                 if cached {
                     CACHE.put_name_gen(t, dir, name, Some((n, g)));
+                } else {
+                    CACHE.forget_if_stale(dir, name, Some((n, g)));
                 }
                 Ok((n, g))
             }
             Err(ENOENT) => {
                 if cached {
                     CACHE.put_name(t, dir, name, None);
+                } else {
+                    CACHE.forget_if_stale(dir, name, None);
                 }
                 Err(ENOENT)
             }
@@ -78,6 +82,10 @@ impl Backend for ZfsBackend {
         let a = zfs::getattr(n.ino)?;
         if !self.nocache {
             CACHE.put_attr(t, n, a);
+        } else if CACHE.attr(n).is_some_and(|c| c.generation != a.generation) {
+            // wave24 24-O review 1: a stale entry the bypassing walk found (see
+            // `Cache::forget_if_stale`)
+            CACHE.forget_attr(n);
         }
         Ok(a)
     }

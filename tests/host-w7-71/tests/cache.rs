@@ -312,3 +312,34 @@ fn names_keep_the_generation_their_lookup_saw() {
     c.put_name_gen(t, n(2), b"a", Some((n(7), 4)));
     assert_eq!(c.name_gen(n(2), b"a"), Some(Some((n(7), 4))));
 }
+
+// wave24 24-O review 1: a walk that bypassed the caches (the kernel refused a handle) forgets
+// the name entry that disagrees with what zfs-server just answered, and what was cached under
+// the old object; an entry that agrees (or knows no generation) stays
+#[test]
+fn a_bypassing_walk_forgets_the_stale_entries_it_finds() {
+    let c = Cache::new(100);
+    let t = c.begin();
+    c.put_name_gen(t, n(2), b"f", Some((n(9), 3)));
+    c.put_attr(t, n(9), Attr { ino: 9, generation: 3, ..Default::default() });
+    c.put_name_gen(t, n(2), b"old", Some((n(7), 0)));
+    c.put_name(t, n(2), b"gone", None);
+    // Agrees: kept
+    c.forget_if_stale(n(2), b"f", Some((n(9), 3)));
+    assert_eq!(c.name_gen(n(2), b"f"), Some(Some((n(9), 3))));
+    // No generation known in the entry: not a difference
+    c.forget_if_stale(n(2), b"old", Some((n(7), 5)));
+    assert_eq!(c.name(n(2), b"old"), Some(Some(n(7))));
+    // The number was given to a new object (generation 4): the name and the old attributes go
+    c.forget_if_stale(n(2), b"f", Some((n(9), 4)));
+    assert_eq!(c.name(n(2), b"f"), None);
+    assert!(c.attr(n(9)).is_none());
+    // A negative entry for a name that exists now, and a name that went away
+    c.forget_if_stale(n(2), b"gone", Some((n(11), 1)));
+    assert_eq!(c.name(n(2), b"gone"), None);
+    c.forget_if_stale(n(2), b"old", None);
+    assert_eq!(c.name(n(2), b"old"), None);
+    // Nothing cached: nothing happens
+    c.forget_if_stale(n(2), b"never", None);
+    assert_eq!(c.name(n(2), b"never"), None);
+}
