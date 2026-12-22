@@ -47,6 +47,8 @@ pub struct RfPeer {
     pub received: u32,
     /// The push's end (tests).
     pub push_result: Option<PushState>,
+    /// Channels we sent DISC on.
+    closing: Vec<u8>,
 }
 
 impl RfPeer {
@@ -158,12 +160,16 @@ impl RfPeer {
                 self.say(alloc::format!("fake phone: RFCOMM channel {} open (Object Push server)", dlci >> 1));
             }
             rf::UA => {
+                // (the answer to our SABM; one to our DISC finds no channel: nothing to do)
                 let mut start = None;
-                if let Some(d) = self.dlcs.iter_mut().find(|d| d.dlci == dlci) {
-                    d.open = true;
-                    if let App::Client(c) = &mut d.app {
-                        start = Some(c.start());
+                match self.dlcs.iter_mut().find(|d| d.dlci == dlci && !d.open) {
+                    Some(d) => {
+                        d.open = true;
+                        if let App::Client(c) = &mut d.app {
+                            start = Some(c.start());
+                        }
                     }
+                    None => return out,
                 }
                 out.push(self.mcc(true, rf::MCC_MSC, &rf::msc(dlci, rf::V24)));
                 if let Some(s) = start {
@@ -212,10 +218,9 @@ impl RfPeer {
                             if matches!(st, PushState::Done | PushState::Failed(_)) && self.push_result.is_none() {
                                 self.push_result = Some(st);
                                 self.say(alloc::format!("fake phone: push ended: {:?}", st));
-                                if st == PushState::Done || matches!(st, PushState::Failed(_)) {
-                                    let cmd = self.cmd(dlci, rf::DISC);
-                                    out.push(cmd);
-                                }
+                                let cmd = self.cmd(dlci, rf::DISC);
+                                out.push(cmd);
+                                self.closing.push(dlci);
                             }
                         }
                     }
@@ -224,6 +229,8 @@ impl RfPeer {
                     out.extend(self.send(dlci, &r));
                 }
                 out.extend(self.flush(dlci));
+                let closing = core::mem::take(&mut self.closing);
+                self.dlcs.retain(|d| !closing.contains(&d.dlci));
             }
             _ => {}
         }

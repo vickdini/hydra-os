@@ -19,13 +19,18 @@
 #      service then refuses it unless the boot word btanyfw is given).
 #   3. Writes /usr/lib/hydra-bluetooth/installed (this script's mark and the packages it
 #      installed: "package bluez", "package bluedevil", "package linux-firmware-realtek").
+#   3b. (25-T, step 2) bluez-obexd (file transfer: KDE's "Send file" and receiving),
+#      libspa-0.2-bluetooth (PipeWire's Bluetooth audio: headphones and speakers as sound
+#      devices, A2DP with AVRCP volume) and a WirePlumber drop-in that keeps Bluetooth audio
+#      to A2DP (/etc/wireplumber/wireplumber.conf.d/90-hydra-bluetooth.conf: Hydra has no
+#      SCO audio yet, so the hands-free profiles stay off; marked, taken out by --remove).
 #   4. On a running Hydra with the system bus up: starts bluetoothd now (through
 #      hydra-session's supervisor) and shows `bluetoothctl show`. The icon is in the tray
 #      after logging in again.
 #
 # Usage: bash install-bluetooth.sh [--remove]
 # --remove: removes what this script installed (as /usr/lib/hydra-bluetooth/installed says):
-# bluedevil and bluez (only if this script installed them; the firmware stays: the Wi-Fi
+# bluedevil, bluez-obexd, libspa-0.2-bluetooth and bluez (only if this script installed them; the firmware stays: the Wi-Fi
 # driver needs it). apt is asked first (apt-get -s): if more packages than those would go,
 # nothing is removed. bluetoothd is stopped first.
 # The last line is HYDRA-BLUETOOTH OK (or FAILED with the reason); every step that fails
@@ -74,11 +79,38 @@ unset_name() {
     [ -f $CONF ] && grep -qF "$NAME_MARK" $CONF && drop_name
     true
 }
+# 25-T: WirePlumber's Bluetooth roles (A2DP only: no SCO audio on Hydra yet, so no HFP/HSP)
+WP=/etc/wireplumber/wireplumber.conf.d/90-hydra-bluetooth.conf
+WP_MARK="# hydra-bluetooth: written by tools/bluetooth/install-bluetooth.sh (25-T)"
+set_wp() {
+    if [ -f $WP ] && ! grep -qF "$WP_MARK" $WP; then
+        say "$WP is someone else's: kept"
+        return 0
+    fi
+    mkdir -p "$(dirname $WP)" || fail "cannot create $(dirname $WP)"
+    cat >$WP.new <<WPEOF || fail "cannot write $WP"
+$WP_MARK
+# Bluetooth audio over A2DP (and AVRCP): the hands-free profiles need SCO audio, which
+# Hydra's Bluetooth service does not carry yet (docs/bluetooth-plan.md).
+monitor.bluez.properties = {
+  bluez5.roles = [ a2dp_sink a2dp_source ]
+  bluez5.hfphsp-backend = "none"
+}
+WPEOF
+    mv $WP.new $WP || fail "cannot write $WP"
+    say "WirePlumber: Bluetooth audio over A2DP ($WP; from the next login, or: systemctl --user restart wireplumber)"
+}
+unset_wp() {
+    [ -f $WP ] && grep -qF "$WP_MARK" $WP && rm -f $WP
+    true
+}
 bluez_up() { dbus-send --system --print-reply --dest=org.bluez / org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; }
 
 if [ "${1:-}" = "--remove" ]; then
     pkgs=""
     recorded "package bluedevil" && installed bluedevil && pkgs="bluedevil"
+    recorded "package bluez-obexd" && installed bluez-obexd && pkgs="$pkgs bluez-obexd"
+    recorded "package libspa-0.2-bluetooth" && installed libspa-0.2-bluetooth && pkgs="$pkgs libspa-0.2-bluetooth"
     recorded "package bluez" && installed bluez && pkgs="$pkgs bluez"
     pkgs=${pkgs# }
     if [ -n "$pkgs" ]; then
@@ -111,6 +143,7 @@ if [ "${1:-}" = "--remove" ]; then
     fi
     installed bluez && ! recorded "package bluez" && say "bluez kept (it was there before this script)"
     unset_name
+    unset_wp
     rm -f $D/installed || fail "could not remove $D/installed"
     rmdir $D 2>/dev/null
     echo "HYDRA-BLUETOOTH OK (removed)"
@@ -118,7 +151,7 @@ if [ "${1:-}" = "--remove" ]; then
 fi
 
 ours=""
-for p in bluez bluedevil linux-firmware-realtek; do
+for p in bluez bluedevil bluez-obexd libspa-0.2-bluetooth linux-firmware-realtek; do
     recorded "package $p" && ours="$ours
 package $p"
 done
@@ -129,6 +162,8 @@ trap 'rm -rf "$T"' EXIT
 want=""
 installed bluez || want="bluez"
 installed bluedevil || want="$want bluedevil"
+installed bluez-obexd || want="$want bluez-obexd"
+installed libspa-0.2-bluetooth || want="$want libspa-0.2-bluetooth"
 fw_there() { [ -e $FW/rtl8821c_fw.bin ] || [ -e $FW/rtl8821c_fw.bin.zst ]; }
 fw_there || installed linux-firmware-realtek || want="$want linux-firmware-realtek"
 want=${want# }
@@ -150,7 +185,7 @@ if [ -n "$want" ]; then
 package $p"
     done
 else
-    say "bluez and bluedevil are installed already"
+    say "bluez, bluedevil, bluez-obexd and libspa-0.2-bluetooth are installed already"
 fi
 [ -x /usr/libexec/bluetooth/bluetoothd ] || fail "no /usr/libexec/bluetooth/bluetoothd"
 command -v bluetoothctl >/dev/null || fail "no bluetoothctl"
@@ -182,6 +217,8 @@ for pair in "rtl8821c_fw.bin $FW_SHA" "rtl8821c_config.bin $CFG_SHA"; do
 done
 
 set_name
+set_wp
+[ -x /usr/libexec/bluetooth/obexd ] || say "WARNING: no /usr/libexec/bluetooth/obexd (file transfer stays off)"
 
 # 3. the mark
 {

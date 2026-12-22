@@ -535,6 +535,9 @@ pub struct Host {
     pub rfkill_changed: bool,
     /// w25-t: RFCOMM sessions.
     pub rf_sessions: Vec<RfSession>,
+    /// w25-t: BR/EDR devices that may connect while the adapter is not connectable
+    /// (`ADD_DEVICE` action 1: bluetoothd adds its bonded devices).
+    pub accept_list: Vec<Bdaddr>,
 }
 
 impl Default for Host {
@@ -618,6 +621,7 @@ impl Host {
             power_wait: Vec::new(),
             rfkill_changed: false,
             rf_sessions: Vec::new(),
+            accept_list: Vec::new(),
         }
     }
 
@@ -1231,7 +1235,8 @@ impl Host {
             return 0;
         }
         let mut b = 0;
-        if self.settings & m::S_CONNECTABLE != 0 {
+        // (w25-t: devices bluetoothd lets in with ADD_DEVICE keep page scan on, as Linux)
+        if self.settings & m::S_CONNECTABLE != 0 || !self.accept_list.is_empty() {
             b |= 2;
         }
         if self.settings & m::S_DISCOVERABLE != 0 {
@@ -1709,7 +1714,7 @@ impl Host {
         let addr: Bdaddr = bytes(p, 0);
         let class: [u8; 3] = bytes(p, 6);
         let link = p.get(9).copied().unwrap_or(1);
-        if link != 1 || !self.powered() || self.settings & m::S_CONNECTABLE == 0 {
+        if link != 1 || !self.powered() || (self.settings & m::S_CONNECTABLE == 0 && !self.accept_list.contains(&addr)) {
             let mut q = Vec::from(&addr[..]);
             q.push(hci::ERR_REJ_BAD_ADDR);
             self.cmd(hci::REJECT_CONN, &q, Why::None);
@@ -3255,6 +3260,21 @@ impl Host {
                     if let Some(d) = self.devices.iter_mut().find(|d| d.addr == a && d.ty == t) {
                         d.name_known = known;
                     }
+                }
+                // w25-t: the accept list (BR/EDR, action 1 "allow incoming connection")
+                let before = self.accept_list.len();
+                if op == m::OP_ADD_DEVICE && t == m::ADDR_BREDR && p.get(7) == Some(&1) && !self.accept_list.contains(&a) && self.accept_list.len() < KEYS_MAX {
+                    self.accept_list.push(a);
+                }
+                if op == m::OP_REMOVE_DEVICE {
+                    if a == [0; 6] {
+                        self.accept_list.clear();
+                    } else {
+                        self.accept_list.retain(|x| *x != a);
+                    }
+                }
+                if (before == 0) != self.accept_list.is_empty() && self.powered() {
+                    self.write_scan(Why::None);
                 }
                 self.mgmt_complete(sock, op, 0, m::SUCCESS, &m::addr_info(&a, t));
             }

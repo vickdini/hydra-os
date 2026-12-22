@@ -126,6 +126,9 @@ pub struct Fake {
     logged_media: u64,
     /// w25-t: the phone's push waiting for its link (host channel, size).
     phone_push: Option<(u8, usize)>,
+    /// w25-t: a device without a link key takes the one the host offers (the service sets
+    /// this: its fake forgets pairings at every boot, bluetoothd does not).
+    pub adopt_keys: bool,
 }
 
 impl Default for Fake {
@@ -136,7 +139,7 @@ impl Default for Fake {
 
 impl Fake {
     pub fn new() -> Fake {
-        Fake { q: VecDeque::new(), now: 0, le_scan: false, next_adv: 0, conns: Vec::new(), next_handle: 0x40, keys: Vec::new(), name: Vec::new(), commands: 0, acl_in: 0, seen: Vec::new(), key_size: 16, encrypt_refusal: 0, sink: Sink::default(), log: Vec::new(), logged_media: 0, phone_push: None }
+        Fake { q: VecDeque::new(), now: 0, le_scan: false, next_adv: 0, conns: Vec::new(), next_handle: 0x40, keys: Vec::new(), name: Vec::new(), commands: 0, acl_in: 0, seen: Vec::new(), key_size: 16, encrypt_refusal: 0, sink: Sink::default(), log: Vec::new(), logged_media: 0, phone_push: None, adopt_keys: false }
     }
 
     fn at(&mut self, delay: u64, tag: u8, ty: u8, p: Vec<u8>) {
@@ -373,7 +376,14 @@ impl Fake {
                 self.complete(op, &r);
                 if let Some(i) = Self::dev_of(p) {
                     let key: [u8; 16] = core::array::from_fn(|k| p.get(6 + k).copied().unwrap_or(0));
-                    let ok = self.keys.iter().any(|x| x.0 == i && x.1 == key);
+                    let mut ok = self.keys.iter().any(|x| x.0 == i && x.1 == key);
+                    // w25-t: the service's fake starts afresh at every boot while bluetoothd
+                    // keeps its pairings: a device without a key takes the host's (as if it
+                    // had remembered it)
+                    if !ok && self.adopt_keys && !self.keys.iter().any(|x| x.0 == i) {
+                        self.keys.push((i, key));
+                        ok = true;
+                    }
                     if let Some(ci) = self.conn_dev(i) {
                         let h = self.conns[ci].handle;
                         let mut a = alloc::vec![if ok { 0 } else { hci::ERR_PIN_OR_KEY_MISSING }];

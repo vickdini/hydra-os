@@ -81,7 +81,14 @@ start_bluetoothd() {
         if ! mkdir "$lock" 2>/dev/null; then
             ino=$(stat -c %i "$lock" 2>/dev/null)
             p=$(cat "$lock/pid" 2>/dev/null)
-            if [ -n "$p" ]; then
+            # (25-T: /run outlives a reboot on Hydra: a lock from before this boot is stale,
+            # whatever its pid is now; with the same start order that pid is often this
+            # boot's own hydra-session, which kept bluetoothd from starting)
+            up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+            made=$(stat -c %Y "$lock/pid" 2>/dev/null || stat -c %Y "$lock" 2>/dev/null || echo 0)
+            if [ -n "$up" ] && [ "$made" -lt $(( $(date +%s) - up - 5 )) ]; then
+                : # (stale: taken over below)
+            elif [ -n "$p" ]; then
                 # (24-T review 2: a live pid that is still a hydra-session supervisor, not a
                 # reused pid; no /proc to tell: taken as live)
                 if kill -0 "$p" 2>/dev/null; then

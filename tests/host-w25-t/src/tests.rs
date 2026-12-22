@@ -606,3 +606,80 @@ fn rfcomm_send_below_security_level_fails() {
     assert_ne!(r.h.take_error(s), 0);
 }
 
+
+// -------------------------------------------------------------------------------------
+// LE pairing cryptography: the specification's sample data (Core Vol 3 Part H Appendix D)
+// -------------------------------------------------------------------------------------
+
+use crate::smpcrypto as sc;
+
+fn hex<const N: usize>(s: &str) -> [u8; N] {
+    let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    assert_eq!(s.len(), 2 * N, "{s}");
+    core::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+}
+
+#[test]
+fn smp_legacy_c1_s1_and_ah() {
+    // c1 (Vol 3 Part H 2.2.3): values as written there, most significant octet first
+    let k = [0u8; 16];
+    let r = sc::be(&hex::<16>("5783D52156AD6F0E6388274EC6702EE0"));
+    let preq = sc::be(&hex::<7>("07071000000101"));
+    let pres = sc::be(&hex::<7>("05000800000302"));
+    let ia = sc::be(&hex::<6>("A1A2A3A4A5A6"));
+    let ra = sc::be(&hex::<6>("B1B2B3B4B5B6"));
+    let c = sc::c1(&k, &r, &preq, &pres, 1, &ia, 0, &ra);
+    assert_eq!(sc::be(&c), hex::<16>("1e1e3fef878988ead2a74dc5bef13b86"));
+    // s1 (2.2.4)
+    let r1 = sc::be(&hex::<16>("000F0E0D0C0B0A091122334455667788"));
+    let r2 = sc::be(&hex::<16>("010203040506070899AABBCCDDEEFF00"));
+    assert_eq!(sc::be(&sc::s1(&k, &r1, &r2)), hex::<16>("9a1fe1f0e8b0f49b5b4216ae796da062"));
+    // ah (as BlueZ's unit test: IRK and prand in SMP order)
+    let irk = hex::<16>("cdcc72dd868ccdce22fda121097d7d45");
+    assert_eq!(sc::ah(&irk, &[0x63, 0xf5, 0x69]), [0xda, 0x48, 0x19]);
+    assert!(sc::rpa_matches(&irk, &[0xda, 0x48, 0x19, 0x63, 0xf5, 0x69]));
+    assert!(!sc::rpa_matches(&irk, &[0xdb, 0x48, 0x19, 0x63, 0xf5, 0x69]));
+}
+
+#[test]
+fn smp_secure_connections_f4_f5_f6_g2() {
+    let u = hex::<32>("20b003d2 f297be2c 5e2c83a7 e9f9a5b9 eff49111 acf4fddb cc030148 0e359de6");
+    let v = hex::<32>("55188b3d 32f6bb9a 900afcfb eed4e72a 59cb9ac2 f19d7cfb 6b4fdd49 f47fc5fd");
+    let x = hex::<16>("d5cb8454 d177733e ffffb2ec 712baeab");
+    assert_eq!(sc::f4(&u, &v, &x, 0), hex::<16>("f2c916f1 07a9bd1c f1eda1be a974872d"));
+    let w = hex::<32>("ec0234a3 57c8ad05 341010a6 0a397d9b 99796b13 b4f866f1 868d34f3 73bfa698");
+    let n1 = hex::<16>("d5cb8454 d177733e ffffb2ec 712baeab");
+    let n2 = hex::<16>("a6e8e7cc 25a75f6e 216583f7 ff3dc4cf");
+    let a1 = hex::<7>("00561237 37bfce");
+    let a2 = hex::<7>("00a71370 2dcfc1");
+    let (mac, ltk) = sc::f5(&w, &n1, &n2, &a1, &a2);
+    assert_eq!(mac, hex::<16>("2965f176 a1084a02 fd3f6a20 ce636e20"));
+    assert_eq!(ltk, hex::<16>("69867911 69d7cd23 980522b5 94750a38"));
+    let r = hex::<16>("12a3343b b453bb54 08da42d2 0c2d0fc8");
+    assert_eq!(sc::f6(&mac, &n1, &n2, &r, &[0x01, 0x01, 0x02], &a1, &a2), hex::<16>("e3c47398 9cd0e8c5 d26c0b09 da958f61"));
+    let y = hex::<16>("a6e8e7cc 25a75f6e 216583f7 ff3dc4cf");
+    assert_eq!(sc::g2(&u, &v, &x, &y), 0x2f9ed5ba % 1_000_000);
+}
+
+#[test]
+fn smp_p256_ecdh_both_ways_and_bad_points() {
+    let mut ra = [7u8; 32];
+    ra[0] = 0x11;
+    let mut rb = [9u8; 32];
+    rb[0] = 0x22;
+    let a = sc::KeyPair::from_random(&ra).unwrap();
+    let b = sc::KeyPair::from_random(&rb).unwrap();
+    let k1 = a.dhkey(&b.x, &b.y).unwrap();
+    let k2 = b.dhkey(&a.x, &a.y).unwrap();
+    assert_eq!(k1, k2);
+    // a point off the curve, and the debug key, are refused
+    let mut y = b.y;
+    y[31] ^= 1;
+    assert!(a.dhkey(&b.x, &y).is_none());
+    // (the debug public key: Vol 3 Part H 2.3.5.6.1)
+    let dy = hex::<32>("dc809c49 652aeb6d 63329abf 5a52155c 766345c2 8fed3024 741c8ed0 1589d28b");
+    assert!(a.dhkey(&sc::DEBUG_PUBLIC_X, &dy).is_none());
+    let mut buf = [0u8; 40];
+    sc::random(&mut buf);
+    assert!(buf.iter().any(|&b| b != 0));
+}

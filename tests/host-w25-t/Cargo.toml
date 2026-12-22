@@ -13,4 +13,5 @@ path = "src/lib.rs"
 doctest = false
 
 [dependencies]
+p256 = { version = "0.13.2", default-features = false, features = ["arithmetic"] }
 ruzstd = { version = "0.7.3", default-features = false }

@@ -897,7 +897,9 @@ fn main(args: &[&str]) {
         nonce: sys::uptime_ticks() << 8 | 1,
     };
     if fake_mode {
-        st.fake = Some(fake::Fake::new());
+        let mut f = fake::Fake::new();
+        f.adopt_keys = true; // (w25-t)
+        st.fake = Some(f);
         st.host.attach("fake");
         println!("[bt] serving endpoint {:#x}: Bluetooth service with its FAKE controller (test mode: 3 devices in range)", ENDPOINT_BT);
     } else {
