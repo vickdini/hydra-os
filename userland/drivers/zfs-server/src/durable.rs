@@ -126,7 +126,9 @@ pub fn after(b: Before, op: u32, req: &[u8], status: i64, value: u64) {
             commit(s, &mut log);
             return Ok(());
         }
-        let changed = s.dmu.changes != b.changes || matches!(op, FS_OPEN_REF | FS_RELEASE);
+        // (wave24 24-O: an open reference refused for another generation changed nothing: not
+        // logged, so the handle counts a replay rebuilds stay right)
+        let changed = s.dmu.changes != b.changes || (matches!(op, FS_OPEN_REF | FS_RELEASE) && status >= 0);
         // wave8 GB: a request of the droppable kind that allocated or freed an object (a
         // write dropping a file capability frees its xattr object) must stay in the log:
         // without it, later object numbers would differ in a replay

@@ -1095,3 +1095,125 @@ fn the_service_gets_the_kernels_stat_of_a_callers_descriptor() {
     // Only the service's own requests
     assert_eq!(ctl(svc::host_of(LXS_VFS), crate::ipc::protocol::LX_FH_KSTAT, 1 << LX_REQ_SVC_SHIFT, 3, 0), ESRCH);
 }
+
+// wave24 24-O begin: the generation of an open's handle (docs/path-cache-design.md 9)
+#[test]
+fn a_handle_answer_carries_32_bits_of_generation() {
+    for (ino, mnt, dir, gen) in [(1u64, 0u16, false, 0u64), ((1 << 45) - 1, 0xFFFF, true, 0xFFFF_FFFF), (4242, 5, true, 0x7FFFF), (7, 2, false, 0x80000), (9, 1, false, 0x1_2345_6789)] {
+        let (obj, tail) = fh_gen_pack(ino, mnt, dir, gen);
+        assert_eq!(fh_gen_unpack(obj, tail), (ino, mnt, dir, gen & 0xFFFF_FFFF));
+        assert!(tail < 1 << 30, "the tail keeps its top bits free");
+    }
+    // (an answer without generation bits, from an older vfs-server: generation 0)
+    assert_eq!(fh_gen_unpack(4242, 5 | 1 << 16), (4242, 5, true, 0));
+}
+
+#[test]
+fn install_refuses_a_handle_of_a_replaced_object() {
+    let _sim = world();
+    let mut t = crate::fs::FdTable::new();
+    crate::fs::STALE_GEN.store(77, Ordering::Relaxed);
+    let mut d = desc(40, false, LX_FHP_ABS, 0, b"/tmp/r", 0);
+    d.gen = 77;
+    assert_eq!(install_in(&mut t, &d), Err(-116));
+    assert!(t.fds.iter().all(|s| !matches!(s, Some(FileDescriptor::Vnode(f)) if f.lock().ino == 40)));
+    d.gen = 78;
+    let fd = install_in(&mut t, &d).unwrap();
+    assert!(matches!(t.get(fd), Some(FileDescriptor::Vnode(f)) if f.lock().ino == 40));
+    assert!(crate::fake::rec(|r| r.open_gens.contains(&(40, 78))));
+    crate::fs::STALE_GEN.store(0, Ordering::Relaxed);
+}
+
+// review 1: a working directory the walk saw is checked against its generation (a newer
+// object under the number: ESTALE, the working directory stays); no reference is kept
+#[test]
+fn chdir_refuses_a_replaced_directory() {
+    let _sim = world();
+    let mut t = crate::fs::FdTable::new();
+    t.cwd_path = "/home".into();
+    t.cwd_ino = 7;
+    crate::fs::STALE_GEN.store(55, Ordering::Relaxed);
+    let mut d = desc(30, true, LX_FHP_CWD, 0, b"u", 0);
+    d.gen = 55;
+    assert_eq!(chdir_in(&mut t, &d), Err(-116));
+    assert_eq!((t.cwd_ino, t.cwd_path.as_str()), (7, "/home"));
+    d.gen = 56;
+    assert_eq!(chdir_in(&mut t, &d), Ok(()));
+    assert_eq!((t.cwd_ino, t.cwd_path.as_str()), (30, "/home/u"));
+    assert!(crate::fake::rec(|r| r.open_gens.contains(&(30, 56)) && r.released.contains(&30)));
+    // (no generation: no check, as before)
+    d.gen = 0;
+    d.ino = 31;
+    assert_eq!(chdir_in(&mut t, &d), Ok(()));
+    assert!(crate::fake::rec(|r| !r.open_gens.iter().any(|g| g.0 == 31)));
+    crate::fs::STALE_GEN.store(0, Ordering::Relaxed);
+}
+
+#[test]
+fn an_open_answered_with_a_replaced_object_is_asked_again_without_caches() {
+    let sim = world();
+    claim_nr(2);
+    crate::fs::STALE_GEN.store(91, Ordering::Relaxed);
+    let calls = seen();
+    let c2 = calls.clone();
+    start(&sim, LXS_VFS, 400, 1, true, handler(move |s| {
+        let n = {
+            let mut v = c2.lock().unwrap();
+            v.push(s.call);
+            v.len()
+        };
+        // the first answer names the old object (generation 91, refused), the second the new
+        let (obj, tail) = fh_gen_pack(4243, 5, false, if n == 1 { 91 } else { 92 });
+        s.set_redir_obj(obj);
+        (LX_REDIR_FH as i64 | (tail as i64) << 32, LX_REPLY_REDIRECT)
+    }));
+    crate::world::bkl_enter();
+    let before = crate::lx::fileh::STALE_RETRIES[0].load(Ordering::Relaxed);
+    let fd = forward(&frame(2, [p(), 0o2000000, 0, 0, 0, 0])).expect("answered");
+    assert!(fd >= 0, "{}", fd);
+    let v = calls.lock().unwrap().clone();
+    assert_eq!(v.len(), 2);
+    assert!(v[0].flags & LX_CALL_NOCACHE == 0 && v[1].flags & LX_CALL_NOCACHE != 0);
+    assert_eq!(crate::lx::fileh::STALE_RETRIES[0].load(Ordering::Relaxed), before + 1);
+    assert!(crate::fake::rec(|r| r.open_gens.contains(&(4243, 92))));
+    crate::fs::STALE_GEN.store(0, Ordering::Relaxed);
+}
+// wave24 24-O end
+
+// wave24 24-O: a handle the lock-free path stashed on one CPU whose call's ordinary path ran
+// on another (the thread moved) is never taken by a later call of the thread with the same
+// path buffer and flags back on the first CPU (it named whatever the buffer held then)
+#[test]
+fn a_stash_left_on_another_cpu_is_never_taken_later() {
+    use crate::arch::percpu::CPU;
+    let sim = world();
+    claim_nr(257);
+    let n = StdArc::new(StdAtomicU64::new(0));
+    let n2 = n.clone();
+    start(&sim, LXS_VFS, 400, 1, true, handler(move |s| {
+        let k = n2.fetch_add(1, Ordering::AcqRel) + 1;
+        let (obj, tail) = fh_gen_pack(500 + k, 3, false, 0);
+        s.set_redir_obj(obj);
+        (LX_REDIR_FH as i64 | (tail as i64) << 32, LX_REPLY_REDIRECT)
+    }));
+    let f = frame(257, [(-100i64) as u64, p(), 0, 0, 0, 0]);
+    CPU.store(1, Ordering::Relaxed);
+    assert!(fast_entry(&f).is_none());
+    assert_eq!(n.load(Ordering::Acquire), 1);
+    // the ordinary path on CPU 0: no stash here, the call is sent again (object 502)
+    CPU.store(0, Ordering::Relaxed);
+    crate::world::bkl_enter();
+    let fd = forward(&f).expect("made");
+    assert_eq!(n.load(Ordering::Acquire), 2);
+    let ino_of = |fd: i64| crate::task::with_current_fds_mut(|t| match t.get(fd as usize) {
+        Some(FileDescriptor::Vnode(v)) => v.lock().ino,
+        _ => 0,
+    });
+    assert_eq!(ino_of(fd), 502);
+    // back on CPU 1: the stash of the first call (object 501) is gone
+    CPU.store(1, Ordering::Relaxed);
+    let fd = forward(&f).expect("made");
+    assert_eq!(n.load(Ordering::Acquire), 3);
+    assert_eq!(ino_of(fd), 503);
+    CPU.store(0, Ordering::Relaxed);
+}

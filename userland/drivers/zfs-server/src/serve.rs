@@ -26,7 +26,11 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> (i64, u64, usize) {
         FS_LOOKUP => {
             let dir = r.u64();
             let name = r.bytes();
-            with_server(|s| s.lookup(dir, name).map(|i| (i, 0)))
+            // (wave24 24-O: and the object's generation, seen with the name)
+            with_server(|s| s.lookup_gen(dir, name)).map(|(i, g)| {
+                w.u64(g);
+                (i, w.len())
+            })
         }
         FS_RESOLVE => {
             let (root, base, follow) = (r.u64(), r.u64(), r.u64() != 0);
@@ -232,11 +236,12 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> (i64, u64, usize) {
             (0, w.len())
         }),
         FS_OPEN_REF => {
-            let ino = r.u64();
-            with_server(|s| {
-                s.open_ref(ino);
-                Ok((0, 0))
-            })
+            // (wave24 24-O: the generation the opener saw; 0 or absent: no check. The answer
+            // is the object's generation, only for a request with the word: a record of an
+            // older log replays to its logged answer, 0)
+            let (ino, want) = (r.u64(), r.u64());
+            let with_word = req.len() >= 16;
+            with_server(|s| s.open_ref_gen(ino, want).map(|g| (if with_word { g } else { 0 }, 0)))
         }
         FS_RELEASE => {
             let ino = r.u64();

@@ -98,6 +98,20 @@ impl OpenFile {
     /// A reference-counted `Arc<crate::sync::YieldLock<OpenFile>>` initialized at byte offset `0`.
     pub fn new(ino: u64, flags: u32, path: String) -> Arc<crate::sync::YieldLock<Self>> {
         ZfsClient::open_ref(ino);
+        Self::made(ino, flags, path)
+    }
+
+    /// wave24 24-O: [`Self::new`] for an open whose lookup saw generation `gen` of `ino` (0:
+    /// not checked): `ESTALE` and no description when the object number holds another object
+    /// now (the file was removed and its number given to a new one since the lookup:
+    /// docs/path-cache-design.md 9).
+    pub fn new_checked(ino: u64, gen: u64, flags: u32, path: String) -> Result<Arc<crate::sync::YieldLock<Self>>, i64> {
+        ZfsClient::open_ref_gen(ino, gen)?;
+        Ok(Self::made(ino, flags, path))
+    }
+
+    /// The description, its open reference taken.
+    fn made(ino: u64, flags: u32, path: String) -> Arc<crate::sync::YieldLock<Self>> {
         Arc::new(crate::sync::YieldLock::new(Self { ino, offset: 0, flags, path, mnt: 0, foreign: None, no_truncate: false, nonotify: false, fan_dir: 0, is_dir: false }))
     }
 

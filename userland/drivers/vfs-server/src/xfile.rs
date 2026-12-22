@@ -109,8 +109,24 @@ fn read_obj(ino: u64, off: u64, n: usize) -> Result<Vec<u8>, i64> {
     Ok(r.data[..k].to_vec())
 }
 
-/// [`LX_VFS_OP_EXEC`].
+/// wave24 24-O: [`exec_once`]'s answer when the object's generation changed while its head
+/// was read (it was removed and its number given to a new file): walked again.
+const STALE_EXEC: i64 = i64::MIN + 0x2401;
+
+/// [`LX_VFS_OP_EXEC`] (wave24 24-O: walked again, a few times, while the object it found is
+/// replaced under its number meanwhile; then `ESTALE`).
 fn exec(cx: &Cx, a: &DcallArgs) -> Result<i64, i64> {
+    for _ in 0..4 {
+        match exec_once(cx, a) {
+            Err(STALE_EXEC) => continue,
+            r => return r,
+        }
+    }
+    Err(crate::fs::fsproto::ESTALE)
+}
+
+/// [`exec`], once.
+fn exec_once(cx: &Cx, a: &DcallArgs) -> Result<i64, i64> {
     let cs = core::mem::size_of::<LxCall>();
     let es = core::mem::size_of::<LxVfsExecIn>();
     if a.input_len < cs + es {
@@ -171,7 +187,14 @@ fn exec(cx: &Cx, a: &DcallArgs) -> Result<i64, i64> {
     let head = if attr.mode & S_IFMT == S_IFREG { read_obj(attr.ino, 0, (e.head_max as usize).min(room).min(attr.size as usize))? } else { Vec::new() };
     let real = if e.flags & LX_VFS_EXEC_REAL != 0 { xpath::real_path(&ctxt::BE, who.root, abs, attr.ino) } else { None };
     let real = real.filter(|r| head.len() + r.len() <= room).unwrap_or_default();
-    let o = LxVfsExecOut { ino: attr.ino, mnt: 0, mode: attr.mode, uid: attr.uid, gid: attr.gid, head_len: head.len() as u32, size: attr.size, real_len: real.len() as u32, mnt_flags };
+    // wave24 24-O: the head is of the object the walk found only if its number still holds
+    // that generation (a new file could have taken it since); the kernel checks the same
+    // generation when it takes its reference to load the program
+    if attr.generation != 0 && zfs::getattr(attr.ino).map(|a| a.generation).unwrap_or(0) != attr.generation {
+        crate::cache::CACHE.forget_object(attr.ino);
+        return Err(STALE_EXEC);
+    }
+    let o = LxVfsExecOut { ino: attr.ino, mnt: 0, mode: attr.mode, uid: attr.uid, gid: attr.gid, head_len: head.len() as u32, size: attr.size, real_len: real.len() as u32, mnt_flags, gen: attr.generation };
     let mut out = Vec::with_capacity(os + head.len() + real.len());
     out.extend_from_slice(bytes_of(&o));
     out.extend_from_slice(&head);

@@ -66,6 +66,8 @@ struct Found {
     ino: u64,
     head: Vec<u8>,
     real: Vec<u8>,
+    /// wave24 24-O: its generation as vfs-server's walk saw it (0: not given).
+    gen: u64,
 }
 
 /// Walks `path` for the program (`c`) with vfs-server.
@@ -98,7 +100,7 @@ fn walk(c: &LxCall, flags: u32, path: &[u8], abs: &[u8], head_max: usize) -> Res
     if (h as u64) < o.size.min(256).min(head_max as u64) {
         return Err(Stop::Kernel);
     }
-    Ok(Found { mnt_flags: o.mnt_flags, ino: o.ino, head: out[os..os + h].to_vec(), real: out[os + h..os + h + rl].to_vec() })
+    Ok(Found { mnt_flags: o.mnt_flags, ino: o.ino, head: out[os..os + h].to_vec(), real: out[os + h..os + h + rl].to_vec(), gen: o.gen })
 }
 
 /// `len` bytes of pool object `ino` at `off`.
@@ -181,10 +183,14 @@ fn plan(cx: &Cx) -> Result<(), Stop> {
         Interp::Bad => return Err(Stop::Fail(ENOEXEC)),
     };
     let mut interp_ino = 0;
+    let mut interp_gen = 0; // wave24 24-O
     if !interp_path.is_empty() {
         // (a regular file the caller may execute, as Linux's open_exec: EACCES otherwise)
         match walk(&c, LX_VFS_EXEC_FROM_ROOT, &interp_path, &[], 0) {
-            Ok(f) => interp_ino = f.ino,
+            Ok(f) => {
+                interp_ino = f.ino;
+                interp_gen = f.gen;
+            }
             Err(Stop::Fail(EACCES)) => return Err(Stop::Fail(EACCES)),
             // (not found: the kernel fails the exec with ENOENT, as its loader does)
             Err(Stop::Fail(_)) => {}
@@ -195,9 +201,13 @@ fn plan(cx: &Cx) -> Result<(), Stop> {
     let shown = if lexical { abs } else { found.real };
     // (the kernel's copy area: the input, then the room for the plan)
     let room = (LX_DATA_SIZE).saturating_sub(a[5] as usize);
-    let Some(mut bytes) = execplan::encode_plan(found.ino, interp_ino, &shown, lexical, &pre, &interp_path, room) else { return Err(Stop::Kernel) };
+    let Some(mut bytes) = execplan::encode_plan(found.ino, interp_ino, &shown, lexical, &pre, &interp_path, room.saturating_sub(LX_EXEC_PLAN_GENS)) else { return Err(Stop::Kernel) };
     // wave13 GKW: the program's mount flags, from the walk that found it (head bytes 36..40)
     bytes[36..40].copy_from_slice(&found.mnt_flags.to_le_bytes());
+    // wave24 24-O: the generations the walks saw, after the strings (the kernel loads only
+    // those objects)
+    bytes.extend_from_slice(&found.gen.to_le_bytes());
+    bytes.extend_from_slice(&interp_gen.to_le_bytes());
     cx.copy_out(a[1], &bytes).map_err(|_| Stop::Kernel)?;
     Ok(())
 }

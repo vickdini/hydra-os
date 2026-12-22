@@ -1041,6 +1041,33 @@ impl ZfsServer {
         *self.open_counts.entry(ino).or_insert(0) += 1;
     }
 
+    // wave24 24-O begin: the open reference checks the generation the opener saw
+    /// [`Self::open_ref`] for an opener whose lookup saw generation `want` (0: no check, as
+    /// before): an object that is free, or whose number now holds a newer object (zfs-server
+    /// gives a freed number out again, last freed first), gets no reference (`ESTALE`;
+    /// nothing changes). Returns the object's generation (0 when it cannot be read: a
+    /// reference without a check is taken anyway, as before).
+    pub fn open_ref_gen(&mut self, ino: u64, want: u64) -> ZplResult<u64> {
+        let gen = match self.dmu.get_dnode(ino) {
+            Ok(dn) if dn.mode != 0 => Some(dn.generation),
+            _ => None,
+        };
+        if super::fsproto::gen_word(want) != 0 && !gen.is_some_and(|g| super::fsproto::gen_ok(g, want)) {
+            return Err(super::fsproto::ESTALE);
+        }
+        self.open_ref(ino);
+        Ok(gen.unwrap_or(0))
+    }
+
+    /// [`Self::lookup`] and the generation of the object found, read under the same lock (an
+    /// open checks it: [`Self::open_ref_gen`]).
+    pub fn lookup_gen(&mut self, dir: u64, name: &[u8]) -> ZplResult<(u64, u64)> {
+        let ino = self.lookup(dir, name)?;
+        let gen = self.dnode(ino).map(|d| d.generation).unwrap_or(0);
+        Ok((ino, gen))
+    }
+    // wave24 24-O end
+
     /// Releases an open handle, freeing the inode if it was unlinked meanwhile.
     ///
     /// # Arguments

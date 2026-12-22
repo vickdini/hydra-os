@@ -8,3 +8,5 @@ pub fn linger_summary() -> alloc::string::String {
     alloc::string::String::from("open references linger off (host)")
 }
 pub fn linger_expire() {}
+// wave24 24-O: *stub* opens of a reused object number refused (kernel count, file server)
+pub static STALE_OPENS: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];

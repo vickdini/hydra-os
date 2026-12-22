@@ -322,6 +322,7 @@ pub fn prof(args: &[u64; 4], name: &str) -> bool {
             }
             crate::println!("[+] {}", crate::lx::pcache::summary());
             crate::println!("[+] {}", crate::fs::zfs::linger_summary());
+            crate::println!("[+] {}", crate::lx::fileh::stale_summary()); // wave24 24-O
         }
         // wave22 22-C end
         PROF_PTRLAT => {

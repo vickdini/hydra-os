@@ -1033,6 +1033,35 @@ fn open_at(dirfd: i64, path_ptr: u64, flags: u32, mode: u32) -> i64 {
 /// # Errors
 /// Returns negative Linux error code on open failure.
 pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize, i64> {
+    // wave24 24-O: the object the walk found was removed and its number given to another
+    // before the descriptor took its reference (`ESTALE`): the open is made again (a few
+    // times; then the removal won: `ENOENT`)
+    // (only the refusal of the reference itself, `STALE_OPEN`: an `ESTALE` of a FUSE daemon or
+    // another call is the open's answer)
+    for _ in 0..8 {
+        match open_path_once(dirfd, path, flags, mode) {
+            Err(STALE_OPEN) => continue,
+            r => return r,
+        }
+    }
+    Err(ENOENT)
+}
+
+/// wave24 24-O: [`open_path_once`]'s answer when the reference was refused for a newer object
+/// under the number (never a call's answer: [`open_path`] makes the open again).
+const STALE_OPEN: i64 = i64::MIN + 0x2402;
+
+/// wave24 24-O: [`STALE_OPEN`] for the `ESTALE` of a checked reference, else `e`.
+pub(crate) fn stale_open(e: i64) -> i64 {
+    if e == crate::fs::zfs::fsproto::ESTALE {
+        STALE_OPEN
+    } else {
+        e
+    }
+}
+
+/// [`open_path`], once.
+fn open_path_once(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize, i64> {
     if flags & O_TMPFILE_MASK != 0 {
         return Err(EOPNOTSUPP);
     }
@@ -1198,7 +1227,10 @@ pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize
     // Group 13: a FIFO (`mkfifo` node) opens as a pipe end (before, it opened as an empty
     // regular file: GNU make's jobserver FIFO busy-looped)
     if ftype == S_IFIFO && flags & O_PATH == 0 {
-        let r = crate::lx::call_plain(crate::ipc::protocol::LX_KCALL_FIFO, [ino, flags as u64, 0, 0, 0, 0]);
+        // (wave24 24-O: with the node's generation: lx-ipc keeps a pipe per node generation; 0
+        // for a FUSE node, as vfs-server's answer)
+        let gen = if super::fuse::is_fuse(ino) { 0 } else { crate::fs::zfs::fsproto::gen_word(attr.generation) };
+        let r = crate::lx::call_plain(crate::ipc::protocol::LX_KCALL_FIFO, [ino, flags as u64, gen, 0, 0, 0]);
         return if r < 0 { Err(r) } else { Ok(r as usize) };
     }
     if ftype == S_IFCHR || ftype == 0o060000 {
@@ -1241,9 +1273,6 @@ pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize
             flags,
         );
     }
-    if flags & O_TRUNC != 0 && ftype == S_IFREG && acc != O_RDONLY {
-        ZfsClient::setattr(ino, SetAttr { size: Some(0), ..SetAttr::default() })?;
-    }
     let keep = flags & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_DIRECTORY | O_PATH);
     // The path as reached (a mapped proc mount shows where it is mounted, as on Linux)
     // wave9 G6b-1: vfs-server's fanotify groups (permission events, then FAN_OPEN; wave9
@@ -1252,7 +1281,13 @@ pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize
     if flags & O_PATH == 0 {
         crate::lx::notifyfwd::on_open(ino, fan_dir, &raw, ftype == S_IFDIR, false)?;
     }
-    let file = OpenFile::new(ino, keep, raw);
+    // wave24 24-O: the reference is taken for the object the walk saw (its generation; a
+    // newer object under the number: `ESTALE`, made again), and only then is it truncated
+    // (Linux truncates after the open too)
+    let file = OpenFile::new_checked(ino, attr.generation, keep, raw).map_err(stale_open)?;
+    if flags & O_TRUNC != 0 && ftype == S_IFREG && acc != O_RDONLY {
+        ZfsClient::setattr(ino, SetAttr { size: Some(0), ..SetAttr::default() })?;
+    }
     file.lock().mnt = super::mount::last_mount();
     file.lock().no_truncate = no_truncate;
     file.lock().fan_dir = fan_dir;

@@ -22,6 +22,11 @@ pub struct ExecPlan {
     /// wave13 GKW: the flags of the mount vfs-server's walk found the program in
     /// (`LX_VFS_EXEC_MF_*`; 0: not given).
     pub mnt_flags: u32,
+    /// wave24 24-O: the generations of the program and of the ELF interpreter vfs-server's
+    /// walks saw (0: not given): the kernel loads only those objects.
+    pub gen: u64,
+    /// See [`ExecPlan::gen`].
+    pub interp_gen: u64,
 }
 
 /// Decodes linux-server's plan (`execplan::encode_plan`, the `LxExecPlan` layout).
@@ -56,5 +61,7 @@ pub fn decode_plan(b: &[u8]) -> Option<ExecPlan> {
     }
     let interp = (interp_len > 0).then(|| (String::from_utf8_lossy(&b[HEAD + real + pre_len..end]).into_owned(), interp_ino));
     let mnt_flags = u32_at(36) as u32; // wave13 GKW
-    Some(ExecPlan { ino, shown, prefix, interp, mnt_flags })
+    // wave24 24-O: the generations after the strings (zero when not written)
+    let (gen, interp_gen) = if b.len() >= end + 16 { (u64_at(end), u64_at(end + 8)) } else { (0, 0) };
+    Some(ExecPlan { ino, shown, prefix, interp, mnt_flags, gen, interp_gen })
 }

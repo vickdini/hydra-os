@@ -28,6 +28,9 @@ pub const EROFS: i64 = -30;
 /// the kernel's tmpfs mounts are pool trees). The walks use [`walker`]: this back end with
 /// the caller's mount table.
 pub static BE: ZfsBackend = ZfsBackend { nocache: false, ns: crate::mount::POOL_ONLY };
+/// wave24 24-O: [`BE`] without the caches, for a call made again because the kernel refused
+/// the handle of its first answer (`LX_CALL_NOCACHE`).
+pub static BE_NOCACHE: ZfsBackend = ZfsBackend { nocache: true, ns: crate::mount::POOL_ONLY };
 
 // wave7 G7-7 begin: the caller's mount table (`kmounts`)
 /// The walk's back end for one call: [`BE`] with the copy of the caller's mount table.
@@ -48,6 +51,14 @@ pub struct Walker {
     pub nr: u64,
     /// wave22 22-C: the walk records its plain steps for the kernel's path cache.
     pub rec: bool,
+    // wave24 24-O begin
+    /// The walk asks zfs-server, not the caches (`LX_CALL_NOCACHE`).
+    pub nocache: bool,
+    /// The last lookup's object and its generation as the lookup saw it: the attributes
+    /// read next must be of that object ([`Backend::fresh`]; the walk looks it up again
+    /// otherwise).
+    pub last: core::cell::Cell<Option<(Node, u64)>>,
+    // wave24 24-O end
 }
 
 impl Walker {
@@ -59,20 +70,41 @@ impl Walker {
             None => Ok(false),
         }
     }
+
+    /// wave24 24-O: the back end of the objects ([`BE`], or [`BE_NOCACHE`]).
+    fn be(&self) -> &'static ZfsBackend {
+        if self.nocache {
+            &BE_NOCACHE
+        } else {
+            &BE
+        }
+    }
+
+    /// wave24 24-O: the generation the walk's lookup saw of `n` (0: not known).
+    pub fn gen_seen(&self, n: Node) -> u64 {
+        match self.last.get() {
+            Some((ln, g)) if ln == n => g,
+            _ => 0,
+        }
+    }
 }
 
 impl Backend for Walker {
     fn lookup(&self, dir: Node, name: &[u8]) -> Result<Node, i64> {
+        self.last.set(None);
         if self.fuse_node(dir)? {
             return crate::fuse::be_lookup(dir, name, self.euid);
         }
-        BE.lookup(dir, name)
+        // (wave24 24-O: with the generation the lookup saw)
+        let (n, g) = self.be().lookup_gen(dir, name)?;
+        self.last.set(Some((n, g)));
+        Ok(n)
     }
     fn getattr(&self, n: Node) -> Result<Attr, i64> {
         if self.fuse_node(n)? {
             return crate::fuse::be_getattr(n, self.euid);
         }
-        let a = BE.getattr(n)?;
+        let a = self.be().getattr(n)?;
         if self.rec {
             crate::pcfill::attr(self.req, n, &a); // wave22 22-C
         }
@@ -82,7 +114,7 @@ impl Backend for Walker {
         if self.fuse_node(n)? {
             return crate::fuse::be_readlink(n, self.euid);
         }
-        let t = BE.readlink(n)?;
+        let t = self.be().readlink(n)?;
         if self.rec {
             crate::pcfill::link(self.req, n, &t); // wave22 22-C
         }
@@ -92,15 +124,41 @@ impl Backend for Walker {
     fn step(&self, dir: Node, name: &[u8], child: Option<Node>) {
         // (a name another service may serve: only where it is a plain entry for every root)
         if self.rec && (!super::served::may_serve(name) || super::served::plain_for_all(self, dir, name)) {
-            crate::pcfill::step(self.req, dir, name, child);
+            // (wave24 24-O: with the generation the lookup saw: the kernel's entry carries it)
+            crate::pcfill::step(self.req, dir, name, child.map(|c| (c, self.gen_seen(c))));
         }
+    }
+    fn fresh(&self, n: Node, a: &Attr) -> bool {
+        // wave24 24-O: attributes of another object than the lookup found (it was removed and
+        // its number given to a new object in between, or a cached name or attribute was
+        // older than the other): what is cached of the number goes, the walk looks again
+        let seen = self.gen_seen(n);
+        if seen != 0 && a.generation != 0 && a.generation != seen {
+            self.last.set(None);
+            crate::cache::CACHE.forget_object(n.ino);
+            super::STALE_WALKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+    fn gone(&self, n: Node) -> bool {
+        // wave24 24-O review 1: a name looked up just before its object was freed (a rename
+        // over it, which is atomic: the name always names a file): look again, past what is
+        // cached of the number. (FUSE and tmpfs objects: that answer stands)
+        if !self.pool_object(n) {
+            return false;
+        }
+        self.last.set(None);
+        crate::cache::CACHE.forget_object(n.ino);
+        super::STALE_WALKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        true
     }
     fn acl(&self, n: Node) -> Result<Option<Vec<u8>>, i64> {
         // (FUSE: no ACLs here; the daemon decides beyond the mode bits)
         if self.fuse_node(n)? {
             return Ok(None);
         }
-        BE.acl(n)
+        self.be().acl(n)
     }
     fn mounts(&self) -> &dyn Mounts {
         &*self.view
@@ -137,7 +195,7 @@ impl Backend for Walker {
 /// The walker of call `c`: the copy of its caller's mount table at least as new as the
 /// call (`LxCall::mnt_gen`).
 pub fn walker(c: &LxCall) -> Result<Walker, i64> {
-    Ok(Walker { view: kmounts::view(c.mnt_ns, c.mnt_gen)?, fuse: crate::fuse::rerunnable(c.nr) && !(c.ll_dom != 0 && matches!(c.nr, 2 | 257)), euid: crate::fuse::caller_ids(c), ll: c.ll_dom != 0, req: c.id, nr: c.nr, rec: crate::pcfill::wanted(c) })
+    Ok(Walker { view: kmounts::view(c.mnt_ns, c.mnt_gen)?, fuse: crate::fuse::rerunnable(c.nr) && !(c.ll_dom != 0 && matches!(c.nr, 2 | 257)), euid: crate::fuse::caller_ids(c), ll: c.ll_dom != 0, req: c.id, nr: c.nr, rec: crate::pcfill::wanted(c), nocache: c.flags & crate::proto::LX_CALL_NOCACHE != 0, last: core::cell::Cell::new(None) })
 }
 
 /// The caller's root in table `v`: inode `c.root` (0: the pool's root, or in another

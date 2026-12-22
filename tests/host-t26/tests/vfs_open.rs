@@ -244,3 +244,20 @@ fn descriptor_table_full() {
     assert_eq!(fd, 0);
     assert_eq!(open("/f", O_RDONLY), -24);
 }
+
+// wave24 24-O review 1: the kernel's own open is made again when the reference is refused for a
+// newer object under the number (a few times; then ENOENT, as for a file removed meanwhile)
+#[test]
+fn a_refused_reference_makes_the_open_again() {
+    use core::sync::atomic::Ordering;
+    let _e = setup();
+    memfs::mkfile("/f", b"data");
+    fake::fd::REFUSE_CHECKED.store(3, Ordering::Release);
+    let fd = openat(AT_FDCWD, "/f", O_RDONLY, 0);
+    assert!(fd >= 0, "{}", fd);
+    assert_eq!(fake::fd::REFUSE_CHECKED.load(Ordering::Acquire), 0);
+    fake::fd::REFUSE_CHECKED.store(100, Ordering::Release);
+    assert_eq!(openat(AT_FDCWD, "/f", O_RDONLY, 0), ENOENT);
+    assert_eq!(fake::fd::REFUSE_CHECKED.load(Ordering::Acquire), 92, "eight tries");
+    fake::fd::REFUSE_CHECKED.store(0, Ordering::Release);
+}

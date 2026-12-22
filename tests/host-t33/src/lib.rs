@@ -513,6 +513,10 @@ pub mod lx {
             crate::fakefs::with_fs(|fs| fs.resolve(root, root, &path, follow, &mut alloc::vec::Vec::new())).map(|i| (i, 0))
         }
         pub static CHANGED: std::sync::Mutex<alloc::vec::Vec<u64>> = std::sync::Mutex::new(alloc::vec::Vec::new());
+        /// *stub* wave24 24-O: the stale-open line.
+        pub fn stale_summary() -> alloc::string::String {
+            alloc::string::String::new()
+        }
         pub fn kernel_changed(ino: u64) {
             CHANGED.lock().unwrap_or_else(|e| e.into_inner()).push(ino);
         }

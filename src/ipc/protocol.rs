@@ -1458,7 +1458,31 @@ pub const LX_CALL_FHANSWER: u64 = 4;
 /// names the handle the kernel puts in the caller's table: `redir_obj` = the inode (below
 /// 2^46), tail = its mount (16 bits) `| 1 << 16` for a directory; the descriptor's flags
 /// and shown path come from the call's own arguments, as `LX_FH_INSTALL` would get them.
+/// wave24 24-O: and the generation the lookup saw (its low 32 bits, [`LxFhDesc::gen`]):
+/// bits 0..18 in `redir_obj` bits 45..63 (the inode is below 2^45 then), bits 19..31 in
+/// tail bits 17..29 ([`fh_gen_pack`], [`fh_gen_unpack`]).
 pub const LX_REDIR_FH: SvcId = 0xFE;
+
+// wave24 24-O begin
+/// The `(redir_obj, tail)` of an [`LX_REDIR_FH`] answer for inode `ino` (below 2^45), mount
+/// `mnt`, a directory or not, generation `gen` (its low 32 bits).
+pub const fn fh_gen_pack(ino: u64, mnt: u16, dir: bool, gen: u64) -> (u64, u32) {
+    let g = gen & 0xFFFF_FFFF;
+    (ino | (g & 0x7FFFF) << 45, mnt as u32 | (dir as u32) << 16 | ((g >> 19) as u32) << 17)
+}
+
+/// `(inode, mount, directory, generation)` of an [`LX_REDIR_FH`] answer's `(redir_obj,
+/// tail)`.
+pub const fn fh_gen_unpack(obj: u64, tail: u32) -> (u64, u16, bool, u64) {
+    let g = obj >> 45 | ((tail >> 17) as u64 & 0x1FFF) << 19;
+    (obj & ((1 << 45) - 1), tail as u16, (tail >> 16) & 1 != 0, g)
+}
+
+/// [`LxCall::flags`] bit: the call is made again because the kernel refused the handle of
+/// its first answer (the object number held another object by then: `ESTALE`, see
+/// [`LxFhDesc::gen`]): the file service walks without its caches.
+pub const LX_CALL_NOCACHE: u64 = 1 << 10;
+// wave24 24-O end
 // wave9 GP2 end
 // wave8 GX2 begin
 /// Offset in the worker's syscall page (after [`LxCall`], before the copy header) of a word
@@ -1827,8 +1851,11 @@ pub const LX_KCALL_PIDFD: u64 = 0x6781;
 /// `LX_KCALL_FCNTL(fd, cmd, arg)`: `fcntl` commands of server objects
 /// (`F_GETPIPE_SZ`, `F_SETPIPE_SZ`).
 pub const LX_KCALL_FCNTL: u64 = 0x6782;
-/// `LX_KCALL_FIFO(ino, flags)`: `open` of FIFO node `ino` (permissions checked by the
-/// kernel): a pipe end in the caller's table, waiting for the other side as Linux does.
+/// `LX_KCALL_FIFO(ino, flags, generation)`: `open` of FIFO node `ino` (permissions checked by
+/// the kernel): a pipe end in the caller's table, waiting for the other side as Linux does.
+/// wave24 24-O: `generation` (its low 32 bits; 0: not known) tells a newer node under a reused
+/// number from the old one: each has a pipe of its own. vfs-server's redirected FIFO open
+/// carries it in the redirect's tail.
 pub const LX_KCALL_FIFO: u64 = 0x6783;
 // Network sockets in linux-server (Group 12, wave 5, step 3)
 // ----------------------------------------------------------------------------------------
@@ -2308,11 +2335,17 @@ pub struct LxFhDesc {
     pub mem: u32,
     /// The path.
     pub path: [u8; LX_FH_PATH_MAX],
+    // wave24 24-O begin. Appended.
+    /// The generation of the object the service's lookup found (`Attr::generation`; 0: not
+    /// checked): the kernel refuses the handle (`ESTALE`) when the object number holds
+    /// another object by now (docs/path-cache-design.md 9).
+    pub gen: u64,
+    // wave24 24-O end
 }
 
 impl LxFhDesc {
     /// A descriptor of nothing (every field zero).
-    pub const EMPTY: Self = Self { ino: 0, mnt: 0, flags: 0, is_dir: 0, path_kind: 0, at_fd: 0, path_len: 0, mem: 0, path: [0; LX_FH_PATH_MAX] };
+    pub const EMPTY: Self = Self { ino: 0, mnt: 0, flags: 0, is_dir: 0, path_kind: 0, at_fd: 0, path_len: 0, mem: 0, path: [0; LX_FH_PATH_MAX], gen: 0 };
 }
 
 /// [`LxFhDesc::path_kind`]: the path is absolute (in the caller's root).
@@ -2862,7 +2895,15 @@ pub struct LxVfsExecOut {
     /// (`LX_VFS_EXEC_MF_*`; 0: not given), so `nosuid` and `noexec` come from the walk that
     /// fixed the object.
     pub mnt_flags: u32,
+    /// wave24 24-O (appended): the object's generation as the walk saw it (0: not given):
+    /// the kernel loads the program only from that object (`ESTALE` otherwise; the exec is
+    /// made again). The exec plan carries it after its strings ([`LX_EXEC_PLAN_GENS`]).
+    pub gen: u64,
 }
+
+/// wave24 24-O: bytes after an exec plan's strings: the generations of the program and of
+/// the ELF interpreter (two `u64`s; 0: not given).
+pub const LX_EXEC_PLAN_GENS: usize = 16;
 
 // wave13 GKW begin
 /// [`LxVfsExecOut::mnt_flags`] (and the exec plan's head, bytes 36..40): the flags are given.

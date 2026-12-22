@@ -300,7 +300,12 @@ pub fn create(cx: &Cx, k: &Call, path: &[u8], flags: u32, mode: u32) -> Result<M
         // The name exists, though the walk found nothing: a dangling symbolic link to make
         // the target of, or another caller was faster
         let Some(ch) = p.child else { break p };
+        // (wave24 24-O: the object it named was replaced meanwhile: the name exists; the
+        // open's own walk looks it up again)
         let a = k.w.getattr(ch)?;
+        if !k.w.fresh(ch, &a) {
+            return if flags & rules::O_EXCL != 0 { Err(EEXIST) } else { Ok(Made::Exists) };
+        }
         if a.mode & rules::S_IFMT == rules::S_IFLNK && flags & (rules::O_NOFOLLOW | rules::O_EXCL) == 0 {
             links += 1;
             if links > walk::SYMLOOP_MAX {

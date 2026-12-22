@@ -100,6 +100,8 @@ const EACCES: i64 = -13;
 const EFAULT: i64 = -14;
 /// Negative errno for too many nested `#!` interpreter scripts or symbolic links.
 const ELOOP: i64 = -40;
+/// wave24 24-O: the object number was given to a newer file since the walk.
+const ESTALE: i64 = -116;
 
 /// `execveat` flag: execute the file descriptor `dirfd` itself when `pathname` is empty.
 const AT_EMPTY_PATH: u64 = 0x1000;
@@ -215,13 +217,44 @@ struct Level {
 /// app control, Landlock and fanotify, then the set-ID bits and file capabilities as
 /// `nosuid`, tracing, `no_new_privs` and user namespaces leave them.
 fn level(ino: u64, abs_path: &str, follow: bool) -> Result<Level, i64> {
-    level_with(ino, abs_path, follow, 0)
+    level_with(ino, abs_path, follow, 0, 0)
 }
+
+/// wave24 24-O: a reference on an object of a checked generation, held while an exec reads
+/// it (the object cannot be freed and its number given to a newer file meanwhile).
+struct GenHold(u64);
+
+impl GenHold {
+    /// `gen` 0: no check and no reference; an object of another generation (or free):
+    /// `ESTALE`.
+    fn take(ino: u64, gen: u64) -> Result<GenHold, i64> {
+        if gen == 0 {
+            return Ok(GenHold(0));
+        }
+        ZfsClient::open_ref_gen(ino, gen)?;
+        Ok(GenHold(ino))
+    }
+}
+
+impl Drop for GenHold {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            ZfsClient::release(self.0);
+        }
+    }
+}
+
+/// wave24 24-O: tries of an exec whose program or interpreter number was reused between the
+/// services' walk and the load (`ESTALE`).
+const EXEC_STALE_TRIES: usize = 4;
 
 /// [`level`] with the flags of the mount the services' walk found the program in
 /// (`LX_VFS_EXEC_MF_*`, wave13 GKW; 0: not given, the kernel's own notes and the path's
 /// mount decide).
-fn level_with(ino: u64, abs_path: &str, follow: bool, mnt_flags: u32) -> Result<Level, i64> {
+fn level_with(ino: u64, abs_path: &str, follow: bool, mnt_flags: u32, gen: u64) -> Result<Level, i64> {
+    // wave24 24-O: the object the walk saw (gen 0: no check); the load's own references
+    // keep it afterwards
+    let _hold = GenHold::take(ino, gen)?;
     let c = creds();
     let attr = ZfsClient::getattr(ino)?;
     if attr.mode & S_IFMT != S_IFREG || !may_access(&attr, c.euid, c.egid, 1) || attr.mode & 0o111 == 0 {
@@ -293,7 +326,7 @@ struct Ready {
 /// Loads the program of `lv` (shown as `abs_path`) into a new address space (`task_exec`'s
 /// loading part). `interp`: the ELF interpreter linux-server looked up (`(path, ino)`, ino 0:
 /// not found); any other interpreter path is looked up here.
-fn load(lv: Level, abs_path: String, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], via_script: bool, interp: Option<(String, u64)>) -> Result<Ready, i64> {
+fn load(lv: Level, abs_path: String, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], via_script: bool, interp: Option<(String, u64)>, interp_gen: u64) -> Result<Ready, i64> {
     let c = creds();
     let data = &lv.source.head;
     // The personality the program runs with: FreeBSD and Mach-O programs, and ELF files
@@ -329,19 +362,28 @@ fn load(lv: Level, abs_path: String, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], via_s
     let root = proc_root();
     // Landlock refusing EXECUTE on the dynamic loader fails the exec with EACCES
     let interp_refused = core::cell::Cell::new(false);
+    // wave24 24-O: the interpreter's number was given to a newer object since the walk
+    let interp_stale = core::cell::Cell::new(false);
     let read_in_root = |p: &str| -> Option<crate::task::exec::ElfSource> {
         if root == super::vfs::EMPTY_ROOT {
             return None;
         }
         // wave7 G7-5: the interpreter linux-server found (vfs-server's walk); 0: not found
-        let ino = match interp.as_ref().filter(|(ip, _)| ip == p) {
+        let (ino, igen) = match interp.as_ref().filter(|(ip, _)| ip == p) {
             Some(&(_, 0)) => return None,
-            Some(&(_, i)) => i,
+            Some(&(_, i)) => (i, interp_gen),
             // Through the mount table in a mount namespace of its own (a sandbox's /usr)
-            None => match super::mount::resolve(0, p.as_bytes(), true) {
+            None => (match super::mount::resolve(0, p.as_bytes(), true) {
                 Some(r) => r.ok()?,
                 None => ZfsClient::resolve_in(root, 0, p.as_bytes(), true).ok()?,
-            },
+            }, 0),
+        };
+        let _hold = match GenHold::take(ino, igen) {
+            Ok(h) => h,
+            Err(_) => {
+                interp_stale.set(true);
+                return None;
+            }
         };
         if super::landlock::check_at(p, ino, false, true, super::landlock::EXECUTE).is_err() {
             interp_refused.set(true);
@@ -378,7 +420,7 @@ fn load(lv: Level, abs_path: String, argv: Vec<Vec<u8>>, envp: &[Vec<u8>], via_s
     // wave15 GM end
     let image = match loaded {
         Ok(img) => img,
-        Err(crate::task::elf::ElfError::InterpreterNotFound) => return Err(if interp_refused.get() { EACCES } else { ENOENT }),
+        Err(crate::task::elf::ElfError::InterpreterNotFound) => return Err(if interp_stale.get() { ESTALE } else if interp_refused.get() { EACCES } else { ENOENT }),
         Err(crate::task::elf::ElfError::AllocationFailed) => return Err(ENOMEM),
         Err(_) => return Err(ENOEXEC),
     };
@@ -405,7 +447,7 @@ fn from_plan(plan: crate::lx::xexec::ExecPlan, argv: &[Vec<u8>], envp: &[Vec<u8>
     if plan.mnt_flags & crate::ipc::protocol::LX_VFS_EXEC_MF_VALID == 0 {
         return None;
     }
-    let lv = match level_with(plan.ino, &plan.shown, follow, plan.mnt_flags) {
+    let lv = match level_with(plan.ino, &plan.shown, follow, plan.mnt_flags, plan.gen) {
         Ok(l) => l,
         Err(e) => return Some(Err(e)),
     };
@@ -421,7 +463,7 @@ fn from_plan(plan: crate::lx::xexec::ExecPlan, argv: &[Vec<u8>], envp: &[Vec<u8>
     }
     let via_script = !plan.prefix.is_empty();
     let argv: Vec<Vec<u8>> = if via_script { plan.prefix.iter().cloned().chain(argv.iter().skip(1).cloned()).collect() } else { argv.to_vec() };
-    Some(load(lv, plan.shown, argv, envp, via_script, plan.interp))
+    Some(load(lv, plan.shown, argv, envp, via_script, plan.interp, plan.interp_gen))
 }
 
 /// Executes a new program image in the current process (`execve(2)` and `execveat(2)`).
@@ -462,7 +504,10 @@ pub fn sys_execve(frame: &mut SyscallFrame, fpu: *mut FpuState, dirfd: i64, path
         Err(e) => return e,
     };
     // wave7 G7-5 begin: the front half by the services
-    if !path.is_empty() {
+    // wave24 24-O: a plan whose program or interpreter was replaced by a newer object of the
+    // same number (ESTALE) is asked for again; then ENOENT, as for a file unlinked meanwhile
+    let mut tries = 0;
+    while !path.is_empty() {
         if let Some(plan) = crate::lx::xexec::front(dirfd, &path, flags) {
             let r = match plan {
                 Ok(p) => from_plan(p, &argv, &envp, flags),
@@ -470,10 +515,20 @@ pub fn sys_execve(frame: &mut SyscallFrame, fpu: *mut FpuState, dirfd: i64, path
             };
             match r {
                 Some(Ok(ready)) => return commit(frame, fpu, ready),
+                Some(Err(e)) if e == ESTALE => {
+                    tries += 1;
+                    crate::lx::fileh::STALE_RETRIES[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    if tries >= EXEC_STALE_TRIES {
+                        crate::lx::fileh::STALE_RETRIES[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        return ENOENT;
+                    }
+                    continue;
+                }
                 Some(Err(e)) => return e,
                 None => {}
             }
         }
+        break;
     }
     // wave7 G7-5 end
     match front_kernel(dirfd, path, argv, &envp, flags) {
@@ -544,7 +599,7 @@ fn front_kernel(dirfd: i64, mut path: Vec<u8>, mut argv: Vec<Vec<u8>>, envp: &[V
             follow = true;
             continue;
         }
-        return load(lv, abs_path, argv, envp, via_script, None);
+        return load(lv, abs_path, argv, envp, via_script, None, 0);
     }
 }
 

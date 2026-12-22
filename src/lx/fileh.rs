@@ -57,6 +57,27 @@ const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
 const EMFILE: i64 = -24;
 const ENOENT: i64 = -2; // wave9 G6b-3
+/// wave24 24-O: the handle's object number holds another object than the lookup found.
+const ESTALE: i64 = crate::fs::zfs::fsproto::ESTALE;
+/// wave24 24-O: how many times an open whose handle was refused (`ESTALE`) is made again
+/// before it answers `ENOENT` (the removal won every time).
+const STALE_TRIES: u32 = 8;
+/// wave24 24-O: opens made again after a refused handle (or a lost generation), and opens
+/// that gave up (`ENOENT`).
+pub static STALE_RETRIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// wave24 24-O: one line for `linux pcache stats`: opens refused because the object number
+/// held another object than the lookup saw, and what became of them.
+pub fn stale_summary() -> String {
+    let z = &crate::fs::zfs::STALE_OPENS;
+    alloc::format!(
+        "opens of a reused object number refused: {} by the kernel's count, {} by the file server; made again {}, given up (ENOENT) {}",
+        z[0].load(Ordering::Relaxed),
+        z[1].load(Ordering::Relaxed),
+        STALE_RETRIES[0].load(Ordering::Relaxed),
+        STALE_RETRIES[1].load(Ordering::Relaxed)
+    )
+}
 const E2BIG: i64 = -7; // wave9 G6b-3
 const EACCES: i64 = -13; // wave9 G6b-3
 
@@ -705,19 +726,48 @@ fn outcome(nr: u64, r: i64) -> Option<i64> {
 /// The ordinary path (under the kernel lock) for a call whose entry has [`T_VFS`]:
 /// `None` the kernel's dispatcher answers it.
 pub(super) fn forward(frame: &SyscallFrame) -> Option<i64> {
+    forward_try(frame, 0)
+}
+
+/// wave24 24-O: the open's handle `d` installed in the caller's table: its descriptor, or
+/// `None` when it was refused because the object number holds another object by now
+/// (`ESTALE`: the call is made again).
+fn install_answer(d: &LxFhDesc) -> Option<i64> {
+    match crate::task::with_current_fds_mut(|t| install_in(t, d)) {
+        Err(ESTALE) => None,
+        fd => {
+            SERVED.fetch_add(1, Ordering::Relaxed);
+            Some(fd.map_or_else(|e| e, |fd| fd as i64))
+        }
+    }
+}
+
+/// wave24 24-O: call `frame` again after its handle was refused or its generation lost
+/// (`tries` so far): `ENOENT` after [`STALE_TRIES`].
+fn forward_again(frame: &SyscallFrame, tries: u32) -> Option<i64> {
+    if tries + 1 >= STALE_TRIES {
+        STALE_RETRIES[1].fetch_add(1, Ordering::Relaxed);
+        return Some(ENOENT);
+    }
+    STALE_RETRIES[0].fetch_add(1, Ordering::Relaxed);
+    forward_try(frame, tries + 1)
+}
+
+/// [`forward`], made for the `tries`-th time (wave24 24-O: the calls after the first walk
+/// without vfs-server's caches, `LX_CALL_NOCACHE`).
+fn forward_try(frame: &SyscallFrame, tries: u32) -> Option<i64> {
     let nr = frame.rax;
     let tid = crate::task::CURRENT_TID.load(Ordering::Relaxed);
     // wave9 GP2: a handle the lock-free path got for this very call
     let args = [frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9];
-    if let Some(code) = take_code(tid, nr, &args) {
+    if let Some((code, gen)) = take_code_gen(tid, nr, &args).filter(|_| tries == 0) {
         // wave10 GV2: or a device node it found (`LX_REDIR_DEV`)
         if let Some(dv) = dev_decode(code) {
             return Some(dev_open(nr, &args, dv));
         }
-        let d = fh_desc(nr, &args, fh_decode(code)?).ok()?;
-        let fd = crate::task::with_current_fds_mut(|t| install_in(t, &d));
-        SERVED.fetch_add(1, Ordering::Relaxed);
-        return Some(fd.map_or_else(|e| e, |fd| fd as i64));
+        let mut d = fh_desc(nr, &args, fh_decode(code)?).ok()?;
+        d.gen = gen; // wave24 24-O
+        return install_answer(&d).or_else(|| forward_again(frame, tries));
     }
     // wave11 GP: relative to a `/proc` directory lx-proc listed: lx-proc's
     if let Some(r) = proc_dirfd_call(nr, &args) {
@@ -807,6 +857,9 @@ pub(super) fn forward(frame: &SyscallFrame) -> Option<i64> {
     if nr == 2 || nr == 257 {
         c.flags |= crate::ipc::protocol::LX_CALL_FHANSWER; // wave9 GP2
     }
+    if tries > 0 {
+        c.flags |= crate::ipc::protocol::LX_CALL_NOCACHE; // wave24 24-O
+    }
     let args = c.args;
     // wave13 GKW: the lock-free path got a magic-link redirect for this very call: follow it
     let r = match super::magic::take_stash(tid, nr, &args) {
@@ -816,10 +869,13 @@ pub(super) fn forward(frame: &SyscallFrame) -> Option<i64> {
     drop(held);
     // wave9 GP2: the handle in the answer (an unreadable path: the kernel opens)
     if let Some(h) = fh_decode(r) {
-        let d = fh_desc(nr, &args, h).ok()?;
-        let fd = crate::task::with_current_fds_mut(|t| install_in(t, &d));
-        SERVED.fetch_add(1, Ordering::Relaxed);
-        return Some(fd.map_or_else(|e| e, |fd| fd as i64));
+        // wave24 24-O: with the generation the answer carried, taken at once (before the
+        // user copy below, which may fault and move this thread; lost when it left the CPU
+        // in between: the call is made again, as for a refused handle)
+        let Some(g) = fh_gen_take(tid, h.0) else { return forward_again(frame, tries) };
+        let mut d = fh_desc(nr, &args, h).ok()?;
+        d.gen = g;
+        return install_answer(&d).or_else(|| forward_again(frame, tries));
     }
     // wave10 GV2: a device node vfs-server found and checked: the device opens here
     if let Some(dv) = dev_decode(r) {
@@ -836,18 +892,81 @@ const FH_INO_LIMIT: u64 = 1 << 45;
 /// inode): the handle, coded below every real result ([`fh_decode`]); a call that did not
 /// allow it, or an inode too large: the kernel answers (nothing happened in vfs-server).
 pub(super) fn fh_answer(c: &LxCall, redir: (u64, u64)) -> i64 {
-    let (tail, ino) = (redir.0 >> 32, redir.1);
+    // (wave24 24-O: and the generation the lookup saw, kept for this thread on this CPU:
+    // `fh_gen_take`)
+    let (ino, mnt, dir, gen) = crate::ipc::protocol::fh_gen_unpack(redir.1, (redir.0 >> 32) as u32);
     if c.flags & crate::ipc::protocol::LX_CALL_FHANSWER == 0 || !(c.nr == 2 || c.nr == 257) || ino >= FH_INO_LIMIT || ino == 0 {
         return LX_TO_KERNEL;
     }
-    let dir = (tail >> 16) & 1;
-    let mnt = tail & 0xFFFF;
-    (1u64 << 63 | dir << 61 | mnt << 45 | ino) as i64
+    fh_gen_keep(c.tid, ino, gen);
+    (1u64 << 63 | (dir as u64) << 61 | (mnt as u64) << 45 | ino) as i64
 }
+
+// wave24 24-O begin: the generation of an open's handle answer
+/// Per CPU: `(thread, inode, generation)` of the last [`fh_answer`] made there.
+static FH_GEN: [[AtomicU64; 3]; crate::arch::smp::MAX_CPUS] = [const { [const { AtomicU64::new(0) }; 3] }; crate::arch::smp::MAX_CPUS];
+
+/// Keeps generation `gen` of thread `tid`'s handle answer for `ino` on this CPU.
+fn fh_gen_keep(tid: u64, ino: u64, gen: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let s = &FH_GEN[crate::arch::percpu::cpu().min(crate::arch::smp::MAX_CPUS - 1)];
+        s[1].store(ino, Ordering::Relaxed);
+        s[2].store(gen, Ordering::Relaxed);
+        s[0].store(tid, Ordering::Release);
+    });
+}
+
+/// The generation [`fh_gen_keep`] kept on this CPU for thread `tid`'s answer for `ino`
+/// (taken); `None` when another answer took the slot since (the thread was switched out).
+fn fh_gen_take(tid: u64, ino: u64) -> Option<u64> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let s = &FH_GEN[crate::arch::percpu::cpu().min(crate::arch::smp::MAX_CPUS - 1)];
+        if tid == 0 || s[0].load(Ordering::Acquire) != tid || s[1].load(Ordering::Relaxed) != ino {
+            return None;
+        }
+        s[0].store(0, Ordering::Relaxed);
+        // (a slot left by an older answer of the same thread and inode, here before a move,
+        // holds an older generation: the check refuses it and the call is made again)
+        Some(s[2].load(Ordering::Relaxed))
+    })
+}
+
+/// wave24 24-O: the CPUs whose [`FH_STASH`] may hold a stash (bit per CPU), so the ordinary
+/// path looks at other CPUs' stashes only when there are any ([`sweep_stashes`]).
+static STASHED: AtomicU64 = AtomicU64::new(0);
+
+/// wave24 24-O: empties the stashes of thread `tid` on the CPUs of `mask` (one left there when
+/// its call's ordinary path ran on another CPU after a move: a later call of the same thread
+/// with the same path buffer and flags back there would take it, for whatever name the
+/// buffer held then), and drops the CPUs whose stash is gone or too old from [`STASHED`].
+fn sweep_stashes(mask: u64, tid: u64) {
+    let now = crate::arch::pit::ticks();
+    for c in 0..crate::arch::smp::MAX_CPUS {
+        if mask & 1 << c == 0 {
+            continue;
+        }
+        let s = &FH_STASH[c];
+        // (a plain load first: the other CPUs' lines are taken for writing only when they
+        // hold this thread's stash)
+        if s[0].load(Ordering::Acquire) == tid {
+            let _ = s[0].compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+        let live = |s: &[AtomicU64; 7]| s[0].load(Ordering::Acquire) != 0 && now.saturating_sub(s[5].load(Ordering::Relaxed)) <= 1;
+        if !live(s) {
+            STASHED.fetch_and(!(1 << c), Ordering::AcqRel);
+            // (a stash made there meanwhile keeps its bit)
+            if live(s) {
+                STASHED.fetch_or(1 << c, Ordering::AcqRel);
+            }
+        }
+    }
+}
+// wave24 24-O end
 
 /// Per CPU: a handle the lock-free path got, for the ordinary path to make: (thread,
 /// call number, coded handle, path pointer, flags, tick).
-static FH_STASH: [[AtomicU64; 6]; crate::arch::smp::MAX_CPUS] = [const { [const { AtomicU64::new(0) }; 6] }; crate::arch::smp::MAX_CPUS];
+/// (wave24 24-O: and a seventh word, the handle's generation: [`take_code_gen`])
+static FH_STASH: [[AtomicU64; 7]; crate::arch::smp::MAX_CPUS] = [const { [const { AtomicU64::new(0) }; 7] }; crate::arch::smp::MAX_CPUS];
 
 /// The words of call (`nr`, `args`) a stash is matched by: the path pointer, and the flags
 /// with the directory descriptor.
@@ -859,9 +978,15 @@ fn fh_key(nr: u64, args: &[u64; 6]) -> (u64, u64) {
     }
 }
 
-/// Keeps handle `h` of call (`tid`, `nr`, `args`) for [`fh_take`] on this CPU.
-fn fh_stash(tid: u64, nr: u64, args: &[u64; 6], (ino, mnt, dir): (u64, u32, bool)) {
-    stash_code(tid, nr, args, (1u64 << 63 | (dir as u64) << 61 | (mnt as u64) << 45 | ino) as i64);
+/// Keeps handle `h` of call (`tid`, `nr`, `args`), its object of generation `gen`, for
+/// [`fh_take`] on this CPU.
+fn fh_stash(tid: u64, nr: u64, args: &[u64; 6], (ino, mnt, dir): (u64, u32, bool), gen: u64) {
+    // (interrupts off: the generation and the other words are of one stash)
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let cpu = crate::arch::percpu::cpu().min(crate::arch::smp::MAX_CPUS - 1);
+        FH_STASH[cpu][6].store(gen, Ordering::Relaxed);
+        stash_code(tid, nr, args, (1u64 << 63 | (dir as u64) << 61 | (mnt as u64) << 45 | ino) as i64);
+    });
 }
 
 /// Keeps answer `code` of call (`tid`, `nr`, `args`) (an [`fh_answer`] or, wave10 GV2, a
@@ -876,6 +1001,7 @@ fn stash_code(tid: u64, nr: u64, args: &[u64; 6], code: i64) {
     s[4].store(f, Ordering::Relaxed);
     s[5].store(crate::arch::pit::ticks(), Ordering::Relaxed);
     s[0].store(tid, Ordering::Release);
+    STASHED.fetch_or(1 << cpu, Ordering::AcqRel); // wave24 24-O
 }
 
 /// The handle [`fh_stash`] kept on this CPU for exactly this call (same thread, number,
@@ -886,18 +1012,35 @@ fn fh_take(tid: u64, nr: u64, args: &[u64; 6]) -> Option<(u64, u32, bool)> {
 
 /// The answer [`stash_code`] kept on this CPU for exactly this call (as [`fh_take`]).
 fn take_code(tid: u64, nr: u64, args: &[u64; 6]) -> Option<i64> {
-    let cpu = crate::arch::percpu::cpu().min(crate::arch::smp::MAX_CPUS - 1);
-    let s = &FH_STASH[cpu];
-    if tid == 0 || s[0].load(Ordering::Acquire) != tid {
-        return None;
-    }
-    s[0].store(0, Ordering::Relaxed);
-    let (p, f) = fh_key(nr, args);
-    let fresh = crate::arch::pit::ticks().saturating_sub(s[5].load(Ordering::Relaxed)) <= 1;
-    if s[1].load(Ordering::Relaxed) != nr || s[3].load(Ordering::Relaxed) != p || s[4].load(Ordering::Relaxed) != f || !fresh {
-        return None;
-    }
-    Some(s[2].load(Ordering::Relaxed) as i64)
+    take_code_gen(tid, nr, args).map(|c| c.0)
+}
+
+/// [`take_code`] and the generation [`fh_stash`] kept with a handle (wave24 24-O; read with
+/// interrupts off, so the words are of one stash).
+fn take_code_gen(tid: u64, nr: u64, args: &[u64; 6]) -> Option<(i64, u64)> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let cpu = crate::arch::percpu::cpu().min(crate::arch::smp::MAX_CPUS - 1);
+        let s = &FH_STASH[cpu];
+        let mine = tid != 0 && s[0].load(Ordering::Acquire) == tid;
+        if mine {
+            s[0].store(0, Ordering::Relaxed);
+            STASHED.fetch_and(!(1u64 << cpu), Ordering::AcqRel);
+        }
+        // wave24 24-O: this thread's stashes on other CPUs go too
+        let others = STASHED.load(Ordering::Acquire) & !(1u64 << cpu);
+        if others != 0 && tid != 0 {
+            sweep_stashes(others, tid);
+        }
+        if !mine {
+            return None;
+        }
+        let (p, f) = fh_key(nr, args);
+        let fresh = crate::arch::pit::ticks().saturating_sub(s[5].load(Ordering::Relaxed)) <= 1;
+        if s[1].load(Ordering::Relaxed) != nr || s[3].load(Ordering::Relaxed) != p || s[4].load(Ordering::Relaxed) != f || !fresh {
+            return None;
+        }
+        Some((s[2].load(Ordering::Relaxed) as i64, s[6].load(Ordering::Relaxed)))
+    })
 }
 
 /// `(inode, mount, directory)` of an [`fh_answer`] result.
@@ -1091,7 +1234,10 @@ pub(super) fn fast(id: &super::Ident, frame: &SyscallFrame) -> Option<i64> {
     // reference of a file may ask zfs-server), from this CPU's stash: the call is not sent
     // again
     if let Some(h) = fh_decode(r) {
-        fh_stash(id.tid, nr, &c.args, h);
+        // (wave24 24-O: with its generation; none: the ordinary path sends the call again)
+        if let Some(g) = fh_gen_take(id.tid, h.0) {
+            fh_stash(id.tid, nr, &c.args, h, g);
+        }
         return None;
     }
     // wave9 GP2 end
@@ -1537,7 +1683,8 @@ fn install_with(t: &mut FdTable, d: &LxFhDesc, path: String, foreign: Option<(u6
     if !plain_ino(d.ino) && !crate::compat::linux::fuse_svc::is_remote(d.ino) {
         return Err(EINVAL);
     }
-    let file = OpenFile::new(d.ino, d.flags & KEEP, path);
+    // (wave24 24-O: refused, ESTALE, when the object number holds another object by now)
+    let file = OpenFile::new_checked(d.ino, d.gen, d.flags & KEEP, path)?;
     {
         let mut f = file.lock();
         f.foreign = foreign;
@@ -1578,6 +1725,13 @@ pub fn chdir_in(t: &mut FdTable, d: &LxFhDesc) -> Result<(), i64> {
         return Err(EINVAL);
     }
     let path = shown_path(t, d)?;
+    // wave24 24-O: the directory the walk saw (its generation; a newer object under the
+    // number: `ESTALE`, vfs-server answers `ENOENT`). A working directory holds no reference
+    // afterwards (as before: docs/path-cache-design.md 9.5)
+    if d.gen != 0 && plain_ino(d.ino) {
+        crate::fs::ZfsClient::open_ref_gen(d.ino, d.gen)?;
+        crate::fs::ZfsClient::release(d.ino);
+    }
     chdir_shown(t, d, path)
 }
 

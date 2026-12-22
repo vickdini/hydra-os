@@ -302,13 +302,17 @@ fn fill_mount_table() {
 fn parse_records() {
     let mut b = Vec::new();
     put_header(&mut b, 7, 9);
-    let a = PAttr { ino: 5, mode: REG, nlink: 2, uid: 3, gid: 4, rdev: 6, size: 7, blocks: 8, atime: (-1, 2), mtime: (3, 4), ctime: (5, 6), has_xattr: true };
+    let a = PAttr { ino: 5, mode: REG, nlink: 2, uid: 3, gid: 4, rdev: 6, size: 7, blocks: 8, atime: (-1, 2), mtime: (3, 4), ctime: (5, 6), has_xattr: true, gen: 0x1_2345_6789 & 0xFFFF_FFFF };
     put_name_rec(&mut b, 1, b"n", None);
     put_attr_rec(&mut b, &a);
     put_link_rec(&mut b, 5, b"target");
+    put_name_rec_gen(&mut b, 1, b"g", Some((5, 0xABCD)));
     let (m, r, recs) = parse(&b).unwrap();
     assert_eq!((m, r), (7, 9));
-    assert_eq!(recs, vec![Rec::Name { dir: 1, name: b"n", child: None }, Rec::Attr(a), Rec::Link { ino: 5, target: b"target" }]);
+    assert_eq!(
+        recs,
+        vec![Rec::Name { dir: 1, name: b"n", child: None, gen: 0 }, Rec::Attr(a), Rec::Link { ino: 5, target: b"target" }, Rec::Name { dir: 1, name: b"g", child: Some(5), gen: 0xABCD }]
+    );
     // truncated or unknown: refused
     assert!(parse(&b[..b.len() - 1]).is_none());
     let mut bad = b.clone();
@@ -480,6 +484,7 @@ fn encoders_match_vfs_server() {
             mtime: (next() as i64, next() as u32 % 1_000_000_000),
             ctime: (next() as i64, next() as u32 % 1_000_000_000),
             has_xattr: next() & 1 != 0,
+            gen: next() & 0xFF_FFFF,
         };
         if i % 11 == 0 {
             // a console node (4:N)
@@ -682,3 +687,88 @@ fn a_child_of_u64_max_is_not_kept() {
     assert_eq!(c.name(ROOT, b"x"), Got::No);
     assert_eq!(c.name(u64::MAX, b"y"), Got::No);
 }
+
+// wave24 24-O begin: generations (docs/path-cache-design.md 9)
+
+/// `at` with a generation.
+fn at_gen(ino: u64, mode: u32, gen: u64) -> PAttr {
+    PAttr { gen, ..at(ino, mode) }
+}
+
+#[test]
+fn generations_kept_with_names_and_attributes() {
+    let c = Cache::new();
+    let mut b = Vec::new();
+    put_header(&mut b, 0, ROOT);
+    put_attr_rec(&mut b, &at(ROOT, DIR));
+    put_name_rec_gen(&mut b, ROOT, b"f", Some((20, 7)));
+    put_attr_rec(&mut b, &at_gen(20, REG, 7));
+    let g = c.gen.load(Ordering::Acquire);
+    assert_eq!(c.fill(&b, g, 0), 3);
+    assert_eq!(c.name_gen(ROOT, b"f"), Got::Yes(Some((20, 7))));
+    assert_eq!(c.name(ROOT, b"f"), Got::Yes(Some(20)));
+    match c.attr(20) {
+        Got::Yes(a) => assert_eq!(a.gen, 7),
+        other => panic!("{:?}", other),
+    }
+    // a generation past 24 bits: its low bits are kept
+    let mut b = Vec::new();
+    put_header(&mut b, 0, ROOT);
+    put_name_rec_gen(&mut b, ROOT, b"big", Some((21, (1 << 24) + 3)));
+    put_attr_rec(&mut b, &at_gen(21, REG, (1 << 24) + 3));
+    assert_eq!(c.fill(&b, g, 0), 2);
+    assert_eq!(c.name_gen(ROOT, b"big"), Got::Yes(Some((21, 3))));
+    assert_eq!(ok_ino(c.walk(&root_who(), 0, 0, b"/big", true)), 21);
+    assert_eq!(ok_ino(c.walk(&root_who(), 0, 0, b"/f", true)), 20);
+}
+
+#[test]
+fn name_and_attributes_of_different_generations_miss() {
+    // the name was looked up when object 20 was generation 7; the attributes kept are of the
+    // newer object 20 (generation 8) that took its number: the walk must not answer
+    let c = Cache::new();
+    let g = c.gen.load(Ordering::Acquire);
+    let mut b = Vec::new();
+    put_header(&mut b, 0, ROOT);
+    put_attr_rec(&mut b, &at(ROOT, DIR));
+    put_name_rec_gen(&mut b, ROOT, b"old", Some((20, 7)));
+    put_attr_rec(&mut b, &at_gen(20, REG, 8));
+    c.fill(&b, g, 0);
+    let before = c.stats.miss[5].load(Ordering::Relaxed);
+    assert_eq!(c.walk(&root_who(), 0, 0, b"/old", true), Err(Why::Miss));
+    assert_eq!(c.stats.miss[5].load(Ordering::Relaxed), before + 1);
+    // (also as a directory on the way)
+    let mut b = Vec::new();
+    put_header(&mut b, 0, ROOT);
+    put_name_rec_gen(&mut b, ROOT, b"d", Some((30, 2)));
+    put_attr_rec(&mut b, &at_gen(30, DIR, 3));
+    put_name_rec_gen(&mut b, 30, b"x", Some((31, 1)));
+    put_attr_rec(&mut b, &at_gen(31, REG, 1));
+    c.fill(&b, g, 0);
+    assert_eq!(c.walk(&root_who(), 0, 0, b"/d/x", true), Err(Why::Miss));
+    // the fill brings both again: answered
+    let mut b = Vec::new();
+    put_header(&mut b, 0, ROOT);
+    put_name_rec_gen(&mut b, ROOT, b"old", Some((20, 8)));
+    c.fill(&b, g, 0);
+    assert_eq!(ok_ino(c.walk(&root_who(), 0, 0, b"/old", true)), 20);
+    // a generation not known on either side (0, older services): no check
+    let mut b = Vec::new();
+    put_header(&mut b, 0, ROOT);
+    put_name_rec(&mut b, ROOT, b"plain", Some(40));
+    put_attr_rec(&mut b, &at_gen(40, REG, 9));
+    put_name_rec_gen(&mut b, ROOT, b"plain2", Some((41, 9)));
+    put_attr_rec(&mut b, &at(41, REG));
+    c.fill(&b, g, 0);
+    assert_eq!(ok_ino(c.walk(&root_who(), 0, 0, b"/plain", true)), 40);
+    assert_eq!(ok_ino(c.walk(&root_who(), 0, 0, b"/plain2", true)), 41);
+}
+
+#[test]
+fn children_past_the_generation_field_are_not_kept_by_name() {
+    let c = Cache::new();
+    F::new().attr(at(ROOT, DIR)).name(ROOT, "x", Some(CHILD_LIMIT)).name(ROOT, "y", Some(CHILD_LIMIT - 1)).into(&c);
+    assert_eq!(c.name(ROOT, b"x"), Got::No);
+    assert_eq!(c.name(ROOT, b"y"), Got::Yes(Some(CHILD_LIMIT - 1)));
+}
+// wave24 24-O end

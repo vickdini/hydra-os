@@ -25,6 +25,11 @@ use crate::fs::fsproto::{Attr, EEXIST, EIO, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR
 pub const EACCES: i64 = -13;
 /// Stale handle: a node in a mount the caller's namespace does not have.
 pub const ESTALE: i64 = -116;
+/// wave24 24-O: lookups of one component made again at most (attributes of another object
+/// than the lookup found, [`Backend::fresh`]); then `ENOENT` (review 1: not `ESTALE`, which
+/// stat, access and the other path calls must not answer; the name kept naming objects
+/// that went away while it was looked up, as for a file unlinked meanwhile).
+pub const RESTEP_MAX: u32 = 8;
 use crate::fs::types::DnodeType;
 use crate::perm::{self, MAY_EXEC};
 use crate::proto::{SvcId, LXS_PROC, LX_VFS_PSEUDO_PROC};
@@ -160,6 +165,18 @@ pub trait Backend {
     /// wave22 22-C: the walk went from `dir` by `name` to `child` (`None`: no such name),
     /// not into a mount (the kernel's path cache may repeat it; nothing by default).
     fn step(&self, _dir: Node, _name: &[u8], _child: Option<Node>) {}
+    /// wave24 24-O: whether attributes `a` read right after a lookup found `n` are of the
+    /// object the lookup found (not of a newer object its number was given to meanwhile, by
+    /// the generation; yes by default). No: the walk looks the name up again.
+    fn fresh(&self, _n: Node, _a: &Attr) -> bool {
+        true
+    }
+    /// wave24 24-O review 1: the object a lookup found has no attributes any more (`ENOENT`:
+    /// it was removed, the name replaced by a rename, between the two requests). Yes: the walk
+    /// looks the name up again (no by default: `ENOENT` is the answer).
+    fn gone(&self, _n: Node) -> bool {
+        false
+    }
     /// wave13 SA: whether `n` is a pool object (not in a tmpfs or a FUSE mount, whose object
     /// numbers are of another space); yes by default.
     fn pool_object(&self, _n: Node) -> bool {
@@ -496,18 +513,40 @@ fn walk_in(be: &dyn Backend, cx: &Ctx, start: Start, path: &[u8], flags: u32, mu
             }
         }
         // (wave22 22-C: a missing name is a step too)
-        let next = match be.lookup(cur, &comp) {
-            Ok(n) => n,
-            Err(e) => {
-                if e == ENOENT {
-                    be.step(cur, &comp, None);
+        // (wave24 24-O: looked up again when the object it named was replaced meanwhile:
+        // `Backend::fresh`)
+        let mut tries = 0;
+        let (next, attr) = loop {
+            let next = match be.lookup(cur, &comp) {
+                Ok(n) => n,
+                Err(e) => {
+                    if e == ENOENT {
+                        be.step(cur, &comp, None);
+                    }
+                    return Err(e);
                 }
-                return Err(e);
+            };
+            let a = match be.getattr(next) {
+                Ok(a) => a,
+                Err(ENOENT) if be.gone(next) => {
+                    tries += 1;
+                    if tries >= RESTEP_MAX {
+                        return Err(ENOENT);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if be.fresh(next, &a) {
+                break (next, a);
+            }
+            tries += 1;
+            if tries >= RESTEP_MAX {
+                return Err(ENOENT);
             }
         };
         be.found(cur, &comp, next); // wave9 G6b-3
         let is_last = pending.is_empty();
-        let attr = be.getattr(next)?;
         if attr.kind() == DnodeType::Symlink && (!is_last || follow_last) {
             be.step(cur, &comp, Some(next)); // wave22 22-C
             links += 1;

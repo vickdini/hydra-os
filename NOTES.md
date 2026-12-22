@@ -822,3 +822,51 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
   kept; t33 test `a_cut_off_boot_file_keeps_the_pool_copy`, the t33 BootFile literals got the
   field); `tools/remote/nuc-stage-bin.sh` + new `stage-bin-remote.sh` (detached, lock, mount and
   space checks, per-run checked backup, atomic FILES.TXT with read-back, repair on failure).
+## w24-o
+
+Wave 24 group 24-O: open/unlink object-number reuse (docs/path-cache-design.md section 9).
+
+- Shared hot files:
+  - `src/ipc/protocol.rs`: appended `LxFhDesc::gen` and `LxVfsExecOut::gen` (both structs
+    grow by 8 bytes at the end); `fh_gen_pack`/`fh_gen_unpack` (generation bits in the free
+    bits of the `LX_REDIR_FH` answer); `LX_CALL_NOCACHE = 1 << 10` (an `LxCall::flags` bit);
+    `LX_EXEC_PLAN_GENS = 16`. No new message numbers.
+  - `src/fs/zfs/fsproto.rs`: `ESTALE`, `GEN_MASK`, `gen_word`, `gen_ok`; `FS_LOOKUP` reply data
+    = generation; `FS_OPEN_REF (ino, generation)` answers the generation (16-byte form only).
+  - `src/fs/client.rs` (24-B's file; only `ZfsClient::open_ref_gen` next to `open_ref`).
+  - `src/compat/linux/vfs.rs` (`open_path` retry, O_TRUNC after the reference),
+    `src/compat/linux/execve.rs` (`GenHold`, retry on ESTALE), `src/compat/linux/prof.rs` and
+    `src/admin/linux.rs` (one more summary line).
+  - `src/fs/fd.rs` (`OpenFile::new_checked`), `src/fs/zfs/mod.rs` (OPEN_REFS and linger
+    keep the generation, `open_ref_gen`, `STALE_OPENS`), `src/lx/fileh.rs` (FH_GEN slot,
+    stash word 6, `sweep`, `forward_again`, `stale_summary`), `src/lx/xplan.rs`,
+    `src/lx/pcache_core.rs` + `pcache.rs` (24-bit generation in name and attr entries; fill
+    records +4 bytes each).
+  - vfs-server: `be.rs`, `cache.rs`, `zfs.rs`, `walk.rs` (`Backend::fresh`, `RESTEP_MAX`),
+    `calls/{ctxt,make,mod,open}.rs`, `pcfill.rs`, `xfile.rs`. linux-server: `exec.rs`.
+    zfs-server: `serve.rs`, `durable.rs`, `zfs/zpl.rs`.
+- Host fakes and stubs (shared): `tests/linger_stub.rs` (`STALE_OPENS`), `stale_summary`
+  stubs in `tests/host`, `host-t29`, `host-t33`, `host-t34`; `OpenFile::new_checked` in
+  `host-t26` and `host-t30` (`STALE_GEN`, `Rec::open_gens`); `host-t30` `percpu::CPU` (settable);
+  `host-t33` fakefs `FS_OPEN_REF` checks the generation; `host-w7-71` fake `restep` (`fresh`).
+- The new VM test: `tests/linux/reusestorm_test.c` -> `esp/bin/reusestorm.elf` (built in WSL:
+  `gcc -O1 -w -pthread -o esp/bin/reusestorm.elf tests/linux/reusestorm_test.c && strip
+  esp/bin/reusestorm.elf`). For `scratch/run_suite.py`: `"reusestorm"` in the extra list and
+  the line after plusstorm's (`./reusestorm /tmp/rsd 5`).
+- Wire compatibility: an older vfs-server answers generation 0 (no check); old 8-byte
+  `FS_OPEN_REF` log records replay to answer 0. Kernel, zfs-server, vfs-server and
+  linux-server ship together in the image anyway.
+- NUC: `tools/remote/nuc-w24o.sh HOST [SECS] [MODE]` copies esp/bin/reusestorm.elf and runs it in
+  ~/w24o (no person needed).
+- Review 1 (docs/path-cache-design.md 9.5), more shared files:
+  - `src/ipc/protocol.rs`: `LX_KCALL_FIFO` now takes `(ino, flags, generation)`; the
+    vfs-server FIFO redirect to lx-ipc carries the generation in its tail. No new numbers.
+  - `userland/drivers/lx-ipc/src/pipe.rs`: FIFOs are kept by `(ino, generation)`
+    (`Pipe::gen`; the persisted record gets the generation after the peer word, and older
+    records read 0).
+  - `src/lx/fileh.rs` `chdir_in` (generation check), `src/compat/linux/vfs.rs` (`STALE_OPEN`
+    sentinel), vfs-server `calls/cwd.rs`, `cache.rs` (`forget_if_stale`), `be.rs`, `walk.rs`
+    (`ENOENT` after `RESTEP_MAX`; `Backend::gone`: a getattr `ENOENT` right after the lookup looks again), `calls/ctxt.rs`.
+  - Host fakes: `host-t30` `ZfsClient::open_ref_gen`/`release` + `Rec::released`;
+    `host-t26` `fake::fd::REFUSE_CHECKED`.
+  - reusestorm has a `fifo` mode (in `all`; `nuc-w24o.sh` accepts it).

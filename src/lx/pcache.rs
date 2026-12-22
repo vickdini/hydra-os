@@ -472,7 +472,7 @@ pub fn set_plus_max(n: u64) {
 
 /// Pool object `a` as the cache keeps it.
 fn pattr(a: &crate::fs::zfs::zpl::Attr) -> PAttr {
-    PAttr { ino: a.ino, mode: a.mode, nlink: a.nlink, uid: a.uid, gid: a.gid, rdev: a.rdev, size: a.size, blocks: a.blocks, atime: a.atime, mtime: a.mtime, ctime: a.ctime, has_xattr: a.has_xattr }
+    PAttr { ino: a.ino, mode: a.mode, nlink: a.nlink, uid: a.uid, gid: a.gid, rdev: a.rdev, size: a.size, blocks: a.blocks, atime: a.atime, mtime: a.mtime, ctime: a.ctime, has_xattr: a.has_xattr, gen: a.generation }
 }
 
 /// Whether a name another service may serve ([`core_::may_serve`]) is a plain entry of `dir`
@@ -615,12 +615,13 @@ pub fn summary() -> alloc::string::String {
         k.stats.wipes.load(Ordering::Relaxed),
         k.bytes() / 1024
     ) + &alloc::format!(
-        " (misses: name {}/{} attrs {}/{} link {}; last/before)",
+        " (misses: name {}/{} attrs {}/{} link {}; last/before; generation {})",
         k.stats.miss[0].load(Ordering::Relaxed),
         k.stats.miss[1].load(Ordering::Relaxed),
         k.stats.miss[2].load(Ordering::Relaxed),
         k.stats.miss[3].load(Ordering::Relaxed),
-        k.stats.miss[4].load(Ordering::Relaxed)
+        k.stats.miss[4].load(Ordering::Relaxed),
+        k.stats.miss[5].load(Ordering::Relaxed)
     ) + &alloc::format!(
         " (fill calls {}, {} ns each)",
         FILL_CALLS.load(Ordering::Relaxed),

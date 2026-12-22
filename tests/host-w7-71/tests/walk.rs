@@ -588,3 +588,32 @@ mod policy_hooks {
         assert!(h3.seen.borrow().contains(&(sec, b"f".to_vec(), f)));
     }
 }
+
+// wave24 24-O: the object a lookup found was replaced before its attributes were read (the
+// back end answers RESTEP): the component is looked up again; at most RESTEP_MAX times
+#[test]
+fn a_replaced_object_is_looked_up_again() {
+    let t = tree();
+    let cx = root_cx();
+    t.fs.restep.set(2);
+    let before = t.fs.requests.get();
+    assert_eq!(w(&t, &cx, "/usr/bin/bash"), Ok(t.bash));
+    assert_eq!(t.fs.restep.get(), 0);
+    let with = t.fs.requests.get() - before;
+    let before = t.fs.requests.get();
+    assert_eq!(w(&t, &cx, "/usr/bin/bash"), Ok(t.bash));
+    assert_eq!(with, t.fs.requests.get() - before + 4, "two more lookups and getattrs");
+    // (review 1: then ENOENT, never ESTALE, which stat and access must not answer)
+    t.fs.restep.set(walk::RESTEP_MAX);
+    assert_eq!(w(&t, &cx, "/usr/bin/bash"), Err(-2));
+    t.fs.restep.set(0);
+    // (review 1: an object freed between the lookup and its attributes, a rename over the
+    // name: looked up again too, never ENOENT for a name that always names a file)
+    t.fs.vanish.set(3);
+    assert_eq!(w(&t, &cx, "/usr/bin/bash"), Ok(t.bash));
+    assert_eq!(t.fs.vanish.get(), 0);
+    t.fs.vanish.set(walk::RESTEP_MAX);
+    assert_eq!(w(&t, &cx, "/usr/bin/bash"), Err(-2));
+    t.fs.vanish.set(0);
+    assert_eq!(w(&t, &cx, "/etc/passwd"), Ok(t.passwd));
+}

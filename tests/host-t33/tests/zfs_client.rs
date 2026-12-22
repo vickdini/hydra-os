@@ -911,3 +911,57 @@ fn in_memory_file_write_drops_set_id_bits_and_keeps_the_pool_empty() {
     tmem::forget(f);
     tmem::drop_instance(4242);
 }
+
+// wave24 24-O begin: an open checks the generation its lookup saw (docs/path-cache-design.md 9)
+#[test]
+fn opens_of_a_reused_object_number_are_refused() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _g = serial();
+    zfs::linger_flush();
+    clear_ops();
+    let d = fakefs::test_dir("gen");
+    let f = with_fs(|fs| fs.put(d, "f", b""));
+    let set_gen = |g: u64| with_fs(|fs| fs.nodes.get_mut(&f).unwrap().attr.generation = g);
+    let (k0, s0) = (zfs::STALE_OPENS[0].load(Relaxed), zfs::STALE_OPENS[1].load(Relaxed));
+    // a normal open: one request, the generation checked by the server
+    assert_eq!(ZfsClient::open_ref_gen(f, 1), Ok(()));
+    assert_eq!(ops(FS_OPEN_REF), 1);
+    // held with generation 1: an open that saw another generation is refused here, asking nothing
+    assert_eq!(ZfsClient::open_ref_gen(f, 2), Err(ESTALE));
+    assert_eq!(ops(FS_OPEN_REF), 1);
+    assert_eq!(zfs::STALE_OPENS[0].load(Relaxed), k0 + 1);
+    // (no check: counted as before)
+    ZfsClient::open_ref(f);
+    assert_eq!(ZfsClient::open_ref_gen(f, 1), Ok(()));
+    for _ in 0..3 {
+        ZfsClient::release(f);
+    }
+    assert_eq!(ops(FS_RELEASE), 1);
+    assert_eq!(with_fs(|fs| fs.refs.get(&f).copied()), Some(0));
+    // the number now belongs to a newer object (generation 5): the server refuses the old
+    // generation, the count is rolled back (the next open asks again)
+    set_gen(5);
+    assert_eq!(ZfsClient::open_ref_gen(f, 1), Err(ESTALE));
+    assert_eq!(zfs::STALE_OPENS[1].load(Relaxed), s0 + 1);
+    assert_eq!(with_fs(|fs| fs.refs.get(&f).copied()), Some(0));
+    assert_eq!(ZfsClient::open_ref_gen(f, 5), Ok(()));
+    assert_eq!(ops(FS_OPEN_REF), 3);
+    ZfsClient::release(f);
+    assert_eq!(with_fs(|fs| fs.refs.get(&f).copied()), Some(0));
+    // a lingering reference keeps its generation: the wrong one is refused without a request,
+    // the right one takes the lingering reference
+    zfs::LINGER_ON.store(true, Relaxed);
+    fake::TICKS.set(20_000);
+    assert_eq!(ZfsClient::open_ref_gen(f, 5), Ok(()));
+    ZfsClient::release(f);
+    let (o, r) = (ops(FS_OPEN_REF), ops(FS_RELEASE));
+    assert_eq!(ZfsClient::open_ref_gen(f, 1), Err(ESTALE));
+    assert_eq!(zfs::STALE_OPENS[0].load(Relaxed), k0 + 2);
+    assert_eq!(ZfsClient::open_ref_gen(f, 5), Ok(()));
+    assert_eq!((ops(FS_OPEN_REF), ops(FS_RELEASE)), (o, r), "the lingering reference is taken");
+    ZfsClient::release(f);
+    zfs::linger_flush();
+    zfs::LINGER_ON.store(false, Relaxed);
+    assert_eq!(with_fs(|fs| fs.refs.get(&f).copied()), Some(0));
+}
+// wave24 24-O end

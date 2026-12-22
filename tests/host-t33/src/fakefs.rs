@@ -729,8 +729,15 @@ impl FakeFs {
                 Ok((0, w.len()))
             }
             FS_OPEN_REF => {
-                *self.refs.entry(r.u64()).or_insert(0) += 1;
-                Ok((0, 0))
+                // wave24 24-O: (ino, generation): a generation other than 0 is checked
+                let ino = r.u64();
+                let want = if params.len() >= 16 { r.u64() } else { 0 };
+                let g = self.nodes.get(&ino).map(|n| n.attr.generation);
+                if want != 0 && !g.is_some_and(|g| gen_ok(g, want)) {
+                    return Err(ESTALE);
+                }
+                *self.refs.entry(ino).or_insert(0) += 1;
+                Ok((if params.len() >= 16 { g.unwrap_or(0) } else { 0 }, 0))
             }
             FS_RELEASE => {
                 *self.refs.entry(r.u64()).or_insert(0) -= 1;
