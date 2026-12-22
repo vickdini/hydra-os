@@ -869,10 +869,11 @@ fn forward_try(frame: &SyscallFrame, tries: u32) -> Option<i64> {
     drop(held);
     // wave9 GP2: the handle in the answer (an unreadable path: the kernel opens)
     if let Some(h) = fh_decode(r) {
-        let mut d = fh_desc(nr, &args, h).ok()?;
-        // wave24 24-O: with the generation the answer carried (lost when this thread left
-        // the CPU in between: the call is made again, as for a refused handle)
+        // wave24 24-O: with the generation the answer carried, taken at once (before the
+        // user copy below, which may fault and move this thread; lost when it left the CPU
+        // in between: the call is made again, as for a refused handle)
         let Some(g) = fh_gen_take(tid, h.0) else { return forward_again(frame, tries) };
+        let mut d = fh_desc(nr, &args, h).ok()?;
         d.gen = g;
         return install_answer(&d).or_else(|| forward_again(frame, tries));
     }
@@ -945,7 +946,11 @@ fn sweep_stashes(mask: u64, tid: u64) {
             continue;
         }
         let s = &FH_STASH[c];
-        let _ = s[0].compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Relaxed);
+        // (a plain load first: the other CPUs' lines are taken for writing only when they
+        // hold this thread's stash)
+        if s[0].load(Ordering::Acquire) == tid {
+            let _ = s[0].compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
         let live = |s: &[AtomicU64; 7]| s[0].load(Ordering::Acquire) != 0 && now.saturating_sub(s[5].load(Ordering::Relaxed)) <= 1;
         if !live(s) {
             STASHED.fetch_and(!(1 << c), Ordering::AcqRel);
