@@ -8,7 +8,7 @@ One line per file of DIR (FILES.TXT itself left out), sorted by name:
 CRC-32 is zlib's. The kernel (src/fs/bootlist.rs parse_files_txt) reads it in
 read_boot_files and merges it with the firmware's listing of \\bin, so a firmware whose
 directory listing stops early (the NUC's, at the first long name) still imports every
-file. CR LF line ends, ASCII names only (names with spaces or a slash are left out).
+file. LF line ends, ASCII names only (names with spaces or a slash are left out).
 """
 import os
 import sys
@@ -24,7 +24,7 @@ def main():
     n = 0
     for name in sorted(os.listdir(d)):
         p = os.path.join(d, name)
-        if name.upper() == "FILES.TXT" or not os.path.isfile(p):
+        if name.upper() in ("FILES.TXT", "FILES.TXT.NEW") or not os.path.isfile(p):
             continue
         if not name.isascii() or " " in name or "\\" in name:
             print(f"files_txt.py: left out (not a plain ASCII name): {name!r}", file=sys.stderr)
@@ -42,7 +42,7 @@ def main():
         n += 1
     tmp = out + ".new"
     with open(tmp, "wb") as f:
-        f.write(("\r\n".join(lines) + "\r\n").encode("ascii"))
+        f.write(("\n".join(lines) + "\n").encode("ascii"))
     os.replace(tmp, out)
     print(f"FILES.TXT: {n} files")
 

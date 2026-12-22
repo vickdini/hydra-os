@@ -30,12 +30,12 @@ w = sys.argv[1]
 with open(w + "/FILES.TXT", "ab") as f:
     for n in sorted(os.listdir(w + "/add")):
         b = open(w + "/add/" + n, "rb").read()
-        f.write(b"%08x %d %s\r\n" % (zlib.crc32(b) & 0xFFFFFFFF, len(b), n.encode()))
+        f.write(b"%08x %d %s\n" % (zlib.crc32(b) & 0xFFFFFFFF, len(b), n.encode()))
 PY
 mcopy -i $W/base.img $W/add/* ::/bin/ && mcopy -o -i $W/base.img $W/FILES.TXT ::/bin/FILES.TXT || { echo "FAIL: cannot add the test files"; exit 1; }
-NBIN=$(mdir -b -i $W/base.img ::/bin | grep -c .)   # FILES.TXT included: the kernel lists every file
+NBIN=$(mdir -b -i $W/base.img ::/bin | grep -vic '/files\.txt\(\.new\)\?$')   # as the kernel counts: FILES.TXT left out
 NTXT=$(grep -vc '^#' $W/FILES.TXT)
-echo "image: $NBIN files in \\bin (FILES.TXT included), $NTXT in FILES.TXT"
+echo "image: $NBIN files in \\bin (FILES.TXT left out), $NTXT in FILES.TXT"
 cp $W/base.img $W/fail.img; mv $W/base.img $W/plain.img
 printf 'bootfiles-failat=%s\r\n' "$K" > $W/options.txt
 mmd -i $W/fail.img ::/hydra 2>/dev/null; mcopy -o -i $W/fail.img $W/options.txt ::/hydra/options.txt

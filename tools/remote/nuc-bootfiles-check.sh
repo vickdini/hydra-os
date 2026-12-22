@@ -13,7 +13,7 @@ I=/dev/$d@@$s
 T=$(mktemp -d); trap 'rm -rf $T' EXIT
 mdir -b -i $I ::/bin > $T/bin.txt || { echo "cannot list the EFI partition's \\bin"; exit 1; }
 sed 's|.*/||' $T/bin.txt > $T/names.txt
-NBIN=$(grep -c . $T/names.txt)   # FILES.TXT included, as the kernel counts
+NBIN=$(grep -vic '^files\.txt\(\.new\)\?$' $T/names.txt)   # as the kernel counts: FILES.TXT left out
 NWANT=$(grep -iE '\.(elf|so|chk)$|\.so\.' $T/names.txt | wc -l)
 NTXT=0; mcopy -n -i $I ::/bin/FILES.TXT $T/FILES.TXT 2>/dev/null && NTXT=$(tr -d '\r' < $T/FILES.TXT | grep -vc '^#')
 echo "EFI partition: $NBIN files in \\bin ($NWANT the kernel imports), FILES.TXT: $NTXT entries"
