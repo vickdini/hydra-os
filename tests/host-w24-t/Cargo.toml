@@ -1,0 +1,16 @@
+[package]
+name = "hydra_hosttests_w24_t"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 24-T's host unit tests: the Bluetooth service's modules (Realtek epatch parser and download fragments, HCI/mgmt/L2CAP encoding, the host stack against the fake controller: init, power, discovery, pairing, L2CAP) and usb-driver's interface sharing rules"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+ruzstd = { version = "0.7.3", default-features = false }

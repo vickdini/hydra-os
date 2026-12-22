@@ -140,6 +140,9 @@ pub mod screen;
 // w23-n: the Wi-Fi driver for the NetworkManager stand-in (device 1:251)
 #[cfg(target_os = "uefi")]
 pub mod wifictl;
+// w24-t: /dev/rfkill, the Bluetooth adapter's switch (device 10:242)
+#[cfg(target_os = "uefi")]
+pub mod rfkill;
 /// wave13 G13C: udev's name encoding for the device records
 pub mod udev_names;
 // A host test build (not the UEFI target) supplies these modules itself: the real files it

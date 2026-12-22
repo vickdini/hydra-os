@@ -294,8 +294,11 @@ impl Tree {
         let dir = self.dir(s, parent)?;
         if let Some(i) = self.existing(s, dir, name, kind)? {
             let a = s.getattr(i)?;
-            // A boot starts with root owning every node (the seat daemon hands some out)
-            if a.rdev == rdev && a.uid == 0 && a.gid == gid && a.mode & 0o777 == perm {
+            // A boot starts with root owning every node (the seat daemon hands some out).
+            // 24-T review 2: only the boot's first writing takes them back; later ones (each
+            // `linux ...` of the shell, device changes) keep the owner hydra-logind gave.
+            let owner_ok = a.uid == 0 || BOOTED.load(core::sync::atomic::Ordering::Acquire);
+            if a.rdev == rdev && owner_ok && a.gid == gid && a.mode & 0o777 == perm {
                 return Ok(());
             }
             s.unlink(dir, name.as_bytes())?;
@@ -305,6 +308,9 @@ impl Tree {
         Ok(())
     }
 }
+
+/// 24-T review 2: the device tree was written once this boot (see [`Tree::node_kind`]).
+pub static BOOTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Looks `path` up below directory `root`, following symbolic links up to 16 hops.
 ///
@@ -1667,11 +1673,14 @@ pub fn populate(root: &str) -> Result<(), &'static str> {
         sensors_tree(&mut tree, s)?; // wave15 GE
         boot_flag_files(&mut tree, s, &facts)?;
         dm_boot_tree(&mut tree, s)?; // w20-k
+        rfkill_node(&mut tree, s)?; // w24-t
+        bt_tree(&mut tree, s, super::rfkill::state().0, super::rfkill::state().1)?; // w24-t
         efivars_tree(&mut tree, s, efivars.as_deref())
     }) {
         crate::kprintln!("[devices] writing the device tree into {} failed at {}: errno {}", root, tree.at, -e);
         return Err("could not write the device tree");
     }
+    BOOTED.store(true, core::sync::atomic::Ordering::Release);
     // Access policies (Group D): the saved policy is enforced from the first setup on
     super::abac::boot_load(root);
     start_udev_control(root);
@@ -2889,6 +2898,76 @@ fn efivars_tree(t: &mut Tree, s: &mut ZfsServer, vars: Option<&[(String, Vec<u8>
     }
     Ok(())
 }
+
+// w24-t begin: the Bluetooth adapter (Bluetooth step 1)
+/// `/dev/rfkill` (always: programs open it to learn that there is no switch). 24-T review 1
+/// (M4): mode 0664, root's, so only root (and processes it gives the file to) may switch
+/// radios; as on Ubuntu (udev's `uaccess` tag on rfkill) the user of the active session gets
+/// it from hydra-logind (`grant_seat_devices`: the `G:uaccess` record below and the
+/// `/sys/dev/char/10:242` link it finds the node by), so the desktop's Bluetooth switch
+/// (BluezQt writes `/dev/rfkill`) works for them and for nobody else. Written with the other
+/// nodes at every `populate`; after the boot's first one an existing node keeps the owner
+/// hydra-logind gave it ([`BOOTED`]), and the Bluetooth tree's refresh never touches it.
+fn rfkill_node(t: &mut Tree, s: &mut ZfsServer) -> Result<(), i64> {
+    t.node_mode(s, "/dev/rfkill", super::rfkill::RDEV, 0, 0o664)?;
+    const MISC: &str = "/sys/devices/virtual/misc/rfkill";
+    t.file(s, &alloc::format!("{}/uevent", MISC), "MAJOR=10\nMINOR=242\nDEVNAME=rfkill\n")?;
+    t.file(s, &alloc::format!("{}/dev", MISC), "10:242\n")?;
+    t.link(s, "/sys/dev/char/10:242", "../../devices/virtual/misc/rfkill")?;
+    t.link(s, "/sys/class/misc/rfkill", "../../devices/virtual/misc/rfkill")?;
+    t.file(s, "/run/udev/data/c10:242", "I:1000000\nG:uaccess\nQ:uaccess\nV:1\n")?;
+    Ok(())
+}
+
+/// While the Bluetooth service has an adapter: its `hci0` device with its rfkill switch, as
+/// Linux's Bluetooth and rfkill classes show them (under `/sys/devices/virtual`, the USB
+/// place is not told): `/sys/class/bluetooth/hci0`, `/sys/class/rfkill/rfkill0` (`name`,
+/// `type`, `index`, `state`, `soft`, `hard`, `persistent`, `uevent`). Without an adapter
+/// they are removed.
+fn bt_tree(t: &mut Tree, s: &mut ZfsServer, present: bool, soft: bool) -> Result<(), i64> {
+    const HCI: &str = "/sys/devices/virtual/bluetooth/hci0";
+    if !present {
+        for (dir, name) in [("/sys/class/bluetooth", "hci0"), ("/sys/class/rfkill", "rfkill0"), ("/sys/devices/virtual/bluetooth", "hci0")] {
+            if let Some(d) = lookup_path(s, t.root, dir) {
+                remove_all(t, s, d, name)?;
+            }
+        }
+        return Ok(());
+    }
+    t.file(s, &alloc::format!("{}/uevent", HCI), "DEVTYPE=host\n")?;
+    t.file(s, &alloc::format!("{}/type", HCI), "USB\n")?;
+    let rf = alloc::format!("{}/rfkill0", HCI);
+    let state = if soft { "0" } else { "1" };
+    for (name, value) in [
+        ("name", String::from("hci0\n")),
+        ("type", String::from("bluetooth\n")),
+        ("index", String::from("0\n")),
+        ("state", alloc::format!("{}\n", state)),
+        ("soft", alloc::format!("{}\n", soft as u8)),
+        ("hard", String::from("0\n")),
+        ("hard_block_reasons", String::from("0x0\n")),
+        ("persistent", String::from("0\n")),
+        ("uevent", alloc::format!("RFKILL_NAME=hci0\nRFKILL_TYPE=bluetooth\nRFKILL_STATE={}\n", state)),
+    ] {
+        t.file(s, &alloc::format!("{}/{}", rf, name), &value)?;
+    }
+    t.link(s, "/sys/class/bluetooth/hci0", "../../devices/virtual/bluetooth/hci0")?;
+    t.link(s, "/sys/class/rfkill/rfkill0", "../../devices/virtual/bluetooth/hci0/rfkill0")?;
+    Ok(())
+}
+
+/// Rewrites the Bluetooth entries (the adapter came, went or was blocked; a kernel task of
+/// `rfkill.rs`).
+#[cfg(target_os = "uefi")]
+pub fn refresh_bt_tree(present: bool, soft: bool) {
+    let Some(root) = LINUX_ROOT.lock().clone() else { return };
+    let Ok(root_ino) = crate::fs::ZfsClient::resolve(0, root.as_bytes(), true) else { return };
+    let mut tree = Tree { root: root_ino, changed: false, at: String::new() };
+    if let Err(e) = crate::fs::zfs::with_server(|s| bt_tree(&mut tree, s, present, soft)) {
+        crate::kprintln!("[devices] rewriting the Bluetooth entries failed at {}: errno {}", tree.at, -e);
+    }
+}
+// w24-t end
 
 /// Rewrites the UEFI variable files (after a variable changed).
 pub fn refresh_efivars() {

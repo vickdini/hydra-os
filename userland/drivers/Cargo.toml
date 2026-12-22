@@ -27,6 +27,8 @@ members = ["hydra-rt", "ata-driver", "ahci-driver", "e1000-driver", "net-server"
     "usbnet-driver",
     # w20-w: the RTL8821CU Wi-Fi driver
     "wifi-rtw88",
+    # w24-t: the Bluetooth service
+    "bt-hci",
     ]
 
 [workspace.dependencies]

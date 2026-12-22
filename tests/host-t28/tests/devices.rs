@@ -725,3 +725,19 @@ fn unlocked_cleartext_devices_are_hidden_from_the_desktop() {
         assert!(!devices::dm_db(&node(u), 1).contains("UDISKS_IGNORE"), "{}", u);
     }
 }
+
+/// 24-T review 1 (M4): /dev/rfkill is root's, 0664, tagged `uaccess` (hydra-logind gives it
+/// to the active session's user, finding it through /sys/dev/char/10:242).
+#[test]
+fn rfkill_node_is_roots_and_tagged_for_the_seat() {
+    root();
+    populate();
+    let n = fs_node(&path("/dev/rfkill")).unwrap();
+    assert_eq!((n.mode, n.rdev, n.uid, n.gid), (0o020664, makedev(10, 242), 0, 0));
+    assert!(text("/run/udev/data/c10:242").contains("G:uaccess\n"));
+    assert_eq!(link("/sys/dev/char/10:242"), "../../devices/virtual/misc/rfkill");
+    assert!(text("/sys/devices/virtual/misc/rfkill/uevent").contains("DEVNAME=rfkill\n"));
+    // no adapter in this binary: no hci0
+    assert!(!exists("/sys/class/bluetooth/hci0"));
+    second_run_writes_nothing();
+}

@@ -196,6 +196,10 @@ impl Xhci {
         if RTW8821CU_IDS.contains(&(v, p)) {
             hydra_rt::sys::svc_signal(ENDPOINT_USB_DEV, USBDEV_SIGNAL_WIFI);
         }
+        // w24-t: a Bluetooth controller: the kernel starts the Bluetooth service
+        if !self.devices[di].internal && udesc::has_bt(&self.devices[di].funcs) {
+            hydra_rt::sys::svc_signal(ENDPOINT_USB_DEV, USBDEV_SIGNAL_BT);
+        }
     }
 
     /// Device `di` goes away (its claims with it: [`Xhci::usbdev_detached`]).
@@ -342,7 +346,10 @@ impl Xhci {
             r[12] = d.port as u8;
             r[13] = d.depth as u8;
             r[14] = d.num_configs;
-            r[15] = if d.internal { USBDEV_F_INTERNAL } else { 0 } | if d.claims.is_empty() { 0 } else { USBDEV_F_CLAIMED };
+            // w24-t: claimed once every function with data endpoints is (a composite
+            // device's other half stays open to its driver)
+            let claimed: Vec<u8> = d.claims.iter().map(|c| c.iface).collect();
+            r[15] = if d.internal { USBDEV_F_INTERNAL } else { 0 } | if udesc::all_claimed(&d.funcs, &claimed) { USBDEV_F_CLAIMED } else { 0 };
             r[16..20].copy_from_slice(&d.route.to_le_bytes());
             r[20] = d.cur_config;
             r[24..26].copy_from_slice(&d.bcd.to_le_bytes());
@@ -558,7 +565,11 @@ impl Xhci {
     fn usbdev_control(&mut self, w: &mut [u8], h: u32, s: Setup, off: u64, arg3: u64, owner: u32) -> i64 {
         let Some(di) = self.dev_of_handle(h) else { return ENODEV };
         let (ifaces, eps) = self.owned(di, owner);
-        if ifaces.is_empty() || !udesc::control_allowed(&s, &ifaces, &eps) {
+        // w24-t: a device several clients share: requests to the device go to its half
+        let d = &self.devices[di];
+        let shared = d.claims.iter().any(|c| c.owner != owner);
+        let classes: Vec<u8> = ifaces.iter().map(|i| d.funcs.iter().find(|f| f.iface == *i).map_or(0xFF, |f| f.class)).collect();
+        if ifaces.is_empty() || !udesc::control_allowed_shared(&s, &ifaces, &eps, &classes, shared) {
             return EPERM;
         }
         let len = s.len as usize;

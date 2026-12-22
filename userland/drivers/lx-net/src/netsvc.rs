@@ -13,7 +13,7 @@ use crate::client::Cx;
 
 /// Whether `kind` is an object kind of this service.
 pub fn owns_kind(kind: u32) -> bool {
-    matches!(kind, LX_OBJ_KIND_INET | LX_OBJ_KIND_NETLINK | LX_OBJ_KIND_PACKET) // (wave15 GE: AF_PACKET)
+    matches!(kind, LX_OBJ_KIND_INET | LX_OBJ_KIND_NETLINK | LX_OBJ_KIND_PACKET | LX_OBJ_KIND_BT) // (wave15 GE: AF_PACKET; w24-t: AF_BLUETOOTH)
 }
 
 /// Serves forwarded call `cx` if it is one of this service's: `Some((result, flags))`.
@@ -52,6 +52,8 @@ pub fn closed(slot: u32, kind: u32) -> bool {
         crate::inet::closed(slot);
     } else if kind == LX_OBJ_KIND_PACKET {
         crate::packet::closed(slot); // wave15 GE
+    } else if kind == LX_OBJ_KIND_BT {
+        crate::bt::closed(slot); // w24-t
     } else {
         crate::netlink::closed(slot);
     }
@@ -83,5 +85,9 @@ pub fn tick(now: u64) -> Option<u64> {
 /// net-server gone): readiness relayed, blocked calls tried again.
 pub fn main_work(bits: u64) {
     crate::socket::notified(bits);
+    // w24-t: the Bluetooth service's doorbell
+    if bits & NOTIFY_LX_BT != 0 {
+        crate::bt::notified();
+    }
     crate::socket::relay_check();
 }

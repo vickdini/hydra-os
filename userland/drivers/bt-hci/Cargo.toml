@@ -1,0 +1,10 @@
+[package]
+name = "bt-hci"
+version = "0.1.0"
+edition = "2021"
+description = "Hydra Bluetooth service (step 1 of docs/bluetooth-plan.md): USB HCI controllers on usb-driver's device protocol, Realtek firmware patches, the BR/EDR + LE host stack (HCI core, Linux's management protocol, L2CAP) for AF_BLUETOOTH sockets, and a fake controller for tests"
+
+[dependencies]
+hydra-rt = { workspace = true }
+# zstd decompression of Ubuntu's firmware files (MIT), without std
+ruzstd = { version = "0.7.3", default-features = false }

@@ -650,7 +650,9 @@ pub const USBDEV_RECORD: usize = 32;
 /// [`MSG_USBDEV_LIST`] flag: usb-driver drives this device itself (hub, HID, disk): not
 /// claimable.
 pub const USBDEV_F_INTERNAL: u8 = 1;
-/// [`MSG_USBDEV_LIST`] flag: an interface of it is claimed.
+/// [`MSG_USBDEV_LIST`] flag: an interface of it is claimed (w24-t: every interface with bulk
+/// or interrupt endpoints is, when its functions are known: a composite device such as the
+/// RTL8821CU, Bluetooth and Wi-Fi, stays open to the driver of its other half).
 pub const USBDEV_F_CLAIMED: u8 = 2;
 /// Hot-plug events after sequence number `[after, offset, capacity]` -> `[count, last
 /// sequence, driver epoch, events lost]`; records of [`USBDEV_EVENT_RECORD`] bytes: `seq u32,
@@ -845,6 +847,114 @@ pub const MSG_WIFI_INFO: u32 = 0xB206;
 /// `[]` -> `[0, bytes, 1 while a scan runs, 0]`.
 pub const MSG_WIFI_LIST: u32 = 0xB207;
 // w23-n end
+// w24-t begin: Bluetooth step 1 (docs/bluetooth-plan.md): the Bluetooth service `bt-hci`
+/// Well-known endpoint of the Bluetooth service (`userland/drivers/bt-hci`, 0x3B): the USB
+/// Bluetooth controllers (interface class e0/01/01; Realtek ones get their firmware patch),
+/// the host stack (HCI core, the management protocol of Linux's `HCI_CHANNEL_CONTROL`,
+/// L2CAP signalling) and the sockets' far ends. A client of [`ENDPOINT_USB_DEV`]; started by
+/// the supervisor when usb-driver reports such an interface ([`USBDEV_SIGNAL_BT`]), or at boot
+/// with the boot word `bt` / fw_cfg `opt/hydra/bt` (`btfake`, `opt/hydra/btfake`: its fake
+/// controller for tests). Its clients are lx-net (the `AF_BLUETOOTH` sockets) and the kernel
+/// (`/dev/rfkill`, the shell's `bt`). Requests `MSG_BT_*` answer [`MSG_BT_REPLY`] (`args[0]` a
+/// result or a negative errno; `args[3]` the socket's readiness bits where a socket is named:
+/// [`BT_POLL_IN`]...). It rings its doorbell (`SYS_SVC_SIGNAL`) with [`BT_SIGNAL_SOCKETS`] when
+/// a socket's readiness changed and [`BT_SIGNAL_RFKILL`] when the adapter came, went or its
+/// rfkill state changed; the kernel hook passes the first on to lx-net as [`NOTIFY_LX_BT`].
+pub const ENDPOINT_BT: u32 = 0x3B;
+/// usb-driver's doorbell bit on [`ENDPOINT_USB_DEV`]: a device with a Bluetooth HCI interface
+/// (class e0/01/01) was set up (the kernel hook starts the Bluetooth service).
+pub const USBDEV_SIGNAL_BT: u64 = 2;
+/// The Bluetooth service's doorbell bit: some socket's readiness changed ([`MSG_BT_PENDING`]).
+pub const BT_SIGNAL_SOCKETS: u64 = 1;
+/// The Bluetooth service's doorbell bit: the adapter or its rfkill state changed.
+pub const BT_SIGNAL_RFKILL: u64 = 2;
+/// Notification bit for lx-net: the Bluetooth service has news for its sockets.
+pub const NOTIFY_LX_BT: u64 = 128;
+/// The service's state as text `[]` -> `[0, bytes, adapter ready, offset]` (the text at that
+/// offset of the window: its second half, which the socket requests do not use).
+pub const MSG_BT_STATUS: u32 = 0xB301;
+/// Opens a socket's far end `[kind, dev | channel << 16, flags, caller]` -> `[0, socket id,
+/// 0, readiness]`. kind [`BT_K_HCI`] (`dev` 0xFFFF: none; channel: Linux's `HCI_CHANNEL_*`)
+/// or [`BT_K_L2CAP`]; flags [`BT_F_ADMIN`] (the caller has `CAP_NET_ADMIN`), [`BT_F_RAW`]
+/// (`CAP_NET_RAW`); caller: the process (for logs). `-ENODEV`: no such adapter, `-EBUSY`:
+/// the user channel of an adapter in use, `-EPERM`: a channel the flags do not allow.
+/// `args[2]` of the reply: the service instance's nonce (another after a restart: the old
+/// socket ids are dead).
+pub const MSG_BT_OPEN: u32 = 0xB302;
+/// Closes socket `[id]`.
+pub const MSG_BT_CLOSE: u32 = 0xB303;
+/// Sends `[id, bytes]` bytes at the start of the window (one packet / mgmt command / L2CAP
+/// SDU) -> `[bytes taken, 0, 0, readiness]`; `-EAGAIN` when its queue is full.
+pub const MSG_BT_SEND: u32 = 0xB304;
+/// Receives `[id, capacity, peek]` the next packet into the window -> `[bytes copied, its
+/// whole length, packet flags, readiness]`; `-EAGAIN` when none waits (a failed connection:
+/// its error).
+pub const MSG_BT_RECV: u32 = 0xB305;
+/// The sockets whose readiness changed since the last call `[capacity]` -> `[count, nonce, 0,
+/// 0]`, records of `id u32, readiness u32` at the start of the window.
+pub const MSG_BT_PENDING: u32 = 0xB306;
+/// A control operation on socket `[id, op, argument]` with its structure in the window
+/// (`BT_OP_*`: ioctls, options, the L2CAP calls) -> `[result, bytes written, 0, readiness]`.
+pub const MSG_BT_CTL: u32 = 0xB307;
+/// rfkill `[op, value]`: op 0 reads, 1 sets the soft block to `value` -> `[0, present | soft
+/// << 1 | powered << 3, index, the adapter's address (6 bytes, little-endian)]`. The doorbell's
+/// [`BT_SIGNAL_RFKILL`] carries the state in bits 8..15 too: bit 15 valid, 8 an adapter is
+/// there, 9 soft blocked, 10 powered (`/dev/rfkill` takes it from there).
+pub const MSG_BT_RFKILL: u32 = 0xB308;
+/// The Bluetooth protocol's reply.
+pub const MSG_BT_REPLY: u32 = 0xB3FF;
+/// Socket kind: an HCI socket (`BTPROTO_HCI`).
+pub const BT_K_HCI: u64 = 1;
+/// Socket kind: an L2CAP socket (`BTPROTO_L2CAP`; argument bits 16..23 its type).
+pub const BT_K_L2CAP: u64 = 2;
+/// [`MSG_BT_OPEN`] flag: the caller has `CAP_NET_ADMIN`.
+pub const BT_F_ADMIN: u64 = 1;
+/// [`MSG_BT_OPEN`] flag: the caller has `CAP_NET_RAW`.
+pub const BT_F_RAW: u64 = 2;
+/// Readiness bits (as `poll`'s): data to read.
+pub const BT_POLL_IN: u64 = 1;
+/// Readiness: room to send.
+pub const BT_POLL_OUT: u64 = 4;
+/// Readiness: an error is pending (`SO_ERROR`).
+pub const BT_POLL_ERR: u64 = 8;
+/// Readiness: the far end went (the adapter, the connection).
+pub const BT_POLL_HUP: u64 = 16;
+/// [`MSG_BT_CTL`]: the adapters (`HCIGETDEVLIST`): window `u16 count` then `u16 id, u32 flags`
+/// each (Linux's `struct hci_dev_req`) for at most `argument` of them.
+pub const BT_OP_DEVLIST: u64 = 1;
+/// [`MSG_BT_CTL`]: adapter `argument`'s `struct hci_dev_info` (92 bytes) into the window.
+pub const BT_OP_DEVINFO: u64 = 2;
+/// [`MSG_BT_CTL`]: `HCIDEVUP` (power on) of adapter `argument`.
+pub const BT_OP_DEVUP: u64 = 3;
+/// [`MSG_BT_CTL`]: `HCIDEVDOWN` of adapter `argument`.
+pub const BT_OP_DEVDOWN: u64 = 4;
+/// [`MSG_BT_CTL`]: L2CAP bind; window: Linux's `struct sockaddr_l2` (14 bytes).
+pub const BT_OP_L2_BIND: u64 = 16;
+/// [`MSG_BT_CTL`]: L2CAP listen (backlog `argument`).
+pub const BT_OP_L2_LISTEN: u64 = 17;
+/// [`MSG_BT_CTL`]: L2CAP connect to the `struct sockaddr_l2` in the window (it goes on in
+/// the background: readiness OUT when connected, ERR when it failed).
+pub const BT_OP_L2_CONNECT: u64 = 18;
+/// [`MSG_BT_CTL`]: takes a connection a listening socket accepted -> `[new socket id, ..]`
+/// with the peer's `struct sockaddr_l2` in the window; `-EAGAIN` when none waits.
+pub const BT_OP_L2_ACCEPT: u64 = 19;
+/// [`MSG_BT_CTL`]: the socket's own (`argument` 0) or peer's (1) `struct sockaddr_l2`.
+pub const BT_OP_L2_NAME: u64 = 20;
+/// [`MSG_BT_CTL`]: the pending error (`SO_ERROR`, cleared) -> `[0, 0, errno, ..]` in `args[2]`.
+pub const BT_OP_ERROR: u64 = 21;
+/// [`MSG_BT_CTL`]: L2CAP options `argument`: 0 reads `imtu u16, omtu u16, security u8, mode
+/// u8` into the window, 1 sets them from it.
+pub const BT_OP_L2_OPTS: u64 = 22;
+/// [`MSG_BT_CTL`]: shutdown.
+pub const BT_OP_SHUTDOWN: u64 = 23;
+/// [`MSG_BT_CTL`]: HCI socket filter (`HCI_FILTER`, 16 bytes in the window; `argument` 1
+/// sets it, 0 reads it).
+pub const BT_OP_HCI_FILTER: u64 = 24;
+/// [`SYS_FIRMWARE`]: the Bluetooth service may read firmware too (`rtl_bt/...`).
+pub const BT_FIRMWARE_DIR: &str = "rtl_bt/";
+/// lx-net object kind: an `AF_BLUETOOTH` socket.
+pub const LX_OBJ_KIND_BT: u32 = 77;
+// w24-t end
 
 /// Well-known endpoint of the sound driver (Intel High Definition Audio) (0x26 = 38).
 pub const ENDPOINT_SOUND_DEV: u32 = 0x26;

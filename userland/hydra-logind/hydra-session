@@ -2,6 +2,7 @@
 # hydra-session [--uid N] PROGRAM [ARGS...]
 # hydra-session --display-manager
 # hydra-session --start-hydra-nm   (only hydra-nm's supervisor, then returns)
+# hydra-session --start-bluetoothd (only bluetoothd's supervisor, then returns; w24-t)
 #
 # Starts what systemd starts at boot for a graphical login on Hydra -- the D-Bus system
 # bus and the login manager (hydra-logind) -- then either runs PROGRAM as user N (default
@@ -55,6 +56,72 @@ start_hydra_nm() {
 }
 if [ "$1" = "--start-hydra-nm" ]; then
     start_hydra_nm
+    exit 0
+fi
+
+# w24-t: BlueZ's bluetoothd (the desktop's Bluetooth icon, bluedevil, and bluetoothctl talk
+# to it over the system bus; it drives the adapter through Hydra's Bluetooth service and
+# AF_BLUETOOTH sockets) once it is installed (tools/bluetooth/install-bluetooth.sh). Ubuntu
+# starts it through systemd (its bus activation file only names the systemd unit): here it
+# runs under the same kind of supervisor as hydra-nm (1 s, doubling to 60 s; a run of 5
+# minutes resets the wait; exit 0 ends it for good). docs/bluetooth-plan.md
+# One supervisor (24-T review 1): it holds the lock directory /run/bluetooth/hydra-supervisor
+# with its pid. Another start finds the directory and leaves when that pid lives, or when it
+# has no pid yet and is younger than 10 s (a supervisor just starting); a directory whose pid
+# is dead, or that has had no pid for 10 s, is stale: it is removed and taken over. The
+# directory and its log (/run/bluetooth/hydra-bluetoothd.log) are root's alone (0700).
+start_bluetoothd() {
+    b=/usr/libexec/bluetooth/bluetoothd
+    [ "$(id -u)" = 0 ] && [ -x "$b" ] || return 0
+    mkdir -p -m 700 /run/bluetooth && chown root:root /run/bluetooth && chmod 700 /run/bluetooth || return 0
+    (
+        umask 077
+        lock=/run/bluetooth/hydra-supervisor
+        me=$(sh -c 'echo $PPID')
+        if ! mkdir "$lock" 2>/dev/null; then
+            ino=$(stat -c %i "$lock" 2>/dev/null)
+            p=$(cat "$lock/pid" 2>/dev/null)
+            if [ -n "$p" ]; then
+                # (24-T review 2: a live pid that is still a hydra-session supervisor, not a
+                # reused pid; no /proc to tell: taken as live)
+                if kill -0 "$p" 2>/dev/null; then
+                    c=$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null) || exit 0
+                    case "$c" in *hydra-session*) exit 0 ;; esac
+                fi
+            else
+                age=$(( $(date +%s) - $(stat -c %Y "$lock" 2>/dev/null || echo 0) ))
+                [ "$age" -lt 10 ] && exit 0
+            fi
+            # stale: taken over atomically. One rename wins; a starter that moved a lock
+            # other than the stale one it judged (the winner's new one) puts it back and goes.
+            mv -T "$lock" "$lock.dead.$$" 2>/dev/null || exit 0
+            if [ "$(stat -c %i "$lock.dead.$$" 2>/dev/null)" != "$ino" ]; then
+                mv -T "$lock.dead.$$" "$lock" 2>/dev/null
+                exit 0
+            fi
+            rm -rf "$lock.dead.$$"
+            mkdir "$lock" 2>/dev/null || exit 0
+        fi
+        echo "$me" >"$lock/pid"
+        log=/run/bluetooth/hydra-bluetoothd.log
+        wait_s=1
+        while :; do
+            started=$(date +%s)
+            echo "$(date +%T) hydra-session: starting bluetoothd" >>"$log"
+            nice "$b" --nodetach >>"$log" 2>&1 </dev/null
+            rc=$?
+            [ "$rc" = 0 ] && break
+            [ $(($(date +%s) - started)) -ge 300 ] && wait_s=1
+            echo "$(date +%T) hydra-session: bluetoothd ended with $rc; starting it again in ${wait_s} s" >>"$log"
+            sleep "$wait_s"
+            wait_s=$((wait_s * 2))
+            [ "$wait_s" -gt 60 ] && wait_s=60
+        done
+        [ "$(cat "$lock/pid" 2>/dev/null)" = "$me" ] && rm -rf "$lock"
+    ) </dev/null >/dev/null 2>&1 &
+}
+if [ "$1" = "--start-bluetoothd" ]; then
+    start_bluetoothd
     exit 0
 fi
 
@@ -176,6 +243,8 @@ fi
 
 # w23-n: hydra-nm (see start_hydra_nm at the top)
 start_hydra_nm
+# w24-t: bluetoothd (see start_bluetoothd at the top)
+start_bluetoothd
 
 # Hydra Apps and the welcome window are written with PyQt6: installed in the background
 # when missing, once the network is up (nothing happens when it is there)

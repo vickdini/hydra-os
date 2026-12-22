@@ -145,6 +145,92 @@ pub fn control_allowed(s: &Setup, ifaces: &[u8], eps: &[u8]) -> bool {
     }
 }
 
+// w24-t begin: composite devices (the RTL8821CU's Bluetooth and Wi-Fi halves)
+/// A function of a device: an interface's alternate setting 0 in its first configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Func {
+    pub iface: u8,
+    pub class: u8,
+    pub subclass: u8,
+    pub protocol: u8,
+    /// It has bulk or interrupt endpoints (a driver claims it; an isochronous-only or
+    /// endpoint-less interface, like Bluetooth's SCO audio one, does not count).
+    pub data: bool,
+}
+
+/// The functions of configuration `conf` (at most 32; every length checked).
+pub fn functions(conf: &[u8]) -> Vec<Func> {
+    let mut v: Vec<Func> = Vec::new();
+    let total = if conf.len() >= 4 && conf[1] == DESC_CONFIG { (u16::from_le_bytes([conf[2], conf[3]]) as usize).min(conf.len()) } else { return v };
+    let mut at = 0;
+    let mut cur: Option<usize> = None;
+    while at + 2 <= total {
+        let len = conf[at] as usize;
+        if len < 2 || at + len > total {
+            break;
+        }
+        let d = &conf[at..at + len];
+        match d[1] {
+            DESC_INTERFACE if len >= 9 => {
+                cur = None;
+                if d[3] == 0 && v.len() < 32 && !v.iter().any(|f| f.iface == d[2]) {
+                    v.push(Func { iface: d[2], class: d[5], subclass: d[6], protocol: d[7], data: false });
+                    cur = Some(v.len() - 1);
+                }
+            }
+            DESC_ENDPOINT if len >= 7 => {
+                if let Some(i) = cur {
+                    if matches!(d[3] & 3, 2 | 3) {
+                        v[i].data = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        at += len;
+    }
+    v
+}
+
+/// Whether a device with functions `funcs` counts as claimed (`USBDEV_F_CLAIMED`) with
+/// interfaces `claimed` taken: every function with data endpoints is (so a composite
+/// device stays open to the driver of its other half); a device whose functions are not
+/// known: any claim.
+pub fn all_claimed(funcs: &[Func], claimed: &[u8]) -> bool {
+    if claimed.is_empty() {
+        return false;
+    }
+    let data: Vec<u8> = funcs.iter().filter(|f| f.data).map(|f| f.iface).collect();
+    data.is_empty() || data.iter().all(|i| claimed.contains(i))
+}
+
+/// Whether a device with functions `funcs` has a Bluetooth HCI interface (e0/01/01).
+pub fn has_bt(funcs: &[Func]) -> bool {
+    funcs.iter().any(|f| f.class == 0xE0 && f.subclass == 0x01 && f.protocol == 0x01 && f.data)
+}
+
+/// [`control_allowed`] on a device whose interfaces several clients claimed (`shared`):
+/// class and vendor requests to the device itself (which name no interface) go only to the
+/// half they belong to: class requests (the Bluetooth HCI commands) from a client owning an
+/// interface of a standard class (not ff), vendor requests (the Realtek Wi-Fi registers) from
+/// one owning a vendor-specific (ff) interface. `classes`: the classes of the caller's
+/// interfaces.
+pub fn control_allowed_shared(s: &Setup, ifaces: &[u8], eps: &[u8], classes: &[u8], shared: bool) -> bool {
+    if !control_allowed(s, ifaces, eps) {
+        return false;
+    }
+    let (kind, recipient) = ((s.req_type >> 5) & 3, s.req_type & 0x1F);
+    if !shared || recipient != 0 {
+        return true;
+    }
+    match kind {
+        1 => classes.iter().any(|&c| c != 0xFF),
+        2 => classes.contains(&0xFF),
+        _ => true,
+    }
+}
+// w24-t end
+
 /// The entries of a bulk OUT batch in window `w` (`count` of them: `u32 length`, the bytes,
 /// the next at a multiple of 4): `(offset, length)` each; stops at the first that does not
 /// fit the window or is longer than `max`.
