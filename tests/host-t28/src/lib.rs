@@ -568,6 +568,20 @@ pub mod compat {
             }
         }
 
+        /// *stub* w24-t: /dev/rfkill (10:242) and the Bluetooth adapter's state (none here).
+        pub mod rfkill {
+            pub const MINOR: u64 = 242;
+            pub const RDEV: u64 = super::chardev::makedev(10, 242);
+            /// *stub* (present, soft-blocked, powered)
+            pub fn state() -> (bool, bool, bool) {
+                (false, false, false)
+            }
+            /// *stub* Recognisable errno: -1014.
+            pub fn open(_flags: u32) -> Result<alloc::sync::Arc<dyn super::chardev::CharDevice>, i64> {
+                Err(-1014)
+            }
+        }
+
         /// *stub* Netlink sockets.
         pub mod netlink {
             /// *stub* Recognisable result: 4141.

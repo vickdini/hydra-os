@@ -699,6 +699,10 @@ pub mod console {
 
 pub mod compat {
     pub mod linux {
+        /// *stub* w24-t: the rfkill state from the Bluetooth service's doorbell.
+        pub mod rfkill {
+            pub fn changed(_bits: u64) {}
+        }
         /// *stub* wave16 GS: a new task's numbers in its PID namespaces (none on the host).
         pub mod ns {
             pub fn on_spawn(child: u64, _tgid: u64, _creator: u64, _flags: u64) -> (u64, u64) {
@@ -1098,6 +1102,10 @@ pub mod ipc {
         pub fn forward_irq(from: u32, to: u32) {
             fake::SVC_LOG.lock().unwrap().push(("forward_irq", from, to as u64, 0));
         }
+        /// *stub* w24-t: the hook's argument when the server goes away.
+        pub const SIGNAL_GONE: u64 = u64::MAX;
+        /// *stub* w24-t: notification bits for a server (nothing is told here).
+        pub fn notify(_endpoint: u32, _bits: u64) {}
         pub fn set_signal_hook(endpoint: u32, _hook: fn(u64)) {
             fake::SVC_LOG.lock().unwrap().push(("set_signal_hook", endpoint, 0, 0));
         }
@@ -1127,6 +1135,10 @@ pub mod lx {
     /// *stub*
     pub mod svc {
         pub type SvcId = u8;
+        /// *stub* w24-t: whether a Linux service runs (none here).
+        pub fn online(_svc: SvcId) -> bool {
+            false
+        }
         pub fn host_by_endpoint(ep: u32) -> Option<SvcId> {
             crate::fake::LX_HOSTS.lock().unwrap().contains(&ep).then_some(2)
         }
