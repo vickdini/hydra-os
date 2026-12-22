@@ -1,4 +1,4 @@
-# Bluetooth on Hydra (wave 24, group 24-T: step 1)
+# Bluetooth on Hydra (wave 24 group 24-T: step 1; wave 25 group 25-T: step 2)
 
 Goal of step 1: KDE's Bluetooth icon (bluedevil) shows on the NUC, turns Bluetooth on and
 off, scans, lists devices and pairs one (a phone). Audio (A2DP/HFP through PipeWire, SCO) and
@@ -185,10 +185,92 @@ sockets) and wakes the waiters.
   `tools/bluetooth/test-bluetooth-scripts.sh` (as root, any Linux), with install-bluetooth.sh's
   `Name=` handling.
 
+## 5b. Step 2 (wave 25, group 25-T): audio, RFCOMM/OBEX, LE, HID over GATT
+
+Written from the Bluetooth Core Specification (L2CAP, RFCOMM/TS 07.10, SMP, ATT/GATT), the
+A2DP/AVDTP/AVRCP/OPP/GOEP/HOGP profile specifications, BlueZ's `doc/mgmt-api.txt` and
+the Linux uhid UAPI header layout (`struct uhid_event`). No GPL-2 code.
+
+### A2DP / AVRCP (PipeWire)
+
+PipeWire's BlueZ plugin (`libspa-0.2-bluetooth`) does all of AVDTP and SBC itself: it gets
+the media transport fd from bluetoothd (an L2CAP SEQPACKET socket on PSM 25) and writes RTP.
+The Hydra side is socket semantics only: lx-net answers `TIOCOUTQ` (bytes still queued, PipeWire
+paces on it), `MSG_ERRQUEUE` reads (EAGAIN) and `SO_TIMESTAMPING` (accepted, no timestamps).
+AVRCP (PSM 23) is plain L2CAP as well; absolute volume works both ways (KDE volume slider ⇄
+headset). WirePlumber gets a drop-in from the install script
+(`/etc/wireplumber/wireplumber.conf.d/90-hydra-bluetooth.conf`: roles `a2dp_sink a2dp_source`,
+`hfphsp-backend = none`) so it does not offer HFP/HSP profiles Hydra cannot carry.
+The headset appears in KDE's volume applet as an output device.
+
+### RFCOMM and OBEX
+
+`BTPROTO_RFCOMM` stream sockets (`sockaddr_rc`) in bt-hci (`rfcomm.rs` framing, `rfhost.rs`
+sessions): one multiplexer session per link on PSM 3, DLC 0 control channel, PN with
+credit-based flow control (CFC), MSC/RPN/RLS answered, FCS checked, per-channel security (a
+SABM on a listener that wants more than the link has waits for authentication/encryption;
+`RFCOMM_LM` levels map to BT_SECURITY levels), `BT_DEFER_SETUP` (first read accepts),
+`RFCOMM_CONNINFO`, getpeername after a background connect. obexd (`bluez-obexd`) runs Object
+Push over RFCOMM: KDE "Send File" to a phone works; receiving needs obexd's session agent
+(bluedevil's kded module) and is the open item below.
+
+### LE: connections, SMP, ATT
+
+bt-hci is an LE central (`lehost.rs`): LE Create Connection one at a time (cancelled after
+10 s), the controller's LE buffers (or the BR/EDR ones when it has none), connection parameter
+update requests accepted within the specification's limits. ATT runs on fixed channel 4 as
+L2CAP SEQPACKET sockets with `l2_cid = 4` (bluetoothd's GATT client), like Linux: connecting
+one to an LE address creates the link; the ATT listener gets a child socket on every new LE
+link that has no client socket. `setsockopt(BT_SECURITY)` on a connected ATT socket raises
+the link (stored LTK → encryption, otherwise SMP pairing); the socket waits (no POLLOUT,
+sends ENOTCONN) until that finishes; getsockopt(BT_SECURITY) answers the link's level and key
+size.
+
+SMP (`smp.rs`, `smpcrypto.rs`: AES-128/CMAC, c1/s1/ah, f4/f5/f6/g2, P-256 ECDH via the
+`p256` crate, checked against the specification's sample data): initiator and responder
+roles for legacy pairing (just works, passkey) and LE Secure Connections (just works,
+numeric comparison, passkey; 20 rounds). Method table = Core Vol 3 Part H 2.3.5.1. Security
+rules: key size 7..16 (shorter refused, `KEY_SIZE_MIN`), the debug public key and a reflected
+public key are refused, 30 s timeout per pairing, Security Requests from the peripheral
+honoured, `SET_SECURE_CONN` mode 2 (SC only) refuses legacy. Keys: LTK (both directions), IRK
+and identity address distributed and sent to bluetoothd as `NEW_LONG_TERM_KEY`/`NEW_IRK`
+(trusted sockets only; the untrusted event filter is unchanged); `LOAD_LONG_TERM_KEYS` and
+`LOAD_IRKS` skip debug and bad-size keys; resolvable private addresses are resolved with
+the stored IRKs; a stored key the peer no longer has ends the link (encryption failure =
+disconnect). Levels: unauthenticated = 2, authenticated legacy = 3, authenticated Secure
+Connections with a 16-byte key = 4. `ADD_DEVICE` action 2 (auto-connect) runs a passive
+background scan while such a device is not connected and connects it when it advertises.
+
+### HID over GATT → /dev/uhid
+
+bluetoothd's `hog` plugin reads the HID service and creates the device through `/dev/uhid`
+(misc 10:239, root 0600, in the kernel: `src/compat/linux/uhid.rs`, pure translation in
+`uhid_xlate.rs`). `UHID_CREATE2` parses the report descriptor with usb-driver's HID parser
+(`userland/drivers/usb-driver/src/hid.rs`, shared by `#[path]`), answers `UHID_START`
+(numbered-report flags) and `UHID_OPEN`; `UHID_INPUT2` reports become the same keyboard
+scancodes / mouse / consumer key records as a USB HID device (boot keyboards, report
+descriptors with report IDs, rollover reports ignored); `UHID_DESTROY` or close releases
+pressed keys. `GET/SET_REPORT_REPLY` are ignored; other events answer EOPNOTSUPP. The kernel
+logs `[uhid] <name> ...` per device.
+
+### Fake controller (btfake) additions
+
+* Headset (…:02): SDP records with continuation, AVDTP SBC sink + media channel, AVRCP target
+  with absolute volume; vendor hook `0xFCF1 <vol>` = the headset changes the volume.
+* Phone (…:01): RFCOMM peer with an OBEX Object Push server and client; A2DP source and
+  AVRCP target records (so bluetoothd's `Device1.Connect` after pairing has a profile, which
+  makes bluedevil's wizard finish); vendor hook `0xFCF0` = the phone pushes a file to us.
+* Keyboard (C1:22:33:44:55:66, LE static random, connectable advertising, IO KeyboardOnly):
+  GATT database (GAP, Device Information, Battery, HID service with report map, input report
+  + CCCD, control point; HID attributes need encryption), SMP responder (all methods; the
+  passkey bluetoothd's agent shows is "typed" by the fake), key distribution, reconnects
+  with the bond; vendor hook `0xFCF2 <text>` = the keyboard types the text (notifications).
+* Hooks are HCI commands on a raw socket (root): `bytes([1, 0xf2, 0xfc, len]) + text`.
+
 ## 6. Packages and the install script
 
 `tools/bluetooth/install-bluetooth.sh` (like `tools/network-applet/install-plasma-nm.sh`):
-installs `bluez bluedevil` (`--no-install-recommends`) and `linux-firmware-realtek` when the
+installs `bluez bluedevil bluez-obexd libspa-0.2-bluetooth` (`--no-install-recommends`; the last two since step 2, plus the WirePlumber A2DP-only drop-in) and `linux-firmware-realtek` when the
 firmware is missing, checks the firmware's SHA-256 against the service's table, writes the
 mark `/usr/lib/hydra-bluetooth/installed`, starts bluetoothd through
 `hydra-session --start-bluetoothd` on a running Hydra with the bus up; `--remove` takes away
@@ -196,7 +278,9 @@ only what it installed (asking `apt-get -s` first). Last line `HYDRA-BLUETOOTH O
 
 hydra-session starts bluetoothd at every desktop start (`start_bluetoothd`: root, the
 binary exists; one supervisor under `/run/bluetooth/hydra-supervisor`; restart 1 s doubling to
-60 s; log `/run/bluetooth/hydra-bluetoothd.log`).
+60 s; log `/run/bluetooth/hydra-bluetoothd.log`). Since 25-T a supervisor lock left from an
+earlier boot is taken over (`/run` is on the pool and outlives a reboot; bluetoothd did not
+start at all after the first restart).
 
 ## 7. Tests
 
@@ -215,21 +299,43 @@ binary exists; one supervisor under `/run/bluetooth/hydra-supervisor`; restart 1
   314159), stored link keys, rfkill block/unblock; bluedevil's tray icon and device list in
   KDE.
 
+* Host (`tests/host-w25-t`, step 2): SDP continuation, AVDTP discover/get-capabilities/set
+  configuration/open/start, A2DP media packets, AVRCP absolute volume, RFCOMM framing (FCS,
+  lengths, PN/MSC, credits) and sockets against the fake phone, OBEX push both ways, accept
+  list, SMP method table, LE SC passkey/numeric/just works, legacy passkey and wrong passkey,
+  short keys refused, ATT/GATT HID reports after raising security, ATT listener child and
+  bonded reconnect with encryption, LTK/IRK load/unpair and untrusted sockets, auto-connect,
+  cancelled connect to an unconnectable device, the fake phone's A2DP/AVRCP records, uhid
+  translation (keyboard reports → scancodes, bad events, pointers). SMP crypto vectors in
+  the w24-t crate (`smpcrypto`).
+* VM (step 2): headset as a PipeWire sink in KDE's volume applet (WAV out of the fake
+  headset decoded, no malformed packets), AVRCP volume both ways, OBEX send to the phone
+  (CRC checked), phone pairing via bluedevil, LE keyboard pairing/typing (see the w25-t report).
+
 ## 8. Known limits / next steps
 
 * Coexistence: the RTL8821CU shares its antenna. wifi-rtw88 sets up Wi-Fi-only coex; until
   it hands the antenna to Bluetooth part of the time, BT range/throughput may be poor while
   Wi-Fi is busy (watch on the NUC).
-* No SCO/eSCO, no A2DP/HFP audio yet (needs the isochronous interface and PipeWire's BlueZ
-  plugin), no LE pairing (SMP), no RFCOMM sockets (BTPROTO_RFCOMM: EPROTONOSUPPORT), no
-  `HCI_CHANNEL_USER` (exclusive raw access) yet.
+* No SCO/eSCO, so no HFP/HSP (calls, headset microphone). Plan: usb-driver must accept the
+  HCI function's interface 1 (isochronous endpoints, alternate settings chosen by the number
+  of SCO links and the air codec, CVSD 8 kHz / mSBC 16 kHz transparent); bt-hci then
+  carries `BTPROTO_SCO` SEQPACKET sockets (`Setup Synchronous Connection`, `BT_VOICE`,
+  `SCO_OPTIONS` mtu) and PipeWire's native HFP backend (`hfphsp-backend = native`) does AT
+  commands over RFCOMM, which already works. xHCI isochronous transfers are the big part.
+* No L2CAP ERTM/streaming mode: OBEX over L2CAP (GoepL2capPsm) is not offered, obexd falls
+  back to RFCOMM. No LE credit-based channels (CoC), no LE advertising/peripheral role (we are
+  central only), no extended advertising, no LE audio, no `HCI_CHANNEL_USER` yet.
+* No `/dev/uinput`: AVRCP media keys from a headset (bluetoothd's uinput) are not delivered.
+* Receiving a file the phone pushes: obexd answered Forbidden in the VM (no session agent
+  accepted it); bluedevil's kded `ReceiveFileJob` agent has to be checked on the NUC.
 * Other Realtek chips: only `rtl::KNOWN` firmware files are sent (8821C); others need their
   chip table entry and SHA-256 added.
-* bluedevil's "Add Bluetooth Device" wizard always calls `Device1.Connect` after pairing; with
-  no profile Hydra can connect yet (no audio, no BNEP: "kernel lacks bnep-protocol support")
-  it shows "The setup of ... has failed" although the pairing worked (the device is paired,
-  bonded and trusted; the link key is stored). Seen with the fake phone in the VM; a real phone
-  probably does the same until the audio step.
+* bluedevil's "Add Bluetooth Device" wizard always calls `Device1.Connect` after pairing; in
+  step 1 no profile could connect and it showed "The setup of ... has failed". Since step 2
+  a phone's A2DP source / AVRCP target (every phone has them) or a headset connects and the
+  wizard finishes; a device with only BNEP/PAN or HFP still ends that way (BNEP: "kernel
+  lacks bnep-protocol support").
 * `/proc/sys/kernel/hostname` does not exist (bluetoothd's hostname plugin logs it): the
   install script therefore writes `Name = <host name>` under `[General]` in
   `/etc/bluetooth/main.conf` (marker `# hydra-bluetooth: name`; an admin's own `Name` line is

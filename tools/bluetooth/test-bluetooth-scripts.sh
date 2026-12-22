@@ -11,13 +11,21 @@ T=$(mktemp -d /tmp/hydra-bt-test.XXXXXX)
 bad=0
 ok() { echo "ok   $1"; }
 no() { echo "FAIL $1"; bad=1; }
-check() { if eval "$2"; then ok "$1"; else no "$1"; fi; }
+check() { if eval "$2"; then ok "$1"; else no "$1"; info; fi; }
+# (25-T: what a failed lock check saw)
+info() {
+    [ -n "$R" ] || return 0
+    echo "     supervisors: $(pgrep -f "^sh $T/hydra-session" | tr '\n' ' ')bluetoothds: $(pgrep -fc "^sleep $SL$")" \
+        "lock pid: $(cat "$R/hydra-supervisor/pid" 2>/dev/null) left: $(ls -d "$R"/hydra-supervisor* 2>/dev/null | tr '\n' ' ')"
+}
 
 # ---------------------------------------------------------------- the supervisor lock
 R=$T/run/bluetooth
-cat >"$T/btd" <<'EOF'
+# (25-T: the fake bluetoothd sleeps a length of its own: the counts see only this run's)
+SL=$((200000 + $$ % 100000))
+cat >"$T/btd" <<EOF
 #!/bin/sh
-exec sleep 1000
+exec sleep $SL
 EOF
 chmod 755 "$T/btd"
 {
@@ -30,12 +38,12 @@ grep -q "$T/btd" "$T/hydra-session" || no "start_bluetoothd taken out of hydra-s
 mkdir -p "$T/run"
 start() { sh "$T/hydra-session"; }
 sups() { pgrep -f "^sh $T/hydra-session" | wc -l; }
-stop_all() { pkill -f "^sh $T/hydra-session"; pkill -f "^sleep 1000$"; sleep 0.3; }
+stop_all() { pkill -f "^sh $T/hydra-session"; pkill -f "^sleep $SL$"; sleep 0.3; }
 
 start; start; start
 sleep 1
 check "three starts: one supervisor" '[ "$(sups)" = 1 ]'
-check "one bluetoothd" '[ "$(pgrep -fc "^sleep 1000$")" = 1 ]'
+check "one bluetoothd" '[ "$(pgrep -fc "^sleep $SL$")" = 1 ]'
 check "/run/bluetooth 0700 root" '[ "$(stat -c %a:%U "$R")" = 700:root ]'
 check "log 0600" '[ "$(stat -c %a "$R/hydra-bluetoothd.log")" = 600 ]'
 check "lock holds the supervisor pid" 'kill -0 "$(cat "$R/hydra-supervisor/pid")"'
@@ -67,8 +75,39 @@ stop_all
 for _ in 1 2 3 4 5 6 7 8; do start & done
 wait
 sleep 1.5
-check "eight racing takeovers: one supervisor" '[ "$(sups)" = 1 ] && [ "$(pgrep -fc "^sleep 1000$")" = 1 ]'
+check "eight racing takeovers: one supervisor" '[ "$(sups)" = 1 ] && [ "$(pgrep -fc "^sleep $SL$")" = 1 ]'
 check "no moved-away locks left" '! ls -d "$R"/hydra-supervisor.dead.* >/dev/null 2>&1'
+check "no takeover lock left" '[ ! -e "$R/hydra-supervisor.take" ]'
+stop_all
+# (25-T) a lock from before this boot (/run outlives a reboot on Hydra) is stale even when
+# its pid is a live hydra-session now; the same lock made in this boot is left alone
+sh -c 'sleep 1000; : hydra-session' </dev/null >/dev/null 2>&1 &
+fake=$!
+rm -rf "$R/hydra-supervisor"; mkdir "$R/hydra-supervisor"; echo "$fake" >"$R/hydra-supervisor/pid"
+start
+sleep 1
+check "a live supervisor's lock from this boot is left alone" '[ "$(sups)" = 0 ]'
+up=$(cut -d. -f1 /proc/uptime)
+touch -d "@$(( $(date +%s) - up - 60 ))" "$R/hydra-supervisor/pid" "$R/hydra-supervisor"
+start
+sleep 1
+check "a lock from before this boot is taken over" '[ "$(sups)" = 1 ] && [ "$(cat "$R/hydra-supervisor/pid")" != "$fake" ]'
+pkill -P "$fake"; kill "$fake" 2>/dev/null
+stop_all
+# (25-T) the takeover lock: a young one (a takeover in progress) makes a start leave; an old
+# one (its starter died) is cleared by the start that finds it, and the next start takes over
+rm -rf "$R/hydra-supervisor" "$R/hydra-supervisor.take"
+mkdir "$R/hydra-supervisor" "$R/hydra-supervisor.take"; touch -d '-1 min' "$R/hydra-supervisor"
+start
+sleep 1
+check "a young takeover lock: the start leaves" '[ "$(sups)" = 0 ] && [ -d "$R/hydra-supervisor.take" ]'
+touch -d '-1 min' "$R/hydra-supervisor.take"
+start
+sleep 1
+check "an old takeover lock is cleared" '[ "$(sups)" = 0 ] && [ ! -e "$R/hydra-supervisor.take" ]'
+start
+sleep 1
+check "and the next start takes over" '[ "$(sups)" = 1 ] && [ "$(pgrep -fc "^sleep $SL$")" = 1 ]'
 stop_all
 
 # ---------------------------------------------------------------- Name= in main.conf

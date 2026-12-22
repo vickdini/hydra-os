@@ -79,35 +79,41 @@ start_bluetoothd() {
         lock=/run/bluetooth/hydra-supervisor
         me=$(sh -c 'echo $PPID')
         if ! mkdir "$lock" 2>/dev/null; then
-            ino=$(stat -c %i "$lock" 2>/dev/null)
+            # (25-T: a takeover holds $lock.take, and the lock is judged only while holding
+            # it: moving a lock away and putting it back let a third starter's mkdir win in
+            # between, two supervisors. A .take older than 10 s is from a starter that died.)
+            if ! mkdir "$lock.take" 2>/dev/null; then
+                age=$(( $(date +%s) - $(stat -c %Y "$lock.take" 2>/dev/null || date +%s) ))
+                [ "$age" -ge 10 ] && rm -rf "$lock.take"
+                exit 0
+            fi
             p=$(cat "$lock/pid" 2>/dev/null)
             # (25-T: /run outlives a reboot on Hydra: a lock from before this boot is stale,
             # whatever its pid is now; with the same start order that pid is often this
             # boot's own hydra-session, which kept bluetoothd from starting)
             up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
             made=$(stat -c %Y "$lock/pid" 2>/dev/null || stat -c %Y "$lock" 2>/dev/null || echo 0)
-            if [ -n "$up" ] && [ "$made" -lt $(( $(date +%s) - up - 5 )) ]; then
-                : # (stale: taken over below)
+            live=0
+            if [ ! -d "$lock" ]; then
+                : # (gone meanwhile: taken below)
+            elif [ -n "$up" ] && [ "$made" -lt $(( $(date +%s) - up - 5 )) ]; then
+                : # (stale: from before this boot)
             elif [ -n "$p" ]; then
                 # (24-T review 2: a live pid that is still a hydra-session supervisor, not a
                 # reused pid; no /proc to tell: taken as live)
                 if kill -0 "$p" 2>/dev/null; then
-                    c=$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null) || exit 0
-                    case "$c" in *hydra-session*) exit 0 ;; esac
+                    c=$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null) || live=1
+                    case "$c" in *hydra-session*) live=1 ;; esac
                 fi
             else
                 age=$(( $(date +%s) - $(stat -c %Y "$lock" 2>/dev/null || echo 0) ))
-                [ "$age" -lt 10 ] && exit 0
+                [ "$age" -lt 10 ] && live=1
             fi
-            # stale: taken over atomically. One rename wins; a starter that moved a lock
-            # other than the stale one it judged (the winner's new one) puts it back and goes.
-            mv -T "$lock" "$lock.dead.$$" 2>/dev/null || exit 0
-            if [ "$(stat -c %i "$lock.dead.$$" 2>/dev/null)" != "$ino" ]; then
-                mv -T "$lock.dead.$$" "$lock" 2>/dev/null
-                exit 0
-            fi
-            rm -rf "$lock.dead.$$"
-            mkdir "$lock" 2>/dev/null || exit 0
+            if [ "$live" = 1 ]; then rmdir "$lock.take"; exit 0; fi
+            rm -rf "$lock"
+            if ! mkdir "$lock" 2>/dev/null; then rmdir "$lock.take"; exit 0; fi
+            echo "$me" >"$lock/pid"
+            rmdir "$lock.take"
         fi
         echo "$me" >"$lock/pid"
         log=/run/bluetooth/hydra-bluetoothd.log
