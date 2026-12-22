@@ -350,6 +350,10 @@ pub fn on_usbdev_signal(bits: u64) {
         WIFI_SEEN.store(true, core::sync::atomic::Ordering::Release);
         WIFI_START.store(true, core::sync::atomic::Ordering::Release);
     }
+    // w24-t: a Bluetooth HCI interface
+    if bits != u64::MAX && bits & crate::ipc::protocol::USBDEV_SIGNAL_BT != 0 {
+        BT_START.store(true, core::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Starts the Wi-Fi driver if an adapter was reported since the last look (the watchdog).
@@ -366,6 +370,67 @@ fn start_wifi_if_wanted() {
     }
 }
 // w20-w end
+
+// w24-t begin: the Bluetooth service (step 1 of docs/bluetooth-plan.md)
+/// The Bluetooth service (`userland/drivers/bt-hci`).
+static BT_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/drivers/x86_64-unknown-none/release/bt-hci"));
+/// ... and the service has not been started for it yet ([`supervisor_tick`] starts it).
+static BT_START: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// bt-hci: started at boot once the USB driver runs (without a controller it only looks at
+/// usb-driver's device list once a second, so that bluetoothd finds the management
+/// interface and waits for an adapter as on Linux), and again when usb-driver reports a
+/// controller after it ended; `btfake` (QEMU: fw_cfg `opt/hydra/btfake`) starts it with its
+/// fake controller for the tests (no USB); never with `nobt`. `btanyfw`: a Realtek patch
+/// file with an unknown SHA-256 is sent too.
+fn bt_args() -> Option<Vec<String>> {
+    if crate::arch::bootopts::say(&[b"nobt"]) {
+        return None;
+    }
+    let mut cfg = [0u8; 8];
+    let fake = crate::arch::bootopts::say(&[b"btfake"]) || crate::arch::fwcfg::read_file_into("opt/hydra/btfake", &mut cfg).is_some();
+    let mut v = Vec::new();
+    if fake {
+        v.push(String::from("fake"));
+        return Some(v);
+    }
+    if !service::is_online(crate::ipc::protocol::ENDPOINT_INPUT_DEV) {
+        return None;
+    }
+    if crate::arch::bootopts::say(&[b"btanyfw"]) {
+        v.push(String::from("any-firmware"));
+    }
+    Some(v)
+}
+
+/// Starts the Bluetooth service if a controller was reported since the last look.
+fn start_bt_if_wanted() {
+    if !BT_START.swap(false, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let started = SUPERVISOR.lock().start_service("bt_driver");
+    match started {
+        Ok(id) => {
+            await_registration(crate::ipc::protocol::ENDPOINT_BT, id);
+        }
+        Err(e) => crate::kprintln!("[supervisor] Bluetooth service not started: {}", e),
+    }
+}
+
+/// The Bluetooth service's doorbell (or its end, `SIGNAL_GONE`): lx-net hears of its
+/// sockets' news, the kernel of the adapter's (`/dev/rfkill`, `/sys/class/bluetooth`).
+/// Runs in the signalling call.
+fn on_bt_signal(bits: u64) {
+    use crate::ipc::protocol::*;
+    let gone = bits == service::SIGNAL_GONE;
+    if (gone || bits & BT_SIGNAL_SOCKETS != 0) && crate::lx::svc::online(LXS_NET) {
+        service::notify(crate::lx::svc::endpoint_of(LXS_NET), NOTIFY_LX_BT);
+    }
+    if gone || bits & BT_SIGNAL_RFKILL != 0 {
+        crate::compat::linux::rfkill::changed(bits);
+    }
+}
+// w24-t end
 
 // wave15 GE begin: the NVMe driver
 /// The NVMe driver program (wave15 GE, `userland/drivers/nvme-driver`).
@@ -1099,6 +1164,15 @@ pub fn supervisor_init() {
         service::set_signal_hook(crate::ipc::protocol::ENDPOINT_WIFI_NET, crate::net::client::on_wifinet_signal);
         // w21-w end
         service::set_signal_hook(crate::ipc::protocol::ENDPOINT_USB_DEV, on_usbdev_signal);
+        // w24-t begin: the Bluetooth service, a client of the USB device protocol (woken by
+        // the USB driver's interrupt), started when usb-driver reports a controller; lx-net
+        // calls it for the AF_BLUETOOTH sockets, its doorbell rings lx-net and /dev/rfkill
+        sup.services.push(ServiceDescriptor::new("bt_driver", crate::ipc::protocol::ENDPOINT_BT, BT_ELF, bt_args, no_grants));
+        service::allow_client(crate::ipc::protocol::ENDPOINT_USB_DEV, crate::ipc::protocol::ENDPOINT_BT);
+        service::forward_irq(crate::ipc::protocol::ENDPOINT_INPUT_DEV, crate::ipc::protocol::ENDPOINT_BT);
+        service::allow_client(crate::ipc::protocol::ENDPOINT_BT, crate::ipc::protocol::ENDPOINT_LX_NET);
+        service::set_signal_hook(crate::ipc::protocol::ENDPOINT_BT, on_bt_signal);
+        // w24-t end
         // The network protocols, after the card's driver: net-server uses the driver
         // directly (its window, its interrupt as a notification) and the kernel's socket
         // layer is net-server's client (woken through the doorbell hook)
@@ -1434,6 +1508,7 @@ pub fn supervisor_tick() {
     // A Linux server worker that died alone ends the whole server (restarted below)
     crate::lx::watch();
     start_wifi_if_wanted(); // w20-w
+    start_bt_if_wanted(); // w24-t
     for (idx, endpoint, task, state) in services {
         if state != ServiceState::Running {
             continue;

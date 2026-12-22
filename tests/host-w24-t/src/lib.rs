@@ -18,5 +18,10 @@ pub mod host;
 #[path = "../../../userland/drivers/bt-hci/src/fake.rs"]
 pub mod fake;
 
+#[path = "../../../userland/drivers/bt-hci/src/usb.rs"]
+pub mod usb;
+#[path = "../../../userland/drivers/usb-driver/src/udesc.rs"]
+pub mod udesc;
+
 #[cfg(test)]
 mod tests;

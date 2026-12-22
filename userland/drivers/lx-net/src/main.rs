@@ -39,6 +39,7 @@ mod obj;
 mod timeout;
 
 mod bpf; // wave15 GE: socket filters
+mod bt; // w24-t: AF_BLUETOOTH sockets (the Bluetooth service's)
 #[allow(dead_code)] // (cmsgs_in, xucred: lx-ipc's Unix sockets)
 mod fbsd; // wave12 GFN: FreeBSD socket layouts (LxCall::pers 2)
 mod fbsdsvc; // wave12 GFN

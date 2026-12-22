@@ -650,7 +650,9 @@ pub const USBDEV_RECORD: usize = 32;
 /// [`MSG_USBDEV_LIST`] flag: usb-driver drives this device itself (hub, HID, disk): not
 /// claimable.
 pub const USBDEV_F_INTERNAL: u8 = 1;
-/// [`MSG_USBDEV_LIST`] flag: an interface of it is claimed.
+/// [`MSG_USBDEV_LIST`] flag: an interface of it is claimed (w24-t: every interface with bulk
+/// or interrupt endpoints is, when its functions are known: a composite device such as the
+/// RTL8821CU, Bluetooth and Wi-Fi, stays open to the driver of its other half).
 pub const USBDEV_F_CLAIMED: u8 = 2;
 /// Hot-plug events after sequence number `[after, offset, capacity]` -> `[count, last
 /// sequence, driver epoch, events lost]`; records of [`USBDEV_EVENT_RECORD`] bytes: `seq u32,
@@ -868,13 +870,16 @@ pub const BT_SIGNAL_SOCKETS: u64 = 1;
 pub const BT_SIGNAL_RFKILL: u64 = 2;
 /// Notification bit for lx-net: the Bluetooth service has news for its sockets.
 pub const NOTIFY_LX_BT: u64 = 128;
-/// The service's state as text (the shell's `bt`) `[]` -> `[0, bytes, state, 0]`.
+/// The service's state as text `[]` -> `[0, bytes, adapter ready, offset]` (the text at that
+/// offset of the window: its second half, which the socket requests do not use).
 pub const MSG_BT_STATUS: u32 = 0xB301;
 /// Opens a socket's far end `[kind, dev | channel << 16, flags, caller]` -> `[0, socket id,
 /// 0, readiness]`. kind [`BT_K_HCI`] (`dev` 0xFFFF: none; channel: Linux's `HCI_CHANNEL_*`)
 /// or [`BT_K_L2CAP`]; flags [`BT_F_ADMIN`] (the caller has `CAP_NET_ADMIN`), [`BT_F_RAW`]
 /// (`CAP_NET_RAW`); caller: the process (for logs). `-ENODEV`: no such adapter, `-EBUSY`:
 /// the user channel of an adapter in use, `-EPERM`: a channel the flags do not allow.
+/// `args[2]` of the reply: the service instance's nonce (another after a restart: the old
+/// socket ids are dead).
 pub const MSG_BT_OPEN: u32 = 0xB302;
 /// Closes socket `[id]`.
 pub const MSG_BT_CLOSE: u32 = 0xB303;
@@ -885,14 +890,16 @@ pub const MSG_BT_SEND: u32 = 0xB304;
 /// whole length, packet flags, readiness]`; `-EAGAIN` when none waits (a failed connection:
 /// its error).
 pub const MSG_BT_RECV: u32 = 0xB305;
-/// The sockets whose readiness changed since the last call `[capacity]` -> `[count, 0, 0, 0]`,
-/// records of `id u32, readiness u32` at the start of the window.
+/// The sockets whose readiness changed since the last call `[capacity]` -> `[count, nonce, 0,
+/// 0]`, records of `id u32, readiness u32` at the start of the window.
 pub const MSG_BT_PENDING: u32 = 0xB306;
 /// A control operation on socket `[id, op, argument]` with its structure in the window
 /// (`BT_OP_*`: ioctls, options, the L2CAP calls) -> `[result, bytes written, 0, readiness]`.
 pub const MSG_BT_CTL: u32 = 0xB307;
 /// rfkill `[op, value]`: op 0 reads, 1 sets the soft block to `value` -> `[0, present | soft
-/// << 1 | hard << 2, index, 0]`.
+/// << 1 | powered << 3, index, the adapter's address (6 bytes, little-endian)]`. The doorbell's
+/// [`BT_SIGNAL_RFKILL`] carries the state in bits 8..15 too: bit 15 valid, 8 an adapter is
+/// there, 9 soft blocked, 10 powered (`/dev/rfkill` takes it from there).
 pub const MSG_BT_RFKILL: u32 = 0xB308;
 /// The Bluetooth protocol's reply.
 pub const MSG_BT_REPLY: u32 = 0xB3FF;

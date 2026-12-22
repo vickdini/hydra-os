@@ -750,3 +750,94 @@ fn command_timeout_does_not_wedge() {
     assert!(!h.ready(), "a controller that does not answer is not used");
     assert!(!h.tx_waiting());
 }
+
+// ---- the composite USB device (bt-hci usb.rs, usb-driver udesc.rs) ----
+
+/// A configuration descriptor shaped like the RTL8821CU's: interface 0 = Bluetooth HCI
+/// (interrupt IN 0x81, bulk IN 0x82, bulk OUT 0x02), interface 1 = Bluetooth SCO (alt 0 with
+/// zero-size isochronous endpoints, alt 1 bigger), interface 2 = the vendor-specific Wi-Fi
+/// function (bulk IN 0x84, bulk OUT 0x05, 0x06).
+fn rtl8821cu_conf() -> Vec<u8> {
+    let mut d: Vec<u8> = Vec::new();
+    let ep = |d: &mut Vec<u8>, addr: u8, attr: u8, mps: u16| d.extend_from_slice(&[7, 5, addr, attr, mps as u8, (mps >> 8) as u8, 1]);
+    d.extend_from_slice(&[9, 2, 0, 0, 3, 1, 0, 0xE0, 250]);
+    d.extend_from_slice(&[9, 4, 0, 0, 3, 0xE0, 1, 1, 0]);
+    ep(&mut d, 0x81, 3, 16);
+    ep(&mut d, 0x02, 2, 64);
+    ep(&mut d, 0x82, 2, 64);
+    d.extend_from_slice(&[9, 4, 1, 0, 2, 0xE0, 1, 1, 0]);
+    ep(&mut d, 0x03, 1, 0);
+    ep(&mut d, 0x83, 1, 0);
+    d.extend_from_slice(&[9, 4, 1, 1, 2, 0xE0, 1, 1, 0]);
+    ep(&mut d, 0x03, 1, 9);
+    ep(&mut d, 0x83, 1, 9);
+    d.extend_from_slice(&[9, 4, 2, 0, 3, 0xFF, 0xFF, 0xFF, 0]);
+    ep(&mut d, 0x84, 2, 512);
+    ep(&mut d, 0x05, 2, 512);
+    ep(&mut d, 0x06, 2, 512);
+    let n = d.len() as u16;
+    d[2] = n as u8;
+    d[3] = (n >> 8) as u8;
+    d
+}
+
+#[test]
+fn usb_finds_the_hci_function() {
+    let c = rtl8821cu_conf();
+    let f = crate::usb::find(&c).expect("HCI function");
+    assert_eq!(f, crate::usb::Func { config_value: 1, iface: 0, ev_in: 0x81, ev_mps: 16, acl_in: 0x82, acl_out: 0x02, acl_mps: 64 });
+    assert_eq!(crate::usb::command_setup(3), 0x20 | 3u64 << 48);
+    // truncated or hostile descriptors never panic and find nothing incomplete
+    for cut in 0..c.len() {
+        let _ = crate::usb::find(&c[..cut]);
+    }
+    let mut bad = c.clone();
+    bad[9] = 1; // a zero-progress length stops the walk
+    assert!(crate::usb::find(&bad).is_none());
+    let mut wifi_only = c.clone();
+    wifi_only[9 + 5] = 0xFF;
+    assert!(crate::usb::find(&wifi_only).is_none(), "no e0/01/01 interface with endpoints");
+}
+
+#[test]
+fn udesc_composite_claims() {
+    use crate::udesc::*;
+    let c = rtl8821cu_conf();
+    let f = functions(&c);
+    assert_eq!(f.len(), 3);
+    assert_eq!((f[0].iface, f[0].class, f[0].data), (0, 0xE0, true));
+    assert_eq!((f[1].iface, f[1].data), (1, false), "SCO (isochronous only) is no data function");
+    assert_eq!((f[2].iface, f[2].class, f[2].data), (2, 0xFF, true));
+    assert!(has_bt(&f));
+    assert!(!all_claimed(&f, &[]));
+    assert!(!all_claimed(&f, &[2]), "Wi-Fi claimed: still open for Bluetooth");
+    assert!(!all_claimed(&f, &[0]));
+    assert!(all_claimed(&f, &[0, 2]));
+    assert!(all_claimed(&[], &[0]), "unknown functions: any claim");
+    for cut in 0..c.len() {
+        let _ = functions(&c[..cut]);
+    }
+    let wifi: Vec<Func> = f.iter().copied().filter(|x| x.class == 0xFF).collect();
+    assert!(!has_bt(&wifi));
+}
+
+#[test]
+fn udesc_shared_control_rules() {
+    use crate::udesc::*;
+    let hci = Setup::of(0x20 | 3u64 << 48); // class, device: an HCI command
+    let reg = Setup::of(0xC0 | 0x05 << 8 | 0x100u64 << 16 | 1u64 << 48); // vendor read
+    let desc = Setup::of(0x80 | 6 << 8 | 0x200u64 << 16 | 64u64 << 48); // GET_DESCRIPTOR
+    // Bluetooth owner (class e0) on a shared device: HCI yes, Wi-Fi registers no
+    assert!(control_allowed_shared(&hci, &[0], &[0x81, 0x82, 0x02], &[0xE0], true));
+    assert!(!control_allowed_shared(&reg, &[0], &[0x81], &[0xE0], true));
+    assert!(control_allowed_shared(&desc, &[0], &[0x81], &[0xE0], true));
+    // Wi-Fi owner (class ff): registers yes, HCI commands no
+    assert!(control_allowed_shared(&reg, &[2], &[0x84], &[0xFF], true));
+    assert!(!control_allowed_shared(&hci, &[2], &[0x84], &[0xFF], true));
+    // a sole owner keeps the old rules
+    assert!(control_allowed_shared(&reg, &[0], &[0x81], &[0xE0], false));
+    assert!(control_allowed_shared(&hci, &[2], &[0x84], &[0xFF], false));
+    // interface requests still need the interface
+    let iface2 = Setup::of(0x21 | 2u64 << 32);
+    assert!(!control_allowed_shared(&iface2, &[0], &[], &[0xE0], true));
+}

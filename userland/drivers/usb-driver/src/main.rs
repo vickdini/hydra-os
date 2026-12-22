@@ -338,6 +338,8 @@ struct Device {
     /// Interfaces other drivers claimed.
     claims: Vec<usbdev::Claim>,
     // wave16 GN end
+    /// w24-t: its functions (first configuration, alternate settings 0).
+    funcs: Vec<udesc::Func>,
 }
 
 const DEV_OUT_CTX: usize = 0;
@@ -1433,6 +1435,7 @@ impl Xhci {
             bcd: 0,
             claims: Vec::new(),
             // wave16 GN end
+            funcs: Vec::new(), // w24-t
         });
         let di = self.devices.len() - 1;
         // wave18 GB: requests served inside the set-up's waits are never for this device; a
@@ -1574,6 +1577,7 @@ impl Xhci {
         let total = (u16::from_le_bytes([head[2], head[3]]) as usize).min(PAGE);
         let got = self.control(di, 0x80, 6, 0x0200, 0, total as u16)?;
         let conf: Vec<u8> = self.devices[di].mem.bytes(DEV_CTL_BUF, got).to_vec();
+        self.devices[di].funcs = udesc::functions(&conf); // w24-t
         let found = hid::interfaces(&conf);
         let msd = storage::find_interface(&conf);
         println!(

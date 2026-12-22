@@ -282,7 +282,7 @@ fn object(pid: u64, obj: u64) -> Result<Obj, i64> {
                 }
                 FileDescriptor::Device(ref d) => {
                     let p = d.path();
-                    let sock = d.as_server().is_some_and(|o| matches!(o.kind(), crate::ipc::protocol::LX_OBJ_KIND_UNIX | crate::ipc::protocol::LX_OBJ_KIND_INET | crate::ipc::protocol::LX_OBJ_KIND_NETLINK | crate::ipc::protocol::LX_OBJ_KIND_PACKET /* wave15 GE */));
+                    let sock = d.as_server().is_some_and(|o| matches!(o.kind(), crate::ipc::protocol::LX_OBJ_KIND_UNIX | crate::ipc::protocol::LX_OBJ_KIND_INET | crate::ipc::protocol::LX_OBJ_KIND_NETLINK | crate::ipc::protocol::LX_OBJ_KIND_PACKET /* wave15 GE */ | crate::ipc::protocol::LX_OBJ_KIND_BT /* w24-t */));
                     // (a /proc snapshot too: lx-proc opens its file again)
                     if p.starts_with('/') && !sock {
                         Ok(named(p, ctx, &desc))
@@ -554,7 +554,7 @@ fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<F
 /// The answer of call `c` (of the current thread) on an object without a node.
 fn anon(c: &LxCall, desc: FileDescriptor, pid: u64) -> i64 {
     use crate::compat::linux::vfs;
-    let socket = matches!(&desc, FileDescriptor::Device(d) if d.as_server().is_some_and(|o| matches!(o.kind(), crate::ipc::protocol::LX_OBJ_KIND_UNIX | crate::ipc::protocol::LX_OBJ_KIND_INET | crate::ipc::protocol::LX_OBJ_KIND_NETLINK | crate::ipc::protocol::LX_OBJ_KIND_PACKET /* wave15 GE */)));
+    let socket = matches!(&desc, FileDescriptor::Device(d) if d.as_server().is_some_and(|o| matches!(o.kind(), crate::ipc::protocol::LX_OBJ_KIND_UNIX | crate::ipc::protocol::LX_OBJ_KIND_INET | crate::ipc::protocol::LX_OBJ_KIND_NETLINK | crate::ipc::protocol::LX_OBJ_KIND_PACKET /* wave15 GE */ | crate::ipc::protocol::LX_OBJ_KIND_BT /* w24-t */)));
     if let Some(e) = anon_rule(c.nr, socket) {
         return e;
     }

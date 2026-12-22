@@ -11,6 +11,8 @@
 //! the name is checked: letters, digits, `_`, `-`, `.`, at most one `/`, no `..`.
 
 use crate::ipc::protocol::{ENDPOINT_WIFI, ENDPOINT_ZFS_SERVER};
+// w24-t: the Bluetooth service reads its controller's patch files too (`rtl_bt/` only)
+use crate::ipc::protocol::{BT_FIRMWARE_DIR, ENDPOINT_BT};
 
 const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
@@ -35,7 +37,9 @@ pub fn valid_name(name: &str) -> bool {
 
 /// `SYS_FIRMWARE(name, buf, cap)`: see [`crate::ipc::protocol::SYS_FIRMWARE`].
 pub fn sys_firmware(name: u64, buf: u64, cap: u64) -> i64 {
-    if crate::task::current_service() != Some(ENDPOINT_WIFI) {
+    // w24-t: the Wi-Fi driver, or the Bluetooth service for names in `rtl_bt/`
+    let caller = crate::task::current_service();
+    if caller != Some(ENDPOINT_WIFI) && caller != Some(ENDPOINT_BT) {
         return EPERM;
     }
     let mut nb = [0u8; 80];
@@ -46,7 +50,10 @@ pub fn sys_firmware(name: u64, buf: u64, cap: u64) -> i64 {
     };
     let Ok(name) = core::str::from_utf8(&nb[..n]) else { return EINVAL };
     // w21-w: the Wi-Fi settings file (polled by the driver: no log line per read)
-    if name == crate::ipc::protocol::WIFI_CONF_NAME {
+    if caller == Some(ENDPOINT_BT) && !name.starts_with(BT_FIRMWARE_DIR) {
+        return EPERM;
+    }
+    if caller == Some(ENDPOINT_WIFI) && name == crate::ipc::protocol::WIFI_CONF_NAME {
         return wifi_conf(buf, cap);
     }
     if !valid_name(name) {
@@ -77,7 +84,7 @@ pub fn sys_firmware(name: u64, buf: u64, cap: u64) -> i64 {
         if let Err(e) = crate::lx::copy::write_user(buf, &data[..take]) {
             return e;
         }
-        crate::kprintln!("[firmware] {}{} ({} bytes) for the Wi-Fi driver", name, suffix, got);
+        crate::kprintln!("[firmware] {}{} ({} bytes) for the {} driver", name, suffix, got, if caller == Some(ENDPOINT_BT) { "Bluetooth" } else { "Wi-Fi" });
         return got as i64;
     }
     ENOENT

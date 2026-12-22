@@ -294,6 +294,7 @@ pub fn open(rdev: u64, flags: u32) -> Option<Result<Arc<dyn CharDevice>, i64>> {
         1 if minor == 250 => Some(super::screen::open(flags)), // wave16 GR: hydra-shot
         1 if minor == 251 => Some(super::wifictl::open(flags)), // w23-n: hydra-nm's Wi-Fi control
         10 if minor == super::dm::CONTROL_MINOR => Some(super::dm::control_open(flags)), // w20-k
+        10 if minor == super::rfkill::MINOR => Some(super::rfkill::open(flags)), // w24-t: /dev/rfkill
         _ => None,
     }
 }

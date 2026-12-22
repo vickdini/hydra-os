@@ -1667,6 +1667,8 @@ pub fn populate(root: &str) -> Result<(), &'static str> {
         sensors_tree(&mut tree, s)?; // wave15 GE
         boot_flag_files(&mut tree, s, &facts)?;
         dm_boot_tree(&mut tree, s)?; // w20-k
+        #[cfg(target_os = "uefi")]
+        bt_tree(&mut tree, s, super::rfkill::state().0, super::rfkill::state().1)?; // w24-t
         efivars_tree(&mut tree, s, efivars.as_deref())
     }) {
         crate::kprintln!("[devices] writing the device tree into {} failed at {}: errno {}", root, tree.at, -e);
@@ -2889,6 +2891,60 @@ fn efivars_tree(t: &mut Tree, s: &mut ZfsServer, vars: Option<&[(String, Vec<u8>
     }
     Ok(())
 }
+
+// w24-t begin: the Bluetooth adapter (Bluetooth step 1)
+/// `/dev/rfkill` (always: programs open it to learn that there is no switch), and while the
+/// Bluetooth service has an adapter its `hci0` device with its rfkill switch, as Linux's
+/// Bluetooth and rfkill classes show them (under `/sys/devices/virtual`, the USB place is
+/// not told): `/sys/class/bluetooth/hci0`, `/sys/class/rfkill/rfkill0` (`name`, `type`,
+/// `index`, `state`, `soft`, `hard`, `persistent`, `uevent`). Without an adapter they are
+/// removed.
+#[cfg(target_os = "uefi")]
+fn bt_tree(t: &mut Tree, s: &mut ZfsServer, present: bool, soft: bool) -> Result<(), i64> {
+    t.node_mode(s, "/dev/rfkill", super::rfkill::RDEV, 0, 0o666)?;
+    const HCI: &str = "/sys/devices/virtual/bluetooth/hci0";
+    if !present {
+        for (dir, name) in [("/sys/class/bluetooth", "hci0"), ("/sys/class/rfkill", "rfkill0"), ("/sys/devices/virtual/bluetooth", "hci0")] {
+            if let Some(d) = lookup_path(s, t.root, dir) {
+                remove_all(t, s, d, name)?;
+            }
+        }
+        return Ok(());
+    }
+    t.file(s, &alloc::format!("{}/uevent", HCI), "DEVTYPE=host\n")?;
+    t.file(s, &alloc::format!("{}/type", HCI), "USB\n")?;
+    let rf = alloc::format!("{}/rfkill0", HCI);
+    let state = if soft { "0" } else { "1" };
+    for (name, value) in [
+        ("name", String::from("hci0\n")),
+        ("type", String::from("bluetooth\n")),
+        ("index", String::from("0\n")),
+        ("state", alloc::format!("{}\n", state)),
+        ("soft", alloc::format!("{}\n", soft as u8)),
+        ("hard", String::from("0\n")),
+        ("hard_block_reasons", String::from("0x0\n")),
+        ("persistent", String::from("0\n")),
+        ("uevent", alloc::format!("RFKILL_NAME=hci0\nRFKILL_TYPE=bluetooth\nRFKILL_STATE={}\n", state)),
+    ] {
+        t.file(s, &alloc::format!("{}/{}", rf, name), &value)?;
+    }
+    t.link(s, "/sys/class/bluetooth/hci0", "../../devices/virtual/bluetooth/hci0")?;
+    t.link(s, "/sys/class/rfkill/rfkill0", "../../devices/virtual/bluetooth/hci0/rfkill0")?;
+    Ok(())
+}
+
+/// Rewrites the Bluetooth entries (the adapter came, went or was blocked; a kernel task of
+/// `rfkill.rs`).
+#[cfg(target_os = "uefi")]
+pub fn refresh_bt_tree(present: bool, soft: bool) {
+    let Some(root) = LINUX_ROOT.lock().clone() else { return };
+    let Ok(root_ino) = crate::fs::ZfsClient::resolve(0, root.as_bytes(), true) else { return };
+    let mut tree = Tree { root: root_ino, changed: false, at: String::new() };
+    if let Err(e) = crate::fs::zfs::with_server(|s| bt_tree(&mut tree, s, present, soft)) {
+        crate::kprintln!("[devices] rewriting the Bluetooth entries failed at {}: errno {}", tree.at, -e);
+    }
+}
+// w24-t end
 
 /// Rewrites the UEFI variable files (after a variable changed).
 pub fn refresh_efivars() {

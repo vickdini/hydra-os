@@ -523,6 +523,8 @@ pub const MOVED_FAMILIES: &[(u64, SvcId)] = &[
     (16, LXS_NET),
     // wave15 GE: AF_PACKET (raw frames of the card: tcpdump, DHCP clients)
     (17, LXS_NET),
+    // w24-t: AF_BLUETOOTH (the Bluetooth service's sockets, through lx-net)
+    (31, LXS_NET),
     // Group 13 (step 4): AF_UNIX
     (1, LXS_IPC),
 ];

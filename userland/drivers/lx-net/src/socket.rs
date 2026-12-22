@@ -137,6 +137,7 @@ fn run(cx: &Cx, prog: &mut Prog) -> Out {
         LX_OBJ_KIND_INET => crate::inet::call(cx, prog),
         LX_OBJ_KIND_NETLINK => crate::netlink::call(cx, prog),
         LX_OBJ_KIND_PACKET => crate::packet::call(cx, prog), // wave15 GE
+        LX_OBJ_KIND_BT => crate::bt::call(cx, prog), // w24-t
         _ => Out::Done(ENOTSOCK),
     }
 }
@@ -147,6 +148,7 @@ fn refresh(slot: u32, event: bool) {
         LX_OBJ_KIND_INET => crate::inet::refresh(slot, event),
         LX_OBJ_KIND_NETLINK => crate::netlink::refresh(slot),
         LX_OBJ_KIND_PACKET => crate::packet::refresh(slot, event), // wave15 GE
+        LX_OBJ_KIND_BT => crate::bt::refresh(slot, event), // w24-t
         _ => {}
     }
 }
@@ -158,7 +160,8 @@ pub fn by_family(cx: &Cx) -> (i64, u64) {
         (41, 2 | 10) => crate::inet::socket(cx),
         (41, 16) => crate::netlink::socket(cx),
         (41, 17) => crate::packet::socket(cx), // wave15 GE
-        (53, 2 | 10 | 16 | 17) => EOPNOTSUPP,
+        (41, 31) => crate::bt::socket(cx), // w24-t: AF_BLUETOOTH
+        (53, 2 | 10 | 16 | 17 | 31) => EOPNOTSUPP,
         _ => EAFNOSUPPORT,
     };
     (r, 0)
