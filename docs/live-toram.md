@@ -140,6 +140,9 @@ agree with it.
 | bg16 (first pacing, fixed) | 16G | full, background | 330 s | 424 | | | the desktop was held back until the copy ended |
 | inst12 | 12G (11199) | install | 3413 MiB in 74 s (46 MiB/s) | 96 | ~114 | (never: install mode) | python3 ok; files outside the set EIO (expected); **the desktop froze** (see below); installer not reachable |
 | m8i (stick kept in) | 8G (7103) | install | 3413 MiB in 78 s | 99 | ~117 | (never) | not pulled: the installer installed to the blank disk in 232 s; the disk has 1 Hydra pool partition |
+| m6i (`toram=install`, stick kept in) | 6G (5066) | install (forced: fits by 3 MiB with the menu's 1536 MiB margin) | 3413 MiB in ~75 s | 97 | | (never) | not pulled: installed in 212 s; 1 pool partition |
+| m6 (auto, stick kept in) | 6G (5066) | off: "the installer's files (3527 MiB) do not fit into 5066 MiB of RAM with 2304 MiB left" | none | 106 | ~165 | (never) | not pulled; files, python3, konsole ok (another group's VM was booting on the host at the same time: slow) |
+| m3 (auto, stick kept in) | 3G (3008) | off: "under 4096 MiB" | none | 25 | ~52 | (never) | not pulled; files, python3, konsole ok |
 
 Each mode chooses its own trade:
 - **Full in the background** gives a desktop 130 s sooner than the copy before the desktop
@@ -148,7 +151,8 @@ Each mode chooses its own trade:
 - **Copy before the desktop** (`toram_wait`): the desktop runs from RAM from its first second.
 - **Install mode** costs 75 s before the desktop.
 
-Off mode starts like a stick without this feature (the 3 GB and 6 GB runs: see "Results").
+Off mode starts like a stick without this feature. A full copy in the background reaches the
+desktop about as fast as off mode (39 s against 52 s at 3G).
 
 ### Install mode and a pulled stick: the desktop freezes
 
@@ -205,3 +209,35 @@ only read). The script never touches the main pool.
 - **Install mode still copies before the desktop.** That is 73 s for 3.4 GB in a VM. It could
   use the same background machinery (a list of block runs instead of "every used block").
 - A background copy given up keeps its memory until power-off.
+
+## Deploy and NUC
+
+**Deploy.** Nothing has to go onto the pool. The kernel carries `hydra-live-hint` (include_bytes)
+and zfs-server is built into the kernel. A live stick gets the change with the next stick build
+(`scratch/stick_lean.sh` needs no change: `toram-list.sh` and `live-inside.sh` are as 15-R left
+them), or by copying the new `bootx64.efi` and `\bin` onto the stick's EFI partition (the stick's
+pool is not changed). An installed NUC has no live mode, so the NUC itself only needs the new
+kernel when the stick is used.
+
+**NUC test plan.** The live session has no SSH, so steps 1 to 5 need a person at the screen.
+The live user's own window and Plasma's notification are what is tested.
+
+1. *(person)* With the stick (new kernel on its EFI partition) in, cold-start the NUC (power off
+   first: the old kernel's warm restart has no GOP) and choose the stick (F10). Note the line
+   under the logo. On 16 GB it says "Copying Hydra into memory in the background …"; on 8 GB
+   it says "Copying the installer into memory", taking about 75 s.
+2. *(person)* At the desktop, the "You are trying Hydra" window shows the copy's progress (full
+   mode) or "the installer is in memory" (install mode). Note the time from power-on to the
+   desktop.
+3. *(person, full mode)* Wait for the notification "You can now remove the USB stick" (about 5
+   minutes in a VM; on the NUC's USB 3 port probably less). Pull the stick. Open Dolphin,
+   Konsole and Firefox, then the installer up to its summary page (Cancel there unless the
+   internal disk may be wiped).
+4. *(person, install mode)* Keep the stick in. Start the installer and stop at its summary
+   page. **Do not pull the stick**: the desktop freezes (see above).
+5. *(person)* Optional: start menu letters **S** (off), **I** (install) and **M** (full; on 8 GB
+   it may refuse: "too little RAM"), each with a cold start.
+6. *(SSH, afterwards)* Boot the installed Hydra, put the stick in and read its boot logs from the
+   stick's EFI partition (`\logs\bootNNN.txt`). Look for the `[toram]` and `[zfs-server] toram:`
+   lines: mode, why, copy and check times, "the copy into memory is done after N ms". After a
+   pull the log stops at the removal; that is expected.
