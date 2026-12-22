@@ -20,8 +20,13 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+use alloc::string::String;
+
 use crate::hci::{self, Bdaddr};
 use crate::l2cap;
+// w25-t: the fake devices' profiles (SDP records, the headset's A2DP sink and AVRCP target)
+use crate::peer::{self, Sink};
+use crate::sdp::{self, El, Record};
 
 /// The fake controller's own address.
 pub const LOCAL: Bdaddr = [0x01, 0x0F, 0xF0, 0xDC, 0x1B, 0x00];
@@ -55,8 +60,34 @@ struct Conn {
     /// Pairing: the host's IO capability reply came.
     io_done: bool,
     rx: l2cap::Rx,
-    /// L2CAP channels: (our cid, the host's cid, psm, configured both ways).
-    chans: Vec<(u16, u16, u16, u8)>,
+    /// L2CAP channels.
+    chans: Vec<Chan>,
+}
+
+/// w25-t: what a fake device's L2CAP channel carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Sdp,
+    /// AVDTP signalling.
+    AvdtpSig,
+    /// AVDTP media (the channel opened after OPEN).
+    AvdtpMedia,
+    Avctp,
+    Other,
+}
+
+/// One L2CAP channel of a fake device.
+#[derive(Clone, Copy, Debug)]
+struct Chan {
+    /// The fake's cid and the host's.
+    our: u16,
+    host: u16,
+    psm: u16,
+    /// Configured: bit 0 ours accepted, bit 1 the host's.
+    conf: u8,
+    /// The host's MTU (its Configuration Request).
+    host_mtu: u16,
+    role: Role,
 }
 
 /// The fake controller.
@@ -78,6 +109,12 @@ pub struct Fake {
     pub key_size: u8,
     /// 24-T review 2: Set Connection Encryption is refused with this status (0: accepted).
     pub encrypt_refusal: u8,
+    /// w25-t: the fake headset's A2DP sink and AVRCP target.
+    pub sink: Sink,
+    /// w25-t: lines for the service log (the fake devices' profile events).
+    pub log: Vec<String>,
+    /// w25-t: media packets at the last log line.
+    logged_media: u64,
 }
 
 impl Default for Fake {
@@ -88,7 +125,7 @@ impl Default for Fake {
 
 impl Fake {
     pub fn new() -> Fake {
-        Fake { q: VecDeque::new(), now: 0, le_scan: false, next_adv: 0, conns: Vec::new(), next_handle: 0x40, keys: Vec::new(), name: Vec::new(), commands: 0, acl_in: 0, seen: Vec::new(), key_size: 16, encrypt_refusal: 0 }
+        Fake { q: VecDeque::new(), now: 0, le_scan: false, next_adv: 0, conns: Vec::new(), next_handle: 0x40, keys: Vec::new(), name: Vec::new(), commands: 0, acl_in: 0, seen: Vec::new(), key_size: 16, encrypt_refusal: 0, sink: Sink::default(), log: Vec::new(), logged_media: 0 }
     }
 
     fn at(&mut self, delay: u64, tag: u8, ty: u8, p: Vec<u8>) {
@@ -394,7 +431,9 @@ impl Fake {
                 match self.conn_of(h) {
                     Some(ci) => {
                         self.status(op, 0);
-                        self.conns.remove(ci);
+                        let c = self.conns.remove(ci);
+                        let roles: Vec<Role> = c.chans.iter().map(|x| x.role).collect();
+                        self.chans_gone(&roles);
                         let mut r = alloc::vec![0u8];
                         r.extend_from_slice(&h.to_le_bytes());
                         r.push(hci::ERR_LOCAL_HOST_TERM);
@@ -454,12 +493,59 @@ impl Fake {
             }
             return;
         }
-        // data for one of our channels: the SDP server
-        let Some(&(_, host_cid, psm, _)) = self.conns[ci].chans.iter().find(|c| c.0 == cid) else { return };
-        if psm == 1 {
-            if let Some(rsp) = sdp_answer(&payload) {
-                self.acl_out(h, host_cid, &rsp);
+        // data for one of our channels: the device's profiles
+        let Some(c) = self.conns[ci].chans.iter().find(|c| c.our == cid).copied() else { return };
+        let dev = self.conns[ci].dev;
+        let rsp = match c.role {
+            Role::Sdp => sdp::answer(&records(dev), &payload, c.host_mtu as usize),
+            Role::AvdtpSig => {
+                let before = self.sink.sep;
+                let r = self.sink.signal(&payload);
+                if self.sink.sep != before {
+                    let cfg = self.sink.config.clone();
+                    self.say(alloc::format!("fake headset: stream {:?} (SBC configuration {:02x?})", self.sink.sep, cfg));
+                }
+                r
             }
+            Role::AvdtpMedia => {
+                self.sink.media(&payload);
+                let n = self.sink.media_packets;
+                if n == 1 || n >= self.logged_media + 500 {
+                    self.logged_media = n;
+                    let (b, f, bad) = (self.sink.media_bytes, self.sink.sbc_frames, self.sink.bad_packets);
+                    self.say(alloc::format!("fake headset: {} media packets ({} bytes, {} SBC frames, {} malformed)", n, b, f, bad));
+                }
+                None
+            }
+            Role::Avctp => {
+                let (vs, vol) = (self.sink.volume_sets, self.sink.volume);
+                let r = self.sink.avctp(&payload);
+                if self.sink.volume_sets != vs || self.sink.volume != vol {
+                    let v = self.sink.volume;
+                    self.say(alloc::format!("fake headset: absolute volume {} of 127", v));
+                }
+                r
+            }
+            Role::Other => None,
+        };
+        if let Some(rsp) = rsp {
+            self.acl_out(h, c.host, &rsp);
+        }
+    }
+
+    fn say(&mut self, s: String) {
+        if self.log.len() < 64 {
+            self.log.push(s);
+        }
+    }
+
+    /// w25-t: the fake headset's volume buttons (tests): a CHANGED notification to the host.
+    pub fn headset_volume_button(&mut self, up: bool) {
+        let Some(rsp) = self.sink.volume_button(up) else { return };
+        let Some(ci) = self.conn_dev(1) else { return };
+        let h = self.conns[ci].handle;
+        if let Some(c) = self.conns[ci].chans.iter().find(|c| c.role == Role::Avctp).copied() {
+            self.acl_out(h, c.host, &rsp);
         }
     }
 
@@ -467,33 +553,59 @@ impl Fake {
         match code {
             l2cap::CONN_REQ => {
                 let (psm, scid) = (l2cap::u16_at(d, 0), l2cap::u16_at(d, 2));
-                if psm != 1 && psm != 25 {
-                    self.sig_out(h, l2cap::CONN_RSP, ident, &l2cap::conn_rsp(0, scid, l2cap::CR_BAD_PSM, 0));
-                    return;
-                }
-                let our = 0x0040 + self.conns[ci].chans.len() as u16;
-                self.conns[ci].chans.push((our, scid, psm, 0));
+                let dev = self.conns[ci].dev;
+                // w25-t: the PSMs of the device's profiles
+                let role = match (dev, psm) {
+                    (_, 1) => Role::Sdp,
+                    (1, peer::PSM_AVDTP) => {
+                        let sig = self.conns[ci].chans.iter().any(|c| c.role == Role::AvdtpSig);
+                        if sig && self.sink.sep == peer::Sep::Open && !self.conns[ci].chans.iter().any(|c| c.role == Role::AvdtpMedia) {
+                            Role::AvdtpMedia
+                        } else if sig {
+                            self.sig_out(h, l2cap::CONN_RSP, ident, &l2cap::conn_rsp(0, scid, l2cap::CR_NO_MEM, 0));
+                            return;
+                        } else {
+                            Role::AvdtpSig
+                        }
+                    }
+                    (1, peer::PSM_AVCTP) => Role::Avctp,
+                    (0, 25) => Role::Other,
+                    _ => {
+                        self.sig_out(h, l2cap::CONN_RSP, ident, &l2cap::conn_rsp(0, scid, l2cap::CR_BAD_PSM, 0));
+                        return;
+                    }
+                };
+                let our = (0x0040u16..0x0100).find(|x| !self.conns[ci].chans.iter().any(|c| c.our == *x)).unwrap_or(0x00FF);
+                self.conns[ci].chans.push(Chan { our, host: scid, psm, conf: 0, host_mtu: l2cap::DEFAULT_MTU, role });
                 self.sig_out(h, l2cap::CONN_RSP, ident, &l2cap::conn_rsp(our, scid, l2cap::CR_SUCCESS, 0));
-                self.sig_out(h, l2cap::CONF_REQ, 0x80 | ident, &l2cap::conf_req(scid, 672));
+                // (a headset's media channel takes larger packets, as real ones do)
+                let mtu = if role == Role::AvdtpMedia { 895 } else { 672 };
+                self.sig_out(h, l2cap::CONF_REQ, 0x80 | ident, &l2cap::conf_req(scid, mtu));
             }
             l2cap::CONF_REQ => {
                 let dcid = l2cap::u16_at(d, 0);
-                if let Some(c) = self.conns[ci].chans.iter_mut().find(|c| c.0 == dcid) {
-                    c.3 |= 2;
-                    let host = c.1;
+                let mtu = l2cap::conf_mtu(d.get(4..).unwrap_or(&[]));
+                if let Some(c) = self.conns[ci].chans.iter_mut().find(|c| c.our == dcid) {
+                    c.conf |= 2;
+                    if let Some(m) = mtu {
+                        c.host_mtu = m.max(48);
+                    }
+                    let host = c.host;
                     self.sig_out(h, l2cap::CONF_RSP, ident, &l2cap::conf_rsp(host, 0));
                 }
             }
             l2cap::CONF_RSP => {
                 let scid = l2cap::u16_at(d, 0);
-                if let Some(c) = self.conns[ci].chans.iter_mut().find(|c| c.0 == scid) {
-                    c.3 |= 1;
+                if let Some(c) = self.conns[ci].chans.iter_mut().find(|c| c.our == scid) {
+                    c.conf |= 1;
                 }
             }
             l2cap::DISCONN_REQ => {
                 let (dcid, scid) = (l2cap::u16_at(d, 0), l2cap::u16_at(d, 2));
-                self.conns[ci].chans.retain(|c| c.0 != dcid);
+                let gone: Vec<Role> = self.conns[ci].chans.iter().filter(|c| c.our == dcid).map(|c| c.role).collect();
+                self.conns[ci].chans.retain(|c| c.our != dcid);
                 self.sig_out(h, l2cap::DISCONN_RSP, ident, &l2cap::conn_req(dcid, scid));
+                self.chans_gone(&gone);
             }
             l2cap::INFO_REQ => {
                 let ty = l2cap::u16_at(d, 0);
@@ -508,11 +620,69 @@ impl Fake {
 
     /// Whether the fake's channel to the host's `host_cid` is configured both ways (tests).
     pub fn chan_up(&self, host_cid: u16) -> bool {
-        self.conns.iter().any(|c| c.chans.iter().any(|x| x.1 == host_cid && x.3 == 3))
+        self.conns.iter().any(|c| c.chans.iter().any(|x| x.host == host_cid && x.conf == 3))
+    }
+
+    /// w25-t: the role of the fake's channel to the host's `host_cid` (tests).
+    pub fn chan_role(&self, host_cid: u16) -> Option<Role> {
+        self.conns.iter().find_map(|c| c.chans.iter().find(|x| x.host == host_cid).map(|x| x.role))
+    }
+
+    /// w25-t: channels that went (a disconnection, the link): the sink's stream ends with
+    /// its media or signalling channel.
+    fn chans_gone(&mut self, roles: &[Role]) {
+        if roles.contains(&Role::AvdtpMedia) {
+            self.sink.media_gone();
+            self.say(String::from("fake headset: media channel closed"));
+        }
+        if roles.contains(&Role::AvdtpSig) {
+            self.sink.sep = peer::Sep::Idle;
+            self.sink.config.clear();
+        }
+        if roles.contains(&Role::Avctp) {
+            self.sink.vol_notify = None;
+        }
     }
 
     pub fn links(&self) -> usize {
         self.conns.len()
+    }
+}
+
+/// w25-t: the SDP records of fake device `dev` (0 the phone, 1 the headset).
+pub fn records(dev: usize) -> Vec<Record> {
+    let browse = || El::Seq(alloc::vec![El::Uuid16(0x1002)]);
+    let classes = |u: &[u16]| El::Seq(u.iter().map(|&x| El::Uuid16(x)).collect());
+    let profile = |u: u16, v: u16| El::Seq(alloc::vec![El::Seq(alloc::vec![El::Uuid16(u), El::U16(v)])]);
+    match dev {
+        1 => alloc::vec![
+            // A2DP sink (headphones), AVDTP 1.3
+            Record::new(0x0001_0000, alloc::vec![
+                (0x0001, classes(&[0x110B])),
+                (0x0004, sdp::protocols(peer::PSM_AVDTP, &[(0x0019, Some(El::U16(0x0103)))])),
+                (0x0005, browse()),
+                (0x0009, profile(0x110D, 0x0104)),
+                (0x0100, El::text(b"Hydra Fake Headset audio")),
+                (0x0311, El::U16(0x0001)),
+            ]),
+            // AVRCP target (category 2: monitor/amplifier, absolute volume), AVCTP 1.4
+            Record::new(0x0001_0001, alloc::vec![
+                (0x0001, classes(&[0x110C])),
+                (0x0004, sdp::protocols(peer::PSM_AVCTP, &[(0x0017, Some(El::U16(0x0104)))])),
+                (0x0005, browse()),
+                (0x0009, profile(0x110E, 0x0106)),
+                (0x0311, El::U16(0x0002)),
+            ]),
+            // AVRCP controller (the headset's buttons)
+            Record::new(0x0001_0002, alloc::vec![
+                (0x0001, classes(&[0x110E, 0x110F])),
+                (0x0004, sdp::protocols(peer::PSM_AVCTP, &[(0x0017, Some(El::U16(0x0104)))])),
+                (0x0005, browse()),
+                (0x0009, profile(0x110E, 0x0106)),
+                (0x0311, El::U16(0x0001)),
+            ]),
+        ],
+        _ => Vec::new(),
     }
 }
 

@@ -107,6 +107,15 @@ const HCIGETAUTHINFO: u64 = 0x8004_48D7;
 const HCISETSCAN: u64 = 0x4004_48DD;
 const HCIINQUIRY: u64 = 0x8004_48F0;
 const FIONREAD: u64 = 0x541B;
+/// w25-t: `TIOCOUTQ`: on a Bluetooth socket Linux answers the free room of the send buffer
+/// (`sk_sndbuf - sk_wmem_alloc`); PipeWire's A2DP sink takes `SO_SNDBUF` minus it as unsent.
+const TIOCOUTQ: u64 = 0x5411;
+/// w25-t: the send buffer `SO_SNDBUF` reports.
+const SNDBUF: u32 = 212_992;
+/// w25-t: `MSG_ERRQUEUE` (no error queue: no transmit timestamps).
+const MSG_ERRQUEUE: u64 = 0x2000;
+/// w25-t: `SO_TIMESTAMPING` (refused: PipeWire then measures with TIOCOUTQ).
+const SO_TIMESTAMPING: u64 = 37;
 
 /// One socket.
 struct Bt {
@@ -609,6 +618,9 @@ impl Bt {
 
     /// The next packet (or a stream socket's bytes): `Ok(Some((bytes, whole length)))`.
     fn recv(&self, cx: &Cx, cap: usize, flags: u64) -> Result<Option<(Vec<u8>, usize)>, i64> {
+        if flags & MSG_ERRQUEUE != 0 {
+            return Err(EAGAIN); // (w25-t: the error queue is always empty)
+        }
         let peek = flags & MSG_PEEK != 0;
         {
             let mut st = self.st.lock();
@@ -684,7 +696,7 @@ impl Bt {
             (SOL_SOCKET, 3) => self.ty.to_le_bytes().to_vec(),
             (SOL_SOCKET, 39) => (AF_BLUETOOTH as u32).to_le_bytes().to_vec(),
             (SOL_SOCKET, 38) => (self.proto as u32).to_le_bytes().to_vec(),
-            (SOL_SOCKET, 7) | (SOL_SOCKET, 8) => 212_992u32.to_le_bytes().to_vec(),
+            (SOL_SOCKET, 7) | (SOL_SOCKET, 8) => SNDBUF.to_le_bytes().to_vec(),
             (SOL_SOCKET, 12) => 0u32.to_le_bytes().to_vec(),
             (SOL_SOCKET, 30) => (st.listening as u32).to_le_bytes().to_vec(),
             (SOL_HCI, 1) if self.proto == BTPROTO_HCI => st.data_dir.to_le_bytes().to_vec(),
@@ -742,6 +754,7 @@ impl Bt {
     fn setsockopt(&self, cx: &Cx) -> i64 {
         let (level, opt, val, len) = (cx.args[1], cx.args[2], cx.args[3], cx.args[4]);
         match (level, opt) {
+            (SOL_SOCKET, SO_TIMESTAMPING) => ENOPROTOOPT,
             (SOL_SOCKET, _) => 0,
             (SOL_HCI, 2) if self.proto == BTPROTO_HCI => {
                 let d = match cx.copy_in(val, (len as usize).min(16)) {
@@ -856,6 +869,10 @@ impl Bt {
                 FIONREAD => {
                     let n = self.st.lock().rest.len() as u32;
                     if cx.copy_out(arg, &n.to_le_bytes()).is_err() { EFAULT } else { 0 }
+                }
+                TIOCOUTQ => {
+                    // (packets go to the service at once: the whole buffer is free)
+                    if cx.copy_out(arg, &SNDBUF.to_le_bytes()).is_err() { EFAULT } else { 0 }
                 }
                 _ => ENOTTY,
             };

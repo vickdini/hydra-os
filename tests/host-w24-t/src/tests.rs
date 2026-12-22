@@ -609,7 +609,9 @@ fn l2cap_sdp_query_to_fake_phone() {
     let l = r.h.l2_info(s).unwrap();
     assert_eq!(l.psm, 1);
     assert!(r.f.chan_up(l.scid));
-    let req = [0x06, 0, 1, 0, 10, 0x35, 3, 0x19, 0x01, 0x00, 0, 0xff, 0x35, 0];
+    // (w25-t: with its continuation state byte, as the length says; the fake's SDP server
+    // checks PDU sizes now)
+    let req = [0x06, 0, 1, 0, 10, 0x35, 3, 0x19, 0x01, 0x00, 0, 0xff, 0x35, 0, 0];
     assert_eq!(r.h.send(s, &req), Ok(req.len()));
     r.run(50);
     assert!(r.h.poll(s) & host::POLL_IN != 0);

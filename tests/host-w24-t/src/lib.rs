@@ -17,6 +17,11 @@ pub mod rtl;
 pub mod host;
 #[path = "../../../userland/drivers/bt-hci/src/fake.rs"]
 pub mod fake;
+// w25-t: the fake devices' profiles (fake.rs uses them)
+#[path = "../../../userland/drivers/bt-hci/src/peer.rs"]
+pub mod peer;
+#[path = "../../../userland/drivers/bt-hci/src/sdp.rs"]
+pub mod sdp;
 
 #[path = "../../../userland/drivers/bt-hci/src/usb.rs"]
 pub mod usb;

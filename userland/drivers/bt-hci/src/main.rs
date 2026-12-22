@@ -40,7 +40,10 @@ mod hci;
 mod host;
 mod l2cap;
 mod mgmt;
+// w25-t: the fake devices' profiles
+mod peer;
 mod rtl;
+mod sdp;
 mod sha256;
 mod usb;
 
@@ -522,6 +525,9 @@ impl St {
                 if !busy {
                     break;
                 }
+            }
+            for l in core::mem::take(&mut f.log) {
+                println!("[bt] {}", l);
             }
         } else if self.usb.is_some() {
             match poll_in() {
