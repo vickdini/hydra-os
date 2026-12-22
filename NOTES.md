@@ -790,3 +790,30 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
   nodes back to root; `node_kind`), `tests/host-t28/tests/devices_boot.rs` (own binary), `hydra-session`
   supervisor lock (atomic takeover, /proc cmdline pid check); `tools/bluetooth/test-bluetooth-scripts.sh` (root,
   WSL ok) tests the lock and Name=.
+
+## w25-t (wave 25, group 25-T: Bluetooth step 2; docs/bluetooth-plan.md 5b)
+- New in bt-hci (owned): `sdp.rs`, `peer.rs` (fake headset A2DP sink/AVRCP TG, fake phone A2DP source), `rfcomm.rs` +
+  `rfhost.rs` (RFCOMM sockets), `rfpeer.rs` + `obex.rs` (fake phone OPP), `smp.rs` + `smpcrypto.rs` (SMP; `p256`
+  crate, arithmetic feature), `lehost.rs` (LE central, ATT sockets, SMP, LTK/IRK), `lepeer.rs` (fake LE keyboard).
+  Vendor hooks on the fake controller: 0xFCF0 phone pushes a file, 0xFCF1 headset volume, 0xFCF2 keyboard types.
+  lx-net `bt.rs` (owned): RFCOMM, TIOCOUTQ/MSG_ERRQUEUE/SO_TIMESTAMPING, BT_SECURITY getsockopt with key size.
+- New kernel files: `src/compat/linux/uhid.rs` (/dev/uhid 10:239 for bluetoothd's HID over GATT) and
+  `uhid_xlate.rs` (pure; uses usb-driver's `hid.rs` by `#[path]`, so a change there must still build in the kernel
+  and in tests/host-w25-t).
+- Shared files:
+  - `src/ipc/protocol.rs`: block "w25-t" (BT_K_RFCOMM 3).
+  - `src/compat/linux/mod.rs` (`uhid`, `uhid_xlate` after rfkill), `chardev.rs` (10:239 open, `// w25-t`),
+    `devices.rs` (`uhid_node`: /dev/uhid 0600 root, /sys/devices/virtual/misc/uhid, /sys/class/misc/uhid,
+    /sys/dev/char/10:239).
+  - `tests/host-t28/src/lib.rs`: stub `uhid` module (MINOR, RDEV, open -> error) for chardev.rs.
+  - `tests/host-w24-t`: lib.rs includes smp/smpcrypto/lepeer, Cargo `p256`; `pairing_fails_for_absent_device` now
+    expects CONNECT_FAILED for the LE sensor (LE pairing exists now).
+  - `userland/hydra-logind/hydra-session` (shared with 25-S): `start_bluetoothd` only: a lock from before this boot
+    is stale (/run outlives reboots on Hydra; bluetoothd did not start after a restart); takeovers judged under
+    `/run/bluetooth/hydra-supervisor.take` (the move-and-put-back could give two supervisors).
+- Deploy: new kernel + drivers; rerun `tools/bluetooth/install-bluetooth.sh` (adds bluez-obexd,
+  libspa-0.2-bluetooth, WirePlumber drop-in `/etc/wireplumber/wireplumber.conf.d/90-hydra-bluetooth.conf`,
+  and without evolution-source-registry the session-bus override
+  `/usr/local/share/dbus-1/services/org.bluez.obex.service` = obexd -P irmc,pbap: receiving files).
+- New host tests: `tests/host-w25-t` (cargo test, in host_tests_all); `tools/bluetooth/test-bluetooth-scripts.sh`
+  (root, WSL ok) gained the lock cases.

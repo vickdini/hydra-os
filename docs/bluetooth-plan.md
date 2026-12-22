@@ -211,8 +211,16 @@ credit-based flow control (CFC), MSC/RPN/RLS answered, FCS checked, per-channel 
 SABM on a listener that wants more than the link has waits for authentication/encryption;
 `RFCOMM_LM` levels map to BT_SECURITY levels), `BT_DEFER_SETUP` (first read accepts),
 `RFCOMM_CONNINFO`, getpeername after a background connect. obexd (`bluez-obexd`) runs Object
-Push over RFCOMM: KDE "Send File" to a phone works; receiving needs obexd's session agent
-(bluedevil's kded module) and is the open item below.
+Push over RFCOMM: KDE "Send File" to a phone works, and a phone's push to the PC shows
+bluedevil's "Incoming file" prompt and lands in `~/Downloads`. That needed one fix outside
+Hydra's code: obexd's phonebook plugins (`pbap` server, `irmc`) use evolution-data-server's
+address book; KDE installs only `evolution-data-server-common` (the D-Bus service files, no
+`evolution-source-registry`), their start fails, and obexd then never registers its server
+profiles with bluetoothd: no Object Push record, the phone's connection is refused (seen in
+the VM with `obexd -n -d`: no `register_profile_reply` for 0x1105; with `-P irmc,pbap` all
+five server profiles register and the push goes through). The install script therefore puts
+`/usr/local/share/dbus-1/services/org.bluez.obex.service` (session bus; before `/usr/share`)
+starting `obexd -P irmc,pbap` while `evolution-source-registry` is missing.
 
 ### LE: connections, SMP, ATT
 
@@ -310,7 +318,12 @@ start at all after the first restart).
   the w24-t crate (`smpcrypto`).
 * VM (step 2): headset as a PipeWire sink in KDE's volume applet (WAV out of the fake
   headset decoded, no malformed packets), AVRCP volume both ways, OBEX send to the phone
-  (CRC checked), phone pairing via bluedevil, LE keyboard pairing/typing (see the w25-t report).
+  (CRC checked), phone push to the PC through KDE's "Incoming file" prompt (5000 bytes in
+  ~/Downloads), bluedevil's wizard with the phone (numeric comparison, ends without an error,
+  A2DP source stream opened), LE keyboard: `bluetoothctl pair` (Secure Connections passkey),
+  GATT + battery level, `/dev/uhid` keyboard, text typed by the fake into Konsole; after a
+  reboot the bonded keyboard auto-connects and encrypts with the stored key; bluetoothd
+  started at boot with a supervisor lock left from the boot before.
 
 ## 8. Known limits / next steps
 
@@ -327,8 +340,8 @@ start at all after the first restart).
   back to RFCOMM. No LE credit-based channels (CoC), no LE advertising/peripheral role (we are
   central only), no extended advertising, no LE audio, no `HCI_CHANNEL_USER` yet.
 * No `/dev/uinput`: AVRCP media keys from a headset (bluetoothd's uinput) are not delivered.
-* Receiving a file the phone pushes: obexd answered Forbidden in the VM (no session agent
-  accepted it); bluedevil's kded `ReceiveFileJob` agent has to be checked on the NUC.
+* No PBAP/IrMC server (sharing contacts with a car kit): obexd runs without them while
+  evolution-data-server's registry is not installed (see 5b, RFCOMM and OBEX).
 * Other Realtek chips: only `rtl::KNOWN` firmware files are sent (8821C); others need their
   chip table entry and SHA-256 added.
 * bluedevil's "Add Bluetooth Device" wizard always calls `Device1.Connect` after pairing; in

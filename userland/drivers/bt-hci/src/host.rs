@@ -883,7 +883,11 @@ impl Host {
                 self.new_settings(None);
             }
         }
-        let idle: Vec<u16> = self.conns.iter().filter(|c| c.up && c.pairing.is_none() && c.idle_since.is_some_and(|t| now >= t + IDLE_MS)).map(|c| c.handle).collect();
+        // (w25-t: a link with a socket on it is never idle, whatever set idle_since: the ATT
+        // child of an auto-connected LE link was dropped after 5 s, bluetoothd's accept then
+        // failed (ENOTCONN) and the bonded keyboard reconnected in a loop)
+        let busy = self.busy_links();
+        let idle: Vec<u16> = self.conns.iter().filter(|c| c.up && c.pairing.is_none() && c.idle_since.is_some_and(|t| now >= t + IDLE_MS) && !busy.contains(&c.handle)).map(|c| c.handle).collect();
         for h in idle {
             if let Some(c) = self.conn_mut(h) {
                 c.idle_since = None;
@@ -897,8 +901,17 @@ impl Host {
         for a in stale {
             self.conn_failed(a, hci::ERR_CONN_TIMEOUT);
         }
+        // (w25-t: an ATT socket waiting for its link's security is not a channel request: at
+        // its deadline it goes on at the level the link has, as when SMP ends)
+        let att_late: Vec<u16> = self.socks.values().filter_map(|s| match &s.kind {
+            Kind::L2(l) if l.state == L2State::Secure && l.fixed_cid != 0 && now >= l.deadline => Some(l.handle),
+            _ => None,
+        }).collect();
+        for h in att_late {
+            self.att_secure_done(h);
+        }
         let late: Vec<(u32, bool)> = self.socks.iter().filter_map(|(id, s)| match &s.kind {
-            Kind::L2(l) if matches!(l.state, L2State::Link | L2State::Secure | L2State::Connecting | L2State::Config) && now >= l.deadline => Some((*id, l.state == L2State::Secure && l.incoming)),
+            Kind::L2(l) if matches!(l.state, L2State::Link | L2State::Secure | L2State::Connecting | L2State::Config) && !(l.fixed_cid != 0 && l.state == L2State::Secure) && now >= l.deadline => Some((*id, l.state == L2State::Secure && l.incoming)),
             _ => None,
         }).collect();
         self.rc_tick();
@@ -2289,13 +2302,18 @@ impl Host {
         self.links_idle();
     }
 
+    /// The links that carry an L2CAP socket (connected, or on its way there).
+    fn busy_links(&self) -> Vec<u16> {
+        self.socks.values().filter_map(|s| match &s.kind {
+            Kind::L2(l) if matches!(l.state, L2State::Secure | L2State::Connecting | L2State::Config | L2State::Connected) => Some(l.handle),
+            _ => None,
+        }).collect()
+    }
+
     /// Links without channels or pairing start their idle time.
     fn links_idle(&mut self) {
         let now = self.now;
-        let busy: Vec<u16> = self.socks.values().filter_map(|s| match &s.kind {
-            Kind::L2(l) if matches!(l.state, L2State::Secure | L2State::Connecting | L2State::Config | L2State::Connected) => Some(l.handle),
-            _ => None,
-        }).collect();
+        let busy = self.busy_links();
         for c in self.conns.iter_mut().filter(|c| c.up) {
             if !busy.contains(&c.handle) && c.pairing.is_none() && c.idle_since.is_none() {
                 c.idle_since = Some(now);

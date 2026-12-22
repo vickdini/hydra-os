@@ -1020,6 +1020,10 @@ fn le_auto_connect_after_add_device() {
     r.run(500);
     let _ = r.events();
     assert!(r.kbd_link().is_none());
+    // bluetoothd's ATT listener (after a restart it has no client socket of its own)
+    let l = r.h.open(2, 5, 0, true, false).unwrap();
+    r.h.l2_bind(l, 0, l2cap::CID_ATT, m::ADDR_LE_PUBLIC).unwrap();
+    r.h.l2_listen(l, 4).unwrap();
     // bluetoothd adds the bonded keyboard with action 2: it connects when it advertises
     let mut p = kbd_ai();
     p.push(2);
@@ -1029,6 +1033,18 @@ fn le_auto_connect_after_add_device() {
     let c = ev_of(&ev, m::EV_DEVICE_CONNECTED).expect("auto-connected");
     assert_eq!(&c[..7], &kbd_ai()[..]);
     assert!(r.h.log.iter().any(|l| l.contains("auto-connect")));
+    // the listener's child keeps the link (the VM's reconnect loop: dropped as idle after 5 s)
+    let child = r.h.l2_accept(l).expect("the auto-connected link's ATT channel");
+    r.run(8000);
+    assert!(r.kbd_link().is_some(), "a link with an ATT socket is not idle");
+    assert!(r.h.poll(child) & host::POLL_HUP == 0);
+    r.h.l2_set_opts(child, 0, 2, 0).unwrap();
+    r.run(500);
+    assert_eq!(r.kbd_link().unwrap().level(), 4, "encrypted with the bonded key");
+    let a = r.att_read(child, 0x000F);
+    assert_eq!(a[0], 0x0B, "HID information readable");
+    r.run(8000);
+    assert!(r.kbd_link().is_some());
     // removed: no more background scan after the next disconnect
     r.mgmt(m::OP_REMOVE_DEVICE, &kbd_ai());
     r.mgmt(m::OP_DISCONNECT, &kbd_ai());

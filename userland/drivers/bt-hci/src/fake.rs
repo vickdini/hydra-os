@@ -3,7 +3,7 @@
 //!
 //! QEMU has no Bluetooth controller to pass through here, so the service has a test mode
 //! (boot word `btfake`, fw_cfg `opt/hydra/btfake`, or the host tests) in which this module
-//! answers its HCI commands as a controller would, with three devices in range:
+//! answers its HCI commands as a controller would, with four devices in range:
 //!
 //! - **Hydra Fake Phone** (BR/EDR, a smartphone, IO capability DisplayYesNo with MITM
 //!   protection): pairing is numeric comparison (value 314159);

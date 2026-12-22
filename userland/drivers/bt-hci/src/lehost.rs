@@ -458,8 +458,12 @@ impl Host {
         if level >= sec {
             return;
         }
+        let now = self.now;
         if let Some(l) = self.l2_mut(id) {
             l.state = L2State::Secure;
+            // (w25-t: past this the socket goes on at the level the link has; without it the
+            // tick took an accepted ATT child for a late incoming channel and dropped it)
+            l.deadline = now + SMP_TIMEOUT_MS + 5000;
         }
         self.dirty.insert(id);
         self.le_secure(h, sec);

@@ -922,7 +922,7 @@ fn main(args: &[&str]) {
         f.adopt_keys = true; // (w25-t)
         st.fake = Some(f);
         st.host.attach("fake");
-        println!("[bt] serving endpoint {:#x}: Bluetooth service with its FAKE controller (test mode: 3 devices in range)", ENDPOINT_BT);
+        println!("[bt] serving endpoint {:#x}: Bluetooth service with its FAKE controller (test mode: 4 devices in range)", ENDPOINT_BT);
     } else {
         // Claims of an earlier instance go first
         let _ = call(MSG_USBDEV_RELEASE, [0, 0, 0, 0]);
