@@ -208,6 +208,15 @@ check "caps sae: the wpa-psk profile HotP joins (the driver chose sae)" nm con u
 check "the log: HotP joined with sae" grep -q 'HotP: connected (key-mgmt wpa-psk; the driver used sae' w3log
 check "nmcli dev wifi connect W3 with the password" nm dev wifi connect W3 password "wpa3 secret"
 
+# ---- 4b. Transition Disable (review 2): the saved wpa-psk profile becomes sae, on disk too ----
+NETS_BASE=$(echo "$NETS_BASE" | sed 's/^\(Hot|.*\)|trans$/\1|trans-td/')
+nets "caps=sae pmf h2e"
+sleep 2.5
+check "Transition Disable: HotP joins" nm con up HotP
+check "the log: Transition Disable, key-mgmt wpa-psk -> sae" grep -q 'HotP: the access point disabled WPA2/WPA3 transition (Transition Disable): key-mgmt wpa-psk -> sae' w3log
+check "HotP's key-mgmt is sae now" bash -c "[ \"\$($NMCLI -g 802-11-wireless-security.key-mgmt con show HotP)\" = sae ]"
+check "... and in its keyfile" bash -c "grep -l '^id=HotP\$' w3conns/* | xargs grep -q '^key-mgmt=sae\$'"
+
 # ---- 5. SAE gone again (an older driver): a sae connection is refused with a reason ----
 nm con down W3 >/dev/null 2>&1
 nets ""

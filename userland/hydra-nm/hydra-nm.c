@@ -534,6 +534,7 @@ struct active {
     char psk[NM_PSK_MAX + 1]; /* the passphrase for this activation (wiped after) */
     int asking;             /* a secret agent was asked */
     int asked_new;          /* ... for a new one (the old was refused) */
+    int asked_doubt;        /* wave 24 review 2: the driver's pw_doubt was acted on */
     int agent_tries;
     int external;           /* the driver joined by itself (console, wifi.conf) */
     int save_to_agent;      /* hand the passphrase to the owner's agent once connected */
@@ -2956,9 +2957,28 @@ static void refresh_wifi(void) {
             ask_agent(a, 0);
             return;
         }
+        /* wave 24 review 2: SAE confirms keep failing; the driver keeps the password (a
+         * forged confirm must not wipe it) and tries again: a password dialog may give a
+         * new one (the saved one stays until then) */
+        if (av.pw_doubt && !x->asked_doubt) {
+            x->asked_doubt = 1;
+            if (agent_for(a, 0) >= 0) {
+                logmsg("%s: SAE confirm failed - the password may be wrong; asking the secret agent for a new one (the driver keeps trying the current one)", c->c.id);
+                x->asked_new = 1;
+                ask_agent(a, 0);
+                return;
+            }
+            logmsg("%s: SAE confirm failed - the password may be wrong; no secret agent to ask, the driver keeps trying the current one", c->c.id);
+        }
         if (av.done && x->state != NM_AC_STATE_ACTIVATED) {
             x->state = NM_AC_STATE_ACTIVATED;
             c->c.timestamp = (unsigned long long)time(NULL);
+            /* wave 24 review 2: Transition Disable: the profile becomes sae (kept on disk) */
+            const char *nk = nm_td_key_mgmt(&w, c->c.key_mgmt);
+            if (nk && !(c->flags & (CF_EXTERNAL | CF_GENERATED))) {
+                logmsg("%s: the access point disabled WPA2/WPA3 transition (Transition Disable): key-mgmt %s -> %s", c->c.id, c->c.key_mgmt, nk);
+                snprintf(c->c.key_mgmt, sizeof c->c.key_mgmt, "%s", nk);
+            }
             if (!(c->flags & (CF_UNSAVED | CF_EXTERNAL | CF_GENERATED)))
                 conn_save(x->conn);
             logmsg("%s: connected (key-mgmt %s; the driver used %s, pmf %s%s)", c->c.id, c->c.key_mgmt[0] ? c->c.key_mgmt : "none",

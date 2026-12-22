@@ -269,6 +269,11 @@ struct winfo {
     char akm[8];
     int pmf;
     int sae_fallback;
+    /* wave 24 review 2: the link's message 3 had Transition Disable (td=1: the network is
+     * WPA3-only from now on); SAE confirms keep failing (pw_doubt=1: the password may be
+     * wrong; the driver keeps it and tries again) */
+    int td;
+    int pw_doubt;
 };
 
 /* the driver's capability words (MSG_WIFI_INFO caps=) */
@@ -375,6 +380,10 @@ static inline int winfo_parse(const char *text, struct winfo *w) {
             w->pmf = atoi(v) ? 1 : 0;
         else if (!strcmp(k, "sae_fallback"))
             w->sae_fallback = atoi(v) ? 1 : 0;
+        else if (!strcmp(k, "td"))
+            w->td = atoi(v) ? 1 : 0;
+        else if (!strcmp(k, "pw_doubt"))
+            w->pw_doubt = atoi(v) ? 1 : 0;
     }
     w->valid = 1;
     return 0;
@@ -785,6 +794,13 @@ static inline uint32_t nm_rsn_shown(uint32_t rsn, uint32_t caps) {
     return rsn;
 }
 
+/* Wave 24 review 2: the key-mgmt a saved connection gets after the driver reported
+ * Transition Disable on its link (as NetworkManager does: wpa-psk becomes sae, so the
+ * network is never joined with WPA2-PSK again, also after a reboot), or NULL. */
+static inline const char *nm_td_key_mgmt(const struct winfo *w, const char *key_mgmt) {
+    return w->td && !strcmp(w->akm, "sae") && !strcmp(key_mgmt, "wpa-psk") ? "sae" : NULL;
+}
+
 /* Whether a connection's key-mgmt can be used with the driver's caps: NULL, or why not. */
 static inline const char *nm_key_mgmt_check(const char *km, uint32_t caps) {
     if (!km[0] || !strcmp(km, "wpa-psk"))
@@ -841,6 +857,7 @@ struct act_view {
     int failed;
     uint32_t reason;    /* NM_REASON_* when failed */
     int need_secrets;   /* the driver has no (good) passphrase: ask an agent */
+    int pw_doubt;       /* the driver doubts the (kept) SAE password: an agent may be asked */
     const char *why;    /* for the log */
 };
 
@@ -884,6 +901,8 @@ static inline void act_eval(const struct winfo *w, const uint8_t *ssid, int ssid
         }
         return;
     }
+    if (ours_target && w->pw_doubt)
+        v->pw_doubt = 1;
     if (ours_target && w->need_key && w->state == WS_NEED_KEY) {
         v->need_secrets = 1;
         v->dev_state = NM_DEVICE_STATE_NEED_AUTH;
@@ -950,6 +969,7 @@ struct fake_net {
     char pass[NM_PSK_MAX + 1];
     int dbm, channel;
     int mode; /* FAKE_* */
+    int td;   /* its message 3 has Transition Disable ("trans-td") */
 };
 struct fake_wifi {
     struct fake_net net[FAKE_MAX];
@@ -1012,6 +1032,10 @@ static inline void fake_load(struct fake_wifi *f, const char *text) {
             n->mode = FAKE_SAE;
         else if (m && !strcmp(m, "trans"))
             n->mode = FAKE_TRANS;
+        else if (m && !strcmp(m, "trans-td")) {
+            n->mode = FAKE_TRANS;
+            n->td = 1;
+        }
         f->n++;
     }
 }
@@ -1212,6 +1236,8 @@ static inline void fake_info(const struct fake_wifi *f, long long now, char *out
             static const char *akm[] = {"open", "psk", "sae"};
             int pmf = f->akm == 2 || (n->mode == FAKE_TRANS && (f->caps & WCAP_PMF));
             o += (size_t)snprintf(out + o, len - o, "akm=%s\npmf=%d\n", akm[f->akm], pmf);
+            if (n->td && f->akm == 2)
+                o += (size_t)snprintf(out + o, len - o, "td=1\n");
         }
     }
     o += (size_t)snprintf(out + o, len - o, "gen=%u\n", f->gen);

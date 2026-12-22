@@ -512,7 +512,36 @@ static void t_review1_words(void) {
     CHECK(keyfile_parse(buf, &d, why, sizeof why) < 0);
 }
 
+/* wave 24 review 2: td= and pw_doubt= from the driver; Transition Disable makes a wpa-psk
+ * profile sae; a doubted password asks (it is not a need for secrets) */
+static void t_review2_td_doubt(void) {
+    struct winfo w;
+    struct act_view v;
+    const char *t = "v=1\nstate=4\nadapter=1\ncaps=sae pmf h2e\nlink=authorized\nssid=486f74\nbssid=02:00:00:00:00:01\n"
+                    "channel=6\nsecurity=wpa2-wpa3\nflags=1 0 588\nconnected_s=1\nakm=sae\npmf=1\ntd=1\ngen=1\ntarget=486f74\n"
+                    "from_conf=0\nneed_key=0\npw_doubt=1\n";
+    CHECK(winfo_parse(t, &w) == 0);
+    CHECK(w.td == 1 && w.pw_doubt == 1 && !strcmp(w.akm, "sae"));
+    CHECK(nm_td_key_mgmt(&w, "wpa-psk") && !strcmp(nm_td_key_mgmt(&w, "wpa-psk"), "sae"));
+    CHECK(nm_td_key_mgmt(&w, "sae") == NULL && nm_td_key_mgmt(&w, "none") == NULL);
+    w.td = 0;
+    CHECK(nm_td_key_mgmt(&w, "wpa-psk") == NULL);
+    snprintf(w.link, sizeof w.link, "joining");
+    w.state = WS_CONNECTING;
+    act_eval(&w, (const uint8_t *)"Hot", 3, 0, 10, &v);
+    CHECK(v.pw_doubt == 1 && !v.need_secrets && !v.failed);
+    act_eval(&w, (const uint8_t *)"Other", 5, 0, 10, &v);
+    CHECK(v.pw_doubt == 0);
+    /* an older driver: neither word */
+    CHECK(winfo_parse("v=1\nstate=4\nadapter=1\nlink=idle\ngen=0\n", &w) == 0 && !w.td && !w.pw_doubt);
+    /* the fake's trans-td network reports td=1 once joined with SAE */
+    struct fake_wifi f;
+    fake_load(&f, "caps=sae pmf h2e\nHot|hotspot pass|-50|6|trans-td\n");
+    CHECK(f.n == 1 && f.net[0].td == 1 && f.net[0].mode == FAKE_TRANS);
+}
+
 int main(void) {
+    t_review2_td_doubt();
     t_basics();
     t_driver_text();
     t_key_mgmt();
