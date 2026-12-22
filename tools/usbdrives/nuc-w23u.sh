@@ -28,8 +28,8 @@ install)
     $RUN "$H" "cd ~/w23u && sudo bash install-usb-drives.sh --deb \$HOME/w23u/$(basename "$DEB") $SUM 2>&1 | tail -4; dpkg-query -W fusefat"
     ;;
 speed)
-    DEV=${3:?speed needs the stick's device and its serial or size: speed /dev/sdX SERIAL|BYTES (see info)}
-    EXP=${4:?speed needs the stick's serial or size in bytes as info lists it (lsblk -dbo NAME,TRAN,SIZE,SERIAL)}
+    DEV=${3:?speed needs the stick device and its serial or size: speed /dev/sdX SERIAL|BYTES (see info)}
+    EXP=${4:?speed needs the stick serial or size in bytes as info lists it (lsblk -dbo NAME,TRAN,SIZE,SERIAL)}
     [[ $DEV =~ ^/dev/sd[a-z]+$ ]] || { echo "$DEV: give the whole disk, /dev/sdX"; exit 1; }
     [[ $EXP =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "$EXP: a serial or a size in bytes"; exit 1; }
     F=; [ "${5:-}" = --force ] && F=--force
