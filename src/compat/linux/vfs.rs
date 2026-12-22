@@ -1036,13 +1036,28 @@ pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize
     // wave24 24-O: the object the walk found was removed and its number given to another
     // before the descriptor took its reference (`ESTALE`): the open is made again (a few
     // times; then the removal won: `ENOENT`)
+    // (only the refusal of the reference itself, `STALE_OPEN`: an `ESTALE` of a FUSE daemon or
+    // another call is the open's answer)
     for _ in 0..8 {
         match open_path_once(dirfd, path, flags, mode) {
-            Err(crate::fs::zfs::fsproto::ESTALE) => continue,
+            Err(STALE_OPEN) => continue,
             r => return r,
         }
     }
     Err(ENOENT)
+}
+
+/// wave24 24-O: [`open_path_once`]'s answer when the reference was refused for a newer object
+/// under the number (never a call's answer: [`open_path`] makes the open again).
+const STALE_OPEN: i64 = i64::MIN + 0x2402;
+
+/// wave24 24-O: [`STALE_OPEN`] for the `ESTALE` of a checked reference, else `e`.
+pub(crate) fn stale_open(e: i64) -> i64 {
+    if e == crate::fs::zfs::fsproto::ESTALE {
+        STALE_OPEN
+    } else {
+        e
+    }
 }
 
 /// [`open_path`], once.
@@ -1266,7 +1281,7 @@ fn open_path_once(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usiz
     // wave24 24-O: the reference is taken for the object the walk saw (its generation; a
     // newer object under the number: `ESTALE`, made again), and only then is it truncated
     // (Linux truncates after the open too)
-    let file = OpenFile::new_checked(ino, attr.generation, keep, raw)?;
+    let file = OpenFile::new_checked(ino, attr.generation, keep, raw).map_err(stale_open)?;
     if flags & O_TRUNC != 0 && ftype == S_IFREG && acc != O_RDONLY {
         ZfsClient::setattr(ino, SetAttr { size: Some(0), ..SetAttr::default() })?;
     }

@@ -40,8 +40,13 @@ impl OpenFile {
     }
 
     /// *stub* wave24 24-O: `OpenFile::new_checked` (the fake file system frees no numbers to
-    /// reuse: never refused).
+    /// reuse; review 1: the next [`REFUSE_CHECKED`] calls are refused with `ESTALE`, as for a
+    /// number given to a newer object).
     pub fn new_checked(ino: u64, _gen: u64, flags: u32, path: String) -> Result<Arc<crate::sync::YieldLock<Self>>, i64> {
+        use core::sync::atomic::Ordering;
+        if REFUSE_CHECKED.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok() {
+            return Err(-116);
+        }
         Ok(Self::new(ino, flags, path))
     }
 
@@ -234,3 +239,6 @@ impl FdTable {
         (0..self.fds.len()).filter(|&i| self.fds[i].is_some()).collect()
     }
 }
+
+/// wave24 24-O review 1: how many of the next `OpenFile::new_checked` calls are refused.
+pub static REFUSE_CHECKED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
