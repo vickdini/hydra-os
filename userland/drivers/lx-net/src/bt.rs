@@ -71,6 +71,17 @@ const MSG_DONTWAIT: u64 = 0x40;
 const CAP_NET_ADMIN: u32 = 12;
 const CAP_NET_RAW: u32 = 13;
 
+/// 24-T review 1 (M1): an unprivileged HCI raw socket's filter (`struct hci_ufilter`: type
+/// mask, two event mask words, opcode) as Linux's `hci_sec_filter` clamps it: event packets
+/// only, the safe events only (the mask is bt-hci's `host::SEC_EVENT_MASK`).
+pub fn clamp_filter(f: &mut [u8; 16]) {
+    let w = |f: &[u8; 16], i: usize| u32::from_le_bytes([f[i], f[i + 1], f[i + 2], f[i + 3]]);
+    let (t, e0, e1) = (w(f, 0) & (1 << 4), w(f, 4) & 0x1000_d9fe, w(f, 8) & 0x0000_b00c);
+    f[0..4].copy_from_slice(&t.to_le_bytes());
+    f[4..8].copy_from_slice(&e0.to_le_bytes());
+    f[8..12].copy_from_slice(&e1.to_le_bytes());
+}
+
 const SOL_SOCKET: u64 = 1;
 const SOL_HCI: u64 = 0;
 const SOL_L2CAP: u64 = 6;
@@ -739,6 +750,10 @@ impl Bt {
                 };
                 let mut f = [0u8; 16];
                 f[..d.len()].copy_from_slice(&d);
+                if !cx.has_cap(CAP_NET_RAW) {
+                    // 24-T review 1 (M1): Linux's hci_sec_filter (the service clamps too)
+                    clamp_filter(&mut f);
+                }
                 self.st.lock().filter = Some(f);
                 if self.far() != 0 {
                     if let Err(e) = self.ctl(BT_OP_HCI_FILTER, 1, &f, 0) {

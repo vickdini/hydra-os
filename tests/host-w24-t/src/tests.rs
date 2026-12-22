@@ -13,11 +13,13 @@ struct Rig {
     f: Fake,
     now: u64,
     ctl: u32,
+    /// Every packet the host sent to the controller (H4), in order (24-T review 1).
+    tx: Vec<Vec<u8>>,
 }
 
 impl Rig {
     fn new() -> Rig {
-        let mut r = Rig { h: Host::new(), f: Fake::new(), now: 1000, ctl: 0 };
+        let mut r = Rig { h: Host::new(), f: Fake::new(), now: 1000, ctl: 0, tx: Vec::new() };
         r.h.attach("usb fake");
         r.run(200);
         assert!(r.h.ready(), "init: {:?}", r.h.log);
@@ -38,6 +40,7 @@ impl Rig {
         for _ in 0..64 {
             let mut busy = false;
             while let Some(p) = self.h.take_tx() {
+                self.tx.push(p.clone());
                 self.f.send(self.now, &p);
                 busy = true;
             }
@@ -840,4 +843,338 @@ fn udesc_shared_control_rules() {
     // interface requests still need the interface
     let iface2 = Setup::of(0x21 | 2u64 << 32);
     assert!(!control_allowed_shared(&iface2, &[0], &[], &[0xE0], true));
+}
+
+// -------------------------------------------------------------------------------------
+// 24-T review 1
+// -------------------------------------------------------------------------------------
+
+impl Rig {
+    /// What the host sent since the last call: `('c', opcode)` for commands, `('s', code)`
+    /// for L2CAP signalling commands (with their data).
+    fn sent(&mut self) -> Vec<(char, u16, Vec<u8>)> {
+        let mut v = Vec::new();
+        for p in core::mem::take(&mut self.tx) {
+            match p[0] {
+                hci::PKT_COMMAND => v.push(('c', u16::from_le_bytes([p[1], p[2]]), p[4..].to_vec())),
+                hci::PKT_ACL => {
+                    let Some((_, _, d)) = hci::parse_acl(&p[1..]) else { continue };
+                    let Some((cid, pl)) = l2cap::parse_frame(d) else { continue };
+                    if cid == l2cap::CID_SIGNALING {
+                        for (c, _, dd) in l2cap::parse_sigs(pl) {
+                            v.push(('s', c as u16, dd.to_vec()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        v
+    }
+
+    fn handle_of(&self, a: &hci::Bdaddr) -> u16 {
+        self.h.conns.iter().find(|c| c.up && &c.addr == a).expect("link").handle
+    }
+
+    /// An event from the controller, made up by the test.
+    fn inject_event(&mut self, code: u8, params: &[u8]) {
+        self.h.rx(hci::PKT_EVENT, &hci::event(code, params));
+    }
+
+    /// An L2CAP signalling command from the peer on link `h`.
+    fn inject_sig(&mut self, h: u16, code: u8, ident: u8, d: &[u8]) {
+        let f = l2cap::frame(l2cap::CID_SIGNALING, &l2cap::sig(code, ident, d));
+        self.h.rx(hci::PKT_ACL, &hci::acl(h, 2, &f));
+    }
+
+    /// Answers the pairing questions on the control socket (`yes`) while running `ms`.
+    fn run_answering(&mut self, ms: u64, yes: bool) {
+        for _ in 0..ms / 50 {
+            self.run(50);
+            for (c, q) in self.events() {
+                if c == m::EV_USER_CONFIRM_REQUEST {
+                    let op = if yes { m::OP_USER_CONFIRM_REPLY } else { m::OP_USER_CONFIRM_NEG_REPLY };
+                    self.mgmt(op, &q[..7]);
+                }
+            }
+        }
+    }
+}
+
+const DENIED: [u8; 9] = [0x16, 0x17, 0x18, 0x31, 0x32, 0x33, 0x34, 0x3B, 0xFF];
+
+#[test]
+fn review1_unprivileged_raw_socket_gets_only_safe_events() {
+    let mut r = Rig::new();
+    bondable(&mut r);
+    let user = r.h.open(1, 0, host::CH_RAW, false, false).unwrap();
+    let root = r.h.open(1, 0, host::CH_RAW, true, true).unwrap();
+    let all = host::Filter { type_mask: !0, event_mask: [!0, !0], opcode: 0 };
+    let got = r.h.filter(user, Some(all)).unwrap();
+    assert_eq!(got.type_mask, 1 << hci::PKT_EVENT, "events only");
+    assert_eq!(got.event_mask, host::SEC_EVENT_MASK);
+    assert_eq!(r.h.filter(root, Some(all)).unwrap(), all, "CAP_NET_RAW: as asked");
+    // even a filter set before the clamp cannot pass a secret: pairing, keys, ACL data
+    let (_, st) = pair(&mut r, 0, Some(true));
+    assert_eq!(st, 0);
+    let s = r.h.open(2, 1, 0, false, false).unwrap();
+    let _ = r.h.l2_connect(s, fake::DEVICES[0].addr, 0, 1);
+    r.run(1500);
+    let mut seen_user = Vec::new();
+    while let Ok(p) = r.h.recv(user, false) {
+        seen_user.push(p);
+    }
+    let mut seen_root = Vec::new();
+    while let Ok(p) = r.h.recv(root, false) {
+        seen_root.push(p);
+    }
+    assert!(!seen_user.is_empty());
+    for p in &seen_user {
+        assert_eq!(p[0], hci::PKT_EVENT, "no ACL data for an unprivileged socket");
+        assert!(!DENIED.contains(&p[1]), "event {:#x} reached an unprivileged socket", p[1]);
+        assert!(host::sec_pass(p));
+    }
+    assert!(seen_root.iter().any(|p| p[0] == hci::PKT_EVENT && p[1] == hci::EV_LINK_KEY_NOTIFY), "root sees the key");
+    assert!(seen_root.iter().any(|p| p[0] == hci::PKT_ACL));
+    // a vendor event made up: never to the unprivileged socket
+    r.inject_event(0xFF, &[1, 2, 3]);
+    assert!(r.h.recv(user, false).is_err());
+    assert!(r.h.recv(root, false).is_ok());
+    assert!(!host::sec_pass(&[hci::PKT_EVENT, 0x18, 0]));
+    assert!(host::sec_pass(&[hci::PKT_EVENT, hci::EV_CMD_COMPLETE, 0]));
+    assert!(!host::sec_pass(&[hci::PKT_ACL, 0, 0]));
+}
+
+#[test]
+fn review1_untrusted_control_socket_gets_no_secrets() {
+    let mut r = Rig::new();
+    let user = r.h.open(1, host::DEV_NONE, host::CH_CONTROL, false, false).unwrap();
+    bondable(&mut r);
+    let (ev, st) = pair(&mut r, 0, Some(true));
+    assert_eq!(st, 0);
+    assert!(ev.iter().any(|e| e.0 == m::EV_NEW_LINK_KEY), "the trusted socket gets the key");
+    let mut codes = Vec::new();
+    while let Ok(p) = r.h.recv(user, false) {
+        codes.push(m::parse(&p).unwrap().0);
+    }
+    assert!(codes.contains(&m::EV_NEW_SETTINGS), "{codes:?}");
+    for c in &codes {
+        assert!(m::untrusted_event(*c), "event {c:#x} reached an untrusted socket");
+    }
+    for c in [m::EV_NEW_LINK_KEY, m::EV_USER_CONFIRM_REQUEST, m::EV_DEVICE_CONNECTED, m::EV_PIN_CODE_REQUEST, m::EV_USER_PASSKEY_REQUEST, m::EV_PASSKEY_NOTIFY, m::EV_DEVICE_FOUND] {
+        assert!(!m::untrusted_event(c));
+    }
+}
+
+#[test]
+fn review1_outgoing_channel_waits_for_security() {
+    let mut r = Rig::new();
+    bondable(&mut r);
+    // SDP needs nothing, even when asked for medium
+    let sdp = r.h.open(2, 1, 0, false, false).unwrap();
+    r.h.l2_set_opts(sdp, 0, 2, 0).unwrap();
+    let _ = r.h.l2_connect(sdp, fake::DEVICES[1].addr, 0, 1);
+    r.run(1500);
+    assert!(r.h.poll(sdp) & host::POLL_OUT != 0);
+    assert!(!r.sent().iter().any(|x| x.0 == 'c' && x.1 == hci::AUTH_REQUESTED), "no authentication for SDP");
+    // AVDTP-like PSM 25 at medium: authentication and encryption before the request
+    let s = r.h.open(2, 1, 0, false, false).unwrap();
+    r.h.l2_set_opts(s, 0, 2, 0).unwrap();
+    assert_eq!(r.h.l2_connect(s, fake::DEVICES[1].addr, 0, 25), Err(115));
+    r.run(1500);
+    assert!(r.h.poll(s) & host::POLL_OUT != 0, "{:?}", r.h.log);
+    let sent = r.sent();
+    let at = |f: &dyn Fn(&(char, u16, Vec<u8>)) -> bool| sent.iter().position(|x| f(x)).unwrap_or(usize::MAX);
+    let auth = at(&|x| x.0 == 'c' && x.1 == hci::AUTH_REQUESTED);
+    let enc = at(&|x| x.0 == 'c' && x.1 == hci::SET_CONN_ENCRYPT);
+    let req = at(&|x| x.0 == 's' && x.1 == l2cap::CONN_REQ as u16);
+    assert!(auth < enc && enc < req && req != usize::MAX, "auth {auth} enc {enc} req {req}");
+    let c = r.h.conns.iter().find(|c| c.addr == fake::DEVICES[1].addr).unwrap();
+    assert!(c.authenticated && c.encrypted && c.level() == 2);
+    // data while the link is encrypted arrives; once encryption is off it is dropped
+    let l = r.h.l2_info(s).unwrap();
+    let h = r.handle_of(&fake::DEVICES[1].addr);
+    let f = l2cap::frame(l.scid, b"hi");
+    r.h.rx(hci::PKT_ACL, &hci::acl(h, 2, &f));
+    assert_eq!(r.h.recv(s, false).unwrap(), b"hi");
+    let mut e = vec![0u8];
+    e.extend_from_slice(&h.to_le_bytes());
+    e.push(0);
+    r.inject_event(hci::EV_ENCRYPT_CHANGE, &e);
+    r.h.rx(hci::PKT_ACL, &hci::acl(h, 2, &f));
+    assert_eq!(r.h.recv(s, false), Err(11), "below its level: dropped");
+}
+
+#[test]
+fn review1_outgoing_high_security_refused_without_mitm() {
+    let mut r = Rig::new();
+    bondable(&mut r);
+    // the phone, high, the user says no: EACCES
+    let s = r.h.open(2, 1, 0, false, false).unwrap();
+    r.h.l2_set_opts(s, 0, 3, 0).unwrap();
+    let _ = r.h.l2_connect(s, fake::DEVICES[0].addr, 0, 25);
+    r.run_answering(2000, false);
+    assert_eq!(r.h.take_error(s), 13, "{:?}", r.h.log);
+    assert!(!r.sent().iter().any(|x| x.0 == 's' && x.1 == l2cap::CONN_REQ as u16), "no request without the security");
+    // the headset: paired just-works (unauthenticated key); high needs MITM, which it cannot do
+    let (_, st) = pair(&mut r, 1, None);
+    assert_eq!(st, 0);
+    r.sent();
+    let s = r.h.open(2, 1, 0, false, false).unwrap();
+    r.h.l2_set_opts(s, 0, 3, 0).unwrap();
+    let _ = r.h.l2_connect(s, fake::DEVICES[1].addr, 0, 25);
+    r.run_answering(2000, true);
+    let sent = r.sent();
+    assert!(sent.iter().any(|x| x.0 == 'c' && x.1 == hci::LINK_KEY_NEG_REPLY), "the unauthenticated key is not used for high: {:x?} {:?}", sent.iter().map(|x| (x.0, x.1)).collect::<Vec<_>>(), r.h.log);
+    assert!(!sent.iter().any(|x| x.0 == 'c' && x.1 == hci::LINK_KEY_REPLY));
+    let io = sent.iter().find(|x| x.0 == 'c' && x.1 == hci::IO_CAP_REPLY).expect("IO capability reply");
+    assert_eq!(io.2[8] & 1, 1, "MITM asked for");
+    assert_eq!(r.h.take_error(s), 13);
+}
+
+#[test]
+fn review1_incoming_channel_pending_until_secure() {
+    let mut r = Rig::new();
+    bondable(&mut r);
+    let lst = r.h.open(2, 1, 0, true, false).unwrap();
+    r.h.l2_bind(lst, 25, 0, 0).unwrap();
+    r.h.l2_set_opts(lst, 0, 2, 0).unwrap();
+    r.h.l2_listen(lst, 5).unwrap();
+    // a link to the headset (SDP, no security)
+    let sdp = r.h.open(2, 1, 0, false, false).unwrap();
+    let _ = r.h.l2_connect(sdp, fake::DEVICES[1].addr, 0, 1);
+    r.run(1500);
+    let h = r.handle_of(&fake::DEVICES[1].addr);
+    r.sent();
+    r.inject_sig(h, l2cap::CONN_REQ, 9, &l2cap::conn_req(25, 0x0077));
+    r.run(1);
+    let first = r.sent();
+    let rsp = first.iter().find(|x| x.0 == 's' && x.1 == l2cap::CONN_RSP as u16).expect("answered");
+    assert_eq!(l2cap::u16_at(&rsp.2, 4), l2cap::CR_PENDING, "pending while the link is not secure");
+    r.run(1500);
+    let later = r.sent();
+    let ok = later.iter().find(|x| x.0 == 's' && x.1 == l2cap::CONN_RSP as u16).expect("answered again");
+    assert_eq!(l2cap::u16_at(&ok.2, 4), l2cap::CR_SUCCESS, "{:?}", r.h.log);
+    assert!(later.iter().any(|x| x.0 == 'c' && x.1 == hci::SET_CONN_ENCRYPT));
+    let child = r.h.l2_info(lst).unwrap().accept[0];
+    assert_eq!(r.h.l2_info(child).unwrap().state, host::L2State::Config);
+    // high on a link whose key has no MITM protection: blocked at once
+    let hi = r.h.open(2, 1, 0, true, false).unwrap();
+    r.h.l2_bind(hi, 27, 0, 0).unwrap();
+    r.h.l2_set_opts(hi, 0, 3, 0).unwrap();
+    r.h.l2_listen(hi, 5).unwrap();
+    r.inject_sig(h, l2cap::CONN_REQ, 10, &l2cap::conn_req(27, 0x0078));
+    r.run(1);
+    let s = r.sent();
+    let rsp = s.iter().find(|x| x.0 == 's' && x.1 == l2cap::CONN_RSP as u16).unwrap();
+    assert_eq!(l2cap::u16_at(&rsp.2, 4), l2cap::CR_SEC_BLOCK);
+    assert!(r.h.l2_info(hi).unwrap().accept.is_empty());
+}
+
+#[test]
+fn review1_incoming_channel_blocked_when_pairing_fails() {
+    let mut r = Rig::new();
+    bondable(&mut r);
+    let lst = r.h.open(2, 1, 0, true, false).unwrap();
+    r.h.l2_bind(lst, 25, 0, 0).unwrap();
+    r.h.l2_set_opts(lst, 0, 2, 0).unwrap();
+    r.h.l2_listen(lst, 5).unwrap();
+    let sdp = r.h.open(2, 1, 0, false, false).unwrap();
+    let _ = r.h.l2_connect(sdp, fake::DEVICES[0].addr, 0, 1);
+    r.run(1500);
+    let h = r.handle_of(&fake::DEVICES[0].addr);
+    r.inject_sig(h, l2cap::CONN_REQ, 9, &l2cap::conn_req(25, 0x0077));
+    r.run_answering(2000, false);
+    let s = r.sent();
+    let last = s.iter().filter(|x| x.0 == 's' && x.1 == l2cap::CONN_RSP as u16).last().unwrap();
+    assert_eq!(l2cap::u16_at(&last.2, 4), l2cap::CR_SEC_BLOCK);
+    assert!(r.h.l2_info(lst).unwrap().accept.is_empty(), "no child left for accept");
+    assert_eq!(r.h.l2_accept(lst), Err(11));
+}
+
+#[test]
+fn review1_debug_keys_are_not_kept() {
+    let mut r = Rig::new();
+    bondable(&mut r);
+    let a = [1, 2, 3, 4, 5, 6];
+    let mut p = Vec::from(&a[..]);
+    p.extend_from_slice(&[0x5A; 16]);
+    p.push(host::KEY_DEBUG);
+    r.inject_event(hci::EV_LINK_KEY_NOTIFY, &p);
+    let ev = r.events();
+    let k = ev.iter().find(|e| e.0 == m::EV_NEW_LINK_KEY).expect("NEW_LINK_KEY");
+    assert_eq!(k.1[0], 0, "store hint 0");
+    assert!(r.h.keys.is_empty());
+    // not loaded either, and never given to the controller
+    let mut l = vec![0u8];
+    l.extend_from_slice(&2u16.to_le_bytes());
+    for (addr, ty) in [(a, host::KEY_DEBUG), ([6, 5, 4, 3, 2, 1], 4)] {
+        l.extend_from_slice(&addr);
+        l.push(m::ADDR_BREDR);
+        l.push(ty);
+        l.extend_from_slice(&[0x11; 16]);
+        l.push(0);
+    }
+    r.mgmt(m::OP_LOAD_LINK_KEYS, &l);
+    r.run(10);
+    assert_eq!(r.h.keys.len(), 1);
+    assert_eq!(r.h.keys[0].ty, 4);
+    r.sent();
+    r.inject_event(hci::EV_LINK_KEY_REQ, &a);
+    r.run(5);
+    assert!(r.sent().iter().any(|x| x.0 == 'c' && x.1 == hci::LINK_KEY_NEG_REPLY));
+}
+
+#[test]
+fn review1_bounded_keys_sockets_links_and_acl_queue() {
+    let mut r = Rig::new();
+    r.power_on();
+    // keys
+    for i in 0..300u32 {
+        let mut p = Vec::from(&[i as u8, (i >> 8) as u8, 9, 9, 9, 9][..]);
+        p.extend_from_slice(&[1; 16]);
+        p.push(4);
+        r.inject_event(hci::EV_LINK_KEY_NOTIFY, &p);
+    }
+    assert_eq!(r.h.keys.len(), host::KEYS_MAX);
+    // links asked for by peers: one per address, at most CONNS_MAX, forgotten when stale
+    r.mgmt(m::OP_SET_CONNECTABLE, &[1]);
+    r.run(20);
+    let req = |i: u8| {
+        let mut p = vec![i, 0x44, 0x44, 0x44, 0x44, 0x44];
+        p.extend_from_slice(&[0x0c, 0x02, 0x5a, 1]);
+        p
+    };
+    r.inject_event(hci::EV_CONN_REQUEST, &req(1));
+    r.inject_event(hci::EV_CONN_REQUEST, &req(1));
+    assert_eq!(r.h.conns.len(), 1, "one entry per address");
+    for i in 2..40 {
+        r.inject_event(hci::EV_CONN_REQUEST, &req(i));
+    }
+    assert_eq!(r.h.conns.len(), host::CONNS_MAX);
+    r.run(31000);
+    assert!(r.h.conns.is_empty(), "stale links swept");
+    // the raw ACL path respects the queue limit
+    let raw = r.h.open(1, 0, host::CH_RAW, true, true).unwrap();
+    let pkt = { let mut v = vec![hci::PKT_ACL]; v.extend_from_slice(&hci::acl(0x40, 2, &[0; 8])); v };
+    let mut refused = false;
+    for _ in 0..400 {
+        if r.h.send(raw, &pkt) == Err(11) {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "EAGAIN past the ACL queue limit");
+    // sockets
+    let mut n = 0;
+    loop {
+        match r.h.open(2, 1, 0, false, false) {
+            Ok(_) => n += 1,
+            Err(e) => {
+                assert_eq!(e, 105, "ENOBUFS");
+                break;
+            }
+        }
+        assert!(n <= host::SOCKS_MAX);
+    }
 }

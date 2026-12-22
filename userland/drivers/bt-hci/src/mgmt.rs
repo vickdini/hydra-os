@@ -104,6 +104,21 @@ pub const EV_DEVICE_UNPAIRED: u16 = 0x0016;
 pub const EV_PASSKEY_NOTIFY: u16 = 0x0017;
 pub const EV_EXT_INDEX_ADDED: u16 = 0x0020;
 pub const EV_EXT_INDEX_REMOVED: u16 = 0x0021;
+pub const EV_UNCONF_INDEX_ADDED: u16 = 0x001D;
+pub const EV_UNCONF_INDEX_REMOVED: u16 = 0x001E;
+pub const EV_NEW_CONFIG_OPTIONS: u16 = 0x001F;
+pub const EV_EXT_INFO_CHANGED: u16 = 0x0025;
+pub const EV_EXP_FEATURE_CHANGED: u16 = 0x0027;
+
+/// 24-T review 1 (M2): the events a control socket without CAP_NET_ADMIN gets (Linux's
+/// `mgmt_untrusted_events`): which adapters exist and their settings, names and class.
+/// Never link keys, pairing questions, connections or discovery results.
+pub fn untrusted_event(code: u16) -> bool {
+    matches!(
+        code,
+        EV_INDEX_ADDED | EV_INDEX_REMOVED | EV_NEW_SETTINGS | EV_CLASS_OF_DEV_CHANGED | EV_LOCAL_NAME_CHANGED | EV_UNCONF_INDEX_ADDED | EV_UNCONF_INDEX_REMOVED | EV_NEW_CONFIG_OPTIONS | EV_EXT_INDEX_ADDED | EV_EXT_INDEX_REMOVED | EV_EXT_INFO_CHANGED | EV_EXP_FEATURE_CHANGED
+    )
+}
 
 // Statuses
 pub const SUCCESS: u8 = 0x00;

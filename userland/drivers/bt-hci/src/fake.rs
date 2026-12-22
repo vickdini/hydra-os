@@ -453,7 +453,7 @@ impl Fake {
         match code {
             l2cap::CONN_REQ => {
                 let (psm, scid) = (l2cap::u16_at(d, 0), l2cap::u16_at(d, 2));
-                if psm != 1 {
+                if psm != 1 && psm != 25 {
                     self.sig_out(h, l2cap::CONN_RSP, ident, &l2cap::conn_rsp(0, scid, l2cap::CR_BAD_PSM, 0));
                     return;
                 }
