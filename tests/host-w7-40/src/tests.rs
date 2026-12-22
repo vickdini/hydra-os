@@ -268,7 +268,8 @@ fn identity_round_trips() {
     // (wave13 13-C: 33 is /proc/<pid>/io now)
     // (wave16 GD: 49 is /proc/partitions now)
     // (w22-s: 62 is /proc/bus/input/devices now)
-    for id in [[63, 0, 0, 0], [47, 0, 0, 0], [34, 1, 0, 0], [99, 1, 0, 0], [16, 0, 0, 1], [16, 1 << 31, 0, 1], [16, 5, 1 << 31, 1], [13, 16, 0, 0], [48, 0, 3, 1]] {
+    // (w25-s: 63 with 0 or 1 is /proc/sys/kernel/{hostname,domainname} now; 63 with 2 nothing)
+    for id in [[63, 2, 0, 0], [47, 0, 0, 0], [34, 1, 0, 0], [99, 1, 0, 0], [16, 0, 0, 1], [16, 1 << 31, 0, 1], [16, 5, 1 << 31, 1], [13, 16, 0, 0], [48, 0, 3, 1]] {
         assert_eq!(path::of_ident(id), None, "{:?}", id);
     }
 }

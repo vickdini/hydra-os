@@ -46,7 +46,12 @@ system bus and hydra-logind, in the background, under a small supervisor like hy
 supervisor starts nothing if `/usr/libexec/hydra-systemd-user` is missing or
 `/etc/hydra/systemd-system.conf` says `Manager=off`.
 
-- With no enabled system unit to run, the manager starts nothing and sleeps in `poll`.
+- With no enabled system unit to run (every enabled unit is in the baseline, provided by
+  Hydra or one Hydra does not run; rules below), the manager leaves at once with status 0
+  ("nothing to start" in its log) and the supervisor ends: nothing runs, and `systemctl`
+  says "System has not been booted with systemd" as before. `Manager=on` in
+  `/etc/hydra/systemd-system.conf` keeps it running anyway. It also writes the baseline
+  at that first start, if there is none.
 - It owns `org.freedesktop.systemd1` on the system bus (Ubuntu's
   `/usr/share/dbus-1/system.d/org.freedesktop.systemd1.conf` lets root own it and
   everyone call it), opens `/run/systemd/private`, and only then creates
@@ -57,8 +62,10 @@ supervisor starts nothing if `/usr/libexec/hydra-systemd-user` is missing or
 - At exit (shutdown) it stops every unit in reverse dependency order (at most 15 s in all)
   and removes `/run/systemd/system`.
 - `/run` is a tmpfs on Hydra (checked in the discovery VM), so no stale directory
-  survives a restart. hydra-session still removes a `/run/systemd/system` left by a
-  manager that died; the supervisor's next start makes it again.
+  survives a restart. hydra-session still removes a `/run/systemd/system` and marker left
+  by a manager that died (its pid gone); the supervisor's next start makes them again. If
+  the directory cannot be removed at exit (runtime units in it), the marker stays with it,
+  so it is never taken for real systemd.
 
 `/run/systemd/system` changes how some programs behave: they now believe systemd is PID 1.
 The ones that matter on Hydra:
@@ -112,8 +119,14 @@ The administrator can change rules 1 and 2 with `/etc/hydra/systemd-system.skip`
 (patterns, one per line: never started) and `/etc/hydra/systemd-system.run` (patterns
 that run even though rule 2 says no). The manager log is `/var/log/hydra-systemd/manager.log`.
 
-`network-online.target` is reached when the system has a default route (waiting up to
-20 s, as `NetworkManager-wait-online` would). `time-sync.target` is reached at once.
+Targets, `network-online.target` and `time-sync.target` included, are reached as soon as
+what they pull in has started; nothing waits for the network or the clock
+(`NetworkManager-wait-online.service` is "provided by Hydra"). Daemons that need the
+network retry by themselves (chrony, cups-browsed, avahi do).
+
+A package upgrade (`deb-systemd-invoke restart`, `invoke-rc.d`, a maintainer script) that
+restarts a baseline unit which is not running leaves it alone (logged): the upgrade of
+cron or smartmontools does not start them.
 
 ## Commands
 
@@ -125,7 +138,7 @@ bus otherwise.
 | `status`, `show`, `is-active`, `is-failed`, `is-enabled`, `list-units`, `list-unit-files`, `list-jobs`, `cat` | yes, for everyone | `status` also shows the unit's recent output for root (Hydra's wrapper, from `/var/log/hydra-systemd`) |
 | `start`, `stop`, `restart`, `try-restart`, `reload`, `reload-or-restart`, `kill`, `reset-failed` | root; others through polkit (`org.freedesktop.systemd1.manage-units`) | |
 | `enable`, `disable`, `reenable`, `mask`, `unmask`, `preset`, `link`, `set-default`, `get-default`, `add-wants` | root; others through polkit (`manage-unit-files`) | the manager runs `systemctl` in offline mode (`SYSTEMCTL_INSTALL_CLIENT_SIDE=1`) to make the links, so the rules are systemd's own; `--now` works |
-| `daemon-reload`, `daemon-reexec` | root; polkit `reload-daemon` | reads all unit files again |
+| `daemon-reload` | root; polkit `reload-daemon` | reads all unit files again (`daemon-reexec` is not supported) |
 | `deb-systemd-helper`, `deb-systemd-invoke`, `invoke-rc.d`, `service` | yes | the postinst snippets of `dh_installsystemd` work as on Ubuntu |
 | `journalctl -u UNIT` | yes (root) | Hydra's `journalctl` wrapper shows `/var/log/hydra-systemd/UNIT.log` |
 | `systemd-analyze`, `systemctl isolate`, `systemctl edit`, `systemd-run` | not supported | use drop-ins in `/etc/systemd/system/UNIT.d/` |
@@ -216,17 +229,24 @@ work first.
 
 `sd_notify` sends a datagram to `$NOTIFY_SOCKET` (`/run/systemd/notify`). libsystemd opens
 an unbound `SOCK_DGRAM` socket and sends with the address in `sendmsg`; chrony and others
-use `sendto`; some `connect` first. Hydra's Unix sockets (the lx-ipc service) knew only
-socket pairs and connected streams, so all of these failed with `EOPNOTSUPP` or
-`ECONNREFUSED` (discovery VM: `sendto [Errno 95] Operation not supported`). This wave
-adds unconnected datagrams to lx-ipc: a bound `SOCK_DGRAM` socket has an inbox, and
-`sendto`/`sendmsg` with an address, or `connect` on a datagram socket, deliver into the
-inbox of the socket bound to that name, with the sender's credentials
-(`SCM_CREDENTIALS`) and address. Path names are resolved by the kernel in the sender's
-file context, as for `connect`.
+use `sendto`; some `connect` first. Hydra's Unix sockets (the lx-ipc service) know only
+socket pairs and connected streams, so all of these fail with `EOPNOTSUPP` or
+`ECONNREFUSED` (discovery VM: `sendto [Errno 95] Operation not supported`).
 
-If the notify socket fails anyway (the manager tests it at start), `Type=notify` units
-run as `Type=simple`, logged.
+The manager handles `sd_notify` completely (`READY=1`, `STATUS=`, `MAINPID=`, ...; the host
+tests send real notifications under Linux), and it tests its notify socket at start: on
+Hydra the test fails, and **`Type=notify` units run as `Type=simple`** (logged at the
+manager's start, "the notification socket ... takes no datagrams", and in each such unit's
+log). They count as started when the main process is
+running; libsystemd ignores the failed send, so the daemons run normally (cupsd, dockerd,
+systemd-timesyncd are `Type=notify`). What is lost: a start that fails after the fork is
+not seen as a failed start, `STATUS=` text, and `MAINPID=` changes.
+
+Unconnected Unix datagrams in lx-ipc (a bound `SOCK_DGRAM` socket with an inbox;
+`sendto`/`sendmsg` with an address, resolved by the kernel in the sender's file context as
+for `connect`) are the next step; the manager then uses them with no change. The same gap
+makes `chronyc` fall back from `/run/chrony/chronyd.sock` to UDP on 127.0.0.1:323 (its
+read-only commands work there; `chronyc` commands that change chronyd need the socket).
 
 ## Coexistence with Hydra's stand-ins
 
@@ -253,10 +273,28 @@ password, others never. The private socket is root's only. Reading (`status`,
 ## Install and deploy
 
 The manager is part of the boot files (`hydra-systemd-user.elf` in `\bin`, copied to
-`/usr/libexec` at boot), and hydra-session starts it. Packages are the admin's choice:
-`tools/services/install-services.sh` (run as root, over SSH on the pool or the NUC)
-installs a chosen set (`avahi`, `cups`, `chrony`, `timesyncd`) with apt, which enables and
-starts them through the manager.
+`/usr/libexec` at boot), and hydra-session starts it; `hydra-session` and `hydra-power`
+are embedded in the kernel. A deploy of the kernel and `\bin` is all the system needs:
+the first boot writes the baseline and starts nothing.
+
+Packages are the admin's choice: `tools/services/install-services.sh` (as root, on Hydra
+or over SSH: `ssh USER@HOST sudo bash -s -- avahi cups chrony < install-services.sh`)
+
+1. writes the baseline first if there is none (`hydra-systemd-user --record-baseline`),
+   so that the new packages' units are not in it;
+2. installs the chosen set (`avahi`: avahi-daemon, avahi-utils; `cups`: cups,
+   printer-driver-cups-pdf; `chrony`; `timesyncd`; `docker`: docker.io, experimental;
+   default `avahi cups chrony`) with `apt-get install --no-install-recommends`; their
+   postinst scripts enable the units;
+3. records them in `/var/lib/hydra-systemd/installed` (`--remove` removes those again, if
+   apt would remove nothing else);
+4. on a running Hydra, starts the manager (`hydra-session --start-systemd-system`) and
+   shows `systemctl status` of each unit. The last line is `HYDRA-SERVICES OK`.
+
+A package installed later with plain `apt` works the same way once the baseline exists
+(the first boot after the deploy writes it): if the manager is not running, its unit
+starts at the next boot, or at once with `sudo /usr/libexec/hydra-session
+--start-systemd-system`.
 
 ## What the real packages do (VM test)
 

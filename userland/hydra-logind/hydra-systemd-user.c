@@ -45,7 +45,9 @@
  *    and asks polkit for callers that are not root. sdsystem.h has that part.
  *
  *   hydra-systemd-user [-v]            the manager
- *   hydra-systemd-user --system [-v]   the system's manager (root)
+ *   hydra-systemd-user --system [-v]   the system's manager (root); leaves at once (0) when
+ *                                      no enabled unit is for it to start
+ *   hydra-systemd-user --record-baseline  (root) only writes the baseline if there is none
  *   hydra-systemd-user --graphical     (client) the graphical session has started
  *   hydra-systemd-user --graphical-end (client) it is ending
  *
@@ -2368,6 +2370,9 @@ static void begin_start(struct unit *u) {
             }
             ulog(u, "Sandboxing not enforced by Hydra: %s (the service runs with less isolation than its unit asks for)", list);
             logmsg("%s: sandboxing not enforced: %s", u->name, list);
+            /* (systemctl status shows it until the daemon sends a STATUS= of its own) */
+            snprintf(u->status_text, sizeof u->status_text, "sandbox: %d directive%s not enforced (systemctl show -p HydraSandboxNotEnforced)", un.n,
+                     un.n == 1 ? "" : "s");
             if (refused) {
                 ulog(u, "Sandboxing=strict (/etc/hydra/systemd-system.conf): not started");
                 snprintf(u->result, sizeof u->result, "resources");
@@ -4421,11 +4426,14 @@ static void system_ready(void) {
 }
 
 int main(int argc, char **argv) {
+    int record_only = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-v"))
             verbose = 1;
         else if (!strcmp(argv[i], "--system"))
             sysmode = 1;
+        else if (!strcmp(argv[i], "--record-baseline"))
+            sysmode = record_only = 1;
         else if (!strcmp(argv[i], "--graphical"))
             return client(1);
         else if (!strcmp(argv[i], "--graphical-end"))
@@ -4437,6 +4445,10 @@ int main(int argc, char **argv) {
     my_uid = getuid();
     if (sysmode && system_setup() < 0)
         return 1;
+    /* (--record-baseline: the baseline is made by system_setup on the first run; nothing else;
+     * tools/services/install-services.sh runs it before installing packages) */
+    if (record_only)
+        return 0;
     if (sysmode && !sys_has_work()) {
         logmsg("nothing to start: every enabled unit is in the baseline, provided by Hydra or not run on Hydra (Manager=on in /etc/hydra/systemd-system.conf keeps the manager running)");
         return 0;

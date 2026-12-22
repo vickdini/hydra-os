@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w25_s"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 25-S's host unit tests (wave 25): /proc/sys/kernel/hostname and domainname (lx-proc's procfs/path.rs names and identities, the kernel's write rule src/lx/uts_rules.rs)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

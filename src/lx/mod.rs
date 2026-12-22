@@ -142,6 +142,8 @@ pub mod procsnap;
 pub mod procx;
 // wave13 GKW: the plain rules of magic links (also host-tested in tests/host-w13-kw)
 pub mod magic_rules;
+/// w25-s: the rule of `/proc/sys/kernel/hostname` and `domainname` writes.
+pub mod uts_rules;
 // wave13 GKW begin: magic links lx-proc follows (the host build, tests/host-t30, brings its own)
 #[cfg(target_os = "uefi")]
 pub mod magic;

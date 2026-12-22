@@ -284,6 +284,9 @@ pub mod glue {
                 LX_PSNAP_W_SETGROUPS => crate::compat::linux::ns::write_pid_file(pid, "setgroups", data),
                 LX_PSNAP_W_OOMADJ => crate::compat::linux::proc::write_oom_score_adj(pid, data),
                 LX_PSNAP_W_MAXUSERNS => crate::compat::linux::ns::set_max_user_namespaces(data),
+                // w25-s: the host and domain names
+                crate::ipc::protocol::LX_PSNAP_W_HOSTNAME => crate::compat::linux::extra::uts_write(false, data),
+                crate::ipc::protocol::LX_PSNAP_W_DOMAINNAME => crate::compat::linux::extra::uts_write(true, data),
                 _ => EIO,
             }
         }

@@ -104,6 +104,9 @@ pub enum File {
     /// wave13 GKW: `/proc/sys/user/max_user_namespaces` (written through the kernel's
     /// mechanism).
     MaxUserNs,
+    /// w25-s: `/proc/sys/kernel/hostname` (`false`) and `domainname` (`true`): the caller's
+    /// UTS names (0644: written through the kernel's mechanism, `CAP_SYS_ADMIN`).
+    Uts(bool),
     /// wave11 GP: `/proc/<who>/fdinfo/<fd>` (the `ptrace` read rule).
     FdInfo {
         /// The process.
@@ -129,7 +132,7 @@ impl File {
         match self {
             File::Pid { file: PidFile::Environ | PidFile::Auxv | PidFile::Io, .. } => 0o400,
             File::Pid { file: PidFile::UidMap | PidFile::GidMap | PidFile::Setgroups | PidFile::OomScoreAdj, .. } => 0o644,
-            File::MaxUserNs => 0o644, // wave13 GKW
+            File::MaxUserNs | File::Uts(_) => 0o644, // wave13 GKW, w25-s
             _ => 0o444,
         }
     }
@@ -138,7 +141,7 @@ impl File {
     /// through the snapshot lx-proc opens, `write_kind` in procfs/mod.rs): the namespace maps,
     /// `oom_score_adj`, `max_user_namespaces`.
     pub fn writable(&self) -> bool {
-        matches!(self, File::Pid { tid: 0, file: PidFile::UidMap | PidFile::GidMap | PidFile::Setgroups | PidFile::OomScoreAdj, .. } | File::MaxUserNs)
+        matches!(self, File::Pid { tid: 0, file: PidFile::UidMap | PidFile::GidMap | PidFile::Setgroups | PidFile::OomScoreAdj, .. } | File::MaxUserNs | File::Uts(_))
     }
 }
 
@@ -174,6 +177,9 @@ const PARTITIONS_CODE: u64 = 49;
 /// w22-s: the code of `/proc/bus/input/devices` (free between the net tables and the
 /// directories).
 const INPUTDEV_CODE: u64 = 62;
+/// w25-s: the code of `/proc/sys/kernel/{hostname,domainname}` (`[UTS_CODE, domain, 0, 0]`;
+/// the last free one below the directories).
+const UTS_CODE: u64 = 63;
 /// wave13 GKW: the first code of the `net/` tables (`NET_CODE + index`).
 const NET_CODE: u64 = 50;
 /// wave11 GP: the first directory code (`DIR_BASE + kind`, `[code, process, thread, start]`).
@@ -208,6 +214,7 @@ pub fn ident(file: File, start: u64) -> [u64; 4] {
         File::MaxUserNs => code(SYS_BASE + 6),
         File::Partitions => code(PARTITIONS_CODE), // wave16 GD
         File::InputDevices => code(INPUTDEV_CODE), // w22-s
+        File::Uts(d) => [UTS_CODE, d as u64, 0, 0], // w25-s
         File::Net(i) => code(NET_CODE + i as u64),
         File::FdInfo { who, fd } => [FDINFO_CODE, pid_of(who), fd, start],
         // wave11 GP end
@@ -243,6 +250,7 @@ pub fn of_ident(id: [u64; 4]) -> Option<(File, u64)> {
         c if c == SYS_BASE + 6 => File::MaxUserNs,
         PARTITIONS_CODE => File::Partitions, // wave16 GD
         INPUTDEV_CODE => File::InputDevices, // w22-s
+        UTS_CODE if id[1] <= 1 => File::Uts(id[1] == 1), // w25-s
         c if (NET_CODE..NET_CODE + LX_PX_NET_NAMES.len() as u64).contains(&c) => File::Net((c - NET_CODE) as u8),
         FDINFO_CODE => {
             if id[1] == 0 || id[1] > i32::MAX as u64 || id[2] > i32::MAX as u64 {
@@ -354,7 +362,14 @@ pub fn static_dirs() -> alloc::vec::Vec<&'static str> {
 
 /// The files below `/proc/sys` lx-proc serves besides [`STATIC`] (made, not fixed).
 /// (w22-s: and `bus/input/devices`, which makes the directories `bus` and `bus/input`)
-pub const MORE_SYS: [(&str, &[u8]); 3] = [("sys/kernel/random/boot_id", b""), ("sys/kernel/random/uuid", b""), ("bus/input/devices", b"")];
+/// (w25-s: and `sys/kernel/hostname`, `sys/kernel/domainname`)
+pub const MORE_SYS: [(&str, &[u8]); 5] = [
+    ("sys/kernel/random/boot_id", b""),
+    ("sys/kernel/random/uuid", b""),
+    ("bus/input/devices", b""),
+    ("sys/kernel/hostname", b""),
+    ("sys/kernel/domainname", b""),
+];
 
 /// The `/proc/asound` files (`snd::proc_text` of the kernel's sound card).
 pub const ASOUND: [&str; 16] = [
@@ -757,6 +772,8 @@ pub fn classify(obj: u64, tail: &[u8]) -> Target {
                             "sys/kernel/random/boot_id" => file(File::BootId),
                             "sys/kernel/random/uuid" => file(File::Uuid),
                             "bus/input/devices" => file(File::InputDevices), // w22-s
+                            "sys/kernel/hostname" => file(File::Uts(false)), // w25-s
+                            "sys/kernel/domainname" => file(File::Uts(true)),
                             j => match static_dirs().iter().position(|d| *d == j) {
                                 Some(i) => Target::Dir(Dir::Static(i as u16)),
                                 None => kernel_or_missing(&c),

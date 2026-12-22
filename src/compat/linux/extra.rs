@@ -288,6 +288,28 @@ pub fn uts_set_of(pid: u64, domain: bool, value: alloc::string::String) {
 }
 // wave10 G7b-1 end
 
+// w25-s begin
+/// A write to `/proc/sys/kernel/hostname` (`domain`: `domainname`) by the calling process:
+/// `CAP_SYS_ADMIN` (as `sethostname`), its own UTS namespace's name.
+///
+/// # Returns
+/// Bytes accepted, or a negative errno.
+pub fn uts_write(domain: bool, data: &[u8]) -> i64 {
+    const EPERM: i64 = -1;
+    const CAP_SYS_ADMIN: u64 = 21;
+    if !crate::task::with_current_task_mut(|t| t.caps.effective & (1 << CAP_SYS_ADMIN) != 0).unwrap_or(false) {
+        return EPERM;
+    }
+    let v = crate::lx::uts_rules::uts_value(data);
+    let mut s = alloc::string::String::from_utf8_lossy(v).into_owned();
+    while s.len() > 64 {
+        s.pop();
+    }
+    uts_set_of(super::proc::current_ids().1, domain, s);
+    data.len() as i64
+}
+// w25-s end
+
 // wave13 GFX begin: a FreeBSD jail's UTS namespace takes the jail's names
 /// Sets UTS namespace `id`'s host and domain names.
 pub fn uts_set(id: u64, host: alloc::string::String, domain: alloc::string::String) {

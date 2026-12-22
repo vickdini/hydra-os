@@ -54,6 +54,22 @@ unit-file library (`userland/hydra-logind/sdunit.h`), then, when the Ubuntu 26.0
 private session bus (`tests/hydra-systemd-user/integration.sh`). `host_tests_all.py` does
 not run it.
 
+`bash tests/hydra-systemd-system/run.sh`, as root in WSL (w25-s): the system-unit manager
+(`hydra-systemd-user --system`, `userland/hydra-logind/sdsystem.h`): unit tests of the
+`[Socket]`/sandbox settings, the unit classes, the baseline, conditions, the install
+changes and the dependency order (`sdsystem_test.c`, with ASan), then the manager as root in
+a private mount namespace of the chroot (its own `/run`, cgroup tree and system bus) driven
+by Ubuntu's `systemctl`, `deb-systemd-invoke` and `journalctl` (`integration.sh`,
+`inner.sh`): the baseline and the idle exit, User=/PrivateTmp/ProtectSystem, enable,
+disable, mask, socket activation, sd_notify, polkit refusal for non-root, the manager's
+restart. `SKIP_INTEGRATION=1` runs only the unit tests.
+
+`bash tests/hydra-systemd-system/vm-test.sh` (as root in WSL, after a build): the same
+manager in QEMU on an overlay of the pool, four boots (baseline and greeter time; without
+the manager; `tools/services/install-services.sh` with avahi, cups, chrony and docker;
+after a reboot), then `tools/test_session.py login`. The W25S lines of each boot go to
+`scratch/w25s/vm-PHASE.txt`.
+
 ## Coverage
 
 `python tools/host_coverage.py` builds every crate with LLVM coverage (`-C
