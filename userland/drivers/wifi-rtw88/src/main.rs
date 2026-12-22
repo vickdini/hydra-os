@@ -641,6 +641,7 @@ impl St {
                 let f = &body[..body.len() - rx::FCS_LEN];
                 if let Some(bss) = ieee80211::parse(f) {
                     n.beacons += 1;
+                    link.note_bss(&bss); // w24-w review 1: WPA3-only / PMF-required SSIDs
                     if scanning {
                         table.add(bss, s.signal, tuned);
                     }

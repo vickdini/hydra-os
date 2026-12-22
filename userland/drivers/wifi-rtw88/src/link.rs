@@ -72,8 +72,12 @@ pub struct Psk {
     pub ssid: Vec<u8>,
     pub pmk: [u8; 32],
     /// w24-w: the passphrase itself, for WPA3-SAE (SAE derives its key from the password
-    /// and both addresses with each exchange); `None` when a 64-hex PSK was given.
+    /// and both addresses with each exchange); `None` when only a PMK was given.
     pub password: Option<Vec<u8>>,
+    /// Review 1: `pmk` is a WPA2 PSK (a passphrase of 8..63 characters or 64 hex digits);
+    /// otherwise it is only the password's digest (to recognize it again) and the
+    /// password is good for SAE only.
+    pub psk_ok: bool,
 }
 
 impl core::ops::Drop for Psk {
@@ -143,6 +147,13 @@ pub fn group_slot(kid: u8, tid: u8) -> usize {
 
 /// Handshakes in a row with signs of a wrong passphrase after which the PMK is given up.
 pub const WRONG_TRIES: u8 = 2;
+
+/// Review 1: a WPA2/WPA3 network where SAE failed is joined with WPA2-PSK for this long
+/// (ms), then SAE is tried again.
+pub const SAE_FALLBACK_MS: u64 = 5 * 60 * 1000;
+
+/// Review 1: strict SSIDs remembered (the oldest goes).
+pub const SAE_STRICT_MAX: usize = 64;
 
 /// Review 2 M-B: failed handshakes (no evidence) tried again after 2 s; after that many the
 /// usual 30 s, doubling up to 5 minutes.
@@ -236,7 +247,12 @@ pub struct Link {
     sae_pmk: Option<[u8; 32]>,
     /// An access point (BSSID) of a transition-mode network where SAE failed: joined with
     /// WPA2-PSK until a manual `wifi connect`, a new passphrase or a restart.
-    pub sae_failed: Option<[u8; 6]>,
+    /// Review 1: with the time it failed (ms); after [`SAE_FALLBACK_MS`] SAE is tried again.
+    pub sae_failed: Option<([u8; 6], u64)>,
+    /// Review 1: SSIDs heard in this boot as WPA3-only or with PMF required, or joined
+    /// with PMF required: never joined with WPA2-PSK, whatever a later beacon says (a
+    /// forged "transition" beacon must not get a message 2 for an offline attack).
+    pub sae_strict: Vec<Vec<u8>>,
     /// The current link fell back from SAE to PSK.
     pub sae_fallback: bool,
     /// The SAE join under way: the access point and whether its network is WPA2/WPA3
@@ -247,6 +263,11 @@ pub struct Link {
     /// An SA Query we started (an unprotected deauthentication or disassociation came while
     /// PMF is on): transaction ID, when it started, when it was last sent, why.
     sa_query: Option<([u8; 2], u64, u64, &'static str)>,
+    /// Review 1: every transaction ID of that SA Query (a fresh one per retransmission;
+    /// an answer to any of them counts, as in wpa_supplicant).
+    sa_ids: Vec<[u8; 2]>,
+    /// Review 1: a chip-decrypted management frame failed our MIC check (logged once).
+    chip_mic_logged: bool,
     /// PMF counters: robust frames protected out, in; dropped (unprotected or bad MIC);
     /// SA Queries answered and started.
     pub pmf_n: PmfCounters,
@@ -375,6 +396,18 @@ pub fn secret_pmk(secret: &[u8], ssid: &[u8]) -> Option<[u8; 32]> {
     None
 }
 
+/// w24-w review 1: `secret`'s PSK and `true` where WPA2's rules make one, else (an SAE
+/// password of 1..=128 bytes) its SHA-256 and `false`.
+pub fn secret_key(secret: &[u8], ssid: &[u8]) -> Option<([u8; 32], bool)> {
+    if let Some(p) = secret_pmk(secret, ssid) {
+        return Some((p, true));
+    }
+    if (1..=128).contains(&secret.len()) {
+        return Some((crate::sha256::digest(secret), false));
+    }
+    None
+}
+
 /// The name of descriptor rate `r` (`DESC_RATE*`).
 pub fn rate_name(r: u8, sgi: bool) -> String {
     const LEGACY: [&str; 12] = ["1", "2", "5.5", "11", "6", "9", "12", "18", "24", "36", "48", "54"];
@@ -433,10 +466,13 @@ impl Link {
             rng: crate::rand::fill,
             sae_pmk: None,
             sae_failed: None,
+            sae_strict: Vec::new(),
             sae_fallback: false,
             sae_join: None,
             mgmt_rx_pn: None,
             sa_query: None,
+            sa_ids: Vec::new(),
+            chip_mic_logged: false,
             pmf_n: PmfCounters::default(),
         }
     }
@@ -445,28 +481,56 @@ impl Link {
     /// The PMK and passphrase of `secret` (a passphrase, or 64 hex digits: then no SAE) for
     /// network `ssid`; `false` if it is neither.
     pub fn set_secret(&mut self, ssid: &[u8], secret: &[u8]) -> bool {
-        let Some(mut pmk) = secret_pmk(secret, ssid) else { return false };
+        // review 1: the password is kept for SAE whenever it is one (1 to 128 bytes, 64
+        // hex digits included); the PSK only where WPA2's rules make one
+        let Some((mut pmk, psk_ok)) = secret_key(secret, ssid) else { return false };
         self.set_psk(ssid, &pmk);
         wipe(&mut pmk);
-        if hex_pmk(secret).is_none() {
-            if let Some(p) = self.psk.as_mut() {
-                p.password = Some(secret.to_vec());
-            }
+        if let Some(p) = self.psk.as_mut() {
+            p.password = Some(secret.to_vec());
+            p.psk_ok = psk_ok;
         }
         true
     }
 
     /// `wifi.conf`'s secret (see [`Link::set_psk_from_conf`]).
     pub fn set_secret_from_conf(&mut self, ssid: &[u8], secret: &[u8], now: u64) -> bool {
-        let Some(mut pmk) = secret_pmk(secret, ssid) else { return false };
+        let Some((mut pmk, psk_ok)) = secret_key(secret, ssid) else { return false };
         let ok = self.set_psk_from_conf(ssid, &pmk, now);
         wipe(&mut pmk);
-        if ok && hex_pmk(secret).is_none() {
+        if ok {
             if let Some(p) = self.psk.as_mut() {
                 p.password = Some(secret.to_vec());
+                p.psk_ok = psk_ok;
             }
         }
         ok
+    }
+
+    /// Review 1: notes a network heard (any beacon or probe response): a WPA3-only one,
+    /// or one requiring PMF, makes its SSID strict.
+    pub fn note_bss(&mut self, b: &ieee80211::Bss) {
+        let Some(r) = b.rsn else { return };
+        let sae_only = r.akm & (1 << ieee80211::AKM_SAE) != 0 && r.akm & (1 << ieee80211::AKM_PSK) == 0;
+        if sae_only || r.caps & (1 << 6) != 0 {
+            self.make_strict(b.ssid());
+        }
+    }
+
+    fn make_strict(&mut self, ssid: &[u8]) {
+        if ssid.is_empty() || self.sae_strict.iter().any(|x| x[..] == ssid[..]) {
+            return;
+        }
+        if self.sae_strict.len() >= SAE_STRICT_MAX {
+            self.sae_strict.remove(0);
+        }
+        self.sae_strict.push(ssid.to_vec());
+    }
+
+    /// Review 1: whether `b` may be joined with WPA2-PSK instead of SAE: it offers both,
+    /// does not require PMF, and its SSID was never seen strict.
+    pub fn psk_fallback_ok(&self, b: &ieee80211::Bss) -> bool {
+        b.rsn.is_some_and(|r| r.akm & (1 << ieee80211::AKM_PSK) != 0 && r.akm & (1 << ieee80211::AKM_SAE) != 0 && r.caps & (1 << 6) == 0) && !self.sae_strict.iter().any(|x| x[..] == b.ssid()[..])
     }
 
     /// Whether management frames are protected on the link now (PMF agreed and the
@@ -478,7 +542,7 @@ impl Link {
 
     /// w22-f: the PMK for network `ssid` (the old one wiped).
     pub fn set_psk(&mut self, ssid: &[u8], pmk: &[u8; 32]) {
-        self.psk = Some(Psk { ssid: ssid.to_vec(), pmk: *pmk, password: None });
+        self.psk = Some(Psk { ssid: ssid.to_vec(), pmk: *pmk, password: None, psk_ok: true });
         self.need_key = false;
         self.sae_failed = None; // w24-w: a new passphrase: SAE again
         self.reset_failures();
@@ -590,10 +654,18 @@ impl Link {
         };
         // w24-w: WPA3-SAE, or WPA2-PSK on a transition network where SAE failed (or where
         // only a 64-hex PSK is known: SAE needs the passphrase)
-        let transition = e.bss.rsn.is_some_and(|r| r.akm & (1 << ieee80211::AKM_PSK) != 0);
+        // review 1: only on a network that may fall back (never one seen WPA3-only or with
+        // PMF required), only after a failure that says the access point does not do SAE,
+        // and only for SAE_FALLBACK_MS
+        self.note_bss(&e.bss);
+        let transition = self.psk_fallback_ok(&e.bss) && self.psk.as_ref().is_none_or(|p| p.psk_ok);
         let no_password = self.psk.as_ref().is_some_and(|p| p.ssid == e.bss.ssid() && p.password.is_none());
+        let failed = self.sae_failed.is_some_and(|(b, at)| b == e.bss.bssid && now.saturating_sub(at) < SAE_FALLBACK_MS);
+        if self.sae_failed.is_some() && !failed {
+            self.sae_failed = None;
+        }
         self.sae_fallback = false;
-        if sec.is_sae() && transition && (self.sae_failed == Some(e.bss.bssid) || no_password) {
+        if sec.is_sae() && transition && (failed || no_password) {
             let p = eapol::Policy { sae: false, ..eapol::policy() };
             if let Ok(s) = eapol::choose_with(&e.bss, &p) {
                 self.log.push(String::from(if no_password { "WPA2/WPA3 network and only a 64-hex PSK is known (SAE needs the passphrase): joining with WPA2-PSK" } else { "SAE failed on this WPA2/WPA3 transition network: falling back to WPA2-PSK" }));
@@ -608,6 +680,9 @@ impl Link {
             }
             if sec.is_sae() && no_password {
                 return Err(self.fail("the network is WPA3-SAE only: SAE needs the passphrase, not a 64-hex PSK"));
+            }
+            if !sec.is_sae() && !self.psk.as_ref().is_some_and(|p| p.psk_ok) {
+                return Err(self.fail("the password is good for WPA3-SAE only: WPA2-PSK needs 8 to 63 characters or 64 hex digits"));
             }
             self.sta.rsn_ie = Some(eapol::rsn_ie_for(&sec, None));
         } else {
@@ -746,22 +821,26 @@ impl Link {
                     self.sta.sae = None;
                     self.log.push(format!("SAE authentication done ({}, group 19); associating", if h2e { "hash-to-element" } else { "hunting and pecking" }));
                 }
-                Event::SaeFailed(why, code) => {
+                Event::SaeFailed(why, code, kind) => {
+                    use crate::sae::FailKind;
                     let (bssid, transition) = match self.sae_join.take() {
                         Some((b, t)) => (Some(b), t),
                         None => (None, false),
                     };
-                    let no_confirm = why.starts_with("no SAE confirm");
-                    if transition {
-                        self.sae_failed = bssid;
+                    // review 1: WPA2-PSK next only when the access point did not answer
+                    // SAE at all or said it does not do it; a wrong-password sign (a bad
+                    // confirm), silence after its commit or another refusal never
+                    if let (true, Some(b), FailKind::NoAnswer | FailKind::Unsupported) = (transition, bssid, kind) {
+                        self.sae_failed = Some((b, now));
                         self.rejoin_ms = Some(500);
                         self.log.push(format!("SAE failed ({}{}): this WPA2/WPA3 transition network is joined with WPA2-PSK next", why, if code != 0 { format!(", code {}", code) } else { String::new() }));
                     } else {
-                        // (SAE only: no confirm after our confirm is the sign of a wrong
-                        // password, as a refused message 2 is for WPA2)
+                        // (review 1: only a confirm of the access point's that did not check
+                        // is evidence of a wrong password, as a refused message 2 is for
+                        // WPA2; silence or a refusal is retried with the passphrase kept)
                         self.counted = false;
-                        let tail = self.handshake_failed(no_confirm, now);
-                        self.log.push(format!("SAE failed ({}){}", why, tail));
+                        let tail = self.handshake_failed(kind == FailKind::BadConfirm, now);
+                        self.log.push(format!("SAE failed ({}{}){}", why, if code != 0 { format!(", code {}", code) } else { String::new() }, tail));
                     }
                 }
                 Event::Comeback(ms) => self.log.push(format!("association refused for now (status 30, PMF): asking again in {} ms", ms)),
@@ -775,7 +854,7 @@ impl Link {
                     }
                 }
                 Event::SaQueryResp(id) => {
-                    if self.sa_query.is_some_and(|(q, ..)| q == id) {
+                    if self.sa_query.is_some() && self.sa_ids.contains(&id) {
                         let why = self.sa_query.map(|q| q.3).unwrap_or("");
                         self.sa_query = None;
                         self.pmf_n.sa_ok += 1;
@@ -843,7 +922,9 @@ impl Link {
                 let pmk = if sec.is_sae() { self.sae_pmk } else { Some(p.pmk) };
                 if let Some(mut pmk) = pmk {
                     let ie = self.sta.rsn_ie.clone().unwrap_or_else(|| eapol::rsn_ie_for(&sec, None));
-                    self.sup = Some(Supplicant::new_for(&pmk, b.bssid, self.sta.me, ap, &sec, ie, now));
+                    let mut sp = Supplicant::new_for(&pmk, b.bssid, self.sta.me, ap, &sec, ie, now);
+                    sp.ap_rsnxe = b.rsnxe; // w24-w review 1
+                    self.sup = Some(sp);
                     wipe(&mut pmk);
                     self.log.push(format!("waiting for the 4-way handshake ({})", if sec.is_sae() { "WPA3-SAE, AKM 8" } else { "WPA2-PSK" }));
                 }
@@ -952,6 +1033,9 @@ impl Link {
                     for s in 0..9 {
                         self.rx_pn[s] = None;
                     }
+                    // w24-w review 1: a new pairwise key starts its management frames'
+                    // packet numbers anew too
+                    self.mgmt_rx_pn = None;
                     if !self.sw_crypto {
                         if let Err(e) = chip.set_pairwise_key(&bssid, &tk) {
                             self.log.push(format!("pairwise key not written to the chip: {}", e));
@@ -1000,6 +1084,12 @@ impl Link {
                     self.sae_failed = fb;
                     let g = self.sup.as_ref().map_or(0, |s| s.gtk_id);
                     let sec = self.sec.unwrap_or(Sec::Open);
+                    // review 1: a network joined with PMF required is never joined with PSK
+                    if sec.pmf_required() {
+                        if let Some(ssid) = self.sta.bss.as_ref().map(|b| b.ssid().to_vec()) {
+                            self.make_strict(&ssid);
+                        }
+                    }
                     // w24-w: the method and PMF in the log (the NUC test reads them)
                     let pmf = if sec.pmf() { format!(", PMF on (IGTK {})", self.keys.igtk.map_or(0, |k| k.0)) } else { String::from(", PMF off") };
                     self.log.push(format!("{} 4-way handshake done: pairwise and group key {} installed ({}){}{}; the link is up", if sec.is_sae() { "WPA3-SAE" } else { "WPA2" }, g, if self.sw_crypto { "software CCMP" } else { "the chip's CCMP" }, pmf, if self.sae_fallback { "; SAE had failed: WPA2-PSK fallback" } else { "" }));
@@ -1329,7 +1419,7 @@ impl Link {
             }
         }
         // w24-w: the SA Query we started
-        if let Some((id, start, last, why)) = self.sa_query {
+        if let Some((_, start, last, why)) = self.sa_query {
             if now >= start + crate::pmf::SA_QUERY_MAX_MS {
                 self.sa_query = None;
                 let ev = self.sta.leave();
@@ -1340,14 +1430,19 @@ impl Link {
                 self.log.push(format!("link down: {}", t));
                 self.last_error = t;
             } else if now >= last + crate::pmf::SA_QUERY_RETRY_MS {
-                self.sa_query = Some((id, start, now, why));
-                self.send_sa_query(chip, id);
+                let mut fresh = [0u8; 2];
+                (self.rng)(&mut fresh);
+                self.sa_query = Some((fresh, start, now, why));
+                self.send_sa_query(chip, fresh);
             }
         }
     }
 
     // w24-w begin
     fn send_sa_query<B: Bus>(&mut self, chip: &mut Chip<B>, id: [u8; 2]) {
+        if self.sa_ids.len() < 16 {
+            self.sa_ids.push(id);
+        }
         if let Some(b) = self.sta.bssid() {
             let f = crate::pmf::sa_query(&self.sta.me, &b, crate::pmf::SA_QUERY_REQUEST, id);
             self.send_mgmt(chip, &f);
@@ -1372,16 +1467,18 @@ impl Link {
             if group || f[4..10] != self.sta.me[..] {
                 return None;
             }
+            // review 1: a frame the chip decrypted is not taken on the chip's word: its MIC
+            // is checked here with our pairwise key (management frames decide whether the
+            // link stays; docs/wifi-plan.md 14.2)
             let r = if decrypted {
-                crypto::ccmp_pn(f.get(24..32)?).and_then(|(pn, _)| {
-                    if f.len() < 24 + crypto::CCMP_HDR + crypto::CCMP_MIC {
-                        return None;
-                    }
-                    let mut out = f[..24].to_vec();
-                    out[1] &= !0x40;
-                    out.extend_from_slice(&f[24 + crypto::CCMP_HDR..f.len() - crypto::CCMP_MIC]);
-                    Some((out, pn))
-                })
+                let mut tk = self.keys.tk?;
+                let r = crypto::ccmp_check_decrypted(&tk, f).map(|(p, pn, _)| (p, pn));
+                wipe(&mut tk);
+                if r.is_none() && !self.chip_mic_logged {
+                    self.chip_mic_logged = true;
+                    self.log.push(String::from("a protected management frame the chip decrypted has no MIC that checks with our key: dropped (boot word rtwswcrypto decrypts in software)"));
+                }
+                r
             } else {
                 let mut tk = self.keys.tk?;
                 let r = crypto::ccmp_decrypt(&tk, f).map(|(p, pn, _)| (p, pn));
@@ -1442,6 +1539,7 @@ impl Link {
                 (self.rng)(&mut id);
                 let why = if fc == crate::sta::FC_DEAUTH { "deauthentication" } else { "disassociation" };
                 self.sa_query = Some((id, now, now, why));
+                self.sa_ids.clear();
                 self.pmf_n.sa_started += 1;
                 self.log.push(format!("unprotected {} from the access point while PMF is on: asking it with an SA Query", why));
                 self.send_sa_query(chip, id);

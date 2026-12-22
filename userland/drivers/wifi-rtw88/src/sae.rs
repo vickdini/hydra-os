@@ -333,6 +333,39 @@ pub enum Phase {
     Accepted,
 }
 
+/// At most this many of the access point's commits are answered in one exchange.
+pub const MAX_PEERS: usize = 4;
+
+/// An access point's commit we answered: its scalar and element, the keys with it.
+struct Peer {
+    s: [u8; 32],
+    e: [u8; 64],
+    keys: Keys,
+}
+
+/// Why an exchange failed, for the link's decisions (review 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailKind {
+    /// No answer at all to our commit (the access point may not do SAE).
+    NoAnswer,
+    /// The access point said it does not do SAE (status 13) or our group (77).
+    Unsupported,
+    /// Our confirm went out, no confirm came back (no evidence either way).
+    NoConfirm,
+    /// A confirm came back and did not check: a wrong password (or a forged confirm).
+    BadConfirm,
+    /// Refused otherwise (another status, too many anti-clogging requests).
+    Refused,
+}
+
+/// The kind of failure an access point's status in an SAE frame means.
+pub fn status_kind(status: u16) -> FailKind {
+    match status {
+        13 | STATUS_UNSUPPORTED_GROUP => FailKind::Unsupported,
+        _ => FailKind::Refused,
+    }
+}
+
 /// The station's SAE exchange with one access point.
 pub struct Sae {
     pub h2e: bool,
@@ -342,8 +375,15 @@ pub struct Sae {
     commit: Commit,
     token: Option<Vec<u8>>,
     sc: u16,
-    peer: Option<([u8; 32], [u8; 64])>,
+    /// The access point's commits we answered (review 1: a later valid commit does not
+    /// replace an earlier one, so one forged commit cannot spoil the exchange; the AP's
+    /// confirm is checked against each), at most [`MAX_PEERS`]; the last is the current.
+    peers: Vec<Peer>,
+    /// The keys of the commit whose confirm checked (after [`Step::Done`]).
     pub keys: Option<Keys>,
+    /// Confirms from the access point that did not check against any commit (review 1:
+    /// only this is evidence of a wrong password, never silence).
+    pub bad_confirms: u8,
     pub phase: Phase,
     /// Anti-clogging tokens taken (the access point may ask once or twice).
     pub tokens: u8,
@@ -368,12 +408,12 @@ impl Sae {
             None => (pwe_hnp(&me, &ap, password)?, false),
         };
         let commit = Commit::random(&pwe, rng)?;
-        Some(Sae { h2e, me, ap, pwe, commit, token: None, sc: 0, peer: None, keys: None, phase: Phase::Committed, tokens: 0 })
+        Some(Sae { h2e, me, ap, pwe, commit, token: None, sc: 0, peers: Vec::new(), keys: None, bad_confirms: 0, phase: Phase::Committed, tokens: 0 })
     }
 
     /// With a fixed commit (the test vectors).
     pub fn with_commit(me: [u8; 6], ap: [u8; 6], pwe: AffinePoint, commit: Commit, h2e: bool) -> Sae {
-        Sae { h2e, me, ap, pwe, commit, token: None, sc: 0, peer: None, keys: None, phase: Phase::Committed, tokens: 0 }
+        Sae { h2e, me, ap, pwe, commit, token: None, sc: 0, peers: Vec::new(), keys: None, bad_confirms: 0, phase: Phase::Committed, tokens: 0 }
     }
 
     pub fn me(&self) -> [u8; 6] {
@@ -411,8 +451,8 @@ impl Sae {
 
     /// The confirm frame body (sequence 2): the next send-confirm and the confirm.
     pub fn confirm_frame(&mut self) -> Option<Vec<u8>> {
-        let (ps, pe) = self.peer.as_ref()?;
-        let kck = &self.keys.as_ref()?.kck;
+        let p = self.peers.last()?;
+        let (ps, pe, kck) = (&p.s, &p.e, &p.keys.kck);
         if self.sc < u16::MAX {
             self.sc += 1;
         }
@@ -462,35 +502,40 @@ impl Sae {
                     return Step::Nothing;
                 }
                 if u16::from_le_bytes([f[0], f[1]]) != GROUP {
-                    return Step::Fail("the access point's commit uses another group", STATUS_UNSUPPORTED_GROUP);
+                    return Step::Fail("the access point's commit uses another group", status);
                 }
                 let (ps, pe) = (&f[2..34], &f[34..98]);
-                if self.phase != Phase::Committed {
-                    // a retransmitted commit after ours was answered: our confirm again
-                    // (12.4.8.6.4), if it is the same commit
-                    return match &self.peer {
-                        Some((s, e)) if s[..] == ps[..] && e[..] == pe[..] && self.phase == Phase::Confirmed => match self.confirm_frame() {
-                            Some(c) => Step::Send(c),
-                            None => Step::Nothing,
-                        },
-                        _ => Step::Nothing,
+                if self.phase == Phase::Accepted {
+                    return Step::Nothing;
+                }
+                // a commit we answered already (the access point sends it again: our
+                // confirm got lost): that commit's confirm again (12.4.8.6.4)
+                if let Some(i) = self.peers.iter().position(|p| p.s[..] == ps[..] && p.e[..] == pe[..]) {
+                    let p = self.peers.remove(i);
+                    self.peers.push(p);
+                    return match self.confirm_frame() {
+                        Some(c) => Step::Send(c),
+                        None => Step::Nothing,
                     };
+                }
+                if self.peers.len() >= MAX_PEERS {
+                    return Step::Nothing;
                 }
                 match process(&self.commit, &self.pwe, ps, pe) {
                     Ok(k) => {
-                        let mut s = [0u8; 32];
-                        let mut e = [0u8; 64];
-                        s.copy_from_slice(ps);
-                        e.copy_from_slice(pe);
-                        self.peer = Some((s, e));
-                        self.keys = Some(k);
+                        let mut p = Peer { s: [0; 32], e: [0; 64], keys: k };
+                        p.s.copy_from_slice(ps);
+                        p.e.copy_from_slice(pe);
+                        self.peers.push(p);
                         self.phase = Phase::Confirmed;
                         match self.confirm_frame() {
                             Some(c) => Step::Send(c),
-                            None => Step::Fail("no confirm", 1),
+                            None => Step::Nothing,
                         }
                     }
-                    Err(why) => Step::Fail(why, 1),
+                    // review 1: an invalid commit (forged or damaged) is dropped; the
+                    // exchange goes on (the timer runs)
+                    Err(_) => Step::Nothing,
                 }
             }
             STATUS_UNSUPPORTED_GROUP => Step::Fail("the access point does not take group 19 (P-256)", status),
@@ -509,13 +554,18 @@ impl Sae {
         if f.len() < 34 {
             return Step::Nothing;
         }
-        let (Some((ps, pe)), Some(k)) = (&self.peer, &self.keys) else { return Step::Nothing };
         let psc = u16::from_le_bytes([f[0], f[1]]);
-        let want = confirm(&k.kck, psc, ps, pe, &self.commit.scalar_bytes(), &self.commit.element_bytes());
-        if !crate::crypto::ct_eq(&want, &f[2..34]) {
-            // (a forged or damaged confirm, or a wrong password: dropped, the timer runs)
+        let (s1, e1) = (self.commit.scalar_bytes(), self.commit.element_bytes());
+        let hit = self.peers.iter().position(|p| crate::crypto::ct_eq(&confirm(&p.keys.kck, psc, &p.s, &p.e, &s1, &e1), &f[2..34]));
+        let Some(i) = hit else {
+            // (a forged or damaged confirm, or a wrong password: dropped, the timer runs;
+            // counted as the only evidence of a wrong password)
+            self.bad_confirms = self.bad_confirms.saturating_add(1);
             return Step::Nothing;
-        }
+        };
+        let p = self.peers.swap_remove(i);
+        self.peers.clear();
+        self.keys = Some(p.keys);
         self.phase = Phase::Accepted;
         Step::Done
     }

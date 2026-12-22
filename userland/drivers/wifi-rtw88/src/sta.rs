@@ -113,7 +113,7 @@ pub enum Event {
     /// SAE finished (the PMK is in [`Sta::sae`]); the association request follows.
     SaeDone,
     /// SAE failed (before the [`Event::Down`] that follows).
-    SaeFailed(&'static str, u16),
+    SaeFailed(&'static str, u16, crate::sae::FailKind),
     /// The association was refused for now (status 30); tried again after this many ms.
     Comeback(u64),
     /// An SA Query request from the access point (transaction ID): answer it.
@@ -412,7 +412,7 @@ impl Sta {
             }
             crate::sae::Step::Nothing => Vec::new(),
             crate::sae::Step::Fail(why, code) => {
-                let mut ev = alloc::vec![Event::SaeFailed(why, code)];
+                let mut ev = alloc::vec![Event::SaeFailed(why, code, crate::sae::status_kind(code))];
                 ev.extend(self.down(why, code));
                 ev
             }
@@ -480,8 +480,15 @@ impl Sta {
             // w24-w: SAE: the last commit or confirm again
             State::Auth if now >= self.deadline && self.sae.is_some() => {
                 if self.tries >= SAE_TRIES {
-                    let why = if self.sae.as_ref().is_some_and(|s| s.phase == crate::sae::Phase::Confirmed) { "no SAE confirm from the access point (wrong password?)" } else { "no answer to the SAE commit" };
-                    let mut ev = alloc::vec![Event::SaeFailed(why, 0)];
+                    // review 1: silence is no evidence of a wrong password; only a confirm
+                    // that did not check is
+                    use crate::sae::FailKind;
+                    let (why, kind) = match self.sae.as_ref() {
+                        Some(s) if s.bad_confirms > 0 => ("the access point's SAE confirm did not check (wrong password?)", FailKind::BadConfirm),
+                        Some(s) if s.phase == crate::sae::Phase::Confirmed => ("no SAE confirm from the access point", FailKind::NoConfirm),
+                        _ => ("no answer to the SAE commit", FailKind::NoAnswer),
+                    };
+                    let mut ev = alloc::vec![Event::SaeFailed(why, 0, kind)];
                     ev.extend(self.down(why, 0));
                     return ev;
                 }

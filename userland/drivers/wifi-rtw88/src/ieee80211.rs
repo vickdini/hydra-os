@@ -18,7 +18,7 @@ const EID_TIM: u8 = 5;
 const EID_EXT_RATES: u8 = 50;
 const EID_HT_CAP: u8 = 45;
 // w21-w end
-const EID_RSNXE: u8 = 244; // w24-w
+pub const EID_RSNXE: u8 = 244; // w24-w
 
 /// The capability bits we use.
 const CAP_ESS: u16 = 1 << 0;
@@ -302,7 +302,7 @@ pub fn parse(frame: &[u8]) -> Option<Bss> {
         EID_VENDOR if b.wmm.is_none() && body.len() >= 7 && body[..3] == OUI_MS && body[3] == 2 && (body[4] == 0 || body[4] == 1) && body[5] == 1 => b.wmm = Some(body[6]),
         // w21-w end
         EID_RSN if b.rsn.is_none() => b.rsn = parse_rsn(body, OUI_IEEE),
-        EID_RSNXE if b.rsnxe.is_none() && !body.is_empty() => b.rsnxe = Some(body[0]), // w24-w
+        EID_RSNXE if b.rsnxe.is_none() => b.rsnxe = Some(body.first().copied().unwrap_or(0)), // w24-w
         EID_VENDOR if b.wpa.is_none() && body.len() >= 4 && body[..3] == OUI_MS && body[3] == 1 => {
             b.wpa = parse_rsn(&body[4..], OUI_MS)
         }

@@ -611,6 +611,36 @@ pub fn ccmp_encrypt(tk: &[u8; 16], f: &[u8], pn: u64, key_id: u8) -> Option<Vec<
 /// Decrypts and checks protected data frame `f` (header, CCMP header, body, MIC; no FCS):
 /// the plaintext frame (Protected bit clear, no CCMP header or MIC) and the packet number
 /// and key ID. `None`: malformed or the MIC does not match.
+/// w24-w review 1: checks a frame the chip decrypted (header, CCMP header, the plaintext
+/// body, the MIC as it came: the chip's own MIC check is not documented for management
+/// frames, so it is not relied on): the MIC must check with `tk`, either as received
+/// (T ^ S0) or should the chip have left it decrypted (T). The plaintext frame (Protected
+/// clear, no CCMP header or MIC), packet number and key ID; `None` if it does not check.
+pub fn ccmp_check_decrypted(tk: &[u8; 16], f: &[u8]) -> Option<(Vec<u8>, u64, u8)> {
+    let hl = ccmp_hdr_len(f)?;
+    if f.len() < hl + CCMP_HDR + CCMP_MIC {
+        return None;
+    }
+    let (pn, kid) = ccmp_pn(&f[hl..hl + CCMP_HDR])?;
+    let (nonce, aad) = ccmp_nonce_aad(&f[..hl], pn);
+    let aes = Aes128::new(tk);
+    let body = &f[hl + CCMP_HDR..f.len() - CCMP_MIC];
+    let s0 = ccm_ctr(&aes, &nonce, &mut []);
+    let t = ccm_mac(&aes, &nonce, &aad, body);
+    let mut enc = [0u8; CCMP_MIC];
+    for i in 0..CCMP_MIC {
+        enc[i] = t[i] ^ s0[i];
+    }
+    let got = &f[f.len() - CCMP_MIC..];
+    if !(ct_eq(&enc, got) || ct_eq(&t[..CCMP_MIC], got)) {
+        return None;
+    }
+    let mut out = f[..hl].to_vec();
+    out[1] &= !0x40;
+    out.extend_from_slice(body);
+    Some((out, pn, kid))
+}
+
 pub fn ccmp_decrypt(tk: &[u8; 16], f: &[u8]) -> Option<(Vec<u8>, u64, u8)> {
     let hl = ccmp_hdr_len(f)?;
     if f.len() < hl + CCMP_HDR + CCMP_MIC {

@@ -482,6 +482,24 @@ pub fn parse_kdes(d: &[u8]) -> (Option<&[u8]>, Option<Gtk>) {
 }
 
 // w24-w begin
+/// w24-w review 1: the first octet of the RSNXE (element 244) in the plaintext key data, if
+/// any (an empty one counts as 0).
+pub fn parse_rsnxe(d: &[u8]) -> Option<u8> {
+    let mut i = 0;
+    while i + 2 <= d.len() {
+        let (id, len) = (d[i], d[i + 1] as usize);
+        if id == 0xdd && len == 0 {
+            break;
+        }
+        let body = d.get(i + 2..i + 2 + len)?;
+        if id == ieee80211::EID_RSNXE {
+            return Some(body.first().copied().unwrap_or(0));
+        }
+        i += 2 + len;
+    }
+    None
+}
+
 /// The IGTK KDE (00-0F-AC:9) of the plaintext key data, if any.
 pub fn parse_igtk_kde(d: &[u8]) -> Option<crate::pmf::Igtk> {
     let mut i = 0;
@@ -505,7 +523,8 @@ pub fn parse_igtk_kde(d: &[u8]) -> Option<crate::pmf::Igtk> {
 /// in defaults).
 pub fn same_rsn(body: &[u8], ap: &Rsn) -> bool {
     match ieee80211::parse_rsn(body, [0x00, 0x0f, 0xac]) {
-        Some(r) => r.group == ap.group && r.pairwise == ap.pairwise && r.akm == ap.akm && (r.caps & 0x00c0) == (ap.caps & 0x00c0),
+        // (w24-w review 1: the group management cipher too)
+        Some(r) => r.group == ap.group && r.pairwise == ap.pairwise && r.akm == ap.akm && (r.caps & 0x00c0) == (ap.caps & 0x00c0) && r.group_mgmt == ap.group_mgmt,
         None => false,
     }
 }
@@ -550,6 +569,9 @@ pub struct Supplicant {
     pub akm: u8,
     pub pmf: bool,
     installed_igtk: Option<(u16, [u8; 16])>,
+    /// Review 1: the first octet of the access point's RSNXE in its beacon (message 3 must
+    /// repeat it).
+    pub ap_rsnxe: Option<u8>,
     ap: Rsn,
     pub group: u8,
     pub phase: Phase,
@@ -608,6 +630,7 @@ impl Supplicant {
             akm: sec.akm(),
             pmf: sec.pmf(),
             installed_igtk: None,
+            ap_rsnxe: None,
             ap,
             group,
             phase: Phase::Msg1,
@@ -840,7 +863,10 @@ impl Supplicant {
         let (mut kck, mut tk) = (ptk.kck, ptk.tk);
         self.replay = Some(k.replay);
         let (rsn, gtk) = parse_kdes(&plain);
-        let rsn_ok = rsn.is_some_and(|r| same_rsn(r, &self.ap));
+        // (w24-w review 1: and the RSNXE as the beacon had it, 12.7.6.4: one present and
+        // the other not is a difference too; stripping the H2E bit from the beacon would
+        // otherwise force hunting and pecking)
+        let rsn_ok = rsn.is_some_and(|r| same_rsn(r, &self.ap)) && parse_rsnxe(&plain) == self.ap_rsnxe;
         let gtk = gtk.map(|g| (g.id, g.key.clone()));
         // w24-w: PMF: the IGTK KDE (checked below, installed after the pairwise key)
         let igtk = if self.pmf { parse_igtk_kde(&plain) } else { None };
