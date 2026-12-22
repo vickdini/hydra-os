@@ -108,6 +108,28 @@ start
 sleep 1
 check "an old takeover lock is cleared and that start takes over" '[ "$(sups)" = 1 ] && [ ! -e "$R/hydra-supervisor.take" ] && [ "$(pgrep -fc "^sleep $SL$")" = 1 ]'
 stop_all
+check "no renamed takeover lock left" '! ls -d "$R"/hydra-supervisor.take.* >/dev/null 2>&1'
+# (review 2) two starters that both find an old takeover lock: one supervisor
+rm -rf "$R/hydra-supervisor" "$R/hydra-supervisor.take"
+mkdir "$R/hydra-supervisor" "$R/hydra-supervisor.take"; touch -d '-1 min' "$R/hydra-supervisor" "$R/hydra-supervisor.take"
+start & start & wait
+sleep 1
+check "two starters on an old takeover lock: one supervisor" '[ "$(sups)" = 1 ] && [ "$(pgrep -fc "^sleep $SL$")" = 1 ]'
+stop_all
+# (review 2) a lock without a boot file (the script before 25-T): its pid written before this
+# boot began is stale, a newer one with a live hydra-session is left alone
+sh -c 'sleep 1000; : hydra-session' </dev/null >/dev/null 2>&1 &
+fake=$!
+rm -rf "$R/hydra-supervisor" "$R/hydra-supervisor.take"; mkdir "$R/hydra-supervisor"; echo "$fake" >"$R/hydra-supervisor/pid"
+start
+sleep 1
+check "an old-format lock of this boot is left alone" '[ "$(sups)" = 0 ] && [ "$(cat "$R/hydra-supervisor/pid")" = "$fake" ]'
+touch -d '-400 days' "$R/hydra-supervisor/pid" "$R/hydra-supervisor"
+start
+sleep 1
+check "an old-format lock from before this boot is taken over" '[ "$(sups)" = 1 ] && [ "$(cat "$R/hydra-supervisor/pid")" != "$fake" ] && cmp -s "$R/hydra-supervisor/boot" "$T/boot_id"'
+pkill -P "$fake"; kill "$fake" 2>/dev/null
+stop_all
 
 # ---------------------------------------------------------------- Name= in main.conf
 C=$T/main.conf

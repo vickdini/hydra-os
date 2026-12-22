@@ -223,7 +223,9 @@ impl Host {
 
     /// An LE link to `addr` (made if there is none): false when there is no room.
     pub(super) fn le_connect(&mut self, addr: Bdaddr, ty: u8, trusted: bool) -> bool {
-        if self.conn_by_addr(&addr).is_some() {
+        if let Some(c) = self.conn_by_addr_mut(&addr) {
+            // (review 2: a trusted connect to a link that waits makes it a trusted one)
+            c.le_trusted |= trusted;
             return true;
         }
         if self.conns.len() >= CONNS_MAX || self.settings & m::S_LE == 0 || !self.info.le() {
@@ -240,18 +242,21 @@ impl Host {
         let mut c = Conn::new(0xFFFF, addr, true, self.now);
         c.le = true;
         c.addr_ty = ty;
+        c.le_trusted = trusted;
         self.conns.push(c);
         self.le_next_connect();
         true
     }
 
     /// Sends LE Create Connection for the first LE link waiting for one (the controller
-    /// makes one at a time).
+    /// makes one at a time): trusted ones (bluetoothd, a pairing) before the others (review 2).
     pub(super) fn le_next_connect(&mut self) {
         if self.le_creating.is_some() {
             return;
         }
-        let Some(c) = self.conns.iter_mut().find(|c| c.le && !c.up && !c.le_asked) else { return };
+        let i = self.conns.iter().position(|c| c.le && !c.up && !c.le_asked && c.le_trusted).or_else(|| self.conns.iter().position(|c| c.le && !c.up && !c.le_asked));
+        let Some(i) = i else { return };
+        let c = &mut self.conns[i];
         c.le_asked = true;
         c.created = self.now;
         let (addr, ty) = (c.addr, c.addr_ty);
@@ -353,7 +358,10 @@ impl Host {
         }).collect();
         let client = !waiting.is_empty();
         // (25-T review 1, m2: one ATT socket per link, as l2_connect_fixed on a link that is up:
-        // the first waiter gets the channel, the others EISCONN)
+        // the first waiter gets the channel, the others EISCONN; review 2: a waiter with
+        // CAP_NET_ADMIN (bluetoothd) first, then in order of the socket ids)
+        let mut waiting = waiting;
+        waiting.sort_by_key(|id| (!self.socks.get(id).is_some_and(|s| matches!(&s.kind, Kind::L2(l) if l.admin)), *id));
         for (n, id) in waiting.into_iter().enumerate() {
             if n > 0 {
                 self.l2_fail(id, EISCONN);
@@ -385,8 +393,8 @@ impl Host {
         let listener = self.socks.iter().find(|(_, s)| matches!(&s.kind, Kind::L2(l) if l.state == L2State::Listen && l.fixed_cid == l2cap::CID_ATT && l.src_type != m::ADDR_BREDR)).map(|(id, _)| *id);
         let Some(lid) = listener else { return };
         // (25-T review 1, m1: the child takes the listener's security level and MTU)
-        let (src_type, full, sec, imtu) = match self.l2_mut(lid) {
-            Some(l) => (l.src_type, l.accept.len() >= l.backlog.max(1), l.sec, l.imtu),
+        let (src_type, full, sec, imtu, admin) = match self.l2_mut(lid) {
+            Some(l) => (l.src_type, l.accept.len() >= l.backlog.max(1), l.sec, l.imtu, l.admin),
             None => return,
         };
         if full || self.socks.len() >= SOCKS_MAX {
@@ -403,6 +411,7 @@ impl Host {
         l.src_type = src_type;
         l.sec = sec;
         l.imtu = imtu;
+        l.admin = admin;
         l.incoming = true;
         let child = self.new_sock(Kind::L2(l));
         if let Some(l) = self.l2_mut(lid) {
@@ -422,10 +431,28 @@ impl Host {
         let now = self.now;
         let up = self.conns.iter().find(|c| c.addr == dst && c.up && c.le).map(|c| c.handle);
         // (the link's ATT channel moves to this socket, as Linux's client override, unless
-        // another socket has it; checked before the socket changes: EISCONN leaves it as it was)
+        // another socket has it; checked before the socket changes: EISCONN leaves it as it was.
+        // Review 2: a socket with CAP_NET_ADMIN (bluetoothd) takes the channel from one
+        // without: that holder ends with ECONNRESET, so a program cannot keep bluetoothd off
+        // a device by holding its ATT channel)
+        let admin = self.l2_mut(id).is_some_and(|l| l.admin);
+        let mut evict: Vec<u32> = Vec::new();
         if let Some(h) = up {
-            if self.socks.iter().any(|(sid, s)| matches!(&s.kind, Kind::L2(o) if *sid != id && o.handle == h && o.fixed_cid == l2cap::CID_ATT && matches!(o.state, L2State::Connected | L2State::Secure))) {
-                return Err(EISCONN);
+            let holders: Vec<(u32, bool)> = self.socks.iter().filter_map(|(sid, s)| match &s.kind {
+                Kind::L2(o) if *sid != id && o.handle == h && o.fixed_cid == l2cap::CID_ATT && matches!(o.state, L2State::Connected | L2State::Secure) => Some((*sid, o.admin)),
+                _ => None,
+            }).collect();
+            if !holders.is_empty() {
+                if !admin || holders.iter().any(|&(_, a)| a) {
+                    return Err(EISCONN);
+                }
+                evict = holders.into_iter().map(|(sid, _)| sid).collect();
+            }
+        }
+        if matches!(self.l2_mut(id).map(|l| l.state), Some(L2State::Open | L2State::Bound)) {
+            for sid in evict.drain(..) {
+                self.say(alloc::format!("{}: ATT channel handed to a privileged socket", hci::addr_text(&dst)));
+                self.l2_fail(sid, ECONNRESET);
             }
         }
         let l = self.l2_mut(id).ok_or(EINVAL)?;
@@ -1099,7 +1126,8 @@ impl Host {
             s::ID_ADDR_INFO if d.len() >= 8 && smp.remote_dist & s::DIST_ID != 0 && smp.rx_irk.is_some() => {
                 let (t, a): (u8, Bdaddr) = (d[1], arr(d, 2));
                 // (25-T review 1, M1: a device may not claim another device's identity)
-                if !self.identity_ok(h, t, &a) {
+                let irk = smp.rx_irk;
+                if !self.identity_ok(h, t, &a, irk.as_ref()) {
                     let addr = self.conn_mut(h).map(|c| c.addr).unwrap_or([0; 6]);
                     self.say(alloc::format!("{}: LE pairing: identity address refused", hci::addr_text(&addr)));
                     self.smp_fail(h, s::F_INVALID_PARAMS, true);
@@ -1126,8 +1154,12 @@ impl Host {
     /// (25-T review 1, M1): public, or static random (top bits 11, not all zeros or all ones
     /// below them); not the identity of another bonded device (unless this link is that device:
     /// its own address or an address its stored IRK resolves); not an address another link is
-    /// connected to.
-    pub(super) fn identity_ok(&self, h: u16, t: u8, a: &Bdaddr) -> bool {
+    /// connected to. Review 2: the IRK `irk` it gave may not be another bonded device's IRK; a
+    /// bonded identity that comes back under an address its stored IRK does not resolve (it
+    /// re-paired elsewhere and has a new IRK and RPA) is let in only when the user started
+    /// this pairing (`PAIR_DEVICE`) or the pairing is authenticated (passkey or numeric
+    /// comparison); otherwise it is refused, and the user removes the bond first.
+    pub(super) fn identity_ok(&self, h: u16, t: u8, a: &Bdaddr, irk: Option<&[u8; 16]>) -> bool {
         let ty = match t {
             0 => m::ADDR_LE_PUBLIC,
             1 => m::ADDR_LE_RANDOM,
@@ -1145,9 +1177,18 @@ impl Host {
         }
         let Some(c) = self.conns.iter().find(|c| c.up && c.handle == h) else { return false };
         let this = c.addr == *a || (c.addr_ty == m::ADDR_LE_RANDOM && self.resolve(&c.addr).is_some_and(|(x, _)| x == *a));
+        if let Some(v) = irk {
+            if self.irks.iter().any(|k| k.addr != *a && sc::ct_eq(&k.val, v)) {
+                return false;
+            }
+        }
         let bonded = self.ltks.iter().any(|k| k.addr == *a) || self.irks.iter().any(|k| k.addr == *a);
         if bonded && !this {
-            return false;
+            let user = c.pairing.as_ref().is_some_and(|p| p.sock.is_some());
+            let auth = c.smp.as_ref().is_some_and(|x| s::authenticated(x.method));
+            if !(user || auth) {
+                return false;
+            }
         }
         !self.conns.iter().any(|o| o.handle != h && o.addr == *a)
     }

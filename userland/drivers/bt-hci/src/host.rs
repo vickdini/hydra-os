@@ -421,6 +421,8 @@ pub struct Conn {
     pub addr_ty: u8,
     /// w25-t: LE Create Connection was sent for it.
     pub le_asked: bool,
+    /// LE: a trusted caller asked for this link (served first by `le_next_connect`).
+    pub le_trusted: bool,
     /// w25-t: an LE pairing in progress.
     pub smp: Option<alloc::boxed::Box<Smp>>,
     /// w25-t: the key LE Start Encryption uses: (level type, size).
@@ -429,7 +431,7 @@ pub struct Conn {
 
 impl Conn {
     fn new(handle: u16, addr: Bdaddr, outgoing: bool, now: u64) -> Conn {
-        Conn { handle, addr, up: false, outgoing, pairing: None, encrypted: false, authenticated: false, announced: false, rx: l2cap::Rx::default(), ident: 1, idle_since: None, disc_reply: Vec::new(), created: now, key_ty: None, want_mitm: false, auth_pending: false, enc_pending: false, mitm_tried: false, key_size: None, ks_pending: false, link_key: None, le: false, addr_ty: m::ADDR_BREDR, le_asked: false, smp: None, le_enc_key: None }
+        Conn { handle, addr, up: false, outgoing, pairing: None, encrypted: false, authenticated: false, announced: false, rx: l2cap::Rx::default(), ident: 1, idle_since: None, disc_reply: Vec::new(), created: now, key_ty: None, want_mitm: false, auth_pending: false, enc_pending: false, mitm_tried: false, key_size: None, ks_pending: false, link_key: None, le: false, addr_ty: m::ADDR_BREDR, le_asked: false, le_trusted: false, smp: None, le_enc_key: None }
     }
 
     /// The security level this link gives now.

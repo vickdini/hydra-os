@@ -811,7 +811,9 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
   - `userland/hydra-logind/hydra-session` (shared with 25-S): `start_bluetoothd` only: the lock records the boot
     (`boot` = boot_id) and a lock of another boot is stale (/run outlives reboots on Hydra; bluetoothd did not start
     after a restart); takeovers judged under `/run/bluetooth/hydra-supervisor.take` (the move-and-put-back could give
-    two supervisors; a stale .take is cleared and that start goes on).
+    two supervisors; a stale .take is cleared and that start goes on). Review 2: the stale .take is claimed by `mv`
+    to `.take.<pid>` first (one winner); a lock without `boot` (old script) is stale when its pid file predates
+    this boot (mtime < now - uptime - 5).
   - `userland/drivers/usb-driver/src/hid.rs` (review 1, m6): `lo.saturating_add(i)`, `MAX_FIELDS` 1024, Push depth
     32 (descriptors from /dev/uhid are untrusted).
 - Deploy: new kernel + drivers; rerun `tools/bluetooth/install-bluetooth.sh` (adds bluez-obexd,

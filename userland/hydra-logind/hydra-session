@@ -83,15 +83,19 @@ start_bluetoothd() {
             # (25-T: a takeover holds $lock.take, and the lock is judged only while holding
             # it: moving a lock away and putting it back let a third starter's mkdir win in
             # between, two supervisors. A .take older than 10 s is from a starter that died:
-            # the start that finds it clears it and tries once more (25-T review 1, m7).)
+            # the start that finds it clears it and tries once more (25-T review 1, m7). The
+            # old .take is first renamed to a name of this start's own, so of two starters that
+            # both find it old only the one whose mv wins goes on (review 2).)
             if ! mkdir "$lock.take" 2>/dev/null; then
                 age=$(( $(date +%s) - $(stat -c %Y "$lock.take" 2>/dev/null || date +%s) ))
                 [ "$age" -ge 10 ] || exit 0
-                rm -rf "$lock.take"
+                mv "$lock.take" "$lock.take.$me" 2>/dev/null || exit 0
+                rm -rf "$lock.take.$me"
                 mkdir "$lock.take" 2>/dev/null || exit 0
             fi
             p=$(cat "$lock/pid" 2>/dev/null)
             lb=$(cat "$lock/boot" 2>/dev/null)
+            up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
             live=0
             if [ ! -d "$lock" ]; then
                 : # (gone meanwhile: taken below)
@@ -99,6 +103,11 @@ start_bluetoothd() {
                 # (25-T, review 1 m7: /run outlives a reboot on Hydra: a lock of another boot
                 # (its boot_id) is stale whatever its pid is now; that pid was often this
                 # boot's own hydra-session, which kept bluetoothd from starting)
+                :
+            elif [ -z "$lb" ] && [ -n "$p" ] && [ -n "$up" ] \
+                && [ "$(stat -c %Y "$lock/pid" 2>/dev/null || echo 0)" -lt $(( $(date +%s) - up - 5 )) ]; then
+                # (review 2: a lock without a boot file, from the script before 25-T, judged by
+                # the old rule: its pid written before this boot began is stale)
                 :
             elif [ -n "$p" ]; then
                 # (24-T review 2: a live pid that is still a hydra-session supervisor, not a

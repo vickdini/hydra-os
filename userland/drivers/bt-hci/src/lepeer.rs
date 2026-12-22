@@ -194,11 +194,13 @@ pub struct LePeer {
     /// 25-T review 1 (tests): the identity address it gives in key distribution (type, address;
     /// None: its own, static random).
     pub id_claim: Option<(u8, Bdaddr)>,
+    /// The IRK it gives in key distribution (`None`: a random one).
+    pub irk: Option<[u8; 16]>,
 }
 
 impl LePeer {
     pub fn new(addr: Bdaddr, io: u8) -> LePeer {
-        LePeer { addr, host: [0; 6], io, sc: true, mitm: true, key: None, pending: None, encrypted: false, adopt_keys: false, st: Ps::Idle, preq: [0; 7], pres: [0; 7], method: Method::JustWorks, sc_on: false, size: 16, tk: [0; 16], tk_ready: false, na: [0; 16], nb: [0; 16], ca: [0; 16], kp: None, pka: [0; 64], dhkey: [0; 32], passkey: None, round: 0, dist: 0, typed: None, shown: None, numeric: None, out: Vec::new(), log: Vec::new(), mtu: 23, db: db(), reports: 0, pairings: 0, smp_failed: None, key_size: 16, id_claim: None }
+        LePeer { addr, host: [0; 6], io, sc: true, mitm: true, key: None, pending: None, encrypted: false, adopt_keys: false, st: Ps::Idle, preq: [0; 7], pres: [0; 7], method: Method::JustWorks, sc_on: false, size: 16, tk: [0; 16], tk_ready: false, na: [0; 16], nb: [0; 16], ca: [0; 16], kp: None, pka: [0; 64], dhkey: [0; 32], passkey: None, round: 0, dist: 0, typed: None, shown: None, numeric: None, out: Vec::new(), log: Vec::new(), mtu: 23, db: db(), reports: 0, pairings: 0, smp_failed: None, key_size: 16, id_claim: None, irk: None }
     }
 
     fn say(&mut self, s: String) {
@@ -751,7 +753,7 @@ impl LePeer {
         }
         if self.dist & s::DIST_ID != 0 {
             let mut p = alloc::vec![s::ID_INFO];
-            p.extend_from_slice(&s::rand16().expect("random numbers"));
+            p.extend_from_slice(&self.irk.unwrap_or_else(|| s::rand16().expect("random numbers")));
             self.smp_out(&p);
             let (t, a) = self.id_claim.unwrap_or((1, self.addr));
             let mut p = alloc::vec![s::ID_ADDR_INFO, t];

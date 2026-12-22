@@ -268,6 +268,21 @@ Review 1 (25-T) hardening:
 * /dev/uhid descriptors are untrusted input: the HID parsers saturate their arithmetic, keep
   at most 1024 fields and 32 nested Push items.
 
+Review 2 (25-T):
+* The IRK a device distributes may not be another bonded device's IRK (Pairing Failed,
+  Invalid Parameters), whatever started the pairing.
+* A bonded identity that comes back under an address its stored IRK does not resolve (it
+  re-paired with another host: a new IRK and RPA) is taken only when the user started the
+  pairing (`PAIR_DEVICE`, bluedevil / `bluetoothctl pair`) or the pairing is authenticated
+  (passkey or numeric comparison); its old keys are replaced. A pairing the device or a
+  socket's security level started, Just Works, is refused: remove the bond first
+  (`bluetoothctl remove`), then pair again.
+* CAP_NET_ADMIN sockets (bluetoothd) come first: the first ATT waiter picked when an LE link
+  comes up is an admin socket; trusted LE connects (bluetoothd, pairings, auto-connect) are
+  made before waiting untrusted ones; an admin connect on a link whose ATT channel an
+  unprivileged socket holds takes the channel (that socket ends with ECONNRESET). An admin
+  holder is never replaced (EISCONN).
+
 ### HID over GATT → /dev/uhid
 
 bluetoothd's `hog` plugin reads the HID service and creates the device through `/dev/uhid`
@@ -309,7 +324,10 @@ binary exists; one supervisor under `/run/bluetooth/hydra-supervisor`; restart 1
 (`boot`: `/proc/sys/kernel/random/boot_id`) and a lock of another boot is taken over (`/run` is
 on the pool and outlives a reboot; bluetoothd did not start at all after the first restart);
 takeovers are judged under `hydra-supervisor.take` (a stale one, older than 10 s, is cleared
-by the start that finds it, which then goes on).
+by the start that finds it, which then goes on; it is first renamed to a name of that start's
+own, so of two starts that find it old only one goes on). A lock without a `boot` file (from
+the script before 25-T) is judged by the old rule: its `pid` written before this boot began
+(mtime older than now − uptime − 5 s) is stale.
 
 ## 7. Tests
 

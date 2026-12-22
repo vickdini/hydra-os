@@ -1198,17 +1198,30 @@ fn le_identity_address_is_checked() {
     refused((1, [0xFF; 6]));
     refused((0, [0; 6]));
     refused((2, [1, 2, 3, 4, 5, 6]));
-    // another bonded device's identity: refused, that device's key stays as it was
+    // another bonded device's identity in a pairing the user did not start and that is not
+    // authenticated: refused, that device's key stays as it was (review 2: the user removes
+    // the bond first)
     let other: hci::Bdaddr = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+    let bonded = |r: &mut Rig| r.h.ltks.push(host::Ltk { addr: other, addr_ty: m::ADDR_LE_PUBLIC, ty: host::lehost_ev::LTK_P256_AUTH, central: false, size: 16, ediv: 0, rand: [0; 8], val: [7; 16] });
     let mut r = Rig::new();
     r.power_on();
-    r.h.ltks.push(host::Ltk { addr: other, addr_ty: m::ADDR_LE_PUBLIC, ty: host::lehost_ev::LTK_P256_AUTH, central: false, size: 16, ediv: 0, rand: [0; 8], val: [7; 16] });
+    bonded(&mut r);
     r.f.keyboard.id_claim = Some((0, other));
-    let (st, _) = r.pair_kbd(0x04, true);
-    assert_eq!(st, m::AUTH_FAILED);
+    peer_pair_just_works(&mut r);
     assert_eq!(r.h.ltks.len(), 1);
     assert_eq!(r.h.ltks[0].val, [7; 16]);
+    assert!(r.h.log.iter().any(|l| l.contains("identity address refused")), "{:?}", r.h.log);
     assert!(r.h.conns.iter().all(|c| c.addr != other), "no link took the bonded address");
+    // (review 2) the same identity re-pairing (a new IRK, a new address) in a pairing the user
+    // started: taken, its key replaced
+    let mut r = Rig::new();
+    r.power_on();
+    bonded(&mut r);
+    r.f.keyboard.id_claim = Some((0, other));
+    let (st, _) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::SUCCESS, "{:?}", r.h.log);
+    assert_eq!(r.h.ltks.len(), 1);
+    assert!(r.h.ltks[0].addr == other && r.h.ltks[0].val != [7; 16]);
     // a public identity of its own: taken, the link is known by it
     let mut r = Rig::new();
     r.power_on();
@@ -1218,6 +1231,91 @@ fn le_identity_address_is_checked() {
     assert_eq!(st, m::SUCCESS);
     assert_eq!(r.h.ltks[0].addr, id);
     assert!(r.h.conns.iter().any(|c| c.up && c.addr == id));
+}
+
+/// A pairing the keyboard's link starts by a socket's security level (not the user's
+/// `PAIR_DEVICE`), Just Works (not authenticated).
+fn peer_pair_just_works(r: &mut Rig) {
+    r.f.keyboard.io = 0x03;
+    r.f.keyboard.mitm = false;
+    let s = r.att();
+    let _ = r.h.l2_set_opts(s, 0, 2, 0);
+    r.run(3000);
+}
+
+/// (review 2) An IRK equal to another bonded device's IRK is refused (reason 0x0a), whatever
+/// started the pairing.
+#[test]
+fn le_irk_of_another_device_is_refused() {
+    let other: hci::Bdaddr = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+    let mut r = Rig::new();
+    r.power_on();
+    r.h.irks.push(host::Irk { addr: other, addr_ty: m::ADDR_LE_PUBLIC, val: [9; 16] });
+    r.f.keyboard.irk = Some([9; 16]);
+    let (st, _) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::AUTH_FAILED);
+    assert!(r.h.ltks.is_empty());
+    assert_eq!(r.h.irks.len(), 1);
+    assert!(r.h.log.iter().any(|l| l.contains("identity address refused")), "{:?}", r.h.log);
+    assert!(r.h.log.iter().any(|l| l.contains("reason 0x0a")), "{:?}", r.h.log);
+    // its own new IRK: taken
+    let mut r = Rig::new();
+    r.power_on();
+    r.h.irks.push(host::Irk { addr: other, addr_ty: m::ADDR_LE_PUBLIC, val: [9; 16] });
+    r.f.keyboard.irk = Some([8; 16]);
+    let (st, _) = r.pair_kbd(0x04, true);
+    assert_eq!(st, m::SUCCESS);
+    assert!(r.h.irks.iter().any(|k| k.val == [8; 16]));
+}
+
+/// (review 2) bluetoothd (CAP_NET_ADMIN) before other programs: the first ATT waiter picked is
+/// an admin socket; trusted connects are made first; an admin connect takes a link's ATT
+/// channel from an unprivileged holder (ECONNRESET), not the other way round.
+#[test]
+fn le_admin_sockets_come_first() {
+    let kb = fake::DEVICES[KBD].addr;
+    let open = |r: &mut Rig, admin: bool| {
+        let s = r.h.open(2, 5, 0, admin, false).unwrap();
+        r.h.l2_bind(s, 0, l2cap::CID_ATT, m::ADDR_LE_PUBLIC).unwrap();
+        s
+    };
+    // waiters: the unprivileged one asked first, the admin one gets the channel
+    let mut r = Rig::new();
+    r.power_on();
+    let (a, b) = (open(&mut r, false), open(&mut r, true));
+    assert_eq!(r.h.l2_connect_fixed(a, kb, m::ADDR_LE_RANDOM, l2cap::CID_ATT), Err(115));
+    assert_eq!(r.h.l2_connect_fixed(b, kb, m::ADDR_LE_RANDOM, l2cap::CID_ATT), Err(115));
+    r.run(300);
+    assert!(r.h.poll(b) & host::POLL_OUT != 0, "{:?}", r.h.log);
+    assert_eq!(r.h.take_error(a), 106, "EISCONN");
+    // an unprivileged holder on a link that is up: an admin connect takes the channel
+    let mut r = Rig::new();
+    r.power_on();
+    let a = open(&mut r, false);
+    assert_eq!(r.h.l2_connect_fixed(a, kb, m::ADDR_LE_RANDOM, l2cap::CID_ATT), Err(115));
+    r.run(300);
+    assert!(r.h.poll(a) & host::POLL_OUT != 0);
+    let c = open(&mut r, false);
+    assert_eq!(r.h.l2_connect_fixed(c, kb, m::ADDR_LE_RANDOM, l2cap::CID_ATT), Err(106), "unprivileged: EISCONN");
+    let b = open(&mut r, true);
+    assert_eq!(r.h.l2_connect_fixed(b, kb, m::ADDR_LE_RANDOM, l2cap::CID_ATT), Ok(()));
+    assert!(r.h.poll(a) & host::POLL_HUP != 0);
+    assert_eq!(r.h.take_error(a), 104, "ECONNRESET");
+    assert_eq!(r.h.l2_info(b).unwrap().state, host::L2State::Connected);
+    assert!(r.kbd_link().is_some(), "the link stays");
+    // an admin holder is not replaced by another admin socket
+    let d = open(&mut r, true);
+    assert_eq!(r.h.l2_connect_fixed(d, kb, m::ADDR_LE_RANDOM, l2cap::CID_ATT), Err(106));
+    // trusted connects first: an unprivileged connect to a device that is not there is being
+    // made, another waits; bluetoothd's to the keyboard is made next, before that one
+    let mut r = Rig::new();
+    r.power_on();
+    let (u1, u2, t) = (open(&mut r, false), open(&mut r, false), open(&mut r, true));
+    assert_eq!(r.h.l2_connect_fixed(u1, [1, 9, 9, 9, 9, 0xC9], m::ADDR_LE_RANDOM, l2cap::CID_ATT), Err(115));
+    assert_eq!(r.h.l2_connect_fixed(u2, [2, 9, 9, 9, 9, 0xC9], m::ADDR_LE_RANDOM, l2cap::CID_ATT), Err(115));
+    assert_eq!(r.h.l2_connect_fixed(t, kb, m::ADDR_LE_RANDOM, l2cap::CID_ATT), Err(115));
+    r.run(10_600);
+    assert!(r.kbd_link().is_some(), "the trusted connect went second: {:?}", r.h.log);
 }
 
 /// (review 1, M2) Secure Connections Only: a stored legacy key does not encrypt; the device
