@@ -294,8 +294,11 @@ impl Tree {
         let dir = self.dir(s, parent)?;
         if let Some(i) = self.existing(s, dir, name, kind)? {
             let a = s.getattr(i)?;
-            // A boot starts with root owning every node (the seat daemon hands some out)
-            if a.rdev == rdev && a.uid == 0 && a.gid == gid && a.mode & 0o777 == perm {
+            // A boot starts with root owning every node (the seat daemon hands some out).
+            // 24-T review 2: only the boot's first writing takes them back; later ones (each
+            // `linux ...` of the shell, device changes) keep the owner hydra-logind gave.
+            let owner_ok = a.uid == 0 || BOOTED.load(core::sync::atomic::Ordering::Acquire);
+            if a.rdev == rdev && owner_ok && a.gid == gid && a.mode & 0o777 == perm {
                 return Ok(());
             }
             s.unlink(dir, name.as_bytes())?;
@@ -305,6 +308,9 @@ impl Tree {
         Ok(())
     }
 }
+
+/// 24-T review 2: the device tree was written once this boot (see [`Tree::node_kind`]).
+pub static BOOTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Looks `path` up below directory `root`, following symbolic links up to 16 hops.
 ///
@@ -1674,6 +1680,7 @@ pub fn populate(root: &str) -> Result<(), &'static str> {
         crate::kprintln!("[devices] writing the device tree into {} failed at {}: errno {}", root, tree.at, -e);
         return Err("could not write the device tree");
     }
+    BOOTED.store(true, core::sync::atomic::Ordering::Release);
     // Access policies (Group D): the saved policy is enforced from the first setup on
     super::abac::boot_load(root);
     start_udev_control(root);
@@ -2898,8 +2905,9 @@ fn efivars_tree(t: &mut Tree, s: &mut ZfsServer, vars: Option<&[(String, Vec<u8>
 /// radios; as on Ubuntu (udev's `uaccess` tag on rfkill) the user of the active session gets
 /// it from hydra-logind (`grant_seat_devices`: the `G:uaccess` record below and the
 /// `/sys/dev/char/10:242` link it finds the node by), so the desktop's Bluetooth switch
-/// (BluezQt writes `/dev/rfkill`) works for them and for nobody else. Written at boot only
-/// (a rewrite would take the node back from the session's user).
+/// (BluezQt writes `/dev/rfkill`) works for them and for nobody else. Written with the other
+/// nodes at every `populate`; after the boot's first one an existing node keeps the owner
+/// hydra-logind gave it ([`BOOTED`]), and the Bluetooth tree's refresh never touches it.
 fn rfkill_node(t: &mut Tree, s: &mut ZfsServer) -> Result<(), i64> {
     t.node_mode(s, "/dev/rfkill", super::rfkill::RDEV, 0, 0o664)?;
     const MISC: &str = "/sys/devices/virtual/misc/rfkill";
