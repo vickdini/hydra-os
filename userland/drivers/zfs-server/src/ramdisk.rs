@@ -269,6 +269,10 @@ pub fn resume() -> Resume {
     if !full {
         // The rest of the pool is on the stick (if it is still there)
         disk.set_lower(Some(Box::new(Vdev::stick(total))));
+        // wave25 GL review 2: the stick the pool came from (not whatever answers now: none
+        // when not known)
+        let id = get(TS_STICK_ID);
+        disk.set_ident(if id != 0 { Some(id) } else { None });
     }
     // The label in RAM must be this pool's, its newest uberblock sound
     if let Err(e) = disk.check_resume(get(TS_POOL_GUID)) {
@@ -364,6 +368,11 @@ pub fn waiting() -> bool {
     now_ms() < NEXT_TRY.load(Ordering::Relaxed)
 }
 
+/// wave25 GL review 2: the stick's identity on the status page (for a restarted server).
+fn note_stick(server: &ZfsServer) {
+    set(TS_STICK_ID, server.dmu.spa.vdev.mem_disk().and_then(|d| d.ident()).unwrap_or(0));
+}
+
 /// The line while the copy waits for the pulled stick.
 const GONE_LINE: &str = "Put the USB stick back: Hydra is not yet wholly in memory";
 
@@ -395,6 +404,7 @@ fn start_background(server: &mut ZfsServer, disk: MemDisk, page: *mut u8, page_l
     let mut rep = PageReport { state: 0, mode: Mode::Full, logged: u64::MAX, fail: args.fail };
     match toram::Background::start(server, disk, &mut rep) {
         Ok(bg) => {
+            note_stick(server);
             text(TS_LINE, TS_TEXT_LEN, BG_LINE);
             bump();
             set_ram_info(false);
@@ -441,6 +451,8 @@ pub fn step(idle: bool) {
         toram::Step::Stalled(e) => {
             let gone = matches!(e, toram::BgError::Gone(_));
             let wait = if gone {
+                // (review 2: a failed read's backoff starts again once the stick is back)
+                BACKOFF.store(0, Ordering::Relaxed);
                 GONE_RETRY_MS
             } else {
                 let b = BACKOFF.load(Ordering::Relaxed);
@@ -662,6 +674,7 @@ pub fn start(server: &mut ZfsServer, args: &Args) {
     let fits = |mib: u64| toram::install_fits(ask, ram_mib, mib);
     match toram::run(server, mode, disk, &extra, &fits, &mut rep) {
         Ok(s) => {
+            note_stick(server);
             let held = server.dmu.spa.vdev.mem_disk().map_or(0, |d| d.held());
             set(TS_RAM_BYTES, held * 4096);
             set(TS_DONE, s.copied);

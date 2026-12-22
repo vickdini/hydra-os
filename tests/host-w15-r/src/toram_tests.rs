@@ -717,7 +717,8 @@ fn metadata_changes_stop_at_the_budget_and_every_commit_fits() {
 #[test]
 fn a_pulled_stick_fails_at_once_afterwards() {
     let _g = lock();
-    let stick = Stick::new();
+    // (review 2: a stick with a pool, so it is known again when back)
+    let (stick, _s) = stick_with_files();
     let ram = Ram::new();
     let mut d = ram.disk(false);
     // A stick shorter than the disk: a read past its end fails, but the stick answers, so

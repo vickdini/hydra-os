@@ -143,6 +143,32 @@ In `Background` (`zfs/toram.rs`) and `ramdisk::start_background`:
    writes and their `WRITTEN` marks are in the kept table) and starts the copy and check
    again. Blocks already in RAM are not read again.
 
+9. **Knowing the stick again** (review 2). A stick that answers after a pull is read only if
+   it is the pool's own:
+   - **usb-driver** gives the pool view to a disk set up later only on a live stick boot (the
+     supervisor's `live` word, from `bootdisk::live_stick`), and only when its pool partition
+     has the same unique GUID, the same size and the disk the same serial number
+     (`identity::may_readopt`). An installed system's pool on USB never moves to another
+     disk, so a `dd` clone plugged in later is never written.
+   - **zfs-server** keeps the stick's identity (`toram::stick_id`): FNV-1a of its label block
+     and its whole uberblock ring, taken when the pool came to run on the RAM disk. The
+     stick is never written in a copy mode, so the same stick gives the same value; a copy
+     of it that was booted since (a newer uberblock), another pool, or a blank disk (no
+     label) does not. The value is on the status page (`TS_STICK_ID`), so a restarted
+     server takes back only the same stick; when it is not known, no stick is taken.
+   - It is asked whenever reads were latched as failed and are to go on: the session's
+     reads (every 1024th refused read), the copy's reads (`read_lower`), the copy's wait
+     for the stick, the first step after *any* stall (a stick swapped during the 1 to 16 s
+     wait after a failed read), and every 2 s anyway (`VERIFY_EVERY_MS`, 33 blocks).
+   - The desktop's "Put the USB stick back" notice is replaced by "The USB stick is back"
+     when it returns. Notifications go through Qt's D-Bus in the hint's own process first
+     (`notify-send` and `gdbus` are programs read from the stick, which may be pulled just
+     then), then `gdbus` or `notify-send` (5 s each); only the stay-until-closed ones have
+     no timeout.
+10. **RAM nearly full:** `/run/hydra/toram` is written as `.toram.new` and renamed over the
+    old file. When the new file or the rename fails (ENOSPC), the new file is removed and the
+    file is written in place, so the notice still learns that the stick can go.
+
 The RAM disk's budget keeps room for the blocks still to copy (`MemDisk::set_reserve`), so the
 session's writes cannot take the slots the copy needs.
 
@@ -160,6 +186,7 @@ agree with it.
 | wait16 (`toram_wait`, as 15-R) | 16G (15295) | full, before the desktop | 9240 MiB in 135 s (68 MiB/s), check 2.6 s | 157 | ~169 | 154 | files, python3, konsole ok; desktop and Konsole ok |
 | bg16c (default) | 16G (15295) | full, in the background | 9306 MiB, done after 283 s (copy 279 s, check 4.1 s, 1 pass) | 20 | ~39 | 297 | the same; "You can now remove the USB stick" at 297 s, before the pull (screenshot) |
 | p90b (review 1: pulled at 90 %, back after 100 s) | 16G | full, background | pulled at 295 s; waited with "Put the USB stick back" (status file, kernel log, persistent notification); usb-driver gave the pool view back to the re-inserted stick; the copy went on at 395 s and was done at 427 s | 22 | | 427 | after the second pull: files, python3, konsole ok |
+| p90d (review 2: pulled at 90 %, back after 100 s; the stick with a fixed USB serial number) | 16G | full, background | pulled at 251 s; usb-driver gave the pool view back (same partition, size, serial; `live` word); zfs-server took the stick back (label and uberblock ring); "The USB stick is back" replaced the "put it back" notice (Qt D-Bus, same id), and the end notice replaced that; done at 377 s. (p90c, without a fixed serial: QEMU gave the re-inserted stick another serial, usb-driver refused it, the copy kept waiting: as meant; the VM script now sets the serial) | 21 | | 377 | after the second pull: files, python3, konsole ok |
 | bg16 (first pacing, fixed) | 16G | full, background | 330 s | 424 | | | the desktop was held back until the copy ended |
 | inst12 | 12G (11199) | install | 3413 MiB in 74 s (46 MiB/s) | 96 | ~114 | (never: install mode) | python3 ok; files outside the set EIO (expected); **the desktop froze** (see below); installer not reachable |
 | m8i (stick kept in) | 8G (7103) | install | 3413 MiB in 78 s | 99 | ~117 | (never) | not pulled: the installer installed to the blank disk in 232 s; the disk has 1 Hydra pool partition |
@@ -209,6 +236,20 @@ and `CONSOLE_CMD`):
    its window came up (screenshot `g4-inst2`).
    - The live window's "Install Hydra" button closed the window, but the installer did not
      appear in that run, and the console showed no error. The cause is not found yet.
+     Review 2 looked again:
+     - the click hit the button (screenshot `g4-before-install`);
+     - the launcher is `/usr/bin/hydra-install` (a Python script), and the desktop file is in
+       the install set;
+     - in install mode the hint quit as soon as its window closed, and the installer's
+       output went to /dev/null.
+
+     The hint now logs the click, the installer's pid and its exit status in
+     `~/.cache/hydra-live-hint.log`, and the installer's own output in
+     `~/.cache/hydra-install-start.log`. It stays running until the installer ends, and it
+     says so if the installer ended at once. The hint is built into the kernel
+     (`devices.rs` writes it at boot), so these changes ship with it. The `toram-list.sh`
+     additions (gdbus, notify-send, PyQt6 QtDBus) need the next stick build. After that,
+     check the button after a pull on the NUC, or in `toram_vm.sh INSTALL=1 PULL_AT=...`.
    - Starting the installer *before* the pull, which is what install mode tells the user to
      do, works (m8i and m6i installed to the blank disk).
 

@@ -413,9 +413,9 @@ struct Xhci {
     units: hydra_rt::blockunits::Units,
     /// Generation of the pool's disk when it was chosen.
     pool_generation: u32,
-    /// w25-l review: the unique GUID of the pool's partition (a live stick pulled and put back
-    /// gets its pool view again: `Xhci::readopt_pool`).
-    pool_part: Option<[u8; 16]>,
+    /// w25-l review: the pool's partition on a live stick (`live` word): a live stick pulled
+    /// and put back gets its pool view again (`Xhci::readopt_pool`, `identity::may_readopt`).
+    pool_part: Option<crate::identity::PoolStick>,
     // wave15 GU begin
     /// The Supported Protocol capabilities (which root ports are USB 3).
     protos: Vec<ports::Protocol>,

@@ -224,10 +224,15 @@ impl Tree {
             }
         }
         let tmp = alloc::format!("{}/.{}.new", parent, name);
-        self.file_bytes(s, &tmp, content, perm)?;
-        self.at = String::from(path);
         let tname = alloc::format!(".{}.new", name);
-        s.rename(dir, tname.as_bytes(), dir, name.as_bytes())?;
+        // (review 2: when the new file or the rename fails, e.g. no room in RAM for a second
+        // copy, the new file goes and the file is written in place as before)
+        let replaced = self.file_bytes(s, &tmp, content, perm).and_then(|()| s.rename(dir, tname.as_bytes(), dir, name.as_bytes()));
+        self.at = String::from(path);
+        if replaced.is_err() {
+            let _ = s.unlink(dir, tname.as_bytes());
+            return self.file_bytes(s, path, content, perm);
+        }
         self.changed = true;
         Ok(())
     }

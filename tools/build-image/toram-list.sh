@@ -23,6 +23,7 @@ progs=(
     /usr/sbin/sfdisk /usr/sbin/mkfs.fat /usr/bin/mtools /usr/bin/zstd /usr/bin/efibootmgr
     /usr/bin/lsblk /usr/sbin/blockdev /usr/bin/dbus-send /usr/bin/systemctl
     /usr/bin/bash /usr/bin/dash /usr/bin/env
+    /usr/bin/gdbus /usr/bin/notify-send
 )
 # Python's own library (the modules it reads, and lib-dynload's extension modules)
 PYLIB=$(/usr/bin/python3 -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])' 2>/dev/null)
@@ -91,9 +92,10 @@ elfs=()
 for p in "${progs[@]}"; do
     [ -e "$p" ] && echo "$p" && elfs+=("$p")
 done
-# PyQt6: the modules the installer imports (QtCore, QtGui, QtWidgets) and sip, not all of
+# PyQt6: the modules the installer imports (QtCore, QtGui, QtWidgets), the live hint's QtDBus
+# (its notifications after the pull; w25-l review 2) and sip, not all of
 # them (QtWebEngine alone would add hundreds of MiB)
-for f in /usr/lib/python3/dist-packages/PyQt6/{QtCore,QtGui,QtWidgets,sip}*.so; do
+for f in /usr/lib/python3/dist-packages/PyQt6/{QtCore,QtGui,QtWidgets,QtDBus,sip}*.so; do
     [ -e "$f" ] && echo "$f" && elfs+=("$f")
 done
 for f in "${loaded[@]}"; do

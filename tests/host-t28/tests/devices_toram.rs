@@ -29,5 +29,14 @@ fn the_toram_file_is_replaced_whole() {
     assert_ne!(second, first, "replaced by a rename, not rewritten in place");
     assert_eq!(fs_node(&path).unwrap().data, b"mode=full\nstate=active\nstick_removable=1\n");
     assert!(fs_lookup(&format!("{R}/run/hydra/.toram.new")).is_none());
+    // review 2: RAM nearly full: the rename fails (ENOSPC); the file still says what is new and
+    // nothing is left beside it
+    fake::with_fs(|fs| fs.fail.push(("rename", -28)));
+    *TEST_RUN_FILE.lock() = Some(b"mode=full\nstate=copying\nstick_removable=0\n".to_vec());
+    let r = devices::populate(R);
+    fake::with_fs(|fs| fs.fail.clear());
+    r.expect("populate");
+    assert_eq!(fs_node(&path).unwrap().data, b"mode=full\nstate=copying\nstick_removable=0\n");
+    assert!(fs_lookup(&format!("{R}/run/hydra/.toram.new")).is_none(), "the new file is gone");
     *TEST_RUN_FILE.lock() = None;
 }

@@ -96,61 +96,108 @@ keep.setDefault(True)
 
 
 def start_installer():
-    subprocess.Popen(["/usr/bin/hydra-install"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
+    # w25-l review 2: what happened goes to the log (the installer's own output to
+    # ~/.cache/hydra-install-start.log), and this program stays until the installer has
+    # ended, saying so if it ended at once (a click after the stick was pulled did nothing
+    # visible in a VM run of 2026-12-22)
+    print(time.ctime(), "Install Hydra clicked", file=log, flush=True)
+    try:
+        out = open(os.path.join(log_dir, "hydra-install-start.log"), "a")
+        p = subprocess.Popen(["/usr/bin/hydra-install"], stdin=subprocess.DEVNULL, stdout=out,
+                             stderr=out, start_new_session=True)
+    except OSError as e:
+        print(time.ctime(), "the installer did not start:", e, file=log, flush=True)
+        text.setText("The installer did not start (" + str(e) + ").")
+        return
+    print(time.ctime(), "installer started: pid", p.pid, file=log, flush=True)
+    t0 = time.monotonic()
     w.accept()
+    app.setQuitOnLastWindowClosed(False)
+
+    def look():
+        r = p.poll()
+        if r is None:
+            return
+        start_installer.timer.stop()
+        print(time.ctime(), "installer ended:", r, file=log, flush=True)
+        if r != 0 and time.monotonic() - t0 < 20:
+            tell("The installer did not start",
+                 "It ended at once (status %d); what it said is in ~/.cache/hydra-install-start.log." % r,
+                 "dialog-error")
+        if not timer.isActive():
+            QTimer.singleShot(30000, app.quit)
+
+    start_installer.timer = QTimer()
+    start_installer.timer.timeout.connect(look)
+    start_installer.timer.start(2000)
+
+
+def keep_trying():
+    print(time.ctime(), "Keep trying clicked", file=log, flush=True)
+    w.reject()
 
 
 install.clicked.connect(start_installer)
-keep.clicked.connect(w.reject)
+keep.clicked.connect(keep_trying)
 
 
 # wave25 GL: while the copy goes on behind the desktop, this program stays (also after the
 # window is closed) and says when it ends: a desktop notification ("You can now remove the
 # USB stick"), and a small window too if the notification service does not answer
-def notify(title, body, icon, persistent=False):
-    """A desktop notification (org.freedesktop.Notifications, Plasma's): notify-send or gdbus
-    if there, else Qt's D-Bus; whether one was accepted. `persistent`: it stays until closed
-    (wave25 GL review)."""
+def notify(title, body, icon, persistent=False, replaces=0):
+    """A desktop notification (org.freedesktop.Notifications, Plasma's): its id, -1 when
+    shown with its id not known, 0 when none was accepted. `persistent`: it stays until
+    closed (wave25 GL review); `replaces`: the id of one it takes the place of. Review 2:
+    Qt's D-Bus first (in this process: notify-send and gdbus are programs read from the
+    stick, which may be pulled just now), then gdbus or notify-send if there (5 s each)."""
+    expire = 0 if persistent else -1
+    try:
+        from PyQt6.QtCore import QMetaType, QVariant
+        from PyQt6.QtDBus import QDBus, QDBusConnection, QDBusMessage
+        m = QDBusMessage.createMethodCall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                                          "org.freedesktop.Notifications", "Notify")
+        rid = QVariant(max(int(replaces), 0))
+        rid.convert(QMetaType(QMetaType.Type.UInt.value))
+        acts = QVariant([])
+        acts.convert(QMetaType(QMetaType.Type.QStringList.value))
+        m.setArguments(["Hydra", rid, icon, title, body, acts, {}, expire])
+        r = QDBusConnection.sessionBus().call(m, QDBus.CallMode.Block, 5000)
+        if r.type() == QDBusMessage.MessageType.ReplyMessage:
+            nid = int(r.arguments()[0]) if r.arguments() else 0
+            print(time.ctime(), "notification: qtdbus id", nid, file=log, flush=True)
+            return nid or -1
+        print(time.ctime(), "notification: qtdbus", r.errorMessage(), file=log, flush=True)
+    except Exception as e:
+        print(time.ctime(), "notification: qtdbus", e, file=log, flush=True)
     import shutil
     cmds = []
-    if shutil.which("notify-send"):
-        urgency = "--urgency=critical" if persistent else "--urgency=normal"
-        cmds.append(["notify-send", "--app-name=Hydra", "--icon=" + icon, urgency, "--expire-time=0", title, body])
     if shutil.which("gdbus"):
         cmds.append(["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications",
                      "--object-path", "/org/freedesktop/Notifications",
                      "--method", "org.freedesktop.Notifications.Notify",
-                     "Hydra", "0", icon, title, body, "[]", "{}", "0"])
+                     "Hydra", str(max(int(replaces), 0)), icon, title, body, "[]", "{}", str(expire)])
+    if shutil.which("notify-send"):
+        urgency = "--urgency=critical" if persistent else "--urgency=normal"
+        c = ["notify-send", "--app-name=Hydra", "--icon=" + icon, urgency]
+        if persistent:
+            c.append("--expire-time=0")
+        cmds.append(c + [title, body])
     for c in cmds:
         try:
-            r = subprocess.run(c, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
-            print(time.ctime(), "notification:", c[0], r.returncode, r.stderr[:200], file=log, flush=True)
+            r = subprocess.run(c, stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+            print(time.ctime(), "notification:", c[0], r.returncode, r.stdout[:40], r.stderr[:200], file=log, flush=True)
             if r.returncode == 0:
-                return True
+                # (gdbus prints "(uint32 7,)")
+                digits = "".join(ch for ch in r.stdout.decode(errors="replace").split(" ")[-1] if ch.isdigit())
+                return int(digits) if c[0] == "gdbus" and digits else -1
         except (OSError, subprocess.SubprocessError) as e:
             print(time.ctime(), "notification:", c[0], e, file=log, flush=True)
-    try:
-        from PyQt6.QtCore import QMetaType, QVariant
-        from PyQt6.QtDBus import QDBusConnection, QDBusMessage
-        m = QDBusMessage.createMethodCall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
-                                          "org.freedesktop.Notifications", "Notify")
-        rid = QVariant(0)
-        rid.convert(QMetaType(QMetaType.Type.UInt.value))
-        acts = QVariant([])
-        acts.convert(QMetaType(QMetaType.Type.QStringList.value))
-        m.setArguments(["Hydra", rid, icon, title, body, acts, {}, 0])
-        r = QDBusConnection.sessionBus().call(m)
-        ok = r.type() == QDBusMessage.MessageType.ReplyMessage
-        print(time.ctime(), "notification: qtdbus", "ok" if ok else r.errorMessage(), file=log, flush=True)
-        return ok
-    except Exception as e:
-        print(time.ctime(), "notification: qtdbus", e, file=log, flush=True)
-        return False
+    return 0
 
 
-def tell(title, body, icon, persistent=False):
-    shown = notify(title, body, icon, persistent)
+def tell(title, body, icon, persistent=False, replaces=0):
+    """A notification (or a small window); the notification's id (0: none)."""
+    shown = notify(title, body, icon, persistent, replaces)
     if w.isVisible():
         text.setText(where_text(read_toram()) + REST)
     elif not shown:
@@ -159,6 +206,7 @@ def tell(title, body, icon, persistent=False):
         m.setWindowIcon(QIcon.fromTheme(icon))
         m.show()
         tell.box = m
+    return shown
 
 
 def watch():
@@ -177,9 +225,13 @@ def watch():
         watch.gone = gone
         print(time.ctime(), "toram: stick gone" if gone else "toram: stick back", file=log, flush=True)
         if gone:
-            tell("Put the USB stick back",
-                 "It was pulled before Hydra was wholly in memory. The copy goes on when it is back; "
-                 "until then some programs may not start.", "dialog-warning", True)
+            watch.notice = tell("Put the USB stick back",
+                                "It was pulled before Hydra was wholly in memory. The copy goes on when it is back; "
+                                "until then some programs may not start.", "dialog-warning", True)
+        else:
+            # (review 2: in place of the "put it back" notice, which stayed until closed)
+            watch.notice = tell("The USB stick is back", "Copying Hydra into memory goes on.",
+                                "drive-removable-media", replaces=watch.notice)
     if copying(t):
         if w.isVisible():
             text.setText(where_text(t) + REST)
@@ -189,17 +241,18 @@ def watch():
     if t.get("stick_removable") == "1":
         tell("You can now remove the USB stick",
              "Hydra runs from this computer's memory. What you change is lost when it is switched off.",
-             "drive-removable-media")
+             "drive-removable-media", replaces=watch.notice)
     else:
         tell("Keep the USB stick in",
              "Hydra could not be copied into memory: it goes on running from the USB stick.",
-             "dialog-warning")
+             "dialog-warning", replaces=watch.notice)
     if not w.isVisible():
         QTimer.singleShot(30000, app.quit)
 
 
 watch.bad = 0
 watch.gone = False
+watch.notice = 0
 from PyQt6.QtCore import QTimer
 timer = QTimer()
 if copying(toram):

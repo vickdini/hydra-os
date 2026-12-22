@@ -311,7 +311,7 @@ impl Xhci {
     /// same size), the pool view goes to it, so the live session's copy into RAM can go on
     /// (zfs-server checks the stick's label too before it reads on).
     fn readopt_pool(&mut self, disk: usize) {
-        let (Some(old), Some(want)) = (self.units.pool, self.pool_part) else { return };
+        let (Some(_), Some(want)) = (self.units.pool, self.pool_part) else { return };
         if self.pool_disk().is_some() {
             return;
         }
@@ -319,10 +319,14 @@ impl Xhci {
         let Some(p) = t.by_type(&blockunits::gpt::HYDRA_POOL_TYPE) else { return };
         let base = p.start.div_ceil(BLOCK as u64);
         let v = PoolView { disk, base, blocks: ((p.start + p.len) / BLOCK as u64).saturating_sub(base) };
-        if p.part_guid != want || v.blocks != old.blocks {
+        let Some(di) = self.disk_dev(disk) else { return };
+        // w25-l review 2: only on a live stick (`pool_part` is set only then), and the same
+        // partition, size and serial number
+        let got = crate::identity::PoolStick { part: p.part_guid, blocks: v.blocks, serial: self.msd(di).serial };
+        if !crate::identity::may_readopt(true, &want, &got) {
+            println!("[usb-driver] USB disk {} is not the pool's stick: the pool view stays away", disk);
             return;
         }
-        let Some(di) = self.disk_dev(disk) else { return };
         self.units = Units { pool: Some(v) };
         self.pool_generation = self.msd(di).generation;
         println!("[usb-driver] the pool's stick is back: partition {} of USB disk {}", p.number, disk);
@@ -870,8 +874,14 @@ impl Xhci {
         }
         if let Some(v) = self.units.pool {
             self.pool_generation = self.disk_dev(v.disk).map_or(0, |di| self.msd(di).generation);
-            // w25-l review: which partition, to know the stick again (`readopt_pool`)
-            self.pool_part = blockunits::table(self, v.disk).and_then(|t| t.by_type(&blockunits::gpt::HYDRA_POOL_TYPE).map(|p| p.part_guid));
+            // w25-l review: which partition, to know the stick again (`readopt_pool`); review 2:
+            // only on a live stick (the supervisor's `live` word)
+            let serial = self.disk_dev(v.disk).map(|di| self.msd(di).serial);
+            self.pool_part = match (args.contains(&"live"), serial) {
+                (true, Some(serial)) => blockunits::table(self, v.disk)
+                    .and_then(|t| t.by_type(&blockunits::gpt::HYDRA_POOL_TYPE).map(|p| crate::identity::PoolStick { part: p.part_guid, blocks: v.blocks, serial })),
+                _ => None,
+            };
         }
     }
 

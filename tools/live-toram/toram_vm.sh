@@ -88,7 +88,7 @@ rm -f "$R$W/work/esp-$NAME.img"
 # The VM (in a VM slot), in control mode: steps are files in ctl-NAME
 cp "$TREE/tools/hydra_run.py" "$TREE/tools/ppm2png.py" "$R$W/"
 T0=$(date +%s)
-chroot $R /usr/local/bin/vmslot /bin/bash -c "cd $W && HYDRA_QEMU_EXTRA='-drive if=none,id=stk,format=qcow2,file=$STICK -device usb-storage,bus=xhci.0,drive=stk,id=stick,removable=on -qmp unix:$W/qmp-$NAME.sock,server,nowait' timeout 5400 python3 hydra_run.py --accel kvm --smp 2 --mem $MEM --shared-host --usb --no-cd --disk $DISK --disk-bus ahci --efivars $W/$NAME-vars.fd --log $W/out/$NAME.log --no-cancel --login= --boot-wait 300 --wait 3000 --control $W/ctl-$NAME > $W/out/$NAME.harness.txt 2>&1" &
+chroot $R /usr/local/bin/vmslot /bin/bash -c "cd $W && HYDRA_QEMU_EXTRA='-drive if=none,id=stk,format=qcow2,file=$STICK -device usb-storage,bus=xhci.0,drive=stk,id=stick,removable=on,serial=HYDRASTICK0001 -qmp unix:$W/qmp-$NAME.sock,server,nowait' timeout 5400 python3 hydra_run.py --accel kvm --smp 2 --mem $MEM --shared-host --usb --no-cd --disk $DISK --disk-bus ahci --efivars $W/$NAME-vars.fd --log $W/out/$NAME.log --no-cancel --login= --boot-wait 300 --wait 3000 --control $W/ctl-$NAME > $W/out/$NAME.harness.txt 2>&1" &
 VMPID=$!
 # (the slot may be busy: the clock starts when QEMU writes its log)
 for i in $(seq 1 3600); do [ -s "$LOG" ] && break; kill -0 $VMPID 2>/dev/null || break; sleep 1; done
@@ -166,7 +166,7 @@ if [ -z "$copied" ] && has "toram: copying in the background"; then
         clean | sed -n '/^GONE-CHK-BEGIN/,/^GONE-CHK-END/p' | grep -q "^stick_gone=1" && note gone_seen ok || note gone_seen FAILED
         has "toram: the background copy waits for the USB stick" && note gone_logged ok || note gone_logged FAILED
         qmp "{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"drive_add 0 if=none,id=stk2,format=qcow2,file=$STICK\"}}" \
-            '{"execute":"device_add","arguments":{"driver":"usb-storage","bus":"xhci.0","drive":"stk2","id":"stick","removable":true}}' && note reinserted_s "$(since)"
+            '{"execute":"device_add","arguments":{"driver":"usb-storage","bus":"xhci.0","drive":"stk2","id":"stick","removable":true,"serial":"HYDRASTICK0001"}}' && note reinserted_s "$(since)"
     fi
     for i in $(seq 1 $WAIT_COPY); do
         has "toram: the background copy is done|toram: the background copy is given up" && break

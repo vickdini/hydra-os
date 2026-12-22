@@ -891,5 +891,12 @@ Design and measurements: `docs/live-toram.md`.
   `TS_STICK_GONE`. usb-driver (`storage.rs` `readopt_pool`, `main.rs` field `pool_part`): the
   pool view goes back to a re-inserted stick with the same pool partition GUID and size.
   `tools/build-image/toram-list.sh`: desktop paths for install mode (next stick build).
+- Review 2: `src/task/supervisor.rs` `usb_args()` adds the word `live` on a live stick boot
+  (`bootdisk::live_stick`); usb-driver re-adopts a pulled pool stick only then, with the same
+  partition GUID, size and serial (`identity.rs` `PoolStick`, `may_readopt`; host-w16-m test).
+  `fsproto.rs`: `TS_STICK_ID` (152): zfs-server's `toram::stick_id` (label + uberblock ring
+  hash) for a restarted server. `devices.rs` `file_bytes_replace`: on a failed write or
+  rename, `.toram.new` is unlinked and the file written in place. `toram-list.sh`: gdbus,
+  notify-send, PyQt6 QtDBus.
 - Merge: the lead should run IREP (installer e2e) as usual; 25-L ran the installer after a stick
   pull in `toram_vm.sh INSTALL=1` instead (IREP writes into E:\os\scratch).

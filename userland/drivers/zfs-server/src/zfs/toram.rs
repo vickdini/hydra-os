@@ -335,6 +335,11 @@ pub struct MemDisk {
     clean: u64,
     /// Where the next look for a clean block to give up starts.
     evict_at: u64,
+    /// wave25 GL review 2: the stick's identity ([`stick_id`]: its label and uberblock ring
+    /// when the pool came to run on this disk): a stick that answers again after it was
+    /// pulled is read only if it is the same ([`MemDisk::lower_ours`]); `None`: not known,
+    /// none is taken.
+    ident: Option<u64>,
 }
 
 /// wave25 GL: the slot + 1 bits of a block table entry.
@@ -353,6 +358,29 @@ fn lower_answers(l: &Vdev) -> bool {
     l.read(0, &mut b).is_ok()
 }
 
+/// wave25 GL review 2: a stick's identity: FNV-1a (64-bit, never 0) of its first block (the
+/// pool's label) and its uberblock ring as the label places it. The stick is never written
+/// while the pool runs on the RAM disk (the session's writes stay in RAM), so the same
+/// stick gives the same value; a copy of it that was used since (a newer uberblock), or
+/// another pool, does not. `None` when it does not answer or holds no valid label.
+pub fn stick_id(l: &Vdev) -> Option<u64> {
+    let mut b = vec![0u8; BS];
+    l.read(0, &mut b).ok()?;
+    // SAFETY: the label is at the start of block 0
+    let label: VdevLabel = unsafe { core::ptr::read_unaligned(b.as_ptr() as *const VdevLabel) };
+    if !label.is_valid() || label.ub_count == 0 || label.ub_count > UBERBLOCK_RING || label.ub_start == 0 {
+        return None;
+    }
+    let mut ring = vec![0u8; label.ub_count as usize * BS];
+    l.read(label.ub_start, &mut ring).ok()?;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &c in b.iter().chain(ring.iter()) {
+        h ^= c as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(h | 1)
+}
+
 // SAFETY: the memory is this server's own mapping, used by the one thread holding the pool
 unsafe impl Send for MemDisk {}
 
@@ -363,7 +391,7 @@ impl MemDisk {
     /// # Safety
     /// Both stay mapped and are used by nothing else while the disk is.
     pub unsafe fn new(table: *mut u32, data: *mut u8, total: u64, full: bool) -> Self {
-        Self { table, data, total, next: 0, free: Vec::new(), full, lower: None, limit: total, lower_failed: core::cell::Cell::new(false), lower_refused: core::cell::Cell::new(0), reserve: 0, evict: false, clean: 0, evict_at: 0 }
+        Self { table, data, total, next: 0, free: Vec::new(), full, lower: None, limit: total, lower_failed: core::cell::Cell::new(false), lower_refused: core::cell::Cell::new(0), reserve: 0, evict: false, clean: 0, evict_at: 0, ident: None }
     }
 
     /// The RAM disk a previous instance of the server left (its table filled): the free
@@ -403,9 +431,48 @@ impl MemDisk {
         self.full
     }
 
-    /// Puts the stick below (install mode reads the blocks not in RAM from it).
+    /// Puts the stick below (install mode reads the blocks not in RAM from it). wave25 GL
+    /// review 2: the first stick put below gives the identity ([`stick_id`]) unless
+    /// [`MemDisk::set_ident`] gave one (a restarted server's, from the status page).
     pub fn set_lower(&mut self, lower: Option<Box<Vdev>>) {
         self.lower = lower;
+        if self.ident.is_none() {
+            self.ident = self.lower.as_deref().and_then(stick_id);
+        }
+    }
+
+    /// wave25 GL review 2: the stick's identity as known before ([`stick_id`]).
+    pub fn set_ident(&mut self, id: Option<u64>) {
+        self.ident = id;
+    }
+
+    /// wave25 GL review 2: the stick's identity ([`stick_id`]), if known.
+    pub fn ident(&self) -> Option<u64> {
+        self.ident
+    }
+
+    /// wave25 GL review 2: whether `l` is the stick the pool came from (answers, with the
+    /// same label and uberblock ring); never when that is not known.
+    fn lower_ours(&self, l: &Vdev) -> bool {
+        self.ident.is_some() && stick_id(l) == self.ident
+    }
+
+    /// wave25 GL review 2: asks whether the stick below is there and is the pool's
+    /// ([`MemDisk::lower_ours`]): reads from it go on if so ([`BgError::Gone`] and refused
+    /// reads otherwise).
+    pub fn verify_lower(&mut self) -> Result<(), BgError> {
+        let Some(l) = self.lower.as_deref() else { return Err(BgError::Bad(String::from("there is no stick below the RAM disk"))) };
+        let why = if !lower_answers(l) {
+            "the USB stick does not answer (pulled)"
+        } else if !self.lower_ours(l) {
+            "a disk answers that is not this USB stick (its label or uberblocks differ)"
+        } else {
+            self.lower_failed.set(false);
+            self.lower_refused.set(0);
+            return Ok(());
+        };
+        self.set_lower_failed();
+        Err(BgError::Gone(String::from(why)))
     }
 
     /// wave15 GR: the most slots this disk may hand out ([`slot_limit`]; at most its blocks).
@@ -567,8 +634,9 @@ impl MemDisk {
     pub fn read_lower(&self, first: u64, part: &mut [u8]) -> Result<(), BgError> {
         let l = self.lower.as_deref().ok_or_else(|| BgError::Bad(String::from("there is no stick below the RAM disk")))?;
         if self.lower_failed.get() {
-            if !lower_answers(l) {
-                return Err(BgError::Gone(String::from("the USB stick does not answer (pulled)")));
+            // (review 2: back only if it is the pool's stick)
+            if !self.lower_ours(l) {
+                return Err(BgError::Gone(String::from("the USB stick does not answer (pulled), or another disk answers in its place")));
             }
             self.lower_failed.set(false);
         }
@@ -607,7 +675,7 @@ impl MemDisk {
     /// The slot of a clean block given up for a write (while [`MemDisk::keep_clean`] and the
     /// stick is below: the block reads from the stick again).
     fn evict_clean(&mut self) -> Option<u64> {
-        if !self.evict || self.lower.is_none() || self.total == 0 {
+        if self.clean == 0 || !self.evict || self.lower.is_none() || self.total == 0 {
             return None;
         }
         for k in 0..self.total {
@@ -678,7 +746,8 @@ impl MemDisk {
                     if self.lower_failed.get() {
                         let n = self.lower_refused.get() + 1;
                         self.lower_refused.set(n % LOWER_RECHECK);
-                        if n < LOWER_RECHECK || !lower_answers(l) {
+                        // (wave25 GL review 2: back only if it is the pool's stick)
+                        if n < LOWER_RECHECK || !self.lower_ours(l) {
                             return Err(LOWER_GONE);
                         }
                         self.lower_failed.set(false);
@@ -1426,12 +1495,18 @@ pub struct Background {
     pub passes: u32,
     /// wave25 GL review: failed reads of an answering stick in a row.
     read_fails: u32,
-    /// wave25 GL review: the stick's first block (its label) as at the start: a stick that
-    /// answers again after it was pulled must be this one (empty: not known).
-    label: Vec<u8>,
-    /// The stick did not answer at the last step.
+    /// The stick did not answer at the last step (or another disk answered).
     gone: bool,
+    /// wave25 GL review 2: the last step stalled (a failed read): the next one asks first
+    /// whether the stick is still the pool's (it may have been swapped meanwhile).
+    verify: bool,
+    /// wave25 GL review 2: when (ms) the stick is asked again anyway ([`VERIFY_EVERY_MS`]).
+    verify_at: u64,
 }
+
+/// wave25 GL review 2: how often (ms) a background copy asks whether the stick below is
+/// still the pool's ([`MemDisk::verify_lower`]: its label and uberblock ring, 33 blocks).
+pub const VERIFY_EVERY_MS: u64 = 2000;
 
 /// The most passes over the trees ([`Background`]); what they miss is read back.
 pub const MAX_PASSES: u32 = 64;
@@ -1471,14 +1546,10 @@ impl Background {
             rewalk: false,
             passes: 0,
             read_fails: 0,
-            label: {
-                let mut b = vec![0u8; BS];
-                match server.dmu.spa.vdev.mem_disk().map(|d| d.read_lower(0, &mut b)) {
-                    Some(Ok(())) => b,
-                    _ => Vec::new(),
-                }
-            },
             gone: false,
+            // (review 2: asked at the first step: a restarted server's stick may be another)
+            verify: true,
+            verify_at: 0,
         }
     }
 
@@ -1497,19 +1568,24 @@ impl Background {
     /// Does up to `budget` units of work (a unit: a run of up to [`COPY_RUN`] blocks copied or
     /// read back, or 64 blocks checked).
     pub fn step(&mut self, server: &mut super::server::ZfsServer, budget: u32, r: &mut dyn Report) -> Step {
-        if self.gone {
-            // wave25 GL review: back? And this stick (its label as at the start)?
-            let mut b = vec![0u8; BS];
-            let Some(mem) = server.dmu.spa.vdev.mem_disk() else { return Step::Failed(BgError::Bad(String::from("the pool no longer runs on the RAM disk"))) };
-            match mem.read_lower(0, &mut b) {
-                Ok(()) if self.label.is_empty() || b == self.label => self.gone = false,
+        // wave25 GL review: back after a pull? review 2: and the pool's stick (its label and
+        // uberblock ring: `MemDisk::verify_lower`)? Asked too after any stall (a stick swapped
+        // during the wait after a failed read) and every `VERIFY_EVERY_MS`.
+        let now = r.now_ms();
+        if self.gone || self.verify || now >= self.verify_at {
+            self.verify_at = now + VERIFY_EVERY_MS;
+            let Some(mem) = server.dmu.spa.vdev.mem_disk_mut() else { return Step::Failed(BgError::Bad(String::from("the pool no longer runs on the RAM disk"))) };
+            match mem.verify_lower() {
                 Ok(()) => {
-                    if let Some(m) = server.dmu.spa.vdev.mem_disk_mut() {
-                        m.set_lower_failed();
-                    }
-                    return Step::Stalled(BgError::Gone(String::from("a disk answers that is not this USB stick")));
+                    self.gone = false;
+                    self.verify = false;
                 }
-                Err(e) => return Step::Stalled(e),
+                Err(e @ BgError::Gone(_)) => {
+                    self.gone = true;
+                    self.read_fails = 0;
+                    return Step::Stalled(e);
+                }
+                Err(e) => return Step::Failed(e),
             }
         }
         match self.work(server, budget, r) {
@@ -1520,9 +1596,11 @@ impl Background {
             }
             Err(e @ BgError::Gone(_)) => {
                 self.gone = true;
+                self.read_fails = 0;
                 Step::Stalled(e)
             }
             Err(e @ BgError::Read(_)) => {
+                self.verify = true;
                 self.read_fails += 1;
                 if self.read_fails >= READ_STALLS {
                     Step::Failed(e)
