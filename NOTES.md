@@ -777,3 +777,8 @@ Wave 25, group 25-W: PMKSA caching and Wi-Fi step W6 (power save, roaming, count
   - hydra-nm retries the country request with back-off (5 s doubling up to 5 min) and records it only on success or EBUSY.
   - regd.rs and THIRD-PARTY.md now agree on where the channel rules come from (wireless-regdb reading).
   - Shared test file: `tests/host-w20-w/src/model.rs` has `tx_stuck`, and FIFOPAGE free counts read as drained.
+- Review 2 (25-W):
+  - `Bus::wait_out` is a new Bus method: UsbBus counts accepted bulk OUT transfers and the OUT completions of every `MSG_USBDEV_POLL`; the counts reset per adapter. The host model has `out_pending`/`out_waits`.
+  - `tx_drained` waits for the completions, then needs 2 empty polls after a 20 ms step.
+  - The gateway check is an RFC 5227 probe that must be answered from the router's MAC. `Lease` has `gw_mac`; ACKs need a snooped request xid; `dhcp_ack` validation is stricter.
+  - A roam without a lease takes a new generation. A pmksa_miss without a passphrase drops the BSSID's entries (`Cache::remove_bssid`).

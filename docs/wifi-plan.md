@@ -1247,11 +1247,16 @@ glue in `src/link.rs` and `src/main.rs`. `pmksa.rs` and `roam.rs` are Hydra's ow
     5 minutes;
   - a roam or a good signal resets it.
 - **How it scans.** For each channel the country allows (passive ones too), except ours:
-  - tell the AP we sleep (a Null frame with PM=1), and wait until the chip's TX queues
-    are empty (`Chip::tx_drained`, rtw88's `__rtw_mac_flush_prio_queue`: every 20 ms, at
-    most 100 ms; mac80211 flushes too). If they do not empty, the scan stops ("roaming:
-    background scan stopped before channel N: the TX queues did not drain in 100 ms"), a
-    PM=0 Null frame follows, and the radio never leaves;
+  - tell the AP we sleep (a Null frame with PM=1), then make sure it left the chip
+    (`Chip::tx_drained`; mac80211 flushes too). Review 2:
+    1. usb-driver must report every bulk OUT transfer finished (`Bus::wait_out`, the OUT
+       counts of `MSG_USBDEV_POLL`, at most 100 ms);
+    2. after a 20 ms step, the chip's TX queues must read empty twice in a row (rtw88's
+       `__rtw_mac_flush_prio_queue`; every 20 ms, at most 5 polls).
+
+    Otherwise the scan stops ("roaming: background scan stopped before channel N: the frames
+    were not seen leaving the chip ..."), a PM=0 Null frame follows, and the radio never
+    leaves;
   - leave our channel; outgoing frames are held, up to 64, and sent on return;
   - listen 120 ms (RCR in scan mode; no probe requests);
   - come back for 300 ms: a Null frame with PM=0 fetches the AP's buffered data, then the
@@ -1271,15 +1276,27 @@ glue in `src/link.rs` and `src/main.rs`. `pmksa.rs` and `roam.rs` are Hydra's ow
   3. a cached PMKSA (15.1) skips SAE; otherwise SAE/PSK runs as usual.
 
   net-server sees the same generation, so the DHCP lease is kept (same network, same router).
-  **Gateway check (review 1).** The driver remembers our address and the router from the
-  DHCP ACKs it delivers (snooped; nothing else is kept). Once a roam's port is open, it
-  asks the gateway with ARP: 3 requests 300 ms apart.
+  **Gateway check (reviews 1 and 2).** The driver remembers our address and the router
+  from the DHCP ACKs it delivers (snooped; nothing else is kept).
+  - An ACK counts only if it answers one of net-server's last 4 requests (its xid).
+  - It must pass strict checks: IPv4 header length, no fragment, the total and UDP lengths,
+    options bounded by the UDP length, the first router option, no 0.0.0.0,
+    255.255.255.255, our own or a multicast address.
+  - The router's MAC address comes from the ACK when the router sent it itself, or else
+    from the router's own ARP packets (Ethernet source = ARP sender).
+
+  Once a roam's port is open, the driver asks the gateway with an RFC 5227 ARP probe:
+  sender address 0.0.0.0, so the old address is not announced and no cache is touched. It
+  goes to the router's MAC address when known, 3 probes 300 ms apart. Only a reply from the
+  router's MAC address to ours counts.
   - An answer within 1 s: "roaming: the gateway A.B.C.D answered: the same network, the
     DHCP lease stays".
   - No answer: the generation moves and net-server takes a fresh DHCP lease ("... did not
     answer ARP after the roam: another network behind this SSID? a fresh DHCP lease"). This
     covers an extender with its own subnet.
-  - Without a known lease (a static address) there is no check.
+  - Without a snooped lease (review 2), the roam is not trusted to keep one: "roaming: no
+    DHCP lease seen on this network to check the gateway with: a fresh DHCP lease after the
+    roam", and a new generation follows.
   Log line: "roaming: AA:.. (-75 dBm) to BB:.. (-52 dBm) on channel 36". After a scan with no
   roam: "roaming: no clearly better access point (...)".
 - **Knob and status.**
@@ -1407,6 +1424,14 @@ glue in `src/link.rs` and `src/main.rs`. `pmksa.rs` and `roam.rs` are Hydra's ow
 
 ### 15.8 Tests
 
+- **Review 2** added 5 tests (41 in all):
+  - DHCP ACK validation;
+  - an ACK needs our xid, and where the router's MAC address comes from;
+  - a roam without a lease takes a fresh one;
+  - the drain waits for the bulk transfers, then two empty polls;
+  - a PMKSA miss without a passphrase drops the entry.
+
+  The probe and reply rules were added to the gateway tests.
 - **Review 1** added 7 tests to `tests/host-w25-w` (36 in all): PMKSA strikes and the
   fixed slots; one failure keeping the entry for a retry; a PMKSA miss during a roam (a new
   generation, an association rather than a reassociation, roaming not held back); no scan

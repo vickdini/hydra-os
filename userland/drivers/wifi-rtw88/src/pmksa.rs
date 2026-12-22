@@ -182,6 +182,11 @@ impl Cache {
         self.drop_if(|e| e.bssid == *bssid && e.ssid == s) != 0
     }
 
+    /// Drops every entry of `bssid`, whatever its SSID (review 2).
+    pub fn remove_bssid(&mut self, bssid: &[u8; 6]) -> usize {
+        self.drop_if(|e| e.bssid == *bssid)
+    }
+
     /// Drops every entry of `ssid` (`wifi disconnect`: the password is forgotten).
     pub fn forget_ssid(&mut self, ssid: &[u8]) {
         let s = h16(ssid);

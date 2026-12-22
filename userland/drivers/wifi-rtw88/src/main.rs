@@ -88,7 +88,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use hydra_rt::protocol::*;
 use hydra_rt::{println, sys, Message, WINDOW_SIZE};
@@ -279,6 +279,16 @@ fn serve_pending() {
 
 /// Linux rtw88's USB register access (`RTW_USB_CMD_REQ` 0x05, read 0xC0, write 0x40,
 /// `wValue` the address, `wIndex` 0) and bulk OUT pipes.
+/// w25-w review 2: bulk OUT transfers usb-driver accepted, and those it reported finished
+/// or failed (`MSG_USBDEV_POLL` `args[3]`), since the adapter was attached.
+static OUT_QUEUED: AtomicU64 = AtomicU64::new(0);
+static OUT_DONE: AtomicU64 = AtomicU64::new(0);
+
+/// Counts the OUT transfers a poll's reply reports (finished: low half, failed: high half).
+fn count_out_done(r3: u64) {
+    OUT_DONE.fetch_add((r3 & 0xffff_ffff) + (r3 >> 32), Ordering::Relaxed);
+}
+
 pub struct UsbBus {
     h: u32,
     outs: [u8; 4],
@@ -339,11 +349,16 @@ impl Bus for UsbBus {
             w[..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
             w[4..4 + data.len()].copy_from_slice(data);
             match call(MSG_USBDEV_BULK_OUT, [self.h as u64, ep as u64, 1, 0]) {
-                Ok(r) if r[0] >= 1 => return Ok(()),
+                Ok(r) if r[0] >= 1 => {
+                    OUT_QUEUED.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
                 // its queue is full: finished transfers are collected (a poll with no room
                 // for records takes no IN transfer: none is lost)
                 Ok(_) => {
-                    let _ = call(MSG_USBDEV_POLL, [0, 0, 0, 0]);
+                    if let Ok(r) = call(MSG_USBDEV_POLL, [0, 0, 0, 0]) {
+                        count_out_done(r[3]);
+                    }
                     sys::sleep_ms(2);
                 }
                 Err(e) => return Err(Error::new("bulk OUT failed", (-e) as u32)),
@@ -361,6 +376,24 @@ impl Bus for UsbBus {
 
     fn flush(&mut self) -> Res<()> {
         Ok(())
+    }
+
+    fn wait_out(&mut self, max_ms: u32) -> Res<bool> {
+        let deadline = sys::uptime_ticks() + (max_ms as u64).div_ceil(10);
+        loop {
+            if OUT_DONE.load(Ordering::Relaxed) >= OUT_QUEUED.load(Ordering::Relaxed) {
+                return Ok(true);
+            }
+            if sys::uptime_ticks() > deadline {
+                return Ok(false);
+            }
+            // (no room for records: no IN transfer is taken, only the OUT counts)
+            match call(MSG_USBDEV_POLL, [0, 0, 0, 0]) {
+                Ok(r) => count_out_done(r[3]),
+                Err(e) => return Err(Error::new("polling the bulk OUT transfers failed", (-e) as u32)),
+            }
+            sys::sleep_ms(1);
+        }
     }
 }
 
@@ -541,6 +574,9 @@ impl St {
             4.. => mac::UsbSpeed::Super,
             _ => mac::UsbSpeed::High,
         };
+        // (w25-w review 2: a new adapter, new counts)
+        OUT_QUEUED.store(0, Ordering::Relaxed);
+        OUT_DONE.store(0, Ordering::Relaxed);
         let bus = UsbBus { h, outs: f.bulk_out, n_out: f.n_out, last_serve: sys::uptime_ticks(), transfers: 0 };
         let mut c = chip::Chip::new(bus, f.n_out, speed);
         c.late_pause = LATE_PAUSE.load(Ordering::Relaxed);
@@ -617,7 +653,10 @@ impl St {
     fn poll(&mut self) {
         let Some(h) = self.ad.as_ref().map(|a| a.handle) else { return };
         let r = match call(MSG_USBDEV_POLL, [0, WINDOW_SIZE as u64, 0, 0]) {
-            Ok(r) => r,
+            Ok(r) => {
+                count_out_done(r[3]); // w25-w review 2
+                r
+            }
             Err(ENODEV) => {
                 self.drop_adapter("gone");
                 return;

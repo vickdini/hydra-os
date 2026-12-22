@@ -40,11 +40,15 @@ pub struct Model {
     /// `REG_FIFOPAGE_INFO_n + 2` never reach the reserved ones); otherwise they read as
     /// drained at once.
     pub tx_stuck: bool,
+    /// w25-w review 2: bulk OUT transfers never reported finished ([`Bus::wait_out`]).
+    pub out_pending: bool,
+    /// Calls of [`Bus::wait_out`].
+    pub out_waits: usize,
 }
 
 impl Model {
     pub fn new(efuse: Vec<u8>) -> Model {
-        let mut m = Model { regs: HashMap::new(), efuse, trace: Vec::new(), ddma: Vec::new(), pages: 0, fw_starts: true, hw_feature: [0; 13], fail_after: None, tx_stuck: false };
+        let mut m = Model { regs: HashMap::new(), efuse, trace: Vec::new(), ddma: Vec::new(), pages: 0, fw_starts: true, hw_feature: [0; 13], fail_after: None, tx_stuck: false, out_pending: false, out_waits: 0 };
         // chip version: cut B (1), 1T1R; the MAC off (REG_CR reads 0xea); power poll bit
         m.set32(REG_SYS_CFG1, 1 << 12);
         m.set8(REG_CR, 0xea);
@@ -197,6 +201,12 @@ impl Bus for Model {
 
     fn flush(&mut self) -> Res<()> {
         Ok(())
+    }
+
+    fn wait_out(&mut self, _max_ms: u32) -> Res<bool> {
+        self.check_fail()?;
+        self.out_waits += 1;
+        Ok(!self.out_pending)
     }
 }
 

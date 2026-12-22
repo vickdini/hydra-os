@@ -380,7 +380,11 @@ pub struct Link {
     roaming: Option<u32>,
     /// w25-w review 1: our address and the gateway from the last DHCP ACK net-server got
     /// on this network (snooped: nothing else of it is kept).
-    pub lease: Option<([u8; 4], [u8; 4])>,
+    pub lease: Option<Lease>,
+    /// Review 2: the transaction IDs of the last DHCP requests net-server sent (an ACK is
+    /// taken only for one of them).
+    dhcp_xids: [u32; 4],
+    dhcp_xid_next: usize,
     /// After a roam: the gateway asked with ARP ([`ArpCheck`]); no answer means another
     /// network behind the same SSID (an extender on its own subnet): a new generation.
     pub arp_check: Option<ArpCheck>,
@@ -392,6 +396,16 @@ pub struct Link {
     /// Bluetooth coexistence's run-time state (`coex.rs`).
     pub coex: crate::coex::Coex,
     // w25-w end
+}
+
+/// w25-w review 1: what a snooped DHCP ACK said: our address, the gateway, and (review 2)
+/// the gateway's MAC address once known: the ACK's Ethernet source when the gateway sent it
+/// itself, or the sender of an ARP packet from the gateway's address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub ip: [u8; 4],
+    pub gw: [u8; 4],
+    pub gw_mac: Option<[u8; 6]>,
 }
 
 /// w25-w review 1: the gateway check after a roam: ARP requests sent, the next one, the
@@ -636,6 +650,8 @@ impl Link {
             held: VecDeque::new(),
             roaming: None,
             lease: None,
+            dhcp_xids: [0; 4],
+            dhcp_xid_next: 0,
             arp_check: None,
             lps: crate::lps::Lps::default(),
             coex_tdma: false,
@@ -718,9 +734,13 @@ impl Link {
         self.arp_check = None;
         // review 1: the first failure keeps the entry for one more try (one forged status 53,
         // refusal or PMKID does not cost the cache); the second drops it
+        // (review 2: without the passphrase's SSID, every entry of the access point goes)
         let dropped = match self.psk.as_ref().map(|p| p.ssid.clone()) {
             Some(ssid) => self.pmksa.strike(&bssid, &ssid),
-            None => true,
+            None => {
+                self.pmksa.remove_bssid(&bssid);
+                true
+            }
         };
         self.pmksa_misses += 1;
         self.rejoin_ms = Some(PMKSA_REJOIN_MS);
@@ -1200,10 +1220,15 @@ impl Link {
         self.counted = false; // w22-f (review 2 M-C)
         // w25-w: a roam keeps the generation (the same network for net-server)
         self.generation = match self.roaming.take() {
-            Some(g) => {
+            Some(g) if self.lease.is_some() => {
                 // review 1: is the gateway still there? (asked once the port is open)
-                self.arp_check = self.lease.map(|_| ArpCheck::default());
+                self.arp_check = Some(ArpCheck::default());
                 g
+            }
+            Some(_) => {
+                // review 2: no lease seen to check the gateway with: not silently kept
+                self.log.push(String::from("roaming: no DHCP lease seen on this network to check the gateway with: a fresh DHCP lease after the roam"));
+                self.generation.wrapping_add(1)
             }
             None => {
                 self.lease = None;
@@ -1707,6 +1732,7 @@ impl Link {
     /// An Ethernet frame from net-server at `now` (ms). `false`: dropped (not connected, bad
     /// frame, the chip refused it, TX stalled).
     pub fn send_eth<B: Bus>(&mut self, chip: &mut Chip<B>, eth: &[u8], now: u64) -> bool {
+        self.snoop_out(eth); // w25-w review 2
         // w25-w: off the channel (background scan): held until the radio is back
         if self.bg.as_ref().is_some_and(|b| b.off.is_some()) && self.authorized() {
             if self.held.len() < crate::roam::HELD_MAX {
@@ -1791,7 +1817,7 @@ impl Link {
                         r => {
                             let why = match r {
                                 Err(e) => format!("{}", e),
-                                _ => format!("the TX queues did not drain in {} ms", crate::roam::DRAIN_POLLS * 20),
+                                _ => String::from("the frames were not seen leaving the chip (bulk transfers finished, TX queues empty twice) in time"),
                             };
                             self.log.push(format!("roaming: background scan stopped before channel {}: {}", ch, why));
                             let f = crate::sta::null_frame(&self.sta.me, &b, false);
@@ -1892,22 +1918,43 @@ impl Link {
     }
 
     /// review 1: a frame for net-server: a DHCP ACK to us (our address, the router) or the
-    /// gateway's ARP answer while [`Link::arp_check`] waits.
+    /// gateway's ARP answer while [`Link::arp_check`] waits. Review 2: the ACK must answer
+    /// one of net-server's requests (its xid), and the answer must come from the gateway's
+    /// MAC address (when known) and be addressed to ours.
     fn snoop(&mut self, f: &[u8]) {
         if f.len() < 14 {
             return;
         }
+        let src: [u8; 6] = f[6..12].try_into().unwrap_or([0; 6]);
         match u16::from_be_bytes([f[12], f[13]]) {
             0x0800 => {
-                if let Some(l) = dhcp_ack(&f[14..], &self.sta.me) {
-                    self.lease = Some(l);
+                let Some(a) = dhcp_ack(&f[14..], &self.sta.me) else { return };
+                if a.xid == 0 || !self.dhcp_xids.contains(&a.xid) {
+                    return;
                 }
+                let gw_mac = (a.server == a.gw && src[0] & 1 == 0).then_some(src);
+                self.lease = Some(Lease { ip: a.ip, gw: a.gw, gw_mac });
             }
             0x0806 => {
-                let (Some(_), Some((ip, gw))) = (self.arp_check, self.lease) else { return };
                 let a = &f[14..];
-                // (an ARP reply, Ethernet/IPv4, from the gateway's address to ours)
-                if a.len() >= 28 && a[..8] == [0, 1, 8, 0, 6, 4, 0, 2] && a[14..18] == gw && a[24..28] == ip {
+                if a.len() < 28 || a[..6] != [0, 1, 8, 0, 6, 4] {
+                    return;
+                }
+                let Some(l) = self.lease.as_mut() else { return };
+                let sha: [u8; 6] = a[8..14].try_into().unwrap_or([0; 6]);
+                if a[14..18] != l.gw || sha != src || sha[0] & 1 != 0 {
+                    return;
+                }
+                // (any ARP packet of the gateway's, before a check: its MAC address)
+                if l.gw_mac.is_none() && self.arp_check.is_none() {
+                    l.gw_mac = Some(sha);
+                    return;
+                }
+                // (the answer to our probe: a reply from the gateway's MAC to ours)
+                let reply = a[6..8] == [0, 2] && a[18..24] == self.sta.me;
+                if self.arp_check.is_some() && reply && l.gw_mac.is_none_or(|m| m == sha) {
+                    let gw = l.gw;
+                    l.gw_mac = Some(sha);
                     self.arp_check = None;
                     self.log.push(format!("roaming: the gateway {} answered: the same network, the DHCP lease stays", ip_text(&gw)));
                 }
@@ -1916,9 +1963,21 @@ impl Link {
         }
     }
 
-    /// review 1: the gateway check after a roam (once the port is open).
+    /// review 2: a frame from net-server: a DHCP request's transaction ID is remembered.
+    fn snoop_out(&mut self, f: &[u8]) {
+        if f.len() >= 14 && f[12..14] == [0x08, 0x00] {
+            if let Some(x) = dhcp_request_xid(&f[14..], &self.sta.me) {
+                self.dhcp_xids[self.dhcp_xid_next % 4] = x;
+                self.dhcp_xid_next = (self.dhcp_xid_next + 1) % 4;
+            }
+        }
+    }
+
+    /// review 1: the gateway check after a roam (once the port is open). Review 2: an RFC
+    /// 5227 probe (sender address 0.0.0.0), so no neighbour's cache learns anything from
+    /// it, and the old address is not announced on what may be another network.
     fn arp_work<B: Bus>(&mut self, chip: &mut Chip<B>, now: u64) {
-        let (Some(mut c), Some((ip, gw))) = (self.arp_check, self.lease) else { return };
+        let (Some(mut c), Some(l)) = (self.arp_check, self.lease) else { return };
         if !self.authorized() {
             return;
         }
@@ -1926,18 +1985,19 @@ impl Link {
             self.arp_check = None;
             self.lease = None;
             self.generation = self.generation.wrapping_add(1);
-            self.log.push(format!("roaming: the gateway {} did not answer ARP after the roam: another network behind this SSID? a fresh DHCP lease", ip_text(&gw)));
+            self.log.push(format!("roaming: the gateway {} did not answer ARP after the roam: another network behind this SSID? a fresh DHCP lease", ip_text(&l.gw)));
             return;
         }
         if c.sent < ARP_TRIES && now >= c.next {
             let mut e = Vec::with_capacity(42);
-            e.extend_from_slice(&[0xff; 6]);
+            // (to the gateway's MAC address when known, else broadcast)
+            e.extend_from_slice(&l.gw_mac.unwrap_or([0xff; 6]));
             e.extend_from_slice(&self.sta.me);
             e.extend_from_slice(&[0x08, 0x06, 0, 1, 8, 0, 6, 4, 0, 1]);
             e.extend_from_slice(&self.sta.me);
-            e.extend_from_slice(&ip);
+            e.extend_from_slice(&[0; 4]);
             e.extend_from_slice(&[0; 6]);
-            e.extend_from_slice(&gw);
+            e.extend_from_slice(&l.gw);
             self.send_eth(chip, &e, now);
             if c.sent == 0 {
                 c.until = now + ARP_WAIT_MS;
@@ -2307,44 +2367,93 @@ fn ip_text(a: &[u8; 4]) -> String {
     format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3])
 }
 
-/// An IPv4 packet that is a DHCP ACK (BOOTREPLY, server port 67 to client port 68, option
-/// 53 = 5) for hardware address `me`: (our address, the first router). `None` otherwise, or
-/// without a router option.
-pub fn dhcp_ack(p: &[u8], me: &[u8; 6]) -> Option<([u8; 4], [u8; 4])> {
+/// A snooped DHCP ACK ([`dhcp_ack`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ack {
+    pub ip: [u8; 4],
+    pub gw: [u8; 4],
+    /// The packet's IPv4 source (the server, or the relay).
+    pub server: [u8; 4],
+    pub xid: u32,
+}
+
+/// The UDP payload of an unfragmented IPv4 packet from port `sport` to `dport` (review 2:
+/// header length at least 20, total length within the packet, the UDP length within it).
+fn udp_payload(p: &[u8], sport: u16, dport: u16) -> Option<(&[u8], [u8; 4], [u8; 4])> {
     if p.len() < 20 || p[0] >> 4 != 4 || p[9] != 17 {
         return None;
     }
     let ihl = (p[0] & 0xf) as usize * 4;
-    let u = p.get(ihl..)?;
-    if u.len() < 8 || u16::from_be_bytes([u[0], u[1]]) != 67 || u16::from_be_bytes([u[2], u[3]]) != 68 {
+    let total = u16::from_be_bytes([p[2], p[3]]) as usize;
+    // (no fragment: MF clear and offset 0)
+    if ihl < 20 || total < ihl + 8 || total > p.len() || u16::from_be_bytes([p[6], p[7]]) & 0x3fff != 0 {
         return None;
     }
-    let b = &u[8..];
-    if b.len() < 240 || b[0] != 2 || b[1] != 1 || b[2] != 6 || b[28..34] != me[..] || b[236..240] != [99, 130, 83, 99] {
+    let u = &p[ihl..total];
+    let ulen = u16::from_be_bytes([u[4], u[5]]) as usize;
+    if ulen < 8 || ulen > u.len() || u16::from_be_bytes([u[0], u[1]]) != sport || u16::from_be_bytes([u[2], u[3]]) != dport {
         return None;
     }
-    let yi: [u8; 4] = b[16..20].try_into().ok()?;
-    let (mut ack, mut router) = (false, None);
-    let mut o = &b[240..];
+    Some((&u[8..ulen], p[12..16].try_into().ok()?, p[16..20].try_into().ok()?))
+}
+
+/// The BOOTP part of a DHCP packet for hardware address `me` (`op` 1 request, 2 reply),
+/// with the magic cookie: the fixed part and its options.
+fn bootp<'a>(b: &'a [u8], op: u8, me: &[u8; 6]) -> Option<(&'a [u8], &'a [u8])> {
+    if b.len() < 240 || b[0] != op || b[1] != 1 || b[2] != 6 || b[28..34] != me[..] || b[236..240] != [99, 130, 83, 99] {
+        return None;
+    }
+    Some((&b[..240], &b[240..]))
+}
+
+/// Each DHCP option (`tag`, value) until the end option or the data's end (`None` if one
+/// runs past it).
+fn dhcp_options(mut o: &[u8], mut f: impl FnMut(u8, &[u8])) -> Option<()> {
     while let Some(&t) = o.first() {
         match t {
             0 => {
                 o = &o[1..];
                 continue;
             }
-            255 => break,
+            255 => return Some(()),
             _ => {}
         }
         let n = *o.get(1)? as usize;
         let v = o.get(2..2 + n)?;
-        match t {
-            53 if n == 1 => ack = v[0] == 5,
-            3 if n >= 4 => router = Some([v[0], v[1], v[2], v[3]]),
-            _ => {}
-        }
+        f(t, v);
         o = &o[2 + n..];
     }
-    (ack && yi != [0; 4]).then_some(())?;
-    router.map(|r| (yi, r))
+    Some(())
+}
+
+/// An IPv4 packet that is a DHCP ACK (BOOTREPLY, server port 67 to client port 68, option
+/// 53 = 5) for hardware address `me`, with a usable router option. Review 2: the first
+/// router option counts; a router of 0.0.0.0, 255.255.255.255 or our own address, and a
+/// multicast or broadcast address for us, are refused.
+pub fn dhcp_ack(p: &[u8], me: &[u8; 6]) -> Option<Ack> {
+    let (b, server, _) = udp_payload(p, 67, 68)?;
+    let (fixed, opts) = bootp(b, 2, me)?;
+    let ip: [u8; 4] = fixed[16..20].try_into().ok()?;
+    let xid = u32::from_be_bytes(fixed[4..8].try_into().ok()?);
+    let (mut ack, mut router) = (false, None);
+    dhcp_options(opts, |t, v| match t {
+        53 if v.len() == 1 => ack = v[0] == 5,
+        3 if v.len() >= 4 && router.is_none() => router = Some([v[0], v[1], v[2], v[3]]),
+        _ => {}
+    })?;
+    let gw = router?;
+    let bad = |a: &[u8; 4]| *a == [0; 4] || *a == [255; 4] || (224..=239).contains(&a[0]);
+    if !ack || bad(&ip) || ip[0] >= 240 || bad(&gw) || gw == ip {
+        return None;
+    }
+    Some(Ack { ip, gw, server, xid })
+}
+
+/// The transaction ID of a DHCP request (BOOTREQUEST, client port 68 to server port 67)
+/// from hardware address `me`.
+pub fn dhcp_request_xid(p: &[u8], me: &[u8; 6]) -> Option<u32> {
+    let (b, _, _) = udp_payload(p, 68, 67)?;
+    let (fixed, _) = bootp(b, 1, me)?;
+    Some(u32::from_be_bytes(fixed[4..8].try_into().ok()?))
 }
 // w25-w end

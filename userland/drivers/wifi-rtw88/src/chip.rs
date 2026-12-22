@@ -100,11 +100,20 @@ impl<B: Bus> Chip<B> {
 
     /// w25-w review 1: `__rtw_mac_flush_prio_queue` (mac.c, BSD-3-Clause): whether every
     /// priority queue's reserved pages are free again (`rtw8821c`'s `prioq_addrs`: the
-    /// reserved count at `REG_FIFOPAGE_INFO_n`, the free count 2 bytes on), polled every
-    /// 20 ms, at most `polls` times. `false`: frames still in the chip.
+    /// reserved count at `REG_FIFOPAGE_INFO_n`, the free count 2 bytes on).
+    ///
+    /// Review 2: first the bus must report every bulk OUT transfer finished (at most 100
+    /// ms; the frames are in the chip then), otherwise `false`. Then, after a 20 ms step,
+    /// the queues are polled every 20 ms, at most `polls` times, and must read empty twice
+    /// in a row. `false`: frames still in the chip, or not known to be there.
     pub fn tx_drained(&mut self, polls: u32) -> Res<bool> {
         self.hw.bus.flush()?;
-        for i in 0..polls.max(1) {
+        if !self.hw.bus.wait_out(100)? {
+            return Ok(false);
+        }
+        let mut streak = 0;
+        for _ in 0..polls.max(2) {
+            self.hw.delay_us(20_000);
             let mut empty = true;
             for q in [REG_FIFOPAGE_INFO_1, REG_FIFOPAGE_INFO_2, REG_FIFOPAGE_INFO_3, REG_FIFOPAGE_INFO_4] {
                 if self.hw.r16(q)? != self.hw.r16(q + 2)? {
@@ -112,11 +121,9 @@ impl<B: Bus> Chip<B> {
                     break;
                 }
             }
-            if empty {
+            streak = if empty { streak + 1 } else { 0 };
+            if streak >= 2 {
                 return Ok(true);
-            }
-            if i + 1 < polls {
-                self.hw.delay_us(20_000);
             }
         }
         Ok(false)

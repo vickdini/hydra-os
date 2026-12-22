@@ -397,6 +397,7 @@ fn roam_to_a_clearly_better_access_point_and_back_with_pmksa() {
     ap2.ch = 11;
     ap2.signal = -55;
     let (mut c, mut l) = up(&mut ap1);
+    learn_lease(&mut c, &mut l, &mut ap1, 1500); // (review 2: a roam keeps a known lease only)
     let gen0 = l.generation;
     // ap1 gets weak
     l.on_frame(&mut c, &ap1.beacon(), Some(-80), 2000);
@@ -993,7 +994,7 @@ fn review1_no_background_scan_while_the_null_frame_is_queued() {
     let at = c.hw.bus.trace.len();
     l.tick(&mut c, 12_000);
     l.tick(&mut c, 12_040);
-    assert!(l.log.iter().any(|x| x.contains("background scan stopped before channel") && x.contains("did not drain in 100 ms")), "{:?}", l.log);
+    assert!(l.log.iter().any(|x| x.contains("background scan stopped before channel") && x.contains("not seen leaving the chip")), "{:?}", l.log);
     assert!(l.bg.is_none());
     assert_eq!(c.channel, 6, "the radio never left");
     assert!(c.tx_on);
@@ -1014,60 +1015,172 @@ fn review1_no_background_scan_while_the_null_frame_is_queued() {
     assert!(l.bg.as_ref().is_some_and(|b| b.off.is_some()), "{:?}", l.log);
 }
 
-/// A DHCP ACK (IPv4/UDP 67 -> 68) for `me`: address `yi`, router `gw`.
-fn dhcp_ack_packet(me: &[u8; 6], yi: [u8; 4], gw: [u8; 4], msg: u8) -> Vec<u8> {
+const GW: [u8; 4] = [192, 168, 1, 1];
+const MYIP: [u8; 4] = [192, 168, 1, 50];
+const GW_MAC: [u8; 6] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+const XID: u32 = 0x1234_5678;
+
+/// A BOOTP/DHCP packet (IPv4/UDP `sport` -> `dport`, from `src`): `op`, hardware address
+/// `me`, `xid`, address `yi`, options `opts` (the end option added).
+fn dhcp_packet(op: u8, sport: u16, dport: u16, src: [u8; 4], me: &[u8; 6], xid: u32, yi: [u8; 4], opts: &[u8]) -> Vec<u8> {
     let mut b = vec![0u8; 240];
-    b[0] = 2;
+    b[0] = op;
     b[1] = 1;
     b[2] = 6;
+    b[4..8].copy_from_slice(&xid.to_be_bytes());
     b[16..20].copy_from_slice(&yi);
     b[28..34].copy_from_slice(me);
     b[236..240].copy_from_slice(&[99, 130, 83, 99]);
-    b.extend_from_slice(&[53, 1, msg, 0, 3, 4]);
-    b.extend_from_slice(&gw);
+    b.extend_from_slice(opts);
     b.push(255);
-    let mut u = vec![0, 67, 0, 68];
+    let mut u = vec![];
+    u.extend_from_slice(&sport.to_be_bytes());
+    u.extend_from_slice(&dport.to_be_bytes());
     u.extend_from_slice(&((8 + b.len()) as u16).to_be_bytes());
     u.extend_from_slice(&[0, 0]);
     u.extend_from_slice(&b);
     let mut p = vec![0x45, 0];
     p.extend_from_slice(&((20 + u.len()) as u16).to_be_bytes());
     p.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0]);
-    p.extend_from_slice(&gw);
-    p.extend_from_slice(&yi);
+    p.extend_from_slice(&src);
+    p.extend_from_slice(&[255; 4]);
     p.extend_from_slice(&u);
     p
 }
 
-fn arp_reply(from_mac: &[u8; 6], from_ip: [u8; 4], to_ip: [u8; 4]) -> Vec<u8> {
-    let mut a = vec![0, 1, 8, 0, 6, 4, 0, 2];
-    a.extend_from_slice(from_mac);
-    a.extend_from_slice(&from_ip);
-    a.extend_from_slice(&ME);
-    a.extend_from_slice(&to_ip);
+/// A DHCP ACK for `me` from the router `gw` itself: address `yi`, message type `msg`.
+fn dhcp_ack_packet(me: &[u8; 6], yi: [u8; 4], gw: [u8; 4], msg: u8) -> Vec<u8> {
+    let mut o = vec![53, 1, msg, 3, 4];
+    o.extend_from_slice(&gw);
+    dhcp_packet(2, 67, 68, gw, me, XID, yi, &o)
+}
+
+/// An ARP packet (`op`) from `sha`/`spa` to `tha`/`tpa`.
+fn arp(op: u8, sha: &[u8; 6], spa: [u8; 4], tha: &[u8; 6], tpa: [u8; 4]) -> Vec<u8> {
+    let mut a = vec![0, 1, 8, 0, 6, 4, 0, op];
+    a.extend_from_slice(sha);
+    a.extend_from_slice(&spa);
+    a.extend_from_slice(tha);
+    a.extend_from_slice(&tpa);
     a
 }
 
-fn rx_protected(c: &mut chip::Chip<Model>, l: &mut link::Link, ap: &mut Ap3, payload: &[u8], ethertype: u16, t: u64) {
-    let enc = ap.data(payload, ethertype, true);
+/// A protected data frame from `ap` with Ethernet source `sa` (the chip's receive form).
+fn rx_from(c: &mut chip::Chip<Model>, l: &mut link::Link, ap: &mut Ap3, sa: &[u8; 6], payload: &[u8], ethertype: u16, t: u64) {
+    let mut f = vec![0x08, 0x02, 0, 0];
+    f.extend_from_slice(&ME);
+    f.extend_from_slice(&ap.bssid);
+    f.extend_from_slice(sa);
+    f.extend_from_slice(&(ap.seq << 4).to_le_bytes());
+    ap.seq = (ap.seq + 1) & 0xfff;
+    f.extend_from_slice(&data::SNAP);
+    f.extend_from_slice(&ethertype.to_be_bytes());
+    f.extend_from_slice(payload);
+    ap.pn += 1;
+    let enc = crypto::ccmp_encrypt(&ap.tk(), &f, ap.pn, 0).unwrap();
     let tk = ap.tk();
     l.on_frame_rx(c, &chip_rx_form(&enc, &tk), None, true, t);
 }
 
+fn rx_protected(c: &mut chip::Chip<Model>, l: &mut link::Link, ap: &mut Ap3, payload: &[u8], ethertype: u16, t: u64) {
+    let b = ap.bssid;
+    rx_from(c, l, ap, &b, payload, ethertype, t);
+}
+
+/// net-server's DHCP request (xid [`XID`]) through the link, then the router's ACK.
+fn learn_lease(c: &mut chip::Chip<Model>, l: &mut link::Link, ap: &mut Ap3, t: u64) {
+    let req = dhcp_packet(1, 68, 67, [0; 4], &ME, XID, [0; 4], &[53, 1, 3]);
+    assert!(l.send_eth(c, &eth([0xff; 6], ME, 0x0800, &req), t));
+    rx_from(c, l, ap, &GW_MAC, &dhcp_ack_packet(&ME, MYIP, GW, 5), 0x0800, t + 5);
+    assert_eq!(l.lease, Some(link::Lease { ip: MYIP, gw: GW, gw_mac: Some(GW_MAC) }), "{:?}", l.log);
+}
+
 #[test]
 fn review1_dhcp_ack_parsing() {
-    let ip = [192, 168, 1, 50];
-    let gw = [192, 168, 1, 1];
-    assert_eq!(link::dhcp_ack(&dhcp_ack_packet(&ME, ip, gw, 5), &ME), Some((ip, gw)));
-    assert_eq!(link::dhcp_ack(&dhcp_ack_packet(&ME, ip, gw, 2), &ME), None, "an OFFER");
-    assert_eq!(link::dhcp_ack(&dhcp_ack_packet(&[1; 6], ip, gw, 5), &ME), None, "another station's");
-    let mut p = dhcp_ack_packet(&ME, ip, gw, 5);
+    let ok = link::dhcp_ack(&dhcp_ack_packet(&ME, MYIP, GW, 5), &ME).unwrap();
+    assert_eq!((ok.ip, ok.gw, ok.server, ok.xid), (MYIP, GW, GW, XID));
+    assert_eq!(link::dhcp_ack(&dhcp_ack_packet(&ME, MYIP, GW, 2), &ME), None, "an OFFER");
+    assert_eq!(link::dhcp_ack(&dhcp_ack_packet(&[1; 6], MYIP, GW, 5), &ME), None, "another station's");
+    let mut p = dhcp_ack_packet(&ME, MYIP, GW, 5);
     p.truncate(200);
     assert_eq!(link::dhcp_ack(&p, &ME), None, "short");
-    let mut p = dhcp_ack_packet(&ME, ip, gw, 5);
+    let mut p = dhcp_ack_packet(&ME, MYIP, GW, 5);
     let n = p.len();
     p[n - 7] = 40; // (the router option's length runs past the end)
     assert_eq!(link::dhcp_ack(&p, &ME), None);
+}
+
+#[test]
+fn review2_dhcp_ack_validation() {
+    let good = dhcp_ack_packet(&ME, MYIP, GW, 5);
+    assert!(link::dhcp_ack(&good, &ME).is_some());
+    // the IPv4 header: length under 20, a fragment, a total length past the packet
+    let mut p = good.clone();
+    p[0] = 0x44;
+    assert_eq!(link::dhcp_ack(&p, &ME), None, "ihl 16");
+    let mut p = good.clone();
+    p[6] = 0x20; // (more fragments)
+    assert_eq!(link::dhcp_ack(&p, &ME), None, "a first fragment");
+    let mut p = good.clone();
+    p[7] = 0x01; // (an offset)
+    assert_eq!(link::dhcp_ack(&p, &ME), None, "a later fragment");
+    let mut p = good.clone();
+    let t = (good.len() + 1) as u16;
+    p[2..4].copy_from_slice(&t.to_be_bytes());
+    assert_eq!(link::dhcp_ack(&p, &ME), None, "total length past the packet");
+    // the options are bounded by the UDP length: a router option after it is not seen
+    let mut p = good.clone();
+    let ulen = u16::from_be_bytes([p[24], p[25]]) - 7; // (cut the router option and the end)
+    p[24..26].copy_from_slice(&ulen.to_be_bytes());
+    assert_eq!(link::dhcp_ack(&p, &ME), None, "the router option outside the UDP length");
+    // trailing bytes after the IPv4 total length are ignored (Ethernet padding)
+    let mut p = good.clone();
+    p.extend_from_slice(&[0; 10]);
+    assert!(link::dhcp_ack(&p, &ME).is_some());
+    // bad routers and addresses
+    for gw in [[0, 0, 0, 0], [255, 255, 255, 255], MYIP] {
+        assert_eq!(link::dhcp_ack(&dhcp_ack_packet(&ME, MYIP, gw, 5), &ME), None, "router {:?}", gw);
+    }
+    for yi in [[224, 0, 0, 1], [239, 1, 2, 3], [255, 255, 255, 255], [0, 0, 0, 0]] {
+        assert_eq!(link::dhcp_ack(&dhcp_ack_packet(&ME, yi, GW, 5), &ME), None, "address {:?}", yi);
+    }
+    // the first router option counts
+    let mut o = vec![53, 1, 5, 3, 8];
+    o.extend_from_slice(&GW);
+    o.extend_from_slice(&[192, 168, 1, 2]);
+    o.extend_from_slice(&[3, 4, 10, 0, 0, 1]);
+    let a = link::dhcp_ack(&dhcp_packet(2, 67, 68, GW, &ME, XID, MYIP, &o), &ME).unwrap();
+    assert_eq!(a.gw, GW);
+    // a request's xid
+    let req = dhcp_packet(1, 68, 67, [0; 4], &ME, 0xabcd, [0; 4], &[53, 1, 3]);
+    assert_eq!(link::dhcp_request_xid(&req, &ME), Some(0xabcd));
+    assert_eq!(link::dhcp_request_xid(&req, &[1; 6]), None);
+    assert_eq!(link::dhcp_request_xid(&good, &ME), None, "a reply is no request");
+}
+
+#[test]
+fn review2_ack_needs_our_xid_and_gives_the_router_mac() {
+    let mut ap = wpa3_ap();
+    let (mut c, mut l) = up(&mut ap);
+    // an ACK nobody asked for: ignored
+    rx_from(&mut c, &mut l, &mut ap, &GW_MAC, &dhcp_ack_packet(&ME, MYIP, GW, 5), 0x0800, 2000);
+    assert_eq!(l.lease, None);
+    learn_lease(&mut c, &mut l, &mut ap, 2100);
+    // a relayed ACK (the server is not the router): no router MAC from it; the router's own
+    // ARP packet gives it
+    let mut l2 = l;
+    l2.lease = None;
+    let req = dhcp_packet(1, 68, 67, [0; 4], &ME, 7, [0; 4], &[53, 1, 3]);
+    assert!(l2.send_eth(&mut c, &eth([0xff; 6], ME, 0x0800, &req), 2200));
+    let mut o = vec![53, 1, 5, 3, 4];
+    o.extend_from_slice(&GW);
+    rx_from(&mut c, &mut l2, &mut ap, &[0x22; 6], &dhcp_packet(2, 67, 68, [192, 168, 1, 7], &ME, 7, MYIP, &o), 0x0800, 2205);
+    assert_eq!(l2.lease.map(|x| x.gw_mac), Some(None));
+    // (an ARP packet whose Ethernet source is not its sender: not taken)
+    rx_from(&mut c, &mut l2, &mut ap, &[0x33; 6], &arp(1, &GW_MAC, GW, &[0; 6], MYIP), 0x0806, 2210);
+    assert_eq!(l2.lease.map(|x| x.gw_mac), Some(None));
+    rx_from(&mut c, &mut l2, &mut ap, &GW_MAC, &arp(1, &GW_MAC, GW, &[0; 6], MYIP), 0x0806, 2220);
+    assert_eq!(l2.lease.map(|x| x.gw_mac), Some(Some(GW_MAC)));
 }
 
 /// Joined to ap2 with a lease learnt, then roamed (cached PMKSA) to ap1: the port open.
@@ -1080,8 +1193,7 @@ fn roamed_with_lease() -> (chip::Chip<Model>, link::Link, Ap3, u32) {
     let pmkid1 = ap1.pmkid.unwrap();
     l.disconnect(&mut c, "test");
     join_full(&mut c, &mut l, &mut ap2, 3000);
-    rx_protected(&mut c, &mut l, &mut ap2, &dhcp_ack_packet(&ME, [192, 168, 1, 50], [192, 168, 1, 1], 5), 0x0800, 3500);
-    assert_eq!(l.lease, Some(([192, 168, 1, 50], [192, 168, 1, 1])));
+    learn_lease(&mut c, &mut l, &mut ap2, 3500);
     let g = l.generation;
     l.roam_to(&mut c, &ap1.entry(), 4000);
     ap_forget(&mut ap1);
@@ -1098,25 +1210,37 @@ fn roamed_with_lease() -> (chip::Chip<Model>, link::Link, Ap3, u32) {
     (c, l, ap1, g)
 }
 
+/// The Ethernet frame inside the last data frame the link sent.
+fn last_sent_eth(c: &chip::Chip<Model>) -> Vec<u8> {
+    let req = sent(c, 0).into_iter().last().unwrap();
+    let plain = air(c, &req);
+    let hl = crypto::data_hdr_len(&plain).unwrap();
+    let (dec, _, _) = crypto::ccmp_decrypt(&cam_pairwise(c).unwrap().1, &plain).expect("ours");
+    let body = &dec[hl..];
+    let mut e = dec[16..22].to_vec(); // (addr3: the destination)
+    e.extend_from_slice(&ME);
+    e.extend_from_slice(&body[6..]);
+    e
+}
+
 #[test]
 fn review1_gateway_answers_after_a_roam_lease_stays() {
     let (mut c, mut l, mut ap1, g) = roamed_with_lease();
     let tx = l.n.tx;
     l.tick(&mut c, 4200);
-    assert_eq!(l.n.tx, tx + 1, "an ARP request for the gateway");
-    let req = sent(&c, 0).into_iter().last().unwrap();
-    let plain = air(&c, &req);
-    let hl = crypto::data_hdr_len(&plain).unwrap();
-    // (the decrypted body: SNAP, ARP request from our lease's address for the gateway)
-    let (dec, _, _) = crypto::ccmp_decrypt(&cam_pairwise(&c).unwrap().1, &plain).expect("ours");
-    let body = &dec[hl..];
-    assert_eq!(&body[6..8], &[0x08, 0x06]);
-    let arp = &body[8..];
-    assert_eq!(&arp[..8], &[0, 1, 8, 0, 6, 4, 0, 1]);
-    assert_eq!(&arp[8..14], &ME);
-    assert_eq!(&arp[14..18], &[192, 168, 1, 50]);
-    assert_eq!(&arp[24..28], &[192, 168, 1, 1]);
-    rx_protected(&mut c, &mut l, &mut ap1, &arp_reply(&[0x10; 6], [192, 168, 1, 1], [192, 168, 1, 50]), 0x0806, 4300);
+    assert_eq!(l.n.tx, tx + 1, "an ARP probe for the gateway");
+    // review 2: an RFC 5227 probe, to the router's MAC address: sender address 0.0.0.0
+    let e = last_sent_eth(&c);
+    assert_eq!(&e[..6], &GW_MAC);
+    assert_eq!(&e[12..14], &[0x08, 0x06]);
+    assert_eq!(&e[14..], &arp(1, &ME, [0; 4], &[0; 6], GW)[..]);
+    // answers that do not count: another MAC, a request, a reply to someone else
+    rx_from(&mut c, &mut l, &mut ap1, &[0x44; 6], &arp(2, &[0x44; 6], GW, &ME, [0; 4]), 0x0806, 4250);
+    rx_from(&mut c, &mut l, &mut ap1, &GW_MAC, &arp(1, &GW_MAC, GW, &[0; 6], MYIP), 0x0806, 4260);
+    rx_from(&mut c, &mut l, &mut ap1, &GW_MAC, &arp(2, &GW_MAC, GW, &[0x55; 6], [0; 4]), 0x0806, 4270);
+    assert!(l.arp_check.is_some());
+    // the gateway's reply to the probe (target address 0.0.0.0, as Linux answers)
+    rx_from(&mut c, &mut l, &mut ap1, &GW_MAC, &arp(2, &GW_MAC, GW, &ME, [0; 4]), 0x0806, 4300);
     assert!(l.arp_check.is_none());
     assert!(l.log.iter().any(|x| x.contains("the gateway 192.168.1.1 answered")), "{:?}", l.log);
     l.tick(&mut c, 6000);
@@ -1136,9 +1260,84 @@ fn review1_gateway_silent_after_a_roam_fresh_dhcp() {
     }
     assert_eq!(l.n.tx, tx + link::ARP_TRIES as u64, "three requests");
     // an answer from someone else does not count
-    rx_protected(&mut c, &mut l, &mut ap1, &arp_reply(&[0x10; 6], [192, 168, 1, 9], [192, 168, 1, 50]), 0x0806, t);
+    rx_from(&mut c, &mut l, &mut ap1, &GW_MAC, &arp(2, &GW_MAC, [192, 168, 1, 9], &ME, [0; 4]), 0x0806, t);
     assert_eq!(l.generation, g.wrapping_add(1), "a new generation: net-server takes a fresh lease");
     assert!(l.arp_check.is_none() && l.lease.is_none());
     assert!(l.log.iter().any(|x| x.contains("did not answer ARP after the roam")), "{:?}", l.log);
     assert!(l.authorized(), "the link stays");
+}
+
+#[test]
+fn review2_roam_without_a_lease_takes_a_fresh_one() {
+    let mut ap1 = wpa3_ap();
+    let mut ap2 = wpa3_ap();
+    ap2.bssid = AP2;
+    ap2.ch = 11;
+    let (mut c, mut l) = up(&mut ap1);
+    let pmkid1 = ap1.pmkid.unwrap();
+    l.disconnect(&mut c, "test");
+    join_full(&mut c, &mut l, &mut ap2, 3000);
+    assert_eq!(l.lease, None);
+    let g = l.generation;
+    l.roam_to(&mut c, &ap1.entry(), 4000);
+    ap_forget(&mut ap1);
+    let at = c.hw.bus.trace.len();
+    l.on_frame(&mut c, &mgmt_from(&AP, 0xb0, &[0, 0, 2, 0, 0, 0]), Some(-40), 4005);
+    let req = mgmt_sent(&c, at).into_iter().find(|f| f[0] == 0x20).expect("reassociation request");
+    ap1.on_assoc_req(&req);
+    l.on_frame(&mut c, &assoc_resp_from(&AP, 0x30, 0), Some(-40), 4020);
+    assert_eq!(l.generation, g.wrapping_add(1), "not silently kept");
+    assert!(l.arp_check.is_none());
+    assert!(l.log.iter().any(|x| x.contains("no DHCP lease seen on this network")), "{:?}", l.log);
+    ap1.msg1_data = pmkid_kde(&pmkid1);
+    assert!(handshake3(&mut c, &mut l, &mut ap1, true, 4100), "{:?}", l.log);
+}
+
+#[test]
+fn review2_drain_waits_for_the_bulk_transfers() {
+    let mut ap = wpa3_ap();
+    let (mut c, mut l) = up(&mut ap);
+    c.hw.bus.out_pending = true;
+    l.on_frame(&mut c, &ap.beacon(), Some(-80), 2000);
+    l.on_frame(&mut c, &ap.beacon(), Some(-80), 12_000);
+    let at = c.hw.bus.trace.len();
+    l.tick(&mut c, 12_000);
+    l.tick(&mut c, 12_040);
+    assert!(c.hw.bus.out_waits >= 1);
+    assert!(l.bg.is_none() && c.channel == 6, "no scan while the Null frame may still be on the bus");
+    let reads = c.hw.bus.trace[at..].iter().filter(|o| matches!(o, Op::R(a, 2, _) if *a as u32 == regs::REG_FIFOPAGE_INFO_1)).count();
+    assert_eq!(reads, 0, "the queues are not read before the transfers finished");
+    assert!(l.log.iter().any(|x| x.contains("background scan stopped before channel")), "{:?}", l.log);
+    // finished, and the queues empty twice in a row after a 20 ms step: the scan runs
+    c.hw.bus.out_pending = false;
+    let t = l.roam.next_scan;
+    let at = c.hw.bus.trace.len();
+    l.on_frame(&mut c, &ap.beacon(), Some(-80), t);
+    l.tick(&mut c, t);
+    l.tick(&mut c, t + 40);
+    let reads = c.hw.bus.trace[at..].iter().filter(|o| matches!(o, Op::R(a, 2, _) if *a as u32 == regs::REG_FIFOPAGE_INFO_1)).count();
+    assert_eq!(reads, 2, "two empty polls");
+    assert!(l.bg.as_ref().is_some_and(|b| b.off.is_some()), "{:?}", l.log);
+}
+
+#[test]
+fn review2_pmksa_miss_without_a_passphrase_drops_the_entry() {
+    let mut ap = wpa3_ap();
+    let (mut c, mut l) = up(&mut ap);
+    l.disconnect(&mut c, "test");
+    cached_join_to_assoc(&mut c, &mut l, &mut ap, 5000);
+    assert_eq!(l.pmksa.len(), 1);
+    // (the passphrase forgotten while the cached join ran; the entries stay for the test)
+    let p = l.psk.take();
+    l.on_frame(&mut c, &assoc_resp_from(&AP, 0x10, 53), Some(-40), 5020);
+    assert_eq!(l.pmksa.len(), 0, "really dropped");
+    assert!(l.log.iter().any(|x| x.contains("dropped from the cache")), "{:?}", l.log);
+    drop(p);
+    let mut k = pmksa::Cache::default();
+    let t = pmksa::tag(&[1; 32]);
+    k.add(AP, b"a", t, &[1; 32], &[1; 16], 0);
+    k.add(AP, b"b", t, &[2; 32], &[2; 16], 0);
+    k.add(AP2, b"a", t, &[3; 32], &[3; 16], 0);
+    assert_eq!(k.remove_bssid(&AP), 2);
+    assert_eq!(k.len(), 1);
 }
