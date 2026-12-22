@@ -1120,24 +1120,50 @@ impl ZfsClient {
             ("\\etc\\group", "/etc/group"),
         ];
 
-        // Every executable in the boot volume's \bin directory is imported too
+        // Every executable in the boot volume's \bin directory is imported too. w24-b: the
+        // files come from two sources, merged: the firmware's listing of \bin (each failed
+        // read logged and retried, `bootlist::list`) and \bin\FILES.TXT, the build's list
+        // (opened by name: no listing needed). On the NUC the listing stopped silently at the
+        // first long name (entry 56 of 257).
         let mut candidate_files: Vec<(alloc::string::String, alloc::string::String)> = fixed_files
             .iter()
             .map(|&(f, z)| (alloc::string::String::from(f), alloc::string::String::from(z)))
             .collect();
+        let mut report = super::bootlist::ReadReport::default();
+        report.fail_at = crate::arch::bootopts::number(b"bootfiles-failat=").map(|k| k as usize);
         if let Some(cstr) = crate::fs::bootfs::path_to_cstr16(r"\bin", &mut [0u16; 16]) {
             if let Ok(handle) = root.open(cstr, uefi::proto::media::file::FileMode::Read, uefi::proto::media::file::FileAttribute::empty()) {
-                if let Some(mut dir) = handle.into_directory() {
-                    let mut entry_buf = crate::fs::bootfs::InfoBuf::new();
-                    while let Ok(Some(info)) = dir.read_entry(entry_buf.bytes()) {
-                        let name = alloc::format!("{}", info.file_name());
-                        if (name.ends_with(".elf") || name.ends_with(".so") || name.ends_with(".chk") || name.contains(".so.")) && !candidate_files.iter().any(|(_, z)| z.ends_with(&alloc::format!("/{}", name))) {
-                            candidate_files.push((alloc::format!(r"\bin\{}", name), alloc::format!("/bin/{}", name)));
-                        }
-                    }
+                if let Some(dir) = handle.into_directory() {
+                    let mut fw = crate::fs::bootfs::FwDir::new(dir, report.fail_at);
+                    report.listing = Some(super::bootlist::list(&mut fw));
                 }
             }
         }
+        let manifest = match crate::fs::bootfs::read_boot_file(r"\bin\FILES.TXT") {
+            Ok(text) => {
+                let (m, bad) = super::bootlist::parse_files_txt(&text);
+                report.manifest = Some(m.len());
+                report.manifest_bad = bad;
+                m
+            }
+            Err(_) => Vec::new(),
+        };
+        let listed: &[super::bootlist::Entry] = report.listing.as_ref().map_or(&[], |l| l.files.as_slice());
+        let want = |name: &str| name.ends_with(".elf") || name.ends_with(".so") || name.ends_with(".chk") || name.contains(".so.");
+        let merged = super::bootlist::merge(listed, &manifest, &want);
+        report.not_listed = manifest.iter().filter(|m| !listed.iter().any(|e| super::bootlist::same_name(&e.name, &m.name))).count();
+        // \bin files to read: fat path -> (FILES.TXT size and CRC, whether listed)
+        let mut from_bin: alloc::collections::BTreeMap<alloc::string::String, (Option<(u64, u32)>, bool)> = alloc::collections::BTreeMap::new();
+        for c in merged.iter() {
+            let fat = alloc::format!(r"\bin\{}", c.name);
+            from_bin.insert(fat.clone(), (c.expect, c.listed));
+            // (a fixed file keeps its pool path: \bin\ld-hydra.so is /lib64/ld-hydra.so)
+            let tail = alloc::format!("/{}", c.name.to_ascii_lowercase());
+            if !candidate_files.iter().any(|(_, z)| z.to_ascii_lowercase().ends_with(&tail)) {
+                candidate_files.push((fat, alloc::format!("/bin/{}", c.name)));
+            }
+        }
+        report.wanted = candidate_files.iter().filter(|(f, _)| from_bin.contains_key(f)).count();
 
         // Group G: the installer's first-boot settings (\hydra\setup.conf), read and deleted here
         super::firstboot::read_from_boot_volume(&mut root);
@@ -1146,18 +1172,38 @@ impl ZfsClient {
 
         for (fat_path, zfs_path) in candidate_files.iter() {
             let (fat_path, zfs_path) = (fat_path.as_str(), zfs_path.as_str());
-            let cstr = match crate::fs::bootfs::path_to_cstr16(fat_path, &mut path_u16) {
-                Some(c) => c,
-                None => continue,
-            };
+            let meta = from_bin.get(fat_path).copied();
             crate::arch::crumb::quiet_fmt(format_args!("boot file {}", fat_path)); // wave11 GH
-            let handle = match root.open(cstr, uefi::proto::media::file::FileMode::Read, uefi::proto::media::file::FileAttribute::empty()) {
-                Ok(h) => h,
-                Err(_) => continue,
-            };
-            let mut file = match handle.into_regular_file() {
-                Some(f) => f,
-                None => continue,
+            // The long name first, then (a file FILES.TXT describes) its likely 8.3 aliases
+            let mut names = alloc::vec![alloc::string::String::from(fat_path)];
+            if let Some((Some(_), _)) = meta {
+                let leaf = fat_path.rsplit('\\').next().unwrap_or("");
+                names.extend(super::bootlist::short_aliases(leaf, 4).into_iter().map(|a| alloc::format!(r"\bin\{}", a)));
+            }
+            let mut opened = None;
+            let mut first_err = 0usize;
+            for (i, name) in names.iter().enumerate() {
+                let Some(cstr) = crate::fs::bootfs::path_to_cstr16(name, &mut path_u16) else { continue };
+                match root.open(cstr, uefi::proto::media::file::FileMode::Read, uefi::proto::media::file::FileAttribute::empty()) {
+                    Ok(h) => match h.into_regular_file() {
+                        Some(f) => {
+                            opened = Some((f, i));
+                            break;
+                        }
+                        None => {}
+                    },
+                    Err(e) => {
+                        if i == 0 {
+                            first_err = e.status().0;
+                        }
+                    }
+                }
+            }
+            let Some((mut file, alias)) = opened else {
+                if meta.is_some() {
+                    report.problems.push(alloc::format!("cannot open {} (status {:#x}{})", fat_path, first_err, if names.len() > 1 { ", no 8.3 alias either" } else { "" }));
+                }
+                continue;
             };
             let mut info_buf = crate::fs::bootfs::InfoBuf::new();
             let file_size = file
@@ -1166,15 +1212,39 @@ impl ZfsClient {
                 .unwrap_or(0);
             let mut file_buf = alloc::vec![0u8; file_size];
             let mut total_read = 0;
+            let mut read_err = false;
             while total_read < file_buf.len() {
                 match crate::fs::bootfs::fw_read(&mut file, &mut file_buf[total_read..]) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(_) => {
+                        read_err = true;
+                        break;
+                    }
                     Ok(n) => total_read += n,
                 }
             }
             file_buf.truncate(total_read);
+            if let Some((expect, _listed)) = meta {
+                if let Some((size, crc)) = expect {
+                    let got = super::bootlist::crc32(&file_buf);
+                    if file_buf.len() as u64 != size || got != crc {
+                        if alias > 0 {
+                            // Not the file FILES.TXT means: an alias of another long name
+                            report.problems.push(alloc::format!("cannot open {} (status {:#x}); {} is another file", fat_path, first_err, names[alias]));
+                            continue;
+                        }
+                        report.problems.push(alloc::format!("{} differs from FILES.TXT: {} bytes, CRC {:08x} (FILES.TXT: {} bytes, {:08x}){}", fat_path, file_buf.len(), got, size, crc, if read_err { ", read error" } else { "" }));
+                    } else if alias > 0 {
+                        report.problems.push(alloc::format!("{} opened as its 8.3 alias {} (the long name failed: status {:#x})", fat_path, names[alias], first_err));
+                    }
+                } else if read_err || total_read != file_size {
+                    report.problems.push(alloc::format!("{}: read {} of {} bytes{}", fat_path, total_read, file_size, if read_err { " (read error)" } else { "" }));
+                }
+                report.read += 1;
+            }
             files.push(BootFile { boot_path: alloc::string::String::from(fat_path), pool_path: alloc::string::String::from(zfs_path), data: file_buf });
         }
+        *READ_REPORT.lock() = Some(report);
         files
     }
 
@@ -1263,6 +1333,12 @@ impl ZfsClient {
         if imported_count > 0 || manifest_changed {
             let _ = Self::sync();
         }
+        // w24-b: what was read from the boot volume (one line per failure, then the counts)
+        if let Some(r) = READ_REPORT.lock().take() {
+            for line in r.lines() {
+                crate::kprintln!("{}", line);
+            }
+        }
         crate::kprintln!(
             "[boot] boot files: {} unchanged, {} compared with the pool, {} imported ({} manifest entries before)",
             unchanged, compared, imported_count, old.len()
@@ -1270,6 +1346,10 @@ impl ZfsClient {
         imported_count
     }
 }
+
+/// w24-b: what [`ZfsClient::read_boot_files`] read, printed by [`ZfsClient::import_boot_files`]
+/// (after the hardware takeover, so the lines are in the boot log for sure).
+pub static READ_REPORT: spin::Mutex<Option<super::bootlist::ReadReport>> = spin::Mutex::new(None);
 
 /// What [`ZfsClient::import_boot_files`] imported: per line, the boot copy's hash (FNV-1a,
 /// hex), then the pool copy's size, modification time (seconds, nanoseconds) and path.

@@ -25,6 +25,7 @@ pub mod atacmd; // wave15 GD: ATA command pass-through (allow list, SG_IO/HDIO p
 pub mod nvmecmd; // wave15 GE: NVMe admin pass-through allow list, queue logic
 pub mod blockdev;
 pub mod wbuf; // w23-u: gathered writes of a removable disk (pure logic)
+pub mod bootlist; // w24-b: the listing of the boot volume's \bin, FILES.TXT (pure logic)
 pub mod bootfs; // boot-volume (UEFI FAT) files, moved out of the shell (group 4)
 pub mod client;
 pub mod firstboot; // Group G: installer first-boot settings

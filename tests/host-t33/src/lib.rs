@@ -37,6 +37,10 @@ pub mod arch {
         pub fn say(_words: &[&[u8]]) -> bool {
             false
         }
+        /// *stub* w24-b
+        pub fn number(_key: &[u8]) -> Option<u64> {
+            None
+        }
     }
     /// *stub* wave11 GH: breadcrumbs (none on the host).
     pub mod crumb {

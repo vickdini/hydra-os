@@ -726,3 +726,20 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
   - L: SG_IO 0x35 on a powered-off disk answers 0 (`blockdev::powered_off`, t28 fake added).
   - L: past `WB_ALL` the oldest disk's runs are drained (`wb_try_hold`, no waiting); otherwise the writer's own. Host test (t33) `past_the_shared_limit_the_oldest_sticks_writes_go_out`.
   - L: `speed-check.sh [--force]` refuses a disk where `blkid -p` finds a file system/signature or a `-FVE-FS-` BitLocker signature (its own SPEEDFAT/SPEEDEXF excepted); `nuc-w23u.sh HOST speed DEV EXP [--force]`. Documented in docs/usb-drives.md §8.
+
+## w24-b (wave 24, group 24-B: boot-file import, kwin_wayland SIGSEGV hunt)
+
+- Boot-file import (docs/boot-files.md): `src/fs/bootlist.rs` (new, pure logic: the listing
+  loop with retries, lenient `EFI_FILE_INFO` reading, FILES.TXT, merging, 8.3 aliases,
+  CRC-32, the report lines), `src/fs/bootfs.rs` `FwDir` (raw `EFI_FILE_PROTOCOL.Read`, spare
+  buffer below 4 GiB, test switch), `src/fs/client.rs` `read_boot_files` (listing + FILES.TXT,
+  per-file checks) and `READ_REPORT` (printed by `import_boot_files`). Host tests
+  `tests/host-t33/tests/bootlist.rs`; VM test `tools/bootfiles/bootfiles-test.sh`.
+- Shared: `src/arch/bootopts.rs` `number(key)` (new; boot word `bootfiles-failat=K`);
+  `tests/host-t33/src/lib.rs` stub `bootopts::number`; `Makefile` build: one line runs
+  `tools/bootfiles/files_txt.py esp/bin` (writes `esp/bin/FILES.TXT`, git-ignored like the
+  rest of esp/bin) before the image copy.
+- NUC: `tools/remote/nuc-bootfiles-check.sh` (runs on the machine as root; BOOTFILES-OK/BAD).
+- `src/compat/linux/proc.rs` (shared-ish): `fault_code_refs` after a fatal fault's register and
+  stack lines: `[linux]   code ref REG|sp+OFF ADDR = FILE+OFFSET` for registers and stack
+  words (first 2 KiB) that point into executable file mappings.

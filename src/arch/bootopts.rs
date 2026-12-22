@@ -36,6 +36,11 @@ pub fn say(words: &[&[u8]]) -> bool {
     words.iter().any(|w| self::words().has(w))
 }
 
+/// w24-b: the value of the boot word `key=N` (`key` with its `=`), as a number.
+pub fn number(key: &[u8]) -> Option<u64> {
+    words().number(key)
+}
+
 /// The boot words as UCS-2 bytes (what the load options looked like), for the modules that
 /// parse those.
 pub fn ucs2() -> alloc::vec::Vec<u8> {
