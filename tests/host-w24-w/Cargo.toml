@@ -1,0 +1,17 @@
+[package]
+name = "hydra_hosttests_w24_w"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 24-W's host unit tests: WPA3-SAE and PMF (802.11w) in the RTL8821CU Wi-Fi driver (step W4): HMAC-SHA256/HKDF/KDF/CMAC vectors, SAE (hunting and pecking, H2E) against the IEEE 802.11 Annex J / hostapd vectors, the AKM 8 4-way handshake, IGTK and BIP, SA Query, and a scripted WPA3 access point at the chip seam"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+ruzstd = { version = "0.7.3", default-features = false }
+p256 = { version = "0.13.2", default-features = false, features = ["arithmetic", "hash2curve", "expose-field"] }

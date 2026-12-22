@@ -486,6 +486,17 @@ pub fn data_hdr_len(f: &[u8]) -> Option<usize> {
     }
 }
 
+// w24-w begin
+/// The MAC header length of a frame CCMP protects: a data frame ([`data_hdr_len`]) or a
+/// management frame (24 bytes; PMF's robust management frames, 12.5.3).
+pub fn ccmp_hdr_len(f: &[u8]) -> Option<usize> {
+    if f.len() >= 24 && (f[0] >> 2) & 3 == 0 {
+        return Some(24);
+    }
+    data_hdr_len(f)
+}
+// w24-w end
+
 /// The CCMP header for packet number `pn` and key ID `key_id` (ExtIV set).
 pub fn ccmp_header(pn: u64, key_id: u8) -> [u8; 8] {
     let p = pn.to_le_bytes();
@@ -503,12 +514,15 @@ pub fn ccmp_pn(h: &[u8]) -> Option<(u64, u8)> {
 /// The CCM nonce and the additional authenticated data of a data frame's header `h`
 /// (12.5.3.3.3, 12.5.3.3.4).
 fn ccmp_nonce_aad(h: &[u8], pn: u64) -> ([u8; 13], Vec<u8>) {
-    let qos = h[0] & 0x80 != 0;
-    let a4 = h[1] & 3 == 3;
+    // w24-w: management frames (PMF, 12.5.3.3.3/4): no subtype masking, no QoS, the nonce's
+    // management flag
+    let mgmt = (h[0] >> 2) & 3 == 0;
+    let qos = !mgmt && h[0] & 0x80 != 0;
+    let a4 = !mgmt && h[1] & 3 == 3;
     let mut aad = Vec::with_capacity(32);
     // FC: subtype bits 4-6 masked (the QoS bit 7 kept), retry, power management, more data
     // masked, protected set, order masked in QoS frames
-    aad.push(h[0] & 0x8f);
+    aad.push(if mgmt { h[0] } else { h[0] & 0x8f });
     aad.push((h[1] & !(0x08 | 0x10 | 0x20) | 0x40) & if qos { 0x7f } else { 0xff });
     aad.extend_from_slice(&h[4..22]);
     // sequence control: the sequence number masked, the fragment number kept
@@ -525,7 +539,7 @@ fn ccmp_nonce_aad(h: &[u8], pn: u64) -> ([u8; 13], Vec<u8>) {
         aad.push(0);
     }
     let mut nonce = [0u8; 13];
-    nonce[0] = prio;
+    nonce[0] = prio | if mgmt { 0x10 } else { 0 };
     nonce[1..7].copy_from_slice(&h[10..16]);
     let p = pn.to_be_bytes();
     nonce[7..13].copy_from_slice(&p[2..8]);
@@ -577,7 +591,7 @@ fn ccm_ctr(aes: &Aes128, nonce: &[u8; 13], data: &mut [u8]) -> [u8; 16] {
 /// with temporal key `tk`, packet number `pn` and key ID: the frame with the Protected bit,
 /// the CCMP header, the encrypted body and the MIC. `None` if `f` is not a data frame.
 pub fn ccmp_encrypt(tk: &[u8; 16], f: &[u8], pn: u64, key_id: u8) -> Option<Vec<u8>> {
-    let hl = data_hdr_len(f)?;
+    let hl = ccmp_hdr_len(f)?;
     let mut h = f[..hl].to_vec();
     h[1] |= 0x40;
     let (nonce, aad) = ccmp_nonce_aad(&h, pn);
@@ -598,7 +612,7 @@ pub fn ccmp_encrypt(tk: &[u8; 16], f: &[u8], pn: u64, key_id: u8) -> Option<Vec<
 /// the plaintext frame (Protected bit clear, no CCMP header or MIC) and the packet number
 /// and key ID. `None`: malformed or the MIC does not match.
 pub fn ccmp_decrypt(tk: &[u8; 16], f: &[u8]) -> Option<(Vec<u8>, u64, u8)> {
-    let hl = data_hdr_len(f)?;
+    let hl = ccmp_hdr_len(f)?;
     if f.len() < hl + CCMP_HDR + CCMP_MIC {
         return None;
     }
