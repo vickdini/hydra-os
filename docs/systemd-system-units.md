@@ -61,11 +61,13 @@ supervisor starts nothing if `/usr/libexec/hydra-systemd-user` is missing or
   manager's pid) tells Hydra's own scripts that this "systemd" is Hydra's stand-in.
 - At exit (shutdown) it stops every unit in reverse dependency order (at most 15 s in all)
   and removes `/run/systemd/system`.
-- `/run` is a tmpfs on Hydra (checked in the discovery VM), so no stale directory
-  survives a restart. hydra-session still removes a `/run/systemd/system` and marker left
-  by a manager that died (its pid gone); the supervisor's next start makes them again. If
-  the directory cannot be removed at exit (runtime units in it), the marker stays with it,
-  so it is never taken for real systemd.
+- `/run` shows as a tmpfs on Hydra, but its contents survive a restart (the VM test found
+  a `/run/systemd/system` from the boot before, after a `poweroff -f`). So hydra-session
+  removes a `/run/systemd/system` and marker left by a manager that is gone (the marker's
+  pid is not a running `hydra-systemd-user --system`) at every boot, also with
+  `Manager=off`; the supervisor's next start makes them again. If the directory cannot be
+  removed at exit (runtime units in it), the marker stays with it, so it is never taken
+  for real systemd.
 
 `/run/systemd/system` changes how some programs behave: they now believe systemd is PID 1.
 The ones that matter on Hydra:
@@ -332,8 +334,20 @@ KVM, 2 CPUs, user network; the pool after the wave-24 deploy):
   after 3 starts in 60 s, `failed`). Not fixed here (kernel side): netfilter, overlayfs.
 - **KDE login** with the manager and the services running: `tools/test_session.py login`
   passed (SDDM login, the session's scope and processes, the polkit agent, pkexec, Restart).
-- **Boot time** (`sddm-greeter` start after the kernel's start, the greeter's
-  `/proc/PID/stat` start time): see the timing boots below.
+- **Boot time** to KDE's login screen (the `sddm-greeter` start after the kernel's start,
+  from its `/proc/PID/stat` start time; the same overlay, alternating boots):
+
+  | | boots | greeter start (s) | mean |
+  |---|---|---|---|
+  | manager off (`Manager=off`) | 4 | 7.74, 7.62, 8.21, 7.79 | 7.84 |
+  | manager running avahi, cups, chrony | 3 | 9.81, 7.89, 7.56 | 8.42 |
+
+  +0.6 s on the mean (one slow boot; the median is +0.1 s). The manager's first start waits
+  for the login session (the greeter's or autologin's, in `/run/systemd/sessions`) and 3 s
+  more. Without that wait, starting the three daemons beside SDDM made the greeter 1.6 s
+  later (means 10.2 s against 8.6 s); a first try that waited with `pgrep` (a `/proc` walk
+  every 0.5 s) cost about as much. The services are up some seconds after the login
+  screen.
 
 ## Not supported (yet)
 

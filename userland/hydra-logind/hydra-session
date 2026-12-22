@@ -132,20 +132,41 @@ fi
 # so nothing new runs unless a package is installed and enabled; Manager=off in
 # /etc/hydra/systemd-system.conf keeps it from starting at all. Same supervisor as hydra-nm
 # (1 s, doubling to 60 s; a run of 5 minutes resets the wait; exit 0 ends it). A marker left by
-# a manager that died (its pid gone) is removed first, with its /run/systemd/system.
+# a manager that is gone is removed first, with its /run/systemd/system. The first
+# start waits until the login screen or the desktop is up (at most 20 s): the services'
+# starts then do not slow the boot to it (measured: the greeter 1.6 s later without the wait).
 start_systemd_system() {
     b=/usr/libexec/hydra-systemd-user
-    [ "$(id -u)" = 0 ] && [ -x "$b" ] || return 0
-    grep -qsx 'Manager=off' /etc/hydra/systemd-system.conf && return 0
+    [ "$(id -u)" = 0 ] || return 0
+    # (first, Manager=off or not: /run keeps its contents across a restart on Hydra (VM test,
+    # a power-off -f), and a /run/systemd/system left there makes systemctl and the package
+    # scripts believe systemd runs; the marker's pid must be a live manager, not a process
+    # that got the number in this boot)
     p=$(cat /run/hydra-systemd/manager 2>/dev/null)
-    if [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; then
-        rm -rf /run/systemd/system
-        rm -f /run/hydra-systemd/manager
+    if [ -n "$p" ]; then
+        case "$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" in
+        *hydra-systemd-user*--system*) ;;
+        *)
+            rm -rf /run/systemd/system
+            rm -f /run/hydra-systemd/manager
+            ;;
+        esac
     fi
+    [ -x "$b" ] || return 0
+    grep -qsx 'Manager=off' /etc/hydra/systemd-system.conf && return 0
     mkdir -p -m 700 /var/log/hydra-systemd
     (
         log=/var/log/hydra-systemd/manager.log
         [ "$(stat -c %s "$log" 2>/dev/null || echo 0)" -gt 1048576 ] && mv -f "$log" "$log.old"
+        # (a login session, the greeter's or autologin's, is in hydra-logind's
+        # /run/systemd/sessions: one directory read a second, nothing that walks /proc; then
+        # 3 s for the greeter to load)
+        n=0
+        until [ $n -ge 20 ] || [ -n "$(ls -A /run/systemd/sessions 2>/dev/null)" ]; do
+            sleep 1
+            n=$((n + 1))
+        done
+        [ $n -lt 20 ] && sleep 3
         wait_s=1
         while :; do
             started=$(date +%s)
