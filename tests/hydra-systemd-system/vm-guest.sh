@@ -90,6 +90,8 @@ off)
     ;;
 install | install3)
     greeter
+    # (the test's own Manager=off of an earlier phase, e.g. first: taken out before installing)
+    rm -f /etc/hydra/systemd-system.conf
     curl -s "$URL/install-services.sh" -o /tmp/install-services.sh
     t0=$(date +%s)
     bash /tmp/install-services.sh avahi cups chrony 2>&1 | tail -40 | sed 's/^/W25S   /'

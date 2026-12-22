@@ -307,10 +307,10 @@ KVM, 2 CPUs, user network; the pool after the wave-24 deploy):
 - **First boot with the manager**: it wrote the baseline (37 units the pool enables: cron,
   smartmontools, accounts-daemon, udisks2, nvmf-*, sockets and timers ...) and left at once
   ("nothing to start"); no `/run/systemd/system`.
-- **install-services.sh avahi cups chrony**: 122 s (apt over the network); avahi-daemon,
+- **install-services.sh avahi cups chrony**: 107-122 s (apt over the network); avahi-daemon,
   cupsd and chronyd started through the manager, `HYDRA-SERVICES OK`.
-- **After a reboot** of the same overlay, all three (and docker's two units) were running
-  under `/system.slice`, nothing failed:
+- **After a reboot** of the same overlay, all three and containerd were running under
+  `/system.slice`; the only failed unit is docker.service (below):
   - cups: `lpstat -r` "scheduler is running"; the web UI on `http://localhost:631/` answers
     200; `cups.service` is `Type=notify`, run as simple (logged).
     printer-driver-cups-pdf installs; no printer is set up by it (`lpstat -v`: none).
@@ -331,7 +331,7 @@ KVM, 2 CPUs, user network; the pool after the wave-24 deploy):
   bridges for containers. `LimitNOFILE=infinity` was refused (EPERM) before the manager
   learnt to clamp it to `fs.nr_open`, and docker's `StartLimitBurst=` in `[Service]`
   (its old place) was ignored, so dockerd restarted every 2 s; both fixed (it now gives up
-  after 3 starts in 60 s, `failed`). Not fixed here (kernel side): netfilter, overlayfs.
+  after 3 starts in 60 s: `failed (Result: start-limit-hit)`, also after a reboot). Not fixed here (kernel side): netfilter, overlayfs.
 - **KDE login** with the manager and the services running: `tools/test_session.py login`
   passed (SDDM login, the session's scope and processes, the polkit agent, pkexec, Restart).
 - **Boot time** to KDE's login screen (the `sddm-greeter` start after the kernel's start,
