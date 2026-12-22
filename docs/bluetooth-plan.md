@@ -123,8 +123,8 @@ sockets) and wakes the waiters.
 
 ## 5. Pairing
 
-* BR/EDR Secure Simple Pairing in the host stack: IO capability from `SET_IO_CAPABILITY`
-  (bluetoothd: KeyboardDisplay), authentication requirement "dedicated bonding" (0x02) when
+* BR/EDR Secure Simple Pairing in the host stack: IO capability from the PAIR_DEVICE command or `SET_IO_CAPABILITY`
+  (the agent's: DisplayYesNo for bluedevil and bluetoothctl in the VM run), authentication requirement "dedicated bonding" (0x02) when
   we start it, MITM only when the remote asks (as Linux does).
   - Both sides can display or confirm -> **numeric comparison**: `USER_CONFIRM_REQUEST`
     (confirm_hint 0, the six digits) -> bluedevil's dialog -> `USER_CONFIRM_REPLY`.
@@ -176,3 +176,13 @@ binary exists; one supervisor under `/run/bluetooth/hydra-supervisor`; restart 1
   `HCI_CHANNEL_USER` (exclusive raw access) yet.
 * Other Realtek chips: only `rtl::KNOWN` firmware files are sent (8821C); others need their
   chip table entry and SHA-256 added.
+* bluedevil's "Add Bluetooth Device" wizard always calls `Device1.Connect` after pairing; with
+  no profile Hydra can connect yet (no audio, no BNEP: "kernel lacks bnep-protocol support")
+  it shows "The setup of ... has failed" although the pairing worked (the device is paired,
+  bonded and trusted; the link key is stored). Seen with the fake phone in the VM; a real phone
+  probably does the same until the audio step.
+* `/proc/sys/kernel/hostname` does not exist (bluetoothd's hostname plugin logs it): the
+  adapter's name is "BlueZ 5.85" instead of the computer's name. A `Name=` in
+  `/etc/bluetooth/main.conf` or the missing proc file (Linux layer) fixes it.
+* No advertising (`READ_ADV_FEATURES` and the advertisement monitor commands answer Unknown
+  Command; bluetoothd carries on without them).
