@@ -320,6 +320,11 @@ struct Ap3 {
     assoc_rsn: Option<Vec<u8>>,
     /// Silent to commits (a lost exchange).
     deaf: bool,
+    /// The pairwise key in use for frames (the new one only after message 4).
+    tk_in_use: Option<[u8; 16]>,
+    /// Message 3 carries an RSNXE (default: when the beacon has one) / this RSN body.
+    msg3_rsnxe: Option<Vec<u8>>,
+    msg3_rsn: Option<Vec<u8>>,
 }
 
 impl Ap3 {
@@ -330,7 +335,7 @@ impl Ap3 {
         if caps & 0x80 != 0 {
             rsn.extend_from_slice(&[0, 0, 0x00, 0x0f, 0xac, 6]);
         }
-        Ap3 { pass: pass.to_vec(), akms: akms.to_vec(), caps, h2e, rsn, sae: None, sae_akm: true, pmk: [0; 32], pmkid: None, anonce: [0x33; 32], replay: 0, ptk: None, gtk: (0..16).map(|i| 0xb0 + i as u8).collect(), ipn: 10, pn: 0, seq: 0, protect: false, assoc_rsn: None, deaf: false }
+        Ap3 { pass: pass.to_vec(), akms: akms.to_vec(), caps, h2e, rsn, sae: None, sae_akm: true, pmk: [0; 32], pmkid: None, anonce: [0x33; 32], replay: 0, ptk: None, gtk: (0..16).map(|i| 0xb0 + i as u8).collect(), ipn: 10, pn: 0, seq: 0, protect: false, assoc_rsn: None, deaf: false, tk_in_use: None, msg3_rsnxe: if h2e { Some(vec![0x20]) } else { None }, msg3_rsn: None }
     }
 
     fn beacon(&self) -> Vec<u8> {
@@ -434,7 +439,7 @@ impl Ap3 {
             return f;
         }
         self.pn += 1;
-        crypto::ccmp_encrypt(&self.ptk.as_ref().unwrap().tk, &f, self.pn, 0).unwrap()
+        crypto::ccmp_encrypt(&self.tk(), &f, self.pn, 0).unwrap()
     }
 
     fn msg1(&mut self) -> Vec<u8> {
@@ -461,7 +466,10 @@ impl Ap3 {
 
     fn msg3_with(&mut self, igtk: bool) -> Vec<u8> {
         self.replay += 1;
-        let mut d = ie(48, &self.rsn);
+        let mut d = ie(48, self.msg3_rsn.as_ref().unwrap_or(&self.rsn));
+        if let Some(x) = &self.msg3_rsnxe {
+            d.extend(ie(244, x));
+        }
         let mut g = vec![0xdd, 22, 0x00, 0x0f, 0xac, 1, 1, 0];
         g.extend_from_slice(&self.gtk);
         d.extend(g);
@@ -491,12 +499,16 @@ impl Ap3 {
         let Some(k) = eapol::parse_key(k) else { return false };
         let kck = self.ptk.as_ref().unwrap().kck;
         let ok = k.info == self.version() | eapol::KI_PAIRWISE | eapol::KI_MIC | eapol::KI_SECURE && k.replay == self.replay && self.mic(&kck, k.raw) == k.mic;
-        self.protect |= ok;
+        if ok {
+            self.protect = true;
+            self.tk_in_use = Some(self.ptk.as_ref().unwrap().tk);
+            self.pn = 0;
+        }
         ok
     }
 
     fn tk(&self) -> [u8; 16] {
-        self.ptk.as_ref().unwrap().tk
+        self.tk_in_use.unwrap_or_else(|| self.ptk.as_ref().unwrap().tk)
     }
 
     /// A management frame for us from the AP, CCMP-protected with the PTK (the software
@@ -532,7 +544,7 @@ fn sta_eapol3(c: &chip::Chip<Model>, ap: &Ap3, from: usize) -> Vec<Vec<u8>> {
         .filter(|p| qsel(p) < 16)
         .filter_map(|p| {
             let f = air(c, &p);
-            let plain = if f[1] & 0x40 != 0 { crypto::ccmp_decrypt(&ap.tk(), &f).unwrap().0 } else { f };
+            let plain = if f[1] & 0x40 != 0 { crypto::ccmp_decrypt(&ap.tk(), &f).or_else(|| crypto::ccmp_decrypt(&ap.ptk.as_ref().unwrap().tk, &f)).expect("the AP decrypts it").0 } else { f };
             let hl = crypto::data_hdr_len(&plain).unwrap();
             (plain[hl + 6..hl + 8] == eapol::ETHERTYPE_EAPOL.to_be_bytes()).then(|| plain[hl + 8..].to_vec())
         })
@@ -713,7 +725,7 @@ fn wpa3_wrong_password_asks_for_it_after_two_tries() {
         let resent = mgmt_sent(&c, at).iter().filter(|f| f[0] == 0xb0 && f[26] == 2).count();
         assert_eq!(resent, 3, "the confirm is sent again three times");
         assert!(!l.joining() && !l.connected(), "{:?}", l.log);
-        assert!(l.log.iter().any(|x| x.contains("SAE failed (no SAE confirm from the access point (wrong password?))")), "{:?}", l.log);
+        assert!(l.log.iter().any(|x| x.contains("SAE failed (the access point's SAE confirm did not check (wrong password?))")), "{:?}", l.log);
         if round == 0 {
             assert!(!l.need_key, "{:?}", l.log);
             assert!(l.rejoin_ms.is_some());
@@ -732,10 +744,10 @@ fn transition_network_prefers_sae_and_falls_back_to_psk() {
     let at = c.hw.bus.trace.len();
     l.connect(&mut c, &ap.entry(), 1000).expect("connect");
     assert_eq!(&mgmt_sent(&c, at)[0][24..26], &[3, 0], "SAE first");
-    // the AP refuses the commit (status 1): SAE failed on a transition network
-    l.on_frame(&mut c, &mgmt(0xb0, &[3, 0, 1, 0, 1, 0]), Some(-40), 1010);
+    // the AP does not do SAE (status 13, algorithm not supported)
+    l.on_frame(&mut c, &mgmt(0xb0, &[3, 0, 1, 0, 13, 0]), Some(-40), 1010);
     assert!(!l.joining());
-    assert!(l.sae_failed == Some(AP));
+    assert!(l.sae_failed.is_some_and(|(b, _)| b == AP));
     assert_eq!(l.rejoin_ms, Some(500));
     assert!(!l.need_key);
     // the next join: open authentication and WPA2-PSK (with PMF, the AP being capable)
@@ -969,4 +981,289 @@ fn info_text_has_caps_method_and_pmf() {
     // an older driver (no caps): no caps line
     let t = ctl::info(&ctl::Info::default());
     assert!(!t.contains("caps="));
+}
+
+// ---------------------------------------------------------------------------------------
+// review 1
+// ---------------------------------------------------------------------------------------
+
+/// Ticks through the SAE retries until the exchange gives up (4 tries of 600 ms).
+fn sae_give_up(c: &mut chip::Chip<Model>, l: &mut link::Link, from: u64) {
+    for i in 1..=5 {
+        l.tick(c, from + 610 * i);
+    }
+    assert!(!l.joining(), "{:?}", l.log);
+}
+
+fn fell_back(l: &link::Link) -> bool {
+    l.log.iter().any(|x| x.contains("is joined with WPA2-PSK next"))
+}
+
+/// The first frame of the next join: SAE (true) or open authentication.
+fn next_join_is_sae(c: &mut chip::Chip<Model>, l: &mut link::Link, ap: &Ap3, now: u64) -> bool {
+    let at = c.hw.bus.trace.len();
+    l.connect(c, &ap.entry(), now).expect("connect");
+    let f = mgmt_sent(c, at)[0].clone();
+    f[24..26] == [3, 0]
+}
+
+#[test]
+fn review1_fallback_only_when_the_ap_does_not_do_sae() {
+    let trans = || Ap3::new(PASS, &[ieee80211::AKM_PSK, ieee80211::AKM_SAE], 0x80, false);
+    // a refusal with another status: no fallback (a forged one must not downgrade us)
+    let ap = trans();
+    let (mut c, mut l) = link3();
+    l.connect(&mut c, &ap.entry(), 1000).unwrap();
+    l.on_frame(&mut c, &mgmt(0xb0, &[3, 0, 1, 0, 1, 0]), Some(-40), 1010);
+    assert!(!fell_back(&l) && l.sae_failed.is_none(), "{:?}", l.log);
+    assert!(next_join_is_sae(&mut c, &mut l, &ap, 2000));
+    // an anti-clogging loop: no fallback
+    for i in 0..4 {
+        l.on_frame(&mut c, &mgmt(0xb0, &[3, 0, 1, 0, 76, 0, 19, 0, 1, 2, 3, i]), Some(-40), 2010 + i as u64);
+    }
+    assert!(!l.joining() && !fell_back(&l), "{:?}", l.log);
+    // our confirm unanswered (the AP does SAE): no fallback
+    let mut ap2 = trans();
+    ap2.pass = b"other-password".to_vec();
+    let at = c.hw.bus.trace.len();
+    l.connect(&mut c, &ap2.entry(), 3000).unwrap();
+    assert!(!sae_exchange(&mut c, &mut l, &mut ap2, at, 3010));
+    sae_give_up(&mut c, &mut l, 3010);
+    assert!(!fell_back(&l), "{:?}", l.log);
+    // no answer at all to the commit: fallback
+    let at = c.hw.bus.trace.len();
+    l.connect(&mut c, &ap.entry(), 9000).unwrap();
+    let _ = at;
+    sae_give_up(&mut c, &mut l, 9000);
+    assert!(fell_back(&l), "{:?}", l.log);
+    assert!(!next_join_is_sae(&mut c, &mut l, &ap, 13000), "PSK after no answer");
+    // ... for 5 minutes, then SAE again
+    l.disconnect(&mut c, "test");
+    assert!(next_join_is_sae(&mut c, &mut l, &ap, 13000 + link::SAE_FALLBACK_MS + 1));
+}
+
+#[test]
+fn review1_never_fall_back_on_a_strict_network() {
+    // MFPR in a beacon offering SAE and PSK: never PSK
+    let ap = Ap3::new(PASS, &[ieee80211::AKM_PSK, ieee80211::AKM_SAE], 0xc0, false);
+    let (mut c, mut l) = link3();
+    l.connect(&mut c, &ap.entry(), 1000).unwrap();
+    l.on_frame(&mut c, &mgmt(0xb0, &[3, 0, 1, 0, 13, 0]), Some(-40), 1010);
+    assert!(!fell_back(&l), "{:?}", l.log);
+    assert!(next_join_is_sae(&mut c, &mut l, &ap, 2000));
+    // an SSID once heard WPA3-only: a later "transition" beacon (forged) gets SAE only
+    let (mut c, mut l) = link3();
+    l.note_bss(&Ap3::new(PASS, &[ieee80211::AKM_SAE], 0xc0, false).entry().bss);
+    let spoof = Ap3::new(PASS, &[ieee80211::AKM_PSK, ieee80211::AKM_SAE], 0x80, false);
+    l.connect(&mut c, &spoof.entry(), 1000).unwrap();
+    sae_give_up(&mut c, &mut l, 1000);
+    assert!(!fell_back(&l), "{:?}", l.log);
+    assert!(next_join_is_sae(&mut c, &mut l, &spoof, 5000));
+    // an SSID joined with PMF required: strict from then on
+    let mut ap3 = Ap3::new(PASS, &[ieee80211::AKM_SAE], 0xc0, false);
+    let (_c, l) = wpa3_up(&mut ap3);
+    assert!(!l.psk_fallback_ok(&spoof.entry().bss));
+}
+
+#[test]
+fn review1_forged_commits_do_not_spoil_the_exchange() {
+    let mut ap = Ap3::new(PASS, &[ieee80211::AKM_SAE], 0xc0, false);
+    let (mut c, mut l) = link3();
+    let at = c.hw.bus.trace.len();
+    l.connect(&mut c, &ap.entry(), 1000).unwrap();
+    let commit = mgmt_sent(&c, at)[0].clone();
+    // an invalid commit (an element off the curve): ignored
+    let mut r = |b: &mut [u8]| ap_rng(b);
+    let mut evil = sae::Sae::new(AP, ME, b"attacker-pw", None, &mut r).unwrap().commit_frame();
+    let mut bad = evil.clone();
+    bad[6 + 2 + 32 + 63] ^= 1;
+    l.on_frame(&mut c, &mgmt(0xb0, &bad), Some(-40), 1002);
+    assert!(l.joining(), "{:?}", l.log);
+    // a valid commit from someone without the password: answered, but it does not
+    // replace what the real access point sends next
+    l.on_frame(&mut c, &mgmt(0xb0, &evil), Some(-40), 1003);
+    evil.clear();
+    let answers = ap.on_sae(&commit);
+    let at = c.hw.bus.trace.len();
+    for a in &answers {
+        l.on_frame(&mut c, a, Some(-40), 1010);
+    }
+    let out = mgmt_sent(&c, at);
+    let conf = out.iter().find(|f| f[0] == 0xb0).expect("our confirm for the real commit");
+    ap.on_sae(conf);
+    assert!(ap.pmkid.is_some(), "the AP accepts our confirm");
+    assert!(out.iter().any(|f| f[0] == 0x00), "associating: {:?}", l.log);
+}
+
+#[test]
+fn review1_silence_keeps_the_passphrase_a_bad_confirm_does_not() {
+    // a deaf access point after its commit (or a forged commit): no evidence, kept
+    let mut ap = Ap3::new(PASS, &[ieee80211::AKM_SAE], 0xc0, false);
+    let (mut c, mut l) = link3();
+    for round in 0..3u64 {
+        let now = 1000 + 10_000 * round;
+        let at = c.hw.bus.trace.len();
+        l.connect(&mut c, &ap.entry(), now).unwrap();
+        let commit = mgmt_sent(&c, at)[0].clone();
+        let answers = ap.on_sae(&commit);
+        l.on_frame(&mut c, &answers[0], Some(-40), now + 5); // its commit only
+        sae_give_up(&mut c, &mut l, now + 5);
+    }
+    assert!(!l.need_key, "{:?}", l.log);
+    assert!(l.log.iter().any(|x| x.contains("no SAE confirm from the access point") && x.contains("passphrase is kept")), "{:?}", l.log);
+    // a confirm that does not check (another password), twice: the passphrase is asked for
+    let mut ap = Ap3::new(b"another-password", &[ieee80211::AKM_SAE], 0xc0, false);
+    let (mut c, mut l) = link3();
+    for round in 0..2u64 {
+        let now = 1000 + 10_000 * round;
+        let at = c.hw.bus.trace.len();
+        l.connect(&mut c, &ap.entry(), now).unwrap();
+        assert!(!sae_exchange(&mut c, &mut l, &mut ap, at, now + 5));
+        sae_give_up(&mut c, &mut l, now + 5);
+    }
+    assert!(l.need_key, "{:?}", l.log);
+}
+
+#[test]
+fn review1_message_3_must_repeat_the_rsnxe_and_group_management_cipher() {
+    // H2E: message 3 without the RSNXE
+    let mut ap = Ap3::new(PASS, &[ieee80211::AKM_SAE], 0xc0, true);
+    ap.msg3_rsnxe = None;
+    let (mut c, mut l) = link3();
+    let at = c.hw.bus.trace.len();
+    l.connect(&mut c, &ap.entry(), 1000).unwrap();
+    assert!(sae_exchange(&mut c, &mut l, &mut ap, at, 1010));
+    l.on_frame(&mut c, &assoc_resp(), Some(-40), 1020);
+    assert!(!handshake3(&mut c, &mut l, &mut ap, true, 1100));
+    assert!(l.log.iter().any(|x| x.contains("differs from its beacon")), "{:?}", l.log);
+    // a beacon with the H2E bit stripped (we join with hunting and pecking), the real
+    // access point's message 3 with its RSNXE: refused
+    let mut ap = Ap3::new(PASS, &[ieee80211::AKM_SAE], 0xc0, false);
+    ap.msg3_rsnxe = Some(vec![0x20]);
+    let (mut c, mut l) = link3();
+    let at = c.hw.bus.trace.len();
+    l.connect(&mut c, &ap.entry(), 1000).unwrap();
+    assert!(sae_exchange(&mut c, &mut l, &mut ap, at, 1010));
+    l.on_frame(&mut c, &assoc_resp(), Some(-40), 1020);
+    assert!(!handshake3(&mut c, &mut l, &mut ap, true, 1100));
+    assert!(!l.authorized());
+    // another group management cipher in message 3 (BIP-GMAC-256, 12)
+    let mut ap = Ap3::new(PASS, &[ieee80211::AKM_SAE], 0xc0, false);
+    let mut r = ap.rsn.clone();
+    let n = r.len();
+    r[n - 1] = 12;
+    ap.msg3_rsn = Some(r);
+    let (mut c, mut l) = link3();
+    let at = c.hw.bus.trace.len();
+    l.connect(&mut c, &ap.entry(), 1000).unwrap();
+    assert!(sae_exchange(&mut c, &mut l, &mut ap, at, 1010));
+    l.on_frame(&mut c, &assoc_resp(), Some(-40), 1020);
+    assert!(!handshake3(&mut c, &mut l, &mut ap, true, 1100));
+    assert!(l.log.iter().any(|x| x.contains("differs from its beacon")), "{:?}", l.log);
+}
+
+#[test]
+fn review1_management_packet_numbers_restart_with_a_new_pairwise_key() {
+    let mut ap = Ap3::new(PASS, &[ieee80211::AKM_SAE], 0xc0, false);
+    let (mut c, mut l) = wpa3_up(&mut ap);
+    // management frames up to PN 50 with the first key
+    ap.pn = 49;
+    let q = ap.protected_mgmt(0xd0, &[8, 0, 1, 1]);
+    l.on_frame_rx(&mut c, &q, None, false, 2000);
+    assert_eq!(l.pmf_n.sa_answered, 1);
+    // a pairwise rekey (the AP's frames under the old key until message 4)
+    ap.anonce = [0x44; 32];
+    assert!(handshake3(&mut c, &mut l, &mut ap, true, 3000), "{:?}", l.log);
+    // the new key's packet numbers start at 1: taken
+    let q = ap.protected_mgmt(0xd0, &[8, 0, 2, 2]);
+    l.on_frame_rx(&mut c, &q, None, false, 4000);
+    assert_eq!(l.pmf_n.sa_answered, 2, "{:?}", l.log);
+}
+
+#[test]
+fn review1_sae_passwords_outside_wpa2_rules() {
+    // 64 hex digits: a PSK for WPA2 and the password itself for SAE
+    let hexpw: Vec<u8> = b"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".to_vec();
+    for pw in [hexpw.clone(), b"short".to_vec()] {
+        eapol::set_policy(eapol::Policy::FULL);
+        let mut ap = Ap3::new(&pw, &[ieee80211::AKM_SAE], 0xc0, false);
+        let mut c = bring_up();
+        let mut l = link::Link::new(ME, 512);
+        l.rng = test_rng;
+        assert!(l.set_secret(SSID, &pw));
+        let at = c.hw.bus.trace.len();
+        l.connect(&mut c, &ap.entry(), 1000).expect("connect");
+        assert!(sae_exchange(&mut c, &mut l, &mut ap, at, 1010), "{:?}", l.log);
+        l.on_frame(&mut c, &assoc_resp(), Some(-40), 1020);
+        assert!(handshake3(&mut c, &mut l, &mut ap, true, 1100), "{:?}", l.log);
+        assert!(l.authorized());
+    }
+    // a password too short for WPA2: refused on a WPA2-only network, never a PSK
+    let mut c = bring_up();
+    let mut l = link::Link::new(ME, 512);
+    assert!(l.set_secret(SSID, b"short"));
+    let wpa2 = Ap3::new(b"short", &[ieee80211::AKM_PSK], 0, false);
+    let e = l.connect(&mut c, &wpa2.entry(), 1000).unwrap_err();
+    assert!(e.contains("good for WPA3-SAE only"), "{}", e);
+    // nor on a transition network after SAE failed
+    let trans = Ap3::new(b"short", &[ieee80211::AKM_PSK, ieee80211::AKM_SAE], 0x80, false);
+    l.connect(&mut c, &trans.entry(), 2000).unwrap();
+    sae_give_up(&mut c, &mut l, 2000);
+    assert!(next_join_is_sae(&mut c, &mut l, &trans, 6000));
+    assert!(!l.set_secret(SSID, &[b'x'; 129]));
+}
+
+#[test]
+fn review1_each_sa_query_retry_has_a_fresh_id_and_any_answer_counts() {
+    let mut ap = Ap3::new(PASS, &[ieee80211::AKM_SAE], 0xc0, false);
+    let (mut c, mut l) = wpa3_up(&mut ap);
+    let at = c.hw.bus.trace.len();
+    l.on_frame(&mut c, &mgmt(0xc0, &7u16.to_le_bytes()), None, 2000);
+    let b = ap.beacon();
+    for t in [2100u64, 2250, 2500] {
+        l.on_frame(&mut c, &b, Some(-40), t);
+        l.tick(&mut c, t);
+    }
+    let ids: Vec<[u8; 2]> = mgmt_sent(&c, at).iter().map(|f| ap.open_mgmt(f).0).map(|q| [q[26], q[27]]).collect();
+    assert!(ids.len() >= 3, "{:?}", ids);
+    for i in 1..ids.len() {
+        assert!(!ids[..i].contains(&ids[i]), "a fresh ID each time: {:?}", ids);
+    }
+    // the answer to the first one arrives late: it counts
+    let r = ap.protected_mgmt(0xd0, &[8, 1, ids[0][0], ids[0][1]]);
+    l.on_frame_rx(&mut c, &r, None, false, 2600);
+    assert_eq!(l.pmf_n.sa_ok, 1);
+    l.tick(&mut c, 3500);
+    assert!(l.connected());
+}
+
+#[test]
+fn review1_chip_decrypted_management_frames_are_checked() {
+    let mut ap = Ap3::new(PASS, &[ieee80211::AKM_SAE], 0xc0, false);
+    let (mut c, mut l) = wpa3_up(&mut ap);
+    let chip_form = |enc: &[u8], tk: &[u8; 16]| {
+        let (plain, _, _) = crypto::ccmp_decrypt(tk, enc).unwrap();
+        let mut f = enc[..32].to_vec();
+        f.extend_from_slice(&plain[24..]);
+        f.extend_from_slice(&enc[enc.len() - 8..]);
+        f
+    };
+    // a "decrypted" deauthentication whose MIC does not check with our key: dropped
+    let enc = ap.protected_mgmt(0xc0, &3u16.to_le_bytes());
+    let mut f = chip_form(&enc, &ap.tk());
+    let n = f.len();
+    f[n - 1] ^= 1;
+    l.on_frame_rx(&mut c, &f, None, true, 2000);
+    assert!(l.connected());
+    assert!(l.log.iter().any(|x| x.contains("chip decrypted has no MIC that checks")), "{:?}", l.log);
+    // the body changed after the chip's decryption: dropped
+    let enc = ap.protected_mgmt(0xc0, &3u16.to_le_bytes());
+    let mut f = chip_form(&enc, &ap.tk());
+    f[32] ^= 1;
+    l.on_frame_rx(&mut c, &f, None, true, 2010);
+    assert!(l.connected());
+    // a good one (the MIC as received, or left decrypted): honoured
+    let enc = ap.protected_mgmt(0xc0, &3u16.to_le_bytes());
+    l.on_frame_rx(&mut c, &chip_form(&enc, &ap.tk()), None, true, 2020);
+    assert!(!l.connected(), "{:?}", l.log);
 }
