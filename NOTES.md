@@ -756,3 +756,16 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
   - The RSNXE mismatch logs both values (`Out::Note`).
   - `pmf::SA_IDS_MAX` comes from the retry timing (const assert).
   - hydra-nm changes: `nmcore.h` (winfo td/pw_doubt, act_view pw_doubt, fake td) and `hydra-nm.c` (asked_doubt, the profile rewrite).
+
+## w25-w
+
+Wave 25, group 25-W: PMKSA caching and Wi-Fi step W6 (power save, roaming, country rules, Bluetooth coexistence, driver restart recovery); docs/wifi-plan.md section 15, docs/wifi-chips.md (survey).
+- Shared files changed (each marked `w25-w`):
+  - `src/ipc/protocol.rs`: `MSG_WIFI_COUNTRY = 0xB208` (after `MSG_WIFI_LIST`).
+  - `src/compat/linux/wifictl.rs`: request `K` (3 bytes, 2 alphanumerics) → `MSG_WIFI_COUNTRY`.
+  - `src/task/supervisor.rs`: `wifi_args` boot words `rtwlps`, `rtwnoroam`, `rtwnopmksa`, `rtwcoexwonly`.
+  - `tests/host-w21-w`, `host-w22-f`, `host-w23-n`, `host-w24-w` `src/lib.rs`: `#[path]` modules `pmksa`, `regd`, `roam`, `lps` (the driver's link uses them); `host-w20-w` only `regd`. `host-w23-n` `tests.rs` `info_lines`: the INFO text has `country=00` and `coex=wifi-only` now.
+  - wifi-rtw88 `Chip::mailbox` moved from `join.rs` to `chip.rs` (coex.rs calls it, and host-w20-w builds coex.rs without join.rs).
+- New: `tests/host-w25-w` (29 tests), `tests/hydra-nm/restart.sh` (run by integration.sh), `tools/wifi/hydra-wifi-req.sh` (one `/dev/hydra-wifi` request from a root shell, for SSH on the NUC).
+- Driver-only (owned): `userland/drivers/wifi-rtw88` (`pmksa.rs`, `regd.rs`, `roam.rs`, `lps.rs` new; coex, link, sta, eapol, join, txdesc, txpower, scan, ctl, main changed; THIRD-PARTY.md rows for `ps.c`/`ps.h`, `regd.c`/`regd.h` and the new coex/fw parts). hydra-nm: `nmcore.h` (INFO words, crda parsing, fake restart/country), `hydra-nm.c` (rejoin after a driver restart, country from `/etc/default/crda`, `--crda FILE`, SIGUSR2 in fake mode).
+- Deploy: the kernel (driver embedded) and `hydra-nm.elf`. No packages. LPS is off by default (boot word `rtwlps`).
