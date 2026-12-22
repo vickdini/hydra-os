@@ -325,6 +325,8 @@ struct Ap3 {
     /// Message 3 carries an RSNXE (default: when the beacon has one) / this RSN body.
     msg3_rsnxe: Option<Vec<u8>>,
     msg3_rsn: Option<Vec<u8>>,
+    /// More KDEs in message 3 (Transition Disable).
+    msg3_extra: Vec<u8>,
 }
 
 impl Ap3 {
@@ -335,7 +337,7 @@ impl Ap3 {
         if caps & 0x80 != 0 {
             rsn.extend_from_slice(&[0, 0, 0x00, 0x0f, 0xac, 6]);
         }
-        Ap3 { pass: pass.to_vec(), akms: akms.to_vec(), caps, h2e, rsn, sae: None, sae_akm: true, pmk: [0; 32], pmkid: None, anonce: [0x33; 32], replay: 0, ptk: None, gtk: (0..16).map(|i| 0xb0 + i as u8).collect(), ipn: 10, pn: 0, seq: 0, protect: false, assoc_rsn: None, deaf: false, tk_in_use: None, msg3_rsnxe: if h2e { Some(vec![0x20]) } else { None }, msg3_rsn: None }
+        Ap3 { pass: pass.to_vec(), akms: akms.to_vec(), caps, h2e, rsn, sae: None, sae_akm: true, pmk: [0; 32], pmkid: None, anonce: [0x33; 32], replay: 0, ptk: None, gtk: (0..16).map(|i| 0xb0 + i as u8).collect(), ipn: 10, pn: 0, seq: 0, protect: false, assoc_rsn: None, deaf: false, tk_in_use: None, msg3_rsnxe: if h2e { Some(vec![0x20]) } else { None }, msg3_rsn: None, msg3_extra: Vec::new() }
     }
 
     fn beacon(&self) -> Vec<u8> {
@@ -470,6 +472,7 @@ impl Ap3 {
         if let Some(x) = &self.msg3_rsnxe {
             d.extend(ie(244, x));
         }
+        d.extend_from_slice(&self.msg3_extra);
         let mut g = vec![0xdd, 22, 0x00, 0x0f, 0xac, 1, 1, 0];
         g.extend_from_slice(&self.gtk);
         d.extend(g);
@@ -708,7 +711,7 @@ fn wpa3_anti_clogging_through_the_link() {
 }
 
 #[test]
-fn wpa3_wrong_password_asks_for_it_after_two_tries() {
+fn wpa3_wrong_password_is_doubted_after_two_tries_never_wiped() {
     let mut ap = Ap3::new(b"another-password", &[ieee80211::AKM_SAE], 0xc0, false);
     let (mut c, mut l) = link3();
     let mut now = 1000;
@@ -725,15 +728,17 @@ fn wpa3_wrong_password_asks_for_it_after_two_tries() {
         let resent = mgmt_sent(&c, at).iter().filter(|f| f[0] == 0xb0 && f[26] == 2).count();
         assert_eq!(resent, 3, "the confirm is sent again three times");
         assert!(!l.joining() && !l.connected(), "{:?}", l.log);
-        assert!(l.log.iter().any(|x| x.contains("SAE failed (the access point's SAE confirm did not check (wrong password?))")), "{:?}", l.log);
-        if round == 0 {
-            assert!(!l.need_key, "{:?}", l.log);
-            assert!(l.rejoin_ms.is_some());
-        }
+        assert!(l.log.iter().any(|x| x.contains("SAE confirm failed \u{2014} the password may be wrong")), "{:?}", l.log);
+        assert!(!l.need_key && l.rejoin_ms.is_some(), "{:?}", l.log);
+        assert_eq!(l.pw_doubt, round == 1);
         now += 5000;
     }
-    assert!(l.need_key, "{:?}", l.log);
-    assert!(l.log.iter().any(|x| x.contains("refused our handshake twice in a row")), "{:?}", l.log);
+    // review 2: never wiped for SAE; doubted (pw_doubt=1 for hydra-nm); a new one clears it
+    assert!(!l.need_key && l.psk.is_some(), "{:?}", l.log);
+    assert!(l.pw_doubt);
+    assert!(l.set_secret(SSID, b"another-password"));
+    assert!(!l.pw_doubt);
+    assert!(!l.log.iter().any(|x| x.contains("refused our handshake twice in a row")), "{:?}", l.log);
 }
 
 #[test]
@@ -1111,7 +1116,7 @@ fn review1_silence_keeps_the_passphrase_a_bad_confirm_does_not() {
     }
     assert!(!l.need_key, "{:?}", l.log);
     assert!(l.log.iter().any(|x| x.contains("no SAE confirm from the access point") && x.contains("passphrase is kept")), "{:?}", l.log);
-    // a confirm that does not check (another password), twice: the passphrase is asked for
+    // a confirm that does not check (another password), twice: doubted, kept (review 2)
     let mut ap = Ap3::new(b"another-password", &[ieee80211::AKM_SAE], 0xc0, false);
     let (mut c, mut l) = link3();
     for round in 0..2u64 {
@@ -1121,7 +1126,7 @@ fn review1_silence_keeps_the_passphrase_a_bad_confirm_does_not() {
         assert!(!sae_exchange(&mut c, &mut l, &mut ap, at, now + 5));
         sae_give_up(&mut c, &mut l, now + 5);
     }
-    assert!(l.need_key, "{:?}", l.log);
+    assert!(!l.need_key && l.psk.is_some() && l.pw_doubt, "{:?}", l.log);
 }
 
 #[test]
@@ -1266,4 +1271,239 @@ fn review1_chip_decrypted_management_frames_are_checked() {
     let enc = ap.protected_mgmt(0xc0, &3u16.to_le_bytes());
     l.on_frame_rx(&mut c, &chip_form(&enc, &ap.tk()), None, true, 2020);
     assert!(!l.connected(), "{:?}", l.log);
+}
+
+// ---------------------------------------------------------------------------------------
+// review 2
+// ---------------------------------------------------------------------------------------
+
+/// A valid SAE commit from someone with another password (a forger), source AP.
+fn forged_commit(n: u8) -> Vec<u8> {
+    let mut seed = n as u64 * 7919 + 1;
+    let mut r = move |b: &mut [u8]| {
+        for x in b.iter_mut() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *x = (seed >> 33) as u8;
+        }
+    };
+    let pw = format!("attacker-{}", n);
+    mgmt(0xb0, &sae::Sae::new(AP, ME, pw.as_bytes(), None, &mut r).unwrap().commit_frame())
+}
+
+#[test]
+fn review2_many_forged_commits_do_not_lock_out_the_real_ap() {
+    let mut ap = Ap3::new(PASS, &[ieee80211::AKM_SAE], 0xc0, false);
+    let (mut c, mut l) = link3();
+    let at = c.hw.bus.trace.len();
+    l.connect(&mut c, &ap.entry(), 1000).unwrap();
+    let commit = mgmt_sent(&c, at)[0].clone();
+    // more forged valid commits than the exchange keeps
+    for n in 0..(sae::MAX_PEERS as u8 + 2) {
+        l.on_frame(&mut c, &forged_commit(n), Some(-40), 1001 + n as u64);
+    }
+    assert!(l.joining());
+    let answers = ap.on_sae(&commit);
+    let at = c.hw.bus.trace.len();
+    for a in &answers {
+        l.on_frame(&mut c, a, Some(-40), 1020);
+    }
+    let out = mgmt_sent(&c, at);
+    ap.on_sae(out.iter().find(|f| f[0] == 0xb0).expect("our confirm for the real commit"));
+    assert!(ap.pmkid.is_some());
+    assert!(out.iter().any(|f| f[0] == 0x00), "associating: {:?}", l.log);
+}
+
+#[test]
+fn review2_forged_confirms_never_wipe_the_password() {
+    let mut ap = Ap3::new(PASS, &[ieee80211::AKM_SAE], 0xc0, false);
+    let (mut c, mut l) = link3();
+    // the real commit, then a forged confirm instead of the real one, twice: doubted, kept
+    for round in 0..2u64 {
+        let now = 1000 + 10_000 * round;
+        let at = c.hw.bus.trace.len();
+        l.connect(&mut c, &ap.entry(), now).unwrap();
+        let answers = ap.on_sae(&mgmt_sent(&c, at)[0]);
+        l.on_frame(&mut c, &answers[0], Some(-40), now + 5);
+        let mut forged = vec![3, 0, 2, 0, 0, 0, 1, 0];
+        forged.extend_from_slice(&[0x5a; 32]);
+        l.on_frame(&mut c, &mgmt(0xb0, &forged), Some(-40), now + 6);
+        sae_give_up(&mut c, &mut l, now + 6);
+    }
+    assert!(l.pw_doubt && !l.need_key && l.psk.as_ref().is_some_and(|p| p.password.is_some()), "{:?}", l.log);
+    // with a forged commit besides the real one, a confirm that does not check is no hint
+    let (mut c, mut l) = link3();
+    for round in 0..3u64 {
+        let now = 1000 + 10_000 * round;
+        let at = c.hw.bus.trace.len();
+        l.connect(&mut c, &ap.entry(), now).unwrap();
+        let commit = mgmt_sent(&c, at)[0].clone();
+        l.on_frame(&mut c, &forged_commit(9), Some(-40), now + 2);
+        let answers = ap.on_sae(&commit);
+        l.on_frame(&mut c, &answers[0], Some(-40), now + 5);
+        let mut forged = vec![3, 0, 2, 0, 0, 0, 1, 0];
+        forged.extend_from_slice(&[0x5a; 32]);
+        l.on_frame(&mut c, &mgmt(0xb0, &forged), Some(-40), now + 6);
+        sae_give_up(&mut c, &mut l, now + 6);
+    }
+    assert!(!l.pw_doubt && !l.need_key, "{:?}", l.log);
+    // the info text carries pw_doubt for hydra-nm
+    let t = ctl::info(&ctl::Info { pw_doubt: true, ..ctl::Info::default() });
+    assert!(t.contains("pw_doubt=1\n"));
+}
+
+#[test]
+fn review2_repeated_commits_get_one_confirm_per_100_ms() {
+    let mut ap = Ap3::new(PASS, &[ieee80211::AKM_SAE], 0xc0, false);
+    let (mut c, mut l) = link3();
+    let at = c.hw.bus.trace.len();
+    l.connect(&mut c, &ap.entry(), 1000).unwrap();
+    let answers = ap.on_sae(&mgmt_sent(&c, at)[0]);
+    l.on_frame(&mut c, &answers[0], Some(-40), 1005); // its commit: our confirm
+    let at = c.hw.bus.trace.len();
+    for t in 0..10 {
+        l.on_frame(&mut c, &answers[0], Some(-40), 1010 + t * 5);
+    }
+    assert_eq!(mgmt_sent(&c, at).len(), 1, "one confirm again within 100 ms");
+    l.on_frame(&mut c, &answers[0], Some(-40), 1200);
+    assert_eq!(mgmt_sent(&c, at).len(), 2);
+    assert!(mgmt_sent(&c, at).iter().all(|f| f[26] == 2));
+}
+
+#[test]
+fn review2_strict_ssids_evict_the_least_recent_unpinned_only() {
+    let mut set = link::StrictSet::default();
+    set.add(b"pinned", true);
+    set.add(b"old", false);
+    for i in 0..link::SAE_STRICT_MAX - 3 {
+        set.add(format!("net-{}", i).as_bytes(), false);
+    }
+    set.add(b"refreshed", false);
+    assert_eq!(set.len(), link::SAE_STRICT_MAX);
+    // "net-0" is heard again: it becomes the most recent
+    set.touch(b"net-0");
+    set.add(b"new-1", false);
+    assert!(!set.contains(b"old") && set.contains(b"pinned") && set.contains(b"net-0") && set.contains(b"new-1"));
+    set.add(b"new-2", false);
+    assert!(!set.contains(b"net-1") && set.contains(b"net-0"));
+    assert_eq!(set.len(), link::SAE_STRICT_MAX);
+    assert!(set.pinned(b"pinned") && !set.pinned(b"net-0"));
+    // adding a pinned one again keeps it pinned; an unpinned add does not unpin
+    set.add(b"pinned", false);
+    assert!(set.pinned(b"pinned"));
+    // a full set of pinned ones: an unpinned newcomer is not taken, a pinned one is
+    let mut full = link::StrictSet::default();
+    for i in 0..link::SAE_STRICT_MAX {
+        full.add(format!("p-{}", i).as_bytes(), true);
+    }
+    full.add(b"x", false);
+    assert!(!full.contains(b"x"));
+    full.add(b"y", true);
+    assert!(full.contains(b"y") && !full.contains(b"p-0"));
+}
+
+#[test]
+fn review2_transition_disable_pins_the_ssid() {
+    let mut ap = Ap3::new(PASS, &[ieee80211::AKM_PSK, ieee80211::AKM_SAE], 0x80, false);
+    ap.msg3_extra = vec![0xdd, 5, 0x00, 0x0f, 0xac, 0x20, 0x01];
+    let (_c, l) = wpa3_up(&mut ap);
+    assert!(l.td, "{:?}", l.log);
+    assert!(l.sae_strict.pinned(SSID));
+    assert!(!l.psk_fallback_ok(&ap.entry().bss), "never WPA2-PSK again");
+    assert!(l.log.iter().any(|x| x.contains("Transition Disable")), "{:?}", l.log);
+    let i = ctl::Info { link: "authorized", bss: l.sta.bss.as_ref(), td: l.td, ..ctl::Info::default() };
+    assert!(ctl::info(&i).contains("td=1\n"));
+    // the KDE's parsing: other bits only, truncated, other OUI types
+    assert_eq!(eapol::parse_td_kde(&[0xdd, 5, 0x00, 0x0f, 0xac, 0x20, 0x02]), Some(2));
+    assert_eq!(eapol::parse_td_kde(&[0xdd, 4, 0x00, 0x0f, 0xac, 0x20]), None);
+    assert_eq!(eapol::parse_td_kde(&[0xdd, 5, 0x00, 0x0f, 0xac, 0x21, 0x01]), None);
+    assert_eq!(eapol::parse_td_kde(&[0xdd, 9, 0x00, 0x0f, 0xac, 0x20, 0x01]), None);
+    // without the KDE: no TD
+    let mut ap = Ap3::new(PASS, &[ieee80211::AKM_PSK, ieee80211::AKM_SAE], 0x80, false);
+    let (_c, l) = wpa3_up(&mut ap);
+    assert!(!l.td && !l.sae_strict.contains(SSID));
+}
+
+#[test]
+fn review2_rsnxe_mismatch_logs_both_values() {
+    let mut ap = Ap3::new(PASS, &[ieee80211::AKM_SAE], 0xc0, true);
+    ap.msg3_rsnxe = None;
+    let (mut c, mut l) = link3();
+    let at = c.hw.bus.trace.len();
+    l.connect(&mut c, &ap.entry(), 1000).unwrap();
+    assert!(sae_exchange(&mut c, &mut l, &mut ap, at, 1010));
+    l.on_frame(&mut c, &assoc_resp(), Some(-40), 1020);
+    assert!(!handshake3(&mut c, &mut l, &mut ap, true, 1100));
+    assert!(l.log.iter().any(|x| x == "RSNXE (first octet): beacon 20, message 3 absent"), "{:?}", l.log);
+    assert!(l.log.iter().any(|x| x.contains("RSNXE in message 3 differs")), "{:?}", l.log);
+    assert!(!l.authorized());
+}
+
+#[test]
+fn review2_parse_rsnxe_truncated_and_malformed() {
+    assert_eq!(eapol::parse_rsnxe(&[244, 1, 0x20]), Some(0x20));
+    assert_eq!(eapol::parse_rsnxe(&[244, 0]), Some(0));
+    assert_eq!(eapol::parse_rsnxe(&[244, 3, 0x20]), None, "truncated");
+    assert_eq!(eapol::parse_rsnxe(&[244]), None);
+    assert_eq!(eapol::parse_rsnxe(&[]), None);
+    assert_eq!(eapol::parse_rsnxe(&[48, 2, 1, 0, 244, 1, 0x21]), Some(0x21), "after another element");
+    assert_eq!(eapol::parse_rsnxe(&[0xdd, 0, 244, 1, 0x20]), None, "after the padding");
+    assert_eq!(eapol::parse_rsnxe(&[48, 200, 244, 1, 0x20]), None, "an element running past the end");
+    assert_eq!(pmf::SA_IDS_MAX, 5);
+}
+
+#[test]
+fn review2_ccmp_check_decrypted_accepts_the_t_form() {
+    let tk = [0x42u8; 16];
+    let mut f = mgmt(0xc0, &3u16.to_le_bytes());
+    f[1] = 0;
+    let pn = 77u64;
+    let enc = crypto::ccmp_encrypt(&tk, &f, pn, 0).unwrap();
+    let (plain, _, _) = crypto::ccmp_decrypt(&tk, &enc).unwrap();
+    let body = &plain[24..];
+    // S0 = AES(tk, A0): flags 1, nonce (0x10 management, A2, PN big-endian), counter 0
+    let mut a0 = [0u8; 16];
+    a0[0] = 1;
+    a0[1] = 0x10;
+    a0[2..8].copy_from_slice(&enc[10..16]);
+    for i in 0..6 {
+        a0[8 + i] = (pn >> (8 * (5 - i))) as u8;
+    }
+    crypto::Aes128::new(&tk).encrypt(&mut a0);
+    let mic_enc = &enc[enc.len() - 8..];
+    let t: Vec<u8> = mic_enc.iter().zip(a0.iter()).map(|(m, s)| m ^ s).collect();
+    for mic in [mic_enc.to_vec(), t.clone()] {
+        let mut chip = enc[..32].to_vec();
+        chip.extend_from_slice(body);
+        chip.extend_from_slice(&mic);
+        let (p, got_pn, _) = crypto::ccmp_check_decrypted(&tk, &chip).expect("checks");
+        assert_eq!(got_pn, pn);
+        assert_eq!(&p[24..], body);
+    }
+    // another key: refused in both forms
+    let mut chip = enc[..32].to_vec();
+    chip.extend_from_slice(body);
+    chip.extend_from_slice(&t);
+    assert!(crypto::ccmp_check_decrypted(&[0x43; 16], &chip).is_none());
+    assert!(crypto::ccmp_check_decrypted(&tk, &chip[..30]).is_none(), "too short");
+}
+
+#[test]
+fn review2_status_13_77_spoof_falls_back_only_on_a_never_strict_ssid() {
+    for status in [13u8, 77] {
+        // never strict: falls back (logged)
+        let ap = Ap3::new(PASS, &[ieee80211::AKM_PSK, ieee80211::AKM_SAE], 0x80, false);
+        let (mut c, mut l) = link3();
+        l.connect(&mut c, &ap.entry(), 1000).unwrap();
+        l.on_frame(&mut c, &mgmt(0xb0, &[3, 0, 1, 0, status, 0]), Some(-40), 1010);
+        assert!(fell_back(&l), "{} {:?}", status, l.log);
+        assert!(!next_join_is_sae(&mut c, &mut l, &ap, 2000));
+        assert!(l.log.iter().any(|x| x == "SAE failed on this WPA2/WPA3 transition network: falling back to WPA2-PSK"));
+        // strict (heard WPA3-only before): no fallback
+        let (mut c, mut l) = link3();
+        l.note_bss(&Ap3::new(PASS, &[ieee80211::AKM_SAE], 0xc0, false).entry().bss);
+        l.connect(&mut c, &ap.entry(), 1000).unwrap();
+        l.on_frame(&mut c, &mgmt(0xb0, &[3, 0, 1, 0, status, 0]), Some(-40), 1010);
+        assert!(!fell_back(&l), "{} {:?}", status, l.log);
+        assert!(next_join_is_sae(&mut c, &mut l, &ap, 2000));
+    }
 }
