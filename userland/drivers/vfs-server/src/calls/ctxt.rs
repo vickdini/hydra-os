@@ -141,6 +141,18 @@ impl Backend for Walker {
         }
         true
     }
+    fn gone(&self, n: Node) -> bool {
+        // wave24 24-O review 1: a name looked up just before its object was freed (a rename
+        // over it, which is atomic: the name always names a file): look again, past what is
+        // cached of the number. (FUSE and tmpfs objects: that answer stands)
+        if !self.pool_object(n) {
+            return false;
+        }
+        self.last.set(None);
+        crate::cache::CACHE.forget_object(n.ino);
+        super::STALE_WALKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        true
+    }
     fn acl(&self, n: Node) -> Result<Option<Vec<u8>>, i64> {
         // (FUSE: no ACLs here; the daemon decides beyond the mode bits)
         if self.fuse_node(n)? {

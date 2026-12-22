@@ -26,7 +26,9 @@ pub const EACCES: i64 = -13;
 /// Stale handle: a node in a mount the caller's namespace does not have.
 pub const ESTALE: i64 = -116;
 /// wave24 24-O: lookups of one component made again at most (attributes of another object
-/// than the lookup found, [`Backend::fresh`]); then `ESTALE`.
+/// than the lookup found, [`Backend::fresh`]); then `ENOENT` (review 1: not `ESTALE`, which
+/// stat, access and the other path calls must not answer; the name kept naming objects
+/// that went away while it was looked up, as for a file unlinked meanwhile).
 pub const RESTEP_MAX: u32 = 8;
 use crate::fs::types::DnodeType;
 use crate::perm::{self, MAY_EXEC};
@@ -168,6 +170,12 @@ pub trait Backend {
     /// the generation; yes by default). No: the walk looks the name up again.
     fn fresh(&self, _n: Node, _a: &Attr) -> bool {
         true
+    }
+    /// wave24 24-O review 1: the object a lookup found has no attributes any more (`ENOENT`:
+    /// it was removed, the name replaced by a rename, between the two requests). Yes: the walk
+    /// looks the name up again (no by default: `ENOENT` is the answer).
+    fn gone(&self, _n: Node) -> bool {
+        false
     }
     /// wave13 SA: whether `n` is a pool object (not in a tmpfs or a FUSE mount, whose object
     /// numbers are of another space); yes by default.
@@ -518,13 +526,23 @@ fn walk_in(be: &dyn Backend, cx: &Ctx, start: Start, path: &[u8], flags: u32, mu
                     return Err(e);
                 }
             };
-            let a = be.getattr(next)?;
+            let a = match be.getattr(next) {
+                Ok(a) => a,
+                Err(ENOENT) if be.gone(next) => {
+                    tries += 1;
+                    if tries >= RESTEP_MAX {
+                        return Err(ENOENT);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if be.fresh(next, &a) {
                 break (next, a);
             }
             tries += 1;
             if tries >= RESTEP_MAX {
-                return Err(ESTALE);
+                return Err(ENOENT);
             }
         };
         be.found(cur, &comp, next); // wave9 G6b-3

@@ -603,8 +603,17 @@ fn a_replaced_object_is_looked_up_again() {
     let before = t.fs.requests.get();
     assert_eq!(w(&t, &cx, "/usr/bin/bash"), Ok(t.bash));
     assert_eq!(with, t.fs.requests.get() - before + 4, "two more lookups and getattrs");
+    // (review 1: then ENOENT, never ESTALE, which stat and access must not answer)
     t.fs.restep.set(walk::RESTEP_MAX);
-    assert_eq!(w(&t, &cx, "/usr/bin/bash"), Err(-116));
+    assert_eq!(w(&t, &cx, "/usr/bin/bash"), Err(-2));
     t.fs.restep.set(0);
+    // (review 1: an object freed between the lookup and its attributes, a rename over the
+    // name: looked up again too, never ENOENT for a name that always names a file)
+    t.fs.vanish.set(3);
+    assert_eq!(w(&t, &cx, "/usr/bin/bash"), Ok(t.bash));
+    assert_eq!(t.fs.vanish.get(), 0);
+    t.fs.vanish.set(walk::RESTEP_MAX);
+    assert_eq!(w(&t, &cx, "/usr/bin/bash"), Err(-2));
+    t.fs.vanish.set(0);
     assert_eq!(w(&t, &cx, "/etc/passwd"), Ok(t.passwd));
 }
