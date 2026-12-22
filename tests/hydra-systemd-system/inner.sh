@@ -86,6 +86,15 @@ Type=notify
 NotifyAccess=all
 ExecStart=/bin/sh -c 'sleep 1; systemd-notify --ready --status="w25s up"; exec sleep 1000'
 UNIT
+# A crashing daemon with its start limit in [Service] (docker.service's place): it ends failed
+cat >$S/w25s-crash.service <<UNIT
+[Service]
+ExecStart=/bin/false
+Restart=always
+RestartSec=100ms
+StartLimitBurst=2
+StartLimitInterval=30s
+UNIT
 # Started at the next manager start (enabled after the first run)
 cat >$S/w25s-boot.service <<UNIT
 [Service]
@@ -119,6 +128,9 @@ has "qemu-kvm left alone" "$(sc is-active qemu-kvm.service 2>&1)" "inactive|unkn
 
 # start, the sandbox, the credentials
 check "start simple" sc start w25s-simple.service
+sc start w25s-crash.service >/dev/null 2>&1
+wait_for 10 bash -c '[ "$(systemctl is-active w25s-crash.service)" = failed ]'
+has "start limit in [Service]" "$(sc show -p Result w25s-crash.service 2>&1)" "Result=start-limit-hit"
 wait_for 10 test -e /run/w25s/w25s-ready
 check "simple active" sc is-active w25s-simple.service
 has "runs as nobody" "$(cat /run/w25s/w25s-id 2>&1)" "^65534$"

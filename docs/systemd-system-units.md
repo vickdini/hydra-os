@@ -299,8 +299,41 @@ starts at the next boot, or at once with `sudo /usr/libexec/hydra-session
 ## What the real packages do (VM test)
 
 `tests/hydra-systemd-system/vm-test.sh` installs the packages in an overlay of the pool,
-reboots the overlay and checks that they run after the reboot. Results: see the section
-below, filled in by the wave-25 test.
+reboots the overlay and checks that they run after the reboot. Results of 2026-12-22 (QEMU,
+KVM, 2 CPUs, user network; the pool after the wave-24 deploy):
+
+- **First boot with the manager**: it wrote the baseline (37 units the pool enables: cron,
+  smartmontools, accounts-daemon, udisks2, nvmf-*, sockets and timers ...) and left at once
+  ("nothing to start"); no `/run/systemd/system`.
+- **install-services.sh avahi cups chrony**: 122 s (apt over the network); avahi-daemon,
+  cupsd and chronyd started through the manager, `HYDRA-SERVICES OK`.
+- **After a reboot** of the same overlay, all three (and docker's two units) were running
+  under `/system.slice`, nothing failed:
+  - cups: `lpstat -r` "scheduler is running"; the web UI on `http://localhost:631/` answers
+    200; `cups.service` is `Type=notify`, run as simple (logged).
+    printer-driver-cups-pdf installs; no printer is set up by it (`lpstat -v`: none).
+  - chrony: synchronised over NTP through QEMU's network within 20 s (`chronyc tracking`:
+    stratum 3, offset under 50 ms; `chronyc sources` reaches 4 Ubuntu servers). `chronyc`
+    used UDP 127.0.0.1:323 (no Unix datagrams, see sd_notify). chrony's unit asks for 16
+    sandboxing directives Hydra does not enforce; each start logs them.
+  - avahi: avahi-daemon runs (`avahi-daemon: running [linux.local]`, with its chroot helper).
+    It names itself `linux.local` because Hydra's host name is `localhost.localdomain`, which
+    avahi refuses. QEMU's user network carries no multicast, so nothing else on a network
+    was seen here; seeing other hosts is a test for the NUC.
+- **docker.io**: installs (containerd, runc, docker CLI). containerd runs
+  (`ExecStartPre=-/sbin/modprobe overlay` fails, ignored). dockerd stops at startup:
+  `failed to create NAT chain DOCKER: iptables failed: iptables --wait -t nat -N DOCKER:
+  iptables: Failed to initialize nft: Address family not supported by protocol` - Hydra has no netfilter
+  (iptables/nft). Next, it would need overlayfs (or the vfs storage driver), cgroup
+  controllers (`Delegate=` is logged as not enforced) and network namespaces with veth
+  bridges for containers. `LimitNOFILE=infinity` was refused (EPERM) before the manager
+  learnt to clamp it to `fs.nr_open`, and docker's `StartLimitBurst=` in `[Service]`
+  (its old place) was ignored, so dockerd restarted every 2 s; both fixed (it now gives up
+  after 3 starts in 60 s, `failed`). Not fixed here (kernel side): netfilter, overlayfs.
+- **KDE login** with the manager and the services running: `tools/test_session.py login`
+  passed (SDDM login, the session's scope and processes, the polkit agent, pkexec, Restart).
+- **Boot time** (`sddm-greeter` start after the kernel's start, the greeter's
+  `/proc/PID/stat` start time): see the timing boots below.
 
 ## Not supported (yet)
 

@@ -555,8 +555,27 @@ static int sys_child_setup(const struct unit *u, const struct sys_exec *x, int f
         if (c->limits[i].set) {
             struct rlimit rl = {c->limits[i].soft == SD_INFINITY ? RLIM_INFINITY : c->limits[i].soft,
                                 c->limits[i].hard == SD_INFINITY ? RLIM_INFINITY : c->limits[i].hard};
-            if (setrlimit(i, &rl) < 0)
-                child_say(u, "Limit%s=: %s", sd_limit_names[i], strerror(errno));
+            if (setrlimit(i, &rl) < 0) {
+                /* (w25-s: LimitNOFILE=infinity, docker's: Linux takes at most fs.nr_open, as
+                 * systemd does; else the most the kernel lets this process have) */
+                struct rlimit cur;
+                int e = errno;
+                if (getrlimit(i, &cur) == 0) {
+                    rlim_t top = cur.rlim_max;
+                    if (i == RLIMIT_NOFILE) {
+                        char *t = read_file("/proc/sys/fs/nr_open", 64);
+                        if (t && strtoull(t, NULL, 10) > top)
+                            top = strtoull(t, NULL, 10);
+                        free(t);
+                    }
+                    struct rlimit cl = {rl.rlim_cur > top ? top : rl.rlim_cur, rl.rlim_max > top ? top : rl.rlim_max};
+                    if (setrlimit(i, &cl) < 0 && (cl.rlim_max = cl.rlim_cur = cur.rlim_max, setrlimit(i, &cl) < 0))
+                        child_say(u, "Limit%s=: %s", sd_limit_names[i], strerror(e));
+                    else
+                        child_say(u, "Limit%s=: %s; set to %llu", sd_limit_names[i], strerror(e), (unsigned long long)cl.rlim_max);
+                } else
+                    child_say(u, "Limit%s=: %s", sd_limit_names[i], strerror(e));
+            }
         }
     if (c->nice_set && setpriority(PRIO_PROCESS, 0, c->nice) < 0)
         child_say(u, "Nice=%d: %s", c->nice, strerror(errno));

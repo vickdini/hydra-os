@@ -97,6 +97,8 @@ case " $want " in *" chrony "*" systemd-timesyncd "* | *" systemd-timesyncd "*" 
 
 # 1. the baseline
 [ -x $MGR ] || fail "no $MGR (boot a Hydra with wave 25's system manager first)"
+grep -qsx 'Manager=off' /etc/hydra/systemd-system.conf &&
+    fail "Manager=off in /etc/hydra/systemd-system.conf: the system manager is switched off (take that line out first)"
 if [ -f $D/baseline ]; then
     say "baseline: $(grep -vc '^#' $D/baseline) units ($D/baseline, kept)"
 else

@@ -56,7 +56,7 @@ static void test_service_settings(void) {
                        "SystemCallErrorNumber=EPERM\nMemoryDenyWriteExecute=true\nRestrictAddressFamilies=AF_INET AF_UNIX\n"
                        "PrivateDevices=yes\nPrivateDevices=no\nTasksMax=infinity\nMemoryMax=1G\nWatchdogSec=0\nDelegate=yes\n"
                        "DeviceAllow=/dev/rtc\nDevicePolicy=auto\nSlice=system-tm.slice\nStandardOutput=null\nStandardError=journal\n"
-                       "PassEnvironment=LANG TZ\nUnsetEnvironment=FOO\nTTYReset=yes\nFrobnicate=1\n"
+                       "PassEnvironment=LANG TZ\nUnsetEnvironment=FOO\nTTYReset=yes\nFrobnicate=1\nStartLimitBurst=3\nStartLimitInterval=60s\n"
                        "[Install]\nWantedBy=multi-user.target\nAlias=tmd.service\n";
     struct unitcfg c;
     sd_cfg_init(&c);
@@ -92,6 +92,9 @@ static void test_service_settings(void) {
                                 !sv_has(u, "WatchdogSec") && !sv_has(u, "DevicePolicy") && !sv_has(u, "SystemCallErrorNumber"));
     CHECK("not a sandbox: ignored", sv_has(&c.ignored, "Frobnicate") && !sv_has(&c.ignored, "TTYReset") && !sv_has(&c.ignored, "User"));
     CHECK("conditions kept", c.conditions.n == 2);
+    /* the start limit in [Service] (docker.service's place for it) */
+    CHECK("start limit in [Service]", c.start_limit_burst == 3 && c.start_limit_interval_us == 60000000ULL &&
+                                          !sv_has(&c.ignored, "StartLimitBurst") && !sv_has(&c.ignored, "StartLimitInterval"));
     /* the exec prefixes */
     struct sd_cmd cmd;
     char *envp[] = {"PATH=/usr/bin", NULL};

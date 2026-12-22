@@ -12,6 +12,9 @@
 # normal SDDM login into KDE, polkit, Restart). One VM at a time (vmslot); the overlay is
 # deleted at the end. Run as root in WSL with the tree built (dist/x86_64/kernel.iso):
 #   bash tests/hydra-systemd-system/vm-test.sh [PHASE...]     (all four by default)
+# Timing boots: phases time-on:N and time-off:N (the greeter's start with the manager running
+# the installed services, and with Manager=off), alternating, e.g. KEEP_OVERLAY=1 after an
+# install: ... vm-test.sh time-on:1 time-off:1 time-on:2 time-off:2 (each sets the next).
 # Results: scratch/w25s/vm-PHASE.txt (the W25S lines) and scratch/w25s/vm-PHASE.log.
 R=/opt/u2604
 TREE=$(cd "$(dirname "$0")/../.." && pwd)
@@ -32,18 +35,20 @@ cp "$TREE/tests/hydra-systemd-system/vm-guest.sh" "$TREE/tools/services/install-
 chroot $R bash -c "cd /tmp/$TAG/www && exec python3 -m http.server $PORT --bind 127.0.0.1" >$D/http.log 2>&1 &
 HTTP=$!
 trap 'kill $HTTP 2>/dev/null; [ "${KEEP_OVERLAY:-0}" = 1 ] || rm -f $R/root/pool/$TAG.qcow2; rm -rf $D' EXIT
-for phase in "$@"; do
-    RUN="cd $TREE && HYDRA_ISO=/tmp/$TAG/kernel.iso timeout 2400 python3 tools/hydra_run.py --accel kvm --smp 2 --shared-host --disk /root/pool/$TAG.qcow2 --log /tmp/$TAG/vm-$phase.log --no-cancel --wait 2000 --until 'Powering off|CPU EXCEPTION|KERNEL PANIC'"
+for name in "$@"; do
+    phase=${name%%:*}
+    name=${name//:/-}
+    RUN="cd $TREE && HYDRA_ISO=/tmp/$TAG/kernel.iso timeout 2400 python3 tools/hydra_run.py --accel kvm --smp 2 --shared-host --disk /root/pool/$TAG.qcow2 --log /tmp/$TAG/vm-$name.log --no-cancel --wait 2000 --until 'Powering off|CPU EXCEPTION|KERNEL PANIC'"
     C="linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/vm-guest.sh -o /tmp/g.sh;echo hydra|sudo -S bash /tmp/g.sh $phase http://10.0.2.2:$PORT 2>&1|grep W25S;echo hydra|sudo -S /sbin/poweroff -f'"
     STEPS=('~150' '%ctrl-alt-f1' '~4' '@hydra' '~2' '@hydra' '~4' "$C")
     ARGS=""
     for a in "${STEPS[@]}"; do ARGS="$ARGS $(printf '%q' "$a")"; done
-    echo "== phase $phase ($(date +%T))"
-    chroot $R /usr/local/bin/vmslot /bin/bash -c "$RUN $ARGS > /tmp/$TAG/harness-$phase.txt 2>&1"
-    cp $D/vm-$phase.log "$OUT/vm-$phase.log" 2>/dev/null
-    tr -d '\000\r' <"$OUT/vm-$phase.log" | grep -a 'W25S' | grep -av 'grep W25S' | sed 's/.*W25S/W25S/' >"$OUT/vm-$phase.txt"
-    cat "$OUT/vm-$phase.txt"
-    grep -aE 'CPU EXCEPTION|KERNEL PANIC' "$OUT/vm-$phase.log" | head -3
+    echo "== phase $name ($(date +%T))"
+    chroot $R /usr/local/bin/vmslot /bin/bash -c "$RUN $ARGS > /tmp/$TAG/harness-$name.txt 2>&1"
+    cp $D/vm-$name.log "$OUT/vm-$name.log" 2>/dev/null
+    tr -d '\000\r' <"$OUT/vm-$name.log" | grep -a 'W25S' | grep -av 'grep W25S' | sed 's/.*W25S/W25S/' >"$OUT/vm-$name.txt"
+    cat "$OUT/vm-$name.txt"
+    grep -aE 'CPU EXCEPTION|KERNEL PANIC' "$OUT/vm-$name.log" | head -3
 done
 if [ "${NO_LOGIN:-0}" != 1 ]; then
     echo "== KDE login (tools/test_session.py login; $(date +%T))"

@@ -38,9 +38,13 @@ checks() {
     say "lpstat -r: $(lpstat -r 2>&1)"
     say "lpstat -v: $(lpstat -v 2>&1 | head -3 | tr '\n' ';')"
     say "web UI localhost:631: HTTP $(curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://localhost:631/)"
-    say "avahi-browse -a -t -p (first 8):"
-    timeout 15 avahi-browse -a -t -p 2>&1 | head -8 | sed 's/^/W25S   /'
-    say "avahi-resolve -n $(hostname).local: $(timeout 10 avahi-resolve -n "$(hostname).local" 2>&1 | head -1)"
+    # (a service published here, then browsed: what avahi-daemon answers on the network)
+    timeout 25 avahi-publish -s w25s-test _http._tcp 8080 >/dev/null 2>&1 &
+    sleep 3
+    say "avahi-browse -a -t -r -p (first 8):"
+    timeout 15 avahi-browse -a -t -r -p 2>&1 | head -8 | sed 's/^/W25S   /'
+    say "avahi host name: $(busctl --system call org.freedesktop.Avahi / org.freedesktop.Avahi.Server GetHostNameFqdn 2>&1)"
+    say "avahi-resolve -n: $(n=$(busctl --system call org.freedesktop.Avahi / org.freedesktop.Avahi.Server GetHostNameFqdn 2>/dev/null | cut -d'"' -f2); timeout 10 avahi-resolve -n "$n" 2>&1 | head -1)"
     say "chronyc tracking:"
     timeout 15 chronyc -n tracking 2>&1 | head -5 | sed 's/^/W25S   /'
     timeout 15 chronyc -n sources 2>&1 | head -6 | sed 's/^/W25S   /'
@@ -66,6 +70,13 @@ docker_checks() {
 say "phase $PHASE"
 say "hostname: /proc/sys/kernel/hostname=$(cat /proc/sys/kernel/hostname 2>&1) uname=$(uname -n)"
 case $PHASE in
+time-on | time-off)
+    # the boot-time measure only (vm-test.sh's timing boots: TIMING=N)
+    greeter
+    mgr
+    [ "$PHASE" = time-on ] && mkdir -p /etc/hydra && echo "Manager=off" >/etc/hydra/systemd-system.conf
+    [ "$PHASE" = time-off ] && rm -f /etc/hydra/systemd-system.conf
+    ;;
 first)
     greeter
     mgr
@@ -77,13 +88,14 @@ off)
     mgr
     rm -f /etc/hydra/systemd-system.conf
     ;;
-install)
+install | install3)
     greeter
     curl -s "$URL/install-services.sh" -o /tmp/install-services.sh
     t0=$(date +%s)
     bash /tmp/install-services.sh avahi cups chrony 2>&1 | tail -40 | sed 's/^/W25S   /'
     say "install took $(($(date +%s) - t0)) s"
     checks
+    [ "$PHASE" = install3 ] && { mgr; say "phase $PHASE done"; sync; exit 0; }
     t0=$(date +%s)
     bash /tmp/install-services.sh docker 2>&1 | tail -30 | sed 's/^/W25S   /'
     say "docker install took $(($(date +%s) - t0)) s"

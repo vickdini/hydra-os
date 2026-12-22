@@ -1166,6 +1166,11 @@ static int sd_set(struct unitcfg *c, const char *sec, const char *key, const cha
     int sr = sd_set_system(c, sec, key, v, err, errlen);
     if (sr != 1)
         return sr;
+    /* (w25-s: the start limit in [Service], its old place, which systemd still reads:
+     * docker.service has it there; without it a crashing daemon restarted forever) */
+    if (!strcmp(sec, "Service") &&
+        (!strcmp(key, "StartLimitIntervalSec") || !strcmp(key, "StartLimitInterval") || !strcmp(key, "StartLimitBurst")))
+        sec = "Unit";
     if (!strcmp(sec, "Unit")) {
         struct {
             const char *k;
