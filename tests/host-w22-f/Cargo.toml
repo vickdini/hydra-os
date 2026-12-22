@@ -14,3 +14,5 @@ doctest = false
 
 [dependencies]
 ruzstd = { version = "0.7.3", default-features = false }
+# w24-w: the driver's SAE (P-256)
+p256 = { version = "0.13.2", default-features = false, features = ["arithmetic", "hash2curve", "expose-field"] }

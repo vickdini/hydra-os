@@ -63,5 +63,13 @@ pub mod sec;
 #[path = "../../../userland/drivers/wifi-rtw88/src/ctl.rs"]
 pub mod ctl;
 
+// w24-w: WPA3-SAE and PMF (the link and the supplicant use them)
+#[path = "../../../userland/drivers/wifi-rtw88/src/kdf.rs"]
+pub mod kdf;
+#[path = "../../../userland/drivers/wifi-rtw88/src/sae.rs"]
+pub mod sae;
+#[path = "../../../userland/drivers/wifi-rtw88/src/pmf.rs"]
+pub mod pmf;
+
 #[cfg(test)]
 mod tests;

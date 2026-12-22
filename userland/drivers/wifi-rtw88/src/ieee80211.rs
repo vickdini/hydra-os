@@ -18,6 +18,7 @@ const EID_TIM: u8 = 5;
 const EID_EXT_RATES: u8 = 50;
 const EID_HT_CAP: u8 = 45;
 // w21-w end
+const EID_RSNXE: u8 = 244; // w24-w
 
 /// The capability bits we use.
 const CAP_ESS: u16 = 1 << 0;
@@ -36,6 +37,8 @@ pub struct Rsn {
     pub akm: u32,
     /// RSN capabilities (MFP required = bit 6, capable = bit 7).
     pub caps: u16,
+    /// w24-w: the group management cipher (suite type; 6, BIP-CMAC-128, when absent).
+    pub group_mgmt: u8,
 }
 
 /// Cipher suite types.
@@ -44,6 +47,8 @@ pub const CIPHER_CCMP: u8 = 4;
 pub const CIPHER_GCMP: u8 = 8;
 pub const CIPHER_GCMP256: u8 = 9;
 pub const CIPHER_CCMP256: u8 = 10;
+/// w24-w: group management (BIP) ciphers.
+pub const CIPHER_BIP_CMAC128: u8 = 6;
 /// AKM suite types.
 pub const AKM_8021X: u8 = 1;
 pub const AKM_PSK: u8 = 2;
@@ -85,6 +90,12 @@ pub struct Bss {
     /// The DTIM period (TIM element), 0 if none.
     pub dtim: u8,
     // w21-w end
+    // w24-w begin
+    /// The RSN Extension element's first octet (bit 5: SAE hash-to-element), if any.
+    pub rsnxe: Option<u8>,
+    /// The "SAE hash-to-element only" BSS membership selector (123) is in the rates.
+    pub h2e_only: bool,
+    // w24-w end
 }
 
 /// The security a network asks for, for `wifi scan`.
@@ -188,7 +199,7 @@ pub fn parse_rsn(body: &[u8], oui: [u8; 3]) -> Option<Rsn> {
     if c.u16()? != 1 {
         return None;
     }
-    let mut r = Rsn { group: CIPHER_CCMP, pairwise: bit(CIPHER_CCMP), akm: bit(AKM_8021X), caps: 0 };
+    let mut r = Rsn { group: CIPHER_CCMP, pairwise: bit(CIPHER_CCMP), akm: bit(AKM_8021X), caps: 0, group_mgmt: CIPHER_BIP_CMAC128 };
     if c.b.is_empty() {
         return Some(r);
     }
@@ -212,6 +223,14 @@ pub fn parse_rsn(body: &[u8], oui: [u8; 3]) -> Option<Rsn> {
     }
     if c.b.len() >= 2 {
         r.caps = c.u16()?;
+    }
+    // w24-w: the PMKID list, then the group management cipher (a truncated tail keeps
+    // the defaults)
+    if c.b.len() >= 2 {
+        let n = c.u16()? as usize;
+        if c.take(16 * n).is_some() && c.b.len() >= 4 {
+            r.group_mgmt = suite(c.take(4)?);
+        }
     }
     Some(r)
 }
@@ -267,7 +286,11 @@ pub fn parse(frame: &[u8]) -> Option<Bss> {
         }
         // w21-w begin
         EID_RATES | EID_EXT_RATES => {
-            for &r in body {
+            // w24-w: BSS membership selector 123 (SAE H2E only), not a rate
+            if body.contains(&(0x80 | 123)) {
+                b.h2e_only = true;
+            }
+            for &r in body.iter().filter(|&&r| r != 0x80 | 123) {
                 if (b.n_rates as usize) < b.rates.len() {
                     b.rates[b.n_rates as usize] = r;
                     b.n_rates += 1;
@@ -279,6 +302,7 @@ pub fn parse(frame: &[u8]) -> Option<Bss> {
         EID_VENDOR if b.wmm.is_none() && body.len() >= 7 && body[..3] == OUI_MS && body[3] == 2 && (body[4] == 0 || body[4] == 1) && body[5] == 1 => b.wmm = Some(body[6]),
         // w21-w end
         EID_RSN if b.rsn.is_none() => b.rsn = parse_rsn(body, OUI_IEEE),
+        EID_RSNXE if b.rsnxe.is_none() && !body.is_empty() => b.rsnxe = Some(body[0]), // w24-w
         EID_VENDOR if b.wpa.is_none() && body.len() >= 4 && body[..3] == OUI_MS && body[3] == 1 => {
             b.wpa = parse_rsn(&body[4..], OUI_MS)
         }
