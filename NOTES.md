@@ -749,3 +749,6 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
   - `userland/hydra-logind/hydra-session`: `start_bluetoothd` + `--start-bluetoothd` (after start_hydra_nm).
   - `userland/drivers/Cargo.toml`: member bt-hci (dependency ruzstd 0.7.3, no default features).
 - Deploy: new kernel; then `tools/bluetooth/install-bluetooth.sh` as root in the Ubuntu root (needs the network).
+- Host crates (shared): `tests/host-t28` rfkill stub (10:242, state), `tests/host-t31` stubs (rfkill::changed,
+  service::SIGNAL_GONE/notify, svc::online), bt-hci stand-in ELF in build.rs, supervisor test lists bt_driver;
+  `tests/host-t30` lx route tests use AF_ALG (38) as the unrouted family (31 now goes to lx-net).
