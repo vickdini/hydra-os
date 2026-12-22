@@ -1149,6 +1149,11 @@ fn open(cx: &Cx, obj: u64, tail: &[u8], target: Target) -> Option<i64> {
     // mechanism takes: the writes are checked there, in the writer's context (its rules for
     // the namespace maps and oom_score_adj, as the kernel's open let anyone open them)
     let wkind = if flags & O_ACCMODE != 0 && file.writable() { write_kind(file) } else { 0 };
+    // w25-s: hostname and domainname are root's 0644 files: others' opens for writing are
+    // refused here (EACCES, as Linux's mode check), not later at the write (EPERM)
+    if matches!(file, File::Uts(_)) && flags & O_ACCMODE != 0 && cx.c.euid != 0 {
+        return Some(EACCES);
+    }
     if wkind == 0 && flags & O_ACCMODE != 0 && cx.c.euid != 0 {
         // Writing: the files are read-only (0444, `environ` 0400): refused for everyone but
         // root (as Linux: root's open works, its writes fail with `EIO`)
