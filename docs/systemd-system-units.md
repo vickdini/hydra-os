@@ -1,0 +1,276 @@
+# systemd system units on Hydra
+
+Wave 25, group 25-S. Hydra's PID 1 is Hydra's own, not systemd. Since wave 22 a stand-in
+runs each user's **user** units (docs/systemd-user-units.md). This document covers the
+**system** units that Debian and Ubuntu packages ship: avahi-daemon, cups, chrony,
+docker and many more. On Ubuntu, `apt install cups` enables `cups.service` and its socket
+and starts it at once. On Hydra, before this wave, the unit files were installed but
+nothing ran them, and `systemctl start cups` said "System has not been booted with
+systemd as init system (PID 1). Can't operate."
+
+## What is reused
+
+The system manager is the same program as the user manager, `/usr/libexec/hydra-systemd-user`,
+started with `--system`. Most of it is the same code:
+
+- the unit-file parser `sdunit.h`, extended with the system keys listed below and a
+  `[Socket]` section;
+- the job engine: dependencies (`Requires=`, `Wants=`, `BindsTo=`, `PartOf=`,
+  `Conflicts=`, `After=`/`Before=`), start and stop jobs, conditions, start limits,
+  `Restart=`, timeouts, `ExecStartPre/Post`, `ExecStop`, `ExecReload`, kill modes;
+- the D-Bus interfaces `org.freedesktop.systemd1.{Manager,Unit,Service,Scope}` and the
+  private socket that systemctl prefers;
+- a cgroup for each unit (`/sys/fs/cgroup`), the per-unit output logs, `Type=notify` with
+  `sd_notify`, `PIDFile=`.
+
+New in `--system` mode (system-only code in `userland/hydra-logind/sdsystem.h`, the
+parser additions in `sdunit.h`):
+
+| | user mode (wave 22) | system mode (wave 25) |
+|---|---|---|
+| bus | session bus | system bus, name `org.freedesktop.systemd1` |
+| private socket | `$XDG_RUNTIME_DIR/systemd/private` | `/run/systemd/private` (root only, 0600) |
+| notify socket | `$XDG_RUNTIME_DIR/systemd/notify` | `/run/systemd/notify` |
+| unit search path | `~/.config/systemd/user` ... | `/etc/systemd/system.control`, `/run/systemd/transient`, `/etc/systemd/system`, `/run/systemd/system`, `/usr/local/lib/systemd/system`, `/usr/lib/systemd/system`, `/lib/systemd/system` |
+| cgroup | `user.slice/user-UID.slice/user@UID.service/app.slice/NAME` | `system.slice/NAME` (or the unit's `Slice=`) |
+| output log | `$XDG_RUNTIME_DIR/hydra-systemd/log/UNIT.log` | `/var/log/hydra-systemd/UNIT.log` (root only, rotated at 1 MiB, one old copy) |
+| what it starts | `default.target` at the user's first login | `default.target` at boot, filtered (below) |
+| process credentials | the user's | root, or `User=`/`Group=` |
+| default working directory | home | `/` |
+
+## Where it runs
+
+hydra-session (the boot-time script that runs before SDDM) starts the manager after the
+system bus and hydra-logind, in the background, under a small supervisor like hydra-nm's
+(restart with a doubling wait, up to 60 s; an exit with status 0 ends it). The
+supervisor starts nothing if `/usr/libexec/hydra-systemd-user` is missing or
+`/etc/hydra/systemd-system.conf` says `Manager=off`.
+
+- With no enabled system unit to run, the manager starts nothing and sleeps in `poll`.
+- It owns `org.freedesktop.systemd1` on the system bus (Ubuntu's
+  `/usr/share/dbus-1/system.d/org.freedesktop.systemd1.conf` lets root own it and
+  everyone call it), opens `/run/systemd/private`, and only then creates
+  **`/run/systemd/system`**, the directory that `sd_booted()` checks. From then on
+  `systemctl` (status, start, stop, enable ...), `deb-systemd-invoke` and the `dh`
+  postinst snippets work as on Ubuntu. A marker `/run/hydra-systemd/manager` (holding the
+  manager's pid) tells Hydra's own scripts that this "systemd" is Hydra's stand-in.
+- At exit (shutdown) it stops every unit in reverse dependency order (at most 15 s in all)
+  and removes `/run/systemd/system`.
+- `/run` is a tmpfs on Hydra (checked in the discovery VM), so no stale directory
+  survives a restart. hydra-session still removes a `/run/systemd/system` left by a
+  manager that died; the supervisor's next start makes it again.
+
+`/run/systemd/system` changes how some programs behave: they now believe systemd is PID 1.
+The ones that matter on Hydra:
+
+- `systemctl reboot|poweroff|halt` still go to hydra-logind: Hydra's `systemctl` wrapper
+  (`hydra-power`) treats a systemd with the marker as "not real systemd".
+- `systemctl --user` talks to the user manager over its private socket in both cases.
+  With `/run/systemd/system`, `enable`/`disable` become bus calls (`EnableUnitFiles`),
+  which both managers now answer (below).
+- `pam_systemd` and polkit already use hydra-logind (login1). SDDM login, `sudo` and the
+  KDE session were tested with the manager running (VM test, below).
+
+## Which units start at boot
+
+The manager starts `default.target` (`graphical.target` on Ubuntu desktops) at boot with
+everything it pulls in through `Wants=`, `Requires=` and `*.wants/` links, but:
+
+1. **Units Hydra already provides** are never started by the manager. They show as
+   `active` (sub-state `running`, status text "provided by Hydra: ..."), and
+   `start`/`stop`/`restart` on them succeed and do nothing (logged in the manager log):
+   `dbus.service`, `dbus.socket`, `systemd-logind.service` (hydra-logind),
+   `display-manager.service` and `sddm.service`, `polkit.service`,
+   `NetworkManager.service`, `NetworkManager-wait-online.service`,
+   `wpa_supplicant.service` (hydra-nm does Wi-Fi), `bluetooth.service` (hydra-session's
+   bluetoothd supervisor), `systemd-udevd*` (hydra-udev), `systemd-journald*` (Hydra's
+   log reader), `ssh.service`, `ssh.socket` (hydra-remote-start), `getty@*`,
+   `user@*.service`, `systemd-user-sessions.service`, `polkit-agent-helper.socket`
+   (hydra-socket-activate). A `Type=dbus` unit whose `BusName=` already has an owner on
+   the system bus (udisks2, accounts-daemon, upower, which dbus-daemon starts itself) is
+   shown the same way. Their D-Bus names stay where they are: the manager never takes
+   them.
+2. **Units that do not run on Hydra** are not started: a start finishes "done" and the
+   unit stays inactive, as when a `Condition` is not met, with a log line naming the
+   rule. These are: `systemd-*` except `systemd-timesyncd.service`, `plymouth*`,
+   `apparmor.service`, `snapd*`, `snap.*`, `ufw.service`, `lvm2-*`, `dm-event.*`,
+   `mdmonitor*`, `mdcheck*`, `multipathd*`, `blk-availability.service`,
+   `grub-*`, `grub2-*`, `nvmf-*`, `nvmefc-*`, `console-setup.service`,
+   `keyboard-setup.service`, `setvtrgb.service`, `cryptdisks*`, `e2scrub*`,
+   `rsyslog.service` (Hydra's log reader owns `/dev/log`), and all `*.mount`,
+   `*.automount`, `*.swap`, `*.device`, `*.path`, `*.timer` units (see "Not supported").
+3. **Units enabled before the manager came** are not started at boot. When the manager
+   first runs on a system, it writes the enabled units it finds to
+   `/var/lib/hydra-systemd/baseline` (the pool enables cron, smartmontools, lm-sensors,
+   uuidd, accounts-daemon, udisks2, hardinfo2 ..., which Hydra has not run so far). Only
+   units enabled later, by a package's postinst or by `systemctl enable`, start at boot.
+   This keeps the promise "nothing new starts unless a package is installed and
+   enabled". `systemctl enable` on a baseline unit takes it out of the baseline;
+   `systemctl start` starts it once.
+
+The administrator can change rules 1 and 2 with `/etc/hydra/systemd-system.skip`
+(patterns, one per line: never started) and `/etc/hydra/systemd-system.run` (patterns
+that run even though rule 2 says no). The manager log is `/var/log/hydra-systemd/manager.log`.
+
+`network-online.target` is reached when the system has a default route (waiting up to
+20 s, as `NetworkManager-wait-online` would). `time-sync.target` is reached at once.
+
+## Commands
+
+`systemctl` talks to the manager over `/run/systemd/private` as root and over the system
+bus otherwise.
+
+| Command | Works | Note |
+|---|---|---|
+| `status`, `show`, `is-active`, `is-failed`, `is-enabled`, `list-units`, `list-unit-files`, `list-jobs`, `cat` | yes, for everyone | `status` also shows the unit's recent output for root (Hydra's wrapper, from `/var/log/hydra-systemd`) |
+| `start`, `stop`, `restart`, `try-restart`, `reload`, `reload-or-restart`, `kill`, `reset-failed` | root; others through polkit (`org.freedesktop.systemd1.manage-units`) | |
+| `enable`, `disable`, `reenable`, `mask`, `unmask`, `preset`, `link`, `set-default`, `get-default`, `add-wants` | root; others through polkit (`manage-unit-files`) | the manager runs `systemctl` in offline mode (`SYSTEMCTL_INSTALL_CLIENT_SIDE=1`) to make the links, so the rules are systemd's own; `--now` works |
+| `daemon-reload`, `daemon-reexec` | root; polkit `reload-daemon` | reads all unit files again |
+| `deb-systemd-helper`, `deb-systemd-invoke`, `invoke-rc.d`, `service` | yes | the postinst snippets of `dh_installsystemd` work as on Ubuntu |
+| `journalctl -u UNIT` | yes (root) | Hydra's `journalctl` wrapper shows `/var/log/hydra-systemd/UNIT.log` |
+| `systemd-analyze`, `systemctl isolate`, `systemctl edit`, `systemd-run` | not supported | use drop-ins in `/etc/systemd/system/UNIT.d/` |
+
+The enable state is the `*.wants`/`*.requires` links in `/etc/systemd/system`, read as
+systemd reads them. The manager reads unit files again on `daemon-reload` and before
+starting a unit that is not running.
+
+## Unit types
+
+| Type | Supported |
+|---|---|
+| `.service` | `Type=simple`, `exec`, `forking` (with `PIDFile=` or the main-process guess), `oneshot` (with `RemainAfterExit=`), `notify` and `notify-reload` (`sd_notify`: `READY=1`, `RELOADING=1`, `STOPPING=1`, `STATUS=`, `MAINPID=`, `ERRNO=`; `WATCHDOG=1` accepted, `WatchdogSec=` not enforced, logged), `dbus` (ready when `BusName=` has an owner), `idle` (as simple) |
+| `.socket` | `ListenStream=`, `ListenDatagram=`, `ListenSequentialPacket=` on paths, abstract names and ports (`[addr]:port`, IPv4 and IPv6); `SocketMode=`, `SocketUser=`, `SocketGroup=`, `DirectoryMode=`, `RemoveOnStop=`, `Service=`, `Backlog=`, `FileDescriptorName=`, `PassCredentials=`, `ReusePort=`. The manager holds the listening sockets and starts the service when one becomes readable, passing them as `LISTEN_FDS`/`LISTEN_PID`/`LISTEN_FDNAMES`; a service started another way gets them too. `Accept=yes` (one service per connection) is refused, logged |
+| `.target` | yes |
+| `.slice` | as a cgroup directory only (no limits) |
+| `.timer`, `.path`, `.mount`, `.automount`, `.swap`, `.device`, system `.scope` | not supported: never started; `systemctl start` says so |
+
+### Directives that run the process
+
+Supported: `ExecStart*`, `ExecStop*`, `ExecReload`, `ExecCondition`; the prefixes `-`
+(failure ignored), `@` (argv0), `:` (no variable expansion), `+` (full privileges: no
+`User=`, no sandbox) and `!` (no `User=` change; the program drops its own ids);
+`User=`, `Group=`, `SupplementaryGroups=`, `DynamicUser=` (as `nobody`/`nogroup`,
+logged: there are no dynamic ids), `WorkingDirectory=` (with `~` and `-`), `UMask=`,
+`Nice=`, `OOMScoreAdjust=`, `Limit*=` (setrlimit), `Environment=`, `EnvironmentFile=`,
+`PassEnvironment=`, `UnsetEnvironment=`, `StandardOutput=`/`StandardError=` (`journal`,
+`syslog`, `kmsg`, `inherit` go to the unit log; `null`; `file:`, `append:`,
+`truncate:`), `StandardInput=null`, `RuntimeDirectory=`, `StateDirectory=`,
+`CacheDirectory=`, `LogsDirectory=`, `ConfigurationDirectory=` (made under `/run`,
+`/var/lib`, `/var/cache`, `/var/log`, `/etc`, owned by `User=`/`Group=`, with the
+`*Mode=`; `RuntimeDirectoryPreserve=`; the `RUNTIME_DIRECTORY` and other variables),
+`KillMode=`, `KillSignal=`, `SendSIGKILL=`, `TimeoutStartSec=`, `TimeoutStopSec=`,
+`TimeoutSec=`, `Restart=`, `RestartSec=`, `RestartPreventExitStatus=`,
+`SuccessExitStatus=`, `StartLimitIntervalSec=`, `StartLimitBurst=`, `RemainAfterExit=`,
+`PIDFile=`, `BusName=`, `NotifyAccess=`.
+
+## Sandboxing
+
+systemd units often lock their daemon down (`ProtectSystem=strict`, `PrivateTmp=yes`,
+`NoNewPrivileges=yes`, `SystemCallFilter=` ...). A stand-in that ran them without that
+would leave the daemon more exposed than on Ubuntu without anyone knowing. The rule:
+**a sandboxing directive is either enforced, or the start is logged as weaker than asked,
+every time**: in the manager log, in the unit's log, and in `systemctl status` (the unit's
+status text says "sandbox: N directives not enforced", and
+`systemctl show -p HydraSandboxNotEnforced UNIT` lists them). An administrator who
+prefers a refusal sets `Sandboxing=strict` in `/etc/hydra/systemd-system.conf`. Then a
+unit with any directive that is not enforced fails to start (result `resources`, with a
+log line naming the directives), except for directives listed in `SandboxingAllow=` there.
+
+Enforced (Hydra has mount namespaces, `prctl` and capabilities; the manager sets these up
+in the child before `execve`):
+
+| Directive | How |
+|---|---|
+| `NoNewPrivileges=` | `prctl(PR_SET_NO_NEW_PRIVS)` |
+| `CapabilityBoundingSet=`, `AmbientCapabilities=` | `prctl(PR_CAPBSET_DROP)`; `PR_CAP_AMBIENT_RAISE` with `PR_SET_KEEPCAPS` across `User=`. If the kernel refuses a step, it is logged as not enforced |
+| `User=`, `Group=`, `SupplementaryGroups=` | `initgroups`/`setgroups`, `setresgid`, `setresuid` |
+| `PrivateTmp=` | a private mount namespace with its own `/tmp` and `/var/tmp` (directories `/tmp/hydra-systemd-private-UNIT` and the same under `/var/tmp`, mode 1777, shared by the unit's processes, removed at stop) |
+| `ProtectSystem=yes/full/strict` | read-only bind mounts of `/usr`, `/boot`, `/efi` (`yes`), plus `/etc` (`full`), or of `/` except `/dev`, `/proc`, `/sys`, `/run`, `/tmp`, `/var/tmp`, the unit's own directories and `ReadWritePaths=` (`strict`) |
+| `ProtectHome=yes/read-only/tmpfs` | an empty tmpfs (`yes`, `tmpfs`) or a read-only bind over `/home`, `/root`, `/run/user` |
+| `ReadOnlyPaths=`, `ReadWritePaths=`, `InaccessiblePaths=` | bind mounts; inaccessible directories get an empty mode-0 tmpfs |
+| `UMask=`, `Limit*=`, `OOMScoreAdjust=` | as above |
+
+Not enforced, logged at every start: `PrivateDevices=`, `PrivateNetwork=`,
+`PrivateUsers=`, `PrivateIPC=`, `ProtectKernelTunables=`, `ProtectKernelModules=`,
+`ProtectKernelLogs=`, `ProtectControlGroups=`, `ProtectClock=`, `ProtectHostname=`,
+`ProtectProc=`, `ProcSubset=`, `RestrictAddressFamilies=`, `RestrictNamespaces=`,
+`RestrictRealtime=`, `RestrictSUIDSGID=`, `LockPersonality=`, `MemoryDenyWriteExecute=`,
+`SystemCallFilter=`, `SystemCallArchitectures=`, `IPAddressDeny=`, `IPAddressAllow=`,
+`DeviceAllow=`, `DevicePolicy=`, `RemoveIPC=`, `KeyringMode=`, `NoExecPaths=`,
+`ExecPaths=`, `TemporaryFileSystem=`, `BindPaths=`, `BindReadOnlyPaths=`,
+`RootDirectory=`, `RootImage=`, `MemoryMax=`, `TasksMax=`, `CPUQuota=` and the other
+resource limits (Hydra's cgroups have no controllers yet), `Delegate=` (the cgroup is made
+but nothing is delegated). Settings that only relax a sandbox
+(`SystemCallErrorNumber=`, `PrivateMounts=`, `MountAPIVFS=`) are accepted silently when
+the directive they belong to is logged.
+
+Another directive that is not supported (for example `TTYReset=`) is logged once per start
+as "not supported by Hydra's system manager, ignored", as the user manager does.
+
+Candidates to enforce next, without changing units: `PrivateDevices=` (a small `/dev`
+tmpfs), `ProtectKernelTunables=` (read-only `/proc/sys`, `/sys`),
+`ProtectControlGroups=`, `RestrictSUIDSGID=`. Seccomp (`SystemCallFilter=`) needs kernel
+work first.
+
+## sd_notify
+
+`sd_notify` sends a datagram to `$NOTIFY_SOCKET` (`/run/systemd/notify`). libsystemd opens
+an unbound `SOCK_DGRAM` socket and sends with the address in `sendmsg`; chrony and others
+use `sendto`; some `connect` first. Hydra's Unix sockets (the lx-ipc service) knew only
+socket pairs and connected streams, so all of these failed with `EOPNOTSUPP` or
+`ECONNREFUSED` (discovery VM: `sendto [Errno 95] Operation not supported`). This wave
+adds unconnected datagrams to lx-ipc: a bound `SOCK_DGRAM` socket has an inbox, and
+`sendto`/`sendmsg` with an address, or `connect` on a datagram socket, deliver into the
+inbox of the socket bound to that name, with the sender's credentials
+(`SCM_CREDENTIALS`) and address. Path names are resolved by the kernel in the sender's
+file context, as for `connect`.
+
+If the notify socket fails anyway (the manager tests it at start), `Type=notify` units
+run as `Type=simple`, logged.
+
+## Coexistence with Hydra's stand-ins
+
+hydra-logind keeps `org.freedesktop.login1`, hydra-nm keeps
+`org.freedesktop.NetworkManager`, the bluetoothd supervisor keeps running BlueZ's
+`bluetoothd` (`org.bluez`), and dbus-daemon keeps activating what it activated before.
+Their units (`systemd-logind`, `NetworkManager`, `bluetooth`) are "provided by Hydra"
+(rule 1): a postinst that runs `deb-systemd-invoke restart bluetooth` succeeds and does
+nothing; `systemctl status bluetooth` says who provides it. `systemctl mask` and
+`disable` on them only change the links, as on Ubuntu.
+
+The user manager keeps its name on each session bus. Its `ListUnitFilesByPatterns` still
+answers empty, because startplasma relies on that to use its own startup path.
+
+## Access control
+
+Mutating calls from a client that is not root go to polkit (`CheckAuthorization` with the
+caller's bus name, interactive when the client allows it). The actions are
+`org.freedesktop.systemd1.manage-units`, `manage-unit-files` and `reload-daemon`, from
+systemd's own policy file, which Ubuntu installs: admins (the sudo group) after their
+password, others never. The private socket is root's only. Reading (`status`,
+`list-units`, properties) is open to everyone, as on Ubuntu; unit logs are root's.
+
+## Install and deploy
+
+The manager is part of the boot files (`hydra-systemd-user.elf` in `\bin`, copied to
+`/usr/libexec` at boot), and hydra-session starts it. Packages are the admin's choice:
+`tools/services/install-services.sh` (run as root, over SSH on the pool or the NUC)
+installs a chosen set (`avahi`, `cups`, `chrony`, `timesyncd`) with apt, which enables and
+starts them through the manager.
+
+## What the real packages do (VM test)
+
+`tests/hydra-systemd-system/vm-test.sh` installs the packages in an overlay of the pool,
+reboots the overlay and checks that they run after the reboot. Results: see the section
+below, filled in by the wave-25 test.
+
+## Not supported (yet)
+
+- Timers (`*.timer`): apt-daily, logrotate, fstrim and the like stay off, as before. A
+  timer unit type is the next step (`OnCalendar=`, `OnBootSec=`, `Persistent=`).
+- `Accept=yes` sockets; `.path`, `.mount`, `.automount`, `.swap`, `.device` units;
+  transient system units (`systemd-run`); `systemd-analyze`; the journal.
+- D-Bus activation through the manager (`SystemdService=` in a bus service file whose
+  `Exec=` is `/bin/false`, as avahi's and timesyncd's are): dbus-daemon runs without
+  `--systemd-activation`, so such names appear only because their units are enabled and
+  started at boot.
