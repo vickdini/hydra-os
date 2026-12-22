@@ -290,3 +290,25 @@ fn a_tiny_cache_has_the_floor_of_sixteen() {
     }
     assert!(c.len().1 <= 18);
 }
+
+// wave24 24-O: a name entry keeps the generation of the object its lookup found; forgetting
+// the object (a newer one took its number) forgets the names that led to the old one
+#[test]
+fn names_keep_the_generation_their_lookup_saw() {
+    let c = Cache::new(100);
+    let t = c.begin();
+    c.put_name_gen(t, n(2), b"a", Some((n(7), 3)));
+    c.put_name(t, n(2), b"plain", Some(n(8)));
+    c.put_name_gen(t, n(2), b"none", None);
+    assert_eq!(c.name_gen(n(2), b"a"), Some(Some((n(7), 3))));
+    assert_eq!(c.name(n(2), b"a"), Some(Some(n(7))));
+    assert_eq!(c.name_gen(n(2), b"plain"), Some(Some((n(8), 0))));
+    assert_eq!(c.name_gen(n(2), b"none"), Some(None));
+    // (through another mount: the same object and generation)
+    assert_eq!(c.name_gen(Node::new(1, 2), b"a"), Some(Some((Node::new(1, 7), 3))));
+    c.forget_object(7);
+    assert_eq!(c.name_gen(n(2), b"a"), None);
+    let t = c.begin();
+    c.put_name_gen(t, n(2), b"a", Some((n(7), 4)));
+    assert_eq!(c.name_gen(n(2), b"a"), Some(Some((n(7), 4))));
+}

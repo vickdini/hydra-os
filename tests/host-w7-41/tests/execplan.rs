@@ -147,10 +147,10 @@ fn plans_round_trip() {
     let b = encode_plan(77, 99, b"/usr/lib/x/prog", false, &pre, b"/lib64/ld.so", 3000).unwrap();
     assert_eq!(b.len(), PLAN_HEAD + 15 + (8 + 3 + 4) + 12);
     let p = decode_plan(&b).unwrap();
-    assert_eq!(p, ExecPlan { ino: 77, shown: "/usr/lib/x/prog".into(), prefix: pre.clone(), interp: Some(("/lib64/ld.so".into(), 99)), mnt_flags: 0 });
+    assert_eq!(p, ExecPlan { ino: 77, shown: "/usr/lib/x/prog".into(), prefix: pre.clone(), interp: Some(("/lib64/ld.so".into(), 99)), mnt_flags: 0, gen: 0, interp_gen: 0 });
     // No script, no interpreter (static), interpreter not found
     let p = decode_plan(&encode_plan(5, 0, b"/bin/x", true, &[], b"", 3000).unwrap()).unwrap();
-    assert_eq!(p, ExecPlan { ino: 5, shown: "/bin/x".into(), prefix: vec![], interp: None, mnt_flags: 0 });
+    assert_eq!(p, ExecPlan { ino: 5, shown: "/bin/x".into(), prefix: vec![], interp: None, mnt_flags: 0, gen: 0, interp_gen: 0 });
     let p = decode_plan(&encode_plan(5, 0, b"/bin/x", true, &[], b"/nope", 3000).unwrap()).unwrap();
     assert_eq!(p.interp, Some(("/nope".into(), 0)));
     // An empty argv string survives (`#!/bin/sh ""` cannot make one, but the encoding allows it)

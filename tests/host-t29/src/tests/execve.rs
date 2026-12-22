@@ -347,7 +347,7 @@ fn proc_self_exe_and_resolved_paths() {
 // ---------------------------------------------------------------- wave7 G7-5
 
 fn plan(ino: u64, shown: &str, prefix: &[&str], interp: Option<(&str, u64)>) -> crate::lx::xexec::ExecPlan {
-    crate::lx::xexec::ExecPlan { ino, shown: shown.into(), prefix: prefix.iter().map(|s| s.as_bytes().to_vec()).collect(), interp: interp.map(|(p, i)| (p.to_string(), i)), mnt_flags: 1 }
+    crate::lx::xexec::ExecPlan { ino, shown: shown.into(), prefix: prefix.iter().map(|s| s.as_bytes().to_vec()).collect(), interp: interp.map(|(p, i)| (p.to_string(), i)), mnt_flags: 1, gen: 0, interp_gen: 0 }
 }
 
 #[test]
@@ -523,4 +523,43 @@ fn a_plan_is_not_used_under_app_rules_alone() {
     assert_eq!(exec("/bin/prog", &["prog"], &[]).0, 0);
     assert_eq!(fake::task(1166, |t| t.exe.clone()).flatten().as_deref(), Some("/bin/prog"));
     fake::set_ret("abac::apps_active", 0);
+}
+
+// wave24 24-O: the program and the interpreter are the objects the services' walks saw (their
+// generations); a replaced one makes a new plan, then ENOENT
+#[test]
+fn a_planned_object_of_another_generation_is_not_run() {
+    let _g = setup();
+    proc_(1170, 1000);
+    file("/bin/g", 90, 0o100755, program());
+    let with = |gen: u64, igen: u64| {
+        let mut p = plan(90, "/bin/g", &[], None);
+        p.gen = gen;
+        p.interp_gen = igen;
+        p
+    };
+    fake::STALE_GEN.with(|s| s.set(7));
+    fake::EXEC_FRONT.with_borrow_mut(|m| *m = Some(Ok(with(8, 0))));
+    assert_eq!(exec("/bin/g", &["g"], &[]).0, 0);
+    // (the checked reference is given back once the image holds its own)
+    assert!(fake::GEN_HELD.with(|h| h.borrow().is_empty()));
+    fake::EXEC_FRONT.with_borrow_mut(|m| *m = Some(Ok(with(7, 0))));
+    let before = crate::lx::fileh::STALE_RETRIES[1].load(core::sync::atomic::Ordering::Relaxed);
+    assert_eq!(exec("/bin/g", &["g"], &[]).0, ENOENT);
+    assert_eq!(crate::lx::fileh::STALE_RETRIES[1].load(core::sync::atomic::Ordering::Relaxed), before + 1);
+    // a dynamic program whose interpreter was replaced: also ENOENT
+    let dynamic = Elf::new(ET_DYN, 0x100, &[load_with(5, 0, 0, 0x200, 0x200), Ph { ty: PT_INTERP, flags: 4, offset: 0x180, vaddr: 0x180, filesz: 9, memsz: 9 }], 0x200)
+        .put(0x180, b"/lib/lg\0\0")
+        .bytes;
+    file("/bin/dg", 91, 0o100755, dynamic);
+    file("/lib/lg", 92, 0o100755, program());
+    let mut p = plan(91, "/bin/dg", &[], Some(("/lib/lg", 92)));
+    p.interp_gen = 7;
+    fake::EXEC_FRONT.with_borrow_mut(|m| *m = Some(Ok(p.clone())));
+    assert_eq!(exec("/bin/dg", &[], &[]).0, ENOENT);
+    p.interp_gen = 9;
+    fake::EXEC_FRONT.with_borrow_mut(|m| *m = Some(Ok(p)));
+    assert_eq!(exec("/bin/dg", &[], &[]).0, 0);
+    assert!(fake::GEN_HELD.with(|h| h.borrow().is_empty()));
+    fake::STALE_GEN.with(|s| s.set(0));
 }

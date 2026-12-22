@@ -96,7 +96,23 @@ pub struct PAttr {
     pub ctime: (i64, u32),
     /// The object has extended attributes (so perhaps an ACL).
     pub has_xattr: bool,
+    /// wave24 24-O: the object's generation (the tables keep its low [`GEN_BITS`] bits; 0:
+    /// not known). A name entry carries the generation its lookup saw: the walk takes the
+    /// attributes only when they are of that object (docs/path-cache-design.md 9).
+    pub gen: u64,
 }
+
+// wave24 24-O begin
+/// Bits of a generation the tables keep (with the name's child, below 2^40, in one word).
+pub const GEN_BITS: u32 = 24;
+/// Children of name entries are below this (others are not kept by name).
+pub const CHILD_LIMIT: u64 = 1 << 40;
+
+/// The kept bits of generation `g`.
+pub fn gen_kept(g: u64) -> u64 {
+    g & ((1 << GEN_BITS) - 1)
+}
+// wave24 24-O end
 
 impl PAttr {
     /// A directory.
@@ -242,8 +258,9 @@ pub struct Stats {
     /// Forgets of every name or of everything (epoch moves).
     pub wipes: AtomicU64,
     /// Walk misses by what was not there: a name (last component / before it), an object's
-    /// attributes (last / before), a link target.
-    pub miss: [AtomicU64; 5],
+    /// attributes (last / before), a link target; (wave24 24-O) a name whose object's
+    /// attributes were of another generation.
+    pub miss: [AtomicU64; 6],
 }
 
 /// The cache.
@@ -412,6 +429,16 @@ impl Cache {
 
     /// What `name` in `dir` is: `Yes(Some(child))`, `Yes(None)` (no such name).
     pub fn name(&self, dir: u64, name: &[u8]) -> Got<Option<u64>> {
+        match self.name_gen(dir, name) {
+            Got::Yes(c) => Got::Yes(c.map(|c| c.0)),
+            Got::No => Got::No,
+            Got::Busy => Got::Busy,
+        }
+    }
+
+    /// wave24 24-O: [`Self::name`] with the child's generation as its lookup saw it (the
+    /// kept bits, [`gen_kept`]; 0: not known).
+    pub fn name_gen(&self, dir: u64, name: &[u8]) -> Got<Option<(u64, u64)>> {
         if name.len() > NAME_MAX_KEPT || dir == 0 {
             return Got::No;
         }
@@ -425,7 +452,7 @@ impl Cache {
         let mut e = [0u64; NW];
         let hit = |get: &dyn Fn(usize) -> u64| get(0) == dir && get(2) == gw && get(1) != 0 && (0..kw).all(|i| get(3 + i) == key[i]) && (kw == key.len() || get(3 + kw) == 0);
         match self.names.find(set, hit, &mut e) {
-            Got::Yes(()) => Got::Yes(if e[1] == NEG { None } else { Some(e[1]) }),
+            Got::Yes(()) => Got::Yes(if e[1] == NEG { None } else { Some((e[1] & (CHILD_LIMIT - 1), e[1] >> 40)) }),
             Got::No => Got::No,
             Got::Busy => Got::Busy,
         }
@@ -461,6 +488,7 @@ impl Cache {
             mtime: (e[7] as i64, (e[9] >> 32) as u32),
             ctime: (e[8] as i64, e[10] as u32),
             has_xattr: (e[10] >> 32) & 1 != 0,
+            gen: e[10] >> 40,
         })
     }
 
@@ -513,8 +541,12 @@ impl Cache {
         (*rr as usize) % WAYS
     }
 
-    fn put_name(&self, st: &mut WState, dir: u64, name: &[u8], child: Option<u64>) {
+    fn put_name(&self, st: &mut WState, dir: u64, name: &[u8], child: Option<u64>, gen: u64) {
         if name.len() > NAME_MAX_KEPT || name.is_empty() || dir == 0 || child == Some(0) || child == Some(NEG) || dir == NEG {
+            return;
+        }
+        // (wave24 24-O: the child and its generation share a word)
+        if child.is_some_and(|c| c >= CHILD_LIMIT) {
             return;
         }
         let set = self.name_set(dir, name);
@@ -531,7 +563,7 @@ impl Cache {
         );
         let mut v = [0u64; NW];
         v[0] = dir;
-        v[1] = child.unwrap_or(NEG);
+        v[1] = child.map_or(NEG, |c| c | gen_kept(gen) << 40);
         v[2] = self.dirgen_of(dir) << 32 | (self.names_epoch.load(Ordering::Acquire) & 0xFFFF_FFFF);
         v[3..].copy_from_slice(&key);
         t.write(set, w, &v);
@@ -556,7 +588,7 @@ impl Cache {
             a.mtime.0 as u64,
             a.ctime.0 as u64,
             a.atime.1 as u64 | (a.mtime.1 as u64) << 32,
-            a.ctime.1 as u64 | (a.has_xattr as u64) << 32,
+            a.ctime.1 as u64 | (a.has_xattr as u64) << 32 | gen_kept(a.gen) << 40,
             self.attrs_epoch.load(Ordering::Acquire),
         ];
         t.write(set, w, &v);
@@ -756,7 +788,7 @@ impl Cache {
                 continue;
             }
             match r {
-                Rec::Name { dir, name, child } => self.put_name(st, dir, name, child),
+                Rec::Name { dir, name, child, gen } => self.put_name(st, dir, name, child, gen),
                 Rec::Attr(a) => self.put_attr(st, &a),
                 Rec::Link { ino, target } => self.put_link(st, ino, target),
             }
@@ -909,7 +941,7 @@ impl Cache {
             if comp.len() > NAME_MAX_KEPT {
                 return Err(Why::Bail(BAIL_LONG));
             }
-            let next = match Self::got(self.name(cur, comp))? {
+            let (next, ngen) = match Self::got(self.name_gen(cur, comp))? {
                 None => {
                     self.stats.miss[if is_last { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
                     return Err(Why::Miss);
@@ -920,6 +952,13 @@ impl Cache {
             let na = self.need_attr(next).inspect_err(|_| {
                 self.stats.miss[if is_last { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
             })?;
+            // wave24 24-O: attributes of another object than the name led to (its number was
+            // given to a new object, and one of the two entries is older): a miss, the fill
+            // brings both again
+            if ngen != 0 && na.gen != 0 && ngen != gen_kept(na.gen) {
+                self.stats.miss[5].fetch_add(1, Ordering::Relaxed);
+                return Err(Why::Miss);
+            }
             if na.is_link() && (!is_last || follow_last) {
                 links += 1;
                 if links > SYMLOOP_MAX {
@@ -992,8 +1031,8 @@ pub const REC_LINK: u8 = 3;
 pub const HDR_LEN: usize = 16;
 /// Largest fill.
 pub const FILL_MAX: usize = 4096;
-/// Bytes of an attribute record after its kind.
-pub const ATTR_REC_LEN: usize = 8 + 4 * 4 + 8 * 3 + (8 + 4) * 3 + 1;
+/// Bytes of an attribute record after its kind (wave24 24-O: and the generation's 4 bytes).
+pub const ATTR_REC_LEN: usize = 8 + 4 * 4 + 8 * 3 + (8 + 4) * 3 + 1 + 4;
 
 /// One fill record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1006,6 +1045,8 @@ pub enum Rec<'a> {
         name: &'a [u8],
         /// Its object.
         child: Option<u64>,
+        /// wave24 24-O: its generation as the lookup saw it (0: not known).
+        gen: u64,
     },
     /// Attributes.
     Attr(PAttr),
@@ -1038,7 +1079,8 @@ impl<'a> Listed<'a> {
     fn recs(&self, dir: u64) -> impl Iterator<Item = Rec<'a>> {
         let child = self.child;
         [
-            self.name.map(|name| Rec::Name { dir, name, child: Some(child) }),
+            // (wave24 24-O: the listing read the name and the attributes together)
+            self.name.map(|name| Rec::Name { dir, name, child: Some(child), gen: self.attr.filter(|a| a.ino == child).map_or(0, |a| a.gen) }),
             self.attr.filter(|a| a.ino == child && a.ino != 0).map(Rec::Attr),
             self.link.filter(|t| t.len() <= LINK_MAX_KEPT && self.attr.is_some_and(|a| a.is_link())).map(|target| Rec::Link { ino: child, target }),
         ]
@@ -1080,11 +1122,12 @@ pub fn parse(b: &[u8]) -> Option<(u64, u64, Vec<Rec<'_>>)> {
             REC_NAME => {
                 let dir = rd64(b, &mut o)?;
                 let child = rd64(b, &mut o)?;
+                let gen = rd32(b, &mut o)? as u64; // wave24 24-O
                 let n = *b.get(o)? as usize;
                 o += 1;
                 let name = b.get(o..o + n)?;
                 o += n;
-                v.push(Rec::Name { dir, name, child: if child == 0 { None } else { Some(child) } });
+                v.push(Rec::Name { dir, name, child: if child == 0 { None } else { Some(child) }, gen });
             }
             REC_ATTR => {
                 let ino = rd64(b, &mut o)?;
@@ -1101,7 +1144,8 @@ pub fn parse(b: &[u8]) -> Option<(u64, u64, Vec<Rec<'_>>)> {
                 }
                 let x = *b.get(o)? != 0;
                 o += 1;
-                v.push(Rec::Attr(PAttr { ino, mode, nlink, uid, gid, rdev, size, blocks, atime: t[0], mtime: t[1], ctime: t[2], has_xattr: x }));
+                let gen = rd32(b, &mut o)? as u64; // wave24 24-O
+                v.push(Rec::Attr(PAttr { ino, mode, nlink, uid, gid, rdev, size, blocks, atime: t[0], mtime: t[1], ctime: t[2], has_xattr: x, gen }));
             }
             REC_LINK => {
                 let ino = rd64(b, &mut o)?;
@@ -1125,12 +1169,19 @@ pub fn put_header(out: &mut Vec<u8>, mnt_gen: u64, root: u64) {
 
 /// Appends a name record (nothing if the fill would grow past [`FILL_MAX`]).
 pub fn put_name_rec(out: &mut Vec<u8>, dir: u64, name: &[u8], child: Option<u64>) {
-    if name.len() > NAME_MAX_KEPT || out.len() + 18 + name.len() > FILL_MAX {
+    put_name_rec_gen(out, dir, name, child.map(|c| (c, 0)));
+}
+
+/// wave24 24-O: [`put_name_rec`] with the child's generation as the lookup saw it (0: not
+/// known; its low 32 bits travel).
+pub fn put_name_rec_gen(out: &mut Vec<u8>, dir: u64, name: &[u8], child: Option<(u64, u64)>) {
+    if name.len() > NAME_MAX_KEPT || out.len() + 22 + name.len() > FILL_MAX {
         return;
     }
     out.push(REC_NAME);
     out.extend_from_slice(&dir.to_le_bytes());
-    out.extend_from_slice(&child.unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&child.map_or(0, |c| c.0).to_le_bytes());
+    out.extend_from_slice(&(child.map_or(0, |c| c.1) as u32).to_le_bytes());
     out.push(name.len() as u8);
     out.extend_from_slice(name);
 }
@@ -1155,6 +1206,7 @@ pub fn put_attr_rec(out: &mut Vec<u8>, a: &PAttr) {
         out.extend_from_slice(&ns.to_le_bytes());
     }
     out.push(a.has_xattr as u8);
+    out.extend_from_slice(&(a.gen as u32).to_le_bytes()); // wave24 24-O
 }
 
 /// Appends a link record.

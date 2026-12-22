@@ -885,6 +885,10 @@ pub mod lx {
         pub fn kernel_by_nr(_n: usize) -> alloc::string::String {
             alloc::string::String::new()
         }
+        /// *stub* wave24 24-O: the stale-open line.
+        pub fn stale_summary() -> alloc::string::String {
+            alloc::string::String::new()
+        }
         pub fn summary() -> alloc::string::String {
             alloc::string::String::new()
         }

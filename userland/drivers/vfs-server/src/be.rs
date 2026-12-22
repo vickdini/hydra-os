@@ -21,29 +21,32 @@ pub struct ZfsBackend {
     pub ns: u32,
 }
 
-impl Backend for ZfsBackend {
-    fn lookup(&self, dir: Node, name: &[u8]) -> Result<Node, i64> {
+impl ZfsBackend {
+    /// wave24 24-O: [`Backend::lookup`] and the generation of the object found, from the
+    /// same observation as the name (zfs-server's lookup, or the name cache entry it
+    /// filled); 0: not known (a tmpfs object, an older entry).
+    pub fn lookup_gen(&self, dir: Node, name: &[u8]) -> Result<(Node, u64), i64> {
         crate::fuse::not_fuse(dir)?; // wave9 G6b-2
         if let Some(t) = mount::tmpfs_of(self.ns, dir.mnt) {
-            return mount::tmpfs_lookup(t, dir, name);
+            return mount::tmpfs_lookup(t, dir, name).map(|n| (n, 0));
         }
         // (wave10 GV2: `..` is cached too — /sys's links are full of `../..`; a rename of the
         // directory forgets the names in it, `..` among them: `change::rename` and the
         // kernel's change notes both name the moved object, `Cache::forget_object`)
         let cached = !self.nocache;
         if cached {
-            if let Some(r) = CACHE.name(dir, name) {
+            if let Some(r) = CACHE.name_gen(dir, name) {
                 return r.ok_or(ENOENT);
             }
         }
         let t = CACHE.begin();
-        match zfs::lookup(dir.ino, name) {
-            Ok(i) => {
+        match zfs::lookup_gen(dir.ino, name) {
+            Ok((i, g)) => {
                 let n = Node::new(dir.mnt, i);
                 if cached {
-                    CACHE.put_name(t, dir, name, Some(n));
+                    CACHE.put_name_gen(t, dir, name, Some((n, g)));
                 }
-                Ok(n)
+                Ok((n, g))
             }
             Err(ENOENT) => {
                 if cached {
@@ -53,6 +56,12 @@ impl Backend for ZfsBackend {
             }
             Err(e) => Err(e),
         }
+    }
+}
+
+impl Backend for ZfsBackend {
+    fn lookup(&self, dir: Node, name: &[u8]) -> Result<Node, i64> {
+        self.lookup_gen(dir, name).map(|r| r.0)
     }
 
     fn getattr(&self, n: Node) -> Result<Attr, i64> {

@@ -49,6 +49,10 @@ thread_local! {
     pub static INODE_OWNERS: RefCell<BTreeMap<u64, (u32, u32)>> = const { RefCell::new(BTreeMap::new()) };
     /// Path -> inode, for `vfs::resolve`.
     pub static INODE_PATHS: RefCell<BTreeMap<String, u64>> = const { RefCell::new(BTreeMap::new()) };
+    /// wave24 24-O: the generation `ZfsClient::open_ref_gen` refuses (0: none).
+    pub static STALE_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// wave24 24-O: the references `ZfsClient::open_ref_gen` holds (released by `release`).
+    pub static GEN_HELD: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     /// Tasks woken through the scheduler.
     pub static WOKEN: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     /// Processes whose stopped threads were let run again (`unblock_group`).
@@ -851,7 +855,23 @@ impl ZfsClient {
         Self::resolve(base, path, follow)
     }
     pub fn open_ref(_ino: u64) {}
-    pub fn release(_ino: u64) {}
+    /// wave24 24-O: the generation in [`STALE_GEN`] is refused (`ESTALE`); held references
+    /// counted in [`GEN_HELD`].
+    pub fn open_ref_gen(ino: u64, gen: u64) -> Result<(), i64> {
+        if gen != 0 && crate::fake::STALE_GEN.with(|s| s.get()) == gen {
+            return Err(-116);
+        }
+        crate::fake::GEN_HELD.with(|h| h.borrow_mut().push(ino));
+        Ok(())
+    }
+    pub fn release(ino: u64) {
+        crate::fake::GEN_HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            if let Some(i) = h.iter().position(|&x| x == ino) {
+                h.remove(i);
+            }
+        });
+    }
     pub fn readlink(ino: u64) -> Result<Vec<u8>, i64> {
         INODES.with_borrow(|m| m.get(&ino).map(|(_, d)| d.clone()).ok_or(-2))
     }

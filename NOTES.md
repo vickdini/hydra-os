@@ -726,3 +726,40 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
   - L: SG_IO 0x35 on a powered-off disk answers 0 (`blockdev::powered_off`, t28 fake added).
   - L: past `WB_ALL` the oldest disk's runs are drained (`wb_try_hold`, no waiting); otherwise the writer's own. Host test (t33) `past_the_shared_limit_the_oldest_sticks_writes_go_out`.
   - L: `speed-check.sh [--force]` refuses a disk where `blkid -p` finds a file system/signature or a `-FVE-FS-` BitLocker signature (its own SPEEDFAT/SPEEDEXF excepted); `nuc-w23u.sh HOST speed DEV EXP [--force]`. Documented in docs/usb-drives.md §8.
+
+## w24-o
+
+Wave 24 group 24-O: open/unlink object-number reuse (docs/path-cache-design.md section 9).
+
+- Shared hot files:
+  - `src/ipc/protocol.rs`: appended `LxFhDesc::gen` and `LxVfsExecOut::gen` (both structs
+    grow by 8 bytes at the end); `fh_gen_pack`/`fh_gen_unpack` (generation bits in the free
+    bits of the `LX_REDIR_FH` answer); `LX_CALL_NOCACHE = 1 << 10` (an `LxCall::flags` bit);
+    `LX_EXEC_PLAN_GENS = 16`. No new message numbers.
+  - `src/fs/zfs/fsproto.rs`: `ESTALE`, `GEN_MASK`, `gen_word`, `gen_ok`; `FS_LOOKUP` reply data
+    = generation; `FS_OPEN_REF (ino, generation)` answers the generation (16-byte form only).
+  - `src/fs/client.rs` (24-B's file; only `ZfsClient::open_ref_gen` next to `open_ref`).
+  - `src/compat/linux/vfs.rs` (`open_path` retry, O_TRUNC after the reference),
+    `src/compat/linux/execve.rs` (`GenHold`, retry on ESTALE), `src/compat/linux/prof.rs` and
+    `src/admin/linux.rs` (one more summary line).
+  - `src/fs/fd.rs` (`OpenFile::new_checked`), `src/fs/zfs/mod.rs` (OPEN_REFS and linger
+    keep the generation, `open_ref_gen`, `STALE_OPENS`), `src/lx/fileh.rs` (FH_GEN slot,
+    stash word 6, `sweep`, `forward_again`, `stale_summary`), `src/lx/xplan.rs`,
+    `src/lx/pcache_core.rs` + `pcache.rs` (24-bit generation in name and attr entries; fill
+    records +4 bytes each).
+  - vfs-server: `be.rs`, `cache.rs`, `zfs.rs`, `walk.rs` (`Backend::fresh`, `RESTEP_MAX`),
+    `calls/{ctxt,make,mod,open}.rs`, `pcfill.rs`, `xfile.rs`. linux-server: `exec.rs`.
+    zfs-server: `serve.rs`, `durable.rs`, `zfs/zpl.rs`.
+- Host fakes and stubs (shared): `tests/linger_stub.rs` (`STALE_OPENS`), `stale_summary`
+  stubs in `tests/host`, `host-t29`, `host-t33`, `host-t34`; `OpenFile::new_checked` in
+  `host-t26` and `host-t30` (`STALE_GEN`, `Rec::open_gens`); `host-t30` `percpu::CPU` (settable);
+  `host-t33` fakefs `FS_OPEN_REF` checks the generation; `host-w7-71` fake `restep` (`fresh`).
+- The new VM test: `tests/linux/reusestorm_test.c` -> `esp/bin/reusestorm.elf` (built in WSL:
+  `gcc -O1 -w -pthread -o esp/bin/reusestorm.elf tests/linux/reusestorm_test.c && strip
+  esp/bin/reusestorm.elf`). For `scratch/run_suite.py`: `"reusestorm"` in the extra list and
+  the line after plusstorm's (`./reusestorm /tmp/rsd 5`).
+- Wire compatibility: an older vfs-server answers generation 0 (no check); old 8-byte
+  `FS_OPEN_REF` log records replay to answer 0. Kernel, zfs-server, vfs-server and
+  linux-server ship together in the image anyway.
+- NUC: `tools/remote/nuc-w24o.sh HOST [SECS] [MODE]` copies esp/bin/reusestorm.elf and runs it in
+  ~/w24o (no person needed).

@@ -1019,3 +1019,108 @@ fn readdir_plus_reads_uncached_and_changed_dnodes_right() {
     m.kill();
 }
 // wave23 23-D end
+
+// wave24 24-O begin: an open checks the generation its lookup saw (docs/path-cache-design.md 9)
+
+/// `FS_LOOKUP` with the generation of its reply's data.
+fn lookup_gen(dir: u64, name: &str) -> (u64, u64) {
+    let r = req(FS_LOOKUP, |w| {
+        w.u64(dir);
+        w.bytes(name.as_bytes());
+    });
+    assert!(r.0 >= 0, "lookup {}: {}", name, r.0);
+    assert!(r.2.len() >= 8, "no generation in the lookup's reply");
+    (r.1, u64::from_le_bytes(r.2[..8].try_into().unwrap()))
+}
+
+/// `FS_OPEN_REF` of the 16-byte form: `(status, the generation answered)`.
+fn open_ref_gen(ino: u64, gen: u64) -> (i64, u64) {
+    let r = req(FS_OPEN_REF, |w| {
+        w.u64(ino);
+        w.u64(gen_word(gen));
+    });
+    (r.0, r.1)
+}
+
+fn open_count(f: u64) -> Option<u32> {
+    let open = ZFS_SERVER.lock().as_ref().unwrap().durable_state();
+    crate::zil::decode_state(&open).unwrap().0.get(&f).copied()
+}
+
+#[test]
+fn an_open_of_a_reused_object_number_is_refused() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = fresh();
+    let r = root();
+    let f = create(r, "a");
+    let (ino, g_old) = lookup_gen(r, "a");
+    assert_eq!(ino, f);
+    assert_eq!(getattr(f).unwrap().generation, g_old);
+    // the file goes between the lookup and the open; the next create takes its number
+    unlink(r, "a");
+    let f2 = create(r, "b");
+    assert_eq!(f2, f, "the free list hands the number out again (LIFO)");
+    let (_, g_new) = lookup_gen(r, "b");
+    assert_ne!(gen_word(g_new), gen_word(g_old));
+    // the open with the old generation: refused, nothing counted, nothing logged
+    let used = durable::used();
+    assert_eq!(open_ref_gen(f, g_old).0, ESTALE);
+    assert_eq!(open_count(f), None);
+    assert_eq!(durable::used(), used, "a refused open is logged");
+    // a free object is refused as well
+    unlink(r, "b");
+    assert_eq!(open_ref_gen(f, g_new).0, ESTALE);
+    assert_eq!(open_count(f), None);
+    m.kill();
+    let rec = m.start();
+    assert_eq!(rec.replayed.mismatches, 0);
+    assert_eq!(open_count(f), None);
+    m.kill();
+}
+
+#[test]
+fn a_normal_open_is_unaffected() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = fresh();
+    let r = root();
+    let f = create(r, "a");
+    write(f, 0, b"data");
+    let (_, g) = lookup_gen(r, "a");
+    // the 16-byte form answers the generation and counts the reference
+    assert_eq!(open_ref_gen(f, g), (0, g));
+    assert_eq!(open_count(f), Some(1));
+    // no check (0) and the old 8-byte form: counted; the old form answers 0
+    assert_eq!(open_ref_gen(f, 0), (0, g));
+    let r8 = req(FS_OPEN_REF, |w| {
+        w.u64(f);
+    });
+    assert_eq!((r8.0, r8.1), (0, 0));
+    assert_eq!(open_count(f), Some(3));
+    // the opens are logged and replayed (no mismatch for either form)
+    unlink(r, "a");
+    m.kill();
+    let rec = m.start();
+    assert_eq!(rec.replayed.mismatches, 0);
+    assert_eq!(open_count(f), Some(3));
+    assert_eq!(read_all(f), b"data");
+    for _ in 0..3 {
+        ok(req(FS_RELEASE, |w| {
+            w.u64(f);
+        }));
+    }
+    assert_eq!(open_count(f), None);
+    m.kill();
+}
+
+#[test]
+fn a_generation_past_32_bits_is_checked_by_its_low_bits() {
+    assert!(gen_ok(5, 0));
+    assert!(gen_ok(5, 5));
+    assert!(!gen_ok(5, 6));
+    assert!(gen_ok((1 << 32) + 5, 5));
+    assert!(!gen_ok((1 << 32) + 5, (1 << 32) + 6));
+    // a generation with low bits 0 is not checked
+    assert_eq!(gen_word(1 << 32), 0);
+    assert!(gen_ok(7, 1 << 32));
+}
+// wave24 24-O end

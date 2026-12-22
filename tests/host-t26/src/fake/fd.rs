@@ -39,6 +39,12 @@ impl OpenFile {
         Arc::new(crate::sync::YieldLock::new(Self { ino, offset: 0, flags, path, mnt: 0, foreign: None, no_truncate: false, nonotify: false, fan_dir: 0, is_dir: false }))
     }
 
+    /// *stub* wave24 24-O: `OpenFile::new_checked` (the fake file system frees no numbers to
+    /// reuse: never refused).
+    pub fn new_checked(ino: u64, _gen: u64, flags: u32, path: String) -> Result<Arc<crate::sync::YieldLock<Self>>, i64> {
+        Ok(Self::new(ino, flags, path))
+    }
+
     pub fn fan(&self, _mask: u64) {
         // (wave9 G9-C: the kernel's own fanotify groups are gone; vfs-server wants none here)
     }

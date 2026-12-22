@@ -754,4 +754,185 @@ The fix is the dnode `generation` (already kept, bumped on every reuse) checked 
 `FS_OPEN_REF`: vfs-server's open answer would carry it and zfs-server refuse a reference on
 an object of another generation (`ENOENT`, as Linux where the unlink won); it changes the
 handle install of vfs-server and the kernel (shared hot files): **open**, planned as a group
-of its own (not part of 23-D).
+of its own (not part of 23-D). **Fixed in wave 24 (24-O): section 9.**
+
+## 9. Open by name and object-number reuse (wave 24, group 24-O)
+
+### 9.1 The race
+
+An `open` by name is two steps in two processes: vfs-server's walk finds the object (a
+lookup, often from its caches), then the kernel installs the descriptor and takes the
+object's first open reference (`FS_OPEN_REF`). If another process unlinks the file in
+between (or renames another file over it), the file has no open reference yet, so
+zfs-server frees it. Its object number is the head of the LIFO free list, so the next
+create gets the same number, and the new descriptor reads and writes the new file. The same
+window exists for every path that names an object by number after a walk: `O_PATH`,
+`O_CREAT` on an existing file, `openat2` (the kernel's own open), `execve`'s open of the
+program and its ELF interpreter, and `mmap` of such a descriptor.
+
+`tests/linux/reusestorm_test.c` (`/bin/reusestorm DIR SECS MODE`) shows it. Three writers
+make files under a temporary name, each with a header naming the file it is meant for, and
+rename them over 3 names (in `rd` and `openat2` mode they also unlink names). Four openers
+open the names and check the header. Modes: `rd`, `creat` (`O_RDWR|O_CREAT`), `path`
+(`O_PATH`, then a reopen through `/proc/self/fd`), `mmap`, `openat2`, `exec` (the files are
+scripts that exit with their name's number). On Linux every mode has 0 wrong opens.
+
+Base (`3e5bbecd` + test only, KVM, 2 CPUs, 10 s per mode): every mode FAILED.
+
+| mode | opens | wrong | of them: no header |
+|---|---|---|---|
+| rd | 241,095 | 2,436 | 1,321 |
+| creat | 119,068 | 2,020 | 964 |
+| path | 54,962 | 352 | |
+| mmap | 259 | 4 | |
+| openat2 | 64,522 | 388 | |
+| exec | 466 | 10 | |
+
+### 9.2 The design: the generation the walk saw, checked with the first reference
+
+Each dnode has a `generation`: 1 for a new number, one more each time a freed number is given
+out again (`dmu::alloc_object`); `free_object` keeps it. The open carries the generation
+the walk saw. The first reference checks it, and the check holds the object from then on.
+
+Alternative considered: a combined `FS_OPEN_REF_AT(dir, name)` (lookup and reference in one
+zfs-server request). It was not chosen. It would bypass vfs-server's caches and the kernel's
+path cache on every open (the fast path is 9–10 µs). It does not fit opens that resolve
+through mounts, symbolic links, FUSE or tmpfs. And it would not cover `execve` or the
+kernel's own walk. The generation needs one extra word per message and no extra request.
+
+- **zfs-server.** `FS_LOOKUP` answers the child's generation in the reply data
+  (`zpl::lookup_gen`). `FS_OPEN_REF (ino, generation)`: a generation word other than 0 is
+  checked first (`fsproto::gen_ok`, the low 32 bits, `GEN_MASK`). A free object or one of
+  another generation gives `ESTALE`, and nothing changes. The answer is the object's
+  generation, but only for the 16-byte request. The intent log replays a request by
+  comparing its logged answer, and old 8-byte records answer 0. A refused `FS_OPEN_REF` is
+  not logged (`durable.rs`: only `status >= 0` counts as a change).
+- **The kernel's open references** (`fs/zfs/mod.rs`). `OPEN_REFS` is now `ino -> (count,
+  generation)`, and the lingering table (22-C) keeps the generation of a reference it holds.
+  `open_ref_gen(ino, want)`, under the window and the count's lock:
+  - While a reference is held or lingering, its generation is known and cannot change (the
+    object cannot be freed), so a mismatch is refused here with no request
+    (`STALE_OPENS[0]`).
+  - Otherwise the first reference asks zfs-server with `want`. An `ESTALE` rolls the count
+    back (`STALE_OPENS[1]`). A success stores the answered generation.
+  - Other errors keep the count, as before.
+  - `open_ref(ino)` is `open_ref_gen(ino, 0)`, the "no check" form. The other callers use it
+    unchanged: the page cache's `inode_object` (`mm.rs`), mount's handle (`mount.rs`) and
+    fanotify's `OpenFile::new`. They name an object they already hold or just looked up
+    themselves.
+- **The handle** (`ipc/protocol.rs`). `LxFhDesc` gets an appended `gen` (`EMPTY`: 0).
+  `OpenFile::new_checked(ino, gen, ..)` takes the checked reference before the description
+  exists.
+- **The `LX_CALL_FHANSWER` fast path** had no room for a generation: the redirect is
+  `(redir_obj = ino < 2^45, tail = mnt | dir << 16)`. The 32 generation bits now ride in the
+  free bits (`fh_gen_pack` / `fh_gen_unpack`): bits 0..18 in `redir_obj` 45..63, bits 19..31
+  in `tail` 17..29. An older vfs-server's answer unpacks to generation 0 (no check). The
+  kernel's `fh_answer` keeps `(tid, ino, generation)` in a per-CPU slot (`FH_GEN`). The
+  ordinary path's `forward` and the lock-free path's stash (`FH_STASH` word 6) take it with
+  interrupts off, so the code and its generation are of one answer. When the generation is
+  lost (the thread moved CPU between the answer and the take), the call is made again.
+- **Taken from the same observation as the name.** vfs-server's `Walker` records the last
+  lookup's `(node, generation)`: from zfs-server's lookup reply or from the name-cache
+  entry, which now carries the generation (`cache::put_name_gen` / `name_gen`). The
+  attributes read right after must be of that object (`Backend::fresh`). If they are not
+  (a cached name or attribute was older than the other, or the object was replaced between
+  the two requests), the cache forgets the number and the walk looks the component up again
+  (`walk::RESTEP_MAX` = 8, then `ESTALE`; `STALE_WALKS`). The open answers
+  `gen_of(node, attr)`, which is 0 for FUSE objects (numbered by their daemon).
+- **Made again.** A refused install comes back in two ways. Through `LX_FH_INSTALL`, it
+  reaches vfs-server, which forgets the number and runs the open again
+  (`open::open_stale_again`, 8 tries, then `ENOENT`, `STALE_INSTALLS`). Through the
+  `FHANSWER` path, the kernel sends the call again with `LX_CALL_NOCACHE` (1 << 10: vfs-server
+  walks without its caches; `fileh::forward_again`, 8 tries, then `ENOENT`). `ENOENT` is
+  Linux's answer when the unlink wins.
+- **The kernel's own open** (`openat2`, `lx.vfs=kernel`): `vfs::open_path` takes the
+  generation from the `getattr` after its resolve, checks it with `new_checked`, and retries
+  `ESTALE` 8 times. `O_TRUNC` now runs after the reference is taken, as on Linux.
+- **The kernel's path cache** (22-C). A name entry's child word is `child | gen24 << 40`
+  (children of 2^40 and above are not kept by name), and an attribute entry's word 10 holds
+  gen24 at bits 40..63. A walk whose name entry and attribute entry disagree on the
+  generation is a miss (`miss[5]`, the "generation" field of the stats line), so the fill
+  brings both again. The fill records carry the generation (name +4 bytes, attributes +4
+  bytes). 24 bits are enough here: a mismatch is only an extra miss, and the open itself
+  checks 32 bits.
+- **execve.** vfs-server's `exec` re-reads the object's generation after it has read the
+  head (`xfile::exec_once`; a change means the walk runs again, 4 tries) and answers it
+  (`LxVfsExecOut::gen`). linux-server appends the program's and the interpreter's
+  generations after the plan's strings (`LX_EXEC_PLAN_GENS`). The kernel's `level_with`
+  holds a checked reference (`GenHold`) while it reads the program, and its `read_in_root`
+  holds one for the interpreter. The image's own page-cache references keep both
+  afterwards. `ESTALE` makes `sys_execve` ask for a new plan (4 tries, then `ENOENT`).
+- **Lingering references.** A lingering reference keeps the server's reference, so the
+  number cannot be reused while it lingers. Its generation is kept with it, so a checked
+  open of the wrong generation is refused without a request, and one of the right
+  generation takes the lingering reference.
+- **ZIL replay**, see zfs-server above: refused requests are not logged, and the answer word
+  exists only for the 16-byte form.
+
+**Residual window.** The kernel's own open path takes the generation from the `getattr` that
+follows its resolve. Its resolve and that `getattr` are two requests, so a reuse between
+them is not seen. This path is used by `openat2` and by the `lx.vfs=kernel` switch, not by
+plain `open`. vfs-server's walk has no such window: its name and attributes are compared.
+
+### 9.3 Found on the way: a handle stash of another call
+
+The lock-free path keeps a handle answer for the ordinary path in a per-CPU stash, matched
+by thread, call number, path pointer, flags and tick (wave 9 GP2). If the thread moved to
+another CPU between the lock-free path and the ordinary path, the stash stayed on the first
+CPU. A later open by the same thread with the same path buffer and flags, back on that CPU
+and within a tick, took it, for whatever name the buffer held by then. reusestorm's openers
+reuse one name buffer, and the remaining wrong opens after 9.2 were all of this kind:
+`fstat` of the descriptor showed a live linked file with a consistent header of another
+name, never a reused number. Now the ordinary path also empties its thread's stashes on the
+other CPUs (`fileh::sweep_stashes`). A mask of the CPUs that may hold a stash (`STASHED`)
+keeps that to one load when there are none. A first version swept all 16 CPUs on every
+forwarded call and cost about 0.1 µs per call. `fh_stash` writes its words with interrupts
+off. The generation slots (`FH_GEN`) need no sweep: a slot left by an older answer of the
+same thread and inode holds an older generation, so the check refuses it and the call is
+made again. Host test (t30): `a_stash_left_on_another_cpu_is_never_taken_later`, which fails
+without the sweep.
+
+### 9.4 Results
+
+reusestorm with the final image (KVM, 2 CPUs, 10 s per mode): every mode passes with 0 wrong
+opens. Opens per mode: `rd` 236,768, `creat` 161,425, `path` 80,651, `mmap` 143,235,
+`openat2` 66,033, `exec` 627, comparable to the base's. The counters show the check at
+work: "opens of a reused object number refused: 5170 by the kernel's count, 3473 by the
+file server; made again 8643, given up (ENOENT) 0" (`linux pcache stats`, `linux prof
+show`). With 9.2 alone, before 9.3, 4 modes still had 14 to 88 wrong opens, and all of them
+were stashes of another call. pcstorm passes on the same image.
+
+statbench (µs per call, median of 6 to 9 runs over 2 to 3 boots of each image, KVM, 2 CPUs):
+
+| call | base | 24-O |
+|---|---|---|
+| open+close file | 10.21 | 9.78 |
+| open+close /etc/passwd | 8.98 | 8.66 |
+| open+close dir | 11.89 | 11.02 |
+| open+close O_PATH | 11.92 | 12.12 |
+| open missing | 5.01 | 4.91 |
+| stat deep (5) | 2.01 | 2.04 |
+| lstat deep | 2.01 | 2.01 |
+| stat /usr | 0.91 | 0.95 |
+| fstatat AT_EMPTY_PATH | 0.61 | 0.66 |
+
+There is no measurable slowdown: the differences are within the spread between boots.
+
+Tests:
+- Host tests:
+  - `host-w8-z`: `an_open_of_a_reused_object_number_is_refused`, `a_normal_open_is_unaffected`,
+    `a_generation_past_32_bits_is_checked_by_its_low_bits`.
+  - `host-t33`: `opens_of_a_reused_object_number_are_refused` (the kernel's count, the
+    server's check, the rollback, lingering references).
+  - `host-w7-71`: `names_keep_the_generation_their_lookup_saw`,
+    `a_replaced_object_is_looked_up_again`.
+  - `host-w22-c`: `generations_kept_with_names_and_attributes`,
+    `name_and_attributes_of_different_generations_miss`,
+    `children_past_the_generation_field_are_not_kept_by_name`, and the record format in
+    `parse_records`.
+  - `host-t30`: `a_handle_answer_carries_32_bits_of_generation`,
+    `install_refuses_a_handle_of_a_replaced_object`,
+    `an_open_answered_with_a_replaced_object_is_asked_again_without_caches`,
+    `a_stash_left_on_another_cpu_is_never_taken_later`.
+  - `host-t29`: `a_planned_object_of_another_generation_is_not_run`.
+- The VM suite has `reusestorm` (5 s per mode) after `plusstorm`.

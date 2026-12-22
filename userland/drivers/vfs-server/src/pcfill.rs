@@ -50,12 +50,13 @@ fn with(req: u64, f: impl FnOnce(&mut Vec<u8>)) {
 }
 
 /// Step `name` in `dir` found `child` (`None`: no such name) for request `req`.
-pub fn step(req: u64, dir: Node, name: &[u8], child: Option<Node>) {
-    if !plain(dir) || child.is_some_and(|c| !plain(c)) || name == b"." || name == b".." || name.is_empty() || name.len() > core_::NAME_MAX_KEPT {
+/// (wave24 24-O: `child` with its generation as the lookup saw it, 0: not known)
+pub fn step(req: u64, dir: Node, name: &[u8], child: Option<(Node, u64)>) {
+    if !plain(dir) || child.is_some_and(|c| !plain(c.0)) || name == b"." || name == b".." || name.is_empty() || name.len() > core_::NAME_MAX_KEPT {
         return;
     }
     // (names another service may serve: the caller, `calls/ctxt.rs`, checked them)
-    with(req, |v| core_::put_name_rec(v, dir.ino, name, child.map(|c| c.ino)));
+    with(req, |v| core_::put_name_rec_gen(v, dir.ino, name, child.map(|c| (c.0.ino, c.1))));
 }
 
 /// The walk of request `req` read the attributes `a` of `n`.
@@ -63,7 +64,7 @@ pub fn attr(req: u64, n: Node, a: &Attr) {
     if !plain(n) || a.ino != n.ino {
         return;
     }
-    let p = core_::PAttr { ino: a.ino, mode: a.mode, nlink: a.nlink, uid: a.uid, gid: a.gid, rdev: a.rdev, size: a.size, blocks: a.blocks, atime: a.atime, mtime: a.mtime, ctime: a.ctime, has_xattr: a.has_xattr };
+    let p = core_::PAttr { ino: a.ino, mode: a.mode, nlink: a.nlink, uid: a.uid, gid: a.gid, rdev: a.rdev, size: a.size, blocks: a.blocks, atime: a.atime, mtime: a.mtime, ctime: a.ctime, has_xattr: a.has_xattr, gen: a.generation };
     with(req, |v| core_::put_attr_rec(v, &p));
 }
 

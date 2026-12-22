@@ -30,7 +30,8 @@ pub const EVENT_SPACE: usize = 64 * 1024;
 pub const FS_REPLY: u32 = 0x31FF;
 /// `() -> root directory inode`.
 pub const FS_ROOT: u32 = 0x3101;
-/// `(dir, name) -> inode`.
+/// `(dir, name) -> inode`; the reply's data (wave24 24-O): the object's generation (one
+/// `u64`, read under the same lock as the name: see [`gen_ok`]). Older clients ignore it.
 pub const FS_LOOKUP: u32 = 0x3102;
 /// `(root, base, follow, path) -> inode`: path resolution inside `root` (symlinks expanded).
 pub const FS_RESOLVE: u32 = 0x3103;
@@ -64,7 +65,11 @@ pub const FS_RENAME: u32 = 0x3110;
 pub const FS_READDIR: u32 = 0x3111;
 /// `() -> (total, free, files)` as three `u64`s.
 pub const FS_STATFS: u32 = 0x3112;
-/// `(ino)`: a descriptor opened it.
+/// `(ino, generation)`: a descriptor opened it; returns the object's generation. wave24
+/// 24-O: a generation word other than 0 is checked first ([`gen_ok`]): an object that is free
+/// or of another generation (its number was given to a newer object since the caller looked
+/// it up) gets no reference: [`ESTALE`]. A record without the word (older logs) checks
+/// nothing.
 pub const FS_OPEN_REF: u32 = 0x3113;
 /// `(ino)`: a descriptor on it was closed.
 pub const FS_RELEASE: u32 = 0x3114;
@@ -334,6 +339,29 @@ pub const ERANGE: i64 = -34;
 pub const ENODATA: i64 = -61;
 /// Operation not supported (extended attributes of symbolic links).
 pub const EOPNOTSUPP: i64 = -95;
+/// wave24 24-O: stale file handle: [`FS_OPEN_REF`] of an object number that no longer
+/// holds the object the caller looked up.
+pub const ESTALE: i64 = -116;
+
+// wave24 24-O begin: the generation an open checks (docs/path-cache-design.md 9)
+/// The bits of an object's generation an open's check compares (the kernel's open answer
+/// carries 32 of them; a false match needs 2^32 reuses of one object number between a
+/// lookup and its open).
+pub const GEN_MASK: u64 = 0xFFFF_FFFF;
+
+/// The check word of generation `g` (0: no check; a generation whose low 32 bits are 0 is
+/// not checked).
+pub fn gen_word(g: u64) -> u64 {
+    g & GEN_MASK
+}
+
+/// Whether an object of generation `actual` is the one a lookup that saw `want` found
+/// (`want` 0: not checked).
+pub fn gen_ok(actual: u64, want: u64) -> bool {
+    let w = gen_word(want);
+    w == 0 || gen_word(actual) == w
+}
+// wave24 24-O end
 
 /// wave23 23-D: bytes of an [`Attr`] on the wire ([`Writer::attr`]).
 pub const ATTR_WIRE: usize = 8 * 14;

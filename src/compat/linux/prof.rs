@@ -458,6 +458,7 @@ pub fn show(top: usize) {
     crate::println!("[prof] lx: {}", crate::lx::summary());
     crate::println!("[prof] {}", crate::lx::pcache::summary()); // wave22 22-C
     crate::println!("[prof] {}", crate::fs::zfs::linger_summary()); // wave22 22-C
+    crate::println!("[prof] {}", crate::lx::fileh::stale_summary()); // wave24 24-O
     // wave7 G7-7: the file service's share again on short lines of their own (the long line
     // above can be lost on a busy serial console)
     crate::println!("[prof] {}", crate::lx::fileh::summary());

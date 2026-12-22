@@ -281,6 +281,12 @@ pub static SERVED: AtomicU64 = AtomicU64::new(0);
 pub static TO_KERNEL: AtomicU64 = AtomicU64::new(0);
 /// wave10 GV2: device opens answered with the device's number (`LX_REDIR_DEV`) since start.
 pub static DEV_OPENS: AtomicU64 = AtomicU64::new(0);
+/// wave24 24-O: walk steps whose object's attributes were of another generation than its
+/// lookup saw (looked up again), and opens whose handle the kernel refused for that reason
+/// (`ESTALE`: made again).
+pub static STALE_WALKS: AtomicU64 = AtomicU64::new(0);
+/// See [`STALE_WALKS`].
+pub static STALE_INSTALLS: AtomicU64 = AtomicU64::new(0);
 
 /// Claims every call of [`CLAIMED`] (once online; `calls=0` among the program's arguments
 /// leaves them all to the kernel). `calls=4,6,...`: only these (also [`EXTRA`]). Returns how many the kernel took.

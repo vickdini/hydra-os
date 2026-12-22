@@ -1054,6 +1054,16 @@ impl ZfsClient {
         });
     }
 
+    /// wave24 24-O: [`Self::open_ref`] for an opener whose lookup saw generation `want` (0:
+    /// no check): `ESTALE` (no reference taken) when the object number now holds another
+    /// object ([`super::zfs::ZfsServer::open_ref_gen`]).
+    pub fn open_ref_gen(ino: u64, want: u64) -> Result<(), i64> {
+        match with_server(|s| s.open_ref_gen(ino, want)) {
+            Err(super::zfs::fsproto::ESTALE) => Err(super::zfs::fsproto::ESTALE),
+            _ => Ok(()),
+        }
+    }
+
     /// Emits an `inotify` `IN_CLOSE_WRITE` event when a writable [`super::fd::OpenFile`] is dropped.
     ///
     /// # Arguments

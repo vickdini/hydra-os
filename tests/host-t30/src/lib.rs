@@ -246,8 +246,10 @@ pub mod arch {
         }
     }
     pub mod percpu {
+        /// wave24 24-O: the CPU the test says it runs on (0 by default).
+        pub static CPU: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
         pub fn cpu() -> usize {
-            0
+            CPU.load(core::sync::atomic::Ordering::Relaxed)
         }
         pub fn leaving_of(_c: usize) -> u64 {
             0
@@ -692,7 +694,18 @@ pub mod fs {
             crate::fake::rec(|r| r.open_refs.push(ino));
             Arc::new(crate::sync::YieldLock::new(Self { path, ino, flags, ..Self::default() }))
         }
+        /// *stub* wave24 24-O: `OpenFile::new_checked`: the generation is recorded; the one
+        /// in [`STALE_GEN`] is refused (`ESTALE`).
+        pub fn new_checked(ino: u64, gen: u64, flags: u32, path: String) -> Result<Arc<crate::sync::YieldLock<Self>>, i64> {
+            if gen != 0 && gen == STALE_GEN.load(core::sync::atomic::Ordering::Relaxed) {
+                return Err(-116);
+            }
+            crate::fake::rec(|r| r.open_gens.push((ino, gen)));
+            Ok(Self::new(ino, flags, path))
+        }
     }
+    /// *stub* wave24 24-O: the generation `Vnode::new_checked` refuses (0: none).
+    pub static STALE_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     /// *stub* `fs/fd.rs`: the open file type.
     pub mod fd {
         pub type OpenFile = super::Vnode;

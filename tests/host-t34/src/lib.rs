@@ -1569,6 +1569,12 @@ pub mod lx {
     pub mod pcache {
         include!("../../pcache_stub.rs"); // wave22 22-C
     }
+    /// *stub* wave24 24-O: the stale-open line (`admin/linux.rs`).
+    pub mod fileh {
+        pub fn stale_summary() -> alloc::string::String {
+            alloc::string::String::new()
+        }
+    }
     // wave8 GX2 begin: *stub* the desktop set (`src/lx/desktop.rs`)
     pub mod desktop {
         pub fn inherit(_parent: u64, _child: u64) {}

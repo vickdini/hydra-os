@@ -588,3 +588,23 @@ mod policy_hooks {
         assert!(h3.seen.borrow().contains(&(sec, b"f".to_vec(), f)));
     }
 }
+
+// wave24 24-O: the object a lookup found was replaced before its attributes were read (the
+// back end answers RESTEP): the component is looked up again; at most RESTEP_MAX times
+#[test]
+fn a_replaced_object_is_looked_up_again() {
+    let t = tree();
+    let cx = root_cx();
+    t.fs.restep.set(2);
+    let before = t.fs.requests.get();
+    assert_eq!(w(&t, &cx, "/usr/bin/bash"), Ok(t.bash));
+    assert_eq!(t.fs.restep.get(), 0);
+    let with = t.fs.requests.get() - before;
+    let before = t.fs.requests.get();
+    assert_eq!(w(&t, &cx, "/usr/bin/bash"), Ok(t.bash));
+    assert_eq!(with, t.fs.requests.get() - before + 4, "two more lookups and getattrs");
+    t.fs.restep.set(walk::RESTEP_MAX);
+    assert_eq!(w(&t, &cx, "/usr/bin/bash"), Err(-116));
+    t.fs.restep.set(0);
+    assert_eq!(w(&t, &cx, "/etc/passwd"), Ok(t.passwd));
+}

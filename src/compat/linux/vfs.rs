@@ -1033,6 +1033,20 @@ fn open_at(dirfd: i64, path_ptr: u64, flags: u32, mode: u32) -> i64 {
 /// # Errors
 /// Returns negative Linux error code on open failure.
 pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize, i64> {
+    // wave24 24-O: the object the walk found was removed and its number given to another
+    // before the descriptor took its reference (`ESTALE`): the open is made again (a few
+    // times; then the removal won: `ENOENT`)
+    for _ in 0..8 {
+        match open_path_once(dirfd, path, flags, mode) {
+            Err(crate::fs::zfs::fsproto::ESTALE) => continue,
+            r => return r,
+        }
+    }
+    Err(ENOENT)
+}
+
+/// [`open_path`], once.
+fn open_path_once(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize, i64> {
     if flags & O_TMPFILE_MASK != 0 {
         return Err(EOPNOTSUPP);
     }
@@ -1241,9 +1255,6 @@ pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize
             flags,
         );
     }
-    if flags & O_TRUNC != 0 && ftype == S_IFREG && acc != O_RDONLY {
-        ZfsClient::setattr(ino, SetAttr { size: Some(0), ..SetAttr::default() })?;
-    }
     let keep = flags & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_DIRECTORY | O_PATH);
     // The path as reached (a mapped proc mount shows where it is mounted, as on Linux)
     // wave9 G6b-1: vfs-server's fanotify groups (permission events, then FAN_OPEN; wave9
@@ -1252,7 +1263,13 @@ pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize
     if flags & O_PATH == 0 {
         crate::lx::notifyfwd::on_open(ino, fan_dir, &raw, ftype == S_IFDIR, false)?;
     }
-    let file = OpenFile::new(ino, keep, raw);
+    // wave24 24-O: the reference is taken for the object the walk saw (its generation; a
+    // newer object under the number: `ESTALE`, made again), and only then is it truncated
+    // (Linux truncates after the open too)
+    let file = OpenFile::new_checked(ino, attr.generation, keep, raw)?;
+    if flags & O_TRUNC != 0 && ftype == S_IFREG && acc != O_RDONLY {
+        ZfsClient::setattr(ino, SetAttr { size: Some(0), ..SetAttr::default() })?;
+    }
     file.lock().mnt = super::mount::last_mount();
     file.lock().no_truncate = no_truncate;
     file.lock().fan_dir = fan_dir;

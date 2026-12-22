@@ -17,6 +17,8 @@ pub struct Rec {
     pub log: Vec<String>,
     /// wave7 G7-2: `OpenFile::new`'s open references (inodes).
     pub open_refs: Vec<u64>,
+    /// wave24 24-O: `OpenFile::new_checked`'s `(ino, generation)`.
+    pub open_gens: Vec<(u64, u64)>,
     /// wave7 G7-2: the ZFS client's caches forgotten: `(ino, 1 names | 2 all attrs | 3 attrs)`.
     pub fs_forgot: Vec<(u64, u32)>,
     /// wave7 G7-2: page-cache truncations `(ino, size)`.

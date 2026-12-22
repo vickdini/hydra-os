@@ -58,6 +58,9 @@ pub struct Fake {
     pub mounts: FakeMounts,
     /// Reading an ACL fails (EIO).
     pub acl_fails: Cell<bool>,
+    /// wave24 24-O: `fresh` says no this many more times (the object a lookup found was
+    /// replaced meanwhile).
+    pub restep: Cell<u32>,
 }
 
 fn attr(ino: u64, mode: u32, uid: u32, gid: u32) -> Attr {
@@ -67,7 +70,7 @@ fn attr(ino: u64, mode: u32, uid: u32, gid: u32) -> Attr {
 impl Fake {
     /// A file system with just the root (mode 0755, root's).
     pub fn new() -> Self {
-        let f = Fake { objs: RefCell::new(BTreeMap::new()), next: Cell::new(ROOT + 1), requests: Cell::new(0), mounts: FakeMounts::default(), acl_fails: Cell::new(false) };
+        let f = Fake { objs: RefCell::new(BTreeMap::new()), next: Cell::new(ROOT + 1), requests: Cell::new(0), mounts: FakeMounts::default(), acl_fails: Cell::new(false), restep: Cell::new(0) };
         f.objs.borrow_mut().insert(ROOT, Obj { attr: attr(ROOT, S_IFDIR | 0o755, 0, 0), kind: Kind::Dir(BTreeMap::new(), ROOT), acl: None });
         f
     }
@@ -149,6 +152,11 @@ impl Backend for Fake {
             }
             _ => Err(ENOTDIR),
         }
+    }
+    fn fresh(&self, _n: Node, _a: &Attr) -> bool {
+        let r = self.restep.get();
+        self.restep.set(r.saturating_sub(1));
+        r == 0
     }
     fn getattr(&self, n: Node) -> Result<Attr, i64> {
         self.count();

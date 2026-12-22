@@ -47,6 +47,8 @@ struct NameEnt {
     target: Option<Node>,
     dirgen: u64,
     used: u64,
+    /// wave24 24-O: the target's generation as zfs-server's lookup saw it (0: not known).
+    gen: u64,
 }
 
 /// One map with its use clock.
@@ -219,6 +221,11 @@ impl Cache {
     /// What `name` in `dir` is: `Some(Some(object))`, `Some(None)` (known not to exist), or
     /// `None` (not known).
     pub fn name(&self, dir: Node, name: &[u8]) -> Option<Option<Node>> {
+        self.name_gen(dir, name).map(|t| t.map(|t| t.0))
+    }
+
+    /// wave24 24-O: [`Self::name`] with the target's generation (0: not known).
+    pub fn name_gen(&self, dir: Node, name: &[u8]) -> Option<Option<(Node, u64)>> {
         let mnt = dir.mnt;
         let dir = key(dir);
         let mut g = self.inner.lock();
@@ -228,7 +235,7 @@ impl Cache {
             Some(e) if e.name == name && e.dirgen == dg => {
                 e.used = c;
                 // (a lookup stays in its directory's mount)
-                Some(e.target.map(|t| Node::new(mnt, t.ino)))
+                Some(e.target.map(|t| (Node::new(mnt, t.ino), e.gen)))
             }
             _ => None,
         };
@@ -242,7 +249,13 @@ impl Cache {
 
     /// Remembers that `name` in `dir` is `target` (`None`: does not exist).
     pub fn put_name(&self, t: Ticket, dir: Node, name: &[u8], target: Option<Node>) {
-        let (dir, target) = (key(dir), target.map(key));
+        self.put_name_gen(t, dir, name, target.map(|n| (n, 0)));
+    }
+
+    /// wave24 24-O: [`Self::put_name`] with the target's generation (0: not known).
+    pub fn put_name_gen(&self, t: Ticket, dir: Node, name: &[u8], target: Option<(Node, u64)>) {
+        let gen = target.map_or(0, |t| t.1);
+        let (dir, target) = (key(dir), target.map(|t| key(t.0)));
         let cap = self.cap();
         let mut g = self.inner.lock();
         if !self.fresh(t) {
@@ -251,7 +264,7 @@ impl Cache {
         let dirgen = g.dirgen.get(&dir).copied().unwrap_or(0);
         g.name_clock += 1;
         let used = g.name_clock;
-        g.names.insert((dir, name_hash(name)), NameEnt { name: name.to_vec(), target, dirgen, used });
+        g.names.insert((dir, name_hash(name)), NameEnt { name: name.to_vec(), target, dirgen, used, gen });
         if g.names.len() > cap.saturating_add(cap / 8) {
             let keep = (cap - cap / 8) as u64;
             g.names.retain(|_, e| used.saturating_sub(e.used) < keep);

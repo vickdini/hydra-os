@@ -302,7 +302,8 @@ const LINGER_NS: u64 = 2_000_000_000;
 /// Lingering references: object -> when its last close was, and the closes in time order
 /// (entries whose object was taken or put again since are skipped when they come up).
 pub struct Linger {
-    map: alloc::collections::BTreeMap<u64, u64>,
+    /// (wave24 24-O: object -> (time of its last close, its generation))
+    map: alloc::collections::BTreeMap<u64, (u64, u64)>,
     order: alloc::collections::VecDeque<(u64, u64)>,
 }
 static LINGER: spin::Mutex<Linger> = spin::Mutex::new(Linger { map: alloc::collections::BTreeMap::new(), order: alloc::collections::VecDeque::new() });
@@ -320,22 +321,27 @@ pub fn linger_boot_words(words: &[u8]) {
 }
 
 impl Linger {
-    /// Takes `ino`'s lingering reference, if it has one.
-    fn take(&mut self, ino: u64) -> bool {
-        let hit = self.map.remove(&ino).is_some();
-        if hit {
+    /// Takes `ino`'s lingering reference, if it has one: its generation (wave24 24-O).
+    fn take(&mut self, ino: u64) -> Option<u64> {
+        let hit = self.map.remove(&ino).map(|e| e.1);
+        if hit.is_some() {
             LINGER_STATS[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         hit
     }
 
-    /// The last close of `ino` at `now`: its reference lingers.
-    fn put(&mut self, ino: u64, now: u64) {
-        self.map.insert(ino, now);
+    /// wave24 24-O: the generation of `ino`'s lingering reference, if it has one.
+    fn gen_of(&self, ino: u64) -> Option<u64> {
+        self.map.get(&ino).map(|e| e.1)
+    }
+
+    /// The last close of `ino` (of generation `gen`) at `now`: its reference lingers.
+    fn put(&mut self, ino: u64, now: u64, gen: u64) {
+        self.map.insert(ino, (now, gen));
         self.order.push_back((now, ino));
         // (taken and put again many times within the time: the order gets rebuilt)
         if self.order.len() > 4 * LINGER_MAX + 64 {
-            let mut v: alloc::vec::Vec<(u64, u64)> = self.map.iter().map(|(&i, &t)| (t, i)).collect();
+            let mut v: alloc::vec::Vec<(u64, u64)> = self.map.iter().map(|(&i, &(t, _))| (t, i)).collect();
             v.sort_unstable();
             self.order = v.into_iter().collect();
         }
@@ -346,7 +352,7 @@ impl Linger {
     fn reap(&mut self, now: u64, out: &mut alloc::vec::Vec<u64>) {
         use core::sync::atomic::Ordering::Relaxed;
         while let Some(&(t, ino)) = self.order.front() {
-            if self.map.get(&ino) != Some(&t) {
+            if self.map.get(&ino).map(|e| e.0) != Some(t) {
                 self.order.pop_front();
                 continue;
             }
@@ -445,7 +451,16 @@ pub fn linger_summary() -> alloc::string::String {
 
 /// Open references to pool objects (descriptors, mappings, the page cache) beyond what
 /// the file server was told: it hears of the first and the last ([`ZfsServer::open_ref`]).
-static OPEN_REFS: spin::Mutex<alloc::collections::BTreeMap<u64, u64>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
+/// wave24 24-O: object -> (references, its generation as the file server's answer to the
+/// first said; 0: not known). While a reference is held the object cannot be freed, so its
+/// number holds that generation: an open of another one is refused here.
+static OPEN_REFS: spin::Mutex<alloc::collections::BTreeMap<u64, (u64, u64)>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
+
+// wave24 24-O begin: refused opens (docs/path-cache-design.md 9)
+/// Opens refused because the object number holds another object than the opener's lookup
+/// saw: by the kernel's own count (a reference held or lingering), by the file server.
+pub static STALE_OPENS: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+// wave24 24-O end
 
 /// Targets of symbolic links, so a path through one (Wine's `dosdevices/c:`, at every file
 /// a Windows program opens) needs no request to the file server. A link's target never
@@ -1439,9 +1454,20 @@ impl ZfsServer {
     /// # Arguments
     /// * `ino` - Inode object ID being opened.
     pub fn open_ref(&mut self, ino: u64) {
+        let _ = self.open_ref_gen(ino, 0);
+    }
+
+    /// [`Self::open_ref`] for an opener whose lookup saw generation `want` (wave24 24-O; 0:
+    /// no check): `ESTALE`, and no reference, when the object number now holds another
+    /// object (the file was removed and its number given to a new one between the lookup
+    /// and this open). Checked here while a reference is held or lingering (its generation
+    /// is known and cannot change), else by the file server with the first reference. Other
+    /// failures of the request keep the reference counted, as before.
+    pub fn open_ref_gen(&mut self, ino: u64, want: u64) -> Result<(), i64> {
         if fuse::is_fuse(ino) {
             self.window = None;
-            return fuse::open_ref(ino);
+            fuse::open_ref(ino);
+            return Ok(());
         }
         // Only the first reference is the server's business (it keeps an unlinked object
         // until the last goes): the kernel counts the others. The window is taken first, so
@@ -1455,21 +1481,78 @@ impl ZfsServer {
         // references whose time is up go back here too.
         let now = crate::arch::pit::now_ns();
         let mut expired = alloc::vec::Vec::new();
-        let ask = x86_64::instructions::interrupts::without_interrupts(|| {
+        // (wave24 24-O: `Err(())`: refused by the generation known here; `Ok(None)`: counted;
+        // `Ok(Some(have))`: the first reference, from the server, which checks `want`, or
+        // from the lingering one of generation `have`)
+        let step = x86_64::instructions::interrupts::without_interrupts(|| {
             let mut c = OPEN_REFS.lock();
-            let n = c.entry(ino).or_insert(0);
-            *n += 1;
             let mut l = LINGER.lock();
-            let ask = *n == 1 && !l.take(ino);
+            let known = match c.get(&ino) {
+                Some(&(n, g)) if n > 0 => Some(g),
+                _ => l.gen_of(ino),
+            };
+            if known.is_some_and(|g| g != 0 && !fsproto::gen_ok(g, want)) {
+                return Err(());
+            }
+            let e = c.entry(ino).or_insert((0, 0));
+            e.0 += 1;
+            let step = if e.0 == 1 {
+                match l.take(ino) {
+                    Some(g) => {
+                        e.1 = g;
+                        Ok(None)
+                    }
+                    None => Ok(Some(0)),
+                }
+            } else {
+                Ok(None)
+            };
             l.reap(now, &mut expired);
-            ask
+            step
         });
-        if ask {
-            let _ = self.request(FS_OPEN_REF, |w| {
-                w.u64(ino);
-            });
-        }
+        let r = match step {
+            Err(()) => {
+                STALE_OPENS[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                Err(ESTALE)
+            }
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => {
+                let r = self.request(FS_OPEN_REF, |w| {
+                    w.u64(ino);
+                    w.u64(fsproto::gen_word(want));
+                });
+                // (the window is held from before the count changed to here: no other
+                // reference of this object came or went meanwhile)
+                x86_64::instructions::interrupts::without_interrupts(|| {
+                    let mut c = OPEN_REFS.lock();
+                    match r {
+                        Err(ESTALE) => {
+                            if let Some(e) = c.get_mut(&ino) {
+                                e.0 -= 1;
+                                if e.0 == 0 {
+                                    c.remove(&ino);
+                                }
+                            }
+                        }
+                        Ok((g, _)) => {
+                            if let Some(e) = c.get_mut(&ino) {
+                                e.1 = g;
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                });
+                match r {
+                    Err(ESTALE) => {
+                        STALE_OPENS[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        Err(ESTALE)
+                    }
+                    _ => Ok(()),
+                }
+            }
+        };
         self.give_back_here(expired);
+        r
     }
 
     /// A descriptor on `ino` was closed.
@@ -1489,12 +1572,14 @@ impl ZfsServer {
         let mut gone = alloc::vec::Vec::new();
         x86_64::instructions::interrupts::without_interrupts(|| {
             let mut c = OPEN_REFS.lock();
+            let mut gen = 0;
             let last = match c.get_mut(&ino) {
-                Some(n) if *n > 1 => {
-                    *n -= 1;
+                Some(e) if e.0 > 1 => {
+                    e.0 -= 1;
                     false
                 }
-                Some(_) => {
+                Some(e) => {
+                    gen = e.1;
                     c.remove(&ino);
                     true
                 }
@@ -1506,7 +1591,7 @@ impl ZfsServer {
                 // (a reference already lingering, an uncounted release: the server's count
                 // decides, so this one goes)
                 if linger && !l.map.contains_key(&ino) {
-                    l.put(ino, now);
+                    l.put(ino, now, gen);
                 } else {
                     gone.push(ino);
                 }

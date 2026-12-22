@@ -204,11 +204,17 @@ pub fn root() -> Result<u64, i64> {
 
 /// `name` in directory `dir`.
 pub fn lookup(dir: u64, name: &[u8]) -> Result<u64, i64> {
+    lookup_gen(dir, name).map(|r| r.0)
+}
+
+/// wave24 24-O: [`lookup`] and the generation of the object found, seen by zfs-server with
+/// the name (0: not told).
+pub fn lookup_gen(dir: u64, name: &[u8]) -> Result<(u64, u64), i64> {
     request(FS_LOOKUP, |w| {
         w.u64(dir);
         w.bytes(name);
     })
-    .map(|r| r.value)
+    .map(|r| (r.value, Reader::new(&r.data).u64()))
 }
 
 /// The attributes of `ino`.

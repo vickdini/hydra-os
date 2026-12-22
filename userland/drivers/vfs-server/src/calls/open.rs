@@ -23,7 +23,8 @@ const EACCES: i64 = -13;
 /// (linux-server's `pipe.rs` makes or finds the pipe, as for the kernel's `LX_KCALL_FIFO`).
 pub fn serve(cx: &Cx) -> hydra_rt::svcrt::Answer {
     let mut fifo = 0u64;
-    let r = open_or_fifo(cx, &mut fifo);
+    let mut tail = 0u32; // wave24 24-O
+    let r = open_stale_again(cx, &mut fifo, &mut tail);
     if r == Err(FIFO) {
         super::SERVED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return hydra_rt::svcrt::redirect(cx.page(), crate::proto::LXS_IPC, fifo, 0);
@@ -31,7 +32,8 @@ pub fn serve(cx: &Cx) -> hydra_rt::svcrt::Answer {
     // wave9 GP2: the kernel makes the handle from the answer (`fifo` holds it)
     if r == Err(FHANSWER) {
         super::SERVED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        return hydra_rt::svcrt::redirect(cx.page(), crate::proto::LX_REDIR_FH, fifo & ((1 << 45) - 1), (fifo >> 45) as u32);
+        // (wave24 24-O: the inode, mount, directory bit and generation, `fh_gen_pack`)
+        return hydra_rt::svcrt::redirect(cx.page(), crate::proto::LX_REDIR_FH, fifo, tail);
     }
     // wave10 GV2: a device node: the kernel opens the device by its number (`fifo` holds it)
     if r == Err(DEVANSWER) {
@@ -48,18 +50,61 @@ const FIFO: i64 = i64::MIN + 1;
 const FHANSWER: i64 = i64::MIN + 2;
 /// wave10 GV2: answered with the device for the kernel to open (`LX_REDIR_DEV`).
 const DEVANSWER: i64 = i64::MIN + 3;
+/// wave24 24-O: the kernel refused the handle (`ESTALE`: the object number holds another
+/// object than the walk found); what is cached of the number is forgotten: the open is made
+/// again ([`open_stale_again`]).
+const STALE: i64 = i64::MIN + 4;
+/// wave24 24-O: opens made again after [`STALE`] at most; then `ENOENT` (the removal won).
+const STALE_TRIES: u32 = 8;
 
 /// `open(path, flags, mode)`, `openat(dirfd, path, flags, mode)`.
 pub fn open(cx: &Cx) -> Result<i64, i64> {
     let mut fifo = 0;
-    match open_or_fifo(cx, &mut fifo) {
+    let mut tail = 0;
+    match open_stale_again(cx, &mut fifo, &mut tail) {
         Err(FIFO) | Err(FHANSWER) | Err(DEVANSWER) => Err(KERNEL),
         r => r,
     }
 }
 
-/// [`open`], or `Err(FIFO)` with `*fifo` = the object of a FIFO node the caller may open.
-fn open_or_fifo(cx: &Cx, fifo: &mut u64) -> Result<i64, i64> {
+/// wave24 24-O: [`open_or_fifo`], made again while the kernel refuses its handle (nothing
+/// was changed before the install; a file this open made and lost to a removal is made
+/// again, as if the removal came first).
+fn open_stale_again(cx: &Cx, fifo: &mut u64, tail: &mut u32) -> Result<i64, i64> {
+    for _ in 0..STALE_TRIES {
+        match open_or_fifo(cx, fifo, tail) {
+            Err(STALE) => continue,
+            r => return r,
+        }
+    }
+    Err(rules::ENOENT)
+}
+
+/// The generation an open's handle checks of `n` (`attr`: its attributes, of the object the
+/// walk's lookup found; 0 for a FUSE object, numbered by its daemon).
+fn gen_of(n: crate::ctx::Node, attr: &crate::fs::fsproto::Attr) -> u64 {
+    if crate::fuse::wire::split(n.ino).is_some() {
+        0
+    } else {
+        attr.generation
+    }
+}
+
+/// wave24 24-O: what an install's error `e` of `n`'s handle answers: [`STALE`] for
+/// `ESTALE` (the cache forgets the number first).
+fn stale(n: crate::ctx::Node, e: i64) -> i64 {
+    if e == crate::fs::fsproto::ESTALE {
+        crate::cache::CACHE.forget_object(n.ino);
+        super::STALE_INSTALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        STALE
+    } else {
+        e
+    }
+}
+
+/// [`open`], or `Err(FIFO)` with `*fifo` = the object of a FIFO node the caller may open
+/// (wave24 24-O: `Err(FHANSWER)` with `*fifo`, `*tail` = the handle's redirect words).
+fn open_or_fifo(cx: &Cx, fifo: &mut u64, tail: &mut u32) -> Result<i64, i64> {
 // wave7 G7-5 end
     let c = &cx.c;
     // (wave9 G6b-3: Landlock and ABAC are checked here)
@@ -109,7 +154,7 @@ fn open_or_fifo(cx: &Cx, fifo: &mut u64) -> Result<i64, i64> {
     if flags & rules::O_PATH != 0 {
         // (wave13 GKW: under /proc: lx-proc's, which makes the descriptor)
         let (n, attr) = k.find(c, &path, follow).map_err(|e| if super::proc_redirect(e) { e } else { plain(e) })?;
-        return opath(cx, c, n, &attr, flags, &path, dirfd, fifo);
+        return opath(cx, c, n, &attr, flags, &path, dirfd, fifo, tail);
     }
     // A file this call makes opens with the access asked for, whatever its new mode says
     // (creat(path, 0444) returns a writable descriptor); it is not truncated
@@ -230,11 +275,12 @@ fn open_or_fifo(cx: &Cx, fifo: &mut u64) -> Result<i64, i64> {
     if notrunc {
         d.flags |= LX_FH_NOTRUNC; // wave9 G6b-3
     }
+    d.gen = gen_of(n, &attr); // wave24 24-O
     // wave9 GP2: the kernel takes the handle with the answer (no LX_FH_INSTALL round): not
     // for FUSE files (counted here), flags beyond the plain ones (6b-3's NOTRUNC), or a call
     // run again
     if !trunc && !created && c.flags & crate::proto::LX_CALL_FHANSWER != 0 && !cx.page().is_null() && n.ino != 0 && n.ino < 1 << 45 && crate::fuse::wire::split(n.ino).is_none() && d.flags & !rules::FH_PLAIN == 0 {
-        *fifo = n.ino | (n.mnt as u64) << 45 | (attr.is_dir() as u64) << 61;
+        (*fifo, *tail) = crate::proto::fh_gen_pack(n.ino, n.mnt, attr.is_dir(), d.gen);
         return Err(FHANSWER);
     }
     // wave11 GF: a truncating open of a FUSE file: the daemon's SETATTR first; its reply
@@ -255,6 +301,11 @@ fn open_or_fifo(cx: &Cx, fifo: &mut u64) -> Result<i64, i64> {
         Err(e) => {
             if fuse {
                 crate::fuse::local_release(n.ino);
+            }
+            // (wave24 24-O: a refused handle: made again; a file this open made is not
+            // undone then: its number may be another file's by now)
+            if e == crate::fs::fsproto::ESTALE {
+                return Err(stale(n, e));
             }
             if let Some((dir, name)) = &made {
                 super::make::undo_create(*dir, name, n.ino);
@@ -286,7 +337,7 @@ fn plain(e: i64) -> i64 {
 /// a symbolic link itself with `O_NOFOLLOW`, any file type; `O_DIRECTORY` and a directory
 /// opened for writing as for other opens).
 #[allow(clippy::too_many_arguments)]
-fn opath(cx: &Cx, c: &crate::proto::LxCall, n: crate::ctx::Node, attr: &crate::fs::fsproto::Attr, flags: u32, path: &[u8], dirfd: i32, fh: &mut u64) -> Result<i64, i64> {
+fn opath(cx: &Cx, c: &crate::proto::LxCall, n: crate::ctx::Node, attr: &crate::fs::fsproto::Attr, flags: u32, path: &[u8], dirfd: i32, fh: &mut u64, tail: &mut u32) -> Result<i64, i64> {
     let kind = attr.mode & rules::S_IFMT;
     if flags & rules::O_DIRECTORY != 0 && kind != rules::S_IFDIR {
         return Err(rules::ENOTDIR);
@@ -294,7 +345,8 @@ fn opath(cx: &Cx, c: &crate::proto::LxCall, n: crate::ctx::Node, attr: &crate::f
     if kind == rules::S_IFDIR && flags & rules::O_ACCMODE != rules::O_RDONLY {
         return Err(rules::EISDIR);
     }
-    let d = rules::handle_desc(c, n.ino, n.mnt, attr.is_dir(), flags, path, dirfd)?;
+    let mut d = rules::handle_desc(c, n.ino, n.mnt, attr.is_dir(), flags, path, dirfd)?;
+    d.gen = gen_of(n, attr); // wave24 24-O
     // wave11 GF: a FUSE object: counted here (the daemon's handles live while it is open), as
     // the kernel's `FUSE_OP_OPEN_REF`
     if crate::fuse::local_open_ref(n.ino) {
@@ -307,10 +359,10 @@ fn opath(cx: &Cx, c: &crate::proto::LxCall, n: crate::ctx::Node, attr: &crate::f
         };
     }
     if c.flags & crate::proto::LX_CALL_FHANSWER != 0 && !cx.page().is_null() && n.ino != 0 && n.ino < 1 << 45 && d.flags & !rules::FH_PLAIN == 0 {
-        *fh = n.ino | (n.mnt as u64) << 45 | (attr.is_dir() as u64) << 61;
+        (*fh, *tail) = crate::proto::fh_gen_pack(n.ino, n.mnt, attr.is_dir(), d.gen);
         return Err(FHANSWER);
     }
-    let fd = sys::lx_obj(LX_FH_INSTALL, cx.id, &d as *const LxFhDesc as u64, 0)?;
+    let fd = sys::lx_obj(LX_FH_INSTALL, cx.id, &d as *const LxFhDesc as u64, 0).map_err(|e| stale(n, e))?;
     Ok(fd as i64)
 }
 // wave10 GV1 end
