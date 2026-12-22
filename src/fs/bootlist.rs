@@ -43,6 +43,8 @@ pub const MAX_BUF: usize = 64 * 1024;
 pub const MAX_BAD_IN_A_ROW: usize = 16;
 /// Listing failures [`ReadReport::lines`] prints one by one (the rest in one line).
 pub const MAX_FAILURE_LINES: usize = 9;
+/// Tries per entry at most (review 1: the size the firmware asks for counts as a try too).
+pub const MAX_TRIES: u8 = 4;
 /// The most directory records read (a firmware that never says "end" stops here).
 pub const MAX_RECORDS: usize = 8192;
 
@@ -134,6 +136,9 @@ pub fn parse_info(buf: &[u8], reported: usize) -> Option<Entry> {
 /// for `wanted` (0: nothing asked): the size asked (rounded up to 8, at most [`MAX_BUF`]),
 /// else 4 KiB, then 8 KiB.
 fn next_size(attempt: u8, prev: usize, status: usize, wanted: usize) -> Option<usize> {
+    if attempt >= MAX_TRIES - 1 {
+        return None;
+    }
     if status == EFI_BUFFER_TOO_SMALL && wanted > prev && wanted <= MAX_BUF {
         return Some((wanted + 7) & !7);
     }
@@ -144,7 +149,7 @@ fn next_size(attempt: u8, prev: usize, status: usize, wanted: usize) -> Option<u
     }
 }
 
-/// Lists the directory `r`: every entry it gives, with up to three tries each.
+/// Lists the directory `r`: every entry it gives, with up to [`MAX_TRIES`] tries each.
 pub fn list(r: &mut dyn DirReader) -> Listing {
     let mut out = Listing::default();
     let mut bad_in_a_row = 0;
@@ -163,7 +168,7 @@ pub fn list(r: &mut dyn DirReader) -> Listing {
                 match parse_info(&got.data, got.reported) {
                     Some(e) => {
                         bad_in_a_row = 0;
-                        if !e.dir && e.name != "." && e.name != ".." {
+                        if !e.dir && e.name != "." && e.name != ".." && !is_list_file(&e.name) {
                             out.files.push(e);
                         }
                     }
@@ -243,12 +248,18 @@ pub fn parse_files_txt(text: &[u8]) -> (Vec<ManEntry>, usize) {
 /// A file to read from `\bin`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
-    /// The name (FILES.TXT's spelling when it has the file, else the listing's).
+    /// The name (the listing's spelling, unless [`merge`] says otherwise).
     pub name: String,
     /// Whether the listing had it.
     pub listed: bool,
     /// Its FILES.TXT line, if it has one.
     pub expect: Option<(u64, u32)>,
+}
+
+/// Whether `name` is the build's list or a leftover of its writer (`FILES.TXT.new`): not a
+/// boot file, not counted as listed.
+pub fn is_list_file(name: &str) -> bool {
+    same_name(name, "FILES.TXT") || same_name(name, "FILES.TXT.new")
 }
 
 /// Whether two FAT names are the same file (FAT compares without case).
@@ -258,20 +269,28 @@ pub fn same_name(a: &str, b: &str) -> bool {
 
 /// The listing's files and FILES.TXT's together, the listing's first (in its order), then
 /// those only FILES.TXT names; only names `want` takes.
+///
+/// A listed name keeps the listing's spelling (the pool path it always had) when `want` takes
+/// it; a listed name `want` refuses (a firmware that lists upper case, `HELLO.ELF`) is left
+/// to FILES.TXT's spelling (`hello.elf`). A listed name without a FILES.TXT line that is the
+/// 8.3 alias of a FILES.TXT name (`FC_STA~1.ELF` for `fc_static.elf`, a firmware that cannot
+/// give the long name) is dropped: FILES.TXT's long name brings the file in once.
 pub fn merge(listed: &[Entry], manifest: &[ManEntry], want: &dyn Fn(&str) -> bool) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
     for e in listed {
-        let spelled = manifest.iter().find(|m| same_name(&m.name, &e.name)).map_or(e.name.as_str(), |m| m.name.as_str());
-        if want(spelled) && !out.iter().any(|c| same_name(&c.name, &e.name)) {
-            // (FILES.TXT's spelling: a firmware may list an 8.3 name in upper case)
-            let m = manifest.iter().find(|m| same_name(&m.name, &e.name));
-            let name = m.map_or_else(|| e.name.clone(), |m| m.name.clone());
-            out.push(Candidate { name, listed: true, expect: m.map(|m| (m.size, m.crc)) });
+        if !want(&e.name) || out.iter().any(|c| same_name(&c.name, &e.name)) {
+            continue;
         }
+        let m = manifest.iter().find(|m| same_name(&m.name, &e.name));
+        if m.is_none() && manifest.iter().any(|m| short_aliases(&m.name, 4).iter().any(|a| same_name(a, &e.name))) {
+            continue;
+        }
+        out.push(Candidate { name: e.name.clone(), listed: true, expect: m.map(|m| (m.size, m.crc)) });
     }
     for m in manifest {
         if want(&m.name) && !out.iter().any(|c| same_name(&c.name, &m.name)) {
-            out.push(Candidate { name: m.name.clone(), listed: false, expect: Some((m.size, m.crc)) });
+            let listed = listed.iter().any(|e| same_name(&e.name, &m.name));
+            out.push(Candidate { name: m.name.clone(), listed, expect: Some((m.size, m.crc)) });
         }
     }
     out

@@ -227,13 +227,73 @@ fn the_listing_and_files_txt_merge_without_case_and_without_doubles() {
     assert_eq!(
         got,
         vec![
-            ("p0.elf", true, true), // FILES.TXT's spelling; the upper-case listing alone was not wanted
             ("p1.elf", true, false),
+            // the upper-case listing is not wanted as it is: FILES.TXT's spelling brings it in
+            ("p0.elf", true, true),
             ("a-rather-long-program-name-3.elf", false, true),
             ("only-in-files-txt.elf", false, true),
         ]
     );
-    assert_eq!(c[0].expect, Some((100, 0xabcd)));
+    assert_eq!(c[1].expect, Some((100, 0xabcd)));
+}
+
+#[test]
+fn a_wanted_listed_name_keeps_the_listings_spelling() {
+    // (the pool path it always had: no reimport, no orphaned copy)
+    let (m, _) = parse_files_txt(b"00000001 5 Mixed.elf\n");
+    let listed = vec![Entry { name: "mixed.elf".into(), size: 5, dir: false }];
+    let c = merge(&listed, &m, &|n: &str| n.ends_with(".elf"));
+    assert_eq!(c.len(), 1);
+    assert_eq!((c[0].name.as_str(), c[0].expect), ("mixed.elf", Some((5, 1))));
+}
+
+#[test]
+fn a_listed_8_3_alias_of_a_files_txt_name_is_not_imported_twice() {
+    let (m, _) = parse_files_txt(b"00000001 5 fc_static.elf\n00000002 6 FC_OTHER.ELF\n");
+    let listed = vec![
+        Entry { name: "FC_STA~1.ELF".into(), size: 5, dir: false },
+        Entry { name: "zz_lone~1.elf".into(), size: 1, dir: false },
+    ];
+    let c = merge(&listed, &m, &|n: &str| n.to_ascii_lowercase().ends_with(".elf"));
+    let names: Vec<&str> = c.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["zz_lone~1.elf", "fc_static.elf", "FC_OTHER.ELF"], "the alias dropped; an alias of nothing kept");
+}
+
+#[test]
+fn the_list_file_and_its_leftover_are_not_boot_files() {
+    struct D(Vec<Vec<u8>>);
+    impl DirReader for D {
+        fn read(&mut self, size: usize, _f: bool) -> ReadOut {
+            let mut data = vec![0; size];
+            if self.0.is_empty() {
+                return ReadOut { status: 0, reported: 0, data };
+            }
+            let r = self.0.remove(0);
+            data[..r.len()].copy_from_slice(&r);
+            ReadOut { status: 0, reported: r.len(), data }
+        }
+    }
+    let mut d = D(vec![record("FILES.TXT", 1, false), record("FILES.TXT.new", 1, false), record("a.elf", 1, false)]);
+    let l = list(&mut d);
+    assert_eq!(names(&l), vec!["a.elf"]);
+    assert_eq!(l.records, 3);
+}
+
+#[test]
+fn buffer_too_small_forever_still_ends_after_max_tries() {
+    struct Greedy(usize);
+    impl DirReader for Greedy {
+        fn read(&mut self, size: usize, _f: bool) -> ReadOut {
+            self.0 += 1;
+            // always wants a little more than it got
+            ReadOut { status: EFI_BUFFER_TOO_SMALL, reported: size + 8, data: vec![0; size] }
+        }
+    }
+    let mut g = Greedy(0);
+    let l = list(&mut g);
+    assert!(!l.complete);
+    assert_eq!(g.0, MAX_TRIES as usize * MAX_BAD_IN_A_ROW);
+    assert!(l.failures.iter().all(|f| f.attempt < MAX_TRIES));
 }
 
 #[test]
