@@ -726,3 +726,16 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
   - L: SG_IO 0x35 on a powered-off disk answers 0 (`blockdev::powered_off`, t28 fake added).
   - L: past `WB_ALL` the oldest disk's runs are drained (`wb_try_hold`, no waiting); otherwise the writer's own. Host test (t33) `past_the_shared_limit_the_oldest_sticks_writes_go_out`.
   - L: `speed-check.sh [--force]` refuses a disk where `blkid -p` finds a file system/signature or a `-FVE-FS-` BitLocker signature (its own SPEEDFAT/SPEEDEXF excepted); `nuc-w23u.sh HOST speed DEV EXP [--force]`. Documented in docs/usb-drives.md §8.
+
+## w24-w (wave 24, group 24-W: WPA3-SAE, PMF, hydra-nm access points; docs/wifi-plan.md 13.11 and 14)
+
+- Owned: `userland/drivers/wifi-rtw88` (new `kdf.rs`, `sae.rs`, `pmf.rs`; `eapol.rs`, `link.rs`, `sta.rs`, `crypto.rs`, `ieee80211.rs`, `ctl.rs`, `main.rs`, `sha256.rs`), `userland/hydra-nm`, `tests/hydra-nm` (new `wpa3.sh`), `docs/wifi-plan.md`.
+- New dependency: RustCrypto `p256` 0.13 (MIT/Apache-2.0, `default-features = false`, features `arithmetic`, `hash2curve`, `expose-field`; it was already in the offline cargo cache). `userland/drivers/Cargo.lock` updated.
+- Shared files:
+  - `src/task/supervisor.rs` `wifi_args`: the boot words `rtwnosae` and `rtwnopmf` are passed to the driver as `no-sae` and `no-pmf`.
+  - `userland/drivers/hydra-shell/src/net.rs`: `wifi connect` also prints the `pmf:` and `sae:` lines of the status.
+  - Older host crates `tests/host-w21-w`, `host-w22-f`, `host-w23-n`: their `lib.rs` also builds `kdf`/`sae`/`pmf` (the link uses them), their `Cargo.toml` gets `p256`; host-w23-n `tests.rs` gets `..ctl::Info::default()`.
+- The driver's policy is a global (`eapol::set_policy`). Its default is the old WPA2 behaviour, and `main.rs` sets the full policy at start unless a knob turns part of it off. Host tests that join WPA3 set `Policy::FULL` themselves.
+- New host crate `tests/host-w24-w`, 32 tests: vectors, plus a scripted WPA3 access point in `link_tests.rs`.
+- Found by those tests: an SAE failure reached the link after the station had forgotten its BSS, so a transition network never fell back to PSK. `Link::sae_join` now keeps the BSSID and the transition flag.
+- Deploy: the kernel, because the driver is built into it. Also `hydra-nm.elf`. No packages.
