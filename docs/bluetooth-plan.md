@@ -1,0 +1,178 @@
+# Bluetooth on Hydra (wave 24, group 24-T: step 1)
+
+Goal of step 1: KDE's Bluetooth icon (bluedevil) shows on the NUC, turns Bluetooth on and
+off, scans, lists devices and pairs one (a phone). Audio (A2DP/HFP through PipeWire, SCO) and
+LE pairing (SMP) come later.
+
+Hardware: the user's USB RTL8821CU combo stick. It is one composite USB device: interface 0
+is the Bluetooth HCI function (class e0/01/01: interrupt IN for events, bulk IN/OUT for ACL
+data), interface 1 the SCO (isochronous) audio function, interface 2 the vendor-specific
+(ff/ff/ff) Wi-Fi function driven by `userland/drivers/wifi-rtw88`. The Bluetooth half needs a
+patch from linux-firmware (`rtl_bt/rtl8821c_fw.bin` + `rtl_bt/rtl8821c_config.bin`), sent
+with Realtek vendor HCI commands at every start.
+
+Everything here is written for Hydra from the Bluetooth Core Specification (HCI, L2CAP, SDP,
+the USB transport), BlueZ's documented management API (`doc/mgmt-api.txt`, the interface
+bluetoothd uses) and the published Realtek epatch layout. Linux's `btusb.c`/`btrtl.c`/`net/bluetooth`
+(GPL-2) were not used.
+
+## 1. Where the pieces live
+
+```
+ bluedevil (KDE tray, kcm)  bluetoothctl            btmgmt / hciconfig
+        |  D-Bus (org.bluez)    |                        |
+        +------------- bluetoothd 5.85 ------------------+
+                           |  AF_BLUETOOTH sockets (HCI control/raw/user/monitor, L2CAP),
+                           |  /dev/rfkill, /sys/class/bluetooth/hci0, /sys/class/rfkill/rfkill0
+            Linux layer:  lx-net (sockets: bt.rs)        kernel compat (rfkill.rs, devices.rs)
+                           |  MSG_BT_* on ENDPOINT_BT (0x3B), one shared window per client
+            bt-hci service (userland/drivers/bt-hci, ring 3)
+              host.rs   the host stack: the mgmt protocol (bluetoothd's interface), the HCI
+                        command queue with credits and timeouts, inquiry/LE scan, names,
+                        connections, SSP pairing, link keys, encryption, L2CAP signalling
+              l2cap.rs  L2CAP frames, reassembly; mgmt.rs, hci.rs: encodings
+              rtl.rs    the Realtek epatch parser and fragmenter; usb.rs the HCI function
+              fake.rs   a fake controller (test mode): three devices, inquiry, LE adverts,
+                        pairing, an SDP server
+                           |  MSG_USBDEV_* on ENDPOINT_USB_DEV (claims per interface)
+            usb-driver (xHCI): control pipe = HCI commands, interrupt IN = events, bulk = ACL
+```
+
+* **The host stack is in the Bluetooth service**, not in the Linux layer: the management
+  protocol (what Linux's `net/bluetooth/mgmt.c` does in the Linux kernel) is answered by
+  `host.rs`. The Linux layer only carries bytes: a control socket's mgmt commands go to the
+  service, its events come back. This keeps the Linux layer thin (it is to move out into
+  services anyway, see `docs/microkernel-plan.md`) and lets the host stack be tested on the
+  host (`tests/host-w24-t`) against the fake controller.
+* **bt-hci starts at boot**, idle when no controller is there: bluetoothd then finds the
+  management interface, gets no index, and waits for `INDEX_ADDED` when the stick is plugged
+  in. usb-driver rings `USBDEV_SIGNAL_BT` when a device with an e0/01/01 interface appears;
+  the supervisor makes sure the service runs and it looks at the device list.
+  Boot words: `nobt` (no Bluetooth service), `btfake` (the fake controller; fw_cfg
+  `opt/hydra/btfake` does the same in QEMU), `btanyfw` (accept a Realtek patch whose SHA-256
+  is not in `rtl::KNOWN`).
+* **Later, its own service family**: the AF_BLUETOOTH sockets are already behind a family
+  route (`MOVED_FAMILIES` (31, LXS_NET) in `src/lx/mod.rs`), so moving them out of lx-net into
+  a socket service of their own is a routing change, not a rewrite.
+
+## 2. Two drivers on one composite device
+
+usb-driver dispatches **per interface** (`MSG_USBDEV_CLAIM` names one interface; the claim's
+owner is the client's endpoint; `MSG_USBDEV_POLL` returns only the records of that client's
+claims). What changed for composite devices (`usb-driver/src/udesc.rs`, `usbdev.rs`):
+
+* `functions(conf)`: the interfaces (alternate 0) of the configuration and whether each has
+  bulk/interrupt endpoints (a *data* function; the SCO interface is isochronous only and does
+  not count).
+* `USBDEV_F_CLAIMED` in the device list now means "every data function is claimed", so the
+  Wi-Fi driver claiming interface 2 does not hide the device from bt-hci, and the reverse.
+* **Control requests on a shared device** (`control_allowed_shared`): requests to an
+  interface or endpoint still need the caller's own claim. Requests to the *device* recipient
+  are split by half: class requests (HCI commands are class requests to the device:
+  `bmRequestType` 0x20, `bRequest` 0) only from an owner of a standard-class interface,
+  vendor requests (the Realtek Wi-Fi register access, 0x40/0xc0) only from an owner of the
+  vendor-specific interface. A device with one owner keeps the old rules.
+* usb-driver rings `USBDEV_SIGNAL_BT` for a new non-internal device with an HCI function.
+
+wifi-rtw88 is not changed: it claims interface 2 as before.
+
+## 3. The controller: USB transport, firmware, init
+
+`bt-hci/src/main.rs`:
+
+1. Claim the HCI interface, start the interrupt IN ring (1024 bytes x 8) and the bulk IN
+   ring (4096 x 8). HCI commands go out as class control transfers, ACL data on bulk OUT.
+2. **Realtek** (USB vendor 0x0bda, or Read Local Version's manufacturer 93): Read Local
+   Version -> the chip (lmp_subversion 0x8821 + hci_rev) -> the file names -> load
+   `rtl_bt/rtl8821c_fw.bin(.zst)` and the config through the kernel's firmware call
+   (`SYS_FIRMWARE`, names under `rtl_bt/` only for ENDPOINT_BT; `.zst` unpacked with ruzstd)
+   -> SHA-256 against `rtl::KNOWN` (refused otherwise, unless `btanyfw`) -> Read ROM
+   Version (vendor 0xfc6d) -> pick the patch for that ROM from the epatch (signature
+   `Realtech`, chip ids, patch lengths and offsets, every length checked), append the config,
+   write the project id check -> send it in 252-byte fragments with vendor command 0xfc20
+   (the last with bit 7 set) -> Read Local Version again (the new firmware version is logged).
+   Real file numbers (host test `epatch_real_rtl8821c`): firmware version 0x75b8f098; ROM 0:
+   19,486 bytes in 78 fragments, ROM 1: 34,926 bytes in 139 fragments (config 10 bytes).
+3. Then the host stack's init: Reset, Read Local Features/Version/Commands, BD_ADDR, Buffer
+   Size (ACL credits), Class, Name, Event Mask, Write SSP Mode, LE Read Buffer Size, LE Event
+   Mask, Write Inquiry Mode (extended results with EIR), Page/Inquiry Scan settings.
+4. Errors: a command that times out (2 s) marks the controller failed (it is not used); an
+   unplug ends everything (sockets get HUP, `INDEX_REMOVED`, rfkill DEL).
+
+Log lines (serial log; `MSG_BT_STATUS` gives the state as text): `[bt] serving endpoint 0x3b: ...`,
+`[bt] 0bda:c820: Realtek ROM 8821 (HCI revision ...): loading rtl_bt/rtl8821c_fw.bin`,
+`[bt] 0bda:c820: Bluetooth controller (interface 0, events 0x81, ACL in .. out ..); firmware:
+rtl_bt/rtl8821c_fw.bin (...) ROM version N, fw version 0x75b8f098, N bytes in N fragments, N ms;
+LMP subversion now 0x....`, or `[bt] ...: set-up failed: ... (attempt n of 3)`.
+
+## 4. The Linux interface bluetoothd 5.85 needs
+
+| What | Where | Notes |
+|---|---|---|
+| `socket(AF_BLUETOOTH=31, SOCK_RAW, BTPROTO_HCI)` + `bind` to `HCI_CHANNEL_CONTROL` | lx-net `bt.rs` -> `MSG_BT_OPEN` | the mgmt channel: commands to `host.rs`, events back; trusted (all commands) with CAP_NET_ADMIN, otherwise the read-only subset like Linux |
+| `HCI_CHANNEL_RAW` (hci0 / no device), `HCI_CHANNEL_MONITOR` (CAP_NET_RAW) | same | raw: `hci_filter` (`SOL_HCI`/`HCI_FILTER`), HCI ioctls `HCIGETDEVLIST`, `HCIGETDEVINFO`, `HCIDEVUP/DOWN` (CAP_NET_ADMIN), `HCIGETCONNLIST`; monitor: btmon's view |
+| `BTPROTO_L2CAP` SEQPACKET/STREAM/DGRAM: `bind`, `listen`, `accept`, `connect` (non-blocking: EINPROGRESS + POLLOUT), `getsockname/peername`, `SOL_L2CAP`/`SOL_BLUETOOTH` options (`L2CAP_OPTIONS`, `BT_SECURITY`, `BT_RCVMTU`, ...) | `bt.rs` -> `MSG_BT_CTL` L2_* | bluetoothd's SDP server (PSM 1), the AVDTP/RFCOMM listeners, the ATT/LE channel (CID 4) listen; SDP queries to the phone after pairing |
+| `/dev/rfkill` (10:242, events of 8 bytes, writes `CHANGE`/`CHANGE_ALL`) | `src/compat/linux/rfkill.rs` | soft block = power off the controller (`MSG_BT_RFKILL`), the state comes back with the service's doorbell |
+| `/sys/class/bluetooth/hci0`, `/sys/class/rfkill/rfkill0/{name,type,index,state,soft,hard,...}` | `devices.rs` `bt_tree` | made when a controller is there, removed when it goes |
+| D-Bus system bus | hydra-session (existing) | bluetoothd's bus activation only names its systemd unit: hydra-session starts it under a supervisor |
+
+Readiness: the service keeps a word per socket (`BT_POLL_IN/OUT/ERR/HUP`); after any change
+it rings `BT_SIGNAL_SOCKETS`, the supervisor notifies lx-net (`NOTIFY_LX_BT`), which asks
+`MSG_BT_PENDING` (counts + the service's nonce: a restarted service hangs up the old
+sockets) and wakes the waiters.
+
+## 5. Pairing
+
+* BR/EDR Secure Simple Pairing in the host stack: IO capability from `SET_IO_CAPABILITY`
+  (bluetoothd: KeyboardDisplay), authentication requirement "dedicated bonding" (0x02) when
+  we start it, MITM only when the remote asks (as Linux does).
+  - Both sides can display or confirm -> **numeric comparison**: `USER_CONFIRM_REQUEST`
+    (confirm_hint 0, the six digits) -> bluedevil's dialog -> `USER_CONFIRM_REPLY`.
+  - A NoInputNoOutput side -> **just works** (`confirm_hint 1`: bluetoothd's agent accepts
+    automatically or asks "Authorize?").
+  - Legacy PIN pairing (`PIN_CODE_REQUEST`) is forwarded to the agent.
+* Link keys: `NEW_LINK_KEY` (store_hint 1) -> bluetoothd stores it in
+  `/var/lib/bluetooth/<adapter>/<device>/info`; at the next start it sends `LOAD_LINK_KEYS`
+  and the stack answers the controller's Link Key Request from them. `UNPAIR_DEVICE` drops it.
+* LE: scanning and names work; LE pairing (SMP) answers NOT_SUPPORTED in step 1.
+
+## 6. Packages and the install script
+
+`tools/bluetooth/install-bluetooth.sh` (like `tools/network-applet/install-plasma-nm.sh`):
+installs `bluez bluedevil` (`--no-install-recommends`) and `linux-firmware-realtek` when the
+firmware is missing, checks the firmware's SHA-256 against the service's table, writes the
+mark `/usr/lib/hydra-bluetooth/installed`, starts bluetoothd through
+`hydra-session --start-bluetoothd` on a running Hydra with the bus up; `--remove` takes away
+only what it installed (asking `apt-get -s` first). Last line `HYDRA-BLUETOOTH OK|FAILED`.
+
+hydra-session starts bluetoothd at every desktop start (`start_bluetoothd`: root, the
+binary exists; one supervisor under `/run/bluetooth/hydra-supervisor`; restart 1 s doubling to
+60 s; log `/run/bluetooth/hydra-bluetoothd.log`).
+
+## 7. Tests
+
+* Host (`tests/host-w24-t`, 32 tests): HCI/mgmt/L2CAP/SDP/EIR encodings, reassembly, the
+  epatch parser on synthetic and the real rtl8821c files (`$HYDRA_BT_FW` or
+  `scratch/w24t/fw/`, not committed; skipped when absent), fragments, the chip table, the
+  host stack against the fake controller (init, power + rfkill, untrusted control socket,
+  discovery of the three fake devices, stop discovery, just-works headset, numeric
+  comparison phone, rejection, absent device, LE NOT_SUPPORTED, LOAD_LINK_KEYS +
+  ALREADY_PAIRED, an L2CAP SDP query, bind conflicts, raw filter/monitor, detach/reattach,
+  name/class, discoverable timeout, command timeout), the HCI function in an RTL8821CU-shaped
+  configuration descriptor, `functions`/`all_claimed`/`has_bt` and the shared-device control
+  rules.
+* VM (fake controller, `btfake`): `btmgmt info`, `bluetoothctl power on`, `scan on` (the
+  three fake devices), `pair` the headset (just works) and the phone (numeric comparison,
+  314159), stored link keys, rfkill block/unblock; bluedevil's tray icon and device list in
+  KDE.
+
+## 8. Known limits / next steps
+
+* Coexistence: the RTL8821CU shares its antenna. wifi-rtw88 sets up Wi-Fi-only coex; until
+  it hands the antenna to Bluetooth part of the time, BT range/throughput may be poor while
+  Wi-Fi is busy (watch on the NUC).
+* No SCO/eSCO, no A2DP/HFP audio yet (needs the isochronous interface and PipeWire's BlueZ
+  plugin), no LE pairing (SMP), no RFCOMM sockets (BTPROTO_RFCOMM: EPROTONOSUPPORT), no
+  `HCI_CHANNEL_USER` (exclusive raw access) yet.
+* Other Realtek chips: only `rtl::KNOWN` firmware files are sent (8821C); others need their
+  chip table entry and SHA-256 added.

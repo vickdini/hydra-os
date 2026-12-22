@@ -726,3 +726,26 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
   - L: SG_IO 0x35 on a powered-off disk answers 0 (`blockdev::powered_off`, t28 fake added).
   - L: past `WB_ALL` the oldest disk's runs are drained (`wb_try_hold`, no waiting); otherwise the writer's own. Host test (t33) `past_the_shared_limit_the_oldest_sticks_writes_go_out`.
   - L: `speed-check.sh [--force]` refuses a disk where `blkid -p` finds a file system/signature or a `-FVE-FS-` BitLocker signature (its own SPEEDFAT/SPEEDEXF excepted); `nuc-w23u.sh HOST speed DEV EXP [--force]`. Documented in docs/usb-drives.md §8.
+
+## w24-t (wave 24, group 24-T: Bluetooth step 1; docs/bluetooth-plan.md)
+- New: `userland/drivers/bt-hci` (the Bluetooth service on ENDPOINT_BT 0x3B: USB HCI transport,
+  Realtek epatch download, host stack + mgmt, L2CAP, fake controller), `userland/drivers/lx-net/src/bt.rs`
+  (AF_BLUETOOTH sockets), `src/compat/linux/rfkill.rs` (/dev/rfkill 10:242), `tools/bluetooth/install-bluetooth.sh`,
+  `tests/host-w24-t` (32 tests; the real firmware test uses `$HYDRA_BT_FW` or ignored `scratch/w24t/fw/`).
+- Shared files:
+  - `src/ipc/protocol.rs`: block "w24-t" (ENDPOINT_BT 0x3B, USBDEV_SIGNAL_BT 2, BT_SIGNAL_*, NOTIFY_LX_BT 128,
+    MSG_BT_* 0xB301..0xB308 + 0xB3FF, BT_OP_*, BT_FIRMWARE_DIR, LX_OBJ_KIND_BT 77); the `USBDEV_F_CLAIMED` doc
+    now says "every data function claimed" (composite devices).
+  - `src/ipc/service.rs`: SERVICES 25 -> 26 (ENDPOINT_BT).
+  - `src/ipc/firmware.rs`: ENDPOINT_BT may read names under `rtl_bt/` only; wifi.conf stays Wi-Fi only.
+  - `src/task/supervisor.rs`: "bt_driver" descriptor (always started at boot; boot words nobt/btfake/btanyfw,
+    fw_cfg opt/hydra/btfake), USBDEV_SIGNAL_BT in on_usbdev_signal, on_bt_signal hook (lx-net notify, rfkill).
+  - `src/lx/mod.rs`: MOVED_FAMILIES (31, LXS_NET). `src/lx/magic.rs`: LX_OBJ_KIND_BT in both socket-kind matches.
+  - `src/compat/linux/{mod,chardev,devices}.rs`: `rfkill` module, 10:242 open, `bt_tree`/`refresh_bt_tree`
+    (/sys/class/bluetooth/hci0, /sys/class/rfkill/rfkill0, made/removed with the controller).
+  - usb-driver (owned by 24-T this wave): `udesc.rs` functions/all_claimed/has_bt/control_allowed_shared,
+    `main.rs` Device.funcs, `usbdev.rs` (BT doorbell, CLAIMED flag, shared-device control rule).
+  - lx-net `socket.rs`/`netsvc.rs`/`main.rs`: dispatch of family 31 and LX_OBJ_KIND_BT to `bt.rs`.
+  - `userland/hydra-logind/hydra-session`: `start_bluetoothd` + `--start-bluetoothd` (after start_hydra_nm).
+  - `userland/drivers/Cargo.toml`: member bt-hci (dependency ruzstd 0.7.3, no default features).
+- Deploy: new kernel; then `tools/bluetooth/install-bluetooth.sh` as root in the Ubuntu root (needs the network).
