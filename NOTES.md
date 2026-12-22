@@ -757,3 +757,7 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
   `src/compat/linux/rfkill.rs` (EBADF for writes on read-only files), `hydra-session` `start_bluetoothd`
   (/run/bluetooth 0700 root, pid lock), `tests/host-t28` test `rfkill_node_is_roots_and_tagged_for_the_seat`.
   Deploy: rerun `install-bluetooth.sh` for the adapter `Name=`.
+- Review 2 (shared files): `src/compat/linux/devices.rs` `BOOTED` (only the boot's first populate gives seat
+  nodes back to root; `node_kind`), `tests/host-t28/tests/devices_boot.rs` (own binary), `hydra-session`
+  supervisor lock (atomic takeover, /proc cmdline pid check); `tools/bluetooth/test-bluetooth-scripts.sh` (root,
+  WSL ok) tests the lock and Name=.

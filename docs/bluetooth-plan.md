@@ -138,9 +138,12 @@ sockets) and wakes the waiters.
 * Debug link keys (type 3) are never stored, loaded (`LOAD_LINK_KEYS` skips them) or answered
   from; their `NEW_LINK_KEY` has store_hint 0. A key without MITM (types 4, 7) is not used for a
   link that needs MITM: the controller pairs again with MITM.
-* Limits: 256 link keys (the oldest goes), 512 sockets (ENOBUFS), 16 links (a connection
-  request from an address already connecting or beyond the limit is rejected; half-open links
-  older than 30 s are swept), 256 queued ACL packets per socket (EAGAIN), raw sockets too.
+* Limits: 256 link keys (review 2: a bond, loaded or stored with bonding, is never evicted;
+  the oldest key without bonding goes, and with the table full of bonds a new key serves its
+  link only, logged), 512 sockets (ENOBUFS), 16 links (2 kept for our own connects; above 12
+  only peers with a stored key may connect; a request from an address already connecting is
+  rejected; half-open links older than 30 s are swept), 256 queued ACL packets (EAGAIN), raw
+  sockets too.
 
 ### Security (review 1)
 
@@ -158,14 +161,29 @@ sockets) and wakes the waiters.
   success + CONF_REQ, or SEC_BLOCK when it fails (a link already authenticated and encrypted with
   a too weak key is refused at once). Outgoing: the link is secured before CONN_REQ; a weak key
   gets one MITM re-pairing, else the connect fails with EACCES. Data on a channel whose link is
-  below its level is dropped.
+  below its level is dropped, and writes on it fail with EACCES (review 2).
+* Encryption key size (review 2, KNOB): after every Encryption Change (and for a link encrypted
+  at its connection) the host reads the key size (`Read_Encryption_Key_Size`); until it is known
+  the link counts as level 1. Below 7 bytes the link is ended (Authentication Failure) and its
+  waiting channels refused, as Linux's `l2cap_check_enc_key_size`; high and FIPS need 16 bytes.
+  A refused Set Connection Encryption fails the waiting channels too.
+* L2CAP signalling (review 2): configuration requests and responses only reach channels in
+  configuration (never one waiting for security; CID 0 never matches); a Connection Request
+  repeating a peer source CID of the link is answered "source CID in use"; an incoming channel
+  whose security never came is answered "security block" at its deadline and leaves the
+  listener's queue.
+* Untrusted mgmt sockets may not list connections (`GET_CONNECTIONS`, `GET_CONN_INFO`), as Linux.
 * `/dev/rfkill`: root's, mode 0664, with a udev record tagged `uaccess` (`/run/udev/data/c10:242`,
   `/sys/dev/char/10:242`), so hydra-logind gives it to the active session's user (BluezQt writes
   it from the session); other users may read events only (write open: EACCES; writing a
-  read-only file: EBADF). Note: every `linux ...` command of the Hydra shell re-runs the device
-  tree writer, which gives all seat nodes (card0, input, rfkill) back to root until the next
-  session switch (seen in the VM; existing behaviour, not Bluetooth's).
-* `/run/bluetooth` is 0700 root (bluetoothd's log 0600).
+  read-only file: EBADF). Only the boot's first writing of the device tree gives seat nodes
+  back to root (review 2, `devices::BOOTED`): later ones (each `linux ...` command of the Hydra
+  shell) keep the owner hydra-logind gave.
+* `/run/bluetooth` is 0700 root (bluetoothd's log 0600). The supervisor's lock holds its pid; a
+  live pid whose `/proc/<pid>/cmdline` is not hydra-session's (a reused pid) does not count, and
+  a stale lock is taken over atomically (renamed away, then made again). Tested by
+  `tools/bluetooth/test-bluetooth-scripts.sh` (as root, any Linux), with install-bluetooth.sh's
+  `Name=` handling.
 
 ## 6. Packages and the install script
 
@@ -182,7 +200,7 @@ binary exists; one supervisor under `/run/bluetooth/hydra-supervisor`; restart 1
 
 ## 7. Tests
 
-* Host (`tests/host-w24-t`, 40 tests; review 1 added raw/mgmt filtering, L2CAP security in and out, debug keys, limits): HCI/mgmt/L2CAP/SDP/EIR encodings, reassembly, the
+* Host (`tests/host-w24-t`, 47 tests; review 1 added raw/mgmt filtering, L2CAP security in and out, debug keys, limits; review 2 key size, refused encryption, signalling on secured channels, bonds, untrusted connection lists, link slots, writes below the level): HCI/mgmt/L2CAP/SDP/EIR encodings, reassembly, the
   epatch parser on synthetic and the real rtl8821c files (`$HYDRA_BT_FW` or
   `scratch/w24t/fw/`, not committed; skipped when absent), fragments, the chip table, the
   host stack against the fake controller (init, power + rfkill, untrusted control socket,
@@ -215,6 +233,7 @@ binary exists; one supervisor under `/run/bluetooth/hydra-supervisor`; restart 1
 * `/proc/sys/kernel/hostname` does not exist (bluetoothd's hostname plugin logs it): the
   install script therefore writes `Name = <host name>` under `[General]` in
   `/etc/bluetooth/main.conf` (marker `# hydra-bluetooth: name`; an admin's own `Name` line is
-  left alone; `--remove` takes it out). The proc file (Linux layer) is still missing.
+  left alone; `--remove` and a re-run take the line after the marker only while it is still a
+  `Name = ` line). The proc file (Linux layer) is still missing.
 * No advertising (`READ_ADV_FEATURES` and the advertisement monitor commands answer Unknown
   Command; bluetoothd carries on without them).
