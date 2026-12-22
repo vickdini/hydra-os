@@ -752,3 +752,8 @@ Round-2 review (2 medium, 8 low), all fixed; docs/wifi-plan.md 13.10. Shared fil
 - Host crates (shared): `tests/host-t28` rfkill stub (10:242, state), `tests/host-t31` stubs (rfkill::changed,
   service::SIGNAL_GONE/notify, svc::online), bt-hci stand-in ELF in build.rs, supervisor test lists bt_driver;
   `tests/host-t30` lx route tests use AF_ALG (38) as the unrouted family (31 now goes to lx-net).
+- Review 1 (shared files): `src/compat/linux/devices.rs` `rfkill_node` (/dev/rfkill 0664 root + uaccess udev
+  record c10:242 + /sys/dev/char/10:242, made at populate; `bt_tree` no longer touches the node),
+  `src/compat/linux/rfkill.rs` (EBADF for writes on read-only files), `hydra-session` `start_bluetoothd`
+  (/run/bluetooth 0700 root, pid lock), `tests/host-t28` test `rfkill_node_is_roots_and_tagged_for_the_seat`.
+  Deploy: rerun `install-bluetooth.sh` for the adapter `Name=`.

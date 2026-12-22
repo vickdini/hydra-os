@@ -135,6 +135,37 @@ sockets) and wakes the waiters.
   `/var/lib/bluetooth/<adapter>/<device>/info`; at the next start it sends `LOAD_LINK_KEYS`
   and the stack answers the controller's Link Key Request from them. `UNPAIR_DEVICE` drops it.
 * LE: scanning and names work; LE pairing (SMP) answers NOT_SUPPORTED in step 1.
+* Debug link keys (type 3) are never stored, loaded (`LOAD_LINK_KEYS` skips them) or answered
+  from; their `NEW_LINK_KEY` has store_hint 0. A key without MITM (types 4, 7) is not used for a
+  link that needs MITM: the controller pairs again with MITM.
+* Limits: 256 link keys (the oldest goes), 512 sockets (ENOBUFS), 16 links (a connection
+  request from an address already connecting or beyond the limit is rejected; half-open links
+  older than 30 s are swept), 256 queued ACL packets per socket (EAGAIN), raw sockets too.
+
+### Security (review 1)
+
+* Raw HCI sockets without CAP_NET_RAW get Linux's `hci_sec_filter`: event packets only, of
+  the safe event mask (`0x1000d9fe 0x0000b00c`); ACL data, Return Link Keys (0x15 is not in
+  the mask either), PIN/Link Key requests and notifications (0x16-0x18), the SSP events
+  0x31-0x34, 0x3B and vendor 0xFF never reach them. Their `HCI_FILTER` is clamped both in
+  lx-net (`clamp_filter`, what getsockopt shows) and in the service.
+* Untrusted mgmt control sockets (no CAP_NET_ADMIN) get only Linux's untrusted event list
+  (index added/removed, new settings, class, local name, unconfigured index, config options,
+  extended index/info, experimental feature).
+* L2CAP `BT_SECURITY`: level 1 none, 2 authenticated + encrypted, 3 also MITM (key type 5),
+  4 FIPS (type 8); PSM 1 (SDP) needs none. Incoming CONN_REQ above the link's level: CONN_RSP
+  pending (authentication pending), Authentication Requested + Set Connection Encryption, then
+  success + CONF_REQ, or SEC_BLOCK when it fails (a link already authenticated and encrypted with
+  a too weak key is refused at once). Outgoing: the link is secured before CONN_REQ; a weak key
+  gets one MITM re-pairing, else the connect fails with EACCES. Data on a channel whose link is
+  below its level is dropped.
+* `/dev/rfkill`: root's, mode 0664, with a udev record tagged `uaccess` (`/run/udev/data/c10:242`,
+  `/sys/dev/char/10:242`), so hydra-logind gives it to the active session's user (BluezQt writes
+  it from the session); other users may read events only (write open: EACCES; writing a
+  read-only file: EBADF). Note: every `linux ...` command of the Hydra shell re-runs the device
+  tree writer, which gives all seat nodes (card0, input, rfkill) back to root until the next
+  session switch (seen in the VM; existing behaviour, not Bluetooth's).
+* `/run/bluetooth` is 0700 root (bluetoothd's log 0600).
 
 ## 6. Packages and the install script
 
@@ -151,7 +182,7 @@ binary exists; one supervisor under `/run/bluetooth/hydra-supervisor`; restart 1
 
 ## 7. Tests
 
-* Host (`tests/host-w24-t`, 32 tests): HCI/mgmt/L2CAP/SDP/EIR encodings, reassembly, the
+* Host (`tests/host-w24-t`, 40 tests; review 1 added raw/mgmt filtering, L2CAP security in and out, debug keys, limits): HCI/mgmt/L2CAP/SDP/EIR encodings, reassembly, the
   epatch parser on synthetic and the real rtl8821c files (`$HYDRA_BT_FW` or
   `scratch/w24t/fw/`, not committed; skipped when absent), fragments, the chip table, the
   host stack against the fake controller (init, power + rfkill, untrusted control socket,
@@ -182,7 +213,8 @@ binary exists; one supervisor under `/run/bluetooth/hydra-supervisor`; restart 1
   bonded and trusted; the link key is stored). Seen with the fake phone in the VM; a real phone
   probably does the same until the audio step.
 * `/proc/sys/kernel/hostname` does not exist (bluetoothd's hostname plugin logs it): the
-  adapter's name is "BlueZ 5.85" instead of the computer's name. A `Name=` in
-  `/etc/bluetooth/main.conf` or the missing proc file (Linux layer) fixes it.
+  install script therefore writes `Name = <host name>` under `[General]` in
+  `/etc/bluetooth/main.conf` (marker `# hydra-bluetooth: name`; an admin's own `Name` line is
+  left alone; `--remove` takes it out). The proc file (Linux layer) is still missing.
 * No advertising (`READ_ADV_FEATURES` and the advertisement monitor commands answer Unknown
   Command; bluetoothd carries on without them).
