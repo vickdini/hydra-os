@@ -907,6 +907,10 @@ pub const MSG_BT_REPLY: u32 = 0xB3FF;
 pub const BT_K_HCI: u64 = 1;
 /// Socket kind: an L2CAP socket (`BTPROTO_L2CAP`; argument bits 16..23 its type).
 pub const BT_K_L2CAP: u64 = 2;
+// w25-t begin
+/// Socket kind: an RFCOMM socket (`BTPROTO_RFCOMM`, stream; Bluetooth step 2, group 25-T).
+pub const BT_K_RFCOMM: u64 = 3;
+// w25-t end
 /// [`MSG_BT_OPEN`] flag: the caller has `CAP_NET_ADMIN`.
 pub const BT_F_ADMIN: u64 = 1;
 /// [`MSG_BT_OPEN`] flag: the caller has `CAP_NET_RAW`.
@@ -955,6 +959,13 @@ pub const BT_FIRMWARE_DIR: &str = "rtl_bt/";
 /// lx-net object kind: an `AF_BLUETOOTH` socket.
 pub const LX_OBJ_KIND_BT: u32 = 77;
 // w24-t end
+// w25-w begin: Wi-Fi step W6 (regulatory domain, docs/wifi-plan.md 15)
+/// The country for the Wi-Fi regulatory rules from the system (hydra-nm reads
+/// `/etc/default/crda`): `[letter0 | letter1 << 8, 0, 0, 0]` -> `[0, 0, 0, 0]`; "00" the world
+/// domain. `country=` in `/etc/hydra/wifi.conf` takes precedence (then `EBUSY`); an unknown
+/// code `EINVAL`.
+pub const MSG_WIFI_COUNTRY: u32 = 0xB208;
+// w25-w end
 
 /// Well-known endpoint of the sound driver (Intel High Definition Audio) (0x26 = 38).
 pub const ENDPOINT_SOUND_DEV: u32 = 0x26;

@@ -19,13 +19,22 @@
 #      service then refuses it unless the boot word btanyfw is given).
 #   3. Writes /usr/lib/hydra-bluetooth/installed (this script's mark and the packages it
 #      installed: "package bluez", "package bluedevil", "package linux-firmware-realtek").
+#   3b. (25-T, step 2) bluez-obexd (file transfer: KDE's "Send file" and receiving),
+#      libspa-0.2-bluetooth (PipeWire's Bluetooth audio: headphones and speakers as sound
+#      devices, A2DP with AVRCP volume) and a WirePlumber drop-in that keeps Bluetooth audio
+#      to A2DP (/etc/wireplumber/wireplumber.conf.d/90-hydra-bluetooth.conf: Hydra has no
+#      SCO audio yet, so the hands-free profiles stay off; marked, taken out by --remove).
+#      A session-bus override (/usr/local/share/dbus-1/services/org.bluez.obex.service) that
+#      starts obexd through /usr/lib/hydra-bluetooth/obexd: without its phonebook plugins
+#      while evolution-source-registry is missing (their failing start kept obexd from
+#      offering Object Push), stock otherwise; marked, taken out by --remove.
 #   4. On a running Hydra with the system bus up: starts bluetoothd now (through
 #      hydra-session's supervisor) and shows `bluetoothctl show`. The icon is in the tray
 #      after logging in again.
 #
 # Usage: bash install-bluetooth.sh [--remove]
 # --remove: removes what this script installed (as /usr/lib/hydra-bluetooth/installed says):
-# bluedevil and bluez (only if this script installed them; the firmware stays: the Wi-Fi
+# bluedevil, bluez-obexd, libspa-0.2-bluetooth and bluez (only if this script installed them; the firmware stays: the Wi-Fi
 # driver needs it). apt is asked first (apt-get -s): if more packages than those would go,
 # nothing is removed. bluetoothd is stopped first.
 # The last line is HYDRA-BLUETOOTH OK (or FAILED with the reason); every step that fails
@@ -74,11 +83,79 @@ unset_name() {
     [ -f $CONF ] && grep -qF "$NAME_MARK" $CONF && drop_name
     true
 }
+# 25-T: WirePlumber's Bluetooth roles (A2DP only: no SCO audio on Hydra yet, so no HFP/HSP)
+WP=/etc/wireplumber/wireplumber.conf.d/90-hydra-bluetooth.conf
+WP_MARK="# hydra-bluetooth: written by tools/bluetooth/install-bluetooth.sh (25-T)"
+set_wp() {
+    if [ -f $WP ] && ! grep -qF "$WP_MARK" $WP; then
+        say "$WP is someone else's: kept"
+        return 0
+    fi
+    mkdir -p "$(dirname $WP)" || fail "cannot create $(dirname $WP)"
+    cat >$WP.new <<WPEOF || fail "cannot write $WP"
+$WP_MARK
+# Bluetooth audio over A2DP (and AVRCP): the hands-free profiles need SCO audio, which
+# Hydra's Bluetooth service does not carry yet (docs/bluetooth-plan.md).
+monitor.bluez.properties = {
+  bluez5.roles = [ a2dp_sink a2dp_source ]
+  bluez5.hfphsp-backend = "none"
+}
+WPEOF
+    mv $WP.new $WP || fail "cannot write $WP"
+    say "WirePlumber: Bluetooth audio over A2DP ($WP; from the next login, or: systemctl --user restart wireplumber)"
+}
+unset_wp() {
+    [ -f $WP ] && grep -qF "$WP_MARK" $WP && rm -f $WP
+    true
+}
+# 25-T: obexd's phonebook plugins (pbap server, irmc) use evolution-data-server's address
+# book; without evolution-source-registry (KDE systems: only evolution-data-server-common
+# comes in) their start fails and obexd never registers its server profiles with bluetoothd:
+# no Object Push, a phone's "send file" to this PC is refused. The session bus starts obexd
+# through a wrapper that looks at every start (25-T review 1, m8): stock obexd when the
+# registry is there (installed later: no re-run needed), else without those two plugins.
+OBX=/usr/local/share/dbus-1/services/org.bluez.obex.service
+OBXW=/usr/lib/hydra-bluetooth/obexd
+OBX_MARK="# hydra-bluetooth: written by tools/bluetooth/install-bluetooth.sh (25-T)"
+set_obx() {
+    if [ -f $OBX ] && ! grep -qF "$OBX_MARK" $OBX; then
+        say "$OBX is someone else's: kept"
+        return 0
+    fi
+    mkdir -p "$(dirname $OBX)" "$(dirname $OBXW)" || fail "cannot create $(dirname $OBX)"
+    cat >$OBXW.new <<OBXEOF || fail "cannot write $OBXW"
+#!/bin/sh
+$OBX_MARK
+# obexd for the session bus: without its phonebook plugins while evolution-data-server's
+# registry is missing (they would keep obexd from offering Object Push; docs/bluetooth-plan.md)
+if [ -x /usr/libexec/evolution-source-registry ]; then
+    exec /usr/libexec/bluetooth/obexd "\$@"
+fi
+exec /usr/libexec/bluetooth/obexd -P irmc,pbap "\$@"
+OBXEOF
+    chmod 755 $OBXW.new && mv $OBXW.new $OBXW || fail "cannot write $OBXW"
+    cat >$OBX.new <<OBXEOF || fail "cannot write $OBX"
+$OBX_MARK
+# obexd through Hydra's wrapper ($OBXW; docs/bluetooth-plan.md)
+[D-BUS Service]
+Name=org.bluez.obex
+Exec=$OBXW
+OBXEOF
+    mv $OBX.new $OBX || fail "cannot write $OBX"
+    say "obexd: started through $OBXW (no phonebook plugins while evolution-source-registry is missing; from the next login)"
+}
+unset_obx() {
+    [ -f $OBX ] && grep -qF "$OBX_MARK" $OBX && rm -f $OBX
+    [ -f $OBXW ] && grep -qF "$OBX_MARK" $OBXW && rm -f $OBXW
+    true
+}
 bluez_up() { dbus-send --system --print-reply --dest=org.bluez / org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; }
 
 if [ "${1:-}" = "--remove" ]; then
     pkgs=""
     recorded "package bluedevil" && installed bluedevil && pkgs="bluedevil"
+    recorded "package bluez-obexd" && installed bluez-obexd && pkgs="$pkgs bluez-obexd"
+    recorded "package libspa-0.2-bluetooth" && installed libspa-0.2-bluetooth && pkgs="$pkgs libspa-0.2-bluetooth"
     recorded "package bluez" && installed bluez && pkgs="$pkgs bluez"
     pkgs=${pkgs# }
     if [ -n "$pkgs" ]; then
@@ -111,6 +188,8 @@ if [ "${1:-}" = "--remove" ]; then
     fi
     installed bluez && ! recorded "package bluez" && say "bluez kept (it was there before this script)"
     unset_name
+    unset_wp
+    unset_obx
     rm -f $D/installed || fail "could not remove $D/installed"
     rmdir $D 2>/dev/null
     echo "HYDRA-BLUETOOTH OK (removed)"
@@ -118,7 +197,7 @@ if [ "${1:-}" = "--remove" ]; then
 fi
 
 ours=""
-for p in bluez bluedevil linux-firmware-realtek; do
+for p in bluez bluedevil bluez-obexd libspa-0.2-bluetooth linux-firmware-realtek; do
     recorded "package $p" && ours="$ours
 package $p"
 done
@@ -129,6 +208,8 @@ trap 'rm -rf "$T"' EXIT
 want=""
 installed bluez || want="bluez"
 installed bluedevil || want="$want bluedevil"
+installed bluez-obexd || want="$want bluez-obexd"
+installed libspa-0.2-bluetooth || want="$want libspa-0.2-bluetooth"
 fw_there() { [ -e $FW/rtl8821c_fw.bin ] || [ -e $FW/rtl8821c_fw.bin.zst ]; }
 fw_there || installed linux-firmware-realtek || want="$want linux-firmware-realtek"
 want=${want# }
@@ -150,7 +231,7 @@ if [ -n "$want" ]; then
 package $p"
     done
 else
-    say "bluez and bluedevil are installed already"
+    say "bluez, bluedevil, bluez-obexd and libspa-0.2-bluetooth are installed already"
 fi
 [ -x /usr/libexec/bluetooth/bluetoothd ] || fail "no /usr/libexec/bluetooth/bluetoothd"
 command -v bluetoothctl >/dev/null || fail "no bluetoothctl"
@@ -182,6 +263,9 @@ for pair in "rtl8821c_fw.bin $FW_SHA" "rtl8821c_config.bin $CFG_SHA"; do
 done
 
 set_name
+set_wp
+set_obx
+[ -x /usr/libexec/bluetooth/obexd ] || say "WARNING: no /usr/libexec/bluetooth/obexd (file transfer stays off)"
 
 # 3. the mark
 {

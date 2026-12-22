@@ -207,6 +207,37 @@ impl Tree {
         Ok(())
     }
 
+    // w25-l begin
+    /// Writes a file whole at once for its readers (w25-l review: `/run/hydra/toram`, which the
+    /// desktop's notice reads while the copy into RAM goes on): the content goes into a new
+    /// file next to it, which then replaces it by a rename, so a reader sees the old content or
+    /// the new, never an empty or a half-written file.
+    fn file_bytes_replace(&mut self, s: &mut ZfsServer, path: &str, content: &[u8], perm: u32) -> Result<(), i64> {
+        let (parent, name) = split(path);
+        let dir = self.dir(s, parent)?;
+        if let Some(i) = self.existing(s, dir, name, S_IFREG)? {
+            if s.getattr(i)?.size == content.len() as u64 {
+                let mut cur = alloc::vec![0u8; content.len()];
+                if s.read(i, 0, &mut cur)? == cur.len() && cur == content && s.getattr(i)?.mode & 0o7777 == perm {
+                    return Ok(());
+                }
+            }
+        }
+        let tmp = alloc::format!("{}/.{}.new", parent, name);
+        let tname = alloc::format!(".{}.new", name);
+        // (review 2: when the new file or the rename fails, e.g. no room in RAM for a second
+        // copy, the new file goes and the file is written in place as before)
+        let replaced = self.file_bytes(s, &tmp, content, perm).and_then(|()| s.rename(dir, tname.as_bytes(), dir, name.as_bytes()));
+        self.at = String::from(path);
+        if replaced.is_err() {
+            let _ = s.unlink(dir, tname.as_bytes());
+            return self.file_bytes(s, path, content, perm);
+        }
+        self.changed = true;
+        Ok(())
+    }
+    // w25-l end
+
     /// Writes a default that administrators may edit (a file in /etc): only when it is missing
     /// or still exactly one of Hydra's earlier versions of it, so their own edits stay.
     ///
@@ -1674,6 +1705,7 @@ pub fn populate(root: &str) -> Result<(), &'static str> {
         boot_flag_files(&mut tree, s, &facts)?;
         dm_boot_tree(&mut tree, s)?; // w20-k
         rfkill_node(&mut tree, s)?; // w24-t
+        uhid_node(&mut tree, s)?; // w25-t
         bt_tree(&mut tree, s, super::rfkill::state().0, super::rfkill::state().1)?; // w24-t
         efivars_tree(&mut tree, s, efivars.as_deref())
     }) {
@@ -2873,6 +2905,8 @@ fn boot_flag_files(t: &mut Tree, s: &mut ZfsServer, facts: &[(crate::fs::blockde
     for (name, content, perm) in wanted {
         let path = alloc::format!("/run/hydra/{}", name);
         match content {
+            // (w25-l review: the toram file whole at once, for the desktop's notice)
+            Some(c) if name == "toram" => t.file_bytes_replace(s, &path, &c, perm)?,
             Some(c) => t.file_bytes(s, &path, &c, perm)?,
             None => {
                 if let Some(dir) = lookup_path(s, t.root, "/run/hydra") {
@@ -2918,6 +2952,20 @@ fn rfkill_node(t: &mut Tree, s: &mut ZfsServer) -> Result<(), i64> {
     t.file(s, "/run/udev/data/c10:242", "I:1000000\nG:uaccess\nQ:uaccess\nV:1\n")?;
     Ok(())
 }
+
+// w25-t begin
+/// `/dev/uhid` (bluetoothd's HID over GATT makes its LE keyboards and mice there): root's
+/// alone, mode 0600, as on Ubuntu.
+fn uhid_node(t: &mut Tree, s: &mut ZfsServer) -> Result<(), i64> {
+    t.node_mode(s, "/dev/uhid", super::uhid::RDEV, 0, 0o600)?;
+    const MISC: &str = "/sys/devices/virtual/misc/uhid";
+    t.file(s, &alloc::format!("{}/uevent", MISC), "MAJOR=10\nMINOR=239\nDEVNAME=uhid\n")?;
+    t.file(s, &alloc::format!("{}/dev", MISC), "10:239\n")?;
+    t.link(s, "/sys/dev/char/10:239", "../../devices/virtual/misc/uhid")?;
+    t.link(s, "/sys/class/misc/uhid", "../../devices/virtual/misc/uhid")?;
+    Ok(())
+}
+// w25-t end
 
 /// While the Bluetooth service has an adapter: its `hci0` device with its rfkill switch, as
 /// Linux's Bluetooth and rfkill classes show them (under `/sys/devices/virtual`, the USB
@@ -2968,6 +3016,21 @@ pub fn refresh_bt_tree(present: bool, soft: bool) {
     }
 }
 // w24-t end
+
+// w25-l begin
+/// Rewrites `/run/hydra/toram` (the copy into RAM behind the desktop moved on or ended:
+/// `fs::toram`'s follower).
+#[cfg(target_os = "uefi")]
+pub fn refresh_toram() {
+    let Some(root) = LINUX_ROOT.lock().clone() else { return };
+    let Ok(root_ino) = crate::fs::ZfsClient::resolve(0, root.as_bytes(), true) else { return };
+    let Some(content) = crate::fs::toram::run_file() else { return };
+    let mut tree = Tree { root: root_ino, changed: false, at: String::new() };
+    if let Err(e) = crate::fs::zfs::with_server(|s| tree.file_bytes_replace(s, "/run/hydra/toram", &content, 0o644)) {
+        crate::kprintln!("[devices] rewriting /run/hydra/toram failed at {}: errno {}", tree.at, -e);
+    }
+}
+// w25-l end
 
 /// Rewrites the UEFI variable files (after a variable changed).
 pub fn refresh_efivars() {

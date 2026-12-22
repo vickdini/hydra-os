@@ -17,6 +17,24 @@ pub mod rtl;
 pub mod host;
 #[path = "../../../userland/drivers/bt-hci/src/fake.rs"]
 pub mod fake;
+// w25-t: the fake devices' profiles (fake.rs uses them)
+#[path = "../../../userland/drivers/bt-hci/src/peer.rs"]
+pub mod peer;
+#[path = "../../../userland/drivers/bt-hci/src/rfcomm.rs"]
+mod rfcomm;
+#[path = "../../../userland/drivers/bt-hci/src/rfpeer.rs"]
+mod rfpeer;
+#[path = "../../../userland/drivers/bt-hci/src/obex.rs"]
+mod obex;
+// w25-t: LE (SMP, the fake keyboard)
+#[path = "../../../userland/drivers/bt-hci/src/smpcrypto.rs"]
+mod smpcrypto;
+#[path = "../../../userland/drivers/bt-hci/src/smp.rs"]
+mod smp;
+#[path = "../../../userland/drivers/bt-hci/src/lepeer.rs"]
+mod lepeer;
+#[path = "../../../userland/drivers/bt-hci/src/sdp.rs"]
+pub mod sdp;
 
 #[path = "../../../userland/drivers/bt-hci/src/usb.rs"]
 pub mod usb;

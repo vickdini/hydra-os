@@ -70,3 +70,26 @@ pub fn split_unit(word: u64) -> (u64, u32) {
     (word & 0xFFFF_FFFF, (word >> 32) as u32)
 }
 // wave16 GM end
+
+// w25-l review 2 begin
+/// What a live stick's pool partition looked like when the driver chose it, to know the
+/// stick again when it is pulled and put back (`Xhci::readopt_pool`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PoolStick {
+    /// The pool partition's unique GUID.
+    pub part: [u8; 16],
+    /// The pool view's length in blocks.
+    pub blocks: u64,
+    /// The disk's serial number (space or NUL padded).
+    pub serial: [u8; 32],
+}
+
+/// Whether a disk set up after the pool's stick left may get the pool view back: only on
+/// a live stick boot (`live`: the supervisor's `live` word; an installed system's pool on
+/// USB never moves to another disk, as a `dd` clone with the same partition GUID would
+/// be written to), with the same partition GUID, the same size and the same serial
+/// number (trimmed). zfs-server then checks the pool label and uberblocks it reads.
+pub fn may_readopt(live: bool, chosen: &PoolStick, got: &PoolStick) -> bool {
+    live && chosen.part == got.part && chosen.blocks == got.blocks && trim(&chosen.serial) == trim(&got.serial)
+}
+// w25-l review 2 end

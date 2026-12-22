@@ -191,6 +191,24 @@ pub const TORAM_MODE_FULL: u64 = 1;
 /// Mode: the installer's files and all metadata in RAM, the rest on the stick.
 pub const TORAM_MODE_INSTALL: u64 = 2;
 // wave15 GR end
+// wave25 GL begin: the full copy in the background (docs/live-toram.md)
+/// Mode: a background copy that did not finish: the session's writes are in RAM, the rest
+/// is read from the stick (it must stay in).
+pub const TORAM_MODE_PARTIAL: u64 = 3;
+/// Status page word: 1 when the copy runs in the background: the pool runs on the RAM disk
+/// (over the stick) from the start, while the blocks are copied between requests.
+pub const TS_BACKGROUND: usize = 128;
+/// Status page word: milliseconds from the copy's start to its end (background: the
+/// stick's release), 0 until then.
+pub const TS_DONE_MS: usize = 136;
+/// Status page word: 1 while a background copy waits for the USB stick (it stopped
+/// answering: pulled), 0 else. The copy goes on when the stick is back.
+pub const TS_STICK_GONE: usize = 144;
+/// wave25 GL review 2: the stick's identity (zfs-server's `toram::stick_id`: its label and
+/// uberblock ring when the pool came to run on the RAM disk; 0 not known), so that a
+/// restarted server takes back only the same stick.
+pub const TS_STICK_ID: usize = 152;
+// wave25 GL end
 // wave15 GD begin: an ATA command of the kernel's (SMART, IDENTIFY: `MSG_BLOCK_ATA`) for
 // a disk on the driver this server uses goes through this server too (the same window)
 /// The kernel's ATA command: `args[0]` the bytes it can take (at most 64 KiB), `args[3]`

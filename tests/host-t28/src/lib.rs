@@ -230,10 +230,11 @@ pub mod fs {
             f()
         }
     }
-    /// wave15 GR: *stub* `/run/hydra/toram` (no copy into RAM)
+    /// wave15 GR: *stub* `/run/hydra/toram` (no copy into RAM; w25-l: a test may set it)
     pub mod toram {
+        pub static TEST_RUN_FILE: spin::Mutex<Option<alloc::vec::Vec<u8>>> = spin::Mutex::new(None);
         pub fn run_file() -> Option<alloc::vec::Vec<u8>> {
-            None
+            TEST_RUN_FILE.lock().clone()
         }
     }
     /// wave9 GM: *stub* of `src/fs/tmem.rs`
@@ -579,6 +580,16 @@ pub mod compat {
             /// *stub* Recognisable errno: -1014.
             pub fn open(_flags: u32) -> Result<alloc::sync::Arc<dyn super::chardev::CharDevice>, i64> {
                 Err(-1014)
+            }
+        }
+
+        /// *stub* w25-t: /dev/uhid (10:239), user-space HID devices.
+        pub mod uhid {
+            pub const MINOR: u64 = 239;
+            pub const RDEV: u64 = super::chardev::makedev(10, 239);
+            /// *stub* Recognisable errno: -1015.
+            pub fn open(_flags: u32) -> Result<alloc::sync::Arc<dyn super::chardev::CharDevice>, i64> {
+                Err(-1015)
             }
         }
 

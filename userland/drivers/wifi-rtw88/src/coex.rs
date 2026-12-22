@@ -211,3 +211,200 @@ pub fn init_wifi_only<B: Bus>(hw: &mut Hw<B>, rfe_option: u8, share_ant: bool) -
     hw.w16(REG_WIFI_BT_INFO, (0x2 | COEX_SCBD_ACTIVE | COEX_SCBD_ONOFF | BIT_BT_INT_EN) as u16)?;
     table(hw, share_ant)
 }
+
+// w25-w begin: Bluetooth sharing the antenna (step W6)
+// Ported from `coex.c` (`rtw_coex_set_ant_path` COEX_SET_ANT_2G / COEX_SET_ANT_5G,
+// `rtw_coex_table`, `rtw_coex_tdma` + `rtw_coex_set_tdma`, `rtw_coex_tdma_timer_base`,
+// `rtw_coex_action_wl_only`, `_wl_not_connected`, `_bt_idle`, `_wl_under5g`,
+// `rtw_coex_monitor_bt_enable`), `fw.c` (`rtw_fw_coex_tdma_type`, `rtw_fw_bt_wifi_control`)
+// and `rtw8821c.c` (`table_sant_8821c`, `tdma_sant_8821c`, `_coex_cfg_ant_switch`'s PTA
+// control) under the BSD-3-Clause licence. Not ported: Bluetooth's info C2H (its profiles:
+// A2DP, HID, PAN) and the firmware's BT reports, so the "Bluetooth connected" cases use
+// rtw88's connected-idle tables; non-shared-antenna modules keep the Wi-Fi-only set-up.
+
+use crate::chip::Chip;
+use crate::txdesc::Mailbox;
+
+/// `COEX_GNT_SET_HW_PTA`.
+const GNT_HW_PTA: u32 = 0x0;
+/// Scoreboard bit `COEX_SCBD_TDMA`.
+const COEX_SCBD_TDMA: u32 = 1 << 9;
+/// `H2C_CMD_COEX_TDMA_TYPE`, `H2C_CMD_BT_WIFI_CONTROL`, `COEX_H2C69_TDMA_SLOT`,
+/// `PARA1_H2C69_TDMA_2SLOT`.
+pub const H2C_COEX_TDMA_TYPE: u32 = 0x60;
+pub const H2C_BT_WIFI_CONTROL: u32 = 0x69;
+pub const H2C69_TDMA_SLOT: u8 = 0xb;
+pub const PARA1_TDMA_2SLOT: u8 = 0x1;
+
+/// `table_sant_8821c` cases used: (TABLE0, TABLE1).
+pub fn table_sant(case: u8) -> (u32, u32) {
+    match case {
+        0 | 1 => (0x5555_5555, 0x5555_5555),
+        2 => (0x6655_5555, 0x6655_5555),
+        10 => (0x6655_5555, 0x6a5a_5a5a),
+        11 => (0x6655_5555, 0xaaaa_aaaa),
+        12 => (0x6655_5555, 0x6a5a_5aaa),
+        _ => (0x5555_5555, 0x5555_5555),
+    }
+}
+
+/// `tdma_sant_8821c` cases used.
+pub fn tdma_sant(case: u8) -> [u8; 5] {
+    match case {
+        3 => [0x61, 0x35, 0x03, 0x11, 0x11],
+        7 => [0x61, 0x35, 0x03, 0x11, 0x10],
+        _ => [0; 5],
+    }
+}
+
+/// `rtw_fw_coex_tdma_type`.
+pub fn tdma_cmd(p: [u8; 5]) -> Mailbox {
+    (H2C_COEX_TDMA_TYPE | (p[0] as u32) << 8 | (p[1] as u32) << 16 | (p[2] as u32) << 24, p[3] as u32 | (p[4] as u32) << 8)
+}
+
+/// `rtw_fw_bt_wifi_control(COEX_H2C69_TDMA_SLOT, 2-slot)` (a beacon interval of 80 to 179
+/// TU: Hydra's networks' 100 TU).
+pub fn timer_base_cmd() -> Mailbox {
+    (H2C_BT_WIFI_CONTROL | (H2C69_TDMA_SLOT as u32) << 8 | (PARA1_TDMA_2SLOT as u32) << 16, 0)
+}
+
+/// What the antenna does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Bluetooth off (or knob `coex-wifi-only`): the start-up's set-up (`COEX_SET_ANT_WONLY`).
+    WifiOnly,
+    /// Bluetooth on, Wi-Fi not connected: PTA, table 1, no TDMA.
+    NotConnected,
+    /// Bluetooth on, Wi-Fi connected on 2.4 GHz and quiet: PTA, table 10, TDMA 3.
+    Idle2g,
+    /// ... and busy: PTA, table 12, TDMA 7.
+    Busy2g,
+    /// Bluetooth on, Wi-Fi on 5 GHz: Wi-Fi keeps the 5 GHz path (`COEX_SET_ANT_5G`), table 0,
+    /// no TDMA.
+    Band5g,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::WifiOnly => "Wi-Fi only (Bluetooth off)",
+            Mode::NotConnected => "shared with Bluetooth (Wi-Fi not connected: table 1, no TDMA)",
+            Mode::Idle2g => "shared with Bluetooth on 2.4 GHz (table 10, TDMA 3)",
+            Mode::Busy2g => "shared with Bluetooth on 2.4 GHz, Wi-Fi busy (table 12, TDMA 7)",
+            Mode::Band5g => "Wi-Fi on 5 GHz, Bluetooth on 2.4 GHz (table 0, no TDMA)",
+        }
+    }
+
+    pub fn tdma(self) -> bool {
+        matches!(self, Mode::Idle2g | Mode::Busy2g)
+    }
+}
+
+/// The mode for Bluetooth `bt_on`, the link (connected, channel, busy) and the knob.
+pub fn choose(bt_on: bool, wifi_only: bool, share_ant: bool, connected: bool, channel: u8, busy: bool) -> Mode {
+    if !bt_on || wifi_only || !share_ant {
+        return Mode::WifiOnly;
+    }
+    if !connected {
+        Mode::NotConnected
+    } else if channel > 14 {
+        Mode::Band5g
+    } else if busy {
+        Mode::Busy2g
+    } else {
+        Mode::Idle2g
+    }
+}
+
+/// The coexistence state of a link: the mode in force, the watchdog.
+#[derive(Clone, Debug)]
+pub struct Coex {
+    pub mode: Mode,
+    /// Knob `coex-wifi-only` (boot word `rtwcoexwonly`).
+    pub wifi_only: bool,
+    pub at: u64,
+    pub tx_at: u64,
+    pub rx_at: u64,
+    /// Bluetooth's scoreboard said it is on at the last look.
+    pub bt_on: bool,
+    pub changes: u32,
+}
+
+impl Default for Coex {
+    fn default() -> Coex {
+        Coex { mode: Mode::WifiOnly, wifi_only: false, at: 0, tx_at: 0, rx_at: 0, bt_on: false, changes: 0 }
+    }
+}
+
+/// `rtw_coex_monitor_bt_enable`'s scoreboard read: whether Bluetooth is on.
+pub fn bt_on<B: Bus>(hw: &mut Hw<B>) -> Res<bool> {
+    Ok(!bt_disabled(hw)?)
+}
+
+/// `rtw_coex_table`: the shared-antenna table `case`.
+fn set_table<B: Bus>(hw: &mut Hw<B>, case: u8) -> Res<()> {
+    let (t0, t1) = table_sant(case);
+    hw.w32(REG_BT_COEX_TABLE0, t0)?;
+    hw.w32(REG_BT_COEX_TABLE1, t1)?;
+    hw.w32(REG_BT_COEX_BRK_TABLE, 0xf0ff_ffff)
+}
+
+/// `rtw8821c_coex_cfg_ant_switch(COEX_SWITCH_CTRL_BY_PTA)` (an RFE with WLG at BTG stays
+/// under BB-software control, as rtw88 forces it).
+fn pta_switch<B: Bus>(hw: &mut Hw<B>, r: &Rfe) -> Res<()> {
+    if r.wlg_at_btg {
+        return ant_switch(hw, r, Pos::Wlg);
+    }
+    hw.w32_clr(REG_LED_CFG, BIT_DPDT_SEL_EN)?;
+    hw.w32_set(REG_LED_CFG, BIT_DPDT_WL_SEL)?;
+    hw.w8_mask(REG_RFE_CTRL8, BIT_MASK_RFE_SEL89, PTA_CTRL_PIN as u8)?;
+    hw.w32_mask(REG_RFE_CTRL8, BIT_MASK_R_RFE_SEL_15, if !r.ant_switch_polarity { 0x2 } else { 0x1 })?;
+    hw.w8_set(REG_CTRL_TYPE, BIT_CTRL_TYPE1 as u8)?;
+    hw.w8_set(REG_CTRL_TYPE, BIT_CTRL_TYPE2 as u8)
+}
+
+impl<B: Bus> Chip<B> {
+    /// Puts the antenna in `mode` (`rtw_coex_set_ant_path` + `rtw_coex_table` +
+    /// `rtw_coex_tdma`), and Wi-Fi's scoreboard (TDMA bit).
+    pub fn coex_apply(&mut self, mode: Mode) -> Res<()> {
+        let r = rfe(self.p.efuse.rfe_option);
+        let (table, tdma) = match mode {
+            Mode::WifiOnly => {
+                // (back to the start-up's COEX_SET_ANT_WONLY)
+                set_gnt_bt(&mut self.hw, GNT_SW_LOW)?;
+                set_gnt_wl(&mut self.hw, GNT_SW_HIGH)?;
+                ctrl_owner(&mut self.hw, true)?;
+                ant_switch(&mut self.hw, &r, Pos::Wlg)?;
+                (1, 0)
+            }
+            Mode::Band5g => {
+                set_gnt_bt(&mut self.hw, GNT_HW_PTA)?;
+                set_gnt_wl(&mut self.hw, GNT_SW_HIGH)?;
+                ctrl_owner(&mut self.hw, true)?;
+                // (COEX_SWITCH_TO_WLA: the "BT" position's value under BB-software control)
+                ant_switch(&mut self.hw, &r, Pos::Bt)?;
+                (0, 0)
+            }
+            m => {
+                set_gnt_bt(&mut self.hw, GNT_HW_PTA)?;
+                set_gnt_wl(&mut self.hw, GNT_HW_PTA)?;
+                ctrl_owner(&mut self.hw, true)?;
+                pta_switch(&mut self.hw, &r)?;
+                match m {
+                    Mode::Idle2g => (10, 3),
+                    Mode::Busy2g => (12, 7),
+                    _ => (1, 0),
+                }
+            }
+        };
+        if self.p.efuse.share_ant {
+            set_table(&mut self.hw, table)?;
+        }
+        self.mailbox(timer_base_cmd())?;
+        self.mailbox(tdma_cmd(tdma_sant(tdma)))?;
+        let scbd = 0x2 | COEX_SCBD_ACTIVE | COEX_SCBD_ONOFF | if tdma != 0 { COEX_SCBD_TDMA } else { 0 };
+        self.hw.w16(REG_WIFI_BT_INFO, (scbd | BIT_BT_INT_EN) as u16)?;
+        self.hw.bus.flush()
+    }
+}
+// w25-w end

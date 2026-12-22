@@ -286,6 +286,28 @@ pub fn ww_limit_raw(band5: bool, rs: usize, ch: u8) -> Option<i8> {
     own
 }
 
+// w25-w begin
+/// The limit of regulatory domain `regd` (`regd.rs`'s numbers, rtw88's `RTW_REGD_*`) for
+/// rate section `rs` at 20 MHz on `ch`, HT/VHT cross-referenced at 5 GHz; the world
+/// domain's ([`ww_limit_raw`]: the lowest of all) for [`crate::regd::WW`] or where the
+/// table has nothing for `regd` (never above what step W2 used without a country).
+pub fn regd_limit_raw(regd: u8, band5: bool, rs: usize, ch: u8) -> Option<i8> {
+    if regd >= crate::regd::WW {
+        return ww_limit_raw(band5, rs, ch);
+    }
+    let lim = |rs: usize| -> Option<i8> {
+        let idx = ch_idx(band5, ch)?;
+        TXPWR_LMT
+            .iter()
+            .find(|&&(r, band, bw, x, c, _)| r == regd && band as usize == band5 as usize && bw == 0 && x as usize == rs && ch_idx(band5, c) == Some(idx))
+            .map(|e| e.5.clamp(-(MAX_INDEX as i8), MAX_INDEX as i8))
+    };
+    let own = lim(rs);
+    let own = if band5 && (rs == RS_HT_1S || rs == RS_VHT_1S) { own.or_else(|| lim(if rs == RS_HT_1S { RS_VHT_1S } else { RS_HT_1S })) } else { own };
+    own.or_else(|| ww_limit_raw(band5, rs, ch))
+}
+// w25-w end
+
 /// What [`index`] found for one rate (for the log and the tests).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Parts {
@@ -315,7 +337,8 @@ pub fn index(e: &Efuse, br: &ByRate, ch: u8, rate: u8) -> Parts {
     let rs = rate_section(rate).unwrap_or(RS_OFDM);
     // rtw_phy_tx_power_limit_config: the limit relative to the section's by-rate base
     // (path 0's); no entry: the maximum index (then the by-rate offset decides)
-    let limit = match ww_limit_raw(band5, rs, ch) {
+    // w25-w: the limit of the country's domain (the world domain's without one)
+    let limit = match regd_limit_raw(crate::regd::power_domain(ch), band5, rs, ch) {
         Some(l) => l.saturating_sub(br.base[b][rs]),
         None => (MAX_INDEX as i8).saturating_sub(br.base[b][rs]),
     };

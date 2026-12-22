@@ -896,3 +896,90 @@ Group 25-S (wave 25): systemd system units (docs/systemd-system-units.md). Share
   (`echo hydra|sudo -S ./w25suts`).
 - 24-T: bluetoothd now gets the host name from `/proc/sys/kernel/hostname` (install-bluetooth's
   `Name =` line in main.conf is no longer needed, harmless).
+
+## w25-w
+
+Wave 25, group 25-W: PMKSA caching and Wi-Fi step W6 (power save, roaming, country rules, Bluetooth coexistence, driver restart recovery); docs/wifi-plan.md section 15, docs/wifi-chips.md (survey).
+- Shared files changed (each marked `w25-w`):
+  - `src/ipc/protocol.rs`: `MSG_WIFI_COUNTRY = 0xB208` (after `MSG_WIFI_LIST`).
+  - `src/compat/linux/wifictl.rs`: request `K` (3 bytes, 2 alphanumerics) → `MSG_WIFI_COUNTRY`.
+  - `src/task/supervisor.rs`: `wifi_args` boot words `rtwlps`, `rtwnoroam`, `rtwnopmksa`, `rtwcoexwonly`.
+  - `tests/host-w21-w`, `host-w22-f`, `host-w23-n`, `host-w24-w` `src/lib.rs`: `#[path]` modules `pmksa`, `regd`, `roam`, `lps` (the driver's link uses them); `host-w20-w` only `regd`. `host-w23-n` `tests.rs` `info_lines`: the INFO text has `country=00` and `coex=wifi-only` now.
+  - wifi-rtw88 `Chip::mailbox` moved from `join.rs` to `chip.rs` (coex.rs calls it, and host-w20-w builds coex.rs without join.rs).
+- New: `tests/host-w25-w` (29 tests), `tests/hydra-nm/restart.sh` (run by integration.sh), `tools/wifi/hydra-wifi-req.sh` (one `/dev/hydra-wifi` request from a root shell, for SSH on the NUC).
+- Driver-only (owned): `userland/drivers/wifi-rtw88` (`pmksa.rs`, `regd.rs`, `roam.rs`, `lps.rs` new; coex, link, sta, eapol, join, txdesc, txpower, scan, ctl, main changed; THIRD-PARTY.md rows for `ps.c`/`ps.h`, `regd.c`/`regd.h` and the new coex/fw parts). hydra-nm: `nmcore.h` (INFO words, crda parsing, fake restart/country), `hydra-nm.c` (rejoin after a driver restart, country from `/etc/default/crda`, `--crda FILE`, SIGUSR2 in fake mode).
+- Deploy: the kernel (driver embedded) and `hydra-nm.elf`. No packages. LPS is off by default (boot word `rtwlps`).
+- Review 1 (25-W):
+  - A failed cached-PMKSA join ends a roam: `roaming` and `reassoc_from` are cleared in `pmksa_miss`, and `connect()` clears `roaming` unless `roam_to` set `reassoc_from`.
+  - PMKSA strikes: the first failure keeps the entry for one retry. The cache uses fixed slots that are wiped in place.
+  - `Chip::tx_drained` runs before a background-scan channel (at most 100 ms; otherwise no scan).
+  - After a roam, the gateway is checked with ARP: no answer means a new generation and a fresh DHCP lease (`Link::lease` from snooped DHCP ACKs, `link::dhcp_ack`).
+  - hydra-nm retries the country request with back-off (5 s doubling up to 5 min) and records it only on success or EBUSY.
+  - regd.rs and THIRD-PARTY.md now agree on where the channel rules come from (wireless-regdb reading).
+  - Shared test file: `tests/host-w20-w/src/model.rs` has `tx_stuck`, and FIFOPAGE free counts read as drained.
+- Review 2 (25-W):
+  - `Bus::wait_out` is a new Bus method: UsbBus counts accepted bulk OUT transfers and the OUT completions of every `MSG_USBDEV_POLL`; the counts reset per adapter. The host model has `out_pending`/`out_waits`.
+  - `tx_drained` waits for the completions, then needs 2 empty polls after a 20 ms step.
+  - The gateway check is an RFC 5227 probe that must be answered from the router's MAC. `Lease` has `gw_mac`; ACKs need a snooped request xid; `dhcp_ack` validation is stricter.
+  - A roam without a lease takes a new generation. A pmksa_miss without a passphrase drops the BSSID's entries (`Cache::remove_bssid`).
+
+## w25-t (wave 25, group 25-T: Bluetooth step 2; docs/bluetooth-plan.md 5b)
+- New in bt-hci (owned): `sdp.rs`, `peer.rs` (fake headset A2DP sink/AVRCP TG, fake phone A2DP source), `rfcomm.rs` +
+  `rfhost.rs` (RFCOMM sockets), `rfpeer.rs` + `obex.rs` (fake phone OPP), `smp.rs` + `smpcrypto.rs` (SMP; `p256`
+  crate, arithmetic feature), `lehost.rs` (LE central, ATT sockets, SMP, LTK/IRK), `lepeer.rs` (fake LE keyboard).
+  Vendor hooks on the fake controller: 0xFCF0 phone pushes a file, 0xFCF1 headset volume, 0xFCF2 keyboard types.
+  lx-net `bt.rs` (owned): RFCOMM, TIOCOUTQ/MSG_ERRQUEUE/SO_TIMESTAMPING, BT_SECURITY getsockopt with key size.
+- New kernel files: `src/compat/linux/uhid.rs` (/dev/uhid 10:239 for bluetoothd's HID over GATT) and
+  `uhid_xlate.rs` (pure; uses usb-driver's `hid.rs` by `#[path]`, so a change there must still build in the kernel
+  and in tests/host-w25-t).
+- Shared files:
+  - `src/ipc/protocol.rs`: block "w25-t" (BT_K_RFCOMM 3).
+  - `src/compat/linux/mod.rs` (`uhid`, `uhid_xlate` after rfkill), `chardev.rs` (10:239 open, `// w25-t`),
+    `devices.rs` (`uhid_node`: /dev/uhid 0600 root, /sys/devices/virtual/misc/uhid, /sys/class/misc/uhid,
+    /sys/dev/char/10:239).
+  - `tests/host-t28/src/lib.rs`: stub `uhid` module (MINOR, RDEV, open -> error) for chardev.rs.
+  - `tests/host-w24-t`: lib.rs includes smp/smpcrypto/lepeer, Cargo `p256`; `pairing_fails_for_absent_device` now
+    expects CONNECT_FAILED for the LE sensor (LE pairing exists now).
+  - `userland/hydra-logind/hydra-session` (shared with 25-S): `start_bluetoothd` only: the lock records the boot
+    (`boot` = boot_id) and a lock of another boot is stale (/run outlives reboots on Hydra; bluetoothd did not start
+    after a restart); takeovers judged under `/run/bluetooth/hydra-supervisor.take` (the move-and-put-back could give
+    two supervisors; a stale .take is cleared and that start goes on). Review 2: the stale .take is claimed by `mv`
+    to `.take.<pid>` first (one winner); a lock without `boot` (old script) is stale when its pid file predates
+    this boot (mtime < now - uptime - 5).
+  - `userland/drivers/usb-driver/src/hid.rs` (review 1, m6): `lo.saturating_add(i)`, `MAX_FIELDS` 1024, Push depth
+    32 (descriptors from /dev/uhid are untrusted).
+- Deploy: new kernel + drivers; rerun `tools/bluetooth/install-bluetooth.sh` (adds bluez-obexd,
+  libspa-0.2-bluetooth, WirePlumber drop-in `/etc/wireplumber/wireplumber.conf.d/90-hydra-bluetooth.conf`,
+  and the session-bus override `/usr/local/share/dbus-1/services/org.bluez.obex.service` starting obexd through
+  the wrapper `/usr/lib/hydra-bluetooth/obexd`: without irmc/pbap while evolution-source-registry is missing).
+- New host tests: `tests/host-w25-t` (cargo test, in host_tests_all); `tools/bluetooth/test-bluetooth-scripts.sh`
+  (root, WSL ok) gained the lock cases.
+## w25-l
+
+Live session copied into RAM (wave 15 group 15-R's feature; audit, background copy, notice, VM test).
+Design and measurements: `docs/live-toram.md`.
+
+- Shared files changed:
+  - `src/compat/linux/devices.rs`: `refresh_toram()` (uefi only, `// w25-l` markers) rewrites
+    `/run/hydra/toram`; it is called by `fs::toram::follow` while a background copy runs.
+  - `src/fs/zfs/fsproto.rs`: `TORAM_MODE_PARTIAL`, `TS_BACKGROUND`, `TS_DONE_MS` (`wave25 GL`).
+- Full mode now copies in the background after zfs-server registers; boot word `toram_wait`
+  copies before the desktop, as 15-R did. Install mode is unchanged (before the desktop).
+- `userland/hydra-live/hydra-live-hint` stays running during a background copy and sends the
+  Plasma notification "You can now remove the USB stick".
+- VM test: `tools/live-toram/toram_vm.sh` (stick image under /opt/u2604/tmp only).
+- Review 1: `devices.rs` `Tree::file_bytes_replace` (w25-l markers) writes `/run/hydra/toram`
+  as `.toram.new` + rename, both at boot (`boot_flag_files`) and on refresh; host-t28's fake
+  got `rename` and a settable `fs::toram` stub (`tests/devices_toram.rs`). `fsproto.rs`:
+  `TS_STICK_GONE`. usb-driver (`storage.rs` `readopt_pool`, `main.rs` field `pool_part`): the
+  pool view goes back to a re-inserted stick with the same pool partition GUID and size.
+  `tools/build-image/toram-list.sh`: desktop paths for install mode (next stick build).
+- Review 2: `src/task/supervisor.rs` `usb_args()` adds the word `live` on a live stick boot
+  (`bootdisk::live_stick`); usb-driver re-adopts a pulled pool stick only then, with the same
+  partition GUID, size and serial (`identity.rs` `PoolStick`, `may_readopt`; host-w16-m test).
+  `fsproto.rs`: `TS_STICK_ID` (152): zfs-server's `toram::stick_id` (label + uberblock ring
+  hash) for a restarted server. `devices.rs` `file_bytes_replace`: on a failed write or
+  rename, `.toram.new` is unlinked and the file written in place. `toram-list.sh`: gdbus,
+  notify-send, PyQt6 QtDBus.
+- Merge: the lead should run IREP (installer e2e) as usual; 25-L ran the installer after a stick
+  pull in `toram_vm.sh INSTALL=1` instead (IREP writes into E:\os\scratch).

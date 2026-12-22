@@ -236,6 +236,14 @@ pub fn blind_backoff(n: u8) -> u64 {
 /// Review 2 M-A: an unchanged `wifi.conf` whose passphrase was refused is tried again after
 /// this long (a forged refusal cannot disable it for good).
 pub const CONF_RETRY_MS: u64 = 30 * 60 * 1000;
+
+// w25-w begin
+/// Status code 53: invalid PMKID (IEEE 802.11-2020 Table 9-50).
+pub const STATUS_INVALID_PMKID: u16 = 53;
+/// A join whose cached PMKSA the access point did not take is tried again (with SAE) after
+/// this many ms.
+pub const PMKSA_REJOIN_MS: u64 = 200;
+// w25-w end
 // w22-f end
 
 pub struct Link {
@@ -344,6 +352,85 @@ pub struct Link {
     /// SA Queries answered and started.
     pub pmf_n: PmfCounters,
     // w24-w end
+    // w25-w begin
+    /// PMKSA caching (`pmksa.rs`): the PMKs of finished SAE joins.
+    pub pmksa: crate::pmksa::Cache,
+    /// Knob `no-pmksa` (boot word `rtwnopmksa`): every SAE join runs SAE.
+    pub no_pmksa: bool,
+    /// The join under way uses a cached PMKSA: the access point and the PMKID.
+    pmksa_join: Option<([u8; 6], [u8; 16])>,
+    /// The PMKID of the last SAE exchange and when it finished (for the cache).
+    sae_pmkid: Option<([u8; 16], u64)>,
+    /// The current link came from a cached PMKSA (SAE skipped).
+    pub pmksa_used: bool,
+    /// Joins with a cached PMKSA that worked, and those the access point did not take.
+    pub pmksa_hits: u32,
+    pub pmksa_misses: u32,
+    /// Roaming (`roam.rs`): its timers and counts, knob `no-roam` (boot word `rtwnoroam`).
+    pub roam: crate::roam::Roam,
+    pub no_roam: bool,
+    /// The background scan under way.
+    pub bg: Option<Bg>,
+    /// What the background scans heard.
+    pub roam_table: Table,
+    /// Ethernet frames for the access point while off its channel (sent when back).
+    held: VecDeque<Vec<u8>>,
+    /// A roam is under way: the generation the new association keeps (net-server: the
+    /// same network, no fresh DHCP lease).
+    roaming: Option<u32>,
+    /// w25-w review 1: our address and the gateway from the last DHCP ACK net-server got
+    /// on this network (snooped: nothing else of it is kept).
+    pub lease: Option<Lease>,
+    /// Review 2: the transaction IDs of the last DHCP requests net-server sent (an ACK is
+    /// taken only for one of them).
+    dhcp_xids: [u32; 4],
+    dhcp_xid_next: usize,
+    /// After a roam: the gateway asked with ARP ([`ArpCheck`]); no answer means another
+    /// network behind the same SSID (an extender on its own subnet): a new generation.
+    pub arp_check: Option<ArpCheck>,
+    /// The firmware's leisure power save (`lps.rs`, knob `lps`).
+    pub lps: crate::lps::Lps,
+    /// Bluetooth shares the antenna with TDMA slots now (`coex.rs`): no LPS then (rtw88
+    /// leaves LPS for the native TDMA of the shared-antenna tables).
+    pub coex_tdma: bool,
+    /// Bluetooth coexistence's run-time state (`coex.rs`).
+    pub coex: crate::coex::Coex,
+    // w25-w end
+}
+
+/// w25-w review 1: what a snooped DHCP ACK said: our address, the gateway, and (review 2)
+/// the gateway's MAC address once known: the ACK's Ethernet source when the gateway sent it
+/// itself, or the sender of an ARP packet from the gateway's address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub ip: [u8; 4],
+    pub gw: [u8; 4],
+    pub gw_mac: Option<[u8; 6]>,
+}
+
+/// w25-w review 1: the gateway check after a roam: ARP requests sent, the next one, the
+/// end of the wait (from the first request).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ArpCheck {
+    pub sent: u8,
+    pub next: u64,
+    pub until: u64,
+}
+
+/// ARP requests of the gateway check, [`ARP_EVERY_MS`] apart; no answer [`ARP_WAIT_MS`]
+/// after the first: a fresh DHCP lease.
+pub const ARP_TRIES: u8 = 3;
+pub const ARP_EVERY_MS: u64 = 300;
+pub const ARP_WAIT_MS: u64 = 1000;
+
+/// w25-w: a background scan (roaming): the channels, the next one, the channel the radio
+/// is on now if not at home, until when (ms).
+#[derive(Clone, Debug)]
+pub struct Bg {
+    pub chans: Vec<u8>,
+    pub i: usize,
+    pub off: Option<u8>,
+    pub until: u64,
 }
 
 // w24-w begin
@@ -549,6 +636,26 @@ impl Link {
             sa_ids: Vec::new(),
             chip_mic_logged: false,
             pmf_n: PmfCounters::default(),
+            pmksa: crate::pmksa::Cache::default(),
+            no_pmksa: false,
+            pmksa_join: None,
+            sae_pmkid: None,
+            pmksa_used: false,
+            pmksa_hits: 0,
+            pmksa_misses: 0,
+            roam: crate::roam::Roam::default(),
+            no_roam: false,
+            bg: None,
+            roam_table: Table::default(),
+            held: VecDeque::new(),
+            roaming: None,
+            lease: None,
+            dhcp_xids: [0; 4],
+            dhcp_xid_next: 0,
+            arp_check: None,
+            lps: crate::lps::Lps::default(),
+            coex_tdma: false,
+            coex: crate::coex::Coex::default(),
         }
     }
 
@@ -611,8 +718,74 @@ impl Link {
     }
     // w24-w end
 
+    // w25-w begin
+    /// A join with a cached PMKSA ended before the port opened (`code`: the access point's
+    /// status or reason, 53 = invalid PMKID): the entry goes, SAE runs next. `false` if the
+    /// join did not use the cache.
+    fn pmksa_miss(&mut self, code: u16, why: &str) -> bool {
+        if self.authorized_at != 0 {
+            return false;
+        }
+        let Some((bssid, _)) = self.pmksa_join.take() else { return false };
+        // review 1 (major): a roam that ends here is over; the next join is a new association
+        // (a new generation: a fresh DHCP lease), and roaming and LPS are not held back
+        self.roaming = None;
+        self.sta.reassoc_from = None;
+        self.arp_check = None;
+        // review 1: the first failure keeps the entry for one more try (one forged status 53,
+        // refusal or PMKID does not cost the cache); the second drops it
+        // (review 2: without the passphrase's SSID, every entry of the access point goes)
+        let dropped = match self.psk.as_ref().map(|p| p.ssid.clone()) {
+            Some(ssid) => self.pmksa.strike(&bssid, &ssid),
+            None => {
+                self.pmksa.remove_bssid(&bssid);
+                true
+            }
+        };
+        self.pmksa_misses += 1;
+        self.rejoin_ms = Some(PMKSA_REJOIN_MS);
+        let t = if code == STATUS_INVALID_PMKID {
+            String::from("the access point does not know our cached PMKSA (status 53, invalid PMKID)")
+        } else if code != 0 {
+            format!("{} (802.11 code {}) with a cached PMKSA", why, code)
+        } else {
+            format!("{} (cached PMKSA)", why)
+        };
+        if dropped {
+            self.log.push(format!("not connected: {}: dropped from the cache, joining with a full SAE next", t));
+        } else {
+            self.log.push(format!("not connected: {}: kept for one more try with the cached PMKSA (dropped if that fails too)", t));
+        }
+        self.last_error = t;
+        true
+    }
+
+    /// The port opened after an SAE join: a fresh exchange's PMKSA goes into the cache, a
+    /// cached one counts as a hit.
+    fn pmksa_done(&mut self, now: u64) {
+        if let Some((bssid, _)) = self.pmksa_join.take() {
+            if let Some(ssid) = self.psk.as_ref().map(|p| p.ssid.clone()) {
+                self.pmksa.good(&bssid, &ssid);
+            }
+            self.pmksa_used = true;
+            self.pmksa_hits += 1;
+            self.log.push(String::from("PMKSA caching: the access point took our cached PMKID (no SAE needed)"));
+            return;
+        }
+        if self.no_pmksa {
+            return;
+        }
+        let (Some((pmkid, at)), Some(mut pmk), Some(b), Some(p)) = (self.sae_pmkid.take(), self.sae_pmk, self.sta.bss.as_ref(), self.psk.as_ref()) else { return };
+        let t = crate::pmksa::tag(&p.pmk);
+        let (bssid, ssid) = (b.bssid, b.ssid().to_vec());
+        self.pmksa.add(bssid, &ssid, t, &pmk, &pmkid, at.min(now));
+        wipe(&mut pmk);
+    }
+    // w25-w end
+
     /// w22-f: the PMK for network `ssid` (the old one wiped).
     pub fn set_psk(&mut self, ssid: &[u8], pmk: &[u8; 32]) {
+        self.pmksa.forget_other(ssid, &crate::pmksa::tag(pmk)); // w25-w: a new password
         self.psk = Some(Psk { ssid: ssid.to_vec(), pmk: *pmk, password: None, psk_ok: true });
         self.need_key = false;
         self.sae_failed = None; // w24-w: a new passphrase: SAE again
@@ -689,7 +862,10 @@ impl Link {
 
     /// w22-f: forgets the PMK (`wifi disconnect`).
     pub fn clear_psk(&mut self) {
-        self.psk = None;
+        // w25-w: the cached PMKSAs of the network go with its password
+        if let Some(p) = self.psk.take() {
+            self.pmksa.forget_ssid(&p.ssid);
+        }
     }
 
     /// w22-f: the port is open: associated, and for WPA2 the 4-way handshake finished.
@@ -718,6 +894,10 @@ impl Link {
     pub fn connect<B: Bus>(&mut self, chip: &mut Chip<B>, e: &Entry, now: u64) -> Result<(), String> {
         if self.sta.state != State::Idle {
             self.disconnect(chip, "joining another network");
+        }
+        // w25-w review 1: only roam_to's join is a roam (it set reassoc_from)
+        if self.sta.reassoc_from.is_none() {
+            self.roaming = None;
         }
         self.last_error.clear();
         // w22-f: open or WPA2-PSK, with the passphrase's PMK for this SSID
@@ -781,6 +961,29 @@ impl Link {
         let mut s = String::new();
         scan::ssid_text(&mut s, &e.bss.ssid[..e.bss.ssid_len as usize]);
         self.log.push(format!("joining {} ({}) on channel {}, signal {} dBm, {}", s, mac_text(&e.bss.bssid), ch, e.signal, sec.name()));
+        // w25-w: a cached PMKSA of this access point: open-system authentication and the
+        // PMKID in the association request, SAE skipped
+        self.pmksa_join = None;
+        self.sae_pmkid = None;
+        self.pmksa_used = false;
+        let cached = match (&sec, &self.psk) {
+            (Sec::Sae { .. }, Some(p)) if !self.no_pmksa => {
+                let t = crate::pmksa::tag(&p.pmk);
+                self.pmksa.get(&e.bss.bssid, e.bss.ssid(), &t, now).map(|c| (c.pmk, c.pmkid, c.at))
+            }
+            _ => None,
+        };
+        if let Some((mut pmk, pmkid, at)) = cached {
+            self.sta.rsn_ie = Some(eapol::rsn_ie_for(&sec, Some(&pmkid)));
+            self.sae_pmk = Some(pmk);
+            wipe(&mut pmk);
+            self.pmksa_join = Some((e.bss.bssid, pmkid));
+            self.sae_join = None;
+            self.log.push(format!("PMKSA cached for this access point ({} min old): SAE skipped, the PMKID goes in the association request", now.saturating_sub(at) / 60_000));
+            let ev = self.sta.join(e.bss.clone(), now);
+            self.handle(chip, ev, now);
+            return Ok(());
+        }
         // w24-w: SAE first (the password element, our commit)
         let ev = if let Sec::Sae { h2e, .. } = sec {
             let rng = self.rng;
@@ -812,6 +1015,7 @@ impl Link {
 
     /// Leaves the network (`wifi disconnect`, the adapter going, another network).
     pub fn disconnect<B: Bus>(&mut self, chip: &mut Chip<B>, why: &str) {
+        self.roaming = None; // w25-w
         let was = self.sta.state;
         let ev = self.sta.leave();
         // (the deauthentication goes out before the queues close)
@@ -843,6 +1047,11 @@ impl Link {
         self.pairwise_at = 0;
         self.tx_pn = 1;
         self.authorized_at = 0;
+        // w25-w: out of LPS first, the pages are this association's
+        self.lps_off(chip);
+        self.lps.pages = false;
+        self.lps.at = 0;
+        self.arp_check = None; // w25-w review 1
         if let Err(e) = chip.left() {
             self.log.push(format!("leaving: {}", e));
         }
@@ -851,6 +1060,9 @@ impl Link {
         self.rates = None;
         self.rx.clear();
         self.tx_rate = None;
+        // w25-w: a background scan ends with the link
+        self.bg = None;
+        self.held.clear();
     }
 
     fn handle<B: Bus>(&mut self, chip: &mut Chip<B>, ev: Vec<Event>, now: u64) {
@@ -859,7 +1071,16 @@ impl Link {
                 Event::Send(f) => self.send_mgmt(chip, &f),
                 Event::Associated(a) => self.associated(chip, &a, now),
                 Event::Down(why, code) => {
+                    // w25-w: the access point did not take our cached PMKSA (status 53, a
+                    // refused open-system authentication, or the handshake failed): the
+                    // entry goes and SAE runs next, soon; nothing counts against the password
+                    if self.pmksa_miss(code, why) {
+                        self.down(chip);
+                        self.connected_at = 0;
+                        continue;
+                    }
                     let was = self.connected_at != 0;
+                    self.roaming = None; // w25-w
                     // w22-f: down during the 4-way handshake after our message 2: the access
                     // point did not take our MIC (the passphrase)
                     let mid = self.sup.as_ref().filter(|s| !s.authorized && s.sent_msg2).map(|s| s.suspect);
@@ -885,6 +1106,8 @@ impl Link {
                 }
                 // w24-w begin
                 Event::SaeDone => {
+                    // w25-w: the PMKID for the cache
+                    self.sae_pmkid = self.sta.sae.as_ref().and_then(|x| x.keys.as_ref().map(|k| (k.pmkid, now)));
                     let k = self.sta.sae.as_ref().and_then(|x| x.keys.as_ref().map(|k| k.pmk));
                     let h2e = self.sta.sae.as_ref().is_some_and(|x| x.h2e);
                     if let Some(mut pmk) = k {
@@ -995,10 +1218,36 @@ impl Link {
         }
         self.rates = Some(r);
         self.counted = false; // w22-f (review 2 M-C)
-        self.generation = self.generation.wrapping_add(1);
+        // w25-w: a roam keeps the generation (the same network for net-server)
+        self.generation = match self.roaming.take() {
+            Some(g) if self.lease.is_some() => {
+                // review 1: is the gateway still there? (asked once the port is open)
+                self.arp_check = Some(ArpCheck::default());
+                g
+            }
+            Some(_) => {
+                // review 2: no lease seen to check the gateway with: not silently kept
+                self.log.push(String::from("roaming: no DHCP lease seen on this network to check the gateway with: a fresh DHCP lease after the roam"));
+                self.generation.wrapping_add(1)
+            }
+            None => {
+                self.lease = None;
+                self.generation.wrapping_add(1)
+            }
+        };
+        self.roam.joined(now);
         self.connected_at = now.max(1);
         self.seq = 0;
         self.seq_qos = 0;
+        // w25-w: LPS's reserved pages (only with knob `lps`: nothing changes without it)
+        if self.lps.enabled {
+            if let Some(b) = self.sta.bssid() {
+                match chip.lps_pages(a.aid, &b, &self.sta.me, band5) {
+                    Ok(()) => self.lps.pages = true,
+                    Err(e) => self.log.push(format!("LPS: reserved pages not written ({}): no power save on this link", e)),
+                }
+            }
+        }
         self.log.push(format!("connected: AID {}, {}{}, rate mask {:#x}", a.aid, if a.ht.is_some() { "HT20" } else { "legacy" }, if a.qos { ", QoS" } else { "" }, r.mask));
         // w22-f: WPA2: the 4-way handshake starts (the access point sends message 1)
         // w24-w: with SAE's PMK for WPA3, and AKM 8's handshake
@@ -1009,6 +1258,7 @@ impl Link {
                     let ie = self.sta.rsn_ie.clone().unwrap_or_else(|| eapol::rsn_ie_for(&sec, None));
                     let mut sp = Supplicant::new_for(&pmk, b.bssid, self.sta.me, ap, &sec, ie, now);
                     sp.ap_rsnxe = b.rsnxe; // w24-w review 1
+                    sp.cached_pmkid = self.pmksa_join.map(|j| j.1); // w25-w
                     self.sup = Some(sp);
                     wipe(&mut pmk);
                     self.log.push(format!("waiting for the 4-way handshake ({})", if sec.is_sae() { "WPA3-SAE, AKM 8" } else { "WPA2-PSK" }));
@@ -1075,6 +1325,7 @@ impl Link {
             }
             self.n.rx += 1;
             self.n.rx_bytes += f.len() as u64;
+            self.snoop(&f); // w25-w review 1
             if self.rx.len() >= RX_QUEUE {
                 self.rx.pop_front();
                 self.n.rx_dropped += 1;
@@ -1178,6 +1429,7 @@ impl Link {
                     if sec.is_sae() {
                         self.sae_bad_runs = 0;
                         self.pw_doubt = false;
+                        self.pmksa_done(now); // w25-w
                     }
                     // w24-w: the method and PMF in the log (the NUC test reads them)
                     let pmf = if sec.pmf() { format!(", PMF on (IGTK {})", self.keys.igtk.map_or(0, |k| k.0)) } else { String::from(", PMF off") };
@@ -1204,6 +1456,16 @@ impl Link {
                 }
                 eapol::Out::Fail(why, reason) => {
                     let (why, reason) = (*why, *reason);
+                    // w25-w: a cached PMKSA's handshake failed (message 1 names another PMKID,
+                    // no message 1, a MIC that does not check): SAE next
+                    if self.pmksa_join.is_some() && !self.sup.as_ref().is_some_and(|s| s.authorized) {
+                        let ev = self.sta.leave_with(reason);
+                        self.pmksa_miss(0, why);
+                        self.handle(chip, ev, now);
+                        self.down(chip);
+                        self.connected_at = 0;
+                        return;
+                    }
                     let mid = self.sup.as_ref().filter(|s| !s.authorized && s.sent_msg2).map(|s| s.suspect);
                     let ev = self.sta.leave_with(reason);
                     self.handle(chip, ev, now);
@@ -1351,6 +1613,14 @@ impl Link {
         if f.len() < 2 || self.sta.state == State::Idle {
             return;
         }
+        // w25-w: a background scan records every network heard
+        if self.bg.is_some() {
+            if let Some(b) = ieee80211::parse(f) {
+                if self.roam_table.entries.len() < scan::MAX_ENTRIES || self.roam_table.entries.iter().any(|e| e.bss.bssid == b.bssid) {
+                    self.roam_table.add(b, signal, chip.channel);
+                }
+            }
+        }
         match (f[0] >> 2) & 3 {
             0 => {
                 // w24-w: PMF's rules first
@@ -1462,6 +1732,16 @@ impl Link {
     /// An Ethernet frame from net-server at `now` (ms). `false`: dropped (not connected, bad
     /// frame, the chip refused it, TX stalled).
     pub fn send_eth<B: Bus>(&mut self, chip: &mut Chip<B>, eth: &[u8], now: u64) -> bool {
+        self.snoop_out(eth); // w25-w review 2
+        // w25-w: off the channel (background scan): held until the radio is back
+        if self.bg.as_ref().is_some_and(|b| b.off.is_some()) && self.authorized() {
+            if self.held.len() < crate::roam::HELD_MAX {
+                self.held.push_back(eth.to_vec());
+                return true;
+            }
+            self.n.tx_dropped += 1;
+            return false;
+        }
         if self.tx_stalled(now) {
             self.n.tx_dropped += 1;
             return false;
@@ -1503,10 +1783,362 @@ impl Link {
         }
     }
 
+    // w25-w begin: roaming
+    /// The background scan's next step, or a new one if due (`roam.rs`'s rules).
+    fn roam_work<B: Bus>(&mut self, chip: &mut Chip<B>, now: u64) {
+        if let Some(mut bg) = self.bg.take() {
+            if !self.authorized() {
+                self.held.clear();
+                return;
+            }
+            if now < bg.until {
+                self.bg = Some(bg);
+                return;
+            }
+            if bg.off.is_some() {
+                bg.off = None;
+                bg.i += 1;
+                bg.until = now + crate::roam::HOME_MS;
+                self.bg = Some(bg);
+                self.bg_home(chip, now);
+                return;
+            }
+            if bg.i < bg.chans.len() {
+                let ch = bg.chans[bg.i];
+                // (the access point buffers our frames while we are away)
+                if let Some(b) = self.sta.bssid() {
+                    let f = crate::sta::null_frame(&self.sta.me, &b, true);
+                    self.send_mgmt(chip, &f);
+                    // review 1: the Null frame (and what was queued before it) must have left
+                    // the chip before the radio leaves, as mac80211 flushes; bounded (100 ms):
+                    // if it did not leave, the access point may not know we sleep: no scan
+                    match chip.tx_drained(crate::roam::DRAIN_POLLS) {
+                        Ok(true) => {}
+                        r => {
+                            let why = match r {
+                                Err(e) => format!("{}", e),
+                                _ => String::from("the frames were not seen leaving the chip (bulk transfers finished, TX queues empty twice) in time"),
+                            };
+                            self.log.push(format!("roaming: background scan stopped before channel {}: {}", ch, why));
+                            let f = crate::sta::null_frame(&self.sta.me, &b, false);
+                            self.send_mgmt(chip, &f);
+                            while let Some(f) = self.held.pop_front() {
+                                self.send_eth(chip, &f, now);
+                            }
+                            self.roam.nothing(None, now);
+                            return;
+                        }
+                    }
+                }
+                if let Err(e) = chip.off_channel(ch) {
+                    self.log.push(format!("roaming: background scan of channel {} failed: {}", ch, e));
+                    self.bg = Some(Bg { off: None, until: now, i: bg.chans.len(), ..bg });
+                    self.bg_home(chip, now);
+                    return;
+                }
+                bg.off = Some(ch);
+                bg.until = now + crate::roam::DWELL_MS;
+                self.bg = Some(bg);
+                return;
+            }
+            self.roam_decide(chip, now);
+            return;
+        }
+        if self.no_roam || !self.authorized() || self.sa_query.is_some() || self.sae_fallback || self.roaming.is_some() {
+            return;
+        }
+        if !self.roam.due(self.sta.signal, now) {
+            return;
+        }
+        self.lps_off(chip); // (the firmware must not sleep while we are away)
+        self.roam.started(now);
+        self.roam_table.clear();
+        let chans = crate::roam::channels(self.channel);
+        self.log.push(format!("roaming: signal {} dBm is weak (at or below {} dBm): background scan of {} channels", self.sta.signal.unwrap_or(0), crate::roam::WEAK_DBM, chans.len()));
+        self.bg = Some(Bg { chans, i: 0, off: None, until: now });
+    }
+
+    /// Back on the link's channel after a background-scan channel: the TX queues open, the
+    /// Null frame without Power Management (the access point sends what it held), our held
+    /// frames.
+    fn bg_home<B: Bus>(&mut self, chip: &mut Chip<B>, now: u64) {
+        if let Err(e) = chip.home(self.channel) {
+            self.log.push(format!("roaming: back to channel {} failed: {}", self.channel, e));
+            self.disconnect(chip, "the radio did not come back from the background scan");
+            return;
+        }
+        if let Some(b) = self.sta.bssid() {
+            let f = crate::sta::null_frame(&self.sta.me, &b, false);
+            self.send_mgmt(chip, &f);
+        }
+        while let Some(f) = self.held.pop_front() {
+            self.send_eth(chip, &f, now);
+        }
+    }
+
+    /// The background scan is over: roam to a clearly better access point of the network,
+    /// if one was heard.
+    fn roam_decide<B: Bus>(&mut self, chip: &mut Chip<B>, now: u64) {
+        let (Some(b), Some(sec), Some(sig)) = (self.sta.bss.clone(), self.sec, self.sta.signal) else { return };
+        let (cand, best) = crate::roam::candidate(&self.roam_table, b.ssid(), &b.bssid, &sec, sig);
+        let Some(e) = cand.map(|e| Entry { bss: e.bss.clone(), signal: e.signal, tuned: e.tuned, frames: e.frames }) else {
+            self.roam.nothing(best, now);
+            self.log.push(format!(
+                "roaming: no clearly better access point (ours {} dBm, {}; at least {} dB more needed); next background scan in {} s",
+                sig,
+                best.map_or(String::from("no other one of the network heard"), |x| format!("the best other {} dBm", x)),
+                crate::roam::HYSTERESIS_DB,
+                self.roam.interval / 1000
+            ));
+            return;
+        };
+        self.roam_to(chip, &e, now);
+    }
+
+    /// Moves the link to `e` (same network): deauthentication from the current access
+    /// point, a reassociation request to the new one (SAE or its cached PMKSA first for
+    /// WPA3), the 4-way handshake; net-server keeps its lease (same generation).
+    pub fn roam_to<B: Bus>(&mut self, chip: &mut Chip<B>, e: &Entry, now: u64) {
+        let Some(old) = self.sta.bssid() else { return };
+        let g = self.generation;
+        let sig = self.sta.signal.unwrap_or(0);
+        self.log.push(format!("roaming: {} ({} dBm) to {} ({} dBm) on channel {}", mac_text(&old), sig, mac_text(&e.bss.bssid), e.signal, channel_of(e)));
+        let ev = self.sta.leave();
+        self.handle(chip, ev, now);
+        self.down(chip);
+        self.connected_at = 0;
+        self.roam.roamed(old, e.bss.bssid, now);
+        self.roaming = Some(g);
+        self.sta.reassoc_from = Some(old);
+        if self.connect(chip, e, now).is_err() {
+            self.roaming = None;
+            self.sta.reassoc_from = None;
+            self.rejoin_ms = Some(500);
+        }
+    }
+
+    /// review 1: a frame for net-server: a DHCP ACK to us (our address, the router) or the
+    /// gateway's ARP answer while [`Link::arp_check`] waits. Review 2: the ACK must answer
+    /// one of net-server's requests (its xid), and the answer must come from the gateway's
+    /// MAC address (when known) and be addressed to ours.
+    fn snoop(&mut self, f: &[u8]) {
+        if f.len() < 14 {
+            return;
+        }
+        let src: [u8; 6] = f[6..12].try_into().unwrap_or([0; 6]);
+        match u16::from_be_bytes([f[12], f[13]]) {
+            0x0800 => {
+                let Some(a) = dhcp_ack(&f[14..], &self.sta.me) else { return };
+                if a.xid == 0 || !self.dhcp_xids.contains(&a.xid) {
+                    return;
+                }
+                let gw_mac = (a.server == a.gw && src[0] & 1 == 0).then_some(src);
+                self.lease = Some(Lease { ip: a.ip, gw: a.gw, gw_mac });
+            }
+            0x0806 => {
+                let a = &f[14..];
+                if a.len() < 28 || a[..6] != [0, 1, 8, 0, 6, 4] {
+                    return;
+                }
+                let Some(l) = self.lease.as_mut() else { return };
+                let sha: [u8; 6] = a[8..14].try_into().unwrap_or([0; 6]);
+                if a[14..18] != l.gw || sha != src || sha[0] & 1 != 0 {
+                    return;
+                }
+                // (any ARP packet of the gateway's, before a check: its MAC address)
+                if l.gw_mac.is_none() && self.arp_check.is_none() {
+                    l.gw_mac = Some(sha);
+                    return;
+                }
+                // (the answer to our probe: a reply from the gateway's MAC to ours)
+                let reply = a[6..8] == [0, 2] && a[18..24] == self.sta.me;
+                if self.arp_check.is_some() && reply && l.gw_mac.is_none_or(|m| m == sha) {
+                    let gw = l.gw;
+                    l.gw_mac = Some(sha);
+                    self.arp_check = None;
+                    self.log.push(format!("roaming: the gateway {} answered: the same network, the DHCP lease stays", ip_text(&gw)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// review 2: a frame from net-server: a DHCP request's transaction ID is remembered.
+    fn snoop_out(&mut self, f: &[u8]) {
+        if f.len() >= 14 && f[12..14] == [0x08, 0x00] {
+            if let Some(x) = dhcp_request_xid(&f[14..], &self.sta.me) {
+                self.dhcp_xids[self.dhcp_xid_next % 4] = x;
+                self.dhcp_xid_next = (self.dhcp_xid_next + 1) % 4;
+            }
+        }
+    }
+
+    /// review 1: the gateway check after a roam (once the port is open). Review 2: an RFC
+    /// 5227 probe (sender address 0.0.0.0), so no neighbour's cache learns anything from
+    /// it, and the old address is not announced on what may be another network.
+    fn arp_work<B: Bus>(&mut self, chip: &mut Chip<B>, now: u64) {
+        let (Some(mut c), Some(l)) = (self.arp_check, self.lease) else { return };
+        if !self.authorized() {
+            return;
+        }
+        if c.sent > 0 && now >= c.until {
+            self.arp_check = None;
+            self.lease = None;
+            self.generation = self.generation.wrapping_add(1);
+            self.log.push(format!("roaming: the gateway {} did not answer ARP after the roam: another network behind this SSID? a fresh DHCP lease", ip_text(&l.gw)));
+            return;
+        }
+        if c.sent < ARP_TRIES && now >= c.next {
+            let mut e = Vec::with_capacity(42);
+            // (to the gateway's MAC address when known, else broadcast)
+            e.extend_from_slice(&l.gw_mac.unwrap_or([0xff; 6]));
+            e.extend_from_slice(&self.sta.me);
+            e.extend_from_slice(&[0x08, 0x06, 0, 1, 8, 0, 6, 4, 0, 1]);
+            e.extend_from_slice(&self.sta.me);
+            e.extend_from_slice(&[0; 4]);
+            e.extend_from_slice(&[0; 6]);
+            e.extend_from_slice(&l.gw);
+            self.send_eth(chip, &e, now);
+            if c.sent == 0 {
+                c.until = now + ARP_WAIT_MS;
+            }
+            c.sent += 1;
+            c.next = now + ARP_EVERY_MS;
+            self.arp_check = Some(c);
+        }
+    }
+
+    /// The `pmksa:` line of `wifi status` (WPA3 links; no key material).
+    pub fn pmksa_text(&self, s: &mut String) {
+        if !self.sec.is_some_and(|x| x.is_sae()) {
+            return;
+        }
+        let _ = writeln!(s, "pmksa: {}; {} cached, {} joins without SAE, {} not taken by the access point{}", if self.no_pmksa { "off (no-pmksa)" } else if self.pmksa_used { "this link uses a cached PMKSA (SAE skipped)" } else { "this link ran SAE" }, self.pmksa.len(), self.pmksa_hits, self.pmksa_misses, if self.no_pmksa { "" } else { " (12 h lifetime)" });
+    }
+
+    /// Bluetooth coexistence's watchdog (every 2 s, as rtw88's): Bluetooth's scoreboard, the
+    /// link's band and traffic choose the antenna's mode (`coex.rs`).
+    fn coex_work<B: Bus>(&mut self, chip: &mut Chip<B>, now: u64) {
+        if self.coex.at != 0 && now < self.coex.at + crate::lps::WATCHDOG_MS {
+            return;
+        }
+        self.coex.at = now.max(1);
+        let busy = self.n.tx.saturating_sub(self.coex.tx_at) > crate::lps::THRESHOLD || self.n.rx.saturating_sub(self.coex.rx_at) > crate::lps::THRESHOLD;
+        self.coex.tx_at = self.n.tx;
+        self.coex.rx_at = self.n.rx;
+        let Ok(bt) = crate::coex::bt_on(&mut chip.hw) else { return };
+        if bt != self.coex.bt_on {
+            self.log.push(format!("coex: Bluetooth is {} (its scoreboard)", if bt { "on" } else { "off" }));
+        }
+        self.coex.bt_on = bt;
+        let m = crate::coex::choose(bt, self.coex.wifi_only, chip.p.efuse.share_ant, self.authorized(), self.channel, busy);
+        if m == self.coex.mode {
+            return;
+        }
+        if m.tdma() {
+            self.lps_off(chip);
+        }
+        match chip.coex_apply(m) {
+            Ok(()) => {
+                self.coex.mode = m;
+                self.coex.changes += 1;
+                self.coex_tdma = m.tdma();
+                self.log.push(format!("coex: antenna {}", m.name()));
+            }
+            Err(e) => self.log.push(format!("coex: setting the antenna failed: {}", e)),
+        }
+    }
+
+    /// The `coex:` line of `wifi status`.
+    pub fn coex_text(&self, s: &mut String) {
+        let c = &self.coex;
+        let _ = writeln!(s, "coex: {}{}; {} changes", c.mode.name(), if c.wifi_only { " (knob coex-wifi-only)" } else if c.bt_on { "" } else { "" }, c.changes);
+    }
+
+    /// The LPS watchdog (`lps.rs`): in when the link is quiet, out when busy or not allowed.
+    fn lps_work<B: Bus>(&mut self, chip: &mut Chip<B>, now: u64) {
+        if !self.lps.enabled {
+            return;
+        }
+        let why = if !self.authorized() {
+            "not associated"
+        } else if self.bg.is_some() || self.roaming.is_some() {
+            "background scan or roam"
+        } else if self.coex_tdma {
+            "Bluetooth shares the antenna (TDMA)"
+        } else if now.saturating_sub(self.sta.last_beacon) > 1000 || self.sa_query.is_some() {
+            "beacons missed"
+        } else {
+            ""
+        };
+        match self.lps.watchdog(now, self.n.tx, self.n.rx, why.is_empty(), why) {
+            crate::lps::Step::Enter => match chip.lps_enter() {
+                Ok(()) => {
+                    self.lps.active = true;
+                    self.lps.enters += 1;
+                    if self.lps.enters == 1 {
+                        self.log.push(String::from("LPS: the firmware's power save is on (radio off between beacons while the link is quiet)"));
+                    }
+                }
+                Err(e) => self.log.push(format!("LPS: entering failed: {}", e)),
+            },
+            crate::lps::Step::Leave => self.lps_off(chip),
+            crate::lps::Step::Nothing => {}
+        }
+    }
+
+    /// Out of LPS now (if in).
+    pub fn lps_off<B: Bus>(&mut self, chip: &mut Chip<B>) {
+        if !self.lps.active {
+            return;
+        }
+        self.lps.active = false;
+        self.lps.leaves += 1;
+        match chip.lps_leave() {
+            Ok(true) => {}
+            Ok(false) => {
+                self.lps.leave_warnings += 1;
+                self.log.push(String::from("LPS: the firmware did not leave power save in 100 ms (REG_TCR cleared by the driver)"));
+            }
+            Err(e) => self.log.push(format!("LPS: leaving failed: {}", e)),
+        }
+    }
+
+    /// The `lps:` line of `wifi status`.
+    pub fn lps_text(&self, s: &mut String) {
+        let l = &self.lps;
+        if !l.enabled {
+            let _ = writeln!(s, "lps: off (boot word rtwlps or knob lps turns it on)");
+            return;
+        }
+        let _ = writeln!(s, "lps: {}; entered {} times, left {} times{}", if l.active { String::from("on (radio off between beacons)") } else if l.why_not.is_empty() { String::from("awake") } else { format!("awake: {}", l.why_not) }, l.enters, l.leaves, if l.leave_warnings > 0 { format!(", {} slow leaves", l.leave_warnings) } else { String::new() });
+    }
+
+    /// The `roam:` line of `wifi status`.
+    pub fn roam_text(&self, s: &mut String, now: u64) {
+        let r = &self.roam;
+        let mut l = if self.no_roam { String::from("off (no-roam)") } else { format!("below {} dBm, {} dB better needed", crate::roam::WEAK_DBM, crate::roam::HYSTERESIS_DB) };
+        let _ = write!(l, "; {} background scans, {} roams", r.scans, r.roams);
+        if let Some((at, from, to)) = r.last {
+            let _ = write!(l, " (last {} s ago, {} to {})", now.saturating_sub(at) / 1000, mac_text(&from), mac_text(&to));
+        }
+        if let Some(bg) = &self.bg {
+            let _ = write!(l, "; scanning ({} of {} channels)", bg.i, bg.chans.len());
+        } else if !self.no_roam && self.authorized() {
+            let _ = write!(l, "; next scan possible in {} s", r.next_scan.saturating_sub(now) / 1000);
+        }
+        let _ = writeln!(s, "roam: {}", l);
+    }
+    // w25-w end
+
     /// Timeouts: joining retries, beacon loss, the reorder windows.
     pub fn tick<B: Bus>(&mut self, chip: &mut Chip<B>, now: u64) {
         let ev = self.sta.tick(now);
         self.handle(chip, ev, now);
+        self.roam_work(chip, now); // w25-w
+        self.arp_work(chip, now); // w25-w review 1
+        self.coex_work(chip, now);
+        self.lps_work(chip, now);
         if self.reorder.waiting() {
             let f = self.reorder.timeouts(now);
             self.deliver(chip, f, now);
@@ -1709,6 +2341,11 @@ impl Link {
                     let _ = writeln!(s, "tx rate: {} (firmware's rate adaptation)", rate_name(r, g));
                 }
                 self.security_text(s, now); // w22-f
+                // w25-w
+                self.pmksa_text(s);
+                self.roam_text(s, now);
+                self.lps_text(s);
+                self.coex_text(s);
                 let n = &self.n;
                 let _ = writeln!(s, "traffic: sent {} frames ({} bytes, {} dropped), received {} frames ({} bytes, {} dropped, {} duplicates, {} protected ignored), {} beacons", n.tx, n.tx_bytes, n.tx_dropped, n.rx, n.rx_bytes, n.rx_dropped, n.rx_dups, n.protected, self.sta.beacons);
                 if self.sec.is_some_and(|x| x != Sec::Open) {
@@ -1725,3 +2362,98 @@ impl Link {
     }
 }
 // w21-w end
+// w25-w begin (review 1)
+fn ip_text(a: &[u8; 4]) -> String {
+    format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3])
+}
+
+/// A snooped DHCP ACK ([`dhcp_ack`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ack {
+    pub ip: [u8; 4],
+    pub gw: [u8; 4],
+    /// The packet's IPv4 source (the server, or the relay).
+    pub server: [u8; 4],
+    pub xid: u32,
+}
+
+/// The UDP payload of an unfragmented IPv4 packet from port `sport` to `dport` (review 2:
+/// header length at least 20, total length within the packet, the UDP length within it).
+fn udp_payload(p: &[u8], sport: u16, dport: u16) -> Option<(&[u8], [u8; 4], [u8; 4])> {
+    if p.len() < 20 || p[0] >> 4 != 4 || p[9] != 17 {
+        return None;
+    }
+    let ihl = (p[0] & 0xf) as usize * 4;
+    let total = u16::from_be_bytes([p[2], p[3]]) as usize;
+    // (no fragment: MF clear and offset 0)
+    if ihl < 20 || total < ihl + 8 || total > p.len() || u16::from_be_bytes([p[6], p[7]]) & 0x3fff != 0 {
+        return None;
+    }
+    let u = &p[ihl..total];
+    let ulen = u16::from_be_bytes([u[4], u[5]]) as usize;
+    if ulen < 8 || ulen > u.len() || u16::from_be_bytes([u[0], u[1]]) != sport || u16::from_be_bytes([u[2], u[3]]) != dport {
+        return None;
+    }
+    Some((&u[8..ulen], p[12..16].try_into().ok()?, p[16..20].try_into().ok()?))
+}
+
+/// The BOOTP part of a DHCP packet for hardware address `me` (`op` 1 request, 2 reply),
+/// with the magic cookie: the fixed part and its options.
+fn bootp<'a>(b: &'a [u8], op: u8, me: &[u8; 6]) -> Option<(&'a [u8], &'a [u8])> {
+    if b.len() < 240 || b[0] != op || b[1] != 1 || b[2] != 6 || b[28..34] != me[..] || b[236..240] != [99, 130, 83, 99] {
+        return None;
+    }
+    Some((&b[..240], &b[240..]))
+}
+
+/// Each DHCP option (`tag`, value) until the end option or the data's end (`None` if one
+/// runs past it).
+fn dhcp_options(mut o: &[u8], mut f: impl FnMut(u8, &[u8])) -> Option<()> {
+    while let Some(&t) = o.first() {
+        match t {
+            0 => {
+                o = &o[1..];
+                continue;
+            }
+            255 => return Some(()),
+            _ => {}
+        }
+        let n = *o.get(1)? as usize;
+        let v = o.get(2..2 + n)?;
+        f(t, v);
+        o = &o[2 + n..];
+    }
+    Some(())
+}
+
+/// An IPv4 packet that is a DHCP ACK (BOOTREPLY, server port 67 to client port 68, option
+/// 53 = 5) for hardware address `me`, with a usable router option. Review 2: the first
+/// router option counts; a router of 0.0.0.0, 255.255.255.255 or our own address, and a
+/// multicast or broadcast address for us, are refused.
+pub fn dhcp_ack(p: &[u8], me: &[u8; 6]) -> Option<Ack> {
+    let (b, server, _) = udp_payload(p, 67, 68)?;
+    let (fixed, opts) = bootp(b, 2, me)?;
+    let ip: [u8; 4] = fixed[16..20].try_into().ok()?;
+    let xid = u32::from_be_bytes(fixed[4..8].try_into().ok()?);
+    let (mut ack, mut router) = (false, None);
+    dhcp_options(opts, |t, v| match t {
+        53 if v.len() == 1 => ack = v[0] == 5,
+        3 if v.len() >= 4 && router.is_none() => router = Some([v[0], v[1], v[2], v[3]]),
+        _ => {}
+    })?;
+    let gw = router?;
+    let bad = |a: &[u8; 4]| *a == [0; 4] || *a == [255; 4] || (224..=239).contains(&a[0]);
+    if !ack || bad(&ip) || ip[0] >= 240 || bad(&gw) || gw == ip {
+        return None;
+    }
+    Some(Ack { ip, gw, server, xid })
+}
+
+/// The transaction ID of a DHCP request (BOOTREQUEST, client port 68 to server port 67)
+/// from hardware address `me`.
+pub fn dhcp_request_xid(p: &[u8], me: &[u8; 6]) -> Option<u32> {
+    let (b, _, _) = udp_payload(p, 68, 67)?;
+    let (fixed, _) = bootp(b, 1, me)?;
+    Some(u32::from_be_bytes(fixed[4..8].try_into().ok()?))
+}
+// w25-w end

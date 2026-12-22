@@ -46,6 +46,10 @@ pub trait Bus {
     fn delay_us(&mut self, us: u32);
     /// Sends the queued writes.
     fn flush(&mut self) -> Res<()>;
+    /// w25-w review 2: waits, at most `max_ms`, until every bulk OUT transfer queued so far
+    /// has finished on the bus (the controller reports it). `false`: some are still pending
+    /// (or the bus cannot tell), so the frames may not have reached the chip yet.
+    fn wait_out(&mut self, max_ms: u32) -> Res<bool>;
 }
 
 /// Register helpers over a [`Bus`] (Linux's `rtw_read*`, `rtw_write*`, `check_hw_ready`).

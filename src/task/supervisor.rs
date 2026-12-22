@@ -331,7 +331,7 @@ fn wifi_args() -> Option<Vec<String>> {
     (seen || asked).then(|| {
         let mut v = if late { alloc::vec![String::from("late-pause")] } else { Vec::new() };
         // w21-w: the station's test knobs for real hardware
-        for (word, arg) in [(&b"rtwnoampdu"[..], "no-ampdu"), (&b"rtwfixrate"[..], "fix-rate"), (&b"rtwlowpower"[..], "low-power"), (&b"rtwswcrypto"[..], "sw-crypto") /* w22-f */, (&b"rtwnosae"[..], "no-sae"), (&b"rtwnopmf"[..], "no-pmf") /* w24-w */] {
+        for (word, arg) in [(&b"rtwnoampdu"[..], "no-ampdu"), (&b"rtwfixrate"[..], "fix-rate"), (&b"rtwlowpower"[..], "low-power"), (&b"rtwswcrypto"[..], "sw-crypto") /* w22-f */, (&b"rtwnosae"[..], "no-sae"), (&b"rtwnopmf"[..], "no-pmf") /* w24-w */, (&b"rtwlps"[..], "lps"), (&b"rtwnoroam"[..], "no-roam"), (&b"rtwnopmksa"[..], "no-pmksa"), (&b"rtwcoexwonly"[..], "coex-wifi-only") /* w25-w */] {
             if crate::arch::bootopts::say(&[word]) {
                 v.push(String::from(arg));
             }
@@ -710,6 +710,11 @@ fn usb_args() -> Option<Vec<String>> {
         Some(a) => args.push(a),
         None if !service::is_online(ENDPOINT_BLOCK_DEV) => args.push(String::from("pool=usb")),
         None => {}
+    }
+    // w25-l review 2: a live stick boot (the driver gives a pulled and re-inserted stick its
+    // pool view back only then: an installed system's pool never moves to another disk)
+    if crate::arch::bootdisk::live_stick() {
+        args.push(String::from("live"));
     }
     if let Some(line) = service::msi_line(&dev) {
         args.push(alloc::format!("irq={}", line));

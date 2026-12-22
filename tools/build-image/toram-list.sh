@@ -23,6 +23,7 @@ progs=(
     /usr/sbin/sfdisk /usr/sbin/mkfs.fat /usr/bin/mtools /usr/bin/zstd /usr/bin/efibootmgr
     /usr/bin/lsblk /usr/sbin/blockdev /usr/bin/dbus-send /usr/bin/systemctl
     /usr/bin/bash /usr/bin/dash /usr/bin/env
+    /usr/bin/gdbus /usr/bin/notify-send
 )
 # Python's own library (the modules it reads, and lib-dynload's extension modules)
 PYLIB=$(/usr/bin/python3 -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])' 2>/dev/null)
@@ -58,6 +59,12 @@ data=(
     "$ML/gconv/gconv-modules.cache" /usr/share/glvnd /usr/share/drirc.d /etc/xdg
     /usr/share/mime/mime.cache /usr/share/mime/globs2 /usr/share/mime/magic /usr/share/mime/aliases /usr/share/mime/subclasses
     /home/*/.config /home/*/.cache/fontconfig /home/*/.cache/mesa_shader_cache /usr/lib/pam.d
+    # wave25 GL review: what the desktop reads when the stick is pulled (Plasma's look at its
+    # .desktop files on the device change: KConfig spun on EIO for
+    # /usr/share/applications/org.kde.plasmashell.desktop and the screen froze; with these,
+    # 28 MiB, it went on in a VM run of 2026-12-22, docs/live-toram.md)
+    /usr/share/applications /usr/share/plasma /usr/share/dbus-1 /usr/share/knotifications6
+    /usr/share/kglobalaccel /usr/share/solid /usr/share/kservices6 /usr/share/kservicetypes6 /usr/share/desktop-directories
     $(for f in sans-serif sans-serif:bold monospace; do fc-match -f '%{file}\n' "$f"; done 2>/dev/null | xargs -r -n1 dirname | sort -u)
 )
 
@@ -85,9 +92,10 @@ elfs=()
 for p in "${progs[@]}"; do
     [ -e "$p" ] && echo "$p" && elfs+=("$p")
 done
-# PyQt6: the modules the installer imports (QtCore, QtGui, QtWidgets) and sip, not all of
+# PyQt6: the modules the installer imports (QtCore, QtGui, QtWidgets), the live hint's QtDBus
+# (its notifications after the pull; w25-l review 2) and sip, not all of
 # them (QtWebEngine alone would add hundreds of MiB)
-for f in /usr/lib/python3/dist-packages/PyQt6/{QtCore,QtGui,QtWidgets,sip}*.so; do
+for f in /usr/lib/python3/dist-packages/PyQt6/{QtCore,QtGui,QtWidgets,QtDBus,sip}*.so; do
     [ -e "$f" ] && echo "$f" && elfs+=("$f")
 done
 for f in "${loaded[@]}"; do

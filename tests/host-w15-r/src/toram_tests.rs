@@ -228,7 +228,7 @@ fn list_file_and_texts() {
     assert!(line(TORAM_ST_COPYING, Mode::Install, 1, 4).starts_with("Copying the installer"));
     assert_eq!(line(TORAM_ST_VERIFYING, Mode::Full, 3, 4), "Checking the copy in memory (75 %)");
     assert!(line(TORAM_ST_ACTIVE, Mode::Full, 0, 0).contains("remove the USB stick"));
-    assert!(line(TORAM_ST_ACTIVE, Mode::Install, 0, 0).contains("keep the USB stick"));
+    assert!(line(TORAM_ST_ACTIVE, Mode::Install, 0, 0).contains("USB stick must stay in"));
     assert!(line(TORAM_ST_FELL_BACK, Mode::Full, 0, 0).contains("from the USB stick"));
     assert_eq!(line(TORAM_ST_OFF, Mode::Off, 0, 0), "");
     assert_eq!(Mode::Full.code(), TORAM_MODE_FULL);
@@ -717,7 +717,8 @@ fn metadata_changes_stop_at_the_budget_and_every_commit_fits() {
 #[test]
 fn a_pulled_stick_fails_at_once_afterwards() {
     let _g = lock();
-    let stick = Stick::new();
+    // (review 2: a stick with a pool, so it is known again when back)
+    let (stick, _s) = stick_with_files();
     let ram = Ram::new();
     let mut d = ram.disk(false);
     // A stick shorter than the disk: a read past its end fails, but the stick answers, so
@@ -820,3 +821,7 @@ fn a_failure_asked_for_leaves_the_pool_on_the_stick() {
     let w = crate::fs::toram::zfs_words(true, b"toram=full toram_fail", 9000);
     assert_eq!(w, vec!["toram=full", "ram_mib=9000", "toram_fail=1"]);
 }
+
+// wave25 GL: the full copy in the background (its tests use the helpers above)
+#[path = "background_tests.rs"]
+mod background;

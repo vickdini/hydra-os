@@ -36,11 +36,19 @@ pub struct Model {
     pub hw_feature: [u8; 13],
     /// Fail every transfer after this many (error-path tests).
     pub fail_after: Option<usize>,
+    /// w25-w review 1: frames stay in the chip's TX queues (the free page counts at
+    /// `REG_FIFOPAGE_INFO_n + 2` never reach the reserved ones); otherwise they read as
+    /// drained at once.
+    pub tx_stuck: bool,
+    /// w25-w review 2: bulk OUT transfers never reported finished ([`Bus::wait_out`]).
+    pub out_pending: bool,
+    /// Calls of [`Bus::wait_out`].
+    pub out_waits: usize,
 }
 
 impl Model {
     pub fn new(efuse: Vec<u8>) -> Model {
-        let mut m = Model { regs: HashMap::new(), efuse, trace: Vec::new(), ddma: Vec::new(), pages: 0, fw_starts: true, hw_feature: [0; 13], fail_after: None };
+        let mut m = Model { regs: HashMap::new(), efuse, trace: Vec::new(), ddma: Vec::new(), pages: 0, fw_starts: true, hw_feature: [0; 13], fail_after: None, tx_stuck: false, out_pending: false, out_waits: 0 };
         // chip version: cut B (1), 1T1R; the MAC off (REG_CR reads 0xea); power poll bit
         m.set32(REG_SYS_CFG1, 1 << 12);
         m.set8(REG_CR, 0xea);
@@ -152,6 +160,13 @@ impl Bus for Model {
         for i in 0..len as u32 {
             b[i as usize] = self.get8(a + i);
         }
+        // w25-w review 1: the priority queues' free pages (16 bits, 2 bytes after the
+        // reserved count): all free unless `tx_stuck`
+        if len == 2 && [REG_FIFOPAGE_INFO_1, REG_FIFOPAGE_INFO_2, REG_FIFOPAGE_INFO_3, REG_FIFOPAGE_INFO_4].contains(&(a.wrapping_sub(2))) {
+            let rsvd = self.get8(a - 2) as u16 | (self.get8(a - 1) as u16) << 8;
+            let free = if self.tx_stuck { rsvd.wrapping_sub(1) } else { rsvd };
+            b[..2].copy_from_slice(&free.to_le_bytes());
+        }
         let v = u32::from_le_bytes(b);
         self.trace.push(Op::R(addr, len, v));
         Ok(v)
@@ -186,6 +201,12 @@ impl Bus for Model {
 
     fn flush(&mut self) -> Res<()> {
         Ok(())
+    }
+
+    fn wait_out(&mut self, _max_ms: u32) -> Res<bool> {
+        self.check_fail()?;
+        self.out_waits += 1;
+        Ok(!self.out_pending)
     }
 }
 

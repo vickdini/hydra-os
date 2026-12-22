@@ -1,0 +1,21 @@
+[package]
+name = "hydra_hosttests_w25_t"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 25-T's host unit tests (Bluetooth step 2): SDP records and continuation, the fake headset's AVDTP sink and AVRCP target through the host stack, RFCOMM framing and sessions, SMP (LE Secure Connections and legacy) and its crypto functions, ATT/GATT on LE links, the HID report translation behind /dev/uhid"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+p256 = { version = "0.13.2", default-features = false, features = ["arithmetic"] }
+ruzstd = { version = "0.7.3", default-features = false }
+
+# 25-T review 1 (m6): arithmetic on hostile input must not overflow, also in release test runs
+[profile.release]
+overflow-checks = true

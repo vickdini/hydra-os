@@ -1,0 +1,17 @@
+[package]
+name = "hydra_hosttests_w25_w"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 25-W's host unit tests: PMKSA caching (status 53 and PMKID fallbacks), roaming within a network (background scan, reassociation, hysteresis), country regulatory rules and TX power limits, the firmware's LPS (H2C and reserved pages), Bluetooth coexistence, the MSG_WIFI_INFO additions, at the chip seam of the RTL8821CU driver"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+ruzstd = { version = "0.7.3", default-features = false }
+p256 = { version = "0.13.2", default-features = false, features = ["arithmetic", "hash2curve", "expose-field"] }
