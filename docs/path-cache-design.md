@@ -970,6 +970,14 @@ Six minor findings of the first review, fixed:
      `chdir_in` checks it with a reference it lets go at once (`open_ref_gen` and
      `release`): a working directory holds no reference, as before. A refusal makes
      vfs-server forget the number and answer `ENOENT`.
+     Review 2: a refused chdir walks once more with the caches bypassed, as an open is made
+     again, and answers `ENOENT` only if that directory is refused too. `fchdir` sends no
+     generation: its descriptor holds the object, and an attribute cached from an older
+     generation must not fail it. Cost, accepted: the check is a reference taken and given
+     back. That costs nothing extra when the directory already has a held or lingering
+     reference (22-C; the given-back one lingers, so a repeated chdir is local). Otherwise it
+     costs one zfs-server request per newly entered directory. A check without a reference
+     would be a request as well (a `getattr`). chdir is rare next to stat and open.
    - **Mount roots** (`mount.rs` `hold_roots`) take an unchecked reference to the root of
      the resolved source. A source replaced between its resolve and the mount is mounted as
      the new object. That is the same answer as a resolve made a moment later, and both
