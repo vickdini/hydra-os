@@ -19,6 +19,11 @@
 //   mmap    open + mmap + the header read from the mapping
 //   openat2 openat2(dirfd, name, O_RDONLY, RESOLVE_NO_SYMLINKS) + read
 //   exec    execve of the name (each file is a script that exits with its name's number)
+//   fifo    (review 1) the names are FIFOs: a writer makes one under its temporary name, a
+//           keeper process opens it O_RDWR and writes 10+i bytes into it, then it is renamed
+//           over name i (the keeper of the FIFO it replaced is killed: that FIFO is freed);
+//           openers open(O_RDONLY|O_NONBLOCK) and ask FIONREAD: a count other than 0 (a
+//           FIFO whose keeper has not written yet) or 10+i is another name's FIFO: FAIL
 //   all     every mode above in turn (the default)
 // usage: reusestorm [dir] [seconds per mode] [mode]
 // Prints "REUSESTORM <mode> opens=N wrong=W ..." per mode, then "REUSESTORM ok" (exit 0)
@@ -31,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -124,6 +130,55 @@ static void writer(int dfd, int id, double secs, int unlinks) {
     _exit(0);
 }
 
+// A FIFO writer (mode fifo): every FIFO it makes is kept open (and filled with 10+i bytes)
+// by a keeper process of its own until the writer replaces the name again.
+static void fifo_writer(int dfd, int id, double secs) {
+    srand(getpid() * 7919 + id);
+    char tmp[32], name[32];
+    snprintf(tmp, sizeof tmp, "t%d", id);
+    pid_t keeper[NAMES] = {0};
+    double end = now() + secs;
+    while (now() < end) {
+        int i = rand() % NAMES;
+        name_of(i, name);
+        unlinkat(dfd, tmp, 0);
+        if (mkfifoat(dfd, tmp, 0644) != 0) continue;
+        __sync_add_and_fetch(&sh->made, 1);
+        int sync[2];
+        if (pipe(sync) != 0) continue;
+        pid_t k = fork();
+        if (k == 0) {
+            close(sync[0]);
+            int fd = openat(dfd, tmp, O_RDWR);
+            char b[16];
+            memset(b, 'f', sizeof b);
+            char ok = fd >= 0 && write(fd, b, 10 + i) == 10 + i;
+            write(sync[1], &ok, 1);
+            close(sync[1]);
+            for (;;) pause();
+        }
+        close(sync[1]);
+        char ok = 0;
+        if (k < 0 || read(sync[0], &ok, 1) != 1 || !ok) {
+            close(sync[0]);
+            if (k > 0) { kill(k, SIGKILL); waitpid(k, NULL, 0); }
+            continue;
+        }
+        close(sync[0]);
+        if (renameat(dfd, tmp, dfd, name) == 0) {
+            __sync_add_and_fetch(&sh->renames, 1);
+            if (keeper[i] > 0) { kill(keeper[i], SIGKILL); waitpid(keeper[i], NULL, 0); }
+            keeper[i] = k;
+        } else {
+            kill(k, SIGKILL);
+            waitpid(k, NULL, 0);
+        }
+    }
+    for (int i = 0; i < NAMES; i++)
+        if (keeper[i] > 0) { kill(keeper[i], SIGKILL); waitpid(keeper[i], NULL, 0); }
+    _exit(0);
+}
+
 static int read_hdr(int fd, char *buf) {
     long n = pread(fd, buf, HDR, 0);
     return n < 0 ? 0 : (int)n;
@@ -159,6 +214,22 @@ static void opener(int dfd, const char *dir, int id, double secs, const char *m)
             else if (code == 3 || code == 5) bad(i, -1, code);
             else if (code == 4 || code == 126 || code == 127) __sync_add_and_fetch(&sh->other, 1);
             else if (code != 10 + i) bad(i, code - 10, -1);
+            continue;
+        }
+        if (!strcmp(m, "fifo")) {
+            fd = openat(dfd, name, O_RDONLY | O_NONBLOCK);
+            __sync_add_and_fetch(&sh->opens, 1);
+            if (fd < 0) {
+                // (ENOENT fails the mode: a rename over a name is atomic, the name always exists)
+                long o = __sync_add_and_fetch(errno == ENOENT ? &sh->enoent : &sh->other, 1);
+                if (o <= 4) { printf("note: fifo n%d: errno %d\n", i, errno); fflush(stdout); }
+                continue;
+            }
+            int q = -1;
+            if (ioctl(fd, FIONREAD, &q) != 0) __sync_add_and_fetch(&sh->other, 1);
+            else if (q == 0) __sync_add_and_fetch(&sh->empty, 1);
+            else if (q != 10 + i) bad(i, q - 10, q);
+            close(fd);
             continue;
         }
         if (!strcmp(m, "rd") || !strcmp(m, "mmap")) {
@@ -228,7 +299,14 @@ static int run_mode(const char *m, double secs) {
     memset((void *)sh, 0, sizeof *sh);
     // Every name exists at the start (creat: always)
     char name[32], buf[HDR + 200];
-    for (int i = 0; i < NAMES; i++) {
+    int fifo = !strcmp(m, "fifo");
+    for (int i = 0; i < NAMES && fifo; i++) {
+        // (FIFOs from the start; no keeper: empty until a writer replaces them)
+        name_of(i, name);
+        unlinkat(dfd, name, 0);
+        mkfifoat(dfd, name, 0644);
+    }
+    for (int i = 0; i < NAMES && !fifo; i++) {
         name_of(i, name);
         int fd = openat(dfd, "t-init", O_WRONLY | O_CREAT | O_TRUNC, 0755);
         int n = content(i, -1, buf, sizeof buf);
@@ -243,7 +321,10 @@ static int run_mode(const char *m, double secs) {
     int k = 0;
     for (int w = 0; w < WRITERS; w++) {
         pid_t p = fork();
-        if (p == 0) writer(dfd, w, secs, unlinks);
+        if (p == 0) {
+            if (fifo) fifo_writer(dfd, w, secs);
+            writer(dfd, w, secs, unlinks);
+        }
         kids[k++] = p;
     }
     for (int o = 0; o < openers; o++) {
@@ -257,7 +338,7 @@ static int run_mode(const char *m, double secs) {
     fflush(stdout);
     int bad_ = sh->wrong != 0 || sh->opens == 0;
     // creat: a name always exists, so the open never creates and never fails with ENOENT
-    if (!strcmp(m, "creat") && sh->enoent != 0) bad_ = 1;
+    if ((!strcmp(m, "creat") || fifo) && sh->enoent != 0) bad_ = 1;
     close(dfd);
     return bad_;
 }
@@ -269,7 +350,7 @@ int main(int argc, char **argv) {
     sh = mmap(NULL, sizeof *sh, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (sh == MAP_FAILED) { printf("REUSESTORM FAILED: no shared memory\n"); return 1; }
     setvbuf(stdout, NULL, _IOLBF, 0);
-    const char *all[] = {"rd", "creat", "path", "mmap", "openat2", "exec"};
+    const char *all[] = {"rd", "creat", "path", "mmap", "openat2", "exec", "fifo"};
     int fails = 0;
     for (unsigned j = 0; j < sizeof all / sizeof all[0]; j++) {
         if (strcmp(mode, "all") && strcmp(mode, all[j])) continue;

@@ -837,7 +837,7 @@ kernel's own walk. The generation needs one extra word per message and no extra 
   attributes read right after must be of that object (`Backend::fresh`). If they are not
   (a cached name or attribute was older than the other, or the object was replaced between
   the two requests), the cache forgets the number and the walk looks the component up again
-  (`walk::RESTEP_MAX` = 8, then `ESTALE`; `STALE_WALKS`). The open answers
+  (`walk::RESTEP_MAX` = 8, then `ENOENT`, see 9.5; `STALE_WALKS`). The open answers
   `gen_of(node, attr)`, which is 0 for FUSE objects (numbered by their daemon).
 - **Made again.** A refused install comes back in two ways. Through `LX_FH_INSTALL`, it
   reaches vfs-server, which forgets the number and runs the open again
@@ -847,7 +847,7 @@ kernel's own walk. The generation needs one extra word per message and no extra 
   Linux's answer when the unlink wins.
 - **The kernel's own open** (`openat2`, `lx.vfs=kernel`): `vfs::open_path` takes the
   generation from the `getattr` after its resolve, checks it with `new_checked`, and retries
-  `ESTALE` 8 times. `O_TRUNC` now runs after the reference is taken, as on Linux.
+  the refusal of that reference 8 times (only that one, 9.5). `O_TRUNC` now runs after the reference is taken, as on Linux.
 - **The kernel's path cache** (22-C). A name entry's child word is `child | gen24 << 40`
   (children of 2^40 and above are not kept by name), and an attribute entry's word 10 holds
   gen24 at bits 40..63. A walk whose name entry and attribute entry disagree on the
@@ -873,6 +873,7 @@ kernel's own walk. The generation needs one extra word per message and no extra 
 follows its resolve. Its resolve and that `getattr` are two requests, so a reuse between
 them is not seen. This path is used by `openat2` and by the `lx.vfs=kernel` switch, not by
 plain `open`. vfs-server's walk has no such window: its name and attributes are compared.
+See 9.5 for why it stays.
 
 ### 9.3 Found on the way: a handle stash of another call
 
@@ -936,3 +937,74 @@ Tests:
     `a_stash_left_on_another_cpu_is_never_taken_later`.
   - `host-t29`: `a_planned_object_of_another_generation_is_not_run`.
 - The VM suite has `reusestorm` (5 s per mode) after `plusstorm`.
+
+### 9.5 Review 1
+
+Six minor findings of the first review, fixed:
+
+1. **The generation slot is taken first.** `forward_try` takes its `FH_GEN` slot right after
+   it decodes the answer, before `fh_desc` copies the path from user memory. That copy may
+   fault and move the thread to another CPU, which lost the slot and sent the call again
+   with `LX_CALL_NOCACHE`, so fanotify, ABAC and inotify saw the open twice.
+2. **The stash sweep reads before it writes.** `sweep_stashes` loads a CPU's stash owner and
+   tries the `compare_exchange` only when it is the thread, so the other CPUs' lines are
+   not taken exclusive on every forwarded call.
+3. **The kernel's own open.** `open_path` makes the open again only for the refusal of its
+   checked reference: `open_path_once` turns that `ESTALE` into an internal sentinel
+   (`STALE_OPEN`, never a call's answer). An `ESTALE` of a FUSE daemon or of another
+   request is the open's answer, unchanged. The generation still comes from the `getattr`
+   after the resolve: carrying it out of the resolve would need the ZFS client's lookup
+   cache (`fs/client.rs`) to keep generations. That file is another group's this wave. The
+   window of 9.2 stays (`openat2` and `lx.vfs=kernel` only).
+4. **Other calls that take an object by name.**
+   - **FIFOs.** A FIFO's buffer lives in lx-ipc, which kept it by object number alone, so
+     an open whose FIFO was replaced under its number could join another name's FIFO. Both
+     paths now carry the generation: vfs-server's redirect to lx-ipc has it in the tail
+     (`open.rs`, `gen_of`), and the kernel's `LX_KCALL_FIFO` has it in `args[2]`. lx-ipc
+     keeps FIFOs by `(ino, generation)` (`pipe.rs`; the persisted record has the
+     generation after the peer word, and older records read 0). A late open of a replaced
+     FIFO joins the old FIFO's buffer while that is still open somewhere (as on Linux, where
+     the open found the old inode), or else a buffer of its own; never the new FIFO's.
+     reusestorm `fifo` checks this.
+   - **chdir.** vfs-server's `enter` sends the generation in the descriptor. The kernel's
+     `chdir_in` checks it with a reference it lets go at once (`open_ref_gen` and
+     `release`): a working directory holds no reference, as before. A refusal makes
+     vfs-server forget the number and answer `ENOENT`.
+   - **Mount roots** (`mount.rs` `hold_roots`) take an unchecked reference to the root of
+     the resolved source. A source replaced between its resolve and the mount is mounted as
+     the new object. That is the same answer as a resolve made a moment later, and both
+     the mount and the resolve are by root, so this is left unchecked.
+   - **The page cache** (`mm.rs` `inode_object`) takes its reference for an object its
+     callers already hold: an open descriptor, or the `GenHold` of `execve`. That object
+     cannot be freed meanwhile, so it needs no check.
+5. **No `ESTALE` from path calls.** When vfs-server's walk has looked a component up
+   `RESTEP_MAX` times and found a replaced object every time, it answers `ENOENT`, as for a
+   name unlinked meanwhile. stat, access and the other path calls must not answer `ESTALE`.
+   Found while testing this: an object freed between the lookup and its `getattr` (a
+   rename over the name) made the walk answer `ENOENT` for a name that always existed,
+   because a rename is atomic. reusestorm saw this a few times per run in the modes without
+   unlinks. The walk now looks the name up again in that case too (`Backend::gone`; the
+   walker forgets the number, `STALE_WALKS`), within the same `RESTEP_MAX`. FUSE and tmpfs
+   objects keep their answer.
+6. **A bypassing walk repairs the cache.** A walk with `LX_CALL_NOCACHE` (the kernel refused
+   the handle of the first answer) compares what zfs-server answers with vfs-server's name
+   cache (`Cache::forget_if_stale`). An entry naming another object or generation, or a
+   negative entry for a name that exists, is forgotten together with what was cached under
+   the old object, and an attribute entry of another generation is forgotten too. A lost
+   invalidation then costs one refusal, not one on every open of the name.
+
+Tests: host-t30 `chdir_refuses_a_replaced_directory`; host-t26
+`a_refused_reference_makes_the_open_again`; host-w7-71
+`a_bypassing_walk_forgets_the_stale_entries_it_finds`, and
+`a_replaced_object_is_looked_up_again` now expects `ENOENT` and covers an object that vanishes
+before its `getattr`. lx-ipc's `pipe.rs` has no host
+build; reusestorm's `fifo` mode covers it in the VM. Items 1 and 2 depend on a thread moving
+CPU in the middle of a user copy, which the host harness cannot produce. They are covered
+by reusestorm's counters.
+
+reusestorm with the review-1 image (KVM, 2 CPUs, 10 s per mode): 0 wrong opens in every mode.
+`fifo` made 452,534 opens (2,083 found a FIFO before its keeper wrote, which is allowed). The
+rename-only modes (`creat`, `path`, `mmap`, `exec`, `fifo`) now see no `ENOENT` at all. Before
+the `Backend::gone` fix, `path`, `mmap`, `exec` and `fifo` each saw 1 to 6. Counters: 5656
+refused by the kernel's count and 3420 by the file server; made again 9077; given up 0.
+pcstorm passes.

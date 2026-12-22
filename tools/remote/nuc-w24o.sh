@@ -4,14 +4,14 @@
 # HYDRA_LAB_KEY, HYDRA_LAB_KNOWN_HOSTS). Run from the tree in WSL as root, after the image with
 # 24-O is installed there. Copies esp/bin/reusestorm.elf (built from tests/linux/reusestorm_test.c)
 # to ~/w24o on the NUC and runs it in ~/w24o/rsd (the pool) for SECS seconds per mode (default 10;
-# MODE default all: rd creat path mmap openat2 exec). Last line: REUSESTORM ok or REUSESTORM FAILED.
+# MODE default all: rd creat path mmap openat2 exec fifo). Last line: REUSESTORM ok or REUSESTORM FAILED.
 # No person at the screen is needed; the files it makes are removed afterwards.
 set -u
 TREE=$(cd "$(dirname "$0")/../.." && pwd)
 H=${1:?usage: nuc-w24o.sh HOST [SECS] [MODE]}
 S=${2:-10}; M=${3:-all}
 [[ $S =~ ^[0-9]+$ ]] || { echo "$S: seconds"; exit 2; }
-[[ $M =~ ^(all|rd|creat|path|mmap|openat2|exec)$ ]] || { echo "$M: a mode"; exit 2; }
+[[ $M =~ ^(all|rd|creat|path|mmap|openat2|exec|fifo)$ ]] || { echo "$M: a mode"; exit 2; }
 RUN="$TREE/tools/remote/nuc-run.sh"
 ELF="$TREE/esp/bin/reusestorm.elf"
 [ -f "$ELF" ] || { echo "$ELF missing: gcc -O1 -w -pthread -o esp/bin/reusestorm.elf tests/linux/reusestorm_test.c"; exit 1; }

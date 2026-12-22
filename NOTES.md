@@ -763,3 +763,15 @@ Wave 24 group 24-O: open/unlink object-number reuse (docs/path-cache-design.md s
   linux-server ship together in the image anyway.
 - NUC: `tools/remote/nuc-w24o.sh HOST [SECS] [MODE]` copies esp/bin/reusestorm.elf and runs it in
   ~/w24o (no person needed).
+- Review 1 (docs/path-cache-design.md 9.5), more shared files:
+  - `src/ipc/protocol.rs`: `LX_KCALL_FIFO` now takes `(ino, flags, generation)`; the
+    vfs-server FIFO redirect to lx-ipc carries the generation in its tail. No new numbers.
+  - `userland/drivers/lx-ipc/src/pipe.rs`: FIFOs are kept by `(ino, generation)`
+    (`Pipe::gen`; the persisted record gets the generation after the peer word, and older
+    records read 0).
+  - `src/lx/fileh.rs` `chdir_in` (generation check), `src/compat/linux/vfs.rs` (`STALE_OPEN`
+    sentinel), vfs-server `calls/cwd.rs`, `cache.rs` (`forget_if_stale`), `be.rs`, `walk.rs`
+    (`ENOENT` after `RESTEP_MAX`; `Backend::gone`: a getattr `ENOENT` right after the lookup looks again), `calls/ctxt.rs`.
+  - Host fakes: `host-t30` `ZfsClient::open_ref_gen`/`release` + `Rec::released`;
+    `host-t26` `fake::fd::REFUSE_CHECKED`.
+  - reusestorm has a `fifo` mode (in `all`; `nuc-w24o.sh` accepts it).
