@@ -1143,6 +1143,7 @@ impl St {
         i.from_conf = self.plan.from_conf;
         if let Some(a) = &self.ad {
             i.mac = Some(a.chip.p.efuse.mac);
+            i.pw_doubt = a.link.pw_doubt; // w24-w review 2
             i.link = if a.link.authorized() {
                 "authorized"
             } else if a.link.connected() {
@@ -1163,6 +1164,7 @@ impl St {
                 i.akm = a.link.sec.map(|s| s.word());
                 i.pmf = a.link.sec.map(|s| s.pmf());
                 i.sae_fallback = a.link.sae_fallback;
+                i.td = a.link.td; // (review 2)
             }
             i.generation = a.link.generation;
             i.need_key = a.link.need_key;

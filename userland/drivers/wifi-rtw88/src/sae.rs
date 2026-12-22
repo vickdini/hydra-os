@@ -333,8 +333,12 @@ pub enum Phase {
     Accepted,
 }
 
-/// At most this many of the access point's commits are answered in one exchange.
+/// At most this many of the access point's commits are kept in one exchange (the oldest
+/// goes for a newer one).
 pub const MAX_PEERS: usize = 4;
+
+/// Review 2: our confirm is sent again for a repeated commit at most once per this (ms).
+pub const RESEND_MS: u64 = 100;
 
 /// An access point's commit we answered: its scalar and element, the keys with it.
 struct Peer {
@@ -381,9 +385,20 @@ pub struct Sae {
     peers: Vec<Peer>,
     /// The keys of the commit whose confirm checked (after [`Step::Done`]).
     pub keys: Option<Keys>,
-    /// Confirms from the access point that did not check against any commit (review 1:
-    /// only this is evidence of a wrong password, never silence).
+    /// Confirms from the access point that did not check against any commit, while exactly
+    /// one valid commit was seen and none was evicted (review 2: only this hints at a wrong
+    /// password, never silence or a confirm among several commits).
     pub bad_confirms: u8,
+    /// Confirms that did not check while several commits were seen (no evidence).
+    pub unclear_confirms: u8,
+    /// Valid commits taken (distinct), commits evicted for newer ones (review 2).
+    pub valid_commits: u8,
+    pub evicted: u8,
+    /// The caller's clock (ms) for the frame being handled ([`Sae::on_frame_at`]).
+    now: u64,
+    /// When our confirm was last sent again for a repeated commit (review 2: at most one
+    /// per [`RESEND_MS`]).
+    resent_at: Option<u64>,
     pub phase: Phase,
     /// Anti-clogging tokens taken (the access point may ask once or twice).
     pub tokens: u8,
@@ -408,12 +423,12 @@ impl Sae {
             None => (pwe_hnp(&me, &ap, password)?, false),
         };
         let commit = Commit::random(&pwe, rng)?;
-        Some(Sae { h2e, me, ap, pwe, commit, token: None, sc: 0, peers: Vec::new(), keys: None, bad_confirms: 0, phase: Phase::Committed, tokens: 0 })
+        Some(Sae { h2e, me, ap, pwe, commit, token: None, sc: 0, peers: Vec::new(), keys: None, bad_confirms: 0, unclear_confirms: 0, valid_commits: 0, evicted: 0, now: 0, resent_at: None, phase: Phase::Committed, tokens: 0 })
     }
 
     /// With a fixed commit (the test vectors).
     pub fn with_commit(me: [u8; 6], ap: [u8; 6], pwe: AffinePoint, commit: Commit, h2e: bool) -> Sae {
-        Sae { h2e, me, ap, pwe, commit, token: None, sc: 0, peers: Vec::new(), keys: None, bad_confirms: 0, phase: Phase::Committed, tokens: 0 }
+        Sae { h2e, me, ap, pwe, commit, token: None, sc: 0, peers: Vec::new(), keys: None, bad_confirms: 0, unclear_confirms: 0, valid_commits: 0, evicted: 0, now: 0, resent_at: None, phase: Phase::Committed, tokens: 0 }
     }
 
     pub fn me(&self) -> [u8; 6] {
@@ -461,6 +476,12 @@ impl Sae {
         rest.extend_from_slice(&self.sc.to_le_bytes());
         rest.extend_from_slice(&c);
         Some(auth_body(2, 0, &rest))
+    }
+
+    /// [`Sae::on_frame`] at time `now` (ms; the rate limit of confirms sent again).
+    pub fn on_frame_at(&mut self, body: &[u8], now: u64) -> Step {
+        self.now = now;
+        self.on_frame(body)
     }
 
     /// An SAE authentication frame from the access point (`body` after the 24-byte header:
@@ -511,6 +532,11 @@ impl Sae {
                 // a commit we answered already (the access point sends it again: our
                 // confirm got lost): that commit's confirm again (12.4.8.6.4)
                 if let Some(i) = self.peers.iter().position(|p| p.s[..] == ps[..] && p.e[..] == pe[..]) {
+                    // (review 2: one confirm again per RESEND_MS, however often it comes)
+                    if self.resent_at.is_some_and(|t| self.now < t + RESEND_MS) {
+                        return Step::Nothing;
+                    }
+                    self.resent_at = Some(self.now);
                     let p = self.peers.remove(i);
                     self.peers.push(p);
                     return match self.confirm_frame() {
@@ -518,14 +544,18 @@ impl Sae {
                         None => Step::Nothing,
                     };
                 }
-                if self.peers.len() >= MAX_PEERS {
-                    return Step::Nothing;
-                }
                 match process(&self.commit, &self.pwe, ps, pe) {
                     Ok(k) => {
                         let mut p = Peer { s: [0; 32], e: [0; 64], keys: k };
                         p.s.copy_from_slice(ps);
                         p.e.copy_from_slice(pe);
+                        // review 2: when full, the oldest goes (forged commits sent first
+                        // cannot lock the real access point out)
+                        if self.peers.len() >= MAX_PEERS {
+                            self.peers.remove(0);
+                            self.evicted = self.evicted.saturating_add(1);
+                        }
+                        self.valid_commits = self.valid_commits.saturating_add(1);
                         self.peers.push(p);
                         self.phase = Phase::Confirmed;
                         match self.confirm_frame() {
@@ -560,7 +590,11 @@ impl Sae {
         let Some(i) = hit else {
             // (a forged or damaged confirm, or a wrong password: dropped, the timer runs;
             // counted as the only evidence of a wrong password)
-            self.bad_confirms = self.bad_confirms.saturating_add(1);
+            if self.valid_commits == 1 && self.evicted == 0 {
+                self.bad_confirms = self.bad_confirms.saturating_add(1);
+            } else {
+                self.unclear_confirms = self.unclear_confirms.saturating_add(1);
+            }
             return Step::Nothing;
         };
         let p = self.peers.swap_remove(i);

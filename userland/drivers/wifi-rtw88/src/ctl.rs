@@ -176,6 +176,10 @@ pub struct Info<'a> {
     pub akm: Option<&'a str>,
     pub pmf: Option<bool>,
     pub sae_fallback: bool,
+    /// Review 2: the link's message 3 had Transition Disable (WPA3-Personal): `td=1`.
+    pub td: bool,
+    /// Review 2: SAE confirms keep failing: the password may be wrong (`pw_doubt=1`).
+    pub pw_doubt: bool,
     // w24-w end
 }
 
@@ -220,6 +224,9 @@ pub fn info(i: &Info) -> String {
         if i.sae_fallback {
             let _ = writeln!(s, "sae_fallback=1");
         }
+        if i.td {
+            let _ = writeln!(s, "td=1");
+        }
     }
     let _ = writeln!(s, "gen={}", i.generation);
     if let Some(t) = i.target {
@@ -228,6 +235,10 @@ pub fn info(i: &Info) -> String {
         s.push('\n');
     }
     let _ = writeln!(s, "from_conf={}", i.from_conf as u8);
+    // w24-w review 2
+    if i.pw_doubt {
+        let _ = writeln!(s, "pw_doubt=1");
+    }
     let _ = writeln!(s, "need_key={}", i.need_key as u8);
     if let Some(p) = i.psk_for {
         s.push_str("psk_for=");

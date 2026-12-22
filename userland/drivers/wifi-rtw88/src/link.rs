@@ -152,8 +152,73 @@ pub const WRONG_TRIES: u8 = 2;
 /// (ms), then SAE is tried again.
 pub const SAE_FALLBACK_MS: u64 = 5 * 60 * 1000;
 
-/// Review 1: strict SSIDs remembered (the oldest goes).
-pub const SAE_STRICT_MAX: usize = 64;
+/// Review 1/2: strict SSIDs remembered (as hashes; the least recently heard unpinned one
+/// goes).
+pub const SAE_STRICT_MAX: usize = 1024;
+
+/// Review 2: the SSIDs never joined with WPA2-PSK: 16 bytes of each SSID's SHA-256, most
+/// recently heard last; `pinned` ones (joined with PMF required, or Transition Disable) are
+/// never evicted.
+#[derive(Default)]
+pub struct StrictSet {
+    v: Vec<([u8; 16], bool)>,
+}
+
+fn ssid_hash(ssid: &[u8]) -> [u8; 16] {
+    let d = crate::sha256::digest(ssid);
+    let mut h = [0u8; 16];
+    h.copy_from_slice(&d[..16]);
+    h
+}
+
+impl StrictSet {
+    pub fn len(&self) -> usize {
+        self.v.len()
+    }
+
+    pub fn contains(&self, ssid: &[u8]) -> bool {
+        let h = ssid_hash(ssid);
+        self.v.iter().any(|e| e.0 == h)
+    }
+
+    /// The SSID was heard again: it becomes the most recent (if strict).
+    pub fn touch(&mut self, ssid: &[u8]) {
+        let h = ssid_hash(ssid);
+        if let Some(i) = self.v.iter().position(|e| e.0 == h) {
+            let e = self.v.remove(i);
+            self.v.push(e);
+        }
+    }
+
+    /// Adds (or refreshes; `pin` sticks) an SSID.
+    pub fn add(&mut self, ssid: &[u8], pin: bool) {
+        if ssid.is_empty() {
+            return;
+        }
+        let h = ssid_hash(ssid);
+        let mut pinned = pin;
+        if let Some(i) = self.v.iter().position(|e| e.0 == h) {
+            pinned |= self.v.remove(i).1;
+        } else if self.v.len() >= SAE_STRICT_MAX {
+            match self.v.iter().position(|e| !e.1) {
+                Some(i) => {
+                    self.v.remove(i);
+                }
+                // (all pinned: a pinned newcomer takes the oldest pinned place)
+                None if pin => {
+                    self.v.remove(0);
+                }
+                None => return,
+            }
+        }
+        self.v.push((h, pinned));
+    }
+
+    pub fn pinned(&self, ssid: &[u8]) -> bool {
+        let h = ssid_hash(ssid);
+        self.v.iter().any(|e| e.0 == h && e.1)
+    }
+}
 
 /// Review 2 M-B: failed handshakes (no evidence) tried again after 2 s; after that many the
 /// usual 30 s, doubling up to 5 minutes.
@@ -252,7 +317,14 @@ pub struct Link {
     /// Review 1: SSIDs heard in this boot as WPA3-only or with PMF required, or joined
     /// with PMF required: never joined with WPA2-PSK, whatever a later beacon says (a
     /// forged "transition" beacon must not get a message 2 for an offline attack).
-    pub sae_strict: Vec<Vec<u8>>,
+    pub sae_strict: StrictSet,
+    /// Review 2: the current link's message 3 carried Transition Disable (WPA3-Personal).
+    pub td: bool,
+    /// Review 2: SAE confirms of the access point did not check in [`WRONG_TRIES`] joins in
+    /// a row: the password may be wrong. It is kept (never wiped for SAE); hydra-nm may ask
+    /// for a new one (`pw_doubt=1`).
+    pub pw_doubt: bool,
+    sae_bad_runs: u8,
     /// The current link fell back from SAE to PSK.
     pub sae_fallback: bool,
     /// The SAE join under way: the access point and whether its network is WPA2/WPA3
@@ -466,7 +538,10 @@ impl Link {
             rng: crate::rand::fill,
             sae_pmk: None,
             sae_failed: None,
-            sae_strict: Vec::new(),
+            sae_strict: StrictSet::default(),
+            td: false,
+            pw_doubt: false,
+            sae_bad_runs: 0,
             sae_fallback: false,
             sae_join: None,
             mgmt_rx_pn: None,
@@ -511,26 +586,22 @@ impl Link {
     /// or one requiring PMF, makes its SSID strict.
     pub fn note_bss(&mut self, b: &ieee80211::Bss) {
         let Some(r) = b.rsn else { return };
-        let sae_only = r.akm & (1 << ieee80211::AKM_SAE) != 0 && r.akm & (1 << ieee80211::AKM_PSK) == 0;
-        if sae_only || r.caps & (1 << 6) != 0 {
-            self.make_strict(b.ssid());
-        }
-    }
-
-    fn make_strict(&mut self, ssid: &[u8]) {
-        if ssid.is_empty() || self.sae_strict.iter().any(|x| x[..] == ssid[..]) {
+        // (only networks offering SAE matter for the fallback)
+        if r.akm & (1 << ieee80211::AKM_SAE) == 0 {
             return;
         }
-        if self.sae_strict.len() >= SAE_STRICT_MAX {
-            self.sae_strict.remove(0);
+        let sae_only = r.akm & (1 << ieee80211::AKM_PSK) == 0;
+        if sae_only || r.caps & (1 << 6) != 0 {
+            self.sae_strict.add(b.ssid(), false);
+        } else {
+            self.sae_strict.touch(b.ssid());
         }
-        self.sae_strict.push(ssid.to_vec());
     }
 
     /// Review 1: whether `b` may be joined with WPA2-PSK instead of SAE: it offers both,
     /// does not require PMF, and its SSID was never seen strict.
     pub fn psk_fallback_ok(&self, b: &ieee80211::Bss) -> bool {
-        b.rsn.is_some_and(|r| r.akm & (1 << ieee80211::AKM_PSK) != 0 && r.akm & (1 << ieee80211::AKM_SAE) != 0 && r.caps & (1 << 6) == 0) && !self.sae_strict.iter().any(|x| x[..] == b.ssid()[..])
+        b.rsn.is_some_and(|r| r.akm & (1 << ieee80211::AKM_PSK) != 0 && r.akm & (1 << ieee80211::AKM_SAE) != 0 && r.caps & (1 << 6) == 0) && !self.sae_strict.contains(b.ssid())
     }
 
     /// Whether management frames are protected on the link now (PMF agreed and the
@@ -545,6 +616,8 @@ impl Link {
         self.psk = Some(Psk { ssid: ssid.to_vec(), pmk: *pmk, password: None, psk_ok: true });
         self.need_key = false;
         self.sae_failed = None; // w24-w: a new passphrase: SAE again
+        self.pw_doubt = false; // (review 2)
+        self.sae_bad_runs = 0;
         self.reset_failures();
         self.failed_pmk = None;
         self.failed_logged = false;
@@ -665,6 +738,7 @@ impl Link {
             self.sae_failed = None;
         }
         self.sae_fallback = false;
+        self.td = false;
         if sec.is_sae() && transition && (failed || no_password) {
             let p = eapol::Policy { sae: false, ..eapol::policy() };
             if let Ok(s) = eapol::choose_with(&e.bss, &p) {
@@ -838,9 +912,20 @@ impl Link {
                         // (review 1: only a confirm of the access point's that did not check
                         // is evidence of a wrong password, as a refused message 2 is for
                         // WPA2; silence or a refusal is retried with the passphrase kept)
+                        // review 2: for SAE the password is never given up by itself (a
+                        // forged confirm could do it): failures back off; after WRONG_TRIES
+                        // bad confirms in a row `pw_doubt` lets hydra-nm ask for a new one
                         self.counted = false;
-                        let tail = self.handshake_failed(kind == FailKind::BadConfirm, now);
-                        self.log.push(format!("SAE failed ({}{}){}", why, if code != 0 { format!(", code {}", code) } else { String::new() }, tail));
+                        let tail = self.handshake_failed(false, now);
+                        if kind == FailKind::BadConfirm {
+                            self.sae_bad_runs = self.sae_bad_runs.saturating_add(1);
+                            if self.sae_bad_runs >= WRONG_TRIES {
+                                self.pw_doubt = true;
+                            }
+                            self.log.push(format!("SAE confirm failed \u{2014} the password may be wrong ({}{}){}", why, if self.pw_doubt { "; kept, a new one may be given (wifi connect, or KDE asks)" } else { "" }, tail));
+                        } else {
+                            self.log.push(format!("SAE failed ({}{}){}", why, if code != 0 { format!(", code {}", code) } else { String::new() }, tail));
+                        }
                     }
                 }
                 Event::Comeback(ms) => self.log.push(format!("association refused for now (status 30, PMF): asking again in {} ms", ms)),
@@ -1087,8 +1172,12 @@ impl Link {
                     // review 1: a network joined with PMF required is never joined with PSK
                     if sec.pmf_required() {
                         if let Some(ssid) = self.sta.bss.as_ref().map(|b| b.ssid().to_vec()) {
-                            self.make_strict(&ssid);
+                            self.sae_strict.add(&ssid, true);
                         }
+                    }
+                    if sec.is_sae() {
+                        self.sae_bad_runs = 0;
+                        self.pw_doubt = false;
                     }
                     // w24-w: the method and PMF in the log (the NUC test reads them)
                     let pmf = if sec.pmf() { format!(", PMF on (IGTK {})", self.keys.igtk.map_or(0, |k| k.0)) } else { String::from(", PMF off") };
@@ -1100,6 +1189,17 @@ impl Link {
                         self.log.push(format!("group key handshake done (key {})", g));
                     } else {
                         self.log.push(String::from("pairwise key renewed (4-way handshake)"));
+                    }
+                }
+                // w24-w review 2
+                eapol::Out::Note(t) => self.log.push(core::mem::take(t)),
+                eapol::Out::TransitionDisable(bits) => {
+                    if *bits & 1 != 0 {
+                        self.td = true;
+                        if let Some(ssid) = self.sta.bss.as_ref().map(|b| b.ssid().to_vec()) {
+                            self.sae_strict.add(&ssid, true);
+                        }
+                        self.log.push(String::from("the access point disables WPA2/WPA3 transition for this network (Transition Disable): WPA3-SAE only from now on"));
                     }
                 }
                 eapol::Out::Fail(why, reason) => {
@@ -1440,7 +1540,7 @@ impl Link {
 
     // w24-w begin
     fn send_sa_query<B: Bus>(&mut self, chip: &mut Chip<B>, id: [u8; 2]) {
-        if self.sa_ids.len() < 16 {
+        if self.sa_ids.len() < crate::pmf::SA_IDS_MAX {
             self.sa_ids.push(id);
         }
         if let Some(b) = self.sta.bssid() {

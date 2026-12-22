@@ -390,7 +390,7 @@ impl Sta {
     /// An SAE authentication frame from the access point (state Auth).
     fn on_sae(&mut self, body: &[u8], bss: &Bss, now: u64) -> Vec<Event> {
         let Some(s) = self.sae.as_mut() else { return Vec::new() };
-        match s.on_frame(body) {
+        match s.on_frame_at(body, now) {
             crate::sae::Step::Send(b) => {
                 let mut f = mgmt_header(FC_AUTH, &bss.bssid, &self.me, &bss.bssid);
                 f.extend_from_slice(&b);

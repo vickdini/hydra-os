@@ -33,6 +33,11 @@ pub const SA_QUERY_RESPONSE: u8 = 1;
 /// dot11AssociationSAQueryMaximumTimeout 1000 TU), in ms.
 pub const SA_QUERY_RETRY_MS: u64 = 206;
 pub const SA_QUERY_MAX_MS: u64 = 1024;
+
+/// Review 2: transaction IDs one SA Query can use: the first request and one per retry
+/// (a retry needs SA_QUERY_RETRY_MS since the last one, before SA_QUERY_MAX_MS).
+pub const SA_IDS_MAX: usize = 1 + (SA_QUERY_MAX_MS / SA_QUERY_RETRY_MS) as usize;
+const _: () = assert!(SA_IDS_MAX >= 1 + (SA_QUERY_MAX_MS / SA_QUERY_RETRY_MS) as usize && SA_IDS_MAX <= 16);
 /// Status 30: association refused temporarily, try again after the comeback time (the
 /// access point still holds a PMF association and runs an SA Query toward the old one).
 pub const STATUS_TRY_LATER: u16 = 30;

@@ -500,6 +500,24 @@ pub fn parse_rsnxe(d: &[u8]) -> Option<u8> {
     None
 }
 
+/// w24-w review 2: the Transition Disable KDE (00-0F-AC:0x20) of the plaintext key data:
+/// its first bitmap octet (bit 0 WPA3-Personal), if any.
+pub fn parse_td_kde(d: &[u8]) -> Option<u8> {
+    let mut i = 0;
+    while i + 2 <= d.len() {
+        let (id, len) = (d[i], d[i + 1] as usize);
+        if id == 0xdd && len == 0 {
+            break;
+        }
+        let body = d.get(i + 2..i + 2 + len)?;
+        if id == 0xdd && body.len() >= 5 && body[..4] == [0x00, 0x0f, 0xac, 0x20] {
+            return Some(body[4]);
+        }
+        i += 2 + len;
+    }
+    None
+}
+
 /// The IGTK KDE (00-0F-AC:9) of the plaintext key data, if any.
 pub fn parse_igtk_kde(d: &[u8]) -> Option<crate::pmf::Igtk> {
     let mut i = 0;
@@ -541,6 +559,10 @@ pub enum Out {
     Group { id: u8, key: Vec<u8>, rsc: u64 },
     /// w24-w: the integrity group key (PMF): key ID 4 or 5, IPN, key.
     Igtk { id: u16, ipn: u64, key: [u8; 16] },
+    /// w24-w review 2: a line for the log (details of a refusal).
+    Note(alloc::string::String),
+    /// w24-w review 2: message 3's Transition Disable KDE (bit 0: WPA3-Personal).
+    TransitionDisable(u8),
     /// The first 4-way handshake finished: the port opens.
     Done,
     /// A later handshake (pairwise or group rekey) finished.
@@ -866,7 +888,10 @@ impl Supplicant {
         // (w24-w review 1: and the RSNXE as the beacon had it, 12.7.6.4: one present and
         // the other not is a difference too; stripping the H2E bit from the beacon would
         // otherwise force hunting and pecking)
-        let rsn_ok = rsn.is_some_and(|r| same_rsn(r, &self.ap)) && parse_rsnxe(&plain) == self.ap_rsnxe;
+        let rsn_ok = rsn.is_some_and(|r| same_rsn(r, &self.ap));
+        let m3_rsnxe = parse_rsnxe(&plain);
+        let rsnxe_ok = m3_rsnxe == self.ap_rsnxe;
+        let td = parse_td_kde(&plain);
         let gtk = gtk.map(|g| (g.id, g.key.clone()));
         // w24-w: PMF: the IGTK KDE (checked below, installed after the pairwise key)
         let igtk = if self.pmf { parse_igtk_kde(&plain) } else { None };
@@ -876,6 +901,17 @@ impl Supplicant {
             wipe(&mut tk);
             self.deadline = u64::MAX;
             out.push(Out::Fail("the access point's RSN element in message 3 differs from its beacon's (an attack, or the router changed its settings)", REASON_IE_DIFFERENT));
+            return;
+        }
+        if !rsnxe_ok {
+            // (review 2: both values in the log: an access point that leaves the RSNXE out
+            // of message 3 is told from an attack by them; still refused)
+            wipe(&mut kck);
+            wipe(&mut tk);
+            self.deadline = u64::MAX;
+            let t = |x: Option<u8>| x.map_or(alloc::string::String::from("absent"), |b| alloc::format!("{:02x}", b));
+            out.push(Out::Note(alloc::format!("RSNXE (first octet): beacon {}, message 3 {}", t(self.ap_rsnxe), t(m3_rsnxe))));
+            out.push(Out::Fail("the access point's RSNXE in message 3 differs from its beacon's (an attack stripping H2E, or an access point that leaves it out)", REASON_IE_DIFFERENT));
             return;
         }
         let Some((gid, gkey)) = gtk else {
@@ -926,6 +962,9 @@ impl Supplicant {
         self.phase = Phase::Done;
         self.progress(now);
         self.last_sent = None;
+        if let Some(b) = td {
+            out.push(Out::TransitionDisable(b));
+        }
         if !self.authorized {
             self.authorized = true;
             self.suspect = false;
