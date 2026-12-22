@@ -1166,7 +1166,7 @@ While the link is up, the driver reports `akm=`, `pmf=` and `sae_fallback=1`. hy
 
 ### 14.5 Not done
 
-- **PMKSA caching:** every join runs SAE again. This is simple to add later (PMKID in the association request; the AP's status 53 falls back).
+- **PMKSA caching:** done in wave 25 (section 15.1).
 - **SAE-PK, password identifiers, other groups (20, 21), FT-SAE, OWE, WPA3-Enterprise:** not done.
 - **Beacon protection:** not done.
 - **A hostapd-in-WSL cross-check:** not run. The host tests use the published vectors instead.
@@ -1186,3 +1186,368 @@ While the link is up, the driver reports `akm=`, `pmf=` and `sae_fallback=1`. hy
 5. **At the screen:** disconnect, then click the hotspot in KDE's network applet. It must join without a new profile: hydra-nm logs ActivateConnection, not AddAndActivate. Run `busctl` GetAllAccessPoints before and after `nmcli dev wifi rescan`: the paths must stay the same.
 6. **At the screen** (optional): switch the phone to WPA3-only and join again. It must show `pmf: required`.
 7. Optional check: boot once with `rtwnosae`. The hotspot must then show as WPA2 and join with PSK ("PMF on" if the phone is PMF capable).
+
+## 15. Step W6 and PMKSA caching (wave 25, group 25-W)
+
+W6 (section 6) is power save, roaming, regulatory rules per country, Bluetooth coexistence
+and recovery after a driver restart. Wave 25 also adds PMKSA caching (14.5). Everything is
+in `userland/drivers/wifi-rtw88` and `userland/hydra-nm`. New in the driver: `src/pmksa.rs`,
+`src/roam.rs`, `src/regd.rs`, `src/lps.rs`, a block at the end of `src/coex.rs`, and the
+glue in `src/link.rs` and `src/main.rs`. `pmksa.rs` and `roam.rs` are Hydra's own code.
+`regd.rs` and `lps.rs` and the coex block are ported from rtw88 under BSD-3-Clause; see
+`THIRD-PARTY.md`.
+
+### 15.1 PMKSA caching
+
+- **What is kept.** After a WPA3-SAE join whose 4-way handshake finished, the driver keeps
+  the PMK and PMKID per (BSSID, SSID). Limits:
+  - at most 32 entries; the oldest one goes first;
+  - 12 hours from the SAE run (`dot11RSNAConfigPMKLifetime`);
+  - entries are wiped when dropped.
+
+  WPA2-PSK needs no cache: its PMK comes from the passphrase.
+- **The next join of that access point** skips SAE:
+  - open-system authentication;
+  - the association request's RSN element carries PMKID count 1 and the PMKID;
+  - the 4-way handshake runs with the cached PMK.
+
+  Log line: "PMKSA cached for this access point (N min old): SAE skipped, the PMKID goes in
+  the association request". If message 1 carries a PMKID KDE, it must be ours.
+- **Fallback.** Any of these is a *strike* against the entry:
+  - the AP answers with status 53 (invalid PMKID), or refuses open authentication;
+  - message 1 names another PMKID;
+  - the handshake times out (the AP starts without our PMKSA).
+
+  The join is tried again 200 ms later. After the first strike it uses the cached PMKSA
+  once more ("... kept for one more try with the cached PMKSA"), so a single forged frame
+  does not cost the cache. The second strike drops the entry and a full SAE join follows
+  ("not connected: ...: dropped from the cache, joining with a full SAE next"). A join that
+  works clears the strike. No failure counts against the password.
+- **Memory.** The entries live in 32 fixed slots, not a vector that moves or reallocates
+  them, and a vacated slot is wiped in place. No PMK copies stay behind in freed memory.
+- **During a roam.** A failed cached join ends the roam (review 1). The full SAE join that
+  follows is a new association: a plain association request, a new generation and so a
+  fresh DHCP lease.
+- **When entries are forgotten.**
+  - A new passphrase for an SSID (`wifi connect`, nmcli, `psk=` in wifi.conf) drops that
+    SSID's entries.
+  - Forgetting the passphrase drops them too.
+  - The driver keeps no entries for SSIDs other than the one whose passphrase it holds.
+- **Knob and status.**
+  - The boot word `rtwnopmksa` (driver argument `no-pmksa`) turns caching off.
+  - `wifi status` has a `pmksa:` line: cached count, joins without SAE, joins the AP refused.
+  - INFO (`I`) has `pmksa=1` while the link uses a cached PMKSA.
+
+### 15.2 Roaming within one network
+
+- **When it looks.** While joined and authorized, the driver checks the signal:
+  - at or below -70 dBm (`roam::WEAK_DBM`), and at least 10 s after the join, a
+    *background scan* starts;
+  - at most one scan every 60 s at first; the interval doubles when nothing is found, up to
+    5 minutes;
+  - a roam or a good signal resets it.
+- **How it scans.** For each channel the country allows (passive ones too), except ours:
+  - tell the AP we sleep (a Null frame with PM=1), then make sure it left the chip
+    (`Chip::tx_drained`; mac80211 flushes too). Review 2:
+    1. usb-driver must report every bulk OUT transfer finished (`Bus::wait_out`, the OUT
+       counts of `MSG_USBDEV_POLL`, at most 100 ms);
+    2. after a 20 ms step, the chip's TX queues must read empty twice in a row (rtw88's
+       `__rtw_mac_flush_prio_queue`; every 20 ms, at most 5 polls).
+
+    Otherwise the scan stops ("roaming: background scan stopped before channel N: the frames
+    were not seen leaving the chip ..."), a PM=0 Null frame follows, and the radio never
+    leaves;
+  - leave our channel; outgoing frames are held, up to 64, and sent on return;
+  - listen 120 ms (RCR in scan mode; no probe requests);
+  - come back for 300 ms: a Null frame with PM=0 fetches the AP's buffered data, then the
+    held frames go out.
+
+  Beacons heard go into a table of their own. The main scan list is not touched.
+- **When it roams.** A candidate must:
+  - be another BSSID with the same SSID;
+  - use the same security (the same `eapol::choose` outcome: open, WPA2-PSK or WPA3-SAE);
+  - be heard in this scan;
+  - be at least 8 dB stronger than ours (`HYSTERESIS_DB`).
+
+  Not while running on the SAE → PSK fallback, and never with FT (802.11r). A clearly
+  better AP:
+  1. a deauthentication goes to the old AP (protected under PMF);
+  2. a *reassociation* request goes to the new one, with the current AP's address;
+  3. a cached PMKSA (15.1) skips SAE; otherwise SAE/PSK runs as usual.
+
+  net-server sees the same generation, so the DHCP lease is kept (same network, same router).
+  **Gateway check (reviews 1 and 2).** The driver remembers our address and the router
+  from the DHCP ACKs it delivers (snooped; nothing else is kept).
+  - An ACK counts only if it answers one of net-server's last 4 requests (its xid).
+  - It must pass strict checks: IPv4 header length, no fragment, the total and UDP lengths,
+    options bounded by the UDP length, the first router option, no 0.0.0.0,
+    255.255.255.255, our own or a multicast address.
+  - The router's MAC address comes from the ACK when the router sent it itself, or else
+    from the router's own ARP packets (Ethernet source = ARP sender).
+
+  Once a roam's port is open, the driver asks the gateway with an RFC 5227 ARP probe:
+  sender address 0.0.0.0, so the old address is not announced and no cache is touched. It
+  goes to the router's MAC address when known, 3 probes 300 ms apart. Only a reply from the
+  router's MAC address to ours counts.
+  - An answer within 1 s: "roaming: the gateway A.B.C.D answered: the same network, the
+    DHCP lease stays".
+  - No answer: the generation moves and net-server takes a fresh DHCP lease ("... did not
+    answer ARP after the roam: another network behind this SSID? a fresh DHCP lease"). This
+    covers an extender with its own subnet.
+  - Without a snooped lease (review 2), the roam is not trusted to keep one: "roaming: no
+    DHCP lease seen on this network to check the gateway with: a fresh DHCP lease after the
+    roam", and a new generation follows.
+  Log line: "roaming: AA:.. (-75 dBm) to BB:.. (-52 dBm) on channel 36". After a scan with no
+  roam: "roaming: no clearly better access point (...)".
+- **Knob and status.**
+  - The boot word `rtwnoroam` (`no-roam`) turns roaming off.
+  - `wifi status` has a `roam:` line (threshold, scans, roams, the last roam).
+  - INFO has `roams=N`. hydra-nm logs "Wi-Fi roamed to BSSID (same network; N roams)".
+
+### 15.3 Regulatory rules per country
+
+- **Without a country**, the world domain applies, as before:
+  - transmit only on 2.4 GHz 1–11 and 5 GHz 36–48 and 149–165;
+  - only after the network's beacon;
+  - no DFS channels.
+- **With a country**, `regd.rs` (`rtw_reg_map`: 239 codes) gives its TX power limit
+  domains: FCC, ETSI, MKK, IC, KCC, ACMA, CHILE, UKRAINE, MEXICO, CN, QATAR, UK, or world.
+  - The channel rules per domain family are Hydra's own: a simplified, conservative
+    reading of wireless-regdb's `db.txt` (ISC licence; no text copied).
+    Example: ETSI allows 1–13; FCC 1–11; MKK 1–13 (14 needs 802.11b only, so it is not
+    used).
+  - DFS channels (52–144) are passive: a join only after the AP's beacon, and never a probe.
+  - TX power limits come from rtw88's `TXPWR_LMT` table for the domain; when the table has
+    no value for it, the world minimum.
+- **Where the country comes from.**
+  1. `country=XX` in `/etc/hydra/wifi.conf` comes first. It is re-read when the file
+     changes; `country=00` means the world domain.
+  2. Otherwise hydra-nm reads `REGDOMAIN=XX` of `/etc/default/crda` (Debian's place, set by
+     `dpkg-reconfigure wireless-regdb` or by hand) every minute. It tells the driver with
+     the new request `K` (`MSG_WIFI_COUNTRY` 0xB208). The driver answers `EBUSY` if
+     wifi.conf sets the country.
+- **When the country changes** while joined on a channel the new country forbids, the link
+  is dropped ("the new country does not allow this channel"). Otherwise the TX power is set
+  again.
+- **Lines to look for.**
+  - The `wifi status` line `regulatory: country DE (TX power limits ETSI; transmitting on N
+    channels: ...) [from ...]`.
+  - INFO has `country=XX|00` and `country_from=conf|nm`.
+  - Driver log: "[wifi] regulatory: ...".
+  - hydra-nm log: "Wi-Fi country: DE (/etc/default/crda)", then "Wi-Fi country DE told to
+    the driver".
+
+### 15.4 Power save (LPS)
+
+- **What it is.** The firmware's *leisure power save*, ported from rtw88 `ps.c`/`fw.c`.
+  1. After the join, the driver writes the station's reserved pages: PS-Poll, QoS Null and
+     Null frames built for the AP. They go at the FIFO's reserved boundary.
+     `H2C_RSVD_PAGE` (0x00) tells the firmware where they are.
+  2. A 2 s watchdog enters LPS when the link is quiet: at most 50 packets each way in 2 s,
+     no background scan, no Bluetooth TDMA. Entering sends `H2C_SET_PWR_MODE` (0x20):
+     mode 1, RLBM 1, smart PS 2, awake interval 1, RF off.
+  3. Leaving sends mode 0 (all on) and waits for REG_TCR bit 7. After 100 ms the driver
+     clears it itself and logs it.
+- **Default off.** The VM cannot measure power or the firmware's behaviour, so LPS is off by
+  default. The boot word `rtwlps` (driver argument `lps`) turns it on.
+- **Not ported.** The LPS PG pages (deep power gating) and the firmware's LPS C2H report.
+- **Lines to look for.**
+  - "LPS: the firmware's power save is on (...)"; "LPS: the firmware did not leave power
+    save in 100 ms ..." (a warning).
+  - The `wifi status` line `lps: on|awake: WHY|off (...)` with enter/leave counts.
+  - INFO has `lps=1` while in LPS.
+
+### 15.5 Bluetooth coexistence
+
+- **The problem.** The 8821CU's Wi-Fi and Bluetooth halves share one antenna path when the
+  efuse says so (`share_ant`). Bluetooth is wave 24/25's `bt-hci` service, on the same USB
+  device.
+- **What the driver does.** Every 2 s it reads Bluetooth's scoreboard bit (`bt_on`) and
+  picks a mode (`coex::choose`):
+  - **Wi-Fi only.** No Bluetooth, the knob, or no shared antenna. This is the start-up
+    set-up, unchanged.
+  - **Not connected.** The shared table 1, no TDMA.
+  - **2.4 GHz idle.** Table 10, TDMA case 3.
+  - **2.4 GHz busy.** More than 50 packets in 2 s: table 12, TDMA case 7.
+  - **5 GHz.** Table 0, no TDMA; Wi-Fi's 5 GHz path, Bluetooth on 2.4 GHz.
+
+  It writes the grant lines, the path owner, the antenna switch and the coexistence table,
+  then sends the TDMA mailbox (0x60), the timer base (0x69) and Wi-Fi's scoreboard with its
+  TDMA bit. The TDMA slots themselves are the firmware's work.
+- **Not ported.** Bluetooth's profile reports (A2DP, HID, PAN through the BT-info C2H), so
+  every "Bluetooth connected" case uses the idle tables.
+- **Unverified on hardware.** The scoreboard read-back of `REG_WIFI_BT_INFO` (0xaa) is only
+  modelled. Without Bluetooth, `coex:` must stay "Wi-Fi only" (NUC step 7).
+- **Knob.** The boot word `rtwcoexwonly` (`coex-wifi-only`) keeps the antenna Wi-Fi's.
+- **Lines to look for.**
+  - "coex: Bluetooth is on|off (its scoreboard)", "coex: antenna MODE".
+  - The `wifi status` line `coex: MODE; N changes`.
+  - INFO has `coex=shared|wifi-only`.
+
+### 15.6 Recovery after a driver restart
+
+- **The driver.** It draws a random 64-bit *instance* at start, shown as `instance=` in
+  INFO. A restarted driver (the supervisor's crash ladder, or `service restart wifi_driver`
+  at the console) starts with an empty link. If wifi.conf names a network, the driver joins
+  it again itself (as before).
+- **hydra-nm.**
+  - It notices a new instance ("Wi-Fi driver restarted (instance a -> b)"), or the device
+    going away and coming back (`ENODEV`).
+  - It removes and adds wlan0, so NetworkManager clients see the device come back and its
+    state stays right.
+  - If one of its connections was active (one it started, not wifi.conf's), it joins that
+    connection again within 120 s of the driver coming back: "NAME: the Wi-Fi driver
+    restarted; it is joined again when the Wi-Fi driver is back (within 120 s)", then
+    "Wi-Fi driver back: joining NAME again ...".
+  - The rejoin keeps the original requester (polkit). It does not happen when the user
+    activated something else meanwhile, or when the driver follows wifi.conf.
+  - The country is told again to the new instance.
+- **What stays.** net-server sees a new generation and a fresh DHCP run. The PMKSA cache is
+  lost with the process, so the first join runs SAE.
+
+### 15.7 Knobs, tools and lines in short
+
+| Boot word | Driver argument | Effect |
+|---|---|---|
+| `rtwlps` | `lps` | LPS on (default off) |
+| `rtwnoroam` | `no-roam` | no roaming |
+| `rtwnopmksa` | `no-pmksa` | no PMKSA caching |
+| `rtwcoexwonly` | `coex-wifi-only` | no antenna sharing with Bluetooth |
+
+- **`tools/wifi/hydra-wifi-req.sh`** (root, e.g. over SSH): sends one `/dev/hydra-wifi`
+  request and prints the answer.
+  - `S` is the console's `wifi status`, `I` the INFO lines, `L` the network list.
+  - `K XX` tells the country.
+  - It never sends passphrases.
+- **INFO additions:** `instance`, `country`, `country_from`, `roams`, `coex`, and inside the
+  bss block `pmksa` and `lps`.
+
+### 15.8 Tests
+
+- **Review 2** added 5 tests (41 in all):
+  - DHCP ACK validation;
+  - an ACK needs our xid, and where the router's MAC address comes from;
+  - a roam without a lease takes a fresh one;
+  - the drain waits for the bulk transfers, then two empty polls;
+  - a PMKSA miss without a passphrase drops the entry.
+
+  The probe and reply rules were added to the gateway tests.
+- **Review 1** added 7 tests to `tests/host-w25-w` (36 in all): PMKSA strikes and the
+  fixed slots; one failure keeping the entry for a retry; a PMKSA miss during a roam (a new
+  generation, an association rather than a reassociation, roaming not held back); no scan
+  while the TX queues do not drain (bounded at 5 polls); DHCP ACK parsing; the gateway
+  answering after a roam, and staying silent (a new generation). hydra-nm: the country
+  request is retried with back-off (nmcore checks; restart.sh with the fake's
+  `country_fail=2`, 15 checks).
+- **`tests/host-w25-w`** (new crate; 29 tests, at the chip seam with the register model of
+  `host-w20-w` and the scripted access points of `host-w24-w`):
+  - **PMKSA:** the cache rules; a cached join (open authentication, the PMKID in the RSN
+    element, no SAE frame, the handshake with the cached PMK); status 53 → full SAE; refused
+    open authentication; a message 1 PMKID mismatch; a handshake timeout; a password change
+    and expiry drop entries; the knob; none for WPA2.
+  - **Roaming:**
+    - the rules;
+    - a roam to a better BSSID and back with the PMKSA: a reassociation frame with the
+      current AP, the generation kept, null frames, held frames sent, RCR restored;
+    - no roam inside the hysteresis, to another security, with a good signal, or with the
+      knob.
+  - **Regulatory:**
+    - the channel sets of FCC/ETSI/MKK/world;
+    - parsing `country=`;
+    - the TX power limits;
+    - a channel-13 network joins only with a country that allows it.
+  - **LPS:**
+    - the H2C layouts and the reserved page contents;
+    - off by default;
+    - enter and leave on the traffic rule;
+    - LPS is left before a background scan.
+  - **Coex:** the modes, the shared-antenna writes and mailboxes, the knob; the INFO
+    additions.
+- **Older crates.** `tests/host-w20-w`, `host-w21-w`, `host-w22-f`, `host-w23-n` and
+  `host-w24-w` build the new modules too and still pass.
+- **`tests/hydra-nm`:**
+  - nmcore `t_w25`: the new INFO words, `nm_crda_parse`, `nm_country_wanted`,
+    `nm_instance_changed`, and the fake's country and restart.
+  - New `restart.sh` (13 checks) with Ubuntu's nmcli: the crda country told, then SIGUSR2
+    (a fake driver restart). It checks that the restart is seen, the connection joins again
+    and the country is told again. After a user's disconnect, a restart does not rejoin.
+
+### 15.9 NUC test plan (the lead, over SSH; steps marked **person** need someone there)
+
+These need a kernel with the new driver inside and the new `hydra-nm.elf`. There are no
+new packages. Steps 3–4 need a WPA3 network: the phone hotspot in WPA2/WPA3 mode.
+
+1. **Install and check the knobs.** Boot, log in. Over SSH:
+   - `sudo bash tools/wifi/hydra-wifi-req.sh S` (copy the script over) shows
+     `regulatory:`, `pmksa:`, `roam:`, `lps:` and `coex:` lines;
+   - `... I` shows `instance=` and `country=00`.
+2. **Country.** Over SSH:
+   - `echo REGDOMAIN=DE | sudo tee /etc/default/crda` (the user's country);
+   - within 60 s, `/run/hydra-nm/log` has "Wi-Fi country DE told to the driver";
+   - `S` shows `regulatory: country DE (... ETSI ...) [from hydra-nm]`.
+
+   Then the same with `country=DE` in `/etc/hydra/wifi.conf`: it wins (`[from country= in
+   /etc/hydra/wifi.conf]`), and hydra-nm logs "not told". Remove the line again.
+3. **PMKSA.** Over SSH, join the hotspot (WPA3-SAE, as in 14.6 step 3). Then:
+   - `nmcli dev disconnect wlan0`;
+   - `nmcli con up HOTSPOT`;
+   - the `[wifi]` log shows "PMKSA cached for this access point ... SAE skipped", then
+     "PMKSA caching: the access point took our cached PMKID";
+   - `S` shows `pmksa: this link uses a cached PMKSA`.
+
+   If the phone refuses it, the log shows status 53 and a full SAE join right after; both
+   outcomes are correct.
+4. **Restart recovery.** Over SSH while joined through nmcli:
+   - stop the driver: `service restart wifi_driver` at the console (**person**, Ctrl+Alt+F1),
+     or wait for a crash; over SSH, unplugging is the only other way, and that is a
+     **person** too;
+   - check that `/run/hydra-nm/log` shows "Wi-Fi driver restarted" (or "went") and "Wi-Fi
+     driver back: joining ... again";
+   - `nmcli dev` shows wlan0 connected again within about 30 s;
+   - KDE's applet shows the network again (**person**, or a screenshot over SSH).
+5. **Roaming.** This only works if two access points share one SSID *and* one password,
+   e.g. the home router and a phone hotspot both named and secured like the home network.
+   Otherwise skip it.
+   - **Person:** carry the NUC's USB adapter (or a laptop running Hydra) away from one AP
+     until `S` shows the signal at or below -70 dBm. A USB extension cable or a metal box
+     helps.
+   - The log shows "roaming: signal ... weak: background scan", then "roaming: A (-7x dBm) to
+     B (-5x dBm)", then "the gateway ... answered". `ping` keeps running with at most a
+     short gap (the same DHCP lease). If the second AP is on its own subnet (an extender in
+     router mode), the log says "did not answer ARP" and net-server takes a new lease.
+   - "background scan stopped ... did not drain" lines now and then are fine. If they come
+     at every scan, send the log.
+   - With the APs about equal, no roam: "no clearly better access point".
+6. **LPS.** Boot once with `rtwlps`:
+   - with the link idle, `S` shows `lps: on`;
+   - `ping -i 5` to the router still works;
+   - an SSH session and a download (`curl -o /dev/null` a big file) leave LPS ("awake:
+     traffic above ...") and come back to it;
+   - **Person** (optional): a USB power meter on the adapter shows the difference;
+   - no "did not leave power save" warnings should appear. If they do, or traffic stalls,
+     LPS stays off by default.
+7. **Coexistence.** First, without Bluetooth (bt-hci not running): `S` must show
+   `coex: Wi-Fi only (Bluetooth off)` with 0 changes after
+   some minutes. The scoreboard read-back of `REG_WIFI_BT_INFO` is unverified on hardware;
+   if `coex:` changes on its own, send the log, and boot with `rtwcoexwonly` until it is
+   fixed. Then the shared case, which needs 25-T's Bluetooth.
+   - With Bluetooth on (`bluetoothctl power on`), the log shows "coex: Bluetooth is on" and
+     "coex: antenna shared with Bluetooth on 2.4 GHz ...".
+   - **Person:** pair a Bluetooth mouse or headset and use it while `ping`ing over 2.4 GHz
+     Wi-Fi. Both must keep working: some lag is fine, drop-outs are not.
+   - On 5 GHz the mode is "Wi-Fi on 5 GHz, Bluetooth on 2.4 GHz".
+   - Compare one boot with `rtwcoexwonly`: Bluetooth should suffer, which shows the sharing
+     works.
+8. Collect the `[wifi]` and hydra-nm log lines. Check that no passphrase, PMK or PMKID
+   appears (the PMKSA lines show only ages and counts).
+
+### 15.10 Not done
+
+- FT (802.11r) and 802.11k/v neighbour reports: the roaming candidates come from our own
+  background scan only.
+- LPS PG and deep power gating; per-profile Bluetooth tables (A2DP/HID).
+- Regulatory beyond the channel set and power limits: no DFS radar detection (we are a
+  station; DFS channels are passive and joined only after a beacon); no 6 GHz (the chip has
+  none).
+- The PMKSA cache does not survive a driver restart. Keeping it in the kernel would be
+  possible, but key material outside the driver was rejected (section 4, Security).

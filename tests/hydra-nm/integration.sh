@@ -39,7 +39,7 @@ fi
 mkdir -p "$T/nm"
 for d in $CACHE/network-manager_*.deb $CACHE/libnm0_*.deb; do dpkg -x "$d" "$T/nm"; done
 cp "$SRC/userland/hydra-nm/hydra-nm.c" "$SRC/userland/hydra-nm/nmcore.h" "$SRC/tests/hydra-nm/inner.sh" \
-    "$SRC/tests/hydra-nm/security.sh" "$SRC/tests/hydra-nm/wpa3.sh" "$SRC/tests/hydra-nm/agent.c" "$SRC/tests/hydra-nm/flood.c" "$T/"
+    "$SRC/tests/hydra-nm/security.sh" "$SRC/tests/hydra-nm/wpa3.sh" "$SRC/tests/hydra-nm/restart.sh" "$SRC/tests/hydra-nm/agent.c" "$SRC/tests/hydra-nm/flood.c" "$T/"
 # (the test build: --no-polkit and --test-polkit exist only with -DHYDRA_NM_TEST)
 chroot $R gcc -O2 -DHYDRA_NM_TEST -Wno-format-truncation -o "$IN/hydra-nm" "$IN/hydra-nm.c" -I/usr/include/dbus-1.0 \
     -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -ldbus-1
@@ -53,6 +53,9 @@ chroot $R /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 # wave 24 (24-W): stable access point paths, WPA2/WPA3 transition networks, saved connections
 chroot $R /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
     T="$IN" /bin/bash "$IN/wpa3.sh" || rc=$?
+# wave 25 (25-W): the driver restart (the connection comes back) and the system's country
+chroot $R /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
+    T="$IN" /bin/bash "$IN/restart.sh" || rc=$?
 
 # Cable up/down: hydra-nm in a network namespace of its own with a veth pair (enw23n, whose
 # peer vw23n plays the switch); the host's own interfaces are not touched

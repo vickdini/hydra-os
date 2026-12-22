@@ -955,6 +955,13 @@ pub const BT_FIRMWARE_DIR: &str = "rtl_bt/";
 /// lx-net object kind: an `AF_BLUETOOTH` socket.
 pub const LX_OBJ_KIND_BT: u32 = 77;
 // w24-t end
+// w25-w begin: Wi-Fi step W6 (regulatory domain, docs/wifi-plan.md 15)
+/// The country for the Wi-Fi regulatory rules from the system (hydra-nm reads
+/// `/etc/default/crda`): `[letter0 | letter1 << 8, 0, 0, 0]` -> `[0, 0, 0, 0]`; "00" the world
+/// domain. `country=` in `/etc/hydra/wifi.conf` takes precedence (then `EBUSY`); an unknown
+/// code `EINVAL`.
+pub const MSG_WIFI_COUNTRY: u32 = 0xB208;
+// w25-w end
 
 /// Well-known endpoint of the sound driver (Intel High Definition Audio) (0x26 = 38).
 pub const ENDPOINT_SOUND_DEV: u32 = 0x26;

@@ -68,6 +68,16 @@ pub mod sae;
 #[path = "../../../userland/drivers/wifi-rtw88/src/pmf.rs"]
 pub mod pmf;
 
+// w25-w: modules the driver's shared files use now (PMKSA cache, regulatory domains)
+#[path = "../../../userland/drivers/wifi-rtw88/src/pmksa.rs"]
+pub mod pmksa;
+#[path = "../../../userland/drivers/wifi-rtw88/src/regd.rs"]
+pub mod regd;
+#[path = "../../../userland/drivers/wifi-rtw88/src/roam.rs"]
+pub mod roam;
+#[path = "../../../userland/drivers/wifi-rtw88/src/lps.rs"]
+pub mod lps;
+
 #[cfg(test)]
 #[path = "../../host-w20-w/src/model.rs"]
 mod model;

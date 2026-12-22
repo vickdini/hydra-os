@@ -249,6 +249,8 @@ static int wifi_req(char op, const uint8_t *ssid, int sl, const char *pass, char
         case 'D':
             fake_disconnect(&fake);
             return 0;
+        case 'K':
+            return fake_country(&fake, ssid);
         }
         return -EINVAL;
     }
@@ -274,6 +276,12 @@ static int wifi_req(char op, const uint8_t *ssid, int sl, const char *pass, char
         if (pl)
             memcpy(req + 3 + sl, pass, pl);
         n = 3 + (size_t)sl + pl;
+    }
+    if (op == 'K') {
+        /* wave 25: the country, two letters or "00" (in `ssid`) */
+        req[1] = ssid[0];
+        req[2] = ssid[1];
+        n = 3;
     }
     ssize_t w = write(wifi_fd, req, n);
     int e = errno;
@@ -2845,6 +2853,125 @@ static void external_link(int dv) {
 
 static void autoconnect(int dv);
 
+/* wave 25 (25-W): recovery after a driver restart. The connection that was active (or being
+ * activated) when wlan0 went, or when the driver's instance changed, is activated again when
+ * the device is back within RESUME_MS: the same profile, the same requester (its agent may be
+ * asked for the password), the driver joins it afresh. */
+#define RESUME_MS 120000
+static struct {
+    int used;
+    char uuid[40];
+    long long until;
+    int has_req;
+    uid_t req_uid;
+} resume;
+
+static void resume_note(int dv, const char *why) {
+    if (dv < 0 || devs[dv].ac < 0 || !acts[devs[dv].ac].used)
+        return;
+    struct active *x = &acts[devs[dv].ac];
+    if (x->external || !x->sent || !conns[x->conn].used || (conns[x->conn].flags & (CF_EXTERNAL | CF_GENERATED)))
+        return;
+    resume.used = 1;
+    snprintf(resume.uuid, sizeof resume.uuid, "%s", conns[x->conn].c.uuid);
+    resume.until = now_ms() + RESUME_MS;
+    resume.has_req = x->has_req;
+    resume.req_uid = x->req_uid;
+    logmsg("%s: %s; it is joined again when the Wi-Fi driver is back (within %d s)", conns[x->conn].c.id, why, RESUME_MS / 1000);
+}
+
+static void resume_try(int dv, const struct winfo *w) {
+    if (!resume.used)
+        return;
+    if (now_ms() > resume.until) {
+        resume.used = 0;
+        return;
+    }
+    /* (something else was activated meanwhile, or the driver follows a network of its own:
+     *  wifi.conf or the console: nothing to resume) */
+    if (devs[dv].ac >= 0 || w->target_len >= 0) {
+        resume.used = 0;
+        return;
+    }
+    if (!wireless_enabled)
+        return;
+    resume.used = 0;
+    int ci = conn_by_uuid(resume.uuid);
+    if (ci < 0)
+        return;
+    char err[200];
+    logmsg("Wi-Fi driver back: joining %s again (it was active before the driver went)", conns[ci].c.id);
+    uid_t u = resume.req_uid;
+    if (activate(ci, dv, -1, NULL, resume.has_req ? &u : NULL, err, sizeof err) < 0)
+        logmsg("joining %s again: %s", conns[ci].c.id, err);
+}
+
+/* wave 25: the system's Wi-Fi country (REGDOMAIN= of /etc/default/crda, read every minute)
+ * for the driver's regulatory rules; wifi.conf's country= comes first (the driver answers
+ * EBUSY then). */
+static const char *crda_path = "/etc/default/crda";
+static char sys_country[3];
+static long long crda_read_at = -1;
+static char country_told[24];
+static char country_failed[24];
+static long long country_backoff, country_retry_at;
+
+static void country_work(const struct winfo *w) {
+    long long t = now_ms();
+    if (crda_read_at < 0 || t - crda_read_at >= 60000) {
+        crda_read_at = t;
+        char text[2048] = "";
+        FILE *f = fopen(crda_path, "re");
+        if (f) {
+            size_t n = fread(text, 1, sizeof text - 1, f);
+            text[n] = 0;
+            fclose(f);
+        }
+        char c[3];
+        nm_crda_parse(text, c);
+        if (!strcmp(c, "00"))
+            c[0] = 0;
+        if (strcmp(c, sys_country) != 0)
+            logmsg("Wi-Fi country: %s (%s)", c[0] ? c : "none, the world domain", crda_path);
+        snprintf(sys_country, sizeof sys_country, "%s", c);
+    }
+    char want[3];
+    if (!nm_country_wanted(w, sys_country, want))
+        return;
+    /* (once per driver instance and code once it is told or wifi.conf has its own; review
+     *  1: any other answer is tried again, 5 s, then doubling up to 5 minutes, and logged
+     *  once per instance and code) */
+    char key[24];
+    snprintf(key, sizeof key, "%s/%s", w->instance, want);
+    if (!strcmp(key, country_told))
+        return;
+    if (strcmp(key, country_failed) != 0) {
+        country_backoff = 0;
+        country_retry_at = 0;
+    }
+    if (t < country_retry_at)
+        return;
+    int r = wifi_req('K', (const uint8_t *)want, 2, NULL, NULL, 0);
+    if (r == 0 || r == -EBUSY) {
+        snprintf(country_told, sizeof country_told, "%s", key);
+        country_failed[0] = 0;
+        if (r == 0)
+            logmsg("Wi-Fi country %s told to the driver", want);
+        else
+            logmsg("Wi-Fi country %s not told: /etc/hydra/wifi.conf sets its own (country=)", want);
+        return;
+    }
+    country_backoff = nm_country_backoff(country_backoff);
+    country_retry_at = t + country_backoff;
+    if (strcmp(key, country_failed) != 0) {
+        snprintf(country_failed, sizeof country_failed, "%s", key);
+        logmsg("Wi-Fi country %s not taken by the driver: %s (tried again, every %lld s at first)", want, strerror(-r),
+               country_backoff / 1000);
+    }
+}
+
+static int wi_roams;
+
 static void refresh_wifi(void) {
     static char text[8192];
     int r = wifi_req('I', NULL, 0, NULL, text, sizeof text);
@@ -2853,10 +2980,20 @@ static void refresh_wifi(void) {
         memset(&w, 0, sizeof w);
     int dv = dev_wifi();
     int present = w.valid && w.adapter;
+    /* wave 25: a restarted driver (another instance, wlan0 never gone): as gone and back */
+    if (present && dv >= 0 && nm_instance_changed(&wi, &w)) {
+        logmsg("Wi-Fi driver restarted (instance %s -> %s)", wi.instance, w.instance);
+        resume_note(dv, "the Wi-Fi driver restarted");
+        dev_remove(dv);
+        dv = -1;
+        memset(&wi, 0, sizeof wi);
+    }
     if (!present) {
         wi = w;
-        if (dv >= 0)
+        if (dv >= 0) {
+            resume_note(dv, r == -ENODEV ? "the Wi-Fi driver went (restart?)" : "the Wi-Fi adapter went");
             dev_remove(dv);
+        }
         if (r != 0 && r != -ENODEV && r != -EAGAIN)
             vlog("Wi-Fi driver: %s", strerror(-r));
         if ((r == -EPERM || r == -EACCES || r == -ENXIO) && wifi_fd >= 0) {
@@ -2894,6 +3031,7 @@ static void refresh_wifi(void) {
             return;
         list_due = 1;
     }
+    country_work(&w); /* wave 25 */
     struct device *v = &devs[dv];
     struct nlink *l = link_by_name("wlan0");
     v->ifindex = l ? l->ifindex : 0;
@@ -2919,6 +3057,13 @@ static void refresh_wifi(void) {
     int aa = active_ap();
     if (aa >= 0 && w.has_signal)
         aps[aa].signal = w.signal;
+    /* wave 25: the connection that was active before the driver went */
+    resume_try(dv, &w);
+    if (w.roams != wi_roams) {
+        if (w.roams > wi_roams && w.bssid[0])
+            logmsg("Wi-Fi roamed to %s (same network; %d roams)", w.bssid, w.roams);
+        wi_roams = w.roams;
+    }
     /* our activation, or the driver's own link */
     int a = v->ac;
     if (a >= 0 && acts[a].used && !acts[a].external) {
@@ -4428,7 +4573,7 @@ static void run_timeouts(void) {
     }
 }
 
-static volatile sig_atomic_t stop, fake_toggle, fake_reread;
+static volatile sig_atomic_t stop, fake_toggle, fake_reread, fake_restart_req;
 static void on_signal(int s) {
     (void)s;
     stop = 1;
@@ -4439,6 +4584,12 @@ static void on_usr1(int s) {
     fake_toggle = 1;
 }
 /* --fake-wifi only: SIGHUP reads the fake's file again (networks, caps; tests) */
+/* --fake-wifi only (wave 25): SIGUSR2 restarts the fake driver (a new instance) */
+static void on_usr2(int s) {
+    (void)s;
+    fake_restart_req = 1;
+}
+
 static void on_hup(int s) {
     (void)s;
     fake_reread = 1;
@@ -4486,6 +4637,8 @@ int main(int argc, char **argv) {
             bus_addr = argv[++i];
         else if (!strcmp(argv[i], "--log") && i + 1 < argc)
             log_path = argv[++i];
+        else if (!strcmp(argv[i], "--crda") && i + 1 < argc) /* wave 25 */
+            crda_path = argv[++i];
 #ifdef HYDRA_NM_TEST
         else if (!strcmp(argv[i], "--test-polkit") && i + 1 < argc) {
             /* allow|deny[:MS[:ACTION,ACTION...]] (the actions answered the other way) */
@@ -4503,7 +4656,7 @@ int main(int argc, char **argv) {
         }
 #endif
         else {
-            fprintf(stderr, "usage: hydra-nm [-v] [--fake-wifi FILE] [--dir DIR] [--bus ADDRESS] [--log FILE]\n");
+            fprintf(stderr, "usage: hydra-nm [-v] [--fake-wifi FILE] [--dir DIR] [--bus ADDRESS] [--log FILE] [--crda FILE]\n");
             return 2;
         }
     }
@@ -4516,6 +4669,7 @@ int main(int argc, char **argv) {
     read_version();
     if (fake_file) {
         signal(SIGUSR1, on_usr1);
+        signal(SIGUSR2, on_usr2);
         signal(SIGHUP, on_hup);
         char text[4096] = "";
         if (fake_read(fake_file, text, sizeof text) != 0) {
@@ -4602,6 +4756,12 @@ int main(int argc, char **argv) {
                 fake_reload(&fake, text);
                 logmsg("fake Wi-Fi driver: %s read again (%d networks)", fake_file, fake.n);
             }
+            last_info = 0;
+        }
+        if (fake_restart_req) {
+            fake_restart_req = 0;
+            fake_restart(&fake);
+            logmsg("fake Wi-Fi driver restarted (instance %u)", fake.instance);
             last_info = 0;
         }
         if (fake_toggle) {

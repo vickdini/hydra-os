@@ -870,3 +870,29 @@ Wave 24 group 24-O: open/unlink object-number reuse (docs/path-cache-design.md s
   - Host fakes: `host-t30` `ZfsClient::open_ref_gen`/`release` + `Rec::released`;
     `host-t26` `fake::fd::REFUSE_CHECKED`.
   - reusestorm has a `fifo` mode (in `all`; `nuc-w24o.sh` accepts it).
+
+## w25-w
+
+Wave 25, group 25-W: PMKSA caching and Wi-Fi step W6 (power save, roaming, country rules, Bluetooth coexistence, driver restart recovery); docs/wifi-plan.md section 15, docs/wifi-chips.md (survey).
+- Shared files changed (each marked `w25-w`):
+  - `src/ipc/protocol.rs`: `MSG_WIFI_COUNTRY = 0xB208` (after `MSG_WIFI_LIST`).
+  - `src/compat/linux/wifictl.rs`: request `K` (3 bytes, 2 alphanumerics) → `MSG_WIFI_COUNTRY`.
+  - `src/task/supervisor.rs`: `wifi_args` boot words `rtwlps`, `rtwnoroam`, `rtwnopmksa`, `rtwcoexwonly`.
+  - `tests/host-w21-w`, `host-w22-f`, `host-w23-n`, `host-w24-w` `src/lib.rs`: `#[path]` modules `pmksa`, `regd`, `roam`, `lps` (the driver's link uses them); `host-w20-w` only `regd`. `host-w23-n` `tests.rs` `info_lines`: the INFO text has `country=00` and `coex=wifi-only` now.
+  - wifi-rtw88 `Chip::mailbox` moved from `join.rs` to `chip.rs` (coex.rs calls it, and host-w20-w builds coex.rs without join.rs).
+- New: `tests/host-w25-w` (29 tests), `tests/hydra-nm/restart.sh` (run by integration.sh), `tools/wifi/hydra-wifi-req.sh` (one `/dev/hydra-wifi` request from a root shell, for SSH on the NUC).
+- Driver-only (owned): `userland/drivers/wifi-rtw88` (`pmksa.rs`, `regd.rs`, `roam.rs`, `lps.rs` new; coex, link, sta, eapol, join, txdesc, txpower, scan, ctl, main changed; THIRD-PARTY.md rows for `ps.c`/`ps.h`, `regd.c`/`regd.h` and the new coex/fw parts). hydra-nm: `nmcore.h` (INFO words, crda parsing, fake restart/country), `hydra-nm.c` (rejoin after a driver restart, country from `/etc/default/crda`, `--crda FILE`, SIGUSR2 in fake mode).
+- Deploy: the kernel (driver embedded) and `hydra-nm.elf`. No packages. LPS is off by default (boot word `rtwlps`).
+- Review 1 (25-W):
+  - A failed cached-PMKSA join ends a roam: `roaming` and `reassoc_from` are cleared in `pmksa_miss`, and `connect()` clears `roaming` unless `roam_to` set `reassoc_from`.
+  - PMKSA strikes: the first failure keeps the entry for one retry. The cache uses fixed slots that are wiped in place.
+  - `Chip::tx_drained` runs before a background-scan channel (at most 100 ms; otherwise no scan).
+  - After a roam, the gateway is checked with ARP: no answer means a new generation and a fresh DHCP lease (`Link::lease` from snooped DHCP ACKs, `link::dhcp_ack`).
+  - hydra-nm retries the country request with back-off (5 s doubling up to 5 min) and records it only on success or EBUSY.
+  - regd.rs and THIRD-PARTY.md now agree on where the channel rules come from (wireless-regdb reading).
+  - Shared test file: `tests/host-w20-w/src/model.rs` has `tx_stuck`, and FIFOPAGE free counts read as drained.
+- Review 2 (25-W):
+  - `Bus::wait_out` is a new Bus method: UsbBus counts accepted bulk OUT transfers and the OUT completions of every `MSG_USBDEV_POLL`; the counts reset per adapter. The host model has `out_pending`/`out_waits`.
+  - `tx_drained` waits for the completions, then needs 2 empty polls after a 20 ms step.
+  - The gateway check is an RFC 5227 probe that must be answered from the router's MAC. `Lease` has `gw_mac`; ACKs need a snooped request xid; `dhcp_ack` validation is stricter.
+  - A roam without a lease takes a new generation. A pmksa_miss without a passphrase drops the BSSID's entries (`Cache::remove_bssid`).

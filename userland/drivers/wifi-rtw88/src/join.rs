@@ -21,7 +21,7 @@ use crate::hw::{Bus, Error, Res};
 use crate::mac;
 use crate::phy;
 use crate::regs::*;
-use crate::txdesc::{self, Mailbox, RaInfo};
+use crate::txdesc::{self, RaInfo};
 use crate::txpower;
 
 /// `RTW_NET_NO_LINK`, `RTW_NET_MGD_LINKED`.
@@ -131,26 +131,7 @@ pub fn pipe_of_qsel(bulkout: usize, qsel: u32) -> usize {
 const EDCA: [u32; 4] = [REG_EDCA_BE_PARAM, REG_EDCA_BK_PARAM, REG_EDCA_VI_PARAM, REG_EDCA_VO_PARAM];
 
 impl<B: Bus> Chip<B> {
-    /// `rtw_fw_send_h2c_command`: one 8-byte command through the next of the four
-    /// mailboxes, once the firmware took the mailbox's last one.
-    pub fn mailbox(&mut self, m: Mailbox) -> Res<()> {
-        let b = self.box_num as u32 & 3;
-        let mut free = false;
-        for _ in 0..30 {
-            if (self.hw.r8(REG_HMETFR)? >> b) & 1 == 0 {
-                free = true;
-                break;
-            }
-            self.hw.delay_us(100);
-        }
-        if !free {
-            return Err(Error::new("the firmware did not take its mailbox command", b));
-        }
-        self.hw.w32(REG_HMEBOX0_EX + 4 * b, m.1)?;
-        self.hw.w32(REG_HMEBOX0 + 4 * b, m.0)?;
-        self.box_num = ((b + 1) & 3) as u8;
-        Ok(())
-    }
+    // (w25-w: `mailbox` moved to chip.rs, so coex.rs builds without this file)
 
     /// `rtw_phy_set_tx_power_level` for channel `ch` (20 MHz, path A, the world domain),
     /// capped at [`Chip::power_cap`].
@@ -219,6 +200,32 @@ impl<B: Bus> Chip<B> {
         }
         r
     }
+
+    // w25-w begin
+    /// Roaming's background scan: the TX queues closed, every BSS's beacons, channel `ch`
+    /// (`rtw_core_scan_start` + `rtw_set_channel`, as mac80211's software scan does while
+    /// associated). The link's BSSID, AID and media status stay.
+    pub fn off_channel(&mut self, ch: u8) -> Res<()> {
+        self.tx_interlock()?;
+        self.hw.w32(REG_RCR, mac::RCR_SCAN)?;
+        self.set_channel(ch)
+    }
+
+    /// Back on the joined network's channel `ch` after [`Chip::off_channel`]: the channel,
+    /// its TX power, our BSSID's beacons only, the TX queues open again (no new IQ
+    /// calibration: the channel is the one calibrated at the join). The queues stay closed
+    /// if the channel may not be sent on (cannot happen while joined there).
+    pub fn home(&mut self, ch: u8) -> Res<()> {
+        self.set_channel(ch)?;
+        self.set_tx_power(ch)?;
+        self.hw.w32(REG_RCR, mac::RCR_DEFAULT | BIT_CBSSID_BCN)?;
+        if !crate::scan::tx_allowed(ch, true) {
+            return Err(Error::new("transmitting on this channel is not allowed (regulatory domain)", ch as u32));
+        }
+        self.tx_open()?;
+        self.hw.bus.flush()
+    }
+    // w25-w end
 
     /// Associated (`rtw_ops_bss_info_changed` ASSOC and `rtw_ops_sta_add`): network type and
     /// AID, the firmware's media status, default port and rate adaptation, the response

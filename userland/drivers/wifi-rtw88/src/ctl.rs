@@ -181,6 +181,20 @@ pub struct Info<'a> {
     /// Review 2: SAE confirms keep failing: the password may be wrong (`pw_doubt=1`).
     pub pw_doubt: bool,
     // w24-w end
+    // w25-w begin
+    /// Random per driver start (`instance=`): hydra-nm sees a restarted driver by it.
+    pub instance: u64,
+    /// The country in force (`country=`, `00` none) and who set it (`country_from=`:
+    /// `conf` wifi.conf, `nm` hydra-nm, empty: none).
+    pub country: Option<[u8; 2]>,
+    pub country_from: &'a str,
+    /// The link joined with a cached PMKSA (`pmksa=1`); roams so far (`roams=`).
+    pub pmksa: bool,
+    pub roams: u32,
+    /// LPS on now (`lps=1`), the antenna shared with Bluetooth (`coex=shared`).
+    pub lps: bool,
+    pub coex_shared: bool,
+    // w25-w end
 }
 
 /// The `MSG_WIFI_INFO` text.
@@ -227,7 +241,33 @@ pub fn info(i: &Info) -> String {
         if i.td {
             let _ = writeln!(s, "td=1");
         }
+        // w25-w
+        if i.pmksa {
+            let _ = writeln!(s, "pmksa=1");
+        }
+        if i.lps {
+            let _ = writeln!(s, "lps=1");
+        }
     }
+    // w25-w
+    if i.instance != 0 {
+        let _ = writeln!(s, "instance={:016x}", i.instance);
+    }
+    match i.country {
+        Some(c) if c.iter().all(|x| x.is_ascii_alphanumeric()) => {
+            let _ = writeln!(s, "country={}{}", c[0] as char, c[1] as char);
+        }
+        _ => {
+            let _ = writeln!(s, "country=00");
+        }
+    }
+    if !i.country_from.is_empty() {
+        let _ = writeln!(s, "country_from={}", i.country_from);
+    }
+    if i.roams > 0 {
+        let _ = writeln!(s, "roams={}", i.roams);
+    }
+    let _ = writeln!(s, "coex={}", if i.coex_shared { "shared" } else { "wifi-only" });
     let _ = writeln!(s, "gen={}", i.generation);
     if let Some(t) = i.target {
         s.push_str("target=");

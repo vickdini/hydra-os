@@ -274,6 +274,14 @@ struct winfo {
      * wrong; the driver keeps it and tries again) */
     int td;
     int pw_doubt;
+    /* wave 25 (25-W): the driver's instance (random per driver start: a restarted driver
+     * has another), the country of its regulatory rules ("00" none) and who set it
+     * ("conf": wifi.conf, "nm": hydra-nm, "" none), a link from a cached PMKSA, roams,
+     * LPS on, the antenna shared with Bluetooth */
+    char instance[17];
+    char country[3];
+    char country_from[8];
+    int pmksa, roams, lps, coex_shared;
 };
 
 /* the driver's capability words (MSG_WIFI_INFO caps=) */
@@ -384,9 +392,87 @@ static inline int winfo_parse(const char *text, struct winfo *w) {
             w->td = atoi(v) ? 1 : 0;
         else if (!strcmp(k, "pw_doubt"))
             w->pw_doubt = atoi(v) ? 1 : 0;
+        /* wave 25 */
+        else if (!strcmp(k, "instance")) {
+            if (strlen(v) <= 16 && strspn(v, "0123456789abcdef") == strlen(v))
+                snprintf(w->instance, sizeof w->instance, "%s", v);
+        } else if (!strcmp(k, "country")) {
+            if (strlen(v) == 2 && isalnum((unsigned char)v[0]) && isalnum((unsigned char)v[1]))
+                snprintf(w->country, sizeof w->country, "%s", v);
+        } else if (!strcmp(k, "country_from")) {
+            if (!strcmp(v, "conf") || !strcmp(v, "nm"))
+                snprintf(w->country_from, sizeof w->country_from, "%s", v);
+        } else if (!strcmp(k, "pmksa"))
+            w->pmksa = atoi(v) ? 1 : 0;
+        else if (!strcmp(k, "roams"))
+            w->roams = atoi(v);
+        else if (!strcmp(k, "lps"))
+            w->lps = atoi(v) ? 1 : 0;
+        else if (!strcmp(k, "coex"))
+            w->coex_shared = !strcmp(v, "shared");
     }
     w->valid = 1;
     return 0;
+}
+
+/* wave 25 (25-W): REGDOMAIN=XX of /etc/default/crda (Debian's file for the Wi-Fi country):
+ * 1 and the two letters (upper case) in `out`, 0 if there is none or it is not two letters
+ * or digits ("00": the world domain). */
+static inline int nm_crda_parse(const char *text, char out[3]) {
+    out[0] = 0;
+    const char *p = text;
+    while (p && *p) {
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (!strncmp(p, "REGDOMAIN=", 10)) {
+            const char *v = p + 10;
+            if (*v == '"' || *v == '\'')
+                v++;
+            if (isalnum((unsigned char)v[0]) && isalnum((unsigned char)v[1]) && !isalnum((unsigned char)v[2])) {
+                out[0] = (char)toupper((unsigned char)v[0]);
+                out[1] = (char)toupper((unsigned char)v[1]);
+                out[2] = 0;
+                return 1;
+            }
+            return 0;
+        }
+        p = strchr(p, '\n');
+        if (p)
+            p++;
+    }
+    return 0;
+}
+
+/* wave 25: the country to tell the driver (`MSG_WIFI_COUNTRY`), given the system's `sys`
+ * ("" none): 1 and the code in `out` if the driver's differs and wifi.conf does not set its
+ * own; "00" when the system has none any more but the driver still has the one we gave. */
+static inline int nm_country_wanted(const struct winfo *w, const char *sys, char out[3]) {
+    out[0] = 0;
+    if (!w->valid || !w->adapter || !strcmp(w->country_from, "conf"))
+        return 0;
+    const char *have = w->country[0] ? w->country : "00";
+    if (sys[0] && strcmp(have, sys) != 0) {
+        snprintf(out, 3, "%s", sys);
+        return 1;
+    }
+    if (!sys[0] && !strcmp(w->country_from, "nm")) {
+        snprintf(out, 3, "00");
+        return 1;
+    }
+    return 0;
+}
+
+/* wave 25 review 1: the next wait (ms) before telling the driver the country again after
+ * a failed request: 5 s, then doubling, at most 5 minutes */
+static inline long long nm_country_backoff(long long last) {
+    if (last <= 0)
+        return 5000;
+    return last >= 150000 ? 300000 : last * 2;
+}
+
+/* wave 25: the driver was restarted: its instance changed (both told) */
+static inline int nm_instance_changed(const struct winfo *old, const struct winfo *w) {
+    return old->valid && old->adapter && w->valid && old->instance[0] && w->instance[0] && strcmp(old->instance, w->instance) != 0;
 }
 
 struct wbss {
@@ -957,7 +1043,8 @@ static inline uint32_t nm_manager_state(int any_activated, int default_route, in
  * WPA3-only with no passphrase that works; MODE psk (the default), sae (WPA3-only) or trans
  * (WPA2/WPA3 transition)), "#" comments, and the settings "caps=WORDS" (the driver's caps
  * line, e.g. "caps=sae pmf h2e"; without it no caps line, as an older driver) and
- * "scan_ms=N" (how long a scan takes, 400 by default). As the real driver (its scan table
+ * "scan_ms=N" (how long a scan takes, 400 by default) and (wave 25 review 1)
+ * "country_fail=N" (the first N country requests fail with EIO). As the real driver (its scan table
  * is cleared when a scan starts), the list during a scan has only the first network.
  * Time is passed in.
  * ------------------------------------------------------------------------------------- */
@@ -992,12 +1079,18 @@ struct fake_wifi {
     char error[200];
     char unknown_target[NM_SSID_MAX + 1];
     int has_unknown;
+    /* wave 25: the driver's start (instance=), its country and who set it */
+    unsigned instance;
+    char country[3];
+    char country_from[8];
+    int country_fail; /* review 1: country requests that fail (EIO) first */
 };
 
 static inline void fake_load(struct fake_wifi *f, const char *text) {
     memset(f, 0, sizeof *f);
     f->adapter = 1;
     f->target = -1;
+    f->instance = 1;
     f->scan_ms = 400;
     const char *p = text;
     while (*p && f->n < FAKE_MAX) {
@@ -1017,6 +1110,8 @@ static inline void fake_load(struct fake_wifi *f, const char *text) {
                 f->caps = nm_caps_parse(line + 5);
             } else if (!strncmp(line, "scan_ms=", 8) && atoi(line + 8) > 0)
                 f->scan_ms = atoi(line + 8);
+            else if (!strncmp(line, "country_fail=", 13))
+                f->country_fail = atoi(line + 13);
             continue;
         }
         struct fake_net *n = &f->net[f->n];
@@ -1187,6 +1282,45 @@ static inline void fake_disconnect(struct fake_wifi *f) {
     nm_wipe(f->psk, sizeof f->psk);
 }
 
+/* wave 25: the driver restarted (the supervisor): a new instance that knows nothing of
+ * the old one's network, passphrase, scans or the country hydra-nm told it (the networks
+ * and caps stay: they are the air's and the chip's) */
+static inline void fake_restart(struct fake_wifi *f) {
+    fake_disconnect(f);
+    f->scanned = 0;
+    f->scan_until = 0;
+    f->error[0] = 0;
+    f->wrong = 0;
+    f->gen = 0;
+    f->country[0] = 0;
+    f->country_from[0] = 0;
+    f->instance++;
+}
+
+/* wave 25: MSG_WIFI_COUNTRY ("00": none) */
+static inline int fake_country(struct fake_wifi *f, const uint8_t *cc) {
+    if (!f->adapter)
+        return -19;
+    if (!isalnum(cc[0]) || !isalnum(cc[1]))
+        return -22;
+    if (f->country_fail > 0) {
+        f->country_fail--;
+        return -5;
+    }
+    if (!strcmp(f->country_from, "conf"))
+        return -16;
+    if (cc[0] == '0' && cc[1] == '0') {
+        f->country[0] = 0;
+        f->country_from[0] = 0;
+    } else {
+        f->country[0] = (char)toupper(cc[0]);
+        f->country[1] = (char)toupper(cc[1]);
+        f->country[2] = 0;
+        snprintf(f->country_from, sizeof f->country_from, "nm");
+    }
+    return 0;
+}
+
 static inline void fake_hex(char *o, size_t len, const char *s) {
     size_t k = 0;
     for (size_t i = 0; s[i] && k + 3 < len; i++)
@@ -1217,6 +1351,9 @@ static inline void fake_info(const struct fake_wifi *f, long long now, char *out
         return;
     }
     o += (size_t)snprintf(out + o, len - o, "mac=02:00:00:00:77:01\nscanning=%d\n", f->scan_until ? 1 : 0);
+    o += (size_t)snprintf(out + o, len - o, "instance=%016x\ncountry=%s\n", f->instance, f->country[0] ? f->country : "00");
+    if (f->country_from[0])
+        o += (size_t)snprintf(out + o, len - o, "country_from=%s\n", f->country_from);
     if (f->has_caps)
         o += (size_t)snprintf(out + o, len - o, "caps=%s%s%s\n", f->caps & WCAP_SAE ? "sae " : "", f->caps & WCAP_PMF ? "pmf " : "",
                               f->caps & WCAP_H2E ? "h2e" : "");
