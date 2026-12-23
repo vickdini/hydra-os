@@ -98,6 +98,9 @@ pub mod ipc {
     pub mod protocol {
         pub const LX_OBJ_KIND_PIPE_R: u32 = 16;
         pub const LX_OBJ_KIND_PIPE_W: u32 = 17;
+        pub const LX_OBJ_KIND_UNIX: u32 = 18; // w26-k (fchown_anon)
+        pub const LX_OBJ_KIND_INET: u32 = 7;
+        pub const LX_OBJ_KIND_NETLINK: u32 = 8;
         pub const LX_OBJ_KIND_PIDFD: u32 = 22;
         pub const LX_KCALL_REOPEN: u64 = 0x6780;
         pub const LX_KCALL_FCNTL: u64 = 0x6782;

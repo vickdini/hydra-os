@@ -32,15 +32,27 @@ echo "nat rules: $(iptables -t nat -S 2>&1 | tr '\n' ';' | cut -c1-500)"
 echo "routes before: $(ip route 2>&1 | tr '\n' ';' | cut -c1-300)"
 t0=$(ms)
 # (up to three tries: a failed name lookup of the registry is reported, not fatal)
-for try in 1 2 3; do timeout -k 10 300 docker pull hello-world > /tmp/pull.out 2>&1 && break; tail -1 /tmp/pull.out | cut -c1-300; sleep 2; done
+for try in 1 2 3; do timeout -k 10 90 docker pull hello-world > /tmp/pull.out 2>&1 && break; tail -1 /tmp/pull.out | cut -c1-300; sleep 2; done
 tail -1 /tmp/pull.out | cut -c1-200
 echo "RESULT pull hello-world took $(secs $t0) s (try $try)"
 t0=$(ms)
-timeout -k 10 180 docker run --rm hello-world > /tmp/hw.out 2>&1
+timeout -k 10 180 docker run --rm hello-world > /tmp/hw.out 2>&1 &
+hw=$!
+# (a run still going after 15 s: what is left of it)
+for _ in $(seq 1 15); do kill -0 $hw 2>/dev/null || break; sleep 1; done
+if kill -0 $hw 2>/dev/null; then echo "after 15 s: $(ps -eo pid,ppid,stat,comm | grep -E 'containerd-shim|runc|hello|docker' | tr -s ' \n' ' ' | cut -c1-400)"; fi
+wait $hw
 rc=$?
 echo "RESULT run hello-world rc=$rc took $(secs $t0) s: $(grep -m1 'Hello from Docker' /tmp/hw.out || head -3 /tmp/hw.out | tr '\n' ';' | cut -c1-600)"
 # (twice more: the run time without the first run's setup)
-for n in 2 3; do t0=$(ms); timeout -k 10 180 docker run --rm hello-world > /tmp/hw$n.out 2>&1; echo "RESULT run hello-world #$n rc=$? took $(secs $t0) s: $(grep -c 'Hello from Docker' /tmp/hw$n.out)"; done
+for n in 2 3 4 5; do
+    t0=$(ms); timeout -k 10 120 docker run --rm hello-world > /tmp/hw$n.out 2>&1 &
+    hw=$!
+    for _ in $(seq 1 15); do kill -0 $hw 2>/dev/null || break; sleep 1; done
+    if kill -0 $hw 2>/dev/null; then echo "  #$n after 15 s: $(ps -eo pid,ppid,stat,comm | grep -E 'containerd-shim|runc|hello|docker ' | tr -s ' \n' ' ' | cut -c1-400)"; fi
+    wait $hw
+    echo "RESULT run hello-world #$n rc=$? took $(secs $t0) s: $(grep -c 'Hello from Docker' /tmp/hw$n.out)"
+done
 echo "routes after hello-world: $(ip route 2>&1 | tr '\n' ';' | cut -c1-300)"
 echo "links after hello-world: $(ip -o link 2>&1 | cut -d' ' -f2 | tr '\n' ' ')"
 if [ $rc -ne 0 ]; then
@@ -50,7 +62,7 @@ if [ $rc -ne 0 ]; then
 fi
 t0=$(ms)
 # (up to three tries: a failed name lookup of the registry is reported, not fatal)
-for try in 1 2 3; do timeout -k 10 300 docker pull busybox > /tmp/pull.out 2>&1 && break; tail -1 /tmp/pull.out | cut -c1-300; sleep 2; done
+for try in 1 2 3; do timeout -k 10 90 docker pull busybox > /tmp/pull.out 2>&1 && break; tail -1 /tmp/pull.out | cut -c1-300; sleep 2; done
 tail -1 /tmp/pull.out | cut -c1-200
 echo "RESULT pull busybox took $(secs $t0) s (try $try)"
 if [ $rc -ne 0 ]; then

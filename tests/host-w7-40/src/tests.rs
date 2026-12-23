@@ -425,7 +425,7 @@ fn wave11_identities_round_trip() {
         assert_eq!(path::of_ident(id), None, "{:?}", d);
     }
     // directories of no process, thread 0, a static index past the end, file codes
-    for id in [[65, 0, 0, 1], [67, 5, 0, 1], [71, n as u64, 0, 0], [74, 6, 0, 0], [75, 0, 0, 0], [16, 5, 0, 1], [63, 0, 0, 0]] {
+    for id in [[65, 0, 0, 1], [67, 5, 0, 1], [71, n as u64, 0, 0], [74, path::NAMED_DIRS.len() as u64, 0, 0], /* w26-k: past the end */ [75, 0, 0, 0], [16, 5, 0, 1], [63, 0, 0, 0]] {
         assert_eq!(path::dir_of_ident(id), None, "{:?}", id);
     }
     assert_eq!(path::dir_tail(Dir::Root), "");

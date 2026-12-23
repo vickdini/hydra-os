@@ -240,6 +240,10 @@ pub mod linux_host {
         pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             crate::fake::opt("mount::dispatch", num)
         }
+        /// *stub* w26-k: open_tree without OPEN_TREE_CLONE (not forwarded here).
+        pub fn open_tree_plain<F>(_frame: F, _dirfd: u64, _path: u64, _flags: u64) -> Option<i64> {
+            None
+        }
     }
     pub mod perf {
         pub fn own_ticks(_tgid: u64) -> (u64, u64) {

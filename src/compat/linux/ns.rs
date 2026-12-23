@@ -1312,6 +1312,10 @@ fn set_thread_net(pid: u64, tid: u64, net: u64) {
 /// `pivot_root` took that mount away in the new namespace (runc's init re-opens its
 /// `exec.fifo` so). Other descriptors keep today's behaviour (their calls would fail once
 /// `old` is gone).
+#[cfg(not(target_os = "uefi"))]
+fn keep_opath_ns(_fds: &crate::fs::SharedFdTable, _old: u64) {}
+
+#[cfg(target_os = "uefi")]
 fn keep_opath_ns(fds: &crate::fs::SharedFdTable, old: u64) {
     const O_PATH: u32 = 0o10000000;
     if old == 0 {
