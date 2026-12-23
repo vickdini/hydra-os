@@ -1028,3 +1028,31 @@ AF_UNIX datagram sockets as Linux has them (lx-ipc), `/dev/log`, `/sys/class/net
   "unixdgram" to EXTRA_TESTS and the line
   `cmds.append("linux chroot /ubuntu /usr/bin/bash -c 'cd /tmp;cat unixdgram.elf>unixdgram;chmod 755 unixdgram;echo hydra|sudo -S timeout 300 ./unixdgram>unixdgram.out 2>&1;echo \"== unixdgram rc=$?\";grep -a FAIL unixdgram.out;tail -1 unixdgram.out'")`.
 - VM test: `tests/unix-dgram/vm-test.sh [main after]` (overlay, one VM).
+- Review 1 (shared files):
+  - `src/compat/linux/vfs.rs`: `make_socket_node`/`socket_node_for_connect` answer
+    `(ino, gen_word)`; `may_write_socket`: root without CAP_DAC_OVERRIDE by mode bits/ACLs.
+  - `src/lx/mod.rs`: `call_obj_node(nr, args, dev, ino, gen)` (gen in `LxCall::fh_off`;
+    `call_obj_ino` calls it with 0); `src/compat/linux/unix.rs` uses it, and a lookup error
+    of a send goes to lx-ipc as a negative ino (stream: EISCONN/EOPNOTSUPP first).
+  - vfs-server `xfile.rs` `sock`: MAKE/CHECK write the node's generation word to the dcall
+    answer buffer (8 bytes, when given); CHECK of root without CAP_DAC_OVERRIDE -> KERNEL.
+  - vfs-server `calls/served.rs`: all calls on `.../statistics/X` (not only opens) go to
+    linux-server; linux-server `pseudo/mod.rs` answers their stat (4096 bytes, one inode
+    for both paths) and access, `pseudo/sys.rs` `NET_STATS_ZERO` (the other 8 files: 0).
+  - `src/compat/linux/devices.rs`: `net_sysfs_task` rewrites only changed interfaces and
+    removes all after two empty lists in a row.
+  - lx-ipc: arena caps (`BOX_MAX` 1 MiB a box, `UID_DGRAM_MAX` 16 MiB a user,
+    `DGRAM_MAX` 48 MiB in all), one-at-a-time wakeups, path names keyed by (ino, gen),
+    abstract names by the socket's `LxCall::net_ns` (socket record: `ns` appended, path
+    address kind 3 with gen). `LxCall::caps` are the init-namespace effective caps (0
+    inside a user namespace) except `LX_NET_CAPS`: the claim check's CAP_SYS_ADMIN/
+    SETUID/SETGID are init-namespace caps (Linux checks the socket's user namespace,
+    the initial one for every socket here).
+  - For 26-K (netns): abstract names are per `net_ns` already (0 for all until 26-K fills
+    it for `socket`); `call_obj_ino`/`call_obj_node` do not set `net_ns` (path names need
+    none). `/proc/net/dev` and `/sys/class/net` statistics read the first namespace only
+    (`procx::net_dev` -> `proc_net_text_in("dev", 0)`; `net_sysfs_task` lists the host's
+    interfaces): per-namespace views are 26-K's.
+- Tests: `unixdgram` 176 cases (+ `unixdgram_expect_nobody.h`: the run as nobody compares
+  with Linux's nobody results). Merge: rebuild esp/bin/unixdgram.elf from the new source
+  (both headers next to the .c).

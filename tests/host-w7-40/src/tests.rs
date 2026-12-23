@@ -497,7 +497,10 @@ fn net_statistics_files() {
     assert_eq!(s("class/net/eth0/statistics/rx_bytes"), Some(SysFile::NetStat(0)));
     assert_eq!(s("devices/virtual/net/wlan0/statistics/tx_packets"), Some(SysFile::NetStat(9)));
     assert_eq!(s("class/net/eth0/statistics/collisions"), Some(SysFile::NetStat(13)));
-    assert_eq!(s("class/net/eth0/statistics/rx_crc_errors"), None);
+    // (w26-n review 1: the counters the service does not keep: 16 on, always 0)
+    assert_eq!(s("class/net/eth0/statistics/rx_crc_errors"), Some(SysFile::NetStat(16)));
+    assert_eq!(s("class/net/eth0/statistics/tx_window_errors"), Some(SysFile::NetStat(23)));
+    assert_eq!(s("class/net/eth0/statistics/rx_bogus"), None);
     assert_eq!(s("class/net/eth0/mtu"), None);
     assert_eq!(s("class/net/eth0/statistics/../mtu"), None);
     assert_eq!(sys::net_iface(b"class/net/eth0/statistics/rx_bytes"), Some("eth0"));

@@ -65,6 +65,27 @@ a `connect`ed datagram socket nothing (pid 0, uid/gid -1), as Linux.
 - **Poll**: readable with a datagram queued or after `SHUT_RD`; writable while a quarter
   of the send buffer is free and the connected peer (if any) is not full.
 
+### The shared arena (review 1)
+
+All of lx-ipc's queues (streams: D-Bus, Wayland, X; datagram boxes) live in one 128 MiB
+arena. Linux bounds a datagram queue only by its senders' `SO_SNDBUF` and
+`max_dgram_qlen`: 513 senders of 212,960 bytes each could fill some 109 MB, here the whole
+arena, and every stream socket would then fail with `ENOBUFS`. So, beyond Linux:
+
+- **A box holds at most 1 MiB** of arena bytes (data and metadata, `BOX_MAX`); past it
+  senders wait (or `EAGAIN`) as for a full queue, also a connected-back peer. An empty box
+  always takes one datagram. Linux's own tests (512 small datagrams: 394 KB) stay below.
+- **One user's datagrams not read yet take at most 16 MiB** (`UID_DGRAM_MAX`, by the
+  sender's effective uid at the send; root is not capped by it); beyond, the send fails
+  with `ENOBUFS` (as a failed `skb` allocation on Linux).
+- **All datagrams take at most 48 MiB** (`DGRAM_MAX`), root's too: 80 MiB always stay for
+  connections. The unixdgram test's `flood.*` cases: uid 65534 floods 64 boxes from 1500
+  sockets, then a stream pair moves 1 MiB, a new connection works, and root's datagram
+  gets through.
+- Waiting senders are woken one at a time while the receiver has room (`Dwork::wake`), not
+  all at every read; a sender waits for one receiver (`blocked_at`), and leaves the list
+  when it closes.
+
 ## Ends
 
 - The peer closed: the next send says `ECONNREFUSED` once, then `ENOTCONN` (the peer is
@@ -75,17 +96,42 @@ a `connect`ed datagram socket nothing (pid 0, uid/gid -1), as Linux.
   read); senders to it get `EPIPE` (no `SIGPIPE`). `SHUT_WR`: its own sends `EPIPE`.
 - `/proc/net/unix` lists them (type 2, state 1, or 3 when connected).
 
+## Names (review 1)
+
+- A **path name** is its node: number and generation word (24-O's `gen_word`, the low 32
+  bits of ZFS's generation), from vfs-server (`LX_VFS_OP_SOCK` MAKE/CHECK write it in the
+  8-byte answer buffer) or the kernel (`socket_node_for_connect`/`make_socket_node`,
+  carried in `LxCall::fh_off` by `call_obj_node`). A new node that got the number of an
+  unlinked one reaches no socket (`ECONNREFUSED`, as Linux). The numbers are one space:
+  pool objects, tmpfs and bind mounts (pool trees) plain, FUSE nodes tagged with their
+  connection (generation 0), so a node on another mount never has a pool node's key.
+- An **abstract name** belongs to the network namespace the socket was made in
+  (`LxCall::net_ns` of the `socket`/`socketpair` call; accepted sockets take their
+  listener's; kept in the socket record). With one namespace (before 26-K) all are 0.
+- The **permission** to send: write on the node (as `connect`). Root without
+  `CAP_DAC_OVERRIDE` is checked by the mode bits and ACLs (Linux's `generic_permission`):
+  vfs-server leaves that case to the kernel, which sees the task's own capabilities.
+  Linux's Landlock does not restrict sends to path sockets (no right covers them; ABI 6
+  scopes abstract ones only) and fanotify reports nothing for them, so the kernel's walk
+  for `sendmsg` (which a Landlocked caller gets) answers as `sendto`: the test's
+  `landlock.*` cases.
+- A kernel lookup error (`ENOENT`, `EACCES`, `ECONNREFUSED`) goes to lx-ipc as the node
+  (negative): a stream socket answers `EISCONN`/`EOPNOTSUPP` first, as Linux.
+
 ## Tests
 
-`tests/linux/unixdgram_test.c` (in the suite as `unixdgram`): 158 cases, the expected
-answers (`unixdgram_expect.h`) recorded from Linux (WSL2 5.15, root): build it and run it
-in WSL and in Hydra, both say `PASSED: 158 cases`. `-p` prints the answers in the header's
-form (to record them again). Linux's `max_dgram_qlen` differs (WSL 10, Ubuntu's systemd
+`tests/linux/unixdgram_test.c` (in the suite as `unixdgram`): 176 cases (review 1: 158
+before), the expected answers (`unixdgram_expect.h`) recorded from Linux (WSL2 5.15,
+root): build it and run it in WSL and in Hydra, both say `PASSED: 176 cases`. `-p` prints
+the answers in the header's form (to record them again). Run as uid 65534 it compares with
+`unixdgram_expect_nobody.h` first (Linux's results as nobody where they differ from
+root's: the permission cases' nodes are then the sender's own, claims of root's IDs are `EPERM`, children that need root cannot set up); WSL as nobody says
+`PASSED: 176` too. Linux's `max_dgram_qlen` differs (WSL 10, Ubuntu's systemd
 512): the test reads the sysctl.
 
-VM test `tests/unix-dgram/vm-test.sh` (w26-n results): the test as root `PASSED: 158`, as
-nobody the same 10 cases fail as in WSL as nobody (the permission and credential cases
-that need root); `restart`: datagrams queued (path, abstract, socket pair, connected,
+VM test `tests/unix-dgram/vm-test.sh` (review 1 results): the test as root and as nobody
+`PASSED: 176` (158 and the same 10 nobody differences as WSL before review 1); the counter
+files `stat` 4096 bytes with one inode from both paths; `restart`: datagrams queued (path, abstract, socket pair, connected,
 `SCM_RIGHTS`) survive `service kill lx_ipc` with their senders' names and credentials, and
 new sends work after it; cups and a `systemd-notify` unit are `activating` until
 `READY=1`; `LOGIN=1`: the KDE login case passes (the session's own Type=notify units).

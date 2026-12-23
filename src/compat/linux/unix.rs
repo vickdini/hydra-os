@@ -56,15 +56,15 @@ pub fn server_call(dev: &Arc<dyn super::chardev::CharDevice>, num: u64, a: [u64;
     let path = &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())];
     if num == 42 {
         return match super::vfs::socket_node_for_connect(path) {
-            Ok(ino) => crate::lx::call_obj_ino(num, a, dev, ino),
+            Ok((ino, gen)) => crate::lx::call_obj_node(num, a, dev, ino, gen),
             Err(e) => e,
         };
     }
-    let ino = match super::vfs::make_socket_node(path) {
+    let (ino, gen) = match super::vfs::make_socket_node(path) {
         Ok(i) => i,
         Err(e) => return if e == -17 { EADDRINUSE } else { e },
     };
-    let r = crate::lx::call_obj_ino(num, a, dev, ino);
+    let r = crate::lx::call_obj_node(num, a, dev, ino, gen);
     if r < 0 {
         super::vfs::unlink_socket_node(path);
     }
@@ -82,7 +82,9 @@ fn msg_name(msg: u64) -> Option<(u64, u64)> {
 }
 
 /// A send (`num`, `a`) to the `sockaddr_un` (`ptr`, `len`): a path name's node goes with it
-/// (or its error answers); another address goes as it is.
+/// (and its generation word); another address goes as it is. Review 1: a lookup error goes
+/// to lx-ipc as the node (negative), which answers it after the checks Linux makes first (a
+/// stream socket's `EISCONN`/`EOPNOTSUPP` whatever the name).
 fn send_to_path(dev: &Arc<dyn super::chardev::CharDevice>, num: u64, a: [u64; 6], ptr: u64, len: u64) -> i64 {
     if !(3..=110).contains(&len) {
         return crate::lx::call_obj(num, a, dev);
@@ -100,8 +102,8 @@ fn send_to_path(dev: &Arc<dyn super::chardev::CharDevice>, num: u64, a: [u64; 6]
     let name = &b[2..];
     let path = &name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())];
     match super::vfs::socket_node_for_connect(path) {
-        Ok(ino) => crate::lx::call_obj_ino(num, a, dev, ino),
-        Err(e) => e,
+        Ok((ino, gen)) => crate::lx::call_obj_node(num, a, dev, ino, gen),
+        Err(e) => crate::lx::call_obj_node(num, a, dev, e as u64, 0),
     }
 }
 

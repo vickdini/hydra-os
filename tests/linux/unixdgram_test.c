@@ -9,7 +9,8 @@
 // Each case prints one line "ok   NAME: RESULT" or "FAIL NAME: RESULT (Linux: EXPECTED)".
 // The expected results are a run of this program under Linux (WSL2 kernel 5.15, as root):
 // `./unixdgram -p` prints the results only (no expectations), for comparing a new kernel.
-// Run as root (it drops to uid 65534 in children for the permission cases).
+// Run as root (it drops to uid 65534 in children for the permission cases); a run as uid
+// 65534 compares with unixdgram_expect_nobody.h (Linux's results as nobody) first.
 // Build: gcc -O1 -w -o unixdgram unixdgram_test.c
 #define _GNU_SOURCE
 #include <errno.h>
@@ -32,6 +33,11 @@
 #include <time.h>
 #include <grp.h>
 #include <unistd.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sched.h>
 
 static int fails, cases, probe;
 static char dir[64];
@@ -41,7 +47,16 @@ static const char *expect[][2] = {
 #include "unixdgram_expect.h"
     {NULL, NULL}};
 
+// w26-n review 1: Linux's results of a run as uid 65534 (`su nobody`), the cases whose
+// result differs from root's (permissions, claims, the setup a child cannot make)
+static const char *expect_nobody[][2] = {
+#include "unixdgram_expect_nobody.h"
+    {NULL, NULL}};
+
 static const char *expected(const char *name) {
+    if (geteuid() != 0)
+        for (int i = 0; expect_nobody[i][0]; i++)
+            if (!strcmp(expect_nobody[i][0], name)) return expect_nobody[i][1];
     for (int i = 0; expect[i][0]; i++)
         if (!strcmp(expect[i][0], name)) return expect[i][1];
     return NULL;
@@ -324,6 +339,65 @@ static int cred_r(void *p) {
     return send_cred(s, c->name, c->pid ? c->pid : getpid(), c->uid, c->gid) == 1 ? 0 : errno;
 }
 
+// w26-n review 1 helpers
+
+// sendmsg (not sendto) of one byte to `name`
+static long sendmsg_name(int s, const char *name) {
+    char byte = 'm';
+    struct iovec iov = {&byte, 1};
+    struct sockaddr_un a;
+    socklen_t l = mkaddr(&a, name);
+    struct msghdr m = {0};
+    m.msg_name = &a;
+    m.msg_namelen = l;
+    m.msg_iov = &iov;
+    m.msg_iovlen = 1;
+    return sendmsg(s, &m, 0);
+}
+
+static int sendmsg_r(void *name) {
+    int s = dgram();
+    return sendmsg_name(s, (const char *)name) == 1 ? 0 : errno;
+}
+
+// A child with real uid 65534, effective 65533, saved 65532 (no capabilities): sends to
+// `name` plain (SO_PASSCRED shows the real IDs) and with claims of each of its IDs and of
+// another; its exit code packs the claims' results (bit i: claim i refused)
+static int realuid_child(const char *name) {
+    pid_t p = fork();
+    if (p == 0) {
+        if (setgroups(0, NULL) < 0) _exit(200);
+        if (setresgid(65534, 65533, 65532) < 0 || setresuid(65534, 65533, 65532) < 0) _exit(201);
+        int s = dgram();
+        if (sendto_name(s, "p", 1, 0, name) != 1) _exit(202);
+        int bits = 0;
+        uid_t claims[4] = {65534, 65533, 65532, 1234};
+        for (int i = 0; i < 4; i++)
+            if (send_cred(s, name, getpid(), claims[i], 65534) != 1) bits |= 1 << i;
+        _exit(bits);
+    }
+    int st;
+    waitpid(p, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 255;
+}
+
+// A Landlocked child (every file system right of ABI 1 handled, no rule): sendto and
+// sendmsg to path `name`; exit code: 100 no Landlock, else bit 0 sendto failed, bit 1
+// sendmsg failed, bit 2 an open of the directory refused (Landlock in force)
+static int landlock_r(void *name) {
+    struct { uint64_t fs; } attr = {(1ULL << 13) - 1};
+    int rs = syscall(444, &attr, sizeof attr, 0);
+    if (rs < 0) return 100;
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    if (syscall(446, rs, 0) < 0) return 101;
+    int bits = 0;
+    int s = dgram();
+    if (sendto_name(s, "l", 1, 0, (const char *)name) != 1) bits |= 1;
+    if (sendmsg_name(s, (const char *)name) != 1) bits |= 2;
+    if (open(dir, O_RDONLY | O_DIRECTORY) < 0) bits |= 4;
+    return bits;
+}
+
 int main(int argc, char **argv) {
     probe = argc > 1 && !strcmp(argv[1], "-p");
     signal(SIGPIPE, on_pipe);
@@ -448,6 +522,10 @@ int main(int argc, char **argv) {
         res("perm.sendto_no_write", "%s", en(as_nobody(send_r, "r.sock")));
         res("perm.connect_no_write", "%s", en(as_nobody(connect_r, "r.sock")));
         chmod(p, 0777);
+        // (review 1: sendmsg finds the node as sendto does)
+        chmod(p, 0755);
+        res("perm.sendmsg_no_write", "%s", en(as_nobody(sendmsg_r, "r.sock")));
+        chmod(p, 0777);
         res("perm.sendto_write", "%s", en(as_nobody(send_r, "r.sock")));
         drain(r);
         // a directory on the way without search permission
@@ -555,6 +633,15 @@ int main(int argc, char **argv) {
         sendto_name(pc, "a", 1, 0, "r.sock");
         res("autobind.passcred_sender", "%s", recv_from(r, MSG_DONTWAIT));
         close(pc);
+        // (review 1: a sender whose real, effective and saved IDs differ, no capabilities:
+        // SO_PASSCRED shows the real ones; it may claim any of its own, not another)
+        drain(r);
+        res("cred.realuid_claims", "refused=%d", realuid_child("r.sock"));
+        res("cred.realuid_plain", "%s", recv_cred(r, self));
+        res("cred.realuid_claim_real", "%s", recv_cred(r, self));
+        res("cred.realuid_claim_eff", "%s", recv_cred(r, self));
+        res("cred.realuid_claim_saved", "%s", recv_cred(r, self));
+        res("cred.realuid_none_more", "%s", recv_cred(r, self));
         int zero = 0;
         setsockopt(r, SOL_SOCKET, SO_PASSCRED, &zero, sizeof zero);
         sendto_name(s1, "c", 1, 0, "r.sock");
@@ -931,6 +1018,159 @@ int main(int argc, char **argv) {
         close(s);
         res("sender_closed.recv", "%s", recv_from(q, MSG_DONTWAIT));
         close(q);
+    }
+
+    // ---- review 1: a path name is its node: a new node that took the number of an unlinked
+    // one (ZFS hands numbers out again) is not the old socket's (Linux: ECONNREFUSED)
+    {
+        int old = bound("reuse_a.sock");
+        char pa[128], pb[160];
+        snprintf(pa, sizeof pa, "%s/reuse_a.sock", dir);
+        struct stat sa;
+        stat(pa, &sa);
+        unlink(pa);
+        res("reuse.old_path", "%s", rv(sendto_name(s1, "o", 1, 0, "reuse_a.sock")));
+        long last = 0;
+        int same = 0;
+        for (int i = 0; i < 64; i++) {
+            snprintf(pb, sizeof pb, "%s/reuse_b%d.sock", dir, i);
+            if (mknod(pb, S_IFSOCK | 0777, 0) < 0) break;
+            struct stat sb;
+            stat(pb, &sb);
+            char nb[32];
+            snprintf(nb, sizeof nb, "reuse_b%d.sock", i);
+            last = sendto_name(s1, "n", 1, 0, nb);
+            if (last >= 0 || errno != ECONNREFUSED) break;
+            same += sb.st_ino == sa.st_ino;
+        }
+        res("reuse.new_nodes", "%s", rv(last));
+        // (whether a number came again is the file system's: not compared)
+        if (!probe) printf("     (reuse: %d of the new nodes took the old number)\n", same);
+        res("reuse.old_socket_empty", "%s", recv_from(old, MSG_DONTWAIT));
+        close(old);
+    }
+
+    // ---- review 1: socket nodes on a tmpfs (another mount) reach no socket of the pool
+    {
+        pid_t p = fork();
+        if (p == 0) {
+            char m[128], q[160];
+            snprintf(m, sizeof m, "%s/mnt", dir);
+            mkdir(m, 0755);
+            if (unshare(CLONE_NEWNS) < 0 || mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0 || mount("tmpfs", m, "tmpfs", 0, "size=1m") < 0) _exit(100);
+            int s = dgram(), refused = 0;
+            for (int i = 0; i < 32; i++) {
+                snprintf(q, sizeof q, "%s/n%d", m, i);
+                if (mknod(q, S_IFSOCK | 0777, 0) < 0) _exit(101);
+                char nm[32];
+                snprintf(nm, sizeof nm, "mnt/n%d", i);
+                refused += sendto_name(s, "t", 1, 0, nm) < 0 && errno == ECONNREFUSED;
+            }
+            int t = bound("mnt/live.sock");
+            long ok = sendto_name(s, "t", 1, 0, "mnt/live.sock");
+            char b[4];
+            _exit(refused == 32 && ok == 1 && recv(t, b, sizeof b, MSG_DONTWAIT) == 1 ? 0 : 102);
+        }
+        int st;
+        waitpid(p, &st, 0);
+        res("tmpfs.nodes_refused_live_ok", "%d", WIFEXITED(st) ? WEXITSTATUS(st) : 255);
+        drain(r);
+    }
+
+    // ---- review 1: Landlock (Linux's) does not restrict sends to path sockets: sendto and
+    // sendmsg alike
+    {
+        res("landlock.sendto_sendmsg", "bits=%d", as_nobody(landlock_r, "r.sock"));
+        res("landlock.received", "%s", recv_from(r, MSG_DONTWAIT));
+        res("landlock.received2", "%s", recv_from(r, MSG_DONTWAIT));
+    }
+
+    // ---- review 1: a flood of datagrams from an unprivileged user (many senders, receivers
+    // that never read) leaves connections working: a stream pair and a new connection carry
+    // their bytes, a root datagram gets through
+    {
+        char fd2[128];
+        snprintf(fd2, sizeof fd2, "%s/flood", dir);
+        mkdir(fd2, 0777);
+        chmod(fd2, 0777);
+        int pfd[2];
+        pipe(pfd);
+        pid_t p = fork();
+        if (p == 0) {
+            close(pfd[0]);
+            struct rlimit rl = {4096, 4096};
+            setrlimit(RLIMIT_NOFILE, &rl);
+            if (setgroups(0, NULL) < 0 || setresgid(65534, 65534, 65534) < 0 || setresuid(65534, 65534, 65534) < 0) _exit(201);
+            int rcv[64];
+            char nm[64];
+            for (int i = 0; i < 64; i++) {
+                snprintf(nm, sizeof nm, "flood/r%d.sock", i);
+                rcv[i] = bound(nm);
+            }
+            static char big[200000];
+            long sent = 0;
+            for (int k = 0; k < 1500; k++) {
+                int s = dgram();
+                if (s < 0) break;
+                int one = 425984;
+                setsockopt(s, SOL_SOCKET, SO_SNDBUF, &one, sizeof one);
+                snprintf(nm, sizeof nm, "flood/r%d.sock", k % 64);
+                for (int j = 0; j < 4; j++) {
+                    long n = sendto_name(s, big, j == 0 ? 200000 : 4096, MSG_DONTWAIT, nm);
+                    if (n < 0) break;
+                    sent += n;
+                }
+            }
+            write(pfd[1], "x", 1);
+            pause();
+            _exit(0);
+        }
+        close(pfd[1]);
+        char x;
+        read(pfd[0], &x, 1);
+        close(pfd[0]);
+        // a stream pair carries 1 MiB
+        int sp[2];
+        socketpair(AF_UNIX, SOCK_STREAM, 0, sp);
+        static char chunk[65536];
+        long moved = 0;
+        for (int i = 0; i < 16; i++) {
+            long w = send(sp[0], chunk, sizeof chunk, MSG_DONTWAIT);
+            if (w <= 0) break;
+            long got = 0;
+            while (got < w) {
+                long n = recv(sp[1], chunk, sizeof chunk, 0);
+                if (n <= 0) break;
+                got += n;
+            }
+            moved += got;
+        }
+        res("flood.stream_pair", "%s", moved == 16 * 65536 ? "1MiB" : rv(moved));
+        // a new connection to a listener
+        int l = socket(AF_UNIX, SOCK_STREAM, 0);
+        struct sockaddr_un a;
+        socklen_t al = mkaddr(&a, "flood_l.sock");
+        bind(l, (struct sockaddr *)&a, al);
+        listen(l, 4);
+        int c = socket(AF_UNIX, SOCK_STREAM, 0);
+        long cr = connect(c, (struct sockaddr *)&a, al);
+        int acc = accept(l, NULL, NULL);
+        long w = send(c, "dbus", 4, 0);
+        char b4[8] = {0};
+        long rn = acc >= 0 ? recv(acc, b4, sizeof b4, 0) : -1;
+        res("flood.stream_connect", "connect=%s send=%s recv=%s", rv(cr), rv(w), rv(rn));
+        // a root datagram to a root receiver
+        int fr = bound("flood_root.sock");
+        res("flood.root_dgram", "%s", rv(sendto_name(s1, "R", 1, MSG_DONTWAIT, "flood_root.sock")));
+        res("flood.root_dgram_recv", "%s", recv_from(fr, MSG_DONTWAIT));
+        close(fr);
+        close(acc);
+        close(c);
+        close(l);
+        close(sp[0]);
+        close(sp[1]);
+        kill(p, SIGKILL);
+        waitpid(p, NULL, 0);
     }
 
     // ---- /proc/net/unix lists a bound datagram socket

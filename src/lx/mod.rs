@@ -975,6 +975,13 @@ pub fn call_obj(nr: u64, args: [u64; 6], dev: &Arc<dyn crate::compat::linux::cha
 
 /// [`call_obj`] with [`LxCall::ino`] (Group 13: the socket node of `bind`/`connect`).
 pub fn call_obj_ino(nr: u64, args: [u64; 6], dev: &Arc<dyn crate::compat::linux::chardev::CharDevice>, ino: u64) -> i64 {
+    call_obj_node(nr, args, dev, ino, 0)
+}
+
+/// w26-n review 1: [`call_obj_ino`] for a Unix socket call with a path name's node `ino`
+/// and its generation word `gen` (in [`LxCall::fh_off`], which a socket call has no other
+/// use for); `ino` negative: the lookup's error, lx-ipc answers it in Linux's order.
+pub fn call_obj_node(nr: u64, args: [u64; 6], dev: &Arc<dyn crate::compat::linux::chardev::CharDevice>, ino: u64, gen: u64) -> i64 {
     let Some(o) = dev.as_server() else { return EBADF };
     // (wave6 G21: an object of a dead instance fails with its kind's error; a restarting
     // service's live objects wait for it)
@@ -986,6 +993,7 @@ pub fn call_obj_ino(nr: u64, args: [u64; 6], dev: &Arc<dyn crate::compat::linux:
     c.obj = slot;
     c.obj_flags = o.flags();
     c.ino = ino;
+    c.fh_off = gen;
     c.svc = x.id as u32;
     call_ident(x, c, false)
 }

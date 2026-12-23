@@ -3043,28 +3043,34 @@ fn net_sig(i: &crate::net::client::IfEntry) -> (u32, String, u32, u32, [u8; 6]) 
 }
 
 /// Every 3 s: the network service's interfaces; when they changed, their `/sys` entries are
-/// written again (interfaces gone are removed).
+/// written again (interfaces gone are removed). Review 1: only the interfaces whose state
+/// changed are written (a Wi-Fi link going up and down rewrites its own few files, those
+/// whose content changed); no interface at all (not even `lo`: the service is gone or
+/// restarting) in two looks in a row removes them all.
 #[cfg(target_os = "uefi")]
 fn net_sysfs_task() {
     let mut last: Option<Vec<(u32, String, u32, u32, [u8; 6])>> = None;
+    let mut empty = 0u32;
     loop {
         let ifs = crate::net::client::iflist();
         let sig: Vec<_> = ifs.iter().map(net_sig).collect();
-        if !ifs.is_empty() && last.as_ref() != Some(&sig) {
-            refresh_net_tree(&ifs);
+        empty = if ifs.is_empty() { empty.saturating_add(1) } else { 0 };
+        if (!ifs.is_empty() || empty == 2) && last.as_ref() != Some(&sig) {
+            refresh_net_tree(&ifs, last.as_deref());
             last = Some(sig);
         }
         crate::task::sleep_ms(3000);
     }
 }
 
-/// Rewrites `/sys/class/net` and `/sys/devices/virtual/net` for interfaces `ifs`.
+/// Rewrites `/sys/class/net` and `/sys/devices/virtual/net` for interfaces `ifs` (those
+/// whose state `before` shows unchanged keep their files).
 #[cfg(target_os = "uefi")]
-fn refresh_net_tree(ifs: &[crate::net::client::IfEntry]) {
+fn refresh_net_tree(ifs: &[crate::net::client::IfEntry], before: Option<&[(u32, String, u32, u32, [u8; 6])]>) {
     let Some(root) = LINUX_ROOT.lock().clone() else { return };
     let Ok(root_ino) = crate::fs::ZfsClient::resolve(0, root.as_bytes(), true) else { return };
     let mut tree = Tree { root: root_ino, changed: false, at: String::new() };
-    if let Err(e) = crate::fs::zfs::with_server(|s| net_tree(&mut tree, s, ifs)) {
+    if let Err(e) = crate::fs::zfs::with_server(|s| net_tree(&mut tree, s, ifs, before.unwrap_or(&[]))) {
         crate::kprintln!("[devices] rewriting /sys/class/net failed at {}: errno {}", tree.at, -e);
     }
 }
@@ -3073,7 +3079,7 @@ fn refresh_net_tree(ifs: &[crate::net::client::IfEntry]) {
 /// interface as a virtual device, as for a USB or wireless one the links matter, not where
 /// they lead).
 #[cfg(target_os = "uefi")]
-fn net_tree(t: &mut Tree, s: &mut ZfsServer, ifs: &[crate::net::client::IfEntry]) -> Result<(), i64> {
+fn net_tree(t: &mut Tree, s: &mut ZfsServer, ifs: &[crate::net::client::IfEntry], before: &[(u32, String, u32, u32, [u8; 6])]) -> Result<(), i64> {
     const IFF_UP: u32 = 0x1;
     const IFF_LOOPBACK: u32 = 0x8;
     const IFF_RUNNING: u32 = 0x40;
@@ -3100,6 +3106,9 @@ fn net_tree(t: &mut Tree, s: &mut ZfsServer, ifs: &[crate::net::client::IfEntry]
     }
     for i in ifs {
         if i.name.is_empty() || i.name.contains('/') || i.name.starts_with('.') {
+            continue;
+        }
+        if before.contains(&net_sig(i)) {
             continue;
         }
         let d = alloc::format!("/sys/devices/virtual/net/{}", i.name);

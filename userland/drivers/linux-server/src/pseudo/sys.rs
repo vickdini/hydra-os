@@ -28,6 +28,20 @@ pub const NET_STATS: [&str; 16] = [
     "tx_bytes", "tx_packets", "tx_errors", "tx_dropped", "tx_fifo_errors", "collisions", "tx_carrier_errors", "tx_compressed",
 ];
 
+/// w26-n review 1: the other `statistics` files (Linux's `netstat_attrs`), which the
+/// network service does not count: always 0 (`File::NetStat` from 16 on).
+pub const NET_STATS_ZERO: [&str; 8] = ["rx_crc_errors", "rx_length_errors", "rx_missed_errors", "rx_nohandler", "rx_over_errors", "tx_aborted_errors", "tx_heartbeat_errors", "tx_window_errors"];
+
+/// The name of counter file `i` ([`NET_STATS`], then [`NET_STATS_ZERO`]).
+pub fn net_stat_name(i: u8) -> &'static str {
+    let i = i as usize;
+    if i < NET_STATS.len() {
+        NET_STATS[i]
+    } else {
+        NET_STATS_ZERO[i - NET_STATS.len()]
+    }
+}
+
 /// The interface a [`File::NetStat`] tail names (`class/net/<if>/statistics/<x>` or
 /// `devices/virtual/net/<if>/statistics/<x>`).
 pub fn net_iface(tail: &[u8]) -> Option<&str> {
@@ -81,7 +95,7 @@ pub fn classify(obj: u64, tail: &[u8]) -> Option<File> {
         ["devices", "system", "cpu", "online" | "possible" | "present"] => Some(File::CpuRange),
         ["firmware", "efi", "efivars", name] if efivar_name(name) => Some(File::Efivar),
         // w26-n: the counters of an interface
-        ["class", "net", _, "statistics", st] | ["devices", "virtual", "net", _, "statistics", st] => NET_STATS.iter().position(|x| x == st).map(|i| File::NetStat(i as u8)),
+        ["class", "net", _, "statistics", st] | ["devices", "virtual", "net", _, "statistics", st] => NET_STATS.iter().position(|x| x == st).or_else(|| NET_STATS_ZERO.iter().position(|x| x == st).map(|j| NET_STATS.len() + j)).map(|i| File::NetStat(i as u8)),
         c => super::hwmon::classify(c).map(File::Sensor), // wave15 GE
     }
 }

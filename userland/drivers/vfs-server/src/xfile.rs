@@ -243,6 +243,16 @@ fn sock_parent(c: &LxCall, who: &Ctx, path: &[u8]) -> Result<walk::Parent, i64> 
     Ok(p)
 }
 
+/// w26-n review 1: a socket node's generation word (the low 32 bits, as the kernel's
+/// `fsproto::gen_word`) in the caller's 8-byte answer buffer, when it gave one: lx-ipc keys
+/// path names by node and generation (a number ZFS hands out again is another node).
+fn sock_gen(cx: &Cx, a: &DcallArgs, gen: u64) -> Result<(), i64> {
+    if a.output_cap < 8 {
+        return Ok(());
+    }
+    cx.copy_out_any(a.output, &(gen & 0xFFFF_FFFF).to_le_bytes())
+}
+
 /// [`LX_VFS_OP_SOCK`].
 fn sock(cx: &Cx, a: &DcallArgs) -> Result<i64, i64> {
     let cs = core::mem::size_of::<LxCall>();
@@ -292,6 +302,8 @@ fn sock(cx: &Cx, a: &DcallArgs) -> Result<i64, i64> {
             // node's, or connect's check below sees a regular file (ECONNREFUSED)
             if let Ok(made) = &r {
                 cache::CACHE.forget_object(made.value);
+                // (w26-n review 1: with its generation word, lx-ipc's name key)
+                sock_gen(cx, a, zfs::getattr(made.value).map_or(0, |at| at.generation))?;
             }
             r.map(|r| r.value as i64)
         }
@@ -303,10 +315,16 @@ fn sock(cx: &Cx, a: &DcallArgs) -> Result<i64, i64> {
             if attr.mode & S_IFMT != S_IFSOCK {
                 return Err(ECONNREFUSED);
             }
+            // (w26-n review 1: root without CAP_DAC_OVERRIDE goes by the mode bits: the
+            // kernel's check, which sees the task's own capabilities)
+            if c.euid == 0 && c.caps & (1 << 1) == 0 {
+                return Err(KERNEL);
+            }
             let acl = ctxt::acl_of(n, &attr)?;
             if !ctxt::may_access(&who, &attr, acl.as_deref(), c.euid, c.egid, rules::MAY_WRITE) {
                 return Err(EACCES);
             }
+            sock_gen(cx, a, attr.generation)?;
             Ok(attr.ino as i64)
         }
         LX_VFS_SOCK_REMOVE => {

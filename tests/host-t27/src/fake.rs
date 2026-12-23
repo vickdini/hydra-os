@@ -895,24 +895,25 @@ pub mod vfs {
         format!("ino:{}", ino).into_bytes()
     }
     /// Creates a socket node (`EEXIST` if the path exists, as `mknod`).
-    pub(crate) fn make_socket_node(path: &[u8]) -> Result<u64, i64> {
+    /// (w26-n review 1: with the node's generation word, 0 here)
+    pub(crate) fn make_socket_node(path: &[u8]) -> Result<(u64, u64), i64> {
         if path_exists(path) {
             return Err(-17);
         }
         let ino = NEXT_NODE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         SOCKET_NODES.with_borrow_mut(|m| m.insert(path.to_vec(), ino));
-        Ok(ino)
+        Ok((ino, 0))
     }
     pub(crate) fn path_exists(path: &[u8]) -> bool {
         PATHS.with_borrow(|p| p.contains(path)) || SOCKET_NODES.with_borrow(|m| m.contains_key(path))
     }
     /// *mirror* of the kernel's checks: a socket node the caller may write to.
-    pub(crate) fn socket_node_for_connect(path: &[u8]) -> Result<u64, i64> {
+    pub(crate) fn socket_node_for_connect(path: &[u8]) -> Result<(u64, u64), i64> {
         if let Some(ino) = SOCKET_NODES.with_borrow(|m| m.get(path).copied()) {
             if NO_ACCESS.with_borrow(|n| n.contains(path)) {
                 return Err(-13);
             }
-            return Ok(ino);
+            return Ok((ino, 0));
         }
         Err(if PATHS.with_borrow(|p| p.contains(path)) { -111 } else { -2 })
     }

@@ -145,7 +145,18 @@ pub fn redirected(cx: &Cx) -> Answer {
     // (an efivars file exists in the pool too: its stat and access are the kernel's; only
     // a read-only open is served here)
     let r = match (cx.nr, file) {
-        (4 | 6 | 262 | 332, File::CpuRange) => stat(cx, obj, tail),
+        (4 | 6 | 262 | 332, File::CpuRange) => stat(cx, obj, tail, GEN_SIZE),
+        // (w26-n review 1: a counter file's stat: Linux's sysfs attribute, 4096 bytes)
+        (4 | 6 | 262 | 332, File::NetStat(i)) => {
+            // (an interface the network service knows, else the kernel's walk answers; one
+            // number for the file whichever path named it)
+            let known = |f: &str| net_dev_text().ok().is_some_and(|d| core::str::from_utf8(&d).is_ok_and(|d| sys::net_stat(d, f, 0).is_some()));
+            match sys::net_iface(tail).filter(|f| known(f)) {
+                Some(f) => stat(cx, obj, alloc::format!("devices/virtual/net/{}/statistics/{}", f, sys::net_stat_name(i)).as_bytes(), 4096),
+                None => None,
+            }
+        }
+        (21 | 269 | 439, File::NetStat(_)) => Some(access(cx)),
         (21 | 269 | 439, File::CpuRange) => Some(access(cx)),
         (2 | 257, _) => open(cx, obj, tail, file),
         (87 | 263, File::Efivar) => Some(efivar_unlink(cx, tail)), // wave11 GF
@@ -157,15 +168,16 @@ pub fn redirected(cx: &Cx) -> Answer {
     }
 }
 
-/// The `stat` family of a CPU range file: a read-only regular file of root's.
-fn stat(cx: &Cx, obj: u64, tail: &[u8]) -> Option<i64> {
+/// The `stat` family of a CPU range file (w26-n: or a counter file): a read-only regular
+/// file of root's, of `size` bytes.
+fn stat(cx: &Cx, obj: u64, tail: &[u8], size: u64) -> Option<i64> {
     let a = cx.args;
     let (out, x) = match cx.nr {
         4 | 6 => (a[1], false),
         262 => (a[2], false),
         _ => (a[4], true),
     };
-    let (dev, ino, mode, size) = (LX_PSEUDO_DEV_SYS, sys::ino_of(obj, tail), S_IFREG | 0o444, GEN_SIZE);
+    let (dev, ino, mode) = (LX_PSEUDO_DEV_SYS, sys::ino_of(obj, tail), S_IFREG | 0o444);
     let r = if x {
         let mut b = [0u8; 256];
         b[0..4].copy_from_slice(&0x17FFu32.to_le_bytes());
@@ -261,6 +273,7 @@ fn make(file: File, tail: &[u8]) -> Result<Vec<u8>, i64> {
         File::Sensor(f) => hwmon::text(f, &sensor_samples()).ok_or(ENODEV)?.into_bytes(),
         // w26-n: from the network service's counters (ENODEV: an interface it does not
         // know; the kernel answers from the pool's placeholder)
+        File::NetStat(i) if i as usize >= sys::NET_STATS.len() => b"0\n".to_vec(),
         File::NetStat(i) => {
             let ifc = sys::net_iface(tail).ok_or(ENODEV)?;
             let dev = net_dev_text()?;

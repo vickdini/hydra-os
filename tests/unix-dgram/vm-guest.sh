@@ -104,6 +104,9 @@ net_check() {
     i=$(ls /sys/class/net | grep -v '^lo$' | head -1)
     [ -n "$i" ] && say "$i after a download: rx_bytes=$(cat /sys/class/net/$i/statistics/rx_bytes) tx_bytes=$(cat /sys/class/net/$i/statistics/tx_bytes)"
     say "/proc/net/dev: $(grep "$i:" /proc/net/dev | tr -s ' ')"
+    # (review 1: Linux's attribute size from both paths, one inode, the uncounted files 0;
+    # a name that is no counter or no interface: the kernel's answer)
+    [ -n "$i" ] && say "stat: $(stat -c '%s %i' /sys/class/net/$i/statistics/rx_bytes /sys/devices/virtual/net/$i/statistics/rx_bytes | tr '\n' ' ') rx_crc_errors=$(cat /sys/class/net/$i/statistics/rx_crc_errors) size=$(stat -c %s /sys/class/net/$i/statistics/rx_crc_errors) bogus=$(stat -c %s /sys/class/net/$i/statistics/bogus 2>&1 | cut -c1-40) noif=$(stat -c %s /sys/class/net/nosuch0/statistics/rx_bytes 2>&1 | cut -c1-50)"
     say "ip -s link (first 12):"
     ip -s link 2>&1 | head -12 | sed 's/^/W26N   /'
 }
