@@ -462,8 +462,8 @@ fn send_ip_result(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, paylo
     }
     // w26-k: through the hooks when the namespace runs them (`fwd.rs`)
     if crate::nft::hooks(crate::netns::cur()) {
-        crate::fwd::output(src, dst, oif, proto, payload);
-        return;
+        crate::fwd::output(src, dst, oif, proto, payload); // (w26-d+k merge: ARP failures through the hooks are not reported as EHOSTUNREACH yet)
+        return Ok(());
     }
     // wave13 GFX: a virtual link first; other namespaces have no card
     if crate::netns::link_send(src, dst, proto, payload) || crate::netns::cur() != 0 {
