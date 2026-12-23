@@ -63,6 +63,9 @@ const IFLA_LINK: u16 = 5;
 const IFLA_OPERSTATE: u16 = 16;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_NET_NS_PID: u16 = 19;
+// w26-k: bridges and named namespaces
+const IFLA_MASTER: u16 = 10;
+const IFLA_NET_NS_FD: u16 = 28;
 const IFLA_INFO_KIND: u16 = 1;
 const IFLA_INFO_DATA: u16 = 2;
 const VETH_INFO_PEER: u16 = 1;
@@ -161,10 +164,17 @@ pub fn link_body(i: &IfRec) -> Vec<u8> {
     if i.peer != 0 {
         attr(&mut b, IFLA_LINK, &i.peer.to_le_bytes());
     }
-    if i.kind == NETS_LINK_VETH || i.kind == NETS_LINK_EPAIR {
+    if i.kind == NETS_LINK_VETH || i.kind == NETS_LINK_EPAIR || i.kind == NETS_LINK_BRIDGE {
         let mut info = Vec::new();
-        attr(&mut info, IFLA_INFO_KIND, if i.kind == NETS_LINK_VETH { b"veth\0" } else { b"epair\0" });
+        attr(&mut info, IFLA_INFO_KIND, match i.kind {
+            NETS_LINK_VETH => b"veth\0".as_slice(),
+            NETS_LINK_BRIDGE => b"bridge\0".as_slice(), // w26-k
+            _ => b"epair\0".as_slice(),
+        });
         attr(&mut b, IFLA_LINKINFO, &info);
+    }
+    if i.master != 0 {
+        attr(&mut b, IFLA_MASTER, &i.master.to_le_bytes()); // w26-k
     }
     let t = crate::linkstats::Traffic { rx_packets: i.rx.1, rx_bytes: i.rx.0, tx_packets: i.tx.1, tx_bytes: i.tx.0 };
     attr(&mut b, crate::linkstats::IFLA_STATS, &crate::linkstats::stats32(t));
@@ -271,6 +281,30 @@ pub fn proc_net(file: u64, ns: u32) -> String {
 }
 // w23-r end
 
+/// w26-k: the network namespace descriptor `fd` of the caller names (`IFLA_NET_NS_FD`).
+fn ns_of_fd(cx: &Cx, fd: u32) -> Result<u32, i32> {
+    let mut i = LxTaskInfo::default();
+    sys::lx_obj(LX_INFO_TASK, cx.id, fd as u64 | LX_INFO_TASK_NSFD, &mut i as *mut LxTaskInfo as u64).map_err(|e| e as i32)?;
+    Ok(i.net_ns)
+}
+
+/// The namespace an `IFLA_NET_NS_PID` or `IFLA_NET_NS_FD` in `a` names, checked: the caller
+/// must hold `CAP_NET_ADMIN` over it (`Ok(None)`: neither is there).
+fn target_ns(cx: &Cx, a: &[(u16, &[u8])]) -> Result<Option<u32>, i32> {
+    let n = if let Some(pid) = find(a, IFLA_NET_NS_PID).and_then(u32_of) {
+        ns_of_pid(cx, pid).ok_or(-3)? // ESRCH
+    } else if let Some(fd) = find(a, IFLA_NET_NS_FD).and_then(u32_of) {
+        ns_of_fd(cx, fd)?
+    } else {
+        return Ok(None);
+    };
+    // wave16 GS: CAP_NET_ADMIN over the target namespace too (Linux: over its owner)
+    if !crate::inet::cap_over(cx, CAP_NET_ADMIN, n) {
+        return Err(EPERM);
+    }
+    Ok(Some(n))
+}
+
 /// The network namespace process `pid` is in (`None`: no such process the caller sees).
 fn ns_of_pid(cx: &Cx, pid: u32) -> Option<u32> {
     let mut i = LxTaskInfo::default();
@@ -371,15 +405,10 @@ fn change(cx: &Cx, ns: u32, ty: u16, flags: u16, body: &[u8]) -> i32 {
             let change = u32::from_le_bytes(body[12..16].try_into().unwrap());
             let a = attrs(&body[16..]);
             let kind = find(&a, IFLA_LINKINFO).and_then(|li| find(&attrs(li), IFLA_INFO_KIND).map(cstr));
-            let target_ns = match find(&a, IFLA_NET_NS_PID).and_then(u32_of) {
-                Some(pid) => match ns_of_pid(cx, pid) {
-                    // wave16 GS: CAP_NET_ADMIN over the target namespace too (Linux: over
-                    // its owner), not only over the one the request came from
-                    Some(n) if !crate::inet::cap_over(cx, CAP_NET_ADMIN, n) => return EPERM,
-                    Some(n) => Some(n),
-                    None => return -3, // ESRCH
-                },
-                None => None,
+            // (w26-k: by process or by namespace descriptor; wave16 GS: CAP_NET_ADMIN over it)
+            let to_ns = match target_ns(cx, &a) {
+                Ok(t) => t,
+                Err(e) => return e,
             };
             let existing = which(ns, index, &a);
             if existing.is_none() && flags & NLM_F_CREATE != 0 {
@@ -387,6 +416,7 @@ fn change(cx: &Cx, ns: u32, ty: u16, flags: u16, body: &[u8]) -> i32 {
                 let k = match kind.as_deref() {
                     Some("veth") => NETS_LINK_VETH,
                     Some("epair") => NETS_LINK_EPAIR,
+                    Some("bridge") => NETS_LINK_BRIDGE, // w26-k
                     Some(_) => return EOPNOTSUPP,
                     None => return ENODEV,
                 };
@@ -398,21 +428,25 @@ fn change(cx: &Cx, ns: u32, ty: u16, flags: u16, body: &[u8]) -> i32 {
                         // (an ifinfomsg, then the peer's attributes)
                         let pa = attrs(p.get(16..).unwrap_or(&[]));
                         peer_name = find(&pa, IFLA_IFNAME).map(cstr).unwrap_or_default();
-                        if let Some(pid) = find(&pa, IFLA_NET_NS_PID).and_then(u32_of) {
-                            match ns_of_pid(cx, pid) {
-                                // wave16 GS: (as for the first end's namespace)
-                                Some(n) if !crate::inet::cap_over(cx, CAP_NET_ADMIN, n) => return EPERM,
-                                Some(n) => peer_ns = n,
-                                None => return -3,
-                            }
+                        // (w26-k: by process or descriptor; wave16 GS: as for the first end's)
+                        match target_ns(cx, &pa) {
+                            Ok(Some(n)) => peer_ns = n,
+                            Ok(None) => {}
+                            Err(e) => return e,
                         }
                     }
                 }
-                let first_ns = target_ns.unwrap_or(ns);
+                let first_ns = to_ns.unwrap_or(ns);
                 return match netc::link_add(k, first_ns, &name, peer_ns, &peer_name) {
                     Ok((ia, _)) => {
                         if change & IFF_UP != 0 && ifi_flags & IFF_UP != 0 {
                             let _ = netc::link_set(first_ns, ia, 1, 1);
+                        }
+                        // w26-k: made as a bridge's port
+                        if let Some(m) = find(&a, IFLA_MASTER).and_then(u32_of) {
+                            if let Err(e) = netc::link_set(first_ns, ia, 5, m as u64) {
+                                return e as i32;
+                            }
                         }
                         0
                     }
@@ -436,12 +470,20 @@ fn change(cx: &Cx, ns: u32, ty: u16, flags: u16, body: &[u8]) -> i32 {
                     return e as i32;
                 }
             }
+            // w26-k: a bridge's port (0: no bridge's)
+            if let Some(m) = find(&a, IFLA_MASTER).and_then(u32_of) {
+                if m != i.master {
+                    if let Err(e) = netc::link_set(ns, i.index, 5, m as u64) {
+                        return e as i32;
+                    }
+                }
+            }
             if change & IFF_UP != 0 || (change == 0 && ty == RTM_NEWLINK && ifi_flags & IFF_UP != 0) {
                 if let Err(e) = netc::link_set(ns, i.index, 1, (ifi_flags & IFF_UP != 0) as u64) {
                     return e as i32;
                 }
             }
-            if let Some(to) = target_ns {
+            if let Some(to) = to_ns {
                 return errno(netc::link_set(ns, i.index, 2, to as u64));
             }
             0
@@ -450,7 +492,7 @@ fn change(cx: &Cx, ns: u32, ty: u16, flags: u16, body: &[u8]) -> i32 {
             let index = body.get(4..8).map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap()));
             let a = attrs(body.get(16..).unwrap_or(&[]));
             match which(ns, index, &a) {
-                Some(i) if i.kind == NETS_LINK_VETH || i.kind == NETS_LINK_EPAIR => errno(netc::link_del(ns, i.index)),
+                Some(i) if i.kind == NETS_LINK_VETH || i.kind == NETS_LINK_EPAIR || i.kind == NETS_LINK_BRIDGE => errno(netc::link_del(ns, i.index)),
                 Some(_) => EOPNOTSUPP,
                 None => ENODEV,
             }

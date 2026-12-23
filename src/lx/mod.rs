@@ -2295,8 +2295,14 @@ fn ident() -> Option<Ident> {
         n.ngroups = k as u64;
         n.ipc_ns = p.ns.ipc;
         n.net = p.ns.net; // wave13 GFX: the id (its stack in net-server)
+        // w26-k: the thread's own network namespace (never waiting for its table)
+        match crate::compat::linux::ns::thread_net_try(tid) {
+            Some(Some(own)) => n.net = own,
+            Some(None) => {}
+            None => return None,
+        }
         // wave16 GS (never waiting for the owners' table either)
-        match crate::compat::linux::ns::net_caps_in_own_try(p.ns.net, p.ns.user.as_ref(), raw_caps.0, raw_caps.1) {
+        match crate::compat::linux::ns::net_caps_in_own_try(n.net, p.ns.user.as_ref(), raw_caps.0, raw_caps.1) {
             Some(nc) => n.net_caps = nc,
             None => return None,
         }

@@ -118,7 +118,7 @@ pub fn is_other_call(nr: u64) -> bool {
 fn chdir(cx: &Cx, target: Target, plen: usize) -> Answer {
     let me = own_pid(cx);
     let d = match target {
-        Target::Link(who, l) if !matches!(l, Link::Ns(_)) => return follow(cx, who, l, plen),
+        Target::Link(who, l) if !matches!(l, Link::Ns(..)) => return follow(cx, who, l, plen),
         Target::SelfLink(false) => Dir::Pid(Who::Pid(me)),
         Target::Dir(d) => match d {
             Dir::Pid(Who::Caller) => Dir::Pid(Who::Pid(me)),
@@ -168,7 +168,7 @@ fn change(cx: &Cx, target: Target, plen: usize) -> Answer {
     let follows_last = matches!(cx.nr, 90 | 92 | 76 | 132 | 235 | 188 | 197 | 261) || (matches!(cx.nr, 268 | 452 | 260 | 280) && !nofollow_flag);
     let making = matches!(cx.nr, 83 | 258 | 133 | 259 | 88 | 266); // (w22-s: creat is open's)
     match target {
-        Target::Link(who, l) if follows_last && !matches!(l, Link::Ns(_)) => follow(cx, who, l, plen),
+        Target::Link(who, l) if follows_last && !matches!(l, Link::Ns(..)) => follow(cx, who, l, plen),
         Target::Missing | Target::Kernel if making => done(EACCES),
         Target::Missing | Target::Kernel => done(ENOENT),
         _ if making => done(EEXIST),
@@ -225,7 +225,7 @@ pub fn redirected(cx: &Cx) -> Answer {
         let lead = tail.len().saturating_sub(p.len());
         let user_off = if c.redir_obj & LX_PROC_AT_DIRFD != 0 { off.checked_sub(lead) } else { Some(c.redir_tail as usize + off) };
         return match (link, user_off) {
-            (Link::Ns(_), _) => done(ENOTDIR),
+            (Link::Ns(..), _) => done(ENOTDIR),
             (_, Some(u)) => follow(cx, who, link, u),
             (_, None) => done(ENOENT),
         };
@@ -237,15 +237,15 @@ pub fn redirected(cx: &Cx) -> Answer {
         let access_nofollow = cx.nr == 439 && cx.args[3] & 0x100 != 0;
         match (cx.nr, l) {
             // (a namespace's file: nsfs's, 0444)
-            (21 | 269 | 439, Link::Ns(_)) if !access_nofollow => {
+            (21 | 269 | 439, Link::Ns(..)) if !access_nofollow => {
                 let mode = if cx.nr == 21 { cx.args[1] } else { cx.args[2] };
                 return done(if mode & !4 & 7 != 0 { EACCES } else { 0 });
             }
             // (the link itself: always there for its process)
             (21 | 269 | 439, _) if access_nofollow => return done(0),
             // (a namespace's file opened: the kernel's namespace descriptor)
-            (2 | 257 | 85, Link::Ns(_)) => return follow(cx, who, l, p.len()),
-            (_, Link::Ns(_)) => {}
+            (2 | 257 | 85, Link::Ns(..)) => return follow(cx, who, l, p.len()),
+            (_, Link::Ns(..)) => {}
             (4 | 262 | 332, _) if follows(cx) => return follow(cx, who, l, p.len()),
             (21 | 269 | 439, _) => return follow(cx, who, l, p.len()),
             // (O_NOFOLLOW on a magic link: ELOOP, as Linux; an O_PATH descriptor of the link
@@ -350,6 +350,7 @@ fn write_kind(file: File) -> u32 {
         File::MaxUserNs => LX_PSNAP_W_MAXUSERNS,
         File::Uts(false) => LX_PSNAP_W_HOSTNAME, // w25-s
         File::Uts(true) => LX_PSNAP_W_DOMAINNAME,
+        File::IpForward => LX_PSNAP_W_IPFWD, // w26-k
         _ => 0,
     }
 }
@@ -364,7 +365,7 @@ fn follow(cx: &Cx, who: Who, link: Link, user_off: usize) -> Answer {
         Link::Exe => (LX_MAGIC_EXE, 0),
         Link::Cwd => (LX_MAGIC_CWD, 0),
         Link::Root => (LX_MAGIC_ROOT, 0),
-        Link::Ns(k) => (LX_MAGIC_NS, k as u64),
+        Link::Ns(k, t) => (LX_MAGIC_NS, k as u64 | (t as u64) << 8), // (w26-k: a thread's)
     };
     let obj = lx_magic_obj(kind, fd);
     match procx(cx.id, LX_PX_MAYFOLLOW, pid_word(who), obj, &[]) {
@@ -396,7 +397,7 @@ fn follows(cx: &Cx) -> bool {
 fn statfs(cx: &Cx, target: Target, plen: usize) -> Answer {
     const PROC_SUPER_MAGIC: u64 = 0x9fa0;
     match target {
-        Target::Link(who, l) if !matches!(l, Link::Ns(_)) => follow(cx, who, l, plen),
+        Target::Link(who, l) if !matches!(l, Link::Ns(..)) => follow(cx, who, l, plen),
         Target::Missing | Target::Kernel => done(ENOENT),
         _ => {
             // struct statfs: type, bsize, blocks, bfree, bavail, files, ffree, fsid, namelen,
@@ -419,7 +420,7 @@ fn xattr(cx: &Cx, target: Target, plen: usize) -> Answer {
     const EOPNOTSUPP: i64 = -95;
     let follow_last = matches!(cx.nr, 191 | 194);
     match target {
-        Target::Link(who, l) if follow_last && !matches!(l, Link::Ns(_)) => follow(cx, who, l, plen),
+        Target::Link(who, l) if follow_last && !matches!(l, Link::Ns(..)) => follow(cx, who, l, plen),
         Target::Missing | Target::Kernel => done(ENOENT),
         _ if matches!(cx.nr, 194 | 195) => done(0),
         _ => done(EOPNOTSUPP),
@@ -449,7 +450,7 @@ fn stat(cx: &Cx, obj: u64, tail: &[u8], target: Target) -> Option<i64> {
         // (wave11 GP: a magic link itself; followed it is the kernel's: the handle's file,
         // except a namespace: it stats as the namespace, an nsfs file)
         Target::Link(..) if nofollow => (S_IFLNK | 0o777, 0),
-        Target::Link(who, Link::Ns(k)) => {
+        Target::Link(who, Link::Ns(k, _)) => {
             return Some(match link_ino(cx.id, who, k) {
                 Ok(ino) => {
                     let st = Stat { dev: NSFS_DEV, ino, mode: S_IFREG | 0o444, size: 0, uid: 0, gid: 0, nlink: 1 };
@@ -507,7 +508,7 @@ fn size_of(f: File) -> u64 {
     match f {
         File::Static(t) => t.len() as u64,
         // (wave11 GP: the files added in wave 11 say 0, as Linux's `/proc`)
-        File::Filesystems | File::Swaps | File::Partitions | File::InputDevices | File::Locks | File::BootId | File::Uuid | File::Asound(_) | File::Uts(_) | File::FdInfo { .. } => 0,
+        File::Filesystems | File::Swaps | File::Partitions | File::InputDevices | File::Locks | File::BootId | File::Uuid | File::Asound(_) | File::Uts(_) | File::IpForward | File::FdInfo { .. } => 0,
         File::Pid { file: PidFile::Auxv | PidFile::Cgroup | PidFile::Mountinfo | PidFile::Mounts | PidFile::UidMap | PidFile::GidMap | PidFile::Setgroups | PidFile::OomScoreAdj | PidFile::OomScore | PidFile::Io, .. } => 0,
         _ => GEN_SIZE,
     }
@@ -749,7 +750,7 @@ fn link_text(id: u64, who: Who, l: Link) -> Result<Vec<u8>, i64> {
         Link::Exe => Ok(procx(id, LX_PX_LINK, pid, 0, &[])?.0),
         Link::Cwd => Ok(procx(id, LX_PX_LINK, pid, 1, &[])?.0),
         Link::Root => Ok(procx(id, LX_PX_LINK, pid, 2, &[])?.0),
-        Link::Ns(k) => Ok(text::ns_link(LX_PX_NS_NAMES[k as usize], link_ino(id, who, k)?).into_bytes()),
+        Link::Ns(k, _) => Ok(text::ns_link(LX_PX_NS_NAMES[k as usize], link_ino(id, who, k)?).into_bytes()),
     }
 }
 
@@ -1022,6 +1023,7 @@ fn make(id: u64, file: File, ipc_ns: u64) -> Result<Vec<u8>, i64> {
         File::Net(i) => procx(id, LX_PX_TEXT, 0, LX_PX_T_NET + i as u64, &[])?.0,
         File::Keys => procx(id, LX_PX_TEXT, 0, LX_PX_T_KEYS, &[])?.0,
         File::MaxUserNs => procx(id, LX_PX_TEXT, 0, LX_PX_T_MAXUSERNS, &[])?.0,
+        File::IpForward => procx(id, LX_PX_TEXT, 0, LX_PX_T_IPFWD, &[])?.0, // w26-k
         // w25-s: the caller's UTS names, as Linux shows them (the name and a newline)
         File::Uts(domain) => {
             let mut io = LxProcIo::EMPTY;
@@ -1151,7 +1153,7 @@ fn open(cx: &Cx, obj: u64, tail: &[u8], target: Target) -> Option<i64> {
     let wkind = if flags & O_ACCMODE != 0 && file.writable() { write_kind(file) } else { 0 };
     // w25-s: hostname and domainname are root's 0644 files: others' opens for writing are
     // refused here (EACCES, as Linux's mode check), not later at the write (EPERM)
-    if matches!(file, File::Uts(_)) && flags & O_ACCMODE != 0 && cx.c.euid != 0 {
+    if matches!(file, File::Uts(_) | File::IpForward) && flags & O_ACCMODE != 0 && cx.c.euid != 0 {
         return Some(EACCES);
     }
     if wkind == 0 && flags & O_ACCMODE != 0 && cx.c.euid != 0 {

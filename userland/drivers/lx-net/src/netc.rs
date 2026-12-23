@@ -400,6 +400,8 @@ pub struct IfRec {
     pub rx: (u64, u64),
     pub tx: (u64, u64),
     pub peer_ns: u32,
+    /// w26-k: the bridge it is a port of (0: none).
+    pub master: u32,
 }
 
 /// Network namespace `ns`'s interfaces (the loopback first).
@@ -437,6 +439,7 @@ pub fn iflist_checked(ns: u32) -> Result<Vec<IfRec>, i64> {
                 rx: (u64at(b, 80), u64at(b, 88)),
                 tx: (u64at(b, 96), u64at(b, 104)),
                 peer_ns: u32at(b, 112),
+                master: u32at(b, 116), // w26-k
             }
         })
         .collect::<Vec<_>>())
@@ -1005,3 +1008,52 @@ pub fn pkt_close(h: u32) {
     let _ = on(h, MSG_NETS_PKT_CLOSE, [0; 4]);
 }
 // wave15 GE end
+
+// w26-k begin: netfilter (`MSG_NETS_NFT`, `MSG_NETS_NFT_MORE`, `MSG_NETS_FWD`)
+/// One `NETLINK_NETFILTER` datagram for namespace `ns` (`admin`: the sender holds
+/// `CAP_NET_ADMIN` over it; `pid`, `port`: its process and socket): the reply's bytes. A
+/// datagram that changed the rule set is kept in the journal (a restarted net-server gets
+/// it again, in order: the same handles and generations).
+pub fn nft(ns: u32, admin: bool, pid: u32, port: u32, data: &[u8]) -> Result<Vec<u8>, i64> {
+    if base().is_none() {
+        return Err(ENETDOWN);
+    }
+    if data.len() > REGION {
+        return Err(-105); // ENOBUFS
+    }
+    replay_if_due();
+    let args = [ns as u64 | (admin as u64) << 32, 0, data.len() as u64 | (REGION as u64) << 32, pid as u64 | (port as u64) << 32];
+    let reg = Region::take();
+    reg.bytes()[..data.len()].copy_from_slice(data);
+    let mut a = args;
+    a[1] = reg.off();
+    let r = request(MSG_NETS_NFT, a)?;
+    let (total, changed, got, ticket) = (r[0] as usize, r[1] != 0, (r[2] as usize).min(REGION), r[3]);
+    let mut out = reg.bytes()[..got].to_vec();
+    while out.len() < total {
+        let m = request(MSG_NETS_NFT_MORE, [ticket, reg.off(), out.len() as u64, REGION as u64])?;
+        let n = (m[0] as usize).min(REGION);
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&reg.bytes()[..n]);
+    }
+    drop(reg);
+    if changed {
+        if JOURNAL.lock().has_room() {
+            JOURNAL.lock().push(Entry { label: MSG_NETS_NFT, args, data: Some((data.to_vec(), 1)) });
+        } else {
+            hydra_rt::println!("[lx-net] the virtual network journal is full: a netfilter change is not kept");
+        }
+    }
+    Ok(out)
+}
+
+/// Namespace `ns`'s `net.ipv4.ip_forward`: set to `on` (`Some`), or read; the value before.
+pub fn ip_forward(ns: u32, on: Option<bool>) -> Result<bool, i64> {
+    match on {
+        Some(v) => change(MSG_NETS_FWD, [ns as u64, 1, v as u64, 0], None).map(|r| r[1] != 0),
+        None => request(MSG_NETS_FWD, [ns as u64, 0, 0, 0]).map(|r| r[1] != 0),
+    }
+}
+// w26-k end

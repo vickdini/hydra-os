@@ -34,6 +34,8 @@ const AF_NETLINK: u16 = 16;
 const AF_INET: u8 = 2;
 const NETLINK_ROUTE: u64 = 0;
 const NETLINK_KOBJECT_UEVENT: u64 = 15;
+/// w26-k: nf_tables (`nft`, iptables-nft): relayed to net-server (`crate::nfnl`).
+const NETLINK_NETFILTER: u64 = 12;
 const SOCK_NONBLOCK: u32 = 0o4000;
 const SOCK_CLOEXEC: u32 = 0o2000000;
 
@@ -54,8 +56,10 @@ const MSG_DONTWAIT: u64 = 0x40;
 
 /// One netlink socket.
 struct Nl {
-    /// A routing socket (else a uevent one).
+    /// A routing socket (else a uevent one, or with `nf` a netfilter one).
     route: bool,
+    /// w26-k: a `NETLINK_NETFILTER` socket (not kept across an lx-net restart: no record).
+    nf: bool,
     /// Port ID (`nl_pid`): the process ID unless bound to another.
     port: AtomicU32,
     groups: AtomicU32,
@@ -115,7 +119,7 @@ pub fn restore(slot: u32, rec: u32) -> bool {
     if !crate::obj::reserve(slot, LX_OBJ_KIND_NETLINK) {
         return false;
     }
-    let nl = Nl { route, port: AtomicU32::new(port), groups: AtomicU32::new(groups), replies: YLock::new(VecDeque::new()), slot, rec, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false), ns };
+    let nl = Nl { route, nf: false, port: AtomicU32::new(port), groups: AtomicU32::new(groups), replies: YLock::new(VecDeque::new()), slot, rec, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false), ns };
     nl.persist();
     SOCKS.lock().insert(slot, Arc::new(nl));
     refresh(slot);
@@ -128,7 +132,7 @@ pub fn restore(slot: u32, rec: u32) -> bool {
 /// (`nl_groups` bit `group - 1`; 1 the kernel's format, 2 udev's), at most [`UEVENT_MAX`]
 /// waiting per socket (the oldest dropped first); returns how many sockets got one.
 pub fn uevent(msgs: &[(u32, &[u8])]) -> usize {
-    let socks: Vec<Arc<Nl>> = SOCKS.lock().values().filter(|s| !s.route && s.groups.load(Ordering::Relaxed) != 0).cloned().collect();
+    let socks: Vec<Arc<Nl>> = SOCKS.lock().values().filter(|s| !s.route && !s.nf && s.groups.load(Ordering::Relaxed) != 0).cloned().collect();
     let mut reached = 0;
     for s in socks {
         let groups = s.groups.load(Ordering::Relaxed);
@@ -204,17 +208,18 @@ pub fn socket(cx: &Cx) -> i64 {
     if ty & 0xF != 3 && ty & 0xF != 2 {
         return EPROTONOSUPPORT;
     }
-    let route = match cx.args[2] {
-        NETLINK_ROUTE => true,
-        NETLINK_KOBJECT_UEVENT => false,
+    let (route, nf) = match cx.args[2] {
+        NETLINK_ROUTE => (true, false),
+        NETLINK_KOBJECT_UEVENT => (false, false),
+        NETLINK_NETFILTER => (false, true), // w26-k
         _ => return EAFNOSUPPORT,
     };
     let slot = match crate::obj::alloc(LX_OBJ_KIND_NETLINK) {
         Ok(s) => s,
         Err(e) => return e,
     };
-    let rec = crate::sockkept::alloc(); // wave8 GX2
-    let nl = Arc::new(Nl { route, port: AtomicU32::new(auto_port(cx, slot, route, cx.c.net_ns)), groups: AtomicU32::new(0), replies: YLock::new(VecDeque::new()), slot, rec, ns: cx.c.net_ns, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false) });
+    let rec = if nf { 0 } else { crate::sockkept::alloc() }; // wave8 GX2
+    let nl = Arc::new(Nl { route, nf, port: AtomicU32::new(auto_port(cx, slot, route, nf, cx.c.net_ns)), groups: AtomicU32::new(0), replies: YLock::new(VecDeque::new()), slot, rec, ns: cx.c.net_ns, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false) });
     nl.persist();
     SOCKS.lock().insert(slot, nl);
     crate::obj::set_ready(slot, 0x4, 0);
@@ -295,6 +300,13 @@ impl Nl {
     /// Answers the requests in one sent datagram (a routing socket), queueing a reply
     /// datagram for each.
     fn handle(&self, cx: &Cx, data: &[u8], ns: u32) {
+        if self.nf {
+            // w26-k: one datagram in, its reply datagrams out (the socket's namespace)
+            for d in crate::nfnl::handle(cx, self.ns, self.port.load(Ordering::Relaxed), data) {
+                self.replies.lock().push_back((0, d));
+            }
+            return;
+        }
         if !self.route {
             return;
         }
@@ -368,7 +380,9 @@ fn iovecs(cx: &Cx, msg: &[u8]) -> Result<Vec<(u64, usize)>, i64> {
 pub fn call(cx: &Cx, _prog: &mut Prog) -> Out {
     let Some(s) = sock_of(cx.c.obj as u32) else { return Out::Done(-9) };
     let a = cx.args;
-    let ns = cx.c.net_ns; // wave13 GFX: the caller's network namespace
+    // wave13 GFX: the caller's network namespace; w26-k: the socket's (Linux: the one it was
+    // made in; Docker makes a socket in a container's namespace and uses it from outside)
+    let ns = s.ns;
     let nb = |flags: u64| cx.nonblock() || flags & MSG_DONTWAIT != 0;
     let r = match cx.nr {
         49 => {
@@ -380,7 +394,7 @@ pub fn call(cx: &Cx, _prog: &mut Prog) -> Out {
             if port != 0 {
                 s.port.store(port, Ordering::Relaxed);
             } else if !s.route {
-                s.port.store(auto_port(cx, s.slot, s.route, s.ns), Ordering::Relaxed);
+                s.port.store(auto_port(cx, s.slot, s.route, s.nf, s.ns), Ordering::Relaxed);
             }
             s.groups.store(u32::from_le_bytes(addr[8..12].try_into().unwrap()), Ordering::Relaxed);
             if s.route && s.groups.load(Ordering::Relaxed) & NOTICE_GROUPS != 0 {
@@ -396,7 +410,7 @@ pub fn call(cx: &Cx, _prog: &mut Prog) -> Out {
             let v: u32 = match (a[1], a[2]) {
                 (1, 3) => 3,
                 (1, 7) | (1, 8) => 212_992,
-                (1, 38) => if s.route { 0 } else { NETLINK_KOBJECT_UEVENT as u32 },
+                (1, 38) => if s.route { 0 } else if s.nf { NETLINK_NETFILTER as u32 } else { NETLINK_KOBJECT_UEVENT as u32 },
                 (1, 39) => AF_NETLINK as u32,
                 _ => 0,
             };
@@ -489,7 +503,7 @@ pub fn call(cx: &Cx, _prog: &mut Prog) -> Out {
             // (`SCM_CREDENTIALS`, the kernel: pid, uid, gid 0); libudev ignores one without
             let (control, clen) = (Cx::u64_at(&msg, 32), Cx::u64_at(&msg, 40));
             let mut cl = 0u64;
-            if !s.route && control != 0 && clen >= 32 {
+            if !s.route && !s.nf && control != 0 && clen >= 32 {
                 let mut c = [0u8; 32];
                 c[0..8].copy_from_slice(&28u64.to_le_bytes()); // cmsg_len: header + struct ucred
                 c[8..12].copy_from_slice(&1i32.to_le_bytes()); // SOL_SOCKET
@@ -649,10 +663,10 @@ fn own_pid(cx: &Cx) -> u32 {
 /// the next of Linux's "rover" ports (-4097, -4098, ...: a process's second socket, or a
 /// process of another PID namespace with the same number); socket `slot` itself does not
 /// count, nor sockets of another protocol (`route`) or network namespace (`ns`), as Linux.
-fn auto_port(cx: &Cx, slot: u32, route: bool, ns: u32) -> u32 {
+fn auto_port(cx: &Cx, slot: u32, route: bool, nf: bool, ns: u32) -> u32 {
     static ROVER: AtomicU32 = AtomicU32::new(-4097i32 as u32);
     let socks = SOCKS.lock();
-    let taken = |p: u32| socks.iter().any(|(&k, n)| k != slot && n.route == route && n.ns == ns && n.port.load(Ordering::Relaxed) == p);
+    let taken = |p: u32| socks.iter().any(|(&k, n)| k != slot && n.route == route && n.nf == nf && n.ns == ns && n.port.load(Ordering::Relaxed) == p);
     let mine = own_pid(cx);
     if !taken(mine) {
         return mine;

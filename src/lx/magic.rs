@@ -448,13 +448,15 @@ fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<F
             257 => c.args[2],
             _ => return Err(EINVAL),
         } as u32;
-        let name = crate::ipc::protocol::LX_PX_NS_NAMES.get((obj >> 8) as usize).ok_or(EINVAL)?;
+        let name = crate::ipc::protocol::LX_PX_NS_NAMES.get(((obj >> 8) & 0xFF) as usize).ok_or(EINVAL)?;
+        // w26-k: a thread's (`task/<tid>/ns/<kind>`: the thread's number as the caller wrote it)
+        let tid = (obj >> 16) & 0xFF_FFFF;
         // (review: a process the caller cannot see has no number to name it by)
         let shown = crate::lx::procview::ProcView::current().outward_with(|| crate::compat::linux::proc::PROCS.lock(), pid); // wave17 G17-A: outward
         if shown == 0 {
             return Err(ENOENT);
         }
-        let path = alloc::format!("/proc/{}/ns/{}", shown, name);
+        let path = if tid != 0 { alloc::format!("/proc/{}/task/{}/ns/{}", shown, tid, name) } else { alloc::format!("/proc/{}/ns/{}", shown, name) };
         let d = FileDescriptor::File { path, cursor: crate::fs::FileCursor::new(0), readable: true, writable: false, append: false, shown: None, node: 0 };
         return Ok(Follow::Answer(crate::compat::linux::vfs::install(d, flags).map_or_else(|e| e, |fd| fd as i64)));
     }

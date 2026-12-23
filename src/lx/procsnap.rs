@@ -294,6 +294,8 @@ pub mod glue {
                     }
                     r
                 }
+                // w26-k: the writer's network namespace's forwarding switch
+                crate::ipc::protocol::LX_PSNAP_W_IPFWD => crate::compat::linux::ns::write_ip_forward(data),
                 _ => EIO,
             }
         }

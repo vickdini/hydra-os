@@ -502,3 +502,125 @@ fn conntrack_expires() {
     assert!(t.find(&u, 31_000).is_none());
     assert_eq!(t.gc(31_000), 0);
 }
+
+// ----------------------------------------------------------------------
+// the packet path: hooks, NAT rewrites, checksums
+// ----------------------------------------------------------------------
+
+use crate::nft::path::{self, Fw, Packet, PathEnv};
+
+/// Namespace 0 of a Docker host: eth0 10.0.2.15 (index 2), docker0 172.17.0.1 (index 10).
+struct Host;
+impl Env for Host {
+    fn addr_type(&self, ip: [u8; 4]) -> u32 {
+        Net.addr_type(ip)
+    }
+    fn route_oif(&self, ip: [u8; 4]) -> Option<If> {
+        Some(if ip[0] == 172 { If::named(10, "docker0", 1) } else { If::named(2, "eth0", 1) })
+    }
+}
+impl PathEnv for Host {
+    fn if_addr(&self, index: u32) -> [u8; 4] {
+        if index == 2 { [10, 0, 2, 15] } else { [172, 17, 0, 1] }
+    }
+    fn local_port_used(&self, _ip: [u8; 4], proto: u8, port: u16) -> bool {
+        proto == 6 && port == 41000
+    }
+}
+
+fn tcp_with_sum(src: [u8; 4], dst: [u8; 4], sp: u16, dp: u16, flags: u8) -> Vec<u8> {
+    let mut s = tcp_seg(sp, dp, flags);
+    s.extend_from_slice(b"GET /");
+    path::fix_checksum(6, src, dst, &mut s);
+    assert!(path::checksum_ok(6, src, dst, &s));
+    s
+}
+
+fn docker_fw() -> Fw {
+    let mut fw = Fw::new();
+    fw.rules.gen = first_gen("ipt01.txt");
+    for n in 1..=8 {
+        replay(&mut fw.rules, &format!("ipt{n:02}.txt"));
+    }
+    fw.forward = true;
+    fw
+}
+
+/// A container's packet through namespace 0: prerouting, forward, postrouting.
+fn forward_out(fw: &mut Fw, p: &mut Packet, now: u64) -> bool {
+    p.oif = Host.route_oif(p.dst);
+    fw.prerouting(p, &Host, now) && fw.forward(p, &Host) && fw.postrouting(p, &Host, now)
+}
+
+#[test]
+fn container_traffic_is_masqueraded_and_answered() {
+    let mut fw = docker_fw();
+    assert!(fw.active());
+    // (Docker's `-i docker0 ! -o docker0 -j ACCEPT`, as nft: iifname "docker0" accept)
+    let e = apply(&mut fw.rules, &[(NFT_MSG_NEWRULE, NLM_F_CREATE | NLM_F_APPEND, rule("filter", "FORWARD", &[meta(6), cmp(0, &ifname("docker0")), verdict(NF_ACCEPT, None)]))]);
+    assert!(e.is_empty(), "{e:?}");
+    let (c, web) = ([172, 17, 0, 2], [93, 184, 216, 34]);
+    let syn = tcp_with_sum(c, web, 41000, 80, 2);
+    let mut p = Packet { src: c, dst: web, proto: 6, ttl: 63, l4: syn, iif: Some(If::named(10, "docker0", 1)), ..Default::default() };
+    assert!(forward_out(&mut fw, &mut p, 0), "the container's first packet goes out");
+    assert_eq!(p.src, [10, 0, 2, 15], "masqueraded");
+    let sp = u16::from_be_bytes([p.l4[0], p.l4[1]]);
+    assert_ne!(sp, 41000, "a port a local socket holds is not taken");
+    assert!(path::checksum_ok(6, p.src, p.dst, &p.l4), "checksum fixed");
+    // the answer comes in by eth0 to 10.0.2.15:sp and goes on to the container
+    let synack = tcp_with_sum(web, [10, 0, 2, 15], 80, sp, 0x12);
+    let mut r = Packet { src: web, dst: [10, 0, 2, 15], proto: 6, ttl: 50, l4: synack, iif: Some(If::named(2, "eth0", 1)), ..Default::default() };
+    assert!(fw.prerouting(&mut r, &Host, 1));
+    assert_eq!(r.dst, c, "de-masqueraded");
+    assert_eq!(u16::from_be_bytes([r.l4[2], r.l4[3]]), 41000);
+    r.oif = Host.route_oif(r.dst);
+    assert!(fw.forward(&mut r, &Host), "established: accepted by FORWARD");
+    assert!(fw.postrouting(&mut r, &Host, 1));
+    assert!(path::checksum_ok(6, r.src, r.dst, &r.l4));
+    // the connection's next packet out keeps its translation
+    let ack = tcp_with_sum(c, web, 41000, 80, 0x10);
+    let mut p2 = Packet { src: c, dst: web, proto: 6, ttl: 63, l4: ack, iif: Some(If::named(10, "docker0", 1)), ..Default::default() };
+    assert!(forward_out(&mut fw, &mut p2, 2));
+    assert_eq!((p2.src, u16::from_be_bytes([p2.l4[0], p2.l4[1]])), ([10, 0, 2, 15], sp));
+    // an unsolicited packet from outside to the container is dropped by FORWARD
+    let stray = tcp_with_sum(web, c, 80, 5000, 2);
+    let mut s = Packet { src: web, dst: c, proto: 6, ttl: 50, l4: stray, iif: Some(If::named(2, "eth0", 1)), ..Default::default() };
+    assert!(fw.prerouting(&mut s, &Host, 3));
+    s.oif = Host.route_oif(s.dst);
+    assert!(!fw.forward(&mut s, &Host), "FORWARD policy drop");
+}
+
+#[test]
+fn published_port_is_dnatted() {
+    let mut fw = docker_fw();
+    // the recorded DNAT rule: ! -i docker0 -p tcp --dport 8080 -> 172.17.0.2:80
+    let from = [10, 0, 2, 2];
+    let syn = tcp_with_sum(from, [10, 0, 2, 15], 5555, 8080, 2);
+    let mut p = Packet { src: from, dst: [10, 0, 2, 15], proto: 6, ttl: 64, l4: syn, iif: Some(If::named(2, "eth0", 1)), ..Default::default() };
+    assert!(fw.prerouting(&mut p, &Host, 0));
+    assert_eq!((p.dst, u16::from_be_bytes([p.l4[2], p.l4[3]])), ([172, 17, 0, 2], 80));
+    assert!(path::checksum_ok(6, p.src, p.dst, &p.l4));
+}
+
+#[test]
+fn drop_in_output_and_udp_checksum() {
+    let mut fw = Fw::new();
+    let e = apply(&mut fw.rules, &[
+        (NFT_MSG_NEWTABLE, NLM_F_CREATE, table("t")),
+        (NFT_MSG_NEWCHAIN, NLM_F_CREATE, chain("t", "o", Some((HOOK_OUTPUT, 0, "filter")), None)),
+        (NFT_MSG_NEWRULE, NLM_F_CREATE | NLM_F_APPEND, rule("t", "o", &[payload(1, 16, 4), cmp(0, &[10, 0, 2, 2]), verdict(NF_DROP, None)])),
+    ]);
+    assert!(e.is_empty(), "{e:?}");
+    let mut p = Packet { src: [10, 0, 2, 15], dst: [10, 0, 2, 2], proto: 1, ttl: 64, l4: vec![8, 0, 0, 0, 0, 1, 0, 1], ..Default::default() };
+    assert!(!fw.output(&mut p, &Host, 0), "dropped");
+    assert!(fw.ct.is_empty(), "the dropped packet's connection went");
+    let mut p = Packet { src: [10, 0, 2, 15], dst: [10, 0, 2, 3], proto: 1, ttl: 64, l4: vec![8, 0, 0, 0, 0, 1, 0, 1], ..Default::default() };
+    assert!(fw.output(&mut p, &Host, 0));
+    // UDP: a datagram without a checksum keeps none; with one, 0 becomes 0xffff
+    let mut u = vec![0, 53, 0, 53, 0, 9, 0, 0, 1];
+    path::fix_checksum(17, [1, 2, 3, 4], [5, 6, 7, 8], &mut u);
+    assert_eq!(&u[6..8], &[0, 0]);
+    u[7] = 1;
+    path::fix_checksum(17, [1, 2, 3, 4], [5, 6, 7, 8], &mut u);
+    assert!(path::checksum_ok(17, [1, 2, 3, 4], [5, 6, 7, 8], &u));
+}

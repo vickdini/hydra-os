@@ -16,6 +16,8 @@ pub mod nft {
     pub mod eval;
     #[path = "../../../../userland/drivers/net-server/src/nft/ct.rs"]
     pub mod ct;
+    #[path = "../../../../userland/drivers/net-server/src/nft/path.rs"]
+    pub mod path;
 }
 
 #[cfg(test)]

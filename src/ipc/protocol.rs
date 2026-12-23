@@ -2603,6 +2603,10 @@ pub const LX_INFO_SYS_CPU: u64 = 2;
 /// [`LX_INFO_TASK`]: in the `pid | tid << 32` word, leave out the memory figures (`vsize`,
 /// `rss_*`: a walk of the page tables).
 pub const LX_INFO_TASK_NOMEM: u64 = 1 << 63;
+/// w26-k: [`LX_INFO_TASK`] with this bit in the word: the low 32 bits are a descriptor of
+/// the caller's (a namespace file, `IFLA_NET_NS_FD`): only `net_ns` is filled in, the
+/// network namespace it names (lx-net).
+pub const LX_INFO_TASK_NSFD: u64 = 1 << 62;
 /// `SYS_LX_OBJ` operation: `(request id, pid | len << 32, buf)`: the arguments of process
 /// `pid` (0: the caller) as `/proc/<pid>/cmdline` shows them (by Linux's rules: the whole argument
 /// area, or up to the first NUL after a `setproctitle`). Answers the full length; writes at
@@ -3551,6 +3555,8 @@ pub const LX_PX_T_PARTITIONS: u64 = 10;
 pub const LX_PX_T_INPUTDEV: u64 = 11;
 /// `LX_PX_TEXT`: `/proc/net/<table>` (`LX_PX_T_NET + index` in `LX_PX_NET_NAMES`).
 pub const LX_PX_T_NET: u64 = 16;
+/// w26-k: `LX_PX_TEXT`: `/proc/sys/net/ipv4/ip_forward` of the reader's network namespace.
+pub const LX_PX_T_IPFWD: u64 = 12;
 /// The `/proc/net` tables, in `LX_PX_T_NET`'s order.
 pub const LX_PX_NET_NAMES: [&str; 12] = ["tcp", "udp", "tcp6", "udp6", "dev", "unix", "route", "ipv6_route", "if_inet6", "arp", "snmp", "snmp6"];
 /// The namespace kinds of `/proc/<pid>/ns`, in [`LX_PX_NSINO`]'s order.
@@ -4056,6 +4062,9 @@ pub const MSG_NETS_NS_GONE: u32 = 0x9047;
 /// Note to lx-net: network namespace `a` has no process left and no jail holds it (lx-net
 /// sends [`MSG_NETS_NS_GONE`]).
 pub const LX_NOTE_NETNS: u64 = 14;
+/// w26-k: note to lx-net: network namespace `a`'s `ip_forward` is now `b` (lx-net tells
+/// net-server, `MSG_NETS_FWD`).
+pub const LX_NOTE_NETFWD: u64 = 15;
 /// Most network stacks net-server keeps (namespace 0 included): a new namespace beyond them
 /// gets `ENOBUFS` on its first socket.
 pub const NETS_MAX_STACKS: usize = 256;
@@ -4109,6 +4118,22 @@ pub const MSG_NETS_ROUTE_GET: u32 = 0x9069;
 /// [`MSG_NETS_TCP_CONNECT`]: `args[1]` bits 16..48 the bound address, `args[2]` bits 32..64
 /// the device index.
 pub const MSG_NETS_SOCK_ROUTE: u32 = 0x906A;
+// w26-k begin: netfilter (0x9070..=0x907F are w26-k's; net-server `nft/`, lx-net `nfnl.rs`)
+/// One `NETLINK_NETFILTER` datagram `[ns | admin << 32, data offset, length | capacity << 32,
+/// pid | port << 32]` (admin: the sender holds `CAP_NET_ADMIN` over namespace `ns`) ->
+/// `[reply length, rule set changed, reply bytes written at the offset, ticket]`: a reply
+/// longer than the capacity is fetched with [`MSG_NETS_NFT_MORE`].
+pub const MSG_NETS_NFT: u32 = 0x9070;
+/// More of a long [`MSG_NETS_NFT`] reply `[ticket, data offset, from, capacity]` -> `[bytes
+/// written]` (the reply is forgotten once its end was fetched).
+pub const MSG_NETS_NFT_MORE: u32 = 0x9071;
+/// `net.ipv4.ip_forward` of a namespace `[ns, set, value]` -> `[0, value before]`.
+pub const MSG_NETS_FWD: u32 = 0x9072;
+/// A Linux bridge (`MSG_NETS_LINK_ADD` kind: one link, no peer; [`MSG_NETS_LINK_SET`] op 5
+/// makes a link its port: value the bridge's index, 0 none). [`MSG_NETS_IFLIST`] records
+/// carry a link's bridge (its master, 0: none) in the pad word at byte 116.
+pub const NETS_LINK_BRIDGE: u32 = 4;
+// w26-k end
 // w23-r end
 /// Native system call `SYS_MSR_READ(msr, cpu)` (services only): the last sample of
 /// `IA32_THERM_STATUS` (0x19C, CPU `cpu`'s, its core number at bits 40..48),
@@ -4213,6 +4238,8 @@ pub const LX_PSNAP_W_MAXUSERNS: u32 = 5;
 pub const LX_PSNAP_W_HOSTNAME: u32 = 6;
 /// w25-s: `/proc/sys/kernel/domainname`.
 pub const LX_PSNAP_W_DOMAINNAME: u32 = 7;
+/// w26-k: `/proc/sys/net/ipv4/ip_forward` (the writer's network namespace, `CAP_NET_ADMIN`).
+pub const LX_PSNAP_W_IPFWD: u32 = 8;
 // wave13 GKW end
 
 // wave13 G13C begin

@@ -50,6 +50,7 @@ mod linkstats; // wave11 GD
 mod netc;
 #[allow(dead_code)] // (pin/deliver: message queues co-located in linux-server)
 mod netlink;
+mod nfnl; // w26-k: NETLINK_NETFILTER, relayed to net-server
 mod rtnl; // wave13 GFX: routing netlink per network namespace
 mod rtroute; // w23-r: routes, neighbours, /proc/net texts
 mod netsvc;
@@ -227,6 +228,9 @@ fn on_note(kind: u64, a: u64, b: u64, _c: u64) {
         }
         LX_NOTE_CLOSE => obj::closed(a as u32, b as u32),
         LX_NOTE_NETNS => netc::ns_gone(a as u32), // wave13 GFX
+        LX_NOTE_NETFWD => {
+            let _ = netc::ip_forward(a as u32, Some(b != 0)); // w26-k
+        }
         _ => {}
     }
 }

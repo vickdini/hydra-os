@@ -208,8 +208,24 @@ impl Ns {
 }
 
 /// Namespaces of process `pid`.
+///
+/// w26-k: also of a thread (a thread id names the thread's process, with the thread's own
+/// network namespace: `/proc/<pid>/task/<tid>/ns/net`), and of a pinned namespace set
+/// ([`PIN_BASE`] and above: a bind mount of a namespace file keeps it).
 fn ns_of(pid: u64) -> Option<Ns> {
-    super::proc::PROCS.lock().get(&pid).map(|p| p.ns.clone())
+    if pid >= PIN_BASE {
+        return PINS.lock().get(&(pid - PIN_BASE)).map(|p| p.ns.clone());
+    }
+    let procs = super::proc::PROCS.lock();
+    let mut ns = match procs.get(&pid) {
+        Some(p) => p.ns.clone(),
+        None => procs.values().find(|p| !p.zombie && p.has_thread(pid))?.ns.clone(),
+    };
+    drop(procs);
+    if let Some(n) = thread_net_of(pid) {
+        ns.net = n;
+    }
+    Some(ns)
 }
 
 /// Namespaces of the calling process.
@@ -444,13 +460,18 @@ pub fn sys_unshare(flags: u64) -> i64 {
     if let Some(u) = user.clone() {
         plan.insert(0, NsChange::User(Some(u)));
     }
+    // w26-k: a thread of a process with others makes its own network namespace
+    let thread_net = if ns_flags & CLONE_NEWNET != 0 { take_thread_net(&mut plan, pid, tid) } else { None };
     let new_mnt = mech::ns_set(pid, &plan).map_or(0, |ids| ids.mnt);
     // wave17 G17-A: the cached process views (the identity cache) are stale after a PID
     // namespace change, for the caller's children (bumped after the change: a refill sees it)
     if ns_flags & CLONE_NEWPID != 0 {
         super::ident_changed();
     }
-    if ns_flags & CLONE_NEWNET != 0 {
+    if let Some(n) = thread_net {
+        note_net_owner(n, current_ns().user); // (before the old one may go)
+        set_thread_net(pid, tid, n); // w26-k
+    } else if ns_flags & CLONE_NEWNET != 0 {
         net_maybe_gone(old_net); // wave13 GFX
         let me = current_ns();
         note_net_owner(me.net, me.user.clone()); // wave16 GS
@@ -532,13 +553,15 @@ pub fn ipc_ns() -> u64 {
 /// Whether the calling process is in a network namespace of its own (which has no
 /// network).
 pub fn net_isolated() -> bool {
-    current_ns().net != 0
+    net_id() != 0
 }
 
 /// wave13 GFX: the calling process's network namespace (0: the first one): the stack
 /// net-server answers its sockets from.
 pub fn net_id() -> u64 {
-    current_ns().net
+    // w26-k: the calling thread's own, if it has one
+    let (tid, _) = super::proc::current_ids();
+    thread_net_of(tid).unwrap_or_else(|| current_ns().net)
 }
 
 /// wave13 GFX (review): network namespace `ns` lost a process (exit, `unshare`, `setns`) or
@@ -549,7 +572,7 @@ pub fn net_maybe_gone(ns: u64) {
         return;
     }
     let empty = !super::proc::PROCS.lock().values().any(|p| !p.zombie && p.ns.net == ns);
-    if empty && !crate::personality::fbsd_jail::holds_net(ns) {
+    if empty && !crate::personality::fbsd_jail::holds_net(ns) && !net_held_extra(ns) {
         NET_OWNER.lock().remove(&ns); // wave16 GS
         note_netns_gone(ns);
     }
@@ -611,12 +634,13 @@ pub fn net_caps_current() -> u64 {
         return 0;
     }
     let ns = current_ns();
-    net_caps_in_own(ns.net, ns.user.as_ref(), effective, in_userns)
+    net_caps_in_own(net_id(), ns.user.as_ref(), effective, in_userns) // w26-k: the thread's
 }
 // wave16 GS end
 
 /// Tells lx-net that network namespace `ns` is gone.
 pub fn note_netns_gone(ns: u64) {
+    ip_forward_gone(ns); // w26-k
     let h = crate::lx::svc::host_of(crate::ipc::protocol::LXS_NET);
     if h != 0 {
         crate::lx::note_to(h, crate::ipc::protocol::LX_NOTE_NETNS, ns, 0, 0);
@@ -627,6 +651,11 @@ pub fn note_netns_gone(ns: u64) {
 /// `<pid>/uid_map`, `gid_map`, `setgroups`, or `ns/<kind>`.
 pub fn is_ns_file(rest: &str) -> bool {
     let Some((who, file)) = rest.split_once('/') else { return false };
+    // w26-k: a thread's (`<pid>/task/<tid>/ns/<kind>`)
+    let file = match file.strip_prefix("task/").and_then(|r| r.split_once('/')) {
+        Some((t, f)) if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) && f.starts_with("ns/") => f,
+        _ => file,
+    };
     let numeric = !who.is_empty() && who.bytes().all(|b| b.is_ascii_digit());
     (who == "self" || who == "thread-self" || numeric)
         && (matches!(file, "uid_map" | "gid_map" | "setgroups")
@@ -636,6 +665,26 @@ pub fn is_ns_file(rest: &str) -> bool {
 /// Process ID and file name of a namespace file path (after `/proc/`).
 fn split(rest: &str) -> Option<(u64, &str)> {
     let (who, file) = rest.split_once('/')?;
+    // w26-k: a pinned namespace set (its own number, in no PID namespace)
+    if let Some(n) = who.parse::<u64>().ok().filter(|&n| n >= PIN_BASE) {
+        return Some((n, file));
+    }
+    // w26-k: a thread's files (`task/<tid>/...`): the thread id (see [`ns_of`]), when the
+    // thread is the process's
+    if let Some((t, f)) = file.strip_prefix("task/").and_then(|r| r.split_once('/')) {
+        let (pid, _) = split_who(who)?;
+        let view = crate::lx::procview::ProcView::current();
+        let tid = view.inward_with(|| super::proc::PROCS.lock(), t.parse().ok()?).unwrap_or(crate::lx::procview::NO_PID);
+        let mine = super::proc::PROCS.lock().get(&pid).is_some_and(|p| p.has_thread(tid));
+        return Some((if mine { tid } else { crate::lx::procview::NO_PID }, f));
+    }
+    let (pid, thread_self) = split_who(who)?;
+    // (w26-k: `thread-self` is the calling thread)
+    Some((if thread_self { super::proc::current_ids().0 } else { pid }, file))
+}
+
+/// w26-k: the process a `/proc/<who>` name names (and whether it was `thread-self`).
+fn split_who(who: &str) -> Option<(u64, bool)> {
     let pid = match who {
         "self" | "thread-self" => super::proc::current_ids().1,
         // (wave17 G17-A: inward: one outside the caller's view is no process: ESRCH)
@@ -644,7 +693,7 @@ fn split(rest: &str) -> Option<(u64, &str)> {
             view.inward_with(|| super::proc::PROCS.lock(), n.parse().ok()?).unwrap_or(crate::lx::procview::NO_PID)
         }
     };
-    Some((pid, file))
+    Some((pid, who == "thread-self"))
 }
 
 /// Target of `/proc/<pid>/ns/<kind>` (`user:[4026531837]`).
@@ -1030,7 +1079,15 @@ pub fn sys_setns(fd: u64, nstype: u64) -> i64 {
             plan.push(NsChange::Id(kind, value));
         }
     }
+    // w26-k: a thread of a process with others joins a network namespace alone
+    let thread_net = if kinds & CLONE_NEWNET != 0 { take_thread_net(&mut plan, me, tid) } else { None };
+    let old_net = mine.net;
     mech::ns_set(me, &plan);
+    if let Some(n) = thread_net {
+        set_thread_net(me, tid, n);
+    } else if kinds & CLONE_NEWNET != 0 && old_net != theirs.net {
+        net_maybe_gone(old_net);
+    }
     // wave17 G17-A: the cached process views (the identity cache) are stale after a PID
     // namespace change (bumped after the change: a refill sees it)
     if kinds & CLONE_NEWPID != 0 {
@@ -1124,3 +1181,207 @@ pub fn live_mntns() -> alloc::vec::Vec<u64> {
     set.into_iter().collect()
 }
 // wave7 G7-6 end
+
+// w26-k begin: per-thread network namespaces and pinned namespaces (Docker, `ip netns`)
+//
+// Linux keeps namespaces per thread; Hydra keeps them per process, except a thread's network
+// namespace: `unshare(CLONE_NEWNET)` and `setns(fd, CLONE_NEWNET)` by a thread of a process
+// with more than one thread (or by a thread that has one of its own already) change that
+// thread alone. Go programs (dockerd, containerd) make a namespace on a locked thread and
+// open a netlink socket in another one from a thread that goes back afterwards. A new thread
+// or child takes its creator's; `/proc/<pid>/task/<tid>/ns/net` and
+// `/proc/thread-self/ns/net` show it; the namespace lives while a thread is in it.
+//
+// A bind mount of a namespace file (`mount --bind /proc/self/ns/net /run/netns/x`) pins the
+// namespace set it names: the mount serves `/proc/<PIN_BASE + n>/ns/<kind>` and keeps the
+// namespaces alive until no mount table holds it any more (`pins_sweep`). Opening the mount
+// point gives a namespace descriptor `setns` and `IFLA_NET_NS_FD` take. Not yet: pinned mount
+// namespaces (`setns` refuses them: ESRCH), pins in the initial mount namespace (its layout
+// is fixed: `ip netns` works in a mount namespace of its own).
+
+/// Thread `tid`'s own network namespace: `tid -> (process, namespace)`.
+static THREAD_NET: Mutex<alloc::collections::BTreeMap<u64, (u64, u64)>> = Mutex::new(alloc::collections::BTreeMap::new());
+
+/// The first number of a pinned namespace set (never a process).
+pub const PIN_BASE: u64 = 1 << 40;
+
+/// A pinned namespace set.
+struct Pin {
+    ns: Ns,
+}
+
+static PINS: Mutex<alloc::collections::BTreeMap<u64, Pin>> = Mutex::new(alloc::collections::BTreeMap::new());
+static NEXT_PIN: AtomicU64 = AtomicU64::new(1);
+
+/// Thread `tid`'s own network namespace, if it has one.
+pub fn thread_net_of(tid: u64) -> Option<u64> {
+    THREAD_NET.lock().get(&tid).map(|x| x.1)
+}
+
+/// [`thread_net_of`] without waiting (`None`: the table is busy).
+pub fn thread_net_try(tid: u64) -> Option<Option<u64>> {
+    Some(THREAD_NET.try_lock()?.get(&tid).map(|x| x.1))
+}
+
+/// Whether a thread of its own or a pin holds network namespace `ns`.
+pub fn net_held_extra(ns: u64) -> bool {
+    THREAD_NET.lock().values().any(|x| x.1 == ns) || PINS.lock().values().any(|p| p.ns.net == ns)
+}
+
+/// Whether thread `tid` changes its network namespace alone (see above).
+fn net_per_thread(pid: u64, tid: u64) -> bool {
+    thread_net_of(tid).is_some() || super::proc::thread_ids_of(pid).len() > 1
+}
+
+/// Puts thread `tid` of process `pid` into network namespace `net` (its process's: the
+/// thread has none of its own any more); the namespace it left may be gone.
+fn set_thread_net(pid: u64, tid: u64, net: u64) {
+    let process_net = super::proc::PROCS.lock().get(&pid).map_or(0, |p| p.ns.net);
+    let old = {
+        let mut t = THREAD_NET.lock();
+        let old = t.get(&tid).map_or(process_net, |x| x.1);
+        if net == process_net {
+            t.remove(&tid);
+        } else {
+            t.insert(tid, (pid, net));
+        }
+        old
+    };
+    super::ident_changed();
+    if old != net {
+        net_maybe_gone(old);
+    }
+}
+
+/// Thread `tid` is gone: so is its own network namespace, unless held otherwise.
+pub fn thread_gone(tid: u64) {
+    let gone = THREAD_NET.lock().remove(&tid);
+    if let Some((_, net)) = gone {
+        net_maybe_gone(net);
+    }
+}
+
+/// A task `clone` made (`child`, of process `tgid`) by thread `creator`: it takes the
+/// creator's own network namespace (a new thread keeps it as its own, a new process as its
+/// process's).
+pub fn inherit_thread_net(creator: u64, child: u64, tgid: u64, flags: u64) {
+    let Some(net) = thread_net_of(creator) else { return };
+    if flags & CLONE_THREAD != 0 {
+        THREAD_NET.lock().insert(child, (tgid, net));
+    } else if flags & CLONE_NEWNET == 0 {
+        if let Some(p) = super::proc::PROCS.lock().get_mut(&child) {
+            p.ns.net = net;
+        }
+    }
+}
+
+/// The network namespace change in `plan` (taken out of it) when thread `tid` of process
+/// `pid` makes it alone.
+fn take_thread_net(plan: &mut alloc::vec::Vec<NsChange>, pid: u64, tid: u64) -> Option<u64> {
+    if !net_per_thread(pid, tid) {
+        return None;
+    }
+    let i = plan.iter().position(|c| matches!(c, NsChange::Id(NsKind::Net, _)))?;
+    match plan.remove(i) {
+        NsChange::Id(_, id) => Some(id),
+        _ => None,
+    }
+}
+
+/// The path a bind mount of namespace file `/proc/<rest>` serves: a new pin of the
+/// namespaces it names (`None`: not a namespace file of anything that exists).
+pub fn pin_path(rest: &str) -> Option<String> {
+    let (target, file) = split(rest)?;
+    let kind = file.strip_prefix("ns/")?;
+    flag_of(kind)?;
+    let ns = ns_of(target)?;
+    let n = NEXT_PIN.fetch_add(1, Ordering::Relaxed);
+    PINS.lock().insert(n, Pin { ns });
+    Some(alloc::format!("/proc/{}/ns/{}", PIN_BASE + n, kind))
+}
+
+/// The pin a served path names (`/proc/<PIN_BASE + n>/ns/...`).
+pub fn pin_of_path(served: &str) -> Option<u64> {
+    let rest = served.strip_prefix("/proc/")?;
+    let n: u64 = rest.split('/').next()?.parse().ok()?;
+    (n >= PIN_BASE).then(|| n - PIN_BASE)
+}
+
+/// Drops the pins no mount table holds (`held`: the pins the tables serve); their network
+/// namespaces may be gone.
+pub fn pins_sweep(held: &alloc::collections::BTreeSet<u64>) {
+    let gone: alloc::vec::Vec<u64> = {
+        let mut p = PINS.lock();
+        let dead: alloc::vec::Vec<u64> = p.keys().filter(|k| !held.contains(k)).copied().collect();
+        dead.iter().filter_map(|k| p.remove(k)).map(|x| x.ns.net).collect()
+    };
+    for net in gone {
+        net_maybe_gone(net);
+    }
+}
+
+/// The inode number of namespace file `/proc/<rest>` (a process's, a thread's, a pin's).
+pub fn ns_ino_of_rest(rest: &str) -> Option<u64> {
+    let (target, file) = split(rest)?;
+    ns_ino_of(target, file.strip_prefix("ns/")?)
+}
+
+/// Whether pins exist (a sweep has work).
+pub fn any_pins() -> bool {
+    !PINS.lock().is_empty()
+}
+
+/// The network namespace a namespace descriptor `fd` of the caller names (`IFLA_NET_NS_FD`),
+/// for lx-net.
+pub fn net_of_fd(fds: &crate::fs::FdTable, fd: u64) -> Result<u64, i64> {
+    let (target, kinds) = ns_fd_target(fds, fd, 0)?;
+    if super::pidfd::pid_in(fds, fd).is_none() && kinds != CLONE_NEWNET {
+        return Err(EINVAL);
+    }
+    ns_of(target).map(|n| n.net).ok_or(ESRCH)
+}
+/// Thread `tid` of process `pid`'s network namespace.
+pub fn net_of_task(tid: u64, pid: u64) -> u64 {
+    thread_net_of(tid).unwrap_or_else(|| super::proc::PROCS.lock().get(&pid).map_or(0, |p| p.ns.net))
+}
+
+/// The network namespaces whose `net.ipv4.ip_forward` is 1.
+static IP_FORWARD: Mutex<alloc::collections::BTreeSet<u64>> = Mutex::new(alloc::collections::BTreeSet::new());
+
+/// `/proc/sys/net/ipv4/ip_forward`'s text in namespace `net`.
+pub fn ip_forward_text(net: u64) -> String {
+    String::from(if IP_FORWARD.lock().contains(&net) { "1\n" } else { "0\n" })
+}
+
+/// A write to `/proc/sys/net/ipv4/ip_forward` by the calling thread: `CAP_NET_ADMIN` over its
+/// network namespace (in the initial user namespace, or the one owning it); "0" or "1"
+/// (Linux takes any number: not 0 is 1). The bytes taken, or `-EPERM`, `-EINVAL`.
+pub fn write_ip_forward(data: &[u8]) -> i64 {
+    const CAP_NET_ADMIN: u64 = 1 << 12;
+    let net = net_id();
+    let Some((effective, in_userns)) = crate::task::with_current_task_mut(|t| (t.caps.effective, t.caps.in_userns)) else { return EPERM };
+    let ok = if in_userns { net_caps_current() & CAP_NET_ADMIN != 0 } else { effective & CAP_NET_ADMIN != 0 };
+    if !ok {
+        return EPERM;
+    }
+    let text = core::str::from_utf8(data).unwrap_or("").trim();
+    let Ok(v) = text.parse::<i64>() else { return EINVAL };
+    let on = v != 0;
+    let changed = {
+        let mut f = IP_FORWARD.lock();
+        if on { f.insert(net) } else { f.remove(&net) }
+    };
+    if changed {
+        let h = crate::lx::svc::host_of(crate::ipc::protocol::LXS_NET);
+        if h != 0 {
+            crate::lx::note_to(h, crate::ipc::protocol::LX_NOTE_NETFWD, net, on as u64, 0);
+        }
+    }
+    data.len() as i64
+}
+
+/// Network namespace `ns` is gone: its switch goes too.
+pub fn ip_forward_gone(ns: u64) {
+    IP_FORWARD.lock().remove(&ns);
+}
+// w26-k end

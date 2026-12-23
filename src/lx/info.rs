@@ -267,6 +267,7 @@ pub mod glue {
             return EPERM;
         }
         match op {
+            LX_INFO_TASK if b & crate::ipc::protocol::LX_INFO_TASK_NSFD != 0 => nsfd(a, b & 0xFFFF_FFFF, c), // w26-k
             LX_INFO_TASK => task(a, b, c),
             LX_INFO_SYS => out_sys(a, &sys(b), c), // wave15 GD: the caller's size in c
             // (wave10 G7b-2: the environment with `LX_INFO_ARGS_ENV` in the pid word)
@@ -416,6 +417,18 @@ pub mod glue {
             return Ok(c.tgid);
         }
         c.view.inward_with(|| lx::proc::PROCS.lock(), who).ok_or(ESRCH)
+    }
+
+    /// w26-k: `LX_INFO_TASK` with `LX_INFO_TASK_NSFD`: the network namespace descriptor `fd`
+    /// of request `id`'s caller names.
+    fn nsfd(id: u64, fd: u64, ptr: u64) -> i64 {
+        let Some(client) = crate::lx::client_of(id) else { return ESRCH };
+        let Some(fds) = crate::task::SCHEDULER.lock().with_task_mut(TaskId(client), |t| t.fds.clone()) else { return ESRCH };
+        let net = crate::compat::linux::ns::net_of_fd(&fds.lock(), fd);
+        match net {
+            Ok(n) => out(ptr, &LxTaskInfo { net_ns: n as u32, ..Default::default() }),
+            Err(e) => e,
+        }
     }
 
     /// `LX_INFO_TASK`.
