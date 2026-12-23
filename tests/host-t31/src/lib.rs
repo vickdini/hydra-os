@@ -699,6 +699,10 @@ pub mod console {
 
 pub mod compat {
     pub mod linux {
+        /// *stub* w26-d: the USB printers' doorbell (the list is reread in a task).
+        pub mod usblp {
+            pub fn on_signal(_bits: u64) {}
+        }
         /// *stub* w24-t: the rfkill state from the Bluetooth service's doorbell.
         pub mod rfkill {
             pub fn changed(_bits: u64) {}
