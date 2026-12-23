@@ -365,7 +365,7 @@ fn may_search(dirs: &[u64]) -> Result<(), i64> {
 }
 
 /// Creates the socket node `bind` makes for a path name (mode 0777 minus the umask);
-/// returns its inode.
+/// returns its inode (w26-n review 1: and its generation word, [`sock_gen`]).
 ///
 /// # Arguments
 /// * `path` - Destination path for the socket node.
@@ -375,7 +375,7 @@ fn may_search(dirs: &[u64]) -> Result<(), i64> {
 ///
 /// # Errors
 /// Returns negative Linux error code on creation or permission failure.
-pub(crate) fn make_socket_node(path: &[u8]) -> Result<u64, i64> {
+pub(crate) fn make_socket_node(path: &[u8]) -> Result<(u64, u64), i64> {
     const S_IFSOCK: u32 = 0o140000;
     let (base, _) = base_dir(AT_FDCWD, path)?;
     let (dir, name) = resolve_parent(base, path)?;
@@ -388,14 +388,46 @@ pub(crate) fn make_socket_node(path: &[u8]) -> Result<u64, i64> {
     let (perm, plan) = super::acl::create_mode(dir, 0o777, umask(), false);
     let ino = zfs(|s| s.mknod(dir, &name, S_IFSOCK | perm, 0, c.euid, c.egid))?;
     super::acl::inherit(ino, plan);
-    Ok(ino)
+    Ok((ino, sock_gen(ino)))
+}
+
+/// w26-n review 1: the generation word lx-ipc keys a socket node's name with (24-O's, 0 for
+/// a FUSE node): a number ZFS hands out again after an unlink is another node.
+fn sock_gen(ino: u64) -> u64 {
+    if super::fuse::is_fuse(ino) {
+        return 0;
+    }
+    ZfsClient::getattr(ino).map_or(0, |a| crate::fs::zfs::fsproto::gen_word(a.generation))
+}
+
+/// w26-n review 1: whether the caller may write to socket node `attr` (`connect`, a
+/// datagram's destination): the mode bits, ACLs and ABAC as for any write; root without
+/// `CAP_DAC_OVERRIDE` (dropped with `capsh`, a unit's `CapabilityBoundingSet=`) by the
+/// mode bits and ACLs alone, as Linux's `generic_permission`.
+fn may_write_socket(attr: &Attr, c: &Creds) -> bool {
+    const CAP_DAC_OVERRIDE: u64 = 1 << 1;
+    if c.euid == 0 && !crate::task::with_current_task_mut(|t| t.caps.effective & CAP_DAC_OVERRIDE != 0).unwrap_or(true) {
+        let unix = super::acl::check(attr, 0, c.egid, 2).unwrap_or_else(|| {
+            let bits = if attr.uid == 0 {
+                attr.mode >> 6
+            } else if attr.gid == c.egid || super::proc::in_supplementary_groups(attr.gid) {
+                attr.mode >> 3
+            } else {
+                attr.mode
+            };
+            bits & 2 != 0
+        });
+        return unix && super::abac::check(attr, 2);
+    }
+    may_access(attr, c.euid, c.egid, 2)
 }
 
 
 /// Group 13 (temporary, until the VFS moves: `vfs_resolve`): the socket node `connect`
 /// names, resolved for the caller: `ENOENT` if missing, `ECONNREFUSED` if it is not a
-/// socket, `EACCES` without write permission on it (as Linux).
-pub(crate) fn socket_node_for_connect(path: &[u8]) -> Result<u64, i64> {
+/// socket, `EACCES` without write permission on it (as Linux). With its generation word
+/// (w26-n review 1).
+pub(crate) fn socket_node_for_connect(path: &[u8]) -> Result<(u64, u64), i64> {
     const S_IFSOCK: u32 = 0o140000;
     let (base, _) = base_dir(AT_FDCWD, path)?;
     let ino = resolve(base, path, true)?;
@@ -404,10 +436,10 @@ pub(crate) fn socket_node_for_connect(path: &[u8]) -> Result<u64, i64> {
         return Err(-111);
     }
     let c = creds();
-    if !may_access(&attr, c.euid, c.egid, 2) {
+    if !may_write_socket(&attr, &c) {
         return Err(EACCES);
     }
-    Ok(ino)
+    Ok((ino, if super::fuse::is_fuse(ino) { 0 } else { crate::fs::zfs::fsproto::gen_word(attr.generation) }))
 }
 
 /// Group 13: removes the socket node `bind` made at `path` (the bind failed afterwards).

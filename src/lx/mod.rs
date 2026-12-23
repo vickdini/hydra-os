@@ -547,9 +547,10 @@ static IO_KERNEL: [AtomicU64; crate::arch::smp::MAX_CPUS] = [const { AtomicU64::
 
 /// Group 13: `bind` and `connect` on a Unix socket of the server go through the kernel's
 /// dispatcher first (`ServerObject::socket_call`): a path name's node is made or checked
-/// in the caller's context there (the temporary `vfs_resolve` of step 4).
-fn kernel_first(nr: u64, dev: &Arc<dyn crate::compat::linux::chardev::CharDevice>) -> bool {
-    (nr == 42 || nr == 49) && dev.as_server().is_some_and(|o| o.kind() == crate::ipc::protocol::LX_OBJ_KIND_UNIX)
+/// in the caller's context there (the temporary `vfs_resolve` of step 4). (w26-n: so does
+/// `sendto` with a destination, `frame.r8`: a datagram's path name.)
+fn kernel_first(nr: u64, frame: &SyscallFrame, dev: &Arc<dyn crate::compat::linux::chardev::CharDevice>) -> bool {
+    (nr == 42 || nr == 49 || (nr == 44 && frame.r8 != 0 && frame.r9 != 0)) && dev.as_server().is_some_and(|o| o.kind() == crate::ipc::protocol::LX_OBJ_KIND_UNIX)
 }
 
 /// Whether `socket`/`socketpair` of address family `family` go to a service.
@@ -865,7 +866,7 @@ fn forward_svc(frame: &SyscallFrame, nr: u64, e: u32) -> Option<i64> {
         } else {
             byfd_object(frame.rdi)?
         };
-        if kernel_first(nr, &o.0) {
+        if kernel_first(nr, frame, &o.0) {
             // wave7 G7-5: the socket node by vfs-server (through linux-server) when it can
             return xexec::sock_call(frame, o);
         }
@@ -974,6 +975,13 @@ pub fn call_obj(nr: u64, args: [u64; 6], dev: &Arc<dyn crate::compat::linux::cha
 
 /// [`call_obj`] with [`LxCall::ino`] (Group 13: the socket node of `bind`/`connect`).
 pub fn call_obj_ino(nr: u64, args: [u64; 6], dev: &Arc<dyn crate::compat::linux::chardev::CharDevice>, ino: u64) -> i64 {
+    call_obj_node(nr, args, dev, ino, 0)
+}
+
+/// w26-n review 1: [`call_obj_ino`] for a Unix socket call with a path name's node `ino`
+/// and its generation word `gen` (in [`LxCall::fh_off`], which a socket call has no other
+/// use for); `ino` negative: the lookup's error, lx-ipc answers it in Linux's order.
+pub fn call_obj_node(nr: u64, args: [u64; 6], dev: &Arc<dyn crate::compat::linux::chardev::CharDevice>, ino: u64, gen: u64) -> i64 {
     let Some(o) = dev.as_server() else { return EBADF };
     // (wave6 G21: an object of a dead instance fails with its kind's error; a restarting
     // service's live objects wait for it)
@@ -985,6 +993,7 @@ pub fn call_obj_ino(nr: u64, args: [u64; 6], dev: &Arc<dyn crate::compat::linux:
     c.obj = slot;
     c.obj_flags = o.flags();
     c.ino = ino;
+    c.fh_off = gen;
     c.svc = x.id as u32;
     call_ident(x, c, false)
 }
@@ -2405,7 +2414,7 @@ pub fn fast_entry(frame: &SyscallFrame) -> Option<Fast> {
         (s, svc::host_of(s))
     } else if bits & T_BYFD != 0 {
         match byfd_fast(&id, frame.rdi) {
-            Ok(Some((dev, _, _, _))) if kernel_first(nr, &dev) => {
+            Ok(Some((dev, _, _, _))) if kernel_first(nr, frame, &dev) => {
                 drop_last(dev);
                 return None;
             }

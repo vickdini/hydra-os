@@ -3065,8 +3065,9 @@ static void open_notify_socket(void) {
     }
     setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &one, sizeof one);
     /* wave25 25-S: a datagram sent to it must arrive (Hydra's Unix sockets had no unconnected
-     * datagrams before wave 25); else Type=notify services start as Type=simple, said once
-     * here and at each start, instead of hanging until their start time-out */
+     * datagrams before w26-n, docs/unix-dgram.md; the check stays for an lx-ipc without
+     * them); else Type=notify services start as Type=simple, said once here and at each
+     * start, instead of hanging until their start time-out */
     int t = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     int sent = t >= 0 && sendto(t, "X_HYDRA_SELFTEST=1", 18, MSG_NOSIGNAL, (struct sockaddr *)&sa, sizeof sa) == 18;
     int en = errno;

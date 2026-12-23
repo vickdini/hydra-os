@@ -9,6 +9,8 @@
 //!   (`/sys/firmware/efi/efivars/<name>`): linux-server, with the tail below `/sys` exactly as
 //!   when it got the whole of `/sys` (its `pseudo/path.rs` rules; the efivars files are in
 //!   the pool too, so their `stat` and `access` are answered here);
+//! - w26-n: opens of `/sys/devices/virtual/net/IF/statistics/X` (what `/sys/class/net/IF`
+//!   links to): linux-server, the network service's counters;
 //! - `/sys/fs/cgroup/.../cgroup.procs`: the kernel's control groups (service 0);
 //! - `/dev/pts`: the terminals' service (devpts: the pseudo-terminal slaves are its nodes).
 //!
@@ -183,6 +185,10 @@ pub fn served(tree: Tree, name: &[u8], rest: &[&[u8]], open: bool) -> Option<(Sv
     match (tree, name, rest) {
         (Tree::Sys, b"devices", [b"system", b"cpu", b"online" | b"possible" | b"present"]) => Some((LXS_LINUX, LX_VFS_PSEUDO_SYS)),
         (Tree::Sys, b"firmware", [b"efi", b"efivars", n]) if open && !n.is_empty() => Some((LXS_LINUX, LX_VFS_PSEUDO_SYS)),
+        // w26-n: an interface's counters (`/sys/class/net/IF` links here: the kernel keeps the
+        // rest of the path for linux-server, LX_REDIR_TEXT); review 1: their `stat` too
+        // (Linux's attribute size, 4096, not the placeholder's)
+        (Tree::Sys, b"devices", [b"virtual", b"net", i, b"statistics", st]) if !i.is_empty() && !st.is_empty() => Some((LXS_LINUX, LX_VFS_PSEUDO_SYS)),
         (Tree::Sys, b"fs", [b"cgroup", .., last]) if is_cgroup_file(last) => Some((0, 0)), // wave13 SA: all of them
         // (wave11 GF: an open of the directory itself is the pool's `/dev/pts`: a handle that
         // `*at` calls start from and that the kernel lists through tty-server)

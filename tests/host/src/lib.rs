@@ -524,14 +524,14 @@ pub mod compat {
             pub(crate) fn socket_ino_key(ino: u64) -> alloc::vec::Vec<u8> {
                 alloc::format!("ino:{}", ino).into_bytes()
             }
-            pub(crate) fn make_socket_node(_path: &[u8]) -> Result<u64, i64> {
+            pub(crate) fn make_socket_node(_path: &[u8]) -> Result<(u64, u64), i64> {
                 Err(-2) // ENOENT
             }
             pub(crate) fn path_exists(_path: &[u8]) -> bool {
                 false
             }
             /// *stub* (Group 13) No socket nodes on the host.
-            pub(crate) fn socket_node_for_connect(_path: &[u8]) -> Result<u64, i64> {
+            pub(crate) fn socket_node_for_connect(_path: &[u8]) -> Result<(u64, u64), i64> {
                 Err(-2) // ENOENT
             }
             /// *stub* (Group 13)
@@ -905,6 +905,10 @@ pub mod lx {
     }
     /// *stub* (Group 13)
     pub fn call_obj_ino(_nr: u64, _args: [u64; 6], _dev: &alloc::sync::Arc<dyn crate::compat::linux::chardev::CharDevice>, _ino: u64) -> i64 {
+        -9 // EBADF
+    }
+    /// *stub* (w26-n review 1)
+    pub fn call_obj_node(_nr: u64, _args: [u64; 6], _dev: &alloc::sync::Arc<dyn crate::compat::linux::chardev::CharDevice>, _ino: u64, _gen: u64) -> i64 {
         -9 // EBADF
     }
     /// *stub* (Group 13) Step 4's descriptors are the kernel's on the host.

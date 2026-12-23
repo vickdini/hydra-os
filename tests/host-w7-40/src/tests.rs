@@ -489,6 +489,33 @@ fn procx_rules() {
     assert_eq!(fdinfo_flags(0o4000, true), 0o2004000);
 }
 
+// w26-n: /sys/class/net/IF/statistics/X from /proc/net/dev
+#[test]
+fn net_statistics_files() {
+    use crate::sysfs::sys::{self, File as SysFile, NET_STATS};
+    let s = |t: &str| sys::classify(LX_VFS_PSEUDO_SYS, t.as_bytes());
+    assert_eq!(s("class/net/eth0/statistics/rx_bytes"), Some(SysFile::NetStat(0)));
+    assert_eq!(s("devices/virtual/net/wlan0/statistics/tx_packets"), Some(SysFile::NetStat(9)));
+    assert_eq!(s("class/net/eth0/statistics/collisions"), Some(SysFile::NetStat(13)));
+    // (w26-n review 1: the counters the service does not keep: 16 on, always 0)
+    assert_eq!(s("class/net/eth0/statistics/rx_crc_errors"), Some(SysFile::NetStat(16)));
+    assert_eq!(s("class/net/eth0/statistics/tx_window_errors"), Some(SysFile::NetStat(23)));
+    assert_eq!(s("class/net/eth0/statistics/rx_bogus"), None);
+    assert_eq!(s("class/net/eth0/mtu"), None);
+    assert_eq!(s("class/net/eth0/statistics/../mtu"), None);
+    assert_eq!(sys::net_iface(b"class/net/eth0/statistics/rx_bytes"), Some("eth0"));
+    assert_eq!(sys::net_iface(b"devices/virtual/net/usb0/statistics/rx_bytes"), Some("usb0"));
+    let dev = "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo:     120       2    0    0    0     0          0         0      120       2    0    0    0     0       0          0\n  eth0:12345678   9012    1    2    0     0          0         3  4567890    1234    0    5    0     0       0          0\n";
+    assert_eq!(sys::net_stat(dev, "eth0", 0).as_deref(), Some("12345678\n"));
+    assert_eq!(sys::net_stat(dev, "eth0", 1).as_deref(), Some("9012\n"));
+    assert_eq!(sys::net_stat(dev, "eth0", 3).as_deref(), Some("2\n"));
+    assert_eq!(sys::net_stat(dev, "eth0", 8).as_deref(), Some("4567890\n"));
+    assert_eq!(sys::net_stat(dev, "eth0", 11).as_deref(), Some("5\n"));
+    assert_eq!(sys::net_stat(dev, "lo", 9).as_deref(), Some("2\n"));
+    assert_eq!(sys::net_stat(dev, "wlan0", 0), None);
+    assert_eq!(NET_STATS.len(), 16);
+}
+
 #[test]
 fn classify_sys_and_other_mounts() {
     // wave10 G7b-2: /sys is linux-server's (`pseudo/sys.rs`); lx-proc's classify answers

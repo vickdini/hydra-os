@@ -204,7 +204,8 @@ fn kcall(x: &'static Host, mut c: LxCall, buf: &copy::CopyBuf, out: &mut [u8]) -
 /// this caller (`None`: the kernel's dispatcher answers, resolving the node itself as
 /// before).
 pub(super) fn sock_call(frame: &SyscallFrame, o: HeldObj) -> Option<i64> {
-    if !matches!(frame.rax, 42 | 49) {
+    // (w26-n: and `sendto` with a destination, as `connect`)
+    if !matches!(frame.rax, 42 | 44 | 49) {
         return None;
     }
     online(LXS_VFS)?;

@@ -36,9 +36,10 @@ fn utimens_special_values() {
 fn socket_nodes() {
     let _e = setup();
     memfs::mkdir_p("/run/user");
-    let ino = vfs::make_socket_node(b"/run/user/bus").unwrap();
+    // (w26-n review 1: with the node's generation word, the same from both)
+    let (ino, gen) = vfs::make_socket_node(b"/run/user/bus").unwrap();
     assert_eq!(memfs::attr(ino).mode, 0o140755);
-    assert_eq!(vfs::socket_node_for_connect(b"/run/user/bus").unwrap(), ino);
+    assert_eq!(vfs::socket_node_for_connect(b"/run/user/bus").unwrap(), (ino, gen));
     // (wave13 GKW: `path_exists` is gone: nothing used it)
     // connect to something that is not a socket, or missing
     memfs::mkfile("/run/user/file", b"");
@@ -48,7 +49,7 @@ fn socket_nodes() {
     assert!(memfs::lookup("/run/user/bus").is_none());
     vfs::unlink_socket_node(b"/none/x");
     // Without write permission
-    let ino = vfs::make_socket_node(b"/run/user/s2").unwrap();
+    let (ino, _) = vfs::make_socket_node(b"/run/user/s2").unwrap();
     memfs::chmod(ino, 0o755);
     let ro = memfs::lookup("/run").unwrap();
     memfs::chmod(ro, 0o755);
