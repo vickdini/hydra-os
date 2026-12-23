@@ -3,6 +3,8 @@
 # bridges, nftables (DROP, counters, CAP_NET_ADMIN), forwarding and masquerade from a
 # namespace to the QEMU host (10.0.2.2). Runs as root; one PASS/FAIL line per check.
 URL=$1
+# (review 1: only in a test VM, started by vm-guest.sh)
+[ "${W26K_GUEST:-}" = 1 ] || { echo "$0: only in a test VM (vm-guest.sh)"; exit 1; }
 HOSTPORT=${URL##*:}
 pass=0 fail=0
 ok() { echo "PASS $*"; pass=$((pass + 1)); }
@@ -53,6 +55,13 @@ check "after delete: ping a" ping -c 1 -W 3 10.200.0.2
 check "nft delete table" nft delete table ip w26
 check "iptables DROP + -D" bash -c 'iptables -A OUTPUT -d 10.200.0.2 -j DROP && ! ping -c 1 -W 2 10.200.0.2 && iptables -D OUTPUT -d 10.200.0.2 -j DROP && ping -c 1 -W 3 10.200.0.2'
 refused "unprivileged nft add table: EPERM" setpriv --reuid 65534 --regid 65534 --clear-groups nft add table ip nope
+# (review 1: reads need CAP_NET_ADMIN too; a pin's or an opened namespace's number typed by
+# hand names nothing; a user namespace's root may not join the first network namespace)
+refused "unprivileged nft list ruleset: EPERM" setpriv --reuid 65534 --regid 65534 --clear-groups nft list ruleset
+refused "typed kernel namespace number: no bind" bash -c 'touch /run/w26k-nsx && mount --bind /proc/2199023255552/ns/net /run/w26k-nsx'
+umount /run/w26k-nsx 2>/dev/null; rm -f /run/w26k-nsx
+refused "user namespace root joins the first netns: EPERM" unshare -U -r -n nsenter --net=/proc/1/ns/net true
+check "root joins a named netns" ip netns exec a true
 check "rules are per namespace" bash -c 'nft add table ip only0 && ! ip netns exec a nft list tables | grep -q only0 && nft delete table ip only0'
 
 # --- forwarding and masquerade from namespace a to the QEMU host

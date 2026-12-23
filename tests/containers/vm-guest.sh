@@ -3,6 +3,11 @@
 # from the Hydra console, one phase a boot; every result line starts with W26K.
 #   vm-guest.sh PHASE URL
 PHASE=$1 URL=$2
+# (review 1: only in a test VM: Hydra under QEMU's user network, as vm-docker.sh boots it;
+# the phases flush the firewall and kill daemons)
+case "$URL" in http://10.0.2.2:*) ;; *) echo "vm-guest.sh: not a test VM's URL: $URL"; exit 1 ;; esac
+grep -q "Hydra Microkernel" /proc/version 2>/dev/null || { echo "vm-guest.sh: not Hydra"; exit 1; }
+export W26K_GUEST=1
 say() { echo "W26K $*"; }
 sayf() { sed -u "s/^/W26K   /"; }
 cd /tmp || exit 1

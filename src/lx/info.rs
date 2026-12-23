@@ -370,7 +370,7 @@ pub mod glue {
         // process that opened it (as Linux checks at open), not the reader's
         if let Some(o) = crate::lx::procsnap::glue::opener_of(client) {
             may_query(o.view.init(), o.in_userns, false)?;
-            return Ok(Caller { tgid: o.tgid, euid: o.euid, egid: o.egid, caps: o.caps, view: o.view, in_userns: o.in_userns });
+            return Ok(Caller { tid: o.tgid, tgid: o.tgid, euid: o.euid, egid: o.egid, caps: o.caps, view: o.view, in_userns: o.in_userns });
         }
         let (tgid, euid, egid, caps, in_userns) = crate::task::SCHEDULER
             .lock()
@@ -379,7 +379,7 @@ pub mod glue {
         // wave17 G17-A: the caller's process view
         let view = crate::lx::procview_kernel::view_of_process(tgid);
         may_query(view.init(), in_userns, false)?;
-        Ok(Caller { tgid, euid, egid, caps, view, in_userns })
+        Ok(Caller { tid: client, tgid, euid, egid, caps, view, in_userns })
     }
 
     // wave10 G8-1 begin
@@ -397,6 +397,9 @@ pub mod glue {
 
     /// The caller of a request, as the operations check it.
     pub(crate) struct Caller {
+        /// w26-k (review 1): the calling thread (its process, `tgid`, for a snapshot made
+        /// again).
+        pub(crate) tid: u64,
         pub(crate) tgid: u64,
         pub(crate) euid: u32,
         pub(crate) egid: u32,

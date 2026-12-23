@@ -412,6 +412,14 @@ pub(super) fn fill(c: &mut LxCall, t: &FdTable, sh: Shape, wait: bool) -> Result
     c.cwd = t.cwd_ino;
     c.cwd_mnt = t.cwd_mnt as u32;
     c.umask = t.umask as u64;
+    // w26-k (review 1): a thread in a mount namespace of its own: from that namespace's root
+    if let Some((ns, root, root_mnt)) = crate::compat::linux::ns::thread_mnt(c.tid, wait)? {
+        c.mnt_ns = ns as u32;
+        c.root = root;
+        c.root_mnt = root_mnt as u32;
+        c.cwd = root;
+        c.cwd_mnt = root_mnt as u32;
+    }
     // (wave11 GF: a working directory in one of vfs-server's FUSE mounts too)
     // (wave13 GKW: a working directory under /proc is lx-proc's: relative calls from it go
     // there, `proc_cwd_call`; the lock-free path leaves them to the ordinary one)

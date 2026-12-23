@@ -178,8 +178,9 @@ sock=/run/containerd/containerd.sock
 pidf=/run/hydra-docker/containerd.pid
 mkdir -p /run/hydra-docker /var/log/hydra-docker
 # (a containerd of an earlier start lives in that start's mount namespace: it goes first)
+# (only if that number is still a containerd: it may have been given to another program)
 old=$(cat $pidf 2>/dev/null)
-if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then
+if [ -n "$old" ] && [ "$(cat /proc/$old/comm 2>/dev/null)" = containerd ]; then
     kill "$old"
     i=0
     while kill -0 "$old" 2>/dev/null && [ $i -lt 40 ]; do sleep 0.25; i=$((i + 1)); done

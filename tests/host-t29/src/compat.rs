@@ -139,6 +139,10 @@ pub mod linux_host {
         pub fn apps_active() -> bool {
             crate::fake::ret("abac::apps_active") != 0
         }
+        /// w26-k review 1: the rules reach the caller (a test sets fake ret "abac::applies").
+        pub fn applies_to_current() -> bool {
+            crate::fake::ret("abac::applies") != 0
+        }
         pub fn console_subject() -> u32 {
             0
         }

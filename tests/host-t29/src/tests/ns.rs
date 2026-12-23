@@ -504,22 +504,28 @@ fn approved_unshare_and_setns_run_only_the_mechanism() {
     spawn_as(796, 1, 1000, 1000);
     run(796);
     caps(796, CAP_SYS_ADMIN);
-    assert_eq!(sys_unshare(CLONE_NEWNET), 0);
+    assert_eq!(sys_unshare(CLONE_NEWNET | CLONE_NEWUTS), 0);
     run(795);
-    open_ns(3, "796", "net");
+    open_ns(3, "796", "uts");
     assert_eq!(sys_setns(3, 0), EPERM);
     // approved for another target (the descriptor was swapped meanwhile): the kernel's checks
     let key_of = |pid: u64, kinds: u64| {
         let i = crate::lx::proc::NsIds::of(&ns_of(pid));
         crate::lx::proc::rules::setns_key(pid, kinds, &[i.user, i.pid, i.pid_for_children, i.net, i.mnt, i.ipc, i.uts, i.cgroup])
     };
-    crate::lx::proc::approve(795, 308, key_of(795, CLONE_NEWNET));
+    crate::lx::proc::approve(795, 308, key_of(795, CLONE_NEWUTS));
     assert_eq!(sys_setns(3, 0), EPERM, "bound to another target");
-    crate::lx::proc::approve(795, 308, key_of(796, CLONE_NEWUTS));
-    assert_eq!(sys_setns(3, 0), EPERM, "bound to other kinds");
     crate::lx::proc::approve(795, 308, key_of(796, CLONE_NEWNET));
+    assert_eq!(sys_setns(3, 0), EPERM, "bound to other kinds");
+    crate::lx::proc::approve(795, 308, key_of(796, CLONE_NEWUTS));
     assert_eq!(sys_setns(3, 0), 0);
-    assert_eq!(ns_of(795).net, ns_of(796).net);
+    assert_eq!(ns_of(795).uts, ns_of(796).uts);
+    // w26-k review 1: a network namespace needs CAP_SYS_ADMIN over its owner even when
+    // approved (796's was made in the first user namespace)
+    open_ns(4, "796", "net");
+    crate::lx::proc::approve(795, 308, key_of(796, CLONE_NEWNET));
+    assert_eq!(sys_setns(4, 0), EPERM, "not over the namespace's owner");
+    assert_ne!(ns_of(795).net, ns_of(796).net);
     // an early error takes the mark too
     crate::lx::proc::approve(795, 308, 1);
     assert_eq!(sys_setns(99, 0), EBADF);

@@ -192,7 +192,11 @@ fn tid() -> u64 {
 
 /// The calling process's mount namespace id (0: the initial one).
 fn current_ns_id() -> u64 {
-    let (_, pid) = super::proc::current_ids();
+    let (tid, pid) = super::proc::current_ids();
+    // w26-k (review 1): a thread's own (`ns::thread_mnt`)
+    if let Ok(Some((ns, _, _))) = super::ns::thread_mnt(tid, true) {
+        return ns;
+    }
     super::proc::PROCS.lock().get(&pid).map_or(0, |p| p.ns.mnt)
 }
 
@@ -617,11 +621,15 @@ fn locate_in(dirfd: i64, path: &[u8], follow: bool) -> Result<(String, u64, usiz
 
 /// The path Hydra serves a bind mount's source at, when it is a file served by name (such
 /// as `/dev/null`, given by path or by an open `/proc/self/fd/N`).
-fn served_source_in(dirfd: i64, path: &[u8]) -> Option<String> {
+fn served_source_in(dirfd: i64, path: &[u8]) -> Option<(String, bool)> {
     let (_, base_path) = super::vfs::base_dir(dirfd, path).ok()?;
     let abs = super::vfs::join_path(&base_path, path);
-    let abs = super::vfs::open_file_path(&abs).unwrap_or(abs);
-    super::vfs::served_by_name(&abs).then_some(abs)
+    // (w26-k review 1: whether the path is the kernel's, a descriptor's, or as written)
+    let (abs, kernel_made) = match super::vfs::open_file_path(&abs) {
+        Some(p) => (p, true),
+        None => (abs, false),
+    };
+    super::vfs::served_by_name(&abs).then_some((abs, kernel_made))
 }
 
 // wave17 GB begin
@@ -927,7 +935,7 @@ fn mount_core(ns: &Arc<Mutex<MountNs>>, src: Option<(i64, Vec<u8>)>, target: (St
     };
     if flags & MS_BIND != 0 {
         // A device (or other file) Hydra serves by name: the target shows it
-        if let Some(served) = src.as_ref().and_then(|(d, p)| served_source_in(*d, p)) {
+        if let Some((served, kernel_made)) = src.as_ref().and_then(|(d, p)| served_source_in(*d, p)) {
             // w26-k: a namespace file: the namespaces it names are pinned (kept alive while
             // a table holds the mount), the mount serves the pin
             let _pin_guard = PIN_GUARD.lock();
@@ -935,6 +943,11 @@ fn mount_core(ns: &Arc<Mutex<MountNs>>, src: Option<(i64, Vec<u8>)>, target: (St
             let served = if nsfs {
                 if attr.is_dir() {
                     return ENOTDIR; // (a namespace file goes on a file, as on Linux)
+                }
+                // (review 1: a pin's or an opened network namespace's number only as the
+                // kernel wrote it, through a descriptor: one typed names no process)
+                if !kernel_made && super::ns::names_kernel_number(&served[6..]) {
+                    return ENOENT;
                 }
                 match super::ns::pin_path(&served[6..]) {
                     Some(p) => p,

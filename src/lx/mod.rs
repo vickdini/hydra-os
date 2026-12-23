@@ -1323,6 +1323,12 @@ fn fill_ctx(c: &mut LxCall, wait: bool) -> bool {
         c.pid_ns = p.pid as u32;
         c.user_ns = p.user as u32;
     }
+    // w26-k (review 1): a thread in a mount namespace of its own makes its calls there
+    match crate::compat::linux::ns::thread_mnt(c.tid, wait) {
+        Ok(Some((ns, _, _))) => c.mnt_ns = ns as u32,
+        Ok(None) => {}
+        Err(()) => return false,
+    }
     true
     // wave9 G7a end
 }

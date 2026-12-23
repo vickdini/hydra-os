@@ -1211,6 +1211,10 @@ pub mod compat {
         }
 
         pub mod ns {
+            /// w26-k review 1: *stub* no thread has a mount namespace of its own.
+            pub fn thread_mnt(_tid: u64, _wait: bool) -> Result<Option<(u64, u64, usize)>, ()> {
+                Ok(None)
+            }
             pub fn net_isolated() -> bool {
                 crate::fake::NET_ISOLATED.load(core::sync::atomic::Ordering::Acquire)
             }

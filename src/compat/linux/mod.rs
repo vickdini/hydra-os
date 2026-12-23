@@ -1778,6 +1778,10 @@ pub(crate) fn dispatch_checked(frame: &mut SyscallFrame) -> i64 {
                 None => return -EFAULT,
             };
             let memfd = MemFd::new(&name);
+            // w26-k (review 1): MFD_NOEXEC_SEAL: a memfd that is never run
+            if flags & 0x0008 != 0 {
+                memfd.lock().noexec = true;
+            }
             let desc = crate::fs::FileDescriptor::MemFd {
                 memfd,
                 flags: 2, // O_RDWR

@@ -442,9 +442,12 @@ fn change(cx: &Cx, ns: u32, ty: u16, flags: u16, body: &[u8]) -> i32 {
                         if change & IFF_UP != 0 && ifi_flags & IFF_UP != 0 {
                             let _ = netc::link_set(first_ns, ia, 1, 1);
                         }
-                        // w26-k: made as a bridge's port
+                        // w26-k: made as a bridge's port (review 1: a bridge that is not there
+                        // takes the new link, and its peer, away again: a retry finds no
+                        // name taken)
                         if let Some(m) = find(&a, IFLA_MASTER).and_then(u32_of) {
                             if let Err(e) = netc::link_set(first_ns, ia, 5, m as u64) {
+                                let _ = netc::link_del(first_ns, ia);
                                 return e as i32;
                             }
                         }

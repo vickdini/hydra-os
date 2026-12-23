@@ -399,6 +399,14 @@ pub mod ns {
     pub fn ns_ino_of_rest(_rest: &str) -> Option<u64> {
         Some(4026531840)
     }
+    /// w26-k review 1: *stub* no thread has a mount namespace of its own.
+    pub fn thread_mnt(_tid: u64, _wait: bool) -> Result<Option<(u64, u64, usize)>, ()> {
+        Ok(None)
+    }
+    /// w26-k review 1: as the kernel's.
+    pub fn names_kernel_number(rest: &str) -> bool {
+        rest.split('/').next().unwrap_or("").parse::<u64>().is_ok_and(|n| n >= 1 << 40)
+    }
     pub fn pin_path(_rest: &str) -> Option<String> {
         None
     }

@@ -566,6 +566,16 @@ fn memfd_exec(dirfd: i64, path: &[u8], flags: u64, argv: &[Vec<u8>], envp: &[Vec
         Some(crate::fs::FileDescriptor::MemFd { memfd, .. }) => Some(memfd.clone()),
         _ => None,
     })?;
+    // (review 1: one made with MFD_NOEXEC_SEAL is never run; under app control (access
+    // policies), whose rules name programs by their files, a memfd is not run either: a copy
+    // in memory would get round them. As on Linux, Landlock's and fanotify's rules, which
+    // name files in the tree, do not reach a memfd.)
+    if memfd.lock().noexec {
+        return Some(Err(EACCES));
+    }
+    if (super::abac::active() || super::abac::apps_active()) && super::abac::applies_to_current() {
+        return Some(Err(EACCES));
+    }
     Some(memfd_load(memfd, argv, envp))
 }
 

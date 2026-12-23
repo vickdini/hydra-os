@@ -4,6 +4,8 @@
 # "native" snapshotter, cgroupfs), then hello-world and busybox over the default bridge
 # network (bridge docker0, veth, iptables-nft MASQUERADE). Timed.
 URL=$1
+# (review 1: only in a test VM, started by vm-guest.sh)
+[ "${W26K_GUEST:-}" = 1 ] || { echo "$0: only in a test VM (vm-guest.sh)"; exit 1; }
 HOSTPORT=${URL##*:}
 L=/var/log/w26k
 mkdir -p $L /etc/docker

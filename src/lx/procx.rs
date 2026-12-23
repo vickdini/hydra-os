@@ -306,8 +306,8 @@ mod glue {
                     // (the reader's keys: its process's main thread)
                     crate::ipc::protocol::LX_PX_T_KEYS => crate::lx::proc_keys_text_of(c.tgid).unwrap_or_default(),
                     crate::ipc::protocol::LX_PX_T_MAXUSERNS => lx::ns::max_user_namespaces_text(),
-                    // w26-k: the reader's network namespace's
-                    crate::ipc::protocol::LX_PX_T_IPFWD => lx::ns::ip_forward_text(lx::ns::net_of_task(c.tgid, c.tgid)),
+                    // w26-k: the reader's network namespace's (review 1: the reading thread's, as written)
+                    crate::ipc::protocol::LX_PX_T_IPFWD => lx::ns::ip_forward_text(lx::ns::net_of_task(c.tid, c.tgid)),
                     a if (crate::ipc::protocol::LX_PX_T_NET..crate::ipc::protocol::LX_PX_T_NET + LX_PX_NET_NAMES.len() as u64).contains(&a) => {
                         let t = LX_PX_NET_NAMES[(a - crate::ipc::protocol::LX_PX_T_NET) as usize];
                         // (the reader's network namespace)

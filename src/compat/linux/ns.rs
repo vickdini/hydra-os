@@ -235,6 +235,10 @@ fn ns_of(pid: u64) -> Option<Ns> {
     if let Some(n) = thread_net_of(pid) {
         ns.net = n;
     }
+    // (review 1: and its own mount namespace, `thread_mnt`)
+    if let Ok(Some((m, _, _))) = thread_mnt(pid, true) {
+        ns.mnt = m;
+    }
     Some(ns)
 }
 
@@ -451,7 +455,8 @@ pub fn sys_unshare(flags: u64) -> i64 {
     // w26-k: a thread of a process with others leaves the shared root and working directory
     // (recorded: a mount namespace it joins then is its own, see `THREAD_FS`)
     if flags & CLONE_FS != 0 && threads > 1 {
-        THREAD_FS.lock().insert(tid, (pid, 0));
+        let mut t = THREAD_FS.lock();
+        t.entry(tid).or_insert(ThreadFs { mnt: 0, root: 0, root_mnt: 0 });
     }
     let ns_flags = flags & CLONE_NEW_ALL;
     if ns_flags == 0 {
@@ -641,6 +646,30 @@ fn net_caps_in(net: u64, user: Option<&Arc<UserNs>>, effective: u64, in_userns: 
         cur = u.parent.clone();
     }
     Some(0)
+}
+
+/// w26-k (review 1): whether the calling thread may join network namespace `net` (of
+/// namespace set `theirs`; `joins_user`: it joins `theirs`'s user namespace in the same
+/// call, so holds every capability there): `CAP_SYS_ADMIN` over the user namespace that owns
+/// `net` (Linux's `netns_install`: `ns_capable(net->user_ns, CAP_SYS_ADMIN)`).
+fn may_join_net(net: u64, theirs: &Ns, joins_user: bool) -> bool {
+    let Some((effective, in_userns)) = crate::task::with_current_task_mut(|t| (t.caps.effective, t.caps.in_userns)) else { return false };
+    let (user, effective, in_userns) = if joins_user { (theirs.user.clone(), u64::MAX, theirs.user.is_some()) } else { (current_ns().user, effective, in_userns) };
+    if effective & CAP_SYS_ADMIN == 0 {
+        return false;
+    }
+    // (capabilities of the initial user namespace hold over every one)
+    let Some(me) = user.filter(|_| in_userns) else { return true };
+    // (one made in the initial user namespace, the first one among them, is out of reach)
+    let Some(owner) = NET_OWNER.lock().get(&net).cloned() else { return false };
+    let mut cur = Some(owner);
+    while let Some(u) = cur {
+        if u.id == me.id {
+            return true;
+        }
+        cur = u.parent.clone();
+    }
+    false
 }
 
 /// [`net_caps_in_own`] of the calling thread.
@@ -1053,6 +1082,12 @@ pub fn sys_setns(fd: u64, nstype: u64) -> i64 {
     if !approved && kinds & !CLONE_NEWUSER != 0 && !has_ns_admin() && kinds & CLONE_NEWUSER == 0 {
         return EPERM;
     }
+    // w26-k (review 1): a network namespace is joined only with CAP_SYS_ADMIN over the user
+    // namespace that owns it (Linux's `netns_install`), also when lx-proc approved: a user
+    // namespace's root that kept a descriptor of the host's namespace may not go back there
+    if kinds & CLONE_NEWNET != 0 && theirs.net != net_id() && !may_join_net(theirs.net, &theirs, kinds & CLONE_NEWUSER != 0 && user_differs) {
+        return EPERM;
+    }
     // A PID namespace is joined for children only, and only one at or below the caller's
     let pid_for_children = if kinds & CLONE_NEWPID != 0 {
         if theirs.pid == mine.pid {
@@ -1067,18 +1102,46 @@ pub fn sys_setns(fd: u64, nstype: u64) -> i64 {
         None
     };
     // w26-k: a thread with a file system state of its own (unshare(CLONE_FS)) joins a mount
-    // namespace alone: runc's mount-source thread. Recorded, the process stays where it is.
-    // Weaker than Linux: the thread's own path calls still use the process's namespace
-    // (runc's thread makes none unless a mount is idmapped or a user namespace is used).
-    let thread_mnt = kinds & CLONE_NEWNS != 0 && theirs.mnt != mine.mnt && super::proc::thread_ids_of(me).len() > 1 && {
-        let mut t = THREAD_FS.lock();
-        match t.get_mut(&tid) {
-            Some(e) => {
-                e.1 = theirs.mnt;
-                true
+    // namespace alone (runc's mount-source thread, Go's LockOSThread + setns helpers): the
+    // process stays where it is, the thread's path calls go to the namespace joined, from its
+    // root (`thread_mnt`; review 1: before, they stayed in the process's). Weaker than Linux:
+    // the thread's working directory and root are that namespace's root until it leaves
+    // (a `chdir` or `chroot` of it changes the process's), and the kernel's own walks (not
+    // the file service's) start at the process's root.
+    let thread_mnt = kinds & CLONE_NEWNS != 0 && super::proc::thread_ids_of(me).len() > 1 && THREAD_FS.lock().contains_key(&tid) && {
+        // (the namespace's root: the target's)
+        let root = if theirs.mnt == mine.mnt {
+            None
+        } else {
+            match crate::task::SCHEDULER.lock().with_process(target, |t| t.fds.clone()) {
+                Some(f) => {
+                    let g = f.lock();
+                    Some((g.root_ino, g.root_mnt as usize))
+                }
+                None => return ESRCH,
             }
-            None => false,
+        };
+        let left = {
+            let mut t = THREAD_FS.lock();
+            let left = match t.get_mut(&tid) {
+                Some(e) => {
+                    let left = e.mnt;
+                    (e.mnt, e.root, e.root_mnt) = match root {
+                        Some((r, m)) => (theirs.mnt, r, m),
+                        None => (0, 0, 0),
+                    };
+                    left
+                }
+                None => 0,
+            };
+            thread_mnts_recount(&t);
+            left
+        };
+        super::ident_changed();
+        if left != 0 && left != theirs.mnt {
+            mntns_left(left);
         }
+        true
     };
     let kinds = if thread_mnt { kinds & !CLONE_NEWNS } else { kinds };
     let target_fds = if kinds & CLONE_NEWNS != 0 && theirs.mnt != mine.mnt {
@@ -1201,7 +1264,7 @@ pub fn mntns_left(ns: u64) {
 /// With the process table `procs` held (so the note is ordered with every other namespace
 /// note): when no live process is left in mount namespace `ns`, tells vfs-server.
 pub fn gone_if_empty(procs: &alloc::collections::BTreeMap<u64, alloc::boxed::Box<super::proc::Process>>, ns: u64) {
-    if ns != 0 && !procs.values().any(|p| !p.zombie && p.ns.mnt == ns) {
+    if ns != 0 && !procs.values().any(|p| !p.zombie && p.ns.mnt == ns) && !thread_holds_mnt(ns) {
         note_mntns(ns, crate::ipc::protocol::LX_MNTNS_GONE);
     }
 }
@@ -1211,7 +1274,8 @@ pub fn gone_if_empty(procs: &alloc::collections::BTreeMap<u64, alloc::boxed::Box
 /// The mount namespaces with a live process (sorted, each once; 0 is the initial one), for
 /// `LX_FH_NSLIST`.
 pub fn live_mntns() -> alloc::vec::Vec<u64> {
-    let set: alloc::collections::BTreeSet<u64> = super::proc::PROCS.lock().values().filter(|p| !p.zombie).map(|p| p.ns.mnt).collect();
+    let mut set: alloc::collections::BTreeSet<u64> = super::proc::PROCS.lock().values().filter(|p| !p.zombie).map(|p| p.ns.mnt).collect();
+    set.extend(THREAD_FS.lock().values().filter(|e| e.mnt != 0).map(|e| e.mnt)); // w26-k
     set.into_iter().collect()
 }
 // wave7 G7-6 end
@@ -1334,12 +1398,57 @@ fn keep_opath_ns(fds: &crate::fs::SharedFdTable, old: u64) {
 }
 
 /// w26-k: threads with a file system state of their own (`unshare(CLONE_FS)` in a process
-/// with other threads): `tid -> (process, mount namespace joined alone or 0)`.
-static THREAD_FS: Mutex<alloc::collections::BTreeMap<u64, (u64, u64)>> = Mutex::new(alloc::collections::BTreeMap::new());
+/// with other threads): `tid -> (mount namespace joined alone or 0, that namespace's root
+/// inode and mount)`. Never locked with the process table taken after it.
+static THREAD_FS: Mutex<alloc::collections::BTreeMap<u64, ThreadFs>> = Mutex::new(alloc::collections::BTreeMap::new());
+
+/// One [`THREAD_FS`] entry.
+#[derive(Clone, Copy)]
+struct ThreadFs {
+    mnt: u64,
+    root: u64,
+    root_mnt: usize,
+}
+
+/// w26-k (review 1): how many [`THREAD_FS`] entries name a mount namespace of their own (the
+/// call paths look only when one does).
+static THREAD_MNTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn thread_mnts_recount(t: &alloc::collections::BTreeMap<u64, ThreadFs>) {
+    THREAD_MNTS.store(t.values().filter(|e| e.mnt != 0).count(), Ordering::Relaxed);
+}
+
+/// w26-k (review 1): the mount namespace thread `tid` joined alone (`setns(CLONE_NEWNS)` after
+/// `unshare(CLONE_FS)`; `tid` 0: the calling thread) with that namespace's root
+/// `(namespace, root inode, root mount)`:
+/// the thread's path calls are made there, as on Linux. `Err(())`: the table is busy and
+/// `wait` is false.
+pub fn thread_mnt(tid: u64, wait: bool) -> Result<Option<(u64, u64, usize)>, ()> {
+    if THREAD_MNTS.load(Ordering::Relaxed) == 0 {
+        return Ok(None);
+    }
+    // (0: the calling thread)
+    let tid = if tid != 0 { tid } else { super::proc::current_ids().0 };
+    let t = if wait { THREAD_FS.lock() } else { THREAD_FS.try_lock().ok_or(())? };
+    Ok(t.get(&tid).filter(|e| e.mnt != 0).map(|e| (e.mnt, e.root, e.root_mnt)))
+}
+
+/// w26-k (review 1): whether a thread of its own is in mount namespace `ns` (it keeps it).
+fn thread_holds_mnt(ns: u64) -> bool {
+    THREAD_MNTS.load(Ordering::Relaxed) != 0 && THREAD_FS.lock().values().any(|e| e.mnt == ns)
+}
 
 /// Thread `tid` is gone: so is its own network namespace, unless held otherwise.
 pub fn thread_gone(tid: u64) {
-    THREAD_FS.lock().remove(&tid);
+    let left = {
+        let mut t = THREAD_FS.lock();
+        let e = t.remove(&tid);
+        thread_mnts_recount(&t);
+        e.map_or(0, |e| e.mnt)
+    };
+    if left != 0 {
+        mntns_left(left);
+    }
     let gone = THREAD_NET.lock().remove(&tid);
     if let Some((_, net)) = gone {
         net_maybe_gone(net);
@@ -1383,6 +1492,15 @@ pub fn pin_path(rest: &str) -> Option<String> {
     let n = NEXT_PIN.fetch_add(1, Ordering::Relaxed);
     PINS.lock().insert(n, Pin { ns });
     Some(alloc::format!("/proc/{}/ns/{}", PIN_BASE + n, kind))
+}
+
+/// w26-k (review 1): whether namespace file path `rest` (after `/proc/`) names a number only
+/// the kernel hands out (a pin's, [`PIN_BASE`], or an opened network namespace's,
+/// [`NETREF_BASE`]): accepted only as the kernel wrote it (a descriptor's path, a mount's),
+/// never as a caller typed it (that would reach any namespace without a look).
+pub fn names_kernel_number(rest: &str) -> bool {
+    let who = rest.split('/').next().unwrap_or("");
+    who.parse::<u64>().is_ok_and(|n| n >= PIN_BASE)
 }
 
 /// The pin a served path names (`/proc/<PIN_BASE + n>/ns/...`).
