@@ -4212,6 +4212,8 @@ pub const LX_REDIR_TEXT: SvcId = 0xFA;
 /// `SYS_LX_OBJ(LX_FH_CWDPATH, req, buf, cap)` (the file service only): the shown path of
 /// request `req`'s caller's working directory (as its root sees it) to `buf`; its length.
 /// vfs-server makes the absolute paths of a mount call's relative arguments with it.
+/// w26-k: `cap`'s high 32 bits nonzero (`fd + 1`): the path of the caller's descriptor `fd`
+/// instead (`EBADF`: not a file of the pool); a mount on `/proc/self/fd/N` (runc) is there.
 pub const LX_FH_CWDPATH: u64 = 86;
 /// `LxCall::redir_obj` bit of a call the kernel sent to lx-proc because it is relative to a
 /// working directory under `/proc` (lx-proc reads that path with `LX_PSNAP_IDENT` of

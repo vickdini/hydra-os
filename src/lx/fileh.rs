@@ -2016,7 +2016,18 @@ pub fn ctl(h: SvcId, op: u64, a: u64, b: u64, c: u64) -> i64 {
         crate::ipc::protocol::LX_FH_RETEXT => ESRCH,
         crate::ipc::protocol::LX_FH_CWDPATH if own(a) => match client_fds(a) {
             Ok(fds) => {
-                let p = fds.lock().cwd_path.clone();
+                // (w26-k: `cap`'s high half nonzero: descriptor `high - 1`'s path instead)
+                let (fd, c) = (c >> 32, c & 0xFFFF_FFFF);
+                let p = if fd == 0 {
+                    fds.lock().cwd_path.clone()
+                } else {
+                    let f = match fds.lock().get((fd - 1) as usize) {
+                        Some(crate::fs::FileDescriptor::Vnode(f)) => f.clone(),
+                        _ => return EBADF,
+                    };
+                    let p = f.lock().path.clone();
+                    p
+                };
                 if p.len() as u64 > c {
                     p.len() as i64
                 } else {

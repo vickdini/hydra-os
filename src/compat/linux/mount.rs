@@ -1514,6 +1514,31 @@ fn target_of(dirfd: u64, path: &[u8], follow: bool) -> Result<(String, u64, usiz
     locate_in(dirfd as i32 as i64, path, follow)
 }
 
+// w26-k begin
+/// `open_tree(dirfd, path, flags)` without `OPEN_TREE_CLONE` and with a path: an `O_PATH`
+/// open of it, made as the program's own `openat` is (forwarded to the file service and
+/// lx-proc). The kernel's own open saw the pool's `/proc` directory instead of lx-proc's root
+/// (inode 2518, not 1), and runc's procfs check (pathrs: `open_tree("/proc")`) failed in every
+/// container. `None`: [`open_tree`]'s case (a clone, or an empty path).
+pub fn open_tree_plain(frame: &crate::arch::syscall::SyscallFrame, dirfd: u64, path: u64, flags: u64) -> Option<i64> {
+    const OPEN_TREE_CLONE: u64 = 1;
+    const O_PATH: u64 = 0o10000000;
+    const O_NOFOLLOW: u64 = 0o400000;
+    const NR_OPENAT: u64 = 257;
+    if flags & OPEN_TREE_CLONE != 0 || flags & !(O_CLOEXEC | AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_RECURSIVE | AT_SYMLINK_NOFOLLOW) != 0 || flags & AT_RECURSIVE != 0 {
+        return None; // (open_tree answers these, EINVAL included)
+    }
+    match path_arg(path) {
+        Ok(p) if p.is_empty() => None,
+        Ok(_) => {
+            let fl = O_PATH | (flags & O_CLOEXEC) | if flags & AT_SYMLINK_NOFOLLOW != 0 { O_NOFOLLOW } else { 0 };
+            Some(super::nested_fs(frame, NR_OPENAT, [dirfd, path, fl, 0, 0, 0]))
+        }
+        Err(e) => Some(e),
+    }
+}
+// w26-k end
+
 /// `open_tree(dirfd, path, flags)`.
 fn open_tree(dirfd: u64, path: u64, flags: u64) -> i64 {
     const OPEN_TREE_CLONE: u64 = 1;

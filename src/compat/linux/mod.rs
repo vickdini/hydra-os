@@ -521,6 +521,12 @@ pub(crate) fn dispatch_checked(frame: &mut SyscallFrame) -> i64 {
             if let Err(e) = landlock::check_mount() {
                 return e;
             }
+            // (w26-k: a plain open_tree of a path is an O_PATH openat, forwarded as one)
+            if num == 428 {
+                if let Some(r) = mount::open_tree_plain(frame, arg0, arg1, arg2) {
+                    return r;
+                }
+            }
             return mount::dispatch_new(num, [arg0, arg1, arg2, arg3, arg4, arg5]);
         }
         // statmount, listmount

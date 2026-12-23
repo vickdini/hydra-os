@@ -1837,7 +1837,10 @@ pub fn oom_file_text(pid: u64, file: &str) -> Option<alloc::string::String> {
 /// # Returns
 /// Bytes accepted, or a negative errno.
 pub fn write_oom_score_adj(pid: u64, buf: &[u8]) -> i64 {
-    let Ok(value) = core::str::from_utf8(buf).unwrap_or("").trim().parse::<i32>() else { return EINVAL };
+    // (w26-k: the text ends at a NUL, as Linux's zero-filled copy does: runc's nsexec writes
+    // its netlink attribute with the terminator, "0\0")
+    let text = buf.split(|&b| b == 0).next().unwrap_or(&[]);
+    let Ok(value) = core::str::from_utf8(text).unwrap_or("").trim().parse::<i32>() else { return EINVAL };
     if !(-1000..=1000).contains(&value) {
         return EINVAL;
     }

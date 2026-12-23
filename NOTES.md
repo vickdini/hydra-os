@@ -1004,13 +1004,19 @@ Docker's hello-world. Shared files and what changed in them:
   after `on_spawn`: `ns::inherit_thread_net`), `src/lx/mod.rs` (`ident`: the thread's own net
   namespace), `mount.rs` (bind of a namespace file = pin; `PIN_GUARD`, `pins_sweep_all` after
   umount2/collect/put_table), `fs.rs` (ns file stat), `src/lx/magic.rs` (`task/<tid>/ns`),
-  `info.rs` (`LX_INFO_TASK_NSFD`), `procx.rs` (`LX_PX_T_IPFWD`), `vfs.rs` (`fchown` of pipes
-  and sockets: `fchown_anon`).
+  `info.rs` (`LX_INFO_TASK_NSFD`), `procx.rs` (`LX_PX_T_IPFWD`), `vfs.rs` (`fchown` and
+  `fchmod` of pipes, sockets and memfds: `fchown_anon`), `mount.rs` `pins_sweep_all` (only
+  mount namespaces with live processes hold pins: `ip netns exec` leaves dead ones),
+  `execve.rs` (`memfd_exec`: execveat(AT_EMPTY_PATH) of a memfd and exec of
+  `/proc/self/fd/N` naming one, as runc re-executes its sealed copy), `cgroup.rs` (`stat`:
+  st_dev of the pool, as the cgroup directories: runc's openat2 RESOLVE_NO_XDEV got EXDEV).
 - lx-proc `procfs/path.rs`: `Link::Ns(kind, tid)` (was `Ns(kind)`), `task/<tid>/ns/*`,
   `File::IpForward` = identity `[63, 2, 0, 0]` (`host-w7-40` and `host-w25-s` now use
   `[63, 3, 0, 0]` as "names nothing"), `MORE_SYS` 6; STATIC: `sys/kernel/threads-max`,
   `sys/kernel/keys/{root_maxkeys,root_maxbytes,maxkeys,maxbytes}` (dockerd reads them),
-  `ip_forward` left STATIC.
+  `ip_forward` no longer in STATIC; `ino_of` of the /proc root is 1 (runc checks it);
+  `task/<tid>/{fd,fdinfo,fd/N,fdinfo/N,cwd,exe,root}` and the thread directory lists them
+  (runc opens `/proc/thread-self/fd/` with openat2).
 - lx-net: `netlink.rs` (`NETLINK_NETFILTER`; a netlink socket's calls use the socket's
   namespace, `s.ns`), new `nfnl.rs`, `netc.rs` (end: `nft`, `ip_forward`; `IfRec.master`),
   `rtnl.rs` (`IFLA_MASTER`, `IFLA_NET_NS_FD`, bridges), `main.rs` (`LX_NOTE_NETFWD`).

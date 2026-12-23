@@ -44,6 +44,27 @@ fi
 t0=$(ms)
 timeout -k 10 300 docker pull busybox 2>&1 | tail -1
 echo "RESULT pull busybox took $(secs $t0) s"
+if [ $rc -ne 0 ]; then
+    # runc by hand on busybox's root, with its debug log (runc init's errors stay in it)
+    B=/var/tmp/w26k-bundle; rm -rf $B; mkdir -p $B/rootfs
+    # (the image's layers from docker save; docker export is not used: see the doc)
+    mkdir -p $B/img; timeout -k 10 120 docker save busybox | tar -x -C $B/img 2>&1 | tail -2
+    for b in $B/img/blobs/sha256/*; do tar -xf "$b" -C $B/rootfs 2>/dev/null; done
+    echo "bundle: $(ls $B/rootfs | tr '\n' ' ')"
+    (cd $B && runc spec && sed -i 's/"terminal": true/"terminal": false/; s/"sh"$/"echo", "W26K-RUNC-HELLO"/' config.json)
+    (cd $B && timeout -s KILL 60 unshare -m --propagation private runc --debug --log /tmp/runc.log run w26k1 > /tmp/runc.out 2>&1 < /dev/null)
+    echo "runc rc=$?: $(head -c 400 /tmp/runc.out | tr '\n' ';')"
+    grep -a 'procError\|level=error\|level=warn' /tmp/runc.log | tail -n 6 | cut -c1-500
+    runc delete -f w26k1 >/dev/null 2>&1
+    if ! grep -q W26K-RUNC-HELLO /tmp/runc.out; then
+        (cd $B && timeout -s KILL 60 unshare -m --propagation private strace -f -v -s 200 -o /tmp/st.txt runc run w26k2 > /dev/null 2>&1 < /dev/null)
+        pkill -9 -x runc; runc delete -f w26k2 >/dev/null 2>&1
+        echo "strace: the last calls before the error:"
+        n=$(grep -n 'procError' /tmp/st.txt | head -1 | cut -d: -f1)
+        [ -n "$n" ] || n=$(wc -l < /tmp/st.txt)
+        head -n $n /tmp/st.txt | grep -vE 'futex|rt_sig|mmap|munmap|sched_|nanosleep|madvise|gettid|getpid|clock_|epoll|sigaltstack|mprotect|prctl|getrlimit|fcntl|resumed>\) += 0$' | tail -n 45 | cut -c1-330
+    fi
+fi
 t0=$(ms)
 timeout -k 10 120 docker run --rm busybox wget -qO- "http://10.0.2.2:$HOSTPORT/docker.sh" > /tmp/bb.out 2>&1
 echo "RESULT busybox wget 10.0.2.2 rc=$? took $(secs $t0) s: $(grep -c W26K /tmp/bb.out 2>/dev/null) lines; $(head -2 /tmp/bb.out | tr '\n' ';' | cut -c1-300)"

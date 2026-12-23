@@ -399,6 +399,10 @@ fn push(ns: u32, t: &MntTable) -> Result<(), i64> {
 fn locate(cx: &Cx, t: &MntTable, who: &Ctx, ptr: u64, follow: bool, lenient: bool) -> Result<Loc, i64> {
     let c = &cx.c;
     let path = ctxt::path(cx, ptr, false)?;
+    // (w26-k: the caller's own /proc/self/fd/N names the descriptor's file: runc mounts proc,
+    // sysfs, ... on its O_PATH handles of the mount points so; walked as a path below /proc it
+    // became a "directory of the proc mount" and the new mount covered the namespace's /proc)
+    let path = if follow { fd_link_path(cx, &path).unwrap_or(path) } else { path };
     let text = core::str::from_utf8(&path).map_err(|_| ktab::EINVAL)?;
     let abs = if path.first() == Some(&b'/') {
         ktab::normalize(text)
@@ -449,6 +453,31 @@ fn locate(cx: &Cx, t: &MntTable, who: &Ctx, ptr: u64, follow: bool, lenient: boo
         Err(e) => Err(errno_or_kernel(e)),
     }
 }
+
+// w26-k begin
+/// The path of the file the caller's descriptor `N` is open on when `path` is
+/// `/proc/{self,thread-self,<own pid>}/fd/N` and that is a file or directory of the pool,
+/// `O_PATH` handles included (`LX_FH_CWDPATH` with the descriptor: the path the kernel keeps
+/// for it); `None` otherwise (the walk decides as before).
+fn fd_link_path(cx: &Cx, path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let rest = path.strip_prefix(b"/proc/")?;
+    let i = rest.iter().position(|&b| b == b'/')?;
+    let (who, tail) = (&rest[..i], &rest[i + 1..]);
+    let num = tail.strip_prefix(b"fd/")?;
+    let num = num.strip_suffix(b"/").unwrap_or(num);
+    if !cx.c.names_self(who) {
+        return None;
+    }
+    let fd = core::str::from_utf8(num).ok()?.parse::<u32>().ok()?;
+    let mut buf = alloc::vec![0u8; 4096];
+    let n = sys::lx_obj(crate::proto::LX_FH_CWDPATH, cx.id, buf.as_mut_ptr() as u64, buf.len() as u64 | (fd as u64 + 1) << 32).ok()? as usize;
+    if n > buf.len() || n == 0 || buf[0] != b'/' {
+        return None;
+    }
+    buf.truncate(n);
+    Some(buf)
+}
+// w26-k end
 
 // wave13 GKW begin
 /// The caller's working directory as the kernel shows it (`LX_FH_CWDPATH`).
