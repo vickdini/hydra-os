@@ -9,7 +9,7 @@
 #   restart  datagrams queued while lx-ipc is killed and restarts (restart.py)
 # One VM at a time (vmslot); the overlay is deleted at the end. Run as root in WSL with the
 # tree built (dist/x86_64/kernel.iso, esp/bin/unixdgram.elf):
-#   bash tests/unix-dgram/vm-test.sh [PHASE...]     (main after by default)
+#   [LOGIN=1] bash tests/unix-dgram/vm-test.sh [PHASE...]     (main after by default)
 # Results: scratch/w26n/vm-PHASE.txt (the W26N lines) and scratch/w26n/vm-PHASE.log.
 R=/opt/u2604
 TREE=$(cd "$(dirname "$0")/../.." && pwd)
@@ -32,7 +32,7 @@ HTTP=$!
 trap 'kill $HTTP 2>/dev/null; [ "${KEEP_OVERLAY:-0}" = 1 ] || rm -f $R/root/pool/$TAG.qcow2; rm -rf $D' EXIT
 for phase in "$@"; do
     RUN="cd $TREE && HYDRA_ISO=/tmp/$TAG/kernel.iso timeout 2400 python3 tools/hydra_run.py --accel kvm --smp 2 --shared-host --disk /root/pool/$TAG.qcow2 --log /tmp/$TAG/vm-$phase.log --no-cancel --wait 2000 --until 'Powering off|CPU EXCEPTION|KERNEL PANIC'"
-    C="linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/vm-guest.sh -o /tmp/g.sh;echo hydra|sudo -S bash /tmp/g.sh $phase http://10.0.2.2:$PORT 2>&1|grep W26N;echo hydra|sudo -S /sbin/poweroff -f'"
+    C="linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/vm-guest.sh -o /tmp/g.sh;echo hydra|sudo -S env W26N_VM=1 bash /tmp/g.sh $phase http://10.0.2.2:$PORT 2>&1|grep W26N;echo hydra|sudo -S /sbin/poweroff -f'"
     STEPS=('~150' '%ctrl-alt-f1' '~4' '@hydra' '~2' '@hydra' '~4' "$C")
     if [ "$phase" = restart ]; then
         # datagrams queued across an lx-ipc restart (tests/unix-dgram/restart.py)
@@ -49,3 +49,10 @@ for phase in "$@"; do
     cat "$OUT/vm-$phase.txt"
     grep -aE 'CPU EXCEPTION|KERNEL PANIC' "$OUT/vm-$phase.log" | head -3
 done
+# LOGIN=1: tools/test_session.py's "login" case on the same overlay (a normal SDDM login into
+# KDE, polkit, Restart: the session's Type=notify user units now wait for READY=1 too)
+if [ "${LOGIN:-0}" = 1 ]; then
+    echo "== KDE login (tools/test_session.py login; $(date +%T))"
+    chroot $R /usr/local/bin/vmslot /bin/bash -c "cd $TREE && SESSION_OUT=/tmp/$TAG HYDRA_ISO=/tmp/$TAG/kernel.iso timeout 1500 python3 tools/test_session.py --pool /root/pool/hydrapool.qcow2 --disk /root/pool/$TAG.qcow2 --shared-host --smp 2 login" 2>&1 | tail -25 | tee "$OUT/vm-login.txt"
+    cp $D/session_login.log "$OUT/vm-session-login.log" 2>/dev/null
+fi

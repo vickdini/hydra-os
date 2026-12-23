@@ -2,6 +2,10 @@
 # The guest half of tests/unix-dgram/vm-test.sh (w26-n): run as root in Hydra's Ubuntu root
 # from the Hydra console; every result line starts with W26N.
 #   vm-guest.sh PHASE URL     PHASE: main | after
+# URL serves unixdgram.elf (and install-services.sh); file:///DIR works too (on the NUC over
+# SSH: copy esp/bin/unixdgram.elf and this script to /tmp/w26n, then as root
+#   bash /tmp/w26n/vm-guest.sh main file:///tmp/w26n
+# nothing is installed or switched there; cups is checked when it is installed).
 say() { echo "W26N $*"; }
 el() { awk -v a="$(date +%s.%N)" -v b="$1" 'BEGIN{printf "%.1f", a-b}'; }
 PHASE=$1 URL=$2
@@ -37,6 +41,7 @@ U
     rm -f /etc/systemd/system/w26n-notify.service
 }
 cups_check() {
+    systemctl cat cups.service >/dev/null 2>&1 || { say "cups: not installed"; return; }
     say "cups Type: $(systemctl show -p Type --value cups.service 2>&1)"
     say "cups: $(systemctl is-active cups.service 2>&1) MainPID=$(systemctl show -p MainPID --value cups.service 2>&1)"
     say "lpstat -r: $(lpstat -r 2>&1)"
@@ -59,7 +64,8 @@ syslog_check() {
     local tgt=$(readlink -f /dev/log)
     [ -n "$tgt" ] || tgt=/dev/log
     if [ -S "$tgt" ] && python3 -c "import socket,sys;s=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM);s.connect(sys.argv[1])" "$tgt" 2>/dev/null; then
-        say "/dev/log: a receiver is bound already ($tgt)"
+        say "/dev/log: a receiver is bound already ($tgt): not replaced"
+        return
     fi
     mkdir -p "$(dirname "$tgt")"
     rm -f "$tgt"
@@ -114,8 +120,9 @@ main)
     say "shell >/dev/null: $(echo x >/dev/null && echo ok)"
     net_check
     syslog_check
-    rm -f /etc/hydra/systemd-system.conf
-    if ! dpkg-query -W -f='${Status}' cups 2>/dev/null | grep -q 'install ok installed'; then
+    # (the VM test's overlay only: on a real machine its settings stay, nothing is installed)
+    [ "${W26N_VM:-0}" = 1 ] && rm -f /etc/hydra/systemd-system.conf
+    if [ "${W26N_VM:-0}" = 1 ] && ! dpkg-query -W -f='${Status}' cups 2>/dev/null | grep -q 'install ok installed'; then
         curl -s "$URL/install-services.sh" -o /tmp/install-services.sh
         bash /tmp/install-services.sh cups 2>&1 | tail -12 | sed 's/^/W26N   /'
     fi

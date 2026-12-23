@@ -83,6 +83,13 @@ in WSL and in Hydra, both say `PASSED: 158 cases`. `-p` prints the answers in th
 form (to record them again). Linux's `max_dgram_qlen` differs (WSL 10, Ubuntu's systemd
 512): the test reads the sysctl.
 
+VM test `tests/unix-dgram/vm-test.sh` (w26-n results): the test as root `PASSED: 158`, as
+nobody the same 10 cases fail as in WSL as nobody (the permission and credential cases
+that need root); `restart`: datagrams queued (path, abstract, socket pair, connected,
+`SCM_RIGHTS`) survive `service kill lx_ipc` with their senders' names and credentials, and
+new sends work after it; cups and a `systemd-notify` unit are `activating` until
+`READY=1`; `LOGIN=1`: the KDE login case passes (the session's own Type=notify units).
+
 ## Not done
 
 - `SO_PEEK_OFF`, `SO_SNDTIMEO`/`SO_RCVTIMEO` timeouts, `SCM_PIDFD`, `SO_PASSPIDFD`.
