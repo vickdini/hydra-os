@@ -1009,7 +1009,17 @@ Docker's hello-world. Shared files and what changed in them:
   mount namespaces with live processes hold pins: `ip netns exec` leaves dead ones),
   `execve.rs` (`memfd_exec`: execveat(AT_EMPTY_PATH) of a memfd and exec of
   `/proc/self/fd/N` naming one, as runc re-executes its sealed copy), `cgroup.rs` (`stat`:
-  st_dev of the pool, as the cgroup directories: runc's openat2 RESOLVE_NO_XDEV got EXDEV).
+  st_dev of the pool, as the cgroup directories: runc's openat2 RESOLVE_NO_XDEV got EXDEV),
+  `proc.rs` (`write_oom_score_adj`: the text ends at a NUL, runc's nsexec writes "0\0"),
+  `mod.rs` + `mount.rs` (`open_tree_plain`: open_tree without OPEN_TREE_CLONE is an O_PATH
+  openat, forwarded: the kernel's own open gave the pool's /proc directory, not lx-proc's
+  root), `src/lx/fileh.rs` (`LX_FH_CWDPATH` with `cap`'s high half = fd + 1: that
+  descriptor's path; `proc_dirfd_call`: readlinkat(fd, "") of an lx-proc link descriptor).
+- lx-proc `procfs/mod.rs`: `open_link` (O_PATH | O_NOFOLLOW of a magic link or of
+  self/thread-self: a descriptor of the link, was ELOOP).
+- vfs-server `mountcalls.rs`: `fd_link_path` (a mount target or source named
+  `/proc/self/fd/N` is the descriptor's file: runc mounts on its O_PATH handles; before, the
+  mount covered the namespace's /proc).
 - lx-proc `procfs/path.rs`: `Link::Ns(kind, tid)` (was `Ns(kind)`), `task/<tid>/ns/*`,
   `File::IpForward` = identity `[63, 2, 0, 0]` (`host-w7-40` and `host-w25-s` now use
   `[63, 3, 0, 0]` as "names nothing"), `MORE_SYS` 6; STATIC: `sys/kernel/threads-max`,

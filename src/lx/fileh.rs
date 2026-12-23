@@ -1171,7 +1171,7 @@ pub(super) fn fast(id: &super::Ident, frame: &SyscallFrame) -> Option<i64> {
     let r = match fds.try_lock() {
         // wave11 GP: a call relative to a `/proc` directory snapshot takes the ordinary path
         // (`proc_dirfd_call`)
-        Some(t) if at_proc_dir(nr, &t, c.args[0]) => Err(()),
+        Some(t) if at_proc_dir(nr, &t, c.args[0]) || at_proc_link(nr, &t, c.args[0]) => Err(()),
         Some(t) => {
             vnode |= matches!(t.get(c.args[0] as i32 as usize), Some(FileDescriptor::Vnode(_)));
             fill(&mut c, &t, sh, false)
@@ -1386,6 +1386,18 @@ fn proc_dirfd_nr(nr: u64) -> bool {
     matches!(nr, 257 | 262 | 332 | 269 | 439 | 267)
 }
 
+/// w26-k: whether call `nr` is a `readlinkat` on descriptor `fd` (in table `t`) of a `/proc`
+/// link lx-proc opened with `O_PATH | O_NOFOLLOW` (a snapshot of mode `S_IFLNK`).
+#[cfg(target_os = "uefi")]
+fn at_proc_link(nr: u64, t: &crate::fs::FdTable, fd: u64) -> bool {
+    nr == 267 && (fd as i32) >= 0 && matches!(t.get(fd as i32 as usize), Some(FileDescriptor::Device(d)) if d.proc_ident().is_some_and(|(_, mode, _)| mode & 0o170000 == 0o120000))
+}
+
+#[cfg(not(target_os = "uefi"))]
+fn at_proc_link(_nr: u64, _t: &crate::fs::FdTable, _fd: u64) -> bool {
+    false
+}
+
 /// Whether call `nr`'s directory descriptor `fd` (in table `t`) is a `/proc` directory
 /// lx-proc listed (a kernel-held directory snapshot).
 #[cfg(target_os = "uefi")]
@@ -1413,11 +1425,17 @@ fn proc_dirfd_call(_nr: u64, _args: &[u64; 6]) -> Option<Option<i64>> {
 #[cfg(target_os = "uefi")]
 fn proc_dirfd_call(nr: u64, args: &[u64; 6]) -> Option<Option<i64>> {
     use crate::ipc::protocol::{LXS_PROC, LX_PROC_AT_DIRFD, LX_VFS_PSEUDO_PROC};
-    if !proc_dirfd_nr(nr) || !crate::task::with_current_fds_mut(|t| at_proc_dir(nr, t, args[0])) {
+    // (w26-k: readlinkat(fd, "") of an O_PATH descriptor of a /proc link lx-proc made: its
+    // name is the link's path; runc's pathrs reads /proc/thread-self/fd/N so)
+    let link_fd = crate::task::with_current_fds_mut(|t| at_proc_link(nr, t, args[0]));
+    if !link_fd && (!proc_dirfd_nr(nr) || !crate::task::with_current_fds_mut(|t| at_proc_dir(nr, t, args[0]))) {
         return None;
     }
     let path = crate::compat::linux::vfs::user_cstr(args[1]).ok()?;
-    if path.is_empty() || path[0] == b'/' {
+    if link_fd && !path.is_empty() {
+        return Some(Some(-20)); // ENOTDIR: a link is no directory
+    }
+    if !link_fd && (path.is_empty() || path[0] == b'/') {
         return None;
     }
     // (review 11-P 1: a caller under Landlock or ABAC takes the ordinary route: vfs-server

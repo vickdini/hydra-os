@@ -248,8 +248,10 @@ pub fn redirected(cx: &Cx) -> Answer {
             (_, Link::Ns(..)) => {}
             (4 | 262 | 332, _) if follows(cx) => return follow(cx, who, l, p.len()),
             (21 | 269 | 439, _) => return follow(cx, who, l, p.len()),
-            // (O_NOFOLLOW on a magic link: ELOOP, as Linux; an O_PATH descriptor of the link
-            // itself is not made here either)
+            // (w26-k: O_PATH | O_NOFOLLOW: a descriptor of the link itself, as Linux; runc's
+            // pathrs reads /proc/thread-self/fd/N through one, readlinkat(fd, ""))
+            (2 | 257, _) if oflags & O_NOFOLLOW != 0 && oflags & O_PATH != 0 => return done(open_link(cx, obj, tail, link_text(cx.id, who, l), 0o120700, oflags)),
+            // (O_NOFOLLOW on a magic link without O_PATH: ELOOP, as Linux)
             (2 | 257 | 85, _) if oflags & O_NOFOLLOW != 0 => return done(-40),
             (2 | 257 | 85, _) => return follow(cx, who, l, p.len()),
             _ => {}
@@ -1109,6 +1111,53 @@ fn pid_word(who: Who) -> u64 {
     }
 }
 
+// w26-k begin
+/// `O_PATH | O_NOFOLLOW` open of a link (`tail` below the mount, object `obj`): a snapshot
+/// whose text is the link's target (`text`), with the link's mode; named by the link's path
+/// with `self` and `thread-self` made the caller's IDs, so that `readlinkat(fd, "")` comes
+/// back here (the kernel: `proc_dirfd_call`) and finds the link.
+/// It names no file to remake (identity `[63, 3, 0, 0]`).
+fn open_link(cx: &Cx, obj: u64, tail: &[u8], text: Result<Vec<u8>, i64>, mode: u32, flags: u64) -> i64 {
+    let text = match text {
+        Ok(t) => t,
+        Err(ESRCH) => return ENOENT,
+        Err(e) => return e,
+    };
+    // (named under /proc whatever the mount point: calls relative to the descriptor find the
+    // link by that name, `path::relative_tail`)
+    let mp = "/proc";
+    let mut shown = alloc::format!("{}/{}", mp, alloc::string::String::from_utf8_lossy(tail));
+    let pid = own_pid(cx);
+    let (s1, s2) = (alloc::format!("{}/self/", mp), alloc::format!("{}/thread-self/", mp));
+    if let Some(rest) = shown.strip_prefix(s2.as_str()) {
+        match own_tid(cx) {
+            Ok(t) => shown = alloc::format!("{}/{}/task/{}/{}", mp, pid, t, rest),
+            Err(e) => return e,
+        }
+    } else if let Some(rest) = shown.strip_prefix(s1.as_str()) {
+        shown = alloc::format!("{}/{}/{}", mp, pid, rest);
+    }
+    let mut d = LxSnapIo::EMPTY;
+    d.text = text.as_ptr() as u64;
+    d.len = text.len() as u64;
+    d.ident = [63, 3, 0, 0];
+    d.flags = (flags & O_CLOEXEC) as u32;
+    d.mode = mode;
+    d.uid = cx.c.euid;
+    d.gid = cx.c.egid;
+    d.ino = path::ino_of(obj, tail);
+    d.dev = LX_PSEUDO_DEV_PROC;
+    d.size = text.len() as u64;
+    let n = shown.len().min(LX_OBJ_NAME_MAX);
+    d.name[..n].copy_from_slice(&shown.as_bytes()[..n]);
+    d.name_len = n as u32;
+    match sys::lx_obj(LX_OBJ_PSNAP, cx.id, LX_PSNAP_INSTALL, &d as *const LxSnapIo as u64) {
+        Ok(fd) => fd as i64,
+        Err(e) => e,
+    }
+}
+// w26-k end
+
 /// `open`/`openat` of a served file, read-only: a kernel-held snapshot of its text.
 /// wave11 GP: a directory: a snapshot of its listing; a magic link (followed) and a write
 /// open of a file the kernel's mechanism takes writes for: the kernel's.
@@ -1121,8 +1170,14 @@ fn open(cx: &Cx, obj: u64, tail: &[u8], target: Target) -> Option<i64> {
     // itself, `O_NOFOLLOW`, is the kernel's)
     const O_NOFOLLOW: u64 = 0o400000;
     if let Target::SelfLink(thread) = target {
-        // (wave13 GKW: the link itself is not opened: ELOOP, as Linux without O_PATH)
+        // (wave13 GKW: the link itself is not opened: ELOOP, as Linux without O_PATH; w26-k:
+        // with O_PATH a descriptor of the link)
         if flags & O_NOFOLLOW != 0 {
+            if flags & O_PATH != 0 && cx.nr != 85 {
+                let pid = own_pid(cx);
+                let text = if thread { own_tid(cx).map(|t| alloc::format!("{}/task/{}", pid, t).into_bytes()) } else { Ok(alloc::format!("{}", pid).into_bytes()) };
+                return Some(open_link(cx, obj, tail, text, 0o120777, flags));
+            }
             return Some(-40);
         }
         let d = if thread {
