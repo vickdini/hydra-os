@@ -472,7 +472,15 @@ fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<F
             return Err(ENOENT);
         }
         let path = if tid != 0 { alloc::format!("/proc/{}/task/{}/ns/{}", shown, tid, name) } else { alloc::format!("/proc/{}/ns/{}", shown, name) };
-        let d = FileDescriptor::File { path, cursor: crate::fs::FileCursor::new(0), readable: true, writable: false, append: false, shown: None, node: 0 };
+        // w26-k: a network namespace file keeps the namespace it names now (`ns::NETREF_BASE`),
+        // shown by the name it was opened by
+        let who = if tid != 0 { crate::lx::procview::ProcView::current().inward_with(|| crate::compat::linux::proc::PROCS.lock(), tid).unwrap_or(0) } else { pid };
+        let held = (*name == "net" && pid < crate::compat::linux::ns::PIN_BASE).then(|| crate::compat::linux::ns::net_ref(who)).flatten();
+        let (path, shown) = match held {
+            Some(r) => (alloc::format!("/proc/{}/ns/net", r), Some(path)),
+            None => (path, None),
+        };
+        let d = FileDescriptor::File { path, cursor: crate::fs::FileCursor::new(0), readable: true, writable: false, append: false, shown, node: 0 };
         return Ok(Follow::Answer(crate::compat::linux::vfs::install(d, flags).map_or_else(|e| e, |fd| fd as i64)));
     }
     let Some(pi) = path_arg(c.nr) else { return Err(EINVAL) };

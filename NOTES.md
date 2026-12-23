@@ -1096,6 +1096,15 @@ Docker's hello-world. Shared files and what changed in them:
 - lx-proc `procfs/mod.rs`: `relative_mount` (`mount_shown` for a relative path: the name of a
   mount below the caller's cwd or dirfd is where it is mounted, e.g. `<rootfs>/proc`, as
   runc compares after re-opening the mount point).
+- runc/Docker run (later commits): `src/compat/linux/ns.rs` (`THREAD_FS`: `unshare(CLONE_FS)` in a
+  thread, then `setns(CLONE_NEWNS)` joins alone; `keep_opath_ns`: O_PATH descriptors keep the
+  mount namespace a process leaves; `NETREF_BASE` + `net_ref`: an opened `ns/net` file keeps
+  the namespace it named at open), `src/lx/magic.rs` (ns files opened as
+  `/proc/<NETREF+n>/ns/net`, shown by their name; `snapshot_name_inward`: a /proc snapshot
+  re-opened through its link in a PID namespace), lx-proc `policy.rs` (unshare(CLONE_FS) in a
+  thread goes to the kernel), lx-proc `path.rs` (`fs`, `irq`, `.empty` dirs, `sysrq-trigger`,
+  `.null`, `sys/kernel/cap_last_cap`), vfs-server `ktab.rs` (`below_proc`, `PROC_EMPTY`,
+  `PROC_NULL`: tmpfs and /dev/null masks below /proc served by name).
 - With w26-n: `LxCall::net_ns` is the calling thread's network namespace (`src/lx/mod.rs`
   `ident`), so abstract unix names are per network namespace now. /proc/net/dev and
   /sys/class/net/*/statistics still show the first namespace only (step 2).

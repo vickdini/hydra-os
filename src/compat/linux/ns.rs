@@ -213,6 +213,16 @@ impl Ns {
 /// network namespace: `/proc/<pid>/task/<tid>/ns/net`), and of a pinned namespace set
 /// ([`PIN_BASE`] and above: a bind mount of a namespace file keeps it).
 fn ns_of(pid: u64) -> Option<Ns> {
+    // w26-k: an opened network namespace file: that namespace (the caller's others)
+    if pid >= NETREF_BASE {
+        let net = pid - NETREF_BASE;
+        if !net_alive(net) {
+            return None;
+        }
+        let mut ns = current_ns();
+        ns.net = net;
+        return Some(ns);
+    }
     if pid >= PIN_BASE {
         return PINS.lock().get(&(pid - PIN_BASE)).map(|p| p.ns.clone());
     }
@@ -1228,6 +1238,25 @@ static THREAD_NET: Mutex<alloc::collections::BTreeMap<u64, (u64, u64)>> = Mutex:
 
 /// The first number of a pinned namespace set (never a process).
 pub const PIN_BASE: u64 = 1 << 40;
+
+/// w26-k: `NETREF_BASE + n` names network namespace `n` as an opened
+/// `/proc/<pid>/[task/<tid>/]ns/net` keeps it: the namespace the file named when it was
+/// opened, as Linux's descriptor holds it (libnetwork opens its thread's namespace, enters
+/// a container's and goes back with that descriptor: resolved at `setns` time it named the
+/// container's, and the thread stayed there). Weaker than Linux: the descriptor does not keep
+/// the namespace alive (`setns` then fails with ESRCH).
+pub const NETREF_BASE: u64 = 1 << 41;
+
+/// w26-k: whether network namespace `ns` is in use (a process, a thread, a pin or a jail).
+fn net_alive(ns: u64) -> bool {
+    ns == 0 || super::proc::PROCS.lock().values().any(|p| !p.zombie && p.ns.net == ns) || net_held_extra(ns) || crate::personality::fbsd_jail::holds_net(ns)
+}
+
+/// w26-k: the number an opened network namespace file of process or thread `who` (system-
+/// wide) keeps ([`NETREF_BASE`] and the namespace), `None` when there is no such one.
+pub fn net_ref(who: u64) -> Option<u64> {
+    ns_of(who).map(|n| NETREF_BASE + n.net)
+}
 
 /// A pinned namespace set.
 struct Pin {

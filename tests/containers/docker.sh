@@ -29,21 +29,30 @@ echo "info: $(timeout -k 10 20 docker info 2>&1 | grep -E 'Storage Driver|Cgroup
 echo "docker0: $(ip -o addr show docker0 2>&1 | head -1 | cut -c1-120)"
 echo "ip_forward: $(cat /proc/sys/net/ipv4/ip_forward)"
 echo "nat rules: $(iptables -t nat -S 2>&1 | tr '\n' ';' | cut -c1-500)"
+echo "routes before: $(ip route 2>&1 | tr '\n' ';' | cut -c1-300)"
 t0=$(ms)
-timeout -k 10 300 docker pull hello-world 2>&1 | tail -1
-echo "RESULT pull hello-world took $(secs $t0) s"
+# (up to three tries: a failed name lookup of the registry is reported, not fatal)
+for try in 1 2 3; do timeout -k 10 300 docker pull hello-world > /tmp/pull.out 2>&1 && break; tail -1 /tmp/pull.out | cut -c1-300; sleep 2; done
+tail -1 /tmp/pull.out | cut -c1-200
+echo "RESULT pull hello-world took $(secs $t0) s (try $try)"
 t0=$(ms)
 timeout -k 10 180 docker run --rm hello-world > /tmp/hw.out 2>&1
 rc=$?
 echo "RESULT run hello-world rc=$rc took $(secs $t0) s: $(grep -m1 'Hello from Docker' /tmp/hw.out || head -3 /tmp/hw.out | tr '\n' ';' | cut -c1-600)"
+# (twice more: the run time without the first run's setup)
+for n in 2 3; do t0=$(ms); timeout -k 10 180 docker run --rm hello-world > /tmp/hw$n.out 2>&1; echo "RESULT run hello-world #$n rc=$? took $(secs $t0) s: $(grep -c 'Hello from Docker' /tmp/hw$n.out)"; done
+echo "routes after hello-world: $(ip route 2>&1 | tr '\n' ';' | cut -c1-300)"
+echo "links after hello-world: $(ip -o link 2>&1 | cut -d' ' -f2 | tr '\n' ' ')"
 if [ $rc -ne 0 ]; then
     t0=$(ms)
     timeout -k 10 180 docker run --rm --security-opt seccomp=unconfined hello-world > /tmp/hw.out 2>&1
     echo "RESULT run hello-world seccomp=unconfined rc=$? took $(secs $t0) s: $(grep -m1 'Hello from Docker' /tmp/hw.out || head -3 /tmp/hw.out | tr '\n' ';' | cut -c1-600)"
 fi
 t0=$(ms)
-timeout -k 10 300 docker pull busybox 2>&1 | tail -1
-echo "RESULT pull busybox took $(secs $t0) s"
+# (up to three tries: a failed name lookup of the registry is reported, not fatal)
+for try in 1 2 3; do timeout -k 10 300 docker pull busybox > /tmp/pull.out 2>&1 && break; tail -1 /tmp/pull.out | cut -c1-300; sleep 2; done
+tail -1 /tmp/pull.out | cut -c1-200
+echo "RESULT pull busybox took $(secs $t0) s (try $try)"
 if [ $rc -ne 0 ]; then
     # runc by hand on busybox's root, with its debug log (runc init's errors stay in it)
     B=/var/tmp/w26k-bundle; rm -rf $B; mkdir -p $B/rootfs
@@ -66,7 +75,7 @@ if [ $rc -ne 0 ]; then
     fi
 fi
 t0=$(ms)
-timeout -k 10 120 docker run --rm busybox wget -qO- "http://10.0.2.2:$HOSTPORT/docker.sh" > /tmp/bb.out 2>&1
+timeout -k 10 120 docker run --rm busybox wget -T 30 -qO- "http://10.0.2.2:$HOSTPORT/docker.sh" > /tmp/bb.out 2>&1
 echo "RESULT busybox wget 10.0.2.2 rc=$? took $(secs $t0) s: $(grep -c W26K /tmp/bb.out 2>/dev/null) lines; $(head -2 /tmp/bb.out | tr '\n' ';' | cut -c1-300)"
 t0=$(ms)
 timeout -k 10 120 docker run --rm busybox wget -qO- http://example.com > /tmp/bb2.out 2>&1
