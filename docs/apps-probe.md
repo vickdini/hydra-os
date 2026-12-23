@@ -328,3 +328,51 @@ Disk: the overlay grew to 19 GB used of 33 GB with all of the above.
 - Use `pkill -x NAME`, never `-f`, and `sudo` for the session user's processes.
 - Killing every process of an Electron app at once makes the main process log a FATAL about
   the GPU process. That is not a Hydra bug.
+
+## 11. Wave 26 re-probe (group 26-D, 2026-12-23)
+
+Same method (KVM overlay on the pool, 2 CPUs, 6 GB, KDE session, software rendering), on
+branch w26-d (host-unit-tests 1e4c399e + 26-D). Commands ran as `hydra` through `sudo -u
+hydra env ...` from a root agent; screenshots under `scratch/w26d/shots/` in the 26-D worktree
+(not in git). No account, sign-in or licence was accepted.
+
+| Program | Install | Starts | Window | What stops it / breaks first | Next fix |
+|---|---|---|---|---|---|
+| VS Code 1.151.1 (`code` .deb from update.code.visualstudio.com) | ok (apt, adds Microsoft's repo) | ok (11 processes) | ok: folder, Explorer; first-run "Sign in to use GitHub Copilot" (not signed in) | "Unable to resolve your shell environment in a reasonable time" (VS Code's 10 s limit on `bash -ilc`); the host was heavily loaded at the time (supervisor sweeps 5–13 s late, ATA 37–62 MB/s busy), see the job-control note below. `prctl option 52 (PR_GET_SPECULATION_CTRL) is not supported (EINVAL)`; "WebGL1 blocklisted", "Failed to send GpuControl.CreateCommandBuffer" (no render node) | Accept `PR_GET_SPECULATION_CTRL`/`PR_SET_SPECULATION_CTRL` (answer "not affected", 0.5 d); render node (G6) |
+| Antigravity 2.43.0 (`antigravity-app` .deb, public URL on antigravity.google/download/linux; also an APT repo) | ok | ok (10 processes) | "Welcome to Antigravity — Continue with Google" — **stopped here** (no Google account) | same GPU lines as VS Code; same `prctl 52` | as VS Code; then the user signs in on the NUC |
+| OneDrive (abraunegg) 2.5.10, Ubuntu | ok | ok | (CLI) | Reaches the service and prints the `login.microsoftonline.com/...authorize` URL, then "Paste redirect URI here" — **stopped here** (no Microsoft account) | none for Hydra; user units for `--monitor` exist since 22-S |
+| Android SDK command-line tools + emulator image | **not installed**: Ubuntu's `google-android-cmdline-tools-13.0-installer` and `google-android-emulator-installer` depend on `google-android-licenses` (accepts Google's SDK licence silently); Google's own zip sits behind the licence page | — | — | `/dev/kvm`: **absent** (`ls: cannot access '/dev/kvm'`): x86_64 system images cannot run even after the user accepts the licence | G7 `/dev/kvm`; the user accepts the SDK licence themselves |
+| ArtCraft launcher 0.21.1 (github storytold/craft-launcher) | ok | ok | app grid (All apps: AniCraft, CADCraft, Craft Anything, DeckCraft, DesignCraft, EffectCraft, ...), tray icon | `MESA: ZINK: failed to choose pdev` (no hardware Vulkan) | GPU plan |
+| PhotoCraft 0.24.6 (github .deb) | ok | ok | main window, then "Switched to CPU rendering — GPU acceleration could not continue" | `render path: all documents: CPU (softwareAdapter)`; "XDG Settings Portal did not return response in time: 100ms, key: color-scheme" | GPU plan; portal start-up (as in §5) |
+| ArtCraft Studio 0.41.1 (`art-craft`, Tauri/WebKitGTK) | ok | ok | "Create your account" — **stopped here** | "Storyteller API error: Unauthorized" (no account), "Error canonicalizing ~/Artcraft/assets ..." on first run (it creates them) | none for Hydra |
+
+**Changes since wave 21:** the w21-p kernel fixes are merged, and VS Code and Antigravity start
+with no workaround; Antigravity is now a public `.deb` (2.43) instead of a tarball and starts the same
+way; the ArtCraft launcher is 0.21.1. adb over USB has its first piece: usbfs now exists, but
+only for printers (`docs/printing.md`); phones need the same URB machine for other interface
+classes (G5).
+
+**Found on the way (kernel, not fixed here):**
+
+1. **`bash -i` inside a pseudo-terminal that `sudo` makes (`use_pty`) hangs**, and
+   `timeout -s KILL N` around it never ends: `sudo -u hydra bash -ic 'echo ok' </dev/null`
+   from a context without a terminal stayed for minutes; `bash` held fd 255 on `/dev/pts/2`,
+   `/proc/PID/stat` state S, strace showed no system call; `timeout`'s own timer and the
+   child's exit did not end `timeout` (it stayed after `kill -9` of `sudo` took the chain
+   down). Plain `timeout -s KILL 3 sleep 30` works (as root and through sudo), and `setsid bash
+   -ic` without a terminal works ("no job control in this shell", then the output). So:
+   job control on a fresh pty (the shell's `tcsetpgrp`/`SIGTTOU` on a session whose
+   foreground group is another) and `timeout`'s wait for its child. Next: reproduce with
+   `script -qc "bash -i"` and a small C test (`tcsetpgrp` from a background group,
+   `sigsuspend` + `SIGALRM` + `SIGCHLD`), owner kernel tty/signals; 1–2 d.
+2. **sudo intermittently failed** with "sudo: error initializing audit plugin sudoers_audit"
+   (once, right after several hung sudo sessions; the next sudo worked). Probably the same
+   leftover sessions; check after (1).
+3. **mDNS does not work** (affects network printer discovery, `.local` names): avahi now
+   sees the interfaces (26-D: netlink `SCM_CREDENTIALS`), but `avahi-resolve -n linux.local`
+   times out and `avahi-browse` does not list the host's own published `_ipp._tcp` service.
+   Avahi answers its own queries through multicast loopback (`IP_MULTICAST_LOOP`) and needs
+   `IP_ADD_MEMBERSHIP` receive on 224.0.0.251:5353; its IPv6 socket fails with "bind():
+   Address already in use" (IPv4 and IPv6 binds on 5353 collide: `IPV6_V6ONLY` not honoured).
+   Owner: the network stack (lx-net/net-server). Not testable with QEMU's user network for
+   outside traffic; test on the NUC.

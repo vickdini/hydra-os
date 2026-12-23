@@ -73,7 +73,7 @@ Boot word `nousblp`: the driver is not started.
 
 ## Network printers
 
-`cups-browsed` and avahi make a queue by themselves for each IPP Everywhere / AirPrint
+Once mDNS works (see below), `cups-browsed` and avahi make a queue by themselves for each IPP Everywhere / AirPrint
 printer announced by mDNS (`_ipp._tcp`, `_ipps._tcp`); KDE's "Add Printer" lists them too
 (`lpinfo -v` runs the `dnssd`, `snmp`, `ipp` backends). The `snmp` backend broadcasts to the
 subnet (10.0.2.255 in QEMU): that send hung net-server for 15 s (it ARPed for the broadcast
@@ -81,6 +81,16 @@ address) and the supervisor restarted it; after a restart, cupsd's listening soc
 `ENETDOWN` forever and cupsd logged "Unable to accept client connection - Bad file
 descriptor" ~130 times a second. The broadcast is fixed (`l2dst.rs`); that old sockets never
 recover after a net-server restart remains an open item for the network stack owners.
+
+**mDNS (open):** avahi ignored every netlink answer ("No sender credentials received"): lx-net
+did not attach `SCM_CREDENTIALS` to routing sockets. Fixed (lx-net `netlink.rs`): avahi now
+lists eth0 and lo. But mDNS itself still does not work in the VM: `avahi-resolve -n linux.local`
+times out, and avahi does not list its own published `_ipp._tcp` service. Avahi needs
+multicast receive (`IP_ADD_MEMBERSHIP` on 224.0.0.251:5353) and multicast loopback; its IPv6
+socket also fails ("bind(): Address already in use": the IPv4 and IPv6 binds on 5353 collide).
+So network printers are found today only by their address (`ipp://HOST/ipp/print`,
+`lpadmin -m everywhere`) or by the `snmp` backend; driverless discovery needs the network stack
+owners' multicast work, then a NUC test.
 
 ## Install
 
@@ -118,9 +128,17 @@ Known log noise: `CreateProfile failed: ... org.freedesktop.ColorManager` (no co
   printed a 300 000-byte random job, the file the fake received has the same md5; `/dev/usb/lp0`
   wrote a PJL request and read the fake's 61-byte answer; pulling the printer during a 3 MB
   job: the backend reports "Unable to send data to printer", the job is held, the nodes go;
-  plugging it back: found again, the held job resumes.
-  KDE: see the w26-d section of NOTES.md for the screenshots (printer settings with the PDF
-  and USB printers, test page, printing from Kate).
+  the held job was retried by CUPS later and the fake received all 3 000 000 bytes; plugging
+  the printer back while idle: found again as printer 2 (`/dev/usb/lp0`, `lsusb`, the backend
+  lists it) and a job printed. `sendto` to 10.0.2.255, 255.255.255.255 and 224.0.0.251 returns
+  at once (was: 5 s and a net-server restart); to an absent host 1 s, then at once for 2 s.
+  No net-server restart in any run.
+  KDE (2026-12-23, as the desktop user, no password): System Settings > Printers > Add listed
+  "Hydra Fake USB Printer" (USB) and recommended a driver (generic PostScript, through
+  system-config-printer's D-Bus helper); Add made the queue; "Print Test Page" sent a
+  745 KB one-page PostScript job through ghostscript to the fake printer; Remove removed the
+  raw queue; Kate's print dialog printed to "PDF" (~/PDF/katetest.pdf). Screenshots:
+  `scratch/w26d/shots/pr-*.png` in the 26-D worktree.
 
 ## NUC (real hardware) plan, over SSH
 
@@ -131,6 +149,7 @@ Needs: a USB printer plugged in by a person; the user's own network printer if a
    serial log lines `[usb-printer] printer 1: VVVV:PPPP ...` and `[usblp] printer 1`.
 3. `sudo /usr/lib/cups/backend/usb` → a `direct usb://MAKE/MODEL?serial=...` line.
 4. `lpinfo -v` returns within seconds (the snmp broadcast no longer stalls); `avahi-browse -art`
+   (expected to be empty until multicast works, see "mDNS"; record what it shows)
    lists network printers; `lpstat -v` shows the queues cups-browsed made.
 5. Add the USB printer: `lpadmin -p USB -E -v 'usb://...' -m everywhere` (driverless
    printers) or the model's driver (`lpinfo -m | grep -i MODEL`; HP: `hplip` is an extra
