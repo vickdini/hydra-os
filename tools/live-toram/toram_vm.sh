@@ -42,6 +42,7 @@ KEEP_STICK=${KEEP_STICK:-0}
 REUSE_STICK=${REUSE_STICK:-0}
 CONSOLE_CMD=${CONSOLE_CMD:-}
 INSTALL_CLICK=${INSTALL_CLICK:-686 460}  # the live window's "Install Hydra" button (its place depends on its text)
+# (INSTALL_CLICK_FULL: the same in full mode, default "686 486")
 WAIT_DESKTOP=${WAIT_DESKTOP:-900}       # longest wait for the desktop (s)
 WAIT_COPY=${WAIT_COPY:-1200}            # longest wait for a background copy after it (s)
 mkdir -p "$RESULTS"
@@ -209,7 +210,11 @@ if [ "$INSTALL" = 1 ]; then
     # The installer (from the "You are trying Hydra" window's button, or the desktop's icon)
     # through to its end: two read-back passes over the copy on the SATA disk
     ctl "shot before-install"
-    ctl ">click $INSTALL_CLICK" "~20" ">click 1018 682" "~3" ">click 1018 682" "~3" ">click 1018 682" "~4" ">click 444 623" "~2" ">click 1018 682" "~4" \
+    # w26-d: in full mode the window's text is a line longer: its button sits lower (a click
+    # at the install-mode place hit the text, and the installer seemed not to start)
+    CLICK=$INSTALL_CLICK
+    has "live session: mode full" && CLICK=${INSTALL_CLICK_FULL:-686 486}
+    ctl ">click $CLICK" "~20" ">click 1018 682" "~3" ">click 1018 682" "~3" ">click 1018 682" "~4" ">click 444 623" "~2" ">click 1018 682" "~4" \
         ">click 810 204" "@Test User" ">click 810 326" "@hydra123" ">click 810 386" "@hydra123" "~1" ">click 1018 682" "~4" "shot summary" ">click 1018 682" "~60"
     t=$(since)
     for i in $(seq 1 240); do [ "$(clean | grep -ac "4096 reads + 0 writes")" -ge 2 ] && break; kill -0 $VMPID 2>/dev/null || break; sleep 10; done
