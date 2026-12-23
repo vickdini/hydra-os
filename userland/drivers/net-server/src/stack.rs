@@ -1035,7 +1035,11 @@ fn handle_frame(c: usize, raw: &[u8]) {
                     }
                 }
                 if ip.dst_ip == my_ip {
-                    if crate::nft::hooks(0) {
+                    // (review 1: a fragment is not tracked or translated: without reassembly
+                    // its transport header may be another fragment's data; it goes to the
+                    // stack as before)
+                    let frag = frame.payload.len() >= 8 && u16::from_be_bytes([frame.payload[6], frame.payload[7]]) & 0x3fff != 0;
+                    if crate::nft::hooks(0) && !frag {
                         // w26-k: prerouting first (a NAT reply goes on to its container)
                         crate::fwd::input(ip.src_ip, ip.dst_ip, ip.protocol, ip.payload, nic::INDEX[c], ip.ttl);
                     } else {

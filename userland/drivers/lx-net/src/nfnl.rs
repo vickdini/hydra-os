@@ -5,8 +5,9 @@
 //! namespace, whether the sender holds `CAP_NET_ADMIN` over it, its process and port); the
 //! reply's messages come back as datagrams of at most [`DGRAM_MAX`] bytes, cut at message
 //! boundaries (Linux sizes a dump's datagrams to the reader's buffer: libmnl reads a page).
-//! Changes without `CAP_NET_ADMIN` are refused there (`EPERM`, as Linux checks the
-//! namespace's owner); reads (`nft list`) are open to all, as on Linux.
+//! Messages without `CAP_NET_ADMIN` are refused there (`EPERM`, as Linux checks the
+//! namespace's owner), reads (`nft list`) too, as Linux's `nfnetlink_rcv_msg` does (review 1:
+//! they were open to all).
 
 use alloc::vec::Vec;
 

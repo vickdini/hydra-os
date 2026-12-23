@@ -54,9 +54,22 @@ Host tests (`tests/host-w26-k`) replay netlink sessions of iptables-nft and nft 
 Linux 5.15 (`fixtures/ipt01..14`: every request and Linux's every reply byte for byte, with
 the variable fields normalised), and test evaluation, NAT and the packet path.
 
-**Security.** A change needs `CAP_NET_ADMIN` over the user namespace that owns the network
-namespace (lx-net's `cap_over`, as rtnetlink's changes); reads need nothing (Linux: same).
-Unprivileged changes get `EPERM`.
+**Security.** Every message, reads included, needs `CAP_NET_ADMIN` over the user namespace
+that owns the network namespace (lx-net's `cap_over`, as rtnetlink's changes; Linux's
+`nfnetlink_rcv_msg` checks reads too: review 1, they were open before). Unprivileged callers
+get `EPERM`.
+
+**Limits (review 1).** A jump or goto loop is refused when a rule or a verdict-map element
+would close it (`ELOOP`, also through `vmap` elements; the check walks each chain once per
+depth), and so is a path deeper than 16 levels (Linux: `EMLINK`). At run time one packet
+takes at most 4096 jumps/gotos in one base chain, then it is dropped (a loop that got in
+cannot hold the firewall's lock). A namespace's rule set may cost at most 65536 units
+(about one per chain, rule, expression or set element and one per 64 bytes kept), all
+namespaces together 262144; a batch beyond fails as a whole with `ENOMEM` (a Docker host
+uses a few hundred). A batch still works on a copy of the namespace's rule set (bounded by
+that limit). A rule's expressions must fit 60000 bytes (`E2BIG`); set-element dumps come in
+messages of about 3 KiB. Which hooks have base chains is kept with each committed batch, so a
+packet on a hook without chains costs one bit test.
 
 ## 3. The packet path (`fwd.rs`)
 
@@ -73,10 +86,31 @@ Unprivileged changes get `EPERM`.
 - **Conntrack** (minimum for NAT and `ct state`): TCP, UDP and ICMP echo flows, NEW and
   ESTABLISHED, a translation chosen by the first packet's nat chains (`snat`, `dnat`,
   `masquerade`), rewritten from the tuples with fixed checksums. No RELATED (ICMP errors),
-  no helpers, no `conntrack -L`.
+  no helpers, no `conntrack -L`. Review 1: a connection opened by a packet that then goes
+  nowhere (no route, not forwarded, TTL out, dropped) goes with it; when the table (16384
+  per namespace) is full, the oldest connection never answered makes room (Linux's early
+  drop), and with none such the packet gets no connection and, if a nat chain would
+  translate it, is dropped rather than sent untranslated; the reply direction counts
+  (ESTABLISHED, SEEN_REPLY) only once the connection was confirmed; a new SYN on the tuple
+  of a closed or closing TCP connection opens a new one; destination NAT keeps the port it
+  was given (fails when that tuple is taken), only source NAT picks a free port.
+- **Not tracked (weaker than Linux)**: ICMP errors are not related to their connection (a
+  container's ICMP error leaves without translation if no nat rule matches it, and is
+  dropped if one does); an echo request and its reply share one tuple; fragments are not
+  reassembled: a fragment coming in by the card is delivered without hooks or translation
+  (no port rewrite of another fragment's data). `reject` drops silently; a forwarded packet
+  leaves by a card with TTL 64; the host's own published ports from the host itself work
+  only through `docker-proxy` (no NAT of local output to a local address).
 - **Forwarding**: a packet not addressed to the namespace is forwarded when its
   `ip_forward` is on (TTL decremented, no ICMP errors sent), and bridged among a bridge's
-  ports without `ip_forward` and without hooks (Linux without `br_netfilter`).
+  ports without `ip_forward`, without hooks and without a connection (Linux without
+  `br_netfilter`); review 1: decided first, on the destination as it came, so a TTL of 1
+  or a broadcast between containers is bridged too, and a packet whose destination NAT
+  sends it onto a bridge port is routed through forward and postrouting as on Linux.
+- **Routes** (review 1): with hooks, the host's own packets and forwarded ones choose the
+  card by their source address first (`lookup_from`, as without hooks), and a socket's
+  bound device chooses its source address: with two cards (Ethernet and Wi-Fi) starting
+  Docker no longer changes which card a packet leaves by.
 - Loopback packets are not hooked.
 
 `/proc/sys/net/ipv4/ip_forward` is per network namespace (kernel `ns::IP_FORWARD`, read
@@ -143,9 +177,21 @@ bundle (`tests/containers/vm-docker.sh` phases, see the end), and what was chang
 
 Weaker than Linux (documented, not needed by runc as Docker uses it here):
 
-- A thread that joined a mount namespace alone still makes its path calls in its process's
-  namespace (runc's mount-source thread makes none unless a mount is idmapped or a user
-  namespace is used).
+- A thread that joined a mount namespace alone (`unshare(CLONE_FS)` then
+  `setns(CLONE_NEWNS)`) makes its path calls there from that namespace's root (review 1:
+  before, they stayed in its process's), but its working directory is that root until it
+  leaves (`chdir`/`chroot` by it change the process's), and the kernel's own walks (not the
+  file service's) start at the process's root; `/proc/thread-self/ns/mnt` shows it. The
+  namespace lives while the thread is in it.
+- Joining a network namespace (`setns`) needs `CAP_SYS_ADMIN` over the user namespace that
+  owns it (review 1: a user namespace's root that kept a descriptor of the first network
+  namespace could go back). Namespace file numbers only the kernel hands out (pins,
+  `/proc/<2^40+n>`, and opened network namespace files, `/proc/<2^41+n>`) are taken only as
+  the kernel wrote them (a descriptor's path): typed into a bind mount's source they name
+  nothing (ENOENT; review 1: they reached any namespace).
+- A memfd run by its descriptor (runc's sealed copy of itself) is refused when made with
+  `MFD_NOEXEC_SEAL`, and under app control (access policies) for the caller, whose rules
+  name programs by their files (review 1); Landlock and fanotify do not see it (as Linux).
 - `/dev/null` bound over a `/proc` file shows an empty read-only file; other files bound
   over `/proc` files: ENOTDIR. A bind of a `/proc` path that does not exist succeeds.
 - `fsopen("proc")`/`fsmount` and `open_tree(OPEN_TREE_CLONE)` give descriptors that are not

@@ -1141,3 +1141,13 @@ Docker's hello-world. Shared files and what changed in them:
   on the pool by default.
 - New host crate `tests/host-w26-k` (recorded iptables-nft/nft sessions, evaluation, NAT, the
   packet path); VM test `tests/containers/vm-docker.sh` (phases base, units, docker, runc).
+- Review 1 (shared files): `src/lx/mod.rs` `fill_ctx` and `src/lx/fileh.rs` `fill` take a
+  thread's own mount namespace (`ns::thread_mnt`; root and cwd its root);
+  `src/compat/linux/mount.rs` `current_ns_id` too, `served_source_in` says whether a path is
+  the kernel's; `src/lx/info.rs` `Caller.tid` (procx `LX_PX_T_IPFWD` by the reading thread);
+  `src/compat/linux/memfd.rs` `MemFd.noexec` and `mod.rs` memfd_create (MFD_NOEXEC_SEAL);
+  `execve.rs` memfd exec refused for noexec memfds and under app control; net-server
+  `stack.rs` card input: fragments skip the hooks; `fwd.rs` routes by source; `nft/`
+  limits (hops, loops through maps, budget, reads need CAP_NET_ADMIN); `vnet.rs` `ns_gone`
+  through `delete`; lx-net `rtnl.rs` deletes a new link whose IFLA_MASTER fails.
+  `tests/containers/m1.sh` removed; the phases run only under `vm-guest.sh` (W26K_GUEST).

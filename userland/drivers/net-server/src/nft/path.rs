@@ -127,7 +127,16 @@ impl Fw {
             return;
         }
         let Some(t) = Tuple::of(p.src, p.dst, p.proto, &p.l4) else { return };
-        p.ct = if self.rules.active() { self.ct.find_or_new(t, now) } else { self.ct.find(&t, now) };
+        let syn = p.proto == 6 && p.l4.len() >= 14 && p.l4[13] & 0x12 == 0x02;
+        p.ct = if self.rules.active() { self.ct.find_or_new(t, now, syn) } else { self.ct.find(&t, now) };
+    }
+
+    /// Review 1: packet `p` goes no further (no route, not forwarded, TTL out): the
+    /// connection it opened goes with it (it would hold the table's room for its timeout).
+    pub fn forget(&mut self, p: &Packet) {
+        if let Some(f) = p.ct.filter(|f| f.new) {
+            self.ct.remove(f.id);
+        }
     }
 
     fn view(&self, p: &Packet) -> CtView {
@@ -140,7 +149,9 @@ impl Fw {
             return true;
         }
         let ctv = self.view(p);
-        let new = p.ct.is_some_and(|f| f.new);
+        // (review 1: a packet without a connection, untracked or the table full, is seen by
+        // the nat chains too: one they would translate is dropped below, not sent as it is)
+        let new = p.ct.map_or(true, |f| f.new);
         let out = {
             let pkt = Pkt { hook, src: p.src, dst: p.dst, proto: p.proto, ttl: p.ttl, l4: &p.l4, iif: p.iif, oif: p.oif, mark: p.mark, ct: ctv };
             eval::hook(&mut self.rules, &pkt, new, env)
@@ -160,6 +171,11 @@ impl Fw {
                 self.ct.remove(f.id);
                 return false;
             }
+        }
+        // review 1: a translation asked for a packet without a connection (the table is full
+        // of answered ones, or the packet has no tuple): dropped, not sent untranslated
+        if out.nat.is_some() && p.ct.is_none() {
+            return false;
         }
         true
     }

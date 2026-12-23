@@ -107,7 +107,23 @@ pub struct Ruleset {
     /// The generation (moves on with every committed batch).
     pub gen: u32,
     next_table: u64,
+    /// Review 1: the hooks base chains are on (bit `1 << hook`; dormant tables and other
+    /// families' not), kept with every committed batch: the packet path's quick test.
+    hook_mask: u32,
+    /// Review 1: how much this rule set may cost ([`Ruleset::cost`]; 0: [`MAX_COST_NS`]), set
+    /// by the caller from what the other namespaces use.
+    pub budget: usize,
+    /// Review 1: what it costs now.
+    pub spent: usize,
 }
+
+/// Review 1: the most a namespace's rule set may cost ([`Ruleset::cost`]: about one unit per
+/// expression, set element or 64 bytes kept); a batch beyond fails with ENOMEM, as a
+/// memory-limited Linux does. Docker's own rules cost a few hundred.
+pub const MAX_COST_NS: usize = 65536;
+
+/// Review 1: the most all namespaces' rule sets together may cost.
+pub const MAX_COST_ALL: usize = 262144;
 
 /// Who asks.
 #[derive(Clone, Copy, Debug, Default)]
@@ -150,12 +166,56 @@ fn fam_ok(want: u8, t: u8) -> bool {
 
 impl Ruleset {
     pub const fn new() -> Ruleset {
-        Ruleset { tables: Vec::new(), gen: 0, next_table: 1 }
+        Ruleset { tables: Vec::new(), gen: 0, next_table: 1, hook_mask: 0, budget: 0, spent: 0 }
     }
 
     /// Whether any base chain exists (packets need no look otherwise).
     pub fn active(&self) -> bool {
-        self.tables.iter().any(|t| t.flags & NFT_TABLE_F_DORMANT == 0 && t.chains.iter().any(|c| c.hook.is_some()))
+        self.hook_mask != 0
+    }
+
+    /// Review 1: whether a base chain of an IPv4 table is on hook `hook` (cached).
+    pub fn on_hook(&self, hook: u32) -> bool {
+        hook < 32 && self.hook_mask & (1 << hook) != 0
+    }
+
+    /// The hooks base chains are on, as [`Ruleset::hook_mask`] keeps them.
+    fn hooks_now(&self) -> u32 {
+        let mut m = 0u32;
+        for t in self.tables.iter().filter(|t| t.flags & NFT_TABLE_F_DORMANT == 0 && (t.family == NFPROTO_IPV4 || t.family == NFPROTO_INET)) {
+            for c in &t.chains {
+                if let Some(h) = c.hook.as_ref().filter(|h| h.num < 32) {
+                    m |= 1 << h.num;
+                }
+            }
+        }
+        m
+    }
+
+    /// Review 1: what this rule set costs (about one unit per chain, rule, expression or set
+    /// element, and one per 64 bytes they keep).
+    pub fn cost(&self) -> usize {
+        let b = |n: usize| n / 64;
+        let mut c = 0;
+        for t in &self.tables {
+            c += 1 + b(t.userdata.as_ref().map_or(0, |u| u.len()));
+            for ch in &t.chains {
+                c += 1 + b(ch.userdata.as_ref().map_or(0, |u| u.len()));
+                for r in &ch.rules {
+                    c += 1 + b(r.userdata.as_ref().map_or(0, |u| u.len()));
+                    for x in &r.exprs {
+                        c += 1 + b(x.raw.len());
+                    }
+                }
+            }
+            for s in &t.sets {
+                c += 1 + b(s.desc.as_ref().map_or(0, |u| u.len()) + s.userdata.as_ref().map_or(0, |u| u.len()));
+                for e in &s.elems {
+                    c += 1 + b(e.key.len() + e.key_end.as_ref().map_or(0, |k| k.len()) + e.userdata.as_ref().map_or(0, |u| u.len()));
+                }
+            }
+        }
+        c
     }
 
     fn table(&self, fam: u8, name: &str) -> Option<usize> {
@@ -189,6 +249,14 @@ impl Ruleset {
             }
             let subsys = (h.ty >> 8) as u8;
             let ty = (h.ty & 0xFF) as u8;
+            // review 1: every nfnetlink message needs CAP_NET_ADMIN over the namespace, reads
+            // too (Linux's `nfnetlink_rcv_msg`: `nft list ruleset` as a user is EPERM; a
+            // batch is refused as a whole below)
+            if !who.admin {
+                put_error(out, m, who.port, EPERM);
+                i += 1;
+                continue;
+            }
             match subsys {
                 NFNL_SUBSYS_NFTABLES if matches!(ty, NFT_MSG_GETTABLE | NFT_MSG_GETCHAIN | NFT_MSG_GETRULE | NFT_MSG_GETRULE_RESET | NFT_MSG_GETSET | NFT_MSG_GETSETELEM | NFT_MSG_GETGEN | NFT_MSG_GETOBJ | NFT_MSG_GETFLOWTABLE) => {
                     let r = self.get(ty, m, &h, who, out);
@@ -260,8 +328,21 @@ impl Ruleset {
                 echo.push((k, Vec::new()));
             }
         }
+        // review 1: a rule set beyond its budget is refused as a whole (the last message
+        // answers ENOMEM)
+        if !failed {
+            let budget = if self.budget == 0 { MAX_COST_NS } else { self.budget.min(MAX_COST_NS) };
+            work.spent = work.cost();
+            if work.spent > budget {
+                failed = true;
+                let k = msgs.len() - 1;
+                acks.retain(|x| x.0 != k);
+                acks.push((k, ENOMEM));
+            }
+        }
         if !failed {
             work.gen = work.gen.wrapping_add(1);
+            work.hook_mask = work.hooks_now();
             *self = work;
             for (k, buf) in echo.iter_mut() {
                 self.echo(msgs[*k], who, buf);
@@ -547,6 +628,10 @@ impl Ruleset {
                 exprs.push(expr::parse(e, fam, &chain_ids)?);
             }
         }
+        // (review 1: a rule must fit one attribute when dumped: 16-bit lengths)
+        if exprs.iter().map(|x: &Expr| x.raw.len() + 8).sum::<usize>() > 60000 {
+            return Err(E2BIG);
+        }
         let tb = &mut self.tables[t];
         // the sets it looks up (a set of this batch by its id)
         for e in exprs.iter_mut() {
@@ -793,6 +878,10 @@ impl Ruleset {
                 }
             }
         }
+        // review 1: a verdict map's new element may close a jump loop (the batch is undone)
+        if add && s.flags & NFT_SET_MAP != 0 && set_loops(tb, &name) {
+            return Err(ELOOP);
+        }
         Ok(())
     }
 
@@ -924,16 +1013,29 @@ impl Ruleset {
                 let tb = &self.tables[t];
                 let name = find(&a, NFTA_SET_ELEM_LIST_SET).map(string);
                 let Some(s) = tb.sets.iter().find(|s| Some(&s.name) == name.as_ref()) else { return ENOENT };
-                if !s.elems.is_empty() {
+                // (review 1: in messages of at most about 3 KiB of elements each, as Linux fills
+                // a dump's buffer: one nest's length is 16 bits)
+                let all: Vec<&Elem> = s.elems.iter().rev().collect();
+                let mut at = 0;
+                while at < all.len() {
+                    let mut end = at;
+                    let mut size = 0;
+                    while end < all.len() && (end == at || size < 3072) {
+                        let mut one = Vec::new();
+                        put_nested(&mut one, NFTA_LIST_ELEM, |o| put_elem(o, all[end]));
+                        size += one.len();
+                        end += 1;
+                    }
                     put_msg(out, (NFNL_SUBSYS_NFTABLES as u16) << 8 | NFT_MSG_NEWSETELEM as u16, multi, seq, port, tb.family, res, |o| {
                         put_str(o, NFTA_SET_ELEM_LIST_TABLE, &tb.name);
                         put_str(o, NFTA_SET_ELEM_LIST_SET, &s.name);
                         put_nested(o, NFTA_SET_ELEM_LIST_ELEMENTS, |o| {
-                            for e in s.elems.iter().rev() {
+                            for e in &all[at..end] {
                                 put_nested(o, NFTA_LIST_ELEM, |o| put_elem(o, e));
                             }
                         });
                     });
+                    at = end;
                 }
                 if dump {
                     put_done(out, seq, port);
@@ -1131,21 +1233,58 @@ fn reencode_verdict(raw: &[u8], chain: &str) -> Vec<u8> {
 
 /// Whether adding a rule with `exprs` to chain `from` makes a jump loop.
 fn jump_loop(t: &Table, from: &str, exprs: &[Expr]) -> bool {
-    // depth-first from each target; reaching `from` again is a loop
-    let mut stack: Vec<(String, u32)> = expr::targets(exprs).map(|s| (String::from(s), 0)).collect();
+    reaches(t, rule_targets(t, exprs), from)
+}
+
+/// The chains a rule with `exprs` may jump or go to: its verdicts' and (review 1) those of
+/// the verdict maps it looks up.
+pub(super) fn rule_targets<'a>(t: &'a Table, exprs: &'a [Expr]) -> Vec<&'a str> {
+    let mut v: Vec<&str> = expr::targets(exprs).collect();
+    for name in expr::sets_used(exprs) {
+        if let Some(s) = t.sets.iter().find(|x| x.name == name) {
+            for e in &s.elems {
+                if let Some(Data::Verdict(NFT_JUMP | NFT_GOTO, Some(c))) = &e.data {
+                    v.push(c.as_str());
+                }
+            }
+        }
+    }
+    v
+}
+
+/// Whether chain `from` is reached from chains `starts` (a loop when they are its targets),
+/// or a path from them is deeper than Linux's 16 levels (`NFT_JUMP_STACK_SIZE`, `EMLINK`
+/// there; ELOOP here). Review 1: each chain is walked again only at a smaller depth (before,
+/// every path was: exponential).
+pub(super) fn reaches(t: &Table, starts: Vec<&str>, from: &str) -> bool {
+    let mut best: alloc::collections::BTreeMap<&str, u32> = alloc::collections::BTreeMap::new();
+    let mut stack: Vec<(&str, u32)> = starts.into_iter().map(|s| (s, 0)).collect();
     while let Some((c, depth)) = stack.pop() {
         if c == from || depth > 16 {
             return true;
         }
+        if best.get(c).is_some_and(|&d| d <= depth) {
+            continue;
+        }
+        best.insert(c, depth);
         if let Some(ch) = t.chains.iter().find(|x| x.name == c) {
             for r in &ch.rules {
-                for x in expr::targets(&r.exprs) {
-                    stack.push((String::from(x), depth + 1));
+                for x in rule_targets(t, &r.exprs) {
+                    stack.push((x, depth + 1));
                 }
             }
         }
     }
     false
+}
+
+/// Review 1: whether a chain whose rules look up set `set` now loops (an element added to a
+/// verdict map can close one).
+fn set_loops(t: &Table, set: &str) -> bool {
+    t.chains.iter().filter(|c| c.rules.iter().any(|r| expr::sets_used(&r.exprs).any(|x| x == set))).any(|c| {
+        let starts: Vec<&str> = c.rules.iter().flat_map(|r| rule_targets(t, &r.exprs)).collect();
+        reaches(t, starts, &c.name)
+    })
 }
 
 /// `NFNL_MSG_COMPAT_GET`: the highest revision of an x_tables match or target.

@@ -105,19 +105,28 @@ impl Table {
         self.conns.is_empty()
     }
 
-    /// The connection of tuple `t`, or a new one (unconfirmed until [`Table::confirm`]):
-    /// `None` when the table is full.
-    pub fn find_or_new(&mut self, t: Tuple, now: u64) -> Option<Found> {
+    /// The connection of tuple `t`, or a new one (unconfirmed until [`Table::seen`]):
+    /// `None` when the table is full of connections that were answered. `syn`: a TCP SYN
+    /// without ACK (review 1: it opens a connection again on the tuple of one that closed,
+    /// as Linux's TIME_WAIT/CLOSE reopen).
+    pub fn find_or_new(&mut self, t: Tuple, now: u64, syn: bool) -> Option<Found> {
         if let Some(&(id, dir)) = self.by_tuple.get(&t) {
-            if self.conns.get(&id).is_some_and(|c| c.expires > now) {
+            let reopen = |c: &Conn| syn && dir == 0 && matches!(c.tcp, TcpSt::Closing | TcpSt::Closed);
+            if self.conns.get(&id).is_some_and(|c| c.expires > now && !reopen(c)) {
                 return Some(Found { id, dir, new: false });
             }
             self.remove(id);
         }
         if self.conns.len() >= MAX_CONNS {
             self.gc(now);
+            // review 1: full: the oldest connection never answered makes room (Linux's early
+            // drop); none: no new one (the packet path drops what would need translating)
             if self.conns.len() >= MAX_CONNS {
-                return None;
+                let victim = self.conns.iter().filter(|(_, c)| c.status & IPS_ASSURED == 0).min_by_key(|(_, c)| c.expires).map(|(&i, _)| i);
+                match victim {
+                    Some(i) => self.remove(i),
+                    None => return None,
+                }
             }
         }
         let id = self.next;
@@ -151,7 +160,8 @@ impl Table {
     /// What the rules see of connection `f`.
     pub fn view(&self, f: Found) -> CtView {
         let Some(c) = self.conns.get(&f.id) else { return CtView::default() };
-        let state = if f.dir == 1 || c.status & IPS_SEEN_REPLY != 0 { CT_ESTABLISHED } else { CT_NEW };
+        // (review 1: the reply direction counts once the connection was confirmed)
+        let state = if (f.dir == 1 && c.status & IPS_CONFIRMED != 0) || c.status & IPS_SEEN_REPLY != 0 { CT_ESTABLISHED } else { CT_NEW };
         CtView {
             state,
             dir: f.dir,
@@ -212,7 +222,9 @@ impl Table {
         if (lo..=hi).contains(&orig_port) || req.ports.is_none() {
             chosen = try_port(self, orig_port);
         }
-        if chosen.is_none() {
+        // (review 1: destination NAT keeps the port asked for, or one of the range asked for;
+        // only source NAT takes a free port of its own)
+        if chosen.is_none() && (snat || req.ports.is_some()) {
             let (a, b) = if req.ports.is_some() && lo != hi { (lo, hi) } else if req.ports.is_some() { (lo, lo) } else { (32768, 60999) };
             let span = (b - a) as u32 + 1;
             let start = (orig_port as u32).wrapping_mul(2654435761) % span;
@@ -240,10 +252,13 @@ impl Table {
     /// its state and timeout move on (`tcp_flags`: the TCP header's flags byte).
     pub fn seen(&mut self, f: Found, tcp_flags: Option<u8>, now: u64) {
         let Some(c) = self.conns.get_mut(&f.id) else { return };
+        // (review 1: a reply-direction packet of one not confirmed yet is no answer)
+        let was_confirmed = c.status & IPS_CONFIRMED != 0;
         c.status |= IPS_CONFIRMED;
-        if f.dir == 1 && c.status & IPS_SEEN_REPLY == 0 {
+        let reply = f.dir == 1 && was_confirmed;
+        if reply && c.status & IPS_SEEN_REPLY == 0 {
             c.status |= IPS_SEEN_REPLY;
-        } else if f.dir == 1 || c.status & IPS_SEEN_REPLY != 0 {
+        } else if reply || c.status & IPS_SEEN_REPLY != 0 {
             c.status |= IPS_ASSURED;
         }
         let replied = c.status & IPS_SEEN_REPLY != 0;

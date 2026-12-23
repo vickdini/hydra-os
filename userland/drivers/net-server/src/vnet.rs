@@ -489,20 +489,17 @@ impl Net {
         }
         self.routes.remove(&ns);
         // (w26-k: and its bridges, as Linux deletes a dying namespace's virtual devices)
+        // (review 1: through `delete`: ports elsewhere lose the bridge, a peer elsewhere its
+        // routes and its bridge's port)
         let gone: Vec<u32> = self.links.values().filter(|l| l.ns == ns && (l.kind == KIND_BRIDGE || self.links.get(&l.peer).is_some_and(|p| p.ns == ns))).map(|l| l.index).collect();
         for i in gone {
-            self.links.remove(&i);
+            let _ = self.delete(ns, i);
         }
         // (w26-k: a veth pair with an end there goes as a whole, as on Linux; an epair end
         // comes back, as on FreeBSD)
-        let veths: Vec<(u32, u32)> = self.links.values().filter(|l| l.ns == ns && l.kind == KIND_VETH).map(|l| (l.index, l.peer)).collect();
-        for (i, p) in veths {
-            self.links.remove(&i);
-            if let Some(pl) = self.links.remove(&p) {
-                if let Some(r) = self.routes.get_mut(&pl.ns) {
-                    r.retain(|r| r.link != p);
-                }
-            }
+        let veths: Vec<u32> = self.links.values().filter(|l| l.ns == ns && l.kind == KIND_VETH).map(|l| l.index).collect();
+        for i in veths {
+            let _ = self.delete(ns, i);
         }
         let idx: Vec<u32> = self.links.values().filter(|l| l.ns == ns).map(|l| l.index).collect();
         for i in idx {

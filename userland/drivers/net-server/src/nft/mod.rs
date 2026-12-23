@@ -56,7 +56,12 @@ pub fn with<R>(ns: u32, f: impl FnOnce(&mut Fw) -> R) -> R {
 /// whether the rule set changed.
 pub fn request(ns: u32, data: &[u8], who: &rules::Caller) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
-    let changed = with(ns, |f| f.rules.request(data, who, &mut out));
+    // (review 1: within what the other namespaces leave of the overall budget)
+    let mut m = FW.lock();
+    let others: usize = m.iter().filter(|(k, _)| **k != ns).map(|(_, f)| f.rules.spent).sum();
+    let f = m.entry(ns).or_insert_with(Fw::new);
+    f.rules.budget = rules::MAX_COST_ALL.saturating_sub(others).clamp(1, rules::MAX_COST_NS);
+    let changed = f.rules.request(data, who, &mut out);
     (out, changed)
 }
 

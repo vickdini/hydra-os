@@ -41,7 +41,7 @@ impl Env for StackEnv {
     }
 
     fn route_oif(&self, ip: [u8; 4]) -> Option<If> {
-        route(ip, 0).map(|(i, _)| i)
+        route(ip, 0, [0; 4]).map(|(i, _)| i)
     }
 }
 
@@ -91,9 +91,11 @@ fn card_if(c: usize) -> If {
     If::named(nic::INDEX[c], nic::NAMES[c], 1)
 }
 
-/// The interface a packet to `dst` leaves the current namespace by and the hop (`oif`: a
-/// socket's bound device, 0: none).
-fn route(dst: [u8; 4], oif: u32) -> Option<(If, Hop)> {
+/// The interface a packet from `src` to `dst` leaves the current namespace by and the hop
+/// (`oif`: a socket's bound device, 0: none). Review 1: by the source address's card's
+/// routes first, as the stack's own path (`stack::send_ip_on`: `lookup_from`, `route_from`):
+/// with two cards, a packet leaves by the card its source address belongs to.
+fn route(dst: [u8; 4], oif: u32, src: [u8; 4]) -> Option<(If, Hop)> {
     let ns = netns::cur();
     let link = netns::NET.lock().out_link(ns, dst);
     if let Some((via, pns)) = link {
@@ -105,12 +107,12 @@ fn route(dst: [u8; 4], oif: u32) -> Option<(If, Hop)> {
     }
     let hit = match nic::card_of_index(oif) {
         Some(c) => iface::lookup(dst, Some(c)),
-        None => iface::lookup(dst, None),
+        None => iface::lookup_from(src, dst),
     };
     match hit {
         Ok(h) => Some((card_if(h.card), Hop::Card { card: h.card, next: h.next_hop })),
         Err(crate::rtable::ENETUNREACH) if oif == 0 => {
-            let c = iface::route(dst);
+            let c = iface::route_from(src, dst);
             Some((card_if(c), Hop::CardDirect { card: c }))
         }
         Err(_) => None,
@@ -142,6 +144,17 @@ pub fn input(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8], iif:
         None => link_if(iif),
     };
     let mut p = Packet { src, dst, proto: proto.as_u8(), ttl, l4: payload.to_vec(), iif: Some(in_if), ..Default::default() };
+    // a bridge's ports among themselves: no `ip_forward`, no hooks, no connection, the TTL
+    // kept (Linux bridges without `br_netfilter`). Review 1: decided first, on the address as
+    // it came (before, a TTL of 1 and a destination NAT onto the same bridge took other ways)
+    if !stack::is_local(p.dst) && p.src != [0; 4] {
+        if let Some((out_if, hop)) = route(p.dst, 0, p.src) {
+            if in_if.index == out_if.index && netns::NET.lock().links.get(&in_if.index).is_some_and(|l| l.kind == crate::vnet::KIND_BRIDGE) {
+                transmit(&p, hop);
+                return;
+            }
+        }
+    }
     if !hooked(ns, |f| f.prerouting(&mut p, &StackEnv, now)) {
         return;
     }
@@ -151,19 +164,23 @@ pub fn input(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8], iif:
         }
         return;
     }
-    if p.ttl <= 1 || p.dst == [255; 4] || (224..240).contains(&p.dst[0]) || p.src == [0; 4] {
+    // (review 1: a packet that goes no further takes the connection it opened with it)
+    let forget = |p: &Packet| {
+        hooked(ns, |f| {
+            f.forget(p);
+            true
+        });
+    };
+    if p.ttl <= 1 || p.dst == [255; 4] || (224..240).contains(&p.dst[0]) || p.src == [0; 4] || !nft::forwards(ns) {
+        forget(&p);
         return;
     }
-    let Some((out_if, hop)) = route(p.dst, 0) else { return };
-    let bridged = in_if.index == out_if.index && netns::NET.lock().links.get(&in_if.index).is_some_and(|l| l.kind == crate::vnet::KIND_BRIDGE);
-    if bridged {
-        // (a bridge's ports among themselves: no `ip_forward`, no hooks, the TTL kept)
-        transmit(&p, hop);
+    let Some((out_if, hop)) = route(p.dst, 0, p.src) else {
+        forget(&p);
         return;
-    }
-    if !nft::forwards(ns) {
-        return;
-    }
+    };
+    // (a destination translated onto a bridge's port goes the forward way, as on Linux,
+    // where the translated packet is routed)
     p.ttl -= 1;
     p.oif = Some(out_if);
     if hooked(ns, |f| f.forward(&mut p, &StackEnv) && f.postrouting(&mut p, &StackEnv, now)) {
@@ -179,12 +196,19 @@ pub fn output(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, payload: 
     let now = now_ms();
     let mut p = Packet { src, dst, proto: proto.as_u8(), ttl: 64, l4: payload.to_vec(), ..Default::default() };
     if p.src == [0; 4] {
-        p.src = stack::route_source(dst, Default::default()).unwrap_or([0; 4]);
+        // (review 1: with the socket's bound device, as the stack's own path chooses)
+        p.src = stack::route_source(dst, stack::Hint { src: [0; 4], oif }).unwrap_or([0; 4]);
     }
     if !hooked(ns, |f| f.output(&mut p, &StackEnv, now)) {
         return;
     }
-    let Some((out_if, hop)) = route(p.dst, oif) else { return };
+    let Some((out_if, hop)) = route(p.dst, oif, p.src) else {
+        hooked(ns, |f| {
+            f.forget(&p);
+            true
+        });
+        return;
+    };
     p.oif = Some(out_if);
     if hooked(ns, |f| f.postrouting(&mut p, &StackEnv, now)) {
         transmit(&p, hop);

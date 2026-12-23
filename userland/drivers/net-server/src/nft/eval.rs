@@ -127,6 +127,10 @@ pub struct Outcome {
 /// packet opens a connection (nat chains run only then).
 pub fn hook(rs: &mut Ruleset, pkt: &Pkt, new: bool, env: &dyn Env) -> Outcome {
     let mut out = Outcome { verdict: Verdict::Accept, nat: None, mark: pkt.mark, ct_mark: None };
+    // (review 1: no base chain on this hook: nothing to look at, nothing made)
+    if !rs.on_hook(pkt.hook) {
+        return out;
+    }
     // the base chains of this hook, by priority
     let mut chains: Vec<(i32, usize, usize)> = Vec::new();
     for (ti, t) in rs.tables.iter().enumerate() {
@@ -179,6 +183,9 @@ struct State {
 fn run_base(rs: &mut Ruleset, ti: usize, ci: usize, pkt: &Pkt, env: &dyn Env, st: &mut State) -> i32 {
     let mut stack: Vec<(usize, usize)> = Vec::new(); // (chain, next rule) to return to
     let (mut c, mut r) = (ci, 0usize);
+    // review 1: a bound on the chain changes of one packet (a goto pushes no frame: a loop
+    // the checks at load missed would hold the firewall's lock for ever); then dropped
+    let mut hops = 0u32;
     loop {
         let nrules = rs.tables[ti].chains[c].rules.len();
         if r >= nrules {
@@ -207,6 +214,10 @@ fn run_base(rs: &mut Ruleset, ti: usize, ci: usize, pkt: &Pkt, env: &dyn Env, st
                 NFT_JUMP | NFT_GOTO => {
                     let Some(t) = target else { return NF_DROP };
                     let Some(nc) = t else { return NF_DROP };
+                    hops += 1;
+                    if hops > MAX_HOPS {
+                        return NF_DROP;
+                    }
                     if code == NFT_JUMP {
                         if stack.len() >= 16 {
                             return NF_DROP;
@@ -221,6 +232,9 @@ fn run_base(rs: &mut Ruleset, ti: usize, ci: usize, pkt: &Pkt, env: &dyn Env, st
         }
     }
 }
+
+/// Review 1: the most jumps and gotos one packet takes in one base chain's run.
+pub const MAX_HOPS: u32 = 4096;
 
 enum Rv {
     /// The rule did not match, or matched without a verdict.
