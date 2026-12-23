@@ -126,8 +126,14 @@ check "default reached" sc is-active graphical.target
 check "old not started" bash -c '! systemctl is-active w25s-old.service'
 has "qemu-kvm left alone" "$(sc is-active qemu-kvm.service 2>&1)" "inactive|unknown"
 
-# start, the sandbox, the credentials
+# start, the sandbox, the credentials (review 2: a private /var/tmp left from before, by a
+# crash or a reboot, is not used again)
+V=/var/lib/hydra-systemd/private-var-tmp
+mkdir -p -m 0700 $V $V/w25s-simple.service
+mkdir -p -m 1777 $V/w25s-simple.service/tmp
+echo old >$V/w25s-simple.service/tmp/stale
 check "start simple" sc start w25s-simple.service
+check "stale private var/tmp wiped" test ! -e $V/w25s-simple.service/tmp/stale
 sc start w25s-crash.service >/dev/null 2>&1
 wait_for 10 bash -c '[ "$(systemctl is-active w25s-crash.service)" = failed ]'
 has "start limit in [Service]" "$(sc show -p Result w25s-crash.service 2>&1)" "Result=start-limit-hit"
@@ -168,16 +174,35 @@ ln -sfn $T/victim /run/hydra-systemd/private-tmp/w25s-plant.service
 mkdir -p /var/lib/hydra-systemd/private-var-tmp/w25s-foreign.service
 chown 65534:65534 /var/lib/hydra-systemd/private-var-tmp/w25s-foreign.service
 sc daemon-reload
-has "planted link: not started" "$(sc start w25s-plant.service 2>&1; sc is-active w25s-plant.service 2>&1)" "failed|inactive"
+# (review 2: a start that is no restart wipes what is there first: the planted link goes
+# itself, the unit gets fresh directories of its own)
+check "planted link: started with its own" sc start w25s-plant.service
+check "planted link: removed" test ! -L /run/hydra-systemd/private-tmp/w25s-plant.service
+has "planted link: own dir" "$(stat -c '%U %a %F' /run/hydra-systemd/private-tmp/w25s-plant.service 2>&1)" "^root 700 directory$"
 check "planted link: target kept" test -s $T/victim/file
 has "planted link: target mode kept" "$(stat -c %a $T/victim)" "^755$"
 check "planted link: no tmp made in the target" test ! -e $T/victim/tmp
-has "planted link logged" "$(cat $LOG/w25s-plant.service.log 2>&1)" "PrivateTmp=: .*w25s-plant.service: .*not started"
+sc stop w25s-plant.service >/dev/null 2>&1
 has "foreign dir: not started" "$(sc start w25s-foreign.service 2>&1; sc is-active w25s-foreign.service 2>&1)" "failed|inactive"
 has "foreign dir: owner kept" "$(stat -c %u /var/lib/hydra-systemd/private-var-tmp/w25s-foreign.service)" "^65534$"
 check "foreign dir: no tmp made" test ! -e /var/lib/hydra-systemd/private-var-tmp/w25s-foreign.service/tmp
 rm -f /run/hydra-systemd/private-tmp/w25s-plant.service
 rm -rf /var/lib/hydra-systemd/private-var-tmp/w25s-foreign.service $S/w25s-plant.service $S/w25s-foreign.service
+
+# (review 2) the removal of a RuntimeDirectory= stays on its file system: a file system
+# mounted below it keeps its content
+printf '[Service]\nRuntimeDirectory=w25s-rd\nExecStart=/bin/sleep 1000\n' >$S/w25s-rd.service
+sc daemon-reload
+check "rd start" sc start w25s-rd.service
+mkdir -p /run/w25s-rd/m
+mount -t tmpfs tmpfs /run/w25s-rd/m
+echo keep >/run/w25s-rd/m/f
+echo x >/run/w25s-rd/own
+check "rd stop" sc stop w25s-rd.service
+check "own file removed" test ! -e /run/w25s-rd/own
+check "other file system kept" test -s /run/w25s-rd/m/f
+umount /run/w25s-rd/m
+rm -rf /run/w25s-rd $S/w25s-rd.service
 
 # enable / disable through the manager (systemctl offline inside)
 out=$(sc enable w25s-simple.service 2>&1)
@@ -225,6 +250,30 @@ NOTIFY_SOCKET=/run/systemd/notify setpriv --reuid=65534 --regid=65534 --clear-gr
 sleep 0.5
 has "notify from outside dropped" "$(sc show -p StatusText w25s-notify.service)" "StatusText=w25s up$"
 check "notify stop" sc stop w25s-notify.service
+# (review 2: READY=1 from a child of the main process that is gone when the manager reads
+# it: taken, it is the only notify unit starting; the manager is stopped meanwhile)
+cat >$T/send-ready.py <<'PY'
+import os, socket
+socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).sendto(b"READY=1", os.environ["NOTIFY_SOCKET"])
+PY
+cat >$S/w25s-notify2.service <<UNIT
+[Service]
+Type=notify
+NotifyAccess=all
+ExecStart=/bin/sh -c 'while [ ! -e $T/go ]; do sleep 0.1; done; python3 $T/send-ready.py; touch $T/sent; exec sleep 1000'
+UNIT
+sc daemon-reload
+sc start --no-block w25s-notify2.service
+wait_for 5 bash -c '[ "$(systemctl is-active w25s-notify2.service)" = activating ]'
+kill -STOP $MGR
+touch $T/go
+wait_for 5 test -e $T/sent
+sleep 0.3
+kill -CONT $MGR
+wait_for 10 sc is-active w25s-notify2.service || bad "READY=1 from a child that exited not taken"
+has "exited sender taken" "$(sc is-active w25s-notify2.service 2>&1)" "^active$"
+check "notify2 stop" sc stop w25s-notify2.service
+rm -f $S/w25s-notify2.service $T/go $T/sent
 
 # units Hydra provides, units that do not run on Hydra
 has "dbus provided" "$(sc status dbus.service 2>&1)" "Active: active \(running\)"
@@ -246,13 +295,13 @@ check "stop as nobody, polkit allows" nb stop w25s-boot.service
 check "stopped by nobody" bash -c '! systemctl is-active w25s-boot.service'
 check "start as nobody, polkit allows" nb start w25s-boot.service
 check "started by nobody" sc is-active w25s-boot.service
-has "polkit asked for the unit" "$(cat $T/pk.log 2>&1)" "^org.freedesktop.systemd1.manage-units unit=w25s-boot.service -> allow$"
+has "polkit asked for the unit" "$(cat $T/pk.log 2>&1)" "^org.freedesktop.systemd1.manage-units unit=w25s-boot.service subject=65534 -> allow$"
 has "allow logged" "$(cat $T/mgr.log)" "polkit allows StopUnit"
 echo deny >$T/pk-answer
 out=$(nb stop w25s-boot.service 2>&1)
 has "stop as nobody, polkit denies" "$out" "Access denied"
 check "still active (deny)" sc is-active w25s-boot.service
-has "polkit asked (deny)" "$(tail -1 $T/pk.log 2>&1)" "manage-units unit=w25s-boot.service -> deny$"
+has "polkit asked (deny)" "$(tail -1 $T/pk.log 2>&1)" "manage-units unit=w25s-boot.service subject=65534 -> deny$"
 has "deny logged" "$(cat $T/mgr.log)" "polkit refuses StopUnit"
 out=$(nb enable w25s-simple.service 2>&1)
 has "enable as nobody, polkit denies" "$out" "Access denied"

@@ -184,8 +184,12 @@ start_systemd_system() {
         case "$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" in
         *hydra-systemd-user*--system*) ;;
         *)
-            rm -rf /run/systemd/system
+            # (review 2: the marker's manager is gone; its directory goes with it when no
+            # supervisor holds the lock (one starting now makes it again), or without flock)
             rm -f /run/hydra-systemd/manager
+            if [ "$free" = 1 ] || ! command -v flock >/dev/null 2>&1; then
+                rm -rf /run/systemd/system
+            fi
             ;;
         esac
     elif [ "$free" = 1 ] && [ -d /run/systemd/system ]; then

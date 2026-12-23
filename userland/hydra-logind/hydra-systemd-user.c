@@ -231,6 +231,7 @@ struct unit {
     pid_t main_pid, control_pid;
     int reached_running;   /* the start got as far as running (ExecStop applies) */
     int pidfile_tries;     /* PIDFile= reads left from tick() while no main process is known */
+    int priv_kept;         /* system mode: PrivateTmp='s directories kept for a restart */
     int exec_failed_errno; /* the main program's exec failed */
     unsigned long long deadline; /* monotonic µs (0: none) */
     unsigned n_restarts;
@@ -1917,9 +1918,14 @@ static pid_t spawn(struct unit *u, const char *line, int list, int *exec_errno) 
             *exec_errno = ESRCH;
             return -1;
         }
+        /* (review 2: the private /tmp's checks keep a start from running; ExecStop= and
+         * ExecStopPost= run anyway, without it) */
         if (sys_make_dirs(u, &x) < 0) {
-            *exec_errno = EPERM;
-            return -1;
+            if (list != C_STOP && list != C_STOPPOST) {
+                *exec_errno = EPERM;
+                return -1;
+            }
+            x.no_private_tmp = 1;
         }
     }
     build_env(u, &e, list == C_STOP || list == C_STOPPOST || list == C_RELOAD, &x);
@@ -2388,6 +2394,10 @@ static void begin_start(struct unit *u) {
         }
         sv_free(&un);
     }
+    /* (system mode, review 2: a private /tmp not kept for this restart is a fresh one) */
+    if (sysmode && u->cfg.private_tmp && !u->priv_kept)
+        sys_drop_private_tmp(u);
+    u->priv_kept = 0;
     ulog(u, "Starting %s...", u->desc);
     set_state(u, S_ACTIVATING);
     /* (a oneshot has no start time-out unless one is set, as systemd's) */
@@ -2993,6 +3003,25 @@ static void read_notify(void) {
         if (v->main_pid == from || v->control_pid == from || descends_from(from, v->main_pid) || descends_from(from, v->control_pid) ||
             pid_in_unit(v, from))
             u = v;
+    }
+    /* (review 2: a sender already gone (systemd-notify --ready from a script, which exits)
+     * cannot be placed; it counts for the one notify service waiting for its start, if
+     * there is exactly one, else it is dropped) */
+    if (!u && from > 0) {
+        char f[64];
+        snprintf(f, sizeof f, "/proc/%d", (int)from);
+        struct stat st;
+        if (stat(f, &st) < 0 && errno == ENOENT) {
+            int n = 0;
+            struct unit *w = NULL;
+            for (int i = 0; i < MAX_UNITS; i++) {
+                struct unit *v = &units[i];
+                if (v->used && v->kind == K_SERVICE && v->cfg.type == SD_NOTIFY && (v->phase == P_PRE || v->phase == P_MAIN))
+                    n++, w = v;
+            }
+            if (n == 1)
+                u = w;
+        }
     }
     if (!u) {
         if (verbose)

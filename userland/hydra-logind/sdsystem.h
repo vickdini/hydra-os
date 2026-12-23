@@ -349,6 +349,7 @@ static int sys_condition(const char *k, const char *v) {
  * docs/systemd-system-units.md, not forked)) */
 #define SD_MAXGROUPS 1024
 struct sys_exec {
+    int no_private_tmp; /* (review 2: a stop command's private /tmp did not pass the checks) */
     int set_ids;
     uid_t uid;
     gid_t gid;
@@ -521,9 +522,10 @@ static int sys_make_private_tmp(struct unit *u) {
 
 /* The mount namespace for PrivateTmp=, ProtectSystem=, ProtectHome=, ReadOnlyPaths=,
  * ReadWritePaths=, InaccessiblePaths=. 0, or -1 (said in the log). */
-static int sys_namespace(const struct unit *u) {
+static int sys_namespace(const struct unit *u, const struct sys_exec *x) {
     const struct unitcfg *c = &u->cfg;
-    if (!c->private_tmp && !c->protect_system && !c->protect_home && !c->read_only_paths.n && !c->read_write_paths.n &&
+    int private_tmp = c->private_tmp && !x->no_private_tmp;
+    if (!private_tmp && !c->protect_system && !c->protect_home && !c->read_only_paths.n && !c->read_write_paths.n &&
         !c->inaccessible_paths.n)
         return 0;
     if (unshare(CLONE_NEWNS) < 0) {
@@ -574,7 +576,9 @@ static int sys_namespace(const struct unit *u) {
         }
     }
     /* PrivateTmp= (after ProtectSystem=: the private directories stay writable) */
-    if (c->private_tmp) {
+    if (c->private_tmp && x->no_private_tmp)
+        child_say(u, "PrivateTmp=: its directories did not pass the checks: this stop command runs with the system's /tmp");
+    if (private_tmp) {
         for (int w = 0; w < 2; w++) {
             char d[400], t[420];
             private_tmp_dir(u, w, d, sizeof d);
@@ -653,7 +657,7 @@ static int caps_set(unsigned long long eff, unsigned long long perm, unsigned lo
 static int sys_child_setup(const struct unit *u, const struct sys_exec *x, int flags) {
     const struct unitcfg *c = &u->cfg;
     int full = flags & SD_EXEC_FULLPRIV;
-    if (!full && sys_namespace(u) < 0 && sandbox_strict) {
+    if (!full && sys_namespace(u, x) < 0 && sandbox_strict) {
         child_say(u, "Sandboxing=strict: not started without its sandbox");
         return 226; /* EXIT_NAMESPACE */
     }
@@ -762,19 +766,28 @@ static int sys_make_dirs(struct unit *u, const struct sys_exec *x) {
 
 /* Removes `name` (in directory `dfd`) and all below it, never through a link: a link is
  * itself removed, not what it points at (w25-s review 1) */
-static void rm_tree_at(int dfd, const char *name, int depth) {
+static void rm_tree_at(int dfd, const char *name, int depth, dev_t *root_dev) {
     int fd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ENOTDIR || errno == ELOOP)
             unlinkat(dfd, name, 0);
         return;
     }
+    /* (review 2: the tree's own file system only: a directory mounted below is left, with
+     * what is in it) */
+    struct stat st;
+    if (fstat(fd, &st) < 0 || (depth > 0 && st.st_dev != *root_dev)) {
+        close(fd);
+        return;
+    }
+    if (depth == 0)
+        *root_dev = st.st_dev;
     DIR *d = depth < 16 ? fdopendir(fd) : NULL;
     if (d) {
         struct dirent *e;
         while ((e = readdir(d)))
             if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
-                rm_tree_at(dirfd(d), e->d_name, depth + 1);
+                rm_tree_at(dirfd(d), e->d_name, depth + 1, root_dev);
         closedir(d);
     } else
         close(fd);
@@ -782,7 +795,27 @@ static void rm_tree_at(int dfd, const char *name, int depth) {
 }
 
 static void rm_tree(const char *p, int depth) {
-    rm_tree_at(AT_FDCWD, p, depth);
+    dev_t dev = 0;
+    rm_tree_at(AT_FDCWD, p, depth, &dev);
+}
+
+/* Unit `u`'s private /tmp directories removed: only what the manager made (a link goes
+ * itself, a directory that is not root's 0700 stays, logged). At its stop, and at a start
+ * that is no restart (review 2: one left by a crash or a reboot is not used again). */
+static void sys_drop_private_tmp(struct unit *u) {
+    for (int w = 0; w < 2; w++) {
+        char d[400];
+        private_tmp_dir(u, w, d, sizeof d);
+        struct stat st;
+        if (lstat(d, &st) < 0)
+            continue;
+        if (S_ISLNK(st.st_mode))
+            unlink(d);
+        else if (priv_dir_ok(d, 0) == 0)
+            rm_tree(d, 0);
+        else
+            ulog(u, "PrivateTmp=: %s is not the manager's: left as it is", d);
+    }
 }
 
 /* At the end of unit `u`: RuntimeDirectory= (unless preserved) and the private /tmp go. */
@@ -794,22 +827,12 @@ static void sys_remove_dirs(struct unit *u, int restarting) {
             if (!strstr(u->cfg.dirs[0].v[i], ".."))
                 rm_tree(p, 0);
         }
-    if (u->cfg.private_tmp && !restarting)
-        for (int w = 0; w < 2; w++) {
-            char d[400];
-            private_tmp_dir(u, w, d, sizeof d);
-            /* (only what the manager made: a link goes itself, a directory that is not
-             * root's 0700 stays, logged) */
-            struct stat st;
-            if (lstat(d, &st) < 0)
-                continue;
-            if (S_ISLNK(st.st_mode))
-                unlink(d);
-            else if (priv_dir_ok(d, 0) == 0)
-                rm_tree(d, 0);
-            else
-                ulog(u, "PrivateTmp=: %s is not the manager's: left as it is", d);
-        }
+    if (u->cfg.private_tmp) {
+        /* (kept for the restart; begin_start wipes what a stop did not: review 2) */
+        u->priv_kept = restarting;
+        if (!restarting)
+            sys_drop_private_tmp(u);
+    }
 }
 
 /* The sandboxing directives unit `u` asks for that are not enforced (DynamicUser='s

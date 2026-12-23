@@ -125,6 +125,14 @@ mkdir -p $D || fail "cannot create $D"
     echo "# Hydra (25-S, tools/services/install-services.sh): packages it installed"
     { sed -n 's/^package //p' $REC 2>/dev/null; for p in $need; do echo "$p"; done; } | sort -u | sed 's/^/package /'
 } >$REC.new && mv $REC.new $REC || fail "cannot write $REC"
+# (review 2: after apt, the record keeps only what is installed: a package apt did not
+# install, after a failure, is not in it)
+refilter() {
+    {
+        echo "# Hydra (25-S, tools/services/install-services.sh): packages it installed"
+        for p in $(sed -n 's/^package //p' $REC 2>/dev/null); do installed "$p" && echo "package $p"; done
+    } >$REC.new && mv $REC.new $REC
+}
 
 if [ -n "$need" ]; then
     say "updating the package lists"
@@ -136,8 +144,10 @@ if [ -n "$need" ]; then
     # shellcheck disable=SC2086
     apt-get install -y --no-install-recommends $need >"$T/apt.log" 2>&1 || {
         tail -8 "$T/apt.log"
+        refilter
         fail "apt-get install $need"
     }
+    refilter
     for p in $need; do installed "$p" || fail "$p not installed"; done
 elif [ -n "$want" ]; then
     say "installed already:$(printf ' %s' $want)"

@@ -45,7 +45,9 @@ system bus and hydra-logind, in the background, under a small supervisor like hy
 (restart with a doubling wait, up to 60 s; an exit with status 0 ends it). The
 supervisor starts nothing if `/usr/libexec/hydra-systemd-user` is missing or
 `/etc/hydra/systemd-system.conf` says `Manager=off` (that line alone, spaces around it
-allowed; the manager reads the file the same way). One supervisor at a time: it holds
+allowed; the manager reads the file the same way). The line must be exact: `Manager=off`,
+`Manager=on` or `Manager=auto`, no comment after it on the same line (`Manager=off # x`
+counts as no setting, i.e. auto); comments go on lines of their own. One supervisor at a time: it holds
 `flock` on `/run/hydra-systemd/supervisor.lock` while it and its manager run (the manager
 inherits it; its services do not), so `hydra-session --start-systemd-system` during the
 boot's wait for the login screen, or from `install-services.sh`, starts no second one.
@@ -204,7 +206,7 @@ in the child before `execve`):
 | `NoNewPrivileges=` | `prctl(PR_SET_NO_NEW_PRIVS)` |
 | `CapabilityBoundingSet=`, `AmbientCapabilities=` | `prctl(PR_CAPBSET_DROP)`; `PR_CAP_AMBIENT_RAISE` with `PR_SET_KEEPCAPS` across `User=`. If the kernel refuses a step, it is logged as not enforced |
 | `User=`, `Group=`, `SupplementaryGroups=` | `initgroups`/`setgroups`, `setresgid`, `setresuid` |
-| `PrivateTmp=` | a private mount namespace with its own `/tmp` and `/var/tmp`: `/run/hydra-systemd/private-tmp/UNIT/tmp` and `/var/lib/hydra-systemd/private-var-tmp/UNIT/tmp` (mode 1777, in root's 0700 directories, never in the world-writable `/tmp`, where anyone could plant a link or a directory of their own under the name; a name that is a link, someone else's or writable by others keeps the unit from starting, logged), shared by the unit's processes, removed at stop without following links |
+| `PrivateTmp=` | a private mount namespace with its own `/tmp` and `/var/tmp`: `/run/hydra-systemd/private-tmp/UNIT/tmp` and `/var/lib/hydra-systemd/private-var-tmp/UNIT/tmp` (mode 1777, in root's 0700 directories, never in the world-writable `/tmp`, where anyone could plant a link or a directory of their own under the name; a name that is a link, someone else's or writable by others keeps the unit from starting, logged), shared by the unit's processes, removed at stop without following links or crossing into another file system, made afresh at each start that is no restart (one left by a crash or reboot is wiped); `ExecStop=`/`ExecStopPost=` still run when the checks fail, with the system's `/tmp` (logged) |
 | `ProtectSystem=yes/full/strict` | read-only bind mounts of `/usr`, `/boot`, `/efi` (`yes`), plus `/etc` (`full`), or of `/` except `/dev`, `/proc`, `/sys`, `/run`, `/tmp`, `/var/tmp`, the unit's own directories and `ReadWritePaths=` (`strict`) |
 | `ProtectHome=yes/read-only/tmpfs` | an empty tmpfs (`yes`, `tmpfs`) or a read-only bind over `/home`, `/root`, `/run/user` |
 | `ReadOnlyPaths=`, `ReadWritePaths=`, `InaccessiblePaths=` | bind mounts; inaccessible directories get an empty mode-0 tmpfs |
@@ -251,7 +253,10 @@ not seen as a failed start, `STATUS=` text, and `MAINPID=` changes.
 
 A datagram counts only for the service its sender belongs to (its main or control
 process, a process below them, or one in its cgroup); one from any other process, or
-without credentials, is dropped. The socket is open to every user, as systemd's.
+without credentials, is dropped. A sender that is already gone when the datagram is read
+(`systemd-notify --ready` from a script, which then exits) cannot be placed: its
+datagram counts for the one notify service waiting for its start, if there is exactly one,
+else it is dropped. The socket is open to every user, as systemd's.
 
 Unconnected Unix datagrams in lx-ipc (a bound `SOCK_DGRAM` socket with an inbox;
 `sendto`/`sendmsg` with an address, resolved by the kernel in the sender's file context as
