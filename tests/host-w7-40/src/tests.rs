@@ -268,8 +268,8 @@ fn identity_round_trips() {
     // (wave13 13-C: 33 is /proc/<pid>/io now)
     // (wave16 GD: 49 is /proc/partitions now)
     // (w22-s: 62 is /proc/bus/input/devices now)
-    // (w25-s: 63 with 0 or 1 is /proc/sys/kernel/{hostname,domainname} now; 63 with 2 nothing)
-    for id in [[63, 2, 0, 0], [47, 0, 0, 0], [34, 1, 0, 0], [99, 1, 0, 0], [16, 0, 0, 1], [16, 1 << 31, 0, 1], [16, 5, 1 << 31, 1], [13, 16, 0, 0], [48, 0, 3, 1]] {
+    // (w25-s: 63 with 0 or 1 is /proc/sys/kernel/{hostname,domainname} now; 63 with 2 nothing; w26-k: 63 with 2 is /proc/sys/net/ipv4/ip_forward, 3 nothing)
+    for id in [[63, 3, 0, 0], [47, 0, 0, 0], [34, 1, 0, 0], [99, 1, 0, 0], [16, 0, 0, 1], [16, 1 << 31, 0, 1], [16, 5, 1 << 31, 1], [13, 16, 0, 0], [48, 0, 3, 1]] {
         assert_eq!(path::of_ident(id), None, "{:?}", id);
     }
 }
@@ -341,8 +341,15 @@ fn classify_wave11_files_dirs_and_links() {
     assert_eq!(p("12/cwd"), Target::Link(Who::Pid(12), Link::Cwd));
     assert_eq!(p("12/root"), Target::Link(Who::Pid(12), Link::Root));
     assert_eq!(p("12/root/"), Target::Through(Who::Pid(12), Link::Root, 7)); // (wave13 GKW)
-    assert_eq!(p("self/ns/mnt"), Target::Link(Who::Caller, Link::Ns(2)));
-    assert_eq!(p("self/ns/pid_for_children"), Target::Link(Who::Caller, Link::Ns(5)));
+    assert_eq!(p("self/ns/mnt"), Target::Link(Who::Caller, Link::Ns(2, 0)));
+    assert_eq!(p("self/ns/pid_for_children"), Target::Link(Who::Caller, Link::Ns(5, 0)));
+    // w26-k: a thread's namespaces, descriptors and links
+    assert_eq!(p("self/task/9/ns/net"), Target::Link(Who::Caller, Link::Ns(path_ns("net"), 9)));
+    assert_eq!(p("12/task/13/fd"), Target::Dir(Dir::Fd(Who::Pid(12))));
+    assert_eq!(p("12/task/13/fd/4"), Target::Link(Who::Pid(12), Link::Fd(4)));
+    assert_eq!(p("12/task/13/cwd"), Target::Link(Who::Pid(12), Link::Cwd));
+    assert_eq!(p("12/task/0/fd"), Target::Missing);
+    assert_eq!(p("12/task/13/fd/4/x"), Target::Through(Who::Pid(12), Link::Fd(4), 15)); // (a walk through the link)
     assert_eq!(p("self/fdinfo/7"), Target::File(File::FdInfo { who: Who::Caller, fd: 7 }));
     assert_eq!(p("self/auxv"), f(Who::Caller, PidFile::Auxv));
     assert_eq!(p("self/cgroup"), f(Who::Caller, PidFile::Cgroup));
@@ -418,7 +425,7 @@ fn wave11_identities_round_trip() {
         assert_eq!(path::of_ident(id), None, "{:?}", d);
     }
     // directories of no process, thread 0, a static index past the end, file codes
-    for id in [[65, 0, 0, 1], [67, 5, 0, 1], [71, n as u64, 0, 0], [74, 6, 0, 0], [75, 0, 0, 0], [16, 5, 0, 1], [63, 0, 0, 0]] {
+    for id in [[65, 0, 0, 1], [67, 5, 0, 1], [71, n as u64, 0, 0], [74, path::NAMED_DIRS.len() as u64, 0, 0], /* w26-k: past the end */ [75, 0, 0, 0], [16, 5, 0, 1], [63, 0, 0, 0]] {
         assert_eq!(path::dir_of_ident(id), None, "{:?}", id);
     }
     assert_eq!(path::dir_tail(Dir::Root), "");
@@ -553,15 +560,22 @@ fn components_reject_dotdot() {
     assert_eq!(path::components(b""), Some(Vec::new()));
 }
 
+fn path_ns(n: &str) -> u8 {
+    crate::proto::LX_PX_NS_NAMES.iter().position(|k| *k == n).unwrap() as u8
+}
+
 #[test]
 fn inode_numbers_are_stable_and_distinct() {
     let a = path::ino_of(1, b"uptime");
     assert_eq!(a, path::ino_of(1, b"uptime"));
     assert_ne!(a, path::ino_of(1, b"loadavg"));
     assert_ne!(a, path::ino_of(2, b"uptime"));
-    for t in [&b""[..], b"x", b"self/stat"] {
+    for t in [&b"x"[..], b"self/stat"] {
         assert!(path::ino_of(1, t) >= 2);
     }
+    // (w26-k: the root is PROC_ROOT_INO, 1, as runc 1.4 checks)
+    assert_eq!(path::ino_of(1, b""), 1);
+    assert_eq!(path::ino_of(1, b"/"), 1);
 }
 
 #[test]

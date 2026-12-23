@@ -1211,6 +1211,12 @@ pub mod compat {
         }
 
         pub mod ns {
+            /// w26-k review 2: *stub* (no thread has a mount namespace of its own).
+            pub fn thread_reroot(_ns: u64, _old: (u64, usize), _new: (u64, usize)) {}
+            /// w26-k review 1: *stub* no thread has a mount namespace of its own.
+            pub fn thread_mnt(_tid: u64, _wait: bool) -> Result<Option<(u64, u64, usize)>, ()> {
+                Ok(None)
+            }
             pub fn net_isolated() -> bool {
                 crate::fake::NET_ISOLATED.load(core::sync::atomic::Ordering::Acquire)
             }
@@ -1227,6 +1233,10 @@ pub mod compat {
             }
             pub fn net_id() -> u64 {
                 if net_isolated() { 4026532300 } else { 0 }
+            }
+            /// *stub* w26-k: a thread's own network namespace: `Some(None)` (none; never busy).
+            pub fn thread_net_try(_tid: u64) -> Option<Option<u64>> {
+                Some(None)
             }
             pub fn ipc_ns() -> u64 {
                 crate::fake::IPC_NS.load(core::sync::atomic::Ordering::Acquire)

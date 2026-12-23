@@ -1841,6 +1841,7 @@ impl Scheduler {
         // wave16 GS begin: its numbers in the PID namespaces it is in, then the tid words
         // (the creator's view where the creator reads it, the child's own in the child's)
         let (seen_by_creator, own) = crate::compat::linux::ns::on_spawn(child_id.0, child_tgid, parent_tgid, flags);
+        crate::compat::linux::ns::inherit_thread_net(parent_tid, child_id.0, child_tgid, flags); // w26-k
         if deferred_settid {
             let p = (flags & CLONE_PARENT_SETTID != 0 && ptid != 0).then_some((ptid, seen_by_creator as i32));
             let c = (flags & CLONE_CHILD_SETTID != 0 && ctid != 0 && flags & CLONE_VM != 0).then_some((ctid, own as i32));

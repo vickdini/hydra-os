@@ -242,6 +242,13 @@ pub fn mount(t: &mut MntTable, src: Result<&Loc, i64>, target: &Loc, fs: Option<
     }
     if flags & MS_BIND != 0 {
         let s = src?;
+        // w26-k: /dev/null bound on a file below a proc mount (runc masks /proc/kcore,
+        // /proc/keys, ... so): lx-proc's empty file `/proc/.null`, served by name (the walk
+        // has no object there to bind on; such a target is located as a directory)
+        if !s.is_dir && (s.path == "/dev/null" || s.path.ends_with("/dev/null")) && below_proc(t, target) {
+            t.push(new_mount(target.mnt, target, 0, MK_NAMED, 0, per, "devtmpfs", "udev", Some(PROC_NULL)));
+            return Ok(Done::default());
+        }
         if s.is_dir != target.is_dir {
             return Err(ENOTDIR);
         }
@@ -282,6 +289,14 @@ pub fn mount(t: &mut MntTable, src: Result<&Loc, i64>, target: &Loc, fs: Option<
     }
     let fs = fs.ok_or(EFAULT)?;
     let source_name = source_name.unwrap_or(fs);
+    // w26-k: a tmpfs on a directory below a proc mount (runc masks /proc/asound, /proc/scsi
+    // so, and a file below one, which a /dev/null bind cannot cover here): lx-proc's empty
+    // directory `/proc/.empty`, served by name as a bind below /proc is (a tree mount there
+    // has no object to be on: the walk would give up on the whole table)
+    if matches!(fs, "tmpfs" | "ramfs") && below_proc(t, target) {
+        t.push(new_mount(target.mnt, target, 0, MK_NAMED, 0, per, fs, source_name, Some(PROC_EMPTY)));
+        return Ok(Done::default());
+    }
     match fs {
         "tmpfs" | "ramfs" => {
             let (mode, uid, gid) = tmpfs_options(data, ids.0, ids.1);
@@ -297,6 +312,16 @@ pub fn mount(t: &mut MntTable, src: Result<&Loc, i64>, target: &Loc, fs: Option<
         _ => return Err(ENODEV),
     }
     Ok(Done::default())
+}
+
+/// w26-k: lx-proc's empty directory, what a tmpfs mounted below /proc shows.
+pub const PROC_EMPTY: &str = "/proc/.empty";
+/// w26-k: lx-proc's empty file, what /dev/null bound on a file below /proc shows.
+pub const PROC_NULL: &str = "/proc/.null";
+
+/// w26-k: whether `target` is a place below a proc mount located by its path only.
+fn below_proc(t: &MntTable, target: &Loc) -> bool {
+    target.ino == 0 && t.get(target.mnt).is_some_and(|m| m.kind == MK_NAMED && m.serves.as_deref().is_some_and(|s| s == "/proc" || s.starts_with("/proc/")))
 }
 
 /// `umount2(2)` on the located target (flags checked by the caller).

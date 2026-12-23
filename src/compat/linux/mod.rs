@@ -527,6 +527,12 @@ pub(crate) fn dispatch_checked(frame: &mut SyscallFrame) -> i64 {
             if let Err(e) = landlock::check_mount() {
                 return e;
             }
+            // (w26-k: a plain open_tree of a path is an O_PATH openat, forwarded as one)
+            if num == 428 {
+                if let Some(r) = mount::open_tree_plain(frame, arg0, arg1, arg2) {
+                    return r;
+                }
+            }
             return mount::dispatch_new(num, [arg0, arg1, arg2, arg3, arg4, arg5]);
         }
         // statmount, listmount
@@ -1777,12 +1783,20 @@ pub(crate) fn dispatch_checked(frame: &mut SyscallFrame) -> i64 {
             if flags & !MFD_ALL_FLAGS != 0 {
                 return -EINVAL;
             }
+            // (w26-k review 2: MFD_EXEC with MFD_NOEXEC_SEAL contradict each other, as Linux)
+            if flags & 0x0018 == 0x0018 {
+                return -EINVAL;
+            }
             let name = match read_user_string(name_ptr) {
                 Some(n) if n.len() <= 249 => n,
                 Some(_) => return -EINVAL,
                 None => return -EFAULT,
             };
             let memfd = MemFd::new(&name);
+            // w26-k (review 1): MFD_NOEXEC_SEAL: a memfd that is never run
+            if flags & 0x0008 != 0 {
+                memfd.lock().noexec = true;
+            }
             let desc = crate::fs::FileDescriptor::MemFd {
                 memfd,
                 flags: 2, // O_RDWR

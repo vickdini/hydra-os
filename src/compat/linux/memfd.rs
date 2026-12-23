@@ -78,6 +78,9 @@ pub struct MemFd {
     pub cursor: usize,
     /// Bitmask of active file seals (`F_SEAL_*`).
     pub seals: u32,
+    /// w26-k (review 1): made with `MFD_NOEXEC_SEAL`: never run (`execve` fails with EACCES,
+    /// as Linux's mode 0666 with `F_SEAL_EXEC`).
+    pub noexec: bool,
 }
 
 impl MemFd {
@@ -95,6 +98,7 @@ impl MemFd {
             size: 0,
             cursor: 0,
             seals: 0,
+            noexec: false,
         }))
     }
 

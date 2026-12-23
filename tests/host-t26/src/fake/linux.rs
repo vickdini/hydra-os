@@ -395,6 +395,33 @@ pub mod ns {
     pub fn write_file(_rest: &str, buf: &[u8]) -> i64 {
         buf.len() as i64
     }
+    // w26-k: *stub* namespace pins (bind mounts of namespace files): none on the host
+    pub fn ns_ino_of_rest(_rest: &str) -> Option<u64> {
+        Some(4026531840)
+    }
+    /// w26-k review 2: as the kernel's (no thread has a mount namespace of its own here).
+    pub fn live_mntns() -> Vec<u64> {
+        let set: alloc::collections::BTreeSet<u64> = super::proc::PROCS.lock().values().filter(|p| !p.zombie).map(|p| p.ns.mnt).collect();
+        set.into_iter().collect()
+    }
+    /// w26-k review 1: *stub* no thread has a mount namespace of its own.
+    pub fn thread_mnt(_tid: u64, _wait: bool) -> Result<Option<(u64, u64, usize)>, ()> {
+        Ok(None)
+    }
+    /// w26-k review 1: as the kernel's.
+    pub fn names_kernel_number(rest: &str) -> bool {
+        rest.split('/').next().unwrap_or("").parse::<u64>().is_ok_and(|n| n >= 1 << 40)
+    }
+    pub fn pin_path(_rest: &str) -> Option<String> {
+        None
+    }
+    pub fn any_pins() -> bool {
+        false
+    }
+    pub fn pin_of_path(_p: &str) -> Option<u64> {
+        None
+    }
+    pub fn pins_sweep(_held: &alloc::collections::BTreeSet<u64>) {}
 }
 
 // --------------------------------------------------------------------- pty

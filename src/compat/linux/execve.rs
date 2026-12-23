@@ -503,6 +503,13 @@ pub fn sys_execve(frame: &mut SyscallFrame, fpu: *mut FpuState, dirfd: i64, path
         Ok(e) => e,
         Err(e) => return e,
     };
+    // w26-k: a memfd run by its descriptor (runc's sealed copy of itself)
+    if let Some(r) = memfd_exec(dirfd, &path, flags, &argv, &envp) {
+        return match r {
+            Ok(ready) => commit(frame, fpu, ready),
+            Err(e) => e,
+        };
+    }
     // wave7 G7-5 begin: the front half by the services
     // wave24 24-O: a plan whose program or interpreter was replaced by a newer object of the
     // same number (ESTALE) is asked for again; then ENOENT, as for a file unlinked meanwhile
@@ -536,6 +543,66 @@ pub fn sys_execve(frame: &mut SyscallFrame, fpu: *mut FpuState, dirfd: i64, path
         Err(e) => e,
     }
 }
+
+// w26-k begin
+/// The memfd an exec names, if it names one: `execveat(fd, "", AT_EMPTY_PATH)` of a memfd,
+/// or `/proc/self/fd/N` (`thread-self` too) of one (runc 1.4 runs `runc init` from a sealed
+/// memfd copy of itself). `None`: another program (the usual ways).
+fn memfd_exec(dirfd: i64, path: &[u8], flags: u64, argv: &[Vec<u8>], envp: &[Vec<u8>]) -> Option<Result<Ready, i64>> {
+    let fd = if path.is_empty() {
+        if flags & AT_EMPTY_PATH == 0 {
+            return None;
+        }
+        usize::try_from(dirfd).ok()?
+    } else {
+        let rest = core::str::from_utf8(path).ok()?.strip_prefix("/proc/")?;
+        let (who, n) = rest.split_once("/fd/")?;
+        if who != "self" && who != "thread-self" {
+            return None;
+        }
+        n.parse::<usize>().ok()?
+    };
+    let memfd = crate::task::with_current_fds_mut(|f| match f.get(fd) {
+        Some(crate::fs::FileDescriptor::MemFd { memfd, .. }) => Some(memfd.clone()),
+        _ => None,
+    })?;
+    // (review 1: one made with MFD_NOEXEC_SEAL is never run; under app control (access
+    // policies), whose rules name programs by their files, a memfd is not run either: a copy
+    // in memory would get round them. As on Linux, Landlock's and fanotify's rules, which
+    // name files in the tree, do not reach a memfd.)
+    if memfd.lock().noexec {
+        return Some(Err(EACCES));
+    }
+    if (super::abac::active() || super::abac::apps_active()) && super::abac::applies_to_current() {
+        return Some(Err(EACCES));
+    }
+    Some(memfd_load(memfd, argv, envp))
+}
+
+/// Loads the ELF program in `memfd` (no set-ID bits, no file capabilities: a memfd has none).
+fn memfd_load(memfd: Arc<spin::Mutex<super::memfd::MemFd>>, argv: &[Vec<u8>], envp: &[Vec<u8>]) -> Result<Ready, i64> {
+    let (head, len, name) = {
+        let mut m = memfd.lock();
+        let len = m.size();
+        let mut head = alloc::vec![0u8; len.min(64 * 1024)];
+        let n = m.read_at(0, &mut head);
+        head.truncate(n);
+        (head, len as u64, m.name.clone())
+    };
+    if parse_shebang(&head).is_some() {
+        return Err(ENOEXEC); // (a script in a memfd: not run here)
+    }
+    let far_interp = crate::task::exec::load_far_interp(&head, &mut |off, l| {
+        let mut b = alloc::vec![0u8; l as usize];
+        let n = memfd.lock().read_at(off as usize, &mut b);
+        b.truncate(n);
+        Ok(b)
+    })?;
+    let obj: Arc<dyn crate::memory::vm::MappedObject> = memfd.clone();
+    let lv = Level { source: crate::task::exec::ElfSource { head, len, obj, far_interp }, set_uid: None, set_gid: None, file_caps: None, caps_secure: false, ino: 0 };
+    load(lv, alloc::format!("/memfd:{} (deleted)", name), argv.to_vec(), envp, false, None, 0)
+}
+// w26-k end
 
 /// The kernel's own front half: resolves the program (and `#!` interpreters) itself, then
 /// [`level`] and [`load`].

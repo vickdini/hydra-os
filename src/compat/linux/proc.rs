@@ -486,6 +486,7 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     crate::lx::proc::clear_approval(tid);
     crate::lx::magic::forget_thread(tid); // wave13 GKW: its magic-link marks and kept texts
     crate::personality::mac_workq::thread_gone(pid, tid); // wave15 GO: a workqueue worker ends
+    super::ns::thread_gone(tid); // w26-k: its own network namespace
     let mut procs = PROCS.lock();
     let (ppid, now_zombie) = match procs.get_mut(&pid) {
         Some(p) => {
@@ -533,7 +534,7 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     // wave7 G7-3 end
     // wave13 GFX: the last live process of a network namespace no jail holds: its stack goes
     let net = procs.get(&pid).map_or(0, |p| p.ns.net);
-    if net != 0 && !procs.values().any(|p| !p.zombie && p.ns.net == net) && !crate::personality::fbsd_jail::holds_net(net) {
+    if net != 0 && !procs.values().any(|p| !p.zombie && p.ns.net == net) && !crate::personality::fbsd_jail::holds_net(net) && !super::ns::net_held_extra(net) {
         super::ns::note_netns_gone(net);
     }
     super::locks::process_exited(pid);
@@ -710,6 +711,11 @@ impl Process {
     /// Thread IDs (`tid`) of every live thread.
     pub fn thread_ids(&self) -> Vec<u64> {
         self.threads.keys().copied().collect()
+    }
+
+    /// w26-k: whether `tid` is one of its live threads.
+    pub fn has_thread(&self, tid: u64) -> bool {
+        self.threads.contains_key(&tid)
     }
 }
 
@@ -1831,7 +1837,10 @@ pub fn oom_file_text(pid: u64, file: &str) -> Option<alloc::string::String> {
 /// # Returns
 /// Bytes accepted, or a negative errno.
 pub fn write_oom_score_adj(pid: u64, buf: &[u8]) -> i64 {
-    let Ok(value) = core::str::from_utf8(buf).unwrap_or("").trim().parse::<i32>() else { return EINVAL };
+    // (w26-k: the text ends at a NUL, as Linux's zero-filled copy does: runc's nsexec writes
+    // its netlink attribute with the terminator, "0\0")
+    let text = buf.split(|&b| b == 0).next().unwrap_or(&[]);
+    let Ok(value) = core::str::from_utf8(text).unwrap_or("").trim().parse::<i32>() else { return EINVAL };
     if !(-1000..=1000).contains(&value) {
         return EINVAL;
     }

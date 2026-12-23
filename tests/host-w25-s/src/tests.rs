@@ -32,8 +32,8 @@ fn modes_writes_and_identities() {
         assert_eq!(id[0], 63);
         assert_eq!(of_ident(id), Some((f, 0)));
     }
-    // an identity that names neither
-    assert_eq!(of_ident([63, 2, 0, 0]), None);
+    // an identity that names neither (w26-k: [63, 2, 0, 0] is ip_forward now)
+    assert_eq!(of_ident([63, 3, 0, 0]), None);
     // the other files keep their codes
     assert_eq!(ident(File::MaxUserNs, 0)[0], 15);
     assert_eq!(ident(File::InputDevices, 0)[0], 62);

@@ -504,18 +504,10 @@ impl PseudoFile {
                 // them (programs compare them to tell namespaces apart)
                 statbuf.st_mode = S_IFREG | 0o444;
                 statbuf.st_size = 0;
-                if let Some((who, kind)) = rest.split_once("/ns/") {
-                    // (wave17 G17-A: inward; one outside the caller's view has no inode)
-                    let pid = if who == "self" || who == "thread-self" {
-                        super::proc::current_ids().1
-                    } else {
-                        let view = crate::lx::procview::ProcView::current();
-                        who.parse().ok().and_then(|n| view.inward_with(|| super::proc::PROCS.lock(), n)).unwrap_or(0)
-                    };
-                    if let Some(ino) = super::ns::ns_ino_of(pid, kind) {
-                        statbuf.st_ino = ino;
-                        statbuf.st_dev = 4;
-                    }
+                // (w26-k: a thread's and a pinned namespace's too: `ns::ns_ino_of_rest`)
+                if let Some(ino) = super::ns::ns_ino_of_rest(rest) {
+                    statbuf.st_ino = ino;
+                    statbuf.st_dev = 4;
                 }
             }
             _ => {

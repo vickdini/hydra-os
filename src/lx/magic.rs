@@ -257,6 +257,16 @@ fn named(path: String, ctx: (u64, u64, usize), desc: &FileDescriptor) -> Obj {
 }
 // wave16 GS end
 
+/// w26-k: a /proc snapshot's name with its process number (the caller's view) as the
+/// system-wide one; unchanged when it names no process or the caller sees no such one.
+fn snapshot_name_inward(p: String) -> String {
+    let Some((pid, r)) = super::magic_rules::proc_pid_in(&p) else { return p };
+    match crate::lx::procview::ProcView::current().inward_with(|| crate::compat::linux::proc::PROCS.lock(), pid) {
+        Some(sys) if sys != pid => alloc::format!("{}{}{}", &p[..r.start], sys, &p[r.end..]),
+        _ => p,
+    }
+}
+
 /// What link `obj` of process `pid` names.
 fn object(pid: u64, obj: u64) -> Result<Obj, i64> {
     let ctx = ctx_of(pid).ok_or(ESRCH)?;
@@ -285,6 +295,11 @@ fn object(pid: u64, obj: u64) -> Result<Obj, i64> {
                     let sock = d.as_server().is_some_and(|o| matches!(o.kind(), crate::ipc::protocol::LX_OBJ_KIND_UNIX | crate::ipc::protocol::LX_OBJ_KIND_INET | crate::ipc::protocol::LX_OBJ_KIND_NETLINK | crate::ipc::protocol::LX_OBJ_KIND_PACKET /* wave15 GE */ | crate::ipc::protocol::LX_OBJ_KIND_BT /* w24-t */));
                     // (a /proc snapshot too: lx-proc opens its file again)
                     if p.starts_with('/') && !sock {
+                        // (w26-k: lx-proc names its snapshot by the opener's number of the
+                        // process, the caller's view: as the system-wide one here, as
+                        // `named` and the walk take it; runc's init, process 1 of its PID
+                        // namespace, re-opens /proc/1/setgroups so)
+                        let p = if d.proc_ident().is_some() { snapshot_name_inward(p) } else { p };
                         Ok(named(p, ctx, &desc))
                     } else {
                         Ok(Obj::Anon(desc))
@@ -448,14 +463,24 @@ fn follow_inner(c: &LxCall, redir: (u64, u64), kpath: Option<&[u8]>) -> Result<F
             257 => c.args[2],
             _ => return Err(EINVAL),
         } as u32;
-        let name = crate::ipc::protocol::LX_PX_NS_NAMES.get((obj >> 8) as usize).ok_or(EINVAL)?;
+        let name = crate::ipc::protocol::LX_PX_NS_NAMES.get(((obj >> 8) & 0xFF) as usize).ok_or(EINVAL)?;
+        // w26-k: a thread's (`task/<tid>/ns/<kind>`: the thread's number as the caller wrote it)
+        let tid = (obj >> 16) & 0xFF_FFFF;
         // (review: a process the caller cannot see has no number to name it by)
         let shown = crate::lx::procview::ProcView::current().outward_with(|| crate::compat::linux::proc::PROCS.lock(), pid); // wave17 G17-A: outward
         if shown == 0 {
             return Err(ENOENT);
         }
-        let path = alloc::format!("/proc/{}/ns/{}", shown, name);
-        let d = FileDescriptor::File { path, cursor: crate::fs::FileCursor::new(0), readable: true, writable: false, append: false, shown: None, node: 0 };
+        let path = if tid != 0 { alloc::format!("/proc/{}/task/{}/ns/{}", shown, tid, name) } else { alloc::format!("/proc/{}/ns/{}", shown, name) };
+        // w26-k: a network namespace file keeps the namespace it names now (`ns::NETREF_BASE`),
+        // shown by the name it was opened by
+        let who = if tid != 0 { crate::lx::procview::ProcView::current().inward_with(|| crate::compat::linux::proc::PROCS.lock(), tid).unwrap_or(0) } else { pid };
+        let held = (*name == "net" && pid < crate::compat::linux::ns::PIN_BASE).then(|| crate::compat::linux::ns::net_ref(who)).flatten();
+        let (path, shown) = match held {
+            Some(r) => (alloc::format!("/proc/{}/ns/net", r), Some(path)),
+            None => (path, None),
+        };
+        let d = FileDescriptor::File { path, cursor: crate::fs::FileCursor::new(0), readable: true, writable: false, append: false, shown, node: 0 };
         return Ok(Follow::Answer(crate::compat::linux::vfs::install(d, flags).map_or_else(|e| e, |fd| fd as i64)));
     }
     let Some(pi) = path_arg(c.nr) else { return Err(EINVAL) };

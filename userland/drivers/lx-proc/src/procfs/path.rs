@@ -107,6 +107,9 @@ pub enum File {
     /// w25-s: `/proc/sys/kernel/hostname` (`false`) and `domainname` (`true`): the caller's
     /// UTS names (0644: written through the kernel's mechanism, `CAP_SYS_ADMIN`).
     Uts(bool),
+    /// w26-k: `/proc/sys/net/ipv4/ip_forward` of the caller's network namespace (0644: written
+    /// through the kernel's mechanism, `CAP_NET_ADMIN`).
+    IpForward,
     /// wave11 GP: `/proc/<who>/fdinfo/<fd>` (the `ptrace` read rule).
     FdInfo {
         /// The process.
@@ -132,7 +135,7 @@ impl File {
         match self {
             File::Pid { file: PidFile::Environ | PidFile::Auxv | PidFile::Io, .. } => 0o400,
             File::Pid { file: PidFile::UidMap | PidFile::GidMap | PidFile::Setgroups | PidFile::OomScoreAdj, .. } => 0o644,
-            File::MaxUserNs | File::Uts(_) => 0o644, // wave13 GKW, w25-s
+            File::MaxUserNs | File::Uts(_) | File::IpForward => 0o644, // wave13 GKW, w25-s, w26-k
             _ => 0o444,
         }
     }
@@ -141,7 +144,7 @@ impl File {
     /// through the snapshot lx-proc opens, `write_kind` in procfs/mod.rs): the namespace maps,
     /// `oom_score_adj`, `max_user_namespaces`.
     pub fn writable(&self) -> bool {
-        matches!(self, File::Pid { tid: 0, file: PidFile::UidMap | PidFile::GidMap | PidFile::Setgroups | PidFile::OomScoreAdj, .. } | File::MaxUserNs | File::Uts(_))
+        matches!(self, File::Pid { tid: 0, file: PidFile::UidMap | PidFile::GidMap | PidFile::Setgroups | PidFile::OomScoreAdj, .. } | File::MaxUserNs | File::Uts(_) | File::IpForward)
     }
 }
 
@@ -215,6 +218,7 @@ pub fn ident(file: File, start: u64) -> [u64; 4] {
         File::Partitions => code(PARTITIONS_CODE), // wave16 GD
         File::InputDevices => code(INPUTDEV_CODE), // w22-s
         File::Uts(d) => [UTS_CODE, d as u64, 0, 0], // w25-s
+        File::IpForward => [UTS_CODE, 2, 0, 0], // w26-k
         File::Net(i) => code(NET_CODE + i as u64),
         File::FdInfo { who, fd } => [FDINFO_CODE, pid_of(who), fd, start],
         // wave11 GP end
@@ -250,6 +254,7 @@ pub fn of_ident(id: [u64; 4]) -> Option<(File, u64)> {
         c if c == SYS_BASE + 6 => File::MaxUserNs,
         PARTITIONS_CODE => File::Partitions, // wave16 GD
         INPUTDEV_CODE => File::InputDevices, // w22-s
+        UTS_CODE if id[1] == 2 => File::IpForward, // w26-k ([63, 2, 0, 0])
         UTS_CODE if id[1] <= 1 => File::Uts(id[1] == 1), // w25-s
         c if (NET_CODE..NET_CODE + LX_PX_NET_NAMES.len() as u64).contains(&c) => File::Net((c - NET_CODE) as u8),
         FDINFO_CODE => {
@@ -363,12 +368,13 @@ pub fn static_dirs() -> alloc::vec::Vec<&'static str> {
 /// The files below `/proc/sys` lx-proc serves besides [`STATIC`] (made, not fixed).
 /// (w22-s: and `bus/input/devices`, which makes the directories `bus` and `bus/input`)
 /// (w25-s: and `sys/kernel/hostname`, `sys/kernel/domainname`)
-pub const MORE_SYS: [(&str, &[u8]); 5] = [
+pub const MORE_SYS: [(&str, &[u8]); 6] = [
     ("sys/kernel/random/boot_id", b""),
     ("sys/kernel/random/uuid", b""),
     ("bus/input/devices", b""),
     ("sys/kernel/hostname", b""),
     ("sys/kernel/domainname", b""),
+    ("sys/net/ipv4/ip_forward", b""), // w26-k
 ];
 
 /// The `/proc/asound` files (`snd::proc_text` of the kernel's sound card).
@@ -393,7 +399,10 @@ pub const ASOUND: [&str; 16] = [
 ];
 
 /// wave13 GKW: the directories [`Dir::Named`] names (below `/proc`).
-pub const NAMED_DIRS: [&str; 6] = ["net", "asound/card0", "asound/card0/pcm0p", "asound/card0/pcm0p/sub0", "asound/card0/pcm0c", "asound/card0/pcm0c/sub0"];
+/// (w26-k: and `fs`, `irq`, empty: runc binds them read-only in a container and fails when they
+/// are missing; `.empty`, not listed: what a tmpfs mounted below /proc shows, vfs-server's
+/// `ktab::PROC_EMPTY`)
+pub const NAMED_DIRS: [&str; 9] = ["net", "asound/card0", "asound/card0/pcm0p", "asound/card0/pcm0p/sub0", "asound/card0/pcm0c", "asound/card0/pcm0c/sub0", "fs", "irq", ".empty"];
 
 /// A magic link of a process: what it leads to is a kernel handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,8 +415,9 @@ pub enum Link {
     Cwd,
     /// `root`.
     Root,
-    /// `ns/<kind>` (index in `LX_PX_NS_NAMES`).
-    Ns(u8),
+    /// `ns/<kind>` (index in `LX_PX_NS_NAMES`); w26-k: of thread `.1` (`task/<tid>/ns/<kind>`,
+    /// the number as the caller wrote it; 0: the process's).
+    Ns(u8, u32),
 }
 // wave11 GP end
 
@@ -507,7 +517,12 @@ pub const STATIC: &[(&str, &[u8])] = &[
     ("sys/kernel/dmesg_restrict", b"1\n"),
     ("sys/net/ipv4/conf/default/forwarding", b"0\n"),
     ("sys/net/ipv6/conf/default/forwarding", b"0\n"),
-    ("sys/net/ipv4/ip_forward", b"0\n"),
+    ("sys/kernel/threads-max", b"126813\n"), // w26-k (dockerd reads it)
+    ("sys/kernel/cap_last_cap", b"40\n"), // w26-k (runc reads it in the container)
+    ("sys/kernel/keys/root_maxkeys", b"1000000\n"),
+    ("sys/kernel/keys/root_maxbytes", b"25000000\n"),
+    ("sys/kernel/keys/maxkeys", b"200\n"),
+    ("sys/kernel/keys/maxbytes", b"20000\n"),
     // w26-n: lx-ipc's datagram queue limit (Ubuntu's systemd sets 512; lx-ipc's MAX_DGRAM_QLEN)
     ("sys/net/unix/max_dgram_qlen", b"512\n"),
     ("sys/net/ipv4/ip_default_ttl", b"64\n"),
@@ -584,10 +599,10 @@ pub fn through(tail: &[u8]) -> Option<(Who, Link, usize)> {
             c => v.push(core::str::from_utf8(c).ok()?),
         }
         let link = match v.as_slice() {
-            [_, "fd", n] => Link::Fd(number(n)?),
-            [_, "cwd"] => Link::Cwd,
-            [_, "root"] => Link::Root,
-            [_, "exe"] => Link::Exe,
+            [_, "fd", n] | [_, "task", _, "fd", n] => Link::Fd(number(n)?), // (w26-k: a thread's)
+            [_, "cwd"] | [_, "task", _, "cwd"] => Link::Cwd,
+            [_, "root"] | [_, "task", _, "root"] => Link::Root,
+            [_, "exe"] | [_, "task", _, "exe"] => Link::Exe,
             _ => continue,
         };
         // (only with something after the link: the link itself is [`classify`]'s)
@@ -722,6 +737,11 @@ pub fn classify(obj: u64, tail: &[u8]) -> Target {
         ["mounts"] => file(File::Pid { who: Who::Caller, tid: 0, file: PidFile::Mounts }),
         ["sysvipc"] => Target::Dir(Dir::SysvIpc),
         ["asound"] => Target::Dir(Dir::Asound),
+        ["fs"] => Target::Dir(Dir::Named(6)), // w26-k
+        ["irq"] => Target::Dir(Dir::Named(7)),
+        [".empty"] => Target::Dir(Dir::Named(8)),
+        [".null"] => file(File::Static(b"")),
+        ["sysrq-trigger"] => file(File::Static(b"")),
         ["asound", rest @ ..] => {
             let joined = rest.join("/");
             // (the sound card's per-stream files, `card0/pcm0p/sub0/status`, ...: the kernel's
@@ -776,6 +796,7 @@ pub fn classify(obj: u64, tail: &[u8]) -> Target {
                             "bus/input/devices" => file(File::InputDevices), // w22-s
                             "sys/kernel/hostname" => file(File::Uts(false)), // w25-s
                             "sys/kernel/domainname" => file(File::Uts(true)),
+                            "sys/net/ipv4/ip_forward" => file(File::IpForward), // w26-k
                             j => match static_dirs().iter().position(|d| *d == j) {
                                 Some(i) => Target::Dir(Dir::Static(i as u16)),
                                 None => kernel_or_missing(&c),
@@ -805,7 +826,7 @@ pub fn classify(obj: u64, tail: &[u8]) -> Target {
                     _ => Target::Missing,
                 },
                 ["ns", k] if !trailing => match crate::proto::LX_PX_NS_NAMES.iter().position(|n| n == k) {
-                    Some(i) => Target::Link(who, Link::Ns(i as u8)),
+                    Some(i) => Target::Link(who, Link::Ns(i as u8, 0)),
                     None => Target::Missing,
                 },
                 ["exe"] if !trailing => Target::Link(who, Link::Exe),
@@ -825,6 +846,32 @@ pub fn classify(obj: u64, tail: &[u8]) -> Target {
                 // descriptor)
                 ["fd", _, _, ..] | ["cwd" | "root" | "exe", _, ..] => Target::Missing,
                 [f] => pid_file(f, false).map_or_else(|| Target::Missing, |f| file(File::Pid { who, tid: 0, file: f })),
+                // w26-k: a thread's namespaces (its network namespace may be its own)
+                ["task", t, "ns"] => match number(t) {
+                    Some(tid) if tid != 0 => Target::Dir(Dir::Ns(who)),
+                    _ => Target::Missing,
+                },
+                ["task", t, "ns", k] if !trailing => match (number(t), crate::proto::LX_PX_NS_NAMES.iter().position(|n| n == k)) {
+                    (Some(tid), Some(i)) if tid != 0 && tid <= 0xFF_FFFF => Target::Link(who, Link::Ns(i as u8, tid as u32)),
+                    _ => Target::Missing,
+                },
+                // w26-k: a thread's descriptors and links are its process's (the threads share
+                // them: runc 1.4 re-opens through /proc/thread-self/fd/N)
+                ["task", t, "fd" | "fdinfo" | "exe" | "cwd" | "root", ..] if !number(t).is_some_and(|tid| tid != 0) => Target::Missing,
+                ["task", _, "fd"] => Target::Dir(Dir::Fd(who)),
+                ["task", _, "fdinfo"] => Target::Dir(Dir::FdInfo(who)),
+                ["task", _, "fd", n] if !trailing => match number(n) {
+                    Some(fd) => Target::Link(who, Link::Fd(fd)),
+                    _ => Target::Missing,
+                },
+                ["task", _, "fdinfo", n] => match number(n) {
+                    Some(fd) => file(File::FdInfo { who, fd }),
+                    _ => Target::Missing,
+                },
+                ["task", _, "exe"] if !trailing => Target::Link(who, Link::Exe),
+                ["task", _, "cwd"] if !trailing => Target::Link(who, Link::Cwd),
+                ["task", _, "root"] if !trailing => Target::Link(who, Link::Root),
+                ["task", _, "fd", _, _, ..] | ["task", _, "cwd" | "root" | "exe", _, ..] => Target::Missing,
                 ["task", t, f] => match (number(t), pid_file(f, true)) {
                     (Some(tid), Some(f)) if tid != 0 => file(File::Pid { who, tid, file: f }),
                     _ => Target::Missing,
@@ -885,8 +932,12 @@ pub fn relative_tail(dir_name: &[u8], path: &[u8]) -> Option<alloc::vec::Vec<u8>
 }
 // wave11 GP end
 
-/// An inode number for a pseudo file (FNV-1a of its tail, never 0 or 1).
+/// An inode number for a pseudo file (FNV-1a of its tail, never 0 or 1); w26-k: the root's is
+/// 1 (`PROC_ROOT_INO`, which runc 1.4 checks before it trusts a procfs).
 pub fn ino_of(obj: u64, tail: &[u8]) -> u64 {
+    if tail.iter().all(|&b| b == b'/') {
+        return 1;
+    }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (obj & 0xFFFF_FFFF);
     for &b in tail {
         h ^= b as u64;

@@ -141,6 +141,10 @@ pub mod linux_host {
         pub fn apps_active() -> bool {
             crate::fake::ret("abac::apps_active") != 0
         }
+        /// w26-k review 1: the rules reach the caller (a test sets fake ret "abac::applies").
+        pub fn applies_to_current() -> bool {
+            crate::fake::ret("abac::applies") != 0
+        }
         pub fn console_subject() -> u32 {
             0
         }
@@ -241,6 +245,10 @@ pub mod linux_host {
         }
         pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             crate::fake::opt("mount::dispatch", num)
+        }
+        /// *stub* w26-k: open_tree without OPEN_TREE_CLONE (not forwarded here).
+        pub fn open_tree_plain<F>(_frame: F, _dirfd: u64, _path: u64, _flags: u64) -> Option<i64> {
+            None
         }
     }
     pub mod perf {

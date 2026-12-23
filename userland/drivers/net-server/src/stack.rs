@@ -404,9 +404,26 @@ pub fn generation() -> u32 {
 }
 
 /// Takes a packet that came over a virtual link into the current namespace.
-pub fn link_input(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8]) {
-    if is_local(dst) {
+/// (w26-k: by link end `iif` with TTL `ttl`; through the hooks when the namespace runs them,
+/// and to be forwarded or bridged when not ours, `fwd.rs`)
+pub fn link_input(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8], iif: u32, ttl: u8) {
+    if is_local(dst) && !crate::nft::hooks(crate::netns::cur()) {
         handle_ip(src, dst, proto, payload);
+    } else {
+        crate::fwd::input(src, dst, proto, payload, iif, ttl);
+    }
+}
+
+/// w26-k: whether a socket of the current stack holds port `port` of protocol `proto` (6
+/// TCP, 17 UDP, 1 ICMP echo ids); NAT asks it before taking a port. (Asked from a send the
+/// stack itself makes, the stack is locked: then no port counts as held.)
+pub fn port_used(proto: u8, port: u16) -> bool {
+    let Some(s) = STACK.try_lock() else { return false };
+    match proto {
+        6 => s.tcp.values().any(|c| c.local_port == port) || s.listeners.values().any(|l| l.port == port) || s.binds.values().any(|b| b.port == port),
+        17 => s.udp.values().any(|u| u.local_port == port),
+        1 => s.icmp.values().any(|i| i.ident == port),
+        _ => false,
     }
 }
 // wave13 GFX end
@@ -442,6 +459,11 @@ fn send_ip_result(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, paylo
             q.push_back((src, dst, proto, payload.to_vec()));
         }
         return Ok(());
+    }
+    // w26-k: through the hooks when the namespace runs them (`fwd.rs`)
+    if crate::nft::hooks(crate::netns::cur()) {
+        crate::fwd::output(src, dst, oif, proto, payload);
+        return;
     }
     // wave13 GFX: a virtual link first; other namespaces have no card
     if crate::netns::link_send(src, dst, proto, payload) || crate::netns::cur() != 0 {
@@ -1047,7 +1069,16 @@ fn handle_frame(c: usize, raw: &[u8]) {
                     }
                 }
                 if ip.dst_ip == my_ip {
-                    handle_ip(ip.src_ip, ip.dst_ip, ip.protocol, ip.payload);
+                    // (review 1: a fragment is not tracked or translated: without reassembly
+                    // its transport header may be another fragment's data; it goes to the
+                    // stack as before)
+                    let frag = frame.payload.len() >= 8 && u16::from_be_bytes([frame.payload[6], frame.payload[7]]) & 0x3fff != 0;
+                    if crate::nft::hooks(0) && !frag {
+                        // w26-k: prerouting first (a NAT reply goes on to its container)
+                        crate::fwd::input(ip.src_ip, ip.dst_ip, ip.protocol, ip.payload, nic::INDEX[c], ip.ttl);
+                    } else {
+                        handle_ip(ip.src_ip, ip.dst_ip, ip.protocol, ip.payload);
+                    }
                 }
             }
         }
@@ -1061,7 +1092,7 @@ fn handle_frame(c: usize, raw: &[u8]) {
 /// * `src`, `dst` - Source and destination addresses.
 /// * `proto` - Transport protocol.
 /// * `payload` - Transport segment or datagram.
-fn handle_ip(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8]) {
+pub(crate) fn handle_ip(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8]) {
     match proto {
         IpProtocol::Tcp => {
             let Some(mut seg) = TcpPacket::parse(payload) else { return };

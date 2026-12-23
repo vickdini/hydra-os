@@ -492,6 +492,12 @@ pub mod compat {
             pub fn note_mntns(_new: u64, _from: u64) {}
             /// *stub* wave13 GFX: lx-net's namespace notes: nothing on the host.
             pub fn note_netns_gone(_ns: u64) {}
+            /// *stub* w26-k: a thread's own network namespace goes (none on the host).
+            pub fn thread_gone(_tid: u64) {}
+            /// *stub* w26-k: whether something besides processes holds network namespace `net`.
+            pub fn net_held_extra(_net: u64) -> bool {
+                false
+            }
             impl Ns {
                 pub fn for_child(&self, _child: u64) -> Ns {
                     self.clone()

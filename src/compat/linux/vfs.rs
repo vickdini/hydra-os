@@ -546,6 +546,28 @@ pub(crate) fn base_dir(dirfd: i64, path: &[u8]) -> Result<(u64, String), i64> {
     }
 }
 
+/// w26-k: `fchown` (and `fchmod`) of descriptor `fd` when it is a pipe end, a memfd or a
+/// socket (`None`: another kind): root may give it any owner, others only leave it (`-1`);
+/// EPERM otherwise. The owner and mode are not kept (they decide nothing here).
+fn fchown_anon(fd: i32, uid: u64, gid: u64) -> Option<i64> {
+    use crate::ipc::protocol::*;
+    if fd < 0 {
+        return None;
+    }
+    let anon = crate::task::with_current_fds_mut(|fds| match fds.get(fd as usize) {
+        Some(FileDescriptor::PipeRead(_) | FileDescriptor::PipeWrite(_) | FileDescriptor::MemFd { .. }) => true,
+        Some(FileDescriptor::Device(d)) => d.as_server().is_some_and(|o| matches!(o.kind(), LX_OBJ_KIND_PIPE_R | LX_OBJ_KIND_PIPE_W | LX_OBJ_KIND_UNIX | LX_OBJ_KIND_INET | LX_OBJ_KIND_NETLINK)),
+        _ => false,
+    });
+    if !anon {
+        return None;
+    }
+    const CAP_CHOWN: u64 = 1 << 0;
+    let (euid, caps) = crate::task::with_current_task_mut(|t| (t.euid, t.caps.effective)).unwrap_or((u32::MAX, 0));
+    let keep = uid as u32 == u32::MAX && gid as u32 == u32::MAX;
+    Some(if keep || euid == 0 || caps & CAP_CHOWN != 0 { 0 } else { EPERM })
+}
+
 /// Retrieves the open VFS file object corresponding to `fd`.
 ///
 /// # Arguments
@@ -1148,6 +1170,12 @@ fn open_path_once(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usiz
         return Ok(fd);
     }
     if is_pseudo(&abs) {
+        // w26-k review 2: a namespace file of a number only the kernel hands out (a pin, an
+        // opened network namespace) only through the mount that serves it, never as typed
+        // (lx-proc answers such paths first; this does not rely on it)
+        if raw == abs && abs.strip_prefix("/proc/").is_some_and(|r| r.contains("/ns/") && super::ns::names_kernel_number(r)) {
+            return Err(ENOENT);
+        }
         // wave13 GSA: a control group's files: root's, or the user's the group was delegated to
         if let Some(super::fs::PseudoFile::Cgroup(group, kind)) = super::fs::match_pseudo_path(&abs) {
             super::cgroup::open_check(&group, kind, wants_write)?;
@@ -1211,7 +1239,13 @@ fn open_path_once(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usiz
             Err(e) => return Err(e),
         }
     } else {
-        resolve(base, path, follow)?
+        match resolve(base, path, follow) {
+            Ok(i) => i,
+            // (w26-k: a named mount elsewhere than where Hydra serves it, below a tree the
+            // kernel's walk does not see: the served directory, `mount::served_node`)
+            Err(ENOENT) if abs != raw => super::mount::served_node(&abs).ok_or(ENOENT)?,
+            Err(e) => return Err(e),
+        }
     };
 
     let attr = ZfsClient::getattr(ino)?;
@@ -3319,6 +3353,11 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             setattr_at(a[0] as i64, a[1], a[3] & AT_SYMLINK_NOFOLLOW == 0, a[3] & AT_EMPTY_PATH != 0, SetAttr { mode: Some(a[2] as u32), ..SetAttr::default() }, owner_or_root)
         }
         NR_FCHMOD => {
+            // w26-k: a memfd, pipe or socket (runc seals its memfd copy of itself after a
+            // chmod): its owner's change is taken; the mode is not kept
+            if let Some(r) = fchown_anon(a[0] as i32, u32::MAX as u64, u32::MAX as u64) {
+                return Some(r);
+            }
             fd_vnode(a[0] as i32)?;
             setattr_at(a[0] as i64, 0, true, true, SetAttr { mode: Some(a[1] as u32), ..SetAttr::default() }, owner_or_root)
         }
@@ -3326,6 +3365,11 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
         NR_LCHOWN => setattr_at(AT_FDCWD, a[0], false, false, chown_set(a[1], a[2]), chown_ok(a[1], a[2])),
         NR_FCHOWNAT => setattr_at(a[0] as i64, a[1], a[4] & AT_SYMLINK_NOFOLLOW == 0, a[4] & AT_EMPTY_PATH != 0, chown_set(a[2], a[3]), chown_ok(a[2], a[3])),
         NR_FCHOWN => {
+            // w26-k: a pipe or a socket (an inode of its own on Linux: runc's shim gives the
+            // container's user its stdio pipes); nothing here keeps an owner for it
+            if let Some(r) = fchown_anon(a[0] as i32, a[1], a[2]) {
+                return Some(r);
+            }
             fd_vnode(a[0] as i32)?;
             setattr_at(a[0] as i64, 0, true, true, chown_set(a[1], a[2]), chown_ok(a[1], a[2]))
         }

@@ -44,6 +44,8 @@ mod stack;
 // wave13 GFX: one stack per network namespace, virtual links
 mod netns;
 mod vnet;
+mod nft; // w26-k: nf_tables, conntrack, NAT
+mod fwd; // w26-k: the hooks on the packet path, forwarding
 
 use alloc::vec::Vec;
 use spin::Mutex;
@@ -335,6 +337,10 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
     if (MSG_NETS_PKT_OPEN..=MSG_NETS_PKT_STATS).contains(&label) {
         netns::enter(0);
         return Some(packet_request(st, label, a));
+    }
+    // w26-k: netfilter (no stack entered: the rule sets are apart from the stacks)
+    if (MSG_NETS_NFT..=MSG_NETS_FWD).contains(&label) {
+        return Some(nft_request(st, label, a));
     }
     // w23-r: the routing table's reads (namespace `a[0]`)
     if matches!(label, MSG_NETS_ROUTES2 | MSG_NETS_ROUTE_GET) {
@@ -653,6 +659,45 @@ fn name_at(st: &State, off: u64) -> Option<alloc::string::String> {
     Some(alloc::string::String::from_utf8_lossy(&d[..end]).into_owned())
 }
 
+// w26-k begin
+/// `MSG_NETS_NFT`, `MSG_NETS_NFT_MORE`, `MSG_NETS_FWD`.
+fn nft_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
+    match label {
+        MSG_NETS_NFT => {
+            let ns = a[0] as u32;
+            let who = nft::rules::Caller { admin: (a[0] >> 32) & 1 != 0, pid: a[3] as u32, port: (a[3] >> 32) as u32 };
+            let (len, cap) = (a[2] & 0xFFFF_FFFF, a[2] >> 32);
+            let Some(data) = st.data(a[1], len).map(|d| d.to_vec()) else { return result(EINVAL) };
+            let (reply, changed) = nft::request(ns, &data, &who);
+            let Some(out) = st.data(a[1], cap) else { return result(EINVAL) };
+            let n = reply.len().min(out.len());
+            out[..n].copy_from_slice(&reply[..n]);
+            let total = reply.len();
+            let ticket = if n < total { nft::keep(reply) } else { 0 };
+            reply_words([total as u64, changed as u64, n as u64, ticket])
+        }
+        MSG_NETS_NFT_MORE => match st.data(a[1], a[3]) {
+            Some(out) => match nft::part(a[0], a[2] as usize, out) {
+                Some(n) => reply_words([n as u64, 0, 0, 0]),
+                None => result(-2),
+            },
+            None => result(EINVAL),
+        },
+        MSG_NETS_FWD => {
+            let ns = a[0] as u32;
+            let old = if a[1] == 1 { nft::set_forward(ns, a[2] != 0) } else { nft::forwards(ns) };
+            reply_words([0, old as u64, 0, 0])
+        }
+        _ => result(ENOSYS),
+    }
+}
+
+/// A reply of four words (the first not an error).
+fn reply_words(w: [u64; 4]) -> Message {
+    reply(w)
+}
+// w26-k end
+
 /// `MSG_NETS_IFLIST` .. `MSG_NETS_NS_GONE`.
 fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
     let ns = a[0] as u32;
@@ -687,10 +732,13 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
             }
             let net = netns::NET.lock();
             for l in net.in_ns(ns) {
-                let peer_up = net.links.get(&l.peer).is_some_and(|p| p.up);
+                // (w26-k: a bridge runs while it is up)
+                let peer_up = net.links.get(&l.peer).is_some_and(|p| p.up) || l.kind == vnet::KIND_BRIDGE;
                 let flags = if l.up { IFF_UP } else { 0 } | if l.up && peer_up { IFF_RUNNING } else { 0 } | IFF_BROADCAST | IFF_MULTICAST;
                 let peer_ns = net.links.get(&l.peer).map_or(0, |p| p.ns);
-                recs.push(if_record(l.index, flags, l.mtu, l.peer, &l.name, l.mac, l.kind, &l.addrs, l.rx, l.tx, peer_ns));
+                let mut r = if_record(l.index, flags, l.mtu, l.peer, &l.name, l.mac, l.kind, &l.addrs, l.rx, l.tx, peer_ns);
+                r[116..120].copy_from_slice(&l.master.to_le_bytes()); // w26-k
+                recs.push(r);
             }
             drop(net);
             let n = recs.len().min(a[2] as usize);
@@ -777,6 +825,7 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
                     None => EINVAL,
                 },
                 4 => net.set_mtu(ns, idx, a[3] as u32).map_or_else(|e| e, |()| 0),
+                5 => net.set_master(ns, idx, a[3] as u32).map_or_else(|e| e, |()| 0), // w26-k
                 _ => EINVAL,
             }
         }
@@ -1174,6 +1223,7 @@ fn background(st: &mut State, poll_nic: [bool; CARDS]) {
     if now >= st.next_timer {
         st.next_timer = now + TIMER_TICKS;
         netns::each_busy(|_| stack::run_timers());
+        fwd::gc(); // w26-k: expired connections
         // wave13 GFX: gone namespaces whose connections are done (wave17 GF: their links
         // went or moved to namespace 0: a change)
         if netns::reap() {

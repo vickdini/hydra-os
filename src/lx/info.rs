@@ -267,6 +267,7 @@ pub mod glue {
             return EPERM;
         }
         match op {
+            LX_INFO_TASK if b & crate::ipc::protocol::LX_INFO_TASK_NSFD != 0 => nsfd(a, b & 0xFFFF_FFFF, c), // w26-k
             LX_INFO_TASK => task(a, b, c),
             LX_INFO_SYS => out_sys(a, &sys(b), c), // wave15 GD: the caller's size in c
             // (wave10 G7b-2: the environment with `LX_INFO_ARGS_ENV` in the pid word)
@@ -369,7 +370,7 @@ pub mod glue {
         // process that opened it (as Linux checks at open), not the reader's
         if let Some(o) = crate::lx::procsnap::glue::opener_of(client) {
             may_query(o.view.init(), o.in_userns, false)?;
-            return Ok(Caller { tgid: o.tgid, euid: o.euid, egid: o.egid, caps: o.caps, view: o.view, in_userns: o.in_userns });
+            return Ok(Caller { tid: o.tgid, tgid: o.tgid, euid: o.euid, egid: o.egid, caps: o.caps, view: o.view, in_userns: o.in_userns });
         }
         let (tgid, euid, egid, caps, in_userns) = crate::task::SCHEDULER
             .lock()
@@ -378,7 +379,7 @@ pub mod glue {
         // wave17 G17-A: the caller's process view
         let view = crate::lx::procview_kernel::view_of_process(tgid);
         may_query(view.init(), in_userns, false)?;
-        Ok(Caller { tgid, euid, egid, caps, view, in_userns })
+        Ok(Caller { tid: client, tgid, euid, egid, caps, view, in_userns })
     }
 
     // wave10 G8-1 begin
@@ -396,6 +397,9 @@ pub mod glue {
 
     /// The caller of a request, as the operations check it.
     pub(crate) struct Caller {
+        /// w26-k (review 1): the calling thread (its process, `tgid`, for a snapshot made
+        /// again).
+        pub(crate) tid: u64,
         pub(crate) tgid: u64,
         pub(crate) euid: u32,
         pub(crate) egid: u32,
@@ -418,6 +422,18 @@ pub mod glue {
             return Ok(c.tgid);
         }
         c.view.inward_with(|| lx::proc::PROCS.lock(), who).ok_or(ESRCH)
+    }
+
+    /// w26-k: `LX_INFO_TASK` with `LX_INFO_TASK_NSFD`: the network namespace descriptor `fd`
+    /// of request `id`'s caller names.
+    fn nsfd(id: u64, fd: u64, ptr: u64) -> i64 {
+        let Some(client) = crate::lx::client_of(id) else { return ESRCH };
+        let Some(fds) = crate::task::SCHEDULER.lock().with_task_mut(TaskId(client), |t| t.fds.clone()) else { return ESRCH };
+        let net = crate::compat::linux::ns::net_of_fd(&fds.lock(), fd);
+        match net {
+            Ok(n) => out(ptr, &LxTaskInfo { net_ns: n as u32, ..Default::default() }),
+            Err(e) => e,
+        }
     }
 
     /// `LX_INFO_TASK`.

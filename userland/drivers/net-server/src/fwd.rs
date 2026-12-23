@@ -1,0 +1,236 @@
+//! # The packet path through netfilter: hooks, forwarding, NAT (w26-k)
+//!
+//! The stack's three meeting points with `nft/` (see `nft/path.rs` for the hooks' order):
+//!
+//! - [`input`]: a packet that came into the current namespace (by the card, addressed to
+//!   it, or over a virtual link): prerouting, then input and the local socket, or forward,
+//!   postrouting and out again;
+//! - [`output`]: a local socket's packet to another host: output, the route, postrouting,
+//!   out;
+//! - [`gc`]: expired connections go (the timer round).
+//!
+//! They run only while the namespace needs them (`nft::wanted`: a base chain, tracked
+//! connections, or `ip_forward` on); otherwise the stack goes its old way at no cost. The
+//! loopback is not hooked (packets between a namespace's own addresses).
+//!
+//! **Forwarding**: a packet not ours is forwarded when the namespace has `ip_forward` on, or
+//! when it came in by a port of a bridge and leaves by the same bridge (bridging, which on
+//! Linux needs no `ip_forward` and, without `br_netfilter`, runs no hooks). Its TTL goes
+//! down by one (a packet with TTL 1 is dropped: no ICMP "time exceeded" is sent); over a
+//! card it leaves with the card's usual TTL (64), over a virtual link with its own.
+
+use crate::net::ipv4::IpProtocol;
+use crate::nft::eval::{self as ev, Env, If};
+use crate::nft::path::{Packet, PathEnv};
+use crate::{iface, netns, nft, nic, stack};
+
+/// The environment the hooks ask: the current namespace's addresses, routes and ports.
+pub struct StackEnv;
+
+impl Env for StackEnv {
+    fn addr_type(&self, ip: [u8; 4]) -> u32 {
+        if stack::is_local(ip) {
+            ev::RTN_LOCAL
+        } else if ip == [255; 4] || is_card_broadcast(ip) {
+            ev::RTN_BROADCAST
+        } else if (224..240).contains(&ip[0]) {
+            ev::RTN_MULTICAST
+        } else {
+            ev::RTN_UNICAST
+        }
+    }
+
+    fn route_oif(&self, ip: [u8; 4]) -> Option<If> {
+        route(ip, 0, [0; 4]).map(|(i, _)| i)
+    }
+}
+
+impl PathEnv for StackEnv {
+    fn if_addr(&self, index: u32) -> [u8; 4] {
+        if let Some(c) = nic::card_of_index(index) {
+            return if netns::cur() == 0 { iface::iface(c).lock().ip() } else { [0; 4] };
+        }
+        netns::NET.lock().links.get(&index).and_then(|l| l.addrs.first()).map_or([0; 4], |a| a.0)
+    }
+
+    fn local_port_used(&self, _ip: [u8; 4], proto: u8, port: u16) -> bool {
+        stack::port_used(proto, port)
+    }
+}
+
+/// Whether `ip` is the broadcast address of namespace 0's card subnets.
+fn is_card_broadcast(ip: [u8; 4]) -> bool {
+    netns::cur() == 0
+        && (0..nic::CARDS).any(|c| {
+            let i = iface::iface(c).lock();
+            let (a, m) = (u32::from_be_bytes(i.ip()), u32::from_be_bytes(i.subnet_mask()));
+            a != 0 && m != 0 && m != u32::MAX && u32::from_be_bytes(ip) == a | !m
+        })
+}
+
+/// Where a packet leaves the current namespace.
+#[derive(Clone, Copy)]
+enum Hop {
+    /// Over virtual link end `via` (index), to its peer end `peer` in namespace `ns`.
+    Link { via: u32, peer: u32, ns: u32 },
+    /// Through card `card` to next hop `next`.
+    Card { card: usize, next: [u8; 4] },
+    /// Through card `card`, its own choice of next hop (no route in the table).
+    CardDirect { card: usize },
+}
+
+/// Interface `index` as the hooks see a virtual link: a bridge port as its bridge.
+fn link_if(index: u32) -> If {
+    let net = netns::NET.lock();
+    let i = net.seen_on(index);
+    let name = net.links.get(&i).map_or("", |l| l.name.as_str());
+    If::named(i, name, 1)
+}
+
+fn card_if(c: usize) -> If {
+    If::named(nic::INDEX[c], nic::NAMES[c], 1)
+}
+
+/// The interface a packet from `src` to `dst` leaves the current namespace by and the hop
+/// (`oif`: a socket's bound device, 0: none). Review 1: by the source address's card's
+/// routes first, as the stack's own path (`stack::send_ip_on`: `lookup_from`, `route_from`):
+/// with two cards, a packet leaves by the card its source address belongs to.
+fn route(dst: [u8; 4], oif: u32, src: [u8; 4]) -> Option<(If, Hop)> {
+    let ns = netns::cur();
+    let link = netns::NET.lock().out_link(ns, dst);
+    if let Some((via, pns)) = link {
+        let peer = netns::NET.lock().links.get(&via).map_or(0, |l| l.peer);
+        return Some((link_if(via), Hop::Link { via, peer, ns: pns }));
+    }
+    if ns != 0 {
+        return None;
+    }
+    let hit = match nic::card_of_index(oif) {
+        Some(c) => iface::lookup(dst, Some(c)),
+        None => iface::lookup_from(src, dst),
+    };
+    match hit {
+        Ok(h) => Some((card_if(h.card), Hop::Card { card: h.card, next: h.next_hop })),
+        Err(crate::rtable::ENETUNREACH) if oif == 0 => {
+            let c = iface::route_from(src, dst);
+            Some((card_if(c), Hop::CardDirect { card: c }))
+        }
+        Err(_) => None,
+    }
+}
+
+/// Milliseconds since boot (the connection table's clock).
+fn now_ms() -> u64 {
+    hydra_rt::sys::uptime_ticks() * 10
+}
+
+/// Runs `f` on namespace `ns`'s state when it has hooks to run: `true` when the packet goes
+/// on (no state, or no hooks: it does).
+fn hooked(ns: u32, f: impl FnOnce(&mut nft::Fw) -> bool) -> bool {
+    let mut m = nft::FW.lock();
+    match m.get_mut(&ns) {
+        Some(fw) if fw.active() => f(fw),
+        _ => true,
+    }
+}
+
+/// A packet that came into the current namespace by interface `iif` (a card's or a virtual
+/// link's index) with TTL `ttl`.
+pub fn input(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8], iif: u32, ttl: u8) {
+    let ns = netns::cur();
+    let now = now_ms();
+    let in_if = match nic::card_of_index(iif) {
+        Some(c) => card_if(c),
+        None => link_if(iif),
+    };
+    let mut p = Packet { src, dst, proto: proto.as_u8(), ttl, l4: payload.to_vec(), iif: Some(in_if), ..Default::default() };
+    // a bridge's ports among themselves: no `ip_forward`, no hooks, no connection, the TTL
+    // kept (Linux bridges without `br_netfilter`). Review 1: decided first, on the address as
+    // it came (before, a TTL of 1 and a destination NAT onto the same bridge took other ways)
+    if !stack::is_local(p.dst) && p.src != [0; 4] {
+        if let Some((out_if, hop)) = route(p.dst, 0, p.src) {
+            if in_if.index == out_if.index && netns::NET.lock().links.get(&in_if.index).is_some_and(|l| l.kind == crate::vnet::KIND_BRIDGE) {
+                transmit(&p, hop);
+                return;
+            }
+        }
+    }
+    if !hooked(ns, |f| f.prerouting(&mut p, &StackEnv, now)) {
+        return;
+    }
+    if stack::is_local(p.dst) {
+        if hooked(ns, |f| f.input(&mut p, &StackEnv, now)) {
+            stack::handle_ip(p.src, p.dst, IpProtocol::from_u8(p.proto), &p.l4);
+        }
+        return;
+    }
+    // (review 1: a packet that goes no further takes the connection it opened with it)
+    let forget = |p: &Packet| {
+        hooked(ns, |f| {
+            f.forget(p);
+            true
+        });
+    };
+    if p.ttl <= 1 || p.dst == [255; 4] || (224..240).contains(&p.dst[0]) || p.src == [0; 4] || !nft::forwards(ns) {
+        forget(&p);
+        return;
+    }
+    let Some((out_if, hop)) = route(p.dst, 0, p.src) else {
+        forget(&p);
+        return;
+    };
+    // (a destination translated onto a bridge's port goes the forward way, as on Linux,
+    // where the translated packet is routed)
+    p.ttl -= 1;
+    p.oif = Some(out_if);
+    if hooked(ns, |f| f.forward(&mut p, &StackEnv) && f.postrouting(&mut p, &StackEnv, now)) {
+        transmit(&p, hop);
+    }
+}
+
+/// A local socket's packet to `dst` (not ours) in a namespace whose hooks run: output,
+/// route, postrouting, out (`oif`: the socket's bound device). Dropped packets and packets
+/// without a route go nowhere.
+pub fn output(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, payload: &[u8]) {
+    let ns = netns::cur();
+    let now = now_ms();
+    let mut p = Packet { src, dst, proto: proto.as_u8(), ttl: 64, l4: payload.to_vec(), ..Default::default() };
+    if p.src == [0; 4] {
+        // (review 1: with the socket's bound device, as the stack's own path chooses)
+        p.src = stack::route_source(dst, stack::Hint { src: [0; 4], oif }).unwrap_or([0; 4]);
+    }
+    if !hooked(ns, |f| f.output(&mut p, &StackEnv, now)) {
+        return;
+    }
+    let Some((out_if, hop)) = route(p.dst, oif, p.src) else {
+        hooked(ns, |f| {
+            f.forget(&p);
+            true
+        });
+        return;
+    };
+    p.oif = Some(out_if);
+    if hooked(ns, |f| f.postrouting(&mut p, &StackEnv, now)) {
+        transmit(&p, hop);
+    }
+}
+
+/// Sends packet `p` out by `hop`.
+fn transmit(p: &Packet, hop: Hop) {
+    let proto = IpProtocol::from_u8(p.proto);
+    match hop {
+        Hop::Link { via, peer, ns } => netns::link_push(ns, via, peer, p.src, p.dst, proto, &p.l4, p.ttl),
+        Hop::Card { card, next } => {
+            let _ = iface::iface(card).lock().send_ipv4_via(p.src, p.dst, next, proto, &p.l4);
+        }
+        Hop::CardDirect { card } => {
+            let _ = iface::iface(card).lock().send_ipv4(p.dst, proto, &p.l4);
+        }
+    }
+}
+
+/// Expired connections go (the timer round).
+pub fn gc() {
+    nft::gc(now_ms());
+}
+

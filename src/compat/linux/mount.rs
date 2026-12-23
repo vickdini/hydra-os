@@ -38,6 +38,7 @@ use crate::fs::ZfsClient;
 const EPERM: i64 = -1;
 const EBUSY: i64 = -16;
 const ENOTDIR: i64 = -20;
+const ENOENT: i64 = -2; // w26-k
 const EINVAL: i64 = -22;
 const EROFS: i64 = -30;
 const ENODEV: i64 = -19;
@@ -191,12 +192,30 @@ fn tid() -> u64 {
 
 /// The calling process's mount namespace id (0: the initial one).
 fn current_ns_id() -> u64 {
-    let (_, pid) = super::proc::current_ids();
+    let (tid, pid) = super::proc::current_ids();
+    // w26-k (review 1): a thread's own (`ns::thread_mnt`)
+    if let Ok(Some((ns, _, _))) = super::ns::thread_mnt(tid, true) {
+        return ns;
+    }
     super::proc::PROCS.lock().get(&pid).map_or(0, |p| p.ns.mnt)
 }
 
 fn table(id: u64) -> Option<Arc<Mutex<MountNs>>> {
     NAMESPACES.lock().get(&id).cloned()
+}
+
+/// w26-k: the pool node of `served` (a path Hydra serves a named file system at, as
+/// [`canonical`] made it) in the system tree of the caller's mount namespace; `None` in the
+/// initial one or when there is none. An open of a devpts mounted below a container's /dev
+/// tmpfs (runc's re-open of `<rootfs>/dev/pts`) walked the tmpfs, which the kernel's walk
+/// does not see, and failed with ENOENT.
+pub fn served_node(served: &str) -> Option<u64> {
+    let id = current_ns_id();
+    if id == 0 {
+        return None;
+    }
+    let system_root = table(id)?.lock().system_root;
+    ZfsClient::resolve_in(system_root, system_root, served.as_bytes(), true).ok()
 }
 
 // (wave13 GKW: lookups in another process's root are the file service's: `lx::magic`)
@@ -480,7 +499,8 @@ pub fn copy_ns(from: u64, ns_id: u64, fds: &crate::fs::SharedFdTable) {
 
 /// Drops the tables of namespaces no live process uses, and the tmpfs trees only they held.
 fn collect() {
-    let live: Vec<u64> = super::proc::PROCS.lock().values().filter(|p| !p.zombie).map(|p| p.ns.mnt).collect();
+    // (review 2: and those a thread of its own is in, `ns::thread_mnt`)
+    let live: Vec<u64> = super::ns::live_mntns();
     let dead: Vec<Arc<Mutex<MountNs>>> = {
         let mut all = NAMESPACES.lock();
         let ids: Vec<u64> = all.keys().copied().filter(|id| !live.contains(id)).collect();
@@ -498,6 +518,7 @@ fn collect() {
             release_tmpfs(t);
         }
     }
+    pins_sweep_all(); // w26-k
 }
 
 /// Whether any namespace still has a mount of tmpfs `t`.
@@ -601,11 +622,15 @@ fn locate_in(dirfd: i64, path: &[u8], follow: bool) -> Result<(String, u64, usiz
 
 /// The path Hydra serves a bind mount's source at, when it is a file served by name (such
 /// as `/dev/null`, given by path or by an open `/proc/self/fd/N`).
-fn served_source_in(dirfd: i64, path: &[u8]) -> Option<String> {
+fn served_source_in(dirfd: i64, path: &[u8]) -> Option<(String, bool)> {
     let (_, base_path) = super::vfs::base_dir(dirfd, path).ok()?;
     let abs = super::vfs::join_path(&base_path, path);
-    let abs = super::vfs::open_file_path(&abs).unwrap_or(abs);
-    super::vfs::served_by_name(&abs).then_some(abs)
+    // (w26-k review 1: whether the path is the kernel's, a descriptor's, or as written)
+    let (abs, kernel_made) = match super::vfs::open_file_path(&abs) {
+        Some(p) => (p, true),
+        None => (abs, false),
+    };
+    super::vfs::served_by_name(&abs).then_some((abs, kernel_made))
 }
 
 // wave17 GB begin
@@ -911,7 +936,27 @@ fn mount_core(ns: &Arc<Mutex<MountNs>>, src: Option<(i64, Vec<u8>)>, target: (St
     };
     if flags & MS_BIND != 0 {
         // A device (or other file) Hydra serves by name: the target shows it
-        if let Some(served) = src.as_ref().and_then(|(d, p)| served_source_in(*d, p)) {
+        if let Some((served, kernel_made)) = src.as_ref().and_then(|(d, p)| served_source_in(*d, p)) {
+            // w26-k: a namespace file: the namespaces it names are pinned (kept alive while
+            // a table holds the mount), the mount serves the pin
+            let _pin_guard = PIN_GUARD.lock();
+            let nsfs = served.strip_prefix("/proc/").is_some_and(super::ns::is_ns_file);
+            let served = if nsfs {
+                if attr.is_dir() {
+                    return ENOTDIR; // (a namespace file goes on a file, as on Linux)
+                }
+                // (review 1: a pin's or an opened network namespace's number only as the
+                // kernel wrote it, through a descriptor: one typed names no process)
+                if !kernel_made && super::ns::names_kernel_number(&served[6..]) {
+                    return ENOENT;
+                }
+                match super::ns::pin_path(&served[6..]) {
+                    Some(p) => p,
+                    None => return ENOENT,
+                }
+            } else {
+                served
+            };
             // wave11 GF: the device's pool node, if it has one (the file service walks to it)
             let system_root = ns.lock().system_root;
             let node = ZfsClient::resolve_in(system_root, system_root, served.as_bytes(), true).unwrap_or(0);
@@ -923,8 +968,8 @@ fn mount_core(ns: &Arc<Mutex<MountNs>>, src: Option<(i64, Vec<u8>)>, target: (St
                 kind: Kind::Named,
                 flags: per,
                 propagation: 0,
-                fstype: String::from("devtmpfs"),
-                source: String::from("udev"),
+                fstype: String::from(if nsfs { "nsfs" } else { "devtmpfs" }),
+                source: String::from(if nsfs { "nsfs" } else { "udev" }),
                 path: tpath,
                 serves: Some(served),
             });
@@ -1073,8 +1118,35 @@ fn umount2(target: u64, flags: u64) -> i64 {
     for n in tmpfs {
         release_tmpfs(n);
     }
+    pins_sweep_all(); // w26-k
     0
 }
+
+// w26-k begin: pinned namespaces (`ns::pin_path`) live while a mount table serves them
+/// Held from a pin's making until its mount is in the table, and through a sweep.
+static PIN_GUARD: Mutex<()> = Mutex::new(());
+
+/// Drops the pinned namespaces no mount table serves any more (the tables of mount
+/// namespaces no live process uses do not count: `ip netns exec` leaves one per command,
+/// which goes at the next [`collect`], as Linux frees a namespace with its last process).
+fn pins_sweep_all() {
+    if !super::ns::any_pins() {
+        return;
+    }
+    let _g = PIN_GUARD.lock();
+    let live: alloc::collections::BTreeSet<u64> = super::ns::live_mntns().into_iter().collect(); // (review 2: threads' too)
+    let tables: Vec<Arc<Mutex<MountNs>>> = NAMESPACES.lock().iter().filter(|(id, _)| live.contains(id)).map(|(_, t)| t.clone()).collect();
+    let mut held = alloc::collections::BTreeSet::new();
+    for t in tables {
+        for m in t.lock().mounts.iter().flatten() {
+            if let Some(n) = m.serves.as_deref().and_then(super::ns::pin_of_path) {
+                held.insert(n);
+            }
+        }
+    }
+    super::ns::pins_sweep(&held);
+}
+// w26-k end
 
 /// `pivot_root(2)`: `new_root` (a mount) becomes the root; the old root moves to `put_old`.
 fn pivot_root(new_root: u64, put_old: u64) -> i64 {
@@ -1469,6 +1541,31 @@ fn fsmount(fd: u64, flags: u64, attr: u64) -> i64 {
 fn target_of(dirfd: u64, path: &[u8], follow: bool) -> Result<(String, u64, usize), i64> {
     locate_in(dirfd as i32 as i64, path, follow)
 }
+
+// w26-k begin
+/// `open_tree(dirfd, path, flags)` without `OPEN_TREE_CLONE` and with a path: an `O_PATH`
+/// open of it, made as the program's own `openat` is (forwarded to the file service and
+/// lx-proc). The kernel's own open saw the pool's `/proc` directory instead of lx-proc's root
+/// (inode 2518, not 1), and runc's procfs check (pathrs: `open_tree("/proc")`) failed in every
+/// container. `None`: [`open_tree`]'s case (a clone, or an empty path).
+pub fn open_tree_plain(frame: &crate::arch::syscall::SyscallFrame, dirfd: u64, path: u64, flags: u64) -> Option<i64> {
+    const OPEN_TREE_CLONE: u64 = 1;
+    const O_PATH: u64 = 0o10000000;
+    const O_NOFOLLOW: u64 = 0o400000;
+    const NR_OPENAT: u64 = 257;
+    if flags & OPEN_TREE_CLONE != 0 || flags & !(O_CLOEXEC | AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_RECURSIVE | AT_SYMLINK_NOFOLLOW) != 0 || flags & AT_RECURSIVE != 0 {
+        return None; // (open_tree answers these, EINVAL included)
+    }
+    match path_arg(path) {
+        Ok(p) if p.is_empty() => None,
+        Ok(_) => {
+            let fl = O_PATH | (flags & O_CLOEXEC) | if flags & AT_SYMLINK_NOFOLLOW != 0 { O_NOFOLLOW } else { 0 };
+            Some(super::nested_fs(frame, NR_OPENAT, [dirfd, path, fl, 0, 0, 0]))
+        }
+        Err(e) => Some(e),
+    }
+}
+// w26-k end
 
 /// `open_tree(dirfd, path, flags)`.
 fn open_tree(dirfd: u64, path: u64, flags: u64) -> i64 {
@@ -2323,6 +2420,7 @@ pub fn put_table(ns: u64, new: &MntTable) -> Result<u32, i64> {
         }
         release_tmpfs(n);
     }
+    pins_sweep_all(); // w26-k
     Ok(removed)
 }
 

@@ -1323,6 +1323,12 @@ fn fill_ctx(c: &mut LxCall, wait: bool) -> bool {
         c.pid_ns = p.pid as u32;
         c.user_ns = p.user as u32;
     }
+    // w26-k (review 1): a thread in a mount namespace of its own makes its calls there
+    match crate::compat::linux::ns::thread_mnt(c.tid, wait) {
+        Ok(Some((ns, _, _))) => c.mnt_ns = ns as u32,
+        Ok(None) => {}
+        Err(()) => return false,
+    }
     true
     // wave9 G7a end
 }
@@ -2304,8 +2310,14 @@ fn ident() -> Option<Ident> {
         n.ngroups = k as u64;
         n.ipc_ns = p.ns.ipc;
         n.net = p.ns.net; // wave13 GFX: the id (its stack in net-server)
+        // w26-k: the thread's own network namespace (never waiting for its table)
+        match crate::compat::linux::ns::thread_net_try(tid) {
+            Some(Some(own)) => n.net = own,
+            Some(None) => {}
+            None => return None,
+        }
         // wave16 GS (never waiting for the owners' table either)
-        match crate::compat::linux::ns::net_caps_in_own_try(p.ns.net, p.ns.user.as_ref(), raw_caps.0, raw_caps.1) {
+        match crate::compat::linux::ns::net_caps_in_own_try(n.net, p.ns.user.as_ref(), raw_caps.0, raw_caps.1) {
             Some(nc) => n.net_caps = nc,
             None => return None,
         }

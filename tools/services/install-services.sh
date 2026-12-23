@@ -16,7 +16,11 @@
 #   cups       cups, printer-driver-cups-pdf (a PDF printer): printing, web UI on localhost:631
 #   chrony     chrony: network time (chronyd; replaces systemd-timesyncd if that is there)
 #   timesyncd  systemd-timesyncd instead of chrony
-#   docker     docker.io: experimental, most of it does not work yet (the doc's docker section)
+#   docker     docker.io (containerd, runc): Docker containers (w26-k, docs/containers-step1.md):
+#              hello-world and the default bridge network; experimental, not installed by
+#              default. Also writes /usr/local/sbin/hydra-docker-start (both daemons in one
+#              private mount namespace), drop-ins for docker.service and containerd.service and
+#              /etc/docker/daemon.json (native snapshotter, cgroupfs) if there is none
 #   powerdevil powerdevil, upower: KDE's power management (idle dimming and screen off, Sleep
 #              after an idle time, the battery applet's settings; w26-p, docs/sleep-power.md 7);
 #              powerdevil runs in the desktop session from the next login
@@ -156,6 +160,68 @@ if [ -n "$need" ]; then
 elif [ -n "$want" ]; then
     say "installed already:$(printf ' %s' $want)"
 fi
+
+# 3b. w26-k: Docker on Hydra (docs/containers-step1.md): containerd and dockerd share one
+# private mount namespace (Hydra's first one is fixed); dockerd's unit starts both
+docker_setup() {
+    mkdir -p /usr/local/sbin /etc/docker /etc/systemd/system/docker.service.d /etc/systemd/system/containerd.service.d || return 1
+    cat >/usr/local/sbin/hydra-docker-start <<'HYDRA_DOCKER_START' || return 1
+#!/bin/sh
+# Hydra (w26-k, docs/containers-step1.md): starts containerd and dockerd in one private mount
+# namespace. Hydra's first mount namespace has a fixed layout (mounts there are refused), and
+# containerd's snapshots and dockerd's sandboxes (/var/run/docker/netns) are mounts; both
+# daemons must see the same ones. dockerd stays this process (systemd's MAINPID, LISTEN_FDS
+# and NOTIFY_SOCKET are its own); containerd runs beside it and goes with it.
+#   ExecStart=/usr/local/sbin/hydra-docker-start [DOCKERD ARGS...]
+set -u
+if [ "${HYDRA_DOCKER_INNER:-}" != 1 ]; then
+    HYDRA_DOCKER_INNER=1 exec unshare -m --propagation private /bin/sh "$0" "$@"
+fi
+unset HYDRA_DOCKER_INNER
+sock=/run/containerd/containerd.sock
+pidf=/run/hydra-docker/containerd.pid
+mkdir -p /run/hydra-docker /var/log/hydra-docker
+# (a containerd of an earlier start lives in that start's mount namespace: it goes first)
+# (only if that number is still a containerd: it may have been given to another program)
+old=$(cat $pidf 2>/dev/null)
+if [ -n "$old" ] && [ "$(cat /proc/$old/comm 2>/dev/null)" = containerd ]; then
+    kill "$old"
+    i=0
+    while kill -0 "$old" 2>/dev/null && [ $i -lt 40 ]; do sleep 0.25; i=$((i + 1)); done
+    kill -9 "$old" 2>/dev/null
+fi
+rm -f $sock
+env -u NOTIFY_SOCKET -u LISTEN_FDS -u LISTEN_PID -u LISTEN_FDNAMES containerd >/var/log/hydra-docker/containerd.log 2>&1 &
+echo $! >$pidf
+i=0
+while [ ! -S $sock ] && [ $i -lt 120 ]; do sleep 0.25; i=$((i + 1)); done
+[ $# -gt 0 ] || set -- --containerd=$sock
+exec dockerd "$@"
+HYDRA_DOCKER_START
+    chmod 755 /usr/local/sbin/hydra-docker-start
+    [ -f /etc/docker/daemon.json ] ||
+        echo '{"exec-opts": ["native.cgroupdriver=cgroupfs"], "storage-driver": "native"}' >/etc/docker/daemon.json
+    cat >/etc/systemd/system/docker.service.d/hydra.conf <<'EOT'
+# Hydra (w26-k): containerd and dockerd in one private mount namespace
+[Service]
+ExecStart=
+ExecStart=/usr/local/sbin/hydra-docker-start -H fd:// --containerd=/run/containerd/containerd.sock
+EOT
+    # (containerd.service would start a containerd in the first mount namespace, whose mounts
+    # are refused: docker.service starts the one dockerd uses)
+    cat >/etc/systemd/system/containerd.service.d/hydra.conf <<'EOT'
+# Hydra (w26-k): containerd runs with dockerd (docker.service, hydra-docker-start)
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Restart=no
+ExecStartPre=
+ExecStart=
+ExecStart=/bin/true
+EOT
+    say "docker: hydra-docker-start, unit drop-ins and /etc/docker/daemon.json written"
+}
+case " $want " in *" docker.io "*) docker_setup || fail "docker setup" ;; esac
 
 # 4. start (on a running Hydra)
 units=""

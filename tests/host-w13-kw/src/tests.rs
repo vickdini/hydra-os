@@ -226,6 +226,35 @@ mod mounts {
         umount(&mut t, &at, 0).unwrap();
         assert!(t.get(5).is_none());
     }
+
+    // w26-k: runc's masked paths below a proc mount (located by path only: ino 0)
+    fn below(path: &str) -> Loc {
+        Loc { path: String::from(path), ino: 0, mnt: 2, is_dir: true }
+    }
+
+    #[test]
+    fn a_tmpfs_below_proc_is_the_empty_directory_by_name() {
+        let mut t = table();
+        // (no tmpfs is made: NoEnv refuses one)
+        mount(&mut t, Err(EFAULT), &below("/proc/asound"), Some("tmpfs"), Some("tmpfs"), MS_RDONLY, None, (0, 0), &mut NoEnv).unwrap();
+        let m = t.get(5).unwrap();
+        assert_eq!((m.kind, m.parent, m.mountpoint, m.path.as_str(), m.serves.as_deref(), m.fstype.as_str()), (MK_NAMED, 2, 0, "/proc/asound", Some(PROC_EMPTY), "tmpfs"));
+        // elsewhere a tmpfs is a tree of its own (NoEnv: none can be made)
+        let pool = Loc { path: String::from("/tmp"), ino: 30, mnt: 1, is_dir: true };
+        assert_eq!(mount(&mut t, Err(EFAULT), &pool, Some("tmpfs"), Some("tmpfs"), 0, None, (0, 0), &mut NoEnv).err(), Some(-28));
+    }
+
+    #[test]
+    fn dev_null_bound_below_proc_is_the_empty_file_by_name() {
+        let mut t = table();
+        let null = Loc { path: String::from("/dev/null"), ino: 40, mnt: 1, is_dir: false };
+        mount(&mut t, Ok(&null), &below("/proc/kcore"), None, Some("/dev/null"), MS_BIND, None, (0, 0), &mut NoEnv).unwrap();
+        let m = t.get(5).unwrap();
+        assert_eq!((m.kind, m.path.as_str(), m.serves.as_deref()), (MK_NAMED, "/proc/kcore", Some(PROC_NULL)));
+        // another file bound on a /proc file: still refused (located as a directory)
+        let other = Loc { path: String::from("/etc/hostname"), ino: 41, mnt: 1, is_dir: false };
+        assert_eq!(mount(&mut t, Ok(&other), &below("/proc/keys"), None, Some("/etc/hostname"), MS_BIND, None, (0, 0), &mut NoEnv).err(), Some(ENOTDIR));
+    }
 }
 
 // wave16 GS begin: a kept /proc path walked by the caller's PID view

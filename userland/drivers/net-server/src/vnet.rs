@@ -40,6 +40,10 @@ pub const IFNAMSIZ: usize = 16;
 pub const KIND_EPAIR: u32 = 2;
 /// A Linux `veth` pair.
 pub const KIND_VETH: u32 = 3;
+/// w26-k: a Linux bridge (`ip link add br0 type bridge`): one link, no peer; its ports are
+/// links with it as their master (`ip link set veth0 master br0`). IP-level as the links: a
+/// packet routed to the bridge leaves by the port whose peer has the destination address.
+pub const KIND_BRIDGE: u32 = 4;
 
 /// One end of a link.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +66,8 @@ pub struct Link {
     pub addrs: Vec<([u8; 4], u8)>,
     /// MTU.
     pub mtu: u32,
+    /// w26-k: the bridge it is a port of (0: none).
+    pub master: u32,
     /// `(bytes, packets)` received and sent.
     pub rx: (u64, u64),
     /// See `rx`.
@@ -138,6 +144,9 @@ impl Net {
         if at != 0 && (at < FIRST_INDEX || self.links.contains_key(&at) || self.links.contains_key(&(at + 1))) {
             return Err(EEXIST);
         }
+        if kind == KIND_BRIDGE {
+            return self.add_bridge_at(ns_a, name_a, at);
+        }
         if kind != KIND_EPAIR && kind != KIND_VETH {
             return Err(EINVAL);
         }
@@ -176,11 +185,75 @@ impl Net {
         let ib = ia + 1;
         self.next_index = self.next_index.max(ia + 2);
         let mac = |i: u32| [0x02, 0x48, 0x59, (i >> 16) as u8, (i >> 8) as u8, i as u8];
-        let link = |index: u32, name: String, ns: u32, peer: u32| Link { index, name, ns, peer, kind, up: false, mac: mac(index), addrs: Vec::new(), mtu: 1500, rx: (0, 0), tx: (0, 0) };
+        let link = |index: u32, name: String, ns: u32, peer: u32| Link { index, name, ns, peer, kind, up: false, mac: mac(index), addrs: Vec::new(), mtu: 1500, master: 0, rx: (0, 0), tx: (0, 0) };
         self.links.insert(ia, link(ia, na, ns_a, ib));
         self.links.insert(ib, link(ib, nb, ns_b, ia));
         Ok((ia, ib))
     }
+
+    // w26-k begin: bridges
+    /// A bridge in namespace `ns` named `name` (empty: `brN`) at index `at` (0: the next):
+    /// `(index, 0)`. It takes two indexes, as a pair (the journal's compaction counts on it).
+    fn add_bridge_at(&mut self, ns: u32, name: &str, at: u32) -> Result<(u32, u32), i64> {
+        if self.links.len() + 1 > MAX_LINKS {
+            return Err(-105);
+        }
+        if ns != 0 && self.links.values().filter(|l| l.ns == ns).count() + 1 > MAX_LINKS_PER_NS {
+            return Err(-105);
+        }
+        let name = if name.is_empty() {
+            let mut n = 0;
+            while self.name_taken(ns, &alloc::format!("br{}", n)) {
+                n += 1;
+            }
+            alloc::format!("br{}", n)
+        } else {
+            String::from(name)
+        };
+        if name.len() >= IFNAMSIZ {
+            return Err(EINVAL);
+        }
+        if self.name_taken(ns, &name) {
+            return Err(EEXIST);
+        }
+        let ia = if at != 0 { at } else { self.next_index };
+        self.next_index = self.next_index.max(ia + 2);
+        let mac = [0x02, 0x48, 0x59, (ia >> 16) as u8, (ia >> 8) as u8, ia as u8];
+        self.links.insert(ia, Link { index: ia, name, ns, peer: 0, kind: KIND_BRIDGE, up: false, mac, addrs: Vec::new(), mtu: 1500, master: 0, rx: (0, 0), tx: (0, 0) });
+        Ok((ia, 0))
+    }
+
+    /// Makes link `index` a port of bridge `master` (0: of none); both in namespace `ns`.
+    pub fn set_master(&mut self, ns: u32, index: u32, master: u32) -> Result<(), i64> {
+        if master != 0 {
+            match self.links.get(&master) {
+                Some(b) if b.ns == ns && b.kind == KIND_BRIDGE && master != index => {}
+                Some(_) => return Err(EINVAL),
+                None => return Err(ENODEV),
+            }
+        }
+        let l = self.mine(ns, index)?;
+        if l.kind == KIND_BRIDGE {
+            return Err(EINVAL);
+        }
+        l.master = master;
+        Ok(())
+    }
+
+    /// The port of bridge `bridge` a packet to `dst` leaves by: the up port whose up peer
+    /// has address `dst` (else none: the packet goes nowhere, as to an unanswered ARP).
+    fn bridge_port(&self, bridge: u32, dst: [u8; 4]) -> Option<(u32, u32)> {
+        self.links.values().filter(|l| l.master == bridge && l.up).find_map(|l| {
+            let p = self.links.get(&l.peer).filter(|p| p.up)?;
+            p.addrs.iter().any(|a| a.0 == dst).then_some((l.index, p.ns))
+        })
+    }
+
+    /// The bridge a packet coming in by link `index` is seen on (its master), else the link.
+    pub fn seen_on(&self, index: u32) -> u32 {
+        self.links.get(&index).map_or(index, |l| if l.master != 0 { l.master } else { index })
+    }
+    // w26-k end
 
     /// The link `index` as namespace `ns` sees it.
     fn mine(&mut self, ns: u32, index: u32) -> Result<&mut Link, i64> {
@@ -222,6 +295,13 @@ impl Net {
         l.ns = to;
         l.up = false;
         l.addrs.clear();
+        l.master = 0; // w26-k
+        // w26-k: a bridge that moves loses its ports
+        for p in self.links.values_mut() {
+            if p.master == index {
+                p.master = 0;
+            }
+        }
         if let Some(r) = self.routes.get_mut(&old_ns) {
             r.retain(|r| r.link != index);
         }
@@ -255,7 +335,16 @@ impl Net {
     /// Deletes link `index` and its peer (a pair goes as a whole).
     pub fn delete(&mut self, ns: u32, index: u32) -> Result<(), i64> {
         let peer = self.mine(ns, index)?.peer;
+        // w26-k: a bridge's ports stay, without it
+        for p in self.links.values_mut() {
+            if p.master == index {
+                p.master = 0;
+            }
+        }
         for i in [index, peer] {
+            if i == 0 {
+                continue;
+            }
             if let Some(l) = self.links.remove(&i) {
                 if let Some(r) = self.routes.get_mut(&l.ns) {
                     r.retain(|r| r.link != i);
@@ -347,6 +436,11 @@ impl Net {
             self.routes.get(&ns)?.iter().filter(|r| in_net(dst, r.dst, r.prefix)).max_by_key(|r| r.prefix).map(|r| r.link)
         })?;
         let l = self.links.get(&via).filter(|l| l.up)?;
+        if l.kind == KIND_BRIDGE {
+            // w26-k: the port towards the destination (a gateway's address for a route via one)
+            let hop = self.routes.get(&ns).and_then(|rs| rs.iter().filter(|r| r.link == via && r.gw != [0; 4] && in_net(dst, r.dst, r.prefix)).max_by_key(|r| r.prefix).map(|r| r.gw));
+            return self.bridge_port(via, if self.direct(ns, dst) == Some(via) { dst } else { hop.unwrap_or(dst) });
+        }
         let peer = self.links.get(&l.peer).filter(|p| p.up)?;
         Some((via, peer.ns))
     }
@@ -394,9 +488,18 @@ impl Net {
             return;
         }
         self.routes.remove(&ns);
-        let gone: Vec<u32> = self.links.values().filter(|l| l.ns == ns && self.links.get(&l.peer).is_some_and(|p| p.ns == ns)).map(|l| l.index).collect();
+        // (w26-k: and its bridges, as Linux deletes a dying namespace's virtual devices)
+        // (review 1: through `delete`: ports elsewhere lose the bridge, a peer elsewhere its
+        // routes and its bridge's port)
+        let gone: Vec<u32> = self.links.values().filter(|l| l.ns == ns && (l.kind == KIND_BRIDGE || self.links.get(&l.peer).is_some_and(|p| p.ns == ns))).map(|l| l.index).collect();
         for i in gone {
-            self.links.remove(&i);
+            let _ = self.delete(ns, i);
+        }
+        // (w26-k: a veth pair with an end there goes as a whole, as on Linux; an epair end
+        // comes back, as on FreeBSD)
+        let veths: Vec<u32> = self.links.values().filter(|l| l.ns == ns && l.kind == KIND_VETH).map(|l| l.index).collect();
+        for i in veths {
+            let _ = self.delete(ns, i);
         }
         let idx: Vec<u32> = self.links.values().filter(|l| l.ns == ns).map(|l| l.index).collect();
         for i in idx {

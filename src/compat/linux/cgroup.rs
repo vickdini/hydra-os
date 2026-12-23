@@ -189,6 +189,9 @@ pub fn stat(group: &str, kind: Kind, st: &mut super::types::LinuxStat) {
     st.st_uid = uid;
     st.st_gid = gid;
     st.st_size = 0;
+    // (w26-k: the device of the directory they are in, the pool's, as Linux shows one
+    // device for a cgroup2 tree: runc opens them with openat2 RESOLVE_NO_XDEV from it)
+    st.st_dev = 0x0801;
 }
 
 /// `SYS_LX_OBJ` op `LX_FH_CGROUP` of service host `h` (the file service only):

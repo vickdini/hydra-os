@@ -600,6 +600,11 @@ fn unshare<K: Kernel>(k: &K, flags: u64) -> Out {
     }
     let ns = flags & CLONE_NEW_ALL;
     if ns == 0 {
+        // (w26-k: a thread leaving its process's root and working directory: the kernel
+        // records it, a mount namespace it joins then is its own)
+        if flags & CLONE_FS != 0 && t.threads > 1 {
+            return approve_if(k, 272, true, flags);
+        }
         return Out::Ret(0);
     }
     // Other namespace types need CAP_SYS_ADMIN, which a new user namespace provides

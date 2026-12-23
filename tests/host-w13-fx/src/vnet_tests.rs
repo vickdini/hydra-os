@@ -117,7 +117,9 @@ fn moving_renaming_deleting() {
 #[test]
 fn namespace_gone() {
     let mut n = Net::new();
-    let (a, b) = n.add_pair(KIND_VETH, 0, "host", 4, "inside").unwrap();
+    // (w26-k: an epair end comes back, as on FreeBSD; a veth pair goes, as on Linux)
+    let (a, b) = n.add_pair(KIND_EPAIR, 0, "host", 4, "inside").unwrap();
+    let (v0, v1) = n.add_pair(KIND_VETH, 0, "vhost", 4, "vinside").unwrap();
     let (c, d) = n.add_pair(KIND_EPAIR, 4, "", 4, "").unwrap();
     n.address(4, b, [10, 3, 0, 2], 24, true).unwrap();
     n.route(4, [0; 4], 0, [10, 3, 0, 1], b, true).unwrap();
@@ -127,6 +129,7 @@ fn namespace_gone() {
     assert!(n.links[&b].addrs.is_empty());
     assert!(n.routes.get(&4).is_none());
     assert!(n.links.contains_key(&a));
+    assert!(!n.links.contains_key(&v0) && !n.links.contains_key(&v1), "a veth pair with an end inside: deleted");
     n.ns_gone(0);
     assert_eq!(n.links.len(), 2, "namespace 0 never goes");
 }

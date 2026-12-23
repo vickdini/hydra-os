@@ -41,8 +41,9 @@ static PARKED: Mutex<BTreeMap<u32, Saved>> = Mutex::new(BTreeMap::new());
 static HANDLE_NS: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
 /// Links and routes.
 pub static NET: Mutex<Net> = Mutex::new(Net::new());
-/// Packets sent over a virtual link, waiting for their namespace: `(ns, src, dst, proto, payload)`.
-static INBOX: Mutex<VecDeque<(u32, [u8; 4], [u8; 4], IpProtocol, Vec<u8>)>> = Mutex::new(VecDeque::new());
+/// Packets sent over a virtual link, waiting for their namespace: `(ns, src, dst, proto,
+/// payload, the link end they come in by, TTL)` (w26-k: the end and the TTL).
+static INBOX: Mutex<VecDeque<(u32, [u8; 4], [u8; 4], IpProtocol, Vec<u8>, u32, u8)>> = Mutex::new(VecDeque::new());
 /// Most packets waiting on virtual links.
 const INBOX_MAX: usize = 4096;
 
@@ -113,6 +114,7 @@ fn drop_ns(ns: u32) {
         enter(0);
     }
     PARKED.lock().remove(&ns);
+    crate::nft::ns_gone(ns); // w26-k: its rules and connections
     HANDLE_NS.lock().retain(|_, n| *n != ns);
     TOUCHED.lock().remove(&ns);
     INBOX.lock().retain(|e| e.0 != ns);
@@ -217,21 +219,33 @@ pub fn link_send(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8]) 
     let mut net = NET.lock();
     let Some((via, peer_ns)) = net.out_link(cur(), dst) else { return false };
     net.count(via, payload.len() + 20);
+    let peer = net.links.get(&via).map_or(0, |l| l.peer);
     drop(net);
     let mut q = INBOX.lock();
     if q.len() < INBOX_MAX {
-        q.push_back((peer_ns, src, dst, proto, payload.to_vec()));
+        q.push_back((peer_ns, src, dst, proto, payload.to_vec(), peer, 64));
     }
     true
+}
+
+/// w26-k: queues a packet sent out of link end `via` for its peer end `peer` in namespace
+/// `ns` (the forwarding path: the route was chosen already).
+#[allow(clippy::too_many_arguments)]
+pub fn link_push(ns: u32, via: u32, peer: u32, src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8], ttl: u8) {
+    NET.lock().count(via, payload.len() + 20);
+    let mut q = INBOX.lock();
+    if q.len() < INBOX_MAX {
+        q.push_back((ns, src, dst, proto, payload.to_vec(), peer, ttl));
+    }
 }
 
 /// Delivers the packets waiting on virtual links (each in its namespace's stack; answers
 /// they cause queue behind them); `true` if more wait.
 pub fn deliver() -> bool {
     for _ in 0..1024 {
-        let Some((ns, src, dst, proto, payload)) = INBOX.lock().pop_front() else { break };
+        let Some((ns, src, dst, proto, payload, iif, ttl)) = INBOX.lock().pop_front() else { break };
         enter(ns);
-        stack::link_input(src, dst, proto, &payload);
+        stack::link_input(src, dst, proto, &payload, iif, ttl);
     }
     enter(0);
     !INBOX.lock().is_empty()

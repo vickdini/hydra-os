@@ -412,6 +412,14 @@ pub(super) fn fill(c: &mut LxCall, t: &FdTable, sh: Shape, wait: bool) -> Result
     c.cwd = t.cwd_ino;
     c.cwd_mnt = t.cwd_mnt as u32;
     c.umask = t.umask as u64;
+    // w26-k (review 1): a thread in a mount namespace of its own: from that namespace's root
+    if let Some((ns, root, root_mnt)) = crate::compat::linux::ns::thread_mnt(c.tid, wait)? {
+        c.mnt_ns = ns as u32;
+        c.root = root;
+        c.root_mnt = root_mnt as u32;
+        c.cwd = root;
+        c.cwd_mnt = root_mnt as u32;
+    }
     // (wave11 GF: a working directory in one of vfs-server's FUSE mounts too)
     // (wave13 GKW: a working directory under /proc is lx-proc's: relative calls from it go
     // there, `proc_cwd_call`; the lock-free path leaves them to the ordinary one)
@@ -1171,7 +1179,7 @@ pub(super) fn fast(id: &super::Ident, frame: &SyscallFrame) -> Option<i64> {
     let r = match fds.try_lock() {
         // wave11 GP: a call relative to a `/proc` directory snapshot takes the ordinary path
         // (`proc_dirfd_call`)
-        Some(t) if at_proc_dir(nr, &t, c.args[0]) => Err(()),
+        Some(t) if at_proc_dir(nr, &t, c.args[0]) || at_proc_link(nr, &t, c.args[0]) => Err(()),
         Some(t) => {
             vnode |= matches!(t.get(c.args[0] as i32 as usize), Some(FileDescriptor::Vnode(_)));
             fill(&mut c, &t, sh, false)
@@ -1386,6 +1394,18 @@ fn proc_dirfd_nr(nr: u64) -> bool {
     matches!(nr, 257 | 262 | 332 | 269 | 439 | 267)
 }
 
+/// w26-k: whether call `nr` is a `readlinkat` on descriptor `fd` (in table `t`) of a `/proc`
+/// link lx-proc opened with `O_PATH | O_NOFOLLOW` (a snapshot of mode `S_IFLNK`).
+#[cfg(target_os = "uefi")]
+fn at_proc_link(nr: u64, t: &crate::fs::FdTable, fd: u64) -> bool {
+    nr == 267 && (fd as i32) >= 0 && matches!(t.get(fd as i32 as usize), Some(FileDescriptor::Device(d)) if d.proc_ident().is_some_and(|(_, mode, _)| mode & 0o170000 == 0o120000))
+}
+
+#[cfg(not(target_os = "uefi"))]
+fn at_proc_link(_nr: u64, _t: &crate::fs::FdTable, _fd: u64) -> bool {
+    false
+}
+
 /// Whether call `nr`'s directory descriptor `fd` (in table `t`) is a `/proc` directory
 /// lx-proc listed (a kernel-held directory snapshot).
 #[cfg(target_os = "uefi")]
@@ -1413,11 +1433,17 @@ fn proc_dirfd_call(_nr: u64, _args: &[u64; 6]) -> Option<Option<i64>> {
 #[cfg(target_os = "uefi")]
 fn proc_dirfd_call(nr: u64, args: &[u64; 6]) -> Option<Option<i64>> {
     use crate::ipc::protocol::{LXS_PROC, LX_PROC_AT_DIRFD, LX_VFS_PSEUDO_PROC};
-    if !proc_dirfd_nr(nr) || !crate::task::with_current_fds_mut(|t| at_proc_dir(nr, t, args[0])) {
+    // (w26-k: readlinkat(fd, "") of an O_PATH descriptor of a /proc link lx-proc made: its
+    // name is the link's path; runc's pathrs reads /proc/thread-self/fd/N so)
+    let link_fd = crate::task::with_current_fds_mut(|t| at_proc_link(nr, t, args[0]));
+    if !link_fd && (!proc_dirfd_nr(nr) || !crate::task::with_current_fds_mut(|t| at_proc_dir(nr, t, args[0]))) {
         return None;
     }
     let path = crate::compat::linux::vfs::user_cstr(args[1]).ok()?;
-    if path.is_empty() || path[0] == b'/' {
+    if link_fd && !path.is_empty() {
+        return Some(Some(-20)); // ENOTDIR: a link is no directory
+    }
+    if !link_fd && (path.is_empty() || path[0] == b'/') {
         return None;
     }
     // (review 11-P 1: a caller under Landlock or ABAC takes the ordinary route: vfs-server
@@ -1790,6 +1816,8 @@ fn reroot(ns: u64, ptr: u64) -> i64 {
         return EINVAL;
     }
     let pids: Vec<u64> = crate::compat::linux::proc::PROCS.lock().values().filter(|p| p.ns.mnt == ns && !p.zombie).map(|p| p.pid).collect();
+    // (w26-k review 2: and the roots of threads in that namespace alone)
+    crate::compat::linux::ns::thread_reroot(ns, old, new);
     let mut n = 0;
     for pid in pids {
         let Some(fds) = crate::task::SCHEDULER.lock().with_process(pid, |t| t.fds.clone()) else { continue };
@@ -2016,7 +2044,18 @@ pub fn ctl(h: SvcId, op: u64, a: u64, b: u64, c: u64) -> i64 {
         crate::ipc::protocol::LX_FH_RETEXT => ESRCH,
         crate::ipc::protocol::LX_FH_CWDPATH if own(a) => match client_fds(a) {
             Ok(fds) => {
-                let p = fds.lock().cwd_path.clone();
+                // (w26-k: `cap`'s high half nonzero: descriptor `high - 1`'s path instead)
+                let (fd, c) = (c >> 32, c & 0xFFFF_FFFF);
+                let p = if fd == 0 {
+                    fds.lock().cwd_path.clone()
+                } else {
+                    let f = match fds.lock().get((fd - 1) as usize) {
+                        Some(crate::fs::FileDescriptor::Vnode(f)) => f.clone(),
+                        _ => return EBADF,
+                    };
+                    let p = f.lock().path.clone();
+                    p
+                };
                 if p.len() as u64 > c {
                     p.len() as i64
                 } else {
