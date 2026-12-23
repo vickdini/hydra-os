@@ -120,6 +120,37 @@ Costs: disk space and time per layer (fine for small images; a large image costs
 copy per layer). The old graph driver `vfs` (`"features":{"containerd-snapshotter":false}`)
 fails on Hydra (its layer store's write-set path), so it is not used. overlayfs: see 8.
 
+## 5a. What runc 1.4 asks of the mount and proc layers
+
+runc's init (and pathrs-lite inside it) checks much more than older runtimes. Each item
+below was a failure of `runc run` on Hydra, found with `strace -f` of runc on a minimal
+bundle (`tests/containers/vm-docker.sh` phases, see the end), and what was changed:
+
+| runc step | failure | change |
+|---|---|---|
+| cgroup `openat2(.., RESOLVE_NO_XDEV)` | EXDEV: cgroup files had another `st_dev` than their directories | `cgroup.rs`: one device |
+| `nsexec` writes `"0\0"` to `oom_score_adj` | EINVAL | the text ends at a NUL |
+| `open_tree(fd, "/proc", 0)` (no clone) | the pool's `/proc` directory | an O_PATH `openat`, forwarded |
+| procfs root check (ino 1, `PROC_SUPER_MAGIC`) | ino 2518 | lx-proc's root is inode 1 |
+| `mount(.., "/proc/thread-self/fd/N")` (targets as O_PATH handles) | the mount covered the namespace's `/proc` | vfs-server resolves the caller's `/proc/self/fd/N` to the descriptor's file |
+| `openat2(proc, "thread-self/fd/N", O_PATH\|O_NOFOLLOW)`, `readlinkat(fd, "")` | ELOOP, ENOENT | lx-proc gives descriptors of magic links; `readlinkat` on them |
+| re-open of mount points after mounting (`/proc`, `/dev/pts` in the rootfs) | "moved while re-opening", ENOENT | names of relative opens below named mounts; the kernel falls back to the served node |
+| read-only `/proc/fs`, `/proc/irq`, `/proc/sysrq-trigger` | ENOENT | lx-proc serves them (empty) |
+| masked paths (tmpfs over `/proc/asound`, `/dev/null` over `/proc/kcore`) | the whole `/proc` vanished (a tree mount below a served mount made the table unwalkable) | served by name: `/proc/.empty`, `/proc/.null` |
+| the parent's mount-source thread: `unshare(CLONE_FS)` + `setns(CLONE_NEWNS)` | the whole runc process moved into the container's namespace, then `pivot_root` moved its root ("unable to store init state") | such a thread joins alone (recorded; the process stays) |
+| `/proc/sys/kernel/cap_last_cap` | ENOENT | 40 |
+| re-open of `/proc/1/setgroups` (O_PATH, PID namespace) | ENXIO | the snapshot's name (the caller's view) is taken as the caller's |
+
+Weaker than Linux (documented, not needed by runc as Docker uses it here):
+
+- A thread that joined a mount namespace alone still makes its path calls in its process's
+  namespace (runc's mount-source thread makes none unless a mount is idmapped or a user
+  namespace is used).
+- `/dev/null` bound over a `/proc` file shows an empty read-only file; other files bound
+  over `/proc` files: ENOTDIR. A bind of a `/proc` path that does not exist succeeds.
+- `fsopen("proc")`/`fsmount` and `open_tree(OPEN_TREE_CLONE)` give descriptors that are not
+  usable as directories (pathrs falls back to `openat("/proc")`, as on old kernels).
+
 ## 6. cgroups
 
 Docker runs with `native.cgroupdriver=cgroupfs` (no systemd manager for scopes). The

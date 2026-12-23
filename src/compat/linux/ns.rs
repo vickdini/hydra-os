@@ -491,6 +491,7 @@ pub fn sys_unshare(flags: u64) -> i64 {
     if ns_flags & CLONE_NEWNS != 0 {
         let fds = crate::task::SCHEDULER.lock().with_process(pid, |t| t.fds.clone());
         if let Some(fds) = fds {
+            keep_opath_ns(&fds, old_mnt); // w26-k (before the copy changes the root's mount)
             super::mount::copy_ns(old_mnt, new_mnt, &fds);
         }
     }
@@ -1119,6 +1120,9 @@ pub fn sys_setns(fd: u64, nstype: u64) -> i64 {
     }
     // A new mount namespace puts the root and working directory at its root
     if let Some(src) = target_fds {
+        if let Some(own) = crate::task::SCHEDULER.lock().with_process(me, |t| t.fds.clone()) {
+            keep_opath_ns(&own, mine.mnt); // w26-k
+        }
         let (root_ino, root_mnt) = {
             let f = src.lock();
             (f.root_ino, f.root_mnt)
@@ -1270,6 +1274,29 @@ fn set_thread_net(pid: u64, tid: u64, net: u64) {
     super::ident_changed();
     if old != net {
         net_maybe_gone(old);
+    }
+}
+
+/// w26-k: the O_PATH descriptors of table `fds` stay in mount namespace `old` (not the
+/// first one), which the process leaves: as on Linux, a descriptor keeps the mount it was
+/// opened on, so a re-open through `/proc/self/fd/N` or a walk from it works after a
+/// `pivot_root` took that mount away in the new namespace (runc's init re-opens its
+/// `exec.fifo` so). Other descriptors keep today's behaviour (their calls would fail once
+/// `old` is gone).
+fn keep_opath_ns(fds: &crate::fs::SharedFdTable, old: u64) {
+    const O_PATH: u32 = 0o10000000;
+    if old == 0 {
+        return;
+    }
+    let t = fds.lock();
+    let ctx = (old, t.root_ino, t.root_mnt);
+    for fd in t.open_fds() {
+        if let Some(crate::fs::FileDescriptor::Vnode(f)) = t.get(fd) {
+            let mut g = f.lock();
+            if g.foreign.is_none() && g.flags & O_PATH != 0 {
+                g.foreign = Some(ctx);
+            }
+        }
     }
 }
 
