@@ -76,12 +76,20 @@ arena, and every stream socket would then fail with `ENOBUFS`. So, beyond Linux:
   senders wait (or `EAGAIN`) as for a full queue, also a connected-back peer. An empty box
   always takes one datagram. Linux's own tests (512 small datagrams: 394 KB) stay below.
 - **One user's datagrams not read yet take at most 16 MiB** (`UID_DGRAM_MAX`, by the
-  sender's effective uid at the send; root is not capped by it); beyond, the send fails
-  with `ENOBUFS` (as a failed `skb` allocation on Linux).
-- **All datagrams take at most 48 MiB** (`DGRAM_MAX`), root's too: 80 MiB always stay for
-  connections. The unixdgram test's `flood.*` cases: uid 65534 floods 64 boxes from 1500
-  sockets, then a stream pair moves 1 MiB, a new connection works, and root's datagram
-  gets through.
+  sender's effective uid at the send, kept in the datagram's record across a restart;
+  privileged senders, euid 0 or `CAP_SYS_RESOURCE`, are not capped by it).
+- **All datagrams take at most 48 MiB** (`DGRAM_MAX`) for unprivileged senders, 64 MiB
+  (`DGRAM_HARD`) for privileged ones (review 2): when several users together filled their
+  48 MiB, root's `/dev/log` and `sd_notify` datagrams still get through, and 64 MiB always
+  stay for connections. The caps and their order: `lx-ipc/src/dgquota.rs` (host tests:
+  `tests/host-w26-n`).
+- **Over a cap the send fails with `ENOBUFS` at once**, a blocking sender too: unlike a full
+  `SO_SNDBUF` (Linux's wait, kept here), it does not wait for the receivers to read (Linux
+  has no such cap; its nearest is a failed `skb` allocation, also `ENOBUFS`). The unixdgram
+  test's `flood.*` cases: uids 65534, 65533 and 65532 each flood 64 boxes from 1500 sockets
+  (past 48 MiB together on Hydra), then a stream pair moves 1 MiB, a new connection works,
+  and root's datagram gets through (Linux's answers too). The `ENOBUFS` of the user's cap is
+  Hydra's only: the host test `a_user_is_capped_at_its_share` checks it.
 - Waiting senders are woken one at a time while the receiver has room (`Dwork::wake`), not
   all at every read; a sender waits for one receiver (`blocked_at`), and leaves the list
   when it closes.

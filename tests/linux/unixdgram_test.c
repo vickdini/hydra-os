@@ -1085,8 +1085,9 @@ int main(int argc, char **argv) {
         res("landlock.received2", "%s", recv_from(r, MSG_DONTWAIT));
     }
 
-    // ---- review 1: a flood of datagrams from an unprivileged user (many senders, receivers
-    // that never read) leaves connections working: a stream pair and a new connection carry
+    // ---- review 1: a flood of datagrams from unprivileged users (review 2: three, together
+    // past what all unprivileged datagrams may take on Hydra; many senders, receivers that
+    // never read) leaves connections working: a stream pair and a new connection carry
     // their bytes, a root datagram gets through
     {
         char fd2[128];
@@ -1095,16 +1096,20 @@ int main(int argc, char **argv) {
         chmod(fd2, 0777);
         int pfd[2];
         pipe(pfd);
+        pid_t fp[3];
+        for (int u = 0; u < 3; u++) {
+        uid_t id = 65534 - u;
         pid_t p = fork();
+        fp[u] = p;
         if (p == 0) {
             close(pfd[0]);
             struct rlimit rl = {4096, 4096};
             setrlimit(RLIMIT_NOFILE, &rl);
-            if (setgroups(0, NULL) < 0 || setresgid(65534, 65534, 65534) < 0 || setresuid(65534, 65534, 65534) < 0) _exit(201);
+            if (setgroups(0, NULL) < 0 || setresgid(id, id, id) < 0 || setresuid(id, id, id) < 0) _exit(201);
             int rcv[64];
             char nm[64];
             for (int i = 0; i < 64; i++) {
-                snprintf(nm, sizeof nm, "flood/r%d.sock", i);
+                snprintf(nm, sizeof nm, "flood/u%d_r%d.sock", u, i);
                 rcv[i] = bound(nm);
             }
             static char big[200000];
@@ -1114,7 +1119,7 @@ int main(int argc, char **argv) {
                 if (s < 0) break;
                 int one = 425984;
                 setsockopt(s, SOL_SOCKET, SO_SNDBUF, &one, sizeof one);
-                snprintf(nm, sizeof nm, "flood/r%d.sock", k % 64);
+                snprintf(nm, sizeof nm, "flood/u%d_r%d.sock", u, k % 64);
                 for (int j = 0; j < 4; j++) {
                     long n = sendto_name(s, big, j == 0 ? 200000 : 4096, MSG_DONTWAIT, nm);
                     if (n < 0) break;
@@ -1125,9 +1130,11 @@ int main(int argc, char **argv) {
             pause();
             _exit(0);
         }
+        }
         close(pfd[1]);
         char x;
-        read(pfd[0], &x, 1);
+        for (int u = 0; u < 3; u++)
+            read(pfd[0], &x, 1);
         close(pfd[0]);
         // a stream pair carries 1 MiB
         int sp[2];
@@ -1169,8 +1176,10 @@ int main(int argc, char **argv) {
         close(l);
         close(sp[0]);
         close(sp[1]);
-        kill(p, SIGKILL);
-        waitpid(p, NULL, 0);
+        for (int u = 0; u < 3; u++) {
+            kill(fp[u], SIGKILL);
+            waitpid(fp[u], NULL, 0);
+        }
     }
 
     // ---- /proc/net/unix lists a bound datagram socket

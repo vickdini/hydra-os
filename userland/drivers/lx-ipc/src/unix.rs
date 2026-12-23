@@ -166,63 +166,37 @@ impl Wmem {
 /// some 109 MB); here all queues share one arena. A box that holds nothing always takes
 /// one datagram (the largest a send buffer allows).
 const BOX_MAX: usize = 1 << 20;
-/// What one user's datagrams not read yet may take of the arena (root's are not capped
-/// apart from [`DGRAM_MAX`]): beyond it, sends fail with `ENOBUFS` (as a failed `skb`
-/// allocation on Linux).
-const UID_DGRAM_MAX: u64 = 16 << 20;
-/// What all datagrams not read yet may take of the arena (128 MiB): the rest stays for
-/// connections (D-Bus, Wayland, X), which datagrams can never fill.
-const DGRAM_MAX: u64 = 48 << 20;
-
-/// w26-n review 1: the arena bytes of datagrams not read yet, all and by user.
-static DG_TOTAL: AtomicU64 = AtomicU64::new(0);
-static DG_UID: YLock<BTreeMap<u32, u64>> = YLock::new(BTreeMap::new());
+/// w26-n review 1 (review 2: [`crate::dgquota`], privileged senders past the users' share):
+/// the arena bytes of datagrams not read yet, all and by user.
+static DG: YLock<crate::dgquota::Quota> = YLock::new(crate::dgquota::Quota::new());
+const CAP_SYS_RESOURCE: u64 = 1 << 24;
 
 /// What a datagram takes of the arena: its bytes and its metadata.
 fn arena_cost(len: usize, nfds: usize) -> u64 {
     (len + 32 + nfds * 12) as u64
 }
 
-/// Takes `c` arena bytes for a datagram of user `uid`: false (nothing taken) when over the
-/// user's or the overall cap.
-fn dg_take(uid: u32, c: u64) -> bool {
-    if DG_TOTAL.load(Ordering::Relaxed) + c > DGRAM_MAX {
-        return false;
-    }
-    let mut m = DG_UID.lock();
-    let e = m.entry(uid).or_insert(0);
-    if uid != 0 && *e + c > UID_DGRAM_MAX {
-        if *e == 0 {
-            m.remove(&uid);
-        }
-        return false;
-    }
-    *e += c;
-    DG_TOTAL.fetch_add(c, Ordering::Relaxed);
-    true
+/// Whether call `c`'s sender may go past the unprivileged caps (euid 0 or
+/// `CAP_SYS_RESOURCE`, as Linux's `sk_rmem_schedule`-free privileged paths).
+fn dg_privileged(c: &LxCall) -> bool {
+    c.euid == 0 || c.caps & CAP_SYS_RESOURCE != 0
+}
+
+/// Takes `c` arena bytes for a datagram of user `uid`: false (nothing taken) when over a
+/// cap (the order and the caps: [`crate::dgquota`]).
+fn dg_take(uid: u32, privileged: bool, c: u64) -> bool {
+    DG.lock().take(uid, privileged, c)
 }
 
 /// What a restart finds taken again (over the caps or not).
 #[allow(dead_code)] // (linux-server never restores)
 fn dg_force(uid: u32, c: u64) {
-    *DG_UID.lock().entry(uid).or_insert(0) += c;
-    DG_TOTAL.fetch_add(c, Ordering::Relaxed);
+    DG.lock().force(uid, c);
 }
 
 /// Gives back what [`dg_take`] took.
 fn dg_give(uid: u32, c: u64) {
-    if c == 0 {
-        return;
-    }
-    let mut m = DG_UID.lock();
-    if let Some(e) = m.get_mut(&uid) {
-        *e = e.saturating_sub(c);
-        if *e == 0 {
-            m.remove(&uid);
-        }
-    }
-    let t = DG_TOTAL.load(Ordering::Relaxed);
-    DG_TOTAL.store(t.saturating_sub(c), Ordering::Relaxed);
+    DG.lock().give(uid, c);
 }
 
 /// A datagram's charges, given back when it is read or goes: its sender's send buffer and
@@ -446,6 +420,8 @@ impl Queue {
             let mut w = kstore::W::new(0);
             w.u64(seg.sender).u32(seg.charge);
             addr_rec(&mut w, seg.from.as_ref());
+            // (review 2: appended: the user its arena share is charged to, and how much)
+            w.u32(seg.quid).u64(seg.cost);
             m.extend_from_slice(&w.0[1..]);
         }
         m
@@ -475,6 +451,10 @@ impl Queue {
             seg.sender = sender;
             seg.charge = r.u32()?;
             seg.from = addr_parse(&mut r)?;
+            if let (Some(q), Some(c)) = (r.u32(), r.u64()) {
+                seg.quid = q;
+                seg.cost = c;
+            }
         }
         Some(seg)
     }
@@ -1656,7 +1636,8 @@ fn autobind(u: &mut Unix, sid: u64) -> i64 {
 /// One datagram from socket `sid` to `dest` (`None`: its peer), as Linux's
 /// `unix_dgram_sendmsg` after the checks of the call: queued, or why it waits, or the error.
 #[allow(clippy::too_many_arguments)]
-fn dgram_put(u: &mut Unix, sid: u64, dest: Option<&Addr>, data: &[u8], fds: &mut Vec<u64>, unix_in: &mut Vec<u32>, cred: Ucred, quid: u32, work: &mut Dwork, after: &mut After) -> Result<Put, i64> {
+fn dgram_put(u: &mut Unix, sid: u64, dest: Option<&Addr>, data: &[u8], fds: &mut Vec<u64>, unix_in: &mut Vec<u32>, cred: Ucred, quid: (u32, bool), work: &mut Dwork, after: &mut After) -> Result<Put, i64> {
+    let (quid, privileged) = quid;
     let (shut_wr, wmem, sndbuf, peer) = match u.socks.get(&sid) {
         Some(s) => (s.shut_wr, s.wmem.clone(), s.sndbuf, s.peer()),
         None => return Err(EBADF),
@@ -1699,7 +1680,7 @@ fn dgram_put(u: &mut Unix, sid: u64, dest: Option<&Addr>, data: &[u8], fds: &mut
     let rq = *rq;
     // (review 1: one user's datagrams, and all, take only their share of the arena)
     let cost = arena_cost(data.len(), fds.len());
-    if !dg_take(quid, cost) {
+    if !dg_take(quid, privileged, cost) {
         return Err(ENOBUFS);
     }
     let seg = Segment { fds: core::mem::take(fds), unix_in: core::mem::take(unix_in), cred, from, sender: sid, charge, wm: Some(wmem.clone()), quid, cost };
@@ -1784,7 +1765,7 @@ fn retry_dgram(u: &mut Unix, s: u64, work: &mut Dwork, after: &mut After, pend: 
                 continue;
             }
         };
-        match dgram_put(u, s, dest.as_ref(), &data, &mut fds, &mut unix_in, cred, c.euid, work, after) {
+        match dgram_put(u, s, dest.as_ref(), &data, &mut fds, &mut unix_in, cred, (c.euid, dg_privileged(&c)), work, after) {
             Ok(Put::Done) => {
                 let r = finish_send(&c, total as i64, mmsg);
                 pend.push((c.id, r));
@@ -1943,7 +1924,7 @@ fn dgram_send(cx: &Cx, sid: u64, iov: Iov, control: (u64, u64), flags: u64, mmsg
             }
         };
         let mut work = Dwork::default();
-        let res = dgram_put(&mut u, sid, dest.as_ref(), &data, &mut fds, &mut unix_in, cred, cx.c.euid, &mut work, &mut after);
+        let res = dgram_put(&mut u, sid, dest.as_ref(), &data, &mut fds, &mut unix_in, cred, (cx.c.euid, dg_privileged(&cx.c)), &mut work, &mut after);
         let r = match res {
             Ok(Put::Done) => {
                 // wave9 GX3: what went in is its answer if lx-ipc dies now
@@ -3601,10 +3582,13 @@ fn dgram_restored(u: &mut Unix) {
             if let Some(w) = wm.get(&seg.sender) {
                 w.bytes.fetch_add(seg.charge as u64, Ordering::Relaxed);
                 seg.wm = Some(w.clone());
-                // (review 1: its arena share again, by the user it carries; its charge
-                // stands for its size, which the record does not keep apart)
-                seg.quid = seg.cred.uid;
-                seg.cost = seg.charge as u64;
+                // (review 1: its arena share again; review 2: by the sender's euid and
+                // the cost the record keeps; an older record's: its credentials' user and
+                // its charge)
+                if seg.cost == 0 {
+                    seg.quid = seg.cred.uid;
+                    seg.cost = seg.charge as u64;
+                }
                 dg_force(seg.quid, seg.cost);
             }
         }

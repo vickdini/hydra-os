@@ -1056,3 +1056,7 @@ AF_UNIX datagram sockets as Linux has them (lx-ipc), `/dev/log`, `/sys/class/net
 - Tests: `unixdgram` 176 cases (+ `unixdgram_expect_nobody.h`: the run as nobody compares
   with Linux's nobody results). Merge: rebuild esp/bin/unixdgram.elf from the new source
   (both headers next to the .c).
+- Review 2: lx-ipc `dgquota.rs` (new, pure; `mod dgquota` in lx-ipc `main.rs`): the arena
+  caps (privileged senders past the unprivileged 48 MiB up to 64 MiB); the datagram record
+  keeps its quota user and cost (appended to the segment trailer). New host crate
+  `tests/host-w26-n`. unixdgram's flood now uses three uids (rebuild esp/bin/unixdgram.elf).
