@@ -1,0 +1,14 @@
+01 xtables-nft-multi iptables --wait -t nat -N DOCKER
+02 xtables-nft-multi iptables --wait -t nat -A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE
+03 xtables-nft-multi iptables --wait -t nat -A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
+04 xtables-nft-multi iptables --wait -A FORWARD -o docker0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+05 xtables-nft-multi iptables --wait -t nat -A DOCKER ! -i docker0 -p tcp -m tcp --dport 8080 -j DNAT --to-destination 172.17.0.2:80
+06 xtables-nft-multi iptables --wait -P FORWARD DROP
+07 xtables-nft-multi iptables -t nat -S
+08 xtables-nft-multi iptables --wait -t nat -C POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE
+09 nft add table ip t1
+10 nft add chain ip t1 out { type filter hook output priority 0; }
+11 nft add rule ip t1 out ip daddr 10.0.2.2 tcp dport 9 counter drop
+12 nft list ruleset
+13 nft -a list table ip t1
+14 nft delete rule ip t1 out handle 2

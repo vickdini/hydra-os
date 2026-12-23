@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w26_k"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 26-K's host unit tests (wave 26): net-server's nf_tables rule set (netlink batches, dumps, iptables-nft's and nft's own messages replayed from a Linux capture), rule evaluation, connection tracking and NAT, the bridge and veth links"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
