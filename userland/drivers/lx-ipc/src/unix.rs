@@ -5,8 +5,15 @@
 //!   listener's queue has no slot until `accept`). Stream, datagram and seqpacket types;
 //!   `socketpair`, `bind`, `listen`, `connect`, `accept`, the send and receive calls,
 //!   `shutdown`, `getsockname`/`getpeername`, the socket options the kernel had, `FIONREAD`,
-//!   `SIOCOUTQ` and `/proc/net/unix`. As before, unconnected datagram sends and autobind are
-//!   not offered.
+//!   `SIOCOUTQ` and `/proc/net/unix`.
+//! - **Datagram sockets** (w26-n, `docs/unix-dgram.md`): each has a receive queue of its own
+//!   (a *box*: a [`Pair`] whose queue 0 it reads), so a bound socket takes datagrams from
+//!   any sender (`sendto`/`sendmsg` with a path or an abstract name), `connect` only sets
+//!   the default peer, and `socketpair` makes two sockets each other's peer. Linux's rules:
+//!   who may send to a connected socket (`EPERM`), the queue limit
+//!   (`net.unix.max_dgram_qlen`, except between two sockets connected to each other), the
+//!   sender's send buffer (each datagram charges it until read), `EMSGSIZE` above it,
+//!   autobind (`bind` with only the family, or a send with `SO_PASSCRED`).
 //! - **Names:** a path name is the socket node in the file system; the kernel makes it
 //!   (`bind`) or checks it (`connect`: a socket, writable by the caller) in the caller's
 //!   context and gives us its inode (`LxCall::ino`): a socket is found by its node, under
@@ -19,14 +26,19 @@
 //!   A socket whose own receive queue holds a Unix socket cannot be sent (`ETOOMANYREFS`):
 //!   such cycles would keep each other alive forever (the kernel's rule, kept).
 //! - **Credentials:** `SO_PEERCRED` (the peer's process and effective IDs at `connect` or
-//!   `socketpair`), `SCM_CREDENTIALS` with `SO_PASSCRED` (the sender's, attached to every
-//!   message).
+//!   `socketpair`), `SCM_CREDENTIALS` with `SO_PASSCRED` (the sender's process and real IDs
+//!   as the kernel gave them with the call, attached to every message; w26-n: a sender's
+//!   own `SCM_CREDENTIALS` is taken only when Linux's rule allows it: its own process and
+//!   one of its real, effective or saved IDs, anything with `CAP_SYS_ADMIN` / `CAP_SETUID`
+//!   / `CAP_SETGID`; else the send fails with `EPERM`).
 //! - **Blocking without tying up a worker:** a receive with nothing to read, a send with no
 //!   room, an `accept` with nobody connecting answer "pending"; the call that unblocks them
 //!   completes them, working on the waiter's memory and descriptor table by its request.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use hydra_rt::protocol::*;
 use hydra_rt::sys;
@@ -37,6 +49,7 @@ use crate::fdio::{kbuf, sigpipe, Iov};
 use crate::kstore;
 use crate::lock::YLock;
 
+const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
 const EBADF: i64 = -9;
 const EAGAIN: i64 = -11;
@@ -88,8 +101,68 @@ const POLLOUT: u32 = 0x4;
 const POLLHUP: u32 = 0x10;
 const POLLRDHUP: u32 = 0x2000;
 
+// w26-n begin: datagram sockets
+const AF_UNSPEC: u16 = 0;
+const MSG_OOB: u64 = 0x1;
+/// `recv` flag: answer the datagram's whole length (`MSG_TRUNC` as a flag in, not out).
+const MSG_TRUNC_IN: u64 = 0x20;
+/// Linux's `sysctl_wmem_max`/`rmem_max` and the floors of `SO_SNDBUF`/`SO_RCVBUF`.
+const WMEM_MAX: u32 = 212_992;
+const SOCK_MIN_SNDBUF: u32 = 4608;
+const SOCK_MIN_RCVBUF: u32 = 2304;
+/// `net.unix.max_dgram_qlen` as Ubuntu boots with it (systemd's `50-default.conf`; the
+/// kernel's own default is 10): a receiver holding more than this many datagrams makes
+/// senders wait (`EAGAIN`), unless the sender is its connected peer and it the sender's.
+/// lx-proc shows it as `/proc/sys/net/unix/max_dgram_qlen`.
+pub const MAX_DGRAM_QLEN: usize = 512;
+/// A datagram socket's peer that closed (`send` answers `ECONNREFUSED` once, as Linux).
+const DEAD: u64 = u64::MAX;
+/// What [`read_dest`] answers when a path name's node can only be found in the caller's
+/// context: the call goes back to the kernel, which resolves it (or asks vfs-server).
+const NEED_KERNEL: i64 = i64::MIN + 7;
+const CAP_SETGID: u64 = 1 << 6;
+const CAP_SETUID: u64 = 1 << 7;
+const CAP_NET_ADMIN: u64 = 1 << 12;
+const CAP_SYS_ADMIN: u64 = 1 << 21;
+
+/// What a datagram costs its sender's send buffer while it waits to be read: Linux's
+/// `skb->truesize` for a Unix datagram of `len` bytes (the `sk_buff`, the head's slab size
+/// with its `skb_shared_info`, the page fragments beyond `SKB_MAX_ALLOC`). Senders wait
+/// when their datagrams in flight reach `SO_SNDBUF`, as on Linux (278 one-byte datagrams
+/// to a peer that does not read).
+fn truesize(len: usize) -> usize {
+    const SKB_MAX_ALLOC: usize = 16384 - 320;
+    let frags = if len > SKB_MAX_ALLOC { ((((len - SKB_MAX_ALLOC).min(17 * 4096)) + 4095) & !4095).min(len) } else { 0 };
+    let head = len - frags;
+    256 + (head + 320).max(512).next_power_of_two() + frags
+}
+
+/// A socket's send buffer use (w26-n): bytes of its datagrams not read yet. Shared with
+/// the datagrams in flight, which give their charge back when read even after the
+/// socket closed (`sid` 0 then: nobody to wake).
+struct Wmem {
+    sid: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl Wmem {
+    fn new(sid: u64) -> Arc<Wmem> {
+        Arc::new(Wmem { sid: AtomicU64::new(sid), bytes: AtomicU64::new(0) })
+    }
+
+    /// A datagram's charge back (changed only under the owner's lock).
+    fn sub(&self, c: u32) {
+        self.bytes.store(self.bytes.load(Ordering::Relaxed).saturating_sub(c as u64), Ordering::Relaxed);
+    }
+
+    fn get(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed) as usize
+    }
+}
+// w26-n end
+
 /// `struct ucred`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Ucred {
     pid: u32,
     uid: u32,
@@ -99,6 +172,12 @@ struct Ucred {
 impl Ucred {
     fn of(c: &LxCall) -> Self {
         Self { pid: c.tgid as u32, uid: c.euid, gid: c.egid }
+    }
+
+    /// w26-n: what `SCM_CREDENTIALS` carries by default: the process and its real IDs (as
+    /// Linux's `scm_send`; `SO_PEERCRED` has the effective ones, [`Ucred::of`]).
+    fn scm_of(c: &LxCall) -> Self {
+        Self { pid: c.tgid as u32, uid: c.uid, gid: c.gid }
     }
 
     fn bytes(&self) -> [u8; 12] {
@@ -157,6 +236,18 @@ struct Segment {
     /// The slots of the Unix sockets among `fds` (for the cycle rule).
     unix_in: Vec<u32>,
     cred: Ucred,
+    /// w26-n: a datagram's: the sender's name when it sent it (`recvfrom` shows it), the
+    /// sender (its id then) and what it charges the sender's send buffer until read.
+    from: Option<Addr>,
+    sender: u64,
+    charge: u32,
+    wm: Option<Arc<Wmem>>,
+}
+
+impl Segment {
+    fn plain(fds: Vec<u64>, unix_in: Vec<u32>, cred: Ucred) -> Self {
+        Segment { fds, unix_in, cred, from: None, sender: 0, charge: 0, wm: None }
+    }
 }
 
 /// One direction of a connection.
@@ -226,6 +317,10 @@ impl Queue {
         let mut fds = Vec::new();
         for mut s in self.segs.drain(..) {
             fds.append(&mut s.fds);
+            // (w26-n: a datagram's charge goes back to its sender)
+            if let Some(w) = s.wm.take() {
+                w.sub(s.charge);
+            }
         }
         self.chain.clear();
         fds
@@ -243,6 +338,13 @@ impl Queue {
         }
         for s in &seg.unix_in {
             m.extend_from_slice(&s.to_le_bytes());
+        }
+        // w26-n: a datagram's sender, charge and name (absent for a stream's segment)
+        if seg.sender != 0 || seg.from.is_some() {
+            let mut w = kstore::W::new(0);
+            w.u64(seg.sender).u32(seg.charge);
+            addr_rec(&mut w, seg.from.as_ref());
+            m.extend_from_slice(&w.0[1..]);
         }
         m
     }
@@ -264,7 +366,15 @@ impl Queue {
         for _ in 0..nu {
             unix_in.push(r.u32()?);
         }
-        Some(Segment { fds, unix_in, cred })
+        let mut seg = Segment::plain(fds, unix_in, cred);
+        // w26-n: a datagram's trailer (the sender's charge goes back to the restored
+        // socket of that id, `restore`)
+        if let Some(sender) = r.u64() {
+            seg.sender = sender;
+            seg.charge = r.u32()?;
+            seg.from = addr_parse(&mut r)?;
+        }
+        Some(seg)
     }
 
     /// Data bytes waiting.
@@ -281,6 +391,11 @@ enum State {
     Unconnected,
     Listening { pending: VecDeque<u64>, cred: Ucred },
     Connected { pair: u64, side: usize, peer_cred: Ucred, peer_addr: Option<Addr> },
+    /// w26-n: a datagram socket (always, from its start): `rq` its box (the connection
+    /// record whose queue 0 it reads), `peer` the socket `connect` or `socketpair` gave it
+    /// (0 none, [`DEAD`] one that closed), its name then, its credentials (`socketpair`
+    /// only, as Linux), and the sockets whose peer it is.
+    Dgram { rq: u64, peer: u64, peer_addr: Option<Addr>, peer_cred: Option<Ucred>, rpeers: Vec<u64> },
 }
 
 /// What a waiting receiver does with what it gets.
@@ -288,8 +403,8 @@ enum State {
 enum RecvKind {
     /// `read`/`readv`: descriptors that arrive are closed.
     Read,
-    /// `recvfrom(.., src, addrlen)`.
-    From(u64),
+    /// `recvfrom(.., src, addrlen)` (w26-n: the address buffer too).
+    From(u64, u64),
     /// `recvmsg(msg)`; `mmsg`: one of `recvmmsg`'s (its length goes after it).
     Msg { msg: u64, mmsg: bool },
 }
@@ -297,8 +412,9 @@ enum RecvKind {
 /// A call waiting on a socket (its call is pending; `c` is the call as the kernel gave it).
 enum Wait {
     Recv { c: LxCall, iov: Iov, kind: RecvKind, flags: u64 },
-    /// (`tokrec`: the record of its descriptors' tokens, 0 none)
-    Send { c: LxCall, iov: Iov, total: usize, done: usize, flags: u64, fds: Vec<u64>, unix_in: Vec<u32>, mmsg: Option<u64>, tokrec: u64 },
+    /// (`tokrec`: the record of its descriptors' tokens, 0 none; w26-n: a datagram's
+    /// destination (`None`: the peer) and the credentials it carries)
+    Send { c: LxCall, iov: Iov, total: usize, done: usize, flags: u64, fds: Vec<u64>, unix_in: Vec<u32>, mmsg: Option<u64>, tokrec: u64, dest: Option<Addr>, cred: Ucred },
     Accept { c: LxCall, addr: u64, len: u64, flags: u64 },
 }
 
@@ -326,6 +442,28 @@ struct Sock {
     /// wave9 GX3: the listener whose queue it waits in (0: none), and its place there.
     listener: u64,
     seq: u64,
+    /// w26-n: `shutdown(SHUT_WR)` of a datagram socket (a connection's is its queue's
+    /// `write_closed`); `SO_SNDBUF`/`SO_RCVBUF` as Linux shows them (not kept across a
+    /// restart); its datagrams not read yet.
+    shut_wr: bool,
+    sndbuf: u32,
+    rcvbuf: u32,
+    wmem: Arc<Wmem>,
+}
+
+impl Sock {
+    /// w26-n: whether it is a datagram socket's state.
+    fn dgram(&self) -> bool {
+        matches!(self.state, State::Dgram { .. })
+    }
+
+    /// w26-n: a datagram socket's peer (0 none, [`DEAD`]).
+    fn peer(&self) -> u64 {
+        match self.state {
+            State::Dgram { peer, .. } => peer,
+            _ => 0,
+        }
+    }
 }
 
 struct Unix {
@@ -335,9 +473,13 @@ struct Unix {
     names: BTreeMap<Vec<u8>, u64>,
     /// wave9 GX3: the next place in a listener's queue (restarts keep the order).
     seq: u64,
+    /// w26-n: datagram senders waiting for room in a receiver's queue, by receiver.
+    blocked_on: BTreeMap<u64, Vec<u64>>,
+    /// w26-n: the next autobind name (5 hex digits).
+    autobind: u32,
 }
 
-static U: YLock<Unix> = YLock::new(Unix { socks: BTreeMap::new(), by_slot: BTreeMap::new(), pairs: BTreeMap::new(), names: BTreeMap::new(), seq: 1 });
+static U: YLock<Unix> = YLock::new(Unix { socks: BTreeMap::new(), by_slot: BTreeMap::new(), pairs: BTreeMap::new(), names: BTreeMap::new(), seq: 1, blocked_on: BTreeMap::new(), autobind: 1 });
 
 /// Work for after the lock: answers, tokens to let go, `SIGPIPE`s.
 #[derive(Default)]
@@ -375,7 +517,14 @@ fn drop_tokens(t: &[u64]) {
 impl Unix {
     fn new_sock(&mut self, ty: u32) -> u64 {
         let sid = kstore::id();
-        self.socks.insert(sid, Sock { ty, state: State::Unconnected, local: None, passcred: false, shut_rd: false, nosigpipe: false, slot: None, ino: 0x5000_0000 + sid, waits: VecDeque::new(), listener: 0, seq: 0 });
+        let mut sock = Sock { ty, state: State::Unconnected, local: None, passcred: false, shut_rd: false, nosigpipe: false, slot: None, ino: 0x5000_0000 + sid, waits: VecDeque::new(), listener: 0, seq: 0, shut_wr: false, sndbuf: WMEM_MAX, rcvbuf: WMEM_MAX, wmem: Wmem::new(sid) };
+        if ty == SOCK_DGRAM {
+            // w26-n: its own receive queue, written before the socket that names it
+            let rq = self.new_pair(sid, 0);
+            self.persist_pair(rq);
+            sock.state = State::Dgram { rq, peer: 0, peer_addr: None, peer_cred: None, rpeers: Vec::new() };
+        }
+        self.socks.insert(sid, sock);
         self.persist_sock(sid);
         sid
     }
@@ -394,12 +543,16 @@ impl Unix {
         }
         let Some(s) = self.socks.get(&sid) else { return };
         let mut w = kstore::W::new(kstore::K_USOCK);
-        let (st, pair, side, cred, peer) = match &s.state {
-            State::Unconnected => (0u8, 0u64, 0u8, Ucred { pid: 0, uid: 0, gid: 0 }, None),
-            State::Listening { cred, .. } => (1, 0, 0, *cred, None),
-            State::Connected { pair, side, peer_cred, peer_addr } => (2, *pair, *side as u8, *peer_cred, peer_addr.as_ref()),
+        let none = Ucred { pid: 0, uid: 0, gid: 0 };
+        // (w26-n: a datagram socket is state 3: its box as the connection, side 0, its peer
+        // in the place of the listener queue's order, which it never has)
+        let (st, pair, side, cred, peer, seq) = match &s.state {
+            State::Unconnected => (0u8, 0u64, 0u8, none, None, s.seq),
+            State::Listening { cred, .. } => (1, 0, 0, *cred, None, s.seq),
+            State::Connected { pair, side, peer_cred, peer_addr } => (2, *pair, *side as u8, *peer_cred, peer_addr.as_ref(), s.seq),
+            State::Dgram { rq, peer, peer_addr, peer_cred, .. } => (3, *rq, peer_cred.is_some() as u8, peer_cred.unwrap_or(none), peer_addr.as_ref(), *peer),
         };
-        w.u8(s.ty as u8).u8(st).u8(s.passcred as u8 | (s.shut_rd as u8) << 1).u64(s.ino).u64(pair).u8(side).u64(s.listener).u64(s.seq).raw(&cred.bytes());
+        w.u8(s.ty as u8).u8(st).u8(s.passcred as u8 | (s.shut_rd as u8) << 1 | (s.shut_wr as u8) << 2).u64(s.ino).u64(pair).u8(side).u64(s.listener).u64(seq).raw(&cred.bytes());
         addr_rec(&mut w, s.local.as_ref());
         addr_rec(&mut w, peer);
         kstore::put_logged(sid, &w.0);
@@ -444,6 +597,30 @@ impl Unix {
         }
     }
 
+    /// w26-n: the queue socket `sid` reads: its connection's side, or its box.
+    fn rq_of(&self, sid: u64) -> Option<(u64, usize)> {
+        match self.socks.get(&sid)?.state {
+            State::Connected { pair, side, .. } => Some((pair, side)),
+            State::Dgram { rq, .. } => Some((rq, 0)),
+            _ => None,
+        }
+    }
+
+    /// w26-n: datagram socket `sid`'s receive queue.
+    fn dq(&self, sid: u64) -> Option<&Queue> {
+        match self.socks.get(&sid)?.state {
+            State::Dgram { rq, .. } => self.pairs.get(&rq).map(|p| &p.q[0]),
+            _ => None,
+        }
+    }
+
+    /// w26-n: whether datagram socket `to` takes no more from `from` now (Linux's
+    /// `unix_recvq_full` unless the two are connected to each other).
+    fn dgram_full_for(&self, to: u64, from: u64) -> bool {
+        let Some(t) = self.socks.get(&to) else { return false };
+        t.peer() != from && self.dq(to).is_some_and(|q| q.segs.len() > MAX_DGRAM_QLEN)
+    }
+
     /// The socket's poll bits (as the kernel's `UnixSocket::poll_events`).
     fn events(&self, sid: u64) -> u32 {
         let Some(s) = self.socks.get(&sid) else { return POLLHUP };
@@ -475,12 +652,35 @@ impl Unix {
                 ev
             }
             State::Unconnected => POLLOUT | POLLHUP,
+            // w26-n: Linux's `unix_dgram_poll`
+            State::Dgram { peer, .. } => {
+                let mut ev = 0;
+                if self.dq(sid).is_some_and(|q| !q.segs.is_empty()) {
+                    ev |= POLLIN;
+                }
+                if s.shut_rd {
+                    ev |= POLLIN | POLLRDHUP;
+                }
+                if s.shut_rd && s.shut_wr {
+                    ev |= POLLHUP;
+                }
+                // writable: a quarter of the send buffer free, and a connected peer that is
+                // not full (unless it is connected back)
+                let mut writable = s.wmem.get() * 4 <= s.sndbuf as usize;
+                if writable && *peer != 0 && *peer != DEAD && self.dgram_full_for(*peer, sid) {
+                    writable = false;
+                }
+                if writable {
+                    ev |= POLLOUT;
+                }
+                ev
+            }
         }
     }
 
     fn publish(&self, sid: u64, event: bool) {
         if let Some(slot) = self.socks.get(&sid).and_then(|s| s.slot) {
-            let size = self.pair_of(sid).map_or(0, |(p, side)| self.pairs[&p].q[side].bytes());
+            let size = self.rq_of(sid).map_or(0, |(p, side)| self.pairs[&p].q[side].bytes());
             crate::obj::set_ready_ev(slot, self.events(sid), size as u64, event);
         }
     }
@@ -491,22 +691,33 @@ impl Unix {
         let in_queue = |pair: u64, side: usize| self.pairs.get(&pair).is_some_and(|p| p.q[side].segs.iter().any(|s| !s.unix_in.is_empty()));
         match &self.socks.get(&sid).map(|s| &s.state) {
             Some(State::Connected { pair, side, .. }) => in_queue(*pair, *side),
+            Some(State::Dgram { rq, .. }) => in_queue(*rq, 0),
             Some(State::Listening { pending, .. }) => pending.iter().any(|&p| self.pair_of(p).is_some_and(|(pair, side)| in_queue(pair, side))),
             _ => false,
         }
     }
 }
-
 // ----------------------------------------------------------------------
 // Receiving and sending
 // ----------------------------------------------------------------------
 
-/// What one receive took.
+//// What one receive took.
 struct Got {
     data: Vec<u8>,
     fds: Vec<u64>,
     cred: Option<Ucred>,
     truncated: bool,
+    /// w26-n: a datagram's: its whole length (`MSG_TRUNC` in the flags answers it), its
+    /// sender's name (`Some(None)`: none), and its charge given back to its sender.
+    full: usize,
+    from: Option<Option<Addr>>,
+    released: Option<(Arc<Wmem>, u32)>,
+}
+
+impl Got {
+    fn empty() -> Self {
+        Got { data: Vec::new(), fds: Vec::new(), cred: None, truncated: false, full: 0, from: None, released: None }
+    }
 }
 
 /// Stream read: as many bytes as fit, never past a segment carrying descriptors once data
@@ -538,39 +749,71 @@ fn take_stream(q: &mut Queue, max: usize, peek: bool) -> Got {
     if !peek {
         q.consume(data.len());
     }
-    Got { data, fds, cred, truncated: false }
+    let full = data.len();
+    Got { data, fds, cred, truncated: false, full, ..Got::empty() }
 }
 
 /// Record read: one whole message (the rest of it is discarded if the buffer is short).
-fn take_record(q: &mut Queue, max: usize, peek: bool) -> Got {
+fn take_record(q: &mut Queue, max: usize, peek: bool, dgram: bool) -> Got {
     let d = q.seg_data(arena::get(), 0);
     let n = d.len().min(max);
     let data = d[..n].to_vec();
     let truncated = d.len() > n;
-    let cred = Some(q.segs.front().unwrap().cred);
+    let full = d.len();
+    let head = q.segs.front().unwrap();
+    let cred = Some(head.cred);
+    let from = if dgram { Some(head.from.clone()) } else { None };
     if peek {
-        return Got { data, fds: Vec::new(), cred, truncated };
+        return Got { data, fds: Vec::new(), cred, truncated, full, from, released: None };
     }
-    let seg = q.pop().unwrap();
-    Got { data, fds: seg.fds, cred, truncated }
+    let mut seg = q.pop().unwrap();
+    let released = seg.wm.take().map(|w| (w, seg.charge));
+    Got { data, fds: seg.fds, cred, truncated, full, from, released }
 }
 
 /// Takes from socket `sid`'s receive queue: `Ok(None)` if it would wait.
 fn try_take(u: &mut Unix, sid: u64, max: usize, peek: bool) -> Result<Option<Got>, i64> {
-    let (ty, shut_rd) = match u.socks.get(&sid) {
-        Some(s) => (s.ty, s.shut_rd),
+    let (ty, shut_rd, dgram) = match u.socks.get(&sid) {
+        Some(s) => (s.ty, s.shut_rd, s.dgram()),
         None => return Err(EBADF),
     };
-    let Some((pair, side)) = u.pair_of(sid) else { return Err(ENOTCONN) };
+    let Some((pair, side)) = u.rq_of(sid) else { return Err(ENOTCONN) };
     let q = &mut u.pairs.get_mut(&pair).unwrap().q[side];
-    if !q.segs.is_empty() && !shut_rd {
-        let g = if ty == SOCK_STREAM { take_stream(q, max, peek) } else { take_record(q, max, peek) };
+    // (w26-n: a datagram socket shut for reading still gives what is queued, as Linux)
+    if !q.segs.is_empty() && (!shut_rd || dgram) {
+        let g = if ty == SOCK_STREAM { take_stream(q, max, peek) } else { take_record(q, max, peek, dgram) };
         return Ok(Some(g));
     }
     if q.write_closed || shut_rd {
-        return Ok(Some(Got { data: Vec::new(), fds: Vec::new(), cred: None, truncated: false }));
+        return Ok(Some(Got::empty()));
     }
     Ok(None)
+}
+
+/// w26-n: writes socket address `sa` for a receive's `msg_name`/`src_addr` (`ptr`, room
+/// `cap`): truncated to the room, the full length answered (FreeBSD: the length copied).
+fn name_out(cx: &Cx, ptr: u64, cap: usize, sa: &[u8]) -> Result<u32, i64> {
+    if ptr == 0 {
+        return Ok(0);
+    }
+    let fsa;
+    let sa = if is_fbsd(cx) {
+        fsa = crate::fbsd::sa_out(sa);
+        &fsa[..]
+    } else {
+        sa
+    };
+    cx.copy_out_any(ptr, &sa[..sa.len().min(cap)])?;
+    Ok(if is_fbsd(cx) { sa.len().min(cap) } else { sa.len() } as u32)
+}
+
+/// w26-n: a datagram's sender's name as `recvfrom` gives it: none (length 0) when the
+/// sender had no name.
+fn from_sockaddr(from: &Option<Addr>) -> Vec<u8> {
+    match from {
+        Some(a) => Addr::sockaddr(Some(a)),
+        None => Vec::new(),
+    }
 }
 
 /// Hands what a receive took to its caller (`cx`: the call, served now or completed later):
@@ -580,16 +823,27 @@ fn deliver(cx: &Cx, iov: &Iov, kind: RecvKind, flags: u64, passcred: bool, g: Go
         after.drop.extend(g.fds);
         return e;
     }
-    let n = g.data.len() as i64;
+    // (w26-n: MSG_TRUNC in the flags: a record's whole length, as Linux; a stream's take)
+    let n = if flags & MSG_TRUNC_IN != 0 { g.full.max(g.data.len()) as i64 } else { g.data.len() as i64 };
     match kind {
         RecvKind::Read => {
             after.drop.extend(g.fds);
             n
         }
-        RecvKind::From(len_ptr) => {
+        RecvKind::From(addr, len_ptr) => {
             after.drop.extend(g.fds);
             if len_ptr != 0 {
-                let _ = cx.copy_out(len_ptr, &0u32.to_le_bytes());
+                // w26-n: a datagram's sender (none: length 0, as for connected sockets)
+                let r = match &g.from {
+                    Some(from) if addr != 0 => cx.copy_in(len_ptr, 4).and_then(|b| name_out(cx, addr, u32::from_le_bytes(b[..4].try_into().unwrap()) as usize, &from_sockaddr(from))),
+                    _ => Ok(0),
+                };
+                match r {
+                    Ok(l) => {
+                        let _ = cx.copy_out(len_ptr, &l.to_le_bytes());
+                    }
+                    Err(e) => return e,
+                }
             }
             n
         }
@@ -602,9 +856,14 @@ fn deliver(cx: &Cx, iov: &Iov, kind: RecvKind, flags: u64, passcred: bool, g: Go
                 if g.truncated {
                     mflags |= MSG_TRUNC;
                 }
-                // msg_namelen = 0 (connected sockets), msg_controllen, msg_flags: the header
-                // goes back whole (one copy, through the page when the kernel gave room)
-                hdr[8..12].copy_from_slice(&0u32.to_le_bytes());
+                // msg_namelen: a datagram's sender (w26-n), else 0 (connected sockets);
+                // msg_controllen, msg_flags: the header goes back whole (one copy, through
+                // the page when the kernel gave room)
+                let namelen = match &g.from {
+                    Some(from) => name_out(cx, Cx::u64_at(&hdr, 0), u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize, &from_sockaddr(from))?,
+                    None => 0,
+                };
+                hdr[8..12].copy_from_slice(&namelen.to_le_bytes());
                 hdr[40..48].copy_from_slice(&(used as u64).to_le_bytes());
                 hdr[48..52].copy_from_slice(&mflags.to_le_bytes());
                 msghdr_out(cx, msg, &hdr)?;
@@ -619,7 +878,7 @@ fn deliver(cx: &Cx, iov: &Iov, kind: RecvKind, flags: u64, passcred: bool, g: Go
     }
 }
 
-/// Builds the received control messages into the caller's buffer: installs descriptors
+// Builds the received control messages into the caller's buffer: installs descriptors
 /// (letting go of those that do not fit: `MSG_CTRUNC`) and adds credentials.
 fn build_control(cx: &Cx, ptr: u64, cap: usize, fds: Vec<u64>, cred: Option<Ucred>, cloexec: bool, after: &mut After) -> Result<(usize, u32), i64> {
     let mut out = Vec::new();
@@ -693,10 +952,11 @@ fn align8(n: usize) -> usize {
 }
 
 /// The descriptors the `SCM_RIGHTS` messages of a control buffer name, kept by the kernel
-/// from now on: `(tokens, slots of the Unix sockets among them)`.
-fn parse_control(cx: &Cx, ptr: u64, len: u64) -> Result<(Vec<u64>, Vec<(u32, u32)>), i64> {
+/// from now on: `(tokens, slots of the Unix sockets among them, the SCM_CREDENTIALS the
+/// sender claims, checked by [`claim_ok`])` (w26-n: the claim).
+fn parse_control(cx: &Cx, ptr: u64, len: u64) -> Result<(Vec<u64>, Vec<(u32, u32)>, Option<Ucred>), i64> {
     if ptr == 0 || len < 16 {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), None));
     }
     if len > 65536 {
         return Err(EINVAL);
@@ -704,6 +964,7 @@ fn parse_control(cx: &Cx, ptr: u64, len: u64) -> Result<(Vec<u64>, Vec<(u32, u32
     let buf = cx.copy_in(ptr, len as usize)?;
     let buf = if is_fbsd(cx) { crate::fbsd::cmsgs_in(&buf).ok_or(EINVAL)? } else { buf };
     let mut fds: Vec<u64> = Vec::new();
+    let mut claim = None;
     let mut off = 0;
     while off + 16 <= buf.len() {
         let clen = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as usize;
@@ -724,11 +985,20 @@ fn parse_control(cx: &Cx, ptr: u64, len: u64) -> Result<(Vec<u64>, Vec<(u32, u32
                 }
             }
         }
-        // SCM_CREDENTIALS: the sender's real credentials are attached anyway
+        // w26-n: SCM_CREDENTIALS: what the sender claims, taken only when Linux's rule
+        // allows it (else EPERM); without one its own are attached
+        if level == SOL_SOCKET as i32 && ty == SCM_CREDENTIALS && !is_fbsd(cx) {
+            if clen != 16 + 12 {
+                return Err(EINVAL);
+            }
+            let w = |o: usize| u32::from_le_bytes(buf[off + 16 + o..off + 20 + o].try_into().unwrap());
+            let c = Ucred { pid: w(0), uid: w(4), gid: w(8) };
+            claim = Some(claim_ok(cx, c)?);
+        }
         off += align8(clen);
     }
     if fds.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), claim));
     }
     // [fd, token, what] each; the kernel keeps them all or none
     let mut ents: Vec<u64> = Vec::with_capacity(fds.len() * 3);
@@ -745,7 +1015,33 @@ fn parse_control(cx: &Cx, ptr: u64, len: u64) -> Result<(Vec<u64>, Vec<(u32, u32
             socks.push((what as u32, i as u32));
         }
     }
-    Ok((tokens, socks))
+    Ok((tokens, socks, claim))
+}
+
+/// w26-n: an `SCM_CREDENTIALS` claim of call `cx`'s sender as Linux's `scm_check_creds`
+/// takes it: its own process (or any with `CAP_SYS_ADMIN`, from the host's process view),
+/// one of its real, effective or saved user IDs (any with `CAP_SETUID`), the same for the
+/// group (`CAP_SETGID`); `EINVAL` for -1, else `EPERM`. The answer is the credentials as
+/// the receiver gets them (the process by its system-wide number).
+fn claim_ok(cx: &Cx, c: Ucred) -> Result<Ucred, i64> {
+    let k = &cx.c;
+    if c.uid == u32::MAX || c.gid == u32::MAX {
+        return Err(EINVAL);
+    }
+    let own = c.pid as u64 == k.own_pid() || (!k.in_own_view() && c.pid as u64 == k.tgid);
+    let pid = if own {
+        k.tgid as u32
+    } else if k.caps & CAP_SYS_ADMIN != 0 && !k.in_own_view() {
+        c.pid
+    } else {
+        return Err(EPERM);
+    };
+    let uid_ok = [k.uid, k.euid, k.suid].contains(&c.uid) || k.caps & CAP_SETUID != 0;
+    let gid_ok = [k.gid, k.egid, k.sgid].contains(&c.gid) || k.caps & CAP_SETGID != 0;
+    if !uid_ok || !gid_ok {
+        return Err(EPERM);
+    }
+    Ok(Ucred { pid, uid: c.uid, gid: c.gid })
 }
 
 /// Puts what a send carries into socket `sid`'s peer's queue: `Ok(bytes queued)` (maybe
@@ -769,7 +1065,7 @@ fn put(u: &mut Unix, sid: u64, data: &[u8], fds: &mut Vec<u64>, unix_in: &mut Ve
     if n == 0 && fds.is_empty() && !record {
         return Ok(0);
     }
-    let seg = Segment { fds: core::mem::take(fds), unix_in: core::mem::take(unix_in), cred };
+    let seg = Segment::plain(core::mem::take(fds), core::mem::take(unix_in), cred);
     // wave9 GX3: the bytes and the segment's metadata into the arena
     if !q.chain.push(arena::get(), &Queue::meta(&seg), &data[..n], 0) {
         *fds = seg.fds;
@@ -832,7 +1128,7 @@ fn settle(u: &mut Unix, sid: u64, after: &mut After) {
         let wsid = socks[1 - side];
         loop {
             let Some(pos) = u.socks.get(&wsid).and_then(|s| s.waits.iter().position(|w| matches!(w, Wait::Send { .. }))) else { break };
-            let Some(Wait::Send { c, iov, total, mut done, flags, mut fds, mut unix_in, mmsg, tokrec }) = u.socks.get_mut(&wsid).unwrap().waits.remove(pos) else { unreachable!() };
+            let Some(Wait::Send { c, iov, total, mut done, flags, mut fds, mut unix_in, mmsg, tokrec, dest, cred }) = u.socks.get_mut(&wsid).unwrap().waits.remove(pos) else { unreachable!() };
             let ty = u.socks[&wsid].ty;
             let want = if ty == SOCK_STREAM { (total - done).min(BUFFER_LIMIT) } else { total };
             let data = match iov.gather_later(c.id, done, want) {
@@ -843,10 +1139,10 @@ fn settle(u: &mut Unix, sid: u64, after: &mut After) {
                     continue;
                 }
             };
-            match put(u, wsid, &data, &mut fds, &mut unix_in, Ucred::of(&c)) {
+            match put(u, wsid, &data, &mut fds, &mut unix_in, cred) {
                 Ok(0) if !(data.is_empty() && total == 0) => {
                     // Still no room: back in its place
-                    u.socks.get_mut(&wsid).unwrap().waits.insert(pos, Wait::Send { c, iov, total, done, flags, fds, unix_in, mmsg, tokrec });
+                    u.socks.get_mut(&wsid).unwrap().waits.insert(pos, Wait::Send { c, iov, total, done, flags, fds, unix_in, mmsg, tokrec, dest, cred });
                     break;
                 }
                 Ok(n) => {
@@ -861,7 +1157,7 @@ fn settle(u: &mut Unix, sid: u64, after: &mut After) {
                         if mmsg.is_none() {
                             pend.push((c.id, done as i64));
                         }
-                        u.socks.get_mut(&wsid).unwrap().waits.insert(pos, Wait::Send { c, iov, total, done, flags, fds, unix_in, mmsg, tokrec });
+                        u.socks.get_mut(&wsid).unwrap().waits.insert(pos, Wait::Send { c, iov, total, done, flags, fds, unix_in, mmsg, tokrec, dest, cred });
                     }
                 }
                 Err(e) => {
@@ -896,29 +1192,51 @@ fn finish_send(c: &LxCall, n: i64, mmsg: Option<u64>) -> i64 {
 /// A receive on socket `sid` (`max` bytes into `iov`): at once, or pending.
 fn recv(cx: &Cx, sid: u64, iov: Iov, kind: RecvKind, flags: u64) -> (i64, u64) {
     let mut after = After::default();
-    let r = {
+    let r = 'r: {
         let mut u = U.lock();
         let peek = flags & MSG_PEEK != 0;
+        let nonblock = cx.nonblock() || flags & MSG_DONTWAIT != 0 || kbuf(cx);
+        let dgram = u.socks.get(&sid).is_some_and(|s| s.dgram());
+        if dgram {
+            // w26-n: Linux: MSG_OOB is not for datagrams; a socket shut for reading with
+            // nothing queued answers EAGAIN when it may not wait (0 when it may)
+            if flags & MSG_OOB != 0 {
+                break 'r (EOPNOTSUPP, 0);
+            }
+            if nonblock && u.dq(sid).is_some_and(|q| q.segs.is_empty()) {
+                break 'r (EAGAIN, 0);
+            }
+        }
         match try_take(&mut u, sid, iov.total(), peek) {
             Err(e) => (e, 0),
-            Ok(Some(g)) => {
+            Ok(Some(mut g)) => {
                 let passcred = u.socks[&sid].passcred;
                 if !g.fds.is_empty() && !peek {
                     // wave9 GX3: descriptors installed cannot be installed again: the
                     // message's removal is written first (a crash then loses it: EIO)
                     kstore::partial(cx.page(), cx.id, 0);
-                    if let Some((pair, _)) = u.pair_of(sid) {
+                    if let Some((pair, _)) = u.rq_of(sid) {
                         u.persist_pair(pair);
                     }
                 }
+                let mut work = Dwork::default();
+                if dgram && !peek {
+                    let rel = g.released.take();
+                    work.release(&u, rel);
+                    work.shrank(&mut u, sid);
+                }
                 let r = deliver(cx, &iov, kind, flags, passcred, g, &mut after);
                 if !peek {
-                    settle(&mut u, sid, &mut after);
+                    if dgram {
+                        dgram_pump(&mut u, work, &mut after);
+                    } else {
+                        settle(&mut u, sid, &mut after);
+                    }
                     kstore::partial(cx.page(), cx.id, r);
                 }
                 (r, 0)
             }
-            Ok(None) if cx.nonblock() || flags & MSG_DONTWAIT != 0 || kbuf(cx) => (EAGAIN, 0),
+            Ok(None) if nonblock => (EAGAIN, 0),
             Ok(None) => {
                 u.socks.get_mut(&sid).unwrap().waits.push_back(Wait::Recv { c: cx.c, iov, kind, flags });
                 (0, LX_REPLY_PENDING)
@@ -932,20 +1250,25 @@ fn recv(cx: &Cx, sid: u64, iov: Iov, kind: RecvKind, flags: u64) -> (i64, u64) {
 /// A send on socket `sid`: the bytes of `iov` with the descriptors of `control`.
 fn send(cx: &Cx, sid: u64, iov: Iov, control: (u64, u64), flags: u64, mmsg: Option<u64>) -> (i64, u64) {
     let total = iov.total();
-    let (ty, nosigpipe) = match U.lock().socks.get(&sid) {
-        Some(s) => (s.ty, s.nosigpipe),
+    let (ty, nosigpipe, sndbuf, dgram) = match U.lock().socks.get(&sid) {
+        Some(s) => (s.ty, s.nosigpipe, s.sndbuf, s.dgram()),
         None => return (EBADF, 0),
     };
+    // w26-n: write, writev, send on a datagram socket: to its peer
+    if dgram {
+        return dgram_send(cx, sid, iov, control, flags, mmsg, None);
+    }
     // wave12 GFN: SO_NOSIGPIPE: no SIGPIPE for this send (nor for it waiting later)
     let flags = if nosigpipe { flags | MSG_NOSIGNAL } else { flags };
-    if ty != SOCK_STREAM && total > BUFFER_LIMIT {
+    // (w26-n: a record above the send buffer, as Linux: `sk_sndbuf - 32`)
+    if ty != SOCK_STREAM && total > (sndbuf as usize).saturating_sub(32) {
         return (EMSGSIZE, 0);
     }
     if control.0 != 0 && control.1 >= 16 {
         // wave9 GX3: descriptors taken cannot be taken again
         kstore::partial(cx.page(), cx.id, 0);
     }
-    let (mut fds, socks) = match parse_control(cx, control.0, control.1) {
+    let (mut fds, socks, claim) = match parse_control(cx, control.0, control.1) {
         Ok(f) => f,
         Err(e) => return (e, 0),
     };
@@ -972,7 +1295,8 @@ fn send(cx: &Cx, sid: u64, iov: Iov, control: (u64, u64), flags: u64, mmsg: Opti
             u = U.lock();
         }
         let nonblock = cx.nonblock() || flags & MSG_DONTWAIT != 0 || kbuf(cx);
-        let cred = Ucred::of(&cx.c);
+        // (w26-n: the process and real IDs, or the sender's claim Linux allows)
+        let cred = claim.unwrap_or(Ucred::scm_of(&cx.c));
         let first = if ty == SOCK_STREAM { total.min(BUFFER_LIMIT) } else { total };
         let data = match iov.gather(cx, 0, first) {
             Ok(d) => d,
@@ -1006,7 +1330,7 @@ fn send(cx: &Cx, sid: u64, iov: Iov, control: (u64, u64), flags: u64, mmsg: Opti
                     if n > 0 && mmsg.is_none() {
                         kstore::partial(core::ptr::null_mut(), cx.id, n as i64);
                     }
-                    u.socks.get_mut(&sid).unwrap().waits.push_back(Wait::Send { c: cx.c, iov, total, done: n, flags, fds, unix_in, mmsg, tokrec });
+                    u.socks.get_mut(&sid).unwrap().waits.push_back(Wait::Send { c: cx.c, iov, total, done: n, flags, fds, unix_in, mmsg, tokrec, dest: None, cred });
                     (0, LX_REPLY_PENDING)
                 }
             }
@@ -1019,7 +1343,585 @@ fn send(cx: &Cx, sid: u64, iov: Iov, control: (u64, u64), flags: u64, mmsg: Opti
     r
 }
 
-/// wave9 GX3: a record of tokens taken for a send (0: none, or too many to record).
+// ----------------------------------------------------------------------
+// w26-n begin: datagram sockets (`docs/unix-dgram.md`)
+// ----------------------------------------------------------------------
+
+/// What a datagram send found.
+enum Put {
+    /// Queued in this receiver's box.
+    Done,
+    /// The receiver (this socket) holds its most: wait until it reads.
+    Full(u64),
+    /// The sender's own buffer is full: wait until its datagrams are read.
+    Mem,
+}
+
+/// What datagram sockets' changes leave to do: receivers whose queue grew (their waiting
+/// receives), senders to try again (their buffer emptied, their receiver read or went),
+/// boxes to write, sockets whose poll bits may have changed.
+#[derive(Default)]
+struct Dwork {
+    grew: Vec<u64>,
+    retry: Vec<u64>,
+    boxes: BTreeSet<u64>,
+    publish: BTreeSet<u64>,
+}
+
+impl Dwork {
+    /// A datagram's charge goes back to its sender (which may write again).
+    fn release(&mut self, u: &Unix, r: Option<(Arc<Wmem>, u32)>) {
+        let Some((w, c)) = r else { return };
+        w.sub(c);
+        let s = w.sid.load(Ordering::Relaxed);
+        if let Some(sock) = u.socks.get(&s) {
+            self.publish.insert(s);
+            if sock.waits.iter().any(|w| matches!(w, Wait::Send { .. })) {
+                self.retry.push(s);
+            }
+        }
+    }
+
+    /// Receiver `r`'s queue shrank (or it went): the senders waiting for room in it try
+    /// again; the sockets connected to it may write again.
+    fn shrank(&mut self, u: &mut Unix, r: u64) {
+        if !u.dq(r).is_some_and(|q| q.segs.len() > MAX_DGRAM_QLEN) {
+            if let Some(v) = u.blocked_on.remove(&r) {
+                self.retry.extend(v);
+            }
+        }
+        self.publish.insert(r);
+        if let Some(State::Dgram { rq, rpeers, .. }) = u.socks.get(&r).map(|s| &s.state) {
+            self.boxes.insert(*rq);
+            self.publish.extend(rpeers.iter().copied());
+        }
+    }
+}
+
+/// Datagram socket `sid`'s box: what it holds goes (descriptors let go, charges back).
+fn purge_box(u: &mut Unix, sid: u64, work: &mut Dwork, after: &mut After) {
+    let Some(State::Dgram { rq, .. }) = u.socks.get(&sid).map(|s| &s.state) else { return };
+    let rq = *rq;
+    let segs: Vec<Segment> = match u.pairs.get_mut(&rq) {
+        Some(p) if !p.q[0].segs.is_empty() => {
+            let v = p.q[0].segs.drain(..).collect();
+            p.q[0].chain.clear();
+            v
+        }
+        _ => return,
+    };
+    for mut s in segs {
+        after.drop.append(&mut s.fds);
+        let rel = s.wm.take().map(|w| (w, s.charge));
+        work.release(u, rel);
+    }
+    work.shrank(u, sid);
+}
+
+/// Datagram socket `sid`'s peer becomes `new` (0: none) with name `addr`. A socket that had
+/// another peer loses what its queue holds (Linux's `unix_dgram_disconnected`).
+fn set_peer(u: &mut Unix, sid: u64, new: u64, addr: Option<Addr>, work: &mut Dwork, after: &mut After) {
+    let old = u.socks.get(&sid).map_or(0, |s| s.peer());
+    if old != new {
+        if old != 0 && old != DEAD {
+            if let Some(State::Dgram { rpeers, .. }) = u.socks.get_mut(&old).map(|s| &mut s.state) {
+                rpeers.retain(|&x| x != sid);
+            }
+            work.publish.insert(old);
+        }
+        if new != 0 {
+            if let Some(State::Dgram { rpeers, .. }) = u.socks.get_mut(&new).map(|s| &mut s.state) {
+                if !rpeers.contains(&sid) {
+                    rpeers.push(sid);
+                }
+            }
+        }
+    }
+    if let Some(State::Dgram { peer, peer_addr, peer_cred, .. }) = u.socks.get_mut(&sid).map(|s| &mut s.state) {
+        *peer = new;
+        *peer_addr = addr;
+        *peer_cred = None;
+    }
+    if old != 0 && old != new {
+        purge_box(u, sid, work, after);
+    }
+    u.persist_sock(sid);
+    // (who may send to it changed: the senders waiting for it look again)
+    if let Some(v) = u.blocked_on.remove(&sid) {
+        work.retry.extend(v);
+    }
+    work.publish.insert(sid);
+}
+
+/// w26-n: an autobind name for socket `sid` (Linux's: an abstract name of five hex
+/// digits): `EAGAIN` when all are taken.
+fn autobind(u: &mut Unix, sid: u64) -> i64 {
+    for _ in 0..0x10_0000 {
+        let n = u.autobind & 0xF_FFFF;
+        u.autobind = u.autobind.wrapping_add(1);
+        let mut name = alloc::vec![0u8; 5];
+        for (i, b) in name.iter_mut().enumerate() {
+            *b = b"0123456789abcdef"[((n >> (16 - 4 * i)) & 0xF) as usize];
+        }
+        let a = Addr::Abstract(name);
+        if u.names.get(&a.key()).is_some_and(|s| u.socks.contains_key(s)) {
+            continue;
+        }
+        u.names.insert(a.key(), sid);
+        u.socks.get_mut(&sid).unwrap().local = Some(a);
+        u.persist_sock(sid);
+        return 0;
+    }
+    EAGAIN
+}
+
+/// One datagram from socket `sid` to `dest` (`None`: its peer), as Linux's
+/// `unix_dgram_sendmsg` after the checks of the call: queued, or why it waits, or the error.
+#[allow(clippy::too_many_arguments)]
+fn dgram_put(u: &mut Unix, sid: u64, dest: Option<&Addr>, data: &[u8], fds: &mut Vec<u64>, unix_in: &mut Vec<u32>, cred: Ucred, work: &mut Dwork, after: &mut After) -> Result<Put, i64> {
+    let (shut_wr, wmem, sndbuf, peer) = match u.socks.get(&sid) {
+        Some(s) => (s.shut_wr, s.wmem.clone(), s.sndbuf, s.peer()),
+        None => return Err(EBADF),
+    };
+    if shut_wr {
+        return Err(EPIPE);
+    }
+    if wmem.get() >= sndbuf as usize {
+        return Ok(Put::Mem);
+    }
+    let to = match dest {
+        Some(a) => {
+            let Some(&t) = u.names.get(&a.key()).filter(|t| u.socks.contains_key(t)) else { return Err(ECONNREFUSED) };
+            if u.socks[&t].ty != SOCK_DGRAM {
+                return Err(EPROTOTYPE);
+            }
+            t
+        }
+        None if peer == 0 => return Err(ENOTCONN),
+        None if peer == DEAD || !u.socks.contains_key(&peer) => {
+            // The peer closed: refused once, then not connected (Linux)
+            set_peer(u, sid, 0, None, work, after);
+            return Err(ECONNREFUSED);
+        }
+        None => peer,
+    };
+    let (op, shut_rd) = (u.socks[&to].peer(), u.socks[&to].shut_rd);
+    if op != 0 && op != sid {
+        return Err(EPERM);
+    }
+    if shut_rd {
+        return Err(EPIPE);
+    }
+    if u.dgram_full_for(to, sid) {
+        return Ok(Put::Full(to));
+    }
+    let from = u.socks[&sid].local.clone();
+    let charge = truesize(data.len()) as u32;
+    let Some(State::Dgram { rq, rpeers, .. }) = u.socks.get(&to).map(|s| &s.state) else { return Err(ECONNREFUSED) };
+    let (rq, rpeers) = (*rq, rpeers.clone());
+    let seg = Segment { fds: core::mem::take(fds), unix_in: core::mem::take(unix_in), cred, from, sender: sid, charge, wm: Some(wmem.clone()) };
+    let q = &mut u.pairs.get_mut(&rq).unwrap().q[0];
+    if !q.chain.push(arena::get(), &Queue::meta(&seg), data, 0) {
+        *fds = seg.fds;
+        *unix_in = seg.unix_in;
+        return Err(ENOBUFS);
+    }
+    q.segs.push_back(seg);
+    let full = q.segs.len() > MAX_DGRAM_QLEN;
+    wmem.bytes.fetch_add(charge as u64, Ordering::Relaxed);
+    work.grew.push(to);
+    work.boxes.insert(rq);
+    work.publish.insert(to);
+    work.publish.insert(sid);
+    if full {
+        // (the sockets connected to it stop being writable)
+        work.publish.extend(rpeers);
+    }
+    Ok(Put::Done)
+}
+
+/// Serves the receives waiting on datagram socket `r` from its queue.
+fn serve_dgram(u: &mut Unix, r: u64, work: &mut Dwork, after: &mut After, pend: &mut kstore::Pend) {
+    let Some((rq, _)) = u.rq_of(r) else { return };
+    loop {
+        let Some(pos) = u.socks.get(&r).and_then(|s| s.waits.iter().position(|w| matches!(w, Wait::Recv { .. }))) else { break };
+        let (max, peek) = match &u.socks[&r].waits[pos] {
+            Wait::Recv { iov, flags, .. } => (iov.total(), flags & MSG_PEEK != 0),
+            _ => unreachable!(),
+        };
+        let got = match try_take(u, r, max, peek) {
+            Ok(None) => break,
+            g => g,
+        };
+        let Some(Wait::Recv { c, iov, kind, flags }) = u.socks.get_mut(&r).unwrap().waits.remove(pos) else { unreachable!() };
+        let passcred = u.socks[&r].passcred;
+        let res = match got {
+            Ok(Some(mut g)) => {
+                if !peek {
+                    let rel = g.released.take();
+                    work.release(u, rel);
+                    work.shrank(u, r);
+                    if !g.fds.is_empty() {
+                        // wave9 GX3: the removal is written before the descriptors are
+                        // installed (and earlier answers with it)
+                        u.persist_pair(rq);
+                        kstore::flush(pend);
+                    }
+                }
+                let cx = Cx::from_call(&c, core::ptr::null_mut());
+                deliver(&cx, &iov, kind, flags, passcred, g, after)
+            }
+            Err(e) => e,
+            Ok(None) => unreachable!(),
+        };
+        if res > 0 && !peek {
+            pend.push((c.id, res));
+        }
+        after.done.push((c.id, res));
+    }
+    work.boxes.insert(rq);
+    work.publish.insert(r);
+}
+
+/// Tries the datagram sends waiting on socket `s` again, in their order, until one still
+/// has to wait.
+fn retry_dgram(u: &mut Unix, s: u64, work: &mut Dwork, after: &mut After, pend: &mut kstore::Pend) {
+    loop {
+        let Some(pos) = u.socks.get(&s).and_then(|x| x.waits.iter().position(|w| matches!(w, Wait::Send { .. }))) else { break };
+        let Some(Wait::Send { c, iov, total, done, flags, mut fds, mut unix_in, mmsg, tokrec, dest, cred }) = u.socks.get_mut(&s).unwrap().waits.remove(pos) else { unreachable!() };
+        let data = match iov.gather_later(c.id, 0, total) {
+            Ok(d) => d,
+            Err(e) => {
+                after.drop.append(&mut fds);
+                after.rel.push(tokrec);
+                after.done.push((c.id, e));
+                continue;
+            }
+        };
+        match dgram_put(u, s, dest.as_ref(), &data, &mut fds, &mut unix_in, cred, work, after) {
+            Ok(Put::Done) => {
+                let r = finish_send(&c, total as i64, mmsg);
+                pend.push((c.id, r));
+                after.rel.push(tokrec);
+                after.done.push((c.id, r));
+            }
+            Ok(w) => {
+                if let Put::Full(t) = w {
+                    let v = u.blocked_on.entry(t).or_default();
+                    if !v.contains(&s) {
+                        v.push(s);
+                    }
+                }
+                u.socks.get_mut(&s).unwrap().waits.insert(pos, Wait::Send { c, iov, total, done, flags, fds, unix_in, mmsg, tokrec, dest, cred });
+                break;
+            }
+            Err(e) => {
+                after.drop.append(&mut fds);
+                after.rel.push(tokrec);
+                after.done.push((c.id, e));
+            }
+        }
+    }
+}
+
+/// Works off what datagram changes left (receivers served, senders tried again), then
+/// writes the boxes before the answers (wave9 GX3) and publishes the poll bits.
+fn dgram_pump(u: &mut Unix, mut work: Dwork, after: &mut After) {
+    let mut pend = kstore::Pend::new();
+    for _ in 0..1_000_000 {
+        if let Some(r) = work.grew.pop() {
+            serve_dgram(u, r, &mut work, after, &mut pend);
+        } else if let Some(s) = work.retry.pop() {
+            retry_dgram(u, s, &mut work, after, &mut pend);
+        } else {
+            break;
+        }
+    }
+    for b in core::mem::take(&mut work.boxes) {
+        u.persist_pair(b);
+    }
+    kstore::flush(&mut pend);
+    for s in work.publish {
+        u.publish(s, true);
+    }
+}
+
+/// The destination of a datagram send: a `sockaddr_un` of `len` bytes at `ptr`. A path
+/// name's node comes from vfs-server in the caller's context (a call the kernel sent with
+/// it), or from the kernel ([`LxCall::ino`]); else [`NEED_KERNEL`].
+fn read_dest(cx: &Cx, ptr: u64, len: u64) -> Result<Addr, i64> {
+    if !(3..=110).contains(&len) {
+        return Err(EINVAL);
+    }
+    let b = fbsd_sa(cx, cx.copy_in(ptr, len as usize)?);
+    if b.len() < 3 || u16::from_le_bytes([b[0], b[1]]) != AF_UNIX {
+        return Err(EINVAL);
+    }
+    let name = &b[2..];
+    if name[0] == 0 {
+        return Ok(Addr::Abstract(name[1..].to_vec()));
+    }
+    let path = name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())].to_vec();
+    if cx.c.obj_flags & LX_OBJ_FLAGS_VFSCTX != 0 {
+        return match sock_node(cx, LX_VFS_SOCK_CHECK, &path) {
+            Ok(ino) => {
+                VFS_NODES.fetch_add(1, Ordering::Relaxed);
+                Ok(Addr::Path { shown: path, ino })
+            }
+            Err(None) => Err(NEED_KERNEL),
+            Err(Some(e)) => Err(e),
+        };
+    }
+    if cx.c.ino != 0 && (cx.c.ino as i64) > 0 {
+        return Ok(Addr::Path { shown: path, ino: cx.c.ino });
+    }
+    Err(NEED_KERNEL)
+}
+
+/// A datagram send on socket `sid` (`dest`: `None` for its peer).
+fn dgram_send(cx: &Cx, sid: u64, iov: Iov, control: (u64, u64), flags: u64, mmsg: Option<u64>, dest: Option<Addr>) -> (i64, u64) {
+    let total = iov.total();
+    if flags & MSG_OOB != 0 {
+        return (EOPNOTSUPP, 0);
+    }
+    {
+        let mut u = U.lock();
+        let Some(s) = u.socks.get(&sid) else { return (EBADF, 0) };
+        if dest.is_none() && s.peer() == 0 {
+            return (ENOTCONN, 0);
+        }
+        // Linux: a sender with SO_PASSCRED gets a name, so its datagrams carry one
+        if s.passcred && s.local.is_none() {
+            let r = autobind(&mut u, sid);
+            if r < 0 {
+                return (r, 0);
+            }
+        }
+        if total > (u.socks[&sid].sndbuf as usize).saturating_sub(32) {
+            return (EMSGSIZE, 0);
+        }
+    }
+    if control.0 != 0 && control.1 >= 16 {
+        // wave9 GX3: descriptors taken cannot be taken again
+        kstore::partial(cx.page(), cx.id, 0);
+    }
+    let (mut fds, socks, claim) = match parse_control(cx, control.0, control.1) {
+        Ok(f) => f,
+        Err(e) => return (e, 0),
+    };
+    let tokrec = token_record(&fds);
+    let mut after = After::default();
+    let r = 'r: {
+        let mut u = U.lock();
+        let mut unix_in = Vec::new();
+        for &(slot, _) in &socks {
+            if let Some(&s) = u.by_slot.get(&slot) {
+                if u.holds_unix_in_flight(s) {
+                    after.drop.append(&mut fds);
+                    break 'r (ETOOMANYREFS, 0);
+                }
+            }
+            unix_in.push(slot);
+        }
+        if !unix_in.is_empty() && INFLIGHT_SENT.fetch_add(unix_in.len() as u64, Ordering::Relaxed) > 256 {
+            drop(u);
+            gc();
+            u = U.lock();
+        }
+        if !u.socks.contains_key(&sid) {
+            after.drop.append(&mut fds);
+            break 'r (EBADF, 0);
+        }
+        let nonblock = cx.nonblock() || flags & MSG_DONTWAIT != 0 || kbuf(cx);
+        let cred = claim.unwrap_or(Ucred::scm_of(&cx.c));
+        let data = match iov.gather(cx, 0, total) {
+            Ok(d) => d,
+            Err(e) => {
+                after.drop.append(&mut fds);
+                break 'r (e, 0);
+            }
+        };
+        let mut work = Dwork::default();
+        let res = dgram_put(&mut u, sid, dest.as_ref(), &data, &mut fds, &mut unix_in, cred, &mut work, &mut after);
+        let r = match res {
+            Ok(Put::Done) => {
+                // wave9 GX3: what went in is its answer if lx-ipc dies now
+                kstore::partial(cx.page(), cx.id, if mmsg.is_none() { total as i64 } else { 0 });
+                (finish_now(cx, total as i64, mmsg), 0)
+            }
+            Ok(_) if nonblock => {
+                after.drop.append(&mut fds);
+                (EAGAIN, 0)
+            }
+            Ok(w) => {
+                if let Put::Full(t) = w {
+                    let v = u.blocked_on.entry(t).or_default();
+                    if !v.contains(&sid) {
+                        v.push(sid);
+                    }
+                }
+                u.socks.get_mut(&sid).unwrap().waits.push_back(Wait::Send { c: cx.c, iov, total, done: 0, flags, fds, unix_in, mmsg, tokrec, dest, cred });
+                (0, LX_REPLY_PENDING)
+            }
+            Err(e) => {
+                after.drop.append(&mut fds);
+                (e, 0)
+            }
+        };
+        dgram_pump(&mut u, work, &mut after);
+        r
+    };
+    if r.1 & LX_REPLY_PENDING == 0 {
+        after.rel.push(tokrec);
+    }
+    after.run();
+    r
+}
+
+/// w26-n: `connect` of datagram socket `sid` (`AF_UNSPEC`: no peer).
+fn dgram_connect_call(cx: &Cx, sid: u64) -> (i64, u64) {
+    let (ptr, len) = (cx.args[1], cx.args[2]);
+    if len < 2 {
+        return (EINVAL, 0);
+    }
+    let fam = match cx.copy_in(ptr, 2) {
+        Ok(b) => fbsd_sa(cx, b),
+        Err(e) => return (e, 0),
+    };
+    if fam.len() >= 2 && u16::from_le_bytes([fam[0], fam[1]]) == AF_UNSPEC {
+        return (dgram_connect(sid, None), 0);
+    }
+    match read_dest(cx, ptr, len) {
+        Ok(a) => (dgram_connect(sid, Some(a)), 0),
+        Err(NEED_KERNEL) => {
+            VFS_TO_KERNEL.fetch_add(1, Ordering::Relaxed);
+            hydra_rt::svcrt::redirect(cx.page(), 0, 0, 0)
+        }
+        Err(e) => (e, 0),
+    }
+}
+
+/// w26-n: `sendto` on datagram socket `sid`.
+fn dgram_sendto_call(cx: &Cx, sid: u64) -> (i64, u64) {
+    let a = cx.args;
+    let dest = if a[4] != 0 && a[5] != 0 {
+        match read_dest(cx, a[4], a[5]) {
+            Ok(d) => Some(d),
+            Err(NEED_KERNEL) => {
+                VFS_TO_KERNEL.fetch_add(1, Ordering::Relaxed);
+                return hydra_rt::svcrt::redirect(cx.page(), 0, 0, 0);
+            }
+            Err(e) => return (e, 0),
+        }
+    } else {
+        None
+    };
+    let mut c = cx.c;
+    c.obj_flags &= !LX_OBJ_FLAGS_VFSCTX;
+    let cx2 = Cx::from_call(&c, cx.page());
+    dgram_send(&cx2, sid, Iov::one(a[1], a[2]), (0, 0), a[3], None, dest)
+}
+
+/// `connect` of datagram socket `sid`: `addr` its peer from now on (`None`: `AF_UNSPEC`,
+/// none). Linux: refused to a socket connected to another (`EPERM`).
+fn dgram_connect(sid: u64, addr: Option<Addr>) -> i64 {
+    let mut after = After::default();
+    let r = 'r: {
+        let mut u = U.lock();
+        let mut work = Dwork::default();
+        let Some(addr) = addr else {
+            set_peer(&mut u, sid, 0, None, &mut work, &mut after);
+            dgram_pump(&mut u, work, &mut after);
+            break 'r 0;
+        };
+        if u.socks[&sid].passcred && u.socks[&sid].local.is_none() {
+            let e = autobind(&mut u, sid);
+            if e < 0 {
+                break 'r e;
+            }
+        }
+        let Some(&t) = u.names.get(&addr.key()).filter(|t| u.socks.contains_key(t)) else { break 'r ECONNREFUSED };
+        if u.socks[&t].ty != SOCK_DGRAM {
+            break 'r EPROTOTYPE;
+        }
+        let op = u.socks[&t].peer();
+        if op != 0 && op != sid {
+            break 'r EPERM;
+        }
+        let shown = u.socks[&t].local.clone().or(Some(addr));
+        set_peer(&mut u, sid, t, shown, &mut work, &mut after);
+        dgram_pump(&mut u, work, &mut after);
+        0
+    };
+    after.run();
+    r
+}
+
+/// `shutdown` of datagram socket `sid` (Linux: its own directions only; waiting receives
+/// answer 0, waiting sends `EPIPE`).
+fn dgram_shutdown(sid: u64, how: u64) -> i64 {
+    let mut after = After::default();
+    {
+        let mut u = U.lock();
+        let s = u.socks.get_mut(&sid).unwrap();
+        if how != 1 {
+            s.shut_rd = true;
+        }
+        if how != 0 {
+            s.shut_wr = true;
+        }
+        u.persist_sock(sid);
+        let mut work = Dwork::default();
+        work.grew.push(sid);
+        work.retry.push(sid);
+        work.publish.insert(sid);
+        dgram_pump(&mut u, work, &mut after);
+    }
+    after.run();
+    0
+}
+
+/// Datagram socket `sid` closed (taken out of the table already, `state` its state): its
+/// queue goes, the sockets connected to it see it gone, senders waiting for it fail.
+fn dgram_closed(u: &mut Unix, sid: u64, state: State, wmem: &Arc<Wmem>, after: &mut After) {
+    let State::Dgram { rq, peer, rpeers, .. } = state else { return };
+    let mut work = Dwork::default();
+    wmem.sid.store(0, Ordering::Relaxed);
+    let segs: Vec<Segment> = u.pairs.get_mut(&rq).map_or_else(Vec::new, |p| p.q[0].segs.drain(..).collect());
+    for mut s in segs {
+        after.drop.append(&mut s.fds);
+        let rel = s.wm.take().map(|w| (w, s.charge));
+        work.release(u, rel);
+    }
+    if let Some(p) = u.pairs.get_mut(&rq) {
+        p.q[0].chain.clear();
+    }
+    let mut fds = u.dispose_pair(rq);
+    after.drop.append(&mut fds);
+    for x in rpeers {
+        if let Some(State::Dgram { peer, .. }) = u.socks.get_mut(&x).map(|s| &mut s.state) {
+            if *peer == sid {
+                *peer = DEAD;
+                u.persist_sock(x);
+                work.publish.insert(x);
+                work.retry.push(x);
+            }
+        }
+    }
+    if peer != 0 && peer != DEAD {
+        if let Some(State::Dgram { rpeers, .. }) = u.socks.get_mut(&peer).map(|s| &mut s.state) {
+            rpeers.retain(|&x| x != sid);
+        }
+        work.publish.insert(peer);
+    }
+    if let Some(v) = u.blocked_on.remove(&sid) {
+        work.retry.extend(v);
+    }
+    dgram_pump(u, work, after);
+}
+// w26-n end
+
+// wave9 GX3: a record of tokens taken for a send (0: none, or too many to record).
 fn token_record(fds: &[u64]) -> u64 {
     if fds.is_empty() || fds.len() > kstore::TOKENS_MAX || !kstore::active() {
         return 0;
@@ -1110,6 +2012,9 @@ pub fn create(cx: &Cx) -> (i64, u64) {
         };
     }
     let me = Ucred::of(&cx.c);
+    if ty == SOCK_DGRAM {
+        return dgram_pair(u, cx, me);
+    }
     let (x, y) = (u.new_sock(ty), u.new_sock(ty));
     let pid = u.new_pair(x, y);
     u.socks.get_mut(&x).unwrap().state = State::Connected { pair: pid, side: 0, peer_cred: me, peer_addr: None };
@@ -1147,6 +2052,50 @@ pub fn create(cx: &Cx) -> (i64, u64) {
     }
 }
 
+/// w26-n: `socketpair(AF_UNIX, SOCK_DGRAM)`: two datagram sockets, each the other's peer
+/// (with the creator's credentials, as Linux).
+fn dgram_pair(mut u: crate::lock::YGuard<'_, Unix>, cx: &Cx, me: Ucred) -> (i64, u64) {
+    let a = cx.args;
+    let (x, y) = (u.new_sock(SOCK_DGRAM), u.new_sock(SOCK_DGRAM));
+    for (s, p) in [(x, y), (y, x)] {
+        if let Some(State::Dgram { peer, peer_cred, rpeers, .. }) = u.socks.get_mut(&s).map(|k| &mut k.state) {
+            *peer = p;
+            *peer_cred = Some(me);
+            rpeers.push(p);
+        }
+        u.persist_sock(s);
+    }
+    let fx = match install(&mut u, cx, x, a[1]) {
+        Ok(fd) => fd,
+        Err(e) => {
+            let mut after = After::default();
+            close_sock(&mut u, x, &mut after);
+            close_sock(&mut u, y, &mut after);
+            drop(u);
+            after.run();
+            return (e, 0);
+        }
+    };
+    let fy = match install(&mut u, cx, y, a[1]) {
+        Ok(fd) => fd,
+        Err(e) => {
+            let mut after = After::default();
+            close_sock(&mut u, y, &mut after);
+            drop(u);
+            after.run();
+            return (e, 0);
+        }
+    };
+    drop(u);
+    let mut sv = [0u8; 8];
+    sv[0..4].copy_from_slice(&(fx as i32).to_le_bytes());
+    sv[4..8].copy_from_slice(&(fy as i32).to_le_bytes());
+    match cx.copy_out(a[3], &sv) {
+        Ok(()) => (0, 0),
+        Err(e) => (if e == 0 { EFAULT } else { e }, 0),
+    }
+}
+
 /// Reads a `sockaddr_un` (`ino`: the node the kernel resolved for a path name).
 fn read_addr(cx: &Cx, ptr: u64, len: u64) -> Result<Addr, i64> {
     if !(2..=110).contains(&len) {
@@ -1158,7 +2107,7 @@ fn read_addr(cx: &Cx, ptr: u64, len: u64) -> Result<Addr, i64> {
     }
     let name = &b[2..];
     if name.is_empty() {
-        return Err(EINVAL); // autobind is not supported
+        return Err(EINVAL); // (w26-n: autobind: `bind` checks for it first)
     }
     if name[0] == 0 {
         return Ok(Addr::Abstract(name[1..].to_vec()));
@@ -1327,6 +2276,21 @@ pub fn fbsd_pre(c: &mut LxCall) {
 // wave12 GFN end
 
 fn bind(cx: &Cx, sid: u64) -> i64 {
+    // w26-n: a bare family (length 2): autobind, as Linux
+    if cx.args[2] == 2 {
+        let fam = match cx.copy_in(cx.args[1], 2) {
+            Ok(b) => fbsd_sa(cx, b),
+            Err(e) => return e,
+        };
+        if fam.len() >= 2 && u16::from_le_bytes([fam[0], fam[1]]) == AF_UNIX {
+            let mut u = U.lock();
+            if u.socks[&sid].local.is_some() {
+                return EINVAL;
+            }
+            return autobind(&mut u, sid);
+        }
+        return EINVAL;
+    }
     match read_addr(cx, cx.args[1], cx.args[2]) {
         Ok(a) => bind_addr(sid, a),
         Err(e) => e,
@@ -1368,7 +2332,7 @@ fn listen(cx: &Cx, sid: u64) -> i64 {
             u.persist_sock(sid);
             0
         }
-        State::Connected { .. } => EINVAL,
+        State::Connected { .. } | State::Dgram { .. } => EINVAL,
     }
 }
 
@@ -1392,9 +2356,6 @@ fn connect_addr(cx: &Cx, sid: u64, addr: Addr) -> i64 {
         let Some(l) = u.socks.get(&lsid) else { break 'r ECONNREFUSED };
         if l.ty != ty {
             break 'r EPROTOTYPE;
-        }
-        if ty == SOCK_DGRAM {
-            break 'r ECONNREFUSED; // unconnected datagram sockets are not supported
         }
         let listen_cred = match &l.state {
             State::Listening { cred, .. } => *cred,
@@ -1481,6 +2442,9 @@ fn accept(cx: &Cx, sid: u64, flags: u64) -> (i64, u64) {
         return (EINVAL, 0);
     }
     let mut u = U.lock();
+    if u.socks[&sid].ty == SOCK_DGRAM {
+        return (EOPNOTSUPP, 0);
+    }
     if !matches!(u.socks[&sid].state, State::Listening { .. }) {
         return (EINVAL, 0);
     }
@@ -1501,6 +2465,7 @@ fn sockopt_get(cx: &Cx, sid: u64) -> i64 {
         let cred = match &U.lock().socks[&sid].state {
             State::Connected { peer_cred, .. } => Some(*peer_cred),
             State::Listening { cred, .. } => Some(*cred),
+            State::Dgram { peer_cred, .. } => *peer_cred,
             State::Unconnected => None,
         };
         let Some(c) = cred else { return ENOTCONN };
@@ -1534,6 +2499,8 @@ fn sockopt_get(cx: &Cx, sid: u64) -> i64 {
         match opt {
             3 => int(s.ty),                                   // SO_TYPE
             4 => int(0),                                      // SO_ERROR
+            7 if s.dgram() => int(s.sndbuf),                  // w26-n: SO_SNDBUF
+            8 if s.dgram() => int(s.rcvbuf),                  // w26-n: SO_RCVBUF
             7 | 8 => int(BUFFER_LIMIT as u32),                // SO_SNDBUF, SO_RCVBUF
             16 => int(s.passcred as u32),                     // SO_PASSCRED
             17 => match &s.state {
@@ -1541,12 +2508,14 @@ fn sockopt_get(cx: &Cx, sid: u64) -> i64 {
                 // (wave16 GS: the pid as the reader's PID namespace shows it)
                 State::Connected { peer_cred, .. } => Ucred { pid: crate::pid_seen(cx, peer_cred.pid), ..*peer_cred }.bytes().to_vec(),
                 State::Listening { cred, .. } => Ucred { pid: crate::pid_seen(cx, cred.pid), ..*cred }.bytes().to_vec(),
-                State::Unconnected => Ucred { pid: 0, uid: u32::MAX, gid: u32::MAX }.bytes().to_vec(),
+                State::Dgram { peer_cred: Some(c), .. } => Ucred { pid: crate::pid_seen(cx, c.pid), ..*c }.bytes().to_vec(),
+                State::Unconnected | State::Dgram { .. } => Ucred { pid: 0, uid: u32::MAX, gid: u32::MAX }.bytes().to_vec(),
             },
             77 => {
                 // SO_PEERPIDFD: a pidfd for the peer process
                 let pid = match &s.state {
                     State::Connected { peer_cred, .. } => peer_cred.pid as u64,
+                    State::Dgram { peer_cred: Some(c), .. } => c.pid as u64,
                     _ => 0,
                 };
                 drop(u);
@@ -1593,6 +2562,43 @@ fn sockopt_set(cx: &Cx, sid: u64) -> i64 {
     if level as u32 != SOL_SOCKET {
         return ENOPROTOOPT;
     }
+    // w26-n: SO_SNDBUF/SO_RCVBUF (and the FORCE forms with CAP_NET_ADMIN) as Linux:
+    // twice the value, at most twice net.core.[wr]mem_max, at least the floors
+    if matches!(opt, 7 | 8 | 32 | 33) {
+        if len < 4 {
+            return EINVAL;
+        }
+        let v = match cx.copy_in(val, 4) {
+            Ok(v) => u32::from_le_bytes(v[..4].try_into().unwrap()),
+            Err(e) => return e,
+        };
+        let force = opt >= 32;
+        if force && cx.c.caps & CAP_NET_ADMIN == 0 {
+            return EPERM;
+        }
+        let v = if force { (v as i32).max(0) as u32 } else { v.min(WMEM_MAX) };
+        let snd = opt == 7 || opt == 32;
+        let v = v.saturating_mul(2).max(if snd { SOCK_MIN_SNDBUF } else { SOCK_MIN_RCVBUF });
+        let mut after = After::default();
+        {
+            let mut u = U.lock();
+            let s = u.socks.get_mut(&sid).unwrap();
+            if snd {
+                s.sndbuf = v;
+            } else {
+                s.rcvbuf = v;
+            }
+            if s.dgram() {
+                // (a larger buffer lets waiting senders go on)
+                let mut work = Dwork::default();
+                work.retry.push(sid);
+                work.publish.insert(sid);
+                dgram_pump(&mut u, work, &mut after);
+            }
+        }
+        after.run();
+        return 0;
+    }
     if opt == 16 {
         // SO_PASSCRED
         if len < 4 {
@@ -1613,6 +2619,9 @@ fn sockopt_set(cx: &Cx, sid: u64) -> i64 {
 fn shutdown(sid: u64, how: u64) -> i64 {
     if how > 2 {
         return EINVAL;
+    }
+    if U.lock().socks.get(&sid).is_some_and(|s| s.dgram()) {
+        return dgram_shutdown(sid, how);
     }
     let mut after = After::default();
     let r = {
@@ -1657,6 +2666,9 @@ pub fn call(cx: &Cx) -> (i64, u64) {
             Err(e) => (e, 0),
         },
         16 => (ioctl(cx, sid), 0),
+        // w26-n: a datagram socket's connect (any address family) and sendto
+        42 if U.lock().socks.get(&sid).is_some_and(|s| s.dgram()) => dgram_connect_call(cx, sid),
+        44 if U.lock().socks.get(&sid).is_some_and(|s| s.dgram()) => dgram_sendto_call(cx, sid),
         49 | 42 if cx.c.obj_flags & LX_OBJ_FLAGS_VFSCTX != 0 => by_vfs(cx, sid), // wave7 G7-5
         49 => (bind(cx, sid), 0),
         50 => (listen(cx, sid), 0),
@@ -1664,14 +2676,15 @@ pub fn call(cx: &Cx) -> (i64, u64) {
         43 => accept(cx, sid, 0),
         288 => accept(cx, sid, a[3]),
         44 => {
-            // sendto(fd, buf, len, flags, dest, addrlen): the destination must be the peer
+            // sendto(fd, buf, len, flags, dest, addrlen): a stream's (w26-n: Linux's
+            // answers) EOPNOTSUPP unconnected, EISCONN connected; a seqpacket's ignored
             let ty = U.lock().socks[&sid].ty;
-            if a[4] != 0 && U.lock().pair_of(sid).is_none() {
-                return (if ty == SOCK_DGRAM { EOPNOTSUPP } else { ENOTCONN }, 0);
+            if a[4] != 0 && ty == SOCK_STREAM {
+                return (if U.lock().pair_of(sid).is_none() { EOPNOTSUPP } else { EISCONN }, 0);
             }
             send(cx, sid, Iov::one(a[1], a[2]), (0, 0), a[3], None)
         }
-        45 => recv(cx, sid, Iov::one(a[1], a[2]), RecvKind::From(a[5]), a[3]),
+        45 => recv(cx, sid, Iov::one(a[1], a[2]), RecvKind::From(a[4], a[5]), a[3]),
         46 => sendmsg(cx, sid, a[1], a[2], None),
         47 => recvmsg(cx, sid, a[1], a[2], false),
         307 | 299 => mmsg(cx, sid),
@@ -1683,6 +2696,7 @@ pub fn call(cx: &Cx) -> (i64, u64) {
         52 => {
             let peer = match &U.lock().socks[&sid].state {
                 State::Connected { peer_addr, .. } => Some(Addr::sockaddr(peer_addr.as_ref())),
+                State::Dgram { peer, peer_addr, .. } if *peer != 0 => Some(Addr::sockaddr(peer_addr.as_ref())),
                 _ => None,
             };
             match peer {
@@ -1703,10 +2717,30 @@ fn sendmsg(cx: &Cx, sid: u64, msg: u64, flags: u64, mmsg: Option<u64>) -> (i64, 
     };
     let f = |o: usize| Cx::u64_at(&hdr, o);
     let (name, iov, iovlen, control, controllen) = (f(0), f(16), f(24), f(32), f(40));
+    if U.lock().socks.get(&sid).is_some_and(|s| s.dgram()) {
+        // w26-n: a datagram's destination (none: the peer; a path name's node from the
+        // kernel, which gets the call when it is not resolved yet)
+        let namelen = Cx::u64_at(&hdr, 8) as u32 as u64;
+        let dest = if name != 0 && namelen != 0 {
+            match read_dest(cx, name, namelen) {
+                Ok(a) => Some(a),
+                Err(NEED_KERNEL) => return hydra_rt::svcrt::redirect(cx.page(), 0, 0, 0),
+                Err(e) => return (e, 0),
+            }
+        } else {
+            None
+        };
+        return match Iov::array(cx, iov, iovlen) {
+            Ok(v) => dgram_send(cx, sid, v, (control, controllen), flags, mmsg, dest),
+            Err(e) => (e, 0),
+        };
+    }
     {
+        // (w26-n: Linux: a stream's name EOPNOTSUPP unconnected, EISCONN connected; a
+        // seqpacket's ignored)
         let u = U.lock();
-        if name != 0 && u.pair_of(sid).is_none() {
-            return (if u.socks[&sid].ty == SOCK_DGRAM { EOPNOTSUPP } else { EISCONN }, 0);
+        if name != 0 && Cx::u64_at(&hdr, 8) as u32 != 0 && u.socks[&sid].ty == SOCK_STREAM {
+            return (if u.pair_of(sid).is_none() { EOPNOTSUPP } else { EISCONN }, 0);
         }
     }
     match Iov::array(cx, iov, iovlen) {
@@ -1731,6 +2765,20 @@ fn recvmsg(cx: &Cx, sid: u64, msg: u64, flags: u64, mmsg: bool) -> (i64, u64) {
 fn mmsg(cx: &Cx, sid: u64) -> (i64, u64) {
     let a = cx.args;
     let send = cx.nr == 307;
+    if send && cx.c.ino == 0 && U.lock().socks.get(&sid).is_some_and(|s| s.dgram()) {
+        // w26-n: a datagram socket's messages to path names need their nodes: the kernel
+        // sends them one by one with their nodes (before any of them went here)
+        for i in 0..a[2].min(1024) {
+            let Ok(h) = msghdr_in(cx, a[1] + i * 64) else { break };
+            let (name, namelen) = (Cx::u64_at(&h, 0), Cx::u64_at(&h, 8) as u32 as u64);
+            if name == 0 || namelen < 3 {
+                continue;
+            }
+            if cx.copy_in(name, 3).is_ok_and(|b| fbsd_sa(cx, b).get(2).is_some_and(|&c| c != 0)) {
+                return hydra_rt::svcrt::redirect(cx.page(), 0, 0, 0);
+            }
+        }
+    }
     let mut done = 0u64;
     while done < a[2] {
         let m = a[1] + done * 64;
@@ -1758,6 +2806,9 @@ fn ioctl(cx: &Cx, sid: u64) -> i64 {
         let u = U.lock();
         let s = &u.socks[&sid];
         match cx.args[1] {
+            // w26-n: a datagram socket's: its first datagram's length, its bytes not read
+            0x541B if s.dgram() => u.dq(sid).and_then(|q| q.chain.segs.front()).map_or(0, |s| s.len as usize),
+            0x5411 if s.dgram() => s.wmem.get(),
             // FIONREAD / SIOCINQ
             0x541B => u.pair_of(sid).map_or(0, |(p, side)| {
                 let q = &u.pairs[&p].q[side];
@@ -1798,7 +2849,15 @@ fn close_sock(u: &mut Unix, sid: u64, after: &mut After) {
             after.rel.push(tokrec);
         }
     }
+    // (w26-n: the name goes first: senders tried again below find nobody under it)
+    if let Some(addr) = &s.local {
+        let key = addr.key();
+        if u.names.get(&key) == Some(&sid) {
+            u.names.remove(&key);
+        }
+    }
     match s.state {
+        st @ State::Dgram { .. } => dgram_closed(u, sid, st, &s.wmem, after),
         State::Connected { pair, side, .. } => {
             let mut gone = {
                 let p = u.pairs.get_mut(&pair).unwrap();
@@ -1827,12 +2886,6 @@ fn close_sock(u: &mut Unix, sid: u64, after: &mut After) {
             }
         }
         State::Unconnected => {}
-    }
-    if let Some(addr) = s.local {
-        let key = addr.key();
-        if u.names.get(&key) == Some(&sid) {
-            u.names.remove(&key);
-        }
     }
 }
 
@@ -1939,6 +2992,7 @@ pub fn proc_net_unix() -> alloc::string::String {
         let (flags, st) = match &s.state {
             State::Listening { .. } => (0x10000u32, 1u8),
             State::Connected { .. } => (0, 3),
+            State::Dgram { peer, .. } => (0, if *peer != 0 && *peer != DEAD { 3 } else { 1 }),
             State::Unconnected => (0, 1),
         };
         let name = match &s.local {
@@ -1974,7 +3028,7 @@ pub fn gc() {
         // Each socket's receive queues: its own, and (listening) its pending connections'
         let queues_of = |u: &Unix, sid: u64| -> Vec<(u64, usize)> {
             let mut v = Vec::new();
-            if let Some(ps) = u.pair_of(sid) {
+            if let Some(ps) = u.rq_of(sid) {
                 v.push(ps);
             }
             if let Some(State::Listening { pending, .. }) = u.socks.get(&sid).map(|s| &s.state) {
@@ -2088,6 +3142,7 @@ struct SockRec {
     st: u8,
     passcred: bool,
     shut_rd: bool,
+    shut_wr: bool,
     ino: u64,
     pair: u64,
     side: usize,
@@ -2111,10 +3166,10 @@ fn parse_sock(d: &[u8]) -> Option<SockRec> {
     let cred = Ucred { pid: r.u32()?, uid: r.u32()?, gid: r.u32()? };
     let local = addr_parse(&mut r)?;
     let peer = addr_parse(&mut r)?;
-    if !matches!(ty, SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET) || st > 2 || side > 1 {
+    if !matches!(ty, SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET) || st > 3 || side > 1 {
         return None;
     }
-    Some(SockRec { ty, st, passcred: fl & 1 != 0, shut_rd: fl & 2 != 0, ino, pair, side, listener, seq, cred, local, peer })
+    Some(SockRec { ty, st, passcred: fl & 1 != 0, shut_rd: fl & 2 != 0, shut_wr: fl & 4 != 0, ino, pair, side, listener, seq, cred, local, peer })
 }
 
 /// A connection's record: its sockets and its two queues (chains restored in the arena,
@@ -2190,7 +3245,8 @@ pub fn restore(socks: &[(u64, &[u8])], pairs: &[(u64, &[u8])], objs: &[(u32, u64
         // Connections: each socket that names one must be named back at its side
         for &(pid, d) in pairs {
             let Some(mut p) = parse_pair(d, &mut after.drop) else { continue };
-            let named = (0..2).any(|s| recs.get(&p.socks[s]).is_some_and(|r| r.st == 2 && r.pair == pid && r.side == s));
+            // (w26-n: a datagram socket's box names it at side 0)
+            let named = (0..2).any(|s| recs.get(&p.socks[s]).is_some_and(|r| r.pair == pid && ((r.st == 2 && r.side == s) || (r.st == 3 && s == 0))));
             if named {
                 u.pairs.insert(pid, p);
             } else {
@@ -2206,6 +3262,16 @@ pub fn restore(socks: &[(u64, &[u8])], pairs: &[(u64, &[u8])], objs: &[(u32, u64
             let state = match r.st {
                 0 => State::Unconnected,
                 1 => State::Listening { pending: VecDeque::new(), cred: r.cred },
+                3 => {
+                    // w26-n: a datagram socket (its peer where the order is kept)
+                    if !u.pairs.get(&r.pair).is_some_and(|p| p.socks[0] == sid) {
+                        continue;
+                    }
+                    let peer_cred = (r.side == 1).then_some(r.cred);
+                    let st = State::Dgram { rq: r.pair, peer: r.seq, peer_addr: r.peer.take(), peer_cred, rpeers: Vec::new() };
+                    u.socks.insert(sid, Sock { ty: r.ty, state: st, local: r.local.take(), passcred: r.passcred, shut_rd: r.shut_rd, nosigpipe: false, slot: None, ino: r.ino, waits: VecDeque::new(), listener: 0, seq: 0, shut_wr: r.shut_wr, sndbuf: WMEM_MAX, rcvbuf: WMEM_MAX, wmem: Wmem::new(sid) });
+                    continue;
+                }
                 _ => {
                     if !u.pairs.get(&r.pair).is_some_and(|p| p.socks[r.side] == sid) {
                         continue;
@@ -2214,9 +3280,10 @@ pub fn restore(socks: &[(u64, &[u8])], pairs: &[(u64, &[u8])], objs: &[(u32, u64
                 }
             };
             max_seq = max_seq.max(r.seq);
-            u.socks.insert(sid, Sock { ty: r.ty, state, local: r.local.take(), passcred: r.passcred, shut_rd: r.shut_rd, nosigpipe: false, slot: None, ino: r.ino, waits: VecDeque::new(), listener: r.listener, seq: r.seq });
+            u.socks.insert(sid, Sock { ty: r.ty, state, local: r.local.take(), passcred: r.passcred, shut_rd: r.shut_rd, nosigpipe: false, slot: None, ino: r.ino, waits: VecDeque::new(), listener: r.listener, seq: r.seq, shut_wr: false, sndbuf: WMEM_MAX, rcvbuf: WMEM_MAX, wmem: Wmem::new(sid) });
         }
         u.seq = max_seq + 1;
+        dgram_restored(&mut u);
         for &(slot, sid) in objs {
             let ok = u.socks.get(&sid).is_some_and(|s| s.slot.is_none()) && crate::obj::reserve(slot, LX_OBJ_KIND_UNIX);
             if !ok {
@@ -2295,6 +3362,39 @@ pub fn restore(socks: &[(u64, &[u8])], pairs: &[(u64, &[u8])], objs: &[(u32, u64
     };
     after.run();
     (live, dead)
+}
+
+/// w26-n: a restored lx-ipc's datagram sockets: who is whose peer (a peer not restored
+/// closed: [`DEAD`]), and the datagrams queued charged to their senders again.
+#[allow(dead_code)] // (linux-server never restores)
+fn dgram_restored(u: &mut Unix) {
+    let ids: Vec<(u64, u64)> = u.socks.iter().filter(|(_, s)| s.dgram()).map(|(&k, s)| (k, s.peer())).collect();
+    for (sid, peer) in ids {
+        if peer == 0 || peer == DEAD {
+            continue;
+        }
+        if u.socks.get(&peer).is_some_and(|p| p.dgram()) {
+            if let Some(State::Dgram { rpeers, .. }) = u.socks.get_mut(&peer).map(|p| &mut p.state) {
+                rpeers.push(sid);
+            }
+        } else if let Some(State::Dgram { peer, .. }) = u.socks.get_mut(&sid).map(|s| &mut s.state) {
+            *peer = DEAD;
+        }
+    }
+    let wm: BTreeMap<u64, Arc<Wmem>> = u.socks.iter().filter(|(_, s)| s.dgram()).map(|(&k, s)| (k, s.wmem.clone())).collect();
+    let boxes: Vec<u64> = u.socks.values().filter_map(|s| match s.state {
+        State::Dgram { rq, .. } => Some(rq),
+        _ => None,
+    }).collect();
+    for b in boxes {
+        let Some(p) = u.pairs.get_mut(&b) else { continue };
+        for seg in p.q[0].segs.iter_mut() {
+            if let Some(w) = wm.get(&seg.sender) {
+                w.bytes.fetch_add(seg.charge as u64, Ordering::Relaxed);
+                seg.wm = Some(w.clone());
+            }
+        }
+    }
 }
 
 /// Unix sockets and connections (the restart's log line).

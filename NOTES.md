@@ -988,3 +988,43 @@ Design and measurements: `docs/live-toram.md`.
   notify-send, PyQt6 QtDBus.
 - Merge: the lead should run IREP (installer e2e) as usual; 25-L ran the installer after a stick
   pull in `toram_vm.sh INSTALL=1` instead (IREP writes into E:\os\scratch).
+## w26-n
+
+AF_UNIX datagram sockets as Linux has them (lx-ipc), `/dev/log`, `/sys/class/net`. Design:
+`docs/unix-dgram.md`.
+
+- lx-ipc `unix.rs`: `State::Dgram` (`// w26-n` markers): every datagram socket has its own
+  box (a connection record, queue 0) kept like connections (wave9 GX3: socket record state 3);
+  sendto/sendmsg/sendmmsg with addresses, connect/AF_UNSPEC, autobind, SCM_CREDENTIALS (the
+  kernel's IDs; claims checked as Linux, EPERM), SCM_RIGHTS, Linux's send-buffer accounting
+  (`truesize`) and `max_dgram_qlen` 512, MSG_PEEK/TRUNC/DONTWAIT, SO_SNDBUF/SO_RCVBUF,
+  poll bits, shutdown, ECONNREFUSED/ENOTCONN after the peer closed, EPERM `unix_may_send`.
+  Streams: sendto/sendmsg with an address now EOPNOTSUPP unconnected and EISCONN connected
+  (Linux; was ENOTCONN / EOPNOTSUPP); seqpacket ignores the address (Linux).
+- Shared files changed:
+  - `src/lx/mod.rs` `kernel_first`: also `sendto` with a destination (takes the frame).
+  - `src/lx/xexec.rs` `sock_call`: also 44 (as connect).
+  - `src/compat/linux/unix.rs` `server_call`: 44/46/307 to path names resolve the node
+    (`send_to_path`, `sendmmsg_paths`: one sendmsg a message), lx-ipc redirects them here.
+  - `src/compat/linux/devices.rs` (uefi only): `net_sysfs_task` (started by `populate`,
+    polls `net::client::iflist` every 3 s) writes `/sys/class/net/IF` →
+    `../../devices/virtual/net/IF` with ifindex, mtu, flags, operstate, address, uevent and
+    `statistics/*` placeholders; removes interfaces gone.
+  - `src/lx/info.rs` + `src/lx/procx.rs`: `LX_INFO_PROCX` with request 0 and `LX_PX_TEXT`
+    from linux-server's host: `/proc/net/dev` (`procx::net_dev`) only.
+  - linux-server `pseudo/sys.rs` `File::NetStat` + `pseudo/mod.rs` `net_dev_text`: the
+    16 counters of `/proc/net/dev` served as `/sys/class/net/IF/statistics/X`.
+  - lx-proc `procfs/path.rs`: `sys/net/unix/max_dgram_qlen` = 512.
+  - vfs-server `calls/served.rs` `served`: opens of
+    `/sys/devices/virtual/net/IF/statistics/X` go to linux-server (through the
+    `/sys/class/net/IF` link: LX_REDIR_TEXT).
+  - Host tests: host-t30 `unit/lx_mod_objs.rs` (`kernel_first` takes the frame; sendto
+    cases), host-w7-40 `net_statistics_files`, host-w10-v2 `served` cases.
+  - `userland/hydra-logind/hydra-systemd-user.c`: comment only (the notify socket's
+    self-test now passes: Type=notify waits for READY=1).
+- New test: `tests/linux/unixdgram_test.c` + `unixdgram_expect.h` (Linux's answers, WSL
+  root). Merge: build `gcc -O1 -w -o esp/bin/unixdgram.elf tests/linux/unixdgram_test.c &&
+  strip esp/bin/unixdgram.elf` (the header next to the .c), and in scratch/run_suite.py add
+  "unixdgram" to EXTRA_TESTS and the line
+  `cmds.append("linux chroot /ubuntu /usr/bin/bash -c 'cd /tmp;cat unixdgram.elf>unixdgram;chmod 755 unixdgram;echo hydra|sudo -S timeout 300 ./unixdgram>unixdgram.out 2>&1;echo \"== unixdgram rc=$?\";grep -a FAIL unixdgram.out;tail -1 unixdgram.out'")`.
+- VM test: `tests/unix-dgram/vm-test.sh [main after]` (overlay, one VM).

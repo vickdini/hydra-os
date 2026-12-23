@@ -318,6 +318,11 @@ fn the_served_names_by_themselves() {
     assert_eq!(served::served(Tree::Sys, b"firmware", &[b"efi", b"efivars", b"X"], true), Some((LXS_LINUX, LX_VFS_PSEUDO_SYS)));
     assert_eq!(served::served(Tree::Sys, b"firmware", &[b"efi", b"efivars", b"X"], false), None);
     assert_eq!(served::served(Tree::Sys, b"firmware", &[b"efi", b"efivars"], true), None);
+    // w26-n: interface counters
+    assert_eq!(served::served(Tree::Sys, b"devices", &[b"virtual", b"net", b"eth0", b"statistics", b"rx_bytes"], true), Some((LXS_LINUX, LX_VFS_PSEUDO_SYS)));
+    assert_eq!(served::served(Tree::Sys, b"devices", &[b"virtual", b"net", b"eth0", b"statistics", b"rx_bytes"], false), None);
+    assert_eq!(served::served(Tree::Sys, b"devices", &[b"virtual", b"net", b"eth0", b"statistics"], true), None);
+    assert_eq!(served::served(Tree::Sys, b"devices", &[b"virtual", b"net", b"eth0", b"mtu"], true), None);
     assert_eq!(served::served(Tree::Sys, b"fs", &[b"cgroup", b"a", b"b", b"cgroup.procs"], false), Some((0, 0)));
     // wave13 SA: every interface file of a group is the kernel's (cgroup.threads too)
     assert_eq!(served::served(Tree::Sys, b"fs", &[b"cgroup", b"cgroup.threads"], false), Some((0, 0)));

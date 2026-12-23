@@ -94,15 +94,20 @@ fn bind_and_connect_on_a_unix_socket_go_to_the_kernel_first() {
     start(&sim, LXS_TEST, 300, 1, true, obj_handler());
     let fd = new_obj(6, LX_OBJ_KIND_UNIX);
     let d = dev_at(fd);
-    assert!(kernel_first(42, &d));
-    assert!(kernel_first(49, &d));
-    assert!(!kernel_first(43, &d));
+    let none = frame(0, [0; 6]);
+    assert!(kernel_first(42, &none, &d));
+    assert!(kernel_first(49, &none, &d));
+    assert!(!kernel_first(43, &none, &d));
+    // w26-n: sendto with a destination too (a datagram's path name), not without one
+    assert!(kernel_first(44, &frame(44, [fd as u64, 0, 1, 0, 0x1000, 12]), &d));
+    assert!(!kernel_first(44, &frame(44, [fd as u64, 0, 1, 0, 0, 0]), &d));
+    assert!(!kernel_first(46, &frame(46, [fd as u64, 0x1000, 0, 0, 0x1000, 12]), &d));
     crate::world::bkl_enter();
     assert_eq!(forward(&frame(42, [fd as u64, 0, 0, 0, 0, 0])), None);
     assert!(fast_entry(&frame(49, [fd as u64, 0, 0, 0, 0, 0])).is_none());
     // Another kind is forwarded
     let fd2 = new_obj(7, LX_OBJ_KIND_SVCTEST);
-    assert!(!kernel_first(42, &dev_at(fd2)));
+    assert!(!kernel_first(42, &none, &dev_at(fd2)));
 }
 
 #[test]

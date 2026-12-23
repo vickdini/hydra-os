@@ -212,6 +212,25 @@ fn access(cx: &Cx) -> i64 {
     0
 }
 
+/// w26-n: `/proc/net/dev` from the kernel (`LX_INFO_PROCX` without a request: the
+/// interface counters only).
+fn net_dev_text() -> Result<Vec<u8>, i64> {
+    let mut cap = 4096usize;
+    loop {
+        let mut v = alloc::vec![0u8; cap];
+        let mut io = LxProcxIo { pid: 0, tid: 0, arg: 0, buf: v.as_mut_ptr() as u64, cap: cap as u64, out: [0; 11] };
+        let n = hydra_rt::sys::lx_obj(LX_INFO_PROCX, 0, LX_PX_TEXT, &mut io as *mut LxProcxIo as u64)? as usize;
+        if n <= cap {
+            v.truncate(n);
+            return Ok(v);
+        }
+        if n > 1 << 20 {
+            return Err(EINVAL);
+        }
+        cap = n.next_power_of_two();
+    }
+}
+
 /// The text of `file`.
 fn make(file: File, tail: &[u8]) -> Result<Vec<u8>, i64> {
     Ok(match file {
@@ -240,6 +259,13 @@ fn make(file: File, tail: &[u8]) -> Result<Vec<u8>, i64> {
         // wave15 GE: from the kernel's samples (ENODEV without sensors: the kernel answers
         // from the pool's placeholder)
         File::Sensor(f) => hwmon::text(f, &sensor_samples()).ok_or(ENODEV)?.into_bytes(),
+        // w26-n: from the network service's counters (ENODEV: an interface it does not
+        // know; the kernel answers from the pool's placeholder)
+        File::NetStat(i) => {
+            let ifc = sys::net_iface(tail).ok_or(ENODEV)?;
+            let dev = net_dev_text()?;
+            sys::net_stat(core::str::from_utf8(&dev).map_err(|_| EINVAL)?, ifc, i as usize).ok_or(ENODEV)?.into_bytes()
+        }
     })
 }
 

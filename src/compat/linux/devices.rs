@@ -1712,6 +1712,11 @@ pub fn populate(root: &str) -> Result<(), &'static str> {
         crate::kprintln!("[devices] writing the device tree into {} failed at {}: errno {}", root, tree.at, -e);
         return Err("could not write the device tree");
     }
+    // w26-n: /sys/class/net, kept up to date by a task (the network service comes later)
+    #[cfg(target_os = "uefi")]
+    if !NET_TASK.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        crate::task::spawn("net-sysfs", net_sysfs_task, crate::task::TaskPriority::Normal);
+    }
     BOOTED.store(true, core::sync::atomic::Ordering::Release);
     // Access policies (Group D): the saved policy is enforced from the first setup on
     super::abac::boot_load(root);
@@ -3016,6 +3021,123 @@ pub fn refresh_bt_tree(present: bool, soft: bool) {
     }
 }
 // w24-t end
+
+// w26-n begin: /sys/class/net
+/// The `statistics` files of a network interface (Linux's `netstat_attrs`); linux-server
+/// serves the counters the network service keeps (`pseudo::sys::NET_STATS`), the rest read
+/// these placeholders' 0.
+#[cfg(target_os = "uefi")]
+const NET_STAT_FILES: [&str; 24] = [
+    "collisions", "multicast", "rx_bytes", "rx_compressed", "rx_crc_errors", "rx_dropped", "rx_errors", "rx_fifo_errors", "rx_frame_errors", "rx_length_errors", "rx_missed_errors", "rx_nohandler",
+    "rx_over_errors", "rx_packets", "tx_aborted_errors", "tx_bytes", "tx_carrier_errors", "tx_compressed", "tx_dropped", "tx_errors", "tx_fifo_errors", "tx_heartbeat_errors", "tx_packets", "tx_window_errors",
+];
+
+/// The net-sysfs task runs (started once, by `populate`).
+#[cfg(target_os = "uefi")]
+static NET_TASK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// What `/sys/class/net` shows of an interface (a change rewrites its entries).
+#[cfg(target_os = "uefi")]
+fn net_sig(i: &crate::net::client::IfEntry) -> (u32, String, u32, u32, [u8; 6]) {
+    (i.index, i.name.clone(), i.flags, i.mtu, i.mac)
+}
+
+/// Every 3 s: the network service's interfaces; when they changed, their `/sys` entries are
+/// written again (interfaces gone are removed).
+#[cfg(target_os = "uefi")]
+fn net_sysfs_task() {
+    let mut last: Option<Vec<(u32, String, u32, u32, [u8; 6])>> = None;
+    loop {
+        let ifs = crate::net::client::iflist();
+        let sig: Vec<_> = ifs.iter().map(net_sig).collect();
+        if !ifs.is_empty() && last.as_ref() != Some(&sig) {
+            refresh_net_tree(&ifs);
+            last = Some(sig);
+        }
+        crate::task::sleep_ms(3000);
+    }
+}
+
+/// Rewrites `/sys/class/net` and `/sys/devices/virtual/net` for interfaces `ifs`.
+#[cfg(target_os = "uefi")]
+fn refresh_net_tree(ifs: &[crate::net::client::IfEntry]) {
+    let Some(root) = LINUX_ROOT.lock().clone() else { return };
+    let Ok(root_ino) = crate::fs::ZfsClient::resolve(0, root.as_bytes(), true) else { return };
+    let mut tree = Tree { root: root_ino, changed: false, at: String::new() };
+    if let Err(e) = crate::fs::zfs::with_server(|s| net_tree(&mut tree, s, ifs)) {
+        crate::kprintln!("[devices] rewriting /sys/class/net failed at {}: errno {}", tree.at, -e);
+    }
+}
+
+/// The `/sys` entries of network interfaces `ifs` (Linux's `net_class` attributes; every
+/// interface as a virtual device, as for a USB or wireless one the links matter, not where
+/// they lead).
+#[cfg(target_os = "uefi")]
+fn net_tree(t: &mut Tree, s: &mut ZfsServer, ifs: &[crate::net::client::IfEntry]) -> Result<(), i64> {
+    const IFF_UP: u32 = 0x1;
+    const IFF_LOOPBACK: u32 = 0x8;
+    const IFF_RUNNING: u32 = 0x40;
+    for dir in ["/sys/class/net", "/sys/devices/virtual/net"] {
+        let Some(d) = lookup_path(s, t.root, dir) else { continue };
+        let mut gone = Vec::new();
+        let mut cookie = 0;
+        loop {
+            let Ok(entries) = s.readdir(d, cookie, 64) else { break };
+            let Some(last) = entries.last() else { break };
+            if last.next_cookie == cookie {
+                break;
+            }
+            cookie = last.next_cookie;
+            for e in &entries {
+                if e.name != b"." && e.name != b".." && !ifs.iter().any(|i| i.name.as_bytes() == &e.name[..]) {
+                    gone.push(String::from_utf8_lossy(&e.name).into_owned());
+                }
+            }
+        }
+        for n in gone {
+            remove_all(t, s, d, &n)?;
+        }
+    }
+    for i in ifs {
+        if i.name.is_empty() || i.name.contains('/') || i.name.starts_with('.') {
+            continue;
+        }
+        let d = alloc::format!("/sys/devices/virtual/net/{}", i.name);
+        let lo = i.flags & IFF_LOOPBACK != 0;
+        let mac = |m: &[u8; 6]| alloc::format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n", m[0], m[1], m[2], m[3], m[4], m[5]);
+        let up = i.flags & IFF_UP != 0;
+        let running = up && i.flags & IFF_RUNNING != 0;
+        let oper = if lo { "unknown" } else if running { "up" } else { "down" };
+        let wlan = i.name.starts_with("wl");
+        let uevent = alloc::format!("{}INTERFACE={}\nIFINDEX={}\n", if wlan { "DEVTYPE=wlan\n" } else { "" }, i.name, i.index);
+        for (name, value) in [
+            ("ifindex", alloc::format!("{}\n", i.index)),
+            ("iflink", alloc::format!("{}\n", i.index)),
+            ("type", String::from(if lo { "772\n" } else { "1\n" })),
+            ("address", mac(&i.mac)),
+            ("broadcast", if lo { mac(&[0; 6]) } else { mac(&[0xff; 6]) }),
+            ("addr_len", String::from("6\n")),
+            ("addr_assign_type", String::from("0\n")),
+            ("dev_id", String::from("0x0\n")),
+            ("dev_port", String::from("0\n")),
+            ("mtu", alloc::format!("{}\n", i.mtu)),
+            ("flags", alloc::format!("{:#x}\n", i.flags & 0xFFFF)),
+            ("operstate", alloc::format!("{}\n", oper)),
+            ("carrier", String::from(if running || lo { "1\n" } else { "0\n" })),
+            ("dormant", String::from("0\n")),
+            ("tx_queue_len", String::from(if lo { "1000\n" } else { "1000\n" })),
+            ("uevent", uevent),
+        ] {
+            t.file(s, &alloc::format!("{}/{}", d, name), &value)?;
+        }
+        for st in NET_STAT_FILES {
+            t.file(s, &alloc::format!("{}/statistics/{}", d, st), "0\n")?;
+        }
+        t.link(s, &alloc::format!("/sys/class/net/{}", i.name), &alloc::format!("../../devices/virtual/net/{}", i.name))?;
+    }
+    Ok(())
+}
+// w26-n end
 
 // w25-l begin
 /// Rewrites `/run/hydra/toram` (the copy into RAM behind the desktop moved on or ended:
