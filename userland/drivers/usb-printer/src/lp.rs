@@ -138,10 +138,17 @@ pub struct Driver {
     tries: Vec<(u32, u8)>,
     /// Free devices skipped because another driver held all their interfaces at the look
     /// (Wi-Fi, Bluetooth and USB network drivers probe new devices too): looked at again.
-    held_elsewhere: Vec<u32>,
+    /// `(handle, looks, next look at tick)`: every second for 3 looks, then every 5 s
+    /// (review 2: a Wi-Fi or Bluetooth dongle stays held for good).
+    held_elsewhere: Vec<(u32, u32, u64)>,
+    /// The main loop's clock (ticks), set before each scan.
+    pub now: u64,
     /// usb-driver did not answer the last look (busy, e.g. its own set-ups or a disk): the
     /// next scan looks again (before, the device was missed until it was plugged again).
     relook: bool,
+    /// Devices usb-driver drives itself (HID, storage) already looked at for a printer
+    /// interface (review 2: noted once, never silently skipped).
+    internal_seen: Vec<u32>,
     pub seq: u32,
     pub epoch: u64,
     /// The list of printers changed (the kernel is told: its device files).
@@ -161,7 +168,7 @@ impl Default for Driver {
 
 impl Driver {
     pub fn new() -> Self {
-        Driver { printers: Vec::new(), next_id: 1, ignored: Vec::new(), tries: Vec::new(), held_elsewhere: Vec::new(), relook: false, seq: 0, epoch: 0, changed: false, generation: 0, out_owner: None, log: Vec::new() }
+        Driver { printers: Vec::new(), next_id: 1, ignored: Vec::new(), tries: Vec::new(), held_elsewhere: Vec::new(), now: 0, relook: false, internal_seen: Vec::new(), seq: 0, epoch: 0, changed: false, generation: 0, out_owner: None, log: Vec::new() }
     }
 
     fn note(&mut self, s: String) {
@@ -246,7 +253,8 @@ impl Driver {
                     2 => {
                         self.drop_handle(h, "unplugged");
                         self.ignored.retain(|&x| x != h);
-                        self.held_elsewhere.retain(|&x| x != h);
+                        self.held_elsewhere.retain(|x| x.0 != h);
+                        self.internal_seen.retain(|&x| x != h);
                         self.tries.retain(|t| t.0 != h);
                     }
                     _ => {}
@@ -265,7 +273,7 @@ impl Driver {
     /// Whether a look at usb-driver's list is due without an event: set-ups to try again, or
     /// devices another driver held at the last look.
     pub fn wants_look(&self) -> bool {
-        self.printers.len() < MAX_PRINTERS && (self.relook || self.tries.iter().any(|t| t.1 < 3) || !self.held_elsewhere.is_empty())
+        self.printers.len() < MAX_PRINTERS && (self.relook || self.tries.iter().any(|t| t.1 < 3) || self.held_elsewhere.iter().any(|h| self.now >= h.2))
     }
 
     /// Looks at the free devices of usb-driver's list for a printer function.
@@ -286,11 +294,23 @@ impl Driver {
             if self.printers.len() >= MAX_PRINTERS {
                 break;
             }
+            if d.handle != 0 && d.flags & 1 != 0 && !self.internal_seen.contains(&d.handle) {
+                // a device usb-driver took as HID or storage: say so when it has a printer
+                // interface (it is not driven as a printer then; usb-driver logs why)
+                self.internal_seen.push(d.handle);
+                if let Ok(c) = usb.descriptor(d.handle, 2, 0) {
+                    let f = class::find_interfaces(&c);
+                    if !f.is_empty() {
+                        self.note(alloc::format!("{:04x}:{:04x}: has a printer interface, but usb-driver drives the device itself (HID/storage): not driven as a printer", d.vendor, d.product));
+                    }
+                }
+            }
             if d.handle == 0 || d.flags & 3 != 0 || self.ignored.contains(&d.handle) || self.printers.iter().any(|p| p.dev.handle == d.handle) {
                 // (claimed by another driver, not driven by usb-driver itself: it may let go)
                 if d.handle != 0 && d.flags & 3 == 2 && !self.ignored.contains(&d.handle) && !self.printers.iter().any(|p| p.dev.handle == d.handle) {
-                    self.held_elsewhere.push(d.handle);
-                    if !before.contains(&d.handle) {
+                    let looks = before.iter().find(|h| h.0 == d.handle).map_or(0, |h| h.1) + 1;
+                    self.held_elsewhere.push((d.handle, looks, self.now + if looks >= 3 { 500 } else { 100 }));
+                    if looks == 1 {
                         self.note(alloc::format!("{:04x}:{:04x}: held by another driver: looked at again", d.vendor, d.product));
                     }
                 }
@@ -349,7 +369,11 @@ impl Driver {
             if c.len() < 9 || c[1] != 2 || (u16::from_le_bytes([c[2], c[3]]) as usize) > c.len() {
                 return Err(EIO);
             }
-            found.extend(class::find_interfaces(&c));
+            // (review 2: the first configuration only, the one usb-driver sets up and judges;
+            // the others' descriptors are kept for the device files)
+            if i == 0 {
+                found.extend(class::find_interfaces(&c));
+            }
             configs.push(c);
         }
         if class::ipp_usb_only(&found) {

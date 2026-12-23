@@ -2,7 +2,7 @@
 //! machine on top of it driven the way libusb (CUPS' `usb` backend) drives a printer.
 
 use crate::class::{self, PrinterIf};
-use crate::l2dst::{fixed_mac, ArpMisses, ArpPending, ARP_RETRY, ARP_WAIT, NEG_TICKS, PEND_FRAMES, PEND_SLOTS};
+use crate::l2dst::{fixed_mac, ArpMisses, ArpPending, Queued, ARP_RETRY, ARP_WAIT, NEG_TICKS, PEND_FRAMES, PEND_SLOTS};
 use crate::lp::{self, DevRec, Driver, Polled, Usb};
 use crate::udesc;
 use crate::usbfs::{self, Claims, LpDriver, Outcome, Owners, PrinterPort, UserMem, Usbfs};
@@ -103,6 +103,8 @@ struct FakeUsb {
     short_conf: u32,
     /// List calls that fail (usb-driver busy: the call timed out).
     fail_list: u32,
+    /// A second configuration's descriptor.
+    second_conf: Option<Vec<u8>>,
 }
 
 impl FakeUsb {
@@ -137,6 +139,7 @@ impl Usb for FakeUsb {
                 Ok(d.1[..4].to_vec())
             }
             (2, 0) => Ok(d.1.clone()),
+            (2, 1) if self.second_conf.is_some() => Ok(self.second_conf.clone().unwrap()),
             (3, 1) => Ok(string_desc("HP")),
             (3, 2) => Ok(string_desc("LaserJet 1020")),
             (3, 3) => Ok(string_desc("SN123")),
@@ -789,11 +792,47 @@ fn printer_held_by_another_driver_is_looked_at_again() {
     let mut d = Driver::new();
     d.scan(&mut u);
     assert!(d.printers.is_empty());
+    assert!(!d.wants_look(), "not before a second");
+    // looked at every second 3 times, then every 5 s (a dongle held for good)
+    for t in [100u64, 200] {
+        d.now = t;
+        assert!(d.wants_look());
+        d.scan(&mut u);
+    }
+    d.now = 300;
+    assert!(!d.wants_look(), "backed off after 3 looks");
+    d.now = 699;
+    assert!(!d.wants_look());
+    d.now = 700;
     assert!(d.wants_look());
     u.devices[0].0.flags = 0; // let go
     d.scan(&mut u);
     assert_eq!(d.printers.len(), 1, "found without a new event");
     assert!(!d.wants_look());
+}
+
+#[test]
+fn printer_taken_by_usb_driver_is_noted_once() {
+    let mut u = FakeUsb::with(simple_config());
+    u.devices[0].0.flags = 1; // usb-driver drives it itself (HID/storage)
+    u.event(1, 7);
+    let mut d = Driver::new();
+    d.scan(&mut u);
+    d.scan(&mut u);
+    assert!(d.printers.is_empty());
+    assert_eq!(d.log.iter().filter(|l| l.contains("usb-driver drives the device itself")).count(), 1);
+}
+
+#[test]
+fn only_the_first_configuration_counts() {
+    // a printer interface in configuration 2 only: usb-driver sets up configuration 1
+    let mut u = FakeUsb::with(config(1, 1, &[iface(0, 0, 1, 3, 1, 1), ep(0x81, 3, 8)]));
+    u.devices[0].0.configs = 2;
+    u.second_conf = Some(config(2, 1, &[iface(0, 0, 2, 7, 1, 2), ep(0x01, 2, 512), ep(0x82, 2, 512)]));
+    u.event(1, 7);
+    let mut d = Driver::new();
+    d.scan(&mut u);
+    assert!(d.printers.is_empty());
 }
 
 #[test]
@@ -899,6 +938,30 @@ fn printer_is_held_by_one_file_at_a_time() {
 }
 
 #[test]
+fn killed_inside_sync_bulk_is_flushed_and_bad_endpoint_claims_nothing() {
+    let c = Chain::new(simple_config());
+    let mem = Mem::default();
+    let own = TestClaims::default();
+    let mut fs = Usbfs::new(c.port());
+    // a bad endpoint: refused before any claim
+    assert_eq!(fs.bulk_step(&c, &own, 0x05, &mut vec![1; 8], 8, &mut None), Some(Err(usbfs::ENOENT)));
+    mem.put(0x40_000, &[1; 8]);
+    assert_eq!(fs.submit(&mem, &c, &own, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x07, 0x40_000, 8)), usbfs::ENOENT);
+    assert!(!fs.claimed && own.0.borrow().holder(c.id).is_none(), "no claim left behind");
+    // USBDEVFS_BULK of 200 KB into a slow printer: one step hands data over, then the
+    // program is killed (no URB records it)
+    c.u.borrow_mut().take_max = 1;
+    c.u.borrow_mut().finish_per_poll = 1;
+    let mut data = vec![0x44u8; 200_000];
+    let mut end = None;
+    assert_eq!(fs.bulk_step(&c, &own, 0x01, &mut data, 200_000, &mut end), None);
+    assert!(fs.bulk_dirty);
+    assert!(fs.close(&c, &own), "flushed at the close");
+    let p = &c.d.borrow().printers[0];
+    assert!(p.queued - p.written <= (lp::OUT_CHUNK * lp::OUT_INFLIGHT) as u64);
+}
+
+#[test]
 fn reap_fault_keeps_the_urb() {
     let c = Chain::new(simple_config());
     let mem = Mem::default();
@@ -948,13 +1011,14 @@ fn arp_waits_do_not_block_and_answers_release_frames() {
         f
     };
     let host = [10, 0, 2, 9];
-    assert!(p.queue(0, host, frame(1), &req, 1000), "first frame: the request goes");
-    assert!(!p.queue(0, host, frame(2), &req, 1001), "already asked");
+    const GW: [u8; 4] = [10, 0, 2, 2];
+    assert_eq!(p.queue(0, host, frame(1), &req, 1000, GW), Queued::Request, "first frame: the request goes");
+    assert_eq!(p.queue(0, host, frame(2), &req, 1001, GW), Queued::Waiting, "already asked");
     assert!(p.waiting(0, host) && p.busy());
     assert!(!p.waiting(1, host), "per card");
     // more frames than kept: the oldest go
     for n in 3..10 {
-        p.queue(0, host, frame(n), &req, 1002);
+        p.queue(0, host, frame(n), &req, 1002, GW);
     }
     let got = p.answered(0, host, [1, 2, 3, 4, 5, 6]);
     assert_eq!(got.len(), PEND_FRAMES);
@@ -963,7 +1027,7 @@ fn arp_waits_do_not_block_and_answers_release_frames() {
     assert!(!p.busy());
     assert!(p.answered(0, host, [0; 6]).is_empty());
     // retries, then the wait ends (the caller notes a miss)
-    p.queue(0, host, frame(1), &req, 2000);
+    p.queue(0, host, frame(1), &req, 2000, GW);
     let d = p.tick(2000 + ARP_RETRY - 1);
     assert!(d.resend.is_empty() && d.expired.is_empty());
     let d = p.tick(2000 + ARP_RETRY);
@@ -971,12 +1035,18 @@ fn arp_waits_do_not_block_and_answers_release_frames() {
     let d = p.tick(2000 + ARP_WAIT);
     assert_eq!(d.expired, vec![(0, host)]);
     assert!(!p.busy());
-    // every slot taken: the oldest wait ends
-    for i in 0..PEND_SLOTS as u8 + 1 {
-        p.queue(0, [10, 0, 3, i], frame(i), &req, 3000 + i as u64);
+    // every slot taken by young waits (a scan): the new frame is refused, nothing evicted
+    assert_eq!(p.queue(0, GW, frame(0), &req, 3000, GW), Queued::Request);
+    for i in 1..PEND_SLOTS as u8 {
+        assert_eq!(p.queue(0, [10, 0, 3, i], frame(i), &req, 3000, GW), Queued::Request);
     }
-    assert!(!p.waiting(0, [10, 0, 3, 0]));
-    assert!(p.waiting(0, [10, 0, 3, PEND_SLOTS as u8]));
+    assert_eq!(p.queue(0, [10, 0, 3, 99], frame(9), &req, 3001, GW), Queued::Full);
+    assert!(p.waiting(0, GW));
+    // later: the oldest wait older than ARP_RETRY makes room, never the gateway's
+    assert_eq!(p.queue(0, [10, 0, 3, 99], frame(9), &req, 3000 + ARP_RETRY, GW), Queued::Request);
+    assert!(p.waiting(0, GW), "the gateway's wait kept");
+    assert!(!p.waiting(0, [10, 0, 3, 1]), "the oldest other went");
+    assert!(p.waiting(0, [10, 0, 3, 99]));
     p.forget_card(0);
     assert!(!p.busy());
 }

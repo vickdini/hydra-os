@@ -1026,9 +1026,11 @@ Printing (docs/printing.md), the live stick's install button after a pull, app p
   stub, `usb_printer` in the expected service list (after `bt_driver`).
 - `tools/live-toram/toram_vm.sh`: in full mode the "Install Hydra" click goes to
   `INSTALL_CLICK_FULL` (686 486; the window's text is a line longer there).
-- Review 1 open items (mine): a printer not taken by usb-printer was seen twice (cause not
-  proven; the silent paths now log and retry: docs/printing.md, Tests); a TCP connect to an
-  absent host times out instead of `EHOSTUNREACH` since ARP no longer waits.
+- Review 1 open item (mine): a printer not taken by usb-printer was seen twice (cause not
+  proven; every silent path now logs and retries, review 2 included usb-driver-driven
+  printers: docs/printing.md, Tests). Review 2: TCP connects to an absent next hop fail with
+  `EHOSTUNREACH` after 1 s (net-server `stack::hop_unreachable` from `iface::arp_tick`), UDP
+  sends to it get `EHOSTUNREACH` for 2 s (`send_ip_result`).
 - Open items for other owners: mDNS needs multicast receive/loopback and separate IPv4/IPv6
   binds on 5353 (network stack); `bash -i` under sudo's pty hangs and `timeout` around it never
   ends (tty job control/signals); after a net-server restart old listening sockets return

@@ -325,11 +325,19 @@ pub fn usb_printer_entries(controllers: &[String], _disks: &[(usize, UsbDisk)]) 
         let bus = if sup { 2u32 } else { 1 };
         let dev = match nums.iter().find(|e| e.0 == p.id && e.1 == bus) {
             Some(e) => e.2,
-            None => {
-                let d = (64u32..128).find(|d| !nums.iter().any(|e| e.1 == bus && e.2 == *d)).unwrap_or(127);
-                nums.push((p.id, bus, d));
-                d
-            }
+            None => match (64u32..128).find(|d| !nums.iter().any(|e| e.1 == bus && e.2 == *d)) {
+                Some(d) => {
+                    nums.push((p.id, bus, d));
+                    d
+                }
+                None => {
+                    // (64 printers on one bus: no number left; none is shared)
+                    crate::kprintln!("[usblp] printer {}: no device number left on bus {}: no device files", p.id, bus);
+                    p.bus = 0;
+                    p.dev = 0;
+                    continue;
+                }
+            },
         };
         p.bus = bus;
         p.dev = dev;

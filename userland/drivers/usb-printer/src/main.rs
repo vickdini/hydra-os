@@ -357,6 +357,7 @@ fn main(_args: &[&str]) {
     };
     let mut st = St { drv: Driver::new(), usb: UsbBus { win: usbwin, stale: Cell::new(false) }, win };
     let _ = st.usb.call(MSG_USBDEV_RELEASE, [0, 0, 0, 0]);
+    st.drv.now = sys::uptime_ticks();
     st.drv.scan(&mut st.usb);
     st.flush_log();
     println!("[usb-printer] serving endpoint {:#x}: {} printer(s)", ENDPOINT_USB_LP, st.drv.printers.len());
@@ -371,6 +372,7 @@ fn main(_args: &[&str]) {
             Ok((0, _)) => {
                 // (once a second while there is no printer, or a device to look at again)
                 let now = sys::uptime_ticks();
+                st.drv.now = now;
                 if (st.drv.printers.is_empty() || st.drv.wants_look()) && now >= next_scan {
                     next_scan = now + 100;
                     st.drv.scan(&mut st.usb);

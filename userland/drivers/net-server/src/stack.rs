@@ -60,6 +60,8 @@ pub const ENOTCONN: i64 = -107;
 pub const EPIPE: i64 = -32;
 /// Linux errno for Network Is Unreachable (`-101`).
 pub const ENETUNREACH: i64 = -101;
+/// w26-d review 2: the next hop did not answer ARP (Linux's answer after a failed resolution).
+pub const EHOSTUNREACH: i64 = -113;
 
 /// Maximum TCP segment payload size over standard 1500-byte Ethernet MTU (`1460` bytes).
 const MSS: usize = 1460;
@@ -422,6 +424,16 @@ fn send_ip(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8]) {
 
 /// [`send_ip`] for a socket bound to device `oif` (an interface index; 0: none).
 fn send_ip_on(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, payload: &[u8]) {
+    let _ = send_ip_result(src, dst, oif, proto, payload);
+}
+
+/// w26-d review 2: [`send_ip_on`] with the one link error a sender is told: `EHOSTUNREACH`
+/// when the next hop did not answer ARP a moment ago (as Linux after a failed resolution).
+fn send_ip_result(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, payload: &[u8]) -> Result<(), i64> {
+    let unreach = |r: Result<(), &'static str>| match r {
+        Err(e) if e == crate::iface::ARP_FAILED => Err(EHOSTUNREACH),
+        _ => Ok(()),
+    };
     if is_local(dst) {
         count(&LO, payload.len() + 20);
         // Loopback: delivered by the next poll_loopback (after the current request)
@@ -429,11 +441,11 @@ fn send_ip_on(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, payload: 
         if q.len() < 4096 {
             q.push_back((src, dst, proto, payload.to_vec()));
         }
-        return;
+        return Ok(());
     }
     // wave13 GFX: a virtual link first; other namespaces have no card
     if crate::netns::link_send(src, dst, proto, payload) || crate::netns::cur() != 0 {
-        return;
+        return Ok(());
     }
     // w23-r: through the routing table (`rtable.rs`): the bound device's routes, else the
     // source address's card's, else all
@@ -444,14 +456,34 @@ fn send_ip_on(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, payload: 
     match hit {
         Ok(h) => {
             let from = if src != [0; 4] { src } else { h.src };
-            let _ = crate::iface::iface(h.card).lock().send_ipv4_via(from, dst, h.next_hop, proto, payload);
+            unreach(crate::iface::iface(h.card).lock().send_ipv4_via(from, dst, h.next_hop, proto, payload))
         }
         // (no route at all: wave 16's choice, as before the table)
         Err(crate::rtable::ENETUNREACH) if oif == 0 => {
             let c = crate::iface::route_from(src, dst);
-            let _ = crate::iface::iface(c).lock().send_ipv4(dst, proto, payload);
+            unreach(crate::iface::iface(c).lock().send_ipv4(dst, proto, payload))
         }
-        Err(_) => {}
+        Err(_) => Ok(()),
+    }
+}
+
+/// w26-d review 2: next hop `hop` on card `card` did not answer ARP: connections still
+/// connecting through it fail with `EHOSTUNREACH` (as Linux, after its ~3 s of ARP), not
+/// with `ETIMEDOUT` after all their SYN retries.
+pub fn hop_unreachable(card: usize, hop: [u8; 4]) {
+    let mut stack = STACK.lock();
+    for c in stack.tcp.values_mut() {
+        if c.state != TcpState::SynSent || is_local(c.remote_ip) {
+            continue;
+        }
+        let via = match crate::iface::lookup_from(c.local_ip, c.remote_ip) {
+            Ok(h) => Some((h.card, h.next_hop)),
+            Err(_) => None,
+        };
+        if via == Some((card, hop)) || (via.is_none() && c.remote_ip == hop) {
+            c.error = Some(EHOSTUNREACH);
+            c.state = TcpState::Closed;
+        }
     }
 }
 
@@ -1722,7 +1754,8 @@ pub fn udp_send(id: u32, ip: [u8; 4], port: u16, data: &[u8]) -> Result<usize, i
     let src = route_source(ip, hint)?;
     let mut buf = alloc::vec![0u8; 8 + data.len()];
     let n = crate::net::udp::UdpPacket::serialize(lport, port, data, &mut buf).map_err(|_| -90i64)?; // EMSGSIZE
-    send_ip_on(src, ip, hint.oif, IpProtocol::Udp, &buf[..n]);
+    // w26-d review 2: EHOSTUNREACH when the next hop did not answer ARP a moment ago
+    send_ip_result(src, ip, hint.oif, IpProtocol::Udp, &buf[..n])?;
     Ok(data.len())
 }
 

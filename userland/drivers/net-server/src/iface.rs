@@ -179,19 +179,24 @@ impl Interface {
         }
         let now = hydra_rt::sys::uptime_ticks();
         if ARP_MISSES.lock().recent(self.card, next_hop_ip, now) {
-            return Err("ARP request timed out: unable to resolve target MAC address");
+            return Err(ARP_FAILED);
         }
         let mut arp_buf = [0u8; 28];
         ArpPacket::new_request(self.mac, self.ip, next_hop_ip).serialize(&mut arp_buf)?;
         let mut eth_buf = [0u8; 64];
         let eth_len = EthernetFrame::serialize(EthernetFrame::BROADCAST_MAC, self.mac, EtherType::Arp, &arp_buf, &mut eth_buf)?;
-        if ARP_PENDING.lock().queue(self.card, next_hop_ip, frame.to_vec(), &eth_buf[..eth_len], now) {
-            // (frames queued before it go out first)
-            nic::flush(self.card);
-            nic::send_frame(self.card, &eth_buf[..eth_len])?;
-            nic::flush(self.card);
+        let q = ARP_PENDING.lock().queue(self.card, next_hop_ip, frame.to_vec(), &eth_buf[..eth_len], now, self.gateway);
+        match q {
+            crate::l2dst::Queued::Request => {
+                // (frames queued before it go out first)
+                nic::flush(self.card);
+                nic::send_frame(self.card, &eth_buf[..eth_len])?;
+                nic::flush(self.card);
+                Ok(())
+            }
+            crate::l2dst::Queued::Waiting => Ok(()),
+            crate::l2dst::Queued::Full => Err("too many addresses waiting for ARP answers"),
         }
-        Ok(())
     }
 
     /// Encapsulates an IPv4 payload into an Ethernet frame and transmits it over the physical link.
@@ -256,6 +261,10 @@ impl Interface {
     }
 }
 
+/// w26-d review 2: the send error for a next hop that did not answer ARP a moment ago
+/// (`stack.rs` makes it `EHOSTUNREACH`).
+pub const ARP_FAILED: &str = "ARP request timed out: unable to resolve target MAC address";
+
 /// w26-d: addresses whose ARP request went unanswered a moment ago (`l2dst.rs`).
 pub static ARP_MISSES: Mutex<crate::l2dst::ArpMisses> = Mutex::new(crate::l2dst::ArpMisses::new());
 /// w26-d review 1: frames waiting for an ARP answer (`l2dst.rs`).
@@ -281,6 +290,8 @@ pub fn arp_tick(now: u64) {
     }
     for (c, ip) in due.expired {
         ARP_MISSES.lock().note(c, ip, now);
+        // w26-d review 2: connections connecting through it fail now (EHOSTUNREACH)
+        crate::stack::hop_unreachable(c, ip);
     }
 }
 

@@ -62,7 +62,7 @@ static WINDOW: [AtomicU64; CARDS] = [const { AtomicU64::new(0) }; CARDS];
 static MAC: [Mutex<[u8; 6]>; CARDS] = [const { Mutex::new([0; 6]) }; CARDS];
 /// Frames waiting to be sent, laid out as the batch request wants them.
 static TX: [Mutex<(Vec<u8>, usize)>; CARDS] = [const { Mutex::new((Vec::new(), 0)) }; CARDS];
-/// Frames received and not yet handed to the stack ([`receive_one`], used while ARP waits).
+/// Frames received and not yet handed to the stack (fetched in batches by `receive_frames`).
 static RX_QUEUE: [Mutex<Vec<Vec<u8>>>; CARDS] = [const { Mutex::new(Vec::new()) }; CARDS];
 
 // wave16 GN begin: the adapter's state as its driver counts it

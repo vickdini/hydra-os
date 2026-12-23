@@ -1597,11 +1597,18 @@ impl Xhci {
         // interfaces are not driven then (else the printer were unreachable). Devices whose
         // printer interface usb-printer leaves alone (IPP over USB only, no bulk OUT, or
         // `nousblp`) keep their HID and storage functions here.
-        let printer = !self.nousblp && lpclass::drivable(&lpclass::find_interfaces(&conf)).is_some();
+        let lp_ifs = lpclass::find_interfaces(&conf);
+        let printer = !self.nousblp && lpclass::drivable(&lp_ifs).is_some();
         let (found, msd) = if printer && (!found.is_empty() || msd.is_some()) {
             println!("[usb-driver] {}: a printer: its HID and storage interfaces are left to the printer driver", self.loc(di));
             (Vec::new(), None)
         } else {
+            // review 2: a printer interface on a device driven here (HID/storage): why
+            if !lp_ifs.is_empty() && (!found.is_empty() || msd.is_some()) {
+                let why = if self.nousblp { "boot word nousblp" } else { "no printer interface the printer driver takes (protocols 1-3 with bulk OUT)" };
+                let protos: Vec<u8> = lp_ifs.iter().map(|p| p.protocol).collect();
+                println!("[usb-driver] {}: has printer interface(s) (protocols {:?}) but is driven here as HID/storage: {}", self.loc(di), protos, why);
+            }
             (found, msd)
         };
         println!(

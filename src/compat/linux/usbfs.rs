@@ -199,6 +199,9 @@ pub struct Usbfs {
     pub claimed: bool,
     /// This file's token in [`Claims`].
     pub who: u64,
+    /// A synchronous `USBDEVFS_BULK` handed OUT data to the driver (no URB records it): the
+    /// last close flushes then too (review 2: a program killed inside the call).
+    pub bulk_dirty: bool,
     /// The program asked to drop the right to claim (`USBDEVFS_DROP_PRIVILEGES`): only the
     /// interfaces in this mask may be claimed.
     pub allowed_mask: u32,
@@ -226,7 +229,7 @@ fn le64(b: &[u8], at: usize) -> u64 {
 
 impl Usbfs {
     pub fn new(port: PrinterPort) -> Self {
-        Usbfs { port, claimed: false, who: new_owner(), allowed_mask: u32::MAX, urbs: VecDeque::new(), gone: false }
+        Usbfs { port, claimed: false, who: new_owner(), bulk_dirty: false, allowed_mask: u32::MAX, urbs: VecDeque::new(), gone: false }
     }
 
     /// URBs waiting (for tests and logs).
@@ -330,6 +333,10 @@ impl Usbfs {
                 }
             }
             URB_TYPE_BULK => {
+                // (the endpoint first: a bad one leaves no claim behind)
+                if !self.our_ep(ep) {
+                    return ENOENT;
+                }
                 if !self.claimed {
                     // (Linux claims the interface of an endpoint used without a claim; a
                     // printer's is claimed once by this file)
@@ -337,9 +344,6 @@ impl Usbfs {
                     if r != 0 {
                         return r;
                     }
-                }
-                if !self.our_ep(ep) {
-                    return ENOENT;
                 }
                 if ep & 0x80 != 0 {
                     u.wait = Wait::Data;
@@ -563,7 +567,7 @@ impl Usbfs {
     /// has not sent yet is dropped (it must not print into the next job), then the printer
     /// is given back. `true` when the driver's queue was flushed.
     pub fn close(&mut self, drv: &dyn LpDriver, claims: &dyn Claims) -> bool {
-        let out_pending = self.urbs.iter().any(|u| u.kind == URB_TYPE_BULK && u.ep & 0x80 == 0 && matches!(u.wait, Wait::Push(_) | Wait::Written(_)));
+        let out_pending = self.bulk_dirty || self.urbs.iter().any(|u| u.kind == URB_TYPE_BULK && u.ep & 0x80 == 0 && matches!(u.wait, Wait::Push(_) | Wait::Written(_)));
         let flushed = out_pending && !self.gone && drv.flush().is_ok();
         self.urbs.clear();
         if self.claimed {
@@ -579,14 +583,14 @@ impl Usbfs {
         if self.gone {
             return Some(Err(ENODEV));
         }
+        if !self.our_ep(ep) {
+            return Some(Err(ENOENT));
+        }
         if !self.claimed {
             let r = self.claim(self.port.iface, claims);
             if r != 0 {
                 return Some(Err(r));
             }
-        }
-        if !self.our_ep(ep) {
-            return Some(Err(ENOENT));
         }
         if ep & 0x80 != 0 {
             return match drv.read(len) {
@@ -603,6 +607,9 @@ impl Usbfs {
         while !data.is_empty() {
             match drv.write(data) {
                 Ok((k, _, q)) => {
+                    if k > 0 {
+                        self.bulk_dirty = true;
+                    }
                     data.drain(..k.min(data.len()));
                     if data.is_empty() {
                         *end = Some(q);
@@ -618,7 +625,11 @@ impl Usbfs {
             *end = Some(drv.state().map(|s| s.1).unwrap_or(0));
         }
         match drv.state() {
-            Ok((w, _, _)) if w >= end.unwrap_or(0) => Some(Ok(total)),
+            Ok((w, _, _)) if w >= end.unwrap_or(0) => {
+                // (all of it written: nothing of this call left in the driver's queue)
+                self.bulk_dirty = false;
+                Some(Ok(total))
+            }
             Ok(_) => None,
             Err(e) => Some(Err(e)),
         }

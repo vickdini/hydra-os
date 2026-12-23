@@ -11,7 +11,7 @@ dialogs talk to it as on Ubuntu. What Hydra adds:
 | usblp | `usblp.rs` | `/dev/usb/lpN` (major 180, `root:lp 0660`): write prints, read returns the back channel, `LPGETSTATUS`, `LPIOC_GET_DEVICE_ID` and the other `LPIOC_*` |
 | sysfs | `usblp.rs`, `hwinfo.rs` | The printer's USB device and interface directories (`descriptors`, `uevent`, `ieee1284_id`, `usbmisc/lpN`), `/sys/class/usbmisc`, `/sys/dev/char/180:N`: libusb and libudev enumerate it; `lsusb` shows it |
 | usb-driver | `main.rs`, `udesc.rs`, `usbdev.rs` | A device whose printer interface the printer driver will take (bulk OUT, protocol 1-3: `class::drivable`, the same rule usb-printer uses; not under `nousblp`) is no longer taken whole by usb-driver's storage or HID code (MFPs with a card reader): the printer driver gets it. Other devices with a class 7 interface (IPP over USB only, vendor protocols, no bulk OUT, or any under `nousblp`) keep their HID and storage functions. The printer class `GET_DEVICE_ID` (interface in wIndex' high byte) passes the control filter |
-| net-server | `l2dst.rs`, `iface.rs` | Broadcast and multicast destinations need no ARP (no broadcast address on a /31 or /32); ARP never waits: a frame for an unresolved address is kept (3 per address, 8 addresses) while the request is out (sent again every 0.3 s) and goes with the answer; no answer in 1 s: its frames are dropped and the address fails at once for 2 s, unless it speaks first (any ARP from it clears that). Was: 15 s per send, the server restarted as hung |
+| net-server | `l2dst.rs`, `iface.rs` | Broadcast and multicast destinations need no ARP (no broadcast address on a /31 or /32); ARP never waits: a frame for an unresolved address is kept (3 per address, 8 addresses; with all 8 taken a wait older than 0.3 s makes room, never the gateway's, else the new frame is refused) while the request is out (sent again every 0.3 s) and goes with the answer; no answer in 1 s: its frames are dropped, connections still connecting through it fail with `EHOSTUNREACH`, and for 2 s sends to it fail at once (UDP: `EHOSTUNREACH`), unless it speaks first (any ARP from it clears that). Was: 15 s per send, the server restarted as hung |
 | install script | `tools/printing/install-printing.sh` | Packages, services, lpadmin group, the PDF queue |
 | fake printer | `tools/printing/fake_usb_printer.py` | A usbredir USB printer for QEMU: end-to-end tests without hardware |
 
@@ -52,7 +52,7 @@ interface claimed elsewhere), another `lpN` open too; so two programs' bytes nev
 
 **Close of a killed program** (review 1): the last close of a usbfs file (also when the CUPS
 backend was killed or crashed) drops the driver's unsent queue if the file still had OUT URBs
-pending, before the printer is given back (after the closing call's locks are released, as a
+pending or was inside a synchronous `USBDEVFS_BULK` that handed data over (review 2), before the printer is given back (after the closing call's locks are released, as a
 driver call): the rest of a cancelled job never prints into the next one. What is already out
 at usb-driver (at most 12 × 16 KiB) still goes. An `lpN` close does not cancel its queued
 data (as usblp).
@@ -66,8 +66,8 @@ firmware updates); the filter never lets through requests that change the device
 state (`SET_CONFIGURATION`, `SET_ADDRESS`, `SET_INTERFACE`) and nothing reaches other devices.
 Treat `lp` membership as "may operate the printers".
 
-**Device numbers**: a printer's `/dev/bus/usb/BBB/DDD` number is given once, from 64 up, and
-kept while it is plugged in (a USB stick coming or going does not renumber it; the disks
+**Device numbers**: a printer's `/dev/bus/usb/BBB/DDD` number is given once, from 64 up (none
+left: no device files, never a shared number), and kept while it is plugged in (a USB stick coming or going does not renumber it; the disks
 count from 2). `lpN` is the printer's place in the driver's list.
 
 The usbfs state's lock is a `YieldLock` (its holder may wait for the driver up to 3 s: other
@@ -92,7 +92,11 @@ drives a printer's HID and storage interfaces as any device's.
 
 usb-driver drives a device whole or not at all (`internal`): it has no per-interface split.
 So an MFP whose printer interface usb-printer takes loses its card reader and HID buttons;
-one usb-printer leaves alone keeps them and its printer interface is unused.
+one usb-printer leaves alone keeps them and its printer interface is unused (usb-driver logs
+"has printer interface(s) ... driven here as HID/storage" with the reason, usb-printer "has a
+printer interface, but usb-driver drives the device itself"). Both judge the first
+configuration only (the one usb-driver sets up). A device another driver holds is looked at
+again every second for 3 looks, then every 5 s.
 
 ### Not done
 
@@ -147,7 +151,9 @@ Known log noise: `CreateProfile failed: ... org.freedesktop.ColorManager` (no co
 
 ## Tests
 
-- Host: `tests/host-w26-d` (33 tests; review 1 added: one holder per printer (usbfs and lp,
+- Host: `tests/host-w26-d` (36 tests; review 2 added: a killed sync bulk flushed, a bad
+  endpoint claims nothing, the held-device back-off, a usb-driver-driven printer noted once,
+  the first configuration only, the ARP queue refusing rather than evicting young waits; review 1 added: one holder per printer (usbfs and lp,
   `EBUSY`), a killed program's close dropping its unsent data, a reap that faults keeps the
   URB, `drivable`, /31 and /32, the non-blocking ARP queue, and the driver looking again
   after a short configuration answer, a device another driver held, or a list call
@@ -195,7 +201,14 @@ Known log noise: `CreateProfile failed: ... org.freedesktop.ColorManager` (no co
   short configuration answer, a device held by another driver at the look. Each now logs
   (`asked again`, `set-up failed`, `held by another driver`) and is looked at again at the
   next scan (once a second); the next occurrence shows which it was. Not seen in the runs
-  after that fix (one boot, one replug).
+  after that fix (one boot, one replug). Review 2 also logs a printer that usb-driver drives
+  itself (the most plausible remaining cause) and makes both drivers judge the same
+  configuration; not seen in the review 2 run (one boot).
+- VM after review 2 (2026-12-23): TCP connect to two absent 10.0.2.x hosts: `EHOSTUNREACH`
+  after 1.0 s each; UDP to an absent host: the first send ok, the next ones (1.3 s and 2.6 s
+  later) `EHOSTUNREACH`. The CUPS backend SIGKILLed (`kill -KILL`) 4 s into a 3 MB job: the log
+  says `closed with data queued: dropped`, a usbfs claim right after works (not `EBUSY`),
+  and the next job printed (`SECOND-JOB-AFTER-BACKEND-KILL` the last bytes the fake got).
 
 ## NUC (real hardware) plan, over SSH
 

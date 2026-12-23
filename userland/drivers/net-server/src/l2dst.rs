@@ -95,6 +95,17 @@ struct Waiting {
     frames: VecDeque<Vec<u8>>,
 }
 
+/// What [`ArpPending::queue`] did with a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Queued {
+    /// Kept; the request goes out now.
+    Request,
+    /// Kept; a request is out already.
+    Waiting,
+    /// Not kept: every slot holds a younger wait.
+    Full,
+}
+
 /// Frames waiting for an ARP answer.
 pub struct ArpPending {
     list: Vec<Waiting>,
@@ -112,25 +123,32 @@ impl ArpPending {
         ArpPending { list: Vec::new() }
     }
 
-    /// Keeps `frame` for `ip` on `card`. `true` when the request (`request`) must go out now
-    /// (no request for it is out yet). With every slot taken the oldest address's wait ends
-    /// (its frames dropped).
-    pub fn queue(&mut self, card: usize, ip: [u8; 4], frame: Vec<u8>, request: &[u8], now: u64) -> bool {
+    /// Keeps `frame` for `ip` on `card`: [`Queued::Request`] when the request (`request`) must
+    /// go out now (none is out for it yet), [`Queued::Waiting`] when one is. With every slot
+    /// taken, a wait older than [`ARP_RETRY`] makes room (never `keep`'s, the gateway's);
+    /// with none that old the new frame is refused ([`Queued::Full`]): a scan of many absent
+    /// addresses cannot push out the waits that matter.
+    pub fn queue(&mut self, card: usize, ip: [u8; 4], frame: Vec<u8>, request: &[u8], now: u64, keep: [u8; 4]) -> Queued {
         if let Some(w) = self.list.iter_mut().find(|w| w.card == card && w.ip == ip) {
             if w.frames.len() >= PEND_FRAMES {
                 w.frames.pop_front();
             }
             w.frames.push_back(frame);
-            return false;
+            return Queued::Waiting;
         }
         if self.list.len() >= PEND_SLOTS {
-            let oldest = (0..self.list.len()).min_by_key(|&i| self.list[i].since).unwrap_or(0);
-            self.list.remove(oldest);
+            let old = (0..self.list.len()).filter(|&i| self.list[i].ip != keep && now >= self.list[i].since + ARP_RETRY).min_by_key(|&i| self.list[i].since);
+            match old {
+                Some(i) => {
+                    self.list.remove(i);
+                }
+                None => return Queued::Full,
+            }
         }
         let mut frames = VecDeque::new();
         frames.push_back(frame);
         self.list.push(Waiting { card, ip, since: now, sent: now, request: request.to_vec(), frames });
-        true
+        Queued::Request
     }
 
     /// `ip` on `card` answered with `mac` (a reply, or a request of its own): its frames, with
