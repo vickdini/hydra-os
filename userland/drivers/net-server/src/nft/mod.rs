@@ -27,6 +27,9 @@ use spin::Mutex;
 
 pub use path::Fw;
 
+/// Review 2: the most namespaces other than the first that may hold rules at once.
+pub const MAX_RULED_NS: usize = 256;
+
 /// Every namespace's state (a namespace with none has no rules and does not forward).
 pub static FW: Mutex<BTreeMap<u32, Fw>> = Mutex::new(BTreeMap::new());
 
@@ -56,11 +59,24 @@ pub fn with<R>(ns: u32, f: impl FnOnce(&mut Fw) -> R) -> R {
 /// whether the rule set changed.
 pub fn request(ns: u32, data: &[u8], who: &rules::Caller) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
-    // (review 1: within what the other namespaces leave of the overall budget)
+    // (review 1: within what the other namespaces leave of the overall budget; review 2: the
+    // first namespace, the host's, has its own share, the others cannot take it, and at
+    // most MAX_RULED_NS other namespaces hold rules)
     let mut m = FW.lock();
-    let others: usize = m.iter().filter(|(k, _)| **k != ns).map(|(_, f)| f.rules.spent).sum();
+    let budget = if ns == 0 {
+        rules::MAX_COST_NS
+    } else {
+        let others: usize = m.iter().filter(|(k, _)| **k != ns && **k != 0).map(|(_, f)| f.rules.spent).sum();
+        let ruled = m.iter().filter(|(k, f)| **k != ns && **k != 0 && f.rules.spent > 0).count();
+        let mine = m.get(&ns).map_or(0, |f| f.rules.spent);
+        if ruled >= MAX_RULED_NS && mine == 0 {
+            1
+        } else {
+            rules::MAX_COST_ALL.saturating_sub(others).clamp(1, rules::MAX_COST_NS)
+        }
+    };
     let f = m.entry(ns).or_insert_with(Fw::new);
-    f.rules.budget = rules::MAX_COST_ALL.saturating_sub(others).clamp(1, rules::MAX_COST_NS);
+    f.rules.budget = budget;
     let changed = f.rules.request(data, who, &mut out);
     (out, changed)
 }

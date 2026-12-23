@@ -439,7 +439,7 @@ fn docker_forward_rules() {
 fn masquerade_keeps_port_and_reverses() {
     let mut t = Table::new();
     let out = Tuple { proto: 6, src: [172, 17, 0, 2], dst: [10, 0, 2, 2], sp: 40000, dp: 80 };
-    let f = t.find_or_new(out, 0, false).unwrap();
+    let f = t.find_or_new(out, 0, false, false).unwrap();
     assert!(f.new);
     assert!(t.set_nat(f.id, &NatReq { kind: 2, ..Default::default() }, [10, 0, 2, 15], &|_, _, _| false));
     t.seen(f, Some(2), 0);
@@ -454,7 +454,7 @@ fn masquerade_keeps_port_and_reverses() {
     assert_eq!((w.dst, w.dp, w.src, w.sp), ([172, 17, 0, 2], 40000, [10, 0, 2, 2], 80));
     // a second container with the same source port gets another port
     let out2 = Tuple { proto: 6, src: [172, 17, 0, 3], dst: [10, 0, 2, 2], sp: 40000, dp: 80 };
-    let f2 = t.find_or_new(out2, 2, false).unwrap();
+    let f2 = t.find_or_new(out2, 2, false, false).unwrap();
     assert!(t.set_nat(f2.id, &NatReq { kind: 2, ..Default::default() }, [10, 0, 2, 15], &|_, _, _| false));
     let w2 = t.wanted(f2).unwrap();
     assert_eq!(w2.src, [10, 0, 2, 15]);
@@ -462,7 +462,7 @@ fn masquerade_keeps_port_and_reverses() {
     assert!((32768..=60999).contains(&w2.sp));
     // a port a local socket holds is not taken either
     let out3 = Tuple { proto: 17, src: [172, 17, 0, 4], dst: [10, 0, 2, 3], sp: 5353, dp: 53 };
-    let f3 = t.find_or_new(out3, 2, false).unwrap();
+    let f3 = t.find_or_new(out3, 2, false, false).unwrap();
     assert!(t.set_nat(f3.id, &NatReq { kind: 2, ..Default::default() }, [10, 0, 2, 15], &|_, p, port| p == 17 && port == 5353));
     assert_ne!(t.wanted(f3).unwrap().sp, 5353);
 }
@@ -471,7 +471,7 @@ fn masquerade_keeps_port_and_reverses() {
 fn dnat_and_icmp_echo() {
     let mut t = Table::new();
     let inb = Tuple { proto: 6, src: [10, 0, 2, 2], dst: [10, 0, 2, 15], sp: 5555, dp: 8080 };
-    let f = t.find_or_new(inb, 0, false).unwrap();
+    let f = t.find_or_new(inb, 0, false, false).unwrap();
     assert!(t.set_nat(f.id, &NatReq { kind: 1, addr: Some(([172, 17, 0, 2], [172, 17, 0, 2])), ports: Some((80, 80)), flags: 3 }, [0; 4], &|_, _, _| false));
     let w = t.wanted(f).unwrap();
     assert_eq!((w.dst, w.dp), ([172, 17, 0, 2], 80));
@@ -484,7 +484,7 @@ fn dnat_and_icmp_echo() {
     let mut req = vec![8u8, 0, 0, 0, 0x12, 0x34, 0, 1];
     req.extend_from_slice(&[0; 8]);
     let tq = Tuple::of([172, 17, 0, 2], [10, 0, 2, 2], 1, &req).unwrap();
-    let f = t.find_or_new(tq, 0, false).unwrap();
+    let f = t.find_or_new(tq, 0, false, false).unwrap();
     assert!(t.set_nat(f.id, &NatReq { kind: 2, ..Default::default() }, [10, 0, 2, 15], &|_, _, _| false));
     t.seen(f, None, 0);
     let mut rep = req.clone();
@@ -499,7 +499,7 @@ fn dnat_and_icmp_echo() {
 fn conntrack_expires() {
     let mut t = Table::new();
     let u = Tuple { proto: 17, src: [1, 1, 1, 1], dst: [2, 2, 2, 2], sp: 1, dp: 2 };
-    let f = t.find_or_new(u, 0, false).unwrap();
+    let f = t.find_or_new(u, 0, false, false).unwrap();
     t.seen(f, None, 0);
     assert!(t.find(&u, 29_000).is_some());
     assert!(t.find(&u, 31_000).is_none());
@@ -778,11 +778,15 @@ fn conntrack_full_evicts_unanswered() {
     let mut t = Table::new();
     for i in 0..crate::nft::ct::MAX_CONNS as u32 {
         let u = Tuple { proto: 17, src: [10, 0, (i >> 8) as u8, i as u8], dst: [2, 2, 2, 2], sp: 1, dp: 2 };
-        assert!(t.find_or_new(u, 0, false).is_some());
+        assert!(t.find_or_new(u, 0, false, false).is_some());
     }
-    // full of connections nobody answered: the oldest goes for the new one
+    // full of connections nobody answered: the oldest go (a batch of them) for the new one
     let x = Tuple { proto: 17, src: [11, 0, 0, 1], dst: [2, 2, 2, 2], sp: 1, dp: 2 };
-    assert!(t.find_or_new(x, 1, false).is_some());
+    assert!(t.find_or_new(x, 1, false, false).is_some());
+    assert_eq!(t.conns.len(), crate::nft::ct::MAX_CONNS - crate::nft::ct::EVICT_BATCH + 1);
+    for i in 0..crate::nft::ct::EVICT_BATCH as u32 - 1 {
+        assert!(t.find_or_new(Tuple { proto: 17, src: [13, 0, 0, i as u8], dst: [2, 2, 2, 2], sp: 1, dp: 2 }, 1, false, false).is_some());
+    }
     assert_eq!(t.conns.len(), crate::nft::ct::MAX_CONNS);
     // all answered (assured): no room, no new one
     let ids: Vec<u32> = t.conns.keys().copied().collect();
@@ -793,14 +797,16 @@ fn conntrack_full_evicts_unanswered() {
         t.seen(f, None, 1);
     }
     let y = Tuple { proto: 17, src: [12, 0, 0, 1], dst: [2, 2, 2, 2], sp: 1, dp: 2 };
-    assert!(t.find_or_new(y, 2, false).is_none());
+    assert!(t.find_or_new(y, 2, false, false).is_none());
+    // review 2: the host's own connections still have their reserve
+    assert!(t.find_or_new(y, 2, false, true).is_some());
 }
 
 #[test]
 fn conntrack_reply_counts_once_confirmed_and_syn_reopens() {
     let mut t = Table::new();
     let o = Tuple { proto: 6, src: [172, 17, 0, 2], dst: [1, 1, 1, 1], sp: 40000, dp: 80 };
-    let f = t.find_or_new(o, 0, true).unwrap();
+    let f = t.find_or_new(o, 0, true, false).unwrap();
     // a packet of the reply direction before the first was accepted: not an answer
     let r = t.find(&o.invert(), 0).unwrap();
     assert_eq!(t.view(r).state, crate::nft::expr::CT_NEW);
@@ -810,12 +816,12 @@ fn conntrack_reply_counts_once_confirmed_and_syn_reopens() {
     assert_eq!(t.view(r).state, crate::nft::expr::CT_ESTABLISHED);
     // reset, then a new SYN on the same tuple: a new connection
     t.seen(f, Some(4), 1);
-    let again = t.find_or_new(o, 2, true).unwrap();
+    let again = t.find_or_new(o, 2, true, false).unwrap();
     assert!(again.new);
     assert_ne!(again.id, f.id);
     // a segment that is no SYN keeps the closed one
     t.seen(again, Some(4), 3);
-    assert!(!t.find_or_new(o, 4, false).unwrap().new);
+    assert!(!t.find_or_new(o, 4, false, false).unwrap().new);
 }
 
 #[test]
@@ -823,12 +829,97 @@ fn dnat_keeps_its_port() {
     let mut t = Table::new();
     // one connection already has 172.17.0.2:80 <- 10.0.2.2:5555
     let a = Tuple { proto: 6, src: [10, 0, 2, 2], dst: [10, 0, 2, 15], sp: 5555, dp: 8080 };
-    let fa = t.find_or_new(a, 0, true).unwrap();
+    let fa = t.find_or_new(a, 0, true, false).unwrap();
     let to = NatReq { kind: 1, addr: Some(([172, 17, 0, 2], [172, 17, 0, 2])), ports: Some((80, 80)), flags: 3 };
     assert!(t.set_nat(fa.id, &to, [0; 4], &|_, _, _| false));
     // the same client port to another published address mapping to the same backend: the
     // backend's tuple is taken; destination NAT takes no other port
     let b = Tuple { proto: 6, src: [10, 0, 2, 2], dst: [10, 0, 2, 16], sp: 5555, dp: 8080 };
-    let fb = t.find_or_new(b, 0, true).unwrap();
+    let fb = t.find_or_new(b, 0, true, false).unwrap();
     assert!(!t.set_nat(fb.id, &to, [0; 4], &|_, _, _| false));
+}
+
+// ----------------------------------------------------------------------
+// review 2
+// ----------------------------------------------------------------------
+
+#[test]
+fn a_batch_that_lowers_the_cost_passes_any_budget() {
+    let mut rs = Ruleset::new();
+    let mut msgs = vec![(NFT_MSG_NEWTABLE, NLM_F_CREATE, table("t")), (NFT_MSG_NEWCHAIN, NLM_F_CREATE, chain("t", "c", None, None))];
+    for _ in 0..10 {
+        msgs.push((NFT_MSG_NEWRULE, NLM_F_CREATE | NLM_F_APPEND, rule("t", "c", &[counter()])));
+    }
+    assert!(apply(&mut rs, &msgs).is_empty());
+    // the others took the overall budget: a flush still goes, a new rule does not
+    rs.budget = 1;
+    assert_eq!(apply(&mut rs, &[(NFT_MSG_NEWRULE, NLM_F_CREATE | NLM_F_APPEND, rule("t", "c", &[counter()]))]), vec![ENOMEM]);
+    let mut fl = Vec::new();
+    put_str(&mut fl, NFTA_RULE_TABLE, "t");
+    put_str(&mut fl, NFTA_RULE_CHAIN, "c");
+    assert!(apply(&mut rs, &[(NFT_MSG_DELRULE, 0, fl)]).is_empty());
+    assert!(rs.tables[0].chains[0].rules.is_empty());
+}
+
+#[test]
+fn deep_goto_chains_are_not_too_deep() {
+    // 24 levels of goto (no frame each, as the run counts): accepted; 17 of jump: refused
+    let mut rs = Ruleset::new();
+    let mut msgs = vec![(NFT_MSG_NEWTABLE, NLM_F_CREATE, table("t"))];
+    for i in 0..25 {
+        msgs.push((NFT_MSG_NEWCHAIN, NLM_F_CREATE, chain("t", &format!("g{i}"), None, None)));
+    }
+    for i in 0..24 {
+        msgs.push((NFT_MSG_NEWRULE, NLM_F_CREATE | NLM_F_APPEND, rule("t", &format!("g{i}"), &[verdict(NFT_GOTO, Some(&format!("g{}", i + 1)))])));
+    }
+    let e = apply(&mut rs, &msgs);
+    assert!(e.is_empty(), "{e:?}");
+    let mut msgs = Vec::new();
+    for i in 0..18 {
+        msgs.push((NFT_MSG_NEWCHAIN, NLM_F_CREATE, chain("t", &format!("j{i}"), None, None)));
+    }
+    for i in 0..17 {
+        msgs.push((NFT_MSG_NEWRULE, NLM_F_CREATE | NLM_F_APPEND, rule("t", &format!("j{i}"), &[verdict(NFT_JUMP, Some(&format!("j{}", i + 1)))])));
+    }
+    assert_eq!(apply(&mut rs, &msgs), vec![ELOOP]);
+    assert!(!rs.tables[0].chains.iter().any(|c| c.name == "j0"), "the batch went as a whole");
+}
+
+#[test]
+fn anonymous_sets_go_with_their_rule() {
+    let mut rs = Ruleset::new();
+    let mut s = Vec::new();
+    put_str(&mut s, NFTA_SET_TABLE, "t");
+    put_str(&mut s, NFTA_SET_NAME, "__set%d");
+    put_be32(&mut s, NFTA_SET_FLAGS, NFT_SET_ANONYMOUS);
+    put_be32(&mut s, NFTA_SET_KEY_LEN, 4);
+    let e = apply(&mut rs, &[
+        (NFT_MSG_NEWTABLE, NLM_F_CREATE, table("t")),
+        (NFT_MSG_NEWCHAIN, NLM_F_CREATE, chain("t", "c", None, None)),
+        (NFT_MSG_NEWSET, NLM_F_CREATE, s),
+        (NFT_MSG_NEWRULE, NLM_F_CREATE | NLM_F_APPEND, rule("t", "c", &[payload(1, 12, 4), ex("lookup", |o| {
+            put_str(o, 1, "__set0");
+            put_be32(o, 2, 1);
+        })])),
+    ]);
+    assert!(e.is_empty(), "{e:?}");
+    assert_eq!(rs.tables[0].sets.len(), 1);
+    let before = rs.spent;
+    let mut fl = Vec::new();
+    put_str(&mut fl, NFTA_RULE_TABLE, "t");
+    put_str(&mut fl, NFTA_RULE_CHAIN, "c");
+    assert!(apply(&mut rs, &[(NFT_MSG_DELRULE, 0, fl)]).is_empty());
+    assert!(rs.tables[0].sets.is_empty(), "the rule's anonymous set went with it");
+    assert!(rs.spent < before);
+}
+
+#[test]
+fn untracked_protocols_are_not_dropped_by_masquerade() {
+    let mut fw = docker_fw();
+    let e = apply(&mut fw.rules, &[(NFT_MSG_NEWRULE, NLM_F_CREATE | NLM_F_APPEND, rule("filter", "FORWARD", &[meta(6), cmp(0, &ifname("docker0")), verdict(NF_ACCEPT, None)]))]);
+    assert!(e.is_empty(), "{e:?}");
+    // GRE (47) from a container: no tuple, not tracked, goes out (untranslated) as before
+    let mut p = Packet { src: [172, 17, 0, 2], dst: [93, 184, 216, 34], proto: 47, ttl: 63, l4: vec![0; 8], iif: Some(If::named(10, "docker0", 1)), ..Default::default() };
+    assert!(forward_out(&mut fw, &mut p, 0));
+    assert!(p.ct.is_none());
 }

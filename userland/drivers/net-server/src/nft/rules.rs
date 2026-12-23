@@ -122,7 +122,8 @@ pub struct Ruleset {
 /// memory-limited Linux does. Docker's own rules cost a few hundred.
 pub const MAX_COST_NS: usize = 65536;
 
-/// Review 1: the most all namespaces' rule sets together may cost.
+/// Review 1: the most all namespaces' rule sets but the first's together may cost (review 2:
+/// the first namespace, the host's, has [`MAX_COST_NS`] of its own besides).
 pub const MAX_COST_ALL: usize = 262144;
 
 /// Who asks.
@@ -328,12 +329,28 @@ impl Ruleset {
                 echo.push((k, Vec::new()));
             }
         }
+        // review 2: anonymous sets no rule looks up any more go (Linux drops them with their
+        // rule; they kept counting against the budget)
+        if !failed {
+            for tb in work.tables.iter_mut() {
+                let used: alloc::collections::BTreeSet<String> = tb.chains.iter().flat_map(|c| c.rules.iter().flat_map(|r| expr::sets_used(&r.exprs).map(String::from))).collect();
+                tb.sets.retain(|s| s.flags & NFT_SET_ANONYMOUS == 0 || used.contains(&s.name));
+            }
+        }
+        // review 2: a loop the batch made (a rule or a verdict-map element) is refused as a
+        // whole, checked once for the batch (the last message answers ELOOP)
+        if !failed && work.tables.iter().any(table_loops) {
+            failed = true;
+            let k = msgs.len() - 1;
+            acks.retain(|x| x.0 != k);
+            acks.push((k, ELOOP));
+        }
         // review 1: a rule set beyond its budget is refused as a whole (the last message
-        // answers ENOMEM)
+        // answers ENOMEM); review 2: never a batch that costs no more than before
         if !failed {
             let budget = if self.budget == 0 { MAX_COST_NS } else { self.budget.min(MAX_COST_NS) };
             work.spent = work.cost();
-            if work.spent > budget {
+            if work.spent > budget && work.spent > self.spent {
                 failed = true;
                 let k = msgs.len() - 1;
                 acks.retain(|x| x.0 != k);
@@ -652,9 +669,6 @@ impl Ruleset {
                 None => return Err(ENOENT),
             }
         }
-        if jump_loop(tb, &chain, &exprs) {
-            return Err(ELOOP);
-        }
         let handle = find(a, NFTA_RULE_HANDLE).and_then(be64);
         let position = find(a, NFTA_RULE_POSITION).and_then(be64);
         let position_id = find(a, NFTA_RULE_POSITION_ID).and_then(be32);
@@ -877,10 +891,6 @@ impl Ruleset {
                     None => return Err(ENOENT),
                 }
             }
-        }
-        // review 1: a verdict map's new element may close a jump loop (the batch is undone)
-        if add && s.flags & NFT_SET_MAP != 0 && set_loops(tb, &name) {
-            return Err(ELOOP);
         }
         Ok(())
     }
@@ -1231,60 +1241,93 @@ fn reencode_verdict(raw: &[u8], chain: &str) -> Vec<u8> {
     o
 }
 
-/// Whether adding a rule with `exprs` to chain `from` makes a jump loop.
-fn jump_loop(t: &Table, from: &str, exprs: &[Expr]) -> bool {
-    reaches(t, rule_targets(t, exprs), from)
-}
-
-/// The chains a rule with `exprs` may jump or go to: its verdicts' and (review 1) those of
-/// the verdict maps it looks up.
-pub(super) fn rule_targets<'a>(t: &'a Table, exprs: &'a [Expr]) -> Vec<&'a str> {
-    let mut v: Vec<&str> = expr::targets(exprs).collect();
-    for name in expr::sets_used(exprs) {
-        if let Some(s) = t.sets.iter().find(|x| x.name == name) {
-            for e in &s.elems {
-                if let Some(Data::Verdict(NFT_JUMP | NFT_GOTO, Some(c))) = &e.data {
-                    v.push(c.as_str());
-                }
-            }
+/// Review 2: whether table `t` has a jump or goto loop (also through verdict-map elements)
+/// or a path of more than 16 jumps (gotos push no frame: they do not count, as the run's
+/// stack of 16). One walk over the whole table, each chain and each set element once
+/// (review 1 walked per rule and per depth: quadratic with large maps), run once per batch.
+pub(super) fn table_loops(t: &Table) -> bool {
+    use alloc::collections::BTreeMap;
+    let idx: BTreeMap<&str, usize> = t.chains.iter().enumerate().map(|(i, c)| (c.name.as_str(), i)).collect();
+    // the chains each verdict map may send to (with 1: a jump)
+    let mut set_t: BTreeMap<&str, Vec<(usize, u32)>> = BTreeMap::new();
+    for s in &t.sets {
+        let mut v: Vec<(usize, u32)> = s
+            .elems
+            .iter()
+            .filter_map(|e| match &e.data {
+                Some(Data::Verdict(code @ (NFT_JUMP | NFT_GOTO), Some(c))) => idx.get(c.as_str()).map(|&j| (j, (*code == NFT_JUMP) as u32)),
+                _ => None,
+            })
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        if !v.is_empty() {
+            set_t.insert(s.name.as_str(), v);
         }
     }
-    v
-}
-
-/// Whether chain `from` is reached from chains `starts` (a loop when they are its targets),
-/// or a path from them is deeper than Linux's 16 levels (`NFT_JUMP_STACK_SIZE`, `EMLINK`
-/// there; ELOOP here). Review 1: each chain is walked again only at a smaller depth (before,
-/// every path was: exponential).
-pub(super) fn reaches(t: &Table, starts: Vec<&str>, from: &str) -> bool {
-    let mut best: alloc::collections::BTreeMap<&str, u32> = alloc::collections::BTreeMap::new();
-    let mut stack: Vec<(&str, u32)> = starts.into_iter().map(|s| (s, 0)).collect();
-    while let Some((c, depth)) = stack.pop() {
-        if c == from || depth > 16 {
-            return true;
-        }
-        if best.get(c).is_some_and(|&d| d <= depth) {
+    let edges: Vec<Vec<(usize, u32)>> = t
+        .chains
+        .iter()
+        .map(|c| {
+            let mut v = Vec::new();
+            for r in &c.rules {
+                for e in &r.exprs {
+                    match &e.op {
+                        expr::Op::Immediate { data: Data::Verdict(code @ (NFT_JUMP | NFT_GOTO), Some(n)), .. } => {
+                            if let Some(&j) = idx.get(n.as_str()) {
+                                v.push((j, (*code == NFT_JUMP) as u32));
+                            }
+                        }
+                        expr::Op::Lookup { set, .. } => {
+                            if let Some(x) = set_t.get(set.as_str()) {
+                                v.extend_from_slice(x);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            v.sort_unstable();
+            v.dedup();
+            v
+        })
+        .collect();
+    // depth-first, iterative: 0 not seen, 1 on the path (seen again: a loop), 2 done (its
+    // longest jump depth known)
+    let n = t.chains.len();
+    let mut color = alloc::vec![0u8; n];
+    let mut depth = alloc::vec![0u32; n];
+    for s in 0..n {
+        if color[s] != 0 {
             continue;
         }
-        best.insert(c, depth);
-        if let Some(ch) = t.chains.iter().find(|x| x.name == c) {
-            for r in &ch.rules {
-                for x in rule_targets(t, &r.exprs) {
-                    stack.push((x, depth + 1));
+        color[s] = 1;
+        let mut stack: Vec<(usize, usize)> = alloc::vec![(s, 0)];
+        while let Some(&(u, k)) = stack.last() {
+            if k < edges[u].len() {
+                let top = stack.len() - 1;
+                stack[top].1 += 1;
+                let v = edges[u][k].0;
+                match color[v] {
+                    1 => return true,
+                    0 => {
+                        color[v] = 1;
+                        stack.push((v, 0));
+                    }
+                    _ => {}
                 }
+            } else {
+                let d = edges[u].iter().map(|&(v, w)| depth[v] + w).max().unwrap_or(0);
+                if d > 16 {
+                    return true;
+                }
+                depth[u] = d;
+                color[u] = 2;
+                stack.pop();
             }
         }
     }
     false
-}
-
-/// Review 1: whether a chain whose rules look up set `set` now loops (an element added to a
-/// verdict map can close one).
-fn set_loops(t: &Table, set: &str) -> bool {
-    t.chains.iter().filter(|c| c.rules.iter().any(|r| expr::sets_used(&r.exprs).any(|x| x == set))).any(|c| {
-        let starts: Vec<&str> = c.rules.iter().flat_map(|r| rule_targets(t, &r.exprs)).collect();
-        reaches(t, starts, &c.name)
-    })
 }
 
 /// `NFNL_MSG_COMPAT_GET`: the highest revision of an x_tables match or target.

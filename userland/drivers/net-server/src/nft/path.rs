@@ -76,18 +76,14 @@ impl Fw {
     /// prerouting: `false` drops the packet.
     pub fn prerouting(&mut self, p: &mut Packet, env: &dyn PathEnv, now: u64) -> bool {
         self.track(p, now);
-        self.run(HOOK_PREROUTING, p, env) && {
-            self.rewrite(p, true);
-            true
-        }
+        self.run(HOOK_PREROUTING, p, env) && self.rewrite(p, true)
     }
 
     /// input (the packet is ours).
     pub fn input(&mut self, p: &mut Packet, env: &dyn PathEnv, now: u64) -> bool {
-        if !self.run(HOOK_INPUT, p, env) {
+        if !self.run(HOOK_INPUT, p, env) || !self.rewrite(p, false) {
             return false;
         }
-        self.rewrite(p, false);
         self.confirm(p, now);
         true
     }
@@ -100,18 +96,14 @@ impl Fw {
     /// output (a local socket's packet, before its route).
     pub fn output(&mut self, p: &mut Packet, env: &dyn PathEnv, now: u64) -> bool {
         self.track(p, now);
-        self.run(HOOK_OUTPUT, p, env) && {
-            self.rewrite(p, true);
-            true
-        }
+        self.run(HOOK_OUTPUT, p, env) && self.rewrite(p, true)
     }
 
     /// postrouting (`p.oif` set).
     pub fn postrouting(&mut self, p: &mut Packet, env: &dyn PathEnv, now: u64) -> bool {
-        if !self.run(HOOK_POSTROUTING, p, env) {
+        if !self.run(HOOK_POSTROUTING, p, env) || !self.rewrite(p, false) {
             return false;
         }
-        self.rewrite(p, false);
         self.confirm(p, now);
         true
     }
@@ -128,7 +120,9 @@ impl Fw {
         }
         let Some(t) = Tuple::of(p.src, p.dst, p.proto, &p.l4) else { return };
         let syn = p.proto == 6 && p.l4.len() >= 14 && p.l4[13] & 0x12 == 0x02;
-        p.ct = if self.rules.active() { self.ct.find_or_new(t, now, syn) } else { self.ct.find(&t, now) };
+        // (review 2: no interface it came in by: the host's own packet, at output)
+        let local = p.iif.is_none();
+        p.ct = if self.rules.active() { self.ct.find_or_new(t, now, syn, local) } else { self.ct.find(&t, now) };
     }
 
     /// Review 1: packet `p` goes no further (no route, not forwarded, TTL out): the
@@ -149,9 +143,12 @@ impl Fw {
             return true;
         }
         let ctv = self.view(p);
-        // (review 1: a packet without a connection, untracked or the table full, is seen by
-        // the nat chains too: one they would translate is dropped below, not sent as it is)
-        let new = p.ct.map_or(true, |f| f.new);
+        // (review 1: a packet that has a tuple but got no connection, the table being full, is
+        // seen by the nat chains too: one they would translate is dropped below, not sent as
+        // it is; review 2: one without a tuple (GRE, ESP, ICMP errors) is not tracked and
+        // goes untranslated, as before)
+        let tracked = Tuple::of(p.src, p.dst, p.proto, &p.l4).is_some();
+        let new = p.ct.map_or(tracked, |f| f.new);
         let out = {
             let pkt = Pkt { hook, src: p.src, dst: p.dst, proto: p.proto, ttl: p.ttl, l4: &p.l4, iif: p.iif, oif: p.oif, mark: p.mark, ct: ctv };
             eval::hook(&mut self.rules, &pkt, new, env)
@@ -173,7 +170,7 @@ impl Fw {
             }
         }
         // review 1: a translation asked for a packet without a connection (the table is full
-        // of answered ones, or the packet has no tuple): dropped, not sent untranslated
+        // of answered ones): dropped, not sent untranslated
         if out.nat.is_some() && p.ct.is_none() {
             return false;
         }
@@ -186,13 +183,16 @@ impl Fw {
     }
 
     /// Writes the destination (`dst`) or the source the connection's translation wants.
-    fn rewrite(&mut self, p: &mut Packet, dst: bool) {
-        let Some(f) = p.ct else { return };
-        let Some(w) = self.ct.wanted(f) else { return };
+    /// `false`: the packet's connection went between two hooks (expired or made room): it
+    /// may have needed a translation, so the packet is dropped (review 2: before, it went out
+    /// untranslated).
+    fn rewrite(&mut self, p: &mut Packet, dst: bool) -> bool {
+        let Some(f) = p.ct else { return true };
+        let Some(w) = self.ct.wanted(f) else { return false };
         let (cur_addr, cur_port) = if dst { (p.dst, port_of(p, false)) } else { (p.src, port_of(p, true)) };
         let (want_addr, want_port) = if p.proto == 1 { (if dst { w.dst } else { w.src }, w.sp) } else if dst { (w.dst, w.dp) } else { (w.src, w.sp) };
         if cur_addr == want_addr && cur_port == want_port {
-            return;
+            return true;
         }
         if dst {
             p.dst = want_addr;
@@ -201,6 +201,7 @@ impl Fw {
         }
         set_port(p, !dst, want_port);
         fix_checksum(p.proto, p.src, p.dst, &mut p.l4);
+        true
     }
 
     fn confirm(&mut self, p: &Packet, now: u64) {

@@ -60,13 +60,17 @@ that owns the network namespace (lx-net's `cap_over`, as rtnetlink's changes; Li
 get `EPERM`.
 
 **Limits (review 1).** A jump or goto loop is refused when a rule or a verdict-map element
-would close it (`ELOOP`, also through `vmap` elements; the check walks each chain once per
-depth), and so is a path deeper than 16 levels (Linux: `EMLINK`). At run time one packet
+would close it (`ELOOP`, also through `vmap` elements), and so is a path of more than 16
+jumps (gotos push no frame and do not count, as at run time); review 2: one walk over each
+table per batch, each chain and set element once. At run time one packet
 takes at most 4096 jumps/gotos in one base chain, then it is dropped (a loop that got in
 cannot hold the firewall's lock). A namespace's rule set may cost at most 65536 units
 (about one per chain, rule, expression or set element and one per 64 bytes kept), all
-namespaces together 262144; a batch beyond fails as a whole with `ENOMEM` (a Docker host
-uses a few hundred). A batch still works on a copy of the namespace's rule set (bounded by
+namespaces but the first together 262144 (review 2: the first namespace, the host's, has
+its own 65536 that the others cannot take, and at most 256 other namespaces hold rules);
+a batch beyond fails as a whole with `ENOMEM` (a Docker host uses a few hundred), never a
+batch that costs no more than before (a flush always goes). Anonymous sets no rule looks
+up any more go with the batch that removed their rule (review 2: they kept counting). A batch still works on a copy of the namespace's rule set (bounded by
 that limit). A rule's expressions must fit 60000 bytes (`E2BIG`); set-element dumps come in
 messages of about 3 KiB. Which hooks have base chains is kept with each committed batch, so a
 packet on a hook without chains costs one bit test.
@@ -88,9 +92,13 @@ packet on a hook without chains costs one bit test.
   `masquerade`), rewritten from the tuples with fixed checksums. No RELATED (ICMP errors),
   no helpers, no `conntrack -L`. Review 1: a connection opened by a packet that then goes
   nowhere (no route, not forwarded, TTL out, dropped) goes with it; when the table (16384
-  per namespace) is full, the oldest connection never answered makes room (Linux's early
-  drop), and with none such the packet gets no connection and, if a nat chain would
-  translate it, is dropped rather than sent untranslated; the reply direction counts
+  per namespace) is full, the 64 connections closest to expiry that are not assured
+  (unanswered, or answered once only) make room (Linux's early drop; review 2: 64 at once,
+  so a full table costs one scan per 64 new connections), the host's own new connections
+  have 1024 places more, and with no room the packet gets no connection and, if it has a
+  tuple and a nat chain would translate it, is dropped rather than sent untranslated
+  (review 2: packets without a tuple, GRE, ESP, ICMP errors, are not tracked and leave as
+  before); a packet whose connection went between two of its hooks is dropped; the reply direction counts
   (ESTABLISHED, SEEN_REPLY) only once the connection was confirmed; a new SYN on the tuple
   of a closed or closing TCP connection opens a new one; destination NAT keeps the port it
   was given (fails when that tuple is taken), only source NAT picks a free port.
@@ -181,8 +189,11 @@ Weaker than Linux (documented, not needed by runc as Docker uses it here):
   `setns(CLONE_NEWNS)`) makes its path calls there from that namespace's root (review 1:
   before, they stayed in its process's), but its working directory is that root until it
   leaves (`chdir`/`chroot` by it change the process's), and the kernel's own walks (not the
-  file service's) start at the process's root; `/proc/thread-self/ns/mnt` shows it. The
-  namespace lives while the thread is in it.
+  file service's) start at the process's root; `/proc/<pid>/task/<tid>/ns/mnt` shows it
+  (`/proc/<pid>/ns/mnt` the process's). The namespace, its table and its pins live while
+  the thread is in it; a `pivot_root` there moves the thread's root too. Not yet (review 2):
+  such a thread's own `unshare(CLONE_NEWNS)` (EINVAL); threads it makes do not inherit its
+  file system state (they use the process's).
 - Joining a network namespace (`setns`) needs `CAP_SYS_ADMIN` over the user namespace that
   owns it (review 1: a user namespace's root that kept a descriptor of the first network
   namespace could go back). Namespace file numbers only the kernel hands out (pins,

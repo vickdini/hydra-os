@@ -78,6 +78,10 @@ pub struct Conn {
 pub const HZ: u64 = 1000;
 /// Most connections of a namespace.
 pub const MAX_CONNS: usize = 16384;
+/// Review 2: places beyond [`MAX_CONNS`] only the namespace's own connections take.
+pub const LOCAL_RESERVE: usize = 1024;
+/// Review 2: how many connections a full table drops at once.
+pub const EVICT_BATCH: usize = 64;
 
 /// One namespace's connections.
 #[derive(Default, Debug)]
@@ -106,10 +110,12 @@ impl Table {
     }
 
     /// The connection of tuple `t`, or a new one (unconfirmed until [`Table::seen`]):
-    /// `None` when the table is full of connections that were answered. `syn`: a TCP SYN
-    /// without ACK (review 1: it opens a connection again on the tuple of one that closed,
-    /// as Linux's TIME_WAIT/CLOSE reopen).
-    pub fn find_or_new(&mut self, t: Tuple, now: u64, syn: bool) -> Option<Found> {
+    /// `None` when the table is full of assured connections. `syn`: a TCP SYN without ACK
+    /// (review 1: it opens a connection again on the tuple of one that closed, as Linux's
+    /// TIME_WAIT/CLOSE reopen). `local`: the packet is the host's own (review 2: such
+    /// connections have [`LOCAL_RESERVE`] more places, so a table full of forwarded ones
+    /// does not stop the namespace's own replies from being tracked).
+    pub fn find_or_new(&mut self, t: Tuple, now: u64, syn: bool, local: bool) -> Option<Found> {
         if let Some(&(id, dir)) = self.by_tuple.get(&t) {
             let reopen = |c: &Conn| syn && dir == 0 && matches!(c.tcp, TcpSt::Closing | TcpSt::Closed);
             if self.conns.get(&id).is_some_and(|c| c.expires > now && !reopen(c)) {
@@ -117,15 +123,24 @@ impl Table {
             }
             self.remove(id);
         }
-        if self.conns.len() >= MAX_CONNS {
+        let limit = if local { MAX_CONNS + LOCAL_RESERVE } else { MAX_CONNS };
+        if self.conns.len() >= limit {
             self.gc(now);
-            // review 1: full: the oldest connection never answered makes room (Linux's early
-            // drop); none: no new one (the packet path drops what would need translating)
-            if self.conns.len() >= MAX_CONNS {
-                let victim = self.conns.iter().filter(|(_, c)| c.status & IPS_ASSURED == 0).min_by_key(|(_, c)| c.expires).map(|(&i, _)| i);
-                match victim {
-                    Some(i) => self.remove(i),
-                    None => return None,
+            // review 1: full: the connections closest to expiry that are not assured (not
+            // answered, or answered once only) make room (Linux's early drop); none: no new
+            // one (the packet path drops what would need translating). Review 2: up to
+            // EVICT_BATCH at once, so a full table costs one scan per batch, not per packet.
+            if self.conns.len() >= limit {
+                let mut cand: alloc::vec::Vec<(u64, u32)> = self.conns.iter().filter(|(_, c)| c.status & IPS_ASSURED == 0).map(|(&i, c)| (c.expires, i)).collect();
+                if cand.is_empty() {
+                    return None;
+                }
+                let k = EVICT_BATCH.min(cand.len());
+                if k < cand.len() {
+                    cand.select_nth_unstable(k - 1);
+                }
+                for &(_, i) in &cand[..k] {
+                    self.remove(i);
                 }
             }
         }
