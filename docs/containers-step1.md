@@ -241,6 +241,15 @@ the test's 120 s. `runc run`/`runc delete` by hand do not show it (12/12), so it
 containerd-shim and runc (exit notification or the shim's wait); next step. `strace -p` of
 the stalled processes hangs on Hydra, so `ps` and runc's log are what the test records.
 
+Review 1 probes (two more runs, 15 `docker run`s, 4 stalled past 120 s): the stall seen then
+was before the container ran, not at its teardown: 15 s in, `runc init` (the container's
+first process, `runc:[2:INIT]`) is still there in state R, its group's `cgroup.procs` holds
+just it and `cgroup.events` says `populated 1 frozen 0` (consistent: not the missing
+`cgroup.kill` of hypothesis H1), the shim is in state R too and no `runc start` has come;
+the next `docker run` waits behind it; once, the CLI itself waited (its threads asleep)
+with no shim made. So the open problem lies between the shim's `runc create` and `runc
+start` (runc init busy, likely on its `exec.fifo` or the sync pipe), and it is next step's.
+
 The units phase (`units`, 39/39) covers netns, veth, bridge, nft rules, EPERM for unprivileged
 changes, ip_forward and NAT; host tests: `tests/host-w26-k` (rule evaluation, NAT, the packet
 path), `tests/host-w13-kw` (the /proc masks).

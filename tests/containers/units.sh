@@ -60,7 +60,15 @@ refused "unprivileged nft add table: EPERM" setpriv --reuid 65534 --regid 65534 
 refused "unprivileged nft list ruleset: EPERM" setpriv --reuid 65534 --regid 65534 --clear-groups nft list ruleset
 refused "typed kernel namespace number: no bind" bash -c 'touch /run/w26k-nsx && mount --bind /proc/2199023255552/ns/net /run/w26k-nsx'
 umount /run/w26k-nsx 2>/dev/null; rm -f /run/w26k-nsx
-refused "user namespace root joins the first netns: EPERM" unshare -U -r -n nsenter --net=/proc/1/ns/net true
+check "user namespace root joins the first netns: EPERM" python3 -c '
+import os, sys
+fd = os.open("/proc/self/ns/net", os.O_RDONLY)
+os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET)
+try:
+    os.setns(fd, os.CLONE_NEWNET)
+except PermissionError:
+    sys.exit(0)
+sys.exit("setns into the first netns from a user namespace: allowed")'
 check "root joins a named netns" ip netns exec a true
 check "rules are per namespace" bash -c 'nft add table ip only0 && ! ip netns exec a nft list tables | grep -q only0 && nft delete table ip only0'
 

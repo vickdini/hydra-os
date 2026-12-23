@@ -55,6 +55,11 @@ for n in 2 3 4 5; do
         echo "  #$n after 15 s: $(ps -eo pid,ppid,stat,args | grep -E 'containerd-shim|runc|hello' | grep -v grep | tr -s ' \n' ' ' | cut -c1-600)"
         # (runc's own log of the stuck create)
         for f in /run/containerd/io.containerd.runtime.v2.task/moby/*/log.json; do echo "  log $f: $(tail -c 600 $f | tr '\n' ';')"; done
+        # (review 1, hypothesis H1: what the container's group still holds, from outside)
+        for g in /sys/fs/cgroup/docker/*/; do [ -d "$g" ] && echo "  cgroup $g procs=[$(tr '\n' ' ' < $g/cgroup.procs 2>&1)] events=[$(tr '\n' ' ' < $g/cgroup.events 2>&1)]"; done
+        # (a CLI still running with no container made: its threads' states and calls)
+        for p in $(pgrep -x docker); do echo "  docker $p threads: $(for t in /proc/$p/task/*; do echo "$(cut -d' ' -f3 $t/stat 2>/dev/null):$(cut -d' ' -f1 $t/syscall 2>/dev/null)"; done | sort | uniq -c | tr -s ' \n' ' ')"; done
+        for p in $(pgrep -x runc) $(pgrep -f '^/hello$'); do echo "  pid $p: $(grep -E '^(State|Tgid|PPid|NSpid|SigPnd|ShdPnd|SigBlk)' /proc/$p/status 2>&1 | tr '\n\t' '  ')"; done
     fi
     wait $hw
     echo "RESULT run hello-world #$n rc=$? took $(secs $t0) s: $(grep -c 'Hello from Docker' /tmp/hw$n.out)"
