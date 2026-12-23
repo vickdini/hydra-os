@@ -1015,3 +1015,11 @@ Printing (docs/printing.md), the live stick's install button after a pull, app p
 - New: `userland/drivers/usb-printer`, `src/compat/linux/{usbfs,usblp}.rs`,
   `tools/printing/{install-printing.sh,fake_usb_printer.py}`, `tests/host-w26-d`, `docs/printing.md`.
 - Deploy: run `tools/printing/install-printing.sh` on the pool and on the NUC (over SSH).
+- `tests/host-t31`: `usb-printer` stand-in ELF (build.rs), `compat::linux::usblp::on_signal`
+  stub, `usb_printer` in the expected service list (after `bt_driver`).
+- `tools/live-toram/toram_vm.sh`: in full mode the "Install Hydra" click goes to
+  `INSTALL_CLICK_FULL` (686 486; the window's text is a line longer there).
+- Open items for other owners: mDNS needs multicast receive/loopback and separate IPv4/IPv6
+  binds on 5353 (network stack); `bash -i` under sudo's pty hangs and `timeout` around it never
+  ends (tty job control/signals); after a net-server restart old listening sockets return
+  ENETDOWN forever (cupsd logged ~130 lines/s). Details: docs/printing.md, docs/apps-probe.md §11.
