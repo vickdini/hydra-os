@@ -275,7 +275,17 @@ pub fn open(rdev: u64, flags: u32) -> Option<Result<Arc<dyn CharDevice>, i64>> {
     // wave9 G6b-2 end
     // wave15 GD begin: /dev/bus/usb/BBB/DDD (read-only descriptors)
     if major == 189 {
+        // w26-d: a printer's node is usbfs (usblp.rs)
+        #[cfg(target_os = "uefi")]
+        if let Some(r) = super::usblp::open_usbfs(minor as u32, flags) {
+            return Some(r);
+        }
         return Some(super::hwinfo::usb_open(minor as u32, flags));
+    }
+    // w26-d: /dev/usb/lpN
+    #[cfg(target_os = "uefi")]
+    if major == super::usblp::LP_MAJOR {
+        return Some(super::usblp::open_lp(minor as u32, flags));
     }
     // wave15 GD end
     // wave15 GE: /dev/nvme0, the NVMe controller (admin pass-through ioctls)

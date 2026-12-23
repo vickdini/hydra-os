@@ -181,9 +181,19 @@ impl Interface {
     /// w23-r: the MAC address of next hop `next_hop_ip` on this card (the routing table chose
     /// it: a gateway, or the destination on the link). See [`Interface::resolve_mac`].
     pub fn resolve_next(&mut self, next_hop_ip: [u8; 4]) -> Result<[u8; 6], &'static str> {
+        // w26-d: broadcast and multicast need no ARP
+        if let Some(mac) = crate::l2dst::fixed_mac(self.ip, self.subnet_mask, next_hop_ip) {
+            return Ok(mac);
+        }
         // 1. Check ARP cache table
         if let Some(mac) = ARP_TABLE.lock().lookup_on(self.card, next_hop_ip) {
             return Ok(mac);
+        }
+        // w26-d: an address that did not answer a moment ago fails at once (a stall per send
+        // to an absent host made the supervisor restart the server)
+        let now = hydra_rt::sys::uptime_ticks();
+        if ARP_MISSES.lock().recent(self.card, next_hop_ip, now) {
+            return Err("ARP request timed out: unable to resolve target MAC address");
         }
 
         // 2. Broadcast ARP Request (frames queued before it go out first)
@@ -205,23 +215,28 @@ impl Interface {
         nic::flush(self.card);
 
         // 3. Poll for incoming ARP Reply (frames that arrive meanwhile and are not the reply
-        // are dropped, as in the kernel's stack: their senders retransmit)
+        // are dropped, as in the kernel's stack: their senders retransmit). w26-d: for at most
+        // a second by the clock (1500 sleeps of "1 ms" were 1500 ticks: 15 s)
         let mut rx_frame = [0u8; 1518];
-        for _ in 0..1500 {
+        let deadline = now + 100;
+        while hydra_rt::sys::uptime_ticks() < deadline {
             if let Some(len) = nic::receive_one(self.card, &mut rx_frame) {
                 if let Some(frame) = EthernetFrame::parse(&rx_frame[..len]) {
                     if frame.ethertype == EtherType::Arp {
                         if let Some(arp) = ArpPacket::parse(frame.payload) {
                             if arp.opcode == 2 && arp.sender_ip == next_hop_ip {
                                 ARP_TABLE.lock().insert_on(self.card, arp.sender_ip, arp.sender_mac);
+                                ARP_MISSES.lock().clear(self.card, next_hop_ip);
                                 return Ok(arp.sender_mac);
                             }
                         }
                     }
                 }
+                continue;
             }
             hydra_rt::sys::sleep_ms(1);
         }
+        ARP_MISSES.lock().note(self.card, next_hop_ip, hydra_rt::sys::uptime_ticks());
 
         Err("ARP request timed out: unable to resolve target MAC address")
     }
@@ -247,7 +262,11 @@ impl Interface {
         protocol: IpProtocol,
         payload: &[u8],
     ) -> Result<(), &'static str> {
-        let dst_mac = self.resolve_mac(dst_ip)?;
+        // w26-d: a broadcast or multicast destination is not ARPed (nor sent to the gateway)
+        let dst_mac = match crate::l2dst::fixed_mac(self.ip, self.subnet_mask, dst_ip) {
+            Some(m) => m,
+            None => self.resolve_mac(dst_ip)?,
+        };
 
         let mut ip_buf = [0u8; 1518];
         let ip_len = Ipv4Packet::serialize(self.ip, dst_ip, protocol, payload, &mut ip_buf)?;
@@ -267,7 +286,11 @@ impl Interface {
     /// w23-r: sends an IPv4 packet from `src` (0.0.0.0: this card's address) to `dst`
     /// through next hop `next_hop` (the routing table's choice).
     pub fn send_ipv4_via(&mut self, src: [u8; 4], dst_ip: [u8; 4], next_hop: [u8; 4], protocol: IpProtocol, payload: &[u8]) -> Result<(), &'static str> {
-        let dst_mac = self.resolve_next(next_hop)?;
+        // w26-d: a broadcast or multicast destination is not ARPed (nor sent to the gateway)
+        let dst_mac = match crate::l2dst::fixed_mac(self.ip, self.subnet_mask, dst_ip) {
+            Some(m) => m,
+            None => self.resolve_next(next_hop)?,
+        };
         let src = if src == [0; 4] { self.ip } else { src };
         let mut ip_buf = [0u8; 1518];
         let ip_len = Ipv4Packet::serialize(src, dst_ip, protocol, payload, &mut ip_buf)?;
@@ -276,6 +299,9 @@ impl Interface {
         nic::send_frame(self.card, &eth_buf[..eth_len])
     }
 }
+
+/// w26-d: addresses whose ARP request went unanswered a moment ago (`l2dst.rs`).
+pub static ARP_MISSES: Mutex<crate::l2dst::ArpMisses> = Mutex::new(crate::l2dst::ArpMisses::new());
 
 /// Global spinlock-protected network interface singleton.
 pub static GLOBAL_INTERFACE: Mutex<Interface> = Mutex::new(Interface::new());

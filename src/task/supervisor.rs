@@ -432,6 +432,20 @@ fn on_bt_signal(bits: u64) {
 }
 // w24-t end
 
+// w26-d begin: the USB printer class driver
+/// The USB printer class driver (`userland/drivers/usb-printer`).
+static USB_PRINTER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/drivers/x86_64-unknown-none/release/usb-printer"));
+
+/// usb-printer: started when the USB driver runs (it looks at usb-driver's devices once a
+/// second while it has no printer); not with the boot word `nousblp`.
+fn usb_printer_args() -> Option<Vec<String>> {
+    if crate::arch::bootopts::say(&[b"nousblp"]) || !service::is_online(crate::ipc::protocol::ENDPOINT_INPUT_DEV) {
+        return None;
+    }
+    Some(Vec::new())
+}
+// w26-d end
+
 // wave15 GE begin: the NVMe driver
 /// The NVMe driver program (wave15 GE, `userland/drivers/nvme-driver`).
 static NVME_DRIVER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/drivers/x86_64-unknown-none/release/nvme-driver"));
@@ -1178,6 +1192,13 @@ pub fn supervisor_init() {
         service::allow_client(crate::ipc::protocol::ENDPOINT_BT, crate::ipc::protocol::ENDPOINT_LX_NET);
         service::set_signal_hook(crate::ipc::protocol::ENDPOINT_BT, on_bt_signal);
         // w24-t end
+        // w26-d begin: the USB printer class driver, a client of the USB device protocol (it
+        // polls usb-driver on a timer: no forwarded interrupt); the kernel is its client
+        // (usblp.rs), its doorbell (a printer came or went) rewrites the device files
+        sup.services.push(ServiceDescriptor::new("usb_printer", crate::ipc::protocol::ENDPOINT_USB_LP, USB_PRINTER_ELF, usb_printer_args, no_grants));
+        service::allow_client(crate::ipc::protocol::ENDPOINT_USB_DEV, crate::ipc::protocol::ENDPOINT_USB_LP);
+        service::set_signal_hook(crate::ipc::protocol::ENDPOINT_USB_LP, crate::compat::linux::usblp::on_signal);
+        // w26-d end
         // The network protocols, after the card's driver: net-server uses the driver
         // directly (its window, its interrupt as a notification) and the kernel's socket
         // layer is net-server's client (woken through the doorbell hook)

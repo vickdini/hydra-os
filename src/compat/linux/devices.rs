@@ -1899,6 +1899,7 @@ fn hwinfo_tree(t: &mut Tree, s: &mut ZfsServer, entries: alloc::vec::Vec<super::
             super::hwinfo::Entry::File(p, c, mode) => t.file_bytes(s, &p, &c, mode)?,
             super::hwinfo::Entry::Link(p, target) => t.link(s, &p, &target)?,
             super::hwinfo::Entry::Node(p, rdev, mode) => t.node_mode(s, &p, rdev, 0, mode)?,
+            super::hwinfo::Entry::NodeGid(p, rdev, gid, mode) => t.node_mode(s, &p, rdev, gid, mode)?, // w26-d
         }
     }
     Ok(())
@@ -3114,6 +3115,23 @@ pub fn usb_hotplug() {
     crate::lx::hotplug::announce_now("remove", &gone);
     crate::lx::hotplug::announce_now("add", &new);
 }
+
+// w26-d begin
+/// The USB part of the device tree written again (USB printers came or went:
+/// `usblp::on_signal`'s task, a kernel task holding no lock).
+pub fn usb_rewrite() {
+    let Some(root) = LINUX_ROOT.lock().clone() else { return };
+    let Ok(root_ino) = crate::fs::ZfsClient::resolve(0, root.as_bytes(), true) else { return };
+    let mut tree = Tree { root: root_ino, changed: false, at: String::new() };
+    let (usb, usb_stale) = super::hwinfo::usb_part();
+    if let Err(e) = crate::fs::zfs::with_server(|s| {
+        hwinfo_stale(&mut tree, s, &usb_stale)?;
+        hwinfo_tree(&mut tree, s, usb)
+    }) {
+        crate::kprintln!("[devices] rewriting the USB devices failed at {}: errno {}", tree.at, -e);
+    }
+}
+// w26-d end
 
 /// A writer closed disk `idx` (partition `part`, 0: the whole disk): the change task
 /// rewrites the block devices' records and announces "change" for it, as udev's `watch`

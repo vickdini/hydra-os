@@ -1583,6 +1583,11 @@ impl Xhci {
         self.devices[di].funcs = udesc::functions(&conf); // w24-t
         let found = hid::interfaces(&conf);
         let msd = storage::find_interface(&conf);
+        // w26-d: a printer (an interface of class 7) with a card reader or HID buttons is left
+        // whole to the printer driver (usb-printer): its storage and HID interfaces are not
+        // driven here (the device would be "internal" and the printer unreachable)
+        let printer = self.devices[di].funcs.iter().any(|f| f.class == 7 && f.subclass == 1);
+        let (found, msd) = if printer { (Vec::new(), None) } else { (found, msd) };
         println!(
             "[usb-driver] {}: device {:04x}:{:04x} (class {:#x}, speed {}), slot {}{}",
             self.loc(di),

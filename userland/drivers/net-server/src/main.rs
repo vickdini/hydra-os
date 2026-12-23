@@ -30,6 +30,7 @@
 extern crate alloc;
 
 mod iface;
+mod l2dst; // w26-d: broadcast/multicast MACs, unanswered ARP requests
 mod ifseq; // wave17 GF: which interface requests count as a change
 mod marks;
 mod net;
