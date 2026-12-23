@@ -49,7 +49,11 @@ for n in 2 3 4 5; do
     t0=$(ms); timeout -k 10 120 docker run --rm hello-world > /tmp/hw$n.out 2>&1 &
     hw=$!
     for _ in $(seq 1 15); do kill -0 $hw 2>/dev/null || break; sleep 1; done
-    if kill -0 $hw 2>/dev/null; then echo "  #$n after 15 s: $(ps -eo pid,ppid,stat,comm | grep -E 'containerd-shim|runc|hello|docker ' | tr -s ' \n' ' ' | cut -c1-400)"; fi
+    if kill -0 $hw 2>/dev/null; then
+        echo "  #$n after 15 s: $(ps -eo pid,ppid,stat,args | grep -E 'containerd-shim|runc|hello' | grep -v grep | tr -s ' \n' ' ' | cut -c1-600)"
+        # (runc's own log of the stuck create)
+        for f in /run/containerd/io.containerd.runtime.v2.task/moby/*/log.json; do echo "  log $f: $(tail -c 600 $f | tr '\n' ';')"; done
+    fi
     wait $hw
     echo "RESULT run hello-world #$n rc=$? took $(secs $t0) s: $(grep -c 'Hello from Docker' /tmp/hw$n.out)"
 done

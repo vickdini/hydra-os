@@ -174,4 +174,29 @@ loopback; IPv6.
 
 ## Results
 
-See `NOTES.md` (`## w26-k`) for the VM numbers (pull and run times) and the unit results.
+VM test `tests/containers/vm-docker.sh` (QEMU/KVM, 2 CPUs, 6 GB, user networking; a qcow2
+overlay with docker.io installed; the Docker integration from `install-services.sh docker`):
+
+| step | result (2026-12-23) |
+|---|---|
+| dockerd + containerd up (`hydra-docker-start`) | 9-10 s (one run 23 s) |
+| `docker pull hello-world` | 5.5-7.3 s (a first try sometimes hangs in the registry's TLS: the test retries) |
+| `docker run --rm hello-world` | "Hello from Docker!": first run 3.5-8 s, later runs 2.0-2.2 s |
+| `docker pull busybox` | 5.3-10 s |
+| `docker run --rm busybox wget -qO- http://10.0.2.2:<port>/...` (bridge, veth, MASQUERADE) | rc 0, 2.3-5.4 s |
+| `docker run --rm busybox wget -qO- http://example.com` | rc 0, `<title>Example Domain`, 2.2-3.2 s |
+| `runc run` of a minimal bundle (phase `runc`), 12 times | 12/12, 217-432 ms each |
+| after `docker` stops | no veth left, docker0 kept |
+
+Open (not fixed in step 1): about one `docker run` in four or five stalls after the
+container exited: the shim's `runc delete` does not return and containerd gives up after
+30 s ("DeadlineExceeded", the run then ends with rc 0), and in some runs the CLI waits past
+the test's 120 s. `runc run`/`runc delete` by hand do not show it (12/12), so it lies between
+containerd-shim and runc (exit notification or the shim's wait); next step. `strace -p` of
+the stalled processes hangs on Hydra, so `ps` and runc's log are what the test records.
+
+The units phase (`units`, 39/39) covers netns, veth, bridge, nft rules, EPERM for unprivileged
+changes, ip_forward and NAT; host tests: `tests/host-w26-k` (rule evaluation, NAT, the packet
+path), `tests/host-w13-kw` (the /proc masks).
+
+See `NOTES.md` (`## w26-k`) for the shared files.

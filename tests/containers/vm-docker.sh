@@ -7,6 +7,7 @@
 #            their backing file; kept between runs (DOCKER_BASE=0 rebuilds it)
 #   units    the netns/veth/bridge, nftables and overlayfs unit tests (no docker needed)
 #   docker   containerd + dockerd, docker pull/run hello-world, busybox wget (timed)
+#   runc     runc run of a minimal bundle 12 times (no Docker; timed)
 #   all      units then docker in one boot
 # Run as root in WSL with the tree built (dist/x86_64/kernel.iso):
 #   bash tests/containers/vm-docker.sh [PHASE...]      (default: base-if-missing all)
