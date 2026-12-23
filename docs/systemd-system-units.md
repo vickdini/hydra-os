@@ -382,7 +382,13 @@ KVM, 2 CPUs, user network; the pool after the wave-24 deploy):
   more. Without that wait, starting the three daemons beside SDDM made the greeter 1.6 s
   later (means 10.2 s against 8.6 s); a first try that waited with `pgrep` (a `/proc` walk
   every 0.5 s) cost about as much. The services are up some seconds after the login
-  screen.
+  screen. After review 1 (one VM run, the manager running the three services each time):
+  greeter start 7.65, 7.97, 7.62 s.
+- **Restart from KDE** (review 1; `tools/test_session.py login` after the boots above, the
+  three services running): 6 s from KDE's Restart (`logoutAndReboot`) to the kernel's
+  reset, hydra-logind's restart at +2 s (the serial lines stamped by a `tail -F` on the
+  host, which polls each second: ±1 s). The manager's stop of its units (at most 15 s)
+  does not hold the restart up.
 
 ## Not supported (yet)
 

@@ -896,6 +896,11 @@ Group 25-S (wave 25): systemd system units (docs/systemd-system-units.md). Share
   (`echo hydra|sudo -S ./w25suts`).
 - 24-T: bluetoothd now gets the host name from `/proc/sys/kernel/hostname` (install-bluetooth's
   `Name =` line in main.conf is no longer needed, harmless).
+- Review 1: `uts_write(domain, data, off)` takes the file offset (`procsnap.rs` passes and
+  moves `Text::pos` for the two kinds); `uts_rules.rs` grows `uts_apply`, `uts_may_write`,
+  `UTS_LEN`. lx-proc `procfs/mod.rs`: others' opens for writing of the two files are
+  `EACCES`. hydra-session's supervisor holds `/run/hydra-systemd/supervisor.lock` (flock).
+  `tests/host-t29` `uts_names_through_proc_sys_kernel` covers offsets and UTF-8.
 
 ## w25-w
 
