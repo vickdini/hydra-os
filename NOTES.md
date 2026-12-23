@@ -1087,7 +1087,18 @@ Docker's hello-world. Shared files and what changed in them:
   `mod.rs` + `mount.rs` (`open_tree_plain`: open_tree without OPEN_TREE_CLONE is an O_PATH
   openat, forwarded: the kernel's own open gave the pool's /proc directory, not lx-proc's
   root), `src/lx/fileh.rs` (`LX_FH_CWDPATH` with `cap`'s high half = fd + 1: that
-  descriptor's path; `proc_dirfd_call`: readlinkat(fd, "") of an lx-proc link descriptor).
+  descriptor's path; `proc_dirfd_call`: readlinkat(fd, "") of an lx-proc link descriptor; `fast()` sends
+  calls on an lx-proc link descriptor to lx-proc: `at_proc_link`), `src/lx/procsnap.rs`
+  (`ident_of` with `ident[1] == 1`: also a pool cwd or descriptor, its path: lx-proc's
+  `relative_mount`), `mount.rs` (`served_node`) + `vfs.rs` (`open_path_once`: an open that the
+  kernel's walk cannot finish below a named mount served elsewhere falls back to the served
+  node: runc's openat2(rootfs, "/dev/pts", RESOLVE_IN_ROOT) after mounting devpts).
+- lx-proc `procfs/mod.rs`: `relative_mount` (`mount_shown` for a relative path: the name of a
+  mount below the caller's cwd or dirfd is where it is mounted, e.g. `<rootfs>/proc`, as
+  runc compares after re-opening the mount point).
+- With w26-n: `LxCall::net_ns` is the calling thread's network namespace (`src/lx/mod.rs`
+  `ident`), so abstract unix names are per network namespace now. /proc/net/dev and
+  /sys/class/net/*/statistics still show the first namespace only (step 2).
 - lx-proc `procfs/mod.rs`: `open_link` (O_PATH | O_NOFOLLOW of a magic link or of
   self/thread-self: a descriptor of the link, was ELOOP).
 - vfs-server `mountcalls.rs`: `fd_link_path` (a mount target or source named

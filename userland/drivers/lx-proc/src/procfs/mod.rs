@@ -848,10 +848,10 @@ fn list(id: u64, d: Dir) -> Result<Vec<u8>, i64> {
             let mut push = |n: &str, t: u8| names.push((alloc::string::String::from(n), t));
             push("self", text::DT_LNK);
             push("thread-self", text::DT_LNK);
-            for n in ["asound", "bus", "net", "sys", "sysvipc"] { // (w22-s: bus)
+            for n in ["asound", "bus", "fs", "irq", "net", "sys", "sysvipc"] { // (w22-s: bus; w26-k: fs, irq)
                 push(n, text::DT_DIR);
             }
-            for n in ["cpuinfo", "devices", "filesystems", "loadavg", "locks", "meminfo", "misc", "mounts", "partitions", "stat", "swaps", "uptime", "version"] { // (w20-k: misc)
+            for n in ["cpuinfo", "devices", "filesystems", "loadavg", "locks", "meminfo", "misc", "mounts", "partitions", "stat", "swaps", "sysrq-trigger", "uptime", "version"] { // (w20-k: misc; w26-k: sysrq-trigger)
                 push(n, text::DT_REG);
             }
         }

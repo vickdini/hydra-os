@@ -257,6 +257,16 @@ fn named(path: String, ctx: (u64, u64, usize), desc: &FileDescriptor) -> Obj {
 }
 // wave16 GS end
 
+/// w26-k: a /proc snapshot's name with its process number (the caller's view) as the
+/// system-wide one; unchanged when it names no process or the caller sees no such one.
+fn snapshot_name_inward(p: String) -> String {
+    let Some((pid, r)) = super::magic_rules::proc_pid_in(&p) else { return p };
+    match crate::lx::procview::ProcView::current().inward_with(|| crate::compat::linux::proc::PROCS.lock(), pid) {
+        Some(sys) if sys != pid => alloc::format!("{}{}{}", &p[..r.start], sys, &p[r.end..]),
+        _ => p,
+    }
+}
+
 /// What link `obj` of process `pid` names.
 fn object(pid: u64, obj: u64) -> Result<Obj, i64> {
     let ctx = ctx_of(pid).ok_or(ESRCH)?;
@@ -285,6 +295,11 @@ fn object(pid: u64, obj: u64) -> Result<Obj, i64> {
                     let sock = d.as_server().is_some_and(|o| matches!(o.kind(), crate::ipc::protocol::LX_OBJ_KIND_UNIX | crate::ipc::protocol::LX_OBJ_KIND_INET | crate::ipc::protocol::LX_OBJ_KIND_NETLINK | crate::ipc::protocol::LX_OBJ_KIND_PACKET /* wave15 GE */ | crate::ipc::protocol::LX_OBJ_KIND_BT /* w24-t */));
                     // (a /proc snapshot too: lx-proc opens its file again)
                     if p.starts_with('/') && !sock {
+                        // (w26-k: lx-proc names its snapshot by the opener's number of the
+                        // process, the caller's view: as the system-wide one here, as
+                        // `named` and the walk take it; runc's init, process 1 of its PID
+                        // namespace, re-opens /proc/1/setgroups so)
+                        let p = if d.proc_ident().is_some() { snapshot_name_inward(p) } else { p };
                         Ok(named(p, ctx, &desc))
                     } else {
                         Ok(Obj::Anon(desc))

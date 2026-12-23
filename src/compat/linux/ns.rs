@@ -438,6 +438,11 @@ pub fn sys_unshare(flags: u64) -> i64 {
     if threads > 1 && flags & (CLONE_NEWUSER | CLONE_THREAD | CLONE_SIGHAND | CLONE_VM) != 0 {
         return EINVAL;
     }
+    // w26-k: a thread of a process with others leaves the shared root and working directory
+    // (recorded: a mount namespace it joins then is its own, see `THREAD_FS`)
+    if flags & CLONE_FS != 0 && threads > 1 {
+        THREAD_FS.lock().insert(tid, (pid, 0));
+    }
     let ns_flags = flags & CLONE_NEW_ALL;
     if ns_flags == 0 {
         return 0;
@@ -1050,6 +1055,21 @@ pub fn sys_setns(fd: u64, nstype: u64) -> i64 {
     } else {
         None
     };
+    // w26-k: a thread with a file system state of its own (unshare(CLONE_FS)) joins a mount
+    // namespace alone: runc's mount-source thread. Recorded, the process stays where it is.
+    // Weaker than Linux: the thread's own path calls still use the process's namespace
+    // (runc's thread makes none unless a mount is idmapped or a user namespace is used).
+    let thread_mnt = kinds & CLONE_NEWNS != 0 && theirs.mnt != mine.mnt && super::proc::thread_ids_of(me).len() > 1 && {
+        let mut t = THREAD_FS.lock();
+        match t.get_mut(&tid) {
+            Some(e) => {
+                e.1 = theirs.mnt;
+                true
+            }
+            None => false,
+        }
+    };
+    let kinds = if thread_mnt { kinds & !CLONE_NEWNS } else { kinds };
     let target_fds = if kinds & CLONE_NEWNS != 0 && theirs.mnt != mine.mnt {
         match crate::task::SCHEDULER.lock().with_process(target, |t| t.fds.clone()) {
             Some(f) => Some(f),
@@ -1253,8 +1273,13 @@ fn set_thread_net(pid: u64, tid: u64, net: u64) {
     }
 }
 
+/// w26-k: threads with a file system state of their own (`unshare(CLONE_FS)` in a process
+/// with other threads): `tid -> (process, mount namespace joined alone or 0)`.
+static THREAD_FS: Mutex<alloc::collections::BTreeMap<u64, (u64, u64)>> = Mutex::new(alloc::collections::BTreeMap::new());
+
 /// Thread `tid` is gone: so is its own network namespace, unless held otherwise.
 pub fn thread_gone(tid: u64) {
+    THREAD_FS.lock().remove(&tid);
     let gone = THREAD_NET.lock().remove(&tid);
     if let Some((_, net)) = gone {
         net_maybe_gone(net);

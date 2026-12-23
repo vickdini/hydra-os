@@ -399,7 +399,10 @@ pub const ASOUND: [&str; 16] = [
 ];
 
 /// wave13 GKW: the directories [`Dir::Named`] names (below `/proc`).
-pub const NAMED_DIRS: [&str; 6] = ["net", "asound/card0", "asound/card0/pcm0p", "asound/card0/pcm0p/sub0", "asound/card0/pcm0c", "asound/card0/pcm0c/sub0"];
+/// (w26-k: and `fs`, `irq`, empty: runc binds them read-only in a container and fails when they
+/// are missing; `.empty`, not listed: what a tmpfs mounted below /proc shows, vfs-server's
+/// `ktab::PROC_EMPTY`)
+pub const NAMED_DIRS: [&str; 9] = ["net", "asound/card0", "asound/card0/pcm0p", "asound/card0/pcm0p/sub0", "asound/card0/pcm0c", "asound/card0/pcm0c/sub0", "fs", "irq", ".empty"];
 
 /// A magic link of a process: what it leads to is a kernel handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -515,6 +518,7 @@ pub const STATIC: &[(&str, &[u8])] = &[
     ("sys/net/ipv4/conf/default/forwarding", b"0\n"),
     ("sys/net/ipv6/conf/default/forwarding", b"0\n"),
     ("sys/kernel/threads-max", b"126813\n"), // w26-k (dockerd reads it)
+    ("sys/kernel/cap_last_cap", b"40\n"), // w26-k (runc reads it in the container)
     ("sys/kernel/keys/root_maxkeys", b"1000000\n"),
     ("sys/kernel/keys/root_maxbytes", b"25000000\n"),
     ("sys/kernel/keys/maxkeys", b"200\n"),
@@ -733,6 +737,11 @@ pub fn classify(obj: u64, tail: &[u8]) -> Target {
         ["mounts"] => file(File::Pid { who: Who::Caller, tid: 0, file: PidFile::Mounts }),
         ["sysvipc"] => Target::Dir(Dir::SysvIpc),
         ["asound"] => Target::Dir(Dir::Asound),
+        ["fs"] => Target::Dir(Dir::Named(6)), // w26-k
+        ["irq"] => Target::Dir(Dir::Named(7)),
+        [".empty"] => Target::Dir(Dir::Named(8)),
+        [".null"] => file(File::Static(b"")),
+        ["sysrq-trigger"] => file(File::Static(b"")),
         ["asound", rest @ ..] => {
             let joined = rest.join("/");
             // (the sound card's per-stream files, `card0/pcm0p/sub0/status`, ...: the kernel's
