@@ -499,7 +499,8 @@ pub fn copy_ns(from: u64, ns_id: u64, fds: &crate::fs::SharedFdTable) {
 
 /// Drops the tables of namespaces no live process uses, and the tmpfs trees only they held.
 fn collect() {
-    let live: Vec<u64> = super::proc::PROCS.lock().values().filter(|p| !p.zombie).map(|p| p.ns.mnt).collect();
+    // (review 2: and those a thread of its own is in, `ns::thread_mnt`)
+    let live: Vec<u64> = super::ns::live_mntns();
     let dead: Vec<Arc<Mutex<MountNs>>> = {
         let mut all = NAMESPACES.lock();
         let ids: Vec<u64> = all.keys().copied().filter(|id| !live.contains(id)).collect();
@@ -1133,7 +1134,7 @@ fn pins_sweep_all() {
         return;
     }
     let _g = PIN_GUARD.lock();
-    let live: alloc::collections::BTreeSet<u64> = super::proc::PROCS.lock().values().filter(|p| !p.zombie).map(|p| p.ns.mnt).collect();
+    let live: alloc::collections::BTreeSet<u64> = super::ns::live_mntns().into_iter().collect(); // (review 2: threads' too)
     let tables: Vec<Arc<Mutex<MountNs>>> = NAMESPACES.lock().iter().filter(|(id, _)| live.contains(id)).map(|(_, t)| t.clone()).collect();
     let mut held = alloc::collections::BTreeSet::new();
     for t in tables {

@@ -1211,6 +1211,8 @@ pub mod compat {
         }
 
         pub mod ns {
+            /// w26-k review 2: *stub* (no thread has a mount namespace of its own).
+            pub fn thread_reroot(_ns: u64, _old: (u64, usize), _new: (u64, usize)) {}
             /// w26-k review 1: *stub* no thread has a mount namespace of its own.
             pub fn thread_mnt(_tid: u64, _wait: bool) -> Result<Option<(u64, u64, usize)>, ()> {
                 Ok(None)

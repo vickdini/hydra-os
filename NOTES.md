@@ -1151,3 +1151,15 @@ Docker's hello-world. Shared files and what changed in them:
   limits (hops, loops through maps, budget, reads need CAP_NET_ADMIN); `vnet.rs` `ns_gone`
   through `delete`; lx-net `rtnl.rs` deletes a new link whose IFLA_MASTER fails.
   `tests/containers/m1.sh` removed; the phases run only under `vm-guest.sh` (W26K_GUEST).
+- Review 2 (shared files): `src/compat/linux/mount.rs` `collect` and `pins_sweep_all` keep
+  every live mount namespace (`ns::live_mntns`, thread-held ones too); `src/lx/fileh.rs`
+  `reroot` also moves THREAD_FS roots (`ns::thread_reroot`); `src/compat/linux/vfs.rs` refuses
+  typed `/proc/.../ns/` names with kernel-made numbers; `mod.rs` memfd_create gives EINVAL for
+  MFD_EXEC|MFD_NOEXEC_SEAL; `ns.rs` setns drops the SCHEDULER guard before the match, `ns_of`
+  applies a thread's override only for a thread id, unshare(CLONE_NEWNS) in a thread with its own
+  fs state gives EINVAL; net-server `nft/` budget gives namespace 0 its own share (others
+  capped at MAX_RULED_NS 256 ruled namespaces), cost-lowering batches always pass, loop/depth
+  check once per batch (gotos do not count), unreferenced anonymous sets swept; `ct.rs`
+  evicts 64 non-assured entries at once, 1024 slots reserved for local connections, untracked
+  protocols are not dropped, a connection gone between hooks drops the packet. Stubs:
+  `tests/host-t26/src/fake/linux.rs` `live_mntns`, `tests/host-t30` `thread_reroot`.

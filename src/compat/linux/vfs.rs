@@ -1170,6 +1170,12 @@ fn open_path_once(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usiz
         return Ok(fd);
     }
     if is_pseudo(&abs) {
+        // w26-k review 2: a namespace file of a number only the kernel hands out (a pin, an
+        // opened network namespace) only through the mount that serves it, never as typed
+        // (lx-proc answers such paths first; this does not rely on it)
+        if raw == abs && abs.strip_prefix("/proc/").is_some_and(|r| r.contains("/ns/") && super::ns::names_kernel_number(r)) {
+            return Err(ENOENT);
+        }
         // wave13 GSA: a control group's files: root's, or the user's the group was delegated to
         if let Some(super::fs::PseudoFile::Cgroup(group, kind)) = super::fs::match_pseudo_path(&abs) {
             super::cgroup::open_check(&group, kind, wants_write)?;

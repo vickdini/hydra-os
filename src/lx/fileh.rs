@@ -1816,6 +1816,8 @@ fn reroot(ns: u64, ptr: u64) -> i64 {
         return EINVAL;
     }
     let pids: Vec<u64> = crate::compat::linux::proc::PROCS.lock().values().filter(|p| p.ns.mnt == ns && !p.zombie).map(|p| p.pid).collect();
+    // (w26-k review 2: and the roots of threads in that namespace alone)
+    crate::compat::linux::ns::thread_reroot(ns, old, new);
     let mut n = 0;
     for pid in pids {
         let Some(fds) = crate::task::SCHEDULER.lock().with_process(pid, |t| t.fds.clone()) else { continue };

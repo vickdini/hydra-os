@@ -1772,6 +1772,10 @@ pub(crate) fn dispatch_checked(frame: &mut SyscallFrame) -> i64 {
             if flags & !MFD_ALL_FLAGS != 0 {
                 return -EINVAL;
             }
+            // (w26-k review 2: MFD_EXEC with MFD_NOEXEC_SEAL contradict each other, as Linux)
+            if flags & 0x0018 == 0x0018 {
+                return -EINVAL;
+            }
             let name = match read_user_string(name_ptr) {
                 Some(n) if n.len() <= 249 => n,
                 Some(_) => return -EINVAL,

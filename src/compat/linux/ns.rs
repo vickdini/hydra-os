@@ -227,17 +227,20 @@ fn ns_of(pid: u64) -> Option<Ns> {
         return PINS.lock().get(&(pid - PIN_BASE)).map(|p| p.ns.clone());
     }
     let procs = super::proc::PROCS.lock();
-    let mut ns = match procs.get(&pid) {
-        Some(p) => p.ns.clone(),
-        None => procs.values().find(|p| !p.zombie && p.has_thread(pid))?.ns.clone(),
+    let (mut ns, is_process) = match procs.get(&pid) {
+        Some(p) => (p.ns.clone(), true),
+        None => (procs.values().find(|p| !p.zombie && p.has_thread(pid))?.ns.clone(), false),
     };
     drop(procs);
     if let Some(n) = thread_net_of(pid) {
         ns.net = n;
     }
-    // (review 1: and its own mount namespace, `thread_mnt`)
-    if let Ok(Some((m, _, _))) = thread_mnt(pid, true) {
-        ns.mnt = m;
+    // (review 1: and its own mount namespace, `thread_mnt`; review 2: only for a thread named
+    // as one: a process's number shows the process's, whatever its first thread joined)
+    if !is_process {
+        if let Ok(Some((m, _, _))) = thread_mnt(pid, true) {
+            ns.mnt = m;
+        }
     }
     Some(ns)
 }
@@ -454,6 +457,11 @@ pub fn sys_unshare(flags: u64) -> i64 {
     }
     // w26-k: a thread of a process with others leaves the shared root and working directory
     // (recorded: a mount namespace it joins then is its own, see `THREAD_FS`)
+    // (review 2: a thread in a mount namespace of its own cannot make a new one alone yet:
+    // EINVAL, rather than the whole process moving while the thread stays where it was)
+    if flags & CLONE_NEWNS != 0 && threads > 1 && thread_mnt(tid, true).ok().flatten().is_some() {
+        return EINVAL;
+    }
     if flags & CLONE_FS != 0 && threads > 1 {
         let mut t = THREAD_FS.lock();
         t.entry(tid).or_insert(ThreadFs { mnt: 0, root: 0, root_mnt: 0 });
@@ -1113,7 +1121,9 @@ pub fn sys_setns(fd: u64, nstype: u64) -> i64 {
         let root = if theirs.mnt == mine.mnt {
             None
         } else {
-            match crate::task::SCHEDULER.lock().with_process(target, |t| t.fds.clone()) {
+            // (review 2: the scheduler's lock goes before the table's is taken)
+            let fds = crate::task::SCHEDULER.lock().with_process(target, |t| t.fds.clone());
+            match fds {
                 Some(f) => {
                     let g = f.lock();
                     Some((g.root_ino, g.root_mnt as usize))
@@ -1431,6 +1441,19 @@ pub fn thread_mnt(tid: u64, wait: bool) -> Result<Option<(u64, u64, usize)>, ()>
     let tid = if tid != 0 { tid } else { super::proc::current_ids().0 };
     let t = if wait { THREAD_FS.lock() } else { THREAD_FS.try_lock().ok_or(())? };
     Ok(t.get(&tid).filter(|e| e.mnt != 0).map(|e| (e.mnt, e.root, e.root_mnt)))
+}
+
+/// w26-k (review 2): `pivot_root` in mount namespace `ns` moved its root from `old` to `new`
+/// (inode, mount): threads there alone start their walks at the new one.
+pub fn thread_reroot(ns: u64, old: (u64, usize), new: (u64, usize)) {
+    if THREAD_MNTS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    for e in THREAD_FS.lock().values_mut() {
+        if e.mnt == ns && (e.root, e.root_mnt) == old {
+            (e.root, e.root_mnt) = new;
+        }
+    }
 }
 
 /// w26-k (review 1): whether a thread of its own is in mount namespace `ns` (it keeps it).

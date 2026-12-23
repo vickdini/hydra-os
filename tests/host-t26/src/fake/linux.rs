@@ -399,6 +399,11 @@ pub mod ns {
     pub fn ns_ino_of_rest(_rest: &str) -> Option<u64> {
         Some(4026531840)
     }
+    /// w26-k review 2: as the kernel's (no thread has a mount namespace of its own here).
+    pub fn live_mntns() -> Vec<u64> {
+        let set: alloc::collections::BTreeSet<u64> = super::proc::PROCS.lock().values().filter(|p| !p.zombie).map(|p| p.ns.mnt).collect();
+        set.into_iter().collect()
+    }
     /// w26-k review 1: *stub* no thread has a mount namespace of its own.
     pub fn thread_mnt(_tid: u64, _wait: bool) -> Result<Option<(u64, u64, usize)>, ()> {
         Ok(None)
