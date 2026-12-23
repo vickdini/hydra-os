@@ -1251,6 +1251,11 @@ fn dispatch(frame: &mut SyscallFrame, fpu: *mut crate::arch::idt::FpuState) {
             crate::lx::svc::svc_ctl(arg0, arg1, _arg2, frame.r10)
         }
         // wave6 G19 end
+        // w26-p: the sleep's phase for drivers (`arch::sleep`)
+        crate::ipc::protocol::SYS_POWER => {
+            drop(stats);
+            crate::arch::sleep::sys_power(arg0)
+        }
         // Group 4: the admin interface of the Ring 3 shell (authorized console only)
         crate::admin::proto::SYS_ADMIN => {
             drop(stats);

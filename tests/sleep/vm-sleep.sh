@@ -1,0 +1,332 @@
+#!/bin/bash
+# VM test of suspend to RAM (w26-p; docs/sleep-power.md). QEMU q35 with S3 offered
+# (-global ICH9-LPC.disable_s3=0), the pool on AHCI, an e1000, xHCI with a USB keyboard,
+# tablet and a USB stick; QMP's system_wakeup wakes the guest. One VM at a time (vmslot);
+# an overlay of the pool, deleted at the end. Run as root in WSL with the tree built
+# (dist/x86_64/kernel.iso):
+#   bash tests/sleep/vm-sleep.sh [MODE...]        (default: shell fault kde)
+# Modes:
+#   shell   the Hydra shell: `suspend nos3` (everything but S3), then CYCLES (5) cycles of
+#           `suspend` + system_wakeup; after each: a file written and synced on the pool,
+#           `ping 10.0.2.2`, the USB stick listed (`usbdisk list`), typing (the USB keyboard)
+#   fault   the Hydra shell: `suspend fail=ahci_driver` (the driver refuses: the sleep is
+#           given up, everything runs on), `suspend fail=usb_driver` (a second driver),
+#           `suspend flushfail=ahci_driver` (a disk's cache flush fails: given up too),
+#           `slowsuspend=ahci_driver:4000` (a late answer within the limit: sleeps) and
+#           `:30000` (past it: given up, the driver resumed late), then one good cycle
+#   clock   the Hydra shell: tests/sleep/w26p-clock (static) arms wall-clock and boot-time
+#           timers 45 s ahead; the guest sleeps 30 s (WAKE_DELAY); each must fire at its
+#           wall time (late_ms within 2 s), the CANCEL_ON_SET timerfd gets ECANCELED, the
+#           monotonic one fires ~30 s late (it does not count the sleep)
+#   iommu   the shell mode's cycles (2) with QEMU's VT-d IOMMU (DMA remapping on: the
+#           IOMMU's tables are set again at the wake)
+#   kde     SDDM login into KDE; CYCLES cycles, alternately from KDE (login1 Suspend from the
+#           session, as KDE's Sleep entry) and `systemctl suspend` (root, from the console);
+#           after each: the screen redrew (a screendump that is not one colour), keyboard and
+#           tablet events reach /dev/input, a file write + sync, ping, the stick in lsblk;
+#           logind's PrepareForSleep and the screen locker's delay lock
+# Results: scratch/w26p/vm-MODE.log (serial), vm-MODE.txt (the W26P lines) and the summary.
+R=/opt/u2604
+TREE=$(cd "$(dirname "$0")/../.." && pwd)
+TAG=os150sleep
+D=$R/tmp/$TAG
+PORT=${PORT:-18960}
+CYCLES=${CYCLES:-5}
+OUT=$TREE/scratch/w26p
+mkdir -p "$OUT"
+[ $# -gt 0 ] || set -- shell fault kde
+mountpoint -q $R/proc || mount -t proc proc $R/proc
+for m in sys dev dev/pts; do mountpoint -q $R/$m || mount --bind /$m $R/$m; done
+mkdir -p $R/mnt/e
+mountpoint -q $R/mnt/e || mount --bind /mnt/e $R/mnt/e
+rm -rf $D
+mkdir -p $D/www
+cp "$TREE/dist/x86_64/kernel.iso" $D/kernel.iso
+cp "$TREE/tests/sleep/vm-guest.sh" $D/www/
+gcc -O2 -static -pthread -o $D/www/w26p-clock "$TREE/tests/sleep/w26p-clock.c" -lrt || echo "w26p-clock not built"
+WAKE_DELAY=${WAKE_DELAY:-3}
+chroot $R qemu-img create -q -f raw /tmp/$TAG/stick.img 64M
+[ "${KEEP_OVERLAY:-0}" = 1 ] && [ -e $R/root/pool/$TAG.qcow2 ] ||
+    { rm -f $R/root/pool/$TAG.qcow2; chroot $R qemu-img create -q -f qcow2 -F qcow2 -b /root/pool/hydrapool.qcow2 /root/pool/$TAG.qcow2; }
+chroot $R bash -c "cd /tmp/$TAG/www && exec python3 -m http.server $PORT --bind 127.0.0.1" >$D/http.log 2>&1 &
+HTTP=$!
+VM=
+cleanup() {
+    [ -n "$VM" ] && kill $VM 2>/dev/null
+    kill $HTTP 2>/dev/null
+    [ -n "$STAMPER" ] && { pkill -P $STAMPER; kill $STAMPER; } 2>/dev/null
+    [ "${KEEP_OVERLAY:-0}" = 1 ] || rm -f $R/root/pool/$TAG.qcow2
+    rm -rf $D
+}
+trap cleanup EXIT
+EXTRA="-global ICH9-LPC.disable_s3=0 -drive if=none,id=stick,format=raw,file=/tmp/$TAG/stick.img -device usb-storage,bus=xhci.0,drive=stick"
+
+# ---- the VM, driven by control files (tools/hydra_run.py --control) ----
+LOG=
+N=0
+start_vm() { # $1 name, $2 extra hydra_run arguments
+    LOG=$D/vm-$1.log
+    rm -rf $D/ctl
+    mkdir -p $D/ctl
+    local run="cd $TREE && HYDRA_ISO=/tmp/$TAG/kernel.iso HYDRA_QEMU_EXTRA='$EXTRA' timeout 3000 python3 tools/hydra_run.py --accel kvm --smp 2 --mem 4G --machine q35 --disk-bus ahci --usb --shared-host --disk /root/pool/$TAG.qcow2 --log /tmp/$TAG/vm-$1.log --control /tmp/$TAG/ctl --wait 900 $2"
+    chroot $R /usr/local/bin/vmslot /bin/bash -c "$run" >$D/harness-$1.txt 2>&1 &
+    VM=$!
+    # The serial lines with the host's clock (the times around the sleep)
+    (
+        for _ in $(seq 100); do [ -e $LOG ] && break; sleep 0.2; done
+        exec tail -n +1 -F $LOG 2>/dev/null | while IFS= read -r l; do l=${l//$'\r'/}; echo "$(date +%s.%3N) ${l//$'\000'/}"; done
+    ) >$OUT/vm-$1.stamps &
+    STAMPER=$!
+}
+step() { # the arguments: one control step each; waits until done (60 s), prints .out
+    N=$((N + 1))
+    local f=$D/ctl/$(printf %04d $N)
+    printf '%s\n' "$@" >$f.tmp
+    mv $f.tmp $f.cmd
+    for _ in $(seq 600); do
+        [ -e $f.done ] && { cat $f.out 2>/dev/null; return 0; }
+        kill -0 $VM 2>/dev/null || return 1
+        sleep 0.1
+    done
+    return 1
+}
+size() { stat -c %s $LOG 2>/dev/null || echo 0; }
+since() { tail -c +$(($1 + 1)) $LOG 2>/dev/null | tr -d '\000\r'; }
+wait_log() { # $1 pattern (grep -E), $2 seconds, $3 offset: 0 when seen
+    local end=$((SECONDS + $2))
+    while [ $SECONDS -lt $end ]; do
+        since $3 | grep -aqE "$1" && return 0
+        kill -0 $VM 2>/dev/null || return 1
+        sleep 0.25
+    done
+    return 1
+}
+qstatus() { step '?{"execute":"query-status"}' | grep -o "'status': '[a-z-]*'" | cut -d"'" -f4; }
+now_ms() { date +%s%3N; }
+W() { echo "W26P $*" | tee -a $SUMMARY; }
+
+# Waits for the guest to be in S3, then wakes it after 3 s; prints the host's measures.
+wake_after_sleep() { # $1 ms when the suspend was asked
+    local t_s=0 st
+    for _ in $(seq 240); do
+        st=$(qstatus)
+        [ "$st" = suspended ] && { t_s=$(now_ms); break; }
+        sleep 0.25
+    done
+    [ $t_s = 0 ] && { W "  guest never reached S3 (status $st)"; return 1; }
+    sleep $WAKE_DELAY
+    local t_w=$(now_ms)
+    step '?{"execute":"system_wakeup"}' >/dev/null
+    echo "$((t_s - $1)) $t_w"
+}
+
+shell_boot() { # $1 name, $2 more hydra_run arguments
+    start_vm $1 "$2"
+    wait_log '\[\*\] Hydra shell \(|Logged in as' 300 0 || { W "$1: no shell"; return 1; }
+    wait_log 'Logged in as' 90 0
+    sleep 5
+}
+shell_checks() { # $1 cycle
+    local m=$(size) ok=1
+    step "write /w26p-$1.txt cycle$1" "~1" "sync" "~3" "cat /w26p-$1.txt" >/dev/null
+    wait_log "^cycle$1" 20 $m && W "  pool write+sync+read: ok" || { W "  pool write+sync+read: FAIL"; ok=0; }
+    m=$(size)
+    step "ping 10.0.2.2" >/dev/null
+    wait_log 'bytes from|Reply from|reply from|time=' 20 $m && W "  ping 10.0.2.2: ok" || { W "  ping 10.0.2.2: FAIL"; ok=0; }
+    m=$(size)
+    step "usbdisk list" >/dev/null
+    wait_log 'QEMU|64 MiB|65 MB|67 MB' 20 $m && W "  USB stick listed: ok" || { W "  USB stick listed: FAIL"; ok=0; }
+    m=$(size)
+    step "echo typed-$1-ok" >/dev/null
+    wait_log "^typed-$1-ok" 10 $m && W "  keyboard (typed command echoed): ok" || { W "  keyboard: FAIL"; ok=0; }
+    return $((1 - ok))
+}
+clock_line() { # the wall clock and uptime of the Linux side, and the host's clock
+    local m=$(size) h=$(date +%s)
+    step "linux chroot /ubuntu /bin/sh -c 'echo CLOCK \$(date +%s) \$(cut -d\" \" -f1 /proc/uptime)'" >/dev/null
+    wait_log '^CLOCK [0-9]' 30 $m
+    echo "$(since $m | grep -a '^CLOCK [0-9]' | head -1) host $h"
+}
+shell_cycle() { # $1 cycle, $2 suspend words
+    [ "${CLOCKCHECK:-1}" = 1 ] && W "  before: $(clock_line)"
+    local m=$(size) t0=$(now_ms)
+    step "suspend $2" >/dev/null
+    local r
+    r=$(wake_after_sleep $t0) || { since $m | grep -a '\[sleep\]' | tail -5 | tee -a $SUMMARY; return 1; }
+    local to_sleep=${r% *} t_w=${r#* }
+    wait_log '\[\*\] Resumed|Suspend failed|\[sleep\] RESUMED' 90 $m
+    local t_b=$(now_ms)
+    wait_log '\[\*\] Resumed' 30 $m
+    local line=$(since $m | grep -a '\[sleep\] RESUMED' | tail -1 | sed 's/.*\[sleep\]/[sleep]/')
+    W "cycle $1: host: to S3 $to_sleep ms, wake (sent at $t_w) to the RESUMED line $((t_b - t_w)) ms; $line"
+    sleep 2
+    [ "${CLOCKCHECK:-1}" = 1 ] && W "  after: $(clock_line)"
+    shell_checks $1
+}
+
+for mode in "$@"; do
+    SUMMARY=$OUT/vm-$mode.txt
+    : >$SUMMARY
+    N=0
+    echo "== $mode ($(date +%T))"
+    case $mode in
+    shell)
+        shell_boot shell || continue
+        m=$(size)
+        step "suspend nos3" >/dev/null
+        wait_log '\[\*\] Resumed|failed|error' 120 $m
+        sleep 2
+        W "nos3: $(since $m | grep -a '\[sleep\] BACK' | tail -1 | sed 's/.*\[sleep\]/[sleep]/')"
+        shell_checks 0
+        pass=0
+        for c in $(seq $CYCLES); do
+            shell_cycle $c "" && pass=$((pass + 1))
+        done
+        W "shell: $pass/$CYCLES cycles passed"
+        ;;
+    iommu)
+        shell_boot iommu "--iommu" || continue
+        since 0 | grep -a '\[iommu\]' | head -3 | sed 's/^/W26P /' | tee -a $SUMMARY
+        pass=0
+        for c in 1 2; do
+            shell_cycle $c "" && pass=$((pass + 1))
+        done
+        since 0 | grep -a 'IOMMU:\|\[iommu\].*fault' | head -5 | tee -a $SUMMARY
+        W "iommu: $pass/2 cycles passed"
+        ;;
+    fault)
+        shell_boot fault || continue
+        m=$(size)
+        step "suspend fail=ahci_driver" >/dev/null
+        wait_log '\[\*\] Resumed|Suspend failed|error' 120 $m
+        since $m | grep -a '\[sleep\]\|suspend refused' | sed 's/.*\(\[sleep\]\|\[ahci\)/\1/' | head -20 | tee -a $SUMMARY
+        st=$(qstatus)
+        since $m | grep -aq 'ABORTED: ahci_driver' && [ "$st" = running ] && W "fault: aborted cleanly (status $st)" || W "fault: NOT aborted as expected (status $st)"
+        shell_checks 0 && W "fault: everything works after the abort"
+        # review 1: a second driver refuses (xHCI), and a disk's cache flush fails
+        for t in "fail=usb_driver usb_driver" "flushfail=ahci_driver ahci_driver"; do
+            m=$(size)
+            step "suspend ${t% *}" >/dev/null
+            wait_log '\[\*\] Resumed|Suspend failed|error' 120 $m
+            since $m | grep -a 'ABORTED\|refused\|flush' | sed 's/.*\(\[sleep\]\|\[ahci\|\[usb\)/\1/' | head -4 | tee -a $SUMMARY
+            st=$(qstatus)
+            since $m | grep -aq "ABORTED: ${t#* } did not suspend" && [ "$st" = running ] && W "fault ${t% *}: aborted cleanly (status $st)" || W "fault ${t% *}: NOT aborted as expected (status $st)"
+            shell_checks 0 && W "fault ${t% *}: everything works after the abort"
+        done
+        # review 2: a driver that answers late: 4 s (within its limit, 25 s: the sleep goes
+        # on), then 30 s (past it: given up; the driver still gets its resume once its
+        # suspend is done, and everything runs on)
+        m=$(size)
+        CLOCKCHECK=0 shell_cycle 0 "slowsuspend=ahci_driver:4000" && since $m | grep -aq 'suspend ahci_driver: Suspended ([4-9][0-9][0-9][0-9] ms)' \
+            && W "fault slowsuspend 4 s: slept and woke" || W "fault slowsuspend 4 s: FAIL"
+        since $m | grep -a 'suspend ahci_driver:' | sed 's/.*\[sleep\]/[sleep]/' | head -2 | tee -a $SUMMARY
+        m=$(size)
+        step "suspend slowsuspend=ahci_driver:30000" >/dev/null
+        wait_log '\[\*\] Resumed|Suspend failed|error' 150 $m
+        sleep 3
+        since $m | grep -a 'ABORTED\|resumed ahci_driver\|suspend ahci_driver' | sed 's/.*\[sleep\]/[sleep]/' | head -4 | tee -a $SUMMARY
+        st=$(qstatus)
+        since $m | grep -aq 'ABORTED: ahci_driver did not suspend (NoAnswer)' && since $m | grep -aq 'resumed ahci_driver (late, [0-9]* ms)' && [ "$st" = running ] \
+            && W "fault slowsuspend 30 s: aborted, the late driver resumed (status $st)" || W "fault slowsuspend 30 s: NOT as expected (status $st)"
+        shell_checks 0 && W "fault slowsuspend 30 s: everything works after the abort"
+        shell_cycle 1 "" && W "fault: a good cycle after the abort: ok"
+        ;;
+    clock)
+        shell_boot clock || continue
+        step "linux chroot /ubuntu /bin/sh -c 'curl -s http://10.0.2.2:$PORT/w26p-clock -o /tmp/w26p-clock && chmod +x /tmp/w26p-clock && (nohup /tmp/w26p-clock 45 60 >/tmp/w26p-clock.out 2>&1 &)'" "~3" >/dev/null
+        WAKE_DELAY=30
+        shell_cycle 1 ""
+        WAKE_DELAY=3
+        # (T is 45 s after the start; the program ends 60 s after its last timer)
+        sleep 40
+        m=$(size)
+        step "linux chroot /ubuntu /bin/cat /tmp/w26p-clock.out" >/dev/null
+        wait_log 'W26PCLK done|W26PCLK cancel' 90 $m
+        sleep 2
+        since $m | grep -a '^W26PCLK' | sed 's/^/W26P   /' | tee -a $SUMMARY
+        out=$(since $m | grep -a '^W26PCLK')
+        ok=1
+        for n in nanosleep ptimer timerfd boottime; do
+            l=$(echo "$out" | grep "W26PCLK $n " | head -1 | sed -n 's/.*late_ms=\(-*[0-9]*\).*/\1/p')
+            if [ -n "$l" ] && [ "$l" -ge -50 ] && [ "$l" -le 2000 ]; then W "  $n: on time ($l ms)"; else W "  $n: NOT on time (${l:-no line})"; ok=0; fi
+        done
+        echo "$out" | grep -q "W26PCLK cancel .*Operation canceled" && W "  cancel: ECANCELED" || { W "  cancel: no ECANCELED"; ok=0; }
+        l=$(echo "$out" | grep "W26PCLK monotonic " | sed -n 's/.*late_ms=\([0-9]*\).*/\1/p')
+        W "  monotonic: ${l:-?} ms after T (the time asleep is not counted)"
+        W "clock: $([ $ok = 1 ] && echo PASS || echo FAIL)"
+        ;;
+    kde)
+        start_vm kde "--no-cancel --login="
+        wait_log 'Starting KDE Plasma|sddm-greeter|hydra-logind: session [0-9]+ for sddm' 300 0
+        sleep 90
+        # the password at the greeter (again when a keystroke got lost: PAM says so)
+        for try in 1 2 3; do
+            m=$(size)
+            step "%ret" "~3" "@hydra" "%ret" >/dev/null
+            wait_log 'hydra-logind: session [0-9]+ for hydra|Authentication failure' 60 $m
+            since $m | grep -aq 'Authentication failure' || break
+            W "login: the greeter refused the password (try $try): typing it again"
+            sleep 10
+        done
+        sleep 120
+        # The console (VT1): the guest script runs the cycles in the background and asks the
+        # host for each wake-up and input event through W26P-HOST lines
+        step "!sendkey ctrl-alt-f1" "~4" "hydra" "~2" "hydra" "~3" >/dev/null
+        step "linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/vm-guest.sh -o /tmp/g.sh; T=\$(tty); echo hydra|sudo -S nohup bash /tmp/g.sh $CYCLES hydra \$T >/dev/null 2>&1 &'" "~3" >/dev/null
+        # back to the desktop's VT: the session must be the active one (polkit's allow_active)
+        step "!sendkey ctrl-alt-f2" "~2" >/dev/null
+        handled=0
+        end=$((SECONDS + 300 * CYCLES + 300))
+        while [ $SECONDS -lt $end ]; do
+            kill -0 $VM 2>/dev/null || break
+            req=$(since 0 | grep -a 'W26P-HOST ' | sed -n "$((handled + 1))p")
+            if [ -z "$req" ]; then
+                if [ "$(qstatus)" = suspended ]; then
+                    sleep 3
+                    step '?{"execute":"system_wakeup"}' >/dev/null
+                    W "host: woke the guest at $(date +%T)"
+                fi
+                sleep 0.5
+                continue
+            fi
+            handled=$((handled + 1))
+            case $req in
+            *W26P-HOST\ key*) step "?{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}" "~0.2" \
+                "?{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"shift\"}}}]}}" >/dev/null ;;
+            *W26P-HOST\ mouse*) for x in 100 400 800 1200; do
+                    step "?{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"abs\",\"data\":{\"axis\":\"x\",\"value\":$((x * 20))}},{\"type\":\"abs\",\"data\":{\"axis\":\"y\",\"value\":$((x * 15))}}]}}" "~0.2" >/dev/null
+                done ;;
+            *W26P-HOST\ screen*) f=$(echo "$req" | sed 's/.*screen //' | tr -dc 'a-z0-9-')
+                step "?{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"/tmp/$TAG/$f.ppm\"}}" >/dev/null
+                sleep 1
+                v=$(python3 - "$D/$f.ppm" <<'EOF'
+import sys
+d = open(sys.argv[1], "rb").read()
+# P6 header: magic, width, height, maxval
+parts = d.split(b"\n", 3)
+px = parts[3]
+step = max(3, (len(px) // 3 // 4000) * 3)
+samples = {px[i:i + 3] for i in range(0, len(px) - 2, step)}
+print(len(samples))
+EOF
+)
+                cp $D/$f.ppm $OUT/ 2>/dev/null
+                W "screen $f: $v distinct colours in the screendump" ;;
+            *W26P-HOST\ done*) break ;;
+            esac
+        done
+        tr -d '\000\r' <$LOG | grep -a 'W26P ' | grep -av 'W26P-HOST' | sed 's/.*W26P /W26P /' >>$SUMMARY
+        ;;
+    esac
+    step "quit" >/dev/null 2>&1
+    sleep 3
+    kill $VM 2>/dev/null
+    wait $VM 2>/dev/null
+    VM=
+    pkill -P $STAMPER 2>/dev/null
+    kill $STAMPER 2>/dev/null
+    cp $LOG $OUT/vm-$mode.log 2>/dev/null
+    grep -aE 'CPU EXCEPTION|KERNEL PANIC' $OUT/vm-$mode.log | head -3 | tee -a $SUMMARY
+    echo "-- $mode summary:"
+    cat $SUMMARY
+done

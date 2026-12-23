@@ -326,6 +326,8 @@ pub static COMMANDS: &[Command] = &[
     cmd("shutdown", &["poweroff"], "shutdown", "Power off", system::shutdown),
     cmd("reboot", &["restart"], "reboot", "Restart the computer", system::reboot),
     cmd("halt", &[], "halt", "Stop the CPU", system::halt),
+    // w26-p
+    cmd("suspend", &[], "suspend [fail=DRIVER] [nos3]", "Suspend to RAM (ACPI S3); the power button or QEMU's system_wakeup wakes it", system::suspend),
     cmd("panic", &[], "panic [seconds]", "Kernel panic on purpose (after N seconds: from a kernel task)", system::panic),
     cmd("trap", &["int3", "breakpoint"], "trap", "A breakpoint exception in the kernel (it resumes)", system::trap),
 ];

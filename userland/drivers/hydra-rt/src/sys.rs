@@ -330,6 +330,96 @@ pub fn lx_svc(op: u64, a: u64, b: u64, c: u64) -> Result<u64, i64> {
     check(unsafe { syscall4(SYS_LX_SVC, op, a, b, c) }).map(|v| v as u64)
 }
 
+// w26-p begin: sleep (S3), `src/arch/sleep.rs`
+/// The sleep's phase (`protocol::POWER_PHASE_*`) and the count of sleeps completed since
+/// boot (`SYS_POWER`).
+pub fn power_state() -> (u64, u64) {
+    let v = unsafe { syscall3(crate::protocol::SYS_POWER, crate::protocol::POWER_OP_STATE, 0, 0) };
+    if v < 0 {
+        return (crate::protocol::POWER_PHASE_RUNNING, 0);
+    }
+    (v as u64 & 0xFF, v as u64 >> 8)
+}
+
+/// Waits while the machine is suspending or asleep (a request that came to a suspended
+/// driver: the device is back when this returns), at most 120 s.
+pub fn power_wait() {
+    unsafe { syscall3(crate::protocol::SYS_POWER, crate::protocol::POWER_OP_WAIT, 0, 0) };
+}
+
+/// Whether `m` is a sleep message (`MSG_POWER_SUSPEND` or `MSG_POWER_RESUME`).
+pub fn is_power(m: &Message) -> bool {
+    matches!(m.label as u32, crate::protocol::MSG_POWER_SUSPEND | crate::protocol::MSG_POWER_RESUME)
+}
+
+/// The sleep protocol of a driver whose device is reached through another driver (the USB
+/// function drivers): its reply to `m` if `m` is a sleep message. After answering a
+/// suspend with 0 the caller calls [`power_wait`] (it does no work while the machine is
+/// asleep; after S3 the kernel starts it afresh). `name`: for the log.
+pub fn power_reply(m: &Message, name: &str) -> Option<Message> {
+    let label = m.label as u32;
+    let status: i64 = if label == crate::protocol::MSG_POWER_SUSPEND {
+        if m.args[0] == 1 {
+            crate::println!("[{}] suspend refused (test switch)", name);
+            -16
+        } else {
+            0
+        }
+    } else if label == crate::protocol::MSG_POWER_RESUME {
+        0
+    } else {
+        return None;
+    };
+    Some(Message::new(crate::protocol::MSG_POWER_REPLY as u64, [status as u64, 0, 0, 0]))
+}
+
+/// The sleep protocol for a driver served by [`crate::Server::serve`] whose device the
+/// kernel starts afresh after S3 (or always, `restart` drivers): [`PowerGate::before`] takes
+/// the sleep messages; a request while asleep waits for the machine to be back and is
+/// refused (-11) when it went through S3 (the device was reset: the new instance serves the
+/// caller's retry), else served.
+#[derive(Default)]
+pub struct PowerGate {
+    pub asleep: bool,
+    sleeps_at: u64,
+}
+
+impl PowerGate {
+    /// The reply to `m` if this gate answers it. `suspend`: stops the device's DMA (0, or a
+    /// negative errno: the sleep is given up); `err_label`: the label of the driver's
+    /// replies (for the refusal).
+    pub fn before(&mut self, m: &Message, name: &str, err_label: u32, suspend: impl FnOnce() -> i64) -> Option<Message> {
+        let label = m.label as u32;
+        if label == crate::protocol::MSG_POWER_SUSPEND {
+            let mut r = power_reply(m, name)?;
+            if r.args[0] == 0 {
+                let s = suspend();
+                r.args[0] = s as u64;
+                if s == 0 {
+                    self.asleep = true;
+                    self.sleeps_at = power_state().1;
+                    crate::println!("[{}] suspended", name);
+                }
+            }
+            return Some(r);
+        }
+        if label == crate::protocol::MSG_POWER_RESUME {
+            self.asleep = false;
+            return power_reply(m, name);
+        }
+        if !self.asleep || label == crate::protocol::MSG_SUPERVISOR_PING {
+            return None;
+        }
+        power_wait();
+        if power_state().1 != self.sleeps_at {
+            return Some(Message::new(err_label as u64, [(-11i64) as u64, 0, 0, 0]));
+        }
+        self.asleep = false;
+        None
+    }
+}
+// w26-p end
+
 /// Gives up the rest of the time slice.
 pub fn yield_now() {
     unsafe { syscall3(SYS_YIELD, 0, 0, 0) };

@@ -39,6 +39,7 @@ use hydra_rt::protocol::{
     MSG_BLOCK_REPLY, MSG_BLOCK_WRITE,
 };
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
+use hydra_rt::protocol::{MSG_POWER_REPLY, MSG_POWER_RESUME, MSG_POWER_SUSPEND}; // w26-p
 
 #[path = "../../ahci-driver/src/iostat.rs"]
 mod iostat;
@@ -63,6 +64,11 @@ const REG_ACQ: usize = 0x30;
 const CSTS_RDY: u32 = 1 << 0;
 const CSTS_CFS: u32 = 1 << 1;
 const CC_EN: u32 = 1 << 0;
+// w26-p: the shutdown notification (CC.SHN) and its status (CSTS.SHST)
+const CC_SHN_MASK: u32 = 3 << 14;
+const CC_SHN_NORMAL: u32 = 1 << 14;
+const CSTS_SHST_MASK: u32 = 3 << 2;
+const CSTS_SHST_DONE: u32 = 2 << 2;
 
 /// Entries per queue (each queue is one 4 KiB page or less).
 const QSIZE: u16 = 64;
@@ -96,7 +102,12 @@ struct Deadline {
 
 impl Deadline {
     fn after_ms(ms: u64) -> Self {
-        Self { end: sys::uptime_ticks() + ms.div_ceil(10) + 1 }
+        let now = sys::uptime_ticks();
+        let end = now + ms.div_ceil(10) + 1;
+        // w26-p review 2: within a sleep message's budget, no wait goes past its end
+        // (every wait of a step past it still gets a tick)
+        let budget = BUDGET_END.load(Ordering::Relaxed);
+        Self { end: if budget != 0 { end.min(budget.max(now + 1)) } else { end } }
     }
     fn expired(&self) -> bool {
         sys::uptime_ticks() >= self.end
@@ -651,7 +662,12 @@ fn main(args: &[&str]) {
         }
     };
     let mut stats = iostat::IoStats::new("nvme-driver");
-    server.serve_ids(|srv, _id, msg| match msg.label as u32 {
+    let mut asleep = false; // w26-p
+    server.serve_ids(|srv, _id, msg| {
+    if let Some(r) = power_msg(&mut asleep, &mut set, &msg) {
+        return r; // w26-p
+    }
+    match msg.label as u32 {
         MSG_BLOCK_READ | MSG_BLOCK_WRITE if msg.args[2] == OFFSET_LENT => reply(EOPNOTSUPP, 0),
         MSG_BLOCK_READ | MSG_BLOCK_WRITE => {
             let (block, count, offset) = (msg.args[0], msg.args[1] as usize, msg.args[2] as usize);
@@ -775,5 +791,109 @@ fn main(args: &[&str]) {
             }
         }
         _ => reply(ENOSYS, 0),
-    })
+    }})
 }
+
+// w26-p begin: system sleep (docs/sleep-power.md)
+/// Review 2: the most a `MSG_POWER_SUSPEND` takes here (the kernel waits a little longer:
+/// `acpi_s5::driver_sleep_limits`, checked against this by a host test): the flushes get
+/// the first [`FLUSH_BUDGET_MS`] (one not done by then refuses the sleep), the normal
+/// shutdown at most [`SHUTDOWN_MS`], the disable the rest.
+pub const SUSPEND_BUDGET_MS: u64 = 22_000;
+/// See [`SUSPEND_BUDGET_MS`].
+const FLUSH_BUDGET_MS: u64 = 8_000;
+/// See [`SUSPEND_BUDGET_MS`] (as Linux's shutdown timeout default).
+const SHUTDOWN_MS: u64 = 10_000;
+/// Review 2: the most a `MSG_POWER_RESUME` takes here (the enable, CAP.TO bounded by it,
+/// and the I/O queues' commands).
+pub const WAKE_BUDGET_MS: u64 = 30_000;
+/// The end (uptime ticks) of the sleep message's budget being worked through, 0 none:
+/// every [`Deadline`] ends by then.
+static BUDGET_END: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Sets the budget's end `ms` after `start` (uptime ticks), 0: none.
+fn budget_until(start: u64, ms: u64) {
+    BUDGET_END.store(if ms == 0 { 0 } else { start + ms.div_ceil(10) }, Ordering::Relaxed);
+}
+
+/// `MSG_POWER_SUSPEND`: every namespace flushed, then the controller disabled (CC.EN = 0:
+/// no DMA after the reply). `MSG_POWER_RESUME`: enabled again with fresh admin and I/O
+/// queues (S3 reset it; the kernel put its PCI and MSI-X set-up back). Another request
+/// while asleep waits for the machine to be back, then resumes the same way first.
+fn power_msg(asleep: &mut bool, set: &mut Set, msg: &Message) -> Option<Message> {
+    let preply = |s: i64| Message::new(MSG_POWER_REPLY as u64, [s as u64, 0, 0, 0]);
+    let c = &mut set.0;
+    match msg.label as u32 {
+        MSG_POWER_SUSPEND => {
+            if msg.args[0] == 1 {
+                println!("[nvme-driver] suspend refused (test switch)");
+                return Some(preply(-16));
+            }
+            let start = sys::uptime_ticks();
+            // Review 1: a flush that fails gives the sleep up (nothing stopped yet). Test
+            // code 2 (`flushfail=nvme_driver`): as if the first one failed. Review 2: the
+            // flushes within FLUSH_BUDGET_MS together
+            budget_until(start, FLUSH_BUDGET_MS);
+            for d in 0..c.ns.len() {
+                let r = if msg.args[0] == 2 && d == 0 { Err("test switch (flushfail)") } else { c.flush(d) };
+                if let Err(e) = r {
+                    budget_until(0, 0);
+                    println!("[nvme-driver] suspend: flush of namespace {} failed: {}: the sleep is refused", c.ns[d].nsid, e);
+                    return Some(preply(-5));
+                }
+            }
+            // A normal shutdown first (CC.SHN 01, until CSTS.SHST says complete, at most 10 s,
+            // as Linux's `nvme_disable_ctrl(shutdown)`): the drive writes its own state away
+            budget_until(start, SUSPEND_BUDGET_MS);
+            c.write32(REG_CC, (c.read32(REG_CC) & !CC_SHN_MASK) | CC_SHN_NORMAL);
+            let shn = Deadline::after_ms(SHUTDOWN_MS);
+            while c.read32(REG_CSTS) & CSTS_SHST_MASK != CSTS_SHST_DONE && !shn.expired() {
+                sys::sleep_ms(10);
+            }
+            if c.read32(REG_CSTS) & CSTS_SHST_MASK != CSTS_SHST_DONE {
+                println!("[nvme-driver] suspend: the shutdown did not complete in 10 s (CSTS {:#x}); disabling anyway", c.read32(REG_CSTS));
+            }
+            c.write32(REG_CC, c.read32(REG_CC) & !CC_EN & !CC_SHN_MASK);
+            if !c.wait_ready(false) {
+                println!("[nvme-driver] suspend: the controller does not stop");
+                budget_until(sys::uptime_ticks(), WAKE_BUDGET_MS);
+                let mut on = true;
+                wake(c, &mut on);
+                budget_until(0, 0);
+                return Some(preply(-5));
+            }
+            budget_until(0, 0);
+            *asleep = true;
+            println!("[nvme-driver] suspended: controller disabled");
+            Some(preply(0))
+        }
+        MSG_POWER_RESUME => {
+            budget_until(sys::uptime_ticks(), WAKE_BUDGET_MS);
+            let r = if *asleep { wake(c, asleep) } else { 0 };
+            budget_until(0, 0);
+            Some(preply(r))
+        }
+        _ if *asleep => {
+            sys::power_wait();
+            wake(c, asleep);
+            None
+        }
+        _ => None,
+    }
+}
+
+fn wake(c: &mut Ctrl, asleep: &mut bool) -> i64 {
+    *asleep = false;
+    let r: Result<(), &'static str> = c.enable().and_then(|_| c.make_io_queues().map_err(|_| "the I/O queues cannot be made"));
+    match r {
+        Ok(()) => {
+            println!("[nvme-driver] resumed");
+            0
+        }
+        Err(e) => {
+            println!("[nvme-driver] resume failed: {}", e);
+            -5
+        }
+    }
+}
+// w26-p end

@@ -138,6 +138,13 @@ pub mod idt {
 }
 pub mod rtc {
     pub use crate::fake::{rtc_now as now, rtc_set_now as set_now, wall_base_ns};
+    /// *stub* w26-p: never asleep on the host; CLOCK_BOOTTIME = the boot clock.
+    pub fn slept_ns() -> u64 {
+        0
+    }
+    pub fn boot_ns() -> u64 {
+        crate::fake::now_ns()
+    }
 }
 pub mod relocate {
     pub fn image_phys() -> Option<(u64, u64)> {

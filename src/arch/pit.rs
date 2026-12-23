@@ -425,3 +425,35 @@ pub fn sleep_ms(ms: u64) {
         }
     }
 }
+
+// w26-p begin: after a sleep (S3), `arch::sleep`
+/// Programs channel 0 again at the rate [`init`] chose (the chipset forgot it in S3),
+/// without measuring the time stamp counter again (its rate does not change).
+pub fn reprogram() {
+    let freq = FREQUENCY.load(Ordering::SeqCst).max(MIN_FREQUENCY_HZ as u64) as u32;
+    let divisor = ((PIT_BASE_FREQUENCY_HZ + freq / 2) / freq).clamp(1, 65535) as u16;
+    unsafe {
+        Port::<u8>::new(PIT_COMMAND_PORT).write(PIT_CMD_CHANNEL0_SQUARE_WAVE);
+        Port::<u8>::new(PIT_CHANNEL_0_DATA).write((divisor & 0xFF) as u8);
+        Port::<u8>::new(PIT_CHANNEL_0_DATA).write(((divisor >> 8) & 0xFF) as u8);
+    }
+}
+
+/// The clock goes on after a wake from `ns` (its time when the machine went to sleep): the
+/// time stamp counter started again from about 0 at the wake, so the anchor moves to its
+/// value now. The monotonic clock does not count the sleep (as Linux's `CLOCK_MONOTONIC`);
+/// the wall clock is moved on by the caller (`rtc::after_sleep`). Interrupts are off.
+pub fn resume_clock(ns: u64) {
+    let seq = CLOCK_SEQ.load(Ordering::Relaxed);
+    CLOCK_SEQ.store(seq | 1, Ordering::Release);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    BASE_NS.store(ns.max(BASE_NS.load(Ordering::Relaxed)), Ordering::Relaxed);
+    BASE_FRAC.store(0, Ordering::Relaxed);
+    BASE_TSC.store(unsafe { rdtsc() }, Ordering::Relaxed);
+    // (the long-run rate of the ticks starts over: the counter jumped)
+    FIRST_TICK_TSC.store(0, Ordering::Relaxed);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    CLOCK_SEQ.store((seq | 1) + 1, Ordering::Release);
+    crate::arch::vdso::publish();
+}
+// w26-p end

@@ -334,7 +334,7 @@ pub mod glue {
     // wave15 GD begin
     /// `LxSysInfo`'s size before wave 15 (`tsc_khz`, `ucode` appended): what a caller that
     /// passes no size (0) gets, so an older program's struct is never overrun.
-    pub(crate) const SYS_INFO_V1: usize = core::mem::size_of::<LxSysInfo>() - 16;
+    pub(crate) const SYS_INFO_V1: usize = core::mem::size_of::<LxSysInfo>() - 24; // (w26-p: + slept_ns)
 
     /// The bytes of `LX_INFO_SYS` a caller of struct size `size` gets (0: an older caller).
     pub(crate) fn sys_len(size: u64) -> usize {
@@ -533,6 +533,7 @@ pub mod glue {
         s.boot_time = crate::arch::rtc::now().0.saturating_sub(s.now_ns / 1_000_000_000);
         // wave15 GD: /proc/cpuinfo's clock rate and microcode revision
         s.tsc_khz = crate::arch::pit::tsc_khz();
+        s.slept_ns = crate::arch::rtc::slept_ns(); // w26-p
         s.ucode = crate::arch::hwsnap::ucode();
         if what & LX_INFO_SYS_CPU != 0 {
             cpu_part(&mut s, n);

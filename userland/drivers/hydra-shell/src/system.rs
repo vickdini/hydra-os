@@ -711,6 +711,19 @@ pub fn reboot(_sh: &mut Shell, _args: &[&str]) {
     }
 }
 
+// w26-p begin
+pub fn suspend(_sh: &mut Shell, args: &[&str]) {
+    color(YELLOW);
+    println!("[*] Suspending to RAM...");
+    let words = args.join(" ");
+    match admin_u64(ADMIN_POWER, [POWER_SUSPEND, 0, 0, 0], words.as_bytes()) {
+        Ok(0) => println!("[*] Resumed"),
+        Ok(r) => println!("[*] The sleep was given up: error {}", r as i64),
+        Err(e) => report(&e, "suspend"),
+    }
+}
+// w26-p end
+
 pub fn halt(_sh: &mut Shell, _args: &[&str]) {
     color(YELLOW);
     println!("[*] Halting CPU. Hardware interrupts disabled.");

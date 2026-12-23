@@ -104,6 +104,7 @@ pub mod recent;
 pub mod process;
 #[cfg(target_os = "uefi")]
 pub mod ptimer;
+pub mod clockjump; // w26-p review 2: deadlines on clocks that jump (plain logic)
 #[cfg(target_os = "uefi")]
 pub mod rtnetlink;
 #[cfg(target_os = "uefi")]
@@ -1441,6 +1442,11 @@ pub(crate) fn dispatch_checked(frame: &mut SyscallFrame) -> i64 {
                     };
                     let hz = crate::arch::pit::frequency_hz().max(1);
                     ((ticks / hz) as i64, ((ticks % hz) * (1_000_000_000 / hz)) as i64)
+                }
+                // w26-p: CLOCK_BOOTTIME(_ALARM) counts the time asleep (S3), as Linux's
+                7 | 9 => {
+                    let ns = crate::arch::rtc::boot_ns();
+                    ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as i64)
                 }
                 _ => {
                     let ns = crate::arch::pit::now_ns();

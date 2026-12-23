@@ -660,7 +660,12 @@ fn main(args: &[&str]) {
             return;
         }
     };
-    server.serve(|_, msg| handle(&mut gpu, msg))
+    // w26-p: the sleep (no command is sent while asleep: no DMA; restarted after S3)
+    let mut power = sys::PowerGate::default();
+    server.serve(|_, msg| match power.before(msg, "gpu-driver", MSG_GPU_REPLY, || 0) {
+        Some(r) => r,
+        None => handle(&mut gpu, msg),
+    })
 }
 
 fn handle(gpu: &mut Gpu, msg: &Message) -> Message {

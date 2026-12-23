@@ -77,6 +77,10 @@ pub mod arch {
         pub fn wall_base_ns() -> i64 {
             0
         }
+        /// *stub* w26-p: never asleep on the host.
+        pub fn slept_ns() -> u64 {
+            0
+        }
     }
     /// *stub* The per-CPU block: the CPU is the test thread's (`fake::set_cpu`); the
     /// per-CPU variables are arrays indexed by it, as in the kernel.
@@ -179,6 +183,12 @@ pub mod arch {
             pub fn swap(&self, v: *mut T, o: Ordering) -> *mut T {
                 self.0[cpu()].swap(v, o)
             }
+        }
+    }
+    /// *stub* w26-p: the sleep's driver list (`supervisor::sleep_drivers`) is not tested here.
+    pub mod acpi_s5 {
+        pub fn is_sleep_driver(_name: &str) -> bool {
+            false
         }
     }
     /// *stub* Several CPUs: `fake::ONLINE`; the kernel lock and kicks are recorded.

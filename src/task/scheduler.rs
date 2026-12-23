@@ -2591,6 +2591,17 @@ impl Scheduler {
         {
             return false;
         }
+        // w26-p begin: a sleep (arch::sleep): the sleep task runs on the boot processor only
+        // (the firmware wakes the machine there), and while the other CPUs are asked to
+        // park they run nothing but their idle tasks (which park)
+        #[cfg(target_os = "uefi")]
+        if me != 0
+            && (crate::arch::smp::park_requested() || crate::arch::sleep::is_sleep_task(t.id.0))
+            && !self.idle_of.iter().any(|i| *i == Some(t.id))
+        {
+            return false;
+        }
+        // w26-p end
         if let Some(c) = self.idle_of.iter().position(|i| *i == Some(t.id)) {
             if c != me {
                 return false;
@@ -3593,6 +3604,13 @@ extern "C" fn task_trampoline(entry_fn_addr: usize) -> ! {
 /// Background idle loop executing CPU halts to conserve energy when all tasks are idle.
 pub(crate) fn idle_task_entry() {
     loop {
+        // w26-p: asked to park for a sleep (arch::sleep): an application processor halts
+        // here with interrupts off until the boot processor starts it again (INIT)
+        #[cfg(target_os = "uefi")]
+        if crate::arch::smp::park_requested() && crate::arch::percpu::cpu() != 0 {
+            crate::arch::smp::bkl_exit();
+            crate::arch::smp::park_this_cpu();
+        }
         // A precise sleep ends before the next tick: the timer only interrupts at ticks, so
         // wait for it here (spinning on the time stamp counter, interrupts enabled) and wake
         // it on time rather than at the tick

@@ -44,6 +44,14 @@ pub mod arch {
     /// *stub* The wall clock: a fixed instant plus the fake boot clock.
     pub mod rtc {
         pub use crate::fake::rtc_now as now;
+        /// *stub* w26-p: the wall clock in ns; CLOCK_BOOTTIME = the boot clock (never asleep).
+        pub fn wall_now_ns() -> i128 {
+            let (s, ns) = now();
+            s as i128 * 1_000_000_000 + ns as i128
+        }
+        pub fn boot_ns() -> u64 {
+            crate::fake::now_ns()
+        }
     }
     /// *stub* The saved user registers at syscall entry (same fields and order as the kernel).
     pub mod syscall {
@@ -88,6 +96,8 @@ pub mod compat {
         pub mod pidfd;
         #[path = "../../../../../src/compat/linux/ptimer.rs"]
         pub mod ptimer;
+        #[path = "../../../../../src/compat/linux/clockjump.rs"]
+        pub mod clockjump; // w26-p review 2
         #[path = "../../../../../src/compat/linux/rtnetlink.rs"]
         pub mod rtnetlink;
         #[path = "../../../../../src/compat/linux/select.rs"]
@@ -285,6 +295,10 @@ pub mod fs {
 
 /// *stub* The forwarding to the ring-3 Linux server.
 pub mod lx {
+    /// *stub* w26-p: the server timers that follow the clock (none on the host).
+    pub mod timer {
+        pub fn clock_was_set() {}
+    }
     /// wave17 G17-A: the process view's core, and the host stand-in for its kernel adapter.
     #[path = "../../../../src/lx/procview.rs"]
     pub mod procview;

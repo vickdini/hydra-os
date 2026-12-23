@@ -67,6 +67,9 @@ fn copy_out(ptr: u64, data: &[u8]) -> i64 {
 /// Deadlines of interrupted sleeps, by thread, so a transparent restart (after a stop
 /// signal or an ignored signal) sleeps only for the remaining time.
 static SLEEP_DEADLINES: spin::Mutex<alloc::collections::BTreeMap<u64, u64>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
+/// w26-p review 2: the same for sleeps on the wall clock or `CLOCK_BOOTTIME`
+/// ([`sleep_until_clock`]): their time on their own clock, so a restart still follows it.
+static SLEEP_TARGETS: spin::Mutex<alloc::collections::BTreeMap<u64, (super::ptimer::Base, i128)>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
 
 /// Sleeps until `deadline_ns` (boot clock). If a signal interrupts the sleep, the remaining
 /// time is written to `rem` (when given) and the call reports `ERESTART_RESTARTBLOCK`.
@@ -99,6 +102,41 @@ fn sleep_until(deadline_ns: u64, rem: u64) -> i64 {
         }
         // Until the deadline (to within a fraction of a millisecond) or a signal
         crate::task::wait::wait_ns(Some(deadline_ns));
+    }
+}
+
+/// w26-p: as [`sleep_until`], until time `target` of clock `base` (the wall clock or
+/// `CLOCK_BOOTTIME`): the monotonic deadline is worked out again whenever the clock was set
+/// (`ptimer::clock_was_set`: `settimeofday`, `clock_settime`, a wake from S3).
+fn sleep_until_clock(base: super::ptimer::Base, target: i128, rem: u64) -> i64 {
+    // (between two jumps the clock runs with the monotonic one: the deadline is worked
+    // out again only when `clock_was_set` woke CLOCK_SET)
+    let mut seen = super::ptimer::CLOCK_SET.wakes();
+    let mut deadline = super::ptimer::mono_deadline(base, target);
+    loop {
+        super::ptimer::CLOCK_SET.register();
+        if super::clockjump::jumped(&mut seen, super::ptimer::CLOCK_SET.wakes()) {
+            deadline = super::ptimer::mono_deadline(base, target);
+        }
+        let now = crate::arch::pit::now_ns();
+        if now >= deadline {
+            super::ptimer::CLOCK_SET.unregister();
+            return 0;
+        }
+        if super::proc::signal_pending() {
+            super::ptimer::CLOCK_SET.unregister();
+            let (tid, _) = super::proc::current_ids();
+            SLEEP_TARGETS.lock().insert(tid, (base, target));
+            if rem != 0 && crate::memory::vm::prefault_current(rem, 16, true) {
+                let left = deadline - now;
+                unsafe {
+                    *(rem as *mut i64) = (left / 1_000_000_000) as i64;
+                    *((rem + 8) as *mut i64) = (left % 1_000_000_000) as i64;
+                }
+            }
+            return super::proc::ERESTART_RESTARTBLOCK;
+        }
+        crate::task::wait::wait_ns(Some(deadline));
     }
 }
 
@@ -276,7 +314,13 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             // A transparently restarted sleep continues toward its original deadline
             let (tid, _) = super::proc::current_ids();
             let saved = SLEEP_DEADLINES.lock().remove(&tid);
+            // (w26-p review 2: a sleep on the wall clock or CLOCK_BOOTTIME continues toward
+            // its time on that clock)
+            let saved_clock = SLEEP_TARGETS.lock().remove(&tid);
             if super::proc::take_restart_flag() {
+                if let Some((b, target)) = saved_clock {
+                    return Some(sleep_until_clock(b, target, if abs { 0 } else { rem }));
+                }
                 if let Some(deadline) = saved {
                     return Some(sleep_until(deadline, if abs { 0 } else { rem }));
                 }
@@ -286,22 +330,24 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
                 None => return Some(EINVAL),
             };
             let now = crate::arch::pit::now_ns();
-            let deadline = if abs {
-                // CLOCK_REALTIME deadlines are converted to the boot clock
-                if num == NR_CLOCK_NANOSLEEP && a[0] == 0 {
-                    let (s, n) = crate::arch::rtc::now();
-                    let wall = s * 1_000_000_000 + n as u64;
-                    now + ns.saturating_sub(wall)
-                } else {
-                    ns
-                }
-            } else {
-                now + ns
+            // w26-p: a CLOCK_REALTIME absolute sleep follows the wall clock (set, or moved on
+            // by a wake) and a CLOCK_BOOTTIME sleep counts the time asleep: both wait for a
+            // time of their own clock, looked at again whenever the clock was set
+            let clk = if num == NR_CLOCK_NANOSLEEP { a[0] } else { 1 };
+            let base = match clk {
+                0 | 8 if abs => Some(super::ptimer::Base::Wall),
+                7 | 9 => Some(super::ptimer::Base::Boot),
+                _ => None,
             };
+            if let Some(b) = base {
+                let target = if abs { ns as i128 } else { super::ptimer::base_now(b) + ns as i128 };
+                return Some(sleep_until_clock(b, target, if abs { 0 } else { rem }));
+            }
+            let deadline = if abs { ns } else { now + ns };
             sleep_until(deadline, if abs { 0 } else { rem })
         }
         NR_GETRLIMIT => super::limits::rlimit(num, a),
-        NR_REBOOT => sys_reboot(a[0] as u32, a[1] as u32, a[2] as u32),
+        NR_REBOOT => sys_reboot(a[0] as u32, a[1] as u32, a[2] as u32, a[3]), // w26-p: a[3] the suspend's test words
         NR_GETPPID => super::proc::getppid(),
         NR_GETPGRP => super::proc::getpgid(0),
         // pid_t arguments are 32-bit: sign-extend from the low half of the register
@@ -331,7 +377,8 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             let (total, free) = (fa.total_usable_memory(), fa.free_memory());
             drop(fa);
             let mut b = [0u8; 112];
-            b[0..8].copy_from_slice(&(crate::arch::pit::ticks() / 100).to_le_bytes());
+            // (w26-p review 2: the uptime counts the time asleep, as Linux's)
+            b[0..8].copy_from_slice(&(crate::arch::rtc::boot_ns() / 1_000_000_000).to_le_bytes());
             b[32..40].copy_from_slice(&total.to_le_bytes());
             b[40..48].copy_from_slice(&free.to_le_bytes());
             let procs = super::proc::process_count() as u16;
@@ -565,7 +612,7 @@ fn prctl_attr(a: [u64; 6]) -> i64 {
 ///
 /// # Returns
 /// `0` for the commands that return (Ctrl+Alt+Del handling), or a negative error.
-fn sys_reboot(magic: u32, magic2: u32, cmd: u32) -> i64 {
+fn sys_reboot(magic: u32, magic2: u32, cmd: u32, arg: u64) -> i64 {
     const MAGIC1: u32 = 0xfee1_dead;
     const MAGIC2: [u32; 4] = [672274793, 85072278, 369367448, 537993216];
     const CMD_RESTART: u32 = 0x0123_4567;
@@ -577,6 +624,10 @@ fn sys_reboot(magic: u32, magic2: u32, cmd: u32) -> i64 {
     // starting (hydra-logind, before it ends every process): its screen shows now
     const CMD_HYDRA_SHUTTING_DOWN: u32 = 0x4859_4400;
     const CMD_HYDRA_RESTARTING: u32 = 0x4859_4401;
+    // w26-p: suspend to RAM (hydra-logind's Suspend; Linux has no such command: EINVAL
+    // there): returns after the wake (0) or when the sleep was given up (-errno); `arg`:
+    // NULL or the test words (`fail=NAME`, `nos3`; arch::acpi_s5::SleepOptions)
+    const CMD_HYDRA_SUSPEND: u32 = 0x4859_5300;
     // Linux checks the capability first: without it the answer is EPERM whatever the
     // arguments
     if !crate::task::with_current_task_mut(|t| t.caps.has(crate::task::tcb::Caps::SYS_BOOT)).unwrap_or(false) {
@@ -594,6 +645,32 @@ fn sys_reboot(magic: u32, magic2: u32, cmd: u32) -> i64 {
             crate::arch::power::announce(cmd == CMD_HYDRA_RESTARTING);
             0
         }
+        // w26-p begin
+        CMD_HYDRA_SUSPEND => {
+            let words = if arg == 0 {
+                alloc::vec::Vec::new()
+            } else {
+                match super::vfs::user_cstr(arg) {
+                    Ok(w) => w,
+                    Err(e) => return e,
+                }
+            };
+            suspend(&words)
+        }
+        // w26-p end
         _ => -22,
     }
 }
+
+// w26-p begin
+/// The suspend of [`sys_reboot`] (the kernel's sleep path; host builds: not supported).
+#[cfg(target_os = "uefi")]
+fn suspend(words: &[u8]) -> i64 {
+    crate::arch::sleep::suspend(words)
+}
+
+#[cfg(not(target_os = "uefi"))]
+fn suspend(_words: &[u8]) -> i64 {
+    -95
+}
+// w26-p end

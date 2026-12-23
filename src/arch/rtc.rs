@@ -174,3 +174,57 @@ pub fn set_now(secs: u64, nanos: u32) {
     OFFSET_NS.store((want - base) as i64, Ordering::Relaxed);
     crate::arch::vdso::publish();
 }
+
+// w26-p begin: the wall clock over a sleep (S3), `arch::sleep`
+/// The battery clock's time now, in seconds since the epoch (two reads that agree).
+pub fn cmos_seconds() -> u64 {
+    let mut a = read_raw();
+    for _ in 0..10 {
+        let b = read_raw();
+        if a == b {
+            break;
+        }
+        a = b;
+    }
+    let status_b = cmos_read(0x0B);
+    let bcd = status_b & 0x04 == 0;
+    let conv = |v: u8| -> i64 { if bcd { ((v & 0x0F) + (v >> 4) * 10) as i64 } else { v as i64 } };
+    let mut hour = conv(a[2] & 0x7F);
+    if status_b & 0x02 == 0 && a[2] & 0x80 != 0 {
+        hour = (hour % 12) + 12;
+    }
+    let century = if a[6] != 0 { conv(a[6]) } else { 20 };
+    let year = century * 100 + conv(a[5]);
+    let unix = days_from_civil(year, conv(a[4]), conv(a[3])) * 86_400 + hour * 3600 + conv(a[1]) * 60 + conv(a[0]);
+    unix.max(0) as u64
+}
+
+/// After a wake: the wall clock moves on by `step_ns` (the time asleep, which the monotonic
+/// clock does not count).
+/// `CLOCK_BOOTTIME` counts it too ([`slept_ns`]). (Interrupts are off here: the timers that
+/// depend on the wall clock are moved later, by `compat::linux::ptimer::clock_was_set`.)
+pub fn after_sleep(step_ns: u64) {
+    OFFSET_NS.fetch_add(step_ns.min(i64::MAX as u64) as i64, Ordering::Relaxed);
+    SLEPT_NS.fetch_add(step_ns, Ordering::Relaxed);
+    crate::arch::vdso::publish();
+}
+
+/// The time spent in S3 since boot (ns): `CLOCK_BOOTTIME` = the monotonic clock + this.
+static SLEPT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// See [`SLEPT_NS`].
+pub fn slept_ns() -> u64 {
+    SLEPT_NS.load(Ordering::Relaxed)
+}
+
+/// `CLOCK_BOOTTIME` now (ns since boot, the time asleep included).
+pub fn boot_ns() -> u64 {
+    crate::arch::pit::now_ns() + slept_ns()
+}
+
+/// The wall clock now, in ns since the epoch.
+pub fn wall_now_ns() -> i128 {
+    let (s, ns) = now();
+    s as i128 * 1_000_000_000 + ns as i128
+}
+// w26-p end

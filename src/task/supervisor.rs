@@ -1586,6 +1586,14 @@ pub fn supervisor_tick() {
 fn watchdog_task() {
     loop {
         crate::task::sleep_ms(1000);
+        // w26-p: no sweep while a sleep is in progress (a suspended driver may hold a request
+        // until the wake, and would miss its heartbeats)
+        if SLEEP_HOLD.load(core::sync::atomic::Ordering::SeqCst) {
+            // (the hardware watchdog's feeder and the late-sweep note see a sweep: the sleep
+            // is no hang)
+            LAST_SWEEP_MS.store(crate::arch::pit::uptime_ms().max(1), core::sync::atomic::Ordering::Relaxed);
+            continue;
+        }
         // Descriptors of processes that died without a system call to close them (a fault)
         crate::task::close_retired();
         supervisor_tick();
@@ -1702,3 +1710,57 @@ pub fn kill_service_by_name(name: &str) -> Result<TaskId, &'static str> {
     let _ = kill(id);
     Ok(id)
 }
+
+// w26-p begin: sleep (S3), `arch::sleep`
+/// The watchdog's sweeps wait while a sleep is in progress.
+pub static SLEEP_HOLD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The hardware drivers running now that the sleep talks to (`acpi_s5::is_sleep_driver`):
+/// (name, endpoint, process).
+pub fn sleep_drivers() -> Vec<(&'static str, u32, TaskId)> {
+    SUPERVISOR
+        .lock()
+        .services
+        .iter()
+        .filter(|s| s.state == ServiceState::Running && crate::arch::acpi_s5::is_sleep_driver(s.name))
+        .filter_map(|s| s.task_id.filter(|t| is_task_alive(*t)).map(|t| (s.name, s.endpoint_id, t)))
+        .collect()
+}
+
+/// After a sleep: the heartbeat counts start over (the sweeps were held), so that no
+/// driver is restarted for the time it spent suspended.
+pub fn after_sleep() {
+    let now = crate::arch::pit::ticks();
+    for s in SUPERVISOR.lock().services.iter_mut() {
+        s.unanswered_pings = 0;
+        s.last_heartbeat_tick = now;
+    }
+}
+
+/// Restarts driver `name` after a sleep (its resume failed, or it is one that starts
+/// afresh); waits for its registration. Returns whether it runs again.
+pub fn restart_after_sleep(name: &str) -> bool {
+    let restarted = {
+        let mut sup = SUPERVISOR.lock();
+        match sup.index(name) {
+            Ok(i) => {
+                let ep = sup.services[i].endpoint_id;
+                let r = sup.reincarnate(i).map(|id| (ep, id));
+                // (a planned restart: not counted against its limit)
+                if r.is_ok() {
+                    sup.services[i].restart_count = sup.services[i].restart_count.saturating_sub(1);
+                }
+                r
+            }
+            Err(e) => Err(e),
+        }
+    };
+    match restarted {
+        Ok((ep, id)) => await_registration(ep, id),
+        Err(e) => {
+            crate::kprintln!("[sleep] could not restart '{}': {}", name, e);
+            false
+        }
+    }
+}
+// w26-p end

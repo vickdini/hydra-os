@@ -937,3 +937,39 @@ pub fn status() -> Vec<String> {
     });
     out
 }
+
+// w26-p begin: after a sleep (S3), `arch::sleep`
+/// After a wake: every unit that was translating gets its root table and translation back
+/// (the chipset lost its registers; the tables are in memory). Interrupts are off. Returns
+/// how many units came back, or the first one that did not.
+pub fn resume() -> Result<usize, String> {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return Ok(0);
+    }
+    let st = STATE.lock();
+    let mut on = 0;
+    for u in st.units.iter().filter(|u| u.enabled) {
+        let gsts = r32(u, REG_GSTS);
+        if gsts & GCMD_TE != 0 {
+            command(u, GCMD_TE, false);
+        }
+        clear_faults(u);
+        w32(u, REG_FECTL, 1 << 31);
+        w64(u, REG_RTADDR, u.root);
+        let gsts = r32(u, REG_GSTS);
+        w32(u, REG_GCMD, dmar::gcmd(gsts, GCMD_SRTP, true));
+        if !wait(|| r32(u, REG_GSTS) & GCMD_SRTP != 0) {
+            return Err(alloc::format!("unit {:#x} did not take the root table", u.phys));
+        }
+        write_buffer_flush(u);
+        if !flush_context(u) || !flush_iotlb(u, None) {
+            return Err(alloc::format!("unit {:#x} did not finish an invalidation", u.phys));
+        }
+        if !command(u, GCMD_TE, true) {
+            return Err(alloc::format!("unit {:#x} did not turn translation on", u.phys));
+        }
+        on += 1;
+    }
+    Ok(on)
+}
+// w26-p end

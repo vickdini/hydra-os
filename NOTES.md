@@ -1060,3 +1060,72 @@ AF_UNIX datagram sockets as Linux has them (lx-ipc), `/dev/log`, `/sys/class/net
   caps (privileged senders past the unprivileged 48 MiB up to 64 MiB); the datagram record
   keeps its quota user and cost (appended to the segment trailer). New host crate
   `tests/host-w26-n`. unixdgram's flood now uses three uids (rebuild esp/bin/unixdgram.elf).
+## w26-p
+
+Suspend to RAM (ACPI S3) and idle blanking (wave 26, group 26-P). Design and results:
+`docs/sleep-power.md`; VM test `tests/sleep/vm-sleep.sh` (modes shell, fault, iommu, kde).
+
+- Shared files changed (all with `w26-p` markers):
+  - `src/ipc/protocol.rs`: `MSG_POWER_SUSPEND` 0x6A01, `MSG_POWER_RESUME` 0x6A02,
+    `MSG_POWER_REPLY` 0x6A0F, `SYS_POWER` 88 (`POWER_OP_STATE`, `POWER_OP_WAIT`,
+    `POWER_PHASE_*`), after the w25-w block.
+  - `src/compat/linux/process.rs`: `reboot(2)` passes its 4th argument; Hydra command
+    `0x48595300` (suspend; the argument: test words, `probe`).
+  - `src/arch/syscall.rs`: `SYS_POWER` arm. `src/admin/{mod,proto,system}.rs`: `POWER_SUSPEND` (3).
+  - `src/task/scheduler.rs` (`can_run`: the sleep task on CPU 0 only, parked CPUs run their
+    idle task only; `idle_task_entry` parks), `src/task/supervisor.rs` (`SLEEP_HOLD`,
+    `sleep_drivers`, `after_sleep`, `restart_after_sleep`; the watchdog sweep skipped while held).
+  - `src/arch/smp.rs`: the trampoline is always allocated (also with one CPU: the S3 wake
+    uses it); `AP_STACK_TOP`; shootdowns stop waiting for a CPU whose `LIVE` went false;
+    parking, `prepare_wake`, `resume_aps`, `ap_resume_main`, MTRR save/apply.
+    `sync_tsc_to_bsp` / `TSC_SKEW` (an AP's time stamp counter set to the boot CPU's after
+    the wake).
+  - `src/ipc/screen.rs`: `redraw_after_sleep` (the display server's picture again after S3).
+  - `src/arch/mod.rs`: `sleep` is kernel only; host builds get a stub `sleep` module
+    (`is_sleep_task` false, `sys_power` 0, `suspend` -EOPNOTSUPP).
+  - Host crates: `tests/host-t31` (stub `arch::acpi_s5::is_sleep_driver`), `tests/host-t32`
+    (`entry_df.rs`: `arch/sleep.rs` in the assembly file list; `hydra_s3_wake` begins with
+    `cli; cld`).
+  - `src/arch/{acpi_s5,power,pit,rtc,gdt,iommu,mouse,mod}.rs`: small additions at the end.
+  - `userland/drivers/hydra-rt/src/sys.rs`: `power_state`, `power_wait`, `is_power`,
+    `power_reply`, `PowerGate`.
+  - Drivers: ahci, ata, nvme, e1000, usb (xHCI), usbnet, wifi-rtw88, bt-hci, hda, virtio-gpu,
+    intel-gpu: the sleep messages. display-server `kms.rs`: DPMS off blanks the firmware
+    framebuffer when there is no GPU driver. hydra-shell: `suspend [fail=DRIVER] [nos3]`.
+  - `userland/hydra-logind/hydra-logind.c`: inhibitor locks, CanSuspend/Suspend/
+    SuspendWithFlags/Sleep, PrepareForSleep, BlockInhibited/DelayInhibited/PreparingForSleep.
+    `70-hydra-power.rules`: `suspend-multiple-sessions` for the local administrator.
+  - `tools/services/install-services.sh`: `powerdevil` (powerdevil + upower).
+- New: `src/arch/sleep.rs`, `tests/host-w26-p`, `tests/sleep/`, `docs/sleep-power.md`.
+- Review 1 (shared files):
+  - `src/ipc/protocol.rs`: `LX_TIMER_ARM_CLOCK` (4: a server timer that also fires when the
+    clock was set); `LxVvar.slept_ns` appended (the vDSO page; `CLOCK_BOOTTIME`).
+  - `src/arch/vdso.rs` + `userland/vdso/vdso.c` (rebuilt `vdso.so`): `slept_ns`;
+    `CLOCK_BOOTTIME`/`_ALARM` = monotonic + slept.
+  - `src/compat/linux/mod.rs`: `clock_gettime` 7/9 count the sleep. `process.rs`:
+    `clock_nanosleep` REALTIME-absolute and BOOTTIME follow their clock
+    (`sleep_until_clock`). `ptimer.rs`: `Base`, `base_now`, `mono_deadline`, `CLOCK_SET`,
+    `clock_was_set` (absolute wall-clock and boot-time POSIX timers recomputed). `extra.rs`:
+    `clock_was_set` after every `rtc::set_now`.
+  - `src/lx/timer.rs`: `on_clock` set, `clock_was_set` (fires those timers now).
+  - `userland/drivers/lx-ipc/src/timerfd.rs`: own-clock targets, `TFD_TIMER_CANCEL_ON_SET`.
+  - `src/arch/rtc.rs`: `slept_ns`, `boot_ns`, `wall_now_ns`. `src/arch/power.rs`:
+    `going_down`. `src/video/console.rs`: `blank_for_sleep`. `src/ipc/screen.rs`:
+    `redraw_after_sleep(repaint)` bumps the generation only (no console in between).
+  - Host crate stubs: `tests/host` and `tests/host-t31` (`rtc::slept_ns`), `tests/host-t27`
+    (`rtc::wall_now_ns`/`boot_ns`, `lx::timer::clock_was_set`), `tests/host-t29` (`rtc`,
+    `ptimer::{Base, base_now, mono_deadline, CLOCK_SET, clock_was_set}`).
+  - New: `tests/hydra-logind/` (C tests of the sleep logic), `tests/sleep/w26p-clock.c`.
+- Review 2 (shared files):
+  - `src/ipc/protocol.rs`: `LX_TIMER_CLOCK_GEN` (5: the clock-set generation; passed back in
+    bits 8.. of `LX_TIMER_ARM_CLOCK`); `LxSysInfo.slept_ns` appended (`src/lx/info.rs`:
+    `SYS_INFO_V1` = size - 24; `tests/host-w7-40` size check updated).
+  - `src/lx/timer.rs`: `CLOCK_GEN` (moved on in `clock_was_set`; an arm with an old one is
+    due at once). `userland/drivers/lx-ipc/src/timerfd.rs`: the generation, the record keeps
+    the own-clock target and `CANCEL_ON_SET` (optional trailing fields).
+  - New `src/compat/linux/clockjump.rs` (plain sums; `pub mod` in `compat/linux/mod.rs`,
+    `#[path]` into lx-ipc and `tests/host-w26-p`). `process.rs`: `SLEEP_TARGETS` (restarted
+    clock sleeps), `sysinfo` uptime with the sleep. `lx-proc` `/proc/uptime` with the sleep.
+  - `src/ipc/screen.rs`: `redraw_later` (5 s after a wake left black). Drivers ahci, nvme:
+    `SUSPEND_BUDGET_MS`/`WAKE_BUDGET_MS` (a `BUDGET_END` every `Deadline` stops at);
+    `acpi_s5::driver_sleep_limits` mirrors them (host test reads the driver sources).

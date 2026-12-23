@@ -50,6 +50,7 @@ mod iostat;
 #[path = "../../../../src/fs/atacmd.rs"]
 mod atacmd;
 use hydra_rt::protocol::MSG_BLOCK_ATA;
+use hydra_rt::protocol::{MSG_POWER_REPLY, MSG_POWER_RESUME, MSG_POWER_SUSPEND}; // w26-p
 // wave15 GD end
 
 hydra_rt::entry!(main);
@@ -189,7 +190,12 @@ struct Deadline {
 impl Deadline {
     /// A deadline `ms` milliseconds from now (at least one clock tick away).
     fn after_ms(ms: u64) -> Self {
-        Self { end: sys::uptime_ticks() + ms.div_ceil(10) + 1 }
+        let now = sys::uptime_ticks();
+        let end = now + ms.div_ceil(10) + 1;
+        // w26-p review 2: within a sleep message's budget, no wait goes past its end
+        // (every wait of a step past it still gets a tick)
+        let budget = BUDGET_END.load(Ordering::Relaxed);
+        Self { end: if budget != 0 { end.min(budget.max(now + 1)) } else { end } }
     }
 
     /// Whether the deadline has passed.
@@ -1122,7 +1128,13 @@ fn main(args: &[&str]) {
         }
     };
     let mut stats = iostat::IoStats::new("ahci-driver");
-    server.serve_ids(|srv, id, msg| match msg.label as u32 {
+    let mut asleep = false; // w26-p: suspended for a sleep (S3)
+    server.serve_ids(|srv, id, msg| {
+    // w26-p: the sleep's messages; any other request first brings a suspended adapter back
+    if let Some(r) = power_msg(&mut asleep, &mut set, msg) {
+        return r;
+    }
+    match msg.label as u32 {
         MSG_BLOCK_READ | MSG_BLOCK_WRITE if msg.args[2] == OFFSET_LENT => {
             // The data is in pages the caller lent with the request: the disk reads or
             // writes them directly
@@ -1272,5 +1284,136 @@ fn main(args: &[&str]) {
         }
         // wave15 GD end
         _ => reply(-38, 0),
+    }
     })
 }
+
+// w26-p begin: sleep (suspend to RAM), docs/sleep-power.md
+/// ATA STANDBY IMMEDIATE (no data): the disk parks and spins down; the next command wakes it.
+const ATA_STANDBY_IMMEDIATE: u8 = 0xE0;
+/// Review 2: the most a `MSG_POWER_SUSPEND` takes here, all disks together (the kernel
+/// waits a little longer: `acpi_s5::driver_sleep_limits`, checked against this by a host
+/// test): the flushes get the first [`FLUSH_BUDGET_MS`] (one not done by then refuses the
+/// sleep), the spin-downs until [`STANDBY_BUDGET_MS`], the ports' stops the rest.
+pub const SUSPEND_BUDGET_MS: u64 = 20_000;
+/// See [`SUSPEND_BUDGET_MS`].
+const FLUSH_BUDGET_MS: u64 = 12_000;
+/// See [`SUSPEND_BUDGET_MS`].
+const STANDBY_BUDGET_MS: u64 = 18_000;
+/// Review 2: the most a `MSG_POWER_RESUME` takes here, all ports together (the links and
+/// the disks' spin-up).
+pub const WAKE_BUDGET_MS: u64 = 30_000;
+/// The end (uptime ticks) of the sleep message's budget being worked through, 0 none:
+/// every [`Deadline`] ends by then.
+static BUDGET_END: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Sets the budget's end `ms` after `start` (uptime ticks), 0: none.
+fn budget_until(start: u64, ms: u64) {
+    BUDGET_END.store(if ms == 0 { 0 } else { start + ms.div_ceil(10) }, Ordering::Relaxed);
+}
+/// `MSG_POWER_SUSPEND`: each disk's write cache flushed, its port stopped (no DMA), the
+/// adapter's interrupts off. `MSG_POWER_RESUME`: the adapter taken again and every port
+/// started (the adapter lost its registers in S3; the DMA memory is the same). Another
+/// request while suspended waits for the hardware and resumes first. None: not a sleep
+/// message (served as usual).
+fn power_msg(asleep: &mut bool, set: &mut Set, msg: &Message) -> Option<Message> {
+    let preply = |s: i64| Message::new(MSG_POWER_REPLY as u64, [s as u64, 0, 0, 0]);
+    match msg.label as u32 {
+        MSG_POWER_SUSPEND => {
+            if msg.args[0] == 1 {
+                println!("[ahci-driver] suspend refused (the sleep's test switch)");
+                return Some(preply(-16));
+            }
+            // Review 2: test `slowsuspend=ahci_driver:MS`: a late answer
+            if msg.args[1] != 0 {
+                println!("[ahci-driver] suspend: waiting {} ms first (the sleep's test switch)", msg.args[1]);
+                sys::sleep_ms(msg.args[1].min(120_000));
+            }
+            if !*asleep {
+                let start = sys::uptime_ticks();
+                // Review 1: every write cache flushed first; a flush that fails gives the
+                // sleep up (the data would be lost with the power), nothing is stopped yet.
+                // Test code 2 (`flushfail=ahci_driver`): as if the first flush failed.
+                // Review 2: all within FLUSH_BUDGET_MS (a flush not done by then fails)
+                budget_until(start, FLUSH_BUDGET_MS);
+                for (i, d) in set.0.iter_mut().enumerate() {
+                    let r = if msg.args[0] == 2 && i == 0 {
+                        Err("test switch (flushfail)")
+                    } else if d.write_cache {
+                        d.flush()
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(e) = r {
+                        budget_until(0, 0);
+                        println!("[ahci-driver] port {}: cache flush before the sleep failed: {}: the sleep is refused", d.port, e);
+                        return Some(preply(EIO));
+                    }
+                }
+                // The heads parked and the platters stopped before the power goes (as
+                // Linux's suspend, STANDBY IMMEDIATE); a failure is only reported
+                budget_until(start, STANDBY_BUDGET_MS);
+                for d in set.0.iter_mut() {
+                    if let Err(e) = d.command(ATA_STANDBY_IMMEDIATE, 0, 0, 0, Data::Bounce(0), Dir::None) {
+                        println!("[ahci-driver] port {}: STANDBY IMMEDIATE failed: {}", d.port, e);
+                    }
+                }
+                budget_until(start, SUSPEND_BUDGET_MS);
+                for d in set.0.iter_mut() {
+                    d.hba.port_write(d.port, PX_IE, 0);
+                    if let Err(e) = d.stop() {
+                        println!("[ahci-driver] port {}: {} (before the sleep)", d.port, e);
+                    }
+                }
+                budget_until(0, 0);
+                if let Some(d) = set.0.first() {
+                    d.hba.write(HBA_GHC, d.hba.read(HBA_GHC) & !GHC_IE);
+                }
+                println!("[ahci-driver] suspended ({} ms)", (sys::uptime_ticks() - start) * 10);
+                *asleep = true;
+            }
+            Some(preply(0))
+        }
+        MSG_POWER_RESUME => {
+            let start = sys::uptime_ticks();
+            budget_until(start, WAKE_BUDGET_MS);
+            let r = if *asleep { wake(set) } else { 0 };
+            budget_until(0, 0);
+            *asleep = false;
+            Some(preply(r))
+        }
+        _ => {
+            if *asleep {
+                sys::power_wait();
+                wake(set);
+                *asleep = false;
+            }
+            None
+        }
+    }
+}
+
+/// Brings the adapter and its ports up again after a sleep.
+fn wake(set: &mut Set) -> i64 {
+    let Some(first) = set.0.first() else { return 0 };
+    first.hba.take_ownership();
+    let mut r = 0;
+    for d in set.0.iter_mut() {
+        // The link first (review 1): PHY up (SSTS.DET 3), at most 2 s; start() then tries a
+        // COMRESET if it is still down
+        if !d.hba.wait_port(d.port, PX_SSTS, 0xF, 3, 2000) {
+            println!("[ahci-driver] port {}: no SATA link 2 s after the wake (SSTS {:#x})", d.port, d.hba.port_read(d.port, PX_SSTS));
+        }
+        if let Err(e) = d.start() {
+            println!("[ahci-driver] port {}: did not come back after the sleep: {}", d.port, e);
+            r = EIO;
+            continue;
+        }
+        if d.irq.is_some() {
+            d.hba.write(HBA_GHC, d.hba.read(HBA_GHC) | GHC_IE);
+        }
+    }
+    println!("[ahci-driver] resumed ({} disk(s))", set.0.len());
+    r
+}
+// w26-p end

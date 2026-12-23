@@ -60,6 +60,9 @@ mod signalfd;
 mod sockcall; // wave12 GV
 mod sysv;
 mod timerfd;
+#[path = "../../../../src/compat/linux/clockjump.rs"]
+#[allow(dead_code)]
+mod clockjump; // w26-p review 2: the kernel's sums for timers on jumping clocks
 mod unix;
 
 use hydra_rt::protocol::*;

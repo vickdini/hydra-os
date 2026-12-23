@@ -68,7 +68,73 @@ struct Timer {
     overrun: u32,
     /// Overruns of the last signal sent (`timer_getoverrun`).
     last_overrun: u32,
+    /// w26-p: a `CLOCK_BOOTTIME` timer (it counts the time asleep).
+    boot: bool,
+    /// w26-p: the time of `next` on its own clock (the wall clock for an absolute
+    /// `CLOCK_REALTIME` timer, `CLOCK_BOOTTIME` for a boot-time one): `next` is worked out
+    /// again from it when the clock was set ([`clock_was_set`]).
+    target: Option<(Base, i128)>,
 }
+
+// w26-p begin: timers and sleeps that follow the wall clock or CLOCK_BOOTTIME
+/// A clock that can jump against the monotonic one: the wall clock (`settimeofday`,
+/// `clock_settime`, `adjtimex`, a wake from S3) and `CLOCK_BOOTTIME` (a wake from S3).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Base {
+    /// The wall clock (`CLOCK_REALTIME`).
+    Wall,
+    /// `CLOCK_BOOTTIME` (the monotonic clock with the time asleep).
+    Boot,
+}
+
+/// Clock `b` now (ns).
+pub fn base_now(b: Base) -> i128 {
+    match b {
+        Base::Wall => crate::arch::rtc::wall_now_ns(),
+        Base::Boot => crate::arch::rtc::boot_ns() as i128,
+    }
+}
+
+/// The monotonic time (ns since boot) at which clock `b` reads `target` (now if passed).
+pub fn mono_deadline(b: Base, target: i128) -> u64 {
+    super::clockjump::deadline_after(crate::arch::pit::now_ns(), base_now(b), target)
+}
+
+/// Woken when the wall clock or `CLOCK_BOOTTIME` jumped (absolute wall-clock and boot-time
+/// sleeps wait on it too).
+pub static CLOCK_SET: WaitQueue = WaitQueue::new();
+
+/// The wall clock was set, or the machine woke from S3 (as Linux's `clock_was_set`): every
+/// timer and sleep on the wall clock or `CLOCK_BOOTTIME` works its monotonic deadline out
+/// again, timerfds included (`lx::timer::clock_was_set`: their `CANCEL_ON_SET` readers get
+/// `ECANCELED`). Not with interrupts off.
+pub fn clock_was_set() {
+    let now_ticks = crate::arch::pit::ticks();
+    let wall = base_now(Base::Wall);
+    let boot = base_now(Base::Boot);
+    for timers in TIMERS.lock().values_mut() {
+        for t in timers.values_mut() {
+            if let (Some(_), Some((b, target))) = (t.next, t.target) {
+                let left = target - if b == Base::Wall { wall } else { boot };
+                t.next = Some(now_ticks + if left > 0 { ns_to_ticks(left) } else { 0 });
+            }
+        }
+    }
+    CHANGED.wake_all();
+    CLOCK_SET.wake_all();
+    crate::lx::timer::clock_was_set();
+}
+
+/// Nanoseconds to ticks, rounding up.
+fn ns_to_ticks(ns: i128) -> u64 {
+    ((ns.max(0) as u128 * hz() as u128).div_ceil(1_000_000_000)).min(u64::MAX as u128) as u64
+}
+
+/// Ticks to nanoseconds.
+fn ticks_to_ns(t: u64) -> i128 {
+    t as i128 * 1_000_000_000 / hz() as i128
+}
+// w26-p end
 
 /// Timers by process, then by timer ID.
 static TIMERS: Mutex<BTreeMap<u64, BTreeMap<i32, Timer>>> = Mutex::new(BTreeMap::new());
@@ -132,6 +198,11 @@ fn ptimerd_main() {
                         // Expiries missed since (a late wakeup, a short interval) are overruns
                         let missed = if t.interval > 0 { (at - next) / t.interval } else { 0 };
                         t.next = (t.interval > 0).then(|| next + (missed + 1) * t.interval);
+                        // w26-p: the target on its own clock moves on by the same periods
+                        t.target = match (t.next, t.target) {
+                            (Some(_), Some((b, at))) => Some((b, super::clockjump::advance(at, missed + 1, ticks_to_ns(t.interval)))),
+                            _ => None,
+                        };
                         if let Notify::Signal { sig, tid, value } = t.notify {
                             fire.push((pid, id, sig, tid, value, missed as u32));
                         }
@@ -232,7 +303,9 @@ fn create(clockid: u64, sevp: u64, idp: u64) -> i64 {
     let id = (0..).find(|i| !timers.contains_key(i)).unwrap_or(0);
     // No sigevent: SIGALRM with the timer ID as the value
     let notify = notify.unwrap_or(Notify::Signal { sig: super::proc::SIGALRM, tid: None, value: id as u64 });
-    timers.insert(id, Timer { clock, notify, next: None, interval: 0, overrun: 0, last_overrun: 0 });
+    // (review 2: CLOCK_BOOTTIME_ALARM too, should `clock_of` ever let it through)
+    let boot = matches!(clockid as i32, 7 | 9);
+    timers.insert(id, Timer { clock, notify, next: None, interval: 0, overrun: 0, last_overrun: 0, boot, target: None });
     drop(all);
     if copy_out(idp, &id.to_le_bytes()).is_err() {
         TIMERS.lock().get_mut(&pid).map(|m| m.remove(&id));
@@ -265,13 +338,27 @@ fn settime(id: i32, flags: u64, new: u64, old: u64) -> i64 {
         return EINVAL;
     }
     let (_, pid) = super::proc::current_ids();
-    let clock = match TIMERS.lock().get(&pid).and_then(|m| m.get(&id)).map(|t| t.clock) {
+    let (clock, boot) = match TIMERS.lock().get(&pid).and_then(|m| m.get(&id)).map(|t| (t.clock, t.boot)) {
         Some(c) => c,
         None => return EINVAL,
     };
     let base = now(clock, pid);
+    // w26-p: absolute wall-clock and boot-time timers keep their time on their own clock
+    let value_ns = vsec as i128 * 1_000_000_000 + vnsec as i128;
+    let target = if vsec == 0 && vnsec == 0 {
+        None
+    } else if clock == Clock::Realtime && flags & TIMER_ABSTIME != 0 {
+        Some((Base::Wall, value_ns))
+    } else if boot {
+        Some((Base::Boot, if flags & TIMER_ABSTIME != 0 { value_ns } else { base_now(Base::Boot) + value_ns.max(1) }))
+    } else {
+        None
+    };
     let next = if vsec == 0 && vnsec == 0 {
         None
+    } else if let Some((b, at)) = target {
+        let left = at - base_now(b);
+        Some(base + if left > 0 { ns_to_ticks(left) } else { 0 })
     } else if flags & TIMER_ABSTIME != 0 {
         Some(match clock {
             Clock::Realtime => {
@@ -289,6 +376,7 @@ fn settime(id: i32, flags: u64, new: u64, old: u64) -> i64 {
     let Some(t) = all.get_mut(&pid).and_then(|m| m.get_mut(&id)) else { return EINVAL };
     let previous = itimerspec(t, pid);
     t.next = next;
+    t.target = target;
     t.interval = to_ticks(isec, insec);
     t.overrun = 0;
     drop(all);

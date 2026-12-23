@@ -138,6 +138,22 @@ pub mod rtc;
 /// User segment state (selectors, TLS descriptors, LDT) put in the CPU at a context switch.
 pub mod segments;
 pub mod smp;
+// w26-p: suspend to RAM (ACPI S3), docs/sleep-power.md (kernel only: no host build)
+#[cfg(target_os = "uefi")]
+pub mod sleep;
+/// Host builds (the unit-test crates that compile this file): no sleep.
+#[cfg(not(target_os = "uefi"))]
+pub mod sleep {
+    pub fn is_sleep_task(_id: u64) -> bool {
+        false
+    }
+    pub fn sys_power(_op: u64) -> i64 {
+        0
+    }
+    pub fn suspend(_options: &[u8]) -> i64 {
+        -95
+    }
+}
 /// Fast `x86_64` MSR-based `syscall`/`sysretq` entry stub and kernel system call dispatcher.
 pub mod syscall;
 pub mod vdso;

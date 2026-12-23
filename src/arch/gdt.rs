@@ -371,3 +371,23 @@ unsafe fn load_segment_registers(s: &Selectors) {
         );
     }
 }
+
+// w26-p begin: after a sleep (S3), `arch::sleep`
+/// Loads CPU `cpu`'s own table again after a wake (the CPU was reset; its table and TSS
+/// are still in memory): the TSS descriptor's busy bit cleared first (`ltr` faults on a
+/// busy TSS), then the segments, TR and the per-CPU GS base as after [`load_for_ap`].
+pub fn reload_after_sleep(cpu: usize) {
+    let gdt = CPU_GDT[cpu.min(crate::arch::smp::MAX_CPUS - 1)].load(core::sync::atomic::Ordering::Acquire);
+    if gdt.is_null() {
+        return;
+    }
+    unsafe {
+        let g = &mut *gdt;
+        let i = (TSS_SEL >> 3) as usize;
+        g.0[i] = crate::arch::acpi_s5::tss_not_busy(g.0[i]);
+        g.load();
+    }
+    reload_segments(&SELECTORS);
+    crate::arch::percpu::init_this_cpu(cpu);
+}
+// w26-p end

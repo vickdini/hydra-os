@@ -188,6 +188,10 @@ pub mod arch {
     /// *stub*
     pub mod rtc {
         pub use crate::fake::{rtc_now as now, wall_base_ns};
+        /// *stub* w26-p: never asleep on the host.
+        pub fn slept_ns() -> u64 {
+            0
+        }
     }
     /// *stub* The kernel's move to the higher half happens at boot; on the host
     /// it never did.

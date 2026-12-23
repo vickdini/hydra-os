@@ -18,7 +18,7 @@ use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
-use crate::ipc::protocol::{LX_NOTE_TIMER, LX_TIMER_ARM, LX_TIMER_CANCEL, LX_TIMER_NOW, LX_TIMER_VVAR};
+use crate::ipc::protocol::{LX_NOTE_TIMER, LX_TIMER_ARM, LX_TIMER_ARM_CLOCK, LX_TIMER_CANCEL, LX_TIMER_CLOCK_GEN, LX_TIMER_NOW, LX_TIMER_VVAR};
 
 const EINVAL: i64 = -22;
 const ENOSPC: i64 = -28;
@@ -32,9 +32,16 @@ const MAX_TIMERS: usize = 8192;
 struct Timers {
     by_time: BTreeMap<(u64, u8, u64), ()>,
     by_cookie: BTreeMap<(u8, u64), u64>,
+    /// w26-p: the timers armed with [`LX_TIMER_ARM_CLOCK`] (they fire when the clock was set).
+    on_clock: BTreeMap<(u8, u64), ()>,
 }
 
-static TIMERS: Mutex<Timers> = Mutex::new(Timers { by_time: BTreeMap::new(), by_cookie: BTreeMap::new() });
+static TIMERS: Mutex<Timers> = Mutex::new(Timers { by_time: BTreeMap::new(), by_cookie: BTreeMap::new(), on_clock: BTreeMap::new() });
+/// w26-p review 2: the clock-set generation ([`LX_TIMER_CLOCK_GEN`]; moved on under the
+/// timers' lock by [`clock_was_set`]).
+static CLOCK_GEN: AtomicU64 = AtomicU64::new(1);
+/// The generation bits [`LX_TIMER_ARM_CLOCK`] carries (bits 8..).
+const GEN_MASK: u64 = (1 << 56) - 1;
 /// The earliest deadline (`u64::MAX`: none): all a tick looks at.
 static NEXT: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -52,8 +59,12 @@ pub fn sys_timer(op: u64, cookie: u64, ns: u64) -> i64 {
         Ok((_, _, h)) => h,
         Err(e) => return e,
     };
+    // w26-p review 2: the clock-set generation the deadline was worked out at
+    let (op, gen) = if op & 0xFF == LX_TIMER_ARM_CLOCK { (LX_TIMER_ARM_CLOCK, op >> 8) } else { (op, 0) };
     match op {
-        LX_TIMER_ARM => with(|t| {
+        LX_TIMER_ARM | LX_TIMER_ARM_CLOCK => with(|t| {
+            // (the clock was set since: due now, the server works it out again)
+            let ns = if gen != 0 && gen != CLOCK_GEN.load(Ordering::Relaxed) & GEN_MASK { crate::arch::pit::now_ns() } else { ns };
             if let Some(old) = t.by_cookie.insert((h, cookie), ns) {
                 t.by_time.remove(&(old, h, cookie));
             } else if t.by_cookie.len() > MAX_TIMERS {
@@ -61,6 +72,11 @@ pub fn sys_timer(op: u64, cookie: u64, ns: u64) -> i64 {
                 return ENOSPC;
             }
             t.by_time.insert((ns, h, cookie), ());
+            if op == LX_TIMER_ARM_CLOCK {
+                t.on_clock.insert((h, cookie), ());
+            } else {
+                t.on_clock.remove(&(h, cookie));
+            }
             set_next(t);
             0
         }),
@@ -69,9 +85,11 @@ pub fn sys_timer(op: u64, cookie: u64, ns: u64) -> i64 {
                 t.by_time.remove(&(old, h, cookie));
                 set_next(t);
             }
+            t.on_clock.remove(&(h, cookie));
             0
         }),
         LX_TIMER_NOW => crate::arch::pit::now_ns() as i64,
+        LX_TIMER_CLOCK_GEN => (with(|_| CLOCK_GEN.load(Ordering::Relaxed)) & GEN_MASK) as i64,
         // Wave 6 (Group 25): the clock's state page, so the server reads the clock without
         // a system call (timerfd_settime made two: the clock and the arm)
         LX_TIMER_VVAR => {
@@ -114,6 +132,7 @@ pub fn fire() -> bool {
         }
         t.by_time.remove(&(at, h, cookie));
         t.by_cookie.remove(&(h, cookie));
+        t.on_clock.remove(&(h, cookie));
         if let Some(x) = super::svc::host(h) {
             super::note_quiet_to(x, LX_NOTE_TIMER, cookie, at, 0);
             hosts |= 1 << h;
@@ -137,9 +156,38 @@ pub(super) fn clear(h: u8) {
     with(|t| {
         t.by_time.retain(|k, _| k.1 != h);
         t.by_cookie.retain(|k, _| k.0 != h);
+        t.on_clock.retain(|k, _| k.0 != h);
         set_next(t);
     });
 }
+
+// w26-p begin
+/// The wall clock was set or the machine woke (`compat::linux::ptimer::clock_was_set`):
+/// every timer armed with [`LX_TIMER_ARM_CLOCK`] fires now (its server works the deadline
+/// out again and arms it anew).
+pub fn clock_was_set() {
+    let now = crate::arch::pit::now_ns();
+    with(|t| {
+        // (never 0 in its 56 bits: 0 is "not checked")
+        let g = CLOCK_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+        if g & GEN_MASK == 0 {
+            CLOCK_GEN.store(1, Ordering::Relaxed);
+        }
+        let keys: alloc::vec::Vec<(u8, u64)> = t.on_clock.keys().copied().collect();
+        for (h, cookie) in keys {
+            if let Some(old) = t.by_cookie.insert((h, cookie), now) {
+                t.by_time.remove(&(old, h, cookie));
+            }
+            t.by_time.insert((now, h, cookie), ());
+        }
+        set_next(t);
+    });
+    // (posted at once, as a tick would: interrupts off)
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        fire();
+    });
+}
+// w26-p end
 
 // Host tests (test wave, Group 30): tests/host-t30 compiles this file with them
 #[cfg(test)]

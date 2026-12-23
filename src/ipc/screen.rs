@@ -268,6 +268,39 @@ fn igfx_to_console() {
 }
 // wave14 GI end
 
+// w26-p begin
+/// After a wake from S3: the screen's memory was blanked before the sleep (and QEMU's VGA
+/// memory is reset; a GPU's scan-out was set again). A session that shows is asked to draw
+/// its whole picture again: the state stays "shown" and only the generation moves on (the
+/// display service repaints on every generation, `kms::state_changed`), so the console is
+/// never put on the screen of a locked machine. `repaint` false (the screen locker had not
+/// confirmed the lock before the sleep): nothing is asked, the screen stays black until the
+/// session's next picture.
+pub fn redraw_after_sleep(repaint: bool) -> bool {
+    if STATE.load(Ordering::Acquire) != SCREEN_SHOWN || !repaint {
+        return false;
+    }
+    let _inner = INNER.lock();
+    let g = GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    status_set(SCREEN_ST_GEN, g as u32);
+    WAITQ.wake_all();
+    true
+}
+
+/// Review 2: the screen left black after a wake (`redraw_after_sleep(false)`) is drawn
+/// again 5 s later all the same: a session whose locker did not lock, or whose compositor
+/// draws nothing new by itself, never leaves the screen black for good.
+pub fn redraw_later() {
+    fn later() {
+        crate::task::sleep_ms(5_000);
+        if redraw_after_sleep(true) {
+            crate::kprintln!("[sleep] the desktop draws its picture again (5 s after the wake)");
+        }
+    }
+    crate::task::spawn("screenwake", later, crate::task::TaskPriority::Normal);
+}
+// w26-p end
+
 /// The `screend` task: carries out the hot keys' switches.
 fn screend_main() {
     loop {

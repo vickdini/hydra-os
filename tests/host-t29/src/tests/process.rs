@@ -224,7 +224,8 @@ fn affinity_sysinfo_and_mempolicy() {
     fake::TICKS.set(12_345);
     let mut si = [0u8; 112];
     assert_eq!(call(99, [mptr(&mut si), 0, 0, 0, 0, 0]), 0);
-    assert_eq!(u64::from_le_bytes(si[0..8].try_into().unwrap()), 123);
+    // (w26-p review 2: the uptime is CLOCK_BOOTTIME in seconds; the fake clock: 1 ms a tick)
+    assert_eq!(u64::from_le_bytes(si[0..8].try_into().unwrap()), 12);
     assert!(u64::from_le_bytes(si[32..40].try_into().unwrap()) > 0, "total memory");
     assert_eq!(u16::from_le_bytes(si[80..82].try_into().unwrap()), 1, "one process");
     assert_eq!(u32::from_le_bytes(si[104..108].try_into().unwrap()), 1);
