@@ -277,6 +277,8 @@ pub mod glue {
             LX_INFO_PIDS => pids(a, b),
             LX_INFO_EFIVAR => efivar(a, b & 0xFFFF_FFFF, c, b >> 32),
             // wave11 GP: the rest of `/proc` (`lx::procx`)
+            // w26-n: linux-server's `/sys/class/net/*/statistics` (the interface counters only)
+            crate::ipc::protocol::LX_INFO_PROCX if a == 0 && h == crate::lx::svc::host_of(LXS_LINUX) && b == crate::ipc::protocol::LX_PX_TEXT => crate::lx::procx::net_dev(c),
             crate::ipc::protocol::LX_INFO_PROCX if h == crate::lx::svc::host_of(LXS_PROC) => crate::lx::procx::ctl(a, b, c),
             _ => EINVAL,
         }

@@ -300,6 +300,10 @@ pub mod lx {
         crate::fake::LX_CALLS.with_borrow_mut(|v| v.push((nr, args, Some(ino))));
         crate::fake::LX_RESULT.get()
     }
+    /// *stub* (w26-n review 1: with the node's generation)
+    pub fn call_obj_node(nr: u64, args: [u64; 6], dev: &alloc::sync::Arc<dyn crate::compat::linux::chardev::CharDevice>, ino: u64, _gen: u64) -> i64 {
+        call_obj_ino(nr, args, dev, ino)
+    }
     pub mod obj {
         /// *stub* A linux-server object: its kind and tag are what the code under test reads.
         pub struct ServerObject {

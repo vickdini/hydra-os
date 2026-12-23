@@ -58,6 +58,20 @@ mod glue {
     const EFAULT: i64 = -14;
     const EACCES: i64 = -13;
 
+    /// w26-n: `SYS_LX_OBJ(LX_INFO_PROCX, 0, LX_PX_TEXT, io)` of linux-server's host:
+    /// `/proc/net/dev` of the first network namespace into `io`'s buffer (the counters of
+    /// `/sys/class/net/IFACE/statistics`).
+    pub fn net_dev(io: u64) -> i64 {
+        let mut x = LxProcxIo::default();
+        // SAFETY: a plain repr(C) struct of integers: any bytes are a valid value
+        let raw = unsafe { core::slice::from_raw_parts_mut(&mut x as *mut LxProcxIo as *mut u8, core::mem::size_of::<LxProcxIo>()) };
+        if crate::lx::copy::read_user(io, raw).is_err() {
+            return EFAULT;
+        }
+        let text = crate::lx::proc_net_text_in("dev", 0).or_else(|| lx::rtnetlink::proc_net_text("dev")).unwrap_or_default();
+        out_bytes(x.buf, x.cap, text.as_bytes())
+    }
+
     /// `SYS_LX_OBJ(LX_INFO_PROCX, req, what, io)` (lx-proc's host already checked).
     pub fn ctl(req: u64, what: u64, io: u64) -> i64 {
         let mut x = LxProcxIo::default();
@@ -315,4 +329,4 @@ mod glue {
 }
 
 #[cfg(target_os = "uefi")]
-pub use glue::ctl;
+pub use glue::{ctl, net_dev};

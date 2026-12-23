@@ -238,18 +238,18 @@ work first.
 
 `sd_notify` sends a datagram to `$NOTIFY_SOCKET` (`/run/systemd/notify`). libsystemd opens
 an unbound `SOCK_DGRAM` socket and sends with the address in `sendmsg`; chrony and others
-use `sendto`; some `connect` first. Hydra's Unix sockets (the lx-ipc service) know only
-socket pairs and connected streams, so all of these fail with `EOPNOTSUPP` or
-`ECONNREFUSED` (discovery VM: `sendto [Errno 95] Operation not supported`).
+use `sendto`; some `connect` first. Since w26-n Hydra's Unix sockets (lx-ipc) have Linux's
+datagram sockets (`docs/unix-dgram.md`), so all of these arrive, with the sender's
+credentials from the kernel (`SCM_CREDENTIALS`, the manager's socket has `SO_PASSCRED`).
 
 The manager handles `sd_notify` completely (`READY=1`, `STATUS=`, `MAINPID=`, ...; the host
-tests send real notifications under Linux), and it tests its notify socket at start: on
-Hydra the test fails, and **`Type=notify` units run as `Type=simple`** (logged at the
-manager's start, "the notification socket ... takes no datagrams", and in each such unit's
-log). They count as started when the main process is
-running; libsystemd ignores the failed send, so the daemons run normally (cupsd, dockerd,
-systemd-timesyncd are `Type=notify`). What is lost: a start that fails after the fork is
-not seen as a failed start, `STATUS=` text, and `MAINPID=` changes.
+tests send real notifications under Linux). **`Type=notify` units are active only after
+`READY=1`**: `systemctl start` waits for it, `systemctl is-active` says `activating` until
+then (w26-n VM test `tests/unix-dgram/vm-test.sh`: cups, and a unit whose script runs
+`systemd-notify --ready` after 6 s: `activating` at 3 s, the start returns after 6.1 s,
+`Status: "w26n ready"`). The manager still tests its notify socket at start; if a datagram
+sent to it does not arrive (an lx-ipc without datagrams), `Type=notify` units run as
+`Type=simple` and it says so ("the notification socket ... takes no datagrams").
 
 A datagram counts only for the service its sender belongs to (its main or control
 process, a process below them, or one in its cgroup); one from any other process, or

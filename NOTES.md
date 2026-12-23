@@ -988,6 +988,79 @@ Design and measurements: `docs/live-toram.md`.
   notify-send, PyQt6 QtDBus.
 - Merge: the lead should run IREP (installer e2e) as usual; 25-L ran the installer after a stick
   pull in `toram_vm.sh INSTALL=1` instead (IREP writes into E:\os\scratch).
+## w26-n
+
+AF_UNIX datagram sockets as Linux has them (lx-ipc), `/dev/log`, `/sys/class/net`. Design:
+`docs/unix-dgram.md`.
+
+- lx-ipc `unix.rs`: `State::Dgram` (`// w26-n` markers): every datagram socket has its own
+  box (a connection record, queue 0) kept like connections (wave9 GX3: socket record state 3);
+  sendto/sendmsg/sendmmsg with addresses, connect/AF_UNSPEC, autobind, SCM_CREDENTIALS (the
+  kernel's IDs; claims checked as Linux, EPERM), SCM_RIGHTS, Linux's send-buffer accounting
+  (`truesize`) and `max_dgram_qlen` 512, MSG_PEEK/TRUNC/DONTWAIT, SO_SNDBUF/SO_RCVBUF,
+  poll bits, shutdown, ECONNREFUSED/ENOTCONN after the peer closed, EPERM `unix_may_send`.
+  Streams: sendto/sendmsg with an address now EOPNOTSUPP unconnected and EISCONN connected
+  (Linux; was ENOTCONN / EOPNOTSUPP); seqpacket ignores the address (Linux).
+- Shared files changed:
+  - `src/lx/mod.rs` `kernel_first`: also `sendto` with a destination (takes the frame).
+  - `src/lx/xexec.rs` `sock_call`: also 44 (as connect).
+  - `src/compat/linux/unix.rs` `server_call`: 44/46/307 to path names resolve the node
+    (`send_to_path`, `sendmmsg_paths`: one sendmsg a message), lx-ipc redirects them here.
+  - `src/compat/linux/devices.rs` (uefi only): `net_sysfs_task` (started by `populate`,
+    polls `net::client::iflist` every 3 s) writes `/sys/class/net/IF` →
+    `../../devices/virtual/net/IF` with ifindex, mtu, flags, operstate, address, uevent and
+    `statistics/*` placeholders; removes interfaces gone.
+  - `src/lx/info.rs` + `src/lx/procx.rs`: `LX_INFO_PROCX` with request 0 and `LX_PX_TEXT`
+    from linux-server's host: `/proc/net/dev` (`procx::net_dev`) only.
+  - linux-server `pseudo/sys.rs` `File::NetStat` + `pseudo/mod.rs` `net_dev_text`: the
+    16 counters of `/proc/net/dev` served as `/sys/class/net/IF/statistics/X`.
+  - lx-proc `procfs/path.rs`: `sys/net/unix/max_dgram_qlen` = 512.
+  - vfs-server `calls/served.rs` `served`: opens of
+    `/sys/devices/virtual/net/IF/statistics/X` go to linux-server (through the
+    `/sys/class/net/IF` link: LX_REDIR_TEXT).
+  - Host tests: host-t30 `unit/lx_mod_objs.rs` (`kernel_first` takes the frame; sendto
+    cases), host-w7-40 `net_statistics_files`, host-w10-v2 `served` cases.
+  - `userland/hydra-logind/hydra-systemd-user.c`: comment only (the notify socket's
+    self-test now passes: Type=notify waits for READY=1).
+- New test: `tests/linux/unixdgram_test.c` + `unixdgram_expect.h` (Linux's answers, WSL
+  root). Merge: build `gcc -O1 -w -o esp/bin/unixdgram.elf tests/linux/unixdgram_test.c &&
+  strip esp/bin/unixdgram.elf` (the header next to the .c), and in scratch/run_suite.py add
+  "unixdgram" to EXTRA_TESTS and the line
+  `cmds.append("linux chroot /ubuntu /usr/bin/bash -c 'cd /tmp;cat unixdgram.elf>unixdgram;chmod 755 unixdgram;echo hydra|sudo -S timeout 300 ./unixdgram>unixdgram.out 2>&1;echo \"== unixdgram rc=$?\";grep -a FAIL unixdgram.out;tail -1 unixdgram.out'")`.
+- VM test: `tests/unix-dgram/vm-test.sh [main after]` (overlay, one VM).
+- Review 1 (shared files):
+  - `src/compat/linux/vfs.rs`: `make_socket_node`/`socket_node_for_connect` answer
+    `(ino, gen_word)`; `may_write_socket`: root without CAP_DAC_OVERRIDE by mode bits/ACLs.
+  - `src/lx/mod.rs`: `call_obj_node(nr, args, dev, ino, gen)` (gen in `LxCall::fh_off`;
+    `call_obj_ino` calls it with 0); `src/compat/linux/unix.rs` uses it, and a lookup error
+    of a send goes to lx-ipc as a negative ino (stream: EISCONN/EOPNOTSUPP first).
+  - vfs-server `xfile.rs` `sock`: MAKE/CHECK write the node's generation word to the dcall
+    answer buffer (8 bytes, when given); CHECK of root without CAP_DAC_OVERRIDE -> KERNEL.
+  - vfs-server `calls/served.rs`: all calls on `.../statistics/X` (not only opens) go to
+    linux-server; linux-server `pseudo/mod.rs` answers their stat (4096 bytes, one inode
+    for both paths) and access, `pseudo/sys.rs` `NET_STATS_ZERO` (the other 8 files: 0).
+  - `src/compat/linux/devices.rs`: `net_sysfs_task` rewrites only changed interfaces and
+    removes all after two empty lists in a row.
+  - lx-ipc: arena caps (`BOX_MAX` 1 MiB a box, `UID_DGRAM_MAX` 16 MiB a user,
+    `DGRAM_MAX` 48 MiB in all), one-at-a-time wakeups, path names keyed by (ino, gen),
+    abstract names by the socket's `LxCall::net_ns` (socket record: `ns` appended, path
+    address kind 3 with gen). `LxCall::caps` are the init-namespace effective caps (0
+    inside a user namespace) except `LX_NET_CAPS`: the claim check's CAP_SYS_ADMIN/
+    SETUID/SETGID are init-namespace caps (Linux checks the socket's user namespace,
+    the initial one for every socket here).
+  - For 26-K (netns): abstract names are per `net_ns` already (0 for all until 26-K fills
+    it for `socket`); `call_obj_ino`/`call_obj_node` do not set `net_ns` (path names need
+    none). `/proc/net/dev` and `/sys/class/net` statistics read the first namespace only
+    (`procx::net_dev` -> `proc_net_text_in("dev", 0)`; `net_sysfs_task` lists the host's
+    interfaces): per-namespace views are 26-K's.
+- Tests: `unixdgram` 176 cases (+ `unixdgram_expect_nobody.h`: the run as nobody compares
+  with Linux's nobody results). Merge: rebuild esp/bin/unixdgram.elf from the new source
+  (both headers next to the .c).
+- Review 2: lx-ipc `dgquota.rs` (new, pure; `mod dgquota` in lx-ipc `main.rs`): the arena
+  caps (privileged senders past the unprivileged 48 MiB up to 64 MiB); the datagram record
+  keeps its quota user and cost (appended to the segment trailer). New host crate
+  `tests/host-w26-n`. unixdgram's flood now uses three uids (rebuild esp/bin/unixdgram.elf).
+
 
 ## w26-k
 

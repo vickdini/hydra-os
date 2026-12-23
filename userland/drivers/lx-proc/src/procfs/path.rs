@@ -519,6 +519,8 @@ pub const STATIC: &[(&str, &[u8])] = &[
     ("sys/kernel/keys/root_maxbytes", b"25000000\n"),
     ("sys/kernel/keys/maxkeys", b"200\n"),
     ("sys/kernel/keys/maxbytes", b"20000\n"),
+    // w26-n: lx-ipc's datagram queue limit (Ubuntu's systemd sets 512; lx-ipc's MAX_DGRAM_QLEN)
+    ("sys/net/unix/max_dgram_qlen", b"512\n"),
     ("sys/net/ipv4/ip_default_ttl", b"64\n"),
     ("sys/net/ipv6/conf/default/hop_limit", b"64\n"),
     ("sys/fs/inotify/max_user_watches", b"1048576\n"),
