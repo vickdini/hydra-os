@@ -871,6 +871,37 @@ Wave 24 group 24-O: open/unlink object-number reuse (docs/path-cache-design.md s
     `host-t26` `fake::fd::REFUSE_CHECKED`.
   - reusestorm has a `fifo` mode (in `all`; `nuc-w24o.sh` accepts it).
 
+## w25-s
+
+Group 25-S (wave 25): systemd system units (docs/systemd-system-units.md). Shared files:
+- `src/ipc/protocol.rs`: `LX_PSNAP_W_HOSTNAME` (6) and `LX_PSNAP_W_DOMAINNAME` (7), the next
+  two snapshot write kinds (after `LX_PSNAP_W_MAXUSERNS` 5).
+- `src/lx/procsnap.rs` (`mech_write`: the two kinds), `src/compat/linux/extra.rs`
+  (`uts_write`: `CAP_SYS_ADMIN`, the writer's UTS namespace), new `src/lx/uts_rules.rs`
+  (`uts_value`, pure; `pub mod uts_rules` in `src/lx/mod.rs`).
+- lx-proc `procfs/path.rs`: `File::Uts(bool)` for `/proc/sys/kernel/{hostname,domainname}`,
+  identity code 63 (`UTS_CODE`, `[63, domain, 0, 0]`), `MORE_SYS` grows to 5; `procfs/mod.rs`
+  (`write_kind`, `make`, `size_of`). `tests/host-w7-40` "codes that name nothing" now uses
+  `[63, 2, 0, 0]`. New host crate `tests/host-w25-s`.
+- `Makefile`: `$(SYSUSER)` also depends on `userland/hydra-logind/sdsystem.h`.
+- `userland/hydra-logind/hydra-session` (`start_systemd_system`, `--start-systemd-system`),
+  `hydra-power` (real systemd only without the marker `/run/hydra-systemd/manager`; system
+  `status` shows `/var/log/hydra-systemd/UNIT.log`), `hydra-journalctl` (`-u` for system
+  units). `tests/hydra-power/run.sh` has 4 more cases.
+- The user manager (`hydra-systemd-user.c`, `sdunit.h`) is shared with the system mode:
+  `tests/hydra-systemd-user/run.sh` must still pass (it does: 94 + 101).
+- The new VM test: `tests/linux/w25s_uts_test.c` -> `esp/bin/w25suts.elf` (in WSL: `gcc -O1 -w
+  -o esp/bin/w25suts.elf tests/linux/w25s_uts_test.c && strip esp/bin/w25suts.elf`; copy it
+  at merge). For `scratch/run_suite.py`: `"w25suts"` in `EXTRA_TESTS` and the line before dm's
+  (`echo hydra|sudo -S ./w25suts`).
+- 24-T: bluetoothd now gets the host name from `/proc/sys/kernel/hostname` (install-bluetooth's
+  `Name =` line in main.conf is no longer needed, harmless).
+- Review 1: `uts_write(domain, data, off)` takes the file offset (`procsnap.rs` passes and
+  moves `Text::pos` for the two kinds); `uts_rules.rs` grows `uts_apply`, `uts_may_write`,
+  `UTS_LEN`. lx-proc `procfs/mod.rs`: others' opens for writing of the two files are
+  `EACCES`. hydra-session's supervisor holds `/run/hydra-systemd/supervisor.lock` (flock).
+  `tests/host-t29` `uts_names_through_proc_sys_kernel` covers offsets and UTF-8.
+
 ## w25-w
 
 Wave 25, group 25-W: PMKSA caching and Wi-Fi step W6 (power save, roaming, country rules, Bluetooth coexistence, driver restart recovery); docs/wifi-plan.md section 15, docs/wifi-chips.md (survey).

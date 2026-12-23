@@ -4209,6 +4209,10 @@ pub const LX_PSNAP_W_SETGROUPS: u32 = 3;
 pub const LX_PSNAP_W_OOMADJ: u32 = 4;
 /// See [`LX_PSNAP_W_SHIFT`].
 pub const LX_PSNAP_W_MAXUSERNS: u32 = 5;
+/// w25-s: `/proc/sys/kernel/hostname` (the writer's UTS namespace; `CAP_SYS_ADMIN`).
+pub const LX_PSNAP_W_HOSTNAME: u32 = 6;
+/// w25-s: `/proc/sys/kernel/domainname`.
+pub const LX_PSNAP_W_DOMAINNAME: u32 = 7;
 // wave13 GKW end
 
 // wave13 G13C begin

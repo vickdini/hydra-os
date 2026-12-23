@@ -348,6 +348,8 @@ fn write_kind(file: File) -> u32 {
         File::Pid { tid: 0, file: PidFile::Setgroups, .. } => LX_PSNAP_W_SETGROUPS,
         File::Pid { tid: 0, file: PidFile::OomScoreAdj, .. } => LX_PSNAP_W_OOMADJ,
         File::MaxUserNs => LX_PSNAP_W_MAXUSERNS,
+        File::Uts(false) => LX_PSNAP_W_HOSTNAME, // w25-s
+        File::Uts(true) => LX_PSNAP_W_DOMAINNAME,
         _ => 0,
     }
 }
@@ -505,7 +507,7 @@ fn size_of(f: File) -> u64 {
     match f {
         File::Static(t) => t.len() as u64,
         // (wave11 GP: the files added in wave 11 say 0, as Linux's `/proc`)
-        File::Filesystems | File::Swaps | File::Partitions | File::InputDevices | File::Locks | File::BootId | File::Uuid | File::Asound(_) | File::FdInfo { .. } => 0,
+        File::Filesystems | File::Swaps | File::Partitions | File::InputDevices | File::Locks | File::BootId | File::Uuid | File::Asound(_) | File::Uts(_) | File::FdInfo { .. } => 0,
         File::Pid { file: PidFile::Auxv | PidFile::Cgroup | PidFile::Mountinfo | PidFile::Mounts | PidFile::UidMap | PidFile::GidMap | PidFile::Setgroups | PidFile::OomScoreAdj | PidFile::OomScore | PidFile::Io, .. } => 0,
         _ => GEN_SIZE,
     }
@@ -1020,6 +1022,15 @@ fn make(id: u64, file: File, ipc_ns: u64) -> Result<Vec<u8>, i64> {
         File::Net(i) => procx(id, LX_PX_TEXT, 0, LX_PX_T_NET + i as u64, &[])?.0,
         File::Keys => procx(id, LX_PX_TEXT, 0, LX_PX_T_KEYS, &[])?.0,
         File::MaxUserNs => procx(id, LX_PX_TEXT, 0, LX_PX_T_MAXUSERNS, &[])?.0,
+        // w25-s: the caller's UTS names, as Linux shows them (the name and a newline)
+        File::Uts(domain) => {
+            let mut io = LxProcIo::EMPTY;
+            sys::lx_obj(LX_OBJ_PROCID, id, LXP_UTS_GET, &mut io as *mut LxProcIo as u64)?;
+            let b = if domain { &io.b[65..130] } else { &io.b[0..65] };
+            let mut t = b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())].to_vec();
+            t.push(b'\n');
+            t
+        }
         File::Uptime | File::Loadavg | File::Stat => {
             let s = sysinfo(LX_INFO_SYS_CPU)?;
             match file {
@@ -1138,6 +1149,11 @@ fn open(cx: &Cx, obj: u64, tail: &[u8], target: Target) -> Option<i64> {
     // mechanism takes: the writes are checked there, in the writer's context (its rules for
     // the namespace maps and oom_score_adj, as the kernel's open let anyone open them)
     let wkind = if flags & O_ACCMODE != 0 && file.writable() { write_kind(file) } else { 0 };
+    // w25-s: hostname and domainname are root's 0644 files: others' opens for writing are
+    // refused here (EACCES, as Linux's mode check), not later at the write (EPERM)
+    if matches!(file, File::Uts(_)) && flags & O_ACCMODE != 0 && cx.c.euid != 0 {
+        return Some(EACCES);
+    }
     if wkind == 0 && flags & O_ACCMODE != 0 && cx.c.euid != 0 {
         // Writing: the files are read-only (0444, `environ` 0400): refused for everyone but
         // root (as Linux: root's open works, its writes fail with `EIO`)

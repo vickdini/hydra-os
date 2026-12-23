@@ -3,6 +3,7 @@
 # hydra-session --display-manager
 # hydra-session --start-hydra-nm   (only hydra-nm's supervisor, then returns)
 # hydra-session --start-bluetoothd (only bluetoothd's supervisor, then returns; w24-t)
+# hydra-session --start-systemd-system (only the system-unit manager's supervisor; w25-s)
 #
 # Starts what systemd starts at boot for a graphical login on Hydra -- the D-Bus system
 # bus and the login manager (hydra-logind) -- then either runs PROGRAM as user N (default
@@ -152,6 +153,90 @@ if [ "$1" = "--start-bluetoothd" ]; then
     exit 0
 fi
 
+# w25-s: Hydra's system-unit manager (hydra-systemd-user --system; docs/systemd-system-units.md):
+# systemctl and org.freedesktop.systemd1 for the services packages install (cups, avahi,
+# chrony...). It leaves at once (exit 0) when every enabled unit is one the boot leaves alone,
+# so nothing new runs unless a package is installed and enabled; Manager=off in
+# /etc/hydra/systemd-system.conf keeps it from starting at all. Same supervisor as hydra-nm
+# (1 s, doubling to 60 s; a run of 5 minutes resets the wait; exit 0 ends it). A marker left by
+# a manager that is gone is removed first, with its /run/systemd/system. The first
+# start waits until the login screen or the desktop is up (at most 20 s): the services'
+# starts then do not slow the boot to it (measured: the greeter 1.6 s later without the wait).
+start_systemd_system() {
+    b=/usr/libexec/hydra-systemd-user
+    [ "$(id -u)" = 0 ] || return 0
+    # (first, Manager=off or not: /run keeps its contents across a restart on Hydra (VM test,
+    # a power-off -f), and a /run/systemd/system left there makes systemctl and the package
+    # scripts believe systemd runs; the marker's pid must be a live manager, not a process
+    # that got the number in this boot)
+    # (review 1: one supervisor at a time: it holds supervisor.lock while it and its manager
+    # run, so --start-systemd-system in the boot's wait, from install-services.sh, starts no
+    # second one; no lock held = no manager of the supervisor's: a /run/systemd/system without
+    # a marker (a crash between its mkdir and the marker, a failed rmdir) is stale then too)
+    lock=/run/hydra-systemd/supervisor.lock
+    mkdir -p -m 755 /run/hydra-systemd
+    free=0
+    if command -v flock >/dev/null 2>&1; then
+        flock -n "$lock" true 2>/dev/null && free=1
+    fi
+    p=$(cat /run/hydra-systemd/manager 2>/dev/null)
+    if [ -n "$p" ]; then
+        case "$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" in
+        *hydra-systemd-user*--system*) ;;
+        *)
+            # (review 2: the marker's manager is gone; its directory goes with it when no
+            # supervisor holds the lock (one starting now makes it again), or without flock)
+            rm -f /run/hydra-systemd/manager
+            if [ "$free" = 1 ] || ! command -v flock >/dev/null 2>&1; then
+                rm -rf /run/systemd/system
+            fi
+            ;;
+        esac
+    elif [ "$free" = 1 ] && [ -d /run/systemd/system ]; then
+        rm -rf /run/systemd/system
+    fi
+    [ -x "$b" ] || return 0
+    sed 's/^[[:space:]]*//; s/[[:space:]]*$//' /etc/hydra/systemd-system.conf 2>/dev/null | grep -qx 'Manager=off' && return 0
+    command -v flock >/dev/null 2>&1 && [ "$free" = 0 ] && return 0
+    mkdir -p -m 700 /var/log/hydra-systemd
+    (
+        # (the lock, or another supervisor got it first: this one goes)
+        if command -v flock >/dev/null 2>&1; then
+            exec 9>"$lock" || exit 0
+            flock -n 9 || exit 0
+        fi
+        log=/var/log/hydra-systemd/manager.log
+        [ "$(stat -c %s "$log" 2>/dev/null || echo 0)" -gt 1048576 ] && mv -f "$log" "$log.old"
+        # (a login session, the greeter's or autologin's, is in hydra-logind's
+        # /run/systemd/sessions: one directory read a second, nothing that walks /proc; then
+        # 3 s for the greeter to load)
+        n=0
+        until [ $n -ge 20 ] || [ -n "$(ls -A /run/systemd/sessions 2>/dev/null)" ]; do
+            sleep 1
+            n=$((n + 1))
+        done
+        [ $n -lt 20 ] && sleep 3
+        wait_s=1
+        while :; do
+            started=$(date +%s)
+            # (the manager holds the lock too, its services do not: it closes fds 3 and up
+            # for them)
+            nice "$b" --system </dev/null >/dev/null 2>>"$log"
+            rc=$?
+            [ "$rc" = 0 ] && break
+            [ $(($(date +%s) - started)) -ge 300 ] && wait_s=1
+            echo "$(date +%T) hydra-session: the system manager ended with $rc; starting it again in ${wait_s} s" >>"$log"
+            sleep "$wait_s"
+            wait_s=$((wait_s * 2))
+            [ "$wait_s" -gt 60 ] && wait_s=60
+        done
+    ) </dev/null >/dev/null 2>&1 &
+}
+if [ "$1" = "--start-systemd-system" ]; then
+    start_systemd_system
+    exit 0
+fi
+
 # There is no systemd user manager. Its session bus activation file only runs /bin/false,
 # so each probe for it by Plasma logs a failed activation instead of getting the plain
 # "not provided" reply of a system without systemd: divert it (dpkg upgrades keep the move)
@@ -272,6 +357,8 @@ fi
 start_hydra_nm
 # w24-t: bluetoothd (see start_bluetoothd at the top)
 start_bluetoothd
+# w25-s: system units (see start_systemd_system above)
+start_systemd_system
 
 # Hydra Apps and the welcome window are written with PyQt6: installed in the background
 # when missing, once the network is up (nothing happens when it is there)

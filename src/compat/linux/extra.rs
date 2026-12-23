@@ -288,6 +288,37 @@ pub fn uts_set_of(pid: u64, domain: bool, value: alloc::string::String) {
 }
 // wave10 G7b-1 end
 
+// w25-s begin
+/// A write to `/proc/sys/kernel/hostname` (`domain`: `domainname`) by the calling process:
+/// `CAP_SYS_ADMIN` (as `sethostname`), its own UTS namespace's name.
+///
+/// # Returns
+/// Bytes accepted, or a negative errno.
+pub fn uts_write(domain: bool, data: &[u8], off: u64) -> i64 {
+    const EPERM: i64 = -1;
+    const EINVAL: i64 = -22;
+    use crate::lx::uts_rules::{uts_apply, uts_may_write, UTS_LEN};
+    if !crate::task::with_current_task_mut(|t| uts_may_write(t.caps.effective)).unwrap_or(false) {
+        return EPERM;
+    }
+    // (review 1: at the file's offset, as Linux's; not UTF-8: refused, not made lossy)
+    let pid = super::proc::current_ids().1;
+    let (_, (host, dom)) = uts_names_of(pid);
+    let mut out = [0u8; UTS_LEN];
+    match uts_apply(if domain { dom.as_bytes() } else { host.as_bytes() }, off, data, &mut out) {
+        Err(()) => EINVAL,
+        Ok(None) => data.len() as i64,
+        Ok(Some(n)) => match core::str::from_utf8(&out[..n]) {
+            Ok(v) => {
+                uts_set_of(pid, domain, alloc::string::String::from(v));
+                data.len() as i64
+            }
+            Err(_) => EINVAL,
+        },
+    }
+}
+// w25-s end
+
 // wave13 GFX begin: a FreeBSD jail's UTS namespace takes the jail's names
 /// Sets UTS namespace `id`'s host and domain names.
 pub fn uts_set(id: u64, host: alloc::string::String, domain: alloc::string::String) {
