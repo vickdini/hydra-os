@@ -1284,6 +1284,8 @@ fn main(args: &[&str]) {
 }
 
 // w26-p begin: sleep (suspend to RAM), docs/sleep-power.md
+/// ATA STANDBY IMMEDIATE (no data): the disk parks and spins down; the next command wakes it.
+const ATA_STANDBY_IMMEDIATE: u8 = 0xE0;
 /// `MSG_POWER_SUSPEND`: each disk's write cache flushed, its port stopped (no DMA), the
 /// adapter's interrupts off. `MSG_POWER_RESUME`: the adapter taken again and every port
 /// started (the adapter lost its registers in S3; the DMA memory is the same). Another
@@ -1298,11 +1300,27 @@ fn power_msg(asleep: &mut bool, set: &mut Set, msg: &Message) -> Option<Message>
                 return Some(preply(-16));
             }
             if !*asleep {
+                // Review 1: every write cache flushed first; a flush that fails gives the
+                // sleep up (the data would be lost with the power), nothing is stopped yet.
+                // Test code 2 (`flushfail=ahci_driver`): as if the first flush failed.
+                for (i, d) in set.0.iter_mut().enumerate() {
+                    let r = if msg.args[0] == 2 && i == 0 {
+                        Err("test switch (flushfail)")
+                    } else if d.write_cache {
+                        d.flush()
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(e) = r {
+                        println!("[ahci-driver] port {}: cache flush before the sleep failed: {}: the sleep is refused", d.port, e);
+                        return Some(preply(EIO));
+                    }
+                }
                 for d in set.0.iter_mut() {
-                    if d.write_cache {
-                        if let Err(e) = d.flush() {
-                            println!("[ahci-driver] port {}: cache flush before the sleep failed: {}", d.port, e);
-                        }
+                    // The heads parked and the platters stopped before the power goes (as
+                    // Linux's suspend, STANDBY IMMEDIATE); a failure is only reported
+                    if let Err(e) = d.command(ATA_STANDBY_IMMEDIATE, 0, 0, 0, Data::Bounce(0), Dir::None) {
+                        println!("[ahci-driver] port {}: STANDBY IMMEDIATE failed: {}", d.port, e);
                     }
                     d.hba.port_write(d.port, PX_IE, 0);
                     if let Err(e) = d.stop() {
@@ -1338,6 +1356,11 @@ fn wake(set: &mut Set) -> i64 {
     first.hba.take_ownership();
     let mut r = 0;
     for d in set.0.iter_mut() {
+        // The link first (review 1): PHY up (SSTS.DET 3), at most 2 s; start() then tries a
+        // COMRESET if it is still down
+        if !d.hba.wait_port(d.port, PX_SSTS, 0xF, 3, 2000) {
+            println!("[ahci-driver] port {}: no SATA link 2 s after the wake (SSTS {:#x})", d.port, d.hba.port_read(d.port, PX_SSTS));
+        }
         if let Err(e) = d.start() {
             println!("[ahci-driver] port {}: did not come back after the sleep: {}", d.port, e);
             r = EIO;

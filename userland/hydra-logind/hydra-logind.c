@@ -318,7 +318,13 @@ static void emit(DBusMessage *sig) {
 
 /* w26-p begin: inhibitor locks (Inhibit, ListInhibitors) and the sleep (Suspend), as
  * systemd-logind: docs/sleep-power.md */
-#define MAX_INHIBITORS 32
+#define MAX_INHIBITORS 64
+/* Review 1: no user can take every slot (the screen locker's delay lock must always find
+ * one): at most INHIBIT_PER_UID locks per user (INHIBIT_PER_PRIV for root and the active
+ * session's user), and the last INHIBIT_RESERVED slots only for those two. */
+#define INHIBIT_PER_UID 8
+#define INHIBIT_PER_PRIV 16
+#define INHIBIT_RESERVED 32
 static struct inhibitor {
     int used;
     int fd; /* our end of the pipe: its hang-up is the lock's release */
@@ -327,6 +333,7 @@ static struct inhibitor {
     pid_t pid;
 } inhibitors[MAX_INHIBITORS];
 static int preparing_sleep;      /* PrepareForSleep(true) sent, the sleep not entered yet */
+static long long sleep_quiet_until; /* review 1: now_ms() until which no new sleep starts (2 s after a wake) */
 static long long sleep_deadline; /* now_ms() when the delay locks are waited for no more */
 static long long now_ms(void);
 
@@ -355,6 +362,14 @@ static int inhibited(const char *what, const char *mode, long except_uid) {
     return 0;
 }
 
+/* Whether `uid` holds a lock of `mode` on `what`. */
+static int inhibited_by(const char *what, const char *mode, unsigned uid) {
+    for (int i = 0; i < MAX_INHIBITORS; i++)
+        if (inhibitors[i].used && inhibitors[i].uid == uid && !strcmp(inhibitors[i].mode, mode) && has_word(inhibitors[i].what, what))
+            return 1;
+    return 0;
+}
+
 /* The kinds locked in `mode`, colon-separated (BlockInhibited, DelayInhibited). */
 static void inhibited_list(const char *mode, char *out, size_t len) {
     static const char *const kinds[] = {"shutdown", "sleep", "idle", "handle-power-key", "handle-suspend-key", "handle-hibernate-key",
@@ -363,6 +378,26 @@ static void inhibited_list(const char *mode, char *out, size_t len) {
     for (int k = 0; kinds[k]; k++)
         if (inhibited(kinds[k], mode, -1))
             snprintf(out + strlen(out), len - strlen(out), "%s%s", out[0] ? ":" : "", kinds[k]);
+}
+
+/* Review 1: whether `uid` may take one more lock (`active_uid`: the active session's user,
+ * -1 none): 0 yes, else the reason. */
+static const char *inhibit_refused(unsigned uid, long active_uid) {
+    int mine = 0, all = 0;
+    for (int i = 0; i < MAX_INHIBITORS; i++)
+        if (inhibitors[i].used) {
+            all++;
+            if (inhibitors[i].uid == uid)
+                mine++;
+        }
+    int priv = uid == 0 || (active_uid >= 0 && uid == (unsigned)active_uid);
+    if (all >= MAX_INHIBITORS)
+        return "Too many inhibitors";
+    if (mine >= (priv ? INHIBIT_PER_PRIV : INHIBIT_PER_UID))
+        return "Too many inhibitors for this user";
+    if (!priv && all >= MAX_INHIBITORS - INHIBIT_RESERVED)
+        return "Too many inhibitors (the rest are kept for the active session and root)";
+    return 0;
 }
 
 static void inhibitor_drop(int i) {
@@ -2174,6 +2209,10 @@ static void enter_sleep(void) {
     inhibited_list("delay", left, sizeof left);
     if (has_word(left, "sleep"))
         logmsg("sleep: delay locks still held after 5 s: entering the sleep anyway");
+    /* Review 1: the active session's own delay lock (its screen locker) not released: the
+     * screen may not be locked; the kernel keeps it black after the wake until the session
+     * draws again ("unlocked") */
+    int unlocked = active >= 0 && inhibited_by("sleep", "delay", sessions[active].uid);
     pid_t c = fork();
     if (c == 0) {
         sync();
@@ -2181,14 +2220,26 @@ static void enter_sleep(void) {
     }
     for (int i = 0; c > 0 && i < 50 && waitpid(c, NULL, WNOHANG) == 0; i++)
         usleep(100000);
-    char words[128];
-    sleep_words(words, sizeof words);
+    char words[160];
+    sleep_words(words, sizeof words - 10);
+    if (unlocked) {
+        logmsg("sleep: the active session's delay lock is still held: the screen may not be locked");
+        snprintf(words + strlen(words), sizeof words - strlen(words), "%sunlocked", words[0] ? " " : "");
+    }
     long long t0 = now_ms();
     logmsg("sleep: suspending to RAM%s%s", words[0] ? ", test words: " : "", words);
     long rc = syscall(SYS_reboot, 0xfee1deadu, 672274793, HYDRA_SUSPEND, words);
     int e = errno;
     logmsg("sleep: %s after %lld ms", rc == 0 ? "back" : strerror(e), now_ms() - t0);
+    /* Review 1: Suspend calls queued during the sleep (or arriving just after it) do not
+     * put the machine straight back to sleep */
+    sleep_quiet_until = now_ms() + 2000;
     prepare_for_sleep(FALSE);
+}
+
+/* Review 1: whether a sleep is in progress or has just ended (2 s). */
+static int sleep_busy(void) {
+    return preparing_sleep || now_ms() < sleep_quiet_until;
 }
 
 /* The main loop's look: the sleep is entered once the delay locks are gone or waited for. */
@@ -2229,16 +2280,19 @@ static DBusMessage *inhibit(DBusMessage *m) {
             break;
         c = end + 1;
     }
-    int slot = -1;
-    for (int i = 0; i < MAX_INHIBITORS && slot < 0; i++)
-        if (!inhibitors[i].used)
-            slot = i;
-    if (slot < 0)
-        return error(m, DBUS_ERROR_LIMITS_EXCEEDED, "Too many inhibitors");
     pid_t pid = 0;
     unsigned uid = (unsigned)-1;
     if (sender_creds(m, &pid, &uid) < 0)
         return error(m, DBUS_ERROR_FAILED, "Cannot identify the caller");
+    const char *why_not = inhibit_refused(uid, active >= 0 ? (long)sessions[active].uid : -1);
+    if (why_not) {
+        logmsg("inhibitor refused: %s (%s) by %s, uid %u: %s", what, mode, who, uid, why_not);
+        return error(m, DBUS_ERROR_LIMITS_EXCEEDED, why_not);
+    }
+    int slot = -1;
+    for (int i = 0; i < MAX_INHIBITORS && slot < 0; i++)
+        if (!inhibitors[i].used)
+            slot = i;
     int p[2];
     if (pipe2(p, O_CLOEXEC | O_NONBLOCK) < 0)
         return error(m, DBUS_ERROR_FAILED, strerror(errno));
@@ -2443,6 +2497,16 @@ static void power_decided(DBusPendingCall *pc, void *data) {
     /* wave16 GP: the decision in the log (a silent refusal left KDE's Restart hanging) */
     logmsg("power: %s for uid %u (pid %d)%s", ok ? "authorized" : no_answer ? "no answer from polkit" : "refused by polkit", pr->uid,
            (int)pr->pid, !ok && challenge ? " (it needs a password, and nothing can ask for one now)" : "");
+    /* w26-p review 1: a sleep that began (or ended) while polkit decided: no second one */
+    if (ok && pr->how == HOW_SUSPEND && sleep_busy()) {
+        logmsg("sleep: a second Suspend while a sleep is in progress or just ended: refused");
+        DBusMessage *busy = error(pr->call, "org.freedesktop.login1.OperationInProgress", "The system is already going to sleep, or has just woken");
+        dbus_connection_send(bus, busy, NULL);
+        dbus_message_unref(busy);
+        dbus_message_unref(pr->call);
+        free(pr);
+        return;
+    }
     DBusMessage *reply = ok         ? dbus_message_new_method_return(pr->call)
                          : no_answer ? error(pr->call, DBUS_ERROR_FAILED, "polkit did not answer")
                                      : error(pr->call, DBUS_ERROR_ACCESS_DENIED, pr->how == HOW_SUSPEND ? "Not authorized to suspend the system" : "Not authorized to shut down the system");
@@ -2470,8 +2534,8 @@ static DBusMessage *power(DBusMessage *m, const char *what, int how) {
     if (how == HOW_SUSPEND) {
         if (!kernel_can_sleep())
             return error(m, "org.freedesktop.login1.SleepVerbNotSupported", "Sleep verb 'suspend' is not supported");
-        if (preparing_sleep)
-            return error(m, "org.freedesktop.login1.OperationInProgress", "The system is already going to sleep");
+        if (sleep_busy())
+            return error(m, "org.freedesktop.login1.OperationInProgress", "The system is already going to sleep, or has just woken");
         pid_t cp = 0;
         unsigned cu = (unsigned)-1;
         if (sender_creds(m, &cp, &cu) == 0 && cu != 0 && inhibited("sleep", "block", cu))

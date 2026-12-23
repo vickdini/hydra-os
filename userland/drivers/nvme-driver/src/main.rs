@@ -64,6 +64,11 @@ const REG_ACQ: usize = 0x30;
 const CSTS_RDY: u32 = 1 << 0;
 const CSTS_CFS: u32 = 1 << 1;
 const CC_EN: u32 = 1 << 0;
+// w26-p: the shutdown notification (CC.SHN) and its status (CSTS.SHST)
+const CC_SHN_MASK: u32 = 3 << 14;
+const CC_SHN_NORMAL: u32 = 1 << 14;
+const CSTS_SHST_MASK: u32 = 3 << 2;
+const CSTS_SHST_DONE: u32 = 2 << 2;
 
 /// Entries per queue (each queue is one 4 KiB page or less).
 const QSIZE: u16 = 64;
@@ -798,12 +803,27 @@ fn power_msg(asleep: &mut bool, set: &mut Set, msg: &Message) -> Option<Message>
                 println!("[nvme-driver] suspend refused (test switch)");
                 return Some(preply(-16));
             }
+            // Review 1: a flush that fails gives the sleep up (nothing stopped yet). Test
+            // code 2 (`flushfail=nvme_driver`): as if the first one failed
             for d in 0..c.ns.len() {
-                if let Err(e) = c.flush(d) {
-                    println!("[nvme-driver] suspend: flush of namespace {} failed: {}", c.ns[d].nsid, e);
+                let r = if msg.args[0] == 2 && d == 0 { Err("test switch (flushfail)") } else { c.flush(d) };
+                if let Err(e) = r {
+                    println!("[nvme-driver] suspend: flush of namespace {} failed: {}: the sleep is refused", c.ns[d].nsid, e);
+                    return Some(preply(-5));
                 }
             }
-            c.write32(REG_CC, c.read32(REG_CC) & !CC_EN);
+            // A normal shutdown first (CC.SHN 01, until CSTS.SHST says complete, at most 10 s,
+            // as Linux's `nvme_disable_ctrl(shutdown)`): the drive writes its own state away
+            c.write32(REG_CC, (c.read32(REG_CC) & !CC_SHN_MASK) | CC_SHN_NORMAL);
+            let mut waited = 0;
+            while c.read32(REG_CSTS) & CSTS_SHST_MASK != CSTS_SHST_DONE && waited < 10_000 {
+                sys::sleep_ms(10);
+                waited += 10;
+            }
+            if c.read32(REG_CSTS) & CSTS_SHST_MASK != CSTS_SHST_DONE {
+                println!("[nvme-driver] suspend: the shutdown did not complete in 10 s (CSTS {:#x}); disabling anyway", c.read32(REG_CSTS));
+            }
+            c.write32(REG_CC, c.read32(REG_CC) & !CC_EN & !CC_SHN_MASK);
             if !c.wait_ready(false) {
                 println!("[nvme-driver] suspend: the controller does not stop");
                 let mut on = true;

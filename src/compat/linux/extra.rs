@@ -99,6 +99,7 @@ fn clock_settime(clock: u64, tp: u64) -> i64 {
         return EPERM;
     }
     crate::arch::rtc::set_now(s as u64, ns as u32);
+    super::ptimer::clock_was_set(); // w26-p: timers on the wall clock move with it
     0
 }
 
@@ -138,6 +139,7 @@ fn settimeofday(tv: u64, tz: u64) -> i64 {
     }
     if let Some((s, us)) = time {
         crate::arch::rtc::set_now(s as u64, (us * 1000) as u32);
+        super::ptimer::clock_was_set(); // w26-p: timers on the wall clock move with it
     }
     0
 }
@@ -207,6 +209,7 @@ fn adjtimex(clock: u64, buf: u64) -> i64 {
                 return EINVAL;
             }
             crate::arch::rtc::set_now((now / 1_000_000_000) as u64, (now % 1_000_000_000) as u32);
+            super::ptimer::clock_was_set(); // w26-p: timers on the wall clock move with it
         }
         if modes & ADJ_OFFSET != 0 || modes & ADJ_OFFSET_SINGLESHOT == ADJ_OFFSET_SINGLESHOT {
             n.offset = get(&t, 8);

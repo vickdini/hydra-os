@@ -407,6 +407,23 @@ pub fn is_active() -> bool {
     VIDEO_CONSOLE.lock().is_some()
 }
 
+// w26-p begin
+/// Before S3 (interrupts off, the other CPUs parked): the real framebuffer is cleared to
+/// black, so that the screen shows nothing of the session when the machine wakes (the
+/// picture comes back when the session draws again). `false` if the console's lock was
+/// busy or there is no framebuffer.
+pub fn blank_for_sleep() -> bool {
+    let Some(mut guard) = VIDEO_CONSOLE.try_lock() else { return false };
+    let Some(console) = guard.as_mut() else { return false };
+    let Some(shadow) = SHADOW.try_lock() else { return false };
+    let fb = console.framebuffer_mut();
+    let real = shadow.as_ref().map_or(fb.base_ptr(), |s| s.1 as *mut u8);
+    // (the real framebuffer has the same size as the console's copy of it)
+    unsafe { core::ptr::write_bytes(real, 0, fb.size()) };
+    true
+}
+// w26-p end
+
 /// Off-screen copy the console draws into while a compositor owns the screen, and the
 /// real framebuffer address to return to.
 static SHADOW: Mutex<Option<(alloc::vec::Vec<u8>, usize)>> = Mutex::new(None);

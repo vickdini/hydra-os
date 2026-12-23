@@ -396,6 +396,10 @@ pub struct SleepRegs {
     pub gpe0: u16,
     /// Bytes of GPE0's block.
     pub gpe0_len: u8,
+    /// I/O port of GPE1's block (0: none).
+    pub gpe1: u16,
+    /// Bytes of GPE1's block.
+    pub gpe1_len: u8,
     /// FADT flags (bit 0 WBINVD, bit 4 PWR_BUTTON: the power button is a control method
     /// device, not the fixed one, when set).
     pub flags: u32,
@@ -416,6 +420,8 @@ pub fn parse_fadt_sleep(t: &[u8]) -> Option<SleepRegs> {
         gpe0: le32(t, 80) as u16,
         pm1_evt_len: t[88],
         gpe0_len: t[92],
+        gpe1: le32(t, 84) as u16,
+        gpe1_len: t[93],
         flags: le32(t, 112) as u32,
     };
     // ACPI 2.0+: the 64-bit FACS address wins when set, and the extended event blocks (I/O
@@ -431,6 +437,9 @@ pub fn parse_fadt_sleep(t: &[u8]) -> Option<SleepRegs> {
     }
     if len >= 232 && r.gpe0 == 0 && t[220] == 1 {
         r.gpe0 = le64(t, 224) as u16;
+    }
+    if len >= 244 && r.gpe1 == 0 && t[232] == 1 {
+        r.gpe1 = le64(t, 236) as u16;
     }
     Some(r)
 }
@@ -613,6 +622,12 @@ pub struct SleepOptions {
     pub no_s3: bool,
     /// Only say whether a sleep is possible (logind's `CanSuspend`).
     pub probe: bool,
+    /// Review 1: the driver whose cache flush must fail (`flushfail=NAME`: the disk
+    /// drivers' flush-failure test; the sleep must be given up).
+    pub flush_fail: Option<alloc::string::String>,
+    /// Review 1 (`unlocked`, from logind): the screen locker had not confirmed the lock
+    /// when the sleep began: after the wake the screen stays black until the session draws.
+    pub unlocked: bool,
     /// Words not understood.
     pub unknown: u32,
 }
@@ -624,6 +639,10 @@ impl SleepOptions {
         for w in text.split(|c| c.is_ascii_whitespace() || *c == 0 || *c == b',').filter(|w| !w.is_empty()) {
             if starts_with_nocase(w, b"fail=") && w.len() > 5 {
                 o.fail = Some(alloc::string::String::from_utf8_lossy(&w[5..]).into_owned());
+            } else if starts_with_nocase(w, b"flushfail=") && w.len() > 10 {
+                o.flush_fail = Some(alloc::string::String::from_utf8_lossy(&w[10..]).into_owned());
+            } else if w.eq_ignore_ascii_case(b"unlocked") {
+                o.unlocked = true;
             } else if w.eq_ignore_ascii_case(b"nos3") {
                 o.no_s3 = true;
             } else if w.eq_ignore_ascii_case(b"probe") {
@@ -634,6 +653,18 @@ impl SleepOptions {
             }
         }
         o
+    }
+}
+
+/// The test code a driver's `MSG_POWER_SUSPEND` carries (`args[0]`): 0 suspend, 1 refuse
+/// (`fail=`), 2 the cache flush fails (`flushfail=`: the disk drivers answer the error).
+pub fn suspend_test_code(o: &SleepOptions, name: &str) -> u64 {
+    if o.fail.as_deref() == Some(name) {
+        1
+    } else if o.flush_fail.as_deref() == Some(name) {
+        2
+    } else {
+        0
     }
 }
 
@@ -666,5 +697,48 @@ pub fn sleep_command(header: u8, cmd: u16) -> Option<u16> {
 /// `ltr` faults on a busy TSS, and the GDT in memory still says busy after a wake.
 pub fn tss_not_busy(desc_low: u64) -> u64 {
     desc_low & !(1 << 41)
+}
+
+/// The status halves of the general-purpose event blocks: `(port, bytes)` to write 0xFF to
+/// (each block's first half is its status, the second its enables).
+pub fn gpe_status_ports(r: &SleepRegs) -> alloc::vec::Vec<(u16, u16)> {
+    let mut v = alloc::vec::Vec::new();
+    for (port, len) in [(r.gpe0, r.gpe0_len), (r.gpe1, r.gpe1_len)] {
+        if port != 0 && len >= 2 {
+            v.push((port, len as u16 / 2));
+        }
+    }
+    v
+}
+
+/// The PIC masks after a wake: the saved ones, with the SCI's line masked (no AML runs, so
+/// nothing would answer it: an unmasked SCI that fires after the wake would storm).
+pub fn pic_masks_after_wake(master: u8, slave: u8, sci_int: u16) -> (u8, u8) {
+    match sci_int {
+        0..=7 => (master | 1 << sci_int, slave),
+        8..=15 => (master, slave | 1 << (sci_int - 8)),
+        _ => (master, slave),
+    }
+}
+
+/// The command register a function gets back after the wake: as saved, but with bus
+/// mastering off for every function but bridges when the IOMMU could not be set up again
+/// (`iommu_ok` false): never DMA without translation.
+pub fn restore_command(header: u8, saved: u16, iommu_ok: bool) -> u16 {
+    if iommu_ok || header & 0x7F == 1 {
+        saved
+    } else {
+        saved & !PCI_COMMAND_MASTER
+    }
+}
+
+/// What the MSI-X save skips of a function: `(entries kept, skipped entries, table out of
+/// reach)` for a table of `count` entries in a BAR at `base` (above 4 GiB, an I/O BAR or
+/// none: `None`).
+pub fn msix_kept(count: usize, base: Option<u64>) -> (usize, usize, bool) {
+    match base {
+        Some(b) if b != 0 && b < 1 << 32 => (count.min(32), count.saturating_sub(32), false),
+        _ => (0, count, true),
+    }
 }
 // w26-p end

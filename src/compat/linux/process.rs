@@ -102,6 +102,43 @@ fn sleep_until(deadline_ns: u64, rem: u64) -> i64 {
     }
 }
 
+/// w26-p: as [`sleep_until`], until time `target` of clock `base` (the wall clock or
+/// `CLOCK_BOOTTIME`): the monotonic deadline is worked out again whenever the clock was set
+/// (`ptimer::clock_was_set`: `settimeofday`, `clock_settime`, a wake from S3).
+fn sleep_until_clock(base: super::ptimer::Base, target: i128, rem: u64) -> i64 {
+    // (between two jumps the clock runs with the monotonic one: the deadline is worked
+    // out again only when `clock_was_set` woke CLOCK_SET)
+    let mut seen = super::ptimer::CLOCK_SET.wakes();
+    let mut deadline = super::ptimer::mono_deadline(base, target);
+    loop {
+        super::ptimer::CLOCK_SET.register();
+        let w = super::ptimer::CLOCK_SET.wakes();
+        if w != seen {
+            seen = w;
+            deadline = super::ptimer::mono_deadline(base, target);
+        }
+        let now = crate::arch::pit::now_ns();
+        if now >= deadline {
+            super::ptimer::CLOCK_SET.unregister();
+            return 0;
+        }
+        if super::proc::signal_pending() {
+            super::ptimer::CLOCK_SET.unregister();
+            let (tid, _) = super::proc::current_ids();
+            SLEEP_DEADLINES.lock().insert(tid, deadline);
+            if rem != 0 && crate::memory::vm::prefault_current(rem, 16, true) {
+                let left = deadline - now;
+                unsafe {
+                    *(rem as *mut i64) = (left / 1_000_000_000) as i64;
+                    *((rem + 8) as *mut i64) = (left % 1_000_000_000) as i64;
+                }
+            }
+            return super::proc::ERESTART_RESTARTBLOCK;
+        }
+        crate::task::wait::wait_ns(Some(deadline));
+    }
+}
+
 /// Reads a 16-byte `struct timespec` from user space and converts it to nanoseconds.
 ///
 /// # Arguments
@@ -276,7 +313,9 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             // A transparently restarted sleep continues toward its original deadline
             let (tid, _) = super::proc::current_ids();
             let saved = SLEEP_DEADLINES.lock().remove(&tid);
-            if super::proc::take_restart_flag() {
+            // (w26-p: an absolute wall-clock sleep reads its time again: the clock may move)
+            let wall_abs = abs && num == NR_CLOCK_NANOSLEEP && matches!(a[0], 0 | 8);
+            if super::proc::take_restart_flag() && !wall_abs {
                 if let Some(deadline) = saved {
                     return Some(sleep_until(deadline, if abs { 0 } else { rem }));
                 }
@@ -286,18 +325,20 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
                 None => return Some(EINVAL),
             };
             let now = crate::arch::pit::now_ns();
-            let deadline = if abs {
-                // CLOCK_REALTIME deadlines are converted to the boot clock
-                if num == NR_CLOCK_NANOSLEEP && a[0] == 0 {
-                    let (s, n) = crate::arch::rtc::now();
-                    let wall = s * 1_000_000_000 + n as u64;
-                    now + ns.saturating_sub(wall)
-                } else {
-                    ns
-                }
-            } else {
-                now + ns
+            // w26-p: a CLOCK_REALTIME absolute sleep follows the wall clock (set, or moved on
+            // by a wake) and a CLOCK_BOOTTIME sleep counts the time asleep: both wait for a
+            // time of their own clock, looked at again whenever the clock was set
+            let clk = if num == NR_CLOCK_NANOSLEEP { a[0] } else { 1 };
+            let base = match clk {
+                0 | 8 if abs => Some(super::ptimer::Base::Wall),
+                7 | 9 => Some(super::ptimer::Base::Boot),
+                _ => None,
             };
+            if let Some(b) = base {
+                let target = if abs { ns as i128 } else { super::ptimer::base_now(b) + ns as i128 };
+                return Some(sleep_until_clock(b, target, if abs { 0 } else { rem }));
+            }
+            let deadline = if abs { ns } else { now + ns };
             sleep_until(deadline, if abs { 0 } else { rem })
         }
         NR_GETRLIMIT => super::limits::rlimit(num, a),

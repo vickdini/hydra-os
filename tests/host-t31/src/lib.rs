@@ -77,6 +77,10 @@ pub mod arch {
         pub fn wall_base_ns() -> i64 {
             0
         }
+        /// *stub* w26-p: never asleep on the host.
+        pub fn slept_ns() -> u64 {
+            0
+        }
     }
     /// *stub* The per-CPU block: the CPU is the test thread's (`fake::set_cpu`); the
     /// per-CPU variables are arrays indexed by it, as in the kernel.

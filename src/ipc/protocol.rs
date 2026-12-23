@@ -1848,6 +1848,11 @@ pub const LX_TIMER_NOW: u64 = 2;
 /// layout [`LxVvar`]) into the caller and returns its address: the server reads the
 /// monotonic clock without a system call.
 pub const LX_TIMER_VVAR: u64 = 3;
+/// w26-p: `SYS_LX_TIMER` operation `(cookie, ns)`: as [`LX_TIMER_ARM`], and the timer also
+/// fires at once (an early [`LX_NOTE_TIMER`]) when the wall clock was set or the machine
+/// woke from S3: for deadlines on the wall clock or `CLOCK_BOOTTIME`, which the server
+/// works out again (and `TFD_TIMER_CANCEL_ON_SET`).
+pub const LX_TIMER_ARM_CLOCK: u64 = 4;
 
 /// The clock's state page ([`LX_TIMER_VVAR`]; the vDSO's `[vvar]`): under sequence counter
 /// `seq` (odd: being written), monotonic ns = `base_ns` + ((TSC - `base_tsc`) * `mult` +
@@ -1866,6 +1871,8 @@ pub struct LxVvar {
     pub mult: u64,
     /// Wall clock minus monotonic clock (ns).
     pub wall_ns: i64,
+    /// w26-p: the time spent asleep (S3) since boot (ns): `CLOCK_BOOTTIME` = monotonic + this.
+    pub slept_ns: u64,
 }
 // wave6 G25 end
 /// Notification: timer `a` (a cookie) armed for `b` expired.

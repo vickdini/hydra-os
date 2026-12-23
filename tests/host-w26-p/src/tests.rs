@@ -249,3 +249,63 @@ fn tss_busy_bit() {
     assert_eq!(free & !(0xF << 40), busy & !(0xF << 40));
     assert_eq!(tss_not_busy(free), free);
 }
+
+// Review 1
+#[test]
+fn gpe_blocks_status_halves() {
+    let mut t = fadt(244);
+    put32(&mut t, 80, 0x620);
+    t[92] = 16;
+    put32(&mut t, 84, 0x640);
+    t[93] = 8;
+    let r = parse_fadt_sleep(&t).unwrap();
+    assert_eq!((r.gpe1, r.gpe1_len), (0x640, 8));
+    assert_eq!(gpe_status_ports(&r), vec![(0x620, 8), (0x640, 4)]);
+    // The extended GPE1 block fills an empty 32-bit one; no block, no port
+    let mut u = fadt(244);
+    u[232] = 1;
+    put64(&mut u, 236, 0x1900);
+    u[93] = 4;
+    let r = parse_fadt_sleep(&u).unwrap();
+    assert_eq!(r.gpe1, 0x1900);
+    assert_eq!(gpe_status_ports(&r), vec![(0x1900, 2)]);
+    assert!(gpe_status_ports(&SleepRegs::default()).is_empty());
+}
+
+#[test]
+fn sci_stays_masked() {
+    assert_eq!(pic_masks_after_wake(0xB8, 0x8E, 9), (0xB8, 0x8E | 0x02));
+    assert_eq!(pic_masks_after_wake(0x00, 0x00, 5), (0x20, 0x00));
+    assert_eq!(pic_masks_after_wake(0x12, 0x34, u16::MAX), (0x12, 0x34));
+    assert_eq!(pic_masks_after_wake(0x12, 0x34, 20), (0x12, 0x34));
+}
+
+#[test]
+fn bus_mastering_only_with_the_iommu() {
+    assert_eq!(restore_command(0x00, 0x0007, true), 0x0007);
+    assert_eq!(restore_command(0x00, 0x0007, false), 0x0003);
+    assert_eq!(restore_command(0x80, 0x0406, false), 0x0402);
+    // Bridges keep theirs (they forward, the endpoints below them master)
+    assert_eq!(restore_command(0x01, 0x0007, false), 0x0007);
+}
+
+#[test]
+fn msix_save_limits() {
+    assert_eq!(msix_kept(8, Some(0xFEB0_0000)), (8, 0, false));
+    assert_eq!(msix_kept(64, Some(0xFEB0_0000)), (32, 32, false));
+    assert_eq!(msix_kept(16, Some(0x1_0000_0000)), (0, 16, true));
+    assert_eq!(msix_kept(4, None), (0, 4, true));
+}
+
+#[test]
+fn flush_fail_and_lock_words() {
+    let o = SleepOptions::parse(b"flushfail=ahci_driver unlocked fail=usb_driver");
+    assert_eq!(o.flush_fail.as_deref(), Some("ahci_driver"));
+    assert!(o.unlocked);
+    assert_eq!(o.unknown, 0);
+    assert_eq!(suspend_test_code(&o, "usb_driver"), 1);
+    assert_eq!(suspend_test_code(&o, "ahci_driver"), 2);
+    assert_eq!(suspend_test_code(&o, "net_driver"), 0);
+    let p = SleepOptions::parse(b"nos3");
+    assert!(!p.unlocked && p.flush_fail.is_none());
+}

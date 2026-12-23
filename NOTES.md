@@ -1025,3 +1025,22 @@ Suspend to RAM (ACPI S3) and idle blanking (wave 26, group 26-P). Design and res
     `70-hydra-power.rules`: `suspend-multiple-sessions` for the local administrator.
   - `tools/services/install-services.sh`: `powerdevil` (powerdevil + upower).
 - New: `src/arch/sleep.rs`, `tests/host-w26-p`, `tests/sleep/`, `docs/sleep-power.md`.
+- Review 1 (shared files):
+  - `src/ipc/protocol.rs`: `LX_TIMER_ARM_CLOCK` (4: a server timer that also fires when the
+    clock was set); `LxVvar.slept_ns` appended (the vDSO page; `CLOCK_BOOTTIME`).
+  - `src/arch/vdso.rs` + `userland/vdso/vdso.c` (rebuilt `vdso.so`): `slept_ns`;
+    `CLOCK_BOOTTIME`/`_ALARM` = monotonic + slept.
+  - `src/compat/linux/mod.rs`: `clock_gettime` 7/9 count the sleep. `process.rs`:
+    `clock_nanosleep` REALTIME-absolute and BOOTTIME follow their clock
+    (`sleep_until_clock`). `ptimer.rs`: `Base`, `base_now`, `mono_deadline`, `CLOCK_SET`,
+    `clock_was_set` (absolute wall-clock and boot-time POSIX timers recomputed). `extra.rs`:
+    `clock_was_set` after every `rtc::set_now`.
+  - `src/lx/timer.rs`: `on_clock` set, `clock_was_set` (fires those timers now).
+  - `userland/drivers/lx-ipc/src/timerfd.rs`: own-clock targets, `TFD_TIMER_CANCEL_ON_SET`.
+  - `src/arch/rtc.rs`: `slept_ns`, `boot_ns`, `wall_now_ns`. `src/arch/power.rs`:
+    `going_down`. `src/video/console.rs`: `blank_for_sleep`. `src/ipc/screen.rs`:
+    `redraw_after_sleep(repaint)` bumps the generation only (no console in between).
+  - Host crate stubs: `tests/host` and `tests/host-t31` (`rtc::slept_ns`), `tests/host-t27`
+    (`rtc::wall_now_ns`/`boot_ns`, `lx::timer::clock_was_set`), `tests/host-t29` (`rtc`,
+    `ptimer::{Base, base_now, mono_deadline, CLOCK_SET, clock_was_set}`).
+  - New: `tests/hydra-logind/` (C tests of the sleep logic), `tests/sleep/w26p-clock.c`.

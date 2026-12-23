@@ -184,8 +184,20 @@ fn remove_stick_prompt(restart: bool) {
 /// before it ends every process): the shutdown screen shows now, not after the desktop's
 /// last (black) pictures.
 pub fn announce(restart: bool) {
+    GOING_DOWN.store(true, Ordering::SeqCst); // w26-p: no sleep from now on
     farewell(if restart { "Restarting" } else { "Shutting down" }, true);
 }
+
+// w26-p begin
+/// A shutdown or restart was announced ([`announce`]).
+static GOING_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the machine is shutting down or restarting (announced, or the final pool commit
+/// started): a suspend to RAM is refused then (`arch::sleep`).
+pub fn going_down() -> bool {
+    GOING_DOWN.load(Ordering::SeqCst) || COMMIT_STARTED.load(Ordering::SeqCst)
+}
+// w26-p end
 
 /// The shutdown screen (`video::splash::shutdown_screen`): the Hydra logo with `text` under
 /// it instead of the text console, when the boot showed the logo. A desktop session gives

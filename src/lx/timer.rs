@@ -18,7 +18,7 @@ use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
-use crate::ipc::protocol::{LX_NOTE_TIMER, LX_TIMER_ARM, LX_TIMER_CANCEL, LX_TIMER_NOW, LX_TIMER_VVAR};
+use crate::ipc::protocol::{LX_NOTE_TIMER, LX_TIMER_ARM, LX_TIMER_ARM_CLOCK, LX_TIMER_CANCEL, LX_TIMER_NOW, LX_TIMER_VVAR};
 
 const EINVAL: i64 = -22;
 const ENOSPC: i64 = -28;
@@ -32,9 +32,11 @@ const MAX_TIMERS: usize = 8192;
 struct Timers {
     by_time: BTreeMap<(u64, u8, u64), ()>,
     by_cookie: BTreeMap<(u8, u64), u64>,
+    /// w26-p: the timers armed with [`LX_TIMER_ARM_CLOCK`] (they fire when the clock was set).
+    on_clock: BTreeMap<(u8, u64), ()>,
 }
 
-static TIMERS: Mutex<Timers> = Mutex::new(Timers { by_time: BTreeMap::new(), by_cookie: BTreeMap::new() });
+static TIMERS: Mutex<Timers> = Mutex::new(Timers { by_time: BTreeMap::new(), by_cookie: BTreeMap::new(), on_clock: BTreeMap::new() });
 /// The earliest deadline (`u64::MAX`: none): all a tick looks at.
 static NEXT: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -53,7 +55,7 @@ pub fn sys_timer(op: u64, cookie: u64, ns: u64) -> i64 {
         Err(e) => return e,
     };
     match op {
-        LX_TIMER_ARM => with(|t| {
+        LX_TIMER_ARM | LX_TIMER_ARM_CLOCK => with(|t| {
             if let Some(old) = t.by_cookie.insert((h, cookie), ns) {
                 t.by_time.remove(&(old, h, cookie));
             } else if t.by_cookie.len() > MAX_TIMERS {
@@ -61,6 +63,11 @@ pub fn sys_timer(op: u64, cookie: u64, ns: u64) -> i64 {
                 return ENOSPC;
             }
             t.by_time.insert((ns, h, cookie), ());
+            if op == LX_TIMER_ARM_CLOCK {
+                t.on_clock.insert((h, cookie), ());
+            } else {
+                t.on_clock.remove(&(h, cookie));
+            }
             set_next(t);
             0
         }),
@@ -69,6 +76,7 @@ pub fn sys_timer(op: u64, cookie: u64, ns: u64) -> i64 {
                 t.by_time.remove(&(old, h, cookie));
                 set_next(t);
             }
+            t.on_clock.remove(&(h, cookie));
             0
         }),
         LX_TIMER_NOW => crate::arch::pit::now_ns() as i64,
@@ -114,6 +122,7 @@ pub fn fire() -> bool {
         }
         t.by_time.remove(&(at, h, cookie));
         t.by_cookie.remove(&(h, cookie));
+        t.on_clock.remove(&(h, cookie));
         if let Some(x) = super::svc::host(h) {
             super::note_quiet_to(x, LX_NOTE_TIMER, cookie, at, 0);
             hosts |= 1 << h;
@@ -137,9 +146,33 @@ pub(super) fn clear(h: u8) {
     with(|t| {
         t.by_time.retain(|k, _| k.1 != h);
         t.by_cookie.retain(|k, _| k.0 != h);
+        t.on_clock.retain(|k, _| k.0 != h);
         set_next(t);
     });
 }
+
+// w26-p begin
+/// The wall clock was set or the machine woke (`compat::linux::ptimer::clock_was_set`):
+/// every timer armed with [`LX_TIMER_ARM_CLOCK`] fires now (its server works the deadline
+/// out again and arms it anew).
+pub fn clock_was_set() {
+    let now = crate::arch::pit::now_ns();
+    with(|t| {
+        let keys: alloc::vec::Vec<(u8, u64)> = t.on_clock.keys().copied().collect();
+        for (h, cookie) in keys {
+            if let Some(old) = t.by_cookie.insert((h, cookie), now) {
+                t.by_time.remove(&(old, h, cookie));
+            }
+            t.by_time.insert((now, h, cookie), ());
+        }
+        set_next(t);
+    });
+    // (posted at once, as a tick would: interrupts off)
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        fire();
+    });
+}
+// w26-p end
 
 // Host tests (test wave, Group 30): tests/host-t30 compiles this file with them
 #[cfg(test)]

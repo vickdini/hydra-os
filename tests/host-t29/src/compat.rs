@@ -279,6 +279,28 @@ pub mod linux_host {
     }
     pub mod ptimer {
         pub const SI_TIMER: i32 = -2;
+        /// *stub* w26-p: the clocks that can jump (`clock_nanosleep` on them is not tested here).
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        pub enum Base {
+            Wall,
+            Boot,
+        }
+        pub fn base_now(b: Base) -> i128 {
+            match b {
+                Base::Wall => {
+                    let (s, ns) = crate::fake::rtc_now();
+                    s as i128 * 1_000_000_000 + ns as i128
+                }
+                Base::Boot => crate::fake::now_ns() as i128,
+            }
+        }
+        pub fn mono_deadline(b: Base, target: i128) -> u64 {
+            let now = crate::fake::now_ns();
+            let left = target - base_now(b);
+            if left <= 0 { now } else { now + left as u64 }
+        }
+        pub static CLOCK_SET: crate::task::wait::WaitQueue = crate::task::wait::WaitQueue::new();
+        crate::stub!(pub fn clock_was_set() as "ptimer::clock_was_set");
         crate::stub!(pub fn forget_process(pid: u64) as "ptimer::forget_process");
         pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             crate::fake::opt("ptimer::dispatch", num)

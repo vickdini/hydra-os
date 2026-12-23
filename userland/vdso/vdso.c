@@ -27,6 +27,7 @@ struct vvar {
     volatile u64 base_tsc;  // time stamp counter at the anchor
     volatile u64 mult;      // nanoseconds per cycle, 32.32 fixed point (0: not measured yet)
     volatile i64 wall_ns;   // nanoseconds of the wall clock at boot (plus adjustments)
+    volatile u64 slept_ns;  // w26-p: time asleep (S3) since boot: BOOTTIME = since boot + this
 };
 
 extern const char __ehdr_start[] __attribute__((visibility("hidden")));
@@ -48,7 +49,7 @@ static inline long sys2(long nr, long a, long b) {
 }
 
 // Nanoseconds since boot and the wall clock's base, read consistently
-static void now(u64 *mono, i64 *wall) {
+static void now3(u64 *mono, i64 *wall, u64 *slept) {
     const struct vvar *v = vvar();
     for (;;) {
         u64 s = v->seq;
@@ -59,6 +60,7 @@ static void now(u64 *mono, i64 *wall) {
         __asm__ volatile("" ::: "memory");
         u64 base = v->base_ns, frac = v->base_frac, base_tsc = v->base_tsc, mult = v->mult;
         i64 w = v->wall_ns;
+        u64 sl = v->slept_ns;
         u64 tsc = rdtsc();
         __asm__ volatile("" ::: "memory");
         if (v->seq != s) continue;
@@ -71,16 +73,24 @@ static void now(u64 *mono, i64 *wall) {
             *mono = base + (u64)(total >> 32);
         }
         *wall = w;
+        *slept = sl;
         return;
     }
 }
 
-// CLOCK_REALTIME, _COARSE, _ALARM, TAI: the wall clock; MONOTONIC, _RAW, _COARSE, BOOTTIME,
-// BOOTTIME_ALARM: since boot (as the kernel's clock_gettime treats them)
+static void now(u64 *mono, i64 *wall) {
+    u64 slept;
+    now3(mono, wall, &slept);
+}
+
+// CLOCK_REALTIME, _COARSE, _ALARM, TAI: the wall clock; MONOTONIC, _RAW, _COARSE: since
+// boot; BOOTTIME, BOOTTIME_ALARM: since boot with the time asleep (as the kernel's
+// clock_gettime treats them)
 static int kind(int clk) {
     switch (clk) {
     case 0: case 5: case 8: case 11: return 1;
-    case 1: case 4: case 6: case 7: case 9: return 2;
+    case 1: case 4: case 6: return 2;
+    case 7: case 9: return 3;
     default: return 0;
     }
 }
@@ -88,10 +98,10 @@ static int kind(int clk) {
 int __vdso_clock_gettime(int clk, struct timespec_ *ts) {
     int k = kind(clk);
     if (k == 0 || ts == 0) return (int)sys2(228, clk, (long)ts);
-    u64 mono;
+    u64 mono, slept;
     i64 wall;
-    now(&mono, &wall);
-    i64 t = k == 1 ? wall + (i64)mono : (i64)mono;
+    now3(&mono, &wall, &slept);
+    i64 t = k == 1 ? wall + (i64)mono : k == 3 ? (i64)(mono + slept) : (i64)mono;
     if (t < 0) t = 0;
     ts->tv_sec = t / 1000000000;
     ts->tv_nsec = t % 1000000000;

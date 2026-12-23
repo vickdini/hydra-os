@@ -30,6 +30,8 @@ struct Vvar {
     base_tsc: u64,
     mult: u64,
     wall_ns: i64,
+    /// w26-p: the time asleep (S3) since boot: `CLOCK_BOOTTIME` = monotonic + this.
+    slept_ns: u64,
 }
 
 /// The [vvar] page and the image's pages, in that order.
@@ -125,6 +127,7 @@ pub fn publish() {
         core::ptr::write_volatile(&mut (*v).base_tsc, base_tsc);
         core::ptr::write_volatile(&mut (*v).mult, mult);
         core::ptr::write_volatile(&mut (*v).wall_ns, wall);
+        core::ptr::write_volatile(&mut (*v).slept_ns, crate::arch::rtc::slept_ns());
         core::sync::atomic::fence(Ordering::SeqCst);
         core::ptr::write_volatile(&mut (*v).seq, (seq | 1) + 1);
     }

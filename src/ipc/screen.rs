@@ -269,15 +269,22 @@ fn igfx_to_console() {
 // wave14 GI end
 
 // w26-p begin
-/// After a wake from S3: the screen's memory may have lost the picture (QEMU's VGA memory is
-/// reset; a GPU's scan-out was set again): a session that shows is hidden and shown again,
-/// as the hot keys do, so that the display service draws the whole picture again.
-pub fn redraw_after_sleep() -> bool {
-    if STATE.load(Ordering::Acquire) != SCREEN_SHOWN {
+/// After a wake from S3: the screen's memory was blanked before the sleep (and QEMU's VGA
+/// memory is reset; a GPU's scan-out was set again). A session that shows is asked to draw
+/// its whole picture again: the state stays "shown" and only the generation moves on (the
+/// display service repaints on every generation, `kms::state_changed`), so the console is
+/// never put on the screen of a locked machine. `repaint` false (the screen locker had not
+/// confirmed the lock before the sleep): nothing is asked, the screen stays black until the
+/// session's next picture.
+pub fn redraw_after_sleep(repaint: bool) -> bool {
+    if STATE.load(Ordering::Acquire) != SCREEN_SHOWN || !repaint {
         return false;
     }
-    apply(Event::Hide);
-    apply(Event::Show) == SCREEN_SHOWN
+    let _inner = INNER.lock();
+    let g = GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    status_set(SCREEN_ST_GEN, g as u32);
+    WAITQ.wake_all();
+    true
 }
 // w26-p end
 

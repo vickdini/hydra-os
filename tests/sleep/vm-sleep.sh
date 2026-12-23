@@ -10,7 +10,13 @@
 #           `suspend` + system_wakeup; after each: a file written and synced on the pool,
 #           `ping 10.0.2.2`, the USB stick listed (`usbdisk list`), typing (the USB keyboard)
 #   fault   the Hydra shell: `suspend fail=ahci_driver` (the driver refuses: the sleep is
-#           given up, everything runs on), then one good cycle
+#           given up, everything runs on), `suspend fail=usb_driver` (a second driver),
+#           `suspend flushfail=ahci_driver` (a disk's cache flush fails: given up too), then
+#           one good cycle
+#   clock   the Hydra shell: tests/sleep/w26p-clock (static) arms wall-clock and boot-time
+#           timers 45 s ahead; the guest sleeps 30 s (WAKE_DELAY); each must fire at its
+#           wall time (late_ms within 2 s), the CANCEL_ON_SET timerfd gets ECANCELED, the
+#           monotonic one fires ~30 s late (it does not count the sleep)
 #   iommu   the shell mode's cycles (2) with QEMU's VT-d IOMMU (DMA remapping on: the
 #           IOMMU's tables are set again at the wake)
 #   kde     SDDM login into KDE; CYCLES cycles, alternately from KDE (login1 Suspend from the
@@ -36,6 +42,8 @@ rm -rf $D
 mkdir -p $D/www
 cp "$TREE/dist/x86_64/kernel.iso" $D/kernel.iso
 cp "$TREE/tests/sleep/vm-guest.sh" $D/www/
+gcc -O2 -static -pthread -o $D/www/w26p-clock "$TREE/tests/sleep/w26p-clock.c" -lrt || echo "w26p-clock not built"
+WAKE_DELAY=${WAKE_DELAY:-3}
 chroot $R qemu-img create -q -f raw /tmp/$TAG/stick.img 64M
 [ "${KEEP_OVERLAY:-0}" = 1 ] && [ -e $R/root/pool/$TAG.qcow2 ] ||
     { rm -f $R/root/pool/$TAG.qcow2; chroot $R qemu-img create -q -f qcow2 -F qcow2 -b /root/pool/hydrapool.qcow2 /root/pool/$TAG.qcow2; }
@@ -105,7 +113,7 @@ wake_after_sleep() { # $1 ms when the suspend was asked
         sleep 0.25
     done
     [ $t_s = 0 ] && { W "  guest never reached S3 (status $st)"; return 1; }
-    sleep 3
+    sleep $WAKE_DELAY
     local t_w=$(now_ms)
     step '?{"execute":"system_wakeup"}' >/dev/null
     echo "$((t_s - $1)) $t_w"
@@ -194,7 +202,41 @@ for mode in "$@"; do
         st=$(qstatus)
         since $m | grep -aq 'ABORTED: ahci_driver' && [ "$st" = running ] && W "fault: aborted cleanly (status $st)" || W "fault: NOT aborted as expected (status $st)"
         shell_checks 0 && W "fault: everything works after the abort"
+        # review 1: a second driver refuses (xHCI), and a disk's cache flush fails
+        for t in "fail=usb_driver usb_driver" "flushfail=ahci_driver ahci_driver"; do
+            m=$(size)
+            step "suspend ${t% *}" >/dev/null
+            wait_log '\[\*\] Resumed|Suspend failed|error' 120 $m
+            since $m | grep -a 'ABORTED\|refused\|flush' | sed 's/.*\(\[sleep\]\|\[ahci\|\[usb\)/\1/' | head -4 | tee -a $SUMMARY
+            st=$(qstatus)
+            since $m | grep -aq "ABORTED: ${t#* } did not suspend" && [ "$st" = running ] && W "fault ${t% *}: aborted cleanly (status $st)" || W "fault ${t% *}: NOT aborted as expected (status $st)"
+            shell_checks 0 && W "fault ${t% *}: everything works after the abort"
+        done
         shell_cycle 1 "" && W "fault: a good cycle after the abort: ok"
+        ;;
+    clock)
+        shell_boot clock || continue
+        step "linux chroot /ubuntu /bin/sh -c 'curl -s http://10.0.2.2:$PORT/w26p-clock -o /tmp/w26p-clock && chmod +x /tmp/w26p-clock && (nohup /tmp/w26p-clock 45 60 >/tmp/w26p-clock.out 2>&1 &)'" "~3" >/dev/null
+        WAKE_DELAY=30
+        shell_cycle 1 ""
+        WAKE_DELAY=3
+        # (T is 45 s after the start; the program ends 60 s after its last timer)
+        sleep 40
+        m=$(size)
+        step "linux chroot /ubuntu /bin/cat /tmp/w26p-clock.out" >/dev/null
+        wait_log 'W26PCLK done|W26PCLK cancel' 90 $m
+        sleep 2
+        since $m | grep -a '^W26PCLK' | sed 's/^/W26P   /' | tee -a $SUMMARY
+        out=$(since $m | grep -a '^W26PCLK')
+        ok=1
+        for n in nanosleep ptimer timerfd boottime; do
+            l=$(echo "$out" | grep "W26PCLK $n " | head -1 | sed -n 's/.*late_ms=\(-*[0-9]*\).*/\1/p')
+            if [ -n "$l" ] && [ "$l" -ge -50 ] && [ "$l" -le 2000 ]; then W "  $n: on time ($l ms)"; else W "  $n: NOT on time (${l:-no line})"; ok=0; fi
+        done
+        echo "$out" | grep -q "W26PCLK cancel .*Operation canceled" && W "  cancel: ECANCELED" || { W "  cancel: no ECANCELED"; ok=0; }
+        l=$(echo "$out" | grep "W26PCLK monotonic " | sed -n 's/.*late_ms=\([0-9]*\).*/\1/p')
+        W "  monotonic: ${l:-?} ms after T (the time asleep is not counted)"
+        W "clock: $([ $ok = 1 ] && echo PASS || echo FAIL)"
         ;;
     kde)
         start_vm kde "--no-cancel --login="

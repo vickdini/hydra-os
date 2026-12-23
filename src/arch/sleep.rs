@@ -91,6 +91,11 @@ pub fn suspend(options: &[u8]) -> i64 {
     if opts.probe {
         return if unsupported().is_none() || opts.no_s3 { 0 } else { EOPNOTSUPP };
     }
+    // (review 1: never while the machine shuts down or restarts; one sleep at a time)
+    if super::power::going_down() {
+        crate::kprintln!("[sleep] refused: a shutdown or restart is in progress");
+        return EBUSY;
+    }
     if BUSY.swap(true, Ordering::SeqCst) {
         return EBUSY;
     }
@@ -168,8 +173,8 @@ fn drives_dma(name: &str) -> bool {
 }
 
 /// Tells one driver to suspend (`fail`: the test switch, it must refuse).
-fn suspend_driver(endpoint: u32, fail: bool) -> DriverAnswer {
-    let msg = crate::ipc::Message::with_args(MSG_POWER_SUSPEND, [fail as u64, 0, 0, 0]);
+fn suspend_driver(endpoint: u32, test: u64) -> DriverAnswer {
+    let msg = crate::ipc::Message::with_args(MSG_POWER_SUSPEND, [test, 0, 0, 0]);
     match crate::ipc::service::call_once_mode(endpoint, msg, 1500, crate::ipc::service::CallMode::Queued) {
         Ok(r) if r.label == MSG_POWER_REPLY => {
             if r.args[0] == 0 {
@@ -231,9 +236,10 @@ fn run(opts: &SleepOptions) -> i64 {
         return EOPNOTSUPP;
     }
     crate::kprintln!(
-        "[sleep] suspending to RAM{}{}",
+        "[sleep] suspending to RAM{}{}{}",
         if opts.no_s3 { " (test: everything but S3)" } else { "" },
-        opts.fail.as_deref().map_or(String::new(), |f| alloc::format!(" (test: {} refuses)", f))
+        opts.fail.as_deref().map_or(String::new(), |f| alloc::format!(" (test: {} refuses)", f)),
+        opts.flush_fail.as_deref().map_or(String::new(), |f| alloc::format!(" (test: {}'s flush fails)", f))
     );
     crate::task::supervisor::SLEEP_HOLD.store(true, Ordering::SeqCst);
     // 1. The pool
@@ -250,9 +256,9 @@ fn run(opts: &SleepOptions) -> i64 {
     let mut done: Vec<(&'static str, u32, DriverAnswer)> = Vec::new();
     for i in acpi_s5::suspend_order(&names) {
         let (name, ep, _) = drivers[i];
-        let fail = opts.fail.as_deref() == Some(name);
+        let test = acpi_s5::suspend_test_code(opts, name);
         let t1 = super::pit::now_ns();
-        let ans = suspend_driver(ep, fail);
+        let ans = suspend_driver(ep, test);
         crate::kprintln!("[sleep] suspend {}: {:?} ({} ms)", name, ans, ms_since(t1));
         if !acpi_s5::sleep_goes_on(ans, drives_dma(name)) {
             crate::kprintln!("[sleep] ABORTED: {} did not suspend ({:?}); resuming the others", name, ans);
@@ -293,8 +299,15 @@ fn run(opts: &SleepOptions) -> i64 {
     // 6. The drivers again
     resume_drivers(&done, slept);
     // 7. The desktop's picture again (the display's memory may be blank after S3)
-    if slept && crate::ipc::screen::redraw_after_sleep() {
+    if slept && crate::ipc::screen::redraw_after_sleep(!opts.unlocked) {
         crate::kprintln!("[sleep] the desktop draws its picture again");
+    } else if slept && opts.unlocked {
+        crate::kprintln!("[sleep] the screen locker had not locked: the screen stays black until the session draws");
+    }
+    // The wall clock and CLOCK_BOOTTIME moved on: timers on them work their deadlines out
+    // again (absolute wall-clock timers, timerfds, sleeps)
+    if slept {
+        crate::compat::linux::ptimer::clock_was_set();
     }
     crate::kprintln!(
         "[sleep] {} {}: to sleep {} ms (pool commit {} ms, drivers {} ms, CPUs parked {} ms, platform {} ms); firmware's wake {} ms, back in {} ms (platform {} ms, {} CPU(s) started); asleep {} s{}",
@@ -346,6 +359,8 @@ struct PciSaved {
     cfg: [u32; 64],
     /// Its MSI-X table's first entries (address, 16 bytes each) when it is below 4 GiB.
     msix: Option<(u64, Vec<[u32; 4]>)>,
+    /// MSI-X entries not saved (past the first 32, or the whole table out of reach).
+    msix_skipped: usize,
 }
 
 impl PciSaved {
@@ -392,8 +407,13 @@ fn pci_save() -> Vec<PciSaved> {
                     *c = pci_read_u32(bus, dev, func, (i * 4) as u8);
                 }
                 let header = (cfg[3] >> 16) as u8;
-                let msix = cap_in(&cfg, 0x11).and_then(|c| msix_table_save(&cfg, c));
-                out.push(PciSaved { bus, dev, func, header, cfg, msix });
+                let cap = cap_in(&cfg, 0x11);
+                let msix = cap.and_then(|c| msix_table_save(&cfg, c));
+                let msix_skipped = cap.map_or(0, |c| {
+                    let count = ((cfg[c as usize / 4] >> 16) & 0x7FF) as usize + 1;
+                    count - msix.as_ref().map_or(0, |m| m.1.len())
+                });
+                out.push(PciSaved { bus, dev, func, header, cfg, msix, msix_skipped });
             }
         }
     }
@@ -449,7 +469,7 @@ fn pci_quiesce(saved: &[PciSaved]) -> usize {
 /// power state D0, the header (BARs, windows, bus numbers), PCI Express control, MSI and
 /// MSI-X, the command register last. Returns how many functions had lost their
 /// configuration (a BAR or the command register differed).
-fn pci_restore(saved: &[PciSaved]) -> usize {
+fn pci_restore(saved: &[PciSaved], iommu_ok: bool) -> usize {
     use super::pci::{pci_read_u16, pci_read_u32, pci_write_u16, pci_write_u32};
     let mut order: Vec<&PciSaved> = saved.iter().collect();
     order.sort_by_key(|f| (f.header & 0x7F != 1, f.bus, f.dev, f.func));
@@ -501,8 +521,9 @@ fn pci_restore(saved: &[PciSaved]) -> usize {
             }
             pci_write_u16(b, d, fu, m + 2, ctrl);
         }
-        // The command register (memory decoding on) before the MSI-X table is written
-        pci_write_u16(b, d, fu, 0x04, f.cfg[1] as u16);
+        // The command register (memory decoding on) before the MSI-X table is written;
+        // bus mastering only with the IOMMU back (review 1)
+        pci_write_u16(b, d, fu, 0x04, acpi_s5::restore_command(f.header, f.cfg[1] as u16, iommu_ok));
         if let Some(x) = cap_in(&f.cfg, 0x11) {
             let ctrl = f.u16_at(x + 2);
             // Function mask on while the entries are written, then the saved control
@@ -813,7 +834,13 @@ extern "sysv64" fn s3_enter(arg: u64) {
             ca.write(va);
         }
     }
-    delay_ms(3000);
+    // Still here: the firmware did not sleep. Given up after 1 s (interrupts are off: the
+    // hardware watchdog is fed meanwhile, its feeder task cannot run)
+    let end = super::pit::now_ns() + 1_000_000_000;
+    while super::pit::now_ns() < end {
+        super::tco::feed();
+        delay_ms(50);
+    }
 }
 
 /// The platform part of the sleep (interrupts off): saves, sleeps (unless `no_s3`),
@@ -821,6 +848,12 @@ extern "sysv64" fn s3_enter(arg: u64) {
 fn platform_sleep(acpi: Option<(acpi_s5::Fadt, Option<(u8, u8)>, acpi_s5::SleepRegs, bool)>, no_s3: bool, stat: &mut PlatformStat) -> bool {
     use x86_64::instructions::port::Port;
     let t0 = super::pit::now_ns();
+    let sci = acpi.as_ref().map_or(u16::MAX, |a| a.2.sci_int);
+    // The screen black before S3 (review 1): it wakes showing nothing of the session; the
+    // picture comes back when the session draws again (`screen::redraw_after_sleep`)
+    if !no_s3 && !crate::video::console::blank_for_sleep() {
+        let _ = core::fmt::Write::write_str(&mut crate::arch::raw_serial::RawSerial, "[sleep] the screen could not be blanked (console busy)\n");
+    }
     let rtc_before = super::rtc::cmos_seconds();
     let pic = unsafe { [Port::<u8>::new(0x21).read(), Port::<u8>::new(0xA1).read(), Port::<u8>::new(0x4D0).read(), Port::<u8>::new(0x4D1).read()] };
     let lapic = super::smp::lapic_save();
@@ -853,14 +886,20 @@ fn platform_sleep(acpi: Option<(acpi_s5::Fadt, Option<(u8, u8)>, acpi_s5::SleepR
                         }
                         // General-purpose event status cleared (their enables stay as the
                         // firmware set them: no AML says which ones wake)
-                        for i in 0..(regs.gpe0_len as u16 / 2) {
-                            if regs.gpe0 != 0 {
-                                Port::<u8>::new(regs.gpe0 + i).write(0xFF);
+                        for (port, n) in acpi_s5::gpe_status_ports(&regs) {
+                            for i in 0..n {
+                                Port::<u8>::new(port + i).write(0xFF);
                             }
                         }
                     }
                     stat.save_ms = ms_since(t0);
-                    crate::kprintln!("[sleep] entering S3 (SLP_TYP {}/{}, {} PCI functions saved, {} stopped, waking vector {:#x})", a, b, pci.len(), stopped, vector);
+                    let (facs_ver, facs_flags) = unsafe { (core::ptr::read_volatile((regs.facs + 32) as *const u8), core::ptr::read_volatile((regs.facs + 20) as *const u32)) };
+                    let skipped: usize = pci.iter().map(|f| f.msix_skipped).sum();
+                    let skipped_fns = pci.iter().filter(|f| f.msix_skipped > 0).count();
+                    crate::kprintln!(
+                        "[sleep] entering S3 (SLP_TYP {}/{}, {} PCI functions saved, {} stopped, waking vector {:#x}; FACS version {} flags {:#x}; MSI-X entries not saved: {} in {} function(s))",
+                        a, b, pci.len(), stopped, vector, facs_ver, facs_flags, skipped, skipped_fns
+                    );
                     let ns_before = super::pit::now_ns();
                     let woke = unsafe { hydra_s3_save(ctx, s3_enter, pack(f.pm1a_cnt, f.pm1b_cnt, a, b)) };
                     if woke == 1 {
@@ -868,6 +907,10 @@ fn platform_sleep(acpi: Option<(acpi_s5::Fadt, Option<(u8, u8)>, acpi_s5::SleepR
                         // The local APICs are in xAPIC mode again; the boot processor's
                         // registers come back before anything sends an IPI
                         super::smp::after_wake_bsp(lapic);
+                        // The boot CPU's MTRRs as before, should the firmware have set others
+                        if super::smp::apply_mtrrs() {
+                            problems.push_str("the boot CPU's MTRRs differed after the wake: set again; ");
+                        }
                         super::pit::resume_clock(ns_before);
                         let (_, _, _, mult) = super::pit::clock_state();
                         stat.firmware_ms = ((ctx.tsc_at_wake as u128 * mult as u128) >> 32) as u64 / 1_000_000;
@@ -882,6 +925,16 @@ fn platform_sleep(acpi: Option<(acpi_s5::Fadt, Option<(u8, u8)>, acpi_s5::SleepR
                             // trapped writes in the VM)
                             by_button = s & acpi_s5::PM1_PWRBTN != 0;
                             unsafe { Port::<u16>::new(sts).write(acpi_s5::PM1_STS_CLEAR) };
+                        }
+                        // PM1b and the general-purpose events' status cleared too (wake
+                        // events that would otherwise stay pending)
+                        if let Some((sts, _)) = acpi_s5::pm1_status_enable(regs.pm1b_evt, regs.pm1_evt_len) {
+                            unsafe { Port::<u16>::new(sts).write(acpi_s5::PM1_STS_CLEAR) };
+                        }
+                        for (port, n) in acpi_s5::gpe_status_ports(&regs) {
+                            for i in 0..n {
+                                unsafe { Port::<u8>::new(port + i).write(0xFF) };
+                            }
                         }
                     } else {
                         problems.push_str("the machine did not go to sleep (PM1 control written); ");
@@ -908,15 +961,24 @@ fn platform_sleep(acpi: Option<(acpi_s5::Fadt, Option<(u8, u8)>, acpi_s5::SleepR
         stat.asleep_s = rtc_after.saturating_sub(rtc_before);
         super::rtc::after_sleep(step);
     }
+    // (the SCI's line stays masked: no AML answers it)
+    let (m0, m1) = if slept { acpi_s5::pic_masks_after_wake(pic[0], pic[1], sci) } else { (pic[0], pic[1]) };
     unsafe {
-        Port::<u8>::new(0x21).write(pic[0]);
-        Port::<u8>::new(0xA1).write(pic[1]);
+        Port::<u8>::new(0x21).write(m0);
+        Port::<u8>::new(0xA1).write(m1);
     }
-    let lost = pci_restore(&pci);
+    // The IOMMU before PCI turns bus mastering on again (review 1): if it does not come
+    // back, no device masters the bus (never DMA without translation)
+    let mut iommu_ok = true;
     if slept {
         if let Err(e) = super::iommu::resume() {
-            problems.push_str(&alloc::format!("IOMMU: {}; ", e));
+            iommu_ok = false;
+            problems.push_str(&alloc::format!("IOMMU: {} (bus mastering left OFF on every device); ", e));
+            let _ = core::fmt::Write::write_fmt(&mut crate::arch::raw_serial::RawSerial, format_args!("[sleep] IOMMU did not resume: {}: bus mastering stays off\n", e));
         }
+    }
+    let lost = pci_restore(&pci, iommu_ok);
+    if slept {
         if let Some(r) = &dispi {
             bochs_restore(r);
             let now = [dispi_read(1), dispi_read(2), dispi_read(3), dispi_read(4)];

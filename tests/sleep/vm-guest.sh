@@ -113,7 +113,29 @@ for c in $(seq "$N"); do
     say "cycle $c: $([ $ok = 1 ] && echo PASS || echo FAIL)"
     sleep 5
 done
-rm -f /var/tmp/w26p-* /tmp/w26p-mon
+# Review 1: two Suspend calls at once make one sleep (the second: OperationInProgress), and
+# one right after the wake none
+say "double: two Suspend calls at once"
+timeout 150 dbus-monitor --system "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'" >/tmp/w26p-mon 2>&1 &
+MON=$!
+sleep 1
+as_user dbus-send $L1 /org/freedesktop/login1 org.freedesktop.login1.Manager.Suspend boolean:true >/tmp/w26p-s1 2>&1 &
+S1=$!
+as_user dbus-send $L1 /org/freedesktop/login1 org.freedesktop.login1.Manager.Suspend boolean:true >/tmp/w26p-s2 2>&1
+wait $S1
+back=0
+for _ in $(seq 240); do
+    grep -A1 'member=PrepareForSleep' /tmp/w26p-mon | grep -q 'boolean false' && { back=1; break; }
+    sleep 0.25
+done
+r3=$(as_user dbus-send $L1 /org/freedesktop/login1 org.freedesktop.login1.Manager.Suspend boolean:true 2>&1 | tr '\n' ' ')
+sleep 12
+kill $MON 2>/dev/null
+starts=$(grep -A1 'member=PrepareForSleep' /tmp/w26p-mon | grep -c 'boolean true')
+busy=$(cat /tmp/w26p-s1 /tmp/w26p-s2 | grep -c OperationInProgress)
+say "  back: $back; PrepareForSleep(true) seen $starts time(s); OperationInProgress answers: $busy of 2; right after the wake: $(echo "$r3" | grep -o 'OperationInProgress\|method return' | head -1)"
+if [ $back = 1 ] && [ "$starts" = 1 ] && [ "$busy" = 1 ] && echo "$r3" | grep -q OperationInProgress; then say "double: PASS"; else say "double: FAIL ($(cat /tmp/w26p-s1 /tmp/w26p-s2 | tr '\n' ' ' | cut -c1-200))"; fi
+rm -f /var/tmp/w26p-* /tmp/w26p-mon /tmp/w26p-s1 /tmp/w26p-s2
 [ -e /tmp/w26p-sdconf ] && mv /tmp/w26p-sdconf /etc/hydra/systemd-system.conf
 say "kde: $pass/$N cycles passed"
 host done

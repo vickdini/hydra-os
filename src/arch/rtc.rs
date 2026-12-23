@@ -201,8 +201,30 @@ pub fn cmos_seconds() -> u64 {
 
 /// After a wake: the wall clock moves on by `step_ns` (the time asleep, which the monotonic
 /// clock does not count).
+/// `CLOCK_BOOTTIME` counts it too ([`slept_ns`]). (Interrupts are off here: the timers that
+/// depend on the wall clock are moved later, by `compat::linux::ptimer::clock_was_set`.)
 pub fn after_sleep(step_ns: u64) {
     OFFSET_NS.fetch_add(step_ns.min(i64::MAX as u64) as i64, Ordering::Relaxed);
+    SLEPT_NS.fetch_add(step_ns, Ordering::Relaxed);
     crate::arch::vdso::publish();
+}
+
+/// The time spent in S3 since boot (ns): `CLOCK_BOOTTIME` = the monotonic clock + this.
+static SLEPT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// See [`SLEPT_NS`].
+pub fn slept_ns() -> u64 {
+    SLEPT_NS.load(Ordering::Relaxed)
+}
+
+/// `CLOCK_BOOTTIME` now (ns since boot, the time asleep included).
+pub fn boot_ns() -> u64 {
+    crate::arch::pit::now_ns() + slept_ns()
+}
+
+/// The wall clock now, in ns since the epoch.
+pub fn wall_now_ns() -> i128 {
+    let (s, ns) = now();
+    s as i128 * 1_000_000_000 + ns as i128
 }
 // w26-p end
