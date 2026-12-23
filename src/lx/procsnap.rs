@@ -647,7 +647,7 @@ pub mod glue {
         }
         // wave11 GP: the identity of one of the caller's descriptors (`d.ident[0]`)
         if sub == LX_PSNAP_IDENT {
-            return ident_of(client, d.ident[0], io);
+            return ident_of(client, d.ident[0], d.ident[1] == 1, io);
         }
         // wave13 GKW: the caller's working directory becomes a /proc directory
         if sub == crate::ipc::protocol::LX_PSNAP_CHDIR {
@@ -689,18 +689,30 @@ pub mod glue {
     // wave11 GP begin
     /// `LX_PSNAP_IDENT`: the identity, mode and shown path of thread `client`'s descriptor
     /// `fd`, written to lx-proc's `io`.
-    fn ident_of(client: u64, fd: u64, io: u64) -> i64 {
+    /// w26-k: `pool_too` (`ident[1]` 1): a working directory or descriptor of the pool
+    /// answers 1 with mode 0 and the path the kernel keeps for it (lx-proc names a /proc
+    /// mounted below it so: runc's re-open of `<rootfs>/proc` checks the path).
+    fn ident_of(client: u64, fd: u64, pool_too: bool, io: u64) -> i64 {
         let Some(fds) = crate::task::SCHEDULER.lock().with_task_mut(TaskId(client), |t| t.fds.clone()) else { return ESRCH };
         // wave13 GKW: AT_FDCWD: a working directory under /proc (by its path)
         if fd as i32 == -100 {
             let cwd = fds.lock().cwd_path.clone();
             if !crate::lx::fileh::pseudo_path(&cwd) {
+                if pool_too {
+                    let r = ident_out(io, [0; 4], 0, &cwd);
+                    return if r < 0 { r } else { 1 };
+                }
                 return ENOTDIR;
             }
             return ident_out(io, [0; 4], 0o040000, &cwd);
         }
         let dev = match fds.lock().get(fd as i32 as usize) {
             Some(FileDescriptor::Device(d)) if (fd as i32) >= 0 => d.clone(),
+            Some(FileDescriptor::Vnode(f)) if pool_too && (fd as i32) >= 0 => {
+                let p = f.lock().path.clone();
+                let r = ident_out(io, [0; 4], 0, &p);
+                return if r < 0 { r } else { 1 };
+            }
             Some(_) => return ENOTDIR,
             None => return EBADF,
         };

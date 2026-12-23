@@ -336,10 +336,51 @@ fn mount_shown(cx: &Cx) -> alloc::string::String {
                         return s;
                     }
                 }
+            } else if c.redir_tail > 0 {
+                // w26-k: a relative path that led into a /proc mount (openat(rootfd, "proc"),
+                // runc's re-open of its mount point): the base directory's path, then the path
+                if let Some(s) = relative_mount(cx, &p) {
+                    return s;
+                }
             }
         }
     }
     alloc::string::String::from("/proc")
+}
+
+/// w26-k: the mount point a relative path `p` of call `cx` names before its redirect tail,
+/// made absolute with the path of the call's base directory (`LX_PSNAP_IDENT` with
+/// `ident[1]` 1: a pool descriptor's or working directory's path); `None` when unknown.
+fn relative_mount(cx: &Cx, p: &[u8]) -> Option<alloc::string::String> {
+    let pre = p.get(..cx.c.redir_tail as usize)?;
+    let at_cwd = matches!(cx.nr, 4 | 6 | 21 | 89 | 2 | 137 | 191 | 192 | 194 | 195 | 80 | 83 | 84 | 85 | 87 | 90 | 92 | 94 | 76 | 132 | 133 | 235 | 188 | 189 | 197 | 198 | 88);
+    let dirfd = if at_cwd { (-100i64) as u64 } else if cx.nr == 266 { cx.args[1] } else { cx.args[0] };
+    let mut d = LxSnapIo::EMPTY;
+    d.ident[0] = dirfd;
+    d.ident[1] = 1;
+    if sys::lx_obj(LX_OBJ_PSNAP, cx.id, LX_PSNAP_IDENT, &mut d as *mut LxSnapIo as u64).ok()? != 1 {
+        return None;
+    }
+    let base = &d.name[..(d.name_len as usize).min(d.name.len())];
+    if base.first() != Some(&b'/') {
+        return None;
+    }
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for x in base.split(|&b| b == b'/').chain(pre.split(|&b| b == b'/')) {
+        match x {
+            b"" | b"." => {}
+            b".." => {
+                parts.pop();
+            }
+            x => parts.push(x),
+        }
+    }
+    let mut s = alloc::string::String::new();
+    for x in parts {
+        s.push('/');
+        s.push_str(&alloc::string::String::from_utf8_lossy(x));
+    }
+    (!s.is_empty()).then_some(s)
 }
 
 /// The kernel mechanism writes to `file` go to (`LX_PSNAP_W_*`; 0: none).

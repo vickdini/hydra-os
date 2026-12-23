@@ -1201,7 +1201,13 @@ fn open_path_once(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usiz
             Err(e) => return Err(e),
         }
     } else {
-        resolve(base, path, follow)?
+        match resolve(base, path, follow) {
+            Ok(i) => i,
+            // (w26-k: a named mount elsewhere than where Hydra serves it, below a tree the
+            // kernel's walk does not see: the served directory, `mount::served_node`)
+            Err(ENOENT) if abs != raw => super::mount::served_node(&abs).ok_or(ENOENT)?,
+            Err(e) => return Err(e),
+        }
     };
 
     let attr = ZfsClient::getattr(ino)?;

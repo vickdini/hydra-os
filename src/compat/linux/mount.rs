@@ -200,6 +200,20 @@ fn table(id: u64) -> Option<Arc<Mutex<MountNs>>> {
     NAMESPACES.lock().get(&id).cloned()
 }
 
+/// w26-k: the pool node of `served` (a path Hydra serves a named file system at, as
+/// [`canonical`] made it) in the system tree of the caller's mount namespace; `None` in the
+/// initial one or when there is none. An open of a devpts mounted below a container's /dev
+/// tmpfs (runc's re-open of `<rootfs>/dev/pts`) walked the tmpfs, which the kernel's walk
+/// does not see, and failed with ENOENT.
+pub fn served_node(served: &str) -> Option<u64> {
+    let id = current_ns_id();
+    if id == 0 {
+        return None;
+    }
+    let system_root = table(id)?.lock().system_root;
+    ZfsClient::resolve_in(system_root, system_root, served.as_bytes(), true).ok()
+}
+
 // (wave13 GKW: lookups in another process's root are the file service's: `lx::magic`)
 
 /// The base mount noted for this thread's next lookup.
