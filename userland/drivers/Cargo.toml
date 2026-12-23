@@ -29,6 +29,8 @@ members = ["hydra-rt", "ata-driver", "ahci-driver", "e1000-driver", "net-server"
     "wifi-rtw88",
     # w24-t: the Bluetooth service
     "bt-hci",
+    # w26-d: the USB printer class driver
+    "usb-printer",
     ]
 
 [workspace.dependencies]

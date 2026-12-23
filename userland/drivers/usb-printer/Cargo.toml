@@ -1,0 +1,8 @@
+[package]
+name = "usb-printer"
+version = "0.1.0"
+edition = "2021"
+description = "Hydra USB printer class driver (class 7) on usb-driver's device protocol"
+
+[dependencies]
+hydra-rt = { workspace = true }

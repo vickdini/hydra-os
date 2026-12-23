@@ -154,81 +154,54 @@ impl Interface {
         true
     }
 
-    /// Resolves the destination hardware MAC address for a target IPv4 address, routing via the default gateway if remote.
-    ///
-    /// First queries [`ARP_TABLE`]; on a cache miss, broadcasts an ARP Request and polls the NIC
-    /// for up to ~1500 ms waiting for a matching ARP Reply.
-    ///
-    /// # Arguments
-    /// - `target_ip`: Destination 4-byte IPv4 address to resolve.
-    ///
-    /// # Returns
-    /// `Ok([u8; 6])` containing the resolved next-hop hardware MAC address.
-    ///
-    /// # Errors
-    /// Returns `Err` if frame serialization/transmission fails or if the ARP request times out.
-    pub fn resolve_mac(&mut self, target_ip: [u8; 4]) -> Result<[u8; 6], &'static str> {
-        let next_hop_ip = if self.is_in_subnet(target_ip) {
+    /// The next hop for `target_ip` without a routing table's choice: the address itself
+    /// on the card's subnet, else the default gateway (none: the address itself).
+    fn next_hop_of(&self, target_ip: [u8; 4]) -> [u8; 4] {
+        if self.is_in_subnet(target_ip) {
             target_ip
         } else if self.gateway != [0, 0, 0, 0] {
             self.gateway
         } else {
             target_ip
-        };
-        self.resolve_next(next_hop_ip)
+        }
     }
 
-    /// w23-r: the MAC address of next hop `next_hop_ip` on this card (the routing table chose
-    /// it: a gateway, or the destination on the link). See [`Interface::resolve_mac`].
-    pub fn resolve_next(&mut self, next_hop_ip: [u8; 4]) -> Result<[u8; 6], &'static str> {
-        // 1. Check ARP cache table
+    /// w26-d review 1: sends Ethernet frame `frame` (its destination, bytes 0..6, not set yet)
+    /// to next hop `next_hop_ip`: at once when its MAC address is known; else the frame
+    /// waits in [`ARP_PENDING`] while an ARP request is out, and goes when the answer comes
+    /// (`answered_arp`); nothing waits here (before, the whole server polled the card for
+    /// the answer up to a second per send). An address that did not answer a moment ago
+    /// fails at once.
+    fn send_to_hop(&mut self, next_hop_ip: [u8; 4], frame: &mut [u8]) -> Result<(), &'static str> {
         if let Some(mac) = ARP_TABLE.lock().lookup_on(self.card, next_hop_ip) {
-            return Ok(mac);
+            frame[..6].copy_from_slice(&mac);
+            return nic::send_frame(self.card, frame);
         }
-
-        // 2. Broadcast ARP Request (frames queued before it go out first)
-        nic::flush(self.card);
+        let now = hydra_rt::sys::uptime_ticks();
+        if ARP_MISSES.lock().recent(self.card, next_hop_ip, now) {
+            return Err(ARP_FAILED);
+        }
         let mut arp_buf = [0u8; 28];
-        let arp_req = ArpPacket::new_request(self.mac, self.ip, next_hop_ip);
-        arp_req.serialize(&mut arp_buf)?;
-
+        ArpPacket::new_request(self.mac, self.ip, next_hop_ip).serialize(&mut arp_buf)?;
         let mut eth_buf = [0u8; 64];
-        let eth_len = EthernetFrame::serialize(
-            EthernetFrame::BROADCAST_MAC,
-            self.mac,
-            EtherType::Arp,
-            &arp_buf,
-            &mut eth_buf,
-        )?;
-
-        nic::send_frame(self.card, &eth_buf[..eth_len])?;
-        nic::flush(self.card);
-
-        // 3. Poll for incoming ARP Reply (frames that arrive meanwhile and are not the reply
-        // are dropped, as in the kernel's stack: their senders retransmit)
-        let mut rx_frame = [0u8; 1518];
-        for _ in 0..1500 {
-            if let Some(len) = nic::receive_one(self.card, &mut rx_frame) {
-                if let Some(frame) = EthernetFrame::parse(&rx_frame[..len]) {
-                    if frame.ethertype == EtherType::Arp {
-                        if let Some(arp) = ArpPacket::parse(frame.payload) {
-                            if arp.opcode == 2 && arp.sender_ip == next_hop_ip {
-                                ARP_TABLE.lock().insert_on(self.card, arp.sender_ip, arp.sender_mac);
-                                return Ok(arp.sender_mac);
-                            }
-                        }
-                    }
-                }
+        let eth_len = EthernetFrame::serialize(EthernetFrame::BROADCAST_MAC, self.mac, EtherType::Arp, &arp_buf, &mut eth_buf)?;
+        let q = ARP_PENDING.lock().queue(self.card, next_hop_ip, frame.to_vec(), &eth_buf[..eth_len], now, self.gateway);
+        match q {
+            crate::l2dst::Queued::Request => {
+                // (frames queued before it go out first)
+                nic::flush(self.card);
+                nic::send_frame(self.card, &eth_buf[..eth_len])?;
+                nic::flush(self.card);
+                Ok(())
             }
-            hydra_rt::sys::sleep_ms(1);
+            crate::l2dst::Queued::Waiting => Ok(()),
+            crate::l2dst::Queued::Full => Err("too many addresses waiting for ARP answers"),
         }
-
-        Err("ARP request timed out: unable to resolve target MAC address")
     }
 
     /// Encapsulates an IPv4 payload into an Ethernet frame and transmits it over the physical link.
     ///
-    /// Resolves the next-hop MAC address via [`Interface::resolve_mac`], constructs the IPv4 header
+    /// Finds the next hop and its MAC address (`send_to_hop`: ARP without waiting), constructs the IPv4 header
     /// and Ethernet II header, and hands the frame to the E1000 driver.
     ///
     /// # Arguments
@@ -247,33 +220,78 @@ impl Interface {
         protocol: IpProtocol,
         payload: &[u8],
     ) -> Result<(), &'static str> {
-        let dst_mac = self.resolve_mac(dst_ip)?;
+        // w26-d: a broadcast or multicast destination is not ARPed (nor sent to the gateway)
+        let fixed = crate::l2dst::fixed_mac(self.ip, self.subnet_mask, dst_ip);
 
         let mut ip_buf = [0u8; 1518];
         let ip_len = Ipv4Packet::serialize(self.ip, dst_ip, protocol, payload, &mut ip_buf)?;
 
         let mut eth_buf = [0u8; 1518];
         let eth_len = EthernetFrame::serialize(
-            dst_mac,
+            fixed.unwrap_or([0; 6]),
             self.mac,
             EtherType::Ipv4,
             &ip_buf[..ip_len],
             &mut eth_buf,
         )?;
 
-        nic::send_frame(self.card, &eth_buf[..eth_len])
+        match fixed {
+            Some(_) => nic::send_frame(self.card, &eth_buf[..eth_len]),
+            None => {
+                let hop = self.next_hop_of(dst_ip);
+                self.send_to_hop(hop, &mut eth_buf[..eth_len])
+            }
+        }
     }
 
     /// w23-r: sends an IPv4 packet from `src` (0.0.0.0: this card's address) to `dst`
     /// through next hop `next_hop` (the routing table's choice).
     pub fn send_ipv4_via(&mut self, src: [u8; 4], dst_ip: [u8; 4], next_hop: [u8; 4], protocol: IpProtocol, payload: &[u8]) -> Result<(), &'static str> {
-        let dst_mac = self.resolve_next(next_hop)?;
+        // w26-d: a broadcast or multicast destination is not ARPed (nor sent to the gateway)
+        let fixed = crate::l2dst::fixed_mac(self.ip, self.subnet_mask, dst_ip);
         let src = if src == [0; 4] { self.ip } else { src };
         let mut ip_buf = [0u8; 1518];
         let ip_len = Ipv4Packet::serialize(src, dst_ip, protocol, payload, &mut ip_buf)?;
         let mut eth_buf = [0u8; 1518];
-        let eth_len = EthernetFrame::serialize(dst_mac, self.mac, EtherType::Ipv4, &ip_buf[..ip_len], &mut eth_buf)?;
-        nic::send_frame(self.card, &eth_buf[..eth_len])
+        let eth_len = EthernetFrame::serialize(fixed.unwrap_or([0; 6]), self.mac, EtherType::Ipv4, &ip_buf[..ip_len], &mut eth_buf)?;
+        match fixed {
+            Some(_) => nic::send_frame(self.card, &eth_buf[..eth_len]),
+            None => self.send_to_hop(next_hop, &mut eth_buf[..eth_len]),
+        }
+    }
+}
+
+/// w26-d review 2: the send error for a next hop that did not answer ARP a moment ago
+/// (`stack.rs` makes it `EHOSTUNREACH`).
+pub const ARP_FAILED: &str = "ARP request timed out: unable to resolve target MAC address";
+
+/// w26-d: addresses whose ARP request went unanswered a moment ago (`l2dst.rs`).
+pub static ARP_MISSES: Mutex<crate::l2dst::ArpMisses> = Mutex::new(crate::l2dst::ArpMisses::new());
+/// w26-d review 1: frames waiting for an ARP answer (`l2dst.rs`).
+pub static ARP_PENDING: Mutex<crate::l2dst::ArpPending> = Mutex::new(crate::l2dst::ArpPending::new());
+
+/// w26-d review 1: `ip` on card `card` said its MAC address (an ARP reply or request of
+/// its own): no longer a miss, and the frames that waited for it go.
+pub fn answered_arp(card: usize, ip: [u8; 4], mac: [u8; 6]) {
+    ARP_MISSES.lock().clear(card, ip);
+    let frames = ARP_PENDING.lock().answered(card, ip, mac);
+    for f in frames {
+        let _ = nic::send_frame(card, &f);
+    }
+}
+
+/// w26-d review 1: the waits for ARP answers: requests sent again, and the addresses that
+/// did not answer within a second noted as misses (their frames dropped). Called by the
+/// main loop's background round.
+pub fn arp_tick(now: u64) {
+    let due = ARP_PENDING.lock().tick(now);
+    for (c, req) in due.resend {
+        let _ = nic::send_frame(c, &req);
+    }
+    for (c, ip) in due.expired {
+        ARP_MISSES.lock().note(c, ip, now);
+        // w26-d review 2: connections connecting through it fail now (EHOSTUNREACH)
+        crate::stack::hop_unreachable(c, ip);
     }
 }
 

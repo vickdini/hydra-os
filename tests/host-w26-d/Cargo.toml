@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w26_d"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 26-D's host unit tests (wave 26): the USB printer class driver (usb-printer class.rs, lp.rs), the kernel's usbfs URB machine (src/compat/linux/usbfs.rs) driven like libusb, usb-driver's printer GET_DEVICE_ID rule (udesc.rs), net-server's broadcast/multicast destinations and ARP miss cache (l2dst.rs)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

@@ -994,6 +994,57 @@ pub const POWER_PHASE_SUSPENDING: u64 = 1;
 /// Phase: the machine woke (or the sleep was given up); drivers are being resumed.
 pub const POWER_PHASE_RESUMING: u64 = 2;
 // w26-p end
+// w26-d begin: the USB printer class driver (docs/printing.md)
+/// Well-known endpoint of the USB printer class driver (`userland/drivers/usb-printer`,
+/// 0x3C): printers (interface class 7) for Linux programs. A client of [`ENDPOINT_USB_DEV`];
+/// its only client is the kernel (`src/compat/linux/usblp.rs`: `/dev/usb/lpN` and usbfs on
+/// the printers' `/dev/bus/usb` nodes). Requests `MSG_USBLP_*` name a printer by the
+/// driver's number for it (`args[0]`, from [`MSG_USBLP_LIST`]; never reused while the driver
+/// runs) and answer [`MSG_USBLP_REPLY`] (`args[0]` a result or a negative errno: `-ENODEV`
+/// for a printer that went). Data travels at the start of this endpoint's window. It rings
+/// its doorbell with [`USBLP_SIGNAL_LIST`] when a printer came or went.
+pub const ENDPOINT_USB_LP: u32 = 0x3C;
+/// The printers `[]` -> `[count, generation, 0, 0]`, records of [`USBLP_RECORD`] bytes:
+/// `id u32, vendor u16, product u16, bcdDevice u16, interface u8, alternate u8, protocol u8,
+/// bulk OUT u8, bulk IN u8 (0: none), configuration value u8, speed u8, root port u8, tier
+/// u8, pad u8, route u32, OUT packet size u16, IN packet size u16, usb-driver handle u32`,
+/// then zeros. The generation changes with the list.
+pub const MSG_USBLP_LIST: u32 = 0xB401;
+/// Bytes per [`MSG_USBLP_LIST`] record.
+pub const USBLP_RECORD: usize = 64;
+/// The descriptors of printer `[id]` -> `[bytes, configurations, 0, 0]`: the device
+/// descriptor, then each configuration descriptor whole (as usbfs reads them).
+pub const MSG_USBLP_DESC: u32 = 0xB402;
+/// The IEEE 1284 device ID of printer `[id, fresh]` -> `[bytes]` as `GET_DEVICE_ID`
+/// answered (two length bytes first); `fresh` != 0 asks the printer again.
+pub const MSG_USBLP_DEVID: u32 = 0xB403;
+/// Print data `[id, bytes]` at the window's start -> `[bytes taken, written, queued,
+/// flags]` (`written` and `queued`: totals since the printer was set up; a write is done
+/// when `written` reaches the `queued` it left; flags as [`MSG_USBLP_STATE`]). Fewer bytes
+/// (or none) are taken while the driver's queue is full.
+pub const MSG_USBLP_WRITE: u32 = 0xB404;
+/// Polls usb-driver; the state of printer `[id]` -> `[written, queued, bytes to read,
+/// flags]`: bit 0 gone (with `-ENODEV`), bit 1 an OUT transfer failed, bit 2 no print data
+/// in the driver.
+pub const MSG_USBLP_STATE: u32 = 0xB405;
+/// What printer `[id, capacity]` sent -> `[bytes]` at the window's start (0: nothing).
+pub const MSG_USBLP_READ: u32 = 0xB406;
+/// A control transfer to printer `[id, setup packet (8 bytes, little-endian u64), timeout
+/// ms]`, OUT data at the window's start, IN data put there -> `[bytes]`. Only the requests
+/// a printer's user may send (`usb-printer/src/lp.rs` `control_allowed`), else `-EPERM`;
+/// `-EPIPE` for a stall.
+pub const MSG_USBLP_CONTROL: u32 = 0xB407;
+/// Drops the print data of printer `[id]` not yet sent -> `[bytes dropped]` (they count as
+/// written).
+pub const MSG_USBLP_FLUSH: u32 = 0xB408;
+/// The strings of printer `[id]` -> `[bytes]`: manufacturer, product and serial number,
+/// each ended by a NUL.
+pub const MSG_USBLP_STRINGS: u32 = 0xB409;
+/// The printer protocol's reply.
+pub const MSG_USBLP_REPLY: u32 = 0xB4FF;
+/// The printer driver's doorbell bit: the list of printers changed.
+pub const USBLP_SIGNAL_LIST: u64 = 1;
+// w26-d end
 
 /// Well-known endpoint of the sound driver (Intel High Definition Audio) (0x26 = 38).
 pub const ENDPOINT_SOUND_DEV: u32 = 0x26;

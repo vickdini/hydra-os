@@ -35,6 +35,8 @@ pub enum Entry {
     Link(String, String),
     /// A character device node: path, device number, mode bits (owner root, group root).
     Node(String, u64, u32),
+    /// w26-d: a character device node of group `gid`: path, device number, gid, mode bits.
+    NodeGid(String, u64, u32, u32),
 }
 
 /// Entries of directory `dir` that a previous boot left: those starting with `prefix` and
@@ -781,7 +783,15 @@ fn xhci_slots() -> Vec<String> {
 /// what to remove first.
 pub fn usb_part() -> (Vec<Entry>, Vec<Stale>) {
     let disks: Vec<(usize, UsbDisk)> = USB_DISKS.lock().iter().cloned().map(|d| (0, d)).collect();
-    let (usb, nodes, stale) = usb_entries(&xhci_slots(), &disks);
+    let (mut usb, mut nodes, mut stale) = usb_entries(&xhci_slots(), &disks);
+    // w26-d: the USB printers (after the disks on their bus)
+    #[cfg(target_os = "uefi")]
+    {
+        let (pe, pn, ps) = super::usblp::usb_printer_entries(&xhci_slots(), &disks);
+        usb.extend(pe);
+        nodes.extend(pn);
+        stale.extend(ps);
+    }
     *USB_NODES.lock() = nodes;
     (usb, stale)
 }
@@ -833,9 +843,17 @@ pub fn entries() -> (Vec<Entry>, Vec<Stale>) {
     // The USB driver drives the first xHCI controller: its disks are on that one
     let ctrls: Vec<String> = funcs.iter().filter(|f| f.config.len() >= 12 && f.config[0x0B] == 0x0C && f.config[0x0A] == 0x03 && f.config[0x09] == 0x30).map(slot).collect();
     let disks: Vec<(usize, UsbDisk)> = USB_DISKS.lock().iter().cloned().map(|d| (0, d)).collect();
-    let (usb, nodes, usb_stale) = usb_entries(&ctrls, &disks);
+    let (usb, mut nodes, usb_stale) = usb_entries(&ctrls, &disks);
     out.extend(usb);
     stale.extend(usb_stale);
+    // w26-d: the USB printers (after the disks on their bus)
+    #[cfg(target_os = "uefi")]
+    {
+        let (pe, pn, ps) = super::usblp::usb_printer_entries(&ctrls, &disks);
+        out.extend(pe);
+        nodes.extend(pn);
+        stale.extend(ps);
+    }
     *USB_NODES.lock() = nodes;
     (out, stale)
 }

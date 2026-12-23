@@ -76,7 +76,7 @@ fn init_lists_every_service_once_and_wires_their_endpoints() {
     let names: Vec<&str> = supervisor::get_service_snapshots().iter().map(|s| s.name).collect();
     assert_eq!(
         names,
-        ["ahci_driver", "ata_driver", "nvme_driver" /* wave15 GE */, "usb_driver", "zfs_server", "net_driver", "usbnet_driver" /* wave16 GN */, "wifi_driver" /* w20-w */, "bt_driver" /* w24-t */, "net_server", "linux_server", "lx_sec", "lx_proc", "lx_net", "lx_ipc", "vfs_server", "gpu_driver", "intel_gpu" /* wave14 GI */, "display_server", "svc_test", "mach_server" /* wave15 GO */, "input_server", "tty_server", "sound_driver", "sound_server"]
+        ["ahci_driver", "ata_driver", "nvme_driver" /* wave15 GE */, "usb_driver", "zfs_server", "net_driver", "usbnet_driver" /* wave16 GN */, "wifi_driver" /* w20-w */, "bt_driver" /* w24-t */, "usb_printer" /* w26-d */, "net_server", "linux_server", "lx_sec", "lx_proc", "lx_net", "lx_ipc", "vfs_server", "gpu_driver", "intel_gpu" /* wave14 GI */, "display_server", "svc_test", "mach_server" /* wave15 GO */, "input_server", "tty_server", "sound_driver", "sound_server"]
     );
     // wave14 GV: the virtio-gpu driver (before display-server, its only client)
     assert!(fake::SVC_LOG.lock().unwrap().contains(&("allow_client", ENDPOINT_GPU_DEV, ENDPOINT_DISPLAY_DEV as u64, 0)));
@@ -92,6 +92,9 @@ fn init_lists_every_service_once_and_wires_their_endpoints() {
     assert!(fake::SVC_LOG.lock().unwrap().contains(&("allow_client", ENDPOINT_BT, ENDPOINT_LX_NET as u64, 0)));
     assert!(fake::SVC_LOG.lock().unwrap().contains(&("forward_irq", ENDPOINT_INPUT_DEV, ENDPOINT_BT as u64, 0)));
     assert!(fake::SVC_LOG.lock().unwrap().contains(&("set_signal_hook", ENDPOINT_BT, 0, 0)));
+    // w26-d: the USB printer driver: usb-driver's client, its doorbell hooked
+    assert!(fake::SVC_LOG.lock().unwrap().contains(&("allow_client", ENDPOINT_USB_DEV, ENDPOINT_USB_LP as u64, 0)));
+    assert!(fake::SVC_LOG.lock().unwrap().contains(&("set_signal_hook", ENDPOINT_USB_LP, 0, 0)));
     // w21-w: its network card (wlan0) is net-server's, the USB driver's interrupt wakes it
     assert!(fake::SVC_LOG.lock().unwrap().contains(&("allow_client", ENDPOINT_WIFI_NET, ENDPOINT_NET_SERVER as u64, 0)));
     assert!(fake::SVC_LOG.lock().unwrap().contains(&("set_signal_hook", ENDPOINT_WIFI_NET, 0, 0)));

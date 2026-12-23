@@ -569,7 +569,8 @@ impl Xhci {
         let d = &self.devices[di];
         let shared = d.claims.iter().any(|c| c.owner != owner);
         let classes: Vec<u8> = ifaces.iter().map(|i| d.funcs.iter().find(|f| f.iface == *i).map_or(0xFF, |f| f.class)).collect();
-        if ifaces.is_empty() || !udesc::control_allowed_shared(&s, &ifaces, &eps, &classes, shared) {
+        // w26-d: or a printer's GET_DEVICE_ID (its interface in the index's high byte)
+        if ifaces.is_empty() || !(udesc::control_allowed_shared(&s, &ifaces, &eps, &classes, shared) || udesc::printer_request(&s, &ifaces, &classes)) {
             return EPERM;
         }
         let len = s.len as usize;

@@ -149,6 +149,11 @@ pub mod rfkill;
 pub mod uhid;
 #[cfg(target_os = "uefi")]
 pub mod uhid_xlate;
+// w26-d: USB printers: usbfs on their /dev/bus/usb nodes, /dev/usb/lpN (usblp.rs; usbfs.rs is
+// its URB machine)
+pub mod usbfs;
+#[cfg(target_os = "uefi")]
+pub mod usblp;
 /// wave13 G13C: udev's name encoding for the device records
 pub mod udev_names;
 // A host test build (not the UEFI target) supplies these modules itself: the real files it

@@ -145,6 +145,15 @@ pub fn control_allowed(s: &Setup, ifaces: &[u8], eps: &[u8]) -> bool {
     }
 }
 
+// w26-d begin
+/// The printer class's `GET_DEVICE_ID` (bmRequestType 0xA1, bRequest 0) names its interface
+/// in the index's high byte (the low byte is the alternate setting): allowed to the client of
+/// that interface when it is a printer interface (class 7). `classes[i]` is `ifaces[i]`'s.
+pub fn printer_request(s: &Setup, ifaces: &[u8], classes: &[u8]) -> bool {
+    s.req_type == 0xA1 && s.req == 0 && (s.len as usize) <= CONTROL_MAX && ifaces.iter().zip(classes).any(|(&i, &c)| c == 7 && i == (s.index >> 8) as u8)
+}
+// w26-d end
+
 // w24-t begin: composite devices (the RTL8821CU's Bluetooth and Wi-Fi halves)
 /// A function of a device: an interface's alternate setting 0 in its first configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

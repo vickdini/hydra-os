@@ -33,6 +33,7 @@ const DRIVERS: &[&str] = &[
     "usbnet-driver", // wave16 GN
     "wifi-rtw88", // w20-w
     "bt-hci", // w24-t
+    "usb-printer", // w26-d
 ];
 
 fn stand_in() -> Vec<u8> {

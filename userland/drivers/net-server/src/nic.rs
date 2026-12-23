@@ -62,7 +62,7 @@ static WINDOW: [AtomicU64; CARDS] = [const { AtomicU64::new(0) }; CARDS];
 static MAC: [Mutex<[u8; 6]>; CARDS] = [const { Mutex::new([0; 6]) }; CARDS];
 /// Frames waiting to be sent, laid out as the batch request wants them.
 static TX: [Mutex<(Vec<u8>, usize)>; CARDS] = [const { Mutex::new((Vec::new(), 0)) }; CARDS];
-/// Frames received and not yet handed to the stack ([`receive_one`], used while ARP waits).
+/// Frames received and not yet handed to the stack (fetched in batches by `receive_frames`).
 static RX_QUEUE: [Mutex<Vec<Vec<u8>>>; CARDS] = [const { Mutex::new(Vec::new()) }; CARDS];
 
 // wave16 GN begin: the adapter's state as its driver counts it
@@ -405,23 +405,4 @@ pub fn receive_frames(c: usize, mut handle: impl FnMut(&[u8])) -> usize {
         handle(f);
     }
     frames.len()
-}
-
-/// Takes the next frame card `c` received into `out` (fetching a batch when none waits): for
-/// the ARP wait, which polls.
-pub fn receive_one(c: usize, out: &mut [u8]) -> Option<usize> {
-    if !is_present(c) {
-        return None;
-    }
-    if RX_QUEUE[c].lock().is_empty() {
-        fetch(c);
-    }
-    let mut q = RX_QUEUE[c].lock();
-    if q.is_empty() {
-        return None;
-    }
-    let f = q.remove(0);
-    let len = f.len().min(out.len());
-    out[..len].copy_from_slice(&f[..len]);
-    Some(len)
 }

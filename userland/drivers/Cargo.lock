@@ -414,6 +414,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "usb-printer"
+version = "0.1.0"
+dependencies = [
+ "hydra-rt",
+]
+
+[[package]]
 name = "usbnet-driver"
 version = "0.1.0"
 dependencies = [

@@ -258,6 +258,32 @@ and `CONSOLE_CMD`):
 Install mode now also says, on its boot line and in a notification that stays until closed,
 that "the USB stick must stay in until the installer's last page".
 
+### Wave 26 (26-D): "Install Hydra" after the pull in full mode
+
+Run `inst16` (2026-12-23): `toram_vm.sh` with `INSTALL=1`, 16G, `toram=full`, the stick image
+of 2026-12-11 with this tree's EFI partition (kernel w26-d; the live window comes from the
+kernel). Full mode, background copy done at 605 s, the stick pulled, console checks ok
+(python3, files, konsole).
+
+- The script's click on "Install Hydra" did nothing: the screenshot before it shows that in
+  full mode the window's text ("you can remove the USB stick now") is a line longer, so the
+  button sits at y 486, and the script clicked at y 460 (the install-mode place), on the
+  text. The window stayed, `~/.cache/hydra-live-hint.log` had no "clicked" line.
+- Clicking the button itself (686 486), after the pull: the installer's window came up
+  within 20 s, and the hint log says `Install Hydra clicked` then `installer started: pid 763`
+  (`hydra-install-start.log`: only Mesa's software-rendering warnings). The installer ran
+  to its end from RAM, with the stick gone: both read-back passes (`4096 reads + 0 writes`),
+  `install_s` 712, and the blank disk then had 1 Hydra pool partition.
+
+So with this tree the button works after the pull in full mode; the failure that was seen in
+the VM was the test's click position. `toram_vm.sh` now clicks at `INSTALL_CLICK_FULL`
+(default `686 486`) when the log says `live session: mode full`. If the button still does
+nothing on real hardware, the hint log tells which side failed (no "clicked" line: the click
+missed or the window was not the hint's; "clicked" without "started": the error is on the
+next line; "ended: N" at once: the installer's own output is in `hydra-install-start.log`).
+Sticks built before wave 25's review 2 have the old hint behaviour only if they boot their
+own (old) kernel: the hint is written by the kernel at boot.
+
 ## The VM test
 
 `tools/live-toram/toram_vm.sh NAME MEM [WORDS]`, in WSL as root (`INSTALL=1`, `PULL=0`

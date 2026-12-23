@@ -73,6 +73,9 @@ struct Nl {
     /// wave16 GN: the network namespace it was made in (change notices are namespace 0's;
     /// kept across lx-net restarts). wave16 GS: autobind ports are per protocol and namespace.
     ns: u32,
+    /// w26-d: `SO_PASSCRED` was set: routing answers carry `SCM_CREDENTIALS` too (avahi
+    /// ignores netlink data without them: no interfaces, no mDNS). Not kept across restarts.
+    passcred: core::sync::atomic::AtomicBool,
 }
 
 // wave8 GX2 begin: the kept record of a netlink socket (lx-net's Transparent restart):
@@ -115,7 +118,7 @@ pub fn restore(slot: u32, rec: u32) -> bool {
     if !crate::obj::reserve(slot, LX_OBJ_KIND_NETLINK) {
         return false;
     }
-    let nl = Nl { route, port: AtomicU32::new(port), groups: AtomicU32::new(groups), replies: YLock::new(VecDeque::new()), slot, rec, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false), ns };
+    let nl = Nl { route, port: AtomicU32::new(port), groups: AtomicU32::new(groups), replies: YLock::new(VecDeque::new()), slot, rec, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false), ns, passcred: core::sync::atomic::AtomicBool::new(false) };
     nl.persist();
     SOCKS.lock().insert(slot, Arc::new(nl));
     refresh(slot);
@@ -214,7 +217,7 @@ pub fn socket(cx: &Cx) -> i64 {
         Err(e) => return e,
     };
     let rec = crate::sockkept::alloc(); // wave8 GX2
-    let nl = Arc::new(Nl { route, port: AtomicU32::new(auto_port(cx, slot, route, cx.c.net_ns)), groups: AtomicU32::new(0), replies: YLock::new(VecDeque::new()), slot, rec, ns: cx.c.net_ns, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false) });
+    let nl = Arc::new(Nl { route, port: AtomicU32::new(auto_port(cx, slot, route, cx.c.net_ns)), groups: AtomicU32::new(0), replies: YLock::new(VecDeque::new()), slot, rec, ns: cx.c.net_ns, saved: AtomicU64::new(0), written: core::sync::atomic::AtomicBool::new(false), passcred: core::sync::atomic::AtomicBool::new(false) });
     nl.persist();
     SOCKS.lock().insert(slot, nl);
     crate::obj::set_ready(slot, 0x4, 0);
@@ -391,13 +394,22 @@ pub fn call(cx: &Cx, _prog: &mut Prog) -> Out {
         51 => put_addr(cx, a[1], a[2], &s.sockaddr()),
         52 => put_addr(cx, a[1], a[2], &kernel_addr()),
         42 if s.route => 0,
-        54 => 0,
+        54 => {
+            // w26-d: SOL_SOCKET / SO_PASSCRED noted; the other options are accepted as before
+            if (a[1], a[2]) == (1, 16) {
+                if let Ok(v) = cx.copy_in(a[3], 4) {
+                    s.passcred.store(v[..4] != [0, 0, 0, 0], Ordering::Relaxed);
+                }
+            }
+            0
+        }
         55 => {
             let v: u32 = match (a[1], a[2]) {
                 (1, 3) => 3,
                 (1, 7) | (1, 8) => 212_992,
                 (1, 38) => if s.route { 0 } else { NETLINK_KOBJECT_UEVENT as u32 },
                 (1, 39) => AF_NETLINK as u32,
+                (1, 16) => s.passcred.load(Ordering::Relaxed) as u32, // w26-d
                 _ => 0,
             };
             if cx.copy_out(a[3], &v.to_le_bytes()).is_err() || cx.copy_out(a[4], &4u32.to_le_bytes()).is_err() {
@@ -489,7 +501,7 @@ pub fn call(cx: &Cx, _prog: &mut Prog) -> Out {
             // (`SCM_CREDENTIALS`, the kernel: pid, uid, gid 0); libudev ignores one without
             let (control, clen) = (Cx::u64_at(&msg, 32), Cx::u64_at(&msg, 40));
             let mut cl = 0u64;
-            if !s.route && control != 0 && clen >= 32 {
+            if (!s.route || s.passcred.load(Ordering::Relaxed)) && control != 0 && clen >= 32 { // w26-d: route sockets with SO_PASSCRED
                 let mut c = [0u8; 32];
                 c[0..8].copy_from_slice(&28u64.to_le_bytes()); // cmsg_len: header + struct ucred
                 c[8..12].copy_from_slice(&1i32.to_le_bytes()); // SOL_SOCKET
