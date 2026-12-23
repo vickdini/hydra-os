@@ -51,7 +51,8 @@ from `/run/hydra/sleep-words` when that file is root's and not writable by other
 3. **The drivers are suspended**, one by one, in this order (`acpi_s5::suspend_order`):
    the USB function drivers (Bluetooth, Wi-Fi, USB network) first because they work through
    the USB driver, then network, sound, the display, the USB host driver, and the disks last.
-   Each gets `MSG_POWER_SUSPEND` and has 15 s to answer `MSG_POWER_REPLY [0]` (section 3).
+   Each gets `MSG_POWER_SUSPEND` and has its time limit to answer `MSG_POWER_REPLY [0]`
+   (section 3: 25 s for AHCI, 27 s for NVMe, 15 s for the others).
 4. **The other CPUs are parked** (`smp::park_others`): `PARK` is set, the scheduler gives them
    only their idle task, the idle loop calls `park_this_cpu`: interrupts off, TLB requests
    served, `LIVE` cleared (shootdowns no longer wait for it), LAPIC timer masked, `wbinvd`,
@@ -99,8 +100,11 @@ from `/run/hydra/sleep-words` when that file is root's and not writable by other
    generation moves on, the state stays "shown", so the kernel console is never put on the
    screen of a locked machine). When logind said the screen locker had not confirmed the lock
    (the word `unlocked`, section 6), nothing is asked: the screen stays black until the
-   session draws a new picture. Timers on the wall clock and `CLOCK_BOOTTIME` work their
-   deadlines out again (section 4). The phase goes back to running, the watchdog's counters start over, and one line sums it up:
+   session draws a new picture, or 5 s at most (review 2: then it is asked all the same,
+   `screen::redraw_later`, so the screen never stays black for good). When S3 failed after
+   the screen was blanked, the picture is asked for again too. (Review 2: timers on the
+   wall clock and `CLOCK_BOOTTIME` work their deadlines out again (section 4) as soon as
+   the other CPUs run, before the drivers' resume, not seconds after it.) The phase goes back to running, the watchdog's counters start over, and one line sums it up:
    `[sleep] RESUMED N: to sleep X ms (...); firmware's wake F ms, back in B ms (...); asleep S s`.
 
 What runs where during the sleep: user programs keep their state in RAM; nothing is
@@ -110,7 +114,7 @@ due during the sleep fire after it (on the monotonic clock they were not due yet
 
 ## 3. The driver protocol
 
-Messages (`src/ipc/protocol.rs`, range 0x6A0x): `MSG_POWER_SUSPEND [fail]`,
+Messages (`src/ipc/protocol.rs`, range 0x6A0x): `MSG_POWER_SUSPEND [test, delay]`,
 `MSG_POWER_RESUME`, both answered with `MSG_POWER_REPLY [status]`. `SYS_POWER` (88):
 `POWER_OP_STATE` (the phase: running, suspending, resuming; and the count of sleeps) and
 `POWER_OP_WAIT` (waits while the phase is "suspending", at most 120 s).
@@ -118,22 +122,43 @@ Messages (`src/ipc/protocol.rs`, range 0x6A0x): `MSG_POWER_SUSPEND [fail]`,
 A driver's suspend stops its device's DMA and interrupts before it answers 0. It may refuse
 with a negative errno (its device is busy, or a disk's cache flush failed: -EIO; the test
 codes in `args[0]`: 1 every driver refuses with -16 (`fail=NAME`), 2 the disk drivers act as
-if their first cache flush failed (`flushfail=NAME`)). The kernel's decision (`acpi_s5::sleep_goes_on`):
+if their first cache flush failed (`flushfail=NAME`); `args[1]`: the AHCI driver waits that
+many ms before it suspends (`slowsuspend=NAME:MS`, the late-answer test)). The kernel's
+decision (`acpi_s5::sleep_goes_on`):
 
 | Answer | The sleep |
 |---|---|
 | suspended (0) | goes on |
-| refused, or no answer in 15 s | **is given up**: the drivers already suspended are resumed, `-EBUSY`, logged as `[sleep] ABORTED: NAME did not suspend (...)` |
+| refused, or no answer in its time limit | **is given up**: the drivers already suspended are resumed, `-EBUSY`, logged as `[sleep] ABORTED: NAME did not suspend (...)`; a driver that did not answer gets its resume too (below) |
 | an unknown label (an old driver) | goes on only for a driver without DMA of its own (the USB function drivers); for any other it is given up: never asleep with DMA running |
 
 **Requests while suspended.** The kernel does not hold requests back (a gate in the IPC path
 deadlocked against the hand-offs between services). A driver that gets a request while
 suspended calls `power_wait()`, which returns when the machine is back, and then resumes
 itself before it serves the request. The kernel's `MSG_POWER_RESUME` that follows finds it
-running and is answered 0. The same holds for a driver that did not answer in 15 s (the
-sleep was given up as "no answer"): when it gets to the late suspend message it suspends,
-and its next request finds the machine running (`power_wait` returns at once) and resumes
-it again: it **resumes itself**; nothing waits for it.
+running and is answered 0.
+
+**Time limits** (review 2; `acpi_s5::driver_sleep_limits`). The kernel waits for each
+driver's answer longer than the driver's own work can take. The disk drivers bound that
+work by a budget for the whole message, all disks together (`SUSPEND_BUDGET_MS`,
+`WAKE_BUDGET_MS` in their sources: every command and register wait within the message ends
+by the budget's end; a host test checks the kernel's limits against these constants):
+
+| Driver | Suspend: its budget / the kernel's limit | Resume: its budget / the kernel's limit |
+|---|---|---|
+| ahci | 20 s (the flushes within the first 12 s: one not done by then refuses the sleep; the spin-downs (`STANDBY IMMEDIATE`) until 18 s; the ports' stops the rest) / 25 s | 30 s (the links, the disks' spin-up) / 35 s |
+| nvme | 22 s (the flushes within 8 s, the normal shutdown at most 10 s, the disable the rest) / 27 s | 30 s (the enable, CAP.TO bounded by it, the I/O queues) / 35 s |
+| the others | register writes / 15 s | / 30 s |
+
+A driver that did not answer in time (the sleep is given up as "no answer") may have
+suspended all the same, or still be at it: it gets `MSG_POWER_RESUME` with its suspend and
+resume limits together (it is queued behind the suspend the driver is still doing), and is
+started afresh if that does not come either (the USB drivers, started afresh on every
+resume, are restarted at once). Its late `MSG_POWER_REPLY` to the suspend goes nowhere:
+the service layer matches an answer to its request (a request given up stays "abandoned"
+until it is answered, then the answer is dropped), so it cannot be taken for the answer to
+a later message. (A driver that answers its late suspend before the resume arrives would
+also resume itself at its next request: `power_wait` returns at once.)
 
 **Resume.** Either the driver resumes (0), or it is started afresh
 (`supervisor::restart_after_sleep`: not counted against its restart limit; the kernel waits
@@ -160,7 +185,7 @@ the Bochs display mode are restored by `platform_sleep` itself. COM1 keeps worki
 | Clock | Over a sleep |
 |---|---|
 | `CLOCK_MONOTONIC` (and `uptime`, the kernel's timers) | **does not count the sleep**, as Linux. The TSC is reset by the wake (always in QEMU; on real hardware it may or may not be): the clock's anchor is set again at the wake (`pit::resume_clock`): the value it had just before S3, the TSC read again, the vDSO's copy published |
-| `CLOCK_BOOTTIME` (and `_ALARM`) | **counts the sleep**, as Linux: monotonic + the time asleep (`rtc::slept_ns`, the same step as the wall clock's), in `clock_gettime`, the vDSO (`[vvar]`'s new `slept_ns`), timerfds, POSIX timers and `clock_nanosleep` |
+| `CLOCK_BOOTTIME` (and `_ALARM`) | **counts the sleep**, as Linux: monotonic + the time asleep (`rtc::slept_ns`, the same step as the wall clock's), in `clock_gettime`, the vDSO (`[vvar]`'s new `slept_ns`), timerfds, POSIX timers and `clock_nanosleep`; review 2: also `/proc/uptime` (lx-proc, `LxSysInfo.slept_ns`) and `sysinfo`'s uptime, as Linux's |
 | `CLOCK_REALTIME` | **moves on by the time asleep**: the battery clock (CMOS) is read before and after, its difference less what the monotonic clock counted between the two readings (`acpi_s5::wall_step_ns`; whole seconds) is added to the wall clock's offset (`rtc::after_sleep`), and the vDSO's copy published |
 
 **Timers across a jump of the wall clock or a wake** (review 1; Linux's `clock_was_set`).
@@ -179,8 +204,16 @@ time too and works the monotonic deadline out again whenever that clock jumped
 | timerfd with `TFD_TIMER_CANCEL_ON_SET` | a read gets `ECANCELED` once after the wall clock jumped (a wake counts, as on Linux); watched also with no expiry to come |
 | relative `CLOCK_REALTIME`, any `CLOCK_MONOTONIC` | the monotonic clock, as Linux (they do not count the sleep) |
 
-A timer whose time passed while asleep fires at the wake. Not covered: a timerfd taken back
-by a restarted lx-ipc (`restore`) forgets its own-clock time (it keeps its monotonic deadline).
+A timer whose time passed while asleep fires at the wake. Review 2: a sleep interrupted by
+a signal and restarted continues toward its time on its own clock (`SLEEP_TARGETS`, also
+for a relative `CLOCK_BOOTTIME` sleep); a timerfd taken back by a restarted lx-ipc
+(`restore`) keeps its own-clock time and `CANCEL_ON_SET` (in its record; older records
+without them restore as before); the gap between lx-ipc reading the clock and arming its
+kernel timer is closed by a generation (`LX_TIMER_CLOCK_GEN`, passed back with
+`LX_TIMER_ARM_CLOCK`: a clock set in between fires the timer at once and lx-ipc works its
+deadline out again). The sums are `compat/linux/clockjump.rs` (host-tested, shared with
+lx-ipc). `/proc/stat`'s `btime` stays the wall clock less the monotonic uptime (process
+start times are monotonic here).
 
 ## 5. CPU details
 
@@ -229,7 +262,10 @@ by a restarted lx-ipc (`restore`) forgets its own-clock time (it keeps its monot
   again). As systemd, the sleep goes on after 5 s even with a delay lock left; when it is
   the **active session's own** (its screen locker did not lock in time), logind adds the
   word `unlocked` for the kernel: the screen was blanked before S3 and stays black after the
-  wake until the session draws a new picture (no repaint of the old one). KDE's locker
+  wake until the session draws a new picture (no repaint of the old one), at most 5 s
+  (review 2). Review 2: only the **screen locker's own** delay lock counts (KDE's
+  kscreenlocker takes it as "Screen Locker"; also by the taker's program: ksmserver,
+  kwin_wayland, the greeter), not powerdevil's or an application's. KDE's locker
   locks as soon as it runs, but a frame of the desktop before it cannot be ruled out without
   the compositor's help (open item; with intel-gpu the scan-out buffer is the session's
   own and comes back with the mode set, section 9).
@@ -238,7 +274,10 @@ by a restarted lx-ipc (`restore`) forgets its own-clock time (it keeps its monot
   `OperationInProgress`; one that polkit authorizes while a sleep began is refused the
   same way. The kernel refuses a second concurrent suspend (`EBUSY`) and any suspend once a
   shutdown or restart was announced (`power::going_down`). If the firmware does not sleep
-  after SLP_EN, the kernel gives up after 1 s (feeding the hardware watchdog meanwhile).
+  after SLP_EN, the kernel gives up after 3 s (feeding the hardware watchdog meanwhile;
+  review 2: firmware may take that long to power down). The 2 s of `OperationInProgress`
+  start only after a sleep that happened (review 2: a refused or failed one leaves the
+  next request free).
 - **`systemctl suspend` needs the system manager.** systemctl checks `/run/systemd/system`
   before it talks to logind; that directory exists only while wave 25's system manager
   (`hydra-systemd-user --system`) runs, which is when `/etc/hydra/systemd-system.conf` says
@@ -366,6 +405,15 @@ After review 1 (same VM, 2026-12-23):
 | fault | PASS: `fail=ahci_driver`, `fail=usb_driver` (a second driver) and `flushfail=ahci_driver` (the flush fails: -EIO, Refused) each abort with the status running and all checks ok; the good cycle after them sleeps and wakes |
 | clock | PASS, 30 s asleep: absolute nanosleep, POSIX timer and timerfd on CLOCK_REALTIME fire 0-1 ms late, a CLOCK_BOOTTIME timer 1 ms late; a `TFD_TIMER_CANCEL_ON_SET` read returns ECANCELED at the wake; a CLOCK_MONOTONIC timer fires 29.6 s late (it does not count the sleep, as on Linux); BOOTTIME - MONOTONIC = the time asleep |
 | kde | 5/5 PASS + double: two Suspends at once give one `PrepareForSleep(true)` and one OperationInProgress; a Suspend right after the wake: OperationInProgress. The first screendump after the first wake is black (the frame buffer blanked before S3), later ones show the lock screen |
+
+After review 2 (same VM, 2026-12-23): shell 5/5 (to sleep 387-463 ms, firmware wake
+103-108 ms, back 897-944 ms); clock PASS (realtime nanosleep 0 ms late, timerfd 1,
+boottime 1, POSIX timer 7, ECANCELED at the wake, monotonic 30.6 s late); kde 5/5 +
+double PASS; fault: the three aborts as before, then `slowsuspend=ahci_driver:4000`:
+`suspend ahci_driver: Suspended (4018 ms)`, slept and woke; `slowsuspend=ahci_driver:30000`:
+`suspend ahci_driver: NoAnswer (25008 ms)`, `ABORTED`, `resumed ahci_driver (late, 4996
+ms)` (its resume queued behind the late suspend), all checks ok, then a good cycle.
+Suites: std 120/120, `--iommu` 120/120, host crates 89/89 (3941 tests), logind C tests 27/27.
 
 Boot time (to the Hydra shell, `[boottime] ... shell`, KVM, 2 CPUs, alternating runs on
 one host): base 1e4c399e 4046, 3928, 4028, 4000, 4150 ms; this wave 3992, 3833, 5356 (a

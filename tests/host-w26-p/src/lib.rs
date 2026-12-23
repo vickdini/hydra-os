@@ -7,5 +7,9 @@ extern crate alloc;
 #[path = "../../../src/arch/acpi_s5.rs"]
 pub mod acpi_s5;
 
+/// Review 2: the sums of timers on clocks that jump.
+#[path = "../../../src/compat/linux/clockjump.rs"]
+pub mod clockjump;
+
 #[cfg(test)]
 mod tests;

@@ -11,8 +11,9 @@
 #           `ping 10.0.2.2`, the USB stick listed (`usbdisk list`), typing (the USB keyboard)
 #   fault   the Hydra shell: `suspend fail=ahci_driver` (the driver refuses: the sleep is
 #           given up, everything runs on), `suspend fail=usb_driver` (a second driver),
-#           `suspend flushfail=ahci_driver` (a disk's cache flush fails: given up too), then
-#           one good cycle
+#           `suspend flushfail=ahci_driver` (a disk's cache flush fails: given up too),
+#           `slowsuspend=ahci_driver:4000` (a late answer within the limit: sleeps) and
+#           `:30000` (past it: given up, the driver resumed late), then one good cycle
 #   clock   the Hydra shell: tests/sleep/w26p-clock (static) arms wall-clock and boot-time
 #           timers 45 s ahead; the guest sleeps 30 s (WAKE_DELAY); each must fire at its
 #           wall time (late_ms within 2 s), the CANCEL_ON_SET timerfd gets ECANCELED, the
@@ -212,6 +213,22 @@ for mode in "$@"; do
             since $m | grep -aq "ABORTED: ${t#* } did not suspend" && [ "$st" = running ] && W "fault ${t% *}: aborted cleanly (status $st)" || W "fault ${t% *}: NOT aborted as expected (status $st)"
             shell_checks 0 && W "fault ${t% *}: everything works after the abort"
         done
+        # review 2: a driver that answers late: 4 s (within its limit, 25 s: the sleep goes
+        # on), then 30 s (past it: given up; the driver still gets its resume once its
+        # suspend is done, and everything runs on)
+        m=$(size)
+        CLOCKCHECK=0 shell_cycle 0 "slowsuspend=ahci_driver:4000" && since $m | grep -aq 'suspend ahci_driver: Suspended ([4-9][0-9][0-9][0-9] ms)' \
+            && W "fault slowsuspend 4 s: slept and woke" || W "fault slowsuspend 4 s: FAIL"
+        since $m | grep -a 'suspend ahci_driver:' | sed 's/.*\[sleep\]/[sleep]/' | head -2 | tee -a $SUMMARY
+        m=$(size)
+        step "suspend slowsuspend=ahci_driver:30000" >/dev/null
+        wait_log '\[\*\] Resumed|Suspend failed|error' 150 $m
+        sleep 3
+        since $m | grep -a 'ABORTED\|resumed ahci_driver\|suspend ahci_driver' | sed 's/.*\[sleep\]/[sleep]/' | head -4 | tee -a $SUMMARY
+        st=$(qstatus)
+        since $m | grep -aq 'ABORTED: ahci_driver did not suspend (NoAnswer)' && since $m | grep -aq 'resumed ahci_driver (late, [0-9]* ms)' && [ "$st" = running ] \
+            && W "fault slowsuspend 30 s: aborted, the late driver resumed (status $st)" || W "fault slowsuspend 30 s: NOT as expected (status $st)"
+        shell_checks 0 && W "fault slowsuspend 30 s: everything works after the abort"
         shell_cycle 1 "" && W "fault: a good cycle after the abort: ok"
         ;;
     clock)

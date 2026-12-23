@@ -172,10 +172,18 @@ fn drives_dma(name: &str) -> bool {
     !matches!(name, "bt_driver" | "wifi_driver" | "usbnet_driver")
 }
 
-/// Tells one driver to suspend (`fail`: the test switch, it must refuse).
-fn suspend_driver(endpoint: u32, test: u64) -> DriverAnswer {
-    let msg = crate::ipc::Message::with_args(MSG_POWER_SUSPEND, [test, 0, 0, 0]);
-    match crate::ipc::service::call_once_mode(endpoint, msg, 1500, crate::ipc::service::CallMode::Queued) {
+/// Milliseconds as timer ticks (the service calls' time limits are in ticks).
+fn ticks_of(ms: u64) -> u64 {
+    acpi_s5::ms_to_ticks(ms, 1_000_000_000 / super::pit::tick_ns().max(1))
+}
+
+/// Tells one driver to suspend (`test`: the test code, `delay`: the `slowsuspend=` test's
+/// wait), waiting at most `limit_ms` for its answer (review 2: per driver,
+/// `acpi_s5::driver_sleep_limits`). A late answer is dropped by the service layer (an
+/// answer belongs to its request: one given up stays abandoned until answered, then goes).
+fn suspend_driver(endpoint: u32, test: u64, delay: u64, limit_ms: u64) -> DriverAnswer {
+    let msg = crate::ipc::Message::with_args(MSG_POWER_SUSPEND, [test, delay, 0, 0]);
+    match crate::ipc::service::call_once_mode(endpoint, msg, ticks_of(limit_ms), crate::ipc::service::CallMode::Queued) {
         Ok(r) if r.label == MSG_POWER_REPLY => {
             if r.args[0] == 0 {
                 DriverAnswer::Suspended
@@ -189,12 +197,29 @@ fn suspend_driver(endpoint: u32, test: u64) -> DriverAnswer {
 }
 
 /// Tells one driver to resume; false if it did not (it is restarted then).
-fn resume_driver(endpoint: u32) -> bool {
+fn resume_driver(endpoint: u32, limit_ms: u64) -> bool {
     let msg = crate::ipc::Message::with_args(MSG_POWER_RESUME, [0; 4]);
-    match crate::ipc::service::call_once_mode(endpoint, msg, 3000, crate::ipc::service::CallMode::Queued) {
+    match crate::ipc::service::call_once_mode(endpoint, msg, ticks_of(limit_ms), crate::ipc::service::CallMode::Queued) {
         Ok(r) => r.label == MSG_POWER_REPLY && r.args[0] == 0,
         Err(_) => false,
     }
+}
+
+/// Review 2: the resume of driver `name`, which did not answer its suspend in time (the
+/// sleep was given up: no S3). Drivers started afresh on every resume are restarted; the
+/// others get `MSG_POWER_RESUME` with time for the suspend they may still be doing first,
+/// and are restarted if it does not come.
+fn resume_late(name: &'static str, ep: u32) {
+    let t0 = super::pit::now_ns();
+    let ok = if restarts_on_resume(name, false) {
+        crate::task::supervisor::restart_after_sleep(name)
+    } else if resume_driver(ep, acpi_s5::late_resume_limit(name)) {
+        true
+    } else {
+        crate::kprintln!("[sleep] {} did not resume after its late suspend: restarting it", name);
+        crate::task::supervisor::restart_after_sleep(name)
+    };
+    crate::kprintln!("[sleep] resumed {} (late, {} ms){}", name, ms_since(t0), if ok { "" } else { ": FAILED" });
 }
 
 /// Brings the suspended drivers back (`done`, in suspend order; resumed in the opposite
@@ -209,7 +234,7 @@ fn resume_drivers(done: &[(&'static str, u32, DriverAnswer)], slept: bool) {
                 crate::task::supervisor::restart_after_sleep(name)
             }
             DriverAnswer::Suspended => {
-                if resume_driver(ep) {
+                if resume_driver(ep, acpi_s5::driver_sleep_limits(name).1) {
                     true
                 } else {
                     crate::kprintln!("[sleep] {} did not resume: restarting it", name);
@@ -257,12 +282,19 @@ fn run(opts: &SleepOptions) -> i64 {
     for i in acpi_s5::suspend_order(&names) {
         let (name, ep, _) = drivers[i];
         let test = acpi_s5::suspend_test_code(opts, name);
+        let delay = acpi_s5::suspend_test_delay(opts, name);
         let t1 = super::pit::now_ns();
-        let ans = suspend_driver(ep, test);
+        let ans = suspend_driver(ep, test, delay, acpi_s5::driver_sleep_limits(name).0);
         crate::kprintln!("[sleep] suspend {}: {:?} ({} ms)", name, ans, ms_since(t1));
         if !acpi_s5::sleep_goes_on(ans, drives_dma(name)) {
             crate::kprintln!("[sleep] ABORTED: {} did not suspend ({:?}); resuming the others", name, ans);
             PHASE.store(POWER_PHASE_RESUMING, Ordering::SeqCst);
+            // Review 2: a driver that did not answer in time may have suspended all the
+            // same (or still be at it): it gets its resume too (queued behind its suspend;
+            // its late suspend answer is dropped), and is restarted if that does not come
+            if ans == DriverAnswer::NoAnswer {
+                resume_late(name, ep);
+            }
             resume_drivers(&done, false);
             return finish(EBUSY);
         }
@@ -294,20 +326,23 @@ fn run(opts: &SleepOptions) -> i64 {
     // (counted before the phase changes: a driver woken by it sees whether S3 reset it)
     if slept {
         SLEEPS.fetch_add(1, Ordering::SeqCst);
+        // The wall clock and CLOCK_BOOTTIME moved on: timers on them work their deadlines
+        // out again (absolute wall-clock timers, timerfds, sleeps); review 2: at once, not
+        // after the drivers' resume (seconds)
+        crate::compat::linux::ptimer::clock_was_set();
     }
     PHASE.store(POWER_PHASE_RESUMING, Ordering::SeqCst);
     // 6. The drivers again
     resume_drivers(&done, slept);
-    // 7. The desktop's picture again (the display's memory may be blank after S3)
-    if slept && crate::ipc::screen::redraw_after_sleep(!opts.unlocked) {
+    // 7. The desktop's picture again (the display's memory may be blank after S3, and was
+    // blanked before it; review 2: also when S3 failed after the blanking)
+    let blanked = slept || stat.blanked;
+    let repaint = !opts.unlocked || !slept;
+    if blanked && crate::ipc::screen::redraw_after_sleep(repaint) {
         crate::kprintln!("[sleep] the desktop draws its picture again");
-    } else if slept && opts.unlocked {
-        crate::kprintln!("[sleep] the screen locker had not locked: the screen stays black until the session draws");
-    }
-    // The wall clock and CLOCK_BOOTTIME moved on: timers on them work their deadlines out
-    // again (absolute wall-clock timers, timerfds, sleeps)
-    if slept {
-        crate::compat::linux::ptimer::clock_was_set();
+    } else if blanked && !repaint {
+        crate::kprintln!("[sleep] the screen locker had not locked: the screen stays black until the session draws (at most 5 s)");
+        crate::ipc::screen::redraw_later();
     }
     crate::kprintln!(
         "[sleep] {} {}: to sleep {} ms (pool commit {} ms, drivers {} ms, CPUs parked {} ms, platform {} ms); firmware's wake {} ms, back in {} ms (platform {} ms, {} CPU(s) started); asleep {} s{}",
@@ -344,6 +379,8 @@ struct PlatformStat {
     firmware_ms: u64,
     asleep_s: u64,
     problems: String,
+    /// The frame buffer was blanked for the sleep (review 2: drawn again also when S3 failed).
+    blanked: bool,
 }
 
 // ----------------------------------------------------------------------
@@ -424,23 +461,24 @@ fn pci_save() -> Vec<PciSaved> {
 /// BAR below 4 GiB, and its first entries (at most 32).
 fn msix_table_save(cfg: &[u32; 64], c: u8) -> Option<(u64, Vec<[u32; 4]>)> {
     let ctrl = (cfg[c as usize / 4] >> 16) as u16;
-    let entries = ((ctrl & 0x7FF) as usize + 1).min(32);
+    let count = (ctrl & 0x7FF) as usize + 1;
     let table = cfg[c as usize / 4 + 1];
     let bir = (table & 7) as usize;
-    if bir > 5 {
+    // (review 2: the limits are `acpi_s5::msix_kept`'s, host-tested: an I/O BAR, none, or
+    // one above 4 GiB keeps nothing; at most 32 entries)
+    let base = (bir <= 5 && cfg[4 + bir] & 1 == 0).then(|| {
+        let bar = cfg[4 + bir];
+        let mut base = (bar & !0xF) as u64;
+        if (bar >> 1) & 3 == 2 && bir < 5 {
+            base |= (cfg[5 + bir] as u64) << 32;
+        }
+        base
+    });
+    let (entries, _, out_of_reach) = acpi_s5::msix_kept(count, base);
+    if out_of_reach {
         return None;
     }
-    let bar = cfg[4 + bir];
-    if bar & 1 != 0 {
-        return None; // an I/O BAR
-    }
-    let mut base = (bar & !0xF) as u64;
-    if (bar >> 1) & 3 == 2 && bir < 5 {
-        base |= (cfg[5 + bir] as u64) << 32;
-    }
-    if base == 0 || base >= 1 << 32 {
-        return None;
-    }
+    let base = base.unwrap_or(0);
     let addr = base + (table & !7) as u64;
     let mut v = Vec::with_capacity(entries);
     for i in 0..entries {
@@ -834,9 +872,10 @@ extern "sysv64" fn s3_enter(arg: u64) {
             ca.write(va);
         }
     }
-    // Still here: the firmware did not sleep. Given up after 1 s (interrupts are off: the
-    // hardware watchdog is fed meanwhile, its feeder task cannot run)
-    let end = super::pit::now_ns() + 1_000_000_000;
+    // Still here: the firmware did not sleep. Given up after 3 s (review 2: firmware may
+    // take that long to power down; interrupts are off: the hardware watchdog is fed
+    // meanwhile, its feeder task cannot run)
+    let end = super::pit::now_ns() + 3_000_000_000;
     while super::pit::now_ns() < end {
         super::tco::feed();
         delay_ms(50);
@@ -851,8 +890,11 @@ fn platform_sleep(acpi: Option<(acpi_s5::Fadt, Option<(u8, u8)>, acpi_s5::SleepR
     let sci = acpi.as_ref().map_or(u16::MAX, |a| a.2.sci_int);
     // The screen black before S3 (review 1): it wakes showing nothing of the session; the
     // picture comes back when the session draws again (`screen::redraw_after_sleep`)
-    if !no_s3 && !crate::video::console::blank_for_sleep() {
-        let _ = core::fmt::Write::write_str(&mut crate::arch::raw_serial::RawSerial, "[sleep] the screen could not be blanked (console busy)\n");
+    if !no_s3 {
+        stat.blanked = crate::video::console::blank_for_sleep();
+        if !stat.blanked {
+            let _ = core::fmt::Write::write_str(&mut crate::arch::raw_serial::RawSerial, "[sleep] the screen was not blanked (the console has it, or its lock was busy)\n");
+        }
     }
     let rtc_before = super::rtc::cmos_seconds();
     let pic = unsafe { [Port::<u8>::new(0x21).read(), Port::<u8>::new(0xA1).read(), Port::<u8>::new(0x4D0).read(), Port::<u8>::new(0x4D1).read()] };

@@ -40,6 +40,8 @@ pub mod linux_host {
     pub mod proc;
     #[path = "../../../../../src/compat/linux/process.rs"]
     pub mod process;
+    #[path = "../../../../../src/compat/linux/clockjump.rs"]
+    pub mod clockjump; // w26-p review 2
     #[path = "../../../../../src/compat/linux/ptrace.rs"]
     pub mod ptrace;
     #[path = "../../../../../src/compat/linux/seccomp.rs"]

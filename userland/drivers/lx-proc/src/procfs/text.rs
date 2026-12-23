@@ -136,7 +136,8 @@ pub fn proc_stat(s: &LxSysInfo) -> Vec<u8> {
 
 /// `/proc/uptime`: seconds since boot and idle seconds summed over the CPUs.
 pub fn uptime(s: &LxSysInfo) -> Vec<u8> {
-    let up = s.now_ns / 10_000_000;
+    // (w26-p review 2: with the time asleep, as Linux's)
+    let up = (s.now_ns + s.slept_ns) / 10_000_000;
     let idle: u64 = s.cpu[..cpus(s)].iter().map(|t| t[2]).sum();
     alloc::format!("{}.{:02} {}.{:02}\n", up / 100, up % 100, idle / 100, idle % 100).into_bytes()
 }

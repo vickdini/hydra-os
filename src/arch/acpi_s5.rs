@@ -628,6 +628,10 @@ pub struct SleepOptions {
     /// Review 1 (`unlocked`, from logind): the screen locker had not confirmed the lock
     /// when the sleep began: after the wake the screen stays black until the session draws.
     pub unlocked: bool,
+    /// Review 2 (`slowsuspend=NAME:MS`): driver NAME waits MS milliseconds before it
+    /// suspends (the late-answer test: within its time limit the sleep goes on; past it the
+    /// sleep is given up and the driver still gets its resume).
+    pub slow: Option<(alloc::string::String, u64)>,
     /// Words not understood.
     pub unknown: u32,
 }
@@ -643,6 +647,14 @@ impl SleepOptions {
                 o.flush_fail = Some(alloc::string::String::from_utf8_lossy(&w[10..]).into_owned());
             } else if w.eq_ignore_ascii_case(b"unlocked") {
                 o.unlocked = true;
+            } else if starts_with_nocase(w, b"slowsuspend=") && w.len() > 12 {
+                let v = &w[12..];
+                let colon = v.iter().rposition(|&c| c == b':');
+                let ms = colon.and_then(|i| core::str::from_utf8(&v[i + 1..]).ok()?.parse::<u64>().ok());
+                match (colon, ms) {
+                    (Some(i), Some(ms)) if i > 0 => o.slow = Some((alloc::string::String::from_utf8_lossy(&v[..i]).into_owned(), ms.min(120_000))),
+                    _ => o.unknown += 1,
+                }
             } else if w.eq_ignore_ascii_case(b"nos3") {
                 o.no_s3 = true;
             } else if w.eq_ignore_ascii_case(b"probe") {
@@ -666,6 +678,54 @@ pub fn suspend_test_code(o: &SleepOptions, name: &str) -> u64 {
     } else {
         0
     }
+}
+
+/// Review 2: the delay a driver's `MSG_POWER_SUSPEND` carries (`args[1]`, ms; the
+/// `slowsuspend=` test), 0 normally.
+pub fn suspend_test_delay(o: &SleepOptions, name: &str) -> u64 {
+    match &o.slow {
+        Some((n, ms)) if n == name => *ms,
+        _ => 0,
+    }
+}
+
+/// Review 2: what a driver's own suspend or resume may take beyond its stated budget
+/// (message passing, the log lines, the last wait of each step past the budget).
+pub const DRIVER_LIMIT_MARGIN_MS: u64 = 5_000;
+
+/// Review 2: how long the kernel waits for driver `name`'s answer to `MSG_POWER_SUSPEND`
+/// and to `MSG_POWER_RESUME`, in ms: above the driver's own budget for the whole message
+/// (the disk drivers bound their flushes, spin-downs, shutdowns and link waits by it:
+/// `SUSPEND_BUDGET_MS` and `WAKE_BUDGET_MS` in their sources; a host test checks these
+/// limits against them), 15 s and 30 s for the others (their work is register writes).
+pub fn driver_sleep_limits(name: &str) -> (u64, u64) {
+    match name {
+        "ahci_driver" => (AHCI_SUSPEND_BUDGET_MS + DRIVER_LIMIT_MARGIN_MS, AHCI_WAKE_BUDGET_MS + DRIVER_LIMIT_MARGIN_MS),
+        "nvme_driver" => (NVME_SUSPEND_BUDGET_MS + DRIVER_LIMIT_MARGIN_MS, NVME_WAKE_BUDGET_MS + DRIVER_LIMIT_MARGIN_MS),
+        _ => (15_000, 30_000),
+    }
+}
+
+/// The AHCI driver's budgets (its `SUSPEND_BUDGET_MS`, `WAKE_BUDGET_MS`).
+pub const AHCI_SUSPEND_BUDGET_MS: u64 = 20_000;
+/// See [`AHCI_SUSPEND_BUDGET_MS`].
+pub const AHCI_WAKE_BUDGET_MS: u64 = 30_000;
+/// The NVMe driver's budgets (its `SUSPEND_BUDGET_MS`, `WAKE_BUDGET_MS`).
+pub const NVME_SUSPEND_BUDGET_MS: u64 = 22_000;
+/// See [`NVME_SUSPEND_BUDGET_MS`].
+pub const NVME_WAKE_BUDGET_MS: u64 = 30_000;
+
+/// Review 2: how long the resume of a driver that did not answer its suspend in time is
+/// waited for, in ms: it may still be suspending (its late answer goes nowhere: the kernel
+/// matches answers to their request), then it resumes.
+pub fn late_resume_limit(name: &str) -> u64 {
+    let (s, r) = driver_sleep_limits(name);
+    s + r
+}
+
+/// Milliseconds to timer ticks of `hz` (rounding up, at least one).
+pub fn ms_to_ticks(ms: u64, hz: u64) -> u64 {
+    (ms.saturating_mul(hz.max(1))).div_ceil(1000).max(1)
 }
 
 /// The wall clock's step after a sleep, in nanoseconds: the battery clock's seconds before

@@ -309,3 +309,90 @@ fn flush_fail_and_lock_words() {
     let p = SleepOptions::parse(b"nos3");
     assert!(!p.unlocked && p.flush_fail.is_none());
 }
+
+// ---- review 2 ----
+
+/// A `const NAME: u64 = N;` of a driver's source.
+fn const_in(src: &str, name: &str) -> u64 {
+    let pat = format!("const {}: u64 = ", name);
+    let at = src.find(&pat).unwrap_or_else(|| panic!("{} not in the driver", name));
+    let rest = &src[at + pat.len()..];
+    let end = rest.find(';').unwrap();
+    rest[..end].replace('_', "").trim().parse().unwrap()
+}
+
+#[test]
+fn driver_time_limits_cover_the_drivers_budgets() {
+    // The kernel waits longer than each disk driver's own budget for the whole message,
+    // and the budgets' steps fit in them
+    let ahci = include_str!("../../../userland/drivers/ahci-driver/src/main.rs");
+    let nvme = include_str!("../../../userland/drivers/nvme-driver/src/main.rs");
+    for (name, src, ks, kw) in [
+        ("ahci_driver", ahci, AHCI_SUSPEND_BUDGET_MS, AHCI_WAKE_BUDGET_MS),
+        ("nvme_driver", nvme, NVME_SUSPEND_BUDGET_MS, NVME_WAKE_BUDGET_MS),
+    ] {
+        let (s, w) = (const_in(src, "SUSPEND_BUDGET_MS"), const_in(src, "WAKE_BUDGET_MS"));
+        assert_eq!((s, w), (ks, kw), "{}: the kernel's copy of the budgets", name);
+        let (ls, lw) = driver_sleep_limits(name);
+        assert!(ls >= s + 2_000 && lw >= w + 2_000, "{}: limits {} {} over budgets {} {}", name, ls, lw, s, w);
+        assert!(late_resume_limit(name) >= ls + lw);
+    }
+    assert!(const_in(ahci, "FLUSH_BUDGET_MS") < const_in(ahci, "STANDBY_BUDGET_MS"));
+    assert!(const_in(ahci, "STANDBY_BUDGET_MS") < const_in(ahci, "SUSPEND_BUDGET_MS"));
+    assert!(const_in(nvme, "FLUSH_BUDGET_MS") + const_in(nvme, "SHUTDOWN_MS") < const_in(nvme, "SUSPEND_BUDGET_MS"));
+    // The other drivers: what the kernel waited before (15 s, 30 s)
+    assert_eq!(driver_sleep_limits("net_driver"), (15_000, 30_000));
+    // ms to ticks: the PIT runs at 100 Hz
+    assert_eq!(ms_to_ticks(25_000, 100), 2_500);
+    assert_eq!(ms_to_ticks(1, 100), 1);
+    assert_eq!(ms_to_ticks(15, 1000), 15);
+}
+
+#[test]
+fn slowsuspend_word() {
+    let o = SleepOptions::parse(b"slowsuspend=ahci_driver:4000 nos3");
+    assert_eq!(o.slow, Some(("ahci_driver".into(), 4000)));
+    assert_eq!(suspend_test_delay(&o, "ahci_driver"), 4000);
+    assert_eq!(suspend_test_delay(&o, "nvme_driver"), 0);
+    assert_eq!(o.unknown, 0);
+    assert_eq!(SleepOptions::parse(b"slowsuspend=ahci_driver").unknown, 1);
+    assert_eq!(SleepOptions::parse(b"slowsuspend=:5").unknown, 1);
+    assert_eq!(SleepOptions::parse(b"slowsuspend=x:999999").slow, Some(("x".into(), 120_000)));
+}
+
+#[test]
+fn msix_kept_limits() {
+    assert_eq!(msix_kept(8, Some(0xFEB0_0000)), (8, 0, false));
+    assert_eq!(msix_kept(64, Some(0xFEB0_0000)), (32, 32, false));
+    assert_eq!(msix_kept(4, Some(0x1_0000_0000)), (0, 4, true));
+    assert_eq!(msix_kept(4, Some(0)), (0, 4, true));
+    assert_eq!(msix_kept(4, None), (0, 4, true));
+}
+
+#[test]
+fn deadlines_on_jumping_clocks() {
+    use crate::clockjump::*;
+    // A wall-clock target 5 s ahead: due 5 s of monotonic time from now
+    assert_eq!(deadline_after(1_000, 50_000_000_000, 55_000_000_000), 5_000_001_000);
+    // The wall clock jumped 30 s on at a wake: the same target is due now
+    assert_eq!(deadline_after(2_000, 80_000_000_000, 55_000_000_000), 2_000);
+    // Set back 10 s: 15 s from now
+    assert_eq!(deadline_after(3_000, 40_000_000_000, 55_000_000_000), 15_000_003_000);
+    // Far away: no overflow
+    assert_eq!(deadline_after(u64::MAX - 1, 0, i128::MAX / 2), u64::MAX);
+    // timerfd: monotonic time of a target on a clock `offset` ahead
+    assert_eq!(mono_of(100, 30), 70);
+    assert_eq!(mono_of(10, 30), 0);
+    // CANCEL_ON_SET: only when the wall clock's offset moved, and only for such timers
+    assert!(cancel_due(true, 5, 6));
+    assert!(!cancel_due(true, 5, 5));
+    assert!(!cancel_due(false, 5, 6));
+    // The sleeper works its deadline out again only after a jump
+    let mut seen = 3;
+    assert!(!jumped(&mut seen, 3));
+    assert!(jumped(&mut seen, 4));
+    assert_eq!(seen, 4);
+    assert!(!jumped(&mut seen, 4));
+    // A periodic timer's target moves on by whole periods
+    assert_eq!(advance(1_000, 3, 250), 1_750);
+}

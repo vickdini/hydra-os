@@ -29,6 +29,17 @@ static void take(unsigned uid, const char *what, const char *mode) {
         }
 }
 
+/* Review 2: a lock with its taker's name and process. */
+static void take_who(unsigned uid, const char *who, pid_t pid) {
+    take(uid, "sleep", "delay");
+    for (int i = MAX_INHIBITORS - 1; i >= 0; i--)
+        if (inhibitors[i].used && !inhibitors[i].who[0]) {
+            snprintf(inhibitors[i].who, sizeof inhibitors[i].who, "%s", who);
+            inhibitors[i].pid = pid;
+            return;
+        }
+}
+
 static void clear(void) {
     memset(inhibitors, 0, sizeof inhibitors);
 }
@@ -65,6 +76,13 @@ int main(void) {
     CHECK(!inhibited_by("sleep", "block", 1000), "no block lock of the active user");
     CHECK(!inhibited_by("sleep", "delay", 1001), "no delay lock of another user");
     CHECK(inhibited_by("shutdown", "delay", 0), "a colon list");
+    /* Review 2: "unlocked" only for the screen locker's own lock */
+    clear();
+    take_who(1000, "PowerDevil", getpid());
+    CHECK(!locker_lock_held(1000), "powerdevil's delay lock is not the locker's");
+    take_who(1000, "Screen Locker", 0);
+    CHECK(locker_lock_held(1000), "the screen locker's delay lock");
+    CHECK(!locker_lock_held(1001), "not another user's");
     /* A second sleep: refused while one is prepared, and for 2 s after a wake */
     preparing_sleep = 0;
     sleep_quiet_until = 0;

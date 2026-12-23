@@ -286,6 +286,19 @@ pub fn redraw_after_sleep(repaint: bool) -> bool {
     WAITQ.wake_all();
     true
 }
+
+/// Review 2: the screen left black after a wake (`redraw_after_sleep(false)`) is drawn
+/// again 5 s later all the same: a session whose locker did not lock, or whose compositor
+/// draws nothing new by itself, never leaves the screen black for good.
+pub fn redraw_later() {
+    fn later() {
+        crate::task::sleep_ms(5_000);
+        if redraw_after_sleep(true) {
+            crate::kprintln!("[sleep] the desktop draws its picture again (5 s after the wake)");
+        }
+    }
+    crate::task::spawn("screenwake", later, crate::task::TaskPriority::Normal);
+}
 // w26-p end
 
 /// The `screend` task: carries out the hot keys' switches.

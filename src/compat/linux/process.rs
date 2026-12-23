@@ -67,6 +67,9 @@ fn copy_out(ptr: u64, data: &[u8]) -> i64 {
 /// Deadlines of interrupted sleeps, by thread, so a transparent restart (after a stop
 /// signal or an ignored signal) sleeps only for the remaining time.
 static SLEEP_DEADLINES: spin::Mutex<alloc::collections::BTreeMap<u64, u64>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
+/// w26-p review 2: the same for sleeps on the wall clock or `CLOCK_BOOTTIME`
+/// ([`sleep_until_clock`]): their time on their own clock, so a restart still follows it.
+static SLEEP_TARGETS: spin::Mutex<alloc::collections::BTreeMap<u64, (super::ptimer::Base, i128)>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
 
 /// Sleeps until `deadline_ns` (boot clock). If a signal interrupts the sleep, the remaining
 /// time is written to `rem` (when given) and the call reports `ERESTART_RESTARTBLOCK`.
@@ -112,9 +115,7 @@ fn sleep_until_clock(base: super::ptimer::Base, target: i128, rem: u64) -> i64 {
     let mut deadline = super::ptimer::mono_deadline(base, target);
     loop {
         super::ptimer::CLOCK_SET.register();
-        let w = super::ptimer::CLOCK_SET.wakes();
-        if w != seen {
-            seen = w;
+        if super::clockjump::jumped(&mut seen, super::ptimer::CLOCK_SET.wakes()) {
             deadline = super::ptimer::mono_deadline(base, target);
         }
         let now = crate::arch::pit::now_ns();
@@ -125,7 +126,7 @@ fn sleep_until_clock(base: super::ptimer::Base, target: i128, rem: u64) -> i64 {
         if super::proc::signal_pending() {
             super::ptimer::CLOCK_SET.unregister();
             let (tid, _) = super::proc::current_ids();
-            SLEEP_DEADLINES.lock().insert(tid, deadline);
+            SLEEP_TARGETS.lock().insert(tid, (base, target));
             if rem != 0 && crate::memory::vm::prefault_current(rem, 16, true) {
                 let left = deadline - now;
                 unsafe {
@@ -313,9 +314,13 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             // A transparently restarted sleep continues toward its original deadline
             let (tid, _) = super::proc::current_ids();
             let saved = SLEEP_DEADLINES.lock().remove(&tid);
-            // (w26-p: an absolute wall-clock sleep reads its time again: the clock may move)
-            let wall_abs = abs && num == NR_CLOCK_NANOSLEEP && matches!(a[0], 0 | 8);
-            if super::proc::take_restart_flag() && !wall_abs {
+            // (w26-p review 2: a sleep on the wall clock or CLOCK_BOOTTIME continues toward
+            // its time on that clock)
+            let saved_clock = SLEEP_TARGETS.lock().remove(&tid);
+            if super::proc::take_restart_flag() {
+                if let Some((b, target)) = saved_clock {
+                    return Some(sleep_until_clock(b, target, if abs { 0 } else { rem }));
+                }
                 if let Some(deadline) = saved {
                     return Some(sleep_until(deadline, if abs { 0 } else { rem }));
                 }
@@ -372,7 +377,8 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             let (total, free) = (fa.total_usable_memory(), fa.free_memory());
             drop(fa);
             let mut b = [0u8; 112];
-            b[0..8].copy_from_slice(&(crate::arch::pit::ticks() / 100).to_le_bytes());
+            // (w26-p review 2: the uptime counts the time asleep, as Linux's)
+            b[0..8].copy_from_slice(&(crate::arch::rtc::boot_ns() / 1_000_000_000).to_le_bytes());
             b[32..40].copy_from_slice(&total.to_le_bytes());
             b[40..48].copy_from_slice(&free.to_le_bytes());
             let procs = super::proc::process_count() as u16;

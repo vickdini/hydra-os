@@ -97,9 +97,7 @@ pub fn base_now(b: Base) -> i128 {
 
 /// The monotonic time (ns since boot) at which clock `b` reads `target` (now if passed).
 pub fn mono_deadline(b: Base, target: i128) -> u64 {
-    let now = crate::arch::pit::now_ns();
-    let left = target - base_now(b);
-    if left <= 0 { now } else { now.saturating_add(left.min(u64::MAX as i128) as u64) }
+    super::clockjump::deadline_after(crate::arch::pit::now_ns(), base_now(b), target)
 }
 
 /// Woken when the wall clock or `CLOCK_BOOTTIME` jumped (absolute wall-clock and boot-time
@@ -202,7 +200,7 @@ fn ptimerd_main() {
                         t.next = (t.interval > 0).then(|| next + (missed + 1) * t.interval);
                         // w26-p: the target on its own clock moves on by the same periods
                         t.target = match (t.next, t.target) {
-                            (Some(_), Some((b, at))) => Some((b, at + ticks_to_ns((missed + 1) * t.interval))),
+                            (Some(_), Some((b, at))) => Some((b, super::clockjump::advance(at, missed + 1, ticks_to_ns(t.interval)))),
                             _ => None,
                         };
                         if let Notify::Signal { sig, tid, value } = t.notify {
@@ -305,7 +303,8 @@ fn create(clockid: u64, sevp: u64, idp: u64) -> i64 {
     let id = (0..).find(|i| !timers.contains_key(i)).unwrap_or(0);
     // No sigevent: SIGALRM with the timer ID as the value
     let notify = notify.unwrap_or(Notify::Signal { sig: super::proc::SIGALRM, tid: None, value: id as u64 });
-    let boot = matches!(clockid as i32, 7);
+    // (review 2: CLOCK_BOOTTIME_ALARM too, should `clock_of` ever let it through)
+    let boot = matches!(clockid as i32, 7 | 9);
     timers.insert(id, Timer { clock, notify, next: None, interval: 0, overrun: 0, last_overrun: 0, boot, target: None });
     drop(all);
     if copy_out(idp, &id.to_le_bytes()).is_err() {

@@ -416,8 +416,10 @@ pub fn blank_for_sleep() -> bool {
     let Some(mut guard) = VIDEO_CONSOLE.try_lock() else { return false };
     let Some(console) = guard.as_mut() else { return false };
     let Some(shadow) = SHADOW.try_lock() else { return false };
+    // (review 2: only a screen lent to a session; the console's own picture is not the
+    // session's and nothing would draw it again)
+    let Some(real) = shadow.as_ref().map(|s| s.1 as *mut u8) else { return false };
     let fb = console.framebuffer_mut();
-    let real = shadow.as_ref().map_or(fb.base_ptr(), |s| s.1 as *mut u8);
     // (the real framebuffer has the same size as the console's copy of it)
     unsafe { core::ptr::write_bytes(real, 0, fb.size()) };
     true

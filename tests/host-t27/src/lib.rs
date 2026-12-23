@@ -96,6 +96,8 @@ pub mod compat {
         pub mod pidfd;
         #[path = "../../../../../src/compat/linux/ptimer.rs"]
         pub mod ptimer;
+        #[path = "../../../../../src/compat/linux/clockjump.rs"]
+        pub mod clockjump; // w26-p review 2
         #[path = "../../../../../src/compat/linux/rtnetlink.rs"]
         pub mod rtnetlink;
         #[path = "../../../../../src/compat/linux/select.rs"]

@@ -67,6 +67,15 @@ struct Tfd {
     cancel_on_set: bool,
     wall_off: i64,
     canceled: bool,
+    /// w26-p review 2: the kernel's clock-set generation `next` was worked out at (read
+    /// before the clock; passed with the arm: a clock set in between fires it at once).
+    gen: u64,
+}
+
+/// w26-p review 2: the kernel's clock-set generation (`LX_TIMER_CLOCK_GEN`; 0 unknown).
+fn clock_gen() -> u64 {
+    let g = sys::lx_timer(LX_TIMER_CLOCK_GEN, 0, 0);
+    if g > 0 { g as u64 } else { 0 }
 }
 
 // w26-p begin
@@ -97,7 +106,7 @@ fn slept_ns() -> u64 {
 
 /// The monotonic time at which clock `base` reads `target` (0 when that is before boot).
 fn mono_of(base: u8, target: i128, mono: u64) -> u64 {
-    (target - clock_offset(base, mono)).clamp(0, u64::MAX as i128) as u64
+    crate::clockjump::mono_of(target, clock_offset(base, mono))
 }
 // w26-p end
 
@@ -171,6 +180,10 @@ impl Tfd {
         if kstore::kept(self.id) {
             let mut w = kstore::W::new(kstore::K_TFD);
             w.u64(self.clock).u64(self.next.map_or(0, |n| n.max(1))).u64(self.interval);
+            // w26-p review 2: the time on its own clock and CANCEL_ON_SET (read back when
+            // present: older records end before them)
+            let (base, at) = self.target.map_or((0, 0), |(b, at)| (b as u64 + 1, at as i64 as u64));
+            w.u64(base | (self.cancel_on_set as u64) << 8).u64(at).u64(self.wall_off as u64);
             kstore::put_logged(self.id, &w.0);
         }
     }
@@ -194,7 +207,7 @@ impl Tfd {
                     self.next = Some(next + n * self.interval);
                     // w26-p: the target on its own clock moves on by the same periods
                     if let Some((b, at)) = self.target {
-                        self.target = Some((b, at + (n * self.interval) as i128));
+                        self.target = Some((b, crate::clockjump::advance(at, n, self.interval as i128)));
                     }
                     n
                 }
@@ -212,9 +225,12 @@ impl Tfd {
     /// target on its own clock again; a `CANCEL_ON_SET` timer whose wall clock moved is
     /// canceled (its readers get `ECANCELED`).
     fn clock_check(&mut self, now: u64) {
+        if self.on_clock() {
+            self.gen = clock_gen();
+        }
         if self.cancel_on_set {
             let off = realtime_offset(now) as i64;
-            if off != self.wall_off {
+            if crate::clockjump::cancel_due(true, self.wall_off, off) {
                 self.wall_off = off;
                 self.canceled = true;
             }
@@ -231,7 +247,7 @@ impl Tfd {
         match self.next {
             Some(n) if n > now => {
                 if self.armed.is_none_or(|a| a > n) {
-                    let op = if self.on_clock() { LX_TIMER_ARM_CLOCK } else { LX_TIMER_ARM };
+                    let op = if self.on_clock() { LX_TIMER_ARM_CLOCK | self.gen << 8 } else { LX_TIMER_ARM };
                     sys::lx_timer(op, TIMER_TAG | slot as u64, n);
                     self.armed = Some(n);
                 }
@@ -242,7 +258,7 @@ impl Tfd {
         }
         // w26-p: a CANCEL_ON_SET timer watches the clock also with no expiry to come
         if self.cancel_on_set && self.armed.is_none() {
-            sys::lx_timer(LX_TIMER_ARM_CLOCK, TIMER_TAG | slot as u64, u64::MAX - 1);
+            sys::lx_timer(LX_TIMER_ARM_CLOCK | self.gen << 8, TIMER_TAG | slot as u64, u64::MAX - 1);
             self.armed = Some(u64::MAX - 1);
         }
         if self.canceled {
@@ -280,7 +296,7 @@ pub fn create(cx: &Cx) -> (i64, u64) {
         Err(e) => return (e, 0),
     };
     let id = kstore::id();
-    let t = Tfd { id, pend: Vec::new(), clock, next: None, interval: 0, armed: None, readers: Vec::new(), target: None, cancel_on_set: false, wall_off: 0, canceled: false };
+    let t = Tfd { id, pend: Vec::new(), clock, next: None, interval: 0, armed: None, readers: Vec::new(), target: None, cancel_on_set: false, wall_off: 0, canceled: false, gen: 0 };
     t.persist();
     T.lock().insert(slot, t);
     match crate::obj::install_keyed(cx, slot, LX_OBJ_KIND_TIMERFD, flags as u32, 0o600, cx.c.euid, cx.c.egid, b"anon_inode:[timerfd]", 0, kstore::key(id)) {
@@ -331,6 +347,8 @@ pub fn settime(cx: &Cx) -> (i64, u64) {
         let wall = t.clock == 0 || t.clock == 8;
         let boot = t.clock == 7 || t.clock == 9;
         let abs = flags & TFD_TIMER_ABSTIME != 0;
+        // (review 2: the generation before the clock is read)
+        t.gen = if value != 0 && ((wall && abs) || boot) { clock_gen() } else { 0 };
         t.target = if value == 0 {
             None
         } else if wall && abs {
@@ -538,8 +556,21 @@ pub fn restore(slot: u32, id: u64, rec: &[u8]) -> bool {
     if !matches!(clock, 0 | 1 | 7 | 8 | 9) || !crate::obj::reserve(slot, LX_OBJ_KIND_TIMERFD) {
         return false;
     }
-    let mut t = Tfd { id, pend: Vec::new(), clock, next: (next != 0).then_some(next), interval, armed: None, readers: Vec::new(), target: None, cancel_on_set: false, wall_off: 0, canceled: false };
-    t.arm(slot, now());
+    let mut t = Tfd { id, pend: Vec::new(), clock, next: (next != 0).then_some(next), interval, armed: None, readers: Vec::new(), target: None, cancel_on_set: false, wall_off: 0, canceled: false, gen: 0 };
+    // w26-p review 2: the time on its own clock and CANCEL_ON_SET, when the record has them
+    if let (Some(flags), Some(at), Some(off)) = (r.u64(), r.u64(), r.u64()) {
+        let base = flags & 0xFF;
+        if (1..=2).contains(&base) && t.next.is_some() {
+            t.target = Some(((base - 1) as u8, at as i64 as i128));
+        }
+        t.cancel_on_set = flags & 1 << 8 != 0;
+        t.wall_off = off as i64;
+    }
+    // (the clock may have been set while the record waited: worked out again; a moved
+    // wall clock cancels a CANCEL_ON_SET timer as it would have)
+    let now = now();
+    t.clock_check(now);
+    t.arm(slot, now);
     T.lock().insert(slot, t);
     true
 }

@@ -370,6 +370,31 @@ static int inhibited_by(const char *what, const char *mode, unsigned uid) {
     return 0;
 }
 
+/* Review 2: whether `uid` holds the screen locker's own sleep delay lock (KDE's
+ * kscreenlocker takes it as "Screen Locker"; also by its program: ksmserver, kwin, the
+ * locker's greeter), not just any delay lock of the user (powerdevil's, an app's). */
+static int locker_lock_held(unsigned uid) {
+    for (int i = 0; i < MAX_INHIBITORS; i++) {
+        struct inhibitor *in = &inhibitors[i];
+        if (!in->used || in->uid != uid || strcmp(in->mode, "delay") || !has_word(in->what, "sleep"))
+            continue;
+        if (!strcasecmp(in->who, "Screen Locker"))
+            return 1;
+        char p[64], comm[32] = "";
+        snprintf(p, sizeof p, "/proc/%d/comm", (int)in->pid);
+        FILE *f = in->pid > 0 ? fopen(p, "r") : NULL;
+        if (f) {
+            if (!fgets(comm, sizeof comm, f))
+                comm[0] = 0;
+            fclose(f);
+        }
+        comm[strcspn(comm, "\n")] = 0;
+        if (!strcmp(comm, "ksmserver") || !strcmp(comm, "kwin_wayland") || !strcmp(comm, "kscreenlocker_g"))
+            return 1;
+    }
+    return 0;
+}
+
 /* The kinds locked in `mode`, colon-separated (BlockInhibited, DelayInhibited). */
 static void inhibited_list(const char *mode, char *out, size_t len) {
     static const char *const kinds[] = {"shutdown", "sleep", "idle", "handle-power-key", "handle-suspend-key", "handle-hibernate-key",
@@ -2209,10 +2234,10 @@ static void enter_sleep(void) {
     inhibited_list("delay", left, sizeof left);
     if (has_word(left, "sleep"))
         logmsg("sleep: delay locks still held after 5 s: entering the sleep anyway");
-    /* Review 1: the active session's own delay lock (its screen locker) not released: the
-     * screen may not be locked; the kernel keeps it black after the wake until the session
-     * draws again ("unlocked") */
-    int unlocked = active >= 0 && inhibited_by("sleep", "delay", sessions[active].uid);
+    /* Review 1: the active session's screen locker's delay lock not released: the screen
+     * may not be locked; the kernel keeps it black after the wake until the session draws
+     * again, 5 s at most ("unlocked"). Review 2: the locker's own lock only */
+    int unlocked = active >= 0 && locker_lock_held(sessions[active].uid);
     pid_t c = fork();
     if (c == 0) {
         sync();
@@ -2223,7 +2248,7 @@ static void enter_sleep(void) {
     char words[160];
     sleep_words(words, sizeof words - 10);
     if (unlocked) {
-        logmsg("sleep: the active session's delay lock is still held: the screen may not be locked");
+        logmsg("sleep: the screen locker's delay lock is still held: the screen may not be locked");
         snprintf(words + strlen(words), sizeof words - strlen(words), "%sunlocked", words[0] ? " " : "");
     }
     long long t0 = now_ms();
@@ -2232,8 +2257,10 @@ static void enter_sleep(void) {
     int e = errno;
     logmsg("sleep: %s after %lld ms", rc == 0 ? "back" : strerror(e), now_ms() - t0);
     /* Review 1: Suspend calls queued during the sleep (or arriving just after it) do not
-     * put the machine straight back to sleep */
-    sleep_quiet_until = now_ms() + 2000;
+     * put the machine straight back to sleep. Review 2: only after a sleep (a refused or
+     * failed one leaves a new request free) */
+    if (rc == 0)
+        sleep_quiet_until = now_ms() + 2000;
     prepare_for_sleep(FALSE);
 }
 

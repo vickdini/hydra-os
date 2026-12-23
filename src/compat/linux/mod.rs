@@ -104,6 +104,7 @@ pub mod recent;
 pub mod process;
 #[cfg(target_os = "uefi")]
 pub mod ptimer;
+pub mod clockjump; // w26-p review 2: deadlines on clocks that jump (plain logic)
 #[cfg(target_os = "uefi")]
 pub mod rtnetlink;
 #[cfg(target_os = "uefi")]

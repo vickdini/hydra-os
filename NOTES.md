@@ -1044,3 +1044,16 @@ Suspend to RAM (ACPI S3) and idle blanking (wave 26, group 26-P). Design and res
     (`rtc::wall_now_ns`/`boot_ns`, `lx::timer::clock_was_set`), `tests/host-t29` (`rtc`,
     `ptimer::{Base, base_now, mono_deadline, CLOCK_SET, clock_was_set}`).
   - New: `tests/hydra-logind/` (C tests of the sleep logic), `tests/sleep/w26p-clock.c`.
+- Review 2 (shared files):
+  - `src/ipc/protocol.rs`: `LX_TIMER_CLOCK_GEN` (5: the clock-set generation; passed back in
+    bits 8.. of `LX_TIMER_ARM_CLOCK`); `LxSysInfo.slept_ns` appended (`src/lx/info.rs`:
+    `SYS_INFO_V1` = size - 24; `tests/host-w7-40` size check updated).
+  - `src/lx/timer.rs`: `CLOCK_GEN` (moved on in `clock_was_set`; an arm with an old one is
+    due at once). `userland/drivers/lx-ipc/src/timerfd.rs`: the generation, the record keeps
+    the own-clock target and `CANCEL_ON_SET` (optional trailing fields).
+  - New `src/compat/linux/clockjump.rs` (plain sums; `pub mod` in `compat/linux/mod.rs`,
+    `#[path]` into lx-ipc and `tests/host-w26-p`). `process.rs`: `SLEEP_TARGETS` (restarted
+    clock sleeps), `sysinfo` uptime with the sleep. `lx-proc` `/proc/uptime` with the sleep.
+  - `src/ipc/screen.rs`: `redraw_later` (5 s after a wake left black). Drivers ahci, nvme:
+    `SUSPEND_BUDGET_MS`/`WAKE_BUDGET_MS` (a `BUDGET_END` every `Deadline` stops at);
+    `acpi_s5::driver_sleep_limits` mirrors them (host test reads the driver sources).

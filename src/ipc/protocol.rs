@@ -1853,6 +1853,12 @@ pub const LX_TIMER_VVAR: u64 = 3;
 /// woke from S3: for deadlines on the wall clock or `CLOCK_BOOTTIME`, which the server
 /// works out again (and `TFD_TIMER_CANCEL_ON_SET`).
 pub const LX_TIMER_ARM_CLOCK: u64 = 4;
+/// w26-p review 2: `SYS_LX_TIMER` operation: returns the clock-set generation (moves on
+/// at every `clock_was_set`, never 0). Passed back in bits 8.. of [`LX_TIMER_ARM_CLOCK`]
+/// (`LX_TIMER_ARM_CLOCK | gen << 8`), it closes the gap between reading the clock and
+/// arming: a generation that moved on meanwhile fires the timer at once (its deadline is
+/// worked out again). 0 there: not checked.
+pub const LX_TIMER_CLOCK_GEN: u64 = 5;
 
 /// The clock's state page ([`LX_TIMER_VVAR`]; the vDSO's `[vvar]`): under sequence counter
 /// `seq` (odd: being written), monotonic ns = `base_ns` + ((TSC - `base_tsc`) * `mult` +
@@ -2771,6 +2777,9 @@ pub struct LxSysInfo {
     /// The boot CPU's microcode revision (`IA32_BIOS_SIGN_ID` bits 32..64; 0: unknown).
     pub ucode: u64,
     // wave15 GD end
+    /// w26-p review 2: the time spent asleep (S3) since boot, ns (`/proc/uptime` counts it,
+    /// as Linux's).
+    pub slept_ns: u64,
 }
 
 impl Default for LxSysInfo {
@@ -2793,6 +2802,7 @@ impl Default for LxSysInfo {
             swap_free: 0,
             tsc_khz: 0, // wave15 GD
             ucode: 0, // wave15 GD
+            slept_ns: 0, // w26-p
         }
     }
 }
