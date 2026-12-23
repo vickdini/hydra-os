@@ -521,6 +521,28 @@ pub(crate) fn base_dir(dirfd: i64, path: &[u8]) -> Result<(u64, String), i64> {
 ///
 /// # Returns
 /// `Some(Arc<crate::sync::YieldLock<OpenFile>>)` if descriptor is a VFS node, `None` otherwise.
+/// w26-k: `fchown` of descriptor `fd` when it is a pipe end or a socket (`None`: another
+/// kind): root may give it any owner, others only leave it (`-1`); EPERM otherwise. The owner
+/// is not kept (a pipe's or socket's owner decides nothing here).
+fn fchown_anon(fd: i32, uid: u64, gid: u64) -> Option<i64> {
+    use crate::ipc::protocol::*;
+    if fd < 0 {
+        return None;
+    }
+    let anon = crate::task::with_current_fds_mut(|fds| match fds.get(fd as usize) {
+        Some(FileDescriptor::PipeRead(_) | FileDescriptor::PipeWrite(_)) => true,
+        Some(FileDescriptor::Device(d)) => d.as_server().is_some_and(|o| matches!(o.kind(), LX_OBJ_KIND_PIPE_R | LX_OBJ_KIND_PIPE_W | LX_OBJ_KIND_UNIX | LX_OBJ_KIND_INET | LX_OBJ_KIND_NETLINK)),
+        _ => false,
+    });
+    if !anon {
+        return None;
+    }
+    const CAP_CHOWN: u64 = 1 << 0;
+    let (euid, caps) = crate::task::with_current_task_mut(|t| (t.euid, t.caps.effective)).unwrap_or((u32::MAX, 0));
+    let keep = uid as u32 == u32::MAX && gid as u32 == u32::MAX;
+    Some(if keep || euid == 0 || caps & CAP_CHOWN != 0 { 0 } else { EPERM })
+}
+
 fn fd_vnode(fd: i32) -> Option<Arc<crate::sync::YieldLock<OpenFile>>> {
     if fd < 0 {
         return None;
@@ -3294,6 +3316,11 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
         NR_LCHOWN => setattr_at(AT_FDCWD, a[0], false, false, chown_set(a[1], a[2]), chown_ok(a[1], a[2])),
         NR_FCHOWNAT => setattr_at(a[0] as i64, a[1], a[4] & AT_SYMLINK_NOFOLLOW == 0, a[4] & AT_EMPTY_PATH != 0, chown_set(a[2], a[3]), chown_ok(a[2], a[3])),
         NR_FCHOWN => {
+            // w26-k: a pipe or a socket (an inode of its own on Linux: runc's shim gives the
+            // container's user its stdio pipes); nothing here keeps an owner for it
+            if let Some(r) = fchown_anon(a[0] as i32, a[1], a[2]) {
+                return Some(r);
+            }
             fd_vnode(a[0] as i32)?;
             setattr_at(a[0] as i64, 0, true, true, chown_set(a[1], a[2]), chown_ok(a[1], a[2]))
         }

@@ -708,6 +708,8 @@ pub mod compat {
             pub fn on_spawn(child: u64, _tgid: u64, _creator: u64, _flags: u64) -> (u64, u64) {
                 (child, child)
             }
+            /// *stub* w26-k: a new thread takes its creator's own network namespace.
+            pub fn inherit_thread_net(_creator: u64, _child: u64, _tgid: u64, _flags: u64) {}
         }
         use core::sync::atomic::Ordering;
         #[path = "../../../../../src/compat/linux/types.rs"]

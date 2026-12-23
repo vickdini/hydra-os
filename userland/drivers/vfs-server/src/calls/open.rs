@@ -191,7 +191,12 @@ fn open_or_fifo(cx: &Cx, fifo: &mut u64, tail: &mut u32) -> Result<i64, i64> {
         k.find(c, &path, follow)?
     };
     // wave7 G7-5 begin
-    if attr.mode & rules::S_IFMT == 0o010000 && n.mnt == 0 && flags & rules::O_DIRECTORY == 0 {
+    // (w26-k: in another mount namespace too, a FIFO of a pool tree: its object is the pool's,
+    // the pipe lx-ipc keeps for it the same; a re-open through `/proc/self/fd/N` of an O_PATH
+    // descriptor comes here and has no path for the kernel to open: containerd's fifos)
+    let v = &k.w.view;
+    let pool_node = n.mnt == 0 || (v.ns != 0 && v.walkable(n) && crate::fuse::wire::split(n.ino).is_none() && crate::mount::tmpfs_of(v.ns, n.mnt).is_none());
+    if attr.mode & rules::S_IFMT == 0o010000 && pool_node && flags & rules::O_DIRECTORY == 0 {
         let want = match flags & rules::O_ACCMODE {
             rules::O_RDONLY => rules::MAY_READ,
             rules::O_WRONLY => rules::MAY_WRITE,

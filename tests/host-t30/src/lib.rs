@@ -1228,6 +1228,10 @@ pub mod compat {
             pub fn net_id() -> u64 {
                 if net_isolated() { 4026532300 } else { 0 }
             }
+            /// *stub* w26-k: a thread's own network namespace: `Some(None)` (none; never busy).
+            pub fn thread_net_try(_tid: u64) -> Option<Option<u64>> {
+                Some(None)
+            }
             pub fn ipc_ns() -> u64 {
                 crate::fake::IPC_NS.load(core::sync::atomic::Ordering::Acquire)
             }

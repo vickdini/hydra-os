@@ -268,8 +268,8 @@ fn identity_round_trips() {
     // (wave13 13-C: 33 is /proc/<pid>/io now)
     // (wave16 GD: 49 is /proc/partitions now)
     // (w22-s: 62 is /proc/bus/input/devices now)
-    // (w25-s: 63 with 0 or 1 is /proc/sys/kernel/{hostname,domainname} now; 63 with 2 nothing)
-    for id in [[63, 2, 0, 0], [47, 0, 0, 0], [34, 1, 0, 0], [99, 1, 0, 0], [16, 0, 0, 1], [16, 1 << 31, 0, 1], [16, 5, 1 << 31, 1], [13, 16, 0, 0], [48, 0, 3, 1]] {
+    // (w25-s: 63 with 0 or 1 is /proc/sys/kernel/{hostname,domainname} now; 63 with 2 nothing; w26-k: 63 with 2 is /proc/sys/net/ipv4/ip_forward, 3 nothing)
+    for id in [[63, 3, 0, 0], [47, 0, 0, 0], [34, 1, 0, 0], [99, 1, 0, 0], [16, 0, 0, 1], [16, 1 << 31, 0, 1], [16, 5, 1 << 31, 1], [13, 16, 0, 0], [48, 0, 3, 1]] {
         assert_eq!(path::of_ident(id), None, "{:?}", id);
     }
 }
@@ -341,8 +341,8 @@ fn classify_wave11_files_dirs_and_links() {
     assert_eq!(p("12/cwd"), Target::Link(Who::Pid(12), Link::Cwd));
     assert_eq!(p("12/root"), Target::Link(Who::Pid(12), Link::Root));
     assert_eq!(p("12/root/"), Target::Through(Who::Pid(12), Link::Root, 7)); // (wave13 GKW)
-    assert_eq!(p("self/ns/mnt"), Target::Link(Who::Caller, Link::Ns(2)));
-    assert_eq!(p("self/ns/pid_for_children"), Target::Link(Who::Caller, Link::Ns(5)));
+    assert_eq!(p("self/ns/mnt"), Target::Link(Who::Caller, Link::Ns(2, 0)));
+    assert_eq!(p("self/ns/pid_for_children"), Target::Link(Who::Caller, Link::Ns(5, 0)));
     assert_eq!(p("self/fdinfo/7"), Target::File(File::FdInfo { who: Who::Caller, fd: 7 }));
     assert_eq!(p("self/auxv"), f(Who::Caller, PidFile::Auxv));
     assert_eq!(p("self/cgroup"), f(Who::Caller, PidFile::Cgroup));

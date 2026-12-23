@@ -474,6 +474,14 @@ fn opt_str(cx: &Cx, ptr: u64) -> Option<String> {
     cx.user_cstr(ptr).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
+/// w26-k: whether `p` names a namespace file (`/proc/<who>/ns/<kind>`,
+/// `/proc/<who>/task/<tid>/ns/<kind>`).
+fn is_ns_path(p: &str) -> bool {
+    let Some(rest) = p.strip_prefix("/proc/") else { return false };
+    let parts: alloc::vec::Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    matches!(parts.as_slice(), [_, "ns", _] | [_, "task", _, "ns", _])
+}
+
 /// One try of a mount change: read the table, decide, write it back.
 fn change_once(cx: &Cx) -> Result<i64, i64> {
     let c = &cx.c;
@@ -484,6 +492,11 @@ fn change_once(cx: &Cx) -> Result<i64, i64> {
     let new_fuse = cx.nr == 165 && fs.as_deref().is_some_and(ktab::is_fuse_type) && a[3] & (ktab::MS_REMOUNT | ktab::MS_BIND | ktab::MS_MOVE) == 0;
     if !admin {
         return Err(EPERM);
+    }
+    // w26-k: a bind of a namespace file (`ip netns add`, Docker's sandboxes) is the kernel's:
+    // it pins the namespace for as long as the mount is in a table (`ns::pin_path`)
+    if cx.nr == 165 && a[3] & ktab::MS_BIND != 0 && a[3] & ktab::MS_REMOUNT == 0 && opt_str(cx, a[0]).is_some_and(|s| is_ns_path(&s)) {
+        return Err(calls::KERNEL);
     }
     if cx.nr == 166 && a[1] & !(ktab::MNT_FORCE | ktab::MNT_DETACH | ktab::MNT_EXPIRE | ktab::UMOUNT_NOFOLLOW) != 0 {
         return Err(ktab::EINVAL);

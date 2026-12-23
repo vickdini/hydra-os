@@ -395,6 +395,20 @@ pub mod ns {
     pub fn write_file(_rest: &str, buf: &[u8]) -> i64 {
         buf.len() as i64
     }
+    // w26-k: *stub* namespace pins (bind mounts of namespace files): none on the host
+    pub fn ns_ino_of_rest(_rest: &str) -> Option<u64> {
+        Some(4026531840)
+    }
+    pub fn pin_path(_rest: &str) -> Option<String> {
+        None
+    }
+    pub fn any_pins() -> bool {
+        false
+    }
+    pub fn pin_of_path(_p: &str) -> Option<u64> {
+        None
+    }
+    pub fn pins_sweep(_held: &alloc::collections::BTreeSet<u64>) {}
 }
 
 // --------------------------------------------------------------------- pty

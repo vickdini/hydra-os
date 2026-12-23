@@ -1098,13 +1098,16 @@ fn umount2(target: u64, flags: u64) -> i64 {
 /// Held from a pin's making until its mount is in the table, and through a sweep.
 static PIN_GUARD: Mutex<()> = Mutex::new(());
 
-/// Drops the pinned namespaces no mount table serves any more.
+/// Drops the pinned namespaces no mount table serves any more (the tables of mount
+/// namespaces no live process uses do not count: `ip netns exec` leaves one per command,
+/// which goes at the next [`collect`], as Linux frees a namespace with its last process).
 fn pins_sweep_all() {
     if !super::ns::any_pins() {
         return;
     }
     let _g = PIN_GUARD.lock();
-    let tables: Vec<Arc<Mutex<MountNs>>> = NAMESPACES.lock().values().cloned().collect();
+    let live: alloc::collections::BTreeSet<u64> = super::proc::PROCS.lock().values().filter(|p| !p.zombie).map(|p| p.ns.mnt).collect();
+    let tables: Vec<Arc<Mutex<MountNs>>> = NAMESPACES.lock().iter().filter(|(id, _)| live.contains(id)).map(|(_, t)| t.clone()).collect();
     let mut held = alloc::collections::BTreeSet::new();
     for t in tables {
         for m in t.lock().mounts.iter().flatten() {

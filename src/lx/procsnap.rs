@@ -762,7 +762,7 @@ pub mod glue {
             name: String::from_utf8_lossy(&d.name[..d.name_len as usize]).into_owned(),
             nonblock: AtomicBool::new(d.flags & O_NONBLOCK != 0),
             acc: d.flags & 3,
-            wkind: (d.flags >> crate::ipc::protocol::LX_PSNAP_W_SHIFT) & 7, // wave13 GKW
+            wkind: (d.flags >> crate::ipc::protocol::LX_PSNAP_W_SHIFT) & 0xF, // wave13 GKW (w26-k: four bits, kind 8)
             // wave16 GM
             mounts_seen: is_mount_table(&String::from_utf8_lossy(&d.name[..d.name_len as usize])).then(|| core::sync::atomic::AtomicU64::new(mount_events())),
         });

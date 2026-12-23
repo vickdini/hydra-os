@@ -988,3 +988,47 @@ Design and measurements: `docs/live-toram.md`.
   notify-send, PyQt6 QtDBus.
 - Merge: the lead should run IREP (installer e2e) as usual; 25-L ran the installer after a stick
   pull in `toram_vm.sh INSTALL=1` instead (IREP writes into E:\os\scratch).
+
+## w26-k
+
+Group 26-K (wave 26): containers step 1 (docs/containers-step1.md): nf_tables in net-server,
+the packet path (NAT, forwarding), bridges, per-thread network namespaces, namespace pins,
+Docker's hello-world. Shared files and what changed in them:
+- `src/ipc/protocol.rs`: `MSG_NETS_NFT` 0x9070, `MSG_NETS_NFT_MORE` 0x9071, `MSG_NETS_FWD`
+  0x9072 (range 0x9070..=0x907F is 26-K's), `NETS_LINK_BRIDGE` 4 (IFLIST: master at byte 116),
+  `LX_INFO_TASK_NSFD` (1 << 62), `LX_PSNAP_W_IPFWD` 8, `LX_PX_T_IPFWD` 12, `LX_NOTE_NETFWD` 15.
+- `src/lx/procsnap.rs`: the write kind is read with four bits (`& 0xF`, was `& 7`: kind 8).
+- `src/compat/linux/ns.rs` (end: w26-k block; `ns_of`, `split`, `is_ns_file`, `sys_unshare`,
+  `sys_setns` thread-aware), `proc.rs` (`has_thread`, `thread_exited` -> `ns::thread_gone`,
+  the exit's netns-gone check also asks `net_held_extra`), `src/task/scheduler.rs` (one line
+  after `on_spawn`: `ns::inherit_thread_net`), `src/lx/mod.rs` (`ident`: the thread's own net
+  namespace), `mount.rs` (bind of a namespace file = pin; `PIN_GUARD`, `pins_sweep_all` after
+  umount2/collect/put_table), `fs.rs` (ns file stat), `src/lx/magic.rs` (`task/<tid>/ns`),
+  `info.rs` (`LX_INFO_TASK_NSFD`), `procx.rs` (`LX_PX_T_IPFWD`), `vfs.rs` (`fchown` of pipes
+  and sockets: `fchown_anon`).
+- lx-proc `procfs/path.rs`: `Link::Ns(kind, tid)` (was `Ns(kind)`), `task/<tid>/ns/*`,
+  `File::IpForward` = identity `[63, 2, 0, 0]` (`host-w7-40` and `host-w25-s` now use
+  `[63, 3, 0, 0]` as "names nothing"), `MORE_SYS` 6; STATIC: `sys/kernel/threads-max`,
+  `sys/kernel/keys/{root_maxkeys,root_maxbytes,maxkeys,maxbytes}` (dockerd reads them),
+  `ip_forward` left STATIC.
+- lx-net: `netlink.rs` (`NETLINK_NETFILTER`; a netlink socket's calls use the socket's
+  namespace, `s.ns`), new `nfnl.rs`, `netc.rs` (end: `nft`, `ip_forward`; `IfRec.master`),
+  `rtnl.rs` (`IFLA_MASTER`, `IFLA_NET_NS_FD`, bridges), `main.rs` (`LX_NOTE_NETFWD`).
+- net-server: new `nft/` and `fwd.rs`; `main.rs` (the three messages, IFLIST master, link op 5
+  = master, `fwd::gc` in the timer round), `stack.rs` (`link_input(.., iif, ttl)`,
+  `port_used`, `handle_ip` pub(crate), the hooks in `send_ip_on` and the card input),
+  `netns.rs` (INBOX carries the link end and TTL; `link_push`; `nft::ns_gone`), `vnet.rs`
+  (`KIND_BRIDGE`, `master`, veth pairs die with a namespace; epair ends come back).
+  `tests/host-w13-fx` `namespace_gone`: epair comes back, a veth pair is deleted.
+- vfs-server: `mountcalls.rs` (a bind of `/proc/<who>/[task/<tid>/]ns/<kind>` is the kernel's:
+  `calls::KERNEL`), `calls/open.rs` (a FIFO of a pool tree in a non-initial mount namespace
+  opens through lx-ipc as in the first one: containerd's `/proc/self/fd/N` re-open of an
+  O_PATH FIFO got EIO).
+- Host test stubs for the new kernel functions: `tests/host/src/lib.rs`,
+  `tests/host-t26/src/fake/linux.rs`, `tests/host-t30`, `tests/host-t31`.
+- `tools/services/install-services.sh docker`: also writes `/usr/local/sbin/hydra-docker-start`,
+  drop-ins `docker.service.d/hydra.conf` and `containerd.service.d/hydra.conf`, and
+  `/etc/docker/daemon.json` (native snapshotter, cgroupfs) when missing. Docker is NOT installed
+  on the pool by default.
+- New host crate `tests/host-w26-k` (recorded iptables-nft/nft sessions, evaluation, NAT, the
+  packet path); VM test `tests/containers/vm-docker.sh` (phases base, units, docker).

@@ -29,6 +29,7 @@ for m in e; do mkdir -p $R/mnt/$m; mountpoint -q $R/mnt/$m || mount --bind /mnt/
 mkdir -p $D/www
 cp "$TREE/dist/x86_64/kernel.iso" $D/kernel.iso
 cp "$TREE/tests/containers/vm-guest.sh" "$TREE/tools/services/install-services.sh" $D/www/
+head -c 1048576 /dev/urandom > $D/www/big.bin
 cp "$TREE"/tests/containers/*.sh "$TREE"/tests/containers/*.nft $D/www/ 2>/dev/null
 # the small static test helpers built by tests/containers/build.sh (if any)
 cp "$TREE"/tests/containers/bin/* $D/www/ 2>/dev/null

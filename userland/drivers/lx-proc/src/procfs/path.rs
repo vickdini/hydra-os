@@ -254,7 +254,7 @@ pub fn of_ident(id: [u64; 4]) -> Option<(File, u64)> {
         c if c == SYS_BASE + 6 => File::MaxUserNs,
         PARTITIONS_CODE => File::Partitions, // wave16 GD
         INPUTDEV_CODE => File::InputDevices, // w22-s
-        UTS_CODE if id[1] == 2 => File::IpForward, // w26-k
+        UTS_CODE if id[1] == 2 => File::IpForward, // w26-k ([63, 2, 0, 0])
         UTS_CODE if id[1] <= 1 => File::Uts(id[1] == 1), // w25-s
         c if (NET_CODE..NET_CODE + LX_PX_NET_NAMES.len() as u64).contains(&c) => File::Net((c - NET_CODE) as u8),
         FDINFO_CODE => {
@@ -904,8 +904,12 @@ pub fn relative_tail(dir_name: &[u8], path: &[u8]) -> Option<alloc::vec::Vec<u8>
 }
 // wave11 GP end
 
-/// An inode number for a pseudo file (FNV-1a of its tail, never 0 or 1).
+/// An inode number for a pseudo file (FNV-1a of its tail, never 0 or 1); w26-k: the root's is
+/// 1 (`PROC_ROOT_INO`, which runc 1.4 checks before it trusts a procfs).
 pub fn ino_of(obj: u64, tail: &[u8]) -> u64 {
+    if tail.iter().all(|&b| b == b'/') {
+        return 1;
+    }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (obj & 0xFFFF_FFFF);
     for &b in tail {
         h ^= b as u64;
