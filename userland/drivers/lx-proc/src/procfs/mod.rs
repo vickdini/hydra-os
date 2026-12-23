@@ -828,6 +828,13 @@ fn list(id: u64, d: Dir) -> Result<Vec<u8>, i64> {
             for n in ["comm", "stat", "status"] {
                 push(n, text::DT_REG);
             }
+            // w26-k: the process's descriptors and namespaces (a thread's view)
+            for n in ["fd", "fdinfo", "ns"] {
+                push(n, text::DT_DIR);
+            }
+            for n in ["cwd", "exe", "root"] {
+                push(n, text::DT_LNK);
+            }
         }
         // wave13 GKW: net/ and the sound card's directories
         Dir::Named(0) => {

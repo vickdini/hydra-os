@@ -593,10 +593,10 @@ pub fn through(tail: &[u8]) -> Option<(Who, Link, usize)> {
             c => v.push(core::str::from_utf8(c).ok()?),
         }
         let link = match v.as_slice() {
-            [_, "fd", n] => Link::Fd(number(n)?),
-            [_, "cwd"] => Link::Cwd,
-            [_, "root"] => Link::Root,
-            [_, "exe"] => Link::Exe,
+            [_, "fd", n] | [_, "task", _, "fd", n] => Link::Fd(number(n)?), // (w26-k: a thread's)
+            [_, "cwd"] | [_, "task", _, "cwd"] => Link::Cwd,
+            [_, "root"] | [_, "task", _, "root"] => Link::Root,
+            [_, "exe"] | [_, "task", _, "exe"] => Link::Exe,
             _ => continue,
         };
         // (only with something after the link: the link itself is [`classify`]'s)
@@ -844,6 +844,23 @@ pub fn classify(obj: u64, tail: &[u8]) -> Target {
                     (Some(tid), Some(i)) if tid != 0 && tid <= 0xFF_FFFF => Target::Link(who, Link::Ns(i as u8, tid as u32)),
                     _ => Target::Missing,
                 },
+                // w26-k: a thread's descriptors and links are its process's (the threads share
+                // them: runc 1.4 re-opens through /proc/thread-self/fd/N)
+                ["task", t, "fd" | "fdinfo" | "exe" | "cwd" | "root", ..] if !number(t).is_some_and(|tid| tid != 0) => Target::Missing,
+                ["task", _, "fd"] => Target::Dir(Dir::Fd(who)),
+                ["task", _, "fdinfo"] => Target::Dir(Dir::FdInfo(who)),
+                ["task", _, "fd", n] if !trailing => match number(n) {
+                    Some(fd) => Target::Link(who, Link::Fd(fd)),
+                    _ => Target::Missing,
+                },
+                ["task", _, "fdinfo", n] => match number(n) {
+                    Some(fd) => file(File::FdInfo { who, fd }),
+                    _ => Target::Missing,
+                },
+                ["task", _, "exe"] if !trailing => Target::Link(who, Link::Exe),
+                ["task", _, "cwd"] if !trailing => Target::Link(who, Link::Cwd),
+                ["task", _, "root"] if !trailing => Target::Link(who, Link::Root),
+                ["task", _, "fd", _, _, ..] | ["task", _, "cwd" | "root" | "exe", _, ..] => Target::Missing,
                 ["task", t, f] => match (number(t), pid_file(f, true)) {
                     (Some(tid), Some(f)) if tid != 0 => file(File::Pid { who, tid, file: f }),
                     _ => Target::Missing,

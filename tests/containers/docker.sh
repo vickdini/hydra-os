@@ -23,35 +23,36 @@ else
         for i in \$(seq 1 60); do [ -S /run/containerd/containerd.sock ] && break; sleep 0.5; done
         exec dockerd --debug >$L/dkd.log 2>&1" &
 fi
-for _ in $(seq 1 90); do timeout 5 docker version >/dev/null 2>&1 && break; sleep 1; done
-echo "dockerd up after $(secs $t0) s: $(timeout 5 docker version --format '{{.Server.Version}}' 2>&1 | head -1)"
-echo "info: $(timeout 20 docker info 2>&1 | grep -E 'Storage Driver|Cgroup Driver|Cgroup Version|WARNING' | tr '\n' ';' | cut -c1-600)"
+for _ in $(seq 1 90); do timeout -k 10 5 docker version >/dev/null 2>&1 && break; sleep 1; done
+echo "dockerd up after $(secs $t0) s: $(timeout -k 10 5 docker version --format '{{.Server.Version}}' 2>&1 | head -1)"
+echo "info: $(timeout -k 10 20 docker info 2>&1 | grep -E 'Storage Driver|Cgroup Driver|Cgroup Version|WARNING' | tr '\n' ';' | cut -c1-600)"
 echo "docker0: $(ip -o addr show docker0 2>&1 | head -1 | cut -c1-120)"
 echo "ip_forward: $(cat /proc/sys/net/ipv4/ip_forward)"
 echo "nat rules: $(iptables -t nat -S 2>&1 | tr '\n' ';' | cut -c1-500)"
 t0=$(ms)
-timeout 300 docker pull hello-world 2>&1 | tail -1
+timeout -k 10 300 docker pull hello-world 2>&1 | tail -1
 echo "RESULT pull hello-world took $(secs $t0) s"
 t0=$(ms)
-timeout 180 docker run --rm hello-world > /tmp/hw.out 2>&1
+timeout -k 10 180 docker run --rm hello-world > /tmp/hw.out 2>&1
 rc=$?
 echo "RESULT run hello-world rc=$rc took $(secs $t0) s: $(grep -m1 'Hello from Docker' /tmp/hw.out || head -3 /tmp/hw.out | tr '\n' ';' | cut -c1-600)"
 if [ $rc -ne 0 ]; then
     t0=$(ms)
-    timeout 180 docker run --rm --security-opt seccomp=unconfined hello-world > /tmp/hw.out 2>&1
+    timeout -k 10 180 docker run --rm --security-opt seccomp=unconfined hello-world > /tmp/hw.out 2>&1
     echo "RESULT run hello-world seccomp=unconfined rc=$? took $(secs $t0) s: $(grep -m1 'Hello from Docker' /tmp/hw.out || head -3 /tmp/hw.out | tr '\n' ';' | cut -c1-600)"
 fi
 t0=$(ms)
-timeout 300 docker pull busybox 2>&1 | tail -1
+timeout -k 10 300 docker pull busybox 2>&1 | tail -1
 echo "RESULT pull busybox took $(secs $t0) s"
 t0=$(ms)
-timeout 120 docker run --rm busybox wget -qO- "http://10.0.2.2:$HOSTPORT/docker.sh" > /tmp/bb.out 2>&1
+timeout -k 10 120 docker run --rm busybox wget -qO- "http://10.0.2.2:$HOSTPORT/docker.sh" > /tmp/bb.out 2>&1
 echo "RESULT busybox wget 10.0.2.2 rc=$? took $(secs $t0) s: $(grep -c W26K /tmp/bb.out 2>/dev/null) lines; $(head -2 /tmp/bb.out | tr '\n' ';' | cut -c1-300)"
 t0=$(ms)
-timeout 120 docker run --rm busybox wget -qO- http://example.com > /tmp/bb2.out 2>&1
+timeout -k 10 120 docker run --rm busybox wget -qO- http://example.com > /tmp/bb2.out 2>&1
 echo "RESULT busybox wget example.com rc=$? took $(secs $t0) s: $(grep -o '<title>[^<]*' /tmp/bb2.out || head -2 /tmp/bb2.out | tr '\n' ';' | cut -c1-300)"
-timeout 60 docker run --rm busybox ip -o addr 2>&1 | cut -c1-120 | head -4
-echo "containers left: $(timeout 20 docker ps -aq | wc -l)"
+timeout -k 10 60 docker run --rm busybox ip -o addr 2>&1 | cut -c1-120 | head -4
+echo "processes: $(ps -eo comm= | sort | uniq -c | sort -rn | head -12 | tr -s ' \n' ' ')"
+echo "containers left: $(timeout -k 10 20 docker ps -aq | wc -l)"
 echo "dockerd errors:"
 grep -aiE 'level=(error|fatal|warn)' $L/dkd.log $L/start.log 2>/dev/null | tail -n 25 | cut -c1-500
 echo "containerd errors:"

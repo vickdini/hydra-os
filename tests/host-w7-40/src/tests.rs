@@ -343,6 +343,13 @@ fn classify_wave11_files_dirs_and_links() {
     assert_eq!(p("12/root/"), Target::Through(Who::Pid(12), Link::Root, 7)); // (wave13 GKW)
     assert_eq!(p("self/ns/mnt"), Target::Link(Who::Caller, Link::Ns(2, 0)));
     assert_eq!(p("self/ns/pid_for_children"), Target::Link(Who::Caller, Link::Ns(5, 0)));
+    // w26-k: a thread's namespaces, descriptors and links
+    assert_eq!(p("self/task/9/ns/net"), Target::Link(Who::Caller, Link::Ns(path_ns("net"), 9)));
+    assert_eq!(p("12/task/13/fd"), Target::Dir(Dir::Fd(Who::Pid(12))));
+    assert_eq!(p("12/task/13/fd/4"), Target::Link(Who::Pid(12), Link::Fd(4)));
+    assert_eq!(p("12/task/13/cwd"), Target::Link(Who::Pid(12), Link::Cwd));
+    assert_eq!(p("12/task/0/fd"), Target::Missing);
+    assert_eq!(p("12/task/13/fd/4/x"), Target::Through(Who::Pid(12), Link::Fd(4), 15)); // (a walk through the link)
     assert_eq!(p("self/fdinfo/7"), Target::File(File::FdInfo { who: Who::Caller, fd: 7 }));
     assert_eq!(p("self/auxv"), f(Who::Caller, PidFile::Auxv));
     assert_eq!(p("self/cgroup"), f(Who::Caller, PidFile::Cgroup));
@@ -526,15 +533,22 @@ fn components_reject_dotdot() {
     assert_eq!(path::components(b""), Some(Vec::new()));
 }
 
+fn path_ns(n: &str) -> u8 {
+    crate::proto::LX_PX_NS_NAMES.iter().position(|k| *k == n).unwrap() as u8
+}
+
 #[test]
 fn inode_numbers_are_stable_and_distinct() {
     let a = path::ino_of(1, b"uptime");
     assert_eq!(a, path::ino_of(1, b"uptime"));
     assert_ne!(a, path::ino_of(1, b"loadavg"));
     assert_ne!(a, path::ino_of(2, b"uptime"));
-    for t in [&b""[..], b"x", b"self/stat"] {
+    for t in [&b"x"[..], b"self/stat"] {
         assert!(path::ino_of(1, t) >= 2);
     }
+    // (w26-k: the root is PROC_ROOT_INO, 1, as runc 1.4 checks)
+    assert_eq!(path::ino_of(1, b""), 1);
+    assert_eq!(path::ino_of(1, b"/"), 1);
 }
 
 #[test]

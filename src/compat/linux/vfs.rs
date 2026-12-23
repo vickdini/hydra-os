@@ -514,23 +514,16 @@ pub(crate) fn base_dir(dirfd: i64, path: &[u8]) -> Result<(u64, String), i64> {
     }
 }
 
-/// Retrieves the open VFS file object corresponding to `fd`.
-///
-/// # Arguments
-/// * `fd` - File descriptor index.
-///
-/// # Returns
-/// `Some(Arc<crate::sync::YieldLock<OpenFile>>)` if descriptor is a VFS node, `None` otherwise.
-/// w26-k: `fchown` of descriptor `fd` when it is a pipe end or a socket (`None`: another
-/// kind): root may give it any owner, others only leave it (`-1`); EPERM otherwise. The owner
-/// is not kept (a pipe's or socket's owner decides nothing here).
+/// w26-k: `fchown` (and `fchmod`) of descriptor `fd` when it is a pipe end, a memfd or a
+/// socket (`None`: another kind): root may give it any owner, others only leave it (`-1`);
+/// EPERM otherwise. The owner and mode are not kept (they decide nothing here).
 fn fchown_anon(fd: i32, uid: u64, gid: u64) -> Option<i64> {
     use crate::ipc::protocol::*;
     if fd < 0 {
         return None;
     }
     let anon = crate::task::with_current_fds_mut(|fds| match fds.get(fd as usize) {
-        Some(FileDescriptor::PipeRead(_) | FileDescriptor::PipeWrite(_)) => true,
+        Some(FileDescriptor::PipeRead(_) | FileDescriptor::PipeWrite(_) | FileDescriptor::MemFd { .. }) => true,
         Some(FileDescriptor::Device(d)) => d.as_server().is_some_and(|o| matches!(o.kind(), LX_OBJ_KIND_PIPE_R | LX_OBJ_KIND_PIPE_W | LX_OBJ_KIND_UNIX | LX_OBJ_KIND_INET | LX_OBJ_KIND_NETLINK)),
         _ => false,
     });
@@ -543,6 +536,13 @@ fn fchown_anon(fd: i32, uid: u64, gid: u64) -> Option<i64> {
     Some(if keep || euid == 0 || caps & CAP_CHOWN != 0 { 0 } else { EPERM })
 }
 
+/// Retrieves the open VFS file object corresponding to `fd`.
+///
+/// # Arguments
+/// * `fd` - File descriptor index.
+///
+/// # Returns
+/// `Some(Arc<crate::sync::YieldLock<OpenFile>>)` if descriptor is a VFS node, `None` otherwise.
 fn fd_vnode(fd: i32) -> Option<Arc<crate::sync::YieldLock<OpenFile>>> {
     if fd < 0 {
         return None;
@@ -3309,6 +3309,11 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             setattr_at(a[0] as i64, a[1], a[3] & AT_SYMLINK_NOFOLLOW == 0, a[3] & AT_EMPTY_PATH != 0, SetAttr { mode: Some(a[2] as u32), ..SetAttr::default() }, owner_or_root)
         }
         NR_FCHMOD => {
+            // w26-k: a memfd, pipe or socket (runc seals its memfd copy of itself after a
+            // chmod): its owner's change is taken; the mode is not kept
+            if let Some(r) = fchown_anon(a[0] as i32, u32::MAX as u64, u32::MAX as u64) {
+                return Some(r);
+            }
             fd_vnode(a[0] as i32)?;
             setattr_at(a[0] as i64, 0, true, true, SetAttr { mode: Some(a[1] as u32), ..SetAttr::default() }, owner_or_root)
         }
