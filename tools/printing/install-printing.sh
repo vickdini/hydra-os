@@ -22,7 +22,8 @@
 #      install-services.sh: units enabled before stay as they are), before installing, so
 #      that cups, cups-browsed and avahi-daemon are started by Hydra's system manager.
 #   2. apt-get install --no-install-recommends: cups, cups-browsed, printer-driver-cups-pdf,
-#      avahi-daemon, avahi-utils, libnss-mdns (printer names ending in .local), print-manager.
+#      avahi-daemon, avahi-utils, libnss-mdns (printer names ending in .local), print-manager,
+#      system-config-printer-common (its D-Bus helper: the printer settings ask for it).
 #   3. Adds the desktop users (members of "sudo") to "lpadmin", as Ubuntu's installer does:
 #      CUPS then lets them add, change and remove printers from KDE's settings without a
 #      password (CUPS' default policy: @SYSTEM = lpadmin, checked by the local socket's peer
@@ -60,7 +61,7 @@ manager_off() { sed 's/^[[:space:]]*//; s/[[:space:]]*$//' /etc/hydra/systemd-sy
 
 check() {
     say "packages:"
-    for p in cups cups-browsed printer-driver-cups-pdf avahi-daemon libnss-mdns print-manager; do
+    for p in cups cups-browsed printer-driver-cups-pdf avahi-daemon libnss-mdns print-manager system-config-printer-common; do
         if installed $p; then echo "  $p $(dpkg-query -W -f='${Version}' $p)"; else echo "  $p (not installed)"; fi
     done
     if command -v systemctl >/dev/null && mgr_up; then
@@ -118,7 +119,7 @@ else
 fi
 
 # 2. the packages
-want="cups printer-driver-cups-pdf avahi-daemon avahi-utils libnss-mdns print-manager"
+want="cups printer-driver-cups-pdf avahi-daemon avahi-utils libnss-mdns print-manager system-config-printer-common"
 [ $BROWSED = 1 ] && want="$want cups-browsed"
 need=""
 for p in $want; do installed "$p" || need="$need $p"; done

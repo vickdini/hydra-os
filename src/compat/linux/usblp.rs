@@ -67,6 +67,8 @@ pub struct Printer {
     /// Device descriptor, then the configuration descriptors.
     pub desc: Vec<u8>,
     pub strings: [String; 3],
+    /// The IEEE 1284 device ID's text (sysfs `ieee1284_id`, as Linux's usblp shows it).
+    pub ieee1284: Vec<u8>,
     /// Where `hwinfo` placed it: bus, device number (0: not placed yet).
     pub bus: u32,
     pub dev: u32,
@@ -163,6 +165,16 @@ impl UserMem for Mem {
     }
 }
 
+/// The text of a raw `GET_DEVICE_ID` answer (big-endian length counting itself), printable
+/// ASCII only, at most 1022 bytes.
+fn device_id_text(d: &[u8]) -> Vec<u8> {
+    if d.len() < 2 {
+        return Vec::new();
+    }
+    let n = (u16::from_be_bytes([d[0], d[1]]) as usize).clamp(2, d.len()).min(1024);
+    d[2..n].iter().copied().take_while(|&c| c != 0).filter(|c| (0x20..0x7F).contains(c)).collect()
+}
+
 /// Reads the driver's list again (and each printer's descriptors and strings). Keeps the
 /// places `hwinfo` gave the printers that are still there.
 pub fn refresh() {
@@ -203,6 +215,7 @@ pub fn refresh() {
         if let Some(o) = old.iter().find(|o| o.id == id) {
             p.desc = o.desc.clone();
             p.strings = o.strings.clone();
+            p.ieee1284 = o.ieee1284.clone();
         } else {
             if let Ok((_, d)) = call(MSG_USBLP_DESC, [id as u64, 0, 0, 0], &[], |a| a[0] as usize) {
                 p.desc = d;
@@ -211,6 +224,9 @@ pub fn refresh() {
                 for (k, part) in s.split(|&c| c == 0).take(3).enumerate() {
                     p.strings[k] = part.iter().map(|&c| if (0x20..0x7F).contains(&c) { c as char } else { '?' }).collect();
                 }
+            }
+            if let Ok((_, d)) = call(MSG_USBLP_DEVID, [id as u64, 0, 0, 0], &[], |a| a[0] as usize) {
+                p.ieee1284 = device_id_text(&d);
             }
             crate::kprintln!("[usblp] printer {}: {:04x}:{:04x} {} {} (interface {}, protocol {})", id, p.vid, p.pid, p.strings[0], p.strings[1], p.iface, p.protocol);
         }
@@ -364,6 +380,9 @@ pub fn usb_printer_entries(controllers: &[String], disks: &[(usize, UsbDisk)]) -
         let alias = format!("usb:v{:04X}p{:04X}d{:04X}dc{:02X}dsc{:02X}dp{:02X}ic07isc01ip{:02X}in{:02X}", p.vid, p.pid, p.bcd, class, sub, proto, p.protocol, p.iface);
         out.push(file(format!("{}/modalias", idir), format!("{}\n", alias).into_bytes(), 0o444));
         out.push(file(format!("{}/uevent", idir), format!("DEVTYPE=usb_interface\nDRIVER=usblp\nPRODUCT={:x}/{:x}/{:x}\nTYPE={}/{}/{}\nINTERFACE=7/1/{}\nMODALIAS={}\n", p.vid, p.pid, p.bcd, class, sub, proto, p.protocol, alias).into_bytes(), 0o644));
+        let mut id = p.ieee1284.clone();
+        id.push(b'\n');
+        out.push(file(format!("{}/ieee1284_id", idir), id, 0o444));
         out.push(Entry::Link(format!("{}/subsystem", idir), String::from("../../../../../../bus/usb")));
         out.push(Entry::Link(format!("{}/driver", idir), String::from("../../../../../../bus/usb/drivers/usblp")));
         // the usblp class device
@@ -372,6 +391,7 @@ pub fn usb_printer_entries(controllers: &[String], disks: &[(usize, UsbDisk)]) -
         out.push(file(format!("{}/dev", cdir), format!("{}:{}\n", LP_MAJOR, n).into_bytes(), 0o444));
         out.push(file(format!("{}/uevent", cdir), format!("MAJOR={}\nMINOR={}\nDEVNAME=usb/{}\n", LP_MAJOR, n, lp).into_bytes(), 0o644));
         out.push(Entry::Link(format!("{}/subsystem", cdir), String::from("../../../../../../../../class/usbmisc")));
+        out.push(Entry::Link(format!("{}/device", cdir), String::from("../..")));
         out.push(Entry::Link(format!("/sys/class/usbmisc/{}", lp), format!("../../devices/pci0000:00/{}/{}/{}/{}/usbmisc/{}", slot, hub, name, ifname, lp)));
         out.push(Entry::Link(format!("/sys/dev/char/{}:{}", LP_MAJOR, n), format!("../../devices/pci0000:00/{}/{}/{}/{}/usbmisc/{}", slot, hub, name, ifname, lp)));
         out.push(Entry::Link(format!("/sys/bus/usb/devices/{}", name), format!("../../../devices/pci0000:00/{}/{}/{}", slot, hub, name)));

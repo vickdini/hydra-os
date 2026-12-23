@@ -1,0 +1,141 @@
+# Printing on Hydra
+
+Wave 26, group 26-D. CUPS (Ubuntu 26.04's 2.4.16) runs in Hydra's Ubuntu root as a system
+service; KDE's printer settings (print-manager 6.6, System Settings > Printers) and print
+dialogs talk to it as on Ubuntu. What Hydra adds:
+
+| Part | Where | What |
+|------|-------|------|
+| USB printer class driver | `userland/drivers/usb-printer` (ring 3, endpoint `ENDPOINT_USB_LP` 0x3C) | Claims every printer interface (class 7/1) usb-driver offers; IEEE 1284 device ID; bulk OUT queue (256 KiB per printer, 16 KiB transfers, 12 in flight), bulk IN back channel (2 × 8 KiB reads always queued, 64 KiB kept) |
+| usbfs for printers | `src/compat/linux/usbfs.rs` (pure), `usblp.rs` (glue) | `/dev/bus/usb/BBB/DDD` of a printer takes the `USBDEVFS_*` ioctls libusb uses: claim/release, URBs (submit, reap, reap-ndelay, discard), `CONTROL`, `BULK`, `RESET`, `CLEAR_HALT`, `CONNECTINFO`, `GET_CAPABILITIES`, `DROP_PRIVILEGES`, `GET_SPEED`; `poll` gives `POLLOUT` when a URB can be reaped |
+| usblp | `usblp.rs` | `/dev/usb/lpN` (major 180, `root:lp 0660`): write prints, read returns the back channel, `LPGETSTATUS`, `LPIOC_GET_DEVICE_ID` and the other `LPIOC_*` |
+| sysfs | `usblp.rs`, `hwinfo.rs` | The printer's USB device and interface directories (`descriptors`, `uevent`, `ieee1284_id`, `usbmisc/lpN`), `/sys/class/usbmisc`, `/sys/dev/char/180:N`: libusb and libudev enumerate it; `lsusb` shows it |
+| usb-driver | `main.rs`, `udesc.rs`, `usbdev.rs` | A device with a printer interface is no longer taken whole by usb-driver's storage or HID code (MFPs with a card reader): the printer driver gets it. The printer class `GET_DEVICE_ID` (interface in wIndex' high byte) passes the control filter |
+| net-server | `l2dst.rs`, `iface.rs` | Broadcast and multicast destinations need no ARP; unanswered ARP is remembered 2 s and waits at most 1 s (was: 15 s per send, the server restarted as hung) |
+| install script | `tools/printing/install-printing.sh` | Packages, services, lpadmin group, the PDF queue |
+| fake printer | `tools/printing/fake_usb_printer.py` | A usbredir USB printer for QEMU: end-to-end tests without hardware |
+
+## How CUPS reaches a USB printer
+
+Ubuntu's `usb` backend (`/usr/lib/cups/backend/usb`, package `cups`) is built with libusb
+(checked: it imports `libusb_bulk_transfer`, `libusb_claim_interface`, ...; it never opens
+`/dev/usb/lp*`). libusb finds devices through sysfs and `/dev/bus/usb`, reads the
+descriptors from the node, claims the printer interface (`USBDEVFS_CLAIMINTERFACE`; it may
+first try `USBDEVFS_DISCONNECT_CLAIM`/`GETDRIVER`: answered as "no kernel driver"), sends
+`GET_DEVICE_ID` (`0xA1 / 0`, wIndex = interface << 8 | alt) as a control URB, then the job as
+bulk URBs of 16 KiB, reaped when `poll` says `POLLOUT`; a side thread keeps a bulk IN URB
+pending for the back channel and discards it at the end.
+
+```
+CUPS usb backend -> libusb -> /dev/bus/usb/001/002 (usbfs.rs URB queue)
+   -> MSG_USBLP_WRITE/STATE/READ/CONTROL (usblp.rs, kernel)
+   -> usb-printer (ENDPOINT_USB_LP) -> MSG_USBDEV_BULK_OUT/IN_START/POLL/CONTROL
+   -> usb-driver -> xHCI
+```
+
+A URB of bulk OUT data is "done" when the driver's `written` counter reaches the byte count
+it had queued when the URB's last byte was taken (`Wait::Written`), so libusb sees
+completions in order and only after the printer took the data. A discard (CUPS cancels,
+libusb's timeout) ends the URB with `-ECONNRESET` and drops the driver's unsent queue when it
+was the last OUT URB. An unplug ends every pending URB with `-ENODEV` and `poll` gives
+`POLLERR | POLLHUP`; the node disappears with the next device tree rewrite (the driver rings
+`USBLP_SIGNAL_LIST`, the kernel rereads the list in the task `usb-printers`).
+
+Other USB devices' `/dev/bus/usb` nodes stay read-only descriptor files: usbfs is offered for
+printers only.
+
+### Protocol (`src/ipc/protocol.rs`, "w26-d")
+
+| Message | Args | Reply |
+|---------|------|-------|
+| `MSG_USBLP_LIST` 0xB401 | | `a[0]` printers, `a[1]` generation; records of `USBLP_RECORD` (64) bytes: id, vid, pid, bcd, interface, alt, protocol, ep out/in, config, speed, root port, tier, route, mps out/in, handle |
+| `MSG_USBLP_DESC` 0xB402 | id | device + configuration descriptors |
+| `MSG_USBLP_DEVID` 0xB403 | id, fresh | raw `GET_DEVICE_ID` answer |
+| `MSG_USBLP_WRITE` 0xB404 | id; data | taken, written, queued, flags |
+| `MSG_USBLP_STATE` 0xB405 | id | written, queued, bytes to read, flags |
+| `MSG_USBLP_READ` 0xB406 | id, max | data |
+| `MSG_USBLP_CONTROL` 0xB407 | id, setup, timeout ms; OUT data | IN data (the driver's filter: standard GET requests, the printer class requests of its interface, vendor requests to the device or its interface, halt/status of its endpoints; never SET_CONFIGURATION/SET_ADDRESS/SET_INTERFACE) |
+| `MSG_USBLP_FLUSH` 0xB408 | id | bytes dropped |
+| `MSG_USBLP_STRINGS` 0xB409 | id | manufacturer, product, serial (NUL-separated) |
+
+Boot word `nousblp`: the driver is not started.
+
+### Not done
+
+- **IPP over USB** (protocol 4 interfaces, "driverless" USB printers): a device whose
+  printer interfaces are all IPP-over-USB is noted in the log and left alone. It needs
+  `ipp-usb` (a daemon that also uses libusb, several interfaces at once): the next step is
+  to let usbfs claim more than one interface of a printer.
+- Interrupt and isochronous URBs; usbfs for non-printers.
+- The fake printer covers one bidirectional (or `--unidir`) printer; real-printer quirks
+  (CUPS' `/usr/share/cups/usb` list: soft reset, no reattach, delay close) are libusb-side
+  and untested on hardware.
+
+## Network printers
+
+`cups-browsed` and avahi make a queue by themselves for each IPP Everywhere / AirPrint
+printer announced by mDNS (`_ipp._tcp`, `_ipps._tcp`); KDE's "Add Printer" lists them too
+(`lpinfo -v` runs the `dnssd`, `snmp`, `ipp` backends). The `snmp` backend broadcasts to the
+subnet (10.0.2.255 in QEMU): that send hung net-server for 15 s (it ARPed for the broadcast
+address) and the supervisor restarted it; after a restart, cupsd's listening sockets returned
+`ENETDOWN` forever and cupsd logged "Unable to accept client connection - Bad file
+descriptor" ~130 times a second. The broadcast is fixed (`l2dst.rs`); that old sockets never
+recover after a net-server restart remains an open item for the network stack owners.
+
+## Install
+
+```
+sudo bash tools/printing/install-printing.sh            # on Hydra (needs the network)
+ssh USER@HOST sudo bash -s -- < tools/printing/install-printing.sh
+sudo bash tools/printing/install-printing.sh --check    # what is there
+```
+
+Packages (`--no-install-recommends`): cups, cups-browsed, printer-driver-cups-pdf,
+avahi-daemon, avahi-utils, libnss-mdns, print-manager, system-config-printer-common (the
+D-Bus helper print-manager asks for: without it the settings page shows a banner offering
+to install a printer support package). Members of `sudo` join `lpadmin` (CUPS lets them add
+and remove printers without a password, as on Ubuntu). The services are started through
+Hydra's system manager (`tools/services/install-services.sh` baseline). The queue `PDF`
+(cups-pdf, files in `~/PDF`) is added unless `--no-pdf`. Last line `HYDRA-PRINTING OK`.
+
+Known log noise: `CreateProfile failed: ... org.freedesktop.ColorManager` (no colord; harmless),
+`cups-brf must be called as root` (the braille backend, harmless).
+
+## Tests
+
+- Host: `tests/host-w26-d` (25 tests): descriptor parsing and interface choice (MFP with
+  scanner, storage, 1284.4 and IPP-over-USB interfaces), device ID lengths (big/little
+  endian, NUL), the driver against a fake usb-driver (chunking, order, bounded queues, failed
+  transfers, IN data, unplug, usb-driver restart, control filter), usb-driver's
+  `printer_request`, the URB machine driven like libusb (control URB GET_DEVICE_ID, a 70 KB
+  job in 16 KiB URBs reaped in order, bulk IN held until data, discard on timeout, unplug,
+  submit checks, zero-length packets, DROP_PRIVILEGES, synchronous `USBDEVFS_BULK`), the
+  ioctl numbers, net-server's `fixed_mac` and ARP miss cache.
+- VM (`fake_usb_printer.py` on QEMU's xHCI through usb-redir):
+  `-chardev socket,id=lp0,host=127.0.0.1,port=P,reconnect-ms=1000 -device usb-redir,chardev=lp0,bus=xhci.0`.
+  Results (2026-12-23): `lsusb` shows `1209:7701`; `/usr/lib/cups/backend/usb` lists
+  `usb://Hydra/Fake%20USB%20Printer?serial=HY0001` with the device ID; a raw queue on it
+  printed a 300 000-byte random job, the file the fake received has the same md5; `/dev/usb/lp0`
+  wrote a PJL request and read the fake's 61-byte answer; pulling the printer during a 3 MB
+  job: the backend reports "Unable to send data to printer", the job is held, the nodes go;
+  plugging it back: found again, the held job resumes.
+  KDE: see the w26-d section of NOTES.md for the screenshots (printer settings with the PDF
+  and USB printers, test page, printing from Kate).
+
+## NUC (real hardware) plan, over SSH
+
+Needs: a USB printer plugged in by a person; the user's own network printer if any.
+
+1. `ssh hydra-lab@NUC sudo bash -s -- < tools/printing/install-printing.sh` → `HYDRA-PRINTING OK`.
+2. `lsusb`; `ls -l /dev/usb/ /dev/bus/usb/*/`; `cat /sys/class/usbmisc/lp0/device/ieee1284_id`;
+   serial log lines `[usb-printer] printer 1: VVVV:PPPP ...` and `[usblp] printer 1`.
+3. `sudo /usr/lib/cups/backend/usb` → a `direct usb://MAKE/MODEL?serial=...` line.
+4. `lpinfo -v` returns within seconds (the snmp broadcast no longer stalls); `avahi-browse -art`
+   lists network printers; `lpstat -v` shows the queues cups-browsed made.
+5. Add the USB printer: `lpadmin -p USB -E -v 'usb://...' -m everywhere` (driverless
+   printers) or the model's driver (`lpinfo -m | grep -i MODEL`; HP: `hplip` is an extra
+   package), or from KDE's settings (screenshot over SSH: `spectacle -b -n -o /tmp/s.png`).
+6. `lp -d USB /usr/share/cups/data/testprint` — a person checks the page.
+7. Pull the printer during a job, plug it back: the job is held, then resumes (a person).
+8. MFPs with a card reader: the card reader is not offered while the printer is driven
+   (expected, see above).

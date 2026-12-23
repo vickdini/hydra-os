@@ -988,3 +988,30 @@ Design and measurements: `docs/live-toram.md`.
   notify-send, PyQt6 QtDBus.
 - Merge: the lead should run IREP (installer e2e) as usual; 25-L ran the installer after a stick
   pull in `toram_vm.sh INSTALL=1` instead (IREP writes into E:\os\scratch).
+## w26-d
+
+Printing (docs/printing.md), the live stick's install button after a pull, app probe
+(docs/apps-probe.md, wave 26 section).
+
+- Shared files changed (all marked `w26-d`):
+  - `src/ipc/protocol.rs`: block `w26-d begin/end` after w25-w: `ENDPOINT_USB_LP` 0x3C,
+    `MSG_USBLP_*` 0xB401..0xB409, 0xB4FF, `USBLP_RECORD`, `USBLP_SIGNAL_LIST`.
+  - `src/ipc/service.rs`: `Service::new(ENDPOINT_USB_LP)`, `SERVICES` 26 → 27.
+  - `src/task/supervisor.rs`: `USB_PRINTER_ELF`, `usb_printer_args` (boot word `nousblp`),
+    descriptor "usb_printer", `allow_client(USB_DEV, USB_LP)`, signal hook `usblp::on_signal`.
+  - `src/compat/linux/mod.rs`: `pub mod usbfs;` and (uefi) `pub mod usblp;`.
+  - `src/compat/linux/chardev.rs`: major 189 tries `usblp::open_usbfs` first; major 180 →
+    `usblp::open_lp`.
+  - `src/compat/linux/hwinfo.rs`: `Entry::NodeGid(path, rdev, gid, mode)`; the USB part adds
+    `usblp::usb_printer_entries`.
+  - `src/compat/linux/devices.rs`: the `NodeGid` arm of `hwinfo_tree`; `pub fn usb_rewrite()`.
+  - `userland/drivers/Cargo.toml`: member `usb-printer`.
+  - usb-driver: `main.rs` (a device with a printer interface skips storage/HID set-up),
+    `udesc.rs` `printer_request`, `usbdev.rs` (GET_DEVICE_ID allowed).
+  - net-server: `l2dst.rs` (new), `main.rs` `mod l2dst`, `iface.rs` (`fixed_mac` before ARP,
+    ARP miss cache, the ARP wait bounded by the clock: 1 s instead of 15 s).
+  - lx-net `netlink.rs`: `SO_PASSCRED` remembered on netlink sockets; route answers then carry
+    `SCM_CREDENTIALS` (avahi ignored netlink data without them: no interfaces, no mDNS).
+- New: `userland/drivers/usb-printer`, `src/compat/linux/{usbfs,usblp}.rs`,
+  `tools/printing/{install-printing.sh,fake_usb_printer.py}`, `tests/host-w26-d`, `docs/printing.md`.
+- Deploy: run `tools/printing/install-printing.sh` on the pool and on the NUC (over SSH).
