@@ -6,7 +6,12 @@
 //! whole server waited in `resolve_next` until the supervisor restarted it as hung. Also a
 //! short memory of addresses whose ARP request went unanswered, so that repeated sends to an
 //! absent host (a printer switched off) fail at once instead of stalling the server each
-//! time. Pure (tested by `tests/host-w26-d`).
+//! time. Review 1: no wait at all: a frame for an address not resolved yet waits in
+//! [`ArpPending`] while the request is out (the server goes on), and goes when the answer
+//! comes. Pure (tested by `tests/host-w26-d`).
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 
 /// The Ethernet destination of IPv4 `dst` sent on a card with address `ip` and mask `mask`
 /// when it is a broadcast or multicast, else `None` (ARP decides).
@@ -18,7 +23,8 @@ pub fn fixed_mac(ip: [u8; 4], mask: [u8; 4], dst: [u8; 4]) -> Option<[u8; 6]> {
         return Some([0x01, 0x00, 0x5E, dst[1] & 0x7F, dst[2], dst[3]]);
     }
     let m = u32::from_be_bytes(mask);
-    if m != 0 && m != u32::MAX && ip != [0; 4] {
+    // (a /31 has no broadcast address, RFC 3021: both are hosts; a /32 has no peers)
+    if m != 0 && m < 0xFFFF_FFFE && ip != [0; 4] {
         let (a, d) = (u32::from_be_bytes(ip), u32::from_be_bytes(dst));
         if a & m == d & m && d | m == u32::MAX {
             return Some([0xFF; 6]);
@@ -68,6 +74,112 @@ impl ArpMisses {
                 *s = (0, [0; 4], 0);
             }
         }
+    }
+}
+/// How long a request waits for its answer (1 s), and how often it is sent again meanwhile.
+pub const ARP_WAIT: u64 = 100;
+pub const ARP_RETRY: u64 = 30;
+/// Addresses waiting at once, and frames kept for each (as Linux's few per neighbour; the
+/// oldest go first).
+pub const PEND_SLOTS: usize = 8;
+pub const PEND_FRAMES: usize = 3;
+
+struct Waiting {
+    card: usize,
+    ip: [u8; 4],
+    since: u64,
+    sent: u64,
+    /// The request frame (sent again every [`ARP_RETRY`]).
+    request: Vec<u8>,
+    /// Ethernet frames whose destination (bytes 0..6) is filled in at the answer.
+    frames: VecDeque<Vec<u8>>,
+}
+
+/// Frames waiting for an ARP answer.
+pub struct ArpPending {
+    list: Vec<Waiting>,
+}
+
+/// What [`ArpPending::tick`] found: requests to send again, and addresses that did not
+/// answer in time (their frames dropped).
+pub struct Due {
+    pub resend: Vec<(usize, Vec<u8>)>,
+    pub expired: Vec<(usize, [u8; 4])>,
+}
+
+impl ArpPending {
+    pub const fn new() -> Self {
+        ArpPending { list: Vec::new() }
+    }
+
+    /// Keeps `frame` for `ip` on `card`. `true` when the request (`request`) must go out now
+    /// (no request for it is out yet). With every slot taken the oldest address's wait ends
+    /// (its frames dropped).
+    pub fn queue(&mut self, card: usize, ip: [u8; 4], frame: Vec<u8>, request: &[u8], now: u64) -> bool {
+        if let Some(w) = self.list.iter_mut().find(|w| w.card == card && w.ip == ip) {
+            if w.frames.len() >= PEND_FRAMES {
+                w.frames.pop_front();
+            }
+            w.frames.push_back(frame);
+            return false;
+        }
+        if self.list.len() >= PEND_SLOTS {
+            let oldest = (0..self.list.len()).min_by_key(|&i| self.list[i].since).unwrap_or(0);
+            self.list.remove(oldest);
+        }
+        let mut frames = VecDeque::new();
+        frames.push_back(frame);
+        self.list.push(Waiting { card, ip, since: now, sent: now, request: request.to_vec(), frames });
+        true
+    }
+
+    /// `ip` on `card` answered with `mac` (a reply, or a request of its own): its frames, with
+    /// their destination filled in, to send now.
+    pub fn answered(&mut self, card: usize, ip: [u8; 4], mac: [u8; 6]) -> Vec<Vec<u8>> {
+        let Some(i) = self.list.iter().position(|w| w.card == card && w.ip == ip) else { return Vec::new() };
+        let w = self.list.remove(i);
+        w.frames
+            .into_iter()
+            .map(|mut f| {
+                if f.len() >= 6 {
+                    f[..6].copy_from_slice(&mac);
+                }
+                f
+            })
+            .collect()
+    }
+
+    /// Whether `ip` on `card` waits for an answer.
+    #[allow(dead_code)] // (tests)
+    pub fn waiting(&self, card: usize, ip: [u8; 4]) -> bool {
+        self.list.iter().any(|w| w.card == card && w.ip == ip)
+    }
+
+    /// Whether anything waits (the main loop then looks again soon).
+    pub fn busy(&self) -> bool {
+        !self.list.is_empty()
+    }
+
+    /// A card went: its waits end.
+    pub fn forget_card(&mut self, card: usize) {
+        self.list.retain(|w| w.card != card);
+    }
+
+    /// Requests due again, and the waits that ran out (noted as misses by the caller).
+    pub fn tick(&mut self, now: u64) -> Due {
+        let mut due = Due { resend: Vec::new(), expired: Vec::new() };
+        self.list.retain_mut(|w| {
+            if now >= w.since + ARP_WAIT {
+                due.expired.push((w.card, w.ip));
+                return false;
+            }
+            if now >= w.sent + ARP_RETRY {
+                w.sent = now;
+                due.resend.push((w.card, w.request.clone()));
+            }
+            true
+        });
+        due
     }
 }
 // w26-d end

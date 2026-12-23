@@ -2,10 +2,10 @@
 //! machine on top of it driven the way libusb (CUPS' `usb` backend) drives a printer.
 
 use crate::class::{self, PrinterIf};
-use crate::l2dst::{fixed_mac, ArpMisses, NEG_TICKS};
+use crate::l2dst::{fixed_mac, ArpMisses, ArpPending, ARP_RETRY, ARP_WAIT, NEG_TICKS, PEND_FRAMES, PEND_SLOTS};
 use crate::lp::{self, DevRec, Driver, Polled, Usb};
 use crate::udesc;
-use crate::usbfs::{self, LpDriver, Outcome, PrinterPort, UserMem, Usbfs};
+use crate::usbfs::{self, Claims, LpDriver, Outcome, Owners, PrinterPort, UserMem, Usbfs};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 
@@ -99,6 +99,10 @@ struct FakeUsb {
     in_started: Vec<(u32, u8, u32, u32)>,
     gone: bool,
     device_id: String,
+    /// Configuration descriptor reads answered short (as just after a replug).
+    short_conf: u32,
+    /// List calls that fail (usb-driver busy: the call timed out).
+    fail_list: u32,
 }
 
 impl FakeUsb {
@@ -114,6 +118,10 @@ impl FakeUsb {
 
 impl Usb for FakeUsb {
     fn list(&mut self) -> Result<Vec<DevRec>, i64> {
+        if self.fail_list > 0 {
+            self.fail_list -= 1;
+            return Err(-110);
+        }
         Ok(self.devices.iter().map(|d| d.0).collect())
     }
     fn events(&mut self, after: u32) -> Result<(Vec<(u32, u32)>, u32, u64, bool), i64> {
@@ -124,6 +132,10 @@ impl Usb for FakeUsb {
         let Some(d) = self.devices.iter().find(|d| d.0.handle == h) else { return Err(lp::ENODEV) };
         match (ty, index) {
             (1, _) => Ok(device_desc()),
+            (2, 0) if self.short_conf > 0 => {
+                self.short_conf -= 1;
+                Ok(d.1[..4].to_vec())
+            }
             (2, 0) => Ok(d.1.clone()),
             (3, 1) => Ok(string_desc("HP")),
             (3, 2) => Ok(string_desc("LaserJet 1020")),
@@ -456,6 +468,28 @@ impl LpDriver for Chain {
     }
 }
 
+/// The printers' holders in a cell (the kernel's are behind a lock).
+#[derive(Default)]
+struct TestClaims(RefCell<Owners>);
+
+impl Claims for TestClaims {
+    fn take(&self, printer: u32, who: u64) -> bool {
+        self.0.borrow_mut().take(printer, who)
+    }
+    fn free(&self, printer: u32, who: u64) {
+        self.0.borrow_mut().free(printer, who)
+    }
+}
+
+/// For the tests of one file alone: nobody else holds the printer.
+struct Alone;
+impl Claims for Alone {
+    fn take(&self, _: u32, _: u64) -> bool {
+        true
+    }
+    fn free(&self, _: u32, _: u64) {}
+}
+
 /// A process's memory (sparse).
 #[derive(Default)]
 struct Mem(RefCell<BTreeMap<u64, u8>>);
@@ -530,13 +564,13 @@ fn libusb_like_print_job() {
     let c = Chain::new(mfp_config());
     let mem = Mem::default();
     let mut fs = Usbfs::new(c.port());
-    assert!(fs.claim(1));
-    assert!(!fs.claim(0), "only the printer interface");
+    assert_eq!(fs.claim(1, &Alone), 0);
+    assert_eq!(fs.claim(0, &Alone), usbfs::EINVAL, "only the printer interface");
     // control URB: setup + 1024 bytes
     let buf = 0x10_000u64;
     mem.put(buf, &lp::setup(0xA1, 0, 0, 1 << 8, 1024));
     let raw = urb(usbfs::URB_TYPE_CONTROL, 0, buf, 8 + 1024);
-    assert_eq!(fs.submit(&mem, &c, 0x2000, &raw), 0);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2000, &raw), 0);
     assert_ne!(fs.poll_bits() & 0x4, 0, "POLLOUT: done at once");
     assert!(matches!(fs.reap(&mem, &c, 0x9000, true), Outcome::Ret(0)));
     assert_eq!(mem.u64_at(0x9000), 0x2000);
@@ -557,7 +591,7 @@ fn libusb_like_print_job() {
     for (k, off) in (0..job.len()).step_by(16384).enumerate() {
         let n = (job.len() - off).min(16384) as u32;
         let at = 0x3000 + k as u64 * 0x100;
-        assert_eq!(fs.submit(&mem, &c, at, &urb(usbfs::URB_TYPE_BULK, 0x04, data + off as u64, n)), 0);
+        assert_eq!(fs.submit(&mem, &c, &Alone, at, &urb(usbfs::URB_TYPE_BULK, 0x04, data + off as u64, n)), 0);
         urbs.push((at, n));
     }
     let got = reap_all(&mut fs, &mem, &c);
@@ -574,7 +608,7 @@ fn bulk_in_waits_for_data() {
     let c = Chain::new(simple_config());
     let mem = Mem::default();
     let mut fs = Usbfs::new(c.port());
-    assert_eq!(fs.submit(&mem, &c, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x82, 0x20_000, 512)), 0);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x82, 0x20_000, 512)), 0);
     assert!(fs.claimed, "a bulk URB claims the interface");
     fs.progress(&c);
     assert_eq!(fs.poll_bits(), 0);
@@ -594,7 +628,7 @@ fn discard_on_timeout_flushes_unsent_data() {
     let mut fs = Usbfs::new(c.port());
     c.u.borrow_mut().take_max = 0; // the printer takes nothing (paper out)
     mem.put(0x40_000, &[0x55; 20_000]);
-    assert_eq!(fs.submit(&mem, &c, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x40_000, 20_000)), 0);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x40_000, 20_000)), 0);
     fs.progress(&c);
     assert_eq!(fs.pending(), 1);
     assert_eq!(fs.discard(&c, 0x2000), 0);
@@ -614,8 +648,8 @@ fn unplug_fails_pending_urbs() {
     let mut fs = Usbfs::new(c.port());
     c.u.borrow_mut().take_max = 0;
     mem.put(0x40_000, &[1; 100]);
-    assert_eq!(fs.submit(&mem, &c, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x40_000, 100)), 0);
-    assert_eq!(fs.submit(&mem, &c, 0x2100, &urb(usbfs::URB_TYPE_BULK, 0x82, 0x50_000, 64)), 0);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x40_000, 100)), 0);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2100, &urb(usbfs::URB_TYPE_BULK, 0x82, 0x50_000, 64)), 0);
     {
         let mut u = c.u.borrow_mut();
         u.devices.clear();
@@ -628,7 +662,7 @@ fn unplug_fails_pending_urbs() {
     assert_eq!(got.len(), 2);
     assert_eq!(mem.i32_at(0x2000 + 4) as i64, usbfs::ENODEV);
     assert!(matches!(fs.reap(&mem, &c, 0x9000, false), Outcome::Ret(usbfs::ENODEV)));
-    assert_eq!(fs.submit(&mem, &c, 0x2200, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x40_000, 1)), usbfs::ENODEV);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2200, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x40_000, 1)), usbfs::ENODEV);
 }
 
 #[test]
@@ -637,24 +671,24 @@ fn submit_checks() {
     let mem = Mem::default();
     let mut fs = Usbfs::new(c.port());
     // short, negative length, another endpoint, iso, same address twice, bad buffer
-    assert_eq!(fs.submit(&mem, &c, 0x2000, &[0u8; 10]), usbfs::EFAULT);
-    assert_eq!(fs.submit(&mem, &c, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x40_000, u32::MAX)), usbfs::EINVAL);
-    assert_eq!(fs.submit(&mem, &c, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x03, 0x40_000, 8)), usbfs::ENOENT);
-    assert_eq!(fs.submit(&mem, &c, 0x2000, &urb(usbfs::URB_TYPE_ISO, 0x01, 0x40_000, 8)), usbfs::EINVAL);
-    assert_eq!(fs.submit(&mem, &c, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x82, 0x40_000, 8)), 0);
-    assert_eq!(fs.submit(&mem, &c, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x82, 0x40_000, 8)), usbfs::EINVAL);
-    assert_eq!(fs.submit(&mem, &c, 0x2100, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x10, 8)), usbfs::EFAULT);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2000, &[0u8; 10]), usbfs::EFAULT);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x40_000, u32::MAX)), usbfs::EINVAL);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x03, 0x40_000, 8)), usbfs::ENOENT);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2000, &urb(usbfs::URB_TYPE_ISO, 0x01, 0x40_000, 8)), usbfs::EINVAL);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x82, 0x40_000, 8)), 0);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x82, 0x40_000, 8)), usbfs::EINVAL);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2100, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x10, 8)), usbfs::EFAULT);
     // a control URB the driver refuses: EPERM at submit (SET_CONFIGURATION)
     mem.put(0x60_000, &lp::setup(0x00, 9, 1, 0, 0));
-    assert_eq!(fs.submit(&mem, &c, 0x2300, &urb(usbfs::URB_TYPE_CONTROL, 0, 0x60_000, 8)), usbfs::EPERM);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2300, &urb(usbfs::URB_TYPE_CONTROL, 0, 0x60_000, 8)), usbfs::EPERM);
     // a control URB whose wLength does not fit its buffer
     mem.put(0x60_000, &lp::setup(0x80, 6, 0x100, 0, 18));
-    assert_eq!(fs.submit(&mem, &c, 0x2300, &urb(usbfs::URB_TYPE_CONTROL, 0, 0x60_000, 8 + 4)), usbfs::EINVAL);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2300, &urb(usbfs::URB_TYPE_CONTROL, 0, 0x60_000, 8 + 4)), usbfs::EINVAL);
     // release ends the pending bulk URB with ENOENT
-    assert_eq!(fs.release(0), 0);
+    assert_eq!(fs.release(0, &Alone), 0);
     assert!(matches!(fs.reap(&mem, &c, 0x9000, true), Outcome::Ret(0)));
     assert_eq!(mem.i32_at(0x2000 + 4) as i64, usbfs::ENOENT);
-    assert_eq!(fs.release(0), usbfs::EINVAL);
+    assert_eq!(fs.release(0, &Alone), usbfs::EINVAL);
 }
 
 #[test]
@@ -662,9 +696,9 @@ fn drop_privileges_mask_blocks_claim() {
     let c = Chain::new(simple_config());
     let mut fs = Usbfs::new(c.port());
     fs.allowed_mask = 0b10;
-    assert!(!fs.claim(0));
+    assert_eq!(fs.claim(0, &Alone), usbfs::EPERM);
     fs.allowed_mask = 0b01;
-    assert!(fs.claim(0));
+    assert_eq!(fs.claim(0, &Alone), 0);
 }
 
 #[test]
@@ -674,8 +708,8 @@ fn zero_length_out_finishes_after_previous_data() {
     let mut fs = Usbfs::new(c.port());
     c.u.borrow_mut().finish_per_poll = 0;
     mem.put(0x40_000, &[2; 1000]);
-    assert_eq!(fs.submit(&mem, &c, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x40_000, 1000)), 0);
-    assert_eq!(fs.submit(&mem, &c, 0x2100, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x40_000, 0)), 0);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x40_000, 1000)), 0);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2100, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x40_000, 0)), 0);
     c.tick();
     fs.progress(&c);
     assert!(!fs.reapable());
@@ -692,7 +726,7 @@ fn sync_bulk_step() {
     let mut end = None;
     let mut r = None;
     for _ in 0..100 {
-        r = fs.bulk_step(&c, 0x01, &mut data, 50_000, &mut end);
+        r = fs.bulk_step(&c, &Alone, 0x01, &mut data, 50_000, &mut end);
         if r.is_some() {
             break;
         }
@@ -702,10 +736,10 @@ fn sync_bulk_step() {
     assert_eq!(c.u.borrow().printed.len(), 50_000);
     // IN with nothing: wait; then data
     let mut inb = Vec::new();
-    assert_eq!(fs.bulk_step(&c, 0x82, &mut inb, 64, &mut None), None);
+    assert_eq!(fs.bulk_step(&c, &Alone, 0x82, &mut inb, 64, &mut None), None);
     c.u.borrow_mut().ins.push((7, 0x82, 0, b"ok".to_vec()));
     c.tick();
-    assert_eq!(fs.bulk_step(&c, 0x82, &mut inb, 64, &mut None), Some(Ok(2)));
+    assert_eq!(fs.bulk_step(&c, &Alone, 0x82, &mut inb, 64, &mut None), Some(Ok(2)));
     assert_eq!(inb, b"ok");
 }
 
@@ -734,6 +768,153 @@ fn ioctl_structs() {
     assert_eq!(usbfs::USBDEVFS_CLAIMINTERFACE, (2 << 30) | (4 << 16) | (b'U' as u64) << 8 | 15);
 }
 
+#[test]
+fn short_configuration_answer_is_tried_again() {
+    // a replugged printer whose first configuration read came back short was ignored for good
+    let mut u = FakeUsb::with(simple_config());
+    u.short_conf = 1;
+    u.event(1, 7);
+    let mut d = Driver::new();
+    d.scan(&mut u);
+    assert!(d.printers.is_empty());
+    d.scan(&mut u);
+    assert_eq!(d.printers.len(), 1, "found at the next look");
+}
+
+#[test]
+fn printer_held_by_another_driver_is_looked_at_again() {
+    let mut u = FakeUsb::with(simple_config());
+    u.devices[0].0.flags = 2; // another driver probing it holds its interface
+    u.event(1, 7);
+    let mut d = Driver::new();
+    d.scan(&mut u);
+    assert!(d.printers.is_empty());
+    assert!(d.wants_look());
+    u.devices[0].0.flags = 0; // let go
+    d.scan(&mut u);
+    assert_eq!(d.printers.len(), 1, "found without a new event");
+    assert!(!d.wants_look());
+}
+
+#[test]
+fn busy_usb_driver_list_is_asked_again() {
+    // at boot usb-driver may not answer the first look: the printer was missed for good
+    let mut u = FakeUsb::with(simple_config());
+    u.fail_list = 1;
+    u.event(1, 7);
+    let mut d = Driver::new();
+    d.scan(&mut u);
+    assert!(d.printers.is_empty());
+    assert!(d.wants_look());
+    d.scan(&mut u);
+    assert_eq!(d.printers.len(), 1);
+    assert!(d.log.iter().any(|l| l.contains("asked again")));
+}
+
+#[test]
+fn drivable_printer_interfaces() {
+    // what usb-printer takes is what usb-driver leaves to it: protocols 1-3 with bulk OUT
+    let ipp = config(1, 1, &[iface(0, 0, 2, 7, 1, 4), ep(0x01, 2, 512), ep(0x82, 2, 512)]);
+    assert_eq!(class::drivable(&class::find_interfaces(&ipp)), None, "IPP over USB only");
+    let vendor = config(1, 1, &[iface(0, 0, 1, 7, 1, 0xFF), ep(0x01, 2, 512)]);
+    assert_eq!(class::drivable(&class::find_interfaces(&vendor)), None, "a vendor protocol");
+    let no_out = config(1, 1, &[iface(0, 0, 1, 7, 1, 2), ep(0x82, 2, 512)]);
+    assert_eq!(class::drivable(&class::find_interfaces(&no_out)), None, "no bulk OUT");
+    let p = class::drivable(&class::find_interfaces(&mfp_config())).expect("the MFP's printer");
+    assert_eq!(p.protocol, 2);
+    // IPP over USB next to protocol 2: the protocol 2 interface
+    let both = config(1, 2, &[iface(0, 0, 2, 7, 1, 4), ep(0x01, 2, 512), ep(0x82, 2, 512), iface(1, 0, 2, 7, 1, 2), ep(0x03, 2, 512), ep(0x84, 2, 512)]);
+    assert_eq!(class::drivable(&class::find_interfaces(&both)).map(|p| p.iface), Some(1));
+}
+
+#[test]
+fn close_drops_unsent_data_of_a_killed_program() {
+    // a CUPS backend killed mid-job: its queued OUT data must not print into the next job
+    let c = Chain::new(simple_config());
+    let mem = Mem::default();
+    let own = TestClaims::default();
+    let mut fs = Usbfs::new(c.port());
+    c.u.borrow_mut().take_max = 1;
+    c.u.borrow_mut().finish_per_poll = 1;
+    let job = vec![0x33u8; 200_000];
+    mem.put(0x100_000, &job);
+    assert_eq!(fs.submit(&mem, &c, &own, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x100_000, 200_000)), 0);
+    for _ in 0..3 {
+        c.tick();
+        fs.progress(&c);
+    }
+    assert!(fs.pending() > 0);
+    assert!(own.0.borrow().holder(c.id).is_some());
+    assert!(fs.close(&c, &own), "the driver's queue flushed");
+    assert_eq!(own.0.borrow().holder(c.id), None, "given back");
+    {
+        let p = &c.d.borrow().printers[0];
+        assert!(p.queued - p.written <= (lp::OUT_CHUNK * lp::OUT_INFLIGHT) as u64, "only what is out at usb-driver is left");
+    }
+    // what was already out at the printer finishes; nothing more of the old job follows
+    c.u.borrow_mut().take_max = 64;
+    c.u.borrow_mut().finish_per_poll = 64;
+    for _ in 0..50 {
+        c.tick();
+    }
+    let before = c.u.borrow().printed.len();
+    assert!(before < job.len(), "the rest of the job was dropped ({} bytes printed)", before);
+    // the next job prints alone
+    let mut next = Usbfs::new(c.port());
+    mem.put(0x400_000, b"NEXT JOB");
+    assert_eq!(next.submit(&mem, &c, &own, 0x3000, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x400_000, 8)), 0);
+    assert_eq!(reap_all(&mut next, &mem, &c), vec![0x3000]);
+    assert_eq!(&c.u.borrow().printed[before..], b"NEXT JOB");
+    // a file with only finished URBs and none pending: nothing to flush
+    let mut idle = Usbfs::new(c.port());
+    assert!(!idle.close(&c, &own));
+}
+
+#[test]
+fn printer_is_held_by_one_file_at_a_time() {
+    let c = Chain::new(simple_config());
+    let mem = Mem::default();
+    let own = TestClaims::default();
+    let mut a = Usbfs::new(c.port());
+    let mut b = Usbfs::new(c.port());
+    assert_eq!(a.claim(0, &own), 0);
+    assert_eq!(a.claim(0, &own), 0, "again: still ours");
+    assert_eq!(b.claim(0, &own), usbfs::EBUSY);
+    mem.put(0x40_000, &[1; 8]);
+    assert_eq!(b.submit(&mem, &c, &own, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x40_000, 8)), usbfs::EBUSY, "an implicit claim too");
+    assert_eq!(b.bulk_step(&c, &own, 0x01, &mut vec![1; 8], 8, &mut None), Some(Err(usbfs::EBUSY)));
+    // /dev/usb/lpN's open takes the same table
+    let lp_who = usbfs::new_owner();
+    assert!(!own.take(c.id, lp_who), "lp open: EBUSY");
+    assert_eq!(a.release(0, &own), 0);
+    assert!(own.take(c.id, lp_who), "lp open once usbfs let go");
+    assert_eq!(b.claim(0, &own), usbfs::EBUSY, "usbfs while lp is open");
+    own.free(c.id, lp_who);
+    assert_eq!(b.claim(0, &own), 0);
+    // another printer is apart
+    assert!(own.take(c.id + 1, lp_who));
+    // a close gives it back
+    b.close(&c, &own);
+    assert_eq!(a.claim(0, &own), 0);
+}
+
+#[test]
+fn reap_fault_keeps_the_urb() {
+    let c = Chain::new(simple_config());
+    let mem = Mem::default();
+    let mut fs = Usbfs::new(c.port());
+    mem.put(0x40_000, &[1; 8]);
+    assert_eq!(fs.submit(&mem, &c, &Alone, 0x2000, &urb(usbfs::URB_TYPE_BULK, 0x01, 0x40_000, 8)), 0);
+    for _ in 0..20 {
+        c.tick();
+        fs.progress(&c);
+    }
+    assert!(fs.reapable());
+    assert!(matches!(fs.reap(&mem, &c, 0x10, true), Outcome::Ret(usbfs::EFAULT)), "bad address for the URB pointer");
+    assert!(matches!(fs.reap(&mem, &c, 0x9000, true), Outcome::Ret(0)), "still there");
+    assert_eq!(mem.u64_at(0x9000), 0x2000);
+}
+
 // ---- net-server: destinations without ARP ----
 
 #[test]
@@ -748,6 +929,56 @@ fn broadcast_and_multicast_need_no_arp() {
     assert_eq!(fixed_mac(ip, mask, [10, 0, 3, 255]), None, "another subnet's broadcast goes to the router");
     assert_eq!(fixed_mac([0; 4], [0; 4], [10, 0, 2, 255]), None);
     assert_eq!(fixed_mac(ip, [255; 4], [10, 0, 2, 15]), None, "a /32");
+    // a /31 (RFC 3021): both addresses are hosts, neither a broadcast
+    let m31 = [255, 255, 255, 254];
+    assert_eq!(fixed_mac([10, 0, 0, 0], m31, [10, 0, 0, 1]), None);
+    assert_eq!(fixed_mac([10, 0, 0, 1], m31, [10, 0, 0, 0]), None);
+    assert_eq!(fixed_mac([10, 0, 0, 1], [255; 4], [10, 0, 0, 1]), None);
+    // a /30 still has one
+    assert_eq!(fixed_mac([10, 0, 0, 1], [255, 255, 255, 252], [10, 0, 0, 3]), Some([0xFF; 6]));
+}
+
+#[test]
+fn arp_waits_do_not_block_and_answers_release_frames() {
+    let mut p = ArpPending::new();
+    let req = vec![0xAAu8; 42];
+    let frame = |n: u8| {
+        let mut f = vec![0u8; 20];
+        f[19] = n;
+        f
+    };
+    let host = [10, 0, 2, 9];
+    assert!(p.queue(0, host, frame(1), &req, 1000), "first frame: the request goes");
+    assert!(!p.queue(0, host, frame(2), &req, 1001), "already asked");
+    assert!(p.waiting(0, host) && p.busy());
+    assert!(!p.waiting(1, host), "per card");
+    // more frames than kept: the oldest go
+    for n in 3..10 {
+        p.queue(0, host, frame(n), &req, 1002);
+    }
+    let got = p.answered(0, host, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(got.len(), PEND_FRAMES);
+    assert_eq!(got.iter().map(|f| f[19]).collect::<Vec<_>>(), vec![7, 8, 9]);
+    assert!(got.iter().all(|f| f[..6] == [1, 2, 3, 4, 5, 6]), "destination filled in");
+    assert!(!p.busy());
+    assert!(p.answered(0, host, [0; 6]).is_empty());
+    // retries, then the wait ends (the caller notes a miss)
+    p.queue(0, host, frame(1), &req, 2000);
+    let d = p.tick(2000 + ARP_RETRY - 1);
+    assert!(d.resend.is_empty() && d.expired.is_empty());
+    let d = p.tick(2000 + ARP_RETRY);
+    assert_eq!(d.resend, vec![(0, req.clone())]);
+    let d = p.tick(2000 + ARP_WAIT);
+    assert_eq!(d.expired, vec![(0, host)]);
+    assert!(!p.busy());
+    // every slot taken: the oldest wait ends
+    for i in 0..PEND_SLOTS as u8 + 1 {
+        p.queue(0, [10, 0, 3, i], frame(i), &req, 3000 + i as u64);
+    }
+    assert!(!p.waiting(0, [10, 0, 3, 0]));
+    assert!(p.waiting(0, [10, 0, 3, PEND_SLOTS as u8]));
+    p.forget_card(0);
+    assert!(!p.busy());
 }
 
 #[test]

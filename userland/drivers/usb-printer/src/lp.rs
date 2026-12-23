@@ -136,6 +136,12 @@ pub struct Driver {
     ignored: Vec<u32>,
     /// Set-up attempts per device (a busy or slow device gets 3).
     tries: Vec<(u32, u8)>,
+    /// Free devices skipped because another driver held all their interfaces at the look
+    /// (Wi-Fi, Bluetooth and USB network drivers probe new devices too): looked at again.
+    held_elsewhere: Vec<u32>,
+    /// usb-driver did not answer the last look (busy, e.g. its own set-ups or a disk): the
+    /// next scan looks again (before, the device was missed until it was plugged again).
+    relook: bool,
     pub seq: u32,
     pub epoch: u64,
     /// The list of printers changed (the kernel is told: its device files).
@@ -155,7 +161,7 @@ impl Default for Driver {
 
 impl Driver {
     pub fn new() -> Self {
-        Driver { printers: Vec::new(), next_id: 1, ignored: Vec::new(), tries: Vec::new(), seq: 0, epoch: 0, changed: false, generation: 0, out_owner: None, log: Vec::new() }
+        Driver { printers: Vec::new(), next_id: 1, ignored: Vec::new(), tries: Vec::new(), held_elsewhere: Vec::new(), relook: false, seq: 0, epoch: 0, changed: false, generation: 0, out_owner: None, log: Vec::new() }
     }
 
     fn note(&mut self, s: String) {
@@ -194,9 +200,18 @@ impl Driver {
 
     /// Takes usb-driver's hot-plug events; looks at new devices.
     pub fn scan(&mut self, usb: &mut dyn Usb) {
-        let mut look = self.printers.len() < MAX_PRINTERS && self.tries.iter().any(|t| t.1 < 3);
+        let mut look = self.wants_look();
         for _ in 0..16 {
-            let Ok((evs, last, epoch, lost)) = usb.events(self.seq) else { return };
+            let (evs, last, epoch, lost) = match usb.events(self.seq) {
+                Ok(e) => e,
+                Err(e) => {
+                    if !self.relook {
+                        self.note(alloc::format!("usb-driver's events: error {} (asked again)", e));
+                    }
+                    self.relook = true;
+                    return;
+                }
+            };
             if epoch != self.epoch {
                 if self.epoch != 0 {
                     let hs: Vec<u32> = self.printers.iter().map(|p| p.dev.handle).collect();
@@ -231,6 +246,7 @@ impl Driver {
                     2 => {
                         self.drop_handle(h, "unplugged");
                         self.ignored.retain(|&x| x != h);
+                        self.held_elsewhere.retain(|&x| x != h);
                         self.tries.retain(|t| t.0 != h);
                     }
                     _ => {}
@@ -246,14 +262,38 @@ impl Driver {
         }
     }
 
+    /// Whether a look at usb-driver's list is due without an event: set-ups to try again, or
+    /// devices another driver held at the last look.
+    pub fn wants_look(&self) -> bool {
+        self.printers.len() < MAX_PRINTERS && (self.relook || self.tries.iter().any(|t| t.1 < 3) || !self.held_elsewhere.is_empty())
+    }
+
     /// Looks at the free devices of usb-driver's list for a printer function.
     pub fn look(&mut self, usb: &mut dyn Usb) {
-        let Ok(list) = usb.list() else { return };
+        let list = match usb.list() {
+            Ok(l) => l,
+            Err(e) => {
+                if !self.relook {
+                    self.note(alloc::format!("usb-driver's device list: error {} (asked again)", e));
+                }
+                self.relook = true;
+                return;
+            }
+        };
+        self.relook = false;
+        let before = core::mem::take(&mut self.held_elsewhere);
         for d in list {
             if self.printers.len() >= MAX_PRINTERS {
                 break;
             }
             if d.handle == 0 || d.flags & 3 != 0 || self.ignored.contains(&d.handle) || self.printers.iter().any(|p| p.dev.handle == d.handle) {
+                // (claimed by another driver, not driven by usb-driver itself: it may let go)
+                if d.handle != 0 && d.flags & 3 == 2 && !self.ignored.contains(&d.handle) && !self.printers.iter().any(|p| p.dev.handle == d.handle) {
+                    self.held_elsewhere.push(d.handle);
+                    if !before.contains(&d.handle) {
+                        self.note(alloc::format!("{:04x}:{:04x}: held by another driver: looked at again", d.vendor, d.product));
+                    }
+                }
                 continue;
             }
             if self.tries.iter().any(|t| t.0 == d.handle && t.1 >= 3) {
@@ -304,14 +344,25 @@ impl Driver {
         let mut found = Vec::new();
         for i in 0..d.configs.clamp(1, 4) {
             let c = usb.descriptor(d.handle, 2, i)?;
+            // (a short or broken answer, e.g. just after a replug: tried again, not taken as
+            // "no printer" for good)
+            if c.len() < 9 || c[1] != 2 || (u16::from_le_bytes([c[2], c[3]]) as usize) > c.len() {
+                return Err(EIO);
+            }
             found.extend(class::find_interfaces(&c));
             configs.push(c);
         }
-        let Some(pif) = class::choose(&found) else { return Ok(None) };
         if class::ipp_usb_only(&found) {
             self.note(alloc::format!("{:04x}:{:04x}: IPP over USB only (not driven yet)", d.vendor, d.product));
             return Ok(None);
         }
+        // (the same rule usb-driver uses to leave the device's other interfaces to us)
+        let Some(pif) = class::drivable(&found) else {
+            if !found.is_empty() {
+                self.note(alloc::format!("{:04x}:{:04x}: no printer interface this driver speaks (protocols {:?})", d.vendor, d.product, found.iter().map(|p| p.protocol).collect::<Vec<u8>>()));
+            }
+            return Ok(None);
+        };
         let device_desc = usb.descriptor(d.handle, 1, 0)?;
         usb.claim(d.handle, pif.config_value, pif.iface, pif.alt)?;
         let mut strings = [String::new(), String::new(), String::new()];

@@ -3,7 +3,7 @@
 (xHCI -> usb-driver -> usb-printer -> kernel usbfs/usblp -> libusb -> CUPS' usb backend)
 without a real printer. Group 26-D, docs/printing.md.
 
-    python3 fake_usb_printer.py PORT OUTFILE [--unidir] [--log FILE]
+    python3 fake_usb_printer.py PORT OUTFILE [--unidir] [--rate KIB_PER_S] [--log FILE]
     qemu ... -chardev socket,id=lp0,host=127.0.0.1,port=PORT,reconnect-ms=1000 \
              -device usb-redir,chardev=lp0,bus=xhci.0
 
@@ -13,7 +13,8 @@ bulk IN 0x82, an IEEE 1284 device ID "MFG:Hydra;MDL:Fake USB Printer;CMD:PDF,POS
 Everything sent to bulk OUT is appended to OUTFILE. Bulk IN reads get nothing (they are held,
 as a real printer does, until cancelled), except after a PJL "@PJL INFO STATUS" which is
 answered. A line "unplug" / "plug" written to OUTFILE + ".ctl" (polled each second) sends a
-device disconnect / connect.
+device disconnect / connect. --rate: bulk OUT is taken at most that fast (a slow printer: data
+then waits in Hydra's queues, e.g. to test what a killed CUPS backend leaves behind).
 
 Protocol: usbredir (spice usbredirproto.h) with the capabilities QEMU's xHCI needs:
 ep_info_max_packet_size, 64bits_ids (16-byte headers after the hellos), 32bits_bulk_length;
@@ -63,7 +64,8 @@ def string_desc(i):
 
 
 class Printer:
-    def __init__(self, sock, outfile, proto, log):
+    def __init__(self, sock, outfile, proto, log, rate=0):
+        self.rate = rate
         self.s = sock
         self.outfile = outfile
         self.proto = proto
@@ -171,6 +173,8 @@ class Printer:
             self.total += len(data)
             if b"@PJL INFO STATUS" in data:
                 self.answer += b'@PJL INFO STATUS\r\nCODE=10001\r\nDISPLAY="Ready"\r\nONLINE=TRUE\r\n\x0c'
+            if self.rate:
+                time.sleep(len(data) / (self.rate * 1024.0))
             self.bulk_reply(pid, ep, OK, b"")
             if self.total < 1 << 20 or len(data) < 512:
                 self.say("bulk OUT %d bytes (total %d)" % (len(data), self.total))
@@ -262,6 +266,7 @@ def main():
     ap.add_argument("port", type=int)
     ap.add_argument("outfile")
     ap.add_argument("--unidir", action="store_true")
+    ap.add_argument("--rate", type=int, default=0, help="KiB/s taken on bulk OUT (0: no limit)")
     ap.add_argument("--log")
     a = ap.parse_args()
     log = open(a.log, "a") if a.log else sys.stderr
@@ -273,7 +278,7 @@ def main():
     while True:
         c, _ = srv.accept()
         try:
-            Printer(c, a.outfile, 1 if a.unidir else 2, log).run()
+            Printer(c, a.outfile, 1 if a.unidir else 2, log, a.rate).run()
         except (OSError, struct.error, ValueError) as e:
             print("connection ended:", e, file=log, flush=True)
         c.close()

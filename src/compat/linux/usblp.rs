@@ -26,7 +26,14 @@ use spin::Mutex;
 
 use super::chardev::{makedev, CharDevice};
 use super::hwinfo::{Entry, Stale, UsbDisk};
-use super::usbfs::{self, LpDriver, PrinterPort, UserMem, Usbfs};
+use super::usbfs::{self, Claims, LpDriver, Owners, PrinterPort, UserMem, Usbfs};
+use crate::sync::YieldLock;
+
+/// The class driver's descriptor rules (the device ID's length, both byte orders), shared
+/// with it.
+#[allow(dead_code, missing_docs)]
+#[path = "../../../userland/drivers/usb-printer/src/class.rs"]
+mod lpclass;
 use crate::ipc::protocol::*;
 use crate::task::wait::WaitSet;
 
@@ -38,6 +45,7 @@ const EFAULT: i64 = -14;
 const ENODEV: i64 = -19;
 const EINVAL: i64 = -22;
 const ENOTTY: i64 = -25;
+const EBUSY: i64 = -16;
 const ETIMEDOUT: i64 = -110;
 
 /// usblp's major (`/dev/usb/lpN`).
@@ -165,15 +173,30 @@ impl UserMem for Mem {
     }
 }
 
-/// The text of a raw `GET_DEVICE_ID` answer (big-endian length counting itself), printable
-/// ASCII only, at most 1022 bytes.
+/// The text of a raw `GET_DEVICE_ID` answer (its length as the class driver reads it: big
+/// endian, else little endian, else all of it), printable ASCII only, at most 1022 bytes.
 fn device_id_text(d: &[u8]) -> Vec<u8> {
-    if d.len() < 2 {
-        return Vec::new();
-    }
-    let n = (u16::from_be_bytes([d[0], d[1]]) as usize).clamp(2, d.len()).min(1024);
-    d[2..n].iter().copied().take_while(|&c| c != 0).filter(|c| (0x20..0x7F).contains(c)).collect()
+    lpclass::device_id_text(d).unwrap_or(&[]).iter().copied().filter(|c| (0x20..0x7F).contains(c)).collect()
 }
+
+/// Who holds each printer (a usbfs claim or an open `/dev/usb/lpN`).
+static OWNERS: Mutex<Owners> = Mutex::new(Owners::new());
+
+/// [`OWNERS`] (each look a short lock).
+struct KClaims;
+
+impl Claims for KClaims {
+    fn take(&self, printer: u32, who: u64) -> bool {
+        OWNERS.lock().take(printer, who)
+    }
+    fn free(&self, printer: u32, who: u64) {
+        OWNERS.lock().free(printer, who)
+    }
+}
+
+/// Device numbers given to printers (by driver id), kept while the printer is there, so a
+/// stick coming or going does not renumber it.
+static DEVNUMS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
 
 /// Reads the driver's list again (and each printer's descriptors and strings). Keeps the
 /// places `hwinfo` gave the printers that are still there.
@@ -216,6 +239,8 @@ pub fn refresh() {
             p.desc = o.desc.clone();
             p.strings = o.strings.clone();
             p.ieee1284 = o.ieee1284.clone();
+            p.bus = o.bus;
+            p.dev = o.dev;
         } else {
             if let Ok((_, d)) = call(MSG_USBLP_DESC, [id as u64, 0, 0, 0], &[], |a| a[0] as usize) {
                 p.desc = d;
@@ -281,21 +306,31 @@ fn file(path: String, content: impl Into<Vec<u8>>, mode: u32) -> Entry {
 }
 
 /// The printers' entries for the USB part of the device tree: on controller 0's buses
-/// (bus 1 below SuperSpeed, bus 2 for it), numbered after the disks there (`disks`: as
-/// `hwinfo::usb_entries` got them). Also the descriptors each printer's usbfs node reads
+/// (bus 1 below SuperSpeed, bus 2 for it), with device numbers from 64 up that each
+/// printer keeps while it is there (the disks, `hwinfo::usb_entries`, count from 2). Also the descriptors each printer's usbfs node reads
 /// (`(minor, bytes)`); the printers' places are noted for [`open_usbfs`].
-pub fn usb_printer_entries(controllers: &[String], disks: &[(usize, UsbDisk)]) -> (Vec<Entry>, Vec<(u32, Vec<u8>)>, Vec<Stale>) {
+pub fn usb_printer_entries(controllers: &[String], _disks: &[(usize, UsbDisk)]) -> (Vec<Entry>, Vec<(u32, Vec<u8>)>, Vec<Stale>) {
     let mut out = Vec::new();
     let mut nodes = Vec::new();
     let mut stale = Vec::new();
     let Some(slot) = controllers.first() else { return (out, nodes, stale) };
     let mut list = PRINTERS.lock();
-    let mut next = [2u32 + disks.iter().filter(|(c, d)| *c == 0 && d.speed < 4).count() as u32, 2 + disks.iter().filter(|(c, d)| *c == 0 && d.speed >= 4).count() as u32];
+    // Device numbers: each printer keeps the one it got (as Linux gives one per device at
+    // its arrival); a new one takes the lowest free number from 64 up, apart from the
+    // disks' (numbered from 2 by `hwinfo`), so no disk coming or going moves it.
+    let mut nums = DEVNUMS.lock();
+    nums.retain(|e| list.iter().any(|p| p.id == e.0));
     for (n, p) in list.iter_mut().enumerate() {
         let sup = p.speed >= 4;
         let bus = if sup { 2u32 } else { 1 };
-        let dev = next[sup as usize];
-        next[sup as usize] += 1;
+        let dev = match nums.iter().find(|e| e.0 == p.id && e.1 == bus) {
+            Some(e) => e.2,
+            None => {
+                let d = (64u32..128).find(|d| !nums.iter().any(|e| e.1 == bus && e.2 == *d)).unwrap_or(127);
+                nums.push((p.id, bus, d));
+                d
+            }
+        };
         p.bus = bus;
         p.dev = dev;
         let mut path = format!("{}", p.root_port.max(1));
@@ -428,7 +463,8 @@ fn present(id: u32) -> bool {
 pub struct UsbfsFile {
     minor: u32,
     p: Printer,
-    st: Mutex<Usbfs>,
+    /// (a lock whose waiters give up the kernel lock: its holder may wait for the driver)
+    st: YieldLock<Usbfs>,
     pos: Mutex<u64>,
     writable: bool,
     nonblock: core::sync::atomic::AtomicBool,
@@ -438,7 +474,7 @@ pub struct UsbfsFile {
 pub fn open_usbfs(minor: u32, flags: u32) -> Option<Result<Arc<dyn CharDevice>, i64>> {
     let p = printer_at_minor(minor)?;
     let writable = flags & 3 != 0;
-    let st = Mutex::new(Usbfs::new(p.port()));
+    let st = YieldLock::new(Usbfs::new(p.port()));
     Some(Ok(Arc::new(UsbfsFile { minor, p, st, pos: Mutex::new(0), writable, nonblock: core::sync::atomic::AtomicBool::new(flags & 0o4000 != 0) })))
 }
 
@@ -518,10 +554,8 @@ impl UsbfsFile {
                 if st.gone {
                     return ENODEV;
                 }
-                if iface < 32 && st.claim(iface as u8) {
-                    0
-                } else if iface == self.p.iface as u32 {
-                    EPERM
+                if iface < 32 {
+                    st.claim(iface as u8, &KClaims)
                 } else {
                     EINVAL
                 }
@@ -529,7 +563,7 @@ impl UsbfsFile {
             USBDEVFS_RELEASEINTERFACE => {
                 let Ok(b) = mem.read(arg, 4) else { return EFAULT };
                 let iface = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                self.st.lock().release(iface as u8)
+                self.st.lock().release(iface as u8, &KClaims)
             }
             USBDEVFS_SETINTERFACE => {
                 let Ok(b) = mem.read(arg, 8) else { return EFAULT };
@@ -571,7 +605,7 @@ impl UsbfsFile {
                 };
                 let mut st = self.st.lock();
                 self.check_gone(&mut st);
-                st.submit(&mem, &drv, arg, &raw)
+                st.submit(&mem, &drv, &KClaims, arg, &raw)
             }
             USBDEVFS_DISCARDURB => self.st.lock().discard(&drv, arg),
             USBDEVFS_REAPURB | USBDEVFS_REAPURBNDELAY => {
@@ -637,7 +671,7 @@ impl UsbfsFile {
                 let deadline = if timeout == 0 { u64::MAX } else { crate::arch::pit::ticks() + (timeout as u64 + 9) / 10 };
                 let mut end = None;
                 loop {
-                    let r = self.st.lock().bulk_step(&drv, ep, &mut buf, len, &mut end);
+                    let r = self.st.lock().bulk_step(&drv, &KClaims, ep, &mut buf, len, &mut end);
                     match r {
                         Some(Ok(n)) => {
                             if ep & 0x80 != 0 {
@@ -706,7 +740,9 @@ impl CharDevice for UsbfsFile {
     }
 
     fn poll_events(&self) -> u32 {
-        let mut st = self.st.lock();
+        // (an ioctl of another thread holds it, waiting for the driver: looked at again at
+        // the next tick)
+        let Some(mut st) = self.st.try_lock() else { return 0 };
         self.check_gone(&mut st);
         if st.pending() > 0 {
             st.progress(&self.drv());
@@ -716,7 +752,7 @@ impl CharDevice for UsbfsFile {
 
     fn add_wait_queues(&self, waits: &mut WaitSet) {
         // the driver announces nothing: pending transfers are looked at every tick
-        if self.st.lock().pending() > 0 {
+        if self.st.try_lock().map_or(true, |st| st.pending() > 0) {
             waits.polled = true;
         }
     }
@@ -757,8 +793,19 @@ impl CharDevice for UsbfsFile {
 
 impl Drop for UsbfsFile {
     fn drop(&mut self) {
-        // URBs still queued in the driver go on; nothing else to give back (the claim is
-        // this file's alone)
+        // The last close, also of a killed or crashed program: its OUT data the driver has not
+        // sent yet is dropped (else it printed into the next job), then the printer is given
+        // back; after the caller's locks are released (a driver call)
+        let port = self.p.port();
+        let mut st = core::mem::replace(self.st.get_mut(), Usbfs::new(port));
+        if !st.claimed && st.pending() == 0 {
+            return;
+        }
+        crate::fs::fd::after_close(alloc::boxed::Box::new(move || {
+            if st.close(&Drv(port.id), &KClaims) {
+                crate::kprintln!("[usblp] printer {}: closed with data queued: dropped", port.id);
+            }
+        }));
     }
 }
 
@@ -781,13 +828,26 @@ const LPGETSTATUS: u64 = 0x060B;
 pub struct LpFile {
     index: u32,
     id: u32,
+    /// Its token in [`OWNERS`] (the open is exclusive, as usblp's).
+    who: u64,
     nonblock: core::sync::atomic::AtomicBool,
 }
 
 /// Opens `/dev/usb/lp<minor>`.
 pub fn open_lp(minor: u32, flags: u32) -> Result<Arc<dyn CharDevice>, i64> {
     let id = PRINTERS.lock().get(minor as usize).map(|p| p.id).ok_or(ENXIO)?;
-    Ok(Arc::new(LpFile { index: minor, id, nonblock: core::sync::atomic::AtomicBool::new(flags & 0o4000 != 0) }))
+    let who = usbfs::new_owner();
+    if !KClaims.take(id, who) {
+        return Err(EBUSY);
+    }
+    Ok(Arc::new(LpFile { index: minor, id, who, nonblock: core::sync::atomic::AtomicBool::new(flags & 0o4000 != 0) }))
+}
+
+impl Drop for LpFile {
+    fn drop(&mut self) {
+        // (its queued data still prints: as usblp's close, which does not cancel it)
+        KClaims.free(self.id, self.who);
+    }
 }
 
 impl LpFile {
@@ -879,7 +939,7 @@ impl CharDevice for LpFile {
             IOCNR_GET_PROTOCOLS => {
                 let mut b = [0u8; 8];
                 b[..4].copy_from_slice(&(p.protocol as i32).to_le_bytes());
-                b[4..].copy_from_slice(&(1i32 << p.protocol).to_le_bytes());
+                b[4..].copy_from_slice(&1i32.checked_shl(p.protocol as u32).unwrap_or(0).to_le_bytes());
                 if put(&b) < 0 { EFAULT } else { 0 }
             }
             IOCNR_SET_PROTOCOL => {

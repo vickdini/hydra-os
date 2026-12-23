@@ -998,7 +998,8 @@ Printing (docs/printing.md), the live stick's install button after a pull, app p
     `MSG_USBLP_*` 0xB401..0xB409, 0xB4FF, `USBLP_RECORD`, `USBLP_SIGNAL_LIST`.
   - `src/ipc/service.rs`: `Service::new(ENDPOINT_USB_LP)`, `SERVICES` 26 → 27.
   - `src/task/supervisor.rs`: `USB_PRINTER_ELF`, `usb_printer_args` (boot word `nousblp`),
-    descriptor "usb_printer", `allow_client(USB_DEV, USB_LP)`, signal hook `usblp::on_signal`.
+    descriptor "usb_printer", `allow_client(USB_DEV, USB_LP)`, signal hook `usblp::on_signal`;
+    review 1: `usb_args` passes `nousblp` on to usb-driver.
   - `src/compat/linux/mod.rs`: `pub mod usbfs;` and (uefi) `pub mod usblp;`.
   - `src/compat/linux/chardev.rs`: major 189 tries `usblp::open_usbfs` first; major 180 →
     `usblp::open_lp`.
@@ -1006,10 +1007,16 @@ Printing (docs/printing.md), the live stick's install button after a pull, app p
     `usblp::usb_printer_entries`.
   - `src/compat/linux/devices.rs`: the `NodeGid` arm of `hwinfo_tree`; `pub fn usb_rewrite()`.
   - `userland/drivers/Cargo.toml`: member `usb-printer`.
-  - usb-driver: `main.rs` (a device with a printer interface skips storage/HID set-up),
-    `udesc.rs` `printer_request`, `usbdev.rs` (GET_DEVICE_ID allowed).
+  - usb-driver: `main.rs` (a device whose printer interface usb-printer will take skips
+    storage/HID set-up; review 1: by `lpclass::drivable`, usb-printer's `class.rs` included by
+    `#[path]`, and arg `nousblp`), `udesc.rs` `printer_request`, `usbdev.rs` (GET_DEVICE_ID allowed).
   - net-server: `l2dst.rs` (new), `main.rs` `mod l2dst`, `iface.rs` (`fixed_mac` before ARP,
-    ARP miss cache, the ARP wait bounded by the clock: 1 s instead of 15 s).
+    ARP miss cache); review 1: ARP without waiting (`ARP_PENDING`, `send_to_hop`,
+    `answered_arp` from `stack.rs`'s ARP input, `arp_tick` in `main.rs`'s background round,
+    `wait_ticks` short while frames wait), `resolve_mac`/`resolve_next` and `nic::receive_one`
+    gone (only the old ARP wait used them).
+  - `src/compat/linux/usblp.rs` includes `userland/drivers/usb-printer/src/class.rs` by `#[path]`
+    (the device ID length rule shared with the driver).
   - lx-net `netlink.rs`: `SO_PASSCRED` remembered on netlink sockets; route answers then carry
     `SCM_CREDENTIALS` (avahi ignored netlink data without them: no interfaces, no mDNS).
 - New: `userland/drivers/usb-printer`, `src/compat/linux/{usbfs,usblp}.rs`,
@@ -1019,6 +1026,9 @@ Printing (docs/printing.md), the live stick's install button after a pull, app p
   stub, `usb_printer` in the expected service list (after `bt_driver`).
 - `tools/live-toram/toram_vm.sh`: in full mode the "Install Hydra" click goes to
   `INSTALL_CLICK_FULL` (686 486; the window's text is a line longer there).
+- Review 1 open items (mine): a printer not taken by usb-printer was seen twice (cause not
+  proven; the silent paths now log and retry: docs/printing.md, Tests); a TCP connect to an
+  absent host times out instead of `EHOSTUNREACH` since ARP no longer waits.
 - Open items for other owners: mDNS needs multicast receive/loopback and separate IPv4/IPv6
   binds on 5353 (network stack); `bash -i` under sudo's pty hangs and `timeout` around it never
   ends (tty job control/signals); after a net-server restart old listening sockets return

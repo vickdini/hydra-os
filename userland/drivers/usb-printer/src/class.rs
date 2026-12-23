@@ -114,6 +114,15 @@ pub fn choose(found: &[PrinterIf]) -> Option<PrinterIf> {
     found.iter().min_by_key(|p| (rank(p), p.iface, p.alt)).copied()
 }
 
+/// The interface the printer driver really takes: [`choose`] among the protocols it speaks
+/// (1 unidirectional, 2 bidirectional, 3 IEEE 1284.4), or `None` (IPP over USB only, vendor
+/// protocols). usb-driver asks this too: it leaves such a device's HID and storage
+/// interfaces to the printer driver only then.
+pub fn drivable(found: &[PrinterIf]) -> Option<PrinterIf> {
+    let ours: Vec<PrinterIf> = found.iter().copied().filter(|p| (1..=3).contains(&p.protocol)).collect();
+    choose(&ours)
+}
+
 /// Whether every printer interface of `found` is IPP over USB (the device needs ipp-usb).
 pub fn ipp_usb_only(found: &[PrinterIf]) -> bool {
     !found.is_empty() && found.iter().all(|p| p.protocol == 4)

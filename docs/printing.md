@@ -10,8 +10,8 @@ dialogs talk to it as on Ubuntu. What Hydra adds:
 | usbfs for printers | `src/compat/linux/usbfs.rs` (pure), `usblp.rs` (glue) | `/dev/bus/usb/BBB/DDD` of a printer takes the `USBDEVFS_*` ioctls libusb uses: claim/release, URBs (submit, reap, reap-ndelay, discard), `CONTROL`, `BULK`, `RESET`, `CLEAR_HALT`, `CONNECTINFO`, `GET_CAPABILITIES`, `DROP_PRIVILEGES`, `GET_SPEED`; `poll` gives `POLLOUT` when a URB can be reaped |
 | usblp | `usblp.rs` | `/dev/usb/lpN` (major 180, `root:lp 0660`): write prints, read returns the back channel, `LPGETSTATUS`, `LPIOC_GET_DEVICE_ID` and the other `LPIOC_*` |
 | sysfs | `usblp.rs`, `hwinfo.rs` | The printer's USB device and interface directories (`descriptors`, `uevent`, `ieee1284_id`, `usbmisc/lpN`), `/sys/class/usbmisc`, `/sys/dev/char/180:N`: libusb and libudev enumerate it; `lsusb` shows it |
-| usb-driver | `main.rs`, `udesc.rs`, `usbdev.rs` | A device with a printer interface is no longer taken whole by usb-driver's storage or HID code (MFPs with a card reader): the printer driver gets it. The printer class `GET_DEVICE_ID` (interface in wIndex' high byte) passes the control filter |
-| net-server | `l2dst.rs`, `iface.rs` | Broadcast and multicast destinations need no ARP; unanswered ARP is remembered 2 s and waits at most 1 s (was: 15 s per send, the server restarted as hung) |
+| usb-driver | `main.rs`, `udesc.rs`, `usbdev.rs` | A device whose printer interface the printer driver will take (bulk OUT, protocol 1-3: `class::drivable`, the same rule usb-printer uses; not under `nousblp`) is no longer taken whole by usb-driver's storage or HID code (MFPs with a card reader): the printer driver gets it. Other devices with a class 7 interface (IPP over USB only, vendor protocols, no bulk OUT, or any under `nousblp`) keep their HID and storage functions. The printer class `GET_DEVICE_ID` (interface in wIndex' high byte) passes the control filter |
+| net-server | `l2dst.rs`, `iface.rs` | Broadcast and multicast destinations need no ARP (no broadcast address on a /31 or /32); ARP never waits: a frame for an unresolved address is kept (3 per address, 8 addresses) while the request is out (sent again every 0.3 s) and goes with the answer; no answer in 1 s: its frames are dropped and the address fails at once for 2 s, unless it speaks first (any ARP from it clears that). Was: 15 s per send, the server restarted as hung |
 | install script | `tools/printing/install-printing.sh` | Packages, services, lpadmin group, the PDF queue |
 | fake printer | `tools/printing/fake_usb_printer.py` | A usbredir USB printer for QEMU: end-to-end tests without hardware |
 
@@ -44,6 +44,35 @@ was the last OUT URB. An unplug ends every pending URB with `-ENODEV` and `poll`
 Other USB devices' `/dev/bus/usb` nodes stay read-only descriptor files: usbfs is offered for
 printers only.
 
+**One holder at a time** (review 1): a printer is held by one open file: the usbfs file that
+claimed its interface (explicitly or by its first bulk URB), or an open `/dev/usb/lpN` (the
+open is exclusive, as Linux's usblp). Another claim gets `EBUSY` (as Linux's usbfs for an
+interface claimed elsewhere), another `lpN` open too; so two programs' bytes never interleave.
+`RELEASEINTERFACE` or the last close gives the printer back.
+
+**Close of a killed program** (review 1): the last close of a usbfs file (also when the CUPS
+backend was killed or crashed) drops the driver's unsent queue if the file still had OUT URBs
+pending, before the printer is given back (after the closing call's locks are released, as a
+driver call): the rest of a cancelled job never prints into the next one. What is already out
+at usb-driver (at most 12 × 16 KiB) still goes. An `lpN` close does not cancel its queued
+data (as usblp).
+
+**Who may send what**: the nodes are `root:lp` (`/dev/bus/usb/BBB/DDD` 0664, `/dev/usb/lpN`
+0660), so members of group `lp` (CUPS' backends run as `lp`) may print, read the back channel
+and send the control requests the driver's filter lets through, which include **vendor
+requests** to the printer device or its interface (vendor tools and CUPS quirks use them).
+Those can do whatever the printer's firmware does with them (on some printers: settings, or
+firmware updates); the filter never lets through requests that change the device's USB
+state (`SET_CONFIGURATION`, `SET_ADDRESS`, `SET_INTERFACE`) and nothing reaches other devices.
+Treat `lp` membership as "may operate the printers".
+
+**Device numbers**: a printer's `/dev/bus/usb/BBB/DDD` number is given once, from 64 up, and
+kept while it is plugged in (a USB stick coming or going does not renumber it; the disks
+count from 2). `lpN` is the printer's place in the driver's list.
+
+The usbfs state's lock is a `YieldLock` (its holder may wait for the driver up to 3 s: other
+threads of the program waiting for it give up the kernel lock; `poll` does not wait for it).
+
 ### Protocol (`src/ipc/protocol.rs`, "w26-d")
 
 | Message | Args | Reply |
@@ -58,7 +87,12 @@ printers only.
 | `MSG_USBLP_FLUSH` 0xB408 | id | bytes dropped |
 | `MSG_USBLP_STRINGS` 0xB409 | id | manufacturer, product, serial (NUL-separated) |
 
-Boot word `nousblp`: the driver is not started.
+Boot word `nousblp`: the driver is not started, and usb-driver (which gets the word too)
+drives a printer's HID and storage interfaces as any device's.
+
+usb-driver drives a device whole or not at all (`internal`): it has no per-interface split.
+So an MFP whose printer interface usb-printer takes loses its card reader and HID buttons;
+one usb-printer leaves alone keeps them and its printer interface is unused.
 
 ### Not done
 
@@ -113,7 +147,11 @@ Known log noise: `CreateProfile failed: ... org.freedesktop.ColorManager` (no co
 
 ## Tests
 
-- Host: `tests/host-w26-d` (25 tests): descriptor parsing and interface choice (MFP with
+- Host: `tests/host-w26-d` (33 tests; review 1 added: one holder per printer (usbfs and lp,
+  `EBUSY`), a killed program's close dropping its unsent data, a reap that faults keeps the
+  URB, `drivable`, /31 and /32, the non-blocking ARP queue, and the driver looking again
+  after a short configuration answer, a device another driver held, or a list call
+  usb-driver did not answer): descriptor parsing and interface choice (MFP with
   scanner, storage, 1284.4 and IPP-over-USB interfaces), device ID lengths (big/little
   endian, NUL), the driver against a fake usb-driver (chunking, order, bounded queues, failed
   transfers, IN data, unplug, usb-driver restart, control filter), usb-driver's
@@ -139,6 +177,25 @@ Known log noise: `CreateProfile failed: ... org.freedesktop.ColorManager` (no co
   745 KB one-page PostScript job through ghostscript to the fake printer; Remove removed the
   raw queue; Kate's print dialog printed to "PDF" (~/PDF/katetest.pdf). Screenshots:
   `scratch/w26d/shots/pr-*.png` in the 26-D worktree.
+- VM after review 1 (2026-12-23, fake printer with `--rate 256`, a slow printer): the
+  printer's node is `/dev/bus/usb/001/064` and stays 064 after a replug; two usbfs claims:
+  the second `EBUSY`; `/dev/usb/lp0` while usbfs holds it: `EBUSY`; a second `lp0` open:
+  `EBUSY`; usbfs claim while `lp0` is open: `EBUSY`; `install-printing.sh` (now one `main`)
+  OK; a 300 000-byte job via CUPS: same md5. A program that submitted 8 × 128 KiB OUT URBs
+  and was SIGKILLed: the fake received exactly 196 608 bytes more (the 12 transfers already
+  out at usb-driver), the log says `closed with data queued: dropped`, and the next
+  `/dev/usb/lp0` write followed directly. Pull during a 3 MB job: held ("Unable to send data
+  to printer"), the printer back as printer 2 at the replug, the job resumed and the last
+  3 000 000 bytes the fake received have the job's md5. `sendto` to broadcast, multicast and
+  absent hosts returns at once (also the second time); a TCP connect to an absent host now
+  runs into its own timeout (Linux says `EHOSTUNREACH` after about 3 s: not done here).
+- Seen twice in VM runs before the last fix (cause not proven): a printer not taken by
+  usb-printer (once at a replug, once at boot; plugging it again worked). usb-printer
+  had silent paths that never looked again: a failed `MSG_USBDEV_LIST`/`EVENTS` call, a
+  short configuration answer, a device held by another driver at the look. Each now logs
+  (`asked again`, `set-up failed`, `held by another driver`) and is looked at again at the
+  next scan (once a second); the next occurrence shows which it was. Not seen in the runs
+  after that fix (one boot, one replug).
 
 ## NUC (real hardware) plan, over SSH
 
@@ -157,4 +214,4 @@ Needs: a USB printer plugged in by a person; the user's own network printer if a
 6. `lp -d USB /usr/share/cups/data/testprint` — a person checks the page.
 7. Pull the printer during a job, plug it back: the job is held, then resumes (a person).
 8. MFPs with a card reader: the card reader is not offered while the printer is driven
-   (expected, see above).
+   (expected, see above; with `nousblp` it is).

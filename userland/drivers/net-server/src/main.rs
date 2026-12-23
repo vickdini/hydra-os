@@ -1166,6 +1166,8 @@ fn background(st: &mut State, poll_nic: [bool; CARDS]) {
             break;
         }
     }
+    // w26-d review 1: frames waiting for ARP answers (sent again, or dropped after 1 s)
+    crate::iface::arp_tick(now);
     // wave10 GN: closed connections nobody holds go now, not at the next timer round (every
     // lookup scans the connections)
     netns::each_busy(|_| stack::forget_closed());
@@ -1305,6 +1307,7 @@ fn cards_check(st: &mut State, now: u64, ask: [bool; CARDS]) {
                 iface(c).lock().clear();
                 iface::TABLE.lock().card_gone(c); // w23-r: its routes go (Linux)
                 crate::net::arp::ARP_TABLE.lock().forget_card(c);
+                crate::iface::ARP_PENDING.lock().forget_card(c); // w26-d review 1
                 *DHCP[c].lock() = DhcpClient::new();
                 *DHCP_SERVER[c].lock() = [0; 4];
                 iface_changed();
@@ -1342,7 +1345,7 @@ fn wait_ticks(st: &State) -> u64 {
     if stack::loopback_pending() || netns::others_busy() {
         return 1;
     }
-    if stack::timers_armed() || dhcp_busy() || !st.lookups.is_empty() {
+    if stack::timers_armed() || dhcp_busy() || !st.lookups.is_empty() || crate::iface::ARP_PENDING.lock().busy() {
         return TIMER_TICKS;
     }
     if nic::any_present() || nic::HOTPLUG.iter().any(|&(c, _)| nic::failing(c)) {

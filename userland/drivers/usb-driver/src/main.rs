@@ -52,6 +52,10 @@ mod identity; // wave16 GM
 mod nest; // wave18 GB
 mod ports; // wave15 GU
 mod udesc; // wave16 GN
+// w26-d: the printer class driver's interface rules (which printer interface it takes)
+#[allow(dead_code)]
+#[path = "../../usb-printer/src/class.rs"]
+mod lpclass;
 mod usbdev; // wave16 GN
 mod storage;
 
@@ -474,6 +478,9 @@ struct Xhci {
     /// wave18 GB: test word `slowsetup=MS` (QEMU's `opt/hydra/usb-test`): a USB disk set up
     /// after start-up waits this long before its first SCSI command, as a stick slow to answer.
     test_setup_ms: u64,
+    /// w26-d: boot word `nousblp` (the kernel passes it on): no printer class driver runs,
+    /// so a printer's HID and storage interfaces are driven here as any device's.
+    nousblp: bool,
 }
 
 // wave15 GU begin
@@ -1583,11 +1590,20 @@ impl Xhci {
         self.devices[di].funcs = udesc::functions(&conf); // w24-t
         let found = hid::interfaces(&conf);
         let msd = storage::find_interface(&conf);
-        // w26-d: a printer (an interface of class 7) with a card reader or HID buttons is left
-        // whole to the printer driver (usb-printer): its storage and HID interfaces are not
-        // driven here (the device would be "internal" and the printer unreachable)
-        let printer = self.devices[di].funcs.iter().any(|f| f.class == 7 && f.subclass == 1);
-        let (found, msd) = if printer { (Vec::new(), None) } else { (found, msd) };
+        // w26-d: a printer with a card reader or HID buttons is left whole to the printer
+        // driver (usb-printer) when that driver will take its printer interface (one with a
+        // bulk OUT endpoint, protocol 1-3, as `lpclass::drivable` says; not under `nousblp`):
+        // a device is driven here whole or not at all (`internal`), so its storage and HID
+        // interfaces are not driven then (else the printer were unreachable). Devices whose
+        // printer interface usb-printer leaves alone (IPP over USB only, no bulk OUT, or
+        // `nousblp`) keep their HID and storage functions here.
+        let printer = !self.nousblp && lpclass::drivable(&lpclass::find_interfaces(&conf)).is_some();
+        let (found, msd) = if printer && (!found.is_empty() || msd.is_some()) {
+            println!("[usb-driver] {}: a printer: its HID and storage interfaces are left to the printer driver", self.loc(di));
+            (Vec::new(), None)
+        } else {
+            (found, msd)
+        };
         println!(
             "[usb-driver] {}: device {:04x}:{:04x} (class {:#x}, speed {}), slot {}{}",
             self.loc(di),
@@ -2152,6 +2168,7 @@ fn main(args: &[&str]) {
         pumped: 0,
         // wave17 GB end
         test_setup_ms: arg(args, "slowsetup").unwrap_or(0),
+        nousblp: args.contains(&"nousblp"),
     };
     println!(
         "[usb-driver] xHCI {}.{:02x} at {:#x}: {} ports, {} slots, {}-byte contexts, {}",

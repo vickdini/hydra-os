@@ -108,6 +108,50 @@ pub trait LpDriver {
     fn flush(&self) -> Result<usize, i64>;
 }
 
+/// Who holds each printer: one open file at a time (Linux: one usbfs claim of an interface;
+/// usblp's open is exclusive), so two programs' bytes never interleave. The glue keeps one
+/// [`Owners`] table behind a lock; tests keep theirs in a cell.
+pub trait Claims {
+    /// Takes `printer` for `who` (`true` also when `who` holds it already).
+    fn take(&self, printer: u32, who: u64) -> bool;
+    /// Gives `printer` back, if `who` holds it.
+    fn free(&self, printer: u32, who: u64);
+}
+
+/// The printers' holders.
+#[derive(Default, Debug)]
+pub struct Owners {
+    held: Vec<(u32, u64)>,
+}
+
+impl Owners {
+    pub const fn new() -> Self {
+        Owners { held: Vec::new() }
+    }
+    pub fn take(&mut self, printer: u32, who: u64) -> bool {
+        match self.held.iter().find(|h| h.0 == printer) {
+            Some(h) => h.1 == who,
+            None => {
+                self.held.push((printer, who));
+                true
+            }
+        }
+    }
+    pub fn free(&mut self, printer: u32, who: u64) {
+        self.held.retain(|h| !(h.0 == printer && h.1 == who));
+    }
+    pub fn holder(&self, printer: u32) -> Option<u64> {
+        self.held.iter().find(|h| h.0 == printer).map(|h| h.1)
+    }
+}
+
+static NEXT_OWNER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// A new holder's token (one per open file).
+pub fn new_owner() -> u64 {
+    NEXT_OWNER.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
 /// The printer behind a usbfs file (from the driver's list).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PrinterPort {
@@ -153,6 +197,8 @@ struct Urb {
 pub struct Usbfs {
     pub port: PrinterPort,
     pub claimed: bool,
+    /// This file's token in [`Claims`].
+    pub who: u64,
     /// The program asked to drop the right to claim (`USBDEVFS_DROP_PRIVILEGES`): only the
     /// interfaces in this mask may be claimed.
     pub allowed_mask: u32,
@@ -180,7 +226,7 @@ fn le64(b: &[u8], at: usize) -> u64 {
 
 impl Usbfs {
     pub fn new(port: PrinterPort) -> Self {
-        Usbfs { port, claimed: false, allowed_mask: u32::MAX, urbs: VecDeque::new(), gone: false }
+        Usbfs { port, claimed: false, who: new_owner(), allowed_mask: u32::MAX, urbs: VecDeque::new(), gone: false }
     }
 
     /// URBs waiting (for tests and logs).
@@ -222,7 +268,7 @@ impl Usbfs {
     }
 
     /// `USBDEVFS_SUBMITURB` of the `struct usbdevfs_urb` at `uptr` (its bytes `raw`).
-    pub fn submit(&mut self, mem: &dyn UserMem, drv: &dyn LpDriver, uptr: u64, raw: &[u8]) -> i64 {
+    pub fn submit(&mut self, mem: &dyn UserMem, drv: &dyn LpDriver, claims: &dyn Claims, uptr: u64, raw: &[u8]) -> i64 {
         if raw.len() < URB_SIZE {
             return EFAULT;
         }
@@ -287,8 +333,9 @@ impl Usbfs {
                 if !self.claimed {
                     // (Linux claims the interface of an endpoint used without a claim; a
                     // printer's is claimed once by this file)
-                    if !self.claim(self.port.iface) {
-                        return EBUSY;
+                    let r = self.claim(self.port.iface, claims);
+                    if r != 0 {
+                        return r;
                     }
                 }
                 if !self.our_ep(ep) {
@@ -430,7 +477,8 @@ impl Usbfs {
             }
             return if nodelay { Outcome::Ret(EAGAIN) } else { Outcome::Block };
         };
-        let u = self.urbs.remove(i).unwrap();
+        // (written back first: a fault leaves the URB to be reaped again)
+        let u = &self.urbs[i];
         if !u.data.is_empty() {
             let at = if u.kind == URB_TYPE_CONTROL { u.buffer + 8 } else { u.buffer };
             let n = u.data.len().min(u.len.saturating_sub(if u.kind == URB_TYPE_CONTROL { 8 } else { 0 }));
@@ -447,10 +495,11 @@ impl Usbfs {
             return Outcome::Ret(e);
         }
         let _ = mem.write(u.uptr + URB_ERRORS as u64, &0i32.to_le_bytes());
-        match mem.write(arg, &u.uptr.to_le_bytes()) {
-            Ok(()) => Outcome::Ret(0),
-            Err(e) => Outcome::Ret(e),
+        if let Err(e) = mem.write(arg, &u.uptr.to_le_bytes()) {
+            return Outcome::Ret(e);
         }
+        self.urbs.remove(i);
+        Outcome::Ret(0)
     }
 
     /// `USBDEVFS_DISCARDURB` of the URB at `uptr`: it ends with `ECONNRESET` (what came of it
@@ -474,21 +523,33 @@ impl Usbfs {
         0
     }
 
-    /// `USBDEVFS_CLAIMINTERFACE`: only the printer interface exists for this file.
-    pub fn claim(&mut self, iface: u8) -> bool {
-        if iface != self.port.iface || iface >= 32 || self.allowed_mask & (1 << iface) == 0 {
-            return false;
+    /// `USBDEVFS_CLAIMINTERFACE`: only the printer interface exists for this file (`EINVAL`
+    /// for others), not after `USBDEVFS_DROP_PRIVILEGES` left it out (`EPERM`), and only
+    /// while no other file (usbfs or `/dev/usb/lpN`) holds the printer (`EBUSY`).
+    pub fn claim(&mut self, iface: u8, claims: &dyn Claims) -> i64 {
+        if iface != self.port.iface || iface >= 32 {
+            return EINVAL;
+        }
+        if self.allowed_mask & (1 << iface) == 0 {
+            return EPERM;
+        }
+        if self.claimed {
+            return 0;
+        }
+        if !claims.take(self.port.id, self.who) {
+            return EBUSY;
         }
         self.claimed = true;
-        true
+        0
     }
 
     /// `USBDEVFS_RELEASEINTERFACE`: pending transfers end (`ENOENT`, as Linux kills them).
-    pub fn release(&mut self, iface: u8) -> i64 {
+    pub fn release(&mut self, iface: u8, claims: &dyn Claims) -> i64 {
         if iface != self.port.iface || !self.claimed {
             return EINVAL;
         }
         self.claimed = false;
+        claims.free(self.port.id, self.who);
         for u in self.urbs.iter_mut() {
             if u.wait != Wait::Done && u.kind == URB_TYPE_BULK {
                 u.wait = Wait::Done;
@@ -498,14 +559,31 @@ impl Usbfs {
         0
     }
 
+    /// The file's last close (also a killed program's): OUT data of its URBs that the driver
+    /// has not sent yet is dropped (it must not print into the next job), then the printer
+    /// is given back. `true` when the driver's queue was flushed.
+    pub fn close(&mut self, drv: &dyn LpDriver, claims: &dyn Claims) -> bool {
+        let out_pending = self.urbs.iter().any(|u| u.kind == URB_TYPE_BULK && u.ep & 0x80 == 0 && matches!(u.wait, Wait::Push(_) | Wait::Written(_)));
+        let flushed = out_pending && !self.gone && drv.flush().is_ok();
+        self.urbs.clear();
+        if self.claimed {
+            self.claimed = false;
+            claims.free(self.port.id, self.who);
+        }
+        flushed
+    }
+
     /// A synchronous `USBDEVFS_BULK` step: `Some(result)` when finished (bytes moved or an
     /// errno), `None` to wait and ask again. `started` carries the OUT end across calls.
-    pub fn bulk_step(&mut self, drv: &dyn LpDriver, ep: u8, data: &mut Vec<u8>, len: usize, end: &mut Option<u64>) -> Option<Result<usize, i64>> {
+    pub fn bulk_step(&mut self, drv: &dyn LpDriver, claims: &dyn Claims, ep: u8, data: &mut Vec<u8>, len: usize, end: &mut Option<u64>) -> Option<Result<usize, i64>> {
         if self.gone {
             return Some(Err(ENODEV));
         }
-        if !self.claimed && !self.claim(self.port.iface) {
-            return Some(Err(EBUSY));
+        if !self.claimed {
+            let r = self.claim(self.port.iface, claims);
+            if r != 0 {
+                return Some(Err(r));
+            }
         }
         if !self.our_ep(ep) {
             return Some(Err(ENOENT));

@@ -738,6 +738,11 @@ fn usb_args() -> Option<Vec<String>> {
     } else {
         crate::kprintln!("[supervisor] xHCI controller: no MSI; its driver polls");
     }
+    // w26-d: no printer class driver (`nousblp`): the driver then drives a printer's HID
+    // and storage interfaces itself
+    if crate::arch::bootopts::say(&[b"nousblp"]) {
+        args.push(String::from("nousblp"));
+    }
     // wave18 GB: test words for the driver from QEMU only (`-fw_cfg
     // name=opt/hydra/usb-test,string=slowsetup=20000`: every USB disk set up after start-up
     // takes 20 s longer, as a stick slow to answer its first commands)

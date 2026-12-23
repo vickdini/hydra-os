@@ -406,22 +406,3 @@ pub fn receive_frames(c: usize, mut handle: impl FnMut(&[u8])) -> usize {
     }
     frames.len()
 }
-
-/// Takes the next frame card `c` received into `out` (fetching a batch when none waits): for
-/// the ARP wait, which polls.
-pub fn receive_one(c: usize, out: &mut [u8]) -> Option<usize> {
-    if !is_present(c) {
-        return None;
-    }
-    if RX_QUEUE[c].lock().is_empty() {
-        fetch(c);
-    }
-    let mut q = RX_QUEUE[c].lock();
-    if q.is_empty() {
-        return None;
-    }
-    let f = q.remove(0);
-    let len = f.len().min(out.len());
-    out[..len].copy_from_slice(&f[..len]);
-    Some(len)
-}

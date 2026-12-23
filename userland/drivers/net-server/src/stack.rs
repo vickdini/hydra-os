@@ -989,6 +989,8 @@ fn handle_frame(c: usize, raw: &[u8]) {
         EtherType::Arp => {
             if let Some(arp) = ArpPacket::parse(frame.payload) {
                 ARP_TABLE.lock().insert_on(c, arp.sender_ip, arp.sender_mac);
+                // w26-d review 1: an absent host that speaks is no longer one; what waited for it goes
+                crate::iface::answered_arp(c, arp.sender_ip, arp.sender_mac);
                 if arp.opcode == 1 && arp.target_ip == my_ip && my_ip != [0, 0, 0, 0] {
                     let mut reply = [0u8; 28];
                     let mac = nic::mac_address(c);

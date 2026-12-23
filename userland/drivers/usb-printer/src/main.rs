@@ -369,13 +369,13 @@ fn main(_args: &[&str]) {
         let timeout = if busy { 1 } else if st.drv.printers.is_empty() { 100 } else { 50 };
         match sys::svc_recv_notify(ENDPOINT_USB_LP, timeout) {
             Ok((0, _)) => {
-                if st.drv.printers.is_empty() {
-                    let now = sys::uptime_ticks();
-                    if now >= next_scan {
-                        next_scan = now + 100;
-                        st.drv.scan(&mut st.usb);
-                    }
-                } else {
+                // (once a second while there is no printer, or a device to look at again)
+                let now = sys::uptime_ticks();
+                if (st.drv.printers.is_empty() || st.drv.wants_look()) && now >= next_scan {
+                    next_scan = now + 100;
+                    st.drv.scan(&mut st.usb);
+                }
+                if !st.drv.printers.is_empty() {
                     st.drv.poll(&mut st.usb);
                 }
             }
