@@ -1140,4 +1140,4 @@ Docker's hello-world. Shared files and what changed in them:
   `/etc/docker/daemon.json` (native snapshotter, cgroupfs) when missing. Docker is NOT installed
   on the pool by default.
 - New host crate `tests/host-w26-k` (recorded iptables-nft/nft sessions, evaluation, NAT, the
-  packet path); VM test `tests/containers/vm-docker.sh` (phases base, units, docker).
+  packet path); VM test `tests/containers/vm-docker.sh` (phases base, units, docker, runc).
