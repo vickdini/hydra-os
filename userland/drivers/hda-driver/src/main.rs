@@ -555,6 +555,26 @@ impl Hda {
 
     // ---- Controller ----
 
+    /// w26-p: stops the command rings and every stream, then holds the controller in reset
+    /// (no DMA until this driver is started again).
+    fn stop_for_sleep(&mut self) -> i64 {
+        let r = self.regs;
+        r.w8(CORBCTL, 0);
+        r.w8(RIRBCTL, 0);
+        wait_for(10, || r.r8(CORBCTL) & 2 == 0 && r.r8(RIRBCTL) & 2 == 0);
+        let gcap = r.r16(GCAP);
+        let streams = ((gcap >> 8) & 0xF) + ((gcap >> 12) & 0xF) + ((gcap >> 3) & 0x1F);
+        for i in 0..streams as usize {
+            let sd = 0x80 + i * 0x20;
+            r.w32(sd + SD_CTL, r.r32(sd + SD_CTL) & !(SD_CTL_RUN | 0xFF00_0000));
+        }
+        r.w32(DPLBASE, 0);
+        r.w32(INTCTL, 0);
+        r.w32(GCTL, r.r32(GCTL) & !1);
+        wait_for(100, || r.r32(GCTL) & 1 == 0);
+        0
+    }
+
     /// Resets the controller and starts the command rings; the codecs present (bit mask).
     fn reset(&mut self) -> u16 {
         let r = self.regs;
@@ -1126,7 +1146,13 @@ fn main(args: &[&str]) {
     println!("[hda-driver] {}", text);
     // wave13 G13C, test only (QEMU opt/hydra/iommu=test): accept MSG_SND_DMA_TEST
     let dma_test = arg(args, "dma_test") == Some(1);
+    let mut power = sys::PowerGate::default(); // w26-p
     server.serve(|srv, msg| {
+        // w26-p: the sleep: streams and command rings stopped, the controller held in reset
+        // (the kernel starts this driver afresh at the resume)
+        if let Some(r) = power.before(msg, "hda-driver", MSG_SND_REPLY, || hda.stop_for_sleep()) {
+            return r;
+        }
         if msg.label as u32 == MSG_SND_DMA_TEST {
             if !dma_test {
                 return err(EINVAL);

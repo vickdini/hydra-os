@@ -301,7 +301,7 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             sleep_until(deadline, if abs { 0 } else { rem })
         }
         NR_GETRLIMIT => super::limits::rlimit(num, a),
-        NR_REBOOT => sys_reboot(a[0] as u32, a[1] as u32, a[2] as u32),
+        NR_REBOOT => sys_reboot(a[0] as u32, a[1] as u32, a[2] as u32, a[3]), // w26-p: a[3] the suspend's test words
         NR_GETPPID => super::proc::getppid(),
         NR_GETPGRP => super::proc::getpgid(0),
         // pid_t arguments are 32-bit: sign-extend from the low half of the register
@@ -565,7 +565,7 @@ fn prctl_attr(a: [u64; 6]) -> i64 {
 ///
 /// # Returns
 /// `0` for the commands that return (Ctrl+Alt+Del handling), or a negative error.
-fn sys_reboot(magic: u32, magic2: u32, cmd: u32) -> i64 {
+fn sys_reboot(magic: u32, magic2: u32, cmd: u32, arg: u64) -> i64 {
     const MAGIC1: u32 = 0xfee1_dead;
     const MAGIC2: [u32; 4] = [672274793, 85072278, 369367448, 537993216];
     const CMD_RESTART: u32 = 0x0123_4567;
@@ -577,6 +577,10 @@ fn sys_reboot(magic: u32, magic2: u32, cmd: u32) -> i64 {
     // starting (hydra-logind, before it ends every process): its screen shows now
     const CMD_HYDRA_SHUTTING_DOWN: u32 = 0x4859_4400;
     const CMD_HYDRA_RESTARTING: u32 = 0x4859_4401;
+    // w26-p: suspend to RAM (hydra-logind's Suspend; Linux has no such command: EINVAL
+    // there): returns after the wake (0) or when the sleep was given up (-errno); `arg`:
+    // NULL or the test words (`fail=NAME`, `nos3`; arch::acpi_s5::SleepOptions)
+    const CMD_HYDRA_SUSPEND: u32 = 0x4859_5300;
     // Linux checks the capability first: without it the answer is EPERM whatever the
     // arguments
     if !crate::task::with_current_task_mut(|t| t.caps.has(crate::task::tcb::Caps::SYS_BOOT)).unwrap_or(false) {
@@ -594,6 +598,32 @@ fn sys_reboot(magic: u32, magic2: u32, cmd: u32) -> i64 {
             crate::arch::power::announce(cmd == CMD_HYDRA_RESTARTING);
             0
         }
+        // w26-p begin
+        CMD_HYDRA_SUSPEND => {
+            let words = if arg == 0 {
+                alloc::vec::Vec::new()
+            } else {
+                match super::vfs::user_cstr(arg) {
+                    Ok(w) => w,
+                    Err(e) => return e,
+                }
+            };
+            suspend(&words)
+        }
+        // w26-p end
         _ => -22,
     }
 }
+
+// w26-p begin
+/// The suspend of [`sys_reboot`] (the kernel's sleep path; host builds: not supported).
+#[cfg(target_os = "uefi")]
+fn suspend(words: &[u8]) -> i64 {
+    crate::arch::sleep::suspend(words)
+}
+
+#[cfg(not(target_os = "uefi"))]
+fn suspend(_words: &[u8]) -> i64 {
+    -95
+}
+// w26-p end

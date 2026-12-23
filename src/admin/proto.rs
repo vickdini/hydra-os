@@ -155,6 +155,9 @@ pub const POWER_OFF: u64 = 0;
 pub const POWER_REBOOT: u64 = 1;
 /// `ADMIN_POWER`: stop the CPU (interrupts off, `hlt`).
 pub const POWER_HALT: u64 = 2;
+/// w26-p: `ADMIN_POWER`: suspend to RAM (ACPI S3); input: the test words (`fail=NAME`,
+/// `nos3`). Returns after the wake; the result (0 or -errno) is the answer (8 bytes).
+pub const POWER_SUSPEND: u64 = 3;
 
 /// `ADMIN_FAULT_TEST`: a kernel panic.
 pub const FAULT_PANIC: u64 = 0;

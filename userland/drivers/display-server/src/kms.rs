@@ -1811,12 +1811,21 @@ impl Kms {
         match prop {
             PROP_DPMS if value <= 3 => {
                 // wave14 GV: a GPU's screen goes blank (scanout off) with the display
-                if value != 0 && self.dpms == 0 && self.shown() && self.screen.begin().is_some() {
-                    self.gpu_sync();
-                    if let Some(g) = self.gpu.as_mut() {
-                        let _ = g.present(0, (0, 0), (0, 0), (0, 0, 0, 0));
+                if value != 0 && self.dpms == 0 && self.shown() {
+                    if let Some(t) = self.screen.begin() {
+                        self.gpu_sync();
+                        if let Some(g) = self.gpu.as_mut() {
+                            let _ = g.present(0, (0, 0), (0, 0), (0, 0, 0, 0));
+                        } else {
+                            // w26-p: the firmware's framebuffer has no scan-out to turn off:
+                            // blank it (powerdevil's idle "screen off"; DPMS on redraws)
+                            for y in 0..t.height as usize {
+                                // SAFETY: the target's lines, as `begin` gave them
+                                unsafe { core::ptr::write_bytes(t.ptr.add(y * t.stride * 4), 0, t.width as usize * 4) };
+                            }
+                        }
+                        self.screen.end();
                     }
-                    self.screen.end();
                 }
                 self.dpms = value;
                 if value == 0 {

@@ -39,6 +39,7 @@ use hydra_rt::protocol::{
     MSG_BLOCK_REPLY, MSG_BLOCK_WRITE,
 };
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
+use hydra_rt::protocol::{MSG_POWER_REPLY, MSG_POWER_RESUME, MSG_POWER_SUSPEND}; // w26-p
 
 #[path = "../../ahci-driver/src/iostat.rs"]
 mod iostat;
@@ -651,7 +652,12 @@ fn main(args: &[&str]) {
         }
     };
     let mut stats = iostat::IoStats::new("nvme-driver");
-    server.serve_ids(|srv, _id, msg| match msg.label as u32 {
+    let mut asleep = false; // w26-p
+    server.serve_ids(|srv, _id, msg| {
+    if let Some(r) = power_msg(&mut asleep, &mut set, &msg) {
+        return r; // w26-p
+    }
+    match msg.label as u32 {
         MSG_BLOCK_READ | MSG_BLOCK_WRITE if msg.args[2] == OFFSET_LENT => reply(EOPNOTSUPP, 0),
         MSG_BLOCK_READ | MSG_BLOCK_WRITE => {
             let (block, count, offset) = (msg.args[0], msg.args[1] as usize, msg.args[2] as usize);
@@ -775,5 +781,64 @@ fn main(args: &[&str]) {
             }
         }
         _ => reply(ENOSYS, 0),
-    })
+    }})
 }
+
+// w26-p begin: system sleep (docs/sleep-power.md)
+/// `MSG_POWER_SUSPEND`: every namespace flushed, then the controller disabled (CC.EN = 0:
+/// no DMA after the reply). `MSG_POWER_RESUME`: enabled again with fresh admin and I/O
+/// queues (S3 reset it; the kernel put its PCI and MSI-X set-up back). Another request
+/// while asleep waits for the machine to be back, then resumes the same way first.
+fn power_msg(asleep: &mut bool, set: &mut Set, msg: &Message) -> Option<Message> {
+    let preply = |s: i64| Message::new(MSG_POWER_REPLY as u64, [s as u64, 0, 0, 0]);
+    let c = &mut set.0;
+    match msg.label as u32 {
+        MSG_POWER_SUSPEND => {
+            if msg.args[0] == 1 {
+                println!("[nvme-driver] suspend refused (test switch)");
+                return Some(preply(-16));
+            }
+            for d in 0..c.ns.len() {
+                if let Err(e) = c.flush(d) {
+                    println!("[nvme-driver] suspend: flush of namespace {} failed: {}", c.ns[d].nsid, e);
+                }
+            }
+            c.write32(REG_CC, c.read32(REG_CC) & !CC_EN);
+            if !c.wait_ready(false) {
+                println!("[nvme-driver] suspend: the controller does not stop");
+                let mut on = true;
+                wake(c, &mut on);
+                return Some(preply(-5));
+            }
+            *asleep = true;
+            println!("[nvme-driver] suspended: controller disabled");
+            Some(preply(0))
+        }
+        MSG_POWER_RESUME => {
+            let r = if *asleep { wake(c, asleep) } else { 0 };
+            Some(preply(r))
+        }
+        _ if *asleep => {
+            sys::power_wait();
+            wake(c, asleep);
+            None
+        }
+        _ => None,
+    }
+}
+
+fn wake(c: &mut Ctrl, asleep: &mut bool) -> i64 {
+    *asleep = false;
+    let r: Result<(), &'static str> = c.enable().and_then(|_| c.make_io_queues().map_err(|_| "the I/O queues cannot be made"));
+    match r {
+        Ok(()) => {
+            println!("[nvme-driver] resumed");
+            0
+        }
+        Err(e) => {
+            println!("[nvme-driver] resume failed: {}", e);
+            -5
+        }
+    }
+}
+// w26-p end

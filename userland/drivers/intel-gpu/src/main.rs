@@ -1001,11 +1001,15 @@ fn main(args: &[&str]) {
         println!("[intel-gpu] cannot register on endpoint {:#x}: error {}", endpoint, e);
         return;
     }
+    let mut asleep = false; // w26-p
     loop {
         let (id, req) = match sys::svc_recv_notify(endpoint, 50) {
             Ok(r) => r,
             Err(_) => continue,
         };
+        if id == 0 && asleep {
+            continue; // w26-p: no register is touched while the machine sleeps
+        }
         if id == 0 {
             // A timeout or a notification: hot plug, interrupts, the minute's report
             if let Some(line) = d.irq {
@@ -1026,6 +1030,8 @@ fn main(args: &[&str]) {
         }
         let rep = if req.label == MSG_SUPERVISOR_PING as u64 {
             Message::new(MSG_SUPERVISOR_PONG as u64, [req.args[0], 1, 0, 0])
+        } else if let Some(r) = power_msg(&mut d, &mut asleep, &req) {
+            r // w26-p
         } else {
             let r = handle(&mut d, &req);
             d.hotplug();
@@ -1035,6 +1041,69 @@ fn main(args: &[&str]) {
         let _ = sys::svc_reply(endpoint, id, &rep);
     }
 }
+
+// w26-p begin: system sleep (docs/sleep-power.md)
+/// `MSG_POWER_SUSPEND`: the display interrupts off and the pipe disabled (no scan-out DMA
+/// while asleep; the render engine, if on, is given up: its ring does not survive S3).
+/// `MSG_POWER_RESUME`: the GTT entries of every resource written again, the mode set again
+/// on the same port with the same surface, the interrupts on. Another request while asleep
+/// waits for the machine to be back, then resumes the same way first.
+fn power_msg(d: &mut Drv, asleep: &mut bool, req: &Message) -> Option<Message> {
+    use hydra_rt::protocol::{MSG_POWER_REPLY, MSG_POWER_RESUME, MSG_POWER_SUSPEND};
+    let preply = |s: i64| Message::new(MSG_POWER_REPLY as u64, [s as u64, 0, 0, 0]);
+    match req.label as u32 {
+        MSG_POWER_SUSPEND => {
+            if req.args[0] == 1 {
+                println!("[intel-gpu] suspend refused (test switch)");
+                return Some(preply(-16));
+            }
+            if d.engine.take().is_some() {
+                println!("[intel-gpu] suspend: the render engine is given up (not restored after S3)");
+            }
+            d.rmw(DEIER, DE_MASTER, 0);
+            if let Some(c) = modeset::read_state(&mut d.hw) {
+                let _ = modeset::disable(&mut d.hw, &c);
+            }
+            *asleep = true;
+            println!("[intel-gpu] suspended: pipe off");
+            Some(preply(0))
+        }
+        MSG_POWER_RESUME => Some(preply(if *asleep { power_wake(d, asleep) } else { 0 })),
+        _ if *asleep => {
+            sys::power_wait();
+            power_wake(d, asleep);
+            None
+        }
+        _ => None,
+    }
+}
+
+fn power_wake(d: &mut Drv, asleep: &mut bool) -> i64 {
+    *asleep = false;
+    let res: Vec<Res> = d.res.values().copied().collect();
+    for r in &res {
+        let first = r.dev & !0xFFF;
+        for k in 0..r.glen / 4096 {
+            let idx = (r.gaddr / 4096 + k) as u32;
+            d.hw.mmio_w32(GTT_OFFSET + idx * 4, gtt::pte(first + k * 4096));
+        }
+    }
+    let cur = d.cur;
+    let r = d.modeset_once(cur.mode, cur.port, cur.kind, cur.surface, cur.stride);
+    d.enable_irqs();
+    d.plugged = d.plugged_now();
+    match r {
+        Ok(()) => {
+            println!("[intel-gpu] resumed: {} resources mapped again, {}x{} on port {}", res.len(), cur.mode.hdisplay, cur.mode.vdisplay, (b'A' + cur.port as u8) as char);
+            0
+        }
+        Err(e) => {
+            println!("[intel-gpu] resume: the mode set failed ({:?})", e);
+            -5
+        }
+    }
+}
+// w26-p end
 
 // wave14 GR begin
 /// The staging memory (1 MiB, shared with display-server): `[handle there, device address]`.

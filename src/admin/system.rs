@@ -362,6 +362,20 @@ pub fn power(what: u64) -> Result<(), Failure> {
     }
 }
 
+// w26-p begin
+/// `ADMIN_POWER` [`POWER_SUSPEND`]: suspend to RAM with the test words `input`; the result.
+#[cfg(target_os = "uefi")]
+pub fn suspend(input: &[u8]) -> i64 {
+    crate::arch::sleep::suspend(input)
+}
+
+/// Host builds: not supported.
+#[cfg(not(target_os = "uefi"))]
+pub fn suspend(_input: &[u8]) -> i64 {
+    -95
+}
+// w26-p end
+
 /// Delay of `panic N`, in milliseconds.
 static PANIC_DELAY_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 

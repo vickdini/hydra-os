@@ -317,6 +317,8 @@ fn run(call: &AdminCall, input: &[u8]) -> Result<Vec<u8>, Failure> {
             net::run(a[0], &words)?
         }
         // Power and fault tests
+        // w26-p: suspend to RAM answers its result
+        ADMIN_POWER if a[0] == POWER_SUSPEND => out.extend_from_slice(&system::suspend(input).to_le_bytes()),
         ADMIN_POWER => system::power(a[0])?,
         ADMIN_FAULT_TEST => system::fault_test(a[0], a[1])?,
         // The Linux root

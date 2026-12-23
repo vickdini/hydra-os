@@ -50,6 +50,7 @@ mod iostat;
 #[path = "../../../../src/fs/atacmd.rs"]
 mod atacmd;
 use hydra_rt::protocol::MSG_BLOCK_ATA;
+use hydra_rt::protocol::{MSG_POWER_REPLY, MSG_POWER_RESUME, MSG_POWER_SUSPEND}; // w26-p
 // wave15 GD end
 
 hydra_rt::entry!(main);
@@ -1122,7 +1123,13 @@ fn main(args: &[&str]) {
         }
     };
     let mut stats = iostat::IoStats::new("ahci-driver");
-    server.serve_ids(|srv, id, msg| match msg.label as u32 {
+    let mut asleep = false; // w26-p: suspended for a sleep (S3)
+    server.serve_ids(|srv, id, msg| {
+    // w26-p: the sleep's messages; any other request first brings a suspended adapter back
+    if let Some(r) = power_msg(&mut asleep, &mut set, msg) {
+        return r;
+    }
+    match msg.label as u32 {
         MSG_BLOCK_READ | MSG_BLOCK_WRITE if msg.args[2] == OFFSET_LENT => {
             // The data is in pages the caller lent with the request: the disk reads or
             // writes them directly
@@ -1272,5 +1279,75 @@ fn main(args: &[&str]) {
         }
         // wave15 GD end
         _ => reply(-38, 0),
+    }
     })
 }
+
+// w26-p begin: sleep (suspend to RAM), docs/sleep-power.md
+/// `MSG_POWER_SUSPEND`: each disk's write cache flushed, its port stopped (no DMA), the
+/// adapter's interrupts off. `MSG_POWER_RESUME`: the adapter taken again and every port
+/// started (the adapter lost its registers in S3; the DMA memory is the same). Another
+/// request while suspended waits for the hardware and resumes first. None: not a sleep
+/// message (served as usual).
+fn power_msg(asleep: &mut bool, set: &mut Set, msg: &Message) -> Option<Message> {
+    let preply = |s: i64| Message::new(MSG_POWER_REPLY as u64, [s as u64, 0, 0, 0]);
+    match msg.label as u32 {
+        MSG_POWER_SUSPEND => {
+            if msg.args[0] == 1 {
+                println!("[ahci-driver] suspend refused (the sleep's test switch)");
+                return Some(preply(-16));
+            }
+            if !*asleep {
+                for d in set.0.iter_mut() {
+                    if d.write_cache {
+                        if let Err(e) = d.flush() {
+                            println!("[ahci-driver] port {}: cache flush before the sleep failed: {}", d.port, e);
+                        }
+                    }
+                    d.hba.port_write(d.port, PX_IE, 0);
+                    if let Err(e) = d.stop() {
+                        println!("[ahci-driver] port {}: {} (before the sleep)", d.port, e);
+                    }
+                }
+                if let Some(d) = set.0.first() {
+                    d.hba.write(HBA_GHC, d.hba.read(HBA_GHC) & !GHC_IE);
+                }
+                *asleep = true;
+            }
+            Some(preply(0))
+        }
+        MSG_POWER_RESUME => {
+            let r = if *asleep { wake(set) } else { 0 };
+            *asleep = false;
+            Some(preply(r))
+        }
+        _ => {
+            if *asleep {
+                sys::power_wait();
+                wake(set);
+                *asleep = false;
+            }
+            None
+        }
+    }
+}
+
+/// Brings the adapter and its ports up again after a sleep.
+fn wake(set: &mut Set) -> i64 {
+    let Some(first) = set.0.first() else { return 0 };
+    first.hba.take_ownership();
+    let mut r = 0;
+    for d in set.0.iter_mut() {
+        if let Err(e) = d.start() {
+            println!("[ahci-driver] port {}: did not come back after the sleep: {}", d.port, e);
+            r = EIO;
+            continue;
+        }
+        if d.irq.is_some() {
+            d.hba.write(HBA_GHC, d.hba.read(HBA_GHC) | GHC_IE);
+        }
+    }
+    println!("[ahci-driver] resumed ({} disk(s))", set.0.len());
+    r
+}
+// w26-p end

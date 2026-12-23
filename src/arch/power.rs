@@ -285,7 +285,65 @@ pub fn discover() {
         f.reset.map_or(alloc::string::String::from("none"), |(sp, a, v)| alloc::format!("space {} {:#x} value {:#x}", sp, a, v))
     );
     *ACPI.lock() = Some((f, s5));
+    // w26-p begin: the sleep state S3's types and registers (`arch::sleep`)
+    let s3 = if f.dsdt == 0 {
+        None
+    } else {
+        unsafe {
+            let len = core::ptr::read_unaligned((f.dsdt + 4) as *const u32) as usize;
+            let t = core::slice::from_raw_parts(f.dsdt as *const u8, len.clamp(36, 4 << 20));
+            if &t[..4] == b"DSDT" { super::acpi_s5::sleep_types(t, b"_S3_") } else { None }
+        }
+    };
+    let regs = super::acpi_s5::parse_fadt_sleep(&fadt).unwrap_or_default();
+    let facs_valid = regs.facs != 0 && unsafe { super::acpi_s5::facs_ok(core::slice::from_raw_parts(regs.facs as *const u8, 32)) };
+    crate::kprintln!(
+        "[power] ACPI sleep: S3 types {}, FACS {:#x}{}, PM1a events {:#x} ({} bytes), SCI {}, GPE0 {:#x} ({} bytes)",
+        s3.map_or(alloc::string::String::from("not found"), |(a, b)| alloc::format!("{}/{}", a, b)),
+        regs.facs,
+        if facs_valid { "" } else { " (not valid)" },
+        regs.pm1a_evt,
+        regs.pm1_evt_len,
+        regs.sci_int,
+        regs.gpe0,
+        regs.gpe0_len
+    );
+    *SLEEP_ACPI.lock() = Some((f, s3, regs, facs_valid));
+    // w26-p end
 }
+
+// w26-p begin
+/// The FADT, the DSDT's `\_S3` types, the sleep registers and whether the FACS is valid,
+/// read by [`discover`] (`arch::sleep`).
+static SLEEP_ACPI: spin::Mutex<Option<(super::acpi_s5::Fadt, Option<(u8, u8)>, super::acpi_s5::SleepRegs, bool)>> = spin::Mutex::new(None);
+
+/// What the sleep path needs from the firmware's tables ([`discover`]); None without a FADT.
+pub fn sleep_acpi() -> Option<(super::acpi_s5::Fadt, Option<(u8, u8)>, super::acpi_s5::SleepRegs, bool)> {
+    *SLEEP_ACPI.lock()
+}
+
+/// Switches the firmware to ACPI mode if it is not (SCI_EN clear), as before a power-off:
+/// the sleep registers only work in ACPI mode. Returns whether SCI_EN is set.
+pub fn acpi_mode(f: &super::acpi_s5::Fadt) -> bool {
+    use x86_64::instructions::port::Port;
+    if f.pm1a_cnt == 0 {
+        return false;
+    }
+    unsafe {
+        let mut cnt: Port<u16> = Port::new(f.pm1a_cnt);
+        if cnt.read() & 1 == 0 && f.smi_cmd != 0 && f.acpi_enable != 0 {
+            Port::<u8>::new(f.smi_cmd).write(f.acpi_enable);
+            for _ in 0..100 {
+                if cnt.read() & 1 != 0 {
+                    break;
+                }
+                spin_ms(10);
+            }
+        }
+        cnt.read() & 1 != 0
+    }
+}
+// w26-p end
 
 /// A copy of the ACPI table with signature `sig` (from the RSDT/XSDT), if there is one.
 fn find_table(sig: &[u8; 4]) -> Option<alloc::vec::Vec<u8>> {

@@ -448,3 +448,22 @@ pub fn on_mouse_irq() {
         crate::ipc::input::push_mouse(dx, dy, wheel, buttons);
     }
 }
+
+// w26-p begin: after a sleep (S3), `arch::sleep`
+/// After a wake (interrupts off): the controller and the mouse lost their settings: set up
+/// again as at boot, then interrupt mode (and QEMU's absolute pointer) as [`enable_irq`].
+pub fn after_sleep() {
+    {
+        let mut m = MOUSE_DRIVER.lock();
+        if !m.initialized {
+            return;
+        }
+        m.irq_mode = false;
+        m.packet_idx = 0;
+        if let Err(e) = m.init() {
+            crate::kprintln!("[mouse] after the wake: {}", e);
+        }
+    }
+    enable_irq();
+}
+// w26-p end

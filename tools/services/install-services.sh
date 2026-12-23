@@ -17,6 +17,9 @@
 #   chrony     chrony: network time (chronyd; replaces systemd-timesyncd if that is there)
 #   timesyncd  systemd-timesyncd instead of chrony
 #   docker     docker.io: experimental, most of it does not work yet (the doc's docker section)
+#   powerdevil powerdevil, upower: KDE's power management (idle dimming and screen off, Sleep
+#              after an idle time, the battery applet's settings; w26-p, docs/sleep-power.md 7);
+#              powerdevil runs in the desktop session from the next login
 #   none       nothing: only writes the baseline (before packages are installed by hand)
 #
 # What it does:
@@ -94,8 +97,9 @@ for w in "$@"; do
     chrony) want="$want chrony" ;;
     timesyncd) want="$want systemd-timesyncd" ;;
     docker) want="$want docker.io" ;;
+    powerdevil) want="$want powerdevil upower" ;; # w26-p
     none) ;;
-    *) fail "unknown: $w (avahi, cups, chrony, timesyncd, docker, none)" ;;
+    *) fail "unknown: $w (avahi, cups, chrony, timesyncd, docker, powerdevil, none)" ;;
     esac
 done
 case " $want " in *" chrony "*" systemd-timesyncd "* | *" systemd-timesyncd "*" chrony "*) fail "chrony or timesyncd, not both" ;; esac
@@ -162,6 +166,7 @@ for p in $want; do
     chrony) units="$units chrony.service" ;;
     systemd-timesyncd) units="$units systemd-timesyncd.service" ;;
     docker.io) units="$units docker.service" ;;
+    upower) units="$units upower.service" ;; # w26-p
     esac
 done
 if ! on_hydra; then

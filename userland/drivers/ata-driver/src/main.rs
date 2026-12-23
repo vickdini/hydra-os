@@ -30,6 +30,7 @@ use hydra_rt::protocol::{
     MSG_BLOCK_REPLY, MSG_BLOCK_WRITE,
 };
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
+use hydra_rt::protocol::{MSG_POWER_REPLY, MSG_POWER_RESUME, MSG_POWER_SUSPEND}; // w26-p
 
 #[path = "../../ahci-driver/src/iostat.rs"]
 mod iostat;
@@ -673,7 +674,12 @@ fn main(args: &[&str]) {
         }
     };
     let mut stats = iostat::IoStats::new("ata-driver");
-    server.serve(|srv, msg| match msg.label as u32 {
+    let mut asleep = false; // w26-p
+    server.serve(|srv, msg| {
+    if let Some(r) = power_msg(&mut asleep, &mut set, &msg) {
+        return r; // w26-p
+    }
+    match msg.label as u32 {
         MSG_BLOCK_READ | MSG_BLOCK_WRITE => {
             let (block, count, offset) = (msg.args[0], msg.args[1] as usize, msg.args[2] as usize);
             let write = msg.label as u32 == MSG_BLOCK_WRITE;
@@ -766,5 +772,54 @@ fn main(args: &[&str]) {
             Message::new(MSG_BLOCK_REPLY as u64, [0, blocks, set.0[d].lba48 as u64, set.0[d].dma.is_some() as u64])
         }
         _ => reply(-38, 0),
-    })
+    }})
 }
+
+// w26-p begin: system sleep (docs/sleep-power.md)
+/// `MSG_POWER_SUSPEND`: every disk's write cache flushed (no command runs after the
+/// reply). `MSG_POWER_RESUME`: each channel reset (the drives were reset by S3; the next
+/// command sets the drive select, DMA engine and interrupts again). Another request while
+/// asleep waits for the machine to be back, then resumes the same way first.
+fn power_msg(asleep: &mut bool, set: &mut Set, msg: &Message) -> Option<Message> {
+    let preply = |s: i64| Message::new(MSG_POWER_REPLY as u64, [s as u64, 0, 0, 0]);
+    match msg.label as u32 {
+        MSG_POWER_SUSPEND => {
+            if msg.args[0] == 1 {
+                println!("[ata-driver] suspend refused (test switch)");
+                return Some(preply(-16));
+            }
+            for d in 0..set.0.len() {
+                if let Err(e) = set.switch(d).flush() {
+                    println!("[ata-driver] suspend: cache flush of disk {} failed: {}", d, e);
+                }
+            }
+            *asleep = true;
+            println!("[ata-driver] suspended");
+            Some(preply(0))
+        }
+        MSG_POWER_RESUME => {
+            if *asleep {
+                wake(set);
+                *asleep = false;
+            }
+            Some(preply(0))
+        }
+        _ if *asleep => {
+            sys::power_wait();
+            wake(set);
+            *asleep = false;
+            None
+        }
+        _ => None,
+    }
+}
+
+fn wake(set: &mut Set) {
+    for d in set.0.iter_mut() {
+        d.ports.soft_reset();
+        d.ints_on = false;
+    }
+    set.1 = usize::MAX;
+    println!("[ata-driver] resumed");
+}
+// w26-p end

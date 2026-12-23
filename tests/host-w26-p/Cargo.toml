@@ -1,0 +1,13 @@
+[package]
+name = "hydra_hosttests_w26_p"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 26-P's host unit tests: the sleep (S3) path's plain logic in arch/acpi_s5.rs: the FADT's sleep registers, \\_S3 from the DSDT, the FACS, the PM1 status/enable ports, the driver answers and order, the test words, the wall clock's step, the PCI restore order and command, the TSS busy bit"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false

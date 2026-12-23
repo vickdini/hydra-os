@@ -1508,6 +1508,14 @@ fn main(args: &[&str]) {
         let timeout = if st.scan.is_some() || busy { 1 } else if st.ad.is_some() { 5 } else { 50 };
         match sys::svc_recv_notify(ENDPOINT_WIFI, timeout) {
             Ok((0, _)) => {}
+            Ok((id, m)) if sys::is_power(&m) => {
+                let r = sys::power_reply(&m, "wifi").unwrap_or(m);
+                // w26-p: no USB transfers while the machine sleeps
+                let _ = sys::svc_reply(ENDPOINT_WIFI, id, &r);
+                if r.args[0] == 0 && m.label as u32 == hydra_rt::protocol::MSG_POWER_SUSPEND {
+                    sys::power_wait();
+                }
+            }
             Ok((id, m)) => {
                 let r = match m.label as u32 {
                     MSG_SUPERVISOR_PING => Message::new(MSG_SUPERVISOR_PONG as u64, [m.args[0], 1, 0, 0]),

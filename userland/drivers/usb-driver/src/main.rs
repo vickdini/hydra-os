@@ -61,6 +61,7 @@ use core::sync::atomic::{fence, Ordering};
 use hydra_rt::protocol::{ENDPOINT_INPUT_DEV, ENDPOINT_USB_DISK, INPUT_READ_LEDS, MSG_BLOCK_REPLY, MSG_INPUT_READ, MSG_INPUT_REPLY};
 use hydra_rt::protocol::{MSG_SUPERVISOR_PING, MSG_SUPERVISOR_PONG, RECV_POLL}; // wave17 GB
 use hydra_rt::protocol::ENDPOINT_USB_DEV; // wave16 GN
+use hydra_rt::protocol::{MSG_POWER_REPLY, MSG_POWER_RESUME, MSG_POWER_SUSPEND}; // w26-p
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
 use alloc::collections::VecDeque; // wave17 GB
 
@@ -474,6 +475,8 @@ struct Xhci {
     /// wave18 GB: test word `slowsetup=MS` (QEMU's `opt/hydra/usb-test`): a USB disk set up
     /// after start-up waits this long before its first SCSI command, as a stick slow to answer.
     test_setup_ms: u64,
+    /// w26-p: halted for a system sleep (no register is touched until the resume)
+    asleep: bool,
 }
 
 // wave15 GU begin
@@ -838,6 +841,12 @@ impl Xhci {
     /// ([`Xhci::background`]): a request never waits for another device's set-up.
     fn serve(&mut self, id: u64, msg: Message) {
         let label = msg.label as u32;
+        // w26-p begin: system sleep
+        if let Some(reply) = self.power_request(&msg) {
+            let _ = sys::svc_reply(ENDPOINT_INPUT_DEV, id, &reply);
+            return;
+        }
+        // w26-p end
         let class = nest::class(label, MSG_INPUT_READ, MSG_SUPERVISOR_PING);
         let before = (self.work, self.busy_slot);
         self.work = nest::Work::Request(class);
@@ -882,6 +891,9 @@ impl Xhci {
     /// devices (a set-up may take seconds: requests that arrive meanwhile are served inside
     /// its waits), failed interrupt endpoints restarted.
     fn background(&mut self) {
+        if self.asleep {
+            return; // w26-p: halted for a system sleep
+        }
         let before = (self.work, self.busy_slot);
         self.work = nest::Work::Background;
         self.busy_slot = 0;
@@ -889,6 +901,85 @@ impl Xhci {
         (self.work, self.busy_slot) = before;
     }
     // wave18 GB end
+
+    // w26-p begin: system sleep (docs/sleep-power.md)
+    /// A sleep message, or any request while halted for a sleep: the reply, or `None` when
+    /// the request is served as usual. A request while asleep waits until the machine is
+    /// back (the kernel holds the other drivers meanwhile), then the controller runs again if
+    /// it kept its state (no S3: `nos3`); after S3 it was reset: the request fails (-11, the
+    /// caller retries) until the kernel's resume, which this driver answers with a failure so
+    /// that it is started afresh (a full new enumeration).
+    fn power_request(&mut self, msg: &Message) -> Option<Message> {
+        let label = msg.label as u32;
+        if label == MSG_POWER_SUSPEND {
+            if msg.args[0] == 1 {
+                println!("[usb-driver] suspend refused (test switch)");
+                return Some(Message::new(MSG_POWER_REPLY as u64, [(-16i64) as u64, 0, 0, 0]));
+            }
+            let r = self.halt();
+            if r == 0 {
+                self.asleep = true;
+            }
+            return Some(Message::new(MSG_POWER_REPLY as u64, [r as u64, 0, 0, 0]));
+        }
+        if label == MSG_POWER_RESUME {
+            let r = if !self.asleep || self.wake() { 0i64 } else { -5 };
+            return Some(Message::new(MSG_POWER_REPLY as u64, [r as u64, 0, 0, 0]));
+        }
+        if !self.asleep {
+            return None;
+        }
+        if label == MSG_SUPERVISOR_PING {
+            return Some(Message::new(MSG_SUPERVISOR_PONG as u64, [msg.args[0], 1, 0, 0]));
+        }
+        sys::power_wait();
+        if self.wake() {
+            return None;
+        }
+        let reply_label = if nest::class(label, MSG_INPUT_READ, MSG_SUPERVISOR_PING) == nest::Class::Disk { MSG_BLOCK_REPLY } else { MSG_INPUT_REPLY };
+        Some(Message::new(reply_label as u64, [(-11i64) as u64, 0, 0, 0]))
+    }
+
+    /// Stops the controller (no DMA after this): 0, or -5 if it does not halt.
+    fn halt(&mut self) -> i64 {
+        self.drain_events();
+        wr(self.op, OP_USBCMD, rd(self.op, OP_USBCMD) & !(CMD_RS | CMD_INTE));
+        let d = Deadline::after_ms(100);
+        while rd(self.op, OP_USBSTS) & STS_HCH == 0 {
+            if d.expired() {
+                println!("[usb-driver] suspend: the controller does not halt");
+                wr(self.op, OP_USBCMD, rd(self.op, OP_USBCMD) | CMD_RS | if self.irq.is_some() { CMD_INTE } else { 0 });
+                return -5;
+            }
+            sys::sleep_ms(1);
+        }
+        println!("[usb-driver] suspended: controller halted");
+        0
+    }
+
+    /// Runs the controller again if it kept its state (the device context array is still
+    /// set); false after a reset (S3).
+    fn wake(&mut self) -> bool {
+        let want = self.mem.phys + MEM_DCBAA as u64;
+        let lo = rd(self.op, OP_DCBAAP) as u64;
+        let hi = rd(self.op, OP_DCBAAP + 4) as u64;
+        if lo | hi << 32 != want {
+            return false;
+        }
+        wr(self.op, OP_USBSTS, STS_EINT | STS_HSE);
+        wr(self.op, OP_USBCMD, rd(self.op, OP_USBCMD) | CMD_RS | if self.irq.is_some() { CMD_INTE } else { 0 });
+        let d = Deadline::after_ms(100);
+        while rd(self.op, OP_USBSTS) & STS_HCH != 0 {
+            if d.expired() {
+                return false;
+            }
+            sys::sleep_ms(1);
+        }
+        self.asleep = false;
+        println!("[usb-driver] resumed: controller running");
+        true
+    }
+    // w26-p end
 
     /// Waits `ms` milliseconds; while serving, input requests are answered meanwhile.
     fn nap(&mut self, ms: u64) {
@@ -2147,6 +2238,7 @@ fn main(args: &[&str]) {
         pumped: 0,
         // wave17 GB end
         test_setup_ms: arg(args, "slowsetup").unwrap_or(0),
+        asleep: false, // w26-p
     };
     println!(
         "[usb-driver] xHCI {}.{:02x} at {:#x}: {} ports, {} slots, {}-byte contexts, {}",

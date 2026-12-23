@@ -774,6 +774,14 @@ fn main(args: &[&str]) {
                     }
                 }
             }
+            Ok((id, m)) if sys::is_power(&m) => {
+                let r = sys::power_reply(&m, "usbnet").unwrap_or(m);
+                // w26-p: no USB transfers while the machine sleeps
+                let _ = sys::svc_reply(ENDPOINT_USB_NET, id, &r);
+                if r.args[0] == 0 && m.label as u32 == hydra_rt::protocol::MSG_POWER_SUSPEND {
+                    sys::power_wait();
+                }
+            }
             Ok((id, m)) => {
                 let r = if m.label == MSG_SUPERVISOR_PING as u64 { Message::new(MSG_SUPERVISOR_PONG as u64, [m.args[0], 1, 0, 0]) } else { st.request(&m) };
                 let _ = sys::svc_reply(ENDPOINT_USB_NET, id, &r);

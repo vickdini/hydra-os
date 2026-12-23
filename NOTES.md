@@ -988,3 +988,40 @@ Design and measurements: `docs/live-toram.md`.
   notify-send, PyQt6 QtDBus.
 - Merge: the lead should run IREP (installer e2e) as usual; 25-L ran the installer after a stick
   pull in `toram_vm.sh INSTALL=1` instead (IREP writes into E:\os\scratch).
+## w26-p
+
+Suspend to RAM (ACPI S3) and idle blanking (wave 26, group 26-P). Design and results:
+`docs/sleep-power.md`; VM test `tests/sleep/vm-sleep.sh` (modes shell, fault, iommu, kde).
+
+- Shared files changed (all with `w26-p` markers):
+  - `src/ipc/protocol.rs`: `MSG_POWER_SUSPEND` 0x6A01, `MSG_POWER_RESUME` 0x6A02,
+    `MSG_POWER_REPLY` 0x6A0F, `SYS_POWER` 88 (`POWER_OP_STATE`, `POWER_OP_WAIT`,
+    `POWER_PHASE_*`), after the w25-w block.
+  - `src/compat/linux/process.rs`: `reboot(2)` passes its 4th argument; Hydra command
+    `0x48595300` (suspend; the argument: test words, `probe`).
+  - `src/arch/syscall.rs`: `SYS_POWER` arm. `src/admin/{mod,proto,system}.rs`: `POWER_SUSPEND` (3).
+  - `src/task/scheduler.rs` (`can_run`: the sleep task on CPU 0 only, parked CPUs run their
+    idle task only; `idle_task_entry` parks), `src/task/supervisor.rs` (`SLEEP_HOLD`,
+    `sleep_drivers`, `after_sleep`, `restart_after_sleep`; the watchdog sweep skipped while held).
+  - `src/arch/smp.rs`: the trampoline is always allocated (also with one CPU: the S3 wake
+    uses it); `AP_STACK_TOP`; shootdowns stop waiting for a CPU whose `LIVE` went false;
+    parking, `prepare_wake`, `resume_aps`, `ap_resume_main`, MTRR save/apply.
+    `sync_tsc_to_bsp` / `TSC_SKEW` (an AP's time stamp counter set to the boot CPU's after
+    the wake).
+  - `src/ipc/screen.rs`: `redraw_after_sleep` (the display server's picture again after S3).
+  - `src/arch/mod.rs`: `sleep` is kernel only; host builds get a stub `sleep` module
+    (`is_sleep_task` false, `sys_power` 0, `suspend` -EOPNOTSUPP).
+  - Host crates: `tests/host-t31` (stub `arch::acpi_s5::is_sleep_driver`), `tests/host-t32`
+    (`entry_df.rs`: `arch/sleep.rs` in the assembly file list; `hydra_s3_wake` begins with
+    `cli; cld`).
+  - `src/arch/{acpi_s5,power,pit,rtc,gdt,iommu,mouse,mod}.rs`: small additions at the end.
+  - `userland/drivers/hydra-rt/src/sys.rs`: `power_state`, `power_wait`, `is_power`,
+    `power_reply`, `PowerGate`.
+  - Drivers: ahci, ata, nvme, e1000, usb (xHCI), usbnet, wifi-rtw88, bt-hci, hda, virtio-gpu,
+    intel-gpu: the sleep messages. display-server `kms.rs`: DPMS off blanks the firmware
+    framebuffer when there is no GPU driver. hydra-shell: `suspend [fail=DRIVER] [nos3]`.
+  - `userland/hydra-logind/hydra-logind.c`: inhibitor locks, CanSuspend/Suspend/
+    SuspendWithFlags/Sleep, PrepareForSleep, BlockInhibited/DelayInhibited/PreparingForSleep.
+    `70-hydra-power.rules`: `suspend-multiple-sessions` for the local administrator.
+  - `tools/services/install-services.sh`: `powerdevil` (powerdevil + upower).
+- New: `src/arch/sleep.rs`, `tests/host-w26-p`, `tests/sleep/`, `docs/sleep-power.md`.

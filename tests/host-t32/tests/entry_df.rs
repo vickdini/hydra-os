@@ -88,8 +88,13 @@ fn no_new_assembly_files() {
     let mut files = Vec::new();
     walk(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../src")), &mut files);
     files.sort();
-    // smp.rs: the AP start code begins with `cld`; lx/copy.rs: user copies, called from Rust
-    assert_eq!(files, ["arch/idt.rs", "arch/smp.rs", "arch/syscall.rs", "lx/copy.rs"]);
+    // smp.rs: the AP start code begins with `cld`; lx/copy.rs: user copies, called from Rust;
+    // sleep.rs (w26-p): `hydra_s3_save` is called from Rust, `hydra_s3_wake` begins with `cld`
+    assert_eq!(files, ["arch/idt.rs", "arch/sleep.rs", "arch/smp.rs", "arch/syscall.rs", "lx/copy.rs"]);
+    let sleep = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../src/arch/sleep.rs")).unwrap();
+    let wake = sleep.split("\"hydra_s3_wake:\",").nth(1).expect("hydra_s3_wake");
+    let first: Vec<&str> = wake.lines().map(|l| l.trim()).filter(|l| l.starts_with('"')).take(2).collect();
+    assert_eq!(first, ["\"cli\",", "\"cld\","]);
 }
 
 #[test]

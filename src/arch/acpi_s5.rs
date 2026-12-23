@@ -375,3 +375,296 @@ impl SpinWait {
     }
 }
 // wave16 GP end
+
+// w26-p begin: suspend to RAM (ACPI S3), docs/sleep-power.md
+/// What the sleep path needs from the FADT besides [`Fadt`]: the FACS (the firmware's
+/// waking vector), the PM1 event blocks (status and enable registers: WAK_STS, the power
+/// button), the SCI's interrupt and the first general-purpose event block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SleepRegs {
+    /// Physical address of the FACS (0: none).
+    pub facs: u64,
+    /// I/O port of PM1a's event block (status first, enable after it; 0: none).
+    pub pm1a_evt: u16,
+    /// I/O port of PM1b's event block (0: none).
+    pub pm1b_evt: u16,
+    /// Bytes of each PM1 event block (status and enable, half each).
+    pub pm1_evt_len: u8,
+    /// The SCI's interrupt (a legacy PIC line on PC firmware).
+    pub sci_int: u16,
+    /// I/O port of GPE0's block (status first, enable in its second half; 0: none).
+    pub gpe0: u16,
+    /// Bytes of GPE0's block.
+    pub gpe0_len: u8,
+    /// FADT flags (bit 0 WBINVD, bit 4 PWR_BUTTON: the power button is a control method
+    /// device, not the fixed one, when set).
+    pub flags: u32,
+}
+
+/// Reads the sleep registers of the FADT (`t`: the whole table with its "FACP" header).
+pub fn parse_fadt_sleep(t: &[u8]) -> Option<SleepRegs> {
+    if t.len() < 116 || &t[..4] != b"FACP" {
+        return None;
+    }
+    let len = (le32(t, 4) as usize).min(t.len());
+    let t = &t[..len];
+    let mut r = SleepRegs {
+        facs: le32(t, 36),
+        sci_int: u16::from_le_bytes([t[46], t[47]]),
+        pm1a_evt: le32(t, 56) as u16,
+        pm1b_evt: le32(t, 60) as u16,
+        gpe0: le32(t, 80) as u16,
+        pm1_evt_len: t[88],
+        gpe0_len: t[92],
+        flags: le32(t, 112) as u32,
+    };
+    // ACPI 2.0+: the 64-bit FACS address wins when set, and the extended event blocks (I/O
+    // space) fill in what the 32-bit fields leave empty
+    if len >= 140 && le64(t, 132) != 0 {
+        r.facs = le64(t, 132);
+    }
+    if len >= 160 && r.pm1a_evt == 0 && t[148] == 1 {
+        r.pm1a_evt = le64(t, 152) as u16;
+    }
+    if len >= 172 && r.pm1b_evt == 0 && t[160] == 1 {
+        r.pm1b_evt = le64(t, 164) as u16;
+    }
+    if len >= 232 && r.gpe0 == 0 && t[220] == 1 {
+        r.gpe0 = le64(t, 224) as u16;
+    }
+    Some(r)
+}
+
+/// The sleep types (SLP_TYPa, SLP_TYPb) of sleep state `name` (`*b"_S3_"`, `*b"_S5_"`...)
+/// from the DSDT's code (`aml`: the whole table), as [`s5_sleep_types`] does for `\_S5`.
+/// Firmware often declares `_S3` inside an `If` (a setup option): the first named package
+/// counts, as no AML is run.
+pub fn sleep_types(aml: &[u8], name: &[u8; 4]) -> Option<(u8, u8)> {
+    let mut i = 36.min(aml.len());
+    while i + 4 <= aml.len() {
+        if &aml[i..i + 4] != name {
+            i += 1;
+            continue;
+        }
+        let named = i >= 1 && (aml[i - 1] == 0x08 || (i >= 2 && aml[i - 1] == b'\\' && aml[i - 2] == 0x08));
+        let mut p = i + 4;
+        if !named || p >= aml.len() || aml[p] != 0x12 {
+            i += 1;
+            continue;
+        }
+        p += 1;
+        let lead = *aml.get(p)?;
+        p += 1 + (lead >> 6) as usize;
+        p += 1;
+        let a = aml_small_int(aml, &mut p)?;
+        let b = aml_small_int(aml, &mut p).unwrap_or(a);
+        return Some((a & 7, b & 7));
+    }
+    None
+}
+
+/// One integer of a package (Zero, One, Ones, BytePrefix, WordPrefix, DWordPrefix): its
+/// low byte.
+fn aml_small_int(aml: &[u8], p: &mut usize) -> Option<u8> {
+    let op = *aml.get(*p)?;
+    *p += 1;
+    match op {
+        0x00 => Some(0),
+        0x01 => Some(1),
+        0xFF => Some(0xFF),
+        0x0A => {
+            let v = *aml.get(*p)?;
+            *p += 1;
+            Some(v)
+        }
+        0x0B => {
+            let v = *aml.get(*p)?;
+            *p += 2;
+            Some(v)
+        }
+        0x0C => {
+            let v = *aml.get(*p)?;
+            *p += 4;
+            Some(v)
+        }
+        _ => None,
+    }
+}
+
+/// FACS: byte offset of the 32-bit firmware waking vector (real mode, CS = vector >> 4).
+pub const FACS_WAKING_VECTOR: usize = 12;
+/// FACS: byte offset of the 64-bit X_Firmware_Waking_Vector (cleared: the 32-bit one is used).
+pub const FACS_X_WAKING_VECTOR: usize = 24;
+/// FACS: its length field.
+pub const FACS_LENGTH: usize = 4;
+
+/// Whether `facs` (the bytes at the FACS address, at least 32) is a FACS whose waking
+/// vectors may be written.
+pub fn facs_ok(facs: &[u8]) -> bool {
+    facs.len() >= 32 && &facs[..4] == b"FACS" && le32(facs, FACS_LENGTH) >= 32
+}
+
+/// PM1 status: WAK_STS (set by the hardware when the machine woke).
+pub const PM1_WAK_STS: u16 = 1 << 15;
+/// PM1 status/enable: the fixed power button.
+pub const PM1_PWRBTN: u16 = 1 << 8;
+/// PM1 status/enable: the fixed sleep button.
+pub const PM1_SLPBTN: u16 = 1 << 9;
+/// PM1 status: every bit the sleep path clears before sleeping (status bits are cleared by
+/// writing 1): WAK, PWRBTN, SLPBTN, RTC, GBL, BM, TMR.
+pub const PM1_STS_CLEAR: u16 = PM1_WAK_STS | 1 << 10 | PM1_SLPBTN | PM1_PWRBTN | 1 << 5 | 1 << 4 | 1;
+
+/// The ports of the PM1 status and enable registers of an event block at `evt` of `len`
+/// bytes (status in the first half, enable in the second); None without a block.
+pub fn pm1_status_enable(evt: u16, len: u8) -> Option<(u16, u16)> {
+    if evt == 0 || len < 4 {
+        return None;
+    }
+    Some((evt, evt + (len as u16) / 2))
+}
+
+/// Why suspend to RAM is not offered (`None`: it is): the S3 sleep types, the PM1 control
+/// register, the FACS, and the low pages of the start-up code.
+pub fn s3_missing(s3: Option<(u8, u8)>, f: &Fadt, regs: &SleepRegs, facs_valid: bool, low_pages: bool) -> Option<&'static str> {
+    if s3.is_none() {
+        Some("the DSDT has no \\_S3 package")
+    } else if f.pm1a_cnt == 0 {
+        Some("no PM1a control register")
+    } else if regs.facs == 0 || !facs_valid {
+        Some("no FACS (the firmware's waking vector)")
+    } else if !low_pages {
+        Some("no memory below 1 MiB for the wake-up code")
+    } else {
+        None
+    }
+}
+
+/// One step of a sleep: which drivers have been told to suspend, which failed; the plan
+/// of [`crate::arch::sleep`] (kept here, plain logic, for the host tests).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverAnswer {
+    /// It stopped its device (no DMA) and waits for the resume.
+    Suspended,
+    /// It refused (its device is busy, or the test switch made it refuse).
+    Refused,
+    /// No answer in time (it hung, or it died).
+    NoAnswer,
+    /// It does not know the message (an old program): it has no device DMA of its own
+    /// worth stopping (the kernel turns bus mastering off anyway).
+    Unknown,
+}
+
+/// Whether a sleep goes on after a driver's answer `a`: only [`DriverAnswer::Suspended`]
+/// and [`DriverAnswer::Unknown`] for a driver without DMA (`dma`: it drives a DMA-capable
+/// device of its own).
+pub fn sleep_goes_on(a: DriverAnswer, dma: bool) -> bool {
+    match a {
+        DriverAnswer::Suspended => true,
+        DriverAnswer::Unknown => !dma,
+        DriverAnswer::Refused | DriverAnswer::NoAnswer => false,
+    }
+}
+
+/// The order drivers are suspended in, from the supervisor's names (`names`, any order):
+/// the USB function drivers first (they use the USB driver), then network, sound, display,
+/// the USB host driver, and the disks last (the pool is committed before; it is on one of
+/// them). Resumed in the opposite order. Names not listed keep their order after the known
+/// ones. Returns indexes into `names`.
+pub fn suspend_order(names: &[&str]) -> alloc::vec::Vec<usize> {
+    const RANK: [&str; 11] = [
+        "bt_driver",
+        "wifi_driver",
+        "usbnet_driver",
+        "net_driver",
+        "sound_driver",
+        "gpu_driver",
+        "intel_gpu",
+        "usb_driver",
+        "nvme_driver",
+        "ahci_driver",
+        "ata_driver",
+    ];
+    let rank = |n: &str| RANK.iter().position(|r| *r == n).unwrap_or(RANK.len());
+    let mut idx: alloc::vec::Vec<usize> = (0..names.len()).collect();
+    idx.sort_by_key(|&i| (rank(names[i]), i));
+    idx
+}
+
+/// Whether the drivers named `name` are hardware drivers the sleep path talks to.
+pub fn is_sleep_driver(name: &str) -> bool {
+    matches!(
+        name,
+        "bt_driver" | "wifi_driver" | "usbnet_driver" | "net_driver" | "sound_driver" | "gpu_driver" | "intel_gpu" | "usb_driver" | "nvme_driver" | "ahci_driver" | "ata_driver"
+    )
+}
+
+/// The sleep's options (`systemctl`-independent test words, from the `reboot(2)` argument or
+/// the shell's `suspend` command), separated by white space or commas:
+/// - `fail=NAME`: driver NAME (a supervisor name such as `net_driver`) is asked to refuse
+///   its suspend (the abort path's test);
+/// - `nos3`: everything but the S3 itself (drivers suspended and resumed, the other CPUs
+///   parked and started again; like Linux's `pm_test=platform`);
+/// - `wake=S`: in a VM, nothing (QEMU's `system_wakeup` wakes it); kept for the record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SleepOptions {
+    /// The driver whose suspend must fail.
+    pub fail: Option<alloc::string::String>,
+    /// Do not enter S3.
+    pub no_s3: bool,
+    /// Only say whether a sleep is possible (logind's `CanSuspend`).
+    pub probe: bool,
+    /// Words not understood.
+    pub unknown: u32,
+}
+
+impl SleepOptions {
+    /// Reads `text`.
+    pub fn parse(text: &[u8]) -> Self {
+        let mut o = SleepOptions::default();
+        for w in text.split(|c| c.is_ascii_whitespace() || *c == 0 || *c == b',').filter(|w| !w.is_empty()) {
+            if starts_with_nocase(w, b"fail=") && w.len() > 5 {
+                o.fail = Some(alloc::string::String::from_utf8_lossy(&w[5..]).into_owned());
+            } else if w.eq_ignore_ascii_case(b"nos3") {
+                o.no_s3 = true;
+            } else if w.eq_ignore_ascii_case(b"probe") {
+                o.probe = true;
+            } else if starts_with_nocase(w, b"wake=") {
+            } else {
+                o.unknown += 1;
+            }
+        }
+        o
+    }
+}
+
+/// The wall clock's step after a sleep, in nanoseconds: the battery clock's seconds before
+/// (`before`) and after (`after`) the sleep (whole seconds, as the CMOS clock counts), less
+/// what the monotonic clock itself counted between the two readings (`counted_ns`: the
+/// suspend and resume work around the sleep). Never negative (a clock set back meanwhile
+/// leaves the wall clock where it was).
+pub fn wall_step_ns(before: u64, after: u64, counted_ns: u64) -> u64 {
+    after.saturating_sub(before).saturating_mul(1_000_000_000).saturating_sub(counted_ns)
+}
+
+/// A PCI function's configuration dwords the resume writes back, in this order (as Linux's
+/// `pci_restore_config_space`): 0x3C down to 0x10 (the interrupt line, BARs, bridge windows
+/// and bus numbers); then 0x0C (cache line size, latency timer) and, after the
+/// capabilities, the command register (0x04) last.
+pub const PCI_RESTORE_DWORDS: [u8; 12] = [0x3C, 0x38, 0x34, 0x30, 0x2C, 0x28, 0x24, 0x20, 0x1C, 0x18, 0x14, 0x10];
+
+/// The value the command register gets for the sleep (bus mastering off), as before a
+/// restart ([`quiesce_command`]), but for every function but bridges (the display too:
+/// nothing scans out during S3).
+pub fn sleep_command(header: u8, cmd: u16) -> Option<u16> {
+    if header & 0x7F != 0 || cmd == 0xFFFF {
+        return None;
+    }
+    (cmd & PCI_COMMAND_MASTER != 0).then_some(cmd & !PCI_COMMAND_MASTER)
+}
+
+/// The TSS descriptor's low word with its busy bit (type 0xB) cleared to "available" (0x9):
+/// `ltr` faults on a busy TSS, and the GDT in memory still says busy after a wake.
+pub fn tss_not_busy(desc_low: u64) -> u64 {
+    desc_low & !(1 << 41)
+}
+// w26-p end

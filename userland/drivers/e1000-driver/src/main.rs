@@ -40,6 +40,7 @@ use hydra_rt::protocol::{
     MSG_NET_TRANSMIT, MSG_NET_TRANSMIT_BATCH,
 };
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
+use hydra_rt::protocol::{MSG_POWER_REPLY, MSG_POWER_RESUME, MSG_POWER_SUSPEND}; // w26-p
 
 hydra_rt::entry!(main);
 
@@ -905,7 +906,13 @@ fn main(args: &[&str]) {
             None => "polled",
         }
     );
-    server.serve(|srv, msg| match msg.label as u32 {
+    let mut asleep = false; // w26-p: suspended for a sleep (S3)
+    server.serve(|srv, msg| {
+    // w26-p: the sleep's messages; any other request first brings a suspended adapter back
+    if let Some(r) = power_msg(&mut asleep, &mut nic, msg) {
+        return r;
+    }
+    match msg.label as u32 {
         MSG_NET_TRANSMIT => {
             let len = msg.args[0] as usize;
             if len == 0 || len > BUF.min(WINDOW_SIZE) {
@@ -959,5 +966,64 @@ fn main(args: &[&str]) {
             }
         }
         _ => reply([(-38i64) as u64, 0, 0, 0]),
+    }
     })
 }
+
+// w26-p begin: sleep (suspend to RAM), docs/sleep-power.md
+/// `MSG_POWER_SUSPEND`: interrupts masked, receive and transmit off (no DMA).
+/// `MSG_POWER_RESUME`: the adapter reset and set up again as at the start, its interrupt
+/// causes on again (the line stays registered; MSI comes back with the PCI configuration).
+/// Another request while suspended waits for the hardware and resumes first. None: not a
+/// sleep message.
+fn power_msg(asleep: &mut bool, nic: &mut Nic, msg: &Message) -> Option<Message> {
+    let preply = |s: i64| Message::new(MSG_POWER_REPLY as u64, [s as u64, 0, 0, 0]);
+    match msg.label as u32 {
+        MSG_POWER_SUSPEND => {
+            if msg.args[0] == 1 {
+                println!("[e1000-driver] suspend refused (the sleep's test switch)");
+                return Some(preply(-16));
+            }
+            if !*asleep {
+                nic.write(REG_IMC, 0xFFFF_FFFF);
+                nic.write(REG_RCTL, 0);
+                nic.write(REG_TCTL, 0);
+                nic.read(REG_STATUS);
+                sys::sleep_ms(2);
+                nic.read(REG_ICR);
+                *asleep = true;
+            }
+            Some(preply(0))
+        }
+        MSG_POWER_RESUME => {
+            if *asleep {
+                wake(nic);
+            }
+            *asleep = false;
+            Some(preply(0))
+        }
+        _ => {
+            if *asleep {
+                sys::power_wait();
+                wake(nic);
+                *asleep = false;
+            }
+            None
+        }
+    }
+}
+
+/// Sets the adapter up again after a sleep.
+fn wake(nic: &mut Nic) {
+    nic.tx_cur = 0;
+    nic.rx_cur = 0;
+    nic.link_bits = u32::MAX;
+    nic.init();
+    if nic.irq.is_some() {
+        nic.write(REG_RDTR, 0);
+        nic.read(REG_ICR);
+        nic.write(REG_IMS, INT_CAUSES);
+    }
+    println!("[e1000-driver] resumed: link {}", if nic.link_up() { "up" } else { "down" });
+}
+// w26-p end

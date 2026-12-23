@@ -268,6 +268,19 @@ fn igfx_to_console() {
 }
 // wave14 GI end
 
+// w26-p begin
+/// After a wake from S3: the screen's memory may have lost the picture (QEMU's VGA memory is
+/// reset; a GPU's scan-out was set again): a session that shows is hidden and shown again,
+/// as the hot keys do, so that the display service draws the whole picture again.
+pub fn redraw_after_sleep() -> bool {
+    if STATE.load(Ordering::Acquire) != SCREEN_SHOWN {
+        return false;
+    }
+    apply(Event::Hide);
+    apply(Event::Show) == SCREEN_SHOWN
+}
+// w26-p end
+
 /// The `screend` task: carries out the hot keys' switches.
 fn screend_main() {
     loop {

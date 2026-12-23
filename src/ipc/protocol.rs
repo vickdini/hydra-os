@@ -966,6 +966,34 @@ pub const LX_OBJ_KIND_BT: u32 = 77;
 /// code `EINVAL`.
 pub const MSG_WIFI_COUNTRY: u32 = 0xB208;
 // w25-w end
+// w26-p begin: sleep (suspend to RAM, ACPI S3; docs/sleep-power.md). The kernel's sleep
+// task (`arch::sleep`) talks to each hardware driver on its endpoint.
+/// Kernel -> hardware driver: stop the device for a sleep: no DMA in flight, its rings and
+/// interrupts off (a disk's write cache flushed first). Answer [`MSG_POWER_REPLY`] `[0]`, or
+/// `[-errno]` to refuse (the sleep is given up). `args[0]`: 1 = the test switch (`fail=NAME`):
+/// refuse without touching the device. A request that comes while the driver is suspended
+/// waits for the hardware ([`SYS_POWER`] [`POWER_OP_WAIT`]) and brings the device up first.
+pub const MSG_POWER_SUSPEND: u32 = 0x6A01;
+/// Kernel -> hardware driver, after the wake (the PCI configuration is back; the device may
+/// have lost every register): bring the device up again. Answer [`MSG_POWER_REPLY`] `[0]`
+/// (also when it is up already) or `[-errno]` (the kernel then restarts the driver).
+pub const MSG_POWER_RESUME: u32 = 0x6A02;
+/// A driver's answer to [`MSG_POWER_SUSPEND`] / [`MSG_POWER_RESUME`]: `[status]`.
+pub const MSG_POWER_REPLY: u32 = 0x6A0F;
+/// Native system call `SYS_POWER(op)` (88; drivers): the sleep's phase.
+pub const SYS_POWER: u64 = 88;
+/// [`SYS_POWER`]: the phase now, `phase | sleeps << 8` (completed sleeps since boot).
+pub const POWER_OP_STATE: u64 = 0;
+/// [`SYS_POWER`]: waits while the phase is [`POWER_PHASE_SUSPENDING`] (the hardware may be
+/// powered off), at most 120 s; returns as [`POWER_OP_STATE`].
+pub const POWER_OP_WAIT: u64 = 1;
+/// Phase: no sleep in progress.
+pub const POWER_PHASE_RUNNING: u64 = 0;
+/// Phase: drivers are being suspended, or the machine sleeps.
+pub const POWER_PHASE_SUSPENDING: u64 = 1;
+/// Phase: the machine woke (or the sleep was given up); drivers are being resumed.
+pub const POWER_PHASE_RESUMING: u64 = 2;
+// w26-p end
 
 /// Well-known endpoint of the sound driver (Intel High Definition Audio) (0x26 = 38).
 pub const ENDPOINT_SOUND_DEV: u32 = 0x26;

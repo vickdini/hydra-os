@@ -181,6 +181,12 @@ pub mod arch {
             }
         }
     }
+    /// *stub* w26-p: the sleep's driver list (`supervisor::sleep_drivers`) is not tested here.
+    pub mod acpi_s5 {
+        pub fn is_sleep_driver(_name: &str) -> bool {
+            false
+        }
+    }
     /// *stub* Several CPUs: `fake::ONLINE`; the kernel lock and kicks are recorded.
     pub mod smp {
         use core::sync::atomic::{AtomicU64, Ordering};

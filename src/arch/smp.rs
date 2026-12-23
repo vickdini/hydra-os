@@ -290,7 +290,9 @@ pub fn shootdown(cr3: Option<u64>, addr: Option<u64>) {
     }
     for c in 0..MAX_CPUS {
         if wait[c] != 0 {
-            while TLB_DONE[c].load(Ordering::Acquire) < wait[c] {
+            // (w26-p: nor one that parked for a sleep meanwhile: its TLB is empty when it
+            // starts again)
+            while TLB_DONE[c].load(Ordering::Acquire) < wait[c] && LIVE[c].load(Ordering::Acquire) {
                 serve_tlb();
                 core::hint::spin_loop();
             }
@@ -799,7 +801,8 @@ pub fn discover() {
     }
     ids.truncate(MAX_CPUS);
     // Executable pages below 1 MiB for the start-up code (real mode runs there)
-    if ids.len() > 1 {
+    // (w26-p: also with one CPU: the wake-up code from S3 runs there, `arch::sleep`)
+    if !ids.is_empty() {
         match low_pages() {
             Some(p) => TRAMPOLINE.store(p, Ordering::Relaxed),
             None => crate::kprintln!("[smp] no memory below 1 MiB for the start-up code: one CPU"),
@@ -998,6 +1001,7 @@ pub fn start_aps() {
         // Its stack (never freed: the CPU keeps it)
         let stack: &'static mut [u8] = alloc::vec![0u8; 64 * 1024].leak();
         let top = (stack.as_ptr() as u64 + stack.len() as u64) & !15;
+        AP_STACK_TOP[next].store(top, Ordering::Relaxed); // w26-p: its idle stack again after a sleep
         unsafe {
             core::ptr::write_volatile((tramp + off(&ap_stack)) as *mut u64, top);
             core::ptr::write_volatile((tramp + off(&ap_cpu)) as *mut u64, next as u64);
@@ -1146,3 +1150,369 @@ pub fn stop_others() -> (usize, usize) {
 /// The CPU restarting the machine ([`stop_others`]), which an NMI does not stop.
 pub static RESTART_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
 // wave16 GP end
+
+// w26-p begin: suspend to RAM (`arch::sleep`, docs/sleep-power.md). The other CPUs park in
+// their idle loops (interrupts off, `hlt`) before the sleep; the boot processor wakes up in
+// the start-up code above (the firmware jumps to it in real mode: the FACS waking vector),
+// then starts them again with INIT and STARTUP, each on its own idle stack, into its idle
+// loop as at boot (their idle tasks held nothing when they parked).
+
+/// Each application processor's idle stack top (its start-up stack), by CPU index.
+static AP_STACK_TOP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// The other CPUs are asked to park (their idle loops see it; the scheduler gives them no
+/// other task meanwhile).
+pub static PARK: AtomicBool = AtomicBool::new(false);
+/// CPUs parked (a bit per CPU index).
+static PARKED: AtomicU64 = AtomicU64::new(0);
+/// CPUs started again after a sleep, this round.
+static RESUMED: AtomicU64 = AtomicU64::new(0);
+/// The boot processor's MTRRs (the APs get the same after a wake): (MSR, value), count.
+static MTRRS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+
+/// Whether the other CPUs are asked to park.
+#[inline]
+pub fn park_requested() -> bool {
+    PARK.load(Ordering::Relaxed)
+}
+
+/// The CPUs parked now (a bit per CPU index).
+pub fn parked_mask() -> u64 {
+    PARKED.load(Ordering::SeqCst)
+}
+
+/// The mask of the application processors that are online (the CPUs `1..online()`).
+pub fn others_mask() -> u64 {
+    let n = online().min(MAX_CPUS);
+    if n <= 1 {
+        0
+    } else {
+        ((1u64 << n) - 1) & !1
+    }
+}
+
+/// An application processor's idle loop, asked to park ([`PARK`]): stops serving TLB
+/// requests, flushes its caches and halts with interrupts off. Never returns: INIT starts it
+/// again ([`resume_aps`]). Holds no lock (the idle loop left the kernel lock).
+pub fn park_this_cpu() -> ! {
+    x86_64::instructions::interrupts::disable();
+    let me = super::percpu::cpu();
+    serve_tlb();
+    LIVE[me].store(false, Ordering::SeqCst);
+    serve_tlb();
+    // Its tick stops (masked); nothing else reaches a CPU with interrupts off but NMIs
+    lapic_write(LAPIC_LVT_TIMER, 1 << 16);
+    PARKED.fetch_or(1 << me, Ordering::SeqCst);
+    wbinvd();
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+/// Writes back and invalidates the caches (before the power goes, or before a CPU parks).
+#[cfg(target_os = "uefi")]
+pub fn wbinvd() {
+    unsafe { core::arch::asm!("wbinvd", options(nostack, preserves_flags)) };
+}
+
+/// Host build: nothing.
+#[cfg(not(target_os = "uefi"))]
+pub fn wbinvd() {}
+
+/// Asks the other CPUs to park and waits up to `ms` milliseconds (the caller may sleep:
+/// `wait` is its sleep, e.g. `task::sleep_ms`). Returns the mask of the CPUs that did not
+/// park in time (0: all did).
+pub fn park_others(ms: u64, wait: impl Fn(u64)) -> u64 {
+    let want = others_mask();
+    if want == 0 {
+        return 0;
+    }
+    PARK.store(true, Ordering::SeqCst);
+    let end = crate::arch::pit::now_ns() + ms * 1_000_000;
+    loop {
+        let parked = PARKED.load(Ordering::SeqCst) & want;
+        if parked == want {
+            return 0;
+        }
+        if crate::arch::pit::now_ns() >= end {
+            return want & !parked;
+        }
+        // Each one leaves the task it runs at its next tick and finds the request in its idle
+        // loop; a halted one is woken by the kick
+        for c in 1..MAX_CPUS {
+            if want & (1 << c) != 0 && parked & (1 << c) == 0 {
+                kick_cpu(c);
+            }
+        }
+        wait(2);
+    }
+}
+
+/// The trampoline's physical address (0: none was reserved).
+pub fn trampoline() -> u64 {
+    TRAMPOLINE.load(Ordering::Relaxed)
+}
+
+/// Prepares the start-up code for the boot processor's wake from S3: the code, a copy of
+/// the kernel's top-level page table below 4 GiB, and the long mode entry `entry` on stack
+/// `stack_top`. Returns the code's physical address (the waking vector), or None.
+pub fn prepare_wake(entry: u64, stack_top: u64) -> Option<u64> {
+    let tramp = TRAMPOLINE.load(Ordering::Relaxed);
+    let cr3 = crate::memory::paging::KERNEL_PML4.load(Ordering::SeqCst);
+    if tramp == 0 || cr3 == 0 {
+        return None;
+    }
+    unsafe {
+        let len = off(&ap_tramp_end) as usize;
+        core::ptr::copy_nonoverlapping(&ap_tramp_start as *const u8, tramp as *mut u8, len);
+        core::ptr::copy_nonoverlapping(cr3 as *const u8, (tramp + 4096) as *mut u8, 4096);
+        let put = |sym: &u8, v: u64| core::ptr::write_volatile((tramp + off(sym)) as *mut u64, v);
+        put(&ap_cr3_low, tramp + 4096);
+        put(&ap_cr3_real, cr3);
+        put(&ap_entry, entry);
+        put(&ap_stack, stack_top);
+        put(&ap_cpu, 0);
+    }
+    Some(tramp)
+}
+
+/// The boot processor's local APIC registers kept over a sleep: SVR, LINT0, LINT1, the error
+/// vector, the task priority.
+pub fn lapic_save() -> [u32; 5] {
+    [lapic_read(LAPIC_SVR), lapic_read(LAPIC_LINT0), lapic_read(LAPIC_LINT1), lapic_read(0x370), lapic_read(0x80)]
+}
+
+/// After the wake, on the boot processor with interrupts off: every local APIC is in xAPIC
+/// mode again (as after a reset), and the boot processor's registers come back from `r`
+/// ([`lapic_save`]).
+pub fn after_wake_bsp(r: [u32; 5]) {
+    X2APIC_CPUS.store(0, Ordering::SeqCst);
+    // (the reset value of TPR is 0; SVR first: an LVT write is ignored while the APIC is
+    // software-disabled)
+    lapic_write(LAPIC_SVR, r[0]);
+    lapic_write(0x80, r[4]);
+    lapic_write(LAPIC_LINT0, r[1]);
+    lapic_write(LAPIC_LINT1, r[2]);
+    lapic_write(0x370, r[3]);
+    lapic_write(LAPIC_ESR, 0);
+}
+
+/// The boot processor's MTRRs, saved before the sleep (the firmware restores its own at
+/// the wake; the application processors get these from [`ap_resume_main`]).
+pub fn save_mtrrs() {
+    let mut v = Vec::new();
+    if mtrr_supported() {
+        unsafe {
+            let cap = super::syscall::rdmsr(0xFE);
+            for i in 0..(cap & 0xFF).min(16) as u32 {
+                v.push((0x200 + 2 * i, super::syscall::rdmsr(0x200 + 2 * i)));
+                v.push((0x201 + 2 * i, super::syscall::rdmsr(0x201 + 2 * i)));
+            }
+            if cap & (1 << 8) != 0 {
+                for m in [0x250u32, 0x258, 0x259, 0x268, 0x269, 0x26A, 0x26B, 0x26C, 0x26D, 0x26E, 0x26F] {
+                    v.push((m, super::syscall::rdmsr(m)));
+                }
+            }
+            v.push((0x2FF, super::syscall::rdmsr(0x2FF)));
+        }
+    }
+    *MTRRS.lock() = v;
+}
+
+#[cfg(target_os = "uefi")]
+fn mtrr_supported() -> bool {
+    core::arch::x86_64::__cpuid(1).edx & (1 << 12) != 0
+}
+
+#[cfg(not(target_os = "uefi"))]
+fn mtrr_supported() -> bool {
+    false
+}
+
+/// Gives the calling CPU the saved MTRRs if its own differ (Intel SDM 11.11.8: caches off
+/// and flushed, MTRRs off, written, on again). Returns whether it changed them.
+pub fn apply_mtrrs() -> bool {
+    let v = MTRRS.lock().clone();
+    if v.is_empty() || v.iter().all(|&(m, val)| unsafe { super::syscall::rdmsr(m) } == val) {
+        return false;
+    }
+    unsafe {
+        let cr0 = x86_64::registers::control::Cr0::read_raw();
+        x86_64::registers::control::Cr0::write_raw((cr0 | (1 << 30)) & !(1 << 29));
+        wbinvd();
+        x86_64::instructions::tlb::flush_all();
+        let def = super::syscall::rdmsr(0x2FF);
+        super::syscall::wrmsr(0x2FF, def & !(1 << 11));
+        for &(m, val) in v.iter().filter(|(m, _)| *m != 0x2FF) {
+            super::syscall::wrmsr(m, val);
+        }
+        if let Some(&(_, d)) = v.iter().find(|(m, _)| *m == 0x2FF) {
+            super::syscall::wrmsr(0x2FF, d);
+        }
+        wbinvd();
+        x86_64::instructions::tlb::flush_all();
+        x86_64::registers::control::Cr0::write_raw(cr0);
+    }
+    true
+}
+
+/// After the wake (interrupts on, the clock running): starts every parked application
+/// processor again on its idle stack ([`ap_resume_main`]), then the boot processor's local
+/// APIC goes back to x2APIC mode as at boot. Returns how many came back.
+pub fn resume_aps() -> usize {
+    let n = restart_parked();
+    x86_64::instructions::interrupts::without_interrupts(enable_x2apic);
+    n
+}
+
+/// Ends a park that did not lead to a sleep (a CPU did not park in time, or the sleep was
+/// given up before S3): the CPUs that parked start again (INIT keeps their APIC mode; the
+/// IPIs go out in the boot processor's current mode).
+pub fn unpark() -> usize {
+    restart_parked()
+}
+
+/// Starts every parked CPU again with INIT and STARTUP into [`ap_resume_main`], in the
+/// boot processor's current APIC mode; waits for them. Clears [`PARK`].
+fn restart_parked() -> usize {
+    // (first: a CPU started again must not find the request in its idle loop and park again)
+    PARK.store(false, Ordering::SeqCst);
+    let tramp = TRAMPOLINE.load(Ordering::Relaxed);
+    let parked = PARKED.load(Ordering::SeqCst);
+    RESUMED.store(0, Ordering::SeqCst);
+    let mut started = 0;
+    if tramp != 0 && parked != 0 {
+        let cr3 = crate::memory::paging::KERNEL_PML4.load(Ordering::SeqCst);
+        unsafe {
+            let len = off(&ap_tramp_end) as usize;
+            core::ptr::copy_nonoverlapping(&ap_tramp_start as *const u8, tramp as *mut u8, len);
+            core::ptr::copy_nonoverlapping(cr3 as *const u8, (tramp + 4096) as *mut u8, 4096);
+            let put = |sym: &u8, v: u64| core::ptr::write_volatile((tramp + off(sym)) as *mut u64, v);
+            put(&ap_cr3_low, tramp + 4096);
+            put(&ap_cr3_real, cr3);
+            put(&ap_entry, ap_resume_main as *const () as u64);
+        }
+        // (x2APIC: one ICR write, no delivery status; xAPIC: `send_ipi` as at boot)
+        let x2 = x2apic();
+        let ipi = |id: u32, icr: u32| {
+            if x2 {
+                write_icr(id, icr);
+            } else {
+                send_ipi(id, icr);
+            }
+        };
+        for cpu in 1..MAX_CPUS {
+            if parked & (1 << cpu) == 0 {
+                continue;
+            }
+            let (id, top) = (CPU_APIC[cpu].load(Ordering::Relaxed), AP_STACK_TOP[cpu].load(Ordering::Relaxed));
+            if id == u32::MAX || top == 0 {
+                continue;
+            }
+            unsafe {
+                core::ptr::write_volatile((tramp + off(&ap_stack)) as *mut u64, top);
+                core::ptr::write_volatile((tramp + off(&ap_cpu)) as *mut u64, cpu as u64);
+            }
+            AP_STARTED.store(false, Ordering::SeqCst);
+            TSC_SYNC.store(0, Ordering::SeqCst);
+            let vector = (tramp >> 12) as u32;
+            ipi(id, 0x4500); // INIT
+            delay_ns(10_000_000);
+            ipi(id, 0x4600 | vector); // STARTUP
+            delay_ns(200_000);
+            if !AP_STARTED.load(Ordering::SeqCst) {
+                ipi(id, 0x4600 | vector);
+            }
+            let end = crate::arch::pit::now_ns() + 500_000_000;
+            while !AP_STARTED.load(Ordering::SeqCst) && crate::arch::pit::now_ns() < end {
+                core::hint::spin_loop();
+            }
+            if AP_STARTED.load(Ordering::SeqCst) {
+                // (the AP waits for this: its time stamp counter is set to the boot CPU's)
+                TSC_SYNC.store(unsafe { core::arch::x86_64::_rdtsc() } | 1, Ordering::SeqCst);
+                started += 1;
+            } else {
+                crate::kprintln!("[sleep] CPU {} (APIC id {}) did not start again", cpu, id);
+            }
+        }
+        let end = crate::arch::pit::now_ns() + 500_000_000;
+        while (RESUMED.load(Ordering::Acquire) as usize) < started && crate::arch::pit::now_ns() < end {
+            core::hint::spin_loop();
+        }
+    }
+    RESUMED.load(Ordering::Acquire) as usize
+}
+
+/// The boot CPU's time stamp counter for the AP being started again (0: not yet; odd).
+static TSC_SYNC: AtomicU64 = AtomicU64::new(0);
+/// Each AP's time stamp counter skew (cycles, AP minus boot CPU) found at its last start
+/// after a sleep, before it was set right.
+pub static TSC_SKEW: [core::sync::atomic::AtomicI64; MAX_CPUS] = [const { core::sync::atomic::AtomicI64::new(0) }; MAX_CPUS];
+
+/// After a wake the boot CPU's time stamp counter starts from 0 but an AP's need not (QEMU
+/// under KVM: the AP kept counting from its old value; the clock, anchored on the boot
+/// CPU's counter, then read 85 days ahead on it): set it to the boot CPU's (TSC_ADJUST when
+/// there, else the counter itself) when they are more than ~1 ms apart.
+fn sync_tsc_to_bsp(cpu: usize) {
+    let mut spins = 0u64;
+    let target = loop {
+        let t = TSC_SYNC.load(Ordering::SeqCst);
+        if t != 0 || spins > 200_000_000 {
+            break t;
+        }
+        spins += 1;
+        core::hint::spin_loop();
+    };
+    if target == 0 {
+        return;
+    }
+    let mine = unsafe { core::arch::x86_64::_rdtsc() };
+    let skew = mine.wrapping_sub(target) as i64;
+    TSC_SKEW[cpu].store(skew, Ordering::Relaxed);
+    if skew.unsigned_abs() < 3_000_000 {
+        return;
+    }
+    let adjust = core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 1) != 0;
+    unsafe {
+        if adjust {
+            let mut m = x86_64::registers::model_specific::Msr::new(0x3B);
+            let v = m.read();
+            m.write(v.wrapping_sub(skew as u64));
+        } else {
+            x86_64::registers::model_specific::Msr::new(0x10).write(target);
+        }
+    }
+}
+
+/// An application processor started again after a sleep: as [`ap_main`] without joining
+/// the scheduler (it is there: its idle task is its current task), back into its idle loop
+/// on its idle stack.
+extern "C" fn ap_resume_main(cpu: u64) -> ! {
+    AP_STARTED.store(true, Ordering::SeqCst);
+    let cpu = cpu as usize;
+    sync_tsc_to_bsp(cpu);
+    unsafe {
+        x86_64::registers::control::Cr4::write_raw(BSP_CR4.load(Ordering::Relaxed));
+        crate::arch::idt::enable_xsave(false);
+        x86_64::registers::control::Cr0::write_raw(BSP_CR0.load(Ordering::Relaxed));
+    }
+    apply_mtrrs();
+    crate::arch::pat::init_ap();
+    crate::arch::gdt::reload_after_sleep(cpu);
+    crate::arch::idt::load_on_this_cpu();
+    x86_64::instructions::tlb::flush_all();
+    LIVE[cpu].store(true, Ordering::Release);
+    crate::arch::syscall::init();
+    enable_x2apic();
+    lapic_write(LAPIC_SVR, 0x1FF);
+    lapic_write(LAPIC_LINT0, 1 << 16);
+    lapic_write(LAPIC_LINT1, 1 << 16);
+    start_lapic_timer();
+    PARKED.fetch_and(!(1 << cpu), Ordering::SeqCst);
+    RESUMED.fetch_add(1, Ordering::AcqRel);
+    x86_64::instructions::interrupts::enable();
+    crate::task::scheduler::idle_task_entry();
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+// w26-p end
