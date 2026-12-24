@@ -483,6 +483,13 @@ fn mreq_forms() {
     assert_eq!(mcopt::mreq6(&m6[..19]), Err(mcopt::EINVAL));
 }
 
+fn g6_at_ip() -> Vec<u8> {
+    let mut g6 = vec![0u8; mcopt::GROUP_REQ_LEN];
+    g6[8..10].copy_from_slice(&10u16.to_le_bytes());
+    g6[16..32].copy_from_slice(&MDNS6);
+    g6
+}
+
 #[test]
 fn group_req_family_must_match_level() {
     let mut g = vec![0u8; mcopt::GROUP_REQ_LEN];
@@ -491,6 +498,7 @@ fn group_req_family_must_match_level() {
     g[12..16].copy_from_slice(&MDNS4);
     assert_eq!(mcopt::group_req(&g, false), Ok((mcopt::Group::V4(MDNS4), 2)));
     assert_eq!(mcopt::group_req(&g, true), Err(mcopt::EADDRNOTAVAIL));
+    assert_eq!(mcopt::group_req(&g6_at_ip(), false), Err(mcopt::EINVAL), "an IPv6 group at IPPROTO_IP");
     let mut g6 = vec![0u8; mcopt::GROUP_REQ_LEN];
     g6[8..10].copy_from_slice(&10u16.to_le_bytes());
     g6[16..32].copy_from_slice(&MDNS6);

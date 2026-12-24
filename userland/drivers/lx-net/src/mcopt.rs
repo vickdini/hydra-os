@@ -94,7 +94,7 @@ pub enum Group {
 
 /// `MCAST_JOIN_GROUP`/`MCAST_LEAVE_GROUP`'s `group_req` at level `v6` (IPPROTO_IPV6) or
 /// IPPROTO_IP: `(group, interface index)`; the group's family must be the level's
-/// (`EADDRNOTAVAIL` otherwise, as Linux).
+/// (otherwise `EINVAL` at IPPROTO_IP, `EADDRNOTAVAIL` at IPPROTO_IPV6, as Linux).
 pub fn group_req(v: &[u8], v6: bool) -> Result<(Group, u32), i64> {
     if v.len() < GROUP_REQ_LEN {
         return Err(EINVAL);
@@ -105,6 +105,8 @@ pub fn group_req(v: &[u8], v6: bool) -> Result<(Group, u32), i64> {
     match (v6, fam) {
         (false, AF_INET) => Ok((Group::V4(a4(sa, 4)), ifindex)),
         (true, AF_INET6) => Ok((Group::V6(sa[8..24].try_into().unwrap()), ifindex)),
+        // (Linux: `do_mcast_group` EINVAL, `ipv6_mcast_join_leave` EADDRNOTAVAIL)
+        (false, _) => Err(EINVAL),
         _ => Err(EADDRNOTAVAIL),
     }
 }

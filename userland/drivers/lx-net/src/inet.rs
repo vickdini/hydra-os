@@ -840,9 +840,7 @@ fn mc_setsockopt(s: &mut Sock, slot: u32, level: u32, name: u32, val: &[u8]) -> 
             Some(0)
         }
         (41, IPV6_MULTICAST_LOOP) if s.v6 => {
-            if s.stream {
-                return Some(ENOPROTOOPT);
-            }
+            // (a TCP socket takes it too, as Linux)
             match val.get(..4).map(|b| i32::from_le_bytes(b.try_into().unwrap())) {
                 Some(v @ (0 | 1)) => {
                     s.opts.put(41, IPV6_MULTICAST_LOOP, &v.to_le_bytes());
