@@ -405,3 +405,19 @@ fn big_files_copy_in_pieces() {
     assert_eq!(f.s.writes - w0, 5);
     assert_eq!(read_all(&mut f, b).len(), 300 * 1024);
 }
+
+#[test]
+fn the_work_dir_holds_a_work_directory() {
+    let mut f = fx();
+    let w = work_dir(&mut f.s, f.work).unwrap();
+    let a = f.s.getattr(w).unwrap();
+    assert!(a.is_dir());
+    assert_eq!(a.mode & 0o7777, 0);
+    // (made once: a second mount on the same workdir reuses it)
+    assert_eq!(work_dir(&mut f.s, f.work).unwrap(), w);
+    // (a file of that name is replaced by the directory)
+    let mut g = fx();
+    g.s.file(g.work, "work", "junk");
+    let w2 = work_dir(&mut g.s, g.work).unwrap();
+    assert!(g.s.getattr(w2).unwrap().is_dir());
+}

@@ -2098,6 +2098,10 @@ pub fn ctl(h: SvcId, op: u64, a: u64, b: u64, c: u64) -> i64 {
                     Err(e) => Err(e),
                 },
                 LX_FH_INSTALL => install_in(&mut t, &d).map(|fd| fd as i64),
+                // w27-c: a thread in a mount namespace of its own works from that namespace's
+                // root (`fill`): its chdir to that root (Moby's chroot after pivot_root) must
+                // not move the process's working directory into the other namespace
+                LX_FH_CHDIR if super::client_of(a).and_then(|tid| crate::compat::linux::ns::thread_mnt(tid, true).ok().flatten()).is_some_and(|(_, r, m)| r == d.ino && m == d.mnt as usize) => Ok(0),
                 LX_FH_CHDIR => chdir_in(&mut t, &d).map(|()| 0),
                 _ => chroot_in(&mut t, &d).map(|()| 0),
             };

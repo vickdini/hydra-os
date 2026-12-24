@@ -567,6 +567,20 @@ impl Overlay {
     }
 }
 
+/// The directory the overlay works in: `work` (the mount's workdir) holds a directory `work`
+/// (mode 0, as Linux makes it; Docker chowns it after the mount), made when missing.
+pub fn work_dir(s: &mut dyn Store, work: u64) -> Result<u64, i64> {
+    match s.lookup(work, b"work") {
+        Ok(i) if s.getattr(i)?.is_dir() => Ok(i),
+        Ok(_) => {
+            s.unlink(work, b"work")?;
+            s.mkdir(work, b"work", 0, 0, 0)
+        }
+        Err(ENOENT) => s.mkdir(work, b"work", 0, 0, 0),
+        Err(e) => Err(e),
+    }
+}
+
 /// The options of `mount -t overlay`: `(lowerdir paths top first, upperdir, workdir)`.
 /// `lowerdir` separates layers with `:` (`\:` is a colon in a name); `lowerdir+=` adds one
 /// (the new mount API's form); options Hydra does not need (`index`, `redirect_dir`,

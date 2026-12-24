@@ -138,7 +138,7 @@ fn read_string_array(ptr: u64, total: &mut usize) -> Result<Vec<Vec<u8>>, i64> {
         if p == 0 {
             break;
         }
-        let s = user_cstr(p)?;
+        let s = super::vfs::user_cstr_max(p, 32 * 4096, E2BIG)?; // (MAX_ARG_STRLEN)
         *total += s.len() + 1;
         if *total > ARG_MAX {
             return Err(E2BIG);

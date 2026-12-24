@@ -469,6 +469,33 @@ pub fn copy_ns(from: u64, ns_id: u64, fds: &crate::fs::SharedFdTable) {
         (f.root_ino, f.cwd_ino)
     };
     let root = if root == 0 { ZfsClient::root_ino() } else { root };
+    let root_mnt = copy_table(from, ns_id, root);
+    let mut f = fds.lock();
+    if from == 0 {
+        f.root_mnt = root_mnt;
+        if cwd == 0 || cwd == root {
+            f.cwd_mnt = root_mnt;
+        }
+    }
+}
+
+/// w27-c: `unshare(CLONE_NEWNS)` by a thread with a file system state of its own: the table
+/// of namespace `from` copied as `ns_id`, the process's descriptor table `fds` unchanged.
+/// Returns the thread's root in the copy `(inode, mount)`.
+pub fn copy_ns_for_thread(from: u64, ns_id: u64, fds: &crate::fs::SharedFdTable) -> (u64, usize) {
+    let (root, root_mnt) = {
+        let f = fds.lock();
+        (f.root_ino, f.root_mnt)
+    };
+    let root = if root == 0 { ZfsClient::root_ino() } else { root };
+    let top = copy_table(from, ns_id, root);
+    // (the copy keeps the mounts' places; from the initial namespace the root is the copy's)
+    (root, if from == 0 || root_mnt == 0 { top } else { root_mnt })
+}
+
+/// The table of namespace `from` copied as `ns_id` (`root`: the root inode for a first table
+/// made from the initial layout). Returns the copy's root mount.
+fn copy_table(from: u64, ns_id: u64, root: u64) -> usize {
     let copy = match table(from) {
         Some(t) => {
             let t = t.lock();
@@ -488,13 +515,7 @@ pub fn copy_ns(from: u64, ns_id: u64, fds: &crate::fs::SharedFdTable) {
     NAMESPACES.lock().insert(ns_id, Arc::new(Mutex::new(copy)));
     bump(ns_id); // wave7 G7-7
     hold_roots(&held, true);
-    let mut f = fds.lock();
-    if from == 0 {
-        f.root_mnt = root_mnt;
-        if cwd == 0 || cwd == root {
-            f.cwd_mnt = root_mnt;
-        }
-    }
+    root_mnt
 }
 
 /// Drops the tables of namespaces no live process uses, and the tmpfs trees only they held.

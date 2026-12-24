@@ -19,12 +19,87 @@ use crate::zfs;
 const ENOSYS: i64 = -38;
 const EINVAL: i64 = -22;
 const EBADF: i64 = -9;
+const EPERM: i64 = -1;
+const EACCES: i64 = -13;
+const S_ISVTX: u32 = 0o1000;
+const S_ISGID: u32 = 0o2000;
+const S_IFIFO: u32 = 0o010000;
+const S_IFSOCK: u32 = 0o140000;
+
+/// w27-c: the caller of a request (the FUSE header's uid and gid). The overlay acts with this
+/// service's rights on the layers, so it checks the caller as the kernel would on a local file
+/// system (owner, group, other bits; uid 0 passes all but exec of files without an x bit).
+/// Weaker than Linux: only the header's gid counts (no supplementary groups), no ACLs.
+#[derive(Clone, Copy)]
+struct Caller {
+    uid: u32,
+    gid: u32,
+}
+
+impl Caller {
+    fn may(&self, a: &OAttr, want: u32) -> bool {
+        if self.uid == 0 {
+            return want & 1 == 0 || a.is_dir() || a.mode & 0o111 != 0;
+        }
+        let bits = if self.uid == a.uid {
+            a.mode >> 6
+        } else if self.gid == a.gid {
+            a.mode >> 3
+        } else {
+            a.mode
+        };
+        bits & want & 7 == want
+    }
+
+    fn need(&self, a: &OAttr, want: u32) -> Result<(), i64> {
+        if self.may(a, want) { Ok(()) } else { Err(EACCES) }
+    }
+
+    fn owns(&self, a: &OAttr) -> bool {
+        self.uid == 0 || self.uid == a.uid
+    }
+
+    /// May remove entry `victim` from directory `dir` (write and search, the sticky bit).
+    fn may_remove(&self, dir: &OAttr, victim: &OAttr) -> Result<(), i64> {
+        self.need(dir, 3)?;
+        if dir.mode & S_ISVTX != 0 && self.uid != 0 && self.uid != dir.uid && self.uid != victim.uid {
+            return Err(EPERM);
+        }
+        Ok(())
+    }
+
+    /// Owner of a new entry in `dir`: the caller, the group of a set-group-ID directory.
+    fn new_owner(&self, dir: &OAttr) -> (u32, u32) {
+        (self.uid, if dir.mode & S_ISGID != 0 { dir.gid } else { self.gid })
+    }
+}
+
+fn attr(ov: &Overlay, n: u64) -> Result<OAttr, i64> {
+    ov.getattr(&mut ZStore, n)
+}
+
+/// Whether the caller may read (`set` false) or change extended attribute `name` of `a`.
+fn xattr_ok(c: &Caller, a: &OAttr, name: &[u8], set: bool) -> Result<(), i64> {
+    if name.starts_with(b"trusted.") || (set && name.starts_with(b"security.")) {
+        return if c.uid == 0 { Ok(()) } else { Err(EPERM) };
+    }
+    if !set {
+        return c.need(a, 4);
+    }
+    if name.starts_with(b"user.") && a.mode & S_IFMT != S_IFREG && !a.is_dir() {
+        return Err(EPERM);
+    }
+    if !c.owns(a) && !c.may(a, 2) {
+        return Err(EACCES);
+    }
+    Ok(())
+}
 
 /// The pool's objects, for the overlay (with the caches told of every change).
 pub struct ZStore;
 
 fn changed(dir: u64, gone: Option<u64>) {
-    use crate::proto::{LX_FHC_ALL_ATTRS, LX_FHC_GONE, LX_FHC_NAMES, LX_FH_CHANGED};
+    use crate::proto::{LX_FHC_ATTR, LX_FHC_GONE, LX_FHC_NAMES, LX_FH_CHANGED};
     let d = Node::new(0, dir);
     crate::cache::forget_dir(d);
     crate::cache::forget_attr(d);
@@ -32,14 +107,19 @@ fn changed(dir: u64, gone: Option<u64>) {
         crate::cache::CACHE.forget_object(ino);
     }
     let size = 0u64;
-    let what = LX_FHC_NAMES | LX_FHC_ALL_ATTRS | if gone.is_some() { LX_FHC_GONE } else { 0 };
-    let _ = hydra_rt::sys::lx_obj(LX_FH_CHANGED, gone.unwrap_or(0), what, &size as *const u64 as u64);
+    // (the directory's names: the kernel's path cache may hold the name as missing; and the
+    // object that went)
+    // (one object's attributes, not all of them: every overlay write comes here)
+    let _ = hydra_rt::sys::lx_obj(LX_FH_CHANGED, dir, LX_FHC_NAMES | LX_FHC_ATTR, &size as *const u64 as u64);
+    if let Some(ino) = gone {
+        let _ = hydra_rt::sys::lx_obj(LX_FH_CHANGED, ino, LX_FHC_GONE, &size as *const u64 as u64);
+    }
 }
 
 fn attr_changed(ino: u64) {
     crate::cache::forget_attr(Node::new(0, ino));
     let size = 0u64;
-    let _ = hydra_rt::sys::lx_obj(crate::proto::LX_FH_CHANGED, ino, crate::proto::LX_FHC_ALL_ATTRS, &size as *const u64 as u64);
+    let _ = hydra_rt::sys::lx_obj(crate::proto::LX_FH_CHANGED, ino, crate::proto::LX_FHC_ATTR, &size as *const u64 as u64);
 }
 
 impl Store for ZStore {
@@ -265,6 +345,10 @@ fn reply(unique: u64, r: Result<Vec<u8>, i64>) -> Vec<u8> {
 impl Internal {
     /// An overlay of `lowers` (top first) under `upper` with work directory `work`.
     pub fn overlay(upper: Option<u64>, work: Option<u64>, lowers: &[u64]) -> Result<Self, i64> {
+        let work = match work {
+            Some(w) => Some(overlay::work_dir(&mut ZStore, w)?),
+            None => None,
+        };
         Ok(Internal { ov: Overlay::new(upper, work, lowers)?, open: BTreeMap::new(), next_fh: 1 })
     }
 
@@ -280,7 +364,8 @@ impl Internal {
         if opcode == INTERRUPT || opcode == 2 {
             return None; // (INTERRUPT, FORGET)
         }
-        Some(reply(unique, self.run(opcode, node, args)))
+        let who = Caller { uid: u32_at(m, 24), gid: u32_at(m, 28) };
+        Some(reply(unique, self.run(opcode, node, args, who)))
     }
 
     fn fh(&mut self, real: u64, node: u64, entries: Option<Vec<overlay::OEntry>>) -> u64 {
@@ -290,7 +375,63 @@ impl Internal {
         fh
     }
 
-    fn run(&mut self, opcode: u32, node: u64, a: &[u8]) -> Result<Vec<u8>, i64> {
+    fn run(&mut self, opcode: u32, node: u64, a: &[u8], who: Caller) -> Result<Vec<u8>, i64> {
+        // (the caller's rights first: lookups need search on the directory, changes of
+        // entries write and search on it, opens the bits of their mode)
+        match opcode {
+            LOOKUP => who.need(&attr(&self.ov, node)?, 1)?,
+            SYMLINK | MKNOD | MKDIR | CREATE | LINK => who.need(&attr(&self.ov, node)?, 3)?,
+            UNLINK | RMDIR => {
+                let (name, _) = name_in(a)?;
+                let dir = attr(&self.ov, node)?;
+                let victim = self.ov.lookup(&mut ZStore, node, name)?.1;
+                who.may_remove(&dir, &victim)?;
+            }
+            RENAME if a.len() >= 8 => {
+                let newdir = u64_at(a, 0);
+                let (old, rest) = name_in(&a[8..])?;
+                let (new, _) = name_in(rest)?;
+                let victim = self.ov.lookup(&mut ZStore, node, old)?.1;
+                who.may_remove(&attr(&self.ov, node)?, &victim)?;
+                let to = attr(&self.ov, newdir)?;
+                match self.ov.lookup(&mut ZStore, newdir, new) {
+                    Ok((_, there)) => who.may_remove(&to, &there)?,
+                    Err(_) => who.need(&to, 3)?,
+                }
+            }
+            OPEN | OPENDIR => {
+                let flags = if a.len() >= 4 { u32_at(a, 0) } else { 0 };
+                let want = match flags & 3 {
+                    0 => 4,
+                    1 => 2,
+                    _ => 6,
+                } | if flags & 0o1000 != 0 { 2 } else { 0 };
+                who.need(&attr(&self.ov, node)?, if opcode == OPENDIR { 4 } else { want })?;
+            }
+            SETATTR if a.len() >= 88 => {
+                let valid = u32_at(a, 0);
+                let cur = attr(&self.ov, node)?;
+                if valid & 1 != 0 && !who.owns(&cur) {
+                    return Err(EPERM);
+                }
+                if valid & 2 != 0 && who.uid != 0 && u32_at(a, 76) != cur.uid {
+                    return Err(EPERM);
+                }
+                if valid & 4 != 0 && who.uid != 0 && (who.uid != cur.uid || u32_at(a, 80) != who.gid) {
+                    return Err(EPERM);
+                }
+                if valid & 8 != 0 {
+                    who.need(&cur, 2)?;
+                }
+                if valid & (16 | 32) != 0 && !who.owns(&cur) && !who.may(&cur, 2) {
+                    return Err(EPERM);
+                }
+            }
+            GETXATTR if a.len() >= 8 => xattr_ok(&who, &attr(&self.ov, node)?, name_in(&a[8..])?.0, false)?,
+            SETXATTR if a.len() >= 8 => xattr_ok(&who, &attr(&self.ov, node)?, name_in(&a[8..])?.0, true)?,
+            REMOVEXATTR => xattr_ok(&who, &attr(&self.ov, node)?, name_in(a)?.0, true)?,
+            _ => {}
+        }
         let s = &mut ZStore;
         let ov = &mut self.ov;
         match opcode {
@@ -320,34 +461,45 @@ impl Internal {
             SYMLINK => {
                 let (name, rest) = name_in(a)?;
                 let (target, _) = name_in(rest)?;
-                let (n, attr) = ov.make(s, node, name, false, &mut |s, pu| s.symlink(pu, name, target, 0, 0))?;
+                let (u, g) = who.new_owner(&ov.getattr(s, node)?);
+                let (n, attr) = ov.make(s, node, name, false, &mut |s, pu| s.symlink(pu, name, target, u, g))?;
                 Ok(entry_out(n, &attr))
             }
             MKNOD => {
                 if a.len() < 16 {
                     return Err(EINVAL);
                 }
-                let (mode, rdev) = (u32_at(a, 0), u32_at(a, 4) as u64);
+                let (mode, rdev, umask) = (u32_at(a, 0), u32_at(a, 4) as u64, u32_at(a, 8));
+                let mode = mode & !(umask & 0o777);
+                // (devices need uid 0; fifos, sockets and files anyone with write on the dir)
+                if !matches!(mode & S_IFMT, S_IFREG | S_IFIFO | S_IFSOCK | 0) && who.uid != 0 {
+                    return Err(EPERM);
+                }
                 let (name, _) = name_in(&a[16..])?;
-                let (n, attr) = ov.make(s, node, name, false, &mut |s, pu| s.mknod(pu, name, mode, rdev, 0, 0))?;
+                let (u, g) = who.new_owner(&ov.getattr(s, node)?);
+                let (n, attr) = ov.make(s, node, name, false, &mut |s, pu| s.mknod(pu, name, mode, rdev, u, g))?;
                 Ok(entry_out(n, &attr))
             }
             MKDIR => {
                 if a.len() < 8 {
                     return Err(EINVAL);
                 }
-                let mode = u32_at(a, 0) & 0o7777;
+                let parent = ov.getattr(s, node)?;
+                // (a set-group-ID directory's subdirectories are set-group-ID too)
+                let mode = u32_at(a, 0) & 0o7777 & !(u32_at(a, 4) & 0o777) | parent.mode & S_ISGID;
                 let (name, _) = name_in(&a[8..])?;
-                let (n, attr) = ov.make(s, node, name, true, &mut |s, pu| s.mkdir(pu, name, mode, 0, 0))?;
+                let (u, g) = who.new_owner(&parent);
+                let (n, attr) = ov.make(s, node, name, true, &mut |s, pu| s.mkdir(pu, name, mode, u, g))?;
                 Ok(entry_out(n, &attr))
             }
             CREATE => {
                 if a.len() < 16 {
                     return Err(EINVAL);
                 }
-                let mode = u32_at(a, 4);
+                let mode = u32_at(a, 4) & !(u32_at(a, 8) & 0o777);
                 let (name, _) = name_in(&a[16..])?;
-                let (n, attr) = ov.make(s, node, name, false, &mut |s, pu| s.mknod(pu, name, S_IFREG | (mode & 0o7777), 0, 0, 0))?;
+                let (u, g) = who.new_owner(&ov.getattr(s, node)?);
+                let (n, attr) = ov.make(s, node, name, false, &mut |s, pu| s.mknod(pu, name, S_IFREG | (mode & 0o7777), 0, u, g))?;
                 let real = ov.node(n)?.top();
                 let fh = self.fh(real, n, None);
                 let mut v = entry_out(n, &attr);
@@ -472,6 +624,9 @@ impl Internal {
                 } else {
                     let mut v = Vec::new();
                     for n in ov.listxattr(s, node)? {
+                        if who.uid != 0 && n.starts_with(b"trusted.") {
+                            continue;
+                        }
                         v.extend_from_slice(&n);
                         v.push(0);
                     }

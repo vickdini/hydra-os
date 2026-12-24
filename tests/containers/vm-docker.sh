@@ -33,7 +33,7 @@ cp "$TREE/dist/x86_64/kernel.iso" $D/kernel.iso
 for v in ${!W27C_@}; do printf 'export %s=%q\n' "$v" "${!v}"; done > $D/www/w27c.env
 cp "$TREE/tests/containers/vm-guest.sh" "$TREE/tools/services/install-services.sh" $D/www/
 head -c 1048576 /dev/urandom > $D/www/big.bin
-cp "$TREE"/tests/containers/*.sh "$TREE"/tests/containers/*.nft $D/www/ 2>/dev/null
+cp "$TREE"/tests/containers/*.sh "$TREE"/tests/containers/*.nft "$TREE"/tests/containers/*.py $D/www/ 2>/dev/null
 # the small static test helpers built by tests/containers/build.sh (if any)
 cp "$TREE"/tests/containers/bin/* $D/www/ 2>/dev/null
 chroot $R bash -c "cd /tmp/$TAG/www && exec python3 -m http.server $PORT --bind 127.0.0.1" >$D/http.log 2>&1 &

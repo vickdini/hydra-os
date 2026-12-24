@@ -32,7 +32,7 @@ check "append" "$(cat $B/m/d/x | tr "\n" " ")" "x2 more "
 check "copied up" "$(cat $B/u/d/x | tr "\n" " ")" "x2 more "
 check "lower unchanged" "$(cat $B/l2/d/x)" x2
 check "xattr copied up" "$(gx $B/u/d/x user.k)" v
-check "work dir empty" "$(ls -A $B/w | wc -l)" 0
+check "work dir: only work/, empty" "$(ls -A $B/w) $(ls -A $B/w/work | wc -l)" "work 0"
 chmod 600 $B/m/od/new
 check "chmod copies up" "$(stat -c %a $B/u/od/new)" 600
 # remove: whiteouts
@@ -61,6 +61,56 @@ dd if=/dev/urandom of=$B/l2/big bs=1M count=3 2>/dev/null
 check "big read" "$(md5sum < $B/m/big)" "$(md5sum < $B/l2/big)"
 echo x >> $B/m/big
 check "big copy-up" "$(stat -c %s $B/u/big)" 3145730
+# a caller other than root: the overlay checks the caller (it acts with the rights of the service)
+nb() { setpriv --reuid=65534 --regid=65534 --clear-groups "$@"; }
+check "non-root reads" "$(nb cat $B/m/u2)" u
+check "non-root cannot write a root file" "$(nb sh -c "echo x >> $B/m/u2" 2>&1 | grep -c "Permission denied")" 1
+check "non-root cannot create in a root dir" "$(nb touch $B/m/nb 2>&1 | grep -c "Permission denied")" 1
+mkdir $B/m/tmp; chmod 1777 $B/m/tmp; echo r > $B/m/tmp/rootfile
+nb sh -c "echo n > $B/m/tmp/nbfile"
+check "non-root creates in a sticky dir, owned by it" "$(stat -c %u:%g $B/u/tmp/nbfile)" 65534:65534
+check "sticky: cannot remove a root file" "$(nb rm -f $B/m/tmp/rootfile 2>&1 | grep -c "Operation not permitted")" 1
+check "non-root cannot chmod a root file" "$(nb chmod 777 $B/m/u2 2>&1 | grep -c "Operation not permitted")" 1
+check "non-root cannot read trusted xattrs" "$(nb python3 -c "import os; print(os.listxattr(\"$B/m/d\"))" 2>&1)" "[]"
+# mounts on overlay directories (runc: tmpfs on <rootfs>/dev, devpts on <rootfs>/dev/pts)
+mkdir $B/m/dev2; mount -t tmpfs tmpfs $B/m/dev2; check "tmpfs on an overlay dir" "$?:$(stat -f -c %T $B/m/dev2)" 0:tmpfs
+mkdir $B/m/dev2/pts; check "mkdir in it goes to the tmpfs" "$(ls -A $B/u/dev2 | wc -l):$(ls $B/m/dev2)" 0:pts
+mount -t devpts -o newinstance,ptmxmode=0666 devpts $B/m/dev2/pts; check "devpts below it" "$?" 0
+exec 9<$B/m/dev2; mkdir $B/m/dev2/viafd 2>/dev/null
+check "a dir made through the tmpfs path" "$(ls $B/m/dev2 | tr "\n" " ")" "pts viafd "
+exec 9<&-
+umount $B/m/dev2/pts; umount $B/m/dev2; check "umount both" "$?" 0
+# as runc does it: the rootfs bound on itself, tmpfs on its /dev, devpts on /dev/pts through
+# an O_PATH descriptor (/proc/self/fd/N)
+mpy() { python3 -c "
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+fd = os.open(sys.argv[1], os.O_PATH | os.O_DIRECTORY)
+r = libc.mount(sys.argv[2].encode(), (\"/proc/self/fd/%d\" % fd).encode(), sys.argv[3].encode(), 6, sys.argv[4].encode())
+print(0 if r == 0 else ctypes.get_errno())
+" "$@"; }
+mount --rbind $B/m $B/m; check "rbind the overlay on itself" "$?" 0
+mkdir $B/m/dev3; check "tmpfs through a descriptor" "$(mpy $B/m/dev3 tmpfs tmpfs mode=755)" 0
+python3 -c "
+import os, sys
+r = os.open(sys.argv[1], os.O_PATH | os.O_DIRECTORY)
+d = os.open(\"dev3\", os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=r)
+os.mkdir(\"pts\", 0o755, dir_fd=d)
+" $B/m; check "mkdirat through descriptors lands in the tmpfs" "$(ls -A $B/u/dev3 | wc -l):$(ls $B/m/dev3)" 0:pts
+python3 -c "
+import ctypes, os, struct, sys
+libc = ctypes.CDLL(None, use_errno=True)
+r = os.open(sys.argv[1], os.O_PATH | os.O_DIRECTORY)
+how = ctypes.create_string_buffer(struct.pack(\"QQQ\", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, 0, 0x10 | 0x02))
+d = libc.syscall(437, r, b\"dev3\", how, 24)
+if d < 0: print(\"openat2 errno\", ctypes.get_errno()); sys.exit()
+os.mkdir(\"pts2\", 0o755, dir_fd=d)
+" $B/m; check "mkdirat below openat2(RESOLVE_IN_ROOT) lands in the tmpfs" "$(ls -A $B/u/dev3 | wc -l):$(ls $B/m/dev3 | tr "\n" " ")" "0:pts pts2 "
+check "devpts through a descriptor" "$(mpy $B/m/dev3/pts devpts devpts newinstance,ptmxmode=0666)" 0
+umount -R $B/m/dev3; umount $B/m; check "umount the bind" "$?" 0
+# a mount namespace made after the overlay mount (as runc init makes): mounts on overlay dirs there
+mkdir $B/m/dev4
+check "tmpfs on an overlay dir in a newer namespace" "$(unshare -m --propagation private sh -c "mount -t tmpfs tmpfs $B/m/dev4 && mkdir $B/m/dev4/x && stat -f -c %T $B/m/dev4 && ls -A $B/u/dev4 | wc -l" | tr "\n" " ")" "tmpfs 0 "
 # read-only overlay
 mkdir -p $B/ro; mount -t overlay overlay -o lowerdir=$B/l1:$B/l2 $B/ro
 check "read-only overlay" "$(cat $B/ro/a)" a1
