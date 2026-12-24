@@ -68,6 +68,67 @@ peer announces it). The packages are installed in a first boot on the user netwo
 base overlay of the pool (`install-printing.sh`); the test boots fresh overlays of it. The
 pool is never booted.
 
+The printer side needs two tricks, both only in the test: `ippeveprinter` wants an Avahi
+client even with `-r off` (a private D-Bus with no avahi-daemon on it is enough), and with
+`-r off` it listens on the loopback only (peer.py `--forward 8631` carries 10.27.0.1:8631 there;
+its `-n peer27.local` resolves through a hosts file bound over the chroot's in a private mount
+namespace).
+
+## Bugs found on the way
+
+* `MSG_NETS_UDP_RECV2` first put the datagram's destination in the high half of the first
+  reply word: for 224.x.x.x and 255.255.255.255 that word is negative, which the client reads
+  as an error number, so every multicast and broadcast datagram, though queued, gave `EAGAIN`
+  (IPv6 worked: its pseudo addresses are small). The address is now the low half.
+* avahi-daemon binds 5353 first and sets `SO_REUSEADDR`/`SO_REUSEPORT` afterwards
+  (`bind_with_warn`); Linux applies them to later binds. lx-net now pushes the sharing options
+  to net-server again when they change after the bind (`bind.reuseaddr_after` in the C test);
+  before, every other mDNS socket next to avahi got `EADDRINUSE`.
+* Multicast options set before the socket had a net-server handle were lost (the handle is
+  made at the first bind/send): they are pushed when the handle is made.
+
 ## Results
 
-(see the end of this file: filled in by the VM runs)
+Linux test `tests/linux/mcast_test.c` (Linux's answers in `mcast_expect.h`, WSL2 5.15
+root): 123 cases, 123 pass on WSL2 and on Hydra (in the VM, both on the tap LAN).
+
+VM test (`vm-discovery.sh disc`, 2 CPUs, 4 GiB, KVM; one run 257 s):
+
+| Check | before the restart | after `service kill net_server` |
+|-------|--------------------|---------------------------------|
+| avahi-browse -art sees the peer's printer and web service | OK (1.1 s) | OK (1.1 s) |
+| `getent hosts peer27.local` (nss-mdns) | 10.27.0.1 | 10.27.0.1 |
+| `avahi-resolve` of the VM's own name | hydra27.local 10.27.0.15 | same |
+| the peer resolves hydra27.local by mDNS | 10.27.0.15 | 10.27.0.15 |
+| a second socket on 5353 next to avahi receives the LAN's mDNS | 6 datagrams in 6 s | 6 in 6 s |
+| `lpinfo --include-schemes dnssd -v` | `dnssd://W27%20Test%20Printer._ipp._tcp.local/...` (2.2 s) | same (2.5 s) |
+| `lpadmin -p W27 -m everywhere` (IPP Everywhere PPD from the printer) | OK (23 s) | (queue kept) |
+| `lp` a PDF | the page arrives in ippeveprinter's spool | the second page arrives |
+| cups-browsed | makes the `W27_Test_Printer` queue itself (implicitclass) | still running |
+| cupsd on 127.0.0.1:631 and [::1]:631 | 200 | 200 |
+
+After the restart the serial log says `[lx-net] net-server restarted: 4 sockets made
+again, 0 could not be` (cupsd's two listeners, avahi's IPv4 and IPv6 sockets); cupsd,
+avahi-daemon and cups-browsed keep running.
+
+KDE's printer settings (print-manager) list the CUPS queues, so the `W27` queue and
+cups-browsed's `W27_Test_Printer` show there (not checked on screen in the VM: the test
+runs in the Hydra shell without the desktop; on the NUC: System Settings, Printers).
+
+### Boot cost and deploy
+
+Nothing new starts at boot: avahi-daemon, libnss-mdns and cups-browsed come with
+`tools/printing/install-printing.sh` (26-D, opt-in; the system manager starts them with the
+desktop). avahi-daemon takes about 1.4-1.9 s to come up in the VM, so the packages stay
+opt-in. Systems without them boot as before (net-server's multicast part is idle without
+members: no reports, no timers due).
+
+### Limits
+
+* No per-group NIC filters: every card takes all multicast and net-server filters.
+* IPv6: link-local and multicast UDP only (no global addresses, no router advertisements, no
+  TCP over IPv6 on the wire), so IPP to a printer goes over IPv4.
+* Source-specific multicast (`IP_ADD_SOURCE_MEMBERSHIP`, `MCAST_JOIN_SOURCE_GROUP`, MSFILTER)
+  is not done: those options are still stored without effect, as before this wave; reports
+  always say "exclude nothing".
+* TCP connections do not survive a net-server restart (by design, above).

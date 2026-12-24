@@ -1279,3 +1279,47 @@ Docker's hello-world. Shared files and what changed in them:
   evicts 64 non-assured entries at once, 1024 slots reserved for local connections, untracked
   protocols are not dropped, a connection gone between hooks drops the packet. Stubs:
   `tests/host-t26/src/fake/linux.rs` `live_mntns`, `tests/host-t30` `thread_reroot`.
+
+## w27-m
+
+Multicast, mDNS (Avahi, `.local` names), sockets surviving a net-server restart, network
+printers by DNS-SD. Design, restart decision, test network and results:
+`docs/net-discovery.md`.
+
+- net-server: new `mcast.rs` (pure: memberships, IGMPv3/v2 + MLDv2/v1 reports and queries,
+  Linux's delivery and bind-sharing rules), `ip6.rs` (pure: link-local, neighbours, ICMPv6,
+  UDP on the link), `mcnet.rs` (glue, reports timer, transmit queue lengths). Shared files
+  changed (`// w27-m` markers):
+  - `stack.rs`: `UdpSock` has a bind rule, memberships and TTL; `udp_bind`, `udp_mcast`,
+    `udp_setopt`, `udp_deliver` (every joined socket / best unicast socket), `udp_close`
+    drops memberships; `send_ip_result`'s firewall-hooked path returns `fwd::output`'s
+    result (EHOSTUNREACH when ARP failed, as Linux).
+  - `fwd.rs`: `output` returns `Result<(), i64>`, `transmit` returns whether the frame went
+    (other callers ignore it).
+  - `main.rs`: handlers for 0x9080..=0x9084; the interface list records carry the
+    transmit queue length at bytes 120..124; `LINK_SET` op 6 = txqlen; `LINK_ADD` forgets
+    stale queue lengths. `netns.rs` `drop_ns` calls `mcnet::ns_gone`.
+- `src/ipc/protocol.rs`: w27-m block 0x9080..=0x908F (`MSG_NETS_UDP_BIND/_MCAST/_SETOPT/
+  _RECV2/_SEND2` + kinds/flags). RECV2's first reply word is `destination | length << 32`
+  (a destination in the high half made 224.x/255.x replies negative = errors).
+- lx-net: new `mcopt.rs` (pure option/cmsg codecs); `inet.rs` (multicast options, cmsgs,
+  sendmsg control, SO_BROADCAST, sharing options also after bind, sockets made again after
+  `NOTIFY_LX_NET_GONE`: `revive_due` from `netsvc.rs`, `net_gone` from `socket.rs`; TCP
+  connections ECONNRESET), `netc.rs` (new requests, IfRec.txqlen), `sockopt.rs` defaults,
+  `rtnl.rs` IFLA_TXQLEN (get and NEWLINK set), SIOCGIFTXQLEN/SIOCSIFTXQLEN (CAP_NET_ADMIN).
+- Kernel: `src/net/client.rs` `iflist_in(ns)` + `IfEntry.txqlen`;
+  `src/compat/linux/rtnetlink.rs` 0x8942 by name in the caller's namespace (ENODEV);
+  `tests/host-t27/src/fake.rs` stub. Wi-Fi: `wifi-rtw88/src/mac.rs` opens the multicast
+  hash (REG_MAR all ones). `tools/hydra_run.py --tap IFNAME` (e1000 on a tap).
+- Host tests: new crate `tests/host-w27-m` (29 tests).
+- New test `tests/linux/mcast_test.c` + `mcast_expect.h` (Linux's answers, WSL2 root, 123
+  cases). Merge: `gcc -O1 -w -o esp/bin/mcast.elf tests/linux/mcast_test.c && strip
+  esp/bin/mcast.elf`, and in scratch/run_suite.py add "mcast" to EXTRA_TESTS and (before the
+  dm line) `cmds.append("linux chroot /ubuntu /usr/bin/bash -c 'cd /tmp;cat mcast.elf>mcast;chmod 755 mcast;timeout 200 ./mcast>mcast.out 2>&1;echo \"== mcast rc=$?\";grep -a FAIL mcast.out;tail -1 mcast.out'")`.
+- VM test: `tests/discovery/vm-discovery.sh [base] [disc|quick]` as root in WSL (tap LAN in
+  netns `w27m`; peer.py; ippeveprinter from Ubuntu's cups-ipp-utils extracted to
+  /opt/u2604/root/w27m/peer, see the script head). Keeps the base overlay
+  /root/pool/os155disc-base.qcow2 (in /opt/u2604) between runs (removed at the end of 27-M).
+- Deploy: nothing new to install; avahi-daemon, libnss-mdns and cups-browsed stay opt-in
+  through `tools/printing/install-printing.sh` (26-D). New binaries only (net-server, lx-net,
+  Wi-Fi driver inside the kernel image).
