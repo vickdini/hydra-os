@@ -3808,6 +3808,10 @@ pub const FUSE_OP_NAME_OF: u64 = 23;
 pub const FUSE_OP_MOUNT: u64 = 24;
 /// `(connection)`: unmounted -> 0 (the daemon reads ENODEV).
 pub const FUSE_OP_ABORT: u64 = 25;
+/// w27-c: `(_, upper, work, _, input length)` with the lower layers' pool object numbers
+/// (8 bytes each, top first) as input -> the connection number of a new overlay (`mount -t
+/// overlay`; vfs-server's internal daemon serves it; upper and work 0: read-only).
+pub const FUSE_OP_OVERLAY: u64 = 26;
 // wave9 G6b-2 end
 
 

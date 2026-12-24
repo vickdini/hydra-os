@@ -19,6 +19,7 @@
 //! call. So a daemon that itself uses files (xdg-document-portal serves real files) never
 //! finds every worker blocked.
 
+pub mod internal; // w27-c: daemons inside this service (the overlay file system)
 pub mod wire;
 
 use alloc::boxed::Box;
@@ -124,6 +125,8 @@ struct Conn {
     /// of this service (kept in [`ConnRec::view`]). `None`: the host's view (the
     /// system-wide ID, no call).
     viewer: Option<u64>,
+    /// w27-c: the daemon inside this service that answers the requests (no `/dev/fuse`).
+    internal: Option<Box<internal::Internal>>,
 }
 
 impl Conn {
@@ -150,6 +153,7 @@ impl Conn {
             statfs_shot: None,
             init_waits: Vec::new(),
             viewer: None,
+            internal: None,
         }
     }
 
@@ -612,6 +616,20 @@ fn seen_in(view: u64, pid: u64) -> u32 {
 
 /// Gives queued requests to waiting readers.
 fn feed(c: &mut Conn, fin: &mut Vec<Finish>) {
+    // w27-c: an internal daemon answers them now (a request its answer leads to is queued
+    // meanwhile, and answered by this loop)
+    if let Some(mut d) = c.internal.take() {
+        while let Some(m) = c.queue.pop_front() {
+            if c.aborted {
+                break;
+            }
+            if let Some(r) = d.answer(&m) {
+                write_reply(c, &r, fin);
+            }
+        }
+        c.internal = Some(d);
+        return;
+    }
     while !c.queue.is_empty() && !c.readers.is_empty() {
         let r = c.readers.pop_front().unwrap();
         if (c.queue[0].len() as u64) > r.len() {
@@ -724,7 +742,33 @@ fn abort_locked(st: &mut State, conn: u16, fin: &mut Vec<Finish>) {
     if let Some(c) = st.conns.get_mut(&conn) {
         c.mounted = false;
         abort(c, fin);
+        // (w27-c: an internal daemon's connection has no descriptor to close: it goes now)
+        if c.internal.is_some() {
+            st.conns.remove(&conn);
+        }
     }
+}
+
+/// w27-c: `mount -t overlay` (`FUSE_OP_OVERLAY`): a connection whose internal daemon is an
+/// overlay of the pool directories `lowers` (top first) under `upper` with work directory
+/// `work` (0: none, read-only); its number.
+fn overlay_locked(st: &mut State, lowers: &[u64], upper: u64, work: u64, who: Who, fin: &mut Vec<Finish>) -> Result<u16, i64> {
+    let d = internal::Internal::overlay((upper != 0).then_some(upper), (work != 0).then_some(work), lowers)?;
+    let conns = &st.conns;
+    let id = next_conn(&mut st.next, |c| conns.contains_key(&c)).ok_or(-23)?;
+    let mut c = Conn::new(id);
+    c.internal = Some(Box::new(d));
+    c.owner = (0, 0, true);
+    c.mounted = true;
+    c.max_write = 64 * 1024;
+    st.conns.insert(id, c);
+    let c = st.conns.get_mut(&id).ok_or(EIO)?;
+    send(c, INIT, 0, who, &[&init_args()], Wait::Init, fin);
+    if !c.initialized {
+        st.conns.remove(&id);
+        return Err(EIO);
+    }
+    Ok(id)
 }
 
 /// [`mount_locked`] for a `mount(2)` decided here, by call `c`.
@@ -781,8 +825,18 @@ fn kcall_locked(cx: &Cx, fin: &mut Vec<Finish>) -> Answer {
     let who = Who::of(&cx.c);
     // (the mounter's view, asked of the kernel before the state is locked)
     let viewer = if a[0] == FUSE_OP_MOUNT { viewer_of(&cx.c) } else { None };
+    // w27-c: an overlay's lower layers (their object numbers), read before the lock
+    let lowers: Vec<u64> = if a[0] == FUSE_OP_OVERLAY {
+        match input(cx) {
+            Ok(b) => b.chunks_exact(8).map(|w| u64_at(w, 0)).collect(),
+            Err(e) => return (e, 0),
+        }
+    } else {
+        Vec::new()
+    };
     let mut st = ST.lock();
     match a[0] {
+        FUSE_OP_OVERLAY => return (overlay_locked(&mut st, &lowers, a[2], a[3], who, fin).map_or_else(|e| e, |c| c as i64), 0),
         FUSE_OP_MOUNT => return (mount_locked(&mut st, a[1] as u32, (a[2] as u32, (a[2] >> 32) as u32, a[3] != 0), who, viewer, fin).map_or_else(|e| e, |c| c as i64), 0),
         FUSE_OP_ABORT => {
             abort_locked(&mut st, a[1] as u16, fin);

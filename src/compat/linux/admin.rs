@@ -243,6 +243,7 @@ pub const FS_TYPES: &[(&str, bool)] = &[
     ("fuse", true),
     ("fuseblk", false),
     // wave16 GD end
+    ("overlay", true), // w27-c (containerd's overlayfs snapshotter looks for it)
 ];
 
 /// `/proc/filesystems`.

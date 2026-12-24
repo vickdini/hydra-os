@@ -67,6 +67,7 @@ mod xpath;
 mod zfs;
 // wave9 G6b-2: FUSE served here
 mod fuse;
+mod overlay; // w27-c: the overlay file system's logic (served by `fuse::internal`)
 // wave9 GM: in-memory tmpfs files (sizes and times from the kernel)
 mod tmem;
 // wave22 22-C: the kernel's path cache (fills and forgets)

@@ -300,6 +300,18 @@ pub fn mount(slot: u64, uid: u32, gid: u32, allow_other: bool) -> Result<u16, i6
     Ok(c)
 }
 
+/// w27-c: a new overlay of the pool directories whose object numbers are `lowers` (8 bytes
+/// each, top first) under `upper` with work directory `work` (0, 0: read-only): its
+/// connection (vfs-server's internal daemon; the mount's root is its node 1).
+pub fn overlay(lowers: &[u8], upper: u64, work: u64) -> Result<u16, i64> {
+    let c = op(crate::ipc::protocol::FUSE_OP_OVERLAY, [0, upper, work, 0, lowers.len() as u64], lowers, &mut [])? as u16;
+    if !remote_conn(c) {
+        return Err(EIO);
+    }
+    x86_64::instructions::interrupts::without_interrupts(|| USER_INO.lock().retain(|&ino, _| (ino >> 40) & 0xFFFF != c as u64));
+    Ok(c)
+}
+
 /// Connection `conn` was unmounted: the daemon's reads end with `ENODEV`.
 pub fn abort(conn: u16) {
     let _ = op(FUSE_OP_ABORT, [conn as u64, 0, 0, 0, 0], &[], &mut []);

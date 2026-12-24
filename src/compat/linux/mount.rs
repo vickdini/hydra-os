@@ -846,9 +846,96 @@ fn fuse_mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> O
     Some(0)
 }
 
+// w27-c begin: overlayfs
+/// The overlay's option parser (vfs-server's overlay logic, the same source).
+#[allow(missing_docs, dead_code)]
+#[path = "../../../userland/drivers/vfs-server/src/overlay.rs"]
+mod overlay_rules;
+
+/// `mount(2)` of an overlay (`overlay`) in a mount namespace of its own: the layers are pool
+/// directories (`lowerdir=` top first, `upperdir=`, `workdir=`; relative to the working
+/// directory), served by vfs-server's internal overlay daemon as a FUSE connection; `None`
+/// for other types. The initial namespace's layout is fixed (vfs-server refuses it there).
+fn overlay_mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Option<i64> {
+    let fs = super::vfs::user_path(fstype).ok()?;
+    if fs != b"overlay" || flags & (MS_REMOUNT | MS_BIND | MS_MOVE) != 0 {
+        return None;
+    }
+    if !crate::task::with_current_task_mut(|t| t.caps.effective & CAP_SYS_ADMIN != 0).unwrap_or(false) {
+        return Some(EPERM);
+    }
+    let id = current_ns_id();
+    if id == 0 {
+        return Some(EPERM);
+    }
+    let (tpath, tino, tmnt) = match locate(target, true) {
+        Ok(v) => v,
+        Err(e) => return Some(e),
+    };
+    if !ZfsClient::getattr(tino).map(|a| a.is_dir()).unwrap_or(false) {
+        return Some(ENOTDIR);
+    }
+    let data = if data != 0 { super::vfs::user_path(data).ok() } else { None };
+    let Some(data) = data else { return Some(EINVAL) };
+    let (lower, upper, work) = match overlay_rules::parse_options(&String::from_utf8_lossy(&data)) {
+        Ok(v) => v,
+        Err(e) => return Some(e),
+    };
+    // (every layer a pool directory: not a FUSE file system's, not another overlay)
+    let dir_of = |p: &[u8]| -> Result<u64, i64> {
+        let (_, ino, _) = locate_in(-100, p, true)?;
+        if super::fuse::is_fuse(ino) {
+            return Err(EINVAL);
+        }
+        if !ZfsClient::getattr(ino)?.is_dir() {
+            return Err(ENOTDIR);
+        }
+        Ok(ino)
+    };
+    let mut kin = Vec::with_capacity(lower.len() * 8);
+    for l in &lower {
+        match dir_of(l) {
+            Ok(i) => kin.extend_from_slice(&i.to_le_bytes()),
+            Err(e) => return Some(e),
+        }
+    }
+    let (up, wk) = match (&upper, &work) {
+        (Some(u), Some(w)) => match (dir_of(u), dir_of(w)) {
+            (Ok(u), Ok(w)) => (u, w),
+            (Err(e), _) | (_, Err(e)) => return Some(e),
+        },
+        _ => (0, 0),
+    };
+    let conn = match super::fuse_svc::overlay(&kin, up, wk) {
+        Ok(c) => c,
+        Err(e) => return Some(e),
+    };
+    let root = super::fuse_svc::root_of(conn);
+    let source = super::vfs::user_path(source).ok().map(|s| String::from_utf8_lossy(&s).into_owned()).unwrap_or_else(|| String::from("overlay"));
+    let Some(ns) = table(id) else { return Some(EINVAL) };
+    ns.lock().push(Mount {
+        id: new_id(),
+        parent: tmnt,
+        mountpoint: tino,
+        root,
+        kind: Kind::Tree { tmpfs: None },
+        flags: flags & PER_MOUNT,
+        propagation: 0,
+        fstype: String::from("overlay"),
+        source,
+        path: tpath,
+        serves: None,
+    });
+    Some(0)
+}
+// w27-c end
+
 /// `mount(2)`.
 fn mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> i64 {
     if fstype != 0 {
+        if let Some(r) = overlay_mount(source, target, fstype, flags, data) {
+            return r;
+        }
         if let Some(r) = fuse_mount(source, target, fstype, flags, data) {
             return r;
         }
