@@ -804,6 +804,10 @@ pub mod compat {
                 crate::fake::FUTEX_WAKES.lock().unwrap().push((key.space, key.uaddr));
                 crate::fake::FUTEX_WOKEN.lock().unwrap().iter().map(|&i| TaskId(i)).collect()
             }
+            /// w27-c: the waits of a task that died (recorded)
+            pub fn forget_task(task: TaskId) {
+                crate::fake::FUTEX_FORGOTTEN.lock().unwrap().push(task.0);
+            }
             pub fn exit_robust_list(head: u64, tid: u32, space: u64) -> Vec<TaskId> {
                 crate::fake::ROBUST.lock().unwrap().push((head, tid, space));
                 crate::fake::ROBUST_WOKEN.lock().unwrap().iter().map(|&i| TaskId(i)).collect()

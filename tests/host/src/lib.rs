@@ -1004,6 +1004,10 @@ pub mod shell {
 }
 
 pub mod task {
+    /// *stub* (w27-c: proc.rs's signal state of a retired thread) Never retired here.
+    pub fn current_retired() -> bool {
+        false
+    }
     /// *stub* (Group 13: vm.rs's fault message) The running thread (none on the host).
     pub static CURRENT_TID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     #[path = "../../../../src/task/elf.rs"]

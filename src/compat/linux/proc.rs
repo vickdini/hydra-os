@@ -671,6 +671,25 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     crate::personality::mac_workq::on_exit(pid); // wave15 GO: macOS workqueue (a leaf lock, no table held)
 }
 
+/// w27-c: signal state of every Linux process with pending signals or more than one
+/// thread, for the NMI task dump: pid, parent, process-wide pending signals, then each
+/// thread's mask and pending signals. Skipped when another CPU holds the table.
+#[cfg(target_os = "uefi")]
+pub fn dump_signals() {
+    let Some(procs) = PROCS.try_lock() else {
+        crate::console::serial_write("[sig] process table locked\n");
+        return;
+    };
+    for p in procs.values() {
+        let mut s = alloc::format!("[sig] pid {} ppid {} z {} pend {:#x} chld {:#x}/{:#x}", p.pid, p.ppid, p.zombie as u8, p.pending, p.actions[SIGCHLD as usize].handler, p.actions[SIGCHLD as usize].flags);
+        for (tid, t) in &p.threads {
+            s.push_str(&alloc::format!(" {}:m{:#x}/p{:#x}", tid, t.mask, t.pending));
+        }
+        s.push('\n');
+        crate::console::serial_write(&s);
+    }
+}
+
 /// Whether process `pid` is the init of its PID namespace (`clone(CLONE_PARENT)` is
 /// refused there, as on Linux: init's siblings would have no reaper in the namespace).
 pub fn is_pid_ns_init(pid: u64) -> bool {
@@ -2086,7 +2105,8 @@ pub fn take_signal_info(mask: u64) -> Option<TakenSignal> {
 pub fn take_signal_info_of(tid: u64, pid: u64, mask: u64) -> Option<TakenSignal> {
     let mut procs = PROCS.lock();
     let p = procs.get_mut(&pid)?;
-    let t = p.threads.entry(tid).or_default();
+    // (w27-c: a thread that is gone has no signals, and gets no entry again: see own_thread_sig)
+    let t = p.threads.get_mut(&tid)?;
     let sig = if t.pending & mask != 0 {
         let sig = (t.pending & mask).trailing_zeros() + 1;
         t.pending &= !bit(sig);
@@ -2161,7 +2181,7 @@ fn inject(sig: u32) {
     if sig == 0 || sig as usize > NSIG {
         return;
     }
-    if let Some(t) = PROCS.lock().get_mut(&pid).map(|p| p.threads.entry(tid).or_default()) {
+    if let Some(t) = PROCS.lock().get_mut(&pid).and_then(|p| own_thread_sig(&mut p.threads, p.zombie, tid)) {
         t.pending |= bit(sig);
         t.injected |= bit(sig);
     }
@@ -2353,6 +2373,20 @@ enum Action {
     Trace(u32, SigSender),
 }
 
+/// w27-c: the signal state of the calling thread `tid` in process `p`, made if missing,
+/// except for a thread that is gone: a thread retired by another (an `exec` or `exit_group`
+/// of another thread, a fatal signal) still runs to the end of its system call on its CPU,
+/// and its entry went with `thread_exited`. Made again here (signal delivery on its way
+/// out), the entry outlived the thread, and the process never became a zombie when its
+/// other threads ended: no `SIGCHLD`, a parent waiting for ever (runc's stall after the
+/// container's program exited, docs/containers-step2.md 1).
+fn own_thread_sig(threads: &mut BTreeMap<u64, ThreadSig>, zombie: bool, tid: u64) -> Option<&mut ThreadSig> {
+    if !threads.contains_key(&tid) && (zombie || crate::task::current_retired()) {
+        return None;
+    }
+    Some(threads.entry(tid).or_default())
+}
+
 /// Takes the next deliverable signal for the calling thread and decides what to do.
 ///
 /// # Returns
@@ -2371,7 +2405,7 @@ fn dequeue() -> Action {
         None => return Action::None,
     };
     loop {
-        let t = p.threads.entry(tid).or_default();
+        let Some(t) = own_thread_sig(&mut p.threads, p.zombie, tid) else { return Action::None };
         let ready = (p.pending | t.pending) & !(t.mask & !UNBLOCKABLE);
         if ready == 0 {
             return Action::None;
@@ -2478,7 +2512,7 @@ pub fn force_seccomp_sigsys(nr: i32, ip: u64, errno: i32) {
         if p.actions[SIGSYS as usize].handler == SIG_IGN {
             p.actions[SIGSYS as usize] = SigAction::default();
         }
-        let t = p.threads.entry(tid).or_default();
+        let Some(t) = own_thread_sig(&mut p.threads, p.zombie, tid) else { return };
         t.mask &= !bit(SIGSYS);
         t.pending |= bit(SIGSYS);
         t.senders[SIGSYS as usize] = SigSender { code: SYS_SECCOMP, call_addr: ip, syscall: nr, errno, ..Default::default() };
@@ -2967,7 +3001,7 @@ pub fn force_fault_signal(ctx: &mut ExceptionContext, fpu: *mut FpuState, sig: u
         match procs.get_mut(&pid) {
             Some(p) => {
                 let act = p.actions[sig as usize];
-                let t = p.threads.entry(tid).or_default();
+                let Some(t) = own_thread_sig(&mut p.threads, p.zombie, tid) else { return };
                 let usable = traced || (act.handler > SIG_IGN && t.mask & bit(sig) == 0);
                 if usable {
                     t.pending |= bit(sig);

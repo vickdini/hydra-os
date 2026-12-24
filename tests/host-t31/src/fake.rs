@@ -243,6 +243,8 @@ pub static ACCT_ON: AtomicBool = AtomicBool::new(false);
 pub static ACCT: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
 /// Futex keys woken by the clear-tid wake: (space, uaddr); and the ids it returns.
 pub static FUTEX_WAKES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// w27-c: tasks whose futex waits the scheduler forgot (`futex::forget_task`).
+pub static FUTEX_FORGOTTEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 pub static FUTEX_WOKEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// Robust lists walked: (head, tid, space); and the ids the walk wakes.
 pub static ROBUST: Mutex<Vec<(u64, u32, u64)>> = Mutex::new(Vec::new());
@@ -414,6 +416,7 @@ pub fn reset() {
     ACCT_ON.store(false, Ordering::SeqCst);
     ACCT.lock().unwrap().clear();
     FUTEX_WAKES.lock().unwrap().clear();
+    FUTEX_FORGOTTEN.lock().unwrap().clear();
     FUTEX_WOKEN.lock().unwrap().clear();
     ROBUST.lock().unwrap().clear();
     ROBUST_WOKEN.lock().unwrap().clear();

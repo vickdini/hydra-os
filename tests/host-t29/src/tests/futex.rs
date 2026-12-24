@@ -469,3 +469,31 @@ fn futex2_calls() {
     let stale = [5u64, a1, U32P, 0, a2, U32P];
     assert_eq!(sys_futex_requeue(ptr(&stale), 0, 1, 1), EAGAIN);
 }
+
+/// w27-c: a thread that dies in a futex wait (another thread's `exit_group`, a fatal
+/// signal) never runs the end of its wait; the scheduler forgets its entry
+/// (`forget_task`). Left in the queue, it took the next one-waiter wake of its key, and the
+/// live waiter slept for ever (the runc/Docker stall: docs/containers-step2.md 1).
+#[test]
+fn a_dead_waiter_takes_no_wake() {
+    let _g = setup();
+    threads();
+    let w = word(1);
+    let a = addr(&w);
+    // 4000 waits and dies there: the scheduler forgets its wait
+    fake::step(move || {
+        forget_task(crate::task::TaskId(4000));
+        fake::switch_to(4001);
+        // 4001 waits on the same word; 4002 wakes one waiter: 4001, not the dead entry
+        fake::step(move || {
+            fake::switch_to(4002);
+            assert_eq!(dispatch_futex(a, FUTEX_WAKE | P, 1, 0, 0, 0), 1);
+        });
+        assert_eq!(dispatch_futex(a, FUTEX_WAIT | P, 1, 0, 0, 0), 0);
+        assert!(fake::WOKEN.with_borrow(|v| v.contains(&4001)));
+        fake::switch_to(4000);
+    });
+    // (the dead thread's wait, unwound here, finds itself out of the queue)
+    assert_eq!(dispatch_futex(a, FUTEX_WAIT | P, 1, 0, 0, 0), 0);
+    assert_eq!(wake(&w, 10), 0, "nobody left in the queue");
+}

@@ -1225,3 +1225,27 @@ fn orphans_stay_in_their_pid_namespace() {
     assert_eq!(with_proc(3093, |p| p.ppid), 3091, "the namespace's init adopts it");
     crate::lx::proc::proc_attrs_set(3090, |p| p.subreaper = false);
 }
+
+/// w27-c: a thread retired by another (its process's exec or exit_group) that still finishes
+/// a system call gets no signal state again: made again, the entry kept its process from
+/// ever becoming a zombie after the last real thread exited (no SIGCHLD; runc waited for
+/// ever after the container's program exited).
+#[test]
+fn a_retired_thread_gets_no_signal_state_again() {
+    let _g = setup();
+    spawn(3060, 0);
+    spawn(3061, 3060);
+    add_thread(3061, 3062);
+    // The leader's exec ends thread 3062, which is still on its way out of a call
+    thread_exited(3061, 3062, 0, 0, (0, 0));
+    run(3062);
+    fake::RETIRED.set(true);
+    force_seccomp_sigsys(39, 0x1000, 0);
+    assert!(take_signal_info_of(3062, 3061, !0).is_none());
+    fake::RETIRED.set(false);
+    assert!(!thread_ids_of(3061).contains(&3062));
+    // The exec'd program (the leader) exits: the process is a zombie, the parent told
+    thread_exited(3061, 3061, 0, 0, (0, 0));
+    assert!(with_proc(3061, |p| p.zombie));
+    assert_eq!(with_proc(3060, |p| p.pending & bit(SIGCHLD)), bit(SIGCHLD));
+}

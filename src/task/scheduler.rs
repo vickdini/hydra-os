@@ -3171,6 +3171,12 @@ impl Scheduler {
             LX_WAIT_UNWOUND.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             elsewhere = true;
         }
+        // w27-c: in a futex wait (blocked, asleep, or woken by the signal that kills it and not
+        // run since), it never takes itself out of the queue: its entry would take a later
+        // wake of the same key (docs/containers-step2.md 1). One pass over the 64 buckets.
+        if self.tasks[idx].personality.is_posix() {
+            crate::compat::linux::futex::forget_task(self.tasks[idx].id);
+        }
         if !elsewhere {
             self.tasks[idx].state = TaskState::Dead;
             self.tasks[idx].timeslice_remaining = 0;
@@ -3234,6 +3240,10 @@ impl Scheduler {
             if t.retired {
                 t.state = TaskState::Dead;
                 t.timeslice_remaining = 0;
+                // w27-c: a futex wait it left without taking its entry out (see retire_task)
+                if t.personality.is_posix() {
+                    crate::compat::linux::futex::forget_task(t.id);
+                }
                 self.queue_scratch(self.cur[cpu]); // wave16 GI
             }
         }
@@ -3476,13 +3486,18 @@ impl Scheduler {
             let _ = core::fmt::Write::write_fmt(
                 &mut b,
                 format_args!(
-                    "[tasks] {} {} {} {}({:#x},{:#x}) {:#x} {} {}\n",
+                    "[tasks] {} {} {} {}({:#x},{:#x}) {:#x} {} mm {:#x} ew {} wp {} {}\n",
                     task.id.0, task.state.as_str(), task.tgid, nr as i64, args[0], args[1], task.regs.rip, task.ticks_run,
+                    task.mm.as_ref().map_or(0, |m| alloc::sync::Arc::as_ptr(m) as u64), task.event_wait as u8, task.wake_pending as u8,
                     if task.exe.is_some() { task.exe_path() } else { task.name }
                 ),
             );
             crate::console::serial_write(b.as_str());
         }
+        #[cfg(target_os = "uefi")]
+        crate::compat::linux::futex::dump_waiters(); // w27-c
+        #[cfg(target_os = "uefi")]
+        crate::compat::linux::proc::dump_signals(); // w27-c
     }
 
     /// Captures a diagnostic snapshot of all registered tasks.

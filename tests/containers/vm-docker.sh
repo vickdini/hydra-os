@@ -16,10 +16,10 @@
 # itself is never booted or written. One VM at a time (vmslot).
 R=/opt/u2604
 TREE=$(cd "$(dirname "$0")/../.." && pwd)
-TAG=os152ctr
+TAG=${TAG:-$(basename "$TREE" | tr -d -c "a-z0-9")ctr}
 D=$R/tmp/$TAG
 PORT=${PORT:-18952}
-OUT=$TREE/scratch/w26k
+OUT=$TREE/scratch/${OUTDIR:-containers}
 BASE=/root/pool/$TAG-base.qcow2
 RUNOV=/root/pool/$TAG-run.qcow2
 mkdir -p "$OUT"
@@ -29,6 +29,8 @@ for m in sys dev dev/pts; do mountpoint -q $R/$m || mount --bind /$m $R/$m; done
 for m in e; do mkdir -p $R/mnt/$m; mountpoint -q $R/mnt/$m || mount --bind /mnt/$m $R/mnt/$m; done
 mkdir -p $D/www
 cp "$TREE/dist/x86_64/kernel.iso" $D/kernel.iso
+# (w27-c: W27C_* variables of the caller reach the guest phases through w27c.env)
+for v in ${!W27C_@}; do printf 'export %s=%q\n' "$v" "${!v}"; done > $D/www/w27c.env
 cp "$TREE/tests/containers/vm-guest.sh" "$TREE/tools/services/install-services.sh" $D/www/
 head -c 1048576 /dev/urandom > $D/www/big.bin
 cp "$TREE"/tests/containers/*.sh "$TREE"/tests/containers/*.nft $D/www/ 2>/dev/null
@@ -55,7 +57,19 @@ for name in "$@"; do
     C="linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/vm-guest.sh -o /tmp/g.sh;echo hydra|sudo -S bash /tmp/g.sh $phase http://10.0.2.2:$PORT 2>&1|grep --line-buffered W26K;echo hydra|sudo -S bash -c \"sync;/sbin/poweroff -f\"'"
     echo "== phase $name ($(date +%T))"
     t0=$(date +%s)
-    chroot $R /usr/local/bin/vmslot /bin/bash -c "$RUN $(printf '%q' "$C") > /tmp/$TAG/harness-$name.txt 2>&1"
+    # (w27-c: a guest line "W27C-NMI" asks for a kernel task dump through QEMU's monitor)
+    SOCK=/tmp/$TAG/mon.sock
+    rm -f $D/vm-$name.log $R$SOCK
+    ( seen=0; while sleep 1; do
+        [ -e $D/vm-$name.log ] || continue
+        n=$(tr -d '\000' < $D/vm-$name.log | grep -a 'W27C-NMI' | grep -avc 'grep\|echo')
+        if [ "$n" -gt "$seen" ]; then seen=$n
+            chroot $R python3 -c "import socket;s=socket.socket(socket.AF_UNIX);s.connect('$SOCK');s.send(b'nmi\n')" 2>/dev/null
+        fi
+      done ) &
+    WATCH=$!
+    chroot $R /usr/local/bin/vmslot /bin/bash -c "export HYDRA_QEMU_EXTRA='-monitor unix:$SOCK,server,nowait'; $RUN $(printf '%q' "$C") > /tmp/$TAG/harness-$name.txt 2>&1"
+    kill $WATCH 2>/dev/null
     cp $D/vm-$name.log "$OUT/vm-$name.log" 2>/dev/null
     tr -d '\000\r' <"$OUT/vm-$name.log" | grep -a 'W26K' | grep -av 'grep --line-buffered W26K' | sed 's/.*W26K/W26K/' >"$OUT/vm-$name.txt"
     cat "$OUT/vm-$name.txt"

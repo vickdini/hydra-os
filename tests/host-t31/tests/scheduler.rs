@@ -2169,3 +2169,38 @@ fn the_forwarded_call_mark_goes_when_the_thread_runs_on() {
     assert!(!with(0, |t| t.lx_wait));
 }
 // w19-a end
+
+/// w27-c: a Linux thread killed in a futex wait it never finishes (asleep, or woken by the
+/// fatal signal and not run since) has its futex waits forgotten; a Hydra task is not swept.
+#[test]
+fn retiring_a_sleeping_linux_task_forgets_its_futex_waits() {
+    let _w = booted();
+    let sleeper = spawn("sleeper", TaskPriority::Normal);
+    let timed = spawn("timed", TaskPriority::Normal);
+    let native = spawn("native", TaskPriority::Normal);
+    let woken = spawn("woken", TaskPriority::Normal);
+    with(woken, |t| {
+        t.state = TaskState::Ready;
+        t.personality = TaskPersonality::Linux;
+    });
+    with(sleeper, |t| {
+        t.state = TaskState::Blocked;
+        t.event_wait = true;
+        t.personality = TaskPersonality::Linux;
+    });
+    with(timed, |t| {
+        t.state = TaskState::Sleeping { wake_tick: 1 << 40 };
+        t.event_wait = true;
+        t.personality = TaskPersonality::Linux;
+    });
+    with(native, |t| {
+        t.state = TaskState::Blocked;
+        t.event_wait = true;
+    });
+    kill(sleeper);
+    kill(timed);
+    kill(native);
+    kill(woken);
+    assert_eq!(*fake::FUTEX_FORGOTTEN.lock().unwrap(), vec![sleeper, timed, woken]);
+    assert_eq!(state(sleeper), Some(TaskState::Dead));
+}
