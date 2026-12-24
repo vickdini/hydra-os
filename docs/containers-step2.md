@@ -63,6 +63,14 @@ without a tracer, as Linux), `LOG`, `ALLOW`. The lowest-precedence-wins rule ove
 attached filters, filters inherited by fork/clone and kept over execve, `NO_NEW_PRIVS`
 required without CAP_SYS_ADMIN, `/proc/<pid>/status` `Seccomp:` and `Seccomp_filters:`.
 
+The support probe of Firefox and Chromium (`prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER,
+NULL)` and the same with `SECCOMP_FILTER_FLAG_TSYNC`, made before `no_new_privs`) must get
+EFAULT: Linux copies the `sock_fprog` header and checks its length before the permission
+check. Hydra checked permission first and answered EACCES, so both browsers decided that
+seccomp-bpf was missing and ran their content/renderer processes without a filter (seen in
+the wave 27 sandbox VM run: every Firefox content process `Seccomp: 0`, `NoNewPrivs: 0`).
+Fixed; seccomptest checks the probes in an unprivileged child.
+
 Cost for unfiltered processes: one flag test on the syscall path (no filter: no work).
 
 A filtered process cannot remove or loosen its filters: filters are only added; the

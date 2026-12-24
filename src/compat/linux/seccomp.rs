@@ -539,6 +539,17 @@ fn set_filter(flags: u64, uargs: u64) -> i64 {
     if flags & !(FLAG_TSYNC | FLAG_LOG | FLAG_SPEC_ALLOW | FLAG_TSYNC_ESRCH) != 0 {
         return if flags & FLAG_NEW_LISTENER != 0 { EOPNOTSUPP } else { EINVAL };
     }
+    // w27-c: as Linux, the `sock_fprog` header is copied and its length checked before the
+    // permission check: probes such as Firefox's and Chromium's `prctl(PR_SET_SECCOMP,
+    // SECCOMP_MODE_FILTER, NULL)` expect EFAULT (support) even without no_new_privs; EACCES
+    // made them think seccomp-bpf missing and run their content processes unsandboxed
+    if uargs == 0 || !crate::memory::vm::prefault_current(uargs, 16, false) {
+        return EFAULT;
+    }
+    let len = unsafe { core::ptr::read_unaligned(uargs as *const u16) } as usize;
+    if len == 0 || len > MAX_INSNS {
+        return EINVAL;
+    }
     if !may_filter() {
         return EACCES;
     }

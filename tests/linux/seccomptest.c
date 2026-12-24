@@ -106,6 +106,22 @@ int main(int argc, char **argv) {
     errno = 0;
     if (getuid() != 0)
         CHECK(install(allow, 1, 0) == -1 && errno == EACCES, "filter without no_new_privs -> EACCES");
+    // w27-c: Firefox's and Chromium's support probes, unprivileged and without
+    // no_new_privs (a child that drops root): EFAULT, not EACCES
+    pid_t pc = fork();
+    if (pc == 0) {
+        if (getuid() == 0 && setuid(65534) != 0) _exit(9);
+        errno = 0;
+        int r1 = prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, 0) == -1 && errno == EFAULT;
+        errno = 0;
+        int r2 = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, 0) == -1 && errno == EFAULT;
+        errno = 0;
+        int r3 = install(allow, 1, 0) == -1 && errno == EACCES;
+        _exit(r1 && r2 && r3 ? 0 : 1 + r1 + 2 * r2 + 4 * r3);
+    }
+    int pst = 0;
+    waitpid(pc, &pst, 0);
+    CHECK(WIFEXITED(pst) && WEXITSTATUS(pst) == 0, "unprivileged probes: NULL filter -> EFAULT, real filter -> EACCES (status %#x)", pst);
     CHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0, "PR_SET_NO_NEW_PRIVS");
     CHECK(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1, "PR_GET_NO_NEW_PRIVS == 1");
 
