@@ -1311,8 +1311,8 @@ printers by DNS-SD. Design, restart decision, test network and results:
   `src/compat/linux/rtnetlink.rs` 0x8942 by name in the caller's namespace (ENODEV);
   `tests/host-t27/src/fake.rs` stub. Wi-Fi: `wifi-rtw88/src/mac.rs` opens the multicast
   hash (REG_MAR all ones). `tools/hydra_run.py --tap IFNAME` (e1000 on a tap).
-- Host tests: new crate `tests/host-w27-m` (29 tests).
-- New test `tests/linux/mcast_test.c` + `mcast_expect.h` (Linux's answers, WSL2 root, 126
+- Host tests: new crate `tests/host-w27-m` (33 tests).
+- New test `tests/linux/mcast_test.c` + `mcast_expect.h` (Linux's answers, WSL2 root, 128
   cases). Merge: `gcc -O1 -w -o esp/bin/mcast.elf tests/linux/mcast_test.c && strip
   esp/bin/mcast.elf`, and in scratch/run_suite.py add "mcast" to EXTRA_TESTS and (before the
   dm line) `cmds.append("linux chroot /ubuntu /usr/bin/bash -c 'cd /tmp;cat mcast.elf>mcast;chmod 755 mcast;timeout 200 ./mcast>mcast.out 2>&1;echo \"== mcast rc=$?\";grep -a FAIL mcast.out;tail -1 mcast.out'")`.
@@ -1330,5 +1330,16 @@ printers by DNS-SD. Design, restart decision, test network and results:
   which w26-k's `vnet.rs ns_gone` does asynchronously after `waitpid`, and waits up to 1 s
   for the link to be gone). Merge: rebuild `esp/bin/fxnetns.elf` (`gcc -O1 -w -o
   esp/bin/fxnetns.elf tests/linux/fxnetns_test.c && strip esp/bin/fxnetns.elf`).
+- Review 2: shared files touched again: `src/ipc/protocol.rs` (`NETS_SEND2_TTL`: the
+  send header's TTL byte is the message's own, 0 included), net-server `nft/eval.rs` (`Pkt`
+  has `v6: Option<(src, dst)>`: IPv6 header for payload loads, nfproto/protocol/l3proto
+  ipv6; every `Pkt { .. }` needs `v6: None`, done in `nft/path.rs` and
+  `tests/host-w26-k/src/tests.rs`, which also has the new test
+  `inet_ruleset_sees_ipv6_as_ipv6`), `nft/rules.rs` (`in6` flag, `on_input6()`), `nft/mod.rs`
+  (`local_hooks(ns)`), `fwd.rs` (`local_accept` forgets the connection of a dropped packet,
+  `local_accept6` takes the real IPv6 addresses), `tests/linux/fxnetns_test.c` (a second
+  pair fxv2/fxv3 is deleted while the child holds its namespace: gone at once in both;
+  rebuild `esp/bin/fxnetns.elf` as above). mcast test now 128 cases (`loop6.cmsg_hops0`,
+  `loop6.cmsg_hops-1`): rebuild `esp/bin/mcast.elf`.
 - The session test's autolock case passed every desktop check, but "QEMU exited on its
   own" was NO (hydra_run waits 1 s after `[power] Restarting (`; not compared with a base).

@@ -686,6 +686,24 @@ pub fn link_local6() -> Option<[u8; 16]> {
     Some([0xfe, 0x80, 0, 0, 0, 0, 0, 0, m[0] ^ 2, m[1], m[2], 0xff, 0xfe, m[3], m[4], m[5]])
 }
 
+/// w27-m review 2: whether `a` is the link-local address (`fe80::` + modified EUI-64) of
+/// any interface of namespace `ns` with a MAC (a second card, Wi-Fi, a veth), not only the
+/// first card's.
+pub fn is_link_local6_in(ns: u32, a: [u8; 16]) -> bool {
+    if a[..8] != [0xfe, 0x80, 0, 0, 0, 0, 0, 0] {
+        return false;
+    }
+    if ns == 0 && link_local6() == Some(a) {
+        return true;
+    }
+    iflist(ns).iter().any(|r| r.mac != [0; 6] && eui64_link_local(r.mac) == a)
+}
+
+/// `fe80::` + the modified EUI-64 of `m`.
+pub fn eui64_link_local(m: [u8; 6]) -> [u8; 16] {
+    [0xfe, 0x80, 0, 0, 0, 0, 0, 0, m[0] ^ 2, m[1], m[2], 0xff, 0xfe, m[3], m[4], m[5]]
+}
+
 /// Whether `ip` is one of ours.
 pub fn is_local(ip: [u8; 4]) -> bool {
     if ip[0] == 127 || ip == V6_LOOPBACK {
@@ -989,7 +1007,8 @@ pub struct SendExt {
     pub dst6: Option<[u8; 16]>,
     pub src: [u8; 4],
     pub oif: u32,
-    pub ttl: u8,
+    /// The message's TTL or hop limit (`None`: the socket's).
+    pub ttl: Option<u8>,
 }
 
 /// Sends `data` from UDP socket `h` to `ip:port` with `x`.
@@ -1011,7 +1030,10 @@ pub fn udp_send2(h: u32, ip: [u8; 4], port: u16, data: &[u8], x: SendExt) -> Res
     }
     b[16..20].copy_from_slice(&x.src);
     b[20..24].copy_from_slice(&x.oif.to_le_bytes());
-    b[24] = x.ttl;
+    if let Some(t) = x.ttl {
+        b[24] = t;
+        b[25] |= NETS_SEND2_TTL;
+    }
     b[NETS_SEND2_HDR..NETS_SEND2_HDR + data.len()].copy_from_slice(data);
     on(h, MSG_NETS_UDP_SEND2, [0, port as u64, reg.off(), (NETS_SEND2_HDR + data.len()) as u64]).map(|r| r[0] as usize)
 }

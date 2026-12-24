@@ -1819,8 +1819,8 @@ pub struct SendExt {
     /// The interface (0: none) and source address (0.0.0.0: none) asked for.
     pub oif: u32,
     pub src: [u8; 4],
-    /// TTL or hop limit (0: the socket's).
-    pub ttl: u8,
+    /// TTL or hop limit (`None`: the socket's; review 2: 0 is a real hop limit).
+    pub ttl: Option<u8>,
 }
 
 /// [`udp_send`] with the extras of `x`; multicast and broadcast destinations go out of the
@@ -1838,14 +1838,14 @@ pub fn udp_send_ext(id: u32, ip: [u8; 4], port: u16, data: &[u8], x: SendExt) ->
     }
     if let Some(d6) = x.dst6 {
         let oif = if x.oif != 0 { x.oif } else if hint.oif != 0 { hint.oif } else { mc.if6 };
-        let hops = if x.ttl != 0 { x.ttl } else if d6[0] == 0xff { mc.hops6 } else if ttl != 0 { ttl } else { 64 };
+        let hops = if let Some(t) = x.ttl { t } else if d6[0] == 0xff { mc.hops6 } else if ttl != 0 { ttl } else { 64 };
         return crate::mcnet::send_udp6(crate::netns::cur(), oif, d6, lport, port, data, hops, d6[0] == 0xff && mc.loop6).map(|()| data.len());
     }
     let bcast = ip == [255; 4] || crate::mcnet::is_directed_broadcast(ip);
     if crate::mcast::is_mcast4(ip) || bcast {
         let oif = if x.oif != 0 { x.oif } else if hint.oif != 0 { hint.oif } else { mc.if4 };
         let src = if x.src != [0; 4] { x.src } else if bound != [0; 4] && !is_v6(bound) && !crate::mcast::is_mcast4(bound) { bound } else { mc.if4_addr };
-        let t = if x.ttl != 0 { x.ttl } else if bcast { if ttl != 0 { ttl } else { 64 } } else { mc.ttl };
+        let t = if let Some(t) = x.ttl { t } else if bcast { if ttl != 0 { ttl } else { 64 } } else { mc.ttl };
         let lp = if bcast { true } else { mc.loop4 };
         return crate::mcnet::send_udp4(crate::netns::cur(), oif, src, ip, lport, port, data, t, lp).map(|()| data.len());
     }

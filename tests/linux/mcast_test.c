@@ -506,6 +506,21 @@ int main(int argc, char **argv) {
         setint(s6b, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, 255);
         send6(s6b, "ff02::fb", port, "hops255");
         res("loop6.hops255", "%s", recv_ctl(r6, 1, 256));
+        // (review 2: an IPV6_HOPLIMIT control message of 0 is a hop limit of 0, -1 the socket's)
+        for (int hl = 0; hl >= -1; hl--) {
+            char cb[CMSG_SPACE(sizeof(int))] = {0};
+            struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = htons(port), .sin6_scope_id = ifindex};
+            inet_pton(AF_INET6, "ff02::fb", &to.sin6_addr);
+            struct iovec iov = {hl == 0 ? "cmsg0" : "cmsg-1", hl == 0 ? 5 : 6};
+            struct msghdr m = {.msg_name = &to, .msg_namelen = sizeof to, .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cb, .msg_controllen = sizeof cb};
+            struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+            c->cmsg_level = IPPROTO_IPV6;
+            c->cmsg_type = IPV6_HOPLIMIT;
+            c->cmsg_len = CMSG_LEN(sizeof(int));
+            *(int *)CMSG_DATA(c) = hl;
+            int sr = sendmsg(s6b, &m, 0);
+            res(hl == 0 ? "loop6.cmsg_hops0" : "loop6.cmsg_hops-1", "%s %s", rv(sr), recv_ctl(r6, 1, 256));
+        }
         setint(s6b, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, 0);
         send6(s6b, "ff02::fb", port, "noloop6");
         res("loop6.off", "%s", got(r6));

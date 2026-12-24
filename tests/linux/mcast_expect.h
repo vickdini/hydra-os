@@ -109,6 +109,8 @@
     {"loop6.r6", "hello6 pi6(if=card,dst=mdns) hops=1 from=ll"},
     {"loop6.r4_no_v6", "EAGAIN"},
     {"loop6.hops255", "hops255 pi6(if=card,dst=mdns) hops=255 from=ll"},
+    {"loop6.cmsg_hops0", "5 cmsg0 pi6(if=card,dst=mdns) hops=0 from=ll"},
+    {"loop6.cmsg_hops-1", "6 cmsg-1 pi6(if=card,dst=mdns) hops=255 from=ll"},
     {"loop6.off", "EAGAIN"},
     {"ll.send", "2"},
     {"ll.recv", "ll"},

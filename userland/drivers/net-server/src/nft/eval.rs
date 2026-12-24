@@ -69,12 +69,26 @@ pub struct Pkt<'a> {
     pub oif: Option<If>,
     pub mark: u32,
     pub ct: CtView,
+    /// w27-m review 2: an IPv6 packet's real (source, destination); `src`/`dst` are then
+    /// stand-ins for the IPv4-only parts (fib, addrtype). Network payload loads see an
+    /// IPv6 header, `meta nfproto`/`protocol` and `ct l3proto` say IPv6.
+    pub v6: Option<([u8; 16], [u8; 16])>,
 }
 
 impl Pkt<'_> {
     /// Its 20-byte IPv4 header (no options), as payload loads see it.
-    fn net_header(&self) -> [u8; 20] {
-        let mut h = [0u8; 20];
+    fn net_header(&self) -> Vec<u8> {
+        if let Some((s, d)) = self.v6 {
+            let mut h = alloc::vec![0u8; 40];
+            h[0] = 0x60;
+            h[4..6].copy_from_slice(&(self.l4.len().min(65535) as u16).to_be_bytes());
+            h[6] = self.proto;
+            h[7] = self.ttl;
+            h[8..24].copy_from_slice(&s);
+            h[24..40].copy_from_slice(&d);
+            return h;
+        }
+        let mut h = alloc::vec![0u8; 20];
         h[0] = 0x45;
         let len = (20 + self.l4.len()).min(65535) as u16;
         h[2..4].copy_from_slice(&len.to_be_bytes());
@@ -87,7 +101,7 @@ impl Pkt<'_> {
     }
 
     fn len(&self) -> u32 {
-        20 + self.l4.len() as u32
+        (if self.v6.is_some() { 40 } else { 20 }) + self.l4.len() as u32
     }
 }
 
@@ -351,11 +365,11 @@ fn run_rule(rs: &mut Ruleset, ti: usize, c: usize, r: usize, pkt: &Pkt, env: &dy
                         true
                     }
                     meta::PROTOCOL => {
-                        put(&mut regs, &0x0800u16.to_be_bytes());
+                        put(&mut regs, &(if pkt.v6.is_some() { 0x86ddu16 } else { 0x0800 }).to_be_bytes());
                         true
                     }
                     meta::NFPROTO => {
-                        put(&mut regs, &[NFPROTO_IPV4]);
+                        put(&mut regs, &[if pkt.v6.is_some() { NFPROTO_IPV6 } else { NFPROTO_IPV4 }]);
                         true
                     }
                     meta::L4PROTO => {
@@ -367,7 +381,11 @@ fn run_rule(rs: &mut Ruleset, ti: usize, c: usize, r: usize, pkt: &Pkt, env: &dy
                         true
                     }
                     meta::PKTTYPE => {
-                        put(&mut regs, &[if pkt.dst == [255; 4] { 1 } else if pkt.dst[0] >= 224 && pkt.dst[0] < 240 { 2 } else { 0 }]);
+                        let t = match pkt.v6 {
+                            Some((_, d)) => if d[0] == 0xff { 2 } else { 0 },
+                            None => if pkt.dst == [255; 4] { 1 } else if pkt.dst[0] >= 224 && pkt.dst[0] < 240 { 2 } else { 0 },
+                        };
+                        put(&mut regs, &[t]);
                         true
                     }
                     meta::IIF | meta::IIFNAME | meta::IIFTYPE => match pkt.iif {
@@ -422,7 +440,9 @@ fn run_rule(rs: &mut Ruleset, ti: usize, c: usize, r: usize, pkt: &Pkt, env: &dy
                     ctk::DIRECTION => Some([ct.dir].to_vec()),
                     ctk::STATUS => Some(ct.status.to_ne_bytes().to_vec()),
                     ctk::MARK => Some(ct.mark.to_ne_bytes().to_vec()),
-                    ctk::L3PROTOCOL => Some([NFPROTO_IPV4].to_vec()),
+                    ctk::L3PROTOCOL => Some([if pkt.v6.is_some() { NFPROTO_IPV6 } else { NFPROTO_IPV4 }].to_vec()),
+                    // (IPv6 is not tracked: no IPv4 tuple to show)
+                    ctk::SRC | ctk::SRC_IP | ctk::DST | ctk::DST_IP if pkt.v6.is_some() => None,
                     ctk::PROTOCOL => Some([ct.proto].to_vec()),
                     ctk::SRC | ctk::SRC_IP => Some(tuple.0.to_vec()),
                     ctk::DST | ctk::DST_IP => Some(tuple.1.to_vec()),

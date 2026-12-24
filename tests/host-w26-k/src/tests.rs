@@ -368,7 +368,7 @@ fn tcp_seg(sp: u16, dp: u16, flags: u8) -> Vec<u8> {
 }
 
 fn pkt<'a>(hook: u32, src: [u8; 4], dst: [u8; 4], l4: &'a [u8], iif: Option<&str>, oif: Option<&str>) -> Pkt<'a> {
-    Pkt { hook, src, dst, proto: 6, ttl: 64, l4, iif: iif.map(|n| If::named(3, n, 1)), oif: oif.map(|n| If::named(4, n, 1)), mark: 0, ct: Default::default() }
+    Pkt { hook, src, dst, proto: 6, ttl: 64, l4, iif: iif.map(|n| If::named(3, n, 1)), oif: oif.map(|n| If::named(4, n, 1)), mark: 0, ct: Default::default(), v6: None }
 }
 
 fn ifname(n: &str) -> Vec<u8> {
@@ -922,4 +922,86 @@ fn untracked_protocols_are_not_dropped_by_masquerade() {
     let mut p = Packet { src: [172, 17, 0, 2], dst: [93, 184, 216, 34], proto: 47, ttl: 63, l4: vec![0; 8], iif: Some(If::named(10, "docker0", 1)), ..Default::default() };
     assert!(forward_out(&mut fw, &mut p, 0));
     assert!(p.ct.is_none());
+}
+
+// w27-m review 2: IPv6 packets through the input chains of an inet table (`eval::hook6`)
+fn udp_dg(sp: u16, dp: u16) -> Vec<u8> {
+    let mut s = vec![0u8; 12];
+    s[0..2].copy_from_slice(&sp.to_be_bytes());
+    s[2..4].copy_from_slice(&dp.to_be_bytes());
+    s[4..6].copy_from_slice(&12u16.to_be_bytes());
+    s
+}
+
+fn pkt6<'a>(src6: [u8; 16], dst6: [u8; 16], l4: &'a [u8], state: u32) -> Pkt<'a> {
+    let mut p = pkt(HOOK_INPUT, [169, 254, 0, 1], [224, 0, 0, 251], l4, Some("eth0"), None);
+    p.proto = 17;
+    p.ttl = 255;
+    p.v6 = Some((src6, dst6));
+    p.ct.state = state;
+    p
+}
+
+#[test]
+fn inet_ruleset_sees_ipv6_as_ipv6() {
+    // table inet filter { chain input { type filter hook input priority 0; policy drop;
+    //   ct state established,related accept
+    //   meta nfproto ipv4 ip protocol udp counter drop     (nft's form of `ip protocol udp drop`)
+    //   meta nfproto ipv6 udp dport 5353 accept
+    //   ip6 nexthdr udp ip6 saddr fe80::/10 udp dport 5354 accept
+    //   meta protocol ip6 udp dport 5355 accept } }
+    let mut rs = Ruleset::new();
+    let ct_state = ex("ct", |o| {
+        put_be32(o, 2, 0);
+        put_be32(o, 1, 1);
+    });
+    let est_rel = ex("bitwise", |o| {
+        put_be32(o, 1, 1);
+        put_be32(o, 2, 1);
+        put_be32(o, 3, 4);
+        value(o, 4, &(crate::nft::expr::CT_ESTABLISHED | crate::nft::expr::CT_RELATED).to_ne_bytes());
+        value(o, 5, &[0; 4]);
+    });
+    let fe80_10 = ex("bitwise", |o| {
+        put_be32(o, 1, 1);
+        put_be32(o, 2, 1);
+        put_be32(o, 3, 2);
+        value(o, 4, &[0xff, 0xc0]);
+        value(o, 5, &[0; 2]);
+    });
+    let dport = |p: u16| [payload(2, 2, 2), cmp(0, &p.to_be_bytes())];
+    let e = apply(&mut rs, &[
+        (NFT_MSG_NEWTABLE, NLM_F_CREATE, table("filter")),
+        (NFT_MSG_NEWCHAIN, NLM_F_CREATE, chain("filter", "input", Some((HOOK_INPUT, 0, "filter")), Some(NF_DROP))),
+        (NFT_MSG_NEWRULE, NLM_F_CREATE | NLM_F_APPEND, rule("filter", "input", &[ct_state, est_rel, cmp(1, &[0; 4]), verdict(NF_ACCEPT, None)])),
+        (NFT_MSG_NEWRULE, NLM_F_CREATE | NLM_F_APPEND, rule("filter", "input", &[meta(15), cmp(0, &[NFPROTO_IPV4]), payload(1, 9, 1), cmp(0, &[17]), counter(), verdict(NF_DROP, None)])),
+        (NFT_MSG_NEWRULE, NLM_F_CREATE | NLM_F_APPEND, rule("filter", "input", &[&[meta(15), cmp(0, &[NFPROTO_IPV6]), meta(16), cmp(0, &[17])][..], &dport(5353)[..], &[verdict(NF_ACCEPT, None)][..]].concat())),
+        (NFT_MSG_NEWRULE, NLM_F_CREATE | NLM_F_APPEND, rule("filter", "input", &[&[payload(1, 6, 1), cmp(0, &[17]), payload(1, 8, 2), fe80_10, cmp(0, &[0xfe, 0x80])][..], &dport(5354)[..], &[verdict(NF_ACCEPT, None)][..]].concat())),
+        (NFT_MSG_NEWRULE, NLM_F_CREATE | NLM_F_APPEND, rule("filter", "input", &[&[meta(1), cmp(0, &[0x86, 0xdd])][..], &dport(5355)[..], &[verdict(NF_ACCEPT, None)][..]].concat())),
+    ]);
+    assert!(e.is_empty(), "{e:?}");
+    rs.tables[0].family = NFPROTO_INET;
+    let ll = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0xff, 0xfe, 0, 0, 1];
+    let global = [0x20, 0x01, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let mdns = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfb];
+    let new = crate::nft::expr::CT_NEW;
+    let at = |p: u16| udp_dg(5353, p);
+    // `ip protocol udp drop` does not see IPv6; `meta nfproto ipv6` does
+    assert!(eval::hook6(&mut rs, &pkt6(ll, mdns, &at(5353), new), &Net), "IPv6 mDNS accepted");
+    // the IPv6 header: next header and source prefix
+    assert!(eval::hook6(&mut rs, &pkt6(ll, mdns, &at(5354), new), &Net));
+    assert!(!eval::hook6(&mut rs, &pkt6(global, mdns, &at(5354), new), &Net), "not fe80::/10");
+    // meta protocol is 0x86dd
+    assert!(eval::hook6(&mut rs, &pkt6(global, mdns, &at(5355), new), &Net));
+    // the policy
+    assert!(!eval::hook6(&mut rs, &pkt6(ll, mdns, &at(9999), new), &Net));
+    // ct state when the view says established (local_accept6 always says new: IPv6 is not tracked)
+    assert!(eval::hook6(&mut rs, &pkt6(global, mdns, &at(9999), crate::nft::expr::CT_ESTABLISHED), &Net));
+    let drops = rs.tables[0].chains[0].rules[1].exprs.iter().find(|e| matches!(e.op, crate::nft::expr::Op::Counter)).unwrap().packets;
+    assert_eq!(drops, 0, "the IPv4 rule never matched");
+    // an IPv4 datagram meets `ip protocol udp drop`
+    let d4 = at(5353);
+    let mut p4 = pkt6(ll, mdns, &d4, new);
+    p4.v6 = None;
+    assert_eq!(eval::hook(&mut rs, &p4, true, &Net).verdict, Verdict::Drop);
 }

@@ -531,7 +531,7 @@ fn send_control_messages() {
     let mut c = mcopt::cmsg(0, mcopt::IP_PKTINFO, &[3, 0, 0, 0, 10, 0, 0, 7, 0, 0, 0, 0]);
     c.extend_from_slice(&mcopt::cmsg_int(0, mcopt::IP_TTL, 255));
     let k = mcopt::send_ctl(&c, false).unwrap();
-    assert_eq!((k.oif, k.src, k.ttl), (3, [10, 0, 0, 7], 255));
+    assert_eq!((k.oif, k.src, k.ttl), (3, [10, 0, 0, 7], Some(255)));
     assert_eq!(mcopt::send_ctl(&mcopt::cmsg_int(0, mcopt::IP_TTL, 0), false), Err(mcopt::EINVAL));
     assert_eq!(mcopt::send_ctl(&mcopt::cmsg_int(0, mcopt::IP_TTL, 256), false), Err(mcopt::EINVAL));
     assert_eq!(mcopt::send_ctl(&mcopt::cmsg(0, mcopt::IP_PKTINFO, &[0; 8]), false), Err(mcopt::EINVAL));
@@ -543,7 +543,9 @@ fn send_control_messages() {
     let k = mcopt::send_ctl(&h, true).unwrap();
     assert_eq!((k.oif, k.src6), (2, Some(MDNS6)));
     let k = mcopt::send_ctl(&mcopt::cmsg_int(41, mcopt::IPV6_HOPLIMIT, -1), true).unwrap();
-    assert_eq!(k.ttl, 0, "-1: the default");
+    assert_eq!(k.ttl, None, "-1: the default");
+    let k = mcopt::send_ctl(&mcopt::cmsg_int(41, mcopt::IPV6_HOPLIMIT, 0), true).unwrap();
+    assert_eq!(k.ttl, Some(0), "0: a hop limit of 0 (review 2)");
     // a header longer than the buffer
     let mut cut = mcopt::cmsg_int(0, mcopt::IP_TTL, 5);
     cut[0] = 200;

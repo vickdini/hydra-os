@@ -26,10 +26,16 @@ gave `ENETDOWN`.
 Multicast and broadcast IPv4 datagrams go through the namespace's prerouting and input
 hooks before delivery (`fwd::local_accept`, the destination the group or broadcast address),
 as unicast ones do. IPv6 datagrams on the link go through the input chains of `ip6` and
-`inet` tables (`nft::eval::hook6`): net-server evaluates IPv4 headers only, so rules on IPv6
-addresses do not match them, while protocol, port, interface and mark rules and the chains'
-policies apply (an `ip6` filter with policy drop drops them; the connection state is "new").
-IGMP, MLD and neighbour discovery are not run through the hooks.
+`inet` tables (`nft::eval::hook6`). Review 2: they are seen as IPv6: network payload loads
+read an IPv6 header (`ip6 nexthdr`, `ip6 saddr fe80::/10`, `ip6 daddr` match), `meta nfproto`
+says ipv6, `meta protocol` 0x86dd, `ct l3proto` ipv6, so the IPv4-only expressions of an
+`inet` table (`ip protocol udp drop`, which nft prefixes with `meta nfproto ipv4`) do not
+match them. Limits: IPv6 is not tracked, so `ct state` is always "new" (`ct state
+established accept` does not let replies through: add a port rule such as `udp dport 5353
+accept`), and `fib`/address-type expressions see IPv4 stand-ins. The rules are looked at only
+when an `ip6`/`inet` table has an input base chain (a flag kept with each committed batch);
+the IPv4 multicast/broadcast test likewise looks only for prerouting/input base chains, not
+for tracked connections. IGMP, MLD and neighbour discovery are not run through the hooks.
 
 ### In lx-net
 
@@ -71,7 +77,8 @@ receives hold the socket's lock over their request, so a handle of the old insta
 reaches the new one (where its number may belong to another socket). A membership whose
 interface is not back yet (`ENODEV`) is tried again from lx-net's main loop for 30 s; the
 log line counts the sockets waiting for one (`N waiting for an interface to join their
-groups`) and, after 30 s, those that could not join again. Not covered: between the restart
+groups`) and, after 30 s, those that could not join again (review 2: tried about once a
+second; every restart starts its own 30 s). Not covered: between the restart
 and the round (lx-net's next main-loop turn after the new net-server answers, normally well
 under a second) another program may bind a port a revived socket had; that socket then
 stays dead (`ENETDOWN`, counted as "could not be"). The ports are not reserved meanwhile.
@@ -112,7 +119,7 @@ namespace).
 ## Results
 
 Linux test `tests/linux/mcast_test.c` (Linux's answers in `mcast_expect.h`, WSL2 5.15
-root): 126 cases, 126 pass on WSL2 and on Hydra (in the VM, both on the tap LAN).
+root): 128 cases, 128 pass on WSL2 and on Hydra (in the VM, both on the tap LAN).
 
 VM test (`vm-discovery.sh disc`, 2 CPUs, 4 GiB, KVM; one run 257 s):
 
@@ -155,8 +162,11 @@ members: no reports, no timers due).
   always say "exclude nothing".
 * TCP connections do not survive a net-server restart (by design, above).
 * Sending: `IP_PKTINFO`/`IPV6_PKTINFO` sources must be the namespace's own addresses
-  (`EINVAL` otherwise, checked by lx-net and net-server). A multicast TTL or hop limit of 0
-  reaches local members only. Neighbour discovery learns from solicitations with a source
+  (IPv4: `ENETUNREACH`, IPv6: `EINVAL`, as Linux; checked by lx-net and net-server; the
+  link-local address of any interface of the namespace with a MAC counts: a second card,
+  Wi-Fi, a veth). A multicast TTL or hop limit of 0 reaches local members only; an
+  `IPV6_HOPLIMIT` control message of 0 is a hop limit of 0 (-1: the socket's), as Linux.
+  Neighbour discovery learns from solicitations from a unicast source with a source
   link-layer option and from advertisements to its own solicitations (a known neighbour
   changes its MAC only with the override flag); MLD queries must come from a link-local
   address with hop limit 1.

@@ -161,7 +161,8 @@ pub struct SendCtl {
     pub oif: u32,
     pub src: [u8; 4],
     pub src6: Option<[u8; 16]>,
-    pub ttl: u8,
+    /// `IP_TTL`/`IPV6_HOPLIMIT` (`None`: none, or a hop limit of -1: the socket's).
+    pub ttl: Option<u8>,
 }
 
 /// The control messages of a `sendmsg` (`IP_PKTINFO`, `IP_TTL`, `IPV6_PKTINFO`,
@@ -194,7 +195,7 @@ pub fn send_ctl(c: &[u8], v6: bool) -> Result<SendCtl, i64> {
                 if !(1..=255).contains(&t) {
                     return Err(EINVAL);
                 }
-                out.ttl = t as u8;
+                out.ttl = Some(t as u8);
             }
             (41, IPV6_PKTINFO) if v6 => {
                 if d.len() != 20 {
@@ -214,7 +215,8 @@ pub fn send_ctl(c: &[u8], v6: bool) -> Result<SendCtl, i64> {
                 if !(-1..=255).contains(&t) {
                     return Err(EINVAL);
                 }
-                out.ttl = if t <= 0 { 0 } else { t as u8 };
+                // (review 2: -1 is the default, 0 a real hop limit, as Linux)
+                out.ttl = if t < 0 { None } else { Some(t as u8) };
             }
             _ => {}
         }

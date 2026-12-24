@@ -517,7 +517,7 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
                     dst6: wire.then(|| hd[..16].try_into().unwrap()),
                     src: hd[16..20].try_into().unwrap(),
                     oif: u32::from_le_bytes(hd[20..24].try_into().unwrap()),
-                    ttl: hd[24],
+                    ttl: (hd[25] & NETS_SEND2_TTL != 0).then_some(hd[24]),
                 };
                 let ip: [u8; 4] = if wire { stack::V6_WIRE } else { hd[12..16].try_into().unwrap() };
                 result(stack::udp_send_ext(h, ip, a[1] as u16, &d[NETS_SEND2_HDR..], x).map_or_else(|e| e, |n| n as i64))

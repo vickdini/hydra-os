@@ -4292,13 +4292,17 @@ pub const MSG_NETS_UDP_RECV2: u32 = 0x9083;
 pub const NETS_RX_V6WIRE: u64 = 1 << 20;
 /// [`MSG_NETS_UDP_SEND`] with a header `[handle, port, data offset, length]`: the data
 /// starts with [`NETS_SEND2_HDR`] bytes: destination (16; IPv4 in the last 4), source
-/// address (4; 0: none), interface index (4; 0: none), TTL (1; 0: the socket's), flags (1:
-/// [`NETS_SEND2_V6WIRE`]: an IPv6 address on the link), then 6 zero bytes.
+/// address (4; 0: none), interface index (4; 0: none), TTL (1; the socket's unless
+/// [`NETS_SEND2_TTL`]), flags (1: [`NETS_SEND2_V6WIRE`], [`NETS_SEND2_TTL`]), then 6 zero
+/// bytes.
 pub const MSG_NETS_UDP_SEND2: u32 = 0x9084;
 /// Bytes of [`MSG_NETS_UDP_SEND2`]'s header.
 pub const NETS_SEND2_HDR: usize = 32;
 /// [`MSG_NETS_UDP_SEND2`] flag: the destination is an IPv6 address on the link.
 pub const NETS_SEND2_V6WIRE: u8 = 1;
+/// [`MSG_NETS_UDP_SEND2`] flag (w27-m review 2): the TTL byte is the message's own (0
+/// included: an `IPV6_HOPLIMIT` of 0), not the socket's.
+pub const NETS_SEND2_TTL: u8 = 2;
 // w27-m end
 // w23-r end
 /// Native system call `SYS_MSR_READ(msr, cpu)` (services only): the last sample of

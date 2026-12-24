@@ -205,7 +205,7 @@ fn deliver4(ifindex: u32, ip: &Ipv4Packet) {
     if !stack::udp_port_bound(u.dst_port) {
         return;
     }
-    if crate::nft::hooks(0) && !crate::fwd::local_accept(ip.src_ip, ip.dst_ip, ip.protocol, ip.payload, ifindex, ip.ttl) {
+    if crate::nft::local_hooks(0) && !crate::fwd::local_accept(ip.src_ip, ip.dst_ip, ip.protocol, ip.payload, ifindex, ip.ttl) {
         return;
     }
     let rx = Rx { src: ip.src_ip, sport: u.src_port, data: u.payload.to_vec(), stamp: stack::arrival_stamp(), dst: ip.dst_ip, iif: ifindex, ttl: ip.ttl, src6: None, dst6: None };
@@ -340,12 +340,13 @@ pub fn input6(c: usize, src_mac: [u8; 6], payload: &[u8]) {
             match m[0] {
                 135 if p.hop_limit == 255 => {
                     let Some((target, sll)) = ip6::parse_ns(m) else { return };
-                    if target != ll {
+                    // (review 2: the source is unicast or unspecified, RFC 4861 7.1.1)
+                    if target != ll || p.src[0] == 0xff {
                         return;
                     }
                     // (a solicitation from an address with its link-layer option: the
                     // sender is a neighbour, RFC 4861 7.2.3)
-                    if let (Some(mac), false) = (sll, p.src == [0; 16]) {
+                    if let (Some(mac), false) = (sll.filter(|m| m[0] & 1 == 0), p.src == [0; 16]) {
                         NEIGH.lock().learn(c, p.src, mac, now);
                     }
                     let (to, solicited) = if p.src == [0; 16] { (mcast::ALL_NODES6, false) } else { (p.src, true) };
@@ -381,7 +382,7 @@ pub fn input6(c: usize, src_mac: [u8; 6], payload: &[u8]) {
             }
             // (review 1: the input hook of the IPv6 and inet tables first)
             let dst4 = if multicast { stack::V6_MCAST } else { stack::V6_LINKLOCAL };
-            if !crate::fwd::local_accept6(c, stack::V6_WIRE, dst4, ip6::NH_UDP, p.payload, p.hop_limit) {
+            if !crate::fwd::local_accept6(c, p.src, p.dst, stack::V6_WIRE, dst4, ip6::NH_UDP, p.payload, p.hop_limit) {
                 return;
             }
             let rx = Rx {

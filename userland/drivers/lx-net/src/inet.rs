@@ -974,6 +974,13 @@ static REJOIN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::ne
 /// How long a revival keeps trying memberships whose interface is not back (ticks: 30 s).
 const REJOIN_TICKS: u64 = 3000;
 
+/// Review 2: when [`rejoin_due`] last tried (ticks): it tries about once a second, not on
+/// every pass of the main loop (one request per pending membership).
+static REJOIN_LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Review 2: how often [`rejoin_due`] tries (ticks: 1 s).
+const REJOIN_EVERY: u64 = 100;
+
 impl Sock {
     /// Whether a net-server restart makes it again: listening and bound TCP sockets, UDP
     /// and ICMP sockets (a TCP connection is gone: its peer saw it reset).
@@ -1060,7 +1067,11 @@ impl Sock {
 /// their waiters are tried again. Called by the main thread.
 pub fn revive_due() {
     if REJOIN.load(Ordering::Acquire) != 0 {
-        rejoin_due();
+        let now = hydra_rt::sys::uptime_ticks();
+        if now.saturating_sub(REJOIN_LAST.load(Ordering::Acquire)) >= REJOIN_EVERY {
+            REJOIN_LAST.store(now, Ordering::Release);
+            rejoin_due();
+        }
     }
     if !REVIVE.load(Ordering::Acquire) || !stack::up() {
         return;
@@ -1093,7 +1104,8 @@ pub fn revive_due() {
         REVIVE.store(false, Ordering::Release);
     }
     if waiting > 0 {
-        let _ = REJOIN.compare_exchange(0, hydra_rt::sys::uptime_ticks().max(1), Ordering::AcqRel, Ordering::Acquire);
+        // (review 2: every restart starts its own 30 s, a second one soon after included)
+        REJOIN.store(hydra_rt::sys::uptime_ticks().max(1), Ordering::Release);
     }
     if ok + failed > 0 {
         hydra_rt::println!("[lx-net] net-server restarted: {} sockets made again, {} could not be, {} waiting for an interface to join their groups", ok, failed, waiting);
@@ -2083,7 +2095,7 @@ fn sendmsg(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, msg: u64, flags: u64, pr
                 }
                 if let Some(s6) = k.src6 {
                     let mapped = s6[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
-                    let ok = s6 == [0; 16] || mapped || s6 == V6_LOOPBACK16 || (ns == 0 && stack::link_local6() == Some(s6));
+                    let ok = s6 == [0; 16] || mapped || s6 == V6_LOOPBACK16 || stack::is_link_local6_in(ns, s6);
                     if !ok {
                         return Out::Done(EINVAL);
                     }
