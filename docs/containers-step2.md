@@ -208,6 +208,8 @@ three times in mountinfo (harmless for lookups; to check with pool trees too).
   a container's `/sys/fs/cgroup` listing shows the host's group directory names (the files
   map to its own group); `mkdir` there makes top-level groups; no `cgroup.freeze`.
 * seccomp: no USER_NOTIF.
+* /proc: root could not read `status` of some sandboxed Firefox processes (own namespaces);
+  stricter than Linux, cause open (docs/apps-probe.md section 12).
 * overlay: no `redirect_dir`, `metacopy`, `index`, `nfs_export`, `xino` (accepted, ignored);
   inode numbers change on copy-up; stale entries in `workdir/work` are not cleaned at mount;
   only the request's gid counts for group rights (no supplementary groups, no ACLs);
@@ -227,6 +229,16 @@ the container works and dockerd keeps working; `--memory 64m` kills a 200 MB all
 run failed in containerd-shim ("failed to start io pipe copy ... DeadlineExceeded"); the
 earlier run with the same kernel code for pids passed ("can't fork: Resource temporarily
 unavailable"); to watch.
+
+Application sandboxes (docs/apps-probe.md section 12): with the probe fix of section 2,
+Firefox 160 applies its seccomp sandbox (`Sandbox: using seccomp tsync` for each of 8
+processes; Socket Process `Seccomp: 2`, own user/IPC namespaces) where all its processes
+ran with `Seccomp: 0` before; VS Code 1.151 renders without `--no-sandbox` (black window
+before).
+
+Suites at the end: std suite 121/121 (and 120/121 once: `fbsdrun`'s fxnetns sub-test,
+`RTM_DELLINK fxv0` answered with an empty ack, not touched by 27-C, passed in the runs
+before, and in the IOMMU suite after it: 121/121); host tests 4034 passed in 93 crates.
 
 ## 7. Deploy and NUC
 
