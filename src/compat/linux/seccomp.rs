@@ -179,7 +179,11 @@ fn validate(prog: &[Insn]) -> bool {
                 let k_src = i.code & SRC_X == 0;
                 match op {
                     ALU_DIV | ALU_MOD => !(k_src && i.k == 0),
-                    ALU_ADD | ALU_SUB | ALU_MUL | ALU_OR | ALU_AND | ALU_LSH | ALU_RSH | ALU_XOR | ALU_NEG => true,
+                    // (w27-c: Linux's bpf_check_classic refuses constant shifts of 32 or more,
+                    // and has no NEG with X)
+                    ALU_LSH | ALU_RSH => !(k_src && i.k >= 32),
+                    ALU_NEG => k_src,
+                    ALU_ADD | ALU_SUB | ALU_MUL | ALU_OR | ALU_AND | ALU_XOR => true,
                     _ => false,
                 }
             }
@@ -199,7 +203,38 @@ fn validate(prog: &[Insn]) -> bool {
             return false;
         }
     }
-    prog.last().map_or(false, |i| i.code & 0x07 == CLASS_RET)
+    prog.last().map_or(false, |i| i.code & 0x07 == CLASS_RET) && memory_initialised(prog)
+}
+
+/// w27-c: Linux's `check_load_and_stores`: a scratch word may be loaded only where every
+/// path to the load stored it first (walked in program order, as jumps go forward only: a
+/// jump target keeps only the words valid on every jump to it, and the instruction after a
+/// jump is reached only by jumps).
+fn memory_initialised(prog: &[Insn]) -> bool {
+    let mut masks = alloc::vec![u16::MAX; prog.len()];
+    let mut valid: u16 = 0;
+    for (pc, i) in prog.iter().enumerate() {
+        valid &= masks[pc];
+        match i.code & 0x07 {
+            CLASS_ST | CLASS_STX => valid |= 1 << (i.k & 15),
+            CLASS_LD | CLASS_LDX if i.code & 0xe0 == MODE_MEM => {
+                if valid & (1 << (i.k & 15)) == 0 {
+                    return false;
+                }
+            }
+            CLASS_JMP => {
+                if i.code & 0xf0 == JMP_JA {
+                    masks[pc + 1 + i.k as usize] &= valid;
+                } else {
+                    masks[pc + 1 + i.jt as usize] &= valid;
+                    masks[pc + 1 + i.jf as usize] &= valid;
+                }
+                valid = u16::MAX;
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Runs a validated program over `data` (`struct seccomp_data` as 16 words).

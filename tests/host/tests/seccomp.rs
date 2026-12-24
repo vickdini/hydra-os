@@ -203,6 +203,17 @@ fn validator_rejects_unsafe_programs() {
         ("RET X", vec![stmt(0x0e, 0)]),
         ("unknown misc op", vec![stmt(0x0f, 0), stmt(RET_K, ALLOW)]),
         ("too long", vec![stmt(RET_K, ALLOW); 4097]),
+        // w27-c: the rest of Linux's bpf_check_classic and check_load_and_stores
+        ("constant left shift by 32", vec![stmt(ALU_K | LSH, 32), stmt(RET_K, ALLOW)]),
+        ("constant right shift by 40", vec![stmt(ALU_K | RSH, 40), stmt(RET_K, ALLOW)]),
+        ("NEG with X", vec![stmt(ALU_X | NEG, 0), stmt(RET_K, ALLOW)]),
+        ("load of a scratch word never stored", vec![stmt(LD_MEM, 7), stmt(RET_K, ALLOW)]),
+        ("LDX of a scratch word never stored", vec![stmt(ST, 1), stmt(LDX_MEM, 2), stmt(RET_K, ALLOW)]),
+        (
+            "scratch word stored on one branch only",
+            vec![stmt(LD_W_ABS, NR), jump(JEQ_K, 1, 0, 1), stmt(ST, 3), stmt(LD_MEM, 3), stmt(RET_A, 0)],
+        ),
+        ("scratch word stored after a jump over it", vec![stmt(JA, 1), stmt(ST, 0), stmt(LD_MEM, 0), stmt(RET_K, ALLOW)]),
     ];
     for (what, prog) in bad {
         fresh();
@@ -462,7 +473,8 @@ fn alu_operations() {
     assert_eq!(compute(&[li(0x2b), stmt(ALU_K | XOR, 1)]), 42);
     assert_eq!(compute(&[li(21), stmt(ALU_K | LSH, 1)]), 42);
     assert_eq!(compute(&[li(84), stmt(ALU_K | RSH, 1)]), 42);
-    assert_eq!(compute(&[li(1), stmt(ALU_K | LSH, 40)]), 0, "shift by >= 32 gives 0");
+    assert_eq!(compute(&[li(1), stmt(LDX_IMM, 40), stmt(ALU_X | LSH, 0)]), 0, "shift by X >= 32 gives 0");
+    assert_eq!(compute(&[li(1 << 31), stmt(LDX_IMM, 32), stmt(ALU_X | RSH, 0)]), 0, "shift by X >= 32 gives 0");
     assert_eq!(compute(&[li(0xffff_ffd6), stmt(ALU_K | NEG, 0)]), 42, "two's complement");
     assert_eq!(compute(&[li(u32::MAX), stmt(ALU_K | ADD, 43)]), 42, "wraps at 32 bits");
 }
@@ -473,7 +485,11 @@ fn x_register_scratch_memory_and_len() {
     assert_eq!(compute(&[stmt(LD_IMM, 42), stmt(TAX, 0), stmt(LD_IMM, 0), stmt(TXA, 0)]), 42);
     assert_eq!(compute(&[stmt(LD_IMM, 42), stmt(ST, 15), stmt(LD_IMM, 0), stmt(LD_MEM, 15)]), 42);
     assert_eq!(compute(&[stmt(LDX_IMM, 42), stmt(STX, 3), stmt(LDX_MEM, 3), stmt(TXA, 0)]), 42);
-    assert_eq!(compute(&[stmt(LD_MEM, 7)]), 0, "scratch memory starts zeroed");
+    // (w27-c: a word stored on both branches may be loaded after them)
+    assert_eq!(
+        compute(&[stmt(LD_IMM, 1), jump(JEQ_K, 1, 0, 3), stmt(LD_IMM, 42), stmt(ST, 4), stmt(JA, 1), stmt(ST, 4), stmt(LD_MEM, 4)]),
+        42
+    );
     assert_eq!(compute(&[stmt(LD_LEN, 0)]), 64, "sizeof(struct seccomp_data)");
 }
 
