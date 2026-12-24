@@ -46,6 +46,8 @@ mod fbsdsvc; // wave12 GFN
 mod fbsdif; // wave13 GFX: FreeBSD interface ioctls
 mod inet;
 mod linkstats; // wave11 GD
+#[allow(dead_code)] // (items the host tests use)
+mod mcopt; // w27-m: multicast options, control messages
 #[allow(dead_code)] // (ping_rtt: linux-server's test call)
 mod netc;
 #[allow(dead_code)] // (pin/deliver: message queues co-located in linux-server)

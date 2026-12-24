@@ -150,7 +150,7 @@ impl Fw {
         let tracked = Tuple::of(p.src, p.dst, p.proto, &p.l4).is_some();
         let new = p.ct.map_or(tracked, |f| f.new);
         let out = {
-            let pkt = Pkt { hook, src: p.src, dst: p.dst, proto: p.proto, ttl: p.ttl, l4: &p.l4, iif: p.iif, oif: p.oif, mark: p.mark, ct: ctv };
+            let pkt = Pkt { hook, src: p.src, dst: p.dst, proto: p.proto, ttl: p.ttl, l4: &p.l4, iif: p.iif, oif: p.oif, mark: p.mark, ct: ctv, v6: None };
             eval::hook(&mut self.rules, &pkt, new, env)
         };
         if out.verdict == Verdict::Drop {

@@ -110,6 +110,9 @@ pub struct Ruleset {
     /// Review 1: the hooks base chains are on (bit `1 << hook`; dormant tables and other
     /// families' not), kept with every committed batch: the packet path's quick test.
     hook_mask: u32,
+    /// w27-m review 2: an input base chain of an IPv6 or inet table exists (not dormant),
+    /// kept with every committed batch: IPv6 on the link looks at the rules only then.
+    in6: bool,
     /// Review 1: how much this rule set may cost ([`Ruleset::cost`]; 0: [`MAX_COST_NS`]), set
     /// by the caller from what the other namespaces use.
     pub budget: usize,
@@ -167,7 +170,7 @@ fn fam_ok(want: u8, t: u8) -> bool {
 
 impl Ruleset {
     pub const fn new() -> Ruleset {
-        Ruleset { tables: Vec::new(), gen: 0, next_table: 1, hook_mask: 0, budget: 0, spent: 0 }
+        Ruleset { tables: Vec::new(), gen: 0, next_table: 1, hook_mask: 0, in6: false, budget: 0, spent: 0 }
     }
 
     /// Whether any base chain exists (packets need no look otherwise).
@@ -178,6 +181,15 @@ impl Ruleset {
     /// Review 1: whether a base chain of an IPv4 table is on hook `hook` (cached).
     pub fn on_hook(&self, hook: u32) -> bool {
         hook < 32 && self.hook_mask & (1 << hook) != 0
+    }
+
+    /// w27-m review 2: whether an IPv6 or inet table has an input base chain (cached).
+    pub fn on_input6(&self) -> bool {
+        self.in6
+    }
+
+    fn in6_now(&self) -> bool {
+        self.tables.iter().filter(|t| t.flags & NFT_TABLE_F_DORMANT == 0 && (t.family == NFPROTO_IPV6 || t.family == NFPROTO_INET)).any(|t| t.chains.iter().any(|c| c.hook.as_ref().is_some_and(|h| h.num == HOOK_INPUT && h.kind != "nat")))
     }
 
     /// The hooks base chains are on, as [`Ruleset::hook_mask`] keeps them.
@@ -360,6 +372,7 @@ impl Ruleset {
         if !failed {
             work.gen = work.gen.wrapping_add(1);
             work.hook_mask = work.hooks_now();
+            work.in6 = work.in6_now();
             *self = work;
             for (k, buf) in echo.iter_mut() {
                 self.echo(msgs[*k], who, buf);

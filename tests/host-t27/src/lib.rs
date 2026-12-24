@@ -136,6 +136,10 @@ pub mod compat {
             pub fn net_isolated() -> bool {
                 crate::fake::NET_ISOLATED.get()
             }
+            /// w27-m: the caller's network namespace (SIOCGIFTXQLEN): the first
+            pub fn net_id() -> u64 {
+                0
+            }
         }
 
         /// *stub* Landlock's port rules: ports in [`crate::fake::LANDLOCK_DENY`] are refused.

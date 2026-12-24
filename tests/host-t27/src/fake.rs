@@ -1226,9 +1226,13 @@ pub mod net {
         pub kind: u32,
         pub rx: (u64, u64),
         pub tx: (u64, u64),
+        pub txqlen: u32, // w27-m
     }
     pub fn iflist() -> Vec<IfEntry> {
         Vec::new()
+    }
+    pub fn iflist_in(_ns: u32) -> Vec<IfEntry> {
+        Vec::new() // w27-m
     }
     // wave16 GN: with the device (the fake has eth0 only)
     pub fn arp_entries_dev() -> Vec<([u8; 4], [u8; 6], &'static str)> {

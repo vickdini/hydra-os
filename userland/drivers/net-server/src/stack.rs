@@ -249,11 +249,41 @@ struct Bind {
 struct UdpSock {
     /// Bound local 16-bit UDP port.
     local_port: u16,
-    /// Queue of received `(source_ip, source_port, payload)` datagrams.
-    queue: VecDeque<([u8; 4], u16, Vec<u8>, u64)>,
+    /// Queue of received datagrams (w27-m: with where they came in).
+    queue: VecDeque<Rx>,
     /// w23-r: its bound address and device (`MSG_NETS_SOCK_ROUTE`).
     hint: Hint,
+    /// w27-m: what the delivery and bind rules know of it (`mcast.rs`), and its multicast
+    /// settings and memberships.
+    rule: crate::mcast::Sock,
+    mc: crate::mcast::SockMc,
+    /// w27-m: `IP_TTL` / `IPV6_UNICAST_HOPS` (0: 64).
+    ttl: u8,
 }
+
+/// w27-m: a received datagram and where it came in (`IP_PKTINFO`, `IP_TTL`).
+#[derive(Clone)]
+pub struct Rx {
+    pub src: [u8; 4],
+    pub sport: u16,
+    pub data: Vec<u8>,
+    pub stamp: u64,
+    /// Its destination address (a group, a broadcast address, ours) and interface index.
+    pub dst: [u8; 4],
+    pub iif: u32,
+    pub ttl: u8,
+    /// An IPv6 datagram from the link: the real addresses (`src`/`dst` are then
+    /// [`V6_WIRE`] and [`V6_LINKLOCAL`] or [`V6_MCAST`]).
+    pub src6: Option<[u8; 16]>,
+    pub dst6: Option<[u8; 16]>,
+}
+
+/// w27-m: the interface and TTL of the packet being handled (`handle_ip` has no such
+/// arguments; set by the card input, loopback: 1 and 64).
+static RX_META: Mutex<(u32, u8)> = Mutex::new((1, 64));
+
+/// w27-m: the bind order of UDP sockets (later binds win unicast ties).
+static BIND_ORDER: AtomicU64 = AtomicU64::new(1);
 
 /// w23-r: what a socket tells routing: the address it is bound to (0.0.0.0: none; the
 /// packet's source) and the device (`SO_BINDTODEVICE`, `IP_UNICAST_IF`: an interface index,
@@ -462,8 +492,8 @@ fn send_ip_result(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, paylo
     }
     // w26-k: through the hooks when the namespace runs them (`fwd.rs`)
     if crate::nft::hooks(crate::netns::cur()) {
-        crate::fwd::output(src, dst, oif, proto, payload); // (w26-d+k merge: ARP failures through the hooks are not reported as EHOSTUNREACH yet)
-        return Ok(());
+        // (w27-m: ARP failures through the hooks are EHOSTUNREACH too)
+        return crate::fwd::output(src, dst, oif, proto, payload);
     }
     // wave13 GFX: a virtual link first; other namespaces have no card
     if crate::netns::link_send(src, dst, proto, payload) || crate::netns::cur() != 0 {
@@ -560,7 +590,7 @@ pub fn lo_counters() -> (u64, u64) {
 
 /// Wall-clock time (nanoseconds) a datagram arrived, kept with it for `SO_TIMESTAMP` and
 /// `SIOCGSTAMP` (the arrival, not when the program reads it, as on Linux).
-fn arrival_stamp() -> u64 {
+pub fn arrival_stamp() -> u64 {
     let (s, ns) = hydra_rt::sys::clock();
     s * 1_000_000_000 + ns as u64
 }
@@ -575,9 +605,14 @@ pub const V6_LOOPBACK: [u8; 4] = [0, 0, 0, 1];
 /// to every interface), carried the same way: usable on this host only.
 pub const V6_LINKLOCAL: [u8; 4] = [0, 0, 0, 2];
 
+/// w27-m: an IPv6 address on the link other than ours (its 16 bytes travel beside it, see
+/// [`Rx`]), and an IPv6 multicast group.
+pub const V6_WIRE: [u8; 4] = [0, 0, 0, 3];
+pub const V6_MCAST: [u8; 4] = [0, 0, 0, 4];
+
 /// Whether `ip` is one of the IPv6 addresses above.
 pub fn is_v6(ip: [u8; 4]) -> bool {
-    ip == V6_LOOPBACK || ip == V6_LINKLOCAL
+    ip == V6_LOOPBACK || ip == V6_LINKLOCAL || ip == V6_WIRE || ip == V6_MCAST
 }
 
 /// Whether `ip` is one of ours: `127.0.0.0/8`, `::1`, the link-local address or the
@@ -1073,15 +1108,23 @@ fn handle_frame(c: usize, raw: &[u8]) {
                     // its transport header may be another fragment's data; it goes to the
                     // stack as before)
                     let frag = frame.payload.len() >= 8 && u16::from_be_bytes([frame.payload[6], frame.payload[7]]) & 0x3fff != 0;
+                    *RX_META.lock() = (nic::INDEX[c], ip.ttl); // w27-m
                     if crate::nft::hooks(0) && !frag {
                         // w26-k: prerouting first (a NAT reply goes on to its container)
                         crate::fwd::input(ip.src_ip, ip.dst_ip, ip.protocol, ip.payload, nic::INDEX[c], ip.ttl);
                     } else {
                         handle_ip(ip.src_ip, ip.dst_ip, ip.protocol, ip.payload);
                     }
+                    *RX_META.lock() = (1, 64);
+                } else {
+                    // w27-m: multicast (groups the card joined) and broadcast
+                    let mask = crate::iface::iface(c).lock().subnet_mask();
+                    crate::mcnet::input4(c, &ip, my_ip, mask);
                 }
             }
         }
+        // w27-m: IPv6 on the link (multicast DNS, neighbour discovery, MLD)
+        EtherType::Unknown(crate::ip6::ETHERTYPE_IPV6) => crate::mcnet::input6(c, frame.src_mac, frame.payload),
         _ => {}
     }
 }
@@ -1257,12 +1300,10 @@ pub(crate) fn handle_ip(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: 
             let src_port = u16::from_be_bytes([p[0], p[1]]);
             let dst_port = u16::from_be_bytes([p[2], p[3]]);
             let len = (u16::from_be_bytes([p[4], p[5]]) as usize).clamp(8, p.len());
-            let mut stack = STACK.lock();
-            if let Some(u) = stack.udp.values_mut().find(|u| u.local_port == dst_port) {
-                if u.queue.len() < 64 {
-                    u.queue.push_back((src, src_port, p[8..len].to_vec(), arrival_stamp()));
-                }
-            }
+            // w27-m: the socket the scoring picks (address, device, peer, SO_REUSEPORT)
+            let (iif, ttl) = *RX_META.lock();
+            let rx = Rx { src, sport: src_port, data: p[8..len].to_vec(), stamp: arrival_stamp(), dst, iif, ttl, src6: None, dst6: None };
+            udp_deliver(rx, dst_port, false);
         }
         _ => {}
     }
@@ -1611,7 +1652,7 @@ pub fn listener_list() -> Vec<(u32, [u8; 4], u16, usize, usize)> {
 
 /// All UDP sockets: `(handle, port, bytes queued)`.
 pub fn udp_list() -> Vec<(u32, u16, usize)> {
-    STACK.lock().udp.iter().map(|(&id, u)| (id, u.local_port, u.queue.iter().map(|d| d.2.len()).sum())).collect()
+    STACK.lock().udp.iter().map(|(&id, u)| (id, u.local_port, u.queue.iter().map(|d| d.data.len()).sum())).collect()
 }
 
 /// Stops listener `id`: connections not yet accepted are reset.
@@ -1653,9 +1694,176 @@ pub fn udp_open(port: u16) -> Result<u32, i64> {
         port
     };
     let id = stack.alloc_id();
-    stack.udp.insert(id, UdpSock { local_port: port, queue: VecDeque::new(), hint: Hint::default() });
+    // w27-m: both families, as before the bind rules (lx-net's bind says what it takes)
+    let rule = crate::mcast::Sock { id, port, v4: true, v6: true, order: BIND_ORDER.fetch_add(1, Ordering::Relaxed), ..Default::default() };
+    stack.udp.insert(id, UdpSock { local_port: port, queue: VecDeque::new(), hint: Hint::default(), rule, mc: Default::default(), ttl: 0 });
     Ok(id)
 }
+
+// w27-m begin: UDP binds with SO_REUSEADDR / SO_REUSEPORT, multicast, datagram delivery
+/// Binds UDP socket `id` (`bind`): address `ip` (0.0.0.0 any), port `port` (0: keeps its
+/// port), families `v4`/`v6`, `SO_REUSEADDR`/`SO_REUSEPORT`, the binder `uid`, device `dev`.
+/// `EADDRINUSE` when it collides with another socket (`mcast::bind_conflict`).
+#[allow(clippy::too_many_arguments)]
+pub fn udp_bind(id: u32, ip: [u8; 4], port: u16, reuse_addr: bool, reuse_port: bool, v4: bool, v6: bool, uid: u32, dev: u32) -> Result<u16, i64> {
+    let mut stack = STACK.lock();
+    let cur = stack.udp.get(&id).ok_or(-9i64)?.local_port;
+    let port = if port == 0 { cur } else { port };
+    // (a bind again to the same address and port, after a sharing option changed, keeps its
+    // place in the unicast order)
+    let old = stack.udp.get(&id).map(|u| u.rule).filter(|r| r.port == port && r.ip == ip && r.order != 0 && cur == port);
+    let order = old.map_or_else(|| BIND_ORDER.fetch_add(1, Ordering::Relaxed), |r| r.order);
+    let new = crate::mcast::Sock { id, port, ip, v4, v6, dev, reuse_addr, reuse_port, uid, order, peer: None };
+    if stack.udp.iter().any(|(&o, u)| o != id && crate::mcast::bind_conflict(&u.rule, &new)) {
+        return Err(EADDRINUSE);
+    }
+    // (TCP's reservations of the port do not collide: another protocol)
+    let u = stack.udp.get_mut(&id).ok_or(-9i64)?;
+    let peer = u.rule.peer;
+    u.local_port = port;
+    u.rule = crate::mcast::Sock { peer, ..new };
+    Ok(port)
+}
+
+/// Joins (`join`) or leaves multicast group `g` on interface `ifindex` (0: the route's
+/// choice: the default card, `lo` without one) for UDP socket `id`: the interface used.
+pub fn udp_mcast(id: u32, g: crate::mcast::Group, ifindex: u32, by_addr: [u8; 4], join: bool) -> Result<u32, i64> {
+    let ns = crate::netns::cur();
+    let ifindex = if join || ifindex != 0 || by_addr != [0; 4] { crate::mcnet::pick_interface(ns, ifindex, by_addr, g)? } else { 0 };
+    let mut stack = STACK.lock();
+    let u = stack.udp.get_mut(&id).ok_or(-9i64)?;
+    let used = if join {
+        u.mc.join(ifindex, g)?;
+        ifindex
+    } else {
+        u.mc.leave(ifindex, g)?
+    };
+    drop(stack);
+    crate::mcnet::host_member(ns, used, g, join);
+    Ok(used)
+}
+
+/// Sets multicast option `kind` of UDP socket `id` (`MSG_NETS_UDP_SETOPT`).
+pub fn udp_setopt(id: u32, kind: u64, v: u64, v2: u64) -> Result<(), i64> {
+    let mut stack = STACK.lock();
+    let u = stack.udp.get_mut(&id).ok_or(-9i64)?;
+    match kind {
+        NETS_UOPT_MC_TTL => u.mc.ttl = v as u8,
+        NETS_UOPT_MC_LOOP => u.mc.loop4 = v != 0,
+        NETS_UOPT_MC_IF => {
+            u.mc.if4 = v as u32;
+            u.mc.if4_addr = (v2 as u32).to_le_bytes();
+        }
+        NETS_UOPT_MC_ALL => u.mc.all4 = v != 0,
+        NETS_UOPT_MC_HOPS6 => u.mc.hops6 = v as u8,
+        NETS_UOPT_MC_LOOP6 => u.mc.loop6 = v != 0,
+        NETS_UOPT_MC_IF6 => u.mc.if6 = v as u32,
+        NETS_UOPT_MC_ALL6 => u.mc.all6 = v != 0,
+        NETS_UOPT_PEER => u.rule.peer = (v != 0).then(|| (((v >> 16) as u32).to_le_bytes(), v as u16)),
+        NETS_UOPT_TTL => u.ttl = v as u8,
+        _ => return Err(-22),
+    }
+    Ok(())
+}
+
+/// Review 1: whether a UDP socket of the current stack has port `port`.
+pub fn udp_port_bound(port: u16) -> bool {
+    STACK.lock().udp.values().any(|u| u.rule.port == port)
+}
+
+/// Delivers received datagram `rx` for port `dport` to the current stack's sockets: a
+/// multicast or broadcast one (`multi`) to every socket the rules let in, a unicast one to
+/// the best (`mcast.rs`). Queues hold 64 datagrams each.
+pub fn udp_deliver(rx: Rx, dport: u16, multi: bool) {
+    let v6 = rx.src6.is_some() || is_v6(rx.dst);
+    let d = crate::mcast::Dgram { src: rx.src, sport: rx.sport, dst: rx.dst, dport, iif: rx.iif, v6 };
+    let mut stack = STACK.lock();
+    // (review 1: only the sockets on the port are looked at)
+    let socks: Vec<crate::mcast::Sock> = stack.udp.values().filter(|u| u.rule.port == dport).map(|u| u.rule).collect();
+    if socks.is_empty() {
+        return;
+    }
+    let ids: Vec<u32> = if multi {
+        let group = match rx.dst6 {
+            Some(g) => Some(crate::mcast::Group::V6(g)),
+            None if crate::mcast::is_mcast4(rx.dst) => Some(crate::mcast::Group::V4(rx.dst)),
+            None => None,
+        };
+        let udp = &stack.udp;
+        crate::mcast::mcast_receivers(&socks, &d, |id| match (group, udp.get(&id)) {
+            (Some(g), Some(u)) => u.mc.allows(rx.iif, g),
+            (None, Some(_)) => true,
+            _ => false,
+        })
+    } else {
+        crate::mcast::unicast_receiver(&socks, &d, crate::mcast::source_hash(rx.src, rx.sport)).into_iter().collect()
+    };
+    let n = ids.len();
+    let mut rx = Some(rx);
+    for (i, id) in ids.into_iter().enumerate() {
+        if let Some(u) = stack.udp.get_mut(&id) {
+            if u.queue.len() < 64 {
+                let r = if i + 1 == n { rx.take().unwrap() } else { rx.clone().unwrap() };
+                u.queue.push_back(r);
+            }
+        }
+    }
+}
+
+/// What a send of UDP socket `id` asked for beyond the destination (`MSG_NETS_UDP_SEND2`:
+/// `IP_PKTINFO`/`IPV6_PKTINFO` and `IP_TTL` control messages).
+#[derive(Clone, Copy, Default)]
+pub struct SendExt {
+    /// The real IPv6 destination on the link (`ip` is then [`V6_WIRE`]).
+    pub dst6: Option<[u8; 16]>,
+    /// The interface (0: none) and source address (0.0.0.0: none) asked for.
+    pub oif: u32,
+    pub src: [u8; 4],
+    /// TTL or hop limit (`None`: the socket's; review 2: 0 is a real hop limit).
+    pub ttl: Option<u8>,
+}
+
+/// [`udp_send`] with the extras of `x`; multicast and broadcast destinations go out of the
+/// interface the socket or the message chose and come back to local members
+/// (`IP_MULTICAST_LOOP`); IPv6 destinations on the link go out through `mcnet.rs`.
+pub fn udp_send_ext(id: u32, ip: [u8; 4], port: u16, data: &[u8], x: SendExt) -> Result<usize, i64> {
+    let (lport, hint, mc, ttl, bound) = match STACK.lock().udp.get(&id) {
+        Some(u) => (u.local_port, u.hint, u.mc.clone(), u.ttl, u.rule.ip),
+        None => return Err(-9),
+    };
+    // (review 1: a chosen source must be one of this namespace's addresses, as Linux's
+    // IP_PKTINFO: ENETUNREACH from its route lookup; lx-net checks too)
+    if x.src != [0; 4] && (is_v6(x.src) || !is_local(x.src)) {
+        return Err(ENETUNREACH);
+    }
+    if let Some(d6) = x.dst6 {
+        let oif = if x.oif != 0 { x.oif } else if hint.oif != 0 { hint.oif } else { mc.if6 };
+        let hops = if let Some(t) = x.ttl { t } else if d6[0] == 0xff { mc.hops6 } else if ttl != 0 { ttl } else { 64 };
+        return crate::mcnet::send_udp6(crate::netns::cur(), oif, d6, lport, port, data, hops, d6[0] == 0xff && mc.loop6).map(|()| data.len());
+    }
+    let bcast = ip == [255; 4] || crate::mcnet::is_directed_broadcast(ip);
+    if crate::mcast::is_mcast4(ip) || bcast {
+        let oif = if x.oif != 0 { x.oif } else if hint.oif != 0 { hint.oif } else { mc.if4 };
+        let src = if x.src != [0; 4] { x.src } else if bound != [0; 4] && !is_v6(bound) && !crate::mcast::is_mcast4(bound) { bound } else { mc.if4_addr };
+        let t = if let Some(t) = x.ttl { t } else if bcast { if ttl != 0 { ttl } else { 64 } } else { mc.ttl };
+        let lp = if bcast { true } else { mc.loop4 };
+        return crate::mcnet::send_udp4(crate::netns::cur(), oif, src, ip, lport, port, data, t, lp).map(|()| data.len());
+    }
+    if x.oif == 0 && x.src == [0; 4] {
+        return udp_send(id, ip, port, data);
+    }
+    // (a unicast datagram's IP_TTL is not applied: TTL 64, as all of net-server's packets)
+    if !reachable(ip) {
+        return Err(ENETUNREACH);
+    }
+    let h = Hint { src: if x.src != [0; 4] { x.src } else { hint.src }, oif: if x.oif != 0 { x.oif } else { hint.oif } };
+    let src = route_source(ip, h)?;
+    let mut buf = alloc::vec![0u8; 8 + data.len()];
+    let n = crate::net::udp::UdpPacket::serialize(lport, port, data, &mut buf).map_err(|_| -90i64)?;
+    send_ip_result(src, ip, h.oif, IpProtocol::Udp, &buf[..n])?;
+    Ok(data.len())
+}
+// w27-m end
 
 // ----------------------------------------------------------------------
 // ICMP sockets
@@ -1746,6 +1954,7 @@ pub fn udp_rebind(id: u32, port: u16) -> Result<(), i64> {
     if port != 0 {
         if let Some(u) = stack.udp.get_mut(&id) {
             u.local_port = port;
+            u.rule.port = port; // w27-m
         }
     }
     Ok(())
@@ -1777,6 +1986,10 @@ pub fn udp_port(id: u32) -> u16 {
 /// # Errors
 /// Returns `Err(ENETUNREACH)` if the network interface is down, or `Err(-90)` (`EMSGSIZE`) if serialization fails.
 pub fn udp_send(id: u32, ip: [u8; 4], port: u16, data: &[u8]) -> Result<usize, i64> {
+    // w27-m: multicast and broadcast: the socket's interface, TTL and loopback
+    if crate::mcast::is_mcast4(ip) || ip == [255; 4] || crate::mcnet::is_directed_broadcast(ip) {
+        return udp_send_ext(id, ip, port, data, SendExt::default());
+    }
     if !reachable(ip) {
         return Err(ENETUNREACH);
     }
@@ -1798,7 +2011,7 @@ pub fn udp_send(id: u32, ip: [u8; 4], port: u16, data: &[u8]) -> Result<usize, i
 ///
 /// # Returns
 /// `Some((src_ip, src_port, payload))` if a datagram is available, or `None` if the queue is empty.
-pub fn udp_recv(id: u32, peek: bool) -> Option<([u8; 4], u16, Vec<u8>, u64)> {
+pub fn udp_recv(id: u32, peek: bool) -> Option<Rx> {
     let mut stack = STACK.lock();
     let u = stack.udp.get_mut(&id)?;
     if peek {
@@ -1813,7 +2026,14 @@ pub fn udp_recv(id: u32, peek: bool) -> Option<([u8; 4], u16, Vec<u8>, u64)> {
 /// # Arguments
 /// * `id` - UDP socket identifier to close.
 pub fn udp_close(id: u32) {
-    STACK.lock().udp.remove(&id);
+    let u = STACK.lock().udp.remove(&id);
+    // w27-m: its memberships go with it
+    if let Some(u) = u {
+        let ns = crate::netns::cur();
+        for (ifindex, g) in u.mc.joined {
+            crate::mcnet::host_member(ns, ifindex, g, false);
+        }
+    }
 }
 
 /// Whether `id` names a listener.

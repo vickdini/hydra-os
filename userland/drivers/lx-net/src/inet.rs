@@ -49,6 +49,8 @@ const EAGAIN: i64 = -11;
 const EACCES: i64 = -13;
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
+/// w27-m review 1: `::1`.
+const V6_LOOPBACK16: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 const ENOTTY: i64 = -25;
 const EPIPE: i64 = -32;
 const ENOTSOCK: i64 = -88;
@@ -106,6 +108,27 @@ pub struct Sock {
     ns: u32,
     /// w23-r: what routing knows of it (not kept: made again after an lx-net restart).
     route: RouteState,
+    /// w27-m: where the last datagram came in (`IP_PKTINFO`, `IP_TTL`, an IPv6 source on
+    /// the link), the multicast groups joined (also kept in the options), the listen
+    /// backlog, and whether it is made again after a net-server restart.
+    rx_meta: Option<RxMeta>,
+    mc: Vec<crate::mcopt::Member>,
+    backlog: usize,
+    no_revive: bool,
+    /// Review 1: its last descriptor went ([`closed`]): never made again.
+    closed: bool,
+    /// Review 1: memberships a revival could not make yet (their interface not back):
+    /// tried again by [`revive_due`] until [`REJOIN_TICKS`] after the restart.
+    rejoin: Vec<crate::mcopt::Member>,
+}
+
+/// w27-m: where a datagram came in.
+#[derive(Clone, Copy, Debug)]
+struct RxMeta {
+    dst: [u8; 4],
+    iif: u32,
+    ttl: u8,
+    wire6: Option<([u8; 16], [u8; 16])>,
 }
 
 /// w23-r: a socket's routing state.
@@ -202,6 +225,7 @@ impl Sock {
     fn from_image(rec: u32, d: &[u8]) -> Option<Self> {
         let (r, rest) = InetRec::decode(d)?;
         let (opts, _) = Options::load(rest)?;
+        let opts_mc = opts.value(crate::mcopt::KEPT_LEVEL, crate::mcopt::KEPT_NAME).map(|v| v.to_vec()); // w27-m
         let h = |v: u32| (v != 0).then_some(v);
         let [icmp, listener, bind_id, tcp, udp] = r.handles.map(h);
         Some(Sock {
@@ -228,6 +252,12 @@ impl Sock {
             img: d.to_vec(),
             fp: None,
             route: RouteState::default(), // w23-r
+            rx_meta: None, // w27-m
+            mc: crate::mcopt::decode(opts_mc.as_deref().unwrap_or(&[])),
+            backlog: 128,
+            no_revive: false,
+            closed: false,
+            rejoin: Vec::new(),
         })
     }
 
@@ -269,6 +299,8 @@ pub fn restore(slot: u32, rec: u32, alive: bool) -> bool {
     let Some(mut s) = Sock::from_image(rec, &d) else { return false };
     if !alive {
         s.gen = u64::MAX;
+        GONES.fetch_add(1, Ordering::AcqRel);
+        REVIVE.store(true, Ordering::Release); // w27-m: made again once net-server answers
     }
     if !crate::obj::reserve(slot, LX_OBJ_KIND_INET) {
         return false;
@@ -310,6 +342,10 @@ impl Sock {
     /// Poll bits (`POLLIN 1`, `POLLOUT 4`, `POLLERR 8`, `POLLHUP 0x10`).
     fn poll_events(&self) -> u32 {
         if self.dead() {
+            // w27-m: one to be made again after a net-server restart shows nothing yet
+            if self.reviving() {
+                return if self.stream { 0 } else { 0x4 };
+            }
             return 0x19;
         }
         if let Some(id) = self.icmp {
@@ -336,6 +372,10 @@ impl Sock {
         let id = stack::udp_open_in(self.ns, self.bound_port)?;
         self.udp = Some(id);
         track(id, slot);
+        // w27-m: the multicast options set before the socket had a handle
+        if self.opts.generation() != 0 {
+            sync_mc(self, id);
+        }
         Ok(id)
     }
 
@@ -445,6 +485,7 @@ pub fn refresh(slot: u32, event: bool) {
 pub fn closed(slot: u32) {
     let Some(s) = SOCKS.lock().remove(&slot) else { return };
     let mut s = s.lock();
+    s.closed = true; // (review 1: a revival that took it before this must not make it again)
     {
         let mut m = HMAP.lock();
         for h in s.handles().into_iter().flatten() {
@@ -663,6 +704,466 @@ fn icmp_filter(s: &Sock) -> Option<alloc::boxed::Box<dyn Fn(&[u8]) -> bool>> {
     }
 }
 
+// w27-m begin: UDP binds, multicast options, receive details, revival after a net-server
+// restart (docs/net-discovery.md)
+const EPROTO: i64 = -71;
+const ENODEV: i64 = -19;
+const ENOPROTOOPT: i64 = -92;
+
+/// The address `addr` as the protocol words carry it.
+fn word_of(ip: [u8; 4]) -> u64 {
+    u32::from_le_bytes(ip) as u64
+}
+
+/// Binds UDP handle `id` of socket `s` to `ip:port` (0: keeps its port) with the socket's
+/// sharing options, families and device: the port.
+fn udp_bind_now(s: &mut Sock, id: u32, ip: [u8; 4], port: u16) -> Result<u16, i64> {
+    let ra = s.opts.flag(1, 2);
+    let rp = s.opts.flag(1, 15);
+    let (v4, v6) = families(s, ip);
+    let dev = out_dev(s).unwrap_or(0);
+    stack::udp_bind(id, ip, port, ra, rp, v4, v6, s.uid, dev)
+}
+
+/// Pushes the socket's multicast options (and its connected peer) to net-server's UDP
+/// handle `id`.
+fn sync_mc(s: &Sock, id: u32) {
+    use crate::mcopt::*;
+    let int = |l: u32, n: u32, d: i32| s.opts.value(l, n).and_then(|v| v.get(..4)).map_or(d, |b| i32::from_le_bytes(b.try_into().unwrap()));
+    let ttl = int(0, IP_MULTICAST_TTL, 1).clamp(0, 255) as u64;
+    let _ = stack::udp_setopt(id, NETS_UOPT_MC_TTL, ttl, 0);
+    let _ = stack::udp_setopt(id, NETS_UOPT_MC_LOOP, (int(0, IP_MULTICAST_LOOP, 1) != 0) as u64, 0);
+    let _ = stack::udp_setopt(id, NETS_UOPT_MC_ALL, (int(0, IP_MULTICAST_ALL, 1) != 0) as u64, 0);
+    let (if_addr, if_index) = s.opts.value(KEPT_LEVEL, 2).filter(|v| v.len() == 8).map_or(([0; 4], 0), |v| (v[..4].try_into().unwrap(), u32::from_le_bytes(v[4..8].try_into().unwrap())));
+    let _ = stack::udp_setopt(id, NETS_UOPT_MC_IF, if_index as u64, word_of(if_addr));
+    if s.v6 {
+        let _ = stack::udp_setopt(id, NETS_UOPT_MC_HOPS6, int(41, IPV6_MULTICAST_HOPS, 1).clamp(0, 255) as u64, 0);
+        let _ = stack::udp_setopt(id, NETS_UOPT_MC_LOOP6, (int(41, IPV6_MULTICAST_LOOP, 1) != 0) as u64, 0);
+        let _ = stack::udp_setopt(id, NETS_UOPT_MC_ALL6, (int(41, IPV6_MULTICAST_ALL, 1) != 0) as u64, 0);
+        let _ = stack::udp_setopt(id, NETS_UOPT_MC_IF6, int(41, IPV6_MULTICAST_IF, 0) as u32 as u64, 0);
+    }
+    let peer = s.peer.map_or(0, |(ip, port)| word_of(ip) << 16 | port as u64);
+    let _ = stack::udp_setopt(id, NETS_UOPT_PEER, peer, 0);
+}
+
+/// Whether interface `index` exists in namespace `ns`.
+fn if_exists(ns: u32, index: u32) -> Result<bool, i64> {
+    Ok(index == 1 || stack::iflist_checked(ns)?.iter().any(|i| i.index == index))
+}
+
+/// The multicast options (`IP_ADD_MEMBERSHIP` ... `IPV6_MULTICAST_*`, `MCAST_*_GROUP`) of
+/// `setsockopt`: `None` for every other option (and those the generic code validates
+/// first: their value goes to net-server afterwards, [`mc_after_set`]).
+fn mc_setsockopt(s: &mut Sock, slot: u32, level: u32, name: u32, val: &[u8]) -> Option<i64> {
+    use crate::mcopt::*;
+    let membership = matches!((level, name), (0, IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP | MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP) | (41, IPV6_ADD_MEMBERSHIP | IPV6_DROP_MEMBERSHIP | MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP));
+    if membership {
+        if level == 41 && !s.v6 {
+            return None; // (ENOPROTOOPT: an IPv4 socket)
+        }
+        if s.stream {
+            return Some(EPROTO);
+        }
+        let parsed = match (level, name) {
+            (0, IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP) => mreq4(val).and_then(|(g, a, i)| if is_mcast4(g) { Ok((Group::V4(g), i, a)) } else { Err(EINVAL) }),
+            (_, MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP) => group_req(val, level == 41).map(|(g, i)| (g, i, [0; 4])),
+            _ => mreq6(val).map(|(g, i)| (Group::V6(g), i, [0; 4])),
+        };
+        let (g, ifindex, addr) = match parsed {
+            Ok(x) => x,
+            Err(e) => return Some(e),
+        };
+        let join = matches!(name, IP_ADD_MEMBERSHIP | IPV6_ADD_MEMBERSHIP | MCAST_JOIN_GROUP);
+        match g {
+            Group::V4(a) if !is_mcast4(a) => return Some(EINVAL),
+            Group::V6(a) if a[0] != 0xff => return Some(EINVAL),
+            _ => {}
+        }
+        if s.icmp.is_some() {
+            return Some(0); // (ping and raw sockets: accepted, nothing received by group)
+        }
+        if s.dead() {
+            return Some(stack::ENETDOWN);
+        }
+        let id = match s.udp_id(slot) {
+            Ok(id) => id,
+            Err(e) => return Some(e),
+        };
+        let r = match g {
+            Group::V4(a) => stack::udp_mcast4(id, join, a, ifindex, addr),
+            Group::V6(a) => stack::udp_mcast6(id, join, a, ifindex),
+        };
+        return Some(match r {
+            Ok(used) => {
+                if join {
+                    s.mc.push(Member { group: g, ifindex: used });
+                } else if let Some(i) = s.mc.iter().position(|m| m.group == g && m.ifindex == used) {
+                    s.mc.remove(i);
+                }
+                let b = encode(&s.mc);
+                s.opts.put(KEPT_LEVEL, KEPT_NAME, &b);
+                0
+            }
+            Err(e) => e,
+        });
+    }
+    match (level, name) {
+        (0, IP_MULTICAST_IF) => {
+            if s.stream {
+                return Some(EINVAL);
+            }
+            let (a, i) = match mc_if4(val) {
+                Ok(x) => x,
+                Err(e) => return Some(e),
+            };
+            if a != [0; 4] || i != 0 {
+                let ok = if i != 0 { if_exists(s.ns, i) } else { Ok(stack::is_local_in(s.ns, a)) };
+                match ok {
+                    Ok(true) => {}
+                    Ok(false) => return Some(EADDRNOTAVAIL),
+                    Err(e) => return Some(e),
+                }
+            }
+            s.opts.put(0, IP_MULTICAST_IF, &a);
+            let mut k = a.to_vec();
+            k.extend_from_slice(&i.to_le_bytes());
+            s.opts.put(KEPT_LEVEL, 2, &k);
+            if let (Some(id), false) = (s.udp, s.dead()) {
+                let _ = stack::udp_setopt(id, NETS_UOPT_MC_IF, i as u64, word_of(a));
+            }
+            Some(0)
+        }
+        (41, IPV6_MULTICAST_IF) if s.v6 => {
+            if s.stream {
+                return Some(ENOPROTOOPT);
+            }
+            if val.len() < 4 {
+                return Some(EINVAL);
+            }
+            let i = u32::from_le_bytes(val[..4].try_into().unwrap());
+            if i != 0 {
+                match if_exists(s.ns, i) {
+                    Ok(true) => {}
+                    Ok(false) => return Some(ENODEV),
+                    Err(e) => return Some(e),
+                }
+            }
+            s.opts.put(41, IPV6_MULTICAST_IF, &i.to_le_bytes());
+            if let (Some(id), false) = (s.udp, s.dead()) {
+                let _ = stack::udp_setopt(id, NETS_UOPT_MC_IF6, i as u64, 0);
+            }
+            Some(0)
+        }
+        (41, IPV6_MULTICAST_LOOP) if s.v6 => {
+            // (a TCP socket takes it too, as Linux)
+            match val.get(..4).map(|b| i32::from_le_bytes(b.try_into().unwrap())) {
+                Some(v @ (0 | 1)) => {
+                    s.opts.put(41, IPV6_MULTICAST_LOOP, &v.to_le_bytes());
+                    if let (Some(id), false) = (s.udp, s.dead()) {
+                        let _ = stack::udp_setopt(id, NETS_UOPT_MC_LOOP6, v as u64, 0);
+                    }
+                    Some(0)
+                }
+                _ => Some(EINVAL),
+            }
+        }
+        (41, IPV6_MULTICAST_HOPS) if s.v6 && s.stream => Some(ENOPROTOOPT),
+        (0, IP_MULTICAST_TTL) if s.stream => Some(EINVAL),
+        _ => None,
+    }
+}
+
+/// After the generic code set option `level`/`name`: multicast values go to net-server; a
+/// device or sharing option of a bound UDP socket binds it again (same port).
+fn mc_after_set(s: &mut Sock, level: u32, name: u32) {
+    use crate::mcopt::*;
+    let Some(id) = s.udp else { return };
+    if s.dead() {
+        return;
+    }
+    if matches!((level, name), (0, IP_MULTICAST_TTL | IP_MULTICAST_LOOP | IP_MULTICAST_ALL) | (41, IPV6_MULTICAST_HOPS | IPV6_MULTICAST_ALL)) {
+        sync_mc(s, id);
+    }
+    // (SO_REUSEADDR / SO_REUSEPORT after the bind count too, as on Linux: avahi-daemon
+    // sets them only once its bind went through; SO_BINDTODEVICE)
+    if matches!((level, name), (1, 2 | 15 | 25)) && s.udp_used {
+        let (ip, port) = (s.bound_ip, s.bound_port);
+        let _ = udp_bind_now(s, id, ip, port);
+    }
+}
+
+/// The control messages of a received datagram (`IP_PKTINFO`, `IP_TTL`; on an IPv6 socket
+/// `IPV6_PKTINFO`, `IPV6_HOPLIMIT` for IPv6 datagrams and the IPv4 ones for IPv4 datagrams,
+/// as Linux's `udpv6_recvmsg`).
+fn rx_cmsgs(s: &Sock) -> Vec<u8> {
+    use crate::mcopt::*;
+    let Some(m) = s.rx_meta else { return Vec::new() };
+    let mut out = Vec::new();
+    let is6 = m.wire6.is_some() || stack::is_v6(m.dst);
+    if !is6 {
+        if s.opts.flag(0, IP_PKTINFO) {
+            // (spec_dst: the address a reply comes from: the interface's for a group or a
+            // broadcast, else the destination)
+            let multi = is_mcast4(m.dst) || m.dst == [255; 4] || m.dst[3] == 255;
+            let spec = if !multi {
+                m.dst
+            } else if m.iif == 1 {
+                [127, 0, 0, 1]
+            } else {
+                stack::iflist(s.ns).into_iter().find(|i| i.index == m.iif).and_then(|i| i.addrs.first().map(|a| a.0)).unwrap_or([0; 4])
+            };
+            out.extend_from_slice(&pktinfo4(m.iif, spec, m.dst));
+        }
+        if s.opts.flag(0, 12) {
+            out.extend_from_slice(&cmsg_int(0, IP_TTL, m.ttl as i32));
+        }
+        return out;
+    }
+    if s.opts.flag(41, IPV6_RECVPKTINFO) {
+        let dst = match m.wire6 {
+            Some((_, d)) => d,
+            None if m.dst == stack::V6_LOOPBACK => {
+                let mut a = [0u8; 16];
+                a[15] = 1;
+                a
+            }
+            None => stack::link_local6().unwrap_or([0; 16]),
+        };
+        out.extend_from_slice(&pktinfo6(dst, m.iif));
+    }
+    if s.opts.flag(41, 51) {
+        out.extend_from_slice(&cmsg_int(41, IPV6_HOPLIMIT, m.ttl as i32));
+    }
+    out
+}
+
+/// The `sockaddr` of a datagram's source `ip:port` (an IPv6 one on the link: its 16 bytes
+/// and scope).
+fn src_sockaddr(s: &Sock, ip: [u8; 4], port: u16) -> Vec<u8> {
+    if let (true, Some(RxMeta { wire6: Some((src, _)), iif, .. })) = (ip == stack::V6_WIRE, s.rx_meta) {
+        return crate::mcopt::sa6_bytes(src, port, iif);
+    }
+    sockaddr_bytes(ip, port, s.v6)
+}
+
+/// A send's IPv6 destination on the link (link-local or multicast) when `read_sockaddr`
+/// refused it: `(V6_WIRE, port)` and the send extras.
+fn wire_dest(cx: &Cx, ptr: u64, len: u64) -> Option<(([u8; 4], u16), stack::SendExt)> {
+    let raw = cx.copy_in(ptr, (len as usize).min(28)).ok()?;
+    let (a, port, scope) = crate::mcopt::sa6_link(&raw)?;
+    Some(((stack::V6_WIRE, port), stack::SendExt { dst6: Some(a), oif: scope, ..Default::default() }))
+}
+
+/// Pending revival: net-server went away and its sockets are to be made again.
+static REVIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// net-server went away (lx-net's notification): its sockets are made again once the new
+/// one answers ([`revive_due`]).
+pub fn net_gone() {
+    GONES.fetch_add(1, Ordering::AcqRel);
+    REVIVE.store(true, Ordering::Release);
+}
+
+/// Review 1: how many times net-server went away (a revival round clears [`REVIVE`] only
+/// if none came during it).
+static GONES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Review 1: when sockets with memberships still to make again were found (ticks; 0 none).
+static REJOIN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// How long a revival keeps trying memberships whose interface is not back (ticks: 30 s).
+const REJOIN_TICKS: u64 = 3000;
+
+/// Review 2: when [`rejoin_due`] last tried (ticks): it tries about once a second, not on
+/// every pass of the main loop (one request per pending membership).
+static REJOIN_LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Review 2: how often [`rejoin_due`] tries (ticks: 1 s).
+const REJOIN_EVERY: u64 = 100;
+
+impl Sock {
+    /// Whether a net-server restart makes it again: listening and bound TCP sockets, UDP
+    /// and ICMP sockets (a TCP connection is gone: its peer saw it reset).
+    fn revivable(&self) -> bool {
+        !self.closed && !self.no_revive && (self.handles().iter().all(Option::is_none) && self.stream || self.listener.is_some() || (self.bind_id.is_some() && self.tcp.is_none()) || (!self.stream && self.icmp.is_none() && !(self.raw && self.icmp.is_none())) || self.icmp.is_some())
+    }
+
+    /// Dead but waiting to be made again (calls wait, polls see nothing yet).
+    fn reviving(&self) -> bool {
+        self.dead() && self.revivable() && REVIVE.load(Ordering::Acquire)
+    }
+
+    /// Makes the socket again under the current net-server (same addresses, ports,
+    /// options, memberships): `false` when it cannot be (it stays dead).
+    fn revive(&mut self, slot: u32) -> bool {
+        let old: Vec<u32> = self.handles().into_iter().flatten().collect();
+        {
+            let mut m = HMAP.lock();
+            for h in old {
+                if m.get(&h) == Some(&slot) {
+                    m.remove(&h);
+                }
+            }
+        }
+        let (icmp, listener, bind_id, udp) = (self.icmp, self.listener, self.bind_id, self.udp);
+        self.icmp = None;
+        self.listener = None;
+        self.bind_id = None;
+        self.tcp = None;
+        self.udp = None;
+        self.gen = stack::gen();
+        self.route = RouteState::default();
+        let ns = self.ns;
+        if self.stream && listener.is_none() && bind_id.is_none() {
+            return true; // (never bound nor connected: nothing to make)
+        }
+        if icmp.is_some() {
+            let h = stack::icmp_open_in(ns, self.raw, self.v6);
+            if h == 0 {
+                return false;
+            }
+            self.icmp = Some(h);
+            track(h, slot);
+            return true;
+        }
+        if listener.is_some() || bind_id.is_some() {
+            let (v4, v6) = families(self, self.bound_ip);
+            let (ra, rp) = (self.opts.flag(1, 2), self.opts.flag(1, 15));
+            let Ok((b, port)) = stack::tcp_bind_in(ns, self.bound_ip, self.bound_port, ra, rp, v4, v6) else { return false };
+            self.bind_id = Some(b);
+            self.bound_port = port;
+            track(b, slot);
+            if listener.is_some() {
+                let Ok(l) = stack::tcp_listen(b, self.backlog) else { return false };
+                self.listener = Some(l);
+                track(l, slot);
+            }
+            return true;
+        }
+        if udp.is_some() || !self.stream {
+            let port = if self.udp_used { self.bound_port } else { 0 };
+            let Ok(h) = stack::udp_open_in(ns, 0) else { return false };
+            self.udp = Some(h);
+            track(h, slot);
+            if self.udp_used {
+                let ip = self.bound_ip;
+                match udp_bind_now(self, h, ip, port) {
+                    Ok(p) => self.bound_port = p,
+                    Err(_) => return false,
+                }
+            }
+            sync_mc(self, h);
+            // (review 1: a join that fails, its interface not back yet, is tried again)
+            self.rejoin = self.mc.iter().copied().filter(|m| !rejoin_one(h, m)).collect();
+            let _ = sync_hint(self, h);
+            return true;
+        }
+        false
+    }
+}
+
+/// After a net-server restart, once the new one answers: every socket that can be is made
+/// again (`cupsd`'s listeners, `avahi-daemon`'s multicast sockets), the others stay dead;
+/// their waiters are tried again. Called by the main thread.
+pub fn revive_due() {
+    if REJOIN.load(Ordering::Acquire) != 0 {
+        let now = hydra_rt::sys::uptime_ticks();
+        if now.saturating_sub(REJOIN_LAST.load(Ordering::Acquire)) >= REJOIN_EVERY {
+            REJOIN_LAST.store(now, Ordering::Release);
+            rejoin_due();
+        }
+    }
+    if !REVIVE.load(Ordering::Acquire) || !stack::up() {
+        return;
+    }
+    // (review 1: REVIVE stays set while the round runs: the sockets not reached yet wait
+    // instead of failing; it is cleared after, unless net-server went away again meanwhile)
+    let gones = GONES.load(Ordering::Acquire);
+    let socks: Vec<(u32, Arc<YLock<Sock>>)> = SOCKS.lock().iter().map(|(&k, v)| (k, v.clone())).collect();
+    let (mut ok, mut failed, mut waiting) = (0, 0, 0);
+    let mut slots = Vec::new();
+    for (slot, s) in socks {
+        let mut g = s.lock();
+        if !g.dead() || !g.revivable() {
+            continue;
+        }
+        if g.revive(slot) {
+            ok += 1;
+            if !g.rejoin.is_empty() {
+                waiting += 1;
+            }
+        } else {
+            g.no_revive = true;
+            g.gen = u64::MAX;
+            failed += 1;
+        }
+        drop(g);
+        slots.push(slot);
+    }
+    if GONES.load(Ordering::Acquire) == gones {
+        REVIVE.store(false, Ordering::Release);
+    }
+    if waiting > 0 {
+        // (review 2: every restart starts its own 30 s, a second one soon after included)
+        REJOIN.store(hydra_rt::sys::uptime_ticks().max(1), Ordering::Release);
+    }
+    if ok + failed > 0 {
+        hydra_rt::println!("[lx-net] net-server restarted: {} sockets made again, {} could not be, {} waiting for an interface to join their groups", ok, failed, waiting);
+    }
+    for slot in slots {
+        crate::socket::poke(slot);
+        refresh(slot, true);
+    }
+}
+
+/// Joins `m` again on UDP handle `h`: whether it holds (made, or there already).
+fn rejoin_one(h: u32, m: &crate::mcopt::Member) -> bool {
+    let r = match m.group {
+        crate::mcopt::Group::V4(a) => stack::udp_mcast4(h, true, a, m.ifindex, [0; 4]),
+        crate::mcopt::Group::V6(a) => stack::udp_mcast6(h, true, a, m.ifindex),
+    };
+    matches!(r, Ok(_) | Err(-98)) // (-98: EADDRINUSE, joined already)
+}
+
+/// Review 1: tries the memberships a revival could not make again; after [`REJOIN_TICKS`]
+/// the sockets still missing some count as not made again (logged).
+fn rejoin_due() {
+    let since = REJOIN.load(Ordering::Acquire);
+    let late = hydra_rt::sys::uptime_ticks().saturating_sub(since) > REJOIN_TICKS;
+    let socks: Vec<Arc<YLock<Sock>>> = SOCKS.lock().values().cloned().collect();
+    let (mut left, mut lost) = (0, 0);
+    for s in socks {
+        let mut g = s.lock();
+        if g.rejoin.is_empty() || g.closed {
+            continue;
+        }
+        let h = match g.udp {
+            Some(h) if !g.dead() => h,
+            _ => {
+                g.rejoin.clear();
+                continue;
+            }
+        };
+        let pending = core::mem::take(&mut g.rejoin);
+        g.rejoin = pending.into_iter().filter(|m| !rejoin_one(h, m)).collect();
+        if !g.rejoin.is_empty() {
+            if late {
+                g.rejoin.clear();
+                lost += 1;
+            } else {
+                left += 1;
+            }
+        }
+    }
+    if lost > 0 {
+        hydra_rt::println!("[lx-net] net-server restarted: {} sockets could not join their groups again", lost);
+    }
+    if left == 0 {
+        REJOIN.store(0, Ordering::Release);
+    }
+}
+// w27-m end
+
 // ----------------------------------------------------------------------
 // socket()
 // ----------------------------------------------------------------------
@@ -724,6 +1225,12 @@ pub fn socket(cx: &Cx) -> i64 {
         fp: None,
         ns: ns_of(cx), // wave13 GFX
         route: RouteState::default(), // w23-r
+        rx_meta: None, // w27-m
+        mc: Vec::new(),
+        backlog: 128,
+        no_revive: false,
+        closed: false,
+        rejoin: Vec::new(),
     };
     if let Some(h) = sock.icmp {
         track(h, slot);
@@ -772,16 +1279,24 @@ pub fn call(cx: &Cx, prog: &mut Prog) -> Out {
         50 => listen(&sock, slot, a[1]),
         43 | 288 => return accept(cx, &sock, prog),
         44 => {
+            let mut ext = stack::SendExt::default();
             let dest = if a[4] != 0 {
-                let v6 = sock.lock().v6;
+                let (v6, stream) = { let s = sock.lock(); (s.v6, s.stream) };
                 match read_sockaddr(cx, a[4], a[5], v6) {
                     Ok(d) => d.map(|(ip, port)| (connect_target(&sock.lock(), ip), port)),
-                    Err(e) => return Out::Done(e),
+                    // w27-m: IPv6 link-local and multicast destinations
+                    Err(e) => match (v6 && !stream).then(|| wire_dest(cx, a[4], a[5])).flatten() {
+                        Some((d, x)) => {
+                            ext = x;
+                            Some(d)
+                        }
+                        None => return Out::Done(e),
+                    },
                 }
             } else {
                 None
             };
-            return send(cx, &sock, slot, &[(a[1], a[2])], a[3], dest, prog);
+            return send(cx, &sock, slot, &[(a[1], a[2])], a[3], dest, ext, prog);
         }
         45 => {
             let peek_len = a[2] as usize;
@@ -792,7 +1307,17 @@ pub fn call(cx: &Cx, prog: &mut Prog) -> Out {
                     }
                     if let Some((ip, port)) = src {
                         let v6 = sock.lock().v6;
-                        let _ = write_sockaddr(cx, a[4], a[5], ip, port, v6);
+                        if ip == stack::V6_WIRE && a[4] != 0 {
+                            // w27-m: an IPv6 source on the link
+                            let sa = src_sockaddr(&sock.lock(), ip, port);
+                            if let Ok(b) = cx.copy_in(a[5], 4) {
+                                let l = (u32::from_le_bytes(b[..4].try_into().unwrap()) as usize).min(sa.len());
+                                let _ = cx.copy_out_any(a[4], &sa[..l]);
+                                let _ = cx.copy_out(a[5], &(sa.len() as u32).to_le_bytes());
+                            }
+                        } else {
+                            let _ = write_sockaddr(cx, a[4], a[5], ip, port, v6);
+                        }
                     }
                     Out::Done(data.len() as i64)
                 }
@@ -867,7 +1392,7 @@ pub fn call(cx: &Cx, prog: &mut Prog) -> Out {
             r
         }
         51 | 52 => names(cx, &sock, cx.nr),
-        54 => setsockopt(cx, &sock),
+        54 => setsockopt(cx, &sock, slot),
         55 => getsockopt(cx, &sock),
         // read, write, readv, writev, ioctl on the socket
         0 => {
@@ -880,7 +1405,7 @@ pub fn call(cx: &Cx, prog: &mut Prog) -> Out {
                 Err(e) => Out::Done(e),
             };
         }
-        1 => return send(cx, &sock, slot, &[(a[1], a[2])], 0, None, prog),
+        1 => return send(cx, &sock, slot, &[(a[1], a[2])], 0, None, Default::default(), prog),
         19 => {
             let segs = match read_iovecs(cx, a[1], a[2]) {
                 Ok(v) => v,
@@ -901,7 +1426,7 @@ pub fn call(cx: &Cx, prog: &mut Prog) -> Out {
                 Ok(v) => v,
                 Err(e) => return Out::Done(e),
             };
-            return send(cx, &sock, slot, &segs, 0, None, prog);
+            return send(cx, &sock, slot, &segs, 0, None, Default::default(), prog);
         }
         16 => ioctl(cx, &sock),
         _ => ENOTSOCK,
@@ -979,11 +1504,15 @@ fn connect(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, addr: u64, len: u64, pro
             return Out::Done(0);
         }
         if !s.stream {
-            if let Err(e) = s.udp_id(slot) {
-                return Out::Done(e);
-            }
+            let id = match s.udp_id(slot) {
+                Ok(id) => id,
+                Err(e) => return Out::Done(e),
+            };
             s.udp_used = true;
             s.peer = dest;
+            // w27-m: net-server delivers to a connected socket only from its peer
+            let peer = dest.map_or(0, |(ip, port)| word_of(ip) << 16 | port as u64);
+            let _ = stack::udp_setopt(id, NETS_UOPT_PEER, peer, 0);
             return Out::Done(0);
         }
         if s.listener.is_some() {
@@ -1082,7 +1611,8 @@ fn bind(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32) -> i64 {
             if s.stream && landlock(cx, port, BIND_TCP).is_err() {
                 return EACCES;
             }
-            if ip != [0; 4] && !stack::is_local_in(s.ns, ip) {
+            // (w27-m: a datagram socket may bind a multicast group's address, as mDNS programs do)
+            if ip != [0; 4] && !stack::is_local_in(s.ns, ip) && !(!s.stream && crate::mcopt::is_mcast4(ip)) {
                 return EADDRNOTAVAIL;
             }
             if port != 0 && port < 1024 && !cap_over(cx, CAP_NET_BIND_SERVICE, s.ns) { // wave16 GS
@@ -1105,23 +1635,20 @@ fn bind(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32) -> i64 {
                     }
                     Err(e) => e,
                 }
-            } else if let (Some(id), false) = (s.udp, s.udp_used) {
-                match stack::udp_rebind(id, port) {
-                    Ok(()) => {
-                        s.udp_used = true;
-                        s.bound_ip = ip;
-                        0
-                    }
-                    Err(e) => e,
-                }
-            } else if s.udp.is_some() {
+            } else if s.udp.is_some() && s.udp_used {
                 EINVAL
             } else {
-                match stack::udp_open_in(s.ns, port) {
-                    Ok(id) => {
-                        s.udp = Some(id);
-                        track(id, slot);
+                // w27-m: with Linux's sharing rules (SO_REUSEADDR, SO_REUSEPORT, families,
+                // addresses, devices): several sockets on 5353, IPv4 and IPv6 apart
+                let id = match s.udp_id(slot) {
+                    Ok(id) => id,
+                    Err(e) => return e,
+                };
+                match udp_bind_now(&mut s, id, ip, port) {
+                    Ok(p) => {
+                        s.udp_used = true;
                         s.bound_ip = ip;
+                        s.bound_port = p;
                         0
                     }
                     Err(e) => e,
@@ -1147,6 +1674,7 @@ fn listen(sock: &Arc<YLock<Sock>>, slot: u32, backlog: u64) -> i64 {
     }
     let b = backlog as i32;
     let backlog = if !(0..=4096).contains(&b) { 4096 } else { b as usize };
+    s.backlog = backlog; // w27-m: for a listener made again after a restart
     if let Some(id) = s.listener {
         stack::tcp_set_backlog(id, backlog);
         return 0;
@@ -1191,6 +1719,10 @@ fn accept(cx: &Cx, sock: &Arc<YLock<Sock>>, prog: &mut Prog) -> Out {
         }
     };
     if dead {
+        // w27-m: a listener made again after a net-server restart: wait for it
+        if sock.lock().reviving() {
+            return if cx.nonblock() { Out::Done(EAGAIN) } else { prog.wait(timeout) };
+        }
         return Out::Done(stack::ENETDOWN);
     }
     let snap = stack::word_raw(lid);
@@ -1232,6 +1764,12 @@ fn accept(cx: &Cx, sock: &Arc<YLock<Sock>>, prog: &mut Prog) -> Out {
         fp: None,
         ns: listener_ns, // wave13 GFX
         route: RouteState::default(), // w23-r
+        rx_meta: None, // w27-m
+        mc: Vec::new(),
+        backlog: 128,
+        no_revive: false,
+        closed: false,
+        rejoin: Vec::new(),
     };
     track(cid, slot);
     let bits = conn.poll_events();
@@ -1259,7 +1797,7 @@ fn accept(cx: &Cx, sock: &Arc<YLock<Sock>>, prog: &mut Prog) -> Out {
 
 /// Sends the bytes at `segs` (TCP: as much as fits, waiting for room unless non-blocking;
 /// UDP and ICMP: one datagram).
-fn send(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, segs: &[(u64, u64)], flags: u64, dest: Option<([u8; 4], u16)>, prog: &mut Prog) -> Out {
+fn send(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, segs: &[(u64, u64)], flags: u64, dest: Option<([u8; 4], u16)>, ext: stack::SendExt, prog: &mut Prog) -> Out {
     let total: usize = segs.iter().map(|s| s.1 as usize).sum();
     let icmp = {
         let mut s = sock.lock();
@@ -1348,7 +1886,22 @@ fn send(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, segs: &[(u64, u64)], flags:
         Some(d) => d,
         None => return Out::Done(EDESTADDRREQ),
     };
+    // w27-m: a broadcast needs SO_BROADCAST (Linux: EACCES)
+    if ip[3] == 255 && !sock.lock().opts.flag(1, 6) {
+        let ns = sock.lock().ns;
+        let directed = ip == [255; 4]
+            || stack::iflist(ns).iter().any(|i| {
+                i.addrs.iter().any(|&(a, p)| p > 0 && p < 31 && (u32::from_be_bytes(a) | (u32::MAX >> p)) == u32::from_be_bytes(ip))
+            });
+        if directed {
+            return Out::Done(EACCES);
+        }
+    }
     if dead {
+        // (w27-m: one made again after a net-server restart waits for it)
+        if sock.lock().reviving() {
+            return Out::Done(if nonblock { EAGAIN } else { stack::ENETDOWN });
+        }
         return Out::Done(stack::ENETDOWN);
     }
     let id = {
@@ -1368,8 +1921,17 @@ fn send(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, segs: &[(u64, u64)], flags:
         Ok(d) => d,
         Err(e) => return Out::Done(e),
     };
+    // (review 1: sent with the socket locked and its handle checked: a revival after a
+    // net-server restart may have swapped it meanwhile)
+    let g = sock.lock();
+    if g.dead() || g.udp != Some(id) {
+        return Out::Done(if nonblock { EAGAIN } else { stack::ENETDOWN });
+    }
     crate::socket::resend_safe(cx, false); // wave8 GX2: the datagram goes now
-    Out::Done(match stack::udp_send(id, ip, port, &data) {
+    // w27-m: IPv6 on the link, IP_PKTINFO / IPV6_PKTINFO, a TTL for this datagram
+    let r = if ext == stack::SendExt::default() { stack::udp_send(id, ip, port, &data) } else { stack::udp_send2(id, ip, port, &data, ext) };
+    drop(g);
+    Out::Done(match r {
         Ok(n) => n as i64,
         Err(e) => e,
     })
@@ -1443,20 +2005,34 @@ fn recv(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, cap: usize, flags: u64, pro
         };
     }
     if dead {
+        // w27-m: made again after a net-server restart: wait for it
+        if sock.lock().reviving() {
+            return wait();
+        }
         return Err(stack::ENETDOWN);
     }
-    let id = sock.lock().udp_id(slot)?;
+    // (review 1: the socket stays locked over the request: a net-server restart's revival
+    // cannot swap its handle in between, so a handle of the old instance never reaches the
+    // new one, where its number may be another socket's)
+    let mut s = sock.lock();
+    if s.dead() {
+        return if s.reviving() { wait() } else { Err(stack::ENETDOWN) };
+    }
+    let id = s.udp_id(slot)?;
     let snap = stack::word_raw(id);
     prog.wait_on = Some((id, snap));
     if !peek {
         crate::socket::resend_safe(cx, false); // wave8 GX2: the datagram is taken now
     }
-    match stack::udp_recv(id, peek) {
-        Some((ip, port, mut data, whole, arrived)) => {
-            sock.lock().rx_stamp = Some(arrived);
-            let trunc = whole > cap;
+    match stack::udp_recv2(id, peek) {
+        Some(rx) => {
+            s.rx_stamp = Some(rx.stamp);
+            // w27-m: where it came in (control messages, IPv6 sources on the link)
+            s.rx_meta = Some(RxMeta { dst: rx.dst, iif: rx.iif, ttl: rx.ttl, wire6: rx.wire6 });
+            let trunc = rx.whole > cap;
+            let mut data = rx.data;
             data.truncate(cap);
-            Ok(Some((data, Some((ip, port)), trunc)))
+            Ok(Some((data, Some((rx.src, rx.sport)), trunc)))
         }
         None => wait(),
     }
@@ -1470,20 +2046,69 @@ fn sendmsg(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, msg: u64, flags: u64, pr
         Err(e) => return Out::Done(e),
     };
     let (name, namelen, iov, iovlen) = (Cx::u64_at(&hdr, 0), u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as u64, Cx::u64_at(&hdr, 16), Cx::u64_at(&hdr, 24));
-    let v6 = sock.lock().v6;
+    let (v6, stream) = {
+        let s = sock.lock();
+        (s.v6, s.stream)
+    };
+    let mut ext = stack::SendExt::default();
     let dest = if name != 0 {
         match read_sockaddr(cx, name, namelen, v6) {
             Ok(d) => d.map(|(ip, port)| (connect_target(&sock.lock(), ip), port)),
-            Err(e) => return Out::Done(e),
+            // w27-m: IPv6 link-local and multicast destinations
+            Err(e) => match (v6 && !stream).then(|| wire_dest(cx, name, namelen)).flatten() {
+                Some((d, x)) => {
+                    ext = x;
+                    Some(d)
+                }
+                None => return Out::Done(e),
+            },
         }
     } else {
         None
     };
+    // w27-m: IP_PKTINFO / IPV6_PKTINFO / IP_TTL / IPV6_HOPLIMIT control messages
+    let (control, controllen) = (Cx::u64_at(&hdr, 32), Cx::u64_at(&hdr, 40));
+    if control != 0 && controllen >= 16 && !stream && !crate::fbsdsvc::is_fbsd(cx) {
+        let c = match cx.copy_in(control, (controllen as usize).min(4096)) {
+            Ok(c) => c,
+            Err(e) => return Out::Done(e),
+        };
+        match crate::mcopt::send_ctl(&c, v6) {
+            Ok(k) => {
+                if k.oif != 0 {
+                    ext.oif = k.oif;
+                }
+                ext.src = k.src;
+                ext.ttl = k.ttl;
+                if let (Some(s6), None) = (k.src6, ext.dst6) {
+                    // (a v6 source on a v4-mapped send: its v4 address)
+                    if s6[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] {
+                        ext.src = s6[12..].try_into().unwrap();
+                    }
+                }
+                // (review 1: the source must be one of the namespace's own addresses, no
+                // spoofing: IPv4 as Linux's route lookup with a foreign source, ENETUNREACH
+                // (measured), IPv6 as ip6_datagram_send_ctl, EINVAL)
+                let ns = sock.lock().ns;
+                if ext.src != [0; 4] && !stack::is_local_in(ns, ext.src) {
+                    return Out::Done(ENETUNREACH);
+                }
+                if let Some(s6) = k.src6 {
+                    let mapped = s6[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+                    let ok = s6 == [0; 16] || mapped || s6 == V6_LOOPBACK16 || stack::is_link_local6_in(ns, s6);
+                    if !ok {
+                        return Out::Done(EINVAL);
+                    }
+                }
+            }
+            Err(e) => return Out::Done(e),
+        }
+    }
     let segs = match read_iovecs(cx, iov, iovlen) {
         Ok(v) => v,
         Err(e) => return Out::Done(e),
     };
-    send(cx, sock, slot, &segs, flags, dest, prog)
+    send(cx, sock, slot, &segs, flags, dest, ext, prog)
 }
 
 /// `recvmsg(msg, flags)`.
@@ -1521,7 +2146,7 @@ fn recvmsg(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, msg: u64, flags: u64, pr
     // msg_namelen
     let mut nlen = 0u32;
     if let (Some((ip, port)), true) = (src, name != 0) {
-        let sa = sockaddr_bytes(ip, port, v6);
+        let sa = if ip == stack::V6_WIRE { src_sockaddr(&sock.lock(), ip, port) } else { sockaddr_bytes(ip, port, v6) }; // w27-m
         let sa = if fbsd { crate::fbsd::sa_out(&sa) } else { sa };
         let _ = cx.copy_out_any(name, &sa[..namelen.min(sa.len())]);
         nlen = sa.len() as u32;
@@ -1560,7 +2185,25 @@ fn recvmsg(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, msg: u64, flags: u64, pr
         c[24..32].copy_from_slice(&sub.to_le_bytes());
         cmsgs.extend_from_slice(&c);
     }
-    if let (Some((level, ty)), true) = (want, control != 0 && controllen >= cmsgs.len() as u64 + 24) {
+    // w27-m: IP_PKTINFO / IP_TTL / IPV6_PKTINFO / IPV6_HOPLIMIT from where it came in
+    // (a datagram without it, ICMP: the fixed TTL as before)
+    let mut ctrunc = false;
+    let has_meta = !stream && sock.lock().rx_meta.is_some() && sock.lock().udp.is_some();
+    if has_meta {
+        let more = rx_cmsgs(&sock.lock());
+        // (only whole messages fit; what does not is cut, MSG_CTRUNC)
+        let mut off = 0;
+        while off + 16 <= more.len() {
+            let l = u64::from_le_bytes(more[off..off + 8].try_into().unwrap()) as usize;
+            let step = (l + 7) & !7;
+            if control == 0 || (cmsgs.len() + step) as u64 > controllen {
+                ctrunc = true;
+                break;
+            }
+            cmsgs.extend_from_slice(&more[off..(off + step).min(more.len())]);
+            off += step;
+        }
+    } else if let (Some((level, ty)), true) = (want, control != 0 && controllen >= cmsgs.len() as u64 + 24) {
         let mut c = [0u8; 24];
         c[0..8].copy_from_slice(&20u64.to_le_bytes());
         c[8..12].copy_from_slice(&level.to_le_bytes());
@@ -1573,7 +2216,7 @@ fn recvmsg(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, msg: u64, flags: u64, pr
     }
     let used = if !cmsgs.is_empty() && cx.copy_out(control, &cmsgs).is_ok() { cmsgs.len() as u64 } else { 0 };
     hdr[40..48].copy_from_slice(&used.to_le_bytes());
-    let mflags: i32 = if trunc { MSG_TRUNC as i32 } else { 0 };
+    let mflags: i32 = if trunc { MSG_TRUNC as i32 } else { 0 } | if ctrunc { 8 } else { 0 }; // (MSG_CTRUNC)
     hdr[48..52].copy_from_slice(&mflags.to_le_bytes());
     if fbsd {
         hdr = crate::fbsd::msghdr_out(&hdr);
@@ -1618,7 +2261,7 @@ fn names(cx: &Cx, sock: &Arc<YLock<Sock>>, nr: u64) -> i64 {
 }
 
 /// `setsockopt(level, optname, optval, optlen)`.
-fn setsockopt(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
+fn setsockopt(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32) -> i64 {
     let a = cx.args;
     if (a[4] as i32) < 0 {
         return EINVAL;
@@ -1651,6 +2294,10 @@ fn setsockopt(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
         return EFAULT;
     }
     let caps = caps_over(cx, s.ns); // wave16 GS
+    // w27-m: multicast memberships and interfaces
+    if let Some(r) = mc_setsockopt(&mut s, slot, a[1] as u32, a[2] as u32, &val) {
+        return r;
+    }
     // w23-r: SO_BINDTODEVICE names an interface of the socket's namespace
     if a[1] == 1 && a[2] == 25 {
         let name: Vec<u8> = val.iter().copied().take(16).take_while(|&b| b != 0).collect();
@@ -1666,10 +2313,15 @@ fn setsockopt(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
         let r = s.opts.set(1, 25, &val, stream, v6, caps);
         if r == 0 {
             s.route.dev = idx;
+            mc_after_set(&mut s, 1, 25); // w27-m
         }
         return r;
     }
-    s.opts.set(a[1] as u32, a[2] as u32, &val, stream, v6, caps)
+    let r = s.opts.set(a[1] as u32, a[2] as u32, &val, stream, v6, caps);
+    if r == 0 {
+        mc_after_set(&mut s, a[1] as u32, a[2] as u32); // w27-m
+    }
+    r
 }
 
 /// `getsockopt(level, optname, optval, optlen*)`.
@@ -1760,6 +2412,32 @@ fn ioctl(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
             cx.copy_out(arg, &(n as i32).to_le_bytes()).map_or_else(|e| e, |()| 0)
         }
         r if r & 0xFF00 == 0x5400 => ENOTTY,
+        // w27-m: SIOCGIFTXQLEN / SIOCSIFTXQLEN (the kernel answers the get first; this is
+        // its fallback and the set)
+        0x8942 | 0x8943 if !crate::fbsdsvc::is_fbsd(cx) => {
+            let ns = sock.lock().ns;
+            let req = match cx.copy_in(arg, 40) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let end = req[..16].iter().position(|&b| b == 0).unwrap_or(16);
+            let Ok(ifs) = stack::iflist_checked(ns) else { return -19 };
+            let Some(i) = ifs.iter().find(|i| i.name.as_bytes() == &req[..end]) else { return -19 };
+            if cmd == 0x8942 {
+                return cx.copy_out(arg + 16, &(i.txqlen as i32).to_le_bytes()).map_or_else(|e| e, |()| 0);
+            }
+            if !cap_over(cx, 12, ns) {
+                return -1; // EPERM (CAP_NET_ADMIN)
+            }
+            let q = i32::from_le_bytes(req[16..20].try_into().unwrap());
+            if q < 0 {
+                return EINVAL;
+            }
+            match stack::link_set(ns, i.index, 6, q as u64) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
         // wave13 GFX: FreeBSD's interface ioctls (ifconfig), in the socket's namespace
         c if crate::fbsdsvc::is_fbsd(cx) && crate::fbsdif::is_if_ioctl(c as u32) => {
             let ns = sock.lock().ns;

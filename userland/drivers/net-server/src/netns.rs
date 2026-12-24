@@ -115,6 +115,7 @@ fn drop_ns(ns: u32) {
     }
     PARKED.lock().remove(&ns);
     crate::nft::ns_gone(ns); // w26-k: its rules and connections
+    crate::mcnet::ns_gone(ns); // w27-m: its multicast memberships
     HANDLE_NS.lock().retain(|_, n| *n != ns);
     TOUCHED.lock().remove(&ns);
     INBOX.lock().retain(|e| e.0 != ns);

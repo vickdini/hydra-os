@@ -1279,3 +1279,67 @@ Docker's hello-world. Shared files and what changed in them:
   evicts 64 non-assured entries at once, 1024 slots reserved for local connections, untracked
   protocols are not dropped, a connection gone between hooks drops the packet. Stubs:
   `tests/host-t26/src/fake/linux.rs` `live_mntns`, `tests/host-t30` `thread_reroot`.
+
+## w27-m
+
+Multicast, mDNS (Avahi, `.local` names), sockets surviving a net-server restart, network
+printers by DNS-SD. Design, restart decision, test network and results:
+`docs/net-discovery.md`.
+
+- net-server: new `mcast.rs` (pure: memberships, IGMPv3/v2 + MLDv2/v1 reports and queries,
+  Linux's delivery and bind-sharing rules), `ip6.rs` (pure: link-local, neighbours, ICMPv6,
+  UDP on the link), `mcnet.rs` (glue, reports timer, transmit queue lengths). Shared files
+  changed (`// w27-m` markers):
+  - `stack.rs`: `UdpSock` has a bind rule, memberships and TTL; `udp_bind`, `udp_mcast`,
+    `udp_setopt`, `udp_deliver` (every joined socket / best unicast socket), `udp_close`
+    drops memberships; `send_ip_result`'s firewall-hooked path returns `fwd::output`'s
+    result (EHOSTUNREACH when ARP failed, as Linux).
+  - `fwd.rs`: `output` returns `Result<(), i64>`, `transmit` returns whether the frame went
+    (other callers ignore it).
+  - `main.rs`: handlers for 0x9080..=0x9084; the interface list records carry the
+    transmit queue length at bytes 120..124; `LINK_SET` op 6 = txqlen; `LINK_ADD` forgets
+    stale queue lengths. `netns.rs` `drop_ns` calls `mcnet::ns_gone`.
+- `src/ipc/protocol.rs`: w27-m block 0x9080..=0x908F (`MSG_NETS_UDP_BIND/_MCAST/_SETOPT/
+  _RECV2/_SEND2` + kinds/flags). RECV2's first reply word is `destination | length << 32`
+  (a destination in the high half made 224.x/255.x replies negative = errors).
+- lx-net: new `mcopt.rs` (pure option/cmsg codecs); `inet.rs` (multicast options, cmsgs,
+  sendmsg control, SO_BROADCAST, sharing options also after bind, sockets made again after
+  `NOTIFY_LX_NET_GONE`: `revive_due` from `netsvc.rs`, `net_gone` from `socket.rs`; TCP
+  connections ECONNRESET), `netc.rs` (new requests, IfRec.txqlen), `sockopt.rs` defaults,
+  `rtnl.rs` IFLA_TXQLEN (get and NEWLINK set), SIOCGIFTXQLEN/SIOCSIFTXQLEN (CAP_NET_ADMIN).
+- Kernel: `src/net/client.rs` `iflist_in(ns)` + `IfEntry.txqlen`;
+  `src/compat/linux/rtnetlink.rs` 0x8942 by name in the caller's namespace (ENODEV);
+  `tests/host-t27/src/fake.rs` stub. Wi-Fi: `wifi-rtw88/src/mac.rs` opens the multicast
+  hash (REG_MAR all ones). `tools/hydra_run.py --tap IFNAME` (e1000 on a tap).
+- Host tests: new crate `tests/host-w27-m` (33 tests).
+- New test `tests/linux/mcast_test.c` + `mcast_expect.h` (Linux's answers, WSL2 root, 128
+  cases). Merge: `gcc -O1 -w -o esp/bin/mcast.elf tests/linux/mcast_test.c && strip
+  esp/bin/mcast.elf`, and in scratch/run_suite.py add "mcast" to EXTRA_TESTS and (before the
+  dm line) `cmds.append("linux chroot /ubuntu /usr/bin/bash -c 'cd /tmp;cat mcast.elf>mcast;chmod 755 mcast;timeout 200 ./mcast>mcast.out 2>&1;echo \"== mcast rc=$?\";grep -a FAIL mcast.out;tail -1 mcast.out'")`.
+- VM test: `tests/discovery/vm-discovery.sh [base] [disc|quick]` as root in WSL (tap LAN in
+  netns `w27m`; peer.py; ippeveprinter from Ubuntu's cups-ipp-utils extracted to
+  /opt/u2604/root/w27m/peer, see the script head). Keeps the base overlay
+  /root/pool/os155disc-base.qcow2 (in /opt/u2604) between runs (removed at the end of 27-M).
+- Deploy: nothing new to install; avahi-daemon, libnss-mdns and cups-browsed stay opt-in
+  through `tools/printing/install-printing.sh` (26-D). New binaries only (net-server, lx-net,
+  Wi-Fi driver inside the kernel image).
+- Review 1: shared files touched again: net-server `fwd.rs` (`local_accept`,
+  `local_accept6`), `nft/eval.rs` (`hook6`: input chains of ip6/inet tables for IPv6 on the
+  link), `stack.rs` (`udp_port_bound`, PKTINFO source check), `tests/linux/fxnetns_test.c`
+  (the DELLINK check accepts ENODEV when the pair already went with the child's namespace,
+  which w26-k's `vnet.rs ns_gone` does asynchronously after `waitpid`, and waits up to 1 s
+  for the link to be gone). Merge: rebuild `esp/bin/fxnetns.elf` (`gcc -O1 -w -o
+  esp/bin/fxnetns.elf tests/linux/fxnetns_test.c && strip esp/bin/fxnetns.elf`).
+- Review 2: shared files touched again: `src/ipc/protocol.rs` (`NETS_SEND2_TTL`: the
+  send header's TTL byte is the message's own, 0 included), net-server `nft/eval.rs` (`Pkt`
+  has `v6: Option<(src, dst)>`: IPv6 header for payload loads, nfproto/protocol/l3proto
+  ipv6; every `Pkt { .. }` needs `v6: None`, done in `nft/path.rs` and
+  `tests/host-w26-k/src/tests.rs`, which also has the new test
+  `inet_ruleset_sees_ipv6_as_ipv6`), `nft/rules.rs` (`in6` flag, `on_input6()`), `nft/mod.rs`
+  (`local_hooks(ns)`), `fwd.rs` (`local_accept` forgets the connection of a dropped packet,
+  `local_accept6` takes the real IPv6 addresses), `tests/linux/fxnetns_test.c` (a second
+  pair fxv2/fxv3 is deleted while the child holds its namespace: gone at once in both;
+  rebuild `esp/bin/fxnetns.elf` as above). mcast test now 128 cases (`loop6.cmsg_hops0`,
+  `loop6.cmsg_hops-1`): rebuild `esp/bin/mcast.elf`.
+- The session test's autolock case passed every desktop check, but "QEMU exited on its
+  own" was NO (hydra_run waits 1 s after `[power] Restarting (`; not compared with a base).

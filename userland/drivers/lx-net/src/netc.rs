@@ -33,8 +33,15 @@ pub const V6_LOOPBACK: [u8; 4] = [0, 0, 0, 1];
 pub const V6_LINKLOCAL: [u8; 4] = [0, 0, 0, 2];
 
 /// Whether `ip` is one of the IPv6 addresses above.
+/// w27-m: another IPv6 address on the link (its 16 bytes travel beside the datagram).
+#[allow(dead_code)]
+pub const V6_WIRE: [u8; 4] = [0, 0, 0, 3];
+/// w27-m: an IPv6 multicast group (the destination of a received datagram).
+#[allow(dead_code)]
+pub const V6_MCAST: [u8; 4] = [0, 0, 0, 4];
+
 pub fn is_v6(ip: [u8; 4]) -> bool {
-    ip == V6_LOOPBACK || ip == V6_LINKLOCAL
+    ip == V6_LOOPBACK || ip == V6_LINKLOCAL || ip == V6_WIRE || ip == V6_MCAST
 }
 
 /// Linux's TCP states as net-server numbers them (`NETS_TCP_*`).
@@ -402,6 +409,8 @@ pub struct IfRec {
     pub peer_ns: u32,
     /// w26-k: the bridge it is a port of (0: none).
     pub master: u32,
+    /// w27-m: its transmit queue length (`IFLA_TXQLEN`, `SIOCGIFTXQLEN`).
+    pub txqlen: u32,
 }
 
 /// Network namespace `ns`'s interfaces (the loopback first).
@@ -440,6 +449,11 @@ pub fn iflist_checked(ns: u32) -> Result<Vec<IfRec>, i64> {
                 tx: (u64at(b, 96), u64at(b, 104)),
                 peer_ns: u32at(b, 112),
                 master: u32at(b, 116), // w26-k
+                // (w27-m: 0 from a net-server before it: Linux's default)
+                txqlen: match u32at(b, 120) {
+                    0 => 1000,
+                    q => q,
+                },
             }
         })
         .collect::<Vec<_>>())
@@ -672,6 +686,24 @@ pub fn link_local6() -> Option<[u8; 16]> {
     Some([0xfe, 0x80, 0, 0, 0, 0, 0, 0, m[0] ^ 2, m[1], m[2], 0xff, 0xfe, m[3], m[4], m[5]])
 }
 
+/// w27-m review 2: whether `a` is the link-local address (`fe80::` + modified EUI-64) of
+/// any interface of namespace `ns` with a MAC (a second card, Wi-Fi, a veth), not only the
+/// first card's.
+pub fn is_link_local6_in(ns: u32, a: [u8; 16]) -> bool {
+    if a[..8] != [0xfe, 0x80, 0, 0, 0, 0, 0, 0] {
+        return false;
+    }
+    if ns == 0 && link_local6() == Some(a) {
+        return true;
+    }
+    iflist(ns).iter().any(|r| r.mac != [0; 6] && eui64_link_local(r.mac) == a)
+}
+
+/// `fe80::` + the modified EUI-64 of `m`.
+pub fn eui64_link_local(m: [u8; 6]) -> [u8; 16] {
+    [0xfe, 0x80, 0, 0, 0, 0, 0, 0, m[0] ^ 2, m[1], m[2], 0xff, 0xfe, m[3], m[4], m[5]]
+}
+
 /// Whether `ip` is one of ours.
 pub fn is_local(ip: [u8; 4]) -> bool {
     if ip[0] == 127 || ip == V6_LOOPBACK {
@@ -888,6 +920,124 @@ pub fn udp_recv(h: u32, peek: bool) -> Option<([u8; 4], u16, Vec<u8>, usize, u64
     let n = (r[3] as usize).min(REGION);
     Some((ip_of(r[1] >> 16), r[1] as u16, reg.bytes()[..n].to_vec(), r[0] as usize, r[2]))
 }
+
+// w27-m begin: UDP binds with reuse rules, multicast, receive and send details
+/// Whether net-server answers (its status page is up).
+#[allow(dead_code)]
+pub fn up() -> bool {
+    status(NETS_ST_MAGIC) == NETS_MAGIC
+}
+
+/// Binds UDP socket `h` (`MSG_NETS_UDP_BIND`): the port it got.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn udp_bind(h: u32, ip: [u8; 4], port: u16, reuse_addr: bool, reuse_port: bool, v4: bool, v6: bool, uid: u32, dev: u32) -> Result<u16, i64> {
+    let f = reuse_addr as u64 * NETS_UBIND_REUSEADDR | reuse_port as u64 * NETS_UBIND_REUSEPORT | v4 as u64 * NETS_UBIND_V4 | v6 as u64 * NETS_UBIND_V6;
+    on(h, MSG_NETS_UDP_BIND, [0, addr(ip) << 16 | port as u64, f, uid as u64 | (dev as u64) << 32]).map(|r| r[0] as u16)
+}
+
+/// Joins or leaves IPv4 group `g` (`ifindex`, `by_addr`: the interface; 0: the route's):
+/// the interface index used.
+#[allow(dead_code)]
+pub fn udp_mcast4(h: u32, join: bool, g: [u8; 4], ifindex: u32, by_addr: [u8; 4]) -> Result<u32, i64> {
+    let op = if join { NETS_MC_JOIN4 } else { NETS_MC_LEAVE4 };
+    on(h, MSG_NETS_UDP_MCAST, [0, op, addr(g), ifindex as u64 | addr(by_addr) << 32]).map(|r| r[0] as u32)
+}
+
+/// Joins or leaves IPv6 group `g` on `ifindex` (0: the route's): the interface used.
+#[allow(dead_code)]
+pub fn udp_mcast6(h: u32, join: bool, g: [u8; 16], ifindex: u32) -> Result<u32, i64> {
+    base().ok_or(ENETDOWN)?;
+    let reg = Region::take();
+    reg.bytes()[..16].copy_from_slice(&g);
+    let op = if join { NETS_MC_JOIN6 } else { NETS_MC_LEAVE6 };
+    on(h, MSG_NETS_UDP_MCAST, [0, op, reg.off(), ifindex as u64]).map(|r| r[0] as u32)
+}
+
+/// Sets UDP option `kind` (`NETS_UOPT_*`) of `h`.
+#[allow(dead_code)]
+pub fn udp_setopt(h: u32, kind: u64, v: u64, v2: u64) -> Result<(), i64> {
+    on(h, MSG_NETS_UDP_SETOPT, [0, kind, v, v2]).map(|_| ())
+}
+
+/// A received datagram with where it came in (`MSG_NETS_UDP_RECV2`).
+#[allow(dead_code)]
+pub struct Rx {
+    pub src: [u8; 4],
+    pub sport: u16,
+    pub data: Vec<u8>,
+    /// Its whole length (the data may be cut to the region).
+    pub whole: usize,
+    pub stamp: u64,
+    pub dst: [u8; 4],
+    pub iif: u32,
+    pub ttl: u8,
+    /// IPv6 from the link: its real source and destination.
+    pub wire6: Option<([u8; 16], [u8; 16])>,
+}
+
+/// The next datagram of `h` with where it came in.
+#[allow(dead_code)]
+pub fn udp_recv2(h: u32, peek: bool) -> Option<Rx> {
+    if word(h).is_some_and(|w| bits(w) & NETS_R_IN == 0) {
+        return None;
+    }
+    base()?;
+    let reg = Region::take();
+    let r = on(h, MSG_NETS_UDP_RECV2, [0, reg.off(), peek as u64, REGION as u64]).ok()?;
+    let n = ((r[3] & 0xF_FFFF) as usize).min(REGION);
+    let b = reg.bytes();
+    let wire6 = (r[3] & NETS_RX_V6WIRE != 0 && n + 32 <= REGION).then(|| (b[n..n + 16].try_into().unwrap(), b[n + 16..n + 32].try_into().unwrap()));
+    Some(Rx {
+        src: ip_of(r[1] >> 16),
+        sport: r[1] as u16,
+        data: b[..n].to_vec(),
+        whole: (r[0] >> 32) as usize,
+        stamp: r[2],
+        dst: ip_of(r[0]),
+        iif: (r[3] >> 32) as u32,
+        ttl: (r[3] >> 24) as u8,
+        wire6,
+    })
+}
+
+/// What a UDP send asks for beyond its destination (`MSG_NETS_UDP_SEND2`).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct SendExt {
+    /// An IPv6 destination on the link (link-local or multicast).
+    pub dst6: Option<[u8; 16]>,
+    pub src: [u8; 4],
+    pub oif: u32,
+    /// The message's TTL or hop limit (`None`: the socket's).
+    pub ttl: Option<u8>,
+}
+
+/// Sends `data` from UDP socket `h` to `ip:port` with `x`.
+#[allow(dead_code)]
+pub fn udp_send2(h: u32, ip: [u8; 4], port: u16, data: &[u8], x: SendExt) -> Result<usize, i64> {
+    base().ok_or(ENETDOWN)?;
+    if data.len() + NETS_SEND2_HDR > REGION {
+        return Err(EMSGSIZE);
+    }
+    let reg = Region::take();
+    let b = reg.bytes();
+    b[..NETS_SEND2_HDR].fill(0);
+    match x.dst6 {
+        Some(d) => {
+            b[..16].copy_from_slice(&d);
+            b[25] = NETS_SEND2_V6WIRE;
+        }
+        None => b[12..16].copy_from_slice(&ip),
+    }
+    b[16..20].copy_from_slice(&x.src);
+    b[20..24].copy_from_slice(&x.oif.to_le_bytes());
+    if let Some(t) = x.ttl {
+        b[24] = t;
+        b[25] |= NETS_SEND2_TTL;
+    }
+    b[NETS_SEND2_HDR..NETS_SEND2_HDR + data.len()].copy_from_slice(data);
+    on(h, MSG_NETS_UDP_SEND2, [0, port as u64, reg.off(), (NETS_SEND2_HDR + data.len()) as u64]).map(|r| r[0] as usize)
+}
+// w27-m end
 
 pub fn udp_readable(h: u32) -> bool {
     word(h).is_some_and(|w| bits(w) & NETS_R_IN != 0)

@@ -502,6 +502,11 @@ impl Options {
                 i(1500)
             }
             (IPPROTO_IP, IP_MULTICAST_TTL | IP_MULTICAST_LOOP) => i(1),
+            // w27-m: IP_MULTICAST_ALL / IPV6_MULTICAST_ALL are on by default; the membership
+            // options cannot be read (Linux: ENOPROTOOPT)
+            (IPPROTO_IP, 49) | (IPPROTO_IPV6, 29) => i(1),
+            (IPPROTO_IP, 35 | 36 | 42 | 45) | (IPPROTO_IPV6, 20 | 21 | 42 | 45) => return Err(ENOPROTOOPT),
+            (IPPROTO_IP, 32) => alloc::vec![0; 4],
             (IPPROTO_TCP, TCP_MAXSEG) => i(if info.connected { 1460 } else { 536 }),
             (IPPROTO_TCP, TCP_KEEPIDLE) => i(7200),
             (IPPROTO_TCP, TCP_KEEPINTVL) => i(75),

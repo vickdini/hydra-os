@@ -407,6 +407,7 @@ pub fn notified(bits: u64) {
     if bits & NOTIFY_LX_NET_GONE != 0 {
         crate::netc::gone();
         crate::packet::gone(); // wave15 GE
+        crate::inet::net_gone(); // w27-m: sockets made again once the new one answers
         let slots = crate::inet::all_slots();
         for &s in &slots {
             SEQ[s as usize].fetch_add(1, Ordering::AcqRel);

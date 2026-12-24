@@ -410,6 +410,10 @@ int main(int argc, char **argv)
             }
             close(a2);
         }
+        /* (w27-m review 2: the parent deletes a second pair while we still hold the
+         * namespace: its peer end here goes with it) */
+        read(to_child[0], &ch, 1);
+        check("RTM_DELLINK of a pair takes its peer in this namespace", link_index("fxv3") < 0, "");
         fflush(stdout);
         _exit(fails);
     }
@@ -445,10 +449,26 @@ int main(int argc, char **argv)
     close(s);
     check("bulk transfer over veth", got == (long)MB << 20, "");
     printf("rate veth %.1f MB/s (%d MB)\n", t > 0 ? got / 1048576.0 / t : 0, MB);
+    /* (w27-m review 2: DELLINK itself, while the child's namespace is held: a second pair
+     * whose peer is there must be gone at once) */
+    r = veth_add("fxv2", "fxv3", c);
+    int idx2 = link_index("fxv2");
+    int del2 = idx2 > 0 ? link_del(idx2) : -1;
+    snprintf(buf, sizeof buf, "add=%d idx=%d del=%d", r, idx2, del2);
+    check("RTM_DELLINK fxv2 (its namespace held): done at once", r == 0 && idx2 > 0 && del2 == 0 && link_index("fxv2") < 0, buf);
+    write(to_child[1], "Q", 1);
     int st = -1;
     waitpid(c, &st, 0);
     check("namespace side passed", WIFEXITED(st) && WEXITSTATUS(st) == 0, "");
-    check("RTM_DELLINK fxv0", link_del(idx) == 0 && link_index("fxv0") < 0, "");
+    /* (w27-m review 1: the child's namespace goes asynchronously after its last process,
+     * and with it the veth pair, as on Linux: the pair may be gone already (ENODEV) or
+     * going; it must be gone within a second) */
+    int del = link_del(idx);
+    int gone = 0;
+    for (int i = 0; i < 20 && !(gone = link_index("fxv0") < 0); i++)
+        usleep(50000);
+    snprintf(buf, sizeof buf, "del=%d", del);
+    check("RTM_DELLINK fxv0", (del == 0 || del == -ENODEV) && gone, buf);
     if (with_many)
         many();
     printf("FXNETNS-DONE fails=%d\n", fails);

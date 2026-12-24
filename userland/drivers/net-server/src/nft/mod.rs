@@ -44,6 +44,13 @@ pub fn hooks(ns: u32) -> bool {
     FW.lock().get(&ns).is_some_and(|f| f.active())
 }
 
+/// w27-m review 2: whether namespace `ns` has IPv4 prerouting or input base chains (the
+/// test for multicast and broadcast datagrams: tracked connections alone change nothing
+/// for them).
+pub fn local_hooks(ns: u32) -> bool {
+    FW.lock().get(&ns).is_some_and(|f| f.rules.on_hook(wire::HOOK_PREROUTING) || f.rules.on_hook(wire::HOOK_INPUT))
+}
+
 /// Whether namespace `ns` forwards.
 pub fn forwards(ns: u32) -> bool {
     FW.lock().get(&ns).is_some_and(|f| f.forward)

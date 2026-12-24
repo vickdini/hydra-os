@@ -150,7 +150,7 @@ pub fn input(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8], iif:
     if !stack::is_local(p.dst) && p.src != [0; 4] {
         if let Some((out_if, hop)) = route(p.dst, 0, p.src) {
             if in_if.index == out_if.index && netns::NET.lock().links.get(&in_if.index).is_some_and(|l| l.kind == crate::vnet::KIND_BRIDGE) {
-                transmit(&p, hop);
+                let _ = transmit(&p, hop);
                 return;
             }
         }
@@ -184,14 +184,15 @@ pub fn input(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8], iif:
     p.ttl -= 1;
     p.oif = Some(out_if);
     if hooked(ns, |f| f.forward(&mut p, &StackEnv) && f.postrouting(&mut p, &StackEnv, now)) {
-        transmit(&p, hop);
+        let _ = transmit(&p, hop);
     }
 }
 
 /// A local socket's packet to `dst` (not ours) in a namespace whose hooks run: output,
 /// route, postrouting, out (`oif`: the socket's bound device). Dropped packets and packets
 /// without a route go nowhere.
-pub fn output(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, payload: &[u8]) {
+/// (w27-m: `Err(EHOSTUNREACH)` when the next hop did not answer ARP, as the stack's own path)
+pub fn output(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, payload: &[u8]) -> Result<(), i64> {
     let ns = netns::cur();
     let now = now_ms();
     let mut p = Packet { src, dst, proto: proto.as_u8(), ttl: 64, l4: payload.to_vec(), ..Default::default() };
@@ -200,33 +201,34 @@ pub fn output(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, payload: 
         p.src = stack::route_source(dst, stack::Hint { src: [0; 4], oif }).unwrap_or([0; 4]);
     }
     if !hooked(ns, |f| f.output(&mut p, &StackEnv, now)) {
-        return;
+        return Ok(());
     }
     let Some((out_if, hop)) = route(p.dst, oif, p.src) else {
         hooked(ns, |f| {
             f.forget(&p);
             true
         });
-        return;
+        return Ok(());
     };
     p.oif = Some(out_if);
-    if hooked(ns, |f| f.postrouting(&mut p, &StackEnv, now)) {
-        transmit(&p, hop);
+    if hooked(ns, |f| f.postrouting(&mut p, &StackEnv, now)) && !transmit(&p, hop) {
+        return Err(stack::EHOSTUNREACH);
     }
+    Ok(())
 }
 
-/// Sends packet `p` out by `hop`.
-fn transmit(p: &Packet, hop: Hop) {
+/// Sends packet `p` out by `hop`: `false` when its next hop did not answer ARP (w27-m).
+fn transmit(p: &Packet, hop: Hop) -> bool {
     let proto = IpProtocol::from_u8(p.proto);
-    match hop {
-        Hop::Link { via, peer, ns } => netns::link_push(ns, via, peer, p.src, p.dst, proto, &p.l4, p.ttl),
-        Hop::Card { card, next } => {
-            let _ = iface::iface(card).lock().send_ipv4_via(p.src, p.dst, next, proto, &p.l4);
+    let r = match hop {
+        Hop::Link { via, peer, ns } => {
+            netns::link_push(ns, via, peer, p.src, p.dst, proto, &p.l4, p.ttl);
+            Ok(())
         }
-        Hop::CardDirect { card } => {
-            let _ = iface::iface(card).lock().send_ipv4(p.dst, proto, &p.l4);
-        }
-    }
+        Hop::Card { card, next } => iface::iface(card).lock().send_ipv4_via(p.src, p.dst, next, proto, &p.l4),
+        Hop::CardDirect { card } => iface::iface(card).lock().send_ipv4(p.dst, proto, &p.l4),
+    };
+    !matches!(r, Err(e) if e == iface::ARP_FAILED)
 }
 
 /// Expired connections go (the timer round).
@@ -234,3 +236,44 @@ pub fn gc() {
     nft::gc(now_ms());
 }
 
+
+// w27-m begin (review 1): multicast, broadcast and IPv6 datagrams through the hooks
+/// Whether an IPv4 multicast or broadcast packet that came in by `iif` passes the current
+/// namespace's prerouting and input hooks (as Linux's `ip_local_deliver` for them; the
+/// destination stays the group or broadcast address: no translation applies to it).
+pub fn local_accept(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8], iif: u32, ttl: u8) -> bool {
+    let ns = netns::cur();
+    let now = now_ms();
+    let in_if = match nic::card_of_index(iif) {
+        Some(c) => card_if(c),
+        None => link_if(iif),
+    };
+    let mut p = Packet { src, dst, proto: proto.as_u8(), ttl, l4: payload.to_vec(), iif: Some(in_if), ..Default::default() };
+    let ok = hooked(ns, |f| f.prerouting(&mut p, &StackEnv, now)) && hooked(ns, |f| f.input(&mut p, &StackEnv, now));
+    if !ok {
+        // (review 2: a dropped packet takes the connection it opened with it, as `input`)
+        hooked(ns, |f| {
+            f.forget(&p);
+            true
+        });
+    }
+    ok
+}
+
+/// Whether an IPv6 packet (real addresses `src6`, `dst6`, stand-ins `src`, `dst` for the
+/// IPv4-only expressions, next header `proto`, its transport `l4`) that came in by card `c`
+/// passes the input hook of the IPv6 and inet tables of namespace 0 (`nft::eval::hook6`;
+/// IPv6 is not tracked: `ct state` is always new).
+#[allow(clippy::too_many_arguments)]
+pub fn local_accept6(c: usize, src6: [u8; 16], dst6: [u8; 16], src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8], hops: u8) -> bool {
+    let mut m = nft::FW.lock();
+    let Some(fw) = m.get_mut(&0) else { return true };
+    // (review 2: the cached test, no table walk per packet without IPv6 input chains)
+    if !fw.rules.on_input6() {
+        return true;
+    }
+    let ct = ev::CtView { state: nft::expr::CT_NEW, ..Default::default() };
+    let pkt = ev::Pkt { hook: nft::wire::HOOK_INPUT, src, dst, proto, ttl: hops, l4, iif: Some(card_if(c)), oif: None, mark: 0, ct, v6: Some((src6, dst6)) };
+    ev::hook6(&mut fw.rules, &pkt, &StackEnv)
+}
+// w27-m end
