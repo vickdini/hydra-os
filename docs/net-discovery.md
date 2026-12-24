@@ -166,6 +166,9 @@ members: no reports, no timers due).
   link-local address of any interface of the namespace with a MAC counts: a second card,
   Wi-Fi, a veth). A multicast TTL or hop limit of 0 reaches local members only; an
   `IPV6_HOPLIMIT` control message of 0 is a hop limit of 0 (-1: the socket's), as Linux.
+  IPv6 groups on `lo` (avahi-daemon uses `lo`, a loopback interface) reach local members
+  only, from `::1`, as IPv4 ones (before review 2 such sends failed with `ENETUNREACH`,
+  logged by avahi as `sendmsg() to ff02::fb failed`).
   Neighbour discovery learns from solicitations from a unicast source with a source
   link-layer option and from advertisements to its own solicitations (a known neighbour
   changes its MAC only with the override flag); MLD queries must come from a link-local

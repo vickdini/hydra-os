@@ -285,6 +285,16 @@ pub fn send_udp6(ns: u32, oif: u32, dst: [u8; 16], sport: u16, dport: u16, data:
         return Err(EMSGSIZE);
     }
     let ifindex = if oif != 0 { oif } else { pick_interface(0, 0, [0; 4], Group::V6(dst))? };
+    // (review 2: a group on `lo`, as avahi-daemon uses it, being a loopback interface: local
+    // members only, from ::1, as IPv4 groups on `lo` already were; ENETUNREACH before)
+    if ifindex == 1 && dst[0] == 0xff {
+        let lo6 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        if lp && MC.lock().is_member(0, 1, Group::V6(dst)) {
+            let rx = Rx { src: stack::V6_WIRE, sport, data: data.to_vec(), stamp: stack::arrival_stamp(), dst: stack::V6_MCAST, iif: 1, ttl: hops, src6: Some(lo6), dst6: Some(dst) };
+            stack::udp_deliver(rx, dport, true);
+        }
+        return Ok(());
+    }
     let Some(c) = nic::card_of_index(ifindex).filter(|&c| nic::is_present(c)) else {
         return Err(if exists(0, ifindex) { ENETUNREACH } else { ENODEV });
     };
