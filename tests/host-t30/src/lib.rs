@@ -1217,6 +1217,14 @@ pub mod compat {
             pub fn thread_chroot(_tid: u64, _pid: u64, _ino: u64, _mnt: usize) -> bool {
                 false
             }
+            /// w27-c review 1: *stub*
+            pub fn thread_chdir(_tid: u64, _ino: u64, _mnt: usize) -> bool {
+                false
+            }
+            /// w27-c review 1: *stub*
+            pub fn thread_cwd(_tid: u64, _wait: bool) -> Result<Option<(u64, usize)>, ()> {
+                Ok(None)
+            }
             /// w26-k review 1: *stub* no thread has a mount namespace of its own.
             pub fn thread_mnt(_tid: u64, _wait: bool) -> Result<Option<(u64, u64, usize)>, ()> {
                 Ok(None)

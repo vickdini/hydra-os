@@ -421,3 +421,116 @@ fn the_work_dir_holds_a_work_directory() {
     let w2 = work_dir(&mut g.s, g.work).unwrap();
     assert!(g.s.getattr(w2).unwrap().is_dir());
 }
+
+// w27-c review 1 begin
+#[test]
+fn an_open_file_lives_on_after_unlink() {
+    let mut f = fx();
+    // (an upper file, open, removed: its node and object stay, linked in the work dir)
+    let (u, _) = f.o.lookup(&mut f.s, 1, b"u").unwrap();
+    f.o.opened(u);
+    f.o.unlink(&mut f.s, 1, b"u").unwrap();
+    assert!(f.s.get(f.up, "u").is_none());
+    assert_eq!(read_all(&mut f, u), "u");
+    assert!(f.o.getattr(&mut f.s, u).is_ok());
+    assert_eq!(f.s.names(f.work).len(), 1, "the object's keeping link");
+    f.o.closed(&mut f.s, u);
+    assert_eq!(f.o.getattr(&mut f.s, u).err(), Some(ESTALE));
+    assert!(f.s.names(f.work).is_empty());
+    // (a lower file, open, removed: a whiteout, the node still reads the lower data)
+    let (a, _) = f.o.lookup(&mut f.s, 1, b"a").unwrap();
+    f.o.opened(a);
+    f.o.unlink(&mut f.s, 1, b"a").unwrap();
+    assert_eq!(read_all(&mut f, a), "a1");
+    // a write through the open node copies it up into the work dir, not back to its name
+    f.o.open(&mut f.s, a, true, false).unwrap();
+    assert!(f.s.get(f.up, "a").unwrap().attr.is_whiteout());
+    assert_eq!(f.s.names(f.work).len(), 1);
+    f.o.closed(&mut f.s, a);
+    assert!(f.s.names(f.work).is_empty());
+    // (not open: the node goes at once)
+    let (d, _) = f.o.lookup(&mut f.s, 1, b"d").unwrap();
+    let (x, _) = f.o.lookup(&mut f.s, d, b"x").unwrap();
+    f.o.unlink(&mut f.s, d, b"x").unwrap();
+    assert_eq!(f.o.getattr(&mut f.s, x).err(), Some(ESTALE));
+}
+
+#[test]
+fn a_renamed_node_keeps_its_number() {
+    let mut f = fx();
+    let (u, _) = f.o.lookup(&mut f.s, 1, b"u").unwrap();
+    f.o.rename(&mut f.s, 1, b"u", 1, b"v").unwrap();
+    assert_eq!(read_all(&mut f, u), "u");
+    assert_eq!(f.o.lookup(&mut f.s, 1, b"v").unwrap().0, u);
+    assert_eq!(f.o.node(u).unwrap().name, b"v");
+    // renamed over while open: the victim lives on
+    let (a, _) = f.o.lookup(&mut f.s, 1, b"a").unwrap();
+    f.o.open(&mut f.s, a, true, false).unwrap();
+    f.o.opened(a);
+    f.o.rename(&mut f.s, 1, b"v", 1, b"a").unwrap();
+    assert_eq!(read_all(&mut f, a), "a1");
+    assert_eq!(f.o.lookup(&mut f.s, 1, b"a").unwrap().0, u);
+    f.o.closed(&mut f.s, a);
+    assert_eq!(f.o.getattr(&mut f.s, a).err(), Some(ESTALE));
+}
+
+#[test]
+fn whiteouts_come_in_one_step() {
+    let mut f = fx();
+    // (an upper file over a lower one: the whiteout replaces it, nothing left in work)
+    f.o.rename(&mut f.s, 1, b"u", 1, b"a").unwrap();
+    f.o.unlink(&mut f.s, 1, b"a").unwrap();
+    assert!(f.s.get(f.up, "a").unwrap().attr.is_whiteout());
+    assert!(f.s.names(f.work).is_empty());
+    // (a merged directory with an upper part: moved away, whiteout in its place, cleaned)
+    let (d, _) = f.o.lookup(&mut f.s, 1, b"d").unwrap();
+    for n in ["x", "y", "z"] {
+        f.o.unlink(&mut f.s, d, n.as_bytes()).unwrap();
+    }
+    f.o.rmdir(&mut f.s, 1, b"d").unwrap();
+    assert!(f.s.get(f.up, "d").unwrap().attr.is_whiteout());
+    assert!(f.s.names(f.work).is_empty());
+    // (rename of a lower file: a whiteout at the old name)
+    f.o.rename(&mut f.s, 1, b"od", 1, b"od2").err();
+    let (od, _) = f.o.lookup(&mut f.s, 1, b"od").unwrap();
+    f.o.rename(&mut f.s, od, b"new", 1, b"new2").unwrap();
+    assert!(f.s.objs[&f.o.node(od).unwrap().upper.unwrap()].entries.get(&b"new"[..]).map(|i| f.s.objs[i].attr.is_whiteout()) == Some(true));
+    assert!(f.s.names(f.work).is_empty());
+}
+
+#[test]
+fn the_work_dir_is_emptied_at_mount() {
+    let mut f = fx();
+    let w = work_dir(&mut f.s, f.work).unwrap();
+    f.s.file(w, "#ovl1", "left");
+    let sub = f.s.subdir(w, "#ovl2");
+    let deep = f.s.subdir(sub, "deep");
+    f.s.whiteout(deep, "wh");
+    assert_eq!(work_dir(&mut f.s, f.work).unwrap(), w);
+    assert!(f.s.names(w).is_empty());
+}
+
+#[test]
+fn a_failed_copy_up_leaves_nothing() {
+    let mut f = fx();
+    // (a lower file shorter than its size says: EIO, not a truncated copy)
+    let bad = f.s.file(f.l2, "short", "abc");
+    f.s.objs.get_mut(&bad).unwrap().attr.size = 100;
+    let (n, _) = f.o.lookup(&mut f.s, 1, b"short").unwrap();
+    assert_eq!(f.o.open(&mut f.s, n, true, false).err(), Some(EIO));
+    assert!(f.s.names(f.work).is_empty());
+    assert!(f.s.get(f.up, "short").is_none());
+}
+
+#[test]
+fn rename_into_itself_and_noreplace() {
+    let mut f = fx();
+    let (nd, _) = f.o.make(&mut f.s, 1, b"nd", true, &mut |s, pu| s.mkdir(pu, b"nd", 0o755, 0, 0)).unwrap();
+    let (sub, _) = f.o.make(&mut f.s, nd, b"sub", true, &mut |s, pu| s.mkdir(pu, b"sub", 0o755, 0, 0)).unwrap();
+    assert_eq!(f.o.rename(&mut f.s, 1, b"nd", sub, b"x").err(), Some(EINVAL));
+    assert_eq!(f.o.rename2(&mut f.s, 1, b"u", 1, b"a", 1).err(), Some(EEXIST));
+    assert_eq!(f.o.rename2(&mut f.s, 1, b"u", 1, b"a", 2).err(), Some(EINVAL));
+    f.o.rename2(&mut f.s, 1, b"u", 1, b"fresh", 1).unwrap();
+    assert!(f.o.lookup(&mut f.s, 1, b"fresh").is_ok());
+}
+// w27-c review 1 end

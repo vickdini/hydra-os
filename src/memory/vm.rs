@@ -1922,7 +1922,20 @@ pub fn prefault_current(addr: u64, len: u64, write: bool) -> bool {
     let mm = unsafe { &*ptr };
     // w18-d: the file pages of the range are read before the address space is locked
     let _ = read_ahead_unlocked(mm, addr, len);
-    mm.lock().prefault(addr, len, write).is_ok()
+    let ok = mm.lock().prefault(addr, len, write).is_ok();
+    // w27-c review 1 (K2): pages a system call fills in count for memory.max (checked at the
+    // call's end, `cgroup::syscall_end`)
+    #[cfg(target_os = "uefi")]
+    if ok && write {
+        crate::compat::linux::cgroup::note_populated((page_down(addr + len - 1) - page_down(addr)) / PAGE_SIZE + 1);
+    }
+    ok
+}
+
+/// w27-c review 1: a number for the calling task's address space (0 for none), read without a
+/// lock (`cgroup`'s per-process fault counters).
+pub fn current_mm_key() -> usize {
+    (CURRENT_MM.load(Ordering::Acquire) as usize) >> 6
 }
 
 /// Faults that read a file page without the address space's lock (w18-d, diagnostics).

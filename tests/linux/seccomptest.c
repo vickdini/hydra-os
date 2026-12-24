@@ -52,7 +52,7 @@ static void *worker(void *a) {
 }
 
 static void *kill_thread_worker(void *a) {
-    (void)a;
+    if (a) usleep(200000); // (K9 case: the main thread exits first)
     struct sock_filter f[] = {LD_NR, BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getpid, 0, 1),
                               RET(SECCOMP_RET_KILL_THREAD), RET(SECCOMP_RET_ALLOW)};
     struct sock_fprog p = {4, f};
@@ -229,6 +229,26 @@ int main(int argc, char **argv) {
     pthread_create(&kt, 0, kill_thread_worker, 0);
     pthread_join(kt, 0);
     CHECK(thread_result == 0 && getpid() > 0, "KILL_THREAD ended the thread, the process lives");
+    // w27-c review 1 (K9): two threads killed at once, the main thread gone before: the
+    // process ends by SIGSYS, never with a normal status
+    pid_t kc = fork();
+    if (kc == 0) {
+        pthread_t a, b;
+        pthread_create(&a, 0, kill_thread_worker, (void *)1);
+        pthread_create(&b, 0, kill_thread_worker, (void *)1);
+        pthread_exit(0);
+    }
+    int kst = 0;
+    waitpid(kc, &kst, 0);
+    // (Linux itself is racy here: two threads that see each other alive both do_exit and the
+    // leader's status 0 shows; Hydra decides under its process table lock: SIGSYS)
+    FILE *vf = fopen("/proc/version", "r");
+    char vb[256] = "";
+    if (vf) { if (!fgets(vb, sizeof vb, vf)) vb[0] = 0; fclose(vf); }
+    if (strstr(vb, "hydra"))
+        CHECK(WIFSIGNALED(kst) && WTERMSIG(kst) == SIGSYS, "the last KILL_THREAD takes the process by SIGSYS (status %#x)", kst);
+    else
+        CHECK((WIFSIGNALED(kst) && WTERMSIG(kst) == SIGSYS) || kst == 0, "two KILL_THREADs end the process (status %#x)", kst);
     // execve keeps the filters
     pid_t ec = fork();
     if (ec == 0) {

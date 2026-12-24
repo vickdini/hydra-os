@@ -86,6 +86,10 @@ fn xattr_ok(c: &Caller, a: &OAttr, name: &[u8], set: bool) -> Result<(), i64> {
     if !set {
         return c.need(a, 4);
     }
+    // (review 1, O4: ACLs and the other system.* attributes: the owner only, as Linux)
+    if name.starts_with(b"system.") {
+        return if c.owns(a) { Ok(()) } else { Err(EPERM) };
+    }
     if name.starts_with(b"user.") && a.mode & S_IFMT != S_IFREG && !a.is_dir() {
         return Err(EPERM);
     }
@@ -287,6 +291,8 @@ struct Open {
     real: u64,
     node: u64,
     entries: Option<Vec<overlay::OEntry>>,
+    /// w27-c review 1 (O3): its writes already dropped the file's set-ID bits
+    killed: bool,
 }
 
 /// An internal daemon: an overlay and its handles.
@@ -328,6 +334,15 @@ fn name_in(b: &[u8]) -> Result<(&[u8], &[u8]), i64> {
     Ok((&b[..i], &b[i + 1..]))
 }
 
+/// w27-c review 1 (O10): an entry name a request may carry: not empty, `.` or `..`, no `/`,
+/// at most 255 bytes (the client resolves `.` and `..` itself).
+fn name_ok(n: &[u8]) -> Result<(), i64> {
+    if n.is_empty() || n == b"." || n == b".." || n.contains(&b'/') || n.len() > 255 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
 /// A reply: header and body (`err` < 0: no body).
 fn reply(unique: u64, r: Result<Vec<u8>, i64>) -> Vec<u8> {
     let (err, body) = match r {
@@ -361,6 +376,8 @@ impl Internal {
         let unique = u64_at(m, 8);
         let node = u64_at(m, 16);
         let args = &m[IN_HEADER..];
+        // (FORGET: the client never sends it, its node table keeps every node it looked up;
+        // a removed node goes here with its last open handle, `Overlay::closed`)
         if opcode == INTERRUPT || opcode == 2 {
             return None; // (INTERRUPT, FORGET)
         }
@@ -371,25 +388,56 @@ impl Internal {
     fn fh(&mut self, real: u64, node: u64, entries: Option<Vec<overlay::OEntry>>) -> u64 {
         let fh = self.next_fh;
         self.next_fh += 1;
-        self.open.insert(fh, Open { real, node, entries });
+        self.open.insert(fh, Open { real, node, entries, killed: false });
+        self.ov.opened(node);
         fh
     }
 
     fn run(&mut self, opcode: u32, node: u64, a: &[u8], who: Caller) -> Result<Vec<u8>, i64> {
+        // (review 1, O10: the names a request carries)
+        match opcode {
+            LOOKUP | MKNOD | MKDIR | CREATE | UNLINK | RMDIR => {
+                let off = match opcode {
+                    MKNOD | CREATE => 16,
+                    MKDIR => 8,
+                    _ => 0,
+                };
+                name_ok(name_in(a.get(off..).ok_or(EINVAL)?)?.0)?;
+            }
+            SYMLINK => name_ok(name_in(a)?.0)?,
+            LINK => name_ok(name_in(a.get(8..).ok_or(EINVAL)?)?.0)?,
+            RENAME | RENAME2 => {
+                let off = if opcode == RENAME { 8 } else { 16 };
+                let (old, rest) = name_in(a.get(off..).ok_or(EINVAL)?)?;
+                name_ok(old)?;
+                name_ok(name_in(rest)?.0)?;
+            }
+            _ => {}
+        }
         // (the caller's rights first: lookups need search on the directory, changes of
         // entries write and search on it, opens the bits of their mode)
         match opcode {
             LOOKUP => who.need(&attr(&self.ov, node)?, 1)?,
-            SYMLINK | MKNOD | MKDIR | CREATE | LINK => who.need(&attr(&self.ov, node)?, 3)?,
+            SYMLINK | MKNOD | MKDIR | CREATE => who.need(&attr(&self.ov, node)?, 3)?,
+            LINK if a.len() >= 8 => {
+                who.need(&attr(&self.ov, node)?, 3)?;
+                // (review 1, O11: fs.protected_hardlinks = 1: the owner, or a regular file
+                // without set-ID bits that the caller may read and write)
+                let src = attr(&self.ov, u64_at(a, 0))?;
+                let setid = src.mode & 0o4000 != 0 || src.mode & 0o2010 == 0o2010;
+                if !who.owns(&src) && (src.mode & S_IFMT != S_IFREG || setid || !who.may(&src, 6)) {
+                    return Err(EPERM);
+                }
+            }
             UNLINK | RMDIR => {
                 let (name, _) = name_in(a)?;
                 let dir = attr(&self.ov, node)?;
                 let victim = self.ov.lookup(&mut ZStore, node, name)?.1;
                 who.may_remove(&dir, &victim)?;
             }
-            RENAME if a.len() >= 8 => {
+            RENAME | RENAME2 if a.len() >= 16 || (opcode == RENAME && a.len() >= 8) => {
                 let newdir = u64_at(a, 0);
-                let (old, rest) = name_in(&a[8..])?;
+                let (old, rest) = name_in(&a[if opcode == RENAME { 8 } else { 16 }..])?;
                 let (new, _) = name_in(rest)?;
                 let victim = self.ov.lookup(&mut ZStore, node, old)?.1;
                 who.may_remove(&attr(&self.ov, node)?, &victim)?;
@@ -420,7 +468,9 @@ impl Internal {
                 if valid & 4 != 0 && who.uid != 0 && (who.uid != cur.uid || u32_at(a, 80) != who.gid) {
                     return Err(EPERM);
                 }
-                if valid & 8 != 0 {
+                // (review 1, O12: the client checked the path's or descriptor's write access;
+                // the owner of a 0444 file it opened for writing may truncate it here)
+                if valid & 8 != 0 && !who.owns(&cur) {
                     who.need(&cur, 2)?;
                 }
                 if valid & (16 | 32) != 0 && !who.owns(&cur) && !who.may(&cur, 2) {
@@ -517,6 +567,16 @@ impl Internal {
                 let (new, _) = name_in(rest)?;
                 ov.rename(s, node, old, newdir, new).map(|_| Vec::new())
             }
+            // (review 1, O14: RENAME_NOREPLACE; EXCHANGE and WHITEOUT EINVAL)
+            RENAME2 => {
+                if a.len() < 16 {
+                    return Err(EINVAL);
+                }
+                let (newdir, flags) = (u64_at(a, 0), u32_at(a, 8));
+                let (old, rest) = name_in(&a[16..])?;
+                let (new, _) = name_in(rest)?;
+                ov.rename2(s, node, old, newdir, new, flags).map(|_| Vec::new())
+            }
             LINK => {
                 if a.len() < 8 {
                     return Err(EINVAL);
@@ -546,7 +606,18 @@ impl Internal {
                 }
                 let (fh, off, size) = (u64_at(a, 0), u64_at(a, 8), u32_at(a, 16) as usize);
                 let real = self.open.get(&fh).ok_or(EBADF)?.real;
-                s.read(real, off, size.min(64 * 1024))
+                // (review 1, O5: the whole size asked (the client reads up to 128 KiB; a short
+                // reply reads as the end of the file), in pieces a zfs-server request carries)
+                let size = size.min(1 << 20);
+                let mut out = Vec::new();
+                while out.len() < size {
+                    let part = s.read(real, off + out.len() as u64, (size - out.len()).min(64 * 1024))?;
+                    if part.is_empty() {
+                        break;
+                    }
+                    out.extend_from_slice(&part);
+                }
+                Ok(out)
             }
             WRITE => {
                 if a.len() < 40 {
@@ -559,6 +630,16 @@ impl Internal {
                 let n = o.node;
                 let real = ov.open(s, n, true, false)?;
                 o.real = real;
+                // (review 1, O3: a write by a caller without CAP_FSETID drops set-user-ID, and
+                // set-group-ID with group execute, as Linux's file_remove_privs; once a handle)
+                if !o.killed && who.uid != 0 {
+                    o.killed = true;
+                    let m = s.getattr(real)?.mode;
+                    if m & 0o4000 != 0 || m & 0o2010 == 0o2010 {
+                        let keep = m & 0o7777 & !0o4000 & if m & 0o010 != 0 { !0o2000 } else { 0o7777 };
+                        s.setattr(real, &SetA { mode: Some(keep), ..SetA::default() })?;
+                    }
+                }
                 let mut done = 0;
                 while done < data.len() {
                     let part = &data[done..(done + 64 * 1024).min(data.len())];
@@ -592,6 +673,10 @@ impl Internal {
                     };
                     let rec = (24 + name.len() + 7) & !7;
                     if out.len() + rec > size {
+                        // (review 1, O13: not even one entry fits: EINVAL, not the end)
+                        if out.is_empty() {
+                            return Err(EINVAL);
+                        }
                         break;
                     }
                     out.extend_from_slice(&le(&[ino, (i + 1) as u64, name.len() as u64, t as u64], &[8, 8, 4, 4]));
@@ -602,7 +687,9 @@ impl Internal {
             }
             RELEASE | RELEASEDIR => {
                 if a.len() >= 8 {
-                    self.open.remove(&u64_at(a, 0));
+                    if let Some(o) = self.open.remove(&u64_at(a, 0)) {
+                        self.ov.closed(&mut ZStore, o.node);
+                    }
                 }
                 Ok(Vec::new())
             }

@@ -724,6 +724,8 @@ pub mod compat {
             }
             /// *stub* w26-k: a new thread takes its creator's own network namespace.
             pub fn inherit_thread_net(_creator: u64, _child: u64, _tgid: u64, _flags: u64) {}
+            /// *stub* w27-c review 1: and its file system state of its own.
+            pub fn inherit_thread_fs(_creator: u64, _child: u64, _tgid: u64, _flags: u64) {}
         }
         use core::sync::atomic::Ordering;
         #[path = "../../../../../src/compat/linux/types.rs"]

@@ -195,14 +195,16 @@ three times in mountinfo (harmless for lookups; to check with pool trees too).
 
 * memory.current counts each process's own pages (anonymous and private copies); page
   cache, tmpfs, shared memory and kernel memory are not charged.
-* memory.max is sampled (every 256 faults: ~1 MiB overshoot possible); kernel-mode faults
-  and `MAP_POPULATE` are only seen at the next user fault; the victim is the largest
+* memory.max is sampled per process (every 256 user faults or 256 kernel-prefaulted pages,
+  checked at the next fault or syscall end: ~1 MiB overshoot per process possible); Hydra has
+  no `MAP_POPULATE`; the victim is the largest
   process of the group (no `memory.oom.group` semantics beyond that).
 * `memory.high`, `memory.low`, `memory.min`, `memory.swap.max` are kept but not applied;
   `docker inspect` shows `OOMKilled=false` (containerd does not see an event).
 * `cpu.max` and `cpu.weight` are accounting only (stored, shown; the scheduler does not
   throttle); `cpu.stat` counts live processes only.
-* the pids check is not atomic with the clone: concurrent clones can overshoot by a few.
+* pids: clones in flight are charged (pending) and zombies count, so concurrent clones do not
+  overshoot pids.max.
 * no "no internal processes" rule; no EBUSY for moving into a group with
   `subtree_control`; interface files are not listed by readdir (open by name works);
   a container's `/sys/fs/cgroup` listing shows the host's group directory names (the files
@@ -211,11 +213,19 @@ three times in mountinfo (harmless for lookups; to check with pool trees too).
 * /proc: root could not read `status` of some sandboxed Firefox processes (own namespaces);
   stricter than Linux, cause open (docs/apps-probe.md section 12).
 * overlay: no `redirect_dir`, `metacopy`, `index`, `nfs_export`, `xino` (accepted, ignored);
-  inode numbers change on copy-up; stale entries in `workdir/work` are not cleaned at mount;
-  only the request's gid counts for group rights (no supplementary groups, no ACLs);
+  inode numbers change on copy-up; only the request's gid counts for group rights (no supplementary groups, no ACLs);
   the internal connection is not kept over a vfs-server restart (the mount then fails with
   ENOTCONN like a FUSE mount whose daemon died); set-user-ID files on an overlay were not
-  tested.
+  tested; the vfs-server FUSE client never sends FORGET, so the overlay's node table grows
+  with every looked-up name of a mount's life (removed names are dropped at their last
+  close); one lock for all overlay requests (a throughput limit, no deadlock: the only call
+  back into the kernel, LX_FH_CHANGED, touches kernel caches only); time-change rules
+  (explicit times = owner, NOW = write right) and chmod/chown set-ID rules are enforced by
+  the client before SETATTR, the daemon does not repeat them; `protected_hardlinks` is
+  checked on overlays only (the pool has no such check).
+* per-thread file system state (a thread that unshared CLONE_NEWNS or chrooted alone): its
+  root and cwd follow it into threads, forks and exec, but `getcwd` and /proc/PID/cwd show
+  the process's path.
 
 ## 6. Final numbers (VM, 4 CPUs, KVM, native snapshotter, all fixes in)
 
@@ -246,3 +256,63 @@ Nothing new is installed by default. Docker stays opt-in: `install-services.sh d
 as in step 1 (its `daemon.json` keeps the native snapshotter). overlay2 is not for use yet
 (section 4). The kernel, drivers and test ELF (`esp/bin/seccomptest.elf`) come with the
 normal deploy.
+
+## 8. Review round 1 (fixes and decisions)
+
+Fixed:
+* overlay O1/O7: `forget` keeps nodes with open handles (detached); an unlinked or
+  renamed-over open file is linked into `work/` first (orphan) and removed at its last
+  RELEASE, so reads and writes through the handle keep working (Linux behaviour).
+* O2: whiteouts are made in `work/` and renamed over the name in one step; a directory being
+  replaced is moved into `work/` first and wiped there; `work/work` is emptied at mount.
+* O3: a WRITE by uid != 0 drops set-user-ID, and set-group-ID with group execute, once per
+  handle (chmod/chown set-ID rules were already applied by the client).
+* O4: `system.*` xattrs need the owner (or root). O5: READ serves the full request (64 KiB
+  pieces, up to 1 MiB) instead of capping at 64 KiB.
+* O8: an overlay mount needs a real CAP_SYS_ADMIN (a user namespace's root could mount
+  before); the mounter needs write and search on upper and work unless CAP_DAC_OVERRIDE.
+  The FUSE header uid is the system-wide uid (kernel creds are not namespaced), checked.
+* O9-O14: names are validated (no `/`, `.`, `..`, empty, > 255 bytes) on every name-taking
+  request; LINK follows `protected_hardlinks`; truncation by the owner skips the write check;
+  RENAME2 (NOREPLACE; other flags EINVAL); renames into the own subtree give EINVAL and keep
+  the node number; a failed copy-up (short read, xattr error) leaves nothing behind; READDIR
+  gives EINVAL if the first entry does not fit.
+* K1/K4: per-thread fs state (own mount namespace or chroot of one thread) is inherited by
+  that thread's new threads, forks and exec; a single-threaded process that already has it
+  and unshares CLONE_NEWNS moves it to the process; per-thread cwd (`chdir` inside the
+  thread's root works, relative lookups use it).
+* K2: memory.max is checked per process (per address space counters), kernel prefaults are
+  counted, and the check also runs at syscall end, not only at the next user fault.
+* K3: setns/unshare EPERM before any per-thread state is made. K5: a new cgroup gets default
+  controller values at once. K6: pids counts zombies and clones in flight (no overshoot).
+* K8: SECCOMP_FILTER_FLAG_TSYNC checks and installs under one scheduler lock (no thread can
+  appear in between). K9: when the last thread of a process dies by a KILL_THREAD filter,
+  the process's status is SIGSYS (Linux can report 0 in that race; Hydra is deterministic;
+  `seccomptest` accepts both on Linux).
+
+Not changed (with reasons):
+* O6 global overlay lock: no deadlock (the only call into the kernel under it, LX_FH_CHANGED,
+  touches kernel caches only); a throughput limit, section 5.
+* O7 FORGET: the vfs-server client never sends FORGET (its own node table grows the same
+  way); removed names are dropped at their last close, section 5.
+* O12 explicit-times rule in the daemon: the client already enforces owner for explicit times
+  and write right for NOW, and sends NOW as explicit times; repeating the owner rule in the
+  daemon would break `touch` by a writer.
+* K7 seccomp error order: Linux checks the length (EINVAL), then NNP/CAP_SYS_ADMIN (EACCES),
+  then verifies the program; Hydra already does the same.
+* K10 (performance only): left for later.
+
+Tests added: host `tests/host-w27-c` 28 tests (6 new overlay tests: open file after unlink,
+rename keeps the node number, whiteout in one step, work dir emptied, failed copy-up, rename
+into itself / NOREPLACE); VM `pivotthread` 25 checks (chdir in the thread's root, relative
+lookup, forked child and new thread stay in the chroot); `seccomptest` KILL_THREAD-last case.
+
+Numbers after review round 1 (VM, KVM): overlay unit 54/54, pivotthread 25/25, docker run
+hello-world 20/20 mean 1911 ms (max 3125 ms), pulls 6.0 s / 5.4 s, busybox wget rc 0,
+memory.max 32M kills a 100 MB allocation (peak 33685504), pids.max 8 refuses forks (peak 8),
+`--pids-limit 10` refuses forks, `--memory 64m` rc 137, `--cpus 0.5` cpu.max `50000 100000`.
+runc on an overlay rootfs still fails as in section 4 (devpts ENOENT): not caused by the
+per-thread fs state fixed here.
+Suites: std suite 121/121 (a first run had 119/121: the new K9 case raced the main thread's
+exit, since fixed in the test, and `sigbusy` 69 % against its 70 % bar during a 1 s service
+hand-off stall, passed in the rerun); host tests 4040 passed in 93 crates.

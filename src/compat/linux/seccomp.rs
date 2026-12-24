@@ -558,15 +558,31 @@ fn set_filter(flags: u64, uargs: u64) -> i64 {
         Err(e) => return e,
     };
     let log = flags & FLAG_LOG != 0;
+    // (review 1, K8: the TSYNC check, the install and the sync under one hold of the
+    // scheduler's lock: no other thread installs a filter of its own in between, which the
+    // sync would otherwise have dropped)
+    let Some(me) = crate::task::with_current_task_mut(|t| t.id.0 as u64) else {
+        return EINVAL;
+    };
+    let mut sched = crate::task::SCHEDULER.lock();
+    let mut cur = None;
+    sched.for_each_task_mut(|t| {
+        if t.id.0 as u64 == me {
+            cur = Some((t.seccomp.filter.clone(), t.tgid, t.seccomp.mode));
+        }
+    });
+    let Some((mine, tgid, mode)) = cur else {
+        return EINVAL;
+    };
+    if mode == 1 {
+        return EINVAL;
+    }
     if flags & FLAG_TSYNC != 0 {
         // As Linux's seccomp_can_sync_threads, before anything changes: every other thread
         // must be unfiltered or run an ancestor of the caller's chain, so syncing only adds
         // filters. Otherwise the first thread that does not is named (or ESRCH).
-        let Some((mine, tgid, me)) = crate::task::with_current_task_mut(|t| (t.seccomp.filter.clone(), t.tgid, t.id.0 as u64)) else {
-            return EINVAL;
-        };
         let mut blocker = None;
-        crate::task::SCHEDULER.lock().for_each_task_mut(|t| {
+        sched.for_each_task_mut(|t| {
             if blocker.is_none() && t.tgid == tgid && t.id.0 as u64 != me {
                 let ok = match t.seccomp.mode {
                     0 => true,
@@ -582,30 +598,21 @@ fn set_filter(flags: u64, uargs: u64) -> i64 {
             return if flags & FLAG_TSYNC_ESRCH != 0 { ESRCH } else { tid };
         }
     }
-    let installed = crate::task::with_current_task_mut(|t| {
-        if t.seccomp.mode == 1 {
-            return Err(EINVAL);
+    let chain_len = prog.len() + mine.as_ref().map_or(0, |p| p.chain_len);
+    if chain_len > MAX_CHAIN_INSNS {
+        return ENOMEM;
+    }
+    let f = Arc::new(Filter { prog, log, prev: mine, chain_len });
+    sched.for_each_task_mut(|t| {
+        if t.id.0 as u64 == me {
+            t.seccomp.filter = Some(f.clone());
+            t.seccomp.mode = 2;
         }
-        let prev = t.seccomp.filter.clone();
-        let chain_len = prog.len() + prev.as_ref().map_or(0, |p| p.chain_len);
-        if chain_len > MAX_CHAIN_INSNS {
-            return Err(ENOMEM);
-        }
-        let f = Arc::new(Filter { prog, log, prev, chain_len });
-        t.seccomp.filter = Some(f.clone());
-        t.seccomp.mode = 2;
-        Ok((f, t.tgid, t.id.0 as u64))
     });
-    let (f, tgid, me) = match installed {
-        Some(Ok(v)) => v,
-        Some(Err(e)) => return e,
-        None => return EINVAL,
-    };
     ANY_FILTER.store(true, Ordering::Relaxed);
     if flags & FLAG_TSYNC != 0 {
         // Every other thread gets the caller's chain: their own chains are ancestors of it
         // (checked above), so no filter of theirs is dropped.
-        let mut sched = crate::task::SCHEDULER.lock();
         sched.for_each_task_mut(|t| {
             if t.tgid == tgid && t.id.0 as u64 != me {
                 t.seccomp.filter = Some(f.clone());
@@ -614,6 +621,7 @@ fn set_filter(flags: u64, uargs: u64) -> i64 {
             }
         });
     }
+    drop(sched);
     0
 }
 

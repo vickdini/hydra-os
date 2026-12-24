@@ -395,6 +395,10 @@ pub fn dispatch_linux_syscall(frame: &mut SyscallFrame) -> i64 {
         set_frame_args(frame, &now);
     }
     ioacct::syscall_done(num, r); // wave13 G13C: /proc/<pid>/io
+    // w27-c review 1 (K2): a memory.max check the call's kernel-side page fills made due
+    if cgroup::MEM_LIMITED.load(core::sync::atomic::Ordering::Relaxed) {
+        cgroup::syscall_end();
+    }
     prof::syscall(num, t0);
     if t0 != 0 {
         prof::slow(num, r, arg0, arg1, arg2, t0);
@@ -2018,11 +2022,15 @@ fn do_clone(frame: &mut SyscallFrame, mut args: [u64; 5], pidfd_ptr: Option<u64>
     // w18-d: the child's tables are made before the scheduler's lock (H2)
     let mut prep = match crate::task::scheduler::clone_prepare(args[0]) {
         Ok(p) => p,
-        Err(_) => return -ENOMEM,
+        Err(_) => {
+            cgroup::clone_done();
+            return -ENOMEM;
+        }
     };
     let r = crate::task::SCHEDULER.lock().spawn_clone_prepared(frame, args, &mut prep);
     drop(prep); // (unused after a failure: dropped after the scheduler's lock)
     crate::task::scheduler::finish_clone();
+    cgroup::clone_done(); // w27-c review 1 (K6): the child counts now (or the clone failed)
     let child = match r {
         Ok(id) => id.0,
         Err(_) => return -ENOMEM,

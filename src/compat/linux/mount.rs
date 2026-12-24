@@ -36,6 +36,7 @@ use spin::Mutex;
 use crate::fs::ZfsClient;
 
 const EPERM: i64 = -1;
+const EACCES: i64 = -13; // w27-c review 1
 const EBUSY: i64 = -16;
 const ENOTDIR: i64 = -20;
 const ENOENT: i64 = -2; // w26-k
@@ -882,7 +883,11 @@ fn overlay_mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -
     if fs != b"overlay" || flags & (MS_REMOUNT | MS_BIND | MS_MOVE) != 0 {
         return None;
     }
-    if !crate::task::with_current_task_mut(|t| t.caps.effective & CAP_SYS_ADMIN != 0).unwrap_or(false) {
+    // (review 1, O8: the system-wide capability, not one valid inside a user namespace only:
+    // the overlay daemon works with the file service's rights and copies files up with their
+    // owners and set-ID bits, which a user namespace's root must not get to place)
+    let (admin, dac) = crate::task::with_current_task_mut(|t| (t.caps.has(CAP_SYS_ADMIN), t.caps.has(1 << 1))).unwrap_or((false, false));
+    if !admin {
         return Some(EPERM);
     }
     let id = current_ns_id();
@@ -927,6 +932,18 @@ fn overlay_mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -
         },
         _ => (0, 0),
     };
+    // (review 1, O8: the mounter needs write and search on upperdir and workdir, unless it
+    // overrides file permissions)
+    if up != 0 && !dac {
+        let c = super::vfs::creds();
+        for d in [up, wk] {
+            match ZfsClient::getattr(d) {
+                Ok(a) if super::vfs::may_access(&a, c.euid, c.egid, 3) => {}
+                Ok(_) => return Some(EACCES),
+                Err(e) => return Some(e),
+            }
+        }
+    }
     let conn = match super::fuse_svc::overlay(&kin, up, wk) {
         Ok(c) => c,
         Err(e) => return Some(e),

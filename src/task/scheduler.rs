@@ -502,7 +502,25 @@ pub fn clone_prepare(flags: u64) -> Result<Option<ClonePrep>, &'static str> {
     let Some((fds, mm)) = x86_64::instructions::interrupts::without_interrupts(|| crate::task::with_current_task_mut(|t| (t.fds.clone(), t.mm.clone()))) else {
         return Ok(None);
     };
-    let fds = if flags & CLONE_FILES != 0 { fds } else { fds.lock().fork_copy().into_shared() };
+    let fds = if flags & CLONE_FILES != 0 {
+        fds
+    } else {
+        let mut copy = fds.lock().fork_copy();
+        // w27-c (review 1, K1): a new process of a thread with a root of its own starts there
+        // (Linux copies the creator's fs_struct), not at the process's root
+        const CLONE_THREAD: u64 = 0x10000;
+        #[cfg(target_os = "uefi")]
+        if flags & CLONE_THREAD == 0 {
+            let (tid, _) = crate::compat::linux::proc::current_ids();
+            if let Some((_, root, root_mnt, cwd, cwd_mnt)) = crate::compat::linux::ns::own_fs_of(tid) {
+                copy.root_ino = root;
+                copy.root_mnt = root_mnt;
+                (copy.cwd_ino, copy.cwd_mnt) = if cwd != 0 { (cwd, cwd_mnt) } else { (root, root_mnt) };
+                copy.cwd_path = alloc::string::String::from("/");
+            }
+        }
+        copy.into_shared()
+    };
     let mm = match mm {
         Some(m) if flags & CLONE_VM == 0 => {
             let child = m.lock().fork()?;
@@ -1842,6 +1860,7 @@ impl Scheduler {
         // (the creator's view where the creator reads it, the child's own in the child's)
         let (seen_by_creator, own) = crate::compat::linux::ns::on_spawn(child_id.0, child_tgid, parent_tgid, flags);
         crate::compat::linux::ns::inherit_thread_net(parent_tid, child_id.0, child_tgid, flags); // w26-k
+        crate::compat::linux::ns::inherit_thread_fs(parent_tid, child_id.0, child_tgid, flags); // w27-c
         if deferred_settid {
             let p = (flags & CLONE_PARENT_SETTID != 0 && ptid != 0).then_some((ptid, seen_by_creator as i32));
             let c = (flags & CLONE_CHILD_SETTID != 0 && ctid != 0 && flags & CLONE_VM != 0).then_some((ctid, own as i32));

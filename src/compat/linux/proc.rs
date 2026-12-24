@@ -316,6 +316,8 @@ pub struct Process {
     /// Process sharing this one's root and working directory (`clone` with `CLONE_FS`
     /// only: they live in the descriptor table, which is not shared), or 0.
     pub fs_peer: u64,
+    /// w27-c review 1 (K9): threads a seccomp `KILL_THREAD` is ending.
+    pub sigsys_threads: Vec<u64>,
 }
 
 /// All Linux processes, including zombies not yet reaped.
@@ -403,6 +405,7 @@ pub fn register_process(pid: u64, ppid: u64, tid: u64, inherit_from: Option<u64>
             abac,
             personality,
             fs_peer: 0,
+            sigsys_threads: Vec::new(),
         }),
     );
     // wave13 GFC begin: EVFILT_PROC NOTE_FORK (one relaxed load while no kqueue watches)
@@ -491,6 +494,13 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     let (ppid, now_zombie) = match procs.get_mut(&pid) {
         Some(p) => {
             p.threads.remove(&tid);
+            // (w27-c review 1, K9: the last thread a seccomp KILL_THREAD ended: SIGSYS)
+            if let Some(i) = p.sigsys_threads.iter().position(|t| *t == tid) {
+                p.sigsys_threads.swap_remove(i);
+                if p.threads.is_empty() && p.exit_status.is_none() {
+                    p.exit_status = Some(31);
+                }
+            }
             p.exit_cred = cred;
             p.dead_ticks.0 += run;
             p.dead_ticks.1 += sys;
@@ -2505,8 +2515,20 @@ pub fn die_by_signal(sig: u32) -> ! {
 /// A seccomp `KILL_THREAD`: ends the calling thread if its process has others, else the
 /// process dies by `SIGSYS` (Linux `do_exit(SIGSYS)` / the last thread's group exit).
 pub fn seccomp_kill_thread() -> ! {
-    let (_, pid) = current_ids();
-    let others = PROCS.lock().get(&pid).map_or(false, |p| p.threads_alive() > 1);
+    let (tid, pid) = current_ids();
+    // (review 1, K9: decided under the process table's lock, threads already on their way out
+    // by a KILL_THREAD not counted: of two at once, the last one takes the process with
+    // SIGSYS, never a normal status)
+    let others = match PROCS.lock().get_mut(&pid) {
+        Some(p) => {
+            let left = p.threads.keys().filter(|t| **t != tid && !p.sigsys_threads.contains(t)).count();
+            if left > 0 {
+                p.sigsys_threads.push(tid);
+            }
+            left > 0
+        }
+        None => false,
+    };
     if others {
         crate::task::exit();
     }

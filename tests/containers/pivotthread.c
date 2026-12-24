@@ -15,6 +15,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int ok, bad;
@@ -55,6 +56,14 @@ static void *worker(void *arg) {
     return NULL;
 }
 
+static volatile int jail_ok;
+static void *jailcheck(void *arg) {
+    (void)arg;
+    struct stat s;
+    jail_ok = stat("/hello", &s) == 0 && stat("/etc/passwd", &s) != 0;
+    return NULL;
+}
+
 // Moby's chrootarchive for `docker cp`: unshare(CLONE_FS|CLONE_NEWNS), rslave, chroot(dir),
 // chdir("/"): the thread sees the dir as "/", the process keeps its root.
 static void *chrooter(void *arg) {
@@ -70,6 +79,30 @@ static void *chrooter(void *arg) {
     struct stat st;
     check("thread 2 sees /hello of the dir", stat("/hello", &st) == 0, errno);
     check("thread 2 does not see /etc/passwd", stat("/etc/passwd", &st) != 0, errno);
+    // review 1 (K4): its own working directory inside the chroot
+    r = mkdir("/sub", 0755);
+    int fd = open("/sub/inner", O_CREAT | O_WRONLY, 0644);
+    if (fd >= 0) close(fd);
+    r = chdir("/sub");
+    check("thread 2 chdir /sub", r == 0, errno);
+    check("thread 2 relative open finds /sub/inner", stat("inner", &st) == 0, errno);
+    check("thread 2 relative open does not find /hello", stat("hello", &st) != 0, errno);
+    r = chdir("/");
+    // review 1 (K1): a process it forks stays in the chroot
+    pid_t c = fork();
+    if (c == 0) {
+        struct stat s2;
+        int in_jail = stat("/hello", &s2) == 0 && stat("/etc/passwd", &s2) != 0;
+        _exit(in_jail ? 0 : 1);
+    }
+    int st2 = 0;
+    waitpid(c, &st2, 0);
+    check("thread 2's child stays in the chroot", WIFEXITED(st2) && WEXITSTATUS(st2) == 0, st2);
+    // ... and a thread it makes too
+    pthread_t t2;
+    pthread_create(&t2, NULL, jailcheck, NULL);
+    pthread_join(t2, NULL);
+    check("thread 2's thread stays in the chroot", jail_ok == 1, 0);
     return NULL;
 }
 

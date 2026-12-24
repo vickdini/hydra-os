@@ -230,6 +230,12 @@ pub mod linux_host {
             true
         }
         pub fn ns_made(_id: u64) {}
+        /// w27-c review 1: *stub*
+        pub fn clone_done() {}
+        /// w27-c review 1: *stub*
+        pub fn syscall_end() {}
+        /// w27-c review 1: *stub* (no group has a memory.max)
+        pub static MEM_LIMITED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     }
     pub mod mount {
         /// w27-c: *stub* a thread's own copy of the table (recorded like `copy_ns`).

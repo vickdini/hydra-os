@@ -49,6 +49,7 @@ pub const EROFS: i64 = -30;
 pub const ENOTEMPTY: i64 = -39;
 pub const ENODATA: i64 = -61;
 pub const ESTALE: i64 = -116;
+pub const EOPNOTSUPP: i64 = -95;
 
 pub const S_IFMT: u32 = 0o170000;
 pub const S_IFDIR: u32 = 0o040000;
@@ -157,6 +158,12 @@ pub struct Overlay {
     /// The work directory (copy-ups are made there).
     pub work: Option<u64>,
     seq: u64,
+    /// w27-c review 1 (O1): open handles per node; nodes removed or renamed over while open
+    /// (no name any more: kept until their last handle goes); and the names in the work
+    /// directory that keep such a node's upper object alive (a link made before the removal).
+    opens: BTreeMap<u64, u32>,
+    detached: BTreeSet<u64>,
+    orphans: BTreeMap<u64, Vec<u8>>,
 }
 
 /// A merged directory entry: name, `DT_*` type, the object.
@@ -171,7 +178,7 @@ impl Overlay {
         }
         let mut nodes = BTreeMap::new();
         nodes.insert(1, ONode { parent: 0, name: Vec::new(), upper, lower: lowers.to_vec(), dir: true });
-        Ok(Overlay { nodes, by_name: BTreeMap::new(), next: 2, work, seq: 0 })
+        Ok(Overlay { nodes, by_name: BTreeMap::new(), next: 2, work, seq: 0, opens: BTreeMap::new(), detached: BTreeSet::new(), orphans: BTreeMap::new() })
     }
 
     pub fn node(&self, n: u64) -> Result<&ONode, i64> {
@@ -250,11 +257,100 @@ impl Overlay {
         id
     }
 
-    /// Forgets the name `name` in `parent` (removed, renamed away).
+    /// The name `name` in `parent` is gone (removed, renamed over): its node goes too, unless
+    /// a handle has it open (review 1, O1: an open-then-unlinked file keeps working through
+    /// its node until the last handle goes, [`Overlay::closed`]).
     fn forget(&mut self, parent: u64, name: &[u8]) {
         if let Some(id) = self.by_name.remove(&(parent, name.to_vec())) {
-            self.nodes.remove(&id);
+            if self.opens.get(&id).copied().unwrap_or(0) > 0 {
+                self.detached.insert(id);
+            } else {
+                self.nodes.remove(&id);
+            }
         }
+    }
+
+    /// Whether node `id` has open handles.
+    fn busy(&self, id: u64) -> bool {
+        self.opens.get(&id).copied().unwrap_or(0) > 0
+    }
+
+    /// w27-c review 1 (O1): a handle of node `n` was opened.
+    pub fn opened(&mut self, n: u64) {
+        *self.opens.entry(n).or_insert(0) += 1;
+    }
+
+    /// w27-c review 1 (O1): a handle of node `n` was released: a node without a name any more
+    /// goes with its last handle, and the work directory's link that kept its object.
+    pub fn closed(&mut self, s: &mut dyn Store, n: u64) {
+        let left = match self.opens.get_mut(&n) {
+            Some(c) => {
+                *c = c.saturating_sub(1);
+                *c
+            }
+            None => return,
+        };
+        if left > 0 {
+            return;
+        }
+        self.opens.remove(&n);
+        if self.detached.remove(&n) {
+            self.nodes.remove(&n);
+            if let (Some(name), Some(work)) = (self.orphans.remove(&n), self.work) {
+                let _ = s.unlink(work, &name);
+            }
+        }
+    }
+
+    /// w27-c review 1 (O1): before node `id`'s upper object loses its last name while a handle
+    /// has it open: a link in the work directory keeps the object (and its data) alive.
+    fn keep_open_object(&mut self, s: &mut dyn Store, id: Option<u64>, upper: Option<u64>, dir: bool) -> Result<(), i64> {
+        let (Some(id), Some(u), Some(work)) = (id, upper, self.work) else { return Ok(()) };
+        if dir || !self.busy(id) || self.orphans.contains_key(&id) {
+            return Ok(());
+        }
+        let name = self.temp_name();
+        s.link(u, work, &name)?;
+        self.orphans.insert(id, name);
+        Ok(())
+    }
+
+    /// The node of `name` in `parent`, if one is known.
+    fn known(&self, parent: u64, name: &[u8]) -> Option<u64> {
+        self.by_name.get(&(parent, name.to_vec())).copied()
+    }
+
+    /// w27-c review 1 (O2): puts a whiteout at `name` in upper directory `pu` in one step: made
+    /// in the work directory and renamed over (a file there is replaced at once; a directory
+    /// is first moved into the work directory, and moved back if the whiteout cannot follow).
+    /// A failure leaves the old entry in place, so the lower layers never show through.
+    fn whiteout_over(&mut self, s: &mut dyn Store, pu: u64, name: &[u8], dir_there: bool) -> Result<(), i64> {
+        let work = self.work.ok_or(EROFS)?;
+        let wh = self.temp_name();
+        s.mknod(work, &wh, S_IFCHR, 0, 0, 0)?;
+        let moved = if dir_there {
+            let away = self.temp_name();
+            if let Err(e) = s.rename(pu, name, work, &away) {
+                let _ = s.unlink(work, &wh);
+                return Err(e);
+            }
+            Some(away)
+        } else {
+            None
+        };
+        if let Err(e) = s.rename(work, &wh, pu, name) {
+            let _ = s.unlink(work, &wh);
+            if let Some(away) = &moved {
+                let _ = s.rename(work, away, pu, name);
+            }
+            return Err(e);
+        }
+        if let Some(away) = moved {
+            // (the old directory's leftovers: its whiteouts; a failure leaves them in the work
+            // directory, which the next mount empties)
+            let _ = wipe(s, work, &away);
+        }
+        Ok(())
     }
 
     /// `LOOKUP`: the node of `name` in `parent` and its attributes.
@@ -296,7 +392,10 @@ impl Overlay {
             return Ok(u);
         }
         let work = self.work.ok_or(EROFS)?;
-        let pu = self.copy_up(s, node.parent)?;
+        // (review 1, O1: a node with no name any more, open: its copy stays in the work
+        // directory, it must not reappear in its old place)
+        let detached = self.detached.contains(&n);
+        let pu = if detached { 0 } else { self.copy_up(s, node.parent)? };
         let low = *node.lower.first().ok_or(EIO)?;
         let a = s.getattr(low)?;
         let tmp = self.temp_name();
@@ -306,40 +405,52 @@ impl Overlay {
                 let t = s.readlink(low)?;
                 s.symlink(work, &tmp, &t, a.uid, a.gid)?
             }
-            S_IFREG => {
-                let f = s.mknod(work, &tmp, S_IFREG | (a.mode & 0o7777), 0, a.uid, a.gid)?;
+            S_IFREG => s.mknod(work, &tmp, S_IFREG | (a.mode & 0o7777), 0, a.uid, a.gid)?,
+            _ => s.mknod(work, &tmp, a.mode, a.rdev, a.uid, a.gid)?,
+        };
+        // (review 1, O9: every step's failure removes the half-made copy: no leftovers in the
+        // work directory, no short copy)
+        let filled = (|| -> Result<(), i64> {
+            if a.mode & S_IFMT == S_IFREG {
                 let mut off = 0u64;
                 while off < a.size {
                     let want = (a.size - off).min(CHUNK as u64) as usize;
                     let data = s.read(low, off, want)?;
                     if data.is_empty() {
-                        break;
+                        return Err(EIO); // (shorter than its size: not copied as truncated)
                     }
-                    let w = s.write(f, off, &data)?;
+                    let w = s.write(made, off, &data)?;
                     if w == 0 {
-                        let _ = s.unlink(work, &tmp);
                         return Err(EIO);
                     }
                     off += w as u64;
                 }
-                f
             }
-            _ => s.mknod(work, &tmp, a.mode, a.rdev, a.uid, a.gid)?,
-        };
-        // (xattrs but the overlay's own; then the mode again, which a chown may have
-        // cleared set-ID bits of, and the times)
-        if let Ok(names) = s.listxattr(low) {
-            for x in names.iter().filter(|x| !x.starts_with(PRIVATE)) {
-                if let Ok(v) = s.getxattr(low, x) {
-                    let _ = s.setxattr(made, x, &v, 0);
+            // (xattrs but the overlay's own; then the mode again, which a chown may have
+            // cleared set-ID bits of, and the times)
+            match s.listxattr(low) {
+                Ok(names) => {
+                    for x in names.iter().filter(|x| !x.starts_with(PRIVATE)) {
+                        let v = s.getxattr(low, x)?;
+                        s.setxattr(made, x, &v, 0)?;
+                    }
                 }
+                Err(EOPNOTSUPP) | Err(ENODATA) => {}
+                Err(e) => return Err(e),
             }
-        }
-        let set = SetA { mode: (a.mode & S_IFMT != S_IFLNK).then_some(a.mode & 0o7777), atime: Some(a.atime), mtime: Some(a.mtime), ..SetA::default() };
-        let _ = s.setattr(made, &set);
-        if let Err(e) = s.rename(work, &tmp, pu, &node.name) {
+            let set = SetA { mode: (a.mode & S_IFMT != S_IFLNK).then_some(a.mode & 0o7777), atime: Some(a.atime), mtime: Some(a.mtime), ..SetA::default() };
+            s.setattr(made, &set)?;
+            if !detached {
+                s.rename(work, &tmp, pu, &node.name)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = filled {
             let _ = if a.is_dir() { s.rmdir(work, &tmp) } else { s.unlink(work, &tmp) };
             return Err(e);
+        }
+        if detached {
+            self.orphans.insert(n, tmp);
         }
         if let Some(m) = self.nodes.get_mut(&n) {
             m.upper = Some(made);
@@ -424,28 +535,28 @@ impl Overlay {
         if !self.readdir(s, id)?.is_empty() {
             return Err(ENOTEMPTY);
         }
-        // (the upper directory's whiteouts go first)
-        if let Some(u) = n.upper {
-            for (wname, _, t) in s.readdir(u)? {
-                if t == DT_CHR {
-                    s.unlink(u, &wname)?;
-                }
-            }
-        }
         self.remove(s, parent, name, &n)
     }
 
     fn remove(&mut self, s: &mut dyn Store, parent: u64, name: &[u8], n: &ONode) -> Result<(), i64> {
-        if self.work.is_none() {
-            return Err(EROFS);
-        }
+        let work = self.work.ok_or(EROFS)?;
         let below = self.lower_has(s, parent, name)?;
         let pu = self.copy_up(s, parent)?;
-        if n.upper.is_some() {
-            if n.dir { s.rmdir(pu, name)? } else { s.unlink(pu, name)? }
-        }
+        let id = self.known(parent, name);
+        self.keep_open_object(s, id, n.upper, n.dir)?;
         if below {
-            s.mknod(pu, name, S_IFCHR, 0, 0, 0)?;
+            // (review 1, O2: in one step, the lower entry never shows through)
+            self.whiteout_over(s, pu, name, n.upper.is_some() && n.dir)?;
+        } else if let Some(_) = n.upper {
+            if n.dir {
+                // (its leftovers, whiteouts only as it is empty as merged: moved into the work
+                // directory and removed there, so a failure leaves nothing half-removed)
+                let away = self.temp_name();
+                s.rename(pu, name, work, &away)?;
+                let _ = wipe(s, work, &away);
+            } else {
+                s.unlink(pu, name)?;
+            }
         }
         self.forget(parent, name);
         Ok(())
@@ -482,6 +593,17 @@ impl Overlay {
                 return Ok(());
             }
         }
+        // (review 1, O14: not into its own subtree)
+        if src.dir {
+            let sid0 = self.known(sp, sname);
+            let mut up = dp;
+            while up > 1 {
+                if Some(up) == sid0 {
+                    return Err(EINVAL);
+                }
+                up = self.nodes.get(&up).map_or(0, |n| n.parent);
+            }
+        }
         let sid = self.intern(src.clone());
         self.copy_up(s, sid)?;
         let src_below = self.lower_has(s, sp, sname)?;
@@ -490,9 +612,33 @@ impl Overlay {
         if dst.is_none() {
             Self::clear_whiteout(s, pd, dname)?;
         }
-        s.rename(ps, sname, pd, dname)?;
-        if src_below {
-            s.mknod(ps, sname, S_IFCHR, 0, 0, 0)?;
+        // (review 1, O1: a file renamed over while open keeps its object)
+        if let Some(d) = &dst {
+            let did = self.known(dp, dname);
+            self.keep_open_object(s, did, d.upper, d.dir)?;
+        }
+        // (review 1, O2: the whiteout for the old name is made first, then renamed into place;
+        // if that fails the source goes back)
+        let wh = if src_below {
+            let work = self.work.ok_or(EROFS)?;
+            let w = self.temp_name();
+            s.mknod(work, &w, S_IFCHR, 0, 0, 0)?;
+            Some((work, w))
+        } else {
+            None
+        };
+        if let Err(e) = s.rename(ps, sname, pd, dname) {
+            if let Some((work, w)) = &wh {
+                let _ = s.unlink(*work, w);
+            }
+            return Err(e);
+        }
+        if let Some((work, w)) = &wh {
+            if let Err(e) = s.rename(*work, w, ps, sname) {
+                let _ = s.unlink(*work, w);
+                let _ = s.rename(pd, dname, ps, sname);
+                return Err(e);
+            }
         }
         let moved = self.nodes.get(&sid).and_then(|n| n.upper);
         if src.dir {
@@ -502,9 +648,33 @@ impl Overlay {
                 }
             }
         }
-        self.forget(sp, sname);
+        // (review 1, O1: the moved node keeps its number under its new name; the one renamed
+        // over loses its name)
         self.forget(dp, dname);
+        self.by_name.remove(&(sp, sname.to_vec()));
+        if let Some(m) = self.nodes.get_mut(&sid) {
+            m.parent = dp;
+            m.name = dname.to_vec();
+        }
+        self.by_name.insert((dp, dname.to_vec()), sid);
         Ok(())
+    }
+
+    /// `RENAME2` with `RENAME_NOREPLACE` (`EEXIST` if `dname` is there); `RENAME_EXCHANGE`
+    /// and `RENAME_WHITEOUT` are not done (`EINVAL`, callers fall back).
+    pub fn rename2(&mut self, s: &mut dyn Store, sp: u64, sname: &[u8], dp: u64, dname: &[u8], flags: u32) -> Result<(), i64> {
+        const NOREPLACE: u32 = 1;
+        if flags & !NOREPLACE != 0 {
+            return Err(EINVAL);
+        }
+        if flags & NOREPLACE != 0 {
+            match self.resolve(s, dp, dname) {
+                Ok(_) => return Err(EEXIST),
+                Err(ENOENT) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.rename(s, sp, sname, dp, dname)
     }
 
     /// `LINK` of node `n` as `name` in `parent`.
@@ -567,11 +737,51 @@ impl Overlay {
     }
 }
 
+/// Removes `name` in directory `dir` with everything below it (the work directory's
+/// leftovers). Depth-first with an explicit stack (no recursion on deep trees).
+pub fn wipe(s: &mut dyn Store, dir: u64, name: &[u8]) -> Result<(), i64> {
+    let top = s.lookup(dir, name)?;
+    if !s.getattr(top)?.is_dir() {
+        return s.unlink(dir, name);
+    }
+    // (directory, its parent, its name)
+    let mut stack: Vec<(u64, u64, Vec<u8>)> = alloc::vec![(top, dir, name.to_vec())];
+    let mut steps = 0u32;
+    while let Some((d, parent, dname)) = stack.last().cloned() {
+        steps += 1;
+        if steps > 1_000_000 {
+            return Err(EIO);
+        }
+        let mut sub = None;
+        for (n, i, t) in s.readdir(d)? {
+            if t == DT_DIR || (t == 0 && s.getattr(i)?.is_dir()) {
+                sub = Some((i, n));
+                break;
+            }
+            s.unlink(d, &n)?;
+        }
+        match sub {
+            Some((i, n)) => stack.push((i, d, n)),
+            None => {
+                s.rmdir(parent, &dname)?;
+                stack.pop();
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The directory the overlay works in: `work` (the mount's workdir) holds a directory `work`
-/// (mode 0, as Linux makes it; Docker chowns it after the mount), made when missing.
+/// (mode 0, as Linux makes it; Docker chowns it after the mount), made when missing and
+/// emptied at each mount (review 1, O9: as Linux, leftovers of an earlier mount go).
 pub fn work_dir(s: &mut dyn Store, work: u64) -> Result<u64, i64> {
     match s.lookup(work, b"work") {
-        Ok(i) if s.getattr(i)?.is_dir() => Ok(i),
+        Ok(i) if s.getattr(i)?.is_dir() => {
+            for (n, _, _) in s.readdir(i)? {
+                wipe(s, i, &n)?;
+            }
+            Ok(i)
+        }
         Ok(_) => {
             s.unlink(work, b"work")?;
             s.mkdir(work, b"work", 0, 0, 0)

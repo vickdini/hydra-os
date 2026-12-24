@@ -18,6 +18,7 @@ pub const MKDIR: u32 = 9;
 pub const UNLINK: u32 = 10;
 pub const RMDIR: u32 = 11;
 pub const RENAME: u32 = 12;
+pub const RENAME2: u32 = 45; // w27-c review 1
 pub const LINK: u32 = 13;
 pub const OPEN: u32 = 14;
 pub const READ: u32 = 15;

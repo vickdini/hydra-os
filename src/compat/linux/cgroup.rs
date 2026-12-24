@@ -37,8 +37,45 @@ static CTLS: spin::Mutex<rules::Ctls> = spin::Mutex::new(rules::Ctls::new());
 pub static MEM_LIMITED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Whether some group has a `pids.max`: `clone`'s gate.
 static PIDS_LIMITED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// Page faults counted while [`MEM_LIMITED`] (every 256th is checked).
-static FAULTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Page faults counted while [`MEM_LIMITED`], per process (by its number's slot; every
+/// 256th of a slot is checked). w27-c review 1 (K2): per slot, not one counter for all, so a
+/// process's own faults decide when it is checked.
+static FAULTS: [core::sync::atomic::AtomicU32; 64] = [const { core::sync::atomic::AtomicU32::new(0) }; 64];
+/// w27-c review 1 (K2): a slot whose process had pages filled in by the kernel (a system
+/// call's buffer: `prefault_current`) past a 256-page step: checked at its next fault or
+/// at the end of its system call.
+static DUE: [core::sync::atomic::AtomicBool; 64] = [const { core::sync::atomic::AtomicBool::new(false) }; 64];
+
+/// w27-c review 1 (K2): `pages` pages of the calling process were filled in by the kernel
+/// (`prefault_current` for writing): they count as faults.
+#[cfg(target_os = "uefi")]
+pub fn note_populated(pages: u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !MEM_LIMITED.load(Relaxed) || pages == 0 {
+        return;
+    }
+    let slot = mm_slot();
+    let n = pages.min(u32::MAX as u64 / 2) as u32;
+    let old = FAULTS[slot].fetch_add(n, Relaxed);
+    if old >> 8 != old.wrapping_add(n) >> 8 {
+        DUE[slot].store(true, Relaxed);
+    }
+}
+
+/// w27-c review 1 (K2): the end of a system call while [`MEM_LIMITED`] (no lock held): a
+/// check that [`note_populated`] made due; an OOM kill of the caller is posted (the signal
+/// is taken on the way out).
+#[cfg(target_os = "uefi")]
+pub fn syscall_end() {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !DUE[mm_slot()].swap(false, Relaxed) {
+        return;
+    }
+    let (_, me) = super::proc::current_ids();
+    if check_now(me) {
+        super::proc::post_process(me, 9);
+    }
+}
 
 /// Sets the gates from the table.
 fn refresh(ctls: &rules::Ctls) {
@@ -109,7 +146,7 @@ fn memory_current(g: &str) -> u64 {
 
 /// Group `g`'s tasks, its peak kept.
 fn pids_current(g: &str) -> u64 {
-    let n = members(g).iter().map(|m| m.1).sum();
+    let n = task_count(g);
     if let Some(c) = CTLS.lock().get_mut(g) {
         c.pids_peak = c.pids_peak.max(n);
     }
@@ -123,10 +160,25 @@ fn pids_current(g: &str) -> u64 {
 #[cfg(target_os = "uefi")]
 pub fn fault_check() -> bool {
     use core::sync::atomic::Ordering::Relaxed;
-    if FAULTS.fetch_add(1, Relaxed) & 255 != 0 {
+    let slot = mm_slot();
+    if FAULTS[slot].fetch_add(1, Relaxed) & 255 != 0 && !DUE[slot].swap(false, Relaxed) {
         return false;
     }
-    let (_, me) = super::proc::current_ids();
+    check_now(super::proc::current_ids().1)
+}
+
+/// The counter slot of the calling task's address space (no lock taken: `prefault_current`
+/// may run with the scheduler's lock held).
+#[cfg(target_os = "uefi")]
+fn mm_slot() -> usize {
+    crate::memory::vm::current_mm_key() % 64
+}
+
+
+/// The memory check of process `me`'s groups: whether `me` is to be killed (the other
+/// victims are signalled here).
+#[cfg(target_os = "uefi")]
+fn check_now(me: u64) -> bool {
     let Some(group) = super::proc::PROCS.lock().get(&me).and_then(|p| p.cgroup.clone()) else { return false };
     let limits: alloc::vec::Vec<(String, u64, u64, bool)> = {
         let ctls = CTLS.lock();
@@ -168,6 +220,43 @@ pub fn fault_check() -> bool {
     me_too
 }
 
+/// w27-c review 1 (K6): the tasks group `g` and those below hold for `pids.current`: live
+/// threads, and zombies until reaped (as Linux), one each.
+#[cfg(target_os = "uefi")]
+fn task_count(g: &str) -> u64 {
+    let procs = super::proc::PROCS.lock();
+    procs.values().filter(|p| rules::within(p.cgroup.as_deref().unwrap_or(""), g)).map(|p| if p.zombie { 1 } else { p.thread_count().max(1) }).sum()
+}
+#[cfg(not(target_os = "uefi"))]
+fn task_count(_g: &str) -> u64 {
+    0
+}
+
+/// w27-c review 1 (K6): clones let through by [`may_clone`] and not yet made (or failed):
+/// per group, and per creating thread the groups it was charged to ([`clone_done`]).
+static PENDING: spin::Mutex<alloc::collections::BTreeMap<String, u64>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
+static PENDING_BY: spin::Mutex<alloc::collections::BTreeMap<u64, alloc::vec::Vec<String>>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
+
+/// w27-c review 1 (K6): the clone [`may_clone`] let through is made (its child counts now) or
+/// failed: its charge goes.
+pub fn clone_done() {
+    use core::sync::atomic::Ordering::Relaxed;
+    if !PIDS_LIMITED.load(Relaxed) && PENDING_BY.lock().is_empty() {
+        return;
+    }
+    let (tid, _) = super::proc::current_ids();
+    let Some(groups) = PENDING_BY.lock().remove(&tid) else { return };
+    let mut p = PENDING.lock();
+    for g in groups {
+        if let Some(n) = p.get_mut(&g) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                p.remove(&g);
+            }
+        }
+    }
+}
+
 /// `clone` of the caller (a process or a thread) while some group has a `pids.max`: false
 /// (`EAGAIN`) when one of the caller's groups has no room for one more task (its
 /// `pids.events` `max` counted).
@@ -185,9 +274,20 @@ pub fn may_clone() -> bool {
     if limits.is_empty() {
         return true;
     }
-    let uses: alloc::vec::Vec<(&str, u64, u64)> = limits.iter().map(|(g, max)| (g.as_str(), members(g).iter().map(|m| m.1).sum(), *max)).collect();
+    // (review 1, K6: zombies count; and the clones let through but not made yet, charged
+    // under the same lock as the check: concurrent clones do not overshoot)
+    let mut pending = PENDING.lock();
+    let uses: alloc::vec::Vec<(&str, u64, u64)> = limits.iter().map(|(g, max)| (g.as_str(), task_count(g) + pending.get(g.as_str()).copied().unwrap_or(0), *max)).collect();
     match rules::over_limit(&uses, 1) {
         None => {
+            let (tid, _) = super::proc::current_ids();
+            let mut charged = alloc::vec::Vec::new();
+            for u in &uses {
+                *pending.entry(String::from(u.0)).or_insert(0) += 1;
+                charged.push(String::from(u.0));
+            }
+            drop(pending);
+            PENDING_BY.lock().insert(tid, charged);
             let mut ctls = CTLS.lock();
             for u in &uses {
                 if let Some(c) = ctls.get_mut(u.0) {
@@ -271,9 +371,22 @@ static NS_ROOTS: spin::Mutex<alloc::collections::BTreeMap<u64, alloc::sync::Arc<
 /// `CLONE_NEWCGROUP`): its root is the caller's group (a child starts in its parent's).
 pub fn ns_made(id: u64) {
     let (_, me) = super::proc::current_ids();
-    let g = super::proc::PROCS.lock().get(&me).and_then(|p| p.cgroup.clone());
+    let (g, live) = {
+        let procs = super::proc::PROCS.lock();
+        #[cfg(target_os = "uefi")]
+        let live: alloc::collections::BTreeSet<u64> = procs.values().filter(|p| !p.zombie).map(|p| p.ns.cgroup).collect();
+        #[cfg(not(target_os = "uefi"))]
+        let live: alloc::collections::BTreeSet<u64> = alloc::collections::BTreeSet::new();
+        (procs.get(&me).and_then(|p| p.cgroup.clone()), live)
+    };
+    let mut roots = NS_ROOTS.lock();
+    // (review 1, K6: namespaces no live process is in any more go: the table does not grow
+    // without bound; a namespace kept only by a /proc/<pid>/ns file shows the root group then)
+    if roots.len() >= 64 {
+        roots.retain(|k, _| live.contains(k));
+    }
     if let Some(g) = g {
-        NS_ROOTS.lock().insert(id, g);
+        roots.insert(id, g);
     }
 }
 
@@ -540,8 +653,12 @@ pub fn svc_ctl(h: crate::ipc::protocol::SvcId, a: u64, b: u64, c: u64) -> i64 {
         LX_CG_MADE => {
             let r = rules::made(&mut GROUPS.lock(), g, (c as u32, (c >> 32) as u32)).map_or_else(|e| e, |_| 0);
             // (w27-c: a new group's controllers start afresh)
+            // (review 1, K5: reset, not kept: a group made again after a removal does not
+            // inherit the old limits)
             if r == 0 {
-                CTLS.lock().entry(String::from(g)).or_default();
+                let mut ctls = CTLS.lock();
+                ctls.insert(String::from(g), rules::Ctl::default());
+                refresh(&ctls);
             }
             r
         }

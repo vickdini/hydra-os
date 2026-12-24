@@ -1326,3 +1326,15 @@ Shared files edited:
   (stubs), `tests/host-t33`; new crate `tests/host-w27-c` (cgroup rules, overlay). VM tests:
   `tests/containers/{runcloop,dockerloop,cgroups,overlay,dockerovl,pivot,ovlpivot,runcovl,runcseq}.sh`, `runcseq.py`, `pivotthread.c`, `vm-sandbox.sh` +
   `sandbox-check.sh`; `tests/linux/seccomptest.c` (esp/bin/seccomptest.elf, copy at merge).
+- Review round 1 (shared files): `src/task/scheduler.rs` (`ns::inherit_thread_fs` after
+  `inherit_thread_net`; `clone_prepare` gives a fork of a thread with its own fs state that
+  thread's root/cwd), `src/memory/vm.rs` (`current_mm_key`; `prefault_current` calls
+  `cgroup::note_populated`), `src/compat/linux/mod.rs` (`cgroup::syscall_end` after
+  `ioacct::syscall_done` while `MEM_LIMITED`; `cgroup::clone_done` in `do_clone`),
+  `src/compat/linux/proc.rs` (`Process.sigsys_threads`; exit status SIGSYS when the last
+  thread was a KILL_THREAD victim), `src/compat/linux/mount.rs` (overlay mount needs a real
+  CAP_SYS_ADMIN, not a userns one; write+search on upper/work), `src/compat/linux/seccomp.rs`
+  (TSYNC under one scheduler lock), `src/lx/fileh.rs` (thread cwd for threads with own fs
+  state), vfs-server `fuse/wire.rs` (`RENAME2`), stubs `tests/host-t29` (cgroup
+  `clone_done`/`syscall_end`/`MEM_LIMITED`), `tests/host-t30` (`ns::thread_chdir`/`thread_cwd`),
+  `tests/host-t31` (`ns::inherit_thread_fs`).
