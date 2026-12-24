@@ -1709,7 +1709,11 @@ pub fn udp_bind(id: u32, ip: [u8; 4], port: u16, reuse_addr: bool, reuse_port: b
     let mut stack = STACK.lock();
     let cur = stack.udp.get(&id).ok_or(-9i64)?.local_port;
     let port = if port == 0 { cur } else { port };
-    let new = crate::mcast::Sock { id, port, ip, v4, v6, dev, reuse_addr, reuse_port, uid, order: BIND_ORDER.fetch_add(1, Ordering::Relaxed), peer: None };
+    // (a bind again to the same address and port, after a sharing option changed, keeps its
+    // place in the unicast order)
+    let old = stack.udp.get(&id).map(|u| u.rule).filter(|r| r.port == port && r.ip == ip && r.order != 0 && cur == port);
+    let order = old.map_or_else(|| BIND_ORDER.fetch_add(1, Ordering::Relaxed), |r| r.order);
+    let new = crate::mcast::Sock { id, port, ip, v4, v6, dev, reuse_addr, reuse_port, uid, order, peer: None };
     if stack.udp.iter().any(|(&o, u)| o != id && crate::mcast::bind_conflict(&u.rule, &new)) {
         return Err(EADDRINUSE);
     }

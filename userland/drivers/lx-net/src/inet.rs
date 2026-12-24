@@ -362,6 +362,10 @@ impl Sock {
         let id = stack::udp_open_in(self.ns, self.bound_port)?;
         self.udp = Some(id);
         track(id, slot);
+        // w27-m: the multicast options set before the socket had a handle
+        if self.opts.generation() != 0 {
+            sync_mc(self, id);
+        }
         Ok(id)
     }
 
@@ -869,7 +873,9 @@ fn mc_after_set(s: &mut Sock, level: u32, name: u32) {
     if matches!((level, name), (0, IP_MULTICAST_TTL | IP_MULTICAST_LOOP | IP_MULTICAST_ALL) | (41, IPV6_MULTICAST_HOPS | IPV6_MULTICAST_ALL)) {
         sync_mc(s, id);
     }
-    if (level, name) == (1, 25) && s.udp_used {
+    // (SO_REUSEADDR / SO_REUSEPORT after the bind count too, as on Linux: avahi-daemon
+    // sets them only once its bind went through; SO_BINDTODEVICE)
+    if matches!((level, name), (1, 2 | 15 | 25)) && s.udp_used {
         let (ip, port) = (s.bound_ip, s.bound_port);
         let _ = udp_bind_now(s, id, ip, port);
     }
@@ -1512,7 +1518,8 @@ fn bind(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32) -> i64 {
             if s.stream && landlock(cx, port, BIND_TCP).is_err() {
                 return EACCES;
             }
-            if ip != [0; 4] && !stack::is_local_in(s.ns, ip) {
+            // (w27-m: a datagram socket may bind a multicast group's address, as mDNS programs do)
+            if ip != [0; 4] && !stack::is_local_in(s.ns, ip) && !(!s.stream && crate::mcopt::is_mcast4(ip)) {
                 return EADDRNOTAVAIL;
             }
             if port != 0 && port < 1024 && !cap_over(cx, CAP_NET_BIND_SERVICE, s.ns) { // wave16 GS
@@ -1784,7 +1791,22 @@ fn send(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, segs: &[(u64, u64)], flags:
         Some(d) => d,
         None => return Out::Done(EDESTADDRREQ),
     };
+    // w27-m: a broadcast needs SO_BROADCAST (Linux: EACCES)
+    if ip[3] == 255 && !sock.lock().opts.flag(1, 6) {
+        let ns = sock.lock().ns;
+        let directed = ip == [255; 4]
+            || stack::iflist(ns).iter().any(|i| {
+                i.addrs.iter().any(|&(a, p)| p > 0 && p < 31 && (u32::from_be_bytes(a) | (u32::MAX >> p)) == u32::from_be_bytes(ip))
+            });
+        if directed {
+            return Out::Done(EACCES);
+        }
+    }
     if dead {
+        // (w27-m: one made again after a net-server restart waits for it)
+        if sock.lock().reviving() {
+            return Out::Done(if nonblock { EAGAIN } else { stack::ENETDOWN });
+        }
         return Out::Done(stack::ENETDOWN);
     }
     let id = {

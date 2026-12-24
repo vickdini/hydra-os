@@ -255,7 +255,8 @@ pub fn send_udp4(ns: u32, oif: u32, src: [u8; 4], dst: [u8; 4], sport: u16, dpor
     }
     // Loopback to local members (Linux's `ip_mc_output`: IP_MULTICAST_LOOP and the
     // interface's membership; broadcasts always)
-    if lp && (bcast || MC.lock().is_member(ns, ifindex, Group::V4(dst))) {
+    let member = MC.lock().is_member(ns, ifindex, Group::V4(dst));
+    if lp && (bcast || member) {
         let rx = Rx { src, sport, data: data.to_vec(), stamp: stack::arrival_stamp(), dst, iif: ifindex, ttl, src6: None, dst6: None };
         stack::udp_deliver(rx, dport, true);
     }
@@ -372,7 +373,6 @@ pub fn input6(c: usize, src_mac: [u8; 6], payload: &[u8]) {
         _ => {}
     }
 }
-// w27-m end
 
 // ----------------------------------------------------------------------
 // Transmit queue lengths (`SIOCSIFTXQLEN`, `IFLA_TXQLEN`): kept, not used for sending
@@ -402,3 +402,4 @@ pub fn set_txqlen(ns: u32, index: u32, v: u32) -> i64 {
 pub fn txq_forget(ns: u32, index: u32) {
     TXQ.lock().remove(&(ns, index));
 }
+// w27-m end

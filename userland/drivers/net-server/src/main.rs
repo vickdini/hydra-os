@@ -501,7 +501,7 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
                             d[n + 16..n + 32].copy_from_slice(&rx.dst6.unwrap_or([0; 16]));
                         }
                         let w3 = n as u64 | if wire { NETS_RX_V6WIRE } else { 0 } | (rx.ttl as u64) << 24 | (rx.iif as u64) << 32;
-                        reply([rx.data.len() as u64 | addr(rx.dst) << 32, addr(rx.src) << 16 | rx.sport as u64, rx.stamp, w3])
+                        reply([addr(rx.dst) | (rx.data.len() as u64) << 32, addr(rx.src) << 16 | rx.sport as u64, rx.stamp, w3])
                     }
                     None => result(EINVAL),
                 }

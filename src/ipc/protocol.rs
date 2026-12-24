@@ -4236,48 +4236,67 @@ pub const NETS_LINK_BRIDGE: u32 = 4;
 /// -> `[port]`; flags [`NETS_UBIND_REUSEADDR`] .. [`NETS_UBIND_V6`]. `-EADDRINUSE` when
 /// another socket holds the port in a way Linux's rules refuse.
 pub const MSG_NETS_UDP_BIND: u32 = 0x9080;
+/// `SO_REUSEADDR` (a [`MSG_NETS_UDP_BIND`] flag).
 pub const NETS_UBIND_REUSEADDR: u64 = 1;
+/// `SO_REUSEPORT` (a [`MSG_NETS_UDP_BIND`] flag).
 pub const NETS_UBIND_REUSEPORT: u64 = 2;
+/// Takes IPv4 datagrams (a [`MSG_NETS_UDP_BIND`] flag).
 pub const NETS_UBIND_V4: u64 = 4;
+/// Takes IPv6 datagrams (a [`MSG_NETS_UDP_BIND`] flag).
 pub const NETS_UBIND_V6: u64 = 8;
 /// Joins or leaves a multicast group `[handle, op, group, interface index | interface
 /// address << 32]` -> `[interface index used]`; op [`NETS_MC_JOIN4`] .. [`NETS_MC_LEAVE6`];
 /// an IPv6 group is 16 bytes at data offset `args[2]`. Index and address 0: the route's
 /// interface.
 pub const MSG_NETS_UDP_MCAST: u32 = 0x9081;
+/// Joins an IPv4 group ([`MSG_NETS_UDP_MCAST`] op).
 pub const NETS_MC_JOIN4: u64 = 1;
+/// Leaves an IPv4 group ([`MSG_NETS_UDP_MCAST`] op).
 pub const NETS_MC_LEAVE4: u64 = 2;
+/// Joins an IPv6 group ([`MSG_NETS_UDP_MCAST`] op).
 pub const NETS_MC_JOIN6: u64 = 3;
+/// Leaves an IPv6 group ([`MSG_NETS_UDP_MCAST`] op).
 pub const NETS_MC_LEAVE6: u64 = 4;
 /// A UDP socket's option `[handle, kind, value, value2]`: kinds [`NETS_UOPT_MC_TTL`] ..
 /// [`NETS_UOPT_TTL`].
 pub const MSG_NETS_UDP_SETOPT: u32 = 0x9082;
+/// `IP_MULTICAST_TTL` ([`MSG_NETS_UDP_SETOPT`] kind).
 pub const NETS_UOPT_MC_TTL: u64 = 1;
+/// `IP_MULTICAST_LOOP` ([`MSG_NETS_UDP_SETOPT`] kind).
 pub const NETS_UOPT_MC_LOOP: u64 = 2;
 /// value: interface index, value2: address (as `MSG_NETS_*` carry addresses).
 pub const NETS_UOPT_MC_IF: u64 = 3;
+/// `IP_MULTICAST_ALL` ([`MSG_NETS_UDP_SETOPT`] kind).
 pub const NETS_UOPT_MC_ALL: u64 = 4;
+/// `IPV6_MULTICAST_HOPS` ([`MSG_NETS_UDP_SETOPT`] kind).
 pub const NETS_UOPT_MC_HOPS6: u64 = 5;
+/// `IPV6_MULTICAST_LOOP` ([`MSG_NETS_UDP_SETOPT`] kind).
 pub const NETS_UOPT_MC_LOOP6: u64 = 6;
+/// `IPV6_MULTICAST_IF` ([`MSG_NETS_UDP_SETOPT`] kind; value: interface index).
 pub const NETS_UOPT_MC_IF6: u64 = 7;
+/// `IPV6_MULTICAST_ALL` ([`MSG_NETS_UDP_SETOPT`] kind).
 pub const NETS_UOPT_MC_ALL6: u64 = 8;
 /// value: address << 16 | port of the connected peer (0: none).
 pub const NETS_UOPT_PEER: u64 = 9;
 /// `IP_TTL` / `IPV6_UNICAST_HOPS` (0: 64).
 pub const NETS_UOPT_TTL: u64 = 10;
 /// [`MSG_NETS_UDP_RECV`] with where the datagram came in `[handle, data offset, peek,
-/// capacity]` -> `[length | destination << 32, source << 16 | port, arrival, bytes copied |
+/// capacity]` -> `[destination | length << 32 (the address low: a reply word with its top bit set reads as an
+/// error), source << 16 | port, arrival, bytes copied |
 /// IPv6 from the link (bit 20) | TTL << 24 | interface index << 32]`; with bit 20 the
 /// 16-byte source and destination addresses follow the copied bytes (capacity - 32 bytes
 /// of data at most are copied).
 pub const MSG_NETS_UDP_RECV2: u32 = 0x9083;
+/// [`MSG_NETS_UDP_RECV2`]: the IPv6 addresses follow the data.
 pub const NETS_RX_V6WIRE: u64 = 1 << 20;
 /// [`MSG_NETS_UDP_SEND`] with a header `[handle, port, data offset, length]`: the data
 /// starts with [`NETS_SEND2_HDR`] bytes: destination (16; IPv4 in the last 4), source
 /// address (4; 0: none), interface index (4; 0: none), TTL (1; 0: the socket's), flags (1:
 /// [`NETS_SEND2_V6WIRE`]: an IPv6 address on the link), then 6 zero bytes.
 pub const MSG_NETS_UDP_SEND2: u32 = 0x9084;
+/// Bytes of [`MSG_NETS_UDP_SEND2`]'s header.
 pub const NETS_SEND2_HDR: usize = 32;
+/// [`MSG_NETS_UDP_SEND2`] flag: the destination is an IPv6 address on the link.
 pub const NETS_SEND2_V6WIRE: u8 = 1;
 // w27-m end
 // w23-r end

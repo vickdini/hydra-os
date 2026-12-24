@@ -414,6 +414,15 @@ int main(int argc, char **argv) {
         setint(b, SOL_SOCKET, SO_REUSEADDR, 1);
         res("bind.group_and_any_reuse", "%s", PAIR(rv(bind4(a, "224.0.0.251", port)), rv(bind4(b, "0.0.0.0", port))));
         close(a), close(b);
+        // avahi-daemon's order: bind first, SO_REUSEADDR afterwards
+        a = udp4(), b = udp4();
+        {
+            const char *r1 = rv(bind4(a, "0.0.0.0", port));
+            setint(a, SOL_SOCKET, SO_REUSEADDR, 1);
+            setint(b, SOL_SOCKET, SO_REUSEADDR, 1);
+            res("bind.reuseaddr_after", "%s", PAIR(r1, rv(bind4(b, "0.0.0.0", port))));
+        }
+        close(a), close(b);
         a = udp4();
         res("bind.twice", "%s", PAIR(rv(bind4(a, "0.0.0.0", 0)), rv(bind4(a, "0.0.0.0", port))));
         close(a);

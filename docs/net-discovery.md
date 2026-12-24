@@ -1,0 +1,73 @@
+# Network discovery: multicast, mDNS, network printers
+
+Wave 27, group 27-M. Before this wave Hydra's net-server took only IPv4 packets addressed to
+its own address (plus DHCP's): no multicast, no broadcast receive, one UDP socket per port
+whatever the family, no `IP_PKTINFO`, and lx-net stored `IP_ADD_MEMBERSHIP` like any unknown
+option (it "succeeded", nothing joined). avahi-daemon therefore saw nothing, `.local` names
+did not resolve, CUPS found no network printer (docs/printing.md, "mDNS (open)"). And when
+net-server restarted, every socket it had stayed dead forever: cupsd's listeners answered
+`poll` with `POLLERR|POLLHUP` and `accept` with `ENETDOWN` (a busy loop), avahi's sockets
+gave `ENETDOWN`.
+
+## Multicast in net-server
+
+| Part | File | What |
+|------|------|------|
+| Memberships, reports | `net-server/src/mcast.rs` (pure) | The host's memberships per (namespace, interface, group) with a user count; IGMPv3 state-change reports (to 224.0.0.22, `CHANGE_TO_EXCLUDE {}` on join, `CHANGE_TO_INCLUDE {}` on leave, robustness 2, repeats within 1 s), IGMPv3 general and group queries answered (`MODE_IS_EXCLUDE`, random delay within the maximum response time), IGMPv1/v2 querier compatibility (v2 reports to the group, leave to 224.0.0.2, for 400 s after the last old query), MLDv2 (ff02::16, ICMPv6 143) and MLDv1 compatibility (131/132) the same way. No reports for 224.0.0.1, ff02::1 and node-local ff01:: groups (Linux: `igmp_link_local_mcast_reports` is on, so 224.0.0.x groups are reported) |
+| Sockets | `mcast.rs` `SockMc` | A socket's memberships (20 at most: `igmp_max_memberships`, `ENOBUFS`; `EADDRINUSE` twice, `EADDRNOTAVAIL` dropping one not joined), `IP_MULTICAST_TTL` (1), `_LOOP` (on), `_IF`, `_ALL` (on), the IPv6 ones |
+| Delivery rules | `mcast.rs` `mcast_receivers`, `unicast_receiver`, `bind_conflict` | Linux's: a multicast or broadcast datagram goes to every socket on the port bound to any address or to the destination itself, of the right family, device and connected peer, that joined the group on that interface or has `IP_MULTICAST_ALL` on (`ip_mc_sf_allow`); a unicast one to the best scored socket (exact address, device, connected peer; ties: the latest bind; a `SO_REUSEPORT` group: by source hash). Binds collide as `udp_lib_lport_inuse`: same port, overlapping families (an IPv6-only socket shares with IPv4), addresses and devices, unless both have `SO_REUSEADDR` or both `SO_REUSEPORT` with one owner. Before: one socket per port |
+| IPv6 on the link | `net-server/src/ip6.rs` (pure), `mcnet.rs` | The card's link-local address (fe80:: + EUI-64, as lx-net's netlink already reported it), neighbour solicitations for it answered, neighbours learnt (32), MLD queries, echo requests, UDP to and from link-local and multicast addresses (checksummed; the solicited-node group joined for each card). No global IPv6 addresses, no router advertisements, no IPv6 TCP on the wire |
+| Glue | `net-server/src/mcnet.rs` | Input: IPv4 multicast of a joined group and broadcasts (limited and directed) to the UDP sockets, IGMP to the table; IPv6 frames (EtherType 0x86DD) to `ip6.rs`. Output: multicast and broadcast UDP out of the interface the socket or the message chose (`IP_MULTICAST_IF`, `IP_PKTINFO`, the bound device, else the route's), with the socket's multicast TTL, and back to local members when `IP_MULTICAST_LOOP` is on (broadcasts always, as Linux's `ip_mc_output`). Reports are sent from the main loop's timer (`mcnet::tick`) |
+| NIC filters | drivers | e1000/e1000e were already promiscuous with all-multicast (`RCTL UPE MPE BAM`), usbnet already asked for all multicast; the Wi-Fi driver (rtw88) had `BIT_AM` but an empty multicast hash (`REG_MAR` 0): now all ones. So no per-group filter is programmed: every card takes all multicast and net-server filters by membership |
+| Protocol | `src/ipc/protocol.rs` 0x9080..=0x908F | `MSG_NETS_UDP_BIND` (address, port, sharing flags, families, owner, device), `_UDP_MCAST` (join/leave either family; the interface used comes back), `_UDP_SETOPT` (multicast options, connected peer), `_UDP_RECV2` (destination, arrival interface, TTL, the IPv6 source/destination on the link), `_UDP_SEND2` (an IPv6 destination on the link, source, interface, TTL) |
+
+### In lx-net
+
+`lx-net/src/mcopt.rs` (pure) reads the option structures as Linux does (`ip_mreq` and
+`ip_mreqn`, `group_req`, `ipv6_mreq`, `IP_MULTICAST_IF`'s three forms) and writes the
+control messages. `inet.rs` gives: `IP_ADD_MEMBERSHIP`/`IP_DROP_MEMBERSHIP`,
+`MCAST_JOIN_GROUP`/`MCAST_LEAVE_GROUP` (both levels), `IPV6_JOIN_GROUP`/`IPV6_LEAVE_GROUP`,
+`IP_MULTICAST_IF/TTL/LOOP/ALL`, `IPV6_MULTICAST_IF/HOPS/LOOP/ALL` with Linux's values and
+error numbers (`EPROTO` on TCP, `ENODEV` for an unknown interface, `ENOPROTOOPT` reading a
+membership option, ...); `IP_PKTINFO` + `IP_TTL` on IPv4 datagrams, `IPV6_PKTINFO` +
+`IPV6_HOPLIMIT` on IPv6 ones (`MSG_CTRUNC` when the buffer is too small); `sendmsg` with
+`IP_PKTINFO`, `IP_TTL`, `IPV6_PKTINFO`, `IPV6_HOPLIMIT`; IPv6 sources on the link come back as
+`fe80::...%scope` and can be sent to; a UDP `bind` goes to net-server with its sharing options
+(the old per-port check is gone); `SO_BROADCAST` is needed for a broadcast (`EACCES`). The
+memberships are kept in the socket's record (an lx-net restart joins them again).
+
+## Sockets across a net-server restart (decision)
+
+Two choices: make the sockets survive, or make them fail so that the program notices. A
+listening or bound socket has nothing on the wire that a restart loses, and the programs
+this matters for (cupsd, avahi-daemon, sshd, the KDE daemons) never expect their listeners to
+fail: they only spin or log. A TCP connection, though, has state (sequence numbers, the
+peer's window) the new net-server cannot have. So:
+
+* **listening TCP sockets, bound TCP sockets, UDP and ping/raw ICMP sockets are made again**
+  by lx-net once the new net-server answers (`inet::revive_due`, run by lx-net's main loop
+  after `NOTIFY_LX_NET_GONE`): same addresses, ports, sharing options, backlog, multicast
+  options and memberships, connected peer, route hint. Until then they look idle (poll: no
+  events; `accept`/`recv` wait or `EAGAIN`). The serial log says
+  `[lx-net] net-server restarted: N sockets made again, M could not be`. A socket that cannot
+  be made again (its port taken meanwhile) stays dead as before (`ENETDOWN`).
+* **TCP connections fail**: `ECONNRESET` / `EPIPE`, `POLLERR|POLLHUP`, as a reset peer. The
+  program reconnects (CUPS' clients, the browsers) or drops the client (cupsd).
+
+## Test network
+
+QEMU's user network (slirp) carries no multicast between guest and host, and the VM has one
+card (Hydra supports one e1000). The VM test (`tests/discovery/vm-discovery.sh`) therefore
+puts the VM's card on a tap device in a WSL network namespace (`w27m`, 10.27.0.1/24, no route
+out) where `tests/discovery/peer.py` is the LAN: a DHCP server (the VM gets 10.27.0.15), an
+HTTP server for the guest script, an mDNS responder for `peer27.local` with an IPP Everywhere
+printer (`_ipp._tcp`) and a web service (`_http._tcp`), an mDNS querier that looks up the VM's
+name, and a log of what the VM announces (IPv4 and IPv6). The printer is CUPS' own
+`ippeveprinter` (Ubuntu's cups-ipp-utils, extracted into the WSL chroot; its DNS-SD off: the
+peer announces it). The packages are installed in a first boot on the user network into a
+base overlay of the pool (`install-printing.sh`); the test boots fresh overlays of it. The
+pool is never booted.
+
+## Results
+
+(see the end of this file: filled in by the VM runs)

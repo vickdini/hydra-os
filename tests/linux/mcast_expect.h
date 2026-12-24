@@ -86,6 +86,7 @@
     {"bind.v4_dual", "0 EADDRINUSE"},
     {"bind.loopback_any", "0 EADDRINUSE"},
     {"bind.group_and_any_reuse", "0 0"},
+    {"bind.reuseaddr_after", "0 0"},
     {"bind.twice", "0 EINVAL"},
     {"avahi.bind", "0 0 0"},
     {"avahi.join4", "0 0"},
