@@ -93,3 +93,8 @@ pub fn mount(_slot: u64, _uid: u32, _gid: u32, _allow_other: bool) -> Result<u16
     Err(ENOTCONN)
 }
 pub fn abort(_conn: u16) {}
+
+/// w27-c: *stub* no vfs-server: no overlay connection.
+pub fn overlay(_lowers: &[u8], _upper: u64, _work: u64) -> Result<u16, i64> {
+    Err(-107) // ENOTCONN
+}

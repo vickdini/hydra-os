@@ -1,0 +1,208 @@
+# Containers, step 2: the create-stage stall, seccomp, cgroup controllers, overlayfs (wave 27, group 27-C)
+
+Step 1 (docs/containers-step1.md) got runc 1.4 and Docker's hello-world running, with a
+stall in the create stage now and then. This step finds and fixes that stall, finishes
+seccomp-bpf so Docker's default profile loads, adds the cgroup v2 memory, pids and cpu
+controllers, and adds overlayfs so Docker can use its default `overlay2` storage driver.
+
+## 1. The create-stage stall
+
+### Symptom
+
+`runc run` (and so `docker run`) now and then hung for good after `runc init` had been
+started: the parent waited on its sync pipe or in `wait4`, the child was gone or parked on
+a futex. Before the fix 18 of 32 runs of `tests/containers/runcloop.sh` stalled
+(scratch evidence: `stall-before.txt`, one NMI task dump per stalled run).
+
+### Root causes (two)
+
+1. **Dead threads' futex waits were never removed.** A thread that ended while waiting in
+   `FUTEX_WAIT` (killed by a group exit, `exit_group` from another thread, or `execve`
+   ending the other threads) left its entry in the futex wait table. Futex keys recur:
+   a new process's `Mm` is often allocated at the same heap address as a dead one's, and
+   runc's non-PIE Go binary has its futex words at fixed addresses (e.g. `0xf2d7f8` for
+   the scheduler's `sched.lock` note). A later `FUTEX_WAKE(1)` on the same key then woke
+   the dead entry, the live waiter stayed asleep, and with Go's runtime that is a hang.
+   Evidence: the waiter dumps (`futex::dump_waiters`, printed on the NMI dump) showed the
+   dead entries growing from 28 to 270 over 32 runs, and every stalled run had a live
+   waiter sharing its key with dead ones (run 3: live task 185 on space …4f90 uaddr
+   0xf2d7f8, with dead entries of that space and address ahead of it in the queue).
+   Fix: `futex::forget_task` in `retire_task` and `bury_current` for POSIX tasks.
+2. **A retired thread could create a new signal state for itself.** A late signal path
+   (`proc::thread_sig`) called for a thread that had already been retired made a fresh
+   `ThreadSig`; the process then still had a "live" thread, so it never became a zombie,
+   the parent never got `SIGCHLD`, and `wait4` waited for ever. Fix:
+   `proc::own_thread_sig` refuses threads that are no longer members; `dump_signals`
+   shows each process's thread signal states in the NMI dump.
+
+Host tests: tests/host-* t29 (futex waits of a dead task are forgotten, a wake reaches
+the live waiter) and t31 (no thread signal state for retired threads).
+
+### Numbers after the fix (VM, 4 CPUs, KVM)
+
+| test | result |
+|---|---|
+| `runcloop.sh` (runc run busybox true) | 60/60, mean 276 ms, max 844 ms |
+| `dockerloop.sh` (docker run --rm hello-world, default seccomp profile) | 20/20, mean 2084 ms, max 2499 ms |
+| docker pull hello-world / busybox | 6.0 s / 7.1 s |
+| busybox wget through NAT | rc 0, 2.7 s |
+| dockerd up (from start to `docker info`) | 10.1 s |
+
+## 2. seccomp-bpf
+
+`prctl(PR_SET_SECCOMP)` and `seccomp(2)`: `SECCOMP_SET_MODE_STRICT`,
+`SECCOMP_SET_MODE_FILTER` with `SECCOMP_FILTER_FLAG_TSYNC`, `_LOG`, `_SPEC_ALLOW`,
+`SECCOMP_GET_ACTION_AVAIL`; classic BPF checked with Linux's verifier rules (jumps forward
+and inside the program, `RET` last, scratch words read only where stored on every path,
+constant shifts below 32, no `NEG X`, division by a constant 0 refused, only the
+`seccomp_data` loads Linux allows). Actions: `KILL_PROCESS`, `KILL_THREAD`, `TRAP`
+(SIGSYS with `si_syscall`, `si_arch`, `si_errno` = data), `ERRNO`, `TRACE` (ENOSYS
+without a tracer, as Linux), `LOG`, `ALLOW`. The lowest-precedence-wins rule over all
+attached filters, filters inherited by fork/clone and kept over execve, `NO_NEW_PRIVS`
+required without CAP_SYS_ADMIN, `/proc/<pid>/status` `Seccomp:` and `Seccomp_filters:`.
+
+Cost for unfiltered processes: one flag test on the syscall path (no filter: no work).
+
+A filtered process cannot remove or loosen its filters: filters are only added; the
+result is the strictest over all of them; `PR_SET_NO_NEW_PRIVS` cannot be cleared
+(`prctl(PR_SET_NO_NEW_PRIVS, 0)` gives EINVAL).
+
+Tests: tests/host-w26-*/w27-c known-answer BPF tests (29); tests/linux/seccomptest.c in the
+VM suite (strict mode, filters, ERRNO/TRAP/KILL_THREAD/KILL_PROCESS, TSYNC, NO_NEW_PRIVS,
+inheritance over execve, allow-all on top keeps a stricter filter).
+Docker's default profile loads; `docker run` works with it (all dockerloop numbers above).
+
+Not done: `SECCOMP_RET_USER_NOTIF` / `SECCOMP_FILTER_FLAG_NEW_LISTENER` (EOPNOTSUPP;
+Docker does not use it), eBPF, `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`.
+
+## 3. cgroup v2 controllers
+
+The `cpu`, `memory` and `pids` controllers, enabled per subtree with
+`cgroup.subtree_control` (EINVAL unknown name, ENOENT not available in the parent,
+EBUSY when a child still uses it). Files:
+
+* memory: `memory.current`, `memory.max`, `memory.high`, `memory.low`, `memory.min`,
+  `memory.peak`, `memory.events` (low/high/max/oom/oom_kill), `memory.stat`,
+  `memory.swap.current`, `memory.swap.max`, `memory.oom.group`;
+* pids: `pids.current`, `pids.max`, `pids.peak`, `pids.events`;
+* cpu: `cpu.max`, `cpu.weight`, `cpu.stat`; plus `cgroup.kill` and `cgroup.stat`.
+
+Enforcement: `memory.max` is checked on user page faults (every 256th fault while any group
+has a limit); a group over its limit gets its largest process killed (SIGKILL), with
+`oom`/`oom_kill` counted, logged as `[cgroup] <group>: memory <used> past memory.max <max>`.
+`pids.max` is checked in clone/fork (EAGAIN). With no limit set anywhere, the cost is one
+atomic load per fault and per clone. cgroup namespaces root at the maker's group;
+a container's `/proc/self/cgroup` is `0::/` and its `/sys/fs/cgroup` files are its group's.
+
+VM results (tests/containers/cgroups.sh, in dockerloop with dockerd up):
+
+| check | result |
+|---|---|
+| memory.max 32M, 100 MB allocation | killed (rc 137), events `max 1 oom 1 oom_kill 1`, peak 34086912 |
+| memory.max max, 20 MB | ok |
+| pids.max 8 | 4 forks refused, `pids.events max 3`, peak 8 |
+| cgroup.kill | group killed |
+| nested group without `+memory` | `memory.max` ENOENT |
+| `docker run --memory 64m`, 200 MB allocation | killed (rc 137); container sees memory.max 67108864 |
+| `docker run --memory 256m`, 50 MB | ok |
+| `docker run --pids-limit 10` | pids.max 10, "can't fork: Resource temporarily unavailable" |
+| `docker run --cpus 0.5 --cpu-shares 512` | cpu.max `50000 100000`, cpu.weight 59 |
+
+## 4. overlayfs
+
+`mount -t overlay overlay -o lowerdir=L1:L2:...,upperdir=U,workdir=W TARGET` in any mount
+namespace but the initial one (whose layout is fixed; Docker's daemons run in a private one).
+Without upperdir/workdir the overlay is read-only (EROFS).
+
+**Design.** vfs-server serves the overlay as an *internal FUSE connection*: the same
+connection machinery as a user FUSE daemon (kernel inode numbers, page cache, the kernel's
+FUSE paths for exec and mmap), but the requests are answered in vfs-server itself
+(`fuse/internal.rs`) from pool directories through zfs requests. The overlay logic is pure
+and host-tested (`userland/drivers/vfs-server/src/overlay.rs`, built by `tests/host-w27-c`):
+
+* lookup through the layers top first; a whiteout (char device 0/0) hides lower names; a
+  directory with `trusted.overlay.opaque=y` hides the lower directories of its name;
+* readdir merges the layers (upper first, whiteouts dropped, an opaque dir stops the merge);
+* copy-up on the first change (open for write, truncate, setattr, xattr change, link,
+  rename): parents first, then data in 64 KiB pieces, xattrs (not `trusted.overlay.*`),
+  owner, mode and times, built under `workdir/work` and renamed into place (no half copies
+  are visible);
+* unlink/rmdir of lower names leave whiteouts; a directory made over a whiteout or a lower
+  name is opaque; rmdir needs an empty merged directory;
+* rename of a file works across layers; rename of a directory that has lower parts gives
+  EXDEV (as Linux without `redirect_dir`; `mv` then copies), an upper-only directory renames;
+* `trusted.overlay.*` attributes are hidden and cannot be set through the overlay;
+* the caller's rights are checked (owner/group/other bits, sticky directories, set-group-ID
+  directories, chmod/chown rules, `trusted.*` for uid 0 only), since vfs-server acts with
+  its own rights on the layers; new entries belong to the caller;
+* `workdir/work` is made at mount time (Docker chowns it).
+
+Kernel side: `mount.rs` `overlay_mount` checks CAP_SYS_ADMIN, resolves the layers (each a
+pool directory, not another FUSE file system), asks vfs-server for the connection
+(`FUSE_OP_OVERLAY`) and records a tree mount of type `overlay` (shown in mountinfo).
+
+**Thread mount namespaces (needed by overlay2).** Moby unpacks a layer in a goroutine thread
+that does `unshare(CLONE_FS|CLONE_NEWNS)`, bind-mounts the layer directory on itself,
+`pivot_root`s into it, chdirs to `/` and detaches the old root. Hydra moved the *whole*
+dockerd into the new namespace, so after the first layer the daemon saw the layer as `/`
+(no `/etc/resolv.conf`: DNS went to `[::1]:53` and every later pull failed, "failed to
+register layer: lstat .../diff: no such file or directory"). Now a thread with its own fs
+state gets a mount namespace of its own (`ns::sys_unshare`, `mount::copy_ns_for_thread`),
+pivot_root moves that thread's root (`ns::thread_reroot` matches by root object), and its
+chdir to its own root leaves the process's working directory alone. Test:
+`tests/containers/pivotthread.c` (14 checks, phase `pivot`).
+
+Tests: host `tests/host-w27-c` (12 overlay tests), VM `tests/containers/overlay.sh` (54
+checks incl. non-root callers and mounts on overlay directories through descriptors), Docker with `"storage-driver": "overlay2"` (dockerovl.sh).
+
+**Docker with `overlay2` (status: pulls work, `docker run` does not yet).** With
+`"storage-driver": "overlay2"` dockerd starts (`docker info`: Storage Driver overlay2), its
+overlay checks pass and pulls work: hello-world 8.2 s, busybox 9.9 s (native snapshotter:
+6.0 s and 7.1 s; the overlay unpacks each layer through vfs-server and the work dir).
+`docker run` fails in `runc create`: the mounts runc init makes on the overlay rootfs
+through its descriptors (`/dev` tmpfs, `/proc`, then `/dev/pts`) do not take effect for
+runc's own later lookups: the device nodes it binds and `dev/pts` land in the overlay's upper
+directory, and the devpts mount then gives ENOENT ("error mounting devpts to rootfs at
+/dev/pts"); with only /proc and /dev in the config, "unsafe procfs detected: incorrect
+procfs root filesystem type 0x65735546" (FUSE). Reproducer: `tests/containers/runcovl.sh`
+(runc on an overlay rootfs, no Docker). The same sequence done by hand
+(`tests/containers/runcseq.py`: new mount/pid/net namespaces, rslave, rbind of the rootfs,
+tmpfs through `/proc/thread-self/fd/N` with mount(2) or fsopen/fsmount/move_mount, mkdirat
+through openat2(RESOLVE_IN_ROOT) descriptors, devpts) works, so the difference is in how
+runc init's descriptors are made (next step: trace runc init's calls on Hydra). Until then
+Docker keeps the native snapshotter (the default `daemon.json` that
+`install-services.sh docker` writes); overlay2 is opt-in for testing only.
+
+Found on the way: an rbind of an overlay mount onto its own mount point shows the overlay
+three times in mountinfo (harmless for lookups; to check with pool trees too).
+
+## 5. Weaker than Linux (known, documented)
+
+* memory.current counts each process's own pages (anonymous and private copies); page
+  cache, tmpfs, shared memory and kernel memory are not charged.
+* memory.max is sampled (every 256 faults: ~1 MiB overshoot possible); kernel-mode faults
+  and `MAP_POPULATE` are only seen at the next user fault; the victim is the largest
+  process of the group (no `memory.oom.group` semantics beyond that).
+* `memory.high`, `memory.low`, `memory.min`, `memory.swap.max` are kept but not applied;
+  `docker inspect` shows `OOMKilled=false` (containerd does not see an event).
+* `cpu.max` and `cpu.weight` are accounting only (stored, shown; the scheduler does not
+  throttle); `cpu.stat` counts live processes only.
+* the pids check is not atomic with the clone: concurrent clones can overshoot by a few.
+* no "no internal processes" rule; no EBUSY for moving into a group with
+  `subtree_control`; interface files are not listed by readdir (open by name works);
+  a container's `/sys/fs/cgroup` listing shows the host's group directory names (the files
+  map to its own group); `mkdir` there makes top-level groups; no `cgroup.freeze`.
+* seccomp: no USER_NOTIF.
+* overlay: no `redirect_dir`, `metacopy`, `index`, `nfs_export`, `xino` (accepted, ignored);
+  inode numbers change on copy-up; stale entries in `workdir/work` are not cleaned at mount;
+  only the request's gid counts for group rights (no supplementary groups, no ACLs);
+  the internal connection is not kept over a vfs-server restart (the mount then fails with
+  ENOTCONN like a FUSE mount whose daemon died); set-user-ID files on an overlay were not
+  tested.
+
+## 6. Deploy and NUC
+
+Nothing new is installed by default. Docker stays opt-in: `install-services.sh docker`
+as in step 1. With overlayfs, `/etc/docker/daemon.json` may set
+`"storage-driver": "overlay2"` (see section 4); without it Docker keeps the native
+snapshotter.

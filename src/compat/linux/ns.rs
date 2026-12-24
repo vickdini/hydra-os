@@ -466,6 +466,9 @@ pub fn sys_unshare(flags: u64) -> i64 {
     if flags & CLONE_NEWNS != 0 && threads > 1 && thread_mnt(tid, true).ok().flatten().is_some() {
         return EINVAL;
     }
+    // w27-c: as Linux, CLONE_NEWNS implies CLONE_FS: in a process with other threads only the
+    // caller moves (Moby's `unshare.Go(CLONE_NEWNS, ...)` for `docker cp` moved all of dockerd)
+    let flags = if flags & CLONE_NEWNS != 0 && threads > 1 { flags | CLONE_FS } else { flags };
     if flags & CLONE_FS != 0 && threads > 1 {
         let mut t = THREAD_FS.lock();
         t.entry(tid).or_insert(ThreadFs { mnt: 0, root: 0, root_mnt: 0 });
@@ -1489,6 +1492,29 @@ pub fn thread_reroot(ns: u64, old: (u64, usize), new: (u64, usize)) {
             (e.root, e.root_mnt) = new;
         }
     }
+}
+
+/// w27-c: `chroot` by thread `tid` with a file system state of its own (`unshare(CLONE_FS)`):
+/// only that thread's root moves (Moby's chrootarchive: `docker cp` moved dockerd's root into
+/// the container before). The thread then works in its process's mount namespace, or the one
+/// it has alone, from `(ino, mnt)`. `false`: not such a thread (the process's root moves), or
+/// one of a process in the initial namespace (its root moves with the process's, as before).
+pub fn thread_chroot(tid: u64, pid: u64, ino: u64, mnt: usize) -> bool {
+    let procs_ns = {
+        let procs = super::proc::PROCS.lock();
+        procs.get(&pid).map(|p| p.ns.mnt)
+    };
+    let mut t = THREAD_FS.lock();
+    let Some(e) = t.get_mut(&tid) else { return false };
+    let ns = if e.mnt != 0 { e.mnt } else { procs_ns.unwrap_or(0) };
+    if ns == 0 {
+        return false;
+    }
+    (e.mnt, e.root, e.root_mnt) = (ns, ino, mnt);
+    thread_mnts_recount(&t);
+    drop(t);
+    super::ident_changed();
+    true
 }
 
 /// w26-k (review 1): whether a thread of its own is in mount namespace `ns` (it keeps it).

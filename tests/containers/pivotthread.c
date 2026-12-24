@@ -55,6 +55,24 @@ static void *worker(void *arg) {
     return NULL;
 }
 
+// Moby's chrootarchive for `docker cp`: unshare(CLONE_FS|CLONE_NEWNS), rslave, chroot(dir),
+// chdir("/"): the thread sees the dir as "/", the process keeps its root.
+static void *chrooter(void *arg) {
+    (void)arg;
+    int r = unshare(CLONE_FS | CLONE_NEWNS);
+    check("thread 2 unshare(CLONE_FS|CLONE_NEWNS)", r == 0, errno);
+    r = mount("", "/", "", MS_SLAVE | MS_REC, NULL);
+    check("thread 2 make / rslave", r == 0, errno);
+    r = chroot(dir);
+    check("thread 2 chroot(dir)", r == 0, errno);
+    r = chdir("/");
+    check("thread 2 chdir /", r == 0, errno);
+    struct stat st;
+    check("thread 2 sees /hello of the dir", stat("/hello", &st) == 0, errno);
+    check("thread 2 does not see /etc/passwd", stat("/etc/passwd", &st) != 0, errno);
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     dir = argc > 1 ? argv[1] : "/var/tmp/w27c-pivot";
     char buf[512];
@@ -63,6 +81,8 @@ int main(int argc, char **argv) {
     if (chdir("/var/tmp") != 0) return 1;
     pthread_t t;
     pthread_create(&t, NULL, worker, NULL);
+    pthread_join(t, NULL);
+    pthread_create(&t, NULL, chrooter, NULL);
     pthread_join(t, NULL);
     struct stat st;
     check("process still sees /etc/passwd", stat("/etc/passwd", &st) == 0, errno);

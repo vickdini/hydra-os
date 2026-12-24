@@ -2581,6 +2581,14 @@ fn sys_chroot(ptr: u64) -> i64 {
         }
     };
     let root_mnt = if root == EMPTY_ROOT { 0 } else { super::mount::last_mount() };
+    // w27-c: a thread with a file system state of its own moves only its own root
+    // (`fileh` does the same for vfs-server's chroot)
+    if root != EMPTY_ROOT {
+        let (tid, pid) = super::proc::current_ids();
+        if super::ns::thread_chroot(tid, pid, root, root_mnt) {
+            return 0;
+        }
+    }
     let set = |fds: &mut crate::fs::FdTable| {
         fds.root_ino = root;
         fds.root_mnt = root_mnt;

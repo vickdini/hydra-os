@@ -2079,6 +2079,18 @@ pub fn ctl(h: SvcId, op: u64, a: u64, b: u64, c: u64) -> i64 {
             };
             // wave13 GKW: a handle of a call that followed a magic link
             let note = if d.path_kind == crate::ipc::protocol::LX_FHP_MAGIC { super::client_of(a).and_then(super::magic::note) } else { None };
+            // w27-c: a chroot by a thread with a file system state of its own moves that
+            // thread's root only (before the descriptor table is locked: the process table
+            // and THREAD_FS are taken)
+            if op == LX_FH_CHROOT && d.path_kind != crate::ipc::protocol::LX_FHP_MAGIC {
+                if let Some(tid) = super::client_of(a) {
+                    if let Some(pid) = crate::compat::linux::proc::tgid_of(tid) {
+                        if crate::compat::linux::ns::thread_chroot(tid, pid, d.ino, d.mnt as usize) {
+                            return 0;
+                        }
+                    }
+                }
+            }
             let mut t = fds.lock();
             let r = match op {
                 LX_FH_INSTALL if d.path_kind == crate::ipc::protocol::LX_FHP_MAGIC => {
