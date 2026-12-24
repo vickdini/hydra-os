@@ -2270,6 +2270,32 @@ fn ioctl(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
             cx.copy_out(arg, &(n as i32).to_le_bytes()).map_or_else(|e| e, |()| 0)
         }
         r if r & 0xFF00 == 0x5400 => ENOTTY,
+        // w27-m: SIOCGIFTXQLEN / SIOCSIFTXQLEN (the kernel answers the get first; this is
+        // its fallback and the set)
+        0x8942 | 0x8943 if !crate::fbsdsvc::is_fbsd(cx) => {
+            let ns = sock.lock().ns;
+            let req = match cx.copy_in(arg, 40) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let end = req[..16].iter().position(|&b| b == 0).unwrap_or(16);
+            let Ok(ifs) = stack::iflist_checked(ns) else { return -19 };
+            let Some(i) = ifs.iter().find(|i| i.name.as_bytes() == &req[..end]) else { return -19 };
+            if cmd == 0x8942 {
+                return cx.copy_out(arg + 16, &(i.txqlen as i32).to_le_bytes()).map_or_else(|e| e, |()| 0);
+            }
+            if !cap_over(cx, 12, ns) {
+                return -1; // EPERM (CAP_NET_ADMIN)
+            }
+            let q = i32::from_le_bytes(req[16..20].try_into().unwrap());
+            if q < 0 {
+                return EINVAL;
+            }
+            match stack::link_set(ns, i.index, 6, q as u64) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
         // wave13 GFX: FreeBSD's interface ioctls (ifconfig), in the socket's namespace
         c if crate::fbsdsvc::is_fbsd(cx) && crate::fbsdif::is_if_ioctl(c as u32) => {
             let ns = sock.lock().ns;

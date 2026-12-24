@@ -409,6 +409,8 @@ pub struct IfRec {
     pub peer_ns: u32,
     /// w26-k: the bridge it is a port of (0: none).
     pub master: u32,
+    /// w27-m: its transmit queue length (`IFLA_TXQLEN`, `SIOCGIFTXQLEN`).
+    pub txqlen: u32,
 }
 
 /// Network namespace `ns`'s interfaces (the loopback first).
@@ -447,6 +449,11 @@ pub fn iflist_checked(ns: u32) -> Result<Vec<IfRec>, i64> {
                 tx: (u64at(b, 96), u64at(b, 104)),
                 peer_ns: u32at(b, 112),
                 master: u32at(b, 116), // w26-k
+                // (w27-m: 0 from a net-server before it: Linux's default)
+                txqlen: match u32at(b, 120) {
+                    0 => 1000,
+                    q => q,
+                },
             }
         })
         .collect::<Vec<_>>())

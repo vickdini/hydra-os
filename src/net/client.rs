@@ -438,14 +438,21 @@ pub struct IfEntry {
     pub rx: (u64, u64),
     /// `(bytes, packets)` sent.
     pub tx: (u64, u64),
+    /// w27-m: the transmit queue length.
+    pub txqlen: u32,
 }
 
 /// The first namespace's interfaces (the loopback, the cards `eth0`, `usb0`, `wlan0` that are
 /// there, its virtual links); empty without net-server.
 pub fn iflist() -> Vec<IfEntry> {
+    iflist_in(0)
+}
+
+/// w27-m: network namespace `ns`'s interfaces ([`iflist`] of another namespace).
+pub fn iflist_in(ns: u32) -> Vec<IfEntry> {
     let cap = (CHUNK / NETS_IF_RECORD) as u64;
     with_window(|w| {
-        let n = (request(MSG_NETS_IFLIST, [0, 0, cap, 0])?[0] as usize).min(cap as usize);
+        let n = (request(MSG_NETS_IFLIST, [ns as u64, 0, cap, 0])?[0] as usize).min(cap as usize);
         let u32at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
         let u64at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
         Ok((0..n)
@@ -462,6 +469,11 @@ pub fn iflist() -> Vec<IfEntry> {
                     kind: u32at(b, 44),
                     rx: (u64at(b, 80), u64at(b, 88)),
                     tx: (u64at(b, 96), u64at(b, 104)),
+                    // (w27-m: 0 from a net-server before it: Linux's default)
+                    txqlen: match u32at(b, 120) {
+                        0 => 1000,
+                        q => q,
+                    },
                 }
             })
             .collect())

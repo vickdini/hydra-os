@@ -278,6 +278,10 @@ fn mac_init_8821c<B: Bus>(hw: &mut Hw<B>) -> Res<()> {
     hw.w16(REG_RXFLTMAP1, WLAN_RX_FILTER1 as u16)?;
     hw.w16(REG_RXFLTMAP2, WLAN_RX_FILTER2 as u16)?;
     hw.w32(REG_RCR, WLAN_RCR_CFG)?;
+    // w27-m: the multicast hash filter open (all groups: mDNS, IPv6 neighbour discovery);
+    // with it zero, BIT_AM lets no multicast frame through
+    hw.w32(REG_MAR, 0xFFFF_FFFF)?;
+    hw.w32(REG_MAR + 4, 0xFFFF_FFFF)?;
     hw.w8(REG_RX_PKT_LIMIT, WLAN_RXPKT_MAX_SZ_512 as u8)?;
     hw.w8(REG_TCR + 2, WLAN_TX_FUNC_CFG2 as u8)?;
     hw.w8(REG_TCR + 1, WLAN_TX_FUNC_CFG1 as u8)?;

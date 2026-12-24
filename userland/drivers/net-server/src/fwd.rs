@@ -150,7 +150,7 @@ pub fn input(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8], iif:
     if !stack::is_local(p.dst) && p.src != [0; 4] {
         if let Some((out_if, hop)) = route(p.dst, 0, p.src) {
             if in_if.index == out_if.index && netns::NET.lock().links.get(&in_if.index).is_some_and(|l| l.kind == crate::vnet::KIND_BRIDGE) {
-                transmit(&p, hop);
+                let _ = transmit(&p, hop);
                 return;
             }
         }
@@ -184,14 +184,15 @@ pub fn input(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8], iif:
     p.ttl -= 1;
     p.oif = Some(out_if);
     if hooked(ns, |f| f.forward(&mut p, &StackEnv) && f.postrouting(&mut p, &StackEnv, now)) {
-        transmit(&p, hop);
+        let _ = transmit(&p, hop);
     }
 }
 
 /// A local socket's packet to `dst` (not ours) in a namespace whose hooks run: output,
 /// route, postrouting, out (`oif`: the socket's bound device). Dropped packets and packets
 /// without a route go nowhere.
-pub fn output(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, payload: &[u8]) {
+/// (w27-m: `Err(EHOSTUNREACH)` when the next hop did not answer ARP, as the stack's own path)
+pub fn output(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, payload: &[u8]) -> Result<(), i64> {
     let ns = netns::cur();
     let now = now_ms();
     let mut p = Packet { src, dst, proto: proto.as_u8(), ttl: 64, l4: payload.to_vec(), ..Default::default() };
@@ -200,33 +201,34 @@ pub fn output(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, payload: 
         p.src = stack::route_source(dst, stack::Hint { src: [0; 4], oif }).unwrap_or([0; 4]);
     }
     if !hooked(ns, |f| f.output(&mut p, &StackEnv, now)) {
-        return;
+        return Ok(());
     }
     let Some((out_if, hop)) = route(p.dst, oif, p.src) else {
         hooked(ns, |f| {
             f.forget(&p);
             true
         });
-        return;
+        return Ok(());
     };
     p.oif = Some(out_if);
-    if hooked(ns, |f| f.postrouting(&mut p, &StackEnv, now)) {
-        transmit(&p, hop);
+    if hooked(ns, |f| f.postrouting(&mut p, &StackEnv, now)) && !transmit(&p, hop) {
+        return Err(stack::EHOSTUNREACH);
     }
+    Ok(())
 }
 
-/// Sends packet `p` out by `hop`.
-fn transmit(p: &Packet, hop: Hop) {
+/// Sends packet `p` out by `hop`: `false` when its next hop did not answer ARP (w27-m).
+fn transmit(p: &Packet, hop: Hop) -> bool {
     let proto = IpProtocol::from_u8(p.proto);
-    match hop {
-        Hop::Link { via, peer, ns } => netns::link_push(ns, via, peer, p.src, p.dst, proto, &p.l4, p.ttl),
-        Hop::Card { card, next } => {
-            let _ = iface::iface(card).lock().send_ipv4_via(p.src, p.dst, next, proto, &p.l4);
+    let r = match hop {
+        Hop::Link { via, peer, ns } => {
+            netns::link_push(ns, via, peer, p.src, p.dst, proto, &p.l4, p.ttl);
+            Ok(())
         }
-        Hop::CardDirect { card } => {
-            let _ = iface::iface(card).lock().send_ipv4(p.dst, proto, &p.l4);
-        }
-    }
+        Hop::Card { card, next } => iface::iface(card).lock().send_ipv4_via(p.src, p.dst, next, proto, &p.l4),
+        Hop::CardDirect { card } => iface::iface(card).lock().send_ipv4(p.dst, proto, &p.l4),
+    };
+    !matches!(r, Err(e) if e == iface::ARP_FAILED)
 }
 
 /// Expired connections go (the timer round).

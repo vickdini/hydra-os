@@ -6,6 +6,7 @@
 //! neighbour solicitations for the card's link-local address answered, MLD queries,
 //! echo requests, UDP to and from link-local and multicast addresses.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use spin::Mutex;
@@ -108,6 +109,7 @@ pub fn host_member(ns: u32, ifindex: u32, g: Group, join: bool) {
 /// Namespace `ns` went: its memberships too.
 pub fn ns_gone(ns: u32) {
     MC.lock().drop_ns(ns);
+    TXQ.lock().retain(|&(n, _), _| n != ns);
 }
 
 /// Whether a report is waiting (the main loop's timer rate).
@@ -371,3 +373,32 @@ pub fn input6(c: usize, src_mac: [u8; 6], payload: &[u8]) {
     }
 }
 // w27-m end
+
+// ----------------------------------------------------------------------
+// Transmit queue lengths (`SIOCSIFTXQLEN`, `IFLA_TXQLEN`): kept, not used for sending
+// ----------------------------------------------------------------------
+
+static TXQ: Mutex<BTreeMap<(u32, u32), u32>> = Mutex::new(BTreeMap::new());
+
+/// Link `index` of namespace `ns`'s transmit queue length (Linux's default 1000).
+pub fn txqlen(ns: u32, index: u32) -> u32 {
+    TXQ.lock().get(&(ns, index)).copied().unwrap_or(1000)
+}
+
+/// Sets it (`MSG_NETS_LINK_SET` op 6): `-ENODEV` for no such link, `-EINVAL` above
+/// `i32::MAX` (Linux's `dev_change_tx_queue_len` limit for an `int`).
+pub fn set_txqlen(ns: u32, index: u32, v: u32) -> i64 {
+    if !exists(ns, index) {
+        return -19;
+    }
+    if v > i32::MAX as u32 {
+        return -22;
+    }
+    TXQ.lock().insert((ns, index), v);
+    0
+}
+
+/// A new link at `index` starts from the default.
+pub fn txq_forget(ns: u32, index: u32) {
+    TXQ.lock().remove(&(ns, index));
+}

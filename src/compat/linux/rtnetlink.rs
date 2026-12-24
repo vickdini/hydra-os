@@ -249,6 +249,20 @@ pub fn interface_ioctl(cmd: u64, arg: u64) -> Option<i64> {
     if !matches!(cmd, 0x8910 | 0x8913 | 0x8915 | 0x8919 | 0x891b | 0x8921 | 0x8927 | 0x8933 | 0x8942) {
         return None;
     }
+    // w27-m: SIOCGIFTXQLEN from the caller's namespace's links (a veth of a container's
+    // namespace too: `ip link` asked and printed "No such device")
+    if cmd == 0x8942 {
+        let Ok(req) = copy_in(arg, 40) else { return Some(EFAULT) };
+        let end = req[..16].iter().position(|&b| b == 0).unwrap_or(16);
+        let all = crate::net::client::iflist_in(super::ns::net_id() as u32);
+        if !all.is_empty() {
+            let Some(i) = all.iter().find(|i| i.name.as_bytes() == &req[..end]) else { return Some(ENODEV) };
+            let mut r = [0u8; 40];
+            r[..16].copy_from_slice(&req[..16]);
+            r[16..20].copy_from_slice(&(i.txqlen as i32).to_le_bytes());
+            return Some(if copy_out(arg, &r).is_ok() { 0 } else { EFAULT });
+        }
+    }
     let Ok(req) = copy_in(arg, 40) else { return Some(EFAULT) };
     let found = if cmd == 0x8910 {
         // SIOCGIFNAME: by index

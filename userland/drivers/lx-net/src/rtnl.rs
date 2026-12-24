@@ -59,6 +59,7 @@ const IFLA_ADDRESS: u16 = 1;
 const IFLA_BROADCAST: u16 = 2;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
+const IFLA_TXQLEN: u16 = 13; // w27-m
 const IFLA_LINK: u16 = 5;
 const IFLA_OPERSTATE: u16 = 16;
 const IFLA_LINKINFO: u16 = 18;
@@ -158,6 +159,8 @@ pub fn link_body(i: &IfRec) -> Vec<u8> {
     name.push(0);
     attr(&mut b, IFLA_IFNAME, &name);
     attr(&mut b, IFLA_MTU, &i.mtu.to_le_bytes());
+    // w27-m: every link kind has one (`ip link` printed "ioctl(SIOCGIFTXQLEN) failed" without)
+    attr(&mut b, IFLA_TXQLEN, &i.txqlen.to_le_bytes());
     attr(&mut b, IFLA_ADDRESS, &i.mac);
     attr(&mut b, IFLA_BROADCAST, if lo { &[0; 6] } else { &[0xff; 6] });
     attr(&mut b, IFLA_OPERSTATE, &[if i.flags & IFF_RUNNING != 0 { 6 } else { 2 }]); // up / down
@@ -457,6 +460,14 @@ fn change(cx: &Cx, ns: u32, ty: u16, flags: u16, body: &[u8]) -> i32 {
                 };
             }
             let Some(i) = existing else { return ENODEV };
+            // w27-m: `ip link set dev X txqueuelen N` (any link)
+            if let Some(q) = find(&a, IFLA_TXQLEN).and_then(u32_of) {
+                if q != i.txqlen {
+                    if let Err(e) = netc::link_set(ns, i.index, 6, q as u64) {
+                        return e as i32;
+                    }
+                }
+            }
             if i.kind == NETS_LINK_LO || i.kind == NETS_LINK_ETH {
                 // (the loopback and the card stay as they are; bubblewrap sets lo up)
                 return 0;

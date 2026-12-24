@@ -801,6 +801,11 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
                 recs.push(r);
             }
             drop(net);
+            // w27-m: each link's transmit queue length (Linux's default 1000)
+            for r in recs.iter_mut() {
+                let q = crate::mcnet::txqlen(ns, u32::from_le_bytes(r[0..4].try_into().unwrap()));
+                r[120..124].copy_from_slice(&q.to_le_bytes());
+            }
             let n = recs.len().min(a[2] as usize);
             match st.data(a[1], (n * NETS_IF_RECORD) as u64) {
                 Some(d) => {
@@ -869,7 +874,11 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
             let r = netns::NET.lock().add_pair_at(kind, ns, &na, peer_ns, &nb, a[3] as u32);
             iface_changed();
             return match r {
-                Ok((ia, ib)) => reply([0, ia as u64, ib as u64, 0]),
+                Ok((ia, ib)) => {
+                    crate::mcnet::txq_forget(ns, ia); // w27-m: a new link starts at 1000
+                    crate::mcnet::txq_forget(peer_ns, ib);
+                    reply([0, ia as u64, ib as u64, 0])
+                }
                 Err(e) => result(e),
             };
         }
@@ -886,6 +895,11 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
                 },
                 4 => net.set_mtu(ns, idx, a[3] as u32).map_or_else(|e| e, |()| 0),
                 5 => net.set_master(ns, idx, a[3] as u32).map_or_else(|e| e, |()| 0), // w26-k
+                // w27-m: the transmit queue length (any link, the cards and lo too)
+                6 => {
+                    drop(net);
+                    crate::mcnet::set_txqlen(ns, idx, a[3] as u32)
+                }
                 _ => EINVAL,
             }
         }
