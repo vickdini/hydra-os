@@ -179,7 +179,11 @@ fn validate(prog: &[Insn]) -> bool {
                 let k_src = i.code & SRC_X == 0;
                 match op {
                     ALU_DIV | ALU_MOD => !(k_src && i.k == 0),
-                    ALU_ADD | ALU_SUB | ALU_MUL | ALU_OR | ALU_AND | ALU_LSH | ALU_RSH | ALU_XOR | ALU_NEG => true,
+                    // (w27-c: Linux's bpf_check_classic refuses constant shifts of 32 or more,
+                    // and has no NEG with X)
+                    ALU_LSH | ALU_RSH => !(k_src && i.k >= 32),
+                    ALU_NEG => k_src,
+                    ALU_ADD | ALU_SUB | ALU_MUL | ALU_OR | ALU_AND | ALU_XOR => true,
                     _ => false,
                 }
             }
@@ -199,7 +203,38 @@ fn validate(prog: &[Insn]) -> bool {
             return false;
         }
     }
-    prog.last().map_or(false, |i| i.code & 0x07 == CLASS_RET)
+    prog.last().map_or(false, |i| i.code & 0x07 == CLASS_RET) && memory_initialised(prog)
+}
+
+/// w27-c: Linux's `check_load_and_stores`: a scratch word may be loaded only where every
+/// path to the load stored it first (walked in program order, as jumps go forward only: a
+/// jump target keeps only the words valid on every jump to it, and the instruction after a
+/// jump is reached only by jumps).
+fn memory_initialised(prog: &[Insn]) -> bool {
+    let mut masks = alloc::vec![u16::MAX; prog.len()];
+    let mut valid: u16 = 0;
+    for (pc, i) in prog.iter().enumerate() {
+        valid &= masks[pc];
+        match i.code & 0x07 {
+            CLASS_ST | CLASS_STX => valid |= 1 << (i.k & 15),
+            CLASS_LD | CLASS_LDX if i.code & 0xe0 == MODE_MEM => {
+                if valid & (1 << (i.k & 15)) == 0 {
+                    return false;
+                }
+            }
+            CLASS_JMP => {
+                if i.code & 0xf0 == JMP_JA {
+                    masks[pc + 1 + i.k as usize] &= valid;
+                } else {
+                    masks[pc + 1 + i.jt as usize] &= valid;
+                    masks[pc + 1 + i.jf as usize] &= valid;
+                }
+                valid = u16::MAX;
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Runs a validated program over `data` (`struct seccomp_data` as 16 words).
@@ -367,9 +402,9 @@ fn check_with(frame: &mut SyscallFrame, after_trace: bool) -> Verdict {
             None => Verdict::Return(ENOSYS),
         },
         RET_USER_NOTIF => Verdict::Return(ENOSYS),
-        _ => {
+        a => {
             crate::kprintln!("[seccomp] killed on syscall {}", nr);
-            crate::compat::linux::proc::die_by_signal(31);
+            kill(a)
         }
     }
 }
@@ -419,11 +454,21 @@ pub fn check_ia32(nr: u32, a: [u32; 6], ip: u32) -> Verdict {
             Verdict::Return(nr as i64)
         }
         RET_TRACE | RET_USER_NOTIF => Verdict::Return(ENOSYS),
-        _ => {
+        a => {
             crate::kprintln!("[seccomp] killed on i386 syscall {}", nr);
-            crate::compat::linux::proc::die_by_signal(31);
+            kill(a)
         }
     }
+}
+
+/// Carries out a kill action: `KILL_THREAD` ends only the calling thread while others are
+/// left (Linux `do_exit(SIGSYS)`), otherwise the process dies by `SIGSYS` (also for unknown
+/// actions, as Linux since 4.14).
+fn kill(action: u32) -> ! {
+    if action == RET_KILL_THREAD {
+        crate::compat::linux::proc::seccomp_kill_thread()
+    }
+    crate::compat::linux::proc::die_by_signal(31)
 }
 
 /// `struct seccomp_data` for an i386 call: the number, `AUDIT_ARCH_I386`, the 32-bit
@@ -494,6 +539,17 @@ fn set_filter(flags: u64, uargs: u64) -> i64 {
     if flags & !(FLAG_TSYNC | FLAG_LOG | FLAG_SPEC_ALLOW | FLAG_TSYNC_ESRCH) != 0 {
         return if flags & FLAG_NEW_LISTENER != 0 { EOPNOTSUPP } else { EINVAL };
     }
+    // w27-c: as Linux, the `sock_fprog` header is copied and its length checked before the
+    // permission check: probes such as Firefox's and Chromium's `prctl(PR_SET_SECCOMP,
+    // SECCOMP_MODE_FILTER, NULL)` expect EFAULT (support) even without no_new_privs; EACCES
+    // made them think seccomp-bpf missing and run their content processes unsandboxed
+    if uargs == 0 || !crate::memory::vm::prefault_current(uargs, 16, false) {
+        return EFAULT;
+    }
+    let len = unsafe { core::ptr::read_unaligned(uargs as *const u16) } as usize;
+    if len == 0 || len > MAX_INSNS {
+        return EINVAL;
+    }
     if !may_filter() {
         return EACCES;
     }
@@ -502,15 +558,31 @@ fn set_filter(flags: u64, uargs: u64) -> i64 {
         Err(e) => return e,
     };
     let log = flags & FLAG_LOG != 0;
+    // (review 1, K8: the TSYNC check, the install and the sync under one hold of the
+    // scheduler's lock: no other thread installs a filter of its own in between, which the
+    // sync would otherwise have dropped)
+    let Some(me) = crate::task::with_current_task_mut(|t| t.id.0 as u64) else {
+        return EINVAL;
+    };
+    let mut sched = crate::task::SCHEDULER.lock();
+    let mut cur = None;
+    sched.for_each_task_mut(|t| {
+        if t.id.0 as u64 == me {
+            cur = Some((t.seccomp.filter.clone(), t.tgid, t.seccomp.mode));
+        }
+    });
+    let Some((mine, tgid, mode)) = cur else {
+        return EINVAL;
+    };
+    if mode == 1 {
+        return EINVAL;
+    }
     if flags & FLAG_TSYNC != 0 {
         // As Linux's seccomp_can_sync_threads, before anything changes: every other thread
         // must be unfiltered or run an ancestor of the caller's chain, so syncing only adds
         // filters. Otherwise the first thread that does not is named (or ESRCH).
-        let Some((mine, tgid, me)) = crate::task::with_current_task_mut(|t| (t.seccomp.filter.clone(), t.tgid, t.id.0 as u64)) else {
-            return EINVAL;
-        };
         let mut blocker = None;
-        crate::task::SCHEDULER.lock().for_each_task_mut(|t| {
+        sched.for_each_task_mut(|t| {
             if blocker.is_none() && t.tgid == tgid && t.id.0 as u64 != me {
                 let ok = match t.seccomp.mode {
                     0 => true,
@@ -526,30 +598,21 @@ fn set_filter(flags: u64, uargs: u64) -> i64 {
             return if flags & FLAG_TSYNC_ESRCH != 0 { ESRCH } else { tid };
         }
     }
-    let installed = crate::task::with_current_task_mut(|t| {
-        if t.seccomp.mode == 1 {
-            return Err(EINVAL);
+    let chain_len = prog.len() + mine.as_ref().map_or(0, |p| p.chain_len);
+    if chain_len > MAX_CHAIN_INSNS {
+        return ENOMEM;
+    }
+    let f = Arc::new(Filter { prog, log, prev: mine, chain_len });
+    sched.for_each_task_mut(|t| {
+        if t.id.0 as u64 == me {
+            t.seccomp.filter = Some(f.clone());
+            t.seccomp.mode = 2;
         }
-        let prev = t.seccomp.filter.clone();
-        let chain_len = prog.len() + prev.as_ref().map_or(0, |p| p.chain_len);
-        if chain_len > MAX_CHAIN_INSNS {
-            return Err(ENOMEM);
-        }
-        let f = Arc::new(Filter { prog, log, prev, chain_len });
-        t.seccomp.filter = Some(f.clone());
-        t.seccomp.mode = 2;
-        Ok((f, t.tgid, t.id.0 as u64))
     });
-    let (f, tgid, me) = match installed {
-        Some(Ok(v)) => v,
-        Some(Err(e)) => return e,
-        None => return EINVAL,
-    };
     ANY_FILTER.store(true, Ordering::Relaxed);
     if flags & FLAG_TSYNC != 0 {
         // Every other thread gets the caller's chain: their own chains are ancestors of it
         // (checked above), so no filter of theirs is dropped.
-        let mut sched = crate::task::SCHEDULER.lock();
         sched.for_each_task_mut(|t| {
             if t.tgid == tgid && t.id.0 as u64 != me {
                 t.seccomp.filter = Some(f.clone());
@@ -558,6 +621,7 @@ fn set_filter(flags: u64, uargs: u64) -> i64 {
             }
         });
     }
+    drop(sched);
     0
 }
 
@@ -641,4 +705,16 @@ pub fn status_of(pid: u64) -> (bool, u8) {
         .lock()
         .with_process(pid, |t| (t.seccomp.no_new_privs, t.seccomp.mode))
         .unwrap_or((false, 0))
+}
+
+/// w27-c: the number of filters process `pid` has (`Seccomp_filters:` of `/proc/<pid>/status`).
+pub fn filters_of(pid: u64) -> usize {
+    let f = crate::task::SCHEDULER.lock().with_process(pid, |t| t.seccomp.filter.clone()).flatten();
+    let mut n = 0;
+    let mut cur = f.as_deref();
+    while let Some(c) = cur {
+        n += 1;
+        cur = c.prev.as_deref();
+    }
+    n
 }

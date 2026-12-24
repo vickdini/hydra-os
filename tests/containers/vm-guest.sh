@@ -12,6 +12,8 @@ say() { echo "W26K $*"; }
 sayf() { sed -u "s/^/W26K   /"; }
 cd /tmp || exit 1
 fetch() { curl -sf "$URL/$1" -o "/tmp/$1" && chmod +x "/tmp/$1"; }
+# (w27-c: the caller's W27C_* settings)
+curl -sf "$URL/w27c.env" -o /tmp/w27c.env && . /tmp/w27c.env
 
 # containerd and dockerd by hand (the Hydra shell runs no system manager)
 start_docker() {

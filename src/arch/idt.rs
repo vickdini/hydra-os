@@ -1101,6 +1101,10 @@ fn dispatch_exception(ctx: &mut ExceptionContext) {
                 if is_user && crate::compat::linux::perf::active() {
                     crate::compat::linux::perf::fault(crate::compat::linux::proc::current_ids().1);
                 }
+                // w27-c: a control group's memory.max (one load while no group has one)
+                if is_user && crate::compat::linux::cgroup::MEM_LIMITED.load(Ordering::Relaxed) && crate::task::current_personality().is_posix() && crate::compat::linux::cgroup::fault_check() {
+                    kill_or_signal(ctx, 9);
+                }
                 return;
             }
             let user_space_fault = resolved.is_some();

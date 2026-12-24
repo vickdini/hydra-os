@@ -212,7 +212,7 @@ impl Ns {
 /// w26-k: also of a thread (a thread id names the thread's process, with the thread's own
 /// network namespace: `/proc/<pid>/task/<tid>/ns/net`), and of a pinned namespace set
 /// ([`PIN_BASE`] and above: a bind mount of a namespace file keeps it).
-fn ns_of(pid: u64) -> Option<Ns> {
+pub(super) fn ns_of(pid: u64) -> Option<Ns> {
     // w26-k: an opened network namespace file: that namespace (the caller's others)
     if pid >= NETREF_BASE {
         let net = pid - NETREF_BASE;
@@ -425,6 +425,10 @@ fn plan_new(ns: &Ns, flags: u64, unshare: bool) -> alloc::vec::Vec<NsChange> {
                 // A new UTS namespace starts with the old one's names
                 super::extra::uts_copy(old, id);
             }
+            if flag == CLONE_NEWCGROUP {
+                // w27-c: rooted at the maker's group
+                super::cgroup::ns_made(id);
+            }
             out.push(NsChange::Id(kind, id));
         }
     }
@@ -462,16 +466,40 @@ pub fn sys_unshare(flags: u64) -> i64 {
     if flags & CLONE_NEWNS != 0 && threads > 1 && thread_mnt(tid, true).ok().flatten().is_some() {
         return EINVAL;
     }
+    // w27-c (review 1, K1): a process that inherited a thread's own state (forked by a
+    // chrooted thread) makes its new namespace as a process: from its descriptor table's root,
+    // which must be that state's root (else EINVAL: the copy would start outside the chroot)
+    let inherited = if flags & CLONE_NEWNS != 0 && threads == 1 { own_fs_of(tid) } else { None };
+    if let Some((_, root, _, _, _)) = inherited {
+        let fds_root = crate::task::SCHEDULER.lock().with_process(pid, |t| t.fds.clone()).map(|f| f.lock().root_ino);
+        if fds_root != Some(root) {
+            return EINVAL;
+        }
+    }
+    // w27-c: as Linux, CLONE_NEWNS implies CLONE_FS: in a process with other threads only the
+    // caller moves (Moby's `unshare.Go(CLONE_NEWNS, ...)` for `docker cp` moved all of dockerd)
+    let flags = if flags & CLONE_NEWNS != 0 && threads > 1 { flags | CLONE_FS } else { flags };
+    let ns_flags = flags & CLONE_NEW_ALL;
+    // (review 1, K3: the permission check before anything changes: a failed unshare changes
+    // nothing)
+    if ns_flags != 0 && !approved && ns_flags & !CLONE_NEWUSER != 0 && ns_flags & CLONE_NEWUSER == 0 && !has_ns_admin() {
+        return EPERM;
+    }
     if flags & CLONE_FS != 0 && threads > 1 {
         let mut t = THREAD_FS.lock();
-        t.entry(tid).or_insert(ThreadFs { mnt: 0, root: 0, root_mnt: 0 });
+        t.entry(tid).or_insert(ThreadFs { mnt: 0, root: 0, root_mnt: 0, cwd: 0, cwd_mnt: 0 });
     }
-    let ns_flags = flags & CLONE_NEW_ALL;
     if ns_flags == 0 {
         return 0;
     }
-    if !approved && ns_flags & !CLONE_NEWUSER != 0 && ns_flags & CLONE_NEWUSER == 0 && !has_ns_admin() {
-        return EPERM;
+    if inherited.is_some() {
+        let left = {
+            let mut t = THREAD_FS.lock();
+            let left = t.remove(&tid).map_or(0, |e| e.mnt);
+            thread_mnts_recount(&t);
+            left
+        };
+        let _ = left; // (the process is in that namespace: `p.ns.mnt`, set at the fork)
     }
     let user = if ns_flags & CLONE_NEWUSER != 0 {
         match new_user_ns(current_ns().user) {
@@ -490,7 +518,36 @@ pub fn sys_unshare(flags: u64) -> i64 {
     }
     // w26-k: a thread of a process with others makes its own network namespace
     let thread_net = if ns_flags & CLONE_NEWNET != 0 { take_thread_net(&mut plan, pid, tid) } else { None };
+    // w27-c: a thread with a file system state of its own (unshare(CLONE_FS), in this call or
+    // before) makes a mount namespace for itself alone: Moby's chrootarchive (overlay2 layer
+    // unpacking: LockOSThread, unshare(CLONE_FS|CLONE_NEWNS), pivot_root into the layer)
+    // moved the whole daemon before, which then saw the layer as its root
+    let thread_new_mnt = if ns_flags & CLONE_NEWNS != 0 && threads > 1 && THREAD_FS.lock().contains_key(&tid) {
+        plan.iter().position(|c| matches!(c, NsChange::Id(NsKind::Mnt, _))).and_then(|i| match plan.remove(i) {
+            NsChange::Id(_, id) => Some(id),
+            _ => None,
+        })
+    } else {
+        None
+    };
     let new_mnt = mech::ns_set(pid, &plan).map_or(0, |ids| ids.mnt);
+    if let Some(id) = thread_new_mnt {
+        let fds = crate::task::SCHEDULER.lock().with_process(pid, |t| t.fds.clone());
+        let Some(fds) = fds else { return ESRCH };
+        {
+            let _procs = super::proc::PROCS.lock();
+            note_mntns(id, old_mnt);
+        }
+        let (root, root_mnt) = super::mount::copy_ns_for_thread(old_mnt, id, &fds);
+        {
+            let mut t = THREAD_FS.lock();
+            if let Some(e) = t.get_mut(&tid) {
+                (e.mnt, e.root, e.root_mnt, e.cwd, e.cwd_mnt) = (id, root, root_mnt, 0, 0);
+            }
+            thread_mnts_recount(&t);
+        }
+        super::ident_changed();
+    }
     // wave17 G17-A: the cached process views (the identity cache) are stale after a PID
     // namespace change, for the caller's children (bumped after the change: a refill sees it)
     if ns_flags & CLONE_NEWPID != 0 {
@@ -506,12 +563,12 @@ pub fn sys_unshare(flags: u64) -> i64 {
     }
     // wave7 G7-3: vfs-server copies the table; the old namespace may be empty now (both
     // posted with the process table held: ordered with every other namespace note)
-    if ns_flags & CLONE_NEWNS != 0 {
+    if ns_flags & CLONE_NEWNS != 0 && thread_new_mnt.is_none() {
         let procs = super::proc::PROCS.lock();
         note_mntns(new_mnt, old_mnt);
         gone_if_empty(&procs, old_mnt);
     }
-    if ns_flags & CLONE_NEWNS != 0 {
+    if ns_flags & CLONE_NEWNS != 0 && thread_new_mnt.is_none() {
         let fds = crate::task::SCHEDULER.lock().with_process(pid, |t| t.fds.clone());
         if let Some(fds) = fds {
             keep_opath_ns(&fds, old_mnt); // w26-k (before the copy changes the root's mount)
@@ -1140,6 +1197,7 @@ pub fn sys_setns(fd: u64, nstype: u64) -> i64 {
                         Some((r, m)) => (theirs.mnt, r, m),
                         None => (0, 0, 0),
                     };
+                    (e.cwd, e.cwd_mnt) = (0, 0);
                     left
                 }
                 None => 0,
@@ -1154,6 +1212,15 @@ pub fn sys_setns(fd: u64, nstype: u64) -> i64 {
         true
     };
     let kinds = if thread_mnt { kinds & !CLONE_NEWNS } else { kinds };
+    // w27-c (review 1, K1): a process that inherited a thread's own state leaves it when it
+    // joins a mount namespace as a whole (setns resets root and cwd to the target's, as Linux)
+    if kinds & CLONE_NEWNS != 0 && THREAD_MNTS.load(Ordering::Relaxed) != 0 {
+        let mut t = THREAD_FS.lock();
+        if t.get(&tid).is_some_and(|e| e.mnt != 0) && super::proc::thread_ids_of(me).len() <= 1 {
+            t.remove(&tid);
+            thread_mnts_recount(&t);
+        }
+    }
     let target_fds = if kinds & CLONE_NEWNS != 0 && theirs.mnt != mine.mnt {
         match crate::task::SCHEDULER.lock().with_process(target, |t| t.fds.clone()) {
             Some(f) => Some(f),
@@ -1418,6 +1485,9 @@ struct ThreadFs {
     mnt: u64,
     root: u64,
     root_mnt: usize,
+    /// w27-c (review 1, K4): its working directory there (0: its root)
+    cwd: u64,
+    cwd_mnt: usize,
 }
 
 /// w26-k (review 1): how many [`THREAD_FS`] entries name a mount namespace of their own (the
@@ -1450,9 +1520,102 @@ pub fn thread_reroot(ns: u64, old: (u64, usize), new: (u64, usize)) {
         return;
     }
     for e in THREAD_FS.lock().values_mut() {
-        if e.mnt == ns && (e.root, e.root_mnt) == old {
+        // (w27-c: by the root object, as `fileh::reroot_table` matches processes: vfs-server
+        // names the old root's mount 0)
+        if e.mnt == ns && (e.root == old.0 || e.root == 0 || (e.root, e.root_mnt) == old) {
             (e.root, e.root_mnt) = new;
         }
+        // (review 1: a working directory at the old root moves too, as on Linux)
+        if e.mnt == ns && e.cwd == old.0 {
+            (e.cwd, e.cwd_mnt) = new;
+        }
+    }
+}
+
+/// w27-c: `chroot` by thread `tid` with a file system state of its own (`unshare(CLONE_FS)`):
+/// only that thread's root moves (Moby's chrootarchive: `docker cp` moved dockerd's root into
+/// the container before). The thread then works in its process's mount namespace, or the one
+/// it has alone, from `(ino, mnt)`. `false`: not such a thread (the process's root moves), or
+/// one of a process in the initial namespace (its root moves with the process's, as before).
+pub fn thread_chroot(tid: u64, pid: u64, ino: u64, mnt: usize) -> bool {
+    let procs_ns = {
+        let procs = super::proc::PROCS.lock();
+        procs.get(&pid).map(|p| p.ns.mnt)
+    };
+    let mut t = THREAD_FS.lock();
+    let Some(e) = t.get_mut(&tid) else { return false };
+    let ns = if e.mnt != 0 { e.mnt } else { procs_ns.unwrap_or(0) };
+    if ns == 0 {
+        return false;
+    }
+    (e.mnt, e.root, e.root_mnt) = (ns, ino, mnt);
+    // (Linux keeps the working directory over a chroot; this one was the process's, which the
+    // thread no longer shares: its new root, as the chroot helpers chdir("/") next)
+    (e.cwd, e.cwd_mnt) = (0, 0);
+    thread_mnts_recount(&t);
+    drop(t);
+    super::ident_changed();
+    true
+}
+
+/// w27-c (review 1, K4): `chdir` by thread `tid` in a mount namespace or root of its own: its
+/// own working directory moves (not the process's). `false`: not such a thread.
+pub fn thread_chdir(tid: u64, ino: u64, mnt: usize) -> bool {
+    if THREAD_MNTS.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let mut t = THREAD_FS.lock();
+    match t.get_mut(&tid) {
+        Some(e) if e.mnt != 0 => {
+            (e.cwd, e.cwd_mnt) = (ino, mnt);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// w27-c (review 1, K4): the working directory of thread `tid` in a mount namespace or root of
+/// its own (`None`: its root, or not such a thread). `Err(())`: busy and `!wait`.
+pub fn thread_cwd(tid: u64, wait: bool) -> Result<Option<(u64, usize)>, ()> {
+    if THREAD_MNTS.load(Ordering::Relaxed) == 0 {
+        return Ok(None);
+    }
+    let t = if wait { THREAD_FS.lock() } else { THREAD_FS.try_lock().ok_or(())? };
+    Ok(t.get(&tid).filter(|e| e.mnt != 0 && e.cwd != 0).map(|e| (e.cwd, e.cwd_mnt)))
+}
+
+/// w27-c (review 1, K1): the file system state of the calling thread when it is its own
+/// (`(namespace, root, root mount, cwd, cwd mount)`, cwd 0: the root): what a process it
+/// forks starts from, as Linux copies the creator's `fs_struct`.
+pub fn own_fs_of(tid: u64) -> Option<(u64, u64, usize, u64, usize)> {
+    if THREAD_MNTS.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    THREAD_FS.lock().get(&tid).filter(|e| e.mnt != 0).map(|e| (e.mnt, e.root, e.root_mnt, e.cwd, e.cwd_mnt))
+}
+
+/// w27-c (review 1, K1): a task `clone` made (`child`, of process `tgid`) by thread `creator`
+/// with a file system state of its own takes that state: a new thread keeps it as its own, a
+/// new process is moved into the creator's mount namespace and keeps the creator's root
+/// (the descriptor table's root was set by `clone_prepare`; the entry keeps the file
+/// service's walks there too). Before, children got the process's root: out of the chroot.
+pub fn inherit_thread_fs(creator: u64, child: u64, tgid: u64, flags: u64) {
+    if THREAD_MNTS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let e = match THREAD_FS.lock().get(&creator).copied() {
+        Some(e) if e.mnt != 0 => e,
+        _ => return,
+    };
+    if flags & CLONE_THREAD == 0 && flags & CLONE_NEWNS == 0 {
+        if let Some(p) = super::proc::PROCS.lock().get_mut(&tgid) {
+            p.ns.mnt = e.mnt;
+        }
+    }
+    if flags & CLONE_NEWNS == 0 {
+        let mut t = THREAD_FS.lock();
+        t.insert(child, e);
+        thread_mnts_recount(&t);
     }
 }
 

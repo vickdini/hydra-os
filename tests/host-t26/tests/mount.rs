@@ -263,7 +263,9 @@ fn named_file_systems_are_served_by_name() {
     assert_eq!(mnt("sysfs", "/newroot/sys", "sysfs", 0, ""), 0);
     // Other known types are named; unknown ones fail
     assert_eq!(mnt("mqueue", "/newroot/sys", "mqueue", 0, ""), 0);
-    assert_eq!(mnt("x", "/newroot/sys", "overlay", 0, ""), ENODEV);
+    assert_eq!(mnt("x", "/newroot/sys", "nosuchfs", 0, ""), ENODEV);
+    // (w27-c: overlay is known: without lowerdir its options are refused)
+    assert_eq!(mnt("x", "/newroot/sys", "overlay", 0, ""), EINVAL);
     assert_eq!(mnt("x", "/newroot/sys", "", 0, ""), EFAULT);
     // A file target for a new file system: ENOTDIR
     memfs::mkfile("/newroot/file", b"");

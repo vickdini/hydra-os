@@ -224,7 +224,25 @@ pub mod linux_host {
             crate::fake::opt("misc::dispatch", num)
         }
     }
+    /// w27-c: *stub* no control group limits on the host.
+    pub mod cgroup {
+        pub fn may_clone() -> bool {
+            true
+        }
+        pub fn ns_made(_id: u64) {}
+        /// w27-c review 1: *stub*
+        pub fn clone_done() {}
+        /// w27-c review 1: *stub*
+        pub fn syscall_end() {}
+        /// w27-c review 1: *stub* (no group has a memory.max)
+        pub static MEM_LIMITED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    }
     pub mod mount {
+        /// w27-c: *stub* a thread's own copy of the table (recorded like `copy_ns`).
+        pub fn copy_ns_for_thread(from: u64, ns_id: u64, _fds: &crate::fs::SharedFdTable) -> (u64, usize) {
+            crate::fake::rec(alloc::format!("mount::copy_ns_for_thread({from},{ns_id})"));
+            (1, 1)
+        }
         pub fn copy_ns(from: u64, ns_id: u64, _fds: &crate::fs::SharedFdTable) {
             crate::fake::rec(alloc::format!("mount::copy_ns({from},{ns_id})"));
         }
@@ -440,6 +458,11 @@ pub mod linux_host {
             let mut v = alloc::vec![0u8; len];
             unsafe { core::ptr::copy_nonoverlapping(ptr as *const u8, v.as_mut_ptr(), len) };
             Ok(v)
+        }
+        /// w27-c: as the kernel's (the limit only checked after the read here).
+        pub(crate) fn user_cstr_max(ptr: u64, max: usize, err: i64) -> Result<Vec<u8>, i64> {
+            let s = user_cstr(ptr)?;
+            if s.len() >= max { Err(err) } else { Ok(s) }
         }
         /// Verbatim from the kernel.
         pub(crate) fn user_cstr(ptr: u64) -> Result<Vec<u8>, i64> {

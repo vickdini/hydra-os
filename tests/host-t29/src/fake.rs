@@ -25,6 +25,8 @@ pub fn setup() -> std::sync::MutexGuard<'static, ()> {
 }
 
 thread_local! {
+    /// w27-c: what `task::current_retired()` reports.
+    pub static RETIRED: Cell<bool> = const { Cell::new(false) };
     /// What `signal_pending()` reports (when the real proc.rs is not asked).
     pub static SIGNAL_PENDING: Cell<bool> = const { Cell::new(false) };
     /// Number of wait-queue wakes.
@@ -139,6 +141,7 @@ pub fn opt(name: &str, num: u64) -> Option<i64> {
 
 /// Restore every fake to its initial state.
 pub fn reset() {
+    RETIRED.set(false);
     SIGNAL_PENDING.set(false);
     WAKES.set(0);
     CALLS.with_borrow_mut(|v| v.clear());

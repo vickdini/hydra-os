@@ -527,7 +527,8 @@ pub mod glue {
         i.locked_kib = lx::limits::locked_kib(pid);
         let (nnp, mode) = lx::seccomp::status_of(pid);
         i.nnp = nnp as u32;
-        i.seccomp = mode as u32;
+        // w27-c: the filter count above the mode (`Seccomp_filters:`)
+        i.seccomp = mode as u32 | (lx::seccomp::filters_of(pid).min(0xFF_FFFF) as u32) << 8;
         i.ns_depth = inits.len().min(LX_INFO_NS) as u64;
         for (k, v) in inits.iter().take(LX_INFO_NS).enumerate() {
             i.ns_inits[k] = *v;

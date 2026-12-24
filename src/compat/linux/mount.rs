@@ -36,6 +36,7 @@ use spin::Mutex;
 use crate::fs::ZfsClient;
 
 const EPERM: i64 = -1;
+const EACCES: i64 = -13; // w27-c review 1
 const EBUSY: i64 = -16;
 const ENOTDIR: i64 = -20;
 const ENOENT: i64 = -2; // w26-k
@@ -469,6 +470,33 @@ pub fn copy_ns(from: u64, ns_id: u64, fds: &crate::fs::SharedFdTable) {
         (f.root_ino, f.cwd_ino)
     };
     let root = if root == 0 { ZfsClient::root_ino() } else { root };
+    let root_mnt = copy_table(from, ns_id, root);
+    let mut f = fds.lock();
+    if from == 0 {
+        f.root_mnt = root_mnt;
+        if cwd == 0 || cwd == root {
+            f.cwd_mnt = root_mnt;
+        }
+    }
+}
+
+/// w27-c: `unshare(CLONE_NEWNS)` by a thread with a file system state of its own: the table
+/// of namespace `from` copied as `ns_id`, the process's descriptor table `fds` unchanged.
+/// Returns the thread's root in the copy `(inode, mount)`.
+pub fn copy_ns_for_thread(from: u64, ns_id: u64, fds: &crate::fs::SharedFdTable) -> (u64, usize) {
+    let (root, root_mnt) = {
+        let f = fds.lock();
+        (f.root_ino, f.root_mnt)
+    };
+    let root = if root == 0 { ZfsClient::root_ino() } else { root };
+    let top = copy_table(from, ns_id, root);
+    // (the copy keeps the mounts' places; from the initial namespace the root is the copy's)
+    (root, if from == 0 || root_mnt == 0 { top } else { root_mnt })
+}
+
+/// The table of namespace `from` copied as `ns_id` (`root`: the root inode for a first table
+/// made from the initial layout). Returns the copy's root mount.
+fn copy_table(from: u64, ns_id: u64, root: u64) -> usize {
     let copy = match table(from) {
         Some(t) => {
             let t = t.lock();
@@ -488,13 +516,7 @@ pub fn copy_ns(from: u64, ns_id: u64, fds: &crate::fs::SharedFdTable) {
     NAMESPACES.lock().insert(ns_id, Arc::new(Mutex::new(copy)));
     bump(ns_id); // wave7 G7-7
     hold_roots(&held, true);
-    let mut f = fds.lock();
-    if from == 0 {
-        f.root_mnt = root_mnt;
-        if cwd == 0 || cwd == root {
-            f.cwd_mnt = root_mnt;
-        }
-    }
+    root_mnt
 }
 
 /// Drops the tables of namespaces no live process uses, and the tmpfs trees only they held.
@@ -846,9 +868,112 @@ fn fuse_mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> O
     Some(0)
 }
 
+// w27-c begin: overlayfs
+/// The overlay's option parser (vfs-server's overlay logic, the same source).
+#[allow(missing_docs, dead_code)]
+#[path = "../../../userland/drivers/vfs-server/src/overlay.rs"]
+mod overlay_rules;
+
+/// `mount(2)` of an overlay (`overlay`) in a mount namespace of its own: the layers are pool
+/// directories (`lowerdir=` top first, `upperdir=`, `workdir=`; relative to the working
+/// directory), served by vfs-server's internal overlay daemon as a FUSE connection; `None`
+/// for other types. The initial namespace's layout is fixed (vfs-server refuses it there).
+fn overlay_mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> Option<i64> {
+    let fs = super::vfs::user_path(fstype).ok()?;
+    if fs != b"overlay" || flags & (MS_REMOUNT | MS_BIND | MS_MOVE) != 0 {
+        return None;
+    }
+    // (review 1, O8: the system-wide capability, not one valid inside a user namespace only:
+    // the overlay daemon works with the file service's rights and copies files up with their
+    // owners and set-ID bits, which a user namespace's root must not get to place)
+    let (admin, dac) = crate::task::with_current_task_mut(|t| (t.caps.has(CAP_SYS_ADMIN), t.caps.has(1 << 1))).unwrap_or((false, false));
+    if !admin {
+        return Some(EPERM);
+    }
+    let id = current_ns_id();
+    if id == 0 {
+        return Some(EPERM);
+    }
+    let (tpath, tino, tmnt) = match locate(target, true) {
+        Ok(v) => v,
+        Err(e) => return Some(e),
+    };
+    if !ZfsClient::getattr(tino).map(|a| a.is_dir()).unwrap_or(false) {
+        return Some(ENOTDIR);
+    }
+    let data = if data != 0 { super::vfs::user_path(data).ok() } else { None };
+    let Some(data) = data else { return Some(EINVAL) };
+    let (lower, upper, work) = match overlay_rules::parse_options(&String::from_utf8_lossy(&data)) {
+        Ok(v) => v,
+        Err(e) => return Some(e),
+    };
+    // (every layer a pool directory: not a FUSE file system's, not another overlay)
+    let dir_of = |p: &[u8]| -> Result<u64, i64> {
+        let (_, ino, _) = locate_in(-100, p, true)?;
+        if super::fuse::is_fuse(ino) {
+            return Err(EINVAL);
+        }
+        if !ZfsClient::getattr(ino)?.is_dir() {
+            return Err(ENOTDIR);
+        }
+        Ok(ino)
+    };
+    let mut kin = Vec::with_capacity(lower.len() * 8);
+    for l in &lower {
+        match dir_of(l) {
+            Ok(i) => kin.extend_from_slice(&i.to_le_bytes()),
+            Err(e) => return Some(e),
+        }
+    }
+    let (up, wk) = match (&upper, &work) {
+        (Some(u), Some(w)) => match (dir_of(u), dir_of(w)) {
+            (Ok(u), Ok(w)) => (u, w),
+            (Err(e), _) | (_, Err(e)) => return Some(e),
+        },
+        _ => (0, 0),
+    };
+    // (review 1, O8: the mounter needs write and search on upperdir and workdir, unless it
+    // overrides file permissions)
+    if up != 0 && !dac {
+        let c = super::vfs::creds();
+        for d in [up, wk] {
+            match ZfsClient::getattr(d) {
+                Ok(a) if super::vfs::may_access(&a, c.euid, c.egid, 3) => {}
+                Ok(_) => return Some(EACCES),
+                Err(e) => return Some(e),
+            }
+        }
+    }
+    let conn = match super::fuse_svc::overlay(&kin, up, wk) {
+        Ok(c) => c,
+        Err(e) => return Some(e),
+    };
+    let root = super::fuse_svc::root_of(conn);
+    let source = super::vfs::user_path(source).ok().map(|s| String::from_utf8_lossy(&s).into_owned()).unwrap_or_else(|| String::from("overlay"));
+    let Some(ns) = table(id) else { return Some(EINVAL) };
+    ns.lock().push(Mount {
+        id: new_id(),
+        parent: tmnt,
+        mountpoint: tino,
+        root,
+        kind: Kind::Tree { tmpfs: None },
+        flags: flags & PER_MOUNT,
+        propagation: 0,
+        fstype: String::from("overlay"),
+        source,
+        path: tpath,
+        serves: None,
+    });
+    Some(0)
+}
+// w27-c end
+
 /// `mount(2)`.
 fn mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> i64 {
     if fstype != 0 {
+        if let Some(r) = overlay_mount(source, target, fstype, flags, data) {
+            return r;
+        }
         if let Some(r) = fuse_mount(source, target, fstype, flags, data) {
             return r;
         }

@@ -447,7 +447,7 @@ pub mod compat {
 
         /// *stub*
         pub mod proc {
-            pub use crate::fake::{current_ids, die_by_signal, force_seccomp_sigsys, Process, PROCS};
+            pub use crate::fake::{current_ids, die_by_signal, force_seccomp_sigsys, seccomp_kill_thread, Process, PROCS};
             pub fn sigkill_pending() -> bool {
                 crate::fake::SIGKILL_PENDING.get()
             }
@@ -1004,6 +1004,10 @@ pub mod shell {
 }
 
 pub mod task {
+    /// *stub* (w27-c: proc.rs's signal state of a retired thread) Never retired here.
+    pub fn current_retired() -> bool {
+        false
+    }
     /// *stub* (Group 13: vm.rs's fault message) The running thread (none on the host).
     pub static CURRENT_TID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     #[path = "../../../../src/task/elf.rs"]
@@ -1046,6 +1050,10 @@ pub mod task {
         crate::fake::TICKS.set(crate::fake::TICKS.get() + ticks);
     }
     /// *stub* A thread group's exit ends the test with a panic it can catch.
+    pub fn exit() -> ! {
+        panic!("exit")
+    }
+
     pub fn exit_group() -> ! {
         panic!("exit_group")
     }

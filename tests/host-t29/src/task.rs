@@ -115,3 +115,8 @@ pub fn exit_group() -> ! {
 pub use crate::fake::{
     is_task_alive, with_current_fds_mut, with_current_task_mut, Task, TaskId, TaskPriority, TaskState, SCHEDULER,
 };
+/// *stub* (w27-c: proc.rs keeps no signal state for a retired thread) Whether the running
+/// thread was retired by another (`fake::RETIRED`).
+pub fn current_retired() -> bool {
+    crate::fake::RETIRED.with(|r| r.get())
+}

@@ -527,6 +527,11 @@ fn change_once(cx: &Cx) -> Result<i64, i64> {
     if cx.nr == 165 && a[3] & ktab::MS_BIND != 0 && a[3] & ktab::MS_REMOUNT == 0 && opt_str(cx, a[0]).is_some_and(|s| is_ns_path(&s)) {
         return Err(calls::KERNEL);
     }
+    // w27-c: a new overlay mount is the kernel's (`mount::overlay_mount`): it checks the
+    // layers and asks this service for an internal FUSE connection serving the overlay
+    if cx.nr == 165 && fs.as_deref() == Some("overlay") && a[3] & (ktab::MS_REMOUNT | ktab::MS_BIND | ktab::MS_MOVE) == 0 {
+        return Err(calls::KERNEL);
+    }
     if cx.nr == 166 && a[1] & !(ktab::MNT_FORCE | ktab::MNT_DETACH | ktab::MNT_EXPIRE | ktab::UMOUNT_NOFOLLOW) != 0 {
         return Err(ktab::EINVAL);
     }

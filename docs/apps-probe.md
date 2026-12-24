@@ -376,3 +376,39 @@ classes (G5).
    Address already in use" (IPv4 and IPv6 binds on 5353 collide: `IPV6_V6ONLY` not honoured).
    Owner: the network stack (lx-net/net-server). Not testable with QEMU's user network for
    outside traffic; test on the NUC.
+
+## 12. Wave 27 sandbox check (group 27-C, 2026-12-24)
+
+Method: `tests/containers/vm-sandbox.sh` (KVM overlay on the pool, 2 CPUs, 4 GB, KDE
+session, software rendering; guest side `sandbox-check.sh`, run as root, programs as
+`hydra`). Firefox 160 (Mozilla's .deb) opens `about:support`; VS Code 1.151.1 (Microsoft's
+APT repository, installed in the throwaway overlay only) starts **without `--no-sandbox`**
+(`chrome-sandbox` is setuid root as shipped). No account, sign-in, licence or Terms of Use
+dialog was answered. The check reads `Seccomp:`, `Seccomp_filters:`, `NoNewPrivs:` and the
+`/proc/<pid>/ns/*` links of each process and greps the programs' sandbox logging
+(`MOZ_SANDBOX_LOGGING=1`, `code --verbose`).
+
+**Found and fixed:** both browsers' seccomp support probe, `prctl(PR_SET_SECCOMP,
+SECCOMP_MODE_FILTER, NULL)` (and `seccomp(SET_MODE_FILTER, TSYNC, NULL)`), made before
+`no_new_privs`, got EACCES instead of Linux's EFAULT: Hydra checked the permission before
+copying the `sock_fprog` header. Firefox and Chromium then treat seccomp-bpf as missing:
+
+| | before the fix (run 1) | after the fix (runs 2 and 4) |
+|---|---|---|
+| Firefox content/socket/RDD processes | `Seccomp: 0`, `NoNewPrivs: 0` in all 8 processes | log: `Sandbox: using seccomp tsync` 8 times (one per sandboxed process); Socket Process `Seccomp: 2`, 1 filter, `NoNewPrivs: 1`, own user and IPC namespaces; a content (tab) process in its own user, net and IPC namespaces |
+| VS Code (Electron) | zygotes `NoNewPrivs: 1`, `Seccomp: 0`; the window stayed black (no renderer) | the window renders (Explorer, editor, Chat pane), no `--no-sandbox` |
+
+Not settled (left for a person at the screen or a later probe):
+- `about:support`'s Sandbox section could not be read from a shell: a headless
+  `--screenshot` is taken before the page fills in its values. On the NUC: open
+  `about:support` in the KDE session and look at "Sandbox" (Seccomp-BPF, Seccomp thread
+  synchronization, User namespaces, Content process sandboxing level).
+- Root's read of `/proc/<pid>/status` of some sandboxed Firefox processes (the forkserver
+  and a content process, both in their own namespaces) came back empty without timing out;
+  `/proc/<pid>/stat` gave no state either. Linux serves these files (mode 0444). Cause not
+  looked into yet (lx-proc's visibility rules for processes in child user or PID
+  namespaces are the first suspect). It hides state from tools such as `ps`, and is not a
+  weakening.
+- VS Code's renderer seccomp state was not listed: the VM was saturated (supervisor sweeps
+  5–14 s late under software rendering) and the listing did not finish before the harness
+  powered off.

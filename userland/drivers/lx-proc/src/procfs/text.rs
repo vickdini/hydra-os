@@ -87,7 +87,7 @@ pub fn status(i: &LxTaskInfo) -> Vec<u8> {
     let ids = i.ids;
     alloc::format!(
         "Name:\t{}\nState:\tR (running)\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nTracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nNStgid:\t{}\nNSpid:\t{}\nVmLck:\t{} kB\n\
-VmPeak:\t{} kB\nVmSize:\t{} kB\nVmHWM:\t{} kB\nVmRSS:\t{} kB\nRssAnon:\t{} kB\nRssFile:\t{} kB\nVmSwap:\t0 kB\nNoNewPrivs:\t{}\nSeccomp:\t{}\n",
+VmPeak:\t{} kB\nVmSize:\t{} kB\nVmHWM:\t{} kB\nVmRSS:\t{} kB\nRssAnon:\t{} kB\nRssFile:\t{} kB\nVmSwap:\t0 kB\nNoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\n",
         comm_str(i),
         i.pid,
         i.tid,
@@ -111,7 +111,8 @@ VmPeak:\t{} kB\nVmSize:\t{} kB\nVmHWM:\t{} kB\nVmRSS:\t{} kB\nRssAnon:\t{} kB\nR
         kib(i.rss_anon),
         kib(i.rss_file),
         i.nnp,
-        i.seccomp
+        i.seccomp & 0xFF,
+        i.seccomp >> 8
     )
     .into_bytes()
 }

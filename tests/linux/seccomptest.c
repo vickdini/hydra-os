@@ -1,5 +1,7 @@
 // seccomp test: ERRNO / TRAP (SIGSYS siginfo + ucontext result) / argument matching /
 // stacking / fork inheritance / TSYNC / strict mode / KILL_PROCESS / validation.
+// w27-c: TRACE without a tracer (ENOSYS), LOG, KILL_THREAD (the thread only), no loosening
+// by a later ALLOW filter, no_new_privs for good, execve inheritance, Seccomp_filters.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/audit.h>
@@ -49,6 +51,28 @@ static void *worker(void *a) {
     return 0;
 }
 
+static void *kill_thread_worker(void *a) {
+    if (a) usleep(200000); // (K9 case: the main thread exits first)
+    struct sock_filter f[] = {LD_NR, BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getpid, 0, 1),
+                              RET(SECCOMP_RET_KILL_THREAD), RET(SECCOMP_RET_ALLOW)};
+    struct sock_fprog p = {4, f};
+    syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &p);
+    syscall(SYS_getpid);
+    thread_result = 1; // never reached
+    return 0;
+}
+
+static int status_field(const char *name) {
+    FILE *fp = fopen("/proc/self/status", "r");
+    char line[256];
+    int v = -1;
+    size_t n = strlen(name);
+    while (fp && fgets(line, sizeof line, fp))
+        if (!strncmp(line, name, n)) v = atoi(line + n);
+    if (fp) fclose(fp);
+    return v;
+}
+
 static int child_sig(void (*fn)(void)) {
     pid_t c = fork();
     if (c == 0) { fn(); _exit(0); }
@@ -68,13 +92,36 @@ static void kill_child(void) {
     syscall(SYS_getpid);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "exec-child")) {
+        // after execve: the filters stay (getppid still EIO), no_new_privs too
+        errno = 0;
+        syscall(SYS_getppid);
+        int e = errno;
+        return (e == EIO && prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1 && prctl(PR_GET_SECCOMP) == 2) ? 0 : 10 + e;
+    }
     CHECK(prctl(PR_GET_SECCOMP) == 0, "PR_GET_SECCOMP initially 0");
     CHECK(child_sig(strict_child) == SIGKILL, "strict mode kills on getpid");
     struct sock_filter allow[] = {RET(SECCOMP_RET_ALLOW)};
     errno = 0;
     if (getuid() != 0)
         CHECK(install(allow, 1, 0) == -1 && errno == EACCES, "filter without no_new_privs -> EACCES");
+    // w27-c: Firefox's and Chromium's support probes, unprivileged and without
+    // no_new_privs (a child that drops root): EFAULT, not EACCES
+    pid_t pc = fork();
+    if (pc == 0) {
+        if (getuid() == 0 && setuid(65534) != 0) _exit(9);
+        errno = 0;
+        int r1 = prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, 0) == -1 && errno == EFAULT;
+        errno = 0;
+        int r2 = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, 0) == -1 && errno == EFAULT;
+        errno = 0;
+        int r3 = install(allow, 1, 0) == -1 && errno == EACCES;
+        _exit(r1 && r2 && r3 ? 0 : 1 + r1 + 2 * r2 + 4 * r3);
+    }
+    int pst = 0;
+    waitpid(pc, &pst, 0);
+    CHECK(WIFEXITED(pst) && WEXITSTATUS(pst) == 0, "unprivileged probes: NULL filter -> EFAULT, real filter -> EACCES (status %#x)", pst);
     CHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0, "PR_SET_NO_NEW_PRIVS");
     CHECK(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1, "PR_GET_NO_NEW_PRIVS == 1");
 
@@ -156,6 +203,61 @@ int main(void) {
         if (!strncmp(line, "Seccomp:", 8)) seen = atoi(line + 8);
     if (fp) fclose(fp);
     CHECK(seen == 2, "/proc/self/status Seccomp: %d", seen);
+
+    // w27-c begin
+    CHECK(status_field("Seccomp_filters:") == 3, "Seccomp_filters: %d", status_field("Seccomp_filters:"));
+    CHECK(status_field("NoNewPrivs:") == 1, "NoNewPrivs: 1");
+    errno = 0;
+    CHECK(prctl(PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0) == -1 && errno == EINVAL, "no_new_privs cannot be cleared");
+    // an ALLOW-everything filter on top loosens nothing
+    CHECK(install(allow, 1, 0) == 0, "allow-all filter on top");
+    errno = 0;
+    syscall(SYS_getppid);
+    CHECK(errno == EIO, "earlier filter still applies (errno %d)", errno);
+    // TRACE with no tracer fails the call with ENOSYS; LOG allows it
+    struct sock_filter f4[] = {LD_NR, BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getsid, 0, 1),
+                               RET(SECCOMP_RET_TRACE | 5),
+                               BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getpgid, 0, 1),
+                               RET(SECCOMP_RET_LOG), RET(SECCOMP_RET_ALLOW)};
+    CHECK(install(f4, 6, 0) == 0, "TRACE/LOG filter");
+    errno = 0;
+    CHECK(syscall(SYS_getsid, 0) == -1 && errno == ENOSYS, "TRACE without a tracer -> ENOSYS (errno %d)", errno);
+    CHECK(syscall(SYS_getpgid, 0) >= 0, "LOG -> allowed");
+    // KILL_THREAD in a second thread ends that thread only
+    thread_result = 0;
+    pthread_t kt;
+    pthread_create(&kt, 0, kill_thread_worker, 0);
+    pthread_join(kt, 0);
+    CHECK(thread_result == 0 && getpid() > 0, "KILL_THREAD ended the thread, the process lives");
+    // w27-c review 1 (K9): two threads killed at once, the main thread gone before: the
+    // process ends by SIGSYS, never with a normal status
+    pid_t kc = fork();
+    if (kc == 0) {
+        pthread_t a, b;
+        pthread_create(&a, 0, kill_thread_worker, (void *)1);
+        pthread_create(&b, 0, kill_thread_worker, (void *)1);
+        pthread_exit(0);
+    }
+    int kst = 0;
+    waitpid(kc, &kst, 0);
+    // (Linux itself is racy here: two threads that see each other alive both do_exit and the
+    // leader's status 0 shows; Hydra decides under its process table lock: SIGSYS)
+    FILE *vf = fopen("/proc/version", "r");
+    char vb[256] = "";
+    if (vf) { if (!fgets(vb, sizeof vb, vf)) vb[0] = 0; fclose(vf); }
+    if (strstr(vb, "hydra"))
+        CHECK(WIFSIGNALED(kst) && WTERMSIG(kst) == SIGSYS, "the last KILL_THREAD takes the process by SIGSYS (status %#x)", kst);
+    else
+        CHECK((WIFSIGNALED(kst) && WTERMSIG(kst) == SIGSYS) || kst == 0, "two KILL_THREADs end the process (status %#x)", kst);
+    // execve keeps the filters
+    pid_t ec = fork();
+    if (ec == 0) {
+        execl("/proc/self/exe", argv[0], "exec-child", (char *)0);
+        _exit(99);
+    }
+    waitpid(ec, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "execve keeps the filters (status %#x)", st);
+    // w27-c end
 
     CHECK(child_sig(kill_child) == SIGSYS, "KILL_PROCESS -> SIGSYS");
 

@@ -419,6 +419,11 @@ pub(super) fn fill(c: &mut LxCall, t: &FdTable, sh: Shape, wait: bool) -> Result
         c.root_mnt = root_mnt as u32;
         c.cwd = root;
         c.cwd_mnt = root_mnt as u32;
+        // (w27-c review 1, K4: its own working directory, `ns::thread_chdir`)
+        if let Some((cwd, cwd_mnt)) = crate::compat::linux::ns::thread_cwd(c.tid, wait)? {
+            c.cwd = cwd;
+            c.cwd_mnt = cwd_mnt as u32;
+        }
     }
     // (wave11 GF: a working directory in one of vfs-server's FUSE mounts too)
     // (wave13 GKW: a working directory under /proc is lx-proc's: relative calls from it go
@@ -2079,6 +2084,18 @@ pub fn ctl(h: SvcId, op: u64, a: u64, b: u64, c: u64) -> i64 {
             };
             // wave13 GKW: a handle of a call that followed a magic link
             let note = if d.path_kind == crate::ipc::protocol::LX_FHP_MAGIC { super::client_of(a).and_then(super::magic::note) } else { None };
+            // w27-c: a chroot by a thread with a file system state of its own moves that
+            // thread's root only (before the descriptor table is locked: the process table
+            // and THREAD_FS are taken)
+            if op == LX_FH_CHROOT && d.path_kind != crate::ipc::protocol::LX_FHP_MAGIC {
+                if let Some(tid) = super::client_of(a) {
+                    if let Some(pid) = crate::compat::linux::proc::tgid_of(tid) {
+                        if crate::compat::linux::ns::thread_chroot(tid, pid, d.ino, d.mnt as usize) {
+                            return 0;
+                        }
+                    }
+                }
+            }
             let mut t = fds.lock();
             let r = match op {
                 LX_FH_INSTALL if d.path_kind == crate::ipc::protocol::LX_FHP_MAGIC => {
@@ -2098,6 +2115,11 @@ pub fn ctl(h: SvcId, op: u64, a: u64, b: u64, c: u64) -> i64 {
                     Err(e) => Err(e),
                 },
                 LX_FH_INSTALL => install_in(&mut t, &d).map(|fd| fd as i64),
+                // w27-c: a thread in a mount namespace of its own works from that namespace's
+                // root (`fill`): its chdir to that root (Moby's chroot after pivot_root) must
+                // not move the process's working directory into the other namespace
+                // (review 1, K4: any chdir of such a thread moves its own working directory)
+                LX_FH_CHDIR if d.is_dir != 0 && super::client_of(a).is_some_and(|tid| crate::compat::linux::ns::thread_chdir(tid, d.ino, d.mnt as usize)) => Ok(0),
                 LX_FH_CHDIR => chdir_in(&mut t, &d).map(|()| 0),
                 _ => chroot_in(&mut t, &d).map(|()| 0),
             };

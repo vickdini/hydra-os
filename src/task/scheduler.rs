@@ -502,7 +502,25 @@ pub fn clone_prepare(flags: u64) -> Result<Option<ClonePrep>, &'static str> {
     let Some((fds, mm)) = x86_64::instructions::interrupts::without_interrupts(|| crate::task::with_current_task_mut(|t| (t.fds.clone(), t.mm.clone()))) else {
         return Ok(None);
     };
-    let fds = if flags & CLONE_FILES != 0 { fds } else { fds.lock().fork_copy().into_shared() };
+    let fds = if flags & CLONE_FILES != 0 {
+        fds
+    } else {
+        let mut copy = fds.lock().fork_copy();
+        // w27-c (review 1, K1): a new process of a thread with a root of its own starts there
+        // (Linux copies the creator's fs_struct), not at the process's root
+        const CLONE_THREAD: u64 = 0x10000;
+        #[cfg(target_os = "uefi")]
+        if flags & CLONE_THREAD == 0 {
+            let (tid, _) = crate::compat::linux::proc::current_ids();
+            if let Some((_, root, root_mnt, cwd, cwd_mnt)) = crate::compat::linux::ns::own_fs_of(tid) {
+                copy.root_ino = root;
+                copy.root_mnt = root_mnt;
+                (copy.cwd_ino, copy.cwd_mnt) = if cwd != 0 { (cwd, cwd_mnt) } else { (root, root_mnt) };
+                copy.cwd_path = alloc::string::String::from("/");
+            }
+        }
+        copy.into_shared()
+    };
     let mm = match mm {
         Some(m) if flags & CLONE_VM == 0 => {
             let child = m.lock().fork()?;
@@ -1842,6 +1860,7 @@ impl Scheduler {
         // (the creator's view where the creator reads it, the child's own in the child's)
         let (seen_by_creator, own) = crate::compat::linux::ns::on_spawn(child_id.0, child_tgid, parent_tgid, flags);
         crate::compat::linux::ns::inherit_thread_net(parent_tid, child_id.0, child_tgid, flags); // w26-k
+        crate::compat::linux::ns::inherit_thread_fs(parent_tid, child_id.0, child_tgid, flags); // w27-c
         if deferred_settid {
             let p = (flags & CLONE_PARENT_SETTID != 0 && ptid != 0).then_some((ptid, seen_by_creator as i32));
             let c = (flags & CLONE_CHILD_SETTID != 0 && ctid != 0 && flags & CLONE_VM != 0).then_some((ctid, own as i32));
@@ -3171,6 +3190,12 @@ impl Scheduler {
             LX_WAIT_UNWOUND.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             elsewhere = true;
         }
+        // w27-c: in a futex wait (blocked, asleep, or woken by the signal that kills it and not
+        // run since), it never takes itself out of the queue: its entry would take a later
+        // wake of the same key (docs/containers-step2.md 1). One pass over the 64 buckets.
+        if self.tasks[idx].personality.is_posix() {
+            crate::compat::linux::futex::forget_task(self.tasks[idx].id);
+        }
         if !elsewhere {
             self.tasks[idx].state = TaskState::Dead;
             self.tasks[idx].timeslice_remaining = 0;
@@ -3234,6 +3259,10 @@ impl Scheduler {
             if t.retired {
                 t.state = TaskState::Dead;
                 t.timeslice_remaining = 0;
+                // w27-c: a futex wait it left without taking its entry out (see retire_task)
+                if t.personality.is_posix() {
+                    crate::compat::linux::futex::forget_task(t.id);
+                }
                 self.queue_scratch(self.cur[cpu]); // wave16 GI
             }
         }
@@ -3476,13 +3505,18 @@ impl Scheduler {
             let _ = core::fmt::Write::write_fmt(
                 &mut b,
                 format_args!(
-                    "[tasks] {} {} {} {}({:#x},{:#x}) {:#x} {} {}\n",
+                    "[tasks] {} {} {} {}({:#x},{:#x}) {:#x} {} mm {:#x} ew {} wp {} {}\n",
                     task.id.0, task.state.as_str(), task.tgid, nr as i64, args[0], args[1], task.regs.rip, task.ticks_run,
+                    task.mm.as_ref().map_or(0, |m| alloc::sync::Arc::as_ptr(m) as u64), task.event_wait as u8, task.wake_pending as u8,
                     if task.exe.is_some() { task.exe_path() } else { task.name }
                 ),
             );
             crate::console::serial_write(b.as_str());
         }
+        #[cfg(target_os = "uefi")]
+        crate::compat::linux::futex::dump_waiters(); // w27-c
+        #[cfg(target_os = "uefi")]
+        crate::compat::linux::proc::dump_signals(); // w27-c
     }
 
     /// Captures a diagnostic snapshot of all registered tasks.

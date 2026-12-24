@@ -216,7 +216,8 @@ mod glue {
             LX_PX_CGROUP => {
                 let group = lx::proc::PROCS.lock().get(&pid).map(|p| p.cgroup.clone());
                 match group {
-                    Some(g) => out_bytes(buf, cap, g.as_deref().unwrap_or("/").as_bytes()),
+                    // (w27-c: from the reader's cgroup namespace's root)
+                    Some(g) => out_bytes(buf, cap, crate::compat::linux::cgroup::shown_path_for(c.tgid, g.as_deref().unwrap_or("")).as_bytes()),
                     None => ESRCH,
                 }
             }

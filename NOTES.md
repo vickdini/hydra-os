@@ -1343,3 +1343,61 @@ printers by DNS-SD. Design, restart decision, test network and results:
   `loop6.cmsg_hops-1`): rebuild `esp/bin/mcast.elf`.
 - The session test's autolock case passed every desktop check, but "QEMU exited on its
   own" was NO (hydra_run waits 1 s after `[power] Restarting (`; not compared with a base).
+## w27-c
+
+Wave 27 group 27-C (containers step 2: the create-stage stall, seccomp, cgroup controllers,
+overlayfs, app sandboxes). Design and results: `docs/containers-step2.md`.
+
+Shared files edited:
+- `src/ipc/protocol.rs`: `LxTaskInfo.seccomp` carries the filter count above the mode byte
+  (`src/lx/info.rs` fills it, lx-proc `procfs/text.rs` prints `Seccomp_filters:`;
+  `tests/host-w7-40` updated).
+- `src/compat/linux/proc.rs` `seccomp_kill_thread` (KILL_THREAD ends only the thread while
+  others are left); stubs in `tests/host/src/{fake,lib}.rs` (also `task::exit`), `tests/host-t33`.
+- `src/ipc/protocol.rs`: `FUSE_OP_OVERLAY = 26` (kernel -> vfs-server FUSE kcall: lower layers'
+  object numbers as input, upper and work in a[2]/a[3] -> connection number).
+- `src/compat/linux/mod.rs` `do_clone`: `cgroup::may_clone()` (pids.max) after the fork checks.
+- `src/compat/linux/ns.rs`: `ns_of` is `pub(super)`; `plan_new` calls `cgroup::ns_made` for
+  CLONE_NEWCGROUP; `sys_unshare`: a thread with THREAD_FS state that unshares CLONE_NEWNS gets
+  a mount namespace of its own (`mount::copy_ns_for_thread`), the process stays (Moby's
+  chrootarchive for overlay2 moved the whole dockerd before).
+- `src/compat/linux/mount.rs`: `overlay_mount` (fstype "overlay" in a non-initial namespace),
+  `copy_ns` split into `copy_table` + `copy_ns_for_thread`; includes
+  `userland/drivers/vfs-server/src/overlay.rs` as `overlay_rules` for option parsing.
+- `src/compat/linux/fuse_svc.rs` `overlay`; `src/compat/linux/admin.rs` FS_TYPES "overlay"
+  (`tests/host-t33/tests/admin.rs` updated).
+- `src/compat/linux/cgroup.rs`, `cgroup_rules.rs` (controllers), `src/fs/zfs/fsproto.rs`
+  CGROUP_FILES (26 names, same order as `cgroup_rules::FILES`), `src/arch/idt.rs` (memory.max
+  check after a resolved user fault while `cgroup::MEM_LIMITED`), `src/lx/procx.rs`
+  LX_PX_CGROUP (`shown_path_for`), `src/compat/linux/fs.rs` (/proc cgroup, `Seccomp_filters:`),
+  `src/compat/linux/proc.rs` `thread_count`, `own_thread_sig`; `src/compat/linux/seccomp.rs`
+  `filters_of`, verifier checks.
+- futex: `futex::forget_task` in `retire_task`/`bury_current` (the stall).
+- `src/lx/fileh.rs` LX_FH_CHDIR: a thread in its own mount namespace changing to that
+  namespace's root is a no-op (the process's cwd stays); LX_FH_CHROOT and `vfs.rs` sys_chroot
+  call `ns::thread_chroot` first (a thread with THREAD_FS state chroots only itself).
+- `src/compat/linux/ns.rs` `sys_unshare`: CLONE_NEWNS in a multi-threaded process implies
+  CLONE_FS (Linux); `thread_chroot`, `thread_reroot` matches by root object.
+- `src/compat/linux/vfs.rs`: `user_cstr_max`; execve argument strings up to MAX_ARG_STRLEN
+  (32 pages, E2BIG beyond).
+- vfs-server: `overlay.rs` (pure overlay logic, also built by `tests/host-w27-c`),
+  `fuse/internal.rs` (the overlay as an internal FUSE daemon over zfs requests), `fuse/mod.rs`
+  (`Conn.internal`, `overlay_locked`, FUSE_OP_OVERLAY), `mountcalls.rs` (overlay mounts go to
+  the kernel), `calls/served.rs` (`in_real_cgroup`: a container's /sys/fs/cgroup files).
+- Host tests edited: `tests/host-w10-v2`, `tests/host-w13-sa`, `tests/host-t26` (stubs, mount
+  test expectations), `tests/host-t29`, `tests/host-t30`, `tests/host-t32`, `tests/host-w9-fuse`
+  (stubs), `tests/host-t33`; new crate `tests/host-w27-c` (cgroup rules, overlay). VM tests:
+  `tests/containers/{runcloop,dockerloop,cgroups,overlay,dockerovl,pivot,ovlpivot,runcovl,runcseq}.sh`, `runcseq.py`, `pivotthread.c`, `vm-sandbox.sh` +
+  `sandbox-check.sh`; `tests/linux/seccomptest.c` (esp/bin/seccomptest.elf, copy at merge).
+- Review round 1 (shared files): `src/task/scheduler.rs` (`ns::inherit_thread_fs` after
+  `inherit_thread_net`; `clone_prepare` gives a fork of a thread with its own fs state that
+  thread's root/cwd), `src/memory/vm.rs` (`current_mm_key`; `prefault_current` calls
+  `cgroup::note_populated`), `src/compat/linux/mod.rs` (`cgroup::syscall_end` after
+  `ioacct::syscall_done` while `MEM_LIMITED`; `cgroup::clone_done` in `do_clone`),
+  `src/compat/linux/proc.rs` (`Process.sigsys_threads`; exit status SIGSYS when the last
+  thread was a KILL_THREAD victim), `src/compat/linux/mount.rs` (overlay mount needs a real
+  CAP_SYS_ADMIN, not a userns one; write+search on upper/work), `src/compat/linux/seccomp.rs`
+  (TSYNC under one scheduler lock), `src/lx/fileh.rs` (thread cwd for threads with own fs
+  state), vfs-server `fuse/wire.rs` (`RENAME2`), stubs `tests/host-t29` (cgroup
+  `clone_done`/`syscall_end`/`MEM_LIMITED`), `tests/host-t30` (`ns::thread_chdir`/`thread_cwd`),
+  `tests/host-t31` (`ns::inherit_thread_fs`).

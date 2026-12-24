@@ -254,7 +254,8 @@ pub fn proc_pid_file_text(rest: &str) -> Option<alloc::vec::Vec<u8>> {
         // init process Hydra does not have: it is the kernel's)
         let group = super::proc::PROCS.lock().get(&pid).map(|p| p.cgroup.clone());
         let path = match (group, pid) {
-            (Some(g), _) => alloc::string::String::from(g.as_deref().unwrap_or("/")),
+            // (w27-c: from the reader's cgroup namespace's root)
+            (Some(g), _) => super::cgroup::shown_path(g.as_deref().unwrap_or("")),
             (None, 1) => alloc::string::String::from("/init.scope"),
             (None, _) => return None,
         };
@@ -314,9 +315,10 @@ NSpid:	{}
 VmLck:	{} kB
 {}NoNewPrivs:	{}
 Seccomp:	{}
+Seccomp_filters:	{}
 ",
                     name, shown.0, shown.1, ppid, tracer, ids[0], ids[1], ids[2], ids[1], ids[3], ids[4], ids[5], ids[4], nstgid, nspid,
-                    super::limits::locked_kib(pid), mem, nnp as u8, seccomp_mode
+                    super::limits::locked_kib(pid), mem, nnp as u8, seccomp_mode, super::seccomp::filters_of(pid)
                 )
                 .into_bytes(),
             )

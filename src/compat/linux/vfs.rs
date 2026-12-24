@@ -148,6 +148,13 @@ const ZFS_SUPER_MAGIC: i64 = 0x2fc1_2fc1;
 /// * `-EFAULT` if memory cannot be read or prefaulted.
 /// * `-ENAMETOOLONG` if string exceeds 4096 bytes.
 pub(crate) fn user_cstr(ptr: u64) -> Result<Vec<u8>, i64> {
+    user_cstr_max(ptr, 4096, -36) // ENAMETOOLONG
+}
+
+/// w27-c: [`user_cstr`] with limit `max` (bytes before the NUL) and error `err` past it:
+/// execve's arguments and environment strings may be up to `MAX_ARG_STRLEN` (32 pages, E2BIG
+/// past it), not a path's 4096 (a `bash -c` script of 5 KB failed with ENAMETOOLONG).
+pub(crate) fn user_cstr_max(ptr: u64, max: usize, err: i64) -> Result<Vec<u8>, i64> {
     if ptr == 0 {
         return Err(EFAULT);
     }
@@ -164,8 +171,8 @@ pub(crate) fn user_cstr(ptr: u64) -> Result<Vec<u8>, i64> {
                 return Ok(out);
             }
             out.push(b);
-            if out.len() >= 4096 {
-                return Err(-36); // ENAMETOOLONG
+            if out.len() >= max {
+                return Err(err);
             }
             addr += 1;
         }
@@ -2574,6 +2581,14 @@ fn sys_chroot(ptr: u64) -> i64 {
         }
     };
     let root_mnt = if root == EMPTY_ROOT { 0 } else { super::mount::last_mount() };
+    // w27-c: a thread with a file system state of its own moves only its own root
+    // (`fileh` does the same for vfs-server's chroot)
+    if root != EMPTY_ROOT {
+        let (tid, pid) = super::proc::current_ids();
+        if super::ns::thread_chroot(tid, pid, root, root_mnt) {
+            return 0;
+        }
+    }
     let set = |fds: &mut crate::fs::FdTable| {
         fds.root_ino = root;
         fds.root_mnt = root_mnt;

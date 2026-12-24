@@ -190,6 +190,50 @@ const BUCKETS: usize = 64;
 /// waiting on and waking different futexes do not contend.
 pub static FUTEX_QUEUES: [Mutex<FutexQueue>; BUCKETS] = [const { Mutex::new(FutexQueue::new()) }; BUCKETS];
 
+/// w27-c: forgets every wait of task `task` (it died: killed in the middle of a futex wait,
+/// by another thread's `exit_group` or a signal, it never runs the end of [`wait`], which
+/// would take its entry out). Linux's waiter leaves the queue on its way out of the call
+/// (`futex_unqueue`).
+///
+/// Left in the queue, the entry took the next wake of its key: a wake of one waiter
+/// (`FUTEX_WAKE` with 1, what Go's runtime and glibc's locks send) found the dead entry
+/// first and woke nobody. A key is the address space's object address and the word's
+/// address, and both come back: a new process's address space may be allocated where a
+/// dead one's was, and a program that is not position-independent (Go's runc, containerd,
+/// dockerd) has its runtime's futex words at the same addresses in every run. That was the
+/// runc/Docker stall of wave 26 (docs/containers-step2.md 1).
+///
+/// Called by the scheduler, which holds its lock (the order scheduler, then a bucket is the
+/// one the exit's clear-tid wake takes).
+pub fn forget_task(task: TaskId) {
+    for b in FUTEX_QUEUES.iter() {
+        let mut q = b.lock();
+        if q.waiters.iter().any(|w| w.task_id == task) {
+            q.waiters.retain(|w| w.task_id != task);
+        }
+    }
+    if REQUEUED_COUNT.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        let mut r = REQUEUED.lock();
+        r.retain(|e| e.0 != task);
+        REQUEUED_COUNT.store(r.len(), core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// w27-c: the futex waiters, for the NMI task dump (`Scheduler::dump_tasks`): one line per
+/// waiter (task, key space, address, bitset). Buckets another CPU holds are skipped.
+#[cfg(target_os = "uefi")]
+pub fn dump_waiters() {
+    for (i, b) in FUTEX_QUEUES.iter().enumerate() {
+        let Some(q) = b.try_lock() else {
+            crate::console::serial_write(&alloc::format!("[futex] bucket {} locked\n", i));
+            continue;
+        };
+        for w in &q.waiters {
+            crate::console::serial_write(&alloc::format!("[futex] task {} space {:#x} uaddr {:#x} bitset {:#x}\n", w.task_id.0, w.key.space, w.key.uaddr, w.bitset));
+        }
+    }
+}
+
 /// The bucket index of `key`.
 fn bucket_index(key: &FutexKey) -> usize {
     let h = key.space.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (key.uaddr >> 2).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);

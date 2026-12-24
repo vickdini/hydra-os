@@ -330,7 +330,8 @@ fn the_served_names_by_themselves() {
         assert!(served::may_serve(f));
         assert_eq!(served::served(Tree::Sys, b"fs", &[b"cgroup", b"a", f], false), Some((0, 0)));
     }
-    assert_eq!(served::served(Tree::Sys, b"fs", &[b"cgroup", b"memory.current"], false), None);
+    // (w27-c: memory.current is an interface file now; a name that is none)
+    assert_eq!(served::served(Tree::Sys, b"fs", &[b"cgroup", b"memory.bogus"], false), None);
     assert_eq!(served::served(Tree::Sys, b"fs", &[b"cgroup.procs"], false), None);
     assert_eq!(served::served(Tree::Dev, b"pts", &[], false), Some((LXS_TTY, LX_VFS_PSEUDO_DEVPTS)));
 }

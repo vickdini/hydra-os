@@ -62,6 +62,13 @@ macro_rules! rec {
 }
 
 pub mod linux {
+    /// w27-c: *stub* no memory.max anywhere (the fault path's check stays off).
+    pub mod cgroup {
+        pub static MEM_LIMITED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        pub fn fault_check() -> bool {
+            false
+        }
+    }
     /// *stub* wave8 GB: not a live session (`compat::linux::live`).
     pub mod live {
         pub fn is_live() -> bool {
